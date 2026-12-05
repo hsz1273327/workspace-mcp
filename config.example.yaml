@@ -33,6 +33,8 @@ runtime:
   # 默认执行策略: "auto" (存在 .devcontainer 时自动复用) | "direct" | "devcontainer"
   default_mode: "auto"
   devcontainer_cli: "devcontainer"
+  # 空闲 Dev Container 自动回收阈值；"0s" 表示关闭，家庭服务器建议设为 "2h"
+  devcontainer_idle_ttl: "0s"
   # 按项目覆盖执行策略示例
   project_overrides: {}
   #   example-project:
@@ -44,6 +46,8 @@ execution:
   max_sync_timeout: "5m"
   # 后台任务并发与生命周期限制
   max_bg_tasks: 8
+  # 内存中保留的已完成后台任务上限（超出后自动淘汰最旧记录释放内存）
+  max_retained_bg_tasks: 32
   default_bg_timeout: "30m"
   max_bg_timeout: "4h"
   # 单次工具返回的最大输出字节数（超出部分写入 task_log_dir 并返回摘要）
@@ -60,6 +64,8 @@ logging:
   level: "info"
   # 超长命令输出与后台任务完整日志落盘目录
   task_log_dir: "/var/log/workspace-mcp/tasks"
+  # 任务日志文件保留时长（超出后定期自动清理，"0s" 表示关闭清理）
+  task_log_retention: "168h"
 
 notifications:
   email:

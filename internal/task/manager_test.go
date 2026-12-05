@@ -32,8 +32,10 @@ func newTestManager(t *testing.T, maxBG int) (*Manager, string) {
 		DefaultSyncTimeout: 5 * time.Second,
 		MaxSyncTimeout:     10 * time.Second,
 		MaxBGTasks:         maxBG,
+		MaxRetainedBGTasks: 2,
 		DefaultBGTimeout:   30 * time.Second,
 		MaxBGTimeout:       time.Minute,
+		TaskLogRetention:   time.Hour,
 	})
 	return mgr, "demo"
 }
@@ -184,5 +186,41 @@ func TestWaitBGAndCompletionNotification(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for completion notification")
+	}
+}
+
+func TestPruneFinishedAndCleanExpiredLogs(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	for i := 0; i < 4; i++ {
+		info, err := mgr.StartBG(proj, proj, `echo "ok"`, 10*time.Second)
+		if err != nil {
+			t.Fatalf("StartBG %d failed: %v", i, err)
+		}
+		if _, err := mgr.WaitBG(context.Background(), info.ID, 0, 256, 5*time.Second); err != nil {
+			t.Fatalf("WaitBG %d failed: %v", i, err)
+		}
+	}
+
+	if got := len(mgr.ListBG()); got > 2 {
+		t.Fatalf("expected at most 2 retained finished tasks, got %d", got)
+	}
+
+	oldLog := filepath.Join(mgr.output.LogDir(), "stale.log")
+	if err := os.WriteFile(oldLog, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(oldLog, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	removed := mgr.CleanExpiredLogs(time.Now())
+	if removed != 1 {
+		t.Fatalf("expected 1 expired log removed, got %d", removed)
+	}
+	if _, err := os.Stat(oldLog); !os.IsNotExist(err) {
+		t.Fatalf("expected stale.log to be deleted, stat err=%v", err)
 	}
 }

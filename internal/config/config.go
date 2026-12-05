@@ -88,9 +88,10 @@ type WorkspaceConfig struct {
 
 // RuntimeConfig controls Direct vs DevContainer execution routing.
 type RuntimeConfig struct {
-	DefaultMode      string                     `json:"default_mode"`
-	DevContainerCLI  string                     `json:"devcontainer_cli"`
-	ProjectOverrides map[string]ProjectOverride `json:"project_overrides"`
+	DefaultMode         string                     `json:"default_mode"`
+	DevContainerCLI     string                     `json:"devcontainer_cli"`
+	DevContainerIdleTTL Duration                   `json:"devcontainer_idle_ttl"`
+	ProjectOverrides    map[string]ProjectOverride `json:"project_overrides"`
 }
 
 // ProjectOverride overrides runtime routing for a specific project directory name.
@@ -103,6 +104,7 @@ type ExecutionConfig struct {
 	DefaultSyncTimeout   Duration `json:"default_sync_timeout"`
 	MaxSyncTimeout       Duration `json:"max_sync_timeout"`
 	MaxBGTasks           int      `json:"max_bg_tasks"`
+	MaxRetainedBGTasks   int      `json:"max_retained_bg_tasks"`
 	DefaultBGTimeout     Duration `json:"default_bg_timeout"`
 	MaxBGTimeout         Duration `json:"max_bg_timeout"`
 	MaxInlineOutputBytes int      `json:"max_inline_output_bytes"`
@@ -111,8 +113,9 @@ type ExecutionConfig struct {
 
 // LoggingConfig configures log verbosity and task log persistence directory.
 type LoggingConfig struct {
-	Level      string `json:"level"`
-	TaskLogDir string `json:"task_log_dir"`
+	Level            string   `json:"level"`
+	TaskLogDir       string   `json:"task_log_dir"`
+	TaskLogRetention Duration `json:"task_log_retention"`
 }
 
 // NotificationsConfig configures asynchronous task completion notifications.
@@ -155,21 +158,24 @@ func Default() *Config {
 			},
 		},
 		Runtime: RuntimeConfig{
-			DefaultMode:      "auto",
-			DevContainerCLI:  "devcontainer",
-			ProjectOverrides: map[string]ProjectOverride{},
+			DefaultMode:         "auto",
+			DevContainerCLI:     "devcontainer",
+			DevContainerIdleTTL: Duration{Duration: 0},
+			ProjectOverrides:    map[string]ProjectOverride{},
 		},
 		Execution: ExecutionConfig{
 			DefaultSyncTimeout:   Duration{Duration: 30 * time.Second},
 			MaxSyncTimeout:       Duration{Duration: 5 * time.Minute},
 			MaxBGTasks:           8,
+			MaxRetainedBGTasks:   32,
 			DefaultBGTimeout:     Duration{Duration: 30 * time.Minute},
 			MaxBGTimeout:         Duration{Duration: 4 * time.Hour},
 			MaxInlineOutputBytes: 32768,
 			RedactEnvKeys:        []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"},
 		},
 		Logging: LoggingConfig{
-			Level: "info",
+			Level:            "info",
+			TaskLogRetention: Duration{Duration: 168 * time.Hour},
 		},
 		Notifications: NotificationsConfig{
 			Email: EmailNotificationConfig{
@@ -244,8 +250,23 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_DEFAULT_RUNTIME_MODE")); v != "" {
 		cfg.Runtime.DefaultMode = v
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_DEVCONTAINER_IDLE_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Runtime.DevContainerIdleTTL = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_MAX_RETAINED_BG_TASKS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Execution.MaxRetainedBGTasks = n
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_DIR")); v != "" {
 		cfg.Logging.TaskLogDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_RETENTION")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Logging.TaskLogRetention = Duration{Duration: d}
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_ENABLED")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
@@ -334,6 +355,9 @@ func (c *Config) Validate() error {
 	if !isValidRuntimeMode(c.Runtime.DefaultMode) {
 		return fmt.Errorf("invalid runtime.default_mode %q (must be auto, direct, or devcontainer)", c.Runtime.DefaultMode)
 	}
+	if c.Runtime.DevContainerIdleTTL.Duration < 0 {
+		return errors.New("runtime.devcontainer_idle_ttl cannot be negative")
+	}
 	for proj, ov := range c.Runtime.ProjectOverrides {
 		if !isValidRuntimeMode(ov.Mode) {
 			return fmt.Errorf("invalid runtime.project_overrides[%q].mode %q", proj, ov.Mode)
@@ -349,6 +373,9 @@ func (c *Config) Validate() error {
 	if c.Execution.MaxBGTasks <= 0 {
 		return errors.New("execution.max_bg_tasks must be positive")
 	}
+	if c.Execution.MaxRetainedBGTasks <= 0 {
+		return errors.New("execution.max_retained_bg_tasks must be positive")
+	}
 	if c.Execution.DefaultBGTimeout.Duration <= 0 || c.Execution.MaxBGTimeout.Duration <= 0 {
 		return errors.New("execution background timeouts must be positive")
 	}
@@ -357,6 +384,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Execution.MaxInlineOutputBytes <= 0 {
 		return errors.New("execution.max_inline_output_bytes must be positive")
+	}
+	if c.Logging.TaskLogRetention.Duration < 0 {
+		return errors.New("logging.task_log_retention cannot be negative")
 	}
 
 	if err := validateEmailNotification(c.Notifications.Email); err != nil {

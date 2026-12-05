@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestRouterSelectionAndCommandPreparation(t *testing.T) {
@@ -52,5 +53,36 @@ func TestRouterSelectionAndCommandPreparation(t *testing.T) {
 	}
 	if len(cmd.Args) < 6 || cmd.Args[1] != "exec" || cmd.Args[2] != "--workspace-folder" || cmd.Args[3] != projWithDC || cmd.Args[4] != "go" {
 		t.Errorf("unexpected devcontainer command args: %v", cmd.Args)
+	}
+}
+
+func TestDevContainerReclaimIdle(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	execDC := NewDevContainerExecutor("devcontainer")
+	execDC.nowFn = func() time.Time { return now }
+
+	var stopped []string
+	execDC.stopFn = func(_ context.Context, workDir string) error {
+		stopped = append(stopped, workDir)
+		return nil
+	}
+
+	execDC.Touch("/workspaces/old")
+	now = now.Add(90 * time.Minute)
+	execDC.Touch("/workspaces/recent")
+	now = now.Add(45 * time.Minute)
+
+	reclaimed := execDC.ReclaimIdle(context.Background(), 2*time.Hour)
+	if len(reclaimed) != 1 || reclaimed[0] != "/workspaces/old" {
+		t.Fatalf("expected only /workspaces/old reclaimed, got %v", reclaimed)
+	}
+	if len(stopped) != 1 || stopped[0] != "/workspaces/old" {
+		t.Fatalf("expected stopFn called for /workspaces/old, got %v", stopped)
+	}
+	if _, ok := execDC.LastUsed("/workspaces/old"); ok {
+		t.Error("expected reclaimed workspace to be evicted from lastUsed")
+	}
+	if _, ok := execDC.LastUsed("/workspaces/recent"); !ok {
+		t.Error("expected recent workspace to remain tracked")
 	}
 }

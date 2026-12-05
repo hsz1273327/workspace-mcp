@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -191,6 +192,8 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 }
 
 // SearchCode searches text files under dir matching the regular expression pattern.
+// When ripgrep (rg) is installed on the host, it uses rg for faster search and transparently
+// falls back to the built-in Go walker otherwise.
 func (s *Service) SearchCode(dir, pattern string, maxResults int) ([]SearchMatch, error) {
 	if strings.TrimSpace(pattern) == "" {
 		return nil, errors.New("search pattern cannot be empty")
@@ -212,6 +215,74 @@ func (s *Service) SearchCode(dir, pattern string, maxResults int) ([]SearchMatch
 		maxResults = maxSearchLimit
 	}
 
+	if matches, ok := s.searchCodeWithRG(searchRoot, pattern, maxResults); ok {
+		return matches, nil
+	}
+	return s.searchCodeBuiltin(searchRoot, re, maxResults)
+}
+
+func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) ([]SearchMatch, bool) {
+	rgPath, err := exec.LookPath("rg")
+	if err != nil {
+		return nil, false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, rgPath,
+		"--no-heading",
+		"--with-filename",
+		"--line-number",
+		"--color=never",
+		"--max-filesize", "1M",
+		"--max-count", strconv.Itoa(maxResults),
+		"--", pattern, searchRoot,
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			return nil, false
+		}
+		return []SearchMatch{}, true
+	}
+
+	var matches []SearchMatch
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		firstColon := strings.IndexByte(line, ':')
+		if firstColon <= 0 {
+			continue
+		}
+		rest := line[firstColon+1:]
+		secondColon := strings.IndexByte(rest, ':')
+		if secondColon <= 0 {
+			continue
+		}
+		lineNo, parseErr := strconv.Atoi(rest[:secondColon])
+		if parseErr != nil {
+			continue
+		}
+		rel, relErr := filepath.Rel(s.guard.Root(), line[:firstColon])
+		if relErr != nil || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		matches = append(matches, SearchMatch{
+			File: filepath.ToSlash(rel),
+			Line: lineNo,
+			Text: strings.TrimSpace(rest[secondColon+1:]),
+		})
+		if len(matches) >= maxResults {
+			break
+		}
+	}
+	return matches, true
+}
+
+func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxResults int) ([]SearchMatch, error) {
 	var matches []SearchMatch
 	stopErr := errors.New("search limit reached")
 

@@ -79,8 +79,10 @@ func main() {
 		DefaultSyncTimeout: cfg.Execution.DefaultSyncTimeout.Duration,
 		MaxSyncTimeout:     cfg.Execution.MaxSyncTimeout.Duration,
 		MaxBGTasks:         cfg.Execution.MaxBGTasks,
+		MaxRetainedBGTasks: cfg.Execution.MaxRetainedBGTasks,
 		DefaultBGTimeout:   cfg.Execution.DefaultBGTimeout.Duration,
 		MaxBGTimeout:       cfg.Execution.MaxBGTimeout.Duration,
+		TaskLogRetention:   cfg.Logging.TaskLogRetention.Duration,
 	})
 
 	if cfg.Notifications.Email.Enabled {
@@ -120,6 +122,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	go runHousekeeping(ctx, logger, taskMgr, router, cfg.Runtime.DevContainerIdleTTL.Duration)
+
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("starting workspace-mcp server",
@@ -152,6 +156,27 @@ func main() {
 		}
 		taskMgr.Shutdown()
 		logger.Info("workspace-mcp stopped cleanly")
+	}
+}
+
+func runHousekeeping(ctx context.Context, logger *slog.Logger, taskMgr *task.Manager, router *runtime.Router, idleTTL time.Duration) {
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			if removed := taskMgr.CleanExpiredLogs(now); removed > 0 {
+				logger.Info("cleaned expired task logs", "removed", removed)
+			}
+			if idleTTL > 0 {
+				if reclaimed := router.ReclaimIdleDevContainers(ctx, idleTTL); len(reclaimed) > 0 {
+					logger.Info("reclaimed idle devcontainers", "count", len(reclaimed), "workspaces", reclaimed)
+				}
+			}
+		}
 	}
 }
 

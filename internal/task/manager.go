@@ -27,13 +27,15 @@ const (
 	notifyTailBytes    = 4096
 )
 
-// Limits bounds sync and background task execution.
+// Limits bounds sync and background task execution and resource retention.
 type Limits struct {
 	DefaultSyncTimeout time.Duration
 	MaxSyncTimeout     time.Duration
 	MaxBGTasks         int
+	MaxRetainedBGTasks int
 	DefaultBGTimeout   time.Duration
 	MaxBGTimeout       time.Duration
+	TaskLogRetention   time.Duration
 }
 
 // SyncResult captures the outcome of a synchronous command execution.
@@ -203,6 +205,9 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 	}
 	if limits.MaxBGTasks <= 0 {
 		limits.MaxBGTasks = 8
+	}
+	if limits.MaxRetainedBGTasks <= 0 {
+		limits.MaxRetainedBGTasks = 32
 	}
 	if limits.DefaultBGTimeout <= 0 {
 		limits.DefaultBGTimeout = 30 * time.Minute
@@ -405,6 +410,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 
 	m.mu.Lock()
 	m.tasks[id] = bt
+	m.pruneFinishedLocked()
 	m.mu.Unlock()
 
 	go m.watchBGTask(taskCtx, bt)
@@ -458,6 +464,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	close(bt.doneCh)
 
 	m.mu.Lock()
+	m.pruneFinishedLocked()
 	notifier := m.notifier
 	if notifier == nil || m.shuttingDown {
 		m.mu.Unlock()
@@ -484,6 +491,87 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			slog.Warn("failed to deliver task completion notification", "task_id", event.TaskID, "error", err)
 		}
 	}()
+}
+
+// pruneFinishedLocked evicts the oldest completed/failed/killed/timed-out tasks when
+// finished tasks exceed MaxRetainedBGTasks, freeing their in-memory sliding buffers.
+func (m *Manager) pruneFinishedLocked() {
+	if m.limits.MaxRetainedBGTasks <= 0 {
+		return
+	}
+	type finishedEntry struct {
+		id         string
+		finishedAt time.Time
+	}
+	var finished []finishedEntry
+	for id, bt := range m.tasks {
+		bt.mu.Lock()
+		if bt.info.Status != BGStatusRunning {
+			ts := bt.info.StartedAt
+			if bt.info.FinishedAt != nil {
+				ts = *bt.info.FinishedAt
+			}
+			finished = append(finished, finishedEntry{id: id, finishedAt: ts})
+		}
+		bt.mu.Unlock()
+	}
+	if len(finished) <= m.limits.MaxRetainedBGTasks {
+		return
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		return finished[i].finishedAt.Before(finished[j].finishedAt)
+	})
+	evictCount := len(finished) - m.limits.MaxRetainedBGTasks
+	for i := 0; i < evictCount; i++ {
+		delete(m.tasks, finished[i].id)
+	}
+}
+
+// CleanExpiredLogs removes task log files in task_log_dir older than TaskLogRetention,
+// preserving any logs currently written by active background tasks.
+func (m *Manager) CleanExpiredLogs(now time.Time) int {
+	logDir := m.output.LogDir()
+	if logDir == "" || m.limits.TaskLogRetention <= 0 {
+		return 0
+	}
+
+	activeLogs := make(map[string]struct{})
+	m.mu.Lock()
+	for _, bt := range m.tasks {
+		bt.mu.Lock()
+		if bt.info.Status == BGStatusRunning && bt.info.LogPath != "" {
+			activeLogs[bt.info.LogPath] = struct{}{}
+		}
+		bt.mu.Unlock()
+	}
+	m.mu.Unlock()
+
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return 0
+	}
+
+	cutoff := now.Add(-m.limits.TaskLogRetention)
+	removed := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
+			continue
+		}
+		fullPath := filepath.Join(logDir, entry.Name())
+		if _, active := activeLogs[fullPath]; active {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			if rmErr := os.Remove(fullPath); rmErr == nil {
+				removed++
+			}
+		}
+	}
+	return removed
 }
 
 // PollBG returns incremental output starting at offset along with the task's current status.
