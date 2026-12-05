@@ -1,0 +1,47 @@
+# Binaries and build artifacts
+/bin/
+/dist/
+/build/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+workspace-mcp
+
+# Test and coverage output
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Go workspace files
+go.work
+go.work.sum
+
+# Local configuration & secrets (Configuration Over Code)
+config.yaml
+config.yml
+workspaces.yaml
+workspaces.yml
+*.local.yaml
+*.local.yml
+.env
+.env.*
+!.env.example
+
+# Runtime logs & temporary files
+/logs/
+/tmp/
+*.log
+
+# IDE & editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
