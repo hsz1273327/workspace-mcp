@@ -1,0 +1,508 @@
+package task
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+// Limits bounds sync and background task execution.
+type Limits struct {
+	DefaultSyncTimeout time.Duration
+	MaxSyncTimeout     time.Duration
+	MaxBGTasks         int
+	DefaultBGTimeout   time.Duration
+	MaxBGTimeout       time.Duration
+}
+
+// SyncResult captures the outcome of a synchronous command execution.
+type SyncResult struct {
+	ExitCode    int          `json:"exit_code"`
+	Output      string       `json:"output"`
+	Truncated   bool         `json:"truncated"`
+	LogPath     string       `json:"log_path,omitempty"`
+	DurationMs  int64        `json:"duration_ms"`
+	TimedOut    bool         `json:"timed_out"`
+	RuntimeMode runtime.Mode `json:"runtime_mode"`
+}
+
+// BGStatus describes the lifecycle state of a background task.
+type BGStatus string
+
+const (
+	BGStatusRunning   BGStatus = "running"
+	BGStatusCompleted BGStatus = "completed"
+	BGStatusFailed    BGStatus = "failed"
+	BGStatusKilled    BGStatus = "killed"
+	BGStatusTimedOut  BGStatus = "timed_out"
+)
+
+// BGTaskInfo is an immutable snapshot of a background task's metadata.
+type BGTaskInfo struct {
+	ID          string       `json:"id"`
+	Project     string       `json:"project,omitempty"`
+	WorkDir     string       `json:"work_dir"`
+	Command     string       `json:"command"`
+	Status      BGStatus     `json:"status"`
+	ExitCode    int          `json:"exit_code"`
+	StartedAt   time.Time    `json:"started_at"`
+	FinishedAt  *time.Time   `json:"finished_at,omitempty"`
+	LogPath     string       `json:"log_path,omitempty"`
+	RuntimeMode runtime.Mode `json:"runtime_mode"`
+}
+
+// PollResult returns incremental output and updated state for a background task.
+type PollResult struct {
+	Task       BGTaskInfo `json:"task"`
+	Output     string     `json:"output"`
+	NextOffset int64      `json:"next_offset"`
+	Truncated  bool       `json:"truncated"`
+}
+
+// Manager coordinates synchronous and process-group-backed background command execution.
+type Manager struct {
+	guard  *security.PathGuard
+	router *runtime.Router
+	output *security.OutputProcessor
+	limits Limits
+
+	mu    sync.Mutex
+	tasks map[string]*bgTask
+	seq   atomic.Uint64
+}
+
+type bgTask struct {
+	info          BGTaskInfo
+	cmd           *exec.Cmd
+	cancel        context.CancelFunc
+	buf           *lockedBuffer
+	logFile       *os.File
+	doneCh        chan struct{}
+	mu            sync.Mutex
+	killRequested bool
+}
+
+type lockedBuffer struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	logFile *os.File
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.logFile != nil {
+		_, _ = b.logFile.Write(p)
+	}
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]byte, b.buf.Len())
+	copy(out, b.buf.Bytes())
+	return out
+}
+
+func (b *lockedBuffer) Slice(offset int64, maxBytes int) ([]byte, int64, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	data := b.buf.Bytes()
+	total := int64(len(data))
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return nil, total, false
+	}
+	avail := data[offset:]
+	truncated := false
+	if maxBytes > 0 && len(avail) > maxBytes {
+		avail = avail[:maxBytes]
+		truncated = true
+	}
+	cp := make([]byte, len(avail))
+	copy(cp, avail)
+	return cp, offset + int64(len(cp)), truncated
+}
+
+// NewManager creates a task Manager.
+func NewManager(guard *security.PathGuard, router *runtime.Router, output *security.OutputProcessor, limits Limits) *Manager {
+	if limits.DefaultSyncTimeout <= 0 {
+		limits.DefaultSyncTimeout = 30 * time.Second
+	}
+	if limits.MaxSyncTimeout <= 0 {
+		limits.MaxSyncTimeout = 5 * time.Minute
+	}
+	if limits.MaxBGTasks <= 0 {
+		limits.MaxBGTasks = 8
+	}
+	if limits.DefaultBGTimeout <= 0 {
+		limits.DefaultBGTimeout = 30 * time.Minute
+	}
+	if limits.MaxBGTimeout <= 0 {
+		limits.MaxBGTimeout = 4 * time.Hour
+	}
+	return &Manager{
+		guard:  guard,
+		router: router,
+		output: output,
+		limits: limits,
+		tasks:  make(map[string]*bgTask),
+	}
+}
+
+// RunBash executes a bash script synchronously inside the bounded workspace directory.
+func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
+	if strings.TrimSpace(script) == "" {
+		return nil, errors.New("script cannot be empty")
+	}
+	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout)
+}
+
+// RunPython executes a python3 script synchronously inside the bounded workspace directory.
+func (m *Manager) RunPython(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
+	if strings.TrimSpace(script) == "" {
+		return nil, errors.New("script cannot be empty")
+	}
+	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout)
+}
+
+func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration) (*SyncResult, error) {
+	resolvedDir, err := m.guard.ResolveDir(workDir)
+	if err != nil {
+		return nil, err
+	}
+
+	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
+	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
+	defer cancel()
+
+	executor := m.router.Resolve(project, resolvedDir)
+	filteredEnv := m.output.FilterEnv(os.Environ())
+	cmd, err := executor.PrepareCommand(execCtx, runtime.CommandSpec{
+		ProjectName: project,
+		WorkDir:     resolvedDir,
+		Command:     command,
+		Args:        args,
+		Env:         filteredEnv,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	configureProcessGroup(cmd)
+	buf := &lockedBuffer{}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start command: %w", err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	var waitErr error
+	timedOut := false
+	select {
+	case waitErr = <-waitDone:
+	case <-execCtx.Done():
+		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
+		killProcessGroup(cmd)
+		waitErr = <-waitDone
+	}
+
+	duration := time.Since(start)
+	exitCode := extractExitCode(waitErr)
+	taskID := fmt.Sprintf("sync-%d", m.seq.Add(1))
+	inline, truncated, logPath, procErr := m.output.Process(taskID, buf.Bytes())
+	if procErr != nil {
+		return nil, procErr
+	}
+
+	return &SyncResult{
+		ExitCode:    exitCode,
+		Output:      inline,
+		Truncated:   truncated,
+		LogPath:     logPath,
+		DurationMs:  duration.Milliseconds(),
+		TimedOut:    timedOut,
+		RuntimeMode: executor.Mode(),
+	}, nil
+}
+
+// StartBG starts a long-running command in its own process group and returns its task metadata.
+func (m *Manager) StartBG(project, workDir, command string, timeout time.Duration) (*BGTaskInfo, error) {
+	if strings.TrimSpace(command) == "" {
+		return nil, errors.New("command cannot be empty")
+	}
+	resolvedDir, err := m.guard.ResolveDir(workDir)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	active := 0
+	for _, t := range m.tasks {
+		t.mu.Lock()
+		if t.info.Status == BGStatusRunning {
+			active++
+		}
+		t.mu.Unlock()
+	}
+	if active >= m.limits.MaxBGTasks {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+	}
+	m.mu.Unlock()
+
+	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
+	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+
+	executor := m.router.Resolve(project, resolvedDir)
+	filteredEnv := m.output.FilterEnv(os.Environ())
+	cmd, err := executor.PrepareCommand(taskCtx, runtime.CommandSpec{
+		ProjectName: project,
+		WorkDir:     resolvedDir,
+		Command:     "bash",
+		Args:        []string{"-c", command},
+		Env:         filteredEnv,
+	})
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
+	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
+	var logFile *os.File
+	var logPath string
+	if logDir := m.output.LogDir(); logDir != "" {
+		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
+			cancel()
+			return nil, fmt.Errorf("create task log dir: %w", mkErr)
+		}
+		logPath = filepath.Join(logDir, id+".log")
+		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if openErr != nil {
+			cancel()
+			return nil, fmt.Errorf("create background log file: %w", openErr)
+		}
+		logFile = f
+	}
+
+	configureProcessGroup(cmd)
+	buf := &lockedBuffer{logFile: logFile}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return nil, fmt.Errorf("start background command: %w", err)
+	}
+
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:          id,
+			Project:     project,
+			WorkDir:     resolvedDir,
+			Command:     command,
+			Status:      BGStatusRunning,
+			StartedAt:   time.Now(),
+			LogPath:     logPath,
+			RuntimeMode: executor.Mode(),
+		},
+		cmd:     cmd,
+		cancel:  cancel,
+		buf:     buf,
+		logFile: logFile,
+		doneCh:  make(chan struct{}),
+	}
+
+	m.mu.Lock()
+	m.tasks[id] = bt
+	m.mu.Unlock()
+
+	go m.watchBGTask(taskCtx, bt)
+
+	snapshot := bt.snapshot()
+	return &snapshot, nil
+}
+
+func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
+	defer close(bt.doneCh)
+	defer bt.cancel()
+	defer func() {
+		if bt.logFile != nil {
+			_ = bt.logFile.Close()
+		}
+	}()
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- bt.cmd.Wait()
+	}()
+
+	var waitErr error
+	timedOut := false
+	select {
+	case waitErr = <-waitDone:
+	case <-taskCtx.Done():
+		timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
+		killProcessGroup(bt.cmd)
+		waitErr = <-waitDone
+	}
+
+	now := time.Now()
+	exitCode := extractExitCode(waitErr)
+
+	bt.mu.Lock()
+	bt.info.ExitCode = exitCode
+	bt.info.FinishedAt = &now
+	switch {
+	case bt.killRequested:
+		bt.info.Status = BGStatusKilled
+	case timedOut:
+		bt.info.Status = BGStatusTimedOut
+	case waitErr == nil:
+		bt.info.Status = BGStatusCompleted
+	default:
+		bt.info.Status = BGStatusFailed
+	}
+	bt.mu.Unlock()
+}
+
+// PollBG returns incremental output starting at offset along with the task's current status.
+func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, error) {
+	m.mu.Lock()
+	bt, ok := m.tasks[id]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("background task %q not found", id)
+	}
+
+	if maxBytes <= 0 {
+		maxBytes = 32768
+	}
+	chunk, nextOffset, truncated := bt.buf.Slice(offset, maxBytes)
+	return &PollResult{
+		Task:       bt.snapshot(),
+		Output:     string(chunk),
+		NextOffset: nextOffset,
+		Truncated:  truncated,
+	}, nil
+}
+
+// KillBG terminates a background task and its entire process group.
+func (m *Manager) KillBG(id string) (*BGTaskInfo, error) {
+	m.mu.Lock()
+	bt, ok := m.tasks[id]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("background task %q not found", id)
+	}
+
+	bt.mu.Lock()
+	alreadyDone := bt.info.Status != BGStatusRunning
+	if !alreadyDone {
+		bt.killRequested = true
+	}
+	bt.mu.Unlock()
+
+	if !alreadyDone {
+		bt.cancel()
+		killProcessGroup(bt.cmd)
+		select {
+		case <-bt.doneCh:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	snap := bt.snapshot()
+	return &snap, nil
+}
+
+// ListBG returns snapshots of all tracked background tasks ordered by start time.
+func (m *Manager) ListBG() []BGTaskInfo {
+	m.mu.Lock()
+	list := make([]BGTaskInfo, 0, len(m.tasks))
+	for _, bt := range m.tasks {
+		list = append(list, bt.snapshot())
+	}
+	m.mu.Unlock()
+
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].StartedAt.Before(list[j].StartedAt)
+	})
+	return list
+}
+
+// Shutdown terminates all running background tasks cleanly.
+func (m *Manager) Shutdown() {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.tasks))
+	for id, bt := range m.tasks {
+		bt.mu.Lock()
+		running := bt.info.Status == BGStatusRunning
+		bt.mu.Unlock()
+		if running {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, id := range ids {
+		_, _ = m.KillBG(id)
+	}
+}
+
+func (bt *bgTask) snapshot() BGTaskInfo {
+	bt.mu.Lock()
+	defer bt.mu.Unlock()
+	cp := bt.info
+	if bt.info.FinishedAt != nil {
+		t := *bt.info.FinishedAt
+		cp.FinishedAt = &t
+	}
+	return cp
+}
+
+func clampTimeout(requested, def, max time.Duration) time.Duration {
+	if requested <= 0 {
+		return def
+	}
+	if requested > max {
+		return max
+	}
+	return requested
+}
+
+func extractExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
