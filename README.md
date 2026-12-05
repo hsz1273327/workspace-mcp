@@ -16,26 +16,26 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 ```text
 .
 ├── .github/workflows/
-│   ├── feature-test.yml           # Vet, race tests, lint & build check (feature* branches only)
-│   ├── release.yml                # Cross-platform binary build & GitHub Release asset upload
-│   └── docker-release.yml         # Multi-arch (amd64/arm64) container publish on Release
-├── cmd/workspace-mcp/             # Server entrypoint, housekeeping loop & graceful shutdown
+│   ├── feature-test.yml            # Vet, race tests, lint & build check (feature* branches only)
+│   ├── release.yml                 # Cross-platform binary build & GitHub Release asset upload
+│   └── docker-release.yaml         # Multi-arch (amd64/arm64) container publish on Release
+├── cmd/workspace-mcp/              # Server entrypoint, housekeeping loop & graceful shutdown
 ├── docs/
-│   ├── architecture.md            # Architecture design, security model & MVP tool inventory
+│   ├── architecture.md             # Architecture design, security model & MVP tool inventory
 │   └── deployment-and-resources.md # Resource budgeting, Docker Compose & systemd deployment
 ├── internal/
-│   ├── config/                    # External config loading, env overrides & startup validation
-│   ├── mcp/                       # Official Go MCP SDK Streamable HTTP server & tool registry
-│   ├── notify/                    # Optional SMTP email completion notifier (TLS/STARTTLS)
-│   ├── runtime/                   # Direct / DevContainer executors, routing & idle reclamation
-│   ├── security/                  # Cloudflare Access JWT auth, path guard & output redaction
-│   ├── task/                      # Sync execution, background tasks, retention & log GC
-│   └── workspace/                 # Workspace discovery, safe file reading, rg search & Git status
-├── Dockerfile                     # Multi-stage minimal Alpine image (~25 MiB) with healthcheck
-├── docker-compose.example.yml     # Sanitized Docker Compose + optional cloudflared sidecar
-├── config.example.yaml            # Sanitized configuration template
-├── .env.example                   # Sanitized environment template for Compose
-├── README.zh-CN.md                # Simplified Chinese documentation
+│   ├── config/                     # External config loading, env overrides & startup validation
+│   ├── mcp/                        # Official Go MCP SDK Streamable HTTP server & tool registry
+│   ├── notify/                     # Optional SMTP email completion notifier (TLS/STARTTLS)
+│   ├── runtime/                    # Direct / DevContainer executors, routing & idle reclamation
+│   ├── security/                   # Cloudflare Access JWT auth, path guard & output redaction
+│   ├── task/                       # Sync execution, background tasks, retention & log GC
+│   └── workspace/                  # Workspace discovery, safe file reading, rg search & Git status
+├── Dockerfile                      # Multi-stage minimal Alpine image (~25 MiB) with healthcheck
+├── docker-compose.example.yml      # Sanitized Docker Compose + optional cloudflared sidecar
+├── config.example.yaml             # Sanitized configuration template
+├── .env.example                    # Sanitized environment template for Compose
+├── README.zh-CN.md                 # Simplified Chinese documentation
 └── go.mod
 ```
 
@@ -43,7 +43,7 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 
 1. **Issue-Driven Feature Branches**: Every feature starts with an Issue and is developed on a `feature/` (or `feature`-prefixed) branch cut from `master`.
 2. **Feature-Only Test Workflow**: `.github/workflows/feature-test.yml` runs automatically **only on pushes to `feature`-prefixed branches** (and manual dispatch); merging into `master` does not re-trigger test runs.
-3. **Release Automation**: Publishing a GitHub Release triggers cross-platform binary builds (`release.yml`) and multi-arch container publishing (`docker-release.yml` to GHCR and optionally Docker Hub).
+3. **Release Automation**: Publishing a GitHub Release triggers cross-platform binary builds (`release.yml`) and multi-arch container publishing (`docker-release.yaml` to GHCR and optionally Docker Hub).
 4. **Security Hygiene**: Never commit real `config.yaml`, `.env`, secrets, tokens, internal network topology, or personal local absolute paths.
 
 For detailed design and deployment instructions, see [docs/architecture.md](docs/architecture.md) and [docs/deployment-and-resources.md](docs/deployment-and-resources.md).

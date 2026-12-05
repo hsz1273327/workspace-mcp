@@ -18,7 +18,7 @@
 ├── .github/workflows/
 │   ├── feature-test.yml            # 功能分支测试、Lint 与编译校验（仅 feature 前缀分支触发）
 │   ├── release.yml                 # Release 触发的跨平台交叉编译与产物发布
-│   └── docker-release.yml          # Release 触发的多架构容器镜像发布（GHCR + 可选 Docker Hub）
+│   └── docker-release.yaml         # Release 触发的多架构容器镜像发布（GHCR + 可选 Docker Hub）
 ├── cmd/workspace-mcp/              # 服务入口、定期清理循环与优雅退出
 ├── docs/
 │   ├── architecture.md             # 架构设计、安全边界与工具清单
@@ -43,7 +43,7 @@
 
 1. **分支策略**：所有具体业务功能均需先创建 Issue，并从 `master` 拉取以 `feature/`（或 `feature` 前缀）命名的功能分支进行开发。
 2. **测试工作流触发策略**：`.github/workflows/feature-test.yml` **仅在推送 `feature` 前缀分支时触发**（支持手动触发），合并至 `master` 时不重复触发。
-3. **发布工作流**：发布 GitHub Release 时自动触发跨平台二进制打包（`release.yml`）与多架构镜像发布（`docker-release.yml`，默认推 GHCR，配置 Secret 后自动双推 Docker Hub）。
+3. **发布工作流**：发布 GitHub Release 时自动触发跨平台二进制打包（`release.yml`）与多架构镜像发布（`docker-release.yaml`，默认推 GHCR，配置 Secret 后自动双推 Docker Hub）。
 4. **安全红线**：严禁向仓库提交真实 `config.yaml`、`.env`、密钥、Token、内网拓扑信息或个人本机绝对路径。
 
 更多架构与部署细节请参阅 [docs/architecture.md](docs/architecture.md) 与 [docs/deployment-and-resources.md](docs/deployment-and-resources.md)。
