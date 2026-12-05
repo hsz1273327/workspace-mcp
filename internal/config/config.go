@@ -47,12 +47,13 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 
 // Config is the root externalized configuration for workspace-mcp.
 type Config struct {
-	Server    ServerConfig    `json:"server"`
-	Auth      AuthConfig      `json:"auth"`
-	Workspace WorkspaceConfig `json:"workspace"`
-	Runtime   RuntimeConfig   `json:"runtime"`
-	Execution ExecutionConfig `json:"execution"`
-	Logging   LoggingConfig   `json:"logging"`
+	Server        ServerConfig        `json:"server"`
+	Auth          AuthConfig          `json:"auth"`
+	Workspace     WorkspaceConfig     `json:"workspace"`
+	Runtime       RuntimeConfig       `json:"runtime"`
+	Execution     ExecutionConfig     `json:"execution"`
+	Logging       LoggingConfig       `json:"logging"`
+	Notifications NotificationsConfig `json:"notifications"`
 }
 
 // ServerConfig controls HTTP listener and endpoint settings.
@@ -114,6 +115,27 @@ type LoggingConfig struct {
 	TaskLogDir string `json:"task_log_dir"`
 }
 
+// NotificationsConfig configures asynchronous task completion notifications.
+type NotificationsConfig struct {
+	Email EmailNotificationConfig `json:"email"`
+}
+
+// EmailNotificationConfig configures optional SMTP email alerts on background task completion.
+// SMTP passwords are never stored in config files and must be provided via the env var named in PasswordEnv.
+type EmailNotificationConfig struct {
+	Enabled        bool     `json:"enabled"`
+	SMTPHost       string   `json:"smtp_host"`
+	SMTPPort       int      `json:"smtp_port"`
+	Username       string   `json:"username"`
+	PasswordEnv    string   `json:"password_env"`
+	From           string   `json:"from"`
+	To             []string `json:"to"`
+	SubjectPrefix  string   `json:"subject_prefix"`
+	OnStatuses     []string `json:"on_statuses"`
+	UseImplicitTLS bool     `json:"use_implicit_tls"`
+	SendTimeout    Duration `json:"send_timeout"`
+}
+
 // Default returns a safe baseline configuration with production auth enabled.
 func Default() *Config {
 	return &Config{
@@ -148,6 +170,16 @@ func Default() *Config {
 		},
 		Logging: LoggingConfig{
 			Level: "info",
+		},
+		Notifications: NotificationsConfig{
+			Email: EmailNotificationConfig{
+				Enabled:       false,
+				SMTPPort:      587,
+				PasswordEnv:   "WORKSPACE_MCP_SMTP_PASSWORD",
+				SubjectPrefix: "[workspace-mcp]",
+				OnStatuses:    []string{"completed", "failed", "timed_out"},
+				SendTimeout:   Duration{Duration: 15 * time.Second},
+			},
 		},
 	}
 }
@@ -215,6 +247,40 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_DIR")); v != "" {
 		cfg.Logging.TaskLogDir = v
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Notifications.Email.Enabled = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_HOST")); v != "" {
+		cfg.Notifications.Email.SMTPHost = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_PORT")); v != "" {
+		if p, err := strconv.Atoi(v); err == nil {
+			cfg.Notifications.Email.SMTPPort = p
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_USERNAME")); v != "" {
+		cfg.Notifications.Email.Username = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_FROM")); v != "" {
+		cfg.Notifications.Email.From = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_TO")); v != "" {
+		parts := strings.Split(v, ",")
+		var recipients []string
+		for _, p := range parts {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				recipients = append(recipients, trimmed)
+			}
+		}
+		if len(recipients) > 0 {
+			cfg.Notifications.Email.To = recipients
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_SUBJECT_PREFIX")); v != "" {
+		cfg.Notifications.Email.SubjectPrefix = v
+	}
 }
 
 // Validate enforces configuration completeness and security invariants.
@@ -271,7 +337,55 @@ func (c *Config) Validate() error {
 		return errors.New("execution.max_inline_output_bytes must be positive")
 	}
 
+	if err := validateEmailNotification(c.Notifications.Email); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+func validateEmailNotification(e EmailNotificationConfig) error {
+	if !e.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(e.SMTPHost) == "" {
+		return errors.New("notifications.email.smtp_host is required when email notifications are enabled")
+	}
+	if e.SMTPPort <= 0 || e.SMTPPort > 65535 {
+		return fmt.Errorf("invalid notifications.email.smtp_port %d", e.SMTPPort)
+	}
+	if strings.TrimSpace(e.From) == "" || containsCRLF(e.From) {
+		return errors.New("notifications.email.from must be a valid single-line address")
+	}
+	if len(e.To) == 0 {
+		return errors.New("notifications.email.to requires at least one recipient when email notifications are enabled")
+	}
+	for _, rcpt := range e.To {
+		if strings.TrimSpace(rcpt) == "" || containsCRLF(rcpt) {
+			return fmt.Errorf("invalid notifications.email.to entry %q", rcpt)
+		}
+	}
+	if containsCRLF(e.SubjectPrefix) {
+		return errors.New("notifications.email.subject_prefix cannot contain CR or LF characters")
+	}
+	if strings.TrimSpace(e.Username) != "" && strings.TrimSpace(e.PasswordEnv) == "" {
+		return errors.New("notifications.email.password_env is required when notifications.email.username is set")
+	}
+	if e.SendTimeout.Duration <= 0 {
+		return errors.New("notifications.email.send_timeout must be positive")
+	}
+	for _, st := range e.OnStatuses {
+		switch st {
+		case "completed", "failed", "killed", "timed_out":
+		default:
+			return fmt.Errorf("invalid notifications.email.on_statuses entry %q", st)
+		}
+	}
+	return nil
+}
+
+func containsCRLF(s string) bool {
+	return strings.ContainsAny(s, "\r\n")
 }
 
 func isLoopbackHost(host string) bool {

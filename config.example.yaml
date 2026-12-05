@@ -60,3 +60,24 @@ logging:
   level: "info"
   # 超长命令输出与后台任务完整日志落盘目录
   task_log_dir: "/var/log/workspace-mcp/tasks"
+
+notifications:
+  email:
+    # 开启后，后台任务结束时自动发送摘要邮件（可配合 Gemini 邮件触发器自动唤醒 Agent）
+    enabled: false
+    smtp_host: ""
+    smtp_port: 587
+    username: ""
+    # SMTP 密码仅从环境变量读取，切勿写入配置文件
+    password_env: "WORKSPACE_MCP_SMTP_PASSWORD"
+    from: ""
+    to: []
+    # 可自定义邮件标题前缀以匹配 Gemini 邮件自动触发规则
+    subject_prefix: "[workspace-mcp]"
+    on_statuses:
+      - "completed"
+      - "failed"
+      - "timed_out"
+    # 端口 465 设为 true，端口 587 STARTTLS 保持 false
+    use_implicit_tls: false
+    send_timeout: "15s"
