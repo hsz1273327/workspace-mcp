@@ -263,24 +263,46 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_USERNAME")); v != "" {
 		cfg.Notifications.Email.Username = v
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_PASSWORD_ENV")); v != "" {
+		cfg.Notifications.Email.PasswordEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_USE_IMPLICIT_TLS")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Notifications.Email.UseImplicitTLS = b
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_FROM")); v != "" {
 		cfg.Notifications.Email.From = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_TO")); v != "" {
-		parts := strings.Split(v, ",")
-		var recipients []string
-		for _, p := range parts {
-			if trimmed := strings.TrimSpace(p); trimmed != "" {
-				recipients = append(recipients, trimmed)
-			}
-		}
-		if len(recipients) > 0 {
+		if recipients := splitCSV(v); len(recipients) > 0 {
 			cfg.Notifications.Email.To = recipients
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_SUBJECT_PREFIX")); v != "" {
 		cfg.Notifications.Email.SubjectPrefix = v
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_ON_STATUSES")); v != "" {
+		if statuses := splitCSV(v); len(statuses) > 0 {
+			cfg.Notifications.Email.OnStatuses = statuses
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_SEND_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Notifications.Email.SendTimeout = Duration{Duration: d}
+		}
+	}
+}
+
+func splitCSV(v string) []string {
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 // Validate enforces configuration completeness and security invariants.

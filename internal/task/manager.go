@@ -87,11 +87,12 @@ type Manager struct {
 	output *security.OutputProcessor
 	limits Limits
 
-	mu       sync.Mutex
-	tasks    map[string]*bgTask
-	notifier notify.Notifier
-	notifyWG sync.WaitGroup
-	seq      atomic.Uint64
+	mu           sync.Mutex
+	tasks        map[string]*bgTask
+	notifier     notify.Notifier
+	shuttingDown bool
+	notifyWG     sync.WaitGroup
+	seq          atomic.Uint64
 }
 
 type bgTask struct {
@@ -319,6 +320,10 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	}
 
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("task manager is shutting down")
+	}
 	active := 0
 	for _, t := range m.tasks {
 		t.mu.Lock()
@@ -454,28 +459,31 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 
 	m.mu.Lock()
 	notifier := m.notifier
-	m.mu.Unlock()
-	if notifier != nil {
-		event := notify.TaskCompletionEvent{
-			TaskID:     snap.ID,
-			Project:    snap.Project,
-			WorkDir:    snap.WorkDir,
-			Command:    snap.Command,
-			Status:     string(snap.Status),
-			ExitCode:   snap.ExitCode,
-			StartedAt:  snap.StartedAt,
-			FinishedAt: now,
-			LogPath:    snap.LogPath,
-			OutputTail: string(bt.buf.Tail(notifyTailBytes)),
-		}
-		m.notifyWG.Add(1)
-		go func() {
-			defer m.notifyWG.Done()
-			if err := notifier.NotifyTaskCompleted(context.Background(), event); err != nil {
-				slog.Warn("failed to deliver task completion notification", "task_id", event.TaskID, "error", err)
-			}
-		}()
+	if notifier == nil || m.shuttingDown {
+		m.mu.Unlock()
+		return
 	}
+	m.notifyWG.Add(1)
+	m.mu.Unlock()
+
+	event := notify.TaskCompletionEvent{
+		TaskID:     snap.ID,
+		Project:    snap.Project,
+		WorkDir:    snap.WorkDir,
+		Command:    snap.Command,
+		Status:     string(snap.Status),
+		ExitCode:   snap.ExitCode,
+		StartedAt:  snap.StartedAt,
+		FinishedAt: now,
+		LogPath:    snap.LogPath,
+		OutputTail: string(bt.buf.Tail(notifyTailBytes)),
+	}
+	go func() {
+		defer m.notifyWG.Done()
+		if err := notifier.NotifyTaskCompleted(context.Background(), event); err != nil {
+			slog.Warn("failed to deliver task completion notification", "task_id", event.TaskID, "error", err)
+		}
+	}()
 }
 
 // PollBG returns incremental output starting at offset along with the task's current status.
@@ -570,6 +578,7 @@ func (m *Manager) ListBG() []BGTaskInfo {
 // Shutdown terminates all running background tasks cleanly and waits briefly for in-flight notifications.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
+	m.shuttingDown = true
 	ids := make([]string, 0, len(m.tasks))
 	for id, bt := range m.tasks {
 		bt.mu.Lock()

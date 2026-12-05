@@ -213,10 +213,12 @@ func sendSMTPMessage(ctx context.Context, addr, host string, auth smtp.Auth, fro
 	defer func() { _ = client.Close() }()
 
 	if !implicitTLS {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(tlsCfg); err != nil {
-				return fmt.Errorf("smtp starttls: %w", err)
-			}
+		ok, _ := client.Extension("STARTTLS")
+		if !ok {
+			return errors.New("smtp server does not advertise STARTTLS; refusing plaintext delivery")
+		}
+		if err := client.StartTLS(tlsCfg); err != nil {
+			return fmt.Errorf("smtp starttls: %w", err)
 		}
 	}
 
