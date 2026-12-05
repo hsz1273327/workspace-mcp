@@ -53,11 +53,15 @@ func (e *DirectExecutor) PrepareCommand(ctx context.Context, spec CommandSpec) (
 	return cmd, nil
 }
 
+type stopContainerFunc func(ctx context.Context, workDir string) error
+
 // DevContainerExecutor delegates command execution to the devcontainer CLI.
 type DevContainerExecutor struct {
 	cli      string
 	mu       sync.Mutex
 	lastUsed map[string]time.Time
+	nowFn    func() time.Time
+	stopFn   stopContainerFunc
 }
 
 // NewDevContainerExecutor creates a DevContainerExecutor using the given CLI binary name or path.
@@ -68,6 +72,8 @@ func NewDevContainerExecutor(cli string) *DevContainerExecutor {
 	return &DevContainerExecutor{
 		cli:      cli,
 		lastUsed: make(map[string]time.Time),
+		nowFn:    time.Now,
+		stopFn:   stopDevContainerByFolder,
 	}
 }
 
@@ -105,7 +111,7 @@ func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandS
 // Touch records the latest activity timestamp for workDir to support idle container tracking.
 func (e *DevContainerExecutor) Touch(workDir string) {
 	e.mu.Lock()
-	e.lastUsed[workDir] = time.Now()
+	e.lastUsed[workDir] = e.nowFn()
 	e.mu.Unlock()
 }
 
@@ -115,6 +121,73 @@ func (e *DevContainerExecutor) LastUsed(workDir string) (time.Time, bool) {
 	defer e.mu.Unlock()
 	t, ok := e.lastUsed[workDir]
 	return t, ok
+}
+
+// ReclaimIdle stops tracked Dev Containers that have been idle longer than idleTTL
+// and returns the workspace paths successfully reclaimed.
+func (e *DevContainerExecutor) ReclaimIdle(ctx context.Context, idleTTL time.Duration) []string {
+	if idleTTL <= 0 {
+		return nil
+	}
+	now := e.nowFn()
+	e.mu.Lock()
+	var stale []string
+	for dir, ts := range e.lastUsed {
+		if now.Sub(ts) >= idleTTL {
+			stale = append(stale, dir)
+		}
+	}
+	e.mu.Unlock()
+
+	var reclaimed []string
+	for _, dir := range stale {
+		e.mu.Lock()
+		ts, ok := e.lastUsed[dir]
+		stillStale := ok && e.nowFn().Sub(ts) >= idleTTL
+		e.mu.Unlock()
+		if !stillStale {
+			continue
+		}
+
+		if err := e.stopFn(ctx, dir); err == nil {
+			e.mu.Lock()
+			evicted := false
+			if curTS, exists := e.lastUsed[dir]; exists && curTS.Equal(ts) {
+				delete(e.lastUsed, dir)
+				evicted = true
+			}
+			e.mu.Unlock()
+			if evicted {
+				reclaimed = append(reclaimed, dir)
+			}
+		}
+	}
+	return reclaimed
+}
+
+func stopDevContainerByFolder(ctx context.Context, workDir string) error {
+	dockerPath, err := exec.LookPath("docker")
+	if err != nil {
+		return err
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	filter := "label=devcontainer.local_folder=" + workDir
+	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter)
+	out, err := psCmd.Output()
+	if err != nil {
+		return err
+	}
+	ids := strings.Fields(string(out))
+	if len(ids) == 0 {
+		return nil
+	}
+
+	stopCtx, stopCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer stopCancel()
+	args := append([]string{"stop"}, ids...)
+	return exec.CommandContext(stopCtx, dockerPath, args...).Run()
 }
 
 // Router selects DirectExecutor or DevContainerExecutor based on configuration and project files.
@@ -162,6 +235,11 @@ func (r *Router) Resolve(projectName, workDir string) Executor {
 		}
 		return r.direct
 	}
+}
+
+// ReclaimIdleDevContainers triggers idle container reclamation on the underlying DevContainerExecutor.
+func (r *Router) ReclaimIdleDevContainers(ctx context.Context, idleTTL time.Duration) []string {
+	return r.devContainer.ReclaimIdle(ctx, idleTTL)
 }
 
 func hasDevContainerConfig(workDir string) bool {
