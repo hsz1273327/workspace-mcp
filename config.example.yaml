@@ -1,0 +1,62 @@
+# workspace-mcp 示例配置文件（脱敏模板）
+# 复制为 config.yaml 后按实际部署环境修改；切勿将真实 config.yaml 提交至 Git。
+
+server:
+  # 默认仅绑定回环地址；公网暴露应通过 Cloudflare Tunnel 等受控反向代理转发
+  listen_addr: "127.0.0.1:8080"
+  mcp_path: "/mcp"
+  health_path: "/healthz"
+  read_timeout: "30s"
+  write_timeout: "120s"
+  idle_timeout: "120s"
+
+auth:
+  # 生产环境必须保持 false；仅允许在本地回环调试时显式设为 true
+  local_dev_bypass: false
+  cloudflare_access:
+    # 例如: https://your-team-name.cloudflareaccess.com
+    team_domain: ""
+    # Cloudflare Access Application Audience (AUD) Tag
+    audience: ""
+    # 允许的时钟偏移容忍
+    clock_skew: "1m"
+    # JWKS 缓存刷新间隔
+    jwks_refresh_interval: "1h"
+
+workspace:
+  # 挂载的工作区父目录（所有项目均应位于该目录下）
+  root: "/workspaces"
+  # 可选：项目目录名白名单；为空时默认允许 root 下的直接子目录
+  allowed_projects: []
+
+runtime:
+  # 默认执行策略: "auto" (存在 .devcontainer 时自动复用) | "direct" | "devcontainer"
+  default_mode: "auto"
+  devcontainer_cli: "devcontainer"
+  # 按项目覆盖执行策略示例
+  project_overrides: {}
+  #   example-project:
+  #     mode: "devcontainer"
+
+execution:
+  # 同步命令超时配置
+  default_sync_timeout: "30s"
+  max_sync_timeout: "5m"
+  # 后台任务并发与生命周期限制
+  max_bg_tasks: 8
+  default_bg_timeout: "30m"
+  max_bg_timeout: "4h"
+  # 单次工具返回的最大输出字节数（超出部分写入 task_log_dir 并返回摘要）
+  max_inline_output_bytes: 32768
+  # 隐藏/过滤的敏感环境变量前缀或名称
+  redact_env_keys:
+    - "TOKEN"
+    - "SECRET"
+    - "KEY"
+    - "PASSWORD"
+    - "CREDENTIAL"
+
+logging:
+  level: "info"
+  # 超长命令输出与后台任务完整日志落盘目录
+  task_log_dir: "/var/log/workspace-mcp/tasks"
