@@ -56,6 +56,17 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 		t.Errorf("unexpected ReadFile content: %q", readRes.Content)
 	}
 
+	hugePath := filepath.Join(projA, "huge.bin")
+	if err := os.WriteFile(hugePath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(hugePath, maxReadSourceFileBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReadFile("alpha/huge.bin", 1, 10); err == nil {
+		t.Fatal("expected oversized file to be rejected by ReadFile")
+	}
+
 	matches, err := svc.SearchCode("alpha", `workspace-mcp`, 10)
 	if err != nil {
 		t.Fatalf("SearchCode: %v", err)

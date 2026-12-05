@@ -128,7 +128,7 @@ func (b *lockedBuffer) Slice(offset int64, maxBytes int) ([]byte, int64, bool) {
 	if offset >= total {
 		return nil, total, false
 	}
-	avail := data[offset:]
+	avail := data[int(offset):]
 	truncated := false
 	if maxBytes > 0 && len(avail) > maxBytes {
 		avail = avail[:maxBytes]

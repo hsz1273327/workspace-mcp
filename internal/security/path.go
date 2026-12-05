@@ -63,6 +63,9 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 	}
 	trimmed := strings.TrimSpace(target)
 	if trimmed == "" || trimmed == "." {
+		if len(g.allowedProjects) > 0 {
+			return "", errors.New("path must specify an allowed project when allowed_projects is configured")
+		}
 		return g.root, nil
 	}
 
@@ -82,7 +85,10 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 		return "", fmt.Errorf("path %q escapes workspace root", target)
 	}
 
-	if len(g.allowedProjects) > 0 && resolved != g.root {
+	if len(g.allowedProjects) > 0 {
+		if resolved == g.root {
+			return "", errors.New("workspace root cannot be targeted directly when allowed_projects is configured")
+		}
 		rel, err := filepath.Rel(g.root, resolved)
 		if err != nil {
 			return "", fmt.Errorf("compute relative path: %w", err)

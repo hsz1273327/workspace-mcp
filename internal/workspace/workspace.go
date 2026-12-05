@@ -20,12 +20,13 @@ import (
 )
 
 const (
-	defaultReadLines = 200
-	maxReadLines     = 1000
-	maxReadFileBytes = 512 * 1024
-	maxSearchFileSz  = 1024 * 1024
-	defaultMaxSearch = 50
-	maxSearchLimit   = 200
+	defaultReadLines       = 200
+	maxReadLines           = 1000
+	maxReadFileBytes       = 512 * 1024
+	maxReadSourceFileBytes = 10 * 1024 * 1024
+	maxSearchFileSz        = 1024 * 1024
+	defaultMaxSearch       = 50
+	maxSearchLimit         = 200
 )
 
 // Info describes a discovered project directory inside the workspace root.
@@ -114,6 +115,9 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 	}
 	if stat.IsDir() {
 		return nil, fmt.Errorf("path %q is a directory", target)
+	}
+	if stat.Size() > maxReadSourceFileBytes {
+		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
 	}
 
 	if startLine <= 0 {
@@ -311,8 +315,8 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "# branch.head ") {
-			res.Branch = strings.TrimPrefix(line, "# branch.head ")
+		if branch, ok := strings.CutPrefix(line, "# branch.head "); ok {
+			res.Branch = branch
 			continue
 		}
 		if strings.HasPrefix(line, "# ") {

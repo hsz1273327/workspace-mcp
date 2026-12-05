@@ -43,6 +43,15 @@ func TestPathGuardTraversalAndSymlink(t *testing.T) {
 	if _, err := guard.Resolve("alpha/newfile.txt"); err != nil {
 		t.Fatalf("expected valid non-existent file inside alpha to succeed: %v", err)
 	}
+	if _, err := guard.Resolve(""); err == nil {
+		t.Fatal("expected empty path to be rejected when allowed_projects is configured")
+	}
+	if _, err := guard.Resolve("."); err == nil {
+		t.Fatal("expected '.' path to be rejected when allowed_projects is configured")
+	}
+	if _, err := guard.Resolve(root); err == nil {
+		t.Fatal("expected root path to be rejected when allowed_projects is configured")
+	}
 	if _, err := guard.Resolve("alpha/../../etc/passwd"); err == nil {
 		t.Fatal("expected .. traversal to be rejected")
 	}
@@ -100,20 +109,19 @@ func TestCFJWTVerifierMiddleware(t *testing.T) {
 	const kid = "test-kid-1"
 	const audience = "workspace-mcp-aud"
 
-	var serverURL string
 	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/cdn-cgi/access/certs" {
 			http.NotFound(w, r)
 			return
 		}
-		eBytes := big.NewInt(int64(privKey.PublicKey.E)).Bytes()
+		eBytes := big.NewInt(int64(privKey.E)).Bytes()
 		resp := jwksResponse{
 			Keys: []jwkKey{
 				{
 					Kid: kid,
 					Kty: "RSA",
 					Alg: "RS256",
-					N:   base64.RawURLEncoding.EncodeToString(privKey.PublicKey.N.Bytes()),
+					N:   base64.RawURLEncoding.EncodeToString(privKey.N.Bytes()),
 					E:   base64.RawURLEncoding.EncodeToString(eBytes),
 				},
 			},
@@ -121,7 +129,7 @@ func TestCFJWTVerifierMiddleware(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
 	defer jwksSrv.Close()
-	serverURL = jwksSrv.URL
+	serverURL := jwksSrv.URL
 
 	fixedNow := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	verifier, err := NewCFJWTVerifier(AuthOptions{

@@ -42,7 +42,7 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 
 // MarshalJSON encodes the duration as a Go duration string.
 func (d Duration) MarshalJSON() ([]byte, error) {
-	return json.Marshal(d.Duration.String())
+	return json.Marshal(d.String())
 }
 
 // Config is the root externalized configuration for workspace-mcp.
