@@ -20,6 +20,8 @@ import (
 const (
 	maxSyncMemoryBytes = 4 * 1024 * 1024 // 4 MiB in-memory cap for sync command output
 	maxBGMemoryBytes   = 1024 * 1024     // 1 MiB sliding in-memory window per background task
+	defaultWaitTimeout = 25 * time.Second
+	maxWaitTimeout     = 60 * time.Second
 )
 
 // Limits bounds sync and background task execution.
@@ -442,6 +444,30 @@ func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, er
 		NextOffset: nextOffset,
 		Truncated:  truncated,
 	}, nil
+}
+
+// WaitBG blocks until the background task finishes, waitTimeout elapses, or ctx is cancelled,
+// then returns the latest incremental output and task state.
+func (m *Manager) WaitBG(ctx context.Context, id string, offset int64, maxBytes int, waitTimeout time.Duration) (*PollResult, error) {
+	m.mu.Lock()
+	bt, ok := m.tasks[id]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("background task %q not found", id)
+	}
+
+	effWait := clampTimeout(waitTimeout, defaultWaitTimeout, maxWaitTimeout)
+	timer := time.NewTimer(effWait)
+	defer timer.Stop()
+
+	select {
+	case <-bt.doneCh:
+	case <-timer.C:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	return m.PollBG(id, offset, maxBytes)
 }
 
 // KillBG terminates a background task and its entire process group.
