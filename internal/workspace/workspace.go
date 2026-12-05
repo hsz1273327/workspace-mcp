@@ -155,11 +155,15 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 			continue
 		}
 		line := scanner.Text()
-		if writtenBytes+len(line)+1 > maxReadFileBytes {
+		sepBytes := 0
+		if out.Len() > 0 {
+			sepBytes = 1
+		}
+		if writtenBytes+sepBytes+len(line) > maxReadFileBytes {
 			truncated = true
 			continue
 		}
-		if out.Len() > 0 {
+		if sepBytes > 0 {
 			out.WriteByte('\n')
 			writtenBytes++
 		}

@@ -37,6 +37,29 @@ func newTestManager(t *testing.T, maxBG int) (*Manager, string) {
 	return mgr, "demo"
 }
 
+func TestLockedBufferBoundedWindow(t *testing.T) {
+	buf := newLockedBuffer(10, nil)
+	if _, err := buf.Write([]byte("0123456789")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buf.Write([]byte("abcdefghij12345")); err != nil {
+		t.Fatal(err)
+	}
+
+	chunk, next, truncated := buf.Slice(0, 100)
+	if !truncated {
+		t.Fatal("expected truncated=true when offset precedes sliding window")
+	}
+	if string(chunk) != "fghij12345" || next != 25 {
+		t.Fatalf("unexpected slice result: chunk=%q next=%d", string(chunk), next)
+	}
+
+	chunk2, next2, truncated2 := buf.Slice(20, 3)
+	if !truncated2 || string(chunk2) != "123" || next2 != 23 {
+		t.Fatalf("unexpected sub-slice result: chunk=%q next=%d truncated=%v", string(chunk2), next2, truncated2)
+	}
+}
+
 func TestRunBashSuccessAndEnvRedaction(t *testing.T) {
 	t.Setenv("WORKSPACE_TEST_SECRET", "super-secret-value")
 	mgr, proj := newTestManager(t, 4)

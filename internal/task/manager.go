@@ -1,7 +1,6 @@
 package task
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +15,11 @@ import (
 
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+const (
+	maxSyncMemoryBytes = 4 * 1024 * 1024 // 4 MiB in-memory cap for sync command output
+	maxBGMemoryBytes   = 1024 * 1024     // 1 MiB sliding in-memory window per background task
 )
 
 // Limits bounds sync and background task execution.
@@ -94,10 +98,21 @@ type bgTask struct {
 	killRequested bool
 }
 
+// lockedBuffer is a thread-safe bounded sliding-window buffer that optionally tees
+// all output to a persistent log file so long-running tasks cannot OOM the server.
 type lockedBuffer struct {
-	mu      sync.Mutex
-	buf     bytes.Buffer
-	logFile *os.File
+	mu         sync.Mutex
+	data       []byte
+	baseOffset int64
+	maxBytes   int
+	logFile    *os.File
+}
+
+func newLockedBuffer(maxBytes int, logFile *os.File) *lockedBuffer {
+	return &lockedBuffer{
+		maxBytes: maxBytes,
+		logFile:  logFile,
+	}
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
@@ -106,30 +121,47 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 	if b.logFile != nil {
 		_, _ = b.logFile.Write(p)
 	}
-	return b.buf.Write(p)
+	if b.maxBytes <= 0 {
+		b.data = append(b.data, p...)
+		return len(p), nil
+	}
+	if len(p) >= b.maxBytes {
+		b.baseOffset += int64(len(b.data)) + int64(len(p)-b.maxBytes)
+		b.data = append(b.data[:0], p[len(p)-b.maxBytes:]...)
+		return len(p), nil
+	}
+	b.data = append(b.data, p...)
+	if len(b.data) > b.maxBytes {
+		excess := len(b.data) - b.maxBytes
+		b.baseOffset += int64(excess)
+		copy(b.data, b.data[excess:])
+		b.data = b.data[:b.maxBytes]
+	}
+	return len(p), nil
 }
 
 func (b *lockedBuffer) Bytes() []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make([]byte, b.buf.Len())
-	copy(out, b.buf.Bytes())
+	out := make([]byte, len(b.data))
+	copy(out, b.data)
 	return out
 }
 
 func (b *lockedBuffer) Slice(offset int64, maxBytes int) ([]byte, int64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	data := b.buf.Bytes()
-	total := int64(len(data))
-	if offset < 0 {
-		offset = 0
+	total := b.baseOffset + int64(len(b.data))
+	truncated := false
+	if offset < b.baseOffset {
+		offset = b.baseOffset
+		truncated = true
 	}
 	if offset >= total {
-		return nil, total, false
+		return nil, total, truncated
 	}
-	avail := data[int(offset):]
-	truncated := false
+	rel := int(offset - b.baseOffset)
+	avail := b.data[rel:]
 	if maxBytes > 0 && len(avail) > maxBytes {
 		avail = avail[:maxBytes]
 		truncated = true
@@ -205,7 +237,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	}
 
 	configureProcessGroup(cmd)
-	buf := &lockedBuffer{}
+	buf := newLockedBuffer(maxSyncMemoryBytes, nil)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
@@ -308,7 +340,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	}
 
 	configureProcessGroup(cmd)
-	buf := &lockedBuffer{logFile: logFile}
+	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
