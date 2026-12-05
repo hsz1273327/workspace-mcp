@@ -33,7 +33,7 @@
 - **同步命令执行**：`run_bash`、`run_python`
 - **后台任务管理**：`start_bg`、`poll_bg`、`kill_bg`、`list_bg`
 
-## 5. CI/CD 策略
+## 5. GitHub Actions 自动化策略
 
-- GitHub Actions（`.github/workflows/ci.yml`）仅在推送 `feature` 前缀分支时触发，合并至 `master` 时不触发。
-- 流水线涵盖：`go vet`、带 `-race` 的单元测试、`golangci-lint` 静态检查以及 `linux/amd64`、`linux/arm64`、`darwin/arm64` 交叉编译验证。
+- **功能分支验证（`.github/workflows/feature-test.yml`）**：仅在推送 `feature` 前缀分支（或手动触发）时执行 `go vet`、`go test -race`、`golangci-lint` 与编译检查，合并到 `master` 时不触发。
+- **版本发布（`.github/workflows/release.yml`）**：在发布 GitHub Release（`published`）时触发，自动交叉编译 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64` 产物，注入版本元数据（`ldflags`），打包生成 `checksums.txt` 并上传为 Release 附件。
