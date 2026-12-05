@@ -223,14 +223,17 @@ func audienceMatches(raw json.RawMessage, expected string) bool {
 func (v *CFJWTVerifier) getKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	v.mu.RLock()
 	key, ok := v.keys[kid]
-	fresh := !v.fetchedAt.IsZero() && v.nowFunc().Sub(v.fetchedAt) < v.opts.JWKSRefreshInterval
+	hasFetched := !v.fetchedAt.IsZero()
+	age := v.nowFunc().Sub(v.fetchedAt)
 	v.mu.RUnlock()
-	if ok && fresh {
+	if ok && hasFetched && age < v.opts.JWKSRefreshInterval {
 		return key, nil
 	}
 
 	if err := v.refreshJWKS(ctx); err != nil {
-		if ok {
+		// Allow brief stale-key fallback during transient JWKS outages, then fail closed.
+		maxStale := 2 * v.opts.JWKSRefreshInterval
+		if ok && hasFetched && age <= maxStale {
 			return key, nil
 		}
 		return nil, err

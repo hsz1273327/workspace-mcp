@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -109,9 +110,14 @@ func TestCFJWTVerifierMiddleware(t *testing.T) {
 	const kid = "test-kid-1"
 	const audience = "workspace-mcp-aud"
 
+	var failJWKS atomic.Bool
 	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/cdn-cgi/access/certs" {
 			http.NotFound(w, r)
+			return
+		}
+		if failJWKS.Load() {
+			http.Error(w, "jwks unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		eBytes := big.NewInt(int64(privKey.E)).Bytes()
@@ -131,14 +137,15 @@ func TestCFJWTVerifierMiddleware(t *testing.T) {
 	defer jwksSrv.Close()
 	serverURL := jwksSrv.URL
 
-	fixedNow := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	currentNow := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	verifier, err := NewCFJWTVerifier(AuthOptions{
-		LocalDevBypass: false,
-		TeamDomain:     serverURL,
-		Audience:       audience,
-		ClockSkew:      time.Minute,
-		HTTPClient:     jwksSrv.Client(),
-		Now:            func() time.Time { return fixedNow },
+		LocalDevBypass:      false,
+		TeamDomain:          serverURL,
+		Audience:            audience,
+		ClockSkew:           time.Minute,
+		JWKSRefreshInterval: time.Hour,
+		HTTPClient:          jwksSrv.Client(),
+		Now:                 func() time.Time { return currentNow },
 	})
 	if err != nil {
 		t.Fatalf("NewCFJWTVerifier: %v", err)
@@ -167,8 +174,8 @@ func TestCFJWTVerifierMiddleware(t *testing.T) {
 	validToken := signJWT(map[string]any{
 		"iss": serverURL,
 		"aud": []string{audience},
-		"exp": fixedNow.Add(10 * time.Minute).Unix(),
-		"nbf": fixedNow.Add(-1 * time.Minute).Unix(),
+		"exp": currentNow.Add(10 * time.Minute).Unix(),
+		"nbf": currentNow.Add(-1 * time.Minute).Unix(),
 	})
 	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	req.Header.Set(cfAccessHeader, validToken)
@@ -190,7 +197,7 @@ func TestCFJWTVerifierMiddleware(t *testing.T) {
 	expiredToken := signJWT(map[string]any{
 		"iss": serverURL,
 		"aud": []string{audience},
-		"exp": fixedNow.Add(-5 * time.Minute).Unix(),
+		"exp": currentNow.Add(-5 * time.Minute).Unix(),
 	})
 	reqExp := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	reqExp.Header.Set(cfAccessHeader, expiredToken)
@@ -204,7 +211,7 @@ func TestCFJWTVerifierMiddleware(t *testing.T) {
 	wrongAudToken := signJWT(map[string]any{
 		"iss": serverURL,
 		"aud": []string{"other-aud"},
-		"exp": fixedNow.Add(10 * time.Minute).Unix(),
+		"exp": currentNow.Add(10 * time.Minute).Unix(),
 	})
 	reqAud := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	reqAud.Header.Set(cfAccessHeader, wrongAudToken)
@@ -212,5 +219,21 @@ func TestCFJWTVerifierMiddleware(t *testing.T) {
 	protected.ServeHTTP(recAud, reqAud)
 	if recAud.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for wrong audience, got %d", recAud.Code)
+	}
+
+	// Stale JWKS beyond 2x refresh interval must fail closed when refresh fails
+	failJWKS.Store(true)
+	currentNow = currentNow.Add(3 * time.Hour)
+	freshExpToken := signJWT(map[string]any{
+		"iss": serverURL,
+		"aud": []string{audience},
+		"exp": currentNow.Add(10 * time.Minute).Unix(),
+	})
+	reqStale := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	reqStale.Header.Set(cfAccessHeader, freshExpToken)
+	recStale := httptest.NewRecorder()
+	protected.ServeHTTP(recStale, reqStale)
+	if recStale.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 fail-closed when JWKS is stale beyond grace window, got %d", recStale.Code)
 	}
 }
