@@ -32,6 +32,9 @@ func TestLoadExampleYAMLWithEnvOverrides(t *testing.T) {
 	if len(cfg.Execution.RedactEnvKeys) != 5 {
 		t.Errorf("expected 5 redact_env_keys, got %d (%v)", len(cfg.Execution.RedactEnvKeys), cfg.Execution.RedactEnvKeys)
 	}
+	if cfg.Notifications.Email.SubjectPrefix != "[workspace-mcp]" {
+		t.Errorf("unexpected default subject_prefix: %q", cfg.Notifications.Email.SubjectPrefix)
+	}
 }
 
 func TestValidateSecurityInvariants(t *testing.T) {
@@ -70,6 +73,25 @@ func TestValidateSecurityInvariants(t *testing.T) {
 		cfg.Runtime.DefaultMode = "docker-in-docker"
 		if err := cfg.Validate(); err == nil {
 			t.Fatal("expected validation error for unknown runtime mode")
+		}
+	})
+
+	t.Run("email notification validation enforces fields and header hygiene", func(t *testing.T) {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+		cfg.Notifications.Email.Enabled = true
+		cfg.Notifications.Email.SMTPHost = "smtp.example.com"
+		cfg.Notifications.Email.From = "bot@example.com"
+		cfg.Notifications.Email.To = []string{"user@example.com"}
+		cfg.Notifications.Email.SubjectPrefix = "[gemini-wakeup]"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid email notification config, got: %v", err)
+		}
+
+		cfg.Notifications.Email.SubjectPrefix = "[bad]\r\nBcc: evil@example.com"
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected CRLF in subject_prefix to be rejected")
 		}
 	})
 }

@@ -1,0 +1,263 @@
+package notify
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/smtp"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+)
+
+const (
+	maxEmailOutputTailBytes = 4096
+	maxCommandPreviewChars  = 240
+)
+
+// TaskCompletionEvent carries structured metadata for a finished background task.
+type TaskCompletionEvent struct {
+	TaskID     string
+	Project    string
+	WorkDir    string
+	Command    string
+	Status     string
+	ExitCode   int
+	StartedAt  time.Time
+	FinishedAt time.Time
+	LogPath    string
+	OutputTail string
+}
+
+// Notifier delivers background task completion notifications.
+type Notifier interface {
+	NotifyTaskCompleted(ctx context.Context, event TaskCompletionEvent) error
+}
+
+type smtpSendFunc func(ctx context.Context, addr string, host string, auth smtp.Auth, from string, to []string, msg []byte, implicitTLS bool) error
+
+// EmailNotifier sends plain-text task completion summaries via SMTP.
+type EmailNotifier struct {
+	cfg      config.EmailNotificationConfig
+	statuses map[string]struct{}
+	sendFn   smtpSendFunc
+}
+
+// NewEmailNotifier creates an EmailNotifier from externalized configuration.
+func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error) {
+	if !cfg.Enabled {
+		return nil, errors.New("email notifications are disabled")
+	}
+	cfg.SMTPHost = strings.TrimSpace(cfg.SMTPHost)
+	cfg.From = strings.TrimSpace(sanitizeHeader(cfg.From))
+	cfg.To = sanitizeRecipients(cfg.To)
+	cfg.Username = strings.TrimSpace(cfg.Username)
+	cfg.PasswordEnv = strings.TrimSpace(cfg.PasswordEnv)
+
+	if cfg.SMTPHost == "" || cfg.From == "" || len(cfg.To) == 0 {
+		return nil, errors.New("smtp_host, from, and at least one valid recipient in to are required for email notifications")
+	}
+	if cfg.Username != "" && cfg.PasswordEnv == "" {
+		return nil, errors.New("password_env is required when smtp username is set")
+	}
+	if cfg.SMTPPort <= 0 {
+		cfg.SMTPPort = 587
+	}
+	if cfg.SendTimeout.Duration <= 0 {
+		cfg.SendTimeout.Duration = 15 * time.Second
+	}
+
+	statuses := make(map[string]struct{}, len(cfg.OnStatuses))
+	for _, s := range cfg.OnStatuses {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			statuses[trimmed] = struct{}{}
+		}
+	}
+
+	return &EmailNotifier{
+		cfg:      cfg,
+		statuses: statuses,
+		sendFn:   sendSMTPMessage,
+	}, nil
+}
+
+// NotifyTaskCompleted sends an SMTP email if event.Status matches the configured statuses.
+func (n *EmailNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCompletionEvent) error {
+	if len(n.statuses) > 0 {
+		if _, ok := n.statuses[event.Status]; !ok {
+			return nil
+		}
+	}
+
+	var auth smtp.Auth
+	if n.cfg.Username != "" {
+		pass := os.Getenv(n.cfg.PasswordEnv)
+		if pass == "" {
+			return fmt.Errorf("smtp password env var %q is empty", n.cfg.PasswordEnv)
+		}
+		auth = smtp.PlainAuth("", n.cfg.Username, pass, n.cfg.SMTPHost)
+	}
+
+	subject := n.formatSubject(event)
+	body := formatBody(event)
+	rawMsg := buildRFC822Message(n.cfg.From, n.cfg.To, subject, body)
+
+	sendCtx, cancel := context.WithTimeout(ctx, n.cfg.SendTimeout.Duration)
+	defer cancel()
+
+	addr := net.JoinHostPort(n.cfg.SMTPHost, strconv.Itoa(n.cfg.SMTPPort))
+	return n.sendFn(sendCtx, addr, n.cfg.SMTPHost, auth, n.cfg.From, n.cfg.To, rawMsg, n.cfg.UseImplicitTLS)
+}
+
+func (n *EmailNotifier) formatSubject(event TaskCompletionEvent) string {
+	prefix := sanitizeHeader(strings.TrimSpace(n.cfg.SubjectPrefix))
+	target := sanitizeHeader(strings.TrimSpace(event.Project))
+	if target == "" {
+		target = sanitizeHeader(event.WorkDir)
+	}
+	status := sanitizeHeader(event.Status)
+	taskID := sanitizeHeader(event.TaskID)
+	if prefix == "" {
+		return fmt.Sprintf("[%s] %s (%s)", status, target, taskID)
+	}
+	return fmt.Sprintf("%s [%s] %s (%s)", prefix, status, target, taskID)
+}
+
+func formatBody(event TaskCompletionEvent) string {
+	duration := event.FinishedAt.Sub(event.StartedAt).Round(time.Millisecond)
+	cmdPreview := strings.TrimSpace(event.Command)
+	if len(cmdPreview) > maxCommandPreviewChars {
+		cmdPreview = cmdPreview[:maxCommandPreviewChars] + "..."
+	}
+
+	tail := event.OutputTail
+	if len(tail) > maxEmailOutputTailBytes {
+		tail = tail[len(tail)-maxEmailOutputTailBytes:]
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Task ID:   %s\n", event.TaskID)
+	if event.Project != "" {
+		fmt.Fprintf(&b, "Project:   %s\n", event.Project)
+	}
+	fmt.Fprintf(&b, "WorkDir:   %s\n", event.WorkDir)
+	fmt.Fprintf(&b, "Status:    %s\n", event.Status)
+	fmt.Fprintf(&b, "Exit Code: %d\n", event.ExitCode)
+	fmt.Fprintf(&b, "Duration:  %s\n", duration)
+	fmt.Fprintf(&b, "Command:   %s\n", cmdPreview)
+	if event.LogPath != "" {
+		fmt.Fprintf(&b, "Log Path:  %s\n", event.LogPath)
+	}
+	if strings.TrimSpace(tail) != "" {
+		b.WriteString("\n--- Output Tail ---\n")
+		b.WriteString(tail)
+		if !strings.HasSuffix(tail, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func buildRFC822Message(from string, to []string, subject, body string) []byte {
+	var b strings.Builder
+	fmt.Fprintf(&b, "From: %s\r\n", sanitizeHeader(from))
+	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(sanitizeRecipients(to), ", "))
+	fmt.Fprintf(&b, "Subject: %s\r\n", sanitizeHeader(subject))
+	b.WriteString("MIME-Version: 1.0\r\n")
+	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
+	b.WriteString("\r\n")
+	b.WriteString(body)
+	return []byte(b.String())
+}
+
+func sanitizeHeader(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	return s
+}
+
+func sanitizeRecipients(to []string) []string {
+	out := make([]string, 0, len(to))
+	for _, rcpt := range to {
+		if cleaned := strings.TrimSpace(sanitizeHeader(rcpt)); cleaned != "" {
+			out = append(out, cleaned)
+		}
+	}
+	return out
+}
+
+func sendSMTPMessage(ctx context.Context, addr, host string, auth smtp.Auth, from string, to []string, msg []byte, implicitTLS bool) error {
+	dialer := &net.Dialer{}
+	var conn net.Conn
+	var err error
+
+	tlsCfg := &tls.Config{
+		ServerName: host,
+		MinVersion: tls.VersionTLS12,
+	}
+
+	if implicitTLS {
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
+	if err != nil {
+		return fmt.Errorf("dial smtp %s: %w", addr, err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("create smtp client: %w", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if !implicitTLS {
+		ok, _ := client.Extension("STARTTLS")
+		if !ok {
+			return errors.New("smtp server does not advertise STARTTLS; refusing plaintext delivery")
+		}
+		if err := client.StartTLS(tlsCfg); err != nil {
+			return fmt.Errorf("smtp starttls: %w", err)
+		}
+	}
+
+	if auth != nil {
+		if err := client.Auth(auth); err != nil {
+			return fmt.Errorf("smtp auth: %w", err)
+		}
+	}
+
+	if err := client.Mail(from); err != nil {
+		return fmt.Errorf("smtp MAIL FROM: %w", err)
+	}
+	for _, rcpt := range to {
+		if err := client.Rcpt(rcpt); err != nil {
+			return fmt.Errorf("smtp RCPT TO %q: %w", rcpt, err)
+		}
+	}
+
+	w, err := client.Data()
+	if err != nil {
+		return fmt.Errorf("smtp DATA: %w", err)
+	}
+	if _, err := w.Write(msg); err != nil {
+		_ = w.Close()
+		return fmt.Errorf("smtp write body: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("smtp close data: %w", err)
+	}
+
+	_ = client.Quit()
+	return nil
+}

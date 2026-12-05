@@ -15,6 +15,7 @@ import (
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/mcp"
+	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
@@ -81,6 +82,20 @@ func main() {
 		DefaultBGTimeout:   cfg.Execution.DefaultBGTimeout.Duration,
 		MaxBGTimeout:       cfg.Execution.MaxBGTimeout.Duration,
 	})
+
+	if cfg.Notifications.Email.Enabled {
+		emailNotifier, notifyErr := notify.NewEmailNotifier(cfg.Notifications.Email)
+		if notifyErr != nil {
+			logger.Error("failed to initialize email notifier", "error", notifyErr)
+			os.Exit(1)
+		}
+		taskMgr.SetNotifier(emailNotifier)
+		logger.Info("email task completion notifications enabled",
+			"smtp_host", cfg.Notifications.Email.SMTPHost,
+			"smtp_port", cfg.Notifications.Email.SMTPPort,
+			"subject_prefix", cfg.Notifications.Email.SubjectPrefix,
+		)
+	}
 
 	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
 		Version:   version,

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -144,5 +145,44 @@ func TestBackgroundTaskLifecycleAndKill(t *testing.T) {
 	all := mgr.ListBG()
 	if len(all) != 1 || all[0].ID != info.ID {
 		t.Fatalf("unexpected ListBG result: %+v", all)
+	}
+}
+
+type mockNotifier struct {
+	ch chan notify.TaskCompletionEvent
+}
+
+func (m *mockNotifier) NotifyTaskCompleted(_ context.Context, event notify.TaskCompletionEvent) error {
+	m.ch <- event
+	return nil
+}
+
+func TestWaitBGAndCompletionNotification(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	mn := &mockNotifier{ch: make(chan notify.TaskCompletionEvent, 1)}
+	mgr.SetNotifier(mn)
+
+	info, err := mgr.StartBG(proj, proj, `echo "notify-done"`, 10*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG failed: %v", err)
+	}
+
+	res, err := mgr.WaitBG(context.Background(), info.ID, 0, 1024, 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG failed: %v", err)
+	}
+	if res.Task.Status != BGStatusCompleted || !strings.Contains(res.Output, "notify-done") {
+		t.Fatalf("unexpected WaitBG result: %+v", res)
+	}
+
+	select {
+	case ev := <-mn.ch:
+		if ev.TaskID != info.ID || ev.Status != string(BGStatusCompleted) || !strings.Contains(ev.OutputTail, "notify-done") {
+			t.Fatalf("unexpected notification event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for completion notification")
 	}
 }

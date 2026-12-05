@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -22,6 +24,7 @@ const (
 	maxBGMemoryBytes   = 1024 * 1024     // 1 MiB sliding in-memory window per background task
 	defaultWaitTimeout = 25 * time.Second
 	maxWaitTimeout     = 60 * time.Second
+	notifyTailBytes    = 4096
 )
 
 // Limits bounds sync and background task execution.
@@ -84,9 +87,12 @@ type Manager struct {
 	output *security.OutputProcessor
 	limits Limits
 
-	mu    sync.Mutex
-	tasks map[string]*bgTask
-	seq   atomic.Uint64
+	mu           sync.Mutex
+	tasks        map[string]*bgTask
+	notifier     notify.Notifier
+	shuttingDown bool
+	notifyWG     sync.WaitGroup
+	seq          atomic.Uint64
 }
 
 type bgTask struct {
@@ -150,6 +156,20 @@ func (b *lockedBuffer) Bytes() []byte {
 	return out
 }
 
+func (b *lockedBuffer) Tail(maxBytes int) []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if maxBytes <= 0 || len(b.data) <= maxBytes {
+		out := make([]byte, len(b.data))
+		copy(out, b.data)
+		return out
+	}
+	tail := b.data[len(b.data)-maxBytes:]
+	out := make([]byte, len(tail))
+	copy(out, tail)
+	return out
+}
+
 func (b *lockedBuffer) Slice(offset int64, maxBytes int) ([]byte, int64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -197,6 +217,13 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		limits: limits,
 		tasks:  make(map[string]*bgTask),
 	}
+}
+
+// SetNotifier attaches an optional asynchronous completion notifier for background tasks.
+func (m *Manager) SetNotifier(n notify.Notifier) {
+	m.mu.Lock()
+	m.notifier = n
+	m.mu.Unlock()
 }
 
 // RunBash executes a bash script synchronously inside the bounded workspace directory.
@@ -293,6 +320,10 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	}
 
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("task manager is shutting down")
+	}
 	active := 0
 	for _, t := range m.tasks {
 		t.mu.Lock()
@@ -383,7 +414,6 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 }
 
 func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
-	defer close(bt.doneCh)
 	defer bt.cancel()
 	defer func() {
 		if bt.logFile != nil {
@@ -422,7 +452,38 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	default:
 		bt.info.Status = BGStatusFailed
 	}
+	snap := bt.info
 	bt.mu.Unlock()
+
+	close(bt.doneCh)
+
+	m.mu.Lock()
+	notifier := m.notifier
+	if notifier == nil || m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
+	m.notifyWG.Add(1)
+	m.mu.Unlock()
+
+	event := notify.TaskCompletionEvent{
+		TaskID:     snap.ID,
+		Project:    snap.Project,
+		WorkDir:    snap.WorkDir,
+		Command:    snap.Command,
+		Status:     string(snap.Status),
+		ExitCode:   snap.ExitCode,
+		StartedAt:  snap.StartedAt,
+		FinishedAt: now,
+		LogPath:    snap.LogPath,
+		OutputTail: string(bt.buf.Tail(notifyTailBytes)),
+	}
+	go func() {
+		defer m.notifyWG.Done()
+		if err := notifier.NotifyTaskCompleted(context.Background(), event); err != nil {
+			slog.Warn("failed to deliver task completion notification", "task_id", event.TaskID, "error", err)
+		}
+	}()
 }
 
 // PollBG returns incremental output starting at offset along with the task's current status.
@@ -514,9 +575,10 @@ func (m *Manager) ListBG() []BGTaskInfo {
 	return list
 }
 
-// Shutdown terminates all running background tasks cleanly.
+// Shutdown terminates all running background tasks cleanly and waits briefly for in-flight notifications.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
+	m.shuttingDown = true
 	ids := make([]string, 0, len(m.tasks))
 	for id, bt := range m.tasks {
 		bt.mu.Lock()
@@ -530,6 +592,16 @@ func (m *Manager) Shutdown() {
 
 	for _, id := range ids {
 		_, _ = m.KillBG(id)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		m.notifyWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
 	}
 }
 
