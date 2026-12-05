@@ -1,0 +1,148 @@
+package task
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+func newTestManager(t *testing.T, maxBG int) (*Manager, string) {
+	t.Helper()
+	root := t.TempDir()
+	proj := filepath.Join(root, "demo")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logDir := t.TempDir()
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	output := security.NewOutputProcessor(logDir, 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         maxBG,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+	})
+	return mgr, "demo"
+}
+
+func TestLockedBufferBoundedWindow(t *testing.T) {
+	buf := newLockedBuffer(10, nil)
+	if _, err := buf.Write([]byte("0123456789")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buf.Write([]byte("abcdefghij12345")); err != nil {
+		t.Fatal(err)
+	}
+
+	chunk, next, truncated := buf.Slice(0, 100)
+	if !truncated {
+		t.Fatal("expected truncated=true when offset precedes sliding window")
+	}
+	if string(chunk) != "fghij12345" || next != 25 {
+		t.Fatalf("unexpected slice result: chunk=%q next=%d", string(chunk), next)
+	}
+
+	chunk2, next2, truncated2 := buf.Slice(20, 3)
+	if !truncated2 || string(chunk2) != "123" || next2 != 23 {
+		t.Fatalf("unexpected sub-slice result: chunk=%q next=%d truncated=%v", string(chunk2), next2, truncated2)
+	}
+}
+
+func TestRunBashSuccessAndEnvRedaction(t *testing.T) {
+	t.Setenv("WORKSPACE_TEST_SECRET", "super-secret-value")
+	mgr, proj := newTestManager(t, 4)
+
+	res, err := mgr.RunBash(context.Background(), proj, proj, `echo "hello:$WORKSPACE_TEST_SECRET"`, 5*time.Second)
+	if err != nil {
+		t.Fatalf("RunBash failed: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("expected exit 0, got %d (output=%q)", res.ExitCode, res.Output)
+	}
+	if strings.Contains(res.Output, "super-secret-value") {
+		t.Fatalf("expected sensitive env var to be redacted, got %q", res.Output)
+	}
+	if strings.TrimSpace(res.Output) != "hello:" {
+		t.Errorf("unexpected output: %q", res.Output)
+	}
+}
+
+func TestRunBashTimeoutKillsProcessGroup(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+
+	start := time.Now()
+	res, err := mgr.RunBash(context.Background(), proj, proj, `sleep 30 & wait`, 300*time.Millisecond)
+	if err != nil {
+		t.Fatalf("RunBash returned unexpected error: %v", err)
+	}
+	elapsed := time.Since(start)
+	if !res.TimedOut {
+		t.Fatalf("expected TimedOut=true, got %+v", res)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("expected process group kill to return promptly, took %v", elapsed)
+	}
+}
+
+func TestBackgroundTaskLifecycleAndKill(t *testing.T) {
+	mgr, proj := newTestManager(t, 1)
+	defer mgr.Shutdown()
+
+	info, err := mgr.StartBG(proj, proj, `echo "line1"; sleep 10`, 30*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG failed: %v", err)
+	}
+	if info.Status != BGStatusRunning {
+		t.Fatalf("expected running status, got %q", info.Status)
+	}
+
+	// Concurrency cap = 1 should reject a second concurrent task
+	if _, err := mgr.StartBG(proj, proj, `echo "second"`, 10*time.Second); err == nil {
+		t.Fatal("expected concurrency limit error")
+	}
+
+	// Poll until line1 appears
+	deadline := time.Now().Add(3 * time.Second)
+	var collected string
+	var offset int64
+	for time.Now().Before(deadline) {
+		poll, pollErr := mgr.PollBG(info.ID, offset, 1024)
+		if pollErr != nil {
+			t.Fatalf("PollBG failed: %v", pollErr)
+		}
+		collected += poll.Output
+		offset = poll.NextOffset
+		if strings.Contains(collected, "line1") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(collected, "line1") {
+		t.Fatalf("expected line1 in background output, got %q", collected)
+	}
+
+	killed, err := mgr.KillBG(info.ID)
+	if err != nil {
+		t.Fatalf("KillBG failed: %v", err)
+	}
+	if killed.Status != BGStatusKilled {
+		t.Fatalf("expected killed status, got %q", killed.Status)
+	}
+
+	all := mgr.ListBG()
+	if len(all) != 1 || all[0].ID != info.ID {
+		t.Fatalf("unexpected ListBG result: %+v", all)
+	}
+}
