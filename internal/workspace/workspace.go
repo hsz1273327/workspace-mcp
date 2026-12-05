@@ -239,17 +239,17 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 		"--max-count", strconv.Itoa(maxResults),
 		"--", pattern, searchRoot,
 	)
-	out, err := cmd.Output()
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-			return nil, false
-		}
-		return []SearchMatch{}, true
+		return nil, false
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, false
 	}
 
 	var matches []SearchMatch
-	scanner := bufio.NewScanner(bytes.NewReader(out))
+	reachedLimit := false
+	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -276,10 +276,25 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 			Text: strings.TrimSpace(rest[secondColon+1:]),
 		})
 		if len(matches) >= maxResults {
+			reachedLimit = true
+			cancel()
 			break
 		}
 	}
-	if err := scanner.Err(); err != nil {
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+
+	if reachedLimit {
+		return matches, true
+	}
+	if scanErr != nil {
+		return nil, false
+	}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
+			return []SearchMatch{}, true
+		}
 		return nil, false
 	}
 	return matches, true

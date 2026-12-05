@@ -173,7 +173,7 @@ func runHousekeeping(ctx context.Context, logger *slog.Logger, taskMgr *task.Man
 			}
 			if idleTTL > 0 {
 				if reclaimed := router.ReclaimIdleDevContainers(ctx, idleTTL); len(reclaimed) > 0 {
-					logger.Info("reclaimed idle devcontainers", "count", len(reclaimed), "workspaces", reclaimed)
+					logger.Info("reclaimed idle devcontainers", "count", len(reclaimed))
 				}
 			}
 		}
