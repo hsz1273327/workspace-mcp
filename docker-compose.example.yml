@@ -1,0 +1,54 @@
+# Example Docker Compose deployment for workspace-mcp.
+# Copy .env.example -> .env and config.example.yaml -> config.yaml before starting.
+# Note: inside the container, set server.listen_addr to "0.0.0.0:8080" in config.yaml
+# while keeping host port binding restricted to 127.0.0.1 (or use the tunnel profile).
+
+services:
+  workspace-mcp:
+    image: ${WORKSPACE_MCP_IMAGE:-ghcr.io/hsz1273327/workspace-mcp:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: workspace-mcp
+    restart: unless-stopped
+    command: ["-config", "/etc/workspace-mcp/config.yaml"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      WORKSPACE_MCP_SMTP_PASSWORD: ${WORKSPACE_MCP_SMTP_PASSWORD:-}
+    volumes:
+      - ${WORKSPACE_MCP_HOST_WORKSPACES:-./workspaces}:/workspaces
+      - ./config.yaml:/etc/workspace-mcp/config.yaml:ro
+      - workspace_mcp_logs:/var/log/workspace-mcp/tasks
+    # Align with host UID:GID if your /workspaces directory requires write ownership:
+    # user: "1000:1000"
+    mem_limit: 256m
+    cpus: 2.0
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Optional Cloudflare Tunnel sidecar (start with: docker compose --profile tunnel up -d)
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: workspace-mcp-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      workspace-mcp:
+        condition: service_healthy
+    mem_limit: 128m
+    cpus: 0.5
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  workspace_mcp_logs:
