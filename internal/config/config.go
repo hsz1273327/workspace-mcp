@@ -1,0 +1,413 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Duration wraps time.Duration for human-readable string serialization (e.g. "30s", "5m").
+type Duration struct {
+	time.Duration
+}
+
+// UnmarshalJSON parses a JSON string duration or integer nanoseconds.
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		if strings.TrimSpace(s) == "" {
+			d.Duration = 0
+			return nil
+		}
+		parsed, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("invalid duration %q: %w", s, err)
+		}
+		d.Duration = parsed
+		return nil
+	}
+	var ns int64
+	if err := json.Unmarshal(b, &ns); err == nil {
+		d.Duration = time.Duration(ns)
+		return nil
+	}
+	return fmt.Errorf("invalid duration value: %s", string(b))
+}
+
+// MarshalJSON encodes the duration as a Go duration string.
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(d.Duration.String())
+}
+
+// Config is the root externalized configuration for workspace-mcp.
+type Config struct {
+	Server    ServerConfig    `json:"server"`
+	Auth      AuthConfig      `json:"auth"`
+	Workspace WorkspaceConfig `json:"workspace"`
+	Runtime   RuntimeConfig   `json:"runtime"`
+	Execution ExecutionConfig `json:"execution"`
+	Logging   LoggingConfig   `json:"logging"`
+}
+
+// ServerConfig controls HTTP listener and endpoint settings.
+type ServerConfig struct {
+	ListenAddr   string   `json:"listen_addr"`
+	MCPPath      string   `json:"mcp_path"`
+	HealthPath   string   `json:"health_path"`
+	ReadTimeout  Duration `json:"read_timeout"`
+	WriteTimeout Duration `json:"write_timeout"`
+	IdleTimeout  Duration `json:"idle_timeout"`
+}
+
+// AuthConfig controls Cloudflare Access JWT validation and local development bypass.
+type AuthConfig struct {
+	LocalDevBypass   bool                   `json:"local_dev_bypass"`
+	CloudflareAccess CloudflareAccessConfig `json:"cloudflare_access"`
+}
+
+// CloudflareAccessConfig holds Cloudflare Access JWT validation parameters.
+type CloudflareAccessConfig struct {
+	TeamDomain          string   `json:"team_domain"`
+	Audience            string   `json:"audience"`
+	ClockSkew           Duration `json:"clock_skew"`
+	JWKSRefreshInterval Duration `json:"jwks_refresh_interval"`
+}
+
+// WorkspaceConfig defines the allowed workspace root and optional project allowlist.
+type WorkspaceConfig struct {
+	Root            string   `json:"root"`
+	AllowedProjects []string `json:"allowed_projects"`
+}
+
+// RuntimeConfig controls Direct vs DevContainer execution routing.
+type RuntimeConfig struct {
+	DefaultMode      string                     `json:"default_mode"`
+	DevContainerCLI  string                     `json:"devcontainer_cli"`
+	ProjectOverrides map[string]ProjectOverride `json:"project_overrides"`
+}
+
+// ProjectOverride overrides runtime routing for a specific project directory name.
+type ProjectOverride struct {
+	Mode string `json:"mode"`
+}
+
+// ExecutionConfig bounds command execution timeouts, concurrency, and output sizes.
+type ExecutionConfig struct {
+	DefaultSyncTimeout   Duration `json:"default_sync_timeout"`
+	MaxSyncTimeout       Duration `json:"max_sync_timeout"`
+	MaxBGTasks           int      `json:"max_bg_tasks"`
+	DefaultBGTimeout     Duration `json:"default_bg_timeout"`
+	MaxBGTimeout         Duration `json:"max_bg_timeout"`
+	MaxInlineOutputBytes int      `json:"max_inline_output_bytes"`
+	RedactEnvKeys        []string `json:"redact_env_keys"`
+}
+
+// LoggingConfig configures log verbosity and task log persistence directory.
+type LoggingConfig struct {
+	Level      string `json:"level"`
+	TaskLogDir string `json:"task_log_dir"`
+}
+
+// Default returns a safe baseline configuration with production auth enabled.
+func Default() *Config {
+	return &Config{
+		Server: ServerConfig{
+			ListenAddr:   "127.0.0.1:8080",
+			MCPPath:      "/mcp",
+			HealthPath:   "/healthz",
+			ReadTimeout:  Duration{Duration: 30 * time.Second},
+			WriteTimeout: Duration{Duration: 120 * time.Second},
+			IdleTimeout:  Duration{Duration: 120 * time.Second},
+		},
+		Auth: AuthConfig{
+			LocalDevBypass: false,
+			CloudflareAccess: CloudflareAccessConfig{
+				ClockSkew:           Duration{Duration: time.Minute},
+				JWKSRefreshInterval: Duration{Duration: time.Hour},
+			},
+		},
+		Runtime: RuntimeConfig{
+			DefaultMode:      "auto",
+			DevContainerCLI:  "devcontainer",
+			ProjectOverrides: map[string]ProjectOverride{},
+		},
+		Execution: ExecutionConfig{
+			DefaultSyncTimeout:   Duration{Duration: 30 * time.Second},
+			MaxSyncTimeout:       Duration{Duration: 5 * time.Minute},
+			MaxBGTasks:           8,
+			DefaultBGTimeout:     Duration{Duration: 30 * time.Minute},
+			MaxBGTimeout:         Duration{Duration: 4 * time.Hour},
+			MaxInlineOutputBytes: 32768,
+			RedactEnvKeys:        []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"},
+		},
+		Logging: LoggingConfig{
+			Level: "info",
+		},
+	}
+}
+
+// Load reads configuration from a YAML or JSON file (if path is non-empty),
+// applies environment variable overrides, and validates all security invariants.
+func Load(path string) (*Config, error) {
+	cfg := Default()
+	if strings.TrimSpace(path) != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read config file %q: %w", path, err)
+		}
+		if err := unmarshalConfig(path, raw, cfg); err != nil {
+			return nil, fmt.Errorf("parse config file %q: %w", path, err)
+		}
+	}
+
+	applyEnvOverrides(cfg)
+
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func unmarshalConfig(path string, raw []byte, cfg *Config) error {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".json" {
+		return json.Unmarshal(raw, cfg)
+	}
+	// Support the structured YAML subset used by config.example.yaml without external deps.
+	parsed, err := parseSimpleYAML(string(raw))
+	if err != nil {
+		return err
+	}
+	jsonBytes, err := json.Marshal(parsed)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(jsonBytes, cfg)
+}
+
+func applyEnvOverrides(cfg *Config) {
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LISTEN_ADDR")); v != "" {
+		cfg.Server.ListenAddr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WORKSPACE_ROOT")); v != "" {
+		cfg.Workspace.Root = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Auth.LocalDevBypass = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CF_TEAM_DOMAIN")); v != "" {
+		cfg.Auth.CloudflareAccess.TeamDomain = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CF_AUDIENCE")); v != "" {
+		cfg.Auth.CloudflareAccess.Audience = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_DEFAULT_RUNTIME_MODE")); v != "" {
+		cfg.Runtime.DefaultMode = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_DIR")); v != "" {
+		cfg.Logging.TaskLogDir = v
+	}
+}
+
+// Validate enforces configuration completeness and security invariants.
+func (c *Config) Validate() error {
+	host, _, err := net.SplitHostPort(c.Server.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid server.listen_addr %q: %w", c.Server.ListenAddr, err)
+	}
+
+	if c.Auth.LocalDevBypass {
+		if !isLoopbackHost(host) {
+			return fmt.Errorf("auth.local_dev_bypass=true is only permitted on loopback listen_addr, got host %q", host)
+		}
+	} else {
+		domain := strings.TrimSpace(c.Auth.CloudflareAccess.TeamDomain)
+		aud := strings.TrimSpace(c.Auth.CloudflareAccess.Audience)
+		if domain == "" || !strings.HasPrefix(domain, "https://") {
+			return errors.New("auth.cloudflare_access.team_domain must be an https:// URL when local_dev_bypass is false")
+		}
+		if aud == "" {
+			return errors.New("auth.cloudflare_access.audience is required when local_dev_bypass is false")
+		}
+	}
+
+	if strings.TrimSpace(c.Workspace.Root) == "" {
+		return errors.New("workspace.root is required")
+	}
+
+	if !isValidRuntimeMode(c.Runtime.DefaultMode) {
+		return fmt.Errorf("invalid runtime.default_mode %q (must be auto, direct, or devcontainer)", c.Runtime.DefaultMode)
+	}
+	for proj, ov := range c.Runtime.ProjectOverrides {
+		if !isValidRuntimeMode(ov.Mode) {
+			return fmt.Errorf("invalid runtime.project_overrides[%q].mode %q", proj, ov.Mode)
+		}
+	}
+
+	if c.Execution.DefaultSyncTimeout.Duration <= 0 || c.Execution.MaxSyncTimeout.Duration <= 0 {
+		return errors.New("execution sync timeouts must be positive")
+	}
+	if c.Execution.DefaultSyncTimeout.Duration > c.Execution.MaxSyncTimeout.Duration {
+		return errors.New("execution.default_sync_timeout cannot exceed execution.max_sync_timeout")
+	}
+	if c.Execution.MaxBGTasks <= 0 {
+		return errors.New("execution.max_bg_tasks must be positive")
+	}
+	if c.Execution.DefaultBGTimeout.Duration <= 0 || c.Execution.MaxBGTimeout.Duration <= 0 {
+		return errors.New("execution background timeouts must be positive")
+	}
+	if c.Execution.DefaultBGTimeout.Duration > c.Execution.MaxBGTimeout.Duration {
+		return errors.New("execution.default_bg_timeout cannot exceed execution.max_bg_timeout")
+	}
+	if c.Execution.MaxInlineOutputBytes <= 0 {
+		return errors.New("execution.max_inline_output_bytes must be positive")
+	}
+
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isValidRuntimeMode(mode string) bool {
+	switch mode {
+	case "auto", "direct", "devcontainer":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseSimpleYAML parses the indented YAML mapping/list subset used by workspace-mcp config files.
+func parseSimpleYAML(input string) (map[string]any, error) {
+	lines := strings.Split(strings.ReplaceAll(input, "\r\n", "\n"), "\n")
+	root := map[string]any{}
+
+	type frame struct {
+		indent int
+		m      map[string]any
+		list   *[]any
+		key    string
+		parent map[string]any
+	}
+	stack := []frame{{indent: -1, m: root}}
+
+	for lineNo, rawLine := range lines {
+		line := stripYAMLComment(rawLine)
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		indent := countLeadingSpaces(line)
+		trimmed := strings.TrimSpace(line)
+
+		for len(stack) > 1 && indent <= stack[len(stack)-1].indent {
+			stack = stack[:len(stack)-1]
+		}
+		top := &stack[len(stack)-1]
+
+		if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
+			valStr := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+			val := parseYAMLScalar(valStr)
+			if top.list == nil {
+				// Convert previously created empty placeholder map on parent into a slice.
+				if top.parent == nil || top.key == "" {
+					return nil, fmt.Errorf("line %d: unexpected list item", lineNo+1)
+				}
+				s := []any{val}
+				top.parent[top.key] = s
+				top.list = &s
+				top.m = nil
+			} else {
+				*top.list = append(*top.list, val)
+				top.parent[top.key] = *top.list
+			}
+			continue
+		}
+
+		colonIdx := strings.IndexByte(trimmed, ':')
+		if colonIdx <= 0 {
+			return nil, fmt.Errorf("line %d: expected key: value", lineNo+1)
+		}
+		key := strings.TrimSpace(trimmed[:colonIdx])
+		valPart := strings.TrimSpace(trimmed[colonIdx+1:])
+
+		if top.m == nil {
+			return nil, fmt.Errorf("line %d: cannot add key %q inside list", lineNo+1, key)
+		}
+
+		if valPart == "" {
+			child := map[string]any{}
+			top.m[key] = child
+			stack = append(stack, frame{indent: indent, m: child, key: key, parent: top.m})
+		} else {
+			top.m[key] = parseYAMLScalar(valPart)
+		}
+	}
+
+	return root, nil
+}
+
+func stripYAMLComment(line string) string {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '#':
+			if !inSingle && !inDouble {
+				return line[:i]
+			}
+		}
+	}
+	return line
+}
+
+func countLeadingSpaces(s string) int {
+	n := 0
+	for n < len(s) && s[n] == ' ' {
+		n++
+	}
+	return n
+}
+
+func parseYAMLScalar(s string) any {
+	switch s {
+	case "[]":
+		return []any{}
+	case "{}":
+		return map[string]any{}
+	case "true":
+		return true
+	case "false":
+		return false
+	case "null", "~":
+		return nil
+	}
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return iv
+	}
+	return s
+}
