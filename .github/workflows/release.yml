@@ -1,0 +1,70 @@
+name: Release Cross-Platform Binaries
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Upload Release Assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build & Package Multi-Platform Archives
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          TARGETS=(
+            "linux/amd64"
+            "linux/arm64"
+            "darwin/amd64"
+            "darwin/arm64"
+            "windows/amd64"
+          )
+
+          for target in "${TARGETS[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then
+              EXT=".exe"
+            fi
+
+            STAGE="dist/stage_${GOOS}_${GOARCH}"
+            mkdir -p "$STAGE"
+
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags="-s -w -X main.version=${TAG}" \
+              -o "${STAGE}/workspace-mcp${EXT}" ./cmd/workspace-mcp
+
+            cp [invalid URL] [invalid URL] config.example.yaml "$STAGE/"
+
+            ARCHIVE_BASE="workspace-mcp_${TAG}_${GOOS}_${GOARCH}"
+            if [ "$GOOS" = "windows" ]; then
+              (cd "$STAGE" && zip -q -r "../${ARCHIVE_BASE}.zip" .)
+            else
+              tar -czf "dist/${ARCHIVE_BASE}.tar.gz" -C "$STAGE" .
+            fi
+            rm -rf "$STAGE"
+          done
+
+          (cd dist && sha256sum workspace-mcp_* > checksums.txt)
+
+      - name: Upload Assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/* --clobber
