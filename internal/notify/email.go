@@ -53,8 +53,17 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 	if !cfg.Enabled {
 		return nil, errors.New("email notifications are disabled")
 	}
-	if strings.TrimSpace(cfg.SMTPHost) == "" || len(cfg.To) == 0 || strings.TrimSpace(cfg.From) == "" {
-		return nil, errors.New("smtp_host, from, and to are required for email notifications")
+	cfg.SMTPHost = strings.TrimSpace(cfg.SMTPHost)
+	cfg.From = strings.TrimSpace(sanitizeHeader(cfg.From))
+	cfg.To = sanitizeRecipients(cfg.To)
+	cfg.Username = strings.TrimSpace(cfg.Username)
+	cfg.PasswordEnv = strings.TrimSpace(cfg.PasswordEnv)
+
+	if cfg.SMTPHost == "" || cfg.From == "" || len(cfg.To) == 0 {
+		return nil, errors.New("smtp_host, from, and at least one valid recipient in to are required for email notifications")
+	}
+	if cfg.Username != "" && cfg.PasswordEnv == "" {
+		return nil, errors.New("password_env is required when smtp username is set")
 	}
 	if cfg.SMTPPort <= 0 {
 		cfg.SMTPPort = 587
@@ -86,12 +95,12 @@ func (n *EmailNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCompl
 	}
 
 	var auth smtp.Auth
-	if user := strings.TrimSpace(n.cfg.Username); user != "" {
+	if n.cfg.Username != "" {
 		pass := os.Getenv(n.cfg.PasswordEnv)
 		if pass == "" {
 			return fmt.Errorf("smtp password env var %q is empty", n.cfg.PasswordEnv)
 		}
-		auth = smtp.PlainAuth("", user, pass, n.cfg.SMTPHost)
+		auth = smtp.PlainAuth("", n.cfg.Username, pass, n.cfg.SMTPHost)
 	}
 
 	subject := n.formatSubject(event)
@@ -102,7 +111,7 @@ func (n *EmailNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCompl
 	defer cancel()
 
 	addr := net.JoinHostPort(n.cfg.SMTPHost, strconv.Itoa(n.cfg.SMTPPort))
-	return n.sendFn(sendCtx, addr, n.cfg.SMTPHost, auth, sanitizeHeader(n.cfg.From), sanitizeRecipients(n.cfg.To), rawMsg, n.cfg.UseImplicitTLS)
+	return n.sendFn(sendCtx, addr, n.cfg.SMTPHost, auth, n.cfg.From, n.cfg.To, rawMsg, n.cfg.UseImplicitTLS)
 }
 
 func (n *EmailNotifier) formatSubject(event TaskCompletionEvent) string {

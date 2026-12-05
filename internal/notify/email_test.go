@@ -10,6 +10,30 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
+func TestNewEmailNotifierConstructionValidation(t *testing.T) {
+	_, err := NewEmailNotifier(config.EmailNotificationConfig{
+		Enabled:  true,
+		SMTPHost: "smtp.example.com",
+		From:     "bot@example.com",
+		To:       []string{"   ", "\r\n"},
+	})
+	if err == nil {
+		t.Fatal("expected error when recipient list contains only blank/invalid entries")
+	}
+
+	_, err = NewEmailNotifier(config.EmailNotificationConfig{
+		Enabled:     true,
+		SMTPHost:    "smtp.example.com",
+		Username:    "bot@example.com",
+		PasswordEnv: "",
+		From:        "bot@example.com",
+		To:          []string{"user@example.com"},
+	})
+	if err == nil {
+		t.Fatal("expected error when username is set without password_env")
+	}
+}
+
 func TestEmailNotifierSubjectPrefixAndStatusFiltering(t *testing.T) {
 	t.Setenv("TEST_SMTP_PASS", "app-password")
 
