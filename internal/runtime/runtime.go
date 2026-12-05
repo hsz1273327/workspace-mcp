@@ -141,13 +141,25 @@ func (e *DevContainerExecutor) ReclaimIdle(ctx context.Context, idleTTL time.Dur
 
 	var reclaimed []string
 	for _, dir := range stale {
+		e.mu.Lock()
+		ts, ok := e.lastUsed[dir]
+		stillStale := ok && e.nowFn().Sub(ts) >= idleTTL
+		e.mu.Unlock()
+		if !stillStale {
+			continue
+		}
+
 		if err := e.stopFn(ctx, dir); err == nil {
 			e.mu.Lock()
-			if ts, ok := e.lastUsed[dir]; ok && now.Sub(ts) >= idleTTL {
+			evicted := false
+			if curTS, exists := e.lastUsed[dir]; exists && curTS.Equal(ts) {
 				delete(e.lastUsed, dir)
+				evicted = true
 			}
 			e.mu.Unlock()
-			reclaimed = append(reclaimed, dir)
+			if evicted {
+				reclaimed = append(reclaimed, dir)
+			}
 		}
 	}
 	return reclaimed

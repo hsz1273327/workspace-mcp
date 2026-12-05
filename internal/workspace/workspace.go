@@ -279,6 +279,9 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 			break
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, false
+	}
 	return matches, true
 }
 
