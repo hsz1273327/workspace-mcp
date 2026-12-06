@@ -272,15 +272,25 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	if err != nil {
 		return nil, err
 	}
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 	defer cancel()
 
-	executor := m.router.Resolve(project, resolvedDir)
+	executor := m.router.Resolve(project, repoRoot)
+	slog.Debug("executing sync command",
+		"project", project,
+		"runtime_mode", executor.Mode(),
+		"repo_root", repoRoot,
+		"work_dir", resolvedDir,
+		"command", command,
+	)
+
 	filteredEnv := m.output.FilterEnv(os.Environ())
 	cmd, err := executor.PrepareCommand(execCtx, runtime.CommandSpec{
 		ProjectName: project,
+		RepoRoot:    repoRoot,
 		WorkDir:     resolvedDir,
 		Command:     command,
 		Args:        args,
@@ -323,6 +333,15 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 		return nil, procErr
 	}
 
+	slog.Debug("sync command finished",
+		"task_id", taskID,
+		"project", project,
+		"runtime_mode", executor.Mode(),
+		"exit_code", exitCode,
+		"timed_out", timedOut,
+		"duration_ms", duration.Milliseconds(),
+	)
+
 	return &SyncResult{
 		ExitCode:    exitCode,
 		Output:      inline,
@@ -347,6 +366,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	if err != nil {
 		return nil, err
 	}
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
 	m.mu.Lock()
 	if m.shuttingDown {
@@ -370,10 +390,11 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
 
-	executor := m.router.Resolve(project, resolvedDir)
+	executor := m.router.Resolve(project, repoRoot)
 	filteredEnv := m.output.FilterEnv(os.Environ())
 	cmd, err := executor.PrepareCommand(taskCtx, runtime.CommandSpec{
 		ProjectName: project,
+		RepoRoot:    repoRoot,
 		WorkDir:     resolvedDir,
 		Command:     "bash",
 		Args:        []string{"-c", command},
@@ -413,6 +434,14 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		}
 		return nil, fmt.Errorf("start background command: %w", err)
 	}
+
+	slog.Debug("started background task",
+		"task_id", id,
+		"project", project,
+		"runtime_mode", executor.Mode(),
+		"repo_root", repoRoot,
+		"work_dir", resolvedDir,
+	)
 
 	bt := &bgTask{
 		info: BGTaskInfo{

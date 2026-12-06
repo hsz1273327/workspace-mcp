@@ -4,6 +4,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,6 +29,9 @@ func TestRouterSelectionAndCommandPreparation(t *testing.T) {
 	router := NewRouter(ModeAuto, map[string]Mode{
 		"forced-direct": ModeDirect,
 	}, "devcontainer")
+	router.devContainer.isRunningFn = func(_ context.Context, _ string) (bool, error) {
+		return true, nil
+	}
 
 	execDC := router.Resolve("with-dc", projWithDC)
 	if execDC.Mode() != ModeDevContainer {
@@ -53,6 +59,164 @@ func TestRouterSelectionAndCommandPreparation(t *testing.T) {
 	}
 	if len(cmd.Args) < 6 || cmd.Args[1] != "exec" || cmd.Args[2] != "--workspace-folder" || cmd.Args[3] != projWithDC || cmd.Args[4] != "go" {
 		t.Errorf("unexpected devcontainer command args: %v", cmd.Args)
+	}
+}
+
+func TestDevContainerOnDemandEnsureUpAndReuse(t *testing.T) {
+	execDC := NewDevContainerExecutor("devcontainer")
+
+	var running atomic.Bool
+	var upCalls atomic.Int32
+
+	execDC.isRunningFn = func(_ context.Context, _ string) (bool, error) {
+		return running.Load(), nil
+	}
+	execDC.upFn = func(_ context.Context, _ string) error {
+		upCalls.Add(1)
+		running.Store(true)
+		return nil
+	}
+
+	repoRoot := "/workspaces/github.com/org/demo"
+	// First call: container not running -> must run `up` once before `exec`
+	if _, err := execDC.PrepareCommand(context.Background(), CommandSpec{
+		ProjectName: "github.com/org/demo",
+		RepoRoot:    repoRoot,
+		WorkDir:     repoRoot,
+		Command:     "bash",
+		Args:        []string{"-c", "echo hi"},
+	}); err != nil {
+		t.Fatalf("first PrepareCommand failed: %v", err)
+	}
+	if got := upCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 devcontainer up call on cold start, got %d", got)
+	}
+	if _, ok := execDC.LastUsed(repoRoot); !ok {
+		t.Fatal("expected LastUsed timestamp to be recorded after EnsureUp")
+	}
+
+	// Second call: container already running -> must reuse without calling `up` again
+	if _, err := execDC.PrepareCommand(context.Background(), CommandSpec{
+		ProjectName: "github.com/org/demo",
+		RepoRoot:    repoRoot,
+		WorkDir:     repoRoot,
+		Command:     "bash",
+		Args:        []string{"-c", "echo again"},
+	}); err != nil {
+		t.Fatalf("second PrepareCommand failed: %v", err)
+	}
+	if got := upCalls.Load(); got != 1 {
+		t.Fatalf("expected reuse to skip devcontainer up (still 1 call), got %d", got)
+	}
+}
+
+func TestDevContainerEnsureUpConcurrentSingleFlight(t *testing.T) {
+	execDC := NewDevContainerExecutor("devcontainer")
+
+	var running atomic.Bool
+	var upCalls atomic.Int32
+
+	execDC.isRunningFn = func(_ context.Context, _ string) (bool, error) {
+		return running.Load(), nil
+	}
+	execDC.upFn = func(_ context.Context, _ string) error {
+		upCalls.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		running.Store(true)
+		return nil
+	}
+
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := execDC.PrepareCommand(context.Background(), CommandSpec{
+				ProjectName: "github.com/org/demo",
+				RepoRoot:    "/workspaces/github.com/org/demo",
+				WorkDir:     "/workspaces/github.com/org/demo",
+				Command:     "bash",
+				Args:        []string{"-c", "echo concurrent"},
+			})
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent PrepareCommand failed: %v", err)
+		}
+	}
+	if got := upCalls.Load(); got != 1 {
+		t.Fatalf("expected concurrent startups to serialize into 1 up call, got %d", got)
+	}
+}
+
+func TestDevContainerShellFallbackAndSubdir(t *testing.T) {
+	execDC := NewDevContainerExecutor("devcontainer")
+	execDC.isRunningFn = func(_ context.Context, _ string) (bool, error) {
+		return true, nil
+	}
+
+	repoRoot := "/workspaces/github.com/org/demo"
+	subDir := filepath.Join(repoRoot, "services", "api")
+
+	// Root bash -c wraps with POSIX sh fallback
+	cmdRoot, err := execDC.PrepareCommand(context.Background(), CommandSpec{
+		RepoRoot: repoRoot,
+		WorkDir:  repoRoot,
+		Command:  "bash",
+		Args:     []string{"-c", "echo hello"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand (root bash): %v", err)
+	}
+	wantRoot := []string{
+		"devcontainer", "exec", "--workspace-folder", repoRoot,
+		"sh", "-c", devContainerShellFallbackScript, "_", "echo hello",
+	}
+	if strings.Join(cmdRoot.Args, "\x00") != strings.Join(wantRoot, "\x00") {
+		t.Fatalf("unexpected root bash fallback args:\ngot:  %q\nwant: %q", cmdRoot.Args, wantRoot)
+	}
+
+	// Subdir bash -c targets repoRoot as --workspace-folder and cd's into services/api
+	cmdSub, err := execDC.PrepareCommand(context.Background(), CommandSpec{
+		RepoRoot: repoRoot,
+		WorkDir:  subDir,
+		Command:  "bash",
+		Args:     []string{"-c", "pwd"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand (subdir bash): %v", err)
+	}
+	wantSub := []string{
+		"devcontainer", "exec", "--workspace-folder", repoRoot,
+		"sh", "-c", devContainerSubdirShellFallbackScript, "_", "services/api", "pwd",
+	}
+	if strings.Join(cmdSub.Args, "\x00") != strings.Join(wantSub, "\x00") {
+		t.Fatalf("unexpected subdir bash fallback args:\ngot:  %q\nwant: %q", cmdSub.Args, wantSub)
+	}
+
+	// Subdir non-bash command (e.g. python3) cd's into services/api before exec
+	cmdPy, err := execDC.PrepareCommand(context.Background(), CommandSpec{
+		RepoRoot: repoRoot,
+		WorkDir:  subDir,
+		Command:  "python3",
+		Args:     []string{"-c", "print(1)"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand (subdir python3): %v", err)
+	}
+	wantPy := []string{
+		"devcontainer", "exec", "--workspace-folder", repoRoot,
+		"sh", "-c", devContainerSubdirExecScript, "_", "services/api", "python3", "-c", "print(1)",
+	}
+	if strings.Join(cmdPy.Args, "\x00") != strings.Join(wantPy, "\x00") {
+		t.Fatalf("unexpected subdir python3 args:\ngot:  %q\nwant: %q", cmdPy.Args, wantPy)
 	}
 }
 
