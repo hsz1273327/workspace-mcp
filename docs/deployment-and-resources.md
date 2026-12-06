@@ -6,7 +6,7 @@
 
 | 组件 | 空闲 CPU | 空闲内存 (RSS) | 峰值内存 / 磁盘估算 | 说明 |
 | --- | --- | --- | --- | --- |
-| **`workspace-mcp`（Go 控制面）** | < 0.1% | 12 – 20 MiB | 约 35 – 180 MiB（调用 `devcontainer` CLI 时短暂升高） | `node:22-bookworm-slim` 镜像解压后约 **750 MB**（压缩拉取约 250 MB；内置 `python3`、`git`、`rg`、`docker`/`buildx`/`compose` 与 `@devcontainers/cli`） |
+| **`workspace-mcp`（Go 控制面）** | < 0.1% | 12 – 20 MiB | 约 35 – 180 MiB（调用 `devcontainer` CLI 时短暂升高） | `node:22-bookworm-slim` 镜像解压后约 **820 MB**（压缩拉取约 270 MB；内置 `git`、`git-lfs`、`ssh`、`gh`、`tea`、`python3`、`rg`、`docker`/`buildx`/`compose` 与 `@devcontainers/cli`） |
 | **`dind` Sidecar（`docker:27-dind`）** | < 0.5% | 60 – 100 MiB | 视 Dev Container 数量与独立镜像卷大小而定 | Docker Compose 默认随控制面一同启动，隔离 AI 拉起的 Dev Container |
 | **`cloudflared`（Cloudflare Tunnel，可选）** | < 0.5% | 25 – 45 MiB | 50 – 80 MiB | 负责出站 TLS 隧道与 Access 接入，无需公网开放端口 |
 | **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，默认闲置 `2h` 自动停止回收 |
@@ -38,8 +38,8 @@
 
 | 部署模式 | 路径映射要求 | 隔离性与运维特点 |
 | --- | --- | --- |
-| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持全部 11 个工具（含 `python3` 与 `git` 跨 UID 安全目录）及 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
-| **宿主机原生二进制 + `systemd`** | 直接使用宿主机真实路径 | 内存开销最低、直接复用宿主机现有 Docker 镜像缓存，适合偏爱原生二进制的场景 |
+| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持全部 11 个工具（含 `git`/`git-lfs`/`ssh`/`gh`/`tea`/`python3`）及 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
+| **宿主机原生二进制 + `systemd`** | 直接使用宿主机真实路径 | 单二进制零侵入、内存开销最低、直接复用宿主机现有 Docker 镜像缓存；宿主机缺工具时直接报错，若已配置 SMTP 邮件通知则自动发送缺工具告警 |
 
 > **为什么推荐 DinD Sidecar，而不是将 `docker:dind` 作为基镜像或直接挂载宿主机 `/var/run/docker.sock`（DooD）？**
 > - **对比单容器 `FROM docker:dind`**：Sidecar 模式让 `workspace-mcp` 保持非特权单进程，升级/重启 `workspace-mcp` 时不会把 `dind` 里正在运行的 Dev Container 一起杀掉。
@@ -75,6 +75,8 @@ cp config.example.yaml config.yaml
    - 生产环境填写 `auth.cloudflare_access.team_domain` 与 `audience`（保持 `local_dev_bypass: false`）。
    - **本地免鉴权试跑提示**：安全校验强制禁止在 `0.0.0.0` 上开启 `auth.local_dev_bypass: true`（仅允许回环地址 `127.0.0.1` / `localhost`）。若尚未配置 Cloudflare Access，想在 Docker 中先做本地冒烟测试，可将 `listen_addr` 保持 `"127.0.0.1:8080"` + `local_dev_bypass: true` 并通过 `docker exec workspace-mcp` 在容器内访问 `http://127.0.0.1:8080/mcp`，或直接填写占位 `team_domain`/`audience` 验证 `401` 拦截后再接入真实 Access。
    - `runtime.devcontainer_idle_ttl` 默认为 `"2h"`（最低 `"1h"`，设为 `"0s"` 关闭），一般保持默认即可。
+3. **可选：挂载宿主机 Git / SSH / `gh` / `tea` 凭据**：
+   - 如需在容器内直接执行 `git pull`/`git push`（SSH 私有仓库）或用 `gh`/`tea` 读写工单与里程碑，可在 `docker-compose.example.yml` 中取消注释 `~/.ssh`、`~/.gitconfig`、`~/.config/gh`、`~/.config/tea` 的只读挂载项。
 
 ### 4.3 启动服务
 
@@ -95,10 +97,10 @@ docker compose -f docker-compose.example.yml ps
 # 2. 检查控制面健康端点
 curl -s http://127.0.0.1:8080/healthz
 
-# 3. 确认 workspace-mcp 已通过 TLS 连通 dind 且 devcontainer CLI / python3 可用
+# 3. 确认 workspace-mcp 已通过 TLS 连通 dind 且常用 CLI 均就绪
 docker exec workspace-mcp docker info --format '{{.ServerVersion}}'
 docker exec workspace-mcp devcontainer --version
-docker exec workspace-mcp python3 --version
+docker exec workspace-mcp sh -c 'python3 --version && git --version && git lfs version && gh --version | head -n1 && tea --version'
 ```
 
 若第 3 步均正常输出版本号，即可向包含 `.devcontainer/devcontainer.json` 的仓库发起 `run_bash` 工具调用：首次调用会自动触发 `devcontainer up` 拉起容器（冷启动耗时取决于镜像拉取/构建时间），后续调用自动复用运行中容器。
@@ -139,12 +141,16 @@ docker exec workspace-mcp python3 --version
   ```bash
   docker exec workspace-mcp docker system prune -f
   ```
-- **UID / GID 写入权限对齐**：镜像已内置 `git safe.directory` 配置，默认非 root 用户 `workspace`（UID `10001`）可直接执行 `git_status` 与只读检索；若宿主机 `/srv/workspaces` 属主为 `1000:1000` 且工具需要写入文件，可在 `docker-compose.example.yml` 中取消注释 `user: "1000:1000"`。
+- **UID / GID 写入权限对齐**：镜像默认启用 `GIT_SAFE_DIRECTORY_WILDCARD=true`（安全加固自构建可通过 `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` 关闭），默认非 root 用户 `workspace`（UID `10001`）可直接执行 `git_status` 与只读检索；若宿主机 `/srv/workspaces` 属主为 `1000:1000` 且工具需要写入文件，可在 `docker-compose.example.yml` 中取消注释 `user: "1000:1000"`。
 - **首次冷启动超时**：`run_bash` 默认同步超时为 `30s`；如果项目 `.devcontainer` 首次需要拉取大镜像或执行较长的 `postCreateCommand`，建议首次通过 `start_bg`（默认 `30m` 超时）或在 `run_bash` 中显式传入较大的 `timeout_sec`（如 `300`）完成冷启动预热，后续热调用即可秒级返回。
 
 ## 5. 宿主机原生部署（systemd）
 
-若你希望直接在宿主机运行静态 Go 二进制并复用宿主机现有的 Docker 与 `@devcontainers/cli`（需提前在宿主机安装 Docker 与 `npm i -g @devcontainers/cli`）：
+宿主机原生发布包仅包含 `workspace-mcp` 单一静态二进制，**不会自动向宿主机安装任何第三方工具**。请按需在宿主机自行安装：
+- **基础推荐**：`git`、`git-lfs`、`openssh-client`、`python3`、`ripgrep`（`rg`）
+- **平台协作与 DevContainer**：`gh`（GitHub CLI）、`tea`（Gitea CLI）、Docker 与 `@devcontainers/cli`（`npm i -g @devcontainers/cli`）
+
+当调用工具时若宿主机缺少对应可执行文件（如 `git`、`python3`、`devcontainer` 或脚本返回 `exit_code: 127`），服务会返回明确报错；若已在 `config.yaml` 中启用 `notifications.email`，还会自动向通知收件箱发送缺工具告警邮件。
 
 ```ini
 # /etc/systemd/system/workspace-mcp.service

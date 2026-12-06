@@ -55,6 +55,11 @@ services:
       - ./config.yaml:/etc/workspace-mcp/config.yaml:ro
       - workspace_mcp_logs:/var/log/workspace-mcp/tasks
       - dind_certs_client:/certs/client:ro
+      # Optional: mount host Git / SSH / gh / tea credentials read-only for push/pull & issue/PR CLIs:
+      # - ~/.ssh:/home/workspace/.ssh:ro
+      # - ~/.gitconfig:/home/workspace/.gitconfig:ro
+      # - ~/.config/gh:/home/workspace/.config/gh:ro
+      # - ~/.config/tea:/home/workspace/.config/tea:ro
     # Align with host UID:GID if your /workspaces directory requires write ownership:
     # user: "1000:1000"
     mem_limit: 512m

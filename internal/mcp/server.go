@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os/exec"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -142,6 +143,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in GitStatusInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Workspace.GitStatus(ctx, in.Dir)
 		if err != nil {
+			if errors.Is(err, exec.ErrNotFound) {
+				deps.Tasks.NotifyMissingTool("git_status", in.Dir, "git", err)
+			}
 			return nil, nil, err
 		}
 		deps.Tasks.TouchActivity(in.Dir)

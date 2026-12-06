@@ -421,6 +421,9 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	if err != nil {
 		return nil, err
 	}
+	if _, err := exec.LookPath("git"); err != nil {
+		return nil, fmt.Errorf("required tool %q not found in PATH; install git on the host or use the workspace-mcp Docker image: %w", "git", err)
+	}
 
 	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
