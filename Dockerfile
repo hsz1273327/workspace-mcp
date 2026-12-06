@@ -1,4 +1,4 @@
-# Multi-stage minimal runtime image for workspace-mcp (linux/amd64 & linux/arm64)
+# Multi-stage runtime image for workspace-mcp (linux/amd64 & linux/arm64)
 FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
 
 WORKDIR /src
@@ -13,8 +13,9 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/workspace-mcp ./cmd/workspace-mcp
 
-# Alpine runtime includes bash, git, ripgrep, busybox wget, and CA certs (~25 MiB total)
-# so direct-mode workspace tools and container healthchecks work out of the box.
+# Alpine runtime includes bash, git, ripgrep, docker-cli, docker-cli-compose, nodejs,
+# and @devcontainers/cli so both direct mode and DevContainer orchestration (via a
+# DinD sidecar or external DOCKER_HOST) work out of the box without running as root.
 FROM alpine:3.21
 
 ARG VERSION=dev
@@ -23,7 +24,11 @@ LABEL org.opencontainers.image.title="workspace-mcp" \
       org.opencontainers.image.source="https://github.com/hsz1273327/workspace-mcp" \
       org.opencontainers.image.version="${VERSION}"
 
-RUN apk add --no-cache bash ca-certificates git ripgrep \
+RUN apk add --no-cache bash ca-certificates docker-cli docker-cli-compose git nodejs ripgrep \
+    && apk add --no-cache --virtual .build-deps npm \
+    && npm install -g --no-audit --no-fund @devcontainers/cli \
+    && apk del .build-deps \
+    && rm -rf /root/.npm /tmp/* \
     && adduser -D -u 10001 workspace \
     && mkdir -p /var/log/workspace-mcp/tasks /workspaces \
     && chown -R workspace:workspace /var/log/workspace-mcp /workspaces

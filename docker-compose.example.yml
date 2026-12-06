@@ -1,5 +1,14 @@
 # Example Docker Compose deployment for workspace-mcp.
 # Copy .env.example -> .env and config.example.yaml -> config.yaml before starting.
+#
+# Quick start:
+#   Direct mode only:
+#     docker compose -f docker-compose.example.yml up -d
+#   With isolated DinD sidecar for .devcontainer support (uncomment DOCKER_* in .env first):
+#     docker compose -f docker-compose.example.yml --profile dind up -d
+#   With DinD + Cloudflare Tunnel sidecars:
+#     docker compose -f docker-compose.example.yml --profile dind --profile tunnel up -d
+#
 # Note: inside the container, set server.listen_addr to "0.0.0.0:8080" in config.yaml
 # while keeping host port binding restricted to 127.0.0.1 (or use the tunnel profile).
 
@@ -16,13 +25,17 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       WORKSPACE_MCP_SMTP_PASSWORD: ${WORKSPACE_MCP_SMTP_PASSWORD:-}
+      DOCKER_HOST: ${DOCKER_HOST:-}
+      DOCKER_TLS_VERIFY: ${DOCKER_TLS_VERIFY:-}
+      DOCKER_CERT_PATH: ${DOCKER_CERT_PATH:-}
     volumes:
       - ${WORKSPACE_MCP_HOST_WORKSPACES:-./workspaces}:/workspaces
       - ./config.yaml:/etc/workspace-mcp/config.yaml:ro
       - workspace_mcp_logs:/var/log/workspace-mcp/tasks
+      - dind_certs_client:/certs/client:ro
     # Align with host UID:GID if your /workspaces directory requires write ownership:
     # user: "1000:1000"
-    mem_limit: 256m
+    mem_limit: 512m
     cpus: 2.0
     security_opt:
       - no-new-privileges:true
@@ -33,7 +46,30 @@ services:
       retries: 3
       start_period: 10s
 
-  # Optional Cloudflare Tunnel sidecar (start with: docker compose --profile tunnel up -d)
+  # Optional Docker-in-Docker (DinD) sidecar for isolated .devcontainer execution.
+  # Shares /workspaces with workspace-mcp so the host workspace path can live anywhere
+  # while keeping AI-launched Dev Containers isolated from other host Docker services.
+  dind:
+    image: ${DOCKER_DIND_IMAGE:-docker:27-dind}
+    container_name: workspace-mcp-dind
+    profiles: ["dind"]
+    restart: unless-stopped
+    privileged: true
+    environment:
+      DOCKER_TLS_CERTDIR: /certs
+    volumes:
+      - ${WORKSPACE_MCP_HOST_WORKSPACES:-./workspaces}:/workspaces
+      - dind_certs_ca:/certs/ca
+      - dind_certs_client:/certs/client
+      - dind_data:/var/lib/docker
+    healthcheck:
+      test: ["CMD", "docker", "info"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # Optional Cloudflare Tunnel sidecar (start with: --profile tunnel)
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: workspace-mcp-tunnel
@@ -52,3 +88,6 @@ services:
 
 volumes:
   workspace_mcp_logs:
+  dind_certs_ca:
+  dind_certs_client:
+  dind_data:
