@@ -389,6 +389,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 
 	var waitErr error
 	timedOut := false
+	cleanedUp := false
 	select {
 	case waitErr = <-waitDone:
 	case <-execCtx.Done():
@@ -396,8 +397,18 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 		killProcessGroup(cmd)
 		if executor.Mode() == runtime.ModeDevContainer {
 			m.cleanupDevContainerExec(repoRoot, execID)
+			cleanedUp = true
 		}
 		waitErr = <-waitDone
+	}
+
+	if execCtx.Err() != nil {
+		if !timedOut {
+			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
+		}
+		if !cleanedUp && executor.Mode() == runtime.ModeDevContainer {
+			m.cleanupDevContainerExec(repoRoot, execID)
+		}
 	}
 
 	duration := time.Since(start)
@@ -567,6 +578,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 
 	var waitErr error
 	timedOut := false
+	cleanedUp := false
 	select {
 	case waitErr = <-waitDone:
 	case <-taskCtx.Done():
@@ -574,8 +586,21 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		killProcessGroup(bt.cmd)
 		if bt.info.RuntimeMode == runtime.ModeDevContainer {
 			m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
+			cleanedUp = true
 		}
 		waitErr = <-waitDone
+	}
+
+	bt.mu.Lock()
+	killRequested := bt.killRequested
+	bt.mu.Unlock()
+	if taskCtx.Err() != nil || killRequested {
+		if !timedOut {
+			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
+		}
+		if !cleanedUp && bt.info.RuntimeMode == runtime.ModeDevContainer {
+			m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
+		}
 	}
 
 	now := time.Now()
