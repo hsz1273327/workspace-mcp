@@ -13,10 +13,13 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/workspace-mcp ./cmd/workspace-mcp
 
-# Alpine runtime includes bash, git, ripgrep, docker-cli (with buildx and compose plugins),
-# nodejs, and @devcontainers/cli so DevContainer orchestration via the DinD sidecar works
-# out of the box without running workspace-mcp as root.
-FROM alpine:3.21
+# Official multi-arch Docker CLI image (provides docker, buildx, and compose plugins)
+FROM docker:27-cli AS docker-cli
+
+# Debian bookworm-slim (glibc) runtime with Node.js LTS, @devcontainers/cli, Docker CLI,
+# bash, git, ripgrep, and wget so DevContainer orchestration works reliably across amd64/arm64
+# without musl native-module compilation issues.
+FROM node:22-bookworm-slim
 
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="workspace-mcp" \
@@ -24,15 +27,17 @@ LABEL org.opencontainers.image.title="workspace-mcp" \
       org.opencontainers.image.source="https://github.com/hsz1273327/workspace-mcp" \
       org.opencontainers.image.version="${VERSION}"
 
-RUN apk add --no-cache bash ca-certificates docker-cli docker-cli-buildx docker-cli-compose git nodejs ripgrep \
-    && apk add --no-cache --virtual .build-deps npm \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git ripgrep wget \
     && npm install -g --no-audit --no-fund @devcontainers/cli \
-    && apk del .build-deps \
-    && rm -rf /root/.npm /tmp/* \
-    && adduser -D -u 10001 workspace \
+    && npm cache clean --force \
+    && rm -rf /var/lib/apt/lists/* /root/.npm /tmp/* \
+    && useradd -m -u 10001 -s /bin/bash workspace \
     && mkdir -p /var/log/workspace-mcp/tasks /workspaces \
     && chown -R workspace:workspace /var/log/workspace-mcp /workspaces
 
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
 COPY --from=builder /out/workspace-mcp /usr/local/bin/workspace-mcp
 
 USER workspace

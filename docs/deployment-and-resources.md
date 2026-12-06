@@ -6,7 +6,7 @@
 
 | 组件 | 空闲 CPU | 空闲内存 (RSS) | 峰值内存 / 磁盘估算 | 说明 |
 | --- | --- | --- | --- | --- |
-| **`workspace-mcp`（Go 控制面）** | < 0.1% | 12 – 20 MiB | 约 35 – 180 MiB（调用 `devcontainer` CLI 时短暂升高） | 镜像约 160 MiB（含 `docker-cli`、`nodejs`、`@devcontainers/cli`） |
+| **`workspace-mcp`（Go 控制面）** | < 0.1% | 12 – 20 MiB | 约 35 – 180 MiB（调用 `devcontainer` CLI 时短暂升高） | `node:22-bookworm-slim` 镜像约 250 MiB（内置 `docker`/`buildx`/`compose` 与 `@devcontainers/cli`） |
 | **`dind` Sidecar（`docker:27-dind`）** | < 0.5% | 60 – 100 MiB | 视 Dev Container 数量与独立镜像卷大小而定 | Docker Compose 默认随控制面一同启动，隔离 AI 拉起的 Dev Container |
 | **`cloudflared`（Cloudflare Tunnel，可选）** | < 0.5% | 25 – 45 MiB | 50 – 80 MiB | 负责出站 TLS 隧道与 Access 接入，无需公网开放端口 |
 | **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，建议启用 `devcontainer_idle_ttl` 自动回收 |
@@ -67,7 +67,7 @@ cp config.example.yaml config.yaml
 1. **编辑 `.env`**：
    - 设置 `WORKSPACE_MCP_HOST_WORKSPACES=/srv/workspaces`（可指向宿主机任意目录，无需与容器内 `/workspaces` 同名）。
    - 如需在国内网络加速拉取镜像，可将 `WORKSPACE_MCP_IMAGE` 与 `DOCKER_DIND_IMAGE` 切换为对应镜像站前缀（如 `ghcr.nju.edu.cn/hsz1273327/workspace-mcp:latest`）。
-   - `DOCKER_HOST` / `DOCKER_TLS_VERIFY` / `DOCKER_CERT_PATH` 已在 `docker-compose.example.yml` 中默认指向 `dind` Sidecar，无需额外配置。
+   - `DOCKER_HOST` / `DOCKER_TLS_VERIFY` / `DOCKER_CERT_PATH` 已在 `docker-compose.example.yml` 中默认指向 `dind` Sidecar（并在 `.env.example` 中以注释列出默认值），一般无需修改。
 2. **编辑 `config.yaml`**：
    - 容器内监听地址必须设为 `server.listen_addr: "0.0.0.0:8080"`（宿主机端口已在 `docker-compose.example.yml` 中限定仅绑定 `127.0.0.1:8080`）。
    - 保持 `workspace.root: "/workspaces"`。

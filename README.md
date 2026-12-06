@@ -32,7 +32,7 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 │   ├── security/                   # Cloudflare Access JWT auth, path guard & output redaction
 │   ├── task/                       # Sync execution, background tasks, retention & log GC
 │   └── workspace/                  # <host>/<owner>/<repo> discovery, file reading, rg search & Git status
-├── Dockerfile                      # Multi-stage Alpine image (includes docker-cli & @devcontainers/cli)
+├── Dockerfile                      # Multi-stage Debian slim image (Docker CLI + @devcontainers/cli)
 ├── docker-compose.example.yml      # Sanitized Docker Compose (built-in DinD + optional cloudflared)
 ├── config.example.yaml             # Sanitized configuration template
 ├── .env.example                    # Sanitized environment template for Compose

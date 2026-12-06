@@ -32,7 +32,7 @@
 │   ├── security/                   # Cloudflare Access JWT 鉴权、路径守卫与输出脱敏
 │   ├── task/                       # 同步执行、后台任务、历史淘汰与过期日志清理
 │   └── workspace/                  # <host>/<owner>/<repo> 发现、文件读取、ripgrep 检索与 Git 状态
-├── Dockerfile                      # 多阶段 Alpine 镜像（内置 docker-cli 与 @devcontainers/cli）
+├── Dockerfile                      # 多阶段 Debian slim 镜像（内置 Docker CLI 与 @devcontainers/cli）
 ├── docker-compose.example.yml      # 脱敏 Docker Compose 编排模板（内置 DinD + 可选 cloudflared）
 ├── config.example.yaml             # 脱敏配置模板
 ├── .env.example                    # 脱敏环境变量模板
