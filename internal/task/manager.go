@@ -91,6 +91,7 @@ type Manager struct {
 
 	mu           sync.Mutex
 	tasks        map[string]*bgTask
+	activeSync   map[string]int
 	notifier     notify.Notifier
 	shuttingDown bool
 	notifyWG     sync.WaitGroup
@@ -217,11 +218,12 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		limits.MaxBGTimeout = 4 * time.Hour
 	}
 	return &Manager{
-		guard:  guard,
-		router: router,
-		output: output,
-		limits: limits,
-		tasks:  make(map[string]*bgTask),
+		guard:      guard,
+		router:     router,
+		output:     output,
+		limits:     limits,
+		tasks:      make(map[string]*bgTask),
+		activeSync: make(map[string]int),
 	}
 }
 
@@ -230,6 +232,42 @@ func (m *Manager) SetNotifier(n notify.Notifier) {
 	m.mu.Lock()
 	m.notifier = n
 	m.mu.Unlock()
+}
+
+// ActiveRepoRoots returns the set of canonical repository root paths that currently have
+// at least one running synchronous command or background task.
+func (m *Manager) ActiveRepoRoots() map[string]struct{} {
+	active := make(map[string]struct{})
+	m.mu.Lock()
+	for repoRoot, count := range m.activeSync {
+		if count > 0 {
+			active[repoRoot] = struct{}{}
+		}
+	}
+	for _, bt := range m.tasks {
+		bt.mu.Lock()
+		if bt.info.Status == BGStatusRunning && bt.repoRoot != "" {
+			active[bt.repoRoot] = struct{}{}
+		}
+		bt.mu.Unlock()
+	}
+	m.mu.Unlock()
+	return active
+}
+
+// TouchActivity refreshes the idle timestamp of an already-tracked Dev Container when
+// read-only workspace tools (read_file, search_code, git_status) access target.
+func (m *Manager) TouchActivity(target string) {
+	resolved, err := m.guard.Resolve(target)
+	if err != nil {
+		return
+	}
+	proj := m.guard.ProjectID(resolved)
+	if proj == "" {
+		return
+	}
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
+	m.router.TouchDevContainerIfTracked(repoRoot)
 }
 
 // RunBash executes a shell script synchronously inside a <host>/<owner>/<repo> directory.
@@ -276,6 +314,19 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 		return nil, err
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
+
+	m.mu.Lock()
+	m.activeSync[repoRoot]++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.activeSync[repoRoot]--
+		if m.activeSync[repoRoot] <= 0 {
+			delete(m.activeSync, repoRoot)
+		}
+		m.mu.Unlock()
+		m.router.TouchDevContainerIfTracked(repoRoot)
+	}()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
@@ -520,6 +571,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	bt.mu.Unlock()
 
 	close(bt.doneCh)
+	m.router.TouchDevContainerIfTracked(bt.repoRoot)
 
 	slog.Debug("background task finished",
 		"task_id", snap.ID,
@@ -652,6 +704,8 @@ func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, er
 	if !ok {
 		return nil, fmt.Errorf("background task %q not found", id)
 	}
+
+	m.router.TouchDevContainerIfTracked(bt.repoRoot)
 
 	if maxBytes <= 0 {
 		maxBytes = 32768

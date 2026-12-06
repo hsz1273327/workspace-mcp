@@ -220,23 +220,48 @@ func TestDevContainerShellFallbackAndSubdir(t *testing.T) {
 	}
 }
 
-func TestDevContainerReclaimIdle(t *testing.T) {
+func TestDevContainerReclaimIdleActiveExemptionAndRestart(t *testing.T) {
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	execDC := NewDevContainerExecutor("devcontainer")
 	execDC.nowFn = func() time.Time { return now }
 
+	running := map[string]bool{
+		"/workspaces/old":    true,
+		"/workspaces/busy":   true,
+		"/workspaces/recent": true,
+	}
+	var upCalls atomic.Int32
+	execDC.isRunningFn = func(_ context.Context, folder string) (bool, error) {
+		return running[folder], nil
+	}
+	execDC.upFn = func(_ context.Context, folder string) error {
+		upCalls.Add(1)
+		running[folder] = true
+		return nil
+	}
+
 	var stopped []string
 	execDC.stopFn = func(_ context.Context, workDir string) error {
 		stopped = append(stopped, workDir)
+		running[workDir] = false
 		return nil
 	}
 
 	execDC.Touch("/workspaces/old")
+	execDC.Touch("/workspaces/busy")
 	now = now.Add(90 * time.Minute)
 	execDC.Touch("/workspaces/recent")
+	// TouchIfTracked ignores untracked repos and refreshes tracked repos
+	execDC.TouchIfTracked("/workspaces/untracked")
+	if _, ok := execDC.LastUsed("/workspaces/untracked"); ok {
+		t.Fatal("TouchIfTracked must not start tracking untracked workspaces")
+	}
 	now = now.Add(45 * time.Minute)
 
-	reclaimed := execDC.ReclaimIdle(context.Background(), 2*time.Hour)
+	active := map[string]struct{}{
+		"/workspaces/busy": {},
+	}
+	reclaimed := execDC.ReclaimIdle(context.Background(), 2*time.Hour, active)
 	if len(reclaimed) != 1 || reclaimed[0] != "/workspaces/old" {
 		t.Fatalf("expected only /workspaces/old reclaimed, got %v", reclaimed)
 	}
@@ -246,7 +271,23 @@ func TestDevContainerReclaimIdle(t *testing.T) {
 	if _, ok := execDC.LastUsed("/workspaces/old"); ok {
 		t.Error("expected reclaimed workspace to be evicted from lastUsed")
 	}
+	if _, ok := execDC.LastUsed("/workspaces/busy"); !ok {
+		t.Error("expected active-task workspace to remain tracked and exempted from reclaim")
+	}
 	if _, ok := execDC.LastUsed("/workspaces/recent"); !ok {
 		t.Error("expected recent workspace to remain tracked")
+	}
+
+	// Next command on reclaimed repo must automatically trigger `devcontainer up` again
+	if _, err := execDC.PrepareCommand(context.Background(), CommandSpec{
+		RepoRoot: "/workspaces/old",
+		WorkDir:  "/workspaces/old",
+		Command:  "bash",
+		Args:     []string{"-c", "echo restarted"},
+	}); err != nil {
+		t.Fatalf("PrepareCommand after reclaim failed: %v", err)
+	}
+	if got := upCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 devcontainer up restart call after reclaim, got %d", got)
 	}
 }

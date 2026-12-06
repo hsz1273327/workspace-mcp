@@ -23,6 +23,9 @@ func TestLoadExampleYAMLWithEnvOverrides(t *testing.T) {
 	if cfg.Workspace.Root != "/workspaces" {
 		t.Errorf("unexpected workspace.root: %q", cfg.Workspace.Root)
 	}
+	if cfg.Runtime.DevContainerIdleTTL.Duration != 2*time.Hour {
+		t.Errorf("unexpected default devcontainer_idle_ttl: %v", cfg.Runtime.DevContainerIdleTTL.Duration)
+	}
 	if cfg.Execution.DefaultSyncTimeout.Duration != 30*time.Second {
 		t.Errorf("unexpected default_sync_timeout: %v", cfg.Execution.DefaultSyncTimeout.Duration)
 	}
@@ -73,6 +76,27 @@ func TestValidateSecurityInvariants(t *testing.T) {
 		cfg.Runtime.DefaultMode = "docker-in-docker"
 		if err := cfg.Validate(); err == nil {
 			t.Fatal("expected validation error for unknown runtime mode")
+		}
+	})
+
+	t.Run("devcontainer idle ttl allows 0s or >=1h and rejects shorter positive durations", func(t *testing.T) {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+
+		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: 0}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected 0s (disabled) to be valid, got: %v", err)
+		}
+
+		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: 30 * time.Minute}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected devcontainer_idle_ttl < 1h to be rejected")
+		}
+
+		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: time.Hour}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected 1h to be valid, got: %v", err)
 		}
 	})
 

@@ -160,7 +160,7 @@ func Default() *Config {
 		Runtime: RuntimeConfig{
 			DefaultMode:         "auto",
 			DevContainerCLI:     "devcontainer",
-			DevContainerIdleTTL: Duration{Duration: 0},
+			DevContainerIdleTTL: Duration{Duration: 2 * time.Hour},
 			ProjectOverrides:    map[string]ProjectOverride{},
 		},
 		Execution: ExecutionConfig{
@@ -357,6 +357,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Runtime.DevContainerIdleTTL.Duration < 0 {
 		return errors.New("runtime.devcontainer_idle_ttl cannot be negative")
+	}
+	if c.Runtime.DevContainerIdleTTL.Duration > 0 && c.Runtime.DevContainerIdleTTL.Duration < time.Hour {
+		return errors.New("runtime.devcontainer_idle_ttl must be 0s (disabled) or at least 1h")
 	}
 	for proj, ov := range c.Runtime.ProjectOverrides {
 		if !isValidRuntimeMode(ov.Mode) {

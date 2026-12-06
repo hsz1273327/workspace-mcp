@@ -48,9 +48,9 @@ runtime:
   default_mode: "auto"
   # devcontainer CLI 可执行文件名或绝对路径（默认 "devcontainer"）
   devcontainer_cli: "devcontainer"
-  # 空闲 Dev Container 自动回收阈值；"0s" 表示关闭，家庭服务器建议设为 "2h"
+  # 空闲 Dev Container 自动回收阈值；默认 "2h"，启用时最低允许 "1h"，设为 "0s" 表示关闭回收
   # 环境变量覆盖: WORKSPACE_MCP_DEVCONTAINER_IDLE_TTL
-  devcontainer_idle_ttl: "0s"
+  devcontainer_idle_ttl: "2h"
   # 按规范项目标识 (<host>/<owner>/<repo>) 覆盖执行策略（可选: auto | direct | devcontainer）
   project_overrides: {}
   #   github.com/example-org/demo:
