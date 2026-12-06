@@ -56,6 +56,15 @@ type RunCommandInput struct {
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
 }
 
+// RunControlCLIInput is the input schema for run_control_cli.
+type RunControlCLIInput struct {
+	Project    string   `json:"project,omitempty" jsonschema:"Optional canonical project ID (<host>/<owner>/<repo>); auto-derived from work_dir if omitted"`
+	WorkDir    string   `json:"work_dir" jsonschema:"Working directory relative to workspace root (<host>/<owner>/<repo>/...)"`
+	CLI        string   `json:"cli" jsonschema:"Control-plane CLI binary to run outside DevContainer (must be one of: gh, tea, git)"`
+	Args       []string `json:"args" jsonschema:"Argument array passed directly to the CLI without shell interpretation"`
+	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
+}
+
 // StartBGInput is the input schema for start_bg.
 type StartBGInput struct {
 	Project    string `json:"project,omitempty" jsonschema:"Optional canonical project ID (<host>/<owner>/<repo>); auto-derived from work_dir if omitted"`
@@ -154,7 +163,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_bash",
-		Description: "Run a bash script synchronously inside a <host>/<owner>/<repo> directory with timeout, process-group cleanup, and output truncation.",
+		Description: "Run a bash script synchronously inside a <host>/<owner>/<repo> directory with timeout, process-group cleanup, and output truncation. Direct invocation of gh or tea is forbidden here; use run_control_cli instead.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.RunBash(ctx, in.Project, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
@@ -175,8 +184,19 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "run_control_cli",
+		Description: "Run a whitelisted control-plane CLI (gh, tea, or git) directly outside DevContainer using an argument array (no shell), reusing control-plane credentials and safe.directory.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunControlCLIInput) (*sdkmcp.CallToolResult, any, error) {
+		res, err := deps.Tasks.RunControlCLI(ctx, in.Project, in.WorkDir, in.CLI, in.Args, time.Duration(in.TimeoutSec)*time.Second)
+		if err != nil {
+			return nil, nil, err
+		}
+		return jsonToolResult(res)
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "start_bg",
-		Description: "Start a long-running shell command in the background inside a <host>/<owner>/<repo> directory with its own process group and persistent log file.",
+		Description: "Start a long-running shell command in the background inside a <host>/<owner>/<repo> directory with its own process group and persistent log file. Direct invocation of gh or tea is forbidden here; use run_control_cli instead.",
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in StartBGInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.StartBG(in.Project, in.WorkDir, in.Command, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
