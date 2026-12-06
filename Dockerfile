@@ -13,9 +13,9 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/workspace-mcp ./cmd/workspace-mcp
 
-# Alpine runtime includes bash, git, ripgrep, docker-cli, docker-cli-compose, nodejs,
-# and @devcontainers/cli so both direct mode and DevContainer orchestration (via a
-# DinD sidecar or external DOCKER_HOST) work out of the box without running as root.
+# Alpine runtime includes bash, git, ripgrep, docker-cli (with buildx and compose plugins),
+# nodejs, and @devcontainers/cli so DevContainer orchestration via the DinD sidecar works
+# out of the box without running workspace-mcp as root.
 FROM alpine:3.21
 
 ARG VERSION=dev
@@ -24,7 +24,7 @@ LABEL org.opencontainers.image.title="workspace-mcp" \
       org.opencontainers.image.source="https://github.com/hsz1273327/workspace-mcp" \
       org.opencontainers.image.version="${VERSION}"
 
-RUN apk add --no-cache bash ca-certificates docker-cli docker-cli-compose git nodejs ripgrep \
+RUN apk add --no-cache bash ca-certificates docker-cli docker-cli-buildx docker-cli-compose git nodejs ripgrep \
     && apk add --no-cache --virtual .build-deps npm \
     && npm install -g --no-audit --no-fund @devcontainers/cli \
     && apk del .build-deps \
