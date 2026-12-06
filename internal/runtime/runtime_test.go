@@ -220,6 +220,57 @@ func TestDevContainerShellFallbackAndSubdir(t *testing.T) {
 	}
 }
 
+func TestDevContainerExecIDInjectionAndCleanup(t *testing.T) {
+	router := NewRouter(ModeDevContainer, nil, "devcontainer")
+	router.devContainer.isRunningFn = func(_ context.Context, _ string) (bool, error) {
+		return true, nil
+	}
+
+	var cleanedFolder, cleanedID string
+	var cleanupCalls int
+	router.devContainer.cleanupExecFn = func(_ context.Context, workspaceFolder, execID string) error {
+		cleanupCalls++
+		cleanedFolder = workspaceFolder
+		cleanedID = execID
+		return nil
+	}
+
+	repoRoot := "/workspaces/github.com/org/demo"
+	cmd, err := router.Resolve("github.com/org/demo", repoRoot).PrepareCommand(context.Background(), CommandSpec{
+		RepoRoot: repoRoot,
+		WorkDir:  repoRoot,
+		ExecID:   "bg-1-999",
+		Command:  "bash",
+		Args:     []string{"-c", "sleep 60"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand with ExecID failed: %v", err)
+	}
+	want := []string{
+		"devcontainer", "exec", "--workspace-folder", repoRoot,
+		"--remote-env", "WORKSPACE_MCP_EXEC_ID=bg-1-999",
+		"sh", "-c", devContainerShellFallbackScript, "_", "sleep 60",
+	}
+	if strings.Join(cmd.Args, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("unexpected exec args with ExecID:\ngot:  %q\nwant: %q", cmd.Args, want)
+	}
+
+	// Empty execID should be a no-op
+	if err := router.CleanupDevContainerExecution(context.Background(), repoRoot, ""); err != nil {
+		t.Fatalf("CleanupDevContainerExecution(empty) failed: %v", err)
+	}
+	if cleanupCalls != 0 {
+		t.Fatalf("expected 0 cleanup calls for empty execID, got %d", cleanupCalls)
+	}
+
+	if err := router.CleanupDevContainerExecution(context.Background(), repoRoot, "bg-1-999"); err != nil {
+		t.Fatalf("CleanupDevContainerExecution failed: %v", err)
+	}
+	if cleanupCalls != 1 || cleanedFolder != repoRoot || cleanedID != "bg-1-999" {
+		t.Fatalf("unexpected cleanup invocation: calls=%d folder=%q id=%q", cleanupCalls, cleanedFolder, cleanedID)
+	}
+}
+
 func TestDevContainerReclaimIdleActiveExemptionAndRestart(t *testing.T) {
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	execDC := NewDevContainerExecutor("devcontainer")

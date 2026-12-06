@@ -101,6 +101,7 @@ type Manager struct {
 type bgTask struct {
 	info          BGTaskInfo
 	repoRoot      string
+	execID        string
 	cmd           *exec.Cmd
 	cancel        context.CancelFunc
 	buf           *lockedBuffer
@@ -304,6 +305,18 @@ func (m *Manager) resolveCanonicalProject(project, workDir, resolvedDir string) 
 	return derived, nil
 }
 
+func (m *Manager) cleanupDevContainerExec(repoRoot, execID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := m.router.CleanupDevContainerExecution(cleanupCtx, repoRoot, execID); err != nil {
+		slog.Debug("failed to clean up in-container processes",
+			"repo_root", repoRoot,
+			"exec_id", execID,
+			"error", err,
+		)
+	}
+}
+
 func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration) (*SyncResult, error) {
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
@@ -332,8 +345,12 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 	defer cancel()
 
+	taskID := fmt.Sprintf("sync-%d", m.seq.Add(1))
+	execID := fmt.Sprintf("%s-%d", taskID, time.Now().UnixNano())
+
 	executor := m.router.Resolve(project, repoRoot)
 	slog.Debug("executing sync command",
+		"task_id", taskID,
 		"project", project,
 		"runtime_mode", executor.Mode(),
 		"repo_root", repoRoot,
@@ -346,6 +363,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 		ProjectName: project,
 		RepoRoot:    repoRoot,
 		WorkDir:     resolvedDir,
+		ExecID:      execID,
 		Command:     command,
 		Args:        args,
 		Env:         filteredEnv,
@@ -371,17 +389,30 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 
 	var waitErr error
 	timedOut := false
+	cleanedUp := false
 	select {
 	case waitErr = <-waitDone:
 	case <-execCtx.Done():
 		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
 		killProcessGroup(cmd)
+		if executor.Mode() == runtime.ModeDevContainer {
+			m.cleanupDevContainerExec(repoRoot, execID)
+			cleanedUp = true
+		}
 		waitErr = <-waitDone
+	}
+
+	if execCtx.Err() != nil {
+		if !timedOut {
+			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
+		}
+		if !cleanedUp && executor.Mode() == runtime.ModeDevContainer {
+			m.cleanupDevContainerExec(repoRoot, execID)
+		}
 	}
 
 	duration := time.Since(start)
 	exitCode := extractExitCode(waitErr)
-	taskID := fmt.Sprintf("sync-%d", m.seq.Add(1))
 	inline, truncated, logPath, procErr := m.output.Process(taskID, buf.Bytes())
 	if procErr != nil {
 		return nil, procErr
@@ -445,12 +476,16 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
 
+	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
+	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
+
 	executor := m.router.Resolve(project, repoRoot)
 	filteredEnv := m.output.FilterEnv(os.Environ())
 	cmd, err := executor.PrepareCommand(taskCtx, runtime.CommandSpec{
 		ProjectName: project,
 		RepoRoot:    repoRoot,
 		WorkDir:     resolvedDir,
+		ExecID:      execID,
 		Command:     "bash",
 		Args:        []string{"-c", command},
 		Env:         filteredEnv,
@@ -460,7 +495,6 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		return nil, err
 	}
 
-	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
 	var logFile *os.File
 	var logPath string
 	if logDir := m.output.LogDir(); logDir != "" {
@@ -510,6 +544,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			RuntimeMode: executor.Mode(),
 		},
 		repoRoot: repoRoot,
+		execID:   execID,
 		cmd:      cmd,
 		cancel:   cancel,
 		buf:      buf,
@@ -543,12 +578,29 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 
 	var waitErr error
 	timedOut := false
+	cleanedUp := false
 	select {
 	case waitErr = <-waitDone:
 	case <-taskCtx.Done():
 		timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		killProcessGroup(bt.cmd)
+		if bt.info.RuntimeMode == runtime.ModeDevContainer {
+			m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
+			cleanedUp = true
+		}
 		waitErr = <-waitDone
+	}
+
+	bt.mu.Lock()
+	killRequested := bt.killRequested
+	bt.mu.Unlock()
+	if taskCtx.Err() != nil || killRequested {
+		if !timedOut {
+			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
+		}
+		if !cleanedUp && bt.info.RuntimeMode == runtime.ModeDevContainer {
+			m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
+		}
 	}
 
 	now := time.Now()

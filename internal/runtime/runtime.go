@@ -26,6 +26,8 @@ const (
 	ModeDevContainer Mode = "devcontainer"
 )
 
+const devContainerExecIDEnvKey = "WORKSPACE_MCP_EXEC_ID"
+
 // POSIX sh wrappers used by DevContainerExecutor to avoid shell-quoting issues and support
 // minimal container images (such as Alpine) that only ship /bin/sh.
 // Callers must pass a placeholder command_name ("_") as $0 so user arguments start at $1.
@@ -33,15 +35,20 @@ const (
 	devContainerShellFallbackScript       = `if command -v bash >/dev/null 2>&1; then exec bash -c "$1"; else exec sh -c "$1"; fi`
 	devContainerSubdirShellFallbackScript = `cd -- "$1" && if command -v bash >/dev/null 2>&1; then exec bash -c "$2"; else exec sh -c "$2"; fi`
 	devContainerSubdirExecScript          = `cd -- "$1" && shift && exec "$@"`
+	devContainerCleanupExecScript         = `target="` + devContainerExecIDEnvKey + `=$1"; pids=""; for p in /proc/[0-9]*; do pid=${p#/proc/}; [ "$pid" = "1" ] && continue; [ "$pid" = "$$" ] && continue; [ -r "$p/environ" ] || continue; if tr '\000' '\n' < "$p/environ" 2>/dev/null | grep -Fx -e "$target" >/dev/null 2>&1; then pids="$pids $pid"; fi; done; if [ -n "$pids" ]; then kill -9 $pids 2>/dev/null || true; fi`
 )
 
 // CommandSpec describes a command to prepare for execution.
 // RepoRoot is the canonical repository root (<workspace.root>/<host>/<owner>/<repo>) that
 // owns .devcontainer/devcontainer.json; when empty, executors fall back to WorkDir.
+// ExecID is an optional per-execution identifier injected into Dev Container executions via
+// --remote-env WORKSPACE_MCP_EXEC_ID=<ExecID> so orphaned in-container descendants can be
+// terminated cleanly on timeout or kill_bg.
 type CommandSpec struct {
 	ProjectName string
 	RepoRoot    string
 	WorkDir     string
+	ExecID      string
 	Command     string
 	Args        []string
 	Env         []string
@@ -74,19 +81,21 @@ func (e *DirectExecutor) PrepareCommand(ctx context.Context, spec CommandSpec) (
 type isRunningFunc func(ctx context.Context, workspaceFolder string) (bool, error)
 type upContainerFunc func(ctx context.Context, workspaceFolder string) error
 type stopContainerFunc func(ctx context.Context, workDir string) error
+type cleanupExecFunc func(ctx context.Context, workspaceFolder, execID string) error
 
 // DevContainerExecutor delegates command execution to the devcontainer CLI,
 // starting containers on demand with per-repository startup serialization and
 // tracking last-used timestamps for idle reclamation.
 type DevContainerExecutor struct {
-	cli         string
-	mu          sync.Mutex
-	lastUsed    map[string]time.Time
-	wsLocks     map[string]*sync.Mutex
-	nowFn       func() time.Time
-	isRunningFn isRunningFunc
-	upFn        upContainerFunc
-	stopFn      stopContainerFunc
+	cli           string
+	mu            sync.Mutex
+	lastUsed      map[string]time.Time
+	wsLocks       map[string]*sync.Mutex
+	nowFn         func() time.Time
+	isRunningFn   isRunningFunc
+	upFn          upContainerFunc
+	stopFn        stopContainerFunc
+	cleanupExecFn cleanupExecFunc
 }
 
 // NewDevContainerExecutor creates a DevContainerExecutor using the given CLI binary name or path.
@@ -95,12 +104,13 @@ func NewDevContainerExecutor(cli string) *DevContainerExecutor {
 		cli = "devcontainer"
 	}
 	e := &DevContainerExecutor{
-		cli:         cli,
-		lastUsed:    make(map[string]time.Time),
-		wsLocks:     make(map[string]*sync.Mutex),
-		nowFn:       time.Now,
-		isRunningFn: isDevContainerRunning,
-		stopFn:      stopDevContainerByFolder,
+		cli:           cli,
+		lastUsed:      make(map[string]time.Time),
+		wsLocks:       make(map[string]*sync.Mutex),
+		nowFn:         time.Now,
+		isRunningFn:   isDevContainerRunning,
+		stopFn:        stopDevContainerByFolder,
+		cleanupExecFn: cleanupDevContainerExecByID,
 	}
 	e.upFn = e.runDevContainerUp
 	return e
@@ -174,7 +184,7 @@ func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandS
 	}
 
 	relSubDir := computeRelativeSubdir(folder, spec.WorkDir)
-	args := buildDevContainerExecArgs(folder, relSubDir, spec.Command, spec.Args)
+	args := buildDevContainerExecArgs(folder, relSubDir, spec.ExecID, spec.Command, spec.Args)
 
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = spec.WorkDir
@@ -183,6 +193,17 @@ func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandS
 	}
 	e.Touch(folder)
 	return cmd, nil
+}
+
+// CleanupExecution terminates any orphaned in-container processes tagged with
+// WORKSPACE_MCP_EXEC_ID=<execID> inside the running Dev Container for workspaceFolder.
+func (e *DevContainerExecutor) CleanupExecution(ctx context.Context, workspaceFolder, execID string) error {
+	folder := strings.TrimSpace(workspaceFolder)
+	id := strings.TrimSpace(execID)
+	if folder == "" || id == "" || e.cleanupExecFn == nil {
+		return nil
+	}
+	return e.cleanupExecFn(ctx, folder, id)
 }
 
 // computeRelativeSubdir returns the slash-normalized path of workDir relative to repoRoot,
@@ -198,8 +219,11 @@ func computeRelativeSubdir(repoRoot, workDir string) string {
 	return filepath.ToSlash(rel)
 }
 
-func buildDevContainerExecArgs(workspaceFolder, relSubDir, command string, args []string) []string {
+func buildDevContainerExecArgs(workspaceFolder, relSubDir, execID, command string, args []string) []string {
 	prefix := []string{"exec", "--workspace-folder", workspaceFolder}
+	if trimmedID := strings.TrimSpace(execID); trimmedID != "" {
+		prefix = append(prefix, "--remote-env", devContainerExecIDEnvKey+"="+trimmedID)
+	}
 
 	// For shell commands ("bash -c <script>"), probe for bash inside the container and
 	// transparently fall back to POSIX sh so minimal images (e.g. Alpine) still work.
@@ -327,6 +351,38 @@ func isDevContainerRunning(ctx context.Context, workspaceFolder string) (bool, e
 	return len(strings.Fields(string(out))) > 0, nil
 }
 
+func cleanupDevContainerExecByID(ctx context.Context, workspaceFolder, execID string) error {
+	dockerPath, err := exec.LookPath("docker")
+	if err != nil {
+		return err
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	filter := "label=devcontainer.local_folder=" + workspaceFolder
+	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
+	out, err := psCmd.Output()
+	if err != nil {
+		return err
+	}
+	ids := strings.Fields(string(out))
+	if len(ids) == 0 {
+		return nil
+	}
+
+	var firstErr error
+	for _, cid := range ids {
+		killCtx, killCancel := context.WithTimeout(ctx, 10*time.Second)
+		cmd := exec.CommandContext(killCtx, dockerPath, "exec", cid, "sh", "-c", devContainerCleanupExecScript, "_", execID)
+		runErr := cmd.Run()
+		killCancel()
+		if runErr != nil && firstErr == nil {
+			firstErr = runErr
+		}
+	}
+	return firstErr
+}
+
 func stopDevContainerByFolder(ctx context.Context, workDir string) error {
 	dockerPath, err := exec.LookPath("docker")
 	if err != nil {
@@ -403,6 +459,12 @@ func (r *Router) Resolve(projectName, repoRoot string) Executor {
 // TouchDevContainerIfTracked refreshes the activity timestamp for repoRoot if it has a tracked Dev Container.
 func (r *Router) TouchDevContainerIfTracked(repoRoot string) {
 	r.devContainer.TouchIfTracked(repoRoot)
+}
+
+// CleanupDevContainerExecution terminates any orphaned in-container processes belonging to execID
+// inside the Dev Container for repoRoot.
+func (r *Router) CleanupDevContainerExecution(ctx context.Context, repoRoot, execID string) error {
+	return r.devContainer.CleanupExecution(ctx, repoRoot, execID)
 }
 
 // ReclaimIdleDevContainers triggers idle container reclamation on the underlying DevContainerExecutor,
