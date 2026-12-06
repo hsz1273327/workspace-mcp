@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,14 +16,30 @@ import (
 type Mode string
 
 const (
-	ModeAuto         Mode = "auto"
-	ModeDirect       Mode = "direct"
+	// ModeAuto routes repositories with .devcontainer/devcontainer.json to DevContainerExecutor
+	// and all other repositories to DirectExecutor.
+	ModeAuto Mode = "auto"
+	// ModeDirect runs commands directly on the host.
+	ModeDirect Mode = "direct"
+	// ModeDevContainer always runs commands inside the repository's Dev Container.
 	ModeDevContainer Mode = "devcontainer"
 )
 
+// POSIX sh wrappers used by DevContainerExecutor to avoid shell-quoting issues and support
+// minimal container images (such as Alpine) that only ship /bin/sh.
+// Callers must pass a placeholder command_name ("_") as $0 so user arguments start at $1.
+const (
+	devContainerShellFallbackScript       = `if command -v bash >/dev/null 2>&1; then exec bash -c "$1"; else exec sh -c "$1"; fi`
+	devContainerSubdirShellFallbackScript = `cd -- "$1" && if command -v bash >/dev/null 2>&1; then exec bash -c "$2"; else exec sh -c "$2"; fi`
+	devContainerSubdirExecScript          = `cd -- "$1" && shift && exec "$@"`
+)
+
 // CommandSpec describes a command to prepare for execution.
+// RepoRoot is the canonical repository root (<workspace.root>/<host>/<owner>/<repo>) that
+// owns .devcontainer/devcontainer.json; when empty, executors fall back to WorkDir.
 type CommandSpec struct {
 	ProjectName string
+	RepoRoot    string
 	WorkDir     string
 	Command     string
 	Args        []string
@@ -43,7 +60,7 @@ func (e *DirectExecutor) Mode() Mode {
 	return ModeDirect
 }
 
-// PrepareCommand builds a direct host exec.Cmd.
+// PrepareCommand builds a direct host exec.Cmd rooted at spec.WorkDir.
 func (e *DirectExecutor) PrepareCommand(ctx context.Context, spec CommandSpec) (*exec.Cmd, error) {
 	cmd := exec.CommandContext(ctx, spec.Command, spec.Args...)
 	cmd.Dir = spec.WorkDir
@@ -53,15 +70,22 @@ func (e *DirectExecutor) PrepareCommand(ctx context.Context, spec CommandSpec) (
 	return cmd, nil
 }
 
+type isRunningFunc func(ctx context.Context, workspaceFolder string) (bool, error)
+type upContainerFunc func(ctx context.Context, workspaceFolder string) error
 type stopContainerFunc func(ctx context.Context, workDir string) error
 
-// DevContainerExecutor delegates command execution to the devcontainer CLI.
+// DevContainerExecutor delegates command execution to the devcontainer CLI,
+// starting containers on demand with per-repository startup serialization and
+// tracking last-used timestamps for idle reclamation.
 type DevContainerExecutor struct {
-	cli      string
-	mu       sync.Mutex
-	lastUsed map[string]time.Time
-	nowFn    func() time.Time
-	stopFn   stopContainerFunc
+	cli         string
+	mu          sync.Mutex
+	lastUsed    map[string]time.Time
+	wsLocks     map[string]*sync.Mutex
+	nowFn       func() time.Time
+	isRunningFn isRunningFunc
+	upFn        upContainerFunc
+	stopFn      stopContainerFunc
 }
 
 // NewDevContainerExecutor creates a DevContainerExecutor using the given CLI binary name or path.
@@ -69,12 +93,16 @@ func NewDevContainerExecutor(cli string) *DevContainerExecutor {
 	if strings.TrimSpace(cli) == "" {
 		cli = "devcontainer"
 	}
-	return &DevContainerExecutor{
-		cli:      cli,
-		lastUsed: make(map[string]time.Time),
-		nowFn:    time.Now,
-		stopFn:   stopDevContainerByFolder,
+	e := &DevContainerExecutor{
+		cli:         cli,
+		lastUsed:    make(map[string]time.Time),
+		wsLocks:     make(map[string]*sync.Mutex),
+		nowFn:       time.Now,
+		isRunningFn: isDevContainerRunning,
+		stopFn:      stopDevContainerByFolder,
 	}
+	e.upFn = e.runDevContainerUp
+	return e
 }
 
 // Mode returns ModeDevContainer.
@@ -82,44 +110,132 @@ func (e *DevContainerExecutor) Mode() Mode {
 	return ModeDevContainer
 }
 
-// EnsureUp starts or reuses the Dev Container for workDir on demand.
-func (e *DevContainerExecutor) EnsureUp(ctx context.Context, workDir string) error {
-	cmd := exec.CommandContext(ctx, e.cli, "up", "--workspace-folder", workDir)
+func (e *DevContainerExecutor) workspaceLock(folder string) *sync.Mutex {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.wsLocks == nil {
+		e.wsLocks = make(map[string]*sync.Mutex)
+	}
+	lk, ok := e.wsLocks[folder]
+	if !ok {
+		lk = &sync.Mutex{}
+		e.wsLocks[folder] = lk
+	}
+	return lk
+}
+
+func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceFolder string) error {
+	cmd := exec.CommandContext(ctx, e.cli, "up", "--workspace-folder", workspaceFolder)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("devcontainer up failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	e.Touch(workDir)
 	return nil
 }
 
-// PrepareCommand wraps the requested command in `devcontainer exec --workspace-folder <dir> ...`.
+// EnsureUp starts or reuses the Dev Container for workspaceFolder on demand.
+// Concurrent calls for the same workspaceFolder are serialized to avoid duplicate startups.
+func (e *DevContainerExecutor) EnsureUp(ctx context.Context, workspaceFolder string) error {
+	folder := strings.TrimSpace(workspaceFolder)
+	if folder == "" {
+		return errors.New("workspace folder cannot be empty")
+	}
+
+	lk := e.workspaceLock(folder)
+	lk.Lock()
+	defer lk.Unlock()
+
+	if e.isRunningFn != nil {
+		if running, err := e.isRunningFn(ctx, folder); err == nil && running {
+			e.Touch(folder)
+			return nil
+		}
+	}
+
+	if err := e.upFn(ctx, folder); err != nil {
+		return err
+	}
+	e.Touch(folder)
+	return nil
+}
+
+// PrepareCommand ensures the Dev Container is running on demand and wraps the requested
+// command in `devcontainer exec --workspace-folder <repoRoot> ...`, with POSIX sh fallback
+// when a minimal container image does not ship bash and automatic cd when spec.WorkDir
+// points to a subdirectory inside spec.RepoRoot.
 func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandSpec) (*exec.Cmd, error) {
-	args := make([]string, 0, 4+len(spec.Args))
-	args = append(args, "exec", "--workspace-folder", spec.WorkDir, spec.Command)
-	args = append(args, spec.Args...)
+	folder := strings.TrimSpace(spec.RepoRoot)
+	if folder == "" {
+		folder = spec.WorkDir
+	}
+	if err := e.EnsureUp(ctx, folder); err != nil {
+		return nil, err
+	}
+
+	relSubDir := computeRelativeSubdir(folder, spec.WorkDir)
+	args := buildDevContainerExecArgs(folder, relSubDir, spec.Command, spec.Args)
 
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = spec.WorkDir
 	if len(spec.Env) > 0 {
 		cmd.Env = spec.Env
 	}
-	e.Touch(spec.WorkDir)
+	e.Touch(folder)
 	return cmd, nil
 }
 
-// Touch records the latest activity timestamp for workDir to support idle container tracking.
-func (e *DevContainerExecutor) Touch(workDir string) {
+// computeRelativeSubdir returns the slash-normalized path of workDir relative to repoRoot,
+// or "" when workDir equals repoRoot or is outside it.
+func computeRelativeSubdir(repoRoot, workDir string) string {
+	if workDir == "" || repoRoot == "" || workDir == repoRoot {
+		return ""
+	}
+	rel, err := filepath.Rel(repoRoot, workDir)
+	if err != nil || rel == "." || rel == "" || strings.HasPrefix(rel, "..") {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+func buildDevContainerExecArgs(workspaceFolder, relSubDir, command string, args []string) []string {
+	prefix := []string{"exec", "--workspace-folder", workspaceFolder}
+
+	// For shell commands ("bash -c <script>"), probe for bash inside the container and
+	// transparently fall back to POSIX sh so minimal images (e.g. Alpine) still work.
+	if command == "bash" && len(args) == 2 && args[0] == "-c" {
+		if relSubDir != "" {
+			return append(prefix, "sh", "-c", devContainerSubdirShellFallbackScript, "_", relSubDir, args[1])
+		}
+		return append(prefix, "sh", "-c", devContainerShellFallbackScript, "_", args[1])
+	}
+
+	if relSubDir != "" {
+		out := make([]string, 0, len(prefix)+6+len(args))
+		out = append(out, prefix...)
+		out = append(out, "sh", "-c", devContainerSubdirExecScript, "_", relSubDir, command)
+		out = append(out, args...)
+		return out
+	}
+
+	out := make([]string, 0, len(prefix)+1+len(args))
+	out = append(out, prefix...)
+	out = append(out, command)
+	out = append(out, args...)
+	return out
+}
+
+// Touch records the latest activity timestamp for workspaceFolder to support idle container tracking.
+func (e *DevContainerExecutor) Touch(workspaceFolder string) {
 	e.mu.Lock()
-	e.lastUsed[workDir] = e.nowFn()
+	e.lastUsed[workspaceFolder] = e.nowFn()
 	e.mu.Unlock()
 }
 
-// LastUsed returns the most recent usage timestamp for workDir, if tracked.
-func (e *DevContainerExecutor) LastUsed(workDir string) (time.Time, bool) {
+// LastUsed returns the most recent usage timestamp for workspaceFolder, if tracked.
+func (e *DevContainerExecutor) LastUsed(workspaceFolder string) (time.Time, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	t, ok := e.lastUsed[workDir]
+	t, ok := e.lastUsed[workspaceFolder]
 	return t, ok
 }
 
@@ -163,6 +279,23 @@ func (e *DevContainerExecutor) ReclaimIdle(ctx context.Context, idleTTL time.Dur
 		}
 	}
 	return reclaimed
+}
+
+func isDevContainerRunning(ctx context.Context, workspaceFolder string) (bool, error) {
+	dockerPath, err := exec.LookPath("docker")
+	if err != nil {
+		return false, err
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	filter := "label=devcontainer.local_folder=" + workspaceFolder
+	psCmd := exec.CommandContext(checkCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
+	out, err := psCmd.Output()
+	if err != nil {
+		return false, err
+	}
+	return len(strings.Fields(string(out))) > 0, nil
 }
 
 func stopDevContainerByFolder(ctx context.Context, workDir string) error {
@@ -215,8 +348,9 @@ func NewRouter(defaultMode Mode, overrides map[string]Mode, devContainerCLI stri
 	}
 }
 
-// Resolve selects the appropriate Executor for the given project and working directory.
-func (r *Router) Resolve(projectName, workDir string) Executor {
+// Resolve selects the appropriate Executor for the canonical projectName (<host>/<owner>/<repo>)
+// and repository root repoRoot (checked for .devcontainer/devcontainer.json in ModeAuto).
+func (r *Router) Resolve(projectName, repoRoot string) Executor {
 	mode := r.defaultMode
 	if projectName != "" {
 		if ov, ok := r.overrides[projectName]; ok {
@@ -230,7 +364,7 @@ func (r *Router) Resolve(projectName, workDir string) Executor {
 	case ModeDevContainer:
 		return r.devContainer
 	default:
-		if hasDevContainerConfig(workDir) {
+		if hasDevContainerConfig(repoRoot) {
 			return r.devContainer
 		}
 		return r.direct
@@ -242,10 +376,10 @@ func (r *Router) ReclaimIdleDevContainers(ctx context.Context, idleTTL time.Dura
 	return r.devContainer.ReclaimIdle(ctx, idleTTL)
 }
 
-func hasDevContainerConfig(workDir string) bool {
-	if workDir == "" {
+func hasDevContainerConfig(repoRoot string) bool {
+	if repoRoot == "" {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(workDir, ".devcontainer", "devcontainer.json"))
+	info, err := os.Stat(filepath.Join(repoRoot, ".devcontainer", "devcontainer.json"))
 	return err == nil && !info.IsDir()
 }
