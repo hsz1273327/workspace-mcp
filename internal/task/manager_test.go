@@ -101,6 +101,31 @@ func TestRunBashSuccessAndEnvRedaction(t *testing.T) {
 	}
 }
 
+func TestRunBashMissingCommandNotifiesInbox(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	mn := &mockNotifier{ch: make(chan notify.TaskCompletionEvent, 1)}
+	mgr.SetNotifier(mn)
+
+	res, err := mgr.RunBash(context.Background(), proj, proj, `nonexistent_cli_tool_xyz_123 --version`, 5*time.Second)
+	if err != nil {
+		t.Fatalf("RunBash returned unexpected error: %v", err)
+	}
+	if res.ExitCode != 127 {
+		t.Fatalf("expected exit code 127 for missing CLI, got %d", res.ExitCode)
+	}
+
+	select {
+	case ev := <-mn.ch:
+		if ev.ExitCode != 127 || ev.Status != string(BGStatusFailed) || ev.Project != proj {
+			t.Fatalf("unexpected missing-tool notification event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for missing-tool email notification")
+	}
+}
+
 func TestRunBashTimeoutKillsProcessGroup(t *testing.T) {
 	mgr, proj := newTestManager(t, 4)
 

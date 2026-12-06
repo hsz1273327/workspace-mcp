@@ -136,6 +136,9 @@ func (e *DevContainerExecutor) workspaceLock(folder string) *sync.Mutex {
 }
 
 func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceFolder string) error {
+	if _, err := exec.LookPath(e.cli); err != nil {
+		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
+	}
 	cmd := exec.CommandContext(ctx, e.cli, "up", "--workspace-folder", workspaceFolder)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

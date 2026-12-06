@@ -414,16 +414,30 @@ func searchSingleFile(root, path string, re *regexp.Regexp, remaining int) ([]Se
 }
 
 // GitStatus returns read-only Git branch and working-tree status for dir.
+// It scopes Git's safe.directory option to the validated repository path so
+// containerized non-root deployments can inspect host-mounted repositories cleanly.
 func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, error) {
 	workDir, err := s.guard.ResolveDir(dir)
 	if err != nil {
 		return nil, err
 	}
+	if _, err := exec.LookPath("git"); err != nil {
+		return nil, fmt.Errorf("required tool %q not found in PATH; install git on the host or use the workspace-mcp Docker image: %w", "git", err)
+	}
 
 	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, "git", "-C", workDir, "status", "--porcelain=v2", "--branch")
+	gitArgs := []string{"-c", "safe.directory=" + workDir}
+	if proj := s.guard.ProjectID(workDir); proj != "" {
+		repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(proj))
+		if repoRoot != workDir {
+			gitArgs = append(gitArgs, "-c", "safe.directory="+repoRoot)
+		}
+	}
+	gitArgs = append(gitArgs, "-C", workDir, "status", "--porcelain=v2", "--branch")
+
+	cmd := exec.CommandContext(cmdCtx, "git", gitArgs...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("git status failed: %w (%s)", err, strings.TrimSpace(string(out)))

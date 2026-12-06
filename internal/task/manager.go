@@ -235,6 +235,48 @@ func (m *Manager) SetNotifier(n notify.Notifier) {
 	m.mu.Unlock()
 }
 
+// NotifyMissingTool dispatches an asynchronous failure alert to the configured notifier
+// (if any) when a required host CLI tool is missing during tool execution.
+func (m *Manager) NotifyMissingTool(toolName, workDir, missingCmd string, err error) {
+	if err == nil {
+		return
+	}
+	now := time.Now()
+	project := ""
+	if resolved, rErr := m.guard.Resolve(workDir); rErr == nil {
+		project = m.guard.ProjectID(resolved)
+	}
+	m.dispatchNotification(notify.TaskCompletionEvent{
+		TaskID:     fmt.Sprintf("tool-%d", m.seq.Add(1)),
+		Project:    project,
+		WorkDir:    workDir,
+		Command:    fmt.Sprintf("%s (%s)", toolName, missingCmd),
+		Status:     string(BGStatusFailed),
+		ExitCode:   127,
+		StartedAt:  now,
+		FinishedAt: now,
+		OutputTail: err.Error(),
+	})
+}
+
+func (m *Manager) dispatchNotification(event notify.TaskCompletionEvent) {
+	m.mu.Lock()
+	notifier := m.notifier
+	if notifier == nil || m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
+	m.notifyWG.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.notifyWG.Done()
+		if err := notifier.NotifyTaskCompleted(context.Background(), event); err != nil {
+			slog.Warn("failed to deliver task notification", "task_id", event.TaskID, "error", err)
+		}
+	}()
+}
+
 // ActiveRepoRoots returns the set of canonical repository root paths that currently have
 // at least one running synchronous command or background task.
 func (m *Manager) ActiveRepoRoots() map[string]struct{} {
@@ -369,6 +411,9 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 		Env:         filteredEnv,
 	})
 	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			m.NotifyMissingTool("sync", resolvedDir, missingToolName(err, command), err)
+		}
 		return nil, err
 	}
 
@@ -379,6 +424,12 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			missing := missingToolName(err, command)
+			missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", missing, err)
+			m.NotifyMissingTool("sync", resolvedDir, missing, missingErr)
+			return nil, missingErr
+		}
 		return nil, fmt.Errorf("start command: %w", err)
 	}
 
@@ -416,6 +467,22 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	inline, truncated, logPath, procErr := m.output.Process(taskID, buf.Bytes())
 	if procErr != nil {
 		return nil, procErr
+	}
+
+	if exitCode == 127 && !timedOut {
+		now := time.Now()
+		m.dispatchNotification(notify.TaskCompletionEvent{
+			TaskID:     taskID,
+			Project:    project,
+			WorkDir:    resolvedDir,
+			Command:    command,
+			Status:     string(BGStatusFailed),
+			ExitCode:   exitCode,
+			StartedAt:  start,
+			FinishedAt: now,
+			LogPath:    logPath,
+			OutputTail: inline,
+		})
 	}
 
 	slog.Debug("sync command finished",
@@ -492,6 +559,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	})
 	if err != nil {
 		cancel()
+		if errors.Is(err, exec.ErrNotFound) {
+			m.NotifyMissingTool("start_bg", resolvedDir, missingToolName(err, "bash"), err)
+		}
 		return nil, err
 	}
 
@@ -520,6 +590,12 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		cancel()
 		if logFile != nil {
 			_ = logFile.Close()
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			missing := missingToolName(err, cmd.Path)
+			missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", missing, err)
+			m.NotifyMissingTool("start_bg", resolvedDir, missing, missingErr)
+			return nil, missingErr
 		}
 		return nil, fmt.Errorf("start background command: %w", err)
 	}
@@ -639,15 +715,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 
 	m.mu.Lock()
 	m.pruneFinishedLocked()
-	notifier := m.notifier
-	if notifier == nil || m.shuttingDown {
-		m.mu.Unlock()
-		return
-	}
-	m.notifyWG.Add(1)
 	m.mu.Unlock()
 
-	event := notify.TaskCompletionEvent{
+	m.dispatchNotification(notify.TaskCompletionEvent{
 		TaskID:     snap.ID,
 		Project:    snap.Project,
 		WorkDir:    snap.WorkDir,
@@ -658,13 +728,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		FinishedAt: now,
 		LogPath:    snap.LogPath,
 		OutputTail: string(bt.buf.Tail(notifyTailBytes)),
-	}
-	go func() {
-		defer m.notifyWG.Done()
-		if err := notifier.NotifyTaskCompleted(context.Background(), event); err != nil {
-			slog.Warn("failed to deliver task completion notification", "task_id", event.TaskID, "error", err)
-		}
-	}()
+	})
 }
 
 // pruneFinishedLocked evicts the oldest completed/failed/killed/timed-out tasks when
@@ -899,4 +963,12 @@ func extractExitCode(err error) int {
 		return exitErr.ExitCode()
 	}
 	return -1
+}
+
+func missingToolName(err error, fallback string) string {
+	var execErr *exec.Error
+	if errors.As(err, &execErr) && strings.TrimSpace(execErr.Name) != "" {
+		return execErr.Name
+	}
+	return fallback
 }
