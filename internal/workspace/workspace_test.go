@@ -13,18 +13,19 @@ import (
 
 func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 	root := t.TempDir()
-	projA := filepath.Join(root, "alpha")
-	projB := filepath.Join(root, "beta")
-	if err := os.MkdirAll(filepath.Join(projA, ".devcontainer"), 0o755); err != nil {
+	ghAlpha := filepath.Join(root, "github.com", "org", "alpha")
+	giteaAlpha := filepath.Join(root, "gitea.example.com", "team", "alpha")
+
+	if err := os.MkdirAll(filepath.Join(ghAlpha, ".devcontainer"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(projB, 0o755); err != nil {
+	if err := os.MkdirAll(giteaAlpha, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(projA, ".devcontainer", "devcontainer.json"), []byte(`{"name":"alpha"}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(ghAlpha, ".devcontainer", "devcontainer.json"), []byte(`{"name":"alpha"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(projA, "main.go"), []byte("package main\n\nfunc Hello() string {\n\treturn \"workspace-mcp\"\n}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(ghAlpha, "main.go"), []byte("package main\n\nfunc Hello() string {\n\treturn \"workspace-mcp\"\n}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -39,13 +40,16 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 		t.Fatalf("ListWorkspaces: %v", err)
 	}
 	if len(list) != 2 {
-		t.Fatalf("expected 2 workspaces, got %d", len(list))
+		t.Fatalf("expected 2 workspaces across hosts, got %d (%+v)", len(list), list)
 	}
-	if list[0].Name != "alpha" || !list[0].HasDevContainer {
-		t.Errorf("expected alpha with devcontainer, got %+v", list[0])
+	if list[0].Name != "gitea.example.com/team/alpha" || list[0].Host != "gitea.example.com" || list[0].Owner != "team" || list[0].Repo != "alpha" {
+		t.Errorf("unexpected first workspace: %+v", list[0])
+	}
+	if list[1].Name != "github.com/org/alpha" || !list[1].HasDevContainer {
+		t.Errorf("expected github.com/org/alpha with devcontainer, got %+v", list[1])
 	}
 
-	readRes, err := svc.ReadFile("alpha/main.go", 3, 2)
+	readRes, err := svc.ReadFile("github.com/org/alpha/main.go", 3, 2)
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -56,18 +60,18 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 		t.Errorf("unexpected ReadFile content: %q", readRes.Content)
 	}
 
-	hugePath := filepath.Join(projA, "huge.bin")
+	hugePath := filepath.Join(ghAlpha, "huge.bin")
 	if err := os.WriteFile(hugePath, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Truncate(hugePath, maxReadSourceFileBytes+1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.ReadFile("alpha/huge.bin", 1, 10); err == nil {
+	if _, err := svc.ReadFile("github.com/org/alpha/huge.bin", 1, 10); err == nil {
 		t.Fatal("expected oversized file to be rejected by ReadFile")
 	}
 
-	matches, err := svc.SearchCode("alpha", `workspace-mcp`, 10)
+	matches, err := svc.SearchCode("github.com/org/alpha", `workspace-mcp`, 10)
 	if err != nil {
 		t.Fatalf("SearchCode: %v", err)
 	}
@@ -76,11 +80,11 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 	}
 
 	if _, err := exec.LookPath("git"); err == nil {
-		initCmd := exec.Command("git", "-C", projA, "init")
+		initCmd := exec.Command("git", "-C", ghAlpha, "init")
 		if out, initErr := initCmd.CombinedOutput(); initErr != nil {
 			t.Fatalf("git init failed: %v (%s)", initErr, string(out))
 		}
-		st, err := svc.GitStatus(context.Background(), "alpha")
+		st, err := svc.GitStatus(context.Background(), "github.com/org/alpha")
 		if err != nil {
 			t.Fatalf("GitStatus: %v", err)
 		}

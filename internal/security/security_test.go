@@ -18,49 +18,58 @@ import (
 	"time"
 )
 
-func TestPathGuardTraversalAndSymlink(t *testing.T) {
+func TestPathGuardTraversalAndCanonicalAllowlist(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
 
-	projA := filepath.Join(root, "alpha")
-	projB := filepath.Join(root, "beta")
-	if err := os.MkdirAll(projA, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(projB, 0o755); err != nil {
-		t.Fatal(err)
+	ghAlpha := filepath.Join(root, "github.com", "org", "alpha")
+	giteaAlpha := filepath.Join(root, "gitea.example.com", "team", "alpha")
+	ghBeta := filepath.Join(root, "github.com", "other", "beta")
+	for _, dir := range []string{ghAlpha, giteaAlpha, ghBeta} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	escapeLink := filepath.Join(projA, "escape")
+	escapeLink := filepath.Join(ghAlpha, "escape")
 	if err := os.Symlink(outside, escapeLink); err != nil {
 		t.Skipf("symlink creation not supported: %v", err)
 	}
 
-	guard, err := NewPathGuard(root, []string{"alpha"})
+	guard, err := NewPathGuard(root, []string{"github.com/org/alpha", "gitea.example.com/team"})
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
 
-	if _, err := guard.Resolve("alpha/newfile.txt"); err != nil {
-		t.Fatalf("expected valid non-existent file inside alpha to succeed: %v", err)
+	// Exact 3-segment repository match
+	resolved, err := guard.Resolve("github.com/org/alpha/newfile.txt")
+	if err != nil {
+		t.Fatalf("expected valid non-existent file inside github.com/org/alpha to succeed: %v", err)
 	}
-	if _, err := guard.Resolve(""); err == nil {
-		t.Fatal("expected empty path to be rejected when allowed_projects is configured")
+	if got := guard.ProjectID(resolved); got != "github.com/org/alpha" {
+		t.Fatalf("expected ProjectID github.com/org/alpha, got %q", got)
 	}
-	if _, err := guard.Resolve("."); err == nil {
-		t.Fatal("expected '.' path to be rejected when allowed_projects is configured")
+
+	// Group-level prefix allowlist permits concrete repos under gitea.example.com/team
+	if _, err := guard.Resolve("gitea.example.com/team/alpha/main.go"); err != nil {
+		t.Fatalf("expected group-level allowlist to permit gitea.example.com/team/alpha: %v", err)
 	}
-	if _, err := guard.Resolve(root); err == nil {
-		t.Fatal("expected root path to be rejected when allowed_projects is configured")
+
+	// Parent directories (root, host, host/owner) must be rejected when allowlist is active
+	for _, parent := range []string{"", ".", root, "github.com", "github.com/org", "gitea.example.com/team"} {
+		if _, err := guard.Resolve(parent); err == nil {
+			t.Fatalf("expected parent path %q to be rejected when allowed_projects is configured", parent)
+		}
 	}
-	if _, err := guard.Resolve("alpha/../../etc/passwd"); err == nil {
+
+	if _, err := guard.Resolve("github.com/org/alpha/../../../../etc/passwd"); err == nil {
 		t.Fatal("expected .. traversal to be rejected")
 	}
-	if _, err := guard.Resolve("alpha/escape/secret.txt"); err == nil {
+	if _, err := guard.Resolve("github.com/org/alpha/escape/secret.txt"); err == nil {
 		t.Fatal("expected symlink escape outside root to be rejected")
 	}
-	if _, err := guard.Resolve("beta/file.txt"); err == nil {
-		t.Fatal("expected disallowed project beta to be rejected")
+	if _, err := guard.Resolve("github.com/other/beta/file.txt"); err == nil {
+		t.Fatal("expected disallowed project github.com/other/beta to be rejected")
 	}
 }
 

@@ -8,13 +8,16 @@ import (
 	"strings"
 )
 
-// PathGuard confines all filesystem and working-directory operations inside a workspace root.
+// PathGuard confines all filesystem and working-directory operations inside a workspace root
+// organized under the canonical <host>/<owner>/<repo> directory layout.
 type PathGuard struct {
 	root            string
-	allowedProjects map[string]struct{}
+	allowedProjects []string
 }
 
 // NewPathGuard constructs a PathGuard rooted at root, optionally restricted to allowedProjects.
+// Entries in allowedProjects may be full canonical repository IDs ("github.com/org/repo")
+// or host/group prefixes ("github.com/org", "gitea.example.com").
 func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, errors.New("workspace root cannot be empty")
@@ -28,11 +31,19 @@ func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 		return nil, fmt.Errorf("canonicalize root: %w", err)
 	}
 
-	allowed := make(map[string]struct{}, len(allowedProjects))
+	var allowed []string
+	seen := make(map[string]struct{}, len(allowedProjects))
 	for _, p := range allowedProjects {
-		trimmed := strings.TrimSpace(p)
-		if trimmed != "" {
-			allowed[trimmed] = struct{}{}
+		norm, err := normalizeAllowedEntry(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid allowed_projects entry %q: %w", p, err)
+		}
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			allowed = append(allowed, norm)
 		}
 	}
 
@@ -42,18 +53,64 @@ func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 	}, nil
 }
 
+func normalizeAllowedEntry(entry string) (string, error) {
+	trimmed := strings.TrimSpace(entry)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("contains null byte")
+	}
+	slashed := strings.Trim(filepath.ToSlash(trimmed), "/")
+	if slashed == "" || slashed == "." {
+		return "", errors.New("cannot allow bare workspace root")
+	}
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", errors.New("contains invalid path segment")
+		}
+	}
+	return slashed, nil
+}
+
 // Root returns the canonicalized workspace root path.
 func (g *PathGuard) Root() string {
 	return g.root
 }
 
-// IsProjectAllowed reports whether projectName is allowed by the configured allowlist.
-func (g *PathGuard) IsProjectAllowed(projectName string) bool {
+// ProjectID extracts the canonical "<host>/<owner>/<repo>" identifier from a resolved path
+// inside the workspace root, or returns "" if the path is shallower than 3 segments.
+func (g *PathGuard) ProjectID(resolvedPath string) string {
+	if !isWithinRoot(g.root, resolvedPath) || resolvedPath == g.root {
+		return ""
+	}
+	rel, err := filepath.Rel(g.root, resolvedPath)
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[0] + "/" + parts[1] + "/" + parts[2]
+}
+
+// IsProjectAllowed reports whether a canonical "<host>/<owner>/<repo>" project ID
+// matches the configured allowlist (or returns true when no allowlist is configured).
+func (g *PathGuard) IsProjectAllowed(projectID string) bool {
 	if len(g.allowedProjects) == 0 {
 		return true
 	}
-	_, ok := g.allowedProjects[projectName]
-	return ok
+	norm := strings.Trim(filepath.ToSlash(strings.TrimSpace(projectID)), "/")
+	if len(strings.Split(norm, "/")) < 3 {
+		return false
+	}
+	for _, entry := range g.allowedProjects {
+		if norm == entry || strings.HasPrefix(norm, entry+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // Resolve validates and canonicalizes a relative or absolute path within the workspace boundary.
@@ -64,7 +121,7 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 	trimmed := strings.TrimSpace(target)
 	if trimmed == "" || trimmed == "." {
 		if len(g.allowedProjects) > 0 {
-			return "", errors.New("path must specify an allowed project when allowed_projects is configured")
+			return "", errors.New("path must specify an allowed <host>/<owner>/<repo> project when allowed_projects is configured")
 		}
 		return g.root, nil
 	}
@@ -89,13 +146,12 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 		if resolved == g.root {
 			return "", errors.New("workspace root cannot be targeted directly when allowed_projects is configured")
 		}
-		rel, err := filepath.Rel(g.root, resolved)
-		if err != nil {
-			return "", fmt.Errorf("compute relative path: %w", err)
+		projID := g.ProjectID(resolved)
+		if projID == "" {
+			return "", fmt.Errorf("path %q must target a <host>/<owner>/<repo> repository when allowed_projects is configured", target)
 		}
-		firstSeg := strings.Split(rel, string(filepath.Separator))[0]
-		if !g.IsProjectAllowed(firstSeg) {
-			return "", fmt.Errorf("project %q is not in allowed_projects", firstSeg)
+		if !g.IsProjectAllowed(projID) {
+			return "", fmt.Errorf("project %q is not in allowed_projects", projID)
 		}
 	}
 

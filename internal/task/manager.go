@@ -252,6 +252,10 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	if err != nil {
 		return nil, err
 	}
+	project = strings.TrimSpace(project)
+	if project == "" {
+		project = m.guard.ProjectID(resolvedDir)
+	}
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
@@ -322,6 +326,10 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
 		return nil, err
+	}
+	project = strings.TrimSpace(project)
+	if project == "" {
+		project = m.guard.ProjectID(resolvedDir)
 	}
 
 	m.mu.Lock()

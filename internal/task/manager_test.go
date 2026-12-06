@@ -16,7 +16,7 @@ import (
 func newTestManager(t *testing.T, maxBG int) (*Manager, string) {
 	t.Helper()
 	root := t.TempDir()
-	proj := filepath.Join(root, "demo")
+	proj := filepath.Join(root, "github.com", "org", "demo")
 	if err := os.MkdirAll(proj, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +37,7 @@ func newTestManager(t *testing.T, maxBG int) (*Manager, string) {
 		MaxBGTimeout:       time.Minute,
 		TaskLogRetention:   time.Hour,
 	})
-	return mgr, "demo"
+	return mgr, "github.com/org/demo"
 }
 
 func TestLockedBufferBoundedWindow(t *testing.T) {
@@ -67,7 +67,7 @@ func TestRunBashSuccessAndEnvRedaction(t *testing.T) {
 	t.Setenv("WORKSPACE_TEST_SECRET", "super-secret-value")
 	mgr, proj := newTestManager(t, 4)
 
-	res, err := mgr.RunBash(context.Background(), proj, proj, `echo "hello:$WORKSPACE_TEST_SECRET"`, 5*time.Second)
+	res, err := mgr.RunBash(context.Background(), "", proj, `echo "hello:$WORKSPACE_TEST_SECRET"`, 5*time.Second)
 	if err != nil {
 		t.Fatalf("RunBash failed: %v", err)
 	}
@@ -103,12 +103,15 @@ func TestBackgroundTaskLifecycleAndKill(t *testing.T) {
 	mgr, proj := newTestManager(t, 1)
 	defer mgr.Shutdown()
 
-	info, err := mgr.StartBG(proj, proj, `echo "line1"; sleep 10`, 30*time.Second)
+	info, err := mgr.StartBG("", proj, `echo "line1"; sleep 10`, 30*time.Second)
 	if err != nil {
 		t.Fatalf("StartBG failed: %v", err)
 	}
 	if info.Status != BGStatusRunning {
 		t.Fatalf("expected running status, got %q", info.Status)
+	}
+	if info.Project != "github.com/org/demo" {
+		t.Fatalf("expected auto-derived canonical project ID, got %q", info.Project)
 	}
 
 	// Concurrency cap = 1 should reject a second concurrent task
