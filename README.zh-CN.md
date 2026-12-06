@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **规范 `<host>/<owner>/<repo>` 三段式工作区布局**：所有仓库统一存放在 `<workspace.root>/<host>/<owner>/<repo>` 下（例如 `github.com/example-org/demo`、`gitea.example.com/team/demo`），与 Git 仓库 URL 天然 1:1 对应，彻底消除多平台（GitHub / 自建 Gitea 等）同名仓库冲突。
-- **控制面与运行时解耦**：统一挂载工作区父目录，按需检测并复用项目级 `.devcontainer/devcontainer.json`（`devcontainer up` / `devcontainer exec`），支持闲置容器自动回收与独立的 DinD Sidecar 容器化编排。
+- **控制面与运行时解耦**：统一挂载工作区父目录，按需检测并复用项目级 `.devcontainer/devcontainer.json`（`devcontainer up` / `devcontainer exec`），支持闲置容器自动回收与内置的 DinD Sidecar 容器化编排。
 - **配置外置（Configuration Over Code）**：所有路径映射、运行环境路由策略、超时限制、邮件通知与鉴权参数均通过配置文件和环境变量注入，仓库内仅保留脱敏模板（`config.example.yaml`、`docker-compose.example.yml`、`.env.example`）。
 - **安全边界优先**：生产环境强制校验 Cloudflare Access JWT（带 JWKS 过期宽限与 fail-closed）；所有文件与工作目录访问严格限制在允许的工作区根目录与白名单内；输出自动截断落盘并防敏感环境变量泄漏。
 - **同步、后台与长任务自动唤醒**：支持同步命令执行、进程组（Process Group）级后台任务管理与短等待（`wait_bg`）、任务历史与过期日志自动清理，以及可配置标题前缀的 SMTP 完成邮件通知（配合 Gemini 邮件触发器自动唤醒）。
@@ -33,24 +33,24 @@
 │   ├── task/                       # 同步执行、后台任务、历史淘汰与过期日志清理
 │   └── workspace/                  # <host>/<owner>/<repo> 发现、文件读取、ripgrep 检索与 Git 状态
 ├── Dockerfile                      # 多阶段 Alpine 镜像（内置 docker-cli 与 @devcontainers/cli）
-├── docker-compose.example.yml      # 脱敏 Docker Compose 编排模板（含可选 DinD 与 cloudflared）
+├── docker-compose.example.yml      # 脱敏 Docker Compose 编排模板（内置 DinD + 可选 cloudflared）
 ├── config.example.yaml             # 脱敏配置模板
 ├── .env.example                    # 脱敏环境变量模板
 ├── README.md                       # 英文说明文档
 └── go.mod
 ```
 
-## 快速开始（Docker Compose + `.devcontainer` 完整支持）
+## 快速开始（Docker Compose）
 
 ```bash
 cp .env.example .env
 cp config.example.yaml config.yaml
 # 1. 在 config.yaml 中将 server.listen_addr 改为 "0.0.0.0:8080" 并配置 Cloudflare Access
-# 2. 在 .env 中设置 WORKSPACE_MCP_HOST_WORKSPACES，并取消 DOCKER_HOST / DOCKER_TLS_VERIFY / DOCKER_CERT_PATH 注释
-docker compose -f docker-compose.example.yml --profile dind up -d
+# 2. 在 .env 中设置 WORKSPACE_MCP_HOST_WORKSPACES 为宿主机工作区父目录
+docker compose -f docker-compose.example.yml up -d
 ```
 
-完整部署步骤（纯 `direct` 模式、DinD Sidecar、Cloudflare Tunnel、部署后验收命令与宿主机 `systemd` 部署）请参阅 [docs/deployment-and-resources.md](docs/deployment-and-resources.md)。
+完整部署步骤（DinD Sidecar、Cloudflare Tunnel、部署后验收命令与宿主机 `systemd` 部署）请参阅 [docs/deployment-and-resources.md](docs/deployment-and-resources.md)。
 
 ## 开发与发布规范
 

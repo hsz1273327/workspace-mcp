@@ -1,13 +1,13 @@
 # 部署指南与资源占用预估
 
-本文档提供 `workspace-mcp` 在家庭服务器（如 NUC8 / NAS）部署时的量化资源预算、推荐调优参数与完整部署步骤（支持纯 Docker Compose、Docker Compose + DinD Sidecar 编排 `.devcontainer`，以及宿主机原生 `systemd`）。
+本文档提供 `workspace-mcp` 在家庭服务器（如 NUC8 / NAS）部署时的量化资源预算、推荐调优参数与完整部署步骤（支持 **Docker Compose + DinD Sidecar** 与 **宿主机原生 `systemd`** 两种完整支持 `.devcontainer` 的方案）。
 
 ## 1. 组件资源占用预估
 
 | 组件 | 空闲 CPU | 空闲内存 (RSS) | 峰值内存 / 磁盘估算 | 说明 |
 | --- | --- | --- | --- | --- |
 | **`workspace-mcp`（Go 控制面）** | < 0.1% | 12 – 20 MiB | 约 35 – 180 MiB（调用 `devcontainer` CLI 时短暂升高） | 镜像约 160 MiB（含 `docker-cli`、`nodejs`、`@devcontainers/cli`） |
-| **`dind` Sidecar（`docker:27-dind`，可选）** | < 0.5% | 60 – 100 MiB | 视 Dev Container 数量与独立镜像卷大小而定 | 仅开启 `--profile dind` 时运行；隔离 AI 启动的 Dev Container |
+| **`dind` Sidecar（`docker:27-dind`）** | < 0.5% | 60 – 100 MiB | 视 Dev Container 数量与独立镜像卷大小而定 | Docker Compose 默认随控制面一同启动，隔离 AI 拉起的 Dev Container |
 | **`cloudflared`（Cloudflare Tunnel，可选）** | < 0.5% | 25 – 45 MiB | 50 – 80 MiB | 负责出站 TLS 隧道与 Access 接入，无需公网开放端口 |
 | **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，建议启用 `devcontainer_idle_ttl` 自动回收 |
 | **重型构建（Rust / C++ / 多服务）** | 突发型 | 300 – 800 MiB / 容器 | 2 – 6 GiB | 建议配合 `max_bg_tasks` 控制并发数 |
@@ -35,17 +35,16 @@
 
 ## 3. 部署模式选择
 
-| 部署模式 | 是否支持 `.devcontainer` | 路径映射要求 | 隔离性与运维特点 |
-| --- | :---: | --- | --- |
-| **Docker Compose（仅 `direct` 模式）** | 否 | 宿主机任意目录 -> `/workspaces` | 最轻量、无特权容器，适合只读检索与基础脚本执行 |
-| **Docker Compose + DinD Sidecar（推荐容器化方案）** | 是 | 宿主机任意目录 -> `/workspaces`（零路径耦合） | `workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
-| **宿主机原生二进制 + `systemd`** | 是 | 直接使用宿主机真实路径 | 内存开销最低、直接复用宿主机现有 Docker 镜像缓存，适合偏爱原生二进制的场景 |
+| 部署模式 | 路径映射要求 | 隔离性与运维特点 |
+| --- | --- | --- |
+| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
+| **宿主机原生二进制 + `systemd`** | 直接使用宿主机真实路径 | 内存开销最低、直接复用宿主机现有 Docker 镜像缓存，适合偏爱原生二进制的场景 |
 
 > **为什么推荐 DinD Sidecar，而不是将 `docker:dind` 作为基镜像或直接挂载宿主机 `/var/run/docker.sock`（DooD）？**
 > - **对比单容器 `FROM docker:dind`**：Sidecar 模式让 `workspace-mcp` 保持非特权单进程，升级/重启 `workspace-mcp` 时不会把 `dind` 里正在运行的 Dev Container 一起杀掉。
 > - **对比宿主机 `/var/run/docker.sock`（DooD）**：挂载宿主机 Docker Socket 既要求宿主机与容器工作区路径 1:1 完全同名，又等价于把整台宿主机所有容器的 root 控制权暴露给控制面；DinD Sidecar 彻底解耦路径并隔离宿主机生产容器。
 
-## 4. Docker Compose 完整部署指南（含 DinD Sidecar）
+## 4. Docker Compose 完整部署指南
 
 ### 4.1 准备工作区目录（规范三段式布局）
 
@@ -67,13 +66,8 @@ cp config.example.yaml config.yaml
 
 1. **编辑 `.env`**：
    - 设置 `WORKSPACE_MCP_HOST_WORKSPACES=/srv/workspaces`（可指向宿主机任意目录，无需与容器内 `/workspaces` 同名）。
-   - 如需在国内网络加速拉取镜像，可将 `WORKSPACE_MCP_IMAGE` 切换为镜像站前缀（如 `ghcr.nju.edu.cn/hsz1273327/workspace-mcp:latest`）或 Docker Hub，同理可按需修改 `DOCKER_DIND_IMAGE`。
-   - **如需启用 `.devcontainer`（DinD Sidecar）**，取消 `.env` 中这 3 行的注释：
-     ```dotenv
-     DOCKER_HOST=tcp://dind:2376
-     DOCKER_TLS_VERIFY=1
-     DOCKER_CERT_PATH=/certs/client
-     ```
+   - 如需在国内网络加速拉取镜像，可将 `WORKSPACE_MCP_IMAGE` 与 `DOCKER_DIND_IMAGE` 切换为对应镜像站前缀（如 `ghcr.nju.edu.cn/hsz1273327/workspace-mcp:latest`）。
+   - `DOCKER_HOST` / `DOCKER_TLS_VERIFY` / `DOCKER_CERT_PATH` 已在 `docker-compose.example.yml` 中默认指向 `dind` Sidecar，无需额外配置。
 2. **编辑 `config.yaml`**：
    - 容器内监听地址必须设为 `server.listen_addr: "0.0.0.0:8080"`（宿主机端口已在 `docker-compose.example.yml` 中限定仅绑定 `127.0.0.1:8080`）。
    - 保持 `workspace.root: "/workspaces"`。
@@ -83,21 +77,18 @@ cp config.example.yaml config.yaml
 ### 4.3 启动服务
 
 ```bash
-# 1) 仅 direct 模式（不启用 DevContainer）
+# 默认启动 workspace-mcp + DinD Sidecar（开箱支持 .devcontainer）
 docker compose -f docker-compose.example.yml up -d
 
-# 2) 启用 DinD Sidecar（完整支持 .devcontainer 按需拉起与隔离）
-docker compose -f docker-compose.example.yml --profile dind up -d
-
-# 3) 同时启用 DinD Sidecar + Cloudflare Tunnel
-docker compose -f docker-compose.example.yml --profile dind --profile tunnel up -d
+# 如需同时启动 Cloudflare Tunnel Sidecar：
+docker compose -f docker-compose.example.yml --profile tunnel up -d
 ```
 
 ### 4.4 部署后验收检查
 
 ```bash
-# 1. 确认 workspace-mcp 与 dind 均处于 healthy 状态
-docker compose -f docker-compose.example.yml --profile dind ps
+# 1. 确认 dind 与 workspace-mcp 均处于 healthy 状态
+docker compose -f docker-compose.example.yml ps
 
 # 2. 检查控制面健康端点
 curl -s http://127.0.0.1:8080/healthz
@@ -113,8 +104,8 @@ docker exec workspace-mcp devcontainer --version
 
 - **仅升级 `workspace-mcp` 而不重启 `dind`（保持运行中的 Dev Container 不断线）**：
   ```bash
-  docker compose -f docker-compose.example.yml --profile dind pull workspace-mcp
-  docker compose -f docker-compose.example.yml --profile dind up -d --no-deps workspace-mcp
+  docker compose -f docker-compose.example.yml pull workspace-mcp
+  docker compose -f docker-compose.example.yml up -d --no-deps workspace-mcp
   ```
 - **清理 DinD 内积累的构建缓存与旧镜像**：
   ```bash

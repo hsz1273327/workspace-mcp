@@ -1,18 +1,35 @@
-# Example Docker Compose deployment for workspace-mcp.
+# Example Docker Compose deployment for workspace-mcp (with isolated DinD sidecar).
 # Copy .env.example -> .env and config.example.yaml -> config.yaml before starting.
 #
 # Quick start:
-#   Direct mode only:
+#   Standard deployment (workspace-mcp + DinD sidecar for .devcontainer support):
 #     docker compose -f docker-compose.example.yml up -d
-#   With isolated DinD sidecar for .devcontainer support (uncomment DOCKER_* in .env first):
-#     docker compose -f docker-compose.example.yml --profile dind up -d
-#   With DinD + Cloudflare Tunnel sidecars:
-#     docker compose -f docker-compose.example.yml --profile dind --profile tunnel up -d
+#   With Cloudflare Tunnel sidecar:
+#     docker compose -f docker-compose.example.yml --profile tunnel up -d
 #
 # Note: inside the container, set server.listen_addr to "0.0.0.0:8080" in config.yaml
 # while keeping host port binding restricted to 127.0.0.1 (or use the tunnel profile).
 
 services:
+  dind:
+    image: ${DOCKER_DIND_IMAGE:-docker:27-dind}
+    container_name: workspace-mcp-dind
+    restart: unless-stopped
+    privileged: true
+    environment:
+      DOCKER_TLS_CERTDIR: /certs
+    volumes:
+      - ${WORKSPACE_MCP_HOST_WORKSPACES:-./workspaces}:/workspaces
+      - dind_certs_ca:/certs/ca
+      - dind_certs_client:/certs/client
+      - dind_data:/var/lib/docker
+    healthcheck:
+      test: ["CMD", "docker", "info"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
   workspace-mcp:
     image: ${WORKSPACE_MCP_IMAGE:-ghcr.io/hsz1273327/workspace-mcp:latest}
     build:
@@ -23,11 +40,14 @@ services:
     command: ["-config", "/etc/workspace-mcp/config.yaml"]
     ports:
       - "127.0.0.1:8080:8080"
+    depends_on:
+      dind:
+        condition: service_healthy
     environment:
       WORKSPACE_MCP_SMTP_PASSWORD: ${WORKSPACE_MCP_SMTP_PASSWORD:-}
-      DOCKER_HOST: ${DOCKER_HOST:-}
-      DOCKER_TLS_VERIFY: ${DOCKER_TLS_VERIFY:-}
-      DOCKER_CERT_PATH: ${DOCKER_CERT_PATH:-}
+      DOCKER_HOST: ${DOCKER_HOST:-tcp://dind:2376}
+      DOCKER_TLS_VERIFY: ${DOCKER_TLS_VERIFY:-1}
+      DOCKER_CERT_PATH: ${DOCKER_CERT_PATH:-/certs/client}
     volumes:
       - ${WORKSPACE_MCP_HOST_WORKSPACES:-./workspaces}:/workspaces
       - ./config.yaml:/etc/workspace-mcp/config.yaml:ro
@@ -45,29 +65,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-
-  # Optional Docker-in-Docker (DinD) sidecar for isolated .devcontainer execution.
-  # Shares /workspaces with workspace-mcp so the host workspace path can live anywhere
-  # while keeping AI-launched Dev Containers isolated from other host Docker services.
-  dind:
-    image: ${DOCKER_DIND_IMAGE:-docker:27-dind}
-    container_name: workspace-mcp-dind
-    profiles: ["dind"]
-    restart: unless-stopped
-    privileged: true
-    environment:
-      DOCKER_TLS_CERTDIR: /certs
-    volumes:
-      - ${WORKSPACE_MCP_HOST_WORKSPACES:-./workspaces}:/workspaces
-      - dind_certs_ca:/certs/ca
-      - dind_certs_client:/certs/client
-      - dind_data:/var/lib/docker
-    healthcheck:
-      test: ["CMD", "docker", "info"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
 
   # Optional Cloudflare Tunnel sidecar (start with: --profile tunnel)
   cloudflared:
