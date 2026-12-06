@@ -247,17 +247,30 @@ func (m *Manager) RunPython(ctx context.Context, project, workDir, script string
 	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout)
 }
 
+func (m *Manager) resolveCanonicalProject(project, workDir, resolvedDir string) (string, error) {
+	derived := m.guard.ProjectID(resolvedDir)
+	if derived == "" {
+		return "", fmt.Errorf("work_dir %q must be inside a <host>/<owner>/<repo> repository", workDir)
+	}
+	trimmed := strings.TrimSpace(project)
+	if trimmed == "" {
+		return derived, nil
+	}
+	normalized := strings.Trim(filepath.ToSlash(trimmed), "/")
+	if normalized != derived {
+		return "", fmt.Errorf("project %q does not match canonical repository %q derived from work_dir %q", project, derived, workDir)
+	}
+	return derived, nil
+}
+
 func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration) (*SyncResult, error) {
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
 		return nil, err
 	}
-	project = strings.TrimSpace(project)
-	if project == "" {
-		project = m.guard.ProjectID(resolvedDir)
-		if project == "" {
-			return nil, fmt.Errorf("work_dir %q must be inside a <host>/<owner>/<repo> repository", workDir)
-		}
+	project, err = m.resolveCanonicalProject(project, workDir, resolvedDir)
+	if err != nil {
+		return nil, err
 	}
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
@@ -330,12 +343,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	if err != nil {
 		return nil, err
 	}
-	project = strings.TrimSpace(project)
-	if project == "" {
-		project = m.guard.ProjectID(resolvedDir)
-		if project == "" {
-			return nil, fmt.Errorf("work_dir %q must be inside a <host>/<owner>/<repo> repository", workDir)
-		}
+	project, err = m.resolveCanonicalProject(project, workDir, resolvedDir)
+	if err != nil {
+		return nil, err
 	}
 
 	m.mu.Lock()

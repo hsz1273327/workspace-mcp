@@ -70,8 +70,20 @@ func TestRunBashSuccessAndEnvRedaction(t *testing.T) {
 	if _, err := mgr.RunBash(context.Background(), "", ".", `echo "nope"`, 2*time.Second); err == nil {
 		t.Fatal("expected RunBash to fail when work_dir is not inside a <host>/<owner>/<repo> repo")
 	}
+	if _, err := mgr.RunBash(context.Background(), proj, ".", `echo "nope"`, 2*time.Second); err == nil {
+		t.Fatal("expected RunBash with explicit project to still reject non-repo work_dir")
+	}
+	if _, err := mgr.RunBash(context.Background(), "github.com/org/other", proj, `echo "nope"`, 2*time.Second); err == nil {
+		t.Fatal("expected RunBash to reject explicit project mismatching work_dir")
+	}
 	if _, err := mgr.StartBG("", ".", `echo "nope"`, 2*time.Second); err == nil {
 		t.Fatal("expected StartBG to fail when work_dir is not inside a <host>/<owner>/<repo> repo")
+	}
+	if _, err := mgr.StartBG(proj, ".", `echo "nope"`, 2*time.Second); err == nil {
+		t.Fatal("expected StartBG with explicit project to still reject non-repo work_dir")
+	}
+	if _, err := mgr.StartBG("github.com/org/other", proj, `echo "nope"`, 2*time.Second); err == nil {
+		t.Fatal("expected StartBG to reject explicit project mismatching work_dir")
 	}
 
 	res, err := mgr.RunBash(context.Background(), "", proj, `echo "hello:$WORKSPACE_TEST_SECRET"`, 5*time.Second)
