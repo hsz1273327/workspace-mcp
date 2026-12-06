@@ -46,6 +46,9 @@ services:
       dind:
         condition: service_healthy
     environment:
+      # Keep HOME pointed at /home/workspace even when overriding `user: "1000:1000"`
+      # so mounted .ssh / .gitconfig / .config/gh / .config/tea remain discoverable.
+      HOME: /home/workspace
       WORKSPACE_MCP_SMTP_PASSWORD: ${WORKSPACE_MCP_SMTP_PASSWORD:-}
       DOCKER_HOST: ${DOCKER_HOST:-tcp://dind:2376}
       DOCKER_TLS_VERIFY: ${DOCKER_TLS_VERIFY:-1}
@@ -60,7 +63,7 @@ services:
       # - ~/.gitconfig:/home/workspace/.gitconfig:ro
       # - ~/.config/gh:/home/workspace/.config/gh:ro
       # - ~/.config/tea:/home/workspace/.config/tea:ro
-    # Align with host UID:GID if your /workspaces directory requires write ownership:
+    # Align with host UID:GID if your /workspaces directory or mounted credentials require it:
     # user: "1000:1000"
     mem_limit: 512m
     cpus: 2.0
