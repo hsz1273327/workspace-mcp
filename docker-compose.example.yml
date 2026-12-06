@@ -1,9 +1,37 @@
-# Example Docker Compose deployment for workspace-mcp.
+# Example Docker Compose deployment for workspace-mcp (with isolated DinD sidecar).
 # Copy .env.example -> .env and config.example.yaml -> config.yaml before starting.
+#
+# Quick start:
+#   Standard deployment (workspace-mcp + DinD sidecar for .devcontainer support):
+#     docker compose -f docker-compose.example.yml up -d
+#   With Cloudflare Tunnel sidecar:
+#     docker compose -f docker-compose.example.yml --profile tunnel up -d
+#
 # Note: inside the container, set server.listen_addr to "0.0.0.0:8080" in config.yaml
 # while keeping host port binding restricted to 127.0.0.1 (or use the tunnel profile).
 
 services:
+  dind:
+    image: ${DOCKER_DIND_IMAGE:-docker:27-dind}
+    container_name: workspace-mcp-dind
+    hostname: dind
+    restart: unless-stopped
+    privileged: true
+    environment:
+      DOCKER_TLS_CERTDIR: /certs
+      DOCKER_TLS_SAN: DNS:dind
+    volumes:
+      - ${WORKSPACE_MCP_HOST_WORKSPACES:-./workspaces}:/workspaces
+      - dind_certs_ca:/certs/ca
+      - dind_certs_client:/certs/client
+      - dind_data:/var/lib/docker
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /certs/client/cert.pem && docker info >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
   workspace-mcp:
     image: ${WORKSPACE_MCP_IMAGE:-ghcr.io/hsz1273327/workspace-mcp:latest}
     build:
@@ -14,15 +42,22 @@ services:
     command: ["-config", "/etc/workspace-mcp/config.yaml"]
     ports:
       - "127.0.0.1:8080:8080"
+    depends_on:
+      dind:
+        condition: service_healthy
     environment:
       WORKSPACE_MCP_SMTP_PASSWORD: ${WORKSPACE_MCP_SMTP_PASSWORD:-}
+      DOCKER_HOST: ${DOCKER_HOST:-tcp://dind:2376}
+      DOCKER_TLS_VERIFY: ${DOCKER_TLS_VERIFY:-1}
+      DOCKER_CERT_PATH: ${DOCKER_CERT_PATH:-/certs/client}
     volumes:
       - ${WORKSPACE_MCP_HOST_WORKSPACES:-./workspaces}:/workspaces
       - ./config.yaml:/etc/workspace-mcp/config.yaml:ro
       - workspace_mcp_logs:/var/log/workspace-mcp/tasks
+      - dind_certs_client:/certs/client:ro
     # Align with host UID:GID if your /workspaces directory requires write ownership:
     # user: "1000:1000"
-    mem_limit: 256m
+    mem_limit: 512m
     cpus: 2.0
     security_opt:
       - no-new-privileges:true
@@ -33,7 +68,7 @@ services:
       retries: 3
       start_period: 10s
 
-  # Optional Cloudflare Tunnel sidecar (start with: docker compose --profile tunnel up -d)
+  # Optional Cloudflare Tunnel sidecar (start with: --profile tunnel)
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: workspace-mcp-tunnel
@@ -52,3 +87,6 @@ services:
 
 volumes:
   workspace_mcp_logs:
+  dind_certs_ca:
+  dind_certs_client:
+  dind_data:

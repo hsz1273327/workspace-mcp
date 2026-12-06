@@ -1,13 +1,13 @@
 # workspace-mcp
 
-English | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-A self-hosted control-plane Model Context Protocol (MCP) server written in Go for personal development and remote engineering collaboration. It bridges remote LLM clients (exposed via Cloudflare Tunnel + Access) with local or home-server workspaces over MCP Streamable HTTP.
+A self-hosted control-plane Model Context Protocol (MCP) server written in Go for remote workspace engineering over Cloudflare Tunnel + Access.
 
 ## Core Capabilities
 
 - **Canonical `<host>/<owner>/<repo>` Workspace Layout**: Organizes all repositories under `<workspace.root>/<host>/<owner>/<repo>` (for example, `github.com/example-org/demo` and `gitea.example.com/team/demo`), mirroring Git URLs 1-to-1 and eliminating name collisions across multiple Git hosts.
-- **Decoupled Control Plane & Runtime**: Mounts a single parent workspaces directory and reuses project-level `.devcontainer/devcontainer.json` on demand (`devcontainer up` / `devcontainer exec`), with optional idle container reclamation.
+- **Decoupled Control Plane & Runtime**: Mounts a single parent workspaces directory and reuses project-level `.devcontainer/devcontainer.json` on demand (`devcontainer up` / `devcontainer exec`), with optional idle container reclamation and a built-in isolated DinD sidecar Compose stack.
 - **Configuration Over Code**: All path mappings, runtime routing policies, timeout/resource limits, email notifications, and authentication settings are injected via external YAML/JSON configuration and environment variables. Only sanitized templates (`config.example.yaml`, `docker-compose.example.yml`, `.env.example`) are committed.
 - **Security First**: Production deployments enforce Cloudflare Access JWT validation (with bounded JWKS stale fallback); all file and working-directory operations are strictly confined to configured workspace roots and allowlists; oversized command output is truncated with full logs persisted to disk and sensitive environment variables redacted.
 - **Synchronous, Background & Async Wake-Up Lifecycle**: Supports bounded synchronous command execution, process-group-backed (`Setpgid`) background tasks with `wait_bg`, automatic retention/log cleanup, and optional SMTP completion email alerts with configurable subject prefixes to wake up remote agents.
@@ -23,7 +23,7 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 ├── cmd/workspace-mcp/              # Server entrypoint, housekeeping loop & graceful shutdown
 ├── docs/
 │   ├── architecture.md             # Architecture design, security model & tool inventory
-│   └── deployment-and-resources.md # Resource budgeting, Docker Compose & systemd deployment
+│   └── deployment-and-resources.md # Resource budgeting, Docker Compose (DinD) & systemd guide
 ├── internal/
 │   ├── config/                     # External config loading, env overrides & startup validation
 │   ├── mcp/                        # Official Go MCP SDK Streamable HTTP server & tool registry
@@ -32,13 +32,25 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 │   ├── security/                   # Cloudflare Access JWT auth, path guard & output redaction
 │   ├── task/                       # Sync execution, background tasks, retention & log GC
 │   └── workspace/                  # <host>/<owner>/<repo> discovery, file reading, rg search & Git status
-├── Dockerfile                      # Multi-stage minimal Alpine image (~25 MiB) with healthcheck
-├── docker-compose.example.yml      # Sanitized Docker Compose + optional cloudflared sidecar
+├── Dockerfile                      # Multi-stage Debian slim image (Docker CLI + @devcontainers/cli)
+├── docker-compose.example.yml      # Sanitized Docker Compose (built-in DinD + optional cloudflared)
 ├── config.example.yaml             # Sanitized configuration template
 ├── .env.example                    # Sanitized environment template for Compose
 ├── README.zh-CN.md                 # Simplified Chinese documentation
 └── go.mod
 ```
+
+## Quick Start (Docker Compose)
+
+```bash
+cp .env.example .env
+cp config.example.yaml config.yaml
+# 1. In config.yaml: set server.listen_addr to "0.0.0.0:8080" and configure Cloudflare Access.
+# 2. In .env: set WORKSPACE_MCP_HOST_WORKSPACES to your host workspaces directory.
+docker compose -f docker-compose.example.yml up -d
+```
+
+See [docs/deployment-and-resources.md](docs/deployment-and-resources.md) for the full walkthrough (DinD sidecar, Cloudflare Tunnel, verification commands, and host `systemd` deployment).
 
 ## Development & Release Workflow
 
