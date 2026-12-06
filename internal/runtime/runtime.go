@@ -35,7 +35,7 @@ const (
 	devContainerShellFallbackScript       = `if command -v bash >/dev/null 2>&1; then exec bash -c "$1"; else exec sh -c "$1"; fi`
 	devContainerSubdirShellFallbackScript = `cd -- "$1" && if command -v bash >/dev/null 2>&1; then exec bash -c "$2"; else exec sh -c "$2"; fi`
 	devContainerSubdirExecScript          = `cd -- "$1" && shift && exec "$@"`
-	devContainerCleanupExecScript         = `target="WORKSPACE_MCP_EXEC_ID=$1"; pids=""; for p in /proc/[0-9]*; do pid=${p#/proc/}; [ "$pid" = "1" ] && continue; [ "$pid" = "$$" ] && continue; [ -r "$p/environ" ] || continue; if tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -Fx -- "$target" >/dev/null 2>&1; then pids="$pids $pid"; fi; done; if [ -n "$pids" ]; then kill -9 $pids 2>/dev/null || true; fi`
+	devContainerCleanupExecScript         = `target="` + devContainerExecIDEnvKey + `=$1"; pids=""; for p in /proc/[0-9]*; do pid=${p#/proc/}; [ "$pid" = "1" ] && continue; [ "$pid" = "$$" ] && continue; [ -r "$p/environ" ] || continue; if tr '\000' '\n' < "$p/environ" 2>/dev/null | grep -Fx -e "$target" >/dev/null 2>&1; then pids="$pids $pid"; fi; done; if [ -n "$pids" ]; then kill -9 $pids 2>/dev/null || true; fi`
 )
 
 // CommandSpec describes a command to prepare for execution.
