@@ -412,7 +412,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	})
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			m.NotifyMissingTool("sync", resolvedDir, command, err)
+			m.NotifyMissingTool("sync", resolvedDir, missingToolName(err, command), err)
 		}
 		return nil, err
 	}
@@ -425,8 +425,9 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", command, err)
-			m.NotifyMissingTool("sync", resolvedDir, command, missingErr)
+			missing := missingToolName(err, command)
+			missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", missing, err)
+			m.NotifyMissingTool("sync", resolvedDir, missing, missingErr)
 			return nil, missingErr
 		}
 		return nil, fmt.Errorf("start command: %w", err)
@@ -559,7 +560,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	if err != nil {
 		cancel()
 		if errors.Is(err, exec.ErrNotFound) {
-			m.NotifyMissingTool("start_bg", resolvedDir, "devcontainer/bash", err)
+			m.NotifyMissingTool("start_bg", resolvedDir, missingToolName(err, "bash"), err)
 		}
 		return nil, err
 	}
@@ -591,8 +592,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			_ = logFile.Close()
 		}
 		if errors.Is(err, exec.ErrNotFound) {
-			missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", cmd.Path, err)
-			m.NotifyMissingTool("start_bg", resolvedDir, cmd.Path, missingErr)
+			missing := missingToolName(err, cmd.Path)
+			missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", missing, err)
+			m.NotifyMissingTool("start_bg", resolvedDir, missing, missingErr)
 			return nil, missingErr
 		}
 		return nil, fmt.Errorf("start background command: %w", err)
@@ -961,4 +963,12 @@ func extractExitCode(err error) int {
 		return exitErr.ExitCode()
 	}
 	return -1
+}
+
+func missingToolName(err error, fallback string) string {
+	var execErr *exec.Error
+	if errors.As(err, &execErr) && strings.TrimSpace(execErr.Name) != "" {
+		return execErr.Name
+	}
+	return fallback
 }

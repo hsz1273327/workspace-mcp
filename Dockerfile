@@ -1,5 +1,5 @@
 # Multi-stage runtime image for workspace-mcp (linux/amd64 & linux/arm64)
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -13,10 +13,11 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/workspace-mcp ./cmd/workspace-mcp
 
-# Cross-compile Gitea CLI (tea) for the target architecture so Gitea issues/PRs/milestones
-# work out of the box inside the container image without affecting host-binary releases.
+# Cross-compile Gitea CLI (tea) at a pinned release tag for the target architecture so Gitea
+# issues/PRs/milestones work out of the box inside the container image without affecting host binaries.
+ARG TEA_VERSION=v0.16.0
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go install code.gitea.io/tea@latest \
+    go install code.gitea.io/tea@${TEA_VERSION} \
     && if [ -f "/go/bin/${TARGETOS}_${TARGETARCH}/tea" ]; then \
          cp "/go/bin/${TARGETOS}_${TARGETARCH}/tea" /out/tea; \
        else \
