@@ -99,6 +99,7 @@ type Manager struct {
 
 type bgTask struct {
 	info          BGTaskInfo
+	repoRoot      string
 	cmd           *exec.Cmd
 	cancel        context.CancelFunc
 	buf           *lockedBuffer
@@ -231,7 +232,7 @@ func (m *Manager) SetNotifier(n notify.Notifier) {
 	m.mu.Unlock()
 }
 
-// RunBash executes a bash script synchronously inside the bounded workspace directory.
+// RunBash executes a shell script synchronously inside a <host>/<owner>/<repo> directory.
 func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
 	if strings.TrimSpace(script) == "" {
 		return nil, errors.New("script cannot be empty")
@@ -239,7 +240,7 @@ func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, 
 	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout)
 }
 
-// RunPython executes a python3 script synchronously inside the bounded workspace directory.
+// RunPython executes a python3 script synchronously inside a <host>/<owner>/<repo> directory.
 func (m *Manager) RunPython(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
 	if strings.TrimSpace(script) == "" {
 		return nil, errors.New("script cannot be empty")
@@ -247,6 +248,8 @@ func (m *Manager) RunPython(ctx context.Context, project, workDir, script string
 	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout)
 }
 
+// resolveCanonicalProject derives the canonical <host>/<owner>/<repo> ID from resolvedDir,
+// rejects non-repository directories, and ensures any explicit project argument matches it.
 func (m *Manager) resolveCanonicalProject(project, workDir, resolvedDir string) (string, error) {
 	derived := m.guard.ProjectID(resolvedDir)
 	if derived == "" {
@@ -353,7 +356,8 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	}, nil
 }
 
-// StartBG starts a long-running command in its own process group and returns its task metadata.
+// StartBG starts a long-running command inside a <host>/<owner>/<repo> directory in its own
+// process group and returns its initial task metadata.
 func (m *Manager) StartBG(project, workDir, command string, timeout time.Duration) (*BGTaskInfo, error) {
 	if strings.TrimSpace(command) == "" {
 		return nil, errors.New("command cannot be empty")
@@ -454,11 +458,12 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			LogPath:     logPath,
 			RuntimeMode: executor.Mode(),
 		},
-		cmd:     cmd,
-		cancel:  cancel,
-		buf:     buf,
-		logFile: logFile,
-		doneCh:  make(chan struct{}),
+		repoRoot: repoRoot,
+		cmd:      cmd,
+		cancel:   cancel,
+		buf:      buf,
+		logFile:  logFile,
+		doneCh:   make(chan struct{}),
 	}
 
 	m.mu.Lock()
@@ -515,6 +520,18 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	bt.mu.Unlock()
 
 	close(bt.doneCh)
+
+	slog.Debug("background task finished",
+		"task_id", snap.ID,
+		"project", snap.Project,
+		"runtime_mode", snap.RuntimeMode,
+		"repo_root", bt.repoRoot,
+		"work_dir", snap.WorkDir,
+		"status", snap.Status,
+		"exit_code", snap.ExitCode,
+		"timed_out", timedOut,
+		"duration_ms", now.Sub(snap.StartedAt).Milliseconds(),
+	)
 
 	m.mu.Lock()
 	m.pruneFinishedLocked()
