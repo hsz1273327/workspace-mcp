@@ -65,7 +65,11 @@ func normalizeAllowedEntry(entry string) (string, error) {
 	if slashed == "" || slashed == "." {
 		return "", errors.New("cannot allow bare workspace root")
 	}
-	for _, seg := range strings.Split(slashed, "/") {
+	segs := strings.Split(slashed, "/")
+	if len(segs) > 3 {
+		return "", errors.New("cannot exceed 3 segments (<host>/<owner>/<repo>)")
+	}
+	for _, seg := range segs {
 		if seg == "" || seg == "." || seg == ".." {
 			return "", errors.New("contains invalid path segment")
 		}

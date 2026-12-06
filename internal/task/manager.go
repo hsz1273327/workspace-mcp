@@ -255,6 +255,9 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	project = strings.TrimSpace(project)
 	if project == "" {
 		project = m.guard.ProjectID(resolvedDir)
+		if project == "" {
+			return nil, fmt.Errorf("work_dir %q must be inside a <host>/<owner>/<repo> repository", workDir)
+		}
 	}
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
@@ -330,6 +333,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	project = strings.TrimSpace(project)
 	if project == "" {
 		project = m.guard.ProjectID(resolvedDir)
+		if project == "" {
+			return nil, fmt.Errorf("work_dir %q must be inside a <host>/<owner>/<repo> repository", workDir)
+		}
 	}
 
 	m.mu.Lock()

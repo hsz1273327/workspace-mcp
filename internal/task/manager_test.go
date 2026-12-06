@@ -67,6 +67,13 @@ func TestRunBashSuccessAndEnvRedaction(t *testing.T) {
 	t.Setenv("WORKSPACE_TEST_SECRET", "super-secret-value")
 	mgr, proj := newTestManager(t, 4)
 
+	if _, err := mgr.RunBash(context.Background(), "", ".", `echo "nope"`, 2*time.Second); err == nil {
+		t.Fatal("expected RunBash to fail when work_dir is not inside a <host>/<owner>/<repo> repo")
+	}
+	if _, err := mgr.StartBG("", ".", `echo "nope"`, 2*time.Second); err == nil {
+		t.Fatal("expected StartBG to fail when work_dir is not inside a <host>/<owner>/<repo> repo")
+	}
+
 	res, err := mgr.RunBash(context.Background(), "", proj, `echo "hello:$WORKSPACE_TEST_SECRET"`, 5*time.Second)
 	if err != nil {
 		t.Fatalf("RunBash failed: %v", err)

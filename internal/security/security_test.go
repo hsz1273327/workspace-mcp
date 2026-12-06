@@ -36,6 +36,10 @@ func TestPathGuardTraversalAndCanonicalAllowlist(t *testing.T) {
 		t.Skipf("symlink creation not supported: %v", err)
 	}
 
+	if _, err := NewPathGuard(root, []string{"github.com/org/alpha/extra"}); err == nil {
+		t.Fatal("expected allowed_projects entry with >3 segments to be rejected")
+	}
+
 	guard, err := NewPathGuard(root, []string{"github.com/org/alpha", "gitea.example.com/team"})
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
