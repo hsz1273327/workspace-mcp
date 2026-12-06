@@ -14,17 +14,19 @@ services:
   dind:
     image: ${DOCKER_DIND_IMAGE:-docker:27-dind}
     container_name: workspace-mcp-dind
+    hostname: dind
     restart: unless-stopped
     privileged: true
     environment:
       DOCKER_TLS_CERTDIR: /certs
+      DOCKER_TLS_SAN: DNS:dind
     volumes:
       - ${WORKSPACE_MCP_HOST_WORKSPACES:-./workspaces}:/workspaces
       - dind_certs_ca:/certs/ca
       - dind_certs_client:/certs/client
       - dind_data:/var/lib/docker
     healthcheck:
-      test: ["CMD", "docker", "info"]
+      test: ["CMD-SHELL", "test -f /certs/client/cert.pem && docker info >/dev/null 2>&1"]
       interval: 15s
       timeout: 5s
       retries: 5

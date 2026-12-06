@@ -28,7 +28,7 @@ LABEL org.opencontainers.image.title="workspace-mcp" \
       org.opencontainers.image.version="${VERSION}"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git ripgrep wget \
+    && apt-get install -y --no-install-recommends bash ca-certificates git ripgrep wget \
     && npm install -g --no-audit --no-fund @devcontainers/cli \
     && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/* /root/.npm /tmp/* \
