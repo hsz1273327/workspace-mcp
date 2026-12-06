@@ -6,9 +6,10 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 
 ## Core Capabilities
 
-- **Decoupled Control Plane & Runtime**: Mounts a single parent workspaces directory and reuses project-level `.devcontainer/devcontainer.json` on demand (`devcontainer up` / `devcontainer exec`), avoiding bloated all-in-one images and container-in-container overhead.
+- **Canonical `<host>/<owner>/<repo>` Workspace Layout**: Organizes all repositories under `<workspace.root>/<host>/<owner>/<repo>` (for example, `github.com/example-org/demo` and `gitea.example.com/team/demo`), mirroring Git URLs 1-to-1 and eliminating name collisions across multiple Git hosts.
+- **Decoupled Control Plane & Runtime**: Mounts a single parent workspaces directory and reuses project-level `.devcontainer/devcontainer.json` on demand (`devcontainer up` / `devcontainer exec`), with optional idle container reclamation.
 - **Configuration Over Code**: All path mappings, runtime routing policies, timeout/resource limits, email notifications, and authentication settings are injected via external YAML/JSON configuration and environment variables. Only sanitized templates (`config.example.yaml`, `docker-compose.example.yml`, `.env.example`) are committed.
-- **Security First**: Production deployments enforce Cloudflare Access JWT validation (with bounded JWKS stale fallback); all file and working-directory operations are strictly confined to configured workspace roots; oversized command output is truncated with full logs persisted to disk and sensitive environment variables redacted.
+- **Security First**: Production deployments enforce Cloudflare Access JWT validation (with bounded JWKS stale fallback); all file and working-directory operations are strictly confined to configured workspace roots and allowlists; oversized command output is truncated with full logs persisted to disk and sensitive environment variables redacted.
 - **Synchronous, Background & Async Wake-Up Lifecycle**: Supports bounded synchronous command execution, process-group-backed (`Setpgid`) background tasks with `wait_bg`, automatic retention/log cleanup, and optional SMTP completion email alerts with configurable subject prefixes to wake up remote agents.
 
 ## Repository Structure
@@ -21,7 +22,7 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 │   └── docker-release.yaml         # Multi-arch (amd64/arm64) container publish on Release
 ├── cmd/workspace-mcp/              # Server entrypoint, housekeeping loop & graceful shutdown
 ├── docs/
-│   ├── architecture.md             # Architecture design, security model & MVP tool inventory
+│   ├── architecture.md             # Architecture design, security model & tool inventory
 │   └── deployment-and-resources.md # Resource budgeting, Docker Compose & systemd deployment
 ├── internal/
 │   ├── config/                     # External config loading, env overrides & startup validation
@@ -30,7 +31,7 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 │   ├── runtime/                    # Direct / DevContainer executors, routing & idle reclamation
 │   ├── security/                   # Cloudflare Access JWT auth, path guard & output redaction
 │   ├── task/                       # Sync execution, background tasks, retention & log GC
-│   └── workspace/                  # Workspace discovery, safe file reading, rg search & Git status
+│   └── workspace/                  # <host>/<owner>/<repo> discovery, file reading, rg search & Git status
 ├── Dockerfile                      # Multi-stage minimal Alpine image (~25 MiB) with healthcheck
 ├── docker-compose.example.yml      # Sanitized Docker Compose + optional cloudflared sidecar
 ├── config.example.yaml             # Sanitized configuration template

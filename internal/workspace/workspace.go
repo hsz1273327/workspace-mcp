@@ -30,9 +30,12 @@ const (
 	maxSearchLimit         = 200
 )
 
-// Info describes a discovered project directory inside the workspace root.
+// Info describes a discovered repository under the canonical <host>/<owner>/<repo> layout.
 type Info struct {
 	Name            string `json:"name"`
+	Host            string `json:"host"`
+	Owner           string `json:"owner"`
+	Repo            string `json:"repo"`
 	Path            string `json:"path"`
 	HasDevContainer bool   `json:"has_devcontainer"`
 	IsGitRepo       bool   `json:"is_git_repo"`
@@ -73,29 +76,55 @@ func NewService(guard *security.PathGuard) *Service {
 	return &Service{guard: guard}
 }
 
-// ListWorkspaces lists allowed top-level project directories inside the workspace root.
+// ListWorkspaces discovers allowed repositories organized as <root>/<host>/<owner>/<repo>.
 func (s *Service) ListWorkspaces() ([]Info, error) {
-	entries, err := os.ReadDir(s.guard.Root())
+	hosts, err := os.ReadDir(s.guard.Root())
 	if err != nil {
 		return nil, fmt.Errorf("read workspace root: %w", err)
 	}
 
 	var result []Info
-	for _, entry := range entries {
-		name := entry.Name()
-		if !entry.IsDir() || strings.HasPrefix(name, ".") {
+	for _, hostEntry := range hosts {
+		host := hostEntry.Name()
+		if !hostEntry.IsDir() || strings.HasPrefix(host, ".") {
 			continue
 		}
-		if !s.guard.IsProjectAllowed(name) {
+		hostPath := filepath.Join(s.guard.Root(), host)
+		owners, ownerErr := os.ReadDir(hostPath)
+		if ownerErr != nil {
 			continue
 		}
-		fullPath := filepath.Join(s.guard.Root(), name)
-		result = append(result, Info{
-			Name:            name,
-			Path:            fullPath,
-			HasDevContainer: fileExists(filepath.Join(fullPath, ".devcontainer", "devcontainer.json")),
-			IsGitRepo:       pathExists(filepath.Join(fullPath, ".git")),
-		})
+		for _, ownerEntry := range owners {
+			owner := ownerEntry.Name()
+			if !ownerEntry.IsDir() || strings.HasPrefix(owner, ".") {
+				continue
+			}
+			ownerPath := filepath.Join(hostPath, owner)
+			repos, repoErr := os.ReadDir(ownerPath)
+			if repoErr != nil {
+				continue
+			}
+			for _, repoEntry := range repos {
+				repo := repoEntry.Name()
+				if !repoEntry.IsDir() || strings.HasPrefix(repo, ".") {
+					continue
+				}
+				name := host + "/" + owner + "/" + repo
+				if !s.guard.IsProjectAllowed(name) {
+					continue
+				}
+				fullPath := filepath.Join(ownerPath, repo)
+				result = append(result, Info{
+					Name:            name,
+					Host:            host,
+					Owner:           owner,
+					Repo:            repo,
+					Path:            fullPath,
+					HasDevContainer: fileExists(filepath.Join(fullPath, ".devcontainer", "devcontainer.json")),
+					IsGitRepo:       pathExists(filepath.Join(fullPath, ".git")),
+				})
+			}
+		}
 	}
 
 	sort.Slice(result, func(i, j int) bool {

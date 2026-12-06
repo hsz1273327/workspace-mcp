@@ -22,7 +22,7 @@ import (
 func newTestDeps(t *testing.T, localDevBypass bool) Dependencies {
 	t.Helper()
 	root := t.TempDir()
-	proj := filepath.Join(root, "sample")
+	proj := filepath.Join(root, "github.com", "org", "sample")
 	if err := os.MkdirAll(proj, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -140,14 +140,14 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 		t.Fatal("expected non-empty content from list_workspaces")
 	}
 	textContent, ok := wsRes.Content[0].(*sdkmcp.TextContent)
-	if !ok || !strings.Contains(textContent.Text, "sample") {
+	if !ok || !strings.Contains(textContent.Text, "github.com/org/sample") {
 		t.Fatalf("unexpected list_workspaces output: %#v", wsRes.Content[0])
 	}
 
 	bashRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name: "run_bash",
 		Arguments: map[string]any{
-			"work_dir": "sample",
+			"work_dir": "github.com/org/sample",
 			"script":   "cat hello.txt",
 		},
 	})

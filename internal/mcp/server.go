@@ -30,35 +30,35 @@ type ListWorkspacesInput struct{}
 
 // ReadFileInput is the input schema for read_file.
 type ReadFileInput struct {
-	Path      string `json:"path" jsonschema:"Path to the file relative to the workspace root"`
+	Path      string `json:"path" jsonschema:"Path relative to workspace root under <host>/<owner>/<repo>/... (e.g. github.com/org/repo/README.md)"`
 	StartLine int    `json:"start_line,omitempty" jsonschema:"1-based starting line number (default 1)"`
 	MaxLines  int    `json:"max_lines,omitempty" jsonschema:"Maximum number of lines to read (default 200, max 1000)"`
 }
 
 // SearchCodeInput is the input schema for search_code.
 type SearchCodeInput struct {
-	Dir        string `json:"dir" jsonschema:"Directory path relative to the workspace root to search"`
+	Dir        string `json:"dir" jsonschema:"Directory path relative to workspace root under <host>/<owner>/<repo> (e.g. github.com/org/repo)"`
 	Pattern    string `json:"pattern" jsonschema:"Regular expression pattern to match"`
 	MaxResults int    `json:"max_results,omitempty" jsonschema:"Maximum matches to return (default 50, max 200)"`
 }
 
 // GitStatusInput is the input schema for git_status.
 type GitStatusInput struct {
-	Dir string `json:"dir" jsonschema:"Git repository directory relative to the workspace root"`
+	Dir string `json:"dir" jsonschema:"Git repository directory relative to workspace root (<host>/<owner>/<repo>)"`
 }
 
 // RunCommandInput is the input schema for run_bash and run_python.
 type RunCommandInput struct {
-	Project    string `json:"project,omitempty" jsonschema:"Optional project name used for runtime routing overrides"`
-	WorkDir    string `json:"work_dir" jsonschema:"Working directory relative to the workspace root"`
+	Project    string `json:"project,omitempty" jsonschema:"Optional canonical project ID (<host>/<owner>/<repo>); auto-derived from work_dir if omitted"`
+	WorkDir    string `json:"work_dir" jsonschema:"Working directory relative to workspace root (<host>/<owner>/<repo>/...)"`
 	Script     string `json:"script" jsonschema:"Script or command body to execute"`
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
 }
 
 // StartBGInput is the input schema for start_bg.
 type StartBGInput struct {
-	Project    string `json:"project,omitempty" jsonschema:"Optional project name used for runtime routing overrides"`
-	WorkDir    string `json:"work_dir" jsonschema:"Working directory relative to the workspace root"`
+	Project    string `json:"project,omitempty" jsonschema:"Optional canonical project ID (<host>/<owner>/<repo>); auto-derived from work_dir if omitted"`
+	WorkDir    string `json:"work_dir" jsonschema:"Working directory relative to workspace root (<host>/<owner>/<repo>/...)"`
 	Command    string `json:"command" jsonschema:"Shell command to run in the background"`
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds"`
 }
@@ -103,7 +103,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "list_workspaces",
-		Description: "List allowed project directories inside the configured workspace root along with Git and Dev Container indicators.",
+		Description: "List allowed repositories under the canonical <host>/<owner>/<repo> workspace layout along with Git and Dev Container indicators.",
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, _ ListWorkspacesInput) (*sdkmcp.CallToolResult, any, error) {
 		list, err := deps.Workspace.ListWorkspaces()
 		if err != nil {
@@ -114,7 +114,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "read_file",
-		Description: "Read a bounded range of lines from a file inside the allowed workspace root.",
+		Description: "Read a bounded range of lines from a file inside a <host>/<owner>/<repo> repository.",
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ReadFileInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Workspace.ReadFile(in.Path, in.StartLine, in.MaxLines)
 		if err != nil {
@@ -125,7 +125,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "search_code",
-		Description: "Search text files in a workspace directory using a regular expression pattern.",
+		Description: "Search text files in a <host>/<owner>/<repo> directory using a regular expression pattern.",
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in SearchCodeInput) (*sdkmcp.CallToolResult, any, error) {
 		matches, err := deps.Workspace.SearchCode(in.Dir, in.Pattern, in.MaxResults)
 		if err != nil {
@@ -136,7 +136,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "git_status",
-		Description: "Inspect read-only Git branch and working-tree status for a repository inside the workspace.",
+		Description: "Inspect read-only Git branch and working-tree status for a <host>/<owner>/<repo> repository.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in GitStatusInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Workspace.GitStatus(ctx, in.Dir)
 		if err != nil {
@@ -147,7 +147,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_bash",
-		Description: "Run a bash script synchronously inside a workspace directory with timeout, process-group cleanup, and output truncation.",
+		Description: "Run a bash script synchronously inside a <host>/<owner>/<repo> directory with timeout, process-group cleanup, and output truncation.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.RunBash(ctx, in.Project, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
@@ -158,7 +158,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_python",
-		Description: "Run a Python 3 script synchronously inside a workspace directory with timeout, process-group cleanup, and output truncation.",
+		Description: "Run a Python 3 script synchronously inside a <host>/<owner>/<repo> directory with timeout, process-group cleanup, and output truncation.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.RunPython(ctx, in.Project, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
@@ -169,7 +169,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "start_bg",
-		Description: "Start a long-running shell command in the background with its own process group and persistent log file.",
+		Description: "Start a long-running shell command in the background inside a <host>/<owner>/<repo> directory with its own process group and persistent log file.",
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in StartBGInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.StartBG(in.Project, in.WorkDir, in.Command, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {

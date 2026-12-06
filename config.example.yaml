@@ -24,9 +24,11 @@ auth:
     jwks_refresh_interval: "1h"
 
 workspace:
-  # 挂载的工作区父目录（所有项目均应位于该目录下）
+  # 挂载的工作区父目录；所有仓库按 <host>/<owner>/<repo> 规范存放
+  # 例如: /workspaces/github.com/example-org/demo 或 /workspaces/gitea.example.com/team/demo
   root: "/workspaces"
-  # 可选：项目目录名白名单；为空时默认允许 root 下的直接子目录
+  # 可选：白名单支持三段式仓库标识（github.com/example-org/demo）或域名/组前缀（gitea.example.com/team）
+  # 为空时默认允许 root 下所有符合 <host>/<owner>/<repo> 结构的仓库
   allowed_projects: []
 
 runtime:
@@ -35,9 +37,9 @@ runtime:
   devcontainer_cli: "devcontainer"
   # 空闲 Dev Container 自动回收阈值；"0s" 表示关闭，家庭服务器建议设为 "2h"
   devcontainer_idle_ttl: "0s"
-  # 按项目覆盖执行策略示例
+  # 按规范项目标识 (<host>/<owner>/<repo>) 覆盖执行策略示例
   project_overrides: {}
-  #   example-project:
+  #   github.com/example-org/demo:
   #     mode: "devcontainer"
 
 execution:
