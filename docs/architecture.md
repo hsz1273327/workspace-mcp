@@ -1,4 +1,4 @@
-# workspace-mcp 架构设计文档
+# workspace-mcp 架构设计
 
 ## 1. 目标与技术栈
 
@@ -11,12 +11,12 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `cmd/workspace-mcp` | 命令行参数解析、配置加载、HTTP 服务启动、定期清理任务（过期日志与空闲 Dev Container 回收）及 `SIGINT`/`SIGTERM` 优雅退出。 |
-| `internal/config` | 加载 YAML/JSON 配置与环境变量覆盖，执行严格启动校验（非本地开发模式禁止关闭鉴权；开启 `local_dev_bypass` 时强制绑定回环地址；SMTP 邮件头防 CR/LF 注入）。 |
+| `cmd/workspace-mcp` | 命令行参数解析、配置加载、HTTP 服务启动、动态巡检清理循环（过期日志与空闲 Dev Container 回收）及 `SIGINT`/`SIGTERM` 优雅退出。 |
+| `internal/config` | 加载 YAML/JSON 配置与环境变量覆盖，执行严格启动校验（非本地开发模式禁止关闭鉴权；开启 `local_dev_bypass` 时强制绑定回环地址；`devcontainer_idle_ttl` 默认 `2h` 且启用时最低 `1h`；SMTP 邮件头防 CR/LF 注入）。 |
 | `internal/security` | 1) Cloudflare Access JWT 中间件（JWKS 缓存/刷新、有界过期宽限与 fail-closed、RS256 验签及 `iss`/`aud`/`exp`/`nbf` 校验）；2) 基于 `<host>/<owner>/<repo>` 的路径规范化、软链接逃逸防护与多段白名单匹配；3) 命令输出截断落盘与敏感环境变量过滤。 |
-| `internal/workspace` | 扫描 `<root>/<host>/<owner>/<repo>` 发现允许的仓库（含 `host`/`owner`/`repo` 元数据）、有界文件读取（10 MiB 源文件上限）、流式 `ripgrep` 加速代码检索（自动回退 Go 内置遍历）与只读 Git 状态查询。 |
-| `internal/runtime` | 统一 `Executor` 接口，依据项目配置与 `.devcontainer/devcontainer.json` 自动路由至宿主机直接执行（`DirectExecutor`）或按需复用的 Dev Container（`DevContainerExecutor`），并支持按空闲 TTL 自动停止闲置容器。 |
-| `internal/task` | 同步命令执行与异步后台任务管理器：支持由 `work_dir` 自动推导规范项目 ID（`<host>/<owner>/<repo>`）、独立进程组（`Setpgid: true`）、有界滑动内存窗口、并发上限、短等待 `WaitBG`、历史任务淘汰（`max_retained_bg_tasks`）、过期日志清理（`task_log_retention`）及异步完成通知钩子。 |
+| `internal/workspace` | 扫描 `<root>/<host>/<owner>/<repo>` 发现允许的仓库（含 `host`/`owner`/`repo` 元数据）、有界文件读取（10 MiB 源文件上限）、流式 `ripgrep` 加速代码检索（自动回退 Go 内置遍历）与只读 Git 状态查询（自动注入受限 `safe.directory`）。 |
+| `internal/runtime` | 统一 `Executor` 接口，依据项目配置与 `.devcontainer/devcontainer.json` 自动路由至宿主机直接执行（`DirectExecutor`）或按需拉起/复用的 Dev Container（`DevContainerExecutor`），支持单飞冷启动、POSIX `sh` 精简镜像回退、容器内孤儿进程清理与空闲 TTL 自动回收。 |
+| `internal/task` | 同步命令执行与异步后台任务管理器：支持由 `work_dir` 自动推导并校验规范项目 ID（`<host>/<owner>/<repo>`）、独立进程组（`Setpgid: true`）、有界滑动内存窗口、并发上限、活跃任务回收豁免、短等待 `WaitBG`、历史任务淘汰（`max_retained_bg_tasks`）、过期日志清理（`task_log_retention`）及异步完成通知钩子。 |
 | `internal/notify` | 基于 Go 标准库 `net/smtp` 与 `crypto/tls`（强制 TLS 1.2+ / STARTTLS）的可选任务完成邮件通知器，支持自定义标题前缀以触发远端 Agent 自动唤醒。 |
 | `internal/mcp` | 基于官方 Go MCP SDK 注册 11 个强类型工具，挂载 `/mcp` Streamable HTTP 处理器与 `/healthz` 健康检查。 |
 
@@ -27,11 +27,23 @@
 3. **资源与输出上限**：同步和异步任务均强制执行默认与最大超时上限、最大并发数、滑动内存窗口与单次返回输出字节上限；超长输出完整写入 `logging.task_log_dir`，仅向模型返回截断摘要与日志路径。
 4. **凭据防回显**：子进程执行前按 `redact_env_keys` 过滤宿主机敏感环境变量；SMTP 密码仅从 `password_env` 指定的环境变量读取，严禁明文写入配置或日志。
 
-## 4. 已实现的工具清单
+## 4. 已实现的工具清单（11 个）
 
-- **工作区与代码检索**：`list_workspaces`、`read_file`、`search_code`、`git_status`
-- **同步命令执行**：`run_bash`、`run_python`
-- **后台任务管理**：`start_bg`、`poll_bg`、`wait_bg`、`kill_bg`、`list_bg`
+| 工具名 | 分类 | 必填参数 | 可选参数 | 用途说明 |
+| --- | --- | --- | --- | --- |
+| `list_workspaces` | 工作区 | 无 | 无 | 扫描 `<root>/<host>/<owner>/<repo>`，返回允许访问的仓库及其 `host`/`owner`/`repo`、Git 与 Dev Container 标记 |
+| `read_file` | 工作区 | `path` | `start_line`（默认 1）、`max_lines`（默认 200，上限 1000） | 按行范围安全读取仓库内文本文件（源文件上限 10 MiB） |
+| `search_code` | 工作区 | `dir`、`pattern` | `max_results`（默认 50，上限 200） | 在指定目录执行正则检索（优先流式 `rg`，缺失时回退 Go 遍历） |
+| `git_status` | 工作区 | `dir` | 无 | 返回指定仓库当前分支与工作区变更状态（只读） |
+| `run_bash` | 同步执行 | `work_dir`、`script` | `project`、`timeout_sec` | 在仓库内同步执行 Shell 脚本（DevContainer 无 `bash` 时自动回退 `sh`） |
+| `run_python` | 同步执行 | `work_dir`、`script` | `project`、`timeout_sec` | 在仓库内同步执行 `python3` 脚本 |
+| `start_bg` | 后台任务 | `work_dir`、`command` | `project`、`timeout_sec` | 启动独立进程组后台命令并落盘完整日志，返回任务 `id` |
+| `poll_bg` | 后台任务 | `id` | `offset`、`max_bytes`（默认 32768） | 按字节偏移拉取后台任务增量输出与最新状态 |
+| `wait_bg` | 后台任务 | `id` | `offset`、`max_bytes`、`wait_timeout_sec`（默认 25，上限 60） | 短等待后台任务结束并返回最新状态与增量输出 |
+| `kill_bg` | 后台任务 | `id` | 无 | 强杀后台任务进程组（DevContainer 模式下同步清理容器内子孙进程） |
+| `list_bg` | 后台任务 | 无 | 无 | 列出内存中追踪的所有后台任务及其生命周期状态 |
+
+> 所有路径参数（`path`、`dir`、`work_dir`）均相对于 `workspace.root` 下的 `<host>/<owner>/<repo>`（例如 `github.com/example-org/demo`）；`project` 省略时由 `work_dir` 自动推导，显式传入时须与推导结果一致。
 
 ## 5. GitHub Actions 自动化与部署
 

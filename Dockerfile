@@ -17,8 +17,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 FROM docker:27-cli AS docker-cli
 
 # Debian bookworm-slim (glibc) runtime with Node.js LTS, @devcontainers/cli, Docker CLI,
-# bash, git, ripgrep, and wget so DevContainer orchestration works reliably across amd64/arm64
-# without musl native-module compilation issues.
+# bash, git, python3, ripgrep, and wget so all 11 MCP tools and DevContainer orchestration
+# work reliably across amd64/arm64 without musl native-module compilation issues.
 FROM node:22-bookworm-slim
 
 ARG VERSION=dev
@@ -28,10 +28,11 @@ LABEL org.opencontainers.image.title="workspace-mcp" \
       org.opencontainers.image.version="${VERSION}"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash ca-certificates git ripgrep wget \
+    && apt-get install -y --no-install-recommends bash ca-certificates git python3 ripgrep wget \
     && npm install -g --no-audit --no-fund @devcontainers/cli \
     && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/* /root/.npm /tmp/* \
+    && git config --system --add safe.directory '*' \
     && useradd -m -u 10001 -s /bin/bash workspace \
     && mkdir -p /var/log/workspace-mcp/tasks /workspaces \
     && chown -R workspace:workspace /var/log/workspace-mcp /workspaces
