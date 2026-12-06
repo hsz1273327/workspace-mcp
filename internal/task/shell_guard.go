@@ -6,9 +6,10 @@ import (
 )
 
 // detectForbiddenShellCLI inspects a shell script or command line and reports whether it
-// invokes a forge CLI ("gh" or "tea", including absolute/relative paths to them) in a shell
-// command position. String arguments, comments, and unrelated identifiers are ignored, while
-// command substitutions ($(...) and `...`) are scanned recursively.
+// invokes a forge CLI ("gh" or "tea", including absolute/relative paths to them) or uses
+// command substitution ($(...) / `...`) directly as a command name in a shell command position.
+// It is a workflow guardrail to keep gh/tea out of DevContainer shell runs; ordinary variable
+// expansions like "$BIN" remain permitted to avoid breaking legitimate build scripts.
 func detectForbiddenShellCLI(script string) (string, bool) {
 	expectCmd := true
 	inWrapper := false
@@ -32,9 +33,13 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 			continue
 		}
 
-		// Redirections like >&2 or <&0 must not be treated as background `&` separators.
-		if (c == '>' || c == '<') && i+1 < n && script[i+1] == '&' {
-			i += 2
+		// Skip shell redirection operators and their targets (e.g. `2>&1`, `1<&0`,
+		// `>/dev/null`, `2> /tmp/err`, `&>/dev/null`) without consuming or resetting expectCmd.
+		if nextIdx, isRedir, forbidden, blocked := skipShellRedirection(script, i); isRedir {
+			if blocked {
+				return forbidden, true
+			}
+			i = nextIdx
 			continue
 		}
 
@@ -54,92 +59,21 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 			continue
 		}
 
-		// Parse one shell word, recursively scanning any embedded command substitutions.
-		var word strings.Builder
-		for i < n {
-			ch := script[i]
-			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
-				ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' || ch == '{' || ch == '}' {
-				break
-			}
-
-			switch ch {
-			case '\\':
-				i++
-				if i < n {
-					word.WriteByte(script[i])
-					i++
-				}
-			case '\'':
-				i++
-				for i < n && script[i] != '\'' {
-					word.WriteByte(script[i])
-					i++
-				}
-				if i < n {
-					i++ // consume closing single quote
-				}
-			case '"':
-				i++
-				for i < n && script[i] != '"' {
-					if script[i] == '\\' && i+1 < n {
-						word.WriteByte(script[i+1])
-						i += 2
-						continue
-					}
-					if script[i] == '$' && i+1 < n && script[i+1] == '(' {
-						inner, nextIdx := extractCommandSubst(script, i+2)
-						if forbidden, ok := detectForbiddenShellCLI(inner); ok {
-							return forbidden, true
-						}
-						i = nextIdx
-						continue
-					}
-					if script[i] == '`' {
-						inner, nextIdx := extractBacktickSubst(script, i+1)
-						if forbidden, ok := detectForbiddenShellCLI(inner); ok {
-							return forbidden, true
-						}
-						i = nextIdx
-						continue
-					}
-					word.WriteByte(script[i])
-					i++
-				}
-				if i < n {
-					i++ // consume closing double quote
-				}
-			case '$':
-				if i+1 < n && script[i+1] == '(' {
-					inner, nextIdx := extractCommandSubst(script, i+2)
-					if forbidden, ok := detectForbiddenShellCLI(inner); ok {
-						return forbidden, true
-					}
-					i = nextIdx
-					continue
-				}
-				word.WriteByte(ch)
-				i++
-			case '`':
-				inner, nextIdx := extractBacktickSubst(script, i+1)
-				if forbidden, ok := detectForbiddenShellCLI(inner); ok {
-					return forbidden, true
-				}
-				i = nextIdx
-			default:
-				word.WriteByte(ch)
-				i++
-			}
+		tok, nextIdx, hasSubst, forbidden, blocked := readShellWord(script, i)
+		if blocked {
+			return forbidden, true
 		}
-
-		tok := word.String()
-		if tok == "" {
+		i = nextIdx
+		if tok == "" && !hasSubst {
 			continue
 		}
 
 		if expectCmd {
 			if isShellEnvAssignment(tok) {
 				continue
+			}
+			if hasSubst {
+				return "command-substitution", true
 			}
 			if isShellCommandPrefix(tok) {
 				inWrapper = true
@@ -149,14 +83,161 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 				continue
 			}
 			inWrapper = false
-			if forbidden, ok := matchForbiddenForgeCLI(tok); ok {
-				return forbidden, true
+			if forbiddenCLI, ok := matchForbiddenForgeCLI(tok); ok {
+				return forbiddenCLI, true
 			}
 			expectCmd = false
 		}
 	}
 
 	return "", false
+}
+
+// skipShellRedirection checks if script[start:] begins with a shell redirection operator
+// (optional fd digits + `<`/`>`, or `&>`/`&>>`), skips the operator and its target word
+// (scanning any command substitutions inside the target), and returns the next index.
+func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, forbidden string, blocked bool) {
+	n := len(script)
+	i := start
+
+	// Optional file descriptor digits before < or >.
+	for i < n && script[i] >= '0' && script[i] <= '9' {
+		i++
+	}
+
+	if i == start && i+1 < n && script[i] == '&' && script[i+1] == '>' {
+		// Bash &> or &>> redirection.
+		i += 2
+		if i < n && script[i] == '>' {
+			i++
+		}
+	} else if i < n && (script[i] == '>' || script[i] == '<') {
+		op := script[i]
+		i++
+		if i < n {
+			switch {
+			case op == '>' && (script[i] == '>' || script[i] == '&' || script[i] == '|'):
+				i++
+			case op == '<' && (script[i] == '&' || script[i] == '>'):
+				i++
+			case op == '<' && script[i] == '<':
+				i++
+				if i < n && (script[i] == '<' || script[i] == '-') {
+					i++
+				}
+			}
+		}
+	} else {
+		return start, false, "", false
+	}
+
+	// Skip horizontal whitespace between redirection operator and its target word.
+	for i < n && (script[i] == ' ' || script[i] == '\t' || script[i] == '\r') {
+		i++
+	}
+	if i < n && !isShellDelimiter(script[i]) {
+		_, wordEnd, _, fb, blk := readShellWord(script, i)
+		if blk {
+			return wordEnd, true, fb, true
+		}
+		i = wordEnd
+	}
+	return i, true, "", false
+}
+
+func isShellDelimiter(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
+		ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' || ch == '{' || ch == '}' ||
+		ch == '<' || ch == '>'
+}
+
+// readShellWord parses one shell word starting at start, recursively scanning any embedded
+// command substitutions ($(...) and `...`).
+func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst bool, forbidden string, blocked bool) {
+	var word strings.Builder
+	i := start
+	n := len(script)
+
+	for i < n {
+		ch := script[i]
+		if isShellDelimiter(ch) {
+			break
+		}
+
+		switch ch {
+		case '\\':
+			i++
+			if i < n {
+				word.WriteByte(script[i])
+				i++
+			}
+		case '\'':
+			i++
+			for i < n && script[i] != '\'' {
+				word.WriteByte(script[i])
+				i++
+			}
+			if i < n {
+				i++ // consume closing single quote
+			}
+		case '"':
+			i++
+			for i < n && script[i] != '"' {
+				if script[i] == '\\' && i+1 < n {
+					word.WriteByte(script[i+1])
+					i += 2
+					continue
+				}
+				if script[i] == '$' && i+1 < n && script[i+1] == '(' {
+					hasSubst = true
+					inner, afterSubst := extractCommandSubst(script, i+2)
+					if fb, ok := detectForbiddenShellCLI(inner); ok {
+						return "", afterSubst, true, fb, true
+					}
+					i = afterSubst
+					continue
+				}
+				if script[i] == '`' {
+					hasSubst = true
+					inner, afterSubst := extractBacktickSubst(script, i+1)
+					if fb, ok := detectForbiddenShellCLI(inner); ok {
+						return "", afterSubst, true, fb, true
+					}
+					i = afterSubst
+					continue
+				}
+				word.WriteByte(script[i])
+				i++
+			}
+			if i < n {
+				i++ // consume closing double quote
+			}
+		case '$':
+			if i+1 < n && script[i+1] == '(' {
+				hasSubst = true
+				inner, afterSubst := extractCommandSubst(script, i+2)
+				if fb, ok := detectForbiddenShellCLI(inner); ok {
+					return "", afterSubst, true, fb, true
+				}
+				i = afterSubst
+				continue
+			}
+			word.WriteByte(ch)
+			i++
+		case '`':
+			hasSubst = true
+			inner, afterSubst := extractBacktickSubst(script, i+1)
+			if fb, ok := detectForbiddenShellCLI(inner); ok {
+				return "", afterSubst, true, fb, true
+			}
+			i = afterSubst
+		default:
+			word.WriteByte(ch)
+			i++
+		}
+	}
+
+	return word.String(), i, hasSubst, "", false
 }
 
 // extractCommandSubst extracts the body of $(...) starting at start (just after "$(")
@@ -236,14 +317,13 @@ func isShellEnvAssignment(tok string) bool {
 	}
 	for i := 0; i < eq; i++ {
 		c := tok[i]
-		if i == 0 {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
-				return false
-			}
-		} else {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-				return false
-			}
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if i > 0 && !isLetter && !isDigit {
+			return false
 		}
 	}
 	return true

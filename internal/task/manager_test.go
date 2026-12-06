@@ -142,6 +142,13 @@ func TestForbiddenForgeCLIsBlockedInRunBashAndStartBG(t *testing.T) {
 		"echo `tea milestones`",
 		`"gh" status`,
 		`command -p gh --version`,
+		`2>&1 gh --version`,
+		`1<&0 tea pr list`,
+		`>/dev/null gh issue list`,
+		`2> /dev/null tea issues`,
+		`&>/dev/null gh status`,
+		`$(printf gh) issue list`,
+		"`echo tea` pr list",
 	}
 	for _, script := range blocked {
 		if _, err := mgr.RunBash(context.Background(), proj, proj, script, 2*time.Second); err == nil {
@@ -158,6 +165,9 @@ func TestForbiddenForgeCLIsBlockedInRunBashAndStartBG(t *testing.T) {
 		`printf "%s\n" high tea_cup`,
 		"# gh issue list\necho ok",
 		`echo foo >&2`,
+		`echo foo 2>&1`,
+		`FOO=$(echo bar) echo "$FOO"`,
+		`echo "$(echo hi)"`,
 	}
 	for _, script := range allowed {
 		res, err := mgr.RunBash(context.Background(), proj, proj, script, 5*time.Second)
@@ -199,6 +209,22 @@ func TestRunControlCLIWhitelistAndDirectExecution(t *testing.T) {
 	for _, disallowed := range []string{"bash", "sh", "python3", "/usr/bin/git", "ls", ""} {
 		if _, err := mgr.RunControlCLI(context.Background(), proj, proj, disallowed, []string{"--version"}, 5*time.Second); err == nil {
 			t.Errorf("expected RunControlCLI to reject disallowed cli %q", disallowed)
+		}
+	}
+
+	disallowedGitArgs := [][]string{
+		{"-C", "/tmp", "status"},
+		{"-C/tmp", "status"},
+		{"--git-dir=/tmp/.git", "status"},
+		{"--git-dir", "/tmp/.git", "status"},
+		{"--work-tree=/tmp", "status"},
+		{"--work-tree", "/tmp", "status"},
+		{"-c", "core.worktree=/tmp", "status"},
+		{"-c", "safe.directory=*", "status"},
+	}
+	for _, gitArgs := range disallowedGitArgs {
+		if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", gitArgs, 5*time.Second); err == nil {
+			t.Errorf("expected RunControlCLI to reject directory-escaping git args %v", gitArgs)
 		}
 	}
 
