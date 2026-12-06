@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -123,6 +124,92 @@ func TestRunBashMissingCommandNotifiesInbox(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for missing-tool email notification")
+	}
+}
+
+func TestForbiddenForgeCLIsBlockedInRunBashAndStartBG(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	blocked := []string{
+		`gh issue list`,
+		`tea pr list`,
+		`/usr/bin/gh auth status`,
+		`/usr/local/bin/tea login list`,
+		`cd sub && PAGER=cat gh pr view 22 | head -n 10`,
+		`if true; then tea issues; fi`,
+		`echo "$(gh auth token)"`,
+		"echo `tea milestones`",
+		`"gh" status`,
+		`command -p gh --version`,
+	}
+	for _, script := range blocked {
+		if _, err := mgr.RunBash(context.Background(), proj, proj, script, 2*time.Second); err == nil {
+			t.Errorf("expected RunBash to block %q", script)
+		}
+		if _, err := mgr.StartBG(proj, proj, script, 2*time.Second); err == nil {
+			t.Errorf("expected StartBG to block %q", script)
+		}
+	}
+
+	allowed := []string{
+		`echo "gh issue list"`,
+		`echo 'tea pr list'`,
+		`printf "%s\n" high tea_cup`,
+		"# gh issue list\necho ok",
+		`echo foo >&2`,
+	}
+	for _, script := range allowed {
+		res, err := mgr.RunBash(context.Background(), proj, proj, script, 5*time.Second)
+		if err != nil {
+			t.Errorf("expected RunBash to allow %q, got err: %v", script, err)
+		} else if res.ExitCode != 0 {
+			t.Errorf("expected exit 0 for %q, got %d (%q)", script, res.ExitCode, res.Output)
+		}
+	}
+}
+
+func TestRunControlCLIWhitelistAndDirectExecution(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "dc-repo")
+	if err := os.MkdirAll(filepath.Join(repo, ".devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".devcontainer", "devcontainer.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Configure router to force DevContainer mode with a nonexistent CLI; RunControlCLI
+	// must still run directly on the control plane without touching DevContainer.
+	router := runtime.NewRouter(runtime.ModeDevContainer, nil, "nonexistent-devcontainer-cli")
+	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+	})
+	defer mgr.Shutdown()
+
+	const proj = "github.com/org/dc-repo"
+
+	for _, disallowed := range []string{"bash", "sh", "python3", "/usr/bin/git", "ls", ""} {
+		if _, err := mgr.RunControlCLI(context.Background(), proj, proj, disallowed, []string{"--version"}, 5*time.Second); err == nil {
+			t.Errorf("expected RunControlCLI to reject disallowed cli %q", disallowed)
+		}
+	}
+
+	if _, err := exec.LookPath("git"); err == nil {
+		res, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", []string{"--version"}, 5*time.Second)
+		if err != nil {
+			t.Fatalf("RunControlCLI(git --version) failed: %v", err)
+		}
+		if res.ExitCode != 0 || res.RuntimeMode != runtime.ModeDirect || !strings.Contains(res.Output, "git version") {
+			t.Fatalf("unexpected RunControlCLI result: %+v", res)
+		}
 	}
 }
 

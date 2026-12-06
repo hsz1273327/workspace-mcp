@@ -314,9 +314,14 @@ func (m *Manager) TouchActivity(target string) {
 }
 
 // RunBash executes a shell script synchronously inside a <host>/<owner>/<repo> directory.
+// Direct invocations of gh or tea are rejected so forge CLIs always run on the control plane
+// via RunControlCLI.
 func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
 	if strings.TrimSpace(script) == "" {
 		return nil, errors.New("script cannot be empty")
+	}
+	if forbidden, ok := detectForbiddenShellCLI(script); ok {
+		return nil, fmt.Errorf("direct invocation of %q is not allowed in run_bash; use run_control_cli instead so control-plane credentials are used outside DevContainer", forbidden)
 	}
 	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout)
 }
@@ -327,6 +332,144 @@ func (m *Manager) RunPython(ctx context.Context, project, workDir, script string
 		return nil, errors.New("script cannot be empty")
 	}
 	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout)
+}
+
+// RunControlCLI executes a whitelisted control-plane CLI ("gh", "tea", or "git") directly
+// on the control plane (always outside DevContainer) without invoking a shell interpreter.
+func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli string, args []string, timeout time.Duration) (*SyncResult, error) {
+	trimmedCLI := strings.TrimSpace(cli)
+	switch trimmedCLI {
+	case "gh", "tea", "git":
+	default:
+		return nil, fmt.Errorf("cli %q is not allowed in run_control_cli (must be one of: gh, tea, git)", cli)
+	}
+
+	resolvedDir, err := m.guard.ResolveDir(workDir)
+	if err != nil {
+		return nil, err
+	}
+	project, err = m.resolveCanonicalProject(project, workDir, resolvedDir)
+	if err != nil {
+		return nil, err
+	}
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
+
+	m.mu.Lock()
+	m.activeSync[repoRoot]++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.activeSync[repoRoot]--
+		if m.activeSync[repoRoot] <= 0 {
+			delete(m.activeSync, repoRoot)
+		}
+		m.mu.Unlock()
+		m.router.TouchDevContainerIfTracked(repoRoot)
+	}()
+
+	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
+	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
+	defer cancel()
+
+	taskID := fmt.Sprintf("cli-%d", m.seq.Add(1))
+	effectiveArgs := make([]string, 0, len(args)+4)
+	if trimmedCLI == "git" {
+		effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+resolvedDir)
+		if repoRoot != resolvedDir {
+			effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+repoRoot)
+		}
+	}
+	effectiveArgs = append(effectiveArgs, args...)
+
+	slog.Debug("executing control-plane CLI",
+		"task_id", taskID,
+		"project", project,
+		"runtime_mode", runtime.ModeDirect,
+		"repo_root", repoRoot,
+		"work_dir", resolvedDir,
+		"cli", trimmedCLI,
+	)
+
+	cmd := exec.CommandContext(execCtx, trimmedCLI, effectiveArgs...)
+	cmd.Dir = resolvedDir
+	cmd.Env = m.output.FilterEnv(os.Environ())
+
+	configureProcessGroup(cmd)
+	buf := newLockedBuffer(maxSyncMemoryBytes, nil)
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			missing := missingToolName(err, trimmedCLI)
+			missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", missing, err)
+			m.NotifyMissingTool("run_control_cli", resolvedDir, missing, missingErr)
+			return nil, missingErr
+		}
+		return nil, fmt.Errorf("start control-plane CLI %q: %w", trimmedCLI, err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	var waitErr error
+	timedOut := false
+	select {
+	case waitErr = <-waitDone:
+	case <-execCtx.Done():
+		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
+		killProcessGroup(cmd)
+		waitErr = <-waitDone
+	}
+	if !timedOut && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+		timedOut = true
+	}
+
+	duration := time.Since(start)
+	exitCode := extractExitCode(waitErr)
+	inline, truncated, logPath, procErr := m.output.Process(taskID, buf.Bytes())
+	if procErr != nil {
+		return nil, procErr
+	}
+
+	if exitCode == 127 && !timedOut {
+		now := time.Now()
+		m.dispatchNotification(notify.TaskCompletionEvent{
+			TaskID:     taskID,
+			Project:    project,
+			WorkDir:    resolvedDir,
+			Command:    trimmedCLI,
+			Status:     string(BGStatusFailed),
+			ExitCode:   exitCode,
+			StartedAt:  start,
+			FinishedAt: now,
+			LogPath:    logPath,
+			OutputTail: inline,
+		})
+	}
+
+	slog.Debug("control-plane CLI finished",
+		"task_id", taskID,
+		"project", project,
+		"runtime_mode", runtime.ModeDirect,
+		"cli", trimmedCLI,
+		"exit_code", exitCode,
+		"timed_out", timedOut,
+		"duration_ms", duration.Milliseconds(),
+	)
+
+	return &SyncResult{
+		ExitCode:    exitCode,
+		Output:      inline,
+		Truncated:   truncated,
+		LogPath:     logPath,
+		DurationMs:  duration.Milliseconds(),
+		TimedOut:    timedOut,
+		RuntimeMode: runtime.ModeDirect,
+	}, nil
 }
 
 // resolveCanonicalProject derives the canonical <host>/<owner>/<repo> ID from resolvedDir,
@@ -506,10 +649,14 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 }
 
 // StartBG starts a long-running command inside a <host>/<owner>/<repo> directory in its own
-// process group and returns its initial task metadata.
+// process group and returns its initial task metadata. Direct invocations of gh or tea are
+// rejected so forge CLIs always run on the control plane via RunControlCLI.
 func (m *Manager) StartBG(project, workDir, command string, timeout time.Duration) (*BGTaskInfo, error) {
 	if strings.TrimSpace(command) == "" {
 		return nil, errors.New("command cannot be empty")
+	}
+	if forbidden, ok := detectForbiddenShellCLI(command); ok {
+		return nil, fmt.Errorf("direct invocation of %q is not allowed in start_bg; use run_control_cli instead so control-plane credentials are used outside DevContainer", forbidden)
 	}
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
