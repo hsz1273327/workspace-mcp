@@ -9,7 +9,7 @@
 | **`workspace-mcp`（Go 控制面）** | < 0.1% | 12 – 20 MiB | 约 35 – 180 MiB（调用 `devcontainer` CLI 时短暂升高） | `node:22-bookworm-slim` 镜像约 250 MiB（内置 `docker`/`buildx`/`compose` 与 `@devcontainers/cli`） |
 | **`dind` Sidecar（`docker:27-dind`）** | < 0.5% | 60 – 100 MiB | 视 Dev Container 数量与独立镜像卷大小而定 | Docker Compose 默认随控制面一同启动，隔离 AI 拉起的 Dev Container |
 | **`cloudflared`（Cloudflare Tunnel，可选）** | < 0.5% | 25 – 45 MiB | 50 – 80 MiB | 负责出站 TLS 隧道与 Access 接入，无需公网开放端口 |
-| **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，建议启用 `devcontainer_idle_ttl` 自动回收 |
+| **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，默认闲置 `2h` 自动停止回收 |
 | **重型构建（Rust / C++ / 多服务）** | 突发型 | 300 – 800 MiB / 容器 | 2 – 6 GiB | 建议配合 `max_bg_tasks` 控制并发数 |
 | **任务日志目录（`task_log_dir`）** | — | — | 50 – 500 MiB | 受 `task_log_retention` 定期自动清理（默认 7 天） |
 
@@ -24,13 +24,13 @@
 ```
 
 - **默认配置（`max_bg_tasks: 8`、`max_retained_bg_tasks: 32`）**：日常控制面常驻内存约 **20 – 35 MiB**，建议 Compose 容器限制 `mem_limit: 512m` 为 Node.js `devcontainer` CLI 留足冷启动余量。
-- **紧凑配置（适合 8 GB RAM NUC8 / NAS）**：设为 `max_bg_tasks: 4`、`max_retained_bg_tasks: 16`、`devcontainer_idle_ttl: "2h"`、`task_log_retention: "72h"`，既控制日志内存，也防止闲置 Dev Container 长期占内存。
+- **紧凑配置（适合 8 GB RAM NUC8 / NAS）**：设为 `max_bg_tasks: 4`、`max_retained_bg_tasks: 16`、`devcontainer_idle_ttl: "1h"`、`task_log_retention: "72h"`，既控制日志内存，也防止闲置 Dev Container 长期占内存。
 
 ## 2. 内置效率与资源优化机制
 
 1. **有界内存滑动窗口**：同步命令（4 MiB）与后台任务（1 MiB）均设内存上限，完整日志流式落盘，杜绝长构建 OOM。
-2. **任务历史淘汰 + 过期日志清理**：后台每 15 分钟自动清理超过 `task_log_retention` 的历史 `.log` 文件（保留仍在运行的任务日志），并按 `max_retained_bg_tasks` 淘汰最旧已完成任务释放内存。
-3. **按需拉起与空闲 Dev Container 回收**：首次调用带 `.devcontainer/devcontainer.json` 的仓库时按需执行 `devcontainer up`（同仓库单飞互斥防并发重复拉起）；开启 `runtime.devcontainer_idle_ttl`（如 `"2h"`）后，每 15 分钟自动停止超期未活跃的 Dev Container（通过 `devcontainer.local_folder` 标签精准匹配）。
+2. **任务历史淘汰 + 过期日志清理**：后台定期自动清理超过 `task_log_retention` 的历史 `.log` 文件（保留仍在运行的任务日志），并按 `max_retained_bg_tasks` 淘汰最旧已完成任务释放内存。
+3. **按需拉起与空闲 Dev Container 回收**：首次调用带 `.devcontainer/devcontainer.json` 的仓库时按需执行 `devcontainer up`（同仓库单飞互斥防并发重复拉起）；默认 `runtime.devcontainer_idle_ttl` 为 `"2h"`（启用时最低允许 `"1h"`，设为 `"0s"` 可关闭）。存在运行中同步/后台任务的仓库自动豁免回收，命令结束与同仓库只读/轮询工具访问均会自动续期，彻底闲置超期后仅执行 `docker stop`（不删容器/缓存），下次调用秒级恢复。
 4. **代码检索加速**：镜像与宿主机安装 `rg`（ripgrep）时，`search_code` 自动走流式 `rg` 加速路径并在达到 `max_results` 时提前结束进程；未安装时透明回退到内置 Go 遍历器。
 
 ## 3. 部署模式选择
@@ -72,7 +72,7 @@ cp config.example.yaml config.yaml
    - 容器内监听地址必须设为 `server.listen_addr: "0.0.0.0:8080"`（宿主机端口已在 `docker-compose.example.yml` 中限定仅绑定 `127.0.0.1:8080`）。
    - 保持 `workspace.root: "/workspaces"`。
    - 生产环境填写 `auth.cloudflare_access.team_domain` 与 `audience`（保持 `local_dev_bypass: false`）。
-   - 建议将 `runtime.devcontainer_idle_ttl` 设为 `"2h"`，避免闲置 Dev Container 长期占内存。
+   - `runtime.devcontainer_idle_ttl` 默认为 `"2h"`（最低 `"1h"`，设为 `"0s"` 关闭），一般保持默认即可。
 
 ### 4.3 启动服务
 

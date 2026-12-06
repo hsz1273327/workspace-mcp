@@ -159,8 +159,28 @@ func main() {
 	}
 }
 
+func housekeepingInterval(idleTTL time.Duration) time.Duration {
+	if idleTTL <= 0 {
+		return 15 * time.Minute
+	}
+	interval := idleTTL / 2
+	if interval > 5*time.Minute {
+		interval = 5 * time.Minute
+	}
+	if interval < time.Second {
+		interval = time.Second
+	}
+	return interval
+}
+
 func runHousekeeping(ctx context.Context, logger *slog.Logger, taskMgr *task.Manager, router *runtime.Router, idleTTL time.Duration) {
-	ticker := time.NewTicker(15 * time.Minute)
+	interval := housekeepingInterval(idleTTL)
+	logger.Debug("starting housekeeping loop",
+		"interval", interval.String(),
+		"devcontainer_idle_ttl", idleTTL.String(),
+	)
+
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -172,7 +192,8 @@ func runHousekeeping(ctx context.Context, logger *slog.Logger, taskMgr *task.Man
 				logger.Info("cleaned expired task logs", "removed", removed)
 			}
 			if idleTTL > 0 {
-				if reclaimed := router.ReclaimIdleDevContainers(ctx, idleTTL); len(reclaimed) > 0 {
+				activeRoots := taskMgr.ActiveRepoRoots()
+				if reclaimed := router.ReclaimIdleDevContainers(ctx, idleTTL, activeRoots); len(reclaimed) > 0 {
 					logger.Info("reclaimed idle devcontainers", "count", len(reclaimed))
 				}
 			}

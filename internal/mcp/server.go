@@ -120,6 +120,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		deps.Tasks.TouchActivity(in.Path)
 		return jsonToolResult(res)
 	})
 
@@ -131,6 +132,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		deps.Tasks.TouchActivity(in.Dir)
 		return jsonToolResult(map[string]any{"matches": matches})
 	})
 
@@ -142,6 +144,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		deps.Tasks.TouchActivity(in.Dir)
 		return jsonToolResult(res)
 	})
 

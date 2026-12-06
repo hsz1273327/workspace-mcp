@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -231,6 +232,19 @@ func (e *DevContainerExecutor) Touch(workspaceFolder string) {
 	e.mu.Unlock()
 }
 
+// TouchIfTracked refreshes the activity timestamp for workspaceFolder only if it is
+// already tracked as an active Dev Container, avoiding spurious tracking of direct-mode repos.
+func (e *DevContainerExecutor) TouchIfTracked(workspaceFolder string) {
+	if workspaceFolder == "" {
+		return
+	}
+	e.mu.Lock()
+	if _, ok := e.lastUsed[workspaceFolder]; ok {
+		e.lastUsed[workspaceFolder] = e.nowFn()
+	}
+	e.mu.Unlock()
+}
+
 // LastUsed returns the most recent usage timestamp for workspaceFolder, if tracked.
 func (e *DevContainerExecutor) LastUsed(workspaceFolder string) (time.Time, bool) {
 	e.mu.Lock()
@@ -239,9 +253,10 @@ func (e *DevContainerExecutor) LastUsed(workspaceFolder string) (time.Time, bool
 	return t, ok
 }
 
-// ReclaimIdle stops tracked Dev Containers that have been idle longer than idleTTL
-// and returns the workspace paths successfully reclaimed.
-func (e *DevContainerExecutor) ReclaimIdle(ctx context.Context, idleTTL time.Duration) []string {
+// ReclaimIdle stops tracked Dev Containers that have been idle longer than idleTTL,
+// skipping any repositories present in activeFolders (which currently have running sync
+// or background tasks), and returns the workspace paths successfully reclaimed.
+func (e *DevContainerExecutor) ReclaimIdle(ctx context.Context, idleTTL time.Duration, activeFolders map[string]struct{}) []string {
 	if idleTTL <= 0 {
 		return nil
 	}
@@ -257,25 +272,39 @@ func (e *DevContainerExecutor) ReclaimIdle(ctx context.Context, idleTTL time.Dur
 
 	var reclaimed []string
 	for _, dir := range stale {
+		if _, active := activeFolders[dir]; active {
+			slog.Debug("skipping idle devcontainer reclaim due to active task", "repo_root", dir)
+			e.TouchIfTracked(dir)
+			continue
+		}
+
 		e.mu.Lock()
 		ts, ok := e.lastUsed[dir]
-		stillStale := ok && e.nowFn().Sub(ts) >= idleTTL
+		idleFor := e.nowFn().Sub(ts)
+		stillStale := ok && idleFor >= idleTTL
 		e.mu.Unlock()
 		if !stillStale {
 			continue
 		}
 
-		if err := e.stopFn(ctx, dir); err == nil {
-			e.mu.Lock()
-			evicted := false
-			if curTS, exists := e.lastUsed[dir]; exists && curTS.Equal(ts) {
-				delete(e.lastUsed, dir)
-				evicted = true
-			}
-			e.mu.Unlock()
-			if evicted {
-				reclaimed = append(reclaimed, dir)
-			}
+		if err := e.stopFn(ctx, dir); err != nil {
+			slog.Debug("failed to stop idle devcontainer", "repo_root", dir, "error", err)
+			continue
+		}
+
+		e.mu.Lock()
+		evicted := false
+		if curTS, exists := e.lastUsed[dir]; exists && curTS.Equal(ts) {
+			delete(e.lastUsed, dir)
+			evicted = true
+		}
+		e.mu.Unlock()
+		if evicted {
+			slog.Info("reclaimed idle devcontainer",
+				"repo_root", dir,
+				"idle_for", idleFor.Round(time.Second).String(),
+			)
+			reclaimed = append(reclaimed, dir)
 		}
 	}
 	return reclaimed
@@ -371,9 +400,15 @@ func (r *Router) Resolve(projectName, repoRoot string) Executor {
 	}
 }
 
-// ReclaimIdleDevContainers triggers idle container reclamation on the underlying DevContainerExecutor.
-func (r *Router) ReclaimIdleDevContainers(ctx context.Context, idleTTL time.Duration) []string {
-	return r.devContainer.ReclaimIdle(ctx, idleTTL)
+// TouchDevContainerIfTracked refreshes the activity timestamp for repoRoot if it has a tracked Dev Container.
+func (r *Router) TouchDevContainerIfTracked(repoRoot string) {
+	r.devContainer.TouchIfTracked(repoRoot)
+}
+
+// ReclaimIdleDevContainers triggers idle container reclamation on the underlying DevContainerExecutor,
+// skipping repositories listed in activeFolders.
+func (r *Router) ReclaimIdleDevContainers(ctx context.Context, idleTTL time.Duration, activeFolders map[string]struct{}) []string {
+	return r.devContainer.ReclaimIdle(ctx, idleTTL, activeFolders)
 }
 
 func hasDevContainerConfig(repoRoot string) bool {
