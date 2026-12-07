@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -203,4 +204,81 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 	if err == nil && (cloneRes == nil || !cloneRes.IsError) {
 		t.Fatalf("expected clone_repo to reject existing directory, got err=%v res=%+v", err, cloneRes)
 	}
+}
+
+func TestAllowedHostsTunnelHostHeaderAndOAuthProtectedResourceMetadata(t *testing.T) {
+	deps := newTestDeps(t, true)
+	deps.Config.Server.AllowedHosts = []string{"mcp.example.com"}
+	deps.Config.Auth.LocalDevBypass = false
+	deps.Config.Auth.Mode = "oauth"
+	deps.Config.Auth.OAuth = config.OAuthConfig{
+		PublicURL:       "https://mcp.example.com",
+		Issuer:          "https://accounts.google.com",
+		Audience:        "test-client-id",
+		AllowedEmails:   []string{"owner@example.com"},
+		ScopesSupported: []string{"openid", "email"},
+	}
+
+	oauthVerifier, err := security.NewOAuthVerifier(security.OAuthOptions{
+		LocalDevBypass: true, // bypass signature in this routing/metadata test
+		PublicURL:      deps.Config.Auth.OAuth.PublicURL,
+		Issuer:         deps.Config.Auth.OAuth.Issuer,
+		Audience:       deps.Config.Auth.OAuth.Audience,
+		AllowedEmails:  deps.Config.Auth.OAuth.AllowedEmails,
+	})
+	if err != nil {
+		t.Fatalf("NewOAuthVerifier: %v", err)
+	}
+	deps.Auth = oauthVerifier
+
+	handler, err := NewHTTPHandler(deps)
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+
+	// 1. RFC 9728 metadata endpoints must be served unauthenticated
+	for _, metaPath := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"} {
+		req := httptest.NewRequest(http.MethodGet, metaPath, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on %s, got %d", metaPath, rec.Code)
+		}
+		var meta oauthProtectedResourceMetadata
+		if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
+			t.Fatalf("decode metadata on %s: %v", metaPath, err)
+		}
+		if meta.Resource != "https://mcp.example.com/mcp" || len(meta.AuthorizationServers) != 1 || meta.AuthorizationServers[0] != "https://accounts.google.com" {
+			t.Fatalf("unexpected RFC 9728 metadata on %s: %+v", metaPath, meta)
+		}
+	}
+
+	// 2. Evil Host header must be rejected with 403
+	evilReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	evilReq.Host = "evil.example.com"
+	evilRec := httptest.NewRecorder()
+	handler.ServeHTTP(evilRec, evilReq)
+	if evilRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed Host header, got %d", evilRec.Code)
+	}
+
+	// 3. Allowed Tunnel Host header must pass Host check and reach MCP handler
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Host = "mcp.example.com"
+		handler.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "tunnel-test-client", Version: "0.1.0"}, nil)
+	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		HTTPClient:           ts.Client(),
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected MCP handshake to succeed with allowed Host header, got: %v", err)
+	}
+	_ = session.Close()
 }

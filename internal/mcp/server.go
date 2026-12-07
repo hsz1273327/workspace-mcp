@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os/exec"
+	"strings"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -21,7 +23,7 @@ import (
 type Dependencies struct {
 	Version   string
 	Config    *config.Config
-	Auth      *security.CFJWTVerifier
+	Auth      security.HTTPMiddleware
 	Workspace *workspace.Service
 	Tasks     *task.Manager
 }
@@ -297,15 +299,20 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		return nil, err
 	}
 
+	allowedHosts := deps.Config.Server.AllowedHosts
 	mcpHandler := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server {
 		return srv
 	}, &sdkmcp.StreamableHTTPOptions{
-		Stateless: true,
+		Stateless:                  true,
+		DisableLocalhostProtection: len(allowedHosts) > 0,
 	})
 
 	mcpPath := deps.Config.Server.MCPPath
 	if mcpPath == "" {
 		mcpPath = "/mcp"
+	}
+	if !strings.HasPrefix(mcpPath, "/") {
+		mcpPath = "/" + mcpPath
 	}
 	healthPath := deps.Config.Server.HealthPath
 	if healthPath == "" {
@@ -325,9 +332,92 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			"version": ver,
 		})
 	})
-	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))
+
+	authMode := strings.ToLower(strings.TrimSpace(deps.Config.Auth.Mode))
+	if !deps.Config.Auth.LocalDevBypass && (authMode == "oauth" || authMode == "both") {
+		prHandler := oauthProtectedResourceHandler(deps.Config.Auth.OAuth, mcpPath)
+		mux.Handle("/.well-known/oauth-protected-resource", prHandler)
+		if mcpPath != "/" {
+			mux.Handle("/.well-known/oauth-protected-resource"+mcpPath, prHandler)
+		}
+	}
+
+	protectedMCP := deps.Auth.Middleware(mcpHandler)
+	if len(allowedHosts) > 0 {
+		protectedMCP = hostAllowlistMiddleware(allowedHosts, protectedMCP)
+	}
+	mux.Handle(mcpPath, protectedMCP)
 
 	return mux, nil
+}
+
+type oauthProtectedResourceMetadata struct {
+	Resource               string   `json:"resource"`
+	AuthorizationServers   []string `json:"authorization_servers"`
+	BearerMethodsSupported []string `json:"bearer_methods_supported"`
+	ScopesSupported        []string `json:"scopes_supported,omitempty"`
+}
+
+func oauthProtectedResourceHandler(oauth config.OAuthConfig, mcpPath string) http.Handler {
+	publicBase := strings.TrimRight(strings.TrimSpace(oauth.PublicURL), "/")
+	issuer := strings.TrimRight(strings.TrimSpace(oauth.Issuer), "/")
+	meta := oauthProtectedResourceMetadata{
+		Resource:               publicBase + mcpPath,
+		AuthorizationServers:   []string{issuer},
+		BearerMethodsSupported: []string{"header"},
+		ScopesSupported:        oauth.ScopesSupported,
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(meta)
+		}
+	})
+}
+
+func hostAllowlistMiddleware(allowedHosts []string, next http.Handler) http.Handler {
+	normalized := make(map[string]struct{}, len(allowedHosts))
+	for _, h := range allowedHosts {
+		trimmed := strings.ToLower(strings.TrimSpace(h))
+		if trimmed != "" {
+			normalized[trimmed] = struct{}{}
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHostAllowed(r.Host, normalized) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		http.Error(w, fmt.Sprintf("Forbidden: invalid Host header %q", r.Host), http.StatusForbidden)
+	})
+}
+
+func isHostAllowed(rawHost string, allowed map[string]struct{}) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(rawHost))
+	if trimmed == "" {
+		return false
+	}
+	hostname := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		hostname = strings.ToLower(strings.TrimSpace(h))
+	} else {
+		hostname = strings.Trim(hostname, "[]")
+	}
+
+	if hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1" {
+		return true
+	}
+	if _, ok := allowed[trimmed]; ok {
+		return true
+	}
+	_, ok := allowed[hostname]
+	return ok
 }
 
 func jsonToolResult(v any) (*sdkmcp.CallToolResult, any, error) {

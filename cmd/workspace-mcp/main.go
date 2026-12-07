@@ -51,15 +51,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	verifier, err := security.NewCFJWTVerifier(security.AuthOptions{
-		LocalDevBypass:      cfg.Auth.LocalDevBypass,
-		TeamDomain:          cfg.Auth.CloudflareAccess.TeamDomain,
-		Audience:            cfg.Auth.CloudflareAccess.Audience,
-		ClockSkew:           cfg.Auth.CloudflareAccess.ClockSkew.Duration,
-		JWKSRefreshInterval: cfg.Auth.CloudflareAccess.JWKSRefreshInterval.Duration,
-	})
+	verifier, err := buildAuthMiddleware(cfg)
 	if err != nil {
-		logger.Error("failed to initialize Cloudflare Access JWT verifier", "error", err)
+		logger.Error("failed to initialize authentication verifier", "error", err)
 		os.Exit(1)
 	}
 
@@ -139,6 +133,8 @@ func main() {
 			"mcp_path", cfg.Server.MCPPath,
 			"health_path", cfg.Server.HealthPath,
 			"local_dev_bypass", cfg.Auth.LocalDevBypass,
+			"auth_mode", cfg.Auth.Mode,
+			"allowed_hosts", cfg.Server.AllowedHosts,
 			"workspace_root", guard.Root(),
 		)
 		if serveErr := httpSrv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -221,4 +217,60 @@ func newLogger(level string) *slog.Logger {
 		lvl = slog.LevelInfo
 	}
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: lvl}))
+}
+
+func buildAuthMiddleware(cfg *config.Config) (security.HTTPMiddleware, error) {
+	if cfg.Auth.LocalDevBypass {
+		return security.NewCFJWTVerifier(security.AuthOptions{
+			LocalDevBypass: true,
+		})
+	}
+	mode := strings.ToLower(strings.TrimSpace(cfg.Auth.Mode))
+	if mode == "" {
+		mode = "cloudflare_access"
+	}
+
+	var cfVerifier *security.CFJWTVerifier
+	var oauthVerifier *security.OAuthVerifier
+	var err error
+
+	if mode == "cloudflare_access" || mode == "both" {
+		cfVerifier, err = security.NewCFJWTVerifier(security.AuthOptions{
+			LocalDevBypass:      false,
+			TeamDomain:          cfg.Auth.CloudflareAccess.TeamDomain,
+			Audience:            cfg.Auth.CloudflareAccess.Audience,
+			ClockSkew:           cfg.Auth.CloudflareAccess.ClockSkew.Duration,
+			JWKSRefreshInterval: cfg.Auth.CloudflareAccess.JWKSRefreshInterval.Duration,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("cloudflare access verifier: %w", err)
+		}
+	}
+	if mode == "oauth" || mode == "both" {
+		oauthVerifier, err = security.NewOAuthVerifier(security.OAuthOptions{
+			LocalDevBypass:      false,
+			PublicURL:           cfg.Auth.OAuth.PublicURL,
+			Issuer:              cfg.Auth.OAuth.Issuer,
+			JWKSURL:             cfg.Auth.OAuth.JWKSURL,
+			Audience:            cfg.Auth.OAuth.Audience,
+			AllowedSubjects:     cfg.Auth.OAuth.AllowedSubjects,
+			AllowedEmails:       cfg.Auth.OAuth.AllowedEmails,
+			ClockSkew:           cfg.Auth.OAuth.ClockSkew.Duration,
+			JWKSRefreshInterval: cfg.Auth.OAuth.JWKSRefreshInterval.Duration,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("oauth verifier: %w", err)
+		}
+	}
+
+	switch mode {
+	case "cloudflare_access":
+		return cfVerifier, nil
+	case "oauth":
+		return oauthVerifier, nil
+	case "both":
+		return security.NewMultiAuthVerifier(cfVerifier, oauthVerifier)
+	default:
+		return nil, fmt.Errorf("unsupported auth.mode %q", cfg.Auth.Mode)
+	}
 }

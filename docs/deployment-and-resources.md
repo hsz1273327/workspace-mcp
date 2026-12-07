@@ -106,30 +106,53 @@ docker exec workspace-mcp sh -c 'python3 --version && git --version && git lfs v
 
 若第 3 步均正常输出版本号，即可向包含 `.devcontainer/devcontainer.json` 的仓库发起 `run_bash` 工具调用：首次调用会自动触发 `devcontainer up` 拉起容器（冷启动耗时取决于镜像拉取/构建时间），后续调用自动复用运行中容器。
 
-### 4.5 Cloudflare Tunnel / Access 与远端 MCP 客户端接入
+### 4.5 Cloudflare Tunnel、Host 白名单与远端 MCP 客户端接入
 
-1. **Cloudflare Tunnel 路由**：
+1. **Cloudflare Tunnel 路由与 `server.allowed_hosts`（必读）**：
    - 在 Cloudflare Zero Trust → **Networks → Tunnels** 创建隧道并将 Token 填入 `.env` 的 `CLOUDFLARE_TUNNEL_TOKEN`（启用 `--profile tunnel` 启动）。
    - 添加 Public Hostname，例如 `mcp.example.com`，Service 指向 `http://workspace-mcp:8080`（若宿主机原生运行 `cloudflared`，指向 `http://127.0.0.1:8080`）。
-2. **Cloudflare Access 保护与 AUD 获取**：
+   - **重要**：Go MCP SDK 默认开启 localhost 防 DNS Rebinding 保护。若未配置 `server.allowed_hosts`，Cloudflare Tunnel 透传的公网 `Host: mcp.example.com` 会被拦截并返回 `403 Forbidden: invalid Host header`。请在 `config.yaml` 中添加：
+     ```yaml
+     server:
+       allowed_hosts:
+         - "mcp.example.com"
+     ```
+     （或通过环境变量 `WORKSPACE_MCP_ALLOWED_HOSTS=mcp.example.com` 注入；替代方案是在 `cloudflared` / 控制台配置 `HTTP Host Header` 覆写为 `127.0.0.1:8080`）。
+2. **模式 A：Cloudflare Access（适合支持自定义 Header 的客户端，如 CLI / IDE）**：
    - 在 **Access → Applications** 创建 Self-hosted Application，域名填 `mcp.example.com`。
    - 复制生成的 **Application Audience (AUD) Tag** 填入 `config.yaml` 的 `auth.cloudflare_access.audience`，并将 Team 域名（`https://<your-team>.cloudflareaccess.com`）填入 `team_domain`。
-   - 为非交互式远端 MCP 客户端创建 **Service Token**（或在策略中放行指定身份），请求 `/mcp` 时由 Cloudflare Access 校验并自动向源站注入 `Cf-Access-Jwt-Assertion` 请求头。
-3. **远端 MCP 客户端最小接入示例**（Streamable HTTP）：
-   ```json
-   {
-     "mcpServers": {
-       "workspace-mcp": {
-         "url": "https://mcp.example.com/mcp",
-         "headers": {
-           "CF-Access-Client-Id": "<your-service-token-client-id>",
-           "CF-Access-Client-Secret": "<your-service-token-client-secret>"
+   - 为非交互式远端 MCP 客户端创建 **Service Token**，请求 `/mcp` 时由 Cloudflare Access 校验并向源站注入 `Cf-Access-Jwt-Assertion` 请求头：
+     ```json
+     {
+       "mcpServers": {
+         "workspace-mcp": {
+           "url": "https://mcp.example.com/mcp",
+           "headers": {
+             "CF-Access-Client-Id": "<your-service-token-client-id>",
+             "CF-Access-Client-Secret": "<your-service-token-client-secret>"
+           }
          }
        }
      }
-   }
-   ```
-   > 若通过浏览器登录态（如 Gemini 网页端）接入 Cloudflare Access，则由浏览器 Cookie 换取 JWT，无需配置 Service Token 头。
+     ```
+3. **模式 B：标准 MCP OAuth 2.0（推荐用于 Gemini 网页版等仅支持 OAuth 的远端连接器）**：
+   - **注意**：Gemini 网页版自定义 MCP 连接器（`gemini.google.com/customize/connectors`）由 Google 后端发起请求，既不支持自定义 `CF-Access-*` 请求头，也不会携带浏览器中的 `CF_Authorization` Cookie；因此需使用标准 OAuth 2.0 模式（若同时需兼容 Service Token 客户端，可设 `auth.mode: "both"`，并在 Cloudflare Access 中为 `/.well-known/oauth-protected-resource*` 与 `/mcp` 配置 Bypass 策略让 `workspace-mcp` 自行验签）。
+   - 以 **Google OAuth** 为例的配置示例：
+     ```yaml
+     server:
+       allowed_hosts:
+         - "mcp.example.com"
+     auth:
+       local_dev_bypass: false
+       mode: "oauth"
+       oauth:
+         public_url: "https://mcp.example.com"
+         issuer: "https://accounts.google.com"
+         audience: "<your-google-oauth-client-id>.apps.googleusercontent.com"
+         allowed_emails:
+           - "you@gmail.com"
+     ```
+   - 在 Gemini 网页版连接器页面填写 MCP URL `https://mcp.example.com/mcp`，选择 **OAuth 2.0** 并填入同一组客户端 ID 与密钥、将页面提供的重定向 URI 添加到 Google Cloud OAuth 客户端白名单即可完成授权并调用全部 14 个工具。服务端会强制校验 `allowed_emails` / `allowed_subjects`，非白名单账号将返回 `403 Forbidden`。
 
 ### 4.6 日常运维与常见问题
 
