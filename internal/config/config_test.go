@@ -35,6 +35,12 @@ func TestLoadExampleYAMLWithEnvOverrides(t *testing.T) {
 	if len(cfg.Execution.RedactEnvKeys) != 5 {
 		t.Errorf("expected 5 redact_env_keys, got %d (%v)", len(cfg.Execution.RedactEnvKeys), cfg.Execution.RedactEnvKeys)
 	}
+	if cfg.Execution.ControlCLI.PolicyMode != "allowlist" {
+		t.Errorf("unexpected default control_cli.policy_mode: %q", cfg.Execution.ControlCLI.PolicyMode)
+	}
+	if len(cfg.Execution.ControlCLI.AllowedCLIs) != 3 {
+		t.Errorf("expected 3 default allowed_clis, got %v", cfg.Execution.ControlCLI.AllowedCLIs)
+	}
 	if cfg.Notifications.Email.SubjectPrefix != "[workspace-mcp]" {
 		t.Errorf("unexpected default subject_prefix: %q", cfg.Notifications.Email.SubjectPrefix)
 	}
@@ -76,6 +82,28 @@ func TestValidateSecurityInvariants(t *testing.T) {
 		cfg.Runtime.DefaultMode = "docker-in-docker"
 		if err := cfg.Validate(); err == nil {
 			t.Fatal("expected validation error for unknown runtime mode")
+		}
+	})
+
+	t.Run("control_cli validates policy_mode and bare binary names", func(t *testing.T) {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+
+		cfg.Execution.ControlCLI.PolicyMode = "invalid-mode"
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected invalid control_cli.policy_mode to be rejected")
+		}
+
+		cfg.Execution.ControlCLI.PolicyMode = "denylist"
+		cfg.Execution.ControlCLI.AllowedCLIs = []string{"/usr/bin/git"}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected path-qualified allowed_clis entry to be rejected")
+		}
+
+		cfg.Execution.ControlCLI.AllowedCLIs = []string{"gh", "tea", "git"}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid control_cli config to succeed, got: %v", err)
 		}
 	})
 

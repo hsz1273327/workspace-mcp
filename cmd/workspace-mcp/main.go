@@ -83,6 +83,13 @@ func main() {
 		DefaultBGTimeout:   cfg.Execution.DefaultBGTimeout.Duration,
 		MaxBGTimeout:       cfg.Execution.MaxBGTimeout.Duration,
 		TaskLogRetention:   cfg.Logging.TaskLogRetention.Duration,
+		ControlCLI: task.ControlCLIPolicy{
+			PolicyMode:                task.ControlCLIPolicyMode(cfg.Execution.ControlCLI.PolicyMode),
+			AllowedCLIs:               cfg.Execution.ControlCLI.AllowedCLIs,
+			AllowedGitGlobalFlags:     cfg.Execution.ControlCLI.AllowedGitGlobalFlags,
+			ExtraDeniedGitFlags:       cfg.Execution.ControlCLI.ExtraDeniedGitFlags,
+			ExtraDeniedGitSubcommands: cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands,
+		},
 	})
 
 	if cfg.Notifications.Email.Enabled {

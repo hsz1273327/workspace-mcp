@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -125,8 +126,8 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) < 11 {
-		t.Fatalf("expected at least 11 tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) < 12 {
+		t.Fatalf("expected at least 12 tools, got %d", len(toolsRes.Tools))
 	}
 
 	wsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
@@ -157,5 +158,23 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 	bashText, ok := bashRes.Content[0].(*sdkmcp.TextContent)
 	if !ok || !strings.Contains(bashText.Text, "hello from workspace-mcp") {
 		t.Fatalf("unexpected run_bash output: %#v", bashRes.Content[0])
+	}
+
+	if _, err := exec.LookPath("git"); err == nil {
+		cliRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name: "run_control_cli",
+			Arguments: map[string]any{
+				"work_dir": "github.com/org/sample",
+				"cli":      "git",
+				"args":     []string{"--version"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool run_control_cli: %v", err)
+		}
+		cliText, ok := cliRes.Content[0].(*sdkmcp.TextContent)
+		if !ok || !strings.Contains(cliText.Text, "git version") {
+			t.Fatalf("unexpected run_control_cli output: %#v", cliRes.Content[0])
+		}
 	}
 }

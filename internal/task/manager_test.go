@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -123,6 +124,159 @@ func TestRunBashMissingCommandNotifiesInbox(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for missing-tool email notification")
+	}
+}
+
+func TestForbiddenForgeCLIsBlockedInRunBashAndStartBG(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	blocked := []string{
+		`gh issue list`,
+		`tea pr list`,
+		`/usr/bin/gh auth status`,
+		`/usr/local/bin/tea login list`,
+		`cd sub && PAGER=cat gh pr view 22 | head -n 10`,
+		`if true; then tea issues; fi`,
+		`echo "$(gh auth token)"`,
+		"echo `tea milestones`",
+		`"gh" status`,
+		`$'gh' status`,
+		`$'tea' issues`,
+		`$"gh" auth status`,
+		`command -p gh --version`,
+		`sudo -u root gh issue list`,
+		`env -u FOO tea pr list`,
+		`2>&1 gh --version`,
+		`1<&0 tea pr list`,
+		`>/dev/null gh issue list`,
+		`2> /dev/null tea issues`,
+		`&>/dev/null gh status`,
+		`$(printf gh) issue list`,
+		"`echo tea` pr list",
+	}
+	for _, script := range blocked {
+		if _, err := mgr.RunBash(context.Background(), proj, proj, script, 2*time.Second); err == nil {
+			t.Errorf("expected RunBash to block %q", script)
+		}
+		if _, err := mgr.StartBG(proj, proj, script, 2*time.Second); err == nil {
+			t.Errorf("expected StartBG to block %q", script)
+		}
+	}
+
+	allowed := []string{
+		`echo "gh issue list"`,
+		`echo 'tea pr list'`,
+		`printf "%s\n" high tea_cup`,
+		"# gh issue list\necho ok",
+		`echo foo >&2`,
+		`echo foo 2>&1`,
+		`FOO=$(echo bar) echo "$FOO"`,
+		`echo "$(echo hi)"`,
+	}
+	for _, script := range allowed {
+		res, err := mgr.RunBash(context.Background(), proj, proj, script, 5*time.Second)
+		if err != nil {
+			t.Errorf("expected RunBash to allow %q, got err: %v", script, err)
+		} else if res.ExitCode != 0 {
+			t.Errorf("expected exit 0 for %q, got %d (%q)", script, res.ExitCode, res.Output)
+		}
+	}
+}
+
+func TestRunControlCLIWhitelistAndDirectExecution(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "dc-repo")
+	if err := os.MkdirAll(filepath.Join(repo, ".devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".devcontainer", "devcontainer.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Configure router to force DevContainer mode with a nonexistent CLI; RunControlCLI
+	// must still run directly on the control plane without touching DevContainer.
+	router := runtime.NewRouter(runtime.ModeDevContainer, nil, "nonexistent-devcontainer-cli")
+	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+	})
+	defer mgr.Shutdown()
+
+	const proj = "github.com/org/dc-repo"
+
+	for _, disallowed := range []string{"bash", "sh", "python3", "/usr/bin/git", "ls", ""} {
+		if _, err := mgr.RunControlCLI(context.Background(), proj, proj, disallowed, []string{"--version"}, 5*time.Second); err == nil {
+			t.Errorf("expected RunControlCLI to reject disallowed cli %q", disallowed)
+		}
+	}
+
+	disallowedGitArgs := [][]string{
+		{"-C", "/tmp", "status"},
+		{"-C/tmp", "status"},
+		{"--git-dir=/tmp/.git", "status"},
+		{"--git-dir", "/tmp/.git", "status"},
+		{"--work-tree=/tmp", "status"},
+		{"--work-tree", "/tmp", "status"},
+		{"-c", "core.worktree=/tmp", "status"},
+		{"-c", "alias.x=!id", "x"},
+		{"-calias.x=!id", "x"},
+		{"--config-env", "alias.x=EVIL", "x"},
+		{"--config-env=alias.x=EVIL", "x"},
+		{"--exec-path=/tmp", "pwn"},
+		{"--exec-path", "/tmp", "pwn"},
+		{"--namespace=foo", "status"},
+		{"config", "alias.x", "!id"},
+		{"--no-pager", "config", "--list"},
+	}
+	for _, gitArgs := range disallowedGitArgs {
+		if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", gitArgs, 5*time.Second); err == nil {
+			t.Errorf("expected RunControlCLI to reject disallowed git args %v", gitArgs)
+		}
+	}
+
+	if _, err := exec.LookPath("git"); err == nil {
+		res, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", []string{"--no-pager", "--version"}, 5*time.Second)
+		if err != nil {
+			t.Fatalf("RunControlCLI(git --no-pager --version) failed: %v", err)
+		}
+		if res.ExitCode != 0 || res.RuntimeMode != runtime.ModeDirect || !strings.Contains(res.Output, "git version") {
+			t.Fatalf("unexpected RunControlCLI result: %+v", res)
+		}
+	}
+}
+
+func TestControlCLIPolicyCustomAllowlistAndMandatoryDenylist(t *testing.T) {
+	// Even if a user switches to denylist mode and attempts to allowlist --exec-path or -C,
+	// mandatory built-in denylists must still block them, while user extra denials also apply.
+	pol := compileControlCLIPolicy(ControlCLIPolicy{
+		PolicyMode:                ControlCLIPolicyDenylist,
+		AllowedCLIs:               []string{"git"},
+		AllowedGitGlobalFlags:     []string{"--exec-path", "-C", "--no-pager"},
+		ExtraDeniedGitFlags:       []string{"--literal-pathspecs"},
+		ExtraDeniedGitSubcommands: []string{"push"},
+	})
+
+	for _, mustBlock := range [][]string{
+		{"--exec-path=/tmp", "status"},
+		{"-C", "/tmp", "status"},
+		{"config", "--list"},
+		{"--literal-pathspecs", "status"},
+		{"push", "origin", "main"},
+	} {
+		if err := pol.validateGitArgs(mustBlock); err == nil {
+			t.Errorf("expected policy to block %v", mustBlock)
+		}
+	}
+
+	if err := pol.validateGitArgs([]string{"--no-pager", "status"}); err != nil {
+		t.Errorf("expected policy to allow --no-pager status, got: %v", err)
 	}
 }
 

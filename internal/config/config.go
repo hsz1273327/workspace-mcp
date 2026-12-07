@@ -99,16 +99,28 @@ type ProjectOverride struct {
 	Mode string `json:"mode"`
 }
 
+// ControlCLIConfig configures allowlist/denylist policy for run_control_cli.
+// Built-in mandatory denylist entries (-C, -c, --git-dir, --work-tree, --config-env,
+// --exec-path, and the git "config" subcommand) are always enforced and cannot be removed.
+type ControlCLIConfig struct {
+	PolicyMode                string   `json:"policy_mode"`
+	AllowedCLIs               []string `json:"allowed_clis"`
+	AllowedGitGlobalFlags     []string `json:"allowed_git_global_flags"`
+	ExtraDeniedGitFlags       []string `json:"extra_denied_git_flags"`
+	ExtraDeniedGitSubcommands []string `json:"extra_denied_git_subcommands"`
+}
+
 // ExecutionConfig bounds command execution timeouts, concurrency, and output sizes.
 type ExecutionConfig struct {
-	DefaultSyncTimeout   Duration `json:"default_sync_timeout"`
-	MaxSyncTimeout       Duration `json:"max_sync_timeout"`
-	MaxBGTasks           int      `json:"max_bg_tasks"`
-	MaxRetainedBGTasks   int      `json:"max_retained_bg_tasks"`
-	DefaultBGTimeout     Duration `json:"default_bg_timeout"`
-	MaxBGTimeout         Duration `json:"max_bg_timeout"`
-	MaxInlineOutputBytes int      `json:"max_inline_output_bytes"`
-	RedactEnvKeys        []string `json:"redact_env_keys"`
+	DefaultSyncTimeout   Duration         `json:"default_sync_timeout"`
+	MaxSyncTimeout       Duration         `json:"max_sync_timeout"`
+	MaxBGTasks           int              `json:"max_bg_tasks"`
+	MaxRetainedBGTasks   int              `json:"max_retained_bg_tasks"`
+	DefaultBGTimeout     Duration         `json:"default_bg_timeout"`
+	MaxBGTimeout         Duration         `json:"max_bg_timeout"`
+	MaxInlineOutputBytes int              `json:"max_inline_output_bytes"`
+	RedactEnvKeys        []string         `json:"redact_env_keys"`
+	ControlCLI           ControlCLIConfig `json:"control_cli"`
 }
 
 // LoggingConfig configures log verbosity and task log persistence directory.
@@ -172,6 +184,13 @@ func Default() *Config {
 			MaxBGTimeout:         Duration{Duration: 4 * time.Hour},
 			MaxInlineOutputBytes: 32768,
 			RedactEnvKeys:        []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"},
+			ControlCLI: ControlCLIConfig{
+				PolicyMode:                "allowlist",
+				AllowedCLIs:               []string{"gh", "tea", "git"},
+				AllowedGitGlobalFlags:     []string{"--no-pager", "-P", "--version", "-v", "--help", "-h"},
+				ExtraDeniedGitFlags:       []string{},
+				ExtraDeniedGitSubcommands: []string{},
+			},
 		},
 		Logging: LoggingConfig{
 			Level:            "info",
@@ -259,6 +278,20 @@ func applyEnvOverrides(cfg *Config) {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.Execution.MaxRetainedBGTasks = n
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_POLICY_MODE")); v != "" {
+		cfg.Execution.ControlCLI.PolicyMode = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_CLIS")); v != "" {
+		if items := splitCSV(v); len(items) > 0 {
+			cfg.Execution.ControlCLI.AllowedCLIs = items
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS")); v != "" {
+		cfg.Execution.ControlCLI.ExtraDeniedGitFlags = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS")); v != "" {
+		cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_DIR")); v != "" {
 		cfg.Logging.TaskLogDir = v
@@ -388,6 +421,9 @@ func (c *Config) Validate() error {
 	if c.Execution.MaxInlineOutputBytes <= 0 {
 		return errors.New("execution.max_inline_output_bytes must be positive")
 	}
+	if err := validateControlCLIConfig(c.Execution.ControlCLI); err != nil {
+		return err
+	}
 	if c.Logging.TaskLogRetention.Duration < 0 {
 		return errors.New("logging.task_log_retention cannot be negative")
 	}
@@ -396,6 +432,22 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	return nil
+}
+
+func validateControlCLIConfig(cc ControlCLIConfig) error {
+	mode := strings.TrimSpace(cc.PolicyMode)
+	switch mode {
+	case "", "allowlist", "denylist":
+	default:
+		return fmt.Errorf("invalid execution.control_cli.policy_mode %q (must be allowlist or denylist)", cc.PolicyMode)
+	}
+	for _, cli := range cc.AllowedCLIs {
+		trimmed := strings.TrimSpace(cli)
+		if trimmed == "" || strings.ContainsAny(trimmed, "/\\ \t\r\n") {
+			return fmt.Errorf("invalid execution.control_cli.allowed_clis entry %q (must be a bare binary name)", cli)
+		}
+	}
 	return nil
 }
 
