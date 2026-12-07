@@ -29,6 +29,14 @@ type Dependencies struct {
 // ListWorkspacesInput is the input schema for list_workspaces.
 type ListWorkspacesInput struct{}
 
+// CloneRepoInput is the input schema for clone_repo.
+type CloneRepoInput struct {
+	URL        string `json:"url" jsonschema:"Remote Git repository URL (https://, http://, ssh://, or user@host:owner/repo.git)"`
+	Branch     string `json:"branch,omitempty" jsonschema:"Optional branch or tag to check out"`
+	Depth      int    `json:"depth,omitempty" jsonschema:"Optional shallow clone depth (positive integer)"`
+	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
+}
+
 // ReadFileInput is the input schema for read_file.
 type ReadFileInput struct {
 	Path      string `json:"path" jsonschema:"Path relative to workspace root under <host>/<owner>/<repo>/... (e.g. github.com/org/repo/README.md)"`
@@ -120,6 +128,17 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			return nil, nil, err
 		}
 		return jsonToolResult(map[string]any{"workspaces": list})
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "clone_repo",
+		Description: "Clone a remote Git repository URL into the canonical <host>/<owner>/<repo> workspace directory on the control plane (enforcing allowed_projects).",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CloneRepoInput) (*sdkmcp.CallToolResult, any, error) {
+		res, err := deps.Tasks.CloneRepo(ctx, in.URL, in.Branch, in.Depth, time.Duration(in.TimeoutSec)*time.Second)
+		if err != nil {
+			return nil, nil, err
+		}
+		return jsonToolResult(res)
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
