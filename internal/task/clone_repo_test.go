@@ -51,6 +51,11 @@ func TestParseCanonicalCloneURL(t *testing.T) {
 		"https://github.com/../etc/passwd",
 		"git@github.com:../repo.git",
 		"https://github.com/org/repo.git --help",
+		"ssh://git@-oProxyCommand=evil/owner/repo.git",
+		"git@-oProxyCommand=evil:owner/repo.git",
+		"ssh://-oProxyCommand=evil@github.com/owner/repo.git",
+		"-oProxyCommand=evil@github.com:owner/repo.git",
+		"@github.com:owner/repo.git",
 	}
 	for _, raw := range invalid {
 		if _, _, _, _, err := parseCanonicalCloneURL(raw); err == nil {

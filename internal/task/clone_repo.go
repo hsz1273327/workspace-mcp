@@ -160,7 +160,7 @@ func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth in
 
 	return &CloneRepoResult{
 		Project:     projectID,
-		WorkDir:     projectID,
+		WorkDir:     targetDir,
 		ExitCode:    exitCode,
 		Output:      inline,
 		Truncated:   truncated,
@@ -196,24 +196,31 @@ func parseCanonicalCloneURL(rawURL string) (host, owner, repo, projectID string,
 		default:
 			return "", "", "", "", fmt.Errorf("unsupported repository url scheme %q (only https, http, ssh, or SCP-style git@host:owner/repo are allowed)", u.Scheme)
 		}
+		if u.User != nil && strings.HasPrefix(u.User.Username(), "-") {
+			return "", "", "", "", fmt.Errorf("invalid repository user %q", u.User.Username())
+		}
 		host = strings.TrimSpace(u.Hostname())
 		pathPart = u.Path
 	} else {
-		// SCP-style syntax: [user@]host:owner/repo[.git]
+		// SCP-style syntax: user@host:owner/repo[.git]
 		colonIdx := strings.IndexByte(trimmed, ':')
 		if colonIdx <= 0 {
 			return "", "", "", "", errors.New("repository url must use https://, ssh://, or user@host:owner/repo syntax")
 		}
 		hostSpec := trimmed[:colonIdx]
-		if atIdx := strings.LastIndexByte(hostSpec, '@'); atIdx >= 0 {
-			host = strings.TrimSpace(hostSpec[atIdx+1:])
-		} else {
+		atIdx := strings.LastIndexByte(hostSpec, '@')
+		if atIdx <= 0 {
 			return "", "", "", "", errors.New("SCP-style repository url must include user@host:owner/repo")
 		}
+		userPart := strings.TrimSpace(hostSpec[:atIdx])
+		if userPart == "" || strings.HasPrefix(userPart, "-") {
+			return "", "", "", "", fmt.Errorf("invalid repository user %q", userPart)
+		}
+		host = strings.TrimSpace(hostSpec[atIdx+1:])
 		pathPart = trimmed[colonIdx+1:]
 	}
 
-	if host == "" || host == "." || host == ".." || strings.ContainsAny(host, "/\\") {
+	if host == "" || host == "." || host == ".." || strings.HasPrefix(host, "-") || strings.ContainsAny(host, "/\\") {
 		return "", "", "", "", fmt.Errorf("invalid repository host %q", host)
 	}
 
