@@ -477,8 +477,9 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	}, nil
 }
 
-// validateControlGitArgs rejects global Git flags that would redirect repository or
-// working-tree operations outside the PathGuard-approved work_dir.
+// validateControlGitArgs rejects global Git flags that could redirect repository operations
+// outside the PathGuard-approved work_dir or inject arbitrary Git config (such as shell aliases
+// or hook/SSH command overrides) on the control plane.
 func validateControlGitArgs(args []string) error {
 	beforeSubcommand := true
 	for i := 0; i < len(args); i++ {
@@ -492,28 +493,19 @@ func validateControlGitArgs(args []string) error {
 		if arg == "--work-tree" || strings.HasPrefix(arg, "--work-tree=") {
 			return errors.New("git flag --work-tree is not allowed in run_control_cli; specify the repository via work_dir instead")
 		}
+		if arg == "--config-env" || strings.HasPrefix(arg, "--config-env=") {
+			return errors.New("git flag --config-env is not allowed in run_control_cli")
+		}
 		if !beforeSubcommand {
 			continue
 		}
 		if strings.HasPrefix(arg, "-C") {
 			return errors.New("git flag -C is not allowed in run_control_cli; specify the repository via work_dir instead")
 		}
-		if arg == "-c" {
-			if i+1 < len(args) {
-				i++
-				if isDisallowedGitConfigOverride(args[i]) {
-					return fmt.Errorf("git config override %q is not allowed in run_control_cli", args[i])
-				}
-			}
-			continue
+		if strings.HasPrefix(arg, "-c") {
+			return errors.New("git flag -c is not allowed in run_control_cli")
 		}
-		if strings.HasPrefix(arg, "-c") && len(arg) > 2 {
-			if isDisallowedGitConfigOverride(arg[2:]) {
-				return fmt.Errorf("git config override %q is not allowed in run_control_cli", arg[2:])
-			}
-			continue
-		}
-		if arg == "--namespace" || arg == "--config-env" {
+		if arg == "--namespace" {
 			i++ // skip flag value
 			continue
 		}
@@ -523,13 +515,6 @@ func validateControlGitArgs(args []string) error {
 		beforeSubcommand = false
 	}
 	return nil
-}
-
-func isDisallowedGitConfigOverride(kv string) bool {
-	lower := strings.ToLower(strings.TrimSpace(kv))
-	return strings.HasPrefix(lower, "core.worktree=") ||
-		strings.HasPrefix(lower, "core.gitdir=") ||
-		strings.HasPrefix(lower, "safe.directory=")
 }
 
 // resolveCanonicalProject derives the canonical <host>/<owner>/<repo> ID from resolvedDir,

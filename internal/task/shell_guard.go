@@ -12,7 +12,8 @@ import (
 // expansions like "$BIN" remain permitted to avoid breaking legitimate build scripts.
 func detectForbiddenShellCLI(script string) (string, bool) {
 	expectCmd := true
-	inWrapper := false
+	wrapperCmd := ""
+	skipNextWrapperArg := false
 	i := 0
 	n := len(script)
 
@@ -46,7 +47,8 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 		// Command separators and subshell/group openers reset command position.
 		if c == ';' || c == '\n' || c == '|' || c == '&' || c == '(' || c == '{' {
 			expectCmd = true
-			inWrapper = false
+			wrapperCmd = ""
+			skipNextWrapperArg = false
 			i++
 			continue
 		}
@@ -54,7 +56,8 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 		// Closing delimiters end the current command without starting a new one.
 		if c == ')' || c == '}' {
 			expectCmd = false
-			inWrapper = false
+			wrapperCmd = ""
+			skipNextWrapperArg = false
 			i++
 			continue
 		}
@@ -69,6 +72,10 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 		}
 
 		if expectCmd {
+			if skipNextWrapperArg {
+				skipNextWrapperArg = false
+				continue
+			}
 			if isShellEnvAssignment(tok) {
 				continue
 			}
@@ -76,13 +83,18 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 				return "command-substitution", true
 			}
 			if isShellCommandPrefix(tok) {
-				inWrapper = true
+				wrapperCmd = tok
 				continue
 			}
-			if inWrapper && strings.HasPrefix(tok, "-") {
+			if wrapperCmd != "" && strings.HasPrefix(tok, "-") {
+				if tok == "--" {
+					wrapperCmd = ""
+				} else if wrapperOptionTakesArg(wrapperCmd, tok) {
+					skipNextWrapperArg = true
+				}
 				continue
 			}
-			inWrapper = false
+			wrapperCmd = ""
 			if forbiddenCLI, ok := matchForbiddenForgeCLI(tok); ok {
 				return forbiddenCLI, true
 			}
@@ -152,7 +164,7 @@ func isShellDelimiter(ch byte) bool {
 }
 
 // readShellWord parses one shell word starting at start, recursively scanning any embedded
-// command substitutions ($(...) and `...`).
+// command substitutions ($(...) and `...`) and normalizing Bash ANSI-C ($'...') / locale ($"...") quotes.
 func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst bool, forbidden string, blocked bool) {
 	var word strings.Builder
 	i := start
@@ -220,6 +232,28 @@ func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst 
 					return "", afterSubst, true, fb, true
 				}
 				i = afterSubst
+				continue
+			}
+			if i+1 < n && script[i+1] == '\'' {
+				// Bash ANSI-C quoting: $'...'
+				i += 2
+				for i < n && script[i] != '\'' {
+					if script[i] == '\\' && i+1 < n {
+						word.WriteByte(script[i+1])
+						i += 2
+						continue
+					}
+					word.WriteByte(script[i])
+					i++
+				}
+				if i < n {
+					i++ // consume closing single quote
+				}
+				continue
+			}
+			if i+1 < n && script[i+1] == '"' {
+				// Bash locale translation quoting: $"..." -> drop leading '$' and parse double-quoted string.
+				i++
 				continue
 			}
 			word.WriteByte(ch)
@@ -336,6 +370,29 @@ func isShellCommandPrefix(tok string) bool {
 	default:
 		return false
 	}
+}
+
+func wrapperOptionTakesArg(wrapper, opt string) bool {
+	if strings.Contains(opt, "=") {
+		return false
+	}
+	switch wrapper {
+	case "sudo":
+		switch opt {
+		case "-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host",
+			"-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user",
+			"-T", "--command-timeout", "-D", "--chdir", "-R", "--chroot":
+			return true
+		}
+	case "env":
+		switch opt {
+		case "-u", "--unset", "-C", "--chdir", "-S", "--split-string":
+			return true
+		}
+	case "exec":
+		return opt == "-a"
+	}
+	return false
 }
 
 func matchForbiddenForgeCLI(tok string) (string, bool) {

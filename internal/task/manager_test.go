@@ -141,7 +141,12 @@ func TestForbiddenForgeCLIsBlockedInRunBashAndStartBG(t *testing.T) {
 		`echo "$(gh auth token)"`,
 		"echo `tea milestones`",
 		`"gh" status`,
+		`$'gh' status`,
+		`$'tea' issues`,
+		`$"gh" auth status`,
 		`command -p gh --version`,
+		`sudo -u root gh issue list`,
+		`env -u FOO tea pr list`,
 		`2>&1 gh --version`,
 		`1<&0 tea pr list`,
 		`>/dev/null gh issue list`,
@@ -220,11 +225,14 @@ func TestRunControlCLIWhitelistAndDirectExecution(t *testing.T) {
 		{"--work-tree=/tmp", "status"},
 		{"--work-tree", "/tmp", "status"},
 		{"-c", "core.worktree=/tmp", "status"},
-		{"-c", "safe.directory=*", "status"},
+		{"-c", "alias.x=!id", "x"},
+		{"-calias.x=!id", "x"},
+		{"--config-env", "alias.x=EVIL", "x"},
+		{"--config-env=alias.x=EVIL", "x"},
 	}
 	for _, gitArgs := range disallowedGitArgs {
 		if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", gitArgs, 5*time.Second); err == nil {
-			t.Errorf("expected RunControlCLI to reject directory-escaping git args %v", gitArgs)
+			t.Errorf("expected RunControlCLI to reject disallowed git args %v", gitArgs)
 		}
 	}
 
