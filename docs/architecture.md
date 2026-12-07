@@ -12,7 +12,7 @@
 | 模块 | 职责 |
 | --- | --- |
 | `cmd/workspace-mcp` | 命令行参数解析、配置加载、HTTP 服务启动、动态巡检清理循环（过期日志与空闲 Dev Container 回收）及 `SIGINT`/`SIGTERM` 优雅退出。 |
-| `internal/config` | 加载 YAML/JSON 配置与环境变量覆盖，执行严格启动校验（非本地开发模式禁止关闭鉴权；开启 `local_dev_bypass` 时强制绑定回环地址；`devcontainer_idle_ttl` 默认 `2h` 且启用时最低 `1h`；SMTP 邮件头防 CR/LF 注入）。 |
+| `internal/config` | 加载 YAML/JSON 配置与环境变量覆盖，执行严格启动校验（非本地开发模式禁止关闭鉴权；开启 `local_dev_bypass` 时强制绑定回环地址；`devcontainer_idle_ttl` 默认 `2h` 且启用时最低 `1h`；`execution.control_cli` 策略模式与裸二进制名校验；SMTP 邮件头防 CR/LF 注入）。 |
 | `internal/security` | 1) Cloudflare Access JWT 中间件（JWKS 缓存/刷新、有界过期宽限与 fail-closed、RS256 验签及 `iss`/`aud`/`exp`/`nbf` 校验）；2) 基于 `<host>/<owner>/<repo>` 的路径规范化、软链接逃逸防护与多段白名单匹配；3) 命令输出截断落盘与敏感环境变量过滤。 |
 | `internal/workspace` | 扫描 `<root>/<host>/<owner>/<repo>` 发现允许的仓库（含 `host`/`owner`/`repo` 元数据）、有界文件读取（10 MiB 源文件上限）、流式 `ripgrep` 加速代码检索（自动回退 Go 内置遍历）与只读 Git 状态查询（自动注入受限 `safe.directory`）。 |
 | `internal/runtime` | 统一 `Executor` 接口，依据项目配置与 `.devcontainer/devcontainer.json` 自动路由至宿主机直接执行（`DirectExecutor`）或按需拉起/复用的 Dev Container（`DevContainerExecutor`），支持单飞冷启动、POSIX `sh` 精简镜像回退、容器内孤儿进程清理与空闲 TTL 自动回收。 |
@@ -24,7 +24,7 @@
 
 1. **鉴权强制兜底**：生产模式必须开启 Cloudflare Access JWT 校验，拒绝缺失或无效 `Cf-Access-Jwt-Assertion` 的请求；仅当配置显式启用 `auth.local_dev_bypass: true` 且监听地址为 `127.0.0.1` / `localhost` 时允许本地调试绕过。
 2. **工作区路径隔离**：所有传入的路径与工作目录在解析后必须位于 `workspace.root` 之下；启用 `allowed_projects` 白名单（支持完整 `host/owner/repo` 或 `host/owner` 组前缀）时，严格禁止直接指向根、`host` 或 `host/owner` 父目录，阻止 `..` 路径穿越与软链接越权。
-3. **控制面与 DevContainer 职责边界**：`run_control_cli` 仅允许白名单内的 `gh`、`tea`、`git` 并以参数数组直接执行（不经过 Shell），始终在 DevContainer 外复用控制面凭据；`run_bash` 与 `start_bg` 禁止直接调用 `gh` 和 `tea`，避免在 DevContainer 内部误调用。
+3. **控制面与 DevContainer 职责边界**：`run_control_cli` 默认仅允许白名单内的 `gh`、`tea`、`git` 并以参数数组直接执行（不经过 Shell），始终在 DevContainer 外复用控制面凭据；支持通过 `execution.control_cli` 自定义 `allowlist`/`denylist` 策略，同时内置不可删减的强制黑名单（`-C`、`-c`、`--git-dir`、`--work-tree`、`--config-env`、`--exec-path` 及 `git config` 子命令）；`run_bash` 与 `start_bg` 禁止直接调用 `gh` 和 `tea`，避免在 DevContainer 内部误调用。
 4. **资源与输出上限**：同步和异步任务均强制执行默认与最大超时上限、最大并发数、滑动内存窗口与单次返回输出字节上限；超长输出完整写入 `logging.task_log_dir`，仅向模型返回截断摘要与日志路径。
 5. **凭据防回显**：子进程执行前按 `redact_env_keys` 过滤宿主机敏感环境变量；SMTP 密码仅从 `password_env` 指定的环境变量读取，严禁明文写入配置或日志。
 

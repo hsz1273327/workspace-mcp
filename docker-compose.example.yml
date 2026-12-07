@@ -58,7 +58,7 @@ services:
       - ./config.yaml:/etc/workspace-mcp/config.yaml:ro
       - workspace_mcp_logs:/var/log/workspace-mcp/tasks
       - dind_certs_client:/certs/client:ro
-      # Optional: mount host Git / SSH / gh / tea credentials read-only for push/pull & issue/PR CLIs:
+      # Optional: mount host Git / SSH / gh / tea credentials read-only (reused by run_control_cli outside DevContainer):
       # - ~/.ssh:/home/workspace/.ssh:ro
       # - ~/.gitconfig:/home/workspace/.gitconfig:ro
       # - ~/.config/gh:/home/workspace/.config/gh:ro

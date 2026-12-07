@@ -6,7 +6,7 @@
 
 | 组件 | 空闲 CPU | 空闲内存 (RSS) | 峰值内存 / 磁盘估算 | 说明 |
 | --- | --- | --- | --- | --- |
-| **`workspace-mcp`（Go 控制面）** | < 0.1% | 12 – 20 MiB | 约 35 – 180 MiB（调用 `devcontainer` CLI 时短暂升高） | `node:22-bookworm-slim` 镜像解压后约 **820 MB**（压缩拉取约 270 MB；内置 `git`、`git-lfs`、`ssh`、`gh`、`tea`、`python3`、`rg`、`docker`/`buildx`/`compose` 与 `@devcontainers/cli`） |
+| **`workspace-mcp`（Go 控制面）** | < 0.1% | 12 – 20 MiB | 约 35 – 180 MiB（调用 `devcontainer` CLI 时短暂升高） | 多阶段 `debian:bookworm-slim` 瘦身镜像（剔除 `npm`/`npx`/`yarn`/`corepack` 与 Node 头文件并裁剪 `tea` 体积；内置 `node`、`@devcontainers/cli`、`docker`/`buildx`/`compose`、`git`、`git-lfs`、`openssh-client`、`gh`、`tea`、`python3` 与 `ripgrep`） |
 | **`dind` Sidecar（`docker:27-dind`）** | < 0.5% | 60 – 100 MiB | 视 Dev Container 数量与独立镜像卷大小而定 | Docker Compose 默认随控制面一同启动，隔离 AI 拉起的 Dev Container |
 | **`cloudflared`（Cloudflare Tunnel，可选）** | < 0.5% | 25 – 45 MiB | 50 – 80 MiB | 负责出站 TLS 隧道与 Access 接入，无需公网开放端口 |
 | **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，默认闲置 `2h` 自动停止回收 |
@@ -38,7 +38,7 @@
 
 | 部署模式 | 路径映射要求 | 隔离性与运维特点 |
 | --- | --- | --- |
-| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持全部 11 个工具（含 `git`/`git-lfs`/`ssh`/`gh`/`tea`/`python3`）及 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
+| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持全部 12 个工具（含 `run_control_cli` 控制面专用 CLI 及 `git`/`git-lfs`/`openssh-client`/`gh`/`tea`/`python3`/`ripgrep`）及 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
 | **宿主机原生二进制 + `systemd`** | 直接使用宿主机真实路径 | 单二进制零侵入、内存开销最低、直接复用宿主机现有 Docker 镜像缓存；宿主机缺工具时直接报错，若已配置 SMTP 邮件通知则自动发送缺工具告警 |
 
 > **为什么推荐 DinD Sidecar，而不是将 `docker:dind` 作为基镜像或直接挂载宿主机 `/var/run/docker.sock`（DooD）？**
@@ -75,8 +75,9 @@ cp config.example.yaml config.yaml
    - 生产环境填写 `auth.cloudflare_access.team_domain` 与 `audience`（保持 `local_dev_bypass: false`）。
    - **本地免鉴权试跑提示**：安全校验强制禁止在 `0.0.0.0` 上开启 `auth.local_dev_bypass: true`（仅允许回环地址 `127.0.0.1` / `localhost`）。若尚未配置 Cloudflare Access，想在 Docker 中先做本地冒烟测试，可将 `listen_addr` 保持 `"127.0.0.1:8080"` + `local_dev_bypass: true` 并通过 `docker exec workspace-mcp` 在容器内访问 `http://127.0.0.1:8080/mcp`，或直接填写占位 `team_domain`/`audience` 验证 `401` 拦截后再接入真实 Access。
    - `runtime.devcontainer_idle_ttl` 默认为 `"2h"`（最低 `"1h"`，设为 `"0s"` 关闭），一般保持默认即可。
-3. **可选：挂载宿主机 Git / SSH / `gh` / `tea` 凭据**：
-   - 如需在容器内直接执行 `git pull`/`git push`（SSH 私有仓库）或用 `gh`/`tea` 读写工单与里程碑，可在 `docker-compose.example.yml` 中取消注释 `~/.ssh`、`~/.gitconfig`、`~/.config/gh`、`~/.config/tea` 的只读挂载项。
+3. **可选：挂载宿主机 Git / SSH / `gh` / `tea` 凭据（供 `run_control_cli` 控制面复用）**：
+   - `run_control_cli` 始终在 DevContainer 外的控制面直接以参数数组执行（不经 Shell），而 `run_bash` 与 `start_bg` 禁止直接调用 `gh` 和 `tea`，确保凭据仅保留在控制面边界内、不暴露给 DevContainer。
+   - 如需通过 `run_control_cli` 执行 `git pull`/`git push`（SSH 私有仓库）或用 `gh`/`tea` 读写工单、PR 与里程碑，可在 `docker-compose.example.yml` 中取消注释 `~/.ssh`、`~/.gitconfig`、`~/.config/gh`、`~/.config/tea` 的只读挂载项（Compose 已默认设置 `HOME=/home/workspace`，即使覆盖 `user: "1000:1000"` 也能正确发现凭据），并可按需在 `config.yaml` 的 `execution.control_cli` 中自定义白名单/黑名单策略。
 
 ### 4.3 启动服务
 

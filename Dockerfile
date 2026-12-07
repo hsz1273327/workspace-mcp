@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 # issues/PRs/milestones work out of the box inside the container image without affecting host binaries.
 ARG TEA_VERSION=v0.16.0
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go install -trimpath -ldflags="-s -w" code.gitea.io/tea@${TEA_VERSION} \
+    go install -trimpath -ldflags="-s -w" gitea.dev/tea@${TEA_VERSION} \
     && if [ -f "/go/bin/${TARGETOS}_${TARGETARCH}/tea" ]; then \
          cp "/go/bin/${TARGETOS}_${TARGETARCH}/tea" /out/tea; \
        else \
@@ -63,8 +63,8 @@ COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/
 COPY --from=builder /out/tea /usr/local/bin/tea
 COPY --from=builder /out/workspace-mcp /usr/local/bin/workspace-mcp
 
-# Verify copied Node.js runtime + @devcontainers/cli symlink at image build time.
-RUN devcontainer --version
+# Verify copied Node.js runtime + @devcontainers/cli symlink and tea binary at image build time.
+RUN devcontainer --version && tea --version
 
 USER workspace
 EXPOSE 8080
