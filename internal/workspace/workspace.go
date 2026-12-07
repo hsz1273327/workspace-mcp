@@ -190,6 +190,9 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 
 	walkErr := filepath.WalkDir(resolved, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if path == resolved {
+				return err
+			}
 			return nil
 		}
 		if path == resolved {
@@ -472,6 +475,9 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 
 	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if path == searchRoot {
+				return err
+			}
 			return nil
 		}
 		if d.IsDir() {
