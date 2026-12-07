@@ -236,9 +236,10 @@ func TestAllowedHostsTunnelHostHeaderAndOAuthProtectedResourceMetadata(t *testin
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
 
-	// 1. RFC 9728 metadata endpoints must be served unauthenticated
+	// 1. RFC 9728 metadata endpoints must be served unauthenticated for allowed Host
 	for _, metaPath := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"} {
 		req := httptest.NewRequest(http.MethodGet, metaPath, nil)
+		req.Host = "mcp.example.com"
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -253,13 +254,22 @@ func TestAllowedHostsTunnelHostHeaderAndOAuthProtectedResourceMetadata(t *testin
 		}
 	}
 
-	// 2. Evil Host header must be rejected with 403
-	evilReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
-	evilReq.Host = "evil.example.com"
-	evilRec := httptest.NewRecorder()
-	handler.ServeHTTP(evilRec, evilReq)
-	if evilRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for disallowed Host header, got %d", evilRec.Code)
+	// 2. Evil Host header must be rejected with 403 across MCP, healthz, and metadata endpoints
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/mcp"},
+		{http.MethodGet, "/healthz"},
+		{http.MethodGet, "/.well-known/oauth-protected-resource"},
+	} {
+		evilReq := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		evilReq.Host = "evil.example.com"
+		evilRec := httptest.NewRecorder()
+		handler.ServeHTTP(evilRec, evilReq)
+		if evilRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for disallowed Host header on %s %s, got %d", tc.method, tc.path, evilRec.Code)
+		}
 	}
 
 	// 3. Allowed Tunnel Host header must pass Host check and reach MCP handler

@@ -13,7 +13,9 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -620,6 +622,10 @@ func (v *OAuthVerifier) resolveJWKSURL(ctx context.Context) (string, error) {
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusOK && decodeErr == nil && strings.TrimSpace(meta.JWKSURI) != "" {
 			resolved := strings.TrimSpace(meta.JWKSURI)
+			if err := validateDiscoveredJWKSURL(v.issuer, resolved); err != nil {
+				lastErr = err
+				continue
+			}
 			v.mu.Lock()
 			v.discoveredJWKS = resolved
 			v.mu.Unlock()
@@ -725,4 +731,29 @@ func parseECP256PublicKey(xStr, yStr string) (*ecdsa.PublicKey, error) {
 		X:     new(big.Int).SetBytes(xBytes),
 		Y:     new(big.Int).SetBytes(yBytes),
 	}, nil
+}
+
+func validateDiscoveredJWKSURL(issuer, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("invalid discovered jwks_uri %q", raw)
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return nil
+	}
+	// Permit plain HTTP only when both issuer and jwks_uri are loopback (e.g. unit tests).
+	issURL, issErr := url.Parse(issuer)
+	if issErr == nil && strings.EqualFold(issURL.Scheme, "http") && strings.EqualFold(u.Scheme, "http") &&
+		isLoopbackHost(issURL.Hostname()) && isLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("discovered jwks_uri %q must use https", raw)
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

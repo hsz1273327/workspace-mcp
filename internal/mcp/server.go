@@ -342,13 +342,13 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		}
 	}
 
-	protectedMCP := deps.Auth.Middleware(mcpHandler)
-	if len(allowedHosts) > 0 {
-		protectedMCP = hostAllowlistMiddleware(allowedHosts, protectedMCP)
-	}
-	mux.Handle(mcpPath, protectedMCP)
+	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))
 
-	return mux, nil
+	var handler http.Handler = mux
+	if len(allowedHosts) > 0 {
+		handler = hostAllowlistMiddleware(allowedHosts, mux)
+	}
+	return handler, nil
 }
 
 type oauthProtectedResourceMetadata struct {

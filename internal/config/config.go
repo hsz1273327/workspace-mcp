@@ -519,6 +519,10 @@ func validateAllowedHost(raw string) error {
 		if strings.TrimSpace(h) == "" || strings.TrimSpace(p) == "" {
 			return errors.New("invalid host:port")
 		}
+		port, parseErr := strconv.ParseUint(p, 10, 16)
+		if parseErr != nil || port == 0 {
+			return fmt.Errorf("invalid port %q in host:port (must be 1-65535)", p)
+		}
 		return nil
 	}
 	if strings.Contains(trimmed, ":") {

@@ -192,6 +192,13 @@ func TestAllowedHostsAndOAuthConfigValidation(t *testing.T) {
 		if err := cfg.Validate(); err == nil {
 			t.Fatal("expected path in allowed_hosts to be rejected")
 		}
+
+		for _, badHost := range []string{"mcp.example.com:http", "mcp.example.com:99999", "mcp.example.com:0"} {
+			cfg.Server.AllowedHosts = []string{badHost}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected invalid host:port %q to be rejected", badHost)
+			}
+		}
 	})
 
 	t.Run("oauth mode requires public_url, issuer, audience, and identity allowlist", func(t *testing.T) {

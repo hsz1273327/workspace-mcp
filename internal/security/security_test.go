@@ -445,3 +445,18 @@ func TestOAuthVerifierDiscoveryRS256ES256AndAllowlist(t *testing.T) {
 		t.Fatalf("expected 403 for missing email_verified, got %d", recMissingVer.Code)
 	}
 }
+
+func TestValidateDiscoveredJWKSURL(t *testing.T) {
+	if err := validateDiscoveredJWKSURL("https://accounts.google.com", "https://www.googleapis.com/oauth2/v3/certs"); err != nil {
+		t.Fatalf("expected https jwks_uri to succeed, got: %v", err)
+	}
+	if err := validateDiscoveredJWKSURL("https://accounts.google.com", "http://www.googleapis.com/oauth2/v3/certs"); err == nil {
+		t.Fatal("expected non-HTTPS jwks_uri for HTTPS issuer to be rejected")
+	}
+	if err := validateDiscoveredJWKSURL("http://127.0.0.1:8080", "http://127.0.0.1:8080/jwks"); err != nil {
+		t.Fatalf("expected loopback http jwks_uri for loopback test issuer to succeed, got: %v", err)
+	}
+	if err := validateDiscoveredJWKSURL("http://127.0.0.1:8080", "http://evil.example.com/jwks"); err == nil {
+		t.Fatal("expected non-loopback http jwks_uri to be rejected")
+	}
+}
