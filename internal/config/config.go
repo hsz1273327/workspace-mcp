@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -59,6 +60,7 @@ type Config struct {
 // ServerConfig controls HTTP listener and endpoint settings.
 type ServerConfig struct {
 	ListenAddr   string   `json:"listen_addr"`
+	AllowedHosts []string `json:"allowed_hosts"`
 	MCPPath      string   `json:"mcp_path"`
 	HealthPath   string   `json:"health_path"`
 	ReadTimeout  Duration `json:"read_timeout"`
@@ -66,10 +68,25 @@ type ServerConfig struct {
 	IdleTimeout  Duration `json:"idle_timeout"`
 }
 
-// AuthConfig controls Cloudflare Access JWT validation and local development bypass.
+// AuthConfig controls authentication mode (cloudflare_access, oauth, or both) and local development bypass.
 type AuthConfig struct {
 	LocalDevBypass   bool                   `json:"local_dev_bypass"`
+	Mode             string                 `json:"mode"`
 	CloudflareAccess CloudflareAccessConfig `json:"cloudflare_access"`
+	OAuth            OAuthConfig            `json:"oauth"`
+}
+
+// OAuthConfig configures standard MCP OAuth 2.0 Protected Resource (RFC 9728) JWT validation.
+type OAuthConfig struct {
+	PublicURL           string   `json:"public_url"`
+	Issuer              string   `json:"issuer"`
+	JWKSURL             string   `json:"jwks_url"`
+	Audience            string   `json:"audience"`
+	AllowedSubjects     []string `json:"allowed_subjects"`
+	AllowedEmails       []string `json:"allowed_emails"`
+	ScopesSupported     []string `json:"scopes_supported"`
+	ClockSkew           Duration `json:"clock_skew"`
+	JWKSRefreshInterval Duration `json:"jwks_refresh_interval"`
 }
 
 // CloudflareAccessConfig holds Cloudflare Access JWT validation parameters.
@@ -164,7 +181,12 @@ func Default() *Config {
 		},
 		Auth: AuthConfig{
 			LocalDevBypass: false,
+			Mode:           "cloudflare_access",
 			CloudflareAccess: CloudflareAccessConfig{
+				ClockSkew:           Duration{Duration: time.Minute},
+				JWKSRefreshInterval: Duration{Duration: time.Hour},
+			},
+			OAuth: OAuthConfig{
 				ClockSkew:           Duration{Duration: time.Minute},
 				JWKSRefreshInterval: Duration{Duration: time.Hour},
 			},
@@ -252,6 +274,9 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LISTEN_ADDR")); v != "" {
 		cfg.Server.ListenAddr = v
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ALLOWED_HOSTS")); v != "" {
+		cfg.Server.AllowedHosts = splitCSV(v)
+	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WORKSPACE_ROOT")); v != "" {
 		cfg.Workspace.Root = v
 	}
@@ -265,6 +290,30 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CF_AUDIENCE")); v != "" {
 		cfg.Auth.CloudflareAccess.Audience = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_AUTH_MODE")); v != "" {
+		cfg.Auth.Mode = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_PUBLIC_URL")); v != "" {
+		cfg.Auth.OAuth.PublicURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ISSUER")); v != "" {
+		cfg.Auth.OAuth.Issuer = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_JWKS_URL")); v != "" {
+		cfg.Auth.OAuth.JWKSURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_AUDIENCE")); v != "" {
+		cfg.Auth.OAuth.Audience = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS")); v != "" {
+		cfg.Auth.OAuth.AllowedSubjects = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS")); v != "" {
+		cfg.Auth.OAuth.AllowedEmails = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_SCOPES_SUPPORTED")); v != "" {
+		cfg.Auth.OAuth.ScopesSupported = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_DEFAULT_RUNTIME_MODE")); v != "" {
 		cfg.Runtime.DefaultMode = v
@@ -366,18 +415,41 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid server.listen_addr %q: %w", c.Server.ListenAddr, err)
 	}
 
+	for _, allowedHost := range c.Server.AllowedHosts {
+		if err := validateAllowedHost(allowedHost); err != nil {
+			return fmt.Errorf("invalid server.allowed_hosts entry %q: %w", allowedHost, err)
+		}
+	}
+
+	authMode := strings.ToLower(strings.TrimSpace(c.Auth.Mode))
+	if authMode == "" {
+		authMode = "cloudflare_access"
+	}
+	switch authMode {
+	case "cloudflare_access", "oauth", "both":
+	default:
+		return fmt.Errorf("invalid auth.mode %q (must be cloudflare_access, oauth, or both)", c.Auth.Mode)
+	}
+
 	if c.Auth.LocalDevBypass {
 		if !isLoopbackHost(host) {
 			return fmt.Errorf("auth.local_dev_bypass=true is only permitted on loopback listen_addr, got host %q", host)
 		}
 	} else {
-		domain := strings.TrimSpace(c.Auth.CloudflareAccess.TeamDomain)
-		aud := strings.TrimSpace(c.Auth.CloudflareAccess.Audience)
-		if domain == "" || !strings.HasPrefix(domain, "https://") {
-			return errors.New("auth.cloudflare_access.team_domain must be an https:// URL when local_dev_bypass is false")
+		if authMode == "cloudflare_access" || authMode == "both" {
+			domain := strings.TrimSpace(c.Auth.CloudflareAccess.TeamDomain)
+			aud := strings.TrimSpace(c.Auth.CloudflareAccess.Audience)
+			if domain == "" || !strings.HasPrefix(domain, "https://") {
+				return errors.New("auth.cloudflare_access.team_domain must be an https:// URL when cloudflare_access auth is enabled")
+			}
+			if aud == "" {
+				return errors.New("auth.cloudflare_access.audience is required when cloudflare_access auth is enabled")
+			}
 		}
-		if aud == "" {
-			return errors.New("auth.cloudflare_access.audience is required when local_dev_bypass is false")
+		if authMode == "oauth" || authMode == "both" {
+			if err := validateOAuthConfig(c.Auth.OAuth); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -432,6 +504,89 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	return nil
+}
+
+func validateAllowedHost(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("host entry cannot be empty")
+	}
+	if strings.ContainsAny(trimmed, "/\\ \t\r\n") || strings.Contains(trimmed, "://") {
+		return errors.New("must be a bare hostname or host:port without scheme or path")
+	}
+	if h, p, err := net.SplitHostPort(trimmed); err == nil {
+		if strings.TrimSpace(h) == "" || strings.TrimSpace(p) == "" {
+			return errors.New("invalid host:port")
+		}
+		port, parseErr := strconv.ParseUint(p, 10, 16)
+		if parseErr != nil || port == 0 {
+			return fmt.Errorf("invalid port %q in host:port (must be 1-65535)", p)
+		}
+		return nil
+	}
+	if strings.Contains(trimmed, ":") {
+		// Reject unbracketed IPv6 or malformed colons
+		if ip := net.ParseIP(trimmed); ip == nil {
+			return errors.New("invalid host:port syntax")
+		}
+	}
+	return nil
+}
+
+func validateOAuthConfig(o OAuthConfig) error {
+	if err := validateHTTPSURL(o.PublicURL, "auth.oauth.public_url"); err != nil {
+		return err
+	}
+	if err := validateHTTPSURL(o.Issuer, "auth.oauth.issuer"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(o.JWKSURL) != "" {
+		if err := validateHTTPSURL(o.JWKSURL, "auth.oauth.jwks_url"); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(o.Audience) == "" {
+		return errors.New("auth.oauth.audience is required when oauth auth is enabled")
+	}
+	hasSubject := false
+	for _, s := range o.AllowedSubjects {
+		if strings.TrimSpace(s) != "" {
+			hasSubject = true
+			break
+		}
+	}
+	hasEmail := false
+	for _, e := range o.AllowedEmails {
+		if strings.TrimSpace(e) != "" {
+			hasEmail = true
+			break
+		}
+	}
+	if !hasSubject && !hasEmail {
+		return errors.New("auth.oauth requires at least one entry in allowed_emails or allowed_subjects to prevent unauthorized access")
+	}
+	return nil
+}
+
+func validateHTTPSURL(raw, field string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s is required when oauth auth is enabled", field)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c <= 0x20 || c == 0x7f || c == '"' || c == '\\' {
+			return fmt.Errorf("%s contains invalid characters", field)
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("%s must be a valid https:// URL", field)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("%s must not contain query parameters or fragments", field)
+	}
 	return nil
 }
 

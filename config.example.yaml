@@ -6,6 +6,9 @@ server:
   # HTTP 监听地址；原生宿主机部署建议 "127.0.0.1:8080"，Docker 容器内运行需改为 "0.0.0.0:8080"
   # 环境变量覆盖: WORKSPACE_MCP_LISTEN_ADDR
   listen_addr: "127.0.0.1:8080"
+  # 允许通过 Cloudflare Tunnel / 反向代理转发进来的公网 Host 域名白名单（留空时仅放行 localhost/127.0.0.1）
+  # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_ALLOWED_HOSTS
+  allowed_hosts: []
   # MCP Streamable HTTP 端点路径（默认 "/mcp"）
   mcp_path: "/mcp"
   # 健康检查端点路径（默认 "/healthz"，免鉴权）
@@ -21,6 +24,9 @@ auth:
   # 仅允许在本地回环地址（127.0.0.1 / localhost）调试时设为 true；生产环境必须为 false
   # 环境变量覆盖: WORKSPACE_MCP_LOCAL_DEV_BYPASS
   local_dev_bypass: false
+  # 鉴权模式: "cloudflare_access"（默认）| "oauth"（标准 MCP OAuth 2.0，兼容 Gemini 网页版等远端连接器）| "both"
+  # 环境变量覆盖: WORKSPACE_MCP_AUTH_MODE
+  mode: "cloudflare_access"
   cloudflare_access:
     # Cloudflare Access Team 域名（必填，需以 https:// 开头，例如 "https://your-team.cloudflareaccess.com"）
     # 环境变量覆盖: WORKSPACE_MCP_CF_TEAM_DOMAIN
@@ -31,6 +37,29 @@ auth:
     # JWT 时间偏移容忍（默认 "1m"）
     clock_skew: "1m"
     # JWKS 公钥缓存刷新周期（默认 "1h"，拉取失败时最多宽限 2x 后 fail-closed）
+    jwks_refresh_interval: "1h"
+  # 当 auth.mode 为 "oauth" 或 "both" 时生效的标准 MCP OAuth 2.0 Protected Resource 配置
+  oauth:
+    # 对外暴露的公网根 URL（用于生成 RFC 9728 resource 与 resource_metadata 地址）
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_PUBLIC_URL
+    public_url: "https://mcp.example.com"
+    # OIDC / OAuth 2.0 Issuer（例如 Google OAuth: "https://accounts.google.com"）
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_ISSUER
+    issuer: "https://accounts.google.com"
+    # 可选：显式指定 JWKS 地址；留空时自动从 <issuer>/.well-known/openid-configuration 发现
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_JWKS_URL
+    jwks_url: ""
+    # 允许的 Token Audience（例如 Google OAuth Client ID）
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_AUDIENCE
+    audience: ""
+    # 单人服务器身份白名单（至少配置 allowed_emails 或 allowed_subjects 之一，防止其他登录用户越权访问）
+    # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS / WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS
+    allowed_emails: []
+    allowed_subjects: []
+    scopes_supported:
+      - "openid"
+      - "email"
+    clock_skew: "1m"
     jwks_refresh_interval: "1h"
 
 workspace:

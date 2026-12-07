@@ -2,6 +2,8 @@ package security
 
 import (
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -248,5 +250,213 @@ func TestCFJWTVerifierMiddleware(t *testing.T) {
 	protected.ServeHTTP(recStale, reqStale)
 	if recStale.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 fail-closed when JWKS is stale beyond grace window, got %d", recStale.Code)
+	}
+}
+
+func TestOAuthVerifierDiscoveryRS256ES256AndAllowlist(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ec key: %v", err)
+	}
+
+	const rsaKid = "rsa-kid-1"
+	const ecKid = "ec-kid-1"
+	const audience = "gemini-client-id"
+	const publicURL = "https://mcp.example.com"
+
+	var serverURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"jwks_uri": serverURL + "/oauth/jwks",
+		})
+	})
+	mux.HandleFunc("/oauth/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		eBytes := big.NewInt(int64(rsaKey.E)).Bytes()
+		resp := jwksResponse{
+			Keys: []jwkKey{
+				{
+					Kid: rsaKid,
+					Kty: "RSA",
+					Alg: "RS256",
+					N:   base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
+					E:   base64.RawURLEncoding.EncodeToString(eBytes),
+				},
+				{
+					Kid: ecKid,
+					Kty: "EC",
+					Alg: "ES256",
+					Crv: "P-256",
+					X:   base64.RawURLEncoding.EncodeToString(ecKey.X.Bytes()),
+					Y:   base64.RawURLEncoding.EncodeToString(ecKey.Y.Bytes()),
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	serverURL = srv.URL
+
+	currentNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	verifier, err := NewOAuthVerifier(OAuthOptions{
+		PublicURL:           publicURL,
+		Issuer:              serverURL,
+		Audience:            audience,
+		AllowedEmails:       []string{"Owner@Example.com"},
+		AllowedSubjects:     []string{"sub-owner-1"},
+		ClockSkew:           time.Minute,
+		JWKSRefreshInterval: time.Hour,
+		HTTPClient:          srv.Client(),
+		Now:                 func() time.Time { return currentNow },
+	})
+	if err != nil {
+		t.Fatalf("NewOAuthVerifier: %v", err)
+	}
+
+	signRS256 := func(claims map[string]any) string {
+		t.Helper()
+		hdrJSON, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": rsaKid})
+		clmJSON, _ := json.Marshal(claims)
+		signingInput := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(clmJSON)
+		digest := sha256.Sum256([]byte(signingInput))
+		sig, signErr := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, digest[:])
+		if signErr != nil {
+			t.Fatalf("sign rs256: %v", signErr)
+		}
+		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	signES256 := func(claims map[string]any) string {
+		t.Helper()
+		hdrJSON, _ := json.Marshal(map[string]string{"alg": "ES256", "kid": ecKid})
+		clmJSON, _ := json.Marshal(claims)
+		signingInput := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(clmJSON)
+		digest := sha256.Sum256([]byte(signingInput))
+		r, s, signErr := ecdsa.Sign(rand.Reader, ecKey, digest[:])
+		if signErr != nil {
+			t.Fatalf("sign es256: %v", signErr)
+		}
+		sig := make([]byte, 64)
+		r.FillBytes(sig[:32])
+		s.FillBytes(sig[32:])
+		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	protected := verifier.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 1. Missing token -> 401 with WWW-Authenticate resource_metadata
+	reqMissing := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	recMissing := httptest.NewRecorder()
+	protected.ServeHTTP(recMissing, reqMissing)
+	if recMissing.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing bearer token, got %d", recMissing.Code)
+	}
+	wantWWWAuth := `Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"`
+	if got := recMissing.Header().Get("WWW-Authenticate"); got != wantWWWAuth {
+		t.Fatalf("unexpected WWW-Authenticate header: got %q, want %q", got, wantWWWAuth)
+	}
+
+	// 2. Valid RS256 token with allowlisted email (case-insensitive) -> 200
+	validEmailTok := signRS256(map[string]any{
+		"iss":            serverURL,
+		"aud":            audience,
+		"sub":            "other-sub",
+		"email":          "owner@example.com",
+		"email_verified": true,
+		"exp":            currentNow.Add(10 * time.Minute).Unix(),
+	})
+	reqEmail := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	reqEmail.Header.Set("Authorization", "Bearer "+validEmailTok)
+	recEmail := httptest.NewRecorder()
+	protected.ServeHTTP(recEmail, reqEmail)
+	if recEmail.Code != http.StatusOK {
+		t.Fatalf("expected 200 for allowlisted email, got %d", recEmail.Code)
+	}
+
+	// 3. Valid ES256 token with allowlisted subject -> 200
+	validSubTok := signES256(map[string]any{
+		"iss": serverURL,
+		"aud": audience,
+		"sub": "sub-owner-1",
+		"exp": currentNow.Add(10 * time.Minute).Unix(),
+	})
+	reqSub := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	reqSub.Header.Set("Authorization", "Bearer "+validSubTok)
+	recSub := httptest.NewRecorder()
+	protected.ServeHTTP(recSub, reqSub)
+	if recSub.Code != http.StatusOK {
+		t.Fatalf("expected 200 for allowlisted ES256 subject, got %d", recSub.Code)
+	}
+
+	// 4. Valid signature/aud/iss but non-allowlisted user -> 403 Forbidden
+	otherUserTok := signRS256(map[string]any{
+		"iss":            serverURL,
+		"aud":            audience,
+		"sub":            "stranger-sub",
+		"email":          "stranger@example.com",
+		"email_verified": true,
+		"exp":            currentNow.Add(10 * time.Minute).Unix(),
+	})
+	reqForbidden := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	reqForbidden.Header.Set("Authorization", "Bearer "+otherUserTok)
+	recForbidden := httptest.NewRecorder()
+	protected.ServeHTTP(recForbidden, reqForbidden)
+	if recForbidden.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-allowlisted user, got %d", recForbidden.Code)
+	}
+
+	// 5. Unverified email must be rejected with 403 even if email matches
+	unverifiedTok := signRS256(map[string]any{
+		"iss":            serverURL,
+		"aud":            audience,
+		"sub":            "unverified-sub",
+		"email":          "owner@example.com",
+		"email_verified": false,
+		"exp":            currentNow.Add(10 * time.Minute).Unix(),
+	})
+	reqUnverified := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	reqUnverified.Header.Set("Authorization", "Bearer "+unverifiedTok)
+	recUnverified := httptest.NewRecorder()
+	protected.ServeHTTP(recUnverified, reqUnverified)
+	if recUnverified.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unverified email, got %d", recUnverified.Code)
+	}
+
+	// 6. Missing email_verified claim must also be rejected with 403 when authorizing via allowed_emails
+	missingVerifiedTok := signRS256(map[string]any{
+		"iss":   serverURL,
+		"aud":   audience,
+		"sub":   "missing-verified-sub",
+		"email": "owner@example.com",
+		"exp":   currentNow.Add(10 * time.Minute).Unix(),
+	})
+	reqMissingVer := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	reqMissingVer.Header.Set("Authorization", "Bearer "+missingVerifiedTok)
+	recMissingVer := httptest.NewRecorder()
+	protected.ServeHTTP(recMissingVer, reqMissingVer)
+	if recMissingVer.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing email_verified, got %d", recMissingVer.Code)
+	}
+}
+
+func TestValidateDiscoveredJWKSURL(t *testing.T) {
+	if err := validateDiscoveredJWKSURL("https://accounts.google.com", "https://www.googleapis.com/oauth2/v3/certs"); err != nil {
+		t.Fatalf("expected https jwks_uri to succeed, got: %v", err)
+	}
+	if err := validateDiscoveredJWKSURL("https://accounts.google.com", "http://www.googleapis.com/oauth2/v3/certs"); err == nil {
+		t.Fatal("expected non-HTTPS jwks_uri for HTTPS issuer to be rejected")
+	}
+	if err := validateDiscoveredJWKSURL("http://127.0.0.1:8080", "http://127.0.0.1:8080/jwks"); err != nil {
+		t.Fatalf("expected loopback http jwks_uri for loopback test issuer to succeed, got: %v", err)
+	}
+	if err := validateDiscoveredJWKSURL("http://127.0.0.1:8080", "http://evil.example.com/jwks"); err == nil {
+		t.Fatal("expected non-loopback http jwks_uri to be rejected")
 	}
 }

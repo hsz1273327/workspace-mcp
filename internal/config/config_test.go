@@ -85,6 +85,27 @@ func TestValidateSecurityInvariants(t *testing.T) {
 		}
 	})
 
+	t.Run("devcontainer idle ttl allows 0s or >=1h and rejects shorter positive durations", func(t *testing.T) {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+
+		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: 0}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected 0s (disabled) to be valid, got: %v", err)
+		}
+
+		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: 30 * time.Minute}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected devcontainer_idle_ttl < 1h to be rejected")
+		}
+
+		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: time.Hour}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected 1h to be valid, got: %v", err)
+		}
+	})
+
 	t.Run("control_cli validates policy_mode and bare binary names", func(t *testing.T) {
 		cfg := Default()
 		cfg.Workspace.Root = "/workspaces"
@@ -104,27 +125,6 @@ func TestValidateSecurityInvariants(t *testing.T) {
 		cfg.Execution.ControlCLI.AllowedCLIs = []string{"gh", "tea", "git"}
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("expected valid control_cli config to succeed, got: %v", err)
-		}
-	})
-
-	t.Run("devcontainer idle ttl allows 0s or >=1h and rejects shorter positive durations", func(t *testing.T) {
-		cfg := Default()
-		cfg.Workspace.Root = "/workspaces"
-		cfg.Auth.LocalDevBypass = true
-
-		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: 0}
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("expected 0s (disabled) to be valid, got: %v", err)
-		}
-
-		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: 30 * time.Minute}
-		if err := cfg.Validate(); err == nil {
-			t.Fatal("expected devcontainer_idle_ttl < 1h to be rejected")
-		}
-
-		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: time.Hour}
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("expected 1h to be valid, got: %v", err)
 		}
 	})
 
@@ -171,4 +171,94 @@ func TestLoadJSONConfig(t *testing.T) {
 	if len(cfg.Workspace.AllowedProjects) != 2 {
 		t.Errorf("expected 2 allowed projects, got %v", cfg.Workspace.AllowedProjects)
 	}
+}
+
+func TestAllowedHostsAndOAuthConfigValidation(t *testing.T) {
+	t.Run("allowed_hosts accepts hostnames and host:port and rejects URLs/paths", func(t *testing.T) {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+		cfg.Server.AllowedHosts = []string{"mcp.example.com", "tunnel.example.com:8443"}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid allowed_hosts to succeed, got: %v", err)
+		}
+
+		cfg.Server.AllowedHosts = []string{"https://mcp.example.com"}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected URL scheme in allowed_hosts to be rejected")
+		}
+
+		cfg.Server.AllowedHosts = []string{"mcp.example.com/mcp"}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected path in allowed_hosts to be rejected")
+		}
+
+		for _, badHost := range []string{"mcp.example.com:http", "mcp.example.com:99999", "mcp.example.com:0"} {
+			cfg.Server.AllowedHosts = []string{badHost}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected invalid host:port %q to be rejected", badHost)
+			}
+		}
+	})
+
+	t.Run("oauth mode requires public_url, issuer, audience, and identity allowlist", func(t *testing.T) {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.Mode = "oauth"
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected missing oauth fields to fail validation")
+		}
+
+		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+		cfg.Auth.OAuth.Issuer = "https://accounts.google.com"
+		cfg.Auth.OAuth.Audience = "client-id.apps.googleusercontent.com"
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected missing allowed_emails/allowed_subjects to fail validation")
+		}
+
+		cfg.Auth.OAuth.AllowedEmails = []string{"owner@example.com"}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid oauth config to succeed, got: %v", err)
+		}
+	})
+
+	t.Run("oauth public_url rejects query, fragment, and header-breaking chars", func(t *testing.T) {
+		for _, badURL := range []string{
+			"https://mcp.example.com?foo=bar",
+			"https://mcp.example.com#frag",
+			`https://mcp.example.com/"evil`,
+		} {
+			cfg := Default()
+			cfg.Workspace.Root = "/workspaces"
+			cfg.Auth.Mode = "oauth"
+			cfg.Auth.OAuth.PublicURL = badURL
+			cfg.Auth.OAuth.Issuer = "https://accounts.google.com"
+			cfg.Auth.OAuth.Audience = "aud-123"
+			cfg.Auth.OAuth.AllowedEmails = []string{"owner@example.com"}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected invalid public_url %q to be rejected", badURL)
+			}
+		}
+	})
+
+	t.Run("env overrides populate allowed_hosts and oauth settings", func(t *testing.T) {
+		t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
+		t.Setenv("WORKSPACE_MCP_ALLOWED_HOSTS", "mcp.example.com, alt.example.com")
+		t.Setenv("WORKSPACE_MCP_AUTH_MODE", "oauth")
+		t.Setenv("WORKSPACE_MCP_OAUTH_PUBLIC_URL", "https://mcp.example.com")
+		t.Setenv("WORKSPACE_MCP_OAUTH_ISSUER", "https://accounts.google.com")
+		t.Setenv("WORKSPACE_MCP_OAUTH_AUDIENCE", "aud-123")
+		t.Setenv("WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS", "me@example.com")
+
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("expected env-configured oauth config to load, got: %v", err)
+		}
+		if len(cfg.Server.AllowedHosts) != 2 || cfg.Server.AllowedHosts[0] != "mcp.example.com" {
+			t.Fatalf("unexpected allowed_hosts: %v", cfg.Server.AllowedHosts)
+		}
+		if cfg.Auth.Mode != "oauth" || cfg.Auth.OAuth.Audience != "aud-123" {
+			t.Fatalf("unexpected oauth config: %+v", cfg.Auth)
+		}
+	})
 }
