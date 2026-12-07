@@ -262,3 +262,43 @@ func TestAllowedHostsAndOAuthConfigValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestHostAliasesAndSyncTimeoutDefault(t *testing.T) {
+	cfg := Default()
+	if cfg.Execution.MaxSyncTimeout.Duration != 45*time.Second {
+		t.Fatalf("expected default MaxSyncTimeout 45s, got %v", cfg.Execution.MaxSyncTimeout.Duration)
+	}
+	cfg.Workspace.Root = "/workspaces"
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.HostAliases = map[string]string{
+		"mygitea": "gitea.internal.example.com:3000",
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid host_aliases to succeed, got: %v", err)
+	}
+
+	cfg.Workspace.HostAliases = map[string]string{
+		"bad.alias": "gitea.internal.example.com",
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected dot-containing host_aliases key to be rejected")
+	}
+
+	cfg.Workspace.HostAliases = map[string]string{
+		"mygitea": "https://gitea.internal.example.com",
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected URL scheme in host_aliases target to be rejected")
+	}
+
+	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
+	t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
+	t.Setenv("WORKSPACE_MCP_HOST_ALIASES", "corp=git.corp.example.com,gitea=gitea.local:3000")
+	loaded, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with WORKSPACE_MCP_HOST_ALIASES failed: %v", err)
+	}
+	if loaded.Workspace.HostAliases["corp"] != "git.corp.example.com" || loaded.Workspace.HostAliases["gitea"] != "gitea.local:3000" {
+		t.Fatalf("unexpected loaded host_aliases: %+v", loaded.Workspace.HostAliases)
+	}
+}

@@ -4,7 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+)
+
+var (
+	ansiCSIRegex = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	ansiOSCRegex = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 )
 
 // OutputProcessor handles environment redaction and bounded output truncation with log persistence.
@@ -31,6 +37,38 @@ func NewOutputProcessor(logDir string, maxInlineBytes int, redactKeys []string) 
 		maxInlineBytes: maxInlineBytes,
 		redactKeys:     upperKeys,
 	}
+}
+
+// CleanTerminalOutput strips ANSI CSI/OSC escape sequences and collapses carriage-return ('\r')
+// progress overwrite frames (such as git clone/fetch progress bars) so LLM tool responses stay compact.
+// Persistent log files on disk remain raw and unmodified.
+func CleanTerminalOutput(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	cleaned := ansiOSCRegex.ReplaceAllString(raw, "")
+	cleaned = ansiCSIRegex.ReplaceAllString(cleaned, "")
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
+
+	if !strings.ContainsRune(cleaned, '\r') {
+		return cleaned
+	}
+
+	lines := strings.Split(cleaned, "\n")
+	for i, line := range lines {
+		if !strings.ContainsRune(line, '\r') {
+			continue
+		}
+		frames := strings.Split(line, "\r")
+		lastNonEmpty := ""
+		for _, frame := range frames {
+			if frame != "" {
+				lastNonEmpty = frame
+			}
+		}
+		lines[i] = lastNonEmpty
+	}
+	return strings.Join(lines, "\n")
 }
 
 // FilterEnv removes environment variables whose names match any configured sensitive keyword.

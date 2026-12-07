@@ -28,10 +28,15 @@ const (
 	maxSearchFileSz        = 1024 * 1024
 	defaultMaxSearch       = 50
 	maxSearchLimit         = 200
+	defaultListDirDepth    = 1
+	maxListDirDepth        = 5
+	defaultListDirEntries  = 200
+	maxListDirEntries      = 1000
 )
 
 // Info describes a discovered repository under the canonical <host>/<owner>/<repo> layout.
 type Info struct {
+	Alias           string `json:"alias"`
 	Name            string `json:"name"`
 	Host            string `json:"host"`
 	Owner           string `json:"owner"`
@@ -39,6 +44,24 @@ type Info struct {
 	Path            string `json:"path"`
 	HasDevContainer bool   `json:"has_devcontainer"`
 	IsGitRepo       bool   `json:"is_git_repo"`
+}
+
+// DirEntry describes a single file, directory, or symlink returned by ListDir.
+type DirEntry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Type string `json:"type"`
+	Size int64  `json:"size,omitempty"`
+}
+
+// ListDirResult holds the bounded directory listing returned by ListDir.
+type ListDirResult struct {
+	Dir           string     `json:"dir"`
+	Project       string     `json:"project,omitempty"`
+	Alias         string     `json:"alias,omitempty"`
+	Entries       []DirEntry `json:"entries"`
+	TotalReturned int        `json:"total_returned"`
+	Truncated     bool       `json:"truncated"`
 }
 
 // ReadFileResult holds a bounded slice of lines read from a workspace file.
@@ -66,7 +89,7 @@ type GitStatusResult struct {
 	Entries []string `json:"entries"`
 }
 
-// Service provides workspace discovery, safe file reading, search, and read-only Git status.
+// Service provides workspace discovery, safe file reading, directory listing, search, and read-only Git status.
 type Service struct {
 	guard *security.PathGuard
 }
@@ -74,6 +97,12 @@ type Service struct {
 // NewService creates a workspace Service bounded by guard.
 func NewService(guard *security.PathGuard) *Service {
 	return &Service{guard: guard}
+}
+
+// ResolveProject converts a workspace alias (e.g. "ws_repo_a1b2c3") or canonical project ID
+// into its normalized canonical "<host>/<owner>/<repo>" identifier.
+func (s *Service) ResolveProject(project string) (string, error) {
+	return s.guard.ResolveProject(project)
 }
 
 // ListWorkspaces discovers allowed repositories organized as <root>/<host>/<owner>/<repo>.
@@ -115,6 +144,7 @@ func (s *Service) ListWorkspaces() ([]Info, error) {
 				}
 				fullPath := filepath.Join(ownerPath, repo)
 				result = append(result, Info{
+					Alias:           security.WorkspaceAlias(name),
 					Name:            name,
 					Host:            host,
 					Owner:           owner,
@@ -131,6 +161,113 @@ func (s *Service) ListWorkspaces() ([]Info, error) {
 		return result[i].Name < result[j].Name
 	})
 	return result, nil
+}
+
+// ListDir lists files and subdirectories under dir up to maxDepth (1..5) and maxEntries (1..1000).
+// It accepts either a dot-free workspace alias (e.g. "ws_repo_a1b2c3" or "ws_repo_a1b2c3/internal")
+// or a canonical "<host>/<owner>/<repo>/..." path.
+func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntries int) (*ListDirResult, error) {
+	resolved, err := s.guard.ResolveDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	if maxDepth <= 0 {
+		maxDepth = defaultListDirDepth
+	}
+	if maxDepth > maxListDirDepth {
+		maxDepth = maxListDirDepth
+	}
+	if maxEntries <= 0 {
+		maxEntries = defaultListDirEntries
+	}
+	if maxEntries > maxListDirEntries {
+		maxEntries = maxListDirEntries
+	}
+
+	entries := make([]DirEntry, 0)
+	truncated := false
+	stopErr := errors.New("list_dir entry limit reached")
+
+	walkErr := filepath.WalkDir(resolved, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if path == resolved {
+			return nil
+		}
+		rel, relErr := filepath.Rel(resolved, path)
+		if relErr != nil {
+			return nil
+		}
+		slashedRel := filepath.ToSlash(rel)
+		depth := strings.Count(slashedRel, "/") + 1
+		name := d.Name()
+
+		if !includeHidden && strings.HasPrefix(name, ".") {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		if len(entries) >= maxEntries {
+			truncated = true
+			return stopErr
+		}
+
+		entryType := "file"
+		var size int64
+		if d.Type()&os.ModeSymlink != 0 {
+			entryType = "symlink"
+		} else if d.IsDir() {
+			entryType = "dir"
+		} else if info, infoErr := d.Info(); infoErr == nil {
+			size = info.Size()
+		}
+
+		entries = append(entries, DirEntry{
+			Name: name,
+			Path: slashedRel,
+			Type: entryType,
+			Size: size,
+		})
+
+		if d.IsDir() {
+			if depth >= maxDepth {
+				return filepath.SkipDir
+			}
+			if name == ".git" || name == "node_modules" || name == "vendor" || name == ".venv" {
+				return filepath.SkipDir
+			}
+		}
+		return nil
+	})
+	if walkErr != nil && !errors.Is(walkErr, stopErr) {
+		return nil, fmt.Errorf("list directory %q: %w", dir, walkErr)
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Path < entries[j].Path
+	})
+
+	relDir, relErr := filepath.Rel(s.guard.Root(), resolved)
+	if relErr != nil {
+		relDir = resolved
+	}
+	project := s.guard.ProjectID(resolved)
+	alias := ""
+	if project != "" {
+		alias = security.WorkspaceAlias(project)
+	}
+
+	return &ListDirResult{
+		Dir:           filepath.ToSlash(relDir),
+		Project:       project,
+		Alias:         alias,
+		Entries:       entries,
+		TotalReturned: len(entries),
+		Truncated:     truncated,
+	}, nil
 }
 
 // ReadFile reads a bounded line range from a file within the workspace root.

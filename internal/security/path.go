@@ -1,12 +1,16 @@
 package security
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 )
+
+const workspaceAliasPrefix = "ws_"
 
 // PathGuard confines all filesystem and working-directory operations inside a workspace root
 // organized under the canonical <host>/<owner>/<repo> directory layout.
@@ -51,6 +55,39 @@ func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 		root:            resolvedRoot,
 		allowedProjects: allowed,
 	}, nil
+}
+
+// WorkspaceAlias computes a deterministic, dot-free, URL-safe short identifier
+// (e.g. "ws_openkatsura_a1b2c3") for a canonical "<host>/<owner>/<repo>" workspace ID.
+// Using this alias in MCP tool arguments avoids host-side URL/domain reachability filters.
+func WorkspaceAlias(canonicalID string) string {
+	norm := strings.Trim(filepath.ToSlash(strings.TrimSpace(canonicalID)), "/")
+	if norm == "" {
+		return ""
+	}
+	parts := strings.Split(norm, "/")
+	repoPart := parts[len(parts)-1]
+
+	var slug strings.Builder
+	slug.Grow(len(repoPart))
+	for i := 0; i < len(repoPart) && slug.Len() < 24; i++ {
+		c := repoPart[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '_':
+			slug.WriteByte(c)
+		case c >= 'A' && c <= 'Z':
+			slug.WriteByte(c + ('a' - 'A'))
+		default:
+			slug.WriteByte('_')
+		}
+	}
+	cleanSlug := strings.Trim(slug.String(), "_-")
+	if cleanSlug == "" {
+		cleanSlug = "repo"
+	}
+
+	sum := sha256.Sum256([]byte(norm))
+	return workspaceAliasPrefix + cleanSlug + "_" + hex.EncodeToString(sum[:3])
 }
 
 func normalizeAllowedEntry(entry string) (string, error) {
@@ -117,7 +154,33 @@ func (g *PathGuard) IsProjectAllowed(projectID string) bool {
 	return false
 }
 
+// ResolveProject converts either a workspace alias (e.g. "ws_repo_a1b2c3") or a canonical
+// "<host>/<owner>/<repo>" identifier into the normalized canonical project ID.
+func (g *PathGuard) ResolveProject(project string) (string, error) {
+	trimmed := strings.TrimSpace(project)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("project contains null byte")
+	}
+	norm := strings.Trim(filepath.ToSlash(trimmed), "/")
+	if strings.HasPrefix(norm, workspaceAliasPrefix) && !strings.Contains(norm, "/") {
+		canonical, ok := g.lookupAlias(norm)
+		if !ok {
+			return "", fmt.Errorf("unknown workspace alias %q", norm)
+		}
+		if !g.IsProjectAllowed(canonical) {
+			return "", fmt.Errorf("project %q is not in allowed_projects", canonical)
+		}
+		return canonical, nil
+	}
+	return norm, nil
+}
+
 // Resolve validates and canonicalizes a relative or absolute path within the workspace boundary.
+// Relative paths starting with a dot-free workspace alias (e.g. "ws_repo_a1b2c3" or "ws_repo_a1b2c3/sub/file.go")
+// are transparently expanded to their canonical "<host>/<owner>/<repo>" path before validation.
 func (g *PathGuard) Resolve(target string) (string, error) {
 	if strings.ContainsRune(target, 0) {
 		return "", errors.New("path contains null byte")
@@ -128,6 +191,14 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 			return "", errors.New("path must specify an allowed <host>/<owner>/<repo> project when allowed_projects is configured")
 		}
 		return g.root, nil
+	}
+
+	if !filepath.IsAbs(trimmed) {
+		expanded, err := g.expandAliasPrefix(trimmed)
+		if err != nil {
+			return "", err
+		}
+		trimmed = expanded
 	}
 
 	var candidate string
@@ -160,6 +231,71 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 	}
 
 	return resolved, nil
+}
+
+func (g *PathGuard) expandAliasPrefix(rel string) (string, error) {
+	slashed := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	seg0 := slashed
+	rest := ""
+	if idx := strings.IndexByte(slashed, '/'); idx >= 0 {
+		seg0 = slashed[:idx]
+		rest = slashed[idx+1:]
+	}
+	if !strings.HasPrefix(seg0, workspaceAliasPrefix) {
+		return rel, nil
+	}
+	canonical, ok := g.lookupAlias(seg0)
+	if !ok {
+		// Fall back to literal path only if a top-level directory with that exact name exists.
+		if _, err := os.Stat(filepath.Join(g.root, seg0)); err == nil {
+			return rel, nil
+		}
+		return "", fmt.Errorf("unknown workspace alias %q", seg0)
+	}
+	if rest == "" {
+		return filepath.FromSlash(canonical), nil
+	}
+	return filepath.FromSlash(canonical + "/" + rest), nil
+}
+
+func (g *PathGuard) lookupAlias(alias string) (string, bool) {
+	hosts, err := os.ReadDir(g.root)
+	if err != nil {
+		return "", false
+	}
+	for _, hostEntry := range hosts {
+		host := hostEntry.Name()
+		if !hostEntry.IsDir() || strings.HasPrefix(host, ".") {
+			continue
+		}
+		hostPath := filepath.Join(g.root, host)
+		owners, ownerErr := os.ReadDir(hostPath)
+		if ownerErr != nil {
+			continue
+		}
+		for _, ownerEntry := range owners {
+			owner := ownerEntry.Name()
+			if !ownerEntry.IsDir() || strings.HasPrefix(owner, ".") {
+				continue
+			}
+			ownerPath := filepath.Join(hostPath, owner)
+			repos, repoErr := os.ReadDir(ownerPath)
+			if repoErr != nil {
+				continue
+			}
+			for _, repoEntry := range repos {
+				repo := repoEntry.Name()
+				if !repoEntry.IsDir() || strings.HasPrefix(repo, ".") {
+					continue
+				}
+				canonical := host + "/" + owner + "/" + repo
+				if WorkspaceAlias(canonical) == alias {
+					return canonical, true
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 // ResolveDir resolves a path and verifies that it exists and is a directory.
