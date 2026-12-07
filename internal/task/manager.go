@@ -326,15 +326,17 @@ func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, 
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, fmt.Errorf("direct invocation of %q is not allowed in run_bash; use run_control_cli instead so control-plane credentials are used outside DevContainer", forbidden)
 	}
-	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout)
+	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false)
 }
 
 // RunPython executes a python3 script synchronously inside a <host>/<owner>/<repo> directory.
+// It always executes directly on the control plane (outside DevContainer) so scripts work even
+// when a project's DevContainer lacks python3 or fails to start.
 func (m *Manager) RunPython(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
 	if strings.TrimSpace(script) == "" {
 		return nil, errors.New("script cannot be empty")
 	}
-	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout)
+	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout, true)
 }
 
 // RunControlCLI executes an allowlisted control-plane CLI (default: "gh", "tea", or "git") directly
@@ -508,7 +510,7 @@ func (m *Manager) cleanupDevContainerExec(repoRoot, execID string) {
 	}
 }
 
-func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration) (*SyncResult, error) {
+func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect bool) (*SyncResult, error) {
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
 		return nil, err
@@ -539,7 +541,12 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	taskID := fmt.Sprintf("sync-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", taskID, time.Now().UnixNano())
 
-	executor := m.router.Resolve(project, repoRoot)
+	var executor runtime.Executor
+	if forceDirect {
+		executor = &runtime.DirectExecutor{}
+	} else {
+		executor = m.router.Resolve(project, repoRoot)
+	}
 	slog.Debug("executing sync command",
 		"task_id", taskID,
 		"project", project,
@@ -851,6 +858,12 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	snap := bt.info
 	bt.mu.Unlock()
 
+	// Prune finished tasks before closing doneCh so callers waking from WaitBG
+	// always observe the retention limit deterministically.
+	m.mu.Lock()
+	m.pruneFinishedLocked()
+	m.mu.Unlock()
+
 	close(bt.doneCh)
 	m.router.TouchDevContainerIfTracked(bt.repoRoot)
 
@@ -865,10 +878,6 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		"timed_out", timedOut,
 		"duration_ms", now.Sub(snap.StartedAt).Milliseconds(),
 	)
-
-	m.mu.Lock()
-	m.pruneFinishedLocked()
-	m.mu.Unlock()
 
 	m.dispatchNotification(notify.TaskCompletionEvent{
 		TaskID:     snap.ID,
@@ -974,6 +983,10 @@ func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, er
 		return nil, fmt.Errorf("background task %q not found", id)
 	}
 
+	return m.pollBGTask(bt, offset, maxBytes), nil
+}
+
+func (m *Manager) pollBGTask(bt *bgTask, offset int64, maxBytes int) *PollResult {
 	m.router.TouchDevContainerIfTracked(bt.repoRoot)
 
 	if maxBytes <= 0 {
@@ -985,7 +998,7 @@ func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, er
 		Output:     string(chunk),
 		NextOffset: nextOffset,
 		Truncated:  truncated,
-	}, nil
+	}
 }
 
 // WaitBG blocks until the background task finishes, waitTimeout elapses, or ctx is cancelled,
@@ -1009,7 +1022,9 @@ func (m *Manager) WaitBG(ctx context.Context, id string, offset int64, maxBytes 
 		return nil, ctx.Err()
 	}
 
-	return m.PollBG(id, offset, maxBytes)
+	// Read directly from the held task reference so WaitBG never fails with "not found"
+	// if the finished task was pruned from m.tasks before doneCh closed.
+	return m.pollBGTask(bt, offset, maxBytes), nil
 }
 
 // KillBG terminates a background task and its entire process group.
@@ -1098,13 +1113,14 @@ func (bt *bgTask) snapshot() BGTaskInfo {
 }
 
 func clampTimeout(requested, def, max time.Duration) time.Duration {
-	if requested <= 0 {
-		return def
+	d := requested
+	if d <= 0 {
+		d = def
 	}
-	if requested > max {
+	if max > 0 && d > max {
 		return max
 	}
-	return requested
+	return d
 }
 
 func extractExitCode(err error) int {
