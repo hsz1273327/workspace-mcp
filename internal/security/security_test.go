@@ -2,9 +2,9 @@ package security
 
 import (
 	"crypto"
-	"crypto/rand"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
@@ -427,5 +427,21 @@ func TestOAuthVerifierDiscoveryRS256ES256AndAllowlist(t *testing.T) {
 	protected.ServeHTTP(recUnverified, reqUnverified)
 	if recUnverified.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for unverified email, got %d", recUnverified.Code)
+	}
+
+	// 6. Missing email_verified claim must also be rejected with 403 when authorizing via allowed_emails
+	missingVerifiedTok := signRS256(map[string]any{
+		"iss":   serverURL,
+		"aud":   audience,
+		"sub":   "missing-verified-sub",
+		"email": "owner@example.com",
+		"exp":   currentNow.Add(10 * time.Minute).Unix(),
+	})
+	reqMissingVer := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	reqMissingVer.Header.Set("Authorization", "Bearer "+missingVerifiedTok)
+	recMissingVer := httptest.NewRecorder()
+	protected.ServeHTTP(recMissingVer, reqMissingVer)
+	if recMissingVer.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing email_verified, got %d", recMissingVer.Code)
 	}
 }

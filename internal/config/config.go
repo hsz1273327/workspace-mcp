@@ -570,9 +570,18 @@ func validateHTTPSURL(raw, field string) error {
 	if trimmed == "" {
 		return fmt.Errorf("%s is required when oauth auth is enabled", field)
 	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c <= 0x20 || c == 0x7f || c == '"' || c == '\\' {
+			return fmt.Errorf("%s contains invalid characters", field)
+		}
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
 		return fmt.Errorf("%s must be a valid https:// URL", field)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("%s must not contain query parameters or fragments", field)
 	}
 	return nil
 }

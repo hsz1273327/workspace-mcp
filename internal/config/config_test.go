@@ -215,7 +215,27 @@ func TestAllowedHostsAndOAuthConfigValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("oauth public_url rejects query, fragment, and header-breaking chars", func(t *testing.T) {
+		for _, badURL := range []string{
+			"https://mcp.example.com?foo=bar",
+			"https://mcp.example.com#frag",
+			`https://mcp.example.com/"evil`,
+		} {
+			cfg := Default()
+			cfg.Workspace.Root = "/workspaces"
+			cfg.Auth.Mode = "oauth"
+			cfg.Auth.OAuth.PublicURL = badURL
+			cfg.Auth.OAuth.Issuer = "https://accounts.google.com"
+			cfg.Auth.OAuth.Audience = "aud-123"
+			cfg.Auth.OAuth.AllowedEmails = []string{"owner@example.com"}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected invalid public_url %q to be rejected", badURL)
+			}
+		}
+	})
+
 	t.Run("env overrides populate allowed_hosts and oauth settings", func(t *testing.T) {
+		t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
 		t.Setenv("WORKSPACE_MCP_ALLOWED_HOSTS", "mcp.example.com, alt.example.com")
 		t.Setenv("WORKSPACE_MCP_AUTH_MODE", "oauth")
 		t.Setenv("WORKSPACE_MCP_OAUTH_PUBLIC_URL", "https://mcp.example.com")

@@ -75,7 +75,6 @@ type CFJWTVerifier struct {
 type OAuthVerifier struct {
 	opts            OAuthOptions
 	issuer          string
-	publicURL       string
 	resourceMetaURL string
 	jwksURL         string
 	allowedSubjects map[string]struct{}
@@ -234,7 +233,6 @@ func NewOAuthVerifier(opts OAuthOptions) (*OAuthVerifier, error) {
 	return &OAuthVerifier{
 		opts:            opts,
 		issuer:          issuer,
-		publicURL:       publicURL,
 		resourceMetaURL: metaURL,
 		jwksURL:         jwksURL,
 		allowedSubjects: subjects,
@@ -346,7 +344,7 @@ func writeForbidden(w http.ResponseWriter, msg string) {
 
 // VerifyToken validates Cloudflare Access JWT structure, RS256 signature via JWKS, iss, aud, exp, and nbf.
 func (v *CFJWTVerifier) VerifyToken(ctx context.Context, rawToken string) error {
-	claims, err := verifyJWTWithCache(
+	_, err := verifyJWTWithCache(
 		ctx,
 		rawToken,
 		v.issuer,
@@ -357,11 +355,7 @@ func (v *CFJWTVerifier) VerifyToken(ctx context.Context, rawToken string) error 
 			return v.getKey(ctx, kid)
 		},
 	)
-	if err != nil {
-		return err
-	}
-	_ = claims
-	return nil
+	return err
 }
 
 // VerifyToken validates OAuth 2.0 Bearer JWT structure, RS256/ES256 signature, iss, aud, exp, nbf,
@@ -394,7 +388,7 @@ func (v *OAuthVerifier) isIdentityAllowed(claims *jwtClaims) bool {
 		}
 	}
 	if email := strings.ToLower(strings.TrimSpace(claims.Email)); email != "" {
-		if claims.EmailVerified != nil && !*claims.EmailVerified {
+		if claims.EmailVerified == nil || !*claims.EmailVerified {
 			return false
 		}
 		if _, ok := v.allowedEmails[email]; ok {
