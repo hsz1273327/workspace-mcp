@@ -45,7 +45,7 @@ func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth in
 
 	trimmedBranch := strings.TrimSpace(branch)
 	if trimmedBranch != "" {
-		if strings.HasPrefix(trimmedBranch, "-") || strings.ContainsAny(trimmedBranch, " \t\r\n\x00") {
+		if strings.HasPrefix(trimmedBranch, "-") || hasASCIIControl(trimmedBranch) || strings.ContainsAny(trimmedBranch, " \t") {
 			return nil, fmt.Errorf("invalid branch name %q", branch)
 		}
 	}
@@ -57,14 +57,27 @@ func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth in
 	if err != nil {
 		return nil, err
 	}
+	if mkErr := os.MkdirAll(filepath.Dir(targetDir), 0o755); mkErr != nil {
+		return nil, fmt.Errorf("create parent directory for %q: %w", projectID, mkErr)
+	}
+
+	// Acquire an atomic per-target lock file before checking existence or cloning
+	// to prevent concurrent TOCTOU races targeting the same repository path.
+	lockPath := targetDir + ".clone.lock"
+	lockFile, lockErr := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if lockErr != nil {
+		if os.IsExist(lockErr) {
+			return nil, fmt.Errorf("a clone for %q is already in progress", projectID)
+		}
+		return nil, fmt.Errorf("acquire clone lock for %q: %w", projectID, lockErr)
+	}
+	_ = lockFile.Close()
+	defer func() { _ = os.Remove(lockPath) }()
+
 	if _, statErr := os.Stat(targetDir); statErr == nil {
 		return nil, fmt.Errorf("target repository %q already exists", projectID)
 	} else if !os.IsNotExist(statErr) {
 		return nil, fmt.Errorf("check target repository %q: %w", projectID, statErr)
-	}
-
-	if mkErr := os.MkdirAll(filepath.Dir(targetDir), 0o755); mkErr != nil {
-		return nil, fmt.Errorf("create parent directory for %q: %w", projectID, mkErr)
 	}
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
@@ -181,7 +194,7 @@ func parseCanonicalCloneURL(rawURL string) (host, owner, repo, projectID string,
 	if strings.HasPrefix(trimmed, "-") {
 		return "", "", "", "", errors.New("repository url cannot start with '-'")
 	}
-	if strings.ContainsAny(trimmed, " \t\r\n\x00\\") {
+	if hasASCIIControl(trimmed) || strings.ContainsAny(trimmed, " \t\\") {
 		return "", "", "", "", errors.New("repository url contains invalid whitespace or control characters")
 	}
 
@@ -191,13 +204,24 @@ func parseCanonicalCloneURL(rawURL string) (host, owner, repo, projectID string,
 		if parseErr != nil {
 			return "", "", "", "", fmt.Errorf("invalid repository url: %w", parseErr)
 		}
-		switch strings.ToLower(u.Scheme) {
-		case "https", "http", "ssh":
+		scheme := strings.ToLower(u.Scheme)
+		switch scheme {
+		case "https", "http":
+			if u.User != nil {
+				return "", "", "", "", errors.New("embedded credentials are not allowed in http/https repository urls")
+			}
+		case "ssh":
+			if u.User != nil {
+				if _, hasPass := u.User.Password(); hasPass {
+					return "", "", "", "", errors.New("embedded passwords are not allowed in ssh repository urls")
+				}
+				username := u.User.Username()
+				if strings.HasPrefix(username, "-") || hasASCIIControl(username) {
+					return "", "", "", "", fmt.Errorf("invalid repository user %q", username)
+				}
+			}
 		default:
 			return "", "", "", "", fmt.Errorf("unsupported repository url scheme %q (only https, http, ssh, or SCP-style git@host:owner/repo are allowed)", u.Scheme)
-		}
-		if u.User != nil && strings.HasPrefix(u.User.Username(), "-") {
-			return "", "", "", "", fmt.Errorf("invalid repository user %q", u.User.Username())
 		}
 		host = strings.TrimSpace(u.Hostname())
 		pathPart = u.Path
@@ -213,14 +237,14 @@ func parseCanonicalCloneURL(rawURL string) (host, owner, repo, projectID string,
 			return "", "", "", "", errors.New("SCP-style repository url must include user@host:owner/repo")
 		}
 		userPart := strings.TrimSpace(hostSpec[:atIdx])
-		if userPart == "" || strings.HasPrefix(userPart, "-") {
+		if userPart == "" || strings.HasPrefix(userPart, "-") || hasASCIIControl(userPart) || strings.ContainsAny(userPart, ":/\\") {
 			return "", "", "", "", fmt.Errorf("invalid repository user %q", userPart)
 		}
 		host = strings.TrimSpace(hostSpec[atIdx+1:])
 		pathPart = trimmed[colonIdx+1:]
 	}
 
-	if host == "" || host == "." || host == ".." || strings.HasPrefix(host, "-") || strings.ContainsAny(host, "/\\") {
+	if host == "" || host == "." || host == ".." || strings.HasPrefix(host, "-") || hasASCIIControl(host) || strings.ContainsAny(host, "/\\") {
 		return "", "", "", "", fmt.Errorf("invalid repository host %q", host)
 	}
 
@@ -242,5 +266,17 @@ func isValidRepoSegment(seg string) bool {
 	if seg == "" || seg == "." || seg == ".." {
 		return false
 	}
-	return !strings.ContainsAny(seg, "/\\ \t\r\n\x00")
+	if hasASCIIControl(seg) {
+		return false
+	}
+	return !strings.ContainsAny(seg, "/\\ \t")
+}
+
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }

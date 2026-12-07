@@ -56,6 +56,13 @@ func TestParseCanonicalCloneURL(t *testing.T) {
 		"ssh://-oProxyCommand=evil@github.com/owner/repo.git",
 		"-oProxyCommand=evil@github.com:owner/repo.git",
 		"@github.com:owner/repo.git",
+		"https://token@github.com/org/repo.git",
+		"https://user:pass@github.com/org/repo.git",
+		"http://user:pass@gitea.example.com/team/repo.git",
+		"ssh://git:secret@github.com/org/repo.git",
+		"https://github.com/org/repo%1b.git",
+		"https://github.com/org/repo%7f.git",
+		"https://github.com/org/repo%0a.git",
 	}
 	for _, raw := range invalid {
 		if _, _, _, _, err := parseCanonicalCloneURL(raw); err == nil {
@@ -92,6 +99,16 @@ func TestCloneRepoValidationAndAllowlist(t *testing.T) {
 	// Existing target repository must be rejected
 	if _, err := mgr.CloneRepo(context.Background(), "https://github.com/org/existing.git", "", 0, 0); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("expected already exists rejection, got: %v", err)
+	}
+
+	// Pre-existing per-target lock file must reject concurrent clone fast
+	lockPath := filepath.Join(root, "github.com", "org", "locked.clone.lock")
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(lockPath) }()
+	if _, err := mgr.CloneRepo(context.Background(), "https://github.com/org/locked.git", "", 0, 0); err == nil || !strings.Contains(err.Error(), "already in progress") {
+		t.Fatalf("expected concurrent clone lock rejection, got: %v", err)
 	}
 
 	// Invalid branch flag injection must be rejected
