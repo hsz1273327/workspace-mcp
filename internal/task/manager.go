@@ -477,9 +477,9 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	}, nil
 }
 
-// validateControlGitArgs rejects global Git flags that could redirect repository operations
-// outside the PathGuard-approved work_dir or inject arbitrary Git config (such as shell aliases
-// or hook/SSH command overrides) on the control plane.
+// validateControlGitArgs rejects global Git flags and subcommands that could redirect
+// repository operations outside the PathGuard-approved work_dir or inject arbitrary Git
+// config (such as shell aliases or hook/SSH command overrides) on the control plane.
 func validateControlGitArgs(args []string) error {
 	beforeSubcommand := true
 	for i := 0; i < len(args); i++ {
@@ -511,6 +511,9 @@ func validateControlGitArgs(args []string) error {
 		}
 		if strings.HasPrefix(arg, "-") {
 			continue
+		}
+		if arg == "config" {
+			return errors.New("git subcommand \"config\" is not allowed in run_control_cli")
 		}
 		beforeSubcommand = false
 	}

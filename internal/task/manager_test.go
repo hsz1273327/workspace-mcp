@@ -229,6 +229,8 @@ func TestRunControlCLIWhitelistAndDirectExecution(t *testing.T) {
 		{"-calias.x=!id", "x"},
 		{"--config-env", "alias.x=EVIL", "x"},
 		{"--config-env=alias.x=EVIL", "x"},
+		{"config", "alias.x", "!id"},
+		{"--no-pager", "config", "--list"},
 	}
 	for _, gitArgs := range disallowedGitArgs {
 		if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", gitArgs, 5*time.Second); err == nil {
