@@ -126,8 +126,8 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) < 12 {
-		t.Fatalf("expected at least 12 tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) < 13 {
+		t.Fatalf("expected at least 13 tools, got %d", len(toolsRes.Tools))
 	}
 
 	wsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
@@ -176,5 +176,16 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 		if !ok || !strings.Contains(cliText.Text, "git version") {
 			t.Fatalf("unexpected run_control_cli output: %#v", cliRes.Content[0])
 		}
+	}
+
+	// clone_repo must reject existing directory cleanly
+	cloneRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "clone_repo",
+		Arguments: map[string]any{
+			"url": "https://github.com/org/sample.git",
+		},
+	})
+	if err == nil && (cloneRes == nil || !cloneRes.IsError) {
+		t.Fatalf("expected clone_repo to reject existing directory, got err=%v res=%+v", err, cloneRes)
 	}
 }
