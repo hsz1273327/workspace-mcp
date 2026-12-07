@@ -3,7 +3,6 @@ package task
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,6 +21,15 @@ func TestRunPythonConfinedToControlPlaneOutsideDevContainer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, ".devcontainer", "devcontainer.json"), []byte(`{}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
+
+	// Stub python3 in a temporary bin dir on PATH so the routing assertion runs deterministically
+	// even in minimal test environments without a system python3 binary.
+	stubBinDir := t.TempDir()
+	stubPython := filepath.Join(stubBinDir, "python3")
+	if err := os.WriteFile(stubPython, []byte("#!/bin/sh\necho \"control-plane-python\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", stubBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	guard, err := security.NewPathGuard(root, nil)
 	if err != nil {
@@ -44,14 +52,12 @@ func TestRunPythonConfinedToControlPlaneOutsideDevContainer(t *testing.T) {
 		t.Fatal("expected RunBash to route to DevContainer and fail with nonexistent devcontainer CLI")
 	}
 
-	if _, err := exec.LookPath("python3"); err == nil {
-		res, err := mgr.RunPython(context.Background(), proj, proj, `print("control-plane-python")`, 5*time.Second)
-		if err != nil {
-			t.Fatalf("expected RunPython to execute on control plane outside DevContainer, got err: %v", err)
-		}
-		if res.RuntimeMode != runtime.ModeDirect || res.ExitCode != 0 || !strings.Contains(res.Output, "control-plane-python") {
-			t.Fatalf("unexpected RunPython result: %+v", res)
-		}
+	res, err := mgr.RunPython(context.Background(), proj, proj, `print("control-plane-python")`, 5*time.Second)
+	if err != nil {
+		t.Fatalf("expected RunPython to execute on control plane outside DevContainer, got err: %v", err)
+	}
+	if res.RuntimeMode != runtime.ModeDirect || res.ExitCode != 0 || !strings.Contains(res.Output, "control-plane-python") {
+		t.Fatalf("unexpected RunPython result: %+v", res)
 	}
 }
 

@@ -858,6 +858,12 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	snap := bt.info
 	bt.mu.Unlock()
 
+	// Prune finished tasks before closing doneCh so callers waking from WaitBG
+	// always observe the retention limit deterministically.
+	m.mu.Lock()
+	m.pruneFinishedLocked()
+	m.mu.Unlock()
+
 	close(bt.doneCh)
 	m.router.TouchDevContainerIfTracked(bt.repoRoot)
 
@@ -872,10 +878,6 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		"timed_out", timedOut,
 		"duration_ms", now.Sub(snap.StartedAt).Milliseconds(),
 	)
-
-	m.mu.Lock()
-	m.pruneFinishedLocked()
-	m.mu.Unlock()
 
 	m.dispatchNotification(notify.TaskCompletionEvent{
 		TaskID:     snap.ID,
