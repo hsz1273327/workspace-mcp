@@ -1,0 +1,193 @@
+package task
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// ControlCLIPolicyMode selects whether run_control_cli git global flags default to allowlist or denylist.
+type ControlCLIPolicyMode string
+
+const (
+	// ControlCLIPolicyAllowlist (default) only permits explicitly allowlisted safe global git flags
+	// before the subcommand while still enforcing all mandatory and user-configured denylists.
+	ControlCLIPolicyAllowlist ControlCLIPolicyMode = "allowlist"
+	// ControlCLIPolicyDenylist permits non-denied global git flags while still strictly enforcing
+	// all built-in mandatory denylists plus user-configured extra denylists.
+	ControlCLIPolicyDenylist ControlCLIPolicyMode = "denylist"
+)
+
+// ControlCLIPolicy configures user-customizable allowlist/denylist rules for RunControlCLI.
+// Built-in mandatory denylist entries are non-removable and always take precedence over
+// user allowlists or policy mode settings.
+type ControlCLIPolicy struct {
+	PolicyMode                ControlCLIPolicyMode
+	AllowedCLIs               []string
+	AllowedGitGlobalFlags     []string
+	ExtraDeniedGitFlags       []string
+	ExtraDeniedGitSubcommands []string
+}
+
+// DefaultControlCLIPolicy returns the secure default allowlist policy.
+func DefaultControlCLIPolicy() ControlCLIPolicy {
+	return ControlCLIPolicy{
+		PolicyMode:            ControlCLIPolicyAllowlist,
+		AllowedCLIs:           []string{"gh", "tea", "git"},
+		AllowedGitGlobalFlags: []string{"--no-pager", "-P", "--version", "-v", "--help", "-h"},
+	}
+}
+
+type compiledControlCLIPolicy struct {
+	mode                  ControlCLIPolicyMode
+	allowedCLIs           map[string]struct{}
+	allowedGitGlobalFlags map[string]struct{}
+	extraDeniedGitFlags   []string
+	deniedGitSubcommands  map[string]struct{}
+}
+
+// Immutable built-in denylist entries that can never be removed by user configuration.
+var (
+	mandatoryDeniedGitLongFlags  = []string{"--git-dir", "--work-tree", "--config-env", "--exec-path"}
+	mandatoryDeniedGitShortFlags = []string{"-C", "-c"}
+	mandatoryDeniedGitSubcmds    = []string{"config"}
+)
+
+func compileControlCLIPolicy(p ControlCLIPolicy) *compiledControlCLIPolicy {
+	def := DefaultControlCLIPolicy()
+
+	mode := p.PolicyMode
+	if mode != ControlCLIPolicyAllowlist && mode != ControlCLIPolicyDenylist {
+		mode = def.PolicyMode
+	}
+
+	rawCLIs := p.AllowedCLIs
+	if len(rawCLIs) == 0 {
+		rawCLIs = def.AllowedCLIs
+	}
+	allowedCLIs := make(map[string]struct{}, len(rawCLIs))
+	for _, c := range rawCLIs {
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			allowedCLIs[trimmed] = struct{}{}
+		}
+	}
+
+	rawFlags := p.AllowedGitGlobalFlags
+	if len(rawFlags) == 0 {
+		rawFlags = def.AllowedGitGlobalFlags
+	}
+	allowedFlags := make(map[string]struct{}, len(rawFlags))
+	for _, f := range rawFlags {
+		if trimmed := strings.TrimSpace(f); trimmed != "" {
+			allowedFlags[trimmed] = struct{}{}
+		}
+	}
+
+	extraDeniedFlags := make([]string, 0, len(p.ExtraDeniedGitFlags))
+	for _, f := range p.ExtraDeniedGitFlags {
+		if trimmed := strings.TrimSpace(f); trimmed != "" {
+			extraDeniedFlags = append(extraDeniedFlags, trimmed)
+		}
+	}
+
+	deniedSubcmds := make(map[string]struct{}, len(mandatoryDeniedGitSubcmds)+len(p.ExtraDeniedGitSubcommands))
+	for _, sc := range mandatoryDeniedGitSubcmds {
+		deniedSubcmds[sc] = struct{}{}
+	}
+	for _, sc := range p.ExtraDeniedGitSubcommands {
+		if trimmed := strings.ToLower(strings.TrimSpace(sc)); trimmed != "" {
+			deniedSubcmds[trimmed] = struct{}{}
+		}
+	}
+
+	return &compiledControlCLIPolicy{
+		mode:                  mode,
+		allowedCLIs:           allowedCLIs,
+		allowedGitGlobalFlags: allowedFlags,
+		extraDeniedGitFlags:   extraDeniedFlags,
+		deniedGitSubcommands:  deniedSubcmds,
+	}
+}
+
+func (p *compiledControlCLIPolicy) isCLIAllowed(cli string) bool {
+	_, ok := p.allowedCLIs[cli]
+	return ok
+}
+
+func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
+	beforeSubcommand := true
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+
+		// 1. Mandatory built-in long flags are ALWAYS blocked anywhere before `--`.
+		for _, denied := range mandatoryDeniedGitLongFlags {
+			if arg == denied || strings.HasPrefix(arg, denied+"=") {
+				return fmt.Errorf("git flag %s is permanently denied in run_control_cli", denied)
+			}
+		}
+
+		if !beforeSubcommand {
+			// Also enforce user-added long-flag denials anywhere before `--`.
+			for _, denied := range p.extraDeniedGitFlags {
+				if strings.HasPrefix(denied, "--") && (arg == denied || strings.HasPrefix(arg, denied+"=")) {
+					return fmt.Errorf("git flag %s is denied by control_cli policy", denied)
+				}
+			}
+			continue
+		}
+
+		// 2. Mandatory built-in short prefix flags (-C, -c) are ALWAYS blocked before subcommand.
+		for _, denied := range mandatoryDeniedGitShortFlags {
+			if strings.HasPrefix(arg, denied) {
+				return fmt.Errorf("git flag %s is permanently denied in run_control_cli", denied)
+			}
+		}
+
+		// 3. User-appended extra denied flags are ALWAYS blocked before subcommand.
+		for _, denied := range p.extraDeniedGitFlags {
+			if matchesFlag(arg, denied) {
+				return fmt.Errorf("git flag %s is denied by control_cli policy", denied)
+			}
+		}
+
+		if strings.HasPrefix(arg, "-") {
+			// 4. In default allowlist mode, only explicitly allowlisted safe global flags are permitted.
+			if p.mode == ControlCLIPolicyAllowlist {
+				if _, ok := p.allowedGitGlobalFlags[arg]; !ok {
+					return fmt.Errorf("git global flag %q is not in execution.control_cli.allowed_git_global_flags", arg)
+				}
+			}
+			continue
+		}
+
+		// First non-flag token is the git subcommand: enforce mandatory + user-appended subcommand denylist.
+		if _, denied := p.deniedGitSubcommands[strings.ToLower(arg)]; denied {
+			return fmt.Errorf("git subcommand %q is not allowed in run_control_cli", arg)
+		}
+		beforeSubcommand = false
+	}
+	return nil
+}
+
+func matchesFlag(arg, flag string) bool {
+	if arg == flag {
+		return true
+	}
+	if strings.HasPrefix(flag, "--") {
+		return strings.HasPrefix(arg, flag+"=")
+	}
+	if strings.HasPrefix(flag, "-") && len(flag) == 2 {
+		return strings.HasPrefix(arg, flag)
+	}
+	return false
+}
+
+// errControlCLINotAllowed builds a clear error when a CLI is not in AllowedCLIs.
+func errControlCLINotAllowed(cli string) error {
+	if strings.TrimSpace(cli) == "" {
+		return errors.New("cli cannot be empty in run_control_cli")
+	}
+	return fmt.Errorf("cli %q is not allowed in run_control_cli", cli)
+}

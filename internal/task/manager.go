@@ -27,7 +27,7 @@ const (
 	notifyTailBytes    = 4096
 )
 
-// Limits bounds sync and background task execution and resource retention.
+// Limits bounds sync and background task execution, resource retention, and control-plane CLI policy.
 type Limits struct {
 	DefaultSyncTimeout time.Duration
 	MaxSyncTimeout     time.Duration
@@ -36,6 +36,7 @@ type Limits struct {
 	DefaultBGTimeout   time.Duration
 	MaxBGTimeout       time.Duration
 	TaskLogRetention   time.Duration
+	ControlCLI         ControlCLIPolicy
 }
 
 // SyncResult captures the outcome of a synchronous command execution.
@@ -84,10 +85,11 @@ type PollResult struct {
 
 // Manager coordinates synchronous and process-group-backed background command execution.
 type Manager struct {
-	guard  *security.PathGuard
-	router *runtime.Router
-	output *security.OutputProcessor
-	limits Limits
+	guard         *security.PathGuard
+	router        *runtime.Router
+	output        *security.OutputProcessor
+	limits        Limits
+	controlPolicy *compiledControlCLIPolicy
 
 	mu           sync.Mutex
 	tasks        map[string]*bgTask
@@ -219,12 +221,13 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		limits.MaxBGTimeout = 4 * time.Hour
 	}
 	return &Manager{
-		guard:      guard,
-		router:     router,
-		output:     output,
-		limits:     limits,
-		tasks:      make(map[string]*bgTask),
-		activeSync: make(map[string]int),
+		guard:         guard,
+		router:        router,
+		output:        output,
+		limits:        limits,
+		controlPolicy: compileControlCLIPolicy(limits.ControlCLI),
+		tasks:         make(map[string]*bgTask),
+		activeSync:    make(map[string]int),
 	}
 }
 
@@ -334,17 +337,15 @@ func (m *Manager) RunPython(ctx context.Context, project, workDir, script string
 	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout)
 }
 
-// RunControlCLI executes a whitelisted control-plane CLI ("gh", "tea", or "git") directly
+// RunControlCLI executes an allowlisted control-plane CLI (default: "gh", "tea", or "git") directly
 // on the control plane (always outside DevContainer) without invoking a shell interpreter.
 func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli string, args []string, timeout time.Duration) (*SyncResult, error) {
 	trimmedCLI := strings.TrimSpace(cli)
-	switch trimmedCLI {
-	case "gh", "tea", "git":
-	default:
-		return nil, fmt.Errorf("cli %q is not allowed in run_control_cli (must be one of: gh, tea, git)", cli)
+	if !m.controlPolicy.isCLIAllowed(trimmedCLI) {
+		return nil, errControlCLINotAllowed(cli)
 	}
 	if trimmedCLI == "git" {
-		if err := validateControlGitArgs(args); err != nil {
+		if err := m.controlPolicy.validateGitArgs(args); err != nil {
 			return nil, err
 		}
 	}
@@ -475,49 +476,6 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 		TimedOut:    timedOut,
 		RuntimeMode: runtime.ModeDirect,
 	}, nil
-}
-
-// validateControlGitArgs rejects global Git flags and subcommands that could redirect
-// repository operations outside the PathGuard-approved work_dir or inject arbitrary Git
-// config (such as shell aliases or hook/SSH command overrides) on the control plane.
-func validateControlGitArgs(args []string) error {
-	beforeSubcommand := true
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-		if arg == "--git-dir" || strings.HasPrefix(arg, "--git-dir=") {
-			return errors.New("git flag --git-dir is not allowed in run_control_cli; specify the repository via work_dir instead")
-		}
-		if arg == "--work-tree" || strings.HasPrefix(arg, "--work-tree=") {
-			return errors.New("git flag --work-tree is not allowed in run_control_cli; specify the repository via work_dir instead")
-		}
-		if arg == "--config-env" || strings.HasPrefix(arg, "--config-env=") {
-			return errors.New("git flag --config-env is not allowed in run_control_cli")
-		}
-		if !beforeSubcommand {
-			continue
-		}
-		if strings.HasPrefix(arg, "-C") {
-			return errors.New("git flag -C is not allowed in run_control_cli; specify the repository via work_dir instead")
-		}
-		if strings.HasPrefix(arg, "-c") {
-			return errors.New("git flag -c is not allowed in run_control_cli")
-		}
-		if arg == "--namespace" {
-			i++ // skip flag value
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		if arg == "config" {
-			return errors.New("git subcommand \"config\" is not allowed in run_control_cli")
-		}
-		beforeSubcommand = false
-	}
-	return nil
 }
 
 // resolveCanonicalProject derives the canonical <host>/<owner>/<repo> ID from resolvedDir,

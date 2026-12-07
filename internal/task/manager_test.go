@@ -229,6 +229,9 @@ func TestRunControlCLIWhitelistAndDirectExecution(t *testing.T) {
 		{"-calias.x=!id", "x"},
 		{"--config-env", "alias.x=EVIL", "x"},
 		{"--config-env=alias.x=EVIL", "x"},
+		{"--exec-path=/tmp", "pwn"},
+		{"--exec-path", "/tmp", "pwn"},
+		{"--namespace=foo", "status"},
 		{"config", "alias.x", "!id"},
 		{"--no-pager", "config", "--list"},
 	}
@@ -239,13 +242,41 @@ func TestRunControlCLIWhitelistAndDirectExecution(t *testing.T) {
 	}
 
 	if _, err := exec.LookPath("git"); err == nil {
-		res, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", []string{"--version"}, 5*time.Second)
+		res, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", []string{"--no-pager", "--version"}, 5*time.Second)
 		if err != nil {
-			t.Fatalf("RunControlCLI(git --version) failed: %v", err)
+			t.Fatalf("RunControlCLI(git --no-pager --version) failed: %v", err)
 		}
 		if res.ExitCode != 0 || res.RuntimeMode != runtime.ModeDirect || !strings.Contains(res.Output, "git version") {
 			t.Fatalf("unexpected RunControlCLI result: %+v", res)
 		}
+	}
+}
+
+func TestControlCLIPolicyCustomAllowlistAndMandatoryDenylist(t *testing.T) {
+	// Even if a user switches to denylist mode and attempts to allowlist --exec-path or -C,
+	// mandatory built-in denylists must still block them, while user extra denials also apply.
+	pol := compileControlCLIPolicy(ControlCLIPolicy{
+		PolicyMode:                ControlCLIPolicyDenylist,
+		AllowedCLIs:               []string{"git"},
+		AllowedGitGlobalFlags:     []string{"--exec-path", "-C", "--no-pager"},
+		ExtraDeniedGitFlags:       []string{"--literal-pathspecs"},
+		ExtraDeniedGitSubcommands: []string{"push"},
+	})
+
+	for _, mustBlock := range [][]string{
+		{"--exec-path=/tmp", "status"},
+		{"-C", "/tmp", "status"},
+		{"config", "--list"},
+		{"--literal-pathspecs", "status"},
+		{"push", "origin", "main"},
+	} {
+		if err := pol.validateGitArgs(mustBlock); err == nil {
+			t.Errorf("expected policy to block %v", mustBlock)
+		}
+	}
+
+	if err := pol.validateGitArgs([]string{"--no-pager", "status"}); err != nil {
+		t.Errorf("expected policy to allow --no-pager status, got: %v", err)
 	}
 }
 

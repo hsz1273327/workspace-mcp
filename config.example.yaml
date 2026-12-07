@@ -79,6 +79,31 @@ execution:
     - "KEY"
     - "PASSWORD"
     - "CREDENTIAL"
+  # 控制面专用 CLI 工具（run_control_cli）策略配置
+  control_cli:
+    # 策略模式: "allowlist"（默认，子命令前仅放行 allowed_git_global_flags）| "denylist"（按黑名单拦截）
+    # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_POLICY_MODE
+    policy_mode: "allowlist"
+    # 允许通过 run_control_cli 在控制面直接执行的 CLI 白名单（环境变量覆盖用逗号分隔）
+    # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_ALLOWED_CLIS
+    allowed_clis:
+      - "gh"
+      - "tea"
+      - "git"
+    # allowlist 模式下 git 子命令前允许的安全全局参数白名单
+    allowed_git_global_flags:
+      - "--no-pager"
+      - "-P"
+      - "--version"
+      - "-v"
+      - "--help"
+      - "-h"
+    # 额外追加拦截的 git 全局参数（内置强制黑名单 -C/-c/--git-dir/--work-tree/--config-env/--exec-path 不可删减，始终优先拦截）
+    # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS
+    extra_denied_git_flags: []
+    # 额外追加拦截的 git 子命令（内置强制黑名单 config 不可删减，始终优先拦截；例如可追加 "push" 实现只读控制面 git）
+    # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS
+    extra_denied_git_subcommands: []
 
 logging:
   # 日志级别: "debug" | "info" | "warn" | "error"（默认 "info"；设为 "debug" 可输出命令路由与耗时日志）
