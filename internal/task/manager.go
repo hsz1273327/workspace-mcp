@@ -983,6 +983,10 @@ func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, er
 		return nil, fmt.Errorf("background task %q not found", id)
 	}
 
+	return m.pollBGTask(bt, offset, maxBytes), nil
+}
+
+func (m *Manager) pollBGTask(bt *bgTask, offset int64, maxBytes int) *PollResult {
 	m.router.TouchDevContainerIfTracked(bt.repoRoot)
 
 	if maxBytes <= 0 {
@@ -994,7 +998,7 @@ func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, er
 		Output:     string(chunk),
 		NextOffset: nextOffset,
 		Truncated:  truncated,
-	}, nil
+	}
 }
 
 // WaitBG blocks until the background task finishes, waitTimeout elapses, or ctx is cancelled,
@@ -1018,7 +1022,9 @@ func (m *Manager) WaitBG(ctx context.Context, id string, offset int64, maxBytes 
 		return nil, ctx.Err()
 	}
 
-	return m.PollBG(id, offset, maxBytes)
+	// Read directly from the held task reference so WaitBG never fails with "not found"
+	// if the finished task was pruned from m.tasks before doneCh closed.
+	return m.pollBGTask(bt, offset, maxBytes), nil
 }
 
 // KillBG terminates a background task and its entire process group.
@@ -1107,13 +1113,14 @@ func (bt *bgTask) snapshot() BGTaskInfo {
 }
 
 func clampTimeout(requested, def, max time.Duration) time.Duration {
-	if requested <= 0 {
-		return def
+	d := requested
+	if d <= 0 {
+		d = def
 	}
-	if requested > max {
+	if max > 0 && d > max {
 		return max
 	}
-	return requested
+	return d
 }
 
 func extractExitCode(err error) int {

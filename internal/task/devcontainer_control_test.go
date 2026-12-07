@@ -98,3 +98,69 @@ func TestControlDevContainerValidationAndActiveTaskGuard(t *testing.T) {
 		t.Fatalf("expected rebuild to be rejected while background task is active, got: %v", err)
 	}
 }
+
+func TestClampTimeoutBoundsDefaultToMax(t *testing.T) {
+	if got := clampTimeout(0, 60*time.Second, 30*time.Second); got != 30*time.Second {
+		t.Fatalf("expected default timeout to be clamped to max 30s, got %v", got)
+	}
+	if got := clampTimeout(45*time.Second, 60*time.Second, 30*time.Second); got != 30*time.Second {
+		t.Fatalf("expected requested timeout to be clamped to max 30s, got %v", got)
+	}
+	if got := clampTimeout(10*time.Second, 60*time.Second, 30*time.Second); got != 10*time.Second {
+		t.Fatalf("expected requested timeout 10s, got %v", got)
+	}
+}
+
+func TestWaitBGReturnsResultEvenWhenEvictedFromTasksMap(t *testing.T) {
+	mgr, _ := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	buf := newLockedBuffer(4096, nil)
+	_, _ = buf.Write([]byte("evicted-output\n"))
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:     "bg-evicted",
+			Status: BGStatusRunning,
+		},
+		buf:    buf,
+		doneCh: make(chan struct{}),
+	}
+
+	mgr.mu.Lock()
+	mgr.tasks[bt.info.ID] = bt
+	mgr.mu.Unlock()
+
+	type waitResult struct {
+		res *PollResult
+		err error
+	}
+	waitCh := make(chan waitResult, 1)
+	go func() {
+		res, err := mgr.WaitBG(context.Background(), bt.info.ID, 0, 4096, 5*time.Second)
+		waitCh <- waitResult{res: res, err: err}
+	}()
+
+	// Give WaitBG time to resolve bt from m.tasks and block on bt.doneCh,
+	// then simulate pruneFinishedLocked evicting the task right before doneCh closes.
+	time.Sleep(50 * time.Millisecond)
+
+	now := time.Now()
+	bt.mu.Lock()
+	bt.info.Status = BGStatusCompleted
+	bt.info.ExitCode = 0
+	bt.info.FinishedAt = &now
+	bt.mu.Unlock()
+
+	mgr.mu.Lock()
+	delete(mgr.tasks, bt.info.ID)
+	mgr.mu.Unlock()
+	close(bt.doneCh)
+
+	got := <-waitCh
+	if got.err != nil {
+		t.Fatalf("expected WaitBG to succeed after eviction, got error: %v", got.err)
+	}
+	if got.res.Task.Status != BGStatusCompleted || !strings.Contains(got.res.Output, "evicted-output") {
+		t.Fatalf("unexpected WaitBG result after eviction: %+v", got.res)
+	}
+}
