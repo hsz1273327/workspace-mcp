@@ -56,15 +56,17 @@ RUN apt-get update \
     && chown -R workspace:workspace /var/log/workspace-mcp /workspaces
 
 COPY --from=devcontainer-cli /usr/local/bin/node /usr/local/bin/node
-COPY --from=devcontainer-cli /usr/local/bin/devcontainer /usr/local/bin/devcontainer
 COPY --from=devcontainer-cli /usr/local/lib/node_modules/@devcontainers /usr/local/lib/node_modules/@devcontainers
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
 COPY --from=builder /out/tea /usr/local/bin/tea
 COPY --from=builder /out/workspace-mcp /usr/local/bin/workspace-mcp
 
-# Verify copied Node.js runtime + @devcontainers/cli symlink and tea binary at image build time.
-RUN devcontainer --version && tea --version
+# Recreate the @devcontainers/cli symlink explicitly (single-file COPY dereferences symlinks,
+# breaking relative module resolution inside devcontainer.js) and verify binaries at build time.
+RUN ln -s /usr/local/lib/node_modules/@devcontainers/cli/devcontainer.js /usr/local/bin/devcontainer \
+    && devcontainer --version \
+    && tea --version
 
 USER workspace
 EXPOSE 8080
