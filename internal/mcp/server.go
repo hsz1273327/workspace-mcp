@@ -334,6 +334,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "wait_bg",
 		Description: "Wait up to wait_timeout_sec (max 60s) for a background task to finish and return its status and incremental output. By default strips ANSI codes and collapses carriage-return progress frames (set raw_output=true for raw bytes).",
+		Annotations: readOnlyAnn,
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in WaitBGInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.WaitBG(ctx, in.ID, in.Offset, in.MaxBytes, time.Duration(in.WaitTimeoutSec)*time.Second)
 		if err != nil {

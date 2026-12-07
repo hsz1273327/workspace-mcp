@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 const workspaceAliasPrefix = "ws_"
@@ -17,6 +18,8 @@ const workspaceAliasPrefix = "ws_"
 type PathGuard struct {
 	root            string
 	allowedProjects []string
+	aliasMu         sync.RWMutex
+	aliasCache      map[string]string
 }
 
 // NewPathGuard constructs a PathGuard rooted at root, optionally restricted to allowedProjects.
@@ -54,6 +57,7 @@ func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 	return &PathGuard{
 		root:            resolvedRoot,
 		allowedProjects: allowed,
+		aliasCache:      make(map[string]string),
 	}, nil
 }
 
@@ -259,9 +263,29 @@ func (g *PathGuard) expandAliasPrefix(rel string) (string, error) {
 }
 
 func (g *PathGuard) lookupAlias(alias string) (string, bool) {
+	g.aliasMu.RLock()
+	cached, ok := g.aliasCache[alias]
+	g.aliasMu.RUnlock()
+	if ok {
+		if info, err := os.Stat(filepath.Join(g.root, filepath.FromSlash(cached))); err == nil && info.IsDir() {
+			return cached, true
+		}
+	}
+
+	fresh := g.scanAliases()
+	g.aliasMu.Lock()
+	g.aliasCache = fresh
+	g.aliasMu.Unlock()
+
+	canonical, found := fresh[alias]
+	return canonical, found
+}
+
+func (g *PathGuard) scanAliases() map[string]string {
+	result := make(map[string]string)
 	hosts, err := os.ReadDir(g.root)
 	if err != nil {
-		return "", false
+		return result
 	}
 	for _, hostEntry := range hosts {
 		host := hostEntry.Name()
@@ -289,13 +313,11 @@ func (g *PathGuard) lookupAlias(alias string) (string, bool) {
 					continue
 				}
 				canonical := host + "/" + owner + "/" + repo
-				if WorkspaceAlias(canonical) == alias {
-					return canonical, true
-				}
+				result[WorkspaceAlias(canonical)] = canonical
 			}
 		}
 	}
-	return "", false
+	return result
 }
 
 // ResolveDir resolves a path and verifies that it exists and is a directory.
