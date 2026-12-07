@@ -57,7 +57,7 @@ runtime:
   #     mode: "devcontainer"
 
 execution:
-  # 同步命令（run_bash / run_python）默认超时（默认 "30s"）
+  # 同步命令（run_bash / run_python / run_control_cli）默认超时（默认 "30s"）
   default_sync_timeout: "30s"
   # 同步命令允许的最大超时上限（默认 "5m"）
   max_sync_timeout: "5m"
@@ -117,7 +117,7 @@ logging:
 
 notifications:
   email:
-    # 开启后，后台任务结束时自动发送摘要邮件（可配合 Gemini 邮件触发器自动唤醒 Agent；默认 false）
+    # 开启后，后台任务结束或宿主机缺失必需 CLI 工具时自动发送摘要邮件（可配合 Gemini 邮件触发器自动唤醒 Agent；默认 false）
     # 环境变量覆盖: WORKSPACE_MCP_EMAIL_ENABLED
     enabled: false
     # SMTP 服务器主机名（例如 "smtp.gmail.com"）
