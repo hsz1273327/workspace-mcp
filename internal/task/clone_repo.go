@@ -53,6 +53,7 @@ type CloneRepoResult struct {
 	WorkDir     string       `json:"work_dir"`
 	TaskID      string       `json:"task_id,omitempty"`
 	Background  bool         `json:"background,omitempty"`
+	Status      string       `json:"status"`
 	ExitCode    int          `json:"exit_code"`
 	Output      string       `json:"output"`
 	Truncated   bool         `json:"truncated"`
@@ -234,10 +235,18 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		"duration_ms", duration.Milliseconds(),
 	)
 
+	status := string(BGStatusCompleted)
+	if timedOut {
+		status = "timed_out"
+	} else if exitCode != 0 {
+		status = string(BGStatusFailed)
+	}
+
 	return &CloneRepoResult{
 		Project:     projectID,
 		Alias:       alias,
 		WorkDir:     targetDir,
+		Status:      status,
 		ExitCode:    exitCode,
 		Output:      inline,
 		Truncated:   truncated,
@@ -353,6 +362,8 @@ func (m *Manager) startCloneBG(projectID, alias, targetDir, lockPath string, arg
 		WorkDir:     targetDir,
 		TaskID:      id,
 		Background:  true,
+		Status:      string(BGStatusRunning),
+		ExitCode:    -1,
 		LogPath:     logPath,
 		RuntimeMode: runtime.ModeDirect,
 	}, nil
