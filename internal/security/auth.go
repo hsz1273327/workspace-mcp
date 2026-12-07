@@ -3,6 +3,7 @@ package security
 import (
 	"context"
 	"crypto"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
@@ -709,15 +710,19 @@ func parseECP256PublicKey(xStr, yStr string) (*ecdsa.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	x := new(big.Int).SetBytes(xBytes)
-	y := new(big.Int).SetBytes(yBytes)
-	curve := elliptic.P256()
-	if !curve.IsOnCurve(x, y) {
-		return nil, errors.New("EC point is not on P-256 curve")
+	if len(xBytes) == 0 || len(xBytes) > 32 || len(yBytes) == 0 || len(yBytes) > 32 {
+		return nil, errors.New("invalid P-256 coordinate length")
+	}
+	uncompressed := make([]byte, 65)
+	uncompressed[0] = 0x04
+	copy(uncompressed[1+(32-len(xBytes)):33], xBytes)
+	copy(uncompressed[33+(32-len(yBytes)):65], yBytes)
+	if _, err := ecdh.P256().NewPublicKey(uncompressed); err != nil {
+		return nil, fmt.Errorf("invalid P-256 EC public key: %w", err)
 	}
 	return &ecdsa.PublicKey{
-		Curve: curve,
-		X:     x,
-		Y:     y,
+		Curve: elliptic.P256(),
+		X:     new(big.Int).SetBytes(xBytes),
+		Y:     new(big.Int).SetBytes(yBytes),
 	}, nil
 }

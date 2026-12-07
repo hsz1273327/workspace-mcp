@@ -521,7 +521,7 @@ func validateAllowedHost(raw string) error {
 		}
 		return nil
 	}
-	if strings.Count(trimmed, ":") > 0 {
+	if strings.Contains(trimmed, ":") {
 		// Reject unbracketed IPv6 or malformed colons
 		if ip := net.ParseIP(trimmed); ip == nil {
 			return errors.New("invalid host:port syntax")
