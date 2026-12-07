@@ -326,15 +326,17 @@ func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, 
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, fmt.Errorf("direct invocation of %q is not allowed in run_bash; use run_control_cli instead so control-plane credentials are used outside DevContainer", forbidden)
 	}
-	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout)
+	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false)
 }
 
 // RunPython executes a python3 script synchronously inside a <host>/<owner>/<repo> directory.
+// It always executes directly on the control plane (outside DevContainer) so scripts work even
+// when a project's DevContainer lacks python3 or fails to start.
 func (m *Manager) RunPython(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
 	if strings.TrimSpace(script) == "" {
 		return nil, errors.New("script cannot be empty")
 	}
-	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout)
+	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout, true)
 }
 
 // RunControlCLI executes an allowlisted control-plane CLI (default: "gh", "tea", or "git") directly
@@ -508,7 +510,7 @@ func (m *Manager) cleanupDevContainerExec(repoRoot, execID string) {
 	}
 }
 
-func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration) (*SyncResult, error) {
+func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect bool) (*SyncResult, error) {
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
 		return nil, err
@@ -539,7 +541,12 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	taskID := fmt.Sprintf("sync-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", taskID, time.Now().UnixNano())
 
-	executor := m.router.Resolve(project, repoRoot)
+	var executor runtime.Executor
+	if forceDirect {
+		executor = &runtime.DirectExecutor{}
+	} else {
+		executor = m.router.Resolve(project, repoRoot)
+	}
 	slog.Debug("executing sync command",
 		"task_id", taskID,
 		"project", project,

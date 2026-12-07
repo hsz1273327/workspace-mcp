@@ -7,7 +7,7 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 ## Core Capabilities
 
 - **Canonical `<host>/<owner>/<repo>` Workspace Layout**: Organizes all repositories under `<workspace.root>/<host>/<owner>/<repo>` (for example, `github.com/example-org/demo` and `gitea.example.com/team/demo`), mirroring Git URLs 1-to-1 and eliminating name collisions across multiple Git hosts; supports zero-touch remote onboarding via `clone_repo`.
-- **Decoupled Control Plane & Runtime**: Mounts a single parent workspaces directory and reuses project-level `.devcontainer/devcontainer.json` on demand (`devcontainer up` / `devcontainer exec`), with idle container reclamation (default `2h`, min `1h`), in-container orphan process cleanup, and a built-in isolated DinD sidecar Compose stack.
+- **Decoupled Control Plane & Runtime**: Mounts a single parent workspaces directory and reuses project-level `.devcontainer/devcontainer.json` on demand (`devcontainer up` / `devcontainer exec`) for `run_bash`/`start_bg`, while keeping `run_python` and `run_control_cli` on the control plane outside DevContainers; supports `devcontainer_control` (`status`/`rebuild`/`stop`), idle container reclamation (default `2h`, min `1h`), in-container orphan process cleanup, and a built-in isolated DinD sidecar Compose stack.
 - **Configuration Over Code**: All path mappings, runtime routing policies, timeout/resource limits, email notifications, and authentication settings are injected via external YAML/JSON configuration and environment variables. Only sanitized templates (`config.example.yaml`, `docker-compose.example.yml`, `.env.example`) are committed.
 - **Security First**: Production deployments enforce Cloudflare Access JWT validation (with bounded JWKS stale fallback); all file and working-directory operations are strictly confined to configured workspace roots and allowlists; control-plane CLI execution (`run_control_cli`) is governed by configurable allowlist/denylist policies while `run_bash`/`start_bg` block direct `gh`/`tea` invocations; oversized command output is truncated with full logs persisted to disk and sensitive environment variables redacted.
 - **Synchronous, Background & Async Wake-Up Lifecycle**: Supports bounded synchronous command execution, process-group-backed (`Setpgid`) background tasks with `wait_bg`, automatic retention/log cleanup, and optional SMTP completion email alerts with configurable subject prefixes to wake up remote agents.
@@ -17,20 +17,20 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 ```text
 .
 ├── .github/workflows/
-│   ├── feature-test.yml            # Vet, race tests, lint & build check (feature* branches only)
+│   ├── feature-test.yml            # Vet, race tests, lint, compile & on-demand Docker check (feature* branches only)
 │   ├── release.yml                 # Cross-platform binary build & GitHub Release asset upload
 │   └── docker-release.yaml         # Multi-arch (amd64/arm64) container publish on Release
 ├── cmd/workspace-mcp/              # Server entrypoint, housekeeping loop & graceful shutdown
 ├── docs/
-│   ├── architecture.md             # Architecture design, security model & 13-tool reference (incl. clone_repo, run_control_cli)
+│   ├── architecture.md             # Architecture design, security model & 14-tool reference
 │   └── deployment-and-resources.md # Resource budgeting, Docker Compose (DinD), CF Access & systemd guide
 ├── internal/
 │   ├── config/                     # External config loading, env overrides & startup validation
 │   ├── mcp/                        # Official Go MCP SDK Streamable HTTP server & tool registry
 │   ├── notify/                     # Optional SMTP email completion notifier (TLS/STARTTLS)
-│   ├── runtime/                    # Direct / DevContainer executors, routing, orphan & idle cleanup
+│   ├── runtime/                    # Direct / DevContainer executors, routing, control, orphan & idle cleanup
 │   ├── security/                   # Cloudflare Access JWT auth, path guard & output redaction
-│   ├── task/                       # Sync execution, clone_repo, run_control_cli policy, background tasks & GC
+│   ├── task/                       # Sync execution, clone_repo, devcontainer_control, run_control_cli & BG tasks
 │   └── workspace/                  # <host>/<owner>/<repo> discovery, file reading, rg search & Git status
 ├── Dockerfile                      # Multi-stage debian:bookworm-slim image (docker/buildx/compose, @devcontainers/cli, git, git-lfs, openssh-client, gh, tea, python3, ripgrep)
 ├── docker-compose.example.yml      # Sanitized Docker Compose (built-in DinD + optional cloudflared)

@@ -37,6 +37,14 @@ type CloneRepoInput struct {
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
 }
 
+// DevContainerControlInput is the input schema for devcontainer_control.
+type DevContainerControlInput struct {
+	Project    string `json:"project,omitempty" jsonschema:"Optional canonical project ID (<host>/<owner>/<repo>); auto-derived from work_dir if omitted"`
+	WorkDir    string `json:"work_dir" jsonschema:"Repository directory relative to workspace root (<host>/<owner>/<repo>/...)"`
+	Action     string `json:"action" jsonschema:"Lifecycle action to perform: status, rebuild, or stop"`
+	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional timeout in seconds for rebuild or stop"`
+}
+
 // ReadFileInput is the input schema for read_file.
 type ReadFileInput struct {
 	Path      string `json:"path" jsonschema:"Path relative to workspace root under <host>/<owner>/<repo>/... (e.g. github.com/org/repo/README.md)"`
@@ -142,6 +150,17 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "devcontainer_control",
+		Description: "Inspect status, rebuild (--remove-existing-container), or stop the Dev Container for a <host>/<owner>/<repo> repository.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DevContainerControlInput) (*sdkmcp.CallToolResult, any, error) {
+		res, err := deps.Tasks.ControlDevContainer(ctx, in.Project, in.WorkDir, in.Action, time.Duration(in.TimeoutSec)*time.Second)
+		if err != nil {
+			return nil, nil, err
+		}
+		return jsonToolResult(res)
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "read_file",
 		Description: "Read a bounded range of lines from a file inside a <host>/<owner>/<repo> repository.",
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ReadFileInput) (*sdkmcp.CallToolResult, any, error) {
@@ -182,7 +201,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_bash",
-		Description: "Run a bash script synchronously inside a <host>/<owner>/<repo> directory with timeout, process-group cleanup, and output truncation. Direct invocation of gh or tea is forbidden here; use run_control_cli instead.",
+		Description: "Run a bash script synchronously inside a <host>/<owner>/<repo> directory (routed into DevContainer when configured) with timeout, process-group cleanup, and output truncation. Direct invocation of gh or tea is forbidden here; use run_control_cli instead.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.RunBash(ctx, in.Project, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
@@ -193,7 +212,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_python",
-		Description: "Run a Python 3 script synchronously inside a <host>/<owner>/<repo> directory with timeout, process-group cleanup, and output truncation.",
+		Description: "Run a Python 3 script synchronously inside a <host>/<owner>/<repo> directory on the control plane (always outside DevContainer) with timeout, process-group cleanup, and output truncation.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.RunPython(ctx, in.Project, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {

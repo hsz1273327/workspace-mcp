@@ -126,8 +126,8 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) < 13 {
-		t.Fatalf("expected at least 13 tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) < 14 {
+		t.Fatalf("expected at least 14 tools, got %d", len(toolsRes.Tools))
 	}
 
 	wsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
@@ -176,6 +176,21 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 		if !ok || !strings.Contains(cliText.Text, "git version") {
 			t.Fatalf("unexpected run_control_cli output: %#v", cliRes.Content[0])
 		}
+	}
+
+	dcRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "devcontainer_control",
+		Arguments: map[string]any{
+			"work_dir": "github.com/org/sample",
+			"action":   "status",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool devcontainer_control: %v", err)
+	}
+	dcText, ok := dcRes.Content[0].(*sdkmcp.TextContent)
+	if !ok || !strings.Contains(dcText.Text, `"has_config":false`) {
+		t.Fatalf("unexpected devcontainer_control output: %#v", dcRes.Content[0])
 	}
 
 	// clone_repo must reject existing directory cleanly
