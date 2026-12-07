@@ -70,6 +70,10 @@ workspace:
   # 可选：白名单支持三段式仓库标识（github.com/example-org/demo）或域名/组前缀（gitea.example.com/team）
   # 为空（[]）时默认允许 root 下所有符合 <host>/<owner>/<repo> 结构的仓库
   allowed_projects: []
+  # 可选：自定义无点号主机别名（供 clone_repo 的 provider 参数使用，规避 MCP 宿主层 URL/域名拦截）
+  # 环境变量覆盖: WORKSPACE_MCP_HOST_ALIASES="mygitea=gitea.example.com:3000"
+  # 内置别名已包含 github/gh、gitlab/gl、bitbucket/bb、codeberg
+  host_aliases: {}
 
 runtime:
   # 默认执行策略: "auto" (存在 .devcontainer 时自动按需拉起并复用) | "direct" | "devcontainer"
@@ -88,8 +92,8 @@ runtime:
 execution:
   # 同步命令（run_bash / run_python / run_control_cli）默认超时（默认 "30s"）
   default_sync_timeout: "30s"
-  # 同步命令允许的最大超时上限（默认 "5m"）
-  max_sync_timeout: "5m"
+  # 同步命令硬上限（默认 45s 以对齐主流 MCP 宿主单次 RPC 超时窗口；长任务请使用 start_bg 或 clone_repo background=true）
+  max_sync_timeout: "45s"
   # 允许同时运行的最大后台任务并发数（默认 8）
   max_bg_tasks: 8
   # 内存中保留的已完成后台任务上限，超出后自动淘汰最旧记录释放内存（默认 32）

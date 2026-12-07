@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -15,12 +16,43 @@ import (
 
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
+
+var builtinProviderHosts = map[string]string{
+	"github":    "github.com",
+	"gh":        "github.com",
+	"gitlab":    "gitlab.com",
+	"gl":        "gitlab.com",
+	"bitbucket": "bitbucket.org",
+	"bb":        "bitbucket.org",
+	"codeberg":  "codeberg.org",
+}
+
+// CloneRepoOptions configures a controlled control-plane git clone operation.
+// Callers may specify either URL-free structured fields (Provider/Host + Owner + Repo)
+// to avoid MCP host URL filtering, or a full remote URL for backward compatibility.
+type CloneRepoOptions struct {
+	URL         string
+	Provider    string
+	Host        string
+	Owner       string
+	Repo        string
+	Protocol    string // "https" (default) or "ssh"
+	Branch      string
+	Depth       int
+	Timeout     time.Duration
+	Background  bool
+	HostAliases map[string]string
+}
 
 // CloneRepoResult captures the outcome of a controlled control-plane git clone operation.
 type CloneRepoResult struct {
 	Project     string       `json:"project"`
+	Alias       string       `json:"alias"`
 	WorkDir     string       `json:"work_dir"`
+	TaskID      string       `json:"task_id,omitempty"`
+	Background  bool         `json:"background,omitempty"`
 	ExitCode    int          `json:"exit_code"`
 	Output      string       `json:"output"`
 	Truncated   bool         `json:"truncated"`
@@ -30,11 +62,21 @@ type CloneRepoResult struct {
 	RuntimeMode runtime.Mode `json:"runtime_mode"`
 }
 
-// CloneRepo clones a remote Git repository into <workspace.root>/<host>/<owner>/<repo>
+// CloneRepo clones a remote Git repository URL into <workspace.root>/<host>/<owner>/<repo>
 // on the control plane (always outside DevContainer) without shell interpretation.
 func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth int, timeout time.Duration) (*CloneRepoResult, error) {
-	trimmedURL := strings.TrimSpace(rawURL)
-	_, _, _, projectID, err := parseCanonicalCloneURL(trimmedURL)
+	return m.CloneRepoWithOptions(ctx, CloneRepoOptions{
+		URL:     rawURL,
+		Branch:  branch,
+		Depth:   depth,
+		Timeout: timeout,
+	})
+}
+
+// CloneRepoWithOptions clones a remote Git repository using either structured provider/owner/repo
+// parameters (URL-free) or a full URL, synchronously or as a tracked background task.
+func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOptions) (*CloneRepoResult, error) {
+	cloneURL, projectID, err := resolveCloneTarget(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -43,13 +85,13 @@ func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth in
 		return nil, fmt.Errorf("project %q is not in allowed_projects", projectID)
 	}
 
-	trimmedBranch := strings.TrimSpace(branch)
+	trimmedBranch := strings.TrimSpace(opts.Branch)
 	if trimmedBranch != "" {
 		if strings.HasPrefix(trimmedBranch, "-") || hasASCIIControl(trimmedBranch) || strings.ContainsAny(trimmedBranch, " \t") {
-			return nil, fmt.Errorf("invalid branch name %q", branch)
+			return nil, fmt.Errorf("invalid branch name %q", opts.Branch)
 		}
 	}
-	if depth < 0 {
+	if opts.Depth < 0 {
 		return nil, errors.New("depth cannot be negative")
 	}
 
@@ -72,7 +114,12 @@ func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth in
 		return nil, fmt.Errorf("acquire clone lock for %q: %w", projectID, lockErr)
 	}
 	_ = lockFile.Close()
-	defer func() { _ = os.Remove(lockPath) }()
+	releaseLock := true
+	defer func() {
+		if releaseLock {
+			_ = os.Remove(lockPath)
+		}
+	}()
 
 	if _, statErr := os.Stat(targetDir); statErr == nil {
 		return nil, fmt.Errorf("target repository %q already exists", projectID)
@@ -80,26 +127,37 @@ func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth in
 		return nil, fmt.Errorf("check target repository %q: %w", projectID, statErr)
 	}
 
-	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
-	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
-	defer cancel()
-
 	args := []string{"clone"}
 	if trimmedBranch != "" {
 		args = append(args, "--branch", trimmedBranch)
 	}
-	if depth > 0 {
-		args = append(args, "--depth", strconv.Itoa(depth))
+	if opts.Depth > 0 {
+		args = append(args, "--depth", strconv.Itoa(opts.Depth))
 	}
-	args = append(args, "--", trimmedURL, targetDir)
+	args = append(args, "--", cloneURL, targetDir)
+
+	alias := security.WorkspaceAlias(projectID)
+	if opts.Background {
+		res, bgErr := m.startCloneBG(projectID, alias, targetDir, lockPath, args, opts.Timeout)
+		if bgErr != nil {
+			return nil, bgErr
+		}
+		releaseLock = false
+		return res, nil
+	}
+
+	effTimeout := clampTimeout(opts.Timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
+	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
+	defer cancel()
 
 	taskID := fmt.Sprintf("clone-%d", m.seq.Add(1))
 	slog.Debug("cloning repository on control plane",
 		"task_id", taskID,
 		"project", projectID,
+		"alias", alias,
 		"target_dir", targetDir,
 		"branch", trimmedBranch,
-		"depth", depth,
+		"depth", opts.Depth,
 	)
 
 	cmd := exec.CommandContext(execCtx, "git", args...)
@@ -142,10 +200,15 @@ func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth in
 
 	duration := time.Since(start)
 	exitCode := extractExitCode(waitErr)
+	if exitCode != 0 || timedOut {
+		_ = os.RemoveAll(targetDir)
+	}
+
 	inline, truncated, logPath, procErr := m.output.Process(taskID, buf.Bytes())
 	if procErr != nil {
 		return nil, procErr
 	}
+	inline = security.CleanTerminalOutput(inline)
 
 	if exitCode == 127 && !timedOut {
 		now := time.Now()
@@ -173,6 +236,7 @@ func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth in
 
 	return &CloneRepoResult{
 		Project:     projectID,
+		Alias:       alias,
 		WorkDir:     targetDir,
 		ExitCode:    exitCode,
 		Output:      inline,
@@ -182,6 +246,194 @@ func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth in
 		TimedOut:    timedOut,
 		RuntimeMode: runtime.ModeDirect,
 	}, nil
+}
+
+func (m *Manager) startCloneBG(projectID, alias, targetDir, lockPath string, args []string, timeout time.Duration) (*CloneRepoResult, error) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("task manager is shutting down")
+	}
+	active := 0
+	for _, t := range m.tasks {
+		t.mu.Lock()
+		if t.info.Status == BGStatusRunning {
+			active++
+		}
+		t.mu.Unlock()
+	}
+	if active >= m.limits.MaxBGTasks {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+	}
+	m.mu.Unlock()
+
+	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
+	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+
+	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
+	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
+
+	cmd := exec.CommandContext(taskCtx, "git", args...)
+	cmd.Dir = m.guard.Root()
+	cmd.Env = m.output.FilterEnv(os.Environ())
+
+	var logFile *os.File
+	var logPath string
+	if logDir := m.output.LogDir(); logDir != "" {
+		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
+			cancel()
+			return nil, fmt.Errorf("create task log dir: %w", mkErr)
+		}
+		logPath = filepath.Join(logDir, id+".log")
+		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if openErr != nil {
+			cancel()
+			return nil, fmt.Errorf("create background log file: %w", openErr)
+		}
+		logFile = f
+	}
+
+	configureProcessGroup(cmd)
+	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			missing := missingToolName(err, "git")
+			missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", missing, err)
+			m.NotifyMissingTool("clone_repo", projectID, missing, missingErr)
+			return nil, missingErr
+		}
+		return nil, fmt.Errorf("start background git clone: %w", err)
+	}
+
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:          id,
+			Project:     projectID,
+			WorkDir:     targetDir,
+			Command:     "git clone " + projectID,
+			Status:      BGStatusRunning,
+			StartedAt:   time.Now(),
+			LogPath:     logPath,
+			RuntimeMode: runtime.ModeDirect,
+		},
+		repoRoot: targetDir,
+		execID:   execID,
+		cmd:      cmd,
+		cancel:   cancel,
+		buf:      buf,
+		logFile:  logFile,
+		doneCh:   make(chan struct{}),
+	}
+
+	m.mu.Lock()
+	m.tasks[id] = bt
+	m.pruneFinishedLocked()
+	m.mu.Unlock()
+
+	go m.watchBGTask(taskCtx, bt)
+	go func() {
+		<-bt.doneCh
+		if bt.snapshot().Status != BGStatusCompleted {
+			_ = os.RemoveAll(targetDir)
+		}
+		_ = os.Remove(lockPath)
+	}()
+
+	return &CloneRepoResult{
+		Project:     projectID,
+		Alias:       alias,
+		WorkDir:     targetDir,
+		TaskID:      id,
+		Background:  true,
+		LogPath:     logPath,
+		RuntimeMode: runtime.ModeDirect,
+	}, nil
+}
+
+func resolveCloneTarget(opts CloneRepoOptions) (cloneURL, projectID string, err error) {
+	trimmedURL := strings.TrimSpace(opts.URL)
+	if trimmedURL != "" {
+		_, _, _, proj, parseErr := parseCanonicalCloneURL(trimmedURL)
+		if parseErr != nil {
+			return "", "", parseErr
+		}
+		return trimmedURL, proj, nil
+	}
+
+	owner := strings.TrimSpace(opts.Owner)
+	repo := strings.TrimSuffix(strings.TrimSpace(opts.Repo), ".git")
+	if !isValidRepoSegment(owner) || strings.HasPrefix(owner, "-") {
+		return "", "", fmt.Errorf("invalid owner %q", opts.Owner)
+	}
+	if !isValidRepoSegment(repo) || strings.HasPrefix(repo, "-") {
+		return "", "", fmt.Errorf("invalid repo %q", opts.Repo)
+	}
+
+	hostSpec := strings.TrimSpace(opts.Host)
+	if provider := strings.ToLower(strings.TrimSpace(opts.Provider)); provider != "" {
+		resolvedHost, ok := resolveProviderHost(provider, opts.HostAliases)
+		if !ok {
+			return "", "", fmt.Errorf("unknown provider %q (use github, gitlab, bitbucket, codeberg, a configured workspace.host_aliases key, or explicit host)", opts.Provider)
+		}
+		hostSpec = resolvedHost
+	}
+	if hostSpec == "" {
+		return "", "", errors.New("either url or (provider/host + owner + repo) is required")
+	}
+	if strings.HasPrefix(hostSpec, "-") || hasASCIIControl(hostSpec) || strings.ContainsAny(hostSpec, "/\\ \t") || strings.Contains(hostSpec, "://") {
+		return "", "", fmt.Errorf("invalid host %q", hostSpec)
+	}
+
+	canonicalHost := hostSpec
+	if h, _, splitErr := net.SplitHostPort(hostSpec); splitErr == nil {
+		canonicalHost = h
+	}
+	if canonicalHost == "" || canonicalHost == "." || canonicalHost == ".." || strings.HasPrefix(canonicalHost, "-") {
+		return "", "", fmt.Errorf("invalid host %q", hostSpec)
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(opts.Protocol))
+	if proto == "" {
+		proto = "https"
+	}
+	switch proto {
+	case "https":
+		cloneURL = fmt.Sprintf("https://%s/%s/%s.git", hostSpec, owner, repo)
+	case "ssh":
+		cloneURL = fmt.Sprintf("ssh://git@%s/%s/%s.git", hostSpec, owner, repo)
+	default:
+		return "", "", fmt.Errorf("unsupported protocol %q (must be https or ssh)", opts.Protocol)
+	}
+
+	// Re-validate synthesized URL through the canonical parser to keep invariants uniform.
+	_, _, _, proj, parseErr := parseCanonicalCloneURL(cloneURL)
+	if parseErr != nil {
+		return "", "", parseErr
+	}
+	return cloneURL, proj, nil
+}
+
+func resolveProviderHost(provider string, customAliases map[string]string) (string, bool) {
+	for k, v := range customAliases {
+		if strings.EqualFold(strings.TrimSpace(k), provider) {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "" {
+				return trimmed, true
+			}
+		}
+	}
+	if host, ok := builtinProviderHosts[provider]; ok {
+		return host, true
+	}
+	return "", false
 }
 
 // parseCanonicalCloneURL validates rawURL (supporting https://, http://, ssh://, and SCP-style

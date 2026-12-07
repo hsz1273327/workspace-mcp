@@ -71,6 +71,41 @@ func TestParseCanonicalCloneURL(t *testing.T) {
 	}
 }
 
+func TestResolveStructuredCloneTarget(t *testing.T) {
+	u, proj, err := resolveCloneTarget(CloneRepoOptions{
+		Provider: "github",
+		Owner:    "hsz1273327",
+		Repo:     "openkatsura",
+	})
+	if err != nil {
+		t.Fatalf("resolveCloneTarget(github): %v", err)
+	}
+	if u != "https://github.com/hsz1273327/openkatsura.git" || proj != "github.com/hsz1273327/openkatsura" {
+		t.Fatalf("unexpected github target: url=%q proj=%q", u, proj)
+	}
+
+	uSSH, projSSH, err := resolveCloneTarget(CloneRepoOptions{
+		Provider:    "mygitea",
+		Owner:       "team",
+		Repo:        "app",
+		Protocol:    "ssh",
+		HostAliases: map[string]string{"mygitea": "gitea.internal.example.com:2222"},
+	})
+	if err != nil {
+		t.Fatalf("resolveCloneTarget(custom alias): %v", err)
+	}
+	if uSSH != "ssh://git@gitea.internal.example.com:2222/team/app.git" || projSSH != "gitea.internal.example.com/team/app" {
+		t.Fatalf("unexpected custom alias target: url=%q proj=%q", uSSH, projSSH)
+	}
+
+	if _, _, err := resolveCloneTarget(CloneRepoOptions{Provider: "unknown", Owner: "org", Repo: "repo"}); err == nil {
+		t.Fatal("expected unknown provider to fail")
+	}
+	if _, _, err := resolveCloneTarget(CloneRepoOptions{Provider: "github", Owner: "-evil", Repo: "repo"}); err == nil {
+		t.Fatal("expected leading-dash owner to fail")
+	}
+}
+
 func TestCloneRepoValidationAndAllowlist(t *testing.T) {
 	root := t.TempDir()
 	existing := filepath.Join(root, "github.com", "org", "existing")
@@ -96,9 +131,13 @@ func TestCloneRepoValidationAndAllowlist(t *testing.T) {
 		t.Fatalf("expected allowlist rejection, got: %v", err)
 	}
 
-	// Existing target repository must be rejected
-	if _, err := mgr.CloneRepo(context.Background(), "https://github.com/org/existing.git", "", 0, 0); err == nil || !strings.Contains(err.Error(), "already exists") {
-		t.Fatalf("expected already exists rejection, got: %v", err)
+	// Structured URL-free call for existing repository must be rejected cleanly
+	if _, err := mgr.CloneRepoWithOptions(context.Background(), CloneRepoOptions{
+		Provider: "github",
+		Owner:    "org",
+		Repo:     "existing",
+	}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected already exists rejection for structured clone, got: %v", err)
 	}
 
 	// Pre-existing per-target lock file must reject concurrent clone fast

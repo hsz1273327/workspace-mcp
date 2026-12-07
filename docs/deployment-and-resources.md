@@ -166,7 +166,8 @@ docker exec workspace-mcp sh -c 'python3 --version && git --version && git lfs v
   docker exec workspace-mcp docker system prune -f
   ```
 - **UID / GID 写入权限对齐**：镜像默认启用 `GIT_SAFE_DIRECTORY_WILDCARD=true`（安全加固自构建可通过 `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` 关闭），默认非 root 用户 `workspace`（UID `10001`）可直接执行 `git_status` 与只读检索；若宿主机 `/srv/workspaces` 属主为 `1000:1000` 且工具需要写入文件，可在 `docker-compose.example.yml` 中取消注释 `user: "1000:1000"`。
-- **首次冷启动超时**：`run_bash` 默认同步超时为 `30s`；如果项目 `.devcontainer` 首次需要拉取大镜像或执行较长的 `postCreateCommand`，建议首次通过 `start_bg`（默认 `30m` 超时）或在 `run_bash` 中显式传入较大的 `timeout_sec`（如 `300`）完成冷启动预热，后续热调用即可秒级返回。
+- **同步超时与后台任务边界**：`run_bash` / `run_python` 默认同步超时为 `30s`、硬上限默认 `45s`（对齐主流 MCP 宿主单次 RPC 超时窗口，避免 `DEADLINE_EXCEEDED`）；对于预计超过 15–20s 的操作（如大仓库克隆、依赖安装、首次 `.devcontainer` 冷启动预热或构建测试），请直接使用 `start_bg` 或 `clone_repo`（设置 `background: true`）。
+- **`direct` 与 `devcontainer` 隔离边界**：`direct` 模式下 `run_bash` 直接在控制面宿主机/容器内执行，依赖文件系统权限而非容器边界（可访问同级工作区目录）；需要强隔离的项目请配置 `.devcontainer/devcontainer.json`（`runtime.default_mode: "auto"` 会自动路由至独立 Dev Container）。
 
 ## 5. 宿主机原生部署（systemd）
 
