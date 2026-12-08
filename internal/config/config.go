@@ -114,19 +114,31 @@ type OAuthConfig struct {
 	JWKSRefreshInterval Duration           `json:"jwks_refresh_interval"`
 }
 
-// BuiltinOAuthConfig configures the built-in single-user OAuth 2.0 Authorization Server
-// (RFC 8414 + Authorization Code + mandatory PKCE S256 + refresh token rotation).
-// All secrets are injected via environment variables named in *_env fields.
-type BuiltinOAuthConfig struct {
-	ClientID                   string   `json:"client_id"`
+// BuiltinOAuthClientConfig configures an individual registered OAuth 2.0 client under
+// auth.oauth.builtin.clients (keyed by client_id). When redirect allowlists are omitted on a
+// client entry, it inherits the top-level auth.oauth.builtin redirect allowlists.
+type BuiltinOAuthClientConfig struct {
 	ClientSecretEnv            string   `json:"client_secret_env"`
-	AdminPasswordEnv           string   `json:"admin_password_env"`
-	SigningSecretEnv           string   `json:"signing_secret_env"`
 	AllowedRedirectURIs        []string `json:"allowed_redirect_uris"`
 	AllowedRedirectURIPrefixes []string `json:"allowed_redirect_uri_prefixes"`
-	AccessTokenTTL             Duration `json:"access_token_ttl"`
-	RefreshTokenTTL            Duration `json:"refresh_token_ttl"`
-	StateFile                  string   `json:"state_file"`
+}
+
+// BuiltinOAuthConfig configures the built-in single-user OAuth 2.0 Authorization Server
+// (RFC 8414 + Authorization Code + mandatory PKCE S256 + refresh token rotation).
+// Supports either legacy single-client fields (client_id + client_secret_env) or
+// multiple named clients via the clients map (keyed by client_id).
+// All secrets are injected via environment variables named in *_env fields.
+type BuiltinOAuthConfig struct {
+	ClientID                   string                              `json:"client_id"`
+	ClientSecretEnv            string                              `json:"client_secret_env"`
+	AdminPasswordEnv           string                              `json:"admin_password_env"`
+	SigningSecretEnv           string                              `json:"signing_secret_env"`
+	AllowedRedirectURIs        []string                            `json:"allowed_redirect_uris"`
+	AllowedRedirectURIPrefixes []string                            `json:"allowed_redirect_uri_prefixes"`
+	Clients                    map[string]BuiltinOAuthClientConfig `json:"clients"`
+	AccessTokenTTL             Duration                            `json:"access_token_ttl"`
+	RefreshTokenTTL            Duration                            `json:"refresh_token_ttl"`
+	StateFile                  string                              `json:"state_file"`
 }
 
 // CloudflareAccessConfig holds Cloudflare Access JWT validation parameters.
@@ -763,41 +775,47 @@ func validateOAuthConfig(o OAuthConfig) error {
 }
 
 func validateBuiltinOAuthConfig(b BuiltinOAuthConfig) error {
-	clientID := strings.TrimSpace(b.ClientID)
-	if clientID == "" || strings.ContainsAny(clientID, " \t\r\n") {
-		return errors.New("auth.oauth.builtin.client_id must be a non-empty identifier without whitespace")
-	}
 	if err := validateEnvVarName(b.AdminPasswordEnv, "auth.oauth.builtin.admin_password_env", true); err != nil {
-		return err
-	}
-	if err := validateEnvVarName(b.ClientSecretEnv, "auth.oauth.builtin.client_secret_env", false); err != nil {
 		return err
 	}
 	if err := validateEnvVarName(b.SigningSecretEnv, "auth.oauth.builtin.signing_secret_env", false); err != nil {
 		return err
 	}
 
-	validRedirects := 0
-	for _, uri := range b.AllowedRedirectURIs {
-		if strings.TrimSpace(uri) == "" {
-			continue
-		}
-		if err := validateRedirectURI(uri); err != nil {
-			return fmt.Errorf("invalid auth.oauth.builtin.allowed_redirect_uris entry %q: %w", uri, err)
-		}
-		validRedirects++
+	globalRedirects, err := validateRedirectAllowlists(b.AllowedRedirectURIs, b.AllowedRedirectURIPrefixes, "auth.oauth.builtin")
+	if err != nil {
+		return err
 	}
-	for _, prefix := range b.AllowedRedirectURIPrefixes {
-		if strings.TrimSpace(prefix) == "" {
-			continue
+
+	if len(b.Clients) > 0 {
+		for rawID, c := range b.Clients {
+			clientID := strings.TrimSpace(rawID)
+			if clientID == "" || strings.ContainsAny(clientID, " \t\r\n") {
+				return fmt.Errorf("invalid auth.oauth.builtin.clients key %q (must be a non-empty identifier without whitespace)", rawID)
+			}
+			fieldPrefix := fmt.Sprintf("auth.oauth.builtin.clients[%q]", clientID)
+			if err := validateEnvVarName(c.ClientSecretEnv, fieldPrefix+".client_secret_env", false); err != nil {
+				return err
+			}
+			clientRedirects, err := validateRedirectAllowlists(c.AllowedRedirectURIs, c.AllowedRedirectURIPrefixes, fieldPrefix)
+			if err != nil {
+				return err
+			}
+			if clientRedirects == 0 && globalRedirects == 0 {
+				return fmt.Errorf("%s requires at least one redirect URI or prefix (either on the client or at auth.oauth.builtin level)", fieldPrefix)
+			}
 		}
-		if err := validateRedirectURIPrefix(prefix); err != nil {
-			return fmt.Errorf("invalid auth.oauth.builtin.allowed_redirect_uri_prefixes entry %q: %w", prefix, err)
+	} else {
+		clientID := strings.TrimSpace(b.ClientID)
+		if clientID == "" || strings.ContainsAny(clientID, " \t\r\n") {
+			return errors.New("auth.oauth.builtin.client_id must be a non-empty identifier without whitespace")
 		}
-		validRedirects++
-	}
-	if validRedirects == 0 {
-		return errors.New("auth.oauth.builtin requires at least one entry in allowed_redirect_uris or allowed_redirect_uri_prefixes")
+		if err := validateEnvVarName(b.ClientSecretEnv, "auth.oauth.builtin.client_secret_env", false); err != nil {
+			return err
+		}
+		if globalRedirects == 0 {
+			return errors.New("auth.oauth.builtin requires at least one entry in allowed_redirect_uris or allowed_redirect_uri_prefixes")
+		}
 	}
 
 	if b.AccessTokenTTL.Duration <= 0 || b.AccessTokenTTL.Duration > 24*time.Hour {
@@ -810,6 +828,29 @@ func validateBuiltinOAuthConfig(b BuiltinOAuthConfig) error {
 		return errors.New("auth.oauth.builtin.refresh_token_ttl cannot be shorter than access_token_ttl")
 	}
 	return nil
+}
+
+func validateRedirectAllowlists(uris, prefixes []string, fieldPrefix string) (int, error) {
+	valid := 0
+	for _, uri := range uris {
+		if strings.TrimSpace(uri) == "" {
+			continue
+		}
+		if err := validateRedirectURI(uri); err != nil {
+			return 0, fmt.Errorf("invalid %s.allowed_redirect_uris entry %q: %w", fieldPrefix, uri, err)
+		}
+		valid++
+	}
+	for _, prefix := range prefixes {
+		if strings.TrimSpace(prefix) == "" {
+			continue
+		}
+		if err := validateRedirectURIPrefix(prefix); err != nil {
+			return 0, fmt.Errorf("invalid %s.allowed_redirect_uri_prefixes entry %q: %w", fieldPrefix, prefix, err)
+		}
+		valid++
+	}
+	return valid, nil
 }
 
 func validateExternalOAuthConfig(o OAuthConfig) error {

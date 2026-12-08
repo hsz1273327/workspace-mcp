@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -265,24 +266,16 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 			if adminPass == "" {
 				return nil, nil, fmt.Errorf("built-in OAuth admin password env var %q is empty", bCfg.AdminPasswordEnv)
 			}
-			var clientSecret string
-			if envName := strings.TrimSpace(bCfg.ClientSecretEnv); envName != "" {
-				clientSecret = os.Getenv(envName)
-				if clientSecret == "" {
-					return nil, nil, fmt.Errorf("built-in OAuth client secret env var %q is empty (set it or clear client_secret_env for public PKCE clients)", envName)
-				}
-			}
 			var signingSecret []byte
 			if envName := strings.TrimSpace(bCfg.SigningSecretEnv); envName != "" {
 				if raw := os.Getenv(envName); raw != "" {
 					signingSecret = []byte(raw)
 				}
 			}
-			builtinOAuth, err = security.NewBuiltinOAuthServer(security.BuiltinOAuthOptions{
+
+			builtinOpts := security.BuiltinOAuthOptions{
 				PublicURL:                  cfg.Auth.OAuth.PublicURL,
 				MCPPath:                    cfg.Server.MCPPath,
-				ClientID:                   bCfg.ClientID,
-				ClientSecret:               clientSecret,
 				AdminPassword:              adminPass,
 				SigningSecret:              signingSecret,
 				AllowedRedirectURIs:        bCfg.AllowedRedirectURIs,
@@ -291,7 +284,44 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 				AccessTokenTTL:             bCfg.AccessTokenTTL.Duration,
 				RefreshTokenTTL:            bCfg.RefreshTokenTTL.Duration,
 				StateFile:                  bCfg.StateFile,
-			})
+			}
+			if len(bCfg.Clients) > 0 {
+				clientIDs := make([]string, 0, len(bCfg.Clients))
+				for id := range bCfg.Clients {
+					clientIDs = append(clientIDs, id)
+				}
+				sort.Strings(clientIDs)
+				clients := make([]security.BuiltinOAuthClient, 0, len(clientIDs))
+				for _, id := range clientIDs {
+					cCfg := bCfg.Clients[id]
+					var secret string
+					if envName := strings.TrimSpace(cCfg.ClientSecretEnv); envName != "" {
+						secret = os.Getenv(envName)
+						if secret == "" {
+							return nil, nil, fmt.Errorf("built-in OAuth client %q secret env var %q is empty (set it or clear client_secret_env for public PKCE clients)", id, envName)
+						}
+					}
+					clients = append(clients, security.BuiltinOAuthClient{
+						ClientID:                   id,
+						ClientSecret:               secret,
+						AllowedRedirectURIs:        cCfg.AllowedRedirectURIs,
+						AllowedRedirectURIPrefixes: cCfg.AllowedRedirectURIPrefixes,
+					})
+				}
+				builtinOpts.Clients = clients
+			} else {
+				var clientSecret string
+				if envName := strings.TrimSpace(bCfg.ClientSecretEnv); envName != "" {
+					clientSecret = os.Getenv(envName)
+					if clientSecret == "" {
+						return nil, nil, fmt.Errorf("built-in OAuth client secret env var %q is empty (set it or clear client_secret_env for public PKCE clients)", envName)
+					}
+				}
+				builtinOpts.ClientID = bCfg.ClientID
+				builtinOpts.ClientSecret = clientSecret
+			}
+
+			builtinOAuth, err = security.NewBuiltinOAuthServer(builtinOpts)
 			if err != nil {
 				return nil, nil, fmt.Errorf("built-in oauth server: %w", err)
 			}
