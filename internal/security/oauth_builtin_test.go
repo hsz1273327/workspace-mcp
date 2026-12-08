@@ -35,18 +35,22 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	const clientSecret = "ab+cd/ef=="
 
 	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
-		PublicURL:           "https://mcp.example.com",
-		MCPPath:             "/mcp",
-		ClientID:            "gemini-web",
-		ClientSecret:        clientSecret,
-		AdminPassword:       hashedPass,
-		SigningSecret:       []byte("0123456789abcdef0123456789abcdef"),
-		AllowedRedirectURIs: []string{"https://gemini.google.com/oauth/callback"},
-		ScopesSupported:     []string{"mcp"},
-		AccessTokenTTL:      time.Hour,
-		RefreshTokenTTL:     24 * time.Hour,
-		StateFile:           statePath,
-		Now:                 func() time.Time { return currentNow },
+		PublicURL:     "https://mcp.example.com",
+		MCPPath:       "/mcp",
+		ClientID:      "gemini-web",
+		ClientSecret:  clientSecret,
+		AdminPassword: hashedPass,
+		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
+		AllowedRedirectURIs: []string{
+			"https://oauth-redirect.googleusercontent.com/r/project-1",
+			"https://gemini.google.com/oauth/callback",
+			"https://oauth-redirect.googleusercontent.com/r/project-2",
+		},
+		ScopesSupported: []string{"mcp"},
+		AccessTokenTTL:  time.Hour,
+		RefreshTokenTTL: 24 * time.Hour,
+		StateFile:       statePath,
+		Now:             func() time.Time { return currentNow },
 	})
 	if err != nil {
 		t.Fatalf("NewBuiltinOAuthServer: %v", err)
@@ -54,6 +58,8 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	if srv.EphemeralSigningSecret() {
 		t.Fatal("expected non-ephemeral signing secret")
 	}
+
+	const wantCSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://gemini.google.com https://oauth-redirect.googleusercontent.com; frame-ancestors 'none'"
 
 	// 1. RFC 8414 metadata
 	metaReq := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
@@ -79,7 +85,7 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 		t.Fatalf("expected 400 for disallowed redirect_uri, got %d", badRedirRec.Code)
 	}
 
-	// 3. GET /oauth/authorize renders HTML login page with CSRF cookie
+	// 3. GET /oauth/authorize renders HTML login page with CSRF cookie and CSP allowing whitelisted redirect origins
 	authQuery := url.Values{
 		"client_id":             {"gemini-web"},
 		"redirect_uri":          {"https://gemini.google.com/oauth/callback"},
@@ -94,6 +100,9 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	srv.AuthorizeHandler().ServeHTTP(getRec, getReq)
 	if getRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on GET /oauth/authorize, got %d", getRec.Code)
+	}
+	if gotCSP := getRec.Header().Get("Content-Security-Policy"); gotCSP != wantCSP {
+		t.Fatalf("unexpected GET CSP:\ngot:  %q\nwant: %q", gotCSP, wantCSP)
 	}
 	var csrfCookie *http.Cookie
 	for _, c := range getRec.Result().Cookies() {
@@ -132,7 +141,7 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 		}
 	}
 
-	// 3c. Explicit deny -> 302 with error=access_denied
+	// 3c. Explicit deny -> 302 with error=access_denied and CSP allowing whitelisted redirect origins
 	denyForm := url.Values{
 		"client_id":             {"gemini-web"},
 		"redirect_uri":          {"https://gemini.google.com/oauth/callback"},
@@ -151,6 +160,9 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	srv.AuthorizeHandler().ServeHTTP(denyRec, denyReq)
 	if denyRec.Code != http.StatusFound || !strings.Contains(denyRec.Header().Get("Location"), "error=access_denied") {
 		t.Fatalf("expected 302 access_denied on deny, got code=%d loc=%q", denyRec.Code, denyRec.Header().Get("Location"))
+	}
+	if gotCSP := denyRec.Header().Get("Content-Security-Policy"); gotCSP != wantCSP {
+		t.Fatalf("unexpected deny POST CSP:\ngot:  %q\nwant: %q", gotCSP, wantCSP)
 	}
 
 	// 4. POST /oauth/authorize with wrong password -> 401
@@ -181,7 +193,7 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 		}
 	}
 
-	// 5. POST /oauth/authorize with correct password -> 302 with code & state
+	// 5. POST /oauth/authorize with correct password -> 302 with code & state and CSP allowing redirect origins
 	goodForm := wrongForm
 	goodForm.Set("csrf_token", csrfCookie.Value)
 	goodForm.Set("password", "owner-strong-pass")
@@ -193,6 +205,9 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	srv.AuthorizeHandler().ServeHTTP(postRec, postReq)
 	if postRec.Code != http.StatusFound {
 		t.Fatalf("expected 302 redirect after login, got %d", postRec.Code)
+	}
+	if gotCSP := postRec.Header().Get("Content-Security-Policy"); gotCSP != wantCSP {
+		t.Fatalf("unexpected approve POST CSP:\ngot:  %q\nwant: %q", gotCSP, wantCSP)
 	}
 	loc, err := url.Parse(postRec.Header().Get("Location"))
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,20 +115,21 @@ type builtinJWTClaims struct {
 // and Bearer Resource Server verifier (RFC 8414 + OAuth 2.1 Authorization Code + mandatory PKCE S256
 // + refresh token rotation).
 type BuiltinOAuthServer struct {
-	publicURL        string
-	resourceURL      string
-	resourceMetaURL  string
-	clientID         string
-	clientSecret     string
-	adminPassword    string
-	signingSecret    []byte
-	ephemeralSigning bool
-	allowedRedirects map[string]struct{}
-	scopesSupported  []string
-	accessTokenTTL   time.Duration
-	refreshTokenTTL  time.Duration
-	stateFile        string
-	nowFunc          func() time.Time
+	publicURL              string
+	resourceURL            string
+	resourceMetaURL        string
+	clientID               string
+	clientSecret           string
+	adminPassword          string
+	signingSecret          []byte
+	ephemeralSigning       bool
+	allowedRedirects       map[string]struct{}
+	allowedRedirectOrigins []string
+	scopesSupported        []string
+	accessTokenTTL         time.Duration
+	refreshTokenTTL        time.Duration
+	stateFile              string
+	nowFunc                func() time.Time
 
 	mu            sync.Mutex
 	codes         map[string]authCodeRecord
@@ -224,14 +226,23 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 	}
 
 	allowedRedirects := make(map[string]struct{}, len(opts.AllowedRedirectURIs))
+	originSet := make(map[string]struct{}, len(opts.AllowedRedirectURIs))
 	for _, u := range opts.AllowedRedirectURIs {
 		if trimmed := strings.TrimSpace(u); trimmed != "" {
 			allowedRedirects[trimmed] = struct{}{}
+			if origin := extractRedirectOrigin(trimmed); origin != "" {
+				originSet[origin] = struct{}{}
+			}
 		}
 	}
 	if len(allowedRedirects) == 0 {
 		return nil, errors.New("at least one allowed_redirect_uris entry is required for built-in OAuth server")
 	}
+	allowedRedirectOrigins := make([]string, 0, len(originSet))
+	for origin := range originSet {
+		allowedRedirectOrigins = append(allowedRedirectOrigins, origin)
+	}
+	sort.Strings(allowedRedirectOrigins)
 
 	signingSecret := append([]byte(nil), opts.SigningSecret...)
 	ephemeral := false
@@ -268,23 +279,24 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 	}
 
 	srv := &BuiltinOAuthServer{
-		publicURL:        publicURL,
-		resourceURL:      publicURL + mcpPath,
-		resourceMetaURL:  publicURL + wellKnownOAuthPR,
-		clientID:         clientID,
-		clientSecret:     opts.ClientSecret,
-		adminPassword:    opts.AdminPassword,
-		signingSecret:    signingSecret,
-		ephemeralSigning: ephemeral,
-		allowedRedirects: allowedRedirects,
-		scopesSupported:  scopes,
-		accessTokenTTL:   accessTTL,
-		refreshTokenTTL:  refreshTTL,
-		stateFile:        strings.TrimSpace(opts.StateFile),
-		nowFunc:          nowFunc,
-		codes:            make(map[string]authCodeRecord),
-		refreshTokens:    make(map[string]refreshTokenRecord),
-		failedLogins:     make(map[string][]time.Time),
+		publicURL:              publicURL,
+		resourceURL:            publicURL + mcpPath,
+		resourceMetaURL:        publicURL + wellKnownOAuthPR,
+		clientID:               clientID,
+		clientSecret:           opts.ClientSecret,
+		adminPassword:          opts.AdminPassword,
+		signingSecret:          signingSecret,
+		ephemeralSigning:       ephemeral,
+		allowedRedirects:       allowedRedirects,
+		allowedRedirectOrigins: allowedRedirectOrigins,
+		scopesSupported:        scopes,
+		accessTokenTTL:         accessTTL,
+		refreshTokenTTL:        refreshTTL,
+		stateFile:              strings.TrimSpace(opts.StateFile),
+		nowFunc:                nowFunc,
+		codes:                  make(map[string]authCodeRecord),
+		refreshTokens:          make(map[string]refreshTokenRecord),
+		failedLogins:           make(map[string][]time.Time),
 	}
 
 	if srv.stateFile != "" {
@@ -340,7 +352,7 @@ func (s *BuiltinOAuthServer) AuthorizationServerMetadataHandler() http.Handler {
 // AuthorizeHandler serves GET (login/consent page) and POST (credential verification + code issuance) on /oauth/authorize.
 func (s *BuiltinOAuthServer) AuthorizeHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		setOAuthSecurityHeaders(w)
+		setOAuthSecurityHeaders(w, s.allowedRedirectOrigins...)
 
 		switch r.Method {
 		case http.MethodGet:
@@ -1140,12 +1152,34 @@ func displayRedirectHost(raw string) string {
 	return raw
 }
 
-func setOAuthSecurityHeaders(w http.ResponseWriter) {
+func extractRedirectOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	origin := strings.ToLower(u.Scheme) + "://" + u.Host
+	if strings.ContainsAny(origin, " \t\r\n;,") {
+		return ""
+	}
+	return origin
+}
+
+func setOAuthSecurityHeaders(w http.ResponseWriter, redirectOrigins ...string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+
+	formAction := "'self'"
+	for _, origin := range redirectOrigins {
+		if origin != "" {
+			formAction += " " + origin
+		}
+	}
+	w.Header().Set(
+		"Content-Security-Policy",
+		"default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction+"; frame-ancestors 'none'",
+	)
 }
 
 func redirectOAuthError(w http.ResponseWriter, r *http.Request, redirectURI, errCode, errDesc, state string) {
