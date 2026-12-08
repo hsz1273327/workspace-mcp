@@ -47,11 +47,20 @@ func TestLoadExampleYAMLWithEnvOverrides(t *testing.T) {
 }
 
 func TestValidateSecurityInvariants(t *testing.T) {
-	t.Run("production mode requires cloudflare access params", func(t *testing.T) {
+	t.Run("default config enforces oauth builtin auth without bypass", func(t *testing.T) {
 		cfg := Default()
+		if cfg.Auth.LocalDevBypass {
+			t.Fatal("expected LocalDevBypass to default to false")
+		}
+		if cfg.Auth.Mode != "oauth" {
+			t.Fatalf("expected default auth.mode to be oauth, got %q", cfg.Auth.Mode)
+		}
+		if cfg.Auth.OAuth.Provider != "builtin" {
+			t.Fatalf("expected default auth.oauth.provider to be builtin, got %q", cfg.Auth.OAuth.Provider)
+		}
 		cfg.Workspace.Root = "/workspaces"
 		if err := cfg.Validate(); err == nil {
-			t.Fatal("expected validation error when cloudflare access is missing in production mode")
+			t.Fatal("expected validation error when oauth builtin settings are missing in default secure mode")
 		}
 	})
 
@@ -201,10 +210,11 @@ func TestAllowedHostsAndOAuthConfigValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("oauth mode requires public_url, issuer, audience, and identity allowlist", func(t *testing.T) {
+	t.Run("external oauth mode requires public_url, issuer, audience, and identity allowlist", func(t *testing.T) {
 		cfg := Default()
 		cfg.Workspace.Root = "/workspaces"
 		cfg.Auth.Mode = "oauth"
+		cfg.Auth.OAuth.Provider = "external"
 		if err := cfg.Validate(); err == nil {
 			t.Fatal("expected missing oauth fields to fail validation")
 		}
@@ -218,19 +228,21 @@ func TestAllowedHostsAndOAuthConfigValidation(t *testing.T) {
 
 		cfg.Auth.OAuth.AllowedEmails = []string{"owner@example.com"}
 		if err := cfg.Validate(); err != nil {
-			t.Fatalf("expected valid oauth config to succeed, got: %v", err)
+			t.Fatalf("expected valid external oauth config to succeed, got: %v", err)
 		}
 	})
 
-	t.Run("oauth public_url rejects query, fragment, and header-breaking chars", func(t *testing.T) {
+	t.Run("oauth public_url rejects query, fragment, userinfo, and header-breaking chars", func(t *testing.T) {
 		for _, badURL := range []string{
 			"https://mcp.example.com?foo=bar",
 			"https://mcp.example.com#frag",
+			"https://user:pass@mcp.example.com",
 			`https://mcp.example.com/"evil`,
 		} {
 			cfg := Default()
 			cfg.Workspace.Root = "/workspaces"
 			cfg.Auth.Mode = "oauth"
+			cfg.Auth.OAuth.Provider = "external"
 			cfg.Auth.OAuth.PublicURL = badURL
 			cfg.Auth.OAuth.Issuer = "https://accounts.google.com"
 			cfg.Auth.OAuth.Audience = "aud-123"
@@ -241,10 +253,11 @@ func TestAllowedHostsAndOAuthConfigValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("env overrides populate allowed_hosts and oauth settings", func(t *testing.T) {
+	t.Run("env overrides populate allowed_hosts and external oauth settings", func(t *testing.T) {
 		t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
 		t.Setenv("WORKSPACE_MCP_ALLOWED_HOSTS", "mcp.example.com, alt.example.com")
 		t.Setenv("WORKSPACE_MCP_AUTH_MODE", "oauth")
+		t.Setenv("WORKSPACE_MCP_OAUTH_PROVIDER", "external")
 		t.Setenv("WORKSPACE_MCP_OAUTH_PUBLIC_URL", "https://mcp.example.com")
 		t.Setenv("WORKSPACE_MCP_OAUTH_ISSUER", "https://accounts.google.com")
 		t.Setenv("WORKSPACE_MCP_OAUTH_AUDIENCE", "aud-123")
@@ -257,7 +270,7 @@ func TestAllowedHostsAndOAuthConfigValidation(t *testing.T) {
 		if len(cfg.Server.AllowedHosts) != 2 || cfg.Server.AllowedHosts[0] != "mcp.example.com" {
 			t.Fatalf("unexpected allowed_hosts: %v", cfg.Server.AllowedHosts)
 		}
-		if cfg.Auth.Mode != "oauth" || cfg.Auth.OAuth.Audience != "aud-123" {
+		if cfg.Auth.Mode != "oauth" || cfg.Auth.OAuth.Provider != "external" || cfg.Auth.OAuth.Audience != "aud-123" {
 			t.Fatalf("unexpected oauth config: %+v", cfg.Auth)
 		}
 	})
