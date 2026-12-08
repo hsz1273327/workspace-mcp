@@ -1,12 +1,14 @@
 # workspace-mcp 完整配置模板（已脱敏，涵盖全部可配置项与默认值）
 # 复制为 config.yaml 后再按需修改；严禁将包含真实域名、凭据或内网路径的 config.yaml 提交至 Git。
 # 注：凡标注「环境变量覆盖」的字段，均可通过对应环境变量在启动时覆盖配置文件值。
+# 安全默认：本服务面向个人机器公网暴露场景，默认强制开启内置自部署 OAuth 2.0 鉴权（零第三方服务依赖）；
+# 仅当用户显式开启 local_dev_bypass: true 且绑定回环地址时才允许跳过鉴权。
 
 server:
   # HTTP 监听地址；原生宿主机部署建议 "127.0.0.1:8080"，Docker 容器内运行需改为 "0.0.0.0:8080"
   # 环境变量覆盖: WORKSPACE_MCP_LISTEN_ADDR
   listen_addr: "127.0.0.1:8080"
-  # 允许通过 Cloudflare Tunnel / 反向代理转发进来的公网 Host 域名白名单（留空时仅放行 localhost/127.0.0.1）
+  # 允许通过反向代理 / Tunnel 转发进来的公网 Host 域名白名单（留空时仅放行 localhost/127.0.0.1）
   # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_ALLOWED_HOSTS
   allowed_hosts: []
   # MCP Streamable HTTP 端点路径（默认 "/mcp"）
@@ -21,45 +23,88 @@ server:
   idle_timeout: "120s"
 
 auth:
-  # 仅允许在本地回环地址（127.0.0.1 / localhost）调试时设为 true；生产环境必须为 false
+  # 默认 false（强制鉴权）；严禁在公网暴露时跳过校验。
+  # 仅当用户显式设为 true 且 server.listen_addr 为回环地址（127.0.0.1 / localhost）时允许本地免鉴权调试。
   # 环境变量覆盖: WORKSPACE_MCP_LOCAL_DEV_BYPASS
   local_dev_bypass: false
-  # 鉴权模式: "cloudflare_access"（默认）| "oauth"（标准 MCP OAuth 2.0，兼容 Gemini 网页版等远端连接器）| "both"
+  # 鉴权模式: "oauth"（默认，零第三方依赖内置 OAuth 2.0）| "cloudflare_access" | "both"
   # 环境变量覆盖: WORKSPACE_MCP_AUTH_MODE
-  mode: "cloudflare_access"
+  mode: "oauth"
+  # 标准 MCP OAuth 2.0 配置（默认 provider: "builtin"，完全自部署无需任何第三方 IdP）
+  oauth:
+    # "builtin"（默认，内置单用户授权服务器，零第三方依赖）| "external"（外接第三方 OIDC/OAuth IdP）
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_PROVIDER
+    provider: "builtin"
+    # 对外暴露的公网根 URL（用于 RFC 9728 / RFC 8414 元数据与 JWT 签发者校验）
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_PUBLIC_URL
+    public_url: "https://mcp.example.com"
+    scopes_supported:
+      - "mcp"
+    # 当 provider 为 "builtin"（默认）时生效；所有敏感密钥仅通过环境变量注入，严禁明文写入 YAML
+    builtin:
+      # 预注册给 Gemini 网页版等 MCP 客户端的 Client ID
+      # 环境变量覆盖: WORKSPACE_MCP_OAUTH_CLIENT_ID
+      client_id: "workspace-mcp-client"
+      # 存放 Client Secret 的环境变量名（留空 "" 时退化为纯 PKCE 公开客户端）
+      # 环境变量覆盖: WORKSPACE_MCP_OAUTH_CLIENT_SECRET_ENV
+      client_secret_env: "WORKSPACE_MCP_OAUTH_CLIENT_SECRET"
+      # 存放登录页管理员密码的环境变量名（必填；支持明文环境变量、sha256:<hex> 或 pbkdf2-sha256:<iter>$<salt>$<dk>）
+      # 环境变量覆盖: WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD_ENV
+      admin_password_env: "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD"
+      # 存放 HS256 Access Token 签名密钥的环境变量名（留空时启动生成临时密钥，重启后已签发 Token 失效）
+      # 环境变量覆盖: WORKSPACE_MCP_OAUTH_SIGNING_SECRET_ENV
+      signing_secret_env: "WORKSPACE_MCP_OAUTH_SIGNING_SECRET"
+      # 允许的回调 URI 精确白名单（必填，禁止通配符；直接粘贴 Gemini 连接器里的「复制重定向 URI」）
+      # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS
+      allowed_redirect_uris: []
+      # Access Token 有效期（默认 "1h"，上限 "24h"）
+      # 环境变量覆盖: WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL
+      access_token_ttl: "1h"
+      # Refresh Token 有效期（默认 "720h" 即 30 天，支持轮换）
+      # 环境变量覆盖: WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL
+      refresh_token_ttl: "720h"
+      # 可选：Refresh Token 哈希持久化文件路径（权限 0600，仅存 SHA-256 哈希，确保重启不掉线）
+      # 环境变量覆盖: WORKSPACE_MCP_OAUTH_STATE_FILE
+      state_file: ""
+    # --- 以下字段仅在 provider 设为 "external"（外接第三方 IdP，如 Auth0 / Keycloak / Google OAuth）时生效 ---
+    # 第三方 OIDC / OAuth 2.0 Issuer（例如 "https://your-tenant.auth0.com" 或 "https://accounts.google.com"）
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_ISSUER
+    issuer: ""
+    # 可选：显式指定 JWKS 地址；留空时自动从 <issuer>/.well-known/openid-configuration 发现
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_JWKS_URL
+    jwks_url: ""
+    # 可选：显式指定 OIDC UserInfo 端点（用于非 JWT 不透明 Token 校验）；留空时自动发现
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_USERINFO_URL
+    userinfo_url: ""
+    # 可选：TokenInfo 端点（用于校验不透明 Token 的 aud/azp 防 Confused Deputy；Google Issuer 自动启用）
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_TOKENINFO_URL
+    tokeninfo_url: ""
+    # 非 JWT 不透明 Access Token 校验模式: "auto"（默认）| "userinfo" | "off"
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_OPAQUE_TOKEN_MODE
+    opaque_token_mode: "auto"
+    # 不透明 Token 内存缓存时长（Key 为 SHA-256 哈希，默认 "60s"，上限 "5m"）
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_OPAQUE_CACHE_TTL
+    opaque_cache_ttl: "60s"
+    # 允许的 Token Audience（例如第三方 IdP 的 API Audience 或 Google OAuth Client ID）
+    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_AUDIENCE
+    audience: ""
+    # 单人服务器身份白名单（external 模式至少配置 allowed_emails 或 allowed_subjects 之一）
+    # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS / WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS
+    allowed_emails: []
+    allowed_subjects: []
+    clock_skew: "1m"
+    jwks_refresh_interval: "1h"
+  # --- 可选：仅当 auth.mode 设为 "cloudflare_access" 或 "both" 时生效 ---
   cloudflare_access:
-    # Cloudflare Access Team 域名（必填，需以 https:// 开头，例如 "https://your-team.cloudflareaccess.com"）
+    # Cloudflare Access Team 域名（例如 "https://your-team.cloudflareaccess.com"）
     # 环境变量覆盖: WORKSPACE_MCP_CF_TEAM_DOMAIN
     team_domain: ""
-    # Cloudflare Access Application Audience (AUD) Tag（必填）
+    # Cloudflare Access Application Audience (AUD) Tag
     # 环境变量覆盖: WORKSPACE_MCP_CF_AUDIENCE
     audience: ""
     # JWT 时间偏移容忍（默认 "1m"）
     clock_skew: "1m"
     # JWKS 公钥缓存刷新周期（默认 "1h"，拉取失败时最多宽限 2x 后 fail-closed）
-    jwks_refresh_interval: "1h"
-  # 当 auth.mode 为 "oauth" 或 "both" 时生效的标准 MCP OAuth 2.0 Protected Resource 配置
-  oauth:
-    # 对外暴露的公网根 URL（用于生成 RFC 9728 resource 与 resource_metadata 地址）
-    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_PUBLIC_URL
-    public_url: "https://mcp.example.com"
-    # OIDC / OAuth 2.0 Issuer（例如 Google OAuth: "https://accounts.google.com"）
-    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_ISSUER
-    issuer: "https://accounts.google.com"
-    # 可选：显式指定 JWKS 地址；留空时自动从 <issuer>/.well-known/openid-configuration 发现
-    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_JWKS_URL
-    jwks_url: ""
-    # 允许的 Token Audience（例如 Google OAuth Client ID）
-    # 环境变量覆盖: WORKSPACE_MCP_OAUTH_AUDIENCE
-    audience: ""
-    # 单人服务器身份白名单（至少配置 allowed_emails 或 allowed_subjects 之一，防止其他登录用户越权访问）
-    # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS / WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS
-    allowed_emails: []
-    allowed_subjects: []
-    scopes_supported:
-      - "openid"
-      - "email"
-    clock_skew: "1m"
     jwks_refresh_interval: "1h"
 
 workspace:
@@ -175,7 +220,7 @@ logging:
 
 notifications:
   email:
-    # 开启后，后台任务结束或宿主机缺失必需 CLI 工具时自动发送摘要邮件（可配合 Gemini 邮件触发器自动唤醒 Agent；默认 false）
+    # 开启后，后台任务结束时自动发送摘要邮件（可配合 Gemini 邮件触发器自动唤醒 Agent；默认 false）
     # 环境变量覆盖: WORKSPACE_MCP_EMAIL_ENABLED
     enabled: false
     # SMTP 服务器主机名（例如 "smtp.gmail.com"）

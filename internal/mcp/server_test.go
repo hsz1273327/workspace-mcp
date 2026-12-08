@@ -36,6 +36,7 @@ func newTestDeps(t *testing.T, localDevBypass bool) Dependencies {
 	cfg.Workspace.Root = root
 	cfg.Auth.LocalDevBypass = localDevBypass
 	if !localDevBypass {
+		cfg.Auth.Mode = "cloudflare_access"
 		cfg.Auth.CloudflareAccess.TeamDomain = "https://example.cloudflareaccess.com"
 		cfg.Auth.CloudflareAccess.Audience = "test-aud"
 	}
@@ -249,6 +250,7 @@ func TestAllowedHostsTunnelHostHeaderAndOAuthProtectedResourceMetadata(t *testin
 	deps.Config.Auth.LocalDevBypass = false
 	deps.Config.Auth.Mode = "oauth"
 	deps.Config.Auth.OAuth = config.OAuthConfig{
+		Provider:        "external",
 		PublicURL:       "https://mcp.example.com",
 		Issuer:          "https://accounts.google.com",
 		Audience:        "test-client-id",

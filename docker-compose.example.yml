@@ -51,6 +51,9 @@ services:
       # Keep HOME pointed at /home/workspace even when overriding `user: "1000:1000"`
       # so mounted .ssh / .gitconfig / .config/gh / .config/tea remain discoverable.
       HOME: /home/workspace
+      WORKSPACE_MCP_OAUTH_CLIENT_SECRET: ${WORKSPACE_MCP_OAUTH_CLIENT_SECRET:-}
+      WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD: ${WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD:-}
+      WORKSPACE_MCP_OAUTH_SIGNING_SECRET: ${WORKSPACE_MCP_OAUTH_SIGNING_SECRET:-}
       WORKSPACE_MCP_SMTP_PASSWORD: ${WORKSPACE_MCP_SMTP_PASSWORD:-}
       WORKSPACE_MCP_ASSETS_SYNC_PASSWORD: ${WORKSPACE_MCP_ASSETS_SYNC_PASSWORD:-}
       DOCKER_HOST: ${DOCKER_HOST:-tcp://dind:2376}
@@ -60,6 +63,7 @@ services:
       - ${WORKSPACE_MCP_HOST_WORKSPACES:-./workspaces}:/workspaces
       - ./config.yaml:/etc/workspace-mcp/config.yaml:ro
       - workspace_mcp_logs:/var/log/workspace-mcp/tasks
+      - workspace_mcp_state:/var/lib/workspace-mcp
       - dind_certs_client:/certs/client:ro
       # Optional: shared read-only assets inbox (enable with assets.inbox_dir: "/assets-inbox" in config.yaml)
       # - workspace_mcp_inbox:/assets-inbox:ro
@@ -75,7 +79,7 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -130,6 +134,7 @@ services:
 
 volumes:
   workspace_mcp_logs:
+  workspace_mcp_state:
   workspace_mcp_inbox:
   dind_certs_ca:
   dind_certs_client:

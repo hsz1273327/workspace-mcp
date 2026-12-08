@@ -8,8 +8,7 @@ import (
 )
 
 func TestLoadExampleYAMLWithEnvOverrides(t *testing.T) {
-	t.Setenv("WORKSPACE_MCP_CF_TEAM_DOMAIN", "https://example.cloudflareaccess.com")
-	t.Setenv("WORKSPACE_MCP_CF_AUDIENCE", "test-aud-tag")
+	t.Setenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS", "https://gemini.google.com/callback")
 
 	examplePath := filepath.Join("..", "..", "config.example.yaml")
 	cfg, err := Load(examplePath)
@@ -19,6 +18,12 @@ func TestLoadExampleYAMLWithEnvOverrides(t *testing.T) {
 
 	if cfg.Server.ListenAddr != "127.0.0.1:8080" {
 		t.Errorf("unexpected listen_addr: %q", cfg.Server.ListenAddr)
+	}
+	if cfg.Auth.LocalDevBypass {
+		t.Error("expected config.example.yaml to have local_dev_bypass=false by default")
+	}
+	if cfg.Auth.Mode != "oauth" || cfg.Auth.OAuth.Provider != "builtin" {
+		t.Errorf("expected config.example.yaml to default to oauth/builtin, got mode=%q provider=%q", cfg.Auth.Mode, cfg.Auth.OAuth.Provider)
 	}
 	if cfg.Workspace.Root != "/workspaces" {
 		t.Errorf("unexpected workspace.root: %q", cfg.Workspace.Root)
