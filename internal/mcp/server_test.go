@@ -127,8 +127,8 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) < 14 {
-		t.Fatalf("expected at least 14 tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) < 15 {
+		t.Fatalf("expected at least 15 tools, got %d", len(toolsRes.Tools))
 	}
 
 	wsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
@@ -194,11 +194,48 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 		t.Fatalf("unexpected devcontainer_control output: %#v", dcRes.Content[0])
 	}
 
-	// clone_repo must reject existing directory cleanly
+	// Verify dot-free workspace alias works end-to-end with list_dir and run_bash
+	alias := security.WorkspaceAlias("github.com/org/sample")
+	if !strings.Contains(textContent.Text, alias) {
+		t.Fatalf("expected list_workspaces to include alias %q, got %s", alias, textContent.Text)
+	}
+	listDirRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "list_dir",
+		Arguments: map[string]any{
+			"dir": alias,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool list_dir via alias: %v", err)
+	}
+	ldText, ok := listDirRes.Content[0].(*sdkmcp.TextContent)
+	if !ok || !strings.Contains(ldText.Text, "hello.txt") {
+		t.Fatalf("unexpected list_dir output: %#v", listDirRes.Content[0])
+	}
+
+	aliasBashRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "run_bash",
+		Arguments: map[string]any{
+			"project":  alias,
+			"work_dir": alias,
+			"script":   "cat hello.txt",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool run_bash via alias: %v", err)
+	}
+	abText, ok := aliasBashRes.Content[0].(*sdkmcp.TextContent)
+	if !ok || !strings.Contains(abText.Text, "hello from workspace-mcp") {
+		t.Fatalf("unexpected run_bash via alias output: %#v", aliasBashRes.Content[0])
+	}
+
+	// clone_repo (structured URL-free params) must reject existing directory cleanly
 	cloneRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name: "clone_repo",
 		Arguments: map[string]any{
-			"url": "https://github.com/org/sample.git",
+			"provider": "github",
+			"owner":    "org",
+			"repo":     "sample",
 		},
 	})
 	if err == nil && (cloneRes == nil || !cloneRes.IsError) {

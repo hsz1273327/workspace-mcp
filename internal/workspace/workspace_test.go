@@ -19,6 +19,9 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(ghAlpha, ".devcontainer"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(ghAlpha, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(giteaAlpha, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -26,6 +29,9 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(ghAlpha, "main.go"), []byte("package main\n\nfunc Hello() string {\n\treturn \"workspace-mcp\"\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ghAlpha, "sub", "nested.txt"), []byte("nested\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -48,16 +54,61 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 	if list[1].Name != "github.com/org/alpha" || !list[1].HasDevContainer {
 		t.Errorf("expected github.com/org/alpha with devcontainer, got %+v", list[1])
 	}
+	if list[0].Alias == "" || list[1].Alias == "" || list[0].Alias == list[1].Alias {
+		t.Fatalf("expected distinct non-empty dot-free aliases, got %q and %q", list[0].Alias, list[1].Alias)
+	}
+	if strings.Contains(list[0].Alias, ".") || strings.Contains(list[1].Alias, ".") {
+		t.Fatalf("aliases must not contain dots: %q, %q", list[0].Alias, list[1].Alias)
+	}
 
-	readRes, err := svc.ReadFile("github.com/org/alpha/main.go", 3, 2)
+	alphaAlias := list[1].Alias
+
+	// ReadFile works with both canonical path and dot-free alias
+	readRes, err := svc.ReadFile(alphaAlias+"/main.go", 3, 2)
 	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
+		t.Fatalf("ReadFile via alias: %v", err)
 	}
 	if readRes.StartLine != 3 || readRes.EndLine != 4 || !readRes.Truncated {
 		t.Errorf("unexpected ReadFileResult: %+v", readRes)
 	}
 	if !strings.Contains(readRes.Content, "func Hello()") {
 		t.Errorf("unexpected ReadFile content: %q", readRes.Content)
+	}
+
+	// ListDir via alias: depth=1, hidden excluded
+	dirRes, err := svc.ListDir(alphaAlias, 1, false, 50)
+	if err != nil {
+		t.Fatalf("ListDir(depth=1): %v", err)
+	}
+	if dirRes.Project != "github.com/org/alpha" || dirRes.Alias != alphaAlias {
+		t.Fatalf("unexpected ListDir project/alias: %+v", dirRes)
+	}
+	for _, e := range dirRes.Entries {
+		if strings.HasPrefix(e.Name, ".") {
+			t.Fatalf("expected hidden entry %q to be excluded when includeHidden=false", e.Name)
+		}
+		if e.Path == "sub/nested.txt" {
+			t.Fatalf("expected depth=1 not to include nested entry %q", e.Path)
+		}
+	}
+
+	// ListDir with depth=2 and includeHidden=true
+	dirDeep, err := svc.ListDir(alphaAlias, 2, true, 50)
+	if err != nil {
+		t.Fatalf("ListDir(depth=2, hidden=true): %v", err)
+	}
+	foundNested := false
+	foundHidden := false
+	for _, e := range dirDeep.Entries {
+		if e.Path == "sub/nested.txt" {
+			foundNested = true
+		}
+		if e.Path == ".devcontainer" {
+			foundHidden = true
+		}
+	}
+	if !foundNested || !foundHidden {
+		t.Fatalf("expected nested and hidden entries in depth=2 listing, got: %+v", dirDeep.Entries)
 	}
 
 	hugePath := filepath.Join(ghAlpha, "huge.bin")
@@ -71,9 +122,9 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 		t.Fatal("expected oversized file to be rejected by ReadFile")
 	}
 
-	matches, err := svc.SearchCode("github.com/org/alpha", `workspace-mcp`, 10)
+	matches, err := svc.SearchCode(alphaAlias, `workspace-mcp`, 10)
 	if err != nil {
-		t.Fatalf("SearchCode: %v", err)
+		t.Fatalf("SearchCode via alias: %v", err)
 	}
 	if len(matches) != 1 || matches[0].Line != 4 {
 		t.Fatalf("unexpected SearchCode matches: %+v", matches)
@@ -84,9 +135,9 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 		if out, initErr := initCmd.CombinedOutput(); initErr != nil {
 			t.Fatalf("git init failed: %v (%s)", initErr, string(out))
 		}
-		st, err := svc.GitStatus(context.Background(), "github.com/org/alpha")
+		st, err := svc.GitStatus(context.Background(), alphaAlias)
 		if err != nil {
-			t.Fatalf("GitStatus: %v", err)
+			t.Fatalf("GitStatus via alias: %v", err)
 		}
 		if st.Clean || len(st.Entries) == 0 {
 			t.Errorf("expected untracked files in git status, got %+v", st)

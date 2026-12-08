@@ -97,10 +97,12 @@ type CloudflareAccessConfig struct {
 	JWKSRefreshInterval Duration `json:"jwks_refresh_interval"`
 }
 
-// WorkspaceConfig defines the allowed workspace root and optional project allowlist.
+// WorkspaceConfig defines the allowed workspace root, optional project allowlist,
+// and optional dot-free host aliases for URL-free clone_repo calls.
 type WorkspaceConfig struct {
-	Root            string   `json:"root"`
-	AllowedProjects []string `json:"allowed_projects"`
+	Root            string            `json:"root"`
+	AllowedProjects []string          `json:"allowed_projects"`
+	HostAliases     map[string]string `json:"host_aliases"`
 }
 
 // RuntimeConfig controls Direct vs DevContainer execution routing.
@@ -191,6 +193,9 @@ func Default() *Config {
 				JWKSRefreshInterval: Duration{Duration: time.Hour},
 			},
 		},
+		Workspace: WorkspaceConfig{
+			HostAliases: map[string]string{},
+		},
 		Runtime: RuntimeConfig{
 			DefaultMode:         "auto",
 			DevContainerCLI:     "devcontainer",
@@ -199,7 +204,7 @@ func Default() *Config {
 		},
 		Execution: ExecutionConfig{
 			DefaultSyncTimeout:   Duration{Duration: 30 * time.Second},
-			MaxSyncTimeout:       Duration{Duration: 5 * time.Minute},
+			MaxSyncTimeout:       Duration{Duration: 45 * time.Second},
 			MaxBGTasks:           8,
 			MaxRetainedBGTasks:   32,
 			DefaultBGTimeout:     Duration{Duration: 30 * time.Minute},
@@ -279,6 +284,21 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WORKSPACE_ROOT")); v != "" {
 		cfg.Workspace.Root = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_HOST_ALIASES")); v != "" {
+		if cfg.Workspace.HostAliases == nil {
+			cfg.Workspace.HostAliases = map[string]string{}
+		}
+		for _, pair := range splitCSV(v) {
+			k, hostVal, ok := strings.Cut(pair, "=")
+			if ok {
+				k = strings.TrimSpace(k)
+				hostVal = strings.TrimSpace(hostVal)
+				if k != "" && hostVal != "" {
+					cfg.Workspace.HostAliases[k] = hostVal
+				}
+			}
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
@@ -455,6 +475,15 @@ func (c *Config) Validate() error {
 
 	if strings.TrimSpace(c.Workspace.Root) == "" {
 		return errors.New("workspace.root is required")
+	}
+	for alias, targetHost := range c.Workspace.HostAliases {
+		trimmedAlias := strings.TrimSpace(alias)
+		if trimmedAlias == "" || strings.ContainsAny(trimmedAlias, "./\\ \t\r\n:") {
+			return fmt.Errorf("invalid workspace.host_aliases key %q (must be a non-empty dot-free identifier)", alias)
+		}
+		if err := validateAllowedHost(targetHost); err != nil {
+			return fmt.Errorf("invalid workspace.host_aliases[%q] host %q: %w", alias, targetHost, err)
+		}
 	}
 
 	if !isValidRuntimeMode(c.Runtime.DefaultMode) {

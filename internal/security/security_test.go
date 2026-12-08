@@ -460,3 +460,70 @@ func TestValidateDiscoveredJWKSURL(t *testing.T) {
 		t.Fatal("expected non-loopback http jwks_uri to be rejected")
 	}
 }
+
+func TestPathGuardWorkspaceAliasResolution(t *testing.T) {
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "github.com", "hsz1273327", "openkatsura")
+	otherDir := filepath.Join(root, "github.com", "other", "blocked")
+	for _, d := range []string{filepath.Join(repoDir, "src"), otherDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alias := WorkspaceAlias("github.com/hsz1273327/openkatsura")
+	if !strings.HasPrefix(alias, "ws_") || strings.Contains(alias, ".") || strings.Contains(alias, "/") {
+		t.Fatalf("expected dot-free ws_ alias, got %q", alias)
+	}
+	if alias != WorkspaceAlias("github.com/hsz1273327/openkatsura") {
+		t.Fatal("expected deterministic alias")
+	}
+
+	guard, err := NewPathGuard(root, []string{"github.com/hsz1273327"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := guard.Resolve(alias + "/src/app.go")
+	if err != nil {
+		t.Fatalf("Resolve via alias failed: %v", err)
+	}
+	if got := guard.ProjectID(resolved); got != "github.com/hsz1273327/openkatsura" {
+		t.Fatalf("unexpected ProjectID via alias: %q", got)
+	}
+
+	proj, err := guard.ResolveProject(alias)
+	if err != nil || proj != "github.com/hsz1273327/openkatsura" {
+		t.Fatalf("ResolveProject(%q) = (%q, %v)", alias, proj, err)
+	}
+
+	// Traversal out of alias must still be rejected
+	if _, err := guard.Resolve(alias + "/../../../../etc/passwd"); err == nil {
+		t.Fatal("expected traversal via alias to be rejected")
+	}
+
+	// Disallowed repo alias must be rejected by allowed_projects
+	blockedAlias := WorkspaceAlias("github.com/other/blocked")
+	if _, err := guard.Resolve(blockedAlias); err == nil {
+		t.Fatal("expected disallowed alias to be rejected")
+	}
+	if _, err := guard.ResolveProject(blockedAlias); err == nil {
+		t.Fatal("expected ResolveProject to reject disallowed alias")
+	}
+
+	// Unknown alias must fail clearly
+	if _, err := guard.Resolve("ws_nonexistent_000000"); err == nil {
+		t.Fatal("expected unknown alias to be rejected")
+	}
+}
+
+func TestCleanTerminalOutput(t *testing.T) {
+	raw := "\x1b[32mCloning into 'repo'...\x1b[0m\r\n" +
+		"Receiving objects:   1% (1/100)\rReceiving objects:  50% (50/100)\rReceiving objects: 100% (100/100), done.\n" +
+		"\x1b]0;window title\x07Resolving deltas: 10%\rResolving deltas: 100%, done.\n"
+	got := CleanTerminalOutput(raw)
+	want := "Cloning into 'repo'...\nReceiving objects: 100% (100/100), done.\nResolving deltas: 100%, done.\n"
+	if got != want {
+		t.Fatalf("CleanTerminalOutput mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}

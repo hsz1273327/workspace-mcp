@@ -33,51 +33,65 @@ type ListWorkspacesInput struct{}
 
 // CloneRepoInput is the input schema for clone_repo.
 type CloneRepoInput struct {
-	URL        string `json:"url" jsonschema:"Remote Git repository URL (https://, http://, ssh://, or user@host:owner/repo.git)"`
+	Provider   string `json:"provider,omitempty" jsonschema:"Recommended URL-free provider or workspace.host_aliases key (e.g. github, gitlab, bitbucket, codeberg, or custom alias) used with owner and repo"`
+	Host       string `json:"host,omitempty" jsonschema:"Optional explicit Git host when provider is not used"`
+	Owner      string `json:"owner,omitempty" jsonschema:"Repository owner or organization name (used with provider or host)"`
+	Repo       string `json:"repo,omitempty" jsonschema:"Repository name (used with provider or host)"`
+	Protocol   string `json:"protocol,omitempty" jsonschema:"Clone protocol when using provider/host: https (default) or ssh"`
+	URL        string `json:"url,omitempty" jsonschema:"Legacy full Git repository URL (prefer provider+owner+repo to avoid MCP host URL filtering)"`
 	Branch     string `json:"branch,omitempty" jsonschema:"Optional branch or tag to check out"`
 	Depth      int    `json:"depth,omitempty" jsonschema:"Optional shallow clone depth (positive integer)"`
+	Background bool   `json:"background,omitempty" jsonschema:"Run git clone as a background task returning task_id for poll_bg/wait_bg (recommended for large repos)"`
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
 }
 
 // DevContainerControlInput is the input schema for devcontainer_control.
 type DevContainerControlInput struct {
-	Project    string `json:"project,omitempty" jsonschema:"Optional canonical project ID (<host>/<owner>/<repo>); auto-derived from work_dir if omitted"`
-	WorkDir    string `json:"work_dir" jsonschema:"Repository directory relative to workspace root (<host>/<owner>/<repo>/...)"`
+	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
+	WorkDir    string `json:"work_dir" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>/..."`
 	Action     string `json:"action" jsonschema:"Lifecycle action to perform: status, rebuild, or stop"`
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional timeout in seconds for rebuild or stop"`
 }
 
+// ListDirInput is the input schema for list_dir.
+type ListDirInput struct {
+	Dir           string `json:"dir" jsonschema:"Directory path using dot-free workspace alias from list_workspaces (e.g. ws_repo_a1b2c3 or ws_repo_a1b2c3/internal) or canonical <host>/<owner>/<repo>/..."`
+	MaxDepth      int    `json:"max_depth,omitempty" jsonschema:"Maximum recursion depth (default 1, max 5)"`
+	IncludeHidden bool   `json:"include_hidden,omitempty" jsonschema:"Include dotfiles and hidden directories (default false)"`
+	MaxEntries    int    `json:"max_entries,omitempty" jsonschema:"Maximum entries to return (default 200, max 1000)"`
+}
+
 // ReadFileInput is the input schema for read_file.
 type ReadFileInput struct {
-	Path      string `json:"path" jsonschema:"Path relative to workspace root under <host>/<owner>/<repo>/... (e.g. github.com/org/repo/README.md)"`
+	Path      string `json:"path" jsonschema:"File path using dot-free workspace alias (e.g. ws_repo_a1b2c3/README.md) or canonical <host>/<owner>/<repo>/..."`
 	StartLine int    `json:"start_line,omitempty" jsonschema:"1-based starting line number (default 1)"`
 	MaxLines  int    `json:"max_lines,omitempty" jsonschema:"Maximum number of lines to read (default 200, max 1000)"`
 }
 
 // SearchCodeInput is the input schema for search_code.
 type SearchCodeInput struct {
-	Dir        string `json:"dir" jsonschema:"Directory path relative to workspace root under <host>/<owner>/<repo> (e.g. github.com/org/repo)"`
+	Dir        string `json:"dir" jsonschema:"Directory path using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>"`
 	Pattern    string `json:"pattern" jsonschema:"Regular expression pattern to match"`
 	MaxResults int    `json:"max_results,omitempty" jsonschema:"Maximum matches to return (default 50, max 200)"`
 }
 
 // GitStatusInput is the input schema for git_status.
 type GitStatusInput struct {
-	Dir string `json:"dir" jsonschema:"Git repository directory relative to workspace root (<host>/<owner>/<repo>)"`
+	Dir string `json:"dir" jsonschema:"Git repository directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>"`
 }
 
 // RunCommandInput is the input schema for run_bash and run_python.
 type RunCommandInput struct {
-	Project    string `json:"project,omitempty" jsonschema:"Optional canonical project ID (<host>/<owner>/<repo>); auto-derived from work_dir if omitted"`
-	WorkDir    string `json:"work_dir" jsonschema:"Working directory relative to workspace root (<host>/<owner>/<repo>/...)"`
+	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
+	WorkDir    string `json:"work_dir" jsonschema:"Working directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>/..."`
 	Script     string `json:"script" jsonschema:"Script or command body to execute"`
-	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
+	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional sync timeout in seconds (default 30s, capped at server max_sync_timeout default 45s; use start_bg for >15-20s operations)"`
 }
 
 // RunControlCLIInput is the input schema for run_control_cli.
 type RunControlCLIInput struct {
-	Project    string   `json:"project,omitempty" jsonschema:"Optional canonical project ID (<host>/<owner>/<repo>); auto-derived from work_dir if omitted"`
-	WorkDir    string   `json:"work_dir" jsonschema:"Working directory relative to workspace root (<host>/<owner>/<repo>/...)"`
+	Project    string   `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
+	WorkDir    string   `json:"work_dir" jsonschema:"Working directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>/..."`
 	CLI        string   `json:"cli" jsonschema:"Control-plane CLI binary to run outside DevContainer (must be one of: gh, tea, git)"`
 	Args       []string `json:"args" jsonschema:"Argument array passed directly to the CLI without shell interpretation"`
 	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
@@ -85,25 +99,27 @@ type RunControlCLIInput struct {
 
 // StartBGInput is the input schema for start_bg.
 type StartBGInput struct {
-	Project    string `json:"project,omitempty" jsonschema:"Optional canonical project ID (<host>/<owner>/<repo>); auto-derived from work_dir if omitted"`
-	WorkDir    string `json:"work_dir" jsonschema:"Working directory relative to workspace root (<host>/<owner>/<repo>/...)"`
+	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
+	WorkDir    string `json:"work_dir" jsonschema:"Working directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>/..."`
 	Command    string `json:"command" jsonschema:"Shell command to run in the background"`
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds"`
 }
 
 // PollBGInput is the input schema for poll_bg.
 type PollBGInput struct {
-	ID       string `json:"id" jsonschema:"Background task ID returned by start_bg"`
-	Offset   int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from"`
-	MaxBytes int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768)"`
+	ID        string `json:"id" jsonschema:"Background task ID returned by start_bg or clone_repo(background=true)"`
+	Offset    int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from"`
+	MaxBytes  int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768)"`
+	RawOutput bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false)"`
 }
 
 // WaitBGInput is the input schema for wait_bg.
 type WaitBGInput struct {
-	ID             string `json:"id" jsonschema:"Background task ID returned by start_bg"`
+	ID             string `json:"id" jsonschema:"Background task ID returned by start_bg or clone_repo(background=true)"`
 	Offset         int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from"`
 	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768)"`
 	WaitTimeoutSec int    `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion before returning current output (default 25, max 60)"`
+	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false)"`
 }
 
 // KillBGInput is the input schema for kill_bg.
@@ -129,9 +145,16 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Version: ver,
 	}, nil)
 
+	readOnlyAnn := &sdkmcp.ToolAnnotations{ReadOnlyHint: true}
+	var hostAliases map[string]string
+	if deps.Config != nil {
+		hostAliases = deps.Config.Workspace.HostAliases
+	}
+
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "list_workspaces",
-		Description: "List allowed repositories under the canonical <host>/<owner>/<repo> workspace layout along with Git and Dev Container indicators.",
+		Description: "List allowed repositories along with their dot-free workspace alias (ws_...), canonical <host>/<owner>/<repo> name, and Git/DevContainer indicators. Prefer passing the dot-free alias to other tools to avoid MCP host URL filtering.",
+		Annotations: readOnlyAnn,
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, _ ListWorkspacesInput) (*sdkmcp.CallToolResult, any, error) {
 		list, err := deps.Workspace.ListWorkspaces()
 		if err != nil {
@@ -142,9 +165,21 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "clone_repo",
-		Description: "Clone a remote Git repository URL into the canonical <host>/<owner>/<repo> workspace directory on the control plane (enforcing allowed_projects).",
+		Description: "Clone a remote Git repository into the canonical <host>/<owner>/<repo> workspace directory on the control plane (enforcing allowed_projects) and return its dot-free alias. Prefer passing URL-free provider+owner+repo (e.g. provider=github) to avoid host URL interception, and set background=true for large repos.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CloneRepoInput) (*sdkmcp.CallToolResult, any, error) {
-		res, err := deps.Tasks.CloneRepo(ctx, in.URL, in.Branch, in.Depth, time.Duration(in.TimeoutSec)*time.Second)
+		res, err := deps.Tasks.CloneRepoWithOptions(ctx, task.CloneRepoOptions{
+			URL:         in.URL,
+			Provider:    in.Provider,
+			Host:        in.Host,
+			Owner:       in.Owner,
+			Repo:        in.Repo,
+			Protocol:    in.Protocol,
+			Branch:      in.Branch,
+			Depth:       in.Depth,
+			Timeout:     time.Duration(in.TimeoutSec) * time.Second,
+			Background:  in.Background,
+			HostAliases: hostAliases,
+		})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -153,9 +188,13 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "devcontainer_control",
-		Description: "Inspect status, rebuild (--remove-existing-container), or stop the Dev Container for a <host>/<owner>/<repo> repository.",
+		Description: "Inspect status, rebuild (--remove-existing-container), or stop the Dev Container for a repository (accepts dot-free workspace alias ws_... or canonical path).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DevContainerControlInput) (*sdkmcp.CallToolResult, any, error) {
-		res, err := deps.Tasks.ControlDevContainer(ctx, in.Project, in.WorkDir, in.Action, time.Duration(in.TimeoutSec)*time.Second)
+		proj, err := deps.Workspace.ResolveProject(in.Project)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := deps.Tasks.ControlDevContainer(ctx, proj, in.WorkDir, in.Action, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -163,8 +202,22 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "list_dir",
+		Description: "Read-only directory listing for a repository or subdirectory (accepts dot-free workspace alias ws_... or canonical path). Use this instead of run_bash(ls) to inspect directory structure.",
+		Annotations: readOnlyAnn,
+	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ListDirInput) (*sdkmcp.CallToolResult, any, error) {
+		res, err := deps.Workspace.ListDir(in.Dir, in.MaxDepth, in.IncludeHidden, in.MaxEntries)
+		if err != nil {
+			return nil, nil, err
+		}
+		deps.Tasks.TouchActivity(in.Dir)
+		return jsonToolResult(res)
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "read_file",
-		Description: "Read a bounded range of lines from a file inside a <host>/<owner>/<repo> repository.",
+		Description: "Read a bounded range of lines from a file inside a repository (accepts dot-free workspace alias ws_.../file or canonical path).",
+		Annotations: readOnlyAnn,
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ReadFileInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Workspace.ReadFile(in.Path, in.StartLine, in.MaxLines)
 		if err != nil {
@@ -176,7 +229,8 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "search_code",
-		Description: "Search text files in a <host>/<owner>/<repo> directory using a regular expression pattern.",
+		Description: "Search text files in a repository directory using a regular expression pattern (accepts dot-free workspace alias ws_... or canonical path).",
+		Annotations: readOnlyAnn,
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in SearchCodeInput) (*sdkmcp.CallToolResult, any, error) {
 		matches, err := deps.Workspace.SearchCode(in.Dir, in.Pattern, in.MaxResults)
 		if err != nil {
@@ -188,7 +242,8 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "git_status",
-		Description: "Inspect read-only Git branch and working-tree status for a <host>/<owner>/<repo> repository.",
+		Description: "Inspect read-only Git branch and working-tree status for a repository (accepts dot-free workspace alias ws_... or canonical path).",
+		Annotations: readOnlyAnn,
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in GitStatusInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Workspace.GitStatus(ctx, in.Dir)
 		if err != nil {
@@ -203,9 +258,13 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_bash",
-		Description: "Run a bash script synchronously inside a <host>/<owner>/<repo> directory (routed into DevContainer when configured) with timeout, process-group cleanup, and output truncation. Direct invocation of gh or tea is forbidden here; use run_control_cli instead.",
+		Description: "Run a short bash script synchronously inside a repository (accepts dot-free workspace alias ws_...; routed into DevContainer when configured). Default timeout is 30s (hard cap default 45s to stay within MCP host RPC limits); for commands expected to take >15-20s (clones, installs, builds, long tests), use start_bg instead. Direct invocation of gh or tea is forbidden here; use run_control_cli.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
-		res, err := deps.Tasks.RunBash(ctx, in.Project, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
+		proj, err := deps.Workspace.ResolveProject(in.Project)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := deps.Tasks.RunBash(ctx, proj, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -214,9 +273,13 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_python",
-		Description: "Run a Python 3 script synchronously inside a <host>/<owner>/<repo> directory on the control plane (always outside DevContainer) with timeout, process-group cleanup, and output truncation.",
+		Description: "Run a short Python 3 script synchronously on the control plane (always outside DevContainer; accepts dot-free workspace alias ws_...). Default timeout is 30s (hard cap default 45s); use start_bg for operations expected to take >15-20s.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
-		res, err := deps.Tasks.RunPython(ctx, in.Project, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
+		proj, err := deps.Workspace.ResolveProject(in.Project)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := deps.Tasks.RunPython(ctx, proj, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -225,9 +288,13 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_control_cli",
-		Description: "Run a whitelisted control-plane CLI (gh, tea, or git) directly outside DevContainer using an argument array (no shell), reusing control-plane credentials and safe.directory.",
+		Description: "Run a whitelisted control-plane CLI (gh, tea, or git) directly outside DevContainer using an argument array (no shell; accepts dot-free workspace alias ws_...), reusing control-plane credentials and safe.directory.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunControlCLIInput) (*sdkmcp.CallToolResult, any, error) {
-		res, err := deps.Tasks.RunControlCLI(ctx, in.Project, in.WorkDir, in.CLI, in.Args, time.Duration(in.TimeoutSec)*time.Second)
+		proj, err := deps.Workspace.ResolveProject(in.Project)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := deps.Tasks.RunControlCLI(ctx, proj, in.WorkDir, in.CLI, in.Args, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -236,9 +303,13 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "start_bg",
-		Description: "Start a long-running shell command in the background inside a <host>/<owner>/<repo> directory with its own process group and persistent log file. Direct invocation of gh or tea is forbidden here; use run_control_cli instead.",
+		Description: "Start a long-running shell command in the background inside a repository (accepts dot-free workspace alias ws_...) with its own process group and persistent log file. Use for operations expected to take >15-20s. Direct invocation of gh or tea is forbidden here; use run_control_cli.",
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in StartBGInput) (*sdkmcp.CallToolResult, any, error) {
-		res, err := deps.Tasks.StartBG(in.Project, in.WorkDir, in.Command, time.Duration(in.TimeoutSec)*time.Second)
+		proj, err := deps.Workspace.ResolveProject(in.Project)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := deps.Tasks.StartBG(proj, in.WorkDir, in.Command, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -247,22 +318,30 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "poll_bg",
-		Description: "Poll status and incremental output from a background task by task ID and byte offset.",
+		Description: "Poll status and incremental output from a background task by task ID and byte offset. By default strips ANSI codes and collapses carriage-return progress frames (set raw_output=true for raw bytes).",
+		Annotations: readOnlyAnn,
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in PollBGInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.PollBG(in.ID, in.Offset, in.MaxBytes)
 		if err != nil {
 			return nil, nil, err
+		}
+		if !in.RawOutput {
+			res.Output = security.CleanTerminalOutput(res.Output)
 		}
 		return jsonToolResult(res)
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "wait_bg",
-		Description: "Wait up to wait_timeout_sec (max 60s) for a background task to finish and return its status and incremental output.",
+		Description: "Wait up to wait_timeout_sec (max 60s) for a background task to finish and return its status and incremental output. By default strips ANSI codes and collapses carriage-return progress frames (set raw_output=true for raw bytes).",
+		Annotations: readOnlyAnn,
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in WaitBGInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.WaitBG(ctx, in.ID, in.Offset, in.MaxBytes, time.Duration(in.WaitTimeoutSec)*time.Second)
 		if err != nil {
 			return nil, nil, err
+		}
+		if !in.RawOutput {
+			res.Output = security.CleanTerminalOutput(res.Output)
 		}
 		return jsonToolResult(res)
 	})
@@ -281,6 +360,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "list_bg",
 		Description: "List all tracked background tasks and their current lifecycle states.",
+		Annotations: readOnlyAnn,
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, _ ListBGInput) (*sdkmcp.CallToolResult, any, error) {
 		return jsonToolResult(map[string]any{"tasks": deps.Tasks.ListBG()})
 	})
