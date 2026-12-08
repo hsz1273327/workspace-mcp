@@ -271,7 +271,7 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 
 // ImportAsset copies a single regular file from inboxDir/<source> into a validated repository
 // destination path (accepting dot-free ws_... aliases or canonical <host>/<owner>/<repo>/... paths)
-// using an atomic temp-file + rename write.
+// using an atomic temp-file write (os.Link when overwrite=false; os.Rename when overwrite=true).
 func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, overwrite bool) (*ImportAssetResult, error) {
 	if strings.TrimSpace(inboxDir) == "" {
 		return nil, errors.New("assets inbox is not configured")
@@ -395,14 +395,14 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("chmod imported asset: %w", chmodErr)
 	}
 
-	// Re-verify destination parent directory and leaf immediately before rename
+	// Re-verify destination parent directory and leaf immediately before finalizing
 	// to mitigate TOCTOU symlink-swap escapes outside the workspace boundary.
 	finalDir, err := s.guard.ResolveDir(parentRel)
 	if err != nil {
-		return nil, fmt.Errorf("re-verify destination directory for %q before rename: %w", dest, err)
+		return nil, fmt.Errorf("re-verify destination directory for %q before finalize: %w", dest, err)
 	}
 	if finalDir != destDir || s.guard.ProjectID(finalDir) != project {
-		return nil, fmt.Errorf("destination %q changed during import; aborting rename", dest)
+		return nil, fmt.Errorf("destination %q changed during import; aborting finalize", dest)
 	}
 	finalDest := filepath.Join(finalDir, baseName)
 	if existing, statErr := os.Lstat(finalDest); statErr == nil {
@@ -420,10 +420,22 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("re-check destination %q: %w", dest, statErr)
 	}
 
-	if renameErr := os.Rename(tmpPath, finalDest); renameErr != nil {
-		return nil, fmt.Errorf("finalize imported asset %q: %w", dest, renameErr)
+	if !overwrite {
+		// Use os.Link for kernel-atomic creation without clobbering an existing file
+		// (tmpPath is in the same directory/filesystem as finalDest).
+		if linkErr := os.Link(tmpPath, finalDest); linkErr != nil {
+			if errors.Is(linkErr, os.ErrExist) {
+				return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
+			}
+			return nil, fmt.Errorf("finalize imported asset %q: %w", dest, linkErr)
+		}
+		// Keep renamed=false so the deferred os.Remove(tmpPath) removes the temporary hardlink.
+	} else {
+		if renameErr := os.Rename(tmpPath, finalDest); renameErr != nil {
+			return nil, fmt.Errorf("finalize imported asset %q: %w", dest, renameErr)
+		}
+		renamed = true
 	}
-	renamed = true
 
 	relSrc, srcRelErr := filepath.Rel(inboxGuard.Root(), srcResolved)
 	if srcRelErr != nil {
