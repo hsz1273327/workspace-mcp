@@ -51,10 +51,25 @@ type Config struct {
 	Server        ServerConfig        `json:"server"`
 	Auth          AuthConfig          `json:"auth"`
 	Workspace     WorkspaceConfig     `json:"workspace"`
+	Assets        AssetsConfig        `json:"assets"`
 	Runtime       RuntimeConfig       `json:"runtime"`
 	Execution     ExecutionConfig     `json:"execution"`
 	Logging       LoggingConfig       `json:"logging"`
 	Notifications NotificationsConfig `json:"notifications"`
+}
+
+// AssetsConfig configures an optional shared read-only asset inbox directory
+// and an optional internal HTTP trigger for on-demand sidecar synchronization (e.g. rclone rcd).
+// When InboxDir is empty, inbox tools are not registered on the MCP server.
+type AssetsConfig struct {
+	InboxDir             string   `json:"inbox_dir"`
+	MaxImportBytes       int64    `json:"max_import_bytes"`
+	SyncURL              string   `json:"sync_url"`
+	SyncPayload          string   `json:"sync_payload"`
+	SyncBasicAuthUser    string   `json:"sync_basic_auth_user"`
+	SyncBasicAuthPassEnv string   `json:"sync_basic_auth_password_env"`
+	SyncBearerTokenEnv   string   `json:"sync_bearer_token_env"`
+	SyncTimeout          Duration `json:"sync_timeout"`
 }
 
 // ServerConfig controls HTTP listener and endpoint settings.
@@ -196,6 +211,10 @@ func Default() *Config {
 		Workspace: WorkspaceConfig{
 			HostAliases: map[string]string{},
 		},
+		Assets: AssetsConfig{
+			MaxImportBytes: 50 * 1024 * 1024,
+			SyncTimeout:    Duration{Duration: 30 * time.Second},
+		},
 		Runtime: RuntimeConfig{
 			DefaultMode:         "auto",
 			DevContainerCLI:     "devcontainer",
@@ -298,6 +317,34 @@ func applyEnvOverrides(cfg *Config) {
 					cfg.Workspace.HostAliases[k] = hostVal
 				}
 			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_INBOX_DIR")); v != "" {
+		cfg.Assets.InboxDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			cfg.Assets.MaxImportBytes = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_URL")); v != "" {
+		cfg.Assets.SyncURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD")); v != "" {
+		cfg.Assets.SyncPayload = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_USER")); v != "" {
+		cfg.Assets.SyncBasicAuthUser = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_PASSWORD_ENV")); v != "" {
+		cfg.Assets.SyncBasicAuthPassEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_BEARER_TOKEN_ENV")); v != "" {
+		cfg.Assets.SyncBearerTokenEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Assets.SyncTimeout = Duration{Duration: d}
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS")); v != "" {
@@ -485,6 +532,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("invalid workspace.host_aliases[%q] host %q: %w", alias, targetHost, err)
 		}
 	}
+	if err := validateAssetsConfig(c.Assets); err != nil {
+		return err
+	}
 
 	if !isValidRuntimeMode(c.Runtime.DefaultMode) {
 		return fmt.Errorf("invalid runtime.default_mode %q (must be auto, direct, or devcontainer)", c.Runtime.DefaultMode)
@@ -533,6 +583,45 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	return nil
+}
+
+func validateAssetsConfig(a AssetsConfig) error {
+	if a.MaxImportBytes <= 0 {
+		return errors.New("assets.max_import_bytes must be positive")
+	}
+	inbox := strings.TrimSpace(a.InboxDir)
+	syncURL := strings.TrimSpace(a.SyncURL)
+	if syncURL == "" {
+		return nil
+	}
+	if inbox == "" {
+		return errors.New("assets.inbox_dir is required when assets.sync_url is configured")
+	}
+	for i := 0; i < len(syncURL); i++ {
+		c := syncURL[i]
+		if c <= 0x20 || c == 0x7f {
+			return errors.New("assets.sync_url contains invalid control or whitespace characters")
+		}
+	}
+	u, err := url.Parse(syncURL)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
+		return errors.New("assets.sync_url must be a valid http:// or https:// URL")
+	}
+	if a.SyncTimeout.Duration <= 0 || a.SyncTimeout.Duration > 2*time.Minute {
+		return errors.New("assets.sync_timeout must be between 1ns and 2m")
+	}
+	if payload := strings.TrimSpace(a.SyncPayload); payload != "" && !json.Valid([]byte(payload)) {
+		return errors.New("assets.sync_payload must be valid JSON")
+	}
+	hasBasic := strings.TrimSpace(a.SyncBasicAuthUser) != ""
+	hasBearer := strings.TrimSpace(a.SyncBearerTokenEnv) != ""
+	if hasBasic && hasBearer {
+		return errors.New("assets.sync_basic_auth_user and assets.sync_bearer_token_env cannot both be set")
+	}
+	if hasBasic && strings.TrimSpace(a.SyncBasicAuthPassEnv) == "" {
+		return errors.New("assets.sync_basic_auth_password_env is required when assets.sync_basic_auth_user is set")
+	}
 	return nil
 }
 
