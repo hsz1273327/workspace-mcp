@@ -25,7 +25,7 @@
 ```
 
 - **默认配置（`max_bg_tasks: 8`、`max_retained_bg_tasks: 32`）**：日常控制面常驻内存约 **20 – 35 MiB**，建议 Compose 容器限制 `mem_limit: 512m` 为 Node.js `devcontainer` CLI 留足冷启动余量。
-- **紧凑配置（适合 8 GB RAM NUC8 / NAS）**：设为 `max_bg_tasks: 4`、`max_retained_bg_tasks: 16`、`devcontainer_idle_ttl: "2h"`、`task_log_retention: "72h"`，既控制日志内存，也防止闲置 Dev Container 长期占内存。
+- **紧凑配置（适合 8 GB RAM NUC8 / NAS）**：设为 `max_bg_tasks: 4`、`max_retained_bg_tasks: 16`、`devcontainer_idle_ttl: "1h"`、`task_log_retention: "72h"`，既控制日志内存，也防止闲置 Dev Container 长期占内存。
 
 ## 2. 内置效率与资源优化机制
 
@@ -210,6 +210,8 @@ Type=simple
 User=your-dev-user
 Group=your-dev-user
 ExecStart=/usr/local/bin/workspace-mcp -config /etc/workspace-mcp/config.yaml
+# 仅存放敏感环境变量（如 WORKSPACE_MCP_SMTP_PASSWORD、WORKSPACE_MCP_ASSETS_SYNC_PASSWORD）；
+# 务必限制权限为 0600（chmod 600 /etc/workspace-mcp/env），切勿提交到任何 Git 仓库。
 EnvironmentFile=-/etc/workspace-mcp/env
 Restart=on-failure
 RestartSec=5s
