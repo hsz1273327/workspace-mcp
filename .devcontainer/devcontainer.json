@@ -7,13 +7,17 @@
     "source=devcontainer-go-buildcache,target=/cache/go-build,type=volume",
     "source=devcontainer-go-lintcache,target=/cache/golangci-lint,type=volume"
   ],
-  "postCreateCommand": "sudo chown -R \"$(id -u):$(id -g)\" /go/pkg/mod /cache/go-build /cache/golangci-lint",
+  "postCreateCommand": "for d in /go/pkg/mod /cache/go-build /cache/golangci-lint; do [ -w \"$d\" ] || sudo chown -R \"$(id -u):$(id -g)\" \"$d\"; done",
   "remoteEnv": {
     "GOPROXY": "${localEnv:GOPROXY}",
     "HTTP_PROXY": "${localEnv:HTTP_PROXY}",
     "HTTPS_PROXY": "${localEnv:HTTPS_PROXY}",
     "NO_PROXY": "${localEnv:NO_PROXY}",
-    "ALL_PROXY": "${localEnv:ALL_PROXY}"
+    "ALL_PROXY": "${localEnv:ALL_PROXY}",
+    "http_proxy": "${localEnv:http_proxy}",
+    "https_proxy": "${localEnv:https_proxy}",
+    "no_proxy": "${localEnv:no_proxy}",
+    "all_proxy": "${localEnv:all_proxy}"
   },
   "customizations": {
     "vscode": {
