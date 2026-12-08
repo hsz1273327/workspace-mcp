@@ -913,7 +913,7 @@ func parseRedirectPrefixRule(raw string) (redirectPrefixRule, error) {
 		return redirectPrefixRule{}, errors.New("must be a clean absolute URI prefix without query, fragment, or userinfo")
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && !(scheme == "http" && isLoopbackHost(u.Hostname())) {
+	if scheme != "https" && (scheme != "http" || !isLoopbackHost(u.Hostname())) {
 		return redirectPrefixRule{}, errors.New("must use https:// (or http:// on loopback only)")
 	}
 	if !strings.HasPrefix(u.Path, "/") || !strings.HasSuffix(u.Path, "/") || u.Path == "/" {
