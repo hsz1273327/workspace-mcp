@@ -189,14 +189,14 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 	truncated := false
 	stopErr := errors.New("list_inbox entry limit reached")
 
-	walkErr := filepath.WalkDir(resolved, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(resolved, func(entryPath string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if path == resolved {
+			if entryPath == resolved {
 				return err
 			}
 			return nil
 		}
-		if path == resolved {
+		if entryPath == resolved {
 			return nil
 		}
 		name := d.Name()
@@ -210,11 +210,11 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 			return nil
 		}
 
-		rel, relErr := filepath.Rel(inboxGuard.Root(), path)
+		rel, relErr := filepath.Rel(inboxGuard.Root(), entryPath)
 		if relErr != nil {
 			return nil
 		}
-		relToStart, startRelErr := filepath.Rel(resolved, path)
+		relToStart, startRelErr := filepath.Rel(resolved, entryPath)
 		if startRelErr != nil {
 			return nil
 		}
@@ -361,7 +361,6 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("destination %q changed repository boundary", dest)
 	}
 	destDir = verifiedDir
-	destResolved = filepath.Join(destDir, baseName)
 
 	srcFile, err := os.Open(srcResolved)
 	if err != nil {
