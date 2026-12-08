@@ -405,12 +405,13 @@ func TestOAuthVerifierOpaqueTokenSupportAndCaching(t *testing.T) {
 	}
 
 	// 4. Advance clock past opaque cache TTL -> re-fetches userinfo
+	beforeTTL := userInfoCalls.Load()
 	currentNow = currentNow.Add(2 * time.Minute)
 	reqAfterTTL := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	reqAfterTTL.Header.Set("Authorization", "Bearer ya29.valid-owner")
 	recAfterTTL := httptest.NewRecorder()
 	protected.ServeHTTP(recAfterTTL, reqAfterTTL)
-	if recAfterTTL.Code != http.StatusOK || userInfoCalls.Load() != 2 {
-		t.Fatalf("expected cache miss after TTL (status=%d, userinfo=%d)", recAfterTTL.Code, userInfoCalls.Load())
+	if recAfterTTL.Code != http.StatusOK || userInfoCalls.Load() != beforeTTL+1 {
+		t.Fatalf("expected cache miss after TTL (status=%d, userinfo=%d, want=%d)", recAfterTTL.Code, userInfoCalls.Load(), beforeTTL+1)
 	}
 }
