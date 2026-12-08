@@ -608,3 +608,69 @@ func TestOAuthVerifierOpaqueTokenSupportAndCaching(t *testing.T) {
 		t.Fatalf("expected cache miss after TTL (status=%d, userinfo=%d, want=%d)", recAfterTTL.Code, userInfoCalls.Load(), beforeTTL+1)
 	}
 }
+
+func TestBuiltinOAuthRedirectURIPrefixAllowlistAndCSP(t *testing.T) {
+	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
+		PublicURL:     "https://mcp.example.com",
+		MCPPath:       "/mcp",
+		ClientID:      "multi-client",
+		AdminPassword: "owner-pass",
+		AllowedRedirectURIPrefixes: []string{
+			"https://oauth-redirect.googleusercontent.com/r/",
+			"https://chatgpt.com/connector_platform_oauth_redirect/",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer with prefixes: %v", err)
+	}
+
+	_, challenge := makePKCEPair("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-pref1")
+	const wantCSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com https://oauth-redirect.googleusercontent.com; frame-ancestors 'none'"
+
+	// Matching Gemini & ChatGPT callback URIs succeed without restarting
+	for _, okURI := range []string{
+		"https://oauth-redirect.googleusercontent.com/r/random-connector-id-123",
+		"https://chatgpt.com/connector_platform_oauth_redirect/session-456",
+	} {
+		q := url.Values{
+			"client_id":             {"multi-client"},
+			"redirect_uri":          {okURI},
+			"response_type":         {"code"},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+		}
+		req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
+		rec := httptest.NewRecorder()
+		srv.AuthorizeHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for allowed prefix URI %q, got %d", okURI, rec.Code)
+		}
+		if gotCSP := rec.Header().Get("Content-Security-Policy"); gotCSP != wantCSP {
+			t.Fatalf("unexpected CSP for prefix URI %q:\ngot:  %q\nwant: %q", okURI, gotCSP, wantCSP)
+		}
+	}
+
+	// Traversal, sibling path, spoofed host, scheme downgrade, and fragment must all be rejected
+	for _, badURI := range []string{
+		"https://oauth-redirect.googleusercontent.com/r/../other",
+		"https://oauth-redirect.googleusercontent.com/r/%2e%2e/other",
+		"https://oauth-redirect.googleusercontent.com/other/123",
+		"https://oauth-redirect.googleusercontent.com.evil.com/r/123",
+		"http://oauth-redirect.googleusercontent.com/r/123",
+		"https://oauth-redirect.googleusercontent.com/r/123#frag",
+	} {
+		q := url.Values{
+			"client_id":             {"multi-client"},
+			"redirect_uri":          {badURI},
+			"response_type":         {"code"},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+		}
+		req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
+		rec := httptest.NewRecorder()
+		srv.AuthorizeHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for disallowed/traversal URI %q, got %d", badURI, rec.Code)
+		}
+	}
+}

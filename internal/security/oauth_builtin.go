@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -43,18 +44,25 @@ const (
 
 // BuiltinOAuthOptions configures the self-hosted single-user OAuth 2.0 Authorization Server.
 type BuiltinOAuthOptions struct {
-	PublicURL           string
-	MCPPath             string
-	ClientID            string
-	ClientSecret        string
-	AdminPassword       string
-	SigningSecret       []byte
-	AllowedRedirectURIs []string
-	ScopesSupported     []string
-	AccessTokenTTL      time.Duration
-	RefreshTokenTTL     time.Duration
-	StateFile           string
-	Now                 func() time.Time
+	PublicURL                  string
+	MCPPath                    string
+	ClientID                   string
+	ClientSecret               string
+	AdminPassword              string
+	SigningSecret              []byte
+	AllowedRedirectURIs        []string
+	AllowedRedirectURIPrefixes []string
+	ScopesSupported            []string
+	AccessTokenTTL             time.Duration
+	RefreshTokenTTL            time.Duration
+	StateFile                  string
+	Now                        func() time.Time
+}
+
+type redirectPrefixRule struct {
+	scheme string
+	host   string
+	path   string
 }
 
 type authCodeRecord struct {
@@ -115,21 +123,22 @@ type builtinJWTClaims struct {
 // and Bearer Resource Server verifier (RFC 8414 + OAuth 2.1 Authorization Code + mandatory PKCE S256
 // + refresh token rotation).
 type BuiltinOAuthServer struct {
-	publicURL              string
-	resourceURL            string
-	resourceMetaURL        string
-	clientID               string
-	clientSecret           string
-	adminPassword          string
-	signingSecret          []byte
-	ephemeralSigning       bool
-	allowedRedirects       map[string]struct{}
-	allowedRedirectOrigins []string
-	scopesSupported        []string
-	accessTokenTTL         time.Duration
-	refreshTokenTTL        time.Duration
-	stateFile              string
-	nowFunc                func() time.Time
+	publicURL               string
+	resourceURL             string
+	resourceMetaURL         string
+	clientID                string
+	clientSecret            string
+	adminPassword           string
+	signingSecret           []byte
+	ephemeralSigning        bool
+	allowedRedirects        map[string]struct{}
+	allowedRedirectPrefixes []redirectPrefixRule
+	allowedRedirectOrigins  []string
+	scopesSupported         []string
+	accessTokenTTL          time.Duration
+	refreshTokenTTL         time.Duration
+	stateFile               string
+	nowFunc                 func() time.Time
 
 	mu            sync.Mutex
 	codes         map[string]authCodeRecord
@@ -226,7 +235,8 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 	}
 
 	allowedRedirects := make(map[string]struct{}, len(opts.AllowedRedirectURIs))
-	originSet := make(map[string]struct{}, len(opts.AllowedRedirectURIs))
+	allowedRedirectPrefixes := make([]redirectPrefixRule, 0, len(opts.AllowedRedirectURIPrefixes))
+	originSet := make(map[string]struct{}, len(opts.AllowedRedirectURIs)+len(opts.AllowedRedirectURIPrefixes))
 	for _, u := range opts.AllowedRedirectURIs {
 		if trimmed := strings.TrimSpace(u); trimmed != "" {
 			allowedRedirects[trimmed] = struct{}{}
@@ -235,8 +245,22 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 			}
 		}
 	}
-	if len(allowedRedirects) == 0 {
-		return nil, errors.New("at least one allowed_redirect_uris entry is required for built-in OAuth server")
+	for _, rawPrefix := range opts.AllowedRedirectURIPrefixes {
+		trimmed := strings.TrimSpace(rawPrefix)
+		if trimmed == "" {
+			continue
+		}
+		rule, err := parseRedirectPrefixRule(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid allowed_redirect_uri_prefixes entry %q: %w", rawPrefix, err)
+		}
+		allowedRedirectPrefixes = append(allowedRedirectPrefixes, rule)
+		if origin := extractRedirectOrigin(trimmed); origin != "" {
+			originSet[origin] = struct{}{}
+		}
+	}
+	if len(allowedRedirects) == 0 && len(allowedRedirectPrefixes) == 0 {
+		return nil, errors.New("at least one allowed_redirect_uris or allowed_redirect_uri_prefixes entry is required for built-in OAuth server")
 	}
 	allowedRedirectOrigins := make([]string, 0, len(originSet))
 	for origin := range originSet {
@@ -279,24 +303,25 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 	}
 
 	srv := &BuiltinOAuthServer{
-		publicURL:              publicURL,
-		resourceURL:            publicURL + mcpPath,
-		resourceMetaURL:        publicURL + wellKnownOAuthPR,
-		clientID:               clientID,
-		clientSecret:           opts.ClientSecret,
-		adminPassword:          opts.AdminPassword,
-		signingSecret:          signingSecret,
-		ephemeralSigning:       ephemeral,
-		allowedRedirects:       allowedRedirects,
-		allowedRedirectOrigins: allowedRedirectOrigins,
-		scopesSupported:        scopes,
-		accessTokenTTL:         accessTTL,
-		refreshTokenTTL:        refreshTTL,
-		stateFile:              strings.TrimSpace(opts.StateFile),
-		nowFunc:                nowFunc,
-		codes:                  make(map[string]authCodeRecord),
-		refreshTokens:          make(map[string]refreshTokenRecord),
-		failedLogins:           make(map[string][]time.Time),
+		publicURL:               publicURL,
+		resourceURL:             publicURL + mcpPath,
+		resourceMetaURL:         publicURL + wellKnownOAuthPR,
+		clientID:                clientID,
+		clientSecret:            opts.ClientSecret,
+		adminPassword:           opts.AdminPassword,
+		signingSecret:           signingSecret,
+		ephemeralSigning:        ephemeral,
+		allowedRedirects:        allowedRedirects,
+		allowedRedirectPrefixes: allowedRedirectPrefixes,
+		allowedRedirectOrigins:  allowedRedirectOrigins,
+		scopesSupported:         scopes,
+		accessTokenTTL:          accessTTL,
+		refreshTokenTTL:         refreshTTL,
+		stateFile:               strings.TrimSpace(opts.StateFile),
+		nowFunc:                 nowFunc,
+		codes:                   make(map[string]authCodeRecord),
+		refreshTokens:           make(map[string]refreshTokenRecord),
+		failedLogins:            make(map[string][]time.Time),
 	}
 
 	if srv.stateFile != "" {
@@ -834,10 +859,74 @@ func (s *BuiltinOAuthServer) validateAuthorizeBaseParams(clientID, redirectURI s
 	if subtle.ConstantTimeCompare([]byte(clientID), []byte(s.clientID)) != 1 {
 		return errors.New("invalid client_id")
 	}
-	if _, ok := s.allowedRedirects[redirectURI]; !ok {
-		return errors.New("redirect_uri is not in allowed_redirect_uris")
+	if !s.isRedirectURIAllowed(redirectURI) {
+		return errors.New("redirect_uri is not in allowed_redirect_uris or allowed_redirect_uri_prefixes")
 	}
 	return nil
+}
+
+func (s *BuiltinOAuthServer) isRedirectURIAllowed(redirectURI string) bool {
+	if _, ok := s.allowedRedirects[redirectURI]; ok {
+		return true
+	}
+	if len(s.allowedRedirectPrefixes) == 0 || redirectURI == "" {
+		return false
+	}
+	for i := 0; i < len(redirectURI); i++ {
+		c := redirectURI[i]
+		if c <= 0x20 || c == 0x7f || c == '"' || c == '\\' || c == '*' {
+			return false
+		}
+	}
+	u, err := url.Parse(redirectURI)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	lowerEscaped := strings.ToLower(u.EscapedPath())
+	if strings.Contains(u.Path, "..") || strings.Contains(lowerEscaped, "..") || strings.Contains(lowerEscaped, "%2e") {
+		return false
+	}
+	cleaned := path.Clean(u.Path)
+	for _, rule := range s.allowedRedirectPrefixes {
+		if !strings.EqualFold(u.Scheme, rule.scheme) || !strings.EqualFold(u.Host, rule.host) {
+			continue
+		}
+		if strings.HasPrefix(u.Path, rule.path) && (strings.HasPrefix(cleaned, rule.path) || cleaned+"/" == rule.path) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRedirectPrefixRule(raw string) (redirectPrefixRule, error) {
+	if strings.Contains(raw, "*") {
+		return redirectPrefixRule{}, errors.New("wildcards are forbidden")
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c == 0x7f || c == '"' || c == '\\' {
+			return redirectPrefixRule{}, errors.New("contains invalid characters")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+		return redirectPrefixRule{}, errors.New("must be a clean absolute URI prefix without query, fragment, or userinfo")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && !(scheme == "http" && isLoopbackHost(u.Hostname())) {
+		return redirectPrefixRule{}, errors.New("must use https:// (or http:// on loopback only)")
+	}
+	if !strings.HasPrefix(u.Path, "/") || !strings.HasSuffix(u.Path, "/") || u.Path == "/" {
+		return redirectPrefixRule{}, errors.New("must include a non-root path ending with '/'")
+	}
+	if strings.Contains(u.Path, "..") || strings.Contains(u.Path, "//") {
+		return redirectPrefixRule{}, errors.New("path must not contain '..' or '//'")
+	}
+	return redirectPrefixRule{
+		scheme: scheme,
+		host:   strings.ToLower(u.Host),
+		path:   u.Path,
+	}, nil
 }
 
 func validateAuthorizeFlowParams(responseType, codeChallenge, codeChallengeMethod string) (errCode, errDesc string) {
