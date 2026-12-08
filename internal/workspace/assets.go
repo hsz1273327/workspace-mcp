@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -282,8 +283,18 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if isPartialSyncFile(filepath.Base(trimmedSrc)) {
 		return nil, fmt.Errorf("source asset %q is an in-flight partial sync file", source)
 	}
-	if strings.TrimSpace(dest) == "" {
+	cleanedDest := filepath.ToSlash(strings.TrimSpace(dest))
+	cleanedDest = strings.TrimRight(cleanedDest, "/")
+	if cleanedDest == "" || cleanedDest == "." || cleanedDest == ".." {
 		return nil, errors.New("destination path cannot be empty")
+	}
+	parentRel := path.Dir(cleanedDest)
+	baseName := path.Base(cleanedDest)
+	if baseName == "" || baseName == "." || baseName == ".." || strings.ContainsAny(baseName, "/\\") {
+		return nil, fmt.Errorf("invalid destination filename in %q", dest)
+	}
+	if parentRel == "." || parentRel == "" {
+		return nil, fmt.Errorf("destination %q must target a file inside a <host>/<owner>/<repo> repository", dest)
 	}
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxImportBytes
@@ -308,14 +319,17 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("inbox source %q (%d bytes) exceeds max_import_bytes (%d)", source, srcStat.Size(), maxBytes)
 	}
 
-	destResolved, err := s.guard.Resolve(dest)
+	// Resolve only the parent directory via PathGuard so an existing symlink at the
+	// destination leaf is inspected directly via Lstat rather than dereferenced.
+	destDir, err := s.guard.Resolve(parentRel)
 	if err != nil {
 		return nil, fmt.Errorf("resolve destination %q: %w", dest, err)
 	}
-	project := s.guard.ProjectID(destResolved)
+	project := s.guard.ProjectID(destDir)
 	if project == "" {
 		return nil, fmt.Errorf("destination %q must target a file inside a <host>/<owner>/<repo> repository", dest)
 	}
+	destResolved := filepath.Join(destDir, baseName)
 
 	overwritten := false
 	if existing, statErr := os.Lstat(destResolved); statErr == nil {
@@ -333,22 +347,21 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("check destination %q: %w", dest, statErr)
 	}
 
-	destDir := filepath.Dir(destResolved)
 	if mkErr := os.MkdirAll(destDir, 0o755); mkErr != nil {
 		return nil, fmt.Errorf("create destination directory for %q: %w", dest, mkErr)
 	}
 
-	// Re-resolve destination after MkdirAll so any symlink introduced in parent components
-	// is detected before creating the temp file inside destDir.
-	verifiedDest, err := s.guard.Resolve(dest)
+	// Re-resolve the existing parent directory after MkdirAll so any symlink introduced
+	// in parent components is detected before creating the temp file inside destDir.
+	verifiedDir, err := s.guard.ResolveDir(parentRel)
 	if err != nil {
-		return nil, fmt.Errorf("re-verify destination %q after mkdir: %w", dest, err)
+		return nil, fmt.Errorf("re-verify destination directory for %q after mkdir: %w", dest, err)
 	}
-	if s.guard.ProjectID(verifiedDest) != project {
+	if s.guard.ProjectID(verifiedDir) != project {
 		return nil, fmt.Errorf("destination %q changed repository boundary", dest)
 	}
-	destResolved = verifiedDest
-	destDir = filepath.Dir(destResolved)
+	destDir = verifiedDir
+	destResolved = filepath.Join(destDir, baseName)
 
 	srcFile, err := os.Open(srcResolved)
 	if err != nil {
@@ -383,15 +396,16 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("chmod imported asset: %w", chmodErr)
 	}
 
-	// Re-verify destination path and parent directory immediately before rename
+	// Re-verify destination parent directory and leaf immediately before rename
 	// to mitigate TOCTOU symlink-swap escapes outside the workspace boundary.
-	finalDest, err := s.guard.Resolve(dest)
+	finalDir, err := s.guard.ResolveDir(parentRel)
 	if err != nil {
-		return nil, fmt.Errorf("re-verify destination %q before rename: %w", dest, err)
+		return nil, fmt.Errorf("re-verify destination directory for %q before rename: %w", dest, err)
 	}
-	if finalDest != destResolved || filepath.Dir(finalDest) != destDir || s.guard.ProjectID(finalDest) != project {
+	if finalDir != destDir || s.guard.ProjectID(finalDir) != project {
 		return nil, fmt.Errorf("destination %q changed during import; aborting rename", dest)
 	}
+	finalDest := filepath.Join(finalDir, baseName)
 	if existing, statErr := os.Lstat(finalDest); statErr == nil {
 		if existing.IsDir() {
 			return nil, fmt.Errorf("destination %q is a directory", dest)
