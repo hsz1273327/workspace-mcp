@@ -1246,7 +1246,7 @@ func extractRedirectOrigin(raw string) string {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return ""
 	}
-	origin := strings.ToLower(u.Scheme) + "://" + u.Host
+	origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 	if strings.ContainsAny(origin, " \t\r\n;,") {
 		return ""
 	}

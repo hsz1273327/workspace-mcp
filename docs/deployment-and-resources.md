@@ -78,7 +78,7 @@ cp config.example.yaml config.yaml
    - 容器内监听地址必须设为 `server.listen_addr: "0.0.0.0:8080"`（宿主机端口已在 `docker-compose.example.yml` 中限定仅绑定 `127.0.0.1:8080`）。
    - 在 `server.allowed_hosts` 中填入公网访问域名（如 `"mcp.example.com"`）。
    - 保持 `workspace.root: "/workspaces"`。
-   - **保持安全默认鉴权**：`auth.local_dev_bypass: false`、`auth.mode: "oauth"`、`auth.oauth.provider: "builtin"`，填写 `auth.oauth.public_url: "https://mcp.example.com"` 与 `auth.oauth.builtin.allowed_redirect_uris`（直接粘贴远端 MCP 客户端给出的重定向 URI），并建议将 `auth.oauth.builtin.state_file` 设为 `"/var/lib/workspace-mcp/oauth-state.json"` 使 Refresh Token 跨重启持久化（仅保存 SHA-256 哈希，权限 `0600`）。
+   - **保持安全默认鉴权**：`auth.local_dev_bypass: false`、`auth.mode: "oauth"`、`auth.oauth.provider: "builtin"`，填写 `auth.oauth.public_url: "https://mcp.example.com"`，并配置 `auth.oauth.builtin.allowed_redirect_uri_prefixes`（推荐，如 `https://oauth-redirect.googleusercontent.com/r/`，支持多客户端且无需复制随机后缀后重启）或 `auth.oauth.builtin.allowed_redirect_uris`（精确回调地址），同时建议将 `auth.oauth.builtin.state_file` 设为 `"/var/lib/workspace-mcp/oauth-state.json"` 使 Refresh Token 跨重启持久化（仅保存 SHA-256 哈希，权限 `0600`）。
    - **本地免鉴权试跑（仅显式 Opt-In，非默认）**：因为本服务面向个人机器公网暴露，**绝不会默认跳过鉴权**。若仅在纯本机调试，需手动将 `auth.local_dev_bypass` 改为 `true` 且 `server.listen_addr` 保持回环地址（`127.0.0.1:8080` / `localhost:8080`）；在 `0.0.0.0` 上开启 `local_dev_bypass: true` 会被启动校验直接拒绝。
    - `runtime.devcontainer_idle_ttl` 默认为 `"2h"`（最低 `"1h"`，设为 `"0s"` 关闭），一般保持默认即可。
 3. **可选：挂载宿主机 Git / SSH / `gh` / `tea` 凭据（供 `run_control_cli` 控制面复用）**：
