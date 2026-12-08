@@ -2,15 +2,16 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A self-hosted control-plane Model Context Protocol (MCP) server written in Go for remote workspace engineering over Cloudflare Tunnel + Access or standard MCP OAuth 2.0.
+A self-hosted control-plane Model Context Protocol (MCP) server written in Go for remote workspace engineering. Ships with a **zero-third-party built-in OAuth 2.0 Authorization Server** enabled by default, plus optional integration with external OIDC/OAuth IdPs or Cloudflare Access.
 
 ## Core Capabilities
 
+- **Secure-by-Default Built-In OAuth 2.0 (Zero Third-Party Dependencies)**: Exposing a personal machine to the public internet requires authentication out of the box—`auth.local_dev_bypass` defaults to `false`, `auth.mode` defaults to `"oauth"`, and `auth.oauth.provider` defaults to `"builtin"`. `workspace-mcp` serves `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` (RFC 8414), `/oauth/authorize` (mandatory PKCE `S256`, exact `redirect_uri` allowlist, CSRF + per-IP brute-force rate limiting), and `/oauth/token` (HS256 JWTs + refresh token rotation), so remote clients like Gemini Web connect directly with zero external IdP accounts. Skipping auth (`local_dev_bypass: true`) is strictly an explicit opt-in restricted to loopback addresses. External third-party IdPs (`provider: "external"`, supporting both JWKS RS256/ES256 JWTs and Google OAuth `ya29.xxx` opaque tokens) and Cloudflare Access (`mode: "cloudflare_access"` or `"both"`) are also supported.
 - **Canonical `<host>/<owner>/<repo>` Layout & Dot-Free Aliases**: Organizes all repositories under `<workspace.root>/<host>/<owner>/<repo>` (for example, `github.com/example-org/demo` and `gitea.example.com/team/demo`) and exposes deterministic dot-free workspace aliases (`ws_<repo>_<hash>`) so remote MCP hosts do not trigger URL/domain filters; supports zero-touch remote onboarding via structured URL-free `clone_repo` (with `background: true` for large repos).
 - **Decoupled Control Plane & Runtime**: Mounts a single parent workspaces directory and reuses project-level `.devcontainer/devcontainer.json` on demand (`devcontainer up` / `devcontainer exec`) for `run_bash`/`start_bg`, while keeping `run_python` and `run_control_cli` on the control plane outside DevContainers; supports `devcontainer_control` (`status`/`rebuild`/`stop`), idle container reclamation (default `2h`, min `1h`), in-container orphan process cleanup, and a built-in isolated DinD sidecar Compose stack.
 - **Multimodal Visual Inspection & Optional Shared Assets Inbox**: Always-registered `read_image` returns native MCP `ImageContent` (PNG/JPEG/WebP/GIF up to 5 MiB) for visual verification (such as headless UI or game screenshots); optionally configure `assets.inbox_dir` (and `assets.sync_url`) to conditionally register `list_inbox`, `import_asset`, and `sync_inbox` backed by a decoupled, cloud-provider-agnostic `rclone rcd` sidecar (`--profile assets-sync`) without bundling cloud CLIs or OAuth tokens into `workspace-mcp`.
 - **Configuration Over Code**: All path mappings, host aliases, runtime routing policies, timeout/resource limits, asset inbox settings, email notifications, and authentication settings are injected via external YAML/JSON configuration and environment variables. Only sanitized templates (`config.example.yaml`, `docker-compose.example.yml`, `.env.example`) are committed.
-- **Security First**: Production deployments enforce Cloudflare Access JWT validation and/or standard MCP OAuth 2.0 Protected Resource (`RFC 9728`, RS256/ES256, `allowed_emails`/`allowed_subjects` allowlists) plus `server.allowed_hosts` Host-header protection; all file and working-directory operations are strictly confined to configured workspace roots and allowlists; control-plane CLI execution (`run_control_cli`) is governed by configurable allowlist/denylist policies while `run_bash`/`start_bg` block direct `gh`/`tea` invocations; oversized command output is truncated with full logs persisted to disk and sensitive environment variables redacted.
+- **Security Boundaries**: Enforces `server.allowed_hosts` Host-header protection across all routes; confines all file and working-directory operations to configured workspace roots and allowlists; governs control-plane CLI execution (`run_control_cli`) with configurable allowlist/denylist policies while blocking direct `gh`/`tea` invocations in `run_bash`/`start_bg`; truncates oversized output with full logs on disk and redacts sensitive environment variables.
 - **Synchronous, Background & Async Wake-Up Lifecycle**: Supports bounded synchronous command execution (default `30s`, default hard cap `45s`), process-group-backed (`Setpgid`) background tasks with `wait_bg` and automatic ANSI/progress-bar cleaning, automatic retention/log cleanup, and optional SMTP completion email alerts with configurable subject prefixes to wake up remote agents.
 
 ## Repository Structure
@@ -23,21 +24,21 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 │   ├── feature-test.yml            # Vet, race tests, lint, compile & on-demand Docker check (feature* branches only)
 │   ├── release.yml                 # Cross-platform binary build & GitHub Release asset upload
 │   └── docker-release.yaml         # Multi-arch (amd64/arm64) container publish on Release
-├── cmd/workspace-mcp/              # Server entrypoint, housekeeping loop & graceful shutdown
+├── cmd/workspace-mcp/              # Server entrypoint, auth wiring, housekeeping loop & graceful shutdown
 ├── docs/
 │   ├── architecture.md             # Architecture design, security model & tool reference (16 core + 3 optional inbox tools)
-│   └── deployment-and-resources.md # Resource budgeting, Docker Compose (DinD/rclone), OAuth/CF Access & systemd guide
+│   └── deployment-and-resources.md # Resource budgeting, built-in & 3rd-party OAuth setup, Docker Compose (DinD/rclone) & systemd guide
 ├── internal/
 │   ├── config/                     # External config loading, env overrides & startup validation
-│   ├── mcp/                        # Official Go MCP SDK Streamable HTTP server, Host allowlist & RFC 9728 metadata
+│   ├── mcp/                        # Official Go MCP SDK Streamable HTTP server, Host allowlist & OAuth endpoints
 │   ├── notify/                     # Optional SMTP email completion notifier (TLS/STARTTLS)
 │   ├── runtime/                    # Direct / DevContainer executors, routing, control, orphan & idle cleanup
-│   ├── security/                   # Cloudflare Access & OAuth 2.0 JWT auth, path/alias guard & output redaction/cleaning
+│   ├── security/                   # Built-in OAuth 2.0 AS, external JWT/opaque verifier, CF Access, path/alias guard & output cleaning
 │   ├── task/                       # Sync execution, clone_repo, devcontainer_control, run_control_cli & BG tasks
 │   └── workspace/                  # <host>/<owner>/<repo> discovery, list_dir, file/image reading, assets inbox, rg search & Git status
 ├── Dockerfile                      # Multi-stage debian:bookworm-slim image (docker/buildx/compose, @devcontainers/cli, git, git-lfs, openssh-client, gh, tea, python3, ripgrep)
 ├── docker-compose.example.yml      # Sanitized Docker Compose (built-in DinD + optional cloudflared & rclone-sync sidecars)
-├── config.example.yaml             # Sanitized configuration template
+├── config.example.yaml             # Sanitized configuration template (defaults to built-in self-hosted OAuth 2.0)
 ├── .env.example                    # Sanitized environment template for Compose
 ├── README.zh-CN.md                 # Simplified Chinese documentation
 └── go.mod
@@ -45,13 +46,15 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 
 ## Quick Start
 
-### Option 1: Docker Compose (Recommended — Built-In DinD Sidecar)
+### Option 1: Docker Compose (Recommended — Built-In DinD Sidecar + Built-In OAuth 2.0)
 
 ```bash
 cp .env.example .env
 cp config.example.yaml config.yaml
-# 1. In config.yaml: set server.listen_addr to "0.0.0.0:8080", add your tunnel domain to server.allowed_hosts, and configure auth (Cloudflare Access or OAuth 2.0).
-# 2. In .env: set WORKSPACE_MCP_HOST_WORKSPACES to your host workspaces directory.
+# 1. In .env: set WORKSPACE_MCP_HOST_WORKSPACES and built-in OAuth secrets:
+#    WORKSPACE_MCP_OAUTH_CLIENT_SECRET, WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD, WORKSPACE_MCP_OAUTH_SIGNING_SECRET
+# 2. In config.yaml: set server.listen_addr to "0.0.0.0:8080", add your public domain to server.allowed_hosts,
+#    set auth.oauth.public_url, and paste your MCP client's redirect URI into auth.oauth.builtin.allowed_redirect_uris.
 docker compose -f docker-compose.example.yml up -d
 ```
 
@@ -60,17 +63,15 @@ docker compose -f docker-compose.example.yml up -d
 ```bash
 # Download and extract the archive for your platform from GitHub Releases
 cp config.example.yaml config.yaml
-# Edit workspace.root and auth settings in config.yaml, then run:
+# Set WORKSPACE_MCP_OAUTH_CLIENT_SECRET, WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD, and WORKSPACE_MCP_OAUTH_SIGNING_SECRET,
+# edit workspace.root and auth.oauth.public_url / allowed_redirect_uris in config.yaml, then run:
 ./workspace-mcp -config ./config.yaml
 ```
 
-See [docs/deployment-and-resources.md](docs/deployment-and-resources.md) for the full walkthrough (DinD sidecar, optional `rclone rcd` assets inbox sidecar, Cloudflare Tunnel/Access & OAuth 2.0 MCP client setup, verification commands, and host `systemd` deployment).
+See [docs/deployment-and-resources.md](docs/deployment-and-resources.md) for the full walkthrough—including **zero-third-party built-in OAuth 2.0** (default), **external third-party IdP setup** (Auth0/Keycloak/Google OAuth opaque tokens), **Cloudflare Access**, DinD sidecar, optional `rclone rcd` assets inbox sidecar, and host `systemd` deployment.
 
 ## Development & Release Workflow
 
 1. **Issue-Driven Feature Branches**: Every feature starts with an Issue and is developed on a `feature/` (or `feature`-prefixed) branch cut from `master`.
-2. **Feature-Only Test Workflow**: `.github/workflows/feature-test.yml` runs automatically **only on pushes to `feature`-prefixed branches** (and manual dispatch); merging into `master` does not re-trigger test runs.
-3. **Release Automation**: Publishing a GitHub Release triggers cross-platform binary builds (`release.yml`) and multi-arch container publishing (`docker-release.yaml` to GHCR and optionally Docker Hub).
-4. **Security Hygiene**: Never commit real `config.yaml`, `.env`, secrets, tokens, internal network topology, or personal local absolute paths.
-
-For detailed design and deployment instructions, see [docs/architecture.md](docs/architecture.md) and [docs/deployment-and-resources.md](docs/deployment-and-resources.md).
+2. **Feature Branch CI**: `.github/workflows/feature-test.yml` runs automatically on pushes to `feature*` branches (and via manual dispatch) to execute `go vet`, `go test -race`, `golangci-lint`, compilation, and on-demand Docker build checks.
+3. **Pull Request & Release**: Merge verified feature branches into `master` via Pull Request. Publish a GitHub Release to trigger `.github/workflows/release.yml` (cross-compiled binaries + `checksums.txt`) and `.github/workflows/docker-release.yaml` (multi-arch `linux/amd64` + `linux/arm64` images).
