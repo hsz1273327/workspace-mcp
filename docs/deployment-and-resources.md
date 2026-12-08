@@ -1,6 +1,6 @@
 # 部署指南与资源占用预估
 
-本文档提供 `workspace-mcp` 在家庭服务器（如 NUC8 / NAS）部署时的量化资源预算、推荐调优参数、Cloudflare Zero Trust 接入示例与完整部署步骤（支持 **Docker Compose + DinD Sidecar** 与 **宿主机原生 `systemd`** 两种完整支持 `.devcontainer` 的方案）。
+本文档提供 `workspace-mcp` 在家庭服务器（如 NUC8 / NAS）部署时的量化资源预算、推荐调优参数、Cloudflare Zero Trust / OAuth 2.0 接入示例、可选共享素材收件箱 Sidecar 配置与完整部署步骤（支持 **Docker Compose + DinD Sidecar** 与 **宿主机原生 `systemd`** 两种完整支持 `.devcontainer` 的方案）。
 
 ## 1. 组件资源占用预估
 
@@ -9,14 +9,15 @@
 | **`workspace-mcp`（Go 控制面）** | < 0.1% | 12 – 20 MiB | 约 35 – 180 MiB（调用 `devcontainer` CLI 时短暂升高） | 多阶段 `debian:bookworm-slim` 瘦身镜像（剔除 `npm`/`npx`/`yarn`/`corepack` 与 Node 头文件并裁剪 `tea` 体积；内置 `node`、`@devcontainers/cli`、`docker`/`buildx`/`compose`、`git`、`git-lfs`、`openssh-client`、`gh`、`tea`、`python3` 与 `ripgrep`） |
 | **`dind` Sidecar（`docker:27-dind`）** | < 0.5% | 60 – 100 MiB | 视 Dev Container 数量与独立镜像卷大小而定 | Docker Compose 默认随控制面一同启动，隔离 AI 拉起的 Dev Container |
 | **`cloudflared`（Cloudflare Tunnel，可选）** | < 0.5% | 25 – 45 MiB | 50 – 80 MiB | 负责出站 TLS 隧道与 Access 接入，无需公网开放端口 |
+| **`rclone-sync` Sidecar（`rclone/rclone:1.68`，可选）** | < 0.1% | 10 – 25 MiB | 约 40 – 128 MiB（同步大文件时短暂升高） | `--profile assets-sync` 按需启用，隔离云盘 OAuth 凭据并通过共享卷向 `workspace-mcp` 提供只读素材收件箱 |
 | **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，默认闲置 `2h` 自动停止回收 |
 | **重型构建（Rust / C++ / 多服务）** | 突发型 | 300 – 800 MiB / 容器 | 2 – 6 GiB | 建议配合 `max_bg_tasks` 控制并发数 |
 | **任务日志目录（`task_log_dir`）** | — | — | 50 – 500 MiB | 受 `task_log_retention` 定期自动清理（默认 7 天） |
 
-### 控制面峰值内存计算公式
+### 控制面内存上限公式
 
 ```text
-控制面峰值内存 ≈ 基础开销 (~20 MiB)
+控制面峰值内存 ≈ 20 MiB (Go 运行时与基础服务)
                + max_bg_tasks × 1 MiB              (活跃后台任务滑动内存窗口)
                + max_retained_bg_tasks × ≤1 MiB    (保留的已完成任务内存窗口)
                + 并发同步命令数 × ≤4 MiB           (同步命令内存上限)
@@ -38,7 +39,7 @@
 
 | 部署模式 | 路径映射要求 | 隔离性与运维特点 |
 | --- | --- | --- |
-| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持全部 12 个工具（含 `run_control_cli` 控制面专用 CLI 及 `git`/`git-lfs`/`openssh-client`/`gh`/`tea`/`python3`/`ripgrep`）及 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
+| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持全部核心工具（含 `run_control_cli`、`read_image` 及 `git`/`git-lfs`/`openssh-client`/`gh`/`tea`/`python3`/`ripgrep`）及 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
 | **宿主机原生二进制 + `systemd`** | 直接使用宿主机真实路径 | 单二进制零侵入、内存开销最低、直接复用宿主机现有 Docker 镜像缓存；宿主机缺工具时直接报错，若已配置 SMTP 邮件通知则自动发送缺工具告警 |
 
 > **为什么推荐 DinD Sidecar，而不是将 `docker:dind` 作为基镜像或直接挂载宿主机 `/var/run/docker.sock`（DooD）？**
@@ -72,12 +73,29 @@ cp config.example.yaml config.yaml
 2. **编辑 `config.yaml`**：
    - 容器内监听地址必须设为 `server.listen_addr: "0.0.0.0:8080"`（宿主机端口已在 `docker-compose.example.yml` 中限定仅绑定 `127.0.0.1:8080`）。
    - 保持 `workspace.root: "/workspaces"`。
-   - 生产环境填写 `auth.cloudflare_access.team_domain` 与 `audience`（保持 `local_dev_bypass: false`）。
+   - 生产环境填写 `auth.cloudflare_access.team_domain` 与 `audience`（或配置 `auth.mode: "oauth"`，保持 `local_dev_bypass: false`）。
    - **本地免鉴权试跑提示**：安全校验强制禁止在 `0.0.0.0` 上开启 `auth.local_dev_bypass: true`（仅允许回环地址 `127.0.0.1` / `localhost`）。若尚未配置 Cloudflare Access，想在 Docker 中先做本地冒烟测试，可将 `listen_addr` 保持 `"127.0.0.1:8080"` + `local_dev_bypass: true` 并通过 `docker exec workspace-mcp` 在容器内访问 `http://127.0.0.1:8080/mcp`，或直接填写占位 `team_domain`/`audience` 验证 `401` 拦截后再接入真实 Access。
    - `runtime.devcontainer_idle_ttl` 默认为 `"2h"`（最低 `"1h"`，设为 `"0s"` 关闭），一般保持默认即可。
 3. **可选：挂载宿主机 Git / SSH / `gh` / `tea` 凭据（供 `run_control_cli` 控制面复用）**：
    - `run_control_cli` 始终在 DevContainer 外的控制面直接以参数数组执行（不经 Shell），而 `run_bash` 与 `start_bg` 禁止直接调用 `gh` 和 `tea`，确保凭据仅保留在控制面边界内、不暴露给 DevContainer。
    - 如需通过 `run_control_cli` 执行 `git pull`/`git push`（SSH 私有仓库）或用 `gh`/`tea` 读写工单、PR 与里程碑，可在 `docker-compose.example.yml` 中取消注释 `~/.ssh`、`~/.gitconfig`、`~/.config/gh`、`~/.config/tea` 的只读挂载项（Compose 已默认设置 `HOME=/home/workspace`，即使覆盖 `user: "1000:1000"` 也能正确发现凭据），并可按需在 `config.yaml` 的 `execution.control_cli` 中自定义白名单/黑名单策略。
+4. **可选：启用共享只读素材收件箱与 `rclone rcd` Sidecar（`--profile assets-sync`）**：
+   - 未配置 `assets.inbox_dir` 时，MCP 不会注册 `list_inbox` / `import_asset` / `sync_inbox`，完全零负担。
+   - 若希望让 AI 从网盘（Google Drive、OneDrive、S3/R2、WebDAV 等任意 rclone 后端）拉取美术/音频素材再导入具体项目：
+     1. 先在宿主机通过 `rclone config` 生成 `rclone.conf` 并放至 `.env` 中 `WORKSPACE_MCP_RCLONE_CONFIG_DIR` 指定的目录（注意使用明确的绝对路径或相对路径，Docker Compose 不展开 `~`）。
+     2. 在 `.env` 中设置强密码 `WORKSPACE_MCP_ASSETS_SYNC_PASSWORD`（启用 `--profile assets-sync` 时必填，未设置则 Sidecar 启动即 fail-fast 退出）。
+     3. 在 `docker-compose.example.yml` 的 `workspace-mcp.volumes` 中取消注释 `- workspace_mcp_inbox:/assets-inbox:ro`。
+     4. 在 `config.yaml` 中启用 `assets` 段：
+        ```yaml
+        assets:
+          inbox_dir: "/assets-inbox"
+          sync_url: "http://rclone-sync:5572/sync/copy"
+          sync_payload: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox"}'
+          sync_basic_auth_user: "syncbot"
+          sync_basic_auth_password_env: "WORKSPACE_MCP_ASSETS_SYNC_PASSWORD"
+          sync_timeout: "30s"
+        ```
+     5. 使用 `docker compose -f docker-compose.example.yml --profile assets-sync up -d` 启动即可。云盘 OAuth Token 仅留在 `rclone-sync` Sidecar 中，`workspace-mcp` 对共享卷仅拥有只读权限。
 
 ### 4.3 启动服务
 
@@ -87,6 +105,9 @@ docker compose -f docker-compose.example.yml up -d
 
 # 如需同时启动 Cloudflare Tunnel Sidecar：
 docker compose -f docker-compose.example.yml --profile tunnel up -d
+
+# 如需同时启动可选 rclone rcd 素材同步 Sidecar（可与 --profile tunnel 叠加）：
+docker compose -f docker-compose.example.yml --profile tunnel --profile assets-sync up -d
 ```
 
 ### 4.4 部署后验收检查
@@ -152,7 +173,7 @@ docker exec workspace-mcp sh -c 'python3 --version && git --version && git lfs v
          allowed_emails:
            - "you@gmail.com"
      ```
-   - 在 Gemini 网页版连接器页面填写 MCP URL `https://mcp.example.com/mcp`，选择 **OAuth 2.0** 并填入同一组客户端 ID 与密钥、将页面提供的重定向 URI 添加到 Google Cloud OAuth 客户端白名单即可完成授权并调用全部 14 个工具。服务端会强制校验 `allowed_emails` / `allowed_subjects`，非白名单账号将返回 `403 Forbidden`。
+   - 在 Gemini 网页版连接器页面填写 MCP URL `https://mcp.example.com/mcp`，选择 **OAuth 2.0** 并填入同一组客户端 ID 与密钥、将页面提供的重定向 URI 添加到 Google Cloud OAuth 客户端白名单即可完成授权并调用全部工具（16 个常驻工具 + 按需启用的最多 3 个素材收件箱工具）。服务端会强制校验 `allowed_emails` / `allowed_subjects`，非白名单账号将返回 `403 Forbidden`。
 
 ### 4.6 日常运维与常见问题
 
@@ -180,15 +201,18 @@ docker exec workspace-mcp sh -c 'python3 --version && git --version && git lfs v
 ```ini
 # /etc/systemd/system/workspace-mcp.service
 [Unit]
-Description=workspace-mcp Control Plane
+Description=workspace-mcp Control Plane Server
 After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=dev
-EnvironmentFile=/etc/workspace-mcp/env
+User=your-dev-user
+Group=your-dev-user
 ExecStart=/usr/local/bin/workspace-mcp -config /etc/workspace-mcp/config.yaml
+# 仅存放敏感环境变量（如 WORKSPACE_MCP_SMTP_PASSWORD、WORKSPACE_MCP_ASSETS_SYNC_PASSWORD）；
+# 务必限制权限为 0600（chmod 600 /etc/workspace-mcp/env），切勿提交到任何 Git 仓库。
+EnvironmentFile=-/etc/workspace-mcp/env
 Restart=on-failure
 RestartSec=5s
 MemoryMax=256M
@@ -197,5 +221,3 @@ CPUQuota=200%
 [Install]
 WantedBy=multi-user.target
 ```
-
-其中 `/etc/workspace-mcp/env`（权限 `0600`）仅存放敏感环境变量（例如 `WORKSPACE_MCP_SMTP_PASSWORD=...`），严禁写入 Git 仓库。
