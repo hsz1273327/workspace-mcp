@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -30,11 +31,14 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	dk := pbkdf2SHA256([]byte("owner-strong-pass"), salt, 10000, 32)
 	hashedPass := "pbkdf2-sha256:10000$" + base64.RawURLEncoding.EncodeToString(salt) + "$" + base64.RawURLEncoding.EncodeToString(dk)
 
+	// Base64-like secret containing '+', '/', and '=' to verify RFC 6749 §2.3.1 URL-encoded Basic Auth.
+	const clientSecret = "ab+cd/ef=="
+
 	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
 		PublicURL:           "https://mcp.example.com",
 		MCPPath:             "/mcp",
 		ClientID:            "gemini-web",
-		ClientSecret:        "client-secret-xyz",
+		ClientSecret:        clientSecret,
 		AdminPassword:       hashedPass,
 		SigningSecret:       []byte("0123456789abcdef0123456789abcdef"),
 		AllowedRedirectURIs: []string{"https://gemini.google.com/oauth/callback"},
@@ -99,6 +103,54 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	}
 	if csrfCookie == nil || csrfCookie.Value == "" {
 		t.Fatal("expected CSRF cookie on GET /oauth/authorize")
+	}
+
+	// 3b. CSRF mismatch -> 403 Forbidden
+	csrfBadForm := url.Values{
+		"client_id":             {"gemini-web"},
+		"redirect_uri":          {"https://gemini.google.com/oauth/callback"},
+		"response_type":         {"code"},
+		"scope":                 {"mcp"},
+		"state":                 {"state-123"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"csrf_token":            {"wrong-csrf-token"},
+		"password":              {"owner-strong-pass"},
+		"decision":              {"approve"},
+	}
+	csrfBadReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(csrfBadForm.Encode()))
+	csrfBadReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	csrfBadReq.AddCookie(csrfCookie)
+	csrfBadRec := httptest.NewRecorder()
+	srv.AuthorizeHandler().ServeHTTP(csrfBadRec, csrfBadReq)
+	if csrfBadRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for CSRF mismatch, got %d", csrfBadRec.Code)
+	}
+	for _, c := range csrfBadRec.Result().Cookies() {
+		if c.Name == builtinCSRFCookieName {
+			csrfCookie = c
+		}
+	}
+
+	// 3c. Explicit deny -> 302 with error=access_denied
+	denyForm := url.Values{
+		"client_id":             {"gemini-web"},
+		"redirect_uri":          {"https://gemini.google.com/oauth/callback"},
+		"response_type":         {"code"},
+		"scope":                 {"mcp"},
+		"state":                 {"state-123"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"csrf_token":            {csrfCookie.Value},
+		"decision":              {"deny"},
+	}
+	denyReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(denyForm.Encode()))
+	denyReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	denyReq.AddCookie(csrfCookie)
+	denyRec := httptest.NewRecorder()
+	srv.AuthorizeHandler().ServeHTTP(denyRec, denyReq)
+	if denyRec.Code != http.StatusFound || !strings.Contains(denyRec.Header().Get("Location"), "error=access_denied") {
+		t.Fatalf("expected 302 access_denied on deny, got code=%d loc=%q", denyRec.Code, denyRec.Header().Get("Location"))
 	}
 
 	// 4. POST /oauth/authorize with wrong password -> 401
@@ -168,7 +220,7 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 		t.Fatalf("expected 401 for wrong client_secret, got %d", badSecRec.Code)
 	}
 
-	// 7. POST /oauth/token with valid credentials & PKCE -> 200 token pair
+	// 7. POST /oauth/token with RFC 6749 §2.3.1 URL-encoded Basic Auth credentials & PKCE -> 200 token pair
 	tokForm := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
@@ -177,11 +229,11 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	}
 	tokReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokForm.Encode()))
 	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	tokReq.SetBasicAuth("gemini-web", "client-secret-xyz")
+	tokReq.SetBasicAuth(url.QueryEscape("gemini-web"), url.QueryEscape(clientSecret))
 	tokRec := httptest.NewRecorder()
 	srv.TokenHandler().ServeHTTP(tokRec, tokReq)
 	if tokRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on token exchange, got %d (%s)", tokRec.Code, tokRec.Body.String())
+		t.Fatalf("expected 200 on token exchange with URL-encoded Basic Auth, got %d (%s)", tokRec.Code, tokRec.Body.String())
 	}
 	var tokResp builtinTokenResponse
 	if err := json.Unmarshal(tokRec.Body.Bytes(), &tokResp); err != nil {
@@ -194,7 +246,7 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	// 8. Replaying the same authorization code must fail (single-use)
 	replayReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokForm.Encode()))
 	replayReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	replayReq.SetBasicAuth("gemini-web", "client-secret-xyz")
+	replayReq.SetBasicAuth("gemini-web", clientSecret)
 	replayRec := httptest.NewRecorder()
 	srv.TokenHandler().ServeHTTP(replayRec, replayReq)
 	if replayRec.Code != http.StatusBadRequest {
@@ -238,7 +290,7 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	}
 	refReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refForm.Encode()))
 	refReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	refReq.SetBasicAuth("gemini-web", "client-secret-xyz")
+	refReq.SetBasicAuth(url.QueryEscape("gemini-web"), url.QueryEscape(clientSecret))
 	refRec := httptest.NewRecorder()
 	srv.TokenHandler().ServeHTTP(refRec, refReq)
 	if refRec.Code != http.StatusOK {
@@ -255,7 +307,7 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 	// Old refresh token must now be invalid
 	oldRefReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refForm.Encode()))
 	oldRefReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	oldRefReq.SetBasicAuth("gemini-web", "client-secret-xyz")
+	oldRefReq.SetBasicAuth("gemini-web", clientSecret)
 	oldRefRec := httptest.NewRecorder()
 	srv.TokenHandler().ServeHTTP(oldRefRec, oldRefReq)
 	if oldRefRec.Code != http.StatusBadRequest {
@@ -280,6 +332,132 @@ func TestVerifyPasswordSHA256AndRateLimit(t *testing.T) {
 	}
 	if verifyPassword("wrong", shaSpec) {
 		t.Fatal("expected wrong password to fail sha256 hash")
+	}
+
+	currentNow := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
+		PublicURL:           "https://mcp.example.com",
+		MCPPath:             "/mcp",
+		ClientID:            "gemini-web",
+		AdminPassword:       shaSpec,
+		AllowedRedirectURIs: []string{"https://gemini.google.com/oauth/callback"},
+		Now:                 func() time.Time { return currentNow },
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+
+	verifier, challenge := makePKCEPair("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-rate1")
+	authQuery := url.Values{
+		"client_id":             {"gemini-web"},
+		"redirect_uri":          {"https://gemini.google.com/oauth/callback"},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	getReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), nil)
+	getRec := httptest.NewRecorder()
+	srv.AuthorizeHandler().ServeHTTP(getRec, getReq)
+	var csrfCookie *http.Cookie
+	for _, c := range getRec.Result().Cookies() {
+		if c.Name == builtinCSRFCookieName {
+			csrfCookie = c
+		}
+	}
+
+	// Exhaust builtinRateLimitMax failed login attempts from one IP
+	for i := 0; i < builtinRateLimitMax; i++ {
+		form := url.Values{
+			"client_id":             {"gemini-web"},
+			"redirect_uri":          {"https://gemini.google.com/oauth/callback"},
+			"response_type":         {"code"},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"csrf_token":            {csrfCookie.Value},
+			"password":              {"wrong"},
+			"decision":              {"approve"},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(csrfCookie)
+		req.RemoteAddr = "198.51.100.7:54321"
+		rec := httptest.NewRecorder()
+		srv.AuthorizeHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == builtinCSRFCookieName {
+				csrfCookie = c
+			}
+		}
+	}
+
+	// Next attempt from the same IP must be rate-limited with 429 + Retry-After
+	limitedForm := url.Values{
+		"client_id":             {"gemini-web"},
+		"redirect_uri":          {"https://gemini.google.com/oauth/callback"},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"csrf_token":            {csrfCookie.Value},
+		"password":              {"secret-123"},
+		"decision":              {"approve"},
+	}
+	limitedReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(limitedForm.Encode()))
+	limitedReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	limitedReq.AddCookie(csrfCookie)
+	limitedReq.RemoteAddr = "198.51.100.7:54321"
+	limitedRec := httptest.NewRecorder()
+	srv.AuthorizeHandler().ServeHTTP(limitedRec, limitedReq)
+	if limitedRec.Code != http.StatusTooManyRequests || limitedRec.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got code=%d retry=%q", limitedRec.Code, limitedRec.Header().Get("Retry-After"))
+	}
+
+	// Verify wrong PKCE code_verifier is rejected on /oauth/token
+	currentNow = currentNow.Add(builtinRateLimitWindow + time.Second)
+	for _, c := range limitedRec.Result().Cookies() {
+		if c.Name == builtinCSRFCookieName {
+			csrfCookie = c
+		}
+	}
+	limitedForm.Set("csrf_token", csrfCookie.Value)
+	okAuthReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(limitedForm.Encode()))
+	okAuthReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	okAuthReq.AddCookie(csrfCookie)
+	okAuthReq.RemoteAddr = "198.51.100.7:54321"
+	okAuthRec := httptest.NewRecorder()
+	srv.AuthorizeHandler().ServeHTTP(okAuthRec, okAuthReq)
+	if okAuthRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 after rate-limit window elapsed, got %d", okAuthRec.Code)
+	}
+	loc, _ := url.Parse(okAuthRec.Header().Get("Location"))
+	code := loc.Query().Get("code")
+
+	badPKCEForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {"gemini-web"},
+		"code":          {code},
+		"redirect_uri":  {"https://gemini.google.com/oauth/callback"},
+		"code_verifier": {verifier + "-tampered"},
+	}
+	badPKCEReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(badPKCEForm.Encode()))
+	badPKCEReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badPKCERec := httptest.NewRecorder()
+	srv.TokenHandler().ServeHTTP(badPKCERec, badPKCEReq)
+	if badPKCERec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong PKCE verifier, got %d", badPKCERec.Code)
+	}
+
+	// Verify failedLogins map stays bounded under rotating IPs
+	for i := 0; i < builtinMaxRateLimitIPs+50; i++ {
+		srv.recordFailedLogin(fmt.Sprintf("10.0.%d.%d", i/256, i%256))
+	}
+	srv.mu.Lock()
+	ipCount := len(srv.failedLogins)
+	srv.mu.Unlock()
+	if ipCount > builtinMaxRateLimitIPs {
+		t.Fatalf("expected failedLogins map to be capped at %d, got %d", builtinMaxRateLimitIPs, ipCount)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,6 +34,7 @@ const (
 	builtinMaxFormBytes    = 16 * 1024
 	builtinMaxCodes        = 128
 	builtinMaxRefresh      = 64
+	builtinMaxRateLimitIPs = 1024
 	builtinRateLimitMax    = 10
 	builtinRateLimitWindow = 15 * time.Minute
 	builtinClockSkew       = time.Minute
@@ -558,27 +560,40 @@ func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, e
 		return "", errors.New("multiple client authentication methods provided")
 	}
 
-	var clientID, clientSecret string
 	if hasBasic {
-		clientID = strings.TrimSpace(basicUser)
-		clientSecret = basicPass
-		if formID != "" && formID != clientID {
+		// RFC 6749 §2.3.1 mandates application/x-www-form-urlencoded encoding of client_id
+		// and client_secret inside HTTP Basic Auth; also accept raw values for compatibility
+		// with clients that omit form-encoding before Base64.
+		if !matchBasicCredential(strings.TrimSpace(basicUser), s.clientID) {
+			return "", errors.New("unknown client_id")
+		}
+		if formID != "" && subtle.ConstantTimeCompare([]byte(formID), []byte(s.clientID)) != 1 {
 			return "", errors.New("mismatched client_id")
 		}
-	} else {
-		clientID = formID
-		clientSecret = formSecret
+		if s.clientSecret != "" && !matchBasicCredential(basicPass, s.clientSecret) {
+			return "", errors.New("invalid client_secret")
+		}
+		return s.clientID, nil
 	}
 
-	if subtle.ConstantTimeCompare([]byte(clientID), []byte(s.clientID)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(formID), []byte(s.clientID)) != 1 {
 		return "", errors.New("unknown client_id")
 	}
 	if s.clientSecret != "" {
-		if subtle.ConstantTimeCompare([]byte(clientSecret), []byte(s.clientSecret)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(formSecret), []byte(s.clientSecret)) != 1 {
 			return "", errors.New("invalid client_secret")
 		}
 	}
-	return clientID, nil
+	return s.clientID, nil
+}
+
+func matchBasicCredential(raw, expected string) bool {
+	if decoded, err := url.QueryUnescape(raw); err == nil {
+		if subtle.ConstantTimeCompare([]byte(decoded), []byte(expected)) == 1 {
+			return true
+		}
+	}
+	return subtle.ConstantTimeCompare([]byte(raw), []byte(expected)) == 1
 }
 
 func (s *BuiltinOAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, clientID string) {
@@ -639,7 +654,9 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 	}
 	s.pruneExpiredRefreshLocked(now)
 	if ok && s.stateFile != "" {
-		_ = s.saveStateFileLocked()
+		if err := s.saveStateFileLocked(); err != nil {
+			slog.Warn("failed to persist built-in oauth state_file after rotation", "path", s.stateFile, "error", err)
+		}
 	}
 	s.mu.Unlock()
 
@@ -676,7 +693,9 @@ func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, sco
 		ExpiresAt: now.Add(s.refreshTokenTTL),
 	}
 	if s.stateFile != "" {
-		_ = s.saveStateFileLocked()
+		if err := s.saveStateFileLocked(); err != nil {
+			slog.Warn("failed to persist built-in oauth state_file", "path", s.stateFile, "error", err)
+		}
 	}
 	s.mu.Unlock()
 
@@ -864,6 +883,12 @@ func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.failedLogins[ip]; !exists && len(s.failedLogins) >= builtinMaxRateLimitIPs {
+		s.pruneFailedLoginsLocked(cutoff)
+		if len(s.failedLogins) >= builtinMaxRateLimitIPs {
+			s.evictOldestFailedLoginLocked()
+		}
+	}
 	kept := filterTimestampsAfter(s.failedLogins[ip], cutoff)
 	s.failedLogins[ip] = append(kept, now)
 }
@@ -872,6 +897,37 @@ func (s *BuiltinOAuthServer) clearFailedLogins(ip string) {
 	s.mu.Lock()
 	delete(s.failedLogins, ip)
 	s.mu.Unlock()
+}
+
+func (s *BuiltinOAuthServer) pruneFailedLoginsLocked(cutoff time.Time) {
+	for ip, list := range s.failedLogins {
+		kept := filterTimestampsAfter(list, cutoff)
+		if len(kept) == 0 {
+			delete(s.failedLogins, ip)
+		} else {
+			s.failedLogins[ip] = kept
+		}
+	}
+}
+
+func (s *BuiltinOAuthServer) evictOldestFailedLoginLocked() {
+	var oldestIP string
+	var oldestTime time.Time
+	first := true
+	for ip, list := range s.failedLogins {
+		var latest time.Time
+		if len(list) > 0 {
+			latest = list[len(list)-1]
+		}
+		if first || latest.Before(oldestTime) {
+			oldestIP = ip
+			oldestTime = latest
+			first = false
+		}
+	}
+	if !first {
+		delete(s.failedLogins, oldestIP)
+	}
 }
 
 func filterTimestampsAfter(list []time.Time, cutoff time.Time) []time.Time {

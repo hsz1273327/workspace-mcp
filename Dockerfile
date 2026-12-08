@@ -52,8 +52,8 @@ RUN apt-get update \
          git config --system --add safe.directory '*'; \
        fi \
     && useradd -m -u 10001 -s /bin/bash workspace \
-    && mkdir -p /var/log/workspace-mcp/tasks /workspaces \
-    && chown -R workspace:workspace /var/log/workspace-mcp /workspaces
+    && mkdir -p /var/log/workspace-mcp/tasks /var/lib/workspace-mcp /workspaces \
+    && chown -R workspace:workspace /var/log/workspace-mcp /var/lib/workspace-mcp /workspaces
 
 COPY --from=devcontainer-cli /usr/local/bin/node /usr/local/bin/node
 COPY --from=devcontainer-cli /usr/local/lib/node_modules/@devcontainers /usr/local/lib/node_modules/@devcontainers
