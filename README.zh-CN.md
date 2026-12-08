@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **安全默认 + 内置自部署 OAuth 2.0（零第三方服务依赖）**：本服务涉及个人开发机公网暴露，**默认强制开启鉴权**（`auth.local_dev_bypass: false`、`auth.mode: "oauth"`、`auth.oauth.provider: "builtin"`）。`workspace-mcp` 内置 `/.well-known/oauth-protected-resource`、`/.well-known/oauth-authorization-server`（RFC 8414）、`/oauth/authorize`（强制 PKCE `S256`、`redirect_uri` 精确白名单、CSRF 与按 IP 防爆破限流）及 `/oauth/token`（HS256 JWT + Refresh Token 轮换），无需任何第三方账号即可直接接入 Gemini 网页版。关闭校验（`local_dev_bypass: true`）仅允许用户显式开启且严格限定在回环地址；同时也支持外接第三方 IdP（`provider: "external"`，兼容 JWKS RS256/ES256 JWT 与 Google OAuth `ya29.xxx` 不透明 Token）或 Cloudflare Access（`mode: "cloudflare_access"` / `"both"`）。
+- **安全默认 + 内置自部署 OAuth 2.0（零第三方服务依赖）**：本服务涉及个人开发机公网暴露，**默认强制开启鉴权**（`auth.local_dev_bypass: false`、`auth.mode: "oauth"`、`auth.oauth.provider: "builtin"`）。`workspace-mcp` 内置 `/.well-known/oauth-protected-resource`、`/.well-known/oauth-authorization-server`（RFC 8414）、`/oauth/authorize`（强制 PKCE `S256`、支持精确 `allowed_redirect_uris` 与多客户端免重启 `allowed_redirect_uri_prefixes` 列表及防穿越/白名单 CSP `form-action`、CSRF 与按 IP 防爆破限流）及 `/oauth/token`（HS256 JWT + Refresh Token 轮换），无需任何第三方账号即可直接接入 Gemini 网页版、ChatGPT 等远端客户端。关闭校验（`local_dev_bypass: true`）仅允许用户显式开启且严格限定在回环地址；同时也支持外接第三方 IdP（`provider: "external"`，兼容 JWKS RS256/ES256 JWT 与 Google OAuth `ya29.xxx` 不透明 Token）或 Cloudflare Access（`mode: "cloudflare_access"` / `"both"`）。
 - **规范 `<host>/<owner>/<repo>` 布局与无点号别名**：所有仓库统一存放在 `<workspace.root>/<host>/<owner>/<repo>` 下（例如 `github.com/example-org/demo`、`gitea.example.com/team/demo`），并提供确定性的无点号工作区别名（`ws_<repo>_<hash>`），规避远端 MCP 宿主层的 URL/域名拦截；支持通过结构化免 URL 参数的 `clone_repo`（大仓库可设 `background: true`）自动拉取新仓库。
 - **控制面与运行时解耦**：统一挂载工作区父目录，`run_bash`/`start_bg` 按需检测并复用项目级 `.devcontainer/devcontainer.json`（`devcontainer up` / `devcontainer exec`），而 `run_python` 与 `run_control_cli` 始终在 DevContainer 外的控制面执行；支持 `devcontainer_control`（`status`/`rebuild`/`stop`）、空闲容器自动回收（默认 `2h`、最低 `1h`）、容器内孤儿进程精准清理与内置的 DinD Sidecar 容器化编排。
 - **多模态视觉回看与可选共享素材收件箱**：常驻只读工具 `read_image` 原生返回 MCP `ImageContent`（支持 PNG/JPEG/WebP/GIF，上限 5 MiB），便于远端 Agent 直接查看无头渲染或 UI 截图；按需配置 `assets.inbox_dir`（与 `assets.sync_url`）后动态注册 `list_inbox`、`import_asset` 与 `sync_inbox`，配合解耦且网盘厂商中立的 `rclone rcd` Sidecar（`--profile assets-sync`）完成素材同步，不在 `workspace-mcp` 内塞入网盘 CLI 或云盘凭据。
@@ -54,7 +54,7 @@ cp config.example.yaml config.yaml
 # 1. 在 .env 中设置 WORKSPACE_MCP_HOST_WORKSPACES 以及内置 OAuth 密钥环境变量：
 #    WORKSPACE_MCP_OAUTH_CLIENT_SECRET、WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD、WORKSPACE_MCP_OAUTH_SIGNING_SECRET
 # 2. 在 config.yaml 中将 server.listen_addr 改为 "0.0.0.0:8080"，在 server.allowed_hosts 中加入公网域名，
-#    填写 auth.oauth.public_url 与 auth.oauth.builtin.allowed_redirect_uris（粘贴客户端重定向 URI）
+#    填写 auth.oauth.public_url，并配置 auth.oauth.builtin.allowed_redirect_uri_prefixes（或精确 allowed_redirect_uris）
 docker compose -f docker-compose.example.yml up -d
 ```
 
@@ -63,7 +63,7 @@ docker compose -f docker-compose.example.yml up -d
 ```bash
 # 从 GitHub Releases 下载并解压对应平台的压缩包
 cp config.example.yaml config.yaml
-# 注入内置 OAuth 密钥环境变量，修改 config.yaml 中的 workspace.root、auth.oauth.public_url 与 allowed_redirect_uris 后启动：
+# 注入内置 OAuth 密钥环境变量，修改 config.yaml 中的 workspace.root、auth.oauth.public_url 与 allowed_redirect_uri_prefixes（或 allowed_redirect_uris）后启动：
 ./workspace-mcp -config ./config.yaml
 ```
 

@@ -6,7 +6,7 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 
 ## Core Capabilities
 
-- **Secure-by-Default Built-In OAuth 2.0 (Zero Third-Party Dependencies)**: Exposing a personal machine to the public internet requires authentication out of the box—`auth.local_dev_bypass` defaults to `false`, `auth.mode` defaults to `"oauth"`, and `auth.oauth.provider` defaults to `"builtin"`. `workspace-mcp` serves `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` (RFC 8414), `/oauth/authorize` (mandatory PKCE `S256`, exact `redirect_uri` allowlist, CSRF + per-IP brute-force rate limiting), and `/oauth/token` (HS256 JWTs + refresh token rotation), so remote clients like Gemini Web connect directly with zero external IdP accounts. Skipping auth (`local_dev_bypass: true`) is strictly an explicit opt-in restricted to loopback addresses. External third-party IdPs (`provider: "external"`, supporting both JWKS RS256/ES256 JWTs and Google OAuth `ya29.xxx` opaque tokens) and Cloudflare Access (`mode: "cloudflare_access"` or `"both"`) are also supported.
+- **Secure-by-Default Built-In OAuth 2.0 (Zero Third-Party Dependencies)**: Exposing a personal machine to the public internet requires authentication out of the box—`auth.local_dev_bypass` defaults to `false`, `auth.mode` defaults to `"oauth"`, and `auth.oauth.provider` defaults to `"builtin"`. `workspace-mcp` serves `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` (RFC 8414), `/oauth/authorize` (mandatory PKCE `S256`, exact `allowed_redirect_uris` and/or trusted `allowed_redirect_uri_prefixes` lists with strict traversal guards and whitelisted CSP `form-action` origins, CSRF + per-IP brute-force rate limiting), and `/oauth/token` (HS256 JWTs + refresh token rotation), so remote clients like Gemini Web or ChatGPT connect directly with zero external IdP accounts. Skipping auth (`local_dev_bypass: true`) is strictly an explicit opt-in restricted to loopback addresses. External third-party IdPs (`provider: "external"`, supporting both JWKS RS256/ES256 JWTs and Google OAuth `ya29.xxx` opaque tokens) and Cloudflare Access (`mode: "cloudflare_access"` or `"both"`) are also supported.
 - **Canonical `<host>/<owner>/<repo>` Layout & Dot-Free Aliases**: Organizes all repositories under `<workspace.root>/<host>/<owner>/<repo>` (for example, `github.com/example-org/demo` and `gitea.example.com/team/demo`) and exposes deterministic dot-free workspace aliases (`ws_<repo>_<hash>`) so remote MCP hosts do not trigger URL/domain filters; supports zero-touch remote onboarding via structured URL-free `clone_repo` (with `background: true` for large repos).
 - **Decoupled Control Plane & Runtime**: Mounts a single parent workspaces directory and reuses project-level `.devcontainer/devcontainer.json` on demand (`devcontainer up` / `devcontainer exec`) for `run_bash`/`start_bg`, while keeping `run_python` and `run_control_cli` on the control plane outside DevContainers; supports `devcontainer_control` (`status`/`rebuild`/`stop`), idle container reclamation (default `2h`, min `1h`), in-container orphan process cleanup, and a built-in isolated DinD sidecar Compose stack.
 - **Multimodal Visual Inspection & Optional Shared Assets Inbox**: Always-registered `read_image` returns native MCP `ImageContent` (PNG/JPEG/WebP/GIF up to 5 MiB) for visual verification (such as headless UI or game screenshots); optionally configure `assets.inbox_dir` (and `assets.sync_url`) to conditionally register `list_inbox`, `import_asset`, and `sync_inbox` backed by a decoupled, cloud-provider-agnostic `rclone rcd` sidecar (`--profile assets-sync`) without bundling cloud CLIs or OAuth tokens into `workspace-mcp`.
@@ -54,7 +54,7 @@ cp config.example.yaml config.yaml
 # 1. In .env: set WORKSPACE_MCP_HOST_WORKSPACES and built-in OAuth secrets:
 #    WORKSPACE_MCP_OAUTH_CLIENT_SECRET, WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD, WORKSPACE_MCP_OAUTH_SIGNING_SECRET
 # 2. In config.yaml: set server.listen_addr to "0.0.0.0:8080", add your public domain to server.allowed_hosts,
-#    set auth.oauth.public_url, and paste your MCP client's redirect URI into auth.oauth.builtin.allowed_redirect_uris.
+#    set auth.oauth.public_url, and configure auth.oauth.builtin.allowed_redirect_uri_prefixes (or exact allowed_redirect_uris).
 docker compose -f docker-compose.example.yml up -d
 ```
 
@@ -64,7 +64,7 @@ docker compose -f docker-compose.example.yml up -d
 # Download and extract the archive for your platform from GitHub Releases
 cp config.example.yaml config.yaml
 # Set WORKSPACE_MCP_OAUTH_CLIENT_SECRET, WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD, and WORKSPACE_MCP_OAUTH_SIGNING_SECRET,
-# edit workspace.root and auth.oauth.public_url / allowed_redirect_uris in config.yaml, then run:
+# edit workspace.root and auth.oauth.public_url / allowed_redirect_uri_prefixes (or allowed_redirect_uris) in config.yaml, then run:
 ./workspace-mcp -config ./config.yaml
 ```
 
