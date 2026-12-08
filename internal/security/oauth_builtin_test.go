@@ -59,7 +59,7 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 		t.Fatal("expected non-ephemeral signing secret")
 	}
 
-	const wantCSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://gemini.google.com https://oauth-redirect.googleusercontent.com; frame-ancestors 'none'"
+	const wantCSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
 
 	// 1. RFC 8414 metadata
 	metaReq := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
@@ -625,7 +625,7 @@ func TestBuiltinOAuthRedirectURIPrefixAllowlistAndCSP(t *testing.T) {
 	}
 
 	_, challenge := makePKCEPair("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-pref1")
-	const wantCSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com https://oauth-redirect.googleusercontent.com; frame-ancestors 'none'"
+	const wantCSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
 
 	// Matching Gemini & ChatGPT callback URIs succeed without restarting
 	for _, okURI := range []string{
@@ -672,5 +672,172 @@ func TestBuiltinOAuthRedirectURIPrefixAllowlistAndCSP(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for disallowed/traversal URI %q, got %d", badURI, rec.Code)
 		}
+	}
+}
+
+func TestBuiltinOAuthMultiClientIsolationAndContextTelemetry(t *testing.T) {
+	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
+		PublicURL:     "https://mcp.example.com",
+		MCPPath:       "/mcp",
+		AdminPassword: "owner-pass",
+		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
+		Clients: []BuiltinOAuthClient{
+			{
+				ClientID:                   "gemini-web",
+				ClientSecret:               "gemini+secret/1==",
+				AllowedRedirectURIPrefixes: []string{"https://oauth-redirect.googleusercontent.com/r/"},
+			},
+			{
+				ClientID:                   "chatgpt-web",
+				ClientSecret:               "chatgpt+secret/2==",
+				AllowedRedirectURIPrefixes: []string{"https://chatgpt.com/connector_platform_oauth_redirect/"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer multi-client: %v", err)
+	}
+
+	verifier, challenge := makePKCEPair("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-multi")
+
+	// Cross-client redirect_uri must be rejected (gemini-web cannot use chatgpt-web's redirect)
+	crossRedir := url.Values{
+		"client_id":             {"gemini-web"},
+		"redirect_uri":          {"https://chatgpt.com/connector_platform_oauth_redirect/abc"},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	crossRec := httptest.NewRecorder()
+	srv.AuthorizeHandler().ServeHTTP(crossRec, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+crossRedir.Encode(), nil))
+	if crossRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when gemini-web uses chatgpt-web redirect URI, got %d", crossRec.Code)
+	}
+
+	// Authorize gemini-web
+	gemURI := "https://oauth-redirect.googleusercontent.com/r/conn-1"
+	gemQ := url.Values{
+		"client_id":             {"gemini-web"},
+		"redirect_uri":          {gemURI},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	getRec := httptest.NewRecorder()
+	srv.AuthorizeHandler().ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+gemQ.Encode(), nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on gemini-web GET /oauth/authorize, got %d", getRec.Code)
+	}
+	if strings.Contains(getRec.Header().Get("Content-Security-Policy"), "form-action") {
+		t.Fatalf("CSP must omit form-action for Chromium multi-hop redirects, got %q", getRec.Header().Get("Content-Security-Policy"))
+	}
+	var csrf *http.Cookie
+	for _, c := range getRec.Result().Cookies() {
+		if c.Name == builtinCSRFCookieName {
+			csrf = c
+		}
+	}
+	postForm := url.Values{
+		"client_id":             {"gemini-web"},
+		"redirect_uri":          {gemURI},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"csrf_token":            {csrf.Value},
+		"password":              {"owner-pass"},
+		"decision":              {"approve"},
+	}
+	postReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(postForm.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.AddCookie(csrf)
+	postRec := httptest.NewRecorder()
+	srv.AuthorizeHandler().ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 on gemini-web approve, got %d", postRec.Code)
+	}
+	loc, _ := url.Parse(postRec.Header().Get("Location"))
+	code := loc.Query().Get("code")
+
+	// chatgpt-web credentials cannot redeem gemini-web's authorization code
+	wrongClientForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {gemURI},
+		"code_verifier": {verifier},
+	}
+	wrongClientReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(wrongClientForm.Encode()))
+	wrongClientReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	wrongClientReq.SetBasicAuth("chatgpt-web", "chatgpt+secret/2==")
+	wrongClientRec := httptest.NewRecorder()
+	srv.TokenHandler().ServeHTTP(wrongClientRec, wrongClientReq)
+	if wrongClientRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when chatgpt-web tries to redeem gemini-web code, got %d", wrongClientRec.Code)
+	}
+
+	// Mint a fresh code for chatgpt-web and verify context client_id attribution in Middleware
+	gptURI := "https://chatgpt.com/connector_platform_oauth_redirect/sess-9"
+	gptQ := url.Values{
+		"client_id":             {"chatgpt-web"},
+		"redirect_uri":          {gptURI},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	getRec2 := httptest.NewRecorder()
+	srv.AuthorizeHandler().ServeHTTP(getRec2, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+gptQ.Encode(), nil))
+	var csrf2 *http.Cookie
+	for _, c := range getRec2.Result().Cookies() {
+		if c.Name == builtinCSRFCookieName {
+			csrf2 = c
+		}
+	}
+	postForm2 := url.Values{
+		"client_id":             {"chatgpt-web"},
+		"redirect_uri":          {gptURI},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"csrf_token":            {csrf2.Value},
+		"password":              {"owner-pass"},
+		"decision":              {"approve"},
+	}
+	postReq2 := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(postForm2.Encode()))
+	postReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq2.AddCookie(csrf2)
+	postRec2 := httptest.NewRecorder()
+	srv.AuthorizeHandler().ServeHTTP(postRec2, postReq2)
+	loc2, _ := url.Parse(postRec2.Header().Get("Location"))
+	code2 := loc2.Query().Get("code")
+
+	tokForm2 := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code2},
+		"redirect_uri":  {gptURI},
+		"code_verifier": {verifier},
+	}
+	tokReq2 := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokForm2.Encode()))
+	tokReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq2.SetBasicAuth(url.QueryEscape("chatgpt-web"), url.QueryEscape("chatgpt+secret/2=="))
+	tokRec2 := httptest.NewRecorder()
+	srv.TokenHandler().ServeHTTP(tokRec2, tokReq2)
+	if tokRec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on chatgpt-web token exchange, got %d (%s)", tokRec2.Code, tokRec2.Body.String())
+	}
+	var tokResp builtinTokenResponse
+	if err := json.Unmarshal(tokRec2.Body.Bytes(), &tokResp); err != nil {
+		t.Fatalf("decode token response: %v", err)
+	}
+
+	var seenClientID string
+	protected := srv.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenClientID = OAuthClientIDFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+	mcpReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	mcpReq.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
+	mcpRec := httptest.NewRecorder()
+	protected.ServeHTTP(mcpRec, mcpReq)
+	if mcpRec.Code != http.StatusOK || seenClientID != "chatgpt-web" {
+		t.Fatalf("expected 200 and context client_id=chatgpt-web, got code=%d client_id=%q", mcpRec.Code, seenClientID)
 	}
 }
