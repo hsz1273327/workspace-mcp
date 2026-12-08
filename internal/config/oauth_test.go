@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -161,6 +163,51 @@ func TestBuiltinOAuthConfigValidationAndEnvOverrides(t *testing.T) {
 		}
 		if len(cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes) != 2 {
 			t.Fatalf("unexpected allowed_redirect_uri_prefixes: %+v", cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes)
+		}
+	})
+
+	t.Run("builtin oauth supports multiple clients map in YAML with per-client and inherited redirects", func(t *testing.T) {
+		yamlContent := `
+workspace:
+  root: "/workspaces"
+auth:
+  local_dev_bypass: false
+  mode: "oauth"
+  oauth:
+    provider: "builtin"
+    public_url: "https://mcp.example.com"
+    builtin:
+      admin_password_env: "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD"
+      allowed_redirect_uri_prefixes:
+        - "https://fallback.example.com/cb/"
+      clients:
+        gemini-web:
+          client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
+          allowed_redirect_uri_prefixes:
+            - "https://oauth-redirect.googleusercontent.com/r/"
+        chatgpt-web:
+          client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
+          allowed_redirect_uri_prefixes:
+            - "https://chatgpt.com/connector_platform_oauth_redirect/"
+        local-cli:
+          client_secret_env: ""
+`
+		cfgPath := filepath.Join(t.TempDir(), "multi-client.yaml")
+		if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+			t.Fatalf("write temp yaml: %v", err)
+		}
+		cfg, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load multi-client yaml failed: %v", err)
+		}
+		if len(cfg.Auth.OAuth.Builtin.Clients) != 3 {
+			t.Fatalf("expected 3 builtin clients, got %d", len(cfg.Auth.OAuth.Builtin.Clients))
+		}
+		if cfg.Auth.OAuth.Builtin.Clients["gemini-web"].ClientSecretEnv != "WORKSPACE_MCP_OAUTH_GEMINI_SECRET" {
+			t.Fatalf("unexpected gemini-web client config: %+v", cfg.Auth.OAuth.Builtin.Clients["gemini-web"])
+		}
+		if len(cfg.Auth.OAuth.Builtin.Clients["chatgpt-web"].AllowedRedirectURIPrefixes) != 1 {
+			t.Fatalf("unexpected chatgpt-web prefixes: %+v", cfg.Auth.OAuth.Builtin.Clients["chatgpt-web"])
 		}
 	})
 }

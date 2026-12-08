@@ -62,6 +62,17 @@ auth:
       #   - "https://oauth-redirect.googleusercontent.com/r/"
       # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES
       allowed_redirect_uri_prefixes: []
+      # 可选：多客户端配置（按 client_id 为键；配置后替代上方单 client_id，用于多平台独立密钥、独立回调白名单与按 client_id 用量日志统计）
+      # 未在单个客户端下配置回调白名单时，自动继承上方 allowed_redirect_uris / allowed_redirect_uri_prefixes。
+      clients: {}
+      #   gemini-web:
+      #     client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
+      #     allowed_redirect_uri_prefixes:
+      #       - "https://oauth-redirect.googleusercontent.com/r/"
+      #   chatgpt-web:
+      #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
+      #     allowed_redirect_uri_prefixes:
+      #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
       # Access Token 有效期（默认 "1h"，上限 "24h"）
       # 环境变量覆盖: WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL
       access_token_ttl: "1h"

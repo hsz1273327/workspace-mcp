@@ -20,7 +20,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,7 +41,35 @@ const (
 	builtinClockSkew       = time.Minute
 )
 
+type oauthClientIDContextKey struct{}
+
+// WithOAuthClientID attaches an authenticated built-in OAuth client_id to ctx.
+func WithOAuthClientID(ctx context.Context, clientID string) context.Context {
+	return context.WithValue(ctx, oauthClientIDContextKey{}, clientID)
+}
+
+// OAuthClientIDFromContext returns the authenticated built-in OAuth client_id from ctx, if present.
+func OAuthClientIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(oauthClientIDContextKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// BuiltinOAuthClient defines an individual registered OAuth 2.0 client.
+type BuiltinOAuthClient struct {
+	ClientID                   string
+	ClientSecret               string
+	AllowedRedirectURIs        []string
+	AllowedRedirectURIPrefixes []string
+}
+
 // BuiltinOAuthOptions configures the self-hosted single-user OAuth 2.0 Authorization Server.
+// Provide either Clients (for multiple platform-specific client_id/secret pairs) or the
+// legacy single-client fields (ClientID/ClientSecret/AllowedRedirectURIs/AllowedRedirectURIPrefixes).
 type BuiltinOAuthOptions struct {
 	PublicURL                  string
 	MCPPath                    string
@@ -52,11 +79,19 @@ type BuiltinOAuthOptions struct {
 	SigningSecret              []byte
 	AllowedRedirectURIs        []string
 	AllowedRedirectURIPrefixes []string
+	Clients                    []BuiltinOAuthClient
 	ScopesSupported            []string
 	AccessTokenTTL             time.Duration
 	RefreshTokenTTL            time.Duration
 	StateFile                  string
 	Now                        func() time.Time
+}
+
+type registeredOAuthClient struct {
+	clientID                string
+	clientSecret            string
+	allowedRedirects        map[string]struct{}
+	allowedRedirectPrefixes []redirectPrefixRule
 }
 
 type redirectPrefixRule struct {
@@ -123,22 +158,18 @@ type builtinJWTClaims struct {
 // and Bearer Resource Server verifier (RFC 8414 + OAuth 2.1 Authorization Code + mandatory PKCE S256
 // + refresh token rotation).
 type BuiltinOAuthServer struct {
-	publicURL               string
-	resourceURL             string
-	resourceMetaURL         string
-	clientID                string
-	clientSecret            string
-	adminPassword           string
-	signingSecret           []byte
-	ephemeralSigning        bool
-	allowedRedirects        map[string]struct{}
-	allowedRedirectPrefixes []redirectPrefixRule
-	allowedRedirectOrigins  []string
-	scopesSupported         []string
-	accessTokenTTL          time.Duration
-	refreshTokenTTL         time.Duration
-	stateFile               string
-	nowFunc                 func() time.Time
+	publicURL        string
+	resourceURL      string
+	resourceMetaURL  string
+	clients          []*registeredOAuthClient
+	adminPassword    string
+	signingSecret    []byte
+	ephemeralSigning bool
+	scopesSupported  []string
+	accessTokenTTL   time.Duration
+	refreshTokenTTL  time.Duration
+	stateFile        string
+	nowFunc          func() time.Time
 
 	mu            sync.Mutex
 	codes         map[string]authCodeRecord
@@ -226,47 +257,67 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 		mcpPath = "/" + mcpPath
 	}
 
-	clientID := strings.TrimSpace(opts.ClientID)
-	if clientID == "" {
-		return nil, errors.New("client_id is required for built-in OAuth server")
-	}
 	if opts.AdminPassword == "" {
 		return nil, errors.New("admin password is required for built-in OAuth server")
 	}
 
-	allowedRedirects := make(map[string]struct{}, len(opts.AllowedRedirectURIs))
-	allowedRedirectPrefixes := make([]redirectPrefixRule, 0, len(opts.AllowedRedirectURIPrefixes))
-	originSet := make(map[string]struct{}, len(opts.AllowedRedirectURIs)+len(opts.AllowedRedirectURIPrefixes))
-	for _, u := range opts.AllowedRedirectURIs {
-		if trimmed := strings.TrimSpace(u); trimmed != "" {
-			allowedRedirects[trimmed] = struct{}{}
-			if origin := extractRedirectOrigin(trimmed); origin != "" {
-				originSet[origin] = struct{}{}
+	rawClients := opts.Clients
+	if len(rawClients) == 0 {
+		rawClients = []BuiltinOAuthClient{{
+			ClientID:                   opts.ClientID,
+			ClientSecret:               opts.ClientSecret,
+			AllowedRedirectURIs:        opts.AllowedRedirectURIs,
+			AllowedRedirectURIPrefixes: opts.AllowedRedirectURIPrefixes,
+		}}
+	}
+
+	registeredClients := make([]*registeredOAuthClient, 0, len(rawClients))
+	seenClientIDs := make(map[string]struct{}, len(rawClients))
+	for _, rc := range rawClients {
+		cid := strings.TrimSpace(rc.ClientID)
+		if cid == "" {
+			return nil, errors.New("client_id is required for built-in OAuth server")
+		}
+		if _, dup := seenClientIDs[cid]; dup {
+			return nil, fmt.Errorf("duplicate built-in OAuth client_id %q", cid)
+		}
+		seenClientIDs[cid] = struct{}{}
+
+		uris := rc.AllowedRedirectURIs
+		prefixes := rc.AllowedRedirectURIPrefixes
+		if len(uris) == 0 && len(prefixes) == 0 {
+			uris = opts.AllowedRedirectURIs
+			prefixes = opts.AllowedRedirectURIPrefixes
+		}
+
+		allowedRedirects := make(map[string]struct{}, len(uris))
+		for _, u := range uris {
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				allowedRedirects[trimmed] = struct{}{}
 			}
 		}
-	}
-	for _, rawPrefix := range opts.AllowedRedirectURIPrefixes {
-		trimmed := strings.TrimSpace(rawPrefix)
-		if trimmed == "" {
-			continue
+		allowedPrefixes := make([]redirectPrefixRule, 0, len(prefixes))
+		for _, rawPrefix := range prefixes {
+			trimmed := strings.TrimSpace(rawPrefix)
+			if trimmed == "" {
+				continue
+			}
+			rule, err := parseRedirectPrefixRule(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("client %q invalid allowed_redirect_uri_prefixes entry %q: %w", cid, rawPrefix, err)
+			}
+			allowedPrefixes = append(allowedPrefixes, rule)
 		}
-		rule, err := parseRedirectPrefixRule(trimmed)
-		if err != nil {
-			return nil, fmt.Errorf("invalid allowed_redirect_uri_prefixes entry %q: %w", rawPrefix, err)
+		if len(allowedRedirects) == 0 && len(allowedPrefixes) == 0 {
+			return nil, fmt.Errorf("client %q requires at least one allowed_redirect_uris or allowed_redirect_uri_prefixes entry", cid)
 		}
-		allowedRedirectPrefixes = append(allowedRedirectPrefixes, rule)
-		if origin := extractRedirectOrigin(trimmed); origin != "" {
-			originSet[origin] = struct{}{}
-		}
+		registeredClients = append(registeredClients, &registeredOAuthClient{
+			clientID:                cid,
+			clientSecret:            rc.ClientSecret,
+			allowedRedirects:        allowedRedirects,
+			allowedRedirectPrefixes: allowedPrefixes,
+		})
 	}
-	if len(allowedRedirects) == 0 && len(allowedRedirectPrefixes) == 0 {
-		return nil, errors.New("at least one allowed_redirect_uris or allowed_redirect_uri_prefixes entry is required for built-in OAuth server")
-	}
-	allowedRedirectOrigins := make([]string, 0, len(originSet))
-	for origin := range originSet {
-		allowedRedirectOrigins = append(allowedRedirectOrigins, origin)
-	}
-	sort.Strings(allowedRedirectOrigins)
 
 	signingSecret := append([]byte(nil), opts.SigningSecret...)
 	ephemeral := false
@@ -303,25 +354,21 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 	}
 
 	srv := &BuiltinOAuthServer{
-		publicURL:               publicURL,
-		resourceURL:             publicURL + mcpPath,
-		resourceMetaURL:         publicURL + wellKnownOAuthPR,
-		clientID:                clientID,
-		clientSecret:            opts.ClientSecret,
-		adminPassword:           opts.AdminPassword,
-		signingSecret:           signingSecret,
-		ephemeralSigning:        ephemeral,
-		allowedRedirects:        allowedRedirects,
-		allowedRedirectPrefixes: allowedRedirectPrefixes,
-		allowedRedirectOrigins:  allowedRedirectOrigins,
-		scopesSupported:         scopes,
-		accessTokenTTL:          accessTTL,
-		refreshTokenTTL:         refreshTTL,
-		stateFile:               strings.TrimSpace(opts.StateFile),
-		nowFunc:                 nowFunc,
-		codes:                   make(map[string]authCodeRecord),
-		refreshTokens:           make(map[string]refreshTokenRecord),
-		failedLogins:            make(map[string][]time.Time),
+		publicURL:        publicURL,
+		resourceURL:      publicURL + mcpPath,
+		resourceMetaURL:  publicURL + wellKnownOAuthPR,
+		clients:          registeredClients,
+		adminPassword:    opts.AdminPassword,
+		signingSecret:    signingSecret,
+		ephemeralSigning: ephemeral,
+		scopesSupported:  scopes,
+		accessTokenTTL:   accessTTL,
+		refreshTokenTTL:  refreshTTL,
+		stateFile:        strings.TrimSpace(opts.StateFile),
+		nowFunc:          nowFunc,
+		codes:            make(map[string]authCodeRecord),
+		refreshTokens:    make(map[string]refreshTokenRecord),
+		failedLogins:     make(map[string][]time.Time),
 	}
 
 	if srv.stateFile != "" {
@@ -346,9 +393,20 @@ func (s *BuiltinOAuthServer) ResourceMetadataURL() string {
 
 // AuthorizationServerMetadataHandler serves RFC 8414 /.well-known/oauth-authorization-server metadata.
 func (s *BuiltinOAuthServer) AuthorizationServerMetadataHandler() http.Handler {
-	authMethods := []string{"none"}
-	if s.clientSecret != "" {
-		authMethods = []string{"client_secret_basic", "client_secret_post"}
+	var hasConfidential, hasPublic bool
+	for _, c := range s.clients {
+		if c.clientSecret != "" {
+			hasConfidential = true
+		} else {
+			hasPublic = true
+		}
+	}
+	authMethods := make([]string, 0, 3)
+	if hasConfidential {
+		authMethods = append(authMethods, "client_secret_basic", "client_secret_post")
+	}
+	if hasPublic || len(authMethods) == 0 {
+		authMethods = append(authMethods, "none")
 	}
 	meta := builtinAuthServerMetadata{
 		Issuer:                            s.publicURL,
@@ -377,7 +435,7 @@ func (s *BuiltinOAuthServer) AuthorizationServerMetadataHandler() http.Handler {
 // AuthorizeHandler serves GET (login/consent page) and POST (credential verification + code issuance) on /oauth/authorize.
 func (s *BuiltinOAuthServer) AuthorizeHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		setOAuthSecurityHeaders(w, s.allowedRedirectOrigins...)
+		setOAuthSecurityHeaders(w)
 
 		switch r.Method {
 		case http.MethodGet:
@@ -545,6 +603,7 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 	if state != "" {
 		qp.Set("state", state)
 	}
+	slog.Info("built-in oauth authorization approved", "client_id", clientID)
 	target.RawQuery = qp.Encode()
 	http.Redirect(w, r, target.String(), http.StatusFound)
 }
@@ -569,7 +628,7 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 
 		clientID, err := s.authenticateTokenClient(r)
 		if err != nil {
-			if s.clientSecret != "" {
+			if s.hasConfidentialClient() {
 				w.Header().Set("WWW-Authenticate", `Basic realm="workspace-mcp"`)
 			}
 			writeOAuthTokenError(w, http.StatusUnauthorized, "invalid_client", err.Error())
@@ -588,6 +647,36 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 	})
 }
 
+func (s *BuiltinOAuthServer) hasConfidentialClient() bool {
+	for _, c := range s.clients {
+		if c.clientSecret != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *BuiltinOAuthServer) findClient(clientID string) *registeredOAuthClient {
+	var matched *registeredOAuthClient
+	for _, c := range s.clients {
+		if subtle.ConstantTimeCompare([]byte(clientID), []byte(c.clientID)) == 1 {
+			matched = c
+		}
+	}
+	return matched
+}
+
+func (s *BuiltinOAuthServer) findClientBasic(rawBasicUser string) *registeredOAuthClient {
+	trimmed := strings.TrimSpace(rawBasicUser)
+	var matched *registeredOAuthClient
+	for _, c := range s.clients {
+		if matchBasicCredential(trimmed, c.clientID) {
+			matched = c
+		}
+	}
+	return matched
+}
+
 func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, error) {
 	basicUser, basicPass, hasBasic := r.BasicAuth()
 	formID := strings.TrimSpace(r.PostFormValue("client_id"))
@@ -601,27 +690,29 @@ func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, e
 		// RFC 6749 §2.3.1 mandates application/x-www-form-urlencoded encoding of client_id
 		// and client_secret inside HTTP Basic Auth; also accept raw values for compatibility
 		// with clients that omit form-encoding before Base64.
-		if !matchBasicCredential(strings.TrimSpace(basicUser), s.clientID) {
+		client := s.findClientBasic(basicUser)
+		if client == nil {
 			return "", errors.New("unknown client_id")
 		}
-		if formID != "" && subtle.ConstantTimeCompare([]byte(formID), []byte(s.clientID)) != 1 {
+		if formID != "" && subtle.ConstantTimeCompare([]byte(formID), []byte(client.clientID)) != 1 {
 			return "", errors.New("mismatched client_id")
 		}
-		if s.clientSecret != "" && !matchBasicCredential(basicPass, s.clientSecret) {
+		if client.clientSecret != "" && !matchBasicCredential(basicPass, client.clientSecret) {
 			return "", errors.New("invalid client_secret")
 		}
-		return s.clientID, nil
+		return client.clientID, nil
 	}
 
-	if subtle.ConstantTimeCompare([]byte(formID), []byte(s.clientID)) != 1 {
+	client := s.findClient(formID)
+	if client == nil {
 		return "", errors.New("unknown client_id")
 	}
-	if s.clientSecret != "" {
-		if subtle.ConstantTimeCompare([]byte(formSecret), []byte(s.clientSecret)) != 1 {
+	if client.clientSecret != "" {
+		if subtle.ConstantTimeCompare([]byte(formSecret), []byte(client.clientSecret)) != 1 {
 			return "", errors.New("invalid client_secret")
 		}
 	}
-	return s.clientID, nil
+	return client.clientID, nil
 }
 
 func matchBasicCredential(raw, expected string) bool {
@@ -736,6 +827,7 @@ func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, sco
 	}
 	s.mu.Unlock()
 
+	slog.Info("built-in oauth token pair issued", "client_id", clientID, "scope", scope)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(builtinTokenResponse{
@@ -780,62 +872,68 @@ func (s *BuiltinOAuthServer) signAccessToken(clientID, scope string, now time.Ti
 
 // VerifyToken validates an HS256 JWT access token minted by this BuiltinOAuthServer.
 func (s *BuiltinOAuthServer) VerifyToken(_ context.Context, rawToken string) error {
+	_, err := s.verifyAndParseToken(rawToken)
+	return err
+}
+
+func (s *BuiltinOAuthServer) verifyAndParseToken(rawToken string) (*builtinJWTClaims, error) {
 	parts := strings.Split(rawToken, ".")
 	if len(parts) != 3 {
-		return errors.New("malformed jwt")
+		return nil, errors.New("malformed jwt")
 	}
 	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return fmt.Errorf("decode header: %w", err)
+		return nil, fmt.Errorf("decode header: %w", err)
 	}
 	var hdr builtinJWTHeader
 	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
-		return fmt.Errorf("unmarshal header: %w", err)
+		return nil, fmt.Errorf("unmarshal header: %w", err)
 	}
 	if hdr.Alg != "HS256" {
-		return fmt.Errorf("unsupported jwt alg %q", hdr.Alg)
+		return nil, fmt.Errorf("unsupported jwt alg %q", hdr.Alg)
 	}
 
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return fmt.Errorf("decode signature: %w", err)
+		return nil, fmt.Errorf("decode signature: %w", err)
 	}
 	signingInput := parts[0] + "." + parts[1]
 	mac := hmac.New(sha256.New, s.signingSecret)
 	mac.Write([]byte(signingInput))
 	if !hmac.Equal(sigBytes, mac.Sum(nil)) {
-		return errors.New("invalid jwt signature")
+		return nil, errors.New("invalid jwt signature")
 	}
 
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return fmt.Errorf("decode payload: %w", err)
+		return nil, fmt.Errorf("decode payload: %w", err)
 	}
 	var claims builtinJWTClaims
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return fmt.Errorf("unmarshal claims: %w", err)
+		return nil, fmt.Errorf("unmarshal claims: %w", err)
 	}
 	if strings.TrimRight(claims.Iss, "/") != s.publicURL {
-		return fmt.Errorf("jwt issuer mismatch: got %q", claims.Iss)
+		return nil, fmt.Errorf("jwt issuer mismatch: got %q", claims.Iss)
 	}
 	if claims.Aud != s.resourceURL && claims.Aud != s.publicURL {
-		return errors.New("jwt audience mismatch")
+		return nil, errors.New("jwt audience mismatch")
 	}
-	if claims.Sub != builtinOAuthSubject {
-		return errIdentityForbidden
+	if claims.Sub != builtinOAuthSubject || s.findClient(claims.ClientID) == nil {
+		return nil, errIdentityForbidden
 	}
 
 	now := s.nowFunc()
 	if claims.Exp == 0 || now.After(time.Unix(claims.Exp, 0).Add(builtinClockSkew)) {
-		return errors.New("jwt expired")
+		return nil, errors.New("jwt expired")
 	}
 	if claims.Nbf != 0 && now.Add(builtinClockSkew).Before(time.Unix(claims.Nbf, 0)) {
-		return errors.New("jwt not yet valid")
+		return nil, errors.New("jwt not yet valid")
 	}
-	return nil
+	return &claims, nil
 }
 
-// Middleware enforces Bearer authentication using tokens issued by this BuiltinOAuthServer.
+// Middleware enforces Bearer authentication using tokens issued by this BuiltinOAuthServer
+// and propagates the authenticated client_id via request context for telemetry and future RBAC.
 func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := extractBearerToken(r)
@@ -843,7 +941,8 @@ func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 			writeUnauthorized(w, s.resourceMetaURL, "missing Bearer access token")
 			return
 		}
-		if err := s.VerifyToken(r.Context(), token); err != nil {
+		claims, err := s.verifyAndParseToken(token)
+		if err != nil {
 			if errors.Is(err, errIdentityForbidden) {
 				writeForbidden(w, err.Error())
 				return
@@ -851,30 +950,36 @@ func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 			writeUnauthorized(w, s.resourceMetaURL, "invalid Bearer access token")
 			return
 		}
-		next.ServeHTTP(w, r)
+		slog.Info("built-in oauth request authenticated",
+			"client_id", claims.ClientID,
+			"method", r.Method,
+			"path", r.URL.Path,
+		)
+		next.ServeHTTP(w, r.WithContext(WithOAuthClientID(r.Context(), claims.ClientID)))
 	})
 }
 
 func (s *BuiltinOAuthServer) validateAuthorizeBaseParams(clientID, redirectURI string) error {
-	if subtle.ConstantTimeCompare([]byte(clientID), []byte(s.clientID)) != 1 {
+	client := s.findClient(clientID)
+	if client == nil {
 		return errors.New("invalid client_id")
 	}
-	if !s.isRedirectURIAllowed(redirectURI) {
-		return errors.New("redirect_uri is not in allowed_redirect_uris or allowed_redirect_uri_prefixes")
+	if !client.isRedirectURIAllowed(redirectURI) {
+		return errors.New("redirect_uri is not allowed for this client_id")
 	}
 	return nil
 }
 
-func (s *BuiltinOAuthServer) isRedirectURIAllowed(redirectURI string) bool {
-	if _, ok := s.allowedRedirects[redirectURI]; ok {
+func (c *registeredOAuthClient) isRedirectURIAllowed(redirectURI string) bool {
+	if _, ok := c.allowedRedirects[redirectURI]; ok {
 		return true
 	}
-	if len(s.allowedRedirectPrefixes) == 0 || redirectURI == "" {
+	if len(c.allowedRedirectPrefixes) == 0 || redirectURI == "" {
 		return false
 	}
 	for i := 0; i < len(redirectURI); i++ {
-		c := redirectURI[i]
-		if c <= 0x20 || c == 0x7f || c == '"' || c == '\\' || c == '*' {
+		b := redirectURI[i]
+		if b <= 0x20 || b == 0x7f || b == '"' || b == '\\' || b == '*' {
 			return false
 		}
 	}
@@ -887,7 +992,7 @@ func (s *BuiltinOAuthServer) isRedirectURIAllowed(redirectURI string) bool {
 		return false
 	}
 	cleaned := path.Clean(u.Path)
-	for _, rule := range s.allowedRedirectPrefixes {
+	for _, rule := range c.allowedRedirectPrefixes {
 		if !strings.EqualFold(u.Scheme, rule.scheme) || !strings.EqualFold(u.Host, rule.host) {
 			continue
 		}
@@ -1241,34 +1346,16 @@ func displayRedirectHost(raw string) string {
 	return raw
 }
 
-func extractRedirectOrigin(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return ""
-	}
-	origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
-	if strings.ContainsAny(origin, " \t\r\n;,") {
-		return ""
-	}
-	return origin
-}
-
-func setOAuthSecurityHeaders(w http.ResponseWriter, redirectOrigins ...string) {
+func setOAuthSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-
-	formAction := "'self'"
-	for _, origin := range redirectOrigins {
-		if origin != "" {
-			formAction += " " + origin
-		}
-	}
-	w.Header().Set(
-		"Content-Security-Policy",
-		"default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction+"; frame-ancestors 'none'",
-	)
+	// Omit form-action intentionally (W3C CSP Issue #8): Chromium enforces form-action across
+	// every hop in a form-triggered 302 redirect chain, which breaks OAuth clients whose callback
+	// endpoint performs a secondary redirect (e.g. oauth-redirect.googleusercontent.com -> gemini.google.com).
+	// default-src 'none' blocks all scripts/XSS and frame-ancestors 'none' blocks clickjacking.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
 }
 
 func redirectOAuthError(w http.ResponseWriter, r *http.Request, redirectURI, errCode, errDesc, state string) {
