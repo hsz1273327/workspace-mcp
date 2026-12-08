@@ -426,6 +426,9 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 
 	if user := strings.TrimSpace(opts.BasicAuthUser); user != "" {
 		passEnv := strings.TrimSpace(opts.BasicAuthPassEnv)
+		if passEnv == "" {
+			return nil, errors.New("sync basic auth password_env is required when basic_auth_user is set")
+		}
 		pass := os.Getenv(passEnv)
 		if pass == "" {
 			return nil, fmt.Errorf("sync basic auth password env var %q is empty", passEnv)
@@ -439,14 +442,15 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	client := opts.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: timeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+	// Always enforce bounded timeout and disable redirects (even for caller-supplied clients)
+	// so credentials are never forwarded to a redirected host.
+	var client http.Client
+	if opts.HTTPClient != nil {
+		client = *opts.HTTPClient
+	}
+	client.Timeout = timeout
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 
 	start := time.Now()

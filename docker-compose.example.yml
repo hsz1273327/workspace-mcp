@@ -113,7 +113,8 @@ services:
     volumes:
       # Mount rclone config directory read-write if using OAuth2 backends (e.g. Google Drive / OneDrive)
       # so refreshed access tokens can be persisted; static-key backends (S3/R2/WebDAV) may use :ro.
-      - ${WORKSPACE_MCP_RCLONE_CONFIG_DIR:-~/.config/rclone}:/config/rclone
+      # Use an explicit absolute or relative path (Docker Compose does not expand "~").
+      - ${WORKSPACE_MCP_RCLONE_CONFIG_DIR:-./rclone-config}:/config/rclone
       - workspace_mcp_inbox:/assets-inbox
     mem_limit: 128m
     cpus: 0.5
