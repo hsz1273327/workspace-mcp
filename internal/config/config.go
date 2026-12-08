@@ -532,6 +532,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("invalid workspace.host_aliases[%q] host %q: %w", alias, targetHost, err)
 		}
 	}
+
 	if err := validateAssetsConfig(c.Assets); err != nil {
 		return err
 	}
@@ -607,6 +608,9 @@ func validateAssetsConfig(a AssetsConfig) error {
 	u, err := url.Parse(syncURL)
 	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
 		return errors.New("assets.sync_url must be a valid http:// or https:// URL")
+	}
+	if u.User != nil {
+		return errors.New("assets.sync_url must not contain embedded credentials; use sync_basic_auth_* or sync_bearer_token_env instead")
 	}
 	if a.SyncTimeout.Duration <= 0 || a.SyncTimeout.Duration > 2*time.Minute {
 		return errors.New("assets.sync_timeout must be between 1ns and 2m")

@@ -66,6 +66,17 @@ func TestAssetsConfigDefaultsValidationAndEnvOverrides(t *testing.T) {
 		t.Fatal("expected non-http(s) sync_url to be rejected")
 	}
 
+	// Embedded userinfo credentials in sync_url must fail
+	for _, badURL := range []string{
+		"http://user:pass@rclone-sync:5572/sync/copy",
+		"https://user@rclone-sync:5572/sync/copy",
+	} {
+		cfg.Assets.SyncURL = badURL
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected sync_url with embedded userinfo %q to be rejected", badURL)
+		}
+	}
+
 	// Env overrides
 	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
 	t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")

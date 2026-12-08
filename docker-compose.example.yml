@@ -105,11 +105,18 @@ services:
     container_name: workspace-mcp-rclone-sync
     profiles: ["assets-sync"]
     restart: unless-stopped
-    command:
-      - "rcd"
-      - "--rc-addr=:5572"
-      - "--rc-user=${WORKSPACE_MCP_ASSETS_SYNC_USER:-syncbot}"
-      - "--rc-pass=${WORKSPACE_MCP_ASSETS_SYNC_PASSWORD:-change-me}"
+    environment:
+      RCLONE_RC_USER: ${WORKSPACE_MCP_ASSETS_SYNC_USER:-syncbot}
+      RCLONE_RC_PASS: ${WORKSPACE_MCP_ASSETS_SYNC_PASSWORD:-}
+    entrypoint:
+      - "/bin/sh"
+      - "-c"
+      - |
+        if [ -z "$$RCLONE_RC_PASS" ]; then
+          echo "ERROR: WORKSPACE_MCP_ASSETS_SYNC_PASSWORD must be set when using --profile assets-sync" >&2
+          exit 1
+        fi
+        exec rclone rcd --rc-addr=:5572
     volumes:
       # Mount rclone config directory read-write if using OAuth2 backends (e.g. Google Drive / OneDrive)
       # so refreshed access tokens can be persisted; static-key backends (S3/R2/WebDAV) may use :ro.

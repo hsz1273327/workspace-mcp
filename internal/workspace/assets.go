@@ -402,6 +402,9 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
 		return nil, fmt.Errorf("invalid sync_url %q", opts.URL)
 	}
+	if u.User != nil {
+		return nil, errors.New("sync_url must not contain embedded credentials; configure env-based auth instead")
+	}
 
 	timeout := opts.Timeout
 	if timeout <= 0 {
