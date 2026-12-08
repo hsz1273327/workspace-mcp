@@ -209,14 +209,17 @@ func TestSyncInboxHTTPTrigger(t *testing.T) {
 		t.Fatalf("unexpected SyncInbox outcome: res=%+v user=%q body=%q", res, gotUser, gotBody)
 	}
 
-	// Reject URLs containing embedded userinfo credentials without echoing secrets
+	// Reject URLs containing embedded userinfo credentials (including non-http(s) and malformed URLs)
+	// without echoing secrets in error strings.
 	for _, badURL := range []string{
 		"http://user:s3cr3t@127.0.0.1:5572/sync/copy",
 		"https://user@127.0.0.1:5572/sync/copy",
+		"ftp://user:s3cr3t@127.0.0.1:5572/sync/copy",
+		"://user:s3cr3t@bad",
 	} {
 		_, err := SyncInbox(context.Background(), SyncInboxOptions{URL: badURL})
 		if err == nil {
-			t.Fatalf("expected SyncInbox to reject URL with userinfo %q", badURL)
+			t.Fatalf("expected SyncInbox to reject invalid/credentialed URL %q", badURL)
 		}
 		if strings.Contains(err.Error(), "s3cr3t") {
 			t.Fatalf("error message leaked embedded credential: %v", err)

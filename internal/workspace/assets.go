@@ -452,11 +452,14 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 		return nil, errors.New("assets inbox sync_url is not configured")
 	}
 	u, err := url.Parse(rawURL)
-	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
-		return nil, fmt.Errorf("invalid sync_url %q", opts.URL)
+	if err != nil {
+		return nil, errors.New("invalid sync_url")
 	}
 	if u.User != nil {
 		return nil, errors.New("sync_url must not contain embedded credentials; configure env-based auth instead")
+	}
+	if (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
+		return nil, fmt.Errorf("invalid sync_url %q (must be http:// or https://)", u.Redacted())
 	}
 
 	timeout := opts.Timeout
