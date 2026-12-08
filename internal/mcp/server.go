@@ -68,6 +68,28 @@ type ReadFileInput struct {
 	MaxLines  int    `json:"max_lines,omitempty" jsonschema:"Maximum number of lines to read (default 200, max 1000)"`
 }
 
+// ReadImageInput is the input schema for read_image.
+type ReadImageInput struct {
+	Path string `json:"path" jsonschema:"Image file path (PNG, JPEG, WebP, or GIF, max 5 MiB) using dot-free workspace alias (e.g. ws_repo_a1b2c3/shots/frame.png) or canonical <host>/<owner>/<repo>/..."`
+}
+
+// ListInboxInput is the input schema for list_inbox.
+type ListInboxInput struct {
+	SubDir     string `json:"sub_dir,omitempty" jsonschema:"Optional subdirectory relative to the shared assets inbox"`
+	MaxDepth   int    `json:"max_depth,omitempty" jsonschema:"Maximum recursion depth (default 2, max 5)"`
+	MaxEntries int    `json:"max_entries,omitempty" jsonschema:"Maximum entries to return (default 200, max 1000)"`
+}
+
+// ImportAssetInput is the input schema for import_asset.
+type ImportAssetInput struct {
+	Source    string `json:"source" jsonschema:"Relative file path inside the shared assets inbox (from list_inbox)"`
+	Dest      string `json:"dest" jsonschema:"Destination file path inside a repository using dot-free workspace alias (e.g. ws_repo_a1b2c3/assets/bg.png) or canonical <host>/<owner>/<repo>/..."`
+	Overwrite bool   `json:"overwrite,omitempty" jsonschema:"Overwrite destination file if it already exists (default false)"`
+}
+
+// SyncInboxInput is the input schema for sync_inbox.
+type SyncInboxInput struct{}
+
 // SearchCodeInput is the input schema for search_code.
 type SearchCodeInput struct {
 	Dir        string `json:"dir" jsonschema:"Directory path using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>"`
@@ -147,8 +169,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	readOnlyAnn := &sdkmcp.ToolAnnotations{ReadOnlyHint: true}
 	var hostAliases map[string]string
+	var assetsCfg config.AssetsConfig
 	if deps.Config != nil {
 		hostAliases = deps.Config.Workspace.HostAliases
+		assetsCfg = deps.Config.Assets
 	}
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -226,6 +250,81 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		deps.Tasks.TouchActivity(in.Path)
 		return jsonToolResult(res)
 	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "read_image",
+		Description: "Read a raster image file (PNG, JPEG, WebP, or GIF, up to 5 MiB) from a repository and return native MCP ImageContent for visual inspection (accepts dot-free workspace alias ws_.../image.png or canonical path).",
+		Annotations: readOnlyAnn,
+	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ReadImageInput) (*sdkmcp.CallToolResult, any, error) {
+		res, err := deps.Workspace.ReadImage(in.Path)
+		if err != nil {
+			return nil, nil, err
+		}
+		deps.Tasks.TouchActivity(in.Path)
+		metaJSON, err := json.Marshal(res)
+		if err != nil {
+			return nil, nil, fmt.Errorf("marshal image metadata: %w", err)
+		}
+		return &sdkmcp.CallToolResult{
+			Content: []sdkmcp.Content{
+				&sdkmcp.TextContent{Text: string(metaJSON)},
+				&sdkmcp.ImageContent{
+					Data:     res.Data,
+					MIMEType: res.MIMEType,
+				},
+			},
+		}, nil, nil
+	})
+
+	if strings.TrimSpace(assetsCfg.InboxDir) != "" {
+		inboxDir := assetsCfg.InboxDir
+		maxImportBytes := assetsCfg.MaxImportBytes
+
+		sdkmcp.AddTool(srv, &sdkmcp.Tool{
+			Name:        "list_inbox",
+			Description: "List files and subdirectories in the shared read-only assets inbox directory (skips dotfiles and in-flight .partial sync files).",
+			Annotations: readOnlyAnn,
+		}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ListInboxInput) (*sdkmcp.CallToolResult, any, error) {
+			res, err := deps.Workspace.ListInbox(inboxDir, in.SubDir, in.MaxDepth, in.MaxEntries)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(res)
+		})
+
+		sdkmcp.AddTool(srv, &sdkmcp.Tool{
+			Name:        "import_asset",
+			Description: "Copy a file from the shared read-only assets inbox into a repository path (accepts dot-free workspace alias ws_.../assets/file or canonical path).",
+		}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ImportAssetInput) (*sdkmcp.CallToolResult, any, error) {
+			res, err := deps.Workspace.ImportAsset(inboxDir, in.Source, in.Dest, maxImportBytes, in.Overwrite)
+			if err != nil {
+				return nil, nil, err
+			}
+			deps.Tasks.TouchActivity(in.Dest)
+			return jsonToolResult(res)
+		})
+
+		if strings.TrimSpace(assetsCfg.SyncURL) != "" {
+			syncOpts := workspace.SyncInboxOptions{
+				URL:              assetsCfg.SyncURL,
+				Payload:          assetsCfg.SyncPayload,
+				BasicAuthUser:    assetsCfg.SyncBasicAuthUser,
+				BasicAuthPassEnv: assetsCfg.SyncBasicAuthPassEnv,
+				BearerTokenEnv:   assetsCfg.SyncBearerTokenEnv,
+				Timeout:          assetsCfg.SyncTimeout.Duration,
+			}
+			sdkmcp.AddTool(srv, &sdkmcp.Tool{
+				Name:        "sync_inbox",
+				Description: "Trigger immediate on-demand synchronization of the external assets sidecar (e.g. rclone rcd) into the shared assets inbox.",
+			}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ SyncInboxInput) (*sdkmcp.CallToolResult, any, error) {
+				res, err := workspace.SyncInbox(ctx, syncOpts)
+				if err != nil {
+					return nil, nil, err
+				}
+				return jsonToolResult(res)
+			})
+		}
+	}
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "search_code",
