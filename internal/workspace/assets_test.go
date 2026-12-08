@@ -153,6 +153,23 @@ func TestListInboxAndImportAsset(t *testing.T) {
 		t.Fatalf("expected overwrite=true import to succeed, got res=%+v err=%v", imp2, err)
 	}
 
+	// Reject symlink destination even when overwrite=true, and reject symlinked parent escaping workspace
+	outsideDir := t.TempDir()
+	escapeLink := filepath.Join(repo, "escape_dir")
+	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportAsset(inbox, "card-game/bg.png", alias+"/escape_dir/evil.png", 1024*1024, true); err == nil {
+		t.Fatal("expected symlinked directory escape to be rejected")
+	}
+	fileLink := filepath.Join(repo, "assets", "bg", "link.png")
+	if err := os.Symlink(filepath.Join(repo, "assets", "bg", "mars.png"), fileLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportAsset(inbox, "card-game/bg.png", alias+"/assets/bg/link.png", 1024*1024, true); err == nil {
+		t.Fatal("expected symlink destination overwrite to be rejected")
+	}
+
 	// Exceeding maxBytes must fail
 	if _, err := svc.ImportAsset(inbox, "card-game/bg.png", alias+"/assets/bg/smallcap.png", 4, true); err == nil {
 		t.Fatal("expected oversized asset import to fail")

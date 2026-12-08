@@ -322,6 +322,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		if existing.IsDir() {
 			return nil, fmt.Errorf("destination %q is a directory", dest)
 		}
+		if existing.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
+		}
 		if !overwrite {
 			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
 		}
@@ -334,6 +337,18 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if mkErr := os.MkdirAll(destDir, 0o755); mkErr != nil {
 		return nil, fmt.Errorf("create destination directory for %q: %w", dest, mkErr)
 	}
+
+	// Re-resolve destination after MkdirAll so any symlink introduced in parent components
+	// is detected before creating the temp file inside destDir.
+	verifiedDest, err := s.guard.Resolve(dest)
+	if err != nil {
+		return nil, fmt.Errorf("re-verify destination %q after mkdir: %w", dest, err)
+	}
+	if s.guard.ProjectID(verifiedDest) != project {
+		return nil, fmt.Errorf("destination %q changed repository boundary", dest)
+	}
+	destResolved = verifiedDest
+	destDir = filepath.Dir(destResolved)
 
 	srcFile, err := os.Open(srcResolved)
 	if err != nil {
@@ -367,7 +382,32 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if chmodErr := os.Chmod(tmpPath, 0o644); chmodErr != nil {
 		return nil, fmt.Errorf("chmod imported asset: %w", chmodErr)
 	}
-	if renameErr := os.Rename(tmpPath, destResolved); renameErr != nil {
+
+	// Re-verify destination path and parent directory immediately before rename
+	// to mitigate TOCTOU symlink-swap escapes outside the workspace boundary.
+	finalDest, err := s.guard.Resolve(dest)
+	if err != nil {
+		return nil, fmt.Errorf("re-verify destination %q before rename: %w", dest, err)
+	}
+	if finalDest != destResolved || filepath.Dir(finalDest) != destDir || s.guard.ProjectID(finalDest) != project {
+		return nil, fmt.Errorf("destination %q changed during import; aborting rename", dest)
+	}
+	if existing, statErr := os.Lstat(finalDest); statErr == nil {
+		if existing.IsDir() {
+			return nil, fmt.Errorf("destination %q is a directory", dest)
+		}
+		if existing.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
+		}
+		if !overwrite {
+			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
+		}
+		overwritten = true
+	} else if !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("re-check destination %q: %w", dest, statErr)
+	}
+
+	if renameErr := os.Rename(tmpPath, finalDest); renameErr != nil {
 		return nil, fmt.Errorf("finalize imported asset %q: %w", dest, renameErr)
 	}
 	renamed = true
@@ -376,9 +416,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if srcRelErr != nil {
 		relSrc = trimmedSrc
 	}
-	relDest, destRelErr := filepath.Rel(s.guard.Root(), destResolved)
+	relDest, destRelErr := filepath.Rel(s.guard.Root(), finalDest)
 	if destRelErr != nil {
-		relDest = destResolved
+		relDest = finalDest
 	}
 
 	return &ImportAssetResult{
