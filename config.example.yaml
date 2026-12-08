@@ -75,6 +75,31 @@ workspace:
   # 内置别名已包含 github/gh、gitlab/gl、bitbucket/bb、codeberg
   host_aliases: {}
 
+assets:
+  # 可选：全局共享只读素材收件箱目录（留空时 MCP 不会注册 list_inbox / import_asset / sync_inbox）
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_INBOX_DIR
+  inbox_dir: ""
+  # import_asset 单文件导入字节上限（默认 52428800 即 50 MiB）
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES
+  max_import_bytes: 52428800
+  # 可选：内网即时同步触发地址（如 Docker Compose 内的 rclone rcd Sidecar: "http://rclone-sync:5572/sync/copy"）
+  # 仅当 inbox_dir 与 sync_url 均非空时注册 sync_inbox 工具
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_URL
+  sync_url: ""
+  # 可选：发往 sync_url 的 JSON 请求体（例如 '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox"}'）
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD
+  sync_payload: ""
+  # 可选：sync_url 的 Basic Auth 用户名与密码环境变量名（二选一，勿与 sync_bearer_token_env 同时配置）
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_USER / WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_PASSWORD_ENV
+  sync_basic_auth_user: ""
+  sync_basic_auth_password_env: ""
+  # 可选：sync_url 的 Bearer Token 环境变量名
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_BEARER_TOKEN_ENV
+  sync_bearer_token_env: ""
+  # sync_inbox 单次同步超时上限（默认 "30s"，最大 "2m"）
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT
+  sync_timeout: "30s"
+
 runtime:
   # 默认执行策略: "auto" (存在 .devcontainer 时自动按需拉起并复用) | "direct" | "devcontainer"
   # 环境变量覆盖: WORKSPACE_MCP_DEFAULT_RUNTIME_MODE
