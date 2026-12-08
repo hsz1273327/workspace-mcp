@@ -83,7 +83,8 @@ type ServerConfig struct {
 	IdleTimeout  Duration `json:"idle_timeout"`
 }
 
-// AuthConfig controls authentication mode (cloudflare_access, oauth, or both) and local development bypass.
+// AuthConfig controls authentication mode (oauth [default], cloudflare_access, or both)
+// and opt-in local development bypass (disabled by default).
 type AuthConfig struct {
 	LocalDevBypass   bool                   `json:"local_dev_bypass"`
 	Mode             string                 `json:"mode"`
@@ -91,17 +92,40 @@ type AuthConfig struct {
 	OAuth            OAuthConfig            `json:"oauth"`
 }
 
-// OAuthConfig configures standard MCP OAuth 2.0 Protected Resource (RFC 9728) JWT validation.
+// OAuthConfig configures standard MCP OAuth 2.0 authentication.
+// Provider defaults to "builtin" (self-hosted single-user Authorization Server with zero
+// third-party dependencies). Set Provider to "external" to verify tokens issued by a
+// third-party OIDC/OAuth IdP (JWT via JWKS or opaque access tokens via userinfo/tokeninfo).
 type OAuthConfig struct {
-	PublicURL           string   `json:"public_url"`
-	Issuer              string   `json:"issuer"`
-	JWKSURL             string   `json:"jwks_url"`
-	Audience            string   `json:"audience"`
-	AllowedSubjects     []string `json:"allowed_subjects"`
-	AllowedEmails       []string `json:"allowed_emails"`
-	ScopesSupported     []string `json:"scopes_supported"`
-	ClockSkew           Duration `json:"clock_skew"`
-	JWKSRefreshInterval Duration `json:"jwks_refresh_interval"`
+	Provider            string             `json:"provider"`
+	PublicURL           string             `json:"public_url"`
+	Builtin             BuiltinOAuthConfig `json:"builtin"`
+	Issuer              string             `json:"issuer"`
+	JWKSURL             string             `json:"jwks_url"`
+	UserInfoURL         string             `json:"userinfo_url"`
+	TokenInfoURL        string             `json:"tokeninfo_url"`
+	OpaqueTokenMode     string             `json:"opaque_token_mode"`
+	OpaqueCacheTTL      Duration           `json:"opaque_cache_ttl"`
+	Audience            string             `json:"audience"`
+	AllowedSubjects     []string           `json:"allowed_subjects"`
+	AllowedEmails       []string           `json:"allowed_emails"`
+	ScopesSupported     []string           `json:"scopes_supported"`
+	ClockSkew           Duration           `json:"clock_skew"`
+	JWKSRefreshInterval Duration           `json:"jwks_refresh_interval"`
+}
+
+// BuiltinOAuthConfig configures the built-in single-user OAuth 2.0 Authorization Server
+// (RFC 8414 + Authorization Code + mandatory PKCE S256 + refresh token rotation).
+// All secrets are injected via environment variables named in *_env fields.
+type BuiltinOAuthConfig struct {
+	ClientID            string   `json:"client_id"`
+	ClientSecretEnv     string   `json:"client_secret_env"`
+	AdminPasswordEnv    string   `json:"admin_password_env"`
+	SigningSecretEnv    string   `json:"signing_secret_env"`
+	AllowedRedirectURIs []string `json:"allowed_redirect_uris"`
+	AccessTokenTTL      Duration `json:"access_token_ttl"`
+	RefreshTokenTTL     Duration `json:"refresh_token_ttl"`
+	StateFile           string   `json:"state_file"`
 }
 
 // CloudflareAccessConfig holds Cloudflare Access JWT validation parameters.
@@ -185,7 +209,8 @@ type EmailNotificationConfig struct {
 	SendTimeout    Duration `json:"send_timeout"`
 }
 
-// Default returns a safe baseline configuration with production auth enabled.
+// Default returns a secure-by-default baseline configuration with built-in self-hosted
+// OAuth 2.0 enabled (zero third-party dependencies, local_dev_bypass=false).
 func Default() *Config {
 	return &Config{
 		Server: ServerConfig{
@@ -198,12 +223,24 @@ func Default() *Config {
 		},
 		Auth: AuthConfig{
 			LocalDevBypass: false,
-			Mode:           "cloudflare_access",
+			Mode:           "oauth",
 			CloudflareAccess: CloudflareAccessConfig{
 				ClockSkew:           Duration{Duration: time.Minute},
 				JWKSRefreshInterval: Duration{Duration: time.Hour},
 			},
 			OAuth: OAuthConfig{
+				Provider:        "builtin",
+				OpaqueTokenMode: "auto",
+				OpaqueCacheTTL:  Duration{Duration: time.Minute},
+				ScopesSupported: []string{"mcp"},
+				Builtin: BuiltinOAuthConfig{
+					ClientID:         "workspace-mcp-client",
+					ClientSecretEnv:  "WORKSPACE_MCP_OAUTH_CLIENT_SECRET",
+					AdminPasswordEnv: "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
+					SigningSecretEnv: "WORKSPACE_MCP_OAUTH_SIGNING_SECRET",
+					AccessTokenTTL:   Duration{Duration: time.Hour},
+					RefreshTokenTTL:  Duration{Duration: 30 * 24 * time.Hour},
+				},
 				ClockSkew:           Duration{Duration: time.Minute},
 				JWKSRefreshInterval: Duration{Duration: time.Hour},
 			},
@@ -361,6 +398,9 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_AUTH_MODE")); v != "" {
 		cfg.Auth.Mode = v
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_PROVIDER")); v != "" {
+		cfg.Auth.OAuth.Provider = v
+	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_PUBLIC_URL")); v != "" {
 		cfg.Auth.OAuth.PublicURL = v
 	}
@@ -369,6 +409,20 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_JWKS_URL")); v != "" {
 		cfg.Auth.OAuth.JWKSURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_USERINFO_URL")); v != "" {
+		cfg.Auth.OAuth.UserInfoURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_TOKENINFO_URL")); v != "" {
+		cfg.Auth.OAuth.TokenInfoURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_OPAQUE_TOKEN_MODE")); v != "" {
+		cfg.Auth.OAuth.OpaqueTokenMode = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_OPAQUE_CACHE_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Auth.OAuth.OpaqueCacheTTL = Duration{Duration: d}
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_AUDIENCE")); v != "" {
 		cfg.Auth.OAuth.Audience = v
@@ -381,6 +435,34 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_SCOPES_SUPPORTED")); v != "" {
 		cfg.Auth.OAuth.ScopesSupported = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_CLIENT_ID")); v != "" {
+		cfg.Auth.OAuth.Builtin.ClientID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_CLIENT_SECRET_ENV")); v != "" {
+		cfg.Auth.OAuth.Builtin.ClientSecretEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD_ENV")); v != "" {
+		cfg.Auth.OAuth.Builtin.AdminPasswordEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_SIGNING_SECRET_ENV")); v != "" {
+		cfg.Auth.OAuth.Builtin.SigningSecretEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS")); v != "" {
+		cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Auth.OAuth.Builtin.AccessTokenTTL = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Auth.OAuth.Builtin.RefreshTokenTTL = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_STATE_FILE")); v != "" {
+		cfg.Auth.OAuth.Builtin.StateFile = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_DEFAULT_RUNTIME_MODE")); v != "" {
 		cfg.Runtime.DefaultMode = v
@@ -490,12 +572,12 @@ func (c *Config) Validate() error {
 
 	authMode := strings.ToLower(strings.TrimSpace(c.Auth.Mode))
 	if authMode == "" {
-		authMode = "cloudflare_access"
+		authMode = "oauth"
 	}
 	switch authMode {
 	case "cloudflare_access", "oauth", "both":
 	default:
-		return fmt.Errorf("invalid auth.mode %q (must be cloudflare_access, oauth, or both)", c.Auth.Mode)
+		return fmt.Errorf("invalid auth.mode %q (must be oauth, cloudflare_access, or both)", c.Auth.Mode)
 	}
 
 	if c.Auth.LocalDevBypass {
@@ -660,6 +742,64 @@ func validateOAuthConfig(o OAuthConfig) error {
 	if err := validateHTTPSURL(o.PublicURL, "auth.oauth.public_url"); err != nil {
 		return err
 	}
+
+	provider := strings.ToLower(strings.TrimSpace(o.Provider))
+	if provider == "" {
+		provider = "builtin"
+	}
+
+	switch provider {
+	case "builtin":
+		return validateBuiltinOAuthConfig(o.Builtin)
+	case "external":
+		return validateExternalOAuthConfig(o)
+	default:
+		return fmt.Errorf("invalid auth.oauth.provider %q (must be builtin or external)", o.Provider)
+	}
+}
+
+func validateBuiltinOAuthConfig(b BuiltinOAuthConfig) error {
+	clientID := strings.TrimSpace(b.ClientID)
+	if clientID == "" || strings.ContainsAny(clientID, " \t\r\n") {
+		return errors.New("auth.oauth.builtin.client_id must be a non-empty identifier without whitespace")
+	}
+	if err := validateEnvVarName(b.AdminPasswordEnv, "auth.oauth.builtin.admin_password_env", true); err != nil {
+		return err
+	}
+	if err := validateEnvVarName(b.ClientSecretEnv, "auth.oauth.builtin.client_secret_env", false); err != nil {
+		return err
+	}
+	if err := validateEnvVarName(b.SigningSecretEnv, "auth.oauth.builtin.signing_secret_env", false); err != nil {
+		return err
+	}
+
+	validRedirects := 0
+	for _, uri := range b.AllowedRedirectURIs {
+		if strings.TrimSpace(uri) == "" {
+			continue
+		}
+		if err := validateRedirectURI(uri); err != nil {
+			return fmt.Errorf("invalid auth.oauth.builtin.allowed_redirect_uris entry %q: %w", uri, err)
+		}
+		validRedirects++
+	}
+	if validRedirects == 0 {
+		return errors.New("auth.oauth.builtin.allowed_redirect_uris requires at least one exact redirect URI")
+	}
+
+	if b.AccessTokenTTL.Duration <= 0 || b.AccessTokenTTL.Duration > 24*time.Hour {
+		return errors.New("auth.oauth.builtin.access_token_ttl must be between 1ns and 24h")
+	}
+	if b.RefreshTokenTTL.Duration <= 0 || b.RefreshTokenTTL.Duration > 365*24*time.Hour {
+		return errors.New("auth.oauth.builtin.refresh_token_ttl must be between 1ns and 8760h")
+	}
+	if b.RefreshTokenTTL.Duration < b.AccessTokenTTL.Duration {
+		return errors.New("auth.oauth.builtin.refresh_token_ttl cannot be shorter than access_token_ttl")
+	}
+	return nil
+}
+
+func validateExternalOAuthConfig(o OAuthConfig) error {
 	if err := validateHTTPSURL(o.Issuer, "auth.oauth.issuer"); err != nil {
 		return err
 	}
@@ -668,8 +808,26 @@ func validateOAuthConfig(o OAuthConfig) error {
 			return err
 		}
 	}
+	if strings.TrimSpace(o.UserInfoURL) != "" {
+		if err := validateHTTPSURL(o.UserInfoURL, "auth.oauth.userinfo_url"); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(o.TokenInfoURL) != "" {
+		if err := validateHTTPSURL(o.TokenInfoURL, "auth.oauth.tokeninfo_url"); err != nil {
+			return err
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(o.OpaqueTokenMode)) {
+	case "", "auto", "userinfo", "off":
+	default:
+		return fmt.Errorf("invalid auth.oauth.opaque_token_mode %q (must be auto, userinfo, or off)", o.OpaqueTokenMode)
+	}
+	if o.OpaqueCacheTTL.Duration < 0 || o.OpaqueCacheTTL.Duration > 5*time.Minute {
+		return errors.New("auth.oauth.opaque_cache_ttl must be between 0s and 5m")
+	}
 	if strings.TrimSpace(o.Audience) == "" {
-		return errors.New("auth.oauth.audience is required when oauth auth is enabled")
+		return errors.New("auth.oauth.audience is required when external oauth auth is enabled")
 	}
 	hasSubject := false
 	for _, s := range o.AllowedSubjects {
@@ -691,6 +849,54 @@ func validateOAuthConfig(o OAuthConfig) error {
 	return nil
 }
 
+func validateEnvVarName(raw, field string, required bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if required {
+			return fmt.Errorf("%s is required", field)
+		}
+		return nil
+	}
+	if strings.ContainsAny(trimmed, "= \t\r\n") {
+		return fmt.Errorf("%s must be a valid environment variable name (do not put raw secrets in config)", field)
+	}
+	return nil
+}
+
+func validateRedirectURI(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("redirect URI cannot be empty")
+	}
+	if strings.Contains(trimmed, "*") {
+		return errors.New("wildcard redirect URIs are forbidden; specify exact URIs")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c <= 0x20 || c == 0x7f || c == '"' || c == '\\' {
+			return errors.New("contains invalid characters")
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return errors.New("must be a valid absolute URI")
+	}
+	if u.User != nil {
+		return errors.New("must not contain embedded userinfo credentials")
+	}
+	if u.Fragment != "" {
+		return errors.New("must not contain URL fragments")
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return nil
+	}
+	// Permit plain http:// only for loopback callbacks (RFC 8252 native/local dev clients).
+	if strings.EqualFold(u.Scheme, "http") && isLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	return errors.New("must use https:// (or http:// on loopback only)")
+}
+
 func validateHTTPSURL(raw, field string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -705,6 +911,9 @@ func validateHTTPSURL(raw, field string) error {
 	u, err := url.Parse(trimmed)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
 		return fmt.Errorf("%s must be a valid https:// URL", field)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s must not contain embedded credentials", field)
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("%s must not contain query parameters or fragments", field)
@@ -773,7 +982,7 @@ func containsCRLF(s string) bool {
 }
 
 func isLoopbackHost(host string) bool {
-	if host == "localhost" {
+	if strings.EqualFold(host, "localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)

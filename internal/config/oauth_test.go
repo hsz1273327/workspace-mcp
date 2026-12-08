@@ -1,0 +1,121 @@
+package config
+
+import (
+	"testing"
+	"time"
+)
+
+func TestBuiltinOAuthConfigValidationAndEnvOverrides(t *testing.T) {
+	t.Run("builtin oauth defaults and valid config", func(t *testing.T) {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+		cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{
+			"https://gemini.google.com/callback",
+			"http://127.0.0.1:8765/cb",
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid builtin oauth config to succeed, got: %v", err)
+		}
+	})
+
+	t.Run("builtin oauth rejects wildcards, fragments, userinfo, and non-loopback http redirects", func(t *testing.T) {
+		for _, badRedirect := range []string{
+			"https://gemini.google.com/*",
+			"https://gemini.google.com/callback#frag",
+			"https://user:pass@gemini.google.com/callback",
+			"http://evil.example.com/callback",
+			"javascript:alert(1)",
+		} {
+			cfg := Default()
+			cfg.Workspace.Root = "/workspaces"
+			cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+			cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{badRedirect}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected invalid redirect URI %q to be rejected", badRedirect)
+			}
+		}
+	})
+
+	t.Run("builtin oauth rejects raw secret assignments in *_env fields and bad TTLs", func(t *testing.T) {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+		cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://gemini.google.com/callback"}
+
+		cfg.Auth.OAuth.Builtin.AdminPasswordEnv = "MY_PASS=secret"
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected env var name containing '=' to be rejected")
+		}
+		cfg.Auth.OAuth.Builtin.AdminPasswordEnv = "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD"
+
+		cfg.Auth.OAuth.Builtin.AccessTokenTTL = Duration{Duration: 48 * time.Hour}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected access_token_ttl > 24h to be rejected")
+		}
+		cfg.Auth.OAuth.Builtin.AccessTokenTTL = Duration{Duration: 2 * time.Hour}
+		cfg.Auth.OAuth.Builtin.RefreshTokenTTL = Duration{Duration: time.Hour}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected refresh_token_ttl < access_token_ttl to be rejected")
+		}
+	})
+
+	t.Run("external oauth validates opaque token settings", func(t *testing.T) {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.OAuth.Provider = "external"
+		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+		cfg.Auth.OAuth.Issuer = "https://accounts.google.com"
+		cfg.Auth.OAuth.Audience = "client-id.apps.googleusercontent.com"
+		cfg.Auth.OAuth.AllowedEmails = []string{"owner@example.com"}
+
+		cfg.Auth.OAuth.OpaqueTokenMode = "invalid"
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected invalid opaque_token_mode to be rejected")
+		}
+		cfg.Auth.OAuth.OpaqueTokenMode = "userinfo"
+
+		cfg.Auth.OAuth.OpaqueCacheTTL = Duration{Duration: 10 * time.Minute}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected opaque_cache_ttl > 5m to be rejected")
+		}
+		cfg.Auth.OAuth.OpaqueCacheTTL = Duration{Duration: 60 * time.Second}
+
+		cfg.Auth.OAuth.UserInfoURL = "http://openidconnect.googleapis.com/v1/userinfo"
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected non-HTTPS userinfo_url to be rejected")
+		}
+		cfg.Auth.OAuth.UserInfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
+		cfg.Auth.OAuth.TokenInfoURL = "https://oauth2.googleapis.com/tokeninfo"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid external opaque oauth config, got: %v", err)
+		}
+	})
+
+	t.Run("env overrides populate builtin oauth config without config file", func(t *testing.T) {
+		t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
+		t.Setenv("WORKSPACE_MCP_OAUTH_PUBLIC_URL", "https://mcp.example.com")
+		t.Setenv("WORKSPACE_MCP_OAUTH_CLIENT_ID", "gemini-web")
+		t.Setenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS", "https://gemini.google.com/cb1, https://gemini.google.com/cb2")
+		t.Setenv("WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL", "30m")
+		t.Setenv("WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL", "168h")
+		t.Setenv("WORKSPACE_MCP_OAUTH_STATE_FILE", "/var/lib/workspace-mcp/oauth-state.json")
+
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load builtin oauth from env failed: %v", err)
+		}
+		if cfg.Auth.Mode != "oauth" || cfg.Auth.OAuth.Provider != "builtin" {
+			t.Fatalf("expected default oauth/builtin, got mode=%q provider=%q", cfg.Auth.Mode, cfg.Auth.OAuth.Provider)
+		}
+		if cfg.Auth.OAuth.Builtin.ClientID != "gemini-web" || len(cfg.Auth.OAuth.Builtin.AllowedRedirectURIs) != 2 {
+			t.Fatalf("unexpected builtin oauth config: %+v", cfg.Auth.OAuth.Builtin)
+		}
+		if cfg.Auth.OAuth.Builtin.AccessTokenTTL.Duration != 30*time.Minute || cfg.Auth.OAuth.Builtin.RefreshTokenTTL.Duration != 168*time.Hour {
+			t.Fatalf("unexpected builtin oauth TTLs: %+v", cfg.Auth.OAuth.Builtin)
+		}
+		if cfg.Auth.OAuth.Builtin.StateFile != "/var/lib/workspace-mcp/oauth-state.json" {
+			t.Fatalf("unexpected state_file: %q", cfg.Auth.OAuth.Builtin.StateFile)
+		}
+	})
+}

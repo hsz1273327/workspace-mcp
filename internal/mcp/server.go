@@ -21,11 +21,12 @@ import (
 
 // Dependencies bundles all services required to wire the MCP HTTP server.
 type Dependencies struct {
-	Version   string
-	Config    *config.Config
-	Auth      security.HTTPMiddleware
-	Workspace *workspace.Service
-	Tasks     *task.Manager
+	Version     string
+	Config      *config.Config
+	Auth        security.HTTPMiddleware
+	OAuthServer *security.BuiltinOAuthServer
+	Workspace   *workspace.Service
+	Tasks       *task.Manager
 }
 
 // ListWorkspacesInput is the input schema for list_workspaces.
@@ -467,8 +468,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	return srv, nil
 }
 
-// NewHTTPHandler mounts the stateless Streamable HTTP MCP handler behind Cloudflare Access auth
-// alongside an unauthenticated health check endpoint.
+// NewHTTPHandler mounts the stateless Streamable HTTP MCP handler behind the configured
+// authentication middleware, along with OAuth 2.0 metadata/endpoints and an unauthenticated
+// health check endpoint.
 func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	if deps.Config == nil || deps.Auth == nil {
 		return nil, errors.New("config and auth verifier are required")
@@ -513,11 +515,19 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	})
 
 	authMode := strings.ToLower(strings.TrimSpace(deps.Config.Auth.Mode))
+	if authMode == "" {
+		authMode = "oauth"
+	}
 	if !deps.Config.Auth.LocalDevBypass && (authMode == "oauth" || authMode == "both") {
 		prHandler := oauthProtectedResourceHandler(deps.Config.Auth.OAuth, mcpPath)
 		mux.Handle("/.well-known/oauth-protected-resource", prHandler)
 		if mcpPath != "/" {
 			mux.Handle("/.well-known/oauth-protected-resource"+mcpPath, prHandler)
+		}
+		if deps.OAuthServer != nil {
+			mux.Handle("/.well-known/oauth-authorization-server", deps.OAuthServer.AuthorizationServerMetadataHandler())
+			mux.Handle("/oauth/authorize", deps.OAuthServer.AuthorizeHandler())
+			mux.Handle("/oauth/token", deps.OAuthServer.TokenHandler())
 		}
 	}
 
@@ -539,10 +549,17 @@ type oauthProtectedResourceMetadata struct {
 
 func oauthProtectedResourceHandler(oauth config.OAuthConfig, mcpPath string) http.Handler {
 	publicBase := strings.TrimRight(strings.TrimSpace(oauth.PublicURL), "/")
-	issuer := strings.TrimRight(strings.TrimSpace(oauth.Issuer), "/")
+	provider := strings.ToLower(strings.TrimSpace(oauth.Provider))
+	if provider == "" {
+		provider = "builtin"
+	}
+	authServer := publicBase
+	if provider == "external" {
+		authServer = strings.TrimRight(strings.TrimSpace(oauth.Issuer), "/")
+	}
 	meta := oauthProtectedResourceMetadata{
 		Resource:               publicBase + mcpPath,
-		AuthorizationServers:   []string{issuer},
+		AuthorizationServers:   []string{authServer},
 		BearerMethodsSupported: []string{"header"},
 		ScopesSupported:        oauth.ScopesSupported,
 	}

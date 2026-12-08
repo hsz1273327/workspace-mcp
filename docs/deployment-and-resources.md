@@ -1,6 +1,6 @@
 # 部署指南与资源占用预估
 
-本文档提供 `workspace-mcp` 在家庭服务器（如 NUC8 / NAS）部署时的量化资源预算、推荐调优参数、Cloudflare Zero Trust / OAuth 2.0 接入示例、可选共享素材收件箱 Sidecar 配置与完整部署步骤（支持 **Docker Compose + DinD Sidecar** 与 **宿主机原生 `systemd`** 两种完整支持 `.devcontainer` 的方案）。
+本文档提供 `workspace-mcp` 在家庭服务器（如 NUC8 / NAS）部署时的量化资源预算、推荐调优参数、**默认零第三方内置 OAuth 2.0 接入**、**外接第三方 IdP / Cloudflare Access 配置**、可选共享素材收件箱 Sidecar 配置与完整部署步骤（支持 **Docker Compose + DinD Sidecar** 与 **宿主机原生 `systemd`** 两种完整支持 `.devcontainer` 的方案）。
 
 ## 1. 组件资源占用预估
 
@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- |
 | **`workspace-mcp`（Go 控制面）** | < 0.1% | 12 – 20 MiB | 约 35 – 180 MiB（调用 `devcontainer` CLI 时短暂升高） | 多阶段 `debian:bookworm-slim` 瘦身镜像（剔除 `npm`/`npx`/`yarn`/`corepack` 与 Node 头文件并裁剪 `tea` 体积；内置 `node`、`@devcontainers/cli`、`docker`/`buildx`/`compose`、`git`、`git-lfs`、`openssh-client`、`gh`、`tea`、`python3` 与 `ripgrep`） |
 | **`dind` Sidecar（`docker:27-dind`）** | < 0.5% | 60 – 100 MiB | 视 Dev Container 数量与独立镜像卷大小而定 | Docker Compose 默认随控制面一同启动，隔离 AI 拉起的 Dev Container |
-| **`cloudflared`（Cloudflare Tunnel，可选）** | < 0.5% | 25 – 45 MiB | 50 – 80 MiB | 负责出站 TLS 隧道与 Access 接入，无需公网开放端口 |
+| **`cloudflared`（Cloudflare Tunnel，可选）** | < 0.5% | 25 – 45 MiB | 50 – 80 MiB | 负责出站 TLS 隧道，无需公网开放端口（亦可替换为 Nginx / Caddy / Tailscale Funnel 等任意 HTTPS 反向代理） |
 | **`rclone-sync` Sidecar（`rclone/rclone:1.68`，可选）** | < 0.1% | 10 – 25 MiB | 约 40 – 128 MiB（同步大文件时短暂升高） | `--profile assets-sync` 按需启用，隔离云盘 OAuth 凭据并通过共享卷向 `workspace-mcp` 提供只读素材收件箱 |
 | **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，默认闲置 `2h` 自动停止回收 |
 | **重型构建（Rust / C++ / 多服务）** | 突发型 | 300 – 800 MiB / 容器 | 2 – 6 GiB | 建议配合 `max_bg_tasks` 控制并发数 |
@@ -68,13 +68,18 @@ cp config.example.yaml config.yaml
 
 1. **编辑 `.env`**：
    - 设置 `WORKSPACE_MCP_HOST_WORKSPACES=/srv/workspaces`（可指向宿主机任意目录，无需与容器内 `/workspaces` 同名）。
+   - **配置默认内置 OAuth 2.0 密钥（零第三方服务）**：使用 `openssl rand -base64 32` 生成强随机值并填入：
+     - `WORKSPACE_MCP_OAUTH_CLIENT_SECRET`（在 Gemini 等客户端填写的客户端密钥）
+     - `WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD`（在浏览器登录授权页输入的管理员密码；也可填入 `sha256:<hex>` 或 `pbkdf2-sha256:<iter>$<salt_b64>$<dk_b64>` 哈希）
+     - `WORKSPACE_MCP_OAUTH_SIGNING_SECRET`（用于签发 HS256 Access Token，固定此值可避免重启服务后已签发 Token 失效）
    - 如需在国内网络加速拉取镜像，可将 `WORKSPACE_MCP_IMAGE` 与 `DOCKER_DIND_IMAGE` 切换为对应镜像站前缀（如 `ghcr.nju.edu.cn/hsz1273327/workspace-mcp:latest`）。
    - `DOCKER_HOST` / `DOCKER_TLS_VERIFY` / `DOCKER_CERT_PATH` 已在 `docker-compose.example.yml` 中默认指向 `dind` Sidecar（并在 `.env.example` 中以注释列出默认值），一般无需修改。
 2. **编辑 `config.yaml`**：
    - 容器内监听地址必须设为 `server.listen_addr: "0.0.0.0:8080"`（宿主机端口已在 `docker-compose.example.yml` 中限定仅绑定 `127.0.0.1:8080`）。
+   - 在 `server.allowed_hosts` 中填入公网访问域名（如 `"mcp.example.com"`）。
    - 保持 `workspace.root: "/workspaces"`。
-   - 生产环境填写 `auth.cloudflare_access.team_domain` 与 `audience`（或配置 `auth.mode: "oauth"`，保持 `local_dev_bypass: false`）。
-   - **本地免鉴权试跑提示**：安全校验强制禁止在 `0.0.0.0` 上开启 `auth.local_dev_bypass: true`（仅允许回环地址 `127.0.0.1` / `localhost`）。若尚未配置 Cloudflare Access，想在 Docker 中先做本地冒烟测试，可将 `listen_addr` 保持 `"127.0.0.1:8080"` + `local_dev_bypass: true` 并通过 `docker exec workspace-mcp` 在容器内访问 `http://127.0.0.1:8080/mcp`，或直接填写占位 `team_domain`/`audience` 验证 `401` 拦截后再接入真实 Access。
+   - **保持安全默认鉴权**：`auth.local_dev_bypass: false`、`auth.mode: "oauth"`、`auth.oauth.provider: "builtin"`，填写 `auth.oauth.public_url: "https://mcp.example.com"` 与 `auth.oauth.builtin.allowed_redirect_uris`（直接粘贴远端 MCP 客户端给出的重定向 URI），并建议将 `auth.oauth.builtin.state_file` 设为 `"/var/lib/workspace-mcp/oauth-state.json"` 使 Refresh Token 跨重启持久化（仅保存 SHA-256 哈希，权限 `0600`）。
+   - **本地免鉴权试跑（仅显式 Opt-In，非默认）**：因为本服务面向个人机器公网暴露，**绝不会默认跳过鉴权**。若仅在纯本机调试，需手动将 `auth.local_dev_bypass` 改为 `true` 且 `server.listen_addr` 保持回环地址（`127.0.0.1:8080` / `localhost:8080`）；在 `0.0.0.0` 上开启 `local_dev_bypass: true` 会被启动校验直接拒绝。
    - `runtime.devcontainer_idle_ttl` 默认为 `"2h"`（最低 `"1h"`，设为 `"0s"` 关闭），一般保持默认即可。
 3. **可选：挂载宿主机 Git / SSH / `gh` / `tea` 凭据（供 `run_control_cli` 控制面复用）**：
    - `run_control_cli` 始终在 DevContainer 外的控制面直接以参数数组执行（不经 Shell），而 `run_bash` 与 `start_bg` 禁止直接调用 `gh` 和 `tea`，确保凭据仅保留在控制面边界内、不暴露给 DevContainer。
@@ -100,7 +105,7 @@ cp config.example.yaml config.yaml
 ### 4.3 启动服务
 
 ```bash
-# 默认启动 workspace-mcp + DinD Sidecar（开箱支持 .devcontainer）
+# 默认启动 workspace-mcp + DinD Sidecar（开箱支持 .devcontainer 与内置 OAuth 2.0）
 docker compose -f docker-compose.example.yml up -d
 
 # 如需同时启动 Cloudflare Tunnel Sidecar：
@@ -116,64 +121,139 @@ docker compose -f docker-compose.example.yml --profile tunnel --profile assets-s
 # 1. 确认 dind 与 workspace-mcp 均处于 healthy 状态
 docker compose -f docker-compose.example.yml ps
 
-# 2. 检查控制面健康端点
+# 2. 检查控制面健康端点与内置 OAuth 元数据端点
 curl -s http://127.0.0.1:8080/healthz
+curl -s http://127.0.0.1:8080/.well-known/oauth-protected-resource
+curl -s http://127.0.0.1:8080/.well-known/oauth-authorization-server
 
-# 3. 确认 workspace-mcp 已通过 TLS 连通 dind 且常用 CLI 均就绪
+# 3. 确认未携带 Token 的 /mcp 请求被 401 拦截并返回 RFC 9728 WWW-Authenticate
+curl -i -X POST http://127.0.0.1:8080/mcp -d '{}'
+
+# 4. 确认 workspace-mcp 已通过 TLS 连通 dind 且常用 CLI 均就绪
 docker exec workspace-mcp docker info --format '{{.ServerVersion}}'
 docker exec workspace-mcp devcontainer --version
 docker exec workspace-mcp sh -c 'python3 --version && git --version && git lfs version && gh --version | head -n1 && tea --version'
 ```
 
-若第 3 步均正常输出版本号，即可向包含 `.devcontainer/devcontainer.json` 的仓库发起 `run_bash` 工具调用：首次调用会自动触发 `devcontainer up` 拉起容器（冷启动耗时取决于镜像拉取/构建时间），后续调用自动复用运行中容器。
+### 4.5 公网接入与鉴权模式配置（默认零第三方 + 可选第三方服务）
 
-### 4.5 Cloudflare Tunnel、Host 白名单与远端 MCP 客户端接入
+无论选择哪种鉴权模式，通过反向代理（Nginx / Caddy / Cloudflare Tunnel / Tailscale Funnel）暴露公网域名时，都请先在 `config.yaml` 中配置 `server.allowed_hosts`（否则 Go MCP SDK 默认的 DNS Rebinding 防护会拦截非 localhost 的 `Host` 头并返回 `403`）：
 
-1. **Cloudflare Tunnel 路由与 `server.allowed_hosts`（必读）**：
-   - 在 Cloudflare Zero Trust → **Networks → Tunnels** 创建隧道并将 Token 填入 `.env` 的 `CLOUDFLARE_TUNNEL_TOKEN`（启用 `--profile tunnel` 启动）。
-   - 添加 Public Hostname，例如 `mcp.example.com`，Service 指向 `http://workspace-mcp:8080`（若宿主机原生运行 `cloudflared`，指向 `http://127.0.0.1:8080`）。
-   - **重要**：Go MCP SDK 默认开启 localhost 防 DNS Rebinding 保护。若未配置 `server.allowed_hosts`，Cloudflare Tunnel 透传的公网 `Host: mcp.example.com` 会被拦截并返回 `403 Forbidden: invalid Host header`。请在 `config.yaml` 中添加：
-     ```yaml
-     server:
-       allowed_hosts:
-         - "mcp.example.com"
-     ```
-     （或通过环境变量 `WORKSPACE_MCP_ALLOWED_HOSTS=mcp.example.com` 注入；替代方案是在 `cloudflared` / 控制台配置 `HTTP Host Header` 覆写为 `127.0.0.1:8080`）。
-2. **模式 A：Cloudflare Access（适合支持自定义 Header 的客户端，如 CLI / IDE）**：
-   - 在 **Access → Applications** 创建 Self-hosted Application，域名填 `mcp.example.com`。
-   - 复制生成的 **Application Audience (AUD) Tag** 填入 `config.yaml` 的 `auth.cloudflare_access.audience`，并将 Team 域名（`https://<your-team>.cloudflareaccess.com`）填入 `team_domain`。
-   - 为非交互式远端 MCP 客户端创建 **Service Token**，请求 `/mcp` 时由 Cloudflare Access 校验并向源站注入 `Cf-Access-Jwt-Assertion` 请求头：
-     ```json
-     {
-       "mcpServers": {
-         "workspace-mcp": {
-           "url": "https://mcp.example.com/mcp",
-           "headers": {
-             "CF-Access-Client-Id": "<your-service-token-client-id>",
-             "CF-Access-Client-Secret": "<your-service-token-client-secret>"
-           }
-         }
-       }
-     }
-     ```
-3. **模式 B：标准 MCP OAuth 2.0（推荐用于 Gemini 网页版等仅支持 OAuth 的远端连接器）**：
-   - **注意**：Gemini 网页版自定义 MCP 连接器（`gemini.google.com/customize/connectors`）由 Google 后端发起请求，既不支持自定义 `CF-Access-*` 请求头，也不会携带浏览器中的 `CF_Authorization` Cookie；因此需使用标准 OAuth 2.0 模式（若同时需兼容 Service Token 客户端，可设 `auth.mode: "both"`，并在 Cloudflare Access 中为 `/.well-known/oauth-protected-resource*` 与 `/mcp` 配置 Bypass 策略让 `workspace-mcp` 自行验签）。
-   - 以 **Google OAuth** 为例的配置示例：
-     ```yaml
-     server:
-       allowed_hosts:
-         - "mcp.example.com"
-     auth:
-       local_dev_bypass: false
-       mode: "oauth"
-       oauth:
-         public_url: "https://mcp.example.com"
-         issuer: "https://accounts.google.com"
-         audience: "<your-google-oauth-client-id>.apps.googleusercontent.com"
-         allowed_emails:
-           - "you@gmail.com"
-     ```
-   - 在 Gemini 网页版连接器页面填写 MCP URL `https://mcp.example.com/mcp`，选择 **OAuth 2.0** 并填入同一组客户端 ID 与密钥、将页面提供的重定向 URI 添加到 Google Cloud OAuth 客户端白名单即可完成授权并调用全部工具（16 个常驻工具 + 按需启用的最多 3 个素材收件箱工具）。服务端会强制校验 `allowed_emails` / `allowed_subjects`，非白名单账号将返回 `403 Forbidden`。
+```yaml
+server:
+  allowed_hosts:
+    - "mcp.example.com"
+```
+
+#### 模式一（默认推荐，零第三方服务）：内置自部署 OAuth 2.0（`auth.oauth.provider: "builtin"`）
+
+适合所有个人家庭服务器用户，**不依赖任何第三方 IdP（无需注册 Auth0 / Google Cloud / Keycloak）**，直接对接 Gemini 网页版等标准 MCP OAuth 客户端：
+
+```yaml
+server:
+  listen_addr: "0.0.0.0:8080"
+  allowed_hosts:
+    - "mcp.example.com"
+auth:
+  local_dev_bypass: false
+  mode: "oauth"
+  oauth:
+    provider: "builtin"
+    public_url: "https://mcp.example.com"
+    scopes_supported:
+      - "mcp"
+    builtin:
+      client_id: "gemini-web"
+      client_secret_env: "WORKSPACE_MCP_OAUTH_CLIENT_SECRET"
+      admin_password_env: "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD"
+      signing_secret_env: "WORKSPACE_MCP_OAUTH_SIGNING_SECRET"
+      allowed_redirect_uris:
+        - "<粘贴 Gemini 连接器页面复制的重定向 URI>"
+      access_token_ttl: "1h"
+      refresh_token_ttl: "720h"
+      state_file: "/var/lib/workspace-mcp/oauth-state.json"
+```
+
+**Gemini 网页版连接器接入步骤**：
+1. 打开 Gemini 网页版自定义 MCP 连接器设置，填写 MCP 服务器地址 `https://mcp.example.com/mcp`，鉴权方式选择 **OAuth 2.0**。
+2. 复制页面提供的「重定向 URI」，粘贴到 `config.yaml` 的 `auth.oauth.builtin.allowed_redirect_uris` 并重启 `workspace-mcp`。
+3. 在 Gemini 连接器中填入与 `config.yaml` / `.env` 一致的 `client_id` 与 `WORKSPACE_MCP_OAUTH_CLIENT_SECRET`，点击连接。
+4. 浏览器会跳转至你自己的 `https://mcp.example.com/oauth/authorize` 授权确认页；输入 `WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD` 点击授权后即完成 PKCE `S256` 换票与 Refresh Token 轮换。
+   > 若同时经过 Cloudflare Tunnel + Cloudflare Access，请确保在 Cloudflare Access 中为 `/.well-known/oauth-*`、`/oauth/*` 与 `/mcp` 配置 Bypass 策略，避免 Access 拦截标准 OAuth 流程。
+
+#### 模式二（可选第三方服务）：外接第三方 OIDC / OAuth 2.0 IdP（`auth.oauth.provider: "external"`）
+
+如果你希望复用已有企业/个人第三方身份提供商，可将 `auth.oauth.provider` 设为 `"external"`。服务端同时兼容两类第三方 IdP：
+
+1. **JWT 型 IdP（Auth0、Keycloak、Authentik、Okta、Logto 等）**：
+   - 自动从 `<issuer>/.well-known/openid-configuration` 发现 `jwks_uri` 进行本地 RS256/ES256 验签；
+   - 必须配置 `allowed_emails`（强制要求 `email_verified: true`）或 `allowed_subjects` 单人白名单，非白名单用户将返回 `403 Forbidden`。
+   ```yaml
+   auth:
+     local_dev_bypass: false
+     mode: "oauth"
+     oauth:
+       provider: "external"
+       public_url: "https://mcp.example.com"
+       issuer: "https://your-tenant.auth0.com"
+       audience: "https://mcp.example.com/mcp"
+       allowed_emails:
+         - "you@example.com"
+       scopes_supported:
+         - "openid"
+         - "email"
+   ```
+2. **不透明 Access Token 型 IdP（如 Google OAuth `ya29.xxx`）**：
+   - Google OAuth 签发的 `access_token` 是非 JWT 不透明字符串（`ya29.xxx`）。当 `opaque_token_mode` 为 `"auto"`（默认）或 `"userinfo"` 时，`workspace-mcp` 会自动识别非 JWT Token：
+     - 自动从 OIDC 发现文档拉取 `userinfo_endpoint`（或使用显式配置的 `userinfo_url`）校验用户身份与 `email_verified == true`；
+     - 对 `https://accounts.google.com` 自动启用 `https://oauth2.googleapis.com/tokeninfo`（通过 `Authorization: Bearer` 头传票，不走 URL Query），强制校验 `aud`/`azp` 与 `audience` 一致，防止其他应用签发的 Google Token 跨站复用（Confused Deputy 防护）；
+     - 校验结果按 Token 的 SHA-256 哈希做短周期内存缓存（默认 `opaque_cache_ttl: "60s"`，上限 `"5m"`）。
+   ```yaml
+   auth:
+     local_dev_bypass: false
+     mode: "oauth"
+     oauth:
+       provider: "external"
+       public_url: "https://mcp.example.com"
+       issuer: "https://accounts.google.com"
+       audience: "<your-google-oauth-client-id>.apps.googleusercontent.com"
+       opaque_token_mode: "auto"
+       opaque_cache_ttl: "60s"
+       allowed_emails:
+         - "you@gmail.com"
+       scopes_supported:
+         - "openid"
+         - "email"
+   ```
+
+#### 模式三（可选第三方服务）：Cloudflare Access（`auth.mode: "cloudflare_access"` 或 `"both"`）
+
+适合支持自定义请求头的 CLI / IDE MCP 客户端（通过 Cloudflare Access Service Token 注入 `Cf-Access-Jwt-Assertion`）。若同时需要支持 Gemini 网页版（OAuth）与 CLI Service Token，可将 `auth.mode` 设为 `"both"`（同时兼容 `builtin` 与 `external` OAuth）：
+
+```yaml
+auth:
+  local_dev_bypass: false
+  mode: "cloudflare_access" # 或 "both"
+  cloudflare_access:
+    team_domain: "https://<your-team>.cloudflareaccess.com"
+    audience: "<your-cf-access-aud-tag>"
+```
+
+对应远端 CLI / IDE 客户端配置示例：
+
+```json
+{
+  "mcpServers": {
+    "workspace-mcp": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "CF-Access-Client-Id": "<your-service-token-client-id>",
+        "CF-Access-Client-Secret": "<your-service-token-client-secret>"
+      }
+    }
+  }
+}
+```
 
 ### 4.6 日常运维与常见问题
 
@@ -210,7 +290,8 @@ Type=simple
 User=your-dev-user
 Group=your-dev-user
 ExecStart=/usr/local/bin/workspace-mcp -config /etc/workspace-mcp/config.yaml
-# 仅存放敏感环境变量（如 WORKSPACE_MCP_SMTP_PASSWORD、WORKSPACE_MCP_ASSETS_SYNC_PASSWORD）；
+# 仅存放敏感环境变量（如 WORKSPACE_MCP_OAUTH_CLIENT_SECRET、WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD、
+# WORKSPACE_MCP_OAUTH_SIGNING_SECRET、WORKSPACE_MCP_SMTP_PASSWORD、WORKSPACE_MCP_ASSETS_SYNC_PASSWORD）；
 # 务必限制权限为 0600（chmod 600 /etc/workspace-mcp/env），切勿提交到任何 Git 仓库。
 EnvironmentFile=-/etc/workspace-mcp/env
 Restart=on-failure

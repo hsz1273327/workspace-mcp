@@ -1,0 +1,1176 @@
+package security
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	builtinOAuthSubject    = "owner"
+	builtinAuthCodeTTL     = 60 * time.Second
+	builtinCSRFTokenBytes  = 32
+	builtinTokenBytes      = 32
+	builtinCSRFCookieName  = "workspace_mcp_oauth_csrf"
+	builtinMaxFormBytes    = 16 * 1024
+	builtinMaxCodes        = 128
+	builtinMaxRefresh      = 64
+	builtinMaxRateLimitIPs = 1024
+	builtinRateLimitMax    = 10
+	builtinRateLimitWindow = 15 * time.Minute
+	builtinClockSkew       = time.Minute
+)
+
+// BuiltinOAuthOptions configures the self-hosted single-user OAuth 2.0 Authorization Server.
+type BuiltinOAuthOptions struct {
+	PublicURL           string
+	MCPPath             string
+	ClientID            string
+	ClientSecret        string
+	AdminPassword       string
+	SigningSecret       []byte
+	AllowedRedirectURIs []string
+	ScopesSupported     []string
+	AccessTokenTTL      time.Duration
+	RefreshTokenTTL     time.Duration
+	StateFile           string
+	Now                 func() time.Time
+}
+
+type authCodeRecord struct {
+	ClientID      string
+	RedirectURI   string
+	Scope         string
+	CodeChallenge string
+	ExpiresAt     time.Time
+}
+
+type refreshTokenRecord struct {
+	ClientID  string    `json:"client_id"`
+	Scope     string    `json:"scope"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type persistedOAuthState struct {
+	RefreshTokens map[string]refreshTokenRecord `json:"refresh_tokens"`
+}
+
+type builtinAuthServerMetadata struct {
+	Issuer                            string   `json:"issuer"`
+	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
+	TokenEndpoint                     string   `json:"token_endpoint"`
+	ResponseTypesSupported            []string `json:"response_types_supported"`
+	GrantTypesSupported               []string `json:"grant_types_supported"`
+	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported"`
+	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
+	ScopesSupported                   []string `json:"scopes_supported,omitempty"`
+}
+
+type builtinTokenResponse struct {
+	AccessToken  string `json:"access_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int64  `json:"expires_in"`
+	RefreshToken string `json:"refresh_token"`
+	Scope        string `json:"scope,omitempty"`
+}
+
+type builtinJWTHeader struct {
+	Alg string `json:"alg"`
+	Typ string `json:"typ"`
+}
+
+type builtinJWTClaims struct {
+	Iss      string `json:"iss"`
+	Sub      string `json:"sub"`
+	Aud      string `json:"aud"`
+	ClientID string `json:"client_id"`
+	Scope    string `json:"scope,omitempty"`
+	Iat      int64  `json:"iat"`
+	Nbf      int64  `json:"nbf"`
+	Exp      int64  `json:"exp"`
+	Jti      string `json:"jti"`
+}
+
+// BuiltinOAuthServer implements a zero-third-party single-user OAuth 2.0 Authorization Server
+// and Bearer Resource Server verifier (RFC 8414 + OAuth 2.1 Authorization Code + mandatory PKCE S256
+// + refresh token rotation).
+type BuiltinOAuthServer struct {
+	publicURL        string
+	resourceURL      string
+	resourceMetaURL  string
+	clientID         string
+	clientSecret     string
+	adminPassword    string
+	signingSecret    []byte
+	ephemeralSigning bool
+	allowedRedirects map[string]struct{}
+	scopesSupported  []string
+	accessTokenTTL   time.Duration
+	refreshTokenTTL  time.Duration
+	stateFile        string
+	nowFunc          func() time.Time
+
+	mu            sync.Mutex
+	codes         map[string]authCodeRecord
+	refreshTokens map[string]refreshTokenRecord // keyed by hex(sha256(refresh_token))
+	failedLogins  map[string][]time.Time        // keyed by client IP
+}
+
+type authorizeTemplateData struct {
+	ClientID            string
+	RedirectURI         string
+	RedirectHost        string
+	Scope               string
+	State               string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	CSRFToken           string
+	Error               string
+}
+
+var authorizePageTmpl = template.Must(template.New("authorize").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>workspace-mcp Authorization</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; display: flex; justify-content: center; align-items: center; min-height: 100vh; box-sizing: border-box; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; max-width: 420px; width: 100%; padding: 28px; box-shadow: 0 20px 40px rgba(0,0,0,0.35); }
+  h1 { margin: 0 0 8px; font-size: 20px; color: #f8fafc; }
+  p.sub { margin: 0 0 20px; font-size: 14px; color: #94a3b8; line-height: 1.5; }
+  .meta { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 12px; margin-bottom: 18px; font-size: 13px; }
+  .meta div { margin: 4px 0; word-break: break-all; }
+  .meta strong { color: #cbd5e1; }
+  .err { background: #450a0a; border: 1px solid #991b1b; color: #fecaca; border-radius: 8px; padding: 10px 12px; margin-bottom: 16px; font-size: 13px; }
+  label { display: block; font-size: 13px; color: #cbd5e1; margin-bottom: 6px; }
+  input[type=password] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 15px; margin-bottom: 18px; }
+  .actions { display: flex; gap: 10px; }
+  button { flex: 1; padding: 10px 14px; border-radius: 8px; border: none; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button.approve { background: #2563eb; color: #ffffff; }
+  button.deny { background: #334155; color: #e2e8f0; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Authorize workspace-mcp</h1>
+    <p class="sub">Sign in with your administrator password to grant this MCP client access to your workspace control plane.</p>
+    <div class="meta">
+      <div><strong>Client:</strong> {{.ClientID}}</div>
+      <div><strong>Callback:</strong> {{.RedirectHost}}</div>
+      {{if .Scope}}<div><strong>Scope:</strong> {{.Scope}}</div>{{end}}
+    </div>
+    {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="client_id" value="{{.ClientID}}">
+      <input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
+      <input type="hidden" name="response_type" value="code">
+      <input type="hidden" name="scope" value="{{.Scope}}">
+      <input type="hidden" name="state" value="{{.State}}">
+      <input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
+      <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <label for="password">Administrator Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+      <div class="actions">
+        <button class="deny" type="submit" name="decision" value="deny" formnovalidate>Deny</button>
+        <button class="approve" type="submit" name="decision" value="approve">Authorize</button>
+      </div>
+    </form>
+  </div>
+</body>
+</html>
+`))
+
+// NewBuiltinOAuthServer constructs the built-in self-hosted OAuth 2.0 Authorization Server.
+func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error) {
+	publicURL := strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/")
+	if publicURL == "" {
+		return nil, errors.New("public_url is required for built-in OAuth server")
+	}
+	mcpPath := strings.TrimSpace(opts.MCPPath)
+	if mcpPath == "" {
+		mcpPath = "/mcp"
+	}
+	if !strings.HasPrefix(mcpPath, "/") {
+		mcpPath = "/" + mcpPath
+	}
+
+	clientID := strings.TrimSpace(opts.ClientID)
+	if clientID == "" {
+		return nil, errors.New("client_id is required for built-in OAuth server")
+	}
+	if opts.AdminPassword == "" {
+		return nil, errors.New("admin password is required for built-in OAuth server")
+	}
+
+	allowedRedirects := make(map[string]struct{}, len(opts.AllowedRedirectURIs))
+	for _, u := range opts.AllowedRedirectURIs {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			allowedRedirects[trimmed] = struct{}{}
+		}
+	}
+	if len(allowedRedirects) == 0 {
+		return nil, errors.New("at least one allowed_redirect_uris entry is required for built-in OAuth server")
+	}
+
+	signingSecret := append([]byte(nil), opts.SigningSecret...)
+	ephemeral := false
+	if len(signingSecret) == 0 {
+		signingSecret = make([]byte, 32)
+		if _, err := rand.Read(signingSecret); err != nil {
+			return nil, fmt.Errorf("generate ephemeral signing secret: %w", err)
+		}
+		ephemeral = true
+	}
+
+	accessTTL := opts.AccessTokenTTL
+	if accessTTL <= 0 {
+		accessTTL = time.Hour
+	}
+	refreshTTL := opts.RefreshTokenTTL
+	if refreshTTL <= 0 {
+		refreshTTL = 30 * 24 * time.Hour
+	}
+
+	scopes := make([]string, 0, len(opts.ScopesSupported))
+	for _, sc := range opts.ScopesSupported {
+		if trimmed := strings.TrimSpace(sc); trimmed != "" {
+			scopes = append(scopes, trimmed)
+		}
+	}
+	if len(scopes) == 0 {
+		scopes = []string{"mcp"}
+	}
+
+	nowFunc := opts.Now
+	if nowFunc == nil {
+		nowFunc = time.Now
+	}
+
+	srv := &BuiltinOAuthServer{
+		publicURL:        publicURL,
+		resourceURL:      publicURL + mcpPath,
+		resourceMetaURL:  publicURL + wellKnownOAuthPR,
+		clientID:         clientID,
+		clientSecret:     opts.ClientSecret,
+		adminPassword:    opts.AdminPassword,
+		signingSecret:    signingSecret,
+		ephemeralSigning: ephemeral,
+		allowedRedirects: allowedRedirects,
+		scopesSupported:  scopes,
+		accessTokenTTL:   accessTTL,
+		refreshTokenTTL:  refreshTTL,
+		stateFile:        strings.TrimSpace(opts.StateFile),
+		nowFunc:          nowFunc,
+		codes:            make(map[string]authCodeRecord),
+		refreshTokens:    make(map[string]refreshTokenRecord),
+		failedLogins:     make(map[string][]time.Time),
+	}
+
+	if srv.stateFile != "" {
+		if err := srv.loadStateFile(); err != nil {
+			return nil, fmt.Errorf("load builtin oauth state_file: %w", err)
+		}
+	}
+
+	return srv, nil
+}
+
+// EphemeralSigningSecret reports whether the server generated an in-memory signing secret
+// because no persistent signing_secret_env value was provided.
+func (s *BuiltinOAuthServer) EphemeralSigningSecret() bool {
+	return s.ephemeralSigning
+}
+
+// ResourceMetadataURL returns the RFC 9728 Protected Resource Metadata URL.
+func (s *BuiltinOAuthServer) ResourceMetadataURL() string {
+	return s.resourceMetaURL
+}
+
+// AuthorizationServerMetadataHandler serves RFC 8414 /.well-known/oauth-authorization-server metadata.
+func (s *BuiltinOAuthServer) AuthorizationServerMetadataHandler() http.Handler {
+	authMethods := []string{"none"}
+	if s.clientSecret != "" {
+		authMethods = []string{"client_secret_basic", "client_secret_post"}
+	}
+	meta := builtinAuthServerMetadata{
+		Issuer:                            s.publicURL,
+		AuthorizationEndpoint:             s.publicURL + "/oauth/authorize",
+		TokenEndpoint:                     s.publicURL + "/oauth/token",
+		ResponseTypesSupported:            []string{"code"},
+		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
+		CodeChallengeMethodsSupported:     []string{"S256"},
+		TokenEndpointAuthMethodsSupported: authMethods,
+		ScopesSupported:                   s.scopesSupported,
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(meta)
+		}
+	})
+}
+
+// AuthorizeHandler serves GET (login/consent page) and POST (credential verification + code issuance) on /oauth/authorize.
+func (s *BuiltinOAuthServer) AuthorizeHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setOAuthSecurityHeaders(w)
+
+		switch r.Method {
+		case http.MethodGet:
+			s.handleAuthorizeGet(w, r)
+		case http.MethodPost:
+			s.handleAuthorizePost(w, r)
+		default:
+			w.Header().Set("Allow", "GET, POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+}
+
+func (s *BuiltinOAuthServer) handleAuthorizeGet(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	clientID := strings.TrimSpace(q.Get("client_id"))
+	redirectURI := strings.TrimSpace(q.Get("redirect_uri"))
+	responseType := strings.TrimSpace(q.Get("response_type"))
+	scope := strings.TrimSpace(q.Get("scope"))
+	state := q.Get("state")
+	codeChallenge := strings.TrimSpace(q.Get("code_challenge"))
+	codeChallengeMethod := strings.TrimSpace(q.Get("code_challenge_method"))
+
+	if err := s.validateAuthorizeBaseParams(clientID, redirectURI); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if errCode, errDesc := validateAuthorizeFlowParams(responseType, codeChallenge, codeChallengeMethod); errCode != "" {
+		redirectOAuthError(w, r, redirectURI, errCode, errDesc, state)
+		return
+	}
+
+	csrfToken, err := s.issueCSRFCookie(w)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.renderAuthorizePage(w, http.StatusOK, authorizeTemplateData{
+		ClientID:            clientID,
+		RedirectURI:         redirectURI,
+		RedirectHost:        displayRedirectHost(redirectURI),
+		Scope:               scope,
+		State:               state,
+		CodeChallenge:       codeChallenge,
+		CodeChallengeMethod: codeChallengeMethod,
+		CSRFToken:           csrfToken,
+	})
+}
+
+func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, builtinMaxFormBytes)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+
+	clientID := strings.TrimSpace(r.PostFormValue("client_id"))
+	redirectURI := strings.TrimSpace(r.PostFormValue("redirect_uri"))
+	responseType := strings.TrimSpace(r.PostFormValue("response_type"))
+	scope := strings.TrimSpace(r.PostFormValue("scope"))
+	state := r.PostFormValue("state")
+	codeChallenge := strings.TrimSpace(r.PostFormValue("code_challenge"))
+	codeChallengeMethod := strings.TrimSpace(r.PostFormValue("code_challenge_method"))
+	decision := strings.TrimSpace(r.PostFormValue("decision"))
+	csrfForm := strings.TrimSpace(r.PostFormValue("csrf_token"))
+	password := r.PostFormValue("password")
+
+	if err := s.validateAuthorizeBaseParams(clientID, redirectURI); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if errCode, errDesc := validateAuthorizeFlowParams(responseType, codeChallenge, codeChallengeMethod); errCode != "" {
+		redirectOAuthError(w, r, redirectURI, errCode, errDesc, state)
+		return
+	}
+
+	csrfCookie, err := r.Cookie(builtinCSRFCookieName)
+	if err != nil || csrfForm == "" || subtle.ConstantTimeCompare([]byte(csrfCookie.Value), []byte(csrfForm)) != 1 {
+		newCSRF, _ := s.issueCSRFCookie(w)
+		s.renderAuthorizePage(w, http.StatusForbidden, authorizeTemplateData{
+			ClientID:            clientID,
+			RedirectURI:         redirectURI,
+			RedirectHost:        displayRedirectHost(redirectURI),
+			Scope:               scope,
+			State:               state,
+			CodeChallenge:       codeChallenge,
+			CodeChallengeMethod: codeChallengeMethod,
+			CSRFToken:           newCSRF,
+			Error:               "Invalid or expired session token. Please try again.",
+		})
+		return
+	}
+
+	if strings.EqualFold(decision, "deny") {
+		redirectOAuthError(w, r, redirectURI, "access_denied", "user denied authorization", state)
+		return
+	}
+
+	clientIP := remoteIP(r)
+	if s.isRateLimited(clientIP) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(builtinRateLimitWindow.Seconds())))
+		newCSRF, _ := s.issueCSRFCookie(w)
+		s.renderAuthorizePage(w, http.StatusTooManyRequests, authorizeTemplateData{
+			ClientID:            clientID,
+			RedirectURI:         redirectURI,
+			RedirectHost:        displayRedirectHost(redirectURI),
+			Scope:               scope,
+			State:               state,
+			CodeChallenge:       codeChallenge,
+			CodeChallengeMethod: codeChallengeMethod,
+			CSRFToken:           newCSRF,
+			Error:               "Too many failed login attempts. Please wait and try again.",
+		})
+		return
+	}
+
+	if !verifyPassword(password, s.adminPassword) {
+		s.recordFailedLogin(clientIP)
+		newCSRF, _ := s.issueCSRFCookie(w)
+		s.renderAuthorizePage(w, http.StatusUnauthorized, authorizeTemplateData{
+			ClientID:            clientID,
+			RedirectURI:         redirectURI,
+			RedirectHost:        displayRedirectHost(redirectURI),
+			Scope:               scope,
+			State:               state,
+			CodeChallenge:       codeChallenge,
+			CodeChallengeMethod: codeChallengeMethod,
+			CSRFToken:           newCSRF,
+			Error:               "Invalid administrator password.",
+		})
+		return
+	}
+
+	s.clearFailedLogins(clientIP)
+
+	code, err := randomBase64URL(builtinTokenBytes)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	now := s.nowFunc()
+	s.mu.Lock()
+	s.pruneExpiredCodesLocked(now)
+	if len(s.codes) >= builtinMaxCodes {
+		s.mu.Unlock()
+		http.Error(w, "too many pending authorization requests", http.StatusServiceUnavailable)
+		return
+	}
+	s.codes[code] = authCodeRecord{
+		ClientID:      clientID,
+		RedirectURI:   redirectURI,
+		Scope:         scope,
+		CodeChallenge: codeChallenge,
+		ExpiresAt:     now.Add(builtinAuthCodeTTL),
+	}
+	s.mu.Unlock()
+
+	target, err := url.Parse(redirectURI)
+	if err != nil {
+		http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
+		return
+	}
+	qp := target.Query()
+	qp.Set("code", code)
+	if state != "" {
+		qp.Set("state", state)
+	}
+	target.RawQuery = qp.Encode()
+	http.Redirect(w, r, target.String(), http.StatusFound)
+}
+
+// TokenHandler handles POST /oauth/token for grant_type=authorization_code and grant_type=refresh_token.
+func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			writeOAuthTokenError(w, http.StatusMethodNotAllowed, "invalid_request", "POST method required")
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, builtinMaxFormBytes)
+		if err := r.ParseForm(); err != nil {
+			writeOAuthTokenError(w, http.StatusBadRequest, "invalid_request", "invalid form body")
+			return
+		}
+
+		clientID, err := s.authenticateTokenClient(r)
+		if err != nil {
+			if s.clientSecret != "" {
+				w.Header().Set("WWW-Authenticate", `Basic realm="workspace-mcp"`)
+			}
+			writeOAuthTokenError(w, http.StatusUnauthorized, "invalid_client", err.Error())
+			return
+		}
+
+		grantType := strings.TrimSpace(r.PostFormValue("grant_type"))
+		switch grantType {
+		case "authorization_code":
+			s.handleAuthorizationCodeGrant(w, r, clientID)
+		case "refresh_token":
+			s.handleRefreshTokenGrant(w, r, clientID)
+		default:
+			writeOAuthTokenError(w, http.StatusBadRequest, "unsupported_grant_type", "supported grant types are authorization_code and refresh_token")
+		}
+	})
+}
+
+func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, error) {
+	basicUser, basicPass, hasBasic := r.BasicAuth()
+	formID := strings.TrimSpace(r.PostFormValue("client_id"))
+	formSecret := r.PostFormValue("client_secret")
+
+	if hasBasic && formSecret != "" {
+		return "", errors.New("multiple client authentication methods provided")
+	}
+
+	if hasBasic {
+		// RFC 6749 §2.3.1 mandates application/x-www-form-urlencoded encoding of client_id
+		// and client_secret inside HTTP Basic Auth; also accept raw values for compatibility
+		// with clients that omit form-encoding before Base64.
+		if !matchBasicCredential(strings.TrimSpace(basicUser), s.clientID) {
+			return "", errors.New("unknown client_id")
+		}
+		if formID != "" && subtle.ConstantTimeCompare([]byte(formID), []byte(s.clientID)) != 1 {
+			return "", errors.New("mismatched client_id")
+		}
+		if s.clientSecret != "" && !matchBasicCredential(basicPass, s.clientSecret) {
+			return "", errors.New("invalid client_secret")
+		}
+		return s.clientID, nil
+	}
+
+	if subtle.ConstantTimeCompare([]byte(formID), []byte(s.clientID)) != 1 {
+		return "", errors.New("unknown client_id")
+	}
+	if s.clientSecret != "" {
+		if subtle.ConstantTimeCompare([]byte(formSecret), []byte(s.clientSecret)) != 1 {
+			return "", errors.New("invalid client_secret")
+		}
+	}
+	return s.clientID, nil
+}
+
+func matchBasicCredential(raw, expected string) bool {
+	if decoded, err := url.QueryUnescape(raw); err == nil {
+		if subtle.ConstantTimeCompare([]byte(decoded), []byte(expected)) == 1 {
+			return true
+		}
+	}
+	return subtle.ConstantTimeCompare([]byte(raw), []byte(expected)) == 1
+}
+
+func (s *BuiltinOAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, clientID string) {
+	code := strings.TrimSpace(r.PostFormValue("code"))
+	redirectURI := strings.TrimSpace(r.PostFormValue("redirect_uri"))
+	codeVerifier := strings.TrimSpace(r.PostFormValue("code_verifier"))
+
+	if code == "" || redirectURI == "" || codeVerifier == "" {
+		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_request", "code, redirect_uri, and code_verifier are required")
+		return
+	}
+	if len(codeVerifier) < 43 || len(codeVerifier) > 128 {
+		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "invalid PKCE code_verifier length")
+		return
+	}
+
+	now := s.nowFunc()
+	s.mu.Lock()
+	rec, ok := s.codes[code]
+	if ok {
+		// Single-use consumption: always delete immediately upon lookup.
+		delete(s.codes, code)
+	}
+	s.pruneExpiredCodesLocked(now)
+	s.mu.Unlock()
+
+	if !ok || now.After(rec.ExpiresAt) {
+		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or expired")
+		return
+	}
+	if rec.ClientID != clientID || rec.RedirectURI != redirectURI {
+		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "authorization code binding mismatch")
+		return
+	}
+	if !verifyPKCES256(codeVerifier, rec.CodeChallenge) {
+		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
+		return
+	}
+
+	s.issueTokenPair(w, clientID, rec.Scope)
+}
+
+func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, clientID string) {
+	rawRefresh := strings.TrimSpace(r.PostFormValue("refresh_token"))
+	if rawRefresh == "" {
+		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
+		return
+	}
+
+	tokenHash := hashTokenHex(rawRefresh)
+	now := s.nowFunc()
+
+	s.mu.Lock()
+	rec, ok := s.refreshTokens[tokenHash]
+	if ok {
+		// Strict rotation: invalidate old refresh token immediately.
+		delete(s.refreshTokens, tokenHash)
+	}
+	s.pruneExpiredRefreshLocked(now)
+	if ok && s.stateFile != "" {
+		if err := s.saveStateFileLocked(); err != nil {
+			slog.Warn("failed to persist built-in oauth state_file after rotation", "path", s.stateFile, "error", err)
+		}
+	}
+	s.mu.Unlock()
+
+	if !ok || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
+		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
+		return
+	}
+
+	s.issueTokenPair(w, clientID, rec.Scope)
+}
+
+func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, scope string) {
+	now := s.nowFunc()
+	accessToken, err := s.signAccessToken(clientID, scope, now)
+	if err != nil {
+		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to mint access token")
+		return
+	}
+	refreshToken, err := randomBase64URL(builtinTokenBytes)
+	if err != nil {
+		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to mint refresh token")
+		return
+	}
+
+	refreshHash := hashTokenHex(refreshToken)
+	s.mu.Lock()
+	s.pruneExpiredRefreshLocked(now)
+	if len(s.refreshTokens) >= builtinMaxRefresh {
+		s.evictOldestRefreshLocked()
+	}
+	s.refreshTokens[refreshHash] = refreshTokenRecord{
+		ClientID:  clientID,
+		Scope:     scope,
+		ExpiresAt: now.Add(s.refreshTokenTTL),
+	}
+	if s.stateFile != "" {
+		if err := s.saveStateFileLocked(); err != nil {
+			slog.Warn("failed to persist built-in oauth state_file", "path", s.stateFile, "error", err)
+		}
+	}
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(builtinTokenResponse{
+		AccessToken:  accessToken,
+		TokenType:    "Bearer",
+		ExpiresIn:    int64(s.accessTokenTTL.Seconds()),
+		RefreshToken: refreshToken,
+		Scope:        scope,
+	})
+}
+
+func (s *BuiltinOAuthServer) signAccessToken(clientID, scope string, now time.Time) (string, error) {
+	jti, err := randomBase64URL(16)
+	if err != nil {
+		return "", err
+	}
+	hdrJSON, err := json.Marshal(builtinJWTHeader{Alg: "HS256", Typ: "JWT"})
+	if err != nil {
+		return "", err
+	}
+	claims := builtinJWTClaims{
+		Iss:      s.publicURL,
+		Sub:      builtinOAuthSubject,
+		Aud:      s.resourceURL,
+		ClientID: clientID,
+		Scope:    scope,
+		Iat:      now.Unix(),
+		Nbf:      now.Unix(),
+		Exp:      now.Add(s.accessTokenTTL).Unix(),
+		Jti:      jti,
+	}
+	clmJSON, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(clmJSON)
+	mac := hmac.New(sha256.New, s.signingSecret)
+	mac.Write([]byte(signingInput))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return signingInput + "." + sig, nil
+}
+
+// VerifyToken validates an HS256 JWT access token minted by this BuiltinOAuthServer.
+func (s *BuiltinOAuthServer) VerifyToken(_ context.Context, rawToken string) error {
+	parts := strings.Split(rawToken, ".")
+	if len(parts) != 3 {
+		return errors.New("malformed jwt")
+	}
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return fmt.Errorf("decode header: %w", err)
+	}
+	var hdr builtinJWTHeader
+	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
+		return fmt.Errorf("unmarshal header: %w", err)
+	}
+	if hdr.Alg != "HS256" {
+		return fmt.Errorf("unsupported jwt alg %q", hdr.Alg)
+	}
+
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return fmt.Errorf("decode signature: %w", err)
+	}
+	signingInput := parts[0] + "." + parts[1]
+	mac := hmac.New(sha256.New, s.signingSecret)
+	mac.Write([]byte(signingInput))
+	if !hmac.Equal(sigBytes, mac.Sum(nil)) {
+		return errors.New("invalid jwt signature")
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return fmt.Errorf("decode payload: %w", err)
+	}
+	var claims builtinJWTClaims
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return fmt.Errorf("unmarshal claims: %w", err)
+	}
+	if strings.TrimRight(claims.Iss, "/") != s.publicURL {
+		return fmt.Errorf("jwt issuer mismatch: got %q", claims.Iss)
+	}
+	if claims.Aud != s.resourceURL && claims.Aud != s.publicURL {
+		return errors.New("jwt audience mismatch")
+	}
+	if claims.Sub != builtinOAuthSubject {
+		return errIdentityForbidden
+	}
+
+	now := s.nowFunc()
+	if claims.Exp == 0 || now.After(time.Unix(claims.Exp, 0).Add(builtinClockSkew)) {
+		return errors.New("jwt expired")
+	}
+	if claims.Nbf != 0 && now.Add(builtinClockSkew).Before(time.Unix(claims.Nbf, 0)) {
+		return errors.New("jwt not yet valid")
+	}
+	return nil
+}
+
+// Middleware enforces Bearer authentication using tokens issued by this BuiltinOAuthServer.
+func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := extractBearerToken(r)
+		if token == "" {
+			writeUnauthorized(w, s.resourceMetaURL, "missing Bearer access token")
+			return
+		}
+		if err := s.VerifyToken(r.Context(), token); err != nil {
+			if errors.Is(err, errIdentityForbidden) {
+				writeForbidden(w, err.Error())
+				return
+			}
+			writeUnauthorized(w, s.resourceMetaURL, "invalid Bearer access token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *BuiltinOAuthServer) validateAuthorizeBaseParams(clientID, redirectURI string) error {
+	if subtle.ConstantTimeCompare([]byte(clientID), []byte(s.clientID)) != 1 {
+		return errors.New("invalid client_id")
+	}
+	if _, ok := s.allowedRedirects[redirectURI]; !ok {
+		return errors.New("redirect_uri is not in allowed_redirect_uris")
+	}
+	return nil
+}
+
+func validateAuthorizeFlowParams(responseType, codeChallenge, codeChallengeMethod string) (errCode, errDesc string) {
+	if responseType != "code" {
+		return "unsupported_response_type", "only response_type=code is supported"
+	}
+	if codeChallengeMethod != "S256" {
+		return "invalid_request", "PKCE code_challenge_method=S256 is required"
+	}
+	if len(codeChallenge) < 43 || len(codeChallenge) > 128 {
+		return "invalid_request", "valid PKCE code_challenge is required"
+	}
+	return "", ""
+}
+
+func (s *BuiltinOAuthServer) issueCSRFCookie(w http.ResponseWriter) (string, error) {
+	tok, err := randomBase64URL(builtinCSRFTokenBytes)
+	if err != nil {
+		return "", err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     builtinCSRFCookieName,
+		Value:    tok,
+		Path:     "/oauth/authorize",
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(strings.ToLower(s.publicURL), "https://"),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   600,
+	})
+	return tok, nil
+}
+
+func (s *BuiltinOAuthServer) renderAuthorizePage(w http.ResponseWriter, status int, data authorizeTemplateData) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_ = authorizePageTmpl.Execute(w, data)
+}
+
+func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
+	now := s.nowFunc()
+	cutoff := now.Add(-builtinRateLimitWindow)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := filterTimestampsAfter(s.failedLogins[ip], cutoff)
+	if len(kept) == 0 {
+		delete(s.failedLogins, ip)
+		return false
+	}
+	s.failedLogins[ip] = kept
+	return len(kept) >= builtinRateLimitMax
+}
+
+func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {
+	now := s.nowFunc()
+	cutoff := now.Add(-builtinRateLimitWindow)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.failedLogins[ip]; !exists && len(s.failedLogins) >= builtinMaxRateLimitIPs {
+		s.pruneFailedLoginsLocked(cutoff)
+		if len(s.failedLogins) >= builtinMaxRateLimitIPs {
+			s.evictOldestFailedLoginLocked()
+		}
+	}
+	kept := filterTimestampsAfter(s.failedLogins[ip], cutoff)
+	s.failedLogins[ip] = append(kept, now)
+}
+
+func (s *BuiltinOAuthServer) clearFailedLogins(ip string) {
+	s.mu.Lock()
+	delete(s.failedLogins, ip)
+	s.mu.Unlock()
+}
+
+func (s *BuiltinOAuthServer) pruneFailedLoginsLocked(cutoff time.Time) {
+	for ip, list := range s.failedLogins {
+		kept := filterTimestampsAfter(list, cutoff)
+		if len(kept) == 0 {
+			delete(s.failedLogins, ip)
+		} else {
+			s.failedLogins[ip] = kept
+		}
+	}
+}
+
+func (s *BuiltinOAuthServer) evictOldestFailedLoginLocked() {
+	var oldestIP string
+	var oldestTime time.Time
+	first := true
+	for ip, list := range s.failedLogins {
+		var latest time.Time
+		if len(list) > 0 {
+			latest = list[len(list)-1]
+		}
+		if first || latest.Before(oldestTime) {
+			oldestIP = ip
+			oldestTime = latest
+			first = false
+		}
+	}
+	if !first {
+		delete(s.failedLogins, oldestIP)
+	}
+}
+
+func filterTimestampsAfter(list []time.Time, cutoff time.Time) []time.Time {
+	if len(list) == 0 {
+		return nil
+	}
+	out := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			out = append(out, ts)
+		}
+	}
+	return out
+}
+
+func (s *BuiltinOAuthServer) pruneExpiredCodesLocked(now time.Time) {
+	for code, rec := range s.codes {
+		if now.After(rec.ExpiresAt) {
+			delete(s.codes, code)
+		}
+	}
+}
+
+func (s *BuiltinOAuthServer) pruneExpiredRefreshLocked(now time.Time) {
+	for h, rec := range s.refreshTokens {
+		if now.After(rec.ExpiresAt) {
+			delete(s.refreshTokens, h)
+		}
+	}
+}
+
+func (s *BuiltinOAuthServer) evictOldestRefreshLocked() {
+	var oldestKey string
+	var oldestTime time.Time
+	first := true
+	for k, rec := range s.refreshTokens {
+		if first || rec.ExpiresAt.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = rec.ExpiresAt
+			first = false
+		}
+	}
+	if !first {
+		delete(s.refreshTokens, oldestKey)
+	}
+}
+
+func (s *BuiltinOAuthServer) loadStateFile() error {
+	raw, err := os.ReadFile(s.stateFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var st persistedOAuthState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return err
+	}
+	now := s.nowFunc()
+	for h, rec := range st.RefreshTokens {
+		if now.Before(rec.ExpiresAt) {
+			s.refreshTokens[h] = rec
+		}
+	}
+	return nil
+}
+
+func (s *BuiltinOAuthServer) saveStateFileLocked() error {
+	if s.stateFile == "" {
+		return nil
+	}
+	dir := filepath.Dir(s.stateFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(persistedOAuthState{RefreshTokens: s.refreshTokens}, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".oauth-state-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, s.stateFile); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func verifyPKCES256(verifier, expectedChallenge string) bool {
+	sum := sha256.Sum256([]byte(verifier))
+	computed := base64.RawURLEncoding.EncodeToString(sum[:])
+	return subtle.ConstantTimeCompare([]byte(computed), []byte(expectedChallenge)) == 1
+}
+
+// verifyPassword validates candidate against configured adminPassword in constant time.
+// Supported formats:
+//   - "pbkdf2-sha256:<iterations>$<salt_rawurl_b64>$<dk_rawurl_b64>"
+//   - "sha256:<64-char-hex>"
+//   - raw plaintext string (from environment variable)
+func verifyPassword(candidate, configured string) bool {
+	if strings.HasPrefix(configured, "pbkdf2-sha256:") {
+		spec := strings.TrimPrefix(configured, "pbkdf2-sha256:")
+		parts := strings.Split(spec, "$")
+		if len(parts) != 3 {
+			return false
+		}
+		iter, err := strconv.Atoi(parts[0])
+		if err != nil || iter < 10000 || iter > 2000000 {
+			return false
+		}
+		salt, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil || len(salt) < 8 {
+			return false
+		}
+		expectedDK, err := base64.RawURLEncoding.DecodeString(parts[2])
+		if err != nil || len(expectedDK) < 16 {
+			return false
+		}
+		actualDK := pbkdf2SHA256([]byte(candidate), salt, iter, len(expectedDK))
+		return subtle.ConstantTimeCompare(actualDK, expectedDK) == 1
+	}
+
+	if strings.HasPrefix(configured, "sha256:") {
+		hexHash := strings.TrimSpace(strings.TrimPrefix(configured, "sha256:"))
+		expectedBytes, err := hex.DecodeString(hexHash)
+		if err != nil || len(expectedBytes) != sha256.Size {
+			return false
+		}
+		sum := sha256.Sum256([]byte(candidate))
+		return subtle.ConstantTimeCompare(sum[:], expectedBytes) == 1
+	}
+
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(configured)) == 1
+}
+
+// pbkdf2SHA256 implements RFC 2898 PBKDF2-HMAC-SHA256 using only Go stdlib.
+func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
+	hashLen := sha256.Size
+	numBlocks := (keyLen + hashLen - 1) / hashLen
+	dk := make([]byte, 0, numBlocks*hashLen)
+	var blockBuf [4]byte
+
+	for block := 1; block <= numBlocks; block++ {
+		binary.BigEndian.PutUint32(blockBuf[:], uint32(block))
+		prf := hmac.New(sha256.New, password)
+		prf.Write(salt)
+		prf.Write(blockBuf[:])
+		u := prf.Sum(nil)
+		t := append([]byte(nil), u...)
+
+		for i := 2; i <= iter; i++ {
+			prf.Reset()
+			prf.Write(u)
+			u = prf.Sum(u[:0])
+			for j := range t {
+				t[j] ^= u[j]
+			}
+		}
+		dk = append(dk, t...)
+	}
+	return dk[:keyLen]
+}
+
+func randomBase64URL(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func hashTokenHex(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func displayRedirectHost(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return raw
+}
+
+func setOAuthSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+}
+
+func redirectOAuthError(w http.ResponseWriter, r *http.Request, redirectURI, errCode, errDesc, state string) {
+	target, err := url.Parse(redirectURI)
+	if err != nil {
+		http.Error(w, errDesc, http.StatusBadRequest)
+		return
+	}
+	qp := target.Query()
+	qp.Set("error", errCode)
+	if errDesc != "" {
+		qp.Set("error_description", errDesc)
+	}
+	if state != "" {
+		qp.Set("state", state)
+	}
+	target.RawQuery = qp.Encode()
+	http.Redirect(w, r, target.String(), http.StatusFound)
+}
+
+func writeOAuthTokenError(w http.ResponseWriter, status int, errCode, errDesc string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error":             errCode,
+		"error_description": errDesc,
+	})
+}

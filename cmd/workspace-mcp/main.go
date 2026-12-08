@@ -51,7 +51,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	verifier, err := buildAuthMiddleware(cfg)
+	verifier, builtinOAuth, err := buildAuthMiddleware(cfg, logger)
 	if err != nil {
 		logger.Error("failed to initialize authentication verifier", "error", err)
 		os.Exit(1)
@@ -101,11 +101,12 @@ func main() {
 	}
 
 	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
-		Version:   version,
-		Config:    cfg,
-		Auth:      verifier,
-		Workspace: wsSvc,
-		Tasks:     taskMgr,
+		Version:     version,
+		Config:      cfg,
+		Auth:        verifier,
+		OAuthServer: builtinOAuth,
+		Workspace:   wsSvc,
+		Tasks:       taskMgr,
 	})
 	if err != nil {
 		logger.Error("failed to build MCP HTTP handler", "error", err)
@@ -134,6 +135,7 @@ func main() {
 			"health_path", cfg.Server.HealthPath,
 			"local_dev_bypass", cfg.Auth.LocalDevBypass,
 			"auth_mode", cfg.Auth.Mode,
+			"oauth_provider", cfg.Auth.OAuth.Provider,
 			"allowed_hosts", cfg.Server.AllowedHosts,
 			"workspace_root", guard.Root(),
 		)
@@ -219,19 +221,23 @@ func newLogger(level string) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: lvl}))
 }
 
-func buildAuthMiddleware(cfg *config.Config) (security.HTTPMiddleware, error) {
+func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTPMiddleware, *security.BuiltinOAuthServer, error) {
 	if cfg.Auth.LocalDevBypass {
-		return security.NewCFJWTVerifier(security.AuthOptions{
+		logger.Warn("auth.local_dev_bypass=true is active; authentication is disabled on loopback")
+		v, err := security.NewCFJWTVerifier(security.AuthOptions{
 			LocalDevBypass: true,
 		})
+		return v, nil, err
 	}
+
 	mode := strings.ToLower(strings.TrimSpace(cfg.Auth.Mode))
 	if mode == "" {
-		mode = "cloudflare_access"
+		mode = "oauth"
 	}
 
 	var cfVerifier *security.CFJWTVerifier
-	var oauthVerifier *security.OAuthVerifier
+	var oauthVerifier security.BearerVerifier
+	var builtinOAuth *security.BuiltinOAuthServer
 	var err error
 
 	if mode == "cloudflare_access" || mode == "both" {
@@ -243,34 +249,90 @@ func buildAuthMiddleware(cfg *config.Config) (security.HTTPMiddleware, error) {
 			JWKSRefreshInterval: cfg.Auth.CloudflareAccess.JWKSRefreshInterval.Duration,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("cloudflare access verifier: %w", err)
+			return nil, nil, fmt.Errorf("cloudflare access verifier: %w", err)
 		}
 	}
+
 	if mode == "oauth" || mode == "both" {
-		oauthVerifier, err = security.NewOAuthVerifier(security.OAuthOptions{
-			LocalDevBypass:      false,
-			PublicURL:           cfg.Auth.OAuth.PublicURL,
-			Issuer:              cfg.Auth.OAuth.Issuer,
-			JWKSURL:             cfg.Auth.OAuth.JWKSURL,
-			Audience:            cfg.Auth.OAuth.Audience,
-			AllowedSubjects:     cfg.Auth.OAuth.AllowedSubjects,
-			AllowedEmails:       cfg.Auth.OAuth.AllowedEmails,
-			ClockSkew:           cfg.Auth.OAuth.ClockSkew.Duration,
-			JWKSRefreshInterval: cfg.Auth.OAuth.JWKSRefreshInterval.Duration,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("oauth verifier: %w", err)
+		provider := strings.ToLower(strings.TrimSpace(cfg.Auth.OAuth.Provider))
+		if provider == "" {
+			provider = "builtin"
+		}
+		switch provider {
+		case "builtin":
+			bCfg := cfg.Auth.OAuth.Builtin
+			adminPass := os.Getenv(strings.TrimSpace(bCfg.AdminPasswordEnv))
+			if adminPass == "" {
+				return nil, nil, fmt.Errorf("built-in OAuth admin password env var %q is empty", bCfg.AdminPasswordEnv)
+			}
+			var clientSecret string
+			if envName := strings.TrimSpace(bCfg.ClientSecretEnv); envName != "" {
+				clientSecret = os.Getenv(envName)
+				if clientSecret == "" {
+					return nil, nil, fmt.Errorf("built-in OAuth client secret env var %q is empty (set it or clear client_secret_env for public PKCE clients)", envName)
+				}
+			}
+			var signingSecret []byte
+			if envName := strings.TrimSpace(bCfg.SigningSecretEnv); envName != "" {
+				if raw := os.Getenv(envName); raw != "" {
+					signingSecret = []byte(raw)
+				}
+			}
+			builtinOAuth, err = security.NewBuiltinOAuthServer(security.BuiltinOAuthOptions{
+				PublicURL:           cfg.Auth.OAuth.PublicURL,
+				MCPPath:             cfg.Server.MCPPath,
+				ClientID:            bCfg.ClientID,
+				ClientSecret:        clientSecret,
+				AdminPassword:       adminPass,
+				SigningSecret:       signingSecret,
+				AllowedRedirectURIs: bCfg.AllowedRedirectURIs,
+				ScopesSupported:     cfg.Auth.OAuth.ScopesSupported,
+				AccessTokenTTL:      bCfg.AccessTokenTTL.Duration,
+				RefreshTokenTTL:     bCfg.RefreshTokenTTL.Duration,
+				StateFile:           bCfg.StateFile,
+			})
+			if err != nil {
+				return nil, nil, fmt.Errorf("built-in oauth server: %w", err)
+			}
+			if builtinOAuth.EphemeralSigningSecret() {
+				logger.Warn("built-in OAuth signing_secret_env is empty; generated an ephemeral signing secret (issued tokens will invalidate on restart)",
+					"signing_secret_env", bCfg.SigningSecretEnv,
+				)
+			}
+			oauthVerifier = builtinOAuth
+		case "external":
+			oauthVerifier, err = security.NewOAuthVerifier(security.OAuthOptions{
+				LocalDevBypass:      false,
+				PublicURL:           cfg.Auth.OAuth.PublicURL,
+				Issuer:              cfg.Auth.OAuth.Issuer,
+				JWKSURL:             cfg.Auth.OAuth.JWKSURL,
+				UserInfoURL:         cfg.Auth.OAuth.UserInfoURL,
+				TokenInfoURL:        cfg.Auth.OAuth.TokenInfoURL,
+				OpaqueTokenMode:     cfg.Auth.OAuth.OpaqueTokenMode,
+				OpaqueCacheTTL:      cfg.Auth.OAuth.OpaqueCacheTTL.Duration,
+				Audience:            cfg.Auth.OAuth.Audience,
+				AllowedSubjects:     cfg.Auth.OAuth.AllowedSubjects,
+				AllowedEmails:       cfg.Auth.OAuth.AllowedEmails,
+				ClockSkew:           cfg.Auth.OAuth.ClockSkew.Duration,
+				JWKSRefreshInterval: cfg.Auth.OAuth.JWKSRefreshInterval.Duration,
+			})
+			if err != nil {
+				return nil, nil, fmt.Errorf("external oauth verifier: %w", err)
+			}
+		default:
+			return nil, nil, fmt.Errorf("unsupported auth.oauth.provider %q", cfg.Auth.OAuth.Provider)
 		}
 	}
 
 	switch mode {
 	case "cloudflare_access":
-		return cfVerifier, nil
+		return cfVerifier, nil, nil
 	case "oauth":
-		return oauthVerifier, nil
+		return oauthVerifier, builtinOAuth, nil
 	case "both":
-		return security.NewMultiAuthVerifier(cfVerifier, oauthVerifier)
+		multi, err := security.NewMultiAuthVerifier(cfVerifier, oauthVerifier)
+		return multi, builtinOAuth, err
 	default:
-		return nil, fmt.Errorf("unsupported auth.mode %q", cfg.Auth.Mode)
+		return nil, nil, fmt.Errorf("unsupported auth.mode %q", cfg.Auth.Mode)
 	}
 }
