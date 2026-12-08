@@ -118,14 +118,15 @@ type OAuthConfig struct {
 // (RFC 8414 + Authorization Code + mandatory PKCE S256 + refresh token rotation).
 // All secrets are injected via environment variables named in *_env fields.
 type BuiltinOAuthConfig struct {
-	ClientID            string   `json:"client_id"`
-	ClientSecretEnv     string   `json:"client_secret_env"`
-	AdminPasswordEnv    string   `json:"admin_password_env"`
-	SigningSecretEnv    string   `json:"signing_secret_env"`
-	AllowedRedirectURIs []string `json:"allowed_redirect_uris"`
-	AccessTokenTTL      Duration `json:"access_token_ttl"`
-	RefreshTokenTTL     Duration `json:"refresh_token_ttl"`
-	StateFile           string   `json:"state_file"`
+	ClientID                   string   `json:"client_id"`
+	ClientSecretEnv            string   `json:"client_secret_env"`
+	AdminPasswordEnv           string   `json:"admin_password_env"`
+	SigningSecretEnv           string   `json:"signing_secret_env"`
+	AllowedRedirectURIs        []string `json:"allowed_redirect_uris"`
+	AllowedRedirectURIPrefixes []string `json:"allowed_redirect_uri_prefixes"`
+	AccessTokenTTL             Duration `json:"access_token_ttl"`
+	RefreshTokenTTL            Duration `json:"refresh_token_ttl"`
+	StateFile                  string   `json:"state_file"`
 }
 
 // CloudflareAccessConfig holds Cloudflare Access JWT validation parameters.
@@ -450,6 +451,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS")); v != "" {
 		cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES")); v != "" {
+		cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL")); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
@@ -783,8 +787,17 @@ func validateBuiltinOAuthConfig(b BuiltinOAuthConfig) error {
 		}
 		validRedirects++
 	}
+	for _, prefix := range b.AllowedRedirectURIPrefixes {
+		if strings.TrimSpace(prefix) == "" {
+			continue
+		}
+		if err := validateRedirectURIPrefix(prefix); err != nil {
+			return fmt.Errorf("invalid auth.oauth.builtin.allowed_redirect_uri_prefixes entry %q: %w", prefix, err)
+		}
+		validRedirects++
+	}
 	if validRedirects == 0 {
-		return errors.New("auth.oauth.builtin.allowed_redirect_uris requires at least one exact redirect URI")
+		return errors.New("auth.oauth.builtin requires at least one entry in allowed_redirect_uris or allowed_redirect_uri_prefixes")
 	}
 
 	if b.AccessTokenTTL.Duration <= 0 || b.AccessTokenTTL.Duration > 24*time.Hour {
@@ -895,6 +908,27 @@ func validateRedirectURI(raw string) error {
 		return nil
 	}
 	return errors.New("must use https:// (or http:// on loopback only)")
+}
+
+func validateRedirectURIPrefix(raw string) error {
+	if err := validateRedirectURI(raw); err != nil {
+		return err
+	}
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return errors.New("must be a valid absolute URI prefix")
+	}
+	if u.RawQuery != "" {
+		return errors.New("prefix must not contain query parameters")
+	}
+	if !strings.HasPrefix(u.Path, "/") || !strings.HasSuffix(u.Path, "/") || u.Path == "/" {
+		return errors.New("prefix must include a non-root path ending with '/' (e.g. https://host/r/)")
+	}
+	if strings.Contains(u.Path, "//") || strings.Contains(u.Path, "..") {
+		return errors.New("prefix path must not contain '..' or '//'")
+	}
+	return nil
 }
 
 func validateHTTPSURL(raw, field string) error {

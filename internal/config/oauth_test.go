@@ -118,4 +118,49 @@ func TestBuiltinOAuthConfigValidationAndEnvOverrides(t *testing.T) {
 			t.Fatalf("unexpected state_file: %q", cfg.Auth.OAuth.Builtin.StateFile)
 		}
 	})
+
+	t.Run("builtin oauth accepts allowed_redirect_uri_prefixes list and rejects unsafe prefixes", func(t *testing.T) {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+		cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{
+			"https://oauth-redirect.googleusercontent.com/r/",
+			"https://chatgpt.com/connector_platform_oauth_redirect/",
+			"http://127.0.0.1:8765/cb/",
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid builtin oauth prefixes to succeed, got: %v", err)
+		}
+
+		for _, badPrefix := range []string{
+			"https://oauth-redirect.googleusercontent.com/",
+			"https://oauth-redirect.googleusercontent.com/r",
+			"https://oauth-redirect.googleusercontent.com/r/*",
+			"https://oauth-redirect.googleusercontent.com/r/../x/",
+			"https://oauth-redirect.googleusercontent.com/r/?foo=bar",
+			"http://evil.example.com/r/",
+		} {
+			bad := Default()
+			bad.Workspace.Root = "/workspaces"
+			bad.Auth.OAuth.PublicURL = "https://mcp.example.com"
+			bad.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{badPrefix}
+			if err := bad.Validate(); err == nil {
+				t.Fatalf("expected unsafe prefix %q to be rejected", badPrefix)
+			}
+		}
+	})
+
+	t.Run("env overrides populate allowed_redirect_uri_prefixes", func(t *testing.T) {
+		t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
+		t.Setenv("WORKSPACE_MCP_OAUTH_PUBLIC_URL", "https://mcp.example.com")
+		t.Setenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES", "https://oauth-redirect.googleusercontent.com/r/, https://chatgpt.com/oauth/")
+
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load builtin oauth with prefixes from env failed: %v", err)
+		}
+		if len(cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes) != 2 {
+			t.Fatalf("unexpected allowed_redirect_uri_prefixes: %+v", cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes)
+		}
+	})
 }
