@@ -169,10 +169,19 @@ auth:
       signing_secret_env: "WORKSPACE_MCP_OAUTH_SIGNING_SECRET"
       # 精确回调白名单（适合固定回调 URL 的客户端，与下方前缀白名单二选一或并用）
       allowed_redirect_uris: []
-      # 推荐：受信任回调前缀白名单（支持同时接入多个客户端，如 Gemini + ChatGPT，部署一次即可无需复制随机后缀再重启）
+      # 推荐：受信任回调前缀白名单（部署一次即可无需复制随机后缀再重启）
       allowed_redirect_uri_prefixes:
         - "https://oauth-redirect.googleusercontent.com/r/"
-        # - "https://chatgpt.com/connector_platform_oauth_redirect/"
+      # 可选：多客户端模式（按 client_id 分组配置独立密钥与回调白名单，请求日志自动携带 client_id 便于统计各平台用量）
+      # clients:
+      #   gemini-web:
+      #     client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
+      #     allowed_redirect_uri_prefixes:
+      #       - "https://oauth-redirect.googleusercontent.com/r/"
+      #   chatgpt-web:
+      #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
+      #     allowed_redirect_uri_prefixes:
+      #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
       access_token_ttl: "1h"
       refresh_token_ttl: "720h"
       state_file: "/var/lib/workspace-mcp/oauth-state.json"
