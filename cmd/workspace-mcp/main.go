@@ -279,17 +279,18 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 				}
 			}
 			builtinOAuth, err = security.NewBuiltinOAuthServer(security.BuiltinOAuthOptions{
-				PublicURL:           cfg.Auth.OAuth.PublicURL,
-				MCPPath:             cfg.Server.MCPPath,
-				ClientID:            bCfg.ClientID,
-				ClientSecret:        clientSecret,
-				AdminPassword:       adminPass,
-				SigningSecret:       signingSecret,
-				AllowedRedirectURIs: bCfg.AllowedRedirectURIs,
-				ScopesSupported:     cfg.Auth.OAuth.ScopesSupported,
-				AccessTokenTTL:      bCfg.AccessTokenTTL.Duration,
-				RefreshTokenTTL:     bCfg.RefreshTokenTTL.Duration,
-				StateFile:           bCfg.StateFile,
+				PublicURL:                  cfg.Auth.OAuth.PublicURL,
+				MCPPath:                    cfg.Server.MCPPath,
+				ClientID:                   bCfg.ClientID,
+				ClientSecret:               clientSecret,
+				AdminPassword:              adminPass,
+				SigningSecret:              signingSecret,
+				AllowedRedirectURIs:        bCfg.AllowedRedirectURIs,
+				AllowedRedirectURIPrefixes: bCfg.AllowedRedirectURIPrefixes,
+				ScopesSupported:            cfg.Auth.OAuth.ScopesSupported,
+				AccessTokenTTL:             bCfg.AccessTokenTTL.Duration,
+				RefreshTokenTTL:            bCfg.RefreshTokenTTL.Duration,
+				StateFile:                  bCfg.StateFile,
 			})
 			if err != nil {
 				return nil, nil, fmt.Errorf("built-in oauth server: %w", err)
