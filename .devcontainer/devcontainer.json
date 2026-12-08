@@ -1,0 +1,24 @@
+{
+  "name": "workspace-mcp (Go Dev Container)",
+  "image": "ghcr.io/hsz1273327/devcontainer-go:go1.25-v0.1.1",
+  "remoteUser": "dev",
+  "mounts": [
+    "source=devcontainer-go-modcache,target=/go/pkg/mod,type=volume",
+    "source=devcontainer-go-buildcache,target=/cache/go-build,type=volume",
+    "source=devcontainer-go-lintcache,target=/cache/golangci-lint,type=volume"
+  ],
+  "remoteEnv": {
+    "GOPROXY": "${localEnv:GOPROXY}",
+    "HTTP_PROXY": "${localEnv:HTTP_PROXY}",
+    "HTTPS_PROXY": "${localEnv:HTTPS_PROXY}",
+    "NO_PROXY": "${localEnv:NO_PROXY}",
+    "ALL_PROXY": "${localEnv:ALL_PROXY}"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go"
+      ]
+    }
+  }
+}
