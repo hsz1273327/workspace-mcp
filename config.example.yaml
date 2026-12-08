@@ -54,9 +54,14 @@ auth:
       # 存放 HS256 Access Token 签名密钥的环境变量名（留空时启动生成临时密钥，重启后已签发 Token 失效）
       # 环境变量覆盖: WORKSPACE_MCP_OAUTH_SIGNING_SECRET_ENV
       signing_secret_env: "WORKSPACE_MCP_OAUTH_SIGNING_SECRET"
-      # 允许的回调 URI 精确白名单（必填，禁止通配符；直接粘贴 Gemini 连接器里的「复制重定向 URI」）
+      # 允许的回调 URI 精确白名单（与下方 allowed_redirect_uri_prefixes 至少配置其一；禁止通配符）
       # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS
       allowed_redirect_uris: []
+      # 可选：受信任的回调 URI 路径前缀白名单（列表，支持同时接入 Gemini / ChatGPT 等多个客户端且无需复制随机后缀后重启）
+      # 须使用 https://（或回环 http://）并以非根路径 "/" 结尾，例如：
+      #   - "https://oauth-redirect.googleusercontent.com/r/"
+      # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES
+      allowed_redirect_uri_prefixes: []
       # Access Token 有效期（默认 "1h"，上限 "24h"）
       # 环境变量覆盖: WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL
       access_token_ttl: "1h"

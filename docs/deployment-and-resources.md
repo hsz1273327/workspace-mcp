@@ -167,18 +167,21 @@ auth:
       client_secret_env: "WORKSPACE_MCP_OAUTH_CLIENT_SECRET"
       admin_password_env: "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD"
       signing_secret_env: "WORKSPACE_MCP_OAUTH_SIGNING_SECRET"
-      allowed_redirect_uris:
-        - "<粘贴 Gemini 连接器页面复制的重定向 URI>"
+      # 精确回调白名单（适合固定回调 URL 的客户端，与下方前缀白名单二选一或并用）
+      allowed_redirect_uris: []
+      # 推荐：受信任回调前缀白名单（支持同时接入多个客户端，如 Gemini + ChatGPT，部署一次即可无需复制随机后缀再重启）
+      allowed_redirect_uri_prefixes:
+        - "https://oauth-redirect.googleusercontent.com/r/"
+        # - "https://chatgpt.com/connector_platform_oauth_redirect/"
       access_token_ttl: "1h"
       refresh_token_ttl: "720h"
       state_file: "/var/lib/workspace-mcp/oauth-state.json"
 ```
 
-**Gemini 网页版连接器接入步骤**：
-1. 打开 Gemini 网页版自定义 MCP 连接器设置，填写 MCP 服务器地址 `https://mcp.example.com/mcp`，鉴权方式选择 **OAuth 2.0**。
-2. 复制页面提供的「重定向 URI」，粘贴到 `config.yaml` 的 `auth.oauth.builtin.allowed_redirect_uris` 并重启 `workspace-mcp`。
-3. 在 Gemini 连接器中填入与 `config.yaml` / `.env` 一致的 `client_id` 与 `WORKSPACE_MCP_OAUTH_CLIENT_SECRET`，点击连接。
-4. 浏览器会跳转至你自己的 `https://mcp.example.com/oauth/authorize` 授权确认页；输入 `WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD` 点击授权后即完成 PKCE `S256` 换票与 Refresh Token 轮换。
+**Gemini 网页版连接器接入步骤（零重启）**：
+1. 在 `config.yaml` 中提前配置 `allowed_redirect_uri_prefixes`（如 `https://oauth-redirect.googleusercontent.com/r/`）并启动 `workspace-mcp`；如需严格锁定单一连接器，也可改用 `allowed_redirect_uris` 填写完整回调地址。
+2. 打开 Gemini 网页版自定义 MCP 连接器设置，填写 MCP 服务器地址 `https://mcp.example.com/mcp`，鉴权方式选择 **OAuth 2.0**，填入与 `config.yaml` / `.env` 一致的 `client_id` 与 `WORKSPACE_MCP_OAUTH_CLIENT_SECRET`，点击连接。
+3. 浏览器会自动跳转至你自己的 `https://mcp.example.com/oauth/authorize` 授权确认页；输入 `WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD` 点击授权后即完成 PKCE `S256` 换票与 Refresh Token 轮换（后续由 30 天 Refresh Token 无感续期）。
    > 若同时经过 Cloudflare Tunnel + Cloudflare Access，请确保在 Cloudflare Access 中为 `/.well-known/oauth-*`、`/oauth/*` 与 `/mcp` 配置 Bypass 策略，避免 Access 拦截标准 OAuth 流程。
 
 #### 模式二（可选第三方服务）：外接第三方 OIDC / OAuth 2.0 IdP（`auth.oauth.provider: "external"`）
