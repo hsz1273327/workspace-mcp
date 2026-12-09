@@ -440,8 +440,8 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 
 	logger.Info("ephemeral preview links enabled",
 		"key_prefix", cfg.Preview.KeyPrefix,
-		"default_ttl", cfg.Preview.DefaultTTL.Duration.String(),
-		"max_ttl", cfg.Preview.MaxTTL.Duration.String(),
+		"default_ttl", cfg.Preview.DefaultTTL.String(),
+		"max_ttl", cfg.Preview.MaxTTL.String(),
 		"max_file_bytes", cfg.Preview.MaxFileBytes,
 	)
 	return svc, nil
