@@ -8,6 +8,8 @@
 #     docker compose -f docker-compose.example.yml --profile tunnel up -d
 #   With optional rclone rcd assets inbox sync sidecar:
 #     docker compose -f docker-compose.example.yml --profile assets-sync up -d
+#   With optional Valkey sidecar for ephemeral signed preview links (create_preview_link):
+#     docker compose -f docker-compose.example.yml --profile preview up -d
 #
 # Note: inside the container, set server.listen_addr to "0.0.0.0:8080" in config.yaml
 # while keeping host port binding restricted to 127.0.0.1 (or use the tunnel profile).
@@ -56,6 +58,8 @@ services:
       WORKSPACE_MCP_OAUTH_SIGNING_SECRET: ${WORKSPACE_MCP_OAUTH_SIGNING_SECRET:-}
       WORKSPACE_MCP_SMTP_PASSWORD: ${WORKSPACE_MCP_SMTP_PASSWORD:-}
       WORKSPACE_MCP_ASSETS_SYNC_PASSWORD: ${WORKSPACE_MCP_ASSETS_SYNC_PASSWORD:-}
+      WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD: ${WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD:-}
+      WORKSPACE_MCP_PREVIEW_SIGNING_SECRET: ${WORKSPACE_MCP_PREVIEW_SIGNING_SECRET:-}
       DOCKER_HOST: ${DOCKER_HOST:-tcp://dind:2376}
       DOCKER_TLS_VERIFY: ${DOCKER_TLS_VERIFY:-1}
       DOCKER_CERT_PATH: ${DOCKER_CERT_PATH:-/certs/client}
@@ -141,6 +145,28 @@ services:
       - ${WORKSPACE_MCP_RCLONE_CONFIG_DIR:-./rclone-config}:/config/rclone
       - workspace_mcp_inbox:/assets-inbox
     mem_limit: 128m
+    cpus: 0.5
+    security_opt:
+      - no-new-privileges:true
+
+  # Optional Valkey/Redis sidecar for ephemeral signed preview links (start with: --profile preview)
+  # Pure in-memory cache with hard maxmemory cap + allkeys-lru eviction + zero disk persistence.
+  valkey-preview:
+    image: ${VALKEY_IMAGE:-valkey/valkey:8-alpine}
+    container_name: workspace-mcp-valkey-preview
+    profiles: ["preview"]
+    restart: unless-stopped
+    environment:
+      VALKEY_PASSWORD: ${WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD:-}
+    entrypoint:
+      - "/bin/sh"
+      - "-c"
+      - |
+        if [ -n "$$VALKEY_PASSWORD" ]; then
+          exec valkey-server --maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no --requirepass "$$VALKEY_PASSWORD"
+        fi
+        exec valkey-server --maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no
+    mem_limit: 640m
     cpus: 0.5
     security_opt:
       - no-new-privileges:true
