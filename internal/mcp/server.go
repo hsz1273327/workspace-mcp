@@ -74,7 +74,16 @@ type ReadFileInput struct {
 
 // ReadImageInput is the input schema for read_image.
 type ReadImageInput struct {
-	Path string `json:"path" jsonschema:"Image file path (PNG, JPEG, WebP, or GIF, max 5 MiB) using dot-free workspace alias (e.g. ws_repo_a1b2c3/shots/frame.png) or canonical <host>/<owner>/<repo>/..."`
+	Path          string `json:"path,omitempty" jsonschema:"Workspace image file path (PNG, JPEG, WebP, or GIF, max 5 MiB) using dot-free alias (e.g. ws_repo_a1b2c3/shots/frame.png) or canonical <host>/<owner>/<repo>/... (mutually exclusive with container_path)"`
+	WorkDir       string `json:"work_dir,omitempty" jsonschema:"Repository directory (ws_... alias or canonical path) required when reading container_path from a DevContainer"`
+	ContainerPath string `json:"container_path,omitempty" jsonschema:"Absolute image file path inside the repository's DevContainer (e.g. /tmp/shot.png); requires work_dir and DevContainer runtime"`
+}
+
+// ReadAudioInput is the input schema for read_audio.
+type ReadAudioInput struct {
+	Path          string `json:"path,omitempty" jsonschema:"Workspace audio file path (WAV, MP3, OGG, FLAC, M4A/MP4, AAC, or WebM, max 5 MiB) using dot-free alias (e.g. ws_repo_a1b2c3/out/sfx.mp3) or canonical <host>/<owner>/<repo>/... (mutually exclusive with container_path)"`
+	WorkDir       string `json:"work_dir,omitempty" jsonschema:"Repository directory (ws_... alias or canonical path) required when reading container_path from a DevContainer"`
+	ContainerPath string `json:"container_path,omitempty" jsonschema:"Absolute audio file path inside the repository's DevContainer (e.g. /tmp/demo.mp3); requires work_dir and DevContainer runtime"`
 }
 
 // ListInboxInput is the input schema for list_inbox.
@@ -266,14 +275,46 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "read_image",
-		Description: "Read a raster image file (PNG, JPEG, WebP, or GIF, up to 5 MiB) from a repository and return native MCP ImageContent for visual inspection (accepts dot-free workspace alias ws_.../image.png or canonical path).",
+		Description: "Read a raster image file (PNG, JPEG, WebP, or GIF, up to 5 MiB) from either a workspace path ('path') or a DevContainer-internal path ('work_dir' + 'container_path', e.g. /tmp/shot.png) and return native MCP ImageContent for visual inspection.",
 		Annotations: readOnlyAnn,
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ReadImageInput) (*sdkmcp.CallToolResult, any, error) {
-		res, err := deps.Workspace.ReadImage(in.Path)
-		if err != nil {
-			return nil, nil, err
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ReadImageInput) (*sdkmcp.CallToolResult, any, error) {
+		wsPath := strings.TrimSpace(in.Path)
+		containerPath := strings.TrimSpace(in.ContainerPath)
+		if (wsPath == "" && containerPath == "") || (wsPath != "" && containerPath != "") {
+			return nil, nil, errors.New("provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
 		}
-		deps.Tasks.TouchActivity(in.Path)
+
+		var (
+			res *workspace.ReadImageResult
+			err error
+		)
+		if wsPath != "" {
+			res, err = deps.Workspace.ReadImage(wsPath)
+			if err != nil {
+				return nil, nil, err
+			}
+			deps.Tasks.TouchActivity(wsPath)
+		} else {
+			if strings.TrimSpace(in.WorkDir) == "" {
+				return nil, nil, errors.New("work_dir is required when container_path is provided")
+			}
+			data, readErr := deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, workspace.MaxReadImageBytes)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			mimeType, valErr := workspace.ValidateImageBytes(containerPath, data)
+			if valErr != nil {
+				return nil, nil, valErr
+			}
+			res = &workspace.ReadImageResult{
+				Path:      containerPath,
+				Source:    "devcontainer",
+				MIMEType:  mimeType,
+				SizeBytes: int64(len(data)),
+				Data:      data,
+			}
+		}
+
 		metaJSON, err := json.Marshal(res)
 		if err != nil {
 			return nil, nil, fmt.Errorf("marshal image metadata: %w", err)
@@ -282,6 +323,63 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			Content: []sdkmcp.Content{
 				&sdkmcp.TextContent{Text: string(metaJSON)},
 				&sdkmcp.ImageContent{
+					Data:     res.Data,
+					MIMEType: res.MIMEType,
+				},
+			},
+		}, nil, nil
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "read_audio",
+		Description: "Read an audio file (WAV, MP3, OGG, FLAC, M4A/MP4, AAC, or WebM, up to 5 MiB) from either a workspace path ('path') or a DevContainer-internal path ('work_dir' + 'container_path', e.g. /tmp/demo.mp3) and return native MCP AudioContent for multimodal audio inspection.",
+		Annotations: readOnlyAnn,
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ReadAudioInput) (*sdkmcp.CallToolResult, any, error) {
+		wsPath := strings.TrimSpace(in.Path)
+		containerPath := strings.TrimSpace(in.ContainerPath)
+		if (wsPath == "" && containerPath == "") || (wsPath != "" && containerPath != "") {
+			return nil, nil, errors.New("provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
+		}
+
+		var (
+			res *workspace.ReadAudioResult
+			err error
+		)
+		if wsPath != "" {
+			res, err = deps.Workspace.ReadAudio(wsPath)
+			if err != nil {
+				return nil, nil, err
+			}
+			deps.Tasks.TouchActivity(wsPath)
+		} else {
+			if strings.TrimSpace(in.WorkDir) == "" {
+				return nil, nil, errors.New("work_dir is required when container_path is provided")
+			}
+			data, readErr := deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, workspace.MaxReadAudioBytes)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			mimeType, valErr := workspace.ValidateAudioBytes(containerPath, data)
+			if valErr != nil {
+				return nil, nil, valErr
+			}
+			res = &workspace.ReadAudioResult{
+				Path:      containerPath,
+				Source:    "devcontainer",
+				MIMEType:  mimeType,
+				SizeBytes: int64(len(data)),
+				Data:      data,
+			}
+		}
+
+		metaJSON, err := json.Marshal(res)
+		if err != nil {
+			return nil, nil, fmt.Errorf("marshal audio metadata: %w", err)
+		}
+		return &sdkmcp.CallToolResult{
+			Content: []sdkmcp.Content{
+				&sdkmcp.TextContent{Text: string(metaJSON)},
+				&sdkmcp.AudioContent{
 					Data:     res.Data,
 					MIMEType: res.MIMEType,
 				},

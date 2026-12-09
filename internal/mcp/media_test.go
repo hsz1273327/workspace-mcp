@@ -1,0 +1,119 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/hsz1273327/workspace-mcp/internal/workspace"
+)
+
+func TestReadAudioToolRegistrationAndAudioContent(t *testing.T) {
+	deps := newTestDeps(t, true)
+	repoDir := filepath.Join(deps.Config.Workspace.Root, "github.com", "owner", "demo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	wavBytes := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00")
+	if err := os.WriteFile(filepath.Join(repoDir, "ping.wav"), wavBytes, 0o600); err != nil {
+		t.Fatalf("write wav: %v", err)
+	}
+
+	session, cleanup := connectTestSession(t, deps)
+	defer cleanup()
+
+	names := toolNamesSet(t, session)
+	if !names["read_audio"] {
+		t.Fatal("expected read_audio to always be registered")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "read_audio",
+		Arguments: map[string]any{
+			"path": "github.com/owner/demo/ping.wav",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool read_audio: %v", err)
+	}
+	if res.IsError || len(res.Content) != 2 {
+		t.Fatalf("expected TextContent + AudioContent from read_audio, got isError=%v len=%d", res.IsError, len(res.Content))
+	}
+
+	metaText, ok := res.Content[0].(*sdkmcp.TextContent)
+	if !ok {
+		t.Fatalf("expected first content block to be *sdkmcp.TextContent, got %T", res.Content[0])
+	}
+	var parsed workspace.ReadAudioResult
+	if err := json.Unmarshal([]byte(metaText.Text), &parsed); err != nil {
+		t.Fatalf("unmarshal audio metadata: %v", err)
+	}
+	if parsed.MIMEType != "audio/wav" || parsed.Source != "workspace" {
+		t.Fatalf("unexpected audio metadata: %+v", parsed)
+	}
+
+	audioContent, ok := res.Content[1].(*sdkmcp.AudioContent)
+	if !ok {
+		t.Fatalf("expected second content block to be *sdkmcp.AudioContent, got %T", res.Content[1])
+	}
+	if audioContent.MIMEType != "audio/wav" || !bytes.Equal(audioContent.Data, wavBytes) {
+		t.Fatalf("unexpected AudioContent: mime=%q len=%d", audioContent.MIMEType, len(audioContent.Data))
+	}
+}
+
+func TestMultimodalContainerPathGuards(t *testing.T) {
+	deps := newTestDeps(t, true)
+	repoDir := filepath.Join(deps.Config.Workspace.Root, "github.com", "owner", "demo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+
+	session, cleanup := connectTestSession(t, deps)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, toolName := range []string{"read_image", "read_audio"} {
+		// Missing both path and container_path -> error.
+		res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name:      toolName,
+			Arguments: map[string]any{},
+		})
+		if err == nil && !res.IsError {
+			t.Errorf("%s: expected error when neither path nor container_path is provided", toolName)
+		}
+
+		// container_path without work_dir -> error.
+		res, err = session.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name: toolName,
+			Arguments: map[string]any{
+				"container_path": "/tmp/test.bin",
+			},
+		})
+		if err == nil && !res.IsError {
+			t.Errorf("%s: expected error when work_dir is omitted with container_path", toolName)
+		}
+
+		// Direct-mode repo with container_path -> rejected (never reads host filesystem).
+		res, err = session.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name: toolName,
+			Arguments: map[string]any{
+				"work_dir":       "github.com/owner/demo",
+				"container_path": "/tmp/test.bin",
+			},
+		})
+		if err == nil && !res.IsError {
+			t.Errorf("%s: expected direct-mode repo to reject container_path", toolName)
+		}
+	}
+}
