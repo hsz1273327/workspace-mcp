@@ -1,0 +1,362 @@
+package preview
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// mockRESPServer is a lightweight in-process RESP2 server for unit testing RedisStore.
+type mockRESPServer struct {
+	ln       net.Listener
+	password string
+
+	mu    sync.Mutex
+	store map[string][]byte
+	ttls  map[string]int
+	db    int
+}
+
+func startMockRESPServer(t *testing.T, password string) *mockRESPServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock redis: %v", err)
+	}
+	srv := &mockRESPServer{
+		ln:       ln,
+		password: password,
+		store:    make(map[string][]byte),
+		ttls:     make(map[string]int),
+	}
+	go srv.serve()
+	t.Cleanup(func() { _ = ln.Close() })
+	return srv
+}
+
+func (m *mockRESPServer) addr() string {
+	return m.ln.Addr().String()
+}
+
+func (m *mockRESPServer) serve() {
+	for {
+		conn, err := m.ln.Accept()
+		if err != nil {
+			return
+		}
+		go m.handleConn(conn)
+	}
+}
+
+func (m *mockRESPServer) handleConn(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	r := bufio.NewReader(conn)
+	authed := m.password == ""
+	for {
+		args, err := readRESPArray(r)
+		if err != nil {
+			return
+		}
+		if len(args) == 0 {
+			continue
+		}
+		cmd := strings.ToUpper(string(args[0]))
+		switch cmd {
+		case "AUTH":
+			provided := string(args[len(args)-1])
+			if m.password != "" && provided != m.password {
+				_, _ = io.WriteString(conn, "-WRONGPASS invalid password\r\n")
+				continue
+			}
+			authed = true
+			_, _ = io.WriteString(conn, "+OK\r\n")
+		case "SELECT":
+			if !authed {
+				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
+				continue
+			}
+			if len(args) >= 2 {
+				if idx, convErr := strconv.Atoi(string(args[1])); convErr == nil {
+					m.mu.Lock()
+					m.db = idx
+					m.mu.Unlock()
+				}
+			}
+			_, _ = io.WriteString(conn, "+OK\r\n")
+		case "PING":
+			if !authed {
+				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
+				continue
+			}
+			_, _ = io.WriteString(conn, "+PONG\r\n")
+		case "SET":
+			if !authed {
+				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
+				continue
+			}
+			if len(args) < 3 {
+				_, _ = io.WriteString(conn, "-ERR wrong number of arguments\r\n")
+				continue
+			}
+			key := string(args[1])
+			val := append([]byte(nil), args[2]...)
+			ttlSec := 0
+			if len(args) >= 5 && strings.EqualFold(string(args[3]), "EX") {
+				ttlSec, _ = strconv.Atoi(string(args[4]))
+			}
+			m.mu.Lock()
+			m.store[key] = val
+			m.ttls[key] = ttlSec
+			m.mu.Unlock()
+			_, _ = io.WriteString(conn, "+OK\r\n")
+		case "GET":
+			if !authed {
+				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
+				continue
+			}
+			if len(args) < 2 {
+				_, _ = io.WriteString(conn, "-ERR wrong number of arguments\r\n")
+				continue
+			}
+			m.mu.Lock()
+			val, ok := m.store[string(args[1])]
+			m.mu.Unlock()
+			if !ok {
+				_, _ = io.WriteString(conn, "$-1\r\n")
+				continue
+			}
+			_, _ = fmt.Fprintf(conn, "$%d\r\n", len(val))
+			_, _ = conn.Write(val)
+			_, _ = io.WriteString(conn, "\r\n")
+		default:
+			_, _ = io.WriteString(conn, "-ERR unknown command\r\n")
+		}
+	}
+}
+
+func readRESPArray(r *bufio.Reader) ([][]byte, error) {
+	line, err := readRESPLine(r)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(line, "*") {
+		return nil, fmt.Errorf("expected RESP array, got %q", line)
+	}
+	count, err := strconv.Atoi(line[1:])
+	if err != nil || count < 0 {
+		return nil, fmt.Errorf("invalid RESP array count %q", line)
+	}
+	args := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		hdr, err := readRESPLine(r)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.HasPrefix(hdr, "$") {
+			return nil, fmt.Errorf("expected bulk string, got %q", hdr)
+		}
+		n, err := strconv.Atoi(hdr[1:])
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid bulk length %q", hdr)
+		}
+		buf := make([]byte, n+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		args[i] = buf[:n]
+	}
+	return args, nil
+}
+
+func TestRedisStorePingPutGetWithAuthAndDB(t *testing.T) {
+	mock := startMockRESPServer(t, "s3cr3t")
+
+	store, err := NewRedisStore(RedisOptions{
+		URL:       "redis://" + mock.addr() + "/2",
+		Password:  "s3cr3t",
+		KeyPrefix: "test:preview:",
+	})
+	if err != nil {
+		t.Fatalf("NewRedisStore failed: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := store.Ping(ctx); err != nil {
+		t.Fatalf("Ping failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	selectedDB := mock.db
+	mock.mu.Unlock()
+	if selectedDB != 2 {
+		t.Fatalf("expected SELECT db 2, got %d", selectedDB)
+	}
+
+	binaryData := []byte{0x4d, 0x54, 0x68, 0x64, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0xff, 0xfe}
+	now := time.Date(2026, 12, 9, 5, 0, 0, 0, time.UTC)
+	art := Artifact{
+		ID:        "0123456789abcdef0123456789abcdef",
+		Filename:  "demo.mid",
+		MIMEType:  "audio/midi",
+		Size:      int64(len(binaryData)),
+		CreatedAt: now,
+		ExpiresAt: now.Add(30 * time.Minute),
+		Data:      binaryData,
+	}
+
+	if err := store.Put(ctx, art, 30*time.Minute); err != nil {
+		t.Fatalf("Put failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	gotTTL := mock.ttls["test:preview:"+art.ID]
+	mock.mu.Unlock()
+	if gotTTL != 1800 {
+		t.Fatalf("expected EX 1800, got %d", gotTTL)
+	}
+
+	got, found, err := store.Get(ctx, art.ID)
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	if !found {
+		t.Fatal("expected artifact to be found")
+	}
+	if got.Filename != "demo.mid" || got.MIMEType != "audio/midi" || !bytes.Equal(got.Data, binaryData) {
+		t.Fatalf("artifact mismatch: got %+v", got)
+	}
+
+	_, found, err = store.Get(ctx, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	if err != nil {
+		t.Fatalf("Get missing failed: %v", err)
+	}
+	if found {
+		t.Fatal("expected missing key to return found=false")
+	}
+}
+
+func TestRedisStoreAuthFailure(t *testing.T) {
+	mock := startMockRESPServer(t, "correct-pass")
+	store, err := NewRedisStore(RedisOptions{
+		URL:      "redis://" + mock.addr(),
+		Password: "wrong-pass",
+	})
+	if err != nil {
+		t.Fatalf("NewRedisStore failed: %v", err)
+	}
+	if err := store.Ping(context.Background()); err == nil {
+		t.Fatal("expected auth failure, got nil")
+	}
+}
+
+func TestServiceCreateServeRangeAndSecurityHeaders(t *testing.T) {
+	mock := startMockRESPServer(t, "")
+	store, err := NewRedisStore(RedisOptions{URL: "redis://" + mock.addr()})
+	if err != nil {
+		t.Fatalf("NewRedisStore failed: %v", err)
+	}
+
+	now := time.Date(2026, 12, 9, 5, 0, 0, 0, time.UTC)
+	svc, err := NewService(Options{
+		Store:         store,
+		PublicBaseURL: "https://mcp.example.com",
+		SigningSecret: []byte("unit-test-preview-signing-secret-32b"),
+		DefaultTTL:    30 * time.Minute,
+		MaxTTL:        2 * time.Hour,
+		MaxFileBytes:  1024,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+
+	audioBytes := []byte("0123456789abcdefghij")
+	res, err := svc.Create(context.Background(), "bgm_test.mp3", audioBytes, 15*time.Minute, "gemini-web", "container")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if !res.Inline || res.MIMEType != "audio/mpeg" || res.TTLSeconds != 900 {
+		t.Fatalf("unexpected CreateResult: %+v", res)
+	}
+	if !strings.HasPrefix(res.URL, "https://mcp.example.com/preview/") {
+		t.Fatalf("unexpected preview URL: %s", res.URL)
+	}
+
+	handler := svc.HTTPHandler()
+
+	// 1. Valid Range request (206 Partial Content for browser audio scrubbing).
+	pathAndQuery := strings.TrimPrefix(res.URL, "https://mcp.example.com")
+	req := httptest.NewRequest(http.MethodGet, pathAndQuery, nil)
+	req.Header.Set("Range", "bytes=0-9")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != "0123456789" {
+		t.Fatalf("unexpected range body %q", rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("expected nosniff header, got %q", got)
+	}
+	if got := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(got, "inline;") {
+		t.Fatalf("expected inline Content-Disposition for mp3, got %q", got)
+	}
+	if got := rec.Header().Get("Content-Security-Policy"); !strings.Contains(got, "sandbox") {
+		t.Fatalf("expected sandboxed CSP header, got %q", got)
+	}
+
+	// 2. Tampered signature -> 403 Forbidden.
+	tampered := httptest.NewRequest(http.MethodGet, pathAndQuery+"0", nil)
+	tamperedRec := httptest.NewRecorder()
+	handler.ServeHTTP(tamperedRec, tampered)
+	if tamperedRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for tampered sig, got %d", tamperedRec.Code)
+	}
+
+	// 3. HTML/SVG upload -> forced attachment + application/octet-stream (anti-XSS).
+	htmlRes, err := svc.Create(context.Background(), "evil.html", []byte("<script>alert(1)</script>"), 0, "gemini-web", "workspace")
+	if err != nil {
+		t.Fatalf("Create html failed: %v", err)
+	}
+	if htmlRes.Inline {
+		t.Fatal("expected html preview to have Inline=false")
+	}
+	htmlReq := httptest.NewRequest(http.MethodGet, strings.TrimPrefix(htmlRes.URL, "https://mcp.example.com"), nil)
+	htmlRec := httptest.NewRecorder()
+	handler.ServeHTTP(htmlRec, htmlReq)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for html download, got %d", htmlRec.Code)
+	}
+	if got := htmlRec.Header().Get("Content-Disposition"); !strings.HasPrefix(got, "attachment;") {
+		t.Fatalf("expected attachment disposition for html, got %q", got)
+	}
+	if got := htmlRec.Header().Get("Content-Type"); got != "application/octet-stream" {
+		t.Fatalf("expected application/octet-stream for html, got %q", got)
+	}
+
+	// 4. Expired link -> 410 Gone.
+	now = now.Add(20 * time.Minute)
+	expReq := httptest.NewRequest(http.MethodGet, pathAndQuery, nil)
+	expRec := httptest.NewRecorder()
+	handler.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone for expired link, got %d", expRec.Code)
+	}
+
+	// 5. Oversized file -> rejected.
+	if _, err := svc.Create(context.Background(), "big.bin", bytes.Repeat([]byte("a"), 1025), 0, "gemini-web", "workspace"); err == nil {
+		t.Fatal("expected oversized file error, got nil")
+	}
+}

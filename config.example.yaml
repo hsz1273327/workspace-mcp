@@ -163,6 +163,31 @@ assets:
   # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT
   sync_timeout: "30s"
 
+preview:
+  # 可选：过程产物短期签名预览链接（create_preview_link），采用可插拔 Redis/Valkey Sidecar 模式。
+  # 留空时默认关闭且 MCP 不注册 create_preview_link，单机部署保持零外部依赖。
+  # 开启示例（配合 docker-compose --profile preview）：redis://valkey-preview:6379/0
+  # 环境变量覆盖: WORKSPACE_MCP_PREVIEW_REDIS_URL
+  redis_url: ""
+  # 可选：Redis/Valkey 密码对应的环境变量名（禁止在 redis_url 中内嵌密码）
+  # 环境变量覆盖: WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD_ENV
+  redis_password_env: ""
+  # Redis key 前缀（默认 workspace-mcp:preview:）
+  key_prefix: "workspace-mcp:preview:"
+  # 可选：对外可访问的预览链接基址（留空时自动复用 auth.oauth.public_url）
+  # 环境变量覆盖: WORKSPACE_MCP_PREVIEW_PUBLIC_URL
+  public_url: ""
+  # 可选：预览链接 HMAC-SHA256 签名密钥环境变量名（留空时自动复用 auth.oauth.builtin.signing_secret_env）
+  # 环境变量覆盖: WORKSPACE_MCP_PREVIEW_SIGNING_SECRET_ENV
+  signing_secret_env: ""
+  # 默认与最大链接有效期（默认 30m，最大 2h，上限 24h）
+  default_ttl: "30m"
+  max_ttl: "2h"
+  # 单个预览文件最大字节数（默认 52428800 即 50 MiB）
+  max_file_bytes: 52428800
+  dial_timeout: "5s"
+  io_timeout: "30s"
+
 runtime:
   # 默认执行策略: "auto" (存在 .devcontainer 时自动按需拉起并复用) | "direct" | "devcontainer"
   # 环境变量覆盖: WORKSPACE_MCP_DEFAULT_RUNTIME_MODE

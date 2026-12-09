@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
+	"path"
 	"strings"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/preview"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
@@ -27,6 +29,7 @@ type Dependencies struct {
 	OAuthServer *security.BuiltinOAuthServer
 	Workspace   *workspace.Service
 	Tasks       *task.Manager
+	Preview     *preview.Service
 }
 
 // ListWorkspacesInput is the input schema for list_workspaces.
@@ -90,6 +93,15 @@ type ImportAssetInput struct {
 
 // SyncInboxInput is the input schema for sync_inbox.
 type SyncInboxInput struct{}
+
+// CreatePreviewLinkInput is the input schema for create_preview_link.
+type CreatePreviewLinkInput struct {
+	Path          string `json:"path,omitempty" jsonschema:"Workspace file path using dot-free alias (e.g. ws_repo_a1b2c3/out/demo.wav) or canonical <host>/<owner>/<repo>/... (mutually exclusive with container_path)"`
+	WorkDir       string `json:"work_dir,omitempty" jsonschema:"Repository directory (ws_... alias or canonical path) required when reading container_path from a DevContainer"`
+	ContainerPath string `json:"container_path,omitempty" jsonschema:"Absolute file path inside the repository's DevContainer (e.g. /tmp/demo.mp3); requires work_dir and DevContainer runtime"`
+	Filename      string `json:"filename,omitempty" jsonschema:"Optional override filename for the signed preview/download link (basename only)"`
+	TTLMinutes    int    `json:"ttl_minutes,omitempty" jsonschema:"Optional link lifetime in minutes (defaults to server preview.default_ttl, capped at preview.max_ttl)"`
+}
 
 // SearchCodeInput is the input schema for search_code.
 type SearchCodeInput struct {
@@ -327,6 +339,59 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		}
 	}
 
+	if deps.Preview != nil {
+		previewSvc := deps.Preview
+		sdkmcp.AddTool(srv, &sdkmcp.Tool{
+			Name:        "create_preview_link",
+			Description: "Generate a short-lived HMAC-signed HTTPS preview/download URL for an evaluation artifact (audio, MIDI, image, video, PDF, or text) from either a workspace file ('path') or a DevContainer-internal path ('work_dir' + 'container_path', e.g. /tmp/demo.mp3) without polluting Git or the shared assets space.",
+		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CreatePreviewLinkInput) (*sdkmcp.CallToolResult, any, error) {
+			wsPath := strings.TrimSpace(in.Path)
+			containerPath := strings.TrimSpace(in.ContainerPath)
+			if (wsPath == "" && containerPath == "") || (wsPath != "" && containerPath != "") {
+				return nil, nil, errors.New("provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
+			}
+
+			var (
+				filename string
+				data     []byte
+				source   string
+				err      error
+			)
+			if wsPath != "" {
+				filename, data, err = deps.Workspace.ReadFileBytes(wsPath, previewSvc.MaxFileBytes())
+				if err != nil {
+					return nil, nil, err
+				}
+				deps.Tasks.TouchActivity(wsPath)
+				source = "workspace"
+			} else {
+				if strings.TrimSpace(in.WorkDir) == "" {
+					return nil, nil, errors.New("work_dir is required when container_path is provided")
+				}
+				data, err = deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, previewSvc.MaxFileBytes())
+				if err != nil {
+					return nil, nil, err
+				}
+				filename = path.Base(containerPath)
+				source = "devcontainer"
+			}
+
+			if override := strings.TrimSpace(in.Filename); override != "" {
+				filename = override
+			}
+			var ttl time.Duration
+			if in.TTLMinutes > 0 {
+				ttl = time.Duration(in.TTLMinutes) * time.Minute
+			}
+			clientID := security.OAuthClientIDFromContext(ctx)
+			res, err := previewSvc.Create(ctx, filename, data, ttl, clientID, source)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(res)
+		})
+	}
+
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "search_code",
 		Description: "Search text files in a repository directory using a regular expression pattern (accepts dot-free workspace alias ws_... or canonical path).",
@@ -529,6 +594,10 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			mux.Handle("/oauth/authorize", deps.OAuthServer.AuthorizeHandler())
 			mux.Handle("/oauth/token", deps.OAuthServer.TokenHandler())
 		}
+	}
+
+	if deps.Preview != nil {
+		mux.Handle(preview.URLPathPrefix, deps.Preview.HTTPHandler())
 	}
 
 	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))

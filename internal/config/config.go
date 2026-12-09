@@ -52,6 +52,7 @@ type Config struct {
 	Auth          AuthConfig          `json:"auth"`
 	Workspace     WorkspaceConfig     `json:"workspace"`
 	Assets        AssetsConfig        `json:"assets"`
+	Preview       PreviewConfig       `json:"preview"`
 	Runtime       RuntimeConfig       `json:"runtime"`
 	Execution     ExecutionConfig     `json:"execution"`
 	Logging       LoggingConfig       `json:"logging"`
@@ -70,6 +71,22 @@ type AssetsConfig struct {
 	SyncBasicAuthPassEnv string   `json:"sync_basic_auth_password_env"`
 	SyncBearerTokenEnv   string   `json:"sync_bearer_token_env"`
 	SyncTimeout          Duration `json:"sync_timeout"`
+}
+
+// PreviewConfig configures optional ephemeral signed preview links backed by a pluggable
+// Redis/Valkey sidecar (RESP2). When RedisURL is empty, preview link functionality is
+// disabled and the create_preview_link MCP tool is not registered.
+type PreviewConfig struct {
+	RedisURL         string   `json:"redis_url"`
+	RedisPasswordEnv string   `json:"redis_password_env"`
+	KeyPrefix        string   `json:"key_prefix"`
+	PublicURL        string   `json:"public_url"`
+	SigningSecretEnv string   `json:"signing_secret_env"`
+	DefaultTTL       Duration `json:"default_ttl"`
+	MaxTTL           Duration `json:"max_ttl"`
+	MaxFileBytes     int64    `json:"max_file_bytes"`
+	DialTimeout      Duration `json:"dial_timeout"`
+	IOTimeout        Duration `json:"io_timeout"`
 }
 
 // ServerConfig controls HTTP listener and endpoint settings.
@@ -265,6 +282,14 @@ func Default() *Config {
 			MaxImportBytes: 50 * 1024 * 1024,
 			SyncTimeout:    Duration{Duration: 30 * time.Second},
 		},
+		Preview: PreviewConfig{
+			KeyPrefix:    "workspace-mcp:preview:",
+			DefaultTTL:   Duration{Duration: 30 * time.Minute},
+			MaxTTL:       Duration{Duration: 2 * time.Hour},
+			MaxFileBytes: 50 * 1024 * 1024,
+			DialTimeout:  Duration{Duration: 5 * time.Second},
+			IOTimeout:    Duration{Duration: 30 * time.Second},
+		},
 		Runtime: RuntimeConfig{
 			DefaultMode:         "auto",
 			DevContainerCLI:     "devcontainer",
@@ -395,6 +420,46 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT")); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
 			cfg.Assets.SyncTimeout = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_REDIS_URL")); v != "" {
+		cfg.Preview.RedisURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD_ENV")); v != "" {
+		cfg.Preview.RedisPasswordEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_KEY_PREFIX")); v != "" {
+		cfg.Preview.KeyPrefix = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_PUBLIC_URL")); v != "" {
+		cfg.Preview.PublicURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_SIGNING_SECRET_ENV")); v != "" {
+		cfg.Preview.SigningSecretEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_DEFAULT_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Preview.DefaultTTL = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_MAX_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Preview.MaxTTL = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_MAX_FILE_BYTES")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			cfg.Preview.MaxFileBytes = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_DIAL_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Preview.DialTimeout = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_IO_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Preview.IOTimeout = Duration{Duration: d}
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS")); v != "" {
@@ -634,6 +699,9 @@ func (c *Config) Validate() error {
 	if err := validateAssetsConfig(c.Assets); err != nil {
 		return err
 	}
+	if err := validatePreviewConfig(c.Preview, c.Auth.OAuth.PublicURL, c.Auth.LocalDevBypass); err != nil {
+		return err
+	}
 
 	if !isValidRuntimeMode(c.Runtime.DefaultMode) {
 		return fmt.Errorf("invalid runtime.default_mode %q (must be auto, direct, or devcontainer)", c.Runtime.DefaultMode)
@@ -723,6 +791,73 @@ func validateAssetsConfig(a AssetsConfig) error {
 	}
 	if hasBasic && strings.TrimSpace(a.SyncBasicAuthPassEnv) == "" {
 		return errors.New("assets.sync_basic_auth_password_env is required when assets.sync_basic_auth_user is set")
+	}
+	return nil
+}
+
+func validatePreviewConfig(p PreviewConfig, oauthPublicURL string, localDevBypass bool) error {
+	if p.MaxFileBytes <= 0 {
+		return errors.New("preview.max_file_bytes must be positive")
+	}
+	if p.DefaultTTL.Duration <= 0 || p.MaxTTL.Duration <= 0 {
+		return errors.New("preview.default_ttl and preview.max_ttl must be positive")
+	}
+	if p.DefaultTTL.Duration > p.MaxTTL.Duration {
+		return errors.New("preview.default_ttl cannot exceed preview.max_ttl")
+	}
+	if p.MaxTTL.Duration > 24*time.Hour {
+		return errors.New("preview.max_ttl cannot exceed 24h")
+	}
+	if p.DialTimeout.Duration <= 0 || p.IOTimeout.Duration <= 0 {
+		return errors.New("preview.dial_timeout and preview.io_timeout must be positive")
+	}
+	if err := validateEnvVarName(p.RedisPasswordEnv, "preview.redis_password_env", false); err != nil {
+		return err
+	}
+	if err := validateEnvVarName(p.SigningSecretEnv, "preview.signing_secret_env", false); err != nil {
+		return err
+	}
+
+	redisURL := strings.TrimSpace(p.RedisURL)
+	if redisURL == "" {
+		return nil
+	}
+	for i := 0; i < len(redisURL); i++ {
+		c := redisURL[i]
+		if c <= 0x20 || c == 0x7f {
+			return errors.New("preview.redis_url contains invalid control or whitespace characters")
+		}
+	}
+	u, err := url.Parse(redisURL)
+	if err != nil || (!strings.EqualFold(u.Scheme, "redis") && !strings.EqualFold(u.Scheme, "rediss")) || strings.TrimSpace(u.Hostname()) == "" {
+		return errors.New("preview.redis_url must be a valid redis:// or rediss:// URL")
+	}
+	if u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			return errors.New("preview.redis_url must not contain an embedded password; use preview.redis_password_env instead")
+		}
+	}
+	if dbPath := strings.TrimPrefix(strings.TrimSpace(u.Path), "/"); dbPath != "" {
+		if dbIdx, convErr := strconv.Atoi(dbPath); convErr != nil || dbIdx < 0 {
+			return fmt.Errorf("preview.redis_url has invalid database index %q", dbPath)
+		}
+	}
+
+	effectivePublicURL := strings.TrimSpace(p.PublicURL)
+	if effectivePublicURL == "" {
+		effectivePublicURL = strings.TrimSpace(oauthPublicURL)
+	}
+	if effectivePublicURL == "" {
+		return errors.New("preview.public_url (or auth.oauth.public_url) is required when preview.redis_url is configured")
+	}
+	pub, err := url.Parse(effectivePublicURL)
+	if err != nil || strings.TrimSpace(pub.Host) == "" {
+		return errors.New("preview.public_url must be a valid URL")
+	}
+	if !strings.EqualFold(pub.Scheme, "https") {
+		if !localDevBypass || !strings.EqualFold(pub.Scheme, "http") || !isLoopbackHost(pub.Hostname()) {
+			return errors.New("preview.public_url must use https:// (http:// is only permitted on loopback with auth.local_dev_bypass=true)")
+		}
 	}
 	return nil
 }

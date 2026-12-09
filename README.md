@@ -10,6 +10,7 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 - **Canonical `<host>/<owner>/<repo>` Layout & Dot-Free Aliases**: Organizes all repositories under `<workspace.root>/<host>/<owner>/<repo>` (for example, `github.com/example-org/demo` and `gitea.example.com/team/demo`) and exposes deterministic dot-free workspace aliases (`ws_<repo>_<hash>`) so remote MCP hosts do not trigger URL/domain filters; supports zero-touch remote onboarding via structured URL-free `clone_repo` (with `background: true` for large repos).
 - **Decoupled Control Plane & Runtime**: Mounts a single parent workspaces directory and reuses project-level `.devcontainer/devcontainer.json` on demand (`devcontainer up` / `devcontainer exec`) for `run_bash`/`start_bg`, while keeping `run_python` and `run_control_cli` on the control plane outside DevContainers; supports `devcontainer_control` (`status`/`rebuild`/`stop`), idle container reclamation (default `2h`, min `1h`), in-container orphan process cleanup, and a built-in isolated DinD sidecar Compose stack.
 - **Multimodal Visual Inspection & Optional Shared Assets Inbox**: Always-registered `read_image` returns native MCP `ImageContent` (PNG/JPEG/WebP/GIF up to 5 MiB) for visual verification (such as headless UI or game screenshots); optionally configure `assets.inbox_dir` (and `assets.sync_url`) to conditionally register `list_inbox`, `import_asset`, and `sync_inbox` backed by a decoupled, cloud-provider-agnostic `rclone rcd` sidecar (`--profile assets-sync`) without bundling cloud CLIs or OAuth tokens into `workspace-mcp`.
+- **Pluggable Ephemeral Preview Links (`create_preview_link`)**: Optionally pair `workspace-mcp` with a lightweight Valkey/Redis sidecar (`--profile preview`, configured with `preview.redis_url` + `--maxmemory` + `allkeys-lru`) to conditionally expose `create_preview_link`. Agents can extract evaluation artifacts (audio, MIDI, images, video, PDF, logs) directly from a workspace file or a DevContainer's `/tmp` (without modifying `.devcontainer/devcontainer.json`) and return short-lived HMAC-SHA256 signed HTTPS URLs with native HTTP `Range` streaming and strict anti-XSS headers—keeping Git repos and shared cloud folders clean, while single-machine deployments remain 100% zero-dependency when unconfigured.
 - **Configuration Over Code**: All path mappings, host aliases, runtime routing policies, timeout/resource limits, asset inbox settings, email notifications, and authentication settings are injected via external YAML/JSON configuration and environment variables. Only sanitized templates (`config.example.yaml`, `docker-compose.example.yml`, `.env.example`) are committed.
 - **Security Boundaries**: Enforces `server.allowed_hosts` Host-header protection across all routes; confines all file and working-directory operations to configured workspace roots and allowlists; governs control-plane CLI execution (`run_control_cli`) with configurable allowlist/denylist policies while blocking direct `gh`/`tea` invocations in `run_bash`/`start_bg`; truncates oversized output with full logs on disk and redacts sensitive environment variables.
 - **Synchronous, Background & Async Wake-Up Lifecycle**: Supports bounded synchronous command execution (default `30s`, default hard cap `45s`), process-group-backed (`Setpgid`) background tasks with `wait_bg` and automatic ANSI/progress-bar cleaning, automatic retention/log cleanup, and optional SMTP completion email alerts with configurable subject prefixes to wake up remote agents.
@@ -26,18 +27,19 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 │   └── docker-release.yaml         # Multi-arch (amd64/arm64) container publish on Release
 ├── cmd/workspace-mcp/              # Server entrypoint, auth wiring, housekeeping loop & graceful shutdown
 ├── docs/
-│   ├── architecture.md             # Architecture design, security model & tool reference (16 core + 3 optional inbox tools)
-│   └── deployment-and-resources.md # Resource budgeting, built-in & 3rd-party OAuth setup, Docker Compose (DinD/rclone) & systemd guide
+│   ├── architecture.md             # Architecture design, security model & tool reference (16 core + optional inbox & preview tools)
+│   └── deployment-and-resources.md # Resource budgeting, built-in & 3rd-party OAuth setup, Docker Compose (DinD/rclone/Valkey) & systemd guide
 ├── internal/
 │   ├── config/                     # External config loading, env overrides & startup validation
 │   ├── mcp/                        # Official Go MCP SDK Streamable HTTP server, Host allowlist & OAuth endpoints
 │   ├── notify/                     # Optional SMTP email completion notifier (TLS/STARTTLS)
+│   ├── preview/                    # Pluggable Redis/Valkey RESP2 store & HMAC-signed ephemeral preview HTTP handler
 │   ├── runtime/                    # Direct / DevContainer executors, routing, control, orphan & idle cleanup
 │   ├── security/                   # Built-in OAuth 2.0 AS, external JWT/opaque verifier, CF Access, path/alias guard & output cleaning
 │   ├── task/                       # Sync execution, clone_repo, devcontainer_control, run_control_cli & BG tasks
 │   └── workspace/                  # <host>/<owner>/<repo> discovery, list_dir, file/image reading, assets inbox, rg search & Git status
 ├── Dockerfile                      # Multi-stage debian:bookworm-slim image (docker/buildx/compose, @devcontainers/cli, git, git-lfs, openssh-client, gh, tea, python3, ripgrep)
-├── docker-compose.example.yml      # Sanitized Docker Compose (built-in DinD + optional cloudflared & rclone-sync sidecars)
+├── docker-compose.example.yml      # Sanitized Docker Compose (built-in DinD + optional cloudflared, rclone-sync & valkey-preview sidecars)
 ├── config.example.yaml             # Sanitized configuration template (defaults to built-in self-hosted OAuth 2.0)
 ├── .env.example                    # Sanitized environment template for Compose
 ├── README.zh-CN.md                 # Simplified Chinese documentation
@@ -68,7 +70,7 @@ cp config.example.yaml config.yaml
 ./workspace-mcp -config ./config.yaml
 ```
 
-See [docs/deployment-and-resources.md](docs/deployment-and-resources.md) for the full walkthrough—including **zero-third-party built-in OAuth 2.0** (default), **external third-party IdP setup** (Auth0/Keycloak/Google OAuth opaque tokens), **Cloudflare Access**, DinD sidecar, optional `rclone rcd` assets inbox sidecar, and host `systemd` deployment.
+See [docs/deployment-and-resources.md](docs/deployment-and-resources.md) for the full walkthrough—including **zero-third-party built-in OAuth 2.0** (default), **external third-party IdP setup** (Auth0/Keycloak/Google OAuth opaque tokens), **Cloudflare Access**, DinD sidecar, optional `rclone rcd` assets inbox sidecar, optional Valkey preview sidecar, and host `systemd` deployment.
 
 ## Development & Release Workflow
 

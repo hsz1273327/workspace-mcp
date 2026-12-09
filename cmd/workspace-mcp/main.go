@@ -17,6 +17,7 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/mcp"
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
+	"github.com/hsz1273327/workspace-mcp/internal/preview"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
@@ -101,6 +102,12 @@ func main() {
 		)
 	}
 
+	previewSvc, err := buildPreviewService(cfg, logger)
+	if err != nil {
+		logger.Error("failed to initialize preview service", "error", err)
+		os.Exit(1)
+	}
+
 	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
 		Version:     version,
 		Config:      cfg,
@@ -108,6 +115,7 @@ func main() {
 		OAuthServer: builtinOAuth,
 		Workspace:   wsSvc,
 		Tasks:       taskMgr,
+		Preview:     previewSvc,
 	})
 	if err != nil {
 		logger.Error("failed to build MCP HTTP handler", "error", err)
@@ -366,4 +374,75 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 	default:
 		return nil, nil, fmt.Errorf("unsupported auth.mode %q", cfg.Auth.Mode)
 	}
+}
+
+func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Service, error) {
+	redisURL := strings.TrimSpace(cfg.Preview.RedisURL)
+	if redisURL == "" {
+		return nil, nil
+	}
+
+	var redisPass string
+	if envName := strings.TrimSpace(cfg.Preview.RedisPasswordEnv); envName != "" {
+		redisPass = os.Getenv(envName)
+		if redisPass == "" {
+			return nil, fmt.Errorf("preview redis password env var %q is empty", envName)
+		}
+	}
+
+	store, err := preview.NewRedisStore(preview.RedisOptions{
+		URL:         redisURL,
+		Password:    redisPass,
+		KeyPrefix:   cfg.Preview.KeyPrefix,
+		DialTimeout: cfg.Preview.DialTimeout.Duration,
+		IOTimeout:   cfg.Preview.IOTimeout.Duration,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("configure preview redis store: %w", err)
+	}
+
+	pingCtx, cancel := context.WithTimeout(context.Background(), cfg.Preview.DialTimeout.Duration)
+	defer cancel()
+	if err := store.Ping(pingCtx); err != nil {
+		return nil, fmt.Errorf("connect to preview redis/valkey sidecar: %w", err)
+	}
+
+	publicBase := strings.TrimSpace(cfg.Preview.PublicURL)
+	if publicBase == "" {
+		publicBase = strings.TrimSpace(cfg.Auth.OAuth.PublicURL)
+	}
+
+	var signingSecret []byte
+	if envName := strings.TrimSpace(cfg.Preview.SigningSecretEnv); envName != "" {
+		if raw := os.Getenv(envName); raw != "" {
+			signingSecret = []byte(raw)
+		}
+	}
+	if len(signingSecret) == 0 {
+		if envName := strings.TrimSpace(cfg.Auth.OAuth.Builtin.SigningSecretEnv); envName != "" {
+			if raw := os.Getenv(envName); raw != "" {
+				signingSecret = []byte(raw)
+			}
+		}
+	}
+
+	svc, err := preview.NewService(preview.Options{
+		Store:         store,
+		PublicBaseURL: publicBase,
+		SigningSecret: signingSecret,
+		DefaultTTL:    cfg.Preview.DefaultTTL.Duration,
+		MaxTTL:        cfg.Preview.MaxTTL.Duration,
+		MaxFileBytes:  cfg.Preview.MaxFileBytes,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	logger.Info("ephemeral preview links enabled",
+		"key_prefix", cfg.Preview.KeyPrefix,
+		"default_ttl", cfg.Preview.DefaultTTL.String(),
+		"max_ttl", cfg.Preview.MaxTTL.String(),
+		"max_file_bytes", cfg.Preview.MaxFileBytes,
+	)
+	return svc, nil
 }
