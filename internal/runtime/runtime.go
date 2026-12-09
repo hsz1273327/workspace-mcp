@@ -142,6 +142,9 @@ func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceF
 	cmd := exec.CommandContext(ctx, e.cli, "up", "--workspace-folder", workspaceFolder)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("devcontainer up timed out (image pull or container build may still be needed); call devcontainer_control with action=\"up\" and background=true, then wait with wait_bg/poll_bg before running commands: %w (%s)", ctx.Err(), strings.TrimSpace(string(out)))
+		}
 		return fmt.Errorf("devcontainer up failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -462,6 +465,11 @@ func (r *Router) Resolve(projectName, repoRoot string) Executor {
 // TouchDevContainerIfTracked refreshes the activity timestamp for repoRoot if it has a tracked Dev Container.
 func (r *Router) TouchDevContainerIfTracked(repoRoot string) {
 	r.devContainer.TouchIfTracked(repoRoot)
+}
+
+// MarkDevContainerTracked records repoRoot as an active tracked Dev Container for idle reclamation.
+func (r *Router) MarkDevContainerTracked(repoRoot string) {
+	r.devContainer.Touch(repoRoot)
 }
 
 // CleanupDevContainerExecution terminates any orphaned in-container processes belonging to execID

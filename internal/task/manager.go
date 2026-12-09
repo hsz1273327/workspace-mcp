@@ -109,6 +109,7 @@ type bgTask struct {
 	buf           *lockedBuffer
 	logFile       *os.File
 	doneCh        chan struct{}
+	onComplete    func(BGStatus)
 	mu            sync.Mutex
 	killRequested bool
 }
@@ -860,6 +861,10 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 
 	// Prune finished tasks before closing doneCh so callers waking from WaitBG
 	// always observe the retention limit deterministically.
+	if bt.onComplete != nil {
+		bt.onComplete(snap.Status)
+	}
+
 	m.mu.Lock()
 	m.pruneFinishedLocked()
 	m.mu.Unlock()

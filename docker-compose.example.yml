@@ -76,7 +76,8 @@ services:
       # - ~/.gitconfig:/home/workspace/.gitconfig:ro
       # - ~/.config/gh:/home/workspace/.config/gh:ro
       # - ~/.config/tea:/home/workspace/.config/tea:ro
-    # Align with host UID:GID if your /workspaces directory or mounted credentials require it:
+    # Default image user is workspace (1000:1000). Override with any host UID:GID if needed
+    # (arbitrary UIDs are supported automatically via libnss-wrapper under no-new-privileges):
     # user: "1000:1000"
     mem_limit: 512m
     cpus: 2.0

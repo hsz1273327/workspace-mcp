@@ -164,3 +164,151 @@ func TestWaitBGReturnsResultEvenWhenEvictedFromTasksMap(t *testing.T) {
 		t.Fatalf("unexpected WaitBG result after eviction: %+v", got.res)
 	}
 }
+
+func TestControlDevContainerUpAndRebuildBackgroundLifecycle(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "dc-async")
+	if err := os.MkdirAll(filepath.Join(repo, ".devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".devcontainer", "devcontainer.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub both `docker` (for isDevContainerRunning) and `devcontainer` so the test is deterministic
+	// even in minimal environments without a system docker binary.
+	stubBinDir := t.TempDir()
+	runningFlag := filepath.Join(stubBinDir, "running.flag")
+	argsLog := filepath.Join(stubBinDir, "bg-args.txt")
+
+	stubDocker := filepath.Join(stubBinDir, "docker")
+	dockerScript := "#!/bin/sh\nif [ -f \"" + runningFlag + "\" ]; then\n  echo \"deadbeef1234\"\nfi\n"
+	if err := os.WriteFile(stubDocker, []byte(dockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", stubBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	stubCLI := filepath.Join(stubBinDir, "fake-devcontainer-bg")
+	script := "#!/bin/sh\nprintf '%s\n' \"$@\" > \"" + argsLog + "\"\necho \"pulling base image...\"\nsleep 0.25\ntouch \"" + runningFlag + "\"\necho \"devcontainer ready\"\n"
+	if err := os.WriteFile(stubCLI, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeAuto, nil, stubCLI)
+	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+	})
+	defer mgr.Shutdown()
+
+	const proj = "github.com/org/dc-async"
+
+	// background=true must be rejected for status and stop.
+	if _, err := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+		Project:    proj,
+		WorkDir:    proj,
+		Action:     "status",
+		Background: true,
+	}); err == nil || !strings.Contains(err.Error(), "background=true is only supported") {
+		t.Fatalf("expected background=true on status to fail, got: %v", err)
+	}
+
+	// 1. Background up returns task_id immediately and protects repo from concurrent stop/up.
+	res, err := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+		Project:    proj,
+		WorkDir:    proj,
+		Action:     "up",
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("ControlDevContainerWithOptions(up, background=true): %v", err)
+	}
+	if !res.Background || res.TaskID == "" || res.Status != string(BGStatusRunning) {
+		t.Fatalf("unexpected background up result: %+v", res)
+	}
+
+	// ActiveRepoRoots must include repo while background up is running, blocking stop/rebuild.
+	if _, active := mgr.ActiveRepoRoots()[repo]; !active {
+		t.Fatal("expected repo to be in ActiveRepoRoots during background devcontainer up")
+	}
+	if _, err := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+		Project: proj,
+		WorkDir: proj,
+		Action:  "stop",
+	}); err == nil || !strings.Contains(err.Error(), "while synchronous or background tasks are running") {
+		t.Fatalf("expected stop to be blocked while background up is running, got: %v", err)
+	}
+
+	// Wait for completion via WaitBG and verify output + tracked & running status.
+	waitRes, err := mgr.WaitBG(context.Background(), res.TaskID, 0, 4096, 10*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG(up): %v", err)
+	}
+	if waitRes.Task.Status != BGStatusCompleted || !strings.Contains(waitRes.Output, "devcontainer ready") {
+		t.Fatalf("unexpected WaitBG(up) result: %+v", waitRes)
+	}
+	st, err := router.DevContainerStatus(context.Background(), proj, repo)
+	if err != nil {
+		t.Fatalf("DevContainerStatus after background up: %v", err)
+	}
+	if !st.Running || !st.Tracked || st.LastUsedAt == nil {
+		t.Fatalf("expected repo to be running and tracked after background up completion, got: %+v", st)
+	}
+
+	// 2. Idempotent background up while already running returns immediately without spawning a task.
+	idemRes, err := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+		Project:    proj,
+		WorkDir:    proj,
+		Action:     "up",
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("idempotent ControlDevContainerWithOptions(up, background=true): %v", err)
+	}
+	if idmBad := idmCheck(idemRes); idmBad != "" {
+		t.Fatal(idmBad)
+	}
+
+	// 3. Background rebuild invokes --remove-existing-container and completes cleanly.
+	rebuildRes, err := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+		Project:    proj,
+		WorkDir:    proj,
+		Action:     "rebuild",
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("ControlDevContainerWithOptions(rebuild, background=true): %v", err)
+	}
+	if !rebuildRes.Background || rebuildRes.TaskID == "" {
+		t.Fatalf("unexpected background rebuild result: %+v", rebuildRes)
+	}
+	waitRebuild, err := mgr.WaitBG(context.Background(), rebuildRes.TaskID, 0, 4096, 10*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG(rebuild): %v", err)
+	}
+	if waitRebuild.Task.Status != BGStatusCompleted {
+		t.Fatalf("expected background rebuild completed, got: %+v", waitRebuild)
+	}
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read rebuild args: %v", err)
+	}
+	if got, want := strings.Join(strings.Fields(string(rawArgs)), " "), "up --remove-existing-container --workspace-folder "+repo; got != want {
+		t.Fatalf("unexpected background rebuild CLI args: got %q, want %q", got, want)
+	}
+}
+
+func idmCheck(res *DevContainerControlResult) string {
+	if res.Background || res.TaskID != "" || !res.Running || res.Started || !res.Tracked {
+		return "unexpected idempotent up result: expected Background=false, TaskID='', Running=true, Started=false, Tracked=true"
+	}
+	return ""
+}

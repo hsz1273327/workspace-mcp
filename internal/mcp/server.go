@@ -53,8 +53,9 @@ type CloneRepoInput struct {
 type DevContainerControlInput struct {
 	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
 	WorkDir    string `json:"work_dir" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>/..."`
-	Action     string `json:"action" jsonschema:"Lifecycle action to perform: status, rebuild, or stop"`
-	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional timeout in seconds for rebuild or stop"`
+	Action     string `json:"action" jsonschema:"Lifecycle action to perform: status, up, rebuild, or stop"`
+	Background bool   `json:"background,omitempty" jsonschema:"Run up or rebuild as a background task returning task_id for poll_bg/wait_bg (recommended when pulling or building Dev Container images)"`
+	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional timeout in seconds for up, rebuild, or stop"`
 }
 
 // ListDirInput is the input schema for list_dir.
@@ -151,7 +152,7 @@ type StartBGInput struct {
 
 // PollBGInput is the input schema for poll_bg.
 type PollBGInput struct {
-	ID        string `json:"id" jsonschema:"Background task ID returned by start_bg or clone_repo(background=true)"`
+	ID        string `json:"id" jsonschema:"Background task ID returned by start_bg, clone_repo(background=true), or devcontainer_control(background=true)"`
 	Offset    int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from"`
 	MaxBytes  int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768)"`
 	RawOutput bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false)"`
@@ -159,7 +160,7 @@ type PollBGInput struct {
 
 // WaitBGInput is the input schema for wait_bg.
 type WaitBGInput struct {
-	ID             string `json:"id" jsonschema:"Background task ID returned by start_bg or clone_repo(background=true)"`
+	ID             string `json:"id" jsonschema:"Background task ID returned by start_bg, clone_repo(background=true), or devcontainer_control(background=true)"`
 	Offset         int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from"`
 	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768)"`
 	WaitTimeoutSec int    `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion before returning current output (default 25, max 60)"`
@@ -236,13 +237,19 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "devcontainer_control",
-		Description: "Inspect status, rebuild (--remove-existing-container), or stop the Dev Container for a repository (accepts dot-free workspace alias ws_... or canonical path).",
+		Description: "Inspect status, start/warm up (up), rebuild (--remove-existing-container), or stop the Dev Container for a repository (accepts dot-free workspace alias ws_... or canonical path). Set background=true for up or rebuild when pulling/building large images, then track progress with wait_bg/poll_bg.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DevContainerControlInput) (*sdkmcp.CallToolResult, any, error) {
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
 			return nil, nil, err
 		}
-		res, err := deps.Tasks.ControlDevContainer(ctx, proj, in.WorkDir, in.Action, time.Duration(in.TimeoutSec)*time.Second)
+		res, err := deps.Tasks.ControlDevContainerWithOptions(ctx, task.DevContainerControlOptions{
+			Project:    proj,
+			WorkDir:    in.WorkDir,
+			Action:     in.Action,
+			Background: in.Background,
+			Timeout:    time.Duration(in.TimeoutSec) * time.Second,
+		})
 		if err != nil {
 			return nil, nil, err
 		}
