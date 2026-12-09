@@ -12,7 +12,7 @@
 - **多模态视觉/音频自检与可选共享素材收件箱**：常驻只读工具 `read_image`（原生 MCP `ImageContent`，PNG/JPEG/WebP/GIF，上限 5 MiB）与 `read_audio`（原生 MCP `AudioContent`，WAV/MP3/OGG/FLAC/M4A/AAC/WebM，上限 5 MiB）均同时支持仓库路径与 DevContainer 内部路径（如 `/tmp/shot.png`、`/tmp/demo.mp3`），让远端 Agent 在不污染 Git 的前提下完成“截图/音频生成 → 自检 → 迭代”闭环；按需配置 `assets.inbox_dir`（与 `assets.sync_url`）后动态注册 `list_inbox`、`import_asset` 与 `sync_inbox`，配合解耦且网盘厂商中立的 `rclone rcd` Sidecar（`--profile assets-sync`）完成素材同步，不在 `workspace-mcp` 内塞入网盘 CLI 或云盘凭据。
 - **可插拔过程产物短期预览链接（`create_preview_link`）**：遵循与共享收件箱一致的插拔原则——不配 `preview.redis_url` 时单机零依赖且不暴露工具；按需挂入轻量 Valkey/Redis Sidecar（`--profile preview`，启用 `--maxmemory` + `allkeys-lru` 纯内存淘汰）后自动注册 `create_preview_link`，支持直接从仓库路径或 DevContainer 内部 `/tmp`（无需修改 `.devcontainer/devcontainer.json`）拉取试听音频/MIDI/渲染截图等过程产物，签发带 HMAC-SHA256、HTTP `Range` 流式播放与防同源 XSS 响应头的短期 HTTPS 直链，既不污染 Git 也不污染公共共享空间。
 - **配置外置（Configuration Over Code）**：所有路径映射、主机别名、运行环境路由策略、超时限制、素材收件箱、邮件通知与鉴权参数均通过配置文件和环境变量注入，仓库内仅保留脱敏模板（`config.example.yaml`、`docker-compose.example.yml`、`.env.example`）。
-- **多层安全边界**：支持 `server.allowed_hosts` 全路由 Host 头白名单防 DNS Rebinding；所有文件与工作目录访问严格限制在允许的工作区根目录与白名单内；控制面专用 CLI（`run_control_cli`）受可配置白名单/黑名单策略约束，`run_bash`/`start_bg` 禁止直接调用 `gh`/`tea`；输出自动截断落盘并防敏感环境变量泄漏。
+- **多层安全边界**：支持 `server.allowed_hosts` 全路由 Host 头白名单防 DNS Rebinding；所有文件与工作目录访问严格限制在允许的工作区根目录与白名单内；控制面专用 CLI（`run_control_cli`）受可配置白名单/黑名单策略约束并复用挂载至 `/home/workspace/` 的宿主机 `git`/`gh`/`tea` 凭据（跨平台挂载路径见 [部署指南](docs/deployment-and-resources.md)），`run_bash`/`start_bg` 禁止直接调用 `gh`/`tea`；输出自动截断落盘并防敏感环境变量泄漏。
 - **同步、后台与长任务自动唤醒**：支持有界同步命令执行（默认 `30s`、默认硬上限 `45s`）、进程组（Process Group）级后台任务管理与短等待（`wait_bg`，默认自动清洗 ANSI 转义与 `\r` 进度条）、任务历史与过期日志自动清理，以及可配置标题前缀的 SMTP 完成邮件通知（配合 Gemini 邮件触发器自动唤醒）。
 
 ## 目录结构
