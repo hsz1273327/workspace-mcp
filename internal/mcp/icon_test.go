@@ -75,7 +75,7 @@ func TestIconRoutesUnauthenticatedAndHeaders(t *testing.T) {
 			}
 			gotCSP := resp.Header.Get("Content-Security-Policy")
 			if tc.wantCSP {
-				if !strings.Contains(gotCSP, "default-src 'none'") || !strings.Contains(gotCSP, "sandbox") {
+				if !strings.Contains(gotCSP, "default-src 'none'") || !strings.Contains(gotCSP, "frame-ancestors 'none'") || !strings.Contains(gotCSP, "sandbox") {
 					t.Fatalf("unexpected SVG CSP for %s: %q", tc.path, gotCSP)
 				}
 			} else if gotCSP != "" {
@@ -204,10 +204,10 @@ func TestServerInfoIcons(t *testing.T) {
 		if len(info.Icons) != 2 {
 			t.Fatalf("expected 2 server icons, got %d: %#v", len(info.Icons), info.Icons)
 		}
-		if info.Icons[0].Source != "https://mcp.example.com/icon.svg" || info.Icons[0].MIMEType != "image/svg+xml" {
+		if info.Icons[0].Source != "https://mcp.example.com/icon.svg" || info.Icons[0].MIMEType != "image/svg+xml" || len(info.Icons[0].Sizes) != 1 || info.Icons[0].Sizes[0] != "any" {
 			t.Fatalf("unexpected primary icon: %#v", info.Icons[0])
 		}
-		if info.Icons[1].Source != "https://mcp.example.com/icon.png" || info.Icons[1].MIMEType != "image/png" {
+		if info.Icons[1].Source != "https://mcp.example.com/icon.png" || info.Icons[1].MIMEType != "image/png" || len(info.Icons[1].Sizes) != 1 || info.Icons[1].Sizes[0] != "128x128" {
 			t.Fatalf("unexpected fallback png icon: %#v", info.Icons[1])
 		}
 	})

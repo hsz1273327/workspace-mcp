@@ -17,7 +17,7 @@ const (
 	iconSVGPath              = "/icon.svg"
 	iconPNGPath              = "/icon.png"
 	iconCacheControl         = "public, max-age=86400"
-	svgContentSecurityPolicy = "default-src 'none'; style-src 'none'; script-src 'none'; sandbox"
+	svgContentSecurityPolicy = "default-src 'none'; style-src 'none'; script-src 'none'; frame-ancestors 'none'; sandbox"
 )
 
 //go:embed assets/icon.svg
