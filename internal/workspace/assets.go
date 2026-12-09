@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	maxReadImageBytes     = 5 * 1024 * 1024  // 5 MiB cap for MCP ImageContent reads
+	maxReadImageBytes     = MaxReadImageBytes
 	defaultMaxImportBytes = 50 * 1024 * 1024 // 50 MiB default cap for import_asset
 	defaultInboxDepth     = 2
 	maxInboxDepth         = 5
@@ -36,6 +36,7 @@ type ReadImageResult struct {
 	Path      string `json:"path"`
 	Project   string `json:"project,omitempty"`
 	Alias     string `json:"alias,omitempty"`
+	Source    string `json:"source,omitempty"`
 	MIMEType  string `json:"mime_type"`
 	SizeBytes int64  `json:"size_bytes"`
 	Data      []byte `json:"-"`
@@ -125,11 +126,9 @@ func (s *Service) ReadImage(target string) (*ReadImageResult, error) {
 		return nil, fmt.Errorf("image file %q is empty", target)
 	}
 
-	mimeType := http.DetectContentType(data)
-	switch mimeType {
-	case "image/png", "image/jpeg", "image/webp", "image/gif":
-	default:
-		return nil, fmt.Errorf("file %q has unsupported media type %q (only PNG, JPEG, WebP, and GIF are allowed)", target, mimeType)
+	mimeType, err := ValidateImageBytes(target, data)
+	if err != nil {
+		return nil, err
 	}
 
 	rel, relErr := filepath.Rel(s.guard.Root(), resolved)
@@ -146,6 +145,7 @@ func (s *Service) ReadImage(target string) (*ReadImageResult, error) {
 		Path:      filepath.ToSlash(rel),
 		Project:   project,
 		Alias:     alias,
+		Source:    "workspace",
 		MIMEType:  mimeType,
 		SizeBytes: int64(len(data)),
 		Data:      data,
