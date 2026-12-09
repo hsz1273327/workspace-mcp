@@ -186,7 +186,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{
 		Name:    "workspace-mcp",
+		Title:   "Workspace MCP",
 		Version: ver,
+		Icons:   serverIcons(deps.Config),
 	}, nil)
 
 	readOnlyAnn := &sdkmcp.ToolAnnotations{ReadOnlyHint: true}
@@ -668,6 +670,7 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	}
 
 	mux := http.NewServeMux()
+	registerIconRoutes(mux)
 	mux.HandleFunc(healthPath, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)

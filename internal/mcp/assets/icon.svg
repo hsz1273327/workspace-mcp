@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Workspace MCP">
+  <defs>
+    <linearGradient id="c-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="c-top" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="c-left" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <linearGradient id="c-right" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#c-bg)" stroke="#334155" stroke-width="4"/>
+  <!-- Outer isometric cube -->
+  <polygon points="64,22 102,44 64,66 26,44" fill="url(#c-top)"/>
+  <polygon points="26,44 64,66 64,106 26,84" fill="url(#c-left)"/>
+  <polygon points="102,44 64,66 64,106 102,84" fill="url(#c-right)"/>
+  <!-- Crisp structural edges -->
+  <path d="M64 22 L102 44 L102 84 L64 106 L26 84 L26 44 Z" fill="none" stroke="#E0F2FE" stroke-opacity="0.45" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M26 44 L64 66 L102 44 M64 66 L64 106" fill="none" stroke="#E0F2FE" stroke-opacity="0.65" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Inner workspace/MCP core node on top face -->
+  <polygon points="64,34 80,43.2 64,52.4 48,43.2" fill="#0F172A" fill-opacity="0.35"/>
+  <circle cx="64" cy="43.2" r="5" fill="#F8FAFC"/>
+  <!-- Subtle workspace slot indicator on right face -->
+  <line x1="74" y1="76" x2="92" y2="65.6" stroke="#7DD3FC" stroke-width="4" stroke-linecap="round"/>
+  <line x1="74" y1="87" x2="86" y2="80" stroke="#34D399" stroke-width="4" stroke-linecap="round"/>
+</svg>
