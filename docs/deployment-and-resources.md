@@ -84,23 +84,50 @@ cp config.example.yaml config.yaml
 3. **可选：挂载宿主机 Git / SSH / `gh` / `tea` 凭据（供 `run_control_cli` 控制面复用）**：
    - `run_control_cli` 始终在 DevContainer 外的控制面直接以参数数组执行（不经 Shell），而 `run_bash` 与 `start_bg` 禁止直接调用 `gh` 和 `tea`，确保凭据仅保留在控制面边界内、不暴露给 DevContainer。
    - 如需通过 `run_control_cli` 执行 `git pull`/`git push`（SSH 私有仓库）或用 `gh`/`tea` 读写工单、PR 与里程碑，可在 `docker-compose.example.yml` 中取消注释 `~/.ssh`、`~/.gitconfig`、`~/.config/gh`、`~/.config/tea` 的只读挂载项（Compose 已默认设置 `HOME=/home/workspace`，即使覆盖 `user: "1000:1000"` 也能正确发现凭据），并可按需在 `config.yaml` 的 `execution.control_cli` 中自定义白名单/黑名单策略。
-4. **可选：启用共享只读素材收件箱与 `rclone rcd` Sidecar（`--profile assets-sync`）**：
-   - 未配置 `assets.inbox_dir` 时，MCP 不会注册 `list_inbox` / `import_asset` / `sync_inbox`，完全零负担。
-   - 若希望让 AI 从网盘（Google Drive、OneDrive、S3/R2、WebDAV 等任意 rclone 后端）拉取美术/音频素材再导入具体项目：
-     1. 先在宿主机通过 `rclone config` 生成 `rclone.conf` 并放至 `.env` 中 `WORKSPACE_MCP_RCLONE_CONFIG_DIR` 指定的目录（注意使用明确的绝对路径或相对路径，Docker Compose 不展开 `~`）。
+4. **可选：为工作区全部仓库侧载共享只读空间（4 种标准接入范式）**：
+   - **MCP 工具按协议能力自动暴露（无手动同步接口时不暴露 `sync_inbox`）**：
+     - 未配置 `assets.inbox_dir`：不暴露任何收件箱工具（零上下文负担）。
+     - 仅配置 `assets.inbox_dir`、**留空 `assets.sync_url`**（适用于 NFS/SMB 原生卷、Syncthing/本地直挂等实时或直通挂载）：仅暴露 `list_inbox` 与 `import_asset`，**不会暴露 `sync_inbox`**。
+     - 同时配置 `assets.inbox_dir` 与 `assets.sync_url`（适用于 `rclone-sync` 侧载的网盘 / S3 / WebDAV 等需要按需触发同步的协议）：暴露 `list_inbox`、`import_asset` 与 `sync_inbox`。
+   - **统一挂载边界**：无论底层接什么存储，`workspace-mcp` 始终只挂载只读共享卷（取消注释 `- workspace_mcp_inbox:/assets-inbox:ro`，或直接 `:ro` bind mount 宿主机同步目录），不持有任何外部云盘/S3 凭据。
+   - **四大主流接入范式速查**：
+
+     | 接入范式 | 覆盖网盘 / 存储 | 是否需要 `rclone-sync` Sidecar | `sync_inbox` 暴露 |
+     | --- | --- | --- | --- |
+     | **范式一：OAuth 网盘（`rclone.conf`）** | Google Drive、OneDrive、Dropbox、iCloud Drive、pCloud、Box、MEGA | 需要（`--profile assets-sync`） | 自动暴露（配置 `sync_url`） |
+     | **范式二：S3 通用协议（纯环境变量，免 `rclone.conf`）** | MinIO、Cloudflare R2、AWS S3、阿里云 OSS、腾讯云 COS、Backblaze B2、Garage、SeaweedFS | 需要（`--profile assets-sync`） | 自动暴露（配置 `sync_url`） |
+     | **范式三：WebDAV 通用协议（纯环境变量，免 `rclone.conf`）** | Nextcloud、OwnCloud、坚果云、NAS WebDAV，以及 **OpenList / Alist**（聚合阿里云盘、夸克、百度、115、123 等国内网盘） | 需要（`--profile assets-sync`） | 自动暴露（配置 `sync_url`） |
+     | **范式四：原生挂载 / 实时同步（免 Sidecar）** | 局域网 NAS（Docker 原生 **NFS / SMB** 卷）、**Syncthing** / Resilio Sync / 宿主机本地目录 | **不需要** | **不暴露**（`sync_url` 留空） |
+
+   - **范式一～三（`rclone-sync` Sidecar 通用步骤）**：
+     1. **凭据准备（三选一）**：
+        - *OAuth 网盘*：在宿主机执行 `rclone config` 生成 `rclone.conf`，放入 `.env` 中 `WORKSPACE_MCP_RCLONE_CONFIG_DIR` 指定的目录（须使用明确绝对/相对路径，Docker Compose 不展开 `~`）。
+        - *S3 / MinIO / R2（免 `rclone.conf`）*：在 `.env` 与 `docker-compose.example.yml` 的 `rclone-sync.environment` 中取消注释 `RCLONE_CONFIG_S3INBOX_*` 变量（`TYPE=s3`、`PROVIDER`、`ENDPOINT`、`REGION`、`ACCESS_KEY_ID`、`SECRET_ACCESS_KEY`）。
+        - *WebDAV / Nextcloud / 坚果云 / OpenList·Alist（免 `rclone.conf`）*：在 `.env` 与 `rclone-sync.environment` 中取消注释 `RCLONE_CONFIG_WEBDAVINBOX_*` 变量（`TYPE=webdav`、`URL`、`VENDOR`、`USER`、`PASS`；注意 `rclone` 要求 `PASS` 使用 `rclone obscure <明文密码>` 混淆）。
      2. 在 `.env` 中设置强密码 `WORKSPACE_MCP_ASSETS_SYNC_PASSWORD`（启用 `--profile assets-sync` 时必填，未设置则 Sidecar 启动即 fail-fast 退出）。
      3. 在 `docker-compose.example.yml` 的 `workspace-mcp.volumes` 中取消注释 `- workspace_mcp_inbox:/assets-inbox:ro`。
-     4. 在 `config.yaml` 中启用 `assets` 段：
+     4. 在 `config.yaml` 中启用 `assets` 段（按所用范式替换 `sync_payload` 中的 `srcFs`）：
         ```yaml
         assets:
           inbox_dir: "/assets-inbox"
           sync_url: "http://rclone-sync:5572/sync/copy"
+          # OAuth 网盘示例: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox"}'
+          # S3/MinIO 示例: '{"srcFs":"s3inbox:my-bucket/inbox","dstFs":"/assets-inbox"}'
+          # WebDAV 示例:   '{"srcFs":"webdavinbox:/inbox","dstFs":"/assets-inbox"}'
           sync_payload: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox"}'
           sync_basic_auth_user: "syncbot"
           sync_basic_auth_password_env: "WORKSPACE_MCP_ASSETS_SYNC_PASSWORD"
           sync_timeout: "30s"
         ```
-     5. 使用 `docker compose -f docker-compose.example.yml --profile assets-sync up -d` 启动即可。云盘 OAuth Token 仅留在 `rclone-sync` Sidecar 中，`workspace-mcp` 对共享卷仅拥有只读权限。
+     5. 使用 `docker compose -f docker-compose.example.yml --profile assets-sync up -d` 启动即可。
+   - **范式四（NFS / SMB 原生卷或 Syncthing 直挂，免 Sidecar）**：
+     1. 无需 `--profile assets-sync`：在 `docker-compose.example.yml` 底部将 `workspace_mcp_inbox` 声明为 Docker 原生 `driver: local` 的 `nfs` 或 `cifs` 卷（参见文件内注释），或直接将宿主机 Syncthing/共享目录以 `- /srv/shared-inbox:/assets-inbox:ro` 挂载给 `workspace-mcp`。
+     2. 在 `config.yaml` 中仅配置 `inbox_dir` 并保持 `sync_url: ""`（MCP 将自动只暴露 `list_inbox` 与 `import_asset`，不暴露 `sync_inbox`）：
+        ```yaml
+        assets:
+          inbox_dir: "/assets-inbox"
+          sync_url: ""
+        ```
 
 ### 4.3 启动服务
 

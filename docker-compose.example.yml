@@ -112,6 +112,19 @@ services:
     environment:
       RCLONE_RC_USER: ${WORKSPACE_MCP_ASSETS_SYNC_USER:-syncbot}
       RCLONE_RC_PASS: ${WORKSPACE_MCP_ASSETS_SYNC_PASSWORD:-}
+      # Optional: env-only S3/MinIO/R2 remote (no rclone.conf needed; sync_payload srcFs="s3inbox:<bucket>/<prefix>")
+      # RCLONE_CONFIG_S3INBOX_TYPE: s3
+      # RCLONE_CONFIG_S3INBOX_PROVIDER: ${RCLONE_CONFIG_S3INBOX_PROVIDER:-Minio}
+      # RCLONE_CONFIG_S3INBOX_ENDPOINT: ${RCLONE_CONFIG_S3INBOX_ENDPOINT:-}
+      # RCLONE_CONFIG_S3INBOX_REGION: ${RCLONE_CONFIG_S3INBOX_REGION:-us-east-1}
+      # RCLONE_CONFIG_S3INBOX_ACCESS_KEY_ID: ${RCLONE_CONFIG_S3INBOX_ACCESS_KEY_ID:-}
+      # RCLONE_CONFIG_S3INBOX_SECRET_ACCESS_KEY: ${RCLONE_CONFIG_S3INBOX_SECRET_ACCESS_KEY:-}
+      # Optional: env-only WebDAV remote (Nextcloud / Nutstore / NAS WebDAV / OpenList-Alist; srcFs="webdavinbox:/inbox")
+      # RCLONE_CONFIG_WEBDAVINBOX_TYPE: webdav
+      # RCLONE_CONFIG_WEBDAVINBOX_URL: ${RCLONE_CONFIG_WEBDAVINBOX_URL:-}
+      # RCLONE_CONFIG_WEBDAVINBOX_VENDOR: ${RCLONE_CONFIG_WEBDAVINBOX_VENDOR:-other}
+      # RCLONE_CONFIG_WEBDAVINBOX_USER: ${RCLONE_CONFIG_WEBDAVINBOX_USER:-}
+      # RCLONE_CONFIG_WEBDAVINBOX_PASS: ${RCLONE_CONFIG_WEBDAVINBOX_PASS:-}
     entrypoint:
       - "/bin/sh"
       - "-c"
@@ -135,6 +148,19 @@ services:
 volumes:
   workspace_mcp_logs:
   workspace_mcp_state:
+  # Default named volume populated by --profile assets-sync (rclone-sync).
+  # For NAS NFS/SMB (no sidecar needed; leave assets.sync_url empty so sync_inbox is not exposed),
+  # replace this empty declaration with a Docker local nfs/cifs driver_opts block:
+  #   workspace_mcp_inbox:
+  #     driver: local
+  #     driver_opts:
+  #       type: nfs
+  #       o: "addr=192.168.1.10,ro,nolock,soft"
+  #       device: ":/volume1/shared-inbox"
+  #       # Or SMB/CIFS (requires cifs-utils on host):
+  #       # type: cifs
+  #       # o: "username=guest,ro,vers=3.0"
+  #       # device: "//192.168.1.10/shared-inbox"
   workspace_mcp_inbox:
   dind_certs_ca:
   dind_certs_client:

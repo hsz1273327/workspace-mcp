@@ -144,10 +144,12 @@ assets:
   # 环境变量覆盖: WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES
   max_import_bytes: 52428800
   # 可选：内网即时同步触发地址（如 Docker Compose 内的 rclone rcd Sidecar: "http://rclone-sync:5572/sync/copy"）
-  # 仅当 inbox_dir 与 sync_url 均非空时注册 sync_inbox 工具
+  # 仅当 inbox_dir 与 sync_url 均非空时才暴露 sync_inbox 工具；
+  # 若采用 NFS/SMB 原生卷或 Syncthing/本地直挂等无手动同步接口的方式，请保持留空，MCP 不会暴露 sync_inbox。
   # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_URL
   sync_url: ""
-  # 可选：发往 sync_url 的 JSON 请求体（例如 '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox"}'）
+  # 可选：发往 sync_url 的 JSON 请求体（OAuth 网盘如 '{"srcFs":"gdrive:inbox","dstFs":"/assets-inbox"}'，
+  # S3 如 '{"srcFs":"s3inbox:my-bucket/inbox","dstFs":"/assets-inbox"}'，WebDAV 如 '{"srcFs":"webdavinbox:/inbox","dstFs":"/assets-inbox"}'）
   # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD
   sync_payload: ""
   # 可选：sync_url 的 Basic Auth 用户名与密码环境变量名（二选一，勿与 sync_bearer_token_env 同时配置）
