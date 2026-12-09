@@ -36,7 +36,7 @@
 | --- | --- | --- | --- | --- |
 | `list_workspaces` | 工作区 | 无 | 无 | 扫描 `<root>/<host>/<owner>/<repo>`，返回允许访问的仓库及其无点号 `alias`（`ws_...`）、`host`/`owner`/`repo`、Git 与 Dev Container 标记（只读） |
 | `clone_repo` | 工作区 | `provider`/`host` + `owner` + `repo`（或 `url`） | `protocol`、`branch`、`depth`、`background`、`timeout_sec` | 在控制面克隆远端仓库至规范 `<host>/<owner>/<repo>` 并返回 `alias`；推荐免 URL 结构化参数，大仓库可设 `background=true` 转为后台任务 |
-| `devcontainer_control` | 运行时控制 | `work_dir`、`action` | `project`、`timeout_sec` | 查询状态（`status`）、重建（`rebuild`）或停止（`stop`）指定仓库的 Dev Container（有活跃任务时拒绝重建/停止） |
+| `devcontainer_control` | 运行时控制 | `work_dir`、`action` | `project`、`background`、`timeout_sec` | 查询状态（`status`）、预热/启动（`up`）、重建（`rebuild`）或停止（`stop`）指定仓库的 Dev Container；`up`/`rebuild` 支持 `background: true` 异步执行并通过 `wait_bg`/`poll_bg` 跟踪进度（有活跃任务时拒绝并发启动/重建/停止） |
 | `list_dir` | 工作区 | `dir` | `max_depth`（默认 1，上限 5）、`include_hidden`、`max_entries`（默认 200，上限 1000） | 只读列举仓库或子目录结构（自动跳过 `.git`/`node_modules`/`vendor`/`.venv`） |
 | `read_file` | 工作区 | `path` | `start_line`（默认 1）、`max_lines`（默认 200，上限 1000） | 按行范围安全读取仓库内文本文件（源文件上限 10 MiB，只读） |
 | `read_image` | 多模态只读 | `path` 或（`work_dir` + `container_path`） | 无 | 安全读取仓库或 DevContainer 内部（如 `/tmp/shot.png`）光栅图片（PNG/JPEG/WebP/GIF，上限 5 MiB），魔数校验后返回元数据 JSON 与原生 MCP `ImageContent` |
