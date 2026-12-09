@@ -10,6 +10,7 @@
 - **规范 `<host>/<owner>/<repo>` 布局与无点号别名**：所有仓库统一存放在 `<workspace.root>/<host>/<owner>/<repo>` 下（例如 `github.com/example-org/demo`、`gitea.example.com/team/demo`），并提供确定性的无点号工作区别名（`ws_<repo>_<hash>`），规避远端 MCP 宿主层的 URL/域名拦截；支持通过结构化免 URL 参数的 `clone_repo`（大仓库可设 `background: true`）自动拉取新仓库。
 - **控制面与运行时解耦**：统一挂载工作区父目录，`run_bash`/`start_bg` 按需检测并复用项目级 `.devcontainer/devcontainer.json`（`devcontainer up` / `devcontainer exec`），而 `run_python` 与 `run_control_cli` 始终在 DevContainer 外的控制面执行；支持 `devcontainer_control`（`status`/`rebuild`/`stop`）、空闲容器自动回收（默认 `2h`、最低 `1h`）、容器内孤儿进程精准清理与内置的 DinD Sidecar 容器化编排。
 - **多模态视觉回看与可选共享素材收件箱**：常驻只读工具 `read_image` 原生返回 MCP `ImageContent`（支持 PNG/JPEG/WebP/GIF，上限 5 MiB），便于远端 Agent 直接查看无头渲染或 UI 截图；按需配置 `assets.inbox_dir`（与 `assets.sync_url`）后动态注册 `list_inbox`、`import_asset` 与 `sync_inbox`，配合解耦且网盘厂商中立的 `rclone rcd` Sidecar（`--profile assets-sync`）完成素材同步，不在 `workspace-mcp` 内塞入网盘 CLI 或云盘凭据。
+- **可插拔过程产物短期预览链接（`create_preview_link`）**：遵循与共享收件箱一致的插拔原则——不配 `preview.redis_url` 时单机零依赖且不暴露工具；按需挂入轻量 Valkey/Redis Sidecar（`--profile preview`，启用 `--maxmemory` + `allkeys-lru` 纯内存淘汰）后自动注册 `create_preview_link`，支持直接从仓库路径或 DevContainer 内部 `/tmp`（无需修改 `.devcontainer/devcontainer.json`）拉取试听音频/MIDI/渲染截图等过程产物，签发带 HMAC-SHA256、HTTP `Range` 流式播放与防同源 XSS 响应头的短期 HTTPS 直链，既不污染 Git 也不污染公共共享空间。
 - **配置外置（Configuration Over Code）**：所有路径映射、主机别名、运行环境路由策略、超时限制、素材收件箱、邮件通知与鉴权参数均通过配置文件和环境变量注入，仓库内仅保留脱敏模板（`config.example.yaml`、`docker-compose.example.yml`、`.env.example`）。
 - **多层安全边界**：支持 `server.allowed_hosts` 全路由 Host 头白名单防 DNS Rebinding；所有文件与工作目录访问严格限制在允许的工作区根目录与白名单内；控制面专用 CLI（`run_control_cli`）受可配置白名单/黑名单策略约束，`run_bash`/`start_bg` 禁止直接调用 `gh`/`tea`；输出自动截断落盘并防敏感环境变量泄漏。
 - **同步、后台与长任务自动唤醒**：支持有界同步命令执行（默认 `30s`、默认硬上限 `45s`）、进程组（Process Group）级后台任务管理与短等待（`wait_bg`，默认自动清洗 ANSI 转义与 `\r` 进度条）、任务历史与过期日志自动清理，以及可配置标题前缀的 SMTP 完成邮件通知（配合 Gemini 邮件触发器自动唤醒）。
@@ -26,18 +27,19 @@
 │   └── docker-release.yaml         # Release 触发的多架构容器镜像发布（GHCR + 可选 Docker Hub）
 ├── cmd/workspace-mcp/              # 服务入口、鉴权装配、定期清理循环与优雅退出
 ├── docs/
-│   ├── architecture.md             # 架构设计、安全边界与工具参数速查表（16 个常驻 + 可选 3 个收件箱工具）
-│   └── deployment-and-resources.md # 资源占用预估、内置与第三方 OAuth 接入、Docker Compose（DinD/rclone）与 systemd 指南
+│   ├── architecture.md             # 架构设计、安全边界与工具参数速查表（16 个常驻 + 可选收件箱与预览工具）
+│   └── deployment-and-resources.md # 资源占用预估、内置与第三方 OAuth 接入、Docker Compose（DinD/rclone/Valkey）与 systemd 指南
 ├── internal/
 │   ├── config/                     # 外置配置加载、环境变量覆盖与启动校验
 │   ├── mcp/                        # MCP Streamable HTTP 协议层、Host 白名单与 OAuth 端点
 │   ├── notify/                     # 可选 SMTP 任务完成邮件通知器（强制 TLS / STARTTLS）
+│   ├── preview/                    # 可插拔 Redis/Valkey RESP2 存储与 HMAC 签名短期预览 HTTP 处理器
 │   ├── runtime/                    # Direct / DevContainer 执行器、路由、生命周期控制、孤儿与空闲回收
 │   ├── security/                   # 内置 OAuth 2.0 授权服务器、第三方 JWT/不透明 Token 验签、CF Access、路径/别名守卫与输出清洗
 │   ├── task/                       # 同步执行、clone_repo、devcontainer_control、run_control_cli 与后台任务
 │   └── workspace/                  # <host>/<owner>/<repo> 发现、list_dir、文件/图片读取、素材收件箱、ripgrep 检索与 Git 状态
 ├── Dockerfile                      # 多阶段 debian:bookworm-slim 镜像（内置 docker/buildx/compose、@devcontainers/cli、git、git-lfs、openssh-client、gh、tea、python3、ripgrep）
-├── docker-compose.example.yml      # 脱敏 Docker Compose 编排模板（内置 DinD + 可选 cloudflared 与 rclone-sync Sidecar）
+├── docker-compose.example.yml      # 脱敏 Docker Compose 编排模板（内置 DinD + 可选 cloudflared、rclone-sync 与 valkey-preview Sidecar）
 ├── config.example.yaml             # 脱敏配置模板（默认开启零第三方内置 OAuth 2.0）
 ├── .env.example                    # 脱敏环境变量模板
 ├── README.md                       # 英文说明文档
@@ -67,7 +69,7 @@ cp config.example.yaml config.yaml
 ./workspace-mcp -config ./config.yaml
 ```
 
-完整部署步骤（**默认零第三方内置 OAuth 2.0**、**外接第三方 IdP（Auth0/Keycloak/Google OAuth 不透明 Token）**、**Cloudflare Access**、DinD Sidecar、可选 `rclone rcd` 素材收件箱 Sidecar、验收命令与宿主机 `systemd` 部署）请参阅 [docs/deployment-and-resources.md](docs/deployment-and-resources.md)。
+完整部署步骤（**默认零第三方内置 OAuth 2.0**、**外接第三方 IdP（Auth0/Keycloak/Google OAuth 不透明 Token）**、**Cloudflare Access**、DinD Sidecar、可选 `rclone rcd` 素材收件箱 Sidecar、可选 Valkey 短期预览 Sidecar、验收命令与宿主机 `systemd` 部署）请参阅 [docs/deployment-and-resources.md](docs/deployment-and-resources.md)。
 
 ## 开发与发布规范
 
