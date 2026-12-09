@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -248,7 +249,11 @@ func (s *Service) HTTPHandler() http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("Content-Type", mimeType)
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, disposition, safeName))
+		cd := mime.FormatMediaType(disposition, map[string]string{"filename": safeName})
+		if cd == "" {
+			cd = fmt.Sprintf(`%s; filename="artifact.bin"`, disposition)
+		}
+		w.Header().Set("Content-Disposition", cd)
 
 		// http.ServeContent natively supports Range (206 Partial Content) for audio/video scrubbing.
 		http.ServeContent(w, r, safeName, art.CreatedAt, bytes.NewReader(art.Data))

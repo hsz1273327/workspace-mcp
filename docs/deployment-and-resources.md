@@ -10,6 +10,7 @@
 | **`dind` Sidecar（`docker:27-dind`）** | < 0.5% | 60 – 100 MiB | 视 Dev Container 数量与独立镜像卷大小而定 | Docker Compose 默认随控制面一同启动，隔离 AI 拉起的 Dev Container |
 | **`cloudflared`（Cloudflare Tunnel，可选）** | < 0.5% | 25 – 45 MiB | 50 – 80 MiB | 负责出站 TLS 隧道，无需公网开放端口（亦可替换为 Nginx / Caddy / Tailscale Funnel 等任意 HTTPS 反向代理） |
 | **`rclone-sync` Sidecar（`rclone/rclone:1.68`，可选）** | < 0.1% | 10 – 25 MiB | 约 40 – 128 MiB（同步大文件时短暂升高） | `--profile assets-sync` 按需启用，隔离云盘 OAuth 凭据并通过共享卷向 `workspace-mcp` 提供只读素材收件箱 |
+| **`valkey-preview` Sidecar（`valkey/valkey:8-alpine`，可选）** | < 0.1% | 8 – 15 MiB | ≤ 512 MiB（硬上限，LRU 淘汰） | `--profile preview` 按需启用，纯内存（`--save "" --appendonly no`）缓存过程产物并提供短期签名预览链接 |
 | **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，默认闲置 `2h` 自动停止回收 |
 | **重型构建（Rust / C++ / 多服务）** | 突发型 | 300 – 800 MiB / 容器 | 2 – 6 GiB | 建议配合 `max_bg_tasks` 控制并发数 |
 | **任务日志目录（`task_log_dir`）** | — | — | 50 – 500 MiB | 受 `task_log_retention` 定期自动清理（默认 7 天） |
@@ -103,7 +104,7 @@ cp config.example.yaml config.yaml
      1. **凭据准备（三选一）**：
         - *OAuth 网盘*：在宿主机执行 `rclone config` 生成 `rclone.conf`，放入 `.env` 中 `WORKSPACE_MCP_RCLONE_CONFIG_DIR` 指定的目录（须使用明确绝对/相对路径，Docker Compose 不展开 `~`）。
         - *S3 / MinIO / R2（免 `rclone.conf`）*：在 `.env` 与 `docker-compose.example.yml` 的 `rclone-sync.environment` 中取消注释 `RCLONE_CONFIG_S3INBOX_*` 变量（`TYPE=s3`、`PROVIDER`、`ENDPOINT`、`REGION`、`ACCESS_KEY_ID`、`SECRET_ACCESS_KEY`）。
-        - *WebDAV / Nextcloud / 坚果云 / OpenList·Alist（免 `rclone.conf`）*：在 `.env` 与 `rclone-sync.environment` 中取消注释 `RCLONE_CONFIG_WEBDAVINBOX_*` 变量（`TYPE=webdav`、`URL`、`VENDOR`、`USER`、`PASS`；注意 `rclone` 要求 `PASS` 使用 `rclone obscure <明文密码>` 混淆）。
+        - *WebDAV / Nextcloud / 坚果云 / OpenList·Alist（免 `rclone.conf`）*：在 `.env` 与 `docker-compose.example.yml` 的 `rclone-sync.environment` 中取消注释 `RCLONE_CONFIG_WEBDAVINBOX_*` 变量（`TYPE=webdav`、`URL`、`VENDOR`、`USER`、`PASS`；注意 `rclone` 要求 `PASS` 使用 `rclone obscure <明文密码>` 混淆）。
      2. 在 `.env` 中设置强密码 `WORKSPACE_MCP_ASSETS_SYNC_PASSWORD`（启用 `--profile assets-sync` 时必填，未设置则 Sidecar 启动即 fail-fast 退出）。
      3. 在 `docker-compose.example.yml` 的 `workspace-mcp.volumes` 中取消注释 `- workspace_mcp_inbox:/assets-inbox:ro`。
      4. 在 `config.yaml` 中启用 `assets` 段（按所用范式替换 `sync_payload` 中的 `srcFs`）：
@@ -341,3 +342,13 @@ CPUQuota=200%
 [Install]
 WantedBy=multi-user.target
 ```
+
+### 可插拔过程产物短期预览（`--profile preview` + Valkey/Redis Sidecar）
+
+当你在开发调试过程中需要让网页端对话用户直接试听音频/MIDI、查看渲染截图或下载中间产物，又不希望污染仓库 Git 或写入公共共享网盘时，可按需启用可插拔的短期预览能力：
+
+- **零依赖默认行为**：`preview.redis_url` 留空时，控制面不会连接 Redis，也不会在 MCP 中暴露 `create_preview_link` 工具。
+- **启用方式**：
+  1. 在 `config.yaml` 中配置 `preview.redis_url: "redis://valkey-preview:6379/0"`（如需密码，配合 `preview.redis_password_env: "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD"`，禁止将密码写进 URL）；`preview.public_url` 与 `preview.signing_secret_env` 留空时会自动复用 `auth.oauth.public_url` 与 `auth.oauth.builtin.signing_secret_env`。
+  2. 使用 `docker compose -f docker-compose.example.yml --profile preview up -d` 启动纯内存 `valkey/valkey:8-alpine` Sidecar（默认 `--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`，自动限容与 LRU 淘汰，零磁盘持久化）。
+- **DevContainer `/tmp` 无侵入提取**：Agent 可在容器内把调试产物直接写到 `/tmp/demo.mp3`，无需修改 `.devcontainer/devcontainer.json` 或新增任何挂载点；需要给用户试听/评审时调用 `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` 即可按需拉取并签发短期 HTTPS 预览链接。

@@ -21,6 +21,7 @@ const (
 	defaultDialTimeout = 5 * time.Second
 	defaultIOTimeout   = 30 * time.Second
 	maxMetaHeaderBytes = 64 * 1024
+	maxBulkReplyBytes  = 256 * 1024 * 1024
 )
 
 // Artifact holds the metadata and raw bytes of an ephemeral previewable file.
@@ -326,6 +327,9 @@ func readRESPReply(r *bufio.Reader) ([]byte, bool, error) {
 		}
 		if length < 0 {
 			return nil, false, nil
+		}
+		if length > maxBulkReplyBytes {
+			return nil, false, fmt.Errorf("RESP bulk reply length %d exceeds safety cap %d", length, maxBulkReplyBytes)
 		}
 		buf := make([]byte, length+2)
 		if _, err := io.ReadFull(r, buf); err != nil {

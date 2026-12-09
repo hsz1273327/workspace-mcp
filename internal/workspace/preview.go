@@ -22,8 +22,8 @@ func (s *Service) ReadFileBytes(target string, maxBytes int64) (string, []byte, 
 	if err != nil {
 		return "", nil, fmt.Errorf("stat file: %w", err)
 	}
-	if info.IsDir() {
-		return "", nil, errors.New("path refers to a directory, not a file")
+	if !info.Mode().IsRegular() {
+		return "", nil, errors.New("path must refer to a regular file")
 	}
 	if info.Size() > maxBytes {
 		return "", nil, fmt.Errorf("file size %d exceeds maximum allowed %d bytes", info.Size(), maxBytes)
