@@ -1,0 +1,203 @@
+package task
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+)
+
+// ExternalBGOptions registers an externally prepared *exec.Cmd (such as an async subagent
+// review_code or dispatch_subagent run) with Manager's background task tracker so callers
+// can inspect it via poll_bg/wait_bg/kill_bg/list_bg and receive completion notifications.
+type ExternalBGOptions struct {
+	IDPrefix     string
+	Project      string
+	RepoRoot     string
+	WorkDir      string
+	CommandLabel string
+	RuntimeMode  runtime.Mode
+	Timeout      time.Duration
+	Prepare      func(taskCtx context.Context) (*exec.Cmd, func(), error) // returns cmd, optional customCancel, err
+	Redact       func([]byte) []byte
+	OnComplete   func(BGStatus)
+}
+
+type redactingWriter struct {
+	dst    io.Writer
+	redact func([]byte) []byte
+}
+
+func (w *redactingWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	out := p
+	if w.redact != nil {
+		out = w.redact(p)
+	}
+	if _, err := w.dst.Write(out); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// PrepareGitCommand implements subagent.GitCommandHelper using control-plane credentials.
+func (m *Manager) PrepareGitCommand(baseEnv []string, args []string) ([]string, []string) {
+	if m == nil {
+		return baseEnv, args
+	}
+	return m.controlCredentials().PrepareCommand("git", baseEnv, args)
+}
+
+// RedactControlSecrets implements subagent.GitCommandHelper using control-plane credentials.
+func (m *Manager) RedactControlSecrets(raw []byte) []byte {
+	if m == nil {
+		return raw
+	}
+	return m.controlCredentials().RedactSecrets(raw)
+}
+
+// StartExternalBG starts an externally prepared command as a tracked background task.
+func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
+	if m == nil {
+		return nil, errors.New("task manager is nil")
+	}
+	if opts.Prepare == nil {
+		return nil, errors.New("external background task prepare callback is required")
+	}
+
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("server is shutting down; refusing new background tasks")
+	}
+	running := 0
+	for _, t := range m.tasks {
+		if t.snapshot().Status == BGStatusRunning {
+			running++
+		}
+	}
+	if m.limits.MaxBGTasks > 0 && running >= m.limits.MaxBGTasks {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+	}
+	m.mu.Unlock()
+
+	effTimeout := opts.Timeout
+	if effTimeout <= 0 {
+		effTimeout = m.limits.DefaultBGTimeout
+	}
+	if effTimeout <= 0 {
+		effTimeout = 10 * time.Minute
+	}
+	if m.limits.MaxBGTimeout > 0 && effTimeout > m.limits.MaxBGTimeout {
+		effTimeout = m.limits.MaxBGTimeout
+	}
+
+	prefix := strings.TrimSpace(opts.IDPrefix)
+	if prefix == "" {
+		prefix = "bg"
+	}
+	id := fmt.Sprintf("%s-%d", prefix, m.seq.Add(1))
+	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+
+	cmd, customCancel, err := opts.Prepare(taskCtx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
+	var logFile *os.File
+	var logPath string
+	if logDir := m.output.LogDir(); logDir != "" {
+		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
+			cancel()
+			if opts.OnComplete != nil {
+				opts.OnComplete(BGStatusFailed)
+			}
+			return nil, fmt.Errorf("create task log dir: %w", mkErr)
+		}
+		logPath = filepath.Join(logDir, id+".log")
+		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if openErr != nil {
+			cancel()
+			if opts.OnComplete != nil {
+				opts.OnComplete(BGStatusFailed)
+			}
+			return nil, fmt.Errorf("create background log file: %w", openErr)
+		}
+		logFile = f
+	}
+
+	configureProcessGroup(cmd)
+	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
+	var writer io.Writer = buf
+	if opts.Redact != nil {
+		writer = &redactingWriter{dst: buf, redact: opts.Redact}
+	}
+	cmd.Stdout = writer
+	cmd.Stderr = writer
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		if opts.OnComplete != nil {
+			opts.OnComplete(BGStatusFailed)
+		}
+		return nil, fmt.Errorf("start background command: %w", err)
+	}
+
+	rtMode := opts.RuntimeMode
+	if rtMode == "" {
+		rtMode = runtime.ModeDirect
+	}
+
+	slog.Debug("started external background task",
+		"task_id", id,
+		"project", opts.Project,
+		"runtime_mode", rtMode,
+		"work_dir", opts.WorkDir,
+	)
+
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:          id,
+			Project:     opts.Project,
+			WorkDir:     opts.WorkDir,
+			Command:     opts.CommandLabel,
+			Status:      BGStatusRunning,
+			StartedAt:   time.Now(),
+			LogPath:     logPath,
+			RuntimeMode: rtMode,
+		},
+		repoRoot:     opts.RepoRoot,
+		cmd:          cmd,
+		cancel:       cancel,
+		customCancel: customCancel,
+		buf:          buf,
+		logFile:      logFile,
+		doneCh:       make(chan struct{}),
+		onComplete:   opts.OnComplete,
+	}
+
+	m.mu.Lock()
+	m.tasks[id] = bt
+	m.pruneFinishedLocked()
+	m.mu.Unlock()
+
+	go m.watchBGTask(taskCtx, bt)
+
+	snap := bt.snapshot()
+	return &snap, nil
+}

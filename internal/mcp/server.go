@@ -18,6 +18,7 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/preview"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/subagent"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
@@ -33,6 +34,7 @@ type Dependencies struct {
 	Workspace   *workspace.Service
 	Tasks       *task.Manager
 	Preview     *preview.Service
+	Subagent    *subagent.Engine
 }
 
 // ListWorkspacesInput is the input schema for list_workspaces.
@@ -847,6 +849,8 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		return jsonToolResult(map[string]any{"tasks": tasks})
 	})
 
+	registerReviewCodeTool(srv, deps, authz)
+
 	return srv, nil
 }
 
@@ -916,6 +920,18 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 
 	if deps.Preview != nil {
 		mux.Handle(preview.URLPathPrefix, deps.Preview.HTTPHandler())
+	}
+
+	if deps.Subagent != nil && deps.Config.Subagent.ReviewHTTP.Enabled {
+		reviewHandler, revErr := NewReviewHTTPHandler(deps)
+		if revErr != nil {
+			return nil, revErr
+		}
+		reviewPath := strings.TrimSpace(deps.Config.Subagent.ReviewHTTP.Path)
+		if reviewPath == "" {
+			reviewPath = "/v1/review"
+		}
+		mux.Handle(reviewPath, reviewHandler)
 	}
 
 	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))
@@ -1030,6 +1046,8 @@ func resolveAuthorizer(deps Dependencies) (*security.ClientAuthorizer, error) {
 			DeniedTools:           c.DeniedTools,
 			AllowedProjects:       c.AllowedProjects,
 			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
+			AllowSubagentReview:   c.AllowSubagentReview,
+			AllowSubagentDispatch: c.AllowSubagentDispatch,
 		}
 	}
 	return security.NewClientAuthorizer(policies)

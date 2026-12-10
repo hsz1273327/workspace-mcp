@@ -1,0 +1,151 @@
+package subagent
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+)
+
+func runGitTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Tester",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Tester",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestValidateGitRefAndPaths(t *testing.T) {
+	for _, bad := range []string{"-evil", "a..b", "a b", "main@{1}", "bad\nref"} {
+		if err := ValidateGitRef(bad, "head_ref"); err == nil {
+			t.Fatalf("expected invalid git ref error for %q", bad)
+		}
+	}
+	for _, good := range []string{"", "master", "feature/subagent-review", "refs/heads/main", "e83ef7f"} {
+		if err := ValidateGitRef(good, "head_ref"); err != nil {
+			t.Fatalf("expected valid git ref for %q, got %v", good, err)
+		}
+	}
+
+	if _, err := ValidateReviewPaths([]string{"../escape"}); err == nil {
+		t.Fatalf("expected traversal path error")
+	}
+	if _, err := ValidateReviewPaths([]string{"/abs/path"}); err == nil {
+		t.Fatalf("expected absolute path error")
+	}
+	if _, err := ValidateReviewPaths([]string{"-flag"}); err == nil {
+		t.Fatalf("expected leading dash path error")
+	}
+	got, err := ValidateReviewPaths([]string{"internal/subagent", "cmd/workspace-mcp/main.go"})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("unexpected ValidateReviewPaths result: %v, %v", got, err)
+	}
+}
+
+func TestPrepareAndRunReviewIsolatedWorktree(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+
+	runGitTest(t, repoRoot, "init", "-b", "master")
+	if err := os.WriteFile(filepath.Join(repoRoot, "app.go"), []byte("package demo\nfunc V() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	runGitTest(t, repoRoot, "add", "app.go")
+	runGitTest(t, repoRoot, "commit", "-m", "initial")
+
+	runGitTest(t, repoRoot, "checkout", "-b", "feature/v2")
+	if err := os.WriteFile(filepath.Join(repoRoot, "app.go"), []byte("package demo\nfunc V() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatalf("write app.go v2: %v", err)
+	}
+	runGitTest(t, repoRoot, "add", "app.go")
+	runGitTest(t, repoRoot, "commit", "-m", "bump to v2")
+
+	// Switch back to master and leave an uncommitted file so we verify the active working tree is untouched.
+	runGitTest(t, repoRoot, "checkout", "master")
+	if err := os.WriteFile(filepath.Join(repoRoot, "dirty.txt"), []byte("wip"), 0o644); err != nil {
+		t.Fatalf("write dirty.txt: %v", err)
+	}
+
+	mockPi := filepath.Join(wsRoot, "mock-pi.sh")
+	script := `#!/bin/sh
+set -eu
+PROMPT=$(cat)
+VLINE=$(grep 'return ' app.go)
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"VERDICT=APPROVE LINE=%s HAS_SUMMARY=%s"}],"stopReason":"stop"}}\n' \
+  "$VLINE" "$(printf '%s' "$PROMPT" | grep -c 'app.go')"
+`
+	if err := os.WriteFile(mockPi, []byte(script), 0o700); err != nil {
+		t.Fatalf("write mock pi: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         mockPi,
+		DefaultTimeout: config.Duration{Duration: 15 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:  true,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Project:  "github.com/acme/demo",
+		RepoRoot: repoRoot,
+		BaseRef:  "master",
+		HeadRef:  "feature/v2",
+		Focus:    "return value accuracy",
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview: %v", err)
+	}
+	if !prep.Isolated {
+		t.Fatalf("expected isolated worktree for explicit head_ref")
+	}
+	if !strings.HasPrefix(prep.ReviewWorkDir, filepath.Join(wsRoot, ReviewWorktreeDirName)) {
+		t.Fatalf("expected worktree under workspace root hidden dir, got %q", prep.ReviewWorkDir)
+	}
+	if !strings.Contains(prep.Prompt, "return value accuracy") || !strings.Contains(prep.Prompt, "app.go") {
+		t.Fatalf("built-in prompt missing expected focus or change summary:\n%s", prep.Prompt)
+	}
+
+	res, err := eng.RunReview(context.Background(), prep, "", "", 0)
+	if err != nil {
+		prep.Cleanup()
+		t.Fatalf("RunReview: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.FinalText, "return 2") || !strings.Contains(res.FinalText, "HAS_SUMMARY=1") {
+		prep.Cleanup()
+		t.Fatalf("unexpected review result: %+v", res)
+	}
+
+	prep.Cleanup()
+	if _, err := os.Stat(prep.ReviewWorkDir); !os.IsNotExist(err) {
+		t.Fatalf("expected isolated worktree to be removed after Cleanup, stat err=%v", err)
+	}
+	// Developer's active branch and dirty file must remain untouched.
+	if branch := runGitTest(t, repoRoot, "rev-parse", "--abbrev-ref", "HEAD"); branch != "master" {
+		t.Fatalf("expected active branch master untouched, got %q", branch)
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, "dirty.txt")); err != nil {
+		t.Fatalf("expected uncommitted dirty.txt untouched: %v", err)
+	}
+}

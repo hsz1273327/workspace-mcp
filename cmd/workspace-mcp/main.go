@@ -144,6 +144,7 @@ func main() {
 		Workspace:   wsSvc,
 		Tasks:       taskMgr,
 		Preview:     previewSvc,
+		Subagent:    subagentEng,
 	})
 	if err != nil {
 		logger.Error("failed to build MCP HTTP handler", "error", err)
