@@ -88,6 +88,16 @@ func main() {
 		},
 	})
 
+	controlCreds, credErr := task.NewControlCredentials(cfg.Credentials)
+	if credErr != nil {
+		logger.Error("failed to initialize control-plane CLI credentials", "error", credErr)
+		os.Exit(1)
+	}
+	if controlCreds != nil {
+		taskMgr.SetCredentials(controlCreds)
+		logger.Info("control-plane CLI startup credentials enabled", "summary", controlCreds.Summary())
+	}
+
 	if cfg.Notifications.Email.Enabled {
 		emailNotifier, notifyErr := notify.NewEmailNotifier(cfg.Notifications.Email)
 		if notifyErr != nil {
