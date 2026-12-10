@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
@@ -33,6 +34,7 @@ type Limits struct {
 	MaxSyncTimeout     time.Duration
 	MaxBGTasks         int
 	MaxRetainedBGTasks int
+	BGTaskRetention    time.Duration
 	DefaultBGTimeout   time.Duration
 	MaxBGTimeout       time.Duration
 	TaskLogRetention   time.Duration
@@ -176,6 +178,12 @@ func (b *lockedBuffer) Truncated() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.baseOffset > 0
+}
+
+func (b *lockedBuffer) TotalLen() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.baseOffset + int64(len(b.data))
 }
 
 func (b *lockedBuffer) Bytes() []byte {
@@ -965,7 +973,41 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 
 // pruneFinishedLocked evicts the oldest completed/failed/killed/timed-out tasks when
 // finished tasks exceed MaxRetainedBGTasks, freeing their in-memory sliding buffers.
+// CleanExpiredBGTasks removes finished background tasks whose completion time exceeds
+// Limits.BGTaskRetention. Running tasks are never removed.
+func (m *Manager) CleanExpiredBGTasks(now time.Time) int {
+	if m.limits.BGTaskRetention <= 0 {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cleanExpiredBGTasksLocked(now)
+}
+
+func (m *Manager) cleanExpiredBGTasksLocked(now time.Time) int {
+	if m.limits.BGTaskRetention <= 0 {
+		return 0
+	}
+	cutoff := now.Add(-m.limits.BGTaskRetention)
+	removed := 0
+	for id, bt := range m.tasks {
+		bt.mu.Lock()
+		finished := bt.info.Status != BGStatusRunning
+		ts := bt.info.StartedAt
+		if bt.info.FinishedAt != nil {
+			ts = *bt.info.FinishedAt
+		}
+		bt.mu.Unlock()
+		if finished && ts.Before(cutoff) {
+			delete(m.tasks, id)
+			removed++
+		}
+	}
+	return removed
+}
+
 func (m *Manager) pruneFinishedLocked() {
+	m.cleanExpiredBGTasksLocked(time.Now())
 	if m.limits.MaxRetainedBGTasks <= 0 {
 		return
 	}
@@ -1264,4 +1306,29 @@ func truncateUTF8(s string, maxBytes int) string {
 		return suffix
 	}
 	return strings.TrimRight(s[:cut], " \t\r\n") + suffix
+}
+
+// TailBG returns the latest snapshot and up to maxBytes of the most recent cleaned output
+// for a background task (ideal for status UIs that always want the latest progress/summary).
+func (m *Manager) TailBG(id string, maxBytes int) (*PollResult, error) {
+	if maxBytes <= 0 {
+		maxBytes = 32768
+	}
+	m.mu.Lock()
+	bt, ok := m.tasks[id]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("background task %q not found", id)
+	}
+	tail := bt.buf.Tail(maxBytes)
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+	}
+	total := bt.buf.TotalLen()
+	return &PollResult{
+		Task:       bt.snapshot(),
+		Output:     security.CleanTerminalOutput(string(tail)),
+		NextOffset: total,
+		Truncated:  total > int64(len(tail)),
+	}, nil
 }

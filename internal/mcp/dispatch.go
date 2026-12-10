@@ -125,13 +125,18 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			return nil, nil, err
 		}
 
+		notifChannels, tasksURL, asyncHint := buildAsyncHint(deps.Config, "Task")
 		resp := map[string]any{
-			"task_id":    bgInfo.ID,
-			"project":    projectID,
-			"work_dir":   workDir,
-			"status":     bgInfo.Status,
-			"log_path":   bgInfo.LogPath,
-			"async_hint": "Task is running asynchronously; do not block waiting. Use poll_bg/list_bg/kill_bg or wait for the completion notification.",
+			"task_id":       bgInfo.ID,
+			"project":       projectID,
+			"work_dir":      workDir,
+			"status":        bgInfo.Status,
+			"log_path":      bgInfo.LogPath,
+			"notifications": notifChannels,
+			"async_hint":    asyncHint,
+		}
+		if tasksURL != "" {
+			resp["tasks_url"] = tasksURL
 		}
 		if title != "" {
 			resp["title"] = title

@@ -935,6 +935,12 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		mux.Handle(reviewPath, reviewHandler)
 	}
 
+	authz, authzErr := resolveAuthorizer(deps)
+	if authzErr != nil {
+		return nil, authzErr
+	}
+	registerTasksUIRoutes(mux, deps, authz)
+
 	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))
 
 	var handler http.Handler = mux

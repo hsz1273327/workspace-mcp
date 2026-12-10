@@ -104,13 +104,15 @@ type PreviewConfig struct {
 
 // ServerConfig controls HTTP listener and endpoint settings.
 type ServerConfig struct {
-	ListenAddr   string   `json:"listen_addr"`
-	AllowedHosts []string `json:"allowed_hosts"`
-	MCPPath      string   `json:"mcp_path"`
-	HealthPath   string   `json:"health_path"`
-	ReadTimeout  Duration `json:"read_timeout"`
-	WriteTimeout Duration `json:"write_timeout"`
-	IdleTimeout  Duration `json:"idle_timeout"`
+	ListenAddr     string   `json:"listen_addr"`
+	AllowedHosts   []string `json:"allowed_hosts"`
+	MCPPath        string   `json:"mcp_path"`
+	HealthPath     string   `json:"health_path"`
+	TasksUIEnabled bool     `json:"tasks_ui_enabled"`
+	TasksPath      string   `json:"tasks_path"`
+	ReadTimeout    Duration `json:"read_timeout"`
+	WriteTimeout   Duration `json:"write_timeout"`
+	IdleTimeout    Duration `json:"idle_timeout"`
 }
 
 // AuthConfig controls authentication mode (oauth [default], cloudflare_access, or both)
@@ -224,6 +226,7 @@ type ExecutionConfig struct {
 	MaxSyncTimeout       Duration         `json:"max_sync_timeout"`
 	MaxBGTasks           int              `json:"max_bg_tasks"`
 	MaxRetainedBGTasks   int              `json:"max_retained_bg_tasks"`
+	BGTaskRetention      Duration         `json:"bg_task_retention"`
 	DefaultBGTimeout     Duration         `json:"default_bg_timeout"`
 	MaxBGTimeout         Duration         `json:"max_bg_timeout"`
 	MaxInlineOutputBytes int              `json:"max_inline_output_bytes"`
@@ -351,12 +354,14 @@ type EmailNotificationConfig struct {
 func Default() *Config {
 	return &Config{
 		Server: ServerConfig{
-			ListenAddr:   "127.0.0.1:8080",
-			MCPPath:      "/mcp",
-			HealthPath:   "/healthz",
-			ReadTimeout:  Duration{Duration: 30 * time.Second},
-			WriteTimeout: Duration{Duration: 120 * time.Second},
-			IdleTimeout:  Duration{Duration: 120 * time.Second},
+			ListenAddr:     "127.0.0.1:8080",
+			MCPPath:        "/mcp",
+			HealthPath:     "/healthz",
+			TasksUIEnabled: true,
+			TasksPath:      "/tasks",
+			ReadTimeout:    Duration{Duration: 30 * time.Second},
+			WriteTimeout:   Duration{Duration: 120 * time.Second},
+			IdleTimeout:    Duration{Duration: 120 * time.Second},
 		},
 		Auth: AuthConfig{
 			LocalDevBypass: false,
@@ -410,6 +415,7 @@ func Default() *Config {
 			MaxSyncTimeout:       Duration{Duration: 45 * time.Second},
 			MaxBGTasks:           8,
 			MaxRetainedBGTasks:   32,
+			BGTaskRetention:      Duration{Duration: 48 * time.Hour},
 			DefaultBGTimeout:     Duration{Duration: 30 * time.Minute},
 			MaxBGTimeout:         Duration{Duration: 4 * time.Hour},
 			MaxInlineOutputBytes: 32768,
@@ -507,6 +513,19 @@ func unmarshalConfig(path string, raw []byte, cfg *Config) error {
 func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LISTEN_ADDR")); v != "" {
 		cfg.Server.ListenAddr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASKS_UI_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Server.TasksUIEnabled = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASKS_PATH")); v != "" {
+		cfg.Server.TasksPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_BG_TASK_RETENTION")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Execution.BGTaskRetention = Duration{Duration: d}
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ALLOWED_HOSTS")); v != "" {
 		cfg.Server.AllowedHosts = splitCSV(v)
@@ -1029,6 +1048,23 @@ func (c *Config) Validate() error {
 	}
 	if c.Execution.MaxBGTasks <= 0 {
 		return errors.New("execution.max_bg_tasks must be positive")
+	}
+	if c.Execution.BGTaskRetention.Duration < 0 {
+		return errors.New("execution.bg_task_retention cannot be negative")
+	}
+	if c.Server.TasksUIEnabled {
+		tp := strings.TrimSpace(c.Server.TasksPath)
+		if tp == "" {
+			tp = "/tasks"
+		}
+		if !strings.HasPrefix(tp, "/") || tp == "/" || containsCRLF(tp) || strings.ContainsAny(tp, " 	?#") {
+			return fmt.Errorf("invalid server.tasks_path %q: must be a clean non-root path starting with '/'", c.Server.TasksPath)
+		}
+
+		cleanTP := strings.TrimRight(tp, "/")
+		if cleanTP == strings.TrimRight(strings.TrimSpace(c.Server.MCPPath), "/") || cleanTP == strings.TrimRight(strings.TrimSpace(c.Server.HealthPath), "/") {
+			return fmt.Errorf("server.tasks_path %q must not collide with mcp_path or health_path", c.Server.TasksPath)
+		}
 	}
 	if c.Execution.MaxRetainedBGTasks <= 0 {
 		return errors.New("execution.max_retained_bg_tasks must be positive")

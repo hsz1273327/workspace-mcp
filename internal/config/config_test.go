@@ -353,3 +353,25 @@ func TestValidateWebhookNotification(t *testing.T) {
 		t.Fatalf("expected error for empty webhook url when enabled")
 	}
 }
+func TestTasksUIAndBGTaskRetentionConfig(t *testing.T) {
+	cfg := Default()
+	if !cfg.Server.TasksUIEnabled || cfg.Server.TasksPath != "/tasks" {
+		t.Fatalf("unexpected default tasks UI config: enabled=%v path=%q", cfg.Server.TasksUIEnabled, cfg.Server.TasksPath)
+	}
+	if cfg.Execution.BGTaskRetention.Duration != 48*time.Hour {
+		t.Fatalf("expected default bg_task_retention 48h, got %v", cfg.Execution.BGTaskRetention.Duration)
+	}
+
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Execution.BGTaskRetention = Duration{Duration: -time.Second}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected error for negative bg_task_retention")
+	}
+
+	cfg.Execution.BGTaskRetention = Duration{Duration: 48 * time.Hour}
+	cfg.Server.TasksPath = "/"
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected error for root tasks_path")
+	}
+}

@@ -1,0 +1,269 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/task"
+	"github.com/hsz1273327/workspace-mcp/internal/workspace"
+)
+
+func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoA := filepath.Join(wsRoot, "github.com", "acme", "repo-a")
+	repoB := filepath.Join(wsRoot, "github.com", "acme", "repo-b")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatalf("mkdir repoA: %v", err)
+	}
+	if err := os.MkdirAll(repoB, 0o755); err != nil {
+		t.Fatalf("mkdir repoB: %v", err)
+	}
+
+	t.Setenv("TEST_TASKS_ADMIN_PASS_92", "super-secret-admin-pass")
+	t.Setenv("TEST_TASKS_SIGNING_92", "super-secret-signing-key-32-bytes!!")
+
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = false
+	cfg.Auth.Mode = "oauth"
+	cfg.Auth.OAuth.Provider = "builtin"
+	cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	cfg.Auth.OAuth.Builtin.AdminPasswordEnv = "TEST_TASKS_ADMIN_PASS_92"
+	cfg.Auth.OAuth.Builtin.SigningSecretEnv = "TEST_TASKS_SIGNING_92"
+	cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{"https://oauth-redirect.googleusercontent.com/r/"}
+	cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
+		"dev-client": {
+			Role:            security.RoleDeveloper,
+			AllowedProjects: []string{"github.com/acme/repo-a"},
+		},
+		"rev-client": {
+			Role:            security.RoleReviewer,
+			AllowedProjects: []string{"github.com/acme/repo-a"},
+		},
+	}
+	cfg.Workspace.Root = wsRoot
+	cfg.Workspace.AllowedProjects = []string{"github.com/acme/repo-a", "github.com/acme/repo-b"}
+	cfg.Server.TasksUIEnabled = true
+	cfg.Server.TasksPath = "/tasks"
+	cfg.Execution.BGTaskRetention = config.Duration{Duration: 48 * time.Hour}
+
+	oauthSrv, err := security.NewBuiltinOAuthServer(security.BuiltinOAuthOptions{
+		PublicURL:                  cfg.Auth.OAuth.PublicURL,
+		MCPPath:                    cfg.Server.MCPPath,
+		AdminPassword:              "super-secret-admin-pass",
+		SigningSecret:              []byte("super-secret-signing-key-32-bytes!!"),
+		AllowedRedirectURIPrefixes: cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes,
+		Clients: []security.BuiltinOAuthClient{
+			{ClientID: "dev-client"},
+			{ClientID: "rev-client"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+
+	guard, err := security.NewPathGuard(wsRoot, cfg.Workspace.AllowedProjects)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 32768, []string{"TOKEN", "SECRET", "KEY"})
+	wsSvc := workspace.NewService(guard)
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	taskMgr := task.NewManager(guard, router, outProc, task.Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     30 * time.Second,
+		MaxBGTasks:         4,
+		MaxRetainedBGTasks: 10,
+		BGTaskRetention:    48 * time.Hour,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+	})
+	t.Cleanup(taskMgr.Shutdown)
+
+	// Start one completed task in repo-a and one in repo-b (repo-b should be hidden from rev-client/dev-client).
+	infoA, err := taskMgr.StartBG("", "github.com/acme/repo-a", "echo hello-from-a", 10*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG repo-a: %v", err)
+	}
+	infoB, err := taskMgr.StartBG("", "github.com/acme/repo-b", "echo hello-from-b", 10*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG repo-b: %v", err)
+	}
+	_, _ = taskMgr.WaitBG(context.Background(), infoA.ID, 0, 4096, 5*time.Second)
+	_, _ = taskMgr.WaitBG(context.Background(), infoB.ID, 0, 4096, 5*time.Second)
+
+	handler, err := NewHTTPHandler(Dependencies{
+		Version:     "test",
+		Config:      cfg,
+		Auth:        oauthSrv,
+		OAuthServer: oauthSrv,
+		Workspace:   wsSvc,
+		Tasks:       taskMgr,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+
+	// 1. Unauthenticated GET /tasks redirects to /tasks/login; GET /tasks/api returns 401.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tasks", nil))
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/tasks/login" {
+		t.Fatalf("expected 303 redirect to /tasks/login, got %d (%q)", rec.Code, rec.Header().Get("Location"))
+	}
+	recAPI := httptest.NewRecorder()
+	handler.ServeHTTP(recAPI, httptest.NewRequest(http.MethodGet, "/tasks/api", nil))
+	if recAPI.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /tasks/api, got %d", recAPI.Code)
+	}
+
+	// 2. Fetch login page & extract CSRF token + cookie.
+	recLoginGet := httptest.NewRecorder()
+	handler.ServeHTTP(recLoginGet, httptest.NewRequest(http.MethodGet, "/tasks/login", nil))
+	if recLoginGet.Code != http.StatusOK {
+		t.Fatalf("GET /tasks/login expected 200, got %d", recLoginGet.Code)
+	}
+	csrfRe := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
+	m := csrfRe.FindStringSubmatch(recLoginGet.Body.String())
+	if len(m) != 2 {
+		t.Fatalf("csrf_token not found in login HTML")
+	}
+	csrfTok := m[1]
+	csrfCookies := recLoginGet.Result().Cookies()
+
+	// 3. Invalid client_id or password fails with 401.
+	badForm := url.Values{"csrf_token": {csrfTok}, "client_id": {"unknown-client"}, "password": {"super-secret-admin-pass"}}
+	badReq := httptest.NewRequest(http.MethodPost, "/tasks/login", strings.NewReader(badForm.Encode()))
+	badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range csrfCookies {
+		badReq.AddCookie(c)
+	}
+	recBad := httptest.NewRecorder()
+	handler.ServeHTTP(recBad, badReq)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unknown client_id, got %d", recBad.Code)
+	}
+
+	// Refresh CSRF token for valid reviewer login.
+	m2 := csrfRe.FindStringSubmatch(recBad.Body.String())
+	csrfTok = m2[1]
+	csrfCookies = recBad.Result().Cookies()
+
+	// 4. Valid login as rev-client (client_id + admin password) issues session cookie.
+	okForm := url.Values{"csrf_token": {csrfTok}, "client_id": {"rev-client"}, "password": {"super-secret-admin-pass"}}
+	okReq := httptest.NewRequest(http.MethodPost, "/tasks/login", strings.NewReader(okForm.Encode()))
+	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range csrfCookies {
+		okReq.AddCookie(c)
+	}
+	recOK := httptest.NewRecorder()
+	handler.ServeHTTP(recOK, okReq)
+	if recOK.Code != http.StatusSeeOther || recOK.Header().Get("Location") != "/tasks" {
+		t.Fatalf("expected 303 redirect to /tasks after login, got %d", recOK.Code)
+	}
+	sessCookies := recOK.Result().Cookies()
+	if len(sessCookies) == 0 {
+		t.Fatalf("expected session cookie after login")
+	}
+
+	// 5. Authenticated /tasks/api sees only repo-a (filtered by rev-client allowed_projects) and can_kill=false.
+	apiReq := httptest.NewRequest(http.MethodGet, "/tasks/api", nil)
+	for _, c := range sessCookies {
+		apiReq.AddCookie(c)
+	}
+	recList := httptest.NewRecorder()
+	handler.ServeHTTP(recList, apiReq)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("GET /tasks/api expected 200, got %d: %s", recList.Code, recList.Body.String())
+	}
+	var listResp struct {
+		Tasks   []task.BGTaskInfo `json:"tasks"`
+		CanKill bool              `json:"can_kill"`
+	}
+	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal /tasks/api: %v", err)
+	}
+	if listResp.CanKill {
+		t.Fatalf("expected can_kill=false for reviewer client")
+	}
+	if len(listResp.Tasks) != 1 || listResp.Tasks[0].ID != infoA.ID {
+		t.Fatalf("expected only repo-a task %s, got %+v", infoA.ID, listResp.Tasks)
+	}
+
+	// 6. Detail endpoint for repo-a works; repo-b returns 403; kill denied for reviewer.
+	detReq := httptest.NewRequest(http.MethodGet, "/tasks/api/"+infoA.ID, nil)
+	for _, c := range sessCookies {
+		detReq.AddCookie(c)
+	}
+	recDet := httptest.NewRecorder()
+	handler.ServeHTTP(recDet, detReq)
+	if recDet.Code != http.StatusOK || !strings.Contains(recDet.Body.String(), "hello-from-a") {
+		t.Fatalf("expected 200 with hello-from-a, got %d: %s", recDet.Code, recDet.Body.String())
+	}
+
+	detBReq := httptest.NewRequest(http.MethodGet, "/tasks/api/"+infoB.ID, nil)
+	for _, c := range sessCookies {
+		detBReq.AddCookie(c)
+	}
+	recDetB := httptest.NewRecorder()
+	handler.ServeHTTP(recDetB, detBReq)
+	if recDetB.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for repo-b task, got %d", recDetB.Code)
+	}
+
+	killReq := httptest.NewRequest(http.MethodPost, "/tasks/api/"+infoA.ID+"/kill", nil)
+	killReq.Header.Set("X-Requested-With", "workspace-mcp-ui")
+	for _, c := range sessCookies {
+		killReq.AddCookie(c)
+	}
+	recKill := httptest.NewRecorder()
+	handler.ServeHTTP(recKill, killReq)
+	if recKill.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for reviewer kill, got %d", recKill.Code)
+	}
+
+	// Unknown subpath under /tasks/ returns 404.
+	unknownReq := httptest.NewRequest(http.MethodGet, "/tasks/does-not-exist", nil)
+	for _, c := range sessCookies {
+		unknownReq.AddCookie(c)
+	}
+	recUnknown := httptest.NewRecorder()
+	handler.ServeHTTP(recUnknown, unknownReq)
+	if recUnknown.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown tasks subpath, got %d", recUnknown.Code)
+	}
+}
+
+func TestBuildAsyncHintDynamicNotifications(t *testing.T) {
+	cfg := config.Default()
+	cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	cfg.Server.TasksUIEnabled = true
+	cfg.Server.TasksPath = "/tasks"
+
+	ch, urlStr, hint := buildAsyncHint(cfg, "Task")
+	if len(ch) != 0 || urlStr != "https://mcp.example.com/tasks" || !strings.Contains(hint, "no completion notifications configured") || !strings.Contains(hint, "https://mcp.example.com/tasks") {
+		t.Fatalf("unexpected none hint: ch=%v url=%q hint=%q", ch, urlStr, hint)
+	}
+
+	cfg.Notifications.Webhook.Enabled = true
+	ch, _, hint = buildAsyncHint(cfg, "Review")
+	if len(ch) != 1 || ch[0] != "webhook" || !strings.Contains(hint, "Webhook notifications are enabled") {
+		t.Fatalf("unexpected webhook-only hint: ch=%v hint=%q", ch, hint)
+	}
+
+	cfg.Notifications.Email.Enabled = true
+	ch, _, hint = buildAsyncHint(cfg, "Task")
+	if len(ch) != 2 || !strings.Contains(hint, "email + webhook") {
+		t.Fatalf("unexpected email+webhook hint: ch=%v hint=%q", ch, hint)
+	}
+}

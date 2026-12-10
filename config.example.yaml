@@ -15,6 +15,12 @@ server:
   mcp_path: "/mcp"
   # 健康检查端点路径（默认 "/healthz"，免鉴权）
   health_path: "/healthz"
+  # 是否启用自托管异步任务状态看板页面（默认 true；零外部 CDN；内置 OAuth 模式使用 client_id + 管理员密码登录）
+  # 环境变量覆盖: WORKSPACE_MCP_TASKS_UI_ENABLED
+  tasks_ui_enabled: true
+  # 异步任务状态看板路径（默认 "/tasks"）
+  # 环境变量覆盖: WORKSPACE_MCP_TASKS_PATH
+  tasks_path: "/tasks"
   # HTTP 读超时（默认 "30s"）
   read_timeout: "30s"
   # HTTP 写超时（默认 "120s"）
@@ -258,6 +264,9 @@ execution:
   # 内存中保留的已完成后台任务上限，超出后自动淘汰最旧记录释放内存（默认 32）
   # 环境变量覆盖: WORKSPACE_MCP_MAX_RETAINED_BG_TASKS
   max_retained_bg_tasks: 32
+  # 已完成/失败/超时/已中止后台任务在内存与 /tasks 看板中的保留时长（默认 "48h"；设为 "0s" 仅按条数上限淘汰）
+  # 环境变量覆盖: WORKSPACE_MCP_BG_TASK_RETENTION
+  bg_task_retention: "48h"
   # 后台任务（start_bg）默认最长存活时间（默认 "30m"）
   default_bg_timeout: "30m"
   # 后台任务允许的最大存活时间上限（默认 "4h"）
