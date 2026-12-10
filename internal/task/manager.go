@@ -111,6 +111,7 @@ type bgTask struct {
 	logFile       *os.File
 	doneCh        chan struct{}
 	customCancel  func()
+	formatSummary func([]byte) string
 	onComplete    func(BGStatus)
 	mu            sync.Mutex
 	killRequested bool
@@ -898,6 +899,14 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	snap := bt.info
 	bt.mu.Unlock()
 
+	outputTail := string(bt.buf.Tail(notifyTailBytes))
+	if bt.formatSummary != nil {
+		if summary := strings.TrimSpace(bt.formatSummary(bt.buf.Bytes())); summary != "" {
+			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
+			outputTail = summary
+		}
+	}
+
 	// Prune finished tasks before closing doneCh so callers waking from WaitBG
 	// always observe the retention limit deterministically.
 	if bt.onComplete != nil {
@@ -933,7 +942,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		StartedAt:  snap.StartedAt,
 		FinishedAt: now,
 		LogPath:    snap.LogPath,
-		OutputTail: string(bt.buf.Tail(notifyTailBytes)),
+		OutputTail: outputTail,
 	})
 }
 

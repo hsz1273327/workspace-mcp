@@ -145,3 +145,50 @@ func extractMessageText(raw json.RawMessage) string {
 	}
 	return ""
 }
+
+// FormatSubagentSummary parses a `pi --mode json` JSONL stream and renders a concise,
+// human- and agent-readable summary (session_id, stop_reason, tool_calls, error, final_text)
+// suitable for async completion notification emails and poll_bg footers.
+func FormatSubagentSummary(raw []byte) string {
+	parsed := ParsePiJSONL(raw)
+	if parsed.SessionID == "" && parsed.StopReason == "" && len(parsed.ToolCalls) == 0 && parsed.ErrorMessage == "" && parsed.FinalText == "" {
+		return ""
+	}
+	var b strings.Builder
+	if parsed.SessionID != "" {
+		b.WriteString("Session ID: ")
+		b.WriteString(parsed.SessionID)
+		b.WriteString("\n")
+	}
+	if parsed.StopReason != "" {
+		b.WriteString("Stop Reason: ")
+		b.WriteString(parsed.StopReason)
+		b.WriteString("\n")
+	}
+	if len(parsed.ToolCalls) > 0 {
+		seen := make(map[string]struct{}, len(parsed.ToolCalls))
+		unique := make([]string, 0, len(parsed.ToolCalls))
+		for _, tc := range parsed.ToolCalls {
+			if _, ok := seen[tc]; !ok {
+				seen[tc] = struct{}{}
+				unique = append(unique, tc)
+			}
+		}
+		b.WriteString("Tool Calls: ")
+		b.WriteString(strings.Join(unique, ", "))
+		b.WriteString("\n")
+	}
+	if parsed.ErrorMessage != "" {
+		b.WriteString("Error: ")
+		b.WriteString(parsed.ErrorMessage)
+		b.WriteString("\n")
+	}
+	if parsed.FinalText != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("Final Output:\n")
+		b.WriteString(parsed.FinalText)
+	}
+	return strings.TrimSpace(b.String())
+}

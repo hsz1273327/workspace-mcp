@@ -63,6 +63,9 @@ services:
       # Optional: Instance-level control-plane CLI tokens (referenced via credentials.* in config.yaml)
       WORKSPACE_MCP_GITHUB_TOKEN: ${WORKSPACE_MCP_GITHUB_TOKEN:-}
       WORKSPACE_MCP_GITEA_TOKEN: ${WORKSPACE_MCP_GITEA_TOKEN:-}
+      # Optional: Sideloaded subagent (pi) API key & optional POST /v1/review Bearer token
+      WORKSPACE_MCP_SUBAGENT_API_KEY: ${WORKSPACE_MCP_SUBAGENT_API_KEY:-}
+      WORKSPACE_MCP_REVIEW_HTTP_TOKEN: ${WORKSPACE_MCP_REVIEW_HTTP_TOKEN:-}
       DOCKER_HOST: ${DOCKER_HOST:-tcp://dind:2376}
       DOCKER_TLS_VERIFY: ${DOCKER_TLS_VERIFY:-1}
       DOCKER_CERT_PATH: ${DOCKER_CERT_PATH:-/certs/client}

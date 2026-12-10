@@ -153,7 +153,8 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 			prepCmd = pc
 			return pc.Cmd, pc.Cancel, nil
 		},
-		Redact: deps.Subagent.RedactSecrets,
+		Redact:        deps.Subagent.RedactSecrets,
+		FormatSummary: subagent.FormatSubagentSummary,
 		OnComplete: func(_ task.BGStatus) {
 			if prepCmd != nil {
 				prepCmd.Release()

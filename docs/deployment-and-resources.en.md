@@ -326,6 +326,24 @@ When `preview.redis_url` is empty, `create_preview_link` is not registered. To e
 1. Configure `preview.redis_url` (and `preview.redis_password_env` if needed; never embed passwords in the URL) in `config.yaml`.
 2. Start `valkey/valkey:8-alpine` via `docker compose -f docker-compose.example.yml --profile preview up -d` (`--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`).
 3. Call `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` to pull artifacts from a workspace or DevContainer `/tmp` path without modifying `.devcontainer/devcontainer.json`.
+### Pluggable Sideloaded Subagent (`pi`: `review_code`, `dispatch_subagent`, and Optional `POST /v1/review`)
+
+`workspace-mcp` can sideload the [`pi`](https://github.com/earendil-works/pi) coding/review agent without bundling it into the default image (disabled by default; when `subagent.enabled: false`, neither tool is registered and no extra resources are used):
+
+- **Execution modes**:
+  - `mode: "docker"` (recommended for Compose): `workspace-mcp` lazily starts and reuses a managed `pi` container inside the existing `dind` sidecar (sharing `/workspaces` and a persistent session volume).
+  - `mode: "direct"` (native host): invokes a host-installed `pi` binary (`binary: "pi"`).
+- **Credentials & RBAC boundaries**:
+  - Only the configured LLM API key (`subagent.api_key_env`, e.g. `WORKSPACE_MCP_SUBAGENT_API_KEY`) is injected into the subagent, while control-plane forge tokens (`GH_TOKEN`/`GITEA_TOKEN`) are stripped; prompts are delivered over `stdin` rather than argv.
+  - Under multi-client RBAC, both `review_code` and `dispatch_subagent` are **default-deny**: opt in per client via `allow_subagent_review: true` (read-only) and `allow_subagent_dispatch: true` (write-capable; counts toward the single-writer limit and rejected on `reviewer`).
+- **Code review (`review_code` & optional `POST /v1/review`)**:
+  - Supports `mode: "diff"` (default) and `mode: "full"` (full-repo or `target_path` audit) inside isolated detached git worktrees under `<workspace.root>/.workspace-mcp-review/` (auto-cloning allowlisted repos for cold CI runs and cleaning up afterward).
+  - `config.example.yaml` includes pre-filled `review_prompt` and `full_review_prompt` defaults that you can tune inline or override via `review_prompt_file` / `full_review_prompt_file`.
+  - For GitHub/Gitea Actions CI, optionally enable `subagent.review_http.enabled: true` with an independent `subagent.review_http.bearer_token_env` (e.g. `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`) to expose **only** `POST /v1/review` (task dispatch is never exposed over HTTP).
+- **Pure-async task dispatch (`dispatch_subagent`)**:
+  - Always runs asynchronously and returns `task_id` immediately without blocking the caller session; supports optional `title` and `session_id` resume.
+  - On completion, `workspace-mcp` parses `pi --mode json` into a structured summary (`Session ID`, `Stop Reason`, `Tool Calls`, `Final Output`, `Error`) appended to `poll_bg`/`wait_bg` and included in SMTP completion email notifications (enabling automatic Gemini email-trigger wake-up).
+
 ### Tool-Level Structured Audit Logging & Per-Platform Usage Analytics
 
 Every MCP `tools/call` invocation emits a structured JSON `slog.Info` record with `msg: "mcp tool call"` (never logging secrets, raw bearer tokens, file contents, or command payloads), making it straightforward to audit and measure per-platform usage across Gemini, ChatGPT, and CLI clients:

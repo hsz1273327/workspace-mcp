@@ -850,6 +850,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	})
 
 	registerReviewCodeTool(srv, deps, authz)
+	registerDispatchSubagentTool(srv, deps, authz)
 
 	return srv, nil
 }
