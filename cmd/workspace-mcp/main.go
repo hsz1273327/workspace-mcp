@@ -117,6 +117,7 @@ func main() {
 	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
 		Version:     version,
 		Config:      cfg,
+		Logger:      logger,
 		Auth:        verifier,
 		OAuthServer: builtinOAuth,
 		Authorizer:  authorizer,

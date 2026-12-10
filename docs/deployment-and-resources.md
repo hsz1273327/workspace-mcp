@@ -378,3 +378,30 @@ WantedBy=multi-user.target
   1. 在 `config.yaml` 中配置 `preview.redis_url: "redis://valkey-preview:6379/0"`（如需密码，配合 `preview.redis_password_env: "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD"`，禁止将密码写进 URL）；`preview.public_url` 与 `preview.signing_secret_env` 留空时会自动复用 `auth.oauth.public_url` 与 `auth.oauth.builtin.signing_secret_env`。
   2. 使用 `docker compose -f docker-compose.example.yml --profile preview up -d` 启动纯内存 `valkey/valkey:8-alpine` Sidecar（默认 `--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`，自动限容与 LRU 淘汰，零磁盘持久化）。
 - **DevContainer `/tmp` 无侵入提取**：Agent 可在容器内把调试产物直接写到 `/tmp/demo.mp3`，无需修改 `.devcontainer/devcontainer.json` 或新增任何挂载点；需要给用户试听/评审时调用 `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` 即可按需拉取并签发短期 HTTPS 预览链接。
+### Tool 级结构化审计日志与多平台用量统计
+
+每次 MCP `tools/call` 调用都会输出一条 `msg: "mcp tool call"` 的结构化 JSON `slog.Info` 日志（不记录任何密钥、原始 Bearer Token、文件内容或命令载荷），便于自托管用户按平台（如 `gemini-web` / `chatgpt-web` / CLI）做审计与用量统计：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `msg` | string | 固定为 `"mcp tool call"` |
+| `client_id` | string | 内置 OAuth 鉴权客户端 ID（Cloudflare Access / 外部 IdP / 本地开发绕过模式为空字符串） |
+| `tool_name` | string | 调用的 MCP 工具名（如 `read_file`、`run_bash`、`run_control_cli`） |
+| `project` | string | 解析后的规范仓库 ID（`<host>/<owner>/<repo>`，仅在适用时出现，例如 `list_workspaces` 等全局工具不输出此字段） |
+| `status` | string | 调用结果：`ok`（成功）、`denied`（被 RBAC 拒绝）或 `error`（执行/参数报错） |
+| `duration_ms` | integer | 本次工具调用耗时（毫秒） |
+
+常用 `jq` 聚合查询示例（基于 `docker compose logs --no-log-prefix workspace-mcp`）：
+
+```bash
+# 1. 按客户端统计工具调用总次数
+docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
+") | map(fromjson? | select(.msg == "mcp tool call")) | group_by(.client_id) | map({client_id: .[0].client_id, calls: length})'
+
+# 2. 按客户端 + 工具名统计调用次数与平均耗时
+docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
+") | map(fromjson? | select(.msg == "mcp tool call")) | group_by([.client_id, .tool_name]) | map({client_id: .[0].client_id, tool: .[0].tool_name, calls: length, avg_ms: ((map(.duration_ms) | add) / length | round)})'
+
+# 3. 排查被 RBAC 拒绝（denied）或执行报错（error）的调用
+docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(.msg == "mcp tool call" and (.status == "denied" or .status == "error")) | {time, client_id, tool_name, project, status, duration_ms}'
+```

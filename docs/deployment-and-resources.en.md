@@ -299,3 +299,30 @@ When `preview.redis_url` is empty, `create_preview_link` is not registered. To e
 1. Configure `preview.redis_url` (and `preview.redis_password_env` if needed; never embed passwords in the URL) in `config.yaml`.
 2. Start `valkey/valkey:8-alpine` via `docker compose -f docker-compose.example.yml --profile preview up -d` (`--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`).
 3. Call `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` to pull artifacts from a workspace or DevContainer `/tmp` path without modifying `.devcontainer/devcontainer.json`.
+### Tool-Level Structured Audit Logging & Per-Platform Usage Analytics
+
+Every MCP `tools/call` invocation emits a structured JSON `slog.Info` record with `msg: "mcp tool call"` (never logging secrets, raw bearer tokens, file contents, or command payloads), making it straightforward to audit and measure per-platform usage across Gemini, ChatGPT, and CLI clients:
+
+| Field | Type | Description |
+|---|---|---|
+| `msg` | string | Always `"mcp tool call"` |
+| `client_id` | string | Authenticated built-in OAuth `client_id` (empty string for Cloudflare Access, external IdP, or local dev bypass) |
+| `tool_name` | string | Invoked MCP tool name (e.g. `read_file`, `run_bash`, `run_control_cli`) |
+| `project` | string | Resolved canonical repository ID (`<host>/<owner>/<repo>`) when applicable (omitted for non-project tools such as `list_workspaces`) |
+| `status` | string | Outcome: `ok`, `denied` (rejected by RBAC), or `error` (tool/validation failure) |
+| `duration_ms` | integer | End-to-end tool call duration in milliseconds |
+
+Example `jq` aggregation queries against `docker compose logs --no-log-prefix workspace-mcp`:
+
+```bash
+# 1. Total tool calls per client_id
+docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
+") | map(fromjson? | select(.msg == "mcp tool call")) | group_by(.client_id) | map({client_id: .[0].client_id, calls: length})'
+
+# 2. Call counts and average duration by client_id and tool_name
+docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
+") | map(fromjson? | select(.msg == "mcp tool call")) | group_by([.client_id, .tool_name]) | map({client_id: .[0].client_id, tool: .[0].tool_name, calls: length, avg_ms: ((map(.duration_ms) | add) / length | round)})'
+
+# 3. Inspect RBAC denials (denied) and tool errors (error)
+docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(.msg == "mcp tool call" and (.status == "denied" or .status == "error")) | {time, client_id, tool_name, project, status, duration_ms}'
+```
