@@ -99,18 +99,35 @@ func main() {
 		logger.Info("control-plane CLI startup credentials enabled", "summary", controlCreds.Summary())
 	}
 
+	var notifiers []notify.Notifier
 	if cfg.Notifications.Email.Enabled {
 		emailNotifier, notifyErr := notify.NewEmailNotifier(cfg.Notifications.Email)
 		if notifyErr != nil {
 			logger.Error("failed to initialize email notifier", "error", notifyErr)
 			os.Exit(1)
 		}
-		taskMgr.SetNotifier(emailNotifier)
+		notifiers = append(notifiers, emailNotifier)
 		logger.Info("email task completion notifications enabled",
 			"smtp_host", cfg.Notifications.Email.SMTPHost,
 			"smtp_port", cfg.Notifications.Email.SMTPPort,
 			"subject_prefix", cfg.Notifications.Email.SubjectPrefix,
 		)
+	}
+	if cfg.Notifications.Webhook.Enabled {
+		webhookNotifier, webhookErr := notify.NewWebhookNotifier(cfg.Notifications.Webhook)
+		if webhookErr != nil {
+			logger.Error("failed to initialize webhook notifier", "error", webhookErr)
+			os.Exit(1)
+		}
+		notifiers = append(notifiers, webhookNotifier)
+		logger.Info("webhook task completion notifications enabled",
+			"target", webhookNotifier.RedactedTarget(),
+			"has_bearer", strings.TrimSpace(cfg.Notifications.Webhook.BearerTokenEnv) != "",
+			"has_hmac_secret", strings.TrimSpace(cfg.Notifications.Webhook.SecretEnv) != "",
+		)
+	}
+	if combined := notify.NewMultiNotifier(notifiers...); combined != nil {
+		taskMgr.SetNotifier(combined)
 	}
 
 	subagentEng, subErr := subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)

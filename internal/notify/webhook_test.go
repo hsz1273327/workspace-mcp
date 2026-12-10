@@ -1,0 +1,186 @@
+package notify
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+)
+
+func TestWebhookNotifierPayloadAuthAndHMAC(t *testing.T) {
+	t.Setenv("TEST_WH_BEARER_90", "wh-bearer-secret-90")
+	t.Setenv("TEST_WH_HMAC_90", "wh-hmac-secret-90")
+
+	var gotAuth, gotSig, gotEvent, gotTaskID string
+	var gotBody []byte
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotSig = r.Header.Get("X-Workspace-MCP-Signature-256")
+		gotEvent = r.Header.Get("X-Workspace-MCP-Event")
+		gotTaskID = r.Header.Get("X-Workspace-MCP-Task-ID")
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
+		Enabled:        true,
+		URL:            srv.URL + "/hooks/tasks?token=should-not-log",
+		BearerTokenEnv: "TEST_WH_BEARER_90",
+		SecretEnv:      "TEST_WH_HMAC_90",
+		OnStatuses:     []string{"completed", "failed"},
+		Timeout:        config.Duration{Duration: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+	if strings.Contains(notifier.RedactedTarget(), "should-not-log") {
+		t.Fatalf("RedactedTarget leaked query string: %s", notifier.RedactedTarget())
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	ev := TaskCompletionEvent{
+		TaskID:     "sub-123",
+		Project:    "github.com/acme/demo",
+		WorkDir:    "/workspaces/github.com/acme/demo",
+		Command:    "dispatch_subagent: #90 webhook (github.com/acme/demo)",
+		Status:     "completed",
+		ExitCode:   0,
+		StartedAt:  now.Add(-12 * time.Second),
+		FinishedAt: now,
+		LogPath:    "/var/log/workspace-mcp/tasks/sub-123.log",
+		OutputTail: "Session ID: sess-90\n\nFinal Output:\nAll done!",
+	}
+	if err := notifier.NotifyTaskCompleted(context.Background(), ev); err != nil {
+		t.Fatalf("NotifyTaskCompleted: %v", err)
+	}
+
+	if gotAuth != "Bearer wh-bearer-secret-90" {
+		t.Fatalf("unexpected Authorization header: %q", gotAuth)
+	}
+	if gotEvent != "task.completed" || gotTaskID != "sub-123" {
+		t.Fatalf("unexpected event/task headers: %q / %q", gotEvent, gotTaskID)
+	}
+
+	mac := hmac.New(sha256.New, []byte("wh-hmac-secret-90"))
+	_, _ = mac.Write(gotBody)
+	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if gotSig != wantSig {
+		t.Fatalf("HMAC signature mismatch: got %q, want %q", gotSig, wantSig)
+	}
+
+	var payload WebhookPayload
+	if err := json.Unmarshal(gotBody, &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if payload.TaskID != "sub-123" || payload.Project != "github.com/acme/demo" || payload.DurationMs != 12000 || !strings.Contains(payload.OutputTail, "Session ID: sess-90") {
+		t.Fatalf("unexpected payload: %+v", payload)
+	}
+}
+
+func TestWebhookNotifierStatusFilterAndNoRedirect(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, "https://example.com/leak", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
+		Enabled:    true,
+		URL:        srv.URL,
+		OnStatuses: []string{"failed"},
+		Timeout:    config.Duration{Duration: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	// Filtered-out status should not hit server.
+	if err := notifier.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{
+		TaskID: "bg-1", Status: "completed", StartedAt: time.Now(), FinishedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("filtered status returned error: %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 hits for filtered status, got %d", hits.Load())
+	}
+
+	// Matching status hitting a 302 redirect must NOT follow redirect and must return an error.
+	err = notifier.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{
+		TaskID: "bg-2", Status: "failed", StartedAt: time.Now(), FinishedAt: time.Now(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+		t.Fatalf("expected HTTP 302 error without following redirect, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected exactly 1 hit, got %d", hits.Load())
+	}
+}
+
+func TestWebhookNotifierFailClosedOnMissingEnv(t *testing.T) {
+	_, err := NewWebhookNotifier(config.WebhookNotificationConfig{
+		Enabled:        true,
+		URL:            "https://hooks.example.com/notify",
+		BearerTokenEnv: "UNSET_WEBHOOK_BEARER_TOKEN_90",
+	})
+	if err == nil {
+		t.Fatalf("expected error when bearer_token_env is unset")
+	}
+
+	_, err = NewWebhookNotifier(config.WebhookNotificationConfig{
+		Enabled:   true,
+		URL:       "https://hooks.example.com/notify",
+		SecretEnv: "UNSET_WEBHOOK_SECRET_90",
+	})
+	if err == nil {
+		t.Fatalf("expected error when secret_env is unset")
+	}
+}
+
+type stubNotifier struct {
+	calls int
+	err   error
+}
+
+func (s *stubNotifier) NotifyTaskCompleted(_ context.Context, _ TaskCompletionEvent) error {
+	s.calls++
+	return s.err
+}
+
+func TestMultiNotifierFanOutAndIsolation(t *testing.T) {
+	if got := NewMultiNotifier(nil, nil); got != nil {
+		t.Fatalf("expected nil for empty notifiers, got %T", got)
+	}
+
+	n1 := &stubNotifier{err: errors.New("smtp down")}
+	n2 := &stubNotifier{}
+	multi := NewMultiNotifier(nil, n1, n2)
+	if multi == nil {
+		t.Fatalf("expected non-nil MultiNotifier")
+	}
+
+	err := multi.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{TaskID: "t-1", Status: "completed"})
+	if err == nil || !strings.Contains(err.Error(), "smtp down") {
+		t.Fatalf("expected joined error from n1, got %v", err)
+	}
+	if n1.calls != 1 || n2.calls != 1 {
+		t.Fatalf("expected both notifiers called independently, got n1=%d n2=%d", n1.calls, n2.calls)
+	}
+}

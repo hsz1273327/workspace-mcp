@@ -14,7 +14,7 @@
 - **可插拔外挂子代理（`pi`）：代码审查与纯异步任务派发（`review_code`、`dispatch_subagent` 与可选 `POST /v1/review`）**：按需开启 `subagent.enabled: true` 即可在 `docker`（DinD 托管容器）或 `direct` 模式下外挂 [`pi`](https://github.com/earendil-works/pi) 子代理，不污染默认基础镜像。条件注册两个受独立 RBAC 默认拒绝开关控制的 MCP 工具：只读审查 `review_code`（`allow_subagent_review`，支持 `diff` 差异审查与 `full` 全量/子树审计、独立 detached git worktree 隔离与可自定义审查 Prompt）与纯异步写入型派发 `dispatch_subagent`（`allow_subagent_dispatch`，永不阻塞会话、支持 `title` 语义标签、`session_id` 会话续跑，并在任务完成时解析 `pi --mode json` 生成结构化摘要写入 `poll_bg`/`wait_bg` 与完成邮件通知）；并可按需单独开启面向 CI 的 `POST /v1/review` HTTP 接口（默认关闭、独立常量时间 Bearer 鉴权，绝不暴露 HTTP 任务派发接口）。
 - **配置外置（Configuration Over Code）**：所有路径映射、主机别名、运行环境路由策略、超时限制、素材收件箱、邮件通知与鉴权参数均通过配置文件和环境变量注入，仓库内仅保留脱敏模板（`config.example.yaml`、`docker-compose.example.yml`、`.env.example`）。
 - **多层安全边界**：支持 `server.allowed_hosts` 全路由 Host 头白名单防 DNS Rebinding；所有文件与工作目录访问严格限制在允许的工作区根目录与白名单内；控制面专用 CLI（`run_control_cli`）受可配置白名单/黑名单策略约束并复用挂载至 `/home/workspace/` 的宿主机 `git`/`gh`/`tea` 凭据（跨平台挂载路径见 [部署指南](docs/deployment-and-resources.md)），`run_bash`/`start_bg` 禁止直接调用 `gh`/`tea`；输出自动截断落盘并防敏感环境变量泄漏。
-- **同步、后台与长任务自动唤醒**：支持有界同步命令执行（默认 `30s`、默认硬上限 `45s`）、进程组（Process Group）级后台任务管理与短等待（`wait_bg`，默认自动清洗 ANSI 转义与 `\r` 进度条）、任务历史与过期日志自动清理，以及可配置标题前缀的 SMTP 完成邮件通知（配合 Gemini 邮件触发器自动唤醒）。
+- **同步、后台与长任务自动唤醒**：支持有界同步命令执行（默认 `30s`、默认硬上限 `45s`）、进程组（Process Group）级后台任务管理与短等待（`wait_bg`，默认自动清洗 ANSI 转义与 `\r` 进度条）、任务历史与过期日志自动清理，以及可同时启用的 SMTP 完成邮件通知（配合 Gemini 邮件触发器自动唤醒）与 HTTP Webhook 完成通知（`notifications.webhook`，支持可选 Bearer 鉴权与 HMAC-SHA256 `X-Workspace-MCP-Signature-256` 签名，经 `MultiNotifier` 独立并行分发）。
 
 ## 目录结构
 
@@ -33,7 +33,7 @@
 ├── internal/
 │   ├── config/                     # 外置配置加载、环境变量覆盖与启动校验
 │   ├── mcp/                        # MCP Streamable HTTP 协议层、Host 白名单与 OAuth 端点
-│   ├── notify/                     # 可选 SMTP 任务完成邮件通知器（强制 TLS / STARTTLS）
+│   ├── notify/                     # 可选 SMTP 邮件与 HTTP Webhook（HMAC-SHA256）完成通知器及 MultiNotifier
 │   ├── preview/                    # 可插拔 Redis/Valkey RESP2 存储与 HMAC 签名短期预览 HTTP 处理器
 │   ├── runtime/                    # Direct / DevContainer 执行器、路由、生命周期控制、孤儿与空闲回收
 │   ├── security/                   # 内置 OAuth 2.0 授权服务器、第三方 JWT/不透明 Token 验签、CF Access、路径/别名守卫与输出清洗

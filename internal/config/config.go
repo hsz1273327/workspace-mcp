@@ -315,7 +315,19 @@ type LoggingConfig struct {
 
 // NotificationsConfig configures asynchronous task completion notifications.
 type NotificationsConfig struct {
-	Email EmailNotificationConfig `json:"email"`
+	Email   EmailNotificationConfig   `json:"email"`
+	Webhook WebhookNotificationConfig `json:"webhook"`
+}
+
+// WebhookNotificationConfig configures optional HTTP webhook POST alerts on background task completion.
+// Secrets (bearer token and HMAC signing key) are never stored in config files and must be provided via *_env.
+type WebhookNotificationConfig struct {
+	Enabled        bool     `json:"enabled"`
+	URL            string   `json:"url"`
+	BearerTokenEnv string   `json:"bearer_token_env"`
+	SecretEnv      string   `json:"secret_env"`
+	OnStatuses     []string `json:"on_statuses"`
+	Timeout        Duration `json:"timeout"`
 }
 
 // EmailNotificationConfig configures optional SMTP email alerts on background task completion.
@@ -443,6 +455,11 @@ func Default() *Config {
 				SubjectPrefix: "[workspace-mcp]",
 				OnStatuses:    []string{"completed", "failed", "timed_out"},
 				SendTimeout:   Duration{Duration: 15 * time.Second},
+			},
+			Webhook: WebhookNotificationConfig{
+				Enabled:    false,
+				OnStatuses: []string{"completed", "failed", "timed_out"},
+				Timeout:    Duration{Duration: 10 * time.Second},
 			},
 		},
 	}
@@ -887,6 +904,30 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.Notifications.Email.SendTimeout = Duration{Duration: d}
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Notifications.Webhook.Enabled = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_URL")); v != "" {
+		cfg.Notifications.Webhook.URL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_BEARER_TOKEN_ENV")); v != "" {
+		cfg.Notifications.Webhook.BearerTokenEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_SECRET_ENV")); v != "" {
+		cfg.Notifications.Webhook.SecretEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_ON_STATUSES")); v != "" {
+		if statuses := splitCSV(v); len(statuses) > 0 {
+			cfg.Notifications.Webhook.OnStatuses = statuses
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Notifications.Webhook.Timeout = Duration{Duration: d}
+		}
+	}
 }
 
 func splitCSV(v string) []string {
@@ -1015,6 +1056,9 @@ func (c *Config) Validate() error {
 	}
 
 	if err := validateEmailNotification(c.Notifications.Email); err != nil {
+		return err
+	}
+	if err := validateWebhookNotification(c.Notifications.Webhook); err != nil {
 		return err
 	}
 
@@ -1497,6 +1541,46 @@ func validateEmailNotification(e EmailNotificationConfig) error {
 		case "completed", "failed", "killed", "timed_out":
 		default:
 			return fmt.Errorf("invalid notifications.email.on_statuses entry %q", st)
+		}
+	}
+	return nil
+}
+
+func validateWebhookNotification(w WebhookNotificationConfig) error {
+	if !w.Enabled {
+		return nil
+	}
+	rawURL := strings.TrimSpace(w.URL)
+	if rawURL == "" {
+		return errors.New("notifications.webhook.url is required when webhook notifications are enabled")
+	}
+	for i := 0; i < len(rawURL); i++ {
+		c := rawURL[i]
+		if c <= 0x20 || c == 0x7f {
+			return errors.New("notifications.webhook.url contains invalid control or whitespace characters")
+		}
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
+		return errors.New("notifications.webhook.url must be a valid http:// or https:// URL")
+	}
+	if u.User != nil {
+		return errors.New("notifications.webhook.url must not contain embedded credentials; use bearer_token_env or secret_env instead")
+	}
+	if w.Timeout.Duration <= 0 || w.Timeout.Duration > 2*time.Minute {
+		return errors.New("notifications.webhook.timeout must be between 1ns and 2m")
+	}
+	if envName := strings.TrimSpace(w.BearerTokenEnv); envName != "" && (containsCRLF(envName) || strings.ContainsAny(envName, " 	")) {
+		return fmt.Errorf("invalid notifications.webhook.bearer_token_env %q", w.BearerTokenEnv)
+	}
+	if envName := strings.TrimSpace(w.SecretEnv); envName != "" && (containsCRLF(envName) || strings.ContainsAny(envName, " 	")) {
+		return fmt.Errorf("invalid notifications.webhook.secret_env %q", w.SecretEnv)
+	}
+	for _, st := range w.OnStatuses {
+		switch st {
+		case "completed", "failed", "killed", "timed_out":
+		default:
+			return fmt.Errorf("invalid notifications.webhook.on_statuses entry %q", st)
 		}
 	}
 	return nil

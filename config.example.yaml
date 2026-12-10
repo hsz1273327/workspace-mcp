@@ -452,3 +452,26 @@ notifications:
     # 单次 SMTP 发送超时（默认 "15s"）
     # 环境变量覆盖: WORKSPACE_MCP_EMAIL_SEND_TIMEOUT
     send_timeout: "15s"
+  webhook:
+    # 可选：后台任务结束时向指定 HTTP(S) 端点发送 JSON Webhook 通知（可与上方 email 同时启用，互不阻塞；默认 false）
+    # 适用于 IM/手机推送（Bark / ntfy / Gotify / 企业微信 / 飞书 / Discord 桥接）或下游自动化流水线
+    # 环境变量覆盖: WORKSPACE_MCP_WEBHOOK_ENABLED
+    enabled: false
+    # Webhook 接收地址（须为 http:// 或 https://，禁止在 URL 中内嵌凭据）
+    # 环境变量覆盖: WORKSPACE_MCP_WEBHOOK_URL
+    url: ""
+    # 可选：存放 Authorization: Bearer 令牌的环境变量名（设置后若环境变量为空则启动 fail-closed）
+    # 环境变量覆盖: WORKSPACE_MCP_WEBHOOK_BEARER_TOKEN_ENV
+    bearer_token_env: ""
+    # 可选：存放 HMAC-SHA256 签名密钥的环境变量名（启用后附加请求头 X-Workspace-MCP-Signature-256: sha256=<hex>）
+    # 环境变量覆盖: WORKSPACE_MCP_WEBHOOK_SECRET_ENV
+    secret_env: ""
+    # 触发 Webhook 的后台任务终态（可选: completed | failed | killed | timed_out；环境变量覆盖用逗号分隔）
+    # 环境变量覆盖: WORKSPACE_MCP_WEBHOOK_ON_STATUSES
+    on_statuses:
+      - "completed"
+      - "failed"
+      - "timed_out"
+    # 单次 Webhook POST 超时（默认 "10s"，上限 "2m"；不跟随重定向）
+    # 环境变量覆盖: WORKSPACE_MCP_WEBHOOK_TIMEOUT
+    timeout: "10s"

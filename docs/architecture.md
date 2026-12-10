@@ -20,7 +20,7 @@
 | `internal/runtime` | 统一 `Executor` 接口，依据项目配置与 `.devcontainer/devcontainer.json` 自动路由至宿主机直接执行（`DirectExecutor`）或按需拉起/复用的 Dev Container（`DevContainerExecutor`），支持单飞冷启动、POSIX `sh` 精简镜像回退、容器状态查询/重建/停止（`devcontainer_control`）、容器内孤儿进程清理与空闲 TTL 自动回收。 |
 | `internal/subagent` | 可插拔外挂 `pi` 子代理引擎（`docker` DinD 托管容器 / `direct` 本机模式，经 `stdin` 传 Prompt、仅注入目标 API Key 并强制剥离 `GH_TOKEN`/`GITEA_TOKEN`）、独立 detached git worktree 代码审查（`diff`/`full` 双模式 + 自定义 Prompt）以及 `pi --mode json` 结构化完成摘要解析器（`FormatSubagentSummary`）。 |
 | `internal/task` | 同步命令执行（`run_bash` 按路由策略、`run_python` 限定在控制面执行；默认 `30s`、默认硬上限 `45s`）、受限控制面 CLI（`run_control_cli`）、受控仓库克隆（`clone_repo`，支持免 URL 结构化参数与 `background: true` 后台克隆）、Dev Container 生命周期控制（`devcontainer_control`）与异步后台任务管理器：支持由 `work_dir` 自动推导并校验规范项目 ID、独立进程组（`Setpgid: true`）、`run_bash`/`start_bg` 禁止直接调用 `gh`/`tea` 守卫、有界滑动内存窗口、并发上限、活跃任务回收豁免、短等待 `WaitBG`、历史任务淘汰、过期日志清理及异步完成/缺工具邮件通知钩子。 |
-| `internal/notify` | 基于 Go 标准库 `net/smtp` 与 `crypto/tls`（强制 TLS 1.2+ / STARTTLS）的可选任务完成与缺工具邮件通知器，支持自定义标题前缀以触发远端 Agent 自动唤醒。 |
+| `internal/notify` | 基于 Go 标准库的可选异步任务完成通知层：支持强制 TLS 1.2+/STARTTLS 的 SMTP 邮件通知（自定义标题前缀触发远端 Agent 唤醒）、无重定向 HTTP Webhook POST 通知（结构化 JSON 载荷、可选 Bearer 鉴权与 HMAC-SHA256 `X-Workspace-MCP-Signature-256` 签名），以及互不阻塞的 `MultiNotifier` 多通道分发。 |
 | `internal/mcp` | 基于官方 Go MCP SDK 注册 17 个常驻强类型工具（及按 `assets.*`、`preview.redis_url`、`subagent.enabled` 条件注册的最多 8 个可选工具：共享收件箱/发件箱、短期预览与外挂子代理 `review_code`/`dispatch_subagent`），挂载 `/mcp` Streamable HTTP 处理器、`/preview/` 签名预览端点、`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server`、`/oauth/authorize`、`/oauth/token`、全路由 `Host` 白名单中间件与 `/healthz` 健康检查。 |
 
 ## 3. 安全边界设计
