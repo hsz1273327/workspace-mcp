@@ -325,7 +325,7 @@ func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, 
 		return nil, errors.New("script cannot be empty")
 	}
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
-		return nil, fmt.Errorf("direct invocation of %q is not allowed in run_bash; use run_control_cli instead so control-plane credentials are used outside DevContainer", forbidden)
+		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
 	}
 	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false)
 }
@@ -670,7 +670,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		return nil, errors.New("command cannot be empty")
 	}
 	if forbidden, ok := detectForbiddenShellCLI(command); ok {
-		return nil, fmt.Errorf("direct invocation of %q is not allowed in start_bg; use run_control_cli instead so control-plane credentials are used outside DevContainer", forbidden)
+		return nil, formatForbiddenShellCLIError("start_bg", forbidden)
 	}
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {

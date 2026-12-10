@@ -1,9 +1,25 @@
 package task
 
 import (
+	"fmt"
 	"path"
 	"strings"
 )
+
+type pendingHeredoc struct {
+	delimiter string
+	stripTabs bool
+	quoted    bool
+}
+
+// formatForbiddenShellCLIError returns a clear, tool-specific error message explaining
+// why detectForbiddenShellCLI rejected a script or command.
+func formatForbiddenShellCLIError(toolName, forbidden string) error {
+	if forbidden == "command-substitution" {
+		return fmt.Errorf("dynamic command name via command substitution ($(...) or backticks) is not allowed in %s; invoke the target command directly (or use run_control_cli for gh/tea)", toolName)
+	}
+	return fmt.Errorf("direct invocation of %q is not allowed in %s; use run_control_cli instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
+}
 
 // detectForbiddenShellCLI inspects a shell script or command line and reports whether it
 // invokes a forge CLI ("gh" or "tea", including absolute/relative paths to them) or uses
@@ -14,6 +30,7 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 	expectCmd := true
 	wrapperCmd := ""
 	skipNextWrapperArg := false
+	var pendingHeredocs []pendingHeredoc
 	i := 0
 	n := len(script)
 
@@ -35,17 +52,37 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 		}
 
 		// Skip shell redirection operators and their targets (e.g. `2>&1`, `1<&0`,
-		// `>/dev/null`, `2> /tmp/err`, `&>/dev/null`) without consuming or resetting expectCmd.
-		if nextIdx, isRedir, forbidden, blocked := skipShellRedirection(script, i); isRedir {
+		// `>/dev/null`, `2> /tmp/err`, `&>/dev/null`, `<<'EOF'`) without consuming or resetting expectCmd.
+		if nextIdx, isRedir, hd, forbidden, blocked := skipShellRedirection(script, i); isRedir {
 			if blocked {
 				return forbidden, true
+			}
+			if hd != nil {
+				pendingHeredocs = append(pendingHeredocs, *hd)
 			}
 			i = nextIdx
 			continue
 		}
 
+		// Newline resets command position and begins any pending heredoc bodies.
+		if c == '\n' {
+			expectCmd = true
+			wrapperCmd = ""
+			skipNextWrapperArg = false
+			i++
+			if len(pendingHeredocs) > 0 {
+				nextIdx, fb, blocked := consumePendingHeredocs(script, i, pendingHeredocs)
+				pendingHeredocs = nil
+				if blocked {
+					return fb, true
+				}
+				i = nextIdx
+			}
+			continue
+		}
+
 		// Command separators and subshell/group openers reset command position.
-		if c == ';' || c == '\n' || c == '|' || c == '&' || c == '(' || c == '{' {
+		if c == ';' || c == '|' || c == '&' || c == '(' || c == '{' {
 			expectCmd = true
 			wrapperCmd = ""
 			skipNextWrapperArg = false
@@ -107,10 +144,13 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 
 // skipShellRedirection checks if script[start:] begins with a shell redirection operator
 // (optional fd digits + `<`/`>`, or `&>`/`&>>`), skips the operator and its target word
-// (scanning any command substitutions inside the target), and returns the next index.
-func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, forbidden string, blocked bool) {
+// (scanning any command substitutions inside non-heredoc targets), records pending heredocs
+// for `<<` / `<<-`, and returns the next index.
+func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, hd *pendingHeredoc, forbidden string, blocked bool) {
 	n := len(script)
 	i := start
+	isHeredoc := false
+	stripTabs := false
 
 	// Optional file descriptor digits before < or >.
 	for i < n && script[i] >= '0' && script[i] <= '9' {
@@ -134,13 +174,20 @@ func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, 
 				i++
 			case op == '<' && script[i] == '<':
 				i++
-				if i < n && (script[i] == '<' || script[i] == '-') {
+				if i < n && script[i] == '<' {
+					// Here-string (<<<): not a heredoc.
 					i++
+				} else {
+					isHeredoc = true
+					if i < n && script[i] == '-' {
+						stripTabs = true
+						i++
+					}
 				}
 			}
 		}
 	} else {
-		return start, false, "", false
+		return start, false, nil, "", false
 	}
 
 	// Skip horizontal whitespace between redirection operator and its target word.
@@ -148,13 +195,149 @@ func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, 
 		i++
 	}
 	if i < n && !isShellDelimiter(script[i]) {
+		if isHeredoc {
+			delim, wordEnd, quoted := readHeredocDelimiter(script, i)
+			return wordEnd, true, &pendingHeredoc{
+				delimiter: delim,
+				stripTabs: stripTabs,
+				quoted:    quoted,
+			}, "", false
+		}
 		_, wordEnd, _, fb, blk := readShellWord(script, i)
 		if blk {
-			return wordEnd, true, fb, true
+			return wordEnd, true, nil, fb, true
 		}
 		i = wordEnd
 	}
-	return i, true, "", false
+	return i, true, nil, "", false
+}
+
+// readHeredocDelimiter reads the delimiter token following `<<` or `<<-`,
+// stripping shell quotes and reporting whether any part of the delimiter was quoted.
+func readHeredocDelimiter(script string, start int) (delim string, nextIdx int, quoted bool) {
+	var b strings.Builder
+	i := start
+	n := len(script)
+
+	for i < n {
+		ch := script[i]
+		if isShellDelimiter(ch) {
+			break
+		}
+		switch ch {
+		case '\\':
+			quoted = true
+			i++
+			if i < n {
+				b.WriteByte(script[i])
+				i++
+			}
+		case '\'':
+			quoted = true
+			i++
+			for i < n && script[i] != '\'' {
+				b.WriteByte(script[i])
+				i++
+			}
+			if i < n {
+				i++
+			}
+		case '"':
+			quoted = true
+			i++
+			for i < n && script[i] != '"' {
+				if script[i] == '\\' && i+1 < n {
+					b.WriteByte(script[i+1])
+					i += 2
+					continue
+				}
+				b.WriteByte(script[i])
+				i++
+			}
+			if i < n {
+				i++
+			}
+		default:
+			b.WriteByte(ch)
+			i++
+		}
+	}
+	return b.String(), i, quoted
+}
+
+// consumePendingHeredocs consumes one or more heredoc bodies queued on the preceding line.
+// Quoted heredocs are skipped literally; unquoted heredocs are scanned only for unescaped
+// command substitutions ($(...) and `...`) without treating body lines as shell commands.
+func consumePendingHeredocs(script string, start int, heredocs []pendingHeredoc) (int, string, bool) {
+	i := start
+	n := len(script)
+
+	for _, hd := range heredocs {
+		bodyStart := i
+		bodyEnd := n
+
+		for i < n {
+			lineStart := i
+			for i < n && script[i] != '\n' {
+				i++
+			}
+			lineEnd := i
+			if i < n && script[i] == '\n' {
+				i++
+			}
+
+			line := strings.TrimSuffix(script[lineStart:lineEnd], "\r")
+			if hd.stripTabs {
+				line = strings.TrimLeft(line, "\t")
+			}
+			if line == hd.delimiter {
+				bodyEnd = lineStart
+				break
+			}
+		}
+
+		if !hd.quoted && bodyEnd > bodyStart {
+			if fb, ok := scanUnquotedHeredocBody(script[bodyStart:bodyEnd]); ok {
+				return i, fb, true
+			}
+		}
+	}
+
+	return i, "", false
+}
+
+// scanUnquotedHeredocBody scans an unquoted heredoc body for unescaped command substitutions
+// ($(...) and `...`) and recursively inspects their inner commands.
+func scanUnquotedHeredocBody(body string) (string, bool) {
+	i := 0
+	n := len(body)
+	for i < n {
+		switch body[i] {
+		case '\\':
+			if i+1 < n {
+				i += 2
+				continue
+			}
+		case '$':
+			if i+1 < n && body[i+1] == '(' {
+				inner, after := extractCommandSubst(body, i+2)
+				if fb, ok := detectForbiddenShellCLI(inner); ok {
+					return fb, true
+				}
+				i = after
+				continue
+			}
+		case '`':
+			inner, after := extractBacktickSubst(body, i+1)
+			if fb, ok := detectForbiddenShellCLI(inner); ok {
+				return fb, true
+			}
+			i = after
+			continue
+		}
+		i++
+	}
+	return "", false
 }
 
 func isShellDelimiter(ch byte) bool {
