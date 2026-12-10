@@ -92,14 +92,14 @@ type ReadAudioInput struct {
 
 // ListInboxInput is the input schema for list_inbox.
 type ListInboxInput struct {
-	SubDir     string `json:"sub_dir,omitempty" jsonschema:"Optional subdirectory relative to the shared assets inbox"`
+	SubDir     string `json:"sub_dir,omitempty" jsonschema:"Optional subdirectory relative to the shared assets space (use outbox or outbox/<dir> to browse exported files when outbox is enabled)"`
 	MaxDepth   int    `json:"max_depth,omitempty" jsonschema:"Maximum recursion depth (default 2, max 5)"`
 	MaxEntries int    `json:"max_entries,omitempty" jsonschema:"Maximum entries to return (default 200, max 1000)"`
 }
 
 // ImportAssetInput is the input schema for import_asset.
 type ImportAssetInput struct {
-	Source    string `json:"source" jsonschema:"Relative file path inside the shared assets inbox (from list_inbox)"`
+	Source    string `json:"source" jsonschema:"Relative file path from list_inbox (bare path for shared inbox, or outbox/<path> for files exported to the shared outbox)"`
 	Dest      string `json:"dest" jsonschema:"Destination file path inside a repository using dot-free workspace alias (e.g. ws_repo_a1b2c3/assets/bg.png) or canonical <host>/<owner>/<repo>/..."`
 	Overwrite bool   `json:"overwrite,omitempty" jsonschema:"Overwrite destination file if it already exists (default false)"`
 }
@@ -107,6 +107,18 @@ type ImportAssetInput struct {
 // SyncInboxInput is the input schema for sync_inbox.
 type SyncInboxInput struct {
 	JobID any `json:"job_id,omitempty" jsonschema:"Optional async sync job ID returned by sync_inbox when _async is enabled; when provided, queries job status instead of triggering a new sync"`
+}
+
+// ExportAssetInput is the input schema for export_asset.
+type ExportAssetInput struct {
+	Source    string `json:"source" jsonschema:"Source file path inside an authorized repository using dot-free workspace alias (e.g. ws_repo_a1b2c3/dist/report.pdf) or canonical <host>/<owner>/<repo>/..."`
+	Dest      string `json:"dest" jsonschema:"Relative destination file path inside the shared assets outbox (e.g. reports/report.pdf); becomes readable as outbox/<dest> via list_inbox/import_asset"`
+	Overwrite bool   `json:"overwrite,omitempty" jsonschema:"Overwrite destination file in the shared outbox if it already exists (default false)"`
+}
+
+// SyncOutboxInput is the input schema for sync_outbox.
+type SyncOutboxInput struct {
+	JobID any `json:"job_id,omitempty" jsonschema:"Optional async sync job ID returned by sync_outbox when _async is enabled; when provided, queries job status instead of triggering a new upload"`
 }
 
 // CreatePreviewLinkInput is the input schema for create_preview_link.
@@ -455,16 +467,25 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		}, nil, nil
 	})
 
-	if strings.TrimSpace(assetsCfg.InboxDir) != "" {
-		inboxDir := assetsCfg.InboxDir
+	inboxDir := strings.TrimSpace(assetsCfg.InboxDir)
+	outboxDir := strings.TrimSpace(assetsCfg.OutboxDir)
+
+	if inboxDir != "" || outboxDir != "" {
 		maxImportBytes := assetsCfg.MaxImportBytes
+
+		listDesc := "List files and subdirectories in the shared read-only assets inbox directory (skips dotfiles and in-flight .partial sync files)."
+		importDesc := "Copy a file from the shared read-only assets inbox into a repository path (accepts dot-free workspace alias ws_.../assets/file or canonical path)."
+		if outboxDir != "" {
+			listDesc = "List files and subdirectories in the shared assets space (read-only inbox plus exported files under the virtual outbox/ prefix; skips dotfiles and in-flight .partial sync files)."
+			importDesc = "Copy a file from the shared assets inbox or shared outbox (using outbox/<rel> paths from list_inbox) into a repository path (accepts dot-free workspace alias ws_.../assets/file or canonical path)."
+		}
 
 		sdkmcp.AddTool(srv, &sdkmcp.Tool{
 			Name:        "list_inbox",
-			Description: "List files and subdirectories in the shared read-only assets inbox directory (skips dotfiles and in-flight .partial sync files).",
+			Description: listDesc,
 			Annotations: readOnlyAnn,
 		}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ListInboxInput) (*sdkmcp.CallToolResult, any, error) {
-			res, err := deps.Workspace.ListInbox(inboxDir, in.SubDir, in.MaxDepth, in.MaxEntries)
+			res, err := deps.Workspace.ListSharedAssets(inboxDir, outboxDir, in.SubDir, in.MaxDepth, in.MaxEntries)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -473,33 +494,89 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 		sdkmcp.AddTool(srv, &sdkmcp.Tool{
 			Name:        "import_asset",
-			Description: "Copy a file from the shared read-only assets inbox into a repository path (accepts dot-free workspace alias ws_.../assets/file or canonical path).",
+			Description: importDesc,
 		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ImportAssetInput) (*sdkmcp.CallToolResult, any, error) {
 			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dest); err != nil {
 				return nil, nil, err
 			}
-			res, err := deps.Workspace.ImportAsset(inboxDir, in.Source, in.Dest, maxImportBytes, in.Overwrite)
+			res, err := deps.Workspace.ImportAssetFromShared(inboxDir, outboxDir, in.Source, in.Dest, maxImportBytes, in.Overwrite)
 			if err != nil {
 				return nil, nil, err
 			}
 			deps.Tasks.TouchActivity(in.Dest)
 			return jsonToolResult(res)
 		})
+	}
 
-		if strings.TrimSpace(assetsCfg.SyncURL) != "" {
-			syncOpts := workspace.SyncInboxOptions{
-				URL:              assetsCfg.SyncURL,
-				Payload:          assetsCfg.SyncPayload,
-				BasicAuthUser:    assetsCfg.SyncBasicAuthUser,
-				BasicAuthPassEnv: assetsCfg.SyncBasicAuthPassEnv,
-				BearerTokenEnv:   assetsCfg.SyncBearerTokenEnv,
-				Timeout:          assetsCfg.SyncTimeout.Duration,
+	if inboxDir != "" && strings.TrimSpace(assetsCfg.SyncURL) != "" {
+		syncOpts := workspace.SyncInboxOptions{
+			URL:              assetsCfg.SyncURL,
+			StatusURL:        assetsCfg.SyncStatusURL,
+			Payload:          assetsCfg.SyncPayload,
+			BasicAuthUser:    assetsCfg.SyncBasicAuthUser,
+			BasicAuthPassEnv: assetsCfg.SyncBasicAuthPassEnv,
+			BearerTokenEnv:   assetsCfg.SyncBearerTokenEnv,
+			Timeout:          assetsCfg.SyncTimeout.Duration,
+		}
+		sdkmcp.AddTool(srv, &sdkmcp.Tool{
+			Name:        "sync_inbox",
+			Description: "Trigger immediate on-demand synchronization of the external assets sidecar (e.g. rclone rcd) into the shared assets inbox, or pass job_id to poll async job status.",
+		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in SyncInboxInput) (*sdkmcp.CallToolResult, any, error) {
+			opts := syncOpts
+			opts.JobID = in.JobID
+			res, err := workspace.SyncInbox(ctx, opts)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(res)
+		})
+	}
+
+	if outboxDir != "" {
+		maxExportBytes := assetsCfg.MaxExportBytes
+
+		sdkmcp.AddTool(srv, &sdkmcp.Tool{
+			Name:        "export_asset",
+			Description: "Copy a regular file from an authorized repository into the shared assets outbox (returns dest as outbox/<rel>, immediately readable by other repositories via list_inbox/import_asset; gated by per-client allow_shared_space_write RBAC).",
+		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ExportAssetInput) (*sdkmcp.CallToolResult, any, error) {
+			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Source); err != nil {
+				return nil, nil, err
+			}
+			res, err := deps.Workspace.ExportAsset(outboxDir, in.Source, in.Dest, maxExportBytes, in.Overwrite)
+			if err != nil {
+				return nil, nil, err
+			}
+			deps.Tasks.TouchActivity(in.Source)
+			return jsonToolResult(res)
+		})
+
+		if strings.TrimSpace(assetsCfg.OutboxSyncURL) != "" {
+			outboxStatusURL := strings.TrimSpace(assetsCfg.OutboxSyncStatusURL)
+			if outboxStatusURL == "" {
+				outboxStatusURL = strings.TrimSpace(assetsCfg.SyncStatusURL)
+			}
+			outboxBasicUser := strings.TrimSpace(assetsCfg.OutboxSyncBasicAuthUser)
+			outboxBasicPassEnv := strings.TrimSpace(assetsCfg.OutboxSyncBasicAuthPassEnv)
+			outboxBearerEnv := strings.TrimSpace(assetsCfg.OutboxSyncBearerTokenEnv)
+			if outboxBasicUser == "" && outboxBearerEnv == "" {
+				outboxBasicUser = strings.TrimSpace(assetsCfg.SyncBasicAuthUser)
+				outboxBasicPassEnv = strings.TrimSpace(assetsCfg.SyncBasicAuthPassEnv)
+				outboxBearerEnv = strings.TrimSpace(assetsCfg.SyncBearerTokenEnv)
+			}
+			outboxSyncOpts := workspace.SyncInboxOptions{
+				URL:              assetsCfg.OutboxSyncURL,
+				StatusURL:        outboxStatusURL,
+				Payload:          assetsCfg.OutboxSyncPayload,
+				BasicAuthUser:    outboxBasicUser,
+				BasicAuthPassEnv: outboxBasicPassEnv,
+				BearerTokenEnv:   outboxBearerEnv,
+				Timeout:          assetsCfg.OutboxSyncTimeout.Duration,
 			}
 			sdkmcp.AddTool(srv, &sdkmcp.Tool{
-				Name:        "sync_inbox",
-				Description: "Trigger immediate on-demand synchronization of the external assets sidecar (e.g. rclone rcd) into the shared assets inbox, or pass job_id to poll async job status.",
-			}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in SyncInboxInput) (*sdkmcp.CallToolResult, any, error) {
-				opts := syncOpts
+				Name:        "sync_outbox",
+				Description: "Trigger immediate on-demand upload of the shared assets outbox to remote storage via the external assets sidecar (e.g. rclone rcd), or pass job_id to poll async job status (gated by per-client allow_shared_space_write RBAC).",
+			}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in SyncOutboxInput) (*sdkmcp.CallToolResult, any, error) {
+				opts := outboxSyncOpts
 				opts.JobID = in.JobID
 				res, err := workspace.SyncInbox(ctx, opts)
 				if err != nil {
@@ -948,10 +1025,11 @@ func resolveAuthorizer(deps Dependencies) (*security.ClientAuthorizer, error) {
 	policies := make(map[string]security.ClientPolicy, len(deps.Config.Auth.OAuth.Builtin.Clients))
 	for rawID, c := range deps.Config.Auth.OAuth.Builtin.Clients {
 		policies[strings.TrimSpace(rawID)] = security.ClientPolicy{
-			Role:            c.Role,
-			AllowedTools:    c.AllowedTools,
-			DeniedTools:     c.DeniedTools,
-			AllowedProjects: c.AllowedProjects,
+			Role:                  c.Role,
+			AllowedTools:          c.AllowedTools,
+			DeniedTools:           c.DeniedTools,
+			AllowedProjects:       c.AllowedProjects,
+			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
 		}
 	}
 	return security.NewClientAuthorizer(policies)
