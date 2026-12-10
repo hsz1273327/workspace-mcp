@@ -326,6 +326,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmd := exec.CommandContext(ctx, e.binary, piArgs...)
 		cmd.Dir = workDir
 		cmd.Stdin = strings.NewReader(req.Prompt)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames))
 		cmdEnv = append(cmdEnv, baseEnv...)
 		for _, k := range e.apiKeyNames {
@@ -366,6 +367,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
 	cmd.Stdin = strings.NewReader(req.Prompt)
 	cmd.Env = baseEnv
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	var cancelOnce sync.Once
 	cancel := func() {
@@ -408,7 +410,6 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	defer prep.Release()
 
 	cmd := prep.Cmd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	var stdoutBuf, stderrBuf boundedBuffer
 	stdoutBuf.limit = maxCaptureBytes
@@ -435,8 +436,13 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		prep.Cancel()
 		waitErr = <-waitDone
 	}
-	if !timedOut && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-		timedOut = true
+	if execCtx.Err() != nil {
+		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+			timedOut = true
+		}
+		// Ensure idempotent host + container cleanup runs even if exec.CommandContext
+		// terminated the local process before select picked <-execCtx.Done().
+		prep.Cancel()
 	}
 
 	duration := time.Since(start)
@@ -489,7 +495,7 @@ func (e *Engine) killDockerRun(pidFile string, baseEnv []string) {
 	killCmd := exec.CommandContext(ctx, e.dockerBinary,
 		"exec", e.containerName,
 		"sh", "-c",
-		`pid=$(cat "$1" 2>/dev/null || true); rm -f "$1"; if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; sleep 0.2; kill -KILL "$pid" 2>/dev/null || true; fi`,
+		`pid=$(cat "$1" 2>/dev/null || true); rm -f "$1"; if [ -n "$pid" ]; then kill -TERM -- -"$pid" "$pid" 2>/dev/null || true; sleep 0.2; kill -KILL -- -"$pid" "$pid" 2>/dev/null || true; fi`,
 		"_", pidFile,
 	)
 	killCmd.Env = baseEnv
@@ -617,7 +623,9 @@ func killCmdGroup(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		_ = cmd.Process.Kill()
+	}
 }
 
 func firstNonEmpty(vals ...string) string {

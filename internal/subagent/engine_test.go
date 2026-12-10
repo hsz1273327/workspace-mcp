@@ -243,3 +243,58 @@ exit 0
 		t.Fatalf("expected ReclaimIdle to reclaim container after Release")
 	}
 }
+
+func TestRunDockerTimeoutAlwaysCancelsContainerProcess(t *testing.T) {
+	dir := t.TempDir()
+	mockDocker := filepath.Join(dir, "mock-docker-timeout.sh")
+	logFile := filepath.Join(dir, "docker-timeout.log")
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "` + logFile + `"
+if [ "${1:-}" = "inspect" ]; then
+  printf 'true\n'
+  exit 0
+fi
+if [ "${1:-}" = "exec" ] && [ "${2:-}" = "-i" ]; then
+  sleep 5
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(mockDocker, []byte(script), 0o700); err != nil {
+		t.Fatalf("write mock docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "docker",
+		DockerImage:    "img:latest",
+		DockerBinary:   mockDocker,
+		Binary:         "pi",
+		DefaultTimeout: config.Duration{Duration: 150 * time.Millisecond},
+		MaxTimeout:     config.Duration{Duration: time.Second},
+		ReviewEnabled:  true,
+	}, dir, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	res, err := eng.Run(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: dir,
+		Prompt:  "Trigger timeout",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.TimedOut {
+		t.Fatalf("expected TimedOut=true, got %+v", res)
+	}
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read docker log: %v", err)
+	}
+	if !strings.Contains(string(logBytes), "kill -TERM -- -") {
+		t.Fatalf("expected container-side process-group cancel after timeout, got log:\n%s", string(logBytes))
+	}
+}
