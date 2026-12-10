@@ -1,0 +1,224 @@
+package notify
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+)
+
+const (
+	maxWebhookOutputTailBytes = 4096
+	maxWebhookErrBodyBytes    = 256
+)
+
+// WebhookPayload is the JSON request body posted to the configured webhook endpoint
+// when a background task finishes.
+type WebhookPayload struct {
+	Event      string `json:"event"`
+	TaskID     string `json:"task_id"`
+	Project    string `json:"project,omitempty"`
+	WorkDir    string `json:"work_dir"`
+	Command    string `json:"command"`
+	Status     string `json:"status"`
+	ExitCode   int    `json:"exit_code"`
+	StartedAt  string `json:"started_at"`
+	FinishedAt string `json:"finished_at"`
+	DurationMs int64  `json:"duration_ms"`
+	LogPath    string `json:"log_path,omitempty"`
+	OutputTail string `json:"output_tail,omitempty"`
+}
+
+// WebhookNotifier delivers structured JSON task completion notifications via HTTP POST.
+type WebhookNotifier struct {
+	targetURL   string
+	bearerToken string
+	hmacSecret  []byte
+	statuses    map[string]struct{}
+	timeout     time.Duration
+	client      *http.Client
+}
+
+// NewWebhookNotifier creates a WebhookNotifier from externalized configuration.
+// Fails closed if bearer_token_env or secret_env is configured but unset/empty in the environment.
+func NewWebhookNotifier(cfg config.WebhookNotificationConfig) (*WebhookNotifier, error) {
+	if !cfg.Enabled {
+		return nil, errors.New("webhook notifications are disabled")
+	}
+	targetURL := strings.TrimSpace(cfg.URL)
+	if targetURL == "" {
+		return nil, errors.New("webhook url is required")
+	}
+	u, err := url.Parse(targetURL)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
+		return nil, errors.New("webhook url must be a valid http:// or https:// URL")
+	}
+	if u.User != nil {
+		return nil, errors.New("webhook url must not contain embedded credentials")
+	}
+
+	var bearerToken string
+	if envName := strings.TrimSpace(cfg.BearerTokenEnv); envName != "" {
+		bearerToken = strings.TrimSpace(os.Getenv(envName))
+		if bearerToken == "" {
+			return nil, fmt.Errorf("webhook bearer_token_env %q is not set or empty", envName)
+		}
+	}
+
+	var hmacSecret []byte
+	if envName := strings.TrimSpace(cfg.SecretEnv); envName != "" {
+		rawSecret := strings.TrimSpace(os.Getenv(envName))
+		if rawSecret == "" {
+			return nil, fmt.Errorf("webhook secret_env %q is not set or empty", envName)
+		}
+		hmacSecret = []byte(rawSecret)
+	}
+
+	timeout := cfg.Timeout.Duration
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	statuses := make(map[string]struct{}, len(cfg.OnStatuses))
+	for _, s := range cfg.OnStatuses {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			statuses[trimmed] = struct{}{}
+		}
+	}
+
+	return &WebhookNotifier{
+		targetURL:   targetURL,
+		bearerToken: bearerToken,
+		hmacSecret:  hmacSecret,
+		statuses:    statuses,
+		timeout:     timeout,
+		client: &http.Client{
+			Timeout: timeout,
+			// Never follow redirects so Authorization / HMAC headers are never forwarded to another host.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}, nil
+}
+
+// RedactedTarget returns a log-safe representation of the webhook target (scheme + host + path, no query).
+func (n *WebhookNotifier) RedactedTarget() string {
+	u, err := url.Parse(n.targetURL)
+	if err != nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host + u.Path
+}
+
+// NotifyTaskCompleted posts a structured JSON payload if event.Status matches configured statuses.
+func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCompletionEvent) error {
+	if len(n.statuses) > 0 {
+		if _, ok := n.statuses[event.Status]; !ok {
+			return nil
+		}
+	}
+
+	cmdPreview := strings.TrimSpace(event.Command)
+	if runes := []rune(cmdPreview); len(runes) > maxCommandPreviewChars {
+		cmdPreview = string(runes[:maxCommandPreviewChars]) + "..."
+	}
+
+	tail := truncateWebhookUTF8(event.OutputTail, maxWebhookOutputTailBytes)
+	durationMs := event.FinishedAt.Sub(event.StartedAt).Milliseconds()
+	if durationMs < 0 {
+		durationMs = 0
+	}
+
+	payload := WebhookPayload{
+		Event:      "task.completed",
+		TaskID:     event.TaskID,
+		Project:    event.Project,
+		WorkDir:    event.WorkDir,
+		Command:    cmdPreview,
+		Status:     event.Status,
+		ExitCode:   event.ExitCode,
+		StartedAt:  event.StartedAt.UTC().Format(time.RFC3339),
+		FinishedAt: event.FinishedAt.UTC().Format(time.RFC3339),
+		DurationMs: durationMs,
+		LogPath:    event.LogPath,
+		OutputTail: tail,
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal webhook payload: %w", err)
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, n.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, n.targetURL, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("build webhook request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("User-Agent", "workspace-mcp-webhook")
+	req.Header.Set("X-Workspace-MCP-Event", payload.Event)
+	req.Header.Set("X-Workspace-MCP-Task-ID", sanitizeHeader(event.TaskID))
+	if n.bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+n.bearerToken)
+	}
+	if len(n.hmacSecret) > 0 {
+		mac := hmac.New(sha256.New, n.hmacSecret)
+		_, _ = mac.Write(body)
+		req.Header.Set("X-Workspace-MCP-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	}
+
+	resp, err := n.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("webhook POST failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil
+	}
+
+	errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxWebhookErrBodyBytes))
+	snippet := strings.TrimSpace(string(errSnippet))
+	if snippet != "" {
+		return fmt.Errorf("webhook returned HTTP %d: %s", resp.StatusCode, snippet)
+	}
+	return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+}
+
+func truncateWebhookUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const suffix = "\n... [truncated]"
+	limit := maxBytes - len(suffix)
+	if limit <= 0 {
+		return s[:maxBytes]
+	}
+	cut := 0
+	for i := range s {
+		if i > limit {
+			break
+		}
+		cut = i
+	}
+	if cut == 0 {
+		return suffix
+	}
+	return strings.TrimRight(s[:cut], " \t\r\n") + suffix
+}

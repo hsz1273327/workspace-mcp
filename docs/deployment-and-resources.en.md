@@ -342,7 +342,7 @@ When `preview.redis_url` is empty, `create_preview_link` is not registered. To e
   - For GitHub/Gitea Actions CI, optionally enable `subagent.review_http.enabled: true` with an independent `subagent.review_http.bearer_token_env` (e.g. `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`) to expose **only** `POST /v1/review` (task dispatch is never exposed over HTTP).
 - **Pure-async task dispatch (`dispatch_subagent`)**:
   - Always runs asynchronously and returns `task_id` immediately without blocking the caller session; supports optional `title` and `session_id` resume.
-  - On completion, `workspace-mcp` parses `pi --mode json` into a structured summary (`Session ID`, `Stop Reason`, `Tool Calls`, `Final Output`, `Error`) appended to `poll_bg`/`wait_bg` and included in SMTP completion email notifications (enabling automatic Gemini email-trigger wake-up).
+  - On completion, `workspace-mcp` parses `pi --mode json` into a structured summary (`Session ID`, `Stop Reason`, `Tool Calls`, `Final Output`, `Error`) appended to `poll_bg`/`wait_bg` and delivered to all enabled notification channels via `MultiNotifier`: SMTP email (for automatic Gemini email-trigger wake-up) and optional HTTP Webhook (`notifications.webhook`, with optional Bearer auth and HMAC-SHA256 `X-Workspace-MCP-Signature-256` signature for IM/mobile push or downstream automation).
 
 ### Tool-Level Structured Audit Logging & Per-Platform Usage Analytics
 

@@ -320,3 +320,36 @@ func TestHostAliasesAndSyncTimeoutDefault(t *testing.T) {
 		t.Fatalf("unexpected loaded host_aliases: %+v", loaded.Workspace.HostAliases)
 	}
 }
+func TestValidateWebhookNotification(t *testing.T) {
+	cfg := Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Notifications.Webhook.Enabled = true
+	cfg.Notifications.Webhook.URL = "https://hooks.example.com/workspace-mcp"
+	cfg.Notifications.Webhook.BearerTokenEnv = "WORKSPACE_MCP_WEBHOOK_BEARER_TOKEN"
+	cfg.Notifications.Webhook.SecretEnv = "WORKSPACE_MCP_WEBHOOK_SECRET"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid webhook config, got %v", err)
+	}
+
+	// Reject embedded URL credentials
+	badCreds := *cfg
+	badCreds.Notifications.Webhook.URL = "https://user:pass@hooks.example.com/notify"
+	if err := badCreds.Validate(); err == nil {
+		t.Fatalf("expected error for embedded webhook URL credentials")
+	}
+
+	// Reject invalid status
+	badStatus := *cfg
+	badStatus.Notifications.Webhook.OnStatuses = []string{"running"}
+	if err := badStatus.Validate(); err == nil {
+		t.Fatalf("expected error for invalid webhook on_statuses entry")
+	}
+
+	// Reject missing URL when enabled
+	missingURL := *cfg
+	missingURL.Notifications.Webhook.URL = ""
+	if err := missingURL.Validate(); err == nil {
+		t.Fatalf("expected error for empty webhook url when enabled")
+	}
+}

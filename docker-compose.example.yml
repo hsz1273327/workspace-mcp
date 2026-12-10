@@ -66,6 +66,9 @@ services:
       # Optional: Sideloaded subagent (pi) API key & optional POST /v1/review Bearer token
       WORKSPACE_MCP_SUBAGENT_API_KEY: ${WORKSPACE_MCP_SUBAGENT_API_KEY:-}
       WORKSPACE_MCP_REVIEW_HTTP_TOKEN: ${WORKSPACE_MCP_REVIEW_HTTP_TOKEN:-}
+      # Optional: Webhook notification Bearer token & HMAC-SHA256 signing secret
+      WORKSPACE_MCP_WEBHOOK_BEARER_TOKEN: ${WORKSPACE_MCP_WEBHOOK_BEARER_TOKEN:-}
+      WORKSPACE_MCP_WEBHOOK_SECRET: ${WORKSPACE_MCP_WEBHOOK_SECRET:-}
       DOCKER_HOST: ${DOCKER_HOST:-tcp://dind:2376}
       DOCKER_TLS_VERIFY: ${DOCKER_TLS_VERIFY:-1}
       DOCKER_CERT_PATH: ${DOCKER_CERT_PATH:-/certs/client}
