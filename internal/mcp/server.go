@@ -102,7 +102,9 @@ type ImportAssetInput struct {
 }
 
 // SyncInboxInput is the input schema for sync_inbox.
-type SyncInboxInput struct{}
+type SyncInboxInput struct {
+	JobID any `json:"job_id,omitempty" jsonschema:"Optional async sync job ID returned by sync_inbox when _async is enabled; when provided, queries job status instead of triggering a new sync"`
+}
 
 // CreatePreviewLinkInput is the input schema for create_preview_link.
 type CreatePreviewLinkInput struct {
@@ -435,9 +437,11 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			}
 			sdkmcp.AddTool(srv, &sdkmcp.Tool{
 				Name:        "sync_inbox",
-				Description: "Trigger immediate on-demand synchronization of the external assets sidecar (e.g. rclone rcd) into the shared assets inbox.",
-			}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ SyncInboxInput) (*sdkmcp.CallToolResult, any, error) {
-				res, err := workspace.SyncInbox(ctx, syncOpts)
+				Description: "Trigger immediate on-demand synchronization of the external assets sidecar (e.g. rclone rcd) into the shared assets inbox, or pass job_id to poll async job status.",
+			}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in SyncInboxInput) (*sdkmcp.CallToolResult, any, error) {
+				opts := syncOpts
+				opts.JobID = in.JobID
+				res, err := workspace.SyncInbox(ctx, opts)
 				if err != nil {
 					return nil, nil, err
 				}

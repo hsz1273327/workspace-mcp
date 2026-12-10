@@ -60,12 +60,17 @@
 | --- | --- | --- | --- | --- |
 | `list_inbox` | 配置 `assets.inbox_dir` | 无 | `sub_dir`、`max_depth`（默认 2，上限 5）、`max_entries`（默认 200，上限 1000） | 只读浏览全局共享只读素材收件箱（自动跳过隐藏文件与 `*.partial` 同步中文件） |
 | `import_asset` | 配置 `assets.inbox_dir` | `source`、`dest` | `overwrite`（默认 `false`） | 将共享收件箱中的单个素材原子复制到目标仓库路径（受 `max_import_bytes` 默认 50 MiB 限制，拒绝软链接目标） |
-| `sync_inbox` | 同时配置 `assets.inbox_dir` 与 `assets.sync_url` | 无 | 无 | 向管理员配置的内网地址（如 `rclone rcd` Sidecar）发送有界超时 HTTP POST，立即触发一次云盘到共享收件箱的同步 |
+| `sync_inbox` | 同时配置 `assets.inbox_dir` 与 `assets.sync_url` | 无 | `job_id` | 向管理员配置的内网地址（如 `rclone rcd` Sidecar）发送有界超时 HTTP POST 触发同步（支持 `_async` 返回 `job_id`），或传 `job_id` 查询异步任务状态（支持 `assets.sync_status_url` 或自动推导 `/job/status`） |
 | `create_preview_link` | 配置 `preview.redis_url` | `path` 或 (`work_dir` + `container_path`) | `filename`, `ttl_minutes` | 从工作区路径或 DevContainer 内部路径（如 `/tmp/demo.mp3`）拉取过程产物存入 Valkey/Redis（带 TTL 与 LRU 淘汰），返回带 HMAC-SHA256 签名的短期 HTTPS 预览/下载直链 |
 
 > 所有仓库路径参数（`path`、`dir`、`work_dir`、`dest`）均推荐使用 `list_workspaces` 返回的无点号别名（如 `ws_demo_a1b2c3/assets/bg.png`），同时向下兼容规范 `<host>/<owner>/<repo>/...` 路径；`project` 省略时由 `work_dir` 自动推导。
 
-## 5. GitHub Actions 自动化与部署
+## 5. DevContainer 生命周期与 UID 对齐
+
+- **异步预热与重建**：`devcontainer_control` 支持 `status`、`up`、`rebuild`、`stop`；当基础镜像冷启动拉取或构建耗时较长时，建议为 `up` 或 `rebuild` 传入 `background: true`，随后通过 `wait_bg` / `poll_bg` 跟踪日志与完成状态。
+- **UID 对齐注意事项**：控制面容器（默认 `1000:1000`）、宿主机工作区目录与项目 DevContainer 镜像的用户 UID/GID 建议保持对齐（通常统一使用 `1000:1000`，或在项目 `.devcontainer/devcontainer.json` 中开启 `"updateRemoteUserUID": true`）；若各侧非 root UID 不一致，控制面与 DevContainer 交叉修改或创建工作区文件时可能出现权限不足。
+
+## 6. GitHub Actions 自动化与部署
 
 - **功能分支验证（`.github/workflows/feature-test.yml`）**：仅在推送 `feature` 前缀分支（或手动触发）时执行 `go vet`、`go test -race`、`golangci-lint`、编译检查及按需单架构 Docker 构建验证，合并到 `master` 时不触发。
 - **二进制发布（`.github/workflows/release.yml`）**：发布 GitHub Release 时交叉编译 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64` 产物，生成 `checksums.txt` 并上传为 Release 附件。

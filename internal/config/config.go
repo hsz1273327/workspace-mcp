@@ -66,6 +66,7 @@ type AssetsConfig struct {
 	InboxDir             string   `json:"inbox_dir"`
 	MaxImportBytes       int64    `json:"max_import_bytes"`
 	SyncURL              string   `json:"sync_url"`
+	SyncStatusURL        string   `json:"sync_status_url"`
 	SyncPayload          string   `json:"sync_payload"`
 	SyncBasicAuthUser    string   `json:"sync_basic_auth_user"`
 	SyncBasicAuthPassEnv string   `json:"sync_basic_auth_password_env"`
@@ -404,6 +405,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_URL")); v != "" {
 		cfg.Assets.SyncURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_STATUS_URL")); v != "" {
+		cfg.Assets.SyncStatusURL = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD")); v != "" {
 		cfg.Assets.SyncPayload = v
@@ -759,24 +763,23 @@ func validateAssetsConfig(a AssetsConfig) error {
 	}
 	inbox := strings.TrimSpace(a.InboxDir)
 	syncURL := strings.TrimSpace(a.SyncURL)
+	syncStatusURL := strings.TrimSpace(a.SyncStatusURL)
 	if syncURL == "" {
+		if syncStatusURL != "" {
+			return errors.New("assets.sync_url is required when assets.sync_status_url is configured")
+		}
 		return nil
 	}
 	if inbox == "" {
 		return errors.New("assets.inbox_dir is required when assets.sync_url is configured")
 	}
-	for i := 0; i < len(syncURL); i++ {
-		c := syncURL[i]
-		if c <= 0x20 || c == 0x7f {
-			return errors.New("assets.sync_url contains invalid control or whitespace characters")
+	if err := validateHTTPTargetURL(syncURL, "assets.sync_url"); err != nil {
+		return err
+	}
+	if syncStatusURL != "" {
+		if err := validateHTTPTargetURL(syncStatusURL, "assets.sync_status_url"); err != nil {
+			return err
 		}
-	}
-	u, err := url.Parse(syncURL)
-	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
-		return errors.New("assets.sync_url must be a valid http:// or https:// URL")
-	}
-	if u.User != nil {
-		return errors.New("assets.sync_url must not contain embedded credentials; use sync_basic_auth_* or sync_bearer_token_env instead")
 	}
 	if a.SyncTimeout.Duration <= 0 || a.SyncTimeout.Duration > 2*time.Minute {
 		return errors.New("assets.sync_timeout must be between 1ns and 2m")
@@ -1327,4 +1330,21 @@ func parseYAMLScalar(s string) any {
 		return iv
 	}
 	return s
+}
+
+func validateHTTPTargetURL(rawURL, fieldName string) error {
+	for i := 0; i < len(rawURL); i++ {
+		c := rawURL[i]
+		if c <= 0x20 || c == 0x7f {
+			return fmt.Errorf("%s contains invalid control or whitespace characters", fieldName)
+		}
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("%s must be a valid http:// or https:// URL", fieldName)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s must not contain embedded credentials; use sync_basic_auth_* or sync_bearer_token_env instead", fieldName)
+	}
+	return nil
 }

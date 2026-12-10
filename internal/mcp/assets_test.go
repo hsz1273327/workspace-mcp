@@ -196,3 +196,85 @@ func TestSyncInboxImportAssetAndReadImageEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected ImageContent: mime=%q len=%d", imgContent.MIMEType, len(imgContent.Data))
 	}
 }
+
+func TestSyncInboxAsyncJobIDOverMCP(t *testing.T) {
+	deps := newTestDeps(t, true)
+	inboxDir := t.TempDir()
+	pngBytes := makeTinyTestPNG(t)
+
+	ready := false
+	syncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/sync/copy":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"jobid":7}`))
+		case "/job/status":
+			w.WriteHeader(http.StatusOK)
+			if !ready {
+				_, _ = w.Write([]byte(`{"finished":false,"success":false,"error":"","duration":1.2}`))
+				return
+			}
+			if err := os.MkdirAll(filepath.Join(inboxDir, "art"), 0o755); err == nil {
+				_ = os.WriteFile(filepath.Join(inboxDir, "art", "hi-res.png"), pngBytes, 0o644)
+			}
+			_, _ = w.Write([]byte(`{"finished":true,"success":true,"error":"","duration":2.8}`))
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer syncSrv.Close()
+
+	deps.Config.Assets.InboxDir = inboxDir
+	deps.Config.Assets.SyncURL = syncSrv.URL + "/sync/copy"
+	deps.Config.Assets.SyncPayload = `{"srcFs":"gdrive:share","dstFs":"/assets-inbox","_async":true}`
+
+	session, cleanup := connectTestSession(t, deps)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	trigRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "sync_inbox"})
+	if err != nil || trigRes.IsError {
+		t.Fatalf("async sync_inbox trigger failed: res=%+v err=%v", trigRes, err)
+	}
+	trigText, ok := trigRes.Content[0].(*sdkmcp.TextContent)
+	if !ok || !strings.Contains(trigText.Text, `"async":true`) || !strings.Contains(trigText.Text, `"job_id":7`) {
+		t.Fatalf("unexpected async trigger output: %#v", trigRes.Content[0])
+	}
+
+	poll1, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "sync_inbox",
+		Arguments: map[string]any{"job_id": 7},
+	})
+	if err != nil || poll1.IsError {
+		t.Fatalf("sync_inbox(job_id=7) running poll failed: res=%+v err=%v", poll1, err)
+	}
+	poll1Text := poll1.Content[0].(*sdkmcp.TextContent).Text
+	if !strings.Contains(poll1Text, `"finished":false`) {
+		t.Fatalf("expected finished:false while in flight, got: %s", poll1Text)
+	}
+
+	ready = true
+	poll2, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "sync_inbox",
+		Arguments: map[string]any{"job_id": 7},
+	})
+	if err != nil || poll2.IsError {
+		t.Fatalf("sync_inbox(job_id=7) completed poll failed: res=%+v err=%v", poll2, err)
+	}
+	poll2Text := poll2.Content[0].(*sdkmcp.TextContent).Text
+	if !strings.Contains(poll2Text, `"finished":true`) || !strings.Contains(poll2Text, `"success":true`) {
+		t.Fatalf("expected finished:true and success:true, got: %s", poll2Text)
+	}
+
+	listRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "list_inbox"})
+	if err != nil || listRes.IsError {
+		t.Fatalf("list_inbox after async sync failed: res=%+v err=%v", listRes, err)
+	}
+	listText := listRes.Content[0].(*sdkmcp.TextContent).Text
+	if !strings.Contains(listText, "art/hi-res.png") {
+		t.Fatalf("expected art/hi-res.png in list_inbox, got: %s", listText)
+	}
+}
