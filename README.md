@@ -1,6 +1,6 @@
 # workspace-mcp
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+**English** | [简体中文](README.zh-CN.md)
 
 A self-hosted control-plane Model Context Protocol (MCP) server written in Go for remote workspace engineering. Ships with a **zero-third-party built-in OAuth 2.0 Authorization Server** enabled by default, plus optional integration with external OIDC/OAuth IdPs or Cloudflare Access.
 

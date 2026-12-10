@@ -1,6 +1,6 @@
 # workspace-mcp
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | **简体中文**
 
 基于 Go 编写的自建远程工程控制面 MCP（Model Context Protocol）服务，面向个人开发与家庭服务器（如 NUC8 / NAS）场景。**默认内置零第三方依赖的自部署 OAuth 2.0 授权服务器**（安全兜底，开箱直连 Gemini 网页版等远端连接器），同时兼容外接第三方 OIDC/OAuth IdP 与 Cloudflare Access。
 

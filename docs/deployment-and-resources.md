@@ -1,5 +1,7 @@
 # 部署指南与资源占用预估
 
+[English](deployment-and-resources.en.md) | **简体中文**
+
 本文档提供 `workspace-mcp` 在家庭服务器（如 NUC8 / NAS）部署时的量化资源预算、推荐调优参数、**默认零第三方内置 OAuth 2.0 接入**、**外接第三方 IdP / Cloudflare Access 配置**、可选共享素材收件箱 Sidecar 配置与完整部署步骤（支持 **Docker Compose + DinD Sidecar** 与 **宿主机原生 `systemd`** 两种完整支持 `.devcontainer` 的方案）。
 
 ## 1. 组件资源占用预估
