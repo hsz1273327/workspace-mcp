@@ -1,0 +1,593 @@
+package subagent
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// ReviewWorktreeDirName is the hidden directory under workspace.root used for isolated
+	// detached git worktrees during branch/PR code reviews (visible to both direct and DinD modes).
+	ReviewWorktreeDirName = ".workspace-mcp-review"
+
+	maxChangeSummaryBytes = 16 * 1024 // 16 KiB cap for git diff --stat / tracked file inventory
+	gitPrepTimeout        = 60 * time.Second
+)
+
+// ReviewMode selects between change-focused diff review and whole-repository (or subtree) full audit.
+type ReviewMode string
+
+const (
+	ReviewModeDiff ReviewMode = "diff"
+	ReviewModeFull ReviewMode = "full"
+)
+
+// DefaultDiffReviewPrompt is the default instruction template used for diff-mode code reviews
+// when neither subagent.review_prompt nor subagent.review_prompt_file is configured.
+const DefaultDiffReviewPrompt = `You are an independent, read-only senior code reviewer running inside the target repository.
+Inspect the changed files and their surrounding codebase directly using your read-only tools (read, grep, find, ls) to verify callers, types, error paths, concurrency, security boundaries, and tests.
+
+Review checklist & output format:
+1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
+2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+3. Respond concisely using this exact structure:
+   - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
+   - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
+   - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.`
+
+// DefaultFullReviewPrompt is the default instruction template used for full-repository audits
+// when neither subagent.full_review_prompt nor subagent.full_review_prompt_file is configured.
+const DefaultFullReviewPrompt = `You are an independent, read-only senior code reviewer running inside the target repository.
+Perform a comprehensive, read-only full-codebase audit using your read-only tools (read, grep, find, ls). Systematically inspect architecture boundaries, security/authz controls, concurrency/lifecycle safety, error handling, resource leaks, and test coverage across the repository.
+
+Review checklist & output format:
+1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
+2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+3. Respond concisely using this exact structure:
+   - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
+   - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
+   - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.`
+
+func resolveReviewPromptTemplate(inline, filePath, fallback, fileField string) (string, error) {
+	if p := strings.TrimSpace(filePath); p != "" {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return "", fmt.Errorf("read %s %q: %w", fileField, p, err)
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" {
+			return "", fmt.Errorf("%s %q is empty", fileField, p)
+		}
+		return trimmed, nil
+	}
+	if t := strings.TrimSpace(inline); t != "" {
+		return t, nil
+	}
+	return fallback, nil
+}
+
+// NormalizeReviewMode validates and normalizes a review mode string (defaults to "diff").
+func NormalizeReviewMode(raw string) (ReviewMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(ReviewModeDiff):
+		return ReviewModeDiff, nil
+	case string(ReviewModeFull):
+		return ReviewModeFull, nil
+	default:
+		return "", fmt.Errorf("invalid review mode %q (must be \"diff\" or \"full\")", raw)
+	}
+}
+
+// GitCommandHelper optionally injects control-plane git credentials and redacts secrets.
+// Implemented by task.Manager (or nil when no extra git credentials are needed).
+type GitCommandHelper interface {
+	PrepareGitCommand(baseEnv []string, args []string) (env []string, finalArgs []string)
+	RedactControlSecrets(raw []byte) []byte
+}
+
+// ReviewPrepareOptions describes which repository and ref range to prepare for code review.
+type ReviewPrepareOptions struct {
+	Mode     string // "diff" (default) or "full"
+	Project  string
+	RepoRoot string
+	BaseRef  string
+	HeadRef  string
+	Paths    []string
+	Focus    string
+	Fetch    bool
+	Git      GitCommandHelper
+}
+
+// PreparedReview holds the isolated review working directory (or current repo working tree),
+// resolved git metadata, built-in review prompt, and an idempotent cleanup hook.
+type PreparedReview struct {
+	Mode          ReviewMode
+	Project       string
+	RepoRoot      string
+	ReviewWorkDir string
+	BaseRef       string
+	HeadRef       string
+	Isolated      bool
+	ChangeSummary string
+	Prompt        string
+	Cleanup       func()
+}
+
+// ReviewResult extends RunResult with resolved review target metadata.
+type ReviewResult struct {
+	Mode         ReviewMode `json:"mode"`
+	Project      string     `json:"project,omitempty"`
+	BaseRef      string     `json:"base_ref,omitempty"`
+	HeadRef      string   `json:"head_ref,omitempty"`
+	Isolated     bool     `json:"isolated"`
+	ExitCode     int      `json:"exit_code"`
+	FinalText    string   `json:"final_text"`
+	StopReason   string   `json:"stop_reason,omitempty"`
+	ErrorMessage string   `json:"error_message,omitempty"`
+	ToolCalls    []string `json:"tool_calls,omitempty"`
+	DurationMs   int64    `json:"duration_ms"`
+	TimedOut     bool     `json:"timed_out"`
+}
+
+// ValidateGitRef rejects empty or unsafe git ref names that could inject CLI flags or invalid rev syntax.
+func ValidateGitRef(ref, field string) error {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("invalid %s %q: cannot start with '-'", field, ref)
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n\x00~^:?*[\\") || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "@{") {
+		return fmt.Errorf("invalid %s %q", field, ref)
+	}
+	return nil
+}
+
+// ValidateReviewPaths ensures optional path filters are clean repository-relative paths without traversal.
+func ValidateReviewPaths(paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(p, "-") || filepath.IsAbs(p) || strings.ContainsAny(p, "\r\n\x00") {
+			return nil, fmt.Errorf("invalid review path %q", raw)
+		}
+		cleaned := filepath.ToSlash(filepath.Clean(p))
+		if cleaned == ".." || strings.HasPrefix(cleaned, "../") || cleaned == "." {
+			return nil, fmt.Errorf("invalid review path %q", raw)
+		}
+		out = append(out, cleaned)
+	}
+	return out, nil
+}
+
+// PrepareReview prepares the review checkout and assembles workspace-mcp's built-in review prompt.
+// When HeadRef is specified (other than empty/"HEAD"), an isolated detached git worktree is created
+// under <workspaceRoot>/.workspace-mcp-review/<id> so the developer's working tree is never modified.
+// Callers must always invoke PreparedReview.Cleanup() when the review finishes.
+func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (*PreparedReview, error) {
+	if e == nil {
+		return nil, errors.New("subagent engine is not enabled")
+	}
+	mode, err := NormalizeReviewMode(opts.Mode)
+	if err != nil {
+		return nil, err
+	}
+	repoRoot := strings.TrimSpace(opts.RepoRoot)
+	if repoRoot == "" {
+		return nil, errors.New("repo_root is required for code review")
+	}
+	baseRef := strings.TrimSpace(opts.BaseRef)
+	if mode == ReviewModeFull {
+		// Full-repository audit inspects the target checkout directly rather than a base_ref diff.
+		baseRef = ""
+	}
+	headRef := strings.TrimSpace(opts.HeadRef)
+	if err := ValidateGitRef(baseRef, "base_ref"); err != nil {
+		return nil, err
+	}
+	if err := ValidateGitRef(headRef, "head_ref"); err != nil {
+		return nil, err
+	}
+	cleanPaths, err := ValidateReviewPaths(opts.Paths)
+	if err != nil {
+		return nil, err
+	}
+
+	prepCtx, cancel := context.WithTimeout(ctx, gitPrepTimeout)
+	defer cancel()
+
+	// Optionally fetch requested refs from origin so CI/PR reviews see the latest remote commits.
+	if opts.Fetch {
+		for _, rawRef := range []string{baseRef, headRef} {
+			if rawRef == "" || strings.EqualFold(rawRef, "HEAD") {
+				continue
+			}
+			refSpec := buildFetchRefspec(rawRef)
+			if _, fetchErr := e.runGit(prepCtx, repoRoot, opts.Git, "fetch", "--no-tags", "origin", refSpec); fetchErr != nil {
+				// Fallback to plain ref fetch (e.g. tags or raw commit SHAs).
+				if refSpec != rawRef {
+					_, fetchErr = e.runGit(prepCtx, repoRoot, opts.Git, "fetch", "--no-tags", "origin", rawRef)
+				}
+				if fetchErr != nil && !e.gitRefExists(prepCtx, repoRoot, opts.Git, rawRef, true) {
+					return nil, fmt.Errorf("fetch git ref %q: %w", rawRef, fetchErr)
+				}
+			}
+		}
+	}
+
+	resolvedBase := ""
+	if baseRef != "" {
+		resolvedBase, err = e.resolveGitRef(prepCtx, repoRoot, opts.Git, baseRef, opts.Fetch)
+		if err != nil {
+			return nil, fmt.Errorf("resolve base_ref %q: %w", baseRef, err)
+		}
+	}
+
+	reviewWorkDir := repoRoot
+	resolvedHead := "HEAD"
+	isolated := false
+	cleanup := func() {}
+
+	if headRef != "" && !strings.EqualFold(headRef, "HEAD") {
+		resolvedHead, err = e.resolveGitRef(prepCtx, repoRoot, opts.Git, headRef, opts.Fetch)
+		if err != nil {
+			return nil, fmt.Errorf("resolve head_ref %q: %w", headRef, err)
+		}
+
+		wtBase := filepath.Join(e.workspaceRoot, ReviewWorktreeDirName)
+		if e.workspaceRoot == "" {
+			wtBase = filepath.Join(os.TempDir(), ReviewWorktreeDirName)
+		}
+		if err := os.MkdirAll(wtBase, 0o755); err != nil {
+			return nil, fmt.Errorf("create review worktree base dir: %w", err)
+		}
+		wtDir := filepath.Join(wtBase, fmt.Sprintf("rev-%d-%d", e.runSeq.Add(1), time.Now().UnixNano()))
+		if _, err := e.runGit(prepCtx, repoRoot, opts.Git, "worktree", "add", "--detach", wtDir, resolvedHead); err != nil {
+			_ = os.RemoveAll(wtDir)
+			return nil, fmt.Errorf("create isolated review worktree for %q: %w", headRef, err)
+		}
+		reviewWorkDir = wtDir
+		isolated = true
+
+		var cleanupOnce sync.Once
+		cleanup = func() {
+			cleanupOnce.Do(func() {
+				rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer rmCancel()
+				_, _ = e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "remove", "--force", wtDir)
+				_ = os.RemoveAll(wtDir)
+			})
+		}
+	}
+
+	var summary string
+	if mode == ReviewModeFull {
+		summary, err = e.collectFullRepoInventory(prepCtx, reviewWorkDir, opts.Git, cleanPaths)
+	} else {
+		summary, err = e.collectChangeSummary(prepCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, cleanPaths)
+	}
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+
+	template := e.diffReviewPrompt
+	if mode == ReviewModeFull {
+		template = e.fullReviewPrompt
+	}
+	prompt := BuildReviewPrompt(ReviewPromptInput{
+		Mode:          mode,
+		Template:      template,
+		Project:       strings.TrimSpace(opts.Project),
+		BaseRef:       baseRef,
+		HeadRef:       headRef,
+		Isolated:      isolated,
+		Paths:         cleanPaths,
+		Focus:         strings.TrimSpace(opts.Focus),
+		ChangeSummary: summary,
+	})
+
+	return &PreparedReview{
+		Mode:          mode,
+		Project:       strings.TrimSpace(opts.Project),
+		RepoRoot:      repoRoot,
+		ReviewWorkDir: reviewWorkDir,
+		BaseRef:       baseRef,
+		HeadRef:       headRef,
+		Isolated:      isolated,
+		ChangeSummary: summary,
+		Prompt:        prompt,
+		Cleanup:       cleanup,
+	}, nil
+}
+
+// ReviewPromptInput holds structured metadata for assembling workspace-mcp's built-in review prompt.
+type ReviewPromptInput struct {
+	Mode          ReviewMode
+	Template      string
+	Project       string
+	BaseRef       string
+	HeadRef       string
+	Isolated      bool
+	Paths         []string
+	Focus         string
+	ChangeSummary string
+}
+
+// BuildReviewPrompt constructs workspace-mcp's built-in adversarial code review instructions.
+// Callers only provide repository/branch metadata and optional focus; pi inspects the full
+// checked-out repository directly using its read-only tools (read, grep, find, ls).
+func BuildReviewPrompt(in ReviewPromptInput) string {
+	mode := in.Mode
+	if mode == "" {
+		mode = ReviewModeDiff
+	}
+	template := strings.TrimSpace(in.Template)
+	if template == "" {
+		if mode == ReviewModeFull {
+			template = DefaultFullReviewPrompt
+		} else {
+			template = DefaultDiffReviewPrompt
+		}
+	}
+	var b strings.Builder
+	b.WriteString(template)
+	b.WriteString("\n\n## Review Target\n")
+	fmt.Fprintf(&b, "- Review Mode: %s\n", mode)
+	if in.Project != "" {
+		fmt.Fprintf(&b, "- Repository: %s\n", in.Project)
+	}
+	if mode == ReviewModeFull {
+		if in.HeadRef != "" {
+			fmt.Fprintf(&b, "- Target Ref: %s (full repository audit)\n", in.HeadRef)
+		} else {
+			b.WriteString("- Scope: Full repository (current checkout)\n")
+		}
+	} else {
+		if in.BaseRef != "" && in.HeadRef != "" {
+			fmt.Fprintf(&b, "- Diff Range: %s...%s\n", in.BaseRef, in.HeadRef)
+		} else if in.BaseRef != "" {
+			fmt.Fprintf(&b, "- Base Ref: %s (comparing against current HEAD / working tree)\n", in.BaseRef)
+		} else if in.HeadRef != "" {
+			fmt.Fprintf(&b, "- Head Ref: %s\n", in.HeadRef)
+		} else {
+			b.WriteString("- Scope: Current working tree / recent changes\n")
+		}
+	}
+	if len(in.Paths) > 0 {
+		fmt.Fprintf(&b, "- Restricted Paths: %s\n", strings.Join(in.Paths, ", "))
+	}
+	if in.Focus != "" {
+		fmt.Fprintf(&b, "- Review Focus: %s\n", in.Focus)
+	}
+
+	if strings.TrimSpace(in.ChangeSummary) != "" {
+		if mode == ReviewModeFull {
+			b.WriteString("\n## Repository Tracked Files Inventory\n```\n")
+		} else {
+			b.WriteString("\n## Changed Files Summary (git)\n```\n")
+		}
+		b.WriteString(strings.TrimSpace(in.ChangeSummary))
+		b.WriteString("\n```\n")
+	}
+
+	return b.String()
+}
+
+// RunReview executes a synchronous read-only code review for prep.
+func (e *Engine) RunReview(ctx context.Context, prep *PreparedReview, model, provider string, timeout time.Duration) (*ReviewResult, error) {
+	if prep == nil {
+		return nil, errors.New("prepared review cannot be nil")
+	}
+	res, err := e.Run(ctx, RunRequest{
+		Mode:     ModeReview,
+		WorkDir:  prep.ReviewWorkDir,
+		Prompt:   prep.Prompt,
+		Model:    model,
+		Provider: provider,
+		Timeout:  timeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &ReviewResult{
+		Mode:         prep.Mode,
+		Project:      prep.Project,
+		BaseRef:      prep.BaseRef,
+		HeadRef:      prep.HeadRef,
+		Isolated:     prep.Isolated,
+		ExitCode:     res.ExitCode,
+		FinalText:    res.FinalText,
+		StopReason:   res.StopReason,
+		ErrorMessage: res.ErrorMessage,
+		ToolCalls:    res.ToolCalls,
+		DurationMs:   res.DurationMs,
+		TimedOut:     res.TimedOut,
+	}, nil
+}
+
+func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string) (string, error) {
+	var sections []string
+
+	if resolvedBase != "" {
+		rangeSpec := resolvedBase + "..." + resolvedHead
+		if !isolated {
+			rangeSpec = resolvedBase + "...HEAD"
+		}
+		args := []string{"diff", "--name-status", "--stat", rangeSpec}
+		if len(paths) > 0 {
+			args = append(args, "--")
+			args = append(args, paths...)
+		}
+		out, err := e.runGit(ctx, workDir, gitHelper, args...)
+		if err != nil {
+			// Fallback to two-dot diff when there is no common merge-base (e.g. shallow clone).
+			args[3] = strings.Replace(rangeSpec, "...", "..", 1)
+			out, err = e.runGit(ctx, workDir, gitHelper, args...)
+			if err != nil {
+				return "", fmt.Errorf("compute git diff summary: %w", err)
+			}
+		}
+		if s := strings.TrimSpace(out); s != "" {
+			sections = append(sections, s)
+		}
+	}
+
+	if !isolated {
+		statusArgs := []string{"status", "--short"}
+		if len(paths) > 0 {
+			statusArgs = append(statusArgs, "--")
+			statusArgs = append(statusArgs, paths...)
+		}
+		if stOut, err := e.runGit(ctx, workDir, gitHelper, statusArgs...); err == nil && strings.TrimSpace(stOut) != "" {
+			sections = append(sections, "Working tree status:\n"+strings.TrimSpace(stOut))
+		}
+		if resolvedBase == "" {
+			diffArgs := []string{"diff", "--stat", "HEAD"}
+			if len(paths) > 0 {
+				diffArgs = append(diffArgs, "--")
+				diffArgs = append(diffArgs, paths...)
+			}
+			if dOut, err := e.runGit(ctx, workDir, gitHelper, diffArgs...); err == nil && strings.TrimSpace(dOut) != "" {
+				sections = append(sections, "Uncommitted diff stat:\n"+strings.TrimSpace(dOut))
+			}
+		}
+	}
+
+	if len(sections) == 0 && resolvedBase == "" {
+		// Fallback to latest commit summary when reviewing a clean branch with no base_ref.
+		if showOut, err := e.runGit(ctx, workDir, gitHelper, "show", "--stat", "--oneline", "-n", "1", "HEAD"); err == nil && strings.TrimSpace(showOut) != "" {
+			sections = append(sections, "Latest commit:\n"+strings.TrimSpace(showOut))
+		}
+	}
+
+	combined := strings.Join(sections, "\n\n")
+	if len(combined) > maxChangeSummaryBytes {
+		combined = combined[:maxChangeSummaryBytes] + "\n... [summary truncated]"
+	}
+	return combined, nil
+}
+
+func buildFetchRefspec(ref string) string {
+	if strings.HasPrefix(ref, "refs/") || strings.HasPrefix(ref, "origin/") || isHexSHA(ref) {
+		return ref
+	}
+	return "+refs/heads/" + ref + ":refs/remotes/origin/" + ref
+}
+
+func isHexSHA(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) resolveGitRef(ctx context.Context, repoRoot string, gitHelper GitCommandHelper, ref string, preferOrigin bool) (string, error) {
+	var candidates []string
+	if !strings.HasPrefix(ref, "refs/") && !strings.HasPrefix(ref, "origin/") && !isHexSHA(ref) {
+		if preferOrigin {
+			candidates = []string{"origin/" + ref, ref}
+		} else {
+			candidates = []string{ref, "origin/" + ref}
+		}
+	} else {
+		candidates = []string{ref}
+	}
+	var lastErr error
+	for _, cand := range candidates {
+		out, err := e.runGit(ctx, repoRoot, gitHelper, "rev-parse", "--verify", "--quiet", cand+"^{commit}")
+		if err == nil && strings.TrimSpace(out) != "" {
+			return strings.TrimSpace(out), nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("ref not found")
+	}
+	return "", lastErr
+}
+
+func (e *Engine) gitRefExists(ctx context.Context, repoRoot string, gitHelper GitCommandHelper, ref string, preferOrigin bool) bool {
+	if strings.TrimSpace(ref) == "" {
+		return false
+	}
+	_, err := e.resolveGitRef(ctx, repoRoot, gitHelper, ref, preferOrigin)
+	return err == nil
+}
+
+func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHelper, args ...string) (string, error) {
+	baseEnv := e.output.FilterEnv(os.Environ())
+	finalArgs := args
+	cmdEnv := baseEnv
+	if gitHelper != nil {
+		cmdEnv, finalArgs = gitHelper.PrepareGitCommand(baseEnv, args)
+	}
+	// Always trust repository directory on control plane.
+	withSafe := make([]string, 0, len(finalArgs)+2)
+	withSafe = append(withSafe, "-c", "safe.directory=*")
+	withSafe = append(withSafe, finalArgs...)
+
+	cmd := exec.CommandContext(ctx, "git", withSafe...)
+	cmd.Dir = dir
+	cmd.Env = cmdEnv
+
+	var outBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
+	err := cmd.Run()
+
+	clean := outBuf.Bytes()
+	if gitHelper != nil {
+		clean = gitHelper.RedactControlSecrets(clean)
+	}
+	clean = e.RedactSecrets(clean)
+	if err != nil {
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(clean)))
+	}
+	return string(clean), nil
+}
+
+func (e *Engine) collectFullRepoInventory(ctx context.Context, workDir string, gitHelper GitCommandHelper, paths []string) (string, error) {
+	args := []string{"ls-files"}
+	if len(paths) > 0 {
+		args = append(args, "--")
+		args = append(args, paths...)
+	}
+	out, err := e.runGit(ctx, workDir, gitHelper, args...)
+	if err != nil {
+		return "", fmt.Errorf("list repository files for full review: %w", err)
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return "(no tracked files matched)", nil
+	}
+	lines := strings.Split(trimmed, "\n")
+	header := fmt.Sprintf("Total tracked files: %d\n", len(lines))
+	combined := header + trimmed
+	if len(combined) > maxChangeSummaryBytes {
+		combined = combined[:maxChangeSummaryBytes] + "\n... [inventory truncated; use find/ls/grep to explore remaining files]"
+	}
+	return combined, nil
+}

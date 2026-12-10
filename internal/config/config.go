@@ -289,9 +289,13 @@ type SubagentConfig struct {
 	DefaultTimeout     Duration                 `json:"default_timeout"`
 	MaxTimeout         Duration                 `json:"max_timeout"`
 	IdleTTL            Duration                 `json:"idle_ttl"`
-	ReviewEnabled      bool                     `json:"review_enabled"`
-	DispatchEnabled    bool                     `json:"dispatch_enabled"`
-	ReviewHTTP         SubagentReviewHTTPConfig `json:"review_http"`
+	ReviewEnabled        bool                     `json:"review_enabled"`
+	DispatchEnabled      bool                     `json:"dispatch_enabled"`
+	ReviewPrompt         string                   `json:"review_prompt"`
+	ReviewPromptFile     string                   `json:"review_prompt_file"`
+	FullReviewPrompt     string                   `json:"full_review_prompt"`
+	FullReviewPromptFile string                   `json:"full_review_prompt_file"`
+	ReviewHTTP           SubagentReviewHTTPConfig `json:"review_http"`
 }
 
 // SubagentReviewHTTPConfig controls the optional standalone POST /v1/review HTTP endpoint
@@ -806,6 +810,18 @@ func applyEnvOverrides(cfg *Config) {
 		if b, err := strconv.ParseBool(v); err == nil {
 			cfg.Subagent.DispatchEnabled = b
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT")); v != "" {
+		cfg.Subagent.ReviewPrompt = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT_FILE")); v != "" {
+		cfg.Subagent.ReviewPromptFile = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT")); v != "" {
+		cfg.Subagent.FullReviewPrompt = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT_FILE")); v != "" {
+		cfg.Subagent.FullReviewPromptFile = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
@@ -1521,7 +1537,8 @@ func parseSimpleYAML(input string) (map[string]any, error) {
 	}
 	stack := []frame{{indent: -1, m: root}}
 
-	for lineNo, rawLine := range lines {
+	for lineNo := 0; lineNo < len(lines); lineNo++ {
+		rawLine := lines[lineNo]
 		line := stripYAMLComment(rawLine)
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -1564,16 +1581,58 @@ func parseSimpleYAML(input string) (map[string]any, error) {
 			return nil, fmt.Errorf("line %d: cannot add key %q inside list", lineNo+1, key)
 		}
 
-		if valPart == "" {
+		switch valPart {
+		case "|", "|-":
+			blockVal, nextIdx := parseYAMLLiteralBlock(lines, lineNo+1, indent, valPart == "|")
+			top.m[key] = blockVal
+			lineNo = nextIdx - 1
+		case "":
 			child := map[string]any{}
 			top.m[key] = child
 			stack = append(stack, frame{indent: indent, m: child, key: key, parent: top.m})
-		} else {
+		default:
 			top.m[key] = parseYAMLScalar(valPart)
 		}
 	}
 
 	return root, nil
+}
+
+
+func parseYAMLLiteralBlock(lines []string, startIdx, parentIndent int, keepTrailingNewline bool) (string, int) {
+	blockIndent := -1
+	var collected []string
+	i := startIdx
+	for ; i < len(lines); i++ {
+		raw := strings.TrimSuffix(lines[i], "\r")
+		if strings.TrimSpace(raw) == "" {
+			collected = append(collected, "")
+			continue
+		}
+		ind := countLeadingSpaces(raw)
+		if ind <= parentIndent {
+			break
+		}
+		if blockIndent < 0 {
+			blockIndent = ind
+		}
+		strip := blockIndent
+		if ind < strip {
+			strip = ind
+		}
+		collected = append(collected, raw[strip:])
+	}
+	for len(collected) > 0 && collected[len(collected)-1] == "" {
+		collected = collected[:len(collected)-1]
+	}
+	if len(collected) == 0 {
+		return "", i
+	}
+	out := strings.Join(collected, "\n")
+	if keepTrailingNewline {
+		out += "\n"
+	}
+	return out, i
 }
 
 func stripYAMLComment(line string) string {
@@ -2016,6 +2075,34 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 	}
 	if sd := strings.TrimSpace(s.SessionDir); sd != "" && !filepath.IsAbs(sd) {
 		return fmt.Errorf("subagent.session_dir %q must be an absolute path", s.SessionDir)
+	}
+	if strings.ContainsRune(s.ReviewPrompt, '\x00') {
+		return errors.New("subagent.review_prompt contains NUL byte")
+	}
+	if strings.ContainsRune(s.FullReviewPrompt, '\x00') {
+		return errors.New("subagent.full_review_prompt contains NUL byte")
+	}
+	if err := validateSingleLineNoNull(s.ReviewPromptFile, "subagent.review_prompt_file"); err != nil {
+		return err
+	}
+	if err := validateSingleLineNoNull(s.FullReviewPromptFile, "subagent.full_review_prompt_file"); err != nil {
+		return err
+	}
+	if rpf := strings.TrimSpace(s.ReviewPromptFile); rpf != "" {
+		if !filepath.IsAbs(rpf) {
+			return fmt.Errorf("subagent.review_prompt_file %q must be an absolute path", s.ReviewPromptFile)
+		}
+		if strings.TrimSpace(s.ReviewPrompt) != "" {
+			return errors.New("subagent.review_prompt and subagent.review_prompt_file are mutually exclusive")
+		}
+	}
+	if frpf := strings.TrimSpace(s.FullReviewPromptFile); frpf != "" {
+		if !filepath.IsAbs(frpf) {
+			return fmt.Errorf("subagent.full_review_prompt_file %q must be an absolute path", s.FullReviewPromptFile)
+		}
+		if strings.TrimSpace(s.FullReviewPrompt) != "" {
+			return errors.New("subagent.full_review_prompt and subagent.full_review_prompt_file are mutually exclusive")
+		}
 	}
 
 	if !s.ReviewEnabled && !s.DispatchEnabled && !s.ReviewHTTP.Enabled {

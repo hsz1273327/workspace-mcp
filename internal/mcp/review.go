@@ -1,0 +1,346 @@
+package mcp
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/subagent"
+	"github.com/hsz1273327/workspace-mcp/internal/task"
+)
+
+const maxReviewHTTPBodyBytes = 64 * 1024 // 64 KiB; requests pass repo/branch metadata, never raw diffs
+
+// ReviewCodeInput is the input schema for the dedicated read-only review_code MCP tool.
+type ReviewCodeInput struct {
+	Mode       string   `json:"mode,omitempty" jsonschema:"Review mode: \"diff\" (default; review branch/working-tree changes) or \"full\" (comprehensive full-repository or paths subtree audit)"`
+	Project    string   `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical <host>/<owner>/<repo> project ID; auto-derived from work_dir if omitted"`
+	WorkDir    string   `json:"work_dir,omitempty" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo> (defaults to project if omitted)"`
+	BaseRef    string   `json:"base_ref,omitempty" jsonschema:"Optional base branch or commit ref to compare against (e.g. master or main)"`
+	HeadRef    string   `json:"head_ref,omitempty" jsonschema:"Optional feature/PR branch or commit ref to review in an isolated detached worktree (omitted reviews the current working tree / HEAD)"`
+	Paths      []string `json:"paths,omitempty" jsonschema:"Optional repository-relative path filters to scope the review"`
+	Focus      string   `json:"focus,omitempty" jsonschema:"Optional short review focus hint (e.g. concurrency, auth, migrations); the full review prompt is built into workspace-mcp"`
+	Fetch      bool     `json:"fetch,omitempty" jsonschema:"Fetch base_ref/head_ref from origin before creating the isolated review worktree (default false)"`
+	Model      string   `json:"model,omitempty" jsonschema:"Optional model override for this review run"`
+	Provider   string   `json:"provider,omitempty" jsonschema:"Optional provider override for this review run"`
+	Background bool     `json:"background,omitempty" jsonschema:"Run code review asynchronously as a background task returning task_id for poll_bg/wait_bg/kill_bg"`
+	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (bounded by subagent.max_timeout)"`
+}
+
+// ReviewHTTPRequest is the JSON request body accepted by optional POST /v1/review for CI integration.
+type ReviewHTTPRequest struct {
+	Mode       string   `json:"mode,omitempty"`
+	Project    string   `json:"project,omitempty"`
+	RepoURL    string   `json:"repo_url,omitempty"`
+	BaseRef    string   `json:"base_ref,omitempty"`
+	HeadRef    string   `json:"head_ref,omitempty"`
+	Paths      []string `json:"paths,omitempty"`
+	Focus      string   `json:"focus,omitempty"`
+	Fetch      *bool    `json:"fetch,omitempty"`
+	Model      string   `json:"model,omitempty"`
+	Provider   string   `json:"provider,omitempty"`
+	TimeoutSec int      `json:"timeout_sec,omitempty"`
+}
+
+func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
+	if deps.Subagent == nil || deps.Config == nil || !deps.Config.Subagent.ReviewEnabled {
+		return
+	}
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        security.ToolReviewCode,
+		Description: "Run an independent, strict read-only code review using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's built-in review prompt. Pass project/work_dir and optional base_ref/head_ref (no raw diff needed); supports sync or background execution.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input ReviewCodeInput) (*sdkmcp.CallToolResult, any, error) {
+		target := strings.TrimSpace(input.WorkDir)
+		if target == "" {
+			target = strings.TrimSpace(input.Project)
+		}
+		if target == "" {
+			return nil, nil, errors.New("either work_dir or project is required")
+		}
+
+		projectID, repoRoot, err := deps.Workspace.ResolveRepoRoot(target)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := authorizeProjectID(ctx, authz, projectID); err != nil {
+			return nil, nil, err
+		}
+		if _, statErr := os.Stat(repoRoot); statErr != nil {
+			return nil, nil, fmt.Errorf("repository %q is not present locally: %w", projectID, statErr)
+		}
+
+		prepReview, err := deps.Subagent.PrepareReview(ctx, subagent.ReviewPrepareOptions{
+			Mode:     input.Mode,
+			Project:  projectID,
+			RepoRoot: repoRoot,
+			BaseRef:  input.BaseRef,
+			HeadRef:  input.HeadRef,
+			Paths:    input.Paths,
+			Focus:    input.Focus,
+			Fetch:    input.Fetch,
+			Git:      deps.Tasks,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+
+		timeout := time.Duration(input.TimeoutSec) * time.Second
+		if input.Background {
+			bgInfo, bgErr := startBackgroundReview(deps, prepReview, input.Model, input.Provider, timeout)
+			if bgErr != nil {
+				prepReview.Cleanup()
+				return nil, nil, bgErr
+			}
+			return jsonToolResult(map[string]any{
+				"task_id":    bgInfo.ID,
+				"mode":       prepReview.Mode,
+				"project":    projectID,
+				"base_ref":   prepReview.BaseRef,
+				"head_ref":   prepReview.HeadRef,
+				"isolated":   prepReview.Isolated,
+				"background": true,
+				"status":     bgInfo.Status,
+				"log_path":   bgInfo.LogPath,
+			})
+		}
+
+		defer prepReview.Cleanup()
+		res, err := deps.Subagent.RunReview(ctx, prepReview, input.Model, input.Provider, timeout)
+		if err != nil {
+			return nil, nil, err
+		}
+		return jsonToolResult(res)
+	})
+}
+
+func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
+	var prepCmd *subagent.PreparedCommand
+	label := fmt.Sprintf("review_code[%s] (%s)", prepReview.Mode, prepReview.Project)
+	if prepReview.Mode == subagent.ReviewModeDiff && (prepReview.BaseRef != "" || prepReview.HeadRef != "") {
+		label = fmt.Sprintf("review_code[diff] (%s %s...%s)", prepReview.Project, prepReview.BaseRef, prepReview.HeadRef)
+	}
+
+	return deps.Tasks.StartExternalBG(task.ExternalBGOptions{
+		IDPrefix:     "rev",
+		Project:      prepReview.Project,
+		RepoRoot:     prepReview.RepoRoot,
+		WorkDir:      prepReview.ReviewWorkDir,
+		CommandLabel: label,
+		Timeout:      timeout,
+		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
+			pc, err := deps.Subagent.PrepareCommand(taskCtx, subagent.RunRequest{
+				Mode:     subagent.ModeReview,
+				WorkDir:  prepReview.ReviewWorkDir,
+				Prompt:   prepReview.Prompt,
+				Model:    model,
+				Provider: provider,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			prepCmd = pc
+			return pc.Cmd, pc.Cancel, nil
+		},
+		Redact: deps.Subagent.RedactSecrets,
+		OnComplete: func(_ task.BGStatus) {
+			if prepCmd != nil {
+				prepCmd.Release()
+			}
+			prepReview.Cleanup()
+		},
+	})
+}
+
+// NewReviewHTTPHandler constructs the optional standalone POST /v1/review HTTP handler
+// protected by an independent constant-time Bearer token from subagent.review_http.bearer_token_env.
+// Designed for GitHub Actions / Gitea Actions CI integration: callers pass project/repo_url +
+// base_ref/head_ref (never raw diffs); workspace-mcp clones/fetches as needed, creates an isolated
+// worktree, and runs read-only pi with its built-in review prompt.
+func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
+	if deps.Config == nil || deps.Subagent == nil || deps.Workspace == nil || deps.Tasks == nil {
+		return nil, errors.New("config, subagent engine, workspace service, and task manager are required for review HTTP API")
+	}
+	tokenEnv := strings.TrimSpace(deps.Config.Subagent.ReviewHTTP.BearerTokenEnv)
+	expectedToken := strings.TrimSpace(os.Getenv(tokenEnv))
+	if expectedToken == "" {
+		return nil, fmt.Errorf("subagent.review_http.bearer_token_env %q is not set or empty", tokenEnv)
+	}
+	expectedBytes := []byte(expectedToken)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed; use POST")
+			return
+		}
+
+		// Constant-time Bearer authentication
+		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+		const bearerPrefix = "Bearer "
+		if len(authHeader) <= len(bearerPrefix) || !strings.EqualFold(authHeader[:len(bearerPrefix)], bearerPrefix) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="workspace-mcp-review"`)
+			writeJSONError(w, http.StatusUnauthorized, "missing or invalid Authorization Bearer token")
+			return
+		}
+		provided := []byte(strings.TrimSpace(authHeader[len(bearerPrefix):]))
+		if subtle.ConstantTimeCompare(provided, expectedBytes) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="workspace-mcp-review"`)
+			writeJSONError(w, http.StatusUnauthorized, "invalid Bearer token")
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxReviewHTTPBodyBytes)
+		var req ReviewHTTPRequest
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request body: %v", err))
+			return
+		}
+		// Reject trailing garbage after the JSON object
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			writeJSONError(w, http.StatusBadRequest, "request body must contain a single JSON object")
+			return
+		}
+
+		projectID, repoRoot, statusCode, err := resolveOrCloneReviewRepo(r.Context(), deps, req)
+		if err != nil {
+			writeJSONError(w, statusCode, err.Error())
+			return
+		}
+
+		shouldFetch := true
+		if req.Fetch != nil {
+			shouldFetch = *req.Fetch
+		} else if strings.TrimSpace(req.BaseRef) == "" && strings.TrimSpace(req.HeadRef) == "" {
+			shouldFetch = false
+		}
+
+		prepReview, err := deps.Subagent.PrepareReview(r.Context(), subagent.ReviewPrepareOptions{
+			Mode:     req.Mode,
+			Project:  projectID,
+			RepoRoot: repoRoot,
+			BaseRef:  req.BaseRef,
+			HeadRef:  req.HeadRef,
+			Paths:    req.Paths,
+			Focus:    req.Focus,
+			Fetch:    shouldFetch,
+			Git:      deps.Tasks,
+		})
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		defer prepReview.Cleanup()
+
+		timeout := time.Duration(req.TimeoutSec) * time.Second
+		effDeadline := timeout
+		if effDeadline <= 0 {
+			effDeadline = deps.Config.Subagent.DefaultTimeout.Duration
+		}
+		if maxT := deps.Config.Subagent.MaxTimeout.Duration; maxT > 0 && effDeadline > maxT {
+			effDeadline = maxT
+		}
+		if effDeadline > 0 {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(effDeadline + 15*time.Second))
+		}
+		res, err := deps.Subagent.RunReview(r.Context(), prepReview, req.Model, req.Provider, timeout)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(res)
+	}), nil
+}
+
+func resolveOrCloneReviewRepo(ctx context.Context, deps Dependencies, req ReviewHTTPRequest) (string, string, int, error) {
+	project := strings.TrimSpace(req.Project)
+	repoURL := strings.TrimSpace(req.RepoURL)
+	if project == "" && repoURL == "" {
+		return "", "", http.StatusBadRequest, errors.New("either project or repo_url is required")
+	}
+
+	if project != "" {
+		projectID, repoRoot, err := deps.Workspace.ResolveRepoRoot(project)
+		if err == nil {
+			if repoURL != "" {
+				urlProj, urlErr := task.ResolveCloneProjectID(task.CloneRepoOptions{
+					URL:         repoURL,
+					HostAliases: deps.Config.Workspace.HostAliases,
+				})
+				if urlErr != nil {
+					return "", "", http.StatusBadRequest, urlErr
+				}
+				if urlProj != projectID {
+					return "", "", http.StatusBadRequest, fmt.Errorf("project %q does not match repo_url target %q", projectID, urlProj)
+				}
+			}
+			if _, statErr := os.Stat(repoRoot); statErr == nil {
+				return projectID, repoRoot, http.StatusOK, nil
+			}
+			// Not cloned yet: if repo_url is supplied (or canonical host/owner/repo can be cloned), clone below.
+			if repoURL == "" {
+				parts := strings.Split(projectID, "/")
+				if len(parts) == 3 {
+					repoURL = "https://" + projectID + ".git"
+				}
+			}
+		} else if repoURL == "" {
+			return "", "", http.StatusForbidden, err
+		}
+	}
+
+	cloneOpts := task.CloneRepoOptions{
+		URL:         repoURL,
+		HostAliases: deps.Config.Workspace.HostAliases,
+	}
+	targetProj, err := task.ResolveCloneProjectID(cloneOpts)
+	if err != nil {
+		return "", "", http.StatusBadRequest, err
+	}
+	if !deps.Workspace.IsProjectAllowed(targetProj) {
+		return "", "", http.StatusForbidden, fmt.Errorf("project %q is not in allowed_projects", targetProj)
+	}
+
+	// If already cloned locally, reuse it directly.
+	if existingID, existingRoot, resErr := deps.Workspace.ResolveRepoRoot(targetProj); resErr == nil {
+		if _, statErr := os.Stat(existingRoot); statErr == nil {
+			return existingID, existingRoot, http.StatusOK, nil
+		}
+	}
+
+	cloneRes, err := deps.Tasks.CloneRepoWithOptions(ctx, cloneOpts)
+	if err != nil {
+		return "", "", http.StatusBadGateway, fmt.Errorf("clone repository %q for review: %w", targetProj, err)
+	}
+	if cloneRes.ExitCode != 0 || cloneRes.TimedOut {
+		return "", "", http.StatusBadGateway, fmt.Errorf("clone repository %q failed (exit=%d): %s", targetProj, cloneRes.ExitCode, cloneRes.Output)
+	}
+	return cloneRes.Project, cloneRes.WorkDir, http.StatusOK, nil
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}

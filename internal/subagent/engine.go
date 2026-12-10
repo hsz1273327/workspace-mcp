@@ -84,6 +84,9 @@ type Engine struct {
 	apiKeyVals  map[string]string // resolved at startup; never exposed to run_bash/run_python/DevContainer
 	secrets     []string          // sorted longest-first for redaction
 
+	diffReviewPrompt string
+	fullReviewPrompt string
+
 	runSeq atomic.Uint64
 
 	// Lock ordering: always acquire containerMu before mu if both are needed.
@@ -159,6 +162,15 @@ func NewEngine(cfg config.SubagentConfig, workspaceRoot string, output *security
 		output = security.NewOutputProcessor("", 32768, []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"})
 	}
 
+	diffPrompt, err := resolveReviewPromptTemplate(cfg.ReviewPrompt, cfg.ReviewPromptFile, DefaultDiffReviewPrompt, "subagent.review_prompt_file")
+	if err != nil {
+		return nil, err
+	}
+	fullPrompt, err := resolveReviewPromptTemplate(cfg.FullReviewPrompt, cfg.FullReviewPromptFile, DefaultFullReviewPrompt, "subagent.full_review_prompt_file")
+	if err != nil {
+		return nil, err
+	}
+
 	return &Engine{
 		cfg:           cfg,
 		runtime:       rt,
@@ -168,8 +180,10 @@ func NewEngine(cfg config.SubagentConfig, workspaceRoot string, output *security
 		binary:        bin,
 		output:        output,
 		apiKeyNames:   apiNames,
-		apiKeyVals:    apiVals,
-		secrets:       secrets,
+		apiKeyVals:       apiVals,
+		secrets:          secrets,
+		diffReviewPrompt: diffPrompt,
+		fullReviewPrompt: fullPrompt,
 	}, nil
 }
 

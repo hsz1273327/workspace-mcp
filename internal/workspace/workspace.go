@@ -115,6 +115,30 @@ func (s *Service) ResolvePathProject(target string) (string, error) {
 	return s.guard.ProjectID(resolved), nil
 }
 
+// IsProjectAllowed reports whether a canonical "<host>/<owner>/<repo>" project ID
+// is permitted by workspace.allowed_projects.
+func (s *Service) IsProjectAllowed(projectID string) bool {
+	return s.guard.IsProjectAllowed(projectID)
+}
+
+// ResolveRepoRoot resolves a workspace alias (ws_...), canonical project ID, or path inside
+// a repository to its canonical "<host>/<owner>/<repo>" project ID and repository root path.
+func (s *Service) ResolveRepoRoot(target string) (string, string, error) {
+	resolved, err := s.guard.Resolve(target)
+	if err != nil {
+		return "", "", err
+	}
+	projectID := s.guard.ProjectID(resolved)
+	if projectID == "" {
+		return "", "", fmt.Errorf("path %q must point to a repository (<host>/<owner>/<repo>)", target)
+	}
+	repoRoot, err := s.guard.Resolve(projectID)
+	if err != nil {
+		return "", "", err
+	}
+	return projectID, repoRoot, nil
+}
+
 // ListWorkspaces discovers allowed repositories organized as <root>/<host>/<owner>/<repo>.
 func (s *Service) ListWorkspaces() ([]Info, error) {
 	hosts, err := os.ReadDir(s.guard.Root())

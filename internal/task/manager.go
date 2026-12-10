@@ -110,6 +110,7 @@ type bgTask struct {
 	buf           *lockedBuffer
 	logFile       *os.File
 	doneCh        chan struct{}
+	customCancel  func()
 	onComplete    func(BGStatus)
 	mu            sync.Mutex
 	killRequested bool
@@ -853,6 +854,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	case <-taskCtx.Done():
 		timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		killProcessGroup(bt.cmd)
+		if bt.customCancel != nil {
+			bt.customCancel()
+		}
 		if bt.info.RuntimeMode == runtime.ModeDevContainer {
 			m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
 			cleanedUp = true
@@ -866,6 +870,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	if taskCtx.Err() != nil || killRequested {
 		if !timedOut {
 			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
+		}
+		if bt.customCancel != nil {
+			bt.customCancel()
 		}
 		if !cleanedUp && bt.info.RuntimeMode == runtime.ModeDevContainer {
 			m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
@@ -1083,6 +1090,9 @@ func (m *Manager) KillBG(id string) (*BGTaskInfo, error) {
 	if !alreadyDone {
 		bt.cancel()
 		killProcessGroup(bt.cmd)
+		if bt.customCancel != nil {
+			bt.customCancel()
+		}
 		select {
 		case <-bt.doneCh:
 		case <-time.After(3 * time.Second):
