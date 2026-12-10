@@ -56,6 +56,7 @@ type Config struct {
 	Preview       PreviewConfig       `json:"preview"`
 	Runtime       RuntimeConfig       `json:"runtime"`
 	Execution     ExecutionConfig     `json:"execution"`
+	Credentials   CredentialsConfig   `json:"credentials"`
 	Logging       LoggingConfig       `json:"logging"`
 	Notifications NotificationsConfig `json:"notifications"`
 }
@@ -227,6 +228,43 @@ type ExecutionConfig struct {
 	ControlCLI           ControlCLIConfig `json:"control_cli"`
 }
 
+// CredentialsConfig configures instance-level control-plane credentials for git, gh, and tea.
+// Secret values are never stored in config files and must be provided via environment variables
+// referenced by *_env fields (or dedicated per-instance SSH key files).
+//
+// When a tool section is configured, workspace-mcp isolates that tool from host-mounted configs
+// (~/.gitconfig, ~/.ssh, ~/.config/gh, ~/.config/tea) by default. When left unconfigured,
+// control-plane CLI calls fall back to container/mounted configs for local single-user dev.
+type CredentialsConfig struct {
+	Git    GitCredentialsConfig              `json:"git"`
+	GitHub GitHubCredentialsConfig           `json:"github"`
+	Gitea  map[string]GiteaCredentialsConfig `json:"gitea"`
+}
+
+// GitCredentialsConfig configures control-plane git author identity and optional SSH transport.
+type GitCredentialsConfig struct {
+	UserName                 string `json:"user_name"`
+	UserEmail                string `json:"user_email"`
+	SSHKeyPath               string `json:"ssh_key_path"`
+	SSHKnownHostsPath        string `json:"ssh_known_hosts_path"`
+	SSHStrictHostKeyChecking string `json:"ssh_strict_host_key_checking"`
+}
+
+// GitHubCredentialsConfig configures control-plane gh CLI and HTTPS git authentication.
+type GitHubCredentialsConfig struct {
+	TokenEnv string `json:"token_env"`
+	Host     string `json:"host"`
+}
+
+// GiteaCredentialsConfig configures a named control-plane Gitea login for tea and HTTPS git.
+type GiteaCredentialsConfig struct {
+	URL      string `json:"url"`
+	TokenEnv string `json:"token_env"`
+	User     string `json:"user"`
+	Default  bool   `json:"default"`
+	Insecure bool   `json:"insecure"`
+}
+
 // LoggingConfig configures log verbosity and task log persistence directory.
 type LoggingConfig struct {
 	Level            string   `json:"level"`
@@ -330,6 +368,9 @@ func Default() *Config {
 				ExtraDeniedGitFlags:       []string{},
 				ExtraDeniedGitSubcommands: []string{},
 			},
+		},
+		Credentials: CredentialsConfig{
+			Gitea: map[string]GiteaCredentialsConfig{},
 		},
 		Logging: LoggingConfig{
 			Level:            "info",
@@ -624,6 +665,27 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS")); v != "" {
 		cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands = splitCSV(v)
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_USER_NAME")); v != "" {
+		cfg.Credentials.Git.UserName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_USER_EMAIL")); v != "" {
+		cfg.Credentials.Git.UserEmail = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_SSH_KEY_PATH")); v != "" {
+		cfg.Credentials.Git.SSHKeyPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_SSH_KNOWN_HOSTS_PATH")); v != "" {
+		cfg.Credentials.Git.SSHKnownHostsPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_SSH_STRICT_HOST_KEY_CHECKING")); v != "" {
+		cfg.Credentials.Git.SSHStrictHostKeyChecking = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GITHUB_TOKEN_ENV")); v != "" {
+		cfg.Credentials.GitHub.TokenEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GITHUB_HOST")); v != "" {
+		cfg.Credentials.GitHub.Host = v
+	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_DIR")); v != "" {
 		cfg.Logging.TaskLogDir = v
 	}
@@ -792,6 +854,9 @@ func (c *Config) Validate() error {
 		return errors.New("execution.max_inline_output_bytes must be positive")
 	}
 	if err := validateControlCLIConfig(c.Execution.ControlCLI); err != nil {
+		return err
+	}
+	if err := validateCredentialsConfig(c.Credentials); err != nil {
 		return err
 	}
 	if c.Logging.TaskLogRetention.Duration < 0 {
@@ -1617,6 +1682,97 @@ func validateAllowedProjectEntry(entry string) error {
 		if seg == "" || seg == "." || seg == ".." {
 			return errors.New("contains invalid path segment")
 		}
+	}
+	return nil
+}
+
+func validateCredentialsConfig(c CredentialsConfig) error {
+	if err := validateSingleLineNoNull(c.Git.UserName, "credentials.git.user_name"); err != nil {
+		return err
+	}
+	if err := validateSingleLineNoNull(c.Git.UserEmail, "credentials.git.user_email"); err != nil {
+		return err
+	}
+	if p := strings.TrimSpace(c.Git.SSHKeyPath); p != "" {
+		if err := validateSingleLineNoNull(p, "credentials.git.ssh_key_path"); err != nil {
+			return err
+		}
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("credentials.git.ssh_key_path %q must be an absolute path", c.Git.SSHKeyPath)
+		}
+	}
+	if p := strings.TrimSpace(c.Git.SSHKnownHostsPath); p != "" {
+		if err := validateSingleLineNoNull(p, "credentials.git.ssh_known_hosts_path"); err != nil {
+			return err
+		}
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("credentials.git.ssh_known_hosts_path %q must be an absolute path", c.Git.SSHKnownHostsPath)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Git.SSHStrictHostKeyChecking)) {
+	case "", "yes", "accept-new", "no":
+	default:
+		return fmt.Errorf("invalid credentials.git.ssh_strict_host_key_checking %q (must be yes, accept-new, or no)", c.Git.SSHStrictHostKeyChecking)
+	}
+	if strings.TrimSpace(c.Git.SSHKeyPath) == "" {
+		if strings.TrimSpace(c.Git.SSHKnownHostsPath) != "" {
+			return errors.New("credentials.git.ssh_key_path is required when credentials.git.ssh_known_hosts_path is set")
+		}
+		if strings.TrimSpace(c.Git.SSHStrictHostKeyChecking) != "" {
+			return errors.New("credentials.git.ssh_key_path is required when credentials.git.ssh_strict_host_key_checking is set")
+		}
+	}
+
+	if err := validateEnvVarName(c.GitHub.TokenEnv, "credentials.github.token_env", false); err != nil {
+		return err
+	}
+	if ghHost := strings.TrimSpace(c.GitHub.Host); ghHost != "" {
+		if err := validateAllowedHost(ghHost); err != nil {
+			return fmt.Errorf("invalid credentials.github.host %q: %w", c.GitHub.Host, err)
+		}
+		if strings.TrimSpace(c.GitHub.TokenEnv) == "" {
+			return errors.New("credentials.github.token_env is required when credentials.github.host is set")
+		}
+	}
+
+	seenNames := make(map[string]struct{}, len(c.Gitea))
+	defaultCount := 0
+	for rawName, entry := range c.Gitea {
+		name := strings.TrimSpace(rawName)
+		if name == "" || strings.ContainsAny(name, " \t\r\n:\"'\x00") {
+			return fmt.Errorf("invalid credentials.gitea key %q (must be a non-empty identifier without whitespace, quotes, or colons)", rawName)
+		}
+		if _, dup := seenNames[name]; dup {
+			return fmt.Errorf("duplicate credentials.gitea login name %q", name)
+		}
+		seenNames[name] = struct{}{}
+
+		prefix := fmt.Sprintf("credentials.gitea[%q]", name)
+		if strings.TrimSpace(entry.URL) == "" {
+			return fmt.Errorf("%s.url is required", prefix)
+		}
+		if err := validateHTTPTargetURL(strings.TrimSpace(entry.URL), prefix+".url"); err != nil {
+			return err
+		}
+		if err := validateEnvVarName(entry.TokenEnv, prefix+".token_env", true); err != nil {
+			return err
+		}
+		if err := validateSingleLineNoNull(entry.User, prefix+".user"); err != nil {
+			return err
+		}
+		if entry.Default {
+			defaultCount++
+		}
+	}
+	if defaultCount > 1 {
+		return fmt.Errorf("credentials.gitea permits at most one default login (found %d)", defaultCount)
+	}
+	return nil
+}
+
+func validateSingleLineNoNull(v, field string) error {
+	if containsCRLF(v) || strings.ContainsRune(v, 0) {
+		return fmt.Errorf("%s cannot contain CR, LF, or null characters", field)
 	}
 	return nil
 }

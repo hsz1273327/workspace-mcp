@@ -84,21 +84,43 @@ cp config.example.yaml config.yaml
    - **Keep secure defaults enabled**: `auth.local_dev_bypass: false`, `auth.mode: "oauth"`, `auth.oauth.provider: "builtin"`, set `auth.oauth.public_url: "https://mcp.example.com"`, configure `auth.oauth.builtin.allowed_redirect_uri_prefixes` (recommended, e.g., `https://oauth-redirect.googleusercontent.com/r/`) or exact `auth.oauth.builtin.allowed_redirect_uris`, and set `auth.oauth.builtin.state_file: "/var/lib/workspace-mcp/oauth-state.json"` (`0600`, hash-only) to persist refresh tokens across restarts.
    - **Local auth bypass (explicit opt-in only)**: Authentication is never bypassed by default. For local-only testing, set `auth.local_dev_bypass: true` with a loopback `server.listen_addr` (`127.0.0.1:8080` or `localhost:8080`); combining `local_dev_bypass: true` with `0.0.0.0` is rejected at startup.
    - `runtime.devcontainer_idle_ttl` defaults to `"2h"` (minimum `"1h"`, `"0s"` to disable).
-3. **Optional: Mount Host `git` / `gh` / `tea` Credentials for `run_control_cli`**:
-   - `run_control_cli` always executes outside DevContainers via argument arrays (no shell), while `run_bash` and `start_bg` reject direct `gh` and `tea` calls so credentials stay on the control plane.
-   - Mount host credential files/directories under `/home/workspace/` in `docker-compose.example.yml` (`HOME=/home/workspace` is set on `workspace-mcp` so non-root users such as `1000:1000` resolve them reliably):
+3. **Configure Control-Plane `git` / `gh` / `tea` Credentials (Startup Config Recommended; Host Mounts Local-Dev Fallback Only)**:
+   - `run_control_cli` always executes outside DevContainers via argument arrays (no shell), while `run_bash`, `run_python`, and `start_bg` never receive control-plane credentials, keeping tokens and keys strictly inside the control-plane boundary.
+   - **Recommended (Production Default): Instance-level `credentials:` in `config.yaml` + `.env`**
+     - Directly mounting host `~/.ssh`, `~/.config/gh`, or `~/.config/tea` hands the host operator's full personal identity to the MCP instance, violating least privilege and breaking per-instance isolation.
+     - Instead, issue minimal-privilege fine-grained PATs / Gitea tokens scoped only to `workspace.allowed_projects` (and an optional dedicated SSH deploy key) and bind them in `config.yaml` via `*_env` references (never store plaintext secrets in YAML):
+       ```yaml
+       credentials:
+         git:
+           user_name: "Workspace Bot"
+           user_email: "bot@example.com"
+           # Optional dedicated SSH private key (not host personal ~/.ssh)
+           # ssh_key_path: "/run/secrets/git_id_ed25519"
+         github:
+           token_env: "WORKSPACE_MCP_GITHUB_TOKEN"
+           # host: "github.com" # Override for GitHub Enterprise Server
+         gitea:
+           mygitea:
+             url: "https://gitea.example.com"
+             token_env: "WORKSPACE_MCP_GITEA_TOKEN"
+             user: "workspace-bot"
+             default: true
+       ```
+     - **Isolation & Secret Protection**:
+       - Whenever `credentials.git`, `credentials.github`, or `credentials.gitea` is configured, `workspace-mcp` automatically isolates that tool from host-mounted configs (`GIT_CONFIG_GLOBAL=/dev/null`, isolated `GH_CONFIG_DIR`, `0600` runtime `tea/config.yml` inside a `0700` private dir, and a secret-free host-scoped `GIT_ASKPASS` helper).
+       - Configured credentials apply to both `run_control_cli` (`git` / `gh` / `tea`) and `clone_repo`, and all resolved tokens are automatically scrubbed as `[REDACTED]` from CLI outputs and persisted task logs. Missing env vars or unreadable `ssh_key_path` fail closed at startup.
+       - You can also customize `allowlist` / `denylist` rules under `execution.control_cli` in `config.yaml`.
+   - **Optional Fallback (Local Single-User Dev Only): Host Config Mounts**
+     - When a tool's `credentials.*` section is **left empty**, `run_control_cli` falls back to mounted configs under `/home/workspace/` in `docker-compose.example.yml` (Docker Compose does not expand `~`; use explicit absolute paths):
 
      | Tool / Purpose | Container Mount Target | Linux Host Path | macOS Host Path | Windows Host Path (Git Bash / WSL2 / Compose) |
      | --- | --- | --- | --- | --- |
      | **`git` global config** | `/home/workspace/.gitconfig:ro` | `~/.gitconfig` | `~/.gitconfig` | `~/.gitconfig` (or `C:\Users\<user>\.gitconfig`) |
      | **`git` SSH keys & `known_hosts`** | `/home/workspace/.ssh:ro` | `~/.ssh` | `~/.ssh` | `~/.ssh` (or `C:\Users\<user>\.ssh`) |
-     | **`git` HTTPS credentials (optional)** | `/home/workspace/.git-credentials:ro` | `~/.git-credentials` | Prefer `gh auth setup-git` or `GH_TOKEN` (Keychain on macOS) | `~/.git-credentials` (or `credential.helper` / `GH_TOKEN`) |
-     | **`gh` (GitHub CLI) auth** | `/home/workspace/.config/gh:ro` | `~/.config/gh` | `~/.config/gh` | `%AppData%\GitHub CLI` (`~/.config/gh` or `/mnt/c/Users/<user>/AppData/Roaming/GitHub CLI` in Git Bash/WSL) |
+     | **`git` HTTPS credentials (optional)** | `/home/workspace/.git-credentials:ro` | `~/.git-credentials` | Prefer `credentials.github` (Keychain on macOS) | `~/.git-credentials` (or prefer `credentials.github`) |
+     | **`gh` (GitHub CLI) auth** | `/home/workspace/.config/gh:ro` | `~/.config/gh` | `~/.config/gh` | `%AppData%\GitHub CLI` (`~/.config/gh` in Git Bash/WSL) |
      | **`tea` (Gitea CLI) auth** | `/home/workspace/.config/tea:ro` | `~/.config/tea` | `~/Library/Application Support/tea` (also checks `~/.config/tea`) | `%AppData%\tea` (also checks `~/.config/tea`) |
 
-   - **Notes**:
-     - Docker Compose does not expand `~` inside `volumes:`; set explicit paths (such as `HOST_HOME=/home/youruser` or `/Users/yourname`) in `.env` or expand via a wrapper script.
-     - You can also inject `GH_TOKEN` directly via environment variables, and customize `allowlist` / `denylist` under `execution.control_cli` in `config.yaml`.
 4. **Optional: Attach a Shared Read-Only Assets Inbox (Four Standard Patterns)**:
    - **Conditional tool exposure**:
      - Without `assets.inbox_dir`: no inbox tools are registered.

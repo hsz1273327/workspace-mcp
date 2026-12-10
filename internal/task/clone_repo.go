@@ -171,9 +171,11 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		"depth", opts.Depth,
 	)
 
-	cmd := exec.CommandContext(execCtx, "git", args...)
+	creds := m.controlCredentials()
+	cmdEnv, finalArgs := creds.PrepareCommand("git", m.output.FilterEnv(os.Environ()), args)
+	cmd := exec.CommandContext(execCtx, "git", finalArgs...)
 	cmd.Dir = m.guard.Root()
-	cmd.Env = m.output.FilterEnv(os.Environ())
+	cmd.Env = cmdEnv
 
 	configureProcessGroup(cmd)
 	buf := newLockedBuffer(maxSyncMemoryBytes, nil)
@@ -215,7 +217,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		_ = os.RemoveAll(targetDir)
 	}
 
-	inline, truncated, logPath, procErr := m.output.Process(taskID, buf.Bytes())
+	inline, truncated, logPath, procErr := m.output.Process(taskID, creds.RedactSecrets(buf.Bytes()))
 	if procErr != nil {
 		return nil, procErr
 	}
@@ -293,9 +295,11 @@ func (m *Manager) startCloneBG(projectID, alias, targetDir, lockPath string, arg
 	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
 
-	cmd := exec.CommandContext(taskCtx, "git", args...)
+	creds := m.controlCredentials()
+	cmdEnv, finalArgs := creds.PrepareCommand("git", m.output.FilterEnv(os.Environ()), args)
+	cmd := exec.CommandContext(taskCtx, "git", finalArgs...)
 	cmd.Dir = m.guard.Root()
-	cmd.Env = m.output.FilterEnv(os.Environ())
+	cmd.Env = cmdEnv
 
 	var logFile *os.File
 	var logPath string
@@ -314,7 +318,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetDir, lockPath string, arg
 	}
 
 	configureProcessGroup(cmd)
-	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
+	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, creds.RedactSecrets)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 

@@ -90,6 +90,7 @@ type Manager struct {
 	output        *security.OutputProcessor
 	limits        Limits
 	controlPolicy *compiledControlCLIPolicy
+	credentials   *ControlCredentials
 
 	mu           sync.Mutex
 	tasks        map[string]*bgTask
@@ -122,6 +123,7 @@ type lockedBuffer struct {
 	baseOffset int64
 	maxBytes   int
 	logFile    *os.File
+	redact     func([]byte) []byte
 }
 
 func newLockedBuffer(maxBytes int, logFile *os.File) *lockedBuffer {
@@ -131,7 +133,19 @@ func newLockedBuffer(maxBytes int, logFile *os.File) *lockedBuffer {
 	}
 }
 
+func newLockedBufferWithRedactor(maxBytes int, logFile *os.File, redact func([]byte) []byte) *lockedBuffer {
+	return &lockedBuffer{
+		maxBytes: maxBytes,
+		logFile:  logFile,
+		redact:   redact,
+	}
+}
+
 func (b *lockedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if b.redact != nil && len(p) > 0 {
+		p = b.redact(p)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.logFile != nil {
@@ -139,12 +153,12 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 	}
 	if b.maxBytes <= 0 {
 		b.data = append(b.data, p...)
-		return len(p), nil
+		return origLen, nil
 	}
 	if len(p) >= b.maxBytes {
 		b.baseOffset += int64(len(b.data)) + int64(len(p)-b.maxBytes)
 		b.data = append(b.data[:0], p[len(p)-b.maxBytes:]...)
-		return len(p), nil
+		return origLen, nil
 	}
 	b.data = append(b.data, p...)
 	if len(b.data) > b.maxBytes {
@@ -153,7 +167,7 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 		copy(b.data, b.data[excess:])
 		b.data = b.data[:b.maxBytes]
 	}
-	return len(p), nil
+	return origLen, nil
 }
 
 func (b *lockedBuffer) Bytes() []byte {
@@ -237,6 +251,22 @@ func (m *Manager) SetNotifier(n notify.Notifier) {
 	m.mu.Lock()
 	m.notifier = n
 	m.mu.Unlock()
+}
+
+// SetCredentials attaches optional instance-level startup credentials for control-plane
+// git, gh, and tea invocations. Credentials are never exposed to run_bash, run_python,
+// start_bg, or DevContainer processes.
+func (m *Manager) SetCredentials(c *ControlCredentials) {
+	m.mu.Lock()
+	m.credentials = c
+	m.mu.Unlock()
+}
+
+func (m *Manager) controlCredentials() *ControlCredentials {
+	m.mu.Lock()
+	c := m.credentials
+	m.mu.Unlock()
+	return c
 }
 
 // NotifyMissingTool dispatches an asynchronous failure alert to the configured notifier
@@ -399,9 +429,11 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 		"cli", trimmedCLI,
 	)
 
-	cmd := exec.CommandContext(execCtx, trimmedCLI, effectiveArgs...)
+	creds := m.controlCredentials()
+	cmdEnv, finalArgs := creds.PrepareCommand(trimmedCLI, m.output.FilterEnv(os.Environ()), effectiveArgs)
+	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir
-	cmd.Env = m.output.FilterEnv(os.Environ())
+	cmd.Env = cmdEnv
 
 	configureProcessGroup(cmd)
 	buf := newLockedBuffer(maxSyncMemoryBytes, nil)
@@ -439,7 +471,7 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 
 	duration := time.Since(start)
 	exitCode := extractExitCode(waitErr)
-	inline, truncated, logPath, procErr := m.output.Process(taskID, buf.Bytes())
+	inline, truncated, logPath, procErr := m.output.Process(taskID, creds.RedactSecrets(buf.Bytes()))
 	if procErr != nil {
 		return nil, procErr
 	}
@@ -1114,6 +1146,10 @@ func (m *Manager) Shutdown() {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
+	}
+
+	if creds := m.controlCredentials(); creds != nil {
+		creds.Close()
 	}
 }
 

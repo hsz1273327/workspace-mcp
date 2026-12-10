@@ -297,6 +297,41 @@ execution:
     # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS
     extra_denied_git_subcommands: []
 
+credentials:
+  # 实例级控制面 CLI（git / gh / tea）启动凭据配置（生产推荐方式；所有 Token 仅通过 *_env 引用环境变量，严禁明文写入 YAML）
+  # 安全边界与隔离规则：
+  #   - 凭据仅在控制面注入给 run_control_cli（git / gh / tea）与 clone_repo，绝不暴露给 run_bash、run_python、start_bg 或 DevContainer，
+  #     且所有已解析 Token 在输出与日志落盘前都会自动脱敏为 [REDACTED]。
+  #   - 凡在下方配置了对应工具段（git / github / gitea），默认自动与宿主机挂载配置（~/.gitconfig / ~/.ssh / ~/.config/gh / ~/.config/tea）隔离，
+  #     避免宿主机个人全量凭据越权串入；仅当某工具段完全留空时，才兼容回退到容器内挂载的宿主机配置（仅建议本地单人开发使用）。
+  git:
+    # 控制面 git 提交作者信息（配置后自动注入 -c user.name / -c user.email 并隔离 ~/.gitconfig）
+    # 环境变量覆盖: WORKSPACE_MCP_GIT_USER_NAME / WORKSPACE_MCP_GIT_USER_EMAIL
+    user_name: ""
+    user_email: ""
+    # 可选：实例专用 SSH 私钥绝对路径（例如通过 Docker Secret 或只读卷挂载的 deploy key，配置后强制 IdentitiesOnly=yes 且清空 SSH_AUTH_SOCK）
+    # 环境变量覆盖: WORKSPACE_MCP_GIT_SSH_KEY_PATH
+    ssh_key_path: ""
+    # 可选：专用 known_hosts 绝对路径与主机指纹校验策略（"accept-new" [默认] | "yes" | "no"）
+    # 环境变量覆盖: WORKSPACE_MCP_GIT_SSH_KNOWN_HOSTS_PATH / WORKSPACE_MCP_GIT_SSH_STRICT_HOST_KEY_CHECKING
+    ssh_known_hosts_path: ""
+    ssh_strict_host_key_checking: ""
+  github:
+    # 存放最小权限 Fine-grained PAT 的环境变量名（配置后同时驱动 gh 与 GitHub HTTPS git 拉推，并自动隔离 ~/.config/gh）
+    # 环境变量覆盖: WORKSPACE_MCP_GITHUB_TOKEN_ENV
+    token_env: ""
+    # 可选：GitHub 主机名（默认 "github.com"；GitHub Enterprise Server 可设为 "ghe.example.com"）
+    # 环境变量覆盖: WORKSPACE_MCP_GITHUB_HOST
+    host: ""
+  # 可选：Gitea 登录项映射（按登录名为键；配置后启动时在私有 0700 目录生成 0600 权限的隔离 tea/config.yml，同时驱动 tea 与对应主机 HTTPS git 拉推）
+  gitea: {}
+  #   mygitea:
+  #     url: "https://gitea.example.com"
+  #     token_env: "WORKSPACE_MCP_GITEA_TOKEN"
+  #     user: "workspace-bot"
+  #     default: true
+  #     insecure: false
+
 logging:
   # 日志级别: "debug" | "info" | "warn" | "error"（默认 "info"；设为 "debug" 可输出命令路由与耗时日志）
   level: "info"

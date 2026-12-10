@@ -84,22 +84,43 @@ cp config.example.yaml config.yaml
    - **保持安全默认鉴权**：`auth.local_dev_bypass: false`、`auth.mode: "oauth"`、`auth.oauth.provider: "builtin"`，填写 `auth.oauth.public_url: "https://mcp.example.com"`，并配置 `auth.oauth.builtin.allowed_redirect_uri_prefixes`（推荐，如 `https://oauth-redirect.googleusercontent.com/r/`，支持多客户端且无需复制随机后缀后重启）或 `auth.oauth.builtin.allowed_redirect_uris`（精确回调地址），同时建议将 `auth.oauth.builtin.state_file` 设为 `"/var/lib/workspace-mcp/oauth-state.json"` 使 Refresh Token 跨重启持久化（仅保存 SHA-256 哈希，权限 `0600`）。
    - **本地免鉴权试跑（仅显式 Opt-In，非默认）**：因为本服务面向个人机器公网暴露，**绝不会默认跳过鉴权**。若仅在纯本机调试，需手动将 `auth.local_dev_bypass` 改为 `true` 且 `server.listen_addr` 保持回环地址（`127.0.0.1:8080` / `localhost:8080`）；在 `0.0.0.0` 上开启 `local_dev_bypass: true` 会被启动校验直接拒绝。
    - `runtime.devcontainer_idle_ttl` 默认为 `"2h"`（最低 `"1h"`，设为 `"0s"` 关闭），一般保持默认即可。
-3. **可选：挂载宿主机 `git` / `gh` / `tea` 凭据（供 `run_control_cli` 控制面复用）**：
-   - `run_control_cli` 始终在 DevContainer 外的控制面直接以参数数组执行（不经 Shell），而 `run_bash` 与 `start_bg` 禁止直接调用 `gh` 和 `tea`，确保凭据仅保留在控制面边界内、不暴露给 DevContainer。
-   - 如需在控制面使用 `git`（HTTPS / SSH 拉推）、`gh`（GitHub CLI）或 `tea`（Gitea CLI）读写仓库、工单、PR 与里程碑，必须在 `docker-compose.example.yml` 中将宿主机对应凭据路径挂载到容器 `/home/workspace/` 下（Compose 已为 `workspace-mcp` 设置 `HOME=/home/workspace`，即使设置 `user: "1000:1000"` 或其他非 root UID 也能正确读取对应路径）。
-   - **各工具与各操作系统宿主机路径对照表**（挂载到容器内对应目标路径时，建议优先使用 `:ro` 只读挂载；若 `tea` 或 `gh` 需要刷新令牌/缓存，可酌情改用 `:rw`）：
+3. **配置控制面 `git` / `gh` / `tea` 实例级凭据（推荐启动配置；宿主机挂载仅作本地开发回退）**：
+   - `run_control_cli` 始终在 DevContainer 外的控制面直接以参数数组执行（不经 Shell），而 `run_bash`、`run_python` 与 `start_bg` 禁止且不会接触控制面凭据，确保 Token 与密钥严格留在控制面边界内、不暴露给 DevContainer。
+   - **推荐方式（生产默认）：在 `config.yaml` 中配置 `credentials:` + `.env` 注入最小权限凭据**
+     - 直接挂载宿主机 `~/.ssh`、`~/.config/gh`、`~/.config/tea` 等同于把宿主机控制人的全量个人身份暴露给 MCP 实例，既违背最小权限原则，也破坏“一人一实例”的多实例隔离。
+     - 建议为每个 `workspace-mcp` 实例单独签发仅覆盖 `workspace.allowed_projects` 范围的 Fine-grained PAT / Gitea Token（以及可选的专用 SSH deploy key），在 `config.yaml` 中配置 `credentials:`（所有密钥仅通过 `*_env` 引用环境变量，严禁明文写入 YAML）：
+       ```yaml
+       credentials:
+         git:
+           user_name: "Workspace Bot"
+           user_email: "bot@example.com"
+           # 可选：专用 SSH 私钥绝对路径（非宿主机个人 ~/.ssh）
+           # ssh_key_path: "/run/secrets/git_id_ed25519"
+         github:
+           token_env: "WORKSPACE_MCP_GITHUB_TOKEN"
+           # host: "github.com" # GitHub Enterprise Server 可改为自建域名
+         gitea:
+           mygitea:
+             url: "https://gitea.example.com"
+             token_env: "WORKSPACE_MCP_GITEA_TOKEN"
+             user: "workspace-bot"
+             default: true
+       ```
+     - **默认隔离与防泄漏保障**：
+       - 一旦配置了 `credentials.git` / `credentials.github` / `credentials.gitea`，`workspace-mcp` 会自动隔离对应的宿主机配置（`GIT_CONFIG_GLOBAL=/dev/null`、独立 `GH_CONFIG_DIR`、私有 `0700` 目录下 `0600` 权限的运行时 `tea/config.yml`、以及按主机名严格匹配的无密钥静态 `GIT_ASKPASS` 脚本），防止宿主机配置串号。
+       - 凭据同时作用于 `run_control_cli`（`git` / `gh` / `tea`）与 `clone_repo`，并自动对 CLI 输出及落盘日志中的 Token 做 `[REDACTED]` 脱敏；启动时若引用的环境变量为空或 `ssh_key_path` 不可读，服务会直接 fail-closed 拒绝启动。
+       - 同时可按需在 `config.yaml` 的 `execution.control_cli` 中调整 `allowlist` / `denylist` 策略。
+   - **可选兼容（仅限本机单人开发）：宿主机配置挂载回退**
+     - 当 `credentials.git` / `credentials.github` / `credentials.gitea` 对应项**留空未配置**时，仍兼容通过在 `docker-compose.example.yml` 中只读挂载宿主机配置目录到 `/home/workspace/` 下供 `run_control_cli` 复用（Docker Compose 不展开 `~`，须使用显式绝对路径）：
 
      | 工具 / 用途 | 容器内挂载目标路径 | Linux 宿主机路径 | macOS 宿主机路径 | Windows 宿主机路径（Git Bash / WSL2 / Compose） |
      | --- | --- | --- | --- | --- |
      | **`git` 全局配置** | `/home/workspace/.gitconfig:ro` | `~/.gitconfig` | `~/.gitconfig` | `~/.gitconfig`（或 `C:\Users\<用户名>\.gitconfig`） |
      | **`git` SSH 私钥与 `known_hosts`** | `/home/workspace/.ssh:ro` | `~/.ssh` | `~/.ssh` | `~/.ssh`（或 `C:\Users\<用户名>\.ssh`） |
-     | **`git` HTTPS 凭据存储（可选）** | `/home/workspace/.git-credentials:ro` | `~/.git-credentials` | 推荐用 `gh auth setup-git` 或 `GH_TOKEN`（macOS 凭据默认在 Keychain） | `~/.git-credentials`（或配置 `credential.helper` / `GH_TOKEN`） |
-     | **`gh`（GitHub CLI）登录态** | `/home/workspace/.config/gh:ro` | `~/.config/gh` | `~/.config/gh` | `%AppData%\GitHub CLI`（Git Bash/WSL 下常为 `~/.config/gh` 或 `/mnt/c/Users/<用户名>/AppData/Roaming/GitHub CLI`） |
+     | **`git` HTTPS 凭据存储（可选）** | `/home/workspace/.git-credentials:ro` | `~/.git-credentials` | 推荐改用 `credentials.github`（macOS 默认在 Keychain） | `~/.git-credentials`（或改用 `credentials.github`） |
+     | **`gh`（GitHub CLI）登录态** | `/home/workspace/.config/gh:ro` | `~/.config/gh` | `~/.config/gh` | `%AppData%\GitHub CLI`（Git Bash/WSL 下常为 `~/.config/gh`） |
      | **`tea`（Gitea CLI）登录态** | `/home/workspace/.config/tea:ro` | `~/.config/tea` | `~/Library/Application Support/tea`（部分版本亦读取 `~/.config/tea`） | `%AppData%\tea`（部分版本亦读取 `~/.config/tea`） |
 
-   - **注意事项**：
-     - Docker Compose 在 `volumes:` 中**不会自动展开 `~`**，请在 `.env` 中定义显式绝对路径（如 `HOST_HOME=/home/youruser` 或 `/Users/yourname`）并在 Compose 中引用，或由宿主机包装脚本展开后传入。
-     - 跨平台/多端登录态差异较大时，也可以直接在服务环境变量中注入 `GH_TOKEN`（供 `gh` 与 `gh auth git-credential` 使用），无需同步整个配置目录；同时可按需在 `config.yaml` 的 `execution.control_cli` 中调整 `allowlist` / `denylist` 策略。
 4. **可选：为工作区全部仓库侧载共享只读空间（4 种标准接入范式）**：
    - **MCP 工具按协议能力自动暴露（无手动同步接口时不暴露 `sync_inbox`）**：
      - 未配置 `assets.inbox_dir`：不暴露任何收件箱工具（零上下文负担）。

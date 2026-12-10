@@ -60,6 +60,9 @@ services:
       WORKSPACE_MCP_ASSETS_SYNC_PASSWORD: ${WORKSPACE_MCP_ASSETS_SYNC_PASSWORD:-}
       WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD: ${WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD:-}
       WORKSPACE_MCP_PREVIEW_SIGNING_SECRET: ${WORKSPACE_MCP_PREVIEW_SIGNING_SECRET:-}
+      # Optional: Instance-level control-plane CLI tokens (referenced via credentials.* in config.yaml)
+      WORKSPACE_MCP_GITHUB_TOKEN: ${WORKSPACE_MCP_GITHUB_TOKEN:-}
+      WORKSPACE_MCP_GITEA_TOKEN: ${WORKSPACE_MCP_GITEA_TOKEN:-}
       DOCKER_HOST: ${DOCKER_HOST:-tcp://dind:2376}
       DOCKER_TLS_VERIFY: ${DOCKER_TLS_VERIFY:-1}
       DOCKER_CERT_PATH: ${DOCKER_CERT_PATH:-/certs/client}
@@ -73,7 +76,8 @@ services:
       # - workspace_mcp_inbox:/assets-inbox:ro
       # Optional: shared writable assets outbox (enable with assets.outbox_dir: "/assets-outbox" + per-client RBAC allow_shared_space_write)
       # - workspace_mcp_outbox:/assets-outbox:rw
-      # Optional: mount host Git / SSH / gh / tea credentials read-only (reused by run_control_cli outside DevContainer):
+      # Optional (local single-user dev fallback only — prefer startup `credentials:` in config.yaml + .env for production isolation):
+      # Mount host Git / SSH / gh / tea configs read-only when corresponding credentials.* sections are left empty:
       # - ~/.ssh:/home/workspace/.ssh:ro
       # - ~/.gitconfig:/home/workspace/.gitconfig:ro
       # - ~/.config/gh:/home/workspace/.config/gh:ro
