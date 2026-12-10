@@ -112,13 +112,18 @@ cp config.example.yaml config.yaml
         assets:
           inbox_dir: "/assets-inbox"
           sync_url: "http://rclone-sync:5572/sync/copy"
-          # OAuth 网盘示例: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox"}'
-          # S3/MinIO 示例: '{"srcFs":"s3inbox:my-bucket/inbox","dstFs":"/assets-inbox"}'
-          # WebDAV 示例:   '{"srcFs":"webdavinbox:/inbox","dstFs":"/assets-inbox"}'
-          sync_payload: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox"}'
+          # 可选：显式指定状态查询地址；留空时若 sync_url 以 /sync/copy 或 /sync/sync 结尾会自动推导 /job/status
+          sync_status_url: ""
+          # 推荐启用 "_async": true 避免同步大图/音视频等大文件时触发 MCP RPC 超时：
+          # OAuth 网盘示例: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox","_async":true}'
+          # S3/MinIO 示例: '{"srcFs":"s3inbox:my-bucket/inbox","dstFs":"/assets-inbox","_async":true}'
+          # WebDAV 示例:   '{"srcFs":"webdavinbox:/inbox","dstFs":"/assets-inbox","_async":true}'
+          sync_payload: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox","_async":true}'
           sync_basic_auth_user: "syncbot"
           sync_basic_auth_password_env: "WORKSPACE_MCP_ASSETS_SYNC_PASSWORD"
           sync_timeout: "30s"
+        # 大资源异步同步标准调用顺序：
+        # sync_inbox() -> 拿到 job_id -> sync_inbox(job_id=...) 确认 finished: true (且无 error) -> list_inbox() -> import_asset()
         ```
      5. 使用 `docker compose -f docker-compose.example.yml --profile assets-sync up -d` 启动即可。
    - **范式四（NFS / SMB 原生卷或 Syncthing 直挂，免 Sidecar）**：
@@ -307,6 +312,7 @@ auth:
   docker exec workspace-mcp docker system prune -f
   ```
 - **UID / GID 写入权限对齐**：镜像默认启用 `GIT_SAFE_DIRECTORY_WILDCARD=true`（安全加固自构建可通过 `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` 关闭），默认非 root 用户 `workspace`（UID `10001`）可直接执行 `git_status` 与只读检索；若宿主机 `/srv/workspaces` 属主为 `1000:1000` 且工具需要写入文件，可在 `docker-compose.example.yml` 中取消注释 `user: "1000:1000"`。
+- **控制面与 DevContainer 交叉读写 UID 对齐**：控制面容器（默认 `1000:1000`）、宿主机工作区目录与项目 DevContainer 镜像的用户 UID/GID 建议保持对齐（通常统一使用 `1000:1000`，或在项目 `.devcontainer/devcontainer.json` 中开启 `"updateRemoteUserUID": true`）；若各侧非 root UID 不一致，控制面与 DevContainer 交叉修改或创建工作区文件时可能出现权限不足。
 - **同步超时与后台任务边界**：`run_bash` / `run_python` 默认同步超时为 `30s`、硬上限默认 `45s`（对齐主流 MCP 宿主单次 RPC 超时窗口，避免 `DEADLINE_EXCEEDED`）；对于预计超过 15–20s 的操作（如大仓库克隆、依赖安装、首次 `.devcontainer` 冷启动预热或构建测试），请直接使用 `start_bg` 或 `clone_repo`（设置 `background: true`）。
 - **`direct` 与 `devcontainer` 隔离边界**：`direct` 模式下 `run_bash` 直接在控制面宿主机/容器内执行，依赖文件系统权限而非容器边界（可访问同级工作区目录）；需要强隔离的项目请配置 `.devcontainer/devcontainer.json`（`runtime.default_mode: "auto"` 会自动路由至独立 Dev Container）。
 

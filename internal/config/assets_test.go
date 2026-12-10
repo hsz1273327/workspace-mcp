@@ -93,4 +93,40 @@ func TestAssetsConfigDefaultsValidationAndEnvOverrides(t *testing.T) {
 	if loaded.Assets.InboxDir != "/assets-inbox" || loaded.Assets.MaxImportBytes != 10485760 || loaded.Assets.SyncTimeout.Duration != 45*time.Second {
 		t.Fatalf("unexpected loaded assets config: %+v", loaded.Assets)
 	}
+
+	// sync_status_url without sync_url must fail
+	savedSyncURL := cfg.Assets.SyncURL
+	cfg.Assets.SyncURL = ""
+	cfg.Assets.SyncStatusURL = "http://rclone-sync:5572/job/status"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected sync_status_url without sync_url to be rejected")
+	}
+	cfg.Assets.SyncURL = savedSyncURL
+
+	// Valid explicit sync_status_url succeeds
+	cfg.Assets.SyncURL = "http://rclone-sync:5572/sync/copy"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid sync_status_url config to succeed, got: %v", err)
+	}
+
+	// Invalid scheme or embedded userinfo in sync_status_url must fail
+	cfg.Assets.SyncStatusURL = "file:///tmp/status"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected non-http(s) sync_status_url to be rejected")
+	}
+	cfg.Assets.SyncStatusURL = "http://admin:secret@rclone-sync:5572/job/status"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected sync_status_url with embedded credentials to be rejected")
+	}
+	cfg.Assets.SyncStatusURL = ""
+
+	// Env override for WORKSPACE_MCP_ASSETS_SYNC_STATUS_URL
+	t.Setenv("WORKSPACE_MCP_ASSETS_SYNC_STATUS_URL", "http://rclone-sync:5572/job/status")
+	loaded2, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with sync_status_url env override failed: %v", err)
+	}
+	if loaded2.Assets.SyncStatusURL != "http://rclone-sync:5572/job/status" {
+		t.Fatalf("unexpected loaded sync_status_url: %q", loaded2.Assets.SyncStatusURL)
+	}
 }

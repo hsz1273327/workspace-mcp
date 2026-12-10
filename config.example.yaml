@@ -148,8 +148,15 @@ assets:
   # 若采用 NFS/SMB 原生卷或 Syncthing/本地直挂等无手动同步接口的方式，请保持留空，MCP 不会暴露 sync_inbox。
   # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_URL
   sync_url: ""
-  # 可选：发往 sync_url 的 JSON 请求体（OAuth 网盘如 '{"srcFs":"gdrive:inbox","dstFs":"/assets-inbox"}'，
-  # S3 如 '{"srcFs":"s3inbox:my-bucket/inbox","dstFs":"/assets-inbox"}'，WebDAV 如 '{"srcFs":"webdavinbox:/inbox","dstFs":"/assets-inbox"}'）
+  # 可选：异步同步任务状态查询地址（如 rclone rcd 的 "http://rclone-sync:5572/job/status"）；
+  # 留空时若 sync_url 以 /sync/copy 或 /sync/sync 结尾会自动推导同源 /job/status。
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_STATUS_URL
+  sync_status_url: ""
+  # 可选：发往 sync_url 的 JSON 请求体（大文件/网盘推荐附带 "_async": true 避免 MCP 单次调用超时，
+  # 拿到 job_id 后再调用 sync_inbox(job_id=...) 轮询状态：
+  # OAuth 网盘如 '{"srcFs":"gdrive:inbox","dstFs":"/assets-inbox","_async":true}'，
+  # S3 如 '{"srcFs":"s3inbox:my-bucket/inbox","dstFs":"/assets-inbox","_async":true}'，
+  # WebDAV 如 '{"srcFs":"webdavinbox:/inbox","dstFs":"/assets-inbox","_async":true}'）
   # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD
   sync_payload: ""
   # 可选：sync_url 的 Basic Auth 用户名与密码环境变量名（二选一，勿与 sync_bearer_token_env 同时配置）

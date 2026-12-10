@@ -226,3 +226,133 @@ func TestSyncInboxHTTPTrigger(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncInboxAsyncTriggerAndJobStatusPolling(t *testing.T) {
+	t.Setenv("TEST_ASYNC_PASS", "polly-pass")
+
+	var (
+		lastPath string
+		lastUser string
+		lastPass string
+		lastBody string
+	)
+	jobFinished := false
+	jobSuccess := false
+	jobError := ""
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath = r.URL.Path
+		lastUser, lastPass, _ = r.BasicAuth()
+		buf := new(bytes.Buffer)
+		_, _ = buf.ReadFrom(r.Body)
+		lastBody = buf.String()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/sync/copy":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"jobid":42}`))
+		case "/job/status":
+			if strings.Contains(lastBody, `"jobid":999`) {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"job not found"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			if !jobFinished {
+				_, _ = w.Write([]byte(`{"finished":false,"success":false,"error":"","duration":3.5}`))
+				return
+			}
+			if jobError != "" {
+				_, _ = w.Write([]byte(`{"finished":true,"success":false,"error":"`+jobError+`","duration":8.2}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"finished":true,"success":true,"error":"","duration":12.4}`))
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	baseOpts := SyncInboxOptions{
+		URL:              srv.URL + "/sync/copy",
+		Payload:          `{"srcFs":"gdrive:share","dstFs":"/assets-inbox","_async":true}`,
+		BasicAuthUser:    "syncbot",
+		BasicAuthPassEnv: "TEST_ASYNC_PASS",
+		Timeout:          5 * time.Second,
+		HTTPClient:       srv.Client(),
+	}
+
+	// 1. Trigger async sync -> returns async=true and job_id=42
+	trig, err := SyncInbox(context.Background(), baseOpts)
+	if err != nil {
+		t.Fatalf("async SyncInbox trigger failed: %v", err)
+	}
+	if !trig.Async || lastPath != "/sync/copy" || lastUser != "syncbot" || lastPass != "polly-pass" {
+		t.Fatalf("unexpected async trigger result: %+v (path=%s user=%s)", trig, lastPath, lastUser)
+	}
+	jobIDNum, ok := trig.JobID.(int64)
+	if !ok || jobIDNum != 42 {
+		t.Fatalf("expected job_id=42 (int64), got %#v (%T)", trig.JobID, trig.JobID)
+	}
+
+	// 2. Poll running job via derived /job/status
+	pollOpts := baseOpts
+	pollOpts.JobID = trig.JobID
+	st1, err := SyncInbox(context.Background(), pollOpts)
+	if err != nil {
+		t.Fatalf("poll running job failed: %v", err)
+	}
+	if lastPath != "/job/status" || !strings.Contains(lastBody, `"jobid":42`) {
+		t.Fatalf("unexpected status request: path=%s body=%s", lastPath, lastBody)
+	}
+	if st1.Finished == nil || *st1.Finished || st1.Success == nil || *st1.Success || st1.DurationSec == nil || *st1.DurationSec != 3.5 {
+		t.Fatalf("unexpected running job status: %+v", st1)
+	}
+
+	// 3. Poll completed success job
+	jobFinished = true
+	jobSuccess = true
+	st2, err := SyncInbox(context.Background(), pollOpts)
+	if err != nil {
+		t.Fatalf("poll completed job failed: %v", err)
+	}
+	if st2.Finished == nil || !*st2.Finished || st2.Success == nil || !*st2.Success || st2.Error != "" {
+		t.Fatalf("unexpected completed job status: %+v", st2)
+	}
+	_ = jobSuccess
+
+	// 4. Poll failed job with non-empty error
+	jobError = "oauth token expired"
+	st3, err := SyncInbox(context.Background(), pollOpts)
+	if err != nil {
+		t.Fatalf("poll failed job failed: %v", err)
+	}
+	if st3.Finished == nil || !*st3.Finished || st3.Success == nil || *st3.Success || st3.Error != "oauth token expired" {
+		t.Fatalf("unexpected failed job status: %+v", st3)
+	}
+
+	// 5. Missing/nonexistent job_id surfaces clear error without crashing
+	missingOpts := baseOpts
+	missingOpts.JobID = 999
+	if _, err := SyncInbox(context.Background(), missingOpts); err == nil || !strings.Contains(err.Error(), "job not found") {
+		t.Fatalf("expected missing job_id error, got: %v", err)
+	}
+
+	// 6. Invalid job_id values are rejected
+	for _, badJobID := range []any{0, -5, "bad/id", 1.5} {
+		badOpts := baseOpts
+		badOpts.JobID = badJobID
+		if _, err := SyncInbox(context.Background(), badOpts); err == nil {
+			t.Fatalf("expected invalid job_id %#v to be rejected", badJobID)
+		}
+	}
+
+	// 7. Un-derivable sync_url without explicit StatusURL returns clear error when polling job_id
+	customPathOpts := baseOpts
+	customPathOpts.URL = srv.URL + "/webhook/trigger"
+	customPathOpts.JobID = 42
+	if _, err := SyncInbox(context.Background(), customPathOpts); err == nil || !strings.Contains(err.Error(), "sync_status_url is not configured") {
+		t.Fatalf("expected underivable status URL error, got: %v", err)
+	}
+}
