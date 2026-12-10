@@ -318,7 +318,32 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
 		t.Fatalf("unmarshal response: %v", err)
 	}
-	if res.ExitCode != 0 || !res.Isolated || !strings.Contains(res.FinalText, "APPROVE") {
+	if res.Mode != subagent.ReviewModeDiff || res.ExitCode != 0 || !res.Isolated || !strings.Contains(res.FinalText, "APPROVE") {
 		t.Fatalf("unexpected HTTP review response: %+v", res)
+	}
+
+	// Full-repository audit mode via HTTP -> 200 with mode="full"
+	reqFull := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"mode":"full","project":"github.com/acme/demo","fetch":false,"focus":"architecture"}`))
+	reqFull.Header.Set("Authorization", "Bearer ci-secret-token-85")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqFull)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for full review request, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var fullRes subagent.ReviewResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &fullRes); err != nil {
+		t.Fatalf("unmarshal full response: %v", err)
+	}
+	if fullRes.Mode != subagent.ReviewModeFull || fullRes.ExitCode != 0 {
+		t.Fatalf("unexpected HTTP full review response: %+v", fullRes)
+	}
+
+	// Invalid mode -> 400
+	reqBadMode := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"mode":"invalid","project":"github.com/acme/demo","fetch":false}`))
+	reqBadMode.Header.Set("Authorization", "Bearer ci-secret-token-85")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqBadMode)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid mode, got %d", rec.Code)
 	}
 }

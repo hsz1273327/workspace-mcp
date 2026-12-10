@@ -24,6 +24,7 @@ const maxReviewHTTPBodyBytes = 64 * 1024 // 64 KiB; requests pass repo/branch me
 
 // ReviewCodeInput is the input schema for the dedicated read-only review_code MCP tool.
 type ReviewCodeInput struct {
+	Mode       string   `json:"mode,omitempty" jsonschema:"Review mode: \"diff\" (default; review branch/working-tree changes) or \"full\" (comprehensive full-repository or paths subtree audit)"`
 	Project    string   `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical <host>/<owner>/<repo> project ID; auto-derived from work_dir if omitted"`
 	WorkDir    string   `json:"work_dir,omitempty" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo> (defaults to project if omitted)"`
 	BaseRef    string   `json:"base_ref,omitempty" jsonschema:"Optional base branch or commit ref to compare against (e.g. master or main)"`
@@ -39,6 +40,7 @@ type ReviewCodeInput struct {
 
 // ReviewHTTPRequest is the JSON request body accepted by optional POST /v1/review for CI integration.
 type ReviewHTTPRequest struct {
+	Mode       string   `json:"mode,omitempty"`
 	Project    string   `json:"project,omitempty"`
 	RepoURL    string   `json:"repo_url,omitempty"`
 	BaseRef    string   `json:"base_ref,omitempty"`
@@ -80,6 +82,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}
 
 		prepReview, err := deps.Subagent.PrepareReview(ctx, subagent.ReviewPrepareOptions{
+			Mode:     input.Mode,
 			Project:  projectID,
 			RepoRoot: repoRoot,
 			BaseRef:  input.BaseRef,
@@ -102,6 +105,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			}
 			return jsonToolResult(map[string]any{
 				"task_id":    bgInfo.ID,
+				"mode":       prepReview.Mode,
 				"project":    projectID,
 				"base_ref":   prepReview.BaseRef,
 				"head_ref":   prepReview.HeadRef,
@@ -123,9 +127,9 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 
 func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
 	var prepCmd *subagent.PreparedCommand
-	label := fmt.Sprintf("review_code (%s)", prepReview.Project)
-	if prepReview.BaseRef != "" || prepReview.HeadRef != "" {
-		label = fmt.Sprintf("review_code (%s %s...%s)", prepReview.Project, prepReview.BaseRef, prepReview.HeadRef)
+	label := fmt.Sprintf("review_code[%s] (%s)", prepReview.Mode, prepReview.Project)
+	if prepReview.Mode == subagent.ReviewModeDiff && (prepReview.BaseRef != "" || prepReview.HeadRef != "") {
+		label = fmt.Sprintf("review_code[diff] (%s %s...%s)", prepReview.Project, prepReview.BaseRef, prepReview.HeadRef)
 	}
 
 	return deps.Tasks.StartExternalBG(task.ExternalBGOptions{
@@ -230,6 +234,7 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		}
 
 		prepReview, err := deps.Subagent.PrepareReview(r.Context(), subagent.ReviewPrepareOptions{
+			Mode:     req.Mode,
 			Project:  projectID,
 			RepoRoot: repoRoot,
 			BaseRef:  req.BaseRef,

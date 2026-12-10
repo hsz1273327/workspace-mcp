@@ -149,3 +149,62 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 		t.Fatalf("expected uncommitted dirty.txt untouched: %v", err)
 	}
 }
+
+func TestPrepareReviewFullModeAndInvalidMode(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(filepath.Join(repoRoot, "pkg"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	runGitTest(t, repoRoot, "init", "-b", "master")
+	if err := os.WriteFile(filepath.Join(repoRoot, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "util.go"), []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatalf("write util.go: %v", err)
+	}
+	runGitTest(t, repoRoot, "add", ".")
+	runGitTest(t, repoRoot, "commit", "-m", "init")
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         "pi",
+		DefaultTimeout: config.Duration{Duration: 10 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:  true,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	if _, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "bogus",
+		Project:  "github.com/acme/demo",
+		RepoRoot: repoRoot,
+	}); err == nil || !strings.Contains(err.Error(), "invalid review mode") {
+		t.Fatalf("expected invalid review mode error, got %v", err)
+	}
+
+	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "full",
+		Project:  "github.com/acme/demo",
+		RepoRoot: repoRoot,
+		BaseRef:  "master", // ignored in full mode
+		Paths:    []string{"pkg"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(full): %v", err)
+	}
+	defer prep.Cleanup()
+
+	if prep.Mode != ReviewModeFull || prep.BaseRef != "" {
+		t.Fatalf("expected mode=full and empty BaseRef, got mode=%q base=%q", prep.Mode, prep.BaseRef)
+	}
+	if !strings.Contains(prep.Prompt, "Repository Tracked Files Inventory") || !strings.Contains(prep.Prompt, "pkg/util.go") {
+		t.Fatalf("full review prompt missing tracked file inventory:\n%s", prep.Prompt)
+	}
+	if strings.Contains(prep.Prompt, "main.go") {
+		t.Fatalf("expected paths filter [pkg] to exclude main.go from inventory:\n%s", prep.Prompt)
+	}
+}
