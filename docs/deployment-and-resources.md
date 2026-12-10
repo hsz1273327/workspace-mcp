@@ -404,6 +404,24 @@ WantedBy=multi-user.target
   1. 在 `config.yaml` 中配置 `preview.redis_url: "redis://valkey-preview:6379/0"`（如需密码，配合 `preview.redis_password_env: "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD"`，禁止将密码写进 URL）；`preview.public_url` 与 `preview.signing_secret_env` 留空时会自动复用 `auth.oauth.public_url` 与 `auth.oauth.builtin.signing_secret_env`。
   2. 使用 `docker compose -f docker-compose.example.yml --profile preview up -d` 启动纯内存 `valkey/valkey:8-alpine` Sidecar（默认 `--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`，自动限容与 LRU 淘汰，零磁盘持久化）。
 - **DevContainer `/tmp` 无侵入提取**：Agent 可在容器内把调试产物直接写到 `/tmp/demo.mp3`，无需修改 `.devcontainer/devcontainer.json` 或新增任何挂载点；需要给用户试听/评审时调用 `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` 即可按需拉取并签发短期 HTTPS 预览链接。
+### 可插拔外挂子代理（`pi`：`review_code`、`dispatch_subagent` 与可选 `POST /v1/review`）
+
+`workspace-mcp` 支持在不污染基础镜像的前提下外挂 [`pi`](https://github.com/earendil-works/pi) 编码/审查子代理（默认关闭，`subagent.enabled: false` 时不注册相关工具且零额外开销）：
+
+- **两种运行模式**：
+  - `mode: "docker"`（容器化推荐）：由 `workspace-mcp` 按需在现有 `dind` Sidecar 中托管并复用单个 `pi` 容器（挂载共享 `/workspaces` 与持久会话卷），关闭或空闲时自动清理。
+  - `mode: "direct"`（宿主机原生部署）：直接调用宿主机已安装的 `pi` 可执行文件（`binary: "pi"`）。
+- **凭据与隔离边界**：
+  - 仅通过 `subagent.api_key_env`（如 `WORKSPACE_MCP_SUBAGENT_API_KEY`）向子代理注入目标模型 API Key，并强制剥离 `GH_TOKEN`/`GITEA_TOKEN` 等控制面 Forge 凭据；所有 Prompt 经 `stdin` 传递，避免进程命令行泄漏。
+  - 多客户端 RBAC 下 `review_code` 与 `dispatch_subagent` **默认拒绝**，需按客户端分别显式开启 `allow_subagent_review: true`（只读）与 `allow_subagent_dispatch: true`（写入型，计入单实例写者上限，不可与 `reviewer` 角色组合）。
+- **代码审查（MCP `review_code` 纯异步 + 可选 HTTP `POST /v1/review` 同步）**：
+  - 支持 `diff`（差异审查，默认）与 `full`（全量/子树审计）两种模式；自动在 `<workspace.root>/.workspace-mcp-review/` 下创建只读 detached git worktree（冷启动 CI 自动克隆白名单仓库），结束后自动清理。
+  - `config.example.yaml` 已预填 `review_prompt` 与 `full_review_prompt` 默认模板，可直接在 YAML 中微调或通过 `review_prompt_file` / `full_review_prompt_file` 外挂文件覆盖。
+  - 如需在 GitHub/Gitea Actions 中调用，可显式开启 `subagent.review_http.enabled: true` 并配置独立环境变量 `subagent.review_http.bearer_token_env`（如 `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`），仅暴露 `POST /v1/review`（绝不暴露 HTTP 任务派发接口）。
+- **纯异步任务派发（`dispatch_subagent`）**：
+  - 始终以异步后台任务方式运行并立即返回 `task_id`，不阻塞远端 Agent 会话；支持 `title`（人类可读任务标题）与 `session_id`（续跑已有会话）。
+  - 任务结束时自动解析 `pi --mode json` 输出，将结构化摘要（`Session ID`、`Stop Reason`、`Tool Calls`、`Final Output`、`Error`）追加到 `poll_bg` / `wait_bg` 输出与 SMTP 完成邮件通知正文（配合 Gemini 邮件触发器自动唤醒会话）。
+
 ### Tool 级结构化审计日志与多平台用量统计
 
 每次 MCP `tools/call` 调用都会输出一条 `msg: "mcp tool call"` 的结构化 JSON `slog.Info` 日志（不记录任何密钥、原始 Bearer Token、文件内容或命令载荷），便于自托管用户按平台（如 `gemini-web` / `chatgpt-web` / CLI）做审计与用量统计：

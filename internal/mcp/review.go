@@ -33,8 +33,8 @@ type ReviewCodeInput struct {
 	Focus      string   `json:"focus,omitempty" jsonschema:"Optional short review focus hint (e.g. concurrency, auth, migrations); the full review prompt is built into workspace-mcp"`
 	Fetch      bool     `json:"fetch,omitempty" jsonschema:"Fetch base_ref/head_ref from origin before creating the isolated review worktree (default false)"`
 	Model      string   `json:"model,omitempty" jsonschema:"Optional model override for this review run"`
+	Title      string   `json:"title,omitempty" jsonschema:"Optional short task label (e.g. 'PR #89 diff review') included in list_bg and completion notifications for self-describing async wake-ups"`
 	Provider   string   `json:"provider,omitempty" jsonschema:"Optional provider override for this review run"`
-	Background bool     `json:"background,omitempty" jsonschema:"Run code review asynchronously as a background task returning task_id for poll_bg/wait_bg/kill_bg"`
 	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (bounded by subagent.max_timeout)"`
 }
 
@@ -60,7 +60,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        security.ToolReviewCode,
-		Description: "Run an independent, strict read-only code review using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's built-in review prompt. Pass project/work_dir and optional base_ref/head_ref (no raw diff needed); supports sync or background execution.",
+		Description: "Run an independent, strict read-only code review asynchronously using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's configured review prompt (diff or full mode). Always returns immediately with a task_id (never blocks the caller session); monitor via poll_bg/list_bg/kill_bg or rely on the completion notification (which includes the parsed review summary).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input ReviewCodeInput) (*sdkmcp.CallToolResult, any, error) {
 		target := strings.TrimSpace(input.WorkDir)
 		if target == "" {
@@ -73,6 +73,15 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		projectID, repoRoot, err := deps.Workspace.ResolveRepoRoot(target)
 		if err != nil {
 			return nil, nil, err
+		}
+		if explicitProj := strings.TrimSpace(input.Project); explicitProj != "" && strings.TrimSpace(input.WorkDir) != "" {
+			explicitID, _, projErr := deps.Workspace.ResolveRepoRoot(explicitProj)
+			if projErr != nil {
+				return nil, nil, projErr
+			}
+			if explicitID != projectID {
+				return nil, nil, fmt.Errorf("project %q does not match work_dir project %q", explicitID, projectID)
+			}
 		}
 		if err := authorizeProjectID(ctx, authz, projectID); err != nil {
 			return nil, nil, err
@@ -96,40 +105,46 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			return nil, nil, err
 		}
 
+		title := sanitizeOneLineTitle(input.Title)
+		subCfg := deps.Subagent.Config()
 		timeout := time.Duration(input.TimeoutSec) * time.Second
-		if input.Background {
-			bgInfo, bgErr := startBackgroundReview(deps, prepReview, input.Model, input.Provider, timeout)
-			if bgErr != nil {
-				prepReview.Cleanup()
-				return nil, nil, bgErr
-			}
-			return jsonToolResult(map[string]any{
-				"task_id":    bgInfo.ID,
-				"mode":       prepReview.Mode,
-				"project":    projectID,
-				"base_ref":   prepReview.BaseRef,
-				"head_ref":   prepReview.HeadRef,
-				"isolated":   prepReview.Isolated,
-				"background": true,
-				"status":     bgInfo.Status,
-				"log_path":   bgInfo.LogPath,
-			})
+		if timeout <= 0 {
+			timeout = subCfg.DefaultTimeout.Duration
 		}
-
-		defer prepReview.Cleanup()
-		res, err := deps.Subagent.RunReview(ctx, prepReview, input.Model, input.Provider, timeout)
-		if err != nil {
-			return nil, nil, err
+		if subCfg.MaxTimeout.Duration > 0 && timeout > subCfg.MaxTimeout.Duration {
+			timeout = subCfg.MaxTimeout.Duration
 		}
-		return jsonToolResult(res)
+		bgInfo, bgErr := startBackgroundReview(deps, prepReview, title, input.Model, input.Provider, timeout)
+		if bgErr != nil {
+			prepReview.Cleanup()
+			return nil, nil, bgErr
+		}
+		resp := map[string]any{
+			"task_id":    bgInfo.ID,
+			"mode":       prepReview.Mode,
+			"project":    projectID,
+			"base_ref":   prepReview.BaseRef,
+			"head_ref":   prepReview.HeadRef,
+			"isolated":   prepReview.Isolated,
+			"status":     bgInfo.Status,
+			"log_path":   bgInfo.LogPath,
+			"async_hint": "Review is running asynchronously; do not block waiting. Use poll_bg/list_bg/kill_bg or wait for the completion notification.",
+		}
+		if title != "" {
+			resp["title"] = title
+		}
+		return jsonToolResult(resp)
 	})
 }
 
-func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
+func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, title, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
 	var prepCmd *subagent.PreparedCommand
 	label := fmt.Sprintf("review_code[%s] (%s)", prepReview.Mode, prepReview.Project)
 	if prepReview.Mode == subagent.ReviewModeDiff && (prepReview.BaseRef != "" || prepReview.HeadRef != "") {
 		label = fmt.Sprintf("review_code[diff] (%s %s...%s)", prepReview.Project, prepReview.BaseRef, prepReview.HeadRef)
+	}
+	if title != "" {
+		label = fmt.Sprintf("review_code[%s]: %s (%s)", prepReview.Mode, title, prepReview.Project)
 	}
 
 	return deps.Tasks.StartExternalBG(task.ExternalBGOptions{
@@ -153,7 +168,8 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 			prepCmd = pc
 			return pc.Cmd, pc.Cancel, nil
 		},
-		Redact: deps.Subagent.RedactSecrets,
+		Redact:        deps.Subagent.RedactSecrets,
+		FormatSummary: subagent.FormatSubagentSummary,
 		OnComplete: func(_ task.BGStatus) {
 			if prepCmd != nil {
 				prepCmd.Release()

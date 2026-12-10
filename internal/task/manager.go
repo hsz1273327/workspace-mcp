@@ -111,6 +111,7 @@ type bgTask struct {
 	logFile       *os.File
 	doneCh        chan struct{}
 	customCancel  func()
+	formatSummary func([]byte) string
 	onComplete    func(BGStatus)
 	mu            sync.Mutex
 	killRequested bool
@@ -169,6 +170,12 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 		b.data = b.data[:b.maxBytes]
 	}
 	return origLen, nil
+}
+
+func (b *lockedBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.baseOffset > 0
 }
 
 func (b *lockedBuffer) Bytes() []byte {
@@ -898,6 +905,25 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	snap := bt.info
 	bt.mu.Unlock()
 
+	outputTail := string(bt.buf.Tail(notifyTailBytes))
+	if bt.formatSummary != nil {
+		rawOut := bt.buf.Bytes()
+		if bt.buf.Truncated() && snap.LogPath != "" {
+			if head := readLogHeader(snap.LogPath, 4096); len(head) > 0 {
+				combined := make([]byte, 0, len(head)+1+len(rawOut))
+				combined = append(combined, head...)
+				combined = append(combined, '\n')
+				combined = append(combined, rawOut...)
+				rawOut = combined
+			}
+		}
+		if summary := strings.TrimSpace(bt.formatSummary(rawOut)); summary != "" {
+			// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
+			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
+			outputTail = truncateUTF8(summary, notifyTailBytes)
+		}
+	}
+
 	// Prune finished tasks before closing doneCh so callers waking from WaitBG
 	// always observe the retention limit deterministically.
 	if bt.onComplete != nil {
@@ -933,7 +959,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		StartedAt:  snap.StartedAt,
 		FinishedAt: now,
 		LogPath:    snap.LogPath,
-		OutputTail: string(bt.buf.Tail(notifyTailBytes)),
+		OutputTail: outputTail,
 	})
 }
 
@@ -1202,4 +1228,40 @@ func missingToolName(err error, fallback string) string {
 		return execErr.Name
 	}
 	return fallback
+}
+
+func readLogHeader(path string, maxBytes int) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, maxBytes)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return nil
+	}
+	return buf[:n]
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const suffix = "\n... [truncated]"
+	limit := maxBytes - len(suffix)
+	if limit <= 0 {
+		return s[:maxBytes]
+	}
+	cut := 0
+	for i := range s {
+		if i > limit {
+			break
+		}
+		cut = i
+	}
+	if cut == 0 {
+		return suffix
+	}
+	return strings.TrimRight(s[:cut], " \t\r\n") + suffix
 }

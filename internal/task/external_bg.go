@@ -27,8 +27,9 @@ type ExternalBGOptions struct {
 	RuntimeMode  runtime.Mode
 	Timeout      time.Duration
 	Prepare      func(taskCtx context.Context) (*exec.Cmd, func(), error) // returns cmd, optional customCancel, err
-	Redact       func([]byte) []byte
-	OnComplete   func(BGStatus)
+	Redact        func([]byte) []byte
+	FormatSummary func([]byte) string
+	OnComplete    func(BGStatus)
 }
 
 type redactingWriter struct {
@@ -184,11 +185,12 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		repoRoot:     opts.RepoRoot,
 		cmd:          cmd,
 		cancel:       cancel,
-		customCancel: customCancel,
-		buf:          buf,
-		logFile:      logFile,
-		doneCh:       make(chan struct{}),
-		onComplete:   opts.OnComplete,
+		customCancel:  customCancel,
+		formatSummary: opts.FormatSummary,
+		buf:           buf,
+		logFile:       logFile,
+		doneCh:        make(chan struct{}),
+		onComplete:    opts.OnComplete,
 	}
 
 	m.mu.Lock()

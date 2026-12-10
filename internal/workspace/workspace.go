@@ -139,6 +139,24 @@ func (s *Service) ResolveRepoRoot(target string) (string, string, error) {
 	return projectID, repoRoot, nil
 }
 
+// ResolveWorkDir resolves a workspace alias, canonical project ID, or subdirectory path inside
+// a repository to (projectID, repoRoot, resolvedDir).
+func (s *Service) ResolveWorkDir(target string) (string, string, string, error) {
+	resolved, err := s.guard.Resolve(target)
+	if err != nil {
+		return "", "", "", err
+	}
+	projectID := s.guard.ProjectID(resolved)
+	if projectID == "" {
+		return "", "", "", fmt.Errorf("path %q must point inside a repository (<host>/<owner>/<repo>)", target)
+	}
+	repoRoot, err := s.guard.Resolve(projectID)
+	if err != nil {
+		return "", "", "", err
+	}
+	return projectID, repoRoot, resolved, nil
+}
+
 // ListWorkspaces discovers allowed repositories organized as <root>/<host>/<owner>/<repo>.
 func (s *Service) ListWorkspaces() ([]Info, error) {
 	hosts, err := os.ReadDir(s.guard.Root())

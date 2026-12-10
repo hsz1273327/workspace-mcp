@@ -18,9 +18,10 @@
 | `internal/workspace` | 扫描 `<root>/<host>/<owner>/<repo>` 发现允许的仓库（含 `alias`/`host`/`owner`/`repo` 元数据）、只读目录浏览（`list_dir`）、有界文本读取（10 MiB 上限）、魔数校验图片与音频读取（`read_image` PNG/JPEG/WebP/GIF、`read_audio` WAV/MP3/OGG/FLAC/M4A/AAC/WebM，各 5 MiB 上限）、可选共享只读素材收件箱（`list_inbox`、`import_asset` 原子落盘与 `sync_inbox` 内网触发）、流式 `ripgrep` 加速代码检索与只读 Git 状态查询（自动注入受限 `safe.directory`）。 |
 | `internal/preview` | 可插拔短期预览链接服务（零第三方 Go 依赖，标准库原生 RESP2 客户端支持 `redis://` 与 `rediss://`）：原子单键存储元数据与二进制正文，签发 HMAC-SHA256 短期直链（`/preview/<id>?exp=...&sig=...`），通过 `http.ServeContent` 原生支持浏览器音视频 `Range` 拖拽，并对 `.html`/`.svg`/`.js` 等强制 `attachment` + 沙箱 CSP 杜绝同源 XSS。 |
 | `internal/runtime` | 统一 `Executor` 接口，依据项目配置与 `.devcontainer/devcontainer.json` 自动路由至宿主机直接执行（`DirectExecutor`）或按需拉起/复用的 Dev Container（`DevContainerExecutor`），支持单飞冷启动、POSIX `sh` 精简镜像回退、容器状态查询/重建/停止（`devcontainer_control`）、容器内孤儿进程清理与空闲 TTL 自动回收。 |
+| `internal/subagent` | 可插拔外挂 `pi` 子代理引擎（`docker` DinD 托管容器 / `direct` 本机模式，经 `stdin` 传 Prompt、仅注入目标 API Key 并强制剥离 `GH_TOKEN`/`GITEA_TOKEN`）、独立 detached git worktree 代码审查（`diff`/`full` 双模式 + 自定义 Prompt）以及 `pi --mode json` 结构化完成摘要解析器（`FormatSubagentSummary`）。 |
 | `internal/task` | 同步命令执行（`run_bash` 按路由策略、`run_python` 限定在控制面执行；默认 `30s`、默认硬上限 `45s`）、受限控制面 CLI（`run_control_cli`）、受控仓库克隆（`clone_repo`，支持免 URL 结构化参数与 `background: true` 后台克隆）、Dev Container 生命周期控制（`devcontainer_control`）与异步后台任务管理器：支持由 `work_dir` 自动推导并校验规范项目 ID、独立进程组（`Setpgid: true`）、`run_bash`/`start_bg` 禁止直接调用 `gh`/`tea` 守卫、有界滑动内存窗口、并发上限、活跃任务回收豁免、短等待 `WaitBG`、历史任务淘汰、过期日志清理及异步完成/缺工具邮件通知钩子。 |
 | `internal/notify` | 基于 Go 标准库 `net/smtp` 与 `crypto/tls`（强制 TLS 1.2+ / STARTTLS）的可选任务完成与缺工具邮件通知器，支持自定义标题前缀以触发远端 Agent 自动唤醒。 |
-| `internal/mcp` | 基于官方 Go MCP SDK 注册 17 个常驻强类型工具（及按 `assets.*` 条件注册的最多 3 个素材收件箱工具、按 `preview.redis_url` 条件注册的 1 个短期预览工具），挂载 `/mcp` Streamable HTTP 处理器、`/preview/` 签名预览端点、`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server`、`/oauth/authorize`、`/oauth/token`、全路由 `Host` 白名单中间件与 `/healthz` 健康检查。 |
+| `internal/mcp` | 基于官方 Go MCP SDK 注册 17 个常驻强类型工具（及按 `assets.*`、`preview.redis_url`、`subagent.enabled` 条件注册的最多 8 个可选工具：共享收件箱/发件箱、短期预览与外挂子代理 `review_code`/`dispatch_subagent`），挂载 `/mcp` Streamable HTTP 处理器、`/preview/` 签名预览端点、`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server`、`/oauth/authorize`、`/oauth/token`、全路由 `Host` 白名单中间件与 `/healthz` 健康检查。 |
 
 ## 3. 安全边界设计
 
@@ -54,7 +55,7 @@
 | `kill_bg` | 后台任务 | `id` | 无 | 强杀后台任务进程组（DevContainer 模式下同步清理容器内子孙进程） |
 | `list_bg` | 后台任务 | 无 | 无 | 列出内存中追踪的所有后台任务及其生命周期状态（只读） |
 
-### 条件注册工具（可选，最多 4 个）
+### 条件注册工具（可选，最多 8 个）
 
 未配置对应能力时以下工具**不会出现在 MCP `tools/list` 中**，零上下文负担：
 
@@ -66,6 +67,8 @@
 | `export_asset` | 配置 `assets.outbox_dir`（多客户端 RBAC 下默认拒绝，需显式开启 `allow_shared_space_write: true`） | `source`、`dest` | `overwrite`（默认 `false`） | 将已授权仓库中的单个常规文件原子复制到共享发件箱 `outbox_dir`（受 `max_export_bytes` 默认 50 MiB 限制，拒绝软链接/隐藏路径/`.partial`），返回 `outbox/<rel>` 供其他仓库直接经 `list_inbox`/`import_asset` 本地拉取 |
 | `sync_outbox` | 同时配置 `assets.outbox_dir` 与 `assets.outbox_sync_url`（受 `allow_shared_space_write` RBAC 门控） | 无 | `job_id` | 向管理员配置的内网地址（复用同一 `rclone rcd` Sidecar）发送有界超时无重定向 HTTP POST 将发件箱推送至远端存储，或传 `job_id` 轮询异步任务状态 |
 | `create_preview_link` | 配置 `preview.redis_url` | `path` 或 (`work_dir` + `container_path`) | `filename`, `ttl_minutes` | 从工作区路径或 DevContainer 内部路径（如 `/tmp/demo.mp3`）拉取过程产物存入 Valkey/Redis（带 TTL 与 LRU 淘汰），返回带 HMAC-SHA256 签名的短期 HTTPS 预览/下载直链 |
+| `review_code` | 配置 `subagent.enabled: true`（多客户端 RBAC 下默认拒绝，需显式开启 `allow_subagent_review: true`） | `project` | `mode`（`diff` / `full`）、`work_dir`、`base_ref`、`head_ref`、`paths`、`focus`、`title`、`fetch`、`model`、`provider`、`timeout_sec` | 纯异步在独立只读 detached git worktree 中调度外挂 `pi` 执行差异审查（`diff`）或全量/子树审计（`full`），立即返回 `task_id` 不阻塞会话并在完成后生成结构化摘要；可选配合 `subagent.review_http.enabled: true` 暴露面向 CI 的**同步** `POST /v1/review` HTTP 接口（Bearer 鉴权） |
+| `dispatch_subagent` | 配置 `subagent.enabled: true`（多客户端 RBAC 下默认拒绝，需显式开启 `allow_subagent_dispatch: true`；计入单实例写者上限，不可与 `reviewer` 组合） | `work_dir`、`prompt` | `project`、`title`、`session_id`、`model`、`provider`、`timeout_sec` | 纯异步在目标仓库工作目录派发写入型 `pi` 子代理任务，立即返回 `task_id` 不阻塞会话；任务完成后自动解析 JSONL 输出并在 `poll_bg`/`wait_bg` 与完成邮件通知中附带结构化摘要（`Session ID`、`Stop Reason`、`Tool Calls`、`Final Output`） |
 
 > 所有仓库路径参数（`path`、`dir`、`work_dir`、`dest`）均推荐使用 `list_workspaces` 返回的无点号别名（如 `ws_demo_a1b2c3/assets/bg.png`），同时向下兼容规范 `<host>/<owner>/<repo>/...` 路径；`project` 省略时由 `work_dir` 自动推导。
 
