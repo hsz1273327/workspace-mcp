@@ -2,8 +2,8 @@ package workspace
 
 import (
 	"bytes"
-	"encoding/json"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +23,8 @@ import (
 const (
 	maxReadImageBytes     = MaxReadImageBytes
 	defaultMaxImportBytes = 50 * 1024 * 1024 // 50 MiB default cap for import_asset
+	defaultMaxExportBytes = 50 * 1024 * 1024 // 50 MiB default cap for export_asset
+	outboxVirtualPrefix   = "outbox"
 	defaultInboxDepth     = 2
 	maxInboxDepth         = 5
 	defaultInboxEntries   = 200
@@ -47,6 +49,7 @@ type ReadImageResult struct {
 type InboxEntry struct {
 	Name    string    `json:"name"`
 	Path    string    `json:"path"`
+	Scope   string    `json:"scope,omitempty"`
 	Type    string    `json:"type"`
 	Size    int64     `json:"size,omitempty"`
 	ModTime time.Time `json:"mod_time,omitempty"`
@@ -62,6 +65,16 @@ type InboxListResult struct {
 
 // ImportAssetResult reports the outcome of copying a file from the shared inbox into a workspace repo.
 type ImportAssetResult struct {
+	Source      string `json:"source"`
+	Dest        string `json:"dest"`
+	Project     string `json:"project"`
+	Alias       string `json:"alias"`
+	BytesCopied int64  `json:"bytes_copied"`
+	Overwritten bool   `json:"overwritten"`
+}
+
+// ExportAssetResult reports the outcome of copying a file from a workspace repo into the shared outbox.
+type ExportAssetResult struct {
 	Source      string `json:"source"`
 	Dest        string `json:"dest"`
 	Project     string `json:"project"`
@@ -465,6 +478,342 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		BytesCopied: written,
 		Overwritten: overwritten,
 	}, nil
+}
+
+// ListSharedAssets provides a unified read view across the read-only shared inbox and,
+// when configured, the writable shared outbox (exposed under the virtual "outbox/" prefix).
+// When outboxDir is empty, behavior is identical to ListInbox.
+func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth, maxEntries int) (*InboxListResult, error) {
+	trimmedInbox := strings.TrimSpace(inboxDir)
+	trimmedOutbox := strings.TrimSpace(outboxDir)
+	if trimmedInbox == "" && trimmedOutbox == "" {
+		return nil, errors.New("shared assets directory is not configured")
+	}
+	if trimmedOutbox == "" {
+		return s.ListInbox(trimmedInbox, subDir, maxDepth, maxEntries)
+	}
+
+	if maxDepth <= 0 {
+		maxDepth = defaultInboxDepth
+	}
+	if maxDepth > maxInboxDepth {
+		maxDepth = maxInboxDepth
+	}
+	if maxEntries <= 0 {
+		maxEntries = defaultInboxEntries
+	}
+	if maxEntries > maxInboxEntries {
+		maxEntries = maxInboxEntries
+	}
+
+	trimmedSub := strings.TrimSpace(subDir)
+	if relOutbox, isOutbox := splitOutboxVirtualPath(trimmedSub); isOutbox {
+		res, err := s.ListInbox(trimmedOutbox, relOutbox, maxDepth, maxEntries)
+		if err != nil {
+			return nil, err
+		}
+		for i := range res.Entries {
+			res.Entries[i].Path = outboxVirtualPrefix + "/" + res.Entries[i].Path
+			res.Entries[i].Scope = outboxVirtualPrefix
+		}
+		res.SubDir = trimmedSub
+		return res, nil
+	}
+
+	if trimmedSub != "" && trimmedSub != "." {
+		if trimmedInbox == "" {
+			return nil, errors.New("assets inbox is not configured")
+		}
+		res, err := s.ListInbox(trimmedInbox, trimmedSub, maxDepth, maxEntries)
+		if err != nil {
+			return nil, err
+		}
+		for i := range res.Entries {
+			res.Entries[i].Scope = "inbox"
+		}
+		return res, nil
+	}
+
+	// Root listing: merge inbox (when configured) and outbox ("outbox/..." virtual namespace).
+	entries := make([]InboxEntry, 0)
+	truncated := false
+
+	if trimmedInbox != "" {
+		inboxRes, err := s.ListInbox(trimmedInbox, "", maxDepth, maxEntries)
+		if err != nil {
+			return nil, err
+		}
+		for i := range inboxRes.Entries {
+			inboxRes.Entries[i].Scope = "inbox"
+		}
+		entries = append(entries, inboxRes.Entries...)
+		truncated = truncated || inboxRes.Truncated
+	}
+
+	if remaining := maxEntries - len(entries); remaining > 0 {
+		if _, statErr := os.Stat(trimmedOutbox); statErr == nil {
+			outboxRes, err := s.ListInbox(trimmedOutbox, "", maxDepth, remaining)
+			if err != nil {
+				return nil, err
+			}
+			for i := range outboxRes.Entries {
+				outboxRes.Entries[i].Path = outboxVirtualPrefix + "/" + outboxRes.Entries[i].Path
+				outboxRes.Entries[i].Scope = outboxVirtualPrefix
+			}
+			entries = append(entries, outboxRes.Entries...)
+			truncated = truncated || outboxRes.Truncated
+		} else if !os.IsNotExist(statErr) && trimmedInbox == "" {
+			return nil, fmt.Errorf("stat assets outbox: %w", statErr)
+		}
+	} else {
+		// Check whether outbox has any visible entries so Truncated is accurate.
+		if _, statErr := os.Stat(trimmedOutbox); statErr == nil {
+			if probe, err := s.ListInbox(trimmedOutbox, "", maxDepth, 1); err == nil && len(probe.Entries) > 0 {
+				truncated = true
+			}
+		}
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Path < entries[j].Path
+	})
+
+	return &InboxListResult{
+		SubDir:        trimmedSub,
+		Entries:       entries,
+		TotalReturned: len(entries),
+		Truncated:     truncated,
+	}, nil
+}
+
+// ImportAssetFromShared copies a regular file from either the read-only shared inbox
+// (bare relative paths) or the shared outbox ("outbox/<rel>" paths when outboxDir is set)
+// into a validated repository destination path.
+func (s *Service) ImportAssetFromShared(inboxDir, outboxDir, source, dest string, maxBytes int64, overwrite bool) (*ImportAssetResult, error) {
+	trimmedOutbox := strings.TrimSpace(outboxDir)
+	trimmedSrc := strings.TrimSpace(source)
+	if trimmedOutbox != "" {
+		if relOutbox, isOutbox := splitOutboxVirtualPath(trimmedSrc); isOutbox {
+			if relOutbox == "" {
+				return nil, errors.New("source asset path cannot be empty")
+			}
+			res, err := s.ImportAsset(trimmedOutbox, relOutbox, dest, maxBytes, overwrite)
+			if err != nil {
+				return nil, err
+			}
+			res.Source = outboxVirtualPrefix + "/" + res.Source
+			return res, nil
+		}
+	}
+	return s.ImportAsset(inboxDir, source, dest, maxBytes, overwrite)
+}
+
+// ExportAsset copies a single regular file from an authorized workspace repository path
+// (accepting dot-free ws_... aliases or canonical <host>/<owner>/<repo>/... paths) into
+// outboxDir/<dest> using an atomic temp-file write (os.Link when overwrite=false; os.Rename
+// when overwrite=true). Returned Dest is prefixed with "outbox/" so another repository can
+// pass it directly to import_asset.
+func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, overwrite bool) (*ExportAssetResult, error) {
+	if strings.TrimSpace(outboxDir) == "" {
+		return nil, errors.New("assets outbox is not configured")
+	}
+	trimmedSrc := strings.TrimSpace(source)
+	if trimmedSrc == "" || trimmedSrc == "." {
+		return nil, errors.New("source path cannot be empty")
+	}
+	cleanedDest := filepath.ToSlash(strings.TrimSpace(dest))
+	if strings.HasPrefix(cleanedDest, "/") {
+		return nil, fmt.Errorf("destination %q must be a relative path inside the shared outbox", dest)
+	}
+	cleanedDest = strings.TrimRight(cleanedDest, "/")
+	if cleanedDest == "" || cleanedDest == "." || cleanedDest == ".." {
+		return nil, errors.New("destination path cannot be empty")
+	}
+	for _, seg := range strings.Split(cleanedDest, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, fmt.Errorf("invalid destination path %q", dest)
+		}
+		if strings.HasPrefix(seg, ".") {
+			return nil, fmt.Errorf("destination %q must not contain hidden dot-prefixed segments", dest)
+		}
+	}
+	parentRel := path.Dir(cleanedDest)
+	baseName := path.Base(cleanedDest)
+	if baseName == "" || baseName == "." || baseName == ".." || strings.ContainsAny(baseName, "/\\") {
+		return nil, fmt.Errorf("invalid destination filename in %q", dest)
+	}
+	if isPartialSyncFile(baseName) {
+		return nil, fmt.Errorf("destination %q must not use the reserved .partial sync suffix", dest)
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxExportBytes
+	}
+
+	srcResolved, err := s.guard.Resolve(trimmedSrc)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace source %q: %w", source, err)
+	}
+	project := s.guard.ProjectID(srcResolved)
+	if project == "" {
+		return nil, fmt.Errorf("source %q must target a file inside a <host>/<owner>/<repo> repository", source)
+	}
+	srcStat, err := os.Stat(srcResolved)
+	if err != nil {
+		return nil, fmt.Errorf("stat workspace source %q: %w", source, err)
+	}
+	if !srcStat.Mode().IsRegular() {
+		return nil, fmt.Errorf("workspace source %q is not a regular file", source)
+	}
+	if srcStat.Size() > maxBytes {
+		return nil, fmt.Errorf("workspace source %q (%d bytes) exceeds max_export_bytes (%d)", source, srcStat.Size(), maxBytes)
+	}
+
+	outboxGuard, err := security.NewPathGuard(outboxDir, nil)
+	if err != nil {
+		return nil, fmt.Errorf("initialize outbox guard: %w", err)
+	}
+
+	// Resolve only the parent directory via PathGuard so an existing symlink at the
+	// destination leaf is inspected directly via Lstat rather than dereferenced.
+	destDir, err := outboxGuard.Resolve(parentRel)
+	if err != nil {
+		return nil, fmt.Errorf("resolve outbox destination %q: %w", dest, err)
+	}
+	destResolved := filepath.Join(destDir, baseName)
+
+	overwritten := false
+	if existing, statErr := os.Lstat(destResolved); statErr == nil {
+		if existing.IsDir() {
+			return nil, fmt.Errorf("destination %q is a directory", dest)
+		}
+		if existing.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
+		}
+		if !overwrite {
+			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
+		}
+		overwritten = true
+	} else if !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("check outbox destination %q: %w", dest, statErr)
+	}
+
+	if mkErr := os.MkdirAll(destDir, 0o755); mkErr != nil {
+		return nil, fmt.Errorf("create outbox destination directory for %q: %w", dest, mkErr)
+	}
+
+	// Re-resolve the existing parent directory after MkdirAll so any symlink introduced
+	// in parent components is detected before creating the temp file inside destDir.
+	verifiedDir, err := outboxGuard.ResolveDir(parentRel)
+	if err != nil {
+		return nil, fmt.Errorf("re-verify outbox destination directory for %q after mkdir: %w", dest, err)
+	}
+	destDir = verifiedDir
+
+	srcFile, err := os.Open(srcResolved)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace source %q: %w", source, err)
+	}
+	defer func() { _ = srcFile.Close() }()
+
+	tmpFile, err := os.CreateTemp(destDir, ".export-asset-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp file in %q: %w", destDir, err)
+	}
+	tmpPath := tmpFile.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	written, copyErr := io.Copy(tmpFile, io.LimitReader(srcFile, maxBytes+1))
+	closeErr := tmpFile.Close()
+	if copyErr != nil {
+		return nil, fmt.Errorf("copy workspace source %q: %w", source, copyErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close temp file: %w", closeErr)
+	}
+	if written > maxBytes {
+		return nil, fmt.Errorf("workspace source %q exceeds max_export_bytes (%d)", source, maxBytes)
+	}
+	if chmodErr := os.Chmod(tmpPath, 0o644); chmodErr != nil {
+		return nil, fmt.Errorf("chmod exported asset: %w", chmodErr)
+	}
+
+	// Re-verify destination parent directory and leaf immediately before finalizing
+	// to mitigate TOCTOU symlink-swap escapes outside the outbox boundary.
+	finalDir, err := outboxGuard.ResolveDir(parentRel)
+	if err != nil {
+		return nil, fmt.Errorf("re-verify outbox destination directory for %q before finalize: %w", dest, err)
+	}
+	if finalDir != destDir {
+		return nil, fmt.Errorf("destination %q changed during export; aborting finalize", dest)
+	}
+	finalDest := filepath.Join(finalDir, baseName)
+	if existing, statErr := os.Lstat(finalDest); statErr == nil {
+		if existing.IsDir() {
+			return nil, fmt.Errorf("destination %q is a directory", dest)
+		}
+		if existing.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
+		}
+		if !overwrite {
+			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
+		}
+		overwritten = true
+	} else if !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("re-check outbox destination %q: %w", dest, statErr)
+	}
+
+	if !overwrite {
+		if linkErr := os.Link(tmpPath, finalDest); linkErr != nil {
+			if errors.Is(linkErr, os.ErrExist) {
+				return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
+			}
+			return nil, fmt.Errorf("finalize exported asset %q: %w", dest, linkErr)
+		}
+	} else {
+		if renameErr := os.Rename(tmpPath, finalDest); renameErr != nil {
+			return nil, fmt.Errorf("finalize exported asset %q: %w", dest, renameErr)
+		}
+		renamed = true
+	}
+
+	relSrc, srcRelErr := filepath.Rel(s.guard.Root(), srcResolved)
+	if srcRelErr != nil {
+		relSrc = trimmedSrc
+	}
+	relDest, destRelErr := filepath.Rel(outboxGuard.Root(), finalDest)
+	if destRelErr != nil {
+		relDest = cleanedDest
+	}
+
+	return &ExportAssetResult{
+		Source:      filepath.ToSlash(relSrc),
+		Dest:        outboxVirtualPrefix + "/" + filepath.ToSlash(relDest),
+		Project:     project,
+		Alias:       security.WorkspaceAlias(project),
+		BytesCopied: written,
+		Overwritten: overwritten,
+	}, nil
+}
+
+func splitOutboxVirtualPath(raw string) (rel string, isOutbox bool) {
+	slash := filepath.ToSlash(strings.TrimSpace(raw))
+	for strings.HasPrefix(slash, "./") {
+		slash = strings.TrimPrefix(slash, "./")
+	}
+	slash = strings.TrimRight(slash, "/")
+	if slash == outboxVirtualPrefix {
+		return "", true
+	}
+	prefix := outboxVirtualPrefix + "/"
+	if strings.HasPrefix(slash, prefix) {
+		return strings.TrimPrefix(slash, prefix), true
+	}
+	return "", false
 }
 
 // SyncInbox triggers an administrator-configured internal HTTP POST endpoint (such as rclone rcd)

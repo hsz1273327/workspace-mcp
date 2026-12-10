@@ -462,10 +462,11 @@ func buildClientAuthorizer(cfg *config.Config) (*security.ClientAuthorizer, erro
 	policies := make(map[string]security.ClientPolicy, len(cfg.Auth.OAuth.Builtin.Clients))
 	for rawID, c := range cfg.Auth.OAuth.Builtin.Clients {
 		policies[strings.TrimSpace(rawID)] = security.ClientPolicy{
-			Role:            c.Role,
-			AllowedTools:    c.AllowedTools,
-			DeniedTools:     c.DeniedTools,
-			AllowedProjects: c.AllowedProjects,
+			Role:                  c.Role,
+			AllowedTools:          c.AllowedTools,
+			DeniedTools:           c.DeniedTools,
+			AllowedProjects:       c.AllowedProjects,
+			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
 		}
 	}
 	return security.NewClientAuthorizer(policies)

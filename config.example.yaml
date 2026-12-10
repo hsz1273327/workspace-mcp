@@ -69,12 +69,14 @@ auth:
       #   allowed_tools: [...]   # 显式工具白名单（fail-closed）
       #   denied_tools: [...]    # 显式工具黑名单（优先级高于 role 与 allowed_tools）
       #   allowed_projects: [...]# 客户端级仓库白名单（与全局 workspace.allowed_projects 取交集）
+      #   allow_shared_space_write: false  # 显式授予 export_asset / sync_outbox 权限（默认拒绝，即使是 admin 角色也需显式开启；不可与 readonly 组合）
       clients: {}
       #   gemini-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://oauth-redirect.googleusercontent.com/r/"
       #     role: "admin"
+      #     allow_shared_space_write: true
       #   chatgpt-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
       #     allowed_redirect_uri_prefixes:
@@ -178,6 +180,34 @@ assets:
   # sync_inbox 单次同步超时上限（默认 "30s"，最大 "2m"）
   # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT
   sync_timeout: "30s"
+  # --- 可选：共享产物发件箱（与只读 inbox_dir 物理隔离；跨仓库产物中转与受控回传云端） ---
+  # 留空时 MCP 不会注册 export_asset / sync_outbox；配置后 list_inbox / import_asset 自动合并
+  # 暴露虚拟命名空间 outbox/<path>，跨仓库可零往返直接互取产物。
+  # 注意：export_asset 与 sync_outbox 在多客户端 RBAC 下默认拒绝，须为客户端显式开启 allow_shared_space_write: true。
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_DIR
+  outbox_dir: ""
+  # export_asset 单文件导出字节上限（默认 52428800 即 50 MiB）
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES
+  max_export_bytes: 52428800
+  # 可选：将 outbox_dir 反向推送至远端存储的内网触发地址（复用同一个 rclone-sync Sidecar: "http://rclone-sync:5572/sync/copy"）
+  # 仅当 outbox_dir 与 outbox_sync_url 均非空时才暴露 sync_outbox 工具（若使用 NFS/SMB 或仅需本地跨仓库中转，保持留空即可）。
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_URL
+  outbox_sync_url: ""
+  # 可选：异步推送任务状态查询地址（留空时回退至 sync_status_url 或自动推导同源 /job/status）
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_STATUS_URL
+  outbox_sync_status_url: ""
+  # 可选：发往 outbox_sync_url 的 JSON 请求体（例如 '{"srcFs":"/assets-outbox","dstFs":"gdrive:outbox","_async":true}'）
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_PAYLOAD
+  outbox_sync_payload: ""
+  # 可选：outbox_sync_url 独立认证配置；全部留空时自动复用上方 sync_basic_auth_* / sync_bearer_token_env
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_USER / WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_PASSWORD_ENV
+  outbox_sync_basic_auth_user: ""
+  outbox_sync_basic_auth_password_env: ""
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BEARER_TOKEN_ENV
+  outbox_sync_bearer_token_env: ""
+  # sync_outbox 单次推送超时上限（默认 "30s"，最大 "2m"）
+  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT
+  outbox_sync_timeout: "30s"
 
 preview:
   # 可选：过程产物短期签名预览链接（create_preview_link），采用可插拔 Redis/Valkey Sidecar 模式。

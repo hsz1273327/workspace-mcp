@@ -63,6 +63,8 @@
 | `list_inbox` | 配置 `assets.inbox_dir` | 无 | `sub_dir`、`max_depth`（默认 2，上限 5）、`max_entries`（默认 200，上限 1000） | 只读浏览全局共享只读素材收件箱（自动跳过隐藏文件与 `*.partial` 同步中文件） |
 | `import_asset` | 配置 `assets.inbox_dir` | `source`、`dest` | `overwrite`（默认 `false`） | 将共享收件箱中的单个素材原子复制到目标仓库路径（受 `max_import_bytes` 默认 50 MiB 限制，拒绝软链接目标） |
 | `sync_inbox` | 同时配置 `assets.inbox_dir` 与 `assets.sync_url` | 无 | `job_id` | 向管理员配置的内网地址（如 `rclone rcd` Sidecar）发送有界超时 HTTP POST 触发同步（支持 `_async` 返回 `job_id`），或传 `job_id` 查询异步任务状态（支持 `assets.sync_status_url` 或自动推导 `/job/status`） |
+| `export_asset` | 配置 `assets.outbox_dir`（多客户端 RBAC 下默认拒绝，需显式开启 `allow_shared_space_write: true`） | `source`、`dest` | `overwrite`（默认 `false`） | 将已授权仓库中的单个常规文件原子复制到共享发件箱 `outbox_dir`（受 `max_export_bytes` 默认 50 MiB 限制，拒绝软链接/隐藏路径/`.partial`），返回 `outbox/<rel>` 供其他仓库直接经 `list_inbox`/`import_asset` 本地拉取 |
+| `sync_outbox` | 同时配置 `assets.outbox_dir` 与 `assets.outbox_sync_url`（受 `allow_shared_space_write` RBAC 门控） | 无 | `job_id` | 向管理员配置的内网地址（复用同一 `rclone rcd` Sidecar）发送有界超时无重定向 HTTP POST 将发件箱推送至远端存储，或传 `job_id` 轮询异步任务状态 |
 | `create_preview_link` | 配置 `preview.redis_url` | `path` 或 (`work_dir` + `container_path`) | `filename`, `ttl_minutes` | 从工作区路径或 DevContainer 内部路径（如 `/tmp/demo.mp3`）拉取过程产物存入 Valkey/Redis（带 TTL 与 LRU 淘汰），返回带 HMAC-SHA256 签名的短期 HTTPS 预览/下载直链 |
 
 > 所有仓库路径参数（`path`、`dir`、`work_dir`、`dest`）均推荐使用 `list_workspaces` 返回的无点号别名（如 `ws_demo_a1b2c3/assets/bg.png`），同时向下兼容规范 `<host>/<owner>/<repo>/...` 路径；`project` 省略时由 `work_dir` 自动推导。

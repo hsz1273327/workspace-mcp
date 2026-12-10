@@ -143,6 +143,7 @@ func resolveAuditProjectFromRawArgs(toolName string, rawArgs json.RawMessage, ws
 		Dir      string `json:"dir"`
 		Path     string `json:"path"`
 		Dest     string `json:"dest"`
+		Source   string `json:"source"`
 		ID       string `json:"id"`
 		Provider string `json:"provider"`
 		Host     string `json:"host"`
@@ -179,7 +180,7 @@ func resolveAuditProjectFromRawArgs(toolName string, rawArgs json.RawMessage, ws
 				return proj
 			}
 		}
-		for _, candidate := range []string{fields.WorkDir, fields.Dir, fields.Path, fields.Dest} {
+		for _, candidate := range []string{fields.WorkDir, fields.Dir, fields.Path, fields.Dest, fields.Source} {
 			if strings.TrimSpace(candidate) == "" {
 				continue
 			}

@@ -49,8 +49,10 @@
 | `run_bash` | Sync Execution | `work_dir`, `script` | `project`, `timeout_sec` | Runs a short shell script synchronously inside the repository (default `30s`, default hard cap `45s`; uses `.devcontainer` when present with `sh` fallback; blocks direct `gh`/`tea` calls). |
 | `run_python` | Sync Execution | `work_dir`, `script` | `project`, `timeout_sec` | Runs a short `python3` script synchronously on the control plane outside DevContainers (default `30s`, default hard cap `45s`). |
 | `start_bg` | Background Task | `work_dir`, `command` | `project`, `timeout_sec` | Starts a background command in its own process group with full log output on disk and returns a task `id` (uses `.devcontainer` when present; blocks direct `gh`/`tea` calls). |
-| `poll_bg` | Background Task | `id` | `offset`, `max_bytes` (default 32768), `raw_output` | Reads incremental output and status from a background task by byte offset (cleans ANSI and `` progress frames by default; read-only). |
-| `wait_bg` | Background Task | `id` | `offset`, `max_bytes`, `wait_timeout_sec` (default 25, max 60), `raw_output` | Waits briefly for a background task to complete and returns status and incremental output (cleans ANSI and `` progress frames by default; read-only). |
+| `poll_bg` | Background Task | `id` | `offset`, `max_bytes` (default 32768), `raw_output` | Reads incremental output and status from a background task by byte offset (cleans ANSI and `
+` progress frames by default; read-only). |
+| `wait_bg` | Background Task | `id` | `offset`, `max_bytes`, `wait_timeout_sec` (default 25, max 60), `raw_output` | Waits briefly for a background task to complete and returns status and incremental output (cleans ANSI and `
+` progress frames by default; read-only). |
 | `kill_bg` | Background Task | `id` | None | Terminates a background task process group (and cleans descendant processes inside DevContainers). |
 | `list_bg` | Background Task | None | None | Lists tracked background tasks in memory and their lifecycle states (read-only). |
 
@@ -63,6 +65,8 @@ Unconfigured optional tools are **omitted from MCP `tools/list`** with zero cont
 | `list_inbox` | `assets.inbox_dir` configured | None | `sub_dir`, `max_depth` (default 2, max 5), `max_entries` (default 200, max 1000) | Browses the shared read-only assets inbox (skips dotfiles and `*.partial` files in sync). |
 | `import_asset` | `assets.inbox_dir` configured | `source`, `dest` | `overwrite` (default `false`) | Atomically copies a single asset from the shared inbox to a target repository path (subject to `max_import_bytes`, default 50 MiB; rejects symlink targets). |
 | `sync_inbox` | Both `assets.inbox_dir` and `assets.sync_url` configured | None | `job_id` | Sends a bounded no-redirect HTTP POST to `assets.sync_url` (such as `rclone rcd`, supporting `_async` `job_id`) or queries async job status via `job_id` (`assets.sync_status_url` or derived `/job/status`). |
+| `export_asset` | `assets.outbox_dir` configured (default-deny under multi-client RBAC; requires `allow_shared_space_write: true`) | `source`, `dest` | `overwrite` (default `false`) | Atomically copies a regular file from an authorized repository into the shared outbox (subject to `max_export_bytes`, default 50 MiB; rejects symlinks, dotfiles, and `.partial` names), returning `outbox/<rel>` for immediate local cross-repo import via `list_inbox`/`import_asset`. |
+| `sync_outbox` | Both `assets.outbox_dir` and `assets.outbox_sync_url` configured (gated by `allow_shared_space_write` RBAC) | None | `job_id` | Sends a bounded no-redirect HTTP POST to `assets.outbox_sync_url` (reusing the same `rclone rcd` sidecar) to push the outbox to remote storage, or polls async job status via `job_id`. |
 | `create_preview_link` | `preview.redis_url` configured | `path` or (`work_dir` + `container_path`) | `filename`, `ttl_minutes` | Reads an artifact from a workspace path or DevContainer path (such as `/tmp/demo.mp3`) into Valkey/Redis (with TTL and LRU eviction) and returns a short-lived HMAC-SHA256 signed HTTPS preview/download URL. |
 
 > Dot-free workspace aliases returned by `list_workspaces` (such as `ws_demo_a1b2c3/assets/bg.png`) are recommended for `path`, `dir`, `work_dir`, and `dest`, alongside canonical `<host>/<owner>/<repo>/...` paths; `project` is inferred from `work_dir` when omitted.

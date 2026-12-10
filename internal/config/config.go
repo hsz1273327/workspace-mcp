@@ -63,15 +63,24 @@ type Config struct {
 // and an optional internal HTTP trigger for on-demand sidecar synchronization (e.g. rclone rcd).
 // When InboxDir is empty, inbox tools are not registered on the MCP server.
 type AssetsConfig struct {
-	InboxDir             string   `json:"inbox_dir"`
-	MaxImportBytes       int64    `json:"max_import_bytes"`
-	SyncURL              string   `json:"sync_url"`
-	SyncStatusURL        string   `json:"sync_status_url"`
-	SyncPayload          string   `json:"sync_payload"`
-	SyncBasicAuthUser    string   `json:"sync_basic_auth_user"`
-	SyncBasicAuthPassEnv string   `json:"sync_basic_auth_password_env"`
-	SyncBearerTokenEnv   string   `json:"sync_bearer_token_env"`
-	SyncTimeout          Duration `json:"sync_timeout"`
+	InboxDir                   string   `json:"inbox_dir"`
+	MaxImportBytes             int64    `json:"max_import_bytes"`
+	SyncURL                    string   `json:"sync_url"`
+	SyncStatusURL              string   `json:"sync_status_url"`
+	SyncPayload                string   `json:"sync_payload"`
+	SyncBasicAuthUser          string   `json:"sync_basic_auth_user"`
+	SyncBasicAuthPassEnv       string   `json:"sync_basic_auth_password_env"`
+	SyncBearerTokenEnv         string   `json:"sync_bearer_token_env"`
+	SyncTimeout                Duration `json:"sync_timeout"`
+	OutboxDir                  string   `json:"outbox_dir"`
+	MaxExportBytes             int64    `json:"max_export_bytes"`
+	OutboxSyncURL              string   `json:"outbox_sync_url"`
+	OutboxSyncStatusURL        string   `json:"outbox_sync_status_url"`
+	OutboxSyncPayload          string   `json:"outbox_sync_payload"`
+	OutboxSyncBasicAuthUser    string   `json:"outbox_sync_basic_auth_user"`
+	OutboxSyncBasicAuthPassEnv string   `json:"outbox_sync_basic_auth_password_env"`
+	OutboxSyncBearerTokenEnv   string   `json:"outbox_sync_bearer_token_env"`
+	OutboxSyncTimeout          Duration `json:"outbox_sync_timeout"`
 }
 
 // PreviewConfig configures optional ephemeral signed preview links backed by a pluggable
@@ -143,6 +152,7 @@ type BuiltinOAuthClientConfig struct {
 	AllowedTools               []string `json:"allowed_tools"`
 	DeniedTools                []string `json:"denied_tools"`
 	AllowedProjects            []string `json:"allowed_projects"`
+	AllowSharedSpaceWrite      bool     `json:"allow_shared_space_write"`
 }
 
 // BuiltinOAuthConfig configures the built-in single-user OAuth 2.0 Authorization Server
@@ -284,8 +294,10 @@ func Default() *Config {
 			HostAliases: map[string]string{},
 		},
 		Assets: AssetsConfig{
-			MaxImportBytes: 50 * 1024 * 1024,
-			SyncTimeout:    Duration{Duration: 30 * time.Second},
+			MaxImportBytes:    50 * 1024 * 1024,
+			SyncTimeout:       Duration{Duration: 30 * time.Second},
+			MaxExportBytes:    50 * 1024 * 1024,
+			OutboxSyncTimeout: Duration{Duration: 30 * time.Second},
 		},
 		Preview: PreviewConfig{
 			KeyPrefix:    "workspace-mcp:preview:",
@@ -428,6 +440,37 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT")); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
 			cfg.Assets.SyncTimeout = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_DIR")); v != "" {
+		cfg.Assets.OutboxDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			cfg.Assets.MaxExportBytes = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_URL")); v != "" {
+		cfg.Assets.OutboxSyncURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_STATUS_URL")); v != "" {
+		cfg.Assets.OutboxSyncStatusURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_PAYLOAD")); v != "" {
+		cfg.Assets.OutboxSyncPayload = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_USER")); v != "" {
+		cfg.Assets.OutboxSyncBasicAuthUser = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_PASSWORD_ENV")); v != "" {
+		cfg.Assets.OutboxSyncBasicAuthPassEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BEARER_TOKEN_ENV")); v != "" {
+		cfg.Assets.OutboxSyncBearerTokenEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Assets.OutboxSyncTimeout = Duration{Duration: d}
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_REDIS_URL")); v != "" {
@@ -765,39 +808,81 @@ func validateAssetsConfig(a AssetsConfig) error {
 	if a.MaxImportBytes <= 0 {
 		return errors.New("assets.max_import_bytes must be positive")
 	}
+	if a.MaxExportBytes <= 0 {
+		return errors.New("assets.max_export_bytes must be positive")
+	}
 	inbox := strings.TrimSpace(a.InboxDir)
+	outbox := strings.TrimSpace(a.OutboxDir)
+	if inbox != "" && outbox != "" && filepath.Clean(inbox) == filepath.Clean(outbox) {
+		return errors.New("assets.outbox_dir must be distinct from assets.inbox_dir to preserve read-only inbox isolation")
+	}
+
 	syncURL := strings.TrimSpace(a.SyncURL)
 	syncStatusURL := strings.TrimSpace(a.SyncStatusURL)
 	if syncURL == "" {
 		if syncStatusURL != "" {
 			return errors.New("assets.sync_url is required when assets.sync_status_url is configured")
 		}
-		return nil
-	}
-	if inbox == "" {
-		return errors.New("assets.inbox_dir is required when assets.sync_url is configured")
-	}
-	if err := validateHTTPTargetURL(syncURL, "assets.sync_url"); err != nil {
-		return err
-	}
-	if syncStatusURL != "" {
-		if err := validateHTTPTargetURL(syncStatusURL, "assets.sync_status_url"); err != nil {
+	} else {
+		if inbox == "" {
+			return errors.New("assets.inbox_dir is required when assets.sync_url is configured")
+		}
+		if err := validateHTTPTargetURL(syncURL, "assets.sync_url"); err != nil {
 			return err
 		}
+		if syncStatusURL != "" {
+			if err := validateHTTPTargetURL(syncStatusURL, "assets.sync_status_url"); err != nil {
+				return err
+			}
+		}
+		if a.SyncTimeout.Duration <= 0 || a.SyncTimeout.Duration > 2*time.Minute {
+			return errors.New("assets.sync_timeout must be between 1ns and 2m")
+		}
+		if payload := strings.TrimSpace(a.SyncPayload); payload != "" && !json.Valid([]byte(payload)) {
+			return errors.New("assets.sync_payload must be valid JSON")
+		}
+		hasBasic := strings.TrimSpace(a.SyncBasicAuthUser) != ""
+		hasBearer := strings.TrimSpace(a.SyncBearerTokenEnv) != ""
+		if hasBasic && hasBearer {
+			return errors.New("assets.sync_basic_auth_user and assets.sync_bearer_token_env cannot both be set")
+		}
+		if hasBasic && strings.TrimSpace(a.SyncBasicAuthPassEnv) == "" {
+			return errors.New("assets.sync_basic_auth_password_env is required when assets.sync_basic_auth_user is set")
+		}
 	}
-	if a.SyncTimeout.Duration <= 0 || a.SyncTimeout.Duration > 2*time.Minute {
-		return errors.New("assets.sync_timeout must be between 1ns and 2m")
-	}
-	if payload := strings.TrimSpace(a.SyncPayload); payload != "" && !json.Valid([]byte(payload)) {
-		return errors.New("assets.sync_payload must be valid JSON")
-	}
-	hasBasic := strings.TrimSpace(a.SyncBasicAuthUser) != ""
-	hasBearer := strings.TrimSpace(a.SyncBearerTokenEnv) != ""
-	if hasBasic && hasBearer {
-		return errors.New("assets.sync_basic_auth_user and assets.sync_bearer_token_env cannot both be set")
-	}
-	if hasBasic && strings.TrimSpace(a.SyncBasicAuthPassEnv) == "" {
-		return errors.New("assets.sync_basic_auth_password_env is required when assets.sync_basic_auth_user is set")
+
+	outboxSyncURL := strings.TrimSpace(a.OutboxSyncURL)
+	outboxSyncStatusURL := strings.TrimSpace(a.OutboxSyncStatusURL)
+	if outboxSyncURL == "" {
+		if outboxSyncStatusURL != "" {
+			return errors.New("assets.outbox_sync_url is required when assets.outbox_sync_status_url is configured")
+		}
+	} else {
+		if outbox == "" {
+			return errors.New("assets.outbox_dir is required when assets.outbox_sync_url is configured")
+		}
+		if err := validateHTTPTargetURL(outboxSyncURL, "assets.outbox_sync_url"); err != nil {
+			return err
+		}
+		if outboxSyncStatusURL != "" {
+			if err := validateHTTPTargetURL(outboxSyncStatusURL, "assets.outbox_sync_status_url"); err != nil {
+				return err
+			}
+		}
+		if a.OutboxSyncTimeout.Duration <= 0 || a.OutboxSyncTimeout.Duration > 2*time.Minute {
+			return errors.New("assets.outbox_sync_timeout must be between 1ns and 2m")
+		}
+		if payload := strings.TrimSpace(a.OutboxSyncPayload); payload != "" && !json.Valid([]byte(payload)) {
+			return errors.New("assets.outbox_sync_payload must be valid JSON")
+		}
+		hasBasic := strings.TrimSpace(a.OutboxSyncBasicAuthUser) != ""
+		hasBearer := strings.TrimSpace(a.OutboxSyncBearerTokenEnv) != ""
+		if hasBasic && hasBearer {
+			return errors.New("assets.outbox_sync_basic_auth_user and assets.outbox_sync_bearer_token_env cannot both be set")
+		}
+		if hasBasic && strings.TrimSpace(a.OutboxSyncBasicAuthPassEnv) == "" {
+			return errors.New("assets.outbox_sync_basic_auth_password_env is required when assets.outbox_sync_basic_auth_user is set")
+		}
 	}
 	return nil
 }
@@ -1367,6 +1452,8 @@ var validRBACToolNames = map[string]struct{}{
 	"list_inbox":           {},
 	"import_asset":         {},
 	"sync_inbox":           {},
+	"export_asset":         {},
+	"sync_outbox":          {},
 	"create_preview_link":  {},
 	"search_code":          {},
 	"git_status":           {},
@@ -1386,6 +1473,9 @@ func validateClientRBACConfig(c BuiltinOAuthClientConfig, fieldPrefix string) er
 	case "", "readonly", "developer", "admin":
 	default:
 		return fmt.Errorf("invalid %s.role %q (must be readonly, developer, or admin)", fieldPrefix, c.Role)
+	}
+	if role == "readonly" && c.AllowSharedSpaceWrite {
+		return fmt.Errorf("%s cannot set allow_shared_space_write=true with role \"readonly\"", fieldPrefix)
 	}
 
 	allowedCount := 0

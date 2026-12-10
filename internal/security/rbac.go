@@ -45,10 +45,20 @@ var adminExtraTools = []string{
 	"run_control_cli",
 }
 
+var sharedSpaceWriteTools = []string{
+	"export_asset",
+	"sync_outbox",
+}
+
+var sharedSpaceWriteToolSet = map[string]struct{}{
+	"export_asset": {},
+	"sync_outbox":  {},
+}
+
 var knownToolsSet = buildKnownToolsSet()
 
 func buildKnownToolsSet() map[string]struct{} {
-	m := make(map[string]struct{}, len(readOnlyPresetTools)+len(developerExtraTools)+len(adminExtraTools))
+	m := make(map[string]struct{}, len(readOnlyPresetTools)+len(developerExtraTools)+len(adminExtraTools)+len(sharedSpaceWriteTools))
 	for _, t := range readOnlyPresetTools {
 		m[t] = struct{}{}
 	}
@@ -58,7 +68,17 @@ func buildKnownToolsSet() map[string]struct{} {
 	for _, t := range adminExtraTools {
 		m[t] = struct{}{}
 	}
+	for _, t := range sharedSpaceWriteTools {
+		m[t] = struct{}{}
+	}
 	return m
+}
+
+// IsSharedSpaceWriteTool reports whether name is a shared-space write/push tool
+// gated by explicit per-client write permission (default-deny).
+func IsSharedSpaceWriteTool(name string) bool {
+	_, ok := sharedSpaceWriteToolSet[strings.TrimSpace(name)]
+	return ok
 }
 
 // IsKnownToolName reports whether name is a recognized workspace-mcp tool name.
@@ -70,17 +90,19 @@ func IsKnownToolName(name string) bool {
 // ClientPolicy configures per-client tool and project authorization rules
 // keyed by built-in OAuth client_id.
 type ClientPolicy struct {
-	Role            string
-	AllowedTools    []string
-	DeniedTools     []string
-	AllowedProjects []string
+	Role                  string
+	AllowedTools          []string
+	DeniedTools           []string
+	AllowedProjects       []string
+	AllowSharedSpaceWrite bool
 }
 
 type compiledClientPolicy struct {
-	hasToolAllowlist bool
-	allowedTools     map[string]struct{}
-	deniedTools      map[string]struct{}
-	allowedProjects  []string
+	hasToolAllowlist      bool
+	allowedTools          map[string]struct{}
+	deniedTools           map[string]struct{}
+	allowedProjects       []string
+	allowSharedSpaceWrite bool
 }
 
 // ClientAuthorizer evaluates per-client RBAC policies for MCP tools and projects.
@@ -108,6 +130,9 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 		case "", RoleReadOnly, RoleDeveloper, RoleAdmin:
 		default:
 			return nil, fmt.Errorf("client %q has invalid role %q (must be readonly, developer, or admin)", clientID, p.Role)
+		}
+		if role == RoleReadOnly && p.AllowSharedSpaceWrite {
+			return nil, fmt.Errorf("client %q cannot set allow_shared_space_write=true with role %q", clientID, role)
 		}
 
 		allowedList := make([]string, 0, len(p.AllowedTools))
@@ -154,8 +179,9 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 		}
 
 		cp := compiledClientPolicy{
-			deniedTools:     denied,
-			allowedProjects: projects,
+			deniedTools:           denied,
+			allowedProjects:       projects,
+			allowSharedSpaceWrite: p.AllowSharedSpaceWrite,
 		}
 		switch {
 		case len(allowedList) > 0:
@@ -163,6 +189,11 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 			cp.allowedTools = make(map[string]struct{}, len(allowedList))
 			for _, t := range allowedList {
 				cp.allowedTools[t] = struct{}{}
+			}
+			if p.AllowSharedSpaceWrite {
+				for _, t := range sharedSpaceWriteTools {
+					cp.allowedTools[t] = struct{}{}
+				}
 			}
 		case role == RoleReadOnly:
 			cp.hasToolAllowlist = true
@@ -172,12 +203,17 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 			}
 		case role == RoleDeveloper:
 			cp.hasToolAllowlist = true
-			cp.allowedTools = make(map[string]struct{}, len(readOnlyPresetTools)+len(developerExtraTools))
+			cp.allowedTools = make(map[string]struct{}, len(readOnlyPresetTools)+len(developerExtraTools)+len(sharedSpaceWriteTools))
 			for _, t := range readOnlyPresetTools {
 				cp.allowedTools[t] = struct{}{}
 			}
 			for _, t := range developerExtraTools {
 				cp.allowedTools[t] = struct{}{}
+			}
+			if p.AllowSharedSpaceWrite {
+				for _, t := range sharedSpaceWriteTools {
+					cp.allowedTools[t] = struct{}{}
+				}
 			}
 		}
 
@@ -211,6 +247,10 @@ func (a *ClientAuthorizer) AllowTool(clientID, toolName string) bool {
 	if p.hasToolAllowlist {
 		_, allowed := p.allowedTools[trimmedTool]
 		return allowed
+	}
+	// Default-deny shared-space write tools for clients without explicit write grant.
+	if IsSharedSpaceWriteTool(trimmedTool) && !p.allowSharedSpaceWrite {
+		return false
 	}
 	return true
 }

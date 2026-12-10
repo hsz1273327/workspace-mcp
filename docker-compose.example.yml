@@ -71,6 +71,8 @@ services:
       - dind_certs_client:/certs/client:ro
       # Optional: shared read-only assets inbox (enable with assets.inbox_dir: "/assets-inbox" in config.yaml)
       # - workspace_mcp_inbox:/assets-inbox:ro
+      # Optional: shared writable assets outbox (enable with assets.outbox_dir: "/assets-outbox" + per-client RBAC allow_shared_space_write)
+      # - workspace_mcp_outbox:/assets-outbox:rw
       # Optional: mount host Git / SSH / gh / tea credentials read-only (reused by run_control_cli outside DevContainer):
       # - ~/.ssh:/home/workspace/.ssh:ro
       # - ~/.gitconfig:/home/workspace/.gitconfig:ro
@@ -145,6 +147,8 @@ services:
       # Use an explicit absolute or relative path (Docker Compose does not expand "~").
       - ${WORKSPACE_MCP_RCLONE_CONFIG_DIR:-./rclone-config}:/config/rclone
       - workspace_mcp_inbox:/assets-inbox
+      # Optional: read-only view of shared outbox for reverse upload via sync_outbox (same single rclone-sync container)
+      - workspace_mcp_outbox:/assets-outbox:ro
     mem_limit: 128m
     cpus: 0.5
     security_opt:
@@ -179,6 +183,7 @@ volumes:
   # For NAS NFS/SMB (no sidecar needed; leave assets.sync_url empty so sync_inbox is not exposed),
   # replace this empty declaration with a Docker local nfs/cifs driver_opts block:
   #   workspace_mcp_inbox:
+  workspace_mcp_outbox:
   #     driver: local
   #     driver_opts:
   #       type: nfs
