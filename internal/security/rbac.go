@@ -48,6 +48,11 @@ var sharedSpaceWriteTools = []string{
 	"sync_outbox",
 }
 
+const (
+	ToolReviewCode       = "review_code"
+	ToolDispatchSubagent = "dispatch_subagent"
+)
+
 var reviewerPresetToolSet = buildToolSet(reviewerPresetTools)
 
 var sharedSpaceWriteToolSet = buildToolSet(sharedSpaceWriteTools)
@@ -63,7 +68,7 @@ func buildToolSet(names []string) map[string]struct{} {
 }
 
 func buildKnownToolsSet() map[string]struct{} {
-	m := make(map[string]struct{}, len(reviewerPresetTools)+len(developerExtraTools)+len(sharedSpaceWriteTools))
+	m := make(map[string]struct{}, len(reviewerPresetTools)+len(developerExtraTools)+len(sharedSpaceWriteTools)+2)
 	for _, t := range reviewerPresetTools {
 		m[t] = struct{}{}
 	}
@@ -73,12 +78,18 @@ func buildKnownToolsSet() map[string]struct{} {
 	for _, t := range sharedSpaceWriteTools {
 		m[t] = struct{}{}
 	}
+	m[ToolReviewCode] = struct{}{}
+	m[ToolDispatchSubagent] = struct{}{}
 	return m
 }
 
-// IsReadOnlyTool reports whether name is a read-only inspection tool permitted for reviewers.
+// IsReadOnlyTool reports whether name is a read-only inspection or code-review tool.
 func IsReadOnlyTool(name string) bool {
-	_, ok := reviewerPresetToolSet[strings.TrimSpace(name)]
+	trimmed := strings.TrimSpace(name)
+	if trimmed == ToolReviewCode {
+		return true
+	}
+	_, ok := reviewerPresetToolSet[trimmed]
 	return ok
 }
 
@@ -109,6 +120,8 @@ type ClientPolicy struct {
 	DeniedTools           []string
 	AllowedProjects       []string
 	AllowSharedSpaceWrite bool
+	AllowSubagentReview   bool
+	AllowSubagentDispatch bool
 }
 
 type compiledClientPolicy struct {
@@ -117,6 +130,8 @@ type compiledClientPolicy struct {
 	deniedTools           map[string]struct{}
 	allowedProjects       []string
 	allowSharedSpaceWrite bool
+	allowSubagentReview   bool
+	allowSubagentDispatch bool
 }
 
 func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
@@ -128,6 +143,12 @@ func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
 		return allowed
 	}
 	if IsSharedSpaceWriteTool(trimmedTool) && !p.allowSharedSpaceWrite {
+		return false
+	}
+	if trimmedTool == ToolReviewCode && !p.allowSubagentReview {
+		return false
+	}
+	if trimmedTool == ToolDispatchSubagent && !p.allowSubagentDispatch {
 		return false
 	}
 	return true
@@ -173,6 +194,9 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 		}
 		if role == RoleReviewer && p.AllowSharedSpaceWrite {
 			return nil, fmt.Errorf("client %q cannot set allow_shared_space_write=true with role %q", clientID, role)
+		}
+		if role == RoleReviewer && p.AllowSubagentDispatch {
+			return nil, fmt.Errorf("client %q cannot set allow_subagent_dispatch=true with role %q", clientID, role)
 		}
 
 		allowedList := make([]string, 0, len(p.AllowedTools))
@@ -222,11 +246,13 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 			deniedTools:           denied,
 			allowedProjects:       projects,
 			allowSharedSpaceWrite: p.AllowSharedSpaceWrite,
+			allowSubagentReview:   p.AllowSubagentReview,
+			allowSubagentDispatch: p.AllowSubagentDispatch,
 		}
 		switch {
 		case len(allowedList) > 0:
 			cp.hasToolAllowlist = true
-			cp.allowedTools = make(map[string]struct{}, len(allowedList)+len(sharedSpaceWriteTools))
+			cp.allowedTools = make(map[string]struct{}, len(allowedList)+len(sharedSpaceWriteTools)+2)
 			for _, t := range allowedList {
 				cp.allowedTools[t] = struct{}{}
 			}
@@ -235,11 +261,20 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 					cp.allowedTools[t] = struct{}{}
 				}
 			}
+			if p.AllowSubagentReview {
+				cp.allowedTools[ToolReviewCode] = struct{}{}
+			}
+			if p.AllowSubagentDispatch {
+				cp.allowedTools[ToolDispatchSubagent] = struct{}{}
+			}
 		case role == RoleReviewer:
 			cp.hasToolAllowlist = true
-			cp.allowedTools = make(map[string]struct{}, len(reviewerPresetTools))
+			cp.allowedTools = make(map[string]struct{}, len(reviewerPresetTools)+1)
 			for _, t := range reviewerPresetTools {
 				cp.allowedTools[t] = struct{}{}
+			}
+			if p.AllowSubagentReview {
+				cp.allowedTools[ToolReviewCode] = struct{}{}
 			}
 		case role == RoleDeveloper:
 			// Developer permits all standard workspace & control-plane tools;
