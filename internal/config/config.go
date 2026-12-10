@@ -300,7 +300,6 @@ type SubagentReviewHTTPConfig struct {
 	Enabled        bool   `json:"enabled"`
 	Path           string `json:"path"`
 	BearerTokenEnv string `json:"bearer_token_env"`
-	MaxDiffBytes   int64  `json:"max_diff_bytes"`
 }
 
 // LoggingConfig configures log verbosity and task log persistence directory.
@@ -424,9 +423,8 @@ func Default() *Config {
 			ReviewEnabled:   true,
 			DispatchEnabled: true,
 			ReviewHTTP: SubagentReviewHTTPConfig{
-				Enabled:      false,
-				Path:         "/v1/review",
-				MaxDiffBytes: 2 * 1024 * 1024,
+				Enabled: false,
+				Path:    "/v1/review",
 			},
 		},
 		Logging: LoggingConfig{
@@ -819,11 +817,6 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV")); v != "" {
 		cfg.Subagent.ReviewHTTP.BearerTokenEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_DIFF_BYTES")); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			cfg.Subagent.ReviewHTTP.MaxDiffBytes = n
-		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_DIR")); v != "" {
 		cfg.Logging.TaskLogDir = v
@@ -1946,9 +1939,6 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 	if s.IdleTTL.Duration < 0 {
 		return errors.New("subagent.idle_ttl cannot be negative")
 	}
-	if s.ReviewHTTP.MaxDiffBytes <= 0 {
-		return errors.New("subagent.review_http.max_diff_bytes must be positive")
-	}
 	if err := validateEnvVarName(s.ReviewHTTP.BearerTokenEnv, "subagent.review_http.bearer_token_env", false); err != nil {
 		return err
 	}
@@ -1986,9 +1976,19 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		if strings.HasPrefix(img, "-") || strings.ContainsAny(img, " \t\r\n\x00") {
 			return fmt.Errorf("invalid subagent.docker_image %q", s.DockerImage)
 		}
+		if db := strings.TrimSpace(s.DockerBinary); db != "" {
+			if strings.HasPrefix(db, "-") || strings.ContainsAny(db, "\r\n\x00") {
+				return fmt.Errorf("invalid subagent.docker_binary %q", s.DockerBinary)
+			}
+		}
 		if cn := strings.TrimSpace(s.DockerContainer); cn != "" {
 			if strings.HasPrefix(cn, "-") || strings.ContainsAny(cn, " /\\\t\r\n\x00") {
 				return fmt.Errorf("invalid subagent.docker_container %q", s.DockerContainer)
+			}
+		}
+		if bin := strings.TrimSpace(s.Binary); bin != "" {
+			if strings.HasPrefix(bin, "-") || strings.ContainsAny(bin, "\r\n\x00") {
+				return fmt.Errorf("invalid subagent.binary %q", s.Binary)
 			}
 		}
 	case "direct":

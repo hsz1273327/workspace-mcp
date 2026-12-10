@@ -83,10 +83,14 @@ func TestBuildPiArgsReviewAndDispatch(t *testing.T) {
 		t.Fatalf("BuildPiArgs(review): %v", err)
 	}
 	joinedRev := strings.Join(revArgs, " ")
-	for _, want := range []string{"--mode json", "--tools " + ReadOnlyPiTools, "--no-session", "--provider anthropic", "--model claude-opus", "-- Review diff"} {
+	for _, want := range []string{"--mode json", "--tools " + ReadOnlyPiTools, "--no-session", "--provider anthropic", "--model claude-opus"} {
 		if !strings.Contains(joinedRev, want) {
 			t.Fatalf("review args missing %q: %q", want, joinedRev)
 		}
+	}
+	// Prompt must be delivered via stdin, never argv.
+	if strings.Contains(joinedRev, "Review diff") {
+		t.Fatalf("prompt must not be placed in argv: %q", joinedRev)
 	}
 
 	dispArgs, err := eng.BuildPiArgs(RunRequest{Mode: ModeDispatch, Prompt: "Fix bug", SessionID: "sess_123"})
@@ -108,15 +112,16 @@ func TestBuildPiArgsReviewAndDispatch(t *testing.T) {
 	}
 }
 
-func TestEngineDirectRunIsolationAndRedaction(t *testing.T) {
+func TestEngineDirectRunIsolationStdinAndRedaction(t *testing.T) {
 	dir := t.TempDir()
 	mockPi := filepath.Join(dir, "mock-pi.sh")
 	script := `#!/bin/sh
 set -eu
+PROMPT=$(cat)
 printf '{"type":"session","id":"sess-mock-1"}\n'
 printf '{"type":"tool_execution_start","toolName":"read"}\n'
-printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"KEY=%s GH=%s ARGS=%s"}],"stopReason":"stop"}}\n' \
-  "${TEST_PI_DIRECT_KEY_84:-}" "${GH_TOKEN:-}" "$*"
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"KEY=%s GH=%s PROMPT=%s ARGS=%s"}],"stopReason":"stop"}}\n' \
+  "${TEST_PI_DIRECT_KEY_84:-}" "${GH_TOKEN:-}" "$PROMPT" "$*"
 `
 	if err := os.WriteFile(mockPi, []byte(script), 0o700); err != nil {
 		t.Fatalf("write mock pi: %v", err)
@@ -143,7 +148,7 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 	res, err := eng.Run(context.Background(), RunRequest{
 		Mode:    ModeReview,
 		WorkDir: dir,
-		Prompt:  "Check code",
+		Prompt:  "Check code via stdin",
 	})
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
@@ -165,8 +170,76 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 	if !strings.Contains(res.FinalText, "GH= ") {
 		t.Fatalf("expected GH_TOKEN to be stripped before pi, got %q", res.FinalText)
 	}
+	// Prompt must have arrived over stdin!
+	if !strings.Contains(res.FinalText, "PROMPT=Check code via stdin ") {
+		t.Fatalf("expected prompt delivered via stdin, got %q", res.FinalText)
+	}
 	// Read-only tools flag must be present in review mode!
 	if !strings.Contains(res.FinalText, "--tools "+ReadOnlyPiTools) {
 		t.Fatalf("expected read-only tools flag in review args, got %q", res.FinalText)
+	}
+}
+
+func TestPrepareCommandActiveRunsProtectsIdleReclaim(t *testing.T) {
+	dir := t.TempDir()
+	mockDocker := filepath.Join(dir, "mock-docker.sh")
+	logFile := filepath.Join(dir, "docker.log")
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "` + logFile + `"
+if [ "${1:-}" = "inspect" ]; then
+  printf 'true\n'
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(mockDocker, []byte(script), 0o700); err != nil {
+		t.Fatalf("write mock docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:         true,
+		Runtime:         "docker",
+		DockerImage:     "img:latest",
+		DockerBinary:    mockDocker,
+		DockerContainer: "test-pi-ct",
+		Binary:          "pi",
+		DefaultTimeout:  config.Duration{Duration: time.Minute},
+		MaxTimeout:      config.Duration{Duration: 5 * time.Minute},
+		IdleTTL:         config.Duration{Duration: time.Second},
+		DispatchEnabled: true,
+	}, dir, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	prep, err := eng.PrepareCommand(context.Background(), RunRequest{
+		Mode:    ModeDispatch,
+		WorkDir: dir,
+		Prompt:  "Long async task",
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand: %v", err)
+	}
+
+	// While PreparedCommand is active (not yet Released), ReclaimIdle must NOT reclaim even past idle_ttl.
+	if eng.ReclaimIdle(context.Background(), time.Now().Add(time.Hour)) {
+		t.Fatalf("ReclaimIdle must not remove container while PreparedCommand is active")
+	}
+
+	// Cancel in docker mode should issue a container-side kill for the run's pidfile.
+	prep.Cancel()
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read docker log: %v", err)
+	}
+	if !strings.Contains(string(logBytes), "/tmp/ws-pi-"+prep.RunID+".pid") {
+		t.Fatalf("expected docker cancel to target pidfile for %s, got log:\n%s", prep.RunID, string(logBytes))
+	}
+
+	// Once released, ReclaimIdle should reclaim past idle_ttl.
+	prep.Release()
+	if !eng.ReclaimIdle(context.Background(), time.Now().Add(time.Hour)) {
+		t.Fatalf("expected ReclaimIdle to reclaim container after Release")
 	}
 }

@@ -100,6 +100,26 @@ func TestValidateSubagentAndRBACSwitchErrors(t *testing.T) {
 			wantErr: "subagent.enabled must be true",
 		},
 		{
+			name: "docker runtime with invalid docker_binary",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "docker"
+				c.Subagent.DockerImage = "img:latest"
+				c.Subagent.DockerBinary = "-evil"
+			},
+			wantErr: "invalid subagent.docker_binary",
+		},
+		{
+			name: "docker runtime with invalid binary",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "docker"
+				c.Subagent.DockerImage = "img:latest"
+				c.Subagent.Binary = "--inject"
+			},
+			wantErr: "invalid subagent.binary",
+		},
+		{
 			name: "docker runtime without docker_image",
 			mutate: func(c *Config) {
 				c.Subagent.Enabled = true

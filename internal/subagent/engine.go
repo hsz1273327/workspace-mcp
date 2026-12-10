@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,6 +45,17 @@ type RunRequest struct {
 	Timeout   time.Duration
 }
 
+// PreparedCommand bundles a ready-to-start *exec.Cmd with idempotent lifecycle hooks.
+// Callers (such as Run or async dispatch_subagent) must invoke Release once execution completes,
+// and may invoke Cancel on timeout/cancellation to terminate both the host process group and
+// (in docker mode) the container-side pi process.
+type PreparedCommand struct {
+	Cmd     *exec.Cmd
+	RunID   string
+	Release func()
+	Cancel  func()
+}
+
 // RunResult captures the structured outcome of a subagent execution.
 type RunResult struct {
 	ExitCode     int      `json:"exit_code"`
@@ -72,6 +84,10 @@ type Engine struct {
 	apiKeyVals  map[string]string // resolved at startup; never exposed to run_bash/run_python/DevContainer
 	secrets     []string          // sorted longest-first for redaction
 
+	runSeq atomic.Uint64
+
+	// Lock ordering: always acquire containerMu before mu if both are needed.
+	containerMu      sync.Mutex
 	mu               sync.Mutex
 	containerRunning bool
 	activeRuns       int
@@ -217,7 +233,9 @@ func ValidateSessionID(sessionID string) error {
 	return nil
 }
 
-// BuildPiArgs constructs the non-interactive `pi` argument list for req.
+// BuildPiArgs constructs the non-interactive `pi` flag list for req.
+// Prompts are delivered over stdin (not argv) to avoid Linux MAX_ARG_STRLEN limits
+// and prevent prompt text from appearing in process argument listings.
 func (e *Engine) BuildPiArgs(req RunRequest) ([]string, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, errors.New("subagent prompt cannot be empty")
@@ -264,14 +282,14 @@ func (e *Engine) BuildPiArgs(req RunRequest) ([]string, error) {
 		args = append(args, "--model", model)
 	}
 
-	args = append(args, "--", req.Prompt)
 	return args, nil
 }
 
-// PrepareCommand builds the *exec.Cmd for req, ensuring the managed DinD container is running
-// when runtime=="docker". The returned command carries only filtered base env plus resolved
-// subagent API keys (never control-plane git/gh/tea credentials).
-func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*exec.Cmd, error) {
+// PrepareCommand builds a PreparedCommand for req, tracking activeRuns to protect the
+// managed DinD container from idle reclamation during both sync Run() and async dispatch.
+// The prompt is piped via Cmd.Stdin, and only filtered base env plus configured API keys
+// are exposed (never control-plane git/gh/tea credentials).
+func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedCommand, error) {
 	if e == nil {
 		return nil, errors.New("subagent engine is not enabled")
 	}
@@ -285,31 +303,84 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*exec.Cmd,
 	}
 
 	baseEnv := e.output.FilterEnv(os.Environ())
+	runID := fmt.Sprintf("r%d-%d", e.runSeq.Add(1), time.Now().UnixNano())
+
+	e.mu.Lock()
+	e.activeRuns++
+	e.lastUsed = time.Now()
+	e.mu.Unlock()
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			e.mu.Lock()
+			if e.activeRuns > 0 {
+				e.activeRuns--
+			}
+			e.lastUsed = time.Now()
+			e.mu.Unlock()
+		})
+	}
 
 	if e.runtime == "direct" {
 		cmd := exec.CommandContext(ctx, e.binary, piArgs...)
 		cmd.Dir = workDir
+		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames))
 		cmdEnv = append(cmdEnv, baseEnv...)
 		for _, k := range e.apiKeyNames {
 			cmdEnv = append(cmdEnv, k+"="+e.apiKeyVals[k])
 		}
 		cmd.Env = cmdEnv
-		return cmd, nil
+
+		var cancelOnce sync.Once
+		cancel := func() {
+			cancelOnce.Do(func() {
+				killCmdGroup(cmd)
+			})
+		}
+		return &PreparedCommand{
+			Cmd:     cmd,
+			RunID:   runID,
+			Release: release,
+			Cancel:  cancel,
+		}, nil
 	}
 
 	// docker mode (managed container inside existing DinD daemon)
 	if err := e.ensureDockerContainer(ctx, baseEnv); err != nil {
+		release()
 		return nil, err
 	}
 
-	execArgs := make([]string, 0, len(piArgs)+5)
-	execArgs = append(execArgs, "exec", "-i", "-w", workDir, e.containerName, e.binary)
+	// Record the container-side PID via POSIX sh before `exec "$@"` replaces sh with pi
+	// (preserving stdin, stdout, stderr, and exit code under the exact same PID).
+	pidFile := "/tmp/ws-pi-" + runID + ".pid"
+	execArgs := make([]string, 0, len(piArgs)+11)
+	execArgs = append(execArgs,
+		"exec", "-i", "-w", workDir, e.containerName,
+		"sh", "-c", `printf '%s\n' "$$" > "$1"; shift; exec "$@"`, "_", pidFile, e.binary,
+	)
 	execArgs = append(execArgs, piArgs...)
 
 	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
+	cmd.Stdin = strings.NewReader(req.Prompt)
 	cmd.Env = baseEnv
-	return cmd, nil
+
+	var cancelOnce sync.Once
+	cancel := func() {
+		cancelOnce.Do(func() {
+			killCmdGroup(cmd)
+			e.killDockerRun(pidFile, baseEnv)
+		})
+	}
+
+	return &PreparedCommand{
+		Cmd:     cmd,
+		RunID:   runID,
+		Release: release,
+		Cancel:  cancel,
+	}, nil
 }
 
 // Run executes a subagent request synchronously (bounded by req.Timeout or configured timeouts),
@@ -330,21 +401,13 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	e.mu.Lock()
-	e.activeRuns++
-	e.lastUsed = time.Now()
-	e.mu.Unlock()
-	defer func() {
-		e.mu.Lock()
-		e.activeRuns--
-		e.lastUsed = time.Now()
-		e.mu.Unlock()
-	}()
-
-	cmd, err := e.PrepareCommand(execCtx, req)
+	prep, err := e.PrepareCommand(execCtx, req)
 	if err != nil {
 		return nil, err
 	}
+	defer prep.Release()
+
+	cmd := prep.Cmd
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	var stdoutBuf, stderrBuf boundedBuffer
@@ -369,7 +432,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	case waitErr = <-waitDone:
 	case <-execCtx.Done():
 		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		killCmdGroup(cmd)
+		prep.Cancel()
 		waitErr = <-waitDone
 	}
 	if !timedOut && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
@@ -417,15 +480,33 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}, nil
 }
 
+func (e *Engine) killDockerRun(pidFile string, baseEnv []string) {
+	if e == nil || e.runtime != "docker" || strings.TrimSpace(pidFile) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	killCmd := exec.CommandContext(ctx, e.dockerBinary,
+		"exec", e.containerName,
+		"sh", "-c",
+		`pid=$(cat "$1" 2>/dev/null || true); rm -f "$1"; if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; sleep 0.2; kill -KILL "$pid" 2>/dev/null || true; fi`,
+		"_", pidFile,
+	)
+	killCmd.Env = baseEnv
+	_ = killCmd.Run()
+}
+
 func (e *Engine) ensureDockerContainer(ctx context.Context, baseEnv []string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.containerMu.Lock()
+	defer e.containerMu.Unlock()
 
 	inspectCmd := exec.CommandContext(ctx, e.dockerBinary, "inspect", "-f", "{{.State.Running}}", e.containerName)
 	inspectCmd.Env = baseEnv
 	if out, err := inspectCmd.Output(); err == nil && strings.TrimSpace(string(out)) == "true" {
+		e.mu.Lock()
 		e.containerRunning = true
 		e.lastUsed = time.Now()
+		e.mu.Unlock()
 		return nil
 	}
 
@@ -468,8 +549,10 @@ func (e *Engine) ensureDockerContainer(ctx context.Context, baseEnv []string) er
 		return fmt.Errorf("start subagent docker container %q: %w: %s", e.containerName, err, e.RedactString(strings.TrimSpace(string(out))))
 	}
 
+	e.mu.Lock()
 	e.containerRunning = true
 	e.lastUsed = time.Now()
+	e.mu.Unlock()
 	return nil
 }
 
@@ -479,6 +562,19 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 	if e == nil || e.runtime != "docker" || e.cfg.IdleTTL.Duration <= 0 {
 		return false
 	}
+	// Fast path without blocking on containerMu when clearly not reclaimable.
+	e.mu.Lock()
+	if !e.containerRunning || e.activeRuns > 0 || e.lastUsed.IsZero() || now.Sub(e.lastUsed) < e.cfg.IdleTTL.Duration {
+		e.mu.Unlock()
+		return false
+	}
+	e.mu.Unlock()
+
+	// Serialize against ensureDockerContainer so a new run cannot inspect & exec
+	// against a container that is mid-removal.
+	e.containerMu.Lock()
+	defer e.containerMu.Unlock()
+
 	e.mu.Lock()
 	if !e.containerRunning || e.activeRuns > 0 || e.lastUsed.IsZero() || now.Sub(e.lastUsed) < e.cfg.IdleTTL.Duration {
 		e.mu.Unlock()
@@ -500,6 +596,9 @@ func (e *Engine) Shutdown() {
 	if e == nil || e.runtime != "docker" {
 		return
 	}
+	e.containerMu.Lock()
+	defer e.containerMu.Unlock()
+
 	e.mu.Lock()
 	running := e.containerRunning
 	e.containerRunning = false
