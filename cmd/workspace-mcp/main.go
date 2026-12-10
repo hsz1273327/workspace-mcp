@@ -108,11 +108,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	authorizer, err := buildClientAuthorizer(cfg)
+	if err != nil {
+		logger.Error("failed to initialize client RBAC authorizer", "error", err)
+		os.Exit(1)
+	}
+
 	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
 		Version:     version,
 		Config:      cfg,
 		Auth:        verifier,
 		OAuthServer: builtinOAuth,
+		Authorizer:  authorizer,
 		Workspace:   wsSvc,
 		Tasks:       taskMgr,
 		Preview:     previewSvc,
@@ -445,4 +452,20 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 		"max_file_bytes", cfg.Preview.MaxFileBytes,
 	)
 	return svc, nil
+}
+
+func buildClientAuthorizer(cfg *config.Config) (*security.ClientAuthorizer, error) {
+	if cfg == nil || len(cfg.Auth.OAuth.Builtin.Clients) == 0 {
+		return nil, nil
+	}
+	policies := make(map[string]security.ClientPolicy, len(cfg.Auth.OAuth.Builtin.Clients))
+	for rawID, c := range cfg.Auth.OAuth.Builtin.Clients {
+		policies[strings.TrimSpace(rawID)] = security.ClientPolicy{
+			Role:            c.Role,
+			AllowedTools:    c.AllowedTools,
+			DeniedTools:     c.DeniedTools,
+			AllowedProjects: c.AllowedProjects,
+		}
+	}
+	return security.NewClientAuthorizer(policies)
 }

@@ -27,6 +27,7 @@ type Dependencies struct {
 	Config      *config.Config
 	Auth        security.HTTPMiddleware
 	OAuthServer *security.BuiltinOAuthServer
+	Authorizer  *security.ClientAuthorizer
 	Workspace   *workspace.Service
 	Tasks       *task.Manager
 	Preview     *preview.Service
@@ -187,12 +188,20 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		ver = "dev"
 	}
 
+	authz, err := resolveAuthorizer(deps)
+	if err != nil {
+		return nil, fmt.Errorf("initialize client authorizer: %w", err)
+	}
+
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{
 		Name:    "workspace-mcp",
 		Title:   "Workspace MCP",
 		Version: ver,
 		Icons:   serverIcons(deps.Config),
 	}, nil)
+	if authz.Enabled() {
+		srv.AddReceivingMiddleware(rbacReceivingMiddleware(authz))
+	}
 
 	readOnlyAnn := &sdkmcp.ToolAnnotations{ReadOnlyHint: true}
 	var hostAliases map[string]string
@@ -206,10 +215,19 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Name:        "list_workspaces",
 		Description: "List allowed repositories along with their dot-free workspace alias (ws_...), canonical <host>/<owner>/<repo> name, and Git/DevContainer indicators. Prefer passing the dot-free alias to other tools to avoid MCP host URL filtering.",
 		Annotations: readOnlyAnn,
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, _ ListWorkspacesInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ ListWorkspacesInput) (*sdkmcp.CallToolResult, any, error) {
 		list, err := deps.Workspace.ListWorkspaces()
 		if err != nil {
 			return nil, nil, err
+		}
+		if clientID := security.OAuthClientIDFromContext(ctx); clientID != "" && authz.Enabled() {
+			filtered := make([]workspace.Info, 0, len(list))
+			for _, item := range list {
+				if authz.AllowProject(clientID, item.Name) {
+					filtered = append(filtered, item)
+				}
+			}
+			list = filtered
 		}
 		return jsonToolResult(map[string]any{"workspaces": list})
 	})
@@ -218,7 +236,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Name:        "clone_repo",
 		Description: "Clone a remote Git repository into the canonical <host>/<owner>/<repo> workspace directory on the control plane (enforcing allowed_projects) and return its dot-free alias. Prefer passing URL-free provider+owner+repo (e.g. provider=github) to avoid host URL interception, and set background=true for large repos.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CloneRepoInput) (*sdkmcp.CallToolResult, any, error) {
-		res, err := deps.Tasks.CloneRepoWithOptions(ctx, task.CloneRepoOptions{
+		cloneOpts := task.CloneRepoOptions{
 			URL:         in.URL,
 			Provider:    in.Provider,
 			Host:        in.Host,
@@ -230,7 +248,13 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			Timeout:     time.Duration(in.TimeoutSec) * time.Second,
 			Background:  in.Background,
 			HostAliases: hostAliases,
-		})
+		}
+		if projID, resolveErr := task.ResolveCloneProjectID(cloneOpts); resolveErr == nil {
+			if err := authorizeProjectID(ctx, authz, projID); err != nil {
+				return nil, nil, err
+			}
+		}
+		res, err := deps.Tasks.CloneRepoWithOptions(ctx, cloneOpts)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -243,6 +267,14 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DevContainerControlInput) (*sdkmcp.CallToolResult, any, error) {
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
+			return nil, nil, err
+		}
+		if proj != "" {
+			if err := authorizeProjectID(ctx, authz, proj); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
 		res, err := deps.Tasks.ControlDevContainerWithOptions(ctx, task.DevContainerControlOptions{
@@ -262,7 +294,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Name:        "list_dir",
 		Description: "Read-only directory listing for a repository or subdirectory (accepts dot-free workspace alias ws_... or canonical path). Use this instead of run_bash(ls) to inspect directory structure.",
 		Annotations: readOnlyAnn,
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ListDirInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ListDirInput) (*sdkmcp.CallToolResult, any, error) {
+		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dir); err != nil {
+			return nil, nil, err
+		}
 		res, err := deps.Workspace.ListDir(in.Dir, in.MaxDepth, in.IncludeHidden, in.MaxEntries)
 		if err != nil {
 			return nil, nil, err
@@ -275,7 +310,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Name:        "read_file",
 		Description: "Read a bounded range of lines from a file inside a repository (accepts dot-free workspace alias ws_.../file or canonical path).",
 		Annotations: readOnlyAnn,
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ReadFileInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ReadFileInput) (*sdkmcp.CallToolResult, any, error) {
+		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Path); err != nil {
+			return nil, nil, err
+		}
 		res, err := deps.Workspace.ReadFile(in.Path, in.StartLine, in.MaxLines)
 		if err != nil {
 			return nil, nil, err
@@ -300,6 +338,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			err error
 		)
 		if wsPath != "" {
+			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, wsPath); err != nil {
+				return nil, nil, err
+			}
 			res, err = deps.Workspace.ReadImage(wsPath)
 			if err != nil {
 				return nil, nil, err
@@ -308,6 +349,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		} else {
 			if strings.TrimSpace(in.WorkDir) == "" {
 				return nil, nil, errors.New("work_dir is required when container_path is provided")
+			}
+			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
+				return nil, nil, err
 			}
 			data, readErr := deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, workspace.MaxReadImageBytes)
 			if readErr != nil {
@@ -357,6 +401,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			err error
 		)
 		if wsPath != "" {
+			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, wsPath); err != nil {
+				return nil, nil, err
+			}
 			res, err = deps.Workspace.ReadAudio(wsPath)
 			if err != nil {
 				return nil, nil, err
@@ -365,6 +412,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		} else {
 			if strings.TrimSpace(in.WorkDir) == "" {
 				return nil, nil, errors.New("work_dir is required when container_path is provided")
+			}
+			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
+				return nil, nil, err
 			}
 			data, readErr := deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, workspace.MaxReadAudioBytes)
 			if readErr != nil {
@@ -417,7 +467,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		sdkmcp.AddTool(srv, &sdkmcp.Tool{
 			Name:        "import_asset",
 			Description: "Copy a file from the shared read-only assets inbox into a repository path (accepts dot-free workspace alias ws_.../assets/file or canonical path).",
-		}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ImportAssetInput) (*sdkmcp.CallToolResult, any, error) {
+		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ImportAssetInput) (*sdkmcp.CallToolResult, any, error) {
+			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dest); err != nil {
+				return nil, nil, err
+			}
 			res, err := deps.Workspace.ImportAsset(inboxDir, in.Source, in.Dest, maxImportBytes, in.Overwrite)
 			if err != nil {
 				return nil, nil, err
@@ -469,6 +522,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				err      error
 			)
 			if wsPath != "" {
+				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, wsPath); err != nil {
+					return nil, nil, err
+				}
 				filename, data, err = deps.Workspace.ReadFileBytes(wsPath, previewSvc.MaxFileBytes())
 				if err != nil {
 					return nil, nil, err
@@ -478,6 +534,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			} else {
 				if strings.TrimSpace(in.WorkDir) == "" {
 					return nil, nil, errors.New("work_dir is required when container_path is provided")
+				}
+				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
+					return nil, nil, err
 				}
 				data, err = deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, previewSvc.MaxFileBytes())
 				if err != nil {
@@ -507,7 +566,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Name:        "search_code",
 		Description: "Search text files in a repository directory using a regular expression pattern (accepts dot-free workspace alias ws_... or canonical path).",
 		Annotations: readOnlyAnn,
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in SearchCodeInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in SearchCodeInput) (*sdkmcp.CallToolResult, any, error) {
+		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dir); err != nil {
+			return nil, nil, err
+		}
 		matches, err := deps.Workspace.SearchCode(in.Dir, in.Pattern, in.MaxResults)
 		if err != nil {
 			return nil, nil, err
@@ -521,6 +583,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Description: "Inspect read-only Git branch and working-tree status for a repository (accepts dot-free workspace alias ws_... or canonical path).",
 		Annotations: readOnlyAnn,
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in GitStatusInput) (*sdkmcp.CallToolResult, any, error) {
+		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dir); err != nil {
+			return nil, nil, err
+		}
 		res, err := deps.Workspace.GitStatus(ctx, in.Dir)
 		if err != nil {
 			if errors.Is(err, exec.ErrNotFound) {
@@ -540,6 +605,14 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		if proj != "" {
+			if err := authorizeProjectID(ctx, authz, proj); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
+			return nil, nil, err
+		}
 		res, err := deps.Tasks.RunBash(ctx, proj, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
 			return nil, nil, err
@@ -553,6 +626,14 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
+			return nil, nil, err
+		}
+		if proj != "" {
+			if err := authorizeProjectID(ctx, authz, proj); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
 		res, err := deps.Tasks.RunPython(ctx, proj, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
@@ -570,6 +651,14 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		if proj != "" {
+			if err := authorizeProjectID(ctx, authz, proj); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
+			return nil, nil, err
+		}
 		res, err := deps.Tasks.RunControlCLI(ctx, proj, in.WorkDir, in.CLI, in.Args, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {
 			return nil, nil, err
@@ -580,9 +669,17 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "start_bg",
 		Description: "Start a long-running shell command in the background inside a repository (accepts dot-free workspace alias ws_...) with its own process group and persistent log file. Use for operations expected to take >15-20s. Direct invocation of gh or tea is forbidden here; use run_control_cli.",
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in StartBGInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in StartBGInput) (*sdkmcp.CallToolResult, any, error) {
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
+			return nil, nil, err
+		}
+		if proj != "" {
+			if err := authorizeProjectID(ctx, authz, proj); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
 		res, err := deps.Tasks.StartBG(proj, in.WorkDir, in.Command, time.Duration(in.TimeoutSec)*time.Second)
@@ -596,7 +693,12 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Name:        "poll_bg",
 		Description: "Poll status and incremental output from a background task by task ID and byte offset. Pass next_offset on subsequent calls to continue incrementally; if truncated=true, earlier bytes fell outside the in-memory sliding window (inspect task.log_path via read_file for full logs). Strips ANSI codes and collapses carriage-return progress frames by default (set raw_output=true for raw bytes).",
 		Annotations: readOnlyAnn,
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in PollBGInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in PollBGInput) (*sdkmcp.CallToolResult, any, error) {
+		if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
+			if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
+				return nil, nil, err
+			}
+		}
 		res, err := deps.Tasks.PollBG(in.ID, in.Offset, in.MaxBytes)
 		if err != nil {
 			return nil, nil, err
@@ -612,6 +714,11 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Description: "Wait up to wait_timeout_sec (max 60s) for a background task to finish and return its status and incremental output. Pass next_offset on subsequent calls to continue incrementally; if truncated=true, earlier bytes fell outside the in-memory sliding window (inspect task.log_path via read_file for full logs). Strips ANSI codes and collapses carriage-return progress frames by default (set raw_output=true for raw bytes).",
 		Annotations: readOnlyAnn,
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in WaitBGInput) (*sdkmcp.CallToolResult, any, error) {
+		if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
+			if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
+				return nil, nil, err
+			}
+		}
 		res, err := deps.Tasks.WaitBG(ctx, in.ID, in.Offset, in.MaxBytes, time.Duration(in.WaitTimeoutSec)*time.Second)
 		if err != nil {
 			return nil, nil, err
@@ -625,7 +732,12 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "kill_bg",
 		Description: "Terminate a running background task and its entire process group.",
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in KillBGInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in KillBGInput) (*sdkmcp.CallToolResult, any, error) {
+		if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
+			if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
+				return nil, nil, err
+			}
+		}
 		res, err := deps.Tasks.KillBG(in.ID)
 		if err != nil {
 			return nil, nil, err
@@ -637,8 +749,18 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Name:        "list_bg",
 		Description: "List all tracked background tasks and their current lifecycle states.",
 		Annotations: readOnlyAnn,
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, _ ListBGInput) (*sdkmcp.CallToolResult, any, error) {
-		return jsonToolResult(map[string]any{"tasks": deps.Tasks.ListBG()})
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ ListBGInput) (*sdkmcp.CallToolResult, any, error) {
+		tasks := deps.Tasks.ListBG()
+		if clientID := security.OAuthClientIDFromContext(ctx); clientID != "" && authz.Enabled() {
+			filtered := make([]task.BGTaskInfo, 0, len(tasks))
+			for _, item := range tasks {
+				if authz.AllowProject(clientID, item.Project) {
+					filtered = append(filtered, item)
+				}
+			}
+			tasks = filtered
+		}
+		return jsonToolResult(map[string]any{"tasks": tasks})
 	})
 
 	return srv, nil
@@ -807,4 +929,104 @@ func jsonToolResult(v any) (*sdkmcp.CallToolResult, any, error) {
 			&sdkmcp.TextContent{Text: string(b)},
 		},
 	}, nil, nil
+}
+
+func resolveAuthorizer(deps Dependencies) (*security.ClientAuthorizer, error) {
+	if deps.Authorizer != nil {
+		return deps.Authorizer, nil
+	}
+	if deps.Config == nil || len(deps.Config.Auth.OAuth.Builtin.Clients) == 0 {
+		return nil, nil
+	}
+	policies := make(map[string]security.ClientPolicy, len(deps.Config.Auth.OAuth.Builtin.Clients))
+	for rawID, c := range deps.Config.Auth.OAuth.Builtin.Clients {
+		policies[strings.TrimSpace(rawID)] = security.ClientPolicy{
+			Role:            c.Role,
+			AllowedTools:    c.AllowedTools,
+			DeniedTools:     c.DeniedTools,
+			AllowedProjects: c.AllowedProjects,
+		}
+	}
+	return security.NewClientAuthorizer(policies)
+}
+
+func rbacReceivingMiddleware(authz *security.ClientAuthorizer) sdkmcp.Middleware {
+	return func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+		return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+			clientID := security.OAuthClientIDFromContext(ctx)
+			if clientID == "" {
+				return next(ctx, method, req)
+			}
+
+			switch method {
+			case "tools/list":
+				res, err := next(ctx, method, req)
+				if err != nil {
+					return nil, err
+				}
+				listRes, ok := res.(*sdkmcp.ListToolsResult)
+				if !ok || listRes == nil {
+					return res, nil
+				}
+				filtered := make([]*sdkmcp.Tool, 0, len(listRes.Tools))
+				for _, t := range listRes.Tools {
+					if t != nil && authz.AllowTool(clientID, t.Name) {
+						filtered = append(filtered, t)
+					}
+				}
+				cloned := *listRes
+				cloned.Tools = filtered
+				return &cloned, nil
+
+			case "tools/call":
+				if req == nil || req.GetParams() == nil {
+					return nil, errors.New("access denied: missing tool call parameters")
+				}
+				params, ok := req.GetParams().(*sdkmcp.CallToolParamsRaw)
+				if !ok || params == nil || strings.TrimSpace(params.Name) == "" {
+					return nil, errors.New("access denied: missing tool name")
+				}
+				if !authz.AllowTool(clientID, params.Name) {
+					return nil, fmt.Errorf("access denied: client %q is not permitted to call tool %q", clientID, params.Name)
+				}
+			}
+
+			return next(ctx, method, req)
+		}
+	}
+}
+
+func authorizeProjectID(ctx context.Context, authz *security.ClientAuthorizer, projectID string) error {
+	if !authz.Enabled() {
+		return nil
+	}
+	clientID := security.OAuthClientIDFromContext(ctx)
+	if clientID == "" {
+		return nil
+	}
+	if strings.TrimSpace(projectID) == "" {
+		if authz.HasProjectRestriction(clientID) {
+			return fmt.Errorf("access denied: client %q must target an allowed <host>/<owner>/<repo> project", clientID)
+		}
+		return nil
+	}
+	if !authz.AllowProject(clientID, projectID) {
+		return fmt.Errorf("access denied: client %q is not permitted to access project %q", clientID, projectID)
+	}
+	return nil
+}
+
+func authorizeWorkspacePath(ctx context.Context, authz *security.ClientAuthorizer, ws *workspace.Service, target string) error {
+	if !authz.Enabled() {
+		return nil
+	}
+	clientID := security.OAuthClientIDFromContext(ctx)
+	if clientID == "" || !authz.HasProjectRestriction(clientID) {
+		return nil
+	}
+	projID, err := ws.ResolvePathProject(target)
+	if err != nil {
+		return err
+	}
+	return authorizeProjectID(ctx, authz, projID)
 }

@@ -192,16 +192,21 @@ auth:
       allowed_redirect_uris: []
       allowed_redirect_uri_prefixes:
         - "https://oauth-redirect.googleusercontent.com/r/"
-      # Optional multi-client configuration:
+      # Optional multi-client configuration with per-client RBAC (also propagated in auth.mode: "both"):
       # clients:
       #   gemini-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://oauth-redirect.googleusercontent.com/r/"
+      #     role: "admin"                  # Presets: readonly | developer | admin (or custom allowed_tools)
       #   chatgpt-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
+      #     role: "readonly"               # Filtered dynamically in tools/list and enforced fail-closed in tools/call
+      #     denied_tools: ["list_inbox"]   # Explicit deny always takes precedence
+      #     allowed_projects:              # Intersected with global workspace.allowed_projects
+      #       - "github.com/your-org/public-repo"
       access_token_ttl: "1h"
       refresh_token_ttl: "720h"
       state_file: "/var/lib/workspace-mcp/oauth-state.json"

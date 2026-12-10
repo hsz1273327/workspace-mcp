@@ -876,6 +876,16 @@ func (s *BuiltinOAuthServer) VerifyToken(_ context.Context, rawToken string) err
 	return err
 }
 
+// VerifyTokenWithClientID validates an HS256 JWT access token minted by this BuiltinOAuthServer
+// and returns the authenticated client_id from its claims.
+func (s *BuiltinOAuthServer) VerifyTokenWithClientID(_ context.Context, rawToken string) (string, error) {
+	claims, err := s.verifyAndParseToken(rawToken)
+	if err != nil {
+		return "", err
+	}
+	return claims.ClientID, nil
+}
+
 func (s *BuiltinOAuthServer) verifyAndParseToken(rawToken string) (*builtinJWTClaims, error) {
 	parts := strings.Split(rawToken, ".")
 	if len(parts) != 3 {
