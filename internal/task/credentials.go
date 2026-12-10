@@ -49,8 +49,9 @@ type ControlCredentials struct {
 	teaConfigured bool
 	teaXDGDir     string
 
-	httpsCreds  []gitHTTPSCred
-	askpassPath string
+	httpsCreds      []gitHTTPSCred
+	insecureGitURLs []string
+	askpassPath     string
 
 	secrets    []string // sorted longest-first for deterministic redaction
 	runtimeDir string
@@ -154,7 +155,7 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 			if err != nil || strings.TrimSpace(parsedURL.Host) == "" {
 				return nil, fmt.Errorf("credentials.gitea[%q].url %q is invalid", name, entry.URL)
 			}
-			normHost := strings.ToLower(parsedURL.Host)
+			normHost := normalizeHTTPSHost(parsedURL)
 			sshHost := strings.ToLower(parsedURL.Hostname())
 			user := strings.TrimSpace(entry.User)
 			if entry.Default {
@@ -175,18 +176,23 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 		if !hasDefault && len(giteaLogins) > 0 {
 			giteaLogins[0].isDef = true
 		}
+		seenInsecure := map[string]struct{}{}
 		for _, login := range giteaLogins {
 			credUser := login.user
 			if credUser == "" {
 				credUser = "oauth2"
 			}
-			existing, exists := httpsByHost[login.host]
-			if !exists || login.isDef {
-				_ = existing
+			if _, exists := httpsByHost[login.host]; !exists || login.isDef {
 				httpsByHost[login.host] = gitHTTPSCred{
 					host:  login.host,
 					user:  credUser,
 					token: login.token,
+				}
+			}
+			if login.insecure {
+				if _, seen := seenInsecure[login.rawURL]; !seen {
+					seenInsecure[login.rawURL] = struct{}{}
+					cc.insecureGitURLs = append(cc.insecureGitURLs, login.rawURL)
 				}
 			}
 		}
@@ -331,6 +337,9 @@ func (c *ControlCredentials) prepareGit(baseEnv []string, args []string) ([]stri
 		// Clear any host/system credential helper so only our scoped GIT_ASKPASS handles configured hosts.
 		prefixArgs = append(prefixArgs, "-c", "credential.helper=")
 	}
+	for _, u := range c.insecureGitURLs {
+		prefixArgs = append(prefixArgs, "-c", "http."+u+".sslVerify=false")
+	}
 
 	var finalArgs []string
 	if len(prefixArgs) > 0 {
@@ -442,6 +451,17 @@ func (c *ControlCredentials) RedactSecrets(raw []byte) []byte {
 		}
 	}
 	return out
+}
+
+func normalizeHTTPSHost(u *url.URL) string {
+	h := strings.ToLower(u.Host)
+	if strings.EqualFold(u.Scheme, "https") && strings.HasSuffix(h, ":443") {
+		return strings.TrimSuffix(h, ":443")
+	}
+	if strings.EqualFold(u.Scheme, "http") && strings.HasSuffix(h, ":80") {
+		return strings.TrimSuffix(h, ":80")
+	}
+	return h
 }
 
 func filterEnvKeys(env []string, drop map[string]struct{}, dropPrefix string) []string {

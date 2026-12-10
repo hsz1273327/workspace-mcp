@@ -101,9 +101,24 @@ func TestValidateCredentialsErrors(t *testing.T) {
 		{
 			name: "relative ssh_known_hosts_path",
 			mutate: func(c *Config) {
+				c.Credentials.Git.SSHKeyPath = "/run/secrets/id_ed25519"
 				c.Credentials.Git.SSHKnownHostsPath = "known_hosts"
 			},
 			wantErr: "absolute path",
+		},
+		{
+			name: "ssh_known_hosts_path without ssh_key_path",
+			mutate: func(c *Config) {
+				c.Credentials.Git.SSHKnownHostsPath = "/run/secrets/known_hosts"
+			},
+			wantErr: "ssh_key_path is required",
+		},
+		{
+			name: "ssh_strict_host_key_checking without ssh_key_path",
+			mutate: func(c *Config) {
+				c.Credentials.Git.SSHStrictHostKeyChecking = "yes"
+			},
+			wantErr: "ssh_key_path is required",
 		},
 		{
 			name: "invalid ssh_strict_host_key_checking",

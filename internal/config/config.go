@@ -1714,6 +1714,14 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 	default:
 		return fmt.Errorf("invalid credentials.git.ssh_strict_host_key_checking %q (must be yes, accept-new, or no)", c.Git.SSHStrictHostKeyChecking)
 	}
+	if strings.TrimSpace(c.Git.SSHKeyPath) == "" {
+		if strings.TrimSpace(c.Git.SSHKnownHostsPath) != "" {
+			return errors.New("credentials.git.ssh_key_path is required when credentials.git.ssh_known_hosts_path is set")
+		}
+		if strings.TrimSpace(c.Git.SSHStrictHostKeyChecking) != "" {
+			return errors.New("credentials.git.ssh_key_path is required when credentials.git.ssh_strict_host_key_checking is set")
+		}
+	}
 
 	if err := validateEnvVarName(c.GitHub.TokenEnv, "credentials.github.token_env", false); err != nil {
 		return err

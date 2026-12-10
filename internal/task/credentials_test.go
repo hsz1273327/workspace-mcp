@@ -258,3 +258,35 @@ func TestControlCredentialsNotLeakedToRunBashOrRunPython(t *testing.T) {
 		t.Fatalf("credentials leaked into run_bash: %q", res.Output)
 	}
 }
+
+func TestControlCredentialsGiteaInsecureAndDefaultPort(t *testing.T) {
+	t.Setenv("TEST_GITEA_INSECURE_81", "gitea_tok_selfsigned")
+	cc, err := NewControlCredentials(config.CredentialsConfig{
+		Gitea: map[string]config.GiteaCredentialsConfig{
+			"selfsigned": {
+				URL:      "https://git.internal.local:443",
+				TokenEnv: "TEST_GITEA_INSECURE_81",
+				User:     "bot",
+				Insecure: true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewControlCredentials failed: %v", err)
+	}
+	defer cc.Close()
+
+	gitEnv, gitArgs := cc.PrepareCommand("git", []string{"PATH=" + os.Getenv("PATH")}, []string{"fetch"})
+	joined := strings.Join(gitArgs, " ")
+	if !strings.Contains(joined, "-c http.https://git.internal.local:443.sslVerify=false") {
+		t.Fatalf("expected scoped sslVerify=false flag, got %q", joined)
+	}
+
+	gitMap := envToMap(gitEnv)
+	c := exec.Command(gitMap["GIT_ASKPASS"], "Password for 'https://git.internal.local': ")
+	c.Env = gitEnv
+	b, err := c.Output()
+	if err != nil || strings.TrimSpace(string(b)) != "gitea_tok_selfsigned" {
+		t.Fatalf("expected default :443 port normalization to match askpass host, got (%q, %v)", string(b), err)
+	}
+}
