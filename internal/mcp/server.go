@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os/exec"
@@ -25,6 +26,7 @@ import (
 type Dependencies struct {
 	Version     string
 	Config      *config.Config
+	Logger      *slog.Logger
 	Auth        security.HTTPMiddleware
 	OAuthServer *security.BuiltinOAuthServer
 	Authorizer  *security.ClientAuthorizer
@@ -193,6 +195,14 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		return nil, fmt.Errorf("initialize client authorizer: %w", err)
 	}
 
+	readOnlyAnn := &sdkmcp.ToolAnnotations{ReadOnlyHint: true}
+	var hostAliases map[string]string
+	var assetsCfg config.AssetsConfig
+	if deps.Config != nil {
+		hostAliases = deps.Config.Workspace.HostAliases
+		assetsCfg = deps.Config.Assets
+	}
+
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{
 		Name:    "workspace-mcp",
 		Title:   "Workspace MCP",
@@ -200,15 +210,12 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Icons:   serverIcons(deps.Config),
 	}, nil)
 	if authz.Enabled() {
-		srv.AddReceivingMiddleware(rbacReceivingMiddleware(authz))
-	}
-
-	readOnlyAnn := &sdkmcp.ToolAnnotations{ReadOnlyHint: true}
-	var hostAliases map[string]string
-	var assetsCfg config.AssetsConfig
-	if deps.Config != nil {
-		hostAliases = deps.Config.Workspace.HostAliases
-		assetsCfg = deps.Config.Assets
+		srv.AddReceivingMiddleware(
+			auditReceivingMiddleware(deps.Logger, deps.Workspace, deps.Tasks, hostAliases),
+			rbacReceivingMiddleware(authz),
+		)
+	} else {
+		srv.AddReceivingMiddleware(auditReceivingMiddleware(deps.Logger, deps.Workspace, deps.Tasks, hostAliases))
 	}
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -980,14 +987,17 @@ func rbacReceivingMiddleware(authz *security.ClientAuthorizer) sdkmcp.Middleware
 
 			case "tools/call":
 				if req == nil || req.GetParams() == nil {
-					return nil, errors.New("access denied: missing tool call parameters")
+					markAuditDenied(ctx)
+					return nil, fmt.Errorf("%w: missing tool call parameters", errAccessDenied)
 				}
 				params, ok := req.GetParams().(*sdkmcp.CallToolParamsRaw)
 				if !ok || params == nil || strings.TrimSpace(params.Name) == "" {
-					return nil, errors.New("access denied: missing tool name")
+					markAuditDenied(ctx)
+					return nil, fmt.Errorf("%w: missing tool name", errAccessDenied)
 				}
 				if !authz.AllowTool(clientID, params.Name) {
-					return nil, fmt.Errorf("access denied: client %q is not permitted to call tool %q", clientID, params.Name)
+					markAuditDenied(ctx)
+					return nil, fmt.Errorf("%w: client %q is not permitted to call tool %q", errAccessDenied, clientID, params.Name)
 				}
 			}
 
@@ -997,6 +1007,9 @@ func rbacReceivingMiddleware(authz *security.ClientAuthorizer) sdkmcp.Middleware
 }
 
 func authorizeProjectID(ctx context.Context, authz *security.ClientAuthorizer, projectID string) error {
+	if isCanonicalProjectID(projectID) {
+		setAuditProject(ctx, projectID)
+	}
 	if !authz.Enabled() {
 		return nil
 	}
@@ -1006,12 +1019,14 @@ func authorizeProjectID(ctx context.Context, authz *security.ClientAuthorizer, p
 	}
 	if strings.TrimSpace(projectID) == "" {
 		if authz.HasProjectRestriction(clientID) {
-			return fmt.Errorf("access denied: client %q must target an allowed <host>/<owner>/<repo> project", clientID)
+			markAuditDenied(ctx)
+			return fmt.Errorf("%w: client %q must target an allowed <host>/<owner>/<repo> project", errAccessDenied, clientID)
 		}
 		return nil
 	}
 	if !authz.AllowProject(clientID, projectID) {
-		return fmt.Errorf("access denied: client %q is not permitted to access project %q", clientID, projectID)
+		markAuditDenied(ctx)
+		return fmt.Errorf("%w: client %q is not permitted to access project %q", errAccessDenied, clientID, projectID)
 	}
 	return nil
 }

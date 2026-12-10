@@ -1,0 +1,209 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/task"
+	"github.com/hsz1273327/workspace-mcp/internal/workspace"
+)
+
+const (
+	auditStatusOK     = "ok"
+	auditStatusDenied = "denied"
+	auditStatusError  = "error"
+)
+
+var errAccessDenied = errors.New("access denied")
+
+type toolAuditContextKey struct{}
+
+type toolAuditState struct {
+	mu      sync.Mutex
+	project string
+	denied  bool
+}
+
+func withToolAuditState(ctx context.Context) (context.Context, *toolAuditState) {
+	state := &toolAuditState{}
+	return context.WithValue(ctx, toolAuditContextKey{}, state), state
+}
+
+func setAuditProject(ctx context.Context, project string) {
+	p := strings.TrimSpace(project)
+	if p == "" || ctx == nil {
+		return
+	}
+	if state, ok := ctx.Value(toolAuditContextKey{}).(*toolAuditState); ok && state != nil {
+		state.mu.Lock()
+		state.project = p
+		state.mu.Unlock()
+	}
+}
+
+func markAuditDenied(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if state, ok := ctx.Value(toolAuditContextKey{}).(*toolAuditState); ok && state != nil {
+		state.mu.Lock()
+		state.denied = true
+		state.mu.Unlock()
+	}
+}
+
+func (s *toolAuditState) snapshot() (project string, denied bool) {
+	if s == nil {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.project, s.denied
+}
+
+// auditReceivingMiddleware emits a structured slog.Info record for every MCP tools/call
+// invocation carrying client_id, tool_name, resolved project (when applicable),
+// status (ok/denied/error), and duration_ms—without ever logging secrets, tokens, or payloads.
+func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks *task.Manager, hostAliases map[string]string) sdkmcp.Middleware {
+	return func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+		return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+			if method != "tools/call" {
+				return next(ctx, method, req)
+			}
+
+			start := time.Now()
+			auditCtx, state := withToolAuditState(ctx)
+
+			var toolName string
+			var rawArgs json.RawMessage
+			if req != nil && req.GetParams() != nil {
+				if params, ok := req.GetParams().(*sdkmcp.CallToolParamsRaw); ok && params != nil {
+					toolName = strings.TrimSpace(params.Name)
+					rawArgs = params.Arguments
+				}
+			}
+
+			res, err := next(auditCtx, method, req)
+
+			project, denied := state.snapshot()
+			if project == "" && len(rawArgs) > 0 {
+				project = resolveAuditProjectFromRawArgs(toolName, rawArgs, ws, tasks, hostAliases)
+			}
+
+			status := auditStatusOK
+			switch {
+			case denied || errors.Is(err, errAccessDenied):
+				status = auditStatusDenied
+			case err != nil:
+				status = auditStatusError
+			default:
+				if callRes, ok := res.(*sdkmcp.CallToolResult); ok && callRes != nil && callRes.IsError {
+					status = auditStatusError
+				}
+			}
+
+			log := logger
+			if log == nil {
+				log = slog.Default()
+			}
+			attrs := make([]any, 0, 10)
+			attrs = append(attrs,
+				"client_id", security.OAuthClientIDFromContext(ctx),
+				"tool_name", toolName,
+			)
+			if project != "" {
+				attrs = append(attrs, "project", project)
+			}
+			attrs = append(attrs,
+				"status", status,
+				"duration_ms", time.Since(start).Milliseconds(),
+			)
+			log.Info("mcp tool call", attrs...)
+
+			return res, err
+		}
+	}
+}
+
+// resolveAuditProjectFromRawArgs best-effort extracts only the canonical "<host>/<owner>/<repo>"
+// project identifier when a call fails before the tool handler records it (for example,
+// when rejected by RBAC middleware). It never returns raw paths, URLs, or payloads.
+func resolveAuditProjectFromRawArgs(toolName string, rawArgs json.RawMessage, ws *workspace.Service, tasks *task.Manager, hostAliases map[string]string) string {
+	var fields struct {
+		Project  string `json:"project"`
+		WorkDir  string `json:"work_dir"`
+		Dir      string `json:"dir"`
+		Path     string `json:"path"`
+		Dest     string `json:"dest"`
+		ID       string `json:"id"`
+		Provider string `json:"provider"`
+		Host     string `json:"host"`
+		Owner    string `json:"owner"`
+		Repo     string `json:"repo"`
+		URL      string `json:"url"`
+	}
+	if err := json.Unmarshal(rawArgs, &fields); err != nil {
+		return ""
+	}
+
+	if toolName == "clone_repo" {
+		if proj, err := task.ResolveCloneProjectID(task.CloneRepoOptions{
+			URL:         fields.URL,
+			Provider:    fields.Provider,
+			Host:        fields.Host,
+			Owner:       fields.Owner,
+			Repo:        fields.Repo,
+			HostAliases: hostAliases,
+		}); err == nil && isCanonicalProjectID(proj) {
+			return proj
+		}
+	}
+
+	if fields.ID != "" && tasks != nil {
+		if proj, ok := tasks.TaskProject(fields.ID); ok && isCanonicalProjectID(proj) {
+			return proj
+		}
+	}
+
+	if ws != nil {
+		if fields.Project != "" {
+			if proj, err := ws.ResolveProject(fields.Project); err == nil && isCanonicalProjectID(proj) {
+				return proj
+			}
+		}
+		for _, candidate := range []string{fields.WorkDir, fields.Dir, fields.Path, fields.Dest} {
+			if strings.TrimSpace(candidate) == "" {
+				continue
+			}
+			if proj, err := ws.ResolvePathProject(candidate); err == nil && isCanonicalProjectID(proj) {
+				return proj
+			}
+		}
+	}
+	return ""
+}
+
+func isCanonicalProjectID(project string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(project), "/")
+	if trimmed == "" {
+		return false
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return false
+		}
+	}
+	return true
+}
