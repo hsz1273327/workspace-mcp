@@ -74,6 +74,15 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if err != nil {
 			return nil, nil, err
 		}
+		if explicitProj := strings.TrimSpace(input.Project); explicitProj != "" && strings.TrimSpace(input.WorkDir) != "" {
+			explicitID, _, projErr := deps.Workspace.ResolveRepoRoot(explicitProj)
+			if projErr != nil {
+				return nil, nil, projErr
+			}
+			if explicitID != projectID {
+				return nil, nil, fmt.Errorf("project %q does not match work_dir project %q", explicitID, projectID)
+			}
+		}
 		if err := authorizeProjectID(ctx, authz, projectID); err != nil {
 			return nil, nil, err
 		}
@@ -97,7 +106,14 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}
 
 		title := sanitizeOneLineTitle(input.Title)
+		subCfg := deps.Subagent.Config()
 		timeout := time.Duration(input.TimeoutSec) * time.Second
+		if timeout <= 0 {
+			timeout = subCfg.DefaultTimeout.Duration
+		}
+		if subCfg.MaxTimeout.Duration > 0 && timeout > subCfg.MaxTimeout.Duration {
+			timeout = subCfg.MaxTimeout.Duration
+		}
 		bgInfo, bgErr := startBackgroundReview(deps, prepReview, title, input.Model, input.Provider, timeout)
 		if bgErr != nil {
 			prepReview.Cleanup()
