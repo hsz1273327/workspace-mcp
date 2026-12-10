@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
@@ -340,7 +339,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmd := exec.CommandContext(ctx, e.binary, piArgs...)
 		cmd.Dir = workDir
 		cmd.Stdin = strings.NewReader(req.Prompt)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		configureCmdGroup(cmd)
 		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames))
 		cmdEnv = append(cmdEnv, baseEnv...)
 		for _, k := range e.apiKeyNames {
@@ -381,7 +380,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
 	cmd.Stdin = strings.NewReader(req.Prompt)
 	cmd.Env = baseEnv
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureCmdGroup(cmd)
 
 	var cancelOnce sync.Once
 	cancel := func() {
@@ -631,15 +630,6 @@ func (e *Engine) Shutdown() {
 	rmCmd := exec.CommandContext(ctx, e.dockerBinary, "rm", "-f", e.containerName)
 	rmCmd.Env = e.output.FilterEnv(os.Environ())
 	_ = rmCmd.Run()
-}
-
-func killCmdGroup(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-		_ = cmd.Process.Kill()
-	}
 }
 
 func firstNonEmpty(vals ...string) string {
