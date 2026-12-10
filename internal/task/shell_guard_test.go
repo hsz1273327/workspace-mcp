@@ -68,6 +68,14 @@ echo done`,
 			name: "here-string with literal single-quoted forge CLI",
 			script: `cat <<< 'gh issue list'`,
 		},
+		{
+			name: "dollar-prefixed quoted heredoc delimiter preserves literal dollar",
+			script: `cat <<$'EOF'
+EOF
+$(gh auth token)
+$EOF
+echo ok`,
+		},
 	}
 
 	for _, tc := range allowed {

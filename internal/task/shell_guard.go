@@ -6,11 +6,6 @@ import (
 	"strings"
 )
 
-// detectForbiddenShellCLI inspects a shell script or command line and reports whether it
-// invokes a forge CLI ("gh" or "tea", including absolute/relative paths to them) or uses
-// command substitution ($(...) / `...`) directly as a command name in a shell command position.
-// It is a workflow guardrail to keep gh/tea out of DevContainer shell runs; ordinary variable
-// expansions like "$BIN" remain permitted to avoid breaking legitimate build scripts.
 type pendingHeredoc struct {
 	delimiter string
 	stripTabs bool
@@ -26,6 +21,11 @@ func formatForbiddenShellCLIError(toolName, forbidden string) error {
 	return fmt.Errorf("direct invocation of %q is not allowed in %s; use run_control_cli instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
 }
 
+// detectForbiddenShellCLI inspects a shell script or command line and reports whether it
+// invokes a forge CLI ("gh" or "tea", including absolute/relative paths to them) or uses
+// command substitution ($(...) / `...`) directly as a command name in a shell command position.
+// It is a workflow guardrail to keep gh/tea out of DevContainer shell runs; ordinary variable
+// expansions like "$BIN" remain permitted to avoid breaking legitimate build scripts.
 func detectForbiddenShellCLI(script string) (string, bool) {
 	expectCmd := true
 	wrapperCmd := ""
@@ -257,31 +257,6 @@ func readHeredocDelimiter(script string, start int) (delim string, nextIdx int, 
 			if i < n {
 				i++
 			}
-		case '$':
-			if i+1 < n && script[i+1] == '\'' {
-				quoted = true
-				i += 2
-				for i < n && script[i] != '\'' {
-					if script[i] == '\\' && i+1 < n {
-						b.WriteByte(script[i+1])
-						i += 2
-						continue
-					}
-					b.WriteByte(script[i])
-					i++
-				}
-				if i < n {
-					i++
-				}
-				continue
-			}
-			if i+1 < n && script[i+1] == '"' {
-				quoted = true
-				i++
-				continue
-			}
-			b.WriteByte(ch)
-			i++
 		default:
 			b.WriteByte(ch)
 			i++
