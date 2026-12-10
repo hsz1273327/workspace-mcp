@@ -1,0 +1,338 @@
+package mcp
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
+	deps := newTestDeps(t, true)
+	root := deps.Config.Workspace.Root
+
+	// Create two repositories: repo-a and repo-b
+	repoA := filepath.Join(root, "github.com", "org", "repo-a")
+	repoB := filepath.Join(root, "github.com", "org", "repo-b")
+	for _, dir := range []string{repoA, repoB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello from "+filepath.Base(dir)+"\n"), 0o644); err != nil {
+			t.Fatalf("write README: %v", err)
+		}
+	}
+
+	deps.Config.Server.AllowedHosts = []string{"mcp.example.com"}
+	deps.Config.Auth.LocalDevBypass = false
+	deps.Config.Auth.Mode = "both"
+	deps.Config.Auth.CloudflareAccess = config.CloudflareAccessConfig{
+		TeamDomain: "https://team.cloudflareaccess.com",
+		Audience:   "cf-aud",
+	}
+	deps.Config.Auth.OAuth = config.OAuthConfig{
+		Provider:        "builtin",
+		PublicURL:       "https://mcp.example.com",
+		ScopesSupported: []string{"mcp"},
+		Builtin: config.BuiltinOAuthConfig{
+			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
+			AccessTokenTTL:      config.Duration{Duration: time.Hour},
+			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
+			Clients: map[string]config.BuiltinOAuthClientConfig{
+				"reader-a": {
+					Role:            "readonly",
+					AllowedProjects: []string{"github.com/org/repo-a"},
+				},
+				"dev-b": {
+					Role:            "developer",
+					DeniedTools:     []string{"devcontainer_control"},
+					AllowedProjects: []string{"github.com/org/repo-b"},
+				},
+				"admin-open": {
+					Role: "admin",
+				},
+			},
+		},
+	}
+
+	builtinSrv, err := security.NewBuiltinOAuthServer(security.BuiltinOAuthOptions{
+		PublicURL:           "https://mcp.example.com",
+		MCPPath:             "/mcp",
+		AdminPassword:       "owner-pass",
+		SigningSecret:       []byte("0123456789abcdef0123456789abcdef"),
+		AllowedRedirectURIs: []string{"https://client.example.com/cb"},
+		Clients: []security.BuiltinOAuthClient{
+			{ClientID: "reader-a", ClientSecret: "sec-a"},
+			{ClientID: "dev-b", ClientSecret: "sec-b"},
+			{ClientID: "admin-open", ClientSecret: "sec-admin"},
+		},
+		AccessTokenTTL:  time.Hour,
+		RefreshTokenTTL: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+	cfVerifier, err := security.NewCFJWTVerifier(security.AuthOptions{
+		TeamDomain: "https://team.cloudflareaccess.com",
+		Audience:   "cf-aud",
+	})
+	if err != nil {
+		t.Fatalf("NewCFJWTVerifier: %v", err)
+	}
+	multiAuth, err := security.NewMultiAuthVerifier(cfVerifier, builtinSrv)
+	if err != nil {
+		t.Fatalf("NewMultiAuthVerifier: %v", err)
+	}
+
+	deps.Auth = multiAuth
+	deps.OAuthServer = builtinSrv
+
+	handler, err := NewHTTPHandler(deps)
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	httpSrv := httptest.NewServer(handler)
+	defer httpSrv.Close()
+
+	mintToken := func(clientID, secret string) string {
+		t.Helper()
+		verifier := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+		sum := sha256.Sum256([]byte(verifier))
+		challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+		q := url.Values{
+			"client_id":             {clientID},
+			"redirect_uri":          {"https://client.example.com/cb"},
+			"response_type":         {"code"},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"state":                 {"st-" + clientID},
+		}
+		getReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
+		getReq.Host = "mcp.example.com"
+		getRec := httptest.NewRecorder()
+		handler.ServeHTTP(getRec, getReq)
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("authorize GET for %s: %d", clientID, getRec.Code)
+		}
+		var csrfCookie *http.Cookie
+		for _, c := range getRec.Result().Cookies() {
+			if c.Name == "workspace_mcp_oauth_csrf" {
+				csrfCookie = c
+				break
+			}
+		}
+		if csrfCookie == nil {
+			t.Fatalf("missing csrf cookie for %s", clientID)
+		}
+
+		form := url.Values{
+			"client_id":             {clientID},
+			"redirect_uri":          {"https://client.example.com/cb"},
+			"response_type":         {"code"},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"state":                 {"st-" + clientID},
+			"csrf_token":            {csrfCookie.Value},
+			"password":              {"owner-pass"},
+		}
+		postReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
+		postReq.Host = "mcp.example.com"
+		postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		postReq.AddCookie(csrfCookie)
+		postRec := httptest.NewRecorder()
+		handler.ServeHTTP(postRec, postReq)
+		if postRec.Code != http.StatusFound {
+			t.Fatalf("authorize POST for %s: %d", clientID, postRec.Code)
+		}
+		loc, _ := url.Parse(postRec.Header().Get("Location"))
+		code := loc.Query().Get("code")
+
+		tokForm := url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {code},
+			"redirect_uri":  {"https://client.example.com/cb"},
+			"client_id":     {clientID},
+			"client_secret": {secret},
+			"code_verifier": {verifier},
+		}
+		tokReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokForm.Encode()))
+		tokReq.Host = "mcp.example.com"
+		tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		tokRec := httptest.NewRecorder()
+		handler.ServeHTTP(tokRec, tokReq)
+		if tokRec.Code != http.StatusOK {
+			t.Fatalf("token POST for %s: %d body=%s", clientID, tokRec.Code, tokRec.Body.String())
+		}
+		var tokResp map[string]any
+		if err := json.Unmarshal(tokRec.Body.Bytes(), &tokResp); err != nil {
+			t.Fatalf("unmarshal token: %v", err)
+		}
+		return tokResp["access_token"].(string)
+	}
+
+	connectClient := func(token string) *sdkmcp.ClientSession {
+		t.Helper()
+		httpClient := &http.Client{
+			Transport: &bearerAuthTransport{
+				base:  httpSrv.Client().Transport,
+				host:  "mcp.example.com",
+				token: token,
+			},
+		}
+		client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+		sess, err := client.Connect(context.Background(), &sdkmcp.StreamableClientTransport{
+			Endpoint:   httpSrv.URL + "/mcp",
+			HTTPClient: httpClient,
+		}, nil)
+		if err != nil {
+			t.Fatalf("connect MCP client: %v", err)
+		}
+		t.Cleanup(func() { _ = sess.Close() })
+		return sess
+	}
+
+	readerSess := connectClient(mintToken("reader-a", "sec-a"))
+	devSess := connectClient(mintToken("dev-b", "sec-b"))
+	adminSess := connectClient(mintToken("admin-open", "sec-admin"))
+
+	// 1. Verify tools/list dynamic filtering per client (also proves MultiAuthVerifier propagated client_id)
+	readerTools, err := readerSess.ListTools(context.Background(), &sdkmcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("reader ListTools: %v", err)
+	}
+	readerToolSet := make(map[string]bool)
+	for _, tool := range readerTools.Tools {
+		readerToolSet[tool.Name] = true
+	}
+	if !readerToolSet["read_file"] || !readerToolSet["list_workspaces"] {
+		t.Fatalf("expected reader-a to see read_file and list_workspaces, got %v", readerToolSet)
+	}
+	if readerToolSet["run_bash"] || readerToolSet["run_control_cli"] || readerToolSet["clone_repo"] {
+		t.Fatalf("expected reader-a NOT to see mutating/execution tools, got %v", readerToolSet)
+	}
+
+	devTools, err := devSess.ListTools(context.Background(), &sdkmcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("dev ListTools: %v", err)
+	}
+	devToolSet := make(map[string]bool)
+	for _, tool := range devTools.Tools {
+		devToolSet[tool.Name] = true
+	}
+	if !devToolSet["run_bash"] || !devToolSet["start_bg"] {
+		t.Fatalf("expected dev-b to see run_bash and start_bg, got %v", devToolSet)
+	}
+	if devToolSet["devcontainer_control"] || devToolSet["run_control_cli"] || devToolSet["clone_repo"] {
+		t.Fatalf("expected dev-b NOT to see denied/admin tools, got %v", devToolSet)
+	}
+
+	adminTools, err := adminSess.ListTools(context.Background(), &sdkmcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("admin ListTools: %v", err)
+	}
+	adminToolSet := make(map[string]bool)
+	for _, tool := range adminTools.Tools {
+		adminToolSet[tool.Name] = true
+	}
+	if !adminToolSet["run_control_cli"] || !adminToolSet["clone_repo"] {
+		t.Fatalf("expected admin-open to see run_control_cli and clone_repo")
+	}
+
+	// 2. Fail-closed tools/call enforcement for unauthorized tools
+	if _, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "run_bash",
+		Arguments: map[string]any{"work_dir": "github.com/org/repo-a", "script": "echo hi"},
+	}); err == nil {
+		t.Fatal("expected reader-a CallTool(run_bash) to be rejected")
+	}
+	if _, err := devSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "devcontainer_control",
+		Arguments: map[string]any{"work_dir": "github.com/org/repo-b", "action": "status"},
+	}); err == nil {
+		t.Fatal("expected dev-b CallTool(devcontainer_control) to be rejected by denied_tools")
+	}
+
+	// 3. Per-client allowed_projects filtering in list_workspaces & enforcement in read_file/run_bash
+	wsRes, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{Name: "list_workspaces"})
+	if err != nil || wsRes.IsError {
+		t.Fatalf("reader list_workspaces failed: err=%v res=%+v", err, wsRes)
+	}
+	wsText := wsRes.Content[0].(*sdkmcp.TextContent).Text
+	if !strings.Contains(wsText, "github.com/org/repo-a") || strings.Contains(wsText, "github.com/org/repo-b") {
+		t.Fatalf("expected reader-a list_workspaces to contain only repo-a, got: %s", wsText)
+	}
+
+	// reader-a can read repo-a README, denied on repo-b README
+	okRead, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "read_file",
+		Arguments: map[string]any{"path": "github.com/org/repo-a/README.md"},
+	})
+	if err != nil || okRead.IsError {
+		t.Fatalf("expected reader-a to read repo-a/README.md: err=%v res=%+v", err, okRead)
+	}
+	deniedRead, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "read_file",
+		Arguments: map[string]any{"path": "github.com/org/repo-b/README.md"},
+	})
+	if err == nil && (deniedRead == nil || !deniedRead.IsError) {
+		t.Fatalf("expected reader-a to be denied reading repo-b/README.md, got res=%+v", deniedRead)
+	}
+
+	// dev-b can start_bg in repo-b, and reader-a cannot see or poll dev-b's task
+	bgRes, err := devSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "start_bg",
+		Arguments: map[string]any{"work_dir": "github.com/org/repo-b", "command": "echo bg-from-b"},
+	})
+	if err != nil || bgRes.IsError {
+		t.Fatalf("expected dev-b start_bg on repo-b to succeed: err=%v res=%+v", err, bgRes)
+	}
+	var bgPayload map[string]any
+	if err := json.Unmarshal([]byte(bgRes.Content[0].(*sdkmcp.TextContent).Text), &bgPayload); err != nil {
+		t.Fatalf("unmarshal start_bg: %v", err)
+	}
+	taskID, _ := bgPayload["id"].(string)
+	if taskID == "" {
+		t.Fatalf("missing task id in start_bg result: %+v", bgPayload)
+	}
+
+	// reader-a list_bg must NOT see repo-b task
+	readerBG, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{Name: "list_bg"})
+	if err != nil || readerBG.IsError {
+		t.Fatalf("reader list_bg failed: err=%v res=%+v", err, readerBG)
+	}
+	if strings.Contains(readerBG.Content[0].(*sdkmcp.TextContent).Text, taskID) {
+		t.Fatalf("expected reader-a list_bg to hide repo-b task %q", taskID)
+	}
+
+	// reader-a poll_bg on repo-b task must be denied
+	pollDenied, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "poll_bg",
+		Arguments: map[string]any{"id": taskID},
+	})
+	if err == nil && (pollDenied == nil || !pollDenied.IsError) {
+		t.Fatalf("expected reader-a poll_bg on repo-b task to be denied, got res=%+v", pollDenied)
+	}
+
+	// dev-b denied running bash in repo-a
+	deniedBash, err := devSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "run_bash",
+		Arguments: map[string]any{"work_dir": "github.com/org/repo-a", "script": "echo nope"},
+	})
+	if err == nil && (deniedBash == nil || !deniedBash.IsError) {
+		t.Fatalf("expected dev-b run_bash on repo-a to be denied, got res=%+v", deniedBash)
+	}
+}

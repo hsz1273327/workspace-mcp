@@ -139,6 +139,10 @@ type BuiltinOAuthClientConfig struct {
 	ClientSecretEnv            string   `json:"client_secret_env"`
 	AllowedRedirectURIs        []string `json:"allowed_redirect_uris"`
 	AllowedRedirectURIPrefixes []string `json:"allowed_redirect_uri_prefixes"`
+	Role                       string   `json:"role"`
+	AllowedTools               []string `json:"allowed_tools"`
+	DeniedTools                []string `json:"denied_tools"`
+	AllowedProjects            []string `json:"allowed_projects"`
 }
 
 // BuiltinOAuthConfig configures the built-in single-user OAuth 2.0 Authorization Server
@@ -942,6 +946,9 @@ func validateBuiltinOAuthConfig(b BuiltinOAuthConfig) error {
 			if clientRedirects == 0 && globalRedirects == 0 {
 				return fmt.Errorf("%s requires at least one redirect URI or prefix (either on the client or at auth.oauth.builtin level)", fieldPrefix)
 			}
+			if err := validateClientRBACConfig(c, fieldPrefix); err != nil {
+				return err
+			}
 		}
 	} else {
 		clientID := strings.TrimSpace(b.ClientID)
@@ -1345,6 +1352,95 @@ func validateHTTPTargetURL(rawURL, fieldName string) error {
 	}
 	if u.User != nil {
 		return fmt.Errorf("%s must not contain embedded credentials; use sync_basic_auth_* or sync_bearer_token_env instead", fieldName)
+	}
+	return nil
+}
+
+var validRBACToolNames = map[string]struct{}{
+	"list_workspaces":      {},
+	"clone_repo":           {},
+	"devcontainer_control": {},
+	"list_dir":             {},
+	"read_file":            {},
+	"read_image":           {},
+	"read_audio":           {},
+	"list_inbox":           {},
+	"import_asset":         {},
+	"sync_inbox":           {},
+	"create_preview_link":  {},
+	"search_code":          {},
+	"git_status":           {},
+	"run_bash":             {},
+	"run_python":           {},
+	"run_control_cli":      {},
+	"start_bg":             {},
+	"poll_bg":              {},
+	"wait_bg":              {},
+	"kill_bg":              {},
+	"list_bg":              {},
+}
+
+func validateClientRBACConfig(c BuiltinOAuthClientConfig, fieldPrefix string) error {
+	role := strings.ToLower(strings.TrimSpace(c.Role))
+	switch role {
+	case "", "readonly", "developer", "admin":
+	default:
+		return fmt.Errorf("invalid %s.role %q (must be readonly, developer, or admin)", fieldPrefix, c.Role)
+	}
+
+	allowedCount := 0
+	for _, rawTool := range c.AllowedTools {
+		t := strings.TrimSpace(rawTool)
+		if t == "" {
+			continue
+		}
+		if _, ok := validRBACToolNames[t]; !ok {
+			return fmt.Errorf("unknown %s.allowed_tools entry %q", fieldPrefix, rawTool)
+		}
+		allowedCount++
+	}
+	if role != "" && allowedCount > 0 {
+		return fmt.Errorf("%s cannot set both role (%q) and allowed_tools; use role with optional denied_tools, or allowed_tools alone", fieldPrefix, role)
+	}
+
+	for _, rawTool := range c.DeniedTools {
+		t := strings.TrimSpace(rawTool)
+		if t == "" {
+			continue
+		}
+		if _, ok := validRBACToolNames[t]; !ok {
+			return fmt.Errorf("unknown %s.denied_tools entry %q", fieldPrefix, rawTool)
+		}
+	}
+
+	for _, rawProj := range c.AllowedProjects {
+		if err := validateAllowedProjectEntry(rawProj); err != nil {
+			return fmt.Errorf("invalid %s.allowed_projects entry %q: %w", fieldPrefix, rawProj, err)
+		}
+	}
+	return nil
+}
+
+func validateAllowedProjectEntry(entry string) error {
+	trimmed := strings.TrimSpace(entry)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return errors.New("contains null byte")
+	}
+	slashed := strings.Trim(filepath.ToSlash(trimmed), "/")
+	if slashed == "" || slashed == "." {
+		return errors.New("cannot allow bare workspace root")
+	}
+	segs := strings.Split(slashed, "/")
+	if len(segs) > 3 {
+		return errors.New("cannot exceed 3 segments (<host>/<owner>/<repo>)")
+	}
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return errors.New("contains invalid path segment")
+		}
 	}
 	return nil
 }

@@ -41,7 +41,7 @@ func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 	var allowed []string
 	seen := make(map[string]struct{}, len(allowedProjects))
 	for _, p := range allowedProjects {
-		norm, err := normalizeAllowedEntry(p)
+		norm, err := NormalizeAllowedProjectEntry(p)
 		if err != nil {
 			return nil, fmt.Errorf("invalid allowed_projects entry %q: %w", p, err)
 		}
@@ -94,7 +94,9 @@ func WorkspaceAlias(canonicalID string) string {
 	return workspaceAliasPrefix + cleanSlug + "_" + hex.EncodeToString(sum[:3])
 }
 
-func normalizeAllowedEntry(entry string) (string, error) {
+// NormalizeAllowedProjectEntry validates and normalizes an allowed_projects entry
+// ("<host>", "<host>/<owner>", or "<host>/<owner>/<repo>").
+func NormalizeAllowedProjectEntry(entry string) (string, error) {
 	trimmed := strings.TrimSpace(entry)
 	if trimmed == "" {
 		return "", nil
@@ -140,22 +142,28 @@ func (g *PathGuard) ProjectID(resolvedPath string) string {
 	return parts[0] + "/" + parts[1] + "/" + parts[2]
 }
 
-// IsProjectAllowed reports whether a canonical "<host>/<owner>/<repo>" project ID
-// matches the configured allowlist (or returns true when no allowlist is configured).
-func (g *PathGuard) IsProjectAllowed(projectID string) bool {
-	if len(g.allowedProjects) == 0 {
+// MatchAllowedProject reports whether a canonical "<host>/<owner>/<repo>" project ID
+// matches any normalized entry in allowed (returning true when allowed is empty).
+func MatchAllowedProject(projectID string, allowed []string) bool {
+	if len(allowed) == 0 {
 		return true
 	}
 	norm := strings.Trim(filepath.ToSlash(strings.TrimSpace(projectID)), "/")
 	if len(strings.Split(norm, "/")) < 3 {
 		return false
 	}
-	for _, entry := range g.allowedProjects {
+	for _, entry := range allowed {
 		if norm == entry || strings.HasPrefix(norm, entry+"/") {
 			return true
 		}
 	}
 	return false
+}
+
+// IsProjectAllowed reports whether a canonical "<host>/<owner>/<repo>" project ID
+// matches the configured allowlist (or returns true when no allowlist is configured).
+func (g *PathGuard) IsProjectAllowed(projectID string) bool {
+	return MatchAllowedProject(projectID, g.allowedProjects)
 }
 
 // ResolveProject converts either a workspace alias (e.g. "ws_repo_a1b2c3") or a canonical

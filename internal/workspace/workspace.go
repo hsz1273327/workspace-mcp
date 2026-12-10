@@ -105,6 +105,16 @@ func (s *Service) ResolveProject(project string) (string, error) {
 	return s.guard.ResolveProject(project)
 }
 
+// ResolvePathProject resolves target inside the workspace boundary (expanding aliases and symlinks)
+// and returns its canonical "<host>/<owner>/<repo>" project ID, or "" if above repository depth.
+func (s *Service) ResolvePathProject(target string) (string, error) {
+	resolved, err := s.guard.Resolve(target)
+	if err != nil {
+		return "", err
+	}
+	return s.guard.ProjectID(resolved), nil
+}
+
 // ListWorkspaces discovers allowed repositories organized as <root>/<host>/<owner>/<repo>.
 func (s *Service) ListWorkspaces() ([]Info, error) {
 	hosts, err := os.ReadDir(s.guard.Root())

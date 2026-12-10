@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -48,6 +49,12 @@ type BearerVerifier interface {
 	HTTPMiddleware
 	VerifyToken(ctx context.Context, rawToken string) error
 	ResourceMetadataURL() string
+}
+
+// ClientIDBearerVerifier is optionally implemented by BearerVerifier implementations
+// (such as BuiltinOAuthServer) that extract an authenticated OAuth client_id during verification.
+type ClientIDBearerVerifier interface {
+	VerifyTokenWithClientID(ctx context.Context, rawToken string) (string, error)
 }
 
 // AuthOptions configures the Cloudflare Access JWT middleware.
@@ -402,6 +409,28 @@ func (m *MultiAuthVerifier) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		if bearerToken := extractBearerToken(r); bearerToken != "" {
+			if cv, ok := m.oauth.(ClientIDBearerVerifier); ok {
+				clientID, err := cv.VerifyTokenWithClientID(r.Context(), bearerToken)
+				if err != nil {
+					if errors.Is(err, errIdentityForbidden) {
+						writeForbidden(w, err.Error())
+						return
+					}
+					writeUnauthorized(w, m.resourceMetaURL, "invalid Bearer access token")
+					return
+				}
+				if clientID != "" {
+					slog.Info("built-in oauth request authenticated",
+						"client_id", clientID,
+						"method", r.Method,
+						"path", r.URL.Path,
+					)
+					next.ServeHTTP(w, r.WithContext(WithOAuthClientID(r.Context(), clientID)))
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
 			if err := m.oauth.VerifyToken(r.Context(), bearerToken); err != nil {
 				if errors.Is(err, errIdentityForbidden) {
 					writeForbidden(w, err.Error())
@@ -470,9 +499,9 @@ func (v *CFJWTVerifier) VerifyToken(ctx context.Context, rawToken string) error 
 }
 
 // VerifyToken validates external OAuth 2.0 Bearer tokens:
-// - 3-segment JWTs are verified locally via JWKS (RS256/ES256) + iss/aud/exp/nbf + allowlist.
-// - Non-JWT opaque tokens (e.g. Google ya29.xxx) are verified via OIDC userinfo (+ optional tokeninfo aud check)
-//   with short-TTL SHA-256-keyed in-memory caching when opaque_token_mode is "auto" or "userinfo".
+//   - 3-segment JWTs are verified locally via JWKS (RS256/ES256) + iss/aud/exp/nbf + allowlist.
+//   - Non-JWT opaque tokens (e.g. Google ya29.xxx) are verified via OIDC userinfo (+ optional tokeninfo aud check)
+//     with short-TTL SHA-256-keyed in-memory caching when opaque_token_mode is "auto" or "userinfo".
 func (v *OAuthVerifier) VerifyToken(ctx context.Context, rawToken string) error {
 	if strings.Count(rawToken, ".") == 2 {
 		claims, err := verifyJWTWithCache(

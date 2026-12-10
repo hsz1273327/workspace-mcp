@@ -220,16 +220,21 @@ auth:
       # 推荐：受信任回调前缀白名单（部署一次即可无需复制随机后缀再重启）
       allowed_redirect_uri_prefixes:
         - "https://oauth-redirect.googleusercontent.com/r/"
-      # 可选：多客户端模式（按 client_id 分组配置独立密钥与回调白名单，请求日志自动携带 client_id 便于统计各平台用量）
+      # 可选：多客户端模式（按 client_id 配置独立密钥、回调白名单与按客户端 RBAC 策略；auth.mode: "both" 下同样自动传递 client_id）
       # clients:
       #   gemini-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://oauth-redirect.googleusercontent.com/r/"
+      #     role: "admin"                  # 可选预设: readonly | developer | admin（或改用 allowed_tools）
       #   chatgpt-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
+      #     role: "readonly"               # tools/list 动态隐藏未授权工具，tools/call 强制 fail-closed 拦截
+      #     denied_tools: ["list_inbox"]   # 显式黑名单始终优先
+      #     allowed_projects:              # 与全局 workspace.allowed_projects 取交集
+      #       - "github.com/your-org/public-repo"
       access_token_ttl: "1h"
       refresh_token_ttl: "720h"
       state_file: "/var/lib/workspace-mcp/oauth-state.json"

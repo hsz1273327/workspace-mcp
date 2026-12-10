@@ -1061,6 +1061,17 @@ func (m *Manager) KillBG(id string) (*BGTaskInfo, error) {
 	return &snap, nil
 }
 
+// TaskProject returns the canonical project ID associated with background task id, if found.
+func (m *Manager) TaskProject(id string) (string, bool) {
+	m.mu.Lock()
+	bt, ok := m.tasks[strings.TrimSpace(id)]
+	m.mu.Unlock()
+	if !ok {
+		return "", false
+	}
+	return bt.snapshot().Project, true
+}
+
 // ListBG returns snapshots of all tracked background tasks ordered by start time.
 func (m *Manager) ListBG() []BGTaskInfo {
 	m.mu.Lock()

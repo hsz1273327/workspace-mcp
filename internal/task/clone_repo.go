@@ -74,6 +74,16 @@ func (m *Manager) CloneRepo(ctx context.Context, rawURL, branch string, depth in
 	})
 }
 
+// ResolveCloneProjectID resolves the canonical "<host>/<owner>/<repo>" target project ID
+// for a clone_repo request without executing git clone.
+func ResolveCloneProjectID(opts CloneRepoOptions) (string, error) {
+	_, projectID, err := resolveCloneTarget(opts)
+	if err != nil {
+		return "", err
+	}
+	return projectID, nil
+}
+
 // CloneRepoWithOptions clones a remote Git repository using either structured provider/owner/repo
 // parameters (URL-free) or a full URL, synchronously or as a tracked background task.
 func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOptions) (*CloneRepoResult, error) {
