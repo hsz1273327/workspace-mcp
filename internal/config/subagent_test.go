@@ -1,0 +1,222 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadSubagentYAMLAndRBACSwitches(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlContent := `server:
+  listen_addr: "127.0.0.1:8080"
+auth:
+  mode: "oauth"
+  oauth:
+    provider: "builtin"
+    public_url: "https://mcp.example.com"
+    builtin:
+      admin_password_env: "ADMIN_PASS"
+      allowed_redirect_uri_prefixes:
+        - "https://oauth-redirect.googleusercontent.com/r/"
+      clients:
+        gemini-dev:
+          role: "developer"
+          allow_subagent_review: true
+          allow_subagent_dispatch: true
+        chatgpt-rev:
+          role: "reviewer"
+          allow_subagent_review: true
+workspace:
+  root: "/workspaces"
+subagent:
+  enabled: true
+  provider: "pi"
+  runtime: "docker"
+  docker_image: "ghcr.io/example/pi-agent:latest"
+  model: "claude-sonnet-4-5"
+  review_model: "claude-opus-4-5"
+  api_key_envs:
+    - "ANTHROPIC_API_KEY"
+  session_dir: "/var/lib/workspace-mcp/pi-sessions"
+  review_enabled: true
+  dispatch_enabled: true
+  review_http:
+    enabled: true
+    path: "/v1/review"
+    bearer_token_env: "WORKSPACE_MCP_REVIEW_API_TOKEN"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	if !cfg.Subagent.Enabled || cfg.Subagent.DockerImage != "ghcr.io/example/pi-agent:latest" {
+		t.Fatalf("unexpected subagent config: %+v", cfg.Subagent)
+	}
+	if !cfg.Subagent.ReviewHTTP.Enabled || cfg.Subagent.ReviewHTTP.BearerTokenEnv != "WORKSPACE_MCP_REVIEW_API_TOKEN" {
+		t.Fatalf("unexpected review_http config: %+v", cfg.Subagent.ReviewHTTP)
+	}
+	if !cfg.Auth.OAuth.Builtin.Clients["gemini-dev"].AllowSubagentDispatch || !cfg.Auth.OAuth.Builtin.Clients["chatgpt-rev"].AllowSubagentReview {
+		t.Fatalf("expected subagent RBAC switches to parse cleanly")
+	}
+
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_RUNTIME", "direct")
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_BINARY", "/usr/local/bin/pi")
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS", "ANTHROPIC_API_KEY,OPENROUTER_API_KEY")
+	cfg2, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() with env overrides failed: %v", err)
+	}
+	if cfg2.Subagent.Runtime != "direct" || cfg2.Subagent.Binary != "/usr/local/bin/pi" || len(cfg2.Subagent.APIKeyEnvs) != 2 {
+		t.Fatalf("env overrides did not apply: %+v", cfg2.Subagent)
+	}
+}
+
+func TestValidateSubagentAndRBACSwitchErrors(t *testing.T) {
+	base := func() *Config {
+		c := Default()
+		c.Auth.LocalDevBypass = true
+		c.Workspace.Root = "/workspaces"
+		return c
+	}
+
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{
+			name: "review_http enabled without subagent enabled",
+			mutate: func(c *Config) {
+				c.Subagent.ReviewHTTP.Enabled = true
+				c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_TOK"
+			},
+			wantErr: "subagent.enabled must be true",
+		},
+		{
+			name: "docker runtime with invalid docker_binary",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "docker"
+				c.Subagent.DockerImage = "img:latest"
+				c.Subagent.DockerBinary = "-evil"
+			},
+			wantErr: "invalid subagent.docker_binary",
+		},
+		{
+			name: "docker runtime with invalid binary",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "docker"
+				c.Subagent.DockerImage = "img:latest"
+				c.Subagent.Binary = "--inject"
+			},
+			wantErr: "invalid subagent.binary",
+		},
+		{
+			name: "docker runtime without docker_image",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "docker"
+			},
+			wantErr: "docker_image is required",
+		},
+		{
+			name: "unsupported provider",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Provider = "unknown"
+				c.Subagent.DockerImage = "img:latest"
+			},
+			wantErr: "invalid subagent.provider",
+		},
+		{
+			name: "review_http without bearer_token_env",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.ReviewHTTP.Enabled = true
+			},
+			wantErr: "bearer_token_env is required",
+		},
+		{
+			name: "review_http path conflicts with mcp_path",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.ReviewHTTP.Enabled = true
+				c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_TOK"
+				c.Subagent.ReviewHTTP.Path = "/mcp"
+			},
+			wantErr: "conflicts with server endpoint path",
+		},
+		{
+			name: "all subagent surfaces disabled while enabled=true",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.ReviewEnabled = false
+				c.Subagent.DispatchEnabled = false
+				c.Subagent.ReviewHTTP.Enabled = false
+			},
+			wantErr: "requires at least one of review_enabled",
+		},
+		{
+			name: "relative session_dir",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.SessionDir = "relative/sessions"
+			},
+			wantErr: "must be an absolute path",
+		},
+		{
+			name: "reviewer with allow_subagent_dispatch rejected",
+			mutate: func(c *Config) {
+				c.Auth.LocalDevBypass = false
+				c.Auth.OAuth.PublicURL = "https://mcp.example.com"
+				c.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{"https://oauth-redirect.googleusercontent.com/r/"}
+				c.Auth.OAuth.Builtin.Clients = map[string]BuiltinOAuthClientConfig{
+					"rev": {
+						Role:                  "reviewer",
+						AllowSubagentDispatch: true,
+					},
+				}
+			},
+			wantErr: "allow_subagent_dispatch=true with role",
+		},
+		{
+			name: "second writer via allow_subagent_dispatch rejected",
+			mutate: func(c *Config) {
+				c.Auth.LocalDevBypass = false
+				c.Auth.OAuth.PublicURL = "https://mcp.example.com"
+				c.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{"https://oauth-redirect.googleusercontent.com/r/"}
+				c.Auth.OAuth.Builtin.Clients = map[string]BuiltinOAuthClientConfig{
+					"dev": {Role: "developer"},
+					"c2": {
+						AllowedTools:          []string{"read_file"},
+						AllowSubagentDispatch: true,
+					},
+				}
+			},
+			wantErr: "at most one write-capable client",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base()
+			tc.mutate(c)
+			err := c.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}

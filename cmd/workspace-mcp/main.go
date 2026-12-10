@@ -20,6 +20,7 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/preview"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/subagent"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
@@ -112,6 +113,15 @@ func main() {
 		)
 	}
 
+	subagentEng, subErr := subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
+	if subErr != nil {
+		logger.Error("failed to initialize subagent engine", "error", subErr)
+		os.Exit(1)
+	}
+	if subagentEng != nil {
+		logger.Info("subagent engine enabled", "summary", subagentEng.Summary())
+	}
+
 	previewSvc, err := buildPreviewService(cfg, logger)
 	if err != nil {
 		logger.Error("failed to initialize preview service", "error", err)
@@ -151,7 +161,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	go runHousekeeping(ctx, logger, taskMgr, router, cfg.Runtime.DevContainerIdleTTL.Duration)
+	go runHousekeeping(ctx, logger, taskMgr, router, subagentEng, cfg.Runtime.DevContainerIdleTTL.Duration)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -176,6 +186,7 @@ func main() {
 	case serveErr := <-errCh:
 		if serveErr != nil {
 			logger.Error("server exited with error", "error", serveErr)
+			subagentEng.Shutdown()
 			taskMgr.Shutdown()
 			os.Exit(1)
 		}
@@ -186,6 +197,7 @@ func main() {
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("http server shutdown error", "error", err)
 		}
+		subagentEng.Shutdown()
 		taskMgr.Shutdown()
 		logger.Info("workspace-mcp stopped cleanly")
 	}
@@ -205,7 +217,7 @@ func housekeepingInterval(idleTTL time.Duration) time.Duration {
 	return interval
 }
 
-func runHousekeeping(ctx context.Context, logger *slog.Logger, taskMgr *task.Manager, router *runtime.Router, idleTTL time.Duration) {
+func runHousekeeping(ctx context.Context, logger *slog.Logger, taskMgr *task.Manager, router *runtime.Router, subagentEng *subagent.Engine, idleTTL time.Duration) {
 	interval := housekeepingInterval(idleTTL)
 	logger.Debug("starting housekeeping loop",
 		"interval", interval.String(),
@@ -228,6 +240,9 @@ func runHousekeeping(ctx context.Context, logger *slog.Logger, taskMgr *task.Man
 				if reclaimed := router.ReclaimIdleDevContainers(ctx, idleTTL, activeRoots); len(reclaimed) > 0 {
 					logger.Info("reclaimed idle devcontainers", "count", len(reclaimed))
 				}
+			}
+			if subagentEng != nil && subagentEng.ReclaimIdle(ctx, now) {
+				logger.Info("reclaimed idle subagent container")
 			}
 		}
 	}
@@ -477,6 +492,8 @@ func buildClientAuthorizer(cfg *config.Config) (*security.ClientAuthorizer, erro
 			DeniedTools:           c.DeniedTools,
 			AllowedProjects:       c.AllowedProjects,
 			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
+			AllowSubagentReview:   c.AllowSubagentReview,
+			AllowSubagentDispatch: c.AllowSubagentDispatch,
 		}
 	}
 	return security.NewClientAuthorizer(policies)

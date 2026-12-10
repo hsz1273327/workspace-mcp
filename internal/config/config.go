@@ -57,6 +57,7 @@ type Config struct {
 	Runtime       RuntimeConfig       `json:"runtime"`
 	Execution     ExecutionConfig     `json:"execution"`
 	Credentials   CredentialsConfig   `json:"credentials"`
+	Subagent      SubagentConfig      `json:"subagent"`
 	Logging       LoggingConfig       `json:"logging"`
 	Notifications NotificationsConfig `json:"notifications"`
 }
@@ -155,6 +156,8 @@ type BuiltinOAuthClientConfig struct {
 	DeniedTools                []string `json:"denied_tools"`
 	AllowedProjects            []string `json:"allowed_projects"`
 	AllowSharedSpaceWrite      bool     `json:"allow_shared_space_write"`
+	AllowSubagentReview        bool     `json:"allow_subagent_review"`
+	AllowSubagentDispatch      bool     `json:"allow_subagent_dispatch"`
 }
 
 // BuiltinOAuthConfig configures the built-in single-user OAuth 2.0 Authorization Server
@@ -265,6 +268,40 @@ type GiteaCredentialsConfig struct {
 	Insecure bool   `json:"insecure"`
 }
 
+// SubagentConfig configures an optional sideloaded coding agent (default provider: "pi").
+// All orchestration, RBAC enforcement, diff/prompt assembly, and optional CI HTTP exposure
+// live inside workspace-mcp; LLM API keys are referenced strictly via api_key_envs and
+// forwarded only to the subagent process or managed DinD container.
+type SubagentConfig struct {
+	Enabled            bool                     `json:"enabled"`
+	Provider           string                   `json:"provider"`
+	Runtime            string                   `json:"runtime"`
+	DockerImage        string                   `json:"docker_image"`
+	DockerBinary       string                   `json:"docker_binary"`
+	DockerContainer    string                   `json:"docker_container"`
+	Binary             string                   `json:"binary"`
+	Model              string                   `json:"model"`
+	ProviderName       string                   `json:"provider_name"`
+	ReviewModel        string                   `json:"review_model"`
+	ReviewProviderName string                   `json:"review_provider_name"`
+	APIKeyEnvs         []string                 `json:"api_key_envs"`
+	SessionDir         string                   `json:"session_dir"`
+	DefaultTimeout     Duration                 `json:"default_timeout"`
+	MaxTimeout         Duration                 `json:"max_timeout"`
+	IdleTTL            Duration                 `json:"idle_ttl"`
+	ReviewEnabled      bool                     `json:"review_enabled"`
+	DispatchEnabled    bool                     `json:"dispatch_enabled"`
+	ReviewHTTP         SubagentReviewHTTPConfig `json:"review_http"`
+}
+
+// SubagentReviewHTTPConfig controls the optional standalone POST /v1/review HTTP endpoint
+// hosted on workspace-mcp for direct GitHub Actions / Gitea Actions CI integration.
+type SubagentReviewHTTPConfig struct {
+	Enabled        bool   `json:"enabled"`
+	Path           string `json:"path"`
+	BearerTokenEnv string `json:"bearer_token_env"`
+}
+
 // LoggingConfig configures log verbosity and task log persistence directory.
 type LoggingConfig struct {
 	Level            string   `json:"level"`
@@ -371,6 +408,24 @@ func Default() *Config {
 		},
 		Credentials: CredentialsConfig{
 			Gitea: map[string]GiteaCredentialsConfig{},
+		},
+		Subagent: SubagentConfig{
+			Enabled:         false,
+			Provider:        "pi",
+			Runtime:         "docker",
+			DockerBinary:    "docker",
+			DockerContainer: "workspace-mcp-subagent-pi",
+			Binary:          "pi",
+			APIKeyEnvs:      []string{},
+			DefaultTimeout:  Duration{Duration: 10 * time.Minute},
+			MaxTimeout:      Duration{Duration: time.Hour},
+			IdleTTL:         Duration{Duration: time.Hour},
+			ReviewEnabled:   true,
+			DispatchEnabled: true,
+			ReviewHTTP: SubagentReviewHTTPConfig{
+				Enabled: false,
+				Path:    "/v1/review",
+			},
 		},
 		Logging: LoggingConfig{
 			Level:            "info",
@@ -686,6 +741,83 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GITHUB_HOST")); v != "" {
 		cfg.Credentials.GitHub.Host = v
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Subagent.Enabled = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_PROVIDER")); v != "" {
+		cfg.Subagent.Provider = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_RUNTIME")); v != "" {
+		cfg.Subagent.Runtime = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DOCKER_IMAGE")); v != "" {
+		cfg.Subagent.DockerImage = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DOCKER_BINARY")); v != "" {
+		cfg.Subagent.DockerBinary = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DOCKER_CONTAINER")); v != "" {
+		cfg.Subagent.DockerContainer = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_BINARY")); v != "" {
+		cfg.Subagent.Binary = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_MODEL")); v != "" {
+		cfg.Subagent.Model = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_PROVIDER_NAME")); v != "" {
+		cfg.Subagent.ProviderName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL")); v != "" {
+		cfg.Subagent.ReviewModel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_PROVIDER_NAME")); v != "" {
+		cfg.Subagent.ReviewProviderName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS")); v != "" {
+		cfg.Subagent.APIKeyEnvs = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_SESSION_DIR")); v != "" {
+		cfg.Subagent.SessionDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DEFAULT_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Subagent.DefaultTimeout = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_MAX_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Subagent.MaxTimeout = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_IDLE_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Subagent.IdleTTL = Duration{Duration: d}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Subagent.ReviewEnabled = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DISPATCH_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Subagent.DispatchEnabled = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Subagent.ReviewHTTP.Enabled = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH")); v != "" {
+		cfg.Subagent.ReviewHTTP.Path = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV")); v != "" {
+		cfg.Subagent.ReviewHTTP.BearerTokenEnv = v
+	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_DIR")); v != "" {
 		cfg.Logging.TaskLogDir = v
 	}
@@ -857,6 +989,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := validateCredentialsConfig(c.Credentials); err != nil {
+		return err
+	}
+	if err := validateSubagentConfig(c.Subagent, c.Server); err != nil {
 		return err
 	}
 	if c.Logging.TaskLogRetention.Duration < 0 {
@@ -1534,6 +1669,8 @@ var validRBACToolNames = map[string]struct{}{
 	"wait_bg":              {},
 	"kill_bg":              {},
 	"list_bg":              {},
+	"review_code":          {},
+	"dispatch_subagent":    {},
 }
 
 var readOnlyRBACToolNames = map[string]struct{}{
@@ -1548,6 +1685,7 @@ var readOnlyRBACToolNames = map[string]struct{}{
 	"list_bg":         {},
 	"poll_bg":         {},
 	"wait_bg":         {},
+	"review_code":     {},
 }
 
 func clientHasWriteCapability(c BuiltinOAuthClientConfig) bool {
@@ -1582,6 +1720,11 @@ func clientHasWriteCapability(c BuiltinOAuthClientConfig) bool {
 				}
 			}
 		}
+		if c.AllowSubagentDispatch {
+			if _, isDenied := denied["dispatch_subagent"]; !isDenied {
+				return true
+			}
+		}
 		return false
 	}
 
@@ -1589,12 +1732,18 @@ func clientHasWriteCapability(c BuiltinOAuthClientConfig) bool {
 		return false
 	}
 
-	// developer or omitted role: permits all non-shared-space-write tools (and shared-space write if opted in), minus denied.
+	// developer or omitted role: permits standard workspace/control-plane tools plus opted-in gated tools, minus denied.
 	for t := range validRBACToolNames {
 		if _, isDenied := denied[t]; isDenied {
 			continue
 		}
 		if (t == "export_asset" || t == "sync_outbox") && !c.AllowSharedSpaceWrite {
+			continue
+		}
+		if t == "review_code" && !c.AllowSubagentReview {
+			continue
+		}
+		if t == "dispatch_subagent" && !c.AllowSubagentDispatch {
 			continue
 		}
 		if _, isRO := readOnlyRBACToolNames[t]; !isRO {
@@ -1627,6 +1776,9 @@ func validateClientRBACConfig(c BuiltinOAuthClientConfig, fieldPrefix string) er
 	}
 	if role == "reviewer" && c.AllowSharedSpaceWrite {
 		return fmt.Errorf("%s cannot set allow_shared_space_write=true with role \"reviewer\"", fieldPrefix)
+	}
+	if role == "reviewer" && c.AllowSubagentDispatch {
+		return fmt.Errorf("%s cannot set allow_subagent_dispatch=true with role \"reviewer\"", fieldPrefix)
 	}
 
 	allowedCount := 0
@@ -1773,6 +1925,117 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 func validateSingleLineNoNull(v, field string) error {
 	if containsCRLF(v) || strings.ContainsRune(v, 0) {
 		return fmt.Errorf("%s cannot contain CR, LF, or null characters", field)
+	}
+	return nil
+}
+
+func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
+	if s.DefaultTimeout.Duration <= 0 || s.MaxTimeout.Duration <= 0 {
+		return errors.New("subagent timeouts must be positive")
+	}
+	if s.DefaultTimeout.Duration > s.MaxTimeout.Duration {
+		return errors.New("subagent.default_timeout cannot exceed subagent.max_timeout")
+	}
+	if s.IdleTTL.Duration < 0 {
+		return errors.New("subagent.idle_ttl cannot be negative")
+	}
+	if err := validateEnvVarName(s.ReviewHTTP.BearerTokenEnv, "subagent.review_http.bearer_token_env", false); err != nil {
+		return err
+	}
+	for _, envName := range s.APIKeyEnvs {
+		if err := validateEnvVarName(envName, "subagent.api_key_envs", true); err != nil {
+			return err
+		}
+	}
+
+	if !s.Enabled {
+		if s.ReviewHTTP.Enabled {
+			return errors.New("subagent.enabled must be true when subagent.review_http.enabled is true")
+		}
+		return nil
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(s.Provider))
+	if provider == "" {
+		provider = "pi"
+	}
+	if provider != "pi" {
+		return fmt.Errorf("invalid subagent.provider %q (supported: pi)", s.Provider)
+	}
+
+	rt := strings.ToLower(strings.TrimSpace(s.Runtime))
+	if rt == "" {
+		rt = "docker"
+	}
+	switch rt {
+	case "docker":
+		img := strings.TrimSpace(s.DockerImage)
+		if img == "" {
+			return errors.New("subagent.docker_image is required when subagent.runtime is \"docker\"")
+		}
+		if strings.HasPrefix(img, "-") || strings.ContainsAny(img, " \t\r\n\x00") {
+			return fmt.Errorf("invalid subagent.docker_image %q", s.DockerImage)
+		}
+		if db := strings.TrimSpace(s.DockerBinary); db != "" {
+			if strings.HasPrefix(db, "-") || strings.ContainsAny(db, "\r\n\x00") {
+				return fmt.Errorf("invalid subagent.docker_binary %q", s.DockerBinary)
+			}
+		}
+		if cn := strings.TrimSpace(s.DockerContainer); cn != "" {
+			if strings.HasPrefix(cn, "-") || strings.ContainsAny(cn, " /\\\t\r\n\x00") {
+				return fmt.Errorf("invalid subagent.docker_container %q", s.DockerContainer)
+			}
+		}
+		if bin := strings.TrimSpace(s.Binary); bin != "" {
+			if strings.HasPrefix(bin, "-") || strings.ContainsAny(bin, "\r\n\x00") {
+				return fmt.Errorf("invalid subagent.binary %q", s.Binary)
+			}
+		}
+	case "direct":
+		bin := strings.TrimSpace(s.Binary)
+		if bin == "" {
+			return errors.New("subagent.binary is required when subagent.runtime is \"direct\"")
+		}
+		if strings.HasPrefix(bin, "-") || strings.ContainsAny(bin, "\r\n\x00") {
+			return fmt.Errorf("invalid subagent.binary %q", s.Binary)
+		}
+	default:
+		return fmt.Errorf("invalid subagent.runtime %q (must be docker or direct)", s.Runtime)
+	}
+
+	for _, pair := range [][2]string{
+		{s.Model, "subagent.model"},
+		{s.ProviderName, "subagent.provider_name"},
+		{s.ReviewModel, "subagent.review_model"},
+		{s.ReviewProviderName, "subagent.review_provider_name"},
+		{s.SessionDir, "subagent.session_dir"},
+	} {
+		if err := validateSingleLineNoNull(pair[0], pair[1]); err != nil {
+			return err
+		}
+	}
+	if sd := strings.TrimSpace(s.SessionDir); sd != "" && !filepath.IsAbs(sd) {
+		return fmt.Errorf("subagent.session_dir %q must be an absolute path", s.SessionDir)
+	}
+
+	if !s.ReviewEnabled && !s.DispatchEnabled && !s.ReviewHTTP.Enabled {
+		return errors.New("subagent.enabled=true requires at least one of review_enabled, dispatch_enabled, or review_http.enabled")
+	}
+
+	if s.ReviewHTTP.Enabled {
+		if err := validateEnvVarName(s.ReviewHTTP.BearerTokenEnv, "subagent.review_http.bearer_token_env", true); err != nil {
+			return err
+		}
+		path := strings.TrimSpace(s.ReviewHTTP.Path)
+		if path == "" {
+			path = "/v1/review"
+		}
+		if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, " \t\r\n?#") {
+			return fmt.Errorf("invalid subagent.review_http.path %q (must start with / without whitespace or query)", s.ReviewHTTP.Path)
+		}
+		if path == strings.TrimSpace(srv.MCPPath) || path == strings.TrimSpace(srv.HealthPath) {
+			return fmt.Errorf("subagent.review_http.path %q conflicts with server endpoint path", path)
+		}
 	}
 	return nil
 }
