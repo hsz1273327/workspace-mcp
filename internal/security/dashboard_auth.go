@@ -1,0 +1,152 @@
+package security
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const (
+	dashboardSessionCookieName = "workspace_mcp_tasks_session"
+	dashboardCSRFCookieName    = "workspace_mcp_tasks_csrf"
+	dashboardTokenDomain       = "workspace-mcp:tasks-dashboard:v1:"
+)
+
+type dashboardSessionClaims struct {
+	ClientID string `json:"cid"`
+	Exp      int64  `json:"exp"`
+}
+
+// VerifyDashboardLogin authenticates a tasks dashboard login using a registered client_id
+// and the built-in admin password, sharing the per-IP sliding-window brute-force rate limiter.
+func (s *BuiltinOAuthServer) VerifyDashboardLogin(r *http.Request, clientID, password string) (rateLimited bool, ok bool) {
+	ip := remoteIP(r)
+	if s.isRateLimited(ip) {
+		return true, false
+	}
+
+	cid := strings.TrimSpace(clientID)
+	client := s.findClient(cid)
+	passOK := verifyPassword(password, s.adminPassword)
+	if client == nil || !passOK {
+		s.recordFailedLogin(ip)
+		return false, false
+	}
+
+	s.clearFailedLogins(ip)
+	return false, true
+}
+
+// IssueDashboardCSRFCookie sets a short-lived HttpOnly CSRF cookie scoped to cookiePath.
+func (s *BuiltinOAuthServer) IssueDashboardCSRFCookie(w http.ResponseWriter, cookiePath string) (string, error) {
+	var buf [24]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	tok := hex.EncodeToString(buf[:])
+	http.SetCookie(w, &http.Cookie{
+		Name:     dashboardCSRFCookieName,
+		Value:    tok,
+		Path:     cookiePath,
+		MaxAge:   600,
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(strings.ToLower(s.publicURL), "https://"),
+		SameSite: http.SameSiteLaxMode,
+	})
+	return tok, nil
+}
+
+// VerifyDashboardCSRF validates the double-submit CSRF token from cookie and form submission.
+func (s *BuiltinOAuthServer) VerifyDashboardCSRF(r *http.Request, formToken string) bool {
+	c, err := r.Cookie(dashboardCSRFCookieName)
+	if err != nil || strings.TrimSpace(formToken) == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(strings.TrimSpace(formToken))) == 1
+}
+
+// IssueDashboardSessionCookie mints a signed HttpOnly SameSite=Lax cookie bound to clientID.
+func (s *BuiltinOAuthServer) IssueDashboardSessionCookie(w http.ResponseWriter, cookiePath, clientID string, ttl time.Duration) error {
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	claims := dashboardSessionClaims{
+		ClientID: strings.TrimSpace(clientID),
+		Exp:      s.nowFunc().Add(ttl).Unix(),
+	}
+	raw, err := json.Marshal(claims)
+	if err != nil {
+		return err
+	}
+	payloadB64 := base64.RawURLEncoding.EncodeToString(raw)
+	sig := s.signDashboardPayload(payloadB64)
+	http.SetCookie(w, &http.Cookie{
+		Name:     dashboardSessionCookieName,
+		Value:    payloadB64 + "." + sig,
+		Path:     cookiePath,
+		MaxAge:   int(ttl.Seconds()),
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(strings.ToLower(s.publicURL), "https://"),
+		SameSite: http.SameSiteLaxMode,
+	})
+	return nil
+}
+
+// VerifyDashboardSessionCookie validates the signed dashboard session cookie and verifies
+// the bound client_id is still registered and unexpired.
+func (s *BuiltinOAuthServer) VerifyDashboardSessionCookie(r *http.Request) (string, bool) {
+	c, err := r.Cookie(dashboardSessionCookieName)
+	if err != nil || strings.TrimSpace(c.Value) == "" {
+		return "", false
+	}
+	parts := strings.Split(c.Value, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", false
+	}
+	expectedSig := s.signDashboardPayload(parts[0])
+	if subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedSig)) != 1 {
+		return "", false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", false
+	}
+	var claims dashboardSessionClaims
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return "", false
+	}
+	if s.nowFunc().Unix() > claims.Exp {
+		return "", false
+	}
+	if s.findClient(claims.ClientID) == nil {
+		return "", false
+	}
+	return claims.ClientID, true
+}
+
+// ClearDashboardSessionCookie expires the dashboard session cookie.
+func (s *BuiltinOAuthServer) ClearDashboardSessionCookie(w http.ResponseWriter, cookiePath string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     dashboardSessionCookieName,
+		Value:    "",
+		Path:     cookiePath,
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(strings.ToLower(s.publicURL), "https://"),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *BuiltinOAuthServer) signDashboardPayload(payloadB64 string) string {
+	mac := hmac.New(sha256.New, s.signingSecret)
+	_, _ = mac.Write([]byte(dashboardTokenDomain))
+	_, _ = mac.Write([]byte(payloadB64))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}

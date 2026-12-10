@@ -420,7 +420,7 @@ WantedBy=multi-user.target
   - 如需在 GitHub/Gitea Actions 中调用，可显式开启 `subagent.review_http.enabled: true` 并配置独立环境变量 `subagent.review_http.bearer_token_env`（如 `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`），仅暴露 `POST /v1/review`（绝不暴露 HTTP 任务派发接口）。
 - **纯异步任务派发（`dispatch_subagent`）**：
   - 始终以异步后台任务方式运行并立即返回 `task_id`，不阻塞远端 Agent 会话；支持 `title`（人类可读任务标题）与 `session_id`（续跑已有会话）。
-  - 任务结束时自动解析 `pi --mode json` 输出，将结构化摘要（`Session ID`、`Stop Reason`、`Tool Calls`、`Final Output`、`Error`）追加到 `poll_bg` / `wait_bg` 输出，并同时推送给已启用的完成通知渠道：SMTP 邮件（配合 Gemini 邮件触发器自动唤醒会话）与可选 HTTP Webhook（`notifications.webhook`，支持 Bearer 令牌与 HMAC-SHA256 `X-Workspace-MCP-Signature-256` 签名，适合 IM/手机推送或下游自动化）。
+  - 任务结束时自动解析 `pi --mode json` 输出，将结构化摘要（`Session ID`、`Stop Reason`、`Tool Calls`、`Final Output`、`Error`）追加到 `poll_bg` / `wait_bg` 输出，并同时推送给已启用的完成通知渠道：SMTP 邮件（配合 Gemini 邮件触发器自动唤醒会话）、可选 HTTP Webhook（`notifications.webhook`，支持 Bearer 令牌与 HMAC-SHA256 `X-Workspace-MCP-Signature-256` 签名，适合 IM/手机推送或下游自动化），以及内置 `/tasks` 异步任务状态看板（默认开启 `server.tasks_ui_enabled: true`，使用 `client_id` + 管理员密码登录，支持浏览器桌面提醒与可配 `execution.bg_task_retention` 默认 `48h` 保留）。
 
 ### Tool 级结构化审计日志与多平台用量统计
 

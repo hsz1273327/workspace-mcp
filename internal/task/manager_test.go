@@ -481,3 +481,50 @@ func TestControlCLIPolicyAndTruncationHints(t *testing.T) {
 		t.Fatalf("unexpected truncation result: truncated=%v logPath=%q inline=%q", truncated, logPath, inline)
 	}
 }
+func TestCleanExpiredBGTasks(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 4096, nil)
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	mgr := NewManager(guard, router, outProc, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		MaxRetainedBGTasks: 10,
+		BGTaskRetention:    48 * time.Hour,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+	})
+	t.Cleanup(mgr.Shutdown)
+
+	info, err := mgr.StartBG("", "github.com/acme/demo", "echo retained", 5*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG: %v", err)
+	}
+	if _, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, 5*time.Second); err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+
+	// Within 48h -> retained
+	if removed := mgr.CleanExpiredBGTasks(time.Now().Add(47 * time.Hour)); removed != 0 {
+		t.Fatalf("expected 0 removed before 48h, got %d", removed)
+	}
+	if len(mgr.ListBG()) != 1 {
+		t.Fatalf("expected task retained before 48h")
+	}
+
+	// Past 48h -> pruned
+	if removed := mgr.CleanExpiredBGTasks(time.Now().Add(49 * time.Hour)); removed != 1 {
+		t.Fatalf("expected 1 removed after 48h, got %d", removed)
+	}
+	if len(mgr.ListBG()) != 0 {
+		t.Fatalf("expected 0 tasks after 48h cleanup")
+	}
+}

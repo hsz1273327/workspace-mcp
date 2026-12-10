@@ -77,6 +77,7 @@ func main() {
 		MaxSyncTimeout:     cfg.Execution.MaxSyncTimeout.Duration,
 		MaxBGTasks:         cfg.Execution.MaxBGTasks,
 		MaxRetainedBGTasks: cfg.Execution.MaxRetainedBGTasks,
+		BGTaskRetention:    cfg.Execution.BGTaskRetention.Duration,
 		DefaultBGTimeout:   cfg.Execution.DefaultBGTimeout.Duration,
 		MaxBGTimeout:       cfg.Execution.MaxBGTimeout.Duration,
 		TaskLogRetention:   cfg.Logging.TaskLogRetention.Duration,
@@ -252,6 +253,9 @@ func runHousekeeping(ctx context.Context, logger *slog.Logger, taskMgr *task.Man
 		case now := <-ticker.C:
 			if removed := taskMgr.CleanExpiredLogs(now); removed > 0 {
 				logger.Info("cleaned expired task logs", "removed", removed)
+			}
+			if pruned := taskMgr.CleanExpiredBGTasks(now); pruned > 0 {
+				logger.Info("cleaned expired completed background tasks", "removed", pruned)
 			}
 			if idleTTL > 0 {
 				activeRoots := taskMgr.ActiveRepoRoots()

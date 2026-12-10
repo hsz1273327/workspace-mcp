@@ -119,16 +119,21 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			prepReview.Cleanup()
 			return nil, nil, bgErr
 		}
+		notifChannels, tasksURL, asyncHint := buildAsyncHint(deps.Config, "Review")
 		resp := map[string]any{
-			"task_id":    bgInfo.ID,
-			"mode":       prepReview.Mode,
-			"project":    projectID,
-			"base_ref":   prepReview.BaseRef,
-			"head_ref":   prepReview.HeadRef,
-			"isolated":   prepReview.Isolated,
-			"status":     bgInfo.Status,
-			"log_path":   bgInfo.LogPath,
-			"async_hint": "Review is running asynchronously; do not block waiting. Use poll_bg/list_bg/kill_bg or wait for the completion notification.",
+			"task_id":       bgInfo.ID,
+			"mode":          prepReview.Mode,
+			"project":       projectID,
+			"base_ref":      prepReview.BaseRef,
+			"head_ref":      prepReview.HeadRef,
+			"isolated":      prepReview.Isolated,
+			"status":        bgInfo.Status,
+			"log_path":      bgInfo.LogPath,
+			"notifications": notifChannels,
+			"async_hint":    asyncHint,
+		}
+		if tasksURL != "" {
+			resp["tasks_url"] = tasksURL
 		}
 		if title != "" {
 			resp["title"] = title
