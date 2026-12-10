@@ -126,7 +126,7 @@ cp config.example.yaml config.yaml
    - **Optional: Controlled Shared Outbox (`outbox_dir`, cross-repo artifact handoff + optional cloud push)**:
      - **Physical separation + unified read view**: Keep `assets.inbox_dir` mounted read-only (`:ro`) and mount a separate writable volume `workspace_mcp_outbox:/assets-outbox:rw` for `export_asset`. When `assets.outbox_dir` is configured, `list_inbox` merges the inbox with the virtual `outbox/<path>` namespace and `import_asset` reads `outbox/<path>` directly, enabling zero-round-trip local cross-repo transfers.
      - **Single `rclone-sync` sidecar (no bidirectional conflicts)**: Mount `workspace_mcp_outbox:/assets-outbox:ro` on the same `rclone-sync` container for reverse uploads. `sync_outbox` is only registered when both `assets.outbox_dir` and `assets.outbox_sync_url` are set (automatically inheriting `sync_*` auth and `status_url` when omitted).
-     - **Default-deny per-client RBAC**: Under `auth.oauth.builtin.clients`, `export_asset` and `sync_outbox` are **denied by default** for all clients (including `role: "admin"`) unless `allow_shared_space_write: true` (or an explicit `allowed_tools` entry) is configured; `role: "readonly"` + `allow_shared_space_write: true` is rejected at startup and `denied_tools` always wins.
+     - **Default-deny per-client RBAC**: Under `auth.oauth.builtin.clients`, `export_asset` and `sync_outbox` are **denied by default** for all clients (including `role: "developer"`) unless `allow_shared_space_write: true` (or an explicit `allowed_tools` entry) is configured; `role: "reviewer"` + `allow_shared_space_write: true` is rejected at startup and `denied_tools` always wins.
 
 ### 4.3 Start the Service
 
@@ -202,13 +202,13 @@ auth:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://oauth-redirect.googleusercontent.com/r/"
-      #     role: "admin"                  # Presets: readonly | developer | admin (or custom allowed_tools)
-#     allow_shared_space_write: true # Explicit opt-in for export_asset / sync_outbox (default-deny even for admin)
+      #     role: "developer"              # Presets: developer (at most 1 write-capable client per instance) | reviewer (read-only, multiple allowed)
+#     allow_shared_space_write: true # Explicit opt-in for export_asset / sync_outbox (default-deny even for developer)
       #   chatgpt-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
-      #     role: "readonly"               # Filtered dynamically in tools/list and enforced fail-closed in tools/call
+      #     role: "reviewer"               # Read-only reviewer (multiple allowed); filtered in tools/list and enforced fail-closed in tools/call
       #     denied_tools: ["list_inbox"]   # Explicit deny always takes precedence
       #     allowed_projects:              # Intersected with global workspace.allowed_projects
       #       - "github.com/your-org/public-repo"

@@ -218,16 +218,16 @@ func TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd(t *testing.T) {
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"admin-default": {
-					Role: "admin",
+				"reviewer-a": {
+					Role: "reviewer",
 				},
 				"writer-bot": {
 					Role:                  "developer",
 					AllowSharedSpaceWrite: true,
 					AllowedProjects:       []string{"github.com/acme/repo-a"},
 				},
-				"reader-bot": {
-					Role:            "developer",
+				"reviewer-b": {
+					Role:            "reviewer",
 					AllowedProjects: []string{"github.com/acme/repo-b"},
 				},
 			},
@@ -254,9 +254,9 @@ func TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd(t *testing.T) {
 		SigningSecret:       []byte("0123456789abcdef0123456789abcdef"),
 		AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 		Clients: []security.BuiltinOAuthClient{
-			{ClientID: "admin-default", ClientSecret: "sec-admin"},
+			{ClientID: "reviewer-a", ClientSecret: "sec-rev-a"},
 			{ClientID: "writer-bot", ClientSecret: "sec-writer"},
-			{ClientID: "reader-bot", ClientSecret: "sec-reader"},
+			{ClientID: "reviewer-b", ClientSecret: "sec-rev-b"},
 		},
 	})
 	if err != nil {
@@ -272,9 +272,9 @@ func TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd(t *testing.T) {
 	httpSrv := httptest.NewServer(handler)
 	defer httpSrv.Close()
 
-	adminTok := issueTestOAuthToken(t, handler, "admin-default", "sec-admin")
+	adminTok := issueTestOAuthToken(t, handler, "reviewer-a", "sec-rev-a")
 	writerTok := issueTestOAuthToken(t, handler, "writer-bot", "sec-writer")
-	readerTok := issueTestOAuthToken(t, handler, "reader-bot", "sec-reader")
+	readerTok := issueTestOAuthToken(t, handler, "reviewer-b", "sec-rev-b")
 
 	aliasA := security.WorkspaceAlias("github.com/acme/repo-a")
 	aliasB := security.WorkspaceAlias("github.com/acme/repo-b")
@@ -356,17 +356,17 @@ func TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd(t *testing.T) {
 	if !strings.Contains(listText, "human-brief.txt") || !strings.Contains(listText, "outbox/shared/build.txt") {
 		t.Fatalf("expected both inbox and outbox entries in list_inbox, got %s", listText)
 	}
-	impRes, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+	impRes, err := writerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
 		Name: "import_asset",
 		Arguments: map[string]any{
 			"source": "outbox/shared/build.txt",
-			"dest":   aliasB + "/imported/build.txt",
+			"dest":   aliasA + "/imported/build.txt",
 		},
 	})
 	if err != nil || impRes.IsError {
-		t.Fatalf("reader-bot import_asset(outbox/...) failed: res=%+v err=%v", impRes, err)
+		t.Fatalf("writer-bot import_asset(outbox/...) failed: res=%+v err=%v", impRes, err)
 	}
-	got, err := os.ReadFile(filepath.Join(repoB, "imported", "build.txt"))
+	got, err := os.ReadFile(filepath.Join(repoA, "imported", "build.txt"))
 	if err != nil || string(got) != "v0.4.0-artifact" {
 		t.Fatalf("imported file mismatch: got=%q err=%v", string(got), err)
 	}
@@ -374,7 +374,7 @@ func TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd(t *testing.T) {
 	entries := parseAuditEntries(t, logBuf.String())
 	foundDeniedWithProject := false
 	for _, e := range entries {
-		if e.ClientID == "admin-default" && e.ToolName == "export_asset" && e.Status == "denied" && e.Project == "github.com/acme/repo-a" {
+		if e.ClientID == "reviewer-a" && e.ToolName == "export_asset" && e.Status == "denied" && e.Project == "github.com/acme/repo-a" {
 			foundDeniedWithProject = true
 			break
 		}

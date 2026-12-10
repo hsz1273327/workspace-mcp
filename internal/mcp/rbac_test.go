@@ -53,7 +53,7 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
 				"reader-a": {
-					Role:            "readonly",
+					Role:            "reviewer",
 					AllowedProjects: []string{"github.com/org/repo-a"},
 				},
 				"dev-b": {
@@ -61,8 +61,8 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 					DeniedTools:     []string{"devcontainer_control"},
 					AllowedProjects: []string{"github.com/org/repo-b"},
 				},
-				"admin-open": {
-					Role: "admin",
+				"reviewer-open": {
+					Role: "reviewer",
 				},
 			},
 		},
@@ -77,7 +77,7 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 		Clients: []security.BuiltinOAuthClient{
 			{ClientID: "reader-a", ClientSecret: "sec-a"},
 			{ClientID: "dev-b", ClientSecret: "sec-b"},
-			{ClientID: "admin-open", ClientSecret: "sec-admin"},
+			{ClientID: "reviewer-open", ClientSecret: "sec-rev"},
 		},
 		AccessTokenTTL:  time.Hour,
 		RefreshTokenTTL: 24 * time.Hour,
@@ -207,7 +207,7 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 
 	readerSess := connectClient(mintToken("reader-a", "sec-a"))
 	devSess := connectClient(mintToken("dev-b", "sec-b"))
-	adminSess := connectClient(mintToken("admin-open", "sec-admin"))
+	revOpenSess := connectClient(mintToken("reviewer-open", "sec-rev"))
 
 	// 1. Verify tools/list dynamic filtering per client (also proves MultiAuthVerifier propagated client_id)
 	readerTools, err := readerSess.ListTools(context.Background(), &sdkmcp.ListToolsParams{})
@@ -233,23 +233,23 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 	for _, tool := range devTools.Tools {
 		devToolSet[tool.Name] = true
 	}
-	if !devToolSet["run_bash"] || !devToolSet["start_bg"] {
-		t.Fatalf("expected dev-b to see run_bash and start_bg, got %v", devToolSet)
+	if !devToolSet["run_bash"] || !devToolSet["start_bg"] || !devToolSet["run_control_cli"] || !devToolSet["clone_repo"] {
+		t.Fatalf("expected dev-b (unique developer) to see run_bash, start_bg, run_control_cli, and clone_repo, got %v", devToolSet)
 	}
-	if devToolSet["devcontainer_control"] || devToolSet["run_control_cli"] || devToolSet["clone_repo"] {
-		t.Fatalf("expected dev-b NOT to see denied/admin tools, got %v", devToolSet)
+	if devToolSet["devcontainer_control"] {
+		t.Fatalf("expected dev-b NOT to see denied tool devcontainer_control, got %v", devToolSet)
 	}
 
-	adminTools, err := adminSess.ListTools(context.Background(), &sdkmcp.ListToolsParams{})
+	revOpenTools, err := revOpenSess.ListTools(context.Background(), &sdkmcp.ListToolsParams{})
 	if err != nil {
-		t.Fatalf("admin ListTools: %v", err)
+		t.Fatalf("reviewer-open ListTools: %v", err)
 	}
-	adminToolSet := make(map[string]bool)
-	for _, tool := range adminTools.Tools {
-		adminToolSet[tool.Name] = true
+	revOpenToolSet := make(map[string]bool)
+	for _, tool := range revOpenTools.Tools {
+		revOpenToolSet[tool.Name] = true
 	}
-	if !adminToolSet["run_control_cli"] || !adminToolSet["clone_repo"] {
-		t.Fatalf("expected admin-open to see run_control_cli and clone_repo")
+	if !revOpenToolSet["read_file"] || revOpenToolSet["run_bash"] || revOpenToolSet["run_control_cli"] {
+		t.Fatalf("expected reviewer-open to see only read-only tools, got %v", revOpenToolSet)
 	}
 
 	// 2. Fail-closed tools/call enforcement for unauthorized tools

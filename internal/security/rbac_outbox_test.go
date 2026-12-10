@@ -10,51 +10,78 @@ func TestRBACSharedSpaceWriteDefaultDenyAndGrants(t *testing.T) {
 		t.Fatal("inbox read/sync tools must not be classified as shared-space write tools")
 	}
 
+	// reviewer + AllowSharedSpaceWrite must be rejected
 	if _, err := NewClientAuthorizer(map[string]ClientPolicy{
-		"bad-ro": {Role: RoleReadOnly, AllowSharedSpaceWrite: true},
+		"bad-rev": {Role: RoleReviewer, AllowSharedSpaceWrite: true},
 	}); err == nil {
-		t.Fatal("expected error for readonly client with AllowSharedSpaceWrite=true")
+		t.Fatal("expected error for reviewer client with AllowSharedSpaceWrite=true")
 	}
 
-	authz, err := NewClientAuthorizer(map[string]ClientPolicy{
-		"admin-default":   {Role: RoleAdmin},
-		"dev-default":     {Role: RoleDeveloper},
-		"legacy-default":  {},
-		"dev-writer":      {Role: RoleDeveloper, AllowSharedSpaceWrite: true},
-		"admin-writer":    {Role: RoleAdmin, AllowSharedSpaceWrite: true, DeniedTools: []string{"sync_outbox"}},
-		"explicit-export": {AllowedTools: []string{"list_inbox", "export_asset"}},
+	// Single-writer enforcement also catches shared-space write + developer conflict
+	if _, err := NewClientAuthorizer(map[string]ClientPolicy{
+		"dev-1":        {Role: RoleDeveloper},
+		"export-extra": {AllowedTools: []string{"list_inbox", "export_asset"}},
+	}); err == nil {
+		t.Fatal("expected single-writer error when developer and export_asset client coexist")
+	}
+
+	// Default-deny for developer and legacy clients without AllowSharedSpaceWrite
+	for name, pol := range map[string]ClientPolicy{
+		"dev-default":    {Role: RoleDeveloper},
+		"legacy-default": {},
+	} {
+		authz, err := NewClientAuthorizer(map[string]ClientPolicy{
+			name:        pol,
+			"reviewer1": {Role: RoleReviewer},
+		})
+		if err != nil {
+			t.Fatalf("NewClientAuthorizer(%s): %v", name, err)
+		}
+		if authz.AllowTool(name, "export_asset") || authz.AllowTool(name, "sync_outbox") {
+			t.Fatalf("expected export_asset and sync_outbox denied by default for %q", name)
+		}
+		if !authz.AllowTool(name, "list_inbox") || !authz.AllowTool(name, "import_asset") {
+			t.Fatalf("expected inbox read/import tools allowed for %q", name)
+		}
+	}
+
+	// Developer with AllowSharedSpaceWrite=true gets both export_asset and sync_outbox
+	devWriter, err := NewClientAuthorizer(map[string]ClientPolicy{
+		"dev-writer": {Role: RoleDeveloper, AllowSharedSpaceWrite: true},
+		"rev-1":      {Role: RoleReviewer},
 	})
 	if err != nil {
-		t.Fatalf("NewClientAuthorizer: %v", err)
+		t.Fatalf("NewClientAuthorizer(dev-writer): %v", err)
 	}
-
-	for _, cid := range []string{"admin-default", "dev-default", "legacy-default"} {
-		if authz.AllowTool(cid, "export_asset") {
-			t.Fatalf("expected export_asset denied by default for %q", cid)
-		}
-		if authz.AllowTool(cid, "sync_outbox") {
-			t.Fatalf("expected sync_outbox denied by default for %q", cid)
-		}
-		if !authz.AllowTool(cid, "list_inbox") || !authz.AllowTool(cid, "import_asset") {
-			t.Fatalf("expected inbox read/import tools allowed for %q", cid)
-		}
-	}
-
-	if !authz.AllowTool("dev-writer", "export_asset") || !authz.AllowTool("dev-writer", "sync_outbox") {
+	if !devWriter.AllowTool("dev-writer", "export_asset") || !devWriter.AllowTool("dev-writer", "sync_outbox") {
 		t.Fatal("expected dev-writer to be allowed both export_asset and sync_outbox")
 	}
 
-	if !authz.AllowTool("admin-writer", "export_asset") {
-		t.Fatal("expected admin-writer to be allowed export_asset")
+	// denied_tools overrides AllowSharedSpaceWrite for sync_outbox
+	devExportOnly, err := NewClientAuthorizer(map[string]ClientPolicy{
+		"dev-writer": {Role: RoleDeveloper, AllowSharedSpaceWrite: true, DeniedTools: []string{"sync_outbox"}},
+	})
+	if err != nil {
+		t.Fatalf("NewClientAuthorizer(dev-export-only): %v", err)
 	}
-	if authz.AllowTool("admin-writer", "sync_outbox") {
+	if !devExportOnly.AllowTool("dev-writer", "export_asset") {
+		t.Fatal("expected dev-writer to be allowed export_asset")
+	}
+	if devExportOnly.AllowTool("dev-writer", "sync_outbox") {
 		t.Fatal("expected denied_tools to override allow_shared_space_write for sync_outbox")
 	}
 
-	if !authz.AllowTool("explicit-export", "export_asset") {
+	// Explicit allowed_tools grant for export_asset only
+	explicitExport, err := NewClientAuthorizer(map[string]ClientPolicy{
+		"explicit-export": {AllowedTools: []string{"list_inbox", "export_asset"}},
+	})
+	if err != nil {
+		t.Fatalf("NewClientAuthorizer(explicit-export): %v", err)
+	}
+	if !explicitExport.AllowTool("explicit-export", "export_asset") {
 		t.Fatal("expected explicit-export to be allowed export_asset via allowed_tools")
 	}
-	if authz.AllowTool("explicit-export", "sync_outbox") {
+	if explicitExport.AllowTool("explicit-export", "sync_outbox") {
 		t.Fatal("expected explicit-export to be denied sync_outbox")
 	}
 }

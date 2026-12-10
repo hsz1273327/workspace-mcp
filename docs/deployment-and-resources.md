@@ -152,7 +152,7 @@ cp config.example.yaml config.yaml
    - **可选：启用受控共享发件箱（`outbox_dir`，跨仓库产物中转 + 可选云端回传）**：
      - **物理隔离 + 统一读视图**：`assets.inbox_dir` 继续保持只读挂载（`:ro`）防止 LLM 误改人类素材，另行挂载独立可写卷 `workspace_mcp_outbox:/assets-outbox:rw` 供 `export_asset` 原子写入。开启 `assets.outbox_dir` 后，`list_inbox` 会自动合并展示只读收件箱与虚拟前缀 `outbox/<path>`，`import_asset` 亦直接识别 `outbox/<path>`——仓库 A 导出后仓库 B 可本地零往返直接拉取，无需等待云端同步。
      - **单容器复用 `rclone-sync`（防双向冲突）**：同一个 `rclone-sync` 容器将 `workspace_mcp_inbox:/assets-inbox`（云端 → 本地拉取）与 `workspace_mcp_outbox:/assets-outbox:ro`（本地 → 云端推送）分目录挂载。仅当同时配置 `assets.outbox_dir` 与 `assets.outbox_sync_url` 时才暴露 `sync_outbox`（认证与 `status_url` 留空时自动复用 `sync_*` 配置）。
-     - **按客户端 RBAC 默认拒绝**：在 `auth.oauth.builtin.clients` 多客户端模式下，`export_asset` 与 `sync_outbox` 对所有客户端（含 `admin` 角色）**默认拒绝**；必须为指定客户端显式开启 `allow_shared_space_write: true`（不可与 `role: "readonly"` 组合，且 `denied_tools` 优先级最高）。
+     - **按客户端 RBAC 默认拒绝**：在 `auth.oauth.builtin.clients` 多客户端模式下，`export_asset` 与 `sync_outbox` 对所有客户端（含 `developer` 角色）**默认拒绝**；必须为指定客户端显式开启 `allow_shared_space_write: true`（不可与 `role: "reviewer"` 组合，且 `denied_tools` 优先级最高）。
 
 ### 4.3 启动服务
 
@@ -230,13 +230,13 @@ auth:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://oauth-redirect.googleusercontent.com/r/"
-      #     role: "admin"                  # 可选预设: readonly | developer | admin（或改用 allowed_tools）
-#     allow_shared_space_write: true # 显式授予 export_asset / sync_outbox（默认拒绝，含 admin）
+      #     role: "developer"              # 可选预设: developer（全实例至多 1 个写端）| reviewer（只读，可多个）
+#     allow_shared_space_write: true # 显式授予 export_asset / sync_outbox（默认拒绝，含 developer）
       #   chatgpt-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
-      #     role: "readonly"               # tools/list 动态隐藏未授权工具，tools/call 强制 fail-closed 拦截
+      #     role: "reviewer"               # 只读审阅（可多端并存）；tools/list 动态隐藏写工具，tools/call 强制 fail-closed 拦截
       #     denied_tools: ["list_inbox"]   # 显式黑名单始终优先
       #     allowed_projects:              # 与全局 workspace.allowed_projects 取交集
       #       - "github.com/your-org/public-repo"

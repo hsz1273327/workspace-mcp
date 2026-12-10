@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1035,6 +1036,9 @@ func validateBuiltinOAuthConfig(b BuiltinOAuthConfig) error {
 				return err
 			}
 		}
+		if err := validateSingleWriteClient(b.Clients); err != nil {
+			return err
+		}
 	} else {
 		clientID := strings.TrimSpace(b.ClientID)
 		if clientID == "" || strings.ContainsAny(clientID, " \t\r\n") {
@@ -1467,15 +1471,97 @@ var validRBACToolNames = map[string]struct{}{
 	"list_bg":              {},
 }
 
+var readOnlyRBACToolNames = map[string]struct{}{
+	"list_workspaces": {},
+	"list_dir":        {},
+	"read_file":       {},
+	"read_image":      {},
+	"read_audio":      {},
+	"search_code":     {},
+	"git_status":      {},
+	"list_inbox":      {},
+	"list_bg":         {},
+	"poll_bg":         {},
+	"wait_bg":         {},
+}
+
+func clientHasWriteCapability(c BuiltinOAuthClientConfig) bool {
+	denied := make(map[string]struct{}, len(c.DeniedTools))
+	for _, raw := range c.DeniedTools {
+		if t := strings.TrimSpace(raw); t != "" {
+			denied[t] = struct{}{}
+		}
+	}
+
+	var allowed []string
+	for _, raw := range c.AllowedTools {
+		if t := strings.TrimSpace(raw); t != "" {
+			allowed = append(allowed, t)
+		}
+	}
+
+	role := strings.ToLower(strings.TrimSpace(c.Role))
+	if len(allowed) > 0 {
+		for _, t := range allowed {
+			if _, isDenied := denied[t]; isDenied {
+				continue
+			}
+			if _, isRO := readOnlyRBACToolNames[t]; !isRO {
+				return true
+			}
+		}
+		if c.AllowSharedSpaceWrite {
+			for _, t := range []string{"export_asset", "sync_outbox"} {
+				if _, isDenied := denied[t]; !isDenied {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	if role == "reviewer" {
+		return false
+	}
+
+	// developer or omitted role: permits all non-shared-space-write tools (and shared-space write if opted in), minus denied.
+	for t := range validRBACToolNames {
+		if _, isDenied := denied[t]; isDenied {
+			continue
+		}
+		if (t == "export_asset" || t == "sync_outbox") && !c.AllowSharedSpaceWrite {
+			continue
+		}
+		if _, isRO := readOnlyRBACToolNames[t]; !isRO {
+			return true
+		}
+	}
+	return false
+}
+
+func validateSingleWriteClient(clients map[string]BuiltinOAuthClientConfig) error {
+	var writers []string
+	for rawID, c := range clients {
+		if clientHasWriteCapability(c) {
+			writers = append(writers, strings.TrimSpace(rawID))
+		}
+	}
+	if len(writers) > 1 {
+		sort.Strings(writers)
+		return fmt.Errorf("auth.oauth.builtin.clients permits at most one write-capable client per workspace-mcp instance (found %d: %s); assign role \"reviewer\" or read-only allowed_tools to additional clients", len(writers), strings.Join(writers, ", "))
+	}
+	return nil
+}
+
 func validateClientRBACConfig(c BuiltinOAuthClientConfig, fieldPrefix string) error {
 	role := strings.ToLower(strings.TrimSpace(c.Role))
 	switch role {
-	case "", "readonly", "developer", "admin":
+	case "", "reviewer", "developer":
 	default:
-		return fmt.Errorf("invalid %s.role %q (must be readonly, developer, or admin)", fieldPrefix, c.Role)
+		return fmt.Errorf("invalid %s.role %q (must be reviewer or developer)", fieldPrefix, c.Role)
 	}
-	if role == "readonly" && c.AllowSharedSpaceWrite {
-		return fmt.Errorf("%s cannot set allow_shared_space_write=true with role \"readonly\"", fieldPrefix)
+	if role == "reviewer" && c.AllowSharedSpaceWrite {
+		return fmt.Errorf("%s cannot set allow_shared_space_write=true with role \"reviewer\"", fieldPrefix)
 	}
 
 	allowedCount := 0

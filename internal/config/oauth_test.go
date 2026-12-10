@@ -187,10 +187,12 @@ auth:
             - "https://oauth-redirect.googleusercontent.com/r/"
         chatgpt-web:
           client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
+          role: "reviewer"
           allowed_redirect_uri_prefixes:
             - "https://chatgpt.com/connector_platform_oauth_redirect/"
         local-cli:
           client_secret_env: ""
+          role: "reviewer"
 `
 		cfgPath := filepath.Join(t.TempDir(), "multi-client.yaml")
 		if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
