@@ -65,23 +65,23 @@ auth:
       # 可选：多客户端配置（按 client_id 为键；配置后替代上方单 client_id，用于多平台独立密钥、回调白名单、细粒度 RBAC 权限与按 client_id 日志统计）
       # 未在单个客户端下配置回调白名单时，自动继承上方 allowed_redirect_uris / allowed_redirect_uri_prefixes。
       # 每个客户端可选配 RBAC 字段（留空时完全向后兼容，保持全量工具与全局 allowed_projects 访问权限）：
-      #   role: "readonly" | "developer" | "admin"（不可与 allowed_tools 同时设置）
+      #   role: "developer" | "reviewer"（单实例启动时强制校验至多 1 个可写客户端；不可与 allowed_tools 同时设置）
       #   allowed_tools: [...]   # 显式工具白名单（fail-closed）
       #   denied_tools: [...]    # 显式工具黑名单（优先级高于 role 与 allowed_tools）
       #   allowed_projects: [...]# 客户端级仓库白名单（与全局 workspace.allowed_projects 取交集）
-      #   allow_shared_space_write: false  # 显式授予 export_asset / sync_outbox 权限（默认拒绝，即使是 admin 角色也需显式开启；不可与 readonly 组合）
+      #   allow_shared_space_write: false  # 显式授予 export_asset / sync_outbox 权限（默认拒绝，即使是 developer 角色也需显式开启；不可与 reviewer 组合）
       clients: {}
       #   gemini-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://oauth-redirect.googleusercontent.com/r/"
-      #     role: "admin"
+      #     role: "developer"
       #     allow_shared_space_write: true
       #   chatgpt-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
-      #     role: "readonly"
+      #     role: "reviewer"
       #     allowed_projects:
       #       - "github.com/your-org/public-repo"
       # Access Token 有效期（默认 "1h"，上限 "24h"）

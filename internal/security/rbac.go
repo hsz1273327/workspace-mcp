@@ -2,20 +2,21 @@ package security
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
 const (
-	// RoleReadOnly permits read-only repository, inbox, and background-task inspection tools.
-	RoleReadOnly = "readonly"
-	// RoleDeveloper permits readonly tools plus workspace execution, devcontainer lifecycle,
-	// asset import/sync, and preview link creation (excludes control-plane CLI & clone_repo).
+	// RoleReviewer permits read-only repository, inbox, and background-task inspection tools.
+	// Multiple reviewer clients may coexist in a single workspace-mcp instance.
+	RoleReviewer = "reviewer"
+	// RoleDeveloper permits full workspace and control-plane development tools (excluding
+	// shared-space write tools export_asset/sync_outbox unless allow_shared_space_write=true).
+	// At most one write-capable client is permitted per workspace-mcp instance.
 	RoleDeveloper = "developer"
-	// RoleAdmin permits all registered tools unless explicitly denied in denied_tools.
-	RoleAdmin = "admin"
 )
 
-var readOnlyPresetTools = []string{
+var reviewerPresetTools = []string{
 	"list_workspaces",
 	"list_dir",
 	"read_file",
@@ -38,9 +39,6 @@ var developerExtraTools = []string{
 	"import_asset",
 	"sync_inbox",
 	"create_preview_link",
-}
-
-var adminExtraTools = []string{
 	"clone_repo",
 	"run_control_cli",
 }
@@ -50,28 +48,44 @@ var sharedSpaceWriteTools = []string{
 	"sync_outbox",
 }
 
-var sharedSpaceWriteToolSet = map[string]struct{}{
-	"export_asset": {},
-	"sync_outbox":  {},
-}
+var reviewerPresetToolSet = buildToolSet(reviewerPresetTools)
+
+var sharedSpaceWriteToolSet = buildToolSet(sharedSpaceWriteTools)
 
 var knownToolsSet = buildKnownToolsSet()
 
+func buildToolSet(names []string) map[string]struct{} {
+	m := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		m[n] = struct{}{}
+	}
+	return m
+}
+
 func buildKnownToolsSet() map[string]struct{} {
-	m := make(map[string]struct{}, len(readOnlyPresetTools)+len(developerExtraTools)+len(adminExtraTools)+len(sharedSpaceWriteTools))
-	for _, t := range readOnlyPresetTools {
+	m := make(map[string]struct{}, len(reviewerPresetTools)+len(developerExtraTools)+len(sharedSpaceWriteTools))
+	for _, t := range reviewerPresetTools {
 		m[t] = struct{}{}
 	}
 	for _, t := range developerExtraTools {
-		m[t] = struct{}{}
-	}
-	for _, t := range adminExtraTools {
 		m[t] = struct{}{}
 	}
 	for _, t := range sharedSpaceWriteTools {
 		m[t] = struct{}{}
 	}
 	return m
+}
+
+// IsReadOnlyTool reports whether name is a read-only inspection tool permitted for reviewers.
+func IsReadOnlyTool(name string) bool {
+	_, ok := reviewerPresetToolSet[strings.TrimSpace(name)]
+	return ok
+}
+
+// IsWriteTool reports whether name is a recognized non-read-only tool.
+func IsWriteTool(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	return IsKnownToolName(trimmed) && !IsReadOnlyTool(trimmed)
 }
 
 // IsSharedSpaceWriteTool reports whether name is a shared-space write/push tool
@@ -105,6 +119,29 @@ type compiledClientPolicy struct {
 	allowSharedSpaceWrite bool
 }
 
+func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
+	if _, denied := p.deniedTools[trimmedTool]; denied {
+		return false
+	}
+	if p.hasToolAllowlist {
+		_, allowed := p.allowedTools[trimmedTool]
+		return allowed
+	}
+	if IsSharedSpaceWriteTool(trimmedTool) && !p.allowSharedSpaceWrite {
+		return false
+	}
+	return true
+}
+
+func (p compiledClientPolicy) hasWriteCapability() bool {
+	for tool := range knownToolsSet {
+		if IsWriteTool(tool) && p.allowsTool(tool) {
+			return true
+		}
+	}
+	return false
+}
+
 // ClientAuthorizer evaluates per-client RBAC policies for MCP tools and projects.
 // When nil or initialized with zero policies, all checks are permitted for backwards compatibility.
 // When initialized with policies, any non-empty client_id not present in the policy map
@@ -113,13 +150,16 @@ type ClientAuthorizer struct {
 	policies map[string]compiledClientPolicy
 }
 
-// NewClientAuthorizer validates and compiles per-client authorization policies.
+// NewClientAuthorizer validates and compiles per-client authorization policies,
+// enforcing at most one write-capable client per workspace-mcp instance.
 func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, error) {
 	if len(policies) == 0 {
 		return &ClientAuthorizer{}, nil
 	}
 
 	compiled := make(map[string]compiledClientPolicy, len(policies))
+	var writeClients []string
+
 	for rawID, p := range policies {
 		clientID := strings.TrimSpace(rawID)
 		if clientID == "" {
@@ -127,11 +167,11 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 		}
 		role := strings.ToLower(strings.TrimSpace(p.Role))
 		switch role {
-		case "", RoleReadOnly, RoleDeveloper, RoleAdmin:
+		case "", RoleReviewer, RoleDeveloper:
 		default:
-			return nil, fmt.Errorf("client %q has invalid role %q (must be readonly, developer, or admin)", clientID, p.Role)
+			return nil, fmt.Errorf("client %q has invalid role %q (must be reviewer or developer)", clientID, p.Role)
 		}
-		if role == RoleReadOnly && p.AllowSharedSpaceWrite {
+		if role == RoleReviewer && p.AllowSharedSpaceWrite {
 			return nil, fmt.Errorf("client %q cannot set allow_shared_space_write=true with role %q", clientID, role)
 		}
 
@@ -186,7 +226,7 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 		switch {
 		case len(allowedList) > 0:
 			cp.hasToolAllowlist = true
-			cp.allowedTools = make(map[string]struct{}, len(allowedList))
+			cp.allowedTools = make(map[string]struct{}, len(allowedList)+len(sharedSpaceWriteTools))
 			for _, t := range allowedList {
 				cp.allowedTools[t] = struct{}{}
 			}
@@ -195,29 +235,27 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 					cp.allowedTools[t] = struct{}{}
 				}
 			}
-		case role == RoleReadOnly:
+		case role == RoleReviewer:
 			cp.hasToolAllowlist = true
-			cp.allowedTools = make(map[string]struct{}, len(readOnlyPresetTools))
-			for _, t := range readOnlyPresetTools {
+			cp.allowedTools = make(map[string]struct{}, len(reviewerPresetTools))
+			for _, t := range reviewerPresetTools {
 				cp.allowedTools[t] = struct{}{}
 			}
 		case role == RoleDeveloper:
-			cp.hasToolAllowlist = true
-			cp.allowedTools = make(map[string]struct{}, len(readOnlyPresetTools)+len(developerExtraTools)+len(sharedSpaceWriteTools))
-			for _, t := range readOnlyPresetTools {
-				cp.allowedTools[t] = struct{}{}
-			}
-			for _, t := range developerExtraTools {
-				cp.allowedTools[t] = struct{}{}
-			}
-			if p.AllowSharedSpaceWrite {
-				for _, t := range sharedSpaceWriteTools {
-					cp.allowedTools[t] = struct{}{}
-				}
-			}
+			// Developer permits all standard workspace & control-plane tools;
+			// shared-space write tools remain default-deny unless AllowSharedSpaceWrite is true.
+			cp.hasToolAllowlist = false
 		}
 
+		if cp.hasWriteCapability() {
+			writeClients = append(writeClients, clientID)
+		}
 		compiled[clientID] = cp
+	}
+
+	if len(writeClients) > 1 {
+		sort.Strings(writeClients)
+		return nil, fmt.Errorf("at most one write-capable client is permitted per workspace-mcp instance (found %d: %s); assign role \"reviewer\" or read-only allowed_tools to additional clients", len(writeClients), strings.Join(writeClients, ", "))
 	}
 
 	return &ClientAuthorizer{policies: compiled}, nil
@@ -241,18 +279,7 @@ func (a *ClientAuthorizer) AllowTool(clientID, toolName string) bool {
 	if !ok {
 		return false
 	}
-	if _, denied := p.deniedTools[trimmedTool]; denied {
-		return false
-	}
-	if p.hasToolAllowlist {
-		_, allowed := p.allowedTools[trimmedTool]
-		return allowed
-	}
-	// Default-deny shared-space write tools for clients without explicit write grant.
-	if IsSharedSpaceWriteTool(trimmedTool) && !p.allowSharedSpaceWrite {
-		return false
-	}
-	return true
+	return p.allowsTool(trimmedTool)
 }
 
 // HasProjectRestriction reports whether clientID has a per-client allowed_projects restriction

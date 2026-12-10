@@ -13,25 +13,24 @@ import (
 )
 
 func TestClientAuthorizerRolesAndOverrides(t *testing.T) {
+	// Unique developer + multiple reviewers + read-only custom allowed_tools client
 	authz, err := NewClientAuthorizer(map[string]ClientPolicy{
-		"reader": {
-			Role:            RoleReadOnly,
+		"reviewer-a": {
+			Role:            RoleReviewer,
 			AllowedProjects: []string{"github.com/org/repo-a"},
+		},
+		"reviewer-b": {
+			Role: RoleReviewer,
 		},
 		"dev": {
 			Role:            RoleDeveloper,
-			DeniedTools:     []string{"devcontainer_control"},
+			DeniedTools:     []string{"devcontainer_control", "clone_repo"},
 			AllowedProjects: []string{"github.com/org"},
 		},
-		"admin": {
-			Role:        RoleAdmin,
-			DeniedTools: []string{"clone_repo"},
-		},
-		"custom": {
+		"custom-ro": {
 			AllowedTools: []string{"list_workspaces", "read_file", "run_bash"},
-			DeniedTools:  []string{"run_bash"},
+			DeniedTools:  []string{"run_bash"}, // effective tool set is read-only
 		},
-		"legacy-open": {},
 	})
 	if err != nil {
 		t.Fatalf("NewClientAuthorizer failed: %v", err)
@@ -56,63 +55,64 @@ func TestClientAuthorizerRolesAndOverrides(t *testing.T) {
 		t.Error("expected unknown client_id to report project restriction")
 	}
 
-	// readonly role
+	// reviewer role
 	for _, allowed := range []string{"list_workspaces", "list_dir", "read_file", "read_image", "read_audio", "search_code", "git_status", "list_inbox", "list_bg", "poll_bg", "wait_bg"} {
-		if !authz.AllowTool("reader", allowed) {
-			t.Errorf("expected readonly client to allow %q", allowed)
+		if !authz.AllowTool("reviewer-a", allowed) {
+			t.Errorf("expected reviewer client to allow %q", allowed)
 		}
 	}
-	for _, denied := range []string{"run_bash", "run_python", "run_control_cli", "clone_repo", "start_bg", "kill_bg", "devcontainer_control", "import_asset", "sync_inbox", "create_preview_link"} {
-		if authz.AllowTool("reader", denied) {
-			t.Errorf("expected readonly client to deny %q", denied)
+	for _, denied := range []string{"run_bash", "run_python", "run_control_cli", "clone_repo", "start_bg", "kill_bg", "devcontainer_control", "import_asset", "sync_inbox", "create_preview_link", "export_asset", "sync_outbox"} {
+		if authz.AllowTool("reviewer-a", denied) {
+			t.Errorf("expected reviewer client to deny %q", denied)
 		}
 	}
-	if !authz.AllowProject("reader", "github.com/org/repo-a") {
-		t.Error("expected reader to access github.com/org/repo-a")
+	if !authz.AllowProject("reviewer-a", "github.com/org/repo-a") {
+		t.Error("expected reviewer-a to access github.com/org/repo-a")
 	}
-	if authz.AllowProject("reader", "github.com/org/repo-b") {
-		t.Error("expected reader to be denied github.com/org/repo-b")
+	if authz.AllowProject("reviewer-a", "github.com/org/repo-b") {
+		t.Error("expected reviewer-a to be denied github.com/org/repo-b")
 	}
 
-	// developer role + denied_tools
-	if !authz.AllowTool("dev", "run_bash") || !authz.AllowTool("dev", "create_preview_link") {
-		t.Error("expected developer to allow run_bash and create_preview_link")
+	// developer role includes control-plane CLI and workspace dev tools; denied_tools still wins
+	if !authz.AllowTool("dev", "run_bash") || !authz.AllowTool("dev", "create_preview_link") || !authz.AllowTool("dev", "run_control_cli") {
+		t.Error("expected developer to allow run_bash, create_preview_link, and run_control_cli")
 	}
-	if authz.AllowTool("dev", "devcontainer_control") {
-		t.Error("expected denied_tools to override developer role for devcontainer_control")
-	}
-	if authz.AllowTool("dev", "run_control_cli") || authz.AllowTool("dev", "clone_repo") {
-		t.Error("expected developer role to deny run_control_cli and clone_repo")
+	if authz.AllowTool("dev", "devcontainer_control") || authz.AllowTool("dev", "clone_repo") {
+		t.Error("expected denied_tools to override developer role for devcontainer_control and clone_repo")
 	}
 	if !authz.AllowProject("dev", "github.com/org/repo-b") || authz.AllowProject("dev", "github.com/other/repo") {
 		t.Error("expected developer project prefix github.com/org to match org repos only")
 	}
 
-	// admin role + denied_tools
-	if !authz.AllowTool("admin", "run_control_cli") {
-		t.Error("expected admin to allow run_control_cli")
-	}
-	if authz.AllowTool("admin", "clone_repo") {
-		t.Error("expected denied_tools to override admin role for clone_repo")
-	}
-
 	// custom allowed_tools + denied_tools (deny wins)
-	if !authz.AllowTool("custom", "read_file") {
-		t.Error("expected custom client to allow read_file")
+	if !authz.AllowTool("custom-ro", "read_file") {
+		t.Error("expected custom-ro client to allow read_file")
 	}
-	if authz.AllowTool("custom", "run_bash") {
+	if authz.AllowTool("custom-ro", "run_bash") {
 		t.Error("expected denied_tools to win over allowed_tools for run_bash")
 	}
-	if authz.AllowTool("custom", "list_dir") {
-		t.Error("expected custom client to deny tools not in allowed_tools")
+	if authz.AllowTool("custom-ro", "list_dir") {
+		t.Error("expected custom-ro client to deny tools not in allowed_tools")
 	}
 
-	// legacy-open (no RBAC fields specified)
-	if !authz.AllowTool("legacy-open", "run_control_cli") || !authz.AllowProject("legacy-open", "github.com/any/repo") {
-		t.Error("expected client without RBAC restrictions to retain full access")
+	// Single legacy-open client (no RBAC fields specified) retains full non-outbox access
+	legacyAuthz, err := NewClientAuthorizer(map[string]ClientPolicy{"legacy-open": {}})
+	if err != nil {
+		t.Fatalf("legacy single-client NewClientAuthorizer failed: %v", err)
 	}
-	if authz.HasProjectRestriction("legacy-open") {
+	if !legacyAuthz.AllowTool("legacy-open", "run_control_cli") || !legacyAuthz.AllowProject("legacy-open", "github.com/any/repo") {
+		t.Error("expected single legacy client without RBAC restrictions to retain full access")
+	}
+	if legacyAuthz.HasProjectRestriction("legacy-open") {
 		t.Error("expected client without allowed_projects not to report project restriction")
+	}
+
+	// Zero write clients (all reviewers) is permitted
+	if _, err := NewClientAuthorizer(map[string]ClientPolicy{
+		"rev-1": {Role: RoleReviewer},
+		"rev-2": {Role: RoleReviewer},
+	}); err != nil {
+		t.Fatalf("expected all-reviewer configuration to succeed, got: %v", err)
 	}
 }
 
@@ -123,7 +123,7 @@ func TestNewClientAuthorizerValidationErrors(t *testing.T) {
 	}{
 		{
 			name:     "empty client_id",
-			policies: map[string]ClientPolicy{"  ": {Role: RoleReadOnly}},
+			policies: map[string]ClientPolicy{"  ": {Role: RoleReviewer}},
 		},
 		{
 			name:     "invalid role",
@@ -131,7 +131,7 @@ func TestNewClientAuthorizerValidationErrors(t *testing.T) {
 		},
 		{
 			name:     "both role and allowed_tools",
-			policies: map[string]ClientPolicy{"c1": {Role: RoleReadOnly, AllowedTools: []string{"read_file"}}},
+			policies: map[string]ClientPolicy{"c1": {Role: RoleReviewer, AllowedTools: []string{"read_file"}}},
 		},
 		{
 			name:     "unknown allowed_tools",
@@ -144,6 +144,35 @@ func TestNewClientAuthorizerValidationErrors(t *testing.T) {
 		{
 			name:     "invalid allowed_projects",
 			policies: map[string]ClientPolicy{"c1": {AllowedProjects: []string{"github.com/org/repo/extra"}}},
+		},
+		{
+			name:     "removed role admin rejected",
+			policies: map[string]ClientPolicy{"c1": {Role: "admin"}},
+		},
+		{
+			name:     "removed role readonly rejected",
+			policies: map[string]ClientPolicy{"c1": {Role: "readonly"}},
+		},
+		{
+			name: "two developers rejected",
+			policies: map[string]ClientPolicy{
+				"dev-1": {Role: RoleDeveloper},
+				"dev-2": {Role: RoleDeveloper},
+			},
+		},
+		{
+			name: "developer plus write-capable allowed_tools rejected",
+			policies: map[string]ClientPolicy{
+				"dev-1":  {Role: RoleDeveloper},
+				"custom": {AllowedTools: []string{"read_file", "run_bash"}},
+			},
+		},
+		{
+			name: "two legacy omitted-role clients rejected",
+			policies: map[string]ClientPolicy{
+				"c1": {},
+				"c2": {},
+			},
 		},
 	}
 

@@ -78,7 +78,7 @@ func TestToolAuditLoggingStatusesAndRedaction(t *testing.T) {
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
 				"reader-a": {
-					Role:            "readonly",
+					Role:            "reviewer",
 					AllowedProjects: []string{"github.com/org/repo-a"},
 				},
 			},

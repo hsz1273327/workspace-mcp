@@ -102,7 +102,7 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("readonly client with allow_shared_space_write rejected", func(t *testing.T) {
+	t.Run("reviewer client with allow_shared_space_write rejected", func(t *testing.T) {
 		c := baseCfg()
 		c.Auth.LocalDevBypass = false
 		c.Auth.Mode = "oauth"
@@ -112,7 +112,7 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 		c.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/cb"}
 		c.Auth.OAuth.Builtin.Clients = map[string]BuiltinOAuthClientConfig{
 			"ro-bot": {
-				Role:                  "readonly",
+				Role:                  "reviewer",
 				AllowSharedSpaceWrite: true,
 			},
 		}

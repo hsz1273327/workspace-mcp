@@ -19,17 +19,17 @@ auth:
     builtin:
       admin_password_env: "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD"
       clients:
-        gemini-admin:
+        gemini-dev:
           client_secret_env: "GEMINI_SECRET"
           allowed_redirect_uris:
             - "https://gemini.google.com/callback"
-          role: "admin"
+          role: "developer"
           denied_tools:
             - "clone_repo"
-        chatgpt-readonly:
+        chatgpt-reviewer:
           allowed_redirect_uris:
             - "https://chatgpt.com/connector_platform_oauth_redirect"
-          role: "readonly"
+          role: "reviewer"
           allowed_projects:
             - "github.com/org/repo-a"
         cli-custom:
@@ -53,11 +53,11 @@ workspace:
 		t.Fatalf("Load rbac.yaml failed: %v", err)
 	}
 
-	if got := cfg.Auth.OAuth.Builtin.Clients["gemini-admin"].Role; got != "admin" {
-		t.Errorf("expected gemini-admin role=admin, got %q", got)
+	if got := cfg.Auth.OAuth.Builtin.Clients["gemini-dev"].Role; got != "developer" {
+		t.Errorf("expected gemini-dev role=developer, got %q", got)
 	}
-	if got := cfg.Auth.OAuth.Builtin.Clients["chatgpt-readonly"].AllowedProjects; len(got) != 1 || got[0] != "github.com/org/repo-a" {
-		t.Errorf("unexpected chatgpt-readonly allowed_projects: %+v", got)
+	if got := cfg.Auth.OAuth.Builtin.Clients["chatgpt-reviewer"].AllowedProjects; len(got) != 1 || got[0] != "github.com/org/repo-a" {
+		t.Errorf("unexpected chatgpt-reviewer allowed_projects: %+v", got)
 	}
 	if got := cfg.Auth.OAuth.Builtin.Clients["cli-custom"].AllowedTools; len(got) != 2 || got[0] != "list_workspaces" || got[1] != "read_file" {
 		t.Errorf("unexpected cli-custom allowed_tools: %+v", got)
@@ -89,7 +89,7 @@ func TestBuiltinOAuthClientRBACValidationErrors(t *testing.T) {
 		},
 		{
 			name:   "role and allowed_tools both set",
-			client: BuiltinOAuthClientConfig{Role: "readonly", AllowedTools: []string{"read_file"}},
+			client: BuiltinOAuthClientConfig{Role: "reviewer", AllowedTools: []string{"read_file"}},
 		},
 		{
 			name:   "unknown allowed_tools",
@@ -115,5 +115,66 @@ func TestBuiltinOAuthClientRBACValidationErrors(t *testing.T) {
 				t.Fatalf("expected validation error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestBuiltinOAuthSingleWriteClientValidation(t *testing.T) {
+	makeCfg := func(clients map[string]BuiltinOAuthClientConfig) *Config {
+		cfg := Default()
+		cfg.Workspace.Root = t.TempDir()
+		cfg.Auth.LocalDevBypass = false
+		cfg.Auth.Mode = "oauth"
+		cfg.Auth.OAuth.Provider = "builtin"
+		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+		cfg.Auth.OAuth.Builtin.AdminPasswordEnv = "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD"
+		cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/cb"}
+		cfg.Auth.OAuth.Builtin.Clients = clients
+		return cfg
+	}
+
+	// 0 write clients (all reviewers): valid
+	if err := makeCfg(map[string]BuiltinOAuthClientConfig{
+		"rev-1": {Role: "reviewer"},
+		"rev-2": {Role: "reviewer"},
+	}).Validate(); err != nil {
+		t.Fatalf("expected all-reviewer config valid, got %v", err)
+	}
+
+	// 1 developer + 2 reviewers + 1 read-only allowed_tools: valid
+	if err := makeCfg(map[string]BuiltinOAuthClientConfig{
+		"dev-main":  {Role: "developer"},
+		"rev-1":     {Role: "reviewer"},
+		"rev-2":     {Role: "reviewer"},
+		"custom-ro": {AllowedTools: []string{"list_workspaces", "read_file"}},
+	}).Validate(); err != nil {
+		t.Fatalf("expected single-developer + reviewers valid, got %v", err)
+	}
+
+	// 2 developers: rejected
+	if err := makeCfg(map[string]BuiltinOAuthClientConfig{
+		"dev-1": {Role: "developer"},
+		"dev-2": {Role: "developer"},
+	}).Validate(); err == nil {
+		t.Fatal("expected 2 developers to be rejected")
+	}
+
+	// 1 developer + 1 write-capable allowed_tools: rejected
+	if err := makeCfg(map[string]BuiltinOAuthClientConfig{
+		"dev-1":       {Role: "developer"},
+		"custom-exec": {AllowedTools: []string{"read_file", "run_bash"}},
+	}).Validate(); err == nil {
+		t.Fatal("expected developer + write-capable allowed_tools to be rejected")
+	}
+
+	// removed roles admin / readonly rejected
+	if err := makeCfg(map[string]BuiltinOAuthClientConfig{
+		"old-admin": {Role: "admin"},
+	}).Validate(); err == nil {
+		t.Fatal("expected removed role admin to be rejected")
+	}
+	if err := makeCfg(map[string]BuiltinOAuthClientConfig{
+		"old-ro": {Role: "readonly"},
+	}).Validate(); err == nil {
+		t.Fatal("expected removed role readonly to be rejected")
 	}
 }
