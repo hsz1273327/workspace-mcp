@@ -336,7 +336,7 @@ When `preview.redis_url` is empty, `create_preview_link` is not registered. To e
 - **Credentials & RBAC boundaries**:
   - Only the configured LLM API key (`subagent.api_key_env`, e.g. `WORKSPACE_MCP_SUBAGENT_API_KEY`) is injected into the subagent, while control-plane forge tokens (`GH_TOKEN`/`GITEA_TOKEN`) are stripped; prompts are delivered over `stdin` rather than argv.
   - Under multi-client RBAC, both `review_code` and `dispatch_subagent` are **default-deny**: opt in per client via `allow_subagent_review: true` (read-only) and `allow_subagent_dispatch: true` (write-capable; counts toward the single-writer limit and rejected on `reviewer`).
-- **Code review (`review_code` & optional `POST /v1/review`)**:
+- **Code review (pure-async MCP `review_code` & synchronous optional HTTP `POST /v1/review`)**:
   - Supports `mode: "diff"` (default) and `mode: "full"` (full-repo or `target_path` audit) inside isolated detached git worktrees under `<workspace.root>/.workspace-mcp-review/` (auto-cloning allowlisted repos for cold CI runs and cleaning up afterward).
   - `config.example.yaml` includes pre-filled `review_prompt` and `full_review_prompt` defaults that you can tune inline or override via `review_prompt_file` / `full_review_prompt_file`.
   - For GitHub/Gitea Actions CI, optionally enable `subagent.review_http.enabled: true` with an independent `subagent.review_http.bearer_token_env` (e.g. `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`) to expose **only** `POST /v1/review` (task dispatch is never exposed over HTTP).

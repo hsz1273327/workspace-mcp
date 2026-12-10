@@ -170,55 +170,37 @@ func TestReviewCodeMCPToolRBACAndBackground(t *testing.T) {
 		t.Fatalf("expected review_code visible to reviewer with allow_subagent_review=true")
 	}
 
-	// Sync call
-	callRes, err := cliSess.CallTool(ctxRev, &sdkmcp.CallToolParams{
+	// Pure-async MCP call + wait_bg (no blocking in MCP session)
+	bgRes, err := cliSess.CallTool(ctxRev, &sdkmcp.CallToolParams{
 		Name: security.ToolReviewCode,
 		Arguments: map[string]any{
 			"project":  "github.com/acme/demo",
 			"base_ref": "master",
 			"head_ref": "feature/review-me",
+			"title":    "PR #89 diff review",
 		},
 	})
 	if err != nil {
-		t.Fatalf("CallTool(review_code sync): %v", err)
-	}
-	txt := callRes.Content[0].(*sdkmcp.TextContent).Text
-	var revOut subagent.ReviewResult
-	if err := json.Unmarshal([]byte(txt), &revOut); err != nil {
-		t.Fatalf("unmarshal sync result: %v (%s)", err, txt)
-	}
-	if revOut.ExitCode != 0 || !revOut.Isolated || !strings.Contains(revOut.FinalText, "APPROVE") {
-		t.Fatalf("unexpected sync review output: %+v", revOut)
-	}
-
-	// Background call + wait_bg
-	bgRes, err := cliSess.CallTool(ctxRev, &sdkmcp.CallToolParams{
-		Name: security.ToolReviewCode,
-		Arguments: map[string]any{
-			"project":    "github.com/acme/demo",
-			"base_ref":   "master",
-			"head_ref":   "feature/review-me",
-			"background": true,
-		},
-	})
-	if err != nil {
-		t.Fatalf("CallTool(review_code background): %v", err)
+		t.Fatalf("CallTool(review_code async): %v", err)
 	}
 	var bgPayload map[string]any
 	if err := json.Unmarshal([]byte(bgRes.Content[0].(*sdkmcp.TextContent).Text), &bgPayload); err != nil {
-		t.Fatalf("unmarshal bg payload: %v", err)
+		t.Fatalf("unmarshal async payload: %v", err)
 	}
 	taskID, _ := bgPayload["task_id"].(string)
 	if !strings.HasPrefix(taskID, "rev-") {
 		t.Fatalf("expected rev- task_id, got %+v", bgPayload)
+	}
+	if bgPayload["isolated"] != true || bgPayload["title"] != "PR #89 diff review" {
+		t.Fatalf("unexpected async review payload: %+v", bgPayload)
 	}
 
 	waitRes, err := deps.Tasks.WaitBG(context.Background(), taskID, 0, 32768, 10*time.Second)
 	if err != nil {
 		t.Fatalf("WaitBG: %v", err)
 	}
-	if waitRes.Task.Status != task.BGStatusCompleted || !strings.Contains(waitRes.Output, "APPROVE") {
-		t.Fatalf("unexpected background review outcome: %+v", waitRes)
+	if waitRes.Task.Status != task.BGStatusCompleted || !strings.Contains(waitRes.Output, "=== SUBAGENT SUMMARY ===") || !strings.Contains(waitRes.Output, "APPROVE") {
+		t.Fatalf("unexpected async review outcome: %+v", waitRes)
 	}
 
 	// Developer WITHOUT allow_subagent_review=true must NOT see or call review_code.

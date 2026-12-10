@@ -414,7 +414,7 @@ WantedBy=multi-user.target
 - **凭据与隔离边界**：
   - 仅通过 `subagent.api_key_env`（如 `WORKSPACE_MCP_SUBAGENT_API_KEY`）向子代理注入目标模型 API Key，并强制剥离 `GH_TOKEN`/`GITEA_TOKEN` 等控制面 Forge 凭据；所有 Prompt 经 `stdin` 传递，避免进程命令行泄漏。
   - 多客户端 RBAC 下 `review_code` 与 `dispatch_subagent` **默认拒绝**，需按客户端分别显式开启 `allow_subagent_review: true`（只读）与 `allow_subagent_dispatch: true`（写入型，计入单实例写者上限，不可与 `reviewer` 角色组合）。
-- **代码审查（`review_code` 与可选 `POST /v1/review`）**：
+- **代码审查（MCP `review_code` 纯异步 + 可选 HTTP `POST /v1/review` 同步）**：
   - 支持 `diff`（差异审查，默认）与 `full`（全量/子树审计）两种模式；自动在 `<workspace.root>/.workspace-mcp-review/` 下创建只读 detached git worktree（冷启动 CI 自动克隆白名单仓库），结束后自动清理。
   - `config.example.yaml` 已预填 `review_prompt` 与 `full_review_prompt` 默认模板，可直接在 YAML 中微调或通过 `review_prompt_file` / `full_review_prompt_file` 外挂文件覆盖。
   - 如需在 GitHub/Gitea Actions 中调用，可显式开启 `subagent.review_http.enabled: true` 并配置独立环境变量 `subagent.review_http.bearer_token_env`（如 `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`），仅暴露 `POST /v1/review`（绝不暴露 HTTP 任务派发接口）。
