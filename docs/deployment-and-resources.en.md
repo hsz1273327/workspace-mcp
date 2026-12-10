@@ -1,0 +1,296 @@
+# Deployment Guide and Resource Estimation
+
+**English** | [简体中文](deployment-and-resources.md)
+
+This guide covers resource budgeting, tuning recommendations, **zero-third-party built-in OAuth 2.0 setup (default)**, **external IdP / Cloudflare Access setup**, optional shared assets inbox sidecar setup, and full deployment instructions for both **Docker Compose + DinD Sidecar** and **native host `systemd`** (both supporting `.devcontainer`).
+
+## 1. Component Resource Estimates
+
+| Component | Idle CPU | Idle Memory (RSS) | Peak Memory / Disk Estimate | Notes |
+| --- | --- | --- | --- | --- |
+| **`workspace-mcp` (Go Control Plane)** | < 0.1% | 12 - 20 MiB | ~35 - 180 MiB (briefly higher while invoking `devcontainer` CLI) | Multi-stage `debian:bookworm-slim` image (strips `npm`/`npx`/`yarn`/`corepack` and Node headers and trims `tea` size; includes `node`, `@devcontainers/cli`, `docker`/`buildx`/`compose`, `git`, `git-lfs`, `openssh-client`, `gh`, `tea`, `python3`, and `ripgrep`). |
+| **`dind` Sidecar (`docker:27-dind`)** | < 0.5% | 60 - 100 MiB | Depends on active Dev Containers and image volume size | Started by default with the control plane in Docker Compose to isolate AI-launched Dev Containers. |
+| **`cloudflared` (Cloudflare Tunnel, Optional)** | < 0.5% | 25 - 45 MiB | 50 - 80 MiB | Outbound TLS tunnel without opening inbound ports (replaceable with Nginx, Caddy, Tailscale Funnel, or another HTTPS reverse proxy). |
+| **`rclone-sync` Sidecar (`rclone/rclone:1.68`, Optional)** | < 0.1% | 10 - 25 MiB | ~40 - 128 MiB (briefly higher during large syncs) | Enabled via `--profile assets-sync` to isolate cloud OAuth credentials and expose a read-only assets inbox volume to `workspace-mcp`. |
+| **`valkey-preview` Sidecar (`valkey/valkey:8-alpine`, Optional)** | < 0.1% | 8 - 15 MiB | <= 512 MiB (hard cap, LRU eviction) | Enabled via `--profile preview` with in-memory LRU eviction (`--save "" --appendonly no`) for short-lived signed preview links. |
+| **Lightweight Dev Container (Go / Node / Python)** | < 1% | 150 - 500 MiB / container | 1 - 2 GiB (build/test phase) | Started on demand and stopped after idle timeout (default `2h`). |
+| **Heavy Build (Rust / C++ / Multi-Service)** | Bursty | 300 - 800 MiB / container | 2 - 6 GiB | Pair with `max_bg_tasks` to cap concurrency. |
+| **Task Log Directory (`task_log_dir`)** | - | - | 50 - 500 MiB | Pruned automatically according to `task_log_retention` (default 7 days). |
+
+### Control-Plane Memory Cap Formula
+
+```text
+Control-plane peak RSS ≈ 20 MiB (Go runtime & baseline services)
+                       + max_bg_tasks * 1 MiB               (active BG task sliding memory windows)
+                       + max_retained_bg_tasks * <=1 MiB     (retained completed BG task memory windows)
+                       + concurrent sync commands * <=4 MiB  (sync command memory cap)
+                       + devcontainer CLI transient peak (~100 MiB, cold start only)
+```
+
+- **Default settings (`max_bg_tasks: 8`, `max_retained_bg_tasks: 32`)**: Steady-state control-plane memory is roughly **20 - 35 MiB**; set `mem_limit: 512m` on the Compose service to give Node.js `@devcontainers/cli` headroom during cold starts.
+- **Compact settings (for 8 GiB RAM NUC8 / NAS)**: Set `max_bg_tasks: 4`, `max_retained_bg_tasks: 16`, `devcontainer_idle_ttl: "1h"`, and `task_log_retention: "72h"` to limit log memory and avoid keeping idle Dev Containers around.
+
+## 2. Built-In Efficiency and Resource Optimizations
+
+1. **Bounded Sliding Memory Windows**: Synchronous commands (4 MiB) and background tasks (1 MiB) enforce memory ceilings while streaming full logs to disk to prevent OOMs during long builds.
+2. **Task History Eviction and Log Retention Cleanup**: Background housekeeping prunes `.log` files older than `task_log_retention` (excluding active tasks) and evicts the oldest completed tasks beyond `max_retained_bg_tasks`.
+3. **On-Demand Start and Idle Dev Container Reclamation**: First use of a repository with `.devcontainer/devcontainer.json` runs `devcontainer up` with single-flight deduplication; default `runtime.devcontainer_idle_ttl` is `"2h"` (minimum `"1h"` when enabled; `"0s"` disables). Repositories with active sync or background tasks are exempt, command completion and read-only/poll accesses on the same repository refresh idle timers, and expired idle containers are stopped (`docker stop`) without deleting containers or caches so subsequent calls resume quickly.
+4. **In-Container Orphan Process Cleanup**: Each `devcontainer exec` injects `WORKSPACE_MCP_EXEC_ID` so timed-out or `kill_bg`-stopped tasks clean up lingering child/descendant processes inside the container.
+5. **Accelerated Code Search**: When `rg` (ripgrep) is installed, `search_code` uses streaming `rg` and stops early once `max_results` is reached, falling back to Go traversal when `rg` is absent.
+
+## 3. Deployment Mode Selection
+
+| Deployment Mode | Path Mapping | Isolation and Operations |
+| --- | --- | --- |
+| **Docker Compose (Built-In DinD Sidecar, Recommended for Containers)** | Any host directory -> `/workspaces` (no path coupling) | Single `docker compose up -d` supports core tools (`run_control_cli`, `read_image`, `git`, `git-lfs`, `openssh-client`, `gh`, `tea`, `python3`, `ripgrep`) and `.devcontainer`; `workspace-mcp` runs non-root and unprivileged while AI Dev Containers run inside isolated `dind` and survive `workspace-mcp` upgrades. |
+| **Native Host Binary + `systemd`** | Uses host paths directly | Minimal footprint and direct reuse of host Docker image cache; missing binaries report errors directly and trigger optional SMTP alerts when configured. |
+
+> **Why DinD Sidecar instead of `FROM docker:dind` or mounting host `/var/run/docker.sock` (DooD)?**
+> - **Versus `FROM docker:dind`**: A sidecar keeps `workspace-mcp` as an unprivileged single-purpose process so restarting/upgrading `workspace-mcp` does not tear down running Dev Containers in `dind`.
+> - **Versus host `/var/run/docker.sock` (DooD)**: Mounting the host Docker socket couples host and container paths 1:1 and grants root-equivalent control over all containers on the host.
+
+## 4. Docker Compose Deployment Guide
+
+### 4.1 Prepare Workspaces (Canonical Layout)
+
+`workspace-mcp` uses `<workspace.root>/<host>/<owner>/<repo>`. Prepare a parent directory on the host and clone repositories into it, for example `/srv/workspaces`:
+
+```bash
+mkdir -p /srv/workspaces/github.com/example-org
+git clone https://github.com/example-org/demo.git /srv/workspaces/github.com/example-org/demo
+```
+
+### 4.2 Configure `.env` and `config.yaml`
+
+Copy the sanitized templates into your deployment directory (never commit secrets to Git):
+
+```bash
+cp .env.example .env
+cp config.example.yaml config.yaml
+```
+
+1. **Edit `.env`**:
+   - Set `WORKSPACE_MCP_HOST_WORKSPACES=/srv/workspaces` (any host path works; it does not need to match `/workspaces` inside the container).
+   - **Set built-in OAuth 2.0 secrets (zero third-party services)**: Generate strong random values with `openssl rand -base64 32` for:
+     - `WORKSPACE_MCP_OAUTH_CLIENT_SECRET` (client secret entered in Gemini or other MCP clients)
+     - `WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD` (password entered on the browser consent page; also accepts `sha256:<hex>` or `pbkdf2-sha256:<iter>$<salt_b64>$<dk_b64>`)
+     - `WORKSPACE_MCP_OAUTH_SIGNING_SECRET` (signs HS256 access tokens; keep fixed across restarts to avoid invalidating active tokens)
+   - Optionally set registry mirror prefixes on `WORKSPACE_MCP_IMAGE` and `DOCKER_DIND_IMAGE` (for example `ghcr.nju.edu.cn/hsz1273327/workspace-mcp:latest`).
+   - `DOCKER_HOST`, `DOCKER_TLS_VERIFY`, and `DOCKER_CERT_PATH` default to the `dind` sidecar in `docker-compose.example.yml` (and are commented in `.env.example`).
+2. **Edit `config.yaml`**:
+   - Set `server.listen_addr: "0.0.0.0:8080"` inside the container (the host port in `docker-compose.example.yml` is bound to `127.0.0.1:8080`).
+   - Add your public hostname(s) to `server.allowed_hosts` (for example `"mcp.example.com"`).
+   - Keep `workspace.root: "/workspaces"`.
+   - **Keep secure defaults enabled**: `auth.local_dev_bypass: false`, `auth.mode: "oauth"`, `auth.oauth.provider: "builtin"`, set `auth.oauth.public_url: "https://mcp.example.com"`, configure `auth.oauth.builtin.allowed_redirect_uri_prefixes` (recommended, e.g., `https://oauth-redirect.googleusercontent.com/r/`) or exact `auth.oauth.builtin.allowed_redirect_uris`, and set `auth.oauth.builtin.state_file: "/var/lib/workspace-mcp/oauth-state.json"` (`0600`, hash-only) to persist refresh tokens across restarts.
+   - **Local auth bypass (explicit opt-in only)**: Authentication is never bypassed by default. For local-only testing, set `auth.local_dev_bypass: true` with a loopback `server.listen_addr` (`127.0.0.1:8080` or `localhost:8080`); combining `local_dev_bypass: true` with `0.0.0.0` is rejected at startup.
+   - `runtime.devcontainer_idle_ttl` defaults to `"2h"` (minimum `"1h"`, `"0s"` to disable).
+3. **Optional: Mount Host `git` / `gh` / `tea` Credentials for `run_control_cli`**:
+   - `run_control_cli` always executes outside DevContainers via argument arrays (no shell), while `run_bash` and `start_bg` reject direct `gh` and `tea` calls so credentials stay on the control plane.
+   - Mount host credential files/directories under `/home/workspace/` in `docker-compose.example.yml` (`HOME=/home/workspace` is set on `workspace-mcp` so non-root users such as `1000:1000` resolve them reliably):
+
+     | Tool / Purpose | Container Mount Target | Linux Host Path | macOS Host Path | Windows Host Path (Git Bash / WSL2 / Compose) |
+     | --- | --- | --- | --- | --- |
+     | **`git` global config** | `/home/workspace/.gitconfig:ro` | `~/.gitconfig` | `~/.gitconfig` | `~/.gitconfig` (or `C:\Users\<user>\.gitconfig`) |
+     | **`git` SSH keys & `known_hosts`** | `/home/workspace/.ssh:ro` | `~/.ssh` | `~/.ssh` | `~/.ssh` (or `C:\Users\<user>\.ssh`) |
+     | **`git` HTTPS credentials (optional)** | `/home/workspace/.git-credentials:ro` | `~/.git-credentials` | Prefer `gh auth setup-git` or `GH_TOKEN` (Keychain on macOS) | `~/.git-credentials` (or `credential.helper` / `GH_TOKEN`) |
+     | **`gh` (GitHub CLI) auth** | `/home/workspace/.config/gh:ro` | `~/.config/gh` | `~/.config/gh` | `%AppData%\GitHub CLI` (`~/.config/gh` or `/mnt/c/Users/<user>/AppData/Roaming/GitHub CLI` in Git Bash/WSL) |
+     | **`tea` (Gitea CLI) auth** | `/home/workspace/.config/tea:ro` | `~/.config/tea` | `~/Library/Application Support/tea` (also checks `~/.config/tea`) | `%AppData%\tea` (also checks `~/.config/tea`) |
+
+   - **Notes**:
+     - Docker Compose does not expand `~` inside `volumes:`; set explicit paths (such as `HOST_HOME=/home/youruser` or `/Users/yourname`) in `.env` or expand via a wrapper script.
+     - You can also inject `GH_TOKEN` directly via environment variables, and customize `allowlist` / `denylist` under `execution.control_cli` in `config.yaml`.
+4. **Optional: Attach a Shared Read-Only Assets Inbox (Four Standard Patterns)**:
+   - **Conditional tool exposure**:
+     - Without `assets.inbox_dir`: no inbox tools are registered.
+     - With `assets.inbox_dir` set and `assets.sync_url` empty (for NFS/SMB mounts, Syncthing, or local bind mounts): registers `list_inbox` and `import_asset` only (omits `sync_inbox`).
+     - With both `assets.inbox_dir` and `assets.sync_url` set (for `rclone-sync` sidecar remotes): registers `list_inbox`, `import_asset`, and `sync_inbox`.
+   - **Read-only boundary**: `workspace-mcp` mounts the inbox read-only (`:ro`) and never holds cloud OAuth/S3 credentials directly.
+   - **Four patterns at a glance**:
+
+     | Pattern | Covered Remotes / Storage | Requires `rclone-sync` Sidecar | Exposes `sync_inbox` |
+     | --- | --- | --- | --- |
+     | **1. OAuth Remotes (`rclone.conf`)** | Google Drive, OneDrive, Dropbox, iCloud Drive, pCloud, Box, MEGA | Yes (`--profile assets-sync`) | Yes (when `sync_url` is set) |
+     | **2. S3 Protocol (Env-only, no `rclone.conf`)** | MinIO, Cloudflare R2, AWS S3, Alibaba OSS, Tencent COS, Backblaze B2, Garage, SeaweedFS | Yes (`--profile assets-sync`) | Yes (when `sync_url` is set) |
+     | **3. WebDAV Protocol (Env-only, no `rclone.conf`)** | Nextcloud, OwnCloud, Nutstore, NAS WebDAV, and **OpenList / Alist** | Yes (`--profile assets-sync`) | Yes (when `sync_url` is set) |
+     | **4. Native Mount / Live Sync (No sidecar)** | LAN NAS (**NFS / SMB** volumes), **Syncthing** / Resilio Sync / host directory | No | No (`sync_url` left empty) |
+
+   - **Patterns 1-3 (`rclone-sync` sidecar steps)**:
+     1. Prepare credentials via one of three options: `rclone.conf` in `WORKSPACE_MCP_RCLONE_CONFIG_DIR`, `RCLONE_CONFIG_S3INBOX_*` env vars, or `RCLONE_CONFIG_WEBDAVINBOX_*` env vars (with `PASS` obscured via `rclone obscure <password>`).
+     2. Set a strong `WORKSPACE_MCP_ASSETS_SYNC_PASSWORD` in `.env` (required when `--profile assets-sync` is enabled).
+     3. Uncomment `- workspace_mcp_inbox:/assets-inbox:ro` under `workspace-mcp.volumes` in `docker-compose.example.yml`.
+     4. Enable the `assets` block in `config.yaml` (with `"_async": true` recommended in `sync_payload` for large media files, polling via `sync_inbox(job_id=...)` until `finished: true` before `list_inbox` and `import_asset`).
+     5. Start with `docker compose -f docker-compose.example.yml --profile assets-sync up -d`.
+   - **Pattern 4 (NFS / SMB volume or Syncthing mount, no sidecar)**:
+     1. Configure an `nfs`/`cifs` volume or `:ro` bind mount for `/assets-inbox` in `docker-compose.example.yml`.
+     2. Set `assets.inbox_dir: "/assets-inbox"` and `assets.sync_url: ""` in `config.yaml`.
+
+### 4.3 Start the Service
+
+```bash
+# Default stack: workspace-mcp + DinD sidecar with built-in OAuth 2.0
+docker compose -f docker-compose.example.yml up -d
+
+# Include Cloudflare Tunnel sidecar
+docker compose -f docker-compose.example.yml --profile tunnel up -d
+
+# Include optional rclone rcd assets sync sidecar (can combine with --profile tunnel)
+docker compose -f docker-compose.example.yml --profile tunnel --profile assets-sync up -d
+```
+
+### 4.4 Post-Deployment Verification
+
+```bash
+# 1. Verify dind and workspace-mcp reach healthy status
+docker compose -f docker-compose.example.yml ps
+
+# 2. Check health and built-in OAuth metadata endpoints
+curl -s http://127.0.0.1:8080/healthz
+curl -s http://127.0.0.1:8080/.well-known/oauth-protected-resource
+curl -s http://127.0.0.1:8080/.well-known/oauth-authorization-server
+
+# 3. Verify unauthenticated /mcp requests return 401 with RFC 9728 WWW-Authenticate
+curl -i -X POST http://127.0.0.1:8080/mcp -d '{}'
+
+# 4. Verify DinD connectivity over TLS and CLI availability inside workspace-mcp
+docker exec workspace-mcp docker info --format '{{.ServerVersion}}'
+docker exec workspace-mcp devcontainer --version
+docker exec workspace-mcp sh -c 'python3 --version && git --version && git lfs version && gh --version | head -n1 && tea --version'
+```
+
+### 4.5 Public Exposure and Authentication Modes
+
+Whenever exposing behind a reverse proxy (Nginx, Caddy, Cloudflare Tunnel, or Tailscale Funnel), set `server.allowed_hosts` in `config.yaml` so the Go MCP SDK's DNS rebinding protection does not reject external `Host` headers with `403`:
+
+```yaml
+server:
+  allowed_hosts:
+    - "mcp.example.com"
+```
+
+#### Mode 1 (Default Recommended, Zero Third-Party Services): Built-In OAuth 2.0 (`auth.oauth.provider: "builtin"`)
+
+Requires no external IdP account and works directly with MCP OAuth clients such as Gemini Web:
+
+```yaml
+server:
+  listen_addr: "0.0.0.0:8080"
+  allowed_hosts:
+    - "mcp.example.com"
+auth:
+  local_dev_bypass: false
+  mode: "oauth"
+  oauth:
+    provider: "builtin"
+    public_url: "https://mcp.example.com"
+    scopes_supported:
+      - "mcp"
+    builtin:
+      client_id: "gemini-web"
+      client_secret_env: "WORKSPACE_MCP_OAUTH_CLIENT_SECRET"
+      admin_password_env: "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD"
+      signing_secret_env: "WORKSPACE_MCP_OAUTH_SIGNING_SECRET"
+      allowed_redirect_uris: []
+      allowed_redirect_uri_prefixes:
+        - "https://oauth-redirect.googleusercontent.com/r/"
+      # Optional multi-client configuration:
+      # clients:
+      #   gemini-web:
+      #     client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
+      #     allowed_redirect_uri_prefixes:
+      #       - "https://oauth-redirect.googleusercontent.com/r/"
+      #   chatgpt-web:
+      #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
+      #     allowed_redirect_uri_prefixes:
+      #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
+      access_token_ttl: "1h"
+      refresh_token_ttl: "720h"
+      state_file: "/var/lib/workspace-mcp/oauth-state.json"
+```
+
+**Connecting Gemini Web**:
+1. Configure `allowed_redirect_uri_prefixes` (or exact `allowed_redirect_uris`) in `config.yaml` and start `workspace-mcp`.
+2. In Gemini Web's custom MCP connector settings, enter `https://mcp.example.com/mcp`, choose **OAuth 2.0**, and enter the matching `client_id` and `WORKSPACE_MCP_OAUTH_CLIENT_SECRET`.
+3. Complete authorization on `https://mcp.example.com/oauth/authorize` using `WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD` (if using Cloudflare Access in front, add Bypass rules for `/.well-known/oauth-*`, `/oauth/*`, and `/mcp`).
+
+#### Mode 2 (Optional Third-Party Service): External OIDC / OAuth 2.0 IdP (`auth.oauth.provider: "external"`)
+
+Supports both JWT IdPs (Auth0, Keycloak, Authentik, Okta, Logto via JWKS RS256/ES256) and opaque tokens (such as Google `ya29.xxx` via `userinfo_endpoint` plus `https://oauth2.googleapis.com/tokeninfo` `aud`/`azp` checks and SHA-256 short-TTL caching), always requiring `allowed_emails` or `allowed_subjects` and `email_verified: true`.
+
+```yaml
+auth:
+  local_dev_bypass: false
+  mode: "oauth"
+  oauth:
+    provider: "external"
+    public_url: "https://mcp.example.com"
+    issuer: "https://your-tenant.auth0.com"
+    audience: "https://mcp.example.com/mcp"
+    allowed_emails:
+      - "you@example.com"
+    scopes_supported:
+      - "openid"
+      - "email"
+```
+
+#### Mode 3 (Optional Third-Party Service): Cloudflare Access (`auth.mode: "cloudflare_access"` or `"both"`)
+
+Validates `Cf-Access-Jwt-Assertion` for CLI/IDE clients sending service token headers (`CF-Access-Client-Id` / `CF-Access-Client-Secret`), or supports both OAuth and Cloudflare Access when `mode: "both"`.
+
+```yaml
+auth:
+  local_dev_bypass: false
+  mode: "cloudflare_access"
+  cloudflare_access:
+    team_domain: "https://<your-team>.cloudflareaccess.com"
+    audience: "<your-cf-access-aud-tag>"
+```
+
+### 4.6 Routine Operations and Troubleshooting
+
+- **Upgrade `workspace-mcp` without restarting `dind` or running DevContainers**:
+  ```bash
+  docker compose -f docker-compose.example.yml pull workspace-mcp
+  docker compose -f docker-compose.example.yml up -d --no-deps workspace-mcp
+  ```
+- **Prune DinD build cache and unused images**:
+  ```bash
+  docker exec workspace-mcp docker system prune -f
+  ```
+- **UID / GID permissions and non-root compatibility**: `GIT_SAFE_DIRECTORY_WILDCARD=true` is enabled by default (`--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` to disable). Set `user: "<uid>:<gid>"` in `docker-compose.example.yml` if host mounts use a non-default UID/GID; the entrypoint handles `libnss-wrapper` fallback under `no-new-privileges:true`.
+- **Cross-side UID alignment**: Keep UID/GID aligned across the control plane (default `1000:1000`), host workspace directories, and project DevContainers (typically `1000:1000`, or `"updateRemoteUserUID": true` in `.devcontainer/devcontainer.json`).
+- **Sync timeouts vs. background tasks**: `run_bash` and `run_python` default to a `30s` timeout and `45s` hard cap; use `start_bg` or `clone_repo` (`background: true`) for operations expected to exceed 15-20s.
+- **`direct` vs. `devcontainer` isolation**: `direct` runs commands directly on the control-plane host/container without container isolation from sibling directories; add `.devcontainer/devcontainer.json` with `runtime.default_mode: "auto"` for isolated Dev Container execution.
+
+## 5. Native Host Deployment (`systemd`)
+
+The host binary archive contains only the static `workspace-mcp` binary and does not install external dependencies automatically. Install `git`, `git-lfs`, `openssh-client`, `python3`, `ripgrep`, `gh`, `tea`, Docker, and `@devcontainers/cli` as needed. Missing binaries or `exit_code: 127` errors return clear error messages and send SMTP alerts when `notifications.email` is configured.
+
+```ini
+# /etc/systemd/system/workspace-mcp.service
+[Unit]
+Description=workspace-mcp Control Plane Server
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=your-dev-user
+Group=your-dev-user
+ExecStart=/usr/local/bin/workspace-mcp -config /etc/workspace-mcp/config.yaml
+EnvironmentFile=-/etc/workspace-mcp/env
+Restart=on-failure
+RestartSec=5s
+MemoryMax=256M
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### Pluggable Ephemeral Preview Links (`--profile preview` + Valkey/Redis Sidecar)
+
+When `preview.redis_url` is empty, `create_preview_link` is not registered. To enable short-lived HMAC-SHA256 signed HTTPS preview links without polluting Git or shared cloud storage:
+
+1. Configure `preview.redis_url` (and `preview.redis_password_env` if needed; never embed passwords in the URL) in `config.yaml`.
+2. Start `valkey/valkey:8-alpine` via `docker compose -f docker-compose.example.yml --profile preview up -d` (`--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`).
+3. Call `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` to pull artifacts from a workspace or DevContainer `/tmp` path without modifying `.devcontainer/devcontainer.json`.

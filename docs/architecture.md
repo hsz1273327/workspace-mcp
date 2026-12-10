@@ -1,5 +1,7 @@
 # workspace-mcp 架构设计
 
+[English](architecture.en.md) | **简体中文**
+
 ## 1. 目标与技术栈
 
 - **语言**：Go（1.25+），静态单二进制交叉编译，原生支持 `context` 超时取消与进程组管理；内置 OAuth 2.0 授权服务器与 JWT/不透明 Token 验签全部基于 Go 标准库实现，零额外重型安全框架依赖。
