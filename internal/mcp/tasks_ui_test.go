@@ -231,6 +231,17 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	if recKill.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for reviewer kill, got %d", recKill.Code)
 	}
+
+	// Unknown subpath under /tasks/ returns 404.
+	unknownReq := httptest.NewRequest(http.MethodGet, "/tasks/does-not-exist", nil)
+	for _, c := range sessCookies {
+		unknownReq.AddCookie(c)
+	}
+	recUnknown := httptest.NewRecorder()
+	handler.ServeHTTP(recUnknown, unknownReq)
+	if recUnknown.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown tasks subpath, got %d", recUnknown.Code)
+	}
 }
 
 func TestBuildAsyncHintDynamicNotifications(t *testing.T) {

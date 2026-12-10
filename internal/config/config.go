@@ -1060,6 +1060,11 @@ func (c *Config) Validate() error {
 		if !strings.HasPrefix(tp, "/") || tp == "/" || containsCRLF(tp) || strings.ContainsAny(tp, " 	?#") {
 			return fmt.Errorf("invalid server.tasks_path %q: must be a clean non-root path starting with '/'", c.Server.TasksPath)
 		}
+
+		cleanTP := strings.TrimRight(tp, "/")
+		if cleanTP == strings.TrimRight(strings.TrimSpace(c.Server.MCPPath), "/") || cleanTP == strings.TrimRight(strings.TrimSpace(c.Server.HealthPath), "/") {
+			return fmt.Errorf("server.tasks_path %q must not collide with mcp_path or health_path", c.Server.TasksPath)
+		}
 	}
 	if c.Execution.MaxRetainedBGTasks <= 0 {
 		return errors.New("execution.max_retained_bg_tasks must be positive")

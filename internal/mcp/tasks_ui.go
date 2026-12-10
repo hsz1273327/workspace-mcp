@@ -512,6 +512,10 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 
 	// Main HTML page
 	pageHandler := withTasksAuth(true, func(w http.ResponseWriter, r *http.Request, clientID string) {
+		if r.URL.Path != basePath && r.URL.Path != basePath+"/" {
+			http.NotFound(w, r)
+			return
+		}
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

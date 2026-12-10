@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
@@ -1320,6 +1321,9 @@ func (m *Manager) TailBG(id string, maxBytes int) (*PollResult, error) {
 		return nil, fmt.Errorf("background task %q not found", id)
 	}
 	tail := bt.buf.Tail(maxBytes)
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+	}
 	total := bt.buf.TotalLen()
 	return &PollResult{
 		Task:       bt.snapshot(),
