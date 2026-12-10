@@ -94,7 +94,7 @@ jobs:
           else
             CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo Dockerfile)"
           fi
-          if echo "$CHANGED" | grep -Eq '^(Dockerfile|\.dockerignore|go\.mod|go\.sum|\.github/workflows/feature-test\.yml)$'; then
+          if echo "$CHANGED" | grep -Eq '^(Dockerfile|\.dockerignore|scripts/docker-entrypoint\.sh|go\.mod|go\.sum|\.github/workflows/feature-test\.yml)$'; then
             echo "run_docker=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_docker=false" >> "$GITHUB_OUTPUT"
@@ -111,7 +111,27 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
+          load: true
+          tags: workspace-mcp:ci-test
           build-args: |
             VERSION=ci-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify Non-Root UID & NSS Wrapper Resolution
+        if: steps.filter.outputs.run_docker == 'true'
+        run: |
+          set -euo pipefail
+          # 1. Default image user (workspace = 1000:1000)
+          [ "$(docker run --rm workspace-mcp:ci-test id -u -n)" = "workspace" ]
+          [ "$(docker run --rm workspace-mcp:ci-test id -u)" = "1000" ]
+          docker run --rm workspace-mcp:ci-test --version
+
+          # 2. Explicit --user 1000:1000 with no-new-privileges
+          [ "$(docker run --rm --user 1000:1000 --security-opt no-new-privileges:true workspace-mcp:ci-test id -u -n)" = "workspace" ]
+          docker run --rm --user 1000:1000 --security-opt no-new-privileges:true workspace-mcp:ci-test devcontainer --version
+
+          # 3. Arbitrary custom --user 12345:12345 via libnss-wrapper with no-new-privileges
+          [ "$(docker run --rm --user 12345:12345 --security-opt no-new-privileges:true workspace-mcp:ci-test id -u -n)" = "workspace" ]
+          docker run --rm --user 12345:12345 --security-opt no-new-privileges:true workspace-mcp:ci-test devcontainer --version
+          docker run --rm --user 12345:12345 --security-opt no-new-privileges:true workspace-mcp:ci-test --version

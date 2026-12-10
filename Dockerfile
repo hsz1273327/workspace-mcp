@@ -45,13 +45,14 @@ LABEL org.opencontainers.image.title="workspace-mcp" \
       org.opencontainers.image.version="${VERSION}"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash ca-certificates gh git git-lfs libatomic1 libstdc++6 openssh-client python3 ripgrep wget \
+    && apt-get install -y --no-install-recommends bash ca-certificates gh git git-lfs libatomic1 libnss-wrapper libstdc++6 openssh-client python3 ripgrep wget \
     && rm -rf /var/lib/apt/lists/* /tmp/* \
     && git lfs install --system --skip-repo \
     && if [ "${GIT_SAFE_DIRECTORY_WILDCARD}" = "true" ]; then \
          git config --system --add safe.directory '*'; \
        fi \
-    && useradd -m -u 10001 -s /bin/bash workspace \
+    && groupadd -g 1000 workspace \
+    && useradd -m -u 1000 -g 1000 -s /bin/bash workspace \
     && mkdir -p /var/log/workspace-mcp/tasks /var/lib/workspace-mcp /workspaces \
     && chown -R workspace:workspace /var/log/workspace-mcp /var/lib/workspace-mcp /workspaces
 
@@ -61,6 +62,7 @@ COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
 COPY --from=builder /out/tea /usr/local/bin/tea
 COPY --from=builder /out/workspace-mcp /usr/local/bin/workspace-mcp
+COPY --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 # Recreate the @devcontainers/cli symlink explicitly (single-file COPY dereferences symlinks,
 # breaking relative module resolution inside devcontainer.js) and verify binaries at build time.
@@ -74,4 +76,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget --spider -q http://127.0.0.1:8080/healthz || exit 1
 
-ENTRYPOINT ["/usr/local/bin/workspace-mcp"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

@@ -51,6 +51,61 @@ func (e *DevContainerExecutor) Status(ctx context.Context, workspaceFolder strin
 	return status, nil
 }
 
+// Up ensures the Dev Container for workspaceFolder is running, starting it if needed.
+// It returns started=true when a new container startup was performed, or started=false
+// when the container was already running (idempotent).
+func (e *DevContainerExecutor) Up(ctx context.Context, workspaceFolder string) (bool, error) {
+	folder := strings.TrimSpace(workspaceFolder)
+	if folder == "" {
+		return false, errors.New("workspace folder cannot be empty")
+	}
+	if !hasDevContainerConfig(folder) {
+		return false, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", folder)
+	}
+
+	lk := e.workspaceLock(folder)
+	lk.Lock()
+	defer lk.Unlock()
+
+	if e.isRunningFn != nil {
+		if running, err := e.isRunningFn(ctx, folder); err == nil && running {
+			e.Touch(folder)
+			return false, nil
+		}
+	}
+
+	if err := e.upFn(ctx, folder); err != nil {
+		return false, err
+	}
+	e.Touch(folder)
+	return true, nil
+}
+
+// PrepareLifecycleCommand constructs an exec.Cmd for `devcontainer up` (or rebuild with
+// `--remove-existing-container`) so callers can run it asynchronously with full log streaming.
+func (e *DevContainerExecutor) PrepareLifecycleCommand(ctx context.Context, workspaceFolder string, rebuild bool) (*exec.Cmd, error) {
+	folder := strings.TrimSpace(workspaceFolder)
+	if folder == "" {
+		return nil, errors.New("workspace folder cannot be empty")
+	}
+	if !hasDevContainerConfig(folder) {
+		return nil, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", folder)
+	}
+	if _, err := exec.LookPath(e.cli); err != nil {
+		return nil, fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
+	}
+
+	args := []string{"up"}
+	if rebuild {
+		args = append(args, "--remove-existing-container")
+	}
+	args = append(args, "--workspace-folder", folder)
+
+	cmd := exec.CommandContext(ctx, e.cli, args...)
+	cmd.Dir = folder
+	return cmd, nil
+}
+
 // Rebuild recreates the Dev Container for workspaceFolder using
 // `devcontainer up --remove-existing-container --workspace-folder <folder>`,
 // serialized by the per-repository startup lock.
@@ -81,6 +136,9 @@ func (e *DevContainerExecutor) runDevContainerRebuild(ctx context.Context, works
 	cmd := exec.CommandContext(ctx, e.cli, "up", "--remove-existing-container", "--workspace-folder", workspaceFolder)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("devcontainer rebuild timed out (image pull or container build may still be needed); call devcontainer_control with action=\"rebuild\" and background=true, then wait with wait_bg/poll_bg before running commands: %w (%s)", ctx.Err(), strings.TrimSpace(string(out)))
+		}
 		return fmt.Errorf("devcontainer rebuild failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -140,6 +198,17 @@ func (r *Router) DevContainerCLI() string {
 // DevContainerStatus inspects the Dev Container status for projectName at repoRoot.
 func (r *Router) DevContainerStatus(ctx context.Context, projectName, repoRoot string) (*DevContainerStatus, error) {
 	return r.devContainer.Status(ctx, repoRoot, r.EffectiveMode(projectName))
+}
+
+// UpDevContainer ensures the Dev Container for repoRoot is running.
+func (r *Router) UpDevContainer(ctx context.Context, repoRoot string) (bool, error) {
+	return r.devContainer.Up(ctx, repoRoot)
+}
+
+// PrepareDevContainerLifecycleCommand prepares a `devcontainer up` (or rebuild) command
+// for asynchronous background execution.
+func (r *Router) PrepareDevContainerLifecycleCommand(ctx context.Context, repoRoot string, rebuild bool) (*exec.Cmd, error) {
+	return r.devContainer.PrepareLifecycleCommand(ctx, repoRoot, rebuild)
 }
 
 // RebuildDevContainer rebuilds the Dev Container for repoRoot.

@@ -82,9 +82,22 @@ cp config.example.yaml config.yaml
    - **保持安全默认鉴权**：`auth.local_dev_bypass: false`、`auth.mode: "oauth"`、`auth.oauth.provider: "builtin"`，填写 `auth.oauth.public_url: "https://mcp.example.com"`，并配置 `auth.oauth.builtin.allowed_redirect_uri_prefixes`（推荐，如 `https://oauth-redirect.googleusercontent.com/r/`，支持多客户端且无需复制随机后缀后重启）或 `auth.oauth.builtin.allowed_redirect_uris`（精确回调地址），同时建议将 `auth.oauth.builtin.state_file` 设为 `"/var/lib/workspace-mcp/oauth-state.json"` 使 Refresh Token 跨重启持久化（仅保存 SHA-256 哈希，权限 `0600`）。
    - **本地免鉴权试跑（仅显式 Opt-In，非默认）**：因为本服务面向个人机器公网暴露，**绝不会默认跳过鉴权**。若仅在纯本机调试，需手动将 `auth.local_dev_bypass` 改为 `true` 且 `server.listen_addr` 保持回环地址（`127.0.0.1:8080` / `localhost:8080`）；在 `0.0.0.0` 上开启 `local_dev_bypass: true` 会被启动校验直接拒绝。
    - `runtime.devcontainer_idle_ttl` 默认为 `"2h"`（最低 `"1h"`，设为 `"0s"` 关闭），一般保持默认即可。
-3. **可选：挂载宿主机 Git / SSH / `gh` / `tea` 凭据（供 `run_control_cli` 控制面复用）**：
+3. **可选：挂载宿主机 `git` / `gh` / `tea` 凭据（供 `run_control_cli` 控制面复用）**：
    - `run_control_cli` 始终在 DevContainer 外的控制面直接以参数数组执行（不经 Shell），而 `run_bash` 与 `start_bg` 禁止直接调用 `gh` 和 `tea`，确保凭据仅保留在控制面边界内、不暴露给 DevContainer。
-   - 如需通过 `run_control_cli` 执行 `git pull`/`git push`（SSH 私有仓库）或用 `gh`/`tea` 读写工单、PR 与里程碑，可在 `docker-compose.example.yml` 中取消注释 `~/.ssh`、`~/.gitconfig`、`~/.config/gh`、`~/.config/tea` 的只读挂载项（Compose 已默认设置 `HOME=/home/workspace`，即使覆盖 `user: "1000:1000"` 也能正确发现凭据），并可按需在 `config.yaml` 的 `execution.control_cli` 中自定义白名单/黑名单策略。
+   - 如需在控制面使用 `git`（HTTPS / SSH 拉推）、`gh`（GitHub CLI）或 `tea`（Gitea CLI）读写仓库、工单、PR 与里程碑，必须在 `docker-compose.example.yml` 中将宿主机对应凭据路径挂载到容器 `/home/workspace/` 下（Compose 已为 `workspace-mcp` 设置 `HOME=/home/workspace`，即使设置 `user: "1000:1000"` 或其他非 root UID 也能正确读取对应路径）。
+   - **各工具与各操作系统宿主机路径对照表**（挂载到容器内对应目标路径时，建议优先使用 `:ro` 只读挂载；若 `tea` 或 `gh` 需要刷新令牌/缓存，可酌情改用 `:rw`）：
+
+     | 工具 / 用途 | 容器内挂载目标路径 | Linux 宿主机路径 | macOS 宿主机路径 | Windows 宿主机路径（Git Bash / WSL2 / Compose） |
+     | --- | --- | --- | --- | --- |
+     | **`git` 全局配置** | `/home/workspace/.gitconfig:ro` | `~/.gitconfig` | `~/.gitconfig` | `~/.gitconfig`（或 `C:\Users\<用户名>\.gitconfig`） |
+     | **`git` SSH 私钥与 `known_hosts`** | `/home/workspace/.ssh:ro` | `~/.ssh` | `~/.ssh` | `~/.ssh`（或 `C:\Users\<用户名>\.ssh`） |
+     | **`git` HTTPS 凭据存储（可选）** | `/home/workspace/.git-credentials:ro` | `~/.git-credentials` | 推荐用 `gh auth setup-git` 或 `GH_TOKEN`（macOS 凭据默认在 Keychain） | `~/.git-credentials`（或配置 `credential.helper` / `GH_TOKEN`） |
+     | **`gh`（GitHub CLI）登录态** | `/home/workspace/.config/gh:ro` | `~/.config/gh` | `~/.config/gh` | `%AppData%\GitHub CLI`（Git Bash/WSL 下常为 `~/.config/gh` 或 `/mnt/c/Users/<用户名>/AppData/Roaming/GitHub CLI`） |
+     | **`tea`（Gitea CLI）登录态** | `/home/workspace/.config/tea:ro` | `~/.config/tea` | `~/Library/Application Support/tea`（部分版本亦读取 `~/.config/tea`） | `%AppData%\tea`（部分版本亦读取 `~/.config/tea`） |
+
+   - **注意事项**：
+     - Docker Compose 在 `volumes:` 中**不会自动展开 `~`**，请在 `.env` 中定义显式绝对路径（如 `HOST_HOME=/home/youruser` 或 `/Users/yourname`）并在 Compose 中引用，或由宿主机包装脚本展开后传入。
+     - 跨平台/多端登录态差异较大时，也可以直接在服务环境变量中注入 `GH_TOKEN`（供 `gh` 与 `gh auth git-credential` 使用），无需同步整个配置目录；同时可按需在 `config.yaml` 的 `execution.control_cli` 中调整 `allowlist` / `denylist` 策略。
 4. **可选：为工作区全部仓库侧载共享只读空间（4 种标准接入范式）**：
    - **MCP 工具按协议能力自动暴露（无手动同步接口时不暴露 `sync_inbox`）**：
      - 未配置 `assets.inbox_dir`：不暴露任何收件箱工具（零上下文负担）。
@@ -311,7 +324,7 @@ auth:
   ```bash
   docker exec workspace-mcp docker system prune -f
   ```
-- **UID / GID 写入权限对齐**：镜像默认启用 `GIT_SAFE_DIRECTORY_WILDCARD=true`（安全加固自构建可通过 `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` 关闭），默认非 root 用户 `workspace`（UID `10001`）可直接执行 `git_status` 与只读检索；若宿主机 `/srv/workspaces` 属主为 `1000:1000` 且工具需要写入文件，可在 `docker-compose.example.yml` 中取消注释 `user: "1000:1000"`。
+- **UID / GID 写入权限与任意非 root UID 兼容**：镜像默认启用 `GIT_SAFE_DIRECTORY_WILDCARD=true`（安全加固自构建可通过 `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` 关闭），默认非 root 用户 `workspace`（UID `1000`、GID `1000`）可直接执行 `git_status` 与只读检索；若宿主机 `/srv/workspaces` 或挂载的 `.ssh` / `.config/gh` / `.config/tea` 属主为其他 UID/GID，可在 `docker-compose.example.yml` 中设置对应的 `user: "<uid>:<gid>"`（如 `user: "1000:1000"` 或 `user: "1001:1001"`）——容器启动脚本会自动检测 `id -u -n` 并在无特权（`no-new-privileges:true`）下通过 `libnss-wrapper` 生成临时 `/tmp` 账号映射，避免 `Command failed: id -u -n`。
 - **控制面与 DevContainer 交叉读写 UID 对齐**：控制面容器（默认 `1000:1000`）、宿主机工作区目录与项目 DevContainer 镜像的用户 UID/GID 建议保持对齐（通常统一使用 `1000:1000`，或在项目 `.devcontainer/devcontainer.json` 中开启 `"updateRemoteUserUID": true`）；若各侧非 root UID 不一致，控制面与 DevContainer 交叉修改或创建工作区文件时可能出现权限不足。
 - **同步超时与后台任务边界**：`run_bash` / `run_python` 默认同步超时为 `30s`、硬上限默认 `45s`（对齐主流 MCP 宿主单次 RPC 超时窗口，避免 `DEADLINE_EXCEEDED`）；对于预计超过 15–20s 的操作（如大仓库克隆、依赖安装、首次 `.devcontainer` 冷启动预热或构建测试），请直接使用 `start_bg` 或 `clone_repo`（设置 `background: true`）。
 - **`direct` 与 `devcontainer` 隔离边界**：`direct` 模式下 `run_bash` 直接在控制面宿主机/容器内执行，依赖文件系统权限而非容器边界（可访问同级工作区目录）；需要强隔离的项目请配置 `.devcontainer/devcontainer.json`（`runtime.default_mode: "auto"` 会自动路由至独立 Dev Container）。
