@@ -122,7 +122,7 @@ func (p *OutputProcessor) Process(taskID string, raw []byte) (inline string, tru
 		return string(raw), false, logPath, nil
 	}
 	omitted := len(raw) - headLen - tailLen
-	marker := fmt.Sprintf("\n... [%d bytes truncated; full log: %s] ...\n", omitted, logPath)
+	marker := fmt.Sprintf("\n... [%d bytes truncated; full log: %s (read via read_file or narrow command output)] ...\n", omitted, logPath)
 	return string(raw[:headLen]) + marker + string(raw[len(raw)-tailLen:]), true, logPath, nil
 }
 

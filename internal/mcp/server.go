@@ -594,7 +594,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "poll_bg",
-		Description: "Poll status and incremental output from a background task by task ID and byte offset. By default strips ANSI codes and collapses carriage-return progress frames (set raw_output=true for raw bytes).",
+		Description: "Poll status and incremental output from a background task by task ID and byte offset. Pass next_offset on subsequent calls to continue incrementally; if truncated=true, earlier bytes fell outside the in-memory sliding window (inspect task.log_path via read_file for full logs). Strips ANSI codes and collapses carriage-return progress frames by default (set raw_output=true for raw bytes).",
 		Annotations: readOnlyAnn,
 	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in PollBGInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.PollBG(in.ID, in.Offset, in.MaxBytes)
@@ -609,7 +609,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "wait_bg",
-		Description: "Wait up to wait_timeout_sec (max 60s) for a background task to finish and return its status and incremental output. By default strips ANSI codes and collapses carriage-return progress frames (set raw_output=true for raw bytes).",
+		Description: "Wait up to wait_timeout_sec (max 60s) for a background task to finish and return its status and incremental output. Pass next_offset on subsequent calls to continue incrementally; if truncated=true, earlier bytes fell outside the in-memory sliding window (inspect task.log_path via read_file for full logs). Strips ANSI codes and collapses carriage-return progress frames by default (set raw_output=true for raw bytes).",
 		Annotations: readOnlyAnn,
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in WaitBGInput) (*sdkmcp.CallToolResult, any, error) {
 		res, err := deps.Tasks.WaitBG(ctx, in.ID, in.Offset, in.MaxBytes, time.Duration(in.WaitTimeoutSec)*time.Second)
