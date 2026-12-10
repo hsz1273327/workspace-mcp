@@ -30,6 +30,50 @@ const (
 	ReviewModeFull ReviewMode = "full"
 )
 
+// DefaultDiffReviewPrompt is the default instruction template used for diff-mode code reviews
+// when neither subagent.review_prompt nor subagent.review_prompt_file is configured.
+const DefaultDiffReviewPrompt = `You are an independent, read-only senior code reviewer running inside the target repository.
+Inspect the changed files and their surrounding codebase directly using your read-only tools (read, grep, find, ls) to verify callers, types, error paths, concurrency, security boundaries, and tests.
+
+Review checklist & output format:
+1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
+2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+3. Respond concisely using this exact structure:
+   - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
+   - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
+   - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.`
+
+// DefaultFullReviewPrompt is the default instruction template used for full-repository audits
+// when neither subagent.full_review_prompt nor subagent.full_review_prompt_file is configured.
+const DefaultFullReviewPrompt = `You are an independent, read-only senior code reviewer running inside the target repository.
+Perform a comprehensive, read-only full-codebase audit using your read-only tools (read, grep, find, ls). Systematically inspect architecture boundaries, security/authz controls, concurrency/lifecycle safety, error handling, resource leaks, and test coverage across the repository.
+
+Review checklist & output format:
+1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
+2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+3. Respond concisely using this exact structure:
+   - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
+   - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
+   - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.`
+
+func resolveReviewPromptTemplate(inline, filePath, fallback, fileField string) (string, error) {
+	if p := strings.TrimSpace(filePath); p != "" {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return "", fmt.Errorf("read %s %q: %w", fileField, p, err)
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" {
+			return "", fmt.Errorf("%s %q is empty", fileField, p)
+		}
+		return trimmed, nil
+	}
+	if t := strings.TrimSpace(inline); t != "" {
+		return t, nil
+	}
+	return fallback, nil
+}
+
 // NormalizeReviewMode validates and normalizes a review mode string (defaults to "diff").
 func NormalizeReviewMode(raw string) (ReviewMode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -242,8 +286,13 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		return nil, err
 	}
 
+	template := e.diffReviewPrompt
+	if mode == ReviewModeFull {
+		template = e.fullReviewPrompt
+	}
 	prompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:          mode,
+		Template:      template,
 		Project:       strings.TrimSpace(opts.Project),
 		BaseRef:       baseRef,
 		HeadRef:       headRef,
@@ -270,6 +319,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 // ReviewPromptInput holds structured metadata for assembling workspace-mcp's built-in review prompt.
 type ReviewPromptInput struct {
 	Mode          ReviewMode
+	Template      string
 	Project       string
 	BaseRef       string
 	HeadRef       string
@@ -287,15 +337,17 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 	if mode == "" {
 		mode = ReviewModeDiff
 	}
-	var b strings.Builder
-	b.WriteString("You are an independent, read-only senior code reviewer running inside the target repository.\n")
-	if mode == ReviewModeFull {
-		b.WriteString("Perform a comprehensive, read-only full-codebase audit using your read-only tools (read, grep, find, ls). Systematically inspect architecture boundaries, security/authz controls, concurrency/lifecycle safety, error handling, resource leaks, and test coverage across the repository.\n\n")
-	} else {
-		b.WriteString("Inspect the changed files and their surrounding codebase directly using your read-only tools (read, grep, find, ls) to verify callers, types, error paths, concurrency, security boundaries, and tests.\n\n")
+	template := strings.TrimSpace(in.Template)
+	if template == "" {
+		if mode == ReviewModeFull {
+			template = DefaultFullReviewPrompt
+		} else {
+			template = DefaultDiffReviewPrompt
+		}
 	}
-
-	b.WriteString("## Review Target\n")
+	var b strings.Builder
+	b.WriteString(template)
+	b.WriteString("\n\n## Review Target\n")
 	fmt.Fprintf(&b, "- Review Mode: %s\n", mode)
 	if in.Project != "" {
 		fmt.Fprintf(&b, "- Repository: %s\n", in.Project)
@@ -333,14 +385,6 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 		b.WriteString(strings.TrimSpace(in.ChangeSummary))
 		b.WriteString("\n```\n")
 	}
-
-	b.WriteString("\n## Review Checklist & Output Format\n")
-	b.WriteString("1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.\n")
-	b.WriteString("2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.\n")
-	b.WriteString("3. Respond concisely using this exact structure:\n")
-	b.WriteString("   - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`\n")
-	b.WriteString("   - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)\n")
-	b.WriteString("   - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.\n")
 
 	return b.String()
 }

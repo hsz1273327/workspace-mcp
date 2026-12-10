@@ -168,6 +168,25 @@ func TestValidateSubagentAndRBACSwitchErrors(t *testing.T) {
 			wantErr: "requires at least one of review_enabled",
 		},
 		{
+			name: "review_prompt and review_prompt_file mutually exclusive",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.ReviewPrompt = "custom"
+				c.Subagent.ReviewPromptFile = "/etc/review.md"
+			},
+			wantErr: "mutually exclusive",
+		},
+		{
+			name: "relative full_review_prompt_file",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.FullReviewPromptFile = "relative/prompt.md"
+			},
+			wantErr: "must be an absolute path",
+		},
+		{
 			name: "relative session_dir",
 			mutate: func(c *Config) {
 				c.Subagent.Enabled = true

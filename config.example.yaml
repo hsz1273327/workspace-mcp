@@ -332,6 +332,78 @@ credentials:
   #     default: true
   #     insecure: false
 
+subagent:
+  # 可选：侧载编程代理（当前支持 provider: "pi"），所有接口、RBAC 鉴权与编排均由 workspace-mcp 宿主控制
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_ENABLED
+  enabled: false
+  # 侧载代理类型（默认 "pi"）
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_PROVIDER
+  provider: "pi"
+  # 运行方式: "docker"（在已有 DinD 守护进程中按需拉起隔离容器，默认）| "direct"（宿主机直接执行 pi）
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_RUNTIME
+  runtime: "docker"
+  # runtime="docker" 时必填，例如构建好 pi 的镜像（如 "ghcr.io/example/pi-agent:latest"）
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DOCKER_IMAGE
+  docker_image: ""
+  docker_binary: "docker"
+  docker_container: "workspace-mcp-subagent-pi"
+  binary: "pi"
+  # 默认模型与独立代码审查模型（留空则使用 pi 自身默认配置）
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_MODEL / WORKSPACE_MCP_SUBAGENT_PROVIDER_NAME
+  model: ""
+  provider_name: ""
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL / WORKSPACE_MCP_SUBAGENT_REVIEW_PROVIDER_NAME
+  review_model: ""
+  review_provider_name: ""
+  # 允许透传给 subagent 的 LLM API Key 环境变量名列表（仅注入给 pi，绝不暴露给 run_bash/run_python，输出自动脱敏）
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS（逗号分隔）
+  api_key_envs: []
+  # 可选：dispatch_subagent 会话持久化目录绝对路径（支持 session_id 断点续跑）
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_SESSION_DIR
+  session_dir: ""
+  default_timeout: "10m"
+  max_timeout: "1h"
+  idle_ttl: "1h"
+  # 控制面工具开关（仍需在 auth.oauth.builtin.clients.<id> 中单独授予 allow_subagent_review / allow_subagent_dispatch）
+  review_enabled: true
+  dispatch_enabled: true
+  # 自定义代码审查 Prompt 基础模板（以下为 workspace-mcp 内置默认值，可直接在此基础上微调；
+  # 系统会自动在其后追加目标仓库、分支范围、关注点及变更/文件清单）。
+  # 如需从外部文件加载，可改用 review_prompt_file / full_review_prompt_file（绝对路径，与内联字段互斥）。
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT / WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT_FILE
+  review_prompt: |
+    You are an independent, read-only senior code reviewer running inside the target repository.
+    Inspect the changed files and their surrounding codebase directly using your read-only tools (read, grep, find, ls) to verify callers, types, error paths, concurrency, security boundaries, and tests.
+
+    Review checklist & output format:
+    1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
+    2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+    3. Respond concisely using this exact structure:
+       - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
+       - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
+       - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT / WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT_FILE
+  full_review_prompt: |
+    You are an independent, read-only senior code reviewer running inside the target repository.
+    Perform a comprehensive, read-only full-codebase audit using your read-only tools (read, grep, find, ls). Systematically inspect architecture boundaries, security/authz controls, concurrency/lifecycle safety, error handling, resource leaks, and test coverage across the repository.
+
+    Review checklist & output format:
+    1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
+    2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+    3. Respond concisely using this exact structure:
+       - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
+       - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
+       - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
+  review_http:
+    # 可选：在 workspace-mcp 上暴露独立 POST /v1/review HTTP 接口供 GitHub Actions / Gitea Actions CI 直接调用（默认关闭）
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED
+    enabled: false
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH
+    path: "/v1/review"
+    # 独立 Bearer Token 环境变量名（enabled=true 时必填，与 MCP OAuth 隔离）
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV
+    bearer_token_env: ""
+
 logging:
   # 日志级别: "debug" | "info" | "warn" | "error"（默认 "info"；设为 "debug" 可输出命令路由与耗时日志）
   level: "info"

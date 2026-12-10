@@ -208,3 +208,62 @@ func TestPrepareReviewFullModeAndInvalidMode(t *testing.T) {
 		t.Fatalf("expected paths filter [pkg] to exclude main.go from inventory:\n%s", prep.Prompt)
 	}
 }
+
+func TestCustomReviewPromptTemplates(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	runGitTest(t, repoRoot, "init", "-b", "master")
+	if err := os.WriteFile(filepath.Join(repoRoot, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatalf("write a.go: %v", err)
+	}
+	runGitTest(t, repoRoot, "add", ".")
+	runGitTest(t, repoRoot, "commit", "-m", "init")
+
+	fullPromptFile := filepath.Join(wsRoot, "full-review.txt")
+	if err := os.WriteFile(fullPromptFile, []byte("CUSTOM FULL AUDIT INSTRUCTIONS: check Go idioms strictly."), 0o600); err != nil {
+		t.Fatalf("write fullPromptFile: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:              true,
+		Runtime:              "direct",
+		Binary:               "pi",
+		DefaultTimeout:       config.Duration{Duration: 10 * time.Second},
+		MaxTimeout:           config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:        true,
+		ReviewPrompt:         "CUSTOM DIFF INSTRUCTIONS: focus on backward compatibility.",
+		FullReviewPromptFile: fullPromptFile,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	prepDiff, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "diff",
+		Project:  "github.com/acme/demo",
+		RepoRoot: repoRoot,
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(diff): %v", err)
+	}
+	defer prepDiff.Cleanup()
+	if !strings.Contains(prepDiff.Prompt, "CUSTOM DIFF INSTRUCTIONS: focus on backward compatibility.") {
+		t.Fatalf("expected custom inline diff prompt, got:\n%s", prepDiff.Prompt)
+	}
+
+	prepFull, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "full",
+		Project:  "github.com/acme/demo",
+		RepoRoot: repoRoot,
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(full): %v", err)
+	}
+	defer prepFull.Cleanup()
+	if !strings.Contains(prepFull.Prompt, "CUSTOM FULL AUDIT INSTRUCTIONS: check Go idioms strictly.") {
+		t.Fatalf("expected custom file-backed full prompt, got:\n%s", prepFull.Prompt)
+	}
+}
