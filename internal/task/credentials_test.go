@@ -290,3 +290,148 @@ func TestControlCredentialsGiteaInsecureAndDefaultPort(t *testing.T) {
 		t.Fatalf("expected default :443 port normalization to match askpass host, got (%q, %v)", string(b), err)
 	}
 }
+
+func TestControlCredentialsPerHostGitOverrides(t *testing.T) {
+	dir := t.TempDir()
+	globalKey := filepath.Join(dir, "global_ed25519")
+	ghKey := filepath.Join(dir, "github_ed25519")
+	ghKnown := filepath.Join(dir, "github_known_hosts")
+	giteaKey := filepath.Join(dir, "gitea_ed25519")
+	for _, f := range []string{globalKey, ghKey, ghKnown, giteaKey} {
+		if err := os.WriteFile(f, []byte("dummy"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+
+	cc, err := NewControlCredentials(config.CredentialsConfig{
+		Git: config.GitCredentialsConfig{
+			UserName:   "Global Bot",
+			UserEmail:  "global@example.com",
+			SSHKeyPath: globalKey,
+			Hosts: map[string]config.GitHostCredentialsConfig{
+				"github.com": {
+					UserName:                 "GitHub User",
+					UserEmail:                "gh@example.com",
+					SSHKeyPath:               ghKey,
+					SSHKnownHostsPath:        ghKnown,
+					SSHStrictHostKeyChecking: "yes",
+				},
+				"gitea.example.com": {
+					UserName:   "Gitea Dev",
+					UserEmail:  "dev@gitea.example.com",
+					SSHKeyPath: giteaKey,
+				},
+				"gitea.internal": {
+					UserName: "Internal Hostname Fallback",
+				},
+				"gitea.internal:3000": {
+					UserName:  "Internal Port Exact",
+					UserEmail: "port@internal.local",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewControlCredentials failed: %v", err)
+	}
+	defer cc.Close()
+
+	sum := cc.Summary()
+	if got, _ := sum["git_host_overrides_count"].(int); got != 4 {
+		t.Fatalf("expected git_host_overrides_count=4, got %v", sum["git_host_overrides_count"])
+	}
+
+	envMap := func(env []string) map[string]string {
+		m := make(map[string]string, len(env))
+		for _, e := range env {
+			if idx := strings.IndexByte(e, '='); idx > 0 {
+				m[e[:idx]] = e[idx+1:]
+			}
+		}
+		return m
+	}
+	joined := func(args []string) string { return strings.Join(args, " ") }
+
+	// 1. github.com override
+	ghEnv, ghArgs := cc.PrepareCommandForHost("git", "GitHub.com", []string{"SSH_AUTH_SOCK=/tmp/agent"}, []string{"commit", "-m", "hi"})
+	ghM := envMap(ghEnv)
+	if !strings.Contains(joined(ghArgs), "user.name=GitHub User") || !strings.Contains(joined(ghArgs), "user.email=gh@example.com") {
+		t.Fatalf("unexpected github args: %v", ghArgs)
+	}
+	if !strings.Contains(ghM["GIT_SSH_COMMAND"], ghKey) || !strings.Contains(ghM["GIT_SSH_COMMAND"], ghKnown) || !strings.Contains(ghM["GIT_SSH_COMMAND"], "StrictHostKeyChecking=yes") {
+		t.Fatalf("unexpected github GIT_SSH_COMMAND: %q", ghM["GIT_SSH_COMMAND"])
+	}
+	if _, hasSock := ghM["SSH_AUTH_SOCK"]; hasSock {
+		t.Fatalf("expected SSH_AUTH_SOCK stripped when host ssh key is active")
+	}
+
+	// 2. gitea.example.com override (separate identity & key, no cross-contamination)
+	gtEnv, gtArgs := cc.PrepareCommandForHost("git", "gitea.example.com", nil, []string{"push"})
+	gtM := envMap(gtEnv)
+	if !strings.Contains(joined(gtArgs), "user.name=Gitea Dev") || !strings.Contains(joined(gtArgs), "user.email=dev@gitea.example.com") {
+		t.Fatalf("unexpected gitea args: %v", gtArgs)
+	}
+	if !strings.Contains(gtM["GIT_SSH_COMMAND"], giteaKey) || strings.Contains(gtM["GIT_SSH_COMMAND"], ghKey) {
+		t.Fatalf("unexpected gitea GIT_SSH_COMMAND: %q", gtM["GIT_SSH_COMMAND"])
+	}
+
+	// 3. Exact host:port match ("gitea.internal:3000") + global SSH key fallback
+	pEnv, pArgs := cc.PrepareCommandForHost("git", "gitea.internal:3000", nil, []string{"status"})
+	pM := envMap(pEnv)
+	if !strings.Contains(joined(pArgs), "user.name=Internal Port Exact") || !strings.Contains(joined(pArgs), "user.email=port@internal.local") {
+		t.Fatalf("unexpected exact host:port args: %v", pArgs)
+	}
+	if !strings.Contains(pM["GIT_SSH_COMMAND"], globalKey) {
+		t.Fatalf("expected global ssh key fallback for gitea.internal:3000, got %q", pM["GIT_SSH_COMMAND"])
+	}
+
+	// 4. host:port falls back to hostname ("gitea.internal:4000" -> "gitea.internal") + field-level email/key fallback
+	fbEnv, fbArgs := cc.PrepareCommandForHost("git", "gitea.internal:4000", nil, []string{"status"})
+	fbM := envMap(fbEnv)
+	if !strings.Contains(joined(fbArgs), "user.name=Internal Hostname Fallback") || !strings.Contains(joined(fbArgs), "user.email=global@example.com") {
+		t.Fatalf("unexpected hostname fallback args: %v", fbArgs)
+	}
+	if !strings.Contains(fbM["GIT_SSH_COMMAND"], globalKey) {
+		t.Fatalf("expected global ssh key fallback for gitea.internal:4000, got %q", fbM["GIT_SSH_COMMAND"])
+	}
+
+	// 5. Unmatched host falls back to global defaults
+	uEnv, uArgs := cc.PrepareCommandForHost("git", "gitlab.com", nil, []string{"status"})
+	uM := envMap(uEnv)
+	if !strings.Contains(joined(uArgs), "user.name=Global Bot") || !strings.Contains(joined(uArgs), "user.email=global@example.com") {
+		t.Fatalf("unexpected global fallback args: %v", uArgs)
+	}
+	if !strings.Contains(uM["GIT_SSH_COMMAND"], globalKey) {
+		t.Fatalf("expected global ssh key for unmatched host, got %q", uM["GIT_SSH_COMMAND"])
+	}
+
+	// 6. Unreadable host ssh_key_path must fail closed at startup
+	if _, err := NewControlCredentials(config.CredentialsConfig{
+		Git: config.GitCredentialsConfig{
+			Hosts: map[string]config.GitHostCredentialsConfig{
+				"github.com": {SSHKeyPath: filepath.Join(dir, "missing_key")},
+			},
+		},
+	}); err == nil {
+		t.Fatalf("expected fail-closed error for unreadable host ssh_key_path")
+	}
+}
+
+func TestExtractGitHost(t *testing.T) {
+	cases := []struct {
+		cloneURL  string
+		projectID string
+		want      string
+	}{
+		{"https://GitHub.com/org/repo.git", "github.com/org/repo", "github.com"},
+		{"https://gitea.internal:3000/team/app.git", "gitea.internal/team/app", "gitea.internal:3000"},
+		{"ssh://git@gitea.internal:2222/team/app.git", "gitea.internal/team/app", "gitea.internal:2222"},
+		{"git@github.com:org/repo.git", "github.com/org/repo", "github.com"},
+		{"", "gitea.example.com/org/repo", "gitea.example.com"},
+	}
+	for _, tc := range cases {
+		if got := extractGitHost(tc.cloneURL, tc.projectID); got != tc.want {
+			t.Fatalf("extractGitHost(%q, %q) = %q, want %q", tc.cloneURL, tc.projectID, got, tc.want)
+		}
+	}
+}

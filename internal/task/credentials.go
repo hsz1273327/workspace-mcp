@@ -3,6 +3,7 @@ package task
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -35,11 +36,19 @@ type resolvedGiteaLogin struct {
 // git, gh, and tea invocations. Credentials are isolated from host-mounted configs
 // whenever configured, injected only into RunControlCLI and CloneRepo, and scrubbed
 // from CLI outputs before returning to MCP clients.
+type resolvedGitProfile struct {
+	userName   string
+	userEmail  string
+	sshCmd     string
+	isolateGit bool
+}
+
 type ControlCredentials struct {
-	gitUserName  string
-	gitUserEmail string
-	gitSSHCmd    string
-	isolateGit   bool
+	gitUserName     string
+	gitUserEmail    string
+	gitSSHCmd       string
+	isolateGit      bool
+	gitHostProfiles map[string]resolvedGitProfile
 
 	ghConfigured bool
 	ghHost       string
@@ -68,35 +77,67 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 		gitUserEmail: strings.TrimSpace(cfg.Git.UserEmail),
 	}
 
-	sshKeyPath := strings.TrimSpace(cfg.Git.SSHKeyPath)
-	sshKnownHosts := strings.TrimSpace(cfg.Git.SSHKnownHostsPath)
-	if sshKeyPath != "" {
-		if err := verifyReadableFile(sshKeyPath, "credentials.git.ssh_key_path"); err != nil {
+	globalSSHKey := strings.TrimSpace(cfg.Git.SSHKeyPath)
+	globalKnownHosts := strings.TrimSpace(cfg.Git.SSHKnownHostsPath)
+	globalStrictMode := strings.ToLower(strings.TrimSpace(cfg.Git.SSHStrictHostKeyChecking))
+	if globalSSHKey != "" {
+		if err := verifyReadableFile(globalSSHKey, "credentials.git.ssh_key_path"); err != nil {
 			return nil, err
 		}
-		if sshKnownHosts != "" {
-			if err := verifyReadableFile(sshKnownHosts, "credentials.git.ssh_known_hosts_path"); err != nil {
+		if globalKnownHosts != "" {
+			if err := verifyReadableFile(globalKnownHosts, "credentials.git.ssh_known_hosts_path"); err != nil {
 				return nil, err
 			}
 		}
-		strictMode := strings.ToLower(strings.TrimSpace(cfg.Git.SSHStrictHostKeyChecking))
-		if strictMode == "" {
-			strictMode = "accept-new"
-		}
-		parts := []string{
-			"ssh",
-			"-i", shellSingleQuote(sshKeyPath),
-			"-o", "IdentitiesOnly=yes",
-			"-o", "BatchMode=yes",
-			"-o", "StrictHostKeyChecking=" + strictMode,
-		}
-		if sshKnownHosts != "" {
-			parts = append(parts, "-o", "UserKnownHostsFile="+shellSingleQuote(sshKnownHosts))
-		}
-		cc.gitSSHCmd = strings.Join(parts, " ")
+		cc.gitSSHCmd = buildGitSSHCmd(globalSSHKey, globalKnownHosts, globalStrictMode)
 	}
 	if cc.gitUserName != "" || cc.gitUserEmail != "" || cc.gitSSHCmd != "" {
 		cc.isolateGit = true
+	}
+
+	if len(cfg.Git.Hosts) > 0 {
+		rawHosts := make([]string, 0, len(cfg.Git.Hosts))
+		for h := range cfg.Git.Hosts {
+			rawHosts = append(rawHosts, h)
+		}
+		sort.Strings(rawHosts)
+
+		cc.gitHostProfiles = make(map[string]resolvedGitProfile, len(rawHosts))
+		for _, rawHost := range rawHosts {
+			normHost := strings.ToLower(strings.TrimSpace(rawHost))
+			if normHost == "" {
+				return nil, fmt.Errorf("credentials.git.hosts contains empty host key")
+			}
+			if _, dup := cc.gitHostProfiles[normHost]; dup {
+				return nil, fmt.Errorf("duplicate credentials.git.hosts key %q after case-insensitive normalization", rawHost)
+			}
+			hc := cfg.Git.Hosts[rawHost]
+			uName := firstNonEmptyStr(hc.UserName, cc.gitUserName)
+			uEmail := firstNonEmptyStr(hc.UserEmail, cc.gitUserEmail)
+			keyPath := firstNonEmptyStr(hc.SSHKeyPath, globalSSHKey)
+			knownHosts := firstNonEmptyStr(hc.SSHKnownHostsPath, globalKnownHosts)
+			strictMode := strings.ToLower(firstNonEmptyStr(hc.SSHStrictHostKeyChecking, globalStrictMode))
+
+			if keyPath != "" {
+				if strings.TrimSpace(hc.SSHKeyPath) != "" {
+					if err := verifyReadableFile(keyPath, fmt.Sprintf("credentials.git.hosts[%q].ssh_key_path", rawHost)); err != nil {
+						return nil, err
+					}
+				}
+				if strings.TrimSpace(hc.SSHKnownHostsPath) != "" {
+					if err := verifyReadableFile(knownHosts, fmt.Sprintf("credentials.git.hosts[%q].ssh_known_hosts_path", rawHost)); err != nil {
+						return nil, err
+					}
+				}
+			}
+			sshCmd := buildGitSSHCmd(keyPath, knownHosts, strictMode)
+			cc.gitHostProfiles[normHost] = resolvedGitProfile{
+				userName:   uName,
+				userEmail:  uEmail,
+				sshCmd:     sshCmd,
+				isolateGit: uName != "" || uEmail != "" || sshCmd != "",
+			}
+		}
 	}
 
 	secretSet := map[string]struct{}{}
@@ -212,7 +253,7 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 	}
 
 	// If nothing is configured at all, return nil so callers use default fallback behavior.
-	if !cc.isolateGit && !cc.ghConfigured && !cc.teaConfigured {
+	if !cc.isolateGit && len(cc.gitHostProfiles) == 0 && !cc.ghConfigured && !cc.teaConfigured {
 		return nil, nil
 	}
 
@@ -292,26 +333,45 @@ func (c *ControlCredentials) Summary() map[string]any {
 	if c == nil {
 		return map[string]any{"configured": false}
 	}
+	hasGitIdentity := c.gitUserName != "" || c.gitUserEmail != ""
+	hasGitSSH := c.gitSSHCmd != ""
+	for _, prof := range c.gitHostProfiles {
+		if prof.userName != "" || prof.userEmail != "" {
+			hasGitIdentity = true
+		}
+		if prof.sshCmd != "" {
+			hasGitSSH = true
+		}
+	}
 	return map[string]any{
-		"configured":        true,
-		"git_identity":      c.gitUserName != "" || c.gitUserEmail != "",
-		"git_ssh_key":       c.gitSSHCmd != "",
-		"github_configured": c.ghConfigured,
-		"github_host":       c.ghHost,
-		"gitea_configured":  c.teaConfigured,
-		"https_hosts_count": len(c.httpsCreds),
+		"configured":               true,
+		"git_identity":             hasGitIdentity,
+		"git_ssh_key":              hasGitSSH,
+		"git_host_overrides_count": len(c.gitHostProfiles),
+		"github_configured":        c.ghConfigured,
+		"github_host":              c.ghHost,
+		"gitea_configured":         c.teaConfigured,
+		"https_hosts_count":        len(c.httpsCreds),
 	}
 }
 
 // PrepareCommand augments baseEnv (already filtered by OutputProcessor.FilterEnv) and CLI args
-// with isolated startup credentials for the given control-plane CLI ("git", "gh", or "tea").
+// with isolated startup credentials for the given control-plane CLI ("git", "gh", or "tea")
+// using global defaults (no per-host override).
 func (c *ControlCredentials) PrepareCommand(cli string, baseEnv []string, args []string) ([]string, []string) {
+	return c.PrepareCommandForHost(cli, "", baseEnv, args)
+}
+
+// PrepareCommandForHost augments baseEnv and CLI args with isolated startup credentials for the
+// given control-plane CLI ("git", "gh", or "tea"), applying per-host git identity and SSH key
+// overrides when targetHost matches credentials.git.hosts (exact host:port -> hostname -> global).
+func (c *ControlCredentials) PrepareCommandForHost(cli, targetHost string, baseEnv []string, args []string) ([]string, []string) {
 	if c == nil {
 		return baseEnv, args
 	}
 	switch cli {
 	case "git":
-		return c.prepareGit(baseEnv, args)
+		return c.prepareGit(targetHost, baseEnv, args)
 	case "gh":
 		return c.prepareGH(baseEnv, args)
 	case "tea":
@@ -321,17 +381,40 @@ func (c *ControlCredentials) PrepareCommand(cli string, baseEnv []string, args [
 	}
 }
 
-func (c *ControlCredentials) prepareGit(baseEnv []string, args []string) ([]string, []string) {
-	if !c.isolateGit && len(c.httpsCreds) == 0 {
+func (c *ControlCredentials) resolveGitProfile(targetHost string) resolvedGitProfile {
+	def := resolvedGitProfile{
+		userName:   c.gitUserName,
+		userEmail:  c.gitUserEmail,
+		sshCmd:     c.gitSSHCmd,
+		isolateGit: c.isolateGit,
+	}
+	h := strings.ToLower(strings.TrimSpace(targetHost))
+	if h == "" || len(c.gitHostProfiles) == 0 {
+		return def
+	}
+	if prof, ok := c.gitHostProfiles[h]; ok {
+		return prof
+	}
+	if hostOnly, _, err := net.SplitHostPort(h); err == nil && hostOnly != "" {
+		if prof, ok := c.gitHostProfiles[hostOnly]; ok {
+			return prof
+		}
+	}
+	return def
+}
+
+func (c *ControlCredentials) prepareGit(targetHost string, baseEnv []string, args []string) ([]string, []string) {
+	prof := c.resolveGitProfile(targetHost)
+	if !prof.isolateGit && len(c.httpsCreds) == 0 {
 		return baseEnv, args
 	}
 
 	var prefixArgs []string
-	if c.gitUserName != "" {
-		prefixArgs = append(prefixArgs, "-c", "user.name="+c.gitUserName)
+	if prof.userName != "" {
+		prefixArgs = append(prefixArgs, "-c", "user.name="+prof.userName)
 	}
-	if c.gitUserEmail != "" {
-		prefixArgs = append(prefixArgs, "-c", "user.email="+c.gitUserEmail)
+	if prof.userEmail != "" {
+		prefixArgs = append(prefixArgs, "-c", "user.email="+prof.userEmail)
 	}
 	if len(c.httpsCreds) > 0 {
 		// Clear any host/system credential helper so only our scoped GIT_ASKPASS handles configured hosts.
@@ -351,10 +434,10 @@ func (c *ControlCredentials) prepareGit(baseEnv []string, args []string) ([]stri
 	}
 
 	dropKeys := map[string]struct{}{}
-	if c.isolateGit {
+	if prof.isolateGit {
 		dropKeys["GIT_CONFIG_GLOBAL"] = struct{}{}
 	}
-	if c.gitSSHCmd != "" {
+	if prof.sshCmd != "" {
 		dropKeys["GIT_SSH"] = struct{}{}
 		dropKeys["GIT_SSH_COMMAND"] = struct{}{}
 		dropKeys["SSH_AUTH_SOCK"] = struct{}{}
@@ -366,11 +449,11 @@ func (c *ControlCredentials) prepareGit(baseEnv []string, args []string) ([]stri
 	}
 
 	env := filterEnvKeys(baseEnv, dropKeys, "WORKSPACE_MCP_GIT_CRED_")
-	if c.isolateGit {
+	if prof.isolateGit {
 		env = append(env, "GIT_CONFIG_GLOBAL="+os.DevNull)
 	}
-	if c.gitSSHCmd != "" {
-		env = append(env, "GIT_SSH_COMMAND="+c.gitSSHCmd)
+	if prof.sshCmd != "" {
+		env = append(env, "GIT_SSH_COMMAND="+prof.sshCmd)
 	}
 	if len(c.httpsCreds) > 0 && c.askpassPath != "" {
 		env = append(env,
@@ -578,3 +661,63 @@ while [ "$i" -lt "$count" ]; do
 done
 exit 1
 `
+
+func buildGitSSHCmd(sshKeyPath, sshKnownHosts, strictMode string) string {
+	if strings.TrimSpace(sshKeyPath) == "" {
+		return ""
+	}
+	mode := strings.ToLower(strings.TrimSpace(strictMode))
+	if mode == "" {
+		mode = "accept-new"
+	}
+	parts := []string{
+		"ssh",
+		"-i", shellSingleQuote(sshKeyPath),
+		"-o", "IdentitiesOnly=yes",
+		"-o", "BatchMode=yes",
+		"-o", "StrictHostKeyChecking=" + mode,
+	}
+	if strings.TrimSpace(sshKnownHosts) != "" {
+		parts = append(parts, "-o", "UserKnownHostsFile="+shellSingleQuote(sshKnownHosts))
+	}
+	return strings.Join(parts, " ")
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// extractHostFromProjectID returns the lowercased <host> segment of a canonical "<host>/<owner>/<repo>" ID.
+func extractHostFromProjectID(projectID string) string {
+	p := strings.TrimSpace(projectID)
+	if idx := strings.IndexByte(p, '/'); idx > 0 {
+		return strings.ToLower(strings.TrimSpace(p[:idx]))
+	}
+	return strings.ToLower(p)
+}
+
+// extractGitHost extracts the target Git host (preserving non-default host:port when present in cloneURL)
+// with fallback to the canonical projectID "<host>/<owner>/<repo>".
+func extractGitHost(cloneURL, projectID string) string {
+	raw := strings.TrimSpace(cloneURL)
+	if strings.Contains(raw, "://") {
+		if u, err := url.Parse(raw); err == nil && strings.TrimSpace(u.Host) != "" {
+			return normalizeHTTPSHost(u)
+		}
+	} else if colonIdx := strings.IndexByte(raw, ':'); colonIdx > 0 {
+		// SCP-like SSH syntax: [user@]host:owner/repo.git
+		prefix := raw[:colonIdx]
+		if atIdx := strings.LastIndexByte(prefix, '@'); atIdx >= 0 {
+			prefix = prefix[atIdx+1:]
+		}
+		if h := strings.ToLower(strings.TrimSpace(prefix)); h != "" && !strings.ContainsAny(h, "/\\") {
+			return h
+		}
+	}
+	return extractHostFromProjectID(projectID)
+}

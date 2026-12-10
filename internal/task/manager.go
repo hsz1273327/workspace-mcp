@@ -446,7 +446,7 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	)
 
 	creds := m.controlCredentials()
-	cmdEnv, finalArgs := creds.PrepareCommand(trimmedCLI, m.output.FilterEnv(os.Environ()), effectiveArgs)
+	cmdEnv, finalArgs := creds.PrepareCommandForHost(trimmedCLI, extractHostFromProjectID(project), m.output.FilterEnv(os.Environ()), effectiveArgs)
 	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv

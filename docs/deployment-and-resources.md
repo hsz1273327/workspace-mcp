@@ -96,6 +96,16 @@ cp config.example.yaml config.yaml
            user_email: "bot@example.com"
            # 可选：专用 SSH 私钥绝对路径（非宿主机个人 ~/.ssh）
            # ssh_key_path: "/run/secrets/git_id_ed25519"
+           # 可选：多平台共存时按 Git Host 分别覆写提交作者与 SSH 私钥（支持 host 或 host:port，未填字段回退上方全局默认）
+           # hosts:
+           #   github.com:
+           #     user_name: "Personal Name"
+           #     user_email: "personal@gmail.com"
+           #     ssh_key_path: "/run/secrets/github_ed25519"
+           #   gitea.example.com:
+           #     user_name: "Gitea Dev"
+           #     user_email: "dev@gitea.example.com"
+           #     ssh_key_path: "/run/secrets/gitea_ed25519"
          github:
            token_env: "WORKSPACE_MCP_GITHUB_TOKEN"
            # host: "github.com" # GitHub Enterprise Server 可改为自建域名

@@ -149,7 +149,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 
 	alias := security.WorkspaceAlias(projectID)
 	if opts.Background {
-		res, bgErr := m.startCloneBG(projectID, alias, targetDir, lockPath, args, opts.Timeout)
+		res, bgErr := m.startCloneBG(projectID, alias, extractGitHost(cloneURL, projectID), targetDir, lockPath, args, opts.Timeout)
 		if bgErr != nil {
 			return nil, bgErr
 		}
@@ -172,7 +172,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	)
 
 	creds := m.controlCredentials()
-	cmdEnv, finalArgs := creds.PrepareCommand("git", m.output.FilterEnv(os.Environ()), args)
+	cmdEnv, finalArgs := creds.PrepareCommandForHost("git", extractGitHost(cloneURL, projectID), m.output.FilterEnv(os.Environ()), args)
 	cmd := exec.CommandContext(execCtx, "git", finalArgs...)
 	cmd.Dir = m.guard.Root()
 	cmd.Env = cmdEnv
@@ -269,7 +269,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	}, nil
 }
 
-func (m *Manager) startCloneBG(projectID, alias, targetDir, lockPath string, args []string, timeout time.Duration) (*CloneRepoResult, error) {
+func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath string, args []string, timeout time.Duration) (*CloneRepoResult, error) {
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
@@ -296,7 +296,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetDir, lockPath string, arg
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
 
 	creds := m.controlCredentials()
-	cmdEnv, finalArgs := creds.PrepareCommand("git", m.output.FilterEnv(os.Environ()), args)
+	cmdEnv, finalArgs := creds.PrepareCommandForHost("git", targetHost, m.output.FilterEnv(os.Environ()), args)
 	cmd := exec.CommandContext(taskCtx, "git", finalArgs...)
 	cmd.Dir = m.guard.Root()
 	cmd.Env = cmdEnv

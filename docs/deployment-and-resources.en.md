@@ -96,6 +96,16 @@ cp config.example.yaml config.yaml
            user_email: "bot@example.com"
            # Optional dedicated SSH private key (not host personal ~/.ssh)
            # ssh_key_path: "/run/secrets/git_id_ed25519"
+           # Optional: per-host author identity & SSH key overrides for multi-forge instances (supports host or host:port; empty fields inherit global defaults above)
+           # hosts:
+           #   github.com:
+           #     user_name: "Personal Name"
+           #     user_email: "personal@gmail.com"
+           #     ssh_key_path: "/run/secrets/github_ed25519"
+           #   gitea.example.com:
+           #     user_name: "Gitea Dev"
+           #     user_email: "dev@gitea.example.com"
+           #     ssh_key_path: "/run/secrets/gitea_ed25519"
          github:
            token_env: "WORKSPACE_MCP_GITHUB_TOKEN"
            # host: "github.com" # Override for GitHub Enterprise Server

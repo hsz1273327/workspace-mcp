@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strings"
 	"path/filepath"
 	"testing"
 	"time"
@@ -373,5 +374,95 @@ func TestTasksUIAndBGTaskRetentionConfig(t *testing.T) {
 	cfg.Server.TasksPath = "/"
 	if err := cfg.Validate(); err == nil {
 		t.Fatalf("expected error for root tasks_path")
+	}
+}
+
+func TestCredentialsGitHostsYAMLAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlContent := `
+workspace:
+  root: "` + dir + `"
+auth:
+  local_dev_bypass: true
+credentials:
+  git:
+    user_name: "Global Bot"
+    user_email: "global@example.com"
+    hosts:
+      github.com:
+        user_name: "Personal Name"
+        user_email: "personal@gmail.com"
+        ssh_key_path: "/run/secrets/github_ed25519"
+        ssh_known_hosts_path: "/run/secrets/github_known_hosts"
+        ssh_strict_host_key_checking: "yes"
+      "gitea.internal:3000":
+        user_name: "Internal Bot"
+        user_email: "bot@internal.local"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load valid per-host git credentials failed: %v", err)
+	}
+	if got := cfg.Credentials.Git.Hosts["github.com"].UserEmail; got != "personal@gmail.com" {
+		t.Fatalf("unexpected github.com email: %q", got)
+	}
+	if got := cfg.Credentials.Git.Hosts["gitea.internal:3000"].UserName; got != "Internal Bot" {
+		t.Fatalf("unexpected gitea.internal:3000 user_name: %q", got)
+	}
+
+	// Duplicate case-insensitive host keys must fail closed.
+	dupCfg := Default()
+	dupCfg.Workspace.Root = dir
+	dupCfg.Auth.LocalDevBypass = true
+	dupCfg.Credentials.Git.Hosts = map[string]GitHostCredentialsConfig{
+		"GitHub.com": {UserName: "A"},
+		"github.com": {UserName: "B"},
+	}
+	if err := dupCfg.Validate(); err == nil || !strings.Contains(err.Error(), "duplicate credentials.git.hosts") {
+		t.Fatalf("expected duplicate host error, got: %v", err)
+	}
+
+	// Invalid host keys (scheme / path) must fail closed.
+	for _, badHost := range []string{"https://github.com", "github.com/org", "bad host", "gitea.local:notaport"} {
+		badCfg := Default()
+		badCfg.Workspace.Root = dir
+		badCfg.Auth.LocalDevBypass = true
+		badCfg.Credentials.Git.Hosts = map[string]GitHostCredentialsConfig{
+			badHost: {UserName: "Bot"},
+		}
+		if err := badCfg.Validate(); err == nil {
+			t.Fatalf("expected validation error for bad host %q", badHost)
+		}
+	}
+
+	// Invalid ssh_strict_host_key_checking must fail closed.
+	badStrict := Default()
+	badStrict.Workspace.Root = dir
+	badStrict.Auth.LocalDevBypass = true
+	badStrict.Credentials.Git.Hosts = map[string]GitHostCredentialsConfig{
+		"github.com": {
+			SSHKeyPath:               "/run/secrets/github_ed25519",
+			SSHStrictHostKeyChecking: "invalid",
+		},
+	}
+	if err := badStrict.Validate(); err == nil {
+		t.Fatalf("expected error for invalid ssh_strict_host_key_checking")
+	}
+
+	// ssh_known_hosts_path without host or global ssh_key_path must fail closed.
+	noKey := Default()
+	noKey.Workspace.Root = dir
+	noKey.Auth.LocalDevBypass = true
+	noKey.Credentials.Git.Hosts = map[string]GitHostCredentialsConfig{
+		"github.com": {
+			SSHKnownHostsPath: "/run/secrets/known_hosts",
+		},
+	}
+	if err := noKey.Validate(); err == nil {
+		t.Fatalf("expected error when ssh_known_hosts_path is set without effective ssh_key_path")
 	}
 }

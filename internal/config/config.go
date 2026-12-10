@@ -247,13 +247,24 @@ type CredentialsConfig struct {
 	Gitea  map[string]GiteaCredentialsConfig `json:"gitea"`
 }
 
-// GitCredentialsConfig configures control-plane git author identity and optional SSH transport.
-type GitCredentialsConfig struct {
+// GitHostCredentialsConfig configures per-host overrides for control-plane git author
+// identity and SSH transport. Empty fields inherit from the global credentials.git defaults.
+type GitHostCredentialsConfig struct {
 	UserName                 string `json:"user_name"`
 	UserEmail                string `json:"user_email"`
 	SSHKeyPath               string `json:"ssh_key_path"`
 	SSHKnownHostsPath        string `json:"ssh_known_hosts_path"`
 	SSHStrictHostKeyChecking string `json:"ssh_strict_host_key_checking"`
+}
+
+// GitCredentialsConfig configures control-plane git author identity and optional SSH transport.
+type GitCredentialsConfig struct {
+	UserName                 string                              `json:"user_name"`
+	UserEmail                string                              `json:"user_email"`
+	SSHKeyPath               string                              `json:"ssh_key_path"`
+	SSHKnownHostsPath        string                              `json:"ssh_known_hosts_path"`
+	SSHStrictHostKeyChecking string                              `json:"ssh_strict_host_key_checking"`
+	Hosts                    map[string]GitHostCredentialsConfig `json:"hosts"`
 }
 
 // GitHubCredentialsConfig configures control-plane gh CLI and HTTPS git authentication.
@@ -1690,12 +1701,10 @@ func parseSimpleYAML(input string) (map[string]any, error) {
 			continue
 		}
 
-		colonIdx := strings.IndexByte(trimmed, ':')
-		if colonIdx <= 0 {
+		key, valPart, ok := splitYAMLKeyValue(trimmed)
+		if !ok || key == "" {
 			return nil, fmt.Errorf("line %d: expected key: value", lineNo+1)
 		}
-		key := strings.TrimSpace(trimmed[:colonIdx])
-		valPart := strings.TrimSpace(trimmed[colonIdx+1:])
 
 		if top.m == nil {
 			return nil, fmt.Errorf("line %d: cannot add key %q inside list", lineNo+1, key)
@@ -1718,6 +1727,52 @@ func parseSimpleYAML(input string) (map[string]any, error) {
 	return root, nil
 }
 
+
+func splitYAMLKeyValue(trimmed string) (string, string, bool) {
+	if len(trimmed) == 0 {
+		return "", "", false
+	}
+	if trimmed[0] == '"' || trimmed[0] == '\'' {
+		quote := trimmed[0]
+		end := -1
+		for i := 1; i < len(trimmed); i++ {
+			if quote == '"' && trimmed[i] == '\\' && i+1 < len(trimmed) {
+				i++
+				continue
+			}
+			if trimmed[i] == quote {
+				end = i
+				break
+			}
+		}
+		if end <= 0 {
+			return "", "", false
+		}
+		rest := strings.TrimSpace(trimmed[end+1:])
+		if !strings.HasPrefix(rest, ":") {
+			return "", "", false
+		}
+		rawKey := trimmed[:end+1]
+		key := trimmed[1:end]
+		if quote == '"' {
+			if unq, err := strconv.Unquote(rawKey); err == nil {
+				key = unq
+			}
+		}
+		return strings.TrimSpace(key), strings.TrimSpace(rest[1:]), true
+	}
+	// Prefer ':' at end of line or followed by whitespace (supports unquoted host:port: keys).
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == ':' && (i+1 == len(trimmed) || trimmed[i+1] == ' ' || trimmed[i+1] == '\t') {
+			return strings.TrimSpace(trimmed[:i]), strings.TrimSpace(trimmed[i+1:]), i > 0
+		}
+	}
+	colonIdx := strings.IndexByte(trimmed, ':')
+	if colonIdx <= 0 {
+		return "", "", false
+	}
+	return strings.TrimSpace(trimmed[:colonIdx]), strings.TrimSpace(trimmed[colonIdx+1:]), true
+}
 
 func parseYAMLLiteralBlock(lines []string, startIdx, parentIndent int, keepTrailingNewline bool) (string, int) {
 	blockIndent := -1
@@ -2051,6 +2106,70 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 		}
 		if strings.TrimSpace(c.Git.SSHStrictHostKeyChecking) != "" {
 			return errors.New("credentials.git.ssh_key_path is required when credentials.git.ssh_strict_host_key_checking is set")
+		}
+	}
+
+	if len(c.Git.Hosts) > 0 {
+		seenGitHosts := make(map[string]struct{}, len(c.Git.Hosts))
+		for rawHost, hc := range c.Git.Hosts {
+			normHost := strings.ToLower(strings.TrimSpace(rawHost))
+			if normHost == "" || strings.Contains(normHost, "://") || strings.ContainsAny(normHost, " \t\r\n/\\?#\x00") {
+				return fmt.Errorf("invalid credentials.git.hosts key %q: must be a bare host or host:port without scheme, path, or whitespace", rawHost)
+			}
+			if strings.Contains(normHost, ":") {
+				h, portStr, splitErr := net.SplitHostPort(normHost)
+				if splitErr != nil || strings.TrimSpace(h) == "" || strings.TrimSpace(portStr) == "" {
+					return fmt.Errorf("invalid credentials.git.hosts key %q: invalid host:port", rawHost)
+				}
+				if portNum, pErr := strconv.Atoi(portStr); pErr != nil || portNum <= 0 || portNum > 65535 {
+					return fmt.Errorf("invalid credentials.git.hosts key %q: invalid port %q", rawHost, portStr)
+				}
+			}
+			if _, dup := seenGitHosts[normHost]; dup {
+				return fmt.Errorf("duplicate credentials.git.hosts key %q after case-insensitive normalization", rawHost)
+			}
+			seenGitHosts[normHost] = struct{}{}
+
+			prefix := fmt.Sprintf("credentials.git.hosts[%q]", rawHost)
+			if err := validateSingleLineNoNull(hc.UserName, prefix+".user_name"); err != nil {
+				return err
+			}
+			if err := validateSingleLineNoNull(hc.UserEmail, prefix+".user_email"); err != nil {
+				return err
+			}
+			if p := strings.TrimSpace(hc.SSHKeyPath); p != "" {
+				if err := validateSingleLineNoNull(p, prefix+".ssh_key_path"); err != nil {
+					return err
+				}
+				if !filepath.IsAbs(p) {
+					return fmt.Errorf("%s.ssh_key_path %q must be an absolute path", prefix, hc.SSHKeyPath)
+				}
+			}
+			if p := strings.TrimSpace(hc.SSHKnownHostsPath); p != "" {
+				if err := validateSingleLineNoNull(p, prefix+".ssh_known_hosts_path"); err != nil {
+					return err
+				}
+				if !filepath.IsAbs(p) {
+					return fmt.Errorf("%s.ssh_known_hosts_path %q must be an absolute path", prefix, hc.SSHKnownHostsPath)
+				}
+			}
+			switch strings.ToLower(strings.TrimSpace(hc.SSHStrictHostKeyChecking)) {
+			case "", "yes", "accept-new", "no":
+			default:
+				return fmt.Errorf("invalid %s.ssh_strict_host_key_checking %q (must be yes, accept-new, or no)", prefix, hc.SSHStrictHostKeyChecking)
+			}
+			effectiveSSHKey := strings.TrimSpace(hc.SSHKeyPath)
+			if effectiveSSHKey == "" {
+				effectiveSSHKey = strings.TrimSpace(c.Git.SSHKeyPath)
+			}
+			if effectiveSSHKey == "" {
+				if strings.TrimSpace(hc.SSHKnownHostsPath) != "" {
+					return fmt.Errorf("%s.ssh_key_path (or global credentials.git.ssh_key_path) is required when ssh_known_hosts_path is set", prefix)
+				}
+				if strings.TrimSpace(hc.SSHStrictHostKeyChecking) != "" {
+					return fmt.Errorf("%s.ssh_key_path (or global credentials.git.ssh_key_path) is required when ssh_strict_host_key_checking is set", prefix)
+				}
+			}
 		}
 	}
 

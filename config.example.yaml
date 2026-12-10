@@ -325,6 +325,21 @@ credentials:
     # 环境变量覆盖: WORKSPACE_MCP_GIT_SSH_KNOWN_HOSTS_PATH / WORKSPACE_MCP_GIT_SSH_STRICT_HOST_KEY_CHECKING
     ssh_known_hosts_path: ""
     ssh_strict_host_key_checking: ""
+    # 可选：按 Git 主机名覆写提交作者与 SSH 配置（键名不区分大小写，支持 host 或 host:port；匹配顺序：精确 host:port -> 去端口 hostname -> 上方全局默认；空字段自动回退全局默认）
+    hosts: {}
+    #   github.com:
+    #     user_name: "Personal Name"
+    #     user_email: "personal@gmail.com"
+    #     ssh_key_path: "/run/secrets/github_ed25519"
+    #     ssh_known_hosts_path: "/run/secrets/github_known_hosts"
+    #     ssh_strict_host_key_checking: "yes"
+    #   gitea.example.com:
+    #     user_name: "Gitea Dev"
+    #     user_email: "dev@gitea.example.com"
+    #     ssh_key_path: "/run/secrets/gitea_ed25519"
+    #   "gitea.internal:3000":
+    #     user_name: "Internal Bot"
+    #     user_email: "bot@internal.local"
   github:
     # 存放最小权限 Fine-grained PAT 的环境变量名（配置后同时驱动 gh 与 GitHub HTTPS git 拉推，并自动隔离 ~/.config/gh）
     # 环境变量覆盖: WORKSPACE_MCP_GITHUB_TOKEN_ENV
