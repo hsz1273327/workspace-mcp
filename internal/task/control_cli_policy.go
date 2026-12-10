@@ -124,7 +124,7 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 		// 1. Mandatory built-in long flags are ALWAYS blocked anywhere before `--`.
 		for _, denied := range mandatoryDeniedGitLongFlags {
 			if arg == denied || strings.HasPrefix(arg, denied+"=") {
-				return fmt.Errorf("git flag %s is permanently denied in run_control_cli", denied)
+				return fmt.Errorf("git flag %s is permanently denied in run_control_cli (pass target repository via work_dir instead or use run_bash for non-control-plane git commands)", denied)
 			}
 		}
 
@@ -132,7 +132,7 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 			// Also enforce user-added long-flag denials anywhere before `--`.
 			for _, denied := range p.extraDeniedGitFlags {
 				if strings.HasPrefix(denied, "--") && (arg == denied || strings.HasPrefix(arg, denied+"=")) {
-					return fmt.Errorf("git flag %s is denied by control_cli policy", denied)
+					return fmt.Errorf("git flag %s is denied by execution.control_cli policy in run_control_cli", denied)
 				}
 			}
 			continue
@@ -141,14 +141,14 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 		// 2. Mandatory built-in short prefix flags (-C, -c) are ALWAYS blocked before subcommand.
 		for _, denied := range mandatoryDeniedGitShortFlags {
 			if strings.HasPrefix(arg, denied) {
-				return fmt.Errorf("git flag %s is permanently denied in run_control_cli", denied)
+				return fmt.Errorf("git flag %s is permanently denied in run_control_cli (pass target repository via work_dir instead or use run_bash for non-control-plane git commands)", denied)
 			}
 		}
 
 		// 3. User-appended extra denied flags are ALWAYS blocked before subcommand.
 		for _, denied := range p.extraDeniedGitFlags {
 			if matchesFlag(arg, denied) {
-				return fmt.Errorf("git flag %s is denied by control_cli policy", denied)
+				return fmt.Errorf("git flag %s is denied by execution.control_cli policy in run_control_cli", denied)
 			}
 		}
 
@@ -156,7 +156,7 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 			// 4. In default allowlist mode, only explicitly allowlisted safe global flags are permitted.
 			if p.mode == ControlCLIPolicyAllowlist {
 				if _, ok := p.allowedGitGlobalFlags[arg]; !ok {
-					return fmt.Errorf("git global flag %q is not in execution.control_cli.allowed_git_global_flags", arg)
+					return fmt.Errorf("git global flag %q is not permitted by execution.control_cli policy (default allowlist mode permits only safe flags such as --no-pager/--version/--help; adjust execution.control_cli in config if needed)", arg)
 				}
 			}
 			continue
@@ -164,7 +164,7 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 
 		// First non-flag token is the git subcommand: enforce mandatory + user-appended subcommand denylist.
 		if _, denied := p.deniedGitSubcommands[strings.ToLower(arg)]; denied {
-			return fmt.Errorf("git subcommand %q is not allowed in run_control_cli", arg)
+			return fmt.Errorf("git subcommand %q is not allowed in run_control_cli (git config is permanently blocked; other blocked subcommands can be reviewed against execution.control_cli)", arg)
 		}
 		beforeSubcommand = false
 	}
@@ -187,7 +187,7 @@ func matchesFlag(arg, flag string) bool {
 // errControlCLINotAllowed builds a clear error when a CLI is not in AllowedCLIs.
 func errControlCLINotAllowed(cli string) error {
 	if strings.TrimSpace(cli) == "" {
-		return errors.New("cli cannot be empty in run_control_cli")
+		return errors.New("cli cannot be empty in run_control_cli; specify an allowlisted CLI such as gh, tea, or git")
 	}
-	return fmt.Errorf("cli %q is not allowed in run_control_cli", cli)
+	return fmt.Errorf("cli %q is not allowed by execution.control_cli in run_control_cli (use run_bash/start_bg for workspace/container commands instead)", cli)
 }

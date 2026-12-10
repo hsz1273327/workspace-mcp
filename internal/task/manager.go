@@ -985,7 +985,7 @@ func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, er
 	bt, ok := m.tasks[id]
 	m.mu.Unlock()
 	if !ok {
-		return nil, fmt.Errorf("background task %q not found", id)
+		return nil, fmt.Errorf("background task %q not found (call list_bg to inspect active/retained task IDs; completed tasks may have been evicted or expired)", id)
 	}
 
 	return m.pollBGTask(bt, offset, maxBytes), nil
@@ -1013,7 +1013,7 @@ func (m *Manager) WaitBG(ctx context.Context, id string, offset int64, maxBytes 
 	bt, ok := m.tasks[id]
 	m.mu.Unlock()
 	if !ok {
-		return nil, fmt.Errorf("background task %q not found", id)
+		return nil, fmt.Errorf("background task %q not found (call list_bg to inspect active/retained task IDs; completed tasks may have been evicted or expired)", id)
 	}
 
 	effWait := clampTimeout(waitTimeout, defaultWaitTimeout, maxWaitTimeout)
@@ -1038,7 +1038,7 @@ func (m *Manager) KillBG(id string) (*BGTaskInfo, error) {
 	bt, ok := m.tasks[id]
 	m.mu.Unlock()
 	if !ok {
-		return nil, fmt.Errorf("background task %q not found", id)
+		return nil, fmt.Errorf("background task %q not found (call list_bg to inspect active/retained task IDs; completed tasks may have been evicted or expired)", id)
 	}
 
 	bt.mu.Lock()

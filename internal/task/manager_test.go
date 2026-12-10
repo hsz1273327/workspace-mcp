@@ -425,3 +425,59 @@ func TestPruneFinishedAndCleanExpiredLogs(t *testing.T) {
 		t.Fatalf("expected stale.log to be deleted, stat err=%v", err)
 	}
 }
+
+func TestControlCLIPolicyAndTruncationHints(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "github.com", "org", "demo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		MaxRetainedBGTasks: 2,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+		TaskLogRetention:   time.Hour,
+		ControlCLI:         DefaultControlCLIPolicy(),
+	})
+	defer mgr.Shutdown()
+
+	proj := "github.com/org/demo"
+
+	_, err = mgr.RunControlCLI(context.Background(), "", proj, "git", []string{"-C", "/tmp", "status"}, 2*time.Second)
+	if err == nil {
+		t.Fatal("expected -C flag to be blocked")
+	}
+	if !strings.Contains(err.Error(), "permanently denied in run_control_cli") || !strings.Contains(err.Error(), "work_dir") {
+		t.Fatalf("unexpected -C error message: %v", err)
+	}
+
+	_, err = mgr.RunControlCLI(context.Background(), "", proj, "git", []string{"--paginate", "status"}, 2*time.Second)
+	if err == nil {
+		t.Fatal("expected non-allowlisted global flag to be blocked")
+	}
+	if !strings.Contains(err.Error(), "not permitted by execution.control_cli policy") || !strings.Contains(err.Error(), "execution.control_cli") {
+		t.Fatalf("unexpected global flag policy error: %v", err)
+	}
+
+	_, err = mgr.PollBG("bg-missing", 0, 1024)
+	if err == nil || !strings.Contains(err.Error(), "list_bg") {
+		t.Fatalf("expected PollBG missing task error to hint list_bg, got: %v", err)
+	}
+
+	inline, truncated, logPath, procErr := mgr.output.Process("task-trunc-hint", []byte(strings.Repeat("x", 10000)))
+	if procErr != nil {
+		t.Fatalf("Process failed: %v", procErr)
+	}
+	if !truncated || !strings.Contains(inline, "read via read_file") || !strings.Contains(logPath, "task-trunc-hint.log") {
+		t.Fatalf("unexpected truncation result: truncated=%v logPath=%q inline=%q", truncated, logPath, inline)
+	}
+}
