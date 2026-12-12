@@ -38,7 +38,7 @@ FROM docker:27-cli AS docker-cli
 FROM debian:bookworm-slim
 
 ARG VERSION=dev
-ARG GIT_SAFE_DIRECTORY_WILDCARD=true
+ARG GIT_SAFE_DIRECTORY_WILDCARD=false
 LABEL org.opencontainers.image.title="workspace-mcp" \
       org.opencontainers.image.description="Self-hosted Go MCP control plane for remote workspace engineering" \
       org.opencontainers.image.source="https://github.com/hsz1273327/workspace-mcp" \

@@ -269,6 +269,7 @@ func TestControlCLIPolicyCustomAllowlistAndMandatoryDenylist(t *testing.T) {
 		{"config", "--list"},
 		{"--literal-pathspecs", "status"},
 		{"push", "origin", "main"},
+		{"diff", "--ext-diff"},
 	} {
 		if err := pol.validateGitArgs(mustBlock); err == nil {
 			t.Errorf("expected policy to block %v", mustBlock)

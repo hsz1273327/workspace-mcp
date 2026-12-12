@@ -138,7 +138,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		return nil, fmt.Errorf("check target repository %q: %w", projectID, statErr)
 	}
 
-	args := []string{"clone"}
+	args := append(security.SafeGitArgs(false), "clone")
 	if trimmedBranch != "" {
 		args = append(args, "--branch", trimmedBranch)
 	}

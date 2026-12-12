@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 const (
@@ -539,14 +541,21 @@ func (e *Engine) gitRefExists(ctx context.Context, repoRoot string, gitHelper Gi
 
 func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHelper, args ...string) (string, error) {
 	baseEnv := e.output.FilterEnv(os.Environ())
-	finalArgs := args
+	safeSubArgs := security.InjectNoExtDiff(args)
+	finalArgs := safeSubArgs
 	cmdEnv := baseEnv
 	if gitHelper != nil {
-		cmdEnv, finalArgs = gitHelper.PrepareGitCommand(baseEnv, args)
+		cmdEnv, finalArgs = gitHelper.PrepareGitCommand(baseEnv, safeSubArgs)
 	}
-	// Always trust repository directory on control plane.
-	withSafe := make([]string, 0, len(finalArgs)+2)
-	withSafe = append(withSafe, "-c", "safe.directory=*")
+	// Prepend hardened control-plane git flags and scope safe.directory to dir (plus parent repo if linked worktree).
+	withSafe := make([]string, 0, len(finalArgs)+20)
+	withSafe = append(withSafe, security.SafeGitArgs(security.IsReadOnlyGitSubcommand(args))...)
+	if dir != "" {
+		withSafe = append(withSafe, "-c", "safe.directory="+dir)
+		if parentRepo := linkedWorktreeMainRepo(dir); parentRepo != "" && parentRepo != dir {
+			withSafe = append(withSafe, "-c", "safe.directory="+parentRepo)
+		}
+	}
 	withSafe = append(withSafe, finalArgs...)
 
 	cmd := exec.CommandContext(ctx, "git", withSafe...)
@@ -590,4 +599,27 @@ func (e *Engine) collectFullRepoInventory(ctx context.Context, workDir string, g
 		combined = combined[:maxChangeSummaryBytes] + "\n... [inventory truncated; use find/ls/grep to explore remaining files]"
 	}
 	return combined, nil
+}
+
+func linkedWorktreeMainRepo(dir string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, ".git"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(raw))
+	gitDir, ok := strings.CutPrefix(line, "gitdir:")
+	if !ok {
+		return ""
+	}
+	gitDir = strings.TrimSpace(gitDir)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(dir, gitDir)
+	}
+	// Typical linked worktree path: <repo>/.git/worktrees/<name>
+	clean := filepath.Clean(gitDir)
+	parent := filepath.Dir(filepath.Dir(clean))
+	if filepath.Base(parent) == ".git" {
+		return filepath.Dir(parent)
+	}
+	return ""
 }
