@@ -230,8 +230,11 @@ type ExecutionConfig struct {
 	DefaultBGTimeout     Duration         `json:"default_bg_timeout"`
 	MaxBGTimeout         Duration         `json:"max_bg_timeout"`
 	MaxInlineOutputBytes int              `json:"max_inline_output_bytes"`
-	RedactEnvKeys        []string         `json:"redact_env_keys"`
-	ControlCLI           ControlCLIConfig `json:"control_cli"`
+	RedactEnvKeys             []string         `json:"redact_env_keys"`
+	ControlCLI                ControlCLIConfig `json:"control_cli"`
+	PythonSandbox             string           `json:"python_sandbox"`
+	PythonSandboxExtraROPaths []string         `json:"python_sandbox_extra_ro_paths"`
+	PythonSandboxExtraRWPaths []string         `json:"python_sandbox_extra_rw_paths"`
 }
 
 // CredentialsConfig configures instance-level control-plane credentials for git, gh, and tea.
@@ -438,6 +441,9 @@ func Default() *Config {
 				ExtraDeniedGitFlags:       []string{},
 				ExtraDeniedGitSubcommands: []string{},
 			},
+			PythonSandbox:             "landlock",
+			PythonSandboxExtraROPaths: []string{},
+			PythonSandboxExtraRWPaths: []string{},
 		},
 		Credentials: CredentialsConfig{
 			Gitea: map[string]GiteaCredentialsConfig{},
@@ -771,6 +777,15 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS")); v != "" {
 		cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands = splitCSV(v)
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PYTHON_SANDBOX")); v != "" {
+		cfg.Execution.PythonSandbox = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RO_PATHS")); v != "" {
+		cfg.Execution.PythonSandboxExtraROPaths = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RW_PATHS")); v != "" {
+		cfg.Execution.PythonSandboxExtraRWPaths = splitCSV(v)
+	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_USER_NAME")); v != "" {
 		cfg.Credentials.Git.UserName = v
 	}
@@ -1091,6 +1106,11 @@ func (c *Config) Validate() error {
 	}
 	if err := validateControlCLIConfig(c.Execution.ControlCLI); err != nil {
 		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Execution.PythonSandbox)) {
+	case "", "landlock", "auto", "off":
+	default:
+		return fmt.Errorf("invalid execution.python_sandbox %q (must be landlock, auto, or off)", c.Execution.PythonSandbox)
 	}
 	if err := validateCredentialsConfig(c.Credentials); err != nil {
 		return err

@@ -466,3 +466,31 @@ credentials:
 		t.Fatalf("expected error when ssh_known_hosts_path is set without effective ssh_key_path")
 	}
 }
+
+func TestExecutionPythonSandboxConfigValidationAndEnv(t *testing.T) {
+	cfg := Default()
+	if cfg.Execution.PythonSandbox != "landlock" {
+		t.Fatalf("expected default python_sandbox=landlock, got %q", cfg.Execution.PythonSandbox)
+	}
+
+	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX", "off")
+	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RO_PATHS", "/opt/py/lib,/opt/extra")
+	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RW_PATHS", "/var/cache/py")
+	applyEnvOverrides(cfg)
+	if cfg.Execution.PythonSandbox != "off" {
+		t.Fatalf("expected env override python_sandbox=off, got %q", cfg.Execution.PythonSandbox)
+	}
+	if len(cfg.Execution.PythonSandboxExtraROPaths) != 2 || cfg.Execution.PythonSandboxExtraROPaths[0] != "/opt/py/lib" {
+		t.Fatalf("unexpected extra RO paths: %v", cfg.Execution.PythonSandboxExtraROPaths)
+	}
+	if len(cfg.Execution.PythonSandboxExtraRWPaths) != 1 || cfg.Execution.PythonSandboxExtraRWPaths[0] != "/var/cache/py" {
+		t.Fatalf("unexpected extra RW paths: %v", cfg.Execution.PythonSandboxExtraRWPaths)
+	}
+
+	cfg.Execution.PythonSandbox = "bogus"
+	cfg.Auth.LocalDevBypass = true
+	cfg.Server.ListenAddr = "127.0.0.1:8080"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected invalid python_sandbox mode to fail validation")
+	}
+}

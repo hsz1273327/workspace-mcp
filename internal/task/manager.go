@@ -39,6 +39,7 @@ type Limits struct {
 	MaxBGTimeout       time.Duration
 	TaskLogRetention   time.Duration
 	ControlCLI         ControlCLIPolicy
+	PythonSandbox      security.PythonSandboxConfig
 }
 
 // SyncResult captures the outcome of a synchronous command execution.
@@ -373,7 +374,7 @@ func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, 
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
 	}
-	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false)
+	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, false)
 }
 
 // RunPython executes a python3 script synchronously inside a <host>/<owner>/<repo> directory.
@@ -383,7 +384,7 @@ func (m *Manager) RunPython(ctx context.Context, project, workDir, script string
 	if strings.TrimSpace(script) == "" {
 		return nil, errors.New("script cannot be empty")
 	}
-	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout, true)
+	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout, true, true)
 }
 
 // RunControlCLI executes an allowlisted control-plane CLI (default: "gh", "tea", or "git") directly
@@ -562,7 +563,7 @@ func (m *Manager) cleanupDevContainerExec(repoRoot, execID string) {
 	}
 }
 
-func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect bool) (*SyncResult, error) {
+func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect, usePythonSandbox bool) (*SyncResult, error) {
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
 		return nil, err
@@ -609,15 +610,37 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	)
 
 	filteredEnv := m.output.FilterEnv(os.Environ())
-	cmd, err := executor.PrepareCommand(execCtx, runtime.CommandSpec{
-		ProjectName: project,
-		RepoRoot:    repoRoot,
-		WorkDir:     resolvedDir,
-		ExecID:      execID,
-		Command:     command,
-		Args:        args,
-		Env:         filteredEnv,
-	})
+	var cmd *exec.Cmd
+	if usePythonSandbox {
+		tempDir, tmpErr := os.MkdirTemp("", "ws-py-tmp-*")
+		if tmpErr != nil {
+			return nil, fmt.Errorf("create ephemeral python temp dir: %w", tmpErr)
+		}
+		defer func() { _ = os.RemoveAll(tempDir) }()
+
+		script := ""
+		if len(args) >= 2 {
+			script = args[1]
+		}
+		cmd, err = security.PrepareLandlockPython(execCtx, security.LandlockPythonRequest{
+			Config:   m.limits.PythonSandbox,
+			RepoRoot: repoRoot,
+			WorkDir:  resolvedDir,
+			TempDir:  tempDir,
+			Script:   script,
+			Env:      filteredEnv,
+		})
+	} else {
+		cmd, err = executor.PrepareCommand(execCtx, runtime.CommandSpec{
+			ProjectName: project,
+			RepoRoot:    repoRoot,
+			WorkDir:     resolvedDir,
+			ExecID:      execID,
+			Command:     command,
+			Args:        args,
+			Env:         filteredEnv,
+		})
+	}
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			m.NotifyMissingTool("sync", resolvedDir, missingToolName(err, command), err)

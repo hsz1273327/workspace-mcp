@@ -1,0 +1,382 @@
+//go:build linux
+
+package security
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+// Linux kernel UAPI Landlock syscall numbers (identical across amd64, arm64, 386, arm, riscv64).
+const (
+	sysLandlockCreateRuleset = 444
+	sysLandlockAddRule       = 445
+	sysLandlockRestrictSelf  = 446
+
+	landlockCreateRulesetVersion = 1 << 0
+	landlockRulePathBeneath      = 1
+
+	prSetNoNewPrivs = 38
+	oPath           = 0x200000 // O_PATH on Linux
+)
+
+// Landlock filesystem access flags (Linux UAPI include/uapi/linux/landlock.h).
+const (
+	landlockAccessFSExecute    uint64 = 1 << 0
+	landlockAccessFSWriteFile  uint64 = 1 << 1
+	landlockAccessFSReadFile   uint64 = 1 << 2
+	landlockAccessFSReadDir    uint64 = 1 << 3
+	landlockAccessFSRemoveDir  uint64 = 1 << 4
+	landlockAccessFSRemoveFile uint64 = 1 << 5
+	landlockAccessFSMakeChar   uint64 = 1 << 6
+	landlockAccessFSMakeDir    uint64 = 1 << 7
+	landlockAccessFSMakeReg    uint64 = 1 << 8
+	landlockAccessFSMakeSock   uint64 = 1 << 9
+	landlockAccessFSMakeFifo   uint64 = 1 << 10
+	landlockAccessFSMakeBlock  uint64 = 1 << 11
+	landlockAccessFSMakeSym    uint64 = 1 << 12
+	landlockAccessFSRefer      uint64 = 1 << 13 // ABI v2 (Linux 5.19+)
+	landlockAccessFSTruncate   uint64 = 1 << 14 // ABI v3 (Linux 6.2+)
+)
+
+const (
+	landlockFSABIV1 uint64 = landlockAccessFSExecute |
+		landlockAccessFSWriteFile |
+		landlockAccessFSReadFile |
+		landlockAccessFSReadDir |
+		landlockAccessFSRemoveDir |
+		landlockAccessFSRemoveFile |
+		landlockAccessFSMakeChar |
+		landlockAccessFSMakeDir |
+		landlockAccessFSMakeReg |
+		landlockAccessFSMakeSock |
+		landlockAccessFSMakeFifo |
+		landlockAccessFSMakeBlock |
+		landlockAccessFSMakeSym
+
+	// Flags valid for non-directory (regular file / char device) Landlock rules.
+	landlockFileCompatibleMask uint64 = landlockAccessFSExecute |
+		landlockAccessFSWriteFile |
+		landlockAccessFSReadFile |
+		landlockAccessFSTruncate
+
+	landlockRWDirAccess uint64 = landlockAccessFSReadFile |
+		landlockAccessFSReadDir |
+		landlockAccessFSWriteFile |
+		landlockAccessFSRemoveDir |
+		landlockAccessFSRemoveFile |
+		landlockAccessFSMakeDir |
+		landlockAccessFSMakeReg |
+		landlockAccessFSMakeSym |
+		landlockAccessFSRefer |
+		landlockAccessFSTruncate
+
+	landlockROExecDirAccess uint64 = landlockAccessFSReadFile |
+		landlockAccessFSReadDir |
+		landlockAccessFSExecute
+
+	landlockDevRWFileAccess uint64 = landlockAccessFSReadFile |
+		landlockAccessFSWriteFile
+)
+
+type landlockRulesetAttr struct {
+	handledAccessFS uint64
+}
+
+type landlockPathBeneathAttr struct {
+	allowedAccess uint64
+	parentFd      int32
+	_             int32
+}
+
+// LandlockABIVersion queries the running Linux kernel's Landlock ABI version.
+// Returns 0 if Landlock is unavailable or disabled.
+func LandlockABIVersion() int {
+	r1, _, errno := syscall.Syscall(
+		sysLandlockCreateRuleset,
+		0,
+		0,
+		landlockCreateRulesetVersion,
+	)
+	if errno != 0 {
+		return 0
+	}
+	return int(r1)
+}
+
+func handledAccessForABI(abi int) uint64 {
+	mask := landlockFSABIV1
+	if abi >= 2 {
+		mask |= landlockAccessFSRefer
+	}
+	if abi >= 3 {
+		mask |= landlockAccessFSTruncate
+	}
+	return mask
+}
+
+// PrepareLandlockPython constructs an *exec.Cmd for control-plane python3 execution,
+// applying Linux Landlock filesystem confinement unless explicitly opted out via
+// execution.python_sandbox: "off".
+func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exec.Cmd, error) {
+	mode := req.Config.Mode
+	if mode == "" {
+		mode = PythonSandboxLandlock
+	}
+
+	pythonBin, err := exec.LookPath("python3")
+	if err != nil {
+		return nil, err
+	}
+
+	env := withTempDirEnv(req.Env, req.TempDir)
+
+	if mode == PythonSandboxOff {
+		cmd := exec.CommandContext(ctx, pythonBin, "-c", req.Script)
+		cmd.Dir = req.WorkDir
+		cmd.Env = env
+		return cmd, nil
+	}
+
+	abi := LandlockABIVersion()
+	if abi < 1 {
+		if mode == PythonSandboxAuto {
+			slog.Warn("Linux Landlock LSM unavailable on this kernel; running run_python without Landlock sandbox (execution.python_sandbox=auto)")
+			cmd := exec.CommandContext(ctx, pythonBin, "-c", req.Script)
+			cmd.Dir = req.WorkDir
+			cmd.Env = env
+			return cmd, nil
+		}
+		return nil, errors.New(`linux landlock LSM is unavailable on this kernel (ABI=0); upgrade to Linux >= 5.13 or explicitly opt out via execution.python_sandbox: "off" (or "auto")`)
+	}
+
+	selfExe, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace-mcp executable for landlock helper: %w", err)
+	}
+
+	spec := buildPythonLandlockSpec(pythonBin, req)
+	rawSpec, err := json.Marshal(spec)
+	if err != nil {
+		return nil, fmt.Errorf("marshal landlock exec spec: %w", err)
+	}
+
+	cmd := exec.CommandContext(ctx, selfExe, LandlockExecFlag)
+	cmd.Dir = req.WorkDir
+	cmd.Env = append(env, landlockSpecEnv+"="+string(rawSpec))
+	return cmd, nil
+}
+
+func buildPythonLandlockSpec(pythonBin string, req LandlockPythonRequest) landlockExecSpec {
+	rwPaths := make([]string, 0, 4+len(req.Config.ExtraRWPaths))
+	appendResolved := func(dst []string, p string) []string {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return dst
+		}
+		dst = append(dst, p)
+		if real, err := filepath.EvalSymlinks(p); err == nil && real != "" && real != p {
+			dst = append(dst, real)
+		}
+		return dst
+	}
+
+	rwPaths = appendResolved(rwPaths, req.RepoRoot)
+	rwPaths = appendResolved(rwPaths, req.TempDir)
+	for _, extra := range req.Config.ExtraRWPaths {
+		rwPaths = appendResolved(rwPaths, extra)
+	}
+
+	roExecPaths := []string{
+		"/usr/lib",
+		"/usr/lib64",
+		"/lib",
+		"/lib64",
+		"/usr/local/lib",
+		"/usr/share",
+		"/usr/include",
+		"/etc/ld.so.cache",
+		"/etc/ld.so.conf",
+		"/etc/ld.so.conf.d",
+		"/etc/ssl/certs",
+		"/etc/ca-certificates",
+		"/etc/localtime",
+		"/etc/timezone",
+		"/etc/nsswitch.conf",
+		"/etc/hosts",
+		"/etc/resolv.conf",
+		"/etc/passwd",
+		"/proc/self",
+	}
+	roExecPaths = appendResolved(roExecPaths, pythonBin)
+	for _, extra := range req.Config.ExtraROPaths {
+		roExecPaths = appendResolved(roExecPaths, extra)
+	}
+
+	return landlockExecSpec{
+		TargetBinary: pythonBin,
+		Args:         []string{"python3", "-c", req.Script},
+		RWPaths:      dedupeStrings(rwPaths),
+		ROExecPaths:  dedupeStrings(roExecPaths),
+		DevRWFiles:   []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
+	}
+}
+
+func dedupeStrings(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// MaybeRunLandlockHelper checks whether the current process was spawned as the
+// internal Landlock helper (argv[1] == LandlockExecFlag). When true, it applies
+// the Linux Landlock ruleset strictly to the current child process and replaces
+// itself with python3 via syscall.Exec. It only returns false in normal server mode.
+func MaybeRunLandlockHelper() bool {
+	if len(os.Args) < 2 || os.Args[1] != LandlockExecFlag {
+		return false
+	}
+
+	raw := os.Getenv(landlockSpecEnv)
+	if raw == "" {
+		fmt.Fprintln(os.Stderr, "landlock helper error: missing exec spec")
+		os.Exit(126)
+	}
+	var spec landlockExecSpec
+	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+		fmt.Fprintf(os.Stderr, "landlock helper error: invalid exec spec: %v\n", err)
+		os.Exit(126)
+	}
+	if spec.TargetBinary == "" || len(spec.Args) == 0 {
+		fmt.Fprintln(os.Stderr, "landlock helper error: empty target binary or args")
+		os.Exit(126)
+	}
+
+	if err := applyLandlockRuleset(spec); err != nil {
+		fmt.Fprintf(os.Stderr, "landlock helper error: %v\n", err)
+		os.Exit(126)
+	}
+
+	cleanedEnv := stripLandlockSpecEnv(os.Environ())
+	if err := syscall.Exec(spec.TargetBinary, spec.Args, cleanedEnv); err != nil {
+		fmt.Fprintf(os.Stderr, "landlock helper exec %q failed: %v\n", spec.TargetBinary, err)
+		os.Exit(126)
+	}
+	return true
+}
+
+func applyLandlockRuleset(spec landlockExecSpec) error {
+	abi := LandlockABIVersion()
+	if abi < 1 {
+		return errors.New("linux landlock LSM is not supported by kernel")
+	}
+	handled := handledAccessForABI(abi)
+
+	attr := landlockRulesetAttr{handledAccessFS: handled}
+	r1, _, errno := syscall.Syscall(
+		sysLandlockCreateRuleset,
+		uintptr(unsafe.Pointer(&attr)),
+		unsafe.Sizeof(attr),
+		0,
+	)
+	if errno != 0 {
+		return fmt.Errorf("landlock_create_ruleset: %w", errno)
+	}
+	rulesetFd := int(r1)
+	defer func() {
+		if rulesetFd >= 0 {
+			_ = syscall.Close(rulesetFd)
+		}
+	}()
+
+	for _, p := range spec.RWPaths {
+		if err := addLandlockPathRule(rulesetFd, p, landlockRWDirAccess, handled, true); err != nil {
+			return fmt.Errorf("add RW rule for %q: %w", p, err)
+		}
+	}
+	for _, p := range spec.ROExecPaths {
+		if err := addLandlockPathRule(rulesetFd, p, landlockROExecDirAccess, handled, false); err != nil {
+			return fmt.Errorf("add RO rule for %q: %w", p, err)
+		}
+	}
+	for _, p := range spec.DevRWFiles {
+		if err := addLandlockPathRule(rulesetFd, p, landlockDevRWFileAccess, handled, false); err != nil {
+			return fmt.Errorf("add dev rule for %q: %w", p, err)
+		}
+	}
+
+	if _, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); errno != 0 {
+		return fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS): %w", errno)
+	}
+	if _, _, errno := syscall.Syscall(sysLandlockRestrictSelf, uintptr(rulesetFd), 0, 0); errno != 0 {
+		return fmt.Errorf("landlock_restrict_self: %w", errno)
+	}
+
+	_ = syscall.Close(rulesetFd)
+	rulesetFd = -1
+	return nil
+}
+
+func addLandlockPathRule(rulesetFd int, path string, desiredAccess, handled uint64, required bool) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) && !required {
+			return nil
+		}
+		return err
+	}
+
+	access := desiredAccess & handled
+	if !info.IsDir() {
+		access &= landlockFileCompatibleMask
+	}
+	if access == 0 {
+		return nil
+	}
+
+	fd, err := syscall.Open(path, oPath|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) && !required {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = syscall.Close(fd) }()
+
+	rule := landlockPathBeneathAttr{
+		allowedAccess: access,
+		parentFd:      int32(fd),
+	}
+	_, _, errno := syscall.Syscall6(
+		sysLandlockAddRule,
+		uintptr(rulesetFd),
+		landlockRulePathBeneath,
+		uintptr(unsafe.Pointer(&rule)),
+		0,
+		0,
+		0,
+	)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
