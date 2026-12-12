@@ -381,3 +381,21 @@ docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
 # 3. Inspect RBAC denials (denied) and tool errors (error)
 docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(.msg == "mcp tool call" and (.status == "denied" or .status == "error")) | {time, client_id, tool_name, project, status, duration_ms}'
 ```
+
+
+### Deployment Hardening: Optional Rootless DinD & Sidecar Resource Limits
+
+For production or multi-project self-hosted deployments, you can further tighten host isolation and resource boundaries around the DinD and sidecar containers:
+
+1. **Optional Rootless DinD (`docker:27-dind-rootless`)**:
+   - Set `DOCKER_DIND_IMAGE=docker:27-dind-rootless` in `.env` to run the nested Docker daemon inside a rootless user namespace rather than as container UID 0.
+   - **Prerequisites & Trade-offs**:
+     - The host Linux kernel must allow unprivileged user namespaces (`kernel.unprivileged_userns_clone=1` on older Debian/Ubuntu kernels) and support `fuse-overlayfs` / native rootless `overlay2`.
+     - Container bind-mount UID/GID ownership on `/workspaces` maps through the rootless subuid range (`1000` inside `dind-rootless` maps to `root` inside nested containers); align `workspace-mcp`'s `user:` and host `./workspaces` directory permissions accordingly.
+     - Note that `docker:27-dind-rootless` still requires `privileged: true` (or explicit seccomp/apparmor unconfined + `/dev/fuse`) on the outer DinD container in Compose, while significantly reducing root-equivalent exposure inside nested containers.
+2. **Sidecar Resource Limits (`mem_limit`, `cpus`, `pids_limit`)**:
+   - `docker-compose.example.yml` sets explicit `mem_limit`, `cpus`, and `pids_limit` on `workspace-mcp` (`512m` / `2.0` / `256`), `cloudflared` (`128m` / `0.5` / `128`), `rclone-sync` (`128m` / `0.5` / `128`), and `valkey-preview` (`640m` / `0.5` / `128`).
+   - Uncomment and size `mem_limit`, `cpus`, and `pids_limit` on the `dind` service (for example `4g` / `4.0` / `1024`) to cap total memory and process counts across all nested Dev Containers and subagent runs.
+3. **Auth & Endpoint Hardening Defaults**:
+   - `auth.oauth.builtin.signing_secret_env`, when set, must be at least **32 bytes** (256 bits) or startup fails fast; weak/short (`< 12` chars) or placeholder admin passwords emit a startup warning log.
+   - Optional `POST /v1/review` enforces configurable `subagent.review_http.max_concurrent` (default `2`, returning `503 Service Unavailable`) and per-IP `subagent.review_http.rate_limit_per_min` (default `10`, returning `429 Too Many Requests`).

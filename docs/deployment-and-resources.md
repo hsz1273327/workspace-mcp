@@ -459,3 +459,21 @@ docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
 # 3. 排查被 RBAC 拒绝（denied）或执行报错（error）的调用
 docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(.msg == "mcp tool call" and (.status == "denied" or .status == "error")) | {time, client_id, tool_name, project, status, duration_ms}'
 ```
+
+
+### 部署加固：可选 Rootless DinD 与 Sidecar 资源限额
+
+在生产环境或多项目长期自托管部署中，可按以下方式进一步收紧 DinD 与 Sidecar 容器的宿主机隔离和资源边界：
+
+1. **可选 Rootless DinD（`docker:27-dind-rootless`）**：
+   - 在 `.env` 中设置 `DOCKER_DIND_IMAGE=docker:27-dind-rootless`，让嵌套 Docker 守护进程运行在无特权用户命名空间（rootless userns）内，而非容器内 UID 0。
+   - **前提与权衡**：
+     - 宿主机 Linux 内核需启用非特权 user namespace，并支持 `fuse-overlayfs` 或原生 rootless `overlay2`。
+     - `/workspaces` 挂载目录的 UID/GID 会经由 rootless subuid 映射（`dind-rootless` 内的 UID `1000` 对应嵌套容器内 `root`），需同步对齐宿主机 `./workspaces` 权限与 `workspace-mcp` 的 `user:` 设置。
+     - Compose 外层 DinD 容器仍需 `privileged: true`（或显式放行 seccomp/apparmor 与 `/dev/fuse`），但能显著降低嵌套容器内 root 权限的暴露面。
+2. **Sidecar 资源限额（`mem_limit`、`cpus`、`pids_limit`）**：
+   - `docker-compose.example.yml` 已为 `workspace-mcp`（`512m` / `2.0` / `256`）、`cloudflared`（`128m` / `0.5` / `128`）、`rclone-sync`（`128m` / `0.5` / `128`）与 `valkey-preview`（`640m` / `0.5` / `128`）配置了明确的内存、CPU 与进程数上限。
+   - 建议取消注释并按宿主机规格为 `dind` 服务配置 `mem_limit`、`cpus` 与 `pids_limit`（如 `4g` / `4.0` / `1024`），防止失控编译或 fork 炸弹拖垮宿主机。
+3. **鉴权与接口默认加固**：
+   - 显式配置 `auth.oauth.builtin.signing_secret_env` 时长度不得少于 **32 字节**（256 bit），否则启动直接报错退出；管理员密码若短于 12 字符或命中常见占位符（如 `changeme`），启动会输出告警日志。
+   - 可选 `POST /v1/review` 接口内置可配并发上限 `subagent.review_http.max_concurrent`（默认 `2`，超限返回 `503`）与单 IP 限流 `subagent.review_http.rate_limit_per_min`（默认 `10/min`，超限返回 `429`）。

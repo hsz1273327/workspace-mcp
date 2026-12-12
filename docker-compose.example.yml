@@ -16,11 +16,19 @@
 
 services:
   dind:
+    # Default uses standard DinD (`docker:27-dind`). For reduced host privilege surface,
+    # you may switch to Rootless DinD (`DOCKER_DIND_IMAGE=docker:27-dind-rootless`) on Linux
+    # hosts with user namespaces & subuid/subgid configured (see docs/deployment-and-resources.en.md).
     image: ${DOCKER_DIND_IMAGE:-docker:27-dind}
     container_name: workspace-mcp-dind
     hostname: dind
     restart: unless-stopped
     privileged: true
+    # Recommended resource limits for the DinD daemon + nested DevContainers/subagent containers
+    # (tune to match your host capacity; prevents runaway builds or fork bombs from starving the host):
+    # mem_limit: 4g
+    # cpus: 4.0
+    # pids_limit: 1024
     environment:
       DOCKER_TLS_CERTDIR: /certs
       DOCKER_TLS_SAN: DNS:dind
@@ -93,6 +101,7 @@ services:
     # user: "1000:1000"
     mem_limit: 512m
     cpus: 2.0
+    pids_limit: 256
     security_opt:
       - no-new-privileges:true
     healthcheck:
@@ -116,6 +125,7 @@ services:
         condition: service_healthy
     mem_limit: 128m
     cpus: 0.5
+    pids_limit: 128
     security_opt:
       - no-new-privileges:true
 
@@ -161,6 +171,7 @@ services:
       - workspace_mcp_outbox:/assets-outbox:ro
     mem_limit: 128m
     cpus: 0.5
+    pids_limit: 128
     security_opt:
       - no-new-privileges:true
 
@@ -183,6 +194,7 @@ services:
         exec valkey-server --maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no
     mem_limit: 640m
     cpus: 0.5
+    pids_limit: 128
     security_opt:
       - no-new-privileges:true
 

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -20,7 +21,72 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/task"
 )
 
-const maxReviewHTTPBodyBytes = 64 * 1024 // 64 KiB; requests pass repo/branch metadata, never raw diffs
+const (
+	maxReviewHTTPBodyBytes           = 64 * 1024 // 64 KiB; requests pass repo/branch metadata, never raw diffs
+	defaultReviewHTTPMaxConcurrent   = 2
+	defaultReviewHTTPRateLimitPerMin = 10
+	reviewHTTPRateWindow             = time.Minute
+	maxReviewHTTPRateTrackedIPs      = 1024
+)
+
+type reviewHTTPRateLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	entries map[string][]time.Time
+}
+
+func newReviewHTTPRateLimiter(limit int, window time.Duration) *reviewHTTPRateLimiter {
+	return &reviewHTTPRateLimiter{
+		limit:   limit,
+		window:  window,
+		entries: make(map[string][]time.Time),
+	}
+}
+
+func (rl *reviewHTTPRateLimiter) Allow(ip string, now time.Time) bool {
+	if rl == nil || rl.limit <= 0 {
+		return true
+	}
+	cutoff := now.Add(-rl.window)
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	// Prune expired buckets when map grows large.
+	if len(rl.entries) >= maxReviewHTTPRateTrackedIPs {
+		for k, ts := range rl.entries {
+			kept := ts[:0]
+			for _, t := range ts {
+				if t.After(cutoff) {
+					kept = append(kept, t)
+				}
+			}
+			if len(kept) == 0 {
+				delete(rl.entries, k)
+			} else {
+				rl.entries[k] = kept
+			}
+		}
+		if _, exists := rl.entries[ip]; !exists && len(rl.entries) >= maxReviewHTTPRateTrackedIPs {
+			return false
+		}
+	}
+
+	hist := rl.entries[ip]
+	kept := hist[:0]
+	for _, t := range hist {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= rl.limit {
+		rl.entries[ip] = kept
+		return false
+	}
+	kept = append(kept, now)
+	rl.entries[ip] = kept
+	return true
+}
 
 // ReviewCodeInput is the input schema for the dedicated read-only review_code MCP tool.
 type ReviewCodeInput struct {
@@ -200,6 +266,21 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	}
 	expectedBytes := []byte(expectedToken)
 
+	ipResolver, err := security.NewClientIPResolver(deps.Config.Server.TrustedProxies, deps.Config.Server.ClientIPHeader)
+	if err != nil {
+		return nil, fmt.Errorf("review HTTP client IP resolver: %w", err)
+	}
+	maxConcurrent := deps.Config.Subagent.ReviewHTTP.MaxConcurrent
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultReviewHTTPMaxConcurrent
+	}
+	rateLimit := deps.Config.Subagent.ReviewHTTP.RateLimitPerMin
+	if rateLimit <= 0 {
+		rateLimit = defaultReviewHTTPRateLimitPerMin
+	}
+	sem := make(chan struct{}, maxConcurrent)
+	limiter := newReviewHTTPRateLimiter(rateLimit, reviewHTTPRateWindow)
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -219,6 +300,22 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		if subtle.ConstantTimeCompare(provided, expectedBytes) != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="workspace-mcp-review"`)
 			writeJSONError(w, http.StatusUnauthorized, "invalid Bearer token")
+			return
+		}
+
+		clientIP := ipResolver.ClientIP(r)
+		if !limiter.Allow(clientIP, time.Now()) {
+			w.Header().Set("Retry-After", "60")
+			writeJSONError(w, http.StatusTooManyRequests, "rate limit exceeded for review endpoint")
+			return
+		}
+
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			w.Header().Set("Retry-After", "10")
+			writeJSONError(w, http.StatusServiceUnavailable, "maximum concurrent review requests reached; try again later")
 			return
 		}
 

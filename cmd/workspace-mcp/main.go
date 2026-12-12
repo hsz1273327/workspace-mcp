@@ -404,6 +404,12 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 					"signing_secret_env", bCfg.SigningSecretEnv,
 				)
 			}
+			if weak, reason := security.CheckWeakPassword(adminPass); weak {
+				logger.Warn("built-in OAuth / /tasks admin password appears weak; use a high-entropy password of at least 12 characters",
+					"admin_password_env", bCfg.AdminPasswordEnv,
+					"reason", reason,
+				)
+			}
 			oauthVerifier = builtinOAuth
 		case "external":
 			oauthVerifier, err = security.NewOAuthVerifier(security.OAuthOptions{
