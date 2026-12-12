@@ -259,6 +259,10 @@ if [ "${1:-}" = "exec" ] && [ "${2:-}" = "-i" ]; then
   sleep 5
   exit 0
 fi
+if [ "${1:-}" = "run" ] && [ "${2:-}" = "--rm" ]; then
+  sleep 5
+  exit 0
+fi
 exit 0
 `
 	if err := os.WriteFile(mockDocker, []byte(script), 0o700); err != nil {
@@ -266,35 +270,141 @@ exit 0
 	}
 
 	eng, err := NewEngine(config.SubagentConfig{
-		Enabled:        true,
-		Runtime:        "docker",
-		DockerImage:    "img:latest",
-		DockerBinary:   mockDocker,
-		Binary:         "pi",
-		DefaultTimeout: config.Duration{Duration: 150 * time.Millisecond},
-		MaxTimeout:     config.Duration{Duration: time.Second},
-		ReviewEnabled:  true,
+		Enabled:         true,
+		Runtime:         "docker",
+		DockerImage:     "img:latest",
+		DockerBinary:    mockDocker,
+		Binary:          "pi",
+		DefaultTimeout:  config.Duration{Duration: 150 * time.Millisecond},
+		MaxTimeout:      config.Duration{Duration: time.Second},
+		ReviewEnabled:   true,
+		DispatchEnabled: true,
 	}, dir, nil)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
 
-	res, err := eng.Run(context.Background(), RunRequest{
-		Mode:    ModeReview,
+	// 1. ModeDispatch timeout kills container-side process group via pidfile.
+	resDisp, err := eng.Run(context.Background(), RunRequest{
+		Mode:    ModeDispatch,
 		WorkDir: dir,
-		Prompt:  "Trigger timeout",
+		Prompt:  "Trigger dispatch timeout",
 	})
 	if err != nil {
-		t.Fatalf("Run: %v", err)
+		t.Fatalf("Run(dispatch): %v", err)
 	}
-	if !res.TimedOut {
-		t.Fatalf("expected TimedOut=true, got %+v", res)
+	if !resDisp.TimedOut {
+		t.Fatalf("expected dispatch TimedOut=true, got %+v", resDisp)
 	}
 	logBytes, err := os.ReadFile(logFile)
 	if err != nil {
 		t.Fatalf("read docker log: %v", err)
 	}
 	if !strings.Contains(string(logBytes), "kill -TERM -- -") {
-		t.Fatalf("expected container-side process-group cancel after timeout, got log:\n%s", string(logBytes))
+		t.Fatalf("expected container-side process-group cancel after dispatch timeout, got log:\n%s", string(logBytes))
+	}
+
+	// 2. ModeReview timeout force-removes the ephemeral review container.
+	resRev, err := eng.Run(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: dir,
+		Prompt:  "Trigger review timeout",
+	})
+	if err != nil {
+		t.Fatalf("Run(review): %v", err)
+	}
+	if !resRev.TimedOut {
+		t.Fatalf("expected review TimedOut=true, got %+v", resRev)
+	}
+	logBytes2, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read docker log: %v", err)
+	}
+	if !strings.Contains(string(logBytes2), "rm -f workspace-mcp-subagent-pi-review-") {
+		t.Fatalf("expected docker rm -f on ephemeral review container after timeout, got log:\n%s", string(logBytes2))
+	}
+}
+
+func TestDockerContainerHardeningAndReviewDispatchIsolation(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoA := filepath.Join(wsRoot, "github.com", "org", "repo-a")
+	repoASub := filepath.Join(repoA, "subpkg")
+	if err := os.MkdirAll(repoASub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mockDocker := filepath.Join(t.TempDir(), "mock-docker-harden.sh")
+	logFile := filepath.Join(t.TempDir(), "docker-harden.log")
+	script := `#!/bin/sh
+set -eu
+printf '%s
+' "$*" >> "` + logFile + `"
+if [ "${1:-}" = "inspect" ]; then
+  exit 1
+fi
+exit 0
+`
+	if err := os.WriteFile(mockDocker, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:         true,
+		Runtime:         "docker",
+		DockerImage:     "img:latest",
+		DockerBinary:    mockDocker,
+		DockerContainer: "ws-pi",
+		Container: config.SubagentContainerConfig{
+			PidsLimit: 128,
+			Memory:    "1g",
+			CPUs:      "1.5",
+		},
+		Binary:          "pi",
+		DefaultTimeout:  config.Duration{Duration: 5 * time.Second},
+		MaxTimeout:      config.Duration{Duration: 10 * time.Second},
+		ReviewEnabled:   true,
+		DispatchEnabled: true,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// 1. ModeReview from subdirectory must mount ONLY repoA as :ro with --read-only, --tmpfs, and security flags.
+	if _, err := eng.Run(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: repoASub,
+		Prompt:  "Review code",
+	}); err != nil {
+		t.Fatalf("Run(review): %v", err)
+	}
+	// 2. ModeDispatch from subdirectory must mount ONLY repoA as :rw with security flags (never parent wsRoot).
+	if _, err := eng.Run(context.Background(), RunRequest{
+		Mode:    ModeDispatch,
+		WorkDir: repoASub,
+		Prompt:  "Implement feature",
+	}); err != nil {
+		t.Fatalf("Run(dispatch): %v", err)
+	}
+
+	logRaw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr := string(logRaw)
+
+	// Never mount the whole workspace root!
+	if strings.Contains(logStr, "-v "+wsRoot+":"+wsRoot) {
+		t.Fatalf("subagent container must NEVER mount entire workspaceRoot, got log:\n%s", logStr)
+	}
+
+	for _, want := range []string{
+		"run --rm -i --name ws-pi-review-",
+		"--cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit 128 --memory 1g --cpus 1.5 --read-only --tmpfs /tmp:rw,nosuid,size=256m -v " + repoA + ":" + repoA + ":ro -w " + repoASub,
+		"run -d --name ws-pi-dispatch-",
+		"--cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit 128 --memory 1g --cpus 1.5 -v " + repoA + ":" + repoA + ":rw",
+	} {
+		if !strings.Contains(logStr, want) {
+			t.Fatalf("expected docker args %q not found in log:\n%s", want, logStr)
+		}
 	}
 }

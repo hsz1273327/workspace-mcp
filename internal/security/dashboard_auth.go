@@ -27,7 +27,7 @@ type dashboardSessionClaims struct {
 // VerifyDashboardLogin authenticates a tasks dashboard login using a registered client_id
 // and the built-in admin password, sharing the per-IP sliding-window brute-force rate limiter.
 func (s *BuiltinOAuthServer) VerifyDashboardLogin(r *http.Request, clientID, password string) (rateLimited bool, ok bool) {
-	ip := remoteIP(r)
+	ip := s.clientIP(r)
 	if s.isRateLimited(ip) {
 		return true, false
 	}

@@ -841,3 +841,44 @@ func TestBuiltinOAuthMultiClientIsolationAndContextTelemetry(t *testing.T) {
 		t.Fatalf("expected 200 and context client_id=chatgpt-web, got code=%d client_id=%q", mcpRec.Code, seenClientID)
 	}
 }
+
+func TestBuiltinOAuthTrustedProxyRateLimitingPerClientIP(t *testing.T) {
+	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
+		PublicURL:           "https://mcp.example.com",
+		ClientID:            "gemini-web",
+		AdminPassword:       "super-secret-pass",
+		AllowedRedirectURIs: []string{"https://client.example.com/cb"},
+		TrustedProxies:      []string{"172.16.0.0/12"},
+		ClientIPHeader:      "CF-Connecting-IP",
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+
+	// Attacker behind cloudflared (172.18.0.5) with CF-Connecting-IP=198.51.100.1 fails 10 times -> rate-limited.
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/tasks/login", nil)
+		req.RemoteAddr = "172.18.0.5:44321"
+		req.Header.Set("CF-Connecting-IP", "198.51.100.1")
+		limited, ok := srv.VerifyDashboardLogin(req, "gemini-web", "wrong-pass")
+		if limited || ok {
+			t.Fatalf("attempt %d: expected (false, false), got (%v, %v)", i+1, limited, ok)
+		}
+	}
+
+	// 11th attempt from the same attacker IP must be rate-limited.
+	reqBlocked := httptest.NewRequest(http.MethodPost, "/tasks/login", nil)
+	reqBlocked.RemoteAddr = "172.18.0.5:44322"
+	reqBlocked.Header.Set("CF-Connecting-IP", "198.51.100.1")
+	if limited, ok := srv.VerifyDashboardLogin(reqBlocked, "gemini-web", "super-secret-pass"); !limited || ok {
+		t.Fatalf("expected attacker IP to be rate-limited, got (%v, %v)", limited, ok)
+	}
+
+	// Legitimate user behind the exact same proxy IP (172.18.0.5) with a different CF-Connecting-IP succeeds.
+	reqLegit := httptest.NewRequest(http.MethodPost, "/tasks/login", nil)
+	reqLegit.RemoteAddr = "172.18.0.5:44323"
+	reqLegit.Header.Set("CF-Connecting-IP", "203.0.113.50")
+	if limited, ok := srv.VerifyDashboardLogin(reqLegit, "gemini-web", "super-secret-pass"); limited || !ok {
+		t.Fatalf("expected legitimate client behind same proxy to succeed, got (%v, %v)", limited, ok)
+	}
+}
