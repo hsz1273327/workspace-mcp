@@ -86,7 +86,8 @@ const (
 		landlockAccessFSExecute
 
 	landlockDevRWFileAccess uint64 = landlockAccessFSReadFile |
-		landlockAccessFSWriteFile
+		landlockAccessFSWriteFile |
+		landlockAccessFSTruncate
 )
 
 type landlockRulesetAttr struct {

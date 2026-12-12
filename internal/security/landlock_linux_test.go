@@ -52,6 +52,10 @@ p = pathlib.Path("hello.txt")
 p.write_text("ok-repo", encoding="utf-8")
 assert p.read_text(encoding="utf-8") == "ok-repo"
 
+# Writing to /dev/null with O_TRUNC ("w") must succeed on Landlock ABI >= 3
+with open(os.devnull, "w") as dn:
+    dn.write("discard")
+
 # Ephemeral TMPDIR write/read must succeed
 with tempfile.NamedTemporaryFile("w+", delete=True) as tf:
     tf.write("ok-tmp")
