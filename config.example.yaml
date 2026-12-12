@@ -11,6 +11,14 @@ server:
   # 允许通过反向代理 / Tunnel 转发进来的公网 Host 域名白名单（留空时仅放行 localhost/127.0.0.1）
   # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_ALLOWED_HOSTS
   allowed_hosts: []
+  # 可选：受信任的反向代理 / Cloudflare Tunnel IP 或 CIDR 列表（留空时仅信任直连 RemoteAddr，忽略转发头防伪造）
+  # 例如 Docker 内网反代可设为 ["127.0.0.1", "172.16.0.0/12"]
+  # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_TRUSTED_PROXIES
+  trusted_proxies: []
+  # 可选：受信任代理透传真实客户端 IP 的 HTTP 头（默认在配置 trusted_proxies 后使用 "X-Forwarded-For"；
+  # Cloudflare Tunnel 推荐设为 "CF-Connecting-IP"）
+  # 环境变量覆盖: WORKSPACE_MCP_CLIENT_IP_HEADER
+  client_ip_header: ""
   # MCP Streamable HTTP 端点路径（默认 "/mcp"）
   mcp_path: "/mcp"
   # 健康检查端点路径（默认 "/healthz"，免鉴权）
@@ -386,6 +394,15 @@ subagent:
   docker_image: ""
   docker_binary: "docker"
   docker_container: "workspace-mcp-subagent-pi"
+  # 子代理 Docker 容器安全与资源限额（所有容器强制启用 --cap-drop=ALL 与 no-new-privileges；
+  # review 模式使用一次性 --read-only 容器且仅只读挂载目标单仓，dispatch 模式按目标单仓独立隔离挂载）
+  container:
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT
+    pids_limit: 256
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY
+    memory: "2g"
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS
+    cpus: "2.0"
   binary: "pi"
   # 默认模型与独立代码审查模型（留空则使用 pi 自身默认配置）
   # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_MODEL / WORKSPACE_MCP_SUBAGENT_PROVIDER_NAME

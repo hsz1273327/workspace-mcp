@@ -500,3 +500,29 @@ func TestExecutionPythonSandboxConfigValidationAndEnv(t *testing.T) {
 		t.Fatal("expected relative python_sandbox_extra_ro_paths entry to fail validation")
 	}
 }
+
+func TestTrustedProxiesAndSubagentContainerConfig(t *testing.T) {
+	cfg := Default()
+	if cfg.Subagent.Container.PidsLimit != 256 || cfg.Subagent.Container.Memory != "2g" || cfg.Subagent.Container.CPUs != "2.0" {
+		t.Fatalf("unexpected default subagent.container limits: %+v", cfg.Subagent.Container)
+	}
+
+	t.Setenv("WORKSPACE_MCP_TRUSTED_PROXIES", "127.0.0.1,172.16.0.0/12")
+	t.Setenv("WORKSPACE_MCP_CLIENT_IP_HEADER", "CF-Connecting-IP")
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT", "128")
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY", "1g")
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS", "1.5")
+	applyEnvOverrides(cfg)
+
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Server.ListenAddr = "127.0.0.1:8080"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid trusted_proxies + subagent.container config, got: %v", err)
+	}
+
+	cfg.Server.TrustedProxies = []string{"bad-cidr/99"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected invalid trusted_proxies CIDR to fail validation")
+	}
+}

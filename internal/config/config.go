@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -106,6 +107,8 @@ type PreviewConfig struct {
 type ServerConfig struct {
 	ListenAddr     string   `json:"listen_addr"`
 	AllowedHosts   []string `json:"allowed_hosts"`
+	TrustedProxies []string `json:"trusted_proxies"`
+	ClientIPHeader string   `json:"client_ip_header"`
 	MCPPath        string   `json:"mcp_path"`
 	HealthPath     string   `json:"health_path"`
 	TasksUIEnabled bool     `json:"tasks_ui_enabled"`
@@ -296,6 +299,7 @@ type SubagentConfig struct {
 	DockerImage        string                   `json:"docker_image"`
 	DockerBinary       string                   `json:"docker_binary"`
 	DockerContainer    string                   `json:"docker_container"`
+	Container          SubagentContainerConfig  `json:"container"`
 	Binary             string                   `json:"binary"`
 	Model              string                   `json:"model"`
 	ProviderName       string                   `json:"provider_name"`
@@ -313,6 +317,13 @@ type SubagentConfig struct {
 	FullReviewPrompt     string                   `json:"full_review_prompt"`
 	FullReviewPromptFile string                   `json:"full_review_prompt_file"`
 	ReviewHTTP           SubagentReviewHTTPConfig `json:"review_http"`
+}
+
+// SubagentContainerConfig configures Docker security & resource bounds for managed subagent containers.
+type SubagentContainerConfig struct {
+	PidsLimit int    `json:"pids_limit"`
+	Memory    string `json:"memory"`
+	CPUs      string `json:"cpus"`
 }
 
 // SubagentReviewHTTPConfig controls the optional standalone POST /v1/review HTTP endpoint
@@ -454,6 +465,11 @@ func Default() *Config {
 			Runtime:         "docker",
 			DockerBinary:    "docker",
 			DockerContainer: "workspace-mcp-subagent-pi",
+			Container: SubagentContainerConfig{
+				PidsLimit: 256,
+				Memory:    "2g",
+				CPUs:      "2.0",
+			},
 			Binary:          "pi",
 			APIKeyEnvs:      []string{},
 			DefaultTimeout:  Duration{Duration: 10 * time.Minute},
@@ -546,6 +562,12 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ALLOWED_HOSTS")); v != "" {
 		cfg.Server.AllowedHosts = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TRUSTED_PROXIES")); v != "" {
+		cfg.Server.TrustedProxies = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CLIENT_IP_HEADER")); v != "" {
+		cfg.Server.ClientIPHeader = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WORKSPACE_ROOT")); v != "" {
 		cfg.Workspace.Root = v
@@ -827,6 +849,17 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DOCKER_CONTAINER")); v != "" {
 		cfg.Subagent.DockerContainer = v
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Subagent.Container.PidsLimit = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY")); v != "" {
+		cfg.Subagent.Container.Memory = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS")); v != "" {
+		cfg.Subagent.Container.CPUs = v
+	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_BINARY")); v != "" {
 		cfg.Subagent.Binary = v
 	}
@@ -993,6 +1026,22 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid server.listen_addr %q: %w", c.Server.ListenAddr, err)
 	}
 
+	for _, rawProxy := range c.Server.TrustedProxies {
+		entry := strings.TrimSpace(rawProxy)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if _, err := netip.ParsePrefix(entry); err != nil {
+				return fmt.Errorf("invalid server.trusted_proxies CIDR %q: %w", entry, err)
+			}
+		} else if _, err := netip.ParseAddr(entry); err != nil {
+			return fmt.Errorf("invalid server.trusted_proxies IP %q: %w", entry, err)
+		}
+	}
+	if hdr := strings.TrimSpace(c.Server.ClientIPHeader); hdr != "" && strings.ContainsAny(hdr, "\r\n \t") {
+		return fmt.Errorf("invalid server.client_ip_header %q", c.Server.ClientIPHeader)
+	}
 	for _, allowedHost := range c.Server.AllowedHosts {
 		if err := validateAllowedHost(allowedHost); err != nil {
 			return fmt.Errorf("invalid server.allowed_hosts entry %q: %w", allowedHost, err)
@@ -2307,6 +2356,19 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		if db := strings.TrimSpace(s.DockerBinary); db != "" {
 			if strings.HasPrefix(db, "-") || strings.ContainsAny(db, "\r\n\x00") {
 				return fmt.Errorf("invalid subagent.docker_binary %q", s.DockerBinary)
+			}
+		}
+		if s.Container.PidsLimit < 0 {
+			return fmt.Errorf("subagent.container.pids_limit cannot be negative (%d)", s.Container.PidsLimit)
+		}
+		if mem := strings.TrimSpace(s.Container.Memory); mem != "" {
+			if strings.HasPrefix(mem, "-") || strings.ContainsAny(mem, " \t\r\n\x00") {
+				return fmt.Errorf("invalid subagent.container.memory %q", s.Container.Memory)
+			}
+		}
+		if cpus := strings.TrimSpace(s.Container.CPUs); cpus != "" {
+			if strings.HasPrefix(cpus, "-") || strings.ContainsAny(cpus, " \t\r\n\x00") {
+				return fmt.Errorf("invalid subagent.container.cpus %q", s.Container.CPUs)
 			}
 		}
 		if cn := strings.TrimSpace(s.DockerContainer); cn != "" {

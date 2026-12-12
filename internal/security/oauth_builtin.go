@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"html/template"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -84,6 +83,8 @@ type BuiltinOAuthOptions struct {
 	AccessTokenTTL             time.Duration
 	RefreshTokenTTL            time.Duration
 	StateFile                  string
+	TrustedProxies             []string
+	ClientIPHeader             string
 	Now                        func() time.Time
 }
 
@@ -169,6 +170,7 @@ type BuiltinOAuthServer struct {
 	accessTokenTTL   time.Duration
 	refreshTokenTTL  time.Duration
 	stateFile        string
+	ipResolver       *ClientIPResolver
 	nowFunc          func() time.Time
 
 	mu            sync.Mutex
@@ -348,6 +350,11 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 		scopes = []string{"mcp"}
 	}
 
+	ipResolver, err := NewClientIPResolver(opts.TrustedProxies, opts.ClientIPHeader)
+	if err != nil {
+		return nil, err
+	}
+
 	nowFunc := opts.Now
 	if nowFunc == nil {
 		nowFunc = time.Now
@@ -355,6 +362,7 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 
 	srv := &BuiltinOAuthServer{
 		publicURL:        publicURL,
+		ipResolver:       ipResolver,
 		resourceURL:      publicURL + mcpPath,
 		resourceMetaURL:  publicURL + wellKnownOAuthPR,
 		clients:          registeredClients,
@@ -534,7 +542,7 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 		return
 	}
 
-	clientIP := remoteIP(r)
+	clientIP := s.clientIP(r)
 	if s.isRateLimited(clientIP) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(builtinRateLimitWindow.Seconds())))
 		newCSRF, _ := s.issueCSRFCookie(w)
@@ -1341,12 +1349,11 @@ func hashTokenHex(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func remoteIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
+func (s *BuiltinOAuthServer) clientIP(r *http.Request) string {
+	if s != nil && s.ipResolver != nil {
+		return s.ipResolver.ClientIP(r)
 	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return extractRemoteHost(r.RemoteAddr)
 }
 
 func displayRedirectHost(raw string) string {

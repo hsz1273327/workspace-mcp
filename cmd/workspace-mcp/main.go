@@ -356,6 +356,8 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 				AccessTokenTTL:             bCfg.AccessTokenTTL.Duration,
 				RefreshTokenTTL:            bCfg.RefreshTokenTTL.Duration,
 				StateFile:                  bCfg.StateFile,
+				TrustedProxies:             cfg.Server.TrustedProxies,
+				ClientIPHeader:             cfg.Server.ClientIPHeader,
 			}
 			if len(bCfg.Clients) > 0 {
 				clientIDs := make([]string, 0, len(bCfg.Clients))
