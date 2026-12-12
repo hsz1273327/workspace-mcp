@@ -48,7 +48,7 @@ type compiledControlCLIPolicy struct {
 
 // Immutable built-in denylist entries that can never be removed by user configuration.
 var (
-	mandatoryDeniedGitLongFlags  = []string{"--git-dir", "--work-tree", "--config-env", "--exec-path"}
+	mandatoryDeniedGitLongFlags  = []string{"--git-dir", "--work-tree", "--config-env", "--exec-path", "--ext-diff"}
 	mandatoryDeniedGitShortFlags = []string{"-C", "-c"}
 	mandatoryDeniedGitSubcmds    = []string{"config"}
 )

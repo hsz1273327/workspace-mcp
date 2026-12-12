@@ -80,3 +80,42 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 		}
 	}
 }
+
+func TestInjectNoExtDiffWithLeadingGlobalFlags(t *testing.T) {
+	got := InjectNoExtDiff([]string{"--no-pager", "diff", "HEAD~1"})
+	want := []string{"--no-pager", "diff", "--no-ext-diff", "HEAD~1"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got[%d]=%q, want %q (full=%v)", i, got[i], want[i], got)
+		}
+	}
+
+	unchanged := InjectNoExtDiff([]string{"--no-pager", "status"})
+	if len(unchanged) != 2 || unchanged[0] != "--no-pager" || unchanged[1] != "status" {
+		t.Fatalf("unexpected mutation for non-diff subcommand: %v", unchanged)
+	}
+}
+
+func TestIsReadOnlyGitSubcommand(t *testing.T) {
+	cases := []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"status"}, true},
+		{[]string{"--no-pager", "diff"}, true},
+		{[]string{"-P", "log", "-n", "5"}, true},
+		{[]string{"branch", "-D", "feature"}, false},
+		{[]string{"tag", "v1.0.0"}, false},
+		{[]string{"commit", "-m", "msg"}, false},
+		{[]string{"push"}, false},
+		{[]string{"--", "status"}, false},
+	}
+	for _, tc := range cases {
+		if got := IsReadOnlyGitSubcommand(tc.args); got != tc.want {
+			t.Errorf("IsReadOnlyGitSubcommand(%v) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}

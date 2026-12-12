@@ -429,7 +429,7 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	taskID := fmt.Sprintf("cli-%d", m.seq.Add(1))
 	effectiveArgs := make([]string, 0, len(args)+20)
 	if trimmedCLI == "git" {
-		effectiveArgs = append(effectiveArgs, security.SafeGitArgs(false)...)
+		effectiveArgs = append(effectiveArgs, security.SafeGitArgs(security.IsReadOnlyGitSubcommand(args))...)
 		effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+resolvedDir)
 		if repoRoot != resolvedDir {
 			effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+repoRoot)
