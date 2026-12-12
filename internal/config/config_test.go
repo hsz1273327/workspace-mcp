@@ -493,4 +493,10 @@ func TestExecutionPythonSandboxConfigValidationAndEnv(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected invalid python_sandbox mode to fail validation")
 	}
+
+	cfg.Execution.PythonSandbox = "landlock"
+	cfg.Execution.PythonSandboxExtraROPaths = []string{"relative/path"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected relative python_sandbox_extra_ro_paths entry to fail validation")
+	}
 }

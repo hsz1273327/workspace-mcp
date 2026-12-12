@@ -218,6 +218,11 @@ func buildPythonLandlockSpec(pythonBin string, req LandlockPythonRequest) landlo
 		"/etc/passwd",
 		"/proc/self",
 	}
+	if pyEtc, globErr := filepath.Glob("/etc/python3*"); globErr == nil {
+		for _, p := range pyEtc {
+			roExecPaths = appendResolved(roExecPaths, p)
+		}
+	}
 	roExecPaths = appendResolved(roExecPaths, pythonBin)
 	for _, extra := range req.Config.ExtraROPaths {
 		roExecPaths = appendResolved(roExecPaths, extra)

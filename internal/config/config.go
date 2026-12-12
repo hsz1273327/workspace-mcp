@@ -1112,6 +1112,16 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("invalid execution.python_sandbox %q (must be landlock, auto, or off)", c.Execution.PythonSandbox)
 	}
+	for _, p := range c.Execution.PythonSandboxExtraROPaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" && !filepath.IsAbs(trimmed) {
+			return fmt.Errorf("execution.python_sandbox_extra_ro_paths entry %q must be an absolute path", p)
+		}
+	}
+	for _, p := range c.Execution.PythonSandboxExtraRWPaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" && !filepath.IsAbs(trimmed) {
+			return fmt.Errorf("execution.python_sandbox_extra_rw_paths entry %q must be an absolute path", p)
+		}
+	}
 	if err := validateCredentialsConfig(c.Credentials); err != nil {
 		return err
 	}
