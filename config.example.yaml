@@ -305,6 +305,21 @@ execution:
     # 额外追加拦截的 git 子命令（内置强制黑名单 config 不可删减，始终优先拦截；例如可追加 "push" 实现只读控制面 git）
     # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS
     extra_denied_git_subcommands: []
+  # 控制面 run_python 文件系统沙箱模式（Linux Landlock LSM，默认启用）:
+  #   - "landlock"（默认）: 在 Linux 内核（>= 5.13）上强制启用 Landlock 文件系统隔离，
+  #     仅允许读写当前仓库目录与本次调用专属临时目录，阻断 /proc/1/environ、/tmp/workspace-mcp-cred-*、
+  #     /certs/client、/etc/workspace-mcp、/var/lib/workspace-mcp、跨仓库目录及 /usr/local/bin；
+  #     若 Linux 内核不支持 Landlock 则 fail-closed 报错；macOS/Windows 会打印告警并直接执行。
+  #   - "auto": 内核支持 Landlock 时启用，不支持时打印告警并降级直跑。
+  #   - "off": 显式放行，跳过 Landlock 沙箱。
+  # 环境变量覆盖: WORKSPACE_MCP_PYTHON_SANDBOX
+  python_sandbox: "landlock"
+  # 可选：为 Landlock 沙箱追加只读/可执行白名单路径（例如自定义 Python/virtualenv 目录）
+  # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RO_PATHS
+  python_sandbox_extra_ro_paths: []
+  # 可选：为 Landlock 沙箱追加可读写白名单路径
+  # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RW_PATHS
+  python_sandbox_extra_rw_paths: []
 
 credentials:
   # 实例级控制面 CLI（git / gh / tea）启动凭据配置（生产推荐方式；所有 Token 仅通过 *_env 引用环境变量，严禁明文写入 YAML）

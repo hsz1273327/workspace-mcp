@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -527,5 +528,45 @@ func TestCleanExpiredBGTasks(t *testing.T) {
 	}
 	if len(mgr.ListBG()) != 0 {
 		t.Fatalf("expected 0 tasks after 48h cleanup")
+	}
+}
+
+func TestMain(m *testing.M) {
+	if security.MaybeRunLandlockHelper() {
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestRunPythonLandlockSandboxDefaultAndOptOut(t *testing.T) {
+	if security.LandlockABIVersion() < 1 {
+		t.Skip("Linux Landlock LSM unavailable on this host")
+	}
+
+	mgr, proj := newTestManager(t, 4)
+	outsideFile := filepath.Join(t.TempDir(), "outside_secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("SECRET_OUTSIDE_REPO"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default mode ("landlock"): reading outsideFile must fail with PermissionError.
+	blockedScript := fmt.Sprintf("try:\n    open(%q, 'r').read()\n    print('LEAKED')\nexcept PermissionError:\n    print('BLOCKED_OK')\n", outsideFile)
+	res, err := mgr.RunPython(context.Background(), proj, proj, blockedScript, 10*time.Second)
+	if err != nil {
+		t.Fatalf("RunPython(landlock) error: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.Output, "BLOCKED_OK") {
+		t.Fatalf("expected Landlock to block outside read, got: %+v", res)
+	}
+
+	// 2. Explicit opt-out ("off"): reading outsideFile succeeds.
+	mgr.limits.PythonSandbox.Mode = security.PythonSandboxOff
+	optOutScript := fmt.Sprintf("print(open(%q, 'r').read())", outsideFile)
+	resOff, err := mgr.RunPython(context.Background(), proj, proj, optOutScript, 10*time.Second)
+	if err != nil {
+		t.Fatalf("RunPython(off) error: %v", err)
+	}
+	if resOff.ExitCode != 0 || !strings.Contains(resOff.Output, "SECRET_OUTSIDE_REPO") {
+		t.Fatalf("expected opt-out mode to read outside file, got: %+v", resOff)
 	}
 }

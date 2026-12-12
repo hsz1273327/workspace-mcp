@@ -28,6 +28,10 @@ import (
 var version = "dev"
 
 func main() {
+	if security.MaybeRunLandlockHelper() {
+		return
+	}
+
 	var configPath string
 	var showVersion bool
 	flag.StringVar(&configPath, "config", os.Getenv("WORKSPACE_MCP_CONFIG"), "path to YAML or JSON config file")
@@ -87,6 +91,11 @@ func main() {
 			AllowedGitGlobalFlags:     cfg.Execution.ControlCLI.AllowedGitGlobalFlags,
 			ExtraDeniedGitFlags:       cfg.Execution.ControlCLI.ExtraDeniedGitFlags,
 			ExtraDeniedGitSubcommands: cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands,
+		},
+		PythonSandbox: security.PythonSandboxConfig{
+			Mode:         security.PythonSandboxMode(strings.ToLower(strings.TrimSpace(cfg.Execution.PythonSandbox))),
+			ExtraROPaths: cfg.Execution.PythonSandboxExtraROPaths,
+			ExtraRWPaths: cfg.Execution.PythonSandboxExtraRWPaths,
 		},
 	})
 
