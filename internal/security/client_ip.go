@@ -86,7 +86,8 @@ func (r *ClientIPResolver) ClientIP(req *http.Request) string {
 		for i := len(parts) - 1; i >= 0; i-- {
 			addr, ok := parseCanonicalAddr(parts[i])
 			if !ok {
-				continue
+				// Stop walking left on malformed entries so attacker-supplied left hops cannot be trusted.
+				break
 			}
 			if !hasFirstValid {
 				firstValid = addr
@@ -109,8 +110,9 @@ func (r *ClientIPResolver) ClientIP(req *http.Request) string {
 		if candidate == "" {
 			continue
 		}
-		if idx := strings.IndexByte(candidate, ','); idx >= 0 {
-			candidate = candidate[:idx]
+		if idx := strings.LastIndexByte(candidate, ','); idx >= 0 {
+			// If a proxy folded multiple header values with commas, prefer the rightmost proxy-appended IP.
+			candidate = candidate[idx+1:]
 		}
 		if addr, ok := parseCanonicalAddr(candidate); ok {
 			return addr.String()

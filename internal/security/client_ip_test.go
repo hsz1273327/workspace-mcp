@@ -69,6 +69,22 @@ func TestClientIPResolverTrustBoundaries(t *testing.T) {
 		t.Fatalf("expected fallback to peer IP 172.18.0.9 on malformed header, got %q", got)
 	}
 
+	// Comma-folded single-IP header (attacker spoofed left, proxy appended right) must pick rightmost IP.
+	reqFolded := httptest.NewRequest(http.MethodPost, "/oauth/authorize", nil)
+	reqFolded.RemoteAddr = "172.18.0.9:54322"
+	reqFolded.Header.Set("CF-Connecting-IP", "9.9.9.9, 203.0.113.88")
+	if got := cfRes.ClientIP(reqFolded); got != "203.0.113.88" {
+		t.Fatalf("expected rightmost folded CF-Connecting-IP 203.0.113.88, got %q", got)
+	}
+
+	// Malformed hop in XFF stops walking left so spoofed left-side IP is never trusted.
+	reqMalformedXFF := httptest.NewRequest(http.MethodPost, "/tasks/login", nil)
+	reqMalformedXFF.RemoteAddr = "172.18.0.5:55557"
+	reqMalformedXFF.Header.Set("X-Forwarded-For", "1.1.1.1, garbage-hop, 172.18.0.2")
+	if got := xffRes.ClientIP(reqMalformedXFF); got != "172.18.0.2" {
+		t.Fatalf("expected XFF parser to stop at malformed hop and return 172.18.0.2, got %q", got)
+	}
+
 	// 4. Invalid CIDR/IP rejected at construction time.
 	if _, err := NewClientIPResolver([]string{"not-a-cidr/99"}, ""); err == nil {
 		t.Fatal("expected invalid CIDR error")

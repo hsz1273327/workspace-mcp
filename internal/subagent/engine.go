@@ -281,7 +281,7 @@ func (e *Engine) BuildPiArgs(req RunRequest) ([]string, error) {
 	case ModeDispatch:
 		provider = firstNonEmpty(req.Provider, e.cfg.ProviderName)
 		model = firstNonEmpty(req.Model, e.cfg.Model)
-		sessionDir := strings.TrimSpace(e.cfg.SessionDir)
+		sessionDir := e.dispatchSessionDir(req.WorkDir)
 		sessionID := strings.TrimSpace(req.SessionID)
 		if sessionDir != "" {
 			args = append(args, "--session-dir", sessionDir)
@@ -343,10 +343,29 @@ func repoRootForWorkDir(workspaceRoot, workDir string) string {
 		return cleanWork
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) >= 2 && parts[0] == ReviewWorktreeDirName {
+		return filepath.Join(cleanWS, parts[0], parts[1])
+	}
 	if len(parts) >= 3 {
 		return filepath.Join(cleanWS, parts[0], parts[1], parts[2])
 	}
 	return cleanWork
+}
+
+func (e *Engine) dispatchSessionDir(workDir string) string {
+	sd := strings.TrimSpace(e.cfg.SessionDir)
+	if sd == "" {
+		return ""
+	}
+	if e.runtime != "docker" {
+		return sd
+	}
+	wd := strings.TrimSpace(workDir)
+	if wd == "" {
+		return sd
+	}
+	repoRoot := repoRootForWorkDir(e.workspaceRoot, wd)
+	return filepath.Join(sd, shortRepoHash(repoRoot))
 }
 
 func shortRepoHash(repoRoot string) string {
@@ -669,8 +688,11 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 	if repoRoot != "" {
 		runArgs = append(runArgs, "-v", repoRoot+":"+repoRoot+":rw")
 	}
-	if sd := strings.TrimSpace(e.cfg.SessionDir); sd != "" {
-		runArgs = append(runArgs, "-v", sd+":"+sd)
+	if sd := e.dispatchSessionDir(repoRoot); sd != "" {
+		if err := os.MkdirAll(sd, 0o700); err != nil {
+			return fmt.Errorf("create per-repo subagent session_dir %q: %w", sd, err)
+		}
+		runArgs = append(runArgs, "-v", sd+":"+sd+":rw")
 	}
 
 	// Pass only env var names via `-e NAME` and supply values via cmd.Env so API keys

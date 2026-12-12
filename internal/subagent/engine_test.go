@@ -359,6 +359,7 @@ exit 0
 			Memory:    "1g",
 			CPUs:      "1.5",
 		},
+		SessionDir:      filepath.Join(t.TempDir(), "sessions"),
 		Binary:          "pi",
 		DefaultTimeout:  config.Duration{Duration: 5 * time.Second},
 		MaxTimeout:      config.Duration{Duration: 10 * time.Second},
@@ -397,11 +398,38 @@ exit 0
 		t.Fatalf("subagent container must NEVER mount entire workspaceRoot, got log:\n%s", logStr)
 	}
 
+	// 3. ModeReview from a subdirectory inside a detached review worktree must mount the worktree root.
+	wtRoot := filepath.Join(wsRoot, ReviewWorktreeDirName, "rev-99-12345")
+	wtSub := filepath.Join(wtRoot, "pkg", "sub")
+	if err := os.MkdirAll(wtSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Run(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: wtSub,
+		Prompt:  "Review detached worktree subdir",
+	}); err != nil {
+		t.Fatalf("Run(review worktree subdir): %v", err)
+	}
+
+	logRaw, err = os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr = string(logRaw)
+
+	expectedRepoSessionDir := filepath.Join(eng.cfg.SessionDir, shortRepoHash(repoA))
+	if strings.Contains(logStr, "-v "+eng.cfg.SessionDir+":"+eng.cfg.SessionDir) {
+		t.Fatalf("dispatch container must NOT mount global shared session_dir, got log:\n%s", logStr)
+	}
+
 	for _, want := range []string{
 		"run --rm -i --name ws-pi-review-",
 		"--cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit 128 --memory 1g --cpus 1.5 --read-only --tmpfs /tmp:rw,nosuid,size=256m -v " + repoA + ":" + repoA + ":ro -w " + repoASub,
+		"-v " + wtRoot + ":" + wtRoot + ":ro -w " + wtSub,
 		"run -d --name ws-pi-dispatch-",
-		"--cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit 128 --memory 1g --cpus 1.5 -v " + repoA + ":" + repoA + ":rw",
+		"--cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit 128 --memory 1g --cpus 1.5 -v " + repoA + ":" + repoA + ":rw -v " + expectedRepoSessionDir + ":" + expectedRepoSessionDir + ":rw",
+		"--session-dir " + expectedRepoSessionDir,
 	} {
 		if !strings.Contains(logStr, want) {
 			t.Fatalf("expected docker args %q not found in log:\n%s", want, logStr)
