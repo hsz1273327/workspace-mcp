@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -170,7 +171,7 @@ func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exe
 		return nil, fmt.Errorf("marshal landlock exec spec: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, selfExe, LandlockExecFlag)
+	cmd := exec.CommandContext(ctx, selfExe, LandlockExecFlag, "--", "python3", "-c", req.Script)
 	cmd.Dir = req.WorkDir
 	cmd.Env = append(env, landlockSpecEnv+"="+string(rawSpec))
 	return cmd, nil
@@ -224,7 +225,6 @@ func buildPythonLandlockSpec(pythonBin string, req LandlockPythonRequest) landlo
 
 	return landlockExecSpec{
 		TargetBinary: pythonBin,
-		Args:         []string{"python3", "-c", req.Script},
 		RWPaths:      dedupeStrings(rwPaths),
 		ROExecPaths:  dedupeStrings(roExecPaths),
 		DevRWFiles:   []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
@@ -256,6 +256,11 @@ func MaybeRunLandlockHelper() bool {
 		return false
 	}
 
+	// Pin this goroutine to its OS thread so PR_SET_NO_NEW_PRIVS,
+	// landlock_restrict_self, and syscall.Exec are guaranteed to execute
+	// on the exact same kernel thread (Landlock is applied per thread).
+	runtime.LockOSThread()
+
 	raw := os.Getenv(landlockSpecEnv)
 	if raw == "" {
 		fmt.Fprintln(os.Stderr, "landlock helper error: missing exec spec")
@@ -266,10 +271,11 @@ func MaybeRunLandlockHelper() bool {
 		fmt.Fprintf(os.Stderr, "landlock helper error: invalid exec spec: %v\n", err)
 		os.Exit(126)
 	}
-	if spec.TargetBinary == "" || len(spec.Args) == 0 {
-		fmt.Fprintln(os.Stderr, "landlock helper error: empty target binary or args")
+	if spec.TargetBinary == "" || len(os.Args) < 4 || os.Args[2] != "--" {
+		fmt.Fprintln(os.Stderr, "landlock helper error: empty target binary or missing argv after --")
 		os.Exit(126)
 	}
+	targetArgs := os.Args[3:]
 
 	if err := applyLandlockRuleset(spec); err != nil {
 		fmt.Fprintf(os.Stderr, "landlock helper error: %v\n", err)
@@ -277,7 +283,7 @@ func MaybeRunLandlockHelper() bool {
 	}
 
 	cleanedEnv := stripLandlockSpecEnv(os.Environ())
-	if err := syscall.Exec(spec.TargetBinary, spec.Args, cleanedEnv); err != nil {
+	if err := syscall.Exec(spec.TargetBinary, targetArgs, cleanedEnv); err != nil {
 		fmt.Fprintf(os.Stderr, "landlock helper exec %q failed: %v\n", spec.TargetBinary, err)
 		os.Exit(126)
 	}

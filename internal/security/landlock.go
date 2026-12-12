@@ -61,7 +61,6 @@ type LandlockPythonRequest struct {
 
 type landlockExecSpec struct {
 	TargetBinary string   `json:"target_binary"`
-	Args         []string `json:"args"`
 	RWPaths      []string `json:"rw_paths"`
 	ROExecPaths  []string `json:"ro_exec_paths"`
 	DevRWFiles   []string `json:"dev_rw_files"`
