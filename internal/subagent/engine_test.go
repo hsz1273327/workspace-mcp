@@ -425,7 +425,7 @@ exit 0
 
 	for _, want := range []string{
 		"run --rm -i --name ws-pi-review-",
-		"--cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit 128 --memory 1g --cpus 1.5 --read-only --tmpfs /tmp:rw,nosuid,size=256m -v " + repoA + ":" + repoA + ":ro -w " + repoASub,
+		"--cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit 128 --memory 1g --cpus 1.5 --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m -v " + repoA + ":" + repoA + ":ro -w " + repoASub,
 		"-v " + wtRoot + ":" + wtRoot + ":ro -w " + wtSub,
 		"run -d --name ws-pi-dispatch-",
 		"--cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit 128 --memory 1g --cpus 1.5 -v " + repoA + ":" + repoA + ":rw -v " + expectedRepoSessionDir + ":" + expectedRepoSessionDir + ":rw",

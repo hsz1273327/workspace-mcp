@@ -94,9 +94,10 @@ func main() {
 			ExtraDeniedGitSubcommands: cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands,
 		},
 		PythonSandbox: security.PythonSandboxConfig{
-			Mode:         security.PythonSandboxMode(strings.ToLower(strings.TrimSpace(cfg.Execution.PythonSandbox))),
-			ExtraROPaths: cfg.Execution.PythonSandboxExtraROPaths,
-			ExtraRWPaths: cfg.Execution.PythonSandboxExtraRWPaths,
+			Mode:            security.PythonSandboxMode(strings.ToLower(strings.TrimSpace(cfg.Execution.PythonSandbox))),
+			ExtraROPaths:    cfg.Execution.PythonSandboxExtraROPaths,
+			ExtraRWPaths:    cfg.Execution.PythonSandboxExtraRWPaths,
+			BlockTCPConnect: cfg.Execution.PythonSandboxBlockTCP,
 		},
 	})
 

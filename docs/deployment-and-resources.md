@@ -476,4 +476,8 @@ docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(
    - 建议取消注释并按宿主机规格为 `dind` 服务配置 `mem_limit`、`cpus` 与 `pids_limit`（如 `4g` / `4.0` / `1024`），防止失控编译或 fork 炸弹拖垮宿主机。
 3. **鉴权与接口默认加固**：
    - 显式配置 `auth.oauth.builtin.signing_secret_env` 时长度不得少于 **32 字节**（256 bit），否则启动直接报错退出；管理员密码若短于 12 字符或命中常见占位符（如 `changeme`），启动会输出告警日志。
-   - 可选 `POST /v1/review` 接口内置可配并发上限 `subagent.review_http.max_concurrent`（默认 `2`，超限返回 `503`）与单 IP 限流 `subagent.review_http.rate_limit_per_min`（默认 `10/min`，超限返回 `429`）。
+   - 可选 `POST /v1/review` 接口在 Bearer 令牌校验**之前**即执行单 IP 滑动窗口限流 `subagent.review_http.rate_limit_per_min`（默认 `10/min`，超限返回 `429`，直接拦截未认证暴力探测），并内置可配并发上限 `subagent.review_http.max_concurrent`（默认 `2`，超限返回 `503`）。
+4. **Landlock 信号/网络隔离与宿主机 `yama.ptrace_scope`**：
+   - 在 Linux >= 6.12（Landlock ABI >= 6）上，控制面 `DirectExecutor` 沙箱会自动启用 `LANDLOCK_SCOPE_SIGNAL` 与 `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`，阻断沙箱子进程向 PID 1（`workspace-mcp`）发送信号或连接抽象 Unix Socket。
+   - 如控制面直跑命令无需访问外部网络，可在 Linux >= 6.7（Landlock ABI >= 4）上开启 `execution.python_sandbox_block_tcp: true`（或环境变量 `WORKSPACE_MCP_PYTHON_SANDBOX_BLOCK_TCP=true`），在内核层拦截沙箱进程发起的一切出站 TCP 连接（防止对 `rclone`/`valkey`/`dind` 等内网 Sidecar 的 SSRF）。
+   - **裸机 Linux `systemd` 部署建议**：在非容器化宿主机上建议确认 `kernel.yama.ptrace_scope >= 1`（例如在 `/etc/sysctl.d/99-workspace-mcp.conf` 中写入 `kernel.yama.ptrace_scope = 1` 并执行 `sysctl --system`），防止同 UID 沙箱子进程通过 `ptrace` 附加父进程 `workspace-mcp`。

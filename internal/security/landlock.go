@@ -28,11 +28,12 @@ const (
 	PythonSandboxOff PythonSandboxMode = "off"
 )
 
-// PythonSandboxConfig configures filesystem confinement for control-plane run_python.
+// PythonSandboxConfig configures Linux Landlock confinement for control-plane DirectExecutor commands.
 type PythonSandboxConfig struct {
-	Mode         PythonSandboxMode
-	ExtraROPaths []string
-	ExtraRWPaths []string
+	Mode            PythonSandboxMode
+	ExtraROPaths    []string
+	ExtraRWPaths    []string
+	BlockTCPConnect bool
 }
 
 // NormalizePythonSandboxMode validates and normalizes a raw mode string (empty defaults to "landlock").
@@ -72,11 +73,13 @@ type LandlockCommandRequest struct {
 }
 
 type landlockExecSpec struct {
-	TargetBinary string   `json:"target_binary"`
-	RWPaths      []string `json:"rw_paths"`
-	ROExecPaths  []string `json:"ro_exec_paths"`
-	DevRWFiles   []string `json:"dev_rw_files"`
-	AllowRWExec  bool     `json:"allow_rw_exec,omitempty"`
+	TargetBinary    string   `json:"target_binary"`
+	RWPaths         []string `json:"rw_paths"`
+	ROExecPaths     []string `json:"ro_exec_paths"`
+	DevRWFiles      []string `json:"dev_rw_files"`
+	AllowRWExec     bool     `json:"allow_rw_exec,omitempty"`
+	BlockTCPConnect bool     `json:"block_tcp_connect,omitempty"`
+	RequireTCPBlock bool     `json:"require_tcp_block,omitempty"`
 }
 
 func withTempDirEnv(env []string, tempDir string) []string {

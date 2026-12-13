@@ -5,6 +5,7 @@ package security
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -222,5 +223,153 @@ echo "BASH_SANDBOX_OK"
 		!strings.Contains(string(out), "TMP_EXEC_OK") ||
 		!strings.Contains(string(out), "BASH_SANDBOX_OK") {
 		t.Fatalf("unexpected sandboxed bash output: %s", string(out))
+	}
+}
+
+
+func TestBuildLandlockRulesetAttrByABI(t *testing.T) {
+	cases := []struct {
+		name       string
+		abi        int
+		blockTCP   bool
+		wantSize   uintptr
+		wantNet    uint64
+		wantScoped uint64
+	}{
+		{name: "abi1-default", abi: 1, blockTCP: false, wantSize: 8, wantNet: 0, wantScoped: 0},
+		{name: "abi3-blocktcp-ignored", abi: 3, blockTCP: true, wantSize: 8, wantNet: 0, wantScoped: 0},
+		{name: "abi4-default", abi: 4, blockTCP: false, wantSize: 16, wantNet: 0, wantScoped: 0},
+		{name: "abi4-blocktcp", abi: 4, blockTCP: true, wantSize: 16, wantNet: landlockAccessNetConnectTCP, wantScoped: 0},
+		{name: "abi5-blocktcp", abi: 5, blockTCP: true, wantSize: 16, wantNet: landlockAccessNetConnectTCP, wantScoped: 0},
+		{name: "abi6-default-auto-scope", abi: 6, blockTCP: false, wantSize: 24, wantNet: 0, wantScoped: landlockScopeAbstractUnixSocket | landlockScopeSignal},
+		{name: "abi6-blocktcp-and-scope", abi: 6, blockTCP: true, wantSize: 24, wantNet: landlockAccessNetConnectTCP, wantScoped: landlockScopeAbstractUnixSocket | landlockScopeSignal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attr, size := buildLandlockRulesetAttr(tc.abi, tc.blockTCP)
+			if size != tc.wantSize {
+				t.Fatalf("abi=%d size=%d want=%d", tc.abi, size, tc.wantSize)
+			}
+			if attr.handledAccessFS != handledAccessForABI(tc.abi) {
+				t.Fatalf("abi=%d handledAccessFS=%#x want=%#x", tc.abi, attr.handledAccessFS, handledAccessForABI(tc.abi))
+			}
+			if attr.handledAccessNet != tc.wantNet {
+				t.Fatalf("abi=%d handledAccessNet=%#x want=%#x", tc.abi, attr.handledAccessNet, tc.wantNet)
+			}
+			if attr.scoped != tc.wantScoped {
+				t.Fatalf("abi=%d scoped=%#x want=%#x", tc.abi, attr.scoped, tc.wantScoped)
+			}
+		})
+	}
+}
+
+func TestPrepareLandlockCommandOptionalTCPBlockAndABIV6Scope(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available in PATH")
+	}
+	abi := LandlockABIVersion()
+	if abi < 4 {
+		t.Skipf("Linux kernel Landlock ABI=%d < 4; skipping live TCP/scope confinement test", abi)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback tcp: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "repo")
+	tempDir := filepath.Join(root, "tmp")
+	for _, d := range []string{repoDir, tempDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Default (BlockTCPConnect: false) allows TCP connect to loopback.
+	allowScript := fmt.Sprintf(`
+import socket
+s = socket.create_connection(("127.0.0.1", %d), timeout=2)
+s.close()
+print("TCP_ALLOWED")
+`, tcpAddr.Port)
+	cmdAllow, err := PrepareLandlockPython(context.Background(), LandlockPythonRequest{
+		Config:   PythonSandboxConfig{Mode: PythonSandboxLandlock, BlockTCPConnect: false},
+		RepoRoot: repoDir,
+		WorkDir:  repoDir,
+		TempDir:  tempDir,
+		Script:   allowScript,
+		Env:      os.Environ(),
+	})
+	if err != nil {
+		t.Fatalf("PrepareLandlockPython(tcp allow): %v", err)
+	}
+	outAllow, err := cmdAllow.CombinedOutput()
+	if err != nil || !strings.Contains(string(outAllow), "TCP_ALLOWED") {
+		t.Fatalf("expected TCP allowed by default, err=%v out=%s", err, string(outAllow))
+	}
+
+	// 2. BlockTCPConnect: true denies outbound TCP connect with PermissionError (EACCES).
+	blockScript := fmt.Sprintf(`
+import socket
+try:
+    s = socket.create_connection(("127.0.0.1", %d), timeout=2)
+    s.close()
+    raise SystemExit("FAIL: outbound TCP connect was allowed")
+except PermissionError:
+    print("TCP_BLOCKED")
+`, tcpAddr.Port)
+	cmdBlock, err := PrepareLandlockPython(context.Background(), LandlockPythonRequest{
+		Config:   PythonSandboxConfig{Mode: PythonSandboxLandlock, BlockTCPConnect: true},
+		RepoRoot: repoDir,
+		WorkDir:  repoDir,
+		TempDir:  tempDir,
+		Script:   blockScript,
+		Env:      os.Environ(),
+	})
+	if err != nil {
+		t.Fatalf("PrepareLandlockPython(tcp block): %v", err)
+	}
+	outBlock, err := cmdBlock.CombinedOutput()
+	if err != nil || !strings.Contains(string(outBlock), "TCP_BLOCKED") {
+		t.Fatalf("expected outbound TCP connect blocked, err=%v out=%s", err, string(outBlock))
+	}
+
+	// 3. On Landlock ABI >= 6 (Linux >= 6.12), LANDLOCK_SCOPE_SIGNAL blocks signaling parent PID.
+	if abi >= 6 {
+		sigScript := fmt.Sprintf(`
+import os
+try:
+    os.kill(%d, 0)
+    raise SystemExit("FAIL: signaling parent PID outside Landlock domain was allowed")
+except PermissionError:
+    print("SIGNAL_SCOPED")
+`, os.Getpid())
+		cmdSig, err := PrepareLandlockPython(context.Background(), LandlockPythonRequest{
+			Config:   PythonSandboxConfig{Mode: PythonSandboxLandlock},
+			RepoRoot: repoDir,
+			WorkDir:  repoDir,
+			TempDir:  tempDir,
+			Script:   sigScript,
+			Env:      os.Environ(),
+		})
+		if err != nil {
+			t.Fatalf("PrepareLandlockPython(abi6 signal): %v", err)
+		}
+		outSig, err := cmdSig.CombinedOutput()
+		if err != nil || !strings.Contains(string(outSig), "SIGNAL_SCOPED") {
+			t.Fatalf("expected ABI v6 signal scope to block parent signal, err=%v out=%s", err, string(outSig))
+		}
 	}
 }

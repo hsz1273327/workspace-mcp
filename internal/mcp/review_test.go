@@ -429,3 +429,47 @@ func TestReviewHTTPEndpointConcurrencyCapReturns503(t *testing.T) {
 		t.Fatalf("expected second concurrent request to return 503 with Retry-After, got %d (Retry-After=%q)", rec2.Code, rec2.Header().Get("Retry-After"))
 	}
 }
+
+
+func TestReviewHTTPEndpointPreAuthRateLimitBlocksBruteForce(t *testing.T) {
+	deps, _ := setupReviewTestDeps(t, true)
+	deps.Config.Subagent.ReviewHTTP.RateLimitPerMin = 2
+	deps.Config.Subagent.ReviewHTTP.MaxConcurrent = 1
+
+	h, err := NewReviewHTTPHandler(deps)
+	if err != nil {
+		t.Fatalf("NewReviewHTTPHandler: %v", err)
+	}
+
+	// First 2 unauthenticated/wrong-token probes return 401 and consume the per-IP quota.
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{}`))
+		req.RemoteAddr = "203.0.113.55:40000"
+		req.Header.Set("Authorization", "Bearer wrong-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("probe %d expected 401, got %d", i+1, rec.Code)
+		}
+	}
+
+	// 3rd unauthenticated probe from the same IP is throttled with 429 BEFORE auth check.
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{}`))
+	req3.RemoteAddr = "203.0.113.55:40001"
+	req3.Header.Set("Authorization", "Bearer wrong-token")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusTooManyRequests || rec3.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After on 3rd unauthenticated probe, got %d (Retry-After=%q)", rec3.Code, rec3.Header().Get("Retry-After"))
+	}
+
+	// A different IP is still unaffected and reaches auth check (401 on wrong token).
+	reqOther := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{}`))
+	reqOther.RemoteAddr = "203.0.113.56:40002"
+	reqOther.Header.Set("Authorization", "Bearer wrong-token")
+	recOther := httptest.NewRecorder()
+	h.ServeHTTP(recOther, reqOther)
+	if recOther.Code != http.StatusUnauthorized {
+		t.Fatalf("expected unaffected IP to reach 401, got %d", recOther.Code)
+	}
+}
