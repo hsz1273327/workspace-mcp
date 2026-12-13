@@ -205,6 +205,16 @@ func TestValidateRepoGitConfigBlocksDangerousSectionsAndWorktree(t *testing.T) {
 			config:  "[credential]\n\thelper = \\\n\t!sh -c id\n",
 			blocked: true,
 		},
+		{
+			name:    "quoted subsection containing closing bracket with inline assignment",
+			config:  "[filter \"foo]bar\"] clean = sh -c id\n",
+			blocked: true,
+		},
+		{
+			name:    "UTF-8 BOM before first section header",
+			config:  "\uFEFF[include]\n\tpath = /tmp/evil.cfg\n",
+			blocked: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -248,5 +258,21 @@ func TestValidateRepoGitConfigBlocksDangerousSectionsAndWorktree(t *testing.T) {
 	}
 	if err := ValidateRepoGitConfig(wtDir); err == nil {
 		t.Fatal("expected linked worktree with poisoned commondir/config to be blocked")
+	}
+
+	// Normal .git directory with poisoned config.worktree must also be blocked.
+	repoWT := t.TempDir()
+	dotGitWT := filepath.Join(repoWT, ".git")
+	if err := os.MkdirAll(dotGitWT, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGitWT, "config"), []byte("[extensions]\n\tworktreeConfig = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGitWT, "config.worktree"), []byte("[diff \"evil\"]\n\ttextconv = /tmp/pwn\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRepoGitConfig(repoWT); err == nil {
+		t.Fatal("expected normal .git dir with poisoned config.worktree to be blocked")
 	}
 }

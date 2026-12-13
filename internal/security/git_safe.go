@@ -125,7 +125,10 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 		info, err := os.Stat(dotGit)
 		if err == nil {
 			if info.IsDir() {
-				return existingPaths(filepath.Join(dotGit, "config")), nil
+				return existingPaths(
+					filepath.Join(dotGit, "config"),
+					filepath.Join(dotGit, "config.worktree"),
+				), nil
 			}
 			// Linked worktree or submodule: .git is a regular file containing "gitdir: <path>"
 			raw, readErr := os.ReadFile(dotGit)
@@ -207,14 +210,19 @@ func scanGitConfigFile(cfgPath string) error {
 	scanner.Buffer(make([]byte, 0, 64*1024), maxGitConfigScanBytes+1)
 
 	currentSection := ""
+	firstLine := true
 	var pending strings.Builder
 	processLine := func(rawLine string) error {
+		if firstLine {
+			rawLine = strings.TrimPrefix(rawLine, "\uFEFF")
+			firstLine = false
+		}
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			return nil
 		}
 		if strings.HasPrefix(line, "[") {
-			end := strings.IndexByte(line, ']')
+			end := findSectionHeaderEnd(line)
 			if end < 0 {
 				return nil
 			}
@@ -318,4 +326,35 @@ func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// findSectionHeaderEnd finds the closing ']' of a Git config section header,
+// ignoring ']' characters inside double-quoted subsection names (and escaped quotes).
+func findSectionHeaderEnd(line string) int {
+	inQuotes := false
+	escaped := false
+	for i := 1; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuotes = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuotes = true
+			continue
+		}
+		if ch == ']' {
+			return i
+		}
+	}
+	return -1
 }
