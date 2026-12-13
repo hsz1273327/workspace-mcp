@@ -160,3 +160,33 @@ func TestCloneRepoValidationAndAllowlist(t *testing.T) {
 		t.Fatal("expected negative depth to be rejected")
 	}
 }
+
+
+func TestCloneRepoBackgroundEnforcesAllowedProjectsBeforeStartingTask(t *testing.T) {
+	root := t.TempDir()
+	guard, err := security.NewPathGuard(root, []string{"github.com/allowed/repo"})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	out := security.NewOutputProcessor(t.TempDir(), 32768, nil)
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), out, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         2,
+		MaxRetainedBGTasks: 5,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+	})
+	t.Cleanup(mgr.Shutdown)
+
+	_, err = mgr.CloneRepoWithOptions(context.Background(), CloneRepoOptions{
+		URL:        "https://github.com/forbidden/repo.git",
+		Background: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "not in allowed_projects") {
+		t.Fatalf("expected allowed_projects rejection for background clone, got: %v", err)
+	}
+	if tasks := mgr.ListBG(); len(tasks) != 0 {
+		t.Fatalf("expected zero background tasks created on rejected clone, got %d", len(tasks))
+	}
+}

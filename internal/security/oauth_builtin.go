@@ -26,6 +26,11 @@ import (
 )
 
 const (
+	// MinSigningSecretBytes enforces at least 256 bits of entropy for explicit HMAC signing secrets.
+	MinSigningSecretBytes = 32
+	// MinRecommendedPasswordRunes is the recommended minimum length for admin/dashboard passwords.
+	MinRecommendedPasswordRunes = 12
+
 	builtinOAuthSubject    = "owner"
 	builtinAuthCodeTTL     = 60 * time.Second
 	builtinCSRFTokenBytes  = 32
@@ -324,11 +329,13 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 	signingSecret := append([]byte(nil), opts.SigningSecret...)
 	ephemeral := false
 	if len(signingSecret) == 0 {
-		signingSecret = make([]byte, 32)
+		signingSecret = make([]byte, MinSigningSecretBytes)
 		if _, err := rand.Read(signingSecret); err != nil {
 			return nil, fmt.Errorf("generate ephemeral signing secret: %w", err)
 		}
 		ephemeral = true
+	} else if len(signingSecret) < MinSigningSecretBytes {
+		return nil, fmt.Errorf("built-in OAuth signing_secret must be at least %d bytes (got %d)", MinSigningSecretBytes, len(signingSecret))
 	}
 
 	accessTTL := opts.AccessTokenTTL
@@ -1400,4 +1407,28 @@ func writeOAuthTokenError(w http.ResponseWriter, status int, errCode, errDesc st
 		"error":             errCode,
 		"error_description": errDesc,
 	})
+}
+
+// CheckWeakPassword inspects a plaintext password for obviously weak or placeholder values
+// so startup logs can warn operators without breaking existing deployments.
+func CheckWeakPassword(password string) (bool, string) {
+	trimmed := strings.TrimSpace(password)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "sha256:") || strings.HasPrefix(lower, "pbkdf2-sha256:") {
+		return false, ""
+	}
+	switch lower {
+	case "password", "admin", "secret", "changeme", "change-me", "change_me",
+		"replace-me", "replace_me", "default", "test", "letmein", "qwerty",
+		"123456", "12345678", "1234567890", "123456789012", "workspace-mcp",
+		"your-password-here", "your-admin-password":
+		return true, "matches a common weak or placeholder password"
+	}
+	if strings.Contains(lower, "changeme") || strings.Contains(lower, "replace-me") || strings.Contains(lower, "change-me") {
+		return true, "contains a placeholder token (e.g. changeme / replace-me)"
+	}
+	if len([]rune(password)) < MinRecommendedPasswordRunes {
+		return true, fmt.Sprintf("shorter than %d characters", MinRecommendedPasswordRunes)
+	}
+	return false, ""
 }

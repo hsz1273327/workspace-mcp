@@ -329,9 +329,11 @@ type SubagentContainerConfig struct {
 // SubagentReviewHTTPConfig controls the optional standalone POST /v1/review HTTP endpoint
 // hosted on workspace-mcp for direct GitHub Actions / Gitea Actions CI integration.
 type SubagentReviewHTTPConfig struct {
-	Enabled        bool   `json:"enabled"`
-	Path           string `json:"path"`
-	BearerTokenEnv string `json:"bearer_token_env"`
+	Enabled         bool   `json:"enabled"`
+	Path            string `json:"path"`
+	BearerTokenEnv  string `json:"bearer_token_env"`
+	MaxConcurrent   int    `json:"max_concurrent"`
+	RateLimitPerMin int    `json:"rate_limit_per_min"`
 }
 
 // LoggingConfig configures log verbosity and task log persistence directory.
@@ -478,8 +480,10 @@ func Default() *Config {
 			ReviewEnabled:   true,
 			DispatchEnabled: true,
 			ReviewHTTP: SubagentReviewHTTPConfig{
-				Enabled: false,
-				Path:    "/v1/review",
+				Enabled:         false,
+				Path:            "/v1/review",
+				MaxConcurrent:   2,
+				RateLimitPerMin: 10,
 			},
 		},
 		Logging: LoggingConfig{
@@ -928,6 +932,16 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV")); v != "" {
 		cfg.Subagent.ReviewHTTP.BearerTokenEnv = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Subagent.ReviewHTTP.MaxConcurrent = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Subagent.ReviewHTTP.RateLimitPerMin = n
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_DIR")); v != "" {
 		cfg.Logging.TaskLogDir = v
@@ -2453,6 +2467,12 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		}
 		if path == strings.TrimSpace(srv.MCPPath) || path == strings.TrimSpace(srv.HealthPath) {
 			return fmt.Errorf("subagent.review_http.path %q conflicts with server endpoint path", path)
+		}
+		if s.ReviewHTTP.MaxConcurrent < 0 {
+			return fmt.Errorf("subagent.review_http.max_concurrent cannot be negative (%d)", s.ReviewHTTP.MaxConcurrent)
+		}
+		if s.ReviewHTTP.RateLimitPerMin < 0 {
+			return fmt.Errorf("subagent.review_http.rate_limit_per_min cannot be negative (%d)", s.ReviewHTTP.RateLimitPerMin)
 		}
 	}
 	return nil

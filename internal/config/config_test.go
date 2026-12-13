@@ -526,3 +526,29 @@ func TestTrustedProxiesAndSubagentContainerConfig(t *testing.T) {
 		t.Fatal("expected invalid trusted_proxies CIDR to fail validation")
 	}
 }
+
+
+func TestSubagentReviewHTTPLimitsConfig(t *testing.T) {
+	cfg := Default()
+	if cfg.Subagent.ReviewHTTP.MaxConcurrent != 2 || cfg.Subagent.ReviewHTTP.RateLimitPerMin != 10 {
+		t.Fatalf("unexpected default review_http limits: %+v", cfg.Subagent.ReviewHTTP)
+	}
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT", "4")
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN", "20")
+	applyEnvOverrides(cfg)
+	if cfg.Subagent.ReviewHTTP.MaxConcurrent != 4 || cfg.Subagent.ReviewHTTP.RateLimitPerMin != 20 {
+		t.Fatalf("unexpected env-overridden review_http limits: %+v", cfg.Subagent.ReviewHTTP)
+	}
+
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Server.ListenAddr = "127.0.0.1:8080"
+	cfg.Subagent.Enabled = true
+	cfg.Subagent.Runtime = "direct"
+	cfg.Subagent.ReviewHTTP.Enabled = true
+	cfg.Subagent.ReviewHTTP.BearerTokenEnv = "TEST_REVIEW_TOKEN"
+	cfg.Subagent.ReviewHTTP.MaxConcurrent = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected negative review_http.max_concurrent to fail validation")
+	}
+}

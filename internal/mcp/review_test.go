@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -327,5 +328,104 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 	h.ServeHTTP(rec, reqBadMode)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid mode, got %d", rec.Code)
+	}
+}
+
+
+func TestReviewHTTPEndpointRateLimitAndConcurrencyCap(t *testing.T) {
+	deps, _ := setupReviewTestDeps(t, true)
+	deps.Config.Subagent.ReviewHTTP.RateLimitPerMin = 2
+	deps.Config.Subagent.ReviewHTTP.MaxConcurrent = 1
+
+	h, err := NewReviewHTTPHandler(deps)
+	if err != nil {
+		t.Fatalf("NewReviewHTTPHandler: %v", err)
+	}
+
+	// 1. Per-IP rate limit: first 2 requests pass rate limiter (even if body is invalid JSON -> 400), 3rd returns 429.
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{bad-json`))
+		req.RemoteAddr = "198.51.100.10:12345"
+		req.Header.Set("Authorization", "Bearer ci-secret-token-85")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("attempt %d expected 400 (past rate limiter), got %d", i+1, rec.Code)
+		}
+	}
+
+	reqRateLimited := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{}`))
+	reqRateLimited.RemoteAddr = "198.51.100.10:12346"
+	reqRateLimited.Header.Set("Authorization", "Bearer ci-secret-token-85")
+	recRL := httptest.NewRecorder()
+	h.ServeHTTP(recRL, reqRateLimited)
+	if recRL.Code != http.StatusTooManyRequests || recRL.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got %d (Retry-After=%q)", recRL.Code, recRL.Header().Get("Retry-After"))
+	}
+
+	// Different IP is not affected by the first IP's rate limit.
+	reqOtherIP := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{bad-json`))
+	reqOtherIP.RemoteAddr = "198.51.100.20:12347"
+	reqOtherIP.Header.Set("Authorization", "Bearer ci-secret-token-85")
+	recOther := httptest.NewRecorder()
+	h.ServeHTTP(recOther, reqOtherIP)
+	if recOther.Code != http.StatusBadRequest {
+		t.Fatalf("expected second IP to pass rate limiter (400), got %d", recOther.Code)
+	}
+}
+
+
+func TestReviewHTTPEndpointConcurrencyCapReturns503(t *testing.T) {
+	deps, _ := setupReviewTestDeps(t, true)
+	// Replace mock pi script with a slow script so the first request holds the single concurrency slot.
+	slowPi := filepath.Join(t.TempDir(), "slow-pi.sh")
+	script := "#!/bin/sh\nsleep 0.4\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"APPROVE\"}],\"stopReason\":\"stop\"}}\n'\n"
+	if err := os.WriteFile(slowPi, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deps.Config.Subagent.Binary = slowPi
+	deps.Config.Subagent.ReviewHTTP.MaxConcurrent = 1
+	deps.Config.Subagent.ReviewHTTP.RateLimitPerMin = 10
+	eng, err := subagent.NewEngine(deps.Config.Subagent, deps.Config.Workspace.Root, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	deps.Subagent = eng
+
+	h, err := NewReviewHTTPHandler(deps)
+	if err != nil {
+		t.Fatalf("NewReviewHTTPHandler: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	firstCode := 0
+	firstStarted := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"mode":"full","project":"github.com/acme/demo","fetch":false}`))
+		req.RemoteAddr = "198.51.100.30:1111"
+		req.Header.Set("Authorization", "Bearer ci-secret-token-85")
+		rec := httptest.NewRecorder()
+		close(firstStarted)
+		h.ServeHTTP(rec, req)
+		firstCode = rec.Code
+	}()
+
+	<-firstStarted
+	time.Sleep(80 * time.Millisecond)
+
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"mode":"full","project":"github.com/acme/demo","fetch":false}`))
+	req2.RemoteAddr = "198.51.100.31:2222"
+	req2.Header.Set("Authorization", "Bearer ci-secret-token-85")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	wg.Wait()
+
+	if firstCode != http.StatusOK {
+		t.Fatalf("expected first concurrent request to succeed (200), got %d", firstCode)
+	}
+	if rec2.Code != http.StatusServiceUnavailable || rec2.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected second concurrent request to return 503 with Retry-After, got %d (Retry-After=%q)", rec2.Code, rec2.Header().Get("Retry-After"))
 	}
 }

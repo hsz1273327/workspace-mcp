@@ -882,3 +882,26 @@ func TestBuiltinOAuthTrustedProxyRateLimitingPerClientIP(t *testing.T) {
 		t.Fatalf("expected legitimate client behind same proxy to succeed, got (%v, %v)", limited, ok)
 	}
 }
+
+
+func TestBuiltinOAuthSigningSecretMinLengthAndWeakPasswordCheck(t *testing.T) {
+	_, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
+		PublicURL:           "https://mcp.example.com",
+		ClientID:            "gemini-web",
+		AdminPassword:       "strong-password-123456",
+		SigningSecret:       []byte("too-short-secret"),
+		AllowedRedirectURIs: []string{"https://client.example.com/cb"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "at least 32 bytes") {
+		t.Fatalf("expected signing_secret < 32 bytes error, got: %v", err)
+	}
+
+	for _, weak := range []string{"short", "password", "ChangeMe", "my-changeme-123456", "123456789012"} {
+		if isWeak, _ := CheckWeakPassword(weak); !isWeak {
+			t.Fatalf("expected CheckWeakPassword(%q) to flag as weak", weak)
+		}
+	}
+	if isWeak, reason := CheckWeakPassword("K9#mP2!vL8$qR4xW"); isWeak {
+		t.Fatalf("expected strong password not to be flagged, got reason=%q", reason)
+	}
+}

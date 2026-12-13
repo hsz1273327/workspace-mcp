@@ -267,3 +267,175 @@ func TestBuildAsyncHintDynamicNotifications(t *testing.T) {
 		t.Fatalf("unexpected email+webhook hint: ch=%v hint=%q", ch, hint)
 	}
 }
+
+
+func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
+	wsRoot := t.TempDir()
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = false
+	cfg.Auth.Mode = "oauth"
+	cfg.Auth.OAuth.Provider = "builtin"
+	cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{"https://oauth-redirect.googleusercontent.com/r/"}
+	cfg.Workspace.Root = wsRoot
+	cfg.Server.TasksUIEnabled = true
+	cfg.Server.TasksPath = "/tasks"
+
+	oauthSrv, err := security.NewBuiltinOAuthServer(security.BuiltinOAuthOptions{
+		PublicURL:                  cfg.Auth.OAuth.PublicURL,
+		MCPPath:                    cfg.Server.MCPPath,
+		AdminPassword:              "super-secret-admin-pass",
+		SigningSecret:              []byte("super-secret-signing-key-32-bytes!!"),
+		AllowedRedirectURIPrefixes: cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes,
+		Clients:                    []security.BuiltinOAuthClient{{ClientID: "dev-client"}},
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 32768, nil)
+	taskMgr := task.NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), outProc, task.Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         2,
+		MaxRetainedBGTasks: 5,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+	})
+	t.Cleanup(taskMgr.Shutdown)
+
+	handler, err := NewHTTPHandler(Dependencies{
+		Version:     "test",
+		Config:      cfg,
+		Auth:        oauthSrv,
+		OAuthServer: oauthSrv,
+		Workspace:   workspace.NewService(guard),
+		Tasks:       taskMgr,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+
+	// 1. Per-request unique CSP nonce on GET /tasks/login (no 'unsafe-inline')
+	nonceRe := regexp.MustCompile(`'nonce-([^']+)'`)
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/tasks/login", nil))
+	csp1 := rec1.Header().Get("Content-Security-Policy")
+	if strings.Contains(csp1, "unsafe-inline") {
+		t.Fatalf("login CSP must not allow unsafe-inline: %q", csp1)
+	}
+	m1 := nonceRe.FindStringSubmatch(csp1)
+	if len(m1) != 2 || !strings.Contains(rec1.Body.String(), `<style nonce="`+m1[1]+`">`) {
+		t.Fatalf("login CSP nonce missing or mismatched: csp=%q", csp1)
+	}
+
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/tasks/login", nil))
+	m2 := nonceRe.FindStringSubmatch(rec2.Header().Get("Content-Security-Policy"))
+	if len(m2) != 2 || m2[1] == m1[1] {
+		t.Fatalf("expected unique per-request CSP nonce, got %q and %q", m1[1], m2[1])
+	}
+
+	// 2. Oversized POST /tasks/login (> 16 KiB) rejected with 413
+	bigBody := "client_id=dev-client&password=" + strings.Repeat("a", maxTasksLoginBodyBytes+1024)
+	bigReq := httptest.NewRequest(http.MethodPost, "/tasks/login", strings.NewReader(bigBody))
+	bigReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recBig := httptest.NewRecorder()
+	handler.ServeHTTP(recBig, bigReq)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized /tasks/login body, got %d", recBig.Code)
+	}
+
+	// 3. Log in, inspect GET /tasks CSP nonce matching <style> & <script>, and verify /tasks/logout CSRF protection
+	csrfRe := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
+	loginCSRF := csrfRe.FindStringSubmatch(rec2.Body.String())[1]
+	loginForm := url.Values{"csrf_token": {loginCSRF}, "client_id": {"dev-client"}, "password": {"super-secret-admin-pass"}}
+	loginReq := httptest.NewRequest(http.MethodPost, "/tasks/login", strings.NewReader(loginForm.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range rec2.Result().Cookies() {
+		loginReq.AddCookie(c)
+	}
+	recLogin := httptest.NewRecorder()
+	handler.ServeHTTP(recLogin, loginReq)
+	if recLogin.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on valid login, got %d", recLogin.Code)
+	}
+	sessCookies := recLogin.Result().Cookies()
+
+	pageReq := httptest.NewRequest(http.MethodGet, "/tasks", nil)
+	for _, c := range sessCookies {
+		pageReq.AddCookie(c)
+	}
+	recPage := httptest.NewRecorder()
+	handler.ServeHTTP(recPage, pageReq)
+	if recPage.Code != http.StatusOK {
+		t.Fatalf("GET /tasks expected 200, got %d", recPage.Code)
+	}
+	pageCSP := recPage.Header().Get("Content-Security-Policy")
+	if strings.Contains(pageCSP, "unsafe-inline") {
+		t.Fatalf("dashboard CSP must not allow unsafe-inline: %q", pageCSP)
+	}
+	mp := nonceRe.FindStringSubmatch(pageCSP)
+	if len(mp) != 2 ||
+		!strings.Contains(recPage.Body.String(), `<style nonce="`+mp[1]+`">`) ||
+		!strings.Contains(recPage.Body.String(), `<script nonce="`+mp[1]+`">`) {
+		t.Fatalf("dashboard HTML style/script nonce mismatch with CSP %q", pageCSP)
+	}
+
+	// Verify login CSRF cookie stays short-lived (600s) while dashboard logout CSRF cookie matches the 24h session TTL.
+	var loginCSRFMaxAge, pageCSRFMaxAge int
+	for _, c := range rec1.Result().Cookies() {
+		if c.Name == "workspace_mcp_tasks_csrf" {
+			loginCSRFMaxAge = c.MaxAge
+		}
+	}
+	for _, c := range recPage.Result().Cookies() {
+		if c.Name == "workspace_mcp_tasks_csrf" {
+			pageCSRFMaxAge = c.MaxAge
+		}
+	}
+	if loginCSRFMaxAge != 600 {
+		t.Fatalf("expected login CSRF cookie MaxAge=600, got %d", loginCSRFMaxAge)
+	}
+	if want := int(tasksDashboardSessionTTL.Seconds()); pageCSRFMaxAge != want {
+		t.Fatalf("expected dashboard logout CSRF cookie MaxAge=%d, got %d", want, pageCSRFMaxAge)
+	}
+
+	// GET /tasks/logout -> 405
+	recLogoutGet := httptest.NewRecorder()
+	handler.ServeHTTP(recLogoutGet, httptest.NewRequest(http.MethodGet, "/tasks/logout", nil))
+	if recLogoutGet.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /tasks/logout expected 405, got %d", recLogoutGet.Code)
+	}
+
+	// POST /tasks/logout without CSRF token -> 403
+	badLogoutReq := httptest.NewRequest(http.MethodPost, "/tasks/logout", strings.NewReader(""))
+	badLogoutReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range sessCookies {
+		badLogoutReq.AddCookie(c)
+	}
+	recBadLogout := httptest.NewRecorder()
+	handler.ServeHTTP(recBadLogout, badLogoutReq)
+	if recBadLogout.Code != http.StatusForbidden {
+		t.Fatalf("POST /tasks/logout without CSRF expected 403, got %d", recBadLogout.Code)
+	}
+
+	// POST /tasks/logout with valid CSRF token + cookie -> 303
+	logoutCSRF := csrfRe.FindStringSubmatch(recPage.Body.String())[1]
+	okLogoutReq := httptest.NewRequest(http.MethodPost, "/tasks/logout", strings.NewReader(url.Values{"csrf_token": {logoutCSRF}}.Encode()))
+	okLogoutReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range sessCookies {
+		okLogoutReq.AddCookie(c)
+	}
+	for _, c := range recPage.Result().Cookies() {
+		okLogoutReq.AddCookie(c)
+	}
+	recOKLogout := httptest.NewRecorder()
+	handler.ServeHTTP(recOKLogout, okLogoutReq)
+	if recOKLogout.Code != http.StatusSeeOther || recOKLogout.Header().Get("Location") != "/tasks/login" {
+		t.Fatalf("POST /tasks/logout with valid CSRF expected 303 -> /tasks/login, got %d (%q)", recOKLogout.Code, recOKLogout.Header().Get("Location"))
+	}
+}

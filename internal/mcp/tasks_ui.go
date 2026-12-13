@@ -1,7 +1,10 @@
 package mcp
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -17,6 +20,7 @@ import (
 const (
 	tasksDashboardSessionTTL = 24 * time.Hour
 	tasksOutputMaxBytes      = 32768
+	maxTasksLoginBodyBytes   = 16 * 1024 // 16 KiB cap for /tasks/login and /tasks/logout POST bodies
 )
 
 // configuredNotifications returns the enabled async notification channel names (e.g. ["email", "webhook"]).
@@ -99,15 +103,18 @@ type tasksLoginTemplateData struct {
 	TasksPath string
 	ClientID  string
 	CSRFToken string
+	CSPNonce  string
 	Error     string
 }
 
 type tasksPageTemplateData struct {
-	TasksPath   string
-	ClientID    string
-	ShowLogout  bool
-	Retention   string
-	Version     string
+	TasksPath  string
+	ClientID   string
+	ShowLogout bool
+	CSRFToken  string
+	CSPNonce   string
+	Retention  string
+	Version    string
 }
 
 var tasksLoginTmpl = template.Must(template.New("tasks_login").Parse(`<!DOCTYPE html>
@@ -116,7 +123,7 @@ var tasksLoginTmpl = template.Must(template.New("tasks_login").Parse(`<!DOCTYPE 
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>workspace-mcp Tasks — Sign In</title>
-<style>
+<style nonce="{{.CSPNonce}}">
 :root{color-scheme:light dark;--bg:#0f172a;--card:#1e293b;--border:#334155;--text:#f8fafc;--muted:#94a3b8;--accent:#3b82f6;--err-bg:#450a0a;--err-text:#fca5a5}
 @media(prefers-color-scheme:light){:root{--bg:#f8fafc;--card:#ffffff;--border:#e2e8f0;--text:#0f172a;--muted:#64748b;--accent:#2563eb;--err-bg:#fef2f2;--err-text:#b91c1c}}
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);padding:16px}
@@ -151,7 +158,7 @@ var tasksDashboardTmpl = template.Must(template.New("tasks_dashboard").Parse(`<!
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>workspace-mcp Tasks</title>
-<style>
+<style nonce="{{.CSPNonce}}">
 :root{color-scheme:light dark;--bg:#0f172a;--card:#1e293b;--card2:#0b1220;--border:#334155;--text:#f8fafc;--muted:#94a3b8;--accent:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444}
 @media(prefers-color-scheme:light){:root{--bg:#f8fafc;--card:#ffffff;--card2:#f1f5f9;--border:#e2e8f0;--text:#0f172a;--muted:#64748b;--accent:#2563eb;--ok:#16a34a;--warn:#d97706;--bad:#dc2626}}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
@@ -177,6 +184,7 @@ main{max-width:1160px;margin:20px auto;padding:0 16px 40px}
 pre{margin:0;padding:12px;border-radius:8px;background:var(--bg);border:1px solid var(--border);overflow:auto;max-height:460px;font-size:.82rem;line-height:1.45;white-space:pre-wrap;word-break:break-word}
 .empty{text-align:center;padding:48px 16px;color:var(--muted);border:1px dashed var(--border);border-radius:12px}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.85em}
+.logout-form{margin:0}.hidden{display:none}
 </style>
 </head>
 <body>
@@ -189,7 +197,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
     <button id="btn-notify" type="button">Enable Browser Alerts</button>
     <button id="btn-refresh" class="primary" type="button">Refresh</button>
     {{if .ShowLogout}}
-    <form method="POST" action="{{.TasksPath}}/logout" style="margin:0"><button type="submit">Sign Out</button></form>
+    <form method="POST" action="{{.TasksPath}}/logout" class="logout-form"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><button type="submit">Sign Out</button></form>
     {{end}}
   </div>
 </header>
@@ -197,7 +205,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
   <div class="summary-bar" id="summary-bar">Loading tasks...</div>
   <div id="task-list"></div>
 </main>
-<script>
+<script nonce="{{.CSPNonce}}">
 (function(){
   const basePath = {{.TasksPath}};
   const listEl = document.getElementById('task-list');
@@ -265,7 +273,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
       if (!r.ok) { pre.textContent = 'Error: ' + (d.error || r.status); return; }
       pre.textContent = d.output || '(no output yet)';
       if (d.session_id && sessBtn) {
-        sessBtn.style.display = 'inline-block';
+        sessBtn.classList.remove('hidden');
         sessBtn.dataset.sess = d.session_id;
         sessBtn.textContent = 'Copy Session ID (' + d.session_id + ')';
       }
@@ -331,7 +339,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
         body.className = 'task-body';
         body.innerHTML = '<div class="task-actions">'
           + '<button type="button" class="btn-copy-id">Copy Task ID</button>'
-          + '<button type="button" class="btn-copy-sess" style="display:none"></button>'
+          + '<button type="button" class="btn-copy-sess hidden"></button>'
           + '<button type="button" class="btn-reload-out">Reload Output</button>'
           + ((canKill && t.status === 'running') ? '<button type="button" class="danger btn-kill">Kill Task</button>' : '')
           + '</div><pre></pre>';
@@ -433,7 +441,12 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 
 	if useBuiltinLogin {
 		mux.HandleFunc(basePath+"/login", func(w http.ResponseWriter, r *http.Request) {
-			setDashboardSecurityHeaders(w, false)
+			nonce, err := generateCSPNonce()
+			if err != nil {
+				http.Error(w, "failed to initialize security nonce", http.StatusInternalServerError)
+				return
+			}
+			setDashboardSecurityHeaders(w, nonce, false)
 			switch r.Method {
 			case http.MethodGet:
 				if _, ok := deps.OAuthServer.VerifyDashboardSessionCookie(r); ok {
@@ -448,9 +461,16 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				renderTasksLogin(w, http.StatusOK, tasksLoginTemplateData{
 					TasksPath: basePath,
 					CSRFToken: csrfTok,
+					CSPNonce:  nonce,
 				})
 			case http.MethodPost:
+				r.Body = http.MaxBytesReader(w, r.Body, maxTasksLoginBodyBytes)
 				if err := r.ParseForm(); err != nil {
+					var maxErr *http.MaxBytesError
+					if errors.As(err, &maxErr) {
+						http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+						return
+					}
 					http.Error(w, "invalid form submission", http.StatusBadRequest)
 					return
 				}
@@ -463,6 +483,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 						TasksPath: basePath,
 						ClientID:  clientID,
 						CSRFToken: newTok,
+						CSPNonce:  nonce,
 						Error:     "Invalid or expired session token. Please try again.",
 					})
 					return
@@ -474,6 +495,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 						TasksPath: basePath,
 						ClientID:  clientID,
 						CSRFToken: newTok,
+						CSPNonce:  nonce,
 						Error:     "Too many failed login attempts. Please wait and try again.",
 					})
 					return
@@ -484,6 +506,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 						TasksPath: basePath,
 						ClientID:  clientID,
 						CSRFToken: newTok,
+						CSPNonce:  nonce,
 						Error:     "Invalid client ID or admin password.",
 					})
 					return
@@ -505,6 +528,20 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxTasksLoginBodyBytes)
+			if err := r.ParseForm(); err != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(err, &maxErr) {
+					http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+					return
+				}
+				http.Error(w, "invalid form submission", http.StatusBadRequest)
+				return
+			}
+			if !deps.OAuthServer.VerifyDashboardCSRF(r, r.PostFormValue("csrf_token")) {
+				http.Error(w, "invalid or missing CSRF token", http.StatusForbidden)
+				return
+			}
 			deps.OAuthServer.ClearDashboardSessionCookie(w, basePath)
 			http.Redirect(w, r, basePath+"/login", http.StatusSeeOther)
 		})
@@ -521,13 +558,28 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		setDashboardSecurityHeaders(w, true)
+		nonce, err := generateCSPNonce()
+		if err != nil {
+			http.Error(w, "failed to initialize security nonce", http.StatusInternalServerError)
+			return
+		}
+		var logoutCSRF string
+		if useBuiltinLogin {
+			logoutCSRF, err = deps.OAuthServer.IssueDashboardCSRFCookieWithTTL(w, basePath, tasksDashboardSessionTTL)
+			if err != nil {
+				http.Error(w, "failed to initialize CSRF token", http.StatusInternalServerError)
+				return
+			}
+		}
+		setDashboardSecurityHeaders(w, nonce, true)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_ = tasksDashboardTmpl.Execute(w, tasksPageTemplateData{
 			TasksPath:  basePath,
 			ClientID:   clientID,
 			ShowLogout: useBuiltinLogin,
+			CSRFToken:  logoutCSRF,
+			CSPNonce:   nonce,
 			Retention:  retentionStr,
 			Version:    ver,
 		})
@@ -687,15 +739,23 @@ func renderTasksLogin(w http.ResponseWriter, status int, data tasksLoginTemplate
 	_ = tasksLoginTmpl.Execute(w, data)
 }
 
-func setDashboardSecurityHeaders(w http.ResponseWriter, allowInlineScript bool) {
+func generateCSPNonce() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf[:]), nil
+}
+
+func setDashboardSecurityHeaders(w http.ResponseWriter, nonce string, allowScript bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	if allowInlineScript {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'")
+	if allowScript {
+		w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; script-src 'nonce-%s'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'", nonce, nonce))
 	} else {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; frame-ancestors 'none'", nonce))
 	}
 }
 
