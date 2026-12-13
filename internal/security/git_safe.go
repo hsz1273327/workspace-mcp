@@ -1,9 +1,16 @@
 package security
 
 import (
+	"bufio"
+	"fmt"
+	"io"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 )
+
+const maxGitConfigScanBytes = 1024 * 1024 // 1 MiB cap for repo-local .git/config scanning
 
 // SafeGitArgs returns hardened global git CLI flags that MUST be prepended to every
 // control-plane git invocation. They override dangerous repository-local .git/config
@@ -51,10 +58,10 @@ func findGitSubcommandIndex(args []string) int {
 	return -1
 }
 
-// InjectNoExtDiff inserts --no-ext-diff immediately after diff-capable git subcommands
-// (diff, show, log, diff-tree, diff-index, diff-files) — even when preceded by global
-// flags such as --no-pager or -P — so a poisoned repo-local diff.external setting
-// cannot execute arbitrary binaries on the control plane.
+// InjectNoExtDiff inserts --no-ext-diff and --no-textconv immediately after diff-capable
+// git subcommands (diff, show, log, diff-tree, diff-index, diff-files) — even when preceded
+// by global flags such as --no-pager or -P — so poisoned repo-local diff.external or
+// diff.<driver>.textconv settings cannot execute arbitrary binaries on the control plane.
 func InjectNoExtDiff(subcommandArgs []string) []string {
 	idx := findGitSubcommandIndex(subcommandArgs)
 	if idx < 0 {
@@ -62,9 +69,9 @@ func InjectNoExtDiff(subcommandArgs []string) []string {
 	}
 	switch strings.ToLower(strings.TrimSpace(subcommandArgs[idx])) {
 	case "diff", "show", "log", "diff-tree", "diff-index", "diff-files":
-		out := make([]string, 0, len(subcommandArgs)+1)
+		out := make([]string, 0, len(subcommandArgs)+2)
 		out = append(out, subcommandArgs[:idx+1]...)
-		out = append(out, "--no-ext-diff")
+		out = append(out, "--no-ext-diff", "--no-textconv")
 		out = append(out, subcommandArgs[idx+1:]...)
 		return out
 	default:
@@ -86,4 +93,268 @@ func IsReadOnlyGitSubcommand(args []string) bool {
 	default:
 		return false
 	}
+}
+
+// ValidateRepoGitConfig performs a lightweight fail-closed static scan of the repository's
+// local .git/config (and worktree config / commondir config if workDir is inside a linked
+// worktree or submodule) before running control-plane git. It blocks executable local
+// config vectors that cannot be exhaustively overridden via static -c flags, including
+// [alias], [include]/[includeIf], [filter *] clean/smudge/process, [diff *] external/command/textconv,
+// [merge *] driver, and shell [credential] helpers (!...).
+func ValidateRepoGitConfig(workDir string) error {
+	trimmed := strings.TrimSpace(workDir)
+	if trimmed == "" {
+		return nil
+	}
+	cfgPaths, err := discoverRepoGitConfigPaths(trimmed)
+	if err != nil {
+		return err
+	}
+	for _, cfgPath := range cfgPaths {
+		if err := scanGitConfigFile(cfgPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
+	cur := filepath.Clean(startDir)
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		info, err := os.Stat(dotGit)
+		if err == nil {
+			if info.IsDir() {
+				return existingPaths(
+					filepath.Join(dotGit, "config"),
+					filepath.Join(dotGit, "config.worktree"),
+				), nil
+			}
+			// Linked worktree or submodule: .git is a regular file containing "gitdir: <path>"
+			raw, readErr := os.ReadFile(dotGit)
+			if readErr != nil {
+				return nil, fmt.Errorf("read .git pointer %q: %w", dotGit, readErr)
+			}
+			line := strings.TrimSpace(string(raw))
+			gitDirRel, ok := strings.CutPrefix(line, "gitdir:")
+			if !ok {
+				return nil, fmt.Errorf("malformed .git pointer file %q", dotGit)
+			}
+			gitDir := strings.TrimSpace(gitDirRel)
+			if !filepath.IsAbs(gitDir) {
+				gitDir = filepath.Clean(filepath.Join(cur, gitDir))
+			}
+			candidates := []string{
+				filepath.Join(gitDir, "config"),
+				filepath.Join(gitDir, "config.worktree"),
+			}
+			if commonRaw, cErr := os.ReadFile(filepath.Join(gitDir, "commondir")); cErr == nil {
+				commonRel := strings.TrimSpace(string(commonRaw))
+				if commonRel != "" {
+					commonDir := commonRel
+					if !filepath.IsAbs(commonDir) {
+						commonDir = filepath.Clean(filepath.Join(gitDir, commonDir))
+					}
+					candidates = append(candidates, filepath.Join(commonDir, "config"))
+				}
+			}
+			return existingPaths(candidates...), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil, nil
+		}
+		cur = parent
+	}
+}
+
+func existingPaths(paths ...string) []string {
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		if info, err := os.Stat(clean); err == nil && !info.IsDir() {
+			seen[clean] = struct{}{}
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+func scanGitConfigFile(cfgPath string) error {
+	f, err := os.Open(cfgPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("open repository git config %q: %w", cfgPath, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat repository git config %q: %w", cfgPath, err)
+	}
+	if info.Size() > maxGitConfigScanBytes {
+		slog.Warn("blocked control-plane git execution: repository .git/config exceeds size limit",
+			"config_path", cfgPath,
+			"size_bytes", info.Size(),
+		)
+		return fmt.Errorf("refusing control-plane git execution: repository config %q exceeds %d bytes", cfgPath, maxGitConfigScanBytes)
+	}
+
+	scanner := bufio.NewScanner(io.LimitReader(f, maxGitConfigScanBytes+1))
+	scanner.Buffer(make([]byte, 0, 64*1024), maxGitConfigScanBytes+1)
+
+	currentSection := ""
+	firstLine := true
+	var pending strings.Builder
+	processLine := func(rawLine string) error {
+		if firstLine {
+			rawLine = strings.TrimPrefix(rawLine, "\uFEFF")
+			firstLine = false
+		}
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			return nil
+		}
+		if strings.HasPrefix(line, "[") {
+			end := findSectionHeaderEnd(line)
+			if end < 0 {
+				return nil
+			}
+			header := strings.TrimSpace(line[1:end])
+			sectionName := header
+			// Handle both `[section "subsection"]` and legacy `[section.subsection]` syntax.
+			if sep := strings.IndexAny(header, " \t\"."); sep >= 0 {
+				sectionName = header[:sep]
+			}
+			currentSection = strings.ToLower(strings.TrimSpace(sectionName))
+			if currentSection == "include" || currentSection == "includeif" {
+				slog.Warn("blocked control-plane git execution due to unsafe repository .git/config section",
+					"config_path", cfgPath,
+					"section", currentSection,
+				)
+				return fmt.Errorf("refusing control-plane git execution: unsafe [%s] section in repository git config %q", currentSection, cfgPath)
+			}
+			// Git config permits a key=value assignment on the same line immediately after `]`.
+			line = strings.TrimSpace(line[end+1:])
+			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+				return nil
+			}
+		}
+
+		if currentSection == "" {
+			return nil
+		}
+		key := line
+		val := ""
+		if eq := strings.IndexByte(line, '='); eq >= 0 {
+			key = line[:eq]
+			val = strings.TrimSpace(line[eq+1:])
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			return nil
+		}
+
+		if reason, blocked := isUnsafeGitConfigEntry(currentSection, key, val); blocked {
+			slog.Warn("blocked control-plane git execution due to unsafe repository .git/config entry",
+				"config_path", cfgPath,
+				"section", currentSection,
+				"key", key,
+				"reason", reason,
+			)
+			return fmt.Errorf("refusing control-plane git execution: unsafe [%s] %s in repository git config (%s)", currentSection, key, reason)
+		}
+		return nil
+	}
+
+	for scanner.Scan() {
+		chunk := scanner.Text()
+		if strings.HasSuffix(chunk, "\\") {
+			pending.WriteString(strings.TrimSuffix(chunk, "\\"))
+			continue
+		}
+		if pending.Len() > 0 {
+			pending.WriteString(chunk)
+			chunk = pending.String()
+			pending.Reset()
+		}
+		if err := processLine(chunk); err != nil {
+			return err
+		}
+	}
+	if pending.Len() > 0 {
+		if err := processLine(pending.String()); err != nil {
+			return err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("scan repository git config %q: %w", cfgPath, err)
+	}
+	return nil
+}
+
+func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
+	switch section {
+	case "alias":
+		return "repo-local git aliases can execute arbitrary shell commands", true
+	case "filter":
+		switch key {
+		case "clean", "smudge", "process":
+			return "repo-local git filter drivers can execute arbitrary commands", true
+		}
+	case "diff":
+		switch key {
+		case "command", "external", "textconv":
+			return "repo-local git diff drivers can execute arbitrary commands", true
+		}
+	case "merge":
+		if key == "driver" {
+			return "repo-local git merge drivers can execute arbitrary commands", true
+		}
+	case "credential":
+		if key == "helper" {
+			cleanedVal := strings.TrimLeft(val, " \t\"'")
+			if strings.HasPrefix(cleanedVal, "!") {
+				return "repo-local shell credential helper (!...) can execute arbitrary commands", true
+			}
+		}
+	}
+	return "", false
+}
+
+// findSectionHeaderEnd finds the closing ']' of a Git config section header,
+// ignoring ']' characters inside double-quoted subsection names (and escaped quotes).
+func findSectionHeaderEnd(line string) int {
+	inQuotes := false
+	escaped := false
+	for i := 1; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuotes = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuotes = true
+			continue
+		}
+		if ch == ']' {
+			return i
+		}
+	}
+	return -1
 }

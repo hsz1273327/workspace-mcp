@@ -623,6 +623,9 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
+	if err := security.ValidateRepoGitConfig(workDir); err != nil {
+		return nil, err
+	}
 	gitArgs := append(security.SafeGitArgs(true), "-c", "safe.directory="+workDir)
 	if proj := s.guard.ProjectID(workDir); proj != "" {
 		repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(proj))

@@ -21,10 +21,23 @@ const (
 // ControlCLIPolicy configures user-customizable allowlist/denylist rules for RunControlCLI.
 // Built-in mandatory denylist entries are non-removable and always take precedence over
 // user allowlists or policy mode settings.
+// DefaultAllowedGitSubcommands is the default set of standard safe git subcommands
+// permitted in allowlist mode, blocking arbitrary repo-local .git/config aliases.
+var DefaultAllowedGitSubcommands = []string{
+	"status", "diff", "log", "show", "fetch", "pull", "push",
+	"branch", "checkout", "switch", "add", "commit", "tag",
+	"merge", "rebase", "rev-parse", "rev-list", "remote",
+	"ls-remote", "ls-files", "stash", "reset", "restore",
+	"cherry-pick", "worktree", "describe", "shortlog",
+	"blame", "grep", "rm", "mv", "clean", "revert",
+	"diff-tree", "diff-index", "diff-files", "merge-base", "init",
+}
+
 type ControlCLIPolicy struct {
 	PolicyMode                ControlCLIPolicyMode
 	AllowedCLIs               []string
 	AllowedGitGlobalFlags     []string
+	AllowedGitSubcommands     []string
 	ExtraDeniedGitFlags       []string
 	ExtraDeniedGitSubcommands []string
 }
@@ -35,6 +48,7 @@ func DefaultControlCLIPolicy() ControlCLIPolicy {
 		PolicyMode:            ControlCLIPolicyAllowlist,
 		AllowedCLIs:           []string{"gh", "tea", "git"},
 		AllowedGitGlobalFlags: []string{"--no-pager", "-P", "--version", "-v", "--help", "-h"},
+		AllowedGitSubcommands: append([]string(nil), DefaultAllowedGitSubcommands...),
 	}
 }
 
@@ -42,6 +56,7 @@ type compiledControlCLIPolicy struct {
 	mode                  ControlCLIPolicyMode
 	allowedCLIs           map[string]struct{}
 	allowedGitGlobalFlags map[string]struct{}
+	allowedGitSubcommands map[string]struct{}
 	extraDeniedGitFlags   []string
 	deniedGitSubcommands  map[string]struct{}
 }
@@ -90,6 +105,17 @@ func compileControlCLIPolicy(p ControlCLIPolicy) *compiledControlCLIPolicy {
 		}
 	}
 
+	rawSubcmds := p.AllowedGitSubcommands
+	if len(rawSubcmds) == 0 {
+		rawSubcmds = def.AllowedGitSubcommands
+	}
+	allowedSubcmds := make(map[string]struct{}, len(rawSubcmds))
+	for _, sc := range rawSubcmds {
+		if trimmed := strings.ToLower(strings.TrimSpace(sc)); trimmed != "" {
+			allowedSubcmds[trimmed] = struct{}{}
+		}
+	}
+
 	deniedSubcmds := make(map[string]struct{}, len(mandatoryDeniedGitSubcmds)+len(p.ExtraDeniedGitSubcommands))
 	for _, sc := range mandatoryDeniedGitSubcmds {
 		deniedSubcmds[sc] = struct{}{}
@@ -104,6 +130,7 @@ func compileControlCLIPolicy(p ControlCLIPolicy) *compiledControlCLIPolicy {
 		mode:                  mode,
 		allowedCLIs:           allowedCLIs,
 		allowedGitGlobalFlags: allowedFlags,
+		allowedGitSubcommands: allowedSubcmds,
 		extraDeniedGitFlags:   extraDeniedFlags,
 		deniedGitSubcommands:  deniedSubcmds,
 	}
@@ -162,9 +189,16 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 			continue
 		}
 
-		// First non-flag token is the git subcommand: enforce mandatory + user-appended subcommand denylist.
-		if _, denied := p.deniedGitSubcommands[strings.ToLower(arg)]; denied {
+		// First non-flag token is the git subcommand: enforce mandatory + user-appended denylist first,
+		// then enforce subcommand allowlist in default allowlist mode (blocking arbitrary .git/config aliases).
+		subcmd := strings.ToLower(arg)
+		if _, denied := p.deniedGitSubcommands[subcmd]; denied {
 			return fmt.Errorf("git subcommand %q is not allowed in run_control_cli (git config is permanently blocked; other blocked subcommands can be reviewed against execution.control_cli)", arg)
+		}
+		if p.mode == ControlCLIPolicyAllowlist {
+			if _, ok := p.allowedGitSubcommands[subcmd]; !ok {
+				return fmt.Errorf("git subcommand %q is not permitted by execution.control_cli allowlist (configure execution.control_cli.allowed_git_subcommands if needed)", arg)
+			}
 		}
 		beforeSubcommand = false
 	}

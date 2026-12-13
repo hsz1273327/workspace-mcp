@@ -89,6 +89,7 @@ func main() {
 			PolicyMode:                task.ControlCLIPolicyMode(cfg.Execution.ControlCLI.PolicyMode),
 			AllowedCLIs:               cfg.Execution.ControlCLI.AllowedCLIs,
 			AllowedGitGlobalFlags:     cfg.Execution.ControlCLI.AllowedGitGlobalFlags,
+			AllowedGitSubcommands:     cfg.Execution.ControlCLI.AllowedGitSubcommands,
 			ExtraDeniedGitFlags:       cfg.Execution.ControlCLI.ExtraDeniedGitFlags,
 			ExtraDeniedGitSubcommands: cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands,
 		},

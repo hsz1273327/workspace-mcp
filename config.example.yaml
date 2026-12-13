@@ -307,6 +307,9 @@ execution:
       - "-v"
       - "--help"
       - "-h"
+    # allowlist 模式下允许的 git 子命令白名单（留空时启用内置安全子命令白名单，默认阻断 .git/config 自定义 alias.*）
+    # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GIT_SUBCOMMANDS
+    allowed_git_subcommands: []
     # 额外追加拦截的 git 全局参数（内置强制黑名单 -C/-c/--git-dir/--work-tree/--config-env/--exec-path 不可删减，始终优先拦截）
     # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS
     extra_denied_git_flags: []

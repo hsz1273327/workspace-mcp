@@ -649,3 +649,38 @@ func TestAutoModeRefusesSilentDowngradeOnRunBashAndStartBG(t *testing.T) {
 		t.Fatalf("expected StartBG to refuse silent downgrade, got: %v", err)
 	}
 }
+
+
+func TestRunControlCLIGitSubcommandAllowlistAndConfigScan(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+
+	// 1. Unknown / custom alias git subcommand is rejected in default allowlist mode.
+	if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", []string{"pwn"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "not permitted by execution.control_cli allowlist") {
+		t.Fatalf("expected custom alias subcommand to be rejected by allowlist, got: %v", err)
+	}
+
+	// 2. Initialize a real git repo and verify standard subcommand passes on clean config.
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+	if out, err := exec.Command("git", "init", "-q", repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v (%s)", err, string(out))
+	}
+	if res, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", []string{"status", "--short"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected clean git status to succeed, got res=%+v err=%v", res, err)
+	}
+
+	// 3. Poison .git/config with [filter "evil"] clean = ... -> blocked before executing git.
+	cfgPath := filepath.Join(repoDir, ".git", "config")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, append(raw, []byte("\n[filter \"evil\"]\n\tclean = touch /tmp/should-never-run\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", []string{"status"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "unsafe [filter] clean") {
+		t.Fatalf("expected poisoned .git/config to block RunControlCLI(git), got: %v", err)
+	}
+}
