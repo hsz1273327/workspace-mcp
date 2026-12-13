@@ -2,8 +2,8 @@ package config
 
 import (
 	"os"
-	"strings"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -506,6 +506,52 @@ func TestExecutionSandboxConfigValidationAndEnv(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected relative execution.sandbox.extra_ro_paths entry to fail validation")
 	}
+
+	cfg.Execution.Sandbox.ExtraROPaths = nil
+	cfg.Execution.Sandbox.ExtraRWPaths = []string{"relative/rw"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected relative execution.sandbox.extra_rw_paths entry to fail validation")
+	}
+}
+
+func TestExecutionSandboxConfigLoadYAML(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "sandbox.yaml")
+	yamlContent := `server:
+  listen_addr: "127.0.0.1:8080"
+auth:
+  local_dev_bypass: true
+workspace:
+  root: "` + dir + `"
+execution:
+  sandbox:
+    mode: "auto"
+    extra_ro_paths:
+      - "/opt/tools"
+      - "/opt/venvs"
+    extra_rw_paths:
+      - "/var/cache/pip"
+    block_tcp: true
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	if cfg.Execution.Sandbox.Mode != "auto" {
+		t.Fatalf("expected execution.sandbox.mode=auto, got %q", cfg.Execution.Sandbox.Mode)
+	}
+	if len(cfg.Execution.Sandbox.ExtraROPaths) != 2 || cfg.Execution.Sandbox.ExtraROPaths[0] != "/opt/tools" || cfg.Execution.Sandbox.ExtraROPaths[1] != "/opt/venvs" {
+		t.Fatalf("unexpected execution.sandbox.extra_ro_paths: %v", cfg.Execution.Sandbox.ExtraROPaths)
+	}
+	if len(cfg.Execution.Sandbox.ExtraRWPaths) != 1 || cfg.Execution.Sandbox.ExtraRWPaths[0] != "/var/cache/pip" {
+		t.Fatalf("unexpected execution.sandbox.extra_rw_paths: %v", cfg.Execution.Sandbox.ExtraRWPaths)
+	}
+	if !cfg.Execution.Sandbox.BlockTCP {
+		t.Fatal("expected execution.sandbox.block_tcp=true")
+	}
 }
 
 func TestTrustedProxiesAndSubagentContainerConfig(t *testing.T) {
@@ -533,7 +579,6 @@ func TestTrustedProxiesAndSubagentContainerConfig(t *testing.T) {
 		t.Fatal("expected invalid trusted_proxies CIDR to fail validation")
 	}
 }
-
 
 func TestSubagentReviewHTTPLimitsConfig(t *testing.T) {
 	cfg := Default()

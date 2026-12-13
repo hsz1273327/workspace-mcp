@@ -301,22 +301,22 @@ type GiteaCredentialsConfig struct {
 // live inside workspace-mcp; LLM API keys are referenced strictly via api_key_envs and
 // forwarded only to the subagent process or managed DinD container.
 type SubagentConfig struct {
-	Enabled           bool                     `json:"enabled"`
-	Backend           string                   `json:"backend"`
-	Runtime           string                   `json:"runtime"`
-	DockerImage       string                   `json:"docker_image"`
-	DockerBinary      string                   `json:"docker_binary"`
-	Container         SubagentContainerConfig  `json:"container"`
-	Binary            string                   `json:"binary"`
-	Model             string                   `json:"model"`
-	LLMProvider       string                   `json:"llm_provider"`
-	ReviewModel       string                   `json:"review_model"`
-	ReviewLLMProvider string                   `json:"review_llm_provider"`
-	APIKeyEnvs         []string                 `json:"api_key_envs"`
-	SessionDir         string                   `json:"session_dir"`
-	DefaultTimeout     Duration                 `json:"default_timeout"`
-	MaxTimeout         Duration                 `json:"max_timeout"`
-	IdleTTL            Duration                 `json:"idle_ttl"`
+	Enabled              bool                     `json:"enabled"`
+	Backend              string                   `json:"backend"`
+	Runtime              string                   `json:"runtime"`
+	DockerImage          string                   `json:"docker_image"`
+	DockerBinary         string                   `json:"docker_binary"`
+	Container            SubagentContainerConfig  `json:"container"`
+	Binary               string                   `json:"binary"`
+	Model                string                   `json:"model"`
+	LLMProvider          string                   `json:"llm_provider"`
+	ReviewModel          string                   `json:"review_model"`
+	ReviewLLMProvider    string                   `json:"review_llm_provider"`
+	APIKeyEnvs           []string                 `json:"api_key_envs"`
+	SessionDir           string                   `json:"session_dir"`
+	DefaultTimeout       Duration                 `json:"default_timeout"`
+	MaxTimeout           Duration                 `json:"max_timeout"`
+	IdleTTL              Duration                 `json:"idle_ttl"`
 	ReviewEnabled        bool                     `json:"review_enabled"`
 	DispatchEnabled      bool                     `json:"dispatch_enabled"`
 	ReviewPrompt         string                   `json:"review_prompt"`
@@ -1839,7 +1839,6 @@ func parseSimpleYAML(input string) (map[string]any, error) {
 
 	return root, nil
 }
-
 
 func splitYAMLKeyValue(trimmed string) (string, string, bool) {
 	if len(trimmed) == 0 {

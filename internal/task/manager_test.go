@@ -571,7 +571,6 @@ func TestRunPythonLandlockSandboxDefaultAndOptOut(t *testing.T) {
 	}
 }
 
-
 func TestDirectExecutorRunBashAndStartBGApplyLandlock(t *testing.T) {
 	if security.LandlockABIVersion() < 1 {
 		t.Skip("Linux Landlock LSM unavailable on this host")
@@ -649,7 +648,6 @@ func TestAutoModeRefusesSilentDowngradeOnRunBashAndStartBG(t *testing.T) {
 		t.Fatalf("expected StartBG to refuse silent downgrade, got: %v", err)
 	}
 }
-
 
 func TestRunControlCLIGitSubcommandAllowlistAndConfigScan(t *testing.T) {
 	mgr, proj := newTestManager(t, 4)

@@ -404,6 +404,7 @@ subagent:
   # runtime="docker" 时必填，例如构建好 pi 的镜像（如 "ghcr.io/example/pi-agent:latest"）
   # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DOCKER_IMAGE
   docker_image: ""
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DOCKER_BINARY
   docker_binary: "docker"
   # 子代理 Docker 容器命名、安全与资源限额（所有容器强制启用 --cap-drop=ALL 与 no-new-privileges；
   # review 模式使用一次性 --read-only 容器且仅只读挂载目标单仓，dispatch 模式按目标单仓独立隔离挂载）
@@ -425,7 +426,8 @@ subagent:
   # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL / WORKSPACE_MCP_SUBAGENT_REVIEW_LLM_PROVIDER
   review_model: ""
   review_llm_provider: ""
-  # 允许透传给 subagent 的 LLM API Key 环境变量名列表（仅注入给 pi，绝不暴露给 run_bash/run_python，输出自动脱敏）
+  # 允许透传给 subagent 的 LLM API Key 环境变量名列表（仅注入给 pi，绝不暴露给 run_bash/run_python，输出自动脱敏；
+  # subagent.enabled=true 时列出的每个环境变量都必须在进程环境中非空存在，否则启动报错）
   # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS（逗号分隔）
   api_key_envs: []
   # 可选：dispatch_subagent 会话持久化目录绝对路径（支持 session_id 断点续跑）
@@ -465,7 +467,7 @@ subagent:
        - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
        - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
   review_http:
-    # 可选：在 workspace-mcp 上暴露独立 POST /v1/review HTTP 接口供 GitHub Actions / Gitea Actions CI 直接调用（默认关闭）
+    # 可选：在 workspace-mcp 上暴露独立 POST /v1/review HTTP 接口供 GitHub Actions / Gitea Actions CI 直接调用（默认关闭；需先开启 subagent.enabled: true 才会生效）
     # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED
     enabled: false
     # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH

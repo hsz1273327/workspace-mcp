@@ -349,10 +349,10 @@ exit 0
 	}
 
 	eng, err := NewEngine(config.SubagentConfig{
-		Enabled:         true,
-		Runtime:         "docker",
-		DockerImage:     "img:latest",
-		DockerBinary:    mockDocker,
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerImage:  "img:latest",
+		DockerBinary: mockDocker,
 		Container: config.SubagentContainerConfig{
 			NamePrefix: "ws-pi",
 			PidsLimit:  128,

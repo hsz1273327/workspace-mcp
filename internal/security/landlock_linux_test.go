@@ -156,7 +156,6 @@ print("LANDLOCK_VERIFIED")
 	}
 }
 
-
 func TestPrepareLandlockCommandBashBlocksOutsideSecretsAndAllowsRepo(t *testing.T) {
 	if LandlockABIVersion() < 1 {
 		t.Skip("Linux Landlock LSM is not supported on this kernel")
@@ -225,7 +224,6 @@ echo "BASH_SANDBOX_OK"
 		t.Fatalf("unexpected sandboxed bash output: %s", string(out))
 	}
 }
-
 
 func TestBuildLandlockRulesetAttrByABI(t *testing.T) {
 	cases := []struct {
