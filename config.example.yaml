@@ -313,7 +313,7 @@ execution:
     # 额外追加拦截的 git 子命令（内置强制黑名单 config 不可删减，始终优先拦截；例如可追加 "push" 实现只读控制面 git）
     # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS
     extra_denied_git_subcommands: []
-  # 控制面 run_python 文件系统沙箱模式（Linux Landlock LSM，默认启用）:
+  # 控制面 DirectExecutor（run_python 以及直跑模式下的 run_bash / start_bg）文件系统沙箱模式（Linux Landlock LSM，默认启用）:
   #   - "landlock"（默认）: 在 Linux 内核（>= 5.13）上强制启用 Landlock 文件系统隔离，
   #     仅允许读写当前仓库目录与本次调用专属临时目录，阻断 /proc/1/environ、/tmp/workspace-mcp-cred-*、
   #     /certs/client、/etc/workspace-mcp、/var/lib/workspace-mcp、跨仓库目录及 /usr/local/bin；

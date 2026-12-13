@@ -21,6 +21,13 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
 
+func TestMain(m *testing.M) {
+	if security.MaybeRunLandlockHelper() {
+		return
+	}
+	os.Exit(m.Run())
+}
+
 func newTestDeps(t *testing.T, localDevBypass bool) Dependencies {
 	t.Helper()
 	root := t.TempDir()

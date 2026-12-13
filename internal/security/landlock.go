@@ -59,6 +59,18 @@ type LandlockPythonRequest struct {
 	Env      []string
 }
 
+// LandlockCommandRequest describes a single control-plane DirectExecutor command
+// invocation (such as python3 or bash) to run under Linux Landlock confinement.
+type LandlockCommandRequest struct {
+	Config   PythonSandboxConfig
+	RepoRoot string
+	WorkDir  string
+	TempDir  string
+	Command  string
+	Args     []string
+	Env      []string
+}
+
 type landlockExecSpec struct {
 	TargetBinary string   `json:"target_binary"`
 	RWPaths      []string `json:"rw_paths"`

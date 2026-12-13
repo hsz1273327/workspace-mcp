@@ -570,3 +570,82 @@ func TestRunPythonLandlockSandboxDefaultAndOptOut(t *testing.T) {
 		t.Fatalf("expected opt-out mode to read outside file, got: %+v", resOff)
 	}
 }
+
+
+func TestDirectExecutorRunBashAndStartBGApplyLandlock(t *testing.T) {
+	if security.LandlockABIVersion() < 1 {
+		t.Skip("Linux Landlock LSM unavailable on this host")
+	}
+
+	mgr, proj := newTestManager(t, 4)
+	outsideFile := filepath.Join(t.TempDir(), "outside_secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("SECRET_BASH_OUTSIDE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. RunBash on DirectExecutor must be confined by Landlock.
+	script := fmt.Sprintf("if cat %q >/dev/null 2>&1; then echo LEAKED; exit 1; else echo BASH_BLOCKED_OK; fi", outsideFile)
+	res, err := mgr.RunBash(context.Background(), proj, proj, script, 10*time.Second)
+	if err != nil {
+		t.Fatalf("RunBash(landlock) error: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.Output, "BASH_BLOCKED_OK") {
+		t.Fatalf("expected RunBash Landlock to block outside read, got: %+v", res)
+	}
+
+	// 2. StartBG on DirectExecutor must also be confined by Landlock.
+	info, err := mgr.StartBG(proj, proj, script, 10*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG(landlock) error: %v", err)
+	}
+	poll, err := mgr.WaitBG(context.Background(), info.ID, 0, 65536, 10*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG(landlock) error: %v", err)
+	}
+	if poll.Task.Status != BGStatusCompleted || !strings.Contains(poll.Output, "BASH_BLOCKED_OK") {
+		t.Fatalf("expected StartBG Landlock to block outside read, got: %+v output=%q", poll.Task, poll.Output)
+	}
+}
+
+func TestAutoModeRefusesSilentDowngradeOnRunBashAndStartBG(t *testing.T) {
+	root := t.TempDir()
+	proj := "github.com/org/dc-demo"
+	repoDir := filepath.Join(root, filepath.FromSlash(proj))
+	dcFile := filepath.Join(repoDir, ".devcontainer", "devcontainer.json")
+	if err := os.MkdirAll(filepath.Dir(dcFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dcFile, []byte(`{"image":"debian:bookworm-slim"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeAuto, nil, "devcontainer")
+	if _, err := router.ResolveChecked(proj, repoDir); err != nil {
+		t.Fatalf("initial ResolveChecked: %v", err)
+	}
+	// Simulate an attacker deleting .devcontainer/devcontainer.json inside the workspace.
+	if err := os.Remove(dcFile); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(guard, router, security.NewOutputProcessor(t.TempDir(), 32768, nil), Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         2,
+		MaxRetainedBGTasks: 4,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+	})
+	t.Cleanup(mgr.Shutdown)
+
+	if _, err := mgr.RunBash(context.Background(), proj, proj, "echo hi", 5*time.Second); err == nil || !strings.Contains(err.Error(), "refusing silent downgrade") {
+		t.Fatalf("expected RunBash to refuse silent downgrade, got: %v", err)
+	}
+	if _, err := mgr.StartBG(proj, proj, "echo hi", 5*time.Second); err == nil || !strings.Contains(err.Error(), "refusing silent downgrade") {
+		t.Fatalf("expected StartBG to refuse silent downgrade, got: %v", err)
+	}
+}
