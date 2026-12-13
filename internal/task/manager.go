@@ -39,7 +39,7 @@ type Limits struct {
 	MaxBGTimeout       time.Duration
 	TaskLogRetention   time.Duration
 	ControlCLI         ControlCLIPolicy
-	PythonSandbox      security.PythonSandboxConfig
+	Sandbox            security.SandboxConfig
 }
 
 // SyncResult captures the outcome of a synchronous command execution.
@@ -626,7 +626,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 		defer func() { _ = os.RemoveAll(tempDir) }()
 
 		cmd, err = security.PrepareLandlockCommand(execCtx, security.LandlockCommandRequest{
-			Config:   m.limits.PythonSandbox,
+			Config:   m.limits.Sandbox,
 			RepoRoot: repoRoot,
 			WorkDir:  resolvedDir,
 			TempDir:  tempDir,
@@ -806,7 +806,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			return nil, fmt.Errorf("create ephemeral sandbox temp dir: %w", tmpErr)
 		}
 		cmd, err = security.PrepareLandlockCommand(taskCtx, security.LandlockCommandRequest{
-			Config:   m.limits.PythonSandbox,
+			Config:   m.limits.Sandbox,
 			RepoRoot: repoRoot,
 			WorkDir:  resolvedDir,
 			TempDir:  tempDir,

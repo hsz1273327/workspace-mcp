@@ -418,11 +418,11 @@ WantedBy=multi-user.target
 
 `workspace-mcp` 支持在不污染基础镜像的前提下外挂 [`pi`](https://github.com/earendil-works/pi) 编码/审查子代理（默认关闭，`subagent.enabled: false` 时不注册相关工具且零额外开销）：
 
-- **两种运行模式**：
-  - `mode: "docker"`（容器化推荐）：由 `workspace-mcp` 按需在现有 `dind` Sidecar 中托管并复用单个 `pi` 容器（挂载共享 `/workspaces` 与持久会话卷），关闭或空闲时自动清理。
-  - `mode: "direct"`（宿主机原生部署）：直接调用宿主机已安装的 `pi` 可执行文件（`binary: "pi"`）。
+- **两种运行模式（`subagent.runtime`）**：
+  - `runtime: "docker"`（容器化推荐）：由 `workspace-mcp` 按需在现有 `dind` Sidecar 中拉起加固容器（`review` 使用一次性 `--read-only` 单仓只读容器，`dispatch` 按仓库隔离容器并以 `subagent.container.name_prefix` 命名），关闭或空闲时自动清理。
+  - `runtime: "direct"`（宿主机原生部署）：直接调用宿主机已安装的 `pi` 可执行文件（`binary: "pi"`）。
 - **凭据与隔离边界**：
-  - 仅通过 `subagent.api_key_env`（如 `WORKSPACE_MCP_SUBAGENT_API_KEY`）向子代理注入目标模型 API Key，并强制剥离 `GH_TOKEN`/`GITEA_TOKEN` 等控制面 Forge 凭据；所有 Prompt 经 `stdin` 传递，避免进程命令行泄漏。
+  - 仅通过 `subagent.api_key_envs`（如 `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`）向子代理注入目标模型 API Key，并强制剥离 `GH_TOKEN`/`GITEA_TOKEN` 等控制面 Forge 凭据；所有 Prompt 经 `stdin` 传递，避免进程命令行泄漏。
   - 多客户端 RBAC 下 `review_code` 与 `dispatch_subagent` **默认拒绝**，需按客户端分别显式开启 `allow_subagent_review: true`（只读）与 `allow_subagent_dispatch: true`（写入型，计入单实例写者上限，不可与 `reviewer` 角色组合）。
 - **代码审查（MCP `review_code` 纯异步 + 可选 HTTP `POST /v1/review` 同步）**：
   - 支持 `diff`（差异审查，默认）与 `full`（全量/子树审计）两种模式；自动在 `<workspace.root>/.workspace-mcp-review/` 下创建只读 detached git worktree（冷启动 CI 自动克隆白名单仓库），结束后自动清理。
@@ -479,5 +479,5 @@ docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(
    - 可选 `POST /v1/review` 接口在 Bearer 令牌校验**之前**即执行单 IP 滑动窗口限流 `subagent.review_http.rate_limit_per_min`（默认 `10/min`，超限返回 `429`，直接拦截未认证暴力探测），并内置可配并发上限 `subagent.review_http.max_concurrent`（默认 `2`，超限返回 `503`）。
 4. **Landlock 信号/网络隔离与宿主机 `yama.ptrace_scope`**：
    - 在 Linux >= 6.12（Landlock ABI >= 6）上，控制面 `DirectExecutor` 沙箱会自动启用 `LANDLOCK_SCOPE_SIGNAL` 与 `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`，阻断沙箱子进程向 PID 1（`workspace-mcp`）发送信号或连接抽象 Unix Socket。
-   - 如控制面直跑命令无需访问外部网络，可在 Linux >= 6.7（Landlock ABI >= 4）上开启 `execution.python_sandbox_block_tcp: true`（或环境变量 `WORKSPACE_MCP_PYTHON_SANDBOX_BLOCK_TCP=true`），在内核层拦截沙箱进程发起的一切出站 TCP 连接（防止对 `rclone`/`valkey`/`dind` 等内网 Sidecar 的 SSRF）。
+   - 如控制面直跑命令无需访问外部网络，可在 Linux >= 6.7（Landlock ABI >= 4）上开启 `execution.sandbox.block_tcp: true`（或环境变量 `WORKSPACE_MCP_SANDBOX_BLOCK_TCP=true`），在内核层拦截沙箱进程发起的一切出站 TCP 连接（防止对 `rclone`/`valkey`/`dind` 等内网 Sidecar 的 SSRF）。
    - **裸机 Linux `systemd` 部署建议**：在非容器化宿主机上建议确认 `kernel.yama.ptrace_scope >= 1`（例如在 `/etc/sysctl.d/99-workspace-mcp.conf` 中写入 `kernel.yama.ptrace_scope = 1` 并执行 `sysctl --system`），防止同 UID 沙箱子进程通过 `ptrace` 附加父进程 `workspace-mcp`。

@@ -161,8 +161,8 @@ func buildLandlockRulesetAttr(abi int, blockTCP bool) (landlockRulesetAttr, uint
 }
 
 // PrepareLandlockPython constructs an *exec.Cmd for control-plane python3 execution,
-// applying Linux Landlock filesystem confinement unless explicitly opted out via
-// execution.python_sandbox: "off".
+// applying Linux Landlock confinement unless explicitly opted out via
+// execution.sandbox.mode: "off".
 func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exec.Cmd, error) {
 	return PrepareLandlockCommand(ctx, LandlockCommandRequest{
 		Config:   req.Config,
@@ -176,12 +176,12 @@ func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exe
 }
 
 // PrepareLandlockCommand constructs an *exec.Cmd for a control-plane DirectExecutor command
-// (such as python3 or bash), applying Linux Landlock filesystem confinement unless explicitly
-// opted out via execution.python_sandbox: "off".
+// (such as python3 or bash), applying Linux Landlock confinement unless explicitly
+// opted out via execution.sandbox.mode: "off".
 func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*exec.Cmd, error) {
 	mode := req.Config.Mode
 	if mode == "" {
-		mode = PythonSandboxLandlock
+		mode = SandboxLandlock
 	}
 
 	command := strings.TrimSpace(req.Command)
@@ -195,7 +195,7 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 
 	env := withTempDirEnv(req.Env, req.TempDir)
 
-	if mode == PythonSandboxOff {
+	if mode == SandboxOff {
 		cmd := exec.CommandContext(ctx, targetBin, req.Args...)
 		cmd.Dir = req.WorkDir
 		cmd.Env = env
@@ -204,8 +204,8 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 
 	abi := LandlockABIVersion()
 	if abi < 1 {
-		if mode == PythonSandboxAuto {
-			slog.Warn("Linux Landlock LSM unavailable on this kernel; running control-plane command without Landlock sandbox (execution.python_sandbox=auto)",
+		if mode == SandboxAuto {
+			slog.Warn("Linux Landlock LSM unavailable on this kernel; running control-plane command without Landlock sandbox (execution.sandbox.mode=auto)",
 				"command", command,
 			)
 			cmd := exec.CommandContext(ctx, targetBin, req.Args...)
@@ -213,17 +213,17 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 			cmd.Env = env
 			return cmd, nil
 		}
-		return nil, errors.New(`linux landlock LSM is unavailable on this kernel (ABI=0); upgrade to Linux >= 5.13 or explicitly opt out via execution.python_sandbox: "off" (or "auto")`)
+		return nil, errors.New(`linux landlock LSM is unavailable on this kernel (ABI=0); upgrade to Linux >= 5.13 or explicitly opt out via execution.sandbox.mode: "off" (or "auto")`)
 	}
 
 	if req.Config.BlockTCPConnect && abi < 4 {
-		if mode == PythonSandboxAuto {
+		if mode == SandboxAuto {
 			slog.Warn("Linux Landlock kernel ABI does not support TCP connect restriction (requires ABI >= 4 / Linux >= 6.7); continuing with filesystem Landlock only",
 				"abi", abi,
 				"command", command,
 			)
 		} else {
-			return nil, fmt.Errorf(`linux landlock ABI=%d does not support outbound TCP connect restriction (requires ABI >= 4 / Linux >= 6.7); upgrade kernel, set execution.python_sandbox_block_tcp: false, or use execution.python_sandbox: "auto"`, abi)
+			return nil, fmt.Errorf(`linux landlock ABI=%d does not support outbound TCP connect restriction (requires ABI >= 4 / Linux >= 6.7); upgrade kernel, set execution.sandbox.block_tcp: false, or use execution.sandbox.mode: "auto"`, abi)
 		}
 	}
 
@@ -247,7 +247,7 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 	return cmd, nil
 }
 
-func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode PythonSandboxMode) landlockExecSpec {
+func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode SandboxMode) landlockExecSpec {
 	rwPaths := make([]string, 0, 4+len(req.Config.ExtraRWPaths))
 	appendResolved := func(dst []string, p string) []string {
 		p = strings.TrimSpace(p)
@@ -313,7 +313,7 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		DevRWFiles:      []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
 		AllowRWExec:     strings.TrimSpace(req.Command) != "python3",
 		BlockTCPConnect: req.Config.BlockTCPConnect,
-		RequireTCPBlock: req.Config.BlockTCPConnect && mode != PythonSandboxAuto,
+		RequireTCPBlock: req.Config.BlockTCPConnect && mode != SandboxAuto,
 	}
 }
 

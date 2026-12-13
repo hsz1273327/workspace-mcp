@@ -44,7 +44,7 @@ func TestRunPythonConfinedToControlPlaneOutsideDevContainer(t *testing.T) {
 		MaxSyncTimeout:     10 * time.Second,
 		MaxBGTasks:         4,
 		// Disable Landlock here because this routing test uses a #!/bin/sh stub instead of a real python3 ELF binary.
-		PythonSandbox: security.PythonSandboxConfig{Mode: security.PythonSandboxOff},
+		Sandbox: security.SandboxConfig{Mode: security.SandboxOff},
 	})
 	defer mgr.Shutdown()
 

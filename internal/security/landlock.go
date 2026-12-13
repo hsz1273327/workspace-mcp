@@ -12,47 +12,47 @@ const LandlockExecFlag = "__workspace_mcp_landlock_exec__"
 
 const landlockSpecEnv = "_WORKSPACE_MCP_LANDLOCK_SPEC"
 
-// PythonSandboxMode controls whether control-plane run_python applies Linux Landlock
-// kernel filesystem confinement.
-type PythonSandboxMode string
+// SandboxMode controls whether control-plane DirectExecutor commands apply Linux Landlock
+// kernel confinement.
+type SandboxMode string
 
 const (
-	// PythonSandboxLandlock (default) enforces Linux Landlock confinement and fails
+	// SandboxLandlock (default) enforces Linux Landlock confinement and fails
 	// closed on Linux kernels that lack Landlock support. On non-Linux hosts it logs
-	// a warning and executes python3 directly.
-	PythonSandboxLandlock PythonSandboxMode = "landlock"
-	// PythonSandboxAuto enforces Linux Landlock when supported by the kernel and
+	// a warning and executes directly.
+	SandboxLandlock SandboxMode = "landlock"
+	// SandboxAuto enforces Linux Landlock when supported by the kernel and
 	// falls back with a warning on unsupported kernels or non-Linux hosts.
-	PythonSandboxAuto PythonSandboxMode = "auto"
-	// PythonSandboxOff explicitly disables the Landlock filesystem sandbox.
-	PythonSandboxOff PythonSandboxMode = "off"
+	SandboxAuto SandboxMode = "auto"
+	// SandboxOff explicitly disables the Landlock sandbox.
+	SandboxOff SandboxMode = "off"
 )
 
-// PythonSandboxConfig configures Linux Landlock confinement for control-plane DirectExecutor commands.
-type PythonSandboxConfig struct {
-	Mode            PythonSandboxMode
+// SandboxConfig configures Linux Landlock confinement for control-plane DirectExecutor commands.
+type SandboxConfig struct {
+	Mode            SandboxMode
 	ExtraROPaths    []string
 	ExtraRWPaths    []string
 	BlockTCPConnect bool
 }
 
-// NormalizePythonSandboxMode validates and normalizes a raw mode string (empty defaults to "landlock").
-func NormalizePythonSandboxMode(raw string) (PythonSandboxMode, error) {
+// NormalizeSandboxMode validates and normalizes a raw mode string (empty defaults to "landlock").
+func NormalizeSandboxMode(raw string) (SandboxMode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", string(PythonSandboxLandlock):
-		return PythonSandboxLandlock, nil
-	case string(PythonSandboxAuto):
-		return PythonSandboxAuto, nil
-	case string(PythonSandboxOff):
-		return PythonSandboxOff, nil
+	case "", string(SandboxLandlock):
+		return SandboxLandlock, nil
+	case string(SandboxAuto):
+		return SandboxAuto, nil
+	case string(SandboxOff):
+		return SandboxOff, nil
 	default:
-		return "", fmt.Errorf("invalid execution.python_sandbox %q (must be landlock, auto, or off)", raw)
+		return "", fmt.Errorf("invalid execution.sandbox.mode %q (must be landlock, auto, or off)", raw)
 	}
 }
 
 // LandlockPythonRequest describes a single control-plane python3 invocation to prepare.
 type LandlockPythonRequest struct {
-	Config   PythonSandboxConfig
+	Config   SandboxConfig
 	RepoRoot string
 	WorkDir  string
 	TempDir  string
@@ -63,7 +63,7 @@ type LandlockPythonRequest struct {
 // LandlockCommandRequest describes a single control-plane DirectExecutor command
 // invocation (such as python3 or bash) to run under Linux Landlock confinement.
 type LandlockCommandRequest struct {
-	Config   PythonSandboxConfig
+	Config   SandboxConfig
 	RepoRoot string
 	WorkDir  string
 	TempDir  string

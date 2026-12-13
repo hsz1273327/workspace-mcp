@@ -93,7 +93,7 @@ print("LANDLOCK_VERIFIED")
 `, siblingSecret, parentEnvPath)
 
 	cmd, err := PrepareLandlockPython(context.Background(), LandlockPythonRequest{
-		Config:   PythonSandboxConfig{Mode: PythonSandboxLandlock},
+		Config:   SandboxConfig{Mode: SandboxLandlock},
 		RepoRoot: repoDir,
 		WorkDir:  repoDir,
 		TempDir:  tempDir,
@@ -114,7 +114,7 @@ print("LANDLOCK_VERIFIED")
 	// 2. Explicit opt-out (Mode: "off") bypasses Landlock and can read siblingSecret.
 	optOutScript := fmt.Sprintf(`print(open(%q, "r").read())`, siblingSecret)
 	cmdOff, err := PrepareLandlockPython(context.Background(), LandlockPythonRequest{
-		Config:   PythonSandboxConfig{Mode: PythonSandboxOff},
+		Config:   SandboxConfig{Mode: SandboxOff},
 		RepoRoot: repoDir,
 		WorkDir:  repoDir,
 		TempDir:  tempDir,
@@ -134,8 +134,8 @@ print("LANDLOCK_VERIFIED")
 
 	// 3. ExtraROPaths explicitly grants read-only access to a configured path.
 	cmdExtra, err := PrepareLandlockPython(context.Background(), LandlockPythonRequest{
-		Config: PythonSandboxConfig{
-			Mode:         PythonSandboxLandlock,
+		Config: SandboxConfig{
+			Mode:         SandboxLandlock,
 			ExtraROPaths: []string{siblingDir},
 		},
 		RepoRoot: repoDir,
@@ -203,7 +203,7 @@ echo "BASH_SANDBOX_OK"
 `, secretFile)
 
 	cmd, err := PrepareLandlockCommand(context.Background(), LandlockCommandRequest{
-		Config:   PythonSandboxConfig{Mode: PythonSandboxLandlock},
+		Config:   SandboxConfig{Mode: SandboxLandlock},
 		RepoRoot: repoDir,
 		WorkDir:  repoDir,
 		TempDir:  tempDir,
@@ -305,7 +305,7 @@ s.close()
 print("TCP_ALLOWED")
 `, tcpAddr.Port)
 	cmdAllow, err := PrepareLandlockPython(context.Background(), LandlockPythonRequest{
-		Config:   PythonSandboxConfig{Mode: PythonSandboxLandlock, BlockTCPConnect: false},
+		Config:   SandboxConfig{Mode: SandboxLandlock, BlockTCPConnect: false},
 		RepoRoot: repoDir,
 		WorkDir:  repoDir,
 		TempDir:  tempDir,
@@ -331,7 +331,7 @@ except PermissionError:
     print("TCP_BLOCKED")
 `, tcpAddr.Port)
 	cmdBlock, err := PrepareLandlockPython(context.Background(), LandlockPythonRequest{
-		Config:   PythonSandboxConfig{Mode: PythonSandboxLandlock, BlockTCPConnect: true},
+		Config:   SandboxConfig{Mode: SandboxLandlock, BlockTCPConnect: true},
 		RepoRoot: repoDir,
 		WorkDir:  repoDir,
 		TempDir:  tempDir,
@@ -357,7 +357,7 @@ except PermissionError:
     print("SIGNAL_SCOPED")
 `, os.Getpid())
 		cmdSig, err := PrepareLandlockPython(context.Background(), LandlockPythonRequest{
-			Config:   PythonSandboxConfig{Mode: PythonSandboxLandlock},
+			Config:   SandboxConfig{Mode: SandboxLandlock},
 			RepoRoot: repoDir,
 			WorkDir:  repoDir,
 			TempDir:  tempDir,

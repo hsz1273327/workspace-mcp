@@ -123,7 +123,7 @@ func NewEngine(cfg config.SubagentConfig, workspaceRoot string, output *security
 	if dockerBin == "" {
 		dockerBin = "docker"
 	}
-	containerName := strings.TrimSpace(cfg.DockerContainer)
+	containerName := strings.TrimSpace(cfg.Container.NamePrefix)
 	if containerName == "" {
 		containerName = "workspace-mcp-subagent-pi"
 	}
@@ -214,7 +214,7 @@ func (e *Engine) Summary() map[string]any {
 	}
 	return map[string]any{
 		"enabled":             true,
-		"provider":            e.cfg.Provider,
+		"backend":             e.cfg.Backend,
 		"runtime":             e.runtime,
 		"review_enabled":      e.cfg.ReviewEnabled,
 		"dispatch_enabled":    e.cfg.DispatchEnabled,
@@ -276,10 +276,10 @@ func (e *Engine) BuildPiArgs(req RunRequest) ([]string, error) {
 	switch req.Mode {
 	case ModeReview:
 		args = append(args, "--tools", ReadOnlyPiTools, "--no-session")
-		provider = firstNonEmpty(req.Provider, e.cfg.ReviewProviderName, e.cfg.ProviderName)
+		provider = firstNonEmpty(req.Provider, e.cfg.ReviewLLMProvider, e.cfg.LLMProvider)
 		model = firstNonEmpty(req.Model, e.cfg.ReviewModel, e.cfg.Model)
 	case ModeDispatch:
-		provider = firstNonEmpty(req.Provider, e.cfg.ProviderName)
+		provider = firstNonEmpty(req.Provider, e.cfg.LLMProvider)
 		model = firstNonEmpty(req.Model, e.cfg.Model)
 		sessionDir := e.dispatchSessionDir(req.WorkDir)
 		sessionID := strings.TrimSpace(req.SessionID)

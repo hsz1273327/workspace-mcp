@@ -33,11 +33,15 @@ workspace:
   root: "/workspaces"
 subagent:
   enabled: true
-  provider: "pi"
+  backend: "pi"
   runtime: "docker"
   docker_image: "ghcr.io/example/pi-agent:latest"
+  container:
+    name_prefix: "ws-pi-custom"
   model: "claude-sonnet-4-5"
+  llm_provider: "anthropic"
   review_model: "claude-opus-4-5"
+  review_llm_provider: "anthropic"
   api_key_envs:
     - "ANTHROPIC_API_KEY"
   session_dir: "/var/lib/workspace-mcp/pi-sessions"
@@ -56,7 +60,9 @@ subagent:
 	if err != nil {
 		t.Fatalf("Load() failed: %v", err)
 	}
-	if !cfg.Subagent.Enabled || cfg.Subagent.DockerImage != "ghcr.io/example/pi-agent:latest" {
+	if !cfg.Subagent.Enabled || cfg.Subagent.Backend != "pi" || cfg.Subagent.DockerImage != "ghcr.io/example/pi-agent:latest" ||
+		cfg.Subagent.Container.NamePrefix != "ws-pi-custom" ||
+		cfg.Subagent.LLMProvider != "anthropic" || cfg.Subagent.ReviewLLMProvider != "anthropic" {
 		t.Fatalf("unexpected subagent config: %+v", cfg.Subagent)
 	}
 	if !cfg.Subagent.ReviewHTTP.Enabled || cfg.Subagent.ReviewHTTP.BearerTokenEnv != "WORKSPACE_MCP_REVIEW_API_TOKEN" {
@@ -66,6 +72,10 @@ subagent:
 		t.Fatalf("expected subagent RBAC switches to parse cleanly")
 	}
 
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_BACKEND", "pi")
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_NAME_PREFIX", "ws-pi-env")
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_LLM_PROVIDER", "openai")
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_LLM_PROVIDER", "google")
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_RUNTIME", "direct")
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_BINARY", "/usr/local/bin/pi")
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS", "ANTHROPIC_API_KEY,OPENROUTER_API_KEY")
@@ -73,7 +83,9 @@ subagent:
 	if err != nil {
 		t.Fatalf("Load() with env overrides failed: %v", err)
 	}
-	if cfg2.Subagent.Runtime != "direct" || cfg2.Subagent.Binary != "/usr/local/bin/pi" || len(cfg2.Subagent.APIKeyEnvs) != 2 {
+	if cfg2.Subagent.Backend != "pi" || cfg2.Subagent.Container.NamePrefix != "ws-pi-env" ||
+		cfg2.Subagent.LLMProvider != "openai" || cfg2.Subagent.ReviewLLMProvider != "google" ||
+		cfg2.Subagent.Runtime != "direct" || cfg2.Subagent.Binary != "/usr/local/bin/pi" || len(cfg2.Subagent.APIKeyEnvs) != 2 {
 		t.Fatalf("env overrides did not apply: %+v", cfg2.Subagent)
 	}
 }
@@ -128,13 +140,13 @@ func TestValidateSubagentAndRBACSwitchErrors(t *testing.T) {
 			wantErr: "docker_image is required",
 		},
 		{
-			name: "unsupported provider",
+			name: "unsupported backend",
 			mutate: func(c *Config) {
 				c.Subagent.Enabled = true
-				c.Subagent.Provider = "unknown"
+				c.Subagent.Backend = "unknown"
 				c.Subagent.DockerImage = "img:latest"
 			},
-			wantErr: "invalid subagent.provider",
+			wantErr: "invalid subagent.backend",
 		},
 		{
 			name: "review_http without bearer_token_env",
