@@ -75,6 +75,12 @@ func main() {
 		cfg.Execution.RedactEnvKeys,
 	)
 
+	sandboxMode, err := security.NormalizeSandboxMode(cfg.Execution.Sandbox.Mode)
+	if err != nil {
+		logger.Error("failed to initialize sandbox mode", "error", err)
+		os.Exit(1)
+	}
+
 	wsSvc := workspace.NewService(guard)
 	taskMgr := task.NewManager(guard, router, outputProc, task.Limits{
 		DefaultSyncTimeout: cfg.Execution.DefaultSyncTimeout.Duration,
@@ -93,11 +99,11 @@ func main() {
 			ExtraDeniedGitFlags:       cfg.Execution.ControlCLI.ExtraDeniedGitFlags,
 			ExtraDeniedGitSubcommands: cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands,
 		},
-		PythonSandbox: security.PythonSandboxConfig{
-			Mode:            security.PythonSandboxMode(strings.ToLower(strings.TrimSpace(cfg.Execution.PythonSandbox))),
-			ExtraROPaths:    cfg.Execution.PythonSandboxExtraROPaths,
-			ExtraRWPaths:    cfg.Execution.PythonSandboxExtraRWPaths,
-			BlockTCPConnect: cfg.Execution.PythonSandboxBlockTCP,
+		Sandbox: security.SandboxConfig{
+			Mode:            sandboxMode,
+			ExtraROPaths:    cfg.Execution.Sandbox.ExtraROPaths,
+			ExtraRWPaths:    cfg.Execution.Sandbox.ExtraRWPaths,
+			BlockTCPConnect: cfg.Execution.Sandbox.BlockTCP,
 		},
 	})
 

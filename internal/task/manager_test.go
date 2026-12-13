@@ -560,7 +560,7 @@ func TestRunPythonLandlockSandboxDefaultAndOptOut(t *testing.T) {
 	}
 
 	// 2. Explicit opt-out ("off"): reading outsideFile succeeds.
-	mgr.limits.PythonSandbox.Mode = security.PythonSandboxOff
+	mgr.limits.Sandbox.Mode = security.SandboxOff
 	optOutScript := fmt.Sprintf("print(open(%q, 'r').read())", outsideFile)
 	resOff, err := mgr.RunPython(context.Background(), proj, proj, optOutScript, 10*time.Second)
 	if err != nil {
@@ -570,7 +570,6 @@ func TestRunPythonLandlockSandboxDefaultAndOptOut(t *testing.T) {
 		t.Fatalf("expected opt-out mode to read outside file, got: %+v", resOff)
 	}
 }
-
 
 func TestDirectExecutorRunBashAndStartBGApplyLandlock(t *testing.T) {
 	if security.LandlockABIVersion() < 1 {
@@ -649,7 +648,6 @@ func TestAutoModeRefusesSilentDowngradeOnRunBashAndStartBG(t *testing.T) {
 		t.Fatalf("expected StartBG to refuse silent downgrade, got: %v", err)
 	}
 }
-
 
 func TestRunControlCLIGitSubcommandAllowlistAndConfigScan(t *testing.T) {
 	mgr, proj := newTestManager(t, 4)

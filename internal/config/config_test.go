@@ -2,8 +2,8 @@ package config
 
 import (
 	"os"
-	"strings"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -467,44 +467,90 @@ credentials:
 	}
 }
 
-func TestExecutionPythonSandboxConfigValidationAndEnv(t *testing.T) {
+func TestExecutionSandboxConfigValidationAndEnv(t *testing.T) {
 	cfg := Default()
-	if cfg.Execution.PythonSandbox != "landlock" {
-		t.Fatalf("expected default python_sandbox=landlock, got %q", cfg.Execution.PythonSandbox)
+	if cfg.Execution.Sandbox.Mode != "landlock" {
+		t.Fatalf("expected default execution.sandbox.mode=landlock, got %q", cfg.Execution.Sandbox.Mode)
 	}
-	if cfg.Execution.PythonSandboxBlockTCP {
-		t.Fatal("expected default python_sandbox_block_tcp=false")
+	if cfg.Execution.Sandbox.BlockTCP {
+		t.Fatal("expected default execution.sandbox.block_tcp=false")
 	}
 
-	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX", "off")
-	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RO_PATHS", "/opt/py/lib,/opt/extra")
-	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RW_PATHS", "/var/cache/py")
-	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX_BLOCK_TCP", "true")
+	t.Setenv("WORKSPACE_MCP_SANDBOX_MODE", "off")
+	t.Setenv("WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS", "/opt/py/lib,/opt/extra")
+	t.Setenv("WORKSPACE_MCP_SANDBOX_EXTRA_RW_PATHS", "/var/cache/py")
+	t.Setenv("WORKSPACE_MCP_SANDBOX_BLOCK_TCP", "true")
 	applyEnvOverrides(cfg)
-	if cfg.Execution.PythonSandbox != "off" {
-		t.Fatalf("expected env override python_sandbox=off, got %q", cfg.Execution.PythonSandbox)
+	if cfg.Execution.Sandbox.Mode != "off" {
+		t.Fatalf("expected env override execution.sandbox.mode=off, got %q", cfg.Execution.Sandbox.Mode)
 	}
-	if len(cfg.Execution.PythonSandboxExtraROPaths) != 2 || cfg.Execution.PythonSandboxExtraROPaths[0] != "/opt/py/lib" {
-		t.Fatalf("unexpected extra RO paths: %v", cfg.Execution.PythonSandboxExtraROPaths)
+	if len(cfg.Execution.Sandbox.ExtraROPaths) != 2 || cfg.Execution.Sandbox.ExtraROPaths[0] != "/opt/py/lib" {
+		t.Fatalf("unexpected extra RO paths: %v", cfg.Execution.Sandbox.ExtraROPaths)
 	}
-	if len(cfg.Execution.PythonSandboxExtraRWPaths) != 1 || cfg.Execution.PythonSandboxExtraRWPaths[0] != "/var/cache/py" {
-		t.Fatalf("unexpected extra RW paths: %v", cfg.Execution.PythonSandboxExtraRWPaths)
+	if len(cfg.Execution.Sandbox.ExtraRWPaths) != 1 || cfg.Execution.Sandbox.ExtraRWPaths[0] != "/var/cache/py" {
+		t.Fatalf("unexpected extra RW paths: %v", cfg.Execution.Sandbox.ExtraRWPaths)
 	}
-	if !cfg.Execution.PythonSandboxBlockTCP {
-		t.Fatal("expected env override python_sandbox_block_tcp=true")
+	if !cfg.Execution.Sandbox.BlockTCP {
+		t.Fatal("expected env override execution.sandbox.block_tcp=true")
 	}
 
-	cfg.Execution.PythonSandbox = "bogus"
+	cfg.Execution.Sandbox.Mode = "bogus"
 	cfg.Auth.LocalDevBypass = true
 	cfg.Server.ListenAddr = "127.0.0.1:8080"
 	if err := cfg.Validate(); err == nil {
-		t.Fatal("expected invalid python_sandbox mode to fail validation")
+		t.Fatal("expected invalid execution.sandbox.mode to fail validation")
 	}
 
-	cfg.Execution.PythonSandbox = "landlock"
-	cfg.Execution.PythonSandboxExtraROPaths = []string{"relative/path"}
+	cfg.Execution.Sandbox.Mode = "landlock"
+	cfg.Execution.Sandbox.ExtraROPaths = []string{"relative/path"}
 	if err := cfg.Validate(); err == nil {
-		t.Fatal("expected relative python_sandbox_extra_ro_paths entry to fail validation")
+		t.Fatal("expected relative execution.sandbox.extra_ro_paths entry to fail validation")
+	}
+
+	cfg.Execution.Sandbox.ExtraROPaths = nil
+	cfg.Execution.Sandbox.ExtraRWPaths = []string{"relative/rw"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected relative execution.sandbox.extra_rw_paths entry to fail validation")
+	}
+}
+
+func TestExecutionSandboxConfigLoadYAML(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "sandbox.yaml")
+	yamlContent := `server:
+  listen_addr: "127.0.0.1:8080"
+auth:
+  local_dev_bypass: true
+workspace:
+  root: "` + dir + `"
+execution:
+  sandbox:
+    mode: "auto"
+    extra_ro_paths:
+      - "/opt/tools"
+      - "/opt/venvs"
+    extra_rw_paths:
+      - "/var/cache/pip"
+    block_tcp: true
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	if cfg.Execution.Sandbox.Mode != "auto" {
+		t.Fatalf("expected execution.sandbox.mode=auto, got %q", cfg.Execution.Sandbox.Mode)
+	}
+	if len(cfg.Execution.Sandbox.ExtraROPaths) != 2 || cfg.Execution.Sandbox.ExtraROPaths[0] != "/opt/tools" || cfg.Execution.Sandbox.ExtraROPaths[1] != "/opt/venvs" {
+		t.Fatalf("unexpected execution.sandbox.extra_ro_paths: %v", cfg.Execution.Sandbox.ExtraROPaths)
+	}
+	if len(cfg.Execution.Sandbox.ExtraRWPaths) != 1 || cfg.Execution.Sandbox.ExtraRWPaths[0] != "/var/cache/pip" {
+		t.Fatalf("unexpected execution.sandbox.extra_rw_paths: %v", cfg.Execution.Sandbox.ExtraRWPaths)
+	}
+	if !cfg.Execution.Sandbox.BlockTCP {
+		t.Fatal("expected execution.sandbox.block_tcp=true")
 	}
 }
 
@@ -533,7 +579,6 @@ func TestTrustedProxiesAndSubagentContainerConfig(t *testing.T) {
 		t.Fatal("expected invalid trusted_proxies CIDR to fail validation")
 	}
 }
-
 
 func TestSubagentReviewHTTPLimitsConfig(t *testing.T) {
 	cfg := Default()

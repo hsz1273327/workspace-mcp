@@ -42,9 +42,9 @@ func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exe
 func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*exec.Cmd, error) {
 	mode := req.Config.Mode
 	if mode == "" {
-		mode = PythonSandboxLandlock
+		mode = SandboxLandlock
 	}
-	if mode != PythonSandboxOff {
+	if mode != SandboxOff {
 		nonLinuxLandlockWarnOnce.Do(func() {
 			slog.Warn("Linux Landlock sandbox is only supported on Linux; running control-plane commands without Landlock confinement on this OS")
 		})

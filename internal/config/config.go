@@ -224,6 +224,15 @@ type ControlCLIConfig struct {
 	ExtraDeniedGitSubcommands []string `json:"extra_denied_git_subcommands"`
 }
 
+// SandboxConfig configures Linux Landlock confinement for control-plane DirectExecutor
+// commands (run_python and direct-mode run_bash / start_bg).
+type SandboxConfig struct {
+	Mode         string   `json:"mode"`
+	ExtraROPaths []string `json:"extra_ro_paths"`
+	ExtraRWPaths []string `json:"extra_rw_paths"`
+	BlockTCP     bool     `json:"block_tcp"`
+}
+
 // ExecutionConfig bounds command execution timeouts, concurrency, and output sizes.
 type ExecutionConfig struct {
 	DefaultSyncTimeout   Duration         `json:"default_sync_timeout"`
@@ -234,12 +243,9 @@ type ExecutionConfig struct {
 	DefaultBGTimeout     Duration         `json:"default_bg_timeout"`
 	MaxBGTimeout         Duration         `json:"max_bg_timeout"`
 	MaxInlineOutputBytes int              `json:"max_inline_output_bytes"`
-	RedactEnvKeys             []string         `json:"redact_env_keys"`
-	ControlCLI                ControlCLIConfig `json:"control_cli"`
-	PythonSandbox             string           `json:"python_sandbox"`
-	PythonSandboxExtraROPaths []string         `json:"python_sandbox_extra_ro_paths"`
-	PythonSandboxExtraRWPaths []string         `json:"python_sandbox_extra_rw_paths"`
-	PythonSandboxBlockTCP     bool             `json:"python_sandbox_block_tcp"`
+	RedactEnvKeys        []string         `json:"redact_env_keys"`
+	ControlCLI           ControlCLIConfig `json:"control_cli"`
+	Sandbox              SandboxConfig    `json:"sandbox"`
 }
 
 // CredentialsConfig configures instance-level control-plane credentials for git, gh, and tea.
@@ -290,28 +296,27 @@ type GiteaCredentialsConfig struct {
 	Insecure bool   `json:"insecure"`
 }
 
-// SubagentConfig configures an optional sideloaded coding agent (default provider: "pi").
+// SubagentConfig configures an optional sideloaded coding agent (default backend: "pi").
 // All orchestration, RBAC enforcement, diff/prompt assembly, and optional CI HTTP exposure
 // live inside workspace-mcp; LLM API keys are referenced strictly via api_key_envs and
 // forwarded only to the subagent process or managed DinD container.
 type SubagentConfig struct {
-	Enabled            bool                     `json:"enabled"`
-	Provider           string                   `json:"provider"`
-	Runtime            string                   `json:"runtime"`
-	DockerImage        string                   `json:"docker_image"`
-	DockerBinary       string                   `json:"docker_binary"`
-	DockerContainer    string                   `json:"docker_container"`
-	Container          SubagentContainerConfig  `json:"container"`
-	Binary             string                   `json:"binary"`
-	Model              string                   `json:"model"`
-	ProviderName       string                   `json:"provider_name"`
-	ReviewModel        string                   `json:"review_model"`
-	ReviewProviderName string                   `json:"review_provider_name"`
-	APIKeyEnvs         []string                 `json:"api_key_envs"`
-	SessionDir         string                   `json:"session_dir"`
-	DefaultTimeout     Duration                 `json:"default_timeout"`
-	MaxTimeout         Duration                 `json:"max_timeout"`
-	IdleTTL            Duration                 `json:"idle_ttl"`
+	Enabled              bool                     `json:"enabled"`
+	Backend              string                   `json:"backend"`
+	Runtime              string                   `json:"runtime"`
+	DockerImage          string                   `json:"docker_image"`
+	DockerBinary         string                   `json:"docker_binary"`
+	Container            SubagentContainerConfig  `json:"container"`
+	Binary               string                   `json:"binary"`
+	Model                string                   `json:"model"`
+	LLMProvider          string                   `json:"llm_provider"`
+	ReviewModel          string                   `json:"review_model"`
+	ReviewLLMProvider    string                   `json:"review_llm_provider"`
+	APIKeyEnvs           []string                 `json:"api_key_envs"`
+	SessionDir           string                   `json:"session_dir"`
+	DefaultTimeout       Duration                 `json:"default_timeout"`
+	MaxTimeout           Duration                 `json:"max_timeout"`
+	IdleTTL              Duration                 `json:"idle_ttl"`
 	ReviewEnabled        bool                     `json:"review_enabled"`
 	DispatchEnabled      bool                     `json:"dispatch_enabled"`
 	ReviewPrompt         string                   `json:"review_prompt"`
@@ -321,11 +326,12 @@ type SubagentConfig struct {
 	ReviewHTTP           SubagentReviewHTTPConfig `json:"review_http"`
 }
 
-// SubagentContainerConfig configures Docker security & resource bounds for managed subagent containers.
+// SubagentContainerConfig configures Docker naming, security, and resource bounds for managed subagent containers.
 type SubagentContainerConfig struct {
-	PidsLimit int    `json:"pids_limit"`
-	Memory    string `json:"memory"`
-	CPUs      string `json:"cpus"`
+	NamePrefix string `json:"name_prefix"`
+	PidsLimit  int    `json:"pids_limit"`
+	Memory     string `json:"memory"`
+	CPUs       string `json:"cpus"`
 }
 
 // SubagentReviewHTTPConfig controls the optional standalone POST /v1/review HTTP endpoint
@@ -457,24 +463,26 @@ func Default() *Config {
 				ExtraDeniedGitFlags:       []string{},
 				ExtraDeniedGitSubcommands: []string{},
 			},
-			PythonSandbox:             "landlock",
-			PythonSandboxExtraROPaths: []string{},
-			PythonSandboxExtraRWPaths: []string{},
-			PythonSandboxBlockTCP:     false,
+			Sandbox: SandboxConfig{
+				Mode:         "landlock",
+				ExtraROPaths: []string{},
+				ExtraRWPaths: []string{},
+				BlockTCP:     false,
+			},
 		},
 		Credentials: CredentialsConfig{
 			Gitea: map[string]GiteaCredentialsConfig{},
 		},
 		Subagent: SubagentConfig{
-			Enabled:         false,
-			Provider:        "pi",
-			Runtime:         "docker",
-			DockerBinary:    "docker",
-			DockerContainer: "workspace-mcp-subagent-pi",
+			Enabled:      false,
+			Backend:      "pi",
+			Runtime:      "docker",
+			DockerBinary: "docker",
 			Container: SubagentContainerConfig{
-				PidsLimit: 256,
-				Memory:    "2g",
-				CPUs:      "2.0",
+				NamePrefix: "workspace-mcp-subagent-pi",
+				PidsLimit:  256,
+				Memory:     "2g",
+				CPUs:       "2.0",
 			},
 			Binary:          "pi",
 			APIKeyEnvs:      []string{},
@@ -810,18 +818,18 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS")); v != "" {
 		cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands = splitCSV(v)
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PYTHON_SANDBOX")); v != "" {
-		cfg.Execution.PythonSandbox = v
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SANDBOX_MODE")); v != "" {
+		cfg.Execution.Sandbox.Mode = v
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RO_PATHS")); v != "" {
-		cfg.Execution.PythonSandboxExtraROPaths = splitCSV(v)
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS")); v != "" {
+		cfg.Execution.Sandbox.ExtraROPaths = splitCSV(v)
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RW_PATHS")); v != "" {
-		cfg.Execution.PythonSandboxExtraRWPaths = splitCSV(v)
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SANDBOX_EXTRA_RW_PATHS")); v != "" {
+		cfg.Execution.Sandbox.ExtraRWPaths = splitCSV(v)
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PYTHON_SANDBOX_BLOCK_TCP")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SANDBOX_BLOCK_TCP")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Execution.PythonSandboxBlockTCP = b
+			cfg.Execution.Sandbox.BlockTCP = b
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_USER_NAME")); v != "" {
@@ -850,8 +858,8 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.Subagent.Enabled = b
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_PROVIDER")); v != "" {
-		cfg.Subagent.Provider = v
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_BACKEND")); v != "" {
+		cfg.Subagent.Backend = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_RUNTIME")); v != "" {
 		cfg.Subagent.Runtime = v
@@ -862,8 +870,8 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DOCKER_BINARY")); v != "" {
 		cfg.Subagent.DockerBinary = v
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DOCKER_CONTAINER")); v != "" {
-		cfg.Subagent.DockerContainer = v
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_NAME_PREFIX")); v != "" {
+		cfg.Subagent.Container.NamePrefix = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -882,14 +890,14 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_MODEL")); v != "" {
 		cfg.Subagent.Model = v
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_PROVIDER_NAME")); v != "" {
-		cfg.Subagent.ProviderName = v
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_LLM_PROVIDER")); v != "" {
+		cfg.Subagent.LLMProvider = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL")); v != "" {
 		cfg.Subagent.ReviewModel = v
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_PROVIDER_NAME")); v != "" {
-		cfg.Subagent.ReviewProviderName = v
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_LLM_PROVIDER")); v != "" {
+		cfg.Subagent.ReviewLLMProvider = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS")); v != "" {
 		cfg.Subagent.APIKeyEnvs = splitCSV(v)
@@ -1182,19 +1190,19 @@ func (c *Config) Validate() error {
 	if err := validateControlCLIConfig(c.Execution.ControlCLI); err != nil {
 		return err
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Execution.PythonSandbox)) {
+	switch strings.ToLower(strings.TrimSpace(c.Execution.Sandbox.Mode)) {
 	case "", "landlock", "auto", "off":
 	default:
-		return fmt.Errorf("invalid execution.python_sandbox %q (must be landlock, auto, or off)", c.Execution.PythonSandbox)
+		return fmt.Errorf("invalid execution.sandbox.mode %q (must be landlock, auto, or off)", c.Execution.Sandbox.Mode)
 	}
-	for _, p := range c.Execution.PythonSandboxExtraROPaths {
+	for _, p := range c.Execution.Sandbox.ExtraROPaths {
 		if trimmed := strings.TrimSpace(p); trimmed != "" && !filepath.IsAbs(trimmed) {
-			return fmt.Errorf("execution.python_sandbox_extra_ro_paths entry %q must be an absolute path", p)
+			return fmt.Errorf("execution.sandbox.extra_ro_paths entry %q must be an absolute path", p)
 		}
 	}
-	for _, p := range c.Execution.PythonSandboxExtraRWPaths {
+	for _, p := range c.Execution.Sandbox.ExtraRWPaths {
 		if trimmed := strings.TrimSpace(p); trimmed != "" && !filepath.IsAbs(trimmed) {
-			return fmt.Errorf("execution.python_sandbox_extra_rw_paths entry %q must be an absolute path", p)
+			return fmt.Errorf("execution.sandbox.extra_rw_paths entry %q must be an absolute path", p)
 		}
 	}
 	if err := validateCredentialsConfig(c.Credentials); err != nil {
@@ -1832,7 +1840,6 @@ func parseSimpleYAML(input string) (map[string]any, error) {
 	return root, nil
 }
 
-
 func splitYAMLKeyValue(trimmed string) (string, string, bool) {
 	if len(trimmed) == 0 {
 		return "", "", false
@@ -2358,12 +2365,12 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		return nil
 	}
 
-	provider := strings.ToLower(strings.TrimSpace(s.Provider))
-	if provider == "" {
-		provider = "pi"
+	backend := strings.ToLower(strings.TrimSpace(s.Backend))
+	if backend == "" {
+		backend = "pi"
 	}
-	if provider != "pi" {
-		return fmt.Errorf("invalid subagent.provider %q (supported: pi)", s.Provider)
+	if backend != "pi" {
+		return fmt.Errorf("invalid subagent.backend %q (supported: pi)", s.Backend)
 	}
 
 	rt := strings.ToLower(strings.TrimSpace(s.Runtime))
@@ -2397,9 +2404,9 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 				return fmt.Errorf("invalid subagent.container.cpus %q", s.Container.CPUs)
 			}
 		}
-		if cn := strings.TrimSpace(s.DockerContainer); cn != "" {
+		if cn := strings.TrimSpace(s.Container.NamePrefix); cn != "" {
 			if strings.HasPrefix(cn, "-") || strings.ContainsAny(cn, " /\\\t\r\n\x00") {
-				return fmt.Errorf("invalid subagent.docker_container %q", s.DockerContainer)
+				return fmt.Errorf("invalid subagent.container.name_prefix %q", s.Container.NamePrefix)
 			}
 		}
 		if bin := strings.TrimSpace(s.Binary); bin != "" {
@@ -2421,9 +2428,9 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 
 	for _, pair := range [][2]string{
 		{s.Model, "subagent.model"},
-		{s.ProviderName, "subagent.provider_name"},
+		{s.LLMProvider, "subagent.llm_provider"},
 		{s.ReviewModel, "subagent.review_model"},
-		{s.ReviewProviderName, "subagent.review_provider_name"},
+		{s.ReviewLLMProvider, "subagent.review_llm_provider"},
 		{s.SessionDir, "subagent.session_dir"},
 	} {
 		if err := validateSingleLineNoNull(pair[0], pair[1]); err != nil {

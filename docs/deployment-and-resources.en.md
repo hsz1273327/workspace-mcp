@@ -340,11 +340,11 @@ When `preview.redis_url` is empty, `create_preview_link` is not registered. To e
 
 `workspace-mcp` can sideload the [`pi`](https://github.com/earendil-works/pi) coding/review agent without bundling it into the default image (disabled by default; when `subagent.enabled: false`, neither tool is registered and no extra resources are used):
 
-- **Execution modes**:
-  - `mode: "docker"` (recommended for Compose): `workspace-mcp` lazily starts and reuses a managed `pi` container inside the existing `dind` sidecar (sharing `/workspaces` and a persistent session volume).
-  - `mode: "direct"` (native host): invokes a host-installed `pi` binary (`binary: "pi"`).
+- **Execution modes (`subagent.runtime`)**:
+  - `runtime: "docker"` (recommended for Compose): `workspace-mcp` lazily launches hardened containers inside the existing `dind` sidecar (ephemeral `--read-only` single-repo containers for `review`, per-repo isolated containers for `dispatch` named via `subagent.container.name_prefix`).
+  - `runtime: "direct"` (native host): invokes a host-installed `pi` binary (`binary: "pi"`).
 - **Credentials & RBAC boundaries**:
-  - Only the configured LLM API key (`subagent.api_key_env`, e.g. `WORKSPACE_MCP_SUBAGENT_API_KEY`) is injected into the subagent, while control-plane forge tokens (`GH_TOKEN`/`GITEA_TOKEN`) are stripped; prompts are delivered over `stdin` rather than argv.
+  - Only the configured LLM API keys (`subagent.api_key_envs`, e.g. `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`) are injected into the subagent, while control-plane forge tokens (`GH_TOKEN`/`GITEA_TOKEN`) are stripped; prompts are delivered over `stdin` rather than argv.
   - Under multi-client RBAC, both `review_code` and `dispatch_subagent` are **default-deny**: opt in per client via `allow_subagent_review: true` (read-only) and `allow_subagent_dispatch: true` (write-capable; counts toward the single-writer limit and rejected on `reviewer`).
 - **Code review (pure-async MCP `review_code` & synchronous optional HTTP `POST /v1/review`)**:
   - Supports `mode: "diff"` (default) and `mode: "full"` (full-repo or `paths` subtree audit) inside isolated detached git worktrees under `<workspace.root>/.workspace-mcp-review/` (auto-cloning allowlisted repos for cold CI runs and cleaning up afterward).
@@ -401,5 +401,5 @@ For production or multi-project self-hosted deployments, you can further tighten
    - Optional `POST /v1/review` enforces per-IP `subagent.review_http.rate_limit_per_min` (default `10`, returning `429 Too Many Requests`) **before** Bearer token authentication to throttle unauthenticated brute-force probes, alongside configurable `subagent.review_http.max_concurrent` (default `2`, returning `503 Service Unavailable`).
 4. **Landlock Signal/Network Isolation & Bare-Metal `yama.ptrace_scope`**:
    - On Linux >= 6.12 (Landlock ABI >= 6), the control-plane `DirectExecutor` sandbox automatically enables `LANDLOCK_SCOPE_SIGNAL` and `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` to prevent sandboxed child processes from signaling PID 1 (`workspace-mcp`) or connecting to abstract Unix sockets.
-   - If control-plane direct commands do not require outbound network access, set `execution.python_sandbox_block_tcp: true` (or `WORKSPACE_MCP_PYTHON_SANDBOX_BLOCK_TCP=true`) on Linux >= 6.7 (Landlock ABI >= 4) to block all outbound TCP `connect()` calls from sandboxed processes and prevent SSRF against internal sidecars (`rclone`, `valkey`, `dind`).
+   - If control-plane direct commands do not require outbound network access, set `execution.sandbox.block_tcp: true` (or `WORKSPACE_MCP_SANDBOX_BLOCK_TCP=true`) on Linux >= 6.7 (Landlock ABI >= 4) to block all outbound TCP `connect()` calls from sandboxed processes and prevent SSRF against internal sidecars (`rclone`, `valkey`, `dind`).
    - **Bare-metal Linux (`systemd`) recommendation**: Verify `kernel.yama.ptrace_scope >= 1` (e.g., set `kernel.yama.ptrace_scope = 1` in `/etc/sysctl.d/99-workspace-mcp.conf` and run `sysctl --system`) so same-UID sandboxed child processes cannot `ptrace` the parent `workspace-mcp` process.
