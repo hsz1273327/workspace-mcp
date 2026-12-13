@@ -44,8 +44,16 @@ func (s *BuiltinOAuthServer) VerifyDashboardLogin(r *http.Request, clientID, pas
 	return false, true
 }
 
-// IssueDashboardCSRFCookie sets a short-lived HttpOnly CSRF cookie scoped to cookiePath.
+// IssueDashboardCSRFCookie sets a short-lived (10m) HttpOnly CSRF cookie scoped to cookiePath.
 func (s *BuiltinOAuthServer) IssueDashboardCSRFCookie(w http.ResponseWriter, cookiePath string) (string, error) {
+	return s.IssueDashboardCSRFCookieWithTTL(w, cookiePath, 10*time.Minute)
+}
+
+// IssueDashboardCSRFCookieWithTTL sets an HttpOnly CSRF cookie scoped to cookiePath with the given TTL.
+func (s *BuiltinOAuthServer) IssueDashboardCSRFCookieWithTTL(w http.ResponseWriter, cookiePath string, ttl time.Duration) (string, error) {
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
 	var buf [24]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", err
@@ -55,7 +63,7 @@ func (s *BuiltinOAuthServer) IssueDashboardCSRFCookie(w http.ResponseWriter, coo
 		Name:     dashboardCSRFCookieName,
 		Value:    tok,
 		Path:     cookiePath,
-		MaxAge:   600,
+		MaxAge:   int(ttl.Seconds()),
 		HttpOnly: true,
 		Secure:   strings.HasPrefix(strings.ToLower(s.publicURL), "https://"),
 		SameSite: http.SameSiteLaxMode,

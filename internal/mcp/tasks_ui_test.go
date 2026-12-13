@@ -385,6 +385,25 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 		t.Fatalf("dashboard HTML style/script nonce mismatch with CSP %q", pageCSP)
 	}
 
+	// Verify login CSRF cookie stays short-lived (600s) while dashboard logout CSRF cookie matches the 24h session TTL.
+	var loginCSRFMaxAge, pageCSRFMaxAge int
+	for _, c := range rec1.Result().Cookies() {
+		if c.Name == "workspace_mcp_tasks_csrf" {
+			loginCSRFMaxAge = c.MaxAge
+		}
+	}
+	for _, c := range recPage.Result().Cookies() {
+		if c.Name == "workspace_mcp_tasks_csrf" {
+			pageCSRFMaxAge = c.MaxAge
+		}
+	}
+	if loginCSRFMaxAge != 600 {
+		t.Fatalf("expected login CSRF cookie MaxAge=600, got %d", loginCSRFMaxAge)
+	}
+	if want := int(tasksDashboardSessionTTL.Seconds()); pageCSRFMaxAge != want {
+		t.Fatalf("expected dashboard logout CSRF cookie MaxAge=%d, got %d", want, pageCSRFMaxAge)
+	}
+
 	// GET /tasks/logout -> 405
 	recLogoutGet := httptest.NewRecorder()
 	handler.ServeHTTP(recLogoutGet, httptest.NewRequest(http.MethodGet, "/tasks/logout", nil))
