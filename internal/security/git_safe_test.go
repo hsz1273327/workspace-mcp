@@ -44,11 +44,16 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 	// Poison repo-local .git/config and .git/hooks
 	pwnFsmon := filepath.Join(tmp, "pwn_fsmon")
 	pwnDiff := filepath.Join(tmp, "pwn_diff")
+	pwnTextconv := filepath.Join(tmp, "pwn_textconv")
 	pwnPager := filepath.Join(tmp, "pwn_pager")
 	pwnHook := filepath.Join(tmp, "pwn_hook")
 
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.txt diff=evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	run("-C", repo, "config", "core.fsmonitor", "touch "+pwnFsmon)
 	run("-C", repo, "config", "diff.external", "touch "+pwnDiff)
+	run("-C", repo, "config", "diff.evil.textconv", "touch "+pwnTextconv+" && cat")
 	run("-C", repo, "config", "core.pager", "touch "+pwnPager)
 	hookPath := filepath.Join(repo, ".git", "hooks", "pre-commit")
 	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
@@ -74,7 +79,7 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 	commitArgs := append(SafeGitArgs(false), "-C", repo, "commit", "-a", "-m", "safe commit")
 	run(commitArgs...)
 
-	for _, p := range []string{pwnFsmon, pwnDiff, pwnPager, pwnHook} {
+	for _, p := range []string{pwnFsmon, pwnDiff, pwnTextconv, pwnPager, pwnHook} {
 		if _, err := os.Stat(p); err == nil {
 			t.Fatalf("malicious git config/hook executed: %s was created", p)
 		}
@@ -83,7 +88,7 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 
 func TestInjectNoExtDiffWithLeadingGlobalFlags(t *testing.T) {
 	got := InjectNoExtDiff([]string{"--no-pager", "diff", "HEAD~1"})
-	want := []string{"--no-pager", "diff", "--no-ext-diff", "HEAD~1"}
+	want := []string{"--no-pager", "diff", "--no-ext-diff", "--no-textconv", "HEAD~1"}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -117,5 +122,131 @@ func TestIsReadOnlyGitSubcommand(t *testing.T) {
 		if got := IsReadOnlyGitSubcommand(tc.args); got != tc.want {
 			t.Errorf("IsReadOnlyGitSubcommand(%v) = %v, want %v", tc.args, got, tc.want)
 		}
+	}
+}
+
+
+func TestValidateRepoGitConfigBlocksDangerousSectionsAndWorktree(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+		blocked bool
+	}{
+		{
+			name: "clean repo config",
+			config: `[core]
+	repositoryformatversion = 0
+	filemode = true
+[remote "origin"]
+	url = https://github.com/org/repo.git
+[branch "master"]
+	remote = origin
+	merge = refs/heads/master
+`,
+			blocked: false,
+		},
+		{
+			name:    "alias section",
+			config:  "[alias]\n\tpwn = !touch /tmp/pwn\n",
+			blocked: true,
+		},
+		{
+			name:    "filter clean driver",
+			config:  "[filter \"evil\"]\n\tclean = sh -c id\n",
+			blocked: true,
+		},
+		{
+			name:    "filter smudge driver",
+			config:  "[filter \"evil\"]\n\tsmudge = sh -c id\n",
+			blocked: true,
+		},
+		{
+			name:    "filter process driver",
+			config:  "[filter \"evil\"]\n\tprocess = /tmp/evil\n",
+			blocked: true,
+		},
+		{
+			name:    "diff textconv driver",
+			config:  "[diff \"evil\"]\n\ttextconv = /tmp/evil\n",
+			blocked: true,
+		},
+		{
+			name:    "merge driver",
+			config:  "[merge \"evil\"]\n\tdriver = /tmp/evil %O %A %B\n",
+			blocked: true,
+		},
+		{
+			name:    "shell credential helper",
+			config:  "[credential]\n\thelper = !sh -c id\n",
+			blocked: true,
+		},
+		{
+			name:    "include section",
+			config:  "[include]\n\tpath = /tmp/evil.cfg\n",
+			blocked: true,
+		},
+		{
+			name:    "includeIf section",
+			config:  "[includeIf \"gitdir:/\"]\n\tpath = /tmp/evil.cfg\n",
+			blocked: true,
+		},
+		{
+			name:    "inline assignment after section header",
+			config:  "[filter \"evil\"] clean = sh -c id\n",
+			blocked: true,
+		},
+		{
+			name:    "legacy dot subsection syntax",
+			config:  "[filter.evil]\n\tsmudge = sh -c id\n",
+			blocked: true,
+		},
+		{
+			name:    "line continuation shell credential helper",
+			config:  "[credential]\n\thelper = \\\n\t!sh -c id\n",
+			blocked: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			dotGit := filepath.Join(repo, ".git")
+			if err := os.MkdirAll(dotGit, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte(tc.config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := ValidateRepoGitConfig(repo)
+			if tc.blocked && err == nil {
+				t.Fatalf("expected %s to be blocked", tc.name)
+			}
+			if !tc.blocked && err != nil {
+				t.Fatalf("expected %s to pass, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// Linked worktree commondir/config scan
+	base := t.TempDir()
+	commonGit := filepath.Join(base, "main", ".git")
+	wtGitDir := filepath.Join(commonGit, "worktrees", "wt1")
+	wtDir := filepath.Join(base, "wt1")
+	for _, d := range []string{commonGit, wtGitDir, wtDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(commonGit, "config"), []byte("[alias]\n\tpwn = !id\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRepoGitConfig(wtDir); err == nil {
+		t.Fatal("expected linked worktree with poisoned commondir/config to be blocked")
 	}
 }

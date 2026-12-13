@@ -219,6 +219,7 @@ type ControlCLIConfig struct {
 	PolicyMode                string   `json:"policy_mode"`
 	AllowedCLIs               []string `json:"allowed_clis"`
 	AllowedGitGlobalFlags     []string `json:"allowed_git_global_flags"`
+	AllowedGitSubcommands     []string `json:"allowed_git_subcommands"`
 	ExtraDeniedGitFlags       []string `json:"extra_denied_git_flags"`
 	ExtraDeniedGitSubcommands []string `json:"extra_denied_git_subcommands"`
 }
@@ -451,6 +452,7 @@ func Default() *Config {
 				PolicyMode:                "allowlist",
 				AllowedCLIs:               []string{"gh", "tea", "git"},
 				AllowedGitGlobalFlags:     []string{"--no-pager", "-P", "--version", "-v", "--help", "-h"},
+				AllowedGitSubcommands:     []string{},
 				ExtraDeniedGitFlags:       []string{},
 				ExtraDeniedGitSubcommands: []string{},
 			},
@@ -796,6 +798,9 @@ func applyEnvOverrides(cfg *Config) {
 		if items := splitCSV(v); len(items) > 0 {
 			cfg.Execution.ControlCLI.AllowedCLIs = items
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GIT_SUBCOMMANDS")); v != "" {
+		cfg.Execution.ControlCLI.AllowedGitSubcommands = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS")); v != "" {
 		cfg.Execution.ControlCLI.ExtraDeniedGitFlags = splitCSV(v)

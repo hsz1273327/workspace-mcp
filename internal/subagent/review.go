@@ -540,6 +540,9 @@ func (e *Engine) gitRefExists(ctx context.Context, repoRoot string, gitHelper Gi
 }
 
 func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHelper, args ...string) (string, error) {
+	if err := security.ValidateRepoGitConfig(dir); err != nil {
+		return "", err
+	}
 	baseEnv := e.output.FilterEnv(os.Environ())
 	safeSubArgs := security.InjectNoExtDiff(args)
 	finalArgs := safeSubArgs
