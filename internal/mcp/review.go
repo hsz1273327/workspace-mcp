@@ -288,6 +288,15 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			return
 		}
 
+		// Enforce per-IP rate limiting BEFORE Bearer token authentication so
+		// unauthenticated brute-force probes are throttled immediately.
+		clientIP := ipResolver.ClientIP(r)
+		if !limiter.Allow(clientIP, time.Now()) {
+			w.Header().Set("Retry-After", "60")
+			writeJSONError(w, http.StatusTooManyRequests, "rate limit exceeded for review endpoint")
+			return
+		}
+
 		// Constant-time Bearer authentication
 		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 		const bearerPrefix = "Bearer "
@@ -300,13 +309,6 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		if subtle.ConstantTimeCompare(provided, expectedBytes) != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="workspace-mcp-review"`)
 			writeJSONError(w, http.StatusUnauthorized, "invalid Bearer token")
-			return
-		}
-
-		clientIP := ipResolver.ClientIP(r)
-		if !limiter.Allow(clientIP, time.Now()) {
-			w.Header().Set("Retry-After", "60")
-			writeJSONError(w, http.StatusTooManyRequests, "rate limit exceeded for review endpoint")
 			return
 		}
 

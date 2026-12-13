@@ -239,6 +239,7 @@ type ExecutionConfig struct {
 	PythonSandbox             string           `json:"python_sandbox"`
 	PythonSandboxExtraROPaths []string         `json:"python_sandbox_extra_ro_paths"`
 	PythonSandboxExtraRWPaths []string         `json:"python_sandbox_extra_rw_paths"`
+	PythonSandboxBlockTCP     bool             `json:"python_sandbox_block_tcp"`
 }
 
 // CredentialsConfig configures instance-level control-plane credentials for git, gh, and tea.
@@ -459,6 +460,7 @@ func Default() *Config {
 			PythonSandbox:             "landlock",
 			PythonSandboxExtraROPaths: []string{},
 			PythonSandboxExtraRWPaths: []string{},
+			PythonSandboxBlockTCP:     false,
 		},
 		Credentials: CredentialsConfig{
 			Gitea: map[string]GiteaCredentialsConfig{},
@@ -816,6 +818,11 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RW_PATHS")); v != "" {
 		cfg.Execution.PythonSandboxExtraRWPaths = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PYTHON_SANDBOX_BLOCK_TCP")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Execution.PythonSandboxBlockTCP = b
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_USER_NAME")); v != "" {
 		cfg.Credentials.Git.UserName = v

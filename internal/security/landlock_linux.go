@@ -49,6 +49,15 @@ const (
 	landlockAccessFSTruncate   uint64 = 1 << 14 // ABI v3 (Linux 6.2+)
 )
 
+// Landlock network access and IPC scoping flags (Linux UAPI include/uapi/linux/landlock.h).
+const (
+	landlockAccessNetBindTCP    uint64 = 1 << 0 // ABI v4 (Linux 6.7+)
+	landlockAccessNetConnectTCP uint64 = 1 << 1 // ABI v4 (Linux 6.7+)
+
+	landlockScopeAbstractUnixSocket uint64 = 1 << 0 // ABI v6 (Linux 6.12+)
+	landlockScopeSignal             uint64 = 1 << 1 // ABI v6 (Linux 6.12+)
+)
+
 const (
 	landlockFSABIV1 uint64 = landlockAccessFSExecute |
 		landlockAccessFSWriteFile |
@@ -91,7 +100,9 @@ const (
 )
 
 type landlockRulesetAttr struct {
-	handledAccessFS uint64
+	handledAccessFS  uint64
+	handledAccessNet uint64 // ABI v4 (Linux 6.7+)
+	scoped           uint64 // ABI v6 (Linux 6.12+)
 }
 
 type landlockPathBeneathAttr struct {
@@ -124,6 +135,29 @@ func handledAccessForABI(abi int) uint64 {
 		mask |= landlockAccessFSTruncate
 	}
 	return mask
+}
+
+// buildLandlockRulesetAttr constructs the kernel ABI-appropriate landlock_ruleset_attr
+// and exact struct byte size for landlock_create_ruleset:
+//   - ABI v1..v3: handledAccessFS only (8 bytes)
+//   - ABI v4..v5: + optional handledAccessNet (16 bytes)
+//   - ABI v6+:    + automatic LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL (24 bytes)
+func buildLandlockRulesetAttr(abi int, blockTCP bool) (landlockRulesetAttr, uintptr) {
+	attr := landlockRulesetAttr{
+		handledAccessFS: handledAccessForABI(abi),
+	}
+	size := unsafe.Offsetof(attr.handledAccessNet)
+	if abi >= 4 {
+		size = unsafe.Offsetof(attr.scoped)
+		if blockTCP {
+			attr.handledAccessNet = landlockAccessNetConnectTCP
+		}
+	}
+	if abi >= 6 {
+		size = unsafe.Sizeof(attr)
+		attr.scoped = landlockScopeAbstractUnixSocket | landlockScopeSignal
+	}
+	return attr, size
 }
 
 // PrepareLandlockPython constructs an *exec.Cmd for control-plane python3 execution,
@@ -182,12 +216,23 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 		return nil, errors.New(`linux landlock LSM is unavailable on this kernel (ABI=0); upgrade to Linux >= 5.13 or explicitly opt out via execution.python_sandbox: "off" (or "auto")`)
 	}
 
+	if req.Config.BlockTCPConnect && abi < 4 {
+		if mode == PythonSandboxAuto {
+			slog.Warn("Linux Landlock kernel ABI does not support TCP connect restriction (requires ABI >= 4 / Linux >= 6.7); continuing with filesystem Landlock only",
+				"abi", abi,
+				"command", command,
+			)
+		} else {
+			return nil, fmt.Errorf(`linux landlock ABI=%d does not support outbound TCP connect restriction (requires ABI >= 4 / Linux >= 6.7); upgrade kernel, set execution.python_sandbox_block_tcp: false, or use execution.python_sandbox: "auto"`, abi)
+		}
+	}
+
 	selfExe, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace-mcp executable for landlock helper: %w", err)
 	}
 
-	spec := buildCommandLandlockSpec(targetBin, req)
+	spec := buildCommandLandlockSpec(targetBin, req, mode)
 	rawSpec, err := json.Marshal(spec)
 	if err != nil {
 		return nil, fmt.Errorf("marshal landlock exec spec: %w", err)
@@ -202,7 +247,7 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 	return cmd, nil
 }
 
-func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest) landlockExecSpec {
+func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode PythonSandboxMode) landlockExecSpec {
 	rwPaths := make([]string, 0, 4+len(req.Config.ExtraRWPaths))
 	appendResolved := func(dst []string, p string) []string {
 		p = strings.TrimSpace(p)
@@ -262,11 +307,13 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest) land
 	}
 
 	return landlockExecSpec{
-		TargetBinary: targetBin,
-		RWPaths:      dedupeStrings(rwPaths),
-		ROExecPaths:  dedupeStrings(roExecPaths),
-		DevRWFiles:   []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
-		AllowRWExec:  strings.TrimSpace(req.Command) != "python3",
+		TargetBinary:    targetBin,
+		RWPaths:         dedupeStrings(rwPaths),
+		ROExecPaths:     dedupeStrings(roExecPaths),
+		DevRWFiles:      []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
+		AllowRWExec:     strings.TrimSpace(req.Command) != "python3",
+		BlockTCPConnect: req.Config.BlockTCPConnect,
+		RequireTCPBlock: req.Config.BlockTCPConnect && mode != PythonSandboxAuto,
 	}
 }
 
@@ -334,13 +381,16 @@ func applyLandlockRuleset(spec landlockExecSpec) error {
 	if abi < 1 {
 		return errors.New("linux landlock LSM is not supported by kernel")
 	}
-	handled := handledAccessForABI(abi)
+	if spec.BlockTCPConnect && spec.RequireTCPBlock && abi < 4 {
+		return fmt.Errorf("linux landlock ABI=%d does not support TCP connect restriction (requires ABI >= 4)", abi)
+	}
 
-	attr := landlockRulesetAttr{handledAccessFS: handled}
+	attr, attrSize := buildLandlockRulesetAttr(abi, spec.BlockTCPConnect)
+	handled := attr.handledAccessFS
 	r1, _, errno := syscall.Syscall(
 		sysLandlockCreateRuleset,
 		uintptr(unsafe.Pointer(&attr)),
-		unsafe.Sizeof(attr),
+		attrSize,
 		0,
 	)
 	if errno != 0 {

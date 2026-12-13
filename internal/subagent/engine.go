@@ -433,7 +433,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		runArgs = append(runArgs, e.dockerSecurityArgs()...)
 		runArgs = append(runArgs,
 			"--read-only",
-			"--tmpfs", "/tmp:rw,nosuid,size=256m",
+			"--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m",
 			"-v", repoRoot+":"+repoRoot+":ro",
 			"-w", workDir,
 			"-e", "HOME=/tmp",

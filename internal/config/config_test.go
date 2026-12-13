@@ -472,10 +472,14 @@ func TestExecutionPythonSandboxConfigValidationAndEnv(t *testing.T) {
 	if cfg.Execution.PythonSandbox != "landlock" {
 		t.Fatalf("expected default python_sandbox=landlock, got %q", cfg.Execution.PythonSandbox)
 	}
+	if cfg.Execution.PythonSandboxBlockTCP {
+		t.Fatal("expected default python_sandbox_block_tcp=false")
+	}
 
 	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX", "off")
 	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RO_PATHS", "/opt/py/lib,/opt/extra")
 	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX_EXTRA_RW_PATHS", "/var/cache/py")
+	t.Setenv("WORKSPACE_MCP_PYTHON_SANDBOX_BLOCK_TCP", "true")
 	applyEnvOverrides(cfg)
 	if cfg.Execution.PythonSandbox != "off" {
 		t.Fatalf("expected env override python_sandbox=off, got %q", cfg.Execution.PythonSandbox)
@@ -485,6 +489,9 @@ func TestExecutionPythonSandboxConfigValidationAndEnv(t *testing.T) {
 	}
 	if len(cfg.Execution.PythonSandboxExtraRWPaths) != 1 || cfg.Execution.PythonSandboxExtraRWPaths[0] != "/var/cache/py" {
 		t.Fatalf("unexpected extra RW paths: %v", cfg.Execution.PythonSandboxExtraRWPaths)
+	}
+	if !cfg.Execution.PythonSandboxBlockTCP {
+		t.Fatal("expected env override python_sandbox_block_tcp=true")
 	}
 
 	cfg.Execution.PythonSandbox = "bogus"
