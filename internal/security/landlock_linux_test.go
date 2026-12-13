@@ -182,6 +182,18 @@ func TestPrepareLandlockCommandBashBlocksOutsideSecretsAndAllowsRepo(t *testing.
 cat hello.txt
 echo "ok" > out.txt
 echo "tmp" > "$TMPDIR/scratch.txt"
+cat <<'EOF' > ./helper.sh
+#!/usr/bin/env bash
+echo "REPO_EXEC_OK"
+EOF
+chmod +x ./helper.sh
+./helper.sh
+cat <<'EOF' > "$TMPDIR/tmp_exec.sh"
+#!/usr/bin/env bash
+echo "TMP_EXEC_OK"
+EOF
+chmod +x "$TMPDIR/tmp_exec.sh"
+"$TMPDIR/tmp_exec.sh"
 if cat %q >/dev/null 2>&1; then
   echo "LEAKED"
   exit 1
@@ -205,7 +217,10 @@ echo "BASH_SANDBOX_OK"
 	if err != nil {
 		t.Fatalf("sandboxed bash failed: %v\noutput: %s", err, string(out))
 	}
-	if !strings.Contains(string(out), "hello-bash") || !strings.Contains(string(out), "BASH_SANDBOX_OK") {
+	if !strings.Contains(string(out), "hello-bash") ||
+		!strings.Contains(string(out), "REPO_EXEC_OK") ||
+		!strings.Contains(string(out), "TMP_EXEC_OK") ||
+		!strings.Contains(string(out), "BASH_SANDBOX_OK") {
 		t.Fatalf("unexpected sandboxed bash output: %s", string(out))
 	}
 }

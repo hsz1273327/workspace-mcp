@@ -420,9 +420,13 @@ func (e *DevContainerExecutor) IsTracked(folder string) bool {
 	if trimmed == "" {
 		return false
 	}
+	cleaned := normalizeRepoKey(trimmed)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	_, ok := e.lastUsed[trimmed]
+	if _, ok := e.lastUsed[trimmed]; ok {
+		return true
+	}
+	_, ok := e.lastUsed[cleaned]
 	return ok
 }
 

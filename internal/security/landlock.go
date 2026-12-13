@@ -76,6 +76,7 @@ type landlockExecSpec struct {
 	RWPaths      []string `json:"rw_paths"`
 	ROExecPaths  []string `json:"ro_exec_paths"`
 	DevRWFiles   []string `json:"dev_rw_files"`
+	AllowRWExec  bool     `json:"allow_rw_exec,omitempty"`
 }
 
 func withTempDirEnv(env []string, tempDir string) []string {

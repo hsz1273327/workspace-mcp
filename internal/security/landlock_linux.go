@@ -266,6 +266,7 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest) land
 		RWPaths:      dedupeStrings(rwPaths),
 		ROExecPaths:  dedupeStrings(roExecPaths),
 		DevRWFiles:   []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
+		AllowRWExec:  strings.TrimSpace(req.Command) != "python3",
 	}
 }
 
@@ -352,8 +353,12 @@ func applyLandlockRuleset(spec landlockExecSpec) error {
 		}
 	}()
 
+	rwAccess := landlockRWDirAccess
+	if spec.AllowRWExec {
+		rwAccess |= landlockAccessFSExecute
+	}
 	for _, p := range spec.RWPaths {
-		if err := addLandlockPathRule(rulesetFd, p, landlockRWDirAccess, handled, true); err != nil {
+		if err := addLandlockPathRule(rulesetFd, p, rwAccess, handled, true); err != nil {
 			return fmt.Errorf("add RW rule for %q: %w", p, err)
 		}
 	}
