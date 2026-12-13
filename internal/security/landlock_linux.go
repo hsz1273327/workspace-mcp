@@ -263,8 +263,18 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 
 	rwPaths = appendResolved(rwPaths, req.RepoRoot)
 	rwPaths = appendResolved(rwPaths, req.TempDir)
+	optionalRWPaths := make([]string, 0, len(req.Config.ExtraRWPaths)*2)
 	for _, extra := range req.Config.ExtraRWPaths {
-		rwPaths = appendResolved(rwPaths, extra)
+		trimmed := strings.TrimSpace(extra)
+		if trimmed == "" {
+			continue
+		}
+		if _, statErr := os.Stat(trimmed); statErr != nil && os.IsNotExist(statErr) {
+			slog.Warn("execution.sandbox.extra_rw_paths entry does not exist; skipping Landlock RW rule",
+				"path", trimmed,
+			)
+		}
+		optionalRWPaths = appendResolved(optionalRWPaths, trimmed)
 	}
 
 	roExecPaths := []string{
@@ -291,7 +301,19 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 	}
 	// Shell commands (run_bash / start_bg) need standard POSIX binaries under /bin and /usr/bin,
 	// while intentionally keeping /usr/local/bin (gh, tea, docker, devcontainer) excluded.
-	if strings.TrimSpace(req.Command) != "python3" {
+	// When python3 resolves to a non-ELF wrapper script (e.g. pyenv/asdf/mise/uv shim),
+	// also allow its shebang interpreter, wrapper directory, and standard POSIX bins.
+	needPOSIXBins := strings.TrimSpace(req.Command) != "python3"
+	if !needPOSIXBins {
+		if interp, isScript := inspectShebangScript(targetBin); isScript {
+			needPOSIXBins = true
+			if interp != "" {
+				roExecPaths = appendResolved(roExecPaths, interp)
+			}
+			roExecPaths = appendResolved(roExecPaths, filepath.Dir(targetBin))
+		}
+	}
+	if needPOSIXBins {
 		for _, p := range []string{"/bin", "/usr/bin", "/etc/alternatives"} {
 			roExecPaths = appendResolved(roExecPaths, p)
 		}
@@ -309,6 +331,7 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 	return landlockExecSpec{
 		TargetBinary:    targetBin,
 		RWPaths:         dedupeStrings(rwPaths),
+		OptionalRWPaths: dedupeStrings(optionalRWPaths),
 		ROExecPaths:     dedupeStrings(roExecPaths),
 		DevRWFiles:      []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
 		AllowRWExec:     strings.TrimSpace(req.Command) != "python3",
@@ -412,6 +435,11 @@ func applyLandlockRuleset(spec landlockExecSpec) error {
 			return fmt.Errorf("add RW rule for %q: %w", p, err)
 		}
 	}
+	for _, p := range spec.OptionalRWPaths {
+		if err := addLandlockPathRule(rulesetFd, p, rwAccess, handled, false); err != nil {
+			return fmt.Errorf("add optional RW rule for %q: %w", p, err)
+		}
+	}
 	for _, p := range spec.ROExecPaths {
 		if err := addLandlockPathRule(rulesetFd, p, landlockROExecDirAccess, handled, false); err != nil {
 			return fmt.Errorf("add RO rule for %q: %w", p, err)
@@ -478,4 +506,32 @@ func addLandlockPathRule(rulesetFd int, path string, desiredAccess, handled uint
 		return errno
 	}
 	return nil
+}
+
+// inspectShebangScript reports whether path starts with a #! shebang line
+// (rather than an ELF binary) and returns the parsed interpreter path if any.
+func inspectShebangScript(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = f.Close() }()
+
+	var buf [256]byte
+	n, err := f.Read(buf[:])
+	if n < 2 || (err != nil && n == 0) {
+		return "", false
+	}
+	if buf[0] != '#' || buf[1] != '!' {
+		return "", false
+	}
+	line := string(buf[2:n])
+	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+		line = line[:idx]
+	}
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return "", true
+	}
+	return fields[0], true
 }

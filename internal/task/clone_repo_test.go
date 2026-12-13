@@ -161,7 +161,6 @@ func TestCloneRepoValidationAndAllowlist(t *testing.T) {
 	}
 }
 
-
 func TestCloneRepoBackgroundEnforcesAllowedProjectsBeforeStartingTask(t *testing.T) {
 	root := t.TempDir()
 	guard, err := security.NewPathGuard(root, []string{"github.com/allowed/repo"})

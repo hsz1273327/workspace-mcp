@@ -883,7 +883,6 @@ func TestBuiltinOAuthTrustedProxyRateLimitingPerClientIP(t *testing.T) {
 	}
 }
 
-
 func TestBuiltinOAuthSigningSecretMinLengthAndWeakPasswordCheck(t *testing.T) {
 	_, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
 		PublicURL:           "https://mcp.example.com",

@@ -125,11 +125,10 @@ func TestIsReadOnlyGitSubcommand(t *testing.T) {
 	}
 }
 
-
 func TestValidateRepoGitConfigBlocksDangerousSectionsAndWorktree(t *testing.T) {
 	cases := []struct {
-		name   string
-		config string
+		name    string
+		config  string
 		blocked bool
 	}{
 		{

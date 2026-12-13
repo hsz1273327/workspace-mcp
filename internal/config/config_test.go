@@ -512,6 +512,13 @@ func TestExecutionSandboxConfigValidationAndEnv(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected relative execution.sandbox.extra_rw_paths entry to fail validation")
 	}
+
+	cfg.Execution.Sandbox.ExtraRWPaths = nil
+	cfg.Execution.Sandbox.Mode = "off"
+	cfg.Execution.Sandbox.BlockTCP = true
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected execution.sandbox.block_tcp=true with mode=off to fail validation")
+	}
 }
 
 func TestExecutionSandboxConfigLoadYAML(t *testing.T) {

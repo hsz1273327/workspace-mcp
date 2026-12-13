@@ -115,9 +115,15 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 	}
 
 	deps := Dependencies{
-		Version:   "test",
-		Config:    cfg,
-		Auth:      func() security.HTTPMiddleware { v, err := security.NewCFJWTVerifier(security.AuthOptions{LocalDevBypass: true}); if err != nil { t.Fatalf("NewBearerVerifier: %v", err) }; return v }(),
+		Version: "test",
+		Config:  cfg,
+		Auth: func() security.HTTPMiddleware {
+			v, err := security.NewCFJWTVerifier(security.AuthOptions{LocalDevBypass: true})
+			if err != nil {
+				t.Fatalf("NewBearerVerifier: %v", err)
+			}
+			return v
+		}(),
 		Workspace: wsSvc,
 		Tasks:     taskMgr,
 		Subagent:  subEng,
@@ -331,7 +337,6 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 	}
 }
 
-
 func TestReviewHTTPEndpointRateLimitAndConcurrencyCap(t *testing.T) {
 	deps, _ := setupReviewTestDeps(t, true)
 	deps.Config.Subagent.ReviewHTTP.RateLimitPerMin = 2
@@ -373,7 +378,6 @@ func TestReviewHTTPEndpointRateLimitAndConcurrencyCap(t *testing.T) {
 		t.Fatalf("expected second IP to pass rate limiter (400), got %d", recOther.Code)
 	}
 }
-
 
 func TestReviewHTTPEndpointConcurrencyCapReturns503(t *testing.T) {
 	deps, _ := setupReviewTestDeps(t, true)
@@ -429,7 +433,6 @@ func TestReviewHTTPEndpointConcurrencyCapReturns503(t *testing.T) {
 		t.Fatalf("expected second concurrent request to return 503 with Retry-After, got %d (Retry-After=%q)", rec2.Code, rec2.Header().Get("Retry-After"))
 	}
 }
-
 
 func TestReviewHTTPEndpointPreAuthRateLimitBlocksBruteForce(t *testing.T) {
 	deps, _ := setupReviewTestDeps(t, true)

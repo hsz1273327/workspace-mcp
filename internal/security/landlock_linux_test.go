@@ -371,3 +371,66 @@ except PermissionError:
 		}
 	}
 }
+
+func TestPrepareLandlockPythonSupportsShebangWrapperAndMissingExtraRWPath(t *testing.T) {
+	if LandlockABIVersion() < 1 {
+		t.Skip("Linux Landlock LSM not supported by current kernel")
+	}
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "repo")
+	shimDir := filepath.Join(root, "shims")
+	siblingDir := filepath.Join(root, "secret")
+	tempDir := filepath.Join(root, "tmp")
+	for _, d := range []string{repoDir, shimDir, siblingDir, tempDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	secretFile := filepath.Join(siblingDir, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("TOP_SECRET"), 0o600); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+
+	shimPath := filepath.Join(shimDir, "python3")
+	shimScript := fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", realPython)
+	if err := os.WriteFile(shimPath, []byte(shimScript), 0o755); err != nil {
+		t.Fatalf("write python3 shim: %v", err)
+	}
+
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	script := fmt.Sprintf(`
+try:
+    open(%q, "r").read()
+    raise SystemExit("SECURITY_BREACH")
+except PermissionError:
+    print("SHIM_SANDBOX_OK")
+`, secretFile)
+
+	cmd, err := PrepareLandlockPython(context.Background(), LandlockPythonRequest{
+		Config: SandboxConfig{
+			Mode:         SandboxLandlock,
+			ExtraRWPaths: []string{filepath.Join(root, "does-not-exist-yet")},
+		},
+		RepoRoot: repoDir,
+		WorkDir:  repoDir,
+		TempDir:  tempDir,
+		Script:   script,
+		Env:      os.Environ(),
+	})
+	if err != nil {
+		t.Fatalf("PrepareLandlockPython(shim + missing extra RW): %v", err)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("shebang python3 shim failed under Landlock: %v\noutput: %s", err, string(out))
+	}
+	if !strings.Contains(string(out), "SHIM_SANDBOX_OK") {
+		t.Fatalf("unexpected output: %s", string(out))
+	}
+}

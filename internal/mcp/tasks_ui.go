@@ -758,4 +758,3 @@ func setDashboardSecurityHeaders(w http.ResponseWriter, nonce string, allowScrip
 		w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; frame-ancestors 'none'", nonce))
 	}
 }
-

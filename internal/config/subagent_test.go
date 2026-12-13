@@ -166,7 +166,73 @@ func TestValidateSubagentAndRBACSwitchErrors(t *testing.T) {
 				c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_TOK"
 				c.Subagent.ReviewHTTP.Path = "/mcp"
 			},
-			wantErr: "conflicts with server endpoint path",
+			wantErr: "conflicts with reserved server endpoint",
+		},
+		{
+			name: "review_http path conflicts with tasks_path",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.ReviewHTTP.Enabled = true
+				c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_TOK"
+				c.Subagent.ReviewHTTP.Path = "/tasks"
+			},
+			wantErr: "conflicts with server.tasks_path",
+		},
+		{
+			name: "review_http path conflicts with tasks_path subtree",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.ReviewHTTP.Enabled = true
+				c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_TOK"
+				c.Subagent.ReviewHTTP.Path = "/tasks/api"
+			},
+			wantErr: "conflicts with server.tasks_path",
+		},
+		{
+			name: "review_http path conflicts with preview prefix",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.ReviewHTTP.Enabled = true
+				c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_TOK"
+				c.Subagent.ReviewHTTP.Path = "/preview/"
+			},
+			wantErr: "conflicts with reserved /preview/ route prefix",
+		},
+		{
+			name: "review_http path conflicts with icon route",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.ReviewHTTP.Enabled = true
+				c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_TOK"
+				c.Subagent.ReviewHTTP.Path = "/favicon.ico"
+			},
+			wantErr: "conflicts with reserved server endpoint",
+		},
+		{
+			name: "review_http path conflicts with oauth route",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.ReviewHTTP.Enabled = true
+				c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_TOK"
+				c.Subagent.ReviewHTTP.Path = "/oauth/token"
+			},
+			wantErr: "conflicts with reserved server endpoint",
+		},
+		{
+			name: "review_http path cannot be root",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.ReviewHTTP.Enabled = true
+				c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_TOK"
+				c.Subagent.ReviewHTTP.Path = "/"
+			},
+			wantErr: "cannot be the root path",
 		},
 		{
 			name: "all subagent surfaces disabled while enabled=true",

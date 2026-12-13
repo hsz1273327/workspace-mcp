@@ -268,7 +268,6 @@ func TestBuildAsyncHintDynamicNotifications(t *testing.T) {
 	}
 }
 
-
 func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	wsRoot := t.TempDir()
 	cfg := config.Default()

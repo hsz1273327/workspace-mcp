@@ -264,7 +264,7 @@ func TestSyncInboxAsyncTriggerAndJobStatusPolling(t *testing.T) {
 				return
 			}
 			if jobError != "" {
-				_, _ = w.Write([]byte(`{"finished":true,"success":false,"error":"`+jobError+`","duration":8.2}`))
+				_, _ = w.Write([]byte(`{"finished":true,"success":false,"error":"` + jobError + `","duration":8.2}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"finished":true,"success":true,"error":"","duration":12.4}`))
