@@ -154,3 +154,73 @@ print("LANDLOCK_VERIFIED")
 		t.Fatalf("expected extra RO path to be readable, got: %s", string(outExtra))
 	}
 }
+
+
+func TestPrepareLandlockCommandBashBlocksOutsideSecretsAndAllowsRepo(t *testing.T) {
+	if LandlockABIVersion() < 1 {
+		t.Skip("Linux Landlock LSM is not supported on this kernel")
+	}
+
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "repo")
+	siblingDir := filepath.Join(root, "sibling")
+	tempDir := filepath.Join(root, "tmp")
+	for _, d := range []string{repoDir, siblingDir, tempDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "hello.txt"), []byte("hello-bash"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(siblingDir, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("TOP_SECRET_BASH"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	script := fmt.Sprintf(`set -euo pipefail
+cat hello.txt
+echo "ok" > out.txt
+echo "tmp" > "$TMPDIR/scratch.txt"
+cat <<'EOF' > ./helper.sh
+#!/usr/bin/env bash
+echo "REPO_EXEC_OK"
+EOF
+chmod +x ./helper.sh
+./helper.sh
+cat <<'EOF' > "$TMPDIR/tmp_exec.sh"
+#!/usr/bin/env bash
+echo "TMP_EXEC_OK"
+EOF
+chmod +x "$TMPDIR/tmp_exec.sh"
+"$TMPDIR/tmp_exec.sh"
+if cat %q >/dev/null 2>&1; then
+  echo "LEAKED"
+  exit 1
+fi
+echo "BASH_SANDBOX_OK"
+`, secretFile)
+
+	cmd, err := PrepareLandlockCommand(context.Background(), LandlockCommandRequest{
+		Config:   PythonSandboxConfig{Mode: PythonSandboxLandlock},
+		RepoRoot: repoDir,
+		WorkDir:  repoDir,
+		TempDir:  tempDir,
+		Command:  "bash",
+		Args:     []string{"-c", script},
+		Env:      os.Environ(),
+	})
+	if err != nil {
+		t.Fatalf("PrepareLandlockCommand(bash) failed: %v", err)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sandboxed bash failed: %v\noutput: %s", err, string(out))
+	}
+	if !strings.Contains(string(out), "hello-bash") ||
+		!strings.Contains(string(out), "REPO_EXEC_OK") ||
+		!strings.Contains(string(out), "TMP_EXEC_OK") ||
+		!strings.Contains(string(out), "BASH_SANDBOX_OK") {
+		t.Fatalf("unexpected sandboxed bash output: %s", string(out))
+	}
+}

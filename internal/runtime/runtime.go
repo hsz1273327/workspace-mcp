@@ -414,12 +414,34 @@ func stopDevContainerByFolder(ctx context.Context, workDir string) error {
 	return exec.CommandContext(stopCtx, dockerPath, args...).Run()
 }
 
+// IsTracked reports whether folder currently has a tracked Dev Container entry.
+func (e *DevContainerExecutor) IsTracked(folder string) bool {
+	trimmed := strings.TrimSpace(folder)
+	if trimmed == "" {
+		return false
+	}
+	cleaned := normalizeRepoKey(trimmed)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.lastUsed[trimmed]; ok {
+		return true
+	}
+	_, ok := e.lastUsed[cleaned]
+	return ok
+}
+
 // Router selects DirectExecutor or DevContainerExecutor based on configuration and project files.
+// In ModeAuto, once a repository is observed with .devcontainer/devcontainer.json (or has a
+// tracked Dev Container), Router refuses to silently downgrade it to DirectExecutor if the
+// config file later disappears.
 type Router struct {
 	defaultMode  Mode
 	overrides    map[string]Mode
 	direct       *DirectExecutor
 	devContainer *DevContainerExecutor
+
+	mu                     sync.Mutex
+	knownDevContainerRepos map[string]struct{}
 }
 
 // NewRouter creates a runtime Router.
@@ -432,16 +454,48 @@ func NewRouter(defaultMode Mode, overrides map[string]Mode, devContainerCLI stri
 		copied[k] = v
 	}
 	return &Router{
-		defaultMode:  defaultMode,
-		overrides:    copied,
-		direct:       &DirectExecutor{},
-		devContainer: NewDevContainerExecutor(devContainerCLI),
+		defaultMode:            defaultMode,
+		overrides:              copied,
+		direct:                 &DirectExecutor{},
+		devContainer:           NewDevContainerExecutor(devContainerCLI),
+		knownDevContainerRepos: make(map[string]struct{}),
 	}
 }
 
-// Resolve selects the appropriate Executor for the canonical projectName (<host>/<owner>/<repo>)
-// and repository root repoRoot (checked for .devcontainer/devcontainer.json in ModeAuto).
-func (r *Router) Resolve(projectName, repoRoot string) Executor {
+func normalizeRepoKey(repoRoot string) string {
+	trimmed := strings.TrimSpace(repoRoot)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
+
+func (r *Router) rememberDevContainerRepo(repoRoot string) {
+	key := normalizeRepoKey(repoRoot)
+	if key == "" {
+		return
+	}
+	r.mu.Lock()
+	r.knownDevContainerRepos[key] = struct{}{}
+	r.mu.Unlock()
+}
+
+func (r *Router) isKnownDevContainerRepo(repoRoot string) bool {
+	key := normalizeRepoKey(repoRoot)
+	if key == "" {
+		return false
+	}
+	r.mu.Lock()
+	_, ok := r.knownDevContainerRepos[key]
+	r.mu.Unlock()
+	return ok
+}
+
+// ResolveChecked selects the appropriate Executor for projectName and repoRoot, returning an
+// error if ModeAuto detects that a previously-configured or tracked Dev Container repository
+// has lost its .devcontainer/devcontainer.json (preventing silent downgrade to control-plane
+// DirectExecutor).
+func (r *Router) ResolveChecked(projectName, repoRoot string) (Executor, error) {
 	mode := r.defaultMode
 	if projectName != "" {
 		if ov, ok := r.overrides[projectName]; ok {
@@ -451,15 +505,34 @@ func (r *Router) Resolve(projectName, repoRoot string) Executor {
 
 	switch mode {
 	case ModeDirect:
-		return r.direct
+		return r.direct, nil
 	case ModeDevContainer:
-		return r.devContainer
+		return r.devContainer, nil
 	default:
 		if hasDevContainerConfig(repoRoot) {
-			return r.devContainer
+			r.rememberDevContainerRepo(repoRoot)
+			return r.devContainer, nil
 		}
-		return r.direct
+		if r.isKnownDevContainerRepo(repoRoot) || r.devContainer.IsTracked(repoRoot) {
+			slog.Warn("refusing silent downgrade from DevContainer to direct control-plane execution",
+				"project", projectName,
+				"repo_root", repoRoot,
+			)
+			return nil, fmt.Errorf("refusing silent downgrade from DevContainer to control-plane direct execution for %q: .devcontainer/devcontainer.json was previously present or a Dev Container is tracked, but the config file is now missing; restore .devcontainer/devcontainer.json or explicitly set runtime.overrides[%q]: direct", projectName, projectName)
+		}
+		return r.direct, nil
 	}
+}
+
+// Resolve selects the appropriate Executor for the canonical projectName (<host>/<owner>/<repo>)
+// and repository root repoRoot. If an anti-downgrade condition is detected in ModeAuto, it
+// fails closed by returning DevContainerExecutor rather than silently downgrading to direct.
+func (r *Router) Resolve(projectName, repoRoot string) Executor {
+	exec, err := r.ResolveChecked(projectName, repoRoot)
+	if err != nil {
+		return r.devContainer
+	}
+	return exec
 }
 
 // TouchDevContainerIfTracked refreshes the activity timestamp for repoRoot if it has a tracked Dev Container.
@@ -467,8 +540,10 @@ func (r *Router) TouchDevContainerIfTracked(repoRoot string) {
 	r.devContainer.TouchIfTracked(repoRoot)
 }
 
-// MarkDevContainerTracked records repoRoot as an active tracked Dev Container for idle reclamation.
+// MarkDevContainerTracked records repoRoot as an active tracked Dev Container for idle reclamation
+// and anti-downgrade protection.
 func (r *Router) MarkDevContainerTracked(repoRoot string) {
+	r.rememberDevContainerRepo(repoRoot)
 	r.devContainer.Touch(repoRoot)
 }
 

@@ -342,3 +342,66 @@ func TestDevContainerReclaimIdleActiveExemptionAndRestart(t *testing.T) {
 		t.Fatalf("expected 1 devcontainer up restart call after reclaim, got %d", got)
 	}
 }
+
+
+func TestRouterAutoModeBlocksSilentDowngrade(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "demo")
+	dcDir := filepath.Join(repo, ".devcontainer")
+	dcFile := filepath.Join(dcDir, "devcontainer.json")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dcFile, []byte(`{"image":"debian:bookworm-slim"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	router := NewRouter(ModeAuto, nil, "devcontainer")
+
+	// 1. Initial resolve sees .devcontainer/devcontainer.json -> ModeDevContainer.
+	exec1, err := router.ResolveChecked("github.com/org/demo", repo)
+	if err != nil {
+		t.Fatalf("initial ResolveChecked failed: %v", err)
+	}
+	if exec1.Mode() != ModeDevContainer {
+		t.Fatalf("expected ModeDevContainer, got %q", exec1.Mode())
+	}
+
+	// 2. Removing .devcontainer/devcontainer.json must refuse silent downgrade to DirectExecutor.
+	if err := os.Remove(dcFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.ResolveChecked("github.com/org/demo", repo); err == nil || !strings.Contains(err.Error(), "refusing silent downgrade") {
+		t.Fatalf("expected silent downgrade error after removing devcontainer.json, got %v", err)
+	}
+	// Unchecked Resolve must fail closed to ModeDevContainer rather than ModeDirect.
+	if execFallback := router.Resolve("github.com/org/demo", repo); execFallback.Mode() != ModeDevContainer {
+		t.Fatalf("expected Resolve to fail closed to ModeDevContainer, got %q", execFallback.Mode())
+	}
+
+	// 3. Restoring .devcontainer/devcontainer.json allows DevContainer again.
+	if err := os.WriteFile(dcFile, []byte(`{"image":"debian:bookworm-slim"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	execRestored, err := router.ResolveChecked("github.com/org/demo", repo)
+	if err != nil || execRestored.Mode() != ModeDevContainer {
+		t.Fatalf("expected restored ModeDevContainer, got exec=%v err=%v", execRestored, err)
+	}
+
+	// 4. MarkDevContainerTracked also prevents downgrade even without prior ResolveChecked.
+	repo2 := filepath.Join(root, "github.com", "org", "tracked-only")
+	if err := os.MkdirAll(repo2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	router.MarkDevContainerTracked(repo2)
+	if _, err := router.ResolveChecked("github.com/org/tracked-only", repo2); err == nil || !strings.Contains(err.Error(), "refusing silent downgrade") {
+		t.Fatalf("expected anti-downgrade error for tracked repo without devcontainer.json, got %v", err)
+	}
+
+	// 5. Explicit ModeDirect override permits direct execution.
+	routerOverride := NewRouter(ModeAuto, map[string]Mode{"github.com/org/demo": ModeDirect}, "devcontainer")
+	execOv, err := routerOverride.ResolveChecked("github.com/org/demo", repo)
+	if err != nil || execOv.Mode() != ModeDirect {
+		t.Fatalf("expected explicit ModeDirect override to succeed, got exec=%v err=%v", execOv, err)
+	}
+}

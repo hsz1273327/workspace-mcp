@@ -75,7 +75,10 @@ func (e *DevContainerExecutor) ReadFile(ctx context.Context, workspaceFolder, co
 // with projectName/repoRoot. Rejects repositories that do not run in DevContainer mode so
 // container_path can never be used to read arbitrary host filesystem paths.
 func (r *Router) ReadContainerFile(ctx context.Context, projectName, repoRoot, containerPath string, maxBytes int64) ([]byte, error) {
-	execBackend := r.Resolve(projectName, repoRoot)
+	execBackend, err := r.ResolveChecked(projectName, repoRoot)
+	if err != nil {
+		return nil, err
+	}
 	if execBackend.Mode() != ModeDevContainer {
 		return nil, errors.New("container_path is only supported for repositories running in DevContainer mode; pass a workspace path via 'path' instead")
 	}

@@ -112,6 +112,7 @@ type bgTask struct {
 	cancel        context.CancelFunc
 	buf           *lockedBuffer
 	logFile       *os.File
+	tempDir       string
 	doneCh        chan struct{}
 	customCancel  func()
 	formatSummary func([]byte) string
@@ -374,7 +375,7 @@ func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, 
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
 	}
-	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, false)
+	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false)
 }
 
 // RunPython executes a python3 script synchronously inside a <host>/<owner>/<repo> directory.
@@ -384,7 +385,7 @@ func (m *Manager) RunPython(ctx context.Context, project, workDir, script string
 	if strings.TrimSpace(script) == "" {
 		return nil, errors.New("script cannot be empty")
 	}
-	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout, true, true)
+	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout, true)
 }
 
 // RunControlCLI executes an allowlisted control-plane CLI (default: "gh", "tea", or "git") directly
@@ -563,7 +564,7 @@ func (m *Manager) cleanupDevContainerExec(repoRoot, execID string) {
 	}
 }
 
-func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect, usePythonSandbox bool) (*SyncResult, error) {
+func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect bool) (*SyncResult, error) {
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
 		return nil, err
@@ -598,7 +599,10 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	if forceDirect {
 		executor = &runtime.DirectExecutor{}
 	} else {
-		executor = m.router.Resolve(project, repoRoot)
+		executor, err = m.router.ResolveChecked(project, repoRoot)
+		if err != nil {
+			return nil, err
+		}
 	}
 	slog.Debug("executing sync command",
 		"task_id", taskID,
@@ -611,23 +615,20 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 
 	filteredEnv := m.output.FilterEnv(os.Environ())
 	var cmd *exec.Cmd
-	if usePythonSandbox {
-		tempDir, tmpErr := os.MkdirTemp("", "ws-py-tmp-*")
+	if executor.Mode() == runtime.ModeDirect {
+		tempDir, tmpErr := os.MkdirTemp("", "ws-direct-tmp-*")
 		if tmpErr != nil {
-			return nil, fmt.Errorf("create ephemeral python temp dir: %w", tmpErr)
+			return nil, fmt.Errorf("create ephemeral sandbox temp dir: %w", tmpErr)
 		}
 		defer func() { _ = os.RemoveAll(tempDir) }()
 
-		script := ""
-		if len(args) >= 2 {
-			script = args[1]
-		}
-		cmd, err = security.PrepareLandlockPython(execCtx, security.LandlockPythonRequest{
+		cmd, err = security.PrepareLandlockCommand(execCtx, security.LandlockCommandRequest{
 			Config:   m.limits.PythonSandbox,
 			RepoRoot: repoRoot,
 			WorkDir:  resolvedDir,
 			TempDir:  tempDir,
-			Script:   script,
+			Command:  command,
+			Args:     args,
 			Env:      filteredEnv,
 		})
 	} else {
@@ -781,19 +782,49 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
 
-	executor := m.router.Resolve(project, repoRoot)
-	filteredEnv := m.output.FilterEnv(os.Environ())
-	cmd, err := executor.PrepareCommand(taskCtx, runtime.CommandSpec{
-		ProjectName: project,
-		RepoRoot:    repoRoot,
-		WorkDir:     resolvedDir,
-		ExecID:      execID,
-		Command:     "bash",
-		Args:        []string{"-c", command},
-		Env:         filteredEnv,
-	})
+	executor, err := m.router.ResolveChecked(project, repoRoot)
 	if err != nil {
 		cancel()
+		return nil, err
+	}
+	filteredEnv := m.output.FilterEnv(os.Environ())
+	var cmd *exec.Cmd
+	var tempDir string
+	cleanupTempDir := func() {
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+	}
+	if executor.Mode() == runtime.ModeDirect {
+		var tmpErr error
+		tempDir, tmpErr = os.MkdirTemp("", "ws-direct-tmp-*")
+		if tmpErr != nil {
+			cancel()
+			return nil, fmt.Errorf("create ephemeral sandbox temp dir: %w", tmpErr)
+		}
+		cmd, err = security.PrepareLandlockCommand(taskCtx, security.LandlockCommandRequest{
+			Config:   m.limits.PythonSandbox,
+			RepoRoot: repoRoot,
+			WorkDir:  resolvedDir,
+			TempDir:  tempDir,
+			Command:  "bash",
+			Args:     []string{"-c", command},
+			Env:      filteredEnv,
+		})
+	} else {
+		cmd, err = executor.PrepareCommand(taskCtx, runtime.CommandSpec{
+			ProjectName: project,
+			RepoRoot:    repoRoot,
+			WorkDir:     resolvedDir,
+			ExecID:      execID,
+			Command:     "bash",
+			Args:        []string{"-c", command},
+			Env:         filteredEnv,
+		})
+	}
+	if err != nil {
+		cancel()
+		cleanupTempDir()
 		if errors.Is(err, exec.ErrNotFound) {
 			m.NotifyMissingTool("start_bg", resolvedDir, missingToolName(err, "bash"), err)
 		}
@@ -805,12 +836,14 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	if logDir := m.output.LogDir(); logDir != "" {
 		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
 			cancel()
+			cleanupTempDir()
 			return nil, fmt.Errorf("create task log dir: %w", mkErr)
 		}
 		logPath = filepath.Join(logDir, id+".log")
 		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
 			cancel()
+			cleanupTempDir()
 			return nil, fmt.Errorf("create background log file: %w", openErr)
 		}
 		logFile = f
@@ -823,6 +856,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 
 	if err := cmd.Start(); err != nil {
 		cancel()
+		cleanupTempDir()
 		if logFile != nil {
 			_ = logFile.Close()
 		}
@@ -860,6 +894,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		cancel:   cancel,
 		buf:      buf,
 		logFile:  logFile,
+		tempDir:  tempDir,
 		doneCh:   make(chan struct{}),
 	}
 
@@ -879,6 +914,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	defer func() {
 		if bt.logFile != nil {
 			_ = bt.logFile.Close()
+		}
+		if bt.tempDir != "" {
+			_ = os.RemoveAll(bt.tempDir)
 		}
 	}()
 

@@ -130,12 +130,31 @@ func handledAccessForABI(abi int) uint64 {
 // applying Linux Landlock filesystem confinement unless explicitly opted out via
 // execution.python_sandbox: "off".
 func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exec.Cmd, error) {
+	return PrepareLandlockCommand(ctx, LandlockCommandRequest{
+		Config:   req.Config,
+		RepoRoot: req.RepoRoot,
+		WorkDir:  req.WorkDir,
+		TempDir:  req.TempDir,
+		Command:  "python3",
+		Args:     []string{"-c", req.Script},
+		Env:      req.Env,
+	})
+}
+
+// PrepareLandlockCommand constructs an *exec.Cmd for a control-plane DirectExecutor command
+// (such as python3 or bash), applying Linux Landlock filesystem confinement unless explicitly
+// opted out via execution.python_sandbox: "off".
+func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*exec.Cmd, error) {
 	mode := req.Config.Mode
 	if mode == "" {
 		mode = PythonSandboxLandlock
 	}
 
-	pythonBin, err := exec.LookPath("python3")
+	command := strings.TrimSpace(req.Command)
+	if command == "" {
+		return nil, errors.New("landlock command cannot be empty")
+	}
+	targetBin, err := exec.LookPath(command)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +162,7 @@ func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exe
 	env := withTempDirEnv(req.Env, req.TempDir)
 
 	if mode == PythonSandboxOff {
-		cmd := exec.CommandContext(ctx, pythonBin, "-c", req.Script)
+		cmd := exec.CommandContext(ctx, targetBin, req.Args...)
 		cmd.Dir = req.WorkDir
 		cmd.Env = env
 		return cmd, nil
@@ -152,8 +171,10 @@ func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exe
 	abi := LandlockABIVersion()
 	if abi < 1 {
 		if mode == PythonSandboxAuto {
-			slog.Warn("Linux Landlock LSM unavailable on this kernel; running run_python without Landlock sandbox (execution.python_sandbox=auto)")
-			cmd := exec.CommandContext(ctx, pythonBin, "-c", req.Script)
+			slog.Warn("Linux Landlock LSM unavailable on this kernel; running control-plane command without Landlock sandbox (execution.python_sandbox=auto)",
+				"command", command,
+			)
+			cmd := exec.CommandContext(ctx, targetBin, req.Args...)
 			cmd.Dir = req.WorkDir
 			cmd.Env = env
 			return cmd, nil
@@ -166,19 +187,22 @@ func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exe
 		return nil, fmt.Errorf("resolve workspace-mcp executable for landlock helper: %w", err)
 	}
 
-	spec := buildPythonLandlockSpec(pythonBin, req)
+	spec := buildCommandLandlockSpec(targetBin, req)
 	rawSpec, err := json.Marshal(spec)
 	if err != nil {
 		return nil, fmt.Errorf("marshal landlock exec spec: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, selfExe, LandlockExecFlag, "--", "python3", "-c", req.Script)
+	helperArgs := make([]string, 0, 3+len(req.Args))
+	helperArgs = append(helperArgs, LandlockExecFlag, "--", command)
+	helperArgs = append(helperArgs, req.Args...)
+	cmd := exec.CommandContext(ctx, selfExe, helperArgs...)
 	cmd.Dir = req.WorkDir
 	cmd.Env = append(env, landlockSpecEnv+"="+string(rawSpec))
 	return cmd, nil
 }
 
-func buildPythonLandlockSpec(pythonBin string, req LandlockPythonRequest) landlockExecSpec {
+func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest) landlockExecSpec {
 	rwPaths := make([]string, 0, 4+len(req.Config.ExtraRWPaths))
 	appendResolved := func(dst []string, p string) []string {
 		p = strings.TrimSpace(p)
@@ -217,23 +241,32 @@ func buildPythonLandlockSpec(pythonBin string, req LandlockPythonRequest) landlo
 		"/etc/hosts",
 		"/etc/resolv.conf",
 		"/etc/passwd",
+		"/etc/group",
 		"/proc/self",
+	}
+	// Shell commands (run_bash / start_bg) need standard POSIX binaries under /bin and /usr/bin,
+	// while intentionally keeping /usr/local/bin (gh, tea, docker, devcontainer) excluded.
+	if strings.TrimSpace(req.Command) != "python3" {
+		for _, p := range []string{"/bin", "/usr/bin", "/etc/alternatives"} {
+			roExecPaths = appendResolved(roExecPaths, p)
+		}
 	}
 	if pyEtc, globErr := filepath.Glob("/etc/python3*"); globErr == nil {
 		for _, p := range pyEtc {
 			roExecPaths = appendResolved(roExecPaths, p)
 		}
 	}
-	roExecPaths = appendResolved(roExecPaths, pythonBin)
+	roExecPaths = appendResolved(roExecPaths, targetBin)
 	for _, extra := range req.Config.ExtraROPaths {
 		roExecPaths = appendResolved(roExecPaths, extra)
 	}
 
 	return landlockExecSpec{
-		TargetBinary: pythonBin,
+		TargetBinary: targetBin,
 		RWPaths:      dedupeStrings(rwPaths),
 		ROExecPaths:  dedupeStrings(roExecPaths),
 		DevRWFiles:   []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
+		AllowRWExec:  strings.TrimSpace(req.Command) != "python3",
 	}
 }
 
@@ -320,8 +353,12 @@ func applyLandlockRuleset(spec landlockExecSpec) error {
 		}
 	}()
 
+	rwAccess := landlockRWDirAccess
+	if spec.AllowRWExec {
+		rwAccess |= landlockAccessFSExecute
+	}
 	for _, p := range spec.RWPaths {
-		if err := addLandlockPathRule(rulesetFd, p, landlockRWDirAccess, handled, true); err != nil {
+		if err := addLandlockPathRule(rulesetFd, p, rwAccess, handled, true); err != nil {
 			return fmt.Errorf("add RW rule for %q: %w", p, err)
 		}
 	}
