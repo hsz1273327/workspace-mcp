@@ -1,5 +1,5 @@
 # Multi-stage runtime image for workspace-mcp (linux/amd64 & linux/arm64)
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
 
 WORKDIR /src
 COPY go.mod go.sum ./

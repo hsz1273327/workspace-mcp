@@ -116,15 +116,11 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 
 	// Acquire an atomic per-target lock file before checking existence or cloning
 	// to prevent concurrent TOCTOU races targeting the same repository path.
+	// Stale locks older than MaxBGTimeout are self-healed automatically.
 	lockPath := targetDir + ".clone.lock"
-	lockFile, lockErr := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if lockErr != nil {
-		if os.IsExist(lockErr) {
-			return nil, fmt.Errorf("a clone for %q is already in progress", projectID)
-		}
-		return nil, fmt.Errorf("acquire clone lock for %q: %w", projectID, lockErr)
+	if lockErr := acquireCloneLock(lockPath, projectID, m.limits.MaxBGTimeout); lockErr != nil {
+		return nil, lockErr
 	}
-	_ = lockFile.Close()
 	releaseLock := true
 	defer func() {
 		if releaseLock {
@@ -269,8 +265,58 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	}, nil
 }
 
+func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) error {
+	createLock := func() error {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	}
+
+	err := createLock()
+	if err == nil {
+		return nil
+	}
+	if !os.IsExist(err) {
+		return fmt.Errorf("acquire clone lock for %q: %w", projectID, err)
+	}
+
+	// Lock already exists: check if it is stale (e.g. left behind by a crashed process)
+	// or was just removed by a finishing clone, and retry atomically once.
+	if staleAfter > 0 {
+		info, statErr := os.Stat(lockPath)
+		if os.IsNotExist(statErr) {
+			if retryErr := createLock(); retryErr == nil {
+				return nil
+			} else if !os.IsExist(retryErr) {
+				return fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+			}
+			return fmt.Errorf("a clone for %q is already in progress", projectID)
+		}
+		if statErr == nil {
+			age := time.Since(info.ModTime())
+			if age > staleAfter {
+				slog.Warn("removing stale clone lock file",
+					"project", projectID,
+					"lock_path", lockPath,
+					"age", age.Round(time.Second).String(),
+					"max_bg_timeout", staleAfter.String(),
+				)
+				_ = os.Remove(lockPath)
+				if retryErr := createLock(); retryErr == nil {
+					return nil
+				} else if !os.IsExist(retryErr) {
+					return fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+				}
+			}
+		}
+	}
+	return fmt.Errorf("a clone for %q is already in progress", projectID)
+}
+
 func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath string, args []string, timeout time.Duration) (*CloneRepoResult, error) {
-	commitBG, releaseBG, err := m.reserveBGSlot(nil)
+	commitBG, releaseBG, err := m.reserveBGSlot(targetDir, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -308,34 +308,42 @@ func (e *DevContainerExecutor) ReclaimIdle(ctx context.Context, idleTTL time.Dur
 			continue
 		}
 
-		e.mu.Lock()
-		ts, ok := e.lastUsed[dir]
-		idleFor := e.nowFn().Sub(ts)
-		stillStale := ok && idleFor >= idleTTL
-		e.mu.Unlock()
-		if !stillStale {
-			continue
-		}
+		// Serialize idle re-check and container stop against concurrent EnsureUp/StartBG
+		// on the same workspace folder (lock order: workspaceLock -> e.mu).
+		func() {
+			lk := e.workspaceLock(dir)
+			lk.Lock()
+			defer lk.Unlock()
 
-		if err := e.stopFn(ctx, dir); err != nil {
-			slog.Debug("failed to stop idle devcontainer", "repo_root", dir, "error", err)
-			continue
-		}
+			e.mu.Lock()
+			ts, ok := e.lastUsed[dir]
+			idleFor := e.nowFn().Sub(ts)
+			stillStale := ok && idleFor >= idleTTL
+			e.mu.Unlock()
+			if !stillStale {
+				return
+			}
 
-		e.mu.Lock()
-		evicted := false
-		if curTS, exists := e.lastUsed[dir]; exists && curTS.Equal(ts) {
-			delete(e.lastUsed, dir)
-			evicted = true
-		}
-		e.mu.Unlock()
-		if evicted {
-			slog.Info("reclaimed idle devcontainer",
-				"repo_root", dir,
-				"idle_for", idleFor.Round(time.Second).String(),
-			)
-			reclaimed = append(reclaimed, dir)
-		}
+			if err := e.stopFn(ctx, dir); err != nil {
+				slog.Debug("failed to stop idle devcontainer", "repo_root", dir, "error", err)
+				return
+			}
+
+			e.mu.Lock()
+			evicted := false
+			if curTS, exists := e.lastUsed[dir]; exists && curTS.Equal(ts) {
+				delete(e.lastUsed, dir)
+				evicted = true
+			}
+			e.mu.Unlock()
+			if evicted {
+				slog.Info("reclaimed idle devcontainer",
+					"repo_root", dir,
+					"idle_for", idleFor.Round(time.Second).String(),
+				)
+				reclaimed = append(reclaimed, dir)
+			}
+		}()
 	}
 	return reclaimed
 }

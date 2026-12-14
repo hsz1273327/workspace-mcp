@@ -404,3 +404,70 @@ func TestRouterAutoModeBlocksSilentDowngrade(t *testing.T) {
 		t.Fatalf("expected explicit ModeDirect override to succeed, got exec=%v err=%v", execOv, err)
 	}
 }
+
+func TestDevContainerReclaimIdleSerializesWithEnsureUp(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	execDC := NewDevContainerExecutor("devcontainer")
+	execDC.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	const dir = "/workspaces/race-reclaim"
+	execDC.Touch(dir)
+
+	mu.Lock()
+	now = now.Add(3 * time.Hour)
+	mu.Unlock()
+
+	enteredUp := make(chan struct{})
+	finishUp := make(chan struct{})
+	var stopCalls atomic.Int32
+
+	execDC.isRunningFn = func(_ context.Context, _ string) (bool, error) {
+		return false, nil
+	}
+	execDC.upFn = func(_ context.Context, _ string) error {
+		close(enteredUp)
+		<-finishUp
+		return nil
+	}
+	execDC.stopFn = func(_ context.Context, _ string) error {
+		stopCalls.Add(1)
+		return nil
+	}
+
+	upErrCh := make(chan error, 1)
+	go func() {
+		upErrCh <- execDC.EnsureUp(context.Background(), dir)
+	}()
+
+	<-enteredUp
+
+	reclaimDone := make(chan []string, 1)
+	go func() {
+		reclaimDone <- execDC.ReclaimIdle(context.Background(), 2*time.Hour, nil)
+	}()
+
+	// ReclaimIdle must block on workspaceLock(dir) while EnsureUp is in progress.
+	select {
+	case got := <-reclaimDone:
+		t.Fatalf("ReclaimIdle returned while EnsureUp still held workspaceLock: %v", got)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(finishUp)
+	if err := <-upErrCh; err != nil {
+		t.Fatalf("EnsureUp failed: %v", err)
+	}
+	reclaimed := <-reclaimDone
+	if len(reclaimed) != 0 {
+		t.Fatalf("expected 0 reclaimed workspaces after EnsureUp refreshed lastUsed, got %v", reclaimed)
+	}
+	if got := stopCalls.Load(); got != 0 {
+		t.Fatalf("expected stopFn not to be called when EnsureUp refreshed lastUsed, got %d", got)
+	}
+}

@@ -16,13 +16,14 @@ const maxGitConfigScanBytes = 1024 * 1024 // 1 MiB cap for repo-local .git/confi
 // control-plane git invocation. They override dangerous repository-local .git/config
 // and .git/hooks execution vectors (core.hooksPath, core.fsmonitor, core.pager,
 // core.sshCommand, core.editor, sequence.editor, core.askPass, core.gitProxy,
-// core.alternateRefsCommand, protocol.ext.allow) so a malicious repository or
-// compromised DevContainer cannot trigger arbitrary command execution on the control plane.
+// core.alternateRefsCommand, protocol.ext.allow, gpg.program, commit.gpgSign,
+// tag.gpgSign, submodule.recurse) so a malicious repository or compromised
+// DevContainer cannot trigger arbitrary command execution on the control plane.
 //
 // When readOnly is true, --no-optional-locks is included to avoid acquiring optional
 // index locks during read-only inspection (e.g. git status, git diff, git show).
 func SafeGitArgs(readOnly bool) []string {
-	args := make([]string, 0, 21)
+	args := make([]string, 0, 29)
 	if readOnly {
 		args = append(args, "--no-optional-locks")
 	}
@@ -37,6 +38,10 @@ func SafeGitArgs(readOnly bool) []string {
 		"-c", "core.gitProxy=",
 		"-c", "core.alternateRefsCommand=",
 		"-c", "protocol.ext.allow=never",
+		"-c", "gpg.program=false",
+		"-c", "commit.gpgSign=false",
+		"-c", "tag.gpgSign=false",
+		"-c", "submodule.recurse=false",
 	)
 	return args
 }
@@ -323,6 +328,24 @@ func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 			if strings.HasPrefix(cleanedVal, "!") {
 				return "repo-local shell credential helper (!...) can execute arbitrary commands", true
 			}
+		}
+	case "gpg":
+		if key == "program" {
+			return "repo-local gpg.program can execute arbitrary commands", true
+		}
+	case "commit", "tag":
+		if key == "gpgsign" {
+			return "repo-local gpgSign can trigger signing program execution", true
+		}
+	case "submodule":
+		switch key {
+		case "recurse", "update":
+			return "repo-local submodule settings can execute arbitrary commands", true
+		}
+	case "remote":
+		switch key {
+		case "uploadpack", "receivepack":
+			return "repo-local remote uploadpack/receivepack can execute arbitrary commands", true
 		}
 	}
 	return "", false

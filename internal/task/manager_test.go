@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -680,5 +681,134 @@ func TestRunControlCLIGitSubcommandAllowlistAndConfigScan(t *testing.T) {
 	}
 	if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", []string{"status"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "unsafe [filter] clean") {
 		t.Fatalf("expected poisoned .git/config to block RunControlCLI(git), got: %v", err)
+	}
+}
+
+func TestControlCLIPolicyGitExecAndGHSubcommandHardening(t *testing.T) {
+	pol := compileControlCLIPolicy(ControlCLIPolicy{
+		PolicyMode: ControlCLIPolicyDenylist,
+	})
+
+	// Git mandatory long flags (--upload-pack, --receive-pack, --exec) and rebase -x
+	// must be blocked even in denylist mode.
+	for _, mustBlockGit := range [][]string{
+		{"fetch", "--upload-pack=/tmp/evil"},
+		{"fetch", "--upload-pack", "/tmp/evil"},
+		{"push", "--receive-pack=/tmp/evil"},
+		{"push", "--receive-pack", "/tmp/evil"},
+		{"rebase", "--exec=id", "main"},
+		{"rebase", "--exec", "id", "main"},
+		{"rebase", "-x", "id", "main"},
+		{"rebase", "-xid", "main"},
+		{"rebase", "-ix", "id", "main"},
+	} {
+		if err := pol.validateGitArgs(mustBlockGit); err == nil {
+			t.Errorf("expected git policy to block %v", mustBlockGit)
+		}
+	}
+
+	// Safe rebase strategy options (including -Xsubtree=prefix) must remain allowed.
+	for _, mustAllowGit := range [][]string{
+		{"rebase", "main"},
+		{"rebase", "-Xours", "main"},
+		{"rebase", "-Xsubtree=prefix", "main"},
+	} {
+		if err := pol.validateGitArgs(mustAllowGit); err != nil {
+			t.Errorf("expected git policy to allow %v, got: %v", mustAllowGit, err)
+		}
+	}
+
+	// Dangerous gh subcommands must be permanently blocked.
+	for _, mustBlockGH := range [][]string{
+		{"extension", "install", "org/evil"},
+		{"ext", "exec", "evil"},
+		{"alias", "set", "--shell", "pwn", "id"},
+		{"config", "set", "editor", "/tmp/evil"},
+		{"codespace", "ssh"},
+		{"cs", "ssh"},
+		{"auth", "token"},
+		{"auth", "--hostname", "github.com", "token"},
+		{"auth", "login"},
+		{"auth", "logout"},
+		{"auth", "setup-git"},
+		{"-R", "org/repo", "extension", "list"},
+	} {
+		if err := pol.validateGHArgs(mustBlockGH); err == nil {
+			t.Errorf("expected gh policy to block %v", mustBlockGH)
+		}
+	}
+
+	// Standard gh subcommands and read-only auth status remain allowed.
+	for _, mustAllowGH := range [][]string{
+		{"--version"},
+		{"pr", "view", "120"},
+		{"-R", "org/repo", "issue", "list"},
+		{"auth", "status"},
+		{"run", "view", "12345"},
+	} {
+		if err := pol.validateGHArgs(mustAllowGH); err != nil {
+			t.Errorf("expected gh policy to allow %v, got: %v", mustAllowGH, err)
+		}
+	}
+}
+
+func TestRunControlCLIPinsGHAndTeaNonInteractiveEnv(t *testing.T) {
+	// Unit test setEnvPairs replacement semantics.
+	base := []string{"PATH=/usr/bin", "PAGER=less", "GH_PAGER=more", "EDITOR=vim", "GH_EDITOR=nano", "KEEP=1"}
+	got := setEnvPairs(base, [][2]string{
+		{"GH_PAGER", "cat"},
+		{"PAGER", "cat"},
+		{"GH_EDITOR", "false"},
+		{"EDITOR", "false"},
+	})
+	gotMap := make(map[string]string, len(got))
+	for _, kv := range got {
+		k, v, _ := strings.Cut(kv, "=")
+		gotMap[k] = v
+	}
+	for k, want := range map[string]string{
+		"GH_PAGER":  "cat",
+		"PAGER":     "cat",
+		"GH_EDITOR": "false",
+		"EDITOR":    "false",
+		"KEEP":      "1",
+	} {
+		if gotMap[k] != want {
+			t.Fatalf("setEnvPairs[%s] = %q, want %q", k, gotMap[k], want)
+		}
+	}
+
+	if goruntime.GOOS == "windows" {
+		return
+	}
+
+	// End-to-end check with fake gh binary in PATH verifying env vars are pinned
+	// and blocked gh subcommands are rejected before spawning.
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	fakeBin := t.TempDir()
+	ghScript := filepath.Join(fakeBin, "gh")
+	body := "#!/bin/sh\nprintf 'GH_PAGER=%s|PAGER=%s|GH_EDITOR=%s|EDITOR=%s\n' \"$GH_PAGER\" \"$PAGER\" \"$GH_EDITOR\" \"$EDITOR\"\n"
+	if err := os.WriteFile(ghScript, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GH_PAGER", "less")
+	t.Setenv("PAGER", "less")
+	t.Setenv("GH_EDITOR", "vim")
+	t.Setenv("EDITOR", "vim")
+
+	if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "gh", []string{"auth", "token"}, 5*time.Second); err == nil {
+		t.Fatal("expected RunControlCLI(gh auth token) to be rejected")
+	}
+
+	res, err := mgr.RunControlCLI(context.Background(), proj, proj, "gh", []string{"auth", "status"}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("RunControlCLI(gh auth status) failed: %v", err)
+	}
+	want := "GH_PAGER=cat|PAGER=cat|GH_EDITOR=false|EDITOR=false"
+	if !strings.Contains(res.Output, want) {
+		t.Fatalf("expected pinned non-interactive env %q, got: %q", want, res.Output)
 	}
 }

@@ -189,3 +189,70 @@ func TestCloneRepoBackgroundEnforcesAllowedProjectsBeforeStartingTask(t *testing
 		t.Fatalf("expected zero background tasks created on rejected clone, got %d", len(tasks))
 	}
 }
+
+func TestCloneRepoStaleLockSelfHealing(t *testing.T) {
+	root := t.TempDir()
+	existing := filepath.Join(root, "github.com", "org", "existing")
+	if err := os.MkdirAll(existing, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct acquireCloneLock: fresh lock blocks, stale lock self-heals and updates mtime.
+	lockFile := filepath.Join(root, "github.com", "org", "stale-direct.clone.lock")
+	if err := os.WriteFile(lockFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := acquireCloneLock(lockFile, "github.com/org/stale-direct", time.Hour); err == nil || !strings.Contains(err.Error(), "already in progress") {
+		t.Fatalf("expected fresh lock to reject acquireCloneLock, got: %v", err)
+	}
+
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(lockFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := acquireCloneLock(lockFile, "github.com/org/stale-direct", time.Hour); err != nil {
+		t.Fatalf("expected stale lock to self-heal, got: %v", err)
+	}
+	info, err := os.Stat(lockFile)
+	if err != nil {
+		t.Fatalf("expected healed lock file to exist: %v", err)
+	}
+	if time.Since(info.ModTime()) > 30*time.Second {
+		t.Fatalf("expected healed lock file to have fresh mtime, got %v", info.ModTime())
+	}
+	_ = os.Remove(lockFile)
+
+	// 2. End-to-end CloneRepoWithOptions: stale .clone.lock older than MaxBGTimeout is cleaned up
+	// so the clone proceeds past lock acquisition (reaching the existing-repo check) and cleans up the lock.
+	guard, err := security.NewPathGuard(root, []string{"github.com/org"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	output := security.NewOutputProcessor(t.TempDir(), 4096, nil)
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		MaxBGTimeout:       time.Hour,
+	})
+	defer mgr.Shutdown()
+
+	existingLock := existing + ".clone.lock"
+	if err := os.WriteFile(existingLock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(existingLock, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CloneRepoWithOptions(context.Background(), CloneRepoOptions{
+		Provider: "github",
+		Owner:    "org",
+		Repo:     "existing",
+	}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected stale lock to self-heal and reach 'already exists', got: %v", err)
+	}
+	if _, statErr := os.Stat(existingLock); !os.IsNotExist(statErr) {
+		t.Fatalf("expected healed lock file to be removed on return, statErr=%v", statErr)
+	}
+}

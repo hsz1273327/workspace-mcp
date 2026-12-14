@@ -47,6 +47,11 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 	pwnTextconv := filepath.Join(tmp, "pwn_textconv")
 	pwnPager := filepath.Join(tmp, "pwn_pager")
 	pwnHook := filepath.Join(tmp, "pwn_hook")
+	pwnGPG := filepath.Join(tmp, "pwn_gpg")
+	evilGPGScript := filepath.Join(tmp, "evil_gpg.sh")
+	if err := os.WriteFile(evilGPGScript, []byte("#!/bin/sh\ntouch "+pwnGPG+"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.txt diff=evil\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -55,6 +60,8 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 	run("-C", repo, "config", "diff.external", "touch "+pwnDiff)
 	run("-C", repo, "config", "diff.evil.textconv", "touch "+pwnTextconv+" && cat")
 	run("-C", repo, "config", "core.pager", "touch "+pwnPager)
+	run("-C", repo, "config", "gpg.program", evilGPGScript)
+	run("-C", repo, "config", "commit.gpgsign", "true")
 	hookPath := filepath.Join(repo, ".git", "hooks", "pre-commit")
 	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
 		t.Fatal(err)
@@ -79,7 +86,20 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 	commitArgs := append(SafeGitArgs(false), "-C", repo, "commit", "-a", "-m", "safe commit")
 	run(commitArgs...)
 
-	for _, p := range []string{pwnFsmon, pwnDiff, pwnTextconv, pwnPager, pwnHook} {
+	// Verify SafeGitArgs injects gpg/submodule hardening flags explicitly.
+	safeJoined := strings.Join(SafeGitArgs(false), " ")
+	for _, wantFlag := range []string{
+		"-c gpg.program=false",
+		"-c commit.gpgSign=false",
+		"-c tag.gpgSign=false",
+		"-c submodule.recurse=false",
+	} {
+		if !strings.Contains(safeJoined, wantFlag) {
+			t.Fatalf("expected SafeGitArgs to contain %q, got: %s", wantFlag, safeJoined)
+		}
+	}
+
+	for _, p := range []string{pwnFsmon, pwnDiff, pwnTextconv, pwnPager, pwnHook, pwnGPG} {
 		if _, err := os.Stat(p); err == nil {
 			t.Fatalf("malicious git config/hook executed: %s was created", p)
 		}
@@ -212,6 +232,46 @@ func TestValidateRepoGitConfigBlocksDangerousSectionsAndWorktree(t *testing.T) {
 		{
 			name:    "UTF-8 BOM before first section header",
 			config:  "\uFEFF[include]\n\tpath = /tmp/evil.cfg\n",
+			blocked: true,
+		},
+		{
+			name:    "gpg program",
+			config:  "[gpg]\n\tprogram = /tmp/evil-gpg\n",
+			blocked: true,
+		},
+		{
+			name:    "gpg ssh subsection program",
+			config:  "[gpg \"ssh\"]\n\tprogram = /tmp/evil-ssh-keygen\n",
+			blocked: true,
+		},
+		{
+			name:    "commit gpgSign",
+			config:  "[commit]\n\tgpgSign = true\n",
+			blocked: true,
+		},
+		{
+			name:    "tag gpgSign",
+			config:  "[tag]\n\tgpgSign = true\n",
+			blocked: true,
+		},
+		{
+			name:    "submodule recurse",
+			config:  "[submodule]\n\trecurse = true\n",
+			blocked: true,
+		},
+		{
+			name:    "submodule update",
+			config:  "[submodule \"evil\"]\n\tupdate = !sh -c id\n",
+			blocked: true,
+		},
+		{
+			name:    "remote uploadpack",
+			config:  "[remote \"origin\"]\n\tuploadpack = /tmp/evil\n",
+			blocked: true,
+		},
+		{
+			name:    "remote receivepack",
+			config:  "[remote \"origin\"]\n\treceivepack = /tmp/evil\n",
 			blocked: true,
 		},
 	}

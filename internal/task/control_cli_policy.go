@@ -63,9 +63,20 @@ type compiledControlCLIPolicy struct {
 
 // Immutable built-in denylist entries that can never be removed by user configuration.
 var (
-	mandatoryDeniedGitLongFlags  = []string{"--git-dir", "--work-tree", "--config-env", "--exec-path", "--ext-diff"}
+	mandatoryDeniedGitLongFlags = []string{
+		"--git-dir", "--work-tree", "--config-env", "--exec-path", "--ext-diff",
+		"--upload-pack", "--receive-pack", "--exec",
+	}
 	mandatoryDeniedGitShortFlags = []string{"-C", "-c"}
 	mandatoryDeniedGitSubcmds    = []string{"config"}
+	mandatoryDeniedGHSubcmds     = map[string]string{
+		"extension": "gh extension can install or execute arbitrary host binaries",
+		"ext":       "gh ext can install or execute arbitrary host binaries",
+		"alias":     "gh alias can define or execute arbitrary shell commands",
+		"config":    "gh config can mutate host gh settings such as editor or pager",
+		"codespace": "gh codespace can open remote execution sessions",
+		"cs":        "gh cs can open remote execution sessions",
+	}
 )
 
 func compileControlCLIPolicy(p ControlCLIPolicy) *compiledControlCLIPolicy {
@@ -143,6 +154,7 @@ func (p *compiledControlCLIPolicy) isCLIAllowed(cli string) bool {
 
 func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 	beforeSubcommand := true
+	activeSubcmd := ""
 	for _, arg := range args {
 		if arg == "--" {
 			break
@@ -156,6 +168,9 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 		}
 
 		if !beforeSubcommand {
+			if activeSubcmd == "rebase" && hasRebaseExecShortFlag(arg) {
+				return errors.New("git rebase flag -x (--exec) is permanently denied in run_control_cli")
+			}
 			// Also enforce user-added long-flag denials anywhere before `--`.
 			for _, denied := range p.extraDeniedGitFlags {
 				if strings.HasPrefix(denied, "--") && (arg == denied || strings.HasPrefix(arg, denied+"=")) {
@@ -200,7 +215,70 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 				return fmt.Errorf("git subcommand %q is not permitted by execution.control_cli allowlist (configure execution.control_cli.allowed_git_subcommands if needed)", arg)
 			}
 		}
+		activeSubcmd = subcmd
 		beforeSubcommand = false
+	}
+	return nil
+}
+
+// hasRebaseExecShortFlag reports whether arg is `-x` (or a bundled short flag
+// containing `-x`, such as `-ix`) for `git rebase`, while avoiding false positives
+// on value-taking short flags such as `-Xsubtree=prefix`.
+func hasRebaseExecShortFlag(arg string) bool {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
+		return false
+	}
+	for _, ch := range arg[1:] {
+		switch ch {
+		case 'x':
+			return true
+		case 'X', 's', 'S', 'C':
+			// These short flags consume the remainder of the token as their argument.
+			return false
+		}
+	}
+	return false
+}
+
+// validateGHArgs enforces immutable security constraints on control-plane `gh`
+// invocations, blocking subcommands that install/execute arbitrary binaries,
+// mutate host configuration or shell aliases, or exfiltrate/mutate credentials.
+func (p *compiledControlCLIPolicy) validateGHArgs(args []string) error {
+	var positionals []string
+	skipNext := false
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "--" {
+			break
+		}
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if arg == "" {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			switch arg {
+			case "-R", "--repo", "-H", "--hostname":
+				skipNext = true
+			}
+			continue
+		}
+		positionals = append(positionals, strings.ToLower(arg))
+		if len(positionals) >= 2 {
+			break
+		}
+	}
+	if len(positionals) == 0 {
+		return nil
+	}
+	cmd1 := positionals[0]
+	if reason, denied := mandatoryDeniedGHSubcmds[cmd1]; denied {
+		return fmt.Errorf("gh subcommand %q is permanently denied in run_control_cli (%s)", cmd1, reason)
+	}
+	if cmd1 == "auth" && len(positionals) >= 2 && positionals[1] != "status" {
+		return fmt.Errorf("gh subcommand %q is permanently denied in run_control_cli (only read-only 'gh auth status' is permitted)", "auth "+positionals[1])
 	}
 	return nil
 }

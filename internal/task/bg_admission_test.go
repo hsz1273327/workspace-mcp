@@ -94,3 +94,49 @@ func TestStartExternalBGShutdownRaceAbortsChild(t *testing.T) {
 		t.Fatalf("expected OnComplete(BGStatusKilled), got %v", onCompleteStatus.Load())
 	}
 }
+
+func TestActiveRepoRootsIncludesPendingReservedBGTask(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+
+	enteredPrepare := make(chan struct{})
+	proceedPrepare := make(chan struct{})
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := mgr.StartExternalBG(ExternalBGOptions{
+			IDPrefix:     "ext",
+			Project:      proj,
+			RepoRoot:     repoDir,
+			WorkDir:      repoDir,
+			CommandLabel: "pending root test",
+			Timeout:      10 * time.Second,
+			Prepare: func(_ context.Context) (*exec.Cmd, func(), error) {
+				close(enteredPrepare)
+				<-proceedPrepare
+				return nil, nil, context.Canceled
+			},
+		})
+		errCh <- err
+	}()
+
+	<-enteredPrepare
+
+	// While Prepare is running (reserved but not yet committed), ActiveRepoRoots must include repoDir.
+	active := mgr.ActiveRepoRoots()
+	if _, ok := active[repoDir]; !ok {
+		t.Fatalf("expected ActiveRepoRoots to contain reserved repoRoot %q, got %v", repoDir, active)
+	}
+
+	close(proceedPrepare)
+	if err := <-errCh; err == nil {
+		t.Fatal("expected Prepare error")
+	}
+
+	// Once Prepare fails and releaseBG runs, repoDir must be cleared from ActiveRepoRoots.
+	after := mgr.ActiveRepoRoots()
+	if _, ok := after[repoDir]; ok {
+		t.Fatalf("expected ActiveRepoRoots to clear %q after failed reserve, got %v", repoDir, after)
+	}
+}

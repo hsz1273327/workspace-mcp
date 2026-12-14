@@ -95,14 +95,15 @@ type Manager struct {
 	controlPolicy *compiledControlCLIPolicy
 	credentials   *ControlCredentials
 
-	mu           sync.Mutex
-	tasks        map[string]*bgTask
-	activeSync   map[string]int
-	pendingBG    int
-	notifier     notify.Notifier
-	shuttingDown bool
-	notifyWG     sync.WaitGroup
-	seq          atomic.Uint64
+	mu             sync.Mutex
+	tasks          map[string]*bgTask
+	activeSync     map[string]int
+	pendingBG      int
+	pendingBGRoots map[string]int
+	notifier       notify.Notifier
+	shuttingDown   bool
+	notifyWG       sync.WaitGroup
+	seq            atomic.Uint64
 }
 
 type bgTask struct {
@@ -255,13 +256,14 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		limits.MaxBGTimeout = 4 * time.Hour
 	}
 	return &Manager{
-		guard:         guard,
-		router:        router,
-		output:        output,
-		limits:        limits,
-		controlPolicy: compileControlCLIPolicy(limits.ControlCLI),
-		tasks:         make(map[string]*bgTask),
-		activeSync:    make(map[string]int),
+		guard:          guard,
+		router:         router,
+		output:         output,
+		limits:         limits,
+		controlPolicy:  compileControlCLIPolicy(limits.ControlCLI),
+		tasks:          make(map[string]*bgTask),
+		activeSync:     make(map[string]int),
+		pendingBGRoots: make(map[string]int),
 	}
 }
 
@@ -331,11 +333,17 @@ func (m *Manager) dispatchNotification(event notify.TaskCompletionEvent) {
 }
 
 // ActiveRepoRoots returns the set of canonical repository root paths that currently have
-// at least one running synchronous command or background task.
+// at least one running synchronous command, reserved-but-uncommitted background task, or
+// running background task.
 func (m *Manager) ActiveRepoRoots() map[string]struct{} {
 	active := make(map[string]struct{})
 	m.mu.Lock()
 	for repoRoot, count := range m.activeSync {
+		if count > 0 {
+			active[repoRoot] = struct{}{}
+		}
+	}
+	for repoRoot, count := range m.pendingBGRoots {
 		if count > 0 {
 			active[repoRoot] = struct{}{}
 		}
@@ -396,8 +404,13 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	if !m.controlPolicy.isCLIAllowed(trimmedCLI) {
 		return nil, errControlCLINotAllowed(cli)
 	}
-	if trimmedCLI == "git" {
+	switch trimmedCLI {
+	case "git":
 		if err := m.controlPolicy.validateGitArgs(args); err != nil {
+			return nil, err
+		}
+	case "gh":
+		if err := m.controlPolicy.validateGHArgs(args); err != nil {
 			return nil, err
 		}
 	}
@@ -456,6 +469,14 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 
 	creds := m.controlCredentials()
 	cmdEnv, finalArgs := creds.PrepareCommandForHost(trimmedCLI, extractHostFromProjectID(project), m.output.FilterEnv(os.Environ()), effectiveArgs)
+	if trimmedCLI == "gh" || trimmedCLI == "tea" {
+		cmdEnv = setEnvPairs(cmdEnv, [][2]string{
+			{"GH_PAGER", "cat"},
+			{"PAGER", "cat"},
+			{"GH_EDITOR", "false"},
+			{"EDITOR", "false"},
+		})
+	}
 	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
@@ -761,7 +782,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	commitBG, releaseBG, err := m.reserveBGSlot(nil)
+	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1391,7 +1412,8 @@ func (m *Manager) TailBG(id string, maxBytes int) (*PollResult, error) {
 // Callers must defer release() and invoke commit(id, bt) once cmd.Start() succeeds;
 // commit re-checks m.shuttingDown in the same critical section and terminates the
 // child process group if Shutdown() raced with task startup.
-func (m *Manager) reserveBGSlot(extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
+func (m *Manager) reserveBGSlot(repoRoot string, extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
+	trimmedRoot := strings.TrimSpace(repoRoot)
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
@@ -1416,23 +1438,35 @@ func (m *Manager) reserveBGSlot(extraCheckLocked func() error) (commit func(id s
 		return nil, nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
 	}
 	m.pendingBG++
+	if trimmedRoot != "" {
+		if m.pendingBGRoots == nil {
+			m.pendingBGRoots = make(map[string]int)
+		}
+		m.pendingBGRoots[trimmedRoot]++
+	}
 	m.mu.Unlock()
 
 	settled := false
-	release = func() {
-		m.mu.Lock()
+	releaseLocked := func() {
 		if !settled {
 			m.pendingBG--
+			if trimmedRoot != "" {
+				m.pendingBGRoots[trimmedRoot]--
+				if m.pendingBGRoots[trimmedRoot] <= 0 {
+					delete(m.pendingBGRoots, trimmedRoot)
+				}
+			}
 			settled = true
 		}
+	}
+	release = func() {
+		m.mu.Lock()
+		releaseLocked()
 		m.mu.Unlock()
 	}
 	commit = func(id string, bt *bgTask) error {
 		m.mu.Lock()
-		if !settled {
-			m.pendingBG--
-			settled = true
-		}
+		releaseLocked()
 		if m.shuttingDown {
 			m.mu.Unlock()
 			abortUnregisteredBGTask(bt)
@@ -1444,6 +1478,28 @@ func (m *Manager) reserveBGSlot(extraCheckLocked func() error) (commit func(id s
 		return nil
 	}
 	return commit, release, nil
+}
+
+// setEnvPairs returns a copy of env with each key in pairs replaced (or appended)
+// so non-interactive control-plane defaults cannot be overridden by host env vars.
+func setEnvPairs(env []string, pairs [][2]string) []string {
+	blocked := make(map[string]struct{}, len(pairs))
+	for _, kv := range pairs {
+		blocked[kv[0]] = struct{}{}
+	}
+	out := make([]string, 0, len(env)+len(pairs))
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			if _, override := blocked[k]; override {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for _, kv := range pairs {
+		out = append(out, kv[0]+"="+kv[1])
+	}
+	return out
 }
 
 func abortUnregisteredBGTask(bt *bgTask) {

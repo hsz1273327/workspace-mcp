@@ -247,8 +247,8 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, timeout time.Duration) (*DevContainerControlResult, error) {
 	rebuild := act == "rebuild"
 
-	commitBG, releaseBG, err := m.reserveBGSlot(func() error {
-		if m.activeSync[repoRoot] > 0 {
+	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
+		if m.activeSync[repoRoot] > 0 || m.pendingBGRoots[repoRoot] > 0 {
 			return fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
 		}
 		for _, t := range m.tasks {

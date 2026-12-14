@@ -76,7 +76,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		return nil, errors.New("external background task prepare callback is required")
 	}
 
-	commitBG, releaseBG, err := m.reserveBGSlot(nil)
+	commitBG, releaseBG, err := m.reserveBGSlot(opts.RepoRoot, nil)
 	if err != nil {
 		return nil, err
 	}
