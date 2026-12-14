@@ -343,7 +343,6 @@ func TestDevContainerReclaimIdleActiveExemptionAndRestart(t *testing.T) {
 	}
 }
 
-
 func TestRouterAutoModeBlocksSilentDowngrade(t *testing.T) {
 	root := t.TempDir()
 	repo := filepath.Join(root, "github.com", "org", "demo")

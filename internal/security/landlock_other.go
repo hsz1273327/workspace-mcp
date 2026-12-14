@@ -44,9 +44,12 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 	if mode == "" {
 		mode = SandboxLandlock
 	}
-	if mode != SandboxOff {
+	if mode != SandboxOff || req.Config.BlockTCPConnect {
 		nonLinuxLandlockWarnOnce.Do(func() {
-			slog.Warn("Linux Landlock sandbox is only supported on Linux; running control-plane commands without Landlock confinement on this OS")
+			slog.Warn("Linux Landlock sandbox is only supported on Linux; running control-plane commands without Landlock confinement on this OS",
+				"mode", mode,
+				"block_tcp", req.Config.BlockTCPConnect,
+			)
 		})
 	}
 

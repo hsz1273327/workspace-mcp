@@ -19,14 +19,14 @@ import (
 // review_code or dispatch_subagent run) with Manager's background task tracker so callers
 // can inspect it via poll_bg/wait_bg/kill_bg/list_bg and receive completion notifications.
 type ExternalBGOptions struct {
-	IDPrefix     string
-	Project      string
-	RepoRoot     string
-	WorkDir      string
-	CommandLabel string
-	RuntimeMode  runtime.Mode
-	Timeout      time.Duration
-	Prepare      func(taskCtx context.Context) (*exec.Cmd, func(), error) // returns cmd, optional customCancel, err
+	IDPrefix      string
+	Project       string
+	RepoRoot      string
+	WorkDir       string
+	CommandLabel  string
+	RuntimeMode   runtime.Mode
+	Timeout       time.Duration
+	Prepare       func(taskCtx context.Context) (*exec.Cmd, func(), error) // returns cmd, optional customCancel, err
 	Redact        func([]byte) []byte
 	FormatSummary func([]byte) string
 	OnComplete    func(BGStatus)
@@ -182,9 +182,9 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 			LogPath:     logPath,
 			RuntimeMode: rtMode,
 		},
-		repoRoot:     opts.RepoRoot,
-		cmd:          cmd,
-		cancel:       cancel,
+		repoRoot:      opts.RepoRoot,
+		cmd:           cmd,
+		cancel:        cancel,
 		customCancel:  customCancel,
 		formatSummary: opts.FormatSummary,
 		buf:           buf,

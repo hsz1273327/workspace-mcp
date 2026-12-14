@@ -128,15 +128,15 @@ type ReviewResult struct {
 	Mode         ReviewMode `json:"mode"`
 	Project      string     `json:"project,omitempty"`
 	BaseRef      string     `json:"base_ref,omitempty"`
-	HeadRef      string   `json:"head_ref,omitempty"`
-	Isolated     bool     `json:"isolated"`
-	ExitCode     int      `json:"exit_code"`
-	FinalText    string   `json:"final_text"`
-	StopReason   string   `json:"stop_reason,omitempty"`
-	ErrorMessage string   `json:"error_message,omitempty"`
-	ToolCalls    []string `json:"tool_calls,omitempty"`
-	DurationMs   int64    `json:"duration_ms"`
-	TimedOut     bool     `json:"timed_out"`
+	HeadRef      string     `json:"head_ref,omitempty"`
+	Isolated     bool       `json:"isolated"`
+	ExitCode     int        `json:"exit_code"`
+	FinalText    string     `json:"final_text"`
+	StopReason   string     `json:"stop_reason,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
+	ToolCalls    []string   `json:"tool_calls,omitempty"`
+	DurationMs   int64      `json:"duration_ms"`
+	TimedOut     bool       `json:"timed_out"`
 }
 
 // ValidateGitRef rejects empty or unsafe git ref names that could inject CLI flags or invalid rev syntax.

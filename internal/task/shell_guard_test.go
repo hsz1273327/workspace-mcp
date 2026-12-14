@@ -42,7 +42,7 @@ EOF`,
 EOF`,
 		},
 		{
-			name: "tab-stripped quoted heredoc with comment on opening line",
+			name:   "tab-stripped quoted heredoc with comment on opening line",
 			script: "cat <<-'EOF' # trailing comment\n\t`1000:1000`\n\tgh issue list\n\tEOF\necho ok",
 		},
 		{
@@ -65,7 +65,7 @@ B
 echo done`,
 		},
 		{
-			name: "here-string with literal single-quoted forge CLI",
+			name:   "here-string with literal single-quoted forge CLI",
 			script: `cat <<< 'gh issue list'`,
 		},
 		{
@@ -107,12 +107,12 @@ EOF`,
 			want: "gh",
 		},
 		{
-			name: "unquoted heredoc with backtick tea",
+			name:   "unquoted heredoc with backtick tea",
 			script: "cat <<EOF\nhello `tea pr list`\nEOF",
 			want:   "tea",
 		},
 		{
-			name: "unquoted tab-stripped heredoc with multiline command substitution",
+			name:   "unquoted tab-stripped heredoc with multiline command substitution",
 			script: "cat <<-EOF\n\t$(echo ok\n\tgh issue list)\n\tEOF",
 			want:   "gh",
 		},

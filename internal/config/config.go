@@ -1190,10 +1190,14 @@ func (c *Config) Validate() error {
 	if err := validateControlCLIConfig(c.Execution.ControlCLI); err != nil {
 		return err
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Execution.Sandbox.Mode)) {
+	sandboxMode := strings.ToLower(strings.TrimSpace(c.Execution.Sandbox.Mode))
+	switch sandboxMode {
 	case "", "landlock", "auto", "off":
 	default:
 		return fmt.Errorf("invalid execution.sandbox.mode %q (must be landlock, auto, or off)", c.Execution.Sandbox.Mode)
+	}
+	if c.Execution.Sandbox.BlockTCP && sandboxMode == "off" {
+		return errors.New("execution.sandbox.block_tcp cannot be enabled when execution.sandbox.mode is \"off\"")
 	}
 	for _, p := range c.Execution.Sandbox.ExtraROPaths {
 		if trimmed := strings.TrimSpace(p); trimmed != "" && !filepath.IsAbs(trimmed) {
@@ -2484,14 +2488,76 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, " \t\r\n?#") {
 			return fmt.Errorf("invalid subagent.review_http.path %q (must start with / without whitespace or query)", s.ReviewHTTP.Path)
 		}
-		if path == strings.TrimSpace(srv.MCPPath) || path == strings.TrimSpace(srv.HealthPath) {
-			return fmt.Errorf("subagent.review_http.path %q conflicts with server endpoint path", path)
+		if err := validateReviewHTTPPathConflict(path, srv); err != nil {
+			return err
 		}
 		if s.ReviewHTTP.MaxConcurrent < 0 {
 			return fmt.Errorf("subagent.review_http.max_concurrent cannot be negative (%d)", s.ReviewHTTP.MaxConcurrent)
 		}
 		if s.ReviewHTTP.RateLimitPerMin < 0 {
 			return fmt.Errorf("subagent.review_http.rate_limit_per_min cannot be negative (%d)", s.ReviewHTTP.RateLimitPerMin)
+		}
+	}
+	return nil
+}
+
+func validateReviewHTTPPathConflict(rawPath string, srv ServerConfig) error {
+	path := strings.TrimSpace(rawPath)
+	if path == "/" {
+		return fmt.Errorf("subagent.review_http.path %q cannot be the root path /", rawPath)
+	}
+	norm := strings.TrimRight(path, "/")
+
+	mcpPath := strings.TrimSpace(srv.MCPPath)
+	if mcpPath == "" {
+		mcpPath = "/mcp"
+	}
+	if !strings.HasPrefix(mcpPath, "/") {
+		mcpPath = "/" + mcpPath
+	}
+	mcpNorm := strings.TrimRight(mcpPath, "/")
+
+	healthPath := strings.TrimSpace(srv.HealthPath)
+	if healthPath == "" {
+		healthPath = "/healthz"
+	}
+	healthNorm := strings.TrimRight(healthPath, "/")
+
+	reservedExact := []string{
+		mcpNorm,
+		healthNorm,
+		"/favicon.ico",
+		"/icon.svg",
+		"/icon.png",
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-authorization-server",
+		"/oauth/authorize",
+		"/oauth/token",
+	}
+	if mcpNorm != "" && mcpNorm != "/" {
+		reservedExact = append(reservedExact, "/.well-known/oauth-protected-resource"+mcpNorm)
+	}
+	for _, r := range reservedExact {
+		if norm == r {
+			return fmt.Errorf("subagent.review_http.path %q conflicts with reserved server endpoint %q", rawPath, r)
+		}
+	}
+
+	if norm == "/preview" || strings.HasPrefix(norm, "/preview/") {
+		return fmt.Errorf("subagent.review_http.path %q conflicts with reserved /preview/ route prefix", rawPath)
+	}
+
+	if srv.TasksUIEnabled {
+		tasksPath := strings.TrimSpace(srv.TasksPath)
+		if tasksPath == "" {
+			tasksPath = "/tasks"
+		}
+		if !strings.HasPrefix(tasksPath, "/") {
+			tasksPath = "/" + tasksPath
+		}
+		tasksNorm := strings.TrimRight(tasksPath, "/")
+		if norm == tasksNorm || (tasksNorm != "" && strings.HasPrefix(norm, tasksNorm+"/")) {
+			return fmt.Errorf("subagent.review_http.path %q conflicts with server.tasks_path %q", rawPath, tasksNorm)
 		}
 	}
 	return nil
