@@ -14,10 +14,11 @@ import (
 
 const (
 	workspaceAliasPrefix = "ws_"
-	// reviewWorktreeDirName is the reserved hidden directory under workspace.root used by
+	// ReviewWorktreeDirName is the reserved hidden directory under workspace.root used by
 	// review_code for isolated detached git worktrees. It must never be reachable through
 	// PathGuard so MCP clients cannot read/list committed review snapshots.
-	reviewWorktreeDirName = ".workspace-mcp-review"
+	ReviewWorktreeDirName = ".workspace-mcp-review"
+	reviewWorktreeDirName = ReviewWorktreeDirName
 )
 
 // PathGuard confines all filesystem and working-directory operations inside a workspace root
@@ -130,6 +131,15 @@ func NormalizeAllowedProjectEntry(entry string) (string, error) {
 // Root returns the canonicalized workspace root path.
 func (g *PathGuard) Root() string {
 	return g.root
+}
+
+// IsReservedPath reports whether resolved lies inside an internal reserved workspace
+// directory (such as .workspace-mcp-review) that must never be exposed to MCP clients.
+func (g *PathGuard) IsReservedPath(resolved string) bool {
+	if g == nil {
+		return false
+	}
+	return isReviewWorktreePath(g.root, resolved)
 }
 
 // ProjectID extracts the canonical "<host>/<owner>/<repo>" identifier from a resolved path

@@ -149,12 +149,12 @@ func (e *DevContainerExecutor) runDevContainerRebuild(ctx context.Context, works
 	}
 	cmd := exec.CommandContext(ctx, e.cli, "up", "--remove-existing-container", "--workspace-folder", workspaceFolder)
 	cmd.Env = SanitizeDevContainerEnv(os.Environ())
-	out, err := cmd.CombinedOutput()
+	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("devcontainer rebuild timed out (image pull or container build may still be needed); call devcontainer_control with action=\"rebuild\" and background=true, then wait with wait_bg/poll_bg before running commands: %w (%s)", ctx.Err(), strings.TrimSpace(string(out)))
+			return fmt.Errorf("devcontainer rebuild timed out (image pull or container build may still be needed); call devcontainer_control with action=\"rebuild\" and background=true, then wait with wait_bg/poll_bg before running commands: %w (%s)", ctx.Err(), out)
 		}
-		return fmt.Errorf("devcontainer rebuild failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("devcontainer rebuild failed: %w (%s)", err, out)
 	}
 	return nil
 }

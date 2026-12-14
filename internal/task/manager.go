@@ -411,6 +411,15 @@ func (m *Manager) controlCredentials() *ControlCredentials {
 	return c
 }
 
+func (m *Manager) snapshotAllowedCloneHosts() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.allowedCloneHosts) == 0 {
+		return nil
+	}
+	return append([]string(nil), m.allowedCloneHosts...)
+}
+
 // NotifyMissingTool dispatches an asynchronous failure alert to the configured notifier
 // (if any) when a required host CLI tool is missing during tool execution.
 func (m *Manager) NotifyMissingTool(toolName, workDir, missingCmd string, err error) {

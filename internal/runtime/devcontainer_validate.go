@@ -205,6 +205,10 @@ func validateRunArgs(raw any, workspaceFolder string) error {
 			}
 		case "--device":
 			return fmt.Errorf("runArgs %q is forbidden (host device passthrough)", arg)
+		case "--env-file", "--cidfile", "--label-file":
+			return fmt.Errorf("runArgs %q is forbidden (host file path access outside workspace mount validation)", arg)
+		case "--volumes-from":
+			return fmt.Errorf("runArgs %q is forbidden (mounts volumes from another container)", arg)
 		case "--security-opt":
 			if !hasValue && i+1 < len(args) {
 				value = args[i+1]

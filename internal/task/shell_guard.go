@@ -26,10 +26,43 @@ func formatForbiddenShellCLIError(toolName, forbidden string) error {
 // command substitution ($(...) / `...`) directly as a command name in a shell command position.
 // It is a workflow guardrail to keep gh/tea out of DevContainer shell runs; ordinary variable
 // expansions like "$BIN" remain permitted to avoid breaking legitimate build scripts.
+const maxShellGuardDepth = 8
+
 func detectForbiddenShellCLI(script string) (string, bool) {
+	return detectForbiddenShellCLIDepth(script, 0)
+}
+
+func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
+	if depth > maxShellGuardDepth {
+		return "", false
+	}
 	expectCmd := true
 	wrapperCmd := ""
 	skipNextWrapperArg := false
+	skipPositionalArgs := 0
+	shellInterp := false
+	nextIsShellScript := false
+	inEval := false
+	var evalArgs []string
+	flushEval := func() (string, bool) {
+		if !inEval {
+			return "", false
+		}
+		joined := strings.Join(evalArgs, " ")
+		inEval = false
+		evalArgs = nil
+		if strings.TrimSpace(joined) == "" {
+			return "", false
+		}
+		return detectForbiddenShellCLIDepth(joined, depth+1)
+	}
+	resetCmdState := func() {
+		wrapperCmd = ""
+		skipNextWrapperArg = false
+		skipPositionalArgs = 0
+		shellInterp = false
+		nextIsShellScript = false
+	}
 	var pendingHeredocs []pendingHeredoc
 	i := 0
 	n := len(script)
@@ -72,9 +105,11 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 
 		// Newline resets command position and begins any pending heredoc bodies.
 		if c == '\n' {
+			if fb, blocked := flushEval(); blocked {
+				return fb, true
+			}
 			expectCmd = true
-			wrapperCmd = ""
-			skipNextWrapperArg = false
+			resetCmdState()
 			i++
 			if len(pendingHeredocs) > 0 {
 				nextIdx, fb, blocked := consumePendingHeredocs(script, i, pendingHeredocs)
@@ -89,18 +124,22 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 
 		// Command separators and subshell/group openers reset command position.
 		if c == ';' || c == '|' || c == '&' || c == '(' || c == '{' {
+			if fb, blocked := flushEval(); blocked {
+				return fb, true
+			}
 			expectCmd = true
-			wrapperCmd = ""
-			skipNextWrapperArg = false
+			resetCmdState()
 			i++
 			continue
 		}
 
 		// Closing delimiters end the current command without starting a new one.
 		if c == ')' || c == '}' {
+			if fb, blocked := flushEval(); blocked {
+				return fb, true
+			}
 			expectCmd = false
-			wrapperCmd = ""
-			skipNextWrapperArg = false
+			resetCmdState()
 			i++
 			continue
 		}
@@ -125,10 +164,6 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 			if hasSubst {
 				return "command-substitution", true
 			}
-			if isShellCommandPrefix(tok) {
-				wrapperCmd = tok
-				continue
-			}
 			if wrapperCmd != "" && strings.HasPrefix(tok, "-") {
 				if tok == "--" {
 					wrapperCmd = ""
@@ -137,14 +172,61 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 				}
 				continue
 			}
+			if skipPositionalArgs > 0 {
+				skipPositionalArgs--
+				continue
+			}
+			if prefix, ok := matchShellCommandPrefix(tok); ok {
+				wrapperCmd = prefix
+				if prefix == "timeout" {
+					skipPositionalArgs = 1
+				}
+				continue
+			}
 			wrapperCmd = ""
 			if forbiddenCLI, ok := matchForbiddenForgeCLI(tok); ok {
 				return forbiddenCLI, true
 			}
+			baseCmd := path.Base(tok)
+			if baseCmd == "eval" {
+				inEval = true
+			} else if isShellInterpreter(baseCmd) {
+				shellInterp = true
+			}
 			expectCmd = false
+			continue
+		}
+
+		if inEval {
+			evalArgs = append(evalArgs, tok)
+			continue
+		}
+		if shellInterp {
+			if nextIsShellScript {
+				shellInterp = false
+				nextIsShellScript = false
+				if fb, blocked := detectForbiddenShellCLIDepth(tok, depth+1); blocked {
+					return fb, true
+				}
+				continue
+			}
+			if tok == "--" {
+				shellInterp = false
+				continue
+			}
+			if isShellCommandStringFlag(tok) {
+				nextIsShellScript = true
+				continue
+			}
+			if !strings.HasPrefix(tok, "-") {
+				shellInterp = false
+			}
 		}
 	}
 
+	if fb, blocked := flushEval(); blocked {
+		return fb, true
+	}
 	return "", false
 }
 
@@ -399,7 +481,7 @@ func scanUnquotedHeredocBody(body string) (string, bool) {
 
 func isShellDelimiter(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
-		ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' || ch == '{' || ch == '}' ||
+		ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' ||
 		ch == '<' || ch == '>'
 }
 
@@ -611,13 +693,35 @@ func isShellEnvAssignment(tok string) bool {
 	return true
 }
 
-func isShellCommandPrefix(tok string) bool {
-	switch tok {
-	case "if", "then", "else", "elif", "do", "while", "until", "!", "time", "env", "command", "exec", "nohup", "builtin", "sudo":
+func matchShellCommandPrefix(tok string) (string, bool) {
+	base := path.Base(tok)
+	switch base {
+	case "if", "then", "else", "elif", "do", "while", "until", "!", "time", "env", "command", "exec", "nohup", "builtin", "sudo", "xargs", "timeout", "nice":
+		return base, true
+	default:
+		return "", false
+	}
+}
+
+func isShellInterpreter(base string) bool {
+	switch base {
+	case "bash", "sh", "zsh", "dash", "ksh":
 		return true
 	default:
 		return false
 	}
+}
+
+func isShellCommandStringFlag(tok string) bool {
+	if len(tok) < 2 || tok[0] != '-' || strings.HasPrefix(tok, "--") || strings.Contains(tok, "=") {
+		return false
+	}
+	for i := 1; i < len(tok); i++ {
+		if tok[i] == 'c' {
+			return true
+		}
+	}
+	return false
 }
 
 func wrapperOptionTakesArg(wrapper, opt string) bool {
@@ -639,6 +743,19 @@ func wrapperOptionTakesArg(wrapper, opt string) bool {
 		}
 	case "exec":
 		return opt == "-a"
+	case "timeout":
+		switch opt {
+		case "-k", "--kill-after", "-s", "--signal":
+			return true
+		}
+	case "nice":
+		return opt == "-n" || opt == "--adjustment"
+	case "xargs":
+		switch opt {
+		case "-a", "--arg-file", "-d", "--delimiter", "-E", "-e", "-I", "-L", "-l",
+			"-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars":
+			return true
+		}
 	}
 	return false
 }

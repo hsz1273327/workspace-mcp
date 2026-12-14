@@ -258,6 +258,13 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 		depth := strings.Count(slashedRel, "/") + 1
 		name := d.Name()
 
+		if s.guard.IsReservedPath(path) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
 		if !includeHidden && strings.HasPrefix(name, ".") {
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -461,6 +468,7 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 		"--color=never",
 		"--max-filesize", "1M",
 		"--max-count", strconv.Itoa(maxResults),
+		"--glob", "!"+security.ReviewWorktreeDirName+"/**",
 		"--", pattern, searchRoot,
 	)
 	stdout, err := cmd.StdoutPipe()
@@ -490,8 +498,11 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 		if parseErr != nil {
 			continue
 		}
+		if s.guard.IsReservedPath(line[:firstColon]) {
+			continue
+		}
 		rel, relErr := filepath.Rel(s.guard.Root(), line[:firstColon])
-		if relErr != nil || strings.HasPrefix(rel, "..") {
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
 		matches = append(matches, SearchMatch{
@@ -532,6 +543,12 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 		if err != nil {
 			if path == searchRoot {
 				return err
+			}
+			return nil
+		}
+		if s.guard.IsReservedPath(path) {
+			if d.IsDir() {
+				return filepath.SkipDir
 			}
 			return nil
 		}
@@ -638,8 +655,15 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	}
 	gitArgs = append(gitArgs, "-C", workDir, "status", "--porcelain=v2", "--branch")
 
+	const maxGitStatusBytes = 4 * 1024 * 1024
+	var outBuf boundedBuffer
+	outBuf.limit = maxGitStatusBytes
+
 	cmd := exec.CommandContext(cmdCtx, "git", gitArgs...)
-	out, err := cmd.CombinedOutput()
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
+	err = cmd.Run()
+	out := outBuf.Bytes()
 	if err != nil {
 		return nil, fmt.Errorf("git status failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -673,4 +697,32 @@ func fileExists(path string) bool {
 func pathExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *boundedBuffer) Bytes() []byte {
+	return b.buf.Bytes()
 }

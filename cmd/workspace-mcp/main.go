@@ -138,15 +138,27 @@ func runServer(configPath string) error {
 		},
 	})
 
-	defer taskMgr.Shutdown()
+	var (
+		controlCreds *task.ControlCredentials
+		subagentEng  *subagent.Engine
+	)
+	// Ordered shutdown: stop active tasks first, then managed subagent containers,
+	// then remove temporary credential files so in-flight tasks never lose config mid-run.
+	defer func() {
+		taskMgr.Shutdown()
+		if subagentEng != nil {
+			subagentEng.Shutdown()
+		}
+		if controlCreds != nil {
+			controlCreds.Close()
+		}
+	}()
 
-	controlCreds, credErr := task.NewControlCredentials(cfg.Credentials)
+	var credErr error
+	controlCreds, credErr = task.NewControlCredentials(cfg.Credentials)
 	if credErr != nil {
 		logger.Error("failed to initialize control-plane CLI credentials", "error", credErr)
 		return credErr
-	}
-	if controlCreds != nil {
-		defer controlCreds.Close()
 	}
 	cloneAllowedHosts := append([]string(nil), cfg.Workspace.AllowedCloneHosts...)
 	for _, targetHost := range cfg.Workspace.HostAliases {
@@ -190,13 +202,13 @@ func runServer(configPath string) error {
 		taskMgr.SetNotifier(combined)
 	}
 
-	subagentEng, subErr := subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
+	var subErr error
+	subagentEng, subErr = subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
 	if subErr != nil {
 		logger.Error("failed to initialize subagent engine", "error", subErr)
 		return subErr
 	}
 	if subagentEng != nil {
-		defer subagentEng.Shutdown()
 		logger.Info("subagent engine enabled", "summary", subagentEng.Summary())
 	}
 

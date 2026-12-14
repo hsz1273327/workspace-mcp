@@ -330,8 +330,8 @@ func ResolveCloneProjectID(opts CloneRepoOptions) (string, error) {
 // parameters (URL-free) or a full URL, synchronously or as a tracked background task.
 func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOptions) (*CloneRepoResult, error) {
 	if m != nil {
-		if len(m.allowedCloneHosts) > 0 {
-			opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, m.allowedCloneHosts...)
+		if allowed := m.snapshotAllowedCloneHosts(); len(allowed) > 0 {
+			opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, allowed...)
 		}
 		if creds := m.controlCredentials(); creds != nil {
 			opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, creds.AllowedGitHosts()...)
@@ -751,13 +751,13 @@ func resolveCloneTarget(opts CloneRepoOptions) (cloneURL, projectID string, err 
 		return "", "", fmt.Errorf("invalid repo %q", opts.Repo)
 	}
 
-	hostSpec := strings.TrimSpace(opts.Host)
+	hostSpec := strings.ToLower(strings.TrimSpace(opts.Host))
 	if provider := strings.ToLower(strings.TrimSpace(opts.Provider)); provider != "" {
 		resolvedHost, ok := resolveProviderHost(provider, opts.HostAliases)
 		if !ok {
 			return "", "", fmt.Errorf("unknown provider %q (use github, gitlab, bitbucket, codeberg, a configured workspace.host_aliases key, or explicit host)", opts.Provider)
 		}
-		hostSpec = resolvedHost
+		hostSpec = strings.ToLower(resolvedHost)
 	}
 	if hostSpec == "" {
 		return "", "", errors.New("either url or (provider/host + owner + repo) is required")
@@ -858,7 +858,7 @@ func parseCanonicalCloneURLWithPolicy(rawURL string, policy cloneHostPolicy) (ho
 			return "", "", "", "", fmt.Errorf("unsupported repository url scheme %q (only https, http, ssh, or SCP-style git@host:owner/repo are allowed)", u.Scheme)
 		}
 		fullHost = strings.ToLower(strings.TrimSpace(u.Host))
-		host = strings.TrimSpace(u.Hostname())
+		host = strings.ToLower(strings.TrimSpace(u.Hostname()))
 		pathPart = u.Path
 	} else {
 		// SCP-style syntax: user@host:owner/repo[.git]
@@ -875,8 +875,8 @@ func parseCanonicalCloneURLWithPolicy(rawURL string, policy cloneHostPolicy) (ho
 		if userPart == "" || strings.HasPrefix(userPart, "-") || hasASCIIControl(userPart) || strings.ContainsAny(userPart, ":/\\") {
 			return "", "", "", "", fmt.Errorf("invalid repository user %q", userPart)
 		}
-		host = strings.TrimSpace(hostSpec[atIdx+1:])
-		fullHost = strings.ToLower(host)
+		host = strings.ToLower(strings.TrimSpace(hostSpec[atIdx+1:]))
+		fullHost = host
 		pathPart = trimmed[colonIdx+1:]
 	}
 

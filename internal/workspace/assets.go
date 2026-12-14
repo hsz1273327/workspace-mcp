@@ -26,6 +26,7 @@ const (
 	maxReadImageBytes     = MaxReadImageBytes
 	defaultMaxImportBytes = 50 * 1024 * 1024 // 50 MiB default cap for import_asset
 	defaultMaxExportBytes = 50 * 1024 * 1024 // 50 MiB default cap for export_asset
+	inboxVirtualPrefix    = "inbox"
 	outboxVirtualPrefix   = "outbox"
 	defaultInboxDepth     = 2
 	maxInboxDepth         = 5
@@ -369,7 +370,7 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	destResolved := filepath.Join(destDir, baseName)
 	repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
 	relDestCheck, relErr := filepath.Rel(repoRoot, destResolved)
-	if relErr != nil || relDestCheck == "." || strings.HasPrefix(relDestCheck, "..") {
+	if relErr != nil || relDestCheck == "." || relDestCheck == ".." || strings.HasPrefix(relDestCheck, ".."+string(filepath.Separator)) {
 		return nil, fmt.Errorf("destination %q is outside repository %q", dest, project)
 	}
 	if containsGitMetadataSegment(relDestCheck) {
@@ -522,6 +523,24 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 		return res, nil
 	}
 
+	if relInbox, isInbox := splitInboxVirtualPath(trimmedSub); isInbox {
+		if trimmedInbox == "" {
+			return nil, errors.New("assets inbox is not configured")
+		}
+		res, err := s.ListInbox(trimmedInbox, relInbox, maxDepth, maxEntries)
+		if err != nil {
+			return nil, err
+		}
+		for i := range res.Entries {
+			res.Entries[i].Scope = "inbox"
+			if res.Entries[i].Path == outboxVirtualPrefix || strings.HasPrefix(res.Entries[i].Path, outboxVirtualPrefix+"/") {
+				res.Entries[i].Path = inboxVirtualPrefix + "/" + res.Entries[i].Path
+			}
+		}
+		res.SubDir = trimmedSub
+		return res, nil
+	}
+
 	if trimmedSub != "" && trimmedSub != "." {
 		if trimmedInbox == "" {
 			return nil, errors.New("assets inbox is not configured")
@@ -547,6 +566,9 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 		}
 		for i := range inboxRes.Entries {
 			inboxRes.Entries[i].Scope = "inbox"
+			if inboxRes.Entries[i].Path == outboxVirtualPrefix || strings.HasPrefix(inboxRes.Entries[i].Path, outboxVirtualPrefix+"/") {
+				inboxRes.Entries[i].Path = inboxVirtualPrefix + "/" + inboxRes.Entries[i].Path
+			}
 		}
 		entries = append(entries, inboxRes.Entries...)
 		truncated = truncated || inboxRes.Truncated
@@ -594,6 +616,12 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 func (s *Service) ImportAssetFromShared(inboxDir, outboxDir, source, dest string, maxBytes int64, overwrite bool) (*ImportAssetResult, error) {
 	trimmedOutbox := strings.TrimSpace(outboxDir)
 	trimmedSrc := strings.TrimSpace(source)
+	if relInbox, isInbox := splitInboxVirtualPath(trimmedSrc); isInbox {
+		if relInbox == "" {
+			return nil, errors.New("source asset path cannot be empty")
+		}
+		return s.ImportAsset(inboxDir, relInbox, dest, maxBytes, overwrite)
+	}
 	if trimmedOutbox != "" {
 		if relOutbox, isOutbox := splitOutboxVirtualPath(trimmedSrc); isOutbox {
 			if relOutbox == "" {
@@ -670,7 +698,7 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	}
 	repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
 	relSrc, err := filepath.Rel(repoRoot, srcResolved)
-	if err != nil || relSrc == "." || strings.HasPrefix(relSrc, "..") {
+	if err != nil || relSrc == "." || relSrc == ".." || strings.HasPrefix(relSrc, ".."+string(filepath.Separator)) {
 		return nil, fmt.Errorf("source %q is outside repository %q", source, project)
 	}
 	for _, seg := range strings.Split(filepath.ToSlash(relSrc), "/") {
@@ -695,7 +723,7 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	}
 	destResolved := filepath.Join(destDir, baseName)
 	relDestCheck, relErr := filepath.Rel(outboxGuard.Root(), destResolved)
-	if relErr != nil || relDestCheck == "." || strings.HasPrefix(relDestCheck, "..") {
+	if relErr != nil || relDestCheck == "." || relDestCheck == ".." || strings.HasPrefix(relDestCheck, ".."+string(filepath.Separator)) {
 		return nil, fmt.Errorf("destination %q is outside outbox root", dest)
 	}
 	relParentDir := filepath.Dir(relDestCheck)
@@ -804,6 +832,22 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 		BytesCopied: written,
 		Overwritten: overwritten,
 	}, nil
+}
+
+func splitInboxVirtualPath(raw string) (rel string, isInbox bool) {
+	slash := filepath.ToSlash(strings.TrimSpace(raw))
+	for strings.HasPrefix(slash, "./") {
+		slash = strings.TrimPrefix(slash, "./")
+	}
+	slash = strings.TrimRight(slash, "/")
+	if slash == inboxVirtualPrefix {
+		return "", true
+	}
+	prefix := inboxVirtualPrefix + "/"
+	if strings.HasPrefix(slash, prefix) {
+		return strings.TrimPrefix(slash, prefix), true
+	}
+	return "", false
 }
 
 func splitOutboxVirtualPath(raw string) (rel string, isOutbox bool) {

@@ -566,12 +566,13 @@ func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHel
 	cmd.Dir = dir
 	cmd.Env = cmdEnv
 
-	var outBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	const maxReviewGitOutputBytes = 4 * 1024 * 1024
+	outBuf := &reviewBoundedBuffer{limit: maxReviewGitOutputBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
 	err := cmd.Run()
 
-	clean := outBuf.Bytes()
+	clean := outBuf.buf.Bytes()
 	if gitHelper != nil {
 		clean = gitHelper.RedactControlSecrets(clean)
 	}
@@ -640,4 +641,28 @@ func linkedWorktreeMainRepo(dir string) string {
 		return filepath.Dir(parent)
 	}
 	return ""
+}
+
+type reviewBoundedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *reviewBoundedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
 }

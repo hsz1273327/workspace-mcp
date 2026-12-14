@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -147,12 +148,12 @@ func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceF
 	}
 	cmd := exec.CommandContext(ctx, e.cli, "up", "--workspace-folder", workspaceFolder)
 	cmd.Env = SanitizeDevContainerEnv(os.Environ())
-	out, err := cmd.CombinedOutput()
+	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("devcontainer up timed out (image pull or container build may still be needed); call devcontainer_control with action=\"up\" and background=true, then wait with wait_bg/poll_bg before running commands: %w (%s)", ctx.Err(), strings.TrimSpace(string(out)))
+			return fmt.Errorf("devcontainer up timed out (image pull or container build may still be needed); call devcontainer_control with action=\"up\" and background=true, then wait with wait_bg/poll_bg before running commands: %w (%s)", ctx.Err(), out)
 		}
-		return fmt.Errorf("devcontainer up failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("devcontainer up failed: %w (%s)", err, out)
 	}
 	return nil
 }
@@ -238,7 +239,7 @@ func computeRelativeSubdir(repoRoot, workDir string) string {
 		return ""
 	}
 	rel, err := filepath.Rel(repoRoot, workDir)
-	if err != nil || rel == "." || rel == "" || strings.HasPrefix(rel, "..") {
+	if err != nil || rel == "." || rel == "" || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return ""
 	}
 	return filepath.ToSlash(rel)
@@ -631,4 +632,42 @@ func hasDevContainerConfig(repoRoot string) bool {
 	}
 	info, err := os.Stat(filepath.Join(repoRoot, ".devcontainer", "devcontainer.json"))
 	return err == nil && !info.IsDir()
+}
+
+const maxDevContainerLifecycleOutputBytes = 512 * 1024 // 512 KiB cap for sync devcontainer up/rebuild output
+
+type boundedOutputBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *boundedOutputBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func runBoundedCombinedOutput(cmd *exec.Cmd, limit int) (string, error) {
+	b := &boundedOutputBuffer{limit: limit}
+	cmd.Stdout = b
+	cmd.Stderr = b
+	err := cmd.Run()
+	out := strings.TrimSpace(b.buf.String())
+	if b.truncated {
+		out += "... [output truncated]"
+	}
+	return out, err
 }
