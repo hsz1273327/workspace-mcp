@@ -487,6 +487,8 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 		ghEnv := append(security.SafeGitEnvPairs(),
 			[2]string{"GH_PAGER", "cat"},
 			[2]string{"GH_EDITOR", "false"},
+			[2]string{"GH_BROWSER", "false"},
+			[2]string{"BROWSER", "false"},
 		)
 		cmdEnv = setEnvPairs(cmdEnv, ghEnv)
 	}

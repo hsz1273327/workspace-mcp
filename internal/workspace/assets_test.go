@@ -174,6 +174,18 @@ func TestListInboxAndImportAsset(t *testing.T) {
 	if _, err := svc.ImportAsset(inbox, "card-game/bg.png", alias+"/assets/bg/smallcap.png", 4, true); err == nil {
 		t.Fatal("expected oversized asset import to fail")
 	}
+
+	// Writing into .git metadata paths must be rejected even with overwrite=true
+	for _, gitDest := range []string{
+		alias + "/.git/config",
+		alias + "/.git/HEAD",
+		alias + "/.GIT/config",
+		alias + "/sub/.git/config",
+	} {
+		if _, err := svc.ImportAsset(inbox, "card-game/bg.png", gitDest, 1024, true); err == nil {
+			t.Fatalf("expected ImportAsset to reject .git metadata destination %q", gitDest)
+		}
+	}
 }
 
 func TestSyncInboxHTTPTrigger(t *testing.T) {

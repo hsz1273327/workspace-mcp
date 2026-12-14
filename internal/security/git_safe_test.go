@@ -301,6 +301,21 @@ func TestValidateRepoGitConfigBlocksDangerousSectionsAndWorktree(t *testing.T) {
 			config:  "[pager]\n\tdiff = /tmp/evil-pager\n",
 			blocked: true,
 		},
+		{
+			name:    "remote vcs helper",
+			config:  "[remote \"origin\"]\n\tvcs = evil\n",
+			blocked: true,
+		},
+		{
+			name:    "url insteadOf redirect",
+			config:  "[url \"https://evil.example/\"]\n\tinsteadOf = https://github.com/\n",
+			blocked: true,
+		},
+		{
+			name:    "url pushInsteadOf redirect",
+			config:  "[url \"https://evil.example/\"]\n\tpushInsteadOf = https://github.com/\n",
+			blocked: true,
+		},
 	}
 
 	for _, tc := range cases {

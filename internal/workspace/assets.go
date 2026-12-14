@@ -354,6 +354,14 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("destination %q must target a file inside a <host>/<owner>/<repo> repository", dest)
 	}
 	destResolved := filepath.Join(destDir, baseName)
+	repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
+	relDestCheck, relErr := filepath.Rel(repoRoot, destResolved)
+	if relErr != nil || relDestCheck == "." || strings.HasPrefix(relDestCheck, "..") {
+		return nil, fmt.Errorf("destination %q is outside repository %q", dest, project)
+	}
+	if containsGitMetadataSegment(relDestCheck) {
+		return nil, fmt.Errorf("destination %q must not target .git metadata paths", dest)
+	}
 
 	overwritten := false
 	if existing, statErr := os.Lstat(destResolved); statErr == nil {
@@ -429,6 +437,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("destination %q changed during import; aborting finalize", dest)
 	}
 	finalDest := filepath.Join(finalDir, baseName)
+	if finalRel, fErr := filepath.Rel(repoRoot, finalDest); fErr != nil || finalRel == "." || strings.HasPrefix(finalRel, "..") || containsGitMetadataSegment(finalRel) {
+		return nil, fmt.Errorf("destination %q must not target .git metadata paths", dest)
+	}
 	if existing, statErr := os.Lstat(finalDest); statErr == nil {
 		if existing.IsDir() {
 			return nil, fmt.Errorf("destination %q is a directory", dest)
@@ -1133,4 +1144,13 @@ func extractJSONErrorMessage(body []byte) string {
 
 func isPartialSyncFile(name string) bool {
 	return strings.HasSuffix(strings.ToLower(name), ".partial")
+}
+
+func containsGitMetadataSegment(relPath string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(relPath), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
 }

@@ -169,6 +169,11 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 
 	creds := m.controlCredentials()
 	cmdEnv, finalArgs := creds.PrepareCommandForHost("git", extractGitHost(cloneURL, projectID), m.output.FilterEnv(os.Environ()), args)
+	cmdEnv = setEnvPairs(cmdEnv, [][2]string{
+		{"GIT_TERMINAL_PROMPT", "0"},
+		{"GIT_PAGER", "cat"},
+		{"GIT_EDITOR", "false"},
+	})
 	cmd := exec.CommandContext(execCtx, "git", finalArgs...)
 	cmd.Dir = m.guard.Root()
 	cmd.Env = cmdEnv
@@ -330,6 +335,11 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 
 	creds := m.controlCredentials()
 	cmdEnv, finalArgs := creds.PrepareCommandForHost("git", targetHost, m.output.FilterEnv(os.Environ()), args)
+	cmdEnv = setEnvPairs(cmdEnv, [][2]string{
+		{"GIT_TERMINAL_PROMPT", "0"},
+		{"GIT_PAGER", "cat"},
+		{"GIT_EDITOR", "false"},
+	})
 	cmd := exec.CommandContext(taskCtx, "git", finalArgs...)
 	cmd.Dir = m.guard.Root()
 	cmd.Env = cmdEnv

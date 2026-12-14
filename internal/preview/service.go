@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -315,7 +316,11 @@ func sanitizeFilename(raw string) string {
 		if len(ext) > 16 {
 			ext = ""
 		}
-		out = out[:128-len(ext)] + ext
+		cut := 128 - len(ext)
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = out[:cut] + ext
 	}
 	return out
 }

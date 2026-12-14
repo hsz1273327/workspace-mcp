@@ -789,7 +789,7 @@ func TestRunControlCLIPinsGHAndTeaNonInteractiveEnv(t *testing.T) {
 
 	fakeBin := t.TempDir()
 	ghScript := filepath.Join(fakeBin, "gh")
-	body := "#!/bin/sh\nprintf 'GH_PAGER=%s|PAGER=%s|GH_EDITOR=%s|EDITOR=%s\n' \"$GH_PAGER\" \"$PAGER\" \"$GH_EDITOR\" \"$EDITOR\"\n"
+	body := "#!/bin/sh\nprintf 'GH_PAGER=%s|PAGER=%s|GH_EDITOR=%s|EDITOR=%s|GH_BROWSER=%s|BROWSER=%s\n' \"$GH_PAGER\" \"$PAGER\" \"$GH_EDITOR\" \"$EDITOR\" \"$GH_BROWSER\" \"$BROWSER\"\n"
 	if err := os.WriteFile(ghScript, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -798,6 +798,8 @@ func TestRunControlCLIPinsGHAndTeaNonInteractiveEnv(t *testing.T) {
 	t.Setenv("PAGER", "less")
 	t.Setenv("GH_EDITOR", "vim")
 	t.Setenv("EDITOR", "vim")
+	t.Setenv("GH_BROWSER", "firefox")
+	t.Setenv("BROWSER", "firefox")
 
 	if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "gh", []string{"auth", "token"}, 5*time.Second); err == nil {
 		t.Fatal("expected RunControlCLI(gh auth token) to be rejected")
@@ -807,7 +809,7 @@ func TestRunControlCLIPinsGHAndTeaNonInteractiveEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunControlCLI(gh auth status) failed: %v", err)
 	}
-	want := "GH_PAGER=cat|PAGER=cat|GH_EDITOR=false|EDITOR=false"
+	want := "GH_PAGER=cat|PAGER=cat|GH_EDITOR=false|EDITOR=false|GH_BROWSER=false|BROWSER=false"
 	if !strings.Contains(res.Output, want) {
 		t.Fatalf("expected pinned non-interactive env %q, got: %q", want, res.Output)
 	}
@@ -848,6 +850,7 @@ func TestControlCLIPolicySecondAuditHardening(t *testing.T) {
 	}
 
 	deniedGH := [][]string{
+		{"--", "auth", "token"},
 		{"auth", "status", "--show-token"},
 		{"auth", "status", "--show-token=true"},
 		{"auth", "status", "-t"},
@@ -863,6 +866,7 @@ func TestControlCLIPolicySecondAuditHardening(t *testing.T) {
 	}
 
 	deniedTea := [][]string{
+		{"--", "login"},
 		{"login"},
 		{"logins"},
 		{"open", "1"},

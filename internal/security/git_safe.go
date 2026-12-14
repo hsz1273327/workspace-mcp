@@ -394,8 +394,13 @@ func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 		}
 	case "remote":
 		switch key {
-		case "uploadpack", "receivepack":
-			return "repo-local remote uploadpack/receivepack can execute arbitrary commands", true
+		case "uploadpack", "receivepack", "vcs":
+			return "repo-local remote " + key + " can execute arbitrary commands or external helpers", true
+		}
+	case "url":
+		switch key {
+		case "insteadof", "pushinsteadof":
+			return "repo-local url." + key + " can redirect remote repository URLs", true
 		}
 	}
 	return "", false

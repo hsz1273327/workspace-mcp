@@ -263,6 +263,9 @@ func (p *compiledControlCLIPolicy) validateGHArgs(args []string) error {
 	for _, raw := range args {
 		arg := strings.TrimSpace(raw)
 		if arg == "--" {
+			if len(positionals) == 0 {
+				return errors.New("leading '--' before gh subcommand is not allowed in run_control_cli")
+			}
 			break
 		}
 		if skipNext {
@@ -350,7 +353,7 @@ func (p *compiledControlCLIPolicy) validateTeaArgs(args []string) error {
 	for _, raw := range args {
 		arg := strings.TrimSpace(raw)
 		if arg == "--" {
-			break
+			return errors.New("leading '--' before tea subcommand is not allowed in run_control_cli")
 		}
 		if skipNext {
 			skipNext = false
