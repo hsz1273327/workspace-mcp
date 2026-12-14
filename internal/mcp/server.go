@@ -630,6 +630,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 					return nil, nil, err
 				}
+				if err := authorizeContainerPathAccess(ctx, authz); err != nil {
+					return nil, nil, err
+				}
 				data, err = deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, previewSvc.MaxFileBytes())
 				if err != nil {
 					return nil, nil, err
@@ -783,7 +786,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "poll_bg",
-		Description: "Poll status and incremental output from a background task by task ID and byte offset. Pass next_offset on subsequent calls to continue incrementally; if truncated=true, earlier bytes fell outside the in-memory sliding window (inspect task.log_path via read_file for full logs). Strips ANSI codes and collapses carriage-return progress frames by default (set raw_output=true for raw bytes).",
+		Description: "Poll status and incremental output from a background task by task ID and byte offset. Pass next_offset on subsequent calls to continue incrementally; if truncated=true, earlier bytes fell outside the in-memory sliding window (full log is persisted on the server at task.log_path; narrow command output or re-run with redirection if needed). Strips ANSI codes and collapses carriage-return progress frames by default (set raw_output=true for raw bytes).",
 		Annotations: readOnlyAnn,
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in PollBGInput) (*sdkmcp.CallToolResult, any, error) {
 		if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
@@ -803,7 +806,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "wait_bg",
-		Description: "Wait up to wait_timeout_sec (max 60s) for a background task to finish and return its status and incremental output. Pass next_offset on subsequent calls to continue incrementally; if truncated=true, earlier bytes fell outside the in-memory sliding window (inspect task.log_path via read_file for full logs). Strips ANSI codes and collapses carriage-return progress frames by default (set raw_output=true for raw bytes).",
+		Description: "Wait up to wait_timeout_sec (max 60s) for a background task to finish and return its status and incremental output. Pass next_offset on subsequent calls to continue incrementally; if truncated=true, earlier bytes fell outside the in-memory sliding window (full log is persisted on the server at task.log_path; narrow command output or re-run with redirection if needed). Strips ANSI codes and collapses carriage-return progress frames by default (set raw_output=true for raw bytes).",
 		Annotations: readOnlyAnn,
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in WaitBGInput) (*sdkmcp.CallToolResult, any, error) {
 		if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {

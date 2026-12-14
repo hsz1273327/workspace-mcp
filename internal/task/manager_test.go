@@ -354,6 +354,71 @@ func TestBackgroundTaskLifecycleAndKill(t *testing.T) {
 	}
 }
 
+// TestShutdownKillsRunningTasksConcurrently guards against Shutdown serializing KillBG calls.
+// KillBG waits up to 3s per task for teardown, so a sequential loop over N tasks could block
+// Shutdown for N*3s and blow through the 10s HTTP drain window.
+func TestShutdownKillsRunningTasksConcurrently(t *testing.T) {
+	mgr, proj := newTestManager(t, 8)
+
+	// Real background tasks that stay alive until Shutdown kills their process group.
+	realTasks := make([]*bgTask, 0, 4)
+	for i := 0; i < 4; i++ {
+		info, err := mgr.StartBG(proj, proj, `sleep 30`, 30*time.Second)
+		if err != nil {
+			t.Fatalf("StartBG[%d] failed: %v", i, err)
+		}
+		mgr.mu.Lock()
+		bt := mgr.tasks[info.ID]
+		mgr.mu.Unlock()
+		if bt == nil {
+			t.Fatalf("background task %q not tracked", info.ID)
+		}
+		realTasks = append(realTasks, bt)
+	}
+
+	// Simulated tasks whose teardown ignores the kill request and only completes after ~2.8s,
+	// close to KillBG's 3s per-task grace window. A sequential Shutdown would need ~11s.
+	const slowCount = 4
+	slowTasks := make([]*bgTask, 0, slowCount)
+	for i := 0; i < slowCount; i++ {
+		id := fmt.Sprintf("slow-teardown-%d", i)
+		bt := &bgTask{
+			info:   BGTaskInfo{ID: id, Project: proj, Status: BGStatusRunning, StartedAt: time.Now()},
+			cancel: func() {},
+			doneCh: make(chan struct{}),
+		}
+		go func(bt *bgTask) {
+			time.Sleep(2800 * time.Millisecond)
+			bt.mu.Lock()
+			bt.info.Status = BGStatusKilled
+			bt.mu.Unlock()
+			close(bt.doneCh)
+		}(bt)
+		mgr.mu.Lock()
+		mgr.tasks[id] = bt
+		mgr.mu.Unlock()
+		slowTasks = append(slowTasks, bt)
+	}
+
+	start := time.Now()
+	mgr.Shutdown()
+	elapsed := time.Since(start)
+	if elapsed >= 5*time.Second {
+		t.Fatalf("Shutdown took %v for %d tasks; running tasks must be killed concurrently within 5s", elapsed, len(realTasks)+len(slowTasks))
+	}
+
+	for _, bt := range realTasks {
+		if snap := bt.snapshot(); snap.Status != BGStatusKilled {
+			t.Fatalf("expected background task %q to be killed by Shutdown, got status %q", snap.ID, snap.Status)
+		}
+	}
+	for _, bt := range slowTasks {
+		if snap := bt.snapshot(); snap.Status != BGStatusKilled {
+			t.Fatalf("expected slow task %q to be killed by Shutdown, got status %q", snap.ID, snap.Status)
+		}
+	}
+}
+
 type mockNotifier struct {
 	ch chan notify.TaskCompletionEvent
 }
@@ -480,7 +545,7 @@ func TestControlCLIPolicyAndTruncationHints(t *testing.T) {
 	if procErr != nil {
 		t.Fatalf("Process failed: %v", procErr)
 	}
-	if !truncated || !strings.Contains(inline, "read via read_file") || !strings.Contains(logPath, "task-trunc-hint.log") {
+	if !truncated || !strings.Contains(inline, "full log persisted on server") || !strings.Contains(logPath, "task-trunc-hint.log") {
 		t.Fatalf("unexpected truncation result: truncated=%v logPath=%q inline=%q", truncated, logPath, inline)
 	}
 }

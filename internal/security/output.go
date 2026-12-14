@@ -59,8 +59,10 @@ func (p *OutputProcessor) AddExactRedactEnvNames(names ...string) {
 	}
 }
 
-// CleanTerminalOutput strips ANSI CSI/OSC escape sequences and collapses carriage-return ('\r')
-// progress overwrite frames (such as git clone/fetch progress bars) so LLM tool responses stay compact.
+// CleanTerminalOutput strips ANSI CSI/OSC escape sequences, collapses carriage-return ('\r')
+// progress overwrite frames (such as git clone/fetch progress bars), and drops stray C0/DEL
+// control characters (keeping '\n', '\r', and '\t') so LLM tool responses stay compact and
+// free of terminal control bytes.
 // Persistent log files on disk remain raw and unmodified.
 func CleanTerminalOutput(raw string) string {
 	if raw == "" {
@@ -70,25 +72,56 @@ func CleanTerminalOutput(raw string) string {
 	cleaned = ansiCSIRegex.ReplaceAllString(cleaned, "")
 	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
 
-	if !strings.ContainsRune(cleaned, '\r') {
-		return cleaned
+	if strings.ContainsRune(cleaned, '\r') {
+		lines := strings.Split(cleaned, "\n")
+		for i, line := range lines {
+			if !strings.ContainsRune(line, '\r') {
+				continue
+			}
+			frames := strings.Split(line, "\r")
+			lastNonEmpty := ""
+			for _, frame := range frames {
+				if frame != "" {
+					lastNonEmpty = frame
+				}
+			}
+			lines[i] = lastNonEmpty
+		}
+		cleaned = strings.Join(lines, "\n")
 	}
 
-	lines := strings.Split(cleaned, "\n")
-	for i, line := range lines {
-		if !strings.ContainsRune(line, '\r') {
+	return stripControlCharacters(cleaned)
+}
+
+// stripControlCharacters removes C0 control characters (including a bare ESC that survived
+// the ANSI regexes) and DEL (0x7f) while preserving newline, carriage return, and tab.
+func stripControlCharacters(s string) string {
+	hasControl := false
+	for i := 0; i < len(s); i++ {
+		if isDroppedControlByte(s[i]) {
+			hasControl = true
+			break
+		}
+	}
+	if !hasControl {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if isDroppedControlByte(s[i]) {
 			continue
 		}
-		frames := strings.Split(line, "\r")
-		lastNonEmpty := ""
-		for _, frame := range frames {
-			if frame != "" {
-				lastNonEmpty = frame
-			}
-		}
-		lines[i] = lastNonEmpty
+		b.WriteByte(s[i])
 	}
-	return strings.Join(lines, "\n")
+	return b.String()
+}
+
+func isDroppedControlByte(c byte) bool {
+	if c == '\n' || c == '\r' || c == '\t' {
+		return false
+	}
+	return c < 0x20 || c == 0x7f
 }
 
 // FilterEnv removes environment variables whose names match any configured sensitive keyword.
@@ -156,7 +189,7 @@ func (p *OutputProcessor) Process(taskID string, raw []byte) (inline string, tru
 		tailStart = headLen
 	}
 	omitted := tailStart - headLen
-	marker := fmt.Sprintf("\n... [%d bytes truncated; full log: %s (read via read_file or narrow command output)] ...\n", omitted, logPath)
+	marker := fmt.Sprintf("\n... [%d bytes truncated; full log: %s (full log persisted on server; narrow command output if needed)] ...\n", omitted, logPath)
 	return string(raw[:headLen]) + marker + string(raw[tailStart:]), true, logPath, nil
 }
 

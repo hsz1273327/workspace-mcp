@@ -1349,8 +1349,25 @@ func (m *Manager) Shutdown() {
 	}
 	m.mu.Unlock()
 
+	// Kill running tasks concurrently: KillBG waits up to 3s per task for its process
+	// group to exit, so serializing N tasks could block Shutdown for N*3s and exceed
+	// the 10s HTTP server drain window. Bound the whole phase by a single 4s budget.
+	var killWG sync.WaitGroup
 	for _, id := range ids {
-		_, _ = m.KillBG(id)
+		killWG.Add(1)
+		go func(id string) {
+			defer killWG.Done()
+			_, _ = m.KillBG(id)
+		}(id)
+	}
+	killDone := make(chan struct{})
+	go func() {
+		killWG.Wait()
+		close(killDone)
+	}()
+	select {
+	case <-killDone:
+	case <-time.After(4 * time.Second):
 	}
 
 	done := make(chan struct{})

@@ -59,8 +59,11 @@ func ValidateDevContainerConfig(workspaceFolder string) error {
 	if err != nil {
 		return fmt.Errorf("stat devcontainer config %q: %w", configPath, err)
 	}
-	if configInfo.IsDir() {
-		return fmt.Errorf("devcontainer config %q is a directory; expected a JSONC file", configPath)
+	if !configInfo.Mode().IsRegular() {
+		return fmt.Errorf("devcontainer config %q is not a regular file", configPath)
+	}
+	if configInfo.Size() > maxDevContainerConfigBytes {
+		return fmt.Errorf("devcontainer config %q exceeds maximum allowed size of %d bytes", configPath, maxDevContainerConfigBytes)
 	}
 
 	raw, err := os.ReadFile(configResolved)
@@ -81,6 +84,9 @@ func ValidateDevContainerConfig(workspaceFolder string) error {
 	}
 
 	if err := validateInitializeCommand(cfg); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateDockerComposeFile(cfg); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
 	}
 	if err := validateRunArgs(cfg["runArgs"], resolvedFolder); err != nil {
@@ -123,6 +129,30 @@ func validateInitializeCommand(cfg map[string]any) error {
 		}
 	}
 	return errors.New(`initializeCommand is forbidden because @devcontainers/cli executes it on the control-plane host outside the Landlock sandbox`)
+}
+
+// validateDockerComposeFile rejects configs that delegate container definitions to a
+// Docker Compose file. Compose files are loaded by @devcontainers/cli on the control-plane
+// host and can declare privileged containers, host bind mounts, and host-side overrides
+// that never pass through devcontainer.json validation.
+func validateDockerComposeFile(cfg map[string]any) error {
+	value, ok := cfg["dockerComposeFile"]
+	if !ok || value == nil {
+		return nil
+	}
+	present := true
+	switch v := value.(type) {
+	case string:
+		present = strings.TrimSpace(v) != ""
+	case []any:
+		present = len(v) > 0
+	case []string:
+		present = len(v) > 0
+	}
+	if !present {
+		return nil
+	}
+	return errors.New("dockerComposeFile is forbidden because Docker Compose files can specify privileged containers, host bind mounts, and host-side overrides outside devcontainer.json validation")
 }
 
 func validateRunArgs(raw any, workspaceFolder string) error {
@@ -210,6 +240,14 @@ func splitDockerFlag(arg string) (name, value string, hasValue bool) {
 	trimmed := strings.TrimSpace(arg)
 	if trimmed == "-v" {
 		return "-v", "", false
+	}
+	// spf13/pflag (used by @devcontainers/cli) accepts attached short-flag values
+	// such as "-v=/:/mnt" and "-v/:/mnt"; treat both like "-v" + separate value.
+	if strings.HasPrefix(trimmed, "-v=") {
+		return "-v", trimmed[3:], true
+	}
+	if strings.HasPrefix(trimmed, "-v") {
+		return "-v", trimmed[2:], true
 	}
 	if !strings.HasPrefix(trimmed, "--") {
 		return "", "", false

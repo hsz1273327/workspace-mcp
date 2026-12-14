@@ -13,6 +13,7 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/hsz1273327/workspace-mcp/internal/preview"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
@@ -142,6 +143,21 @@ func TestReviewerReadImageWorkspaceAllowedButContainerPathRequiresRunBash(t *tes
 	}
 	deps.Authorizer = authorizer
 
+	// Reviewer preset allows create_preview_link for workspace paths; its container_path
+	// branch is additionally gated on run_bash capability inside the tool handler.
+	previewSvc, err := preview.NewService(preview.Options{
+		Store:         newMemPreviewStore(),
+		PublicBaseURL: "https://mcp.example.com",
+		SigningSecret: []byte("mcp-preview-test-secret-key-32bytes"),
+		DefaultTTL:    30 * time.Minute,
+		MaxTTL:        2 * time.Hour,
+		MaxFileBytes:  1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("preview.NewService: %v", err)
+	}
+	deps.Preview = previewSvc
+
 	repoDir := filepath.Join(deps.Config.Workspace.Root, "github.com", "org", "sample")
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -187,5 +203,51 @@ func TestReviewerReadImageWorkspaceAllowedButContainerPathRequiresRunBash(t *tes
 	}
 	if !strings.Contains(denialText, "run_bash") {
 		t.Fatalf("expected denial to mention run_bash capability, got %q", denialText)
+	}
+
+	// create_preview_link with a workspace path is allowed for reviewers...
+	previewRes, previewErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "create_preview_link",
+		Arguments: map[string]any{
+			"path": "github.com/org/sample/pixel.png",
+		},
+	})
+	if previewErr != nil || previewRes == nil || previewRes.IsError || len(previewRes.Content) == 0 {
+		t.Fatalf("expected reviewer to create a workspace preview link, got res=%+v err=%v", previewRes, previewErr)
+	}
+	linkText, ok := previewRes.Content[0].(*sdkmcp.TextContent)
+	if !ok {
+		t.Fatalf("expected TextContent for preview link, got %T", previewRes.Content[0])
+	}
+	var link preview.CreateResult
+	if err := json.Unmarshal([]byte(linkText.Text), &link); err != nil {
+		t.Fatalf("unmarshal create_preview_link result: %v", err)
+	}
+	if !strings.HasPrefix(link.URL, "https://mcp.example.com/preview/") {
+		t.Fatalf("unexpected preview URL for reviewer workspace path: %s", link.URL)
+	}
+
+	// ...but container_path reads require run_bash capability.
+	previewDeniedRes, previewDeniedErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "create_preview_link",
+		Arguments: map[string]any{
+			"work_dir":       "github.com/org/sample",
+			"container_path": "/tmp/outside-repo.png",
+		},
+	})
+	if previewDeniedErr == nil && (previewDeniedRes == nil || !previewDeniedRes.IsError) {
+		t.Fatalf("expected reviewer container_path preview to be denied, got res=%+v err=%v", previewDeniedRes, previewDeniedErr)
+	}
+	var previewDenialText string
+	if previewDeniedErr != nil {
+		previewDenialText = previewDeniedErr.Error()
+	}
+	if previewDeniedRes != nil && len(previewDeniedRes.Content) > 0 {
+		if text, ok := previewDeniedRes.Content[0].(*sdkmcp.TextContent); ok {
+			previewDenialText += " " + text.Text
+		}
+	}
+	if !strings.Contains(previewDenialText, "run_bash") {
+		t.Fatalf("expected container_path preview denial to mention run_bash capability, got %q", previewDenialText)
 	}
 }

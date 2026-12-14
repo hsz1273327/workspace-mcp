@@ -127,6 +127,31 @@ func TestValidateDevContainerConfigRejectsUnsafeConfigs(t *testing.T) {
 			want:    "Docker socket",
 		},
 		{
+			name:    "attached short volume host root",
+			content: `{"image":"debian:bookworm-slim","runArgs":["-v/:/mnt/host"]}`,
+			want:    "outside the workspace",
+		},
+		{
+			name:    "attached short volume equals host root",
+			content: `{"image":"debian:bookworm-slim","runArgs":["-v=/:/mnt/host"]}`,
+			want:    "outside the workspace",
+		},
+		{
+			name:    "attached short volume docker sock",
+			content: `{"image":"debian:bookworm-slim","runArgs":["-v/var/run/docker.sock:/sock"]}`,
+			want:    "Docker socket",
+		},
+		{
+			name:    "docker compose file string",
+			content: `{"dockerComposeFile":"../docker-compose.yml","service":"app"}`,
+			want:    "dockerComposeFile is forbidden",
+		},
+		{
+			name:    "docker compose file array",
+			content: `{"dockerComposeFile":["../docker-compose.yml","../docker-compose.override.yml"],"service":"app"}`,
+			want:    "dockerComposeFile is forbidden",
+		},
+		{
 			name:    "mount bind outside",
 			content: `{"image":"debian:bookworm-slim","runArgs":["--mount","type=bind,source=` + outside + `,target=/data"]}`,
 			want:    "outside the workspace",
@@ -200,6 +225,51 @@ func TestValidateDevContainerConfigAcceptsBenignJSONC(t *testing.T) {
 	}
 }
 
+func TestValidateDevContainerConfigAcceptsEmptyDockerComposeFile(t *testing.T) {
+	for _, content := range []string{
+		`{"image":"debian:bookworm-slim","dockerComposeFile":""}`,
+		`{"image":"debian:bookworm-slim","dockerComposeFile":"   "}`,
+		`{"image":"debian:bookworm-slim","dockerComposeFile":[]}`,
+		`{"image":"debian:bookworm-slim","dockerComposeFile":null}`,
+	} {
+		repo := t.TempDir()
+		writeDevContainerConfig(t, repo, content)
+		if err := ValidateDevContainerConfig(repo); err != nil {
+			t.Fatalf("expected empty dockerComposeFile to be accepted for %s, got %v", content, err)
+		}
+	}
+}
+
+func TestValidateDevContainerConfigRejectsOversizedConfig(t *testing.T) {
+	repo := t.TempDir()
+	content := `{"image":"debian:bookworm-slim","description":"` + strings.Repeat("a", maxDevContainerConfigBytes) + `"}`
+	if len(content) <= maxDevContainerConfigBytes {
+		t.Fatalf("test config must exceed %d bytes, got %d", maxDevContainerConfigBytes, len(content))
+	}
+	writeDevContainerConfig(t, repo, content)
+	err := ValidateDevContainerConfig(repo)
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+		t.Fatalf("expected oversized devcontainer config rejection, got %v", err)
+	}
+}
+
+func TestValidateDevContainerConfigRejectsNonRegularFile(t *testing.T) {
+	repo := t.TempDir()
+	dcDir := filepath.Join(repo, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// DevContainer configs must be regular JSONC files. A symlink to an existing in-workspace
+	// directory resolves inside the workspace but still points at a directory, not a file.
+	if err := os.Symlink(dcDir, filepath.Join(dcDir, "devcontainer.json")); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	err := ValidateDevContainerConfig(repo)
+	if err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+		t.Fatalf("expected non-regular devcontainer.json rejection, got %v", err)
+	}
+}
+
 func TestValidateDevContainerConfigRejectsSymlinkEscape(t *testing.T) {
 	repo := t.TempDir()
 	outside := t.TempDir()
@@ -243,7 +313,7 @@ func TestValidateDevContainerConfigMissingOrDirectory(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(asDir, ".devcontainer", "devcontainer.json"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateDevContainerConfig(asDir); err == nil || !strings.Contains(err.Error(), "is a directory") {
+	if err := ValidateDevContainerConfig(asDir); err == nil || !strings.Contains(err.Error(), "is not a regular file") {
 		t.Fatalf("expected devcontainer.json directory to be rejected, got %v", err)
 	}
 }

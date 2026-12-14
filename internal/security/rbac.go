@@ -29,6 +29,9 @@ var reviewerPresetTools = []string{
 	"list_bg",
 	"poll_bg",
 	"wait_bg",
+	// create_preview_link is read-only for workspace paths; the container_path branch is
+	// separately gated on run_bash capability inside the tool handler.
+	"create_preview_link",
 }
 
 var developerExtraTools = []string{
@@ -39,7 +42,6 @@ var developerExtraTools = []string{
 	"devcontainer_control",
 	"import_asset",
 	"sync_inbox",
-	"create_preview_link",
 	"clone_repo",
 	"run_control_cli",
 }
