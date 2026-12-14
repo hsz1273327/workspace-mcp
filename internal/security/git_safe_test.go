@@ -89,7 +89,9 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 	// Verify SafeGitArgs injects gpg/submodule hardening flags explicitly.
 	safeJoined := strings.Join(SafeGitArgs(false), " ")
 	for _, wantFlag := range []string{
+		"-c credential.helper=",
 		"-c gpg.program=false",
+		"-c gpg.ssh.defaultKeyCommand=false",
 		"-c commit.gpgSign=false",
 		"-c tag.gpgSign=false",
 		"-c submodule.recurse=false",
@@ -274,6 +276,31 @@ func TestValidateRepoGitConfigBlocksDangerousSectionsAndWorktree(t *testing.T) {
 			config:  "[remote \"origin\"]\n\treceivepack = /tmp/evil\n",
 			blocked: true,
 		},
+		{
+			name:    "direct executable credential helper",
+			config:  "[credential]\n\thelper = /workspaces/evil.sh\n",
+			blocked: true,
+		},
+		{
+			name:    "credential store file helper",
+			config:  "[credential]\n\thelper = store --file=/tmp/creds\n",
+			blocked: true,
+		},
+		{
+			name:    "empty credential helper reset",
+			config:  "[credential]\n\thelper =\n",
+			blocked: false,
+		},
+		{
+			name:    "gpg ssh defaultKeyCommand",
+			config:  "[gpg \"ssh\"]\n\tdefaultKeyCommand = /tmp/evil-key\n",
+			blocked: true,
+		},
+		{
+			name:    "pager section",
+			config:  "[pager]\n\tdiff = /tmp/evil-pager\n",
+			blocked: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -333,5 +360,47 @@ func TestValidateRepoGitConfigBlocksDangerousSectionsAndWorktree(t *testing.T) {
 	}
 	if err := ValidateRepoGitConfig(repoWT); err == nil {
 		t.Fatal("expected normal .git dir with poisoned config.worktree to be blocked")
+	}
+}
+
+func TestSafeGitEnvPairsIncludesConfigAndNonInteractiveVars(t *testing.T) {
+	pairs := SafeGitEnvPairs()
+	m := make(map[string]string, len(pairs))
+	for _, kv := range pairs {
+		m[kv[0]] = kv[1]
+	}
+	if m["GIT_CONFIG_COUNT"] == "" || m["GIT_CONFIG_COUNT"] == "0" {
+		t.Fatalf("expected non-zero GIT_CONFIG_COUNT, got %q", m["GIT_CONFIG_COUNT"])
+	}
+	for _, req := range [][2]string{
+		{"GIT_PAGER", "cat"},
+		{"PAGER", "cat"},
+		{"GIT_EDITOR", "false"},
+		{"GIT_SEQUENCE_EDITOR", "false"},
+		{"EDITOR", "false"},
+		{"GIT_TERMINAL_PROMPT", "0"},
+	} {
+		if m[req[0]] != req[1] {
+			t.Errorf("SafeGitEnvPairs[%s] = %q, want %q", req[0], m[req[0]], req[1])
+		}
+	}
+	cfgVals := make(map[string]string)
+	for k, v := range m {
+		if idx, ok := strings.CutPrefix(k, "GIT_CONFIG_KEY_"); ok {
+			cfgVals[v] = m["GIT_CONFIG_VALUE_"+idx]
+		}
+	}
+	for _, want := range [][2]string{
+		{"core.hooksPath", os.DevNull},
+		{"core.fsmonitor", "false"},
+		{"credential.helper", ""},
+		{"diff.external", "false"},
+		{"gpg.program", "false"},
+		{"gpg.ssh.defaultKeyCommand", "false"},
+		{"submodule.recurse", "false"},
+	} {
+		if got, ok := cfgVals[want[0]]; !ok || got != want[1] {
+			t.Errorf("GIT_CONFIG[%s] = (%q, present=%v), want %q", want[0], got, ok, want[1])
+		}
 	}
 }

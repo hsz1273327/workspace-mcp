@@ -232,6 +232,28 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 		t.Fatalf("expected 403 for reviewer kill, got %d", recKill.Code)
 	}
 
+	// Method and RBAC checks must execute before task existence lookup (no 404 oracle).
+	killNonExistent := httptest.NewRequest(http.MethodPost, "/tasks/api/bg-does-not-exist/kill", nil)
+	killNonExistent.Header.Set("X-Requested-With", "workspace-mcp-ui")
+	for _, c := range sessCookies {
+		killNonExistent.AddCookie(c)
+	}
+	recKillNonExistent := httptest.NewRecorder()
+	handler.ServeHTTP(recKillNonExistent, killNonExistent)
+	if recKillNonExistent.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 (not 404) for unauthorized kill on nonexistent task, got %d", recKillNonExistent.Code)
+	}
+
+	wrongMethodReq := httptest.NewRequest(http.MethodPost, "/tasks/api/bg-does-not-exist", nil)
+	for _, c := range sessCookies {
+		wrongMethodReq.AddCookie(c)
+	}
+	recWrongMethod := httptest.NewRecorder()
+	handler.ServeHTTP(recWrongMethod, wrongMethodReq)
+	if recWrongMethod.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 (not 404) for POST to detail endpoint, got %d", recWrongMethod.Code)
+	}
+
 	// Unknown subpath under /tasks/ returns 404.
 	unknownReq := httptest.NewRequest(http.MethodGet, "/tasks/does-not-exist", nil)
 	for _, c := range sessCookies {

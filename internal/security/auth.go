@@ -136,6 +136,8 @@ type OAuthOptions struct {
 	AllowedEmails       []string
 	ClockSkew           time.Duration
 	JWKSRefreshInterval time.Duration
+	TrustedProxies      []string
+	ClientIPHeader      string
 	HTTPClient          *http.Client
 	Now                 func() time.Time
 }
@@ -174,6 +176,7 @@ type OAuthVerifier struct {
 	allowedEmails      map[string]struct{}
 	nowFunc            func() time.Time
 	client             *http.Client
+	ipResolver         *ClientIPResolver
 	mu                 sync.RWMutex
 	discoveredJWKS     string
 	discoveredUserInfo string
@@ -390,6 +393,11 @@ func NewOAuthVerifier(opts OAuthOptions) (*OAuthVerifier, error) {
 		}
 	}
 
+	ipResolver, err := NewClientIPResolver(opts.TrustedProxies, opts.ClientIPHeader)
+	if err != nil {
+		return nil, fmt.Errorf("invalid trusted_proxies/client_ip_header: %w", err)
+	}
+
 	metaURL := ""
 	if publicURL != "" {
 		metaURL = publicURL + wellKnownOAuthPR
@@ -408,6 +416,7 @@ func NewOAuthVerifier(opts OAuthOptions) (*OAuthVerifier, error) {
 		allowedEmails:   emails,
 		nowFunc:         nowFunc,
 		client:          client,
+		ipResolver:      ipResolver,
 		keys:            make(map[string]any),
 		opaqueCache:     make(map[[32]byte]opaqueCacheEntry),
 		opaqueAttempts:  make(map[string][]time.Time),
@@ -417,6 +426,15 @@ func NewOAuthVerifier(opts OAuthOptions) (*OAuthVerifier, error) {
 // ResourceMetadataURL returns the RFC 9728 Protected Resource Metadata URL advertised in 401 challenges.
 func (v *OAuthVerifier) ResourceMetadataURL() string {
 	return v.resourceMetaURL
+}
+
+func (v *OAuthVerifier) resolveClientIP(r *http.Request) string {
+	if v != nil && v.ipResolver != nil {
+		if ip := strings.TrimSpace(v.ipResolver.ClientIP(r)); ip != "" {
+			return ip
+		}
+	}
+	return requestRemoteIP(r)
 }
 
 // Middleware enforces OAuth 2.0 Bearer authentication with RFC 9728 WWW-Authenticate challenges.
@@ -431,7 +449,7 @@ func (v *OAuthVerifier) Middleware(next http.Handler) http.Handler {
 			writeUnauthorized(w, v.resourceMetaURL, "missing Bearer access token")
 			return
 		}
-		verifyCtx := withAuthClientIP(r.Context(), requestRemoteIP(r))
+		verifyCtx := withAuthClientIP(r.Context(), v.resolveClientIP(r))
 		if err := v.VerifyToken(verifyCtx, token); err != nil {
 			if errors.Is(err, errOpaqueRateLimited) {
 				writeTooManyRequests(w, err.Error())
@@ -494,7 +512,11 @@ func (m *MultiAuthVerifier) Middleware(next http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			verifyCtx := withAuthClientIP(r.Context(), requestRemoteIP(r))
+			clientIP := requestRemoteIP(r)
+			if ipr, ok := m.oauth.(interface{ resolveClientIP(*http.Request) string }); ok {
+				clientIP = ipr.resolveClientIP(r)
+			}
+			verifyCtx := withAuthClientIP(r.Context(), clientIP)
 			if err := m.oauth.VerifyToken(verifyCtx, bearerToken); err != nil {
 				if errors.Is(err, errOpaqueRateLimited) {
 					writeTooManyRequests(w, err.Error())

@@ -437,6 +437,8 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 				AllowedEmails:       cfg.Auth.OAuth.AllowedEmails,
 				ClockSkew:           cfg.Auth.OAuth.ClockSkew.Duration,
 				JWKSRefreshInterval: cfg.Auth.OAuth.JWKSRefreshInterval.Duration,
+				TrustedProxies:      cfg.Server.TrustedProxies,
+				ClientIPHeader:      cfg.Server.ClientIPHeader,
 			})
 			if err != nil {
 				return nil, nil, fmt.Errorf("external oauth verifier: %w", err)

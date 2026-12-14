@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -480,7 +481,7 @@ func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHe
 
 	combined := strings.Join(sections, "\n\n")
 	if len(combined) > maxChangeSummaryBytes {
-		combined = combined[:maxChangeSummaryBytes] + "\n... [summary truncated]"
+		combined = truncateUTF8Bytes(combined, maxChangeSummaryBytes) + "\n... [summary truncated]"
 	}
 	return combined, nil
 }
@@ -599,9 +600,23 @@ func (e *Engine) collectFullRepoInventory(ctx context.Context, workDir string, g
 	header := fmt.Sprintf("Total tracked files: %d\n", len(lines))
 	combined := header + trimmed
 	if len(combined) > maxChangeSummaryBytes {
-		combined = combined[:maxChangeSummaryBytes] + "\n... [inventory truncated; use find/ls/grep to explore remaining files]"
+		combined = truncateUTF8Bytes(combined, maxChangeSummaryBytes) + "\n... [inventory truncated; use find/ls/grep to explore remaining files]"
 	}
 	return combined, nil
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func linkedWorktreeMainRepo(dir string) string {

@@ -165,6 +165,9 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 	activeSubcmd := ""
 	for _, arg := range args {
 		if arg == "--" {
+			if beforeSubcommand {
+				return errors.New("git flag -- before subcommand is not allowed in run_control_cli")
+			}
 			break
 		}
 

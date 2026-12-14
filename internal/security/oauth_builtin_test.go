@@ -996,3 +996,63 @@ func TestBuiltinOAuthGlobalFailedLoginCircuitBreaker(t *testing.T) {
 		t.Fatal("expected global circuit breaker to reset after rate-limit window elapses")
 	}
 }
+
+func TestBuiltinOAuthRefreshRotationFailsClosedOnPersistError(t *testing.T) {
+	stateDir := t.TempDir()
+	statePath := filepath.Join(stateDir, "oauth_state.json")
+	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
+		PublicURL:       "https://mcp.example.com",
+		AdminPassword:   "S3cur3-P@ssw0rd-Long!",
+		SigningSecret:   []byte("test-signing-secret-0123456789abcdef"),
+		StateFile:       statePath,
+		AccessTokenTTL:  time.Hour,
+		RefreshTokenTTL: 24 * time.Hour,
+		Clients: []BuiltinOAuthClient{
+			{
+				ClientID:            "test-client",
+				ClientSecret:        "test-secret",
+				AllowedRedirectURIs: []string{"https://client.example.com/cb"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+
+	// Seed a valid refresh token directly into server state.
+	rawRefresh := "valid-refresh-token-for-fail-closed-test"
+	srv.mu.Lock()
+	srv.refreshTokens[hashTokenHex(rawRefresh)] = refreshTokenRecord{
+		ClientID:  "test-client",
+		Scope:     "mcp",
+		ExpiresAt: time.Now().Add(time.Hour),
+	}
+	srv.mu.Unlock()
+
+	// Point stateFile to an unwritable path (directory) so saveStateFileLocked fails.
+	badPath := filepath.Join(stateDir, "blocking-dir")
+	if err := os.MkdirAll(badPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	srv.stateFile = badPath
+	srv.mu.Unlock()
+
+	form := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {rawRefresh},
+		"client_id":     {"test-client"},
+		"client_secret": {"test-secret"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	srv.TokenHandler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 server_error when state persistence fails, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "server_error") {
+		t.Fatalf("expected server_error payload, got: %s", rec.Body.String())
+	}
+}

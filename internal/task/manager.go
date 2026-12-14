@@ -447,11 +447,11 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	defer cancel()
 
 	taskID := fmt.Sprintf("cli-%d", m.seq.Add(1))
+	if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
+		return nil, err
+	}
 	effectiveArgs := make([]string, 0, len(args)+20)
 	if trimmedCLI == "git" {
-		if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
-			return nil, err
-		}
 		effectiveArgs = append(effectiveArgs, security.SafeGitArgs(security.IsReadOnlyGitSubcommand(args))...)
 		effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+resolvedDir)
 		if repoRoot != resolvedDir {
@@ -473,13 +473,22 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 
 	creds := m.controlCredentials()
 	cmdEnv, finalArgs := creds.PrepareCommandForHost(trimmedCLI, extractHostFromProjectID(project), m.output.FilterEnv(os.Environ()), effectiveArgs)
-	if trimmedCLI == "gh" || trimmedCLI == "tea" {
+	switch trimmedCLI {
+	case "git":
 		cmdEnv = setEnvPairs(cmdEnv, [][2]string{
-			{"GH_PAGER", "cat"},
+			{"GIT_PAGER", "cat"},
 			{"PAGER", "cat"},
-			{"GH_EDITOR", "false"},
+			{"GIT_EDITOR", "false"},
+			{"GIT_SEQUENCE_EDITOR", "false"},
 			{"EDITOR", "false"},
+			{"GIT_TERMINAL_PROMPT", "0"},
 		})
+	case "gh", "tea":
+		ghEnv := append(security.SafeGitEnvPairs(),
+			[2]string{"GH_PAGER", "cat"},
+			[2]string{"GH_EDITOR", "false"},
+		)
+		cmdEnv = setEnvPairs(cmdEnv, ghEnv)
 	}
 	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir

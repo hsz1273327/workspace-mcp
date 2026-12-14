@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -23,7 +24,7 @@ const maxGitConfigScanBytes = 1024 * 1024 // 1 MiB cap for repo-local .git/confi
 // When readOnly is true, --no-optional-locks is included to avoid acquiring optional
 // index locks during read-only inspection (e.g. git status, git diff, git show).
 func SafeGitArgs(readOnly bool) []string {
-	args := make([]string, 0, 29)
+	args := make([]string, 0, 33)
 	if readOnly {
 		args = append(args, "--no-optional-locks")
 	}
@@ -38,12 +39,58 @@ func SafeGitArgs(readOnly bool) []string {
 		"-c", "core.gitProxy=",
 		"-c", "core.alternateRefsCommand=",
 		"-c", "protocol.ext.allow=never",
+		"-c", "credential.helper=",
 		"-c", "gpg.program=false",
+		"-c", "gpg.ssh.defaultKeyCommand=false",
 		"-c", "commit.gpgSign=false",
 		"-c", "tag.gpgSign=false",
 		"-c", "submodule.recurse=false",
 	)
 	return args
+}
+
+// SafeGitEnvPairs returns environment variable key/value pairs using Git 2.31+
+// GIT_CONFIG_COUNT / GIT_CONFIG_KEY_N / GIT_CONFIG_VALUE_N plus non-interactive
+// pager/editor/prompt variables so child git processes spawned by control-plane
+// CLIs (such as gh or tea) inherit hardened repository-config overrides.
+func SafeGitEnvPairs() [][2]string {
+	cfgEntries := [][2]string{
+		{"core.hooksPath", os.DevNull},
+		{"core.fsmonitor", "false"},
+		{"core.pager", "cat"},
+		{"core.sshCommand", "ssh"},
+		{"core.editor", "false"},
+		{"sequence.editor", "false"},
+		{"core.askPass", ""},
+		{"core.gitProxy", ""},
+		{"core.alternateRefsCommand", ""},
+		{"protocol.ext.allow", "never"},
+		{"credential.helper", ""},
+		{"diff.external", "false"},
+		{"gpg.program", "false"},
+		{"gpg.ssh.defaultKeyCommand", "false"},
+		{"commit.gpgSign", "false"},
+		{"tag.gpgSign", "false"},
+		{"submodule.recurse", "false"},
+	}
+	out := make([][2]string, 0, 1+len(cfgEntries)*2+6)
+	out = append(out, [2]string{"GIT_CONFIG_COUNT", strconv.Itoa(len(cfgEntries))})
+	for i, kv := range cfgEntries {
+		idx := strconv.Itoa(i)
+		out = append(out,
+			[2]string{"GIT_CONFIG_KEY_" + idx, kv[0]},
+			[2]string{"GIT_CONFIG_VALUE_" + idx, kv[1]},
+		)
+	}
+	out = append(out,
+		[2]string{"GIT_PAGER", "cat"},
+		[2]string{"PAGER", "cat"},
+		[2]string{"GIT_EDITOR", "false"},
+		[2]string{"GIT_SEQUENCE_EDITOR", "false"},
+		[2]string{"EDITOR", "false"},
+		[2]string{"GIT_TERMINAL_PROMPT", "0"},
+	)
+	return out
 }
 
 // findGitSubcommandIndex returns the index of the first non-flag token before "--",
@@ -324,15 +371,18 @@ func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 		}
 	case "credential":
 		if key == "helper" {
-			cleanedVal := strings.TrimLeft(val, " \t\"'")
-			if strings.HasPrefix(cleanedVal, "!") {
-				return "repo-local shell credential helper (!...) can execute arbitrary commands", true
+			cleanedVal := strings.Trim(val, " \t\"'")
+			if cleanedVal != "" {
+				return "repo-local credential.helper can execute arbitrary commands or redirect credentials", true
 			}
 		}
 	case "gpg":
-		if key == "program" {
-			return "repo-local gpg.program can execute arbitrary commands", true
+		switch key {
+		case "program", "defaultkeycommand":
+			return "repo-local gpg." + key + " can execute arbitrary commands", true
 		}
+	case "pager":
+		return "repo-local [pager] entries can execute arbitrary commands", true
 	case "commit", "tag":
 		if key == "gpgsign" {
 			return "repo-local gpgSign can trigger signing program execution", true

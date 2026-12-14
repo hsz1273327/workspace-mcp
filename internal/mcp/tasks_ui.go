@@ -660,17 +660,6 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			return
 		}
 
-		// Verify task exists and is visible to this client.
-		pollRes, err := deps.Tasks.TailBG(taskID, tasksOutputMaxBytes)
-		if err != nil {
-			writeJSONError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		if !taskVisibleToClient(authz, clientID, pollRes.Task.Project) {
-			writeJSONError(w, http.StatusForbidden, "access denied for task project")
-			return
-		}
-
 		if isKill {
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
@@ -684,6 +673,16 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			}
 			if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "kill_bg") {
 				writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
+				return
+			}
+			// Verify task exists and is visible to this client without copying full output.
+			pollRes, err := deps.Tasks.TailBG(taskID, 1)
+			if err != nil {
+				writeJSONError(w, http.StatusNotFound, err.Error())
+				return
+			}
+			if !taskVisibleToClient(authz, clientID, pollRes.Task.Project) {
+				writeJSONError(w, http.StatusForbidden, "access denied for task project")
 				return
 			}
 			killed, killErr := deps.Tasks.KillBG(taskID)
@@ -703,6 +702,16 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 		}
 		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "poll_bg") {
 			writeJSONError(w, http.StatusForbidden, "client is not permitted to inspect background task output")
+			return
+		}
+		// Verify task exists and is visible to this client.
+		pollRes, err := deps.Tasks.TailBG(taskID, tasksOutputMaxBytes)
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if !taskVisibleToClient(authz, clientID, pollRes.Task.Project) {
+			writeJSONError(w, http.StatusForbidden, "access denied for task project")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

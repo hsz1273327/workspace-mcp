@@ -811,6 +811,7 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 	tokenHash := hashTokenHex(rawRefresh)
 	now := s.nowFunc()
 
+	var persistErr error
 	s.mu.Lock()
 	rec, ok := s.refreshTokens[tokenHash]
 	if ok {
@@ -820,13 +821,18 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 	s.pruneExpiredRefreshLocked(now)
 	if ok && s.stateFile != "" {
 		if err := s.saveStateFileLocked(); err != nil {
-			slog.Warn("failed to persist built-in oauth state_file after rotation", "path", s.stateFile, "error", err)
+			persistErr = err
+			slog.Error("failed to persist built-in oauth state_file after rotation", "path", s.stateFile, "error", err)
 		}
 	}
 	s.mu.Unlock()
 
 	if !ok || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
+		return false
+	}
+	if persistErr != nil {
+		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to persist refresh token rotation")
 		return false
 	}
 
@@ -860,7 +866,11 @@ func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, sco
 	}
 	if s.stateFile != "" {
 		if err := s.saveStateFileLocked(); err != nil {
-			slog.Warn("failed to persist built-in oauth state_file", "path", s.stateFile, "error", err)
+			delete(s.refreshTokens, refreshHash)
+			s.mu.Unlock()
+			slog.Error("failed to persist built-in oauth state_file", "path", s.stateFile, "error", err)
+			writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to persist issued refresh token")
+			return
 		}
 	}
 	s.mu.Unlock()

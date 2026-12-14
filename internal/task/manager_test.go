@@ -885,3 +885,38 @@ func TestControlCLIPolicySecondAuditHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateGitArgsRejectsLeadingDoubleDash(t *testing.T) {
+	pol := compileControlCLIPolicy(DefaultControlCLIPolicy())
+	for _, blocked := range [][]string{
+		{"--", "status"},
+		{"--", "rebase", "-x", "id"},
+		{"--no-pager", "--", "status"},
+	} {
+		if err := pol.validateGitArgs(blocked); err == nil {
+			t.Errorf("expected validateGitArgs(%v) to fail", blocked)
+		}
+	}
+	if err := pol.validateGitArgs([]string{"diff", "--", "README.md"}); err != nil {
+		t.Errorf("expected diff -- README.md to be allowed, got: %v", err)
+	}
+}
+
+func TestRunControlCLIGHBlocksPoisonedGitConfig(t *testing.T) {
+	m, proj := newTestManager(t, 2)
+	repoDir, err := m.guard.ResolveDir(proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dotGit := filepath.Join(repoDir, ".git")
+	if err := os.MkdirAll(dotGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte("[alias]\n\tpwn = !id\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.RunControlCLI(context.Background(), proj, proj, "gh", []string{"pr", "list"}, 5*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "unsafe [alias]") {
+		t.Fatalf("expected gh RunControlCLI to block poisoned .git/config, got: %v", err)
+	}
+}

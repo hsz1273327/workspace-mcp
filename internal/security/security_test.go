@@ -615,3 +615,79 @@ func TestOAuthOpaqueTokenRateLimit(t *testing.T) {
 		t.Fatalf("expected IdP calls capped at %d, got %d", opaqueRateLimitPerWindow, got)
 	}
 }
+
+func TestOAuthOpaqueRateLimitRespectsTrustedProxiesAndMultiAuth(t *testing.T) {
+	var userInfoCalls atomic.Int32
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userInfoCalls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer idp.Close()
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	verifier, err := NewOAuthVerifier(OAuthOptions{
+		PublicURL:       "https://mcp.example.com",
+		Issuer:          "https://idp.example.com",
+		Audience:        "https://mcp.example.com",
+		UserInfoURL:     idp.URL,
+		OpaqueTokenMode: "userinfo",
+		AllowedSubjects: []string{"user-1"},
+		TrustedProxies:  []string{"172.16.0.0/12"},
+		ClientIPHeader:  "CF-Connecting-IP",
+		HTTPClient:      idp.Client(),
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewOAuthVerifier: %v", err)
+	}
+
+	cf, err := NewCFJWTVerifier(AuthOptions{LocalDevBypass: true})
+	if err != nil {
+		t.Fatalf("NewCFJWTVerifier: %v", err)
+	}
+	multi, err := NewMultiAuthVerifier(cf, verifier)
+	if err != nil {
+		t.Fatalf("NewMultiAuthVerifier: %v", err)
+	}
+
+	h := multi.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Exhaust bucket for client A behind trusted proxy 172.18.0.2.
+	for i := 0; i < opaqueRateLimitPerWindow; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		req.RemoteAddr = "172.18.0.2:44321"
+		req.Header.Set("CF-Connecting-IP", "198.51.100.1")
+		req.Header.Set("Authorization", "Bearer opaque-a-"+strconv.Itoa(i))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("client A request %d: expected 401, got %d", i, rec.Code)
+		}
+	}
+	// Client A overflow -> 429.
+	reqOverflow := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	reqOverflow.RemoteAddr = "172.18.0.2:44322"
+	reqOverflow.Header.Set("CF-Connecting-IP", "198.51.100.1")
+	reqOverflow.Header.Set("Authorization", "Bearer opaque-a-overflow")
+	recOverflow := httptest.NewRecorder()
+	h.ServeHTTP(recOverflow, reqOverflow)
+	if recOverflow.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for client A overflow, got %d", recOverflow.Code)
+	}
+
+	// Client B behind the same trusted proxy must have its own bucket (gets 401, not 429).
+	reqB := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	reqB.RemoteAddr = "172.18.0.2:44323"
+	reqB.Header.Set("CF-Connecting-IP", "198.51.100.2")
+	reqB.Header.Set("Authorization", "Bearer opaque-b-0")
+	recB := httptest.NewRecorder()
+	h.ServeHTTP(recB, reqB)
+	if recB.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for independent client B behind trusted proxy, got %d", recB.Code)
+	}
+	if got := userInfoCalls.Load(); got != opaqueRateLimitPerWindow+1 {
+		t.Fatalf("expected %d IdP calls, got %d", opaqueRateLimitPerWindow+1, got)
+	}
+}
