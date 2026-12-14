@@ -169,7 +169,11 @@ func (p compiledClientPolicy) hasWriteCapability() bool {
 // ClientAuthorizer evaluates per-client RBAC policies for MCP tools and projects.
 // When nil or initialized with zero policies, all checks are permitted for backwards compatibility.
 // When initialized with policies, any non-empty client_id not present in the policy map
-// is denied (fail-closed), while an empty client_id (non-built-in OAuth auth modes) is permitted.
+// is denied (fail-closed), while an empty client_id is permitted because it can only occur
+// when per-client identity is intentionally absent (local_dev_bypass returns a nil authorizer).
+// Config.Validate and resolveAuthorizer reject auth.oauth.builtin.clients combined with
+// Cloudflare Access or external OAuth modes, so an empty client_id can never silently bypass
+// configured per-client policies.
 type ClientAuthorizer struct {
 	policies map[string]compiledClientPolicy
 }

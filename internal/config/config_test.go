@@ -748,3 +748,58 @@ func TestLoadRejectsUnknownFieldsAndTabIndent(t *testing.T) {
 		t.Fatalf("expected Load to reject tab-indented YAML")
 	}
 }
+
+func TestBuiltinClientsRequireOAuthBuiltinMode(t *testing.T) {
+	base := func() *Config {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = false
+		cfg.Auth.Mode = "oauth"
+		cfg.Auth.OAuth.Provider = "builtin"
+		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+		cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/cb"}
+		cfg.Auth.OAuth.Builtin.Clients = map[string]BuiltinOAuthClientConfig{
+			"reader": {Role: "reviewer"},
+		}
+		return cfg
+	}
+
+	// Positive control: per-client RBAC under oauth/builtin remains valid.
+	if err := base().Validate(); err != nil {
+		t.Fatalf("expected oauth/builtin clients config to be valid, got: %v", err)
+	}
+
+	t.Run("both mode rejects builtin clients", func(t *testing.T) {
+		cfg := base()
+		cfg.Auth.Mode = "both"
+		cfg.Auth.CloudflareAccess.TeamDomain = "https://team.cloudflareaccess.com"
+		cfg.Auth.CloudflareAccess.Audience = "cf-aud"
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "auth.oauth.builtin.clients requires auth.mode=oauth") {
+			t.Fatalf("expected both mode + builtin clients to fail validation, got: %v", err)
+		}
+	})
+
+	t.Run("cloudflare_access mode rejects builtin clients", func(t *testing.T) {
+		cfg := base()
+		cfg.Auth.Mode = "cloudflare_access"
+		cfg.Auth.CloudflareAccess.TeamDomain = "https://team.cloudflareaccess.com"
+		cfg.Auth.CloudflareAccess.Audience = "cf-aud"
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "auth.oauth.builtin.clients requires auth.mode=oauth") {
+			t.Fatalf("expected cloudflare_access mode + builtin clients to fail validation, got: %v", err)
+		}
+	})
+
+	t.Run("external oauth provider rejects builtin clients", func(t *testing.T) {
+		cfg := base()
+		cfg.Auth.OAuth.Provider = "external"
+		cfg.Auth.OAuth.Issuer = "https://accounts.google.com"
+		cfg.Auth.OAuth.Audience = "client-id.apps.googleusercontent.com"
+		cfg.Auth.OAuth.AllowedEmails = []string{"owner@example.com"}
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "auth.oauth.provider=builtin") {
+			t.Fatalf("expected external provider + builtin clients to fail validation, got: %v", err)
+		}
+	})
+}

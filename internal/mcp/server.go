@@ -270,10 +270,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			Background:  in.Background,
 			HostAliases: hostAliases,
 		}
-		if projID, resolveErr := task.ResolveCloneProjectID(cloneOpts); resolveErr == nil {
-			if err := authorizeProjectID(ctx, authz, projID); err != nil {
-				return nil, nil, err
-			}
+		if projID, resolveErr := task.ResolveCloneProjectID(cloneOpts); resolveErr != nil {
+			return nil, nil, resolveErr
+		} else if err := authorizeProjectID(ctx, authz, projID); err != nil {
+			return nil, nil, err
 		}
 		res, err := deps.Tasks.CloneRepoWithOptions(ctx, cloneOpts)
 		if err != nil {
@@ -1051,9 +1051,34 @@ func resolveAuthorizer(deps Dependencies) (*security.ClientAuthorizer, error) {
 	if deps.Authorizer != nil {
 		return deps.Authorizer, nil
 	}
-	if deps.Config == nil || len(deps.Config.Auth.OAuth.Builtin.Clients) == 0 {
+	if deps.Config == nil {
 		return nil, nil
 	}
+	// Local development bypass intentionally disables authentication (and therefore
+	// client identity), so per-client RBAC cannot be enforced.
+	if deps.Config.Auth.LocalDevBypass {
+		return nil, nil
+	}
+	if len(deps.Config.Auth.OAuth.Builtin.Clients) == 0 {
+		return nil, nil
+	}
+
+	// Defense in depth: Config.Validate rejects this combination, but NewServer may be
+	// constructed directly (e.g. in tests or embedded callers). Refuse to build an
+	// authorizer that would silently fail open for Cloudflare Access / external OAuth
+	// tokens, which carry no built-in OAuth client_id.
+	authMode := strings.ToLower(strings.TrimSpace(deps.Config.Auth.Mode))
+	if authMode == "" {
+		authMode = "oauth"
+	}
+	provider := strings.ToLower(strings.TrimSpace(deps.Config.Auth.OAuth.Provider))
+	if provider == "" {
+		provider = "builtin"
+	}
+	if authMode != "oauth" || provider != "builtin" {
+		return nil, fmt.Errorf("per-client RBAC under auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q)", authMode, provider)
+	}
+
 	policies := make(map[string]security.ClientPolicy, len(deps.Config.Auth.OAuth.Builtin.Clients))
 	for rawID, c := range deps.Config.Auth.OAuth.Builtin.Clients {
 		policies[strings.TrimSpace(rawID)] = security.ClientPolicy{

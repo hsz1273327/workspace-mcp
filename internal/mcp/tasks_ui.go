@@ -542,6 +542,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				http.Error(w, "invalid or missing CSRF token", http.StatusForbidden)
 				return
 			}
+			deps.OAuthServer.RevokeDashboardSessionCookie(r)
 			deps.OAuthServer.ClearDashboardSessionCookie(w, basePath)
 			http.Redirect(w, r, basePath+"/login", http.StatusSeeOther)
 		})

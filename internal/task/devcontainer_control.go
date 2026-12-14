@@ -186,7 +186,10 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 			return m.startDevContainerLifecycleBG(project, repoRoot, act, opts.Timeout)
 		}
 
-		effTimeout := clampTimeout(opts.Timeout, m.limits.MaxSyncTimeout, m.limits.MaxBGTimeout)
+		// Synchronous rebuild is bounded by MaxSyncTimeout (not MaxBGTimeout) so it cannot
+		// block past HTTP write_timeout or hold an activeSync slot for hours; long rebuilds
+		// must use background=true.
+		effTimeout := clampTimeout(opts.Timeout, m.limits.MaxSyncTimeout, m.limits.MaxSyncTimeout)
 		execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 		defer cancel()
 

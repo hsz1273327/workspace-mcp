@@ -1111,6 +1111,17 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("auth.local_dev_bypass=true is only permitted on loopback listen_addr, got host %q", host)
 		}
 	} else {
+		// Per-client RBAC policies under auth.oauth.builtin.clients are keyed by the
+		// built-in OAuth client_id, which only the builtin provider propagates. Cloudflare
+		// Access JWTs and external OAuth tokens have no built-in client_id, so RBAC would
+		// silently fail open; reject that ambiguous configuration outright.
+		oauthProvider := strings.ToLower(strings.TrimSpace(c.Auth.OAuth.Provider))
+		if oauthProvider == "" {
+			oauthProvider = "builtin"
+		}
+		if len(c.Auth.OAuth.Builtin.Clients) > 0 && (authMode != "oauth" || oauthProvider != "builtin") {
+			return fmt.Errorf("auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q); per-client RBAC is keyed by built-in client_id and cannot be enforced for Cloudflare Access or external OAuth tokens", authMode, oauthProvider)
+		}
 		if authMode == "cloudflare_access" || authMode == "both" {
 			domain := strings.TrimSpace(c.Auth.CloudflareAccess.TeamDomain)
 			aud := strings.TrimSpace(c.Auth.CloudflareAccess.Audience)

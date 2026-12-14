@@ -703,3 +703,32 @@ func TestOAuthOpaqueRateLimitRespectsTrustedProxiesAndMultiAuth(t *testing.T) {
 		t.Fatalf("expected %d IdP calls, got %d", opaqueRateLimitPerWindow+1, got)
 	}
 }
+
+func TestPathGuardRejectsReservedReviewWorktree(t *testing.T) {
+	root := t.TempDir()
+	reviewDir := filepath.Join(root, reviewWorktreeDirName, "rev-1")
+	if err := os.MkdirAll(reviewDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reviewDir, "secret.txt"), []byte("isolated review snapshot"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+
+	for _, target := range []string{
+		filepath.Join(reviewDir, "secret.txt"),
+		reviewWorktreeDirName + "/rev-1/secret.txt",
+		reviewWorktreeDirName,
+	} {
+		if _, err := guard.Resolve(target); err == nil || !strings.Contains(err.Error(), "reserved review worktree") {
+			t.Fatalf("expected Resolve(%q) to reject reserved review worktree, got: %v", target, err)
+		}
+	}
+	if got := guard.ProjectID(filepath.Join(reviewDir, "secret.txt")); got != "" {
+		t.Fatalf("expected ProjectID inside review worktree to be empty, got %q", got)
+	}
+}

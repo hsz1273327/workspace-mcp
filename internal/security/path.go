@@ -12,7 +12,13 @@ import (
 	"sync"
 )
 
-const workspaceAliasPrefix = "ws_"
+const (
+	workspaceAliasPrefix = "ws_"
+	// reviewWorktreeDirName is the reserved hidden directory under workspace.root used by
+	// review_code for isolated detached git worktrees. It must never be reachable through
+	// PathGuard so MCP clients cannot read/list committed review snapshots.
+	reviewWorktreeDirName = ".workspace-mcp-review"
+)
 
 // PathGuard confines all filesystem and working-directory operations inside a workspace root
 // organized under the canonical <host>/<owner>/<repo> directory layout.
@@ -137,7 +143,7 @@ func (g *PathGuard) ProjectID(resolvedPath string) string {
 		return ""
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
-	if len(parts) < 3 {
+	if len(parts) < 3 || parts[0] == reviewWorktreeDirName {
 		return ""
 	}
 	return parts[0] + "/" + parts[1] + "/" + parts[2]
@@ -228,6 +234,9 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 
 	if !isWithinRoot(g.root, resolved) {
 		return "", fmt.Errorf("path %q escapes workspace root", target)
+	}
+	if isReviewWorktreePath(g.root, resolved) {
+		return "", fmt.Errorf("path %q is inside the reserved review worktree directory", target)
 	}
 
 	if len(g.allowedProjects) > 0 {
@@ -358,6 +367,18 @@ func (g *PathGuard) ResolveDir(target string) (string, error) {
 		return "", fmt.Errorf("path %q is not a directory", target)
 	}
 	return resolved, nil
+}
+
+func isReviewWorktreePath(root, path string) bool {
+	if path == root {
+		return false
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	return len(parts) > 0 && parts[0] == reviewWorktreeDirName
 }
 
 func isWithinRoot(root, path string) bool {

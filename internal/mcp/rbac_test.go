@@ -38,7 +38,9 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 
 	deps.Config.Server.AllowedHosts = []string{"mcp.example.com"}
 	deps.Config.Auth.LocalDevBypass = false
-	deps.Config.Auth.Mode = "both"
+	// Per-client RBAC is only valid with auth.mode=oauth + builtin provider; Cloudflare
+	// Access tokens carry no built-in client_id and are covered by config validation.
+	deps.Config.Auth.Mode = "oauth"
 	deps.Config.Auth.CloudflareAccess = config.CloudflareAccessConfig{
 		TeamDomain: "https://team.cloudflareaccess.com",
 		Audience:   "cf-aud",

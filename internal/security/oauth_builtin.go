@@ -187,6 +187,9 @@ type BuiltinOAuthServer struct {
 	failedLogins       map[string][]time.Time        // keyed by client IP
 	globalFailedLogins []time.Time                   // global failed login timestamps across all IPs
 	failedTokenReqs    map[string][]time.Time        // keyed by client IP for /oauth/token failures
+
+	dashboardMu          sync.Mutex
+	revokedDashboardJTIs map[string]int64 // dashboard session jti -> exp unix timestamp
 }
 
 type authorizeTemplateData struct {
@@ -390,6 +393,8 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 		refreshTokens:    make(map[string]refreshTokenRecord),
 		failedLogins:     make(map[string][]time.Time),
 		failedTokenReqs:  make(map[string][]time.Time),
+
+		revokedDashboardJTIs: make(map[string]int64),
 	}
 
 	if srv.stateFile != "" {
@@ -1369,7 +1374,8 @@ func verifyPassword(candidate, configured string) bool {
 			return false
 		}
 		iter, err := strconv.Atoi(parts[0])
-		if err != nil || iter < 10000 || iter > 2000000 {
+		// Upper bound caps CPU cost for attacker-supplied or misconfigured hashes (DoS).
+		if err != nil || iter < 10000 || iter > 600000 {
 			return false
 		}
 		salt, err := base64.RawURLEncoding.DecodeString(parts[1])

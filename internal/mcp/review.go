@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -364,7 +365,11 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 
 		projectID, repoRoot, statusCode, err := resolveOrCloneReviewRepo(r.Context(), deps, req)
 		if err != nil {
-			writeJSONError(w, statusCode, err.Error())
+			publicMsg := "failed to resolve repository for review"
+			if statusCode == http.StatusBadRequest {
+				publicMsg = "invalid review request"
+			}
+			writeReviewError(w, deps, statusCode, publicMsg, err)
 			return
 		}
 
@@ -387,7 +392,7 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			Git:      deps.Tasks,
 		})
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			writeReviewError(w, deps, http.StatusBadRequest, "failed to prepare review for the requested repository and refs", err)
 			return
 		}
 		defer prepReview.Cleanup()
@@ -405,7 +410,7 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		}
 		res, err := deps.Subagent.RunReview(r.Context(), prepReview, req.Model, req.Provider, timeout)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeReviewError(w, deps, http.StatusInternalServerError, "review execution failed", err)
 			return
 		}
 
@@ -479,6 +484,16 @@ func resolveOrCloneReviewRepo(ctx context.Context, deps Dependencies, req Review
 		return "", "", http.StatusBadGateway, fmt.Errorf("clone repository %q failed (exit=%d): %s", targetProj, cloneRes.ExitCode, cloneRes.Output)
 	}
 	return cloneRes.Project, cloneRes.WorkDir, http.StatusOK, nil
+}
+
+func writeReviewError(w http.ResponseWriter, deps Dependencies, status int, publicMsg string, err error) {
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	// Keep absolute paths, git stderr, and other internal details in server logs only.
+	logger.Error("review HTTP request failed", "status", status, "error", err)
+	writeJSONError(w, status, publicMsg)
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {

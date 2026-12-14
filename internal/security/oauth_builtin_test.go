@@ -1093,3 +1093,12 @@ func TestBuiltinOAuthRefreshRotationFailsClosedOnPersistError(t *testing.T) {
 		t.Fatalf("expected server_error payload, got: %s", rec.Body.String())
 	}
 }
+
+func TestVerifyPasswordRejectsExcessivePBKDF2Iterations(t *testing.T) {
+	salt := []byte("0123456789abcdef")
+	dk := pbkdf2SHA256([]byte("secret"), salt, 10000, 32)
+	spec := "pbkdf2-sha256:600001$" + base64.RawURLEncoding.EncodeToString(salt) + "$" + base64.RawURLEncoding.EncodeToString(dk)
+	if verifyPassword("secret", spec) {
+		t.Fatal("expected PBKDF2 iteration count above 600000 to be rejected")
+	}
+}
