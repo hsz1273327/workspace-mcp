@@ -76,22 +76,11 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		return nil, errors.New("external background task prepare callback is required")
 	}
 
-	m.mu.Lock()
-	if m.shuttingDown {
-		m.mu.Unlock()
-		return nil, errors.New("server is shutting down; refusing new background tasks")
+	commitBG, releaseBG, err := m.reserveBGSlot(nil)
+	if err != nil {
+		return nil, err
 	}
-	running := 0
-	for _, t := range m.tasks {
-		if t.snapshot().Status == BGStatusRunning {
-			running++
-		}
-	}
-	if m.limits.MaxBGTasks > 0 && running >= m.limits.MaxBGTasks {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
-	}
-	m.mu.Unlock()
+	defer releaseBG()
 
 	effTimeout := opts.Timeout
 	if effTimeout <= 0 {
@@ -193,10 +182,9 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		onComplete:    opts.OnComplete,
 	}
 
-	m.mu.Lock()
-	m.tasks[id] = bt
-	m.pruneFinishedLocked()
-	m.mu.Unlock()
+	if err := commitBG(id, bt); err != nil {
+		return nil, err
+	}
 
 	go m.watchBGTask(taskCtx, bt)
 

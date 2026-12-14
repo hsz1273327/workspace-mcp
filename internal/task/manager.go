@@ -98,6 +98,7 @@ type Manager struct {
 	mu           sync.Mutex
 	tasks        map[string]*bgTask
 	activeSync   map[string]int
+	pendingBG    int
 	notifier     notify.Notifier
 	shuttingDown bool
 	notifyWG     sync.WaitGroup
@@ -760,24 +761,11 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	m.mu.Lock()
-	if m.shuttingDown {
-		m.mu.Unlock()
-		return nil, errors.New("task manager is shutting down")
+	commitBG, releaseBG, err := m.reserveBGSlot(nil)
+	if err != nil {
+		return nil, err
 	}
-	active := 0
-	for _, t := range m.tasks {
-		t.mu.Lock()
-		if t.info.Status == BGStatusRunning {
-			active++
-		}
-		t.mu.Unlock()
-	}
-	if active >= m.limits.MaxBGTasks {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
-	}
-	m.mu.Unlock()
+	defer releaseBG()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
@@ -901,10 +889,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		doneCh:   make(chan struct{}),
 	}
 
-	m.mu.Lock()
-	m.tasks[id] = bt
-	m.pruneFinishedLocked()
-	m.mu.Unlock()
+	if err := commitBG(id, bt); err != nil {
+		return nil, err
+	}
 
 	go m.watchBGTask(taskCtx, bt)
 
@@ -1398,4 +1385,90 @@ func (m *Manager) TailBG(id string, maxBytes int) (*PollResult, error) {
 		NextOffset: total,
 		Truncated:  total > int64(len(tail)),
 	}, nil
+}
+
+// reserveBGSlot atomically reserves a background-task concurrency slot under m.mu.
+// Callers must defer release() and invoke commit(id, bt) once cmd.Start() succeeds;
+// commit re-checks m.shuttingDown in the same critical section and terminates the
+// child process group if Shutdown() raced with task startup.
+func (m *Manager) reserveBGSlot(extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, nil, errors.New("task manager is shutting down")
+	}
+	if extraCheckLocked != nil {
+		if checkErr := extraCheckLocked(); checkErr != nil {
+			m.mu.Unlock()
+			return nil, nil, checkErr
+		}
+	}
+	active := 0
+	for _, t := range m.tasks {
+		t.mu.Lock()
+		if t.info.Status == BGStatusRunning {
+			active++
+		}
+		t.mu.Unlock()
+	}
+	if m.limits.MaxBGTasks > 0 && active+m.pendingBG >= m.limits.MaxBGTasks {
+		m.mu.Unlock()
+		return nil, nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+	}
+	m.pendingBG++
+	m.mu.Unlock()
+
+	settled := false
+	release = func() {
+		m.mu.Lock()
+		if !settled {
+			m.pendingBG--
+			settled = true
+		}
+		m.mu.Unlock()
+	}
+	commit = func(id string, bt *bgTask) error {
+		m.mu.Lock()
+		if !settled {
+			m.pendingBG--
+			settled = true
+		}
+		if m.shuttingDown {
+			m.mu.Unlock()
+			abortUnregisteredBGTask(bt)
+			return errors.New("task manager is shutting down")
+		}
+		m.tasks[id] = bt
+		m.pruneFinishedLocked()
+		m.mu.Unlock()
+		return nil
+	}
+	return commit, release, nil
+}
+
+func abortUnregisteredBGTask(bt *bgTask) {
+	if bt == nil {
+		return
+	}
+	if bt.cancel != nil {
+		bt.cancel()
+	}
+	if bt.cmd != nil {
+		killProcessGroup(bt.cmd)
+	}
+	if bt.customCancel != nil {
+		bt.customCancel()
+	}
+	if bt.cmd != nil && bt.cmd.Process != nil {
+		_ = bt.cmd.Wait()
+	}
+	if bt.logFile != nil {
+		_ = bt.logFile.Close()
+	}
+	if bt.tempDir != "" {
+		_ = os.RemoveAll(bt.tempDir)
+	}
+	if bt.onComplete != nil {
+		bt.onComplete(BGStatusKilled)
+	}
 }

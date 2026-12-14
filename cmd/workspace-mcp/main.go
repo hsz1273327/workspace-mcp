@@ -74,6 +74,7 @@ func main() {
 		cfg.Execution.MaxInlineOutputBytes,
 		cfg.Execution.RedactEnvKeys,
 	)
+	outputProc.AddExactRedactEnvNames(cfg.SecretEnvNames()...)
 
 	sandboxMode, err := security.NormalizeSandboxMode(cfg.Execution.Sandbox.Mode)
 	if err != nil {

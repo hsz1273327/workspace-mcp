@@ -611,3 +611,112 @@ func TestSubagentReviewHTTPLimitsConfig(t *testing.T) {
 		t.Fatal("expected negative review_http.max_concurrent to fail validation")
 	}
 }
+
+func TestValidateServerEndpointPathsAndCollisions(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{
+			name: "mcp_path missing leading slash",
+			mutate: func(c *Config) {
+				c.Server.MCPPath = "mcp"
+			},
+			wantErr: "invalid server.mcp_path",
+		},
+		{
+			name: "health_path contains space",
+			mutate: func(c *Config) {
+				c.Server.HealthPath = "/health z"
+			},
+			wantErr: "invalid server.health_path",
+		},
+		{
+			name: "health_path cannot be root",
+			mutate: func(c *Config) {
+				c.Server.HealthPath = "/"
+			},
+			wantErr: "invalid server.health_path",
+		},
+		{
+			name: "mcp_path collides with health_path",
+			mutate: func(c *Config) {
+				c.Server.MCPPath = "/healthz"
+			},
+			wantErr: "must not collide",
+		},
+		{
+			name: "mcp_path collides with favicon",
+			mutate: func(c *Config) {
+				c.Server.MCPPath = "/favicon.ico"
+			},
+			wantErr: "conflicts with reserved server endpoint",
+		},
+		{
+			name: "health_path collides with preview prefix",
+			mutate: func(c *Config) {
+				c.Server.HealthPath = "/preview/health"
+			},
+			wantErr: "conflicts with reserved /preview/ route prefix",
+		},
+		{
+			name: "mcp_path collides with oauth token route",
+			mutate: func(c *Config) {
+				c.Server.MCPPath = "/oauth/token"
+			},
+			wantErr: "conflicts with reserved server endpoint",
+		},
+		{
+			name: "mcp_path collides with tasks_path subtree",
+			mutate: func(c *Config) {
+				c.Server.TasksUIEnabled = true
+				c.Server.TasksPath = "/tasks"
+				c.Server.MCPPath = "/tasks/mcp"
+			},
+			wantErr: "must not collide with mcp_path",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.Auth.LocalDevBypass = true
+			cfg.Server.ListenAddr = "127.0.0.1:8080"
+			cfg.Workspace.Root = t.TempDir()
+			tc.mutate(cfg)
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
+			}
+		})
+	}
+}
+
+func TestConfigSecretEnvNames(t *testing.T) {
+	cfg := Default()
+	cfg.Credentials.GitHub.TokenEnv = "GH_PAT_CUSTOM"
+	cfg.Credentials.Gitea = map[string]GiteaCredentialsConfig{
+		"git.example.com": {TokenEnv: "GITEA_PAT"},
+	}
+	cfg.Notifications.Email.PasswordEnv = "SMTP_PASS"
+	cfg.Notifications.Webhook.SecretEnv = "WEBHOOK_HMAC"
+	cfg.Subagent.APIKeyEnvs = []string{"MY_LLM_AUTH", "GITEA_PAT"}
+	cfg.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_CI_BEARER"
+	cfg.Assets.SyncBasicAuthPassEnv = "RCLONE_PASS"
+
+	names := cfg.SecretEnvNames()
+	want := []string{"GH_PAT_CUSTOM", "GITEA_PAT", "SMTP_PASS", "WEBHOOK_HMAC", "MY_LLM_AUTH", "REVIEW_CI_BEARER", "RCLONE_PASS"}
+	gotSet := make(map[string]bool, len(names))
+	for _, n := range names {
+		gotSet[n] = true
+	}
+	for _, w := range want {
+		if !gotSet[w] {
+			t.Errorf("SecretEnvNames() missing %q (got %v)", w, names)
+		}
+	}
+}

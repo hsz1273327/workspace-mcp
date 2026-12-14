@@ -15,9 +15,10 @@ var (
 
 // OutputProcessor handles environment redaction and bounded output truncation with log persistence.
 type OutputProcessor struct {
-	logDir         string
-	maxInlineBytes int
-	redactKeys     []string
+	logDir           string
+	maxInlineBytes   int
+	redactKeys       []string
+	exactRedactNames map[string]struct{}
 }
 
 // NewOutputProcessor creates an OutputProcessor.
@@ -33,9 +34,27 @@ func NewOutputProcessor(logDir string, maxInlineBytes int, redactKeys []string) 
 		}
 	}
 	return &OutputProcessor{
-		logDir:         strings.TrimSpace(logDir),
-		maxInlineBytes: maxInlineBytes,
-		redactKeys:     upperKeys,
+		logDir:           strings.TrimSpace(logDir),
+		maxInlineBytes:   maxInlineBytes,
+		redactKeys:       upperKeys,
+		exactRedactNames: make(map[string]struct{}),
+	}
+}
+
+// AddExactRedactEnvNames registers exact environment variable names (case-insensitive)
+// to strip in FilterEnv regardless of whether their names contain redactKeys keywords.
+func (p *OutputProcessor) AddExactRedactEnvNames(names ...string) {
+	if p == nil {
+		return
+	}
+	if p.exactRedactNames == nil {
+		p.exactRedactNames = make(map[string]struct{}, len(names))
+	}
+	for _, name := range names {
+		trimmed := strings.ToUpper(strings.TrimSpace(name))
+		if trimmed != "" {
+			p.exactRedactNames[trimmed] = struct{}{}
+		}
 	}
 }
 
@@ -89,6 +108,9 @@ func (p *OutputProcessor) FilterEnv(env []string) []string {
 }
 
 func (p *OutputProcessor) isSensitiveKey(upperName string) bool {
+	if _, ok := p.exactRedactNames[upperName]; ok {
+		return true
+	}
 	for _, kw := range p.redactKeys {
 		if strings.Contains(upperName, kw) {
 			return true

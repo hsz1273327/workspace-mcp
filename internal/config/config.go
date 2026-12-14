@@ -1161,19 +1161,8 @@ func (c *Config) Validate() error {
 	if c.Execution.BGTaskRetention.Duration < 0 {
 		return errors.New("execution.bg_task_retention cannot be negative")
 	}
-	if c.Server.TasksUIEnabled {
-		tp := strings.TrimSpace(c.Server.TasksPath)
-		if tp == "" {
-			tp = "/tasks"
-		}
-		if !strings.HasPrefix(tp, "/") || tp == "/" || containsCRLF(tp) || strings.ContainsAny(tp, " 	?#") {
-			return fmt.Errorf("invalid server.tasks_path %q: must be a clean non-root path starting with '/'", c.Server.TasksPath)
-		}
-
-		cleanTP := strings.TrimRight(tp, "/")
-		if cleanTP == strings.TrimRight(strings.TrimSpace(c.Server.MCPPath), "/") || cleanTP == strings.TrimRight(strings.TrimSpace(c.Server.HealthPath), "/") {
-			return fmt.Errorf("server.tasks_path %q must not collide with mcp_path or health_path", c.Server.TasksPath)
-		}
+	if err := validateServerEndpointPaths(c.Server); err != nil {
+		return err
 	}
 	if c.Execution.MaxRetainedBGTasks <= 0 {
 		return errors.New("execution.max_retained_bg_tasks must be positive")
@@ -2561,4 +2550,130 @@ func validateReviewHTTPPathConflict(rawPath string, srv ServerConfig) error {
 		}
 	}
 	return nil
+}
+
+func validateServerEndpointPaths(srv ServerConfig) error {
+	mcpPath := strings.TrimSpace(srv.MCPPath)
+	if mcpPath == "" {
+		mcpPath = "/mcp"
+	}
+	if !strings.HasPrefix(mcpPath, "/") || containsCRLF(mcpPath) || strings.ContainsAny(mcpPath, " \t?#") {
+		return fmt.Errorf("invalid server.mcp_path %q: must be a clean path starting with '/'", srv.MCPPath)
+	}
+	mcpNorm := strings.TrimRight(mcpPath, "/")
+	if mcpNorm == "" {
+		mcpNorm = "/"
+	}
+
+	healthPath := strings.TrimSpace(srv.HealthPath)
+	if healthPath == "" {
+		healthPath = "/healthz"
+	}
+	if !strings.HasPrefix(healthPath, "/") || healthPath == "/" || containsCRLF(healthPath) || strings.ContainsAny(healthPath, " \t?#") {
+		return fmt.Errorf("invalid server.health_path %q: must be a clean non-root path starting with '/'", srv.HealthPath)
+	}
+	healthNorm := strings.TrimRight(healthPath, "/")
+
+	if mcpNorm == healthNorm {
+		return fmt.Errorf("server.mcp_path %q and server.health_path %q must not collide", mcpPath, healthPath)
+	}
+
+	reservedFixed := []string{
+		"/favicon.ico",
+		"/icon.svg",
+		"/icon.png",
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-authorization-server",
+		"/oauth/authorize",
+		"/oauth/token",
+	}
+	checkReserved := func(fieldName, rawVal, norm string) error {
+		for _, r := range reservedFixed {
+			if norm == r {
+				return fmt.Errorf("%s %q conflicts with reserved server endpoint %q", fieldName, rawVal, r)
+			}
+		}
+		if norm == "/preview" || strings.HasPrefix(norm, "/preview/") {
+			return fmt.Errorf("%s %q conflicts with reserved /preview/ route prefix", fieldName, rawVal)
+		}
+		return nil
+	}
+	if err := checkReserved("server.mcp_path", srv.MCPPath, mcpNorm); err != nil {
+		return err
+	}
+	if err := checkReserved("server.health_path", srv.HealthPath, healthNorm); err != nil {
+		return err
+	}
+
+	if srv.TasksUIEnabled {
+		tp := strings.TrimSpace(srv.TasksPath)
+		if tp == "" {
+			tp = "/tasks"
+		}
+		if !strings.HasPrefix(tp, "/") || tp == "/" || containsCRLF(tp) || strings.ContainsAny(tp, " \t?#") {
+			return fmt.Errorf("invalid server.tasks_path %q: must be a clean non-root path starting with '/'", srv.TasksPath)
+		}
+		cleanTP := strings.TrimRight(tp, "/")
+		if err := checkReserved("server.tasks_path", srv.TasksPath, cleanTP); err != nil {
+			return err
+		}
+		if cleanTP == mcpNorm || strings.HasPrefix(mcpNorm, cleanTP+"/") {
+			return fmt.Errorf("server.tasks_path %q must not collide with mcp_path %q", srv.TasksPath, mcpPath)
+		}
+		if cleanTP == healthNorm || strings.HasPrefix(healthNorm, cleanTP+"/") {
+			return fmt.Errorf("server.tasks_path %q must not collide with health_path %q", srv.TasksPath, healthPath)
+		}
+	}
+	return nil
+}
+
+// SecretEnvNames returns all explicitly configured secret environment variable names
+// across the config so OutputProcessor.FilterEnv can strip them verbatim regardless of naming.
+func (c *Config) SecretEnvNames() []string {
+	if c == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		trimmed := strings.TrimSpace(name)
+		if trimmed != "" {
+			seen[trimmed] = struct{}{}
+		}
+	}
+
+	add(c.Assets.SyncBasicAuthPassEnv)
+	add(c.Assets.SyncBearerTokenEnv)
+	add(c.Assets.OutboxSyncBasicAuthPassEnv)
+	add(c.Assets.OutboxSyncBearerTokenEnv)
+
+	add(c.Preview.RedisPasswordEnv)
+	add(c.Preview.SigningSecretEnv)
+
+	add(c.Auth.OAuth.Builtin.ClientSecretEnv)
+	add(c.Auth.OAuth.Builtin.AdminPasswordEnv)
+	add(c.Auth.OAuth.Builtin.SigningSecretEnv)
+	for _, cl := range c.Auth.OAuth.Builtin.Clients {
+		add(cl.ClientSecretEnv)
+	}
+
+	add(c.Credentials.GitHub.TokenEnv)
+	for _, g := range c.Credentials.Gitea {
+		add(g.TokenEnv)
+	}
+
+	for _, envName := range c.Subagent.APIKeyEnvs {
+		add(envName)
+	}
+	add(c.Subagent.ReviewHTTP.BearerTokenEnv)
+
+	add(c.Notifications.Email.PasswordEnv)
+	add(c.Notifications.Webhook.BearerTokenEnv)
+	add(c.Notifications.Webhook.SecretEnv)
+
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
