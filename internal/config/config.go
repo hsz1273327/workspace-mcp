@@ -1822,12 +1822,27 @@ func parseSimpleYAML(input string) (map[string]any, error) {
 		indent := countLeadingSpaces(line)
 		trimmed := strings.TrimSpace(line)
 
-		for len(stack) > 1 && indent <= stack[len(stack)-1].indent {
-			stack = stack[:len(stack)-1]
+		isListItem := strings.HasPrefix(trimmed, "- ") || trimmed == "-"
+		for len(stack) > 1 {
+			cur := stack[len(stack)-1]
+			if indent < cur.indent {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if indent == cur.indent {
+				// YAML allows block sequences at the same indentation level as their
+				// parent mapping key (e.g. items: followed by - a).
+				if isListItem && (cur.list != nil || (cur.parent != nil && len(cur.m) == 0)) {
+					break
+				}
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			break
 		}
 		top := &stack[len(stack)-1]
 
-		if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
+		if isListItem {
 			valStr := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
 			val := parseYAMLScalar(valStr)
 			if top.list == nil {
@@ -1958,9 +1973,17 @@ func stripYAMLComment(line string) string {
 	inSingle := false
 	inDouble := false
 	for i := 0; i < len(line); i++ {
+		if inDouble && line[i] == '\\' && i+1 < len(line) {
+			i++
+			continue
+		}
 		switch line[i] {
 		case '\'':
 			if !inDouble {
+				if inSingle && i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
 				inSingle = !inSingle
 			}
 		case '"':
@@ -2011,8 +2034,14 @@ func parseYAMLScalar(s string) any {
 	case "null", "~":
 		return nil
 	}
-	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		if unq, err := strconv.Unquote(s); err == nil {
+			return unq
+		}
 		return s[1 : len(s)-1]
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
 	}
 	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return iv

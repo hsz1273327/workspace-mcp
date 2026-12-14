@@ -68,9 +68,10 @@ var (
 		"--upload-pack", "--receive-pack", "--exec",
 		"--open-files-in-pager", "--no-index", "--output",
 		"--template", "--separate-git-dir",
+		"--namespace", "--super-prefix", "--attr-source", "--list-cmds",
 	}
 	mandatoryDeniedGitShortFlags = []string{"-C", "-c"}
-	mandatoryDeniedGitSubcmds    = []string{"config"}
+	mandatoryDeniedGitSubcmds    = []string{"config", "difftool", "mergetool"}
 	mandatoryDeniedGHSubcmds     = map[string]string{
 		"extension": "gh extension can install or execute arbitrary host binaries",
 		"ext":       "gh ext can install or execute arbitrary host binaries",
@@ -279,11 +280,24 @@ func (p *compiledControlCLIPolicy) validateGHArgs(args []string) error {
 			continue
 		}
 		if strings.HasPrefix(arg, "-") {
-			switch arg {
+			flagName, _, hasEq := strings.Cut(arg, "=")
+			switch flagName {
+			case "-h", "--help", "--version":
+				continue
 			case "-R", "--repo", "-H", "--hostname":
-				skipNext = true
+				if !hasEq {
+					skipNext = true
+				}
+				continue
+			default:
+				// Reject unknown flags before the top-level subcommand (or between
+				// "auth" and its subcommand) so value-taking global flags cannot shift
+				// positional detection and bypass denied subcommands.
+				if len(positionals) == 0 || (len(positionals) == 1 && positionals[0] == "auth") {
+					return fmt.Errorf("gh global flag %q before subcommand is not permitted in run_control_cli", arg)
+				}
+				continue
 			}
-			continue
 		}
 		positionals = append(positionals, strings.ToLower(arg))
 		if len(positionals) >= 2 {
@@ -366,11 +380,18 @@ func (p *compiledControlCLIPolicy) validateTeaArgs(args []string) error {
 			continue
 		}
 		if strings.HasPrefix(arg, "-") {
-			switch arg {
-			case "-l", "--login", "-r", "--repo", "-o", "--output":
-				skipNext = true
+			flagName, _, hasEq := strings.Cut(arg, "=")
+			switch flagName {
+			case "-h", "--help", "-v", "--version":
+				continue
+			case "-l", "--login", "-r", "--repo", "-o", "--output", "--config":
+				if !hasEq {
+					skipNext = true
+				}
+				continue
+			default:
+				return fmt.Errorf("tea global flag %q before subcommand is not permitted in run_control_cli", arg)
 			}
-			continue
 		}
 		cmd1 := strings.ToLower(arg)
 		if reason, denied := mandatoryDeniedTeaSubcmds[cmd1]; denied {

@@ -39,8 +39,10 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 	expectCmd := true
 	wrapperCmd := ""
 	skipNextWrapperArg := false
+	nextIsEnvSplitString := false
 	skipPositionalArgs := 0
 	shellInterp := false
+	skipNextShellOptArg := false
 	nextIsShellScript := false
 	inEval := false
 	var evalArgs []string
@@ -59,8 +61,10 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 	resetCmdState := func() {
 		wrapperCmd = ""
 		skipNextWrapperArg = false
+		nextIsEnvSplitString = false
 		skipPositionalArgs = 0
 		shellInterp = false
+		skipNextShellOptArg = false
 		nextIsShellScript = false
 	}
 	var pendingHeredocs []pendingHeredoc
@@ -154,6 +158,13 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 		}
 
 		if expectCmd {
+			if nextIsEnvSplitString {
+				nextIsEnvSplitString = false
+				if fb, blocked := detectForbiddenShellCLIDepth(tok, depth+1); blocked {
+					return fb, true
+				}
+				continue
+			}
 			if skipNextWrapperArg {
 				skipNextWrapperArg = false
 				continue
@@ -167,6 +178,17 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 			if wrapperCmd != "" && strings.HasPrefix(tok, "-") {
 				if tok == "--" {
 					wrapperCmd = ""
+				} else if wrapperCmd == "env" {
+					inlineSplit, expectSplitNext, expectOtherNext := parseEnvWrapperFlag(tok)
+					if inlineSplit != "" {
+						if fb, blocked := detectForbiddenShellCLIDepth(inlineSplit, depth+1); blocked {
+							return fb, true
+						}
+					} else if expectSplitNext {
+						nextIsEnvSplitString = true
+					} else if expectOtherNext {
+						skipNextWrapperArg = true
+					}
 				} else if wrapperOptionTakesArg(wrapperCmd, tok) {
 					skipNextWrapperArg = true
 				}
@@ -202,6 +224,10 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 			continue
 		}
 		if shellInterp {
+			if skipNextShellOptArg {
+				skipNextShellOptArg = false
+				continue
+			}
 			if nextIsShellScript {
 				shellInterp = false
 				nextIsShellScript = false
@@ -214,13 +240,24 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 				shellInterp = false
 				continue
 			}
-			if isShellCommandStringFlag(tok) {
-				nextIsShellScript = true
+			if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--init-file" {
+				skipNextShellOptArg = true
 				continue
 			}
-			if !strings.HasPrefix(tok, "-") {
-				shellInterp = false
+			if strings.HasPrefix(tok, "--rcfile=") || strings.HasPrefix(tok, "--init-file=") {
+				continue
 			}
+			if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+") {
+				hasCmdFlag, takesOptArg := parseShellInterpShortFlag(tok)
+				if hasCmdFlag {
+					nextIsShellScript = true
+				}
+				if takesOptArg {
+					skipNextShellOptArg = true
+				}
+				continue
+			}
+			shellInterp = false
 		}
 	}
 
@@ -712,16 +749,54 @@ func isShellInterpreter(base string) bool {
 	}
 }
 
-func isShellCommandStringFlag(tok string) bool {
-	if len(tok) < 2 || tok[0] != '-' || strings.HasPrefix(tok, "--") || strings.Contains(tok, "=") {
-		return false
+func parseShellInterpShortFlag(tok string) (hasCmdFlag, takesOptArg bool) {
+	if len(tok) < 2 || (tok[0] != '-' && tok[0] != '+') || strings.HasPrefix(tok, "--") || strings.Contains(tok, "=") {
+		return false, false
 	}
 	for i := 1; i < len(tok); i++ {
-		if tok[i] == 'c' {
-			return true
+		switch tok[i] {
+		case 'c':
+			if tok[0] == '-' {
+				hasCmdFlag = true
+			}
+		case 'o', 'O':
+			if i == len(tok)-1 {
+				takesOptArg = true
+			}
+			return hasCmdFlag, takesOptArg
 		}
 	}
-	return false
+	return hasCmdFlag, takesOptArg
+}
+
+func parseEnvWrapperFlag(tok string) (inlineSplit string, expectSplitNext, expectOtherNext bool) {
+	if tok == "-S" || tok == "--split-string" {
+		return "", true, false
+	}
+	if strings.HasPrefix(tok, "--split-string=") {
+		return strings.TrimPrefix(tok, "--split-string="), false, false
+	}
+	if tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" {
+		return "", false, true
+	}
+	if strings.HasPrefix(tok, "--") || len(tok) < 2 || tok[0] != '-' {
+		return "", false, false
+	}
+	for i := 1; i < len(tok); i++ {
+		switch tok[i] {
+		case 'S':
+			if i == len(tok)-1 {
+				return "", true, false
+			}
+			return tok[i+1:], false, false
+		case 'u', 'C':
+			if i == len(tok)-1 {
+				return "", false, true
+			}
+			return "", false, false
+		}
+	}
+	return "", false, false
 }
 
 func wrapperOptionTakesArg(wrapper, opt string) bool {
@@ -738,7 +813,7 @@ func wrapperOptionTakesArg(wrapper, opt string) bool {
 		}
 	case "env":
 		switch opt {
-		case "-u", "--unset", "-C", "--chdir", "-S", "--split-string":
+		case "-u", "--unset", "-C", "--chdir":
 			return true
 		}
 	case "exec":

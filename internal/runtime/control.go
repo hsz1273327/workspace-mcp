@@ -110,7 +110,7 @@ func (e *DevContainerExecutor) PrepareLifecycleCommand(ctx context.Context, work
 
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = folder
-	cmd.Env = SanitizeDevContainerEnv(os.Environ())
+	cmd.Env = e.sanitizeEnv(os.Environ())
 	return cmd, nil
 }
 
@@ -148,7 +148,7 @@ func (e *DevContainerExecutor) runDevContainerRebuild(ctx context.Context, works
 		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
 	cmd := exec.CommandContext(ctx, e.cli, "up", "--remove-existing-container", "--workspace-folder", workspaceFolder)
-	cmd.Env = SanitizeDevContainerEnv(os.Environ())
+	cmd.Env = e.sanitizeEnv(os.Environ())
 	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {

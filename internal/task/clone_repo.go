@@ -439,7 +439,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	cmd.Env = cmdEnv
 
 	configureProcessGroup(cmd)
-	buf := newLockedBuffer(maxSyncMemoryBytes, nil)
+	buf := m.newSyncOutputBuffer(taskID, creds)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
@@ -478,7 +478,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		_ = os.RemoveAll(targetDir)
 	}
 
-	inline, truncated, logPath, procErr := m.output.Process(taskID, creds.RedactSecrets(buf.Bytes()))
+	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
 	}

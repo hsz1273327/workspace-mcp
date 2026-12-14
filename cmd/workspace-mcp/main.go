@@ -89,6 +89,7 @@ func runServer(configPath string) error {
 		}
 	}
 	outputProc.AddRedactValues(resolvedSecretValues...)
+	router.SetEnvFilter(outputProc.FilterEnv)
 
 	sandboxMode, err := security.NormalizeSandboxMode(cfg.Execution.Sandbox.Mode)
 	if err != nil {

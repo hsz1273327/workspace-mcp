@@ -196,12 +196,15 @@ func (r *streamRedactor) drain(emit func([]byte), final bool) {
 }
 
 type lockedBuffer struct {
-	mu         sync.Mutex
-	data       []byte
-	baseOffset int64
-	maxBytes   int
-	logFile    *os.File
-	redactor   *streamRedactor
+	mu          sync.Mutex
+	data        []byte
+	baseOffset  int64
+	maxBytes    int
+	logFile     *os.File
+	ownsLogFile bool
+	spilledPath string
+	onSpill     func() (*os.File, string, error)
+	redactor    *streamRedactor
 }
 
 func newLockedBuffer(maxBytes int, logFile *os.File) *lockedBuffer {
@@ -246,15 +249,42 @@ func (b *lockedBuffer) Flush() {
 	}
 }
 
-// Close flushes any pending redaction tail. The caller remains responsible for closing logFile.
+// Close flushes any pending redaction tail and closes any internally spilled logFile.
+// Externally provided logFiles remain the caller's responsibility.
 func (b *lockedBuffer) Close() error {
 	b.Flush()
-	return nil
+	b.mu.Lock()
+	var closeErr error
+	if b.ownsLogFile && b.logFile != nil {
+		closeErr = b.logFile.Close()
+		b.logFile = nil
+		b.ownsLogFile = false
+	}
+	b.mu.Unlock()
+	return closeErr
+}
+
+func (b *lockedBuffer) SpilledPath() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.spilledPath
 }
 
 func (b *lockedBuffer) appendLocked(p []byte) {
 	if len(p) == 0 {
 		return
+	}
+	if b.logFile == nil && b.onSpill != nil && b.maxBytes > 0 && len(b.data)+len(p) > b.maxBytes {
+		spillFn := b.onSpill
+		b.onSpill = nil
+		if f, path, err := spillFn(); err == nil && f != nil {
+			b.logFile = f
+			b.ownsLogFile = true
+			b.spilledPath = path
+			if len(b.data) > 0 {
+				_, _ = b.logFile.Write(b.data)
+			}
+		}
 	}
 	if b.logFile != nil {
 		_, _ = b.logFile.Write(p)
@@ -353,6 +383,9 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 	}
 	if limits.MaxBGTimeout <= 0 {
 		limits.MaxBGTimeout = 4 * time.Hour
+	}
+	if router != nil && output != nil {
+		router.SetEnvFilterIfUnset(output.FilterEnv)
 	}
 	return &Manager{
 		guard:           guard,
@@ -749,7 +782,7 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	cmd.Env = cmdEnv
 
 	configureProcessGroup(cmd)
-	buf := newLockedBuffer(maxSyncMemoryBytes, nil)
+	buf := m.newSyncOutputBuffer(taskID, creds)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
@@ -784,7 +817,7 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 
 	duration := time.Since(start)
 	exitCode := extractExitCode(waitErr)
-	inline, truncated, logPath, procErr := m.output.Process(taskID, creds.RedactSecrets(buf.Bytes()))
+	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
 	}
@@ -937,7 +970,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	}
 
 	configureProcessGroup(cmd)
-	buf := newLockedBuffer(maxSyncMemoryBytes, nil)
+	buf := m.newSyncOutputBuffer(taskID, nil)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
@@ -983,7 +1016,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 
 	duration := time.Since(start)
 	exitCode := extractExitCode(waitErr)
-	inline, truncated, logPath, procErr := m.output.Process(taskID, buf.Bytes())
+	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
 	}
@@ -1923,6 +1956,41 @@ func setEnvPairs(env []string, pairs [][2]string) []string {
 	return out
 }
 
+func (m *Manager) newSyncOutputBuffer(taskID string, creds *ControlCredentials) *lockedBuffer {
+	return m.newSyncOutputBufferWithLimit(taskID, creds, maxSyncMemoryBytes)
+}
+
+func (m *Manager) newSyncOutputBufferWithLimit(taskID string, creds *ControlCredentials, maxBytes int) *lockedBuffer {
+	overlap := defaultRedactOverlapBytes
+	var redactFn func([]byte) []byte
+	if creds != nil {
+		if credsLen := creds.RedactMaxLen(); credsLen > overlap {
+			overlap = credsLen
+		}
+		redactFn = func(b []byte) []byte {
+			return m.output.RedactSecrets(creds.RedactSecrets(b))
+		}
+	} else if m.output != nil {
+		redactFn = m.output.RedactSecrets
+	}
+	buf := newLockedBufferWithRedactor(maxBytes, nil, redactFn, overlap)
+	if m.output != nil && m.output.LogDir() != "" {
+		buf.onSpill = func() (*os.File, string, error) {
+			return m.output.OpenTaskLog(taskID)
+		}
+	}
+	return buf
+}
+
+func (m *Manager) finalizeSyncOutput(taskID string, buf *lockedBuffer) (inline string, truncated bool, logPath string, err error) {
+	_ = buf.Close()
+	if spilled := buf.SpilledPath(); spilled != "" {
+		inline, truncated, err = m.output.FormatSpilledLog(spilled, buf.TotalLen())
+		return inline, truncated, spilled, err
+	}
+	return m.output.Process(taskID, buf.Bytes())
+}
+
 func abortUnregisteredBGTask(bt *bgTask) {
 	if bt == nil {
 		return
@@ -1941,6 +2009,9 @@ func abortUnregisteredBGTask(bt *bgTask) {
 	}
 	if bt.logFile != nil {
 		_ = bt.logFile.Close()
+	}
+	if bt.info.LogPath != "" {
+		_ = os.Remove(bt.info.LogPath)
 	}
 	if bt.tempDir != "" {
 		_ = os.RemoveAll(bt.tempDir)

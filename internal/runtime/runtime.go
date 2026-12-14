@@ -99,6 +99,38 @@ type DevContainerExecutor struct {
 	stopFn        stopContainerFunc
 	cleanupExecFn cleanupExecFunc
 	validateFn    validateConfigFunc
+	envFilter     func([]string) []string
+}
+
+// SetEnvFilter configures an optional config-aware environment filter (such as
+// OutputProcessor.FilterEnv) applied before SanitizeDevContainerEnv on every
+// devcontainer CLI invocation.
+func (e *DevContainerExecutor) SetEnvFilter(fn func([]string) []string) {
+	e.mu.Lock()
+	e.envFilter = fn
+	e.mu.Unlock()
+}
+
+// SetEnvFilterIfUnset configures fn only when no env filter has been set yet.
+func (e *DevContainerExecutor) SetEnvFilterIfUnset(fn func([]string) []string) {
+	if fn == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.envFilter == nil {
+		e.envFilter = fn
+	}
+	e.mu.Unlock()
+}
+
+func (e *DevContainerExecutor) sanitizeEnv(env []string) []string {
+	e.mu.Lock()
+	filter := e.envFilter
+	e.mu.Unlock()
+	if filter != nil {
+		env = filter(env)
+	}
+	return SanitizeDevContainerEnv(env)
 }
 
 // NewDevContainerExecutor creates a DevContainerExecutor using the given CLI binary name or path.
@@ -147,7 +179,7 @@ func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceF
 		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
 	cmd := exec.CommandContext(ctx, e.cli, "up", "--workspace-folder", workspaceFolder)
-	cmd.Env = SanitizeDevContainerEnv(os.Environ())
+	cmd.Env = e.sanitizeEnv(os.Environ())
 	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -213,9 +245,10 @@ func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandS
 
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = spec.WorkDir
-	cmd.Env = SanitizeDevContainerEnv(os.Environ())
 	if len(spec.Env) > 0 {
-		cmd.Env = SanitizeDevContainerEnv(spec.Env)
+		cmd.Env = e.sanitizeEnv(spec.Env)
+	} else {
+		cmd.Env = e.sanitizeEnv(os.Environ())
 	}
 	e.Touch(folder)
 	return cmd, nil
@@ -496,6 +529,24 @@ func NewRouter(defaultMode Mode, overrides map[string]Mode, devContainerCLI stri
 		knownDevContainerRepos: make(map[string]struct{}),
 		knownDirectRepos:       make(map[string]struct{}),
 	}
+}
+
+// SetEnvFilter configures an optional config-aware environment filter applied to all
+// DevContainer CLI invocations performed through this Router.
+func (r *Router) SetEnvFilter(fn func([]string) []string) {
+	if r == nil || r.devContainer == nil {
+		return
+	}
+	r.devContainer.SetEnvFilter(fn)
+}
+
+// SetEnvFilterIfUnset configures fn on the underlying DevContainerExecutor only when
+// no custom env filter has been registered yet.
+func (r *Router) SetEnvFilterIfUnset(fn func([]string) []string) {
+	if r == nil || r.devContainer == nil {
+		return
+	}
+	r.devContainer.SetEnvFilterIfUnset(fn)
 }
 
 func normalizeRepoKey(repoRoot string) string {

@@ -3,6 +3,7 @@ package security
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -278,6 +279,76 @@ func (p *OutputProcessor) Process(taskID string, raw []byte) (inline string, tru
 		marker = fmt.Sprintf("\n... [%d bytes truncated; inline output limit reached and no task log was persisted; narrow command output or raise execution.max_inline_output_bytes] ...\n", omitted)
 	}
 	return string(raw[:headLen]) + marker + string(raw[tailStart:]), true, logPath, nil
+}
+
+// OpenTaskLog creates and opens a 0600 log file inside logDir for streaming full task output.
+func (p *OutputProcessor) OpenTaskLog(taskID string) (*os.File, string, error) {
+	if p.logDir == "" {
+		return nil, "", nil
+	}
+	if err := os.MkdirAll(p.logDir, 0o700); err != nil {
+		return nil, "", fmt.Errorf("create task log dir: %w", err)
+	}
+	safeID := sanitizeFilename(taskID)
+	fullPath := filepath.Join(p.logDir, safeID+".log")
+	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, "", fmt.Errorf("open task log %q: %w", fullPath, err)
+	}
+	return f, fullPath, nil
+}
+
+// FormatSpilledLog builds a UTF-8-safe head+tail inline summary from an already-redacted
+// full log file persisted on disk when streaming output exceeded the in-memory sync buffer.
+func (p *OutputProcessor) FormatSpilledLog(logPath string, totalBytes int64) (string, bool, error) {
+	f, err := os.Open(logPath)
+	if err != nil {
+		return "", true, fmt.Errorf("open spilled task log %q: %w", logPath, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if totalBytes <= int64(p.maxInlineBytes) {
+		data, readErr := io.ReadAll(f)
+		if readErr != nil {
+			return "", false, fmt.Errorf("read spilled task log %q: %w", logPath, readErr)
+		}
+		return string(data), false, nil
+	}
+
+	headLen := p.maxInlineBytes / 2
+	tailLen := p.maxInlineBytes - headLen
+	head := make([]byte, headLen)
+	nHead, err := io.ReadFull(f, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", true, fmt.Errorf("read spilled task log head %q: %w", logPath, err)
+	}
+	head = head[:nHead]
+	// Trim any incomplete trailing UTF-8 sequence at the head boundary.
+	for len(head) > 0 && !utf8.Valid(head) {
+		head = head[:len(head)-1]
+	}
+
+	tailOffset := totalBytes - int64(tailLen)
+	if tailOffset < int64(len(head)) {
+		tailOffset = int64(len(head))
+	}
+	if _, err := f.Seek(tailOffset, io.SeekStart); err != nil {
+		return "", true, fmt.Errorf("seek spilled task log tail %q: %w", logPath, err)
+	}
+	tail, err := io.ReadAll(io.LimitReader(f, int64(tailLen)+4))
+	if err != nil {
+		return "", true, fmt.Errorf("read spilled task log tail %q: %w", logPath, err)
+	}
+	// Advance past any partial leading UTF-8 continuation bytes.
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+	}
+	omitted := totalBytes - int64(len(head)) - int64(len(tail))
+	if omitted < 0 {
+		omitted = 0
+	}
+	marker := fmt.Sprintf("\n... [%d bytes truncated; full log: %s (full log persisted on server; narrow command output if needed)] ...\n", omitted, logPath)
+	return string(head) + marker + string(tail), true, nil
 }
 
 // LogDir returns the configured log persistence directory.

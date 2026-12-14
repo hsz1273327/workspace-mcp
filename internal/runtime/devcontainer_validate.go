@@ -185,7 +185,10 @@ func validateRunArgs(raw any, workspaceFolder string) error {
 			continue
 		}
 
-		name, value, hasValue := splitDockerFlag(arg)
+		name, value, hasValue, err := splitDockerFlag(arg)
+		if err != nil {
+			return err
+		}
 		if name == "" {
 			continue
 		}
@@ -241,31 +244,62 @@ func validateRunArgs(raw any, workspaceFolder string) error {
 			if err := validateMountSpec(value, workspaceFolder); err != nil {
 				return err
 			}
+		case "-e", "-l", "-u", "-w", "-h", "-m", "-c", "-p", "-a":
+			if !hasValue && i+1 < len(args) {
+				i++
+			}
 		}
 	}
 	return nil
 }
 
-func splitDockerFlag(arg string) (name, value string, hasValue bool) {
+// splitDockerFlag parses a Docker runArgs flag token, including spf13/pflag short-option
+// clusters (e.g. "-dv", "-iv=/etc:/mnt", "-deFOO=bar"). Unknown or unparseable short
+// clusters fail closed so they cannot smuggle -v or other host-escape flags past validation.
+func splitDockerFlag(arg string) (name, value string, hasValue bool, err error) {
 	trimmed := strings.TrimSpace(arg)
-	if trimmed == "-v" {
-		return "-v", "", false
+	if !strings.HasPrefix(trimmed, "-") || trimmed == "-" || trimmed == "--" {
+		return "", "", false, nil
 	}
-	// spf13/pflag (used by @devcontainers/cli) accepts attached short-flag values
-	// such as "-v=/:/mnt" and "-v/:/mnt"; treat both like "-v" + separate value.
-	if strings.HasPrefix(trimmed, "-v=") {
-		return "-v", trimmed[3:], true
+	if strings.HasPrefix(trimmed, "--") {
+		if idx := strings.IndexByte(trimmed, '='); idx >= 0 {
+			return strings.ToLower(trimmed[:idx]), trimmed[idx+1:], true, nil
+		}
+		return strings.ToLower(trimmed), "", false, nil
 	}
-	if strings.HasPrefix(trimmed, "-v") {
-		return "-v", trimmed[2:], true
+
+	// Parse short-option cluster according to Docker/pflag rules:
+	// boolean flags (-d, -i, -t, -P) may precede another short flag in the same token,
+	// while value-taking short flags consume the remainder of the token (optional leading '=')
+	// or the following argument.
+	for j := 1; j < len(trimmed); j++ {
+		ch := trimmed[j]
+		switch ch {
+		case 'd', 'i', 't', 'P':
+			continue
+		case 'v':
+			rest := trimmed[j+1:]
+			if rest == "" {
+				return "-v", "", false, nil
+			}
+			if strings.HasPrefix(rest, "=") {
+				return "-v", rest[1:], true, nil
+			}
+			return "-v", rest, true, nil
+		case 'e', 'l', 'u', 'w', 'h', 'm', 'c', 'p', 'a':
+			rest := trimmed[j+1:]
+			if rest == "" {
+				return "-" + string(ch), "", false, nil
+			}
+			if strings.HasPrefix(rest, "=") {
+				return "-" + string(ch), rest[1:], true, nil
+			}
+			return "-" + string(ch), rest, true, nil
+		default:
+			return "", "", false, fmt.Errorf("runArgs %q contains unsupported or ambiguous short Docker flag '-%c'", arg, ch)
+		}
 	}
-	if !strings.HasPrefix(trimmed, "--") {
-		return "", "", false
-	}
-	if idx := strings.IndexByte(trimmed, '='); idx >= 0 {
-		return strings.ToLower(trimmed[:idx]), trimmed[idx+1:], true
-	}
-	return strings.ToLower(trimmed), "", false
+	return "", "", false, nil
 }
 
 func isDangerousSecurityOpt(value string) bool {

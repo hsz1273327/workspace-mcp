@@ -395,6 +395,30 @@ func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 		if key == "driver" {
 			return "repo-local git merge drivers can execute arbitrary commands", true
 		}
+	case "difftool":
+		switch key {
+		case "cmd", "path":
+			return "repo-local git difftool." + key + " can execute arbitrary commands", true
+		}
+	case "mergetool":
+		switch key {
+		case "cmd", "path":
+			return "repo-local git mergetool." + key + " can execute arbitrary commands", true
+		}
+	case "man":
+		switch key {
+		case "cmd", "path":
+			return "repo-local git man." + key + " can execute arbitrary commands", true
+		}
+	case "browser":
+		switch key {
+		case "cmd", "path":
+			return "repo-local git browser." + key + " can execute arbitrary commands", true
+		}
+	case "web":
+		if key == "browser" {
+			return "repo-local git web.browser can execute arbitrary commands", true
+		}
 	case "credential":
 		if key == "helper" {
 			cleanedVal := strings.Trim(val, " \t\"'")
