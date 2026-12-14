@@ -100,6 +100,20 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 		return nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
 	}
 
+	// For synchronous lifecycle actions, atomically reserve an in-flight sync slot under
+	// m.mu so concurrent run_bash/start_bg/devcontainer_control calls cannot race between
+	// the conflict check above and the actual execution below.
+	if !opts.Background {
+		releaseSync, busy, reserveErr := m.reserveSyncSlot(repoRoot)
+		if reserveErr != nil {
+			return nil, reserveErr
+		}
+		if busy {
+			return nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
+		}
+		defer releaseSync()
+	}
+
 	if act == "up" {
 		if opts.Background {
 			st, stErr := m.router.DevContainerStatus(ctx, project, repoRoot)
@@ -277,7 +291,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		}
 		return nil, err
 	}
-	cmd.Env = m.output.FilterEnv(os.Environ())
+	cmd.Env = runtime.SanitizeDevContainerEnv(m.output.FilterEnv(os.Environ()))
 
 	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())

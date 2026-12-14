@@ -370,6 +370,9 @@ func NewOAuthVerifier(opts OAuthOptions) (*OAuthVerifier, error) {
 	if tokenInfoURL == "" && strings.EqualFold(issuer, googleIssuerURL) {
 		tokenInfoURL = googleTokenInfoURL
 	}
+	if !opts.LocalDevBypass && opaqueMode == "userinfo" && tokenInfoURL == "" {
+		return nil, errors.New("opaque_token_mode=userinfo requires tokeninfo_url so opaque access tokens can be validated against the configured audience")
+	}
 
 	subjects := make(map[string]struct{}, len(opts.AllowedSubjects))
 	for _, s := range opts.AllowedSubjects {
@@ -624,6 +627,9 @@ func (v *OAuthVerifier) VerifyToken(ctx context.Context, rawToken string) error 
 	if v.opaqueMode == "off" {
 		return errors.New("malformed jwt (opaque access tokens are disabled)")
 	}
+	if v.tokenInfoURL == "" {
+		return errors.New("opaque access tokens require tokeninfo_url for audience validation")
+	}
 	return v.verifyOpaqueToken(ctx, rawToken)
 }
 
@@ -741,7 +747,7 @@ func (v *OAuthVerifier) allowOpaqueLookup(clientIP string, now time.Time) bool {
 			}
 		}
 		if len(v.opaqueAttempts) >= maxOpaqueRateLimitKeys {
-			return false
+			evictOldestBucketLocked(v.opaqueAttempts)
 		}
 	}
 	v.opaqueAttempts[clientIP] = append(kept, now)

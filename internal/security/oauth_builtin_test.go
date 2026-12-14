@@ -966,6 +966,29 @@ func TestBuiltinOAuthTokenRateLimitAndNoClientEnumeration(t *testing.T) {
 	}
 }
 
+func TestBuiltinOAuthAuthorizeBaseParamsNoClientEnumeration(t *testing.T) {
+	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
+		PublicURL:           "https://mcp.example.com",
+		ClientID:            "gemini-web",
+		ClientSecret:        "secret-1",
+		AdminPassword:       "admin-password-1234",
+		SigningSecret:       []byte("0123456789abcdef0123456789abcdef"),
+		AllowedRedirectURIs: []string{"https://gemini.google.com/oauth/callback"},
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+	errUnknown := srv.validateAuthorizeBaseParams("not-a-real-client", "https://gemini.google.com/oauth/callback")
+	errBadRedirect := srv.validateAuthorizeBaseParams("gemini-web", "https://evil.example.com/cb")
+	if errUnknown == nil || errBadRedirect == nil {
+		t.Fatalf("expected both unknown client_id and disallowed redirect_uri to fail, got %v / %v", errUnknown, errBadRedirect)
+	}
+	const generic = "invalid client_id or redirect_uri"
+	if errUnknown.Error() != generic || errBadRedirect.Error() != generic {
+		t.Fatalf("expected indistinguishable generic error %q, got %q / %q", generic, errUnknown, errBadRedirect)
+	}
+}
+
 func TestBuiltinOAuthGlobalFailedLoginCircuitBreaker(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
@@ -991,9 +1014,23 @@ func TestBuiltinOAuthGlobalFailedLoginCircuitBreaker(t *testing.T) {
 		t.Fatal("expected unseen IP to be blocked once global failed-login circuit breaker trips")
 	}
 
-	now = now.Add(builtinRateLimitWindow + time.Second)
+	// The distributed global breaker uses a short dedicated window so an
+	// unauthenticated attacker cannot trigger a 15-minute admin blackout.
+	now = now.Add(builtinGlobalRateLimitWindow + time.Second)
 	if srv.isRateLimited("198.51.100.99") {
-		t.Fatal("expected global circuit breaker to reset after rate-limit window elapses")
+		t.Fatal("expected global circuit breaker to reset after global rate-limit window elapses")
+	}
+
+	// A legitimate successful login clears any residual global failure count immediately.
+	for i := 0; i < builtinGlobalRateLimitMax; i++ {
+		srv.recordFailedLogin(fmt.Sprintf("192.0.2.%d", i%250+1))
+	}
+	if !srv.isRateLimited("198.51.100.99") {
+		t.Fatal("expected global breaker to trip again")
+	}
+	srv.clearFailedLogins("198.51.100.99")
+	if srv.isRateLimited("198.51.100.99") {
+		t.Fatal("expected clearFailedLogins to reset residual global failed-login count")
 	}
 }
 

@@ -567,10 +567,15 @@ func TestJWKSUnknownKidRefreshCooldown(t *testing.T) {
 
 func TestOAuthOpaqueTokenRateLimit(t *testing.T) {
 	var userInfoCalls atomic.Int32
-	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tokeninfo", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"aud": "https://mcp.example.com", "sub": "user-1"})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, _ *http.Request) {
 		userInfoCalls.Add(1)
 		w.WriteHeader(http.StatusUnauthorized)
-	}))
+	})
+	idp := httptest.NewServer(mux)
 	defer idp.Close()
 
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -578,7 +583,8 @@ func TestOAuthOpaqueTokenRateLimit(t *testing.T) {
 		PublicURL:       "https://mcp.example.com",
 		Issuer:          "https://idp.example.com",
 		Audience:        "https://mcp.example.com",
-		UserInfoURL:     idp.URL,
+		UserInfoURL:     idp.URL + "/userinfo",
+		TokenInfoURL:    idp.URL + "/tokeninfo",
 		OpaqueTokenMode: "userinfo",
 		AllowedSubjects: []string{"user-1"},
 		HTTPClient:      idp.Client(),
@@ -618,10 +624,15 @@ func TestOAuthOpaqueTokenRateLimit(t *testing.T) {
 
 func TestOAuthOpaqueRateLimitRespectsTrustedProxiesAndMultiAuth(t *testing.T) {
 	var userInfoCalls atomic.Int32
-	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tokeninfo", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"aud": "https://mcp.example.com", "sub": "user-1"})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, _ *http.Request) {
 		userInfoCalls.Add(1)
 		w.WriteHeader(http.StatusUnauthorized)
-	}))
+	})
+	idp := httptest.NewServer(mux)
 	defer idp.Close()
 
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -629,7 +640,8 @@ func TestOAuthOpaqueRateLimitRespectsTrustedProxiesAndMultiAuth(t *testing.T) {
 		PublicURL:       "https://mcp.example.com",
 		Issuer:          "https://idp.example.com",
 		Audience:        "https://mcp.example.com",
-		UserInfoURL:     idp.URL,
+		UserInfoURL:     idp.URL + "/userinfo",
+		TokenInfoURL:    idp.URL + "/tokeninfo",
 		OpaqueTokenMode: "userinfo",
 		AllowedSubjects: []string{"user-1"},
 		TrustedProxies:  []string{"172.16.0.0/12"},

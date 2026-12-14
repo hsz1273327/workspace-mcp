@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -321,7 +322,22 @@ func (g *PathGuard) scanAliases() map[string]string {
 					continue
 				}
 				canonical := host + "/" + owner + "/" + repo
-				result[WorkspaceAlias(canonical)] = canonical
+				alias := WorkspaceAlias(canonical)
+				if existing, ok := result[alias]; ok && existing != canonical {
+					kept := existing
+					if canonical < existing {
+						kept = canonical
+					}
+					slog.Warn("workspace alias collision detected; keeping lexicographically smaller canonical path",
+						"alias", alias,
+						"canonical_a", existing,
+						"canonical_b", canonical,
+						"kept", kept,
+					)
+					result[alias] = kept
+					continue
+				}
+				result[alias] = canonical
 			}
 		}
 	}

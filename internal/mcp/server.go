@@ -368,6 +368,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			}
 			deps.Tasks.TouchActivity(wsPath)
 		} else {
+			if err := authorizeContainerPathAccess(ctx, authz); err != nil {
+				return nil, nil, err
+			}
 			if strings.TrimSpace(in.WorkDir) == "" {
 				return nil, nil, errors.New("work_dir is required when container_path is provided")
 			}
@@ -431,6 +434,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			}
 			deps.Tasks.TouchActivity(wsPath)
 		} else {
+			if err := authorizeContainerPathAccess(ctx, authz); err != nil {
+				return nil, nil, err
+			}
 			if strings.TrimSpace(in.WorkDir) == "" {
 				return nil, nil, errors.New("work_dir is required when container_path is provided")
 			}
@@ -1132,6 +1138,17 @@ func authorizeProjectID(ctx context.Context, authz *security.ClientAuthorizer, p
 		return fmt.Errorf("%w: client %q is not permitted to access project %q", errAccessDenied, clientID, projectID)
 	}
 	return nil
+}
+
+// authorizeContainerPathAccess requires a write-capable (run_bash) client before
+// reading arbitrary paths inside a DevContainer outside the workspace repository.
+func authorizeContainerPathAccess(ctx context.Context, authz *security.ClientAuthorizer) error {
+	if authz == nil || !authz.Enabled() || authz.AuthorizeTool(ctx, "run_bash") {
+		return nil
+	}
+	clientID := security.OAuthClientIDFromContext(ctx)
+	markAuditDenied(ctx)
+	return fmt.Errorf("%w: client %q requires run_bash capability to read container_path outside the workspace", errAccessDenied, clientID)
 }
 
 func authorizeWorkspacePath(ctx context.Context, authz *security.ClientAuthorizer, ws *workspace.Service, target string) error {

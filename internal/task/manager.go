@@ -359,6 +359,53 @@ func (m *Manager) ActiveRepoRoots() map[string]struct{} {
 	return active
 }
 
+// reserveSyncSlot atomically reserves an in-flight synchronous task slot for repoRoot
+// after checking that no synchronous or background task is already active on it. This
+// closes the TOCTOU window between ActiveRepoRoots() and devcontainer_control execution.
+func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, err error) {
+	key := strings.TrimSpace(repoRoot)
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, false, errors.New("task manager is shutting down")
+	}
+	if key != "" {
+		if m.activeSync[key] > 0 || m.pendingBGRoots[key] > 0 {
+			m.mu.Unlock()
+			return nil, true, nil
+		}
+		for _, bt := range m.tasks {
+			bt.mu.Lock()
+			running := bt.info.Status == BGStatusRunning && bt.repoRoot == key
+			bt.mu.Unlock()
+			if running {
+				m.mu.Unlock()
+				return nil, true, nil
+			}
+		}
+	}
+	if m.activeSync == nil {
+		m.activeSync = make(map[string]int)
+	}
+	if key != "" {
+		m.activeSync[key]++
+	}
+	m.mu.Unlock()
+
+	release = func() {
+		if key == "" {
+			return
+		}
+		m.mu.Lock()
+		m.activeSync[key]--
+		if m.activeSync[key] <= 0 {
+			delete(m.activeSync, key)
+		}
+		m.mu.Unlock()
+	}
+	return release, false, nil
+}
+
 // TouchActivity refreshes the idle timestamp of an already-tracked Dev Container when
 // read-only workspace tools (read_file, search_code, git_status) access target.
 func (m *Manager) TouchActivity(target string) {

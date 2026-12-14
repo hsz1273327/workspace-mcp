@@ -82,6 +82,7 @@ type isRunningFunc func(ctx context.Context, workspaceFolder string) (bool, erro
 type upContainerFunc func(ctx context.Context, workspaceFolder string) error
 type stopContainerFunc func(ctx context.Context, workDir string) error
 type cleanupExecFunc func(ctx context.Context, workspaceFolder, execID string) error
+type validateConfigFunc func(workspaceFolder string) error
 
 // DevContainerExecutor delegates command execution to the devcontainer CLI,
 // starting containers on demand with per-repository startup serialization and
@@ -96,6 +97,7 @@ type DevContainerExecutor struct {
 	upFn          upContainerFunc
 	stopFn        stopContainerFunc
 	cleanupExecFn cleanupExecFunc
+	validateFn    validateConfigFunc
 }
 
 // NewDevContainerExecutor creates a DevContainerExecutor using the given CLI binary name or path.
@@ -111,6 +113,7 @@ func NewDevContainerExecutor(cli string) *DevContainerExecutor {
 		isRunningFn:   isDevContainerRunning,
 		stopFn:        stopDevContainerByFolder,
 		cleanupExecFn: cleanupDevContainerExecByID,
+		validateFn:    ValidateDevContainerConfig,
 	}
 	e.upFn = e.runDevContainerUp
 	return e
@@ -136,10 +139,14 @@ func (e *DevContainerExecutor) workspaceLock(folder string) *sync.Mutex {
 }
 
 func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceFolder string) error {
+	if err := e.validateConfig(workspaceFolder); err != nil {
+		return err
+	}
 	if _, err := exec.LookPath(e.cli); err != nil {
 		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
 	cmd := exec.CommandContext(ctx, e.cli, "up", "--workspace-folder", workspaceFolder)
+	cmd.Env = SanitizeDevContainerEnv(os.Environ())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -148,6 +155,13 @@ func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceF
 		return fmt.Errorf("devcontainer up failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func (e *DevContainerExecutor) validateConfig(workspaceFolder string) error {
+	if e.validateFn == nil {
+		return nil
+	}
+	return e.validateFn(workspaceFolder)
 }
 
 // EnsureUp starts or reuses the Dev Container for workspaceFolder on demand.
@@ -161,6 +175,10 @@ func (e *DevContainerExecutor) EnsureUp(ctx context.Context, workspaceFolder str
 	lk := e.workspaceLock(folder)
 	lk.Lock()
 	defer lk.Unlock()
+
+	if err := e.validateConfig(folder); err != nil {
+		return err
+	}
 
 	if e.isRunningFn != nil {
 		if running, err := e.isRunningFn(ctx, folder); err == nil && running {
@@ -194,8 +212,9 @@ func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandS
 
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = spec.WorkDir
+	cmd.Env = SanitizeDevContainerEnv(os.Environ())
 	if len(spec.Env) > 0 {
-		cmd.Env = spec.Env
+		cmd.Env = SanitizeDevContainerEnv(spec.Env)
 	}
 	e.Touch(folder)
 	return cmd, nil
@@ -358,6 +377,7 @@ func isDevContainerRunning(ctx context.Context, workspaceFolder string) (bool, e
 
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
 	psCmd := exec.CommandContext(checkCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
+	psCmd.Env = SanitizeDevContainerEnv(os.Environ())
 	out, err := psCmd.Output()
 	if err != nil {
 		return false, err
@@ -375,6 +395,7 @@ func cleanupDevContainerExecByID(ctx context.Context, workspaceFolder, execID st
 
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
 	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
+	psCmd.Env = SanitizeDevContainerEnv(os.Environ())
 	out, err := psCmd.Output()
 	if err != nil {
 		return err
@@ -388,6 +409,7 @@ func cleanupDevContainerExecByID(ctx context.Context, workspaceFolder, execID st
 	for _, cid := range ids {
 		killCtx, killCancel := context.WithTimeout(ctx, 10*time.Second)
 		cmd := exec.CommandContext(killCtx, dockerPath, "exec", cid, "sh", "-c", devContainerCleanupExecScript, "_", execID)
+		cmd.Env = SanitizeDevContainerEnv(os.Environ())
 		runErr := cmd.Run()
 		killCancel()
 		if runErr != nil && firstErr == nil {
@@ -407,6 +429,7 @@ func stopDevContainerByFolder(ctx context.Context, workDir string) error {
 
 	filter := "label=devcontainer.local_folder=" + workDir
 	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter)
+	psCmd.Env = SanitizeDevContainerEnv(os.Environ())
 	out, err := psCmd.Output()
 	if err != nil {
 		return err
@@ -419,7 +442,9 @@ func stopDevContainerByFolder(ctx context.Context, workDir string) error {
 	stopCtx, stopCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer stopCancel()
 	args := append([]string{"stop"}, ids...)
-	return exec.CommandContext(stopCtx, dockerPath, args...).Run()
+	stopCmd := exec.CommandContext(stopCtx, dockerPath, args...)
+	stopCmd.Env = SanitizeDevContainerEnv(os.Environ())
+	return stopCmd.Run()
 }
 
 // IsTracked reports whether folder currently has a tracked Dev Container entry.
@@ -450,6 +475,7 @@ type Router struct {
 
 	mu                     sync.Mutex
 	knownDevContainerRepos map[string]struct{}
+	knownDirectRepos       map[string]struct{}
 }
 
 // NewRouter creates a runtime Router.
@@ -467,6 +493,7 @@ func NewRouter(defaultMode Mode, overrides map[string]Mode, devContainerCLI stri
 		direct:                 &DirectExecutor{},
 		devContainer:           NewDevContainerExecutor(devContainerCLI),
 		knownDevContainerRepos: make(map[string]struct{}),
+		knownDirectRepos:       make(map[string]struct{}),
 	}
 }
 
@@ -499,6 +526,27 @@ func (r *Router) isKnownDevContainerRepo(repoRoot string) bool {
 	return ok
 }
 
+func (r *Router) rememberDirectRepo(repoRoot string) {
+	key := normalizeRepoKey(repoRoot)
+	if key == "" {
+		return
+	}
+	r.mu.Lock()
+	r.knownDirectRepos[key] = struct{}{}
+	r.mu.Unlock()
+}
+
+func (r *Router) isKnownDirectRepo(repoRoot string) bool {
+	key := normalizeRepoKey(repoRoot)
+	if key == "" {
+		return false
+	}
+	r.mu.Lock()
+	_, ok := r.knownDirectRepos[key]
+	r.mu.Unlock()
+	return ok
+}
+
 // ResolveChecked selects the appropriate Executor for projectName and repoRoot, returning an
 // error if ModeAuto detects that a previously-configured or tracked Dev Container repository
 // has lost its .devcontainer/devcontainer.json (preventing silent downgrade to control-plane
@@ -518,6 +566,13 @@ func (r *Router) ResolveChecked(projectName, repoRoot string) (Executor, error) 
 		return r.devContainer, nil
 	default:
 		if hasDevContainerConfig(repoRoot) {
+			if mode == ModeAuto && r.isKnownDirectRepo(repoRoot) {
+				slog.Warn("refusing silent upgrade from direct control-plane execution to DevContainer",
+					"project", projectName,
+					"repo_root", repoRoot,
+				)
+				return nil, fmt.Errorf("refusing silent upgrade from control-plane direct execution to DevContainer for %q: .devcontainer/devcontainer.json appeared mid-session after this repository was already resolved to direct execution; restart workspace-mcp or explicitly set runtime.overrides[%q]: devcontainer", projectName, projectName)
+			}
 			r.rememberDevContainerRepo(repoRoot)
 			return r.devContainer, nil
 		}
@@ -527,6 +582,9 @@ func (r *Router) ResolveChecked(projectName, repoRoot string) (Executor, error) 
 				"repo_root", repoRoot,
 			)
 			return nil, fmt.Errorf("refusing silent downgrade from DevContainer to control-plane direct execution for %q: .devcontainer/devcontainer.json was previously present or a Dev Container is tracked, but the config file is now missing; restore .devcontainer/devcontainer.json or explicitly set runtime.overrides[%q]: direct", projectName, projectName)
+		}
+		if mode == ModeAuto {
+			r.rememberDirectRepo(repoRoot)
 		}
 		return r.direct, nil
 	}

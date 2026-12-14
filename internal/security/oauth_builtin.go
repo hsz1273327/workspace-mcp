@@ -31,20 +31,21 @@ const (
 	// MinRecommendedPasswordRunes is the recommended minimum length for admin/dashboard passwords.
 	MinRecommendedPasswordRunes = 12
 
-	builtinOAuthSubject       = "owner"
-	builtinAuthCodeTTL        = 60 * time.Second
-	builtinCSRFTokenBytes     = 32
-	builtinTokenBytes         = 32
-	builtinCSRFCookieName     = "workspace_mcp_oauth_csrf"
-	builtinMaxFormBytes       = 16 * 1024
-	builtinMaxCodes           = 128
-	builtinMaxRefresh         = 64
-	builtinMaxRateLimitIPs    = 1024
-	builtinRateLimitMax       = 10
-	builtinGlobalRateLimitMax = 100
-	builtinTokenRateLimitMax  = 20
-	builtinRateLimitWindow    = 15 * time.Minute
-	builtinClockSkew          = time.Minute
+	builtinOAuthSubject          = "owner"
+	builtinAuthCodeTTL           = 60 * time.Second
+	builtinCSRFTokenBytes        = 32
+	builtinTokenBytes            = 32
+	builtinCSRFCookieName        = "workspace_mcp_oauth_csrf"
+	builtinMaxFormBytes          = 16 * 1024
+	builtinMaxCodes              = 128
+	builtinMaxRefresh            = 64
+	builtinMaxRateLimitIPs       = 1024
+	builtinRateLimitMax          = 10
+	builtinGlobalRateLimitMax    = 100
+	builtinGlobalRateLimitWindow = time.Minute
+	builtinTokenRateLimitMax     = 20
+	builtinRateLimitWindow       = 15 * time.Minute
+	builtinClockSkew             = time.Minute
 )
 
 type oauthClientIDContextKey struct{}
@@ -1019,11 +1020,11 @@ func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 
 func (s *BuiltinOAuthServer) validateAuthorizeBaseParams(clientID, redirectURI string) error {
 	client := s.findClient(clientID)
-	if client == nil {
-		return errors.New("invalid client_id")
-	}
-	if !client.isRedirectURIAllowed(redirectURI) {
-		return errors.New("redirect_uri is not allowed for this client_id")
+	if client == nil || !client.isRedirectURIAllowed(redirectURI) {
+		// Unauthenticated callers must not be able to enumerate valid client_id
+		// values by distinguishing an unknown client_id from a disallowed
+		// redirect_uri.
+		return errors.New("invalid client_id or redirect_uri")
 	}
 	return nil
 }
@@ -1130,10 +1131,11 @@ func (s *BuiltinOAuthServer) renderAuthorizePage(w http.ResponseWriter, status i
 
 func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
 	now := s.nowFunc()
+	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, cutoff)
+	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, globalCutoff)
 	if len(s.globalFailedLogins) >= builtinGlobalRateLimitMax {
 		return true
 	}
@@ -1148,10 +1150,11 @@ func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
 
 func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {
 	now := s.nowFunc()
+	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, cutoff)
+	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, globalCutoff)
 	if len(s.globalFailedLogins) < builtinGlobalRateLimitMax {
 		s.globalFailedLogins = append(s.globalFailedLogins, now)
 	}
@@ -1161,6 +1164,9 @@ func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {
 func (s *BuiltinOAuthServer) clearFailedLogins(ip string) {
 	s.mu.Lock()
 	delete(s.failedLogins, ip)
+	// A legitimate successful authentication must immediately reset any residual
+	// distributed global failure count instead of leaving an admin blackout in place.
+	s.globalFailedLogins = nil
 	s.mu.Unlock()
 }
 

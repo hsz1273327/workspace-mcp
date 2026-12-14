@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -143,9 +144,20 @@ func (p *OutputProcessor) Process(taskID string, raw []byte) (inline string, tru
 	if headLen+tailLen > len(raw) {
 		return string(raw), false, logPath, nil
 	}
-	omitted := len(raw) - headLen - tailLen
+	tailStart := len(raw) - tailLen
+	// Never split a multi-byte UTF-8 rune at either truncation boundary.
+	for headLen > 0 && !utf8.RuneStart(raw[headLen]) {
+		headLen--
+	}
+	for tailStart < len(raw) && !utf8.RuneStart(raw[tailStart]) {
+		tailStart++
+	}
+	if tailStart < headLen {
+		tailStart = headLen
+	}
+	omitted := tailStart - headLen
 	marker := fmt.Sprintf("\n... [%d bytes truncated; full log: %s (read via read_file or narrow command output)] ...\n", omitted, logPath)
-	return string(raw[:headLen]) + marker + string(raw[len(raw)-tailLen:]), true, logPath, nil
+	return string(raw[:headLen]) + marker + string(raw[tailStart:]), true, logPath, nil
 }
 
 // LogDir returns the configured log persistence directory.

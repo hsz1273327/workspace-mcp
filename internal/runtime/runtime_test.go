@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+// disableDevContainerValidation lets tests that use synthetic/non-existent workspace
+// directories exercise exec/up wiring without a real .devcontainer/devcontainer.json.
+func disableDevContainerValidation(e *DevContainerExecutor) *DevContainerExecutor {
+	e.validateFn = func(string) error { return nil }
+	return e
+}
+
 func TestRouterSelectionAndCommandPreparation(t *testing.T) {
 	root := t.TempDir()
 	projWithDC := filepath.Join(root, "with-dc")
@@ -63,7 +70,7 @@ func TestRouterSelectionAndCommandPreparation(t *testing.T) {
 }
 
 func TestDevContainerOnDemandEnsureUpAndReuse(t *testing.T) {
-	execDC := NewDevContainerExecutor("devcontainer")
+	execDC := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
 
 	var running atomic.Bool
 	var upCalls atomic.Int32
@@ -111,7 +118,7 @@ func TestDevContainerOnDemandEnsureUpAndReuse(t *testing.T) {
 }
 
 func TestDevContainerEnsureUpConcurrentSingleFlight(t *testing.T) {
-	execDC := NewDevContainerExecutor("devcontainer")
+	execDC := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
 
 	var running atomic.Bool
 	var upCalls atomic.Int32
@@ -157,7 +164,7 @@ func TestDevContainerEnsureUpConcurrentSingleFlight(t *testing.T) {
 }
 
 func TestDevContainerShellFallbackAndSubdir(t *testing.T) {
-	execDC := NewDevContainerExecutor("devcontainer")
+	execDC := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
 	execDC.isRunningFn = func(_ context.Context, _ string) (bool, error) {
 		return true, nil
 	}
@@ -222,6 +229,7 @@ func TestDevContainerShellFallbackAndSubdir(t *testing.T) {
 
 func TestDevContainerExecIDInjectionAndCleanup(t *testing.T) {
 	router := NewRouter(ModeDevContainer, nil, "devcontainer")
+	router.devContainer.validateFn = func(string) error { return nil }
 	router.devContainer.isRunningFn = func(_ context.Context, _ string) (bool, error) {
 		return true, nil
 	}
@@ -273,7 +281,7 @@ func TestDevContainerExecIDInjectionAndCleanup(t *testing.T) {
 
 func TestDevContainerReclaimIdleActiveExemptionAndRestart(t *testing.T) {
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
-	execDC := NewDevContainerExecutor("devcontainer")
+	execDC := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
 	execDC.nowFn = func() time.Time { return now }
 
 	running := map[string]bool{
@@ -409,7 +417,7 @@ func TestDevContainerReclaimIdleSerializesWithEnsureUp(t *testing.T) {
 	var mu sync.Mutex
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 
-	execDC := NewDevContainerExecutor("devcontainer")
+	execDC := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
 	execDC.nowFn = func() time.Time {
 		mu.Lock()
 		defer mu.Unlock()

@@ -68,7 +68,7 @@ func (rl *reviewHTTPRateLimiter) Allow(ip string, now time.Time) bool {
 			}
 		}
 		if _, exists := rl.entries[ip]; !exists && len(rl.entries) >= maxReviewHTTPRateTrackedIPs {
-			return false
+			evictReviewOldestBucket(rl.entries)
 		}
 	}
 
@@ -86,6 +86,28 @@ func (rl *reviewHTTPRateLimiter) Allow(ip string, now time.Time) bool {
 	kept = append(kept, now)
 	rl.entries[ip] = kept
 	return true
+}
+
+// evictReviewOldestBucket deletes the single bucket whose most recent request is
+// oldest, so spoofed/many-IP traffic cannot permanently 429 new legitimate IPs.
+func evictReviewOldestBucket(entries map[string][]time.Time) {
+	var oldestIP string
+	var oldestTime time.Time
+	first := true
+	for ip, list := range entries {
+		var latest time.Time
+		if len(list) > 0 {
+			latest = list[len(list)-1]
+		}
+		if first || latest.Before(oldestTime) {
+			oldestIP = ip
+			oldestTime = latest
+			first = false
+		}
+	}
+	if !first {
+		delete(entries, oldestIP)
+	}
 }
 
 // ReviewCodeInput is the input schema for the dedicated read-only review_code MCP tool.

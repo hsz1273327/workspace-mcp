@@ -314,3 +314,49 @@ func idmCheck(res *DevContainerControlResult) string {
 	}
 	return ""
 }
+
+func TestControlDevContainerSyncSlotAtomicallyRejectsConcurrentTask(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	repoRoot := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	release, busy, err := mgr.reserveSyncSlot(repoRoot)
+	if err != nil {
+		t.Fatalf("reserveSyncSlot: %v", err)
+	}
+	if busy {
+		t.Fatal("expected empty repo slot to be reserved")
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, controlErr := mgr.ControlDevContainer(context.Background(), proj, proj, "stop", 0)
+		errCh <- controlErr
+	}()
+	select {
+	case controlErr := <-errCh:
+		if controlErr == nil || !strings.Contains(controlErr.Error(), "while synchronous or background tasks are running") {
+			t.Fatalf("expected concurrent stop to be rejected while sync slot is held, got %v", controlErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ControlDevContainer(stop) did not return while sync slot was held")
+	}
+
+	if _, busy, err := mgr.reserveSyncSlot(repoRoot); err != nil || !busy {
+		t.Fatalf("expected second reservation to report busy without error, got busy=%v err=%v", busy, err)
+	}
+
+	release()
+	releaseAgain, busy, err := mgr.reserveSyncSlot(repoRoot)
+	if err != nil || busy {
+		t.Fatalf("expected slot to be reusable after release, got busy=%v err=%v", busy, err)
+	}
+	releaseAgain()
+
+	mgr.mu.Lock()
+	remaining := mgr.activeSync[repoRoot]
+	mgr.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected activeSync slot to be released, got %d", remaining)
+	}
+}

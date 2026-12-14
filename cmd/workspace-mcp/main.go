@@ -81,6 +81,22 @@ func main() {
 		logger.Error("failed to initialize sandbox mode", "error", err)
 		os.Exit(1)
 	}
+	if sandboxMode != security.SandboxOff {
+		abi := security.LandlockABIVersion()
+		if abi >= 1 && !cfg.Execution.Sandbox.BlockTCP {
+			slog.Warn("Linux Landlock sandbox is active but outbound TCP is permitted by default because execution.sandbox.block_tcp=false",
+				"landlock_abi", abi,
+				"block_tcp", false,
+			)
+		}
+		if abi >= 1 && abi < 4 && cfg.Execution.Sandbox.BlockTCP && sandboxMode == security.SandboxAuto {
+			slog.Warn("Linux Landlock kernel ABI does not support TCP connect restriction; downgrading to filesystem-only confinement because execution.sandbox.mode=auto",
+				"landlock_abi", abi,
+				"required_abi", 4,
+				"block_tcp", true,
+			)
+		}
+	}
 
 	wsSvc := workspace.NewService(guard)
 	taskMgr := task.NewManager(guard, router, outputProc, task.Limits{

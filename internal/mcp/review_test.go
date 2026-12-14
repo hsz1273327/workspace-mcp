@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -474,5 +475,36 @@ func TestReviewHTTPEndpointPreAuthRateLimitBlocksBruteForce(t *testing.T) {
 	h.ServeHTTP(recOther, reqOther)
 	if recOther.Code != http.StatusUnauthorized {
 		t.Fatalf("expected unaffected IP to reach 401, got %d", recOther.Code)
+	}
+}
+
+func TestReviewHTTPRateLimiterEvictsOldestWhenSaturated(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	rl := newReviewHTTPRateLimiter(10, reviewHTTPRateWindow)
+
+	oldestIP := "198.51.100.1"
+	for i := 0; i < maxReviewHTTPRateTrackedIPs; i++ {
+		ip := fmt.Sprintf("198.51.100.%d", i+1)
+		if i == 0 {
+			ip = oldestIP
+		}
+		rl.entries[ip] = []time.Time{now.Add(time.Duration(i) * time.Millisecond)}
+	}
+	if len(rl.entries) != maxReviewHTTPRateTrackedIPs {
+		t.Fatalf("expected saturated limiter map, got %d entries", len(rl.entries))
+	}
+
+	newIP := "203.0.113.250"
+	if !rl.Allow(newIP, now.Add(500*time.Millisecond)) {
+		t.Fatal("expected new legitimate IP to be allowed after evicting oldest bucket")
+	}
+	if _, exists := rl.entries[oldestIP]; exists {
+		t.Fatalf("expected oldest bucket %q to be evicted", oldestIP)
+	}
+	if _, exists := rl.entries[newIP]; !exists {
+		t.Fatalf("expected new IP %q to be admitted", newIP)
+	}
+	if len(rl.entries) > maxReviewHTTPRateTrackedIPs {
+		t.Fatalf("expected limiter map to remain capped at %d, got %d", maxReviewHTTPRateTrackedIPs, len(rl.entries))
 	}
 }

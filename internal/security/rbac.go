@@ -1,6 +1,7 @@
 package security
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -315,6 +316,19 @@ func (a *ClientAuthorizer) AllowTool(clientID, toolName string) bool {
 		return false
 	}
 	return p.allowsTool(trimmedTool)
+}
+
+// AuthorizeTool reports whether the authenticated client attached to ctx may invoke toolName.
+// When RBAC is disabled or no authenticated client_id is present, it returns true.
+func (a *ClientAuthorizer) AuthorizeTool(ctx context.Context, toolName string) bool {
+	if !a.Enabled() {
+		return true
+	}
+	clientID := OAuthClientIDFromContext(ctx)
+	if strings.TrimSpace(clientID) == "" {
+		return true
+	}
+	return a.AllowTool(clientID, toolName)
 }
 
 // HasProjectRestriction reports whether clientID has a per-client allowed_projects restriction
