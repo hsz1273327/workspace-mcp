@@ -2066,18 +2066,19 @@ var validRBACToolNames = map[string]struct{}{
 }
 
 var readOnlyRBACToolNames = map[string]struct{}{
-	"list_workspaces": {},
-	"list_dir":        {},
-	"read_file":       {},
-	"read_image":      {},
-	"read_audio":      {},
-	"search_code":     {},
-	"git_status":      {},
-	"list_inbox":      {},
-	"list_bg":         {},
-	"poll_bg":         {},
-	"wait_bg":         {},
-	"review_code":     {},
+	"list_workspaces":     {},
+	"list_dir":            {},
+	"read_file":           {},
+	"read_image":          {},
+	"read_audio":          {},
+	"create_preview_link": {},
+	"search_code":         {},
+	"git_status":          {},
+	"list_inbox":          {},
+	"list_bg":             {},
+	"poll_bg":             {},
+	"wait_bg":             {},
+	"review_code":         {},
 }
 
 func clientHasWriteCapability(c BuiltinOAuthClientConfig) bool {

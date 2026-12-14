@@ -114,6 +114,7 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				return pc.Cmd, pc.Cancel, nil
 			},
 			Redact:        deps.Subagent.RedactSecrets,
+			RedactMaxLen:  deps.Subagent.RedactMaxLen(),
 			FormatSummary: subagent.FormatSubagentSummary,
 			OnComplete: func(_ task.BGStatus) {
 				if prepCmd != nil {

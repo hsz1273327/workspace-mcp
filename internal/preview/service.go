@@ -72,14 +72,17 @@ func NewService(opts Options) (*Service, error) {
 	if publicBase == "" {
 		return nil, errors.New("preview public_base_url is required")
 	}
+	const minSigningSecretBytes = 32
 	secret := make([]byte, len(opts.SigningSecret))
 	copy(secret, opts.SigningSecret)
 	if len(secret) == 0 {
-		secret = make([]byte, 32)
+		secret = make([]byte, minSigningSecretBytes)
 		if _, err := rand.Read(secret); err != nil {
 			return nil, fmt.Errorf("generate ephemeral preview signing secret: %w", err)
 		}
 		slog.Warn("preview signing secret not configured; using ephemeral in-memory secret (links will invalidate on restart)")
+	} else if len(secret) < minSigningSecretBytes {
+		return nil, fmt.Errorf("preview signing secret must be at least %d bytes (got %d)", minSigningSecretBytes, len(secret))
 	}
 
 	defTTL := opts.DefaultTTL

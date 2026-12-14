@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -263,6 +264,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 			return pc.Cmd, pc.Cancel, nil
 		},
 		Redact:        deps.Subagent.RedactSecrets,
+		RedactMaxLen:  deps.Subagent.RedactMaxLen(),
 		FormatSummary: subagent.FormatSubagentSummary,
 		OnComplete: func(_ task.BGStatus) {
 			if prepCmd != nil {
@@ -287,7 +289,7 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	if expectedToken == "" {
 		return nil, fmt.Errorf("subagent.review_http.bearer_token_env %q is not set or empty", tokenEnv)
 	}
-	expectedBytes := []byte(expectedToken)
+	expectedHash := sha256.Sum256([]byte(expectedToken))
 
 	ipResolver, err := security.NewClientIPResolver(deps.Config.Server.TrustedProxies, deps.Config.Server.ClientIPHeader)
 	if err != nil {
@@ -328,8 +330,8 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			writeJSONError(w, http.StatusUnauthorized, "missing or invalid Authorization Bearer token")
 			return
 		}
-		provided := []byte(strings.TrimSpace(authHeader[len(bearerPrefix):]))
-		if subtle.ConstantTimeCompare(provided, expectedBytes) != 1 {
+		providedHash := sha256.Sum256([]byte(strings.TrimSpace(authHeader[len(bearerPrefix):])))
+		if subtle.ConstantTimeCompare(providedHash[:], expectedHash[:]) != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="workspace-mcp-review"`)
 			writeJSONError(w, http.StatusUnauthorized, "invalid Bearer token")
 			return

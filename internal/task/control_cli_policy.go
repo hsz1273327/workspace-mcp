@@ -171,9 +171,11 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 			break
 		}
 
-		// 1. Mandatory built-in long flags are ALWAYS blocked anywhere before `--`.
+		// 1. Mandatory built-in long flags (and unambiguous Git parse-options
+		// prefix abbreviations such as `--upl=...` for `--upload-pack`) are
+		// ALWAYS blocked anywhere before `--`.
 		for _, denied := range mandatoryDeniedGitLongFlags {
-			if arg == denied || strings.HasPrefix(arg, denied+"=") {
+			if matchesDeniedLongFlag(arg, denied) {
 				return fmt.Errorf("git flag %s is permanently denied in run_control_cli (pass target repository via work_dir instead or use run_bash for non-control-plane git commands)", denied)
 			}
 		}
@@ -185,9 +187,10 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 			if activeSubcmd == "grep" && hasGrepOpenFilesShortFlag(arg) {
 				return errors.New("git grep flag -O (--open-files-in-pager) is permanently denied in run_control_cli")
 			}
-			// Also enforce user-added long-flag denials anywhere before `--`.
+			// Also enforce all user-added flag denials (both long flags, including
+			// prefix abbreviations, and short flags) anywhere before `--`.
 			for _, denied := range p.extraDeniedGitFlags {
-				if strings.HasPrefix(denied, "--") && (arg == denied || strings.HasPrefix(arg, denied+"=")) {
+				if matchesFlag(arg, denied) {
 					return fmt.Errorf("git flag %s is denied by execution.control_cli policy in run_control_cli", denied)
 				}
 			}
@@ -378,12 +381,26 @@ func (p *compiledControlCLIPolicy) validateTeaArgs(args []string) error {
 	return nil
 }
 
+// matchesDeniedLongFlag reports whether arg matches a denied long flag `--foo`
+// either exactly, with `=value`, or via a Git parse-options prefix abbreviation
+// (e.g., `--upl=/tmp/evil` for `--upload-pack`).
+func matchesDeniedLongFlag(arg, denied string) bool {
+	if !strings.HasPrefix(denied, "--") || !strings.HasPrefix(arg, "--") || arg == "--" {
+		return false
+	}
+	flagName, _, _ := strings.Cut(arg, "=")
+	if len(flagName) <= 2 {
+		return false
+	}
+	return strings.HasPrefix(denied, flagName)
+}
+
 func matchesFlag(arg, flag string) bool {
+	if strings.HasPrefix(flag, "--") {
+		return matchesDeniedLongFlag(arg, flag)
+	}
 	if arg == flag {
 		return true
-	}
-	if strings.HasPrefix(flag, "--") {
-		return strings.HasPrefix(arg, flag+"=")
 	}
 	if strings.HasPrefix(flag, "-") && len(flag) == 2 {
 		return strings.HasPrefix(arg, flag)

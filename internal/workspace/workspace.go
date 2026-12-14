@@ -327,24 +327,6 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 
 // ReadFile reads a bounded line range from a file within the workspace root.
 func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileResult, error) {
-	resolved, err := s.guard.Resolve(target)
-	if err != nil {
-		return nil, err
-	}
-	preStat, err := os.Stat(resolved)
-	if err != nil {
-		return nil, fmt.Errorf("stat file %q: %w", target, err)
-	}
-	if preStat.IsDir() {
-		return nil, fmt.Errorf("path %q is a directory", target)
-	}
-	if !preStat.Mode().IsRegular() {
-		return nil, fmt.Errorf("path %q is not a regular file", target)
-	}
-	if preStat.Size() > maxReadSourceFileBytes {
-		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
-	}
-
 	if startLine <= 0 {
 		startLine = 1
 	}
@@ -355,7 +337,7 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 		maxLines = maxReadLines
 	}
 
-	f, err := os.Open(resolved)
+	f, resolved, err := s.guard.Open(target)
 	if err != nil {
 		return nil, fmt.Errorf("open file %q: %w", target, err)
 	}

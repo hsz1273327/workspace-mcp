@@ -223,6 +223,16 @@ func (e *Engine) Summary() map[string]any {
 	}
 }
 
+// RedactMaxLen returns the byte length of the longest resolved LLM API key secret
+// (or 0 when no secrets are configured), used by streaming log redactors to size
+// their cross-chunk overlap buffer.
+func (e *Engine) RedactMaxLen() int {
+	if e == nil || len(e.secrets) == 0 {
+		return 0
+	}
+	return len(e.secrets[0])
+}
+
 // RedactSecrets scrubs all resolved LLM API keys from raw bytes before output or log persistence.
 func (e *Engine) RedactSecrets(raw []byte) []byte {
 	if e == nil || len(e.secrets) == 0 || len(raw) == 0 {

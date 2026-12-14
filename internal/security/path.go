@@ -353,6 +353,49 @@ func (g *PathGuard) scanAliases() map[string]string {
 	return result
 }
 
+// Open validates target and opens it through an fd-pinned os.Root confined to the
+// target's repository root (when inside a <host>/<owner>/<repo> project) or the
+// workspace root otherwise. Using os.OpenRoot eliminates symlink-swap TOCTOU races
+// between path validation and file open.
+func (g *PathGuard) Open(target string) (*os.File, string, error) {
+	resolved, err := g.Resolve(target)
+	if err != nil {
+		return nil, "", err
+	}
+	baseRoot := g.root
+	if proj := g.ProjectID(resolved); proj != "" {
+		baseRoot = filepath.Join(g.root, filepath.FromSlash(proj))
+	}
+	rel, err := filepath.Rel(baseRoot, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, "", fmt.Errorf("path %q is outside confined root", target)
+	}
+	if rel == "." {
+		return nil, "", fmt.Errorf("path %q is a directory (not a regular file)", target)
+	}
+	root, err := os.OpenRoot(baseRoot)
+	if err != nil {
+		return nil, "", fmt.Errorf("open confined root for %q: %w", target, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Stat(rel)
+	if err != nil {
+		return nil, "", err
+	}
+	if info.IsDir() {
+		return nil, "", fmt.Errorf("path %q is a directory", target)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", fmt.Errorf("path %q is not a regular file", target)
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, "", err
+	}
+	return f, resolved, nil
+}
+
 // ResolveDir resolves a path and verifies that it exists and is a directory.
 func (g *PathGuard) ResolveDir(target string) (string, error) {
 	resolved, err := g.Resolve(target)
