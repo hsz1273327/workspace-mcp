@@ -2,6 +2,8 @@ package task
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
@@ -366,13 +369,14 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	// to prevent concurrent TOCTOU races targeting the same repository path.
 	// Stale locks older than MaxBGTimeout are self-healed automatically.
 	lockPath := targetDir + ".clone.lock"
-	if lockErr := acquireCloneLock(lockPath, projectID, m.limits.MaxBGTimeout); lockErr != nil {
+	lockToken, lockErr := acquireCloneLock(lockPath, projectID, m.limits.MaxBGTimeout)
+	if lockErr != nil {
 		return nil, lockErr
 	}
 	releaseLock := true
 	defer func() {
 		if releaseLock {
-			_ = os.Remove(lockPath)
+			releaseCloneLock(lockPath, lockToken)
 		}
 	}()
 
@@ -393,7 +397,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 
 	alias := security.WorkspaceAlias(projectID)
 	if opts.Background {
-		res, bgErr := m.startCloneBG(projectID, alias, extractGitHost(cloneURL, projectID), targetDir, lockPath, args, opts.Timeout)
+		res, bgErr := m.startCloneBG(projectID, alias, extractGitHost(cloneURL, projectID), targetDir, lockPath, lockToken, args, opts.Timeout)
 		if bgErr != nil {
 			return nil, bgErr
 		}
@@ -401,9 +405,17 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		return res, nil
 	}
 
+	releaseSync, syncErr := m.beginSyncActivity(targetDir)
+	if syncErr != nil {
+		return nil, syncErr
+	}
+	defer releaseSync()
+
 	effTimeout := clampTimeout(opts.Timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 	defer cancel()
+	unregisterCancel := m.registerSyncCancel(cancel)
+	defer unregisterCancel()
 
 	taskID := fmt.Sprintf("clone-%d", m.seq.Add(1))
 	slog.Debug("cloning repository on control plane",
@@ -518,21 +530,42 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	}, nil
 }
 
-func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) error {
+// cloneLockFileMu serializes in-process lock file inspection, stale-lock reclamation,
+// and owner-checked release so concurrent CloneRepo calls cannot race between Stat and Rename.
+var cloneLockFileMu sync.Mutex
+
+func newCloneLockToken() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("pid-%d-%d", os.Getpid(), time.Now().UnixNano())
+}
+
+func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) (string, error) {
+	cloneLockFileMu.Lock()
+	defer cloneLockFileMu.Unlock()
+
+	token := newCloneLockToken()
 	createLock := func() error {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return err
+		}
+		if _, writeErr := f.WriteString(token); writeErr != nil {
+			_ = f.Close()
+			_ = os.Remove(lockPath)
+			return writeErr
 		}
 		return f.Close()
 	}
 
 	err := createLock()
 	if err == nil {
-		return nil
+		return token, nil
 	}
 	if !os.IsExist(err) {
-		return fmt.Errorf("acquire clone lock for %q: %w", projectID, err)
+		return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, err)
 	}
 
 	// Lock already exists: check if it is stale (e.g. left behind by a crashed process)
@@ -541,34 +574,54 @@ func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) erro
 		info, statErr := os.Stat(lockPath)
 		if os.IsNotExist(statErr) {
 			if retryErr := createLock(); retryErr == nil {
-				return nil
+				return token, nil
 			} else if !os.IsExist(retryErr) {
-				return fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+				return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
 			}
-			return fmt.Errorf("a clone for %q is already in progress", projectID)
+			return "", fmt.Errorf("a clone for %q is already in progress", projectID)
 		}
 		if statErr == nil {
 			age := time.Since(info.ModTime())
 			if age > staleAfter {
-				slog.Warn("removing stale clone lock file",
-					"project", projectID,
-					"lock_path", lockPath,
-					"age", age.Round(time.Second).String(),
-					"max_bg_timeout", staleAfter.String(),
-				)
-				_ = os.Remove(lockPath)
-				if retryErr := createLock(); retryErr == nil {
-					return nil
-				} else if !os.IsExist(retryErr) {
-					return fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+				// Atomically claim the stale lock via Rename so concurrent callers
+				// cannot unlink a fresh lock created by another winner.
+				stalePath := lockPath + ".stale." + token
+				if renameErr := os.Rename(lockPath, stalePath); renameErr == nil {
+					slog.Warn("removing stale clone lock file",
+						"project", projectID,
+						"lock_path", lockPath,
+						"age", age.Round(time.Second).String(),
+						"max_bg_timeout", staleAfter.String(),
+					)
+					_ = os.Remove(stalePath)
+					if retryErr := createLock(); retryErr == nil {
+						return token, nil
+					} else if !os.IsExist(retryErr) {
+						return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+					}
 				}
 			}
 		}
 	}
-	return fmt.Errorf("a clone for %q is already in progress", projectID)
+	return "", fmt.Errorf("a clone for %q is already in progress", projectID)
 }
 
-func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath string, args []string, timeout time.Duration) (*CloneRepoResult, error) {
+func releaseCloneLock(lockPath, token string) {
+	if lockPath == "" || token == "" {
+		return
+	}
+	cloneLockFileMu.Lock()
+	defer cloneLockFileMu.Unlock()
+	data, err := os.ReadFile(lockPath)
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(string(data)) == token {
+		_ = os.Remove(lockPath)
+	}
+}
+
+func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath, lockToken string, args []string, timeout time.Duration) (*CloneRepoResult, error) {
 	commitBG, releaseBG, err := m.reserveBGSlot(targetDir, nil)
 	if err != nil {
 		return nil, err
@@ -652,7 +705,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 
 	if err := commitBG(id, bt); err != nil {
 		_ = os.RemoveAll(targetDir)
-		_ = os.Remove(lockPath)
+		releaseCloneLock(lockPath, lockToken)
 		return nil, err
 	}
 
@@ -662,7 +715,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 		if bt.snapshot().Status != BGStatusCompleted {
 			_ = os.RemoveAll(targetDir)
 		}
-		_ = os.Remove(lockPath)
+		releaseCloneLock(lockPath, lockToken)
 	}()
 
 	return &CloneRepoResult{

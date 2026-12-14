@@ -95,6 +95,12 @@ func ValidateDevContainerConfig(workspaceFolder string) error {
 	if err := validateMounts(cfg["mounts"], resolvedFolder); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
 	}
+	if err := validateWorkspaceMount(cfg["workspaceMount"], resolvedFolder); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateBuildPaths(cfg, dcDirResolved, resolvedFolder); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
 	return nil
 }
 
@@ -346,6 +352,74 @@ func validateMounts(raw any, workspaceFolder string) error {
 	return nil
 }
 
+func validateWorkspaceMount(raw any, workspaceFolder string) error {
+	if raw == nil {
+		return nil
+	}
+	spec, ok := raw.(string)
+	if !ok {
+		return errors.New("workspaceMount must be a string")
+	}
+	if err := validateMountString(spec, workspaceFolder); err != nil {
+		return fmt.Errorf("workspaceMount: %w", err)
+	}
+	return nil
+}
+
+func validateBuildPaths(cfg map[string]any, dcDirResolved, workspaceFolder string) error {
+	checkRelPath := func(raw any, field string) error {
+		if raw == nil {
+			return nil
+		}
+		s, ok := raw.(string)
+		if !ok {
+			return fmt.Errorf("%s must be a string", field)
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil
+		}
+		if strings.HasPrefix(s, "${") || strings.HasPrefix(s, "$") {
+			return fmt.Errorf("%s %q must not use dynamic environment-variable paths", field, s)
+		}
+		var candidate string
+		if filepath.IsAbs(s) {
+			candidate = filepath.Clean(s)
+		} else {
+			candidate = filepath.Clean(filepath.Join(dcDirResolved, filepath.FromSlash(s)))
+		}
+		resolved := evalSymlinksBestEffort(candidate)
+		rel, err := filepath.Rel(workspaceFolder, resolved)
+		if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("%s %q resolves outside workspace root %q", field, s, workspaceFolder)
+		}
+		return nil
+	}
+
+	if err := checkRelPath(cfg["dockerFile"], "dockerFile"); err != nil {
+		return err
+	}
+	if err := checkRelPath(cfg["context"], "context"); err != nil {
+		return err
+	}
+	if rawBuild, ok := cfg["build"]; ok && rawBuild != nil {
+		buildMap, ok := rawBuild.(map[string]any)
+		if !ok {
+			return errors.New("build must be an object")
+		}
+		if err := checkRelPath(buildMap["dockerfile"], "build.dockerfile"); err != nil {
+			return err
+		}
+		if err := checkRelPath(buildMap["dockerFile"], "build.dockerFile"); err != nil {
+			return err
+		}
+		if err := checkRelPath(buildMap["context"], "build.context"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func validateMountString(spec, workspaceFolder string) error {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" {
@@ -451,13 +525,19 @@ func resolveMountHostPath(source, workspaceFolder string) (string, error) {
 	}
 	switch {
 	case strings.HasPrefix(s, "${localWorkspaceFolder}"):
-		s = strings.TrimPrefix(s, "${localWorkspaceFolder}")
-		s = strings.TrimPrefix(s, "/")
-		return evalSymlinksBestEffort(filepath.Join(workspaceFolder, filepath.FromSlash(s))), nil
+		rest := strings.TrimPrefix(s, "${localWorkspaceFolder}")
+		if rest != "" && !strings.HasPrefix(rest, "/") {
+			return "", errors.New("${localWorkspaceFolder} must be followed by '/' or end of path")
+		}
+		rest = strings.TrimPrefix(rest, "/")
+		return evalSymlinksBestEffort(filepath.Join(workspaceFolder, filepath.FromSlash(rest))), nil
 	case strings.HasPrefix(s, "${workspaceFolder}"):
-		s = strings.TrimPrefix(s, "${workspaceFolder}")
-		s = strings.TrimPrefix(s, "/")
-		return evalSymlinksBestEffort(filepath.Join(workspaceFolder, filepath.FromSlash(s))), nil
+		rest := strings.TrimPrefix(s, "${workspaceFolder}")
+		if rest != "" && !strings.HasPrefix(rest, "/") {
+			return "", errors.New("${workspaceFolder} must be followed by '/' or end of path")
+		}
+		rest = strings.TrimPrefix(rest, "/")
+		return evalSymlinksBestEffort(filepath.Join(workspaceFolder, filepath.FromSlash(rest))), nil
 	case strings.HasPrefix(s, "${") || strings.HasPrefix(s, "$"):
 		return "", errors.New("dynamic environment-variable host paths are not allowed")
 	case strings.HasPrefix(s, "~"):

@@ -189,11 +189,17 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 	target := "."
 	trimmedSub := strings.TrimSpace(subDir)
 	if trimmedSub != "" {
+		if hasHiddenPathSegment(trimmedSub) {
+			return nil, fmt.Errorf("sub_dir %q must not reference hidden dot-prefixed paths", subDir)
+		}
 		target = trimmedSub
 	}
 	resolved, err := inboxGuard.ResolveDir(target)
 	if err != nil {
 		return nil, err
+	}
+	if relSub, relErr := filepath.Rel(inboxGuard.Root(), resolved); relErr == nil && relSub != "." && hasHiddenPathSegment(relSub) {
+		return nil, fmt.Errorf("sub_dir %q must not reference hidden dot-prefixed paths", subDir)
 	}
 
 	if maxDepth <= 0 {
@@ -304,6 +310,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if trimmedSrc == "" || trimmedSrc == "." {
 		return nil, errors.New("source asset path cannot be empty")
 	}
+	if hasHiddenPathSegment(trimmedSrc) {
+		return nil, fmt.Errorf("source asset %q must not reference hidden dot-prefixed paths", source)
+	}
 	if isPartialSyncFile(filepath.Base(trimmedSrc)) {
 		return nil, fmt.Errorf("source asset %q is an in-flight partial sync file", source)
 	}
@@ -331,6 +340,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	srcResolved, err := inboxGuard.Resolve(trimmedSrc)
 	if err != nil {
 		return nil, fmt.Errorf("resolve inbox source %q: %w", source, err)
+	}
+	if relSrc, relErr := filepath.Rel(inboxGuard.Root(), srcResolved); relErr == nil && hasHiddenPathSegment(relSrc) {
+		return nil, fmt.Errorf("source asset %q must not reference hidden dot-prefixed paths", source)
 	}
 	srcStat, err := os.Stat(srcResolved)
 	if err != nil {
@@ -1140,6 +1152,19 @@ func extractJSONErrorMessage(body []byte) string {
 		return strings.TrimSpace(errVal)
 	}
 	return ""
+}
+
+func hasHiddenPathSegment(raw string) bool {
+	slashed := filepath.ToSlash(strings.TrimSpace(raw))
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
 }
 
 func isPartialSyncFile(name string) bool {

@@ -96,15 +96,18 @@ type Manager struct {
 	credentials       *ControlCredentials
 	allowedCloneHosts []string
 
-	mu             sync.Mutex
-	tasks          map[string]*bgTask
-	activeSync     map[string]int
-	pendingBG      int
-	pendingBGRoots map[string]int
-	notifier       notify.Notifier
-	shuttingDown   bool
-	notifyWG       sync.WaitGroup
-	seq            atomic.Uint64
+	mu              sync.Mutex
+	tasks           map[string]*bgTask
+	activeSync      map[string]int
+	activeLifecycle map[string]int
+	pendingBG       int
+	pendingBGRoots  map[string]int
+	syncCancels     map[uint64]context.CancelFunc
+	notifier        notify.Notifier
+	shuttingDown    bool
+	syncWG          sync.WaitGroup
+	notifyWG        sync.WaitGroup
+	seq             atomic.Uint64
 }
 
 type bgTask struct {
@@ -352,14 +355,16 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		limits.MaxBGTimeout = 4 * time.Hour
 	}
 	return &Manager{
-		guard:          guard,
-		router:         router,
-		output:         output,
-		limits:         limits,
-		controlPolicy:  compileControlCLIPolicy(limits.ControlCLI),
-		tasks:          make(map[string]*bgTask),
-		activeSync:     make(map[string]int),
-		pendingBGRoots: make(map[string]int),
+		guard:           guard,
+		router:          router,
+		output:          output,
+		limits:          limits,
+		controlPolicy:   compileControlCLIPolicy(limits.ControlCLI),
+		tasks:           make(map[string]*bgTask),
+		activeSync:      make(map[string]int),
+		activeLifecycle: make(map[string]int),
+		pendingBGRoots:  make(map[string]int),
+		syncCancels:     make(map[uint64]context.CancelFunc),
 	}
 }
 
@@ -459,6 +464,11 @@ func (m *Manager) ActiveRepoRoots() map[string]struct{} {
 			active[repoRoot] = struct{}{}
 		}
 	}
+	for repoRoot, count := range m.activeLifecycle {
+		if count > 0 {
+			active[repoRoot] = struct{}{}
+		}
+	}
 	for repoRoot, count := range m.pendingBGRoots {
 		if count > 0 {
 			active[repoRoot] = struct{}{}
@@ -486,7 +496,7 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 		return nil, false, errors.New("task manager is shutting down")
 	}
 	if key != "" {
-		if m.activeSync[key] > 0 || m.pendingBGRoots[key] > 0 {
+		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.pendingBGRoots[key] > 0 {
 			m.mu.Unlock()
 			return nil, true, nil
 		}
@@ -528,21 +538,62 @@ func (m *Manager) beginSyncActivity(repoRoot string) (func(), error) {
 		m.mu.Unlock()
 		return nil, errors.New("task manager is shutting down")
 	}
+	if repoRoot != "" && m.activeLifecycle[repoRoot] > 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cannot execute command while a Dev Container lifecycle operation is in progress for %q", repoRoot)
+	}
 	if m.activeSync == nil {
 		m.activeSync = make(map[string]int)
 	}
-	m.activeSync[repoRoot]++
+	if repoRoot != "" {
+		m.activeSync[repoRoot]++
+	}
+	m.syncWG.Add(1)
 	m.mu.Unlock()
+	var once sync.Once
 	release := func() {
-		m.mu.Lock()
-		m.activeSync[repoRoot]--
-		if m.activeSync[repoRoot] <= 0 {
-			delete(m.activeSync, repoRoot)
-		}
-		m.mu.Unlock()
-		m.router.TouchDevContainerIfTracked(repoRoot)
+		once.Do(func() {
+			defer m.syncWG.Done()
+			if repoRoot != "" {
+				m.mu.Lock()
+				m.activeSync[repoRoot]--
+				if m.activeSync[repoRoot] <= 0 {
+					delete(m.activeSync, repoRoot)
+				}
+				m.mu.Unlock()
+				m.router.TouchDevContainerIfTracked(repoRoot)
+			}
+		})
 	}
 	return release, nil
+}
+
+// registerSyncCancel registers an in-flight synchronous command's cancel function so
+// Manager.Shutdown() can terminate running synchronous commands promptly.
+func (m *Manager) registerSyncCancel(cancel context.CancelFunc) func() {
+	if cancel == nil {
+		return func() {}
+	}
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		cancel()
+		return func() {}
+	}
+	if m.syncCancels == nil {
+		m.syncCancels = make(map[uint64]context.CancelFunc)
+	}
+	id := m.seq.Add(1)
+	m.syncCancels[id] = cancel
+	m.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			delete(m.syncCancels, id)
+			m.mu.Unlock()
+		})
+	}
 }
 
 // TouchActivity refreshes the idle timestamp of an already-tracked Dev Container when
@@ -624,6 +675,8 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 	defer cancel()
+	unregisterCancel := m.registerSyncCancel(cancel)
+	defer unregisterCancel()
 
 	taskID := fmt.Sprintf("cli-%d", m.seq.Add(1))
 	if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
@@ -803,6 +856,8 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 	defer cancel()
+	unregisterCancel := m.registerSyncCancel(cancel)
+	defer unregisterCancel()
 
 	taskID := fmt.Sprintf("sync-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", taskID, time.Now().UnixNano())
@@ -969,7 +1024,12 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, nil)
+	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
+		if m.activeLifecycle[repoRoot] > 0 {
+			return fmt.Errorf("cannot start background task for %q while a Dev Container lifecycle operation is in progress", project)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1476,7 +1536,8 @@ func (m *Manager) ListBG() []BGTaskInfo {
 	return list
 }
 
-// Shutdown terminates all running background tasks cleanly and waits briefly for in-flight notifications.
+// Shutdown terminates all running background and in-flight synchronous tasks cleanly
+// and waits briefly for in-flight notifications.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	m.shuttingDown = true
@@ -1489,12 +1550,26 @@ func (m *Manager) Shutdown() {
 			ids = append(ids, id)
 		}
 	}
+	syncCancels := make([]context.CancelFunc, 0, len(m.syncCancels))
+	for id, cancelFn := range m.syncCancels {
+		syncCancels = append(syncCancels, cancelFn)
+		delete(m.syncCancels, id)
+	}
 	m.mu.Unlock()
+
+	for _, cancelFn := range syncCancels {
+		cancelFn()
+	}
 
 	// Kill running tasks concurrently: KillBG waits up to 3s per task for its process
 	// group to exit, so serializing N tasks could block Shutdown for N*3s and exceed
-	// the 10s HTTP server drain window. Bound the whole phase by a single 4s budget.
+	// the 10s HTTP server drain window. Bound the whole phase (BG + sync drain) by 4s.
 	var killWG sync.WaitGroup
+	killWG.Add(1)
+	go func() {
+		defer killWG.Done()
+		m.syncWG.Wait()
+	}()
 	for _, id := range ids {
 		killWG.Add(1)
 		go func(id string) {
@@ -1699,6 +1774,111 @@ func (m *Manager) reserveBGSlot(repoRoot string, extraCheckLocked func() error) 
 		return nil
 	}
 	return commit, release, nil
+}
+
+// reserveDevContainerLifecycleBGSlot atomically checks that no sync, BG, or lifecycle
+// operation is active on repoRoot, reserves a BG slot, and marks repoRoot as undergoing
+// a Dev Container lifecycle operation until either release() (on startup failure) or
+// releaseLifecycle() (on task completion/abort) is called.
+func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act string) (commit func(id string, bt *bgTask) error, release func(), releaseLifecycle func(), err error) {
+	trimmedRoot := strings.TrimSpace(repoRoot)
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, nil, nil, errors.New("task manager is shutting down")
+	}
+	if trimmedRoot != "" {
+		if m.activeLifecycle[trimmedRoot] > 0 || m.activeSync[trimmedRoot] > 0 || m.pendingBGRoots[trimmedRoot] > 0 {
+			m.mu.Unlock()
+			return nil, nil, nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
+		}
+		for _, t := range m.tasks {
+			t.mu.Lock()
+			busy := t.info.Status == BGStatusRunning && t.repoRoot == trimmedRoot
+			t.mu.Unlock()
+			if busy {
+				m.mu.Unlock()
+				return nil, nil, nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
+			}
+		}
+	}
+	active := 0
+	for _, t := range m.tasks {
+		t.mu.Lock()
+		if t.info.Status == BGStatusRunning {
+			active++
+		}
+		t.mu.Unlock()
+	}
+	if m.limits.MaxBGTasks > 0 && active+m.pendingBG >= m.limits.MaxBGTasks {
+		m.mu.Unlock()
+		return nil, nil, nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+	}
+	m.pendingBG++
+	if trimmedRoot != "" {
+		if m.pendingBGRoots == nil {
+			m.pendingBGRoots = make(map[string]int)
+		}
+		m.pendingBGRoots[trimmedRoot]++
+		if m.activeLifecycle == nil {
+			m.activeLifecycle = make(map[string]int)
+		}
+		m.activeLifecycle[trimmedRoot]++
+	}
+	m.mu.Unlock()
+
+	var lifecycleOnce sync.Once
+	releaseLifecycle = func() {
+		lifecycleOnce.Do(func() {
+			if trimmedRoot == "" {
+				return
+			}
+			m.mu.Lock()
+			m.activeLifecycle[trimmedRoot]--
+			if m.activeLifecycle[trimmedRoot] <= 0 {
+				delete(m.activeLifecycle, trimmedRoot)
+			}
+			m.mu.Unlock()
+		})
+	}
+
+	settled := false
+	releaseLocked := func() {
+		if !settled {
+			m.pendingBG--
+			if trimmedRoot != "" {
+				m.pendingBGRoots[trimmedRoot]--
+				if m.pendingBGRoots[trimmedRoot] <= 0 {
+					delete(m.pendingBGRoots, trimmedRoot)
+				}
+			}
+			settled = true
+		}
+	}
+	release = func() {
+		m.mu.Lock()
+		wasUnsettled := !settled
+		releaseLocked()
+		m.mu.Unlock()
+		if wasUnsettled {
+			releaseLifecycle()
+		}
+	}
+	commit = func(id string, bt *bgTask) error {
+		m.mu.Lock()
+		releaseLocked()
+		if m.shuttingDown {
+			m.mu.Unlock()
+			abortUnregisteredBGTask(bt)
+			releaseLifecycle()
+			return errors.New("task manager is shutting down")
+		}
+		m.tasks[id] = bt
+		m.pruneFinishedLocked()
+		m.mu.Unlock()
+		return nil
+	}
+	return commit, release, releaseLifecycle, nil
 }
 
 // setEnvPairs returns a copy of env with each key in pairs replaced (or appended)

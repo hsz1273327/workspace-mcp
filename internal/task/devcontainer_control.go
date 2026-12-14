@@ -264,20 +264,7 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, timeout time.Duration) (*DevContainerControlResult, error) {
 	rebuild := act == "rebuild"
 
-	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
-		if m.activeSync[repoRoot] > 0 || m.pendingBGRoots[repoRoot] > 0 {
-			return fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
-		}
-		for _, t := range m.tasks {
-			t.mu.Lock()
-			busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot
-			t.mu.Unlock()
-			if busy {
-				return fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
-			}
-		}
-		return nil
-	})
+	commitBG, releaseBG, releaseLifecycle, err := m.reserveDevContainerLifecycleBGSlot(repoRoot, project, act)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +312,9 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		if logFile != nil {
 			_ = logFile.Close()
 		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
+		}
 		if errors.Is(err, exec.ErrNotFound) {
 			missing := missingToolName(err, m.router.DevContainerCLI())
 			missingErr := fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", missing, err)
@@ -358,6 +348,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		logFile:  logFile,
 		doneCh:   make(chan struct{}),
 		onComplete: func(status BGStatus) {
+			defer releaseLifecycle()
 			if status == BGStatusCompleted {
 				m.router.MarkDevContainerTracked(repoRoot)
 			}

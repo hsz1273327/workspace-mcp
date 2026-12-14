@@ -331,14 +331,17 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 	if err != nil {
 		return nil, err
 	}
-	stat, err := os.Stat(resolved)
+	preStat, err := os.Stat(resolved)
 	if err != nil {
 		return nil, fmt.Errorf("stat file %q: %w", target, err)
 	}
-	if stat.IsDir() {
+	if preStat.IsDir() {
 		return nil, fmt.Errorf("path %q is a directory", target)
 	}
-	if stat.Size() > maxReadSourceFileBytes {
+	if !preStat.Mode().IsRegular() {
+		return nil, fmt.Errorf("path %q is not a regular file", target)
+	}
+	if preStat.Size() > maxReadSourceFileBytes {
 		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
 	}
 
@@ -358,7 +361,22 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 	}
 	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
+	fdStat, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat opened file %q: %w", target, err)
+	}
+	if fdStat.IsDir() {
+		return nil, fmt.Errorf("path %q is a directory", target)
+	}
+	if !fdStat.Mode().IsRegular() {
+		return nil, fmt.Errorf("path %q is not a regular file", target)
+	}
+	if fdStat.Size() > maxReadSourceFileBytes {
+		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
+	}
+
+	limited := &io.LimitedReader{R: f, N: maxReadSourceFileBytes + 1}
+	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 
 	var out strings.Builder
@@ -395,6 +413,9 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan file %q: %w", target, err)
+	}
+	if limited.N == 0 {
+		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
 	}
 
 	rel, err := filepath.Rel(s.guard.Root(), resolved)

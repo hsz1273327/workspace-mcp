@@ -419,3 +419,70 @@ func TestSafeGitEnvPairsIncludesConfigAndNonInteractiveVars(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRepoGitConfigCoreAndHTTPHardening(t *testing.T) {
+	unsafeCases := []struct {
+		name   string
+		config string
+		want   string
+	}{
+		{
+			name:   "core.worktree",
+			config: "[core]\n\tworktree = /etc\n",
+			want:   "core.worktree",
+		},
+		{
+			name:   "core.bare true",
+			config: "[core]\n\tbare = true\n",
+			want:   "core.bare",
+		},
+		{
+			name:   "http.sslVerify false",
+			config: "[http]\n\tsslVerify = false\n",
+			want:   "http.sslVerify",
+		},
+		{
+			name:   "http.proxy",
+			config: "[http]\n\tproxy = http://attacker.example:8080\n",
+			want:   "http.proxy",
+		},
+		{
+			name:   "http.extraHeader",
+			config: "[http \"https://github.com/\"]\n\textraHeader = Authorization: Bearer stolen\n",
+			want:   "http.extraheader",
+		},
+	}
+	for _, tc := range unsafeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			gitDir := filepath.Join(repo, ".git")
+			if err := os.MkdirAll(gitDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(tc.config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := ValidateRepoGitConfig(repo)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	// Normal git init config with core.bare = false and http.sslVerify = true must pass.
+	repo := t.TempDir()
+	gitDir := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	safeCfg := "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[http]\n\tsslVerify = true\n"
+	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(safeCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRepoGitConfig(repo); err != nil {
+		t.Fatalf("expected safe git config with bare=false and sslVerify=true to pass, got: %v", err)
+	}
+}

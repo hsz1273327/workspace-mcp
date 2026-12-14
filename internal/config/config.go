@@ -2185,6 +2185,12 @@ func validateClientRBACConfig(c BuiltinOAuthClientConfig, fieldPrefix string) er
 		if (t == "export_asset" || t == "sync_outbox") && !c.AllowSharedSpaceWrite {
 			return fmt.Errorf("%s.allowed_tools entry %q requires allow_shared_space_write=true", fieldPrefix, t)
 		}
+		if t == "review_code" && !c.AllowSubagentReview {
+			return fmt.Errorf("%s.allowed_tools entry %q requires allow_subagent_review=true", fieldPrefix, t)
+		}
+		if t == "dispatch_subagent" && !c.AllowSubagentDispatch {
+			return fmt.Errorf("%s.allowed_tools entry %q requires allow_subagent_dispatch=true", fieldPrefix, t)
+		}
 		allowedCount++
 	}
 	if role != "" && allowedCount > 0 {

@@ -440,3 +440,57 @@ func TestRouterRefusesMidSessionDirectToDevContainerUpgrade(t *testing.T) {
 		t.Fatalf("expected explicit devcontainer override to allow config, got %v", err)
 	}
 }
+
+func TestValidateDevContainerConfigWorkspaceMountBuildAndPrefixBoundary(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name:    "workspaceMount docker socket",
+			content: `{"image":"debian:bookworm-slim","workspaceMount":"source=/var/run/docker.sock,target=/workspace,type=bind"}`,
+			want:    "docker socket",
+		},
+		{
+			name:    "workspaceMount outside workspace",
+			content: `{"image":"debian:bookworm-slim","workspaceMount":"source=/etc,target=/workspace,type=bind"}`,
+			want:    "outside the workspace root",
+		},
+		{
+			name:    "localWorkspaceFolder sibling prefix bypass",
+			content: `{"image":"debian:bookworm-slim","mounts":["source=${localWorkspaceFolder}sibling,target=/mnt,type=bind"]}`,
+			want:    "must be followed by",
+		},
+		{
+			name:    "build context outside workspace",
+			content: `{"build":{"dockerfile":"Dockerfile","context":"../.."}}`,
+			want:    "outside workspace root",
+		},
+		{
+			name:    "top-level dockerFile outside workspace",
+			content: `{"dockerFile":"../../Dockerfile","context":"."}`,
+			want:    "outside workspace root",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			writeDevContainerConfig(t, repo, tc.content)
+			err := ValidateDevContainerConfig(repo)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	// Valid workspaceMount referencing ${localWorkspaceFolder} must pass.
+	repo := t.TempDir()
+	writeDevContainerConfig(t, repo, `{"image":"debian:bookworm-slim","workspaceMount":"source=${localWorkspaceFolder},target=/workspaces/app,type=bind","build":{"dockerfile":"Dockerfile","context":"."}}`)
+	if err := ValidateDevContainerConfig(repo); err != nil {
+		t.Fatalf("expected valid workspaceMount and build paths to pass, got: %v", err)
+	}
+}

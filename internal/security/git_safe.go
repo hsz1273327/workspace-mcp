@@ -353,6 +353,32 @@ func scanGitConfigFile(cfgPath string) error {
 
 func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 	switch section {
+	case "core":
+		switch key {
+		case "worktree":
+			return "repo-local core.worktree can redirect git operations outside the validated workspace", true
+		case "bare":
+			cleanedVal := strings.ToLower(strings.Trim(val, " \t\"'"))
+			switch cleanedVal {
+			case "", "false", "0", "no", "off":
+				// Standard non-bare repository entry written by git init/clone.
+			default:
+				return "repo-local core.bare can alter git working-tree resolution", true
+			}
+		}
+	case "http":
+		switch key {
+		case "sslverify":
+			cleanedVal := strings.ToLower(strings.Trim(val, " \t\"'"))
+			switch cleanedVal {
+			case "true", "1", "yes", "on":
+				// Explicitly enabled TLS verification is safe.
+			default:
+				return "repo-local http.sslVerify can disable TLS certificate verification", true
+			}
+		case "proxy", "extraheader":
+			return "repo-local http." + key + " can redirect or tamper with control-plane HTTP requests", true
+		}
 	case "alias":
 		return "repo-local git aliases can execute arbitrary shell commands", true
 	case "filter":

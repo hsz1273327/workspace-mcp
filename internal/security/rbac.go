@@ -148,15 +148,15 @@ func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
 	if IsSharedSpaceWriteTool(trimmedTool) && !p.allowSharedSpaceWrite {
 		return false
 	}
-	if p.hasToolAllowlist {
-		_, allowed := p.allowedTools[trimmedTool]
-		return allowed
-	}
 	if trimmedTool == ToolReviewCode && !p.allowSubagentReview {
 		return false
 	}
 	if trimmedTool == ToolDispatchSubagent && !p.allowSubagentDispatch {
 		return false
+	}
+	if p.hasToolAllowlist {
+		_, allowed := p.allowedTools[trimmedTool]
+		return allowed
 	}
 	return true
 }

@@ -68,3 +68,40 @@ func TestRBACSubagentSwitchesAndSingleWriter(t *testing.T) {
 		t.Fatalf("expected single-writer violation, got %v", err)
 	}
 }
+
+func TestRBACAllowedToolsCannotBypassSubagentSwitches(t *testing.T) {
+	auth, err := NewClientAuthorizer(map[string]ClientPolicy{
+		"custom-ro": {
+			AllowedTools: []string{ToolReviewCode, "read_file"},
+		},
+		"custom-rw": {
+			AllowedTools: []string{ToolDispatchSubagent, "read_file"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClientAuthorizer failed: %v", err)
+	}
+	if auth.AllowTool("custom-ro", ToolReviewCode) {
+		t.Fatalf("allowed_tools must not bypass allow_subagent_review=false")
+	}
+	if auth.AllowTool("custom-rw", ToolDispatchSubagent) {
+		t.Fatalf("allowed_tools must not bypass allow_subagent_dispatch=false")
+	}
+
+	authWithFlags, err := NewClientAuthorizer(map[string]ClientPolicy{
+		"custom-rw": {
+			AllowedTools:          []string{ToolReviewCode, ToolDispatchSubagent, "read_file"},
+			AllowSubagentReview:   true,
+			AllowSubagentDispatch: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClientAuthorizer with flags failed: %v", err)
+	}
+	if !authWithFlags.AllowTool("custom-rw", ToolReviewCode) {
+		t.Fatalf("expected review_code allowed when both allowed_tools and allow_subagent_review are set")
+	}
+	if !authWithFlags.AllowTool("custom-rw", ToolDispatchSubagent) {
+		t.Fatalf("expected dispatch_subagent allowed when both allowed_tools and allow_subagent_dispatch are set")
+	}
+}

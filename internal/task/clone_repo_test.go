@@ -244,7 +244,7 @@ func TestCloneRepoStaleLockSelfHealing(t *testing.T) {
 	if err := os.WriteFile(lockFile, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := acquireCloneLock(lockFile, "github.com/org/stale-direct", time.Hour); err == nil || !strings.Contains(err.Error(), "already in progress") {
+	if _, err := acquireCloneLock(lockFile, "github.com/org/stale-direct", time.Hour); err == nil || !strings.Contains(err.Error(), "already in progress") {
 		t.Fatalf("expected fresh lock to reject acquireCloneLock, got: %v", err)
 	}
 
@@ -252,8 +252,12 @@ func TestCloneRepoStaleLockSelfHealing(t *testing.T) {
 	if err := os.Chtimes(lockFile, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
-	if err := acquireCloneLock(lockFile, "github.com/org/stale-direct", time.Hour); err != nil {
+	token, err := acquireCloneLock(lockFile, "github.com/org/stale-direct", time.Hour)
+	if err != nil {
 		t.Fatalf("expected stale lock to self-heal, got: %v", err)
+	}
+	if token == "" {
+		t.Fatalf("expected non-empty lock ownership token")
 	}
 	info, err := os.Stat(lockFile)
 	if err != nil {
@@ -262,7 +266,16 @@ func TestCloneRepoStaleLockSelfHealing(t *testing.T) {
 	if time.Since(info.ModTime()) > 30*time.Second {
 		t.Fatalf("expected healed lock file to have fresh mtime, got %v", info.ModTime())
 	}
-	_ = os.Remove(lockFile)
+	// Wrong token must NOT remove another owner's lock file.
+	releaseCloneLock(lockFile, "wrong-token")
+	if _, statErr := os.Stat(lockFile); statErr != nil {
+		t.Fatalf("releaseCloneLock with wrong token removed lock file: %v", statErr)
+	}
+	// Correct token removes the lock file.
+	releaseCloneLock(lockFile, token)
+	if _, statErr := os.Stat(lockFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected releaseCloneLock with matching token to remove lock file, got: %v", statErr)
+	}
 
 	// 2. End-to-end CloneRepoWithOptions: stale .clone.lock older than MaxBGTimeout is cleaned up
 	// so the clone proceeds past lock acquisition (reaching the existing-repo check) and cleans up the lock.
