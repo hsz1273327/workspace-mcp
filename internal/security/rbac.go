@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
 const (
@@ -141,12 +143,14 @@ func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
 	if _, denied := p.deniedTools[trimmedTool]; denied {
 		return false
 	}
+	// Shared-space write tools are default-deny and require explicit
+	// allow_shared_space_write=true even when named in allowed_tools.
+	if IsSharedSpaceWriteTool(trimmedTool) && !p.allowSharedSpaceWrite {
+		return false
+	}
 	if p.hasToolAllowlist {
 		_, allowed := p.allowedTools[trimmedTool]
 		return allowed
-	}
-	if IsSharedSpaceWriteTool(trimmedTool) && !p.allowSharedSpaceWrite {
-		return false
 	}
 	if trimmedTool == ToolReviewCode && !p.allowSubagentReview {
 		return false
@@ -176,6 +180,42 @@ func (p compiledClientPolicy) hasWriteCapability() bool {
 // configured per-client policies.
 type ClientAuthorizer struct {
 	policies map[string]compiledClientPolicy
+}
+
+// NewClientAuthorizerFromConfig builds a ClientAuthorizer from built-in OAuth per-client
+// RBAC configuration. It returns nil when no per-client policies are configured or when
+// authentication is disabled via local_dev_bypass.
+func NewClientAuthorizerFromConfig(cfg *config.Config) (*ClientAuthorizer, error) {
+	if cfg == nil || len(cfg.Auth.OAuth.Builtin.Clients) == 0 {
+		return nil, nil
+	}
+	if cfg.Auth.LocalDevBypass {
+		return nil, nil
+	}
+	authMode := strings.ToLower(strings.TrimSpace(cfg.Auth.Mode))
+	if authMode == "" {
+		authMode = "oauth"
+	}
+	provider := strings.ToLower(strings.TrimSpace(cfg.Auth.OAuth.Provider))
+	if provider == "" {
+		provider = "builtin"
+	}
+	if authMode != "oauth" || provider != "builtin" {
+		return nil, fmt.Errorf("per-client RBAC under auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q)", authMode, provider)
+	}
+	policies := make(map[string]ClientPolicy, len(cfg.Auth.OAuth.Builtin.Clients))
+	for rawID, c := range cfg.Auth.OAuth.Builtin.Clients {
+		policies[strings.TrimSpace(rawID)] = ClientPolicy{
+			Role:                  c.Role,
+			AllowedTools:          c.AllowedTools,
+			DeniedTools:           c.DeniedTools,
+			AllowedProjects:       c.AllowedProjects,
+			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
+			AllowSubagentReview:   c.AllowSubagentReview,
+			AllowSubagentDispatch: c.AllowSubagentDispatch,
+		}
+	}
+	return NewClientAuthorizer(policies)
 }
 
 // NewClientAuthorizer validates and compiles per-client authorization policies,

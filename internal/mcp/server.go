@@ -210,10 +210,8 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	}
 
 	readOnlyAnn := &sdkmcp.ToolAnnotations{ReadOnlyHint: true}
-	var hostAliases map[string]string
 	var assetsCfg config.AssetsConfig
 	if deps.Config != nil {
-		hostAliases = deps.Config.Workspace.HostAliases
 		assetsCfg = deps.Config.Assets
 	}
 
@@ -225,11 +223,11 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	}, nil)
 	if authz.Enabled() {
 		srv.AddReceivingMiddleware(
-			auditReceivingMiddleware(deps.Logger, deps.Workspace, deps.Tasks, hostAliases),
+			auditReceivingMiddleware(deps.Logger, deps.Workspace, deps.Tasks, deps.Config),
 			rbacReceivingMiddleware(authz),
 		)
 	} else {
-		srv.AddReceivingMiddleware(auditReceivingMiddleware(deps.Logger, deps.Workspace, deps.Tasks, hostAliases))
+		srv.AddReceivingMiddleware(auditReceivingMiddleware(deps.Logger, deps.Workspace, deps.Tasks, deps.Config))
 	}
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -257,19 +255,18 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Name:        "clone_repo",
 		Description: "Clone a remote Git repository into the canonical <host>/<owner>/<repo> workspace directory on the control plane (enforcing allowed_projects) and return its dot-free alias. Prefer passing URL-free provider+owner+repo (e.g. provider=github) to avoid host URL interception, and set background=true for large repos.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CloneRepoInput) (*sdkmcp.CallToolResult, any, error) {
-		cloneOpts := task.CloneRepoOptions{
-			URL:         in.URL,
-			Provider:    in.Provider,
-			Host:        in.Host,
-			Owner:       in.Owner,
-			Repo:        in.Repo,
-			Protocol:    in.Protocol,
-			Branch:      in.Branch,
-			Depth:       in.Depth,
-			Timeout:     time.Duration(in.TimeoutSec) * time.Second,
-			Background:  in.Background,
-			HostAliases: hostAliases,
-		}
+		cloneOpts := cloneOptionsFromConfig(deps.Config, task.CloneRepoOptions{
+			URL:        in.URL,
+			Provider:   in.Provider,
+			Host:       in.Host,
+			Owner:      in.Owner,
+			Repo:       in.Repo,
+			Protocol:   in.Protocol,
+			Branch:     in.Branch,
+			Depth:      in.Depth,
+			Timeout:    time.Duration(in.TimeoutSec) * time.Second,
+			Background: in.Background,
+		})
 		if projID, resolveErr := task.ResolveCloneProjectID(cloneOpts); resolveErr != nil {
 			return nil, nil, resolveErr
 		} else if err := authorizeProjectID(ctx, authz, projID); err != nil {
@@ -1047,51 +1044,23 @@ func jsonToolResult(v any) (*sdkmcp.CallToolResult, any, error) {
 	}, nil, nil
 }
 
+func cloneOptionsFromConfig(cfg *config.Config, opts task.CloneRepoOptions) task.CloneRepoOptions {
+	if cfg == nil {
+		return opts
+	}
+	opts.HostAliases = cfg.Workspace.HostAliases
+	opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, cfg.Workspace.AllowedCloneHosts...)
+	allowed, insecure := task.CloneHostsFromConfig(cfg.Credentials)
+	opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, allowed...)
+	opts.InsecureCloneHosts = append(opts.InsecureCloneHosts, insecure...)
+	return opts
+}
+
 func resolveAuthorizer(deps Dependencies) (*security.ClientAuthorizer, error) {
 	if deps.Authorizer != nil {
 		return deps.Authorizer, nil
 	}
-	if deps.Config == nil {
-		return nil, nil
-	}
-	// Local development bypass intentionally disables authentication (and therefore
-	// client identity), so per-client RBAC cannot be enforced.
-	if deps.Config.Auth.LocalDevBypass {
-		return nil, nil
-	}
-	if len(deps.Config.Auth.OAuth.Builtin.Clients) == 0 {
-		return nil, nil
-	}
-
-	// Defense in depth: Config.Validate rejects this combination, but NewServer may be
-	// constructed directly (e.g. in tests or embedded callers). Refuse to build an
-	// authorizer that would silently fail open for Cloudflare Access / external OAuth
-	// tokens, which carry no built-in OAuth client_id.
-	authMode := strings.ToLower(strings.TrimSpace(deps.Config.Auth.Mode))
-	if authMode == "" {
-		authMode = "oauth"
-	}
-	provider := strings.ToLower(strings.TrimSpace(deps.Config.Auth.OAuth.Provider))
-	if provider == "" {
-		provider = "builtin"
-	}
-	if authMode != "oauth" || provider != "builtin" {
-		return nil, fmt.Errorf("per-client RBAC under auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q)", authMode, provider)
-	}
-
-	policies := make(map[string]security.ClientPolicy, len(deps.Config.Auth.OAuth.Builtin.Clients))
-	for rawID, c := range deps.Config.Auth.OAuth.Builtin.Clients {
-		policies[strings.TrimSpace(rawID)] = security.ClientPolicy{
-			Role:                  c.Role,
-			AllowedTools:          c.AllowedTools,
-			DeniedTools:           c.DeniedTools,
-			AllowedProjects:       c.AllowedProjects,
-			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
-			AllowSubagentReview:   c.AllowSubagentReview,
-			AllowSubagentDispatch: c.AllowSubagentDispatch,
-		}
-	}
-	return security.NewClientAuthorizer(policies)
+	return security.NewClientAuthorizerFromConfig(deps.Config)
 }
 
 func rbacReceivingMiddleware(authz *security.ClientAuthorizer) sdkmcp.Middleware {

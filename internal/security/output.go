@@ -1,11 +1,14 @@
 package security
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -20,6 +23,10 @@ type OutputProcessor struct {
 	maxInlineBytes   int
 	redactKeys       []string
 	exactRedactNames map[string]struct{}
+
+	redactMu         sync.RWMutex
+	redactValues     []string
+	redactMaxValueLn int
 }
 
 // NewOutputProcessor creates an OutputProcessor.
@@ -57,6 +64,80 @@ func (p *OutputProcessor) AddExactRedactEnvNames(names ...string) {
 			p.exactRedactNames[trimmed] = struct{}{}
 		}
 	}
+}
+
+// AddRedactValues registers exact secret values (at least 6 bytes long) to scrub
+// from tool outputs and persisted task logs. It is safe for concurrent use.
+func (p *OutputProcessor) AddRedactValues(values ...string) {
+	if p == nil {
+		return
+	}
+	added := false
+	p.redactMu.Lock()
+	if p.redactValues == nil {
+		p.redactValues = make([]string, 0, len(values))
+	}
+	existing := make(map[string]struct{}, len(p.redactValues))
+	for _, v := range p.redactValues {
+		existing[v] = struct{}{}
+	}
+	for _, value := range values {
+		if len(value) < 6 {
+			continue
+		}
+		if _, ok := existing[value]; ok {
+			continue
+		}
+		existing[value] = struct{}{}
+		p.redactValues = append(p.redactValues, value)
+		added = true
+		if len(value) > p.redactMaxValueLn {
+			p.redactMaxValueLn = len(value)
+		}
+	}
+	if added {
+		sort.Slice(p.redactValues, func(i, j int) bool {
+			if len(p.redactValues[i]) != len(p.redactValues[j]) {
+				return len(p.redactValues[i]) > len(p.redactValues[j])
+			}
+			return p.redactValues[i] < p.redactValues[j]
+		})
+	}
+	p.redactMu.Unlock()
+}
+
+// RedactSecrets replaces all registered secret values in raw with [REDACTED].
+func (p *OutputProcessor) RedactSecrets(raw []byte) []byte {
+	if p == nil || len(raw) == 0 {
+		return raw
+	}
+	p.redactMu.RLock()
+	if len(p.redactValues) == 0 {
+		p.redactMu.RUnlock()
+		return raw
+	}
+	values := append([]string(nil), p.redactValues...)
+	p.redactMu.RUnlock()
+
+	out := raw
+	placeholder := []byte("[REDACTED]")
+	for _, secret := range values {
+		needle := []byte(secret)
+		if bytes.Contains(out, needle) {
+			out = bytes.ReplaceAll(out, needle, placeholder)
+		}
+	}
+	return out
+}
+
+// MaxRedactValueLen returns the longest registered secret value length in bytes.
+func (p *OutputProcessor) MaxRedactValueLen() int {
+	if p == nil {
+		return 0
+	}
+	p.redactMu.RLock()
+	defer p.redactMu.RUnlock()
+	return p.redactMaxValueLn
 }
 
 // CleanTerminalOutput strips ANSI CSI/OSC escape sequences, collapses carriage-return ('\r')
@@ -156,6 +237,7 @@ func (p *OutputProcessor) isSensitiveKey(upperName string) bool {
 // Process returns inline output bounded by maxInlineBytes. When output exceeds the limit,
 // the full output is written to logDir (if configured) and a head+tail summary is returned.
 func (p *OutputProcessor) Process(taskID string, raw []byte) (inline string, truncated bool, logPath string, err error) {
+	raw = p.RedactSecrets(raw)
 	if len(raw) <= p.maxInlineBytes {
 		return string(raw), false, "", nil
 	}
@@ -189,7 +271,12 @@ func (p *OutputProcessor) Process(taskID string, raw []byte) (inline string, tru
 		tailStart = headLen
 	}
 	omitted := tailStart - headLen
-	marker := fmt.Sprintf("\n... [%d bytes truncated; full log: %s (full log persisted on server; narrow command output if needed)] ...\n", omitted, logPath)
+	var marker string
+	if logPath != "" {
+		marker = fmt.Sprintf("\n... [%d bytes truncated; full log: %s (full log persisted on server; narrow command output if needed)] ...\n", omitted, logPath)
+	} else {
+		marker = fmt.Sprintf("\n... [%d bytes truncated; inline output limit reached and no task log was persisted; narrow command output or raise execution.max_inline_output_bytes] ...\n", omitted)
+	}
 	return string(raw[:headLen]) + marker + string(raw[tailStart:]), true, logPath, nil
 }
 

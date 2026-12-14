@@ -539,7 +539,7 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 	}
 
 	csrfCookie, err := r.Cookie(builtinCSRFCookieName)
-	if err != nil || csrfForm == "" || subtle.ConstantTimeCompare([]byte(csrfCookie.Value), []byte(csrfForm)) != 1 {
+	if err != nil || csrfForm == "" || !constantTimeSecretEqual(csrfCookie.Value, csrfForm) {
 		newCSRF, _ := s.issueCSRFCookie(w)
 		s.renderAuthorizePage(w, http.StatusForbidden, authorizeTemplateData{
 			ClientID:            clientID,
@@ -701,7 +701,7 @@ func (s *BuiltinOAuthServer) hasConfidentialClient() bool {
 func (s *BuiltinOAuthServer) findClient(clientID string) *registeredOAuthClient {
 	var matched *registeredOAuthClient
 	for _, c := range s.clients {
-		if subtle.ConstantTimeCompare([]byte(clientID), []byte(c.clientID)) == 1 {
+		if constantTimeSecretEqual(clientID, c.clientID) {
 			matched = c
 		}
 	}
@@ -736,7 +736,7 @@ func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, e
 		if client == nil {
 			return "", errors.New("invalid client credentials")
 		}
-		if formID != "" && subtle.ConstantTimeCompare([]byte(formID), []byte(client.clientID)) != 1 {
+		if formID != "" && !constantTimeSecretEqual(formID, client.clientID) {
 			return "", errors.New("invalid client credentials")
 		}
 		if client.clientSecret != "" && !matchBasicCredential(basicPass, client.clientSecret) {
@@ -750,7 +750,7 @@ func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, e
 		return "", errors.New("invalid client credentials")
 	}
 	if client.clientSecret != "" {
-		if subtle.ConstantTimeCompare([]byte(formSecret), []byte(client.clientSecret)) != 1 {
+		if !constantTimeSecretEqual(formSecret, client.clientSecret) {
 			return "", errors.New("invalid client credentials")
 		}
 	}
@@ -759,11 +759,19 @@ func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, e
 
 func matchBasicCredential(raw, expected string) bool {
 	if decoded, err := url.QueryUnescape(raw); err == nil {
-		if subtle.ConstantTimeCompare([]byte(decoded), []byte(expected)) == 1 {
+		if constantTimeSecretEqual(decoded, expected) {
 			return true
 		}
 	}
-	return subtle.ConstantTimeCompare([]byte(raw), []byte(expected)) == 1
+	return constantTimeSecretEqual(raw, expected)
+}
+
+// constantTimeSecretEqual compares arbitrary-length secret strings via fixed-size
+// SHA-256 digests so unequal input lengths do not leak through ConstantTimeCompare timing.
+func constantTimeSecretEqual(a, b string) bool {
+	ah := sha256.Sum256([]byte(a))
+	bh := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ah[:], bh[:]) == 1
 }
 
 func (s *BuiltinOAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, clientID string) bool {
@@ -1358,7 +1366,7 @@ func (s *BuiltinOAuthServer) saveStateFileLocked() error {
 func verifyPKCES256(verifier, expectedChallenge string) bool {
 	sum := sha256.Sum256([]byte(verifier))
 	computed := base64.RawURLEncoding.EncodeToString(sum[:])
-	return subtle.ConstantTimeCompare([]byte(computed), []byte(expectedChallenge)) == 1
+	return constantTimeSecretEqual(computed, expectedChallenge)
 }
 
 // verifyPassword validates candidate against configured adminPassword in constant time.
@@ -1400,7 +1408,7 @@ func verifyPassword(candidate, configured string) bool {
 		return subtle.ConstantTimeCompare(sum[:], expectedBytes) == 1
 	}
 
-	return subtle.ConstantTimeCompare([]byte(candidate), []byte(configured)) == 1
+	return constantTimeSecretEqual(candidate, configured)
 }
 
 // pbkdf2SHA256 implements RFC 2898 PBKDF2-HMAC-SHA256 using only Go stdlib.

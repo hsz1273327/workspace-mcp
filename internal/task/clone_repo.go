@@ -10,10 +10,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
@@ -27,23 +29,260 @@ var builtinProviderHosts = map[string]string{
 	"bitbucket": "bitbucket.org",
 	"bb":        "bitbucket.org",
 	"codeberg":  "codeberg.org",
+	"gitea":     "gitea.com",
+}
+
+var builtinCloneHosts = map[string]struct{}{
+	"github.com":    {},
+	"gitlab.com":    {},
+	"bitbucket.org": {},
+	"codeberg.org":  {},
+	"gitea.com":     {},
+}
+
+type cloneHostPolicy struct {
+	allowed  map[string]struct{}
+	insecure map[string]struct{}
+}
+
+func newCloneHostSet(extra ...string) map[string]struct{} {
+	set := make(map[string]struct{}, len(builtinCloneHosts)+len(extra)+3)
+	for host := range builtinCloneHosts {
+		set[host] = struct{}{}
+	}
+	for _, host := range []string{"localhost", "127.0.0.1", "::1"} {
+		set[host] = struct{}{}
+	}
+	for _, host := range extra {
+		addCloneHostVariants(set, host)
+	}
+	return set
+}
+
+func mapCloneHostSetKeys(set map[string]struct{}) []string {
+	out := make([]string, 0, len(set))
+	for host := range set {
+		out = append(out, host)
+	}
+	return out
+}
+
+func addCloneHostVariants(set map[string]struct{}, raw string) {
+	if set == nil {
+		return
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return
+	}
+	if strings.Contains(trimmed, "://") {
+		if u, err := url.Parse(trimmed); err == nil && strings.TrimSpace(u.Host) != "" {
+			trimmed = strings.ToLower(strings.TrimSpace(u.Host))
+		}
+	}
+	full, hostOnly := splitHostVariants(trimmed)
+	if full != "" {
+		set[full] = struct{}{}
+	}
+	if hostOnly != "" {
+		set[hostOnly] = struct{}{}
+	}
+}
+
+func splitHostVariants(raw string) (full, hostOnly string) {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	if h == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(h, "[") {
+		if end := strings.IndexByte(h, ']'); end > 0 {
+			ip := h[1:end]
+			if rest := h[end+1:]; strings.HasPrefix(rest, ":") && len(rest) > 1 {
+				return h, ip
+			}
+			return ip, ip
+		}
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil && host != "" {
+		return h, strings.Trim(host, "[]")
+	}
+	if net.ParseIP(h) != nil {
+		return h, strings.Trim(h, "[]")
+	}
+	return h, strings.Trim(h, "[]")
+}
+
+func hostWithoutPort(raw string) string {
+	_, hostOnly := splitHostVariants(raw)
+	return hostOnly
+}
+
+func isLoopbackCloneHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func newCloneHostPolicy(allowedHosts, insecureHosts []string) cloneHostPolicy {
+	allowed := newCloneHostSet(allowedHosts...)
+	insecure := make(map[string]struct{}, len(insecureHosts))
+	for _, host := range insecureHosts {
+		addCloneHostVariants(insecure, host)
+	}
+	return cloneHostPolicy{allowed: allowed, insecure: insecure}
+}
+
+func cloneHostPolicyFromOptions(opts CloneRepoOptions) cloneHostPolicy {
+	allowed := make([]string, 0, len(opts.AllowedCloneHosts)+len(opts.HostAliases))
+	allowed = append(allowed, opts.AllowedCloneHosts...)
+	for _, target := range opts.HostAliases {
+		allowed = append(allowed, target)
+	}
+	insecure := append([]string(nil), opts.InsecureCloneHosts...)
+	return newCloneHostPolicy(allowed, insecure)
+}
+
+func (p cloneHostPolicy) isAllowed(host, fullHost string) bool {
+	if isLoopbackCloneHost(host) {
+		return true
+	}
+	if p.allowed != nil {
+		full, hostOnly := splitHostVariants(fullHost)
+		if full != "" {
+			if _, ok := p.allowed[full]; ok {
+				return true
+			}
+		}
+		if hostOnly != "" {
+			if _, ok := p.allowed[hostOnly]; ok {
+				return true
+			}
+		}
+		h := strings.ToLower(strings.TrimSpace(host))
+		if _, ok := p.allowed[h]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (p cloneHostPolicy) isInsecure(host, fullHost string) bool {
+	if isLoopbackCloneHost(host) {
+		return true
+	}
+	if p.insecure == nil {
+		return false
+	}
+	full, hostOnly := splitHostVariants(fullHost)
+	if full != "" {
+		if _, ok := p.insecure[full]; ok {
+			return true
+		}
+	}
+	if hostOnly != "" {
+		if _, ok := p.insecure[hostOnly]; ok {
+			return true
+		}
+	}
+	_, hostOnly = splitHostVariants(host)
+	if hostOnly != "" {
+		if _, ok := p.insecure[hostOnly]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// CloneHostsFromConfig derives allowed and insecure clone host lists from credentials config
+// so pre-resolution callers (MCP server/review/audit) enforce the same policy as Manager.
+func CloneHostsFromConfig(cfg config.CredentialsConfig) (allowed, insecure []string) {
+	allowedSet := make(map[string]struct{})
+	insecureSet := make(map[string]struct{})
+	addAllowed := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		full, hostOnly := splitHostVariants(trimmed)
+		if full != "" {
+			allowedSet[full] = struct{}{}
+		}
+		if hostOnly != "" {
+			allowedSet[hostOnly] = struct{}{}
+		}
+	}
+	addInsecure := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		if strings.Contains(trimmed, "://") {
+			if u, err := url.Parse(trimmed); err == nil && strings.TrimSpace(u.Host) != "" {
+				trimmed = strings.ToLower(strings.TrimSpace(u.Host))
+			}
+		}
+		full, hostOnly := splitHostVariants(trimmed)
+		if full != "" {
+			allowedSet[full] = struct{}{}
+			insecureSet[full] = struct{}{}
+		}
+		if hostOnly != "" {
+			allowedSet[hostOnly] = struct{}{}
+			insecureSet[hostOnly] = struct{}{}
+		}
+	}
+	if gh := strings.TrimSpace(cfg.GitHub.Host); gh != "" {
+		addAllowed(gh)
+	}
+	for host := range cfg.Git.Hosts {
+		addAllowed(host)
+	}
+	for _, raw := range cfg.Git.InsecureURLs {
+		addInsecure(raw)
+	}
+	for _, gitea := range cfg.Gitea {
+		rawURL := strings.TrimSpace(gitea.URL)
+		if rawURL == "" {
+			continue
+		}
+		if u, err := url.Parse(rawURL); err == nil && strings.TrimSpace(u.Host) != "" {
+			addAllowed(u.Host)
+			if gitea.Insecure {
+				addInsecure(rawURL)
+			}
+		}
+	}
+	for host := range allowedSet {
+		allowed = append(allowed, host)
+	}
+	for host := range insecureSet {
+		insecure = append(insecure, host)
+	}
+	sort.Strings(allowed)
+	sort.Strings(insecure)
+	return allowed, insecure
 }
 
 // CloneRepoOptions configures a controlled control-plane git clone operation.
 // Callers may specify either URL-free structured fields (Provider/Host + Owner + Repo)
 // to avoid MCP host URL filtering, or a full remote URL for backward compatibility.
 type CloneRepoOptions struct {
-	URL         string
-	Provider    string
-	Host        string
-	Owner       string
-	Repo        string
-	Protocol    string // "https" (default) or "ssh"
-	Branch      string
-	Depth       int
-	Timeout     time.Duration
-	Background  bool
-	HostAliases map[string]string
+	URL                string
+	Provider           string
+	Host               string
+	Owner              string
+	Repo               string
+	Protocol           string // "https" (default) or "ssh"
+	Branch             string
+	Depth              int
+	Timeout            time.Duration
+	Background         bool
+	HostAliases        map[string]string
+	AllowedCloneHosts  []string
+	InsecureCloneHosts []string
 }
 
 // CloneRepoResult captures the outcome of a controlled control-plane git clone operation.
@@ -87,6 +326,15 @@ func ResolveCloneProjectID(opts CloneRepoOptions) (string, error) {
 // CloneRepoWithOptions clones a remote Git repository using either structured provider/owner/repo
 // parameters (URL-free) or a full URL, synchronously or as a tracked background task.
 func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOptions) (*CloneRepoResult, error) {
+	if m != nil {
+		if len(m.allowedCloneHosts) > 0 {
+			opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, m.allowedCloneHosts...)
+		}
+		if creds := m.controlCredentials(); creds != nil {
+			opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, creds.AllowedGitHosts()...)
+			opts.InsecureCloneHosts = append(opts.InsecureCloneHosts, creds.InsecureGitHosts()...)
+		}
+	}
 	cloneURL, projectID, err := resolveCloneTarget(opts)
 	if err != nil {
 		return nil, err
@@ -361,7 +609,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 	}
 
 	configureProcessGroup(cmd)
-	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, creds.RedactSecrets)
+	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, creds.RedactSecrets, creds.RedactMaxLen())
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
@@ -369,6 +617,9 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 		cancel()
 		if logFile != nil {
 			_ = logFile.Close()
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
 		}
 		if errors.Is(err, exec.ErrNotFound) {
 			missing := missingToolName(err, "git")
@@ -428,9 +679,10 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 }
 
 func resolveCloneTarget(opts CloneRepoOptions) (cloneURL, projectID string, err error) {
+	policy := cloneHostPolicyFromOptions(opts)
 	trimmedURL := strings.TrimSpace(opts.URL)
 	if trimmedURL != "" {
-		_, _, _, proj, parseErr := parseCanonicalCloneURL(trimmedURL)
+		_, _, _, proj, parseErr := parseCanonicalCloneURLWithPolicy(trimmedURL, policy)
 		if parseErr != nil {
 			return "", "", parseErr
 		}
@@ -483,7 +735,7 @@ func resolveCloneTarget(opts CloneRepoOptions) (cloneURL, projectID string, err 
 	}
 
 	// Re-validate synthesized URL through the canonical parser to keep invariants uniform.
-	_, _, _, proj, parseErr := parseCanonicalCloneURL(cloneURL)
+	_, _, _, proj, parseErr := parseCanonicalCloneURLWithPolicy(cloneURL, policy)
 	if parseErr != nil {
 		return "", "", parseErr
 	}
@@ -505,9 +757,15 @@ func resolveProviderHost(provider string, customAliases map[string]string) (stri
 	return "", false
 }
 
-// parseCanonicalCloneURL validates rawURL (supporting https://, http://, ssh://, and SCP-style
-// user@host:owner/repo.git) and extracts the canonical <host>/<owner>/<repo> segments.
+// parseCanonicalCloneURL validates rawURL using the default built-in/loopback clone host policy.
 func parseCanonicalCloneURL(rawURL string) (host, owner, repo, projectID string, err error) {
+	return parseCanonicalCloneURLWithPolicy(rawURL, newCloneHostPolicy(nil, nil))
+}
+
+// parseCanonicalCloneURLWithPolicy validates rawURL (supporting https://, http://, ssh://, and SCP-style
+// user@host:owner/repo.git) and extracts the canonical <host>/<owner>/<repo> segments while enforcing
+// plaintext-http and outbound host allowlist policy.
+func parseCanonicalCloneURLWithPolicy(rawURL string, policy cloneHostPolicy) (host, owner, repo, projectID string, err error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return "", "", "", "", errors.New("repository url cannot be empty")
@@ -520,12 +778,14 @@ func parseCanonicalCloneURL(rawURL string) (host, owner, repo, projectID string,
 	}
 
 	var pathPart string
+	scheme := ""
+	fullHost := ""
 	if strings.Contains(trimmed, "://") {
 		u, parseErr := url.Parse(trimmed)
 		if parseErr != nil {
 			return "", "", "", "", fmt.Errorf("invalid repository url: %w", parseErr)
 		}
-		scheme := strings.ToLower(u.Scheme)
+		scheme = strings.ToLower(u.Scheme)
 		switch scheme {
 		case "https", "http":
 			if u.User != nil {
@@ -544,6 +804,7 @@ func parseCanonicalCloneURL(rawURL string) (host, owner, repo, projectID string,
 		default:
 			return "", "", "", "", fmt.Errorf("unsupported repository url scheme %q (only https, http, ssh, or SCP-style git@host:owner/repo are allowed)", u.Scheme)
 		}
+		fullHost = strings.ToLower(strings.TrimSpace(u.Host))
 		host = strings.TrimSpace(u.Hostname())
 		pathPart = u.Path
 	} else {
@@ -562,11 +823,18 @@ func parseCanonicalCloneURL(rawURL string) (host, owner, repo, projectID string,
 			return "", "", "", "", fmt.Errorf("invalid repository user %q", userPart)
 		}
 		host = strings.TrimSpace(hostSpec[atIdx+1:])
+		fullHost = strings.ToLower(host)
 		pathPart = trimmed[colonIdx+1:]
 	}
 
 	if host == "" || host == "." || host == ".." || strings.HasPrefix(host, "-") || hasASCIIControl(host) || strings.ContainsAny(host, "/\\") {
 		return "", "", "", "", fmt.Errorf("invalid repository host %q", host)
+	}
+	if scheme == "http" && !isLoopbackCloneHost(host) && !policy.isInsecure(host, fullHost) {
+		return "", "", "", "", fmt.Errorf("plaintext http:// clone URLs are not allowed for host %q (use https://, loopback, or configure credentials.gitea/git insecure host)", host)
+	}
+	if !policy.isAllowed(host, fullHost) {
+		return "", "", "", "", fmt.Errorf("clone host %q is not allowed by allowed_clone_hosts or configured clone hosts", host)
 	}
 
 	cleanPath := strings.Trim(pathPart, "/")

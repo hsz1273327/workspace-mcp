@@ -88,12 +88,13 @@ type PollResult struct {
 
 // Manager coordinates synchronous and process-group-backed background command execution.
 type Manager struct {
-	guard         *security.PathGuard
-	router        *runtime.Router
-	output        *security.OutputProcessor
-	limits        Limits
-	controlPolicy *compiledControlCLIPolicy
-	credentials   *ControlCredentials
+	guard             *security.PathGuard
+	router            *runtime.Router
+	output            *security.OutputProcessor
+	limits            Limits
+	controlPolicy     *compiledControlCLIPolicy
+	credentials       *ControlCredentials
+	allowedCloneHosts []string
 
 	mu             sync.Mutex
 	tasks          map[string]*bgTask
@@ -119,19 +120,85 @@ type bgTask struct {
 	customCancel  func()
 	formatSummary func([]byte) string
 	onComplete    func(BGStatus)
+	flushFn       func()
 	mu            sync.Mutex
 	killRequested bool
 }
 
 // lockedBuffer is a thread-safe bounded sliding-window buffer that optionally tees
 // all output to a persistent log file so long-running tasks cannot OOM the server.
+const defaultRedactOverlapBytes = 256
+
+// streamRedactor performs overlap-aware redaction across arbitrary Write chunk
+// boundaries by retaining a tail of maxLen-1 bytes until more output arrives or Flush is called.
+type streamRedactor struct {
+	redact  func([]byte) []byte
+	maxLen  int
+	pending []byte
+}
+
+func newStreamRedactor(redact func([]byte) []byte, maxLen int) *streamRedactor {
+	if redact == nil {
+		return nil
+	}
+	if maxLen <= 0 {
+		maxLen = defaultRedactOverlapBytes
+	}
+	return &streamRedactor{redact: redact, maxLen: maxLen}
+}
+
+func (r *streamRedactor) write(p []byte, emit func([]byte)) {
+	if r == nil {
+		if len(p) > 0 {
+			emit(p)
+		}
+		return
+	}
+	if len(p) > 0 {
+		r.pending = append(r.pending, p...)
+	}
+	r.drain(emit, false)
+}
+
+func (r *streamRedactor) flush(emit func([]byte)) {
+	if r == nil {
+		return
+	}
+	r.drain(emit, true)
+}
+
+func (r *streamRedactor) drain(emit func([]byte), final bool) {
+	if len(r.pending) == 0 {
+		return
+	}
+	redacted := r.redact(r.pending)
+	if final || r.maxLen <= 1 {
+		if len(redacted) > 0 {
+			emit(redacted)
+		}
+		r.pending = nil
+		return
+	}
+	keep := r.maxLen - 1
+	if len(redacted) <= keep {
+		r.pending = append(r.pending[:0], redacted...)
+		return
+	}
+	emitLen := len(redacted) - keep
+	tail := append([]byte(nil), redacted[emitLen:]...)
+	if emitLen > 0 {
+		emit(redacted[:emitLen])
+	}
+	r.pending = tail
+}
+
 type lockedBuffer struct {
 	mu         sync.Mutex
 	data       []byte
 	baseOffset int64
 	maxBytes   int
 	logFile    *os.File
-	redact     func([]byte) []byte
+	redactor   *streamRedactor
 }
 
 func newLockedBuffer(maxBytes int, logFile *os.File) *lockedBuffer {
@@ -141,32 +208,62 @@ func newLockedBuffer(maxBytes int, logFile *os.File) *lockedBuffer {
 	}
 }
 
-func newLockedBufferWithRedactor(maxBytes int, logFile *os.File, redact func([]byte) []byte) *lockedBuffer {
-	return &lockedBuffer{
+func newLockedBufferWithRedactor(maxBytes int, logFile *os.File, redact func([]byte) []byte, maxSecretLen ...int) *lockedBuffer {
+	buf := &lockedBuffer{
 		maxBytes: maxBytes,
 		logFile:  logFile,
-		redact:   redact,
 	}
+	if redact != nil {
+		if len(maxSecretLen) == 0 {
+			buf.redactor = newStreamRedactor(redact, defaultRedactOverlapBytes)
+		} else if maxSecretLen[0] > 0 {
+			buf.redactor = newStreamRedactor(redact, maxSecretLen[0])
+		}
+	}
+	return buf
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
 	origLen := len(p)
-	if b.redact != nil && len(p) > 0 {
-		p = b.redact(p)
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.redactor != nil {
+		b.redactor.write(p, b.appendLocked)
+		return origLen, nil
+	}
+	b.appendLocked(p)
+	return origLen, nil
+}
+
+func (b *lockedBuffer) Flush() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.redactor != nil {
+		b.redactor.flush(b.appendLocked)
+	}
+}
+
+// Close flushes any pending redaction tail. The caller remains responsible for closing logFile.
+func (b *lockedBuffer) Close() error {
+	b.Flush()
+	return nil
+}
+
+func (b *lockedBuffer) appendLocked(p []byte) {
+	if len(p) == 0 {
+		return
+	}
 	if b.logFile != nil {
 		_, _ = b.logFile.Write(p)
 	}
 	if b.maxBytes <= 0 {
 		b.data = append(b.data, p...)
-		return origLen, nil
+		return
 	}
 	if len(p) >= b.maxBytes {
 		b.baseOffset += int64(len(b.data)) + int64(len(p)-b.maxBytes)
 		b.data = append(b.data[:0], p[len(p)-b.maxBytes:]...)
-		return origLen, nil
+		return
 	}
 	b.data = append(b.data, p...)
 	if len(b.data) > b.maxBytes {
@@ -175,7 +272,6 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 		copy(b.data, b.data[excess:])
 		b.data = b.data[:b.maxBytes]
 	}
-	return origLen, nil
 }
 
 func (b *lockedBuffer) Truncated() bool {
@@ -280,7 +376,27 @@ func (m *Manager) SetNotifier(n notify.Notifier) {
 func (m *Manager) SetCredentials(c *ControlCredentials) {
 	m.mu.Lock()
 	m.credentials = c
+	allowedCloneHosts := append([]string(nil), m.allowedCloneHosts...)
+	output := m.output
 	m.mu.Unlock()
+	if c != nil {
+		c.AddAllowedHosts(allowedCloneHosts...)
+		if output != nil {
+			output.AddRedactValues(c.SecretValues()...)
+		}
+	}
+}
+
+// SetAllowedCloneHosts registers additional hosts permitted for outbound clone_repo calls
+// and trusted for global Git credential scoping.
+func (m *Manager) SetAllowedCloneHosts(hosts ...string) {
+	m.mu.Lock()
+	m.allowedCloneHosts = append([]string(nil), hosts...)
+	c := m.credentials
+	m.mu.Unlock()
+	if c != nil {
+		c.AddAllowedHosts(hosts...)
+	}
 }
 
 func (m *Manager) controlCredentials() *ControlCredentials {
@@ -406,6 +522,29 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 	return release, false, nil
 }
 
+func (m *Manager) beginSyncActivity(repoRoot string) (func(), error) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("task manager is shutting down")
+	}
+	if m.activeSync == nil {
+		m.activeSync = make(map[string]int)
+	}
+	m.activeSync[repoRoot]++
+	m.mu.Unlock()
+	release := func() {
+		m.mu.Lock()
+		m.activeSync[repoRoot]--
+		if m.activeSync[repoRoot] <= 0 {
+			delete(m.activeSync, repoRoot)
+		}
+		m.mu.Unlock()
+		m.router.TouchDevContainerIfTracked(repoRoot)
+	}
+	return release, nil
+}
+
 // TouchActivity refreshes the idle timestamp of an already-tracked Dev Container when
 // read-only workspace tools (read_file, search_code, git_status) access target.
 func (m *Manager) TouchActivity(target string) {
@@ -476,18 +615,11 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	m.mu.Lock()
-	m.activeSync[repoRoot]++
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		m.activeSync[repoRoot]--
-		if m.activeSync[repoRoot] <= 0 {
-			delete(m.activeSync, repoRoot)
-		}
-		m.mu.Unlock()
-		m.router.TouchDevContainerIfTracked(repoRoot)
-	}()
+	releaseSync, err := m.beginSyncActivity(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSync()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
@@ -662,18 +794,11 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	m.mu.Lock()
-	m.activeSync[repoRoot]++
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		m.activeSync[repoRoot]--
-		if m.activeSync[repoRoot] <= 0 {
-			delete(m.activeSync, repoRoot)
-		}
-		m.mu.Unlock()
-		m.router.TouchDevContainerIfTracked(repoRoot)
-	}()
+	releaseSync, err := m.beginSyncActivity(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSync()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
@@ -924,7 +1049,14 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	}
 
 	configureProcessGroup(cmd)
-	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
+	var redactFn func([]byte) []byte
+	redactMaxLen := 0
+	if m.output != nil {
+		if redactMaxLen = m.output.MaxRedactValueLen(); redactMaxLen > 0 {
+			redactFn = m.output.RedactSecrets
+		}
+	}
+	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
@@ -933,6 +1065,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		cleanupTempDir()
 		if logFile != nil {
 			_ = logFile.Close()
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
 		}
 		if errors.Is(err, exec.ErrNotFound) {
 			missing := missingToolName(err, cmd.Path)
@@ -1050,6 +1185,12 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	snap := bt.info
 	bt.mu.Unlock()
 
+	if bt.flushFn != nil {
+		bt.flushFn()
+		bt.flushFn = nil
+	}
+	bt.buf.Flush()
+
 	outputTail := string(bt.buf.Tail(notifyTailBytes))
 	if bt.formatSummary != nil {
 		rawOut := bt.buf.Bytes()
@@ -1065,6 +1206,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if summary := strings.TrimSpace(bt.formatSummary(rawOut)); summary != "" {
 			// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
 			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
+			bt.buf.Flush()
 			outputTail = truncateUTF8(summary, notifyTailBytes)
 		}
 	}

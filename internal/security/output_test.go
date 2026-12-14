@@ -1,6 +1,7 @@
 package security
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -102,5 +103,63 @@ func TestOutputProcessorTruncationMarkerPointsAtServerLog(t *testing.T) {
 	}
 	if !strings.Contains(inline, logPath) {
 		t.Fatalf("expected truncation marker to include log path %q, got %q", logPath, inline)
+	}
+}
+
+func TestOutputProcessorValueBasedRedaction(t *testing.T) {
+	logDir := t.TempDir()
+	proc := NewOutputProcessor(logDir, 4096, nil)
+	secret := "superSecretValue12345"
+	proc.AddRedactValues(secret, "short") // <6 chars ignored
+	raw := []byte("prefix " + secret + " and abcde short suffix")
+	inline, truncated, logPath, err := proc.Process("secret-task", raw)
+	if err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if truncated || logPath != "" {
+		t.Fatalf("unexpected truncation: truncated=%v logPath=%q", truncated, logPath)
+	}
+	if strings.Contains(inline, secret) || !strings.Contains(inline, "[REDACTED]") {
+		t.Fatalf("expected secret value redacted inline, got %q", inline)
+	}
+	if !strings.Contains(inline, "abcde short") {
+		t.Fatalf("short value should not be redacted, got %q", inline)
+	}
+
+	// Persisted log output must also be value-redacted before truncation persistence.
+	proc2 := NewOutputProcessor(logDir, 16, nil)
+	proc2.AddRedactValues(secret)
+	bigRaw := []byte(strings.Repeat("x", 40) + secret + strings.Repeat("y", 40))
+	_, truncated, logPath, err = proc2.Process("secret-log-task", bigRaw)
+	if err != nil {
+		t.Fatalf("Process truncated: %v", err)
+	}
+	if !truncated || logPath == "" {
+		t.Fatalf("expected truncated persisted log, truncated=%v logPath=%q", truncated, logPath)
+	}
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	if strings.Contains(string(logBytes), secret) || !strings.Contains(string(logBytes), "[REDACTED]") {
+		t.Fatalf("expected persisted log to redact secret value, got %q", string(logBytes))
+	}
+}
+
+func TestOutputProcessorTruncationMarkerWithoutLogDir(t *testing.T) {
+	proc := NewOutputProcessor("", 32, nil)
+	raw := []byte(strings.Repeat("abcdefghij", 20))
+	inline, truncated, logPath, err := proc.Process("no-log-task", raw)
+	if err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if !truncated || logPath != "" {
+		t.Fatalf("expected truncation without log path, truncated=%v logPath=%q", truncated, logPath)
+	}
+	if strings.Contains(inline, "full log:") || strings.Contains(inline, "full log persisted") {
+		t.Fatalf("truncation marker must not claim a persisted log when log dir is empty: %q", inline)
+	}
+	if !strings.Contains(inline, "no task log was persisted") || !strings.Contains(inline, "truncated") {
+		t.Fatalf("expected adapted truncation marker, got %q", inline)
 	}
 }

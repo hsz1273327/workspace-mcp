@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -115,6 +116,36 @@ func TestBuiltinOAuthClientRBACValidationErrors(t *testing.T) {
 				t.Fatalf("expected validation error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestAllowedToolsSharedSpaceWriteRequiresExplicitFlag(t *testing.T) {
+	makeCfg := func(client BuiltinOAuthClientConfig) *Config {
+		cfg := Default()
+		cfg.Workspace.Root = t.TempDir()
+		cfg.Auth.LocalDevBypass = false
+		cfg.Auth.Mode = "oauth"
+		cfg.Auth.OAuth.Provider = "builtin"
+		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+		cfg.Auth.OAuth.Builtin.AdminPasswordEnv = "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD"
+		client.AllowedRedirectURIs = []string{"https://gemini.google.com/callback"}
+		cfg.Auth.OAuth.Builtin.Clients = map[string]BuiltinOAuthClientConfig{
+			"client-a": client,
+		}
+		return cfg
+	}
+	for _, tool := range []string{"export_asset", "sync_outbox"} {
+		cfg := makeCfg(BuiltinOAuthClientConfig{AllowedTools: []string{"list_inbox", tool}})
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "allow_shared_space_write") {
+			t.Fatalf("expected allowed_tools %q without allow_shared_space_write to be rejected, got %v", tool, err)
+		}
+		cfgWithFlag := makeCfg(BuiltinOAuthClientConfig{
+			AllowedTools:          []string{"list_inbox", tool},
+			AllowSharedSpaceWrite: true,
+		})
+		if err := cfgWithFlag.Validate(); err != nil {
+			t.Fatalf("expected allowed_tools %q with allow_shared_space_write=true to be accepted, got %v", tool, err)
+		}
 	}
 }
 

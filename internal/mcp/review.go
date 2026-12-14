@@ -431,10 +431,9 @@ func resolveOrCloneReviewRepo(ctx context.Context, deps Dependencies, req Review
 		projectID, repoRoot, err := deps.Workspace.ResolveRepoRoot(project)
 		if err == nil {
 			if repoURL != "" {
-				urlProj, urlErr := task.ResolveCloneProjectID(task.CloneRepoOptions{
-					URL:         repoURL,
-					HostAliases: deps.Config.Workspace.HostAliases,
-				})
+				urlProj, urlErr := task.ResolveCloneProjectID(cloneOptionsFromConfig(deps.Config, task.CloneRepoOptions{
+					URL: repoURL,
+				}))
 				if urlErr != nil {
 					return "", "", http.StatusBadRequest, urlErr
 				}
@@ -457,10 +456,9 @@ func resolveOrCloneReviewRepo(ctx context.Context, deps Dependencies, req Review
 		}
 	}
 
-	cloneOpts := task.CloneRepoOptions{
-		URL:         repoURL,
-		HostAliases: deps.Config.Workspace.HostAliases,
-	}
+	cloneOpts := cloneOptionsFromConfig(deps.Config, task.CloneRepoOptions{
+		URL: repoURL,
+	})
 	targetProj, err := task.ResolveCloneProjectID(cloneOpts)
 	if err != nil {
 		return "", "", http.StatusBadRequest, err

@@ -4,7 +4,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -78,7 +77,7 @@ func (s *BuiltinOAuthServer) VerifyDashboardCSRF(r *http.Request, formToken stri
 	if err != nil || strings.TrimSpace(formToken) == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(strings.TrimSpace(formToken))) == 1
+	return constantTimeSecretEqual(c.Value, strings.TrimSpace(formToken))
 }
 
 // IssueDashboardSessionCookie mints a signed HttpOnly SameSite=Lax cookie bound to clientID.
@@ -161,7 +160,7 @@ func (s *BuiltinOAuthServer) parseDashboardSessionCookie(r *http.Request) (dashb
 		return dashboardSessionClaims{}, false
 	}
 	expectedSig := s.signDashboardPayload(parts[0])
-	if subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedSig)) != 1 {
+	if !constantTimeSecretEqual(parts[1], expectedSig) {
 		return dashboardSessionClaims{}, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[0])

@@ -484,13 +484,14 @@ func NewMultiAuthVerifier(cf *CFJWTVerifier, oauth BearerVerifier) (*MultiAuthVe
 // Middleware accepts either a valid Cloudflare Access JWT or a valid OAuth 2.0 Bearer token.
 func (m *MultiAuthVerifier) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if cfToken := extractCFToken(r); cfToken != "" {
-			if err := m.cf.VerifyToken(r.Context(), cfToken); err != nil {
-				writeUnauthorized(w, m.resourceMetaURL, "invalid Cloudflare Access JWT")
+		cfToken := extractCFToken(r)
+		if cfToken != "" {
+			if err := m.cf.VerifyToken(r.Context(), cfToken); err == nil {
+				next.ServeHTTP(w, r)
 				return
 			}
-			next.ServeHTTP(w, r)
-			return
+			// In auth.mode=both an invalid/stale CF cookie or header must not block a
+			// valid OAuth Bearer token carried on the same request; fall through below.
 		}
 		if bearerToken := extractBearerToken(r); bearerToken != "" {
 			if cv, ok := m.oauth.(ClientIDBearerVerifier); ok {
@@ -533,6 +534,10 @@ func (m *MultiAuthVerifier) Middleware(next http.Handler) http.Handler {
 				return
 			}
 			next.ServeHTTP(w, r)
+			return
+		}
+		if cfToken != "" {
+			writeUnauthorized(w, m.resourceMetaURL, "invalid Cloudflare Access JWT")
 			return
 		}
 		writeUnauthorized(w, m.resourceMetaURL, "missing authentication credentials")

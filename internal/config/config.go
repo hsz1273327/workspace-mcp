@@ -196,9 +196,10 @@ type CloudflareAccessConfig struct {
 // WorkspaceConfig defines the allowed workspace root, optional project allowlist,
 // and optional dot-free host aliases for URL-free clone_repo calls.
 type WorkspaceConfig struct {
-	Root            string            `json:"root"`
-	AllowedProjects []string          `json:"allowed_projects"`
-	HostAliases     map[string]string `json:"host_aliases"`
+	Root              string            `json:"root"`
+	AllowedProjects   []string          `json:"allowed_projects"`
+	AllowedCloneHosts []string          `json:"allowed_clone_hosts"`
+	HostAliases       map[string]string `json:"host_aliases"`
 }
 
 // RuntimeConfig controls Direct vs DevContainer execution routing.
@@ -281,6 +282,7 @@ type GitCredentialsConfig struct {
 	SSHKnownHostsPath        string                              `json:"ssh_known_hosts_path"`
 	SSHStrictHostKeyChecking string                              `json:"ssh_strict_host_key_checking"`
 	Hosts                    map[string]GitHostCredentialsConfig `json:"hosts"`
+	InsecureURLs             []string                            `json:"insecure_urls"`
 }
 
 // GitHubCredentialsConfig configures control-plane gh CLI and HTTPS git authentication.
@@ -425,7 +427,8 @@ func Default() *Config {
 			},
 		},
 		Workspace: WorkspaceConfig{
-			HostAliases: map[string]string{},
+			AllowedCloneHosts: []string{},
+			HostAliases:       map[string]string{},
 		},
 		Assets: AssetsConfig{
 			MaxImportBytes:    50 * 1024 * 1024,
@@ -601,6 +604,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WORKSPACE_ROOT")); v != "" {
 		cfg.Workspace.Root = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ALLOWED_CLONE_HOSTS")); v != "" {
+		cfg.Workspace.AllowedCloneHosts = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_HOST_ALIASES")); v != "" {
 		if cfg.Workspace.HostAliases == nil {
@@ -1141,6 +1147,11 @@ func (c *Config) Validate() error {
 
 	if strings.TrimSpace(c.Workspace.Root) == "" {
 		return errors.New("workspace.root is required")
+	}
+	for _, allowedHost := range c.Workspace.AllowedCloneHosts {
+		if err := validateAllowedHost(allowedHost); err != nil {
+			return fmt.Errorf("invalid workspace.allowed_clone_hosts entry %q: %w", allowedHost, err)
+		}
 	}
 	for alias, targetHost := range c.Workspace.HostAliases {
 		trimmedAlias := strings.TrimSpace(alias)
@@ -2171,6 +2182,9 @@ func validateClientRBACConfig(c BuiltinOAuthClientConfig, fieldPrefix string) er
 		if _, ok := validRBACToolNames[t]; !ok {
 			return fmt.Errorf("unknown %s.allowed_tools entry %q", fieldPrefix, rawTool)
 		}
+		if (t == "export_asset" || t == "sync_outbox") && !c.AllowSharedSpaceWrite {
+			return fmt.Errorf("%s.allowed_tools entry %q requires allow_shared_space_write=true", fieldPrefix, t)
+		}
 		allowedCount++
 	}
 	if role != "" && allowedCount > 0 {
@@ -2253,6 +2267,30 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 		}
 		if strings.TrimSpace(c.Git.SSHStrictHostKeyChecking) != "" {
 			return errors.New("credentials.git.ssh_key_path is required when credentials.git.ssh_strict_host_key_checking is set")
+		}
+	}
+
+	for _, rawURL := range c.Git.InsecureURLs {
+		trimmed := strings.TrimSpace(rawURL)
+		if trimmed == "" {
+			return errors.New("credentials.git.insecure_urls entries cannot be empty")
+		}
+		if err := validateSingleLineNoNull(trimmed, "credentials.git.insecure_urls"); err != nil {
+			return err
+		}
+		hostPart := trimmed
+		if strings.Contains(hostPart, "://") {
+			u, err := url.Parse(hostPart)
+			if err != nil || strings.TrimSpace(u.Host) == "" {
+				return fmt.Errorf("invalid credentials.git.insecure_urls entry %q", rawURL)
+			}
+			if u.Scheme != "http" && u.Scheme != "https" {
+				return fmt.Errorf("invalid credentials.git.insecure_urls entry %q: scheme must be http or https", rawURL)
+			}
+			hostPart = u.Host
+		}
+		if err := validateAllowedHost(hostPart); err != nil {
+			return fmt.Errorf("invalid credentials.git.insecure_urls entry %q: %w", rawURL, err)
 		}
 	}
 

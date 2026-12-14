@@ -321,6 +321,34 @@ func TestHostAliasesAndSyncTimeoutDefault(t *testing.T) {
 		t.Fatalf("unexpected loaded host_aliases: %+v", loaded.Workspace.HostAliases)
 	}
 }
+func TestAllowedCloneHostsConfigValidationAndEnvOverride(t *testing.T) {
+	cfg := Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Workspace.AllowedCloneHosts = []string{"git.corp.example.com", "gitea.internal:3000"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid allowed_clone_hosts config, got %v", err)
+	}
+	bad := Default()
+	bad.Auth.LocalDevBypass = true
+	bad.Workspace.Root = t.TempDir()
+	bad.Workspace.AllowedCloneHosts = []string{"https://git.corp.example.com"}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "allowed_clone_hosts") {
+		t.Fatalf("expected URL scheme in allowed_clone_hosts to be rejected, got %v", err)
+	}
+
+	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
+	t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
+	t.Setenv("WORKSPACE_MCP_ALLOWED_CLONE_HOSTS", "git.corp.example.com,gitea.internal:3000")
+	loaded, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with WORKSPACE_MCP_ALLOWED_CLONE_HOSTS failed: %v", err)
+	}
+	if len(loaded.Workspace.AllowedCloneHosts) != 2 || loaded.Workspace.AllowedCloneHosts[0] != "git.corp.example.com" || loaded.Workspace.AllowedCloneHosts[1] != "gitea.internal:3000" {
+		t.Fatalf("unexpected loaded allowed_clone_hosts: %v", loaded.Workspace.AllowedCloneHosts)
+	}
+}
+
 func TestValidateWebhookNotification(t *testing.T) {
 	cfg := Default()
 	cfg.Auth.LocalDevBypass = true

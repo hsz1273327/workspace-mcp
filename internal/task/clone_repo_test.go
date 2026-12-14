@@ -22,8 +22,8 @@ func TestParseCanonicalCloneURL(t *testing.T) {
 	}{
 		{"https://github.com/hsz1273327/workspace-mcp.git", "github.com", "hsz1273327", "workspace-mcp", "github.com/hsz1273327/workspace-mcp"},
 		{"https://github.com/org/demo", "github.com", "org", "demo", "github.com/org/demo"},
-		{"http://gitea.example.com:3000/team/service.git", "gitea.example.com", "team", "service", "gitea.example.com/team/service"},
-		{"ssh://git@gitea.example.com:2222/team/service.git", "gitea.example.com", "team", "service", "gitea.example.com/team/service"},
+		{"http://127.0.0.1:3000/team/service.git", "127.0.0.1", "team", "service", "127.0.0.1/team/service"},
+		{"ssh://git@github.com:2222/team/service.git", "github.com", "team", "service", "github.com/team/service"},
 		{"git@github.com:org/private-repo.git", "github.com", "org", "private-repo", "github.com/org/private-repo"},
 	}
 	for _, tc := range valid {
@@ -68,6 +68,48 @@ func TestParseCanonicalCloneURL(t *testing.T) {
 		if _, _, _, _, err := parseCanonicalCloneURL(raw); err == nil {
 			t.Errorf("expected parseCanonicalCloneURL(%q) to fail", raw)
 		}
+	}
+}
+
+func TestCloneHostSchemeAndAllowlistPolicy(t *testing.T) {
+	if _, _, _, _, err := parseCanonicalCloneURL("http://gitea.example.com/team/repo.git"); err == nil || !strings.Contains(err.Error(), "plaintext http") {
+		t.Fatalf("expected non-loopback plaintext http rejection, got %v", err)
+	}
+	if _, _, _, _, err := parseCanonicalCloneURL("https://unknown.example.com/team/repo.git"); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("expected unknown clone host rejection, got %v", err)
+	}
+	// Loopback http remains allowed for local tests.
+	if _, _, _, _, err := parseCanonicalCloneURL("http://localhost:3000/team/repo.git"); err != nil {
+		t.Fatalf("expected loopback http clone to be allowed, got %v", err)
+	}
+	// Workspace allowed_clone_hosts allows https clones to that host.
+	if _, proj, err := resolveCloneTarget(CloneRepoOptions{
+		URL:               "https://git.corp.example.com/team/repo.git",
+		AllowedCloneHosts: []string{"git.corp.example.com"},
+	}); err != nil || proj != "git.corp.example.com/team/repo" {
+		t.Fatalf("expected allowed_clone_hosts to permit https clone, proj=%q err=%v", proj, err)
+	}
+	// Plaintext http requires explicit insecure host configuration.
+	if _, _, err := resolveCloneTarget(CloneRepoOptions{
+		URL:               "http://git.corp.example.com/team/repo.git",
+		AllowedCloneHosts: []string{"git.corp.example.com"},
+	}); err == nil || !strings.Contains(err.Error(), "plaintext http") {
+		t.Fatalf("expected non-insecure http host to remain rejected, got %v", err)
+	}
+	if _, proj, err := resolveCloneTarget(CloneRepoOptions{
+		URL:                "http://git.corp.example.com/team/repo.git",
+		AllowedCloneHosts:  []string{"git.corp.example.com"},
+		InsecureCloneHosts: []string{"git.corp.example.com"},
+	}); err != nil || proj != "git.corp.example.com/team/repo" {
+		t.Fatalf("expected configured insecure host to permit http clone, proj=%q err=%v", proj, err)
+	}
+	// Structured host clones are subject to the same allowlist.
+	if _, _, err := resolveCloneTarget(CloneRepoOptions{
+		Host:  "unknown.example.com",
+		Owner: "team",
+		Repo:  "repo",
+	}); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("expected structured unknown host rejection, got %v", err)
 	}
 }
 

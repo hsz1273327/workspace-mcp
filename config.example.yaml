@@ -158,6 +158,11 @@ workspace:
   # 可选：白名单支持三段式仓库标识（github.com/example-org/demo）或域名/组前缀（gitea.example.com/team）
   # 为空（[]）时默认允许 root 下所有符合 <host>/<owner>/<repo> 结构的仓库
   allowed_projects: []
+  # 可选：clone_repo 允许访问的外部 Git 主机白名单（除内置 github.com/gitlab.com/bitbucket.org/codeberg.org/gitea.com、
+  # workspace.host_aliases 目标主机、credentials.gitea 与 credentials.git.hosts 已配置主机及回环地址外，
+  # 额外显式允许的主机；留空时仍只允许上述内置/已配置主机）
+  # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_ALLOWED_CLONE_HOSTS="git.example.com,gitea.internal:3000"
+  allowed_clone_hosts: []
   # 可选：自定义无点号主机别名（供 clone_repo 的 provider 参数使用，规避 MCP 宿主层 URL/域名拦截）
   # 环境变量覆盖: WORKSPACE_MCP_HOST_ALIASES="mygitea=gitea.example.com:3000"
   # 内置别名已包含 github/gh、gitlab/gl、bitbucket/bb、codeberg
@@ -360,6 +365,8 @@ credentials:
     # 环境变量覆盖: WORKSPACE_MCP_GIT_SSH_KNOWN_HOSTS_PATH / WORKSPACE_MCP_GIT_SSH_STRICT_HOST_KEY_CHECKING
     ssh_known_hosts_path: ""
     ssh_strict_host_key_checking: ""
+    # 可选：显式声明允许明文 http:// 或关闭 TLS 校验的私有 Git 主机 URL（如 "http://gitea.internal:3000"）
+    insecure_urls: []
     # 可选：按 Git 主机名覆写提交作者与 SSH 配置（键名不区分大小写，支持 host 或 host:port；匹配顺序：精确 host:port -> 去端口 hostname -> 上方全局默认；空字段自动回退全局默认）
     hosts: {}
     #   github.com:

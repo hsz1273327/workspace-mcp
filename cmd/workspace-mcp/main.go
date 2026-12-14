@@ -74,7 +74,15 @@ func main() {
 		cfg.Execution.MaxInlineOutputBytes,
 		cfg.Execution.RedactEnvKeys,
 	)
-	outputProc.AddExactRedactEnvNames(cfg.SecretEnvNames()...)
+	secretEnvNames := cfg.SecretEnvNames()
+	outputProc.AddExactRedactEnvNames(secretEnvNames...)
+	resolvedSecretValues := make([]string, 0, len(secretEnvNames))
+	for _, name := range secretEnvNames {
+		if value := os.Getenv(name); value != "" {
+			resolvedSecretValues = append(resolvedSecretValues, value)
+		}
+	}
+	outputProc.AddRedactValues(resolvedSecretValues...)
 
 	sandboxMode, err := security.NormalizeSandboxMode(cfg.Execution.Sandbox.Mode)
 	if err != nil {
@@ -129,8 +137,14 @@ func main() {
 		logger.Error("failed to initialize control-plane CLI credentials", "error", credErr)
 		os.Exit(1)
 	}
+	cloneAllowedHosts := append([]string(nil), cfg.Workspace.AllowedCloneHosts...)
+	for _, targetHost := range cfg.Workspace.HostAliases {
+		cloneAllowedHosts = append(cloneAllowedHosts, targetHost)
+	}
+	taskMgr.SetAllowedCloneHosts(cloneAllowedHosts...)
 	if controlCreds != nil {
 		taskMgr.SetCredentials(controlCreds)
+		outputProc.AddRedactValues(controlCreds.SecretValues()...)
 		logger.Info("control-plane CLI startup credentials enabled", "summary", controlCreds.Summary())
 	}
 
@@ -180,7 +194,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	authorizer, err := buildClientAuthorizer(cfg)
+	authorizer, err := security.NewClientAuthorizerFromConfig(cfg)
 	if err != nil {
 		logger.Error("failed to initialize client RBAC authorizer", "error", err)
 		os.Exit(1)
@@ -546,23 +560,4 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 		"max_file_bytes", cfg.Preview.MaxFileBytes,
 	)
 	return svc, nil
-}
-
-func buildClientAuthorizer(cfg *config.Config) (*security.ClientAuthorizer, error) {
-	if cfg == nil || len(cfg.Auth.OAuth.Builtin.Clients) == 0 {
-		return nil, nil
-	}
-	policies := make(map[string]security.ClientPolicy, len(cfg.Auth.OAuth.Builtin.Clients))
-	for rawID, c := range cfg.Auth.OAuth.Builtin.Clients {
-		policies[strings.TrimSpace(rawID)] = security.ClientPolicy{
-			Role:                  c.Role,
-			AllowedTools:          c.AllowedTools,
-			DeniedTools:           c.DeniedTools,
-			AllowedProjects:       c.AllowedProjects,
-			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
-			AllowSubagentReview:   c.AllowSubagentReview,
-			AllowSubagentDispatch: c.AllowSubagentDispatch,
-		}
-	}
-	return security.NewClientAuthorizer(policies)
 }

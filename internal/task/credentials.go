@@ -3,7 +3,6 @@ package task
 import (
 	"bytes"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -60,6 +59,8 @@ type ControlCredentials struct {
 
 	httpsCreds      []gitHTTPSCred
 	insecureGitURLs []string
+	insecureHosts   []string
+	allowedHosts    map[string]struct{}
 	askpassPath     string
 
 	secrets    []string // sorted longest-first for deterministic redaction
@@ -75,6 +76,7 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 	cc := &ControlCredentials{
 		gitUserName:  strings.TrimSpace(cfg.Git.UserName),
 		gitUserEmail: strings.TrimSpace(cfg.Git.UserEmail),
+		allowedHosts: newCloneHostSet(),
 	}
 
 	globalSSHKey := strings.TrimSpace(cfg.Git.SSHKeyPath)
@@ -140,6 +142,28 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 		}
 	}
 
+	for hostKey := range cfg.Git.Hosts {
+		cc.addAllowedHost(hostKey)
+	}
+	for _, rawInsecure := range cfg.Git.InsecureURLs {
+		trimmed := strings.TrimSpace(rawInsecure)
+		if trimmed == "" {
+			continue
+		}
+		normalizedURL := trimmed
+		if !strings.Contains(normalizedURL, "://") {
+			normalizedURL = "https://" + normalizedURL
+		}
+		if parsed, err := url.Parse(normalizedURL); err == nil && parsed.Host != "" {
+			host := strings.ToLower(parsed.Host)
+			cc.insecureGitURLs = append(cc.insecureGitURLs, strings.TrimRight(normalizedURL, "/"))
+			if !containsString(cc.insecureHosts, host) {
+				cc.insecureHosts = append(cc.insecureHosts, host)
+			}
+			cc.addAllowedHost(host)
+		}
+	}
+
 	secretSet := map[string]struct{}{}
 	addSecret := func(tok string) {
 		if tok == "" {
@@ -166,6 +190,7 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 		cc.ghConfigured = true
 		cc.ghHost = ghHost
 		cc.ghToken = tok
+		cc.addAllowedHost(ghHost)
 		addSecret(tok)
 		httpsByHost[ghHost] = gitHTTPSCred{
 			host:  ghHost,
@@ -230,10 +255,18 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 					token: login.token,
 				}
 			}
+			cc.addAllowedHost(login.host)
+			cc.addAllowedHost(login.sshHost)
 			if login.insecure {
 				if _, seen := seenInsecure[login.rawURL]; !seen {
 					seenInsecure[login.rawURL] = struct{}{}
 					cc.insecureGitURLs = append(cc.insecureGitURLs, login.rawURL)
+				}
+				if login.host != "" && !containsString(cc.insecureHosts, login.host) {
+					cc.insecureHosts = append(cc.insecureHosts, login.host)
+				}
+				if login.sshHost != "" && !containsString(cc.insecureHosts, login.sshHost) {
+					cc.insecureHosts = append(cc.insecureHosts, login.sshHost)
 				}
 			}
 		}
@@ -253,7 +286,7 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 	}
 
 	// If nothing is configured at all, return nil so callers use default fallback behavior.
-	if !cc.isolateGit && len(cc.gitHostProfiles) == 0 && !cc.ghConfigured && !cc.teaConfigured {
+	if !cc.isolateGit && len(cc.gitHostProfiles) == 0 && !cc.ghConfigured && !cc.teaConfigured && len(cc.insecureGitURLs) == 0 {
 		return nil, nil
 	}
 
@@ -389,23 +422,67 @@ func (c *ControlCredentials) resolveGitProfile(targetHost string) resolvedGitPro
 		isolateGit: c.isolateGit,
 	}
 	h := strings.ToLower(strings.TrimSpace(targetHost))
-	if h == "" || len(c.gitHostProfiles) == 0 {
+	if h == "" {
+		// Host-less control-plane commands keep the legacy global identity behavior.
 		return def
 	}
-	if prof, ok := c.gitHostProfiles[h]; ok {
-		return prof
-	}
-	if hostOnly, _, err := net.SplitHostPort(h); err == nil && hostOnly != "" {
-		if prof, ok := c.gitHostProfiles[hostOnly]; ok {
+	hostOnly := hostWithoutPort(h)
+	if len(c.gitHostProfiles) > 0 {
+		if prof, ok := c.gitHostProfiles[h]; ok {
 			return prof
 		}
+		if hostOnly != h {
+			if prof, ok := c.gitHostProfiles[hostOnly]; ok {
+				return prof
+			}
+		}
 	}
-	return def
+	// Global identity/SSH credentials apply only to explicitly configured hosts or
+	// known forge/allowed host names; never blindly send the global SSH key to an
+	// arbitrary unknown host.
+	if c.isTrustedGlobalHost(h, hostOnly) {
+		return def
+	}
+	return resolvedGitProfile{}
+}
+
+func (c *ControlCredentials) isTrustedGlobalHost(full, hostOnly string) bool {
+	if c == nil {
+		return false
+	}
+	if _, ok := builtinCloneHosts[hostOnly]; ok {
+		return true
+	}
+	if c.allowedHosts != nil {
+		if _, ok := c.allowedHosts[full]; ok {
+			return true
+		}
+		if _, ok := c.allowedHosts[hostOnly]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *ControlCredentials) addAllowedHost(raw string) {
+	if c == nil || c.allowedHosts == nil {
+		return
+	}
+	addCloneHostVariants(c.allowedHosts, raw)
+}
+
+func containsString(values []string, needle string) bool {
+	for _, v := range values {
+		if v == needle {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *ControlCredentials) prepareGit(targetHost string, baseEnv []string, args []string) ([]string, []string) {
 	prof := c.resolveGitProfile(targetHost)
-	if !prof.isolateGit && len(c.httpsCreds) == 0 {
+	if !prof.isolateGit && len(c.httpsCreds) == 0 && len(c.insecureGitURLs) == 0 {
 		return baseEnv, args
 	}
 
@@ -534,6 +611,59 @@ func (c *ControlCredentials) RedactSecrets(raw []byte) []byte {
 		}
 	}
 	return out
+}
+
+// SecretValues returns a copy of all resolved secret values for registration with
+// OutputProcessor value-based redaction.
+func (c *ControlCredentials) SecretValues() []string {
+	if c == nil || len(c.secrets) == 0 {
+		return nil
+	}
+	return append([]string(nil), c.secrets...)
+}
+
+// RedactMaxLen returns the longest resolved secret length in bytes.
+func (c *ControlCredentials) RedactMaxLen() int {
+	if c == nil || len(c.secrets) == 0 {
+		return 0
+	}
+	return len(c.secrets[0])
+}
+
+// AllowedGitHosts returns configured/trusted Git host entries (including built-in forge hosts).
+func (c *ControlCredentials) AllowedGitHosts() []string {
+	out := mapCloneHostSetKeys(builtinCloneHosts)
+	if c == nil {
+		return out
+	}
+	for host := range c.allowedHosts {
+		out = append(out, host)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// InsecureGitHosts returns configured insecure Git host entries allowed for plaintext http.
+func (c *ControlCredentials) InsecureGitHosts() []string {
+	if c == nil || len(c.insecureHosts) == 0 {
+		return nil
+	}
+	out := append([]string(nil), c.insecureHosts...)
+	sort.Strings(out)
+	return out
+}
+
+// AddAllowedHosts registers additional trusted/allowed clone hosts on this credential scope.
+func (c *ControlCredentials) AddAllowedHosts(hosts ...string) {
+	if c == nil {
+		return
+	}
+	if c.allowedHosts == nil {
+		c.allowedHosts = newCloneHostSet()
+	}
+	for _, host := range hosts {
+		addCloneHostVariants(c.allowedHosts, host)
+	}
 }
 
 func normalizeHTTPSHost(u *url.URL) string {

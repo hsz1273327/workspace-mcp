@@ -3,6 +3,8 @@ package security
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -87,5 +89,76 @@ func TestAllowOpaqueLookupEvictsOldestWhenSaturated(t *testing.T) {
 	}
 	if len(verifier.opaqueAttempts) > maxOpaqueRateLimitKeys {
 		t.Fatalf("expected opaque limiter map to remain capped at %d, got %d", maxOpaqueRateLimitKeys, len(verifier.opaqueAttempts))
+	}
+}
+
+type stubBearerVerifier struct {
+	validToken string
+}
+
+func (s *stubBearerVerifier) Middleware(next http.Handler) http.Handler { return next }
+func (s *stubBearerVerifier) ResourceMetadataURL() string {
+	return "https://mcp.example.com/.well-known/oauth-protected-resource"
+}
+func (s *stubBearerVerifier) VerifyToken(_ context.Context, rawToken string) error {
+	if rawToken != s.validToken {
+		return fmt.Errorf("invalid token")
+	}
+	return nil
+}
+
+func TestMultiAuthVerifierFallsBackToBearerOnStaleCFToken(t *testing.T) {
+	cfVerifier, err := NewCFJWTVerifier(AuthOptions{
+		TeamDomain: "https://team.cloudflareaccess.com",
+		Audience:   "cf-aud",
+	})
+	if err != nil {
+		t.Fatalf("NewCFJWTVerifier: %v", err)
+	}
+	multi, err := NewMultiAuthVerifier(cfVerifier, &stubBearerVerifier{validToken: "valid-bearer-token"})
+	if err != nil {
+		t.Fatalf("NewMultiAuthVerifier: %v", err)
+	}
+	protected := multi.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, tc := range []struct {
+		name    string
+		prepare func(*http.Request)
+	}{
+		{
+			name: "stale CF cookie plus valid bearer",
+			prepare: func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: cfAccessCookie, Value: "stale-cf-token"})
+				r.Header.Set("Authorization", "Bearer valid-bearer-token")
+			},
+		},
+		{
+			name: "invalid CF header plus valid bearer",
+			prepare: func(r *http.Request) {
+				r.Header.Set(cfAccessHeader, "not-a-jwt")
+				r.Header.Set("Authorization", "Bearer valid-bearer-token")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("{}"))
+			tc.prepare(req)
+			rec := httptest.NewRecorder()
+			protected.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected fallback to bearer auth to return 200, got %d body=%s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// Invalid CF without any bearer credential must still be rejected as 401.
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("{}"))
+	req.AddCookie(&http.Cookie{Name: cfAccessCookie, Value: "stale-cf-token"})
+	rec := httptest.NewRecorder()
+	protected.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for invalid CF token without bearer, got %d", rec.Code)
 	}
 }
