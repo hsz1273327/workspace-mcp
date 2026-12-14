@@ -43,6 +43,12 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 			continue
 		}
 
+		// Skip POSIX/Bash backslash-newline line continuations without resetting expectCmd.
+		if adv := lineContinuationLen(script, i); adv > 0 {
+			i += adv
+			continue
+		}
+
 		// Shell comment starting at a token boundary runs to end of line.
 		if c == '#' {
 			for i < n && script[i] != '\n' {
@@ -190,9 +196,17 @@ func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, 
 		return start, false, nil, "", false
 	}
 
-	// Skip horizontal whitespace between redirection operator and its target word.
-	for i < n && (script[i] == ' ' || script[i] == '\t' || script[i] == '\r') {
-		i++
+	// Skip horizontal whitespace and line continuations between redirection operator and its target word.
+	for i < n {
+		if script[i] == ' ' || script[i] == '\t' || script[i] == '\r' {
+			i++
+			continue
+		}
+		if adv := lineContinuationLen(script, i); adv > 0 {
+			i += adv
+			continue
+		}
+		break
 	}
 	if i < n && !isShellDelimiter(script[i]) {
 		if isHeredoc {
@@ -226,6 +240,10 @@ func readHeredocDelimiter(script string, start int) (delim string, nextIdx int, 
 		}
 		switch ch {
 		case '\\':
+			if adv := lineContinuationLen(script, i); adv > 0 {
+				i += adv
+				continue
+			}
 			quoted = true
 			i++
 			if i < n {
@@ -306,9 +324,48 @@ func consumePendingHeredocs(script string, start int, heredocs []pendingHeredoc)
 	return i, "", false
 }
 
+// lineContinuationLen returns the byte length of a POSIX/Bash backslash-newline
+// line continuation starting at script[i] (2 for "\\n", 3 for "\\r\\n"), or 0.
+func lineContinuationLen(s string, i int) int {
+	if i >= len(s) || s[i] != '\\' {
+		return 0
+	}
+	if i+1 < len(s) && s[i+1] == '\n' {
+		return 2
+	}
+	if i+2 < len(s) && s[i+1] == '\r' && s[i+2] == '\n' {
+		return 3
+	}
+	return 0
+}
+
+func stripUnquotedHeredocContinuations(body string) string {
+	if !strings.Contains(body, "\\\n") && !strings.Contains(body, "\\\r\n") {
+		return body
+	}
+	var b strings.Builder
+	b.Grow(len(body))
+	for i := 0; i < len(body); {
+		if adv := lineContinuationLen(body, i); adv > 0 {
+			i += adv
+			continue
+		}
+		if body[i] == '\\' && i+1 < len(body) {
+			b.WriteByte(body[i])
+			b.WriteByte(body[i+1])
+			i += 2
+			continue
+		}
+		b.WriteByte(body[i])
+		i++
+	}
+	return b.String()
+}
+
 // scanUnquotedHeredocBody scans an unquoted heredoc body for unescaped command substitutions
 // ($(...) and `...`) and recursively inspects their inner commands.
 func scanUnquotedHeredocBody(body string) (string, bool) {
+	body = stripUnquotedHeredocContinuations(body)
 	i := 0
 	n := len(body)
 	for i < n {
@@ -361,6 +418,10 @@ func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst 
 
 		switch ch {
 		case '\\':
+			if adv := lineContinuationLen(script, i); adv > 0 {
+				i += adv
+				continue
+			}
 			i++
 			if i < n {
 				word.WriteByte(script[i])
@@ -378,6 +439,10 @@ func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst 
 		case '"':
 			i++
 			for i < n && script[i] != '"' {
+				if adv := lineContinuationLen(script, i); adv > 0 {
+					i += adv
+					continue
+				}
 				if script[i] == '\\' && i+1 < n {
 					word.WriteByte(script[i+1])
 					i += 2

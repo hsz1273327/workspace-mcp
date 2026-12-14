@@ -1189,7 +1189,11 @@ func (v *OAuthVerifier) discoverOIDCMetadata(ctx context.Context) error {
 		v.issuer + "/.well-known/openid-configuration",
 		v.issuer + "/.well-known/oauth-authorization-server",
 	}
-	var lastErr error
+	var (
+		foundJWKS string
+		foundUI   string
+		lastErr   error
+	)
 	for _, metaURL := range candidates {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 		if err != nil {
@@ -1209,31 +1213,38 @@ func (v *OAuthVerifier) discoverOIDCMetadata(ctx context.Context) error {
 			continue
 		}
 
-		jwks := strings.TrimSpace(meta.JWKSURI)
-		ui := strings.TrimSpace(meta.UserInfoEndpoint)
-		if jwks != "" {
-			if err := validateDiscoveredJWKSURL(v.issuer, jwks); err != nil {
-				lastErr = err
-				jwks = ""
+		if foundJWKS == "" {
+			if jwks := strings.TrimSpace(meta.JWKSURI); jwks != "" {
+				if err := validateDiscoveredJWKSURL(v.issuer, jwks); err != nil {
+					lastErr = err
+				} else {
+					foundJWKS = jwks
+				}
 			}
 		}
-		if ui != "" {
-			if err := validateDiscoveredJWKSURL(v.issuer, ui); err != nil {
-				lastErr = err
-				ui = ""
+		if foundUI == "" {
+			if ui := strings.TrimSpace(meta.UserInfoEndpoint); ui != "" {
+				if err := validateDiscoveredJWKSURL(v.issuer, ui); err != nil {
+					lastErr = err
+				} else {
+					foundUI = ui
+				}
 			}
 		}
-		if jwks != "" || ui != "" {
-			v.mu.Lock()
-			if jwks != "" {
-				v.discoveredJWKS = jwks
-			}
-			if ui != "" {
-				v.discoveredUserInfo = ui
-			}
-			v.mu.Unlock()
-			return nil
+		if foundJWKS != "" && foundUI != "" {
+			break
 		}
+	}
+	if foundJWKS != "" || foundUI != "" {
+		v.mu.Lock()
+		if foundJWKS != "" {
+			v.discoveredJWKS = foundJWKS
+		}
+		if foundUI != "" {
+			v.discoveredUserInfo = foundUI
+		}
+		v.mu.Unlock()
+		return nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("required endpoints not found in issuer discovery metadata")

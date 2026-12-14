@@ -117,19 +117,19 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 
 	// 1. Unauthenticated GET /tasks redirects to /tasks/login; GET /tasks/api returns 401.
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tasks", nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost/tasks", nil))
 	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/tasks/login" {
 		t.Fatalf("expected 303 redirect to /tasks/login, got %d (%q)", rec.Code, rec.Header().Get("Location"))
 	}
 	recAPI := httptest.NewRecorder()
-	handler.ServeHTTP(recAPI, httptest.NewRequest(http.MethodGet, "/tasks/api", nil))
+	handler.ServeHTTP(recAPI, httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api", nil))
 	if recAPI.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for unauthenticated /tasks/api, got %d", recAPI.Code)
 	}
 
 	// 2. Fetch login page & extract CSRF token + cookie.
 	recLoginGet := httptest.NewRecorder()
-	handler.ServeHTTP(recLoginGet, httptest.NewRequest(http.MethodGet, "/tasks/login", nil))
+	handler.ServeHTTP(recLoginGet, httptest.NewRequest(http.MethodGet, "http://localhost/tasks/login", nil))
 	if recLoginGet.Code != http.StatusOK {
 		t.Fatalf("GET /tasks/login expected 200, got %d", recLoginGet.Code)
 	}
@@ -143,7 +143,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 
 	// 3. Invalid client_id or password fails with 401.
 	badForm := url.Values{"csrf_token": {csrfTok}, "client_id": {"unknown-client"}, "password": {"super-secret-admin-pass"}}
-	badReq := httptest.NewRequest(http.MethodPost, "/tasks/login", strings.NewReader(badForm.Encode()))
+	badReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(badForm.Encode()))
 	badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range csrfCookies {
 		badReq.AddCookie(c)
@@ -161,7 +161,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 
 	// 4. Valid login as rev-client (client_id + admin password) issues session cookie.
 	okForm := url.Values{"csrf_token": {csrfTok}, "client_id": {"rev-client"}, "password": {"super-secret-admin-pass"}}
-	okReq := httptest.NewRequest(http.MethodPost, "/tasks/login", strings.NewReader(okForm.Encode()))
+	okReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(okForm.Encode()))
 	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range csrfCookies {
 		okReq.AddCookie(c)
@@ -177,7 +177,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	}
 
 	// 5. Authenticated /tasks/api sees only repo-a (filtered by rev-client allowed_projects) and can_kill=false.
-	apiReq := httptest.NewRequest(http.MethodGet, "/tasks/api", nil)
+	apiReq := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api", nil)
 	for _, c := range sessCookies {
 		apiReq.AddCookie(c)
 	}
@@ -201,7 +201,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	}
 
 	// 6. Detail endpoint for repo-a works; repo-b returns 403; kill denied for reviewer.
-	detReq := httptest.NewRequest(http.MethodGet, "/tasks/api/"+infoA.ID, nil)
+	detReq := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api/"+infoA.ID, nil)
 	for _, c := range sessCookies {
 		detReq.AddCookie(c)
 	}
@@ -211,7 +211,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 		t.Fatalf("expected 200 with hello-from-a, got %d: %s", recDet.Code, recDet.Body.String())
 	}
 
-	detBReq := httptest.NewRequest(http.MethodGet, "/tasks/api/"+infoB.ID, nil)
+	detBReq := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api/"+infoB.ID, nil)
 	for _, c := range sessCookies {
 		detBReq.AddCookie(c)
 	}
@@ -221,7 +221,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 		t.Fatalf("expected 403 for repo-b task, got %d", recDetB.Code)
 	}
 
-	killReq := httptest.NewRequest(http.MethodPost, "/tasks/api/"+infoA.ID+"/kill", nil)
+	killReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/api/"+infoA.ID+"/kill", nil)
 	killReq.Header.Set("X-Requested-With", "workspace-mcp-ui")
 	for _, c := range sessCookies {
 		killReq.AddCookie(c)
@@ -233,7 +233,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	}
 
 	// Method and RBAC checks must execute before task existence lookup (no 404 oracle).
-	killNonExistent := httptest.NewRequest(http.MethodPost, "/tasks/api/bg-does-not-exist/kill", nil)
+	killNonExistent := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/api/bg-does-not-exist/kill", nil)
 	killNonExistent.Header.Set("X-Requested-With", "workspace-mcp-ui")
 	for _, c := range sessCookies {
 		killNonExistent.AddCookie(c)
@@ -244,7 +244,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 		t.Fatalf("expected 403 (not 404) for unauthorized kill on nonexistent task, got %d", recKillNonExistent.Code)
 	}
 
-	wrongMethodReq := httptest.NewRequest(http.MethodPost, "/tasks/api/bg-does-not-exist", nil)
+	wrongMethodReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/api/bg-does-not-exist", nil)
 	for _, c := range sessCookies {
 		wrongMethodReq.AddCookie(c)
 	}
@@ -255,7 +255,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	}
 
 	// Unknown subpath under /tasks/ returns 404.
-	unknownReq := httptest.NewRequest(http.MethodGet, "/tasks/does-not-exist", nil)
+	unknownReq := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/does-not-exist", nil)
 	for _, c := range sessCookies {
 		unknownReq.AddCookie(c)
 	}
@@ -343,7 +343,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	// 1. Per-request unique CSP nonce on GET /tasks/login (no 'unsafe-inline')
 	nonceRe := regexp.MustCompile(`'nonce-([^']+)'`)
 	rec1 := httptest.NewRecorder()
-	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/tasks/login", nil))
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "http://localhost/tasks/login", nil))
 	csp1 := rec1.Header().Get("Content-Security-Policy")
 	if strings.Contains(csp1, "unsafe-inline") {
 		t.Fatalf("login CSP must not allow unsafe-inline: %q", csp1)
@@ -354,7 +354,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	}
 
 	rec2 := httptest.NewRecorder()
-	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/tasks/login", nil))
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "http://localhost/tasks/login", nil))
 	m2 := nonceRe.FindStringSubmatch(rec2.Header().Get("Content-Security-Policy"))
 	if len(m2) != 2 || m2[1] == m1[1] {
 		t.Fatalf("expected unique per-request CSP nonce, got %q and %q", m1[1], m2[1])
@@ -362,7 +362,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 
 	// 2. Oversized POST /tasks/login (> 16 KiB) rejected with 413
 	bigBody := "client_id=dev-client&password=" + strings.Repeat("a", maxTasksLoginBodyBytes+1024)
-	bigReq := httptest.NewRequest(http.MethodPost, "/tasks/login", strings.NewReader(bigBody))
+	bigReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(bigBody))
 	bigReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	recBig := httptest.NewRecorder()
 	handler.ServeHTTP(recBig, bigReq)
@@ -374,7 +374,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	csrfRe := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
 	loginCSRF := csrfRe.FindStringSubmatch(rec2.Body.String())[1]
 	loginForm := url.Values{"csrf_token": {loginCSRF}, "client_id": {"dev-client"}, "password": {"super-secret-admin-pass"}}
-	loginReq := httptest.NewRequest(http.MethodPost, "/tasks/login", strings.NewReader(loginForm.Encode()))
+	loginReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(loginForm.Encode()))
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range rec2.Result().Cookies() {
 		loginReq.AddCookie(c)
@@ -386,7 +386,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	}
 	sessCookies := recLogin.Result().Cookies()
 
-	pageReq := httptest.NewRequest(http.MethodGet, "/tasks", nil)
+	pageReq := httptest.NewRequest(http.MethodGet, "http://localhost/tasks", nil)
 	for _, c := range sessCookies {
 		pageReq.AddCookie(c)
 	}
@@ -427,13 +427,13 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 
 	// GET /tasks/logout -> 405
 	recLogoutGet := httptest.NewRecorder()
-	handler.ServeHTTP(recLogoutGet, httptest.NewRequest(http.MethodGet, "/tasks/logout", nil))
+	handler.ServeHTTP(recLogoutGet, httptest.NewRequest(http.MethodGet, "http://localhost/tasks/logout", nil))
 	if recLogoutGet.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /tasks/logout expected 405, got %d", recLogoutGet.Code)
 	}
 
 	// POST /tasks/logout without CSRF token -> 403
-	badLogoutReq := httptest.NewRequest(http.MethodPost, "/tasks/logout", strings.NewReader(""))
+	badLogoutReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/logout", strings.NewReader(""))
 	badLogoutReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range sessCookies {
 		badLogoutReq.AddCookie(c)
@@ -446,7 +446,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 
 	// POST /tasks/logout with valid CSRF token + cookie -> 303
 	logoutCSRF := csrfRe.FindStringSubmatch(recPage.Body.String())[1]
-	okLogoutReq := httptest.NewRequest(http.MethodPost, "/tasks/logout", strings.NewReader(url.Values{"csrf_token": {logoutCSRF}}.Encode()))
+	okLogoutReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/logout", strings.NewReader(url.Values{"csrf_token": {logoutCSRF}}.Encode()))
 	okLogoutReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range sessCookies {
 		okLogoutReq.AddCookie(c)
@@ -541,7 +541,7 @@ func TestTasksAPIToolLevelRBAC(t *testing.T) {
 
 	// Login as limited-client via /tasks/login to obtain dashboard session cookies.
 	recLoginGet := httptest.NewRecorder()
-	handler.ServeHTTP(recLoginGet, httptest.NewRequest(http.MethodGet, "/tasks/login", nil))
+	handler.ServeHTTP(recLoginGet, httptest.NewRequest(http.MethodGet, "http://localhost/tasks/login", nil))
 	if recLoginGet.Code != http.StatusOK {
 		t.Fatalf("GET /tasks/login expected 200, got %d", recLoginGet.Code)
 	}
@@ -555,7 +555,7 @@ func TestTasksAPIToolLevelRBAC(t *testing.T) {
 		"client_id":  {"limited-client"},
 		"password":   {"super-secret-admin-pass-1234"},
 	}
-	loginReq := httptest.NewRequest(http.MethodPost, "/tasks/login", strings.NewReader(form.Encode()))
+	loginReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(form.Encode()))
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range recLoginGet.Result().Cookies() {
 		loginReq.AddCookie(c)
@@ -567,7 +567,7 @@ func TestTasksAPIToolLevelRBAC(t *testing.T) {
 	}
 	sessCookies := recLoginPost.Result().Cookies()
 
-	reqList := httptest.NewRequest(http.MethodGet, "/tasks/api", nil)
+	reqList := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api", nil)
 	for _, c := range sessCookies {
 		reqList.AddCookie(c)
 	}
@@ -577,7 +577,7 @@ func TestTasksAPIToolLevelRBAC(t *testing.T) {
 		t.Fatalf("GET /tasks/api without list_bg expected 403, got %d: %s", recList.Code, recList.Body.String())
 	}
 
-	reqDetail := httptest.NewRequest(http.MethodGet, "/tasks/api/"+infoA.ID, nil)
+	reqDetail := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api/"+infoA.ID, nil)
 	for _, c := range sessCookies {
 		reqDetail.AddCookie(c)
 	}

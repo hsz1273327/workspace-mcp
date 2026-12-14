@@ -251,7 +251,7 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 		t.Fatalf("NewHTTPHandler(off): %v", err)
 	}
 	rec := httptest.NewRecorder()
-	hOff.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{}`)))
+	hOff.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 when review_http disabled, got %d", rec.Code)
 	}
@@ -265,20 +265,20 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 
 	// Wrong method -> 405
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/review", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost/v1/review", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for GET, got %d", rec.Code)
 	}
 
 	// Missing Bearer -> 401
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"project":"github.com/acme/demo"}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"project":"github.com/acme/demo"}`)))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without token, got %d", rec.Code)
 	}
 
 	// Wrong Bearer -> 401
-	reqBadTok := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"project":"github.com/acme/demo"}`))
+	reqBadTok := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"project":"github.com/acme/demo"}`))
 	reqBadTok.Header.Set("Authorization", "Bearer wrong-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, reqBadTok)
@@ -287,7 +287,7 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 	}
 
 	// Disallowed project -> 403
-	reqForbidden := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"project":"github.com/evil/other","fetch":false}`))
+	reqForbidden := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"project":"github.com/evil/other","fetch":false}`))
 	reqForbidden.Header.Set("Authorization", "Bearer ci-secret-token-85")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, reqForbidden)
@@ -297,7 +297,7 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 
 	// Valid request -> 200 with structured ReviewResult
 	body := bytes.NewBufferString(`{"project":"github.com/acme/demo","base_ref":"master","head_ref":"feature/review-me","fetch":false,"focus":"security"}`)
-	reqOK := httptest.NewRequest(http.MethodPost, "/v1/review", body)
+	reqOK := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", body)
 	reqOK.Header.Set("Authorization", "Bearer ci-secret-token-85")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, reqOK)
@@ -313,7 +313,7 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 	}
 
 	// Full-repository audit mode via HTTP -> 200 with mode="full"
-	reqFull := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"mode":"full","project":"github.com/acme/demo","fetch":false,"focus":"architecture"}`))
+	reqFull := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"mode":"full","project":"github.com/acme/demo","fetch":false,"focus":"architecture"}`))
 	reqFull.Header.Set("Authorization", "Bearer ci-secret-token-85")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, reqFull)
@@ -329,7 +329,7 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 	}
 
 	// Invalid mode -> 400
-	reqBadMode := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"mode":"invalid","project":"github.com/acme/demo","fetch":false}`))
+	reqBadMode := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"mode":"invalid","project":"github.com/acme/demo","fetch":false}`))
 	reqBadMode.Header.Set("Authorization", "Bearer ci-secret-token-85")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, reqBadMode)
@@ -350,7 +350,7 @@ func TestReviewHTTPEndpointRateLimitAndConcurrencyCap(t *testing.T) {
 
 	// 1. Per-IP rate limit: first 2 requests pass rate limiter (even if body is invalid JSON -> 400), 3rd returns 429.
 	for i := 0; i < 2; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{bad-json`))
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{bad-json`))
 		req.RemoteAddr = "198.51.100.10:12345"
 		req.Header.Set("Authorization", "Bearer ci-secret-token-85")
 		rec := httptest.NewRecorder()
@@ -360,7 +360,7 @@ func TestReviewHTTPEndpointRateLimitAndConcurrencyCap(t *testing.T) {
 		}
 	}
 
-	reqRateLimited := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{}`))
+	reqRateLimited := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{}`))
 	reqRateLimited.RemoteAddr = "198.51.100.10:12346"
 	reqRateLimited.Header.Set("Authorization", "Bearer ci-secret-token-85")
 	recRL := httptest.NewRecorder()
@@ -370,7 +370,7 @@ func TestReviewHTTPEndpointRateLimitAndConcurrencyCap(t *testing.T) {
 	}
 
 	// Different IP is not affected by the first IP's rate limit.
-	reqOtherIP := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{bad-json`))
+	reqOtherIP := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{bad-json`))
 	reqOtherIP.RemoteAddr = "198.51.100.20:12347"
 	reqOtherIP.Header.Set("Authorization", "Bearer ci-secret-token-85")
 	recOther := httptest.NewRecorder()
@@ -408,7 +408,7 @@ func TestReviewHTTPEndpointConcurrencyCapReturns503(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		req := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"mode":"full","project":"github.com/acme/demo","fetch":false}`))
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"mode":"full","project":"github.com/acme/demo","fetch":false}`))
 		req.RemoteAddr = "198.51.100.30:1111"
 		req.Header.Set("Authorization", "Bearer ci-secret-token-85")
 		rec := httptest.NewRecorder()
@@ -420,7 +420,7 @@ func TestReviewHTTPEndpointConcurrencyCapReturns503(t *testing.T) {
 	<-firstStarted
 	time.Sleep(80 * time.Millisecond)
 
-	req2 := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{"mode":"full","project":"github.com/acme/demo","fetch":false}`))
+	req2 := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"mode":"full","project":"github.com/acme/demo","fetch":false}`))
 	req2.RemoteAddr = "198.51.100.31:2222"
 	req2.Header.Set("Authorization", "Bearer ci-secret-token-85")
 	rec2 := httptest.NewRecorder()
@@ -447,7 +447,7 @@ func TestReviewHTTPEndpointPreAuthRateLimitBlocksBruteForce(t *testing.T) {
 
 	// First 2 unauthenticated/wrong-token probes return 401 and consume the per-IP quota.
 	for i := 0; i < 2; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{}`))
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{}`))
 		req.RemoteAddr = "203.0.113.55:40000"
 		req.Header.Set("Authorization", "Bearer wrong-token")
 		rec := httptest.NewRecorder()
@@ -458,7 +458,7 @@ func TestReviewHTTPEndpointPreAuthRateLimitBlocksBruteForce(t *testing.T) {
 	}
 
 	// 3rd unauthenticated probe from the same IP is throttled with 429 BEFORE auth check.
-	req3 := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{}`))
+	req3 := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{}`))
 	req3.RemoteAddr = "203.0.113.55:40001"
 	req3.Header.Set("Authorization", "Bearer wrong-token")
 	rec3 := httptest.NewRecorder()
@@ -468,7 +468,7 @@ func TestReviewHTTPEndpointPreAuthRateLimitBlocksBruteForce(t *testing.T) {
 	}
 
 	// A different IP is still unaffected and reaches auth check (401 on wrong token).
-	reqOther := httptest.NewRequest(http.MethodPost, "/v1/review", strings.NewReader(`{}`))
+	reqOther := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{}`))
 	reqOther.RemoteAddr = "203.0.113.56:40002"
 	reqOther.Header.Set("Authorization", "Bearer wrong-token")
 	recOther := httptest.NewRecorder()

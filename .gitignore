@@ -7,7 +7,7 @@
 *.dll
 *.so
 *.dylib
-workspace-mcp
+/workspace-mcp
 
 # Test and coverage output
 *.test

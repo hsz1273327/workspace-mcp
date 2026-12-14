@@ -877,8 +877,11 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	mcpHandler := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server {
 		return srv
 	}, &sdkmcp.StreamableHTTPOptions{
-		Stateless:                  true,
-		DisableLocalhostProtection: len(allowedHosts) > 0,
+		Stateless: true,
+		// Host allowlist enforcement is applied uniformly to all HTTP routes
+		// (including loopback-only enforcement when allowed_hosts is empty)
+		// by hostAllowlistMiddleware below.
+		DisableLocalhostProtection: true,
 	})
 
 	mcpPath := deps.Config.Server.MCPPath
@@ -949,11 +952,7 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 
 	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))
 
-	var handler http.Handler = mux
-	if len(allowedHosts) > 0 {
-		handler = hostAllowlistMiddleware(allowedHosts, mux)
-	}
-	return handler, nil
+	return hostAllowlistMiddleware(allowedHosts, mux), nil
 }
 
 type oauthProtectedResourceMetadata struct {

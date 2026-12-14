@@ -32,6 +32,7 @@ const (
 	defaultInboxEntries   = 200
 	maxInboxEntries       = 1000
 	maxSyncRespPreview    = 4096
+	maxSyncRespBytes      = 1 << 20 // 1 MiB cap for parsing full sync/job-status JSON responses
 	defaultSyncTimeout    = 30 * time.Second
 	maxSyncTimeout        = 2 * time.Minute
 )
@@ -900,8 +901,15 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncRespPreview))
-	preview := strings.TrimSpace(string(bodyBytes))
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSyncRespBytes))
+	if readErr != nil {
+		return nil, fmt.Errorf("read inbox sync response: %w", readErr)
+	}
+	previewBytes := bodyBytes
+	if len(previewBytes) > maxSyncRespPreview {
+		previewBytes = previewBytes[:maxSyncRespPreview]
+	}
+	preview := strings.TrimSpace(string(previewBytes))
 	durationMs := time.Since(start).Milliseconds()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

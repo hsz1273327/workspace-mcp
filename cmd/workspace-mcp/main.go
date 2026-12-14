@@ -43,10 +43,16 @@ func main() {
 		return
 	}
 
+	if err := runServer(configPath); err != nil {
+		os.Exit(1)
+	}
+}
+
+func runServer(configPath string) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	logger := newLogger(cfg.Logging.Level)
@@ -55,13 +61,13 @@ func main() {
 	guard, err := security.NewPathGuard(cfg.Workspace.Root, cfg.Workspace.AllowedProjects)
 	if err != nil {
 		logger.Error("failed to initialize path guard", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	verifier, builtinOAuth, err := buildAuthMiddleware(cfg, logger)
 	if err != nil {
 		logger.Error("failed to initialize authentication verifier", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	overrides := make(map[string]runtime.Mode, len(cfg.Runtime.ProjectOverrides))
@@ -87,7 +93,7 @@ func main() {
 	sandboxMode, err := security.NormalizeSandboxMode(cfg.Execution.Sandbox.Mode)
 	if err != nil {
 		logger.Error("failed to initialize sandbox mode", "error", err)
-		os.Exit(1)
+		return err
 	}
 	if sandboxMode != security.SandboxOff {
 		abi := security.LandlockABIVersion()
@@ -132,10 +138,15 @@ func main() {
 		},
 	})
 
+	defer taskMgr.Shutdown()
+
 	controlCreds, credErr := task.NewControlCredentials(cfg.Credentials)
 	if credErr != nil {
 		logger.Error("failed to initialize control-plane CLI credentials", "error", credErr)
-		os.Exit(1)
+		return credErr
+	}
+	if controlCreds != nil {
+		defer controlCreds.Close()
 	}
 	cloneAllowedHosts := append([]string(nil), cfg.Workspace.AllowedCloneHosts...)
 	for _, targetHost := range cfg.Workspace.HostAliases {
@@ -153,7 +164,7 @@ func main() {
 		emailNotifier, notifyErr := notify.NewEmailNotifier(cfg.Notifications.Email)
 		if notifyErr != nil {
 			logger.Error("failed to initialize email notifier", "error", notifyErr)
-			os.Exit(1)
+			return notifyErr
 		}
 		notifiers = append(notifiers, emailNotifier)
 		logger.Info("email task completion notifications enabled",
@@ -166,7 +177,7 @@ func main() {
 		webhookNotifier, webhookErr := notify.NewWebhookNotifier(cfg.Notifications.Webhook)
 		if webhookErr != nil {
 			logger.Error("failed to initialize webhook notifier", "error", webhookErr)
-			os.Exit(1)
+			return webhookErr
 		}
 		notifiers = append(notifiers, webhookNotifier)
 		logger.Info("webhook task completion notifications enabled",
@@ -182,22 +193,23 @@ func main() {
 	subagentEng, subErr := subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
 	if subErr != nil {
 		logger.Error("failed to initialize subagent engine", "error", subErr)
-		os.Exit(1)
+		return subErr
 	}
 	if subagentEng != nil {
+		defer subagentEng.Shutdown()
 		logger.Info("subagent engine enabled", "summary", subagentEng.Summary())
 	}
 
 	previewSvc, err := buildPreviewService(cfg, logger)
 	if err != nil {
 		logger.Error("failed to initialize preview service", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	authorizer, err := security.NewClientAuthorizerFromConfig(cfg)
 	if err != nil {
 		logger.Error("failed to initialize client RBAC authorizer", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
@@ -214,7 +226,7 @@ func main() {
 	})
 	if err != nil {
 		logger.Error("failed to build MCP HTTP handler", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	httpSrv := &http.Server{
@@ -255,9 +267,7 @@ func main() {
 	case serveErr := <-errCh:
 		if serveErr != nil {
 			logger.Error("server exited with error", "error", serveErr)
-			subagentEng.Shutdown()
-			taskMgr.Shutdown()
-			os.Exit(1)
+			return serveErr
 		}
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining HTTP server and background tasks")
@@ -266,10 +276,9 @@ func main() {
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("http server shutdown error", "error", err)
 		}
-		subagentEng.Shutdown()
-		taskMgr.Shutdown()
 		logger.Info("workspace-mcp stopped cleanly")
 	}
+	return nil
 }
 
 func housekeepingInterval(idleTTL time.Duration) time.Duration {
