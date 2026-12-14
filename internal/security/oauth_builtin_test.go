@@ -904,3 +904,95 @@ func TestBuiltinOAuthSigningSecretMinLengthAndWeakPasswordCheck(t *testing.T) {
 		t.Fatalf("expected strong password not to be flagged, got reason=%q", reason)
 	}
 }
+
+func TestBuiltinOAuthTokenRateLimitAndNoClientEnumeration(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
+		PublicURL:     "https://mcp.example.com",
+		ClientID:      "real-client",
+		ClientSecret:  "super-secret-value",
+		AdminPassword: "admin-password-1234",
+		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
+		AllowedRedirectURIs: []string{
+			"https://gemini.google.com/oauth/callback",
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+
+	callToken := func(ip, cid, csec string) *httptest.ResponseRecorder {
+		form := url.Values{
+			"grant_type":    {"authorization_code"},
+			"client_id":     {cid},
+			"client_secret": {csec},
+			"code":          {"fake-code"},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.RemoteAddr = ip + ":12345"
+		rec := httptest.NewRecorder()
+		srv.TokenHandler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	recUnknown := callToken("198.51.100.1", "nonexistent-client", "wrong")
+	recWrongSecret := callToken("198.51.100.2", "real-client", "wrong")
+	if recUnknown.Code != http.StatusUnauthorized || recWrongSecret.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for both, got unknown=%d wrongSecret=%d", recUnknown.Code, recWrongSecret.Code)
+	}
+	if recUnknown.Body.String() != recWrongSecret.Body.String() {
+		t.Fatalf("expected identical error body to prevent client_id enumeration:\nunknown=%s\nwrong=%s", recUnknown.Body.String(), recWrongSecret.Body.String())
+	}
+
+	for i := 0; i < builtinTokenRateLimitMax; i++ {
+		rec := callToken("198.51.100.10", "real-client", "wrong")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+	}
+	recLimited := callToken("198.51.100.10", "real-client", "super-secret-value")
+	if recLimited.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after %d failed token requests, got %d", builtinTokenRateLimitMax, recLimited.Code)
+	}
+	if recLimited.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 429 response")
+	}
+
+	recOther := callToken("198.51.100.11", "real-client", "wrong")
+	if recOther.Code != http.StatusUnauthorized {
+		t.Fatalf("expected distinct IP not to be rate-limited, got %d", recOther.Code)
+	}
+}
+
+func TestBuiltinOAuthGlobalFailedLoginCircuitBreaker(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
+		PublicURL:     "https://mcp.example.com",
+		ClientID:      "gemini-web",
+		ClientSecret:  "secret-1",
+		AdminPassword: "admin-password-1234",
+		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
+		AllowedRedirectURIs: []string{
+			"https://gemini.google.com/oauth/callback",
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+
+	for i := 0; i < builtinGlobalRateLimitMax; i++ {
+		srv.recordFailedLogin(fmt.Sprintf("203.0.113.%d", i%250+1))
+	}
+
+	if !srv.isRateLimited("198.51.100.99") {
+		t.Fatal("expected unseen IP to be blocked once global failed-login circuit breaker trips")
+	}
+
+	now = now.Add(builtinRateLimitWindow + time.Second)
+	if srv.isRateLimited("198.51.100.99") {
+		t.Fatal("expected global circuit breaker to reset after rate-limit window elapses")
+	}
+}
