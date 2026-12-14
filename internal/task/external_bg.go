@@ -87,7 +87,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		effTimeout = m.limits.DefaultBGTimeout
 	}
 	if effTimeout <= 0 {
-		effTimeout = 10 * time.Minute
+		effTimeout = 30 * time.Minute
 	}
 	if m.limits.MaxBGTimeout > 0 && effTimeout > m.limits.MaxBGTimeout {
 		effTimeout = m.limits.MaxBGTimeout

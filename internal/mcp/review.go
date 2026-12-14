@@ -124,7 +124,7 @@ type ReviewCodeInput struct {
 	Model      string   `json:"model,omitempty" jsonschema:"Optional model override for this review run"`
 	Title      string   `json:"title,omitempty" jsonschema:"Optional short task label (e.g. 'PR #89 diff review') included in list_bg and completion notifications for self-describing async wake-ups"`
 	Provider   string   `json:"provider,omitempty" jsonschema:"Optional provider override for this review run"`
-	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (bounded by subagent.max_timeout)"`
+	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for mode=full repo audits."`
 }
 
 // ReviewHTTPRequest is the JSON request body accepted by optional POST /v1/review for CI integration.

@@ -433,7 +433,7 @@ subagent:
   # 可选：dispatch_subagent 会话持久化目录绝对路径（支持 session_id 断点续跑）
   # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_SESSION_DIR
   session_dir: ""
-  default_timeout: "10m"
+  default_timeout: "30m"
   max_timeout: "1h"
   idle_ttl: "1h"
   # 控制面工具开关（仍需在 auth.oauth.builtin.clients.<id> 中单独授予 allow_subagent_review / allow_subagent_dispatch）

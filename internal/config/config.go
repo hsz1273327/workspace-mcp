@@ -488,7 +488,7 @@ func Default() *Config {
 			},
 			Binary:          "pi",
 			APIKeyEnvs:      []string{},
-			DefaultTimeout:  Duration{Duration: 10 * time.Minute},
+			DefaultTimeout:  Duration{Duration: 30 * time.Minute},
 			MaxTimeout:      Duration{Duration: time.Hour},
 			IdleTTL:         Duration{Duration: time.Hour},
 			ReviewEnabled:   true,
