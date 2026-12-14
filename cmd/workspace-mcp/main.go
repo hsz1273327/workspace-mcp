@@ -188,11 +188,13 @@ func main() {
 	}
 
 	httpSrv := &http.Server{
-		Addr:         cfg.Server.ListenAddr,
-		Handler:      handler,
-		ReadTimeout:  cfg.Server.ReadTimeout.Duration,
-		WriteTimeout: cfg.Server.WriteTimeout.Duration,
-		IdleTimeout:  cfg.Server.IdleTimeout.Duration,
+		Addr:              cfg.Server.ListenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       cfg.Server.ReadTimeout.Duration,
+		WriteTimeout:      cfg.Server.WriteTimeout.Duration,
+		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

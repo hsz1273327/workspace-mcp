@@ -31,18 +31,20 @@ const (
 	// MinRecommendedPasswordRunes is the recommended minimum length for admin/dashboard passwords.
 	MinRecommendedPasswordRunes = 12
 
-	builtinOAuthSubject    = "owner"
-	builtinAuthCodeTTL     = 60 * time.Second
-	builtinCSRFTokenBytes  = 32
-	builtinTokenBytes      = 32
-	builtinCSRFCookieName  = "workspace_mcp_oauth_csrf"
-	builtinMaxFormBytes    = 16 * 1024
-	builtinMaxCodes        = 128
-	builtinMaxRefresh      = 64
-	builtinMaxRateLimitIPs = 1024
-	builtinRateLimitMax    = 10
-	builtinRateLimitWindow = 15 * time.Minute
-	builtinClockSkew       = time.Minute
+	builtinOAuthSubject       = "owner"
+	builtinAuthCodeTTL        = 60 * time.Second
+	builtinCSRFTokenBytes     = 32
+	builtinTokenBytes         = 32
+	builtinCSRFCookieName     = "workspace_mcp_oauth_csrf"
+	builtinMaxFormBytes       = 16 * 1024
+	builtinMaxCodes           = 128
+	builtinMaxRefresh         = 64
+	builtinMaxRateLimitIPs    = 1024
+	builtinRateLimitMax       = 10
+	builtinGlobalRateLimitMax = 100
+	builtinTokenRateLimitMax  = 20
+	builtinRateLimitWindow    = 15 * time.Minute
+	builtinClockSkew          = time.Minute
 )
 
 type oauthClientIDContextKey struct{}
@@ -178,10 +180,12 @@ type BuiltinOAuthServer struct {
 	ipResolver       *ClientIPResolver
 	nowFunc          func() time.Time
 
-	mu            sync.Mutex
-	codes         map[string]authCodeRecord
-	refreshTokens map[string]refreshTokenRecord // keyed by hex(sha256(refresh_token))
-	failedLogins  map[string][]time.Time        // keyed by client IP
+	mu                 sync.Mutex
+	codes              map[string]authCodeRecord
+	refreshTokens      map[string]refreshTokenRecord // keyed by hex(sha256(refresh_token))
+	failedLogins       map[string][]time.Time        // keyed by client IP
+	globalFailedLogins []time.Time                   // global failed login timestamps across all IPs
+	failedTokenReqs    map[string][]time.Time        // keyed by client IP for /oauth/token failures
 }
 
 type authorizeTemplateData struct {
@@ -384,6 +388,7 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 		codes:            make(map[string]authCodeRecord),
 		refreshTokens:    make(map[string]refreshTokenRecord),
 		failedLogins:     make(map[string][]time.Time),
+		failedTokenReqs:  make(map[string][]time.Time),
 	}
 
 	if srv.stateFile != "" {
@@ -635,6 +640,13 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 			return
 		}
 
+		clientIP := s.clientIP(r)
+		if s.isTokenRateLimited(clientIP) {
+			w.Header().Set("Retry-After", strconv.Itoa(int(builtinRateLimitWindow.Seconds())))
+			writeOAuthTokenError(w, http.StatusTooManyRequests, "slow_down", "too many failed token requests; try again later")
+			return
+		}
+
 		r.Body = http.MaxBytesReader(w, r.Body, builtinMaxFormBytes)
 		if err := r.ParseForm(); err != nil {
 			writeOAuthTokenError(w, http.StatusBadRequest, "invalid_request", "invalid form body")
@@ -643,6 +655,7 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 
 		clientID, err := s.authenticateTokenClient(r)
 		if err != nil {
+			s.recordFailedTokenReq(clientIP)
 			if s.hasConfidentialClient() {
 				w.Header().Set("WWW-Authenticate", `Basic realm="workspace-mcp"`)
 			}
@@ -653,10 +666,19 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 		grantType := strings.TrimSpace(r.PostFormValue("grant_type"))
 		switch grantType {
 		case "authorization_code":
-			s.handleAuthorizationCodeGrant(w, r, clientID)
+			if s.handleAuthorizationCodeGrant(w, r, clientID) {
+				s.clearFailedTokenReqs(clientIP)
+			} else {
+				s.recordFailedTokenReq(clientIP)
+			}
 		case "refresh_token":
-			s.handleRefreshTokenGrant(w, r, clientID)
+			if s.handleRefreshTokenGrant(w, r, clientID) {
+				s.clearFailedTokenReqs(clientIP)
+			} else {
+				s.recordFailedTokenReq(clientIP)
+			}
 		default:
+			s.recordFailedTokenReq(clientIP)
 			writeOAuthTokenError(w, http.StatusBadRequest, "unsupported_grant_type", "supported grant types are authorization_code and refresh_token")
 		}
 	})
@@ -707,24 +729,24 @@ func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, e
 		// with clients that omit form-encoding before Base64.
 		client := s.findClientBasic(basicUser)
 		if client == nil {
-			return "", errors.New("unknown client_id")
+			return "", errors.New("invalid client credentials")
 		}
 		if formID != "" && subtle.ConstantTimeCompare([]byte(formID), []byte(client.clientID)) != 1 {
-			return "", errors.New("mismatched client_id")
+			return "", errors.New("invalid client credentials")
 		}
 		if client.clientSecret != "" && !matchBasicCredential(basicPass, client.clientSecret) {
-			return "", errors.New("invalid client_secret")
+			return "", errors.New("invalid client credentials")
 		}
 		return client.clientID, nil
 	}
 
 	client := s.findClient(formID)
 	if client == nil {
-		return "", errors.New("unknown client_id")
+		return "", errors.New("invalid client credentials")
 	}
 	if client.clientSecret != "" {
 		if subtle.ConstantTimeCompare([]byte(formSecret), []byte(client.clientSecret)) != 1 {
-			return "", errors.New("invalid client_secret")
+			return "", errors.New("invalid client credentials")
 		}
 	}
 	return client.clientID, nil
@@ -739,18 +761,18 @@ func matchBasicCredential(raw, expected string) bool {
 	return subtle.ConstantTimeCompare([]byte(raw), []byte(expected)) == 1
 }
 
-func (s *BuiltinOAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, clientID string) {
+func (s *BuiltinOAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, clientID string) bool {
 	code := strings.TrimSpace(r.PostFormValue("code"))
 	redirectURI := strings.TrimSpace(r.PostFormValue("redirect_uri"))
 	codeVerifier := strings.TrimSpace(r.PostFormValue("code_verifier"))
 
 	if code == "" || redirectURI == "" || codeVerifier == "" {
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_request", "code, redirect_uri, and code_verifier are required")
-		return
+		return false
 	}
 	if len(codeVerifier) < 43 || len(codeVerifier) > 128 {
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "invalid PKCE code_verifier length")
-		return
+		return false
 	}
 
 	now := s.nowFunc()
@@ -765,25 +787,26 @@ func (s *BuiltinOAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter,
 
 	if !ok || now.After(rec.ExpiresAt) {
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or expired")
-		return
+		return false
 	}
 	if rec.ClientID != clientID || rec.RedirectURI != redirectURI {
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "authorization code binding mismatch")
-		return
+		return false
 	}
 	if !verifyPKCES256(codeVerifier, rec.CodeChallenge) {
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
-		return
+		return false
 	}
 
 	s.issueTokenPair(w, clientID, rec.Scope)
+	return true
 }
 
-func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, clientID string) {
+func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, clientID string) bool {
 	rawRefresh := strings.TrimSpace(r.PostFormValue("refresh_token"))
 	if rawRefresh == "" {
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
-		return
+		return false
 	}
 
 	tokenHash := hashTokenHex(rawRefresh)
@@ -805,10 +828,11 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 
 	if !ok || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
-		return
+		return false
 	}
 
 	s.issueTokenPair(w, clientID, rec.Scope)
+	return true
 }
 
 func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, scope string) {
@@ -1100,6 +1124,10 @@ func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, cutoff)
+	if len(s.globalFailedLogins) >= builtinGlobalRateLimitMax {
+		return true
+	}
 	kept := filterTimestampsAfter(s.failedLogins[ip], cutoff)
 	if len(kept) == 0 {
 		delete(s.failedLogins, ip)
@@ -1114,14 +1142,11 @@ func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.failedLogins[ip]; !exists && len(s.failedLogins) >= builtinMaxRateLimitIPs {
-		s.pruneFailedLoginsLocked(cutoff)
-		if len(s.failedLogins) >= builtinMaxRateLimitIPs {
-			s.evictOldestFailedLoginLocked()
-		}
+	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, cutoff)
+	if len(s.globalFailedLogins) < builtinGlobalRateLimitMax {
+		s.globalFailedLogins = append(s.globalFailedLogins, now)
 	}
-	kept := filterTimestampsAfter(s.failedLogins[ip], cutoff)
-	s.failedLogins[ip] = append(kept, now)
+	recordBoundedIPFailureLocked(s.failedLogins, ip, now, cutoff)
 }
 
 func (s *BuiltinOAuthServer) clearFailedLogins(ip string) {
@@ -1130,22 +1155,64 @@ func (s *BuiltinOAuthServer) clearFailedLogins(ip string) {
 	s.mu.Unlock()
 }
 
-func (s *BuiltinOAuthServer) pruneFailedLoginsLocked(cutoff time.Time) {
-	for ip, list := range s.failedLogins {
+func (s *BuiltinOAuthServer) isTokenRateLimited(ip string) bool {
+	now := s.nowFunc()
+	cutoff := now.Add(-builtinRateLimitWindow)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := filterTimestampsAfter(s.failedTokenReqs[ip], cutoff)
+	if len(kept) == 0 {
+		delete(s.failedTokenReqs, ip)
+		return false
+	}
+	s.failedTokenReqs[ip] = kept
+	return len(kept) >= builtinTokenRateLimitMax
+}
+
+func (s *BuiltinOAuthServer) recordFailedTokenReq(ip string) {
+	now := s.nowFunc()
+	cutoff := now.Add(-builtinRateLimitWindow)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failedTokenReqs == nil {
+		s.failedTokenReqs = make(map[string][]time.Time)
+	}
+	recordBoundedIPFailureLocked(s.failedTokenReqs, ip, now, cutoff)
+}
+
+func (s *BuiltinOAuthServer) clearFailedTokenReqs(ip string) {
+	s.mu.Lock()
+	delete(s.failedTokenReqs, ip)
+	s.mu.Unlock()
+}
+
+func recordBoundedIPFailureLocked(buckets map[string][]time.Time, ip string, now, cutoff time.Time) {
+	if _, exists := buckets[ip]; !exists && len(buckets) >= builtinMaxRateLimitIPs {
+		pruneBucketsLocked(buckets, cutoff)
+		if len(buckets) >= builtinMaxRateLimitIPs {
+			evictOldestBucketLocked(buckets)
+		}
+	}
+	kept := filterTimestampsAfter(buckets[ip], cutoff)
+	buckets[ip] = append(kept, now)
+}
+
+func pruneBucketsLocked(buckets map[string][]time.Time, cutoff time.Time) {
+	for ip, list := range buckets {
 		kept := filterTimestampsAfter(list, cutoff)
 		if len(kept) == 0 {
-			delete(s.failedLogins, ip)
+			delete(buckets, ip)
 		} else {
-			s.failedLogins[ip] = kept
+			buckets[ip] = kept
 		}
 	}
 }
 
-func (s *BuiltinOAuthServer) evictOldestFailedLoginLocked() {
+func evictOldestBucketLocked(buckets map[string][]time.Time) {
 	var oldestIP string
 	var oldestTime time.Time
 	first := true
-	for ip, list := range s.failedLogins {
+	for ip, list := range buckets {
 		var latest time.Time
 		if len(list) > 0 {
 			latest = list[len(list)-1]
@@ -1157,7 +1224,7 @@ func (s *BuiltinOAuthServer) evictOldestFailedLoginLocked() {
 		}
 	}
 	if !first {
-		delete(s.failedLogins, oldestIP)
+		delete(buckets, oldestIP)
 	}
 }
 
