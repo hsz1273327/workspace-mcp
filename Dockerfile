@@ -1,5 +1,6 @@
 # Multi-stage runtime image for workspace-mcp (linux/amd64 & linux/arm64)
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+# Use golang:1.26-alpine because gitea.dev/tea@v0.16.0 requires go >= 1.26.0 (go.mod targets go 1.25.0).
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 WORKDIR /src
 COPY go.mod go.sum ./

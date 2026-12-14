@@ -1,6 +1,7 @@
 package security
 
 import (
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -14,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -525,5 +527,91 @@ func TestCleanTerminalOutput(t *testing.T) {
 	want := "Cloning into 'repo'...\nReceiving objects: 100% (100/100), done.\nResolving deltas: 100%, done.\n"
 	if got != want {
 		t.Fatalf("CleanTerminalOutput mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestJWKSUnknownKidRefreshCooldown(t *testing.T) {
+	var fetches atomic.Int32
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	defer jwksSrv.Close()
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	verifier, err := NewOAuthVerifier(OAuthOptions{
+		PublicURL:           "https://mcp.example.com",
+		Issuer:              "https://idp.example.com",
+		JWKSURL:             jwksSrv.URL,
+		Audience:            "test-aud",
+		AllowedSubjects:     []string{"user-1"},
+		JWKSRefreshInterval: time.Minute,
+		HTTPClient:          jwksSrv.Client(),
+		Now:                 func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewOAuthVerifier: %v", err)
+	}
+
+	for i := 0; i < 10; i++ {
+		_, err := verifier.getKey(context.Background(), "unknown-kid-"+strconv.Itoa(i))
+		if err == nil {
+			t.Fatalf("expected error for unknown kid")
+		}
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 JWKS fetch within cooldown window, got %d", got)
+	}
+}
+
+func TestOAuthOpaqueTokenRateLimit(t *testing.T) {
+	var userInfoCalls atomic.Int32
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userInfoCalls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer idp.Close()
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	verifier, err := NewOAuthVerifier(OAuthOptions{
+		PublicURL:       "https://mcp.example.com",
+		Issuer:          "https://idp.example.com",
+		Audience:        "https://mcp.example.com",
+		UserInfoURL:     idp.URL,
+		OpaqueTokenMode: "userinfo",
+		AllowedSubjects: []string{"user-1"},
+		HTTPClient:      idp.Client(),
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewOAuthVerifier: %v", err)
+	}
+
+	h := verifier.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for i := 0; i < opaqueRateLimitPerWindow; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		req.RemoteAddr = "203.0.113.10:12345"
+		req.Header.Set("Authorization", "Bearer opaque-token-"+strconv.Itoa(i))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("request %d: expected 401, got %d", i, rec.Code)
+		}
+	}
+	// Next uncached opaque token from same IP must be rate-limited (429) without calling IdP.
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.RemoteAddr = "203.0.113.10:12345"
+	req.Header.Set("Authorization", "Bearer opaque-token-overflow")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests on overflow, got %d", rec.Code)
+	}
+	if got := userInfoCalls.Load(); got != opaqueRateLimitPerWindow {
+		t.Fatalf("expected IdP calls capped at %d, got %d", opaqueRateLimitPerWindow, got)
 	}
 }

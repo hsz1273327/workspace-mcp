@@ -664,6 +664,16 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	if !srcStat.Mode().IsRegular() {
 		return nil, fmt.Errorf("workspace source %q is not a regular file", source)
 	}
+	repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
+	relSrc, err := filepath.Rel(repoRoot, srcResolved)
+	if err != nil || relSrc == "." || strings.HasPrefix(relSrc, "..") {
+		return nil, fmt.Errorf("source %q is outside repository %q", source, project)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(relSrc), "/") {
+		if strings.HasPrefix(seg, ".") {
+			return nil, fmt.Errorf("source %q must not reference hidden dot-prefixed paths (such as .git or .env)", source)
+		}
+	}
 	if srcStat.Size() > maxBytes {
 		return nil, fmt.Errorf("workspace source %q (%d bytes) exceeds max_export_bytes (%d)", source, srcStat.Size(), maxBytes)
 	}

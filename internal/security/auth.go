@@ -25,19 +25,70 @@ import (
 )
 
 const (
-	cfAccessHeader        = "Cf-Access-Jwt-Assertion"
-	cfAccessCookie        = "CF_Authorization"
-	bearerPrefix          = "Bearer "
-	wellKnownOAuthPR      = "/.well-known/oauth-protected-resource"
-	googleIssuerURL       = "https://accounts.google.com"
-	googleTokenInfoURL    = "https://oauth2.googleapis.com/tokeninfo"
-	defaultOpaqueCacheTTL = time.Minute
-	maxOpaqueCacheTTL     = 5 * time.Minute
-	maxOpaqueCacheEntries = 256
-	maxOAuthRespBytes     = 64 * 1024
+	cfAccessHeader           = "Cf-Access-Jwt-Assertion"
+	cfAccessCookie           = "CF_Authorization"
+	bearerPrefix             = "Bearer "
+	wellKnownOAuthPR         = "/.well-known/oauth-protected-resource"
+	googleIssuerURL          = "https://accounts.google.com"
+	googleTokenInfoURL       = "https://oauth2.googleapis.com/tokeninfo"
+	defaultOpaqueCacheTTL    = time.Minute
+	maxOpaqueCacheTTL        = 5 * time.Minute
+	maxOpaqueCacheEntries    = 256
+	maxOAuthRespBytes        = 64 * 1024
+	maxJWKSRefreshCooldown   = 5 * time.Second
+	opaqueRateLimitWindow    = time.Minute
+	opaqueRateLimitPerWindow = 30
+	maxOpaqueRateLimitKeys   = 1024
 )
 
-var errIdentityForbidden = errors.New("authenticated identity is not in allowed_subjects or allowed_emails")
+var (
+	errIdentityForbidden = errors.New("authenticated identity is not in allowed_subjects or allowed_emails")
+	errOpaqueRateLimited = errors.New("too many uncached opaque token verification requests")
+)
+
+type authClientIPContextKey struct{}
+
+func withAuthClientIP(ctx context.Context, ip string) context.Context {
+	if strings.TrimSpace(ip) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, authClientIPContextKey{}, strings.TrimSpace(ip))
+}
+
+func authClientIPFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(authClientIPContextKey{}).(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return "global"
+}
+
+func requestRemoteIP(r *http.Request) string {
+	if r == nil {
+		return "global"
+	}
+	addr := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(addr); err == nil && strings.TrimSpace(host) != "" {
+		return strings.TrimSpace(host)
+	}
+	if addr != "" {
+		return addr
+	}
+	return "global"
+}
+
+func jwksRefreshCooldown(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return maxJWKSRefreshCooldown
+	}
+	half := interval / 2
+	if half < maxJWKSRefreshCooldown {
+		return half
+	}
+	return maxJWKSRefreshCooldown
+}
 
 // HTTPMiddleware is implemented by authentication verifiers to protect HTTP handlers.
 type HTTPMiddleware interface {
@@ -91,14 +142,16 @@ type OAuthOptions struct {
 
 // CFJWTVerifier verifies Cloudflare Access RS256 JWTs against the team JWKS endpoint.
 type CFJWTVerifier struct {
-	opts      AuthOptions
-	certsURL  string
-	issuer    string
-	nowFunc   func() time.Time
-	client    *http.Client
-	mu        sync.RWMutex
-	keys      map[string]any
-	fetchedAt time.Time
+	opts               AuthOptions
+	certsURL           string
+	issuer             string
+	nowFunc            func() time.Time
+	client             *http.Client
+	mu                 sync.RWMutex
+	keys               map[string]any
+	fetchedAt          time.Time
+	refreshMu          sync.Mutex
+	lastRefreshAttempt time.Time
 }
 
 type opaqueCacheEntry struct {
@@ -126,8 +179,12 @@ type OAuthVerifier struct {
 	discoveredUserInfo string
 	keys               map[string]any
 	fetchedAt          time.Time
+	refreshMu          sync.Mutex
+	lastRefreshAttempt time.Time
 	opaqueMu           sync.RWMutex
 	opaqueCache        map[[32]byte]opaqueCacheEntry
+	opaqueRLMu         sync.Mutex
+	opaqueAttempts     map[string][]time.Time
 }
 
 // MultiAuthVerifier supports both Cloudflare Access and OAuth 2.0 Bearer tokens on the same endpoint.
@@ -353,6 +410,7 @@ func NewOAuthVerifier(opts OAuthOptions) (*OAuthVerifier, error) {
 		client:          client,
 		keys:            make(map[string]any),
 		opaqueCache:     make(map[[32]byte]opaqueCacheEntry),
+		opaqueAttempts:  make(map[string][]time.Time),
 	}, nil
 }
 
@@ -373,7 +431,12 @@ func (v *OAuthVerifier) Middleware(next http.Handler) http.Handler {
 			writeUnauthorized(w, v.resourceMetaURL, "missing Bearer access token")
 			return
 		}
-		if err := v.VerifyToken(r.Context(), token); err != nil {
+		verifyCtx := withAuthClientIP(r.Context(), requestRemoteIP(r))
+		if err := v.VerifyToken(verifyCtx, token); err != nil {
+			if errors.Is(err, errOpaqueRateLimited) {
+				writeTooManyRequests(w, err.Error())
+				return
+			}
 			if errors.Is(err, errIdentityForbidden) {
 				writeForbidden(w, err.Error())
 				return
@@ -431,7 +494,12 @@ func (m *MultiAuthVerifier) Middleware(next http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			if err := m.oauth.VerifyToken(r.Context(), bearerToken); err != nil {
+			verifyCtx := withAuthClientIP(r.Context(), requestRemoteIP(r))
+			if err := m.oauth.VerifyToken(verifyCtx, bearerToken); err != nil {
+				if errors.Is(err, errOpaqueRateLimited) {
+					writeTooManyRequests(w, err.Error())
+					return
+				}
 				if errors.Is(err, errIdentityForbidden) {
 					writeForbidden(w, err.Error())
 					return
@@ -479,6 +547,13 @@ func writeUnauthorized(w http.ResponseWriter, resourceMetaURL, msg string) {
 func writeForbidden(w http.ResponseWriter, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func writeTooManyRequests(w http.ResponseWriter, msg string) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(opaqueRateLimitWindow.Seconds())))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
@@ -544,6 +619,10 @@ func (v *OAuthVerifier) verifyOpaqueToken(ctx context.Context, rawToken string) 
 		return errIdentityForbidden
 	}
 
+	if !v.allowOpaqueLookup(authClientIPFromContext(ctx), now) {
+		return errOpaqueRateLimited
+	}
+
 	var remainingTTL time.Duration
 	var hasRemainingTTL bool
 	var tiClaims *jwtClaims
@@ -601,6 +680,50 @@ func (v *OAuthVerifier) verifyOpaqueToken(ctx context.Context, rawToken string) 
 		return errIdentityForbidden
 	}
 	return nil
+}
+
+func (v *OAuthVerifier) allowOpaqueLookup(clientIP string, now time.Time) bool {
+	if clientIP == "" {
+		clientIP = "global"
+	}
+	v.opaqueRLMu.Lock()
+	defer v.opaqueRLMu.Unlock()
+
+	if v.opaqueAttempts == nil {
+		v.opaqueAttempts = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-opaqueRateLimitWindow)
+	existing := v.opaqueAttempts[clientIP]
+	kept := existing[:0]
+	for _, ts := range existing {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= opaqueRateLimitPerWindow {
+		v.opaqueAttempts[clientIP] = kept
+		return false
+	}
+	if len(v.opaqueAttempts) >= maxOpaqueRateLimitKeys && len(kept) == 0 {
+		for k, list := range v.opaqueAttempts {
+			trimmed := list[:0]
+			for _, ts := range list {
+				if ts.After(cutoff) {
+					trimmed = append(trimmed, ts)
+				}
+			}
+			if len(trimmed) == 0 {
+				delete(v.opaqueAttempts, k)
+			} else {
+				v.opaqueAttempts[k] = trimmed
+			}
+		}
+		if len(v.opaqueAttempts) >= maxOpaqueRateLimitKeys {
+			return false
+		}
+	}
+	v.opaqueAttempts[clientIP] = append(kept, now)
+	return true
 }
 
 func (v *OAuthVerifier) putOpaqueCache(key [32]byte, entry opaqueCacheEntry, now time.Time) {
@@ -894,6 +1017,25 @@ func (v *CFJWTVerifier) getKey(ctx context.Context, kid string) (any, error) {
 		return key, nil
 	}
 
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+
+	now := v.nowFunc()
+	v.mu.RLock()
+	key, ok = v.keys[kid]
+	hasFetched = !v.fetchedAt.IsZero()
+	age = now.Sub(v.fetchedAt)
+	v.mu.RUnlock()
+	if ok && hasFetched && age < v.opts.JWKSRefreshInterval {
+		return key, nil
+	}
+	// Coalesce unknown-kid misses within the refresh cooldown window to prevent
+	// unauthenticated outbound JWKS amplification.
+	if !ok && !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < jwksRefreshCooldown(v.opts.JWKSRefreshInterval) {
+		return nil, fmt.Errorf("jwks key %q not found", kid)
+	}
+	v.lastRefreshAttempt = now
+
 	if err := v.refreshJWKS(ctx); err != nil {
 		// Allow brief stale-key fallback during transient JWKS outages, then fail closed.
 		maxStale := 2 * v.opts.JWKSRefreshInterval
@@ -933,6 +1075,25 @@ func (v *OAuthVerifier) getKey(ctx context.Context, kid string) (any, error) {
 	if ok && hasFetched && age < v.opts.JWKSRefreshInterval {
 		return key, nil
 	}
+
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+
+	now := v.nowFunc()
+	v.mu.RLock()
+	key, ok = v.keys[kid]
+	hasFetched = !v.fetchedAt.IsZero()
+	age = now.Sub(v.fetchedAt)
+	v.mu.RUnlock()
+	if ok && hasFetched && age < v.opts.JWKSRefreshInterval {
+		return key, nil
+	}
+	// Coalesce unknown-kid misses within the refresh cooldown window to prevent
+	// unauthenticated outbound JWKS amplification.
+	if !ok && !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < jwksRefreshCooldown(v.opts.JWKSRefreshInterval) {
+		return nil, fmt.Errorf("jwks key %q not found", kid)
+	}
+	v.lastRefreshAttempt = now
 
 	if err := v.refreshJWKS(ctx); err != nil {
 		maxStale := 2 * v.opts.JWKSRefreshInterval

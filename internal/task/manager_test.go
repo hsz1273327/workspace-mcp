@@ -812,3 +812,76 @@ func TestRunControlCLIPinsGHAndTeaNonInteractiveEnv(t *testing.T) {
 		t.Fatalf("expected pinned non-interactive env %q, got: %q", want, res.Output)
 	}
 }
+
+func TestControlCLIPolicySecondAuditHardening(t *testing.T) {
+	policy := compileControlCLIPolicy(DefaultControlCLIPolicy())
+
+	deniedGit := [][]string{
+		{"grep", "-O", "sh", "pattern"},
+		{"grep", "-Osh", "pattern"},
+		{"grep", "-nO", "sh", "pattern"},
+		{"grep", "--open-files-in-pager=sh", "pattern"},
+		{"diff", "--no-index", "/etc/passwd", "/dev/null"},
+		{"grep", "--no-index", "root", "/etc/passwd"},
+		{"diff", "--output=/tmp/leak.txt"},
+		{"show", "--output=/tmp/leak.txt", "HEAD"},
+		{"log", "--output=/tmp/leak.txt", "-1"},
+		{"worktree", "add", "/tmp/wt"},
+		{"init", "--template=/tmp/tpl"},
+		{"init", "--separate-git-dir=/tmp/gd"},
+	}
+	for _, args := range deniedGit {
+		if err := policy.validateGitArgs(args); err == nil {
+			t.Fatalf("expected git %v to be denied, got nil", args)
+		}
+	}
+
+	allowedGit := [][]string{
+		{"grep", "-n", "-eOPEN", "internal/"},
+		{"diff", "HEAD~1", "HEAD"},
+		{"log", "-n", "5", "--oneline"},
+	}
+	for _, args := range allowedGit {
+		if err := policy.validateGitArgs(args); err != nil {
+			t.Fatalf("expected git %v to be allowed, got %v", args, err)
+		}
+	}
+
+	deniedGH := [][]string{
+		{"auth", "status", "--show-token"},
+		{"auth", "status", "--show-token=true"},
+		{"auth", "status", "-t"},
+		{"auth", "status", "-at"},
+	}
+	for _, args := range deniedGH {
+		if err := policy.validateGHArgs(args); err == nil {
+			t.Fatalf("expected gh %v to be denied, got nil", args)
+		}
+	}
+	if err := policy.validateGHArgs([]string{"auth", "status", "-h", "github.com"}); err != nil {
+		t.Fatalf("expected gh auth status -h github.com to be allowed, got %v", err)
+	}
+
+	deniedTea := [][]string{
+		{"login"},
+		{"logins"},
+		{"open", "1"},
+		{"-l", "mygitea", "logins"},
+		{"--repo", "org/repo", "open"},
+		{"shellcompletion", "bash"},
+	}
+	for _, args := range deniedTea {
+		if err := policy.validateTeaArgs(args); err == nil {
+			t.Fatalf("expected tea %v to be denied, got nil", args)
+		}
+	}
+	allowedTea := [][]string{
+		{"issues", "list"},
+		{"-l", "mygitea", "pulls", "list"},
+	}
+	for _, args := range allowedTea {
+		if err := policy.validateTeaArgs(args); err != nil {
+			t.Fatalf("expected tea %v to be allowed, got %v", args, err)
+		}
+	}
+}

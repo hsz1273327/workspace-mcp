@@ -720,3 +720,31 @@ func TestConfigSecretEnvNames(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadRejectsUnknownFieldsAndTabIndent(t *testing.T) {
+	dir := t.TempDir()
+
+	yamlTypo := filepath.Join(dir, "typo.yaml")
+	if err := os.WriteFile(yamlTypo, []byte("workspace:\n  allowed_project:\n    - github.com/acme/repo\n"), 0o600); err != nil {
+		t.Fatalf("write typo.yaml: %v", err)
+	}
+	if _, err := Load(yamlTypo); err == nil {
+		t.Fatalf("expected Load to reject unknown YAML field allowed_project")
+	}
+
+	jsonTypo := filepath.Join(dir, "typo.json")
+	if err := os.WriteFile(jsonTypo, []byte(`{"workspace":{"allowed_project":["github.com/acme/repo"]}}`), 0o600); err != nil {
+		t.Fatalf("write typo.json: %v", err)
+	}
+	if _, err := Load(jsonTypo); err == nil {
+		t.Fatalf("expected Load to reject unknown JSON field allowed_project")
+	}
+
+	yamlTab := filepath.Join(dir, "tab.yaml")
+	if err := os.WriteFile(yamlTab, []byte("workspace:\n\tallowed_projects:\n\t  - github.com/acme/repo\n"), 0o600); err != nil {
+		t.Fatalf("write tab.yaml: %v", err)
+	}
+	if _, err := Load(yamlTab); err == nil {
+		t.Fatalf("expected Load to reject tab-indented YAML")
+	}
+}

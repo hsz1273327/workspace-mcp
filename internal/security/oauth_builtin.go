@@ -596,6 +596,11 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	target, err := url.Parse(redirectURI)
+	if err != nil {
+		http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
+		return
+	}
 	now := s.nowFunc()
 	s.mu.Lock()
 	s.pruneExpiredCodesLocked(now)
@@ -612,12 +617,6 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 		ExpiresAt:     now.Add(builtinAuthCodeTTL),
 	}
 	s.mu.Unlock()
-
-	target, err := url.Parse(redirectURI)
-	if err != nil {
-		http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
-		return
-	}
 	qp := target.Query()
 	qp.Set("code", code)
 	if state != "" {

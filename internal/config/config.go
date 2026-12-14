@@ -1,9 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -542,10 +544,22 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+func decodeStrictJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("unexpected trailing data in config")
+	}
+	return nil
+}
+
 func unmarshalConfig(path string, raw []byte, cfg *Config) error {
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".json" {
-		return json.Unmarshal(raw, cfg)
+		return decodeStrictJSON(raw, cfg)
 	}
 	// Support the structured YAML subset used by config.example.yaml without external deps.
 	parsed, err := parseSimpleYAML(string(raw))
@@ -556,7 +570,7 @@ func unmarshalConfig(path string, raw []byte, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(jsonBytes, cfg)
+	return decodeStrictJSON(jsonBytes, cfg)
 }
 
 func applyEnvOverrides(cfg *Config) {
@@ -1780,6 +1794,9 @@ func parseSimpleYAML(input string) (map[string]any, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
+		if hasLeadingTab(line) {
+			return nil, fmt.Errorf("line %d: tab indentation is not supported in YAML config (use spaces)", lineNo+1)
+		}
 		indent := countLeadingSpaces(line)
 		trimmed := strings.TrimSpace(line)
 
@@ -1935,6 +1952,20 @@ func stripYAMLComment(line string) string {
 		}
 	}
 	return line
+}
+
+func hasLeadingTab(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ':
+			continue
+		case '\t':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func countLeadingSpaces(s string) int {

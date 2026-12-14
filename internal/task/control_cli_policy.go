@@ -28,9 +28,9 @@ var DefaultAllowedGitSubcommands = []string{
 	"branch", "checkout", "switch", "add", "commit", "tag",
 	"merge", "rebase", "rev-parse", "rev-list", "remote",
 	"ls-remote", "ls-files", "stash", "reset", "restore",
-	"cherry-pick", "worktree", "describe", "shortlog",
+	"cherry-pick", "describe", "shortlog",
 	"blame", "grep", "rm", "mv", "clean", "revert",
-	"diff-tree", "diff-index", "diff-files", "merge-base", "init",
+	"diff-tree", "diff-index", "diff-files", "merge-base",
 }
 
 type ControlCLIPolicy struct {
@@ -66,6 +66,8 @@ var (
 	mandatoryDeniedGitLongFlags = []string{
 		"--git-dir", "--work-tree", "--config-env", "--exec-path", "--ext-diff",
 		"--upload-pack", "--receive-pack", "--exec",
+		"--open-files-in-pager", "--no-index", "--output",
+		"--template", "--separate-git-dir",
 	}
 	mandatoryDeniedGitShortFlags = []string{"-C", "-c"}
 	mandatoryDeniedGitSubcmds    = []string{"config"}
@@ -76,6 +78,12 @@ var (
 		"config":    "gh config can mutate host gh settings such as editor or pager",
 		"codespace": "gh codespace can open remote execution sessions",
 		"cs":        "gh cs can open remote execution sessions",
+	}
+	mandatoryDeniedTeaSubcmds = map[string]string{
+		"login":           "tea login can inspect or mutate host Gitea credentials",
+		"logins":          "tea logins can inspect or mutate host Gitea credentials",
+		"open":            "tea open attempts to launch an external host browser",
+		"shellcompletion": "tea shellcompletion is unnecessary on the control plane",
 	}
 )
 
@@ -170,6 +178,9 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 		if !beforeSubcommand {
 			if activeSubcmd == "rebase" && hasRebaseExecShortFlag(arg) {
 				return errors.New("git rebase flag -x (--exec) is permanently denied in run_control_cli")
+			}
+			if activeSubcmd == "grep" && hasGrepOpenFilesShortFlag(arg) {
+				return errors.New("git grep flag -O (--open-files-in-pager) is permanently denied in run_control_cli")
 			}
 			// Also enforce user-added long-flag denials anywhere before `--`.
 			for _, denied := range p.extraDeniedGitFlags {
@@ -277,8 +288,86 @@ func (p *compiledControlCLIPolicy) validateGHArgs(args []string) error {
 	if reason, denied := mandatoryDeniedGHSubcmds[cmd1]; denied {
 		return fmt.Errorf("gh subcommand %q is permanently denied in run_control_cli (%s)", cmd1, reason)
 	}
-	if cmd1 == "auth" && len(positionals) >= 2 && positionals[1] != "status" {
-		return fmt.Errorf("gh subcommand %q is permanently denied in run_control_cli (only read-only 'gh auth status' is permitted)", "auth "+positionals[1])
+	if cmd1 == "auth" {
+		if len(positionals) >= 2 && positionals[1] != "status" {
+			return fmt.Errorf("gh subcommand %q is permanently denied in run_control_cli (only read-only 'gh auth status' is permitted)", "auth "+positionals[1])
+		}
+		for _, raw := range args {
+			arg := strings.TrimSpace(raw)
+			if arg == "--" {
+				break
+			}
+			if arg == "--show-token" || strings.HasPrefix(arg, "--show-token=") || hasGHAuthShowTokenShortFlag(arg) {
+				return errors.New("gh auth status flag --show-token (-t) is permanently denied in run_control_cli")
+			}
+		}
+	}
+	return nil
+}
+
+// hasGrepOpenFilesShortFlag reports whether arg is `-O` (or a bundled short flag
+// containing `-O`, such as `-nO` or `-Osh`) for `git grep`, while avoiding false
+// positives on value-taking short flags such as `-eFOO` or `-fOPEN`.
+func hasGrepOpenFilesShortFlag(arg string) bool {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
+		return false
+	}
+	for _, ch := range arg[1:] {
+		switch ch {
+		case 'O':
+			return true
+		case 'e', 'f', 'A', 'B', 'C', 'm':
+			return false
+		}
+	}
+	return false
+}
+
+// hasGHAuthShowTokenShortFlag reports whether arg is `-t` (or a bundled short flag
+// containing `-t`) for `gh auth status`, avoiding false positives on `-h`/`-R`/`-H` values.
+func hasGHAuthShowTokenShortFlag(arg string) bool {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
+		return false
+	}
+	for _, ch := range arg[1:] {
+		switch ch {
+		case 't':
+			return true
+		case 'h', 'H', 'R':
+			return false
+		}
+	}
+	return false
+}
+
+// validateTeaArgs enforces immutable security constraints on control-plane `tea`
+// invocations, blocking credential inspection/mutation and external launcher subcommands.
+func (p *compiledControlCLIPolicy) validateTeaArgs(args []string) error {
+	skipNext := false
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "--" {
+			break
+		}
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if arg == "" {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			switch arg {
+			case "-l", "--login", "-r", "--repo", "-o", "--output":
+				skipNext = true
+			}
+			continue
+		}
+		cmd1 := strings.ToLower(arg)
+		if reason, denied := mandatoryDeniedTeaSubcmds[cmd1]; denied {
+			return fmt.Errorf("tea subcommand %q is permanently denied in run_control_cli (%s)", cmd1, reason)
+		}
+		break
 	}
 	return nil
 }

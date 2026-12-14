@@ -438,3 +438,130 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 		t.Fatalf("POST /tasks/logout with valid CSRF expected 303 -> /tasks/login, got %d (%q)", recOKLogout.Code, recOKLogout.Header().Get("Location"))
 	}
 }
+
+func TestTasksAPIToolLevelRBAC(t *testing.T) {
+	root := t.TempDir()
+	repoA := filepath.Join(root, "github.com", "acme", "repo-a")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatalf("mkdir repo-a: %v", err)
+	}
+
+	t.Setenv("TEST_RBAC_ADMIN_PASS", "super-secret-admin-pass-1234")
+	t.Setenv("TEST_RBAC_SIGN_SECRET", "0123456789abcdef0123456789abcdef")
+
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = false
+	cfg.Auth.Mode = "oauth"
+	cfg.Auth.OAuth.Provider = "builtin"
+	cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	cfg.Auth.OAuth.Builtin.AdminPasswordEnv = "TEST_RBAC_ADMIN_PASS"
+	cfg.Auth.OAuth.Builtin.SigningSecretEnv = "TEST_RBAC_SIGN_SECRET"
+	cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{"https://client.example.com/cb/"}
+	cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
+		"limited-client": {
+			AllowedProjects: []string{"github.com/acme/repo-a"},
+			AllowedTools:    []string{"read_file"},
+		},
+	}
+	cfg.Workspace.Root = root
+	cfg.Workspace.AllowedProjects = []string{"github.com/acme/repo-a"}
+	cfg.Server.TasksUIEnabled = true
+	cfg.Server.TasksPath = "/tasks"
+
+	oauthSrv, err := security.NewBuiltinOAuthServer(security.BuiltinOAuthOptions{
+		PublicURL:                  cfg.Auth.OAuth.PublicURL,
+		MCPPath:                    cfg.Server.MCPPath,
+		AdminPassword:              "super-secret-admin-pass-1234",
+		SigningSecret:              []byte("0123456789abcdef0123456789abcdef"),
+		AllowedRedirectURIPrefixes: cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes,
+		Clients: []security.BuiltinOAuthClient{
+			{ClientID: "limited-client"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+
+	guard, err := security.NewPathGuard(root, cfg.Workspace.AllowedProjects)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 32768, []string{"TOKEN", "SECRET"})
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	mgr := task.NewManager(guard, router, outProc, task.Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		MaxRetainedBGTasks: 10,
+		BGTaskRetention:    time.Hour,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+	})
+	t.Cleanup(mgr.Shutdown)
+
+	infoA, err := mgr.StartBG("", "github.com/acme/repo-a", "echo hi", 5*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG: %v", err)
+	}
+	_, _ = mgr.WaitBG(context.Background(), infoA.ID, 0, 4096, 5*time.Second)
+
+	handler, err := NewHTTPHandler(Dependencies{
+		Version:     "test",
+		Config:      cfg,
+		Auth:        oauthSrv,
+		OAuthServer: oauthSrv,
+		Workspace:   workspace.NewService(guard),
+		Tasks:       mgr,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+
+	// Login as limited-client via /tasks/login to obtain dashboard session cookies.
+	recLoginGet := httptest.NewRecorder()
+	handler.ServeHTTP(recLoginGet, httptest.NewRequest(http.MethodGet, "/tasks/login", nil))
+	if recLoginGet.Code != http.StatusOK {
+		t.Fatalf("GET /tasks/login expected 200, got %d", recLoginGet.Code)
+	}
+	csrfRe := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
+	m := csrfRe.FindStringSubmatch(recLoginGet.Body.String())
+	if len(m) != 2 {
+		t.Fatalf("csrf_token not found in login HTML")
+	}
+	form := url.Values{
+		"csrf_token": {m[1]},
+		"client_id":  {"limited-client"},
+		"password":   {"super-secret-admin-pass-1234"},
+	}
+	loginReq := httptest.NewRequest(http.MethodPost, "/tasks/login", strings.NewReader(form.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range recLoginGet.Result().Cookies() {
+		loginReq.AddCookie(c)
+	}
+	recLoginPost := httptest.NewRecorder()
+	handler.ServeHTTP(recLoginPost, loginReq)
+	if recLoginPost.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tasks/login expected 303, got %d", recLoginPost.Code)
+	}
+	sessCookies := recLoginPost.Result().Cookies()
+
+	reqList := httptest.NewRequest(http.MethodGet, "/tasks/api", nil)
+	for _, c := range sessCookies {
+		reqList.AddCookie(c)
+	}
+	recList := httptest.NewRecorder()
+	handler.ServeHTTP(recList, reqList)
+	if recList.Code != http.StatusForbidden {
+		t.Fatalf("GET /tasks/api without list_bg expected 403, got %d: %s", recList.Code, recList.Body.String())
+	}
+
+	reqDetail := httptest.NewRequest(http.MethodGet, "/tasks/api/"+infoA.ID, nil)
+	for _, c := range sessCookies {
+		reqDetail.AddCookie(c)
+	}
+	recDetail := httptest.NewRecorder()
+	handler.ServeHTTP(recDetail, reqDetail)
+	if recDetail.Code != http.StatusForbidden {
+		t.Fatalf("GET /tasks/api/{id} without poll_bg expected 403, got %d: %s", recDetail.Code, recDetail.Body.String())
+	}
+}

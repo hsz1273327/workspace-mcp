@@ -594,6 +594,10 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "list_bg") {
+			writeJSONError(w, http.StatusForbidden, "client is not permitted to list background tasks")
+			return
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		all := deps.Tasks.ListBG()
 		visible := make([]task.BGTaskInfo, 0, len(all))
@@ -695,6 +699,10 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "poll_bg") {
+			writeJSONError(w, http.StatusForbidden, "client is not permitted to inspect background task output")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

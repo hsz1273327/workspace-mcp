@@ -413,6 +413,10 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 		if err := m.controlPolicy.validateGHArgs(args); err != nil {
 			return nil, err
 		}
+	case "tea":
+		if err := m.controlPolicy.validateTeaArgs(args); err != nil {
+			return nil, err
+		}
 	}
 
 	resolvedDir, err := m.guard.ResolveDir(workDir)
