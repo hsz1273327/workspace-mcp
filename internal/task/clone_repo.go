@@ -270,24 +270,11 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 }
 
 func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath string, args []string, timeout time.Duration) (*CloneRepoResult, error) {
-	m.mu.Lock()
-	if m.shuttingDown {
-		m.mu.Unlock()
-		return nil, errors.New("task manager is shutting down")
+	commitBG, releaseBG, err := m.reserveBGSlot(nil)
+	if err != nil {
+		return nil, err
 	}
-	active := 0
-	for _, t := range m.tasks {
-		t.mu.Lock()
-		if t.info.Status == BGStatusRunning {
-			active++
-		}
-		t.mu.Unlock()
-	}
-	if active >= m.limits.MaxBGTasks {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
-	}
-	m.mu.Unlock()
+	defer releaseBG()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
@@ -356,10 +343,11 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 		doneCh:   make(chan struct{}),
 	}
 
-	m.mu.Lock()
-	m.tasks[id] = bt
-	m.pruneFinishedLocked()
-	m.mu.Unlock()
+	if err := commitBG(id, bt); err != nil {
+		_ = os.RemoveAll(targetDir)
+		_ = os.Remove(lockPath)
+		return nil, err
+	}
 
 	go m.watchBGTask(taskCtx, bt)
 	go func() {

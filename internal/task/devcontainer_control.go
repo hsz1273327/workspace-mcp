@@ -247,33 +247,24 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, timeout time.Duration) (*DevContainerControlResult, error) {
 	rebuild := act == "rebuild"
 
-	m.mu.Lock()
-	if m.shuttingDown {
-		m.mu.Unlock()
-		return nil, errors.New("task manager is shutting down")
-	}
-	if m.activeSync[repoRoot] > 0 {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
-	}
-	active := 0
-	for _, t := range m.tasks {
-		t.mu.Lock()
-		if t.info.Status == BGStatusRunning {
-			active++
-			if t.repoRoot == repoRoot {
-				t.mu.Unlock()
-				m.mu.Unlock()
-				return nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
+	commitBG, releaseBG, err := m.reserveBGSlot(func() error {
+		if m.activeSync[repoRoot] > 0 {
+			return fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
+		}
+		for _, t := range m.tasks {
+			t.mu.Lock()
+			busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot
+			t.mu.Unlock()
+			if busy {
+				return fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
 			}
 		}
-		t.mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if active >= m.limits.MaxBGTasks {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
-	}
-	m.mu.Unlock()
+	defer releaseBG()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
@@ -356,10 +347,9 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		},
 	}
 
-	m.mu.Lock()
-	m.tasks[id] = bt
-	m.pruneFinishedLocked()
-	m.mu.Unlock()
+	if err := commitBG(id, bt); err != nil {
+		return nil, err
+	}
 
 	slog.Debug("started background devcontainer lifecycle task",
 		"task_id", id,
