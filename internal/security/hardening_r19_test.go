@@ -103,9 +103,11 @@ func TestAuthVerifiersRejectHTTPRedirectsR19(t *testing.T) {
 	}
 
 	oauthVerifier, err := NewOAuthVerifier(OAuthOptions{
-		Issuer:     redirector.URL,
-		Audience:   "test-aud",
-		HTTPClient: redirector.Client(),
+		PublicURL:     "https://mcp.example.com",
+		Issuer:        redirector.URL,
+		Audience:      "test-aud",
+		AllowedEmails: []string{"dev@example.com"},
+		HTTPClient:    redirector.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOAuthVerifier: %v", err)
