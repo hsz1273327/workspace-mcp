@@ -611,9 +611,15 @@ func TestTasksDashboardRedesignedElementsAndCSP(t *testing.T) {
 	})
 	t.Cleanup(taskMgr.Shutdown)
 
+	verifier, err := security.NewCFJWTVerifier(security.AuthOptions{LocalDevBypass: true})
+	if err != nil {
+		t.Fatalf("NewCFJWTVerifier: %v", err)
+	}
+
 	handler, err := NewHTTPHandler(Dependencies{
 		Version:   "v0.5.0-test",
 		Config:    cfg,
+		Auth:      verifier,
 		Workspace: workspace.NewService(guard),
 		Tasks:     taskMgr,
 	})
