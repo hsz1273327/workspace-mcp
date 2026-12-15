@@ -50,7 +50,7 @@ type CloneRepoInput struct {
 	URL        string `json:"url,omitempty" jsonschema:"Legacy full Git repository URL (prefer provider+owner+repo to avoid MCP host URL filtering)"`
 	Branch     string `json:"branch,omitempty" jsonschema:"Optional branch or tag to check out"`
 	Depth      int    `json:"depth,omitempty" jsonschema:"Optional shallow clone depth (positive integer)"`
-	Background bool   `json:"background,omitempty" jsonschema:"Run git clone as a background task returning task_id for poll_bg/wait_bg (recommended for large repos)"`
+	Background bool   `json:"background,omitempty" jsonschema:"Run git clone as a background task returning task_id for bg_task(action=wait) (recommended for large repos)"`
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
 }
 
@@ -59,7 +59,7 @@ type DevContainerControlInput struct {
 	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
 	WorkDir    string `json:"work_dir" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>/..."`
 	Action     string `json:"action" jsonschema:"Lifecycle action to perform: status, up, rebuild, or stop"`
-	Background bool   `json:"background,omitempty" jsonschema:"Run up or rebuild as a background task returning task_id for poll_bg/wait_bg (recommended when pulling or building Dev Container images)"`
+	Background bool   `json:"background,omitempty" jsonschema:"Run up or rebuild as a background task returning task_id for bg_task(action=wait) (recommended when pulling or building Dev Container images)"`
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional timeout in seconds for up, rebuild, or stop"`
 }
 
@@ -78,49 +78,24 @@ type ReadFileInput struct {
 	MaxLines  int    `json:"max_lines,omitempty" jsonschema:"Maximum number of lines to read (default 200, max 1000)"`
 }
 
-// ReadImageInput is the input schema for read_image.
-type ReadImageInput struct {
-	Path          string `json:"path,omitempty" jsonschema:"Workspace image file path (PNG, JPEG, WebP, or GIF, max 5 MiB) using dot-free alias (e.g. ws_repo_a1b2c3/shots/frame.png) or canonical <host>/<owner>/<repo>/... (mutually exclusive with container_path)"`
+// ReadMediaInput is the input schema for read_media.
+type ReadMediaInput struct {
+	Path          string `json:"path,omitempty" jsonschema:"Workspace media file path (image: PNG, JPEG, WebP, GIF; audio: WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM; max 5 MiB) using dot-free alias (e.g. ws_repo_a1b2c3/shots/frame.png) or canonical <host>/<owner>/<repo>/... (mutually exclusive with container_path)"`
 	WorkDir       string `json:"work_dir,omitempty" jsonschema:"Repository directory (ws_... alias or canonical path) required when reading container_path from a DevContainer"`
-	ContainerPath string `json:"container_path,omitempty" jsonschema:"Absolute image file path inside the repository's DevContainer (e.g. /tmp/shot.png); requires work_dir and DevContainer runtime"`
+	ContainerPath string `json:"container_path,omitempty" jsonschema:"Absolute media file path inside the repository's DevContainer (e.g. /tmp/shot.png or /tmp/demo.mp3); requires work_dir and DevContainer runtime"`
 }
 
-// ReadAudioInput is the input schema for read_audio.
-type ReadAudioInput struct {
-	Path          string `json:"path,omitempty" jsonschema:"Workspace audio file path (WAV, MP3, OGG, FLAC, M4A/MP4, AAC, or WebM, max 5 MiB) using dot-free alias (e.g. ws_repo_a1b2c3/out/sfx.mp3) or canonical <host>/<owner>/<repo>/... (mutually exclusive with container_path)"`
-	WorkDir       string `json:"work_dir,omitempty" jsonschema:"Repository directory (ws_... alias or canonical path) required when reading container_path from a DevContainer"`
-	ContainerPath string `json:"container_path,omitempty" jsonschema:"Absolute audio file path inside the repository's DevContainer (e.g. /tmp/demo.mp3); requires work_dir and DevContainer runtime"`
-}
-
-// ListInboxInput is the input schema for list_inbox.
-type ListInboxInput struct {
-	SubDir     string `json:"sub_dir,omitempty" jsonschema:"Optional subdirectory relative to the shared assets space (use outbox or outbox/<dir> to browse exported files when outbox is enabled)"`
-	MaxDepth   int    `json:"max_depth,omitempty" jsonschema:"Maximum recursion depth (default 2, max 5)"`
-	MaxEntries int    `json:"max_entries,omitempty" jsonschema:"Maximum entries to return (default 200, max 1000)"`
-}
-
-// ImportAssetInput is the input schema for import_asset.
-type ImportAssetInput struct {
-	Source    string `json:"source" jsonschema:"Relative file path from list_inbox (bare path for shared inbox, or outbox/<path> for files exported to the shared outbox)"`
-	Dest      string `json:"dest" jsonschema:"Destination file path inside a repository using dot-free workspace alias (e.g. ws_repo_a1b2c3/assets/bg.png) or canonical <host>/<owner>/<repo>/..."`
-	Overwrite bool   `json:"overwrite,omitempty" jsonschema:"Overwrite destination file if it already exists (default false)"`
-}
-
-// SyncInboxInput is the input schema for sync_inbox.
-type SyncInboxInput struct {
-	JobID any `json:"job_id,omitempty" jsonschema:"Optional async sync job ID returned by sync_inbox when _async is enabled; when provided, queries job status instead of triggering a new sync"`
-}
-
-// ExportAssetInput is the input schema for export_asset.
-type ExportAssetInput struct {
-	Source    string `json:"source" jsonschema:"Source file path inside an authorized repository using dot-free workspace alias (e.g. ws_repo_a1b2c3/dist/report.pdf) or canonical <host>/<owner>/<repo>/..."`
-	Dest      string `json:"dest" jsonschema:"Relative destination file path inside the shared assets outbox (e.g. reports/report.pdf); becomes readable as outbox/<dest> via list_inbox/import_asset"`
-	Overwrite bool   `json:"overwrite,omitempty" jsonschema:"Overwrite destination file in the shared outbox if it already exists (default false)"`
-}
-
-// SyncOutboxInput is the input schema for sync_outbox.
-type SyncOutboxInput struct {
-	JobID any `json:"job_id,omitempty" jsonschema:"Optional async sync job ID returned by sync_outbox when _async is enabled; when provided, queries job status instead of triggering a new upload"`
+// SharedAssetsInput is the input schema for shared_assets.
+type SharedAssetsInput struct {
+	Action     string `json:"action" jsonschema:"Shared assets action: list (browse shared inbox and optional outbox), import (copy from shared space into a repo), export (copy from a repo into shared outbox; requires outbox_dir and allow_shared_space_write), or sync (trigger/poll external sidecar sync)"`
+	SubDir     string `json:"sub_dir,omitempty" jsonschema:"Optional subdirectory relative to the shared assets space (for action=list; use outbox or outbox/<dir> to browse exported files when outbox is enabled)"`
+	MaxDepth   int    `json:"max_depth,omitempty" jsonschema:"Maximum recursion depth (default 2, max 5, for action=list)"`
+	MaxEntries int    `json:"max_entries,omitempty" jsonschema:"Maximum entries to return (default 200, max 1000, for action=list)"`
+	Source     string `json:"source,omitempty" jsonschema:"Source path: relative shared asset path (or outbox/<path>) for action=import; repository path (ws_... or canonical) for action=export"`
+	Dest       string `json:"dest,omitempty" jsonschema:"Destination path: repository path (ws_... or canonical) for action=import; relative outbox path (e.g. reports/report.pdf) for action=export"`
+	Overwrite  bool   `json:"overwrite,omitempty" jsonschema:"Overwrite destination file if it already exists (default false, for action=import and action=export)"`
+	Target     string `json:"target,omitempty" jsonschema:"Sync target for action=sync: inbox (default) or outbox (requires outbox_sync_url and allow_shared_space_write)"`
+	JobID      any    `json:"job_id,omitempty" jsonschema:"Optional async sync job ID returned by shared_assets(action=sync) when _async is enabled; when provided, queries job status instead of triggering a new sync"`
 }
 
 // CreatePreviewLinkInput is the input schema for create_preview_link.
@@ -169,30 +144,15 @@ type StartBGInput struct {
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds"`
 }
 
-// PollBGInput is the input schema for poll_bg.
-type PollBGInput struct {
-	ID        string `json:"id" jsonschema:"Background task ID returned by start_bg, clone_repo(background=true), or devcontainer_control(background=true)"`
-	Offset    int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from"`
-	MaxBytes  int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768)"`
-	RawOutput bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false)"`
+// BGTaskInput is the input schema for bg_task.
+type BGTaskInput struct {
+	Action         string `json:"action" jsonschema:"Background task action: list (list all tracked tasks), wait (wait for completion or poll incremental output; set wait_timeout_sec=0 for immediate non-blocking poll), or kill (terminate a running task and its process group)"`
+	ID             string `json:"id,omitempty" jsonschema:"Background task ID returned by start_bg, clone_repo(background=true), devcontainer_control(background=true), review_code, or dispatch_subagent (required for action=wait and action=kill)"`
+	Offset         int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from (for action=wait)"`
+	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768, for action=wait)"`
+	WaitTimeoutSec *int   `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion (for action=wait): 0 for immediate non-blocking poll, omitted defaults to 25s, max 60s"`
+	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false, for action=wait)"`
 }
-
-// WaitBGInput is the input schema for wait_bg.
-type WaitBGInput struct {
-	ID             string `json:"id" jsonschema:"Background task ID returned by start_bg, clone_repo(background=true), or devcontainer_control(background=true)"`
-	Offset         int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from"`
-	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768)"`
-	WaitTimeoutSec int    `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion before returning current output (default 25, max 60)"`
-	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false)"`
-}
-
-// KillBGInput is the input schema for kill_bg.
-type KillBGInput struct {
-	ID string `json:"id" jsonschema:"Background task ID to terminate"`
-}
-
-// ListBGInput is the input schema for list_bg.
-type ListBGInput struct{}
 
 // NewServer constructs an official MCP Go SDK server with all workspace-mcp tools registered.
 func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
@@ -281,7 +241,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "devcontainer_control",
-		Description: "Inspect status, start/warm up (up), rebuild (--remove-existing-container), or stop the Dev Container for a repository (accepts dot-free workspace alias ws_... or canonical path). Set background=true for up or rebuild when pulling/building large images, then track progress with wait_bg/poll_bg.",
+		Description: "Inspect status, start/warm up (up), rebuild (--remove-existing-container), or stop the Dev Container for a repository (accepts dot-free workspace alias ws_... or canonical path). Set background=true for up or rebuild when pulling/building large images, then track progress with bg_task(action=wait).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DevContainerControlInput) (*sdkmcp.CallToolResult, any, error) {
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
@@ -341,10 +301,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "read_image",
-		Description: "Read a raster image file (PNG, JPEG, WebP, or GIF, up to 5 MiB) from either a workspace path ('path') or a DevContainer-internal path ('work_dir' + 'container_path', e.g. /tmp/shot.png) and return native MCP ImageContent for visual inspection.",
+		Name:        "read_media",
+		Description: "Read a raster image (PNG, JPEG, WebP, GIF) or audio file (WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM), up to 5 MiB, from either a workspace path ('path') or a DevContainer-internal path ('work_dir' + 'container_path', e.g. /tmp/shot.png). Automatically detects image vs audio from magic bytes and returns native MCP ImageContent or AudioContent.",
 		Annotations: readOnlyAnn,
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ReadImageInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ReadMediaInput) (*sdkmcp.CallToolResult, any, error) {
 		wsPath := strings.TrimSpace(in.Path)
 		containerPath := strings.TrimSpace(in.ContainerPath)
 		if (wsPath == "" && containerPath == "") || (wsPath != "" && containerPath != "") {
@@ -352,14 +312,14 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		}
 
 		var (
-			res *workspace.ReadImageResult
+			res *workspace.ReadMediaResult
 			err error
 		)
 		if wsPath != "" {
 			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, wsPath); err != nil {
 				return nil, nil, err
 			}
-			res, err = deps.Workspace.ReadImage(wsPath)
+			res, err = deps.Workspace.ReadMedia(wsPath)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -374,17 +334,18 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 				return nil, nil, err
 			}
-			data, readErr := deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, workspace.MaxReadImageBytes)
+			data, readErr := deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, workspace.MaxReadMediaBytes)
 			if readErr != nil {
 				return nil, nil, readErr
 			}
-			mimeType, valErr := workspace.ValidateImageBytes(containerPath, data)
+			mediaType, mimeType, valErr := workspace.ValidateMediaBytes(containerPath, data)
 			if valErr != nil {
 				return nil, nil, valErr
 			}
-			res = &workspace.ReadImageResult{
+			res = &workspace.ReadMediaResult{
 				Path:      containerPath,
 				Source:    "devcontainer",
+				MediaType: mediaType,
 				MIMEType:  mimeType,
 				SizeBytes: int64(len(data)),
 				Data:      data,
@@ -393,81 +354,24 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 		metaJSON, err := json.Marshal(res)
 		if err != nil {
-			return nil, nil, fmt.Errorf("marshal image metadata: %w", err)
+			return nil, nil, fmt.Errorf("marshal media metadata: %w", err)
 		}
-		return &sdkmcp.CallToolResult{
-			Content: []sdkmcp.Content{
-				&sdkmcp.TextContent{Text: string(metaJSON)},
-				&sdkmcp.ImageContent{
-					Data:     res.Data,
-					MIMEType: res.MIMEType,
-				},
-			},
-		}, nil, nil
-	})
-
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "read_audio",
-		Description: "Read an audio file (WAV, MP3, OGG, FLAC, M4A/MP4, AAC, or WebM, up to 5 MiB) from either a workspace path ('path') or a DevContainer-internal path ('work_dir' + 'container_path', e.g. /tmp/demo.mp3) and return native MCP AudioContent for multimodal audio inspection.",
-		Annotations: readOnlyAnn,
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ReadAudioInput) (*sdkmcp.CallToolResult, any, error) {
-		wsPath := strings.TrimSpace(in.Path)
-		containerPath := strings.TrimSpace(in.ContainerPath)
-		if (wsPath == "" && containerPath == "") || (wsPath != "" && containerPath != "") {
-			return nil, nil, errors.New("provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
-		}
-
-		var (
-			res *workspace.ReadAudioResult
-			err error
-		)
-		if wsPath != "" {
-			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, wsPath); err != nil {
-				return nil, nil, err
+		var mediaContent sdkmcp.Content
+		if res.MediaType == "audio" {
+			mediaContent = &sdkmcp.AudioContent{
+				Data:     res.Data,
+				MIMEType: res.MIMEType,
 			}
-			res, err = deps.Workspace.ReadAudio(wsPath)
-			if err != nil {
-				return nil, nil, err
-			}
-			deps.Tasks.TouchActivity(wsPath)
 		} else {
-			if err := authorizeContainerPathAccess(ctx, authz); err != nil {
-				return nil, nil, err
+			mediaContent = &sdkmcp.ImageContent{
+				Data:     res.Data,
+				MIMEType: res.MIMEType,
 			}
-			if strings.TrimSpace(in.WorkDir) == "" {
-				return nil, nil, errors.New("work_dir is required when container_path is provided")
-			}
-			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
-				return nil, nil, err
-			}
-			data, readErr := deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, workspace.MaxReadAudioBytes)
-			if readErr != nil {
-				return nil, nil, readErr
-			}
-			mimeType, valErr := workspace.ValidateAudioBytes(containerPath, data)
-			if valErr != nil {
-				return nil, nil, valErr
-			}
-			res = &workspace.ReadAudioResult{
-				Path:      containerPath,
-				Source:    "devcontainer",
-				MIMEType:  mimeType,
-				SizeBytes: int64(len(data)),
-				Data:      data,
-			}
-		}
-
-		metaJSON, err := json.Marshal(res)
-		if err != nil {
-			return nil, nil, fmt.Errorf("marshal audio metadata: %w", err)
 		}
 		return &sdkmcp.CallToolResult{
 			Content: []sdkmcp.Content{
 				&sdkmcp.TextContent{Text: string(metaJSON)},
-				&sdkmcp.AudioContent{
-					Data:     res.Data,
-					MIMEType: res.MIMEType,
-				},
+				mediaContent,
 			},
 		}, nil, nil
 	})
@@ -477,85 +381,25 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	if inboxDir != "" || outboxDir != "" {
 		maxImportBytes := assetsCfg.MaxImportBytes
-
-		listDesc := "List files and subdirectories in the shared read-only assets inbox directory (skips dotfiles and in-flight .partial sync files)."
-		importDesc := "Copy a file from the shared read-only assets inbox into a repository path (accepts dot-free workspace alias ws_.../assets/file or canonical path)."
-		if outboxDir != "" {
-			listDesc = "List files and subdirectories in the shared assets space (read-only inbox plus exported files under the virtual outbox/ prefix; skips dotfiles and in-flight .partial sync files)."
-			importDesc = "Copy a file from the shared assets inbox or shared outbox (using outbox/<rel> paths from list_inbox) into a repository path (accepts dot-free workspace alias ws_.../assets/file or canonical path)."
-		}
-
-		sdkmcp.AddTool(srv, &sdkmcp.Tool{
-			Name:        "list_inbox",
-			Description: listDesc,
-			Annotations: readOnlyAnn,
-		}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in ListInboxInput) (*sdkmcp.CallToolResult, any, error) {
-			res, err := deps.Workspace.ListSharedAssets(inboxDir, outboxDir, in.SubDir, in.MaxDepth, in.MaxEntries)
-			if err != nil {
-				return nil, nil, err
-			}
-			return jsonToolResult(res)
-		})
-
-		sdkmcp.AddTool(srv, &sdkmcp.Tool{
-			Name:        "import_asset",
-			Description: importDesc,
-		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ImportAssetInput) (*sdkmcp.CallToolResult, any, error) {
-			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dest); err != nil {
-				return nil, nil, err
-			}
-			res, err := deps.Workspace.ImportAssetFromShared(inboxDir, outboxDir, in.Source, in.Dest, maxImportBytes, in.Overwrite)
-			if err != nil {
-				return nil, nil, err
-			}
-			deps.Tasks.TouchActivity(in.Dest)
-			return jsonToolResult(res)
-		})
-	}
-
-	if inboxDir != "" && strings.TrimSpace(assetsCfg.SyncURL) != "" {
-		syncOpts := workspace.SyncInboxOptions{
-			URL:              assetsCfg.SyncURL,
-			StatusURL:        assetsCfg.SyncStatusURL,
-			Payload:          assetsCfg.SyncPayload,
-			BasicAuthUser:    assetsCfg.SyncBasicAuthUser,
-			BasicAuthPassEnv: assetsCfg.SyncBasicAuthPassEnv,
-			BearerTokenEnv:   assetsCfg.SyncBearerTokenEnv,
-			Timeout:          assetsCfg.SyncTimeout.Duration,
-		}
-		sdkmcp.AddTool(srv, &sdkmcp.Tool{
-			Name:        "sync_inbox",
-			Description: "Trigger immediate on-demand synchronization of the external assets sidecar (e.g. rclone rcd) into the shared assets inbox, or pass job_id to poll async job status.",
-		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in SyncInboxInput) (*sdkmcp.CallToolResult, any, error) {
-			opts := syncOpts
-			opts.JobID = in.JobID
-			res, err := workspace.SyncInbox(ctx, opts)
-			if err != nil {
-				return nil, nil, err
-			}
-			return jsonToolResult(res)
-		})
-	}
-
-	if outboxDir != "" {
 		maxExportBytes := assetsCfg.MaxExportBytes
 
-		sdkmcp.AddTool(srv, &sdkmcp.Tool{
-			Name:        "export_asset",
-			Description: "Copy a regular file from an authorized repository into the shared assets outbox (returns dest as outbox/<rel>, immediately readable by other repositories via list_inbox/import_asset; gated by per-client allow_shared_space_write RBAC).",
-		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ExportAssetInput) (*sdkmcp.CallToolResult, any, error) {
-			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Source); err != nil {
-				return nil, nil, err
-			}
-			res, err := deps.Workspace.ExportAsset(outboxDir, in.Source, in.Dest, maxExportBytes, in.Overwrite)
-			if err != nil {
-				return nil, nil, err
-			}
-			deps.Tasks.TouchActivity(in.Source)
-			return jsonToolResult(res)
-		})
+		hasInboxSync := inboxDir != "" && strings.TrimSpace(assetsCfg.SyncURL) != ""
+		hasOutboxSync := outboxDir != "" && strings.TrimSpace(assetsCfg.OutboxSyncURL) != ""
 
-		if strings.TrimSpace(assetsCfg.OutboxSyncURL) != "" {
+		var inboxSyncOpts workspace.SyncInboxOptions
+		if hasInboxSync {
+			inboxSyncOpts = workspace.SyncInboxOptions{
+				URL:              assetsCfg.SyncURL,
+				StatusURL:        assetsCfg.SyncStatusURL,
+				Payload:          assetsCfg.SyncPayload,
+				BasicAuthUser:    assetsCfg.SyncBasicAuthUser,
+				BasicAuthPassEnv: assetsCfg.SyncBasicAuthPassEnv,
+				BearerTokenEnv:   assetsCfg.SyncBearerTokenEnv,
+				Timeout:          assetsCfg.SyncTimeout.Duration,
+			}
+		}
+		var outboxSyncOpts workspace.SyncInboxOptions
+		if hasOutboxSync {
 			outboxStatusURL := strings.TrimSpace(assetsCfg.OutboxSyncStatusURL)
 			if outboxStatusURL == "" {
 				outboxStatusURL = strings.TrimSpace(assetsCfg.SyncStatusURL)
@@ -568,7 +412,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				outboxBasicPassEnv = strings.TrimSpace(assetsCfg.SyncBasicAuthPassEnv)
 				outboxBearerEnv = strings.TrimSpace(assetsCfg.SyncBearerTokenEnv)
 			}
-			outboxSyncOpts := workspace.SyncInboxOptions{
+			outboxSyncOpts = workspace.SyncInboxOptions{
 				URL:              assetsCfg.OutboxSyncURL,
 				StatusURL:        outboxStatusURL,
 				Payload:          assetsCfg.OutboxSyncPayload,
@@ -577,19 +421,105 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				BearerTokenEnv:   outboxBearerEnv,
 				Timeout:          assetsCfg.OutboxSyncTimeout.Duration,
 			}
-			sdkmcp.AddTool(srv, &sdkmcp.Tool{
-				Name:        "sync_outbox",
-				Description: "Trigger immediate on-demand upload of the shared assets outbox to remote storage via the external assets sidecar (e.g. rclone rcd), or pass job_id to poll async job status (gated by per-client allow_shared_space_write RBAC).",
-			}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in SyncOutboxInput) (*sdkmcp.CallToolResult, any, error) {
-				opts := outboxSyncOpts
-				opts.JobID = in.JobID
-				res, err := workspace.SyncInbox(ctx, opts)
+		}
+
+		enabledActions := []string{"list", "import"}
+		if outboxDir != "" {
+			enabledActions = append(enabledActions, "export")
+		}
+		if hasInboxSync || hasOutboxSync {
+			enabledActions = append(enabledActions, "sync")
+		}
+		assetsDesc := fmt.Sprintf("Manage the shared assets space (enabled actions: %s). Use action=list to browse the read-only inbox (and virtual outbox/ prefix when enabled), action=import to copy a file into a repository, action=export to copy a repo file into the shared outbox (requires allow_shared_space_write), and action=sync (target=inbox|outbox) to trigger or poll external sidecar synchronization.", strings.Join(enabledActions, ", "))
+
+		sdkmcp.AddTool(srv, &sdkmcp.Tool{
+			Name:        "shared_assets",
+			Description: assetsDesc,
+		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in SharedAssetsInput) (*sdkmcp.CallToolResult, any, error) {
+			action := strings.ToLower(strings.TrimSpace(in.Action))
+			switch action {
+			case "list":
+				res, err := deps.Workspace.ListSharedAssets(inboxDir, outboxDir, in.SubDir, in.MaxDepth, in.MaxEntries)
 				if err != nil {
 					return nil, nil, err
 				}
 				return jsonToolResult(res)
-			})
-		}
+
+			case "import":
+				if err := authorizeWriteAction(ctx, authz, "shared_assets(action=import)"); err != nil {
+					return nil, nil, err
+				}
+				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dest); err != nil {
+					return nil, nil, err
+				}
+				res, err := deps.Workspace.ImportAssetFromShared(inboxDir, outboxDir, in.Source, in.Dest, maxImportBytes, in.Overwrite)
+				if err != nil {
+					return nil, nil, err
+				}
+				deps.Tasks.TouchActivity(in.Dest)
+				return jsonToolResult(res)
+
+			case "export":
+				if err := authorizeSharedSpaceWrite(ctx, authz, "shared_assets(action=export)"); err != nil {
+					return nil, nil, err
+				}
+				if outboxDir == "" {
+					return nil, nil, errors.New("shared assets outbox is not configured (assets.outbox_dir is empty)")
+				}
+				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Source); err != nil {
+					return nil, nil, err
+				}
+				res, err := deps.Workspace.ExportAsset(outboxDir, in.Source, in.Dest, maxExportBytes, in.Overwrite)
+				if err != nil {
+					return nil, nil, err
+				}
+				deps.Tasks.TouchActivity(in.Source)
+				return jsonToolResult(res)
+
+			case "sync":
+				target := strings.ToLower(strings.TrimSpace(in.Target))
+				if target == "" {
+					target = "inbox"
+				}
+				switch target {
+				case "inbox":
+					if err := authorizeWriteAction(ctx, authz, "shared_assets(action=sync, target=inbox)"); err != nil {
+						return nil, nil, err
+					}
+					if !hasInboxSync {
+						return nil, nil, errors.New("shared assets inbox sync is not configured (assets.sync_url is empty)")
+					}
+					opts := inboxSyncOpts
+					opts.JobID = in.JobID
+					res, err := workspace.SyncInbox(ctx, opts)
+					if err != nil {
+						return nil, nil, err
+					}
+					return jsonToolResult(res)
+
+				case "outbox":
+					if err := authorizeSharedSpaceWrite(ctx, authz, "shared_assets(action=sync, target=outbox)"); err != nil {
+						return nil, nil, err
+					}
+					if !hasOutboxSync {
+						return nil, nil, errors.New("shared assets outbox sync is not configured (assets.outbox_sync_url is empty)")
+					}
+					opts := outboxSyncOpts
+					opts.JobID = in.JobID
+					res, err := workspace.SyncInbox(ctx, opts)
+					if err != nil {
+						return nil, nil, err
+					}
+					return jsonToolResult(res)
+
+				default:
+					return nil, nil, fmt.Errorf("invalid shared_assets sync target %q (must be inbox or outbox)", in.Target)
+				}
+
+			default:
+				return nil, nil, fmt.Errorf("invalid shared_assets action %q (must be list, import, export, or sync)", in.Action)
+			}
+		})
 	}
 
 	if deps.Preview != nil {
@@ -782,77 +712,72 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "poll_bg",
-		Description: "Poll status and incremental output from a background task by task ID and byte offset. Pass next_offset on subsequent calls to continue incrementally; if truncated=true, earlier bytes fell outside the in-memory sliding window (full log is persisted on the server at task.log_path; narrow command output or re-run with redirection if needed). Strips ANSI codes and collapses carriage-return progress frames by default (set raw_output=true for raw bytes).",
-		Annotations: readOnlyAnn,
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in PollBGInput) (*sdkmcp.CallToolResult, any, error) {
-		if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
-			if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
-				return nil, nil, err
+		Name:        "bg_task",
+		Description: "Inspect, wait/poll, or terminate background tasks. Use action=list to list tracked tasks; action=wait to wait up to wait_timeout_sec (default 25s, max 60s; set wait_timeout_sec=0 for immediate non-blocking poll) and read incremental output (pass next_offset on subsequent calls; strips ANSI/CR by default unless raw_output=true); action=kill to terminate a running task and its process group (requires write capability).",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		switch action {
+		case "list":
+			tasks := deps.Tasks.ListBG()
+			if clientID := security.OAuthClientIDFromContext(ctx); clientID != "" && authz.Enabled() {
+				filtered := make([]task.BGTaskInfo, 0, len(tasks))
+				for _, item := range tasks {
+					if authz.AllowProject(clientID, item.Project) {
+						filtered = append(filtered, item)
+					}
+				}
+				tasks = filtered
 			}
-		}
-		res, err := deps.Tasks.PollBG(in.ID, in.Offset, in.MaxBytes)
-		if err != nil {
-			return nil, nil, err
-		}
-		if !in.RawOutput {
-			res.Output = security.CleanTerminalOutput(res.Output)
-		}
-		return jsonToolResult(res)
-	})
+			return jsonToolResult(map[string]any{"tasks": tasks})
 
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "wait_bg",
-		Description: "Wait up to wait_timeout_sec (max 60s) for a background task to finish and return its status and incremental output. Pass next_offset on subsequent calls to continue incrementally; if truncated=true, earlier bytes fell outside the in-memory sliding window (full log is persisted on the server at task.log_path; narrow command output or re-run with redirection if needed). Strips ANSI codes and collapses carriage-return progress frames by default (set raw_output=true for raw bytes).",
-		Annotations: readOnlyAnn,
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in WaitBGInput) (*sdkmcp.CallToolResult, any, error) {
-		if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
-			if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
-				return nil, nil, err
-			}
-		}
-		res, err := deps.Tasks.WaitBG(ctx, in.ID, in.Offset, in.MaxBytes, time.Duration(in.WaitTimeoutSec)*time.Second)
-		if err != nil {
-			return nil, nil, err
-		}
-		if !in.RawOutput {
-			res.Output = security.CleanTerminalOutput(res.Output)
-		}
-		return jsonToolResult(res)
-	})
-
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "kill_bg",
-		Description: "Terminate a running background task and its entire process group.",
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in KillBGInput) (*sdkmcp.CallToolResult, any, error) {
-		if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
-			if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
-				return nil, nil, err
-			}
-		}
-		res, err := deps.Tasks.KillBG(in.ID)
-		if err != nil {
-			return nil, nil, err
-		}
-		return jsonToolResult(res)
-	})
-
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "list_bg",
-		Description: "List all tracked background tasks and their current lifecycle states.",
-		Annotations: readOnlyAnn,
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ ListBGInput) (*sdkmcp.CallToolResult, any, error) {
-		tasks := deps.Tasks.ListBG()
-		if clientID := security.OAuthClientIDFromContext(ctx); clientID != "" && authz.Enabled() {
-			filtered := make([]task.BGTaskInfo, 0, len(tasks))
-			for _, item := range tasks {
-				if authz.AllowProject(clientID, item.Project) {
-					filtered = append(filtered, item)
+		case "wait":
+			if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
+				if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
+					return nil, nil, err
 				}
 			}
-			tasks = filtered
+			var (
+				res *task.PollResult
+				err error
+			)
+			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec < 0 {
+				return nil, nil, errors.New("wait_timeout_sec must be >= 0")
+			}
+			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec == 0 {
+				res, err = deps.Tasks.PollBG(in.ID, in.Offset, in.MaxBytes)
+			} else {
+				var waitDur time.Duration
+				if in.WaitTimeoutSec != nil {
+					waitDur = time.Duration(*in.WaitTimeoutSec) * time.Second
+				}
+				res, err = deps.Tasks.WaitBG(ctx, in.ID, in.Offset, in.MaxBytes, waitDur)
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			if !in.RawOutput {
+				res.Output = security.CleanTerminalOutput(res.Output)
+			}
+			return jsonToolResult(res)
+
+		case "kill":
+			if err := authorizeWriteAction(ctx, authz, "bg_task(action=kill)"); err != nil {
+				return nil, nil, err
+			}
+			if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
+				if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
+					return nil, nil, err
+				}
+			}
+			res, err := deps.Tasks.KillBG(in.ID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(res)
+
+		default:
+			return nil, nil, fmt.Errorf("invalid bg_task action %q (must be list, wait, or kill)", in.Action)
 		}
-		return jsonToolResult(map[string]any{"tasks": tasks})
 	})
 
 	registerReviewCodeTool(srv, deps, authz)
@@ -1145,6 +1070,28 @@ func authorizeContainerPathAccess(ctx context.Context, authz *security.ClientAut
 	clientID := security.OAuthClientIDFromContext(ctx)
 	markAuditDenied(ctx)
 	return fmt.Errorf("%w: client %q requires run_bash capability to read container_path outside the workspace", errAccessDenied, clientID)
+}
+
+// authorizeWriteAction requires a write-capable client for mutating actions on consolidated
+// tools that are otherwise visible to read-only clients (e.g. bg_task kill, shared_assets import/sync).
+func authorizeWriteAction(ctx context.Context, authz *security.ClientAuthorizer, action string) error {
+	if authz == nil || !authz.Enabled() || authz.AuthorizeWrite(ctx) {
+		return nil
+	}
+	clientID := security.OAuthClientIDFromContext(ctx)
+	markAuditDenied(ctx)
+	return fmt.Errorf("%w: client %q is not permitted to perform write action %s", errAccessDenied, clientID, action)
+}
+
+// authorizeSharedSpaceWrite requires explicit allow_shared_space_write=true for
+// shared-space write/upload actions (shared_assets export and sync target=outbox).
+func authorizeSharedSpaceWrite(ctx context.Context, authz *security.ClientAuthorizer, action string) error {
+	if authz == nil || !authz.Enabled() || authz.AuthorizeSharedSpaceWrite(ctx) {
+		return nil
+	}
+	clientID := security.OAuthClientIDFromContext(ctx)
+	markAuditDenied(ctx)
+	return fmt.Errorf("%w: client %q requires allow_shared_space_write=true for %s", errAccessDenied, clientID, action)
 }
 
 func authorizeWorkspacePath(ctx context.Context, authz *security.ClientAuthorizer, ws *workspace.Service, target string) error {

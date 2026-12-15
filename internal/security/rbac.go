@@ -14,7 +14,8 @@ const (
 	// Multiple reviewer clients may coexist in a single workspace-mcp instance.
 	RoleReviewer = "reviewer"
 	// RoleDeveloper permits full workspace and control-plane development tools (excluding
-	// shared-space write tools export_asset/sync_outbox unless allow_shared_space_write=true).
+	// shared-space write actions shared_assets(action="export"|"sync", target="outbox")
+	// unless allow_shared_space_write=true).
 	// At most one write-capable client is permitted per workspace-mcp instance.
 	RoleDeveloper = "developer"
 )
@@ -23,14 +24,16 @@ var reviewerPresetTools = []string{
 	"list_workspaces",
 	"list_dir",
 	"read_file",
-	"read_image",
-	"read_audio",
+	"read_media",
 	"search_code",
 	"git_status",
-	"list_inbox",
-	"list_bg",
-	"poll_bg",
-	"wait_bg",
+	// shared_assets is read-only for action="list"; write actions ("import", "sync" inbox)
+	// require write capability, and shared-space write actions ("export", "sync" outbox)
+	// require explicit allow_shared_space_write=true inside the tool handler.
+	"shared_assets",
+	// bg_task is read-only for action="list"|"wait"; action="kill" requires write capability
+	// inside the tool handler.
+	"bg_task",
 	// create_preview_link is read-only for workspace paths; the container_path branch is
 	// separately gated on run_bash capability inside the tool handler.
 	"create_preview_link",
@@ -40,27 +43,18 @@ var developerExtraTools = []string{
 	"run_bash",
 	"run_python",
 	"start_bg",
-	"kill_bg",
 	"devcontainer_control",
-	"import_asset",
-	"sync_inbox",
 	"clone_repo",
 	"run_control_cli",
 }
 
-var sharedSpaceWriteTools = []string{
-	"export_asset",
-	"sync_outbox",
-}
-
 const (
+	ToolSharedAssets     = "shared_assets"
 	ToolReviewCode       = "review_code"
 	ToolDispatchSubagent = "dispatch_subagent"
 )
 
 var reviewerPresetToolSet = buildToolSet(reviewerPresetTools)
-
-var sharedSpaceWriteToolSet = buildToolSet(sharedSpaceWriteTools)
 
 var knownToolsSet = buildKnownToolsSet()
 
@@ -73,14 +67,11 @@ func buildToolSet(names []string) map[string]struct{} {
 }
 
 func buildKnownToolsSet() map[string]struct{} {
-	m := make(map[string]struct{}, len(reviewerPresetTools)+len(developerExtraTools)+len(sharedSpaceWriteTools)+2)
+	m := make(map[string]struct{}, len(reviewerPresetTools)+len(developerExtraTools)+2)
 	for _, t := range reviewerPresetTools {
 		m[t] = struct{}{}
 	}
 	for _, t := range developerExtraTools {
-		m[t] = struct{}{}
-	}
-	for _, t := range sharedSpaceWriteTools {
 		m[t] = struct{}{}
 	}
 	m[ToolReviewCode] = struct{}{}
@@ -104,11 +95,10 @@ func IsWriteTool(name string) bool {
 	return IsKnownToolName(trimmed) && !IsReadOnlyTool(trimmed)
 }
 
-// IsSharedSpaceWriteTool reports whether name is a shared-space write/push tool
-// gated by explicit per-client write permission (default-deny).
+// IsSharedSpaceWriteTool reports whether name is a tool that can perform
+// shared-space write/push operations gated by allow_shared_space_write=true.
 func IsSharedSpaceWriteTool(name string) bool {
-	_, ok := sharedSpaceWriteToolSet[strings.TrimSpace(name)]
-	return ok
+	return strings.TrimSpace(name) == ToolSharedAssets
 }
 
 // IsKnownToolName reports whether name is a recognized workspace-mcp tool name.
@@ -143,11 +133,6 @@ func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
 	if _, denied := p.deniedTools[trimmedTool]; denied {
 		return false
 	}
-	// Shared-space write tools are default-deny and require explicit
-	// allow_shared_space_write=true even when named in allowed_tools.
-	if IsSharedSpaceWriteTool(trimmedTool) && !p.allowSharedSpaceWrite {
-		return false
-	}
 	if trimmedTool == ToolReviewCode && !p.allowSubagentReview {
 		return false
 	}
@@ -161,7 +146,14 @@ func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
 	return true
 }
 
+func (p compiledClientPolicy) allowsSharedSpaceWrite() bool {
+	return p.allowSharedSpaceWrite && p.allowsTool(ToolSharedAssets)
+}
+
 func (p compiledClientPolicy) hasWriteCapability() bool {
+	if p.allowsSharedSpaceWrite() {
+		return true
+	}
 	for tool := range knownToolsSet {
 		if IsWriteTool(tool) && p.allowsTool(tool) {
 			return true
@@ -299,14 +291,12 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 		switch {
 		case len(allowedList) > 0:
 			cp.hasToolAllowlist = true
-			cp.allowedTools = make(map[string]struct{}, len(allowedList)+len(sharedSpaceWriteTools)+2)
+			cp.allowedTools = make(map[string]struct{}, len(allowedList)+3)
 			for _, t := range allowedList {
 				cp.allowedTools[t] = struct{}{}
 			}
 			if p.AllowSharedSpaceWrite {
-				for _, t := range sharedSpaceWriteTools {
-					cp.allowedTools[t] = struct{}{}
-				}
+				cp.allowedTools[ToolSharedAssets] = struct{}{}
 			}
 			if p.AllowSubagentReview {
 				cp.allowedTools[ToolReviewCode] = struct{}{}
@@ -375,6 +365,56 @@ func (a *ClientAuthorizer) AuthorizeTool(ctx context.Context, toolName string) b
 		return true
 	}
 	return a.AllowTool(clientID, toolName)
+}
+
+// AllowWrite reports whether clientID holds write capability (i.e. is not a read-only client).
+func (a *ClientAuthorizer) AllowWrite(clientID string) bool {
+	if !a.Enabled() || strings.TrimSpace(clientID) == "" {
+		return true
+	}
+	p, ok := a.policies[clientID]
+	if !ok {
+		return false
+	}
+	return p.hasWriteCapability()
+}
+
+// AuthorizeWrite reports whether the authenticated client attached to ctx holds write capability.
+func (a *ClientAuthorizer) AuthorizeWrite(ctx context.Context) bool {
+	if !a.Enabled() {
+		return true
+	}
+	clientID := OAuthClientIDFromContext(ctx)
+	if strings.TrimSpace(clientID) == "" {
+		return true
+	}
+	return a.AllowWrite(clientID)
+}
+
+// AllowSharedSpaceWrite reports whether clientID is permitted to perform shared-space write
+// operations (shared_assets action="export" or action="sync" with target="outbox").
+func (a *ClientAuthorizer) AllowSharedSpaceWrite(clientID string) bool {
+	if !a.Enabled() || strings.TrimSpace(clientID) == "" {
+		return true
+	}
+	p, ok := a.policies[clientID]
+	if !ok {
+		return false
+	}
+	return p.allowsSharedSpaceWrite()
+}
+
+// AuthorizeSharedSpaceWrite reports whether the authenticated client attached to ctx may
+// perform shared-space write operations.
+func (a *ClientAuthorizer) AuthorizeSharedSpaceWrite(ctx context.Context) bool {
+	if !a.Enabled() {
+		return true
+	}
+	clientID := OAuthClientIDFromContext(ctx)
+	if strings.TrimSpace(clientID) == "" {
+		return true
+	}
+	return a.AllowSharedSpaceWrite(clientID)
 }
 
 // HasProjectRestriction reports whether clientID has a per-client allowed_projects restriction

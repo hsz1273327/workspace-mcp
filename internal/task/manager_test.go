@@ -537,8 +537,8 @@ func TestControlCLIPolicyAndTruncationHints(t *testing.T) {
 	}
 
 	_, err = mgr.PollBG("bg-missing", 0, 1024)
-	if err == nil || !strings.Contains(err.Error(), "list_bg") {
-		t.Fatalf("expected PollBG missing task error to hint list_bg, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "bg_task") {
+		t.Fatalf("expected PollBG missing task error to hint bg_task, got: %v", err)
 	}
 
 	inline, truncated, logPath, procErr := mgr.output.Process("task-trunc-hint", []byte(strings.Repeat("x", 10000)))

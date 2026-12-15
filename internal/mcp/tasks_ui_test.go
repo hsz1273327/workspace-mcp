@@ -574,7 +574,7 @@ func TestTasksAPIToolLevelRBAC(t *testing.T) {
 	recList := httptest.NewRecorder()
 	handler.ServeHTTP(recList, reqList)
 	if recList.Code != http.StatusForbidden {
-		t.Fatalf("GET /tasks/api without list_bg expected 403, got %d: %s", recList.Code, recList.Body.String())
+		t.Fatalf("GET /tasks/api without bg_task expected 403, got %d: %s", recList.Code, recList.Body.String())
 	}
 
 	reqDetail := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api/"+infoA.ID, nil)
@@ -584,6 +584,6 @@ func TestTasksAPIToolLevelRBAC(t *testing.T) {
 	recDetail := httptest.NewRecorder()
 	handler.ServeHTTP(recDetail, reqDetail)
 	if recDetail.Code != http.StatusForbidden {
-		t.Fatalf("GET /tasks/api/{id} without poll_bg expected 403, got %d: %s", recDetail.Code, recDetail.Body.String())
+		t.Fatalf("GET /tasks/api/{id} without bg_task expected 403, got %d: %s", recDetail.Code, recDetail.Body.String())
 	}
 }

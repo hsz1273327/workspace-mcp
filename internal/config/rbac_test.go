@@ -120,7 +120,7 @@ func TestBuiltinOAuthClientRBACValidationErrors(t *testing.T) {
 }
 
 func TestAllowedToolsSharedSpaceWriteRequiresExplicitFlag(t *testing.T) {
-	makeCfg := func(client BuiltinOAuthClientConfig) *Config {
+	makeCfg := func(clients map[string]BuiltinOAuthClientConfig) *Config {
 		cfg := Default()
 		cfg.Workspace.Root = t.TempDir()
 		cfg.Auth.LocalDevBypass = false
@@ -128,24 +128,34 @@ func TestAllowedToolsSharedSpaceWriteRequiresExplicitFlag(t *testing.T) {
 		cfg.Auth.OAuth.Provider = "builtin"
 		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
 		cfg.Auth.OAuth.Builtin.AdminPasswordEnv = "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD"
-		client.AllowedRedirectURIs = []string{"https://gemini.google.com/callback"}
-		cfg.Auth.OAuth.Builtin.Clients = map[string]BuiltinOAuthClientConfig{
-			"client-a": client,
-		}
+		cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://gemini.google.com/callback"}
+		cfg.Auth.OAuth.Builtin.Clients = clients
 		return cfg
 	}
-	for _, tool := range []string{"export_asset", "sync_outbox"} {
-		cfg := makeCfg(BuiltinOAuthClientConfig{AllowedTools: []string{"list_inbox", tool}})
-		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "allow_shared_space_write") {
-			t.Fatalf("expected allowed_tools %q without allow_shared_space_write to be rejected, got %v", tool, err)
-		}
-		cfgWithFlag := makeCfg(BuiltinOAuthClientConfig{
-			AllowedTools:          []string{"list_inbox", tool},
-			AllowSharedSpaceWrite: true,
+	// Legacy removed tool names must be rejected in allowed_tools.
+	for _, removed := range []string{"list_inbox", "import_asset", "export_asset", "sync_inbox", "sync_outbox", "poll_bg", "wait_bg", "kill_bg", "list_bg", "read_image", "read_audio"} {
+		cfg := makeCfg(map[string]BuiltinOAuthClientConfig{
+			"client-a": {AllowedTools: []string{removed}},
 		})
-		if err := cfgWithFlag.Validate(); err != nil {
-			t.Fatalf("expected allowed_tools %q with allow_shared_space_write=true to be accepted, got %v", tool, err)
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "unknown") {
+			t.Fatalf("expected removed tool %q to be rejected, got %v", removed, err)
 		}
+	}
+	// shared_assets in allowed_tools without allow_shared_space_write is read-only (can coexist with developer).
+	cfgRO := makeCfg(map[string]BuiltinOAuthClientConfig{
+		"dev-1":  {Role: "developer"},
+		"ro-bot": {AllowedTools: []string{"shared_assets", "bg_task", "read_media"}},
+	})
+	if err := cfgRO.Validate(); err != nil {
+		t.Fatalf("expected developer + read-only shared_assets/bg_task/read_media client to be accepted, got %v", err)
+	}
+	// shared_assets with allow_shared_space_write=true counts as write-capable (cannot coexist with developer).
+	cfgConflict := makeCfg(map[string]BuiltinOAuthClientConfig{
+		"dev-1":    {Role: "developer"},
+		"exporter": {AllowedTools: []string{"shared_assets"}, AllowSharedSpaceWrite: true},
+	})
+	if err := cfgConflict.Validate(); err == nil {
+		t.Fatal("expected single-writer conflict between developer and allow_shared_space_write client")
 	}
 }
 

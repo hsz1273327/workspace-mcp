@@ -70,13 +70,13 @@ func buildAsyncHint(cfg *config.Config, kind string) ([]string, string, string) 
 	var b strings.Builder
 	switch {
 	case hasEmail && hasWebhook:
-		fmt.Fprintf(&b, "%s is running asynchronously. Completion notifications are enabled (email + webhook); do not block waiting—end this turn or check via poll_bg/list_bg/kill_bg.", kind)
+		fmt.Fprintf(&b, "%s is running asynchronously. Completion notifications are enabled (email + webhook); do not block waiting—end this turn or check via bg_task(action=wait|list|kill).", kind)
 	case hasEmail:
-		fmt.Fprintf(&b, "%s is running asynchronously. Email completion notifications are enabled; do not block waiting—end this turn to await wake-up or check via poll_bg/list_bg/kill_bg.", kind)
+		fmt.Fprintf(&b, "%s is running asynchronously. Email completion notifications are enabled; do not block waiting—end this turn to await wake-up or check via bg_task(action=wait|list|kill).", kind)
 	case hasWebhook:
-		fmt.Fprintf(&b, "%s is running asynchronously. Webhook notifications are enabled (no email wake-up); tell the user they will be alerted via webhook and use poll_bg/wait_bg/list_bg when they follow up.", kind)
+		fmt.Fprintf(&b, "%s is running asynchronously. Webhook notifications are enabled (no email wake-up); tell the user they will be alerted via webhook and use bg_task(action=wait|list) when they follow up.", kind)
 	default:
-		fmt.Fprintf(&b, "%s is running asynchronously with no completion notifications configured. Return the task_id to the user so they can check progress later via poll_bg/wait_bg/list_bg.", kind)
+		fmt.Fprintf(&b, "%s is running asynchronously with no completion notifications configured. Return the task_id to the user so they can check progress later via bg_task(action=wait|list).", kind)
 	}
 	if tasksURL != "" {
 		fmt.Fprintf(&b, " Live status dashboard: %s", tasksURL)
@@ -595,7 +595,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "list_bg") {
+		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "bg_task") {
 			writeJSONError(w, http.StatusForbidden, "client is not permitted to list background tasks")
 			return
 		}
@@ -628,7 +628,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 
 		canKill := true
 		if authz.Enabled() && clientID != "" {
-			canKill = authz.AllowTool(clientID, "kill_bg")
+			canKill = authz.AllowTool(clientID, "bg_task") && authz.AllowWrite(clientID)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -673,7 +673,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				writeJSONError(w, http.StatusForbidden, "missing X-Requested-With header")
 				return
 			}
-			if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "kill_bg") {
+			if authz.Enabled() && clientID != "" && (!authz.AllowTool(clientID, "bg_task") || !authz.AllowWrite(clientID)) {
 				writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
 				return
 			}
@@ -702,7 +702,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "poll_bg") {
+		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "bg_task") {
 			writeJSONError(w, http.StatusForbidden, "client is not permitted to inspect background task output")
 			return
 		}

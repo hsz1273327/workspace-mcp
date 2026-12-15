@@ -35,14 +35,14 @@
 1. **有界内存滑动窗口**：同步命令（4 MiB）与后台任务（1 MiB）均设内存上限，完整日志流式落盘，杜绝长构建 OOM。
 2. **任务历史淘汰 + 过期日志清理**：后台定期自动清理超过 `task_log_retention` 的历史 `.log` 文件（保留仍在运行的任务日志），并按 `max_retained_bg_tasks` 淘汰最旧已完成任务释放内存。
 3. **按需拉起与空闲 Dev Container 回收**：首次调用带 `.devcontainer/devcontainer.json` 的仓库时按需执行 `devcontainer up`（同仓库单飞互斥防并发重复拉起）；默认 `runtime.devcontainer_idle_ttl` 为 `"2h"`（启用时最低允许 `"1h"`，设为 `"0s"` 可关闭）。存在运行中同步/后台任务的仓库自动豁免回收，命令结束与同仓库只读/轮询工具访问均会自动续期，彻底闲置超期后仅执行 `docker stop`（不删容器/缓存），下次调用秒级恢复。
-4. **容器内孤儿进程清理**：每次 `devcontainer exec` 自动注入 `WORKSPACE_MCP_EXEC_ID`，在超时或 `kill_bg` 时自动清理容器内该次任务派生的残留子孙进程。
+4. **容器内孤儿进程清理**：每次 `devcontainer exec` 自动注入 `WORKSPACE_MCP_EXEC_ID`，在超时或 `bg_task(action="kill")` 时自动清理容器内该次任务派生的残留子孙进程。
 5. **代码检索加速**：镜像与宿主机安装 `rg`（ripgrep）时，`search_code` 自动走流式 `rg` 加速路径并在达到 `max_results` 时提前结束进程；未安装时透明回退到内置 Go 遍历器。
 
 ## 3. 部署模式选择
 
 | 部署模式 | 路径映射要求 | 隔离性与运维特点 |
 | --- | --- | --- |
-| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持全部核心工具（含 `run_control_cli`、`read_image` 及 `git`/`git-lfs`/`openssh-client`/`gh`/`tea`/`python3`/`ripgrep`）及 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
+| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持全部核心工具（含 `run_control_cli`、`read_media` 及 `git`/`git-lfs`/`openssh-client`/`gh`/`tea`/`python3`/`ripgrep`）及 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
 | **宿主机原生二进制 + `systemd`** | 直接使用宿主机真实路径 | 单二进制零侵入、内存开销最低、直接复用宿主机现有 Docker 镜像缓存；宿主机缺工具时直接报错，若已配置 SMTP 邮件通知则自动发送缺工具告警 |
 
 > **为什么推荐 DinD Sidecar，而不是将 `docker:dind` 作为基镜像或直接挂载宿主机 `/var/run/docker.sock`（DooD）？**
@@ -132,14 +132,14 @@ cp config.example.yaml config.yaml
      | **`tea`（Gitea CLI）登录态** | `/home/workspace/.config/tea:ro` | `~/.config/tea` | `~/Library/Application Support/tea`（部分版本亦读取 `~/.config/tea`） | `%AppData%\tea`（部分版本亦读取 `~/.config/tea`） |
 
 4. **可选：为工作区全部仓库侧载共享只读空间（4 种标准接入范式）**：
-   - **MCP 工具按协议能力自动暴露（无手动同步接口时不暴露 `sync_inbox`）**：
-     - 未配置 `assets.inbox_dir`：不暴露任何收件箱工具（零上下文负担）。
-     - 仅配置 `assets.inbox_dir`、**留空 `assets.sync_url`**（适用于 NFS/SMB 原生卷、Syncthing/本地直挂等实时或直通挂载）：仅暴露 `list_inbox` 与 `import_asset`，**不会暴露 `sync_inbox`**。
-     - 同时配置 `assets.inbox_dir` 与 `assets.sync_url`（适用于 `rclone-sync` 侧载的网盘 / S3 / WebDAV 等需要按需触发同步的协议）：暴露 `list_inbox`、`import_asset` 与 `sync_inbox`。
+   - **MCP 工具按协议能力自动启用（统一通过 `shared_assets` 暴露）**：
+     - 未配置 `assets.inbox_dir` 与 `assets.outbox_dir`：不暴露 `shared_assets`（零上下文负担）。
+     - 仅配置 `assets.inbox_dir`、**留空 `assets.sync_url`**（适用于 NFS/SMB 原生卷、Syncthing/本地直挂等实时或直通挂载）：注册 `shared_assets` 并仅启用 `list` 与 `import` 动作，**不启用 `sync`**。
+     - 同时配置 `assets.inbox_dir` 与 `assets.sync_url`（适用于 `rclone-sync` 侧载的网盘 / S3 / WebDAV 等需要按需触发同步的协议）：`shared_assets` 启用 `list`、`import` 与 `sync`（`target="inbox"`）。
    - **统一挂载边界**：无论底层接什么存储，`workspace-mcp` 始终只挂载只读共享卷（取消注释 `- workspace_mcp_inbox:/assets-inbox:ro`，或直接 `:ro` bind mount 宿主机同步目录），不持有任何外部云盘/S3 凭据。
    - **四大主流接入范式速查**：
 
-     | 接入范式 | 覆盖网盘 / 存储 | 是否需要 `rclone-sync` Sidecar | `sync_inbox` 暴露 |
+     | 接入范式 | 覆盖网盘 / 存储 | 是否需要 `rclone-sync` Sidecar | `shared_assets(action="sync")` |
      | --- | --- | --- | --- |
      | **范式一：OAuth 网盘（`rclone.conf`）** | Google Drive、OneDrive、Dropbox、iCloud Drive、pCloud、Box、MEGA | 需要（`--profile assets-sync`） | 自动暴露（配置 `sync_url`） |
      | **范式二：S3 通用协议（纯环境变量，免 `rclone.conf`）** | MinIO、Cloudflare R2、AWS S3、阿里云 OSS、腾讯云 COS、Backblaze B2、Garage、SeaweedFS | 需要（`--profile assets-sync`） | 自动暴露（配置 `sync_url`） |
@@ -169,21 +169,21 @@ cp config.example.yaml config.yaml
           sync_basic_auth_password_env: "WORKSPACE_MCP_ASSETS_SYNC_PASSWORD"
           sync_timeout: "30s"
         # 大资源异步同步标准调用顺序：
-        # sync_inbox() -> 拿到 job_id -> sync_inbox(job_id=...) 确认 finished: true (且无 error) -> list_inbox() -> import_asset()
+        # shared_assets(action="sync") -> 拿到 job_id -> shared_assets(action="sync", job_id=...) 确认 finished: true (且无 error) -> shared_assets(action="list") -> shared_assets(action="import")
         ```
      5. 使用 `docker compose -f docker-compose.example.yml --profile assets-sync up -d` 启动即可。
    - **范式四（NFS / SMB 原生卷或 Syncthing 直挂，免 Sidecar）**：
      1. 无需 `--profile assets-sync`：在 `docker-compose.example.yml` 底部将 `workspace_mcp_inbox` 声明为 Docker 原生 `driver: local` 的 `nfs` 或 `cifs` 卷（参见文件内注释），或直接将宿主机 Syncthing/共享目录以 `- /srv/shared-inbox:/assets-inbox:ro` 挂载给 `workspace-mcp`。
-     2. 在 `config.yaml` 中仅配置 `inbox_dir` 并保持 `sync_url: ""`（MCP 将自动只暴露 `list_inbox` 与 `import_asset`，不暴露 `sync_inbox`）：
+     2. 在 `config.yaml` 中仅配置 `inbox_dir` 并保持 `sync_url: ""`（`shared_assets` 将自动仅启用 `list` 与 `import`，不启用 `sync`）：
         ```yaml
         assets:
           inbox_dir: "/assets-inbox"
           sync_url: ""
         ```
    - **可选：启用受控共享发件箱（`outbox_dir`，跨仓库产物中转 + 可选云端回传）**：
-     - **物理隔离 + 统一读视图**：`assets.inbox_dir` 继续保持只读挂载（`:ro`）防止 LLM 误改人类素材，另行挂载独立可写卷 `workspace_mcp_outbox:/assets-outbox:rw` 供 `export_asset` 原子写入。开启 `assets.outbox_dir` 后，`list_inbox` 会自动合并展示只读收件箱与虚拟前缀 `outbox/<path>`，`import_asset` 亦直接识别 `outbox/<path>`——仓库 A 导出后仓库 B 可本地零往返直接拉取，无需等待云端同步。
-     - **单容器复用 `rclone-sync`（防双向冲突）**：同一个 `rclone-sync` 容器将 `workspace_mcp_inbox:/assets-inbox`（云端 → 本地拉取）与 `workspace_mcp_outbox:/assets-outbox:ro`（本地 → 云端推送）分目录挂载。仅当同时配置 `assets.outbox_dir` 与 `assets.outbox_sync_url` 时才暴露 `sync_outbox`（认证与 `status_url` 留空时自动复用 `sync_*` 配置）。
-     - **按客户端 RBAC 默认拒绝**：在 `auth.oauth.builtin.clients` 多客户端模式下，`export_asset` 与 `sync_outbox` 对所有客户端（含 `developer` 角色）**默认拒绝**；必须为指定客户端显式开启 `allow_shared_space_write: true`（不可与 `role: "reviewer"` 组合，且 `denied_tools` 优先级最高）。
+     - **物理隔离 + 统一读视图**：`assets.inbox_dir` 继续保持只读挂载（`:ro`）防止 LLM 误改人类素材，另行挂载独立可写卷 `workspace_mcp_outbox:/assets-outbox:rw` 供 `shared_assets(action="export")` 原子写入。开启 `assets.outbox_dir` 后，`shared_assets(action="list")` 会自动合并展示只读收件箱与虚拟前缀 `outbox/<path>`，`shared_assets(action="import")` 亦直接识别 `outbox/<path>`——仓库 A 导出后仓库 B 可本地零往返直接拉取，无需等待云端同步。
+     - **单容器复用 `rclone-sync`（防双向冲突）**：同一个 `rclone-sync` 容器将 `workspace_mcp_inbox:/assets-inbox`（云端 → 本地拉取）与 `workspace_mcp_outbox:/assets-outbox:ro`（本地 → 云端推送）分目录挂载。仅当同时配置 `assets.outbox_dir` 与 `assets.outbox_sync_url` 时才启用 `shared_assets(action="sync", target="outbox")`（认证与 `status_url` 留空时自动复用 `sync_*` 配置）。
+     - **按客户端 RBAC 默认拒绝**：在 `auth.oauth.builtin.clients` 多客户端模式下，`shared_assets(action="export")` 与 `shared_assets(action="sync", target="outbox")` 对所有客户端（含 `developer` 角色）**默认拒绝**；必须为指定客户端显式开启 `allow_shared_space_write: true`（不可与 `role: "reviewer"` 组合，且 `denied_tools` 优先级最高）。
 
 ### 4.3 启动服务
 
@@ -262,13 +262,13 @@ auth:
       #     allowed_redirect_uri_prefixes:
       #       - "https://oauth-redirect.googleusercontent.com/r/"
       #     role: "developer"              # 可选预设: developer（全实例至多 1 个写端）| reviewer（只读，可多个）
-#     allow_shared_space_write: true # 显式授予 export_asset / sync_outbox（默认拒绝，含 developer）
+#     allow_shared_space_write: true # 显式授予 shared_assets(action="export"|"sync", target="outbox")（默认拒绝，含 developer）
       #   chatgpt-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
       #     role: "reviewer"               # 只读审阅（可多端并存）；tools/list 动态隐藏写工具，tools/call 强制 fail-closed 拦截
-      #     denied_tools: ["list_inbox"]   # 显式黑名单始终优先
+      #     denied_tools: ["shared_assets"]   # 显式黑名单始终优先
       #     allowed_projects:              # 与全局 workspace.allowed_projects 取交集
       #       - "github.com/your-org/public-repo"
       access_token_ttl: "1h"
@@ -430,7 +430,7 @@ WantedBy=multi-user.target
   - 如需在 GitHub/Gitea Actions 中调用，可显式开启 `subagent.review_http.enabled: true` 并配置独立环境变量 `subagent.review_http.bearer_token_env`（如 `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`），仅暴露 `POST /v1/review`（绝不暴露 HTTP 任务派发接口）。
 - **纯异步任务派发（`dispatch_subagent`）**：
   - 始终以异步后台任务方式运行并立即返回 `task_id`，不阻塞远端 Agent 会话；支持 `title`（人类可读任务标题）与 `session_id`（续跑已有会话）。
-  - 任务结束时自动解析 `pi --mode json` 输出，将结构化摘要（`Session ID`、`Stop Reason`、`Tool Calls`、`Final Output`、`Error`）追加到 `poll_bg` / `wait_bg` 输出，并同时推送给已启用的完成通知渠道：SMTP 邮件（配合 Gemini 邮件触发器自动唤醒会话）、可选 HTTP Webhook（`notifications.webhook`，支持 Bearer 令牌与 HMAC-SHA256 `X-Workspace-MCP-Signature-256` 签名，适合 IM/手机推送或下游自动化），以及内置 `/tasks` 异步任务状态看板（默认开启 `server.tasks_ui_enabled: true`，使用 `client_id` + 管理员密码登录，支持浏览器桌面提醒与可配 `execution.bg_task_retention` 默认 `48h` 保留）。
+  - 任务结束时自动解析 `pi --mode json` 输出，将结构化摘要（`Session ID`、`Stop Reason`、`Tool Calls`、`Final Output`、`Error`）追加到 `bg_task(action="wait")` 输出，并同时推送给已启用的完成通知渠道：SMTP 邮件（配合 Gemini 邮件触发器自动唤醒会话）、可选 HTTP Webhook（`notifications.webhook`，支持 Bearer 令牌与 HMAC-SHA256 `X-Workspace-MCP-Signature-256` 签名，适合 IM/手机推送或下游自动化），以及内置 `/tasks` 异步任务状态看板（默认开启 `server.tasks_ui_enabled: true`，使用 `client_id` + 管理员密码登录，支持浏览器桌面提醒与可配 `execution.bg_task_retention` 默认 `48h` 保留）。
 
 ### Tool 级结构化审计日志与多平台用量统计
 

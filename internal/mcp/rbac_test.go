@@ -311,22 +311,46 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 		t.Fatalf("missing task id in start_bg result: %+v", bgPayload)
 	}
 
-	// reader-a list_bg must NOT see repo-b task
-	readerBG, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{Name: "list_bg"})
+	// reader-a bg_task(list) must NOT see repo-b task
+	readerBG, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "bg_task",
+		Arguments: map[string]any{"action": "list"},
+	})
 	if err != nil || readerBG.IsError {
-		t.Fatalf("reader list_bg failed: err=%v res=%+v", err, readerBG)
+		t.Fatalf("reader bg_task(list) failed: err=%v res=%+v", err, readerBG)
 	}
 	if strings.Contains(readerBG.Content[0].(*sdkmcp.TextContent).Text, taskID) {
-		t.Fatalf("expected reader-a list_bg to hide repo-b task %q", taskID)
+		t.Fatalf("expected reader-a bg_task(list) to hide repo-b task %q", taskID)
 	}
 
-	// reader-a poll_bg on repo-b task must be denied
+	// reader-a bg_task(wait, wait_timeout_sec=0) on repo-b task must be denied
 	pollDenied, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
-		Name:      "poll_bg",
-		Arguments: map[string]any{"id": taskID},
+		Name:      "bg_task",
+		Arguments: map[string]any{"action": "wait", "id": taskID, "wait_timeout_sec": 0},
 	})
 	if err == nil && (pollDenied == nil || !pollDenied.IsError) {
-		t.Fatalf("expected reader-a poll_bg on repo-b task to be denied, got res=%+v", pollDenied)
+		t.Fatalf("expected reader-a bg_task(wait) on repo-b task to be denied, got res=%+v", pollDenied)
+	}
+
+	// reviewer-open bg_task(kill) must be denied even though reviewer-open has no project restriction
+	killDenied, err := revOpenSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "bg_task",
+		Arguments: map[string]any{"action": "kill", "id": taskID},
+	})
+	if err == nil && (killDenied == nil || !killDenied.IsError) {
+		t.Fatalf("expected reviewer-open bg_task(kill) to be denied, got res=%+v", killDenied)
+	}
+
+	// dev-b bg_task(wait) on its own repo-b task succeeds
+	devWaitRes, err := devSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "bg_task",
+		Arguments: map[string]any{"action": "wait", "id": taskID, "wait_timeout_sec": 5},
+	})
+	if err != nil || devWaitRes.IsError {
+		t.Fatalf("expected dev-b bg_task(wait) on repo-b task to succeed: err=%v res=%+v", err, devWaitRes)
+	}
+	if !strings.Contains(devWaitRes.Content[0].(*sdkmcp.TextContent).Text, "bg-from-b") {
+		t.Fatalf("expected bg-from-b output from bg_task(wait), got: %s", devWaitRes.Content[0].(*sdkmcp.TextContent).Text)
 	}
 
 	// dev-b denied running bash in repo-a
@@ -346,10 +370,10 @@ func TestResolveAuthorizerAllowedToolsSharedSpaceWriteGating(t *testing.T) {
 	deps.Config.Auth.OAuth.Provider = "builtin"
 	deps.Config.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
 		"explicit-without-flag": {
-			AllowedTools: []string{"list_inbox", "export_asset", "sync_outbox"},
+			AllowedTools: []string{"shared_assets"},
 		},
 		"explicit-with-flag": {
-			AllowedTools:          []string{"list_inbox", "export_asset"},
+			AllowedTools:          []string{"shared_assets"},
 			AllowSharedSpaceWrite: true,
 		},
 	}
@@ -357,13 +381,13 @@ func TestResolveAuthorizerAllowedToolsSharedSpaceWriteGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveAuthorizer: %v", err)
 	}
-	if authz.AllowTool("explicit-without-flag", "export_asset") || authz.AllowTool("explicit-without-flag", "sync_outbox") {
-		t.Fatal("expected allowed_tools export_asset/sync_outbox denied without allow_shared_space_write")
+	if authz.AllowSharedSpaceWrite("explicit-without-flag") {
+		t.Fatal("expected shared-space write denied without allow_shared_space_write")
 	}
-	if !authz.AllowTool("explicit-without-flag", "list_inbox") {
-		t.Fatal("expected ordinary allowed_tools entry to remain allowed")
+	if !authz.AllowTool("explicit-without-flag", "shared_assets") {
+		t.Fatal("expected ordinary shared_assets entry to remain allowed for action=list")
 	}
-	if !authz.AllowTool("explicit-with-flag", "export_asset") {
-		t.Fatal("expected export_asset allowed with allow_shared_space_write=true")
+	if !authz.AllowSharedSpaceWrite("explicit-with-flag") {
+		t.Fatal("expected shared-space write allowed with allow_shared_space_write=true")
 	}
 }

@@ -128,20 +128,25 @@ func TestConditionalOutboxToolRegistration(t *testing.T) {
 	sess1, cleanup1 := connectTestSession(t, deps1)
 	names1 := toolNamesSet(t, sess1)
 	cleanup1()
-	if names1["export_asset"] || names1["sync_outbox"] {
-		t.Fatalf("expected export_asset & sync_outbox absent when outbox_dir is empty, got %+v", names1)
+	if names1["shared_assets"] {
+		t.Fatalf("expected shared_assets absent when inbox_dir and outbox_dir are empty, got %+v", names1)
 	}
 
 	deps2 := newTestDeps(t, true)
 	deps2.Config.Assets.OutboxDir = t.TempDir()
 	sess2, cleanup2 := connectTestSession(t, deps2)
 	names2 := toolNamesSet(t, sess2)
-	cleanup2()
-	if !names2["export_asset"] || !names2["list_inbox"] || !names2["import_asset"] {
-		t.Fatalf("expected export_asset, list_inbox, import_asset registered when outbox_dir is set")
+	if !names2["shared_assets"] {
+		cleanup2()
+		t.Fatalf("expected shared_assets registered when outbox_dir is set")
 	}
-	if names2["sync_outbox"] {
-		t.Fatal("expected sync_outbox NOT registered when outbox_sync_url is empty")
+	syncOutboxRes, syncOutboxErr := sess2.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "shared_assets",
+		Arguments: map[string]any{"action": "sync", "target": "outbox"},
+	})
+	cleanup2()
+	if syncOutboxErr == nil && (syncOutboxRes == nil || !syncOutboxRes.IsError) {
+		t.Fatal("expected shared_assets(action=sync, target=outbox) to fail when outbox_sync_url is empty")
 	}
 
 	deps3 := newTestDeps(t, true)
@@ -150,8 +155,8 @@ func TestConditionalOutboxToolRegistration(t *testing.T) {
 	sess3, cleanup3 := connectTestSession(t, deps3)
 	names3 := toolNamesSet(t, sess3)
 	cleanup3()
-	if !names3["export_asset"] || !names3["sync_outbox"] {
-		t.Fatalf("expected both export_asset and sync_outbox registered")
+	if !names3["shared_assets"] {
+		t.Fatalf("expected shared_assets registered when outbox_dir and outbox_sync_url are set")
 	}
 }
 
@@ -282,89 +287,109 @@ func TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd(t *testing.T) {
 	adminSess, closeAdmin := connectOAuthSession(t, httpSrv, adminTok)
 	defer closeAdmin()
 	adminTools := toolNamesSet(t, adminSess)
-	if adminTools["export_asset"] || adminTools["sync_outbox"] {
-		t.Fatalf("expected export_asset and sync_outbox hidden for admin-default without allow_shared_space_write")
+	if !adminTools["shared_assets"] {
+		t.Fatalf("expected shared_assets visible to reviewer for action=list")
 	}
-	if _, err := adminSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
-		Name: "export_asset",
+	if expDenied, err := adminSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "shared_assets",
 		Arguments: map[string]any{
+			"action": "export",
 			"source": aliasA + "/build.txt",
 			"dest":   "shared/build.txt",
 		},
-	}); err == nil {
-		t.Fatal("expected export_asset call by admin-default to be denied")
+	}); err == nil && (expDenied == nil || !expDenied.IsError) {
+		t.Fatal("expected shared_assets(action=export) by reviewer-a to be denied")
+	}
+	if impDenied, err := adminSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "shared_assets",
+		Arguments: map[string]any{
+			"action": "import",
+			"source": "human-brief.txt",
+			"dest":   aliasA + "/brief.txt",
+		},
+	}); err == nil && (impDenied == nil || !impDenied.IsError) {
+		t.Fatal("expected shared_assets(action=import) by reviewer-a to be denied")
 	}
 
 	writerSess, closeWriter := connectOAuthSession(t, httpSrv, writerTok)
 	defer closeWriter()
 	writerTools := toolNamesSet(t, writerSess)
-	if !writerTools["export_asset"] || !writerTools["sync_outbox"] {
-		t.Fatalf("expected writer-bot to see export_asset and sync_outbox")
+	if !writerTools["shared_assets"] {
+		t.Fatalf("expected writer-bot to see shared_assets")
 	}
 	expRes, err := writerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
-		Name: "export_asset",
+		Name: "shared_assets",
 		Arguments: map[string]any{
+			"action": "export",
 			"source": aliasA + "/build.txt",
 			"dest":   "shared/build.txt",
 		},
 	})
 	if err != nil || expRes.IsError {
-		t.Fatalf("writer-bot export_asset failed: res=%+v err=%v", expRes, err)
+		t.Fatalf("writer-bot shared_assets(export) failed: res=%+v err=%v", expRes, err)
 	}
 	if deniedRes, err := writerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
-		Name: "export_asset",
+		Name: "shared_assets",
 		Arguments: map[string]any{
+			"action": "export",
 			"source": aliasB + "/secret.txt",
 			"dest":   "shared/secret.txt",
 		},
 	}); err == nil && (deniedRes == nil || !deniedRes.IsError) {
-		t.Fatalf("expected writer-bot export_asset from repo-b to be denied by allowed_projects, got res=%+v", deniedRes)
+		t.Fatalf("expected writer-bot shared_assets(export) from repo-b to be denied by allowed_projects, got res=%+v", deniedRes)
 	}
-	trigRes, err := writerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{Name: "sync_outbox"})
+	trigRes, err := writerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "shared_assets",
+		Arguments: map[string]any{"action": "sync", "target": "outbox"},
+	})
 	if err != nil || trigRes.IsError {
-		t.Fatalf("sync_outbox trigger failed: res=%+v err=%v", trigRes, err)
+		t.Fatalf("shared_assets(sync, outbox) trigger failed: res=%+v err=%v", trigRes, err)
 	}
 	tc, ok := trigRes.Content[0].(*sdkmcp.TextContent)
 	if !ok || !strings.Contains(tc.Text, "\"job_id\":42") {
-		t.Fatalf("unexpected sync_outbox trigger output: %+v", trigRes.Content)
+		t.Fatalf("unexpected shared_assets(sync, outbox) trigger output: %+v", trigRes.Content)
 	}
 	pollRes, err := writerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
-		Name:      "sync_outbox",
-		Arguments: map[string]any{"job_id": 42},
+		Name:      "shared_assets",
+		Arguments: map[string]any{"action": "sync", "target": "outbox", "job_id": 42},
 	})
 	if err != nil || pollRes.IsError {
-		t.Fatalf("sync_outbox poll 1 failed: res=%+v err=%v", pollRes, err)
+		t.Fatalf("shared_assets(sync, outbox) poll 1 failed: res=%+v err=%v", pollRes, err)
 	}
 	pollRes2, err := writerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
-		Name:      "sync_outbox",
-		Arguments: map[string]any{"job_id": 42},
+		Name:      "shared_assets",
+		Arguments: map[string]any{"action": "sync", "target": "outbox", "job_id": 42},
 	})
 	if err != nil || pollRes2.IsError {
-		t.Fatalf("sync_outbox poll 2 failed: res=%+v err=%v", pollRes2, err)
+		t.Fatalf("shared_assets(sync, outbox) poll 2 failed: res=%+v err=%v", pollRes2, err)
 	}
 	if tc2, ok := pollRes2.Content[0].(*sdkmcp.TextContent); !ok || !strings.Contains(tc2.Text, "\"success\":true") {
-		t.Fatalf("unexpected sync_outbox poll 2 output: %+v", pollRes2.Content)
+		t.Fatalf("unexpected shared_assets(sync, outbox) poll 2 output: %+v", pollRes2.Content)
 	}
 
 	readerSess, closeReader := connectOAuthSession(t, httpSrv, readerTok)
 	defer closeReader()
-	listRes, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{Name: "list_inbox"})
+	listRes, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "shared_assets",
+		Arguments: map[string]any{"action": "list"},
+	})
 	if err != nil || listRes.IsError {
-		t.Fatalf("reader-bot list_inbox failed: res=%+v err=%v", listRes, err)
+		t.Fatalf("reader-bot shared_assets(list) failed: res=%+v err=%v", listRes, err)
 	}
 	listText := listRes.Content[0].(*sdkmcp.TextContent).Text
 	if !strings.Contains(listText, "human-brief.txt") || !strings.Contains(listText, "outbox/shared/build.txt") {
-		t.Fatalf("expected both inbox and outbox entries in list_inbox, got %s", listText)
+		t.Fatalf("expected both inbox and outbox entries in shared_assets(list), got %s", listText)
 	}
 	impRes, err := writerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
-		Name: "import_asset",
+		Name: "shared_assets",
 		Arguments: map[string]any{
+			"action": "import",
 			"source": "outbox/shared/build.txt",
 			"dest":   aliasA + "/imported/build.txt",
 		},
 	})
 	if err != nil || impRes.IsError {
-		t.Fatalf("writer-bot import_asset(outbox/...) failed: res=%+v err=%v", impRes, err)
+		t.Fatalf("writer-bot shared_assets(import, outbox/...) failed: res=%+v err=%v", impRes, err)
 	}
 	got, err := os.ReadFile(filepath.Join(repoA, "imported", "build.txt"))
 	if err != nil || string(got) != "v0.4.0-artifact" {
@@ -374,12 +399,12 @@ func TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd(t *testing.T) {
 	entries := parseAuditEntries(t, logBuf.String())
 	foundDeniedWithProject := false
 	for _, e := range entries {
-		if e.ClientID == "reviewer-a" && e.ToolName == "export_asset" && e.Status == "denied" && e.Project == "github.com/acme/repo-a" {
+		if e.ClientID == "reviewer-a" && e.ToolName == "shared_assets" && e.Status == "denied" && e.Project == "github.com/acme/repo-a" {
 			foundDeniedWithProject = true
 			break
 		}
 	}
 	if !foundDeniedWithProject {
-		t.Fatalf("expected audit entry for denied admin-default export_asset with project=github.com/acme/repo-a; got %+v", entries)
+		t.Fatalf("expected audit entry for denied reviewer-a shared_assets(export) with project=github.com/acme/repo-a; got %+v", entries)
 	}
 }
