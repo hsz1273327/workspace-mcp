@@ -661,10 +661,16 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 					return nil, nil, fmt.Errorf("items has %d entries, exceeding maximum of %d", len(in.Items), preview.MaxGalleryItems)
 				}
 				galleryInputs := make([]preview.GalleryItemInput, 0, len(in.Items))
+				maxTotalBytes := previewSvc.MaxGalleryTotalBytes()
+				var totalBytes int64
 				for _, item := range in.Items {
 					fname, data, src, err := readPreviewArtifact(ctx, item.Path, item.WorkDir, item.ContainerPath, item.Filename)
 					if err != nil {
 						return nil, nil, err
+					}
+					totalBytes += int64(len(data))
+					if totalBytes > maxTotalBytes {
+						return nil, nil, fmt.Errorf("gallery total size %d exceeds maximum allowed %d bytes", totalBytes, maxTotalBytes)
 					}
 					galleryInputs = append(galleryInputs, preview.GalleryItemInput{
 						Filename: fname,
