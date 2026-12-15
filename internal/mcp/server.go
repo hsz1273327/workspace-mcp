@@ -957,6 +957,13 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			if err := authorizeWriteAction(ctx, authz, "runtime_ops(action=gc)"); err != nil {
 				return nil, nil, err
 			}
+			if authz != nil && authz.Enabled() {
+				clientID := security.OAuthClientIDFromContext(ctx)
+				if clientID != "" && authz.HasProjectRestriction(clientID) {
+					markAuditDenied(ctx)
+					return nil, nil, fmt.Errorf("%w: client %q has allowed_projects restrictions and cannot run global runtime_ops(action=gc)", errAccessDenied, clientID)
+				}
+			}
 			dryRun := true
 			if in.DryRun != nil {
 				dryRun = *in.DryRun

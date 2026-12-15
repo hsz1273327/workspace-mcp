@@ -105,3 +105,62 @@ func TestRuntimeOpsMCPDiagnosticsAndRBACGating(t *testing.T) {
 		t.Fatalf("expected runtime_ops(gc) to default to dry_run=true, got %+v", gcOut)
 	}
 }
+
+func TestRuntimeOpsGCDeniedForProjectScopedDeveloper(t *testing.T) {
+	deps := newTestDeps(t, true)
+	deps.Config.Server.AllowedHosts = []string{"mcp.example.com"}
+	deps.Config.Auth.LocalDevBypass = false
+	deps.Config.Auth.Mode = "oauth"
+	deps.Config.Auth.OAuth = config.OAuthConfig{
+		Provider:  "builtin",
+		PublicURL: "https://mcp.example.com",
+		Builtin: config.BuiltinOAuthConfig{
+			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
+			AccessTokenTTL:      config.Duration{Duration: time.Hour},
+			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
+			Clients: map[string]config.BuiltinOAuthClientConfig{
+				"scoped-dev": {
+					Role:            "developer",
+					AllowedProjects: []string{"github.com/acme/demo"},
+				},
+			},
+		},
+	}
+
+	builtinOAuth, err := security.NewBuiltinOAuthServer(security.BuiltinOAuthOptions{
+		PublicURL:           "https://mcp.example.com",
+		MCPPath:             "/mcp",
+		AdminPassword:       "owner-pass",
+		SigningSecret:       []byte("0123456789abcdef0123456789abcdef"),
+		AllowedRedirectURIs: []string{"https://client.example.com/cb"},
+		Clients: []security.BuiltinOAuthClient{
+			{ClientID: "scoped-dev", ClientSecret: "sec-scoped"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+	deps.Auth = builtinOAuth
+	deps.OAuthServer = builtinOAuth
+
+	handler, err := NewHTTPHandler(deps)
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	httpSrv := httptest.NewServer(handler)
+	defer httpSrv.Close()
+
+	scopedSess, closeScoped := connectOAuthSession(t, httpSrv, issueTestOAuthToken(t, handler, "scoped-dev", "sec-scoped"))
+	defer closeScoped()
+
+	ctx := context.Background()
+
+	// Project-scoped developer MUST be denied global runtime_ops(action="gc").
+	gcRes, gcErr := scopedSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "runtime_ops",
+		Arguments: map[string]any{"action": "gc"},
+	})
+	if gcErr == nil && (gcRes == nil || !gcRes.IsError) {
+		t.Fatalf("expected project-scoped developer to be denied global runtime_ops(gc), got res=%+v", gcRes)
+	}
+}

@@ -273,6 +273,10 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 	if res, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42"}, 5*time.Second); err != nil || res.ExitCode != 0 {
 		t.Fatalf("expected gh pr create to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
 	}
+	// Cross-repository --repo override MUST be blocked even when local #42 checkpoints are cleared.
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--repo", "other/repo", "--title", "feat", "--body", "Closes #42"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
+		t.Fatalf("expected cross-repository gh pr create --repo to be blocked, got: %v", err)
+	}
 	if res, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"pulls", "merge", "--description", "Closes #42"}, 5*time.Second); err != nil || res.ExitCode != 0 {
 		t.Fatalf("expected tea pulls merge to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
 	}

@@ -914,6 +914,23 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 		return nil
 	}
 
+	// Reject cross-repository --repo / -R overrides so the gate cannot inspect
+	// issues in the local repository while mutating PRs in a different repository.
+	if repoFlag := strings.TrimSpace(extractFlagValue(args, "--repo", "-R")); repoFlag != "" {
+		owner, repo, splitErr := splitOwnerRepo(project)
+		expectedSlug := strings.ToLower(owner + "/" + repo)
+		normFlag := strings.TrimSuffix(strings.Trim(strings.ToLower(repoFlag), "/"), ".git")
+		// Allow matching "<owner>/<repo>" or "<host>/<owner>/<repo>" only.
+		parts := strings.Split(normFlag, "/")
+		flagSlug := normFlag
+		if len(parts) >= 2 {
+			flagSlug = parts[len(parts)-2] + "/" + parts[len(parts)-1]
+		}
+		if splitErr != nil || flagSlug != expectedSlug {
+			return fmt.Errorf("forge workflow PR gate blocked cross-repository `%s %s --repo %s`: run inside the target repository work_dir instead", cli, subAction, repoFlag)
+		}
+	}
+
 	// Check branch exemption (e.g. doc/* or hotfix/*).
 	if len(wf.ExemptPrefixes) > 0 {
 		if branch, err := gitCurrentBranch(ctx, repoRoot, resolvedDir, cmdEnv); err == nil {
