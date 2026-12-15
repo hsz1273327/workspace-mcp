@@ -29,7 +29,7 @@ func TestSharedAssetsInboxPrefixAvoidsInboxShadowingR19(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
-	svc := NewService(guard, nil, nil, nil)
+	svc := NewService(guard)
 
 	for _, subDir := range []string{"", "inbox", "inbox/inbox"} {
 		res, err := svc.ListSharedAssets(inboxDir, outboxDir, subDir, 4, 100)

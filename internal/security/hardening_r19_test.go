@@ -90,7 +90,7 @@ func TestAuthVerifiersRejectHTTPRedirectsR19(t *testing.T) {
 	}))
 	defer redirector.Close()
 
-	cfVerifier, err := NewCFJWTVerifier(CFJWTOptions{
+	cfVerifier, err := NewCFJWTVerifier(AuthOptions{
 		TeamDomain: redirector.URL,
 		Audience:   "test-aud",
 		HTTPClient: redirector.Client(),
