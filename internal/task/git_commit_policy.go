@@ -167,11 +167,15 @@ func isGitCommitCommand(args []string) (bool, []string) {
 }
 
 func (m *Manager) evaluateGitCommitPolicy(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string) error {
+	return evaluateGitCommitPolicyStatic(ctx, repoRoot, resolvedDir, project, args, cmdEnv, m.controlPolicy.gitCommitPolicy)
+}
+
+func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string, policy GitCommitPolicy) error {
 	isCommit, commitArgs := isGitCommitCommand(args)
 	if !isCommit {
 		return nil
 	}
-	eff := resolveEffectiveGitCommitPolicy(m.controlPolicy.gitCommitPolicy, project)
+	eff := resolveEffectiveGitCommitPolicy(policy, project)
 	if !eff.enabled {
 		return nil
 	}

@@ -21,7 +21,7 @@
 | `internal/subagent` | Pluggable sideloaded `pi` subagent engine (`docker` DinD-managed container or `direct` host mode; stdin prompt delivery, scoped API-key injection with `GH_TOKEN`/`GITEA_TOKEN` stripped), isolated detached git worktree code review (`diff`/`full` modes with configurable prompts), and `pi --mode json` structured summary parser (`FormatSubagentSummary`). |
 | `internal/task` | Bounded synchronous execution (`run_bash` via runtime routing, `run_python` on control plane; default `30s`, default hard cap `45s`), restricted `run_control_cli`, structured URL-free `clone_repo` (with optional `background: true`), `devcontainer_control`, and asynchronous background task manager with canonical project resolution from `work_dir`, process groups (`Setpgid: true`), `gh`/`tea` command guards in `run_bash`/`start_bg`, bounded sliding memory buffer, concurrency limits, active-task reclamation exemption, `WaitBG`, history eviction, log retention cleanup, and completion/missing-tool email hooks. |
 | `internal/notify` | Optional stdlib task-completion notification layer supporting SMTP email (TLS 1.2+/STARTTLS with subject prefixes for remote agent wake-ups), no-redirect HTTP Webhook POSTs (structured JSON payload, optional Bearer auth and HMAC-SHA256 `X-Workspace-MCP-Signature-256` signature), and isolated `MultiNotifier` fan-out. |
-| `internal/mcp` | Registers 14 core strongly typed tools (plus up to 4 conditional tools under `assets.*`, `preview.redis_url`, and `subagent.enabled`: `shared_assets`, `create_preview_link`, `review_code`, `dispatch_subagent`) on the official Go MCP SDK Streamable HTTP server, exposing `/mcp`, `/preview/`, `/.well-known/oauth-protected-resource*`, `/.well-known/oauth-authorization-server`, `/oauth/authorize`, `/oauth/token`, a zero-CDN async task status dashboard (`/tasks`, `/tasks/login`, `/tasks/api` reusing `client_id` + admin password with per-client project/kill RBAC), route-wide `Host` allowlist middleware, and `/healthz`. |
+| `internal/mcp` | Registers 15 core strongly typed tools (plus up to 4 conditional tools under `assets.*`, `preview.redis_url`, and `subagent.enabled`: `shared_assets`, `create_preview_link`, `review_code`, `dispatch_subagent`) on the official Go MCP SDK Streamable HTTP server, exposing `/mcp`, `/preview/`, `/.well-known/oauth-protected-resource*`, `/.well-known/oauth-authorization-server`, `/oauth/authorize`, `/oauth/token`, a zero-CDN async task status dashboard (`/tasks`, `/tasks/login`, `/tasks/api` reusing `client_id` + admin password with per-client project/kill RBAC), route-wide `Host` allowlist middleware, and `/healthz`. |
 
 ## 3. Security Boundaries
 
@@ -33,7 +33,7 @@
 
 ## 4. Implemented Tools
 
-### Core Tools (14)
+### Core Tools (15)
 
 | Tool | Category | Required Args | Optional Args | Description |
 | --- | --- | --- | --- | --- |
@@ -47,6 +47,7 @@
 | `search_code` | Workspace | `dir`, `pattern` | `max_results` (default 50, max 200) | Searches code with regex (uses streaming `rg` when available, falling back to Go traversal; read-only). |
 | `git_status` | Workspace | `dir` | None | Returns current branch and working-tree status for a repository (read-only). |
 | `run_control_cli` | Control-Plane CLI | `work_dir`, `cli`, `args` | `project`, `timeout_sec` | Executes allowlisted control-plane CLIs (`gh`, `tea`, `git`) directly outside DevContainers via argument array without shell interpolation, reusing control-plane credentials and `safe.directory`. |
+| `forge_workflow` | Workflow & PR Gate | `action`, `work_dir` | `platform`, `title`, `description`, `background`, `scope`, `checkpoints`, `issue_number`, `item_index`, `evidence_id`, `tag`, `zh`, `en`, `dry_run`, etc. | Unified GitHub (`gh`) and Gitea (`tea`) workflow tool: template-enforced `create_milestone` and `create_issue`, evidence-verified `check_item` (`[review]`/`[test]`/`[docs]`), `verify_gate` (plus optional automatic `gh`/`tea` `pr create`/`pr merge` gate), and bilingual-enforced `create_release`. |
 | `run_bash` | Sync Execution | `work_dir`, `script` | `project`, `timeout_sec` | Runs a short shell script synchronously inside the repository (default `30s`, default hard cap `45s`; uses `.devcontainer` when present with `sh` fallback; blocks direct `gh`/`tea` calls). |
 | `run_python` | Sync Execution | `work_dir`, `script` | `project`, `timeout_sec` | Runs a short `python3` script synchronously on the control plane outside DevContainers (default `30s`, default hard cap `45s`). |
 | `start_bg` | Background Task | `work_dir`, `command` | `project`, `timeout_sec` | Starts a background command in its own process group with full log output on disk and returns a task `id` (uses `.devcontainer` when present; blocks direct `gh`/`tea` calls). |

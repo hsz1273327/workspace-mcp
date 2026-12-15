@@ -782,6 +782,9 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 			[2]string{"BROWSER", "false"},
 		)
 		cmdEnv = setEnvPairs(cmdEnv, ghEnv)
+		if err := m.evaluateForgePRGate(execCtx, repoRoot, resolvedDir, project, trimmedCLI, args, cmdEnv); err != nil {
+			return nil, err
+		}
 	}
 	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir

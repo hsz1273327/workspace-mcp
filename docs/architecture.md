@@ -21,7 +21,7 @@
 | `internal/subagent` | 可插拔外挂 `pi` 子代理引擎（`docker` DinD 托管容器 / `direct` 本机模式，经 `stdin` 传 Prompt、仅注入目标 API Key 并强制剥离 `GH_TOKEN`/`GITEA_TOKEN`）、独立 detached git worktree 代码审查（`diff`/`full` 双模式 + 自定义 Prompt）以及 `pi --mode json` 结构化完成摘要解析器（`FormatSubagentSummary`）。 |
 | `internal/task` | 同步命令执行（`run_bash` 按路由策略、`run_python` 限定在控制面执行；默认 `30s`、默认硬上限 `45s`）、受限控制面 CLI（`run_control_cli`）、受控仓库克隆（`clone_repo`，支持免 URL 结构化参数与 `background: true` 后台克隆）、Dev Container 生命周期控制（`devcontainer_control`）与异步后台任务管理器：支持由 `work_dir` 自动推导并校验规范项目 ID、独立进程组（`Setpgid: true`）、`run_bash`/`start_bg` 禁止直接调用 `gh`/`tea` 守卫、有界滑动内存窗口、并发上限、活跃任务回收豁免、短等待 `WaitBG`、历史任务淘汰、过期日志清理及异步完成/缺工具邮件通知钩子。 |
 | `internal/notify` | 基于 Go 标准库的可选异步任务完成通知层：支持强制 TLS 1.2+/STARTTLS 的 SMTP 邮件通知（自定义标题前缀触发远端 Agent 唤醒）、无重定向 HTTP Webhook POST 通知（结构化 JSON 载荷、可选 Bearer 鉴权与 HMAC-SHA256 `X-Workspace-MCP-Signature-256` 签名），以及互不阻塞的 `MultiNotifier` 多通道分发。 |
-| `internal/mcp` | 基于官方 Go MCP SDK 注册 14 个常驻强类型工具（及按 `assets.*`、`preview.redis_url`、`subagent.enabled` 条件注册的最多 4 个可选工具：`shared_assets`、`create_preview_link`、`review_code`、`dispatch_subagent`），挂载 `/mcp` Streamable HTTP 处理器、`/preview/` 签名预览端点、`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server`、`/oauth/authorize`、`/oauth/token`、零外部 CDN 异步任务状态看板（`/tasks`、`/tasks/login`、`/tasks/api`，复用 `client_id` + 管理员密码并按客户端 RBAC 过滤项目与 `bg_task` 终止权限）、全路由 `Host` 白名单中间件与 `/healthz` 健康检查。 |
+| `internal/mcp` | 基于官方 Go MCP SDK 注册 15 个常驻强类型工具（及按 `assets.*`、`preview.redis_url`、`subagent.enabled` 条件注册的最多 4 个可选工具：`shared_assets`、`create_preview_link`、`review_code`、`dispatch_subagent`），挂载 `/mcp` Streamable HTTP 处理器、`/preview/` 签名预览端点、`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server`、`/oauth/authorize`、`/oauth/token`、零外部 CDN 异步任务状态看板（`/tasks`、`/tasks/login`、`/tasks/api`，复用 `client_id` + 管理员密码并按客户端 RBAC 过滤项目与 `bg_task` 终止权限）、全路由 `Host` 白名单中间件与 `/healthz` 健康检查。 |
 
 ## 3. 安全边界设计
 
@@ -33,7 +33,7 @@
 
 ## 4. 已实现的工具清单
 
-### 常驻工具（14 个）
+### 常驻工具（15 个）
 
 | 工具名 | 分类 | 必填参数 | 可选参数 | 用途说明 |
 | --- | --- | --- | --- | --- |
@@ -47,6 +47,7 @@
 | `search_code` | 工作区 | `dir`、`pattern` | `max_results`（默认 50，上限 200） | 在指定目录执行正则检索（优先流式 `rg`，缺失时回退 Go 遍历，只读） |
 | `git_status` | 工作区 | `dir` | 无 | 返回指定仓库当前分支与工作区变更状态（只读） |
 | `run_control_cli` | 控制面 CLI | `work_dir`、`cli`、`args` | `project`、`timeout_sec` | 在 DevContainer 外的控制面直接执行白名单 CLI（`gh`、`tea`、`git`），以参数数组传参不经 Shell，复用控制面凭据与 `safe.directory` |
+| `forge_workflow` | 工作流门禁 | `action`、`work_dir` | `platform`、`title`、`description`、`background`、`scope`、`checkpoints`、`issue_number`、`item_index`、`evidence_id`、`tag`、`zh`、`en`、`dry_run` 等 | 统一适配 GitHub（`gh`）与 Gitea（`tea`）：模板化创建里程碑/工单（`create_milestone`/`create_issue`）、带控制面真实证据校验的检查点勾选（`check_item`）、PR 门禁核验（`verify_gate`，可选自动拦截 `gh`/`tea` `pr create`/`pr merge`）与固定中英双语模板发布（`create_release`） |
 | `run_bash` | 同步执行 | `work_dir`、`script` | `project`、`timeout_sec` | 在仓库内同步执行短 Shell 脚本（默认 `30s`、默认硬上限 `45s`；存在 `.devcontainer` 时在容器内执行，无 `bash` 时回退 `sh`；禁止直接调用 `gh`/`tea`） |
 | `run_python` | 同步执行 | `work_dir`、`script` | `project`、`timeout_sec` | 在 DevContainer 外的控制面同步执行短 `python3` 脚本（默认 `30s`、默认硬上限 `45s`） |
 | `start_bg` | 后台任务 | `work_dir`、`command` | `project`、`timeout_sec` | 启动独立进程组后台命令并落盘完整日志，返回任务 `id`（存在 `.devcontainer` 时在容器内执行；禁止直接调用 `gh`/`tea`） |

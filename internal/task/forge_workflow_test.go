@@ -1,0 +1,309 @@
+package task
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+func TestRenderIssueBodyAndCustomTemplate(t *testing.T) {
+	req := ForgeWorkflowRequest{
+		Title:      "Add feature X",
+		Background: "Need feature X",
+		Scope:      "Implement X and tests",
+		Checkpoints: []WorkflowCheckpointInput{
+			{Kind: "dev", Text: "Implement X"},
+			{Kind: "test", Text: "Run go test -race"},
+			{Kind: "review", Text: "Run review_code"},
+		},
+	}
+	body, err := RenderIssueBody("", "", req)
+	if err != nil {
+		t.Fatalf("RenderIssueBody failed: %v", err)
+	}
+	for _, want := range []string{"## 背景 / Background", "## 检查点 / Checkpoints", "- [ ] [dev] Implement X", "- [ ] [test] Run go test -race", "- [ ] [review] Run review_code"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected rendered issue body to contain %q, got:\n%s", want, body)
+		}
+	}
+
+	// Custom repo template override
+	repoDir := t.TempDir()
+	tplDir := filepath.Join(repoDir, ".workspace-mcp", "templates")
+	if err := os.MkdirAll(tplDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tplDir, "issue.md"), []byte("# CUSTOM {{title}}\n\n{{scope}}\n\n## 检查点 / Checkpoints\n\n{{checkpoints}}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	customBody, err := RenderIssueBody(repoDir, "", req)
+	if err != nil || !strings.Contains(customBody, "# CUSTOM Add feature X") {
+		t.Fatalf("expected custom template rendering, err=%v body=%s", err, customBody)
+	}
+
+	// Invalid checkpoint kind rejected
+	bad := req
+	bad.Checkpoints = []WorkflowCheckpointInput{{Kind: "invalid", Text: "nope"}}
+	if _, err := RenderIssueBody("", "", bad); err == nil {
+		t.Fatal("expected invalid checkpoint kind to be rejected")
+	}
+}
+
+func TestRenderBilingualReleaseNotes(t *testing.T) {
+	zh := &ReleaseNotesLang{
+		NewFeatures: []string{"新增原生 apply_patch 工具"},
+		BugFixes:    []string{"修复边界校验问题"},
+	}
+	en := &ReleaseNotesLang{
+		NewFeatures: []string{"Add native apply_patch tool"},
+		BugFixes:    []string{"Fix boundary validation"},
+	}
+
+	notes, err := RenderBilingualReleaseNotes("v0.5.0", "Release v0.5.0", zh, en)
+	if err != nil {
+		t.Fatalf("RenderBilingualReleaseNotes failed: %v", err)
+	}
+	for _, want := range []string{"## 简体中文", "### 新增功能", "## English", "### New Features", "Add native apply_patch tool"} {
+		if !strings.Contains(notes, want) {
+			t.Fatalf("expected release notes to contain %q, got:\n%s", want, notes)
+		}
+	}
+
+	// Missing English or Chinese or bad tag must be rejected
+	if _, err := RenderBilingualReleaseNotes("v0.5.0", "Release", zh, nil); err == nil {
+		t.Fatal("expected missing English release notes to be rejected")
+	}
+	if _, err := RenderBilingualReleaseNotes("v0.5.0", "Release", &ReleaseNotesLang{}, en); err == nil {
+		t.Fatal("expected empty Chinese release notes to be rejected")
+	}
+	if _, err := RenderBilingualReleaseNotes("not-a-tag", "Release", zh, en); err == nil {
+		t.Fatal("expected invalid semver tag to be rejected")
+	}
+}
+
+func installFakeForgeCLIs(t *testing.T, stateDir string) string {
+	t.Helper()
+	binDir := t.TempDir()
+	issueFile := filepath.Join(stateDir, "issue-42.txt")
+
+	ghScript := `#!/bin/sh
+set -eu
+STATE_FILE="` + issueFile + `"
+LOG_FILE="` + filepath.Join(stateDir, "gh.log") + `"
+printf '%s\n' "$*" >> "$LOG_FILE"
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  BODY=$(cat "$STATE_FILE")
+  python3 -c 'import json,sys; print(json.dumps({"body": sys.argv[1]}))' "$BODY"
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "edit" ]; then
+  shift 3
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--body" ]; then
+      printf '%s' "$2" > "$STATE_FILE"
+      shift 2
+    else
+      shift
+    fi
+  done
+  echo "edited"
+  exit 0
+fi
+echo "ok:$*"
+`
+	teaScript := `#!/bin/sh
+set -eu
+STATE_FILE="` + issueFile + `"
+LOG_FILE="` + filepath.Join(stateDir, "tea.log") + `"
+printf '%s\n' "$*" >> "$LOG_FILE"
+if [ "$1" = "issues" ] && [ "$2" = "42" ]; then
+  BODY=$(cat "$STATE_FILE")
+  python3 -c 'import json,sys; print(json.dumps({"description": sys.argv[1]}))' "$BODY"
+  exit 0
+fi
+if [ "$1" = "issues" ] && [ "$2" = "edit" ]; then
+  shift 3
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--description" ]; then
+      printf '%s' "$2" > "$STATE_FILE"
+      shift 2
+    else
+      shift
+    fi
+  done
+  echo "edited"
+  exit 0
+fi
+echo "ok:$*"
+`
+	if err := os.WriteFile(filepath.Join(binDir, "gh"), []byte(ghScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "tea"), []byte(teaScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return issueFile
+}
+
+func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
+	stateDir := t.TempDir()
+	issueFile := installFakeForgeCLIs(t, stateDir)
+
+	initialBody := "## 检查点 / Checkpoints\n\n- [ ] [test] Run race tests\n- [ ] [review] Independent review\n"
+	if err := os.WriteFile(issueFile, []byte(initialBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	ghProj := "github.com/org/demo"
+	giteaProj := "gitea.example.com/org/demo"
+	for _, p := range []string{ghProj, giteaProj} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	guard, err := security.NewPathGuard(root, []string{ghProj, giteaProj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	outProc := security.NewOutputProcessor(t.TempDir(), 16384, nil)
+	cp := DefaultControlCLIPolicy()
+	cp.ForgeWorkflow = ForgeWorkflowPolicy{
+		PRGateEnabled:  true,
+		ExemptPrefixes: []string{"doc/"},
+	}
+	mgr := NewManager(guard, router, outProc, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     20 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+		ControlCLI:         cp,
+	})
+	ctx := context.Background()
+
+	// 1. check_item [review] without real rev-* record -> REJECTED.
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "check_item",
+		WorkDir:     ghProj,
+		IssueNumber: 42,
+		ItemIndex:   2,
+	}); err == nil || !strings.Contains(err.Error(), "rev-*") {
+		t.Fatalf("expected [review] check_item without rev-* record to fail, got: %v", err)
+	}
+
+	// 2. check_item [test] without real passing bg task -> REJECTED.
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "check_item",
+		WorkDir:     ghProj,
+		IssueNumber: 42,
+		ItemIndex:   1,
+	}); err == nil || !strings.Contains(err.Error(), "test") {
+		t.Fatalf("expected [test] check_item without passing test task to fail, got: %v", err)
+	}
+
+	// 3. gh pr create while checkpoints are unchecked -> BLOCKED by PR gate.
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "unchecked") {
+		t.Fatalf("expected gh pr create to be blocked while checkpoints unchecked, got: %v", err)
+	}
+
+	// 4. tea pulls create without Closes #N -> BLOCKED by PR gate.
+	if _, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"pulls", "create", "--title", "feat", "--description", "no issue link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected tea pulls create without issue link to be blocked, got: %v", err)
+	}
+
+	// 5. Record real passing bg test task and rev-* task for ghProj.
+	bgInfo, err := mgr.StartBG(ghProj, ghProj, "echo ok", 10*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG: %v", err)
+	}
+	if _, err := mgr.WaitBG(ctx, bgInfo.ID, 0, 4096, 5*time.Second); err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	revInfo, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "rev",
+		Project:      ghProj,
+		RepoRoot:     filepath.Join(root, filepath.FromSlash(ghProj)),
+		WorkDir:      filepath.Join(root, filepath.FromSlash(ghProj)),
+		CommandLabel: "review_code",
+		Timeout:      10 * time.Second,
+		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
+			return exec.CommandContext(taskCtx, "echo", "APPROVE"), nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartExternalBG rev: %v", err)
+	}
+	if _, err := mgr.WaitBG(ctx, revInfo.ID, 0, 4096, 5*time.Second); err != nil {
+		t.Fatalf("WaitBG rev: %v", err)
+	}
+
+	// 6. Now check_item [test] and [review] SUCCEED with verified evidence!
+	chk1, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "check_item",
+		WorkDir:     ghProj,
+		IssueNumber: 42,
+		ItemIndex:   1,
+	})
+	if err != nil || chk1.VerifiedEvidence != bgInfo.ID {
+		t.Fatalf("expected [test] check_item to succeed with %s, got res=%+v err=%v", bgInfo.ID, chk1, err)
+	}
+	chk2, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "check_item",
+		WorkDir:     ghProj,
+		IssueNumber: 42,
+		ItemIndex:   2,
+	})
+	if err != nil || chk2.VerifiedEvidence != revInfo.ID || !chk2.Gate.Passed {
+		t.Fatalf("expected [review] check_item to succeed and pass gate, got res=%+v err=%v", chk2, err)
+	}
+
+	// 7. Now gh pr create AND tea pulls merge SUCCEED!
+	if res, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected gh pr create to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
+	}
+	if res, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"pulls", "merge", "--description", "Closes #42"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected tea pulls merge to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
+	}
+
+	// 8. Dual-platform create_milestone & create_release (GitHub & Gitea).
+	for _, tc := range []struct {
+		proj     string
+		platform string
+	}{
+		{ghProj, ForgePlatformGitHub},
+		{giteaProj, ForgePlatformGitea},
+	} {
+		msRes, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+			Action:      "create_milestone",
+			WorkDir:     tc.proj,
+			Title:       "v0.5.0",
+			Description: "Milestone goal",
+			DueOn:       "2026-12-31",
+		})
+		if err != nil || msRes.Platform != tc.platform {
+			t.Fatalf("create_milestone(%s) failed: res=%+v err=%v", tc.platform, msRes, err)
+		}
+		relRes, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+			Action:  "create_release",
+			WorkDir: tc.proj,
+			Tag:     "v0.5.0",
+			Title:   "v0.5.0",
+			ZH:      &ReleaseNotesLang{NewFeatures: []string{"新特性"}},
+			EN:      &ReleaseNotesLang{NewFeatures: []string{"New feature"}},
+		})
+		if err != nil || relRes.Platform != tc.platform {
+			t.Fatalf("create_release(%s) failed: res=%+v err=%v", tc.platform, relRes, err)
+		}
+	}
+}
