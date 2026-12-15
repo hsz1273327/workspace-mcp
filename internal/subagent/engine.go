@@ -55,6 +55,11 @@ type RunRequest struct {
 	ExtraArgs     []string
 	// WritablePaths holds role-effective relative path globs for Landlock direct-mode write confinement.
 	WritablePaths []string
+	// EnforceScope forces Landlock confinement in local mode even when WritablePaths is empty (read-only role).
+	EnforceScope bool
+	// ExtraRWPaths holds additional trusted host directories (e.g. per-run 0700 DevContainer bridge dir)
+	// allowed inside Landlock when EnforceScope is active.
+	ExtraRWPaths []string
 }
 
 // PreparedCommand bundles a ready-to-start *exec.Cmd with idempotent lifecycle hooks.
@@ -454,9 +459,17 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				releaseFn()
 				return nil, fmt.Errorf("prepare landlock sandbox for direct review: %w", prepErr)
 			}
-		} else if len(req.WritablePaths) > 0 {
+		} else if req.EnforceScope || len(req.WritablePaths) > 0 {
 			repoRoot := repoRootForWorkDir(e.workspaceRoot, workDir)
-			rwDirs := DeriveLandlockRWDirs(repoRoot, req.WritablePaths)
+			var rwDirs []string
+			if len(req.WritablePaths) > 0 {
+				rwDirs = DeriveLandlockRWDirs(repoRoot, req.WritablePaths)
+			}
+			for _, extraRW := range req.ExtraRWPaths {
+				if trimmed := strings.TrimSpace(extraRW); trimmed != "" {
+					rwDirs = append(rwDirs, trimmed)
+				}
+			}
 			var extraRO []string
 			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
 				extraRO = append(extraRO, nodePath)
