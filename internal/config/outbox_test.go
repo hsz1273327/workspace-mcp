@@ -121,7 +121,7 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("developer client with allow_shared_space_write and export_asset accepted", func(t *testing.T) {
+	t.Run("developer client with allow_shared_space_write and shared_assets accepted", func(t *testing.T) {
 		dir := t.TempDir()
 		cfgFile := filepath.Join(dir, "config.yaml")
 		yamlBody := strings.Join([]string{
@@ -142,7 +142,7 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 			"          role: developer",
 			"          allow_shared_space_write: true",
 			"          denied_tools:",
-			"            - sync_outbox",
+			"            - clone_repo",
 			"workspace:",
 			"  root: " + dir,
 			"assets:",

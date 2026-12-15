@@ -35,14 +35,14 @@ Control-plane peak RSS ≈ 20 MiB (Go runtime & baseline services)
 1. **Bounded Sliding Memory Windows**: Synchronous commands (4 MiB) and background tasks (1 MiB) enforce memory ceilings while streaming full logs to disk to prevent OOMs during long builds.
 2. **Task History Eviction and Log Retention Cleanup**: Background housekeeping prunes `.log` files older than `task_log_retention` (excluding active tasks) and evicts the oldest completed tasks beyond `max_retained_bg_tasks`.
 3. **On-Demand Start and Idle Dev Container Reclamation**: First use of a repository with `.devcontainer/devcontainer.json` runs `devcontainer up` with single-flight deduplication; default `runtime.devcontainer_idle_ttl` is `"2h"` (minimum `"1h"` when enabled; `"0s"` disables). Repositories with active sync or background tasks are exempt, command completion and read-only/poll accesses on the same repository refresh idle timers, and expired idle containers are stopped (`docker stop`) without deleting containers or caches so subsequent calls resume quickly.
-4. **In-Container Orphan Process Cleanup**: Each `devcontainer exec` injects `WORKSPACE_MCP_EXEC_ID` so timed-out or `kill_bg`-stopped tasks clean up lingering child/descendant processes inside the container.
+4. **In-Container Orphan Process Cleanup**: Each `devcontainer exec` injects `WORKSPACE_MCP_EXEC_ID` so timed-out or `bg_task(action="kill")`-stopped tasks clean up lingering child/descendant processes inside the container.
 5. **Accelerated Code Search**: When `rg` (ripgrep) is installed, `search_code` uses streaming `rg` and stops early once `max_results` is reached, falling back to Go traversal when `rg` is absent.
 
 ## 3. Deployment Mode Selection
 
 | Deployment Mode | Path Mapping | Isolation and Operations |
 | --- | --- | --- |
-| **Docker Compose (Built-In DinD Sidecar, Recommended for Containers)** | Any host directory -> `/workspaces` (no path coupling) | Single `docker compose up -d` supports core tools (`run_control_cli`, `read_image`, `git`, `git-lfs`, `openssh-client`, `gh`, `tea`, `python3`, `ripgrep`) and `.devcontainer`; `workspace-mcp` runs non-root and unprivileged while AI Dev Containers run inside isolated `dind` and survive `workspace-mcp` upgrades. |
+| **Docker Compose (Built-In DinD Sidecar, Recommended for Containers)** | Any host directory -> `/workspaces` (no path coupling) | Single `docker compose up -d` supports core tools (`run_control_cli`, `read_media`, `git`, `git-lfs`, `openssh-client`, `gh`, `tea`, `python3`, `ripgrep`) and `.devcontainer`; `workspace-mcp` runs non-root and unprivileged while AI Dev Containers run inside isolated `dind` and survive `workspace-mcp` upgrades. |
 | **Native Host Binary + `systemd`** | Uses host paths directly | Minimal footprint and direct reuse of host Docker image cache; missing binaries report errors directly and trigger optional SMTP alerts when configured. |
 
 > **Why DinD Sidecar instead of `FROM docker:dind` or mounting host `/var/run/docker.sock` (DooD)?**
@@ -134,12 +134,12 @@ cp config.example.yaml config.yaml
 4. **Optional: Attach a Shared Read-Only Assets Inbox (Four Standard Patterns)**:
    - **Conditional tool exposure**:
      - Without `assets.inbox_dir`: no inbox tools are registered.
-     - With `assets.inbox_dir` set and `assets.sync_url` empty (for NFS/SMB mounts, Syncthing, or local bind mounts): registers `list_inbox` and `import_asset` only (omits `sync_inbox`).
-     - With both `assets.inbox_dir` and `assets.sync_url` set (for `rclone-sync` sidecar remotes): registers `list_inbox`, `import_asset`, and `sync_inbox`.
+     - With `assets.inbox_dir` set and `assets.sync_url` empty (for NFS/SMB mounts, Syncthing, or local bind mounts): registers `shared_assets` with `list` and `import` actions enabled (`sync` disabled).
+     - With both `assets.inbox_dir` and `assets.sync_url` set (for `rclone-sync` sidecar remotes): registers `shared_assets` with `list`, `import`, and `sync` (`target="inbox"`) enabled.
    - **Read-only boundary**: `workspace-mcp` mounts the inbox read-only (`:ro`) and never holds cloud OAuth/S3 credentials directly.
    - **Four patterns at a glance**:
 
-     | Pattern | Covered Remotes / Storage | Requires `rclone-sync` Sidecar | Exposes `sync_inbox` |
+     | Pattern | Covered Remotes / Storage | Requires `rclone-sync` Sidecar | `shared_assets(action="sync")` |
      | --- | --- | --- | --- |
      | **1. OAuth Remotes (`rclone.conf`)** | Google Drive, OneDrive, Dropbox, iCloud Drive, pCloud, Box, MEGA | Yes (`--profile assets-sync`) | Yes (when `sync_url` is set) |
      | **2. S3 Protocol (Env-only, no `rclone.conf`)** | MinIO, Cloudflare R2, AWS S3, Alibaba OSS, Tencent COS, Backblaze B2, Garage, SeaweedFS | Yes (`--profile assets-sync`) | Yes (when `sync_url` is set) |
@@ -150,15 +150,15 @@ cp config.example.yaml config.yaml
      1. Prepare credentials via one of three options: `rclone.conf` in `WORKSPACE_MCP_RCLONE_CONFIG_DIR`, `RCLONE_CONFIG_S3INBOX_*` env vars, or `RCLONE_CONFIG_WEBDAVINBOX_*` env vars (with `PASS` obscured via `rclone obscure <password>`).
      2. Set a strong `WORKSPACE_MCP_ASSETS_SYNC_PASSWORD` in `.env` (required when `--profile assets-sync` is enabled).
      3. Uncomment `- workspace_mcp_inbox:/assets-inbox:ro` under `workspace-mcp.volumes` in `docker-compose.example.yml`.
-     4. Enable the `assets` block in `config.yaml` (with `"_async": true` recommended in `sync_payload` for large media files, polling via `sync_inbox(job_id=...)` until `finished: true` before `list_inbox` and `import_asset`).
+     4. Enable the `assets` block in `config.yaml` (with `"_async": true` recommended in `sync_payload` for large media files, polling via `shared_assets(action="sync", job_id=...)` until `finished: true` before `shared_assets(action="list")` and `shared_assets(action="import")`).
      5. Start with `docker compose -f docker-compose.example.yml --profile assets-sync up -d`.
    - **Pattern 4 (NFS / SMB volume or Syncthing mount, no sidecar)**:
      1. Configure an `nfs`/`cifs` volume or `:ro` bind mount for `/assets-inbox` in `docker-compose.example.yml`.
      2. Set `assets.inbox_dir: "/assets-inbox"` and `assets.sync_url: ""` in `config.yaml`.
    - **Optional: Controlled Shared Outbox (`outbox_dir`, cross-repo artifact handoff + optional cloud push)**:
-     - **Physical separation + unified read view**: Keep `assets.inbox_dir` mounted read-only (`:ro`) and mount a separate writable volume `workspace_mcp_outbox:/assets-outbox:rw` for `export_asset`. When `assets.outbox_dir` is configured, `list_inbox` merges the inbox with the virtual `outbox/<path>` namespace and `import_asset` reads `outbox/<path>` directly, enabling zero-round-trip local cross-repo transfers.
-     - **Single `rclone-sync` sidecar (no bidirectional conflicts)**: Mount `workspace_mcp_outbox:/assets-outbox:ro` on the same `rclone-sync` container for reverse uploads. `sync_outbox` is only registered when both `assets.outbox_dir` and `assets.outbox_sync_url` are set (automatically inheriting `sync_*` auth and `status_url` when omitted).
-     - **Default-deny per-client RBAC**: Under `auth.oauth.builtin.clients`, `export_asset` and `sync_outbox` are **denied by default** for all clients (including `role: "developer"`) unless `allow_shared_space_write: true` (or an explicit `allowed_tools` entry) is configured; `role: "reviewer"` + `allow_shared_space_write: true` is rejected at startup and `denied_tools` always wins.
+     - **Physical separation + unified read view**: Keep `assets.inbox_dir` mounted read-only (`:ro`) and mount a separate writable volume `workspace_mcp_outbox:/assets-outbox:rw` for `shared_assets(action="export")`. When `assets.outbox_dir` is configured, `shared_assets(action="list")` merges the inbox with the virtual `outbox/<path>` namespace and `shared_assets(action="import")` reads `outbox/<path>` directly, enabling zero-round-trip local cross-repo transfers.
+     - **Single `rclone-sync` sidecar (no bidirectional conflicts)**: Mount `workspace_mcp_outbox:/assets-outbox:ro` on the same `rclone-sync` container for reverse uploads. `shared_assets(action="sync", target="outbox")` is only enabled when both `assets.outbox_dir` and `assets.outbox_sync_url` are set (automatically inheriting `sync_*` auth and `status_url` when omitted).
+     - **Default-deny per-client RBAC**: Under `auth.oauth.builtin.clients`, `shared_assets(action="export")` and `shared_assets(action="sync", target="outbox")` are **denied by default** for all clients (including `role: "developer"`) unless `allow_shared_space_write: true` is configured; `role: "reviewer"` + `allow_shared_space_write: true` is rejected at startup and `denied_tools` always wins.
 
 ### 4.3 Start the Service
 
@@ -235,13 +235,13 @@ auth:
       #     allowed_redirect_uri_prefixes:
       #       - "https://oauth-redirect.googleusercontent.com/r/"
       #     role: "developer"              # Presets: developer (at most 1 write-capable client per instance) | reviewer (read-only, multiple allowed)
-#     allow_shared_space_write: true # Explicit opt-in for export_asset / sync_outbox (default-deny even for developer)
+#     allow_shared_space_write: true # Explicit opt-in for shared_assets(action="export"|"sync", target="outbox") (default-deny even for developer)
       #   chatgpt-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_CHATGPT_SECRET"
       #     allowed_redirect_uri_prefixes:
       #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
       #     role: "reviewer"               # Read-only reviewer (multiple allowed); filtered in tools/list and enforced fail-closed in tools/call
-      #     denied_tools: ["list_inbox"]   # Explicit deny always takes precedence
+      #     denied_tools: ["shared_assets"]   # Explicit deny always takes precedence
       #     allowed_projects:              # Intersected with global workspace.allowed_projects
       #       - "github.com/your-org/public-repo"
       access_token_ttl: "1h"
@@ -352,7 +352,7 @@ When `preview.redis_url` is empty, `create_preview_link` is not registered. To e
   - For GitHub/Gitea Actions CI, optionally enable `subagent.review_http.enabled: true` with an independent `subagent.review_http.bearer_token_env` (e.g. `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`) to expose **only** `POST /v1/review` (task dispatch is never exposed over HTTP).
 - **Pure-async task dispatch (`dispatch_subagent`)**:
   - Always runs asynchronously and returns `task_id` immediately without blocking the caller session; supports optional `title` and `session_id` resume.
-  - On completion, `workspace-mcp` parses `pi --mode json` into a structured summary (`Session ID`, `Stop Reason`, `Tool Calls`, `Final Output`, `Error`) appended to `poll_bg`/`wait_bg` and delivered to all enabled notification channels via `MultiNotifier`: SMTP email (for automatic Gemini email-trigger wake-up) optional HTTP Webhook (`notifications.webhook`, with optional Bearer auth and HMAC-SHA256 `X-Workspace-MCP-Signature-256` signature for IM/mobile push or downstream automation), and the built-in `/tasks` async status dashboard (`server.tasks_ui_enabled: true`, `client_id` + admin password login, browser desktop alerts, and configurable `execution.bg_task_retention` defaulting to `48h`).
+  - On completion, `workspace-mcp` parses `pi --mode json` into a structured summary (`Session ID`, `Stop Reason`, `Tool Calls`, `Final Output`, `Error`) appended to `bg_task(action="wait")` and delivered to all enabled notification channels via `MultiNotifier`: SMTP email (for automatic Gemini email-trigger wake-up), optional HTTP Webhook (`notifications.webhook`, with optional Bearer auth and HMAC-SHA256 `X-Workspace-MCP-Signature-256` signature for IM/mobile push or downstream automation), and the built-in `/tasks` async status dashboard (`server.tasks_ui_enabled: true`, `client_id` + admin password login, browser desktop alerts, and configurable `execution.bg_task_retention` defaulting to `48h`).
 
 ### Tool-Level Structured Audit Logging & Per-Platform Usage Analytics
 

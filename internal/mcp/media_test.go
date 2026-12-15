@@ -33,36 +33,36 @@ func TestReadAudioToolRegistrationAndAudioContent(t *testing.T) {
 	defer cleanup()
 
 	names := toolNamesSet(t, session)
-	if !names["read_audio"] {
-		t.Fatal("expected read_audio to always be registered")
+	if !names["read_media"] {
+		t.Fatal("expected read_media to always be registered")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name: "read_audio",
+		Name: "read_media",
 		Arguments: map[string]any{
 			"path": "github.com/owner/demo/ping.wav",
 		},
 	})
 	if err != nil {
-		t.Fatalf("CallTool read_audio: %v", err)
+		t.Fatalf("CallTool read_media: %v", err)
 	}
 	if res.IsError || len(res.Content) != 2 {
-		t.Fatalf("expected TextContent + AudioContent from read_audio, got isError=%v len=%d", res.IsError, len(res.Content))
+		t.Fatalf("expected TextContent + AudioContent from read_media, got isError=%v len=%d", res.IsError, len(res.Content))
 	}
 
 	metaText, ok := res.Content[0].(*sdkmcp.TextContent)
 	if !ok {
 		t.Fatalf("expected first content block to be *sdkmcp.TextContent, got %T", res.Content[0])
 	}
-	var parsed workspace.ReadAudioResult
+	var parsed workspace.ReadMediaResult
 	if err := json.Unmarshal([]byte(metaText.Text), &parsed); err != nil {
-		t.Fatalf("unmarshal audio metadata: %v", err)
+		t.Fatalf("unmarshal media metadata: %v", err)
 	}
-	if parsed.MIMEType != "audio/wav" || parsed.Source != "workspace" {
-		t.Fatalf("unexpected audio metadata: %+v", parsed)
+	if parsed.MediaType != "audio" || parsed.MIMEType != "audio/wav" || parsed.Source != "workspace" {
+		t.Fatalf("unexpected media metadata: %+v", parsed)
 	}
 
 	audioContent, ok := res.Content[1].(*sdkmcp.AudioContent)
@@ -87,7 +87,7 @@ func TestMultimodalContainerPathGuards(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	for _, toolName := range []string{"read_image", "read_audio"} {
+	for _, toolName := range []string{"read_media"} {
 		// Missing both path and container_path -> error.
 		res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 			Name:      toolName,
@@ -173,17 +173,17 @@ func TestReviewerReadImageWorkspaceAllowedButContainerPathRequiresRunBash(t *tes
 	defer cancel()
 
 	okRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name: "read_image",
+		Name: "read_media",
 		Arguments: map[string]any{
 			"path": "github.com/org/sample/pixel.png",
 		},
 	})
 	if err != nil || okRes.IsError || len(okRes.Content) != 2 {
-		t.Fatalf("expected reviewer to read workspace path image, got err=%v res=%+v", err, okRes)
+		t.Fatalf("expected reviewer to read workspace path image via read_media, got err=%v res=%+v", err, okRes)
 	}
 
 	deniedRes, deniedErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name: "read_image",
+		Name: "read_media",
 		Arguments: map[string]any{
 			"work_dir":       "github.com/org/sample",
 			"container_path": "/tmp/outside-repo.png",

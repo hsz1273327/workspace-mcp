@@ -123,7 +123,7 @@ type ReviewCodeInput struct {
 	Focus      string   `json:"focus,omitempty" jsonschema:"Optional short review focus hint (e.g. concurrency, auth, migrations); the full review prompt is built into workspace-mcp"`
 	Fetch      bool     `json:"fetch,omitempty" jsonschema:"Fetch base_ref/head_ref from origin before creating the isolated review worktree (default false)"`
 	Model      string   `json:"model,omitempty" jsonschema:"Optional model override for this review run"`
-	Title      string   `json:"title,omitempty" jsonschema:"Optional short task label (e.g. 'PR #89 diff review') included in list_bg and completion notifications for self-describing async wake-ups"`
+	Title      string   `json:"title,omitempty" jsonschema:"Optional short task label (e.g. 'PR #89 diff review') included in bg_task(action=list) and completion notifications for self-describing async wake-ups"`
 	Provider   string   `json:"provider,omitempty" jsonschema:"Optional provider override for this review run"`
 	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for mode=full repo audits."`
 }
@@ -150,7 +150,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        security.ToolReviewCode,
-		Description: "Run an independent, strict read-only code review asynchronously using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's configured review prompt (diff or full mode). Always returns immediately with a task_id (never blocks the caller session); monitor via poll_bg/list_bg/kill_bg or rely on the completion notification (which includes the parsed review summary).",
+		Description: "Run an independent, strict read-only code review asynchronously using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's configured review prompt (diff or full mode). Always returns immediately with a task_id (never blocks the caller session); monitor via bg_task(action=wait|list|kill) or rely on the completion notification (which includes the parsed review summary).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input ReviewCodeInput) (*sdkmcp.CallToolResult, any, error) {
 		target := strings.TrimSpace(input.WorkDir)
 		if target == "" {

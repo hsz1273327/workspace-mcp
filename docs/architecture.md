@@ -15,66 +15,75 @@
 | `cmd/workspace-mcp` | 命令行参数解析、配置加载、鉴权中间件装配（默认 `oauth` + `builtin`，可选 `external` / `cloudflare_access` / `both`）、HTTP 服务启动、动态巡检清理循环（过期日志与空闲 Dev Container 回收）及 `SIGINT`/`SIGTERM` 优雅退出。 |
 | `internal/config` | 加载 YAML/JSON 配置与环境变量覆盖，执行严格启动校验（默认强制开启内置 OAuth 2.0，严禁默认跳过鉴权；仅当显式开启 `local_dev_bypass: true` 且监听回环地址时允许本地调试绕过；校验 `server.allowed_hosts`、`auth.oauth`（`builtin` 精确 `allowed_redirect_uris` / 非根路径 `allowed_redirect_uri_prefixes` 白名单、TTL、环境变量名与 `external` OIDC/不透明 Token 参数）、`workspace.host_aliases`、`assets.*`、`devcontainer_idle_ttl`、`execution.control_cli` 策略与 SMTP 邮件头防 CR/LF 注入）。 |
 | `internal/security` | 1) **内置自部署 OAuth 2.0 授权服务器（`BuiltinOAuthServer`）**：RFC 8414 元数据、`/oauth/authorize`（无外部 CDN 登录确认页、严格 `default-src 'none'; frame-ancestors 'none'` CSP（按行业惯例移除 `form-action` 以兼容 Chromium 跨源多跳回调）、支持多组 `clients`（独立 `client_id`/密钥/回调白名单及 `client_id` 上下文透传与用量日志）、精确与前缀回调白名单及防穿越校验、CSRF Cookie + 隐藏字段、有界按 IP 滑动窗口防爆破限流、常量时间密码比对支持明文/`sha256:`/`pbkdf2-sha256:`、强制 PKCE `S256`、60s 一次性授权码）、`/oauth/token`（`authorization_code` + `refresh_token` 严格轮换、RFC 6749 §2.3.1 URL 编码 Basic Auth 兼容、可选 `0600` 仅存哈希的 `state_file`）与 HS256 Bearer JWT 验签；2) **外接第三方 IdP 验证器（`OAuthVerifier`）**：支持 RS256/ES256 JWT（JWKS 自动发现）与非 JWT 不透明 Token（如 Google `ya29.xxx`，经 OIDC `userinfo_endpoint` + `tokeninfo` `aud`/`azp` 防 Confused Deputy 校验、SHA-256 哈希键短 TTL 缓存）及 `email_verified=true` + `allowed_emails`/`allowed_subjects` 白名单；3) **Cloudflare Access JWT** 中间件与 `MultiAuthVerifier`（`both` 模式同时兼容 `builtin` 与 `external`）；4) 基于 `<host>/<owner>/<repo>` 与无点号 `ws_<repo>_<hash>` 别名的路径规范化、软链接逃逸防护与多段白名单匹配；5) 命令输出截断落盘、终端 ANSI/`\r` 清洗（`CleanTerminalOutput`）与敏感环境变量过滤。 |
-| `internal/workspace` | 扫描 `<root>/<host>/<owner>/<repo>` 发现允许的仓库（含 `alias`/`host`/`owner`/`repo` 元数据）、只读目录浏览（`list_dir`）、有界文本读取（10 MiB 上限）、魔数校验图片与音频读取（`read_image` PNG/JPEG/WebP/GIF、`read_audio` WAV/MP3/OGG/FLAC/M4A/AAC/WebM，各 5 MiB 上限）、可选共享只读素材收件箱（`list_inbox`、`import_asset` 原子落盘与 `sync_inbox` 内网触发）、流式 `ripgrep` 加速代码检索与只读 Git 状态查询（自动注入受限 `safe.directory`）。 |
+| `internal/workspace` | 扫描 `<root>/<host>/<owner>/<repo>` 发现允许的仓库（含 `alias`/`host`/`owner`/`repo` 元数据）、只读目录浏览（`list_dir`）、有界文本读取（10 MiB 上限）、魔数自动识别图片/音频读取（`read_media`，图片 PNG/JPEG/WebP/GIF、音频 WAV/MP3/OGG/FLAC/M4A/AAC/WebM，上限 5 MiB）、可选共享素材空间（`shared_assets` 统一覆盖 `list`/`import`/`export`/`sync`）、流式 `ripgrep` 加速代码检索与只读 Git 状态查询（自动注入受限 `safe.directory`）。 |
 | `internal/preview` | 可插拔短期预览链接服务（零第三方 Go 依赖，标准库原生 RESP2 客户端支持 `redis://` 与 `rediss://`）：原子单键存储元数据与二进制正文，签发 HMAC-SHA256 短期直链（`/preview/<id>?exp=...&sig=...`），通过 `http.ServeContent` 原生支持浏览器音视频 `Range` 拖拽，并对 `.html`/`.svg`/`.js` 等强制 `attachment` + 沙箱 CSP 杜绝同源 XSS。 |
 | `internal/runtime` | 统一 `Executor` 接口，依据项目配置与 `.devcontainer/devcontainer.json` 自动路由至宿主机直接执行（`DirectExecutor`）或按需拉起/复用的 Dev Container（`DevContainerExecutor`），支持单飞冷启动、POSIX `sh` 精简镜像回退、容器状态查询/重建/停止（`devcontainer_control`）、容器内孤儿进程清理与空闲 TTL 自动回收。 |
 | `internal/subagent` | 可插拔外挂 `pi` 子代理引擎（`docker` DinD 托管容器 / `direct` 本机模式，经 `stdin` 传 Prompt、仅注入目标 API Key 并强制剥离 `GH_TOKEN`/`GITEA_TOKEN`）、独立 detached git worktree 代码审查（`diff`/`full` 双模式 + 自定义 Prompt）以及 `pi --mode json` 结构化完成摘要解析器（`FormatSubagentSummary`）。 |
 | `internal/task` | 同步命令执行（`run_bash` 按路由策略、`run_python` 限定在控制面执行；默认 `30s`、默认硬上限 `45s`）、受限控制面 CLI（`run_control_cli`）、受控仓库克隆（`clone_repo`，支持免 URL 结构化参数与 `background: true` 后台克隆）、Dev Container 生命周期控制（`devcontainer_control`）与异步后台任务管理器：支持由 `work_dir` 自动推导并校验规范项目 ID、独立进程组（`Setpgid: true`）、`run_bash`/`start_bg` 禁止直接调用 `gh`/`tea` 守卫、有界滑动内存窗口、并发上限、活跃任务回收豁免、短等待 `WaitBG`、历史任务淘汰、过期日志清理及异步完成/缺工具邮件通知钩子。 |
 | `internal/notify` | 基于 Go 标准库的可选异步任务完成通知层：支持强制 TLS 1.2+/STARTTLS 的 SMTP 邮件通知（自定义标题前缀触发远端 Agent 唤醒）、无重定向 HTTP Webhook POST 通知（结构化 JSON 载荷、可选 Bearer 鉴权与 HMAC-SHA256 `X-Workspace-MCP-Signature-256` 签名），以及互不阻塞的 `MultiNotifier` 多通道分发。 |
-| `internal/mcp` | 基于官方 Go MCP SDK 注册 17 个常驻强类型工具（及按 `assets.*`、`preview.redis_url`、`subagent.enabled` 条件注册的最多 8 个可选工具：共享收件箱/发件箱、短期预览与外挂子代理 `review_code`/`dispatch_subagent`），挂载 `/mcp` Streamable HTTP 处理器、`/preview/` 签名预览端点、`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server`、`/oauth/authorize`、`/oauth/token`、零外部 CDN 异步任务状态看板（`/tasks`、`/tasks/login`、`/tasks/api`，复用 `client_id` + 管理员密码并按客户端 RBAC 过滤项目与 `kill_bg` 权限）、全路由 `Host` 白名单中间件与 `/healthz` 健康检查。 |
+| `internal/mcp` | 基于官方 Go MCP SDK 注册 13 个常驻强类型工具（及按 `assets.*`、`preview.redis_url`、`subagent.enabled` 条件注册的最多 4 个可选工具：`shared_assets`、`create_preview_link`、`review_code`、`dispatch_subagent`），挂载 `/mcp` Streamable HTTP 处理器、`/preview/` 签名预览端点、`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server`、`/oauth/authorize`、`/oauth/token`、零外部 CDN 异步任务状态看板（`/tasks`、`/tasks/login`、`/tasks/api`，复用 `client_id` + 管理员密码并按客户端 RBAC 过滤项目与 `bg_task` 终止权限）、全路由 `Host` 白名单中间件与 `/healthz` 健康检查。 |
 
 ## 3. 安全边界设计
 
 1. **安全默认与鉴权/Host 强制兜底**：本服务面向个人机器公网暴露场景，默认开启 `auth.mode: "oauth"` + `auth.oauth.provider: "builtin"` 且 `auth.local_dev_bypass: false`（零第三方依赖即可安全运行，缺少鉴权配置时启动 fail-closed）。内置 OAuth 强制要求 PKCE `S256`、`redirect_uri` 白名单校验（支持精确白名单 `allowed_redirect_uris` 与非根路径前缀白名单 `allowed_redirect_uri_prefixes`，禁止通配符 `*`、拦截 `..`/`%2e` 穿越、域名伪造与协议降级，杜绝开放重定向，支持按 `clients` 隔离不同平台客户端密钥、回调白名单与 `client_id` 审计日志，`/oauth/authorize` 启用 `default-src 'none'; frame-ancestors 'none'` 防 XSS/点击劫持）、常量时间凭据比对、CSRF 防护、有界按 IP 滑动窗口防爆破限流、一次性授权码与 Refresh Token 轮换；外接第三方 IdP 模式强制要求 `allowed_emails`/`allowed_subjects` 白名单与 `email_verified: true`，并在校验 Google 等不透明 Token 时通过 `tokeninfo` 核验 `aud`/`azp` 防 Confused Deputy 跨站复用。配置 `server.allowed_hosts` 时在 HTTP mux 外层对全路由校验 `Host` 头以防 DNS Rebinding；仅当用户显式设置 `auth.local_dev_bypass: true` 且监听回环地址（`127.0.0.1` / `localhost`）时允许本地调试跳过校验。
 2. **工作区路径与别名隔离**：所有传入的路径与工作目录在解析后必须位于 `workspace.root` 之下（同时兼容无点号 `ws_...` 别名与规范 `<host>/<owner>/<repo>` 路径）；启用 `allowed_projects` 白名单时严禁越权访问非白名单仓库或父目录，阻止 `..` 路径穿越与软链接逃逸；`clone_repo` 仅允许从合法远端目标推导 `<host>/<owner>/<repo>`，命中白名单且目录不存在时才允许克隆（带原子锁防并发竞争）。
 3. **控制面与 DevContainer 职责边界**：`run_control_cli` 默认仅允许白名单内的 `gh`、`tea`、`git` 并以参数数组直接执行（不经过 Shell），始终在 DevContainer 外复用控制面凭据；支持通过 `execution.control_cli` 自定义 `allowlist`/`denylist` 策略，同时内置不可删减的强制黑名单（`-C`、`-c`、`--git-dir`、`--work-tree`、`--config-env`、`--exec-path` 及 `git config` 子命令）；`run_python` 始终在 DevContainer 外的控制面执行，确保无 `python3` 的精简 DevContainer 或 `.devcontainer.json` 损坏时仍可正常读写修复；`run_bash` 与 `start_bg` 在存在 `.devcontainer` 时路由至容器内执行，并禁止直接调用 `gh` 和 `tea`。
-4. **多模态图片/音频与共享素材收件箱隔离**：`read_image` 与 `read_audio` 均严格通过魔数校验放行白名单媒体格式（图片仅 PNG/JPEG/WebP/GIF，音频仅 WAV/MP3/OGG/FLAC/M4A/AAC/WebM，均设 5 MiB 上限，拒绝 SVG/HTML 等脚本格式），且使用 `container_path` 时强制拒绝 `direct` 模式仓库以防越权读取宿主机路径；共享收件箱仅在管理员配置 `assets.inbox_dir` 时动态注册工具，挂载为只读目录，过滤隐藏文件与 `*.partial` 同步中临时文件；`import_asset` 将父目录解析与末端 `Lstat` 分离并在 `MkdirAll` 后与落盘前二次校验路径边界（拒绝软链接目标，`overwrite=false` 时使用内核级原子 `os.Link` 防 TOCTOU 覆盖）；`sync_inbox` 仅向管理员静态配置的 `assets.sync_url` 发起无重定向、有界超时 HTTP POST，禁止 URL 内嵌凭据，所有同步凭据仅从环境变量读取，云盘 OAuth Token 完全隔离在外部 `rclone rcd` Sidecar 中。
+4. **多模态图片/音频与共享素材空间隔离**：`read_media` 严格通过魔数自动识别并放行白名单媒体格式（图片仅 PNG/JPEG/WebP/GIF，音频仅 WAV/MP3/OGG/FLAC/M4A/AAC/WebM，上限 5 MiB，拒绝 SVG/HTML 等脚本格式），且使用 `container_path` 时强制拒绝 `direct` 模式仓库以防越权读取宿主机路径；`shared_assets` 仅在管理员配置 `assets.inbox_dir` 或 `assets.outbox_dir` 时动态注册，收件箱挂载为只读目录，过滤隐藏文件与 `*.partial` 同步中临时文件；`action="import"` 将父目录解析与末端 `Lstat` 分离并在 `MkdirAll` 后与落盘前二次校验路径边界（拒绝软链接目标，`overwrite=false` 时使用内核级原子 `os.Link` 防 TOCTOU 覆盖）；`action="export"` 与 `action="sync"`（`target="outbox"`）受 `allow_shared_space_write: true` 默认拒绝门控；`action="sync"` 仅向管理员静态配置的 `assets.sync_url` / `assets.outbox_sync_url` 发起无重定向、有界超时 HTTP POST，禁止 URL 内嵌凭据，所有同步凭据仅从环境变量读取，云盘 OAuth Token 完全隔离在外部 `rclone rcd` Sidecar 中。
 5. **资源、输出与凭据防回显**：同步和异步任务均强制执行默认与最大超时上限、最大并发数、滑动内存窗口与单次返回输出字节上限；超长输出完整写入 `logging.task_log_dir`；子进程执行前按 `redact_env_keys` 过滤宿主机敏感环境变量；OAuth 密钥、SMTP 与同步密码仅从环境变量读取，严禁明文写入配置或日志。
 
 ## 4. 已实现的工具清单
 
-### 常驻工具（17 个）
+### 常驻工具（13 个）
 
 | 工具名 | 分类 | 必填参数 | 可选参数 | 用途说明 |
 | --- | --- | --- | --- | --- |
 | `list_workspaces` | 工作区 | 无 | 无 | 扫描 `<root>/<host>/<owner>/<repo>`，返回允许访问的仓库及其无点号 `alias`（`ws_...`）、`host`/`owner`/`repo`、Git 与 Dev Container 标记（只读） |
 | `clone_repo` | 工作区 | `provider`/`host` + `owner` + `repo`（或 `url`） | `protocol`、`branch`、`depth`、`background`、`timeout_sec` | 在控制面克隆远端仓库至规范 `<host>/<owner>/<repo>` 并返回 `alias`；推荐免 URL 结构化参数，大仓库可设 `background=true` 转为后台任务 |
-| `devcontainer_control` | 运行时控制 | `work_dir`、`action` | `project`、`background`、`timeout_sec` | 查询状态（`status`）、预热/启动（`up`）、重建（`rebuild`）或停止（`stop`）指定仓库的 Dev Container；`up`/`rebuild` 支持 `background: true` 异步执行并通过 `wait_bg`/`poll_bg` 跟踪进度（有活跃任务时拒绝并发启动/重建/停止） |
+| `devcontainer_control` | 运行时控制 | `work_dir`、`action` | `project`、`background`、`timeout_sec` | 查询状态（`status`）、预热/启动（`up`）、重建（`rebuild`）或停止（`stop`）指定仓库的 Dev Container；`up`/`rebuild` 支持 `background: true` 异步执行并通过 `bg_task(action="wait")` 跟踪进度（有活跃任务时拒绝并发启动/重建/停止） |
 | `list_dir` | 工作区 | `dir` | `max_depth`（默认 1，上限 5）、`include_hidden`、`max_entries`（默认 200，上限 1000） | 只读列举仓库或子目录结构（自动跳过 `.git`/`node_modules`/`vendor`/`.venv`） |
 | `read_file` | 工作区 | `path` | `start_line`（默认 1）、`max_lines`（默认 200，上限 1000） | 按行范围安全读取仓库内文本文件（源文件上限 10 MiB，只读） |
-| `read_image` | 多模态只读 | `path` 或（`work_dir` + `container_path`） | 无 | 安全读取仓库或 DevContainer 内部（如 `/tmp/shot.png`）光栅图片（PNG/JPEG/WebP/GIF，上限 5 MiB），魔数校验后返回元数据 JSON 与原生 MCP `ImageContent` |
-| `read_audio` | 多模态只读 | `path` 或（`work_dir` + `container_path`） | 无 | 安全读取仓库或 DevContainer 内部（如 `/tmp/demo.mp3`）音频文件（WAV/MP3/OGG/FLAC/M4A/AAC/WebM，上限 5 MiB），魔数校验后返回元数据 JSON 与原生 MCP `AudioContent` |
+| `read_media` | 多模态只读 | `path` 或（`work_dir` + `container_path`） | 无 | 安全读取仓库或 DevContainer 内部（如 `/tmp/shot.png`、`/tmp/demo.mp3`）光栅图片（PNG/JPEG/WebP/GIF）或音频（WAV/MP3/OGG/FLAC/M4A/AAC/WebM），上限 5 MiB；按魔数自动识别并返回元数据 JSON 与原生 MCP `ImageContent` / `AudioContent` |
 | `search_code` | 工作区 | `dir`、`pattern` | `max_results`（默认 50，上限 200） | 在指定目录执行正则检索（优先流式 `rg`，缺失时回退 Go 遍历，只读） |
 | `git_status` | 工作区 | `dir` | 无 | 返回指定仓库当前分支与工作区变更状态（只读） |
 | `run_control_cli` | 控制面 CLI | `work_dir`、`cli`、`args` | `project`、`timeout_sec` | 在 DevContainer 外的控制面直接执行白名单 CLI（`gh`、`tea`、`git`），以参数数组传参不经 Shell，复用控制面凭据与 `safe.directory` |
 | `run_bash` | 同步执行 | `work_dir`、`script` | `project`、`timeout_sec` | 在仓库内同步执行短 Shell 脚本（默认 `30s`、默认硬上限 `45s`；存在 `.devcontainer` 时在容器内执行，无 `bash` 时回退 `sh`；禁止直接调用 `gh`/`tea`） |
 | `run_python` | 同步执行 | `work_dir`、`script` | `project`、`timeout_sec` | 在 DevContainer 外的控制面同步执行短 `python3` 脚本（默认 `30s`、默认硬上限 `45s`） |
 | `start_bg` | 后台任务 | `work_dir`、`command` | `project`、`timeout_sec` | 启动独立进程组后台命令并落盘完整日志，返回任务 `id`（存在 `.devcontainer` 时在容器内执行；禁止直接调用 `gh`/`tea`） |
-| `poll_bg` | 后台任务 | `id` | `offset`、`max_bytes`（默认 32768）、`raw_output` | 按字节偏移拉取后台任务增量输出与最新状态（默认清洗 ANSI 与 `\r` 进度条，只读） |
-| `wait_bg` | 后台任务 | `id` | `offset`、`max_bytes`、`wait_timeout_sec`（默认 25，上限 60）、`raw_output` | 短等待后台任务结束并返回最新状态与增量输出（默认清洗 ANSI 与 `\r` 进度条，只读） |
-| `kill_bg` | 后台任务 | `id` | 无 | 强杀后台任务进程组（DevContainer 模式下同步清理容器内子孙进程） |
-| `list_bg` | 后台任务 | 无 | 无 | 列出内存中追踪的所有后台任务及其生命周期状态（只读） |
+| `bg_task` | 后台任务 | `action`（`list` \| `wait` \| `kill`） | `id`、`offset`、`max_bytes`（默认 32768）、`wait_timeout_sec`（`0` 等价即时轮询，省略默认 `25`，上限 `60`）、`raw_output` | 统一管理后台任务：`list` 列出所有任务、`wait` 等待或轮询增量输出（默认清洗 ANSI 与 `\r` 进度条）、`kill` 强杀进程组并清理 DevContainer 内子孙进程（`kill` 需要写权限） |
 
-### 条件注册工具（可选，最多 8 个）
+### 条件注册工具（可选，最多 4 个）
 
 未配置对应能力时以下工具**不会出现在 MCP `tools/list` 中**，零上下文负担：
 
 | 工具名 | 注册条件 | 必填参数 | 可选参数 | 用途说明 |
 | --- | --- | --- | --- | --- |
-| `list_inbox` | 配置 `assets.inbox_dir` | 无 | `sub_dir`、`max_depth`（默认 2，上限 5）、`max_entries`（默认 200，上限 1000） | 只读浏览全局共享只读素材收件箱（自动跳过隐藏文件与 `*.partial` 同步中文件） |
-| `import_asset` | 配置 `assets.inbox_dir` | `source`、`dest` | `overwrite`（默认 `false`） | 将共享收件箱中的单个素材原子复制到目标仓库路径（受 `max_import_bytes` 默认 50 MiB 限制，拒绝软链接目标） |
-| `sync_inbox` | 同时配置 `assets.inbox_dir` 与 `assets.sync_url` | 无 | `job_id` | 向管理员配置的内网地址（如 `rclone rcd` Sidecar）发送有界超时 HTTP POST 触发同步（支持 `_async` 返回 `job_id`），或传 `job_id` 查询异步任务状态（支持 `assets.sync_status_url` 或自动推导 `/job/status`） |
-| `export_asset` | 配置 `assets.outbox_dir`（多客户端 RBAC 下默认拒绝，需显式开启 `allow_shared_space_write: true`） | `source`、`dest` | `overwrite`（默认 `false`） | 将已授权仓库中的单个常规文件原子复制到共享发件箱 `outbox_dir`（受 `max_export_bytes` 默认 50 MiB 限制，拒绝软链接/隐藏路径/`.partial`），返回 `outbox/<rel>` 供其他仓库直接经 `list_inbox`/`import_asset` 本地拉取 |
-| `sync_outbox` | 同时配置 `assets.outbox_dir` 与 `assets.outbox_sync_url`（受 `allow_shared_space_write` RBAC 门控） | 无 | `job_id` | 向管理员配置的内网地址（复用同一 `rclone rcd` Sidecar）发送有界超时无重定向 HTTP POST 将发件箱推送至远端存储，或传 `job_id` 轮询异步任务状态 |
+| `shared_assets` | 配置 `assets.inbox_dir` 或 `assets.outbox_dir` | `action`（`list` \| `import` \| `export` \| `sync`） | `sub_dir`、`max_depth`、`max_entries`、`source`、`dest`、`overwrite`、`target`（`inbox` \| `outbox`）、`job_id` | 统一管理共享素材空间：`list`（只读浏览收件箱与虚拟 `outbox/`）、`import`（需写权限，原子导入至仓库）、`export`（需 `outbox_dir` 与 `allow_shared_space_write: true`）、`sync`（按 `target` 触发/轮询 `rclone rcd` 异步同步，`outbox` 需 `allow_shared_space_write: true`） |
 | `create_preview_link` | 配置 `preview.redis_url` | `path` 或 (`work_dir` + `container_path`) | `filename`, `ttl_minutes` | 从工作区路径或 DevContainer 内部路径（如 `/tmp/demo.mp3`）拉取过程产物存入 Valkey/Redis（带 TTL 与 LRU 淘汰），返回带 HMAC-SHA256 签名的短期 HTTPS 预览/下载直链 |
 | `review_code` | 配置 `subagent.enabled: true`（多客户端 RBAC 下默认拒绝，需显式开启 `allow_subagent_review: true`） | `project` | `mode`（`diff` / `full`）、`work_dir`、`base_ref`、`head_ref`、`paths`、`focus`、`title`、`fetch`、`model`、`provider`、`timeout_sec` | 纯异步在独立只读 detached git worktree 中调度外挂 `pi` 执行差异审查（`diff`）或全量/子树审计（`full`），立即返回 `task_id` 不阻塞会话并在完成后生成结构化摘要；可选配合 `subagent.review_http.enabled: true` 暴露面向 CI 的**同步** `POST /v1/review` HTTP 接口（Bearer 鉴权） |
-| `dispatch_subagent` | 配置 `subagent.enabled: true`（多客户端 RBAC 下默认拒绝，需显式开启 `allow_subagent_dispatch: true`；计入单实例写者上限，不可与 `reviewer` 组合） | `work_dir`、`prompt` | `project`、`title`、`session_id`、`model`、`provider`、`timeout_sec` | 纯异步在目标仓库工作目录派发写入型 `pi` 子代理任务，立即返回 `task_id` 不阻塞会话；任务完成后自动解析 JSONL 输出并在 `poll_bg`/`wait_bg` 与完成邮件通知中附带结构化摘要（`Session ID`、`Stop Reason`、`Tool Calls`、`Final Output`） |
+| `dispatch_subagent` | 配置 `subagent.enabled: true`（多客户端 RBAC 下默认拒绝，需显式开启 `allow_subagent_dispatch: true`；计入单实例写者上限，不可与 `reviewer` 组合） | `work_dir`、`prompt` | `project`、`title`、`session_id`、`model`、`provider`、`timeout_sec` | 纯异步在目标仓库工作目录派发写入型 `pi` 子代理任务，立即返回 `task_id` 不阻塞会话；任务完成后自动解析 JSONL 输出并在 `bg_task(action="wait")` 与完成邮件通知中附带结构化摘要（`Session ID`、`Stop Reason`、`Tool Calls`、`Final Output`） |
+
+### Breaking Changes 迁移映射（`v0.4.5` → `v0.5.0`）
+
+| 原工具名（已移除） | 新工具及参数映射 |
+| --- | --- |
+| `list_bg` | `bg_task(action="list")` |
+| `poll_bg` | `bg_task(action="wait", id=..., wait_timeout_sec=0, ...)` |
+| `wait_bg` | `bg_task(action="wait", id=..., wait_timeout_sec=..., ...)` |
+| `kill_bg` | `bg_task(action="kill", id=...)` |
+| `read_image`、`read_audio` | `read_media(path=...)` 或 `read_media(work_dir=..., container_path=...)` |
+| `list_inbox` | `shared_assets(action="list", ...)` |
+| `import_asset` | `shared_assets(action="import", source=..., dest=..., overwrite=...)` |
+| `export_asset` | `shared_assets(action="export", source=..., dest=..., overwrite=...)` |
+| `sync_inbox` | `shared_assets(action="sync", target="inbox", job_id=...)` |
+| `sync_outbox` | `shared_assets(action="sync", target="outbox", job_id=...)` |
+
+> 若 `config.yaml` 中 `auth.oauth.builtin.clients.*.allowed_tools` 或 `denied_tools` 配置了上述旧工具名，请同步迁移为 `bg_task`、`read_media`、`shared_assets`。
 
 > 所有仓库路径参数（`path`、`dir`、`work_dir`、`dest`）均推荐使用 `list_workspaces` 返回的无点号别名（如 `ws_demo_a1b2c3/assets/bg.png`），同时向下兼容规范 `<host>/<owner>/<repo>/...` 路径；`project` 省略时由 `work_dir` 自动推导。
 
 ## 5. DevContainer 生命周期与 UID 对齐
 
-- **异步预热与重建**：`devcontainer_control` 支持 `status`、`up`、`rebuild`、`stop`；当基础镜像冷启动拉取或构建耗时较长时，建议为 `up` 或 `rebuild` 传入 `background: true`，随后通过 `wait_bg` / `poll_bg` 跟踪日志与完成状态。
+- **异步预热与重建**：`devcontainer_control` 支持 `status`、`up`、`rebuild`、`stop`；当基础镜像冷启动拉取或构建耗时较长时，建议为 `up` 或 `rebuild` 传入 `background: true`，随后通过 `bg_task(action="wait")` 跟踪日志与完成状态。
 - **UID 对齐注意事项**：控制面容器（默认 `1000:1000`）、宿主机工作区目录与项目 DevContainer 镜像的用户 UID/GID 建议保持对齐（通常统一使用 `1000:1000`，或在项目 `.devcontainer/devcontainer.json` 中开启 `"updateRemoteUserUID": true`）；若各侧非 root UID 不一致，控制面与 DevContainer 交叉修改或创建工作区文件时可能出现权限不足。
 
 ## 6. GitHub Actions 自动化与部署

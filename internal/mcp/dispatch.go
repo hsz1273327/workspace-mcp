@@ -20,7 +20,7 @@ import (
 type DispatchSubagentInput struct {
 	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical <host>/<owner>/<repo> project ID; auto-derived from work_dir if omitted"`
 	WorkDir    string `json:"work_dir,omitempty" jsonschema:"Working directory inside an authorized repository using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>/... (defaults to project if omitted)"`
-	Title      string `json:"title,omitempty" jsonschema:"Optional short task label (e.g. '#86 implement dispatch_subagent') included in list_bg and completion notifications for self-describing async wake-ups"`
+	Title      string `json:"title,omitempty" jsonschema:"Optional short task label (e.g. '#86 implement dispatch_subagent') included in bg_task(action=list) and completion notifications for self-describing async wake-ups"`
 	Prompt     string `json:"prompt" jsonschema:"Complete task brief / instructions delivered to the sideloaded subagent via stdin"`
 	SessionID  string `json:"session_id,omitempty" jsonschema:"Optional pi session ID to resume/continue an existing subagent session (requires subagent.session_dir)"`
 	Model      string `json:"model,omitempty" jsonschema:"Optional model override for this dispatch run"`
@@ -35,7 +35,7 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        security.ToolDispatchSubagent,
-		Description: "Dispatch a general-purpose, write-capable coding task asynchronously to the sideloaded subagent (pi). Always returns immediately with a task_id (never blocks the caller session); monitor via poll_bg/list_bg/kill_bg or rely on the completion notification (which includes parsed session_id and final output). Supports session_id resume.",
+		Description: "Dispatch a general-purpose, write-capable coding task asynchronously to the sideloaded subagent (pi). Always returns immediately with a task_id (never blocks the caller session); monitor via bg_task(action=wait|list|kill) or rely on the completion notification (which includes parsed session_id and final output). Supports session_id resume.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input DispatchSubagentInput) (*sdkmcp.CallToolResult, any, error) {
 		target := strings.TrimSpace(input.WorkDir)
 		if target == "" {

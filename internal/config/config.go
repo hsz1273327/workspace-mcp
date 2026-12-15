@@ -2152,13 +2152,8 @@ var validRBACToolNames = map[string]struct{}{
 	"devcontainer_control": {},
 	"list_dir":             {},
 	"read_file":            {},
-	"read_image":           {},
-	"read_audio":           {},
-	"list_inbox":           {},
-	"import_asset":         {},
-	"sync_inbox":           {},
-	"export_asset":         {},
-	"sync_outbox":          {},
+	"read_media":           {},
+	"shared_assets":        {},
 	"create_preview_link":  {},
 	"search_code":          {},
 	"git_status":           {},
@@ -2166,10 +2161,7 @@ var validRBACToolNames = map[string]struct{}{
 	"run_python":           {},
 	"run_control_cli":      {},
 	"start_bg":             {},
-	"poll_bg":              {},
-	"wait_bg":              {},
-	"kill_bg":              {},
-	"list_bg":              {},
+	"bg_task":              {},
 	"review_code":          {},
 	"dispatch_subagent":    {},
 }
@@ -2178,15 +2170,12 @@ var readOnlyRBACToolNames = map[string]struct{}{
 	"list_workspaces":     {},
 	"list_dir":            {},
 	"read_file":           {},
-	"read_image":          {},
-	"read_audio":          {},
+	"read_media":          {},
 	"create_preview_link": {},
 	"search_code":         {},
 	"git_status":          {},
-	"list_inbox":          {},
-	"list_bg":             {},
-	"poll_bg":             {},
-	"wait_bg":             {},
+	"shared_assets":       {},
+	"bg_task":             {},
 	"review_code":         {},
 }
 
@@ -2216,10 +2205,8 @@ func clientHasWriteCapability(c BuiltinOAuthClientConfig) bool {
 			}
 		}
 		if c.AllowSharedSpaceWrite {
-			for _, t := range []string{"export_asset", "sync_outbox"} {
-				if _, isDenied := denied[t]; !isDenied {
-					return true
-				}
+			if _, isDenied := denied["shared_assets"]; !isDenied {
+				return true
 			}
 		}
 		if c.AllowSubagentDispatch {
@@ -2235,11 +2222,13 @@ func clientHasWriteCapability(c BuiltinOAuthClientConfig) bool {
 	}
 
 	// developer or omitted role: permits standard workspace/control-plane tools plus opted-in gated tools, minus denied.
+	if c.AllowSharedSpaceWrite {
+		if _, isDenied := denied["shared_assets"]; !isDenied {
+			return true
+		}
+	}
 	for t := range validRBACToolNames {
 		if _, isDenied := denied[t]; isDenied {
-			continue
-		}
-		if (t == "export_asset" || t == "sync_outbox") && !c.AllowSharedSpaceWrite {
 			continue
 		}
 		if t == "review_code" && !c.AllowSubagentReview {
@@ -2291,9 +2280,6 @@ func validateClientRBACConfig(c BuiltinOAuthClientConfig, fieldPrefix string) er
 		}
 		if _, ok := validRBACToolNames[t]; !ok {
 			return fmt.Errorf("unknown %s.allowed_tools entry %q", fieldPrefix, rawTool)
-		}
-		if (t == "export_asset" || t == "sync_outbox") && !c.AllowSharedSpaceWrite {
-			return fmt.Errorf("%s.allowed_tools entry %q requires allow_shared_space_write=true", fieldPrefix, t)
 		}
 		if t == "review_code" && !c.AllowSubagentReview {
 			return fmt.Errorf("%s.allowed_tools entry %q requires allow_subagent_review=true", fieldPrefix, t)

@@ -11,11 +11,25 @@ import (
 )
 
 const (
+	// MaxReadMediaBytes is the 5 MiB cap for MCP ImageContent/AudioContent reads.
+	MaxReadMediaBytes = 5 * 1024 * 1024
 	// MaxReadImageBytes is the 5 MiB cap for MCP ImageContent reads.
-	MaxReadImageBytes = 5 * 1024 * 1024
+	MaxReadImageBytes = MaxReadMediaBytes
 	// MaxReadAudioBytes is the 5 MiB cap for MCP AudioContent reads.
-	MaxReadAudioBytes = 5 * 1024 * 1024
+	MaxReadAudioBytes = MaxReadMediaBytes
 )
+
+// ReadMediaResult holds validated image or audio bytes and metadata returned by ReadMedia.
+type ReadMediaResult struct {
+	Path      string `json:"path"`
+	Project   string `json:"project,omitempty"`
+	Alias     string `json:"alias,omitempty"`
+	Source    string `json:"source,omitempty"`
+	MediaType string `json:"media_type"`
+	MIMEType  string `json:"mime_type"`
+	SizeBytes int64  `json:"size_bytes"`
+	Data      []byte `json:"-"`
+}
 
 // ReadAudioResult holds validated audio bytes and metadata returned by ReadAudio.
 type ReadAudioResult struct {
@@ -104,6 +118,81 @@ func detectAudioMIME(data []byte) string {
 		}
 	}
 	return ""
+}
+
+// ValidateMediaBytes verifies size bounds and magic bytes for MCP read_media
+// (strictly raster images: PNG, JPEG, WebP, GIF; or audio: WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM).
+// Returns mediaType ("image" or "audio") and detected MIME type.
+func ValidateMediaBytes(label string, data []byte) (string, string, error) {
+	if len(data) == 0 {
+		return "", "", fmt.Errorf("media file %q is empty", label)
+	}
+	if int64(len(data)) > MaxReadMediaBytes {
+		return "", "", fmt.Errorf("media file %q exceeds maximum readable size of %d bytes", label, MaxReadMediaBytes)
+	}
+	mimeType := http.DetectContentType(data)
+	switch mimeType {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return "image", mimeType, nil
+	}
+	if audioMIME := detectAudioMIME(data); audioMIME != "" {
+		return "audio", audioMIME, nil
+	}
+	return "", "", fmt.Errorf("file %q has unsupported media type %q (supported images: PNG, JPEG, WebP, GIF; supported audio: WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM)", label, mimeType)
+}
+
+// ReadMedia reads a bounded raster image or audio file (up to 5 MiB) inside the
+// workspace boundary and verifies its media type and MIME type from magic bytes.
+func (s *Service) ReadMedia(target string) (*ReadMediaResult, error) {
+	f, resolved, err := s.guard.Open(target)
+	if err != nil {
+		return nil, fmt.Errorf("open media %q: %w", target, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat media %q: %w", target, err)
+	}
+	if !stat.Mode().IsRegular() {
+		return nil, fmt.Errorf("path %q is not a regular file", target)
+	}
+	if stat.Size() == 0 {
+		return nil, fmt.Errorf("media file %q is empty", target)
+	}
+	if stat.Size() > MaxReadMediaBytes {
+		return nil, fmt.Errorf("media file %q exceeds maximum readable size of %d bytes", target, MaxReadMediaBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, MaxReadMediaBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read media %q: %w", target, err)
+	}
+	mediaType, mimeType, err := ValidateMediaBytes(target, data)
+	if err != nil {
+		return nil, err
+	}
+
+	rel, relErr := filepath.Rel(s.guard.Root(), resolved)
+	if relErr != nil {
+		rel = resolved
+	}
+	project := s.guard.ProjectID(resolved)
+	alias := ""
+	if project != "" {
+		alias = security.WorkspaceAlias(project)
+	}
+
+	return &ReadMediaResult{
+		Path:      filepath.ToSlash(rel),
+		Project:   project,
+		Alias:     alias,
+		Source:    "workspace",
+		MediaType: mediaType,
+		MIMEType:  mimeType,
+		SizeBytes: int64(len(data)),
+		Data:      data,
+	}, nil
 }
 
 // ReadAudio reads a bounded audio file (WAV, MP3, OGG, FLAC, M4A/MP4, AAC, or WebM up to 5 MiB)
