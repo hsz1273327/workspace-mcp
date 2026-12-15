@@ -217,6 +217,10 @@ func renderGalleryHTML(m galleryManifest, publicBaseURL string) string {
 	var b strings.Builder
 	b.WriteString("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
 	b.WriteString("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+	b.WriteString("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/icon.svg\">")
+	b.WriteString("<link rel=\"icon\" type=\"image/png\" sizes=\"128x128\" href=\"/icon.png\">")
+	b.WriteString("<link rel=\"shortcut icon\" href=\"/favicon.ico\">")
+	b.WriteString("<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">")
 	b.WriteString("<title>")
 	b.WriteString(html.EscapeString(m.Title))
 	b.WriteString("</title><style>")

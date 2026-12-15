@@ -59,7 +59,7 @@ func TestBuiltinOAuthServerFullFlowAndSecurityGuards(t *testing.T) {
 		t.Fatal("expected non-ephemeral signing secret")
 	}
 
-	const wantCSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+	const wantCSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
 
 	// 1. RFC 8414 metadata
 	metaReq := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
@@ -625,7 +625,7 @@ func TestBuiltinOAuthRedirectURIPrefixAllowlistAndCSP(t *testing.T) {
 	}
 
 	_, challenge := makePKCEPair("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-pref1")
-	const wantCSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+	const wantCSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
 
 	// Matching Gemini & ChatGPT callback URIs succeed without restarting
 	for _, okURI := range []string{
