@@ -405,16 +405,53 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	runID := fmt.Sprintf("r%d-%d", e.runSeq.Add(1), time.Now().UnixNano())
 
 	if e.runtime == "direct" {
-		cmd := exec.CommandContext(ctx, e.binary, piArgs...)
-		cmd.Dir = workDir
-		cmd.Stdin = strings.NewReader(req.Prompt)
-		configureCmdGroup(cmd)
-		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames))
+		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames)+1)
 		cmdEnv = append(cmdEnv, baseEnv...)
 		for _, k := range e.apiKeyNames {
 			cmdEnv = append(cmdEnv, k+"="+e.apiKeyVals[k])
 		}
-		cmd.Env = cmdEnv
+
+		releaseFn := func() {}
+		var cmd *exec.Cmd
+		if req.Mode == ModeReview {
+			// Confine direct-runtime review subagents to read-only access on workDir
+			// plus an ephemeral temp directory via Linux Landlock so prompt injection
+			// cannot read sibling repositories or host secret files.
+			reviewTmpDir, mkErr := os.MkdirTemp("", "workspace-mcp-review-tmp-*")
+			if mkErr != nil {
+				return nil, fmt.Errorf("create direct review temp dir: %w", mkErr)
+			}
+			releaseFn = func() { _ = os.RemoveAll(reviewTmpDir) }
+			cmdEnv = append(cmdEnv, "HOME="+reviewTmpDir)
+			var extraRO []string
+			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
+				extraRO = append(extraRO, nodePath)
+			}
+			var prepErr error
+			cmd, prepErr = security.PrepareLandlockCommand(ctx, security.LandlockCommandRequest{
+				Config: security.SandboxConfig{
+					Mode:         security.SandboxLandlock,
+					ExtraROPaths: extraRO,
+				},
+				RepoRoot:     workDir,
+				WorkDir:      workDir,
+				TempDir:      reviewTmpDir,
+				Command:      e.binary,
+				Args:         piArgs,
+				Env:          cmdEnv,
+				ReadOnlyRepo: true,
+			})
+			if prepErr != nil {
+				releaseFn()
+				return nil, fmt.Errorf("prepare landlock sandbox for direct review: %w", prepErr)
+			}
+		} else {
+			cmd = exec.CommandContext(ctx, e.binary, piArgs...)
+			cmd.Dir = workDir
+			cmd.Env = cmdEnv
+		}
+		cmd.Stdin = strings.NewReader(req.Prompt)
+		configureCmdGroup(cmd)
 
 		var cancelOnce sync.Once
 		cancel := func() {
@@ -425,7 +462,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		return &PreparedCommand{
 			Cmd:     cmd,
 			RunID:   runID,
-			Release: func() {},
+			Release: releaseFn,
 			Cancel:  cancel,
 		}, nil
 	}

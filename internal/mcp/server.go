@@ -662,7 +662,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dir); err != nil {
 			return nil, nil, err
 		}
-		matches, err := deps.Workspace.SearchCode(in.Dir, in.Pattern, in.MaxResults)
+		matches, err := deps.Workspace.SearchCodeContext(ctx, in.Dir, in.Pattern, in.MaxResults)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -508,7 +508,9 @@ func TestExecutionSandboxConfigValidationAndEnv(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS", "/opt/py/lib,/opt/extra")
 	t.Setenv("WORKSPACE_MCP_SANDBOX_EXTRA_RW_PATHS", "/var/cache/py")
 	t.Setenv("WORKSPACE_MCP_SANDBOX_BLOCK_TCP", "true")
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		t.Fatalf("applyEnvOverrides: %v", err)
+	}
 	if cfg.Execution.Sandbox.Mode != "off" {
 		t.Fatalf("expected env override execution.sandbox.mode=off, got %q", cfg.Execution.Sandbox.Mode)
 	}
@@ -600,7 +602,9 @@ func TestTrustedProxiesAndSubagentContainerConfig(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT", "128")
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY", "1g")
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS", "1.5")
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		t.Fatalf("applyEnvOverrides: %v", err)
+	}
 
 	cfg.Workspace.Root = t.TempDir()
 	cfg.Auth.LocalDevBypass = true
@@ -622,7 +626,9 @@ func TestSubagentReviewHTTPLimitsConfig(t *testing.T) {
 	}
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT", "4")
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN", "20")
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		t.Fatalf("applyEnvOverrides: %v", err)
+	}
 	if cfg.Subagent.ReviewHTTP.MaxConcurrent != 4 || cfg.Subagent.ReviewHTTP.RateLimitPerMin != 20 {
 		t.Fatalf("unexpected env-overridden review_http limits: %+v", cfg.Subagent.ReviewHTTP)
 	}

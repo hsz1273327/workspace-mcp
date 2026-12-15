@@ -377,31 +377,70 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 	}
 
 	limited := &io.LimitedReader{R: f, N: maxReadSourceFileBytes + 1}
-	scanner := bufio.NewScanner(limited)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	reader := bufio.NewReaderSize(limited, 64*1024)
 
 	var out strings.Builder
 	totalLines := 0
 	endLine := startLine - 1
 	truncated := false
+	emitted := false
+	capReached := false
 	writtenBytes := 0
 
-	for scanner.Scan() {
+	for {
+		rawLine, readErr := reader.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, fmt.Errorf("scan file %q: %w", target, readErr)
+		}
+		if len(rawLine) == 0 && errors.Is(readErr, io.EOF) {
+			break
+		}
 		totalLines++
 		if totalLines < startLine {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
 		if totalLines >= startLine+maxLines {
 			truncated = true
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
-		line := scanner.Text()
+		if capReached {
+			truncated = true
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			continue
+		}
+
+		line := strings.TrimSuffix(string(rawLine), "\n")
+		line = strings.TrimSuffix(line, "\r")
 		sepBytes := 0
-		if out.Len() > 0 {
+		if emitted {
 			sepBytes = 1
 		}
 		if writtenBytes+sepBytes+len(line) > maxReadFileBytes {
 			truncated = true
+			capReached = true
+			if !emitted {
+				// First line in range exceeds maxReadFileBytes: emit a bounded prefix
+				// rather than returning empty content for single-line minified files.
+				prefix := line
+				if len(prefix) > maxReadFileBytes {
+					prefix = prefix[:maxReadFileBytes]
+				}
+				out.WriteString(prefix)
+				writtenBytes += len(prefix)
+				emitted = true
+				endLine = totalLines
+			}
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
 		if sepBytes > 0 {
@@ -410,10 +449,11 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 		}
 		out.WriteString(line)
 		writtenBytes += len(line)
+		emitted = true
 		endLine = totalLines
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan file %q: %w", target, err)
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 	}
 	if limited.N == 0 {
 		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
@@ -438,6 +478,15 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 // When ripgrep (rg) is installed on the host, it uses rg for faster search and transparently
 // falls back to the built-in Go walker otherwise.
 func (s *Service) SearchCode(dir, pattern string, maxResults int) ([]SearchMatch, error) {
+	return s.SearchCodeContext(context.Background(), dir, pattern, maxResults)
+}
+
+// SearchCodeContext is like SearchCode but cancels the underlying search (including ripgrep)
+// promptly when ctx is cancelled.
+func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, maxResults int) ([]SearchMatch, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(pattern) == "" {
 		return nil, errors.New("search pattern cannot be empty")
 	}
@@ -458,19 +507,22 @@ func (s *Service) SearchCode(dir, pattern string, maxResults int) ([]SearchMatch
 		maxResults = maxSearchLimit
 	}
 
-	if matches, ok := s.searchCodeWithRG(searchRoot, pattern, maxResults); ok {
+	if matches, ok := s.searchCodeWithRG(ctx, searchRoot, pattern, maxResults); ok {
 		return matches, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return s.searchCodeBuiltin(searchRoot, re, maxResults)
 }
 
-func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) ([]SearchMatch, bool) {
+func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, pattern string, maxResults int) ([]SearchMatch, bool) {
 	rgPath, err := exec.LookPath("rg")
 	if err != nil {
 		return nil, false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, rgPath,
@@ -494,7 +546,7 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 	var matches []SearchMatch
 	reachedLimit := false
 	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
 		firstColon := strings.IndexByte(line, ':')
@@ -629,7 +681,7 @@ func searchSingleFile(rootFD *os.Root, root, path string, re *regexp.Regexp, rem
 	rel = filepath.ToSlash(rel)
 
 	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	var hits []SearchMatch
 	lineNo := 0

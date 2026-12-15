@@ -18,5 +18,10 @@ func (m *Manager) ReadContainerFile(ctx context.Context, workDir, containerPath 
 		return nil, errors.New("work_dir must point to a repository directory")
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
+	releaseSync, err := m.beginSyncActivity(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSync()
 	return m.router.ReadContainerFile(ctx, proj, repoRoot, containerPath, maxBytes)
 }

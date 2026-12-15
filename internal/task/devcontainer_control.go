@@ -303,7 +303,14 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 	}
 
 	configureProcessGroup(cmd)
-	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
+	var redactFn func([]byte) []byte
+	redactMaxLen := 0
+	if m.output != nil {
+		if redactMaxLen = m.output.MaxRedactValueLen(); redactMaxLen > 0 {
+			redactFn = m.output.RedactSecrets
+		}
+	}
+	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 

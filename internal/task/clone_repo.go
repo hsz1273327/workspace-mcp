@@ -665,7 +665,17 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 	}
 
 	configureProcessGroup(cmd)
-	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, creds.RedactSecrets, creds.RedactMaxLen())
+	redactMaxLen := creds.RedactMaxLen()
+	redactFn := creds.RedactSecrets
+	if m.output != nil {
+		if outMax := m.output.MaxRedactValueLen(); outMax > redactMaxLen {
+			redactMaxLen = outMax
+		}
+		redactFn = func(b []byte) []byte {
+			return m.output.RedactSecrets(creds.RedactSecrets(b))
+		}
+	}
+	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 

@@ -261,7 +261,9 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		return dst
 	}
 
-	rwPaths = appendResolved(rwPaths, req.RepoRoot)
+	if !req.ReadOnlyRepo {
+		rwPaths = appendResolved(rwPaths, req.RepoRoot)
+	}
 	rwPaths = appendResolved(rwPaths, req.TempDir)
 	optionalRWPaths := make([]string, 0, len(req.Config.ExtraRWPaths)*2)
 	for _, extra := range req.Config.ExtraRWPaths {
@@ -324,6 +326,9 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		for _, p := range pyEtc {
 			roExecPaths = appendResolved(roExecPaths, p)
 		}
+	}
+	if req.ReadOnlyRepo {
+		roExecPaths = appendResolved(roExecPaths, req.RepoRoot)
 	}
 	roExecPaths = appendResolved(roExecPaths, targetBin)
 	for _, extra := range req.Config.ExtraROPaths {
