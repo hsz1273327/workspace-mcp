@@ -41,7 +41,7 @@ func TestStartExternalBGRejectsDuringActiveLifecycleR19(t *testing.T) {
 		Project:  "github.com/acme/demo",
 		RepoRoot: repoRoot,
 		WorkDir:  repoRoot,
-		Command:  "test-external",
+		CommandLabel: "test-external",
 		Prepare: func(ctx context.Context) (*exec.Cmd, func(), error) {
 			prepared = true
 			return exec.CommandContext(ctx, "true"), nil, nil
