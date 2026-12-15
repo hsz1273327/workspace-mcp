@@ -587,3 +587,70 @@ func TestTasksAPIToolLevelRBAC(t *testing.T) {
 		t.Fatalf("GET /tasks/api/{id} without bg_task expected 403, got %d: %s", recDetail.Code, recDetail.Body.String())
 	}
 }
+
+func TestTasksDashboardRedesignedElementsAndCSP(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.Root = root
+	cfg.Server.TasksUIEnabled = true
+	cfg.Server.TasksPath = "/tasks"
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 32768, nil)
+	taskMgr := task.NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), outProc, task.Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         2,
+		MaxRetainedBGTasks: 5,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+	})
+	t.Cleanup(taskMgr.Shutdown)
+
+	verifier, err := security.NewCFJWTVerifier(security.AuthOptions{LocalDevBypass: true})
+	if err != nil {
+		t.Fatalf("NewCFJWTVerifier: %v", err)
+	}
+
+	handler, err := NewHTTPHandler(Dependencies{
+		Version:   "v0.5.0-test",
+		Config:    cfg,
+		Auth:      verifier,
+		Workspace: workspace.NewService(guard),
+		Tasks:     taskMgr,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost/tasks", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /tasks expected 200, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`id="kpi-grid"`,
+		`id="search-input"`,
+		`id="project-filter"`,
+		`id="error-banner"`,
+		`id="btn-theme"`,
+		`id="btn-pause"`,
+		`href="/icon.svg"`,
+		`src="/icon.svg"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("redesigned /tasks HTML missing expected element %q", want)
+		}
+	}
+	if strings.Contains(body, "onclick=") || strings.Contains(body, "style=") {
+		t.Fatalf("redesigned /tasks HTML must not contain inline event handlers or style attributes")
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); strings.Contains(csp, "unsafe-inline") {
+		t.Fatalf("dashboard CSP must not contain unsafe-inline: %q", csp)
+	}
+}
