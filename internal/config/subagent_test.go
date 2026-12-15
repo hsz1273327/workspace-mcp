@@ -150,6 +150,15 @@ func TestValidateSubagentAndRBACSwitchErrors(t *testing.T) {
 			wantErr: "invalid subagent.backend",
 		},
 		{
+			name: "invalid dispatch_exec_mode_prefer auto rejected",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.DispatchExecModePrefer = "auto"
+			},
+			wantErr: "invalid subagent.dispatch_exec_mode_prefer",
+		},
+		{
 			name: "review_http without bearer_token_env",
 			mutate: func(c *Config) {
 				c.Subagent.Enabled = true

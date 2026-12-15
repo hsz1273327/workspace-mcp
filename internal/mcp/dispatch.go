@@ -25,6 +25,7 @@ type DispatchSubagentInput struct {
 	SessionID  string `json:"session_id,omitempty" jsonschema:"Optional pi session ID to resume/continue an existing subagent session (requires subagent.session_dir)"`
 	Model      string `json:"model,omitempty" jsonschema:"Optional model override for this dispatch run"`
 	Provider   string `json:"provider,omitempty" jsonschema:"Optional provider override for this dispatch run"`
+	ExecMode   string `json:"exec_mode,omitempty" jsonschema:"Optional execution mode override: subagent (default) or devcontainer (routes build/test commands through control-plane DevContainer bridge)"`
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for large multi-file tasks."`
 }
 
@@ -82,6 +83,17 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 		}
 
 		subCfg := deps.Subagent.Config()
+		execMode := strings.ToLower(strings.TrimSpace(input.ExecMode))
+		if execMode == "" {
+			execMode = strings.ToLower(strings.TrimSpace(subCfg.DispatchExecModePrefer))
+		}
+		if execMode == "" {
+			execMode = "subagent"
+		}
+		if execMode != "subagent" && execMode != "devcontainer" {
+			return nil, nil, fmt.Errorf("invalid exec_mode %q (must be \"subagent\" or \"devcontainer\")", execMode)
+		}
+
 		timeout := time.Duration(input.TimeoutSec) * time.Second
 		if timeout <= 0 {
 			timeout = subCfg.DefaultTimeout.Duration
@@ -90,7 +102,10 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			timeout = subCfg.MaxTimeout.Duration
 		}
 
-		var prepCmd *subagent.PreparedCommand
+		var (
+			prepCmd *subagent.PreparedCommand
+			bridge  *task.SubagentExecBridge
+		)
 		bgInfo, err := deps.Tasks.StartExternalBG(task.ExternalBGOptions{
 			IDPrefix:     "sub",
 			Project:      projectID,
@@ -99,24 +114,51 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			CommandLabel: label,
 			Timeout:      timeout,
 			Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
+				var extraEnv []string
+				prompt := input.Prompt
+				if execMode == "devcontainer" {
+					br, brErr := deps.Tasks.StartSubagentDevContainerBridge(taskCtx, projectID, repoRoot, workDir)
+					if brErr != nil {
+						return nil, nil, brErr
+					}
+					bridge = br
+					extraEnv = br.EnvVars()
+					prompt = br.PromptNotice() + prompt
+				}
 				pc, prepErr := deps.Subagent.PrepareCommand(taskCtx, subagent.RunRequest{
 					Mode:      subagent.ModeDispatch,
 					WorkDir:   workDir,
-					Prompt:    input.Prompt,
+					Prompt:    prompt,
 					SessionID: input.SessionID,
 					Model:     input.Model,
 					Provider:  input.Provider,
+					ExtraEnv:  extraEnv,
 				})
 				if prepErr != nil {
+					if bridge != nil {
+						bridge.Close()
+						bridge = nil
+					}
 					return nil, nil, prepErr
 				}
 				prepCmd = pc
-				return pc.Cmd, pc.Cancel, nil
+				cancelAll := func() {
+					if pc.Cancel != nil {
+						pc.Cancel()
+					}
+					if bridge != nil {
+						bridge.Close()
+					}
+				}
+				return pc.Cmd, cancelAll, nil
 			},
 			Redact:        deps.Subagent.RedactSecrets,
 			RedactMaxLen:  deps.Subagent.RedactMaxLen(),
 			FormatSummary: subagent.FormatSubagentSummary,
 			OnComplete: func(_ task.BGStatus) {
+				if bridge != nil {
+					bridge.Close()
+				}
 				if prepCmd != nil {
 					prepCmd.Release()
 				}
@@ -131,6 +173,7 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			"task_id":       bgInfo.ID,
 			"project":       projectID,
 			"work_dir":      workDir,
+			"exec_mode":     execMode,
 			"status":        bgInfo.Status,
 			"log_path":      bgInfo.LogPath,
 			"notifications": notifChannels,
