@@ -130,6 +130,7 @@ func runServer(configPath string) error {
 			AllowedGitSubcommands:     cfg.Execution.ControlCLI.AllowedGitSubcommands,
 			ExtraDeniedGitFlags:       cfg.Execution.ControlCLI.ExtraDeniedGitFlags,
 			ExtraDeniedGitSubcommands: cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands,
+			GitCommitPolicy:           buildTaskGitCommitPolicy(cfg.Execution.ControlCLI.GitCommitPolicy),
 		},
 		Sandbox: security.SandboxConfig{
 			Mode:            sandboxMode,
@@ -582,4 +583,33 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 		"max_file_bytes", cfg.Preview.MaxFileBytes,
 	)
 	return svc, nil
+}
+
+func buildTaskGitCommitPolicy(cfg config.GitCommitPolicyConfig) task.GitCommitPolicy {
+	out := task.GitCommitPolicy{
+		Enabled:                cfg.Enabled,
+		RequireBilingualParity: cfg.RequireBilingualParity,
+		CheckBilingualLinks:    cfg.CheckBilingualLinks,
+		EnforceDocBranchOnly:   cfg.EnforceDocBranchOnly,
+		AllowedBranchPrefixes:  cfg.AllowedBranchPrefixes,
+		PublicSurfaceGlobs:     cfg.PublicSurfaceGlobs,
+		DocGlobs:               cfg.DocGlobs,
+		DocsReviewedTrailer:    cfg.DocsReviewedTrailer,
+	}
+	if len(cfg.Projects) > 0 {
+		out.Projects = make(map[string]task.GitCommitProjectPolicy, len(cfg.Projects))
+		for k, v := range cfg.Projects {
+			out.Projects[k] = task.GitCommitProjectPolicy{
+				Enabled:                v.Enabled,
+				RequireBilingualParity: v.RequireBilingualParity,
+				CheckBilingualLinks:    v.CheckBilingualLinks,
+				EnforceDocBranchOnly:   v.EnforceDocBranchOnly,
+				AllowedBranchPrefixes:  v.AllowedBranchPrefixes,
+				PublicSurfaceGlobs:     v.PublicSurfaceGlobs,
+				DocGlobs:               v.DocGlobs,
+				DocsReviewedTrailer:    v.DocsReviewedTrailer,
+			}
+		}
+	}
+	return out
 }

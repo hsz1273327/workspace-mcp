@@ -40,6 +40,7 @@ type ControlCLIPolicy struct {
 	AllowedGitSubcommands     []string
 	ExtraDeniedGitFlags       []string
 	ExtraDeniedGitSubcommands []string
+	GitCommitPolicy           GitCommitPolicy
 }
 
 // DefaultControlCLIPolicy returns the secure default allowlist policy.
@@ -59,6 +60,7 @@ type compiledControlCLIPolicy struct {
 	allowedGitSubcommands map[string]struct{}
 	extraDeniedGitFlags   []string
 	deniedGitSubcommands  map[string]struct{}
+	gitCommitPolicy       GitCommitPolicy
 }
 
 // Immutable built-in denylist entries that can never be removed by user configuration.
@@ -153,6 +155,7 @@ func compileControlCLIPolicy(p ControlCLIPolicy) *compiledControlCLIPolicy {
 		allowedGitSubcommands: allowedSubcmds,
 		extraDeniedGitFlags:   extraDeniedFlags,
 		deniedGitSubcommands:  deniedSubcmds,
+		gitCommitPolicy:       p.GitCommitPolicy,
 	}
 }
 
