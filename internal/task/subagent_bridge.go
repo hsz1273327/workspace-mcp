@@ -220,6 +220,14 @@ func (m *Manager) IsLifecycleActiveForPath(rawPath string) bool {
 	return m.IsLifecycleActive(repoRoot)
 }
 
+// Dir returns the ephemeral 0700 directory hosting the bridge Unix socket and dc-exec helper.
+func (b *SubagentExecBridge) Dir() string {
+	if b == nil {
+		return ""
+	}
+	return b.dir
+}
+
 // SocketPath returns the bridge Unix socket path.
 func (b *SubagentExecBridge) SocketPath() string {
 	if b == nil {

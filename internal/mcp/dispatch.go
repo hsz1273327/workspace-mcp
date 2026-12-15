@@ -91,7 +91,17 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			return nil, nil, roleErr
 		}
 
-		execMode := strings.ToLower(strings.TrimSpace(input.ExecMode))
+		inputExecMode := strings.ToLower(strings.TrimSpace(input.ExecMode))
+		if inputExecMode == "direct" {
+			inputExecMode = "subagent"
+		}
+		if inputExecMode != "" && inputExecMode != "subagent" && inputExecMode != "devcontainer" {
+			return nil, nil, fmt.Errorf("invalid exec_mode %q (must be \"subagent\" or \"devcontainer\")", input.ExecMode)
+		}
+		if rolePolicy.ExecMode != "" && inputExecMode != "" && inputExecMode != rolePolicy.ExecMode {
+			return nil, nil, fmt.Errorf("role %q mandates exec_mode=%q and cannot be overridden to %q", rolePolicy.RoleName, rolePolicy.ExecMode, inputExecMode)
+		}
+		execMode := inputExecMode
 		if execMode == "" {
 			execMode = rolePolicy.ExecMode
 		}
@@ -164,6 +174,7 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				if rolePolicy.SystemPrompt != "" {
 					prompt = rolePolicy.SystemPrompt + "\n\n" + prompt
 				}
+				var extraRWPaths []string
 				if execMode == "devcontainer" {
 					if strings.EqualFold(strings.TrimSpace(deps.Subagent.Config().Runtime), "docker") {
 						return nil, nil, fmt.Errorf("devcontainer bridge fail-closed for %q: exec_mode=devcontainer requires subagent.runtime=local (host unix bridge socket is not mounted into docker subagent containers)", projectID)
@@ -174,6 +185,9 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 					}
 					bridge = br
 					extraEnv = br.EnvVars()
+					if brDir := br.Dir(); brDir != "" {
+						extraRWPaths = append(extraRWPaths, brDir)
+					}
 					prompt = br.PromptNotice() + prompt
 				}
 				pc, prepErr := deps.Subagent.PrepareCommand(taskCtx, subagent.RunRequest{
@@ -186,6 +200,8 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 					ExtraEnv:      extraEnv,
 					ExtraArgs:     rolePolicy.ExtraArgs,
 					WritablePaths: rolePolicy.WritablePaths,
+					EnforceScope:  rolePolicy.EnforceScope,
+					ExtraRWPaths:  extraRWPaths,
 				})
 				if prepErr != nil {
 					if bridge != nil {

@@ -137,9 +137,16 @@ func TestSubagentDevContainerBridgeFailClosedAndCredentialIsolation(t *testing.T
 	}
 
 	// 5. Close removes socket and temp dir cleanly.
+	brDir := br.Dir()
 	sockPath := br.SocketPath()
+	if brDir == "" {
+		t.Fatal("expected non-empty bridge Dir()")
+	}
 	br.Close()
 	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
 		t.Fatalf("expected bridge socket to be removed after Close, stat err=%v", err)
+	}
+	if _, err := os.Stat(brDir); !os.IsNotExist(err) {
+		t.Fatalf("expected bridge dir to be removed after Close, stat err=%v", err)
 	}
 }
