@@ -474,6 +474,12 @@ subagent:
   # 控制面工具开关（仍需在 auth.oauth.builtin.clients.<id> 中单独授予 allow_subagent_review / allow_subagent_dispatch）
   review_enabled: true
   dispatch_enabled: true
+  # dispatch_subagent 命令执行模式偏好（显式二选一，无 auto）:
+  #   "subagent"（默认）：在子代理自身运行环境中执行命令
+  #   "devcontainer"：通过控制面隔离桥接（Unix Socket + 一次性 Bearer 令牌）将编译/测试命令路由至目标仓库的 DevContainer 执行，
+  #                   零 LLM API Key / OAuth / Forge 凭据泄漏，DevContainer 不可用或校验失败时 fail-closed 不降级
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER
+  dispatch_exec_mode_prefer: "subagent"
   # 自定义代码审查 Prompt 基础模板（以下为 workspace-mcp 内置默认值，可直接在此基础上微调；
   # 系统会自动在其后追加目标仓库、分支范围、关注点及变更/文件清单）。
   # 如需从外部文件加载，可改用 review_prompt_file / full_review_prompt_file（绝对路径，与内联字段互斥）。

@@ -358,9 +358,10 @@ type SubagentConfig struct {
 	DefaultTimeout       Duration                 `json:"default_timeout"`
 	MaxTimeout           Duration                 `json:"max_timeout"`
 	IdleTTL              Duration                 `json:"idle_ttl"`
-	ReviewEnabled        bool                     `json:"review_enabled"`
-	DispatchEnabled      bool                     `json:"dispatch_enabled"`
-	ReviewPrompt         string                   `json:"review_prompt"`
+	ReviewEnabled          bool                     `json:"review_enabled"`
+	DispatchEnabled        bool                     `json:"dispatch_enabled"`
+	DispatchExecModePrefer string                   `json:"dispatch_exec_mode_prefer"`
+	ReviewPrompt           string                   `json:"review_prompt"`
 	ReviewPromptFile     string                   `json:"review_prompt_file"`
 	FullReviewPrompt     string                   `json:"full_review_prompt"`
 	FullReviewPromptFile string                   `json:"full_review_prompt_file"`
@@ -531,8 +532,9 @@ func Default() *Config {
 			DefaultTimeout:  Duration{Duration: 30 * time.Minute},
 			MaxTimeout:      Duration{Duration: time.Hour},
 			IdleTTL:         Duration{Duration: time.Hour},
-			ReviewEnabled:   true,
-			DispatchEnabled: true,
+			ReviewEnabled:          true,
+			DispatchEnabled:        true,
+			DispatchExecModePrefer: "subagent",
 			ReviewHTTP: SubagentReviewHTTPConfig{
 				Enabled:         false,
 				Path:            "/v1/review",
@@ -1040,6 +1042,9 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_DISPATCH_ENABLED=%q: %w", v, err)
 		}
 		cfg.Subagent.DispatchEnabled = b
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER")); v != "" {
+		cfg.Subagent.DispatchExecModePrefer = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT")); v != "" {
 		cfg.Subagent.ReviewPrompt = v
@@ -2593,6 +2598,10 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 	}
 	if err := validateEnvVarName(s.ReviewHTTP.BearerTokenEnv, "subagent.review_http.bearer_token_env", false); err != nil {
 		return err
+	}
+	execPrefer := strings.ToLower(strings.TrimSpace(s.DispatchExecModePrefer))
+	if execPrefer != "" && execPrefer != "subagent" && execPrefer != "devcontainer" {
+		return fmt.Errorf("invalid subagent.dispatch_exec_mode_prefer %q (must be \"subagent\" or \"devcontainer\")", s.DispatchExecModePrefer)
 	}
 	for _, envName := range s.APIKeyEnvs {
 		if err := validateEnvVarName(envName, "subagent.api_key_envs", true); err != nil {

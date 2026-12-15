@@ -49,6 +49,8 @@ type RunRequest struct {
 	Model     string
 	Provider  string
 	Timeout   time.Duration
+	// ExtraEnv holds optional non-secret control-plane bridge env vars (only forwarded in ModeDispatch).
+	ExtraEnv []string
 }
 
 // PreparedCommand bundles a ready-to-start *exec.Cmd with idempotent lifecycle hooks.
@@ -448,7 +450,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		} else {
 			cmd = exec.CommandContext(ctx, e.binary, piArgs...)
 			cmd.Dir = workDir
-			cmd.Env = cmdEnv
+			cmd.Env = append(cmdEnv, req.ExtraEnv...)
 		}
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		configureCmdGroup(cmd)
@@ -549,9 +551,12 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	// Record the container-side PID via POSIX sh before `exec "$@"` replaces sh with pi
 	// (preserving stdin, stdout, stderr, and exit code under the exact same PID).
 	pidFile := "/tmp/ws-pi-" + runID + ".pid"
-	execArgs := make([]string, 0, len(piArgs)+11)
-	execArgs = append(execArgs,
-		"exec", "-i", "-w", workDir, dispatchContainer,
+	execArgs := make([]string, 0, len(piArgs)+11+len(req.ExtraEnv)*2)
+	execArgs = append(execArgs, "exec", "-i", "-w", workDir)
+	for _, kv := range req.ExtraEnv {
+		execArgs = append(execArgs, "-e", kv)
+	}
+	execArgs = append(execArgs, dispatchContainer,
 		"sh", "-c", `printf '%s\n' "$$" > "$1"; shift; exec "$@"`, "_", pidFile, e.binary,
 	)
 	execArgs = append(execArgs, piArgs...)
