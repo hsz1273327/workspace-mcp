@@ -50,6 +50,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: workspace-mcp
+    init: true
     restart: unless-stopped
     command: ["-config", "/etc/workspace-mcp/config.yaml"]
     ports:
@@ -101,7 +102,7 @@ services:
     # user: "1000:1000"
     mem_limit: 512m
     cpus: 2.0
-    pids_limit: 256
+    pids_limit: 512
     security_opt:
       - no-new-privileges:true
     healthcheck:

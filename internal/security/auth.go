@@ -278,10 +278,7 @@ func NewCFJWTVerifier(opts AuthOptions) (*CFJWTVerifier, error) {
 	if opts.JWKSRefreshInterval <= 0 {
 		opts.JWKSRefreshInterval = time.Hour
 	}
-	client := opts.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
+	client := newNoRedirectAuthClient(opts.HTTPClient)
 	nowFunc := opts.Now
 	if nowFunc == nil {
 		nowFunc = time.Now
@@ -332,10 +329,7 @@ func NewOAuthVerifier(opts OAuthOptions) (*OAuthVerifier, error) {
 	if opts.JWKSRefreshInterval <= 0 {
 		opts.JWKSRefreshInterval = time.Hour
 	}
-	client := opts.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
+	client := newNoRedirectAuthClient(opts.HTTPClient)
 	nowFunc := opts.Now
 	if nowFunc == nil {
 		nowFunc = time.Now
@@ -1264,6 +1258,21 @@ func (v *OAuthVerifier) discoverOIDCMetadata(ctx context.Context) error {
 		lastErr = errors.New("required endpoints not found in issuer discovery metadata")
 	}
 	return lastErr
+}
+
+func newNoRedirectAuthClient(base *http.Client) *http.Client {
+	var cloned http.Client
+	if base != nil {
+		cloned = *base
+	} else {
+		cloned = http.Client{Timeout: 10 * time.Second}
+	}
+	if cloned.CheckRedirect == nil {
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return errors.New("redirects are not permitted for auth metadata or JWKS requests")
+		}
+	}
+	return &cloned
 }
 
 func fetchJWKSKeys(ctx context.Context, client *http.Client, jwksURL string) (map[string]any, error) {

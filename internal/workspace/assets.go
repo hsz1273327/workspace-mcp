@@ -533,7 +533,7 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 		}
 		for i := range res.Entries {
 			res.Entries[i].Scope = "inbox"
-			if res.Entries[i].Path == outboxVirtualPrefix || strings.HasPrefix(res.Entries[i].Path, outboxVirtualPrefix+"/") {
+			if needsInboxVirtualPrefix(res.Entries[i].Path) {
 				res.Entries[i].Path = inboxVirtualPrefix + "/" + res.Entries[i].Path
 			}
 		}
@@ -566,7 +566,7 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 		}
 		for i := range inboxRes.Entries {
 			inboxRes.Entries[i].Scope = "inbox"
-			if inboxRes.Entries[i].Path == outboxVirtualPrefix || strings.HasPrefix(inboxRes.Entries[i].Path, outboxVirtualPrefix+"/") {
+			if needsInboxVirtualPrefix(inboxRes.Entries[i].Path) {
 				inboxRes.Entries[i].Path = inboxVirtualPrefix + "/" + inboxRes.Entries[i].Path
 			}
 		}
@@ -832,6 +832,13 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 		BytesCopied: written,
 		Overwritten: overwritten,
 	}, nil
+}
+
+func needsInboxVirtualPrefix(relPath string) bool {
+	return relPath == outboxVirtualPrefix ||
+		strings.HasPrefix(relPath, outboxVirtualPrefix+"/") ||
+		relPath == inboxVirtualPrefix ||
+		strings.HasPrefix(relPath, inboxVirtualPrefix+"/")
 }
 
 func splitInboxVirtualPath(raw string) (rel string, isInbox bool) {

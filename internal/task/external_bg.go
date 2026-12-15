@@ -134,7 +134,17 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		return nil, errors.New("external background task prepare callback is required")
 	}
 
-	commitBG, releaseBG, err := m.reserveBGSlot(opts.RepoRoot, nil)
+	repoRoot := strings.TrimSpace(opts.RepoRoot)
+	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
+		if repoRoot != "" && m.activeLifecycle[repoRoot] > 0 {
+			projectLabel := strings.TrimSpace(opts.Project)
+			if projectLabel == "" {
+				projectLabel = repoRoot
+			}
+			return fmt.Errorf("cannot start background task for %q while a Dev Container lifecycle operation is in progress", projectLabel)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}

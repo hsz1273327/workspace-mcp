@@ -468,9 +468,17 @@ func isWithinRoot(root, path string) bool {
 	return strings.HasPrefix(path, prefix)
 }
 
+const maxMissingSuffixSymlinkHops = 40
+
 // resolveWithMissingSuffix evaluates symlinks on the deepest existing ancestor
-// and appends any non-existent trailing path components cleanly.
+// and appends any non-existent trailing path components cleanly. Dangling symlinks
+// are followed via os.Readlink (bounded by maxMissingSuffixSymlinkHops) so targets
+// escaping the workspace root are detected by subsequent containment checks.
 func resolveWithMissingSuffix(path string) (string, error) {
+	return resolveWithMissingSuffixDepth(path, 0)
+}
+
+func resolveWithMissingSuffixDepth(path string, depth int) (string, error) {
 	cleaned := filepath.Clean(path)
 	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
 		return resolved, nil
@@ -479,6 +487,25 @@ func resolveWithMissingSuffix(path string) (string, error) {
 	var missing []string
 	cur := cleaned
 	for {
+		if info, lstatErr := os.Lstat(cur); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			if depth >= maxMissingSuffixSymlinkHops {
+				return "", errors.New("too many symlink levels")
+			}
+			target, err := os.Readlink(cur)
+			if err != nil {
+				return "", err
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			parts := make([]string, 0, len(missing)+1)
+			parts = append(parts, target)
+			for i := len(missing) - 1; i >= 0; i-- {
+				parts = append(parts, missing[i])
+			}
+			return resolveWithMissingSuffixDepth(filepath.Join(parts...), depth+1)
+		}
+
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return cleaned, nil

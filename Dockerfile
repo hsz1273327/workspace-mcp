@@ -46,7 +46,7 @@ LABEL org.opencontainers.image.title="workspace-mcp" \
       org.opencontainers.image.version="${VERSION}"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash ca-certificates gh git git-lfs libatomic1 libnss-wrapper libstdc++6 openssh-client python3 ripgrep wget \
+    && apt-get install -y --no-install-recommends bash ca-certificates gh git git-lfs libatomic1 libnss-wrapper libstdc++6 openssh-client python3 ripgrep tini wget \
     && rm -rf /var/lib/apt/lists/* /tmp/* \
     && git lfs install --system --skip-repo \
     && if [ "${GIT_SAFE_DIRECTORY_WILDCARD}" = "true" ]; then \
@@ -77,4 +77,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget --spider -q http://127.0.0.1:8080/healthz || exit 1
 
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]

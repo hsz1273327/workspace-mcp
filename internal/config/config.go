@@ -1223,6 +1223,11 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Workspace.Root) == "" {
 		return errors.New("workspace.root is required")
 	}
+	for _, rawProj := range c.Workspace.AllowedProjects {
+		if err := validateAllowedProjectEntry(rawProj); err != nil {
+			return fmt.Errorf("invalid workspace.allowed_projects entry %q: %w", rawProj, err)
+		}
+	}
 	for _, allowedHost := range c.Workspace.AllowedCloneHosts {
 		if err := validateAllowedHost(allowedHost); err != nil {
 			return fmt.Errorf("invalid workspace.allowed_clone_hosts entry %q: %w", allowedHost, err)
