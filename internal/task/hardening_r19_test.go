@@ -25,7 +25,7 @@ func TestStartExternalBGRejectsDuringActiveLifecycleR19(t *testing.T) {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
 	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
-	mgr := NewManager(router, guard, nil, nil, Limits{
+	mgr := NewManager(guard, router, nil, Limits{
 		MaxBGTasks:       4,
 		DefaultBGTimeout: 30 * time.Second,
 		MaxBGTimeout:     60 * time.Second,

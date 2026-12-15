@@ -48,12 +48,12 @@ func TestSharedAssetsInboxPrefixAvoidsInboxShadowingR19(t *testing.T) {
 		}
 	}
 
-	imp, err := svc.ImportAssetFromShared(inboxDir, outboxDir, "inbox/inbox/nested.txt", "github.com/acme/demo", "dest/nested.txt", true, 1024*1024)
+	imp, err := svc.ImportAssetFromShared(inboxDir, outboxDir, "inbox/inbox/nested.txt", "github.com/acme/demo/dest/nested.txt", 1024*1024, true)
 	if err != nil {
 		t.Fatalf("ImportAssetFromShared(inbox/inbox/nested.txt): %v", err)
 	}
-	if imp.SourceScope != "inbox" {
-		t.Fatalf("expected source scope inbox, got %q", imp.SourceScope)
+	if imp.BytesCopied != int64(len("from-real-inbox-subdir")) {
+		t.Fatalf("expected %d bytes copied, got %d", len("from-real-inbox-subdir"), imp.BytesCopied)
 	}
 	got, err := os.ReadFile(filepath.Join(repoRoot, "dest", "nested.txt"))
 	if err != nil {
