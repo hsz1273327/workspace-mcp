@@ -14,7 +14,7 @@
 - **可插拔外挂子代理（`pi`）：代码审查与纯异步任务派发（`review_code`、`dispatch_subagent` 与可选 `POST /v1/review`）**：按需开启 `subagent.enabled: true` 即可在 `docker`（DinD 托管容器）或 `direct` 模式下外挂 [`pi`](https://github.com/earendil-works/pi) 子代理，不污染默认基础镜像。条件注册两个受独立 RBAC 默认拒绝开关控制的 MCP 工具：只读审查 `review_code`（`allow_subagent_review`，支持 `diff` 差异审查与 `full` 全量/子树审计、独立 detached git worktree 隔离与可自定义审查 Prompt）与纯异步写入型派发 `dispatch_subagent`（`allow_subagent_dispatch`，永不阻塞会话、支持 `title` 语义标签、`session_id` 会话续跑、`subagent.roles` 多角色异构模型路由与三层硬防越权 + 越界改动自动快照回滚、可选 `subagent.dispatch_exec_mode_prefer: "devcontainer"` 控制面隔离桥接将编译/测试路由至目标仓库 DevContainer 且零凭据泄漏与 fail-closed 防降级，并在任务完成时解析 `pi --mode json` 生成结构化摘要写入 `bg_task(action="wait")` 与完成邮件通知）；并可按需单独开启面向 CI 的 `POST /v1/review` HTTP 接口（默认关闭、独立常量时间 Bearer 鉴权，绝不暴露 HTTP 任务派发接口）。
 - **配置外置（Configuration Over Code）**：所有路径映射、主机别名、运行环境路由策略、超时限制、素材收件箱、邮件通知与鉴权参数均通过配置文件和环境变量注入，仓库内仅保留脱敏模板（`config.example.yaml`、`docker-compose.example.yml`、`.env.example`）。
 - **多层安全边界**：支持 `server.allowed_hosts` 全路由 Host 头白名单防 DNS Rebinding，并支持 `server.trusted_proxies` / `server.client_ip_header`（如 `CF-Connecting-IP`）在反向代理与 Cloudflare Tunnel 后按真实客户端 IP 精准限流，强制内置 OAuth 签名密钥 >= 32 字节、`/tasks` 看板逐请求 CSP Nonce 与登出 CSRF 防护，以及 `POST /v1/review` 并发与限流保护；所有文件与工作目录访问严格限制在允许的工作区根目录与白名单内；控制面专用 CLI（`run_control_cli`）受可配置白名单/黑名单策略、可选跨语言本地 `git commit` 静态门禁（`execution.control_cli.git_commit_policy`）及统一工作流工具 `forge_workflow` 约束（覆盖模板化 `create_milestone`、`create_issue`、带控制面真实证据校验的 `check_item`、`verify_gate`、中英双语模板 `create_release` 以及可选 `execution.control_cli.forge_workflow.pr_gate_enabled` 在 `gh`/`tea` 发起或合并 PR 前拦截未清零检查点）并复用挂载至 `/home/workspace/` 的宿主机 `git`/`gh`/`tea` 凭据（跨平台挂载路径见 [部署指南](docs/deployment-and-resources.md)），`run_bash`/`start_bg` 禁止直接调用 `gh`/`tea`；输出自动截断落盘并防敏感环境变量泄漏。
-- **同步、后台与长任务自动唤醒**：支持有界同步命令执行（默认 `30s`、默认硬上限 `45s`）、基于 `start_bg` 与 `bg_task(action="list" | "wait" | "kill")` 的进程组（Process Group）级后台任务管理（`wait_timeout_sec=0` 等价即时轮询，默认自动清洗 ANSI 转义与 `\r` 进度条）、任务历史与过期日志自动清理，以及可同时启用的 SMTP 完成邮件通知（配合 Gemini 邮件触发器自动唤醒）、HTTP Webhook 完成通知（`notifications.webhook`，支持可选 Bearer 鉴权与 HMAC-SHA256 签名，经 `MultiNotifier` 并发分发），以及内置零外部 CDN 的 `/tasks` 异步任务状态看板（`server.tasks_ui_enabled: true`，使用 `client_id` + 管理员密码登录，支持浏览器桌面完成提醒与可配 `execution.bg_task_retention` 默认 `48h` 保留）。
+- **同步、后台、控制面自观测与长任务自动唤醒**：支持有界同步命令执行（默认 `30s`、默认硬上限 `45s`）、基于 `start_bg` 与 `bg_task(action="list" | "wait" | "kill")` 的进程组（Process Group）级后台任务管理（`wait_timeout_sec=0` 等价即时轮询，默认自动清洗 ANSI 转义与 `\r` 进度条）、基于 `runtime_ops(action="diagnostics" | "gc")` 的远程只读自观测与白名单安全回收（cgroup v2/v1 水位、goroutine/僵尸进程、孤儿 review worktree、sidecar 健康摘要，默认 `dry_run: true` 且严守 `activeLifecycle` 锁与写权限 RBAC）、任务历史与过期日志自动清理，以及可同时启用的 SMTP 完成邮件通知（配合 Gemini 邮件触发器自动唤醒）、HTTP Webhook 完成通知（`notifications.webhook`，支持可选 Bearer 鉴权与 HMAC-SHA256 签名，经 `MultiNotifier` 并发分发），以及内置零外部 CDN 的 `/tasks` 异步任务状态看板（`server.tasks_ui_enabled: true`，使用 `client_id` + 管理员密码登录，支持浏览器桌面完成提醒与可配 `execution.bg_task_retention` 默认 `48h` 保留）。
 
 ## 目录结构
 
@@ -28,7 +28,7 @@
 │   └── docker-release.yaml         # Release 触发的多架构容器镜像发布（GHCR + 可选 Docker Hub）
 ├── cmd/workspace-mcp/              # 服务入口、鉴权装配、定期清理循环与优雅退出
 ├── docs/
-│   ├── architecture.md             # 架构设计、安全边界与工具参数速查表（15 个常驻 + 可选 shared_assets、预览与子代理工具）
+│   ├── architecture.md             # 架构设计、安全边界与工具参数速查表（16 个常驻 + 可选 shared_assets、预览与子代理工具）
 │   └── deployment-and-resources.md # 资源占用预估、内置与第三方 OAuth 接入、Docker Compose（DinD/rclone/Valkey）与 systemd 指南
 ├── internal/
 │   ├── config/                     # 外置配置加载、环境变量覆盖与启动校验

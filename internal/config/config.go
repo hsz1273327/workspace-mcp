@@ -2249,6 +2249,7 @@ var validRBACToolNames = map[string]struct{}{
 	"forge_workflow":       {},
 	"start_bg":             {},
 	"bg_task":              {},
+	"runtime_ops":          {},
 	"review_code":          {},
 	"dispatch_subagent":    {},
 }
@@ -2263,6 +2264,7 @@ var readOnlyRBACToolNames = map[string]struct{}{
 	"git_status":          {},
 	"shared_assets":       {},
 	"bg_task":             {},
+	"runtime_ops":         {},
 	"review_code":         {},
 }
 

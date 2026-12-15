@@ -201,6 +201,13 @@ type BGTaskInput struct {
 	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false, for action=wait)"`
 }
 
+// RuntimeOpsInput is the input schema for runtime_ops.
+type RuntimeOpsInput struct {
+	Action string   `json:"action" jsonschema:"Runtime operations action: diagnostics (read-only cgroup, goroutine, zombie, storage, and sidecar health summary) or gc (whitelisted safe garbage collection; requires write capability)"`
+	DryRun *bool    `json:"dry_run,omitempty" jsonschema:"For action=gc: preview reclaimable items without deleting (default true; pass false to execute cleanup)"`
+	Scopes []string `json:"scopes,omitempty" jsonschema:"For action=gc: whitelisted scopes to clean (idle_devcontainers, orphan_review_worktrees, expired_logs, docker_dangling; defaults to first three)"`
+}
+
 // NewServer constructs an official MCP Go SDK server with all workspace-mcp tools registered.
 func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	if deps.Workspace == nil || deps.Tasks == nil {
@@ -924,6 +931,45 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 		default:
 			return nil, nil, fmt.Errorf("invalid bg_task action %q (must be list, wait, or kill)", in.Action)
+		}
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "runtime_ops",
+		Description: "Remote control-plane self-observability and safe whitelisted garbage collection. Use action=diagnostics (read-only) to inspect cgroup v2/v1 PIDs/CPU/memory watermarks, goroutines, zombies, task logs, orphan review worktrees, and sidecar health. Use action=gc (write-gated, dry_run defaults to true) to preview or reclaim idle_devcontainers, orphan_review_worktrees, expired_logs, or docker_dangling.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RuntimeOpsInput) (*sdkmcp.CallToolResult, any, error) {
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		switch action {
+		case "diagnostics":
+			opts := task.DiagnosticsOptions{
+				HasRcloneSync: strings.TrimSpace(assetsCfg.SyncURL) != "" || strings.TrimSpace(assetsCfg.OutboxSyncURL) != "",
+			}
+			if deps.Preview != nil {
+				opts.CheckPreview = deps.Preview.Ping
+			}
+			res := deps.Tasks.CollectRuntimeDiagnostics(ctx, opts)
+			return jsonToolResult(res)
+
+		case "gc":
+			if err := authorizeWriteAction(ctx, authz, "runtime_ops(action=gc)"); err != nil {
+				return nil, nil, err
+			}
+			dryRun := true
+			if in.DryRun != nil {
+				dryRun = *in.DryRun
+			}
+			var idleTTL time.Duration
+			if deps.Config != nil {
+				idleTTL = deps.Config.Runtime.DevContainerIdleTTL.Duration
+			}
+			res, err := deps.Tasks.RunRuntimeGC(ctx, in.Scopes, dryRun, idleTTL)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(res)
+
+		default:
+			return nil, nil, fmt.Errorf("invalid runtime_ops action %q (must be diagnostics or gc)", in.Action)
 		}
 	})
 

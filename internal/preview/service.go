@@ -121,6 +121,11 @@ func (s *Service) MaxFileBytes() int64 {
 	return s.maxFileBytes
 }
 
+// Ping checks connectivity to the backing preview Store.
+func (s *Service) Ping(ctx context.Context) error {
+	return s.store.Ping(ctx)
+}
+
 // Create stores data in the backing Store with a bounded TTL and returns a signed preview URL.
 func (s *Service) Create(ctx context.Context, filename string, data []byte, ttl time.Duration, clientID, source string) (CreateResult, error) {
 	if len(data) == 0 {
