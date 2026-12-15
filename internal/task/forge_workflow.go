@@ -1,0 +1,949 @@
+package task
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+const (
+	ForgePlatformGitHub = "github"
+	ForgePlatformGitea  = "gitea"
+
+	defaultWorkflowTemplateDir = ".workspace-mcp/templates"
+	maxWorkflowTemplateBytes   = 64 * 1024
+)
+
+// ForgeWorkflowPolicy configures the forge_workflow engine and PR gate.
+type ForgeWorkflowPolicy struct {
+	PRGateEnabled  bool
+	ExemptPrefixes []string
+	TemplateDir    string
+}
+
+// WorkflowCheckpointInput defines one structured checkpoint item for create_issue.
+type WorkflowCheckpointInput struct {
+	Kind string `json:"kind"` // research, dev, test, docs, review
+	Text string `json:"text"`
+}
+
+// ReleaseNotesLang holds the 4 standardized release note sections for one language.
+type ReleaseNotesLang struct {
+	BehaviorChanges []string `json:"behavior_changes,omitempty"`
+	NewFeatures     []string `json:"new_features,omitempty"`
+	BugFixes        []string `json:"bug_fixes,omitempty"`
+	Improvements    []string `json:"improvements,omitempty"`
+}
+
+// ForgeWorkflowRequest is the unified request for Manager.RunForgeWorkflow.
+type ForgeWorkflowRequest struct {
+	Action string
+	WorkDir string
+	Project string
+	Platform string // optional: "github" | "gitea" (auto-detected if empty)
+
+	// create_milestone / create_issue / create_release
+	Title       string
+	Description string
+	DueOn       string // YYYY-MM-DD (milestone)
+
+	// create_issue
+	Background  string
+	Scope       string
+	Invariants  string
+	Checkpoints []WorkflowCheckpointInput
+	Milestone   string
+	Labels      []string
+
+	// check_item / verify_gate
+	IssueNumber int
+	ItemIndex   int    // 1-based checkpoint index
+	ItemMatch   string // substring match if ItemIndex == 0
+	EvidenceID  string
+	Note        string
+
+	// create_release
+	Tag        string
+	Target     string
+	Draft      bool
+	Prerelease bool
+	DryRun     bool
+	ZH         *ReleaseNotesLang
+	EN         *ReleaseNotesLang
+}
+
+// ForgeWorkflowResult is returned by Manager.RunForgeWorkflow.
+type ForgeWorkflowResult struct {
+	Action          string               `json:"action"`
+	Platform        string               `json:"platform"`
+	Project         string               `json:"project"`
+	DryRun          bool                 `json:"dry_run,omitempty"`
+	RenderedBody    string               `json:"rendered_body,omitempty"`
+	CLIOutput       string               `json:"cli_output,omitempty"`
+	IssueNumber     int                  `json:"issue_number,omitempty"`
+	VerifiedEvidence string              `json:"verified_evidence,omitempty"`
+	Gate            *WorkflowGateResult  `json:"gate,omitempty"`
+}
+
+// WorkflowCheckpointState represents a parsed checkpoint line from an Issue body.
+type WorkflowCheckpointState struct {
+	Index    int    `json:"index"`
+	Kind     string `json:"kind"`
+	Checked  bool   `json:"checked"`
+	Text     string `json:"text"`
+	Evidence string `json:"evidence,omitempty"`
+}
+
+// WorkflowGateResult reports checkpoint completion and evidence verification for an Issue.
+type WorkflowGateResult struct {
+	Passed          bool                      `json:"passed"`
+	IssueNumber     int                       `json:"issue_number"`
+	TotalItems      int                       `json:"total_items"`
+	CompletedItems  int                       `json:"completed_items"`
+	MissingItems    []string                  `json:"missing_items,omitempty"`
+	MissingEvidence []string                  `json:"missing_evidence,omitempty"`
+	Checkpoints     []WorkflowCheckpointState `json:"checkpoints,omitempty"`
+}
+
+var (
+	validCheckpointKinds = map[string]struct{}{
+		"research": {},
+		"dev":      {},
+		"test":     {},
+		"docs":     {},
+		"review":   {},
+	}
+	checkpointLineRe = regexp.MustCompile(`^-\s*\[([ xX])\]\s*\[([a-zA-Z]+)\]\s*(.+)$`)
+	evidenceTagRe    = regexp.MustCompile(`\(evidence:\s*([^)]+)\)\s*$`)
+	issueLinkRe      = regexp.MustCompile(`(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b`)
+	semverTagRe      = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+)
+
+// RenderIssueBody validates structured fields and renders the standardized issue Markdown,
+// honoring an optional repo-local template under <template_dir>/issue.md (read via os.OpenRoot).
+func RenderIssueBody(repoRoot, templateDir string, req ForgeWorkflowRequest) (string, error) {
+	if strings.TrimSpace(req.Title) == "" {
+		return "", errors.New("create_issue requires non-empty title")
+	}
+	if strings.TrimSpace(req.Background) == "" {
+		return "", errors.New("create_issue requires non-empty background")
+	}
+	if strings.TrimSpace(req.Scope) == "" {
+		return "", errors.New("create_issue requires non-empty scope")
+	}
+	if len(req.Checkpoints) == 0 {
+		return "", errors.New("create_issue requires at least one structured checkpoint")
+	}
+
+	var cpLines []string
+	for i, cp := range req.Checkpoints {
+		kind := strings.ToLower(strings.TrimSpace(cp.Kind))
+		if _, ok := validCheckpointKinds[kind]; !ok {
+			return "", fmt.Errorf("checkpoint %d has invalid kind %q (must be research, dev, test, docs, or review)", i+1, cp.Kind)
+		}
+		text := strings.TrimSpace(cp.Text)
+		if text == "" {
+			return "", fmt.Errorf("checkpoint %d text cannot be empty", i+1)
+		}
+		cpLines = append(cpLines, fmt.Sprintf("- [ ] [%s] %s", kind, text))
+	}
+	checkpointsBlock := strings.Join(cpLines, "\n")
+	invariants := strings.TrimSpace(req.Invariants)
+	if invariants == "" {
+		invariants = "- Follow workspace-mcp security boundaries and bilingual documentation alignment."
+	}
+
+	if tpl := loadRepoIssueTemplate(repoRoot, templateDir); tpl != "" {
+		repl := strings.NewReplacer(
+			"{{title}}", strings.TrimSpace(req.Title),
+			"{{background}}", strings.TrimSpace(req.Background),
+			"{{scope}}", strings.TrimSpace(req.Scope),
+			"{{invariants}}", invariants,
+			"{{checkpoints}}", checkpointsBlock,
+		)
+		rendered := repl.Replace(tpl)
+		if !strings.Contains(rendered, "## 检查点 / Checkpoints") {
+			rendered = strings.TrimRight(rendered, "\n") + "\n\n## 检查点 / Checkpoints\n\n" + checkpointsBlock + "\n"
+		}
+		return rendered, nil
+	}
+
+	var b strings.Builder
+	b.WriteString("## 背景 / Background\n\n")
+	b.WriteString(strings.TrimSpace(req.Background))
+	b.WriteString("\n\n## 目标与方案 / Proposed Scope\n\n")
+	b.WriteString(strings.TrimSpace(req.Scope))
+	b.WriteString("\n\n## 安全与工程边界 / Invariants\n\n")
+	b.WriteString(invariants)
+	b.WriteString("\n\n## 检查点 / Checkpoints\n\n")
+	b.WriteString(checkpointsBlock)
+	b.WriteString("\n")
+	return b.String(), nil
+}
+
+func loadRepoIssueTemplate(repoRoot, templateDir string) string {
+	if strings.TrimSpace(repoRoot) == "" {
+		return ""
+	}
+	dir := strings.TrimSpace(templateDir)
+	if dir == "" {
+		dir = defaultWorkflowTemplateDir
+	}
+	dir = strings.Trim(filepath.ToSlash(dir), "/")
+	if dir == "" || strings.HasPrefix(dir, "/") || strings.Contains(dir, "..") {
+		return ""
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+	f, err := root.Open(dir + "/issue.md")
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxWorkflowTemplateBytes))
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+// RenderBilingualReleaseNotes validates both Chinese and English sections and renders
+// the fixed bilingual Release Notes Markdown template.
+func RenderBilingualReleaseNotes(tag, title string, zh, en *ReleaseNotesLang) (string, error) {
+	if !semverTagRe.MatchString(strings.TrimSpace(tag)) {
+		return "", fmt.Errorf("invalid release tag %q (expected semver tag like v0.5.0)", tag)
+	}
+	if strings.TrimSpace(title) == "" {
+		return "", errors.New("create_release requires non-empty title")
+	}
+	if zh == nil || !hasAnyReleaseItem(zh) {
+		return "", errors.New("create_release requires non-empty Chinese (zh) release notes")
+	}
+	if en == nil || !hasAnyReleaseItem(en) {
+		return "", errors.New("create_release requires non-empty English (en) release notes")
+	}
+
+	var b strings.Builder
+	b.WriteString("## 简体中文\n\n")
+	writeReleaseSection(&b, "### 行为变更 / Breaking Changes", zh.BehaviorChanges)
+	writeReleaseSection(&b, "### 新增功能", zh.NewFeatures)
+	writeReleaseSection(&b, "### 问题修复", zh.BugFixes)
+	writeReleaseSection(&b, "### 改进优化", zh.Improvements)
+
+	b.WriteString("---\n\n## English\n\n")
+	writeReleaseSection(&b, "### Behavior Changes / Breaking Changes", en.BehaviorChanges)
+	writeReleaseSection(&b, "### New Features", en.NewFeatures)
+	writeReleaseSection(&b, "### Bug Fixes", en.BugFixes)
+	writeReleaseSection(&b, "### Improvements", en.Improvements)
+
+	return strings.TrimRight(b.String(), "\n") + "\n", nil
+}
+
+func hasAnyReleaseItem(sec *ReleaseNotesLang) bool {
+	if sec == nil {
+		return false
+	}
+	for _, list := range [][]string{sec.BehaviorChanges, sec.NewFeatures, sec.BugFixes, sec.Improvements} {
+		for _, item := range list {
+			if strings.TrimSpace(item) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func writeReleaseSection(b *strings.Builder, heading string, items []string) {
+	var clean []string
+	for _, it := range items {
+		if t := strings.TrimSpace(it); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) == 0 {
+		return
+	}
+	b.WriteString(heading)
+	b.WriteString("\n\n")
+	for _, it := range clean {
+		b.WriteString("- ")
+		b.WriteString(it)
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+}
+
+// ParseIssueCheckpoints extracts standardized checkpoint items from an Issue body.
+func ParseIssueCheckpoints(body string) []WorkflowCheckpointState {
+	var items []WorkflowCheckpointState
+	idx := 0
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		m := checkpointLineRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		kind := strings.ToLower(m[2])
+		if _, ok := validCheckpointKinds[kind]; !ok {
+			continue
+		}
+		idx++
+		checked := m[1] == "x" || m[1] == "X"
+		text := strings.TrimSpace(m[3])
+		evidence := ""
+		if em := evidenceTagRe.FindStringSubmatch(text); em != nil {
+			evidence = strings.TrimSpace(em[1])
+			text = strings.TrimSpace(text[:len(text)-len(em[0])])
+		}
+		items = append(items, WorkflowCheckpointState{
+			Index:    idx,
+			Kind:     kind,
+			Checked:  checked,
+			Text:     text,
+			Evidence: evidence,
+		})
+	}
+	return items
+}
+
+// EvaluateWorkflowGate checks whether all parsed checkpoints are completed and carry evidence.
+func EvaluateWorkflowGate(issueNumber int, body string) *WorkflowGateResult {
+	cps := ParseIssueCheckpoints(body)
+	res := &WorkflowGateResult{
+		IssueNumber: issueNumber,
+		TotalItems:  len(cps),
+		Checkpoints: cps,
+	}
+	if len(cps) == 0 {
+		res.Passed = false
+		res.MissingItems = []string{"issue body contains no standardized checkpoints (- [ ] [research|dev|test|docs|review] ...)"}
+		return res
+	}
+	for _, cp := range cps {
+		if cp.Checked {
+			res.CompletedItems++
+		} else {
+			res.MissingItems = append(res.MissingItems, fmt.Sprintf("#%d [%s] %s", cp.Index, cp.Kind, cp.Text))
+		}
+		if cp.Checked && (cp.Kind == "review" || cp.Kind == "test" || cp.Kind == "docs") && cp.Evidence == "" {
+			res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (missing verified evidence)", cp.Index, cp.Kind, cp.Text))
+		}
+	}
+	res.Passed = len(res.MissingItems) == 0 && len(res.MissingEvidence) == 0
+	return res
+}
+
+// ApplyCheckpointUpdate marks the matched checkpoint as [x] with verified evidence tag.
+func ApplyCheckpointUpdate(body string, itemIndex int, itemMatch, verifiedEvidence string) (string, WorkflowCheckpointState, error) {
+	lines := strings.Split(body, "\n")
+	curIdx := 0
+	matchedLine := -1
+	var matchedState WorkflowCheckpointState
+
+	for i, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		m := checkpointLineRe.FindStringSubmatch(trimmed)
+		if m == nil {
+			continue
+		}
+		kind := strings.ToLower(m[2])
+		if _, ok := validCheckpointKinds[kind]; !ok {
+			continue
+		}
+		curIdx++
+		text := strings.TrimSpace(m[3])
+		if em := evidenceTagRe.FindStringSubmatch(text); em != nil {
+			text = strings.TrimSpace(text[:len(text)-len(em[0])])
+		}
+		isMatch := false
+		if itemIndex > 0 && curIdx == itemIndex {
+			isMatch = true
+		} else if itemIndex <= 0 && itemMatch != "" && strings.Contains(strings.ToLower(text), strings.ToLower(strings.TrimSpace(itemMatch))) {
+			isMatch = true
+		}
+		if isMatch {
+			matchedLine = i
+			matchedState = WorkflowCheckpointState{
+				Index:    curIdx,
+				Kind:     kind,
+				Checked:  true,
+				Text:     text,
+				Evidence: verifiedEvidence,
+			}
+			break
+		}
+	}
+
+	if matchedLine < 0 {
+		return "", WorkflowCheckpointState{}, fmt.Errorf("checkpoint not found (item_index=%d item_match=%q)", itemIndex, itemMatch)
+	}
+
+	lines[matchedLine] = fmt.Sprintf("- [x] [%s] %s (evidence: %s)", matchedState.Kind, matchedState.Text, verifiedEvidence)
+	return strings.Join(lines, "\n"), matchedState, nil
+}
+
+// RunForgeWorkflow executes a unified template-enforced workflow action over gh (GitHub) or tea (Gitea).
+func (m *Manager) RunForgeWorkflow(ctx context.Context, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
+	resolvedDir, err := m.guard.ResolveDir(req.WorkDir)
+	if err != nil {
+		return nil, err
+	}
+	project, err := m.resolveCanonicalProject(req.Project, req.WorkDir, resolvedDir)
+	if err != nil {
+		return nil, err
+	}
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
+	platform, err := m.detectForgePlatform(project, req.Platform)
+	if err != nil {
+		return nil, err
+	}
+
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "create_milestone":
+		return m.workflowCreateMilestone(ctx, project, resolvedDir, platform, req)
+	case "create_issue":
+		return m.workflowCreateIssue(ctx, project, repoRoot, resolvedDir, platform, req)
+	case "check_item":
+		return m.workflowCheckItem(ctx, project, repoRoot, resolvedDir, platform, req)
+	case "verify_gate":
+		return m.workflowVerifyGate(ctx, project, resolvedDir, platform, req)
+	case "create_release":
+		return m.workflowCreateRelease(ctx, project, resolvedDir, platform, req)
+	default:
+		return nil, fmt.Errorf("invalid forge_workflow action %q (must be create_milestone, create_issue, check_item, verify_gate, or create_release)", req.Action)
+	}
+}
+
+func (m *Manager) detectForgePlatform(project, explicit string) (string, error) {
+	if p := strings.ToLower(strings.TrimSpace(explicit)); p != "" {
+		switch p {
+		case ForgePlatformGitHub, ForgePlatformGitea:
+			return p, nil
+		default:
+			return "", fmt.Errorf("invalid platform %q (must be github or gitea)", explicit)
+		}
+	}
+	host := strings.ToLower(extractHostFromProjectID(project))
+	if host == "github.com" || strings.HasSuffix(host, ".github.com") {
+		return ForgePlatformGitHub, nil
+	}
+	if strings.Contains(host, "gitea") {
+		return ForgePlatformGitea, nil
+	}
+	return ForgePlatformGitHub, nil
+}
+
+func splitOwnerRepo(project string) (string, string, error) {
+	parts := strings.Split(strings.Trim(filepath.ToSlash(strings.TrimSpace(project)), "/"), "/")
+	if len(parts) < 3 {
+		return "", "", fmt.Errorf("cannot derive owner/repo from project %q", project)
+	}
+	return parts[1], parts[2], nil
+}
+
+func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
+	title := strings.TrimSpace(req.Title)
+	desc := strings.TrimSpace(req.Description)
+	if title == "" {
+		return nil, errors.New("create_milestone requires non-empty title")
+	}
+	if desc == "" {
+		return nil, errors.New("create_milestone requires non-empty description")
+	}
+	dueOn := strings.TrimSpace(req.DueOn)
+	if dueOn != "" {
+		if _, err := time.Parse("2006-01-02", dueOn); err != nil {
+			return nil, fmt.Errorf("invalid due_on %q (expected YYYY-MM-DD)", dueOn)
+		}
+	}
+
+	var cli string
+	var args []string
+	if platform == ForgePlatformGitHub {
+		owner, repo, err := splitOwnerRepo(project)
+		if err != nil {
+			return nil, err
+		}
+		cli = "gh"
+		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones", owner, repo), "-X", "POST", "-f", "title=" + title, "-f", "description=" + desc}
+		if dueOn != "" {
+			args = append(args, "-f", "due_on="+dueOn+"T23:59:59Z")
+		}
+	} else {
+		cli = "tea"
+		args = []string{"milestones", "create", "--title", title, "--description", desc}
+		if dueOn != "" {
+			args = append(args, "--deadline", dueOn)
+		}
+	}
+
+	res, err := m.RunControlCLI(ctx, project, resolvedDir, cli, args, 0)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("%s create_milestone failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+	}
+	return &ForgeWorkflowResult{
+		Action:    "create_milestone",
+		Platform:  platform,
+		Project:   project,
+		CLIOutput: strings.TrimSpace(res.Output),
+	}, nil
+}
+
+func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
+	body, err := RenderIssueBody(repoRoot, m.controlPolicy.forgeWorkflow.TemplateDir, req)
+	if err != nil {
+		return nil, err
+	}
+	if req.DryRun {
+		return &ForgeWorkflowResult{
+			Action:       "create_issue",
+			Platform:     platform,
+			Project:      project,
+			DryRun:       true,
+			RenderedBody: body,
+		}, nil
+	}
+
+	var cli string
+	var args []string
+	if platform == ForgePlatformGitHub {
+		cli = "gh"
+		args = []string{"issue", "create", "--title", strings.TrimSpace(req.Title), "--body", body}
+		if ms := strings.TrimSpace(req.Milestone); ms != "" {
+			args = append(args, "--milestone", ms)
+		}
+		for _, lbl := range req.Labels {
+			if t := strings.TrimSpace(lbl); t != "" {
+				args = append(args, "--label", t)
+			}
+		}
+	} else {
+		cli = "tea"
+		args = []string{"issues", "create", "--title", strings.TrimSpace(req.Title), "--description", body}
+		if ms := strings.TrimSpace(req.Milestone); ms != "" {
+			args = append(args, "--milestone", ms)
+		}
+		if len(req.Labels) > 0 {
+			var clean []string
+			for _, lbl := range req.Labels {
+				if t := strings.TrimSpace(lbl); t != "" {
+					clean = append(clean, t)
+				}
+			}
+			if len(clean) > 0 {
+				args = append(args, "--labels", strings.Join(clean, ","))
+			}
+		}
+	}
+
+	res, err := m.RunControlCLI(ctx, project, resolvedDir, cli, args, 0)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("%s create_issue failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+	}
+	return &ForgeWorkflowResult{
+		Action:       "create_issue",
+		Platform:     platform,
+		Project:      project,
+		RenderedBody: body,
+		CLIOutput:    strings.TrimSpace(res.Output),
+	}, nil
+}
+
+func (m *Manager) workflowCheckItem(ctx context.Context, project, repoRoot, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
+	if req.IssueNumber <= 0 {
+		return nil, errors.New("check_item requires positive issue_number")
+	}
+	if req.ItemIndex <= 0 && strings.TrimSpace(req.ItemMatch) == "" {
+		return nil, errors.New("check_item requires item_index (1-based) or item_match")
+	}
+
+	body, err := m.fetchIssueBody(ctx, project, resolvedDir, platform, req.IssueNumber)
+	if err != nil {
+		return nil, err
+	}
+
+	// Find target checkpoint first so we know its [kind] before verifying evidence.
+	cps := ParseIssueCheckpoints(body)
+	var target *WorkflowCheckpointState
+	for i := range cps {
+		cp := &cps[i]
+		if req.ItemIndex > 0 && cp.Index == req.ItemIndex {
+			target = cp
+			break
+		}
+		if req.ItemIndex <= 0 && strings.Contains(strings.ToLower(cp.Text), strings.ToLower(strings.TrimSpace(req.ItemMatch))) {
+			target = cp
+			break
+		}
+	}
+	if target == nil {
+		return nil, fmt.Errorf("checkpoint not found in issue #%d (item_index=%d item_match=%q)", req.IssueNumber, req.ItemIndex, req.ItemMatch)
+	}
+
+	verifiedEvidence, err := m.verifyCheckpointEvidence(ctx, project, repoRoot, resolvedDir, target.Kind, req.EvidenceID, req.Note)
+	if err != nil {
+		return nil, fmt.Errorf("cannot check [%s] item #%d without valid control-plane evidence: %w", target.Kind, target.Index, err)
+	}
+
+	updatedBody, _, err := ApplyCheckpointUpdate(body, target.Index, "", verifiedEvidence)
+	if err != nil {
+		return nil, err
+	}
+
+	var cli string
+	var args []string
+	if platform == ForgePlatformGitHub {
+		cli = "gh"
+		args = []string{"issue", "edit", strconv.Itoa(req.IssueNumber), "--body", updatedBody}
+	} else {
+		cli = "tea"
+		args = []string{"issues", "edit", strconv.Itoa(req.IssueNumber), "--description", updatedBody}
+	}
+	res, err := m.RunControlCLI(ctx, project, resolvedDir, cli, args, 0)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("%s check_item edit failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+	}
+
+	gate := EvaluateWorkflowGate(req.IssueNumber, updatedBody)
+	return &ForgeWorkflowResult{
+		Action:           "check_item",
+		Platform:         platform,
+		Project:          project,
+		IssueNumber:      req.IssueNumber,
+		VerifiedEvidence: verifiedEvidence,
+		Gate:             gate,
+		CLIOutput:        strings.TrimSpace(res.Output),
+	}, nil
+}
+
+func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoot, resolvedDir, kind, evidenceID, note string) (string, error) {
+	evID := strings.TrimSpace(evidenceID)
+	noteClean := strings.TrimSpace(note)
+	normProj := strings.Trim(filepath.ToSlash(strings.TrimSpace(project)), "/")
+
+	switch kind {
+	case "review":
+		// Require a real completed rev-* task in this Manager for this project.
+		tasks := m.ListBG()
+		for _, t := range tasks {
+			if !strings.HasPrefix(t.ID, "rev-") {
+				continue
+			}
+			if strings.Trim(filepath.ToSlash(t.Project), "/") != normProj {
+				continue
+			}
+			if evID != "" && t.ID != evID {
+				continue
+			}
+			if t.Status == BGStatusCompleted && t.ExitCode == 0 {
+				return t.ID, nil
+			}
+		}
+		if evID != "" {
+			return "", fmt.Errorf("no completed review_code task %q found for project %q", evID, project)
+		}
+		return "", fmt.Errorf("no completed review_code (rev-*) record found for project %q; run review_code first", project)
+
+	case "test":
+		// Require a real completed bg task (non-rev) for this project.
+		tasks := m.ListBG()
+		for _, t := range tasks {
+			if strings.HasPrefix(t.ID, "rev-") {
+				continue
+			}
+			if strings.Trim(filepath.ToSlash(t.Project), "/") != normProj {
+				continue
+			}
+			if evID != "" && t.ID != evID {
+				continue
+			}
+			if t.Status == BGStatusCompleted && t.ExitCode == 0 {
+				return t.ID, nil
+			}
+		}
+		if evID != "" {
+			return "", fmt.Errorf("no passing background test task %q found for project %q", evID, project)
+		}
+		return "", fmt.Errorf("no passing background test task record found for project %q; run tests via start_bg first", project)
+
+	case "docs":
+		// Link with #129 bilingual parity & top-link checks on staged/modified docs.
+		cmdEnv := setEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
+		staged, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
+		if err != nil {
+			return "", fmt.Errorf("inspect staged files for docs check: %w", err)
+		}
+		if len(staged) > 0 {
+			tmpPolicy := m.controlPolicy.gitCommitPolicy
+			tmpPolicy.Enabled = true
+			if err := m.evaluateGitCommitPolicyWithOverride(ctx, repoRoot, resolvedDir, project, []string{"commit", "-m", "docs check"}, cmdEnv, tmpPolicy); err != nil {
+				return "", err
+			}
+		}
+		if evID != "" {
+			return "docs-verified:" + evID, nil
+		}
+		return "docs-verified", nil
+
+	default:
+		// research / dev
+		if evID != "" {
+			return evID, nil
+		}
+		if noteClean != "" {
+			return noteClean, nil
+		}
+		return "", fmt.Errorf("provide evidence_id or note to record traceable evidence for [%s]", kind)
+	}
+}
+
+func (m *Manager) workflowVerifyGate(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
+	if req.IssueNumber <= 0 {
+		return nil, errors.New("verify_gate requires positive issue_number")
+	}
+	body, err := m.fetchIssueBody(ctx, project, resolvedDir, platform, req.IssueNumber)
+	if err != nil {
+		return nil, err
+	}
+	gate := EvaluateWorkflowGate(req.IssueNumber, body)
+	return &ForgeWorkflowResult{
+		Action:      "verify_gate",
+		Platform:    platform,
+		Project:     project,
+		IssueNumber: req.IssueNumber,
+		Gate:        gate,
+	}, nil
+}
+
+func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
+	notes, err := RenderBilingualReleaseNotes(req.Tag, req.Title, req.ZH, req.EN)
+	if err != nil {
+		return nil, err
+	}
+	if req.DryRun {
+		return &ForgeWorkflowResult{
+			Action:       "create_release",
+			Platform:     platform,
+			Project:      project,
+			DryRun:       true,
+			RenderedBody: notes,
+		}, nil
+	}
+
+	tag := strings.TrimSpace(req.Tag)
+	title := strings.TrimSpace(req.Title)
+	var cli string
+	var args []string
+	if platform == ForgePlatformGitHub {
+		cli = "gh"
+		args = []string{"release", "create", tag, "--title", title, "--notes", notes}
+		if req.Draft {
+			args = append(args, "--draft")
+		}
+		if req.Prerelease {
+			args = append(args, "--prerelease")
+		}
+		if tgt := strings.TrimSpace(req.Target); tgt != "" {
+			args = append(args, "--target", tgt)
+		}
+	} else {
+		cli = "tea"
+		args = []string{"releases", "create", "--tag", tag, "--title", title, "--note", notes}
+		if req.Draft {
+			args = append(args, "--draft")
+		}
+		if req.Prerelease {
+			args = append(args, "--prerelease")
+		}
+		if tgt := strings.TrimSpace(req.Target); tgt != "" {
+			args = append(args, "--target", tgt)
+		}
+	}
+
+	res, err := m.RunControlCLI(ctx, project, resolvedDir, cli, args, 0)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("%s create_release failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+	}
+	return &ForgeWorkflowResult{
+		Action:       "create_release",
+		Platform:     platform,
+		Project:      project,
+		RenderedBody: notes,
+		CLIOutput:    strings.TrimSpace(res.Output),
+	}, nil
+}
+
+func (m *Manager) fetchIssueBody(ctx context.Context, project, resolvedDir, platform string, issueNumber int) (string, error) {
+	var cli string
+	var args []string
+	if platform == ForgePlatformGitHub {
+		cli = "gh"
+		args = []string{"issue", "view", strconv.Itoa(issueNumber), "--json", "body"}
+	} else {
+		cli = "tea"
+		args = []string{"issues", strconv.Itoa(issueNumber), "--output", "json"}
+	}
+	res, err := m.RunControlCLI(ctx, project, resolvedDir, cli, args, 0)
+	if err != nil {
+		return "", err
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("fetch issue #%d via %s failed (exit %d): %s", issueNumber, cli, res.ExitCode, strings.TrimSpace(res.Output))
+	}
+	var payload struct {
+		Body        string `json:"body"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Output)), &payload); err == nil {
+		if payload.Body != "" {
+			return payload.Body, nil
+		}
+		if payload.Description != "" {
+			return payload.Description, nil
+		}
+	}
+	return res.Output, nil
+}
+
+// evaluateForgePRGate intercepts `gh pr create|merge` and `tea pulls create|merge` when
+// execution.control_cli.forge_workflow.pr_gate_enabled is true.
+func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir, project, cli string, args []string, cmdEnv []string) error {
+	wf := m.controlPolicy.forgeWorkflow
+	if !wf.PRGateEnabled {
+		return nil
+	}
+	isPRMutate, subAction := detectPRCreateOrMerge(cli, args)
+	if !isPRMutate {
+		return nil
+	}
+
+	// Check branch exemption (e.g. doc/* or hotfix/*).
+	if len(wf.ExemptPrefixes) > 0 {
+		if branch, err := gitCurrentBranch(ctx, repoRoot, resolvedDir, cmdEnv); err == nil {
+			for _, prefix := range wf.ExemptPrefixes {
+				if strings.HasPrefix(branch, prefix) {
+					return nil
+				}
+			}
+		}
+	}
+
+	// Extract PR body/title for Closes #N link or explicit exemption trailer.
+	bodyText := extractFlagValue(args, "--body", "-b", "--description", "-d")
+	if strings.Contains(strings.ToLower(bodyText), "workflow-gate-exempt:") {
+		return nil
+	}
+
+	issueNum := extractLinkedIssueNumber(bodyText)
+	if issueNum == 0 {
+		titleText := extractFlagValue(args, "--title", "-t")
+		issueNum = extractLinkedIssueNumber(titleText)
+	}
+	if issueNum == 0 {
+		return fmt.Errorf("forge workflow PR gate blocked `%s %s`: PR must link an issue (e.g. 'Closes #<number>') or specify an exempt branch prefix", cli, subAction)
+	}
+
+	platform := ForgePlatformGitHub
+	if cli == "tea" {
+		platform = ForgePlatformGitea
+	}
+	body, err := m.fetchIssueBody(ctx, project, resolvedDir, platform, issueNum)
+	if err != nil {
+		return fmt.Errorf("forge workflow PR gate failed to inspect issue #%d: %w", issueNum, err)
+	}
+	gate := EvaluateWorkflowGate(issueNum, body)
+	if !gate.Passed {
+		var reasons []string
+		if len(gate.MissingItems) > 0 {
+			reasons = append(reasons, "unchecked: "+strings.Join(gate.MissingItems, "; "))
+		}
+		if len(gate.MissingEvidence) > 0 {
+			reasons = append(reasons, "missing evidence: "+strings.Join(gate.MissingEvidence, "; "))
+		}
+		return fmt.Errorf("forge workflow PR gate blocked `%s %s` for issue #%d: %s", cli, subAction, issueNum, strings.Join(reasons, " | "))
+	}
+	return nil
+}
+
+func detectPRCreateOrMerge(cli string, args []string) (bool, string) {
+	if len(args) < 2 {
+		return false, ""
+	}
+	for _, a := range args {
+		if a == "--help" || a == "-h" {
+			return false, ""
+		}
+	}
+	first := strings.ToLower(strings.TrimSpace(args[0]))
+	second := strings.ToLower(strings.TrimSpace(args[1]))
+	if cli == "gh" && first == "pr" && (second == "create" || second == "merge") {
+		return true, "pr " + second
+	}
+	if cli == "tea" && (first == "pulls" || first == "pr") && (second == "create" || second == "merge") {
+		return true, first + " " + second
+	}
+	return false, ""
+}
+
+func extractFlagValue(args []string, names ...string) string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		for _, name := range names {
+			if arg == name && i+1 < len(args) {
+				return args[i+1]
+			}
+			if strings.HasPrefix(arg, name+"=") {
+				return strings.TrimPrefix(arg, name+"=")
+			}
+		}
+	}
+	return ""
+}
+
+func extractLinkedIssueNumber(text string) int {
+	m := issueLinkRe.FindStringSubmatch(text)
+	if m == nil {
+		return 0
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func (m *Manager) evaluateGitCommitPolicyWithOverride(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string, policy GitCommitPolicy) error {
+	saved := m.controlPolicy.gitCommitPolicy
+	orig := m.controlPolicy
+	cloned := *orig
+	cloned.gitCommitPolicy = policy
+	// Evaluate using a temporary copy without mutating m.controlPolicy (race-free!).
+	_ = saved
+	return evaluateGitCommitPolicyStatic(ctx, repoRoot, resolvedDir, project, args, cmdEnv, cloned.gitCommitPolicy)
+}

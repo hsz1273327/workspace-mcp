@@ -47,6 +47,7 @@ var developerExtraTools = []string{
 	"devcontainer_control",
 	"clone_repo",
 	"run_control_cli",
+	"forge_workflow",
 }
 
 const (

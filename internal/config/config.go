@@ -242,6 +242,14 @@ type GitCommitProjectPolicy struct {
 	DocsReviewedTrailer    string   `json:"docs_reviewed_trailer,omitempty"`
 }
 
+// ForgeWorkflowConfig configures the unified forge_workflow tool and optional
+// evidence-backed PR create/merge gate for gh/tea.
+type ForgeWorkflowConfig struct {
+	PRGateEnabled  bool     `json:"pr_gate_enabled"`
+	ExemptPrefixes []string `json:"exempt_prefixes,omitempty"`
+	TemplateDir    string   `json:"template_dir,omitempty"`
+}
+
 // ControlCLIConfig configures allowlist/denylist policy for run_control_cli.
 // Built-in mandatory denylist entries (-C, -c, --git-dir, --work-tree, --config-env,
 // --exec-path, and the git "config" subcommand) are always enforced and cannot be removed.
@@ -253,6 +261,7 @@ type ControlCLIConfig struct {
 	ExtraDeniedGitFlags       []string              `json:"extra_denied_git_flags"`
 	ExtraDeniedGitSubcommands []string              `json:"extra_denied_git_subcommands"`
 	GitCommitPolicy           GitCommitPolicyConfig `json:"git_commit_policy"`
+	ForgeWorkflow             ForgeWorkflowConfig   `json:"forge_workflow"`
 }
 
 // SandboxConfig configures Linux Landlock confinement for control-plane DirectExecutor
@@ -2217,6 +2226,7 @@ var validRBACToolNames = map[string]struct{}{
 	"run_bash":             {},
 	"run_python":           {},
 	"run_control_cli":      {},
+	"forge_workflow":       {},
 	"start_bg":             {},
 	"bg_task":              {},
 	"review_code":          {},

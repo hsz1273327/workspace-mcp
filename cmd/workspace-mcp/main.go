@@ -131,6 +131,11 @@ func runServer(configPath string) error {
 			ExtraDeniedGitFlags:       cfg.Execution.ControlCLI.ExtraDeniedGitFlags,
 			ExtraDeniedGitSubcommands: cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands,
 			GitCommitPolicy:           buildTaskGitCommitPolicy(cfg.Execution.ControlCLI.GitCommitPolicy),
+			ForgeWorkflow: task.ForgeWorkflowPolicy{
+				PRGateEnabled:  cfg.Execution.ControlCLI.ForgeWorkflow.PRGateEnabled,
+				ExemptPrefixes: cfg.Execution.ControlCLI.ForgeWorkflow.ExemptPrefixes,
+				TemplateDir:    cfg.Execution.ControlCLI.ForgeWorkflow.TemplateDir,
+			},
 		},
 		Sandbox: security.SandboxConfig{
 			Mode:            sandboxMode,
