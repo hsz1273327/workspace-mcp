@@ -85,6 +85,9 @@ type bridgeExecRequest struct {
 // silently downgrading to direct host execution) and starts an ephemeral control-plane
 // execution bridge bound to a 0700 temp directory.
 func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, repoRoot, workDir string) (*SubagentExecBridge, error) {
+	if m.router != nil && m.router.EffectiveMode(project) == runtime.ModeDirect {
+		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: runtime.mode is direct (DevContainer execution is disabled)", project)
+	}
 	if err := runtime.ValidateDevContainerConfig(repoRoot); err != nil {
 		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: %w", project, err)
 	}
@@ -197,6 +200,24 @@ func (m *Manager) IsLifecycleActive(repoRoot string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.activeLifecycle[repoRoot] > 0
+}
+
+// IsLifecycleActiveForPath resolves a workspace path to its canonical repository root and
+// reports whether a DevContainer lifecycle mutation is currently active for that repository.
+func (m *Manager) IsLifecycleActiveForPath(rawPath string) bool {
+	if m == nil || m.guard == nil {
+		return false
+	}
+	resolved, err := m.guard.Resolve(rawPath)
+	if err != nil {
+		return false
+	}
+	proj := m.guard.ProjectID(resolved)
+	if proj == "" {
+		return false
+	}
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
+	return m.IsLifecycleActive(repoRoot)
 }
 
 // SocketPath returns the bridge Unix socket path.

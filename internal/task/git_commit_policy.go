@@ -191,6 +191,28 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 			stagedFiles = mergeUniqueSorted(stagedFiles, modified)
 		}
 	}
+	if pathspecs := extractCommitPathspecs(commitArgs); len(pathspecs) > 0 {
+		diffArgs := append([]string{"diff", "--name-only", "-z", "HEAD", "--"}, pathspecs...)
+		if psFiles, psErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, diffArgs); psErr == nil && len(psFiles) > 0 {
+			stagedFiles = mergeUniqueSorted(stagedFiles, psFiles)
+		} else {
+			// Fallback: resolve explicit pathspecs directly relative to repoRoot (e.g. unborn HEAD).
+			var normPS []string
+			for _, p := range pathspecs {
+				absP := p
+				if !filepath.IsAbs(absP) {
+					absP = filepath.Join(resolvedDir, p)
+				}
+				if rel, relErr := filepath.Rel(repoRoot, absP); relErr == nil {
+					cleanRel := filepath.ToSlash(filepath.Clean(rel))
+					if cleanRel != "." && cleanRel != ".." && !strings.HasPrefix(cleanRel, "../") {
+						normPS = append(normPS, cleanRel)
+					}
+				}
+			}
+			stagedFiles = mergeUniqueSorted(stagedFiles, normPS)
+		}
+	}
 
 	// 2. Determine current branch name.
 	branch, err := gitCurrentBranch(ctx, repoRoot, resolvedDir, cmdEnv)
@@ -240,47 +262,9 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 		stagedSet[f] = struct{}{}
 	}
 
-	// 5. Bilingual document parity check.
-	if eff.requireBilingualParity {
-		var missing []string
-		for _, f := range stagedFiles {
-			siblings := bilingualSiblingCandidates(f)
-			for _, sib := range siblings {
-				if _, alreadyStaged := stagedSet[sib]; alreadyStaged {
-					continue
-				}
-				if _, statErr := root.Stat(sib); statErr == nil {
-					missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, sib))
-				}
-			}
-		}
-		if len(missing) > 0 {
-			return fmt.Errorf("git commit policy gate blocked commit: bilingual documentation must be updated in pairs: %s", strings.Join(missing, "; "))
-		}
-	}
-
-	// 6. Bilingual top-of-file language switch relative link check.
-	if eff.checkBilingualLinks {
-		var broken []string
-		for _, f := range stagedFiles {
-			if !isBilingualMarkdownPath(f) {
-				continue
-			}
-			// Skip deleted files.
-			if _, statErr := root.Stat(f); statErr != nil {
-				continue
-			}
-			badLinks, linkErr := checkTopRelativeMarkdownLinks(root, f, stagedSet)
-			if linkErr != nil {
-				return fmt.Errorf("git commit policy gate: check links in %q: %w", f, linkErr)
-			}
-			for _, bl := range badLinks {
-				broken = append(broken, fmt.Sprintf("%s -> %s", f, bl))
-			}
-		}
-		if len(broken) > 0 {
-			return fmt.Errorf("git commit policy gate blocked commit: broken top-of-file relative markdown links: %s", strings.Join(broken, "; "))
-		}
+	// 5 & 6. Bilingual document parity and top-of-file language switch relative link checks.
+	if err := checkBilingualDocsInRoot(root, stagedFiles, stagedSet, eff); err != nil {
+		return err
 	}
 
 	// 7. Public-surface code-to-doc alignment gate.
@@ -606,4 +590,104 @@ func matchGlobSegments(pSegs, tSegs []string) bool {
 		tSegs = tSegs[1:]
 	}
 	return len(tSegs) == 0
+}
+
+func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommitPolicy, project string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	eff := resolveEffectiveGitCommitPolicy(policy, project)
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return fmt.Errorf("git commit policy gate: open repo root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	fileSet := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		fileSet[f] = struct{}{}
+	}
+	return checkBilingualDocsInRoot(root, files, fileSet, eff)
+}
+
+func checkBilingualDocsInRoot(root *os.Root, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {
+	// 5. Bilingual document parity check.
+	if eff.requireBilingualParity {
+		var missing []string
+		for _, f := range files {
+			siblings := bilingualSiblingCandidates(f)
+			for _, sib := range siblings {
+				if _, alreadyIncluded := fileSet[sib]; alreadyIncluded {
+					continue
+				}
+				if _, statErr := root.Stat(sib); statErr == nil {
+					missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, sib))
+				}
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("git commit policy gate blocked commit: bilingual documentation must be updated in pairs: %s", strings.Join(missing, "; "))
+		}
+	}
+
+	// 6. Bilingual top-of-file language switch relative link check.
+	if eff.checkBilingualLinks {
+		var broken []string
+		for _, f := range files {
+			if !isBilingualMarkdownPath(f) {
+				continue
+			}
+			// Skip deleted files.
+			if _, statErr := root.Stat(f); statErr != nil {
+				continue
+			}
+			badLinks, linkErr := checkTopRelativeMarkdownLinks(root, f, fileSet)
+			if linkErr != nil {
+				return fmt.Errorf("git commit policy gate: check links in %q: %w", f, linkErr)
+			}
+			for _, bl := range badLinks {
+				broken = append(broken, fmt.Sprintf("%s -> %s", f, bl))
+			}
+		}
+		if len(broken) > 0 {
+			return fmt.Errorf("git commit policy gate blocked commit: broken top-of-file relative markdown links: %s", strings.Join(broken, "; "))
+		}
+	}
+	return nil
+}
+
+// extractCommitPathspecs returns positional pathspec arguments passed to `git commit`
+// (e.g. `git commit -m "msg" README.md` or `git commit -m "msg" -- docs/a.md`), which
+// commit working-tree modifications directly without staging them in the index.
+func extractCommitPathspecs(commitArgs []string) []string {
+	var out []string
+	afterDoubleDash := false
+	for i := 0; i < len(commitArgs); i++ {
+		arg := commitArgs[i]
+		if afterDoubleDash {
+			if strings.TrimSpace(arg) != "" {
+				out = append(out, arg)
+			}
+			continue
+		}
+		if arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			// Skip the value of flags that consume the next separate argument.
+			switch arg {
+			case "-m", "--message", "-F", "--file", "-C", "--reuse-message",
+				"-c", "--reedit-message", "-t", "--template", "--author",
+				"--date", "--cleanup", "--fixup", "--squash", "--trailer",
+				"--pathspec-from-file":
+				i++
+			}
+			continue
+		}
+		if strings.TrimSpace(arg) != "" {
+			out = append(out, arg)
+		}
+	}
+	return out
 }

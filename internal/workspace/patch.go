@@ -118,6 +118,13 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 	if proj == "" {
 		return nil, fmt.Errorf("work_dir %q must target a <host>/<owner>/<repo> repository", workDir)
 	}
+	if relFromRoot, relErr := filepath.Rel(s.guard.Root(), resolvedDir); relErr == nil {
+		for _, seg := range strings.Split(filepath.ToSlash(relFromRoot), "/") {
+			if strings.EqualFold(seg, ".git") {
+				return nil, fmt.Errorf("refusing to apply patch inside .git metadata directory %q", workDir)
+			}
+		}
+	}
 	dirInfo, err := os.Stat(resolvedDir)
 	if err != nil {
 		return nil, fmt.Errorf("stat work_dir %q: %w", workDir, err)
@@ -377,6 +384,10 @@ func commitStagedPatches(root *os.Root, staged []stagedFilePatch) error {
 				return fmt.Errorf("write %q: %w", st.relPath, err)
 			}
 		case patchOpDelete:
+			if err := rejectSymlinksInChain(root, st.relPath); err != nil {
+				rollback()
+				return fmt.Errorf("delete %q: %w", st.relPath, err)
+			}
 			if err := root.Remove(st.relPath); err != nil {
 				rollback()
 				return fmt.Errorf("delete %q: %w", st.relPath, err)
@@ -460,6 +471,9 @@ func writeAtomicInRoot(root *os.Root, relPath string, data []byte, perm fs.FileM
 	}
 	if err := root.Chmod(tmpRel, perm); err != nil {
 		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if err := rejectSymlinksInChain(root, relPath); err != nil {
+		return fmt.Errorf("refusing to overwrite symlink %q: %w", relPath, err)
 	}
 	if err := root.Rename(tmpRel, relPath); err != nil {
 		return fmt.Errorf("rename temp file into place: %w", err)

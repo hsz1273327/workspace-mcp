@@ -194,6 +194,14 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if err != nil {
 			return nil, nil, err
 		}
+		if prepReview.Isolated && prepReview.ReviewWorkDir != "" && deps.Tasks != nil {
+			unregWT := deps.Tasks.RegisterActiveReviewWorktree(prepReview.ReviewWorkDir)
+			origCleanup := prepReview.Cleanup
+			prepReview.Cleanup = func() {
+				origCleanup()
+				unregWT()
+			}
+		}
 
 		title := sanitizeOneLineTitle(input.Title)
 		subCfg := deps.Subagent.Config()
@@ -396,6 +404,14 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		if err != nil {
 			writeReviewError(w, deps, http.StatusBadRequest, "failed to prepare review for the requested repository and refs", err)
 			return
+		}
+		if prepReview.Isolated && prepReview.ReviewWorkDir != "" && deps.Tasks != nil {
+			unregWT := deps.Tasks.RegisterActiveReviewWorktree(prepReview.ReviewWorkDir)
+			origCleanup := prepReview.Cleanup
+			prepReview.Cleanup = func() {
+				origCleanup()
+				unregWT()
+			}
 		}
 		defer prepReview.Cleanup()
 

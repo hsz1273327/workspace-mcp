@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
@@ -151,7 +152,8 @@ func (m *Manager) CollectRuntimeDiagnostics(ctx context.Context, opts Diagnostic
 		logDir = m.output.LogDir()
 	}
 	logFiles, logBytes := scanDirStats(logDir)
-	orphanWorktrees := len(m.findOrphanReviewWorktrees(runningReviewIDs))
+	orphanList, _ := m.findOrphanReviewWorktrees(runningReviewIDs)
+	orphanWorktrees := len(orphanList)
 
 	dockerStatus := "unavailable"
 	if !opts.SkipDockerInfo {
@@ -232,7 +234,8 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 	for _, scope := range effScopes {
 		switch scope {
 		case GCScopeOrphanReviewWorktrees:
-			orphans := m.findOrphanReviewWorktrees(runningReviewIDs)
+			orphans, skippedActive := m.findOrphanReviewWorktrees(runningReviewIDs)
+			res.SkippedActiveLocked += skippedActive
 			for _, fullPath := range orphans {
 				size := dirSizeBytes(fullPath)
 				res.EstimatedReclaimB += size
@@ -414,28 +417,86 @@ func normalizeGCScopes(raw []string) ([]string, error) {
 	return out, nil
 }
 
-func (m *Manager) findOrphanReviewWorktrees(runningReviewIDs map[string]struct{}) []string {
+func canonicalWorktreeKey(dir string) string {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
+// RegisterActiveReviewWorktree marks an isolated review worktree directory as in-use so
+// runtime_ops(gc) will never delete it while a review is running. Returns an idempotent release func.
+func (m *Manager) RegisterActiveReviewWorktree(dir string) func() {
+	if m == nil {
+		return func() {}
+	}
+	clean := canonicalWorktreeKey(dir)
+	if clean == "" {
+		return func() {}
+	}
+	m.mu.Lock()
+	if m.activeReviewWorktrees == nil {
+		m.activeReviewWorktrees = make(map[string]int)
+	}
+	m.activeReviewWorktrees[clean]++
+	m.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if m.activeReviewWorktrees[clean] > 1 {
+				m.activeReviewWorktrees[clean]--
+			} else {
+				delete(m.activeReviewWorktrees, clean)
+			}
+			m.mu.Unlock()
+		})
+	}
+}
+
+func (m *Manager) isReviewWorktreeActive(dir string) bool {
+	if m == nil {
+		return false
+	}
+	clean := canonicalWorktreeKey(dir)
+	if clean == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.activeReviewWorktrees[clean] > 0
+}
+
+func (m *Manager) findOrphanReviewWorktrees(runningReviewIDs map[string]struct{}) ([]string, int) {
 	if m.guard == nil {
-		return nil
+		return nil, 0
 	}
 	reviewBase := filepath.Join(m.guard.Root(), security.ReviewWorktreeDirName)
 	entries, err := os.ReadDir(reviewBase)
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 	var orphans []string
+	skippedActive := 0
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if _, running := runningReviewIDs[name]; running {
+		fullPath := filepath.Join(reviewBase, name)
+		if _, running := runningReviewIDs[name]; running || m.isReviewWorktreeActive(fullPath) {
+			skippedActive++
 			continue
 		}
-		orphans = append(orphans, filepath.Join(reviewBase, name))
+		orphans = append(orphans, fullPath)
 	}
 	sort.Strings(orphans)
-	return orphans
+	return orphans, skippedActive
 }
 
 // ReadCgroupStats parses Linux cgroup v2 or v1 resource watermarks under cgroupRoot.

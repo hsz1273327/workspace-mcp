@@ -185,14 +185,17 @@ type snapshotEntry struct {
 	captured bool
 }
 
-// WorkspaceSnapshot holds a pre-dispatch baseline of regular files under a repository root.
+// WorkspaceSnapshot holds a pre-dispatch baseline of regular files, symlinks,
+// and sensitive git metadata (.git/config, .git/hooks/*) under a repository root.
 type WorkspaceSnapshot struct {
 	repoRoot string
 	files    map[string]snapshotEntry
+	symlinks map[string]string
 }
 
-// CaptureWorkspaceSnapshot captures a bounded in-memory baseline of regular files in repoRoot
-// through an fd-pinned os.Root so post-run violations can be rolled back atomically.
+// CaptureWorkspaceSnapshot captures a bounded in-memory baseline of regular files, symlinks,
+// and sensitive .git metadata in repoRoot through an fd-pinned os.Root so post-run violations
+// can be rolled back atomically.
 func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 	root, err := os.OpenRoot(repoRoot)
 	if err != nil {
@@ -201,17 +204,69 @@ func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 	defer func() { _ = root.Close() }()
 
 	files := make(map[string]snapshotEntry)
-	err = walkRootFiles(root, "", files)
+	symlinks := make(map[string]string)
+	err = walkRootFiles(root, repoRoot, "", files, symlinks)
 	if err != nil {
 		return nil, err
 	}
+	captureGitMetadataSnapshot(root, repoRoot, files, symlinks)
 	return &WorkspaceSnapshot{
 		repoRoot: repoRoot,
 		files:    files,
+		symlinks: symlinks,
 	}, nil
 }
 
-func walkRootFiles(root *os.Root, relDir string, out map[string]snapshotEntry) error {
+func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string) {
+	captureSingle := func(rel string) {
+		info, err := root.Lstat(rel)
+		if err != nil {
+			return
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+			symlinks[rel] = target
+			return
+		}
+		if !info.Mode().IsRegular() {
+			return
+		}
+		if info.Size() > maxSnapshotFileBytes {
+			files[rel] = snapshotEntry{mode: info.Mode().Perm(), captured: false}
+			return
+		}
+		f, openErr := root.Open(rel)
+		if openErr != nil {
+			return
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, maxSnapshotFileBytes+1))
+		_ = f.Close()
+		if readErr != nil || len(data) > maxSnapshotFileBytes {
+			return
+		}
+		files[rel] = snapshotEntry{
+			hash:     sha256.Sum256(data),
+			mode:     info.Mode().Perm(),
+			data:     data,
+			captured: true,
+		}
+	}
+
+	captureSingle(".git/config")
+	if hooksDir, err := root.Open(".git/hooks"); err == nil {
+		if entries, rdErr := hooksDir.ReadDir(-1); rdErr == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				captureSingle(".git/hooks/" + e.Name())
+			}
+		}
+		_ = hooksDir.Close()
+	}
+}
+
+func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string) error {
 	var entries []fs.DirEntry
 	var err error
 	if relDir == "" {
@@ -243,13 +298,15 @@ func walkRootFiles(root *os.Root, relDir string, out map[string]snapshotEntry) e
 			rel = relDir + "/" + name
 		}
 		if entry.Type()&fs.ModeSymlink != 0 {
+			target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+			symlinks[rel] = target
 			continue
 		}
 		if entry.IsDir() {
 			if _, skip := snapshotSkipDirs[name]; skip {
 				continue
 			}
-			if err := walkRootFiles(root, rel, out); err != nil {
+			if err := walkRootFiles(root, repoRoot, rel, out, symlinks); err != nil {
 				return err
 			}
 			continue
@@ -312,6 +369,10 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 
 	audit := &WritePolicyAudit{}
 	isPermitted := func(rel string) bool {
+		// Never permit edits to .git metadata (e.g. .git/config, .git/hooks/*).
+		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+			return false
+		}
 		if matchesRoleAnyGlob(rel, deniedGlobs) {
 			return false
 		}
@@ -360,6 +421,41 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			if restoreErr := restoreFileInRoot(root, rel, orig.data, orig.mode); restoreErr == nil {
 				audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
 			}
+		}
+	}
+
+	// Check created or modified symlinks (unconditionally treated as policy violations).
+	for rel, curTarget := range after.symlinks {
+		origTarget, existed := snap.symlinks[rel]
+		if existed && origTarget == curTarget {
+			continue
+		}
+		audit.PolicyViolation = true
+		audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
+		if rmErr := root.Remove(rel); rmErr == nil {
+			if existed {
+				if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
+					audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+				}
+			} else {
+				audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+			}
+		}
+	}
+
+	// Check deleted symlinks.
+	for rel, origTarget := range snap.symlinks {
+		if _, stillExists := after.symlinks[rel]; stillExists {
+			continue
+		}
+		if isPermitted(rel) {
+			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+			continue
+		}
+		audit.PolicyViolation = true
+		audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
+		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
+			audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
 		}
 	}
 

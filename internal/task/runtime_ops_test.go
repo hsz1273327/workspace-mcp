@@ -167,4 +167,32 @@ func TestRuntimeGCDryRunRealCleanupAndActiveLifecycle(t *testing.T) {
 	if _, err := os.Stat(freshLog); err != nil {
 		t.Fatalf("expected fresh log to be preserved: %v", err)
 	}
+
+	// 3. Active review worktree registered via RegisterActiveReviewWorktree must NEVER be deleted by GC.
+	activeWT := filepath.Join(root, security.ReviewWorktreeDirName, "rev-1-1797322361437000000")
+	if err := os.MkdirAll(activeWT, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(activeWT, "code.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unreg := mgr.RegisterActiveReviewWorktree(activeWT)
+	gcWhileActive, err := mgr.RunRuntimeGC(ctx, []string{GCScopeOrphanReviewWorktrees}, false, time.Hour)
+	if err != nil {
+		t.Fatalf("RunRuntimeGC while review worktree active: %v", err)
+	}
+	if gcWhileActive.SkippedActiveLocked < 1 {
+		t.Fatalf("expected active review worktree to be counted in SkippedActiveLocked, got %+v", gcWhileActive)
+	}
+	if _, err := os.Stat(activeWT); err != nil {
+		t.Fatalf("expected active review worktree to be preserved during GC: %v", err)
+	}
+	unreg()
+	// Once released, GC reclaims it.
+	if _, err := mgr.RunRuntimeGC(ctx, []string{GCScopeOrphanReviewWorktrees}, false, time.Hour); err != nil {
+		t.Fatalf("RunRuntimeGC after review worktree released: %v", err)
+	}
+	if _, err := os.Stat(activeWT); !os.IsNotExist(err) {
+		t.Fatal("expected released review worktree to be reclaimed by GC")
+	}
 }

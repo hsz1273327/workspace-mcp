@@ -361,6 +361,9 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
+		if !in.DryRun && deps.Tasks != nil && deps.Tasks.IsLifecycleActiveForPath(in.WorkDir) {
+			return nil, nil, errors.New("repository DevContainer lifecycle operation is currently in progress; retry apply_patch after lifecycle completes")
+		}
 		res, err := deps.Workspace.ApplyPatch(in.WorkDir, in.Patch, in.DryRun)
 		if err != nil {
 			return nil, nil, err

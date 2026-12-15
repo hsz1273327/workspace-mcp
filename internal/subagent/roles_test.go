@@ -150,3 +150,51 @@ func TestEnforceWritePolicyRollbackAndPreservation(t *testing.T) {
 		t.Fatalf("expected Landlock RW dir to be docs only, got: %v", clerkDirs)
 	}
 }
+
+func TestEnforceWritePolicyRollsBackSymlinksAndGitMetadata(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origGitConfig := "[core]\n\trepositoryformatversion = 0\n"
+	if err := os.WriteFile(filepath.Join(repo, ".git", "config"), []byte(origGitConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+
+	// Simulate rogue subagent planting a symlink inside allowed docs/, poisoning .git/config, and planting a hook.
+	if err := os.Symlink("/etc/passwd", filepath.Join(repo, "docs", "leak.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "config"), []byte("[core]\n\tsshCommand = evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\necho pwn\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err != nil {
+		t.Fatalf("EnforceWritePolicy: %v", err)
+	}
+	if !audit.PolicyViolation {
+		t.Fatalf("expected policy_violation=true for symlink and .git edits, got %+v", audit)
+	}
+	if _, err := os.Lstat(filepath.Join(repo, "docs", "leak.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected planted symlink to be removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".git", "hooks", "pre-commit")); !os.IsNotExist(err) {
+		t.Fatalf("expected planted git hook to be removed, stat err=%v", err)
+	}
+	gotCfg, err := os.ReadFile(filepath.Join(repo, ".git", "config"))
+	if err != nil || string(gotCfg) != origGitConfig {
+		t.Fatalf("expected .git/config to be restored to original, got %q (err=%v)", string(gotCfg), err)
+	}
+}

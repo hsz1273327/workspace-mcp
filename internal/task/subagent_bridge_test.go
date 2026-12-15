@@ -31,7 +31,13 @@ func TestSubagentDevContainerBridgeFailClosedAndCredentialIsolation(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	// Fake devcontainer CLI that executes the command locally with the sanitized env.
+	fakeDC := filepath.Join(t.TempDir(), "devcontainer")
+	fakeDCScript := "#!/bin/sh\nif [ \"$1\" = \"exec\" ]; then\n  shift\n  while [ \"$#\" -gt 0 ]; do\n    case \"$1\" in\n      --workspace-folder|--remote-env) shift 2 ;;\n      *) break ;;\n    esac\n  done\n  exec \"$@\"\nfi\nexit 0\n"
+	if err := os.WriteFile(fakeDC, []byte(fakeDCScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeAuto, nil, fakeDC)
 	outProc := security.NewOutputProcessor(t.TempDir(), 16384, []string{"ANTHROPIC_API_KEY", "GH_TOKEN"})
 	mgr := NewManager(guard, router, outProc, Limits{
 		DefaultSyncTimeout: 10 * time.Second,
@@ -41,6 +47,15 @@ func TestSubagentDevContainerBridgeFailClosedAndCredentialIsolation(t *testing.T
 		MaxBGTimeout:       time.Minute,
 	})
 	ctx := context.Background()
+
+	// 0. ModeDirect router must FAIL CLOSED even with a valid devcontainer.json.
+	directMgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), outProc, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     20 * time.Second,
+	})
+	if _, err := directMgr.StartSubagentDevContainerBridge(ctx, proj, repoRoot, repoRoot); err == nil || !strings.Contains(err.Error(), "direct") {
+		t.Fatalf("expected fail-closed error when runtime.mode is direct, got: %v", err)
+	}
 
 	// 1. Missing .devcontainer/devcontainer.json -> FAIL CLOSED (no silent downgrade).
 	if _, err := mgr.StartSubagentDevContainerBridge(ctx, proj, repoRoot, repoRoot); err == nil {
