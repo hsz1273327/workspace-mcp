@@ -15,13 +15,13 @@
 | `cmd/workspace-mcp` | 命令行参数解析、配置加载、鉴权中间件装配（默认 `oauth` + `builtin`，可选 `external` / `cloudflare_access` / `both`）、HTTP 服务启动、动态巡检清理循环（过期日志与空闲 Dev Container 回收）及 `SIGINT`/`SIGTERM` 优雅退出。 |
 | `internal/config` | 加载 YAML/JSON 配置与环境变量覆盖，执行严格启动校验（默认强制开启内置 OAuth 2.0，严禁默认跳过鉴权；仅当显式开启 `local_dev_bypass: true` 且监听回环地址时允许本地调试绕过；校验 `server.allowed_hosts`、`auth.oauth`（`builtin` 精确 `allowed_redirect_uris` / 非根路径 `allowed_redirect_uri_prefixes` 白名单、TTL、环境变量名与 `external` OIDC/不透明 Token 参数）、`workspace.host_aliases`、`assets.*`、`devcontainer_idle_ttl`、`execution.control_cli` 策略与 SMTP 邮件头防 CR/LF 注入）。 |
 | `internal/security` | 1) **内置自部署 OAuth 2.0 授权服务器（`BuiltinOAuthServer`）**：RFC 8414 元数据、`/oauth/authorize`（无外部 CDN 登录确认页、严格 `default-src 'none'; frame-ancestors 'none'` CSP（按行业惯例移除 `form-action` 以兼容 Chromium 跨源多跳回调）、支持多组 `clients`（独立 `client_id`/密钥/回调白名单及 `client_id` 上下文透传与用量日志）、精确与前缀回调白名单及防穿越校验、CSRF Cookie + 隐藏字段、有界按 IP 滑动窗口防爆破限流、常量时间密码比对支持明文/`sha256:`/`pbkdf2-sha256:`、强制 PKCE `S256`、60s 一次性授权码）、`/oauth/token`（`authorization_code` + `refresh_token` 严格轮换、RFC 6749 §2.3.1 URL 编码 Basic Auth 兼容、可选 `0600` 仅存哈希的 `state_file`）与 HS256 Bearer JWT 验签；2) **外接第三方 IdP 验证器（`OAuthVerifier`）**：支持 RS256/ES256 JWT（JWKS 自动发现）与非 JWT 不透明 Token（如 Google `ya29.xxx`，经 OIDC `userinfo_endpoint` + `tokeninfo` `aud`/`azp` 防 Confused Deputy 校验、SHA-256 哈希键短 TTL 缓存）及 `email_verified=true` + `allowed_emails`/`allowed_subjects` 白名单；3) **Cloudflare Access JWT** 中间件与 `MultiAuthVerifier`（`both` 模式同时兼容 `builtin` 与 `external`）；4) 基于 `<host>/<owner>/<repo>` 与无点号 `ws_<repo>_<hash>` 别名的路径规范化、软链接逃逸防护与多段白名单匹配；5) 命令输出截断落盘、终端 ANSI/`\r` 清洗（`CleanTerminalOutput`）与敏感环境变量过滤。 |
-| `internal/workspace` | 扫描 `<root>/<host>/<owner>/<repo>` 发现允许的仓库（含 `alias`/`host`/`owner`/`repo` 元数据）、只读目录浏览（`list_dir`）、有界文本读取（10 MiB 上限）、魔数自动识别图片/音频读取（`read_media`，图片 PNG/JPEG/WebP/GIF、音频 WAV/MP3/OGG/FLAC/M4A/AAC/WebM，上限 5 MiB）、可选共享素材空间（`shared_assets` 统一覆盖 `list`/`import`/`export`/`sync`）、流式 `ripgrep` 加速代码检索与只读 Git 状态查询（自动注入受限 `safe.directory`）。 |
+| `internal/workspace` | 扫描 `<root>/<host>/<owner>/<repo>` 发现允许的仓库（含 `alias`/`host`/`owner`/`repo` 元数据）、只读目录浏览（`list_dir`）、有界文本读取（10 MiB 上限）、纯 Go 进程内原子补丁修改（`apply_patch`，`os.OpenRoot` 防软链接逃逸与 `.git/` 保护）、魔数自动识别图片/音频读取（`read_media`，图片 PNG/JPEG/WebP/GIF、音频 WAV/MP3/OGG/FLAC/M4A/AAC/WebM，上限 5 MiB）、可选共享素材空间（`shared_assets` 统一覆盖 `list`/`import`/`export`/`sync`）、流式 `ripgrep` 加速代码检索与只读 Git 状态查询（自动注入受限 `safe.directory`）。 |
 | `internal/preview` | 可插拔短期预览链接服务（零第三方 Go 依赖，标准库原生 RESP2 客户端支持 `redis://` 与 `rediss://`）：原子单键存储元数据与二进制正文，签发 HMAC-SHA256 短期直链（`/preview/<id>?exp=...&sig=...`），通过 `http.ServeContent` 原生支持浏览器音视频 `Range` 拖拽，并对 `.html`/`.svg`/`.js` 等强制 `attachment` + 沙箱 CSP 杜绝同源 XSS。 |
 | `internal/runtime` | 统一 `Executor` 接口，依据项目配置与 `.devcontainer/devcontainer.json` 自动路由至宿主机直接执行（`DirectExecutor`）或按需拉起/复用的 Dev Container（`DevContainerExecutor`），支持单飞冷启动、POSIX `sh` 精简镜像回退、容器状态查询/重建/停止（`devcontainer_control`）、容器内孤儿进程清理与空闲 TTL 自动回收。 |
 | `internal/subagent` | 可插拔外挂 `pi` 子代理引擎（`docker` DinD 托管容器 / `direct` 本机模式，经 `stdin` 传 Prompt、仅注入目标 API Key 并强制剥离 `GH_TOKEN`/`GITEA_TOKEN`）、独立 detached git worktree 代码审查（`diff`/`full` 双模式 + 自定义 Prompt）以及 `pi --mode json` 结构化完成摘要解析器（`FormatSubagentSummary`）。 |
 | `internal/task` | 同步命令执行（`run_bash` 按路由策略、`run_python` 限定在控制面执行；默认 `30s`、默认硬上限 `45s`）、受限控制面 CLI（`run_control_cli`）、受控仓库克隆（`clone_repo`，支持免 URL 结构化参数与 `background: true` 后台克隆）、Dev Container 生命周期控制（`devcontainer_control`）与异步后台任务管理器：支持由 `work_dir` 自动推导并校验规范项目 ID、独立进程组（`Setpgid: true`）、`run_bash`/`start_bg` 禁止直接调用 `gh`/`tea` 守卫、有界滑动内存窗口、并发上限、活跃任务回收豁免、短等待 `WaitBG`、历史任务淘汰、过期日志清理及异步完成/缺工具邮件通知钩子。 |
 | `internal/notify` | 基于 Go 标准库的可选异步任务完成通知层：支持强制 TLS 1.2+/STARTTLS 的 SMTP 邮件通知（自定义标题前缀触发远端 Agent 唤醒）、无重定向 HTTP Webhook POST 通知（结构化 JSON 载荷、可选 Bearer 鉴权与 HMAC-SHA256 `X-Workspace-MCP-Signature-256` 签名），以及互不阻塞的 `MultiNotifier` 多通道分发。 |
-| `internal/mcp` | 基于官方 Go MCP SDK 注册 13 个常驻强类型工具（及按 `assets.*`、`preview.redis_url`、`subagent.enabled` 条件注册的最多 4 个可选工具：`shared_assets`、`create_preview_link`、`review_code`、`dispatch_subagent`），挂载 `/mcp` Streamable HTTP 处理器、`/preview/` 签名预览端点、`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server`、`/oauth/authorize`、`/oauth/token`、零外部 CDN 异步任务状态看板（`/tasks`、`/tasks/login`、`/tasks/api`，复用 `client_id` + 管理员密码并按客户端 RBAC 过滤项目与 `bg_task` 终止权限）、全路由 `Host` 白名单中间件与 `/healthz` 健康检查。 |
+| `internal/mcp` | 基于官方 Go MCP SDK 注册 14 个常驻强类型工具（及按 `assets.*`、`preview.redis_url`、`subagent.enabled` 条件注册的最多 4 个可选工具：`shared_assets`、`create_preview_link`、`review_code`、`dispatch_subagent`），挂载 `/mcp` Streamable HTTP 处理器、`/preview/` 签名预览端点、`/.well-known/oauth-protected-resource*`、`/.well-known/oauth-authorization-server`、`/oauth/authorize`、`/oauth/token`、零外部 CDN 异步任务状态看板（`/tasks`、`/tasks/login`、`/tasks/api`，复用 `client_id` + 管理员密码并按客户端 RBAC 过滤项目与 `bg_task` 终止权限）、全路由 `Host` 白名单中间件与 `/healthz` 健康检查。 |
 
 ## 3. 安全边界设计
 
@@ -33,7 +33,7 @@
 
 ## 4. 已实现的工具清单
 
-### 常驻工具（13 个）
+### 常驻工具（14 个）
 
 | 工具名 | 分类 | 必填参数 | 可选参数 | 用途说明 |
 | --- | --- | --- | --- | --- |
@@ -42,6 +42,7 @@
 | `devcontainer_control` | 运行时控制 | `work_dir`、`action` | `project`、`background`、`timeout_sec` | 查询状态（`status`）、预热/启动（`up`）、重建（`rebuild`）或停止（`stop`）指定仓库的 Dev Container；`up`/`rebuild` 支持 `background: true` 异步执行并通过 `bg_task(action="wait")` 跟踪进度（有活跃任务时拒绝并发启动/重建/停止） |
 | `list_dir` | 工作区 | `dir` | `max_depth`（默认 1，上限 5）、`include_hidden`、`max_entries`（默认 200，上限 1000） | 只读列举仓库或子目录结构（自动跳过 `.git`/`node_modules`/`vendor`/`.venv`） |
 | `read_file` | 工作区 | `path` | `start_line`（默认 1）、`max_lines`（默认 200，上限 1000） | 按行范围安全读取仓库内文本文件（源文件上限 10 MiB，只读） |
+| `apply_patch` | 工作区写入 | `work_dir`、`patch` | `dry_run`（默认 `false`） | 纯 Go 进程内原子应用标准 Unified Diff（支持单/多文件新建、局部修改与删除）；先全量内存校验上下文匹配再落盘，受 `PathGuard` + `os.OpenRoot` 与写权限 RBAC 保护，拒绝软链接逃逸与 `.git/` 元数据修改（上限 2 MiB 补丁 / 50 文件 / 5 MiB 单文件） |
 | `read_media` | 多模态只读 | `path` 或（`work_dir` + `container_path`） | 无 | 安全读取仓库或 DevContainer 内部（如 `/tmp/shot.png`、`/tmp/demo.mp3`）光栅图片（PNG/JPEG/WebP/GIF）或音频（WAV/MP3/OGG/FLAC/M4A/AAC/WebM），上限 5 MiB；按魔数自动识别并返回元数据 JSON 与原生 MCP `ImageContent` / `AudioContent` |
 | `search_code` | 工作区 | `dir`、`pattern` | `max_results`（默认 50，上限 200） | 在指定目录执行正则检索（优先流式 `rg`，缺失时回退 Go 遍历，只读） |
 | `git_status` | 工作区 | `dir` | 无 | 返回指定仓库当前分支与工作区变更状态（只读） |

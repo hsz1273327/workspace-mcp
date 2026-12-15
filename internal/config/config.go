@@ -2152,6 +2152,7 @@ var validRBACToolNames = map[string]struct{}{
 	"devcontainer_control": {},
 	"list_dir":             {},
 	"read_file":            {},
+	"apply_patch":          {},
 	"read_media":           {},
 	"shared_assets":        {},
 	"create_preview_link":  {},
