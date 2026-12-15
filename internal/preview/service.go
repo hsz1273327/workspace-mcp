@@ -237,13 +237,18 @@ func (s *Service) HTTPHandler() http.Handler {
 			return
 		}
 
+		if art.MIMEType == GalleryMIMEType {
+			s.serveGalleryHTML(w, r, art)
+			return
+		}
+
 		safeName := sanitizeFilename(art.Filename)
 		mimeType := art.MIMEType
 		if strings.TrimSpace(mimeType) == "" {
 			mimeType = detectSafeMIME(safeName, art.Data)
 		}
 		disposition := "attachment"
-		if isSafeInlineMIME(safeName, mimeType) {
+		if q.Get("download") != "1" && isSafeInlineMIME(safeName, mimeType) {
 			disposition = "inline"
 		}
 
