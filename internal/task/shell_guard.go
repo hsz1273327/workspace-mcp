@@ -3,13 +3,15 @@ package task
 import (
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 )
 
 type pendingHeredoc struct {
-	delimiter string
-	stripTabs bool
-	quoted    bool
+	delimiter     string
+	stripTabs     bool
+	quoted        bool
+	asShellScript bool
 }
 
 // formatForbiddenShellCLIError returns a clear, tool-specific error message explaining
@@ -46,6 +48,9 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 	nextIsShellScript := false
 	inEval := false
 	var evalArgs []string
+	var pendingHereStrings []string
+	var cmdArgs []string
+	var pipedInputs []string
 	flushEval := func() (string, bool) {
 		if !inEval {
 			return "", false
@@ -66,6 +71,8 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 		shellInterp = false
 		skipNextShellOptArg = false
 		nextIsShellScript = false
+		pendingHereStrings = nil
+		cmdArgs = nil
 	}
 	var pendingHeredocs []pendingHeredoc
 	i := 0
@@ -95,13 +102,25 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 		}
 
 		// Skip shell redirection operators and their targets (e.g. `2>&1`, `1<&0`,
-		// `>/dev/null`, `2> /tmp/err`, `&>/dev/null`, `<<'EOF'`) without consuming or resetting expectCmd.
-		if nextIdx, isRedir, hd, forbidden, blocked := skipShellRedirection(script, i); isRedir {
+		// `>/dev/null`, `2> /tmp/err`, `&>/dev/null`, `<<'EOF'`, `<<< 'cmd'`) without consuming or resetting expectCmd.
+		if nextIdx, isRedir, hd, hereStr, isHereStr, forbidden, blocked := skipShellRedirection(script, i); isRedir {
 			if blocked {
 				return forbidden, true
 			}
 			if hd != nil {
+				if shellInterp {
+					hd.asShellScript = true
+				}
 				pendingHeredocs = append(pendingHeredocs, *hd)
+			}
+			if isHereStr && strings.TrimSpace(hereStr) != "" {
+				if shellInterp {
+					if fb, blk := detectForbiddenShellCLIDepth(hereStr, depth+1); blk {
+						return fb, true
+					}
+				} else {
+					pendingHereStrings = append(pendingHereStrings, hereStr)
+				}
 			}
 			i = nextIdx
 			continue
@@ -115,8 +134,9 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 			expectCmd = true
 			resetCmdState()
 			i++
+			pipedInputs = nil
 			if len(pendingHeredocs) > 0 {
-				nextIdx, fb, blocked := consumePendingHeredocs(script, i, pendingHeredocs)
+				nextIdx, fb, blocked := consumePendingHeredocs(script, i, pendingHeredocs, depth)
 				pendingHeredocs = nil
 				if blocked {
 					return fb, true
@@ -131,9 +151,19 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 			if fb, blocked := flushEval(); blocked {
 				return fb, true
 			}
+			isSinglePipe := c == '|' && (i+1 >= n || script[i+1] != '|')
+			if isSinglePipe {
+				pipedInputs = append([]string(nil), cmdArgs...)
+			} else {
+				pipedInputs = nil
+			}
 			expectCmd = true
 			resetCmdState()
-			i++
+			if c == '|' && i+1 < n && script[i+1] == '|' {
+				i += 2
+			} else {
+				i++
+			}
 			continue
 		}
 
@@ -142,6 +172,7 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 			if fb, blocked := flushEval(); blocked {
 				return fb, true
 			}
+			pipedInputs = nil
 			expectCmd = false
 			resetCmdState()
 			i++
@@ -214,6 +245,22 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 				inEval = true
 			} else if isShellInterpreter(baseCmd) {
 				shellInterp = true
+				for idx := range pendingHeredocs {
+					pendingHeredocs[idx].asShellScript = true
+				}
+				for _, hs := range pendingHereStrings {
+					if fb, blk := detectForbiddenShellCLIDepth(hs, depth+1); blk {
+						return fb, true
+					}
+				}
+				pendingHereStrings = nil
+				if len(pipedInputs) > 0 {
+					joinedPipe := strings.Join(pipedInputs, " ")
+					pipedInputs = nil
+					if fb, blk := detectForbiddenShellCLIDepth(joinedPipe, depth+1); blk {
+						return fb, true
+					}
+				}
 			}
 			expectCmd = false
 			continue
@@ -222,6 +269,9 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 		if inEval {
 			evalArgs = append(evalArgs, tok)
 			continue
+		}
+		if !strings.HasPrefix(tok, "-") {
+			cmdArgs = append(cmdArgs, tok)
 		}
 		if shellInterp {
 			if skipNextShellOptArg {
@@ -271,7 +321,7 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 // (optional fd digits + `<`/`>`, or `&>`/`&>>`), skips the operator and its target word
 // (scanning any command substitutions inside non-heredoc targets), records pending heredocs
 // for `<<` / `<<-`, and returns the next index.
-func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, hd *pendingHeredoc, forbidden string, blocked bool) {
+func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, hd *pendingHeredoc, hereStr string, isHereStr bool, forbidden string, blocked bool) {
 	n := len(script)
 	i := start
 	isHeredoc := false
@@ -301,6 +351,7 @@ func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, 
 				i++
 				if i < n && script[i] == '<' {
 					// Here-string (<<<): not a heredoc.
+					isHereStr = true
 					i++
 				} else {
 					isHeredoc = true
@@ -312,7 +363,7 @@ func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, 
 			}
 		}
 	} else {
-		return start, false, nil, "", false
+		return start, false, nil, "", false, "", false
 	}
 
 	// Skip horizontal whitespace and line continuations between redirection operator and its target word.
@@ -334,15 +385,18 @@ func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, 
 				delimiter: delim,
 				stripTabs: stripTabs,
 				quoted:    quoted,
-			}, "", false
+			}, "", false, "", false
 		}
-		_, wordEnd, _, fb, blk := readShellWord(script, i)
+		word, wordEnd, _, fb, blk := readShellWord(script, i)
 		if blk {
-			return wordEnd, true, nil, fb, true
+			return wordEnd, true, nil, "", false, fb, true
+		}
+		if isHereStr {
+			hereStr = word
 		}
 		i = wordEnd
 	}
-	return i, true, nil, "", false
+	return i, true, nil, hereStr, isHereStr, "", false
 }
 
 // readHeredocDelimiter reads the delimiter token following `<<` or `<<-`,
@@ -405,7 +459,7 @@ func readHeredocDelimiter(script string, start int) (delim string, nextIdx int, 
 // consumePendingHeredocs consumes one or more heredoc bodies queued on the preceding line.
 // Quoted heredocs are skipped literally; unquoted heredocs are scanned only for unescaped
 // command substitutions ($(...) and `...`) without treating body lines as shell commands.
-func consumePendingHeredocs(script string, start int, heredocs []pendingHeredoc) (int, string, bool) {
+func consumePendingHeredocs(script string, start int, heredocs []pendingHeredoc, depth int) (int, string, bool) {
 	i := start
 	n := len(script)
 
@@ -433,9 +487,16 @@ func consumePendingHeredocs(script string, start int, heredocs []pendingHeredoc)
 			}
 		}
 
-		if !hd.quoted && bodyEnd > bodyStart {
-			if fb, ok := scanUnquotedHeredocBody(script[bodyStart:bodyEnd]); ok {
-				return i, fb, true
+		if bodyEnd > bodyStart {
+			body := script[bodyStart:bodyEnd]
+			if hd.asShellScript {
+				if fb, ok := detectForbiddenShellCLIDepth(body, depth+1); ok {
+					return i, fb, true
+				}
+			} else if !hd.quoted {
+				if fb, ok := scanUnquotedHeredocBody(body); ok {
+					return i, fb, true
+				}
 			}
 		}
 	}
@@ -602,12 +663,13 @@ func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst 
 				continue
 			}
 			if i+1 < n && script[i+1] == '\'' {
-				// Bash ANSI-C quoting: $'...'
+				// Bash ANSI-C quoting: $'...' with \xHH, \NNN, \uHHHH, \UHHHHHHHH decoding.
 				i += 2
 				for i < n && script[i] != '\'' {
 					if script[i] == '\\' && i+1 < n {
-						word.WriteByte(script[i+1])
-						i += 2
+						decoded, nextPos := decodeANSICEscape(script, i)
+						word.WriteString(decoded)
+						i = nextPos
 						continue
 					}
 					word.WriteByte(script[i])
@@ -841,4 +903,74 @@ func matchForbiddenForgeCLI(tok string) (string, bool) {
 		return base, true
 	}
 	return "", false
+}
+
+// decodeANSICEscape decodes a single Bash $'...' escape sequence starting at script[i] == '\\'.
+func decodeANSICEscape(script string, i int) (string, int) {
+	n := len(script)
+	if i+1 >= n {
+		return "\\", i + 1
+	}
+	ch := script[i+1]
+	switch ch {
+	case 'a':
+		return "\a", i + 2
+	case 'b':
+		return "\b", i + 2
+	case 'e', 'E':
+		return "\x1b", i + 2
+	case 'f':
+		return "\f", i + 2
+	case 'n':
+		return "\n", i + 2
+	case 'r':
+		return "\r", i + 2
+	case 't':
+		return "\t", i + 2
+	case 'v':
+		return "\v", i + 2
+	case '\\', '\'', '"', '?':
+		return string(ch), i + 2
+	case 'x':
+		j := i + 2
+		for j < n && j < i+4 && isHexDigit(script[j]) {
+			j++
+		}
+		if j > i+2 {
+			if v, err := strconv.ParseUint(script[i+2:j], 16, 8); err == nil {
+				return string([]byte{byte(v)}), j
+			}
+		}
+		return "x", i + 2
+	case 'u', 'U':
+		maxDigits := 4
+		if ch == 'U' {
+			maxDigits = 8
+		}
+		j := i + 2
+		for j < n && j < i+2+maxDigits && isHexDigit(script[j]) {
+			j++
+		}
+		if j > i+2 {
+			if v, err := strconv.ParseUint(script[i+2:j], 16, 32); err == nil {
+				return string(rune(v)), j
+			}
+		}
+		return string(ch), i + 2
+	default:
+		if ch >= '0' && ch <= '7' {
+			j := i + 1
+			for j < n && j < i+4 && script[j] >= '0' && script[j] <= '7' {
+				j++
+			}
+			if v, err := strconv.ParseUint(script[i+1:j], 8, 8); err == nil {
+				return string([]byte{byte(v)}), j
+			}
+		}
+		return string(ch), i + 2
+	}
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }

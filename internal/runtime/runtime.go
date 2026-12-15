@@ -549,6 +549,14 @@ func (r *Router) SetEnvFilterIfUnset(fn func([]string) []string) {
 	r.devContainer.SetEnvFilterIfUnset(fn)
 }
 
+// IsDevContainerTracked reports whether repoRoot currently has a tracked running Dev Container.
+func (r *Router) IsDevContainerTracked(repoRoot string) bool {
+	if r == nil || r.devContainer == nil {
+		return false
+	}
+	return r.devContainer.IsTracked(repoRoot)
+}
+
 func normalizeRepoKey(repoRoot string) string {
 	trimmed := strings.TrimSpace(repoRoot)
 	if trimmed == "" {

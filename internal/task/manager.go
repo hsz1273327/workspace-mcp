@@ -952,7 +952,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 			Env:      filteredEnv,
 		})
 	} else {
-		cmd, err = executor.PrepareCommand(execCtx, runtime.CommandSpec{
+		cmd, err = m.prepareDevContainerCommand(execCtx, executor, repoRoot, 1, 0, runtime.CommandSpec{
 			ProjectName: project,
 			RepoRoot:    repoRoot,
 			WorkDir:     resolvedDir,
@@ -1124,7 +1124,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			Env:      filteredEnv,
 		})
 	} else {
-		cmd, err = executor.PrepareCommand(taskCtx, runtime.CommandSpec{
+		cmd, err = m.prepareDevContainerCommand(taskCtx, executor, repoRoot, 0, 1, runtime.CommandSpec{
 			ProjectName: project,
 			RepoRoot:    repoRoot,
 			WorkDir:     resolvedDir,
@@ -2019,4 +2019,65 @@ func abortUnregisteredBGTask(bt *bgTask) {
 	if bt.onComplete != nil {
 		bt.onComplete(BGStatusKilled)
 	}
+}
+
+// prepareDevContainerCommand runs executor.PrepareCommand and, whenever repoRoot does not
+// already have a tracked running Dev Container, acquires an exclusive per-repo lifecycle
+// guard across ValidateDevContainerConfig + implicit `devcontainer up` so concurrent direct
+// commands (such as run_python) cannot mutate .devcontainer/devcontainer.json mid-validation.
+func (m *Manager) prepareDevContainerCommand(
+	ctx context.Context,
+	executor runtime.Executor,
+	repoRoot string,
+	ownSyncCount int,
+	ownPendingBGCount int,
+	spec runtime.CommandSpec,
+) (*exec.Cmd, error) {
+	if repoRoot != "" && !m.router.IsDevContainerTracked(repoRoot) {
+		releaseLifecycle, err := m.acquireImplicitLifecycle(repoRoot, ownSyncCount, ownPendingBGCount)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseLifecycle()
+	}
+	return executor.PrepareCommand(ctx, spec)
+}
+
+func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPendingBGCount int) (func(), error) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("task manager is shutting down")
+	}
+	if m.activeLifecycle[repoRoot] > 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cannot start Dev Container for %q while another lifecycle operation is in progress", repoRoot)
+	}
+	if m.activeSync[repoRoot] > ownSyncCount || m.pendingBGRoots[repoRoot] > ownPendingBGCount {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while other commands are active on the repository; wait for active commands to finish or call devcontainer_control(action=\"up\")", repoRoot)
+	}
+	for _, bt := range m.tasks {
+		if bt.info.Status == BGStatusRunning && bt.repoRoot == repoRoot {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while background tasks are running on the repository", repoRoot)
+		}
+	}
+	if m.activeLifecycle == nil {
+		m.activeLifecycle = make(map[string]int)
+	}
+	m.activeLifecycle[repoRoot]++
+	m.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			m.activeLifecycle[repoRoot]--
+			if m.activeLifecycle[repoRoot] <= 0 {
+				delete(m.activeLifecycle, repoRoot)
+			}
+			m.mu.Unlock()
+		})
+	}, nil
 }

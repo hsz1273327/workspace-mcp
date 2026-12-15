@@ -85,7 +85,7 @@ func TestDevContainerExecutor_CustomEnvFilterAppliedEverywhere_R14(t *testing.T)
 
 	t.Setenv("ADMIN_PASS", "super-secret-admin")
 	t.Setenv("RCLONE_AUTH", "super-secret-rclone")
-	t.Setenv("SAFE_PUBLIC_VAR", "visible-value")
+	t.Setenv("LANG", "C.UTF-8")
 
 	router := NewRouter(ModeDevContainer, nil, stubCLI)
 	router.SetEnvFilter(func(env []string) []string {
@@ -109,8 +109,8 @@ func TestDevContainerExecutor_CustomEnvFilterAppliedEverywhere_R14(t *testing.T)
 		if strings.Contains(joined, "super-secret-rclone") || strings.Contains(joined, "RCLONE_AUTH=") {
 			t.Fatalf("%s leaked RCLONE_AUTH", label)
 		}
-		if !strings.Contains(joined, "SAFE_PUBLIC_VAR=visible-value") {
-			t.Fatalf("%s unexpectedly stripped SAFE_PUBLIC_VAR", label)
+		if !strings.Contains(joined, "LANG=C.UTF-8") {
+			t.Fatalf("%s unexpectedly stripped allowlisted LANG", label)
 		}
 	}
 

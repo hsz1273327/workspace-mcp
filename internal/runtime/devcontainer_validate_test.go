@@ -344,6 +344,7 @@ func TestSanitizeDevContainerEnv(t *testing.T) {
 		"MY_SERVICE_PASSWORD=hunter2",
 		"AWS_ACCESS_KEY_ID=AKIA",
 		"SOME_CREDENTIAL=value",
+		"DOCKER_AUTH_CONFIG={\"auths\":{}}",
 		"HARMLESS=ok",
 	}
 	filtered := SanitizeDevContainerEnv(env)
@@ -358,6 +359,8 @@ func TestSanitizeDevContainerEnv(t *testing.T) {
 		"MY_SERVICE_PASSWORD=",
 		"AWS_ACCESS_KEY_ID=",
 		"SOME_CREDENTIAL=",
+		"DOCKER_AUTH_CONFIG=",
+		"HARMLESS=",
 	} {
 		if strings.Contains(joined, dropped) {
 			t.Fatalf("expected %q to be removed from devcontainer env, got: %v", dropped, filtered)
@@ -379,7 +382,6 @@ func TestSanitizeDevContainerEnv(t *testing.T) {
 		"TERM=xterm-256color",
 		"USER=dev",
 		"XDG_RUNTIME_DIR=/run/user/1000",
-		"HARMLESS=ok",
 	} {
 		if !strings.Contains(joined, kept) {
 			t.Fatalf("expected %q to be preserved, got: %v", kept, filtered)
@@ -408,8 +410,8 @@ func TestDevContainerPrepareCommandSanitizesExplicitEnv(t *testing.T) {
 	if strings.Contains(joined, "GITHUB_TOKEN=") {
 		t.Fatalf("expected GITHUB_TOKEN to be stripped from devcontainer exec env, got %v", cmd.Env)
 	}
-	if !strings.Contains(joined, "PATH=/usr/bin") || !strings.Contains(joined, "HARMLESS=ok") {
-		t.Fatalf("expected non-sensitive env to remain, got %v", cmd.Env)
+	if !strings.Contains(joined, "PATH=/usr/bin") || strings.Contains(joined, "HARMLESS=ok") {
+		t.Fatalf("expected only allowlisted env to remain, got %v", cmd.Env)
 	}
 }
 

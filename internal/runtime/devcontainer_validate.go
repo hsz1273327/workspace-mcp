@@ -98,7 +98,13 @@ func ValidateDevContainerConfig(workspaceFolder string) error {
 	if err := validateWorkspaceMount(cfg["workspaceMount"], resolvedFolder); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
 	}
+	if err := validateFeatures(cfg); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
 	if err := validateBuildPaths(cfg, dcDirResolved, resolvedFolder); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateLocalEnvReferences(cfg); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
 	}
 	return nil
@@ -203,11 +209,15 @@ func validateRunArgs(raw any, workspaceFolder string) error {
 					i++
 				}
 			}
-			if strings.EqualFold(strings.TrimSpace(value), "host") {
+			valLower := strings.ToLower(strings.TrimSpace(value))
+			if valLower == "host" {
 				return fmt.Errorf("runArgs %q is forbidden (host namespace sharing)", arg)
 			}
-		case "--device":
-			return fmt.Errorf("runArgs %q is forbidden (host device passthrough)", arg)
+			if strings.HasPrefix(valLower, "container:") {
+				return fmt.Errorf("runArgs %q is forbidden (cross-container namespace sharing)", arg)
+			}
+		case "--device", "--device-cgroup-rule", "--gpus":
+			return fmt.Errorf("runArgs %q is forbidden (host device or GPU passthrough)", arg)
 		case "--env-file", "--cidfile", "--label-file":
 			return fmt.Errorf("runArgs %q is forbidden (host file path access outside workspace mount validation)", arg)
 		case "--volumes-from":
@@ -225,8 +235,8 @@ func validateRunArgs(raw any, workspaceFolder string) error {
 				value = args[i+1]
 				i++
 			}
-			if isDangerousCapability(value) {
-				return fmt.Errorf("runArgs %q is forbidden (dangerous Linux capability)", arg)
+			if !isAllowedCapability(value) {
+				return fmt.Errorf("runArgs %q is forbidden (dangerous Linux capability: adding capabilities is denied by default)", arg)
 			}
 		case "-v", "--volume":
 			if !hasValue && i+1 < len(args) {
@@ -312,17 +322,11 @@ func isDangerousSecurityOpt(value string) bool {
 		strings.Contains(lower, "label:disable")
 }
 
-func isDangerousCapability(value string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(value))
-	if upper == "" {
-		return false
-	}
-	for _, cap := range []string{"ALL", "SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_OVERRIDE", "NET_ADMIN"} {
-		if strings.Contains(upper, cap) {
-			return true
-		}
-	}
-	return false
+// isAllowedCapability enforces a default-deny policy on --cap-add in repo-controlled
+// devcontainer.json so dangerous capabilities (SYS_ADMIN, MKNOD, SYS_RAWIO, BPF, PERFMON,
+// etc.) cannot be granted by untrusted repositories.
+func isAllowedCapability(value string) bool {
+	return strings.TrimSpace(value) == ""
 }
 
 func validateVolumeArgument(value, workspaceFolder string) error {
@@ -454,8 +458,81 @@ func validateBuildPaths(cfg map[string]any, dcDirResolved, workspaceFolder strin
 		if err := checkRelPath(buildMap["context"], "build.context"); err != nil {
 			return err
 		}
+		if rawOpts, hasOpts := buildMap["options"]; hasOpts && rawOpts != nil {
+			switch v := rawOpts.(type) {
+			case []any:
+				if len(v) > 0 {
+					return errors.New("build.options is forbidden because arbitrary docker build flags (such as --network=host or --output) can bypass isolation or write outside the workspace")
+				}
+			default:
+				return errors.New("build.options is forbidden because arbitrary docker build flags can bypass isolation")
+			}
+		}
 	}
 	return nil
+}
+
+// validateFeatures rejects non-empty Dev Container features declarations because feature
+// metadata (devcontainer-feature.json) can inject privileged containers, capAdd,
+// securityOpt, or host mounts outside devcontainer.json static validation.
+func validateFeatures(cfg map[string]any) error {
+	value, ok := cfg["features"]
+	if !ok || value == nil {
+		return nil
+	}
+	if m, ok := value.(map[string]any); ok && len(m) == 0 {
+		return nil
+	}
+	return errors.New("features is forbidden because Dev Container features can declare privileged containers, extra capabilities, securityOpt, or host bind mounts outside devcontainer.json validation")
+}
+
+// validateLocalEnvReferences walks all string values in devcontainer.json and rejects
+// ${localEnv:VAR} references to any environment variable outside the strict DevContainer
+// allowlist, preventing malicious repos from copying host secrets into the container.
+func validateLocalEnvReferences(v any) error {
+	switch node := v.(type) {
+	case string:
+		return checkLocalEnvInString(node)
+	case []any:
+		for _, item := range node {
+			if err := validateLocalEnvReferences(item); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for _, val := range node {
+			if err := validateLocalEnvReferences(val); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkLocalEnvInString(s string) error {
+	const prefix = "${localEnv:"
+	rest := s
+	for {
+		idx := strings.Index(rest, prefix)
+		if idx < 0 {
+			return nil
+		}
+		rest = rest[idx+len(prefix):]
+		end := strings.IndexByte(rest, '}')
+		if end < 0 {
+			return errors.New("malformed ${localEnv:...} reference in devcontainer.json")
+		}
+		expr := rest[:end]
+		rest = rest[end+1:]
+		varName := expr
+		if colon := strings.IndexByte(expr, ':'); colon >= 0 {
+			varName = expr[:colon]
+		}
+		varName = strings.TrimSpace(varName)
+		if varName == "" || !isAllowedDevContainerEnv(strings.ToUpper(varName)) {
+			return fmt.Errorf("${localEnv:%s} references a non-allowlisted host environment variable", varName)
+		}
+	}
 }
 
 func validateMountString(spec, workspaceFolder string) error {
@@ -708,8 +785,10 @@ func isJSONWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
-// SanitizeDevContainerEnv returns a copy of env with control-plane secrets
-// removed so they are not inherited by `devcontainer` CLI child processes.
+// SanitizeDevContainerEnv returns a copy of env retaining ONLY a strict allowlist of
+// non-sensitive variables required by the `devcontainer` and `docker` CLIs. Any control-plane
+// secrets, DOCKER_AUTH_CONFIG, or arbitrary host environment variables are stripped so they
+// cannot be inherited or exfiltrated via ${localEnv:...} in repo-controlled configs.
 func SanitizeDevContainerEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
@@ -717,45 +796,36 @@ func SanitizeDevContainerEnv(env []string) []string {
 		if eq <= 0 {
 			continue
 		}
-		name := entry[:eq]
-		upper := strings.ToUpper(name)
-		if isPreservedDevContainerEnv(upper) {
+		upper := strings.ToUpper(entry[:eq])
+		if isAllowedDevContainerEnv(upper) {
 			out = append(out, entry)
-			continue
 		}
-		if isSensitiveDevContainerEnv(upper) {
-			continue
-		}
-		out = append(out, entry)
 	}
 	return out
 }
 
-func isPreservedDevContainerEnv(upperName string) bool {
+func isAllowedDevContainerEnv(upperName string) bool {
+	if upperName == "DOCKER_AUTH_CONFIG" {
+		return false
+	}
 	switch upperName {
-	case "PATH", "HOME", "DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_CONFIG",
-		"TMPDIR", "LANG", "TERM", "USER":
+	case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP",
+		"LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CI",
+		"DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_CONFIG",
+		"DOCKER_BUILDKIT", "COMPOSE_DOCKER_CLI_BUILD",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY":
 		return true
 	}
-	if strings.HasPrefix(upperName, "LC_") || strings.HasPrefix(upperName, "XDG_") {
+	if strings.HasPrefix(upperName, "LC_") {
 		return true
 	}
-	if strings.HasSuffix(upperName, "_PROXY") || upperName == "PROXY" {
-		return true
-	}
-	return false
-}
-
-func isSensitiveDevContainerEnv(upperName string) bool {
-	for _, prefix := range []string{"WORKSPACE_MCP_", "GH_", "GITHUB_", "GITEA_", "CF_ACCESS_", "OAUTH_"} {
-		if strings.HasPrefix(upperName, prefix) {
-			return true
+	if strings.HasPrefix(upperName, "XDG_") {
+		for _, kw := range []string{"TOKEN", "SECRET", "KEY", "PASS", "CRED", "AUTH"} {
+			if strings.Contains(upperName, kw) {
+				return false
+			}
 		}
-	}
-	for _, keyword := range []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"} {
-		if strings.Contains(upperName, keyword) {
-			return true
-		}
+		return true
 	}
 	return false
 }

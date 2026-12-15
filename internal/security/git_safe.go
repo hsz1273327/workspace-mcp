@@ -40,6 +40,7 @@ func SafeGitArgs(readOnly bool) []string {
 		"-c", "core.alternateRefsCommand=",
 		"-c", "protocol.ext.allow=never",
 		"-c", "credential.helper=",
+		"-c", "diff.external=false",
 		"-c", "gpg.program=false",
 		"-c", "gpg.ssh.defaultKeyCommand=false",
 		"-c", "commit.gpgSign=false",
@@ -174,15 +175,27 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 	cur := filepath.Clean(startDir)
 	for {
 		dotGit := filepath.Join(cur, ".git")
-		info, err := os.Stat(dotGit)
+		info, err := os.Lstat(dotGit)
 		if err == nil {
-			if info.IsDir() {
-				return existingPaths(
-					filepath.Join(dotGit, "config"),
-					filepath.Join(dotGit, "config.worktree"),
-				), nil
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("refusing control-plane git execution: symlinked .git %q is forbidden", dotGit)
 			}
-			// Linked worktree or submodule: .git is a regular file containing "gitdir: <path>"
+			curResolved, rErr := filepath.EvalSymlinks(cur)
+			if rErr != nil {
+				return nil, fmt.Errorf("resolve repository root %q: %w", cur, rErr)
+			}
+			if info.IsDir() {
+				dotGitResolved := filepath.Join(curResolved, ".git")
+				configs := existingPaths(
+					filepath.Join(dotGitResolved, "config"),
+					filepath.Join(dotGitResolved, "config.worktree"),
+				)
+				if err := verifyContainedConfigFiles(dotGitResolved, configs); err != nil {
+					return nil, err
+				}
+				return configs, nil
+			}
+			// Linked worktree or submodule: .git is a regular file containing "gitdir: <path>".
 			raw, readErr := os.ReadFile(dotGit)
 			if readErr != nil {
 				return nil, fmt.Errorf("read .git pointer %q: %w", dotGit, readErr)
@@ -193,24 +206,62 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 				return nil, fmt.Errorf("malformed .git pointer file %q", dotGit)
 			}
 			gitDir := strings.TrimSpace(gitDirRel)
+			if gitDir == "" {
+				return nil, fmt.Errorf("empty gitdir in .git pointer file %q", dotGit)
+			}
 			if !filepath.IsAbs(gitDir) {
-				gitDir = filepath.Clean(filepath.Join(cur, gitDir))
+				gitDir = filepath.Clean(filepath.Join(curResolved, gitDir))
+			}
+			gitDirResolved, gErr := filepath.EvalSymlinks(gitDir)
+			if gErr != nil {
+				return nil, fmt.Errorf("resolve .git gitdir %q: %w", gitDir, gErr)
+			}
+			// Enforce containment: gitdir must reside inside the repository root, OR
+			// curResolved must be an isolated review worktree under <wsRoot>/.workspace-mcp-review/<name>
+			// whose gitdir points to a real <repo>/.git/worktrees/<name> inside the same <wsRoot>.
+			allowedRoot := curResolved
+			if wsRoot, wtName, isReviewWT := reviewWorktreeWorkspaceRoot(curResolved); isReviewWT {
+				if filepath.Base(gitDirResolved) == wtName &&
+					filepath.Base(filepath.Dir(gitDirResolved)) == "worktrees" &&
+					filepath.Base(filepath.Dir(filepath.Dir(gitDirResolved))) == ".git" {
+					mainDotGit := filepath.Dir(filepath.Dir(gitDirResolved))
+					mainRepo := filepath.Dir(mainDotGit)
+					if isPathStrictlyInside(wsRoot, mainRepo) || mainRepo == wsRoot {
+						if mainInfo, mErr := os.Lstat(mainDotGit); mErr == nil && mainInfo.IsDir() && mainInfo.Mode()&os.ModeSymlink == 0 {
+							allowedRoot = mainRepo
+						}
+					}
+				}
+			}
+			if !isPathStrictlyInside(allowedRoot, gitDirResolved) {
+				return nil, fmt.Errorf("refusing control-plane git execution: .git gitdir %q escapes repository root %q", gitDir, cur)
 			}
 			candidates := []string{
-				filepath.Join(gitDir, "config"),
-				filepath.Join(gitDir, "config.worktree"),
+				filepath.Join(gitDirResolved, "config"),
+				filepath.Join(gitDirResolved, "config.worktree"),
 			}
-			if commonRaw, cErr := os.ReadFile(filepath.Join(gitDir, "commondir")); cErr == nil {
+			if commonRaw, cErr := os.ReadFile(filepath.Join(gitDirResolved, "commondir")); cErr == nil {
 				commonRel := strings.TrimSpace(string(commonRaw))
 				if commonRel != "" {
 					commonDir := commonRel
 					if !filepath.IsAbs(commonDir) {
-						commonDir = filepath.Clean(filepath.Join(gitDir, commonDir))
+						commonDir = filepath.Clean(filepath.Join(gitDirResolved, commonDir))
 					}
-					candidates = append(candidates, filepath.Join(commonDir, "config"))
+					commonResolved, crErr := filepath.EvalSymlinks(commonDir)
+					if crErr != nil {
+						return nil, fmt.Errorf("resolve .git commondir %q: %w", commonDir, crErr)
+					}
+					if !isPathStrictlyInside(allowedRoot, commonResolved) {
+						return nil, fmt.Errorf("refusing control-plane git execution: .git commondir %q escapes repository root %q", commonDir, cur)
+					}
+					candidates = append(candidates, filepath.Join(commonResolved, "config"))
 				}
 			}
-			return existingPaths(candidates...), nil
+			configs := existingPaths(candidates...)
+			if err := verifyContainedConfigFiles(allowedRoot, configs); err != nil {
+				return nil, err
+			}
+			return configs, nil
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -218,6 +269,39 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 		}
 		cur = parent
 	}
+}
+
+func reviewWorktreeWorkspaceRoot(worktreeDir string) (wsRoot, wtName string, ok bool) {
+	parent := filepath.Dir(worktreeDir)
+	if filepath.Base(parent) != ReviewWorktreeDirName {
+		return "", "", false
+	}
+	wsRoot = filepath.Dir(parent)
+	if wsRoot == "" || wsRoot == parent {
+		return "", "", false
+	}
+	return wsRoot, filepath.Base(worktreeDir), true
+}
+
+func isPathStrictlyInside(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != "" && !filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func verifyContainedConfigFiles(allowedRoot string, paths []string) error {
+	for _, p := range paths {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return fmt.Errorf("resolve git config %q: %w", p, err)
+		}
+		if !isPathStrictlyInside(allowedRoot, resolved) {
+			return fmt.Errorf("refusing control-plane git execution: git config %q escapes repository root %q", p, allowedRoot)
+		}
+	}
+	return nil
 }
 
 func existingPaths(paths ...string) []string {

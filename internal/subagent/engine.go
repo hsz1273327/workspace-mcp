@@ -723,6 +723,12 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 	runCmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 	runCmd.Env = runEnv
 	if out, err := runCmd.CombinedOutput(); err != nil {
+		// Best-effort cleanup in case docker daemon created the container before ctx cancellation/error.
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanCmd := exec.CommandContext(cleanCtx, e.dockerBinary, "rm", "-f", containerName)
+		cleanCmd.Env = baseEnv
+		_ = cleanCmd.Run()
+		cleanCancel()
 		return fmt.Errorf("start subagent docker container %q: %w: %s", containerName, err, e.RedactString(strings.TrimSpace(string(out))))
 	}
 
@@ -798,10 +804,8 @@ func (e *Engine) Shutdown() {
 	var toRemove []string
 	e.mu.Lock()
 	for name, mc := range e.containers {
-		if mc.running {
-			mc.running = false
-			toRemove = append(toRemove, name)
-		}
+		mc.running = false
+		toRemove = append(toRemove, name)
 		delete(e.containers, name)
 	}
 	e.mu.Unlock()
