@@ -480,6 +480,24 @@ subagent:
   #                   零 LLM API Key / OAuth / Forge 凭据泄漏，DevContainer 不可用或校验失败时 fail-closed 不降级
   # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER
   dispatch_exec_mode_prefer: "subagent"
+  # 可选：手术团队多角色配置（subagent.roles.<name>，如 assistant / clerk）
+  # 每个角色可独立绑定 model / llm_provider / extra_args / exec_mode / writable_paths / denied_paths / allow_write_override / system_prompt / timeout；
+  # 启用后 dispatch_subagent 须显式传入 role，并启用三层硬防越权（策略校验 + direct 模式 Landlock + 事后基线快照 Diff 自动回滚越界改动并上报 policy_violation: true）。
+  roles: {}
+  #   assistant:
+  #     model: ""
+  #     llm_provider: ""
+  #     exec_mode: "devcontainer"
+  #     writable_paths: ["**/*_test.go", "tests/**"]
+  #     denied_paths: [".github/workflows/**", "Dockerfile"]
+  #     allow_write_override: true
+  #   clerk:
+  #     model: ""
+  #     llm_provider: ""
+  #     exec_mode: "direct"
+  #     writable_paths: ["docs/**", "README*.md", ".notes/**"]
+  #     denied_paths: [".github/workflows/**", "Dockerfile"]
+  #     allow_write_override: false
   # 自定义代码审查 Prompt 基础模板（以下为 workspace-mcp 内置默认值，可直接在此基础上微调；
   # 系统会自动在其后追加目标仓库、分支范围、关注点及变更/文件清单）。
   # 如需从外部文件加载，可改用 review_prompt_file / full_review_prompt_file（绝对路径，与内联字段互斥）。

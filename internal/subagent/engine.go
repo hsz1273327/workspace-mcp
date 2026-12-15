@@ -48,9 +48,13 @@ type RunRequest struct {
 	SessionID string
 	Model     string
 	Provider  string
-	Timeout   time.Duration
+	Timeout       time.Duration
 	// ExtraEnv holds optional non-secret control-plane bridge env vars (only forwarded in ModeDispatch).
-	ExtraEnv []string
+	ExtraEnv      []string
+	// ExtraArgs holds optional role-configured CLI arguments (only forwarded in ModeDispatch).
+	ExtraArgs     []string
+	// WritablePaths holds role-effective relative path globs for Landlock direct-mode write confinement.
+	WritablePaths []string
 }
 
 // PreparedCommand bundles a ready-to-start *exec.Cmd with idempotent lifecycle hooks.
@@ -304,6 +308,9 @@ func (e *Engine) BuildPiArgs(req RunRequest) ([]string, error) {
 		} else if sessionDir == "" {
 			args = append(args, "--no-session")
 		}
+		if len(req.ExtraArgs) > 0 {
+			args = append(args, req.ExtraArgs...)
+		}
 	default:
 		return nil, fmt.Errorf("unsupported subagent run mode %q", req.Mode)
 	}
@@ -446,6 +453,30 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			if prepErr != nil {
 				releaseFn()
 				return nil, fmt.Errorf("prepare landlock sandbox for direct review: %w", prepErr)
+			}
+		} else if len(req.WritablePaths) > 0 {
+			repoRoot := repoRootForWorkDir(e.workspaceRoot, workDir)
+			rwDirs := DeriveLandlockRWDirs(repoRoot, req.WritablePaths)
+			var extraRO []string
+			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
+				extraRO = append(extraRO, nodePath)
+			}
+			var prepErr error
+			cmd, prepErr = security.PrepareLandlockCommand(ctx, security.LandlockCommandRequest{
+				Config: security.SandboxConfig{
+					Mode:         security.SandboxLandlock,
+					ExtraROPaths: extraRO,
+					ExtraRWPaths: rwDirs,
+				},
+				RepoRoot:     repoRoot,
+				WorkDir:      workDir,
+				Command:      e.binary,
+				Args:         piArgs,
+				Env:          append(cmdEnv, req.ExtraEnv...),
+				ReadOnlyRepo: true,
+			})
+			if prepErr != nil {
+				return nil, fmt.Errorf("prepare landlock sandbox for role-scoped dispatch: %w", prepErr)
 			}
 		} else {
 			cmd = exec.CommandContext(ctx, e.binary, piArgs...)
