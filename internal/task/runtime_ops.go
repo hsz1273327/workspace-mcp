@@ -1,0 +1,600 @@
+package task
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+const (
+	GCScopeIdleDevContainers     = "idle_devcontainers"
+	GCScopeOrphanReviewWorktrees = "orphan_review_worktrees"
+	GCScopeExpiredLogs           = "expired_logs"
+	GCScopeDockerDangling        = "docker_dangling"
+)
+
+var validGCScopes = map[string]struct{}{
+	GCScopeIdleDevContainers:     {},
+	GCScopeOrphanReviewWorktrees: {},
+	GCScopeExpiredLogs:           {},
+	GCScopeDockerDangling:        {},
+}
+
+var defaultGCScopes = []string{
+	GCScopeIdleDevContainers,
+	GCScopeOrphanReviewWorktrees,
+	GCScopeExpiredLogs,
+}
+
+// CgroupStats reports container cgroup v2 or v1 resource watermarks.
+type CgroupStats struct {
+	Version          string  `json:"version"` // "v2", "v1", or "unavailable"
+	PidsCurrent      int64   `json:"pids_current,omitempty"`
+	PidsMax          string  `json:"pids_max,omitempty"`
+	CPUQuotaCores    float64 `json:"cpu_quota_cores,omitempty"`
+	MemoryUsageBytes int64   `json:"memory_usage_bytes,omitempty"`
+	MemoryMaxBytes   int64   `json:"memory_max_bytes,omitempty"`
+}
+
+// GoRuntimeStats reports control-plane Go runtime metrics.
+type GoRuntimeStats struct {
+	Goroutines    int    `json:"goroutines"`
+	GOMAXPROCS    int    `json:"gomaxprocs"`
+	MemAllocBytes uint64 `json:"mem_alloc_bytes"`
+	MemSysBytes   uint64 `json:"mem_sys_bytes"`
+}
+
+// ZombieStats reports zombie process count when /proc is readable.
+type ZombieStats struct {
+	Available bool `json:"available"`
+	Count     int  `json:"count"`
+}
+
+// StorageDiagnostics summarizes control-plane log and review worktree disk usage.
+type StorageDiagnostics struct {
+	TaskLogDir            string `json:"task_log_dir,omitempty"`
+	TaskLogFiles          int    `json:"task_log_files"`
+	TaskLogBytes          int64  `json:"task_log_bytes"`
+	OrphanReviewWorktrees int    `json:"orphan_review_worktrees"`
+}
+
+// SidecarHealth summarizes configured sidecar connectivity without exposing credentials.
+type SidecarHealth struct {
+	Docker        string `json:"docker"`
+	ValkeyPreview string `json:"valkey_preview"`
+	RcloneSync    string `json:"rclone_sync"`
+}
+
+// RuntimeDiagnostics is returned by runtime_ops(action="diagnostics").
+type RuntimeDiagnostics struct {
+	Timestamp            string             `json:"timestamp"`
+	Cgroup               CgroupStats        `json:"cgroup"`
+	GoRuntime            GoRuntimeStats     `json:"go_runtime"`
+	Zombies              ZombieStats        `json:"zombies"`
+	RunningBGTasks       int                `json:"running_bg_tasks"`
+	TrackedBGTasks       int                `json:"tracked_bg_tasks"`
+	ActiveLifecycleRepos int                `json:"active_lifecycle_repos"`
+	Storage              StorageDiagnostics `json:"storage"`
+	Sidecars             SidecarHealth      `json:"sidecars"`
+}
+
+// DiagnosticsOptions provides optional probes for sidecar health.
+type DiagnosticsOptions struct {
+	CgroupRoot     string // defaults to "/sys/fs/cgroup"
+	ProcRoot       string // defaults to "/proc"
+	CheckPreview   func(context.Context) error
+	HasRcloneSync  bool
+	SkipDockerInfo bool
+}
+
+// GCItemSummary describes a single reclaimable or reclaimed item.
+type GCItemSummary struct {
+	Scope          string `json:"scope"`
+	Target         string `json:"target"`
+	EstimatedBytes int64  `json:"estimated_bytes"`
+	Action         string `json:"action"` // "would_remove", "removed", "skipped", "error"
+	Detail         string `json:"detail,omitempty"`
+}
+
+// RuntimeGCResult is returned by runtime_ops(action="gc").
+type RuntimeGCResult struct {
+	DryRun              bool            `json:"dry_run"`
+	Scopes              []string        `json:"scopes"`
+	Items               []GCItemSummary `json:"items"`
+	ReclaimedBytes      int64           `json:"reclaimed_bytes"`
+	EstimatedReclaimB   int64           `json:"estimated_reclaim_bytes"`
+	SkippedActiveLocked int             `json:"skipped_active_locked"`
+}
+
+// CollectRuntimeDiagnostics gathers read-only control-plane, cgroup, storage, and sidecar diagnostics.
+func (m *Manager) CollectRuntimeDiagnostics(ctx context.Context, opts DiagnosticsOptions) *RuntimeDiagnostics {
+	cgroupRoot := strings.TrimSpace(opts.CgroupRoot)
+	if cgroupRoot == "" {
+		cgroupRoot = "/sys/fs/cgroup"
+	}
+	procRoot := strings.TrimSpace(opts.ProcRoot)
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+
+	var ms goruntime.MemStats
+	goruntime.ReadMemStats(&ms)
+
+	allTasks := m.ListBG()
+	runningCount := 0
+	runningReviewIDs := make(map[string]struct{})
+	for _, t := range allTasks {
+		if t.Status == BGStatusRunning {
+			runningCount++
+			if strings.HasPrefix(t.ID, "rev-") {
+				runningReviewIDs[t.ID] = struct{}{}
+			}
+		}
+	}
+
+	m.mu.Lock()
+	activeLifecycleCount := len(m.activeLifecycle)
+	m.mu.Unlock()
+
+	logDir := ""
+	if m.output != nil {
+		logDir = m.output.LogDir()
+	}
+	logFiles, logBytes := scanDirStats(logDir)
+	orphanWorktrees := len(m.findOrphanReviewWorktrees(runningReviewIDs))
+
+	dockerStatus := "unavailable"
+	if !opts.SkipDockerInfo {
+		dockerStatus = probeDockerHealth(ctx)
+	}
+	previewStatus := "not_configured"
+	if opts.CheckPreview != nil {
+		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if err := opts.CheckPreview(pCtx); err == nil {
+			previewStatus = "ok"
+		} else {
+			previewStatus = "error"
+		}
+		cancel()
+	}
+	rcloneStatus := "not_configured"
+	if opts.HasRcloneSync {
+		rcloneStatus = "configured"
+	}
+
+	return &RuntimeDiagnostics{
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		Cgroup:    ReadCgroupStats(cgroupRoot),
+		GoRuntime: GoRuntimeStats{
+			Goroutines:    goruntime.NumGoroutine(),
+			GOMAXPROCS:    goruntime.GOMAXPROCS(0),
+			MemAllocBytes: ms.Alloc,
+			MemSysBytes:   ms.Sys,
+		},
+		Zombies:              CountZombieProcesses(procRoot),
+		RunningBGTasks:       runningCount,
+		TrackedBGTasks:       len(allTasks),
+		ActiveLifecycleRepos: activeLifecycleCount,
+		Storage: StorageDiagnostics{
+			TaskLogDir:            logDir,
+			TaskLogFiles:          logFiles,
+			TaskLogBytes:          logBytes,
+			OrphanReviewWorktrees: orphanWorktrees,
+		},
+		Sidecars: SidecarHealth{
+			Docker:        dockerStatus,
+			ValkeyPreview: previewStatus,
+			RcloneSync:    rcloneStatus,
+		},
+	}
+}
+
+// RunRuntimeGC previews (dryRun=true) or executes (dryRun=false) whitelisted safe garbage collection.
+func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool, idleTTL time.Duration) (*RuntimeGCResult, error) {
+	if idleTTL <= 0 {
+		idleTTL = 2 * time.Hour
+	}
+	effScopes, err := normalizeGCScopes(scopes)
+	if err != nil {
+		return nil, err
+	}
+
+	allTasks := m.ListBG()
+	runningReviewIDs := make(map[string]struct{})
+	activeLogPaths := make(map[string]struct{})
+	for _, t := range allTasks {
+		if t.Status == BGStatusRunning {
+			if strings.HasPrefix(t.ID, "rev-") {
+				runningReviewIDs[t.ID] = struct{}{}
+			}
+			if t.LogPath != "" {
+				activeLogPaths[filepath.Clean(t.LogPath)] = struct{}{}
+			}
+		}
+	}
+
+	res := &RuntimeGCResult{
+		DryRun: dryRun,
+		Scopes: effScopes,
+		Items:  make([]GCItemSummary, 0),
+	}
+
+	for _, scope := range effScopes {
+		switch scope {
+		case GCScopeOrphanReviewWorktrees:
+			orphans := m.findOrphanReviewWorktrees(runningReviewIDs)
+			for _, fullPath := range orphans {
+				size := dirSizeBytes(fullPath)
+				res.EstimatedReclaimB += size
+				name := filepath.Base(fullPath)
+				if dryRun {
+					res.Items = append(res.Items, GCItemSummary{
+						Scope:          scope,
+						Target:         name,
+						EstimatedBytes: size,
+						Action:         "would_remove",
+					})
+					continue
+				}
+				if rmErr := os.RemoveAll(fullPath); rmErr != nil {
+					res.Items = append(res.Items, GCItemSummary{
+						Scope:  scope,
+						Target: name,
+						Action: "error",
+						Detail: rmErr.Error(),
+					})
+				} else {
+					res.ReclaimedBytes += size
+					res.Items = append(res.Items, GCItemSummary{
+						Scope:          scope,
+						Target:         name,
+						EstimatedBytes: size,
+						Action:         "removed",
+					})
+				}
+			}
+
+		case GCScopeExpiredLogs:
+			logDir := ""
+			if m.output != nil {
+				logDir = m.output.LogDir()
+			}
+			retention := m.limits.TaskLogRetention
+			if retention <= 0 {
+				retention = 7 * 24 * time.Hour
+			}
+			cutoff := time.Now().Add(-retention)
+			if logDir != "" {
+				entries, readErr := os.ReadDir(logDir)
+				if readErr == nil {
+					for _, entry := range entries {
+						if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
+							continue
+						}
+						full := filepath.Join(logDir, entry.Name())
+						if _, active := activeLogPaths[filepath.Clean(full)]; active {
+							res.SkippedActiveLocked++
+							continue
+						}
+						info, statErr := entry.Info()
+						if statErr != nil || info.ModTime().After(cutoff) {
+							continue
+						}
+						size := info.Size()
+						res.EstimatedReclaimB += size
+						if dryRun {
+							res.Items = append(res.Items, GCItemSummary{
+								Scope:          scope,
+								Target:         entry.Name(),
+								EstimatedBytes: size,
+								Action:         "would_remove",
+							})
+							continue
+						}
+						if rmErr := os.Remove(full); rmErr != nil {
+							res.Items = append(res.Items, GCItemSummary{
+								Scope:  scope,
+								Target: entry.Name(),
+								Action: "error",
+								Detail: rmErr.Error(),
+							})
+						} else {
+							res.ReclaimedBytes += size
+							res.Items = append(res.Items, GCItemSummary{
+								Scope:          scope,
+								Target:         entry.Name(),
+								EstimatedBytes: size,
+								Action:         "removed",
+							})
+						}
+					}
+				}
+			}
+
+		case GCScopeIdleDevContainers:
+			m.mu.Lock()
+			activeCount := len(m.activeLifecycle)
+			m.mu.Unlock()
+			if activeCount > 0 {
+				res.SkippedActiveLocked += activeCount
+			}
+			if dryRun {
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: "idle_managed_devcontainers",
+					Action: "would_remove",
+					Detail: fmt.Sprintf("would reap idle managed DevContainers (active lifecycle locks skipped: %d)", activeCount),
+				})
+			} else if m.router != nil {
+				reaped := m.router.ReclaimIdleDevContainers(ctx, idleTTL, m.ActiveRepoRoots())
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: "idle_managed_devcontainers",
+					Action: "removed",
+					Detail: fmt.Sprintf("reaped %d idle managed DevContainer(s)", len(reaped)),
+				})
+			}
+
+		case GCScopeDockerDangling:
+			if dryRun {
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: "docker_dangling_images_and_build_cache",
+					Action: "would_remove",
+					Detail: "would run whitelisted `docker image prune -f` and `docker builder prune -f`",
+				})
+				continue
+			}
+			if _, lookErr := exec.LookPath("docker"); lookErr != nil {
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: "docker_dangling_images_and_build_cache",
+					Action: "skipped",
+					Detail: "docker CLI unavailable",
+				})
+				continue
+			}
+			pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			imgOut, imgErr := exec.CommandContext(pruneCtx, "docker", "image", "prune", "-f").CombinedOutput()
+			bldOut, bldErr := exec.CommandContext(pruneCtx, "docker", "builder", "prune", "-f").CombinedOutput()
+			cancel()
+			if imgErr != nil || bldErr != nil {
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: "docker_dangling_images_and_build_cache",
+					Action: "error",
+					Detail: fmt.Sprintf("image_prune_err=%v builder_prune_err=%v", imgErr, bldErr),
+				})
+			} else {
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: "docker_dangling_images_and_build_cache",
+					Action: "removed",
+					Detail: strings.TrimSpace(string(imgOut) + " " + string(bldOut)),
+				})
+			}
+		}
+	}
+
+	return res, nil
+}
+
+func normalizeGCScopes(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return append([]string(nil), defaultGCScopes...), nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if norm == "" {
+			continue
+		}
+		if _, ok := validGCScopes[norm]; !ok {
+			return nil, fmt.Errorf("invalid gc scope %q (allowed: %s, %s, %s, %s)", s, GCScopeIdleDevContainers, GCScopeOrphanReviewWorktrees, GCScopeExpiredLogs, GCScopeDockerDangling)
+		}
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("scopes cannot be empty")
+	}
+	return out, nil
+}
+
+func (m *Manager) findOrphanReviewWorktrees(runningReviewIDs map[string]struct{}) []string {
+	if m.guard == nil {
+		return nil
+	}
+	reviewBase := filepath.Join(m.guard.Root(), security.ReviewWorktreeDirName)
+	entries, err := os.ReadDir(reviewBase)
+	if err != nil {
+		return nil
+	}
+	var orphans []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if _, running := runningReviewIDs[name]; running {
+			continue
+		}
+		orphans = append(orphans, filepath.Join(reviewBase, name))
+	}
+	sort.Strings(orphans)
+	return orphans
+}
+
+// ReadCgroupStats parses Linux cgroup v2 or v1 resource watermarks under cgroupRoot.
+func ReadCgroupStats(cgroupRoot string) CgroupStats {
+	// Try cgroup v2 unified hierarchy first.
+	if _, err := os.Stat(filepath.Join(cgroupRoot, "cgroup.controllers")); err == nil {
+		st := CgroupStats{Version: "v2"}
+		if v, ok := readInt64File(filepath.Join(cgroupRoot, "pids.current")); ok {
+			st.PidsCurrent = v
+		}
+		if raw, ok := readTrimmedFile(filepath.Join(cgroupRoot, "pids.max")); ok {
+			st.PidsMax = raw
+		}
+		if raw, ok := readTrimmedFile(filepath.Join(cgroupRoot, "cpu.max")); ok {
+			fields := strings.Fields(raw)
+			if len(fields) >= 2 && fields[0] != "max" {
+				quota, err1 := strconv.ParseFloat(fields[0], 64)
+				period, err2 := strconv.ParseFloat(fields[1], 64)
+				if err1 == nil && err2 == nil && quota > 0 && period > 0 {
+					st.CPUQuotaCores = quota / period
+				}
+			}
+		}
+		if v, ok := readInt64File(filepath.Join(cgroupRoot, "memory.current")); ok {
+			st.MemoryUsageBytes = v
+		}
+		if v, ok := readInt64File(filepath.Join(cgroupRoot, "memory.max")); ok {
+			st.MemoryMaxBytes = v
+		}
+		return st
+	}
+
+	// Fallback to cgroup v1 controllers.
+	pidsCur, hasPids := readInt64File(filepath.Join(cgroupRoot, "pids", "pids.current"))
+	memUsage, hasMem := readInt64File(filepath.Join(cgroupRoot, "memory", "memory.usage_in_bytes"))
+	if hasPids || hasMem {
+		st := CgroupStats{Version: "v1"}
+		if hasPids {
+			st.PidsCurrent = pidsCur
+		}
+		if raw, ok := readTrimmedFile(filepath.Join(cgroupRoot, "pids", "pids.max")); ok {
+			st.PidsMax = raw
+		}
+		if hasMem {
+			st.MemoryUsageBytes = memUsage
+		}
+		if v, ok := readInt64File(filepath.Join(cgroupRoot, "memory", "memory.limit_in_bytes")); ok {
+			st.MemoryMaxBytes = v
+		}
+		q, ok1 := readInt64File(filepath.Join(cgroupRoot, "cpu", "cpu.cfs_quota_us"))
+		p, ok2 := readInt64File(filepath.Join(cgroupRoot, "cpu", "cpu.cfs_period_us"))
+		if ok1 && ok2 && q > 0 && p > 0 {
+			st.CPUQuotaCores = float64(q) / float64(p)
+		}
+		return st
+	}
+
+	return CgroupStats{Version: "unavailable"}
+}
+
+// CountZombieProcesses inspects /proc/<pid>/stat to count zombie ('Z') processes.
+func CountZombieProcesses(procRoot string) ZombieStats {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return ZombieStats{Available: false}
+	}
+	zombies := 0
+	foundAnyPID := false
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if _, err := strconv.Atoi(entry.Name()); err != nil {
+			continue
+		}
+		foundAnyPID = true
+		data, readErr := os.ReadFile(filepath.Join(procRoot, entry.Name(), "stat"))
+		if readErr != nil {
+			continue
+		}
+		s := string(data)
+		// Format: "<pid> (<comm>) <state> ..."
+		if rp := strings.LastIndexByte(s, ')'); rp >= 0 && rp+2 < len(s) {
+			fields := strings.Fields(s[rp+1:])
+			if len(fields) > 0 && fields[0] == "Z" {
+				zombies++
+			}
+		}
+	}
+	if !foundAnyPID {
+		return ZombieStats{Available: false}
+	}
+	return ZombieStats{Available: true, Count: zombies}
+}
+
+func probeDockerHealth(ctx context.Context) string {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return "unavailable"
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(probeCtx, "docker", "info", "--format", "{{.ServerVersion}}").Run(); err != nil {
+		return "unavailable"
+	}
+	return "ok"
+}
+
+func readTrimmedFile(p string) (string, bool) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(b)), true
+}
+
+func readInt64File(p string) (int64, bool) {
+	raw, ok := readTrimmedFile(p)
+	if !ok {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func scanDirStats(dir string) (int, int64) {
+	if strings.TrimSpace(dir) == "" {
+		return 0, 0
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0
+	}
+	count := 0
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			count++
+			total += info.Size()
+		}
+	}
+	return count, total
+}
+
+func dirSizeBytes(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, statErr := d.Info(); statErr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}

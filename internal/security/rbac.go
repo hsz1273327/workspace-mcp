@@ -37,6 +37,9 @@ var reviewerPresetTools = []string{
 	// create_preview_link is read-only for workspace paths; the container_path branch is
 	// separately gated on run_bash capability inside the tool handler.
 	"create_preview_link",
+	// runtime_ops is read-only for action="diagnostics"; action="gc" requires write capability
+	// inside the tool handler.
+	"runtime_ops",
 }
 
 var developerExtraTools = []string{

@@ -21,7 +21,7 @@
 | `internal/subagent` | Pluggable sideloaded `pi` subagent engine (`docker` DinD-managed container or `direct` host mode; stdin prompt delivery, scoped API-key injection with `GH_TOKEN`/`GITEA_TOKEN` stripped), isolated detached git worktree code review (`diff`/`full` modes with configurable prompts), and `pi --mode json` structured summary parser (`FormatSubagentSummary`). |
 | `internal/task` | Bounded synchronous execution (`run_bash` via runtime routing, `run_python` on control plane; default `30s`, default hard cap `45s`), restricted `run_control_cli`, structured URL-free `clone_repo` (with optional `background: true`), `devcontainer_control`, and asynchronous background task manager with canonical project resolution from `work_dir`, process groups (`Setpgid: true`), `gh`/`tea` command guards in `run_bash`/`start_bg`, bounded sliding memory buffer, concurrency limits, active-task reclamation exemption, `WaitBG`, history eviction, log retention cleanup, and completion/missing-tool email hooks. |
 | `internal/notify` | Optional stdlib task-completion notification layer supporting SMTP email (TLS 1.2+/STARTTLS with subject prefixes for remote agent wake-ups), no-redirect HTTP Webhook POSTs (structured JSON payload, optional Bearer auth and HMAC-SHA256 `X-Workspace-MCP-Signature-256` signature), and isolated `MultiNotifier` fan-out. |
-| `internal/mcp` | Registers 15 core strongly typed tools (plus up to 4 conditional tools under `assets.*`, `preview.redis_url`, and `subagent.enabled`: `shared_assets`, `create_preview_link`, `review_code`, `dispatch_subagent`) on the official Go MCP SDK Streamable HTTP server, exposing `/mcp`, `/preview/`, `/.well-known/oauth-protected-resource*`, `/.well-known/oauth-authorization-server`, `/oauth/authorize`, `/oauth/token`, a zero-CDN async task status dashboard (`/tasks`, `/tasks/login`, `/tasks/api` reusing `client_id` + admin password with per-client project/kill RBAC), route-wide `Host` allowlist middleware, and `/healthz`. |
+| `internal/mcp` | Registers 16 core strongly typed tools (plus up to 4 conditional tools under `assets.*`, `preview.redis_url`, and `subagent.enabled`: `shared_assets`, `create_preview_link`, `review_code`, `dispatch_subagent`, 20 max total) on the official Go MCP SDK Streamable HTTP server, exposing `/mcp`, `/preview/`, `/.well-known/oauth-protected-resource*`, `/.well-known/oauth-authorization-server`, `/oauth/authorize`, `/oauth/token`, a zero-CDN async task status dashboard (`/tasks`, `/tasks/login`, `/tasks/api` reusing `client_id` + admin password with per-client project/kill RBAC), route-wide `Host` allowlist middleware, and `/healthz`. |
 
 ## 3. Security Boundaries
 
@@ -33,7 +33,7 @@
 
 ## 4. Implemented Tools
 
-### Core Tools (15)
+### Core Tools (16)
 
 | Tool | Category | Required Args | Optional Args | Description |
 | --- | --- | --- | --- | --- |
@@ -52,6 +52,7 @@
 | `run_python` | Sync Execution | `work_dir`, `script` | `project`, `timeout_sec` | Runs a short `python3` script synchronously on the control plane outside DevContainers (default `30s`, default hard cap `45s`). |
 | `start_bg` | Background Task | `work_dir`, `command` | `project`, `timeout_sec` | Starts a background command in its own process group with full log output on disk and returns a task `id` (uses `.devcontainer` when present; blocks direct `gh`/`tea` calls). |
 | `bg_task` | Background Task | `action` (`list` \| `wait` \| `kill`) | `id`, `offset`, `max_bytes` (default 32768), `wait_timeout_sec` (`0` for non-blocking poll, omitted defaults to `25`, max `60`), `raw_output` | Manages background tasks: `list` lists tracked tasks, `wait` waits or polls incremental output (cleaning ANSI and `\r` progress frames by default), and `kill` terminates a process group and cleans DevContainer descendants (`kill` requires write capability). |
+| `runtime_ops` | Self-Observability & GC | `action` (`diagnostics` \| `gc`) | `dry_run` (default `true` for `gc`), `scopes` (`idle_devcontainers` \| `orphan_review_worktrees` \| `expired_logs` \| `docker_dangling`) | `diagnostics` (read-only) reports cgroup v2/v1 PIDs/CPU/memory watermarks, goroutines, zombies, log & orphan review worktree stats, and sidecar health; `gc` (write-gated, `dry_run: true` by default) performs whitelisted safe reclamation respecting `activeLifecycle` locks. |
 
 ### Conditional Tools (Optional, Up to 4)
 
