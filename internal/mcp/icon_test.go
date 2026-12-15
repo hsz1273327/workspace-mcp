@@ -48,6 +48,12 @@ func TestIconRoutesUnauthenticatedAndHeaders(t *testing.T) {
 			wantBody:    embeddedIconPNG,
 			wantCSP:     false,
 		},
+		{
+			path:        appleTouchIconPath,
+			contentType: "image/png",
+			wantBody:    embeddedIconPNG,
+			wantCSP:     false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -72,6 +78,12 @@ func TestIconRoutesUnauthenticatedAndHeaders(t *testing.T) {
 			}
 			if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
 				t.Fatalf("X-Content-Type-Options for %s = %q, want nosniff", tc.path, got)
+			}
+			if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+				t.Fatalf("Access-Control-Allow-Origin for %s = %q, want *", tc.path, got)
+			}
+			if got := resp.Header.Get("Cross-Origin-Resource-Policy"); got != "cross-origin" {
+				t.Fatalf("Cross-Origin-Resource-Policy for %s = %q, want cross-origin", tc.path, got)
 			}
 			gotCSP := resp.Header.Get("Content-Security-Policy")
 			if tc.wantCSP {
@@ -142,7 +154,7 @@ func TestIconRoutesHostAllowlistEnforcement(t *testing.T) {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
 
-	for _, p := range []string{faviconICOPath, iconSVGPath, iconPNGPath} {
+	for _, p := range []string{faviconICOPath, iconSVGPath, iconPNGPath, appleTouchIconPath} {
 		evilReq := httptest.NewRequest(http.MethodGet, p, nil)
 		evilReq.Host = "evil.example.net"
 		evilRec := httptest.NewRecorder()
@@ -204,11 +216,11 @@ func TestServerInfoIcons(t *testing.T) {
 		if len(info.Icons) != 2 {
 			t.Fatalf("expected 2 server icons, got %d: %#v", len(info.Icons), info.Icons)
 		}
-		if info.Icons[0].Source != "https://mcp.example.com/icon.svg" || info.Icons[0].MIMEType != "image/svg+xml" || len(info.Icons[0].Sizes) != 1 || info.Icons[0].Sizes[0] != "any" {
+		if info.Icons[0].Source != "https://mcp.example.com/icon.png" || info.Icons[0].MIMEType != "image/png" || len(info.Icons[0].Sizes) != 1 || info.Icons[0].Sizes[0] != "128x128" {
 			t.Fatalf("unexpected primary icon: %#v", info.Icons[0])
 		}
-		if info.Icons[1].Source != "https://mcp.example.com/icon.png" || info.Icons[1].MIMEType != "image/png" || len(info.Icons[1].Sizes) != 1 || info.Icons[1].Sizes[0] != "128x128" {
-			t.Fatalf("unexpected fallback png icon: %#v", info.Icons[1])
+		if info.Icons[1].Source != "https://mcp.example.com/icon.svg" || info.Icons[1].MIMEType != "image/svg+xml" || len(info.Icons[1].Sizes) != 1 || info.Icons[1].Sizes[0] != "any" {
+			t.Fatalf("unexpected fallback svg icon: %#v", info.Icons[1])
 		}
 	})
 
@@ -221,11 +233,11 @@ func TestServerInfoIcons(t *testing.T) {
 		if len(info.Icons) != 2 {
 			t.Fatalf("expected 2 server icons, got %d", len(info.Icons))
 		}
-		if info.Icons[0].Source != "https://preview.example.com/icon.svg" {
+		if info.Icons[0].Source != "https://preview.example.com/icon.png" {
 			t.Fatalf("unexpected primary icon source: %q", info.Icons[0].Source)
 		}
-		if info.Icons[1].Source != "https://preview.example.com/icon.png" {
-			t.Fatalf("unexpected png icon source: %q", info.Icons[1].Source)
+		if info.Icons[1].Source != "https://preview.example.com/icon.svg" {
+			t.Fatalf("unexpected svg icon source: %q", info.Icons[1].Source)
 		}
 	})
 
@@ -239,22 +251,22 @@ func TestServerInfoIcons(t *testing.T) {
 			t.Fatalf("expected 2 server icons, got %d", len(info.Icons))
 		}
 
-		const svgPrefix = "data:image/svg+xml;base64,"
-		if !strings.HasPrefix(info.Icons[0].Source, svgPrefix) {
-			t.Fatalf("expected SVG data URI, got %q", info.Icons[0].Source)
-		}
-		decodedSVG, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(info.Icons[0].Source, svgPrefix))
-		if err != nil || !bytes.Equal(decodedSVG, embeddedIconSVG) {
-			t.Fatalf("decoded SVG data URI mismatch (err=%v)", err)
-		}
-
 		const pngPrefix = "data:image/png;base64,"
-		if !strings.HasPrefix(info.Icons[1].Source, pngPrefix) {
-			t.Fatalf("expected PNG data URI, got %q", info.Icons[1].Source)
+		if !strings.HasPrefix(info.Icons[0].Source, pngPrefix) {
+			t.Fatalf("expected PNG data URI, got %q", info.Icons[0].Source)
 		}
-		decodedPNG, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(info.Icons[1].Source, pngPrefix))
+		decodedPNG, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(info.Icons[0].Source, pngPrefix))
 		if err != nil || !bytes.Equal(decodedPNG, embeddedIconPNG) {
 			t.Fatalf("decoded PNG data URI mismatch (err=%v)", err)
+		}
+
+		const svgPrefix = "data:image/svg+xml;base64,"
+		if !strings.HasPrefix(info.Icons[1].Source, svgPrefix) {
+			t.Fatalf("expected SVG data URI, got %q", info.Icons[1].Source)
+		}
+		decodedSVG, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(info.Icons[1].Source, svgPrefix))
+		if err != nil || !bytes.Equal(decodedSVG, embeddedIconSVG) {
+			t.Fatalf("decoded SVG data URI mismatch (err=%v)", err)
 		}
 	})
 }

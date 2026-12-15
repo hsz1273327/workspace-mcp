@@ -209,6 +209,10 @@ var authorizePageTmpl = template.Must(template.New("authorize").Parse(`<!DOCTYPE
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="icon" type="image/png" sizes="128x128" href="/icon.png">
+<link rel="shortcut icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>workspace-mcp Authorization</title>
 <style>
   body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; display: flex; justify-content: center; align-items: center; min-height: 100vh; box-sizing: border-box; }
@@ -1475,7 +1479,7 @@ func setOAuthSecurityHeaders(w http.ResponseWriter) {
 	// every hop in a form-triggered 302 redirect chain, which breaks OAuth clients whose callback
 	// endpoint performs a secondary redirect (e.g. oauth-redirect.googleusercontent.com -> gemini.google.com).
 	// default-src 'none' blocks all scripts/XSS and frame-ancestors 'none' blocks clickjacking.
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'")
 }
 
 func redirectOAuthError(w http.ResponseWriter, r *http.Request, redirectURI, errCode, errDesc, state string) {

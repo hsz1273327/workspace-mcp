@@ -16,6 +16,7 @@ const (
 	faviconICOPath           = "/favicon.ico"
 	iconSVGPath              = "/icon.svg"
 	iconPNGPath              = "/icon.png"
+	appleTouchIconPath       = "/apple-touch-icon.png"
 	iconCacheControl         = "public, max-age=86400"
 	svgContentSecurityPolicy = "default-src 'none'; style-src 'none'; script-src 'none'; frame-ancestors 'none'; sandbox"
 )
@@ -43,28 +44,28 @@ func serverIcons(cfg *config.Config) []sdkmcp.Icon {
 	if publicBase := resolvePublicBaseURL(cfg); publicBase != "" {
 		return []sdkmcp.Icon{
 			{
-				Source:   publicBase + iconSVGPath,
-				MIMEType: "image/svg+xml",
-				Sizes:    []string{"any"},
-			},
-			{
 				Source:   publicBase + iconPNGPath,
 				MIMEType: "image/png",
 				Sizes:    []string{"128x128"},
+			},
+			{
+				Source:   publicBase + iconSVGPath,
+				MIMEType: "image/svg+xml",
+				Sizes:    []string{"any"},
 			},
 		}
 	}
 
 	return []sdkmcp.Icon{
 		{
-			Source:   "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString(embeddedIconSVG),
-			MIMEType: "image/svg+xml",
-			Sizes:    []string{"any"},
-		},
-		{
 			Source:   "data:image/png;base64," + base64.StdEncoding.EncodeToString(embeddedIconPNG),
 			MIMEType: "image/png",
 			Sizes:    []string{"128x128"},
+		},
+		{
+			Source:   "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString(embeddedIconSVG),
+			MIMEType: "image/svg+xml",
+			Sizes:    []string{"any"},
 		},
 	}
 }
@@ -73,6 +74,7 @@ func registerIconRoutes(mux *http.ServeMux) {
 	mux.Handle(faviconICOPath, staticIconHandler("image/x-icon", embeddedFaviconICO, ""))
 	mux.Handle(iconSVGPath, staticIconHandler("image/svg+xml; charset=utf-8", embeddedIconSVG, svgContentSecurityPolicy))
 	mux.Handle(iconPNGPath, staticIconHandler("image/png", embeddedIconPNG, ""))
+	mux.Handle(appleTouchIconPath, staticIconHandler("image/png", embeddedIconPNG, ""))
 }
 
 func staticIconHandler(contentType string, data []byte, csp string) http.Handler {
@@ -86,6 +88,8 @@ func staticIconHandler(contentType string, data []byte, csp string) http.Handler
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", iconCacheControl)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
 		w.Header().Set("Content-Length", contentLength)
 		if csp != "" {
 			w.Header().Set("Content-Security-Policy", csp)

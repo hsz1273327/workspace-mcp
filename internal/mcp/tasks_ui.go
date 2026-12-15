@@ -122,6 +122,10 @@ var tasksLoginTmpl = template.Must(template.New("tasks_login").Parse(`<!DOCTYPE 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="icon" type="image/png" sizes="128x128" href="/icon.png">
+<link rel="shortcut icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>workspace-mcp Tasks — Sign In</title>
 <style nonce="{{.CSPNonce}}">
 :root{color-scheme:light dark;--bg:#0f172a;--card:#1e293b;--border:#334155;--text:#f8fafc;--muted:#94a3b8;--accent:#3b82f6;--err-bg:#450a0a;--err-text:#fca5a5}
@@ -157,6 +161,10 @@ var tasksDashboardTmpl = template.Must(template.New("tasks_dashboard").Parse(`<!
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="icon" type="image/png" sizes="128x128" href="/icon.png">
+<link rel="shortcut icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>workspace-mcp Tasks</title>
 <style nonce="{{.CSPNonce}}">
 :root{color-scheme:light dark;--bg:#0f172a;--card:#1e293b;--card2:#0b1220;--border:#334155;--text:#f8fafc;--muted:#94a3b8;--accent:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444}
@@ -774,6 +782,6 @@ func setDashboardSecurityHeaders(w http.ResponseWriter, nonce string, allowScrip
 	if allowScript {
 		w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; script-src 'nonce-%s'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'", nonce, nonce))
 	} else {
-		w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; frame-ancestors 'none'", nonce))
+		w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; img-src 'self'; frame-ancestors 'none'", nonce))
 	}
 }
