@@ -496,3 +496,13 @@ func TestValidateDevContainerConfigWorkspaceMountBuildAndPrefixBoundary(t *testi
 		t.Fatalf("expected valid workspaceMount and build paths to pass, got: %v", err)
 	}
 }
+
+func TestRepoOwnDevContainerConfigPassesValidator(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	if err := ValidateDevContainerConfig(repoRoot); err != nil {
+		t.Fatalf("repository's own .devcontainer/devcontainer.json failed ValidateDevContainerConfig: %v", err)
+	}
+}
