@@ -207,4 +207,12 @@ func TestGitCommitPolicyDocBranchIsolationAndBranchPrefix(t *testing.T) {
 	if res, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "doc: update bilingual guide"}, 5*time.Second); err != nil || res.ExitCode != 0 {
 		t.Fatalf("expected pure doc commit on doc/* branch to succeed, err=%v res=%+v", err, res)
 	}
+
+	// 4. Trailing pathspec commit without `git add` or `-a` must still be checked for bilingual parity.
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "guide.md"), []byte("# Guide v3\n\n**简体中文** | [English](guide.en.md)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "doc: single-side pathspec bypass", "docs/guide.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
+		t.Fatalf("expected trailing pathspec commit of docs/guide.md without sibling to be blocked, got: %v", err)
+	}
 }

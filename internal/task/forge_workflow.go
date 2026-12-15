@@ -346,8 +346,43 @@ func EvaluateWorkflowGate(issueNumber int, body string) *WorkflowGateResult {
 	return res
 }
 
+// validateSafeSingleLineArg rejects leading '-' (flag injection) and control/newline bytes.
+func validateSafeSingleLineArg(val, field string) error {
+	if val == "" {
+		return nil
+	}
+	if strings.HasPrefix(val, "-") {
+		return fmt.Errorf("invalid %s %q: cannot start with '-'", field, val)
+	}
+	if strings.ContainsAny(val, "\r\n\x00") {
+		return fmt.Errorf("invalid %s: must be a single line without control characters", field)
+	}
+	return nil
+}
+
+// sanitizeEvidenceTag validates and normalizes an evidence tag so it cannot break
+// single-line markdown checkpoints or inject forged `- [x]` checklist lines.
+func sanitizeEvidenceTag(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(trimmed, "\r\n\x00()") {
+		return "", errors.New("evidence_id/note cannot contain newlines, NUL bytes, or parentheses")
+	}
+	return trimmed, nil
+}
+
 // ApplyCheckpointUpdate marks the matched checkpoint as [x] with verified evidence tag.
 func ApplyCheckpointUpdate(body string, itemIndex int, itemMatch, verifiedEvidence string) (string, WorkflowCheckpointState, error) {
+	cleanEvidence, err := sanitizeEvidenceTag(verifiedEvidence)
+	if err != nil {
+		return "", WorkflowCheckpointState{}, err
+	}
+	if cleanEvidence == "" {
+		return "", WorkflowCheckpointState{}, errors.New("verifiedEvidence cannot be empty")
+	}
+	verifiedEvidence = cleanEvidence
 	lines := strings.Split(body, "\n")
 	curIdx := 0
 	matchedLine := -1
@@ -461,6 +496,9 @@ func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolved
 	if title == "" {
 		return nil, errors.New("create_milestone requires non-empty title")
 	}
+	if err := validateSafeSingleLineArg(title, "title"); err != nil {
+		return nil, err
+	}
 	if desc == "" {
 		return nil, errors.New("create_milestone requires non-empty description")
 	}
@@ -521,35 +559,43 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 		}, nil
 	}
 
+	title := strings.TrimSpace(req.Title)
+	if err := validateSafeSingleLineArg(title, "title"); err != nil {
+		return nil, err
+	}
+	ms := strings.TrimSpace(req.Milestone)
+	if err := validateSafeSingleLineArg(ms, "milestone"); err != nil {
+		return nil, err
+	}
+	var cleanLabels []string
+	for _, lbl := range req.Labels {
+		if t := strings.TrimSpace(lbl); t != "" {
+			if err := validateSafeSingleLineArg(t, "label"); err != nil {
+				return nil, err
+			}
+			cleanLabels = append(cleanLabels, t)
+		}
+	}
+
 	var cli string
 	var args []string
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
-		args = []string{"issue", "create", "--title", strings.TrimSpace(req.Title), "--body", body}
-		if ms := strings.TrimSpace(req.Milestone); ms != "" {
+		args = []string{"issue", "create", "--title", title, "--body", body}
+		if ms != "" {
 			args = append(args, "--milestone", ms)
 		}
-		for _, lbl := range req.Labels {
-			if t := strings.TrimSpace(lbl); t != "" {
-				args = append(args, "--label", t)
-			}
+		for _, lbl := range cleanLabels {
+			args = append(args, "--label", lbl)
 		}
 	} else {
 		cli = "tea"
-		args = []string{"issues", "create", "--title", strings.TrimSpace(req.Title), "--description", body}
-		if ms := strings.TrimSpace(req.Milestone); ms != "" {
+		args = []string{"issues", "create", "--title", title, "--description", body}
+		if ms != "" {
 			args = append(args, "--milestone", ms)
 		}
-		if len(req.Labels) > 0 {
-			var clean []string
-			for _, lbl := range req.Labels {
-				if t := strings.TrimSpace(lbl); t != "" {
-					clean = append(clean, t)
-				}
-			}
-			if len(clean) > 0 {
-				args = append(args, "--labels", strings.Join(clean, ","))
-			}
+		if len(cleanLabels) > 0 {
+			args = append(args, "--labels", strings.Join(cleanLabels, ","))
 		}
 	}
 
@@ -690,31 +736,46 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		return "", fmt.Errorf("no passing background test task record found for project %q; run tests via start_bg first", project)
 
 	case "docs":
-		// Link with #129 bilingual parity & top-link checks on staged/modified docs.
+		// Link with #129 bilingual parity & top-link checks on staged/modified/HEAD docs.
 		cmdEnv := setEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
 		staged, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 		if err != nil {
 			return "", fmt.Errorf("inspect staged files for docs check: %w", err)
 		}
+		tmpPolicy := m.controlPolicy.gitCommitPolicy
+		tmpPolicy.Enabled = true
 		if len(staged) > 0 {
-			tmpPolicy := m.controlPolicy.gitCommitPolicy
-			tmpPolicy.Enabled = true
 			if err := m.evaluateGitCommitPolicyWithOverride(ctx, repoRoot, resolvedDir, project, []string{"commit", "-m", "docs check"}, cmdEnv, tmpPolicy); err != nil {
 				return "", err
 			}
+		} else {
+			// When nothing is staged, still verify unstaged working-tree edits or HEAD commit doc parity.
+			files, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
+			if modErr == nil && len(files) == 0 {
+				files, _ = gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
+			}
+			if len(files) > 0 {
+				if err := checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project); err != nil {
+					return "", err
+				}
+			}
 		}
 		if evID != "" {
-			return "docs-verified:" + evID, nil
+			cleanEV, err := sanitizeEvidenceTag(evID)
+			if err != nil {
+				return "", err
+			}
+			return "docs-verified:" + cleanEV, nil
 		}
 		return "docs-verified", nil
 
 	default:
 		// research / dev
 		if evID != "" {
-			return evID, nil
+			return sanitizeEvidenceTag(evID)
 		}
 		if noteClean != "" {
-			return noteClean, nil
+			return sanitizeEvidenceTag(noteClean)
 		}
 		return "", fmt.Errorf("provide evidence_id or note to record traceable evidence for [%s]", kind)
 	}
@@ -755,6 +816,16 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 
 	tag := strings.TrimSpace(req.Tag)
 	title := strings.TrimSpace(req.Title)
+	tgt := strings.TrimSpace(req.Target)
+	if err := validateSafeSingleLineArg(tag, "tag"); err != nil {
+		return nil, err
+	}
+	if err := validateSafeSingleLineArg(title, "title"); err != nil {
+		return nil, err
+	}
+	if err := validateSafeSingleLineArg(tgt, "target"); err != nil {
+		return nil, err
+	}
 	var cli string
 	var args []string
 	if platform == ForgePlatformGitHub {
@@ -766,7 +837,7 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 		if req.Prerelease {
 			args = append(args, "--prerelease")
 		}
-		if tgt := strings.TrimSpace(req.Target); tgt != "" {
+		if tgt != "" {
 			args = append(args, "--target", tgt)
 		}
 	} else {
@@ -778,7 +849,7 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 		if req.Prerelease {
 			args = append(args, "--prerelease")
 		}
-		if tgt := strings.TrimSpace(req.Target); tgt != "" {
+		if tgt != "" {
 			args = append(args, "--target", tgt)
 		}
 	}
@@ -854,11 +925,10 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 		}
 	}
 
-	// Extract PR body/title for Closes #N link or explicit exemption trailer.
+	// Extract PR body/title for Closes #N link.
+	// Note: Only administrator-configured exempt_prefixes may bypass the PR gate;
+	// untrusted PR body trailers are never trusted to self-exempt.
 	bodyText := extractFlagValue(args, "--body", "-b", "--description", "-d")
-	if strings.Contains(strings.ToLower(bodyText), "workflow-gate-exempt:") {
-		return nil
-	}
 
 	issueNum := extractLinkedIssueNumber(bodyText)
 	if issueNum == 0 {

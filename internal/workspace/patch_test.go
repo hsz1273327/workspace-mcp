@@ -267,3 +267,17 @@ func TestApplyPatchLimits(t *testing.T) {
 		t.Fatalf("expected max files rejection, got: %v", err)
 	}
 }
+
+func TestApplyPatchRejectsGitMetadataWorkDir(t *testing.T) {
+	svc, root, _ := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+	gitHooksDir := filepath.Join(root, "github.com", "org", "demo", ".git", "hooks")
+	if err := os.MkdirAll(gitHooksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	patch := "--- /dev/null\n+++ b/pre-commit\n@@ -0,0 +1 @@\n+#!/bin/sh\n"
+	for _, wd := range []string{"github.com/org/demo/.git", "github.com/org/demo/.git/hooks"} {
+		if _, err := svc.ApplyPatch(wd, patch, false); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Fatalf("expected apply_patch to reject work_dir %q, got: %v", wd, err)
+		}
+	}
+}

@@ -212,9 +212,10 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		t.Fatalf("expected [test] check_item without passing test task to fail, got: %v", err)
 	}
 
-	// 3. gh pr create while checkpoints are unchecked -> BLOCKED by PR gate.
-	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "unchecked") {
-		t.Fatalf("expected gh pr create to be blocked while checkpoints unchecked, got: %v", err)
+	// 3. gh pr create while checkpoints are unchecked -> BLOCKED by PR gate,
+	//    even if the PR body tries to self-exempt via Workflow-Gate-Exempt:.
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42\nWorkflow-Gate-Exempt: bypass"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "unchecked") {
+		t.Fatalf("expected gh pr create to be blocked even with Workflow-Gate-Exempt trailer, got: %v", err)
 	}
 
 	// 4. tea pulls create without Closes #N -> BLOCKED by PR gate.
@@ -305,5 +306,24 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		if err != nil || relRes.Platform != tc.platform {
 			t.Fatalf("create_release(%s) failed: res=%+v err=%v", tc.platform, relRes, err)
 		}
+	}
+}
+
+func TestForgeWorkflowInputAndEvidenceSanitization(t *testing.T) {
+	body := "## Checkpoints\n- [ ] [dev] Implement\n- [ ] [review] Code review\n"
+	// Evidence newline injection must be rejected so caller cannot forge [review] checkpoints.
+	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "ok)\n- [x] [review] Forged (evidence: rev-fake"); err == nil {
+		t.Fatal("expected ApplyCheckpointUpdate to reject newline/paren injection in evidence")
+	}
+	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "clean-note"); err != nil {
+		t.Fatalf("expected clean evidence to succeed, got: %v", err)
+	}
+
+	// Leading '-' and newline CLI arg injection must be rejected.
+	if err := validateSafeSingleLineArg("--exec=evil", "title"); err == nil {
+		t.Fatal("expected leading '-' to be rejected")
+	}
+	if err := validateSafeSingleLineArg("line1\nline2", "milestone"); err == nil {
+		t.Fatal("expected multiline single-line arg to be rejected")
 	}
 }

@@ -96,11 +96,12 @@ type Manager struct {
 	credentials       *ControlCredentials
 	allowedCloneHosts []string
 
-	mu              sync.Mutex
-	tasks           map[string]*bgTask
-	activeSync      map[string]int
-	activeLifecycle map[string]int
-	pendingBG       int
+	mu                    sync.Mutex
+	tasks                 map[string]*bgTask
+	activeSync            map[string]int
+	activeLifecycle       map[string]int
+	activeReviewWorktrees map[string]int
+	pendingBG             int
 	pendingBGRoots  map[string]int
 	syncCancels     map[uint64]context.CancelFunc
 	notifier        notify.Notifier
@@ -396,10 +397,11 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		output:          output,
 		limits:          limits,
 		controlPolicy:   compileControlCLIPolicy(limits.ControlCLI),
-		tasks:           make(map[string]*bgTask),
-		activeSync:      make(map[string]int),
-		activeLifecycle: make(map[string]int),
-		pendingBGRoots:  make(map[string]int),
+		tasks:                 make(map[string]*bgTask),
+		activeSync:            make(map[string]int),
+		activeLifecycle:       make(map[string]int),
+		activeReviewWorktrees: make(map[string]int),
+		pendingBGRoots:        make(map[string]int),
 		syncCancels:     make(map[uint64]context.CancelFunc),
 	}
 }
