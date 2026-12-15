@@ -1,0 +1,115 @@
+package preview
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+type memGalleryStore struct {
+	items map[string]Artifact
+}
+
+func (m *memGalleryStore) Ping(_ context.Context) error { return nil }
+func (m *memGalleryStore) Put(_ context.Context, art Artifact, _ time.Duration) error {
+	m.items[art.ID] = art
+	return nil
+}
+func (m *memGalleryStore) Get(_ context.Context, id string) (Artifact, bool, error) {
+	art, ok := m.items[id]
+	return art, ok, nil
+}
+
+func TestGalleryCreateServeXSSCSPDownloadTamperAndExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	store := &memGalleryStore{items: make(map[string]Artifact)}
+	svc, err := NewService(Options{
+		Store:         store,
+		PublicBaseURL: "https://mcp.example.com",
+		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
+		DefaultTTL:    30 * time.Minute,
+		MaxTTL:        2 * time.Hour,
+		MaxFileBytes:  1024 * 1024,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	pngMagic := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	wavMagic := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00")
+
+	res, err := svc.CreateGallery(context.Background(), `Compare <script>alert(1)</script>`, []GalleryItemInput{
+		{Filename: "frame.png", Label: `<b>Shot A</b>`, Data: pngMagic, Source: "workspace"},
+		{Filename: "sfx.wav", Label: "Audio B", Data: wavMagic, Source: "workspace"},
+		{Filename: "notes.txt", Label: "Log C", Data: []byte("plain log\n"), Source: "workspace"},
+	}, 10*time.Minute, "dev-1")
+	if err != nil {
+		t.Fatalf("CreateGallery: %v", err)
+	}
+	if res.ItemCount != 3 || len(res.Items) != 3 {
+		t.Fatalf("unexpected gallery result: %+v", res)
+	}
+
+	handler := svc.HTTPHandler()
+	parsedURL, _ := url.Parse(res.URL)
+
+	// 1. Valid signed gallery request returns escaped HTML + strict CSP + nosniff.
+	req := httptest.NewRequest(http.MethodGet, parsedURL.RequestURI(), nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for gallery, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if gotCSP := rec.Header().Get("Content-Security-Policy"); gotCSP != GalleryCSP {
+		t.Fatalf("unexpected CSP header: %q", gotCSP)
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "<script>alert(1)</script>") || strings.Contains(body, "<b>Shot A</b>") {
+		t.Fatalf("unescaped HTML detected in gallery response:\n%s", body)
+	}
+	if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") || !strings.Contains(body, "<img ") || !strings.Contains(body, "<audio ") {
+		t.Fatalf("expected escaped title + img + audio tags in gallery HTML:\n%s", body)
+	}
+
+	// 2. Download link forces Content-Disposition: attachment.
+	dlURL, _ := url.Parse(res.Items[0].DownloadURL)
+	dlReq := httptest.NewRequest(http.MethodGet, dlURL.RequestURI(), nil)
+	dlRec := httptest.NewRecorder()
+	handler.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK || !strings.HasPrefix(dlRec.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("expected 200 attachment for download link, got %d cd=%q", dlRec.Code, dlRec.Header().Get("Content-Disposition"))
+	}
+
+	// 3. Tampered signature -> 403 Forbidden.
+	tampered := strings.Replace(parsedURL.RequestURI(), "sig=", "sig=deadbeef", 1)
+	tRec := httptest.NewRecorder()
+	handler.ServeHTTP(tRec, httptest.NewRequest(http.MethodGet, tampered, nil))
+	if tRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for tampered gallery signature, got %d", tRec.Code)
+	}
+
+	// 4. Expired gallery -> 410 Gone.
+	now = now.Add(15 * time.Minute)
+	eRec := httptest.NewRecorder()
+	handler.ServeHTTP(eRec, httptest.NewRequest(http.MethodGet, parsedURL.RequestURI(), nil))
+	if eRec.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone for expired gallery, got %d", eRec.Code)
+	}
+
+	// 5. Exceeding MaxGalleryItems rejected.
+	tooMany := make([]GalleryItemInput, MaxGalleryItems+1)
+	for i := range tooMany {
+		tooMany[i] = GalleryItemInput{Filename: "a.txt", Data: []byte("x")}
+	}
+	if _, err := svc.CreateGallery(context.Background(), "too many", tooMany, 5*time.Minute, "dev-1"); err == nil {
+		t.Fatal("expected error when exceeding MaxGalleryItems")
+	}
+}

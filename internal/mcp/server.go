@@ -105,13 +105,24 @@ type SharedAssetsInput struct {
 	JobID      any    `json:"job_id,omitempty" jsonschema:"Optional async sync job ID returned by shared_assets(action=sync) when _async is enabled; when provided, queries job status instead of triggering a new sync"`
 }
 
+// PreviewGalleryItemInput defines one artifact entry for multi-artifact gallery mode in create_preview_link.
+type PreviewGalleryItemInput struct {
+	Path          string `json:"path,omitempty" jsonschema:"Workspace file path using dot-free alias (ws_.../file) or canonical path (mutually exclusive with container_path)"`
+	WorkDir       string `json:"work_dir,omitempty" jsonschema:"Repository directory (ws_... alias or canonical path) required when reading container_path from a DevContainer"`
+	ContainerPath string `json:"container_path,omitempty" jsonschema:"Absolute file path inside the repository's DevContainer (e.g. /tmp/shot.png); requires work_dir and DevContainer runtime"`
+	Filename      string `json:"filename,omitempty" jsonschema:"Optional override filename (basename only)"`
+	Label         string `json:"label,omitempty" jsonschema:"Optional display label/caption in the comparison gallery"`
+}
+
 // CreatePreviewLinkInput is the input schema for create_preview_link.
 type CreatePreviewLinkInput struct {
-	Path          string `json:"path,omitempty" jsonschema:"Workspace file path using dot-free alias (e.g. ws_repo_a1b2c3/out/demo.wav) or canonical <host>/<owner>/<repo>/... (mutually exclusive with container_path)"`
-	WorkDir       string `json:"work_dir,omitempty" jsonschema:"Repository directory (ws_... alias or canonical path) required when reading container_path from a DevContainer"`
-	ContainerPath string `json:"container_path,omitempty" jsonschema:"Absolute file path inside the repository's DevContainer (e.g. /tmp/demo.mp3); requires work_dir and DevContainer runtime"`
-	Filename      string `json:"filename,omitempty" jsonschema:"Optional override filename for the signed preview/download link (basename only)"`
-	TTLMinutes    int    `json:"ttl_minutes,omitempty" jsonschema:"Optional link lifetime in minutes (defaults to server preview.default_ttl, capped at preview.max_ttl)"`
+	Path          string                    `json:"path,omitempty" jsonschema:"Workspace file path using dot-free alias (e.g. ws_repo_a1b2c3/out/demo.wav) or canonical <host>/<owner>/<repo>/... (mutually exclusive with container_path and items)"`
+	WorkDir       string                    `json:"work_dir,omitempty" jsonschema:"Repository directory (ws_... alias or canonical path) required when reading container_path from a DevContainer"`
+	ContainerPath string                    `json:"container_path,omitempty" jsonschema:"Absolute file path inside the repository's DevContainer (e.g. /tmp/demo.mp3); requires work_dir and DevContainer runtime"`
+	Filename      string                    `json:"filename,omitempty" jsonschema:"Optional override filename for the signed preview/download link (basename only)"`
+	Title         string                    `json:"title,omitempty" jsonschema:"Optional gallery title when items is provided"`
+	Items         []PreviewGalleryItemInput `json:"items,omitempty" jsonschema:"Optional list of up to 20 static artifacts to render as a single-page side-by-side comparison gallery (mutually exclusive with top-level path/container_path)"`
+	TTLMinutes    int                       `json:"ttl_minutes,omitempty" jsonschema:"Optional link lifetime in minutes (defaults to server preview.default_ttl, capped at preview.max_ttl)"`
 }
 
 // SearchCodeInput is the input schema for search_code.
@@ -577,16 +588,12 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	if deps.Preview != nil {
 		previewSvc := deps.Preview
-		sdkmcp.AddTool(srv, &sdkmcp.Tool{
-			Name:        "create_preview_link",
-			Description: "Generate a short-lived HMAC-signed HTTPS preview/download URL for an evaluation artifact (audio, MIDI, image, video, PDF, or text) from either a workspace file ('path') or a DevContainer-internal path ('work_dir' + 'container_path', e.g. /tmp/demo.mp3) without polluting Git or the shared assets space.",
-		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CreatePreviewLinkInput) (*sdkmcp.CallToolResult, any, error) {
-			wsPath := strings.TrimSpace(in.Path)
-			containerPath := strings.TrimSpace(in.ContainerPath)
+		readPreviewArtifact := func(ctx context.Context, rawPath, rawWorkDir, rawContainerPath, rawFilename string) (string, []byte, string, error) {
+			wsPath := strings.TrimSpace(rawPath)
+			containerPath := strings.TrimSpace(rawContainerPath)
 			if (wsPath == "" && containerPath == "") || (wsPath != "" && containerPath != "") {
-				return nil, nil, errors.New("provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
+				return "", nil, "", errors.New("provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
 			}
-
 			var (
 				filename string
 				data     []byte
@@ -595,40 +602,78 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			)
 			if wsPath != "" {
 				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, wsPath); err != nil {
-					return nil, nil, err
+					return "", nil, "", err
 				}
 				filename, data, err = deps.Workspace.ReadFileBytes(wsPath, previewSvc.MaxFileBytes())
 				if err != nil {
-					return nil, nil, err
+					return "", nil, "", err
 				}
 				deps.Tasks.TouchActivity(wsPath)
 				source = "workspace"
 			} else {
-				if strings.TrimSpace(in.WorkDir) == "" {
-					return nil, nil, errors.New("work_dir is required when container_path is provided")
+				if strings.TrimSpace(rawWorkDir) == "" {
+					return "", nil, "", errors.New("work_dir is required when container_path is provided")
 				}
-				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
-					return nil, nil, err
+				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, rawWorkDir); err != nil {
+					return "", nil, "", err
 				}
 				if err := authorizeContainerPathAccess(ctx, authz); err != nil {
-					return nil, nil, err
+					return "", nil, "", err
 				}
-				data, err = deps.Tasks.ReadContainerFile(ctx, in.WorkDir, containerPath, previewSvc.MaxFileBytes())
+				data, err = deps.Tasks.ReadContainerFile(ctx, rawWorkDir, containerPath, previewSvc.MaxFileBytes())
 				if err != nil {
-					return nil, nil, err
+					return "", nil, "", err
 				}
 				filename = path.Base(containerPath)
 				source = "devcontainer"
 			}
-
-			if override := strings.TrimSpace(in.Filename); override != "" {
+			if override := strings.TrimSpace(rawFilename); override != "" {
 				filename = override
 			}
+			return filename, data, source, nil
+		}
+
+		sdkmcp.AddTool(srv, &sdkmcp.Tool{
+			Name:        "create_preview_link",
+			Description: "Generate a short-lived HMAC-signed HTTPS preview/download URL for a single evaluation artifact ('path' or 'work_dir'+'container_path') or a zero-CDN side-by-side comparison gallery ('items', up to 20 images/audio/video/PDF/text artifacts) without polluting Git or the shared assets space.",
+		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CreatePreviewLinkInput) (*sdkmcp.CallToolResult, any, error) {
 			var ttl time.Duration
 			if in.TTLMinutes > 0 {
 				ttl = time.Duration(in.TTLMinutes) * time.Minute
 			}
 			clientID := security.OAuthClientIDFromContext(ctx)
+
+			if len(in.Items) > 0 {
+				if strings.TrimSpace(in.Path) != "" || strings.TrimSpace(in.ContainerPath) != "" {
+					return nil, nil, errors.New("items is mutually exclusive with top-level path and container_path")
+				}
+				if len(in.Items) > preview.MaxGalleryItems {
+					return nil, nil, fmt.Errorf("items has %d entries, exceeding maximum of %d", len(in.Items), preview.MaxGalleryItems)
+				}
+				galleryInputs := make([]preview.GalleryItemInput, 0, len(in.Items))
+				for _, item := range in.Items {
+					fname, data, src, err := readPreviewArtifact(ctx, item.Path, item.WorkDir, item.ContainerPath, item.Filename)
+					if err != nil {
+						return nil, nil, err
+					}
+					galleryInputs = append(galleryInputs, preview.GalleryItemInput{
+						Filename: fname,
+						Label:    item.Label,
+						Data:     data,
+						Source:   src,
+					})
+				}
+				res, err := previewSvc.CreateGallery(ctx, in.Title, galleryInputs, ttl, clientID)
+				if err != nil {
+					return nil, nil, err
+				}
+				return jsonToolResult(res)
+			}
+
+			filename, data, source, err := readPreviewArtifact(ctx, in.Path, in.WorkDir, in.ContainerPath, in.Filename)
+			if err != nil {
+				return nil, nil, err
+			}
 			res, err := previewSvc.Create(ctx, filename, data, ttl, clientID, source)
 			if err != nil {
 				return nil, nil, err
