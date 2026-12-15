@@ -914,6 +914,29 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 		return nil
 	}
 
+	// Reject cross-repository --repo / -R overrides (checking EVERY occurrence so
+	// duplicate flag shadowing like `-R org/demo -R other/repo` cannot bypass the gate).
+	if repoFlags := extractAllFlagValues(args, "--repo", "-R"); len(repoFlags) > 0 {
+		owner, repo, splitErr := splitOwnerRepo(project)
+		expectedSlug := strings.ToLower(owner + "/" + repo)
+		for _, rawFlag := range repoFlags {
+			repoFlag := strings.TrimSpace(rawFlag)
+			if repoFlag == "" {
+				continue
+			}
+			normFlag := strings.TrimSuffix(strings.Trim(strings.ToLower(repoFlag), "/"), ".git")
+			// Allow matching "<owner>/<repo>" or "<host>/<owner>/<repo>" only.
+			parts := strings.Split(normFlag, "/")
+			flagSlug := normFlag
+			if len(parts) >= 2 {
+				flagSlug = parts[len(parts)-2] + "/" + parts[len(parts)-1]
+			}
+			if splitErr != nil || flagSlug != expectedSlug {
+				return fmt.Errorf("forge workflow PR gate blocked cross-repository `%s %s --repo %s`: run inside the target repository work_dir instead", cli, subAction, repoFlag)
+			}
+		}
+	}
+
 	// Check branch exemption (e.g. doc/* or hotfix/*).
 	if len(wf.ExemptPrefixes) > 0 {
 		if branch, err := gitCurrentBranch(ctx, repoRoot, resolvedDir, cmdEnv); err == nil {
@@ -961,17 +984,52 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	return nil
 }
 
+func forgeFlagConsumesNextArg(arg string) bool {
+	switch arg {
+	case "-R", "--repo", "-l", "--login",
+		"-b", "--body", "-F", "--body-file",
+		"-t", "--title", "-d", "--description",
+		"-B", "--base", "-H", "--head",
+		"-a", "--assignee", "-r", "--reviewer",
+		"--label", "-m", "--milestone", "-p", "--project",
+		"--template", "-o", "--output",
+		"--match-head-commit", "--subject", "--author-email":
+		return true
+	default:
+		return false
+	}
+}
+
 func detectPRCreateOrMerge(cli string, args []string) (bool, string) {
 	if len(args) < 2 {
 		return false, ""
 	}
-	for _, a := range args {
-		if a == "--help" || a == "-h" {
-			return false, ""
+	var positionals []string
+	afterDoubleDash := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterDoubleDash {
+			if arg == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if arg == "--help" || arg == "-h" {
+				return false, ""
+			}
+			if strings.HasPrefix(arg, "-") {
+				if !strings.Contains(arg, "=") && forgeFlagConsumesNextArg(arg) {
+					i++ // skip the value of this flag so values like `--body -h` cannot spoof help
+				}
+				continue
+			}
 		}
+		positionals = append(positionals, arg)
 	}
-	first := strings.ToLower(strings.TrimSpace(args[0]))
-	second := strings.ToLower(strings.TrimSpace(args[1]))
+	if len(positionals) < 2 {
+		return false, ""
+	}
+	first := strings.ToLower(strings.TrimSpace(positionals[0]))
+	second := strings.ToLower(strings.TrimSpace(positionals[1]))
 	if cli == "gh" && first == "pr" && (second == "create" || second == "merge") {
 		return true, "pr " + second
 	}
@@ -981,19 +1039,55 @@ func detectPRCreateOrMerge(cli string, args []string) (bool, string) {
 	return false, ""
 }
 
-func extractFlagValue(args []string, names ...string) string {
+// extractAllFlagValues returns every value supplied for any of names in args (respecting
+// `--`, `=`, compact short flags like `-Rother/repo`, and skipping unrelated flag values).
+func extractAllFlagValues(args []string, names ...string) []string {
+	var values []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		matched := false
 		for _, name := range names {
 			if arg == name && i+1 < len(args) {
-				return args[i+1]
+				values = append(values, args[i+1])
+				i++
+				matched = true
+				break
 			}
 			if strings.HasPrefix(arg, name+"=") {
-				return strings.TrimPrefix(arg, name+"=")
+				values = append(values, strings.TrimPrefix(arg, name+"="))
+				matched = true
+				break
+			}
+			// Support compact short flags such as `-Rother/repo` or `-bCloses #42`.
+			if len(name) == 2 && strings.HasPrefix(name, "-") && !strings.HasPrefix(name, "--") &&
+				strings.HasPrefix(arg, name) && len(arg) > 2 {
+				values = append(values, strings.TrimPrefix(arg, name))
+				matched = true
+				break
 			}
 		}
+		if matched {
+			continue
+		}
+		// Skip the value of unrelated value-taking flags so e.g. `--title -R` is not misparsed.
+		if strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=") && forgeFlagConsumesNextArg(arg) {
+			i++
+		}
 	}
-	return ""
+	return values
+}
+
+// extractFlagValue returns the last effective value for any of names (matching pflag/cobra
+// last-wins semantics so duplicate flags like `--body "Closes #42" --body "no link"` cannot spoof).
+func extractFlagValue(args []string, names ...string) string {
+	vals := extractAllFlagValues(args, names...)
+	if len(vals) == 0 {
+		return ""
+	}
+	return vals[len(vals)-1]
 }
 
 func extractLinkedIssueNumber(text string) int {

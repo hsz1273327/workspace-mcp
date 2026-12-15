@@ -368,6 +368,21 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	defer func() { _ = root.Close() }()
 
 	audit := &WritePolicyAudit{}
+	violatedSet := make(map[string]struct{})
+	rolledBackSet := make(map[string]struct{})
+	recordViolation := func(rel string) {
+		audit.PolicyViolation = true
+		if _, dup := violatedSet[rel]; !dup {
+			violatedSet[rel] = struct{}{}
+			audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
+		}
+	}
+	recordRollback := func(rel string) {
+		if _, dup := rolledBackSet[rel]; !dup {
+			rolledBackSet[rel] = struct{}{}
+			audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+		}
+	}
 	isPermitted := func(rel string) bool {
 		// Never permit edits to .git metadata (e.g. .git/config, .git/hooks/*).
 		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
@@ -382,7 +397,27 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		return matchesRoleAnyGlob(rel, writableGlobs)
 	}
 
-	// Check created or modified files.
+	// 1. Check created or modified symlinks FIRST (unconditionally treated as policy violations).
+	// Removing planted symlinks before regular-file restoration ensures a subagent cannot
+	// delete a protected regular file by replacing it with a same-named symlink.
+	for rel, curTarget := range after.symlinks {
+		origTarget, existed := snap.symlinks[rel]
+		if existed && origTarget == curTarget {
+			continue
+		}
+		recordViolation(rel)
+		if rmErr := root.Remove(rel); rmErr == nil {
+			if existed {
+				if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
+					recordRollback(rel)
+				}
+			} else {
+				recordRollback(rel)
+			}
+		}
+	}
+
+	// 2. Check created or modified regular files.
 	for rel, cur := range after.files {
 		orig, existed := snap.files[rel]
 		changed := !existed || orig.hash != cur.hash
@@ -393,20 +428,19 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
-		audit.PolicyViolation = true
-		audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
+		recordViolation(rel)
 		if !existed {
 			if rmErr := root.Remove(rel); rmErr == nil {
-				audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+				recordRollback(rel)
 			}
 		} else if orig.captured {
 			if restoreErr := restoreFileInRoot(root, rel, orig.data, orig.mode); restoreErr == nil {
-				audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+				recordRollback(rel)
 			}
 		}
 	}
 
-	// Check deleted files.
+	// 3. Check deleted regular files (including files replaced by a symlink or directory).
 	for rel, orig := range snap.files {
 		if _, stillExists := after.files[rel]; stillExists {
 			continue
@@ -415,35 +449,15 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
-		audit.PolicyViolation = true
-		audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
+		recordViolation(rel)
 		if orig.captured {
 			if restoreErr := restoreFileInRoot(root, rel, orig.data, orig.mode); restoreErr == nil {
-				audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+				recordRollback(rel)
 			}
 		}
 	}
 
-	// Check created or modified symlinks (unconditionally treated as policy violations).
-	for rel, curTarget := range after.symlinks {
-		origTarget, existed := snap.symlinks[rel]
-		if existed && origTarget == curTarget {
-			continue
-		}
-		audit.PolicyViolation = true
-		audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
-		if rmErr := root.Remove(rel); rmErr == nil {
-			if existed {
-				if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
-					audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
-				}
-			} else {
-				audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
-			}
-		}
-	}
-
-	// Check deleted symlinks.
+	// 4. Check deleted symlinks.
 	for rel, origTarget := range snap.symlinks {
 		if _, stillExists := after.symlinks[rel]; stillExists {
 			continue
@@ -452,10 +466,9 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
-		audit.PolicyViolation = true
-		audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
+		recordViolation(rel)
 		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
-			audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+			recordRollback(rel)
 		}
 	}
 
@@ -520,7 +533,40 @@ func restoreFileInRoot(root *os.Root, relPath string, data []byte, perm fs.FileM
 		_ = root.Remove(tmpRel)
 		return err
 	}
+	// If a rogue subagent replaced a protected file with a directory, remove that directory
+	// inside the fd-pinned os.Root before atomically renaming the restored file into place.
+	if info, lerr := root.Lstat(relPath); lerr == nil && info.IsDir() {
+		if rmDirErr := removeDirTreeInRoot(root, relPath); rmDirErr != nil {
+			_ = root.Remove(tmpRel)
+			return rmDirErr
+		}
+	}
 	return root.Rename(tmpRel, relPath)
+}
+
+func removeDirTreeInRoot(root *os.Root, relDir string) error {
+	f, err := root.Open(relDir)
+	if err != nil {
+		return err
+	}
+	entries, readErr := f.ReadDir(-1)
+	_ = f.Close()
+	if readErr != nil {
+		return readErr
+	}
+	for _, entry := range entries {
+		child := relDir + "/" + entry.Name()
+		if entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
+			if err := removeDirTreeInRoot(root, child); err != nil {
+				return err
+			}
+		} else {
+			if err := root.Remove(child); err != nil {
+				return err
+			}
+		}
+	}
+	return root.Remove(relDir)
 }
 
 // DeriveLandlockRWDirs returns concrete existing directory paths under repoRoot that

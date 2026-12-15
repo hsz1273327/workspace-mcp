@@ -273,6 +273,34 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 	if res, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42"}, 5*time.Second); err != nil || res.ExitCode != 0 {
 		t.Fatalf("expected gh pr create to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
 	}
+	// Cross-repository --repo / -R overrides (including leading flags and compact -Rother/repo)
+	// MUST be blocked even when local #42 checkpoints are cleared.
+	for _, args := range [][]string{
+		{"pr", "create", "--repo", "other/repo", "--title", "feat", "--body", "Closes #42"},
+		{"-R", "other/repo", "pr", "create", "--title", "feat", "--body", "Closes #42"},
+		{"pr", "create", "-Rother/repo", "--title", "feat", "--body", "Closes #42"},
+		{"pr", "create", "-R", "org/demo", "-R", "other/repo", "--title", "feat", "--body", "Closes #42"},
+	} {
+		if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", args, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
+			t.Fatalf("expected cross-repository gh %v to be blocked, got: %v", args, err)
+		}
+	}
+	// Duplicate `--body` last-wins: `--body "Closes #42" --body "no link"` must NOT bypass PR gate.
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42", "--body", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected duplicate `--body` shadowing not to bypass PR gate, got: %v", err)
+	}
+	// Passing `-h` as the value of `--body` must NOT spoof `--help` to bypass PR gate.
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "-h"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected `--body -h` not to bypass PR gate, got: %v", err)
+	}
+	// Leading global flag before `tea pulls create` must still trigger PR gate.
+	if _, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"--login", "mygitea", "pulls", "create", "--title", "feat", "--description", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected leading-flag `tea --login mygitea pulls create` to trigger PR gate, got: %v", err)
+	}
+	// Genuine `--help` in flag position is still allowed.
+	if ok, _ := detectPRCreateOrMerge("gh", []string{"pr", "create", "--help"}); ok {
+		t.Fatal("expected genuine `gh pr create --help` not to be treated as a PR mutation")
+	}
 	if res, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"pulls", "merge", "--description", "Closes #42"}, 5*time.Second); err != nil || res.ExitCode != 0 {
 		t.Fatalf("expected tea pulls merge to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
 	}

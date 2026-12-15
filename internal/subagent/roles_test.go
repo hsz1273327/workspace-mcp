@@ -198,3 +198,67 @@ func TestEnforceWritePolicyRollsBackSymlinksAndGitMetadata(t *testing.T) {
 		t.Fatalf("expected .git/config to be restored to original, got %q (err=%v)", string(gotCfg), err)
 	}
 }
+
+func TestEnforceWritePolicyRestoresFileReplacedBySymlinkOrDirectory(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "internal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origCore := "package core\n// protected\n"
+	origOther := "package other\n// protected\n"
+	if err := os.WriteFile(filepath.Join(repo, "internal", "core.go"), []byte(origCore), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "internal", "other.go"), []byte(origOther), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+
+	// 1. Replace protected file internal/core.go with a symlink.
+	if err := os.Remove(filepath.Join(repo, "internal", "core.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(repo, "internal", "core.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Replace protected file internal/other.go with a non-empty directory.
+	if err := os.Remove(filepath.Join(repo, "internal", "other.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "internal", "other.go", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "internal", "other.go", "nested", "x"), []byte("junk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err != nil {
+		t.Fatalf("EnforceWritePolicy: %v", err)
+	}
+	if !audit.PolicyViolation {
+		t.Fatalf("expected policy_violation=true, got %+v", audit)
+	}
+
+	// Both protected files MUST be restored as regular files with original content.
+	infoCore, err := os.Lstat(filepath.Join(repo, "internal", "core.go"))
+	if err != nil || !infoCore.Mode().IsRegular() {
+		t.Fatalf("expected internal/core.go to be restored as regular file, info=%v err=%v", infoCore, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "internal", "core.go")); string(got) != origCore {
+		t.Fatalf("expected internal/core.go content %q, got %q", origCore, string(got))
+	}
+
+	infoOther, err := os.Lstat(filepath.Join(repo, "internal", "other.go"))
+	if err != nil || !infoOther.Mode().IsRegular() {
+		t.Fatalf("expected internal/other.go to be restored as regular file, info=%v err=%v", infoOther, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "internal", "other.go")); string(got) != origOther {
+		t.Fatalf("expected internal/other.go content %q, got %q", origOther, string(got))
+	}
+}
