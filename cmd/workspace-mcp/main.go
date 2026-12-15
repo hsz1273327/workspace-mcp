@@ -43,10 +43,16 @@ func main() {
 		return
 	}
 
+	if err := runServer(configPath); err != nil {
+		os.Exit(1)
+	}
+}
+
+func runServer(configPath string) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	logger := newLogger(cfg.Logging.Level)
@@ -55,13 +61,13 @@ func main() {
 	guard, err := security.NewPathGuard(cfg.Workspace.Root, cfg.Workspace.AllowedProjects)
 	if err != nil {
 		logger.Error("failed to initialize path guard", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	verifier, builtinOAuth, err := buildAuthMiddleware(cfg, logger)
 	if err != nil {
 		logger.Error("failed to initialize authentication verifier", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	overrides := make(map[string]runtime.Mode, len(cfg.Runtime.ProjectOverrides))
@@ -74,12 +80,37 @@ func main() {
 		cfg.Execution.MaxInlineOutputBytes,
 		cfg.Execution.RedactEnvKeys,
 	)
-	outputProc.AddExactRedactEnvNames(cfg.SecretEnvNames()...)
+	secretEnvNames := cfg.SecretEnvNames()
+	outputProc.AddExactRedactEnvNames(secretEnvNames...)
+	resolvedSecretValues := make([]string, 0, len(secretEnvNames))
+	for _, name := range secretEnvNames {
+		if value := os.Getenv(name); value != "" {
+			resolvedSecretValues = append(resolvedSecretValues, value)
+		}
+	}
+	outputProc.AddRedactValues(resolvedSecretValues...)
+	router.SetEnvFilter(outputProc.FilterEnv)
 
 	sandboxMode, err := security.NormalizeSandboxMode(cfg.Execution.Sandbox.Mode)
 	if err != nil {
 		logger.Error("failed to initialize sandbox mode", "error", err)
-		os.Exit(1)
+		return err
+	}
+	if sandboxMode != security.SandboxOff {
+		abi := security.LandlockABIVersion()
+		if abi >= 1 && !cfg.Execution.Sandbox.BlockTCP {
+			slog.Warn("Linux Landlock sandbox is active but outbound TCP is permitted by default because execution.sandbox.block_tcp=false",
+				"landlock_abi", abi,
+				"block_tcp", false,
+			)
+		}
+		if abi >= 1 && abi < 4 && cfg.Execution.Sandbox.BlockTCP && sandboxMode == security.SandboxAuto {
+			slog.Warn("Linux Landlock kernel ABI does not support TCP connect restriction; downgrading to filesystem-only confinement because execution.sandbox.mode=auto",
+				"landlock_abi", abi,
+				"required_abi", 4,
+				"block_tcp", true,
+			)
+		}
 	}
 
 	wsSvc := workspace.NewService(guard)
@@ -108,13 +139,36 @@ func main() {
 		},
 	})
 
-	controlCreds, credErr := task.NewControlCredentials(cfg.Credentials)
+	var (
+		controlCreds *task.ControlCredentials
+		subagentEng  *subagent.Engine
+	)
+	// Ordered shutdown: stop active tasks first, then managed subagent containers,
+	// then remove temporary credential files so in-flight tasks never lose config mid-run.
+	defer func() {
+		taskMgr.Shutdown()
+		if subagentEng != nil {
+			subagentEng.Shutdown()
+		}
+		if controlCreds != nil {
+			controlCreds.Close()
+		}
+	}()
+
+	var credErr error
+	controlCreds, credErr = task.NewControlCredentials(cfg.Credentials)
 	if credErr != nil {
 		logger.Error("failed to initialize control-plane CLI credentials", "error", credErr)
-		os.Exit(1)
+		return credErr
 	}
+	cloneAllowedHosts := append([]string(nil), cfg.Workspace.AllowedCloneHosts...)
+	for _, targetHost := range cfg.Workspace.HostAliases {
+		cloneAllowedHosts = append(cloneAllowedHosts, targetHost)
+	}
+	taskMgr.SetAllowedCloneHosts(cloneAllowedHosts...)
 	if controlCreds != nil {
 		taskMgr.SetCredentials(controlCreds)
+		outputProc.AddRedactValues(controlCreds.SecretValues()...)
 		logger.Info("control-plane CLI startup credentials enabled", "summary", controlCreds.Summary())
 	}
 
@@ -123,7 +177,7 @@ func main() {
 		emailNotifier, notifyErr := notify.NewEmailNotifier(cfg.Notifications.Email)
 		if notifyErr != nil {
 			logger.Error("failed to initialize email notifier", "error", notifyErr)
-			os.Exit(1)
+			return notifyErr
 		}
 		notifiers = append(notifiers, emailNotifier)
 		logger.Info("email task completion notifications enabled",
@@ -136,7 +190,7 @@ func main() {
 		webhookNotifier, webhookErr := notify.NewWebhookNotifier(cfg.Notifications.Webhook)
 		if webhookErr != nil {
 			logger.Error("failed to initialize webhook notifier", "error", webhookErr)
-			os.Exit(1)
+			return webhookErr
 		}
 		notifiers = append(notifiers, webhookNotifier)
 		logger.Info("webhook task completion notifications enabled",
@@ -149,10 +203,11 @@ func main() {
 		taskMgr.SetNotifier(combined)
 	}
 
-	subagentEng, subErr := subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
+	var subErr error
+	subagentEng, subErr = subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
 	if subErr != nil {
 		logger.Error("failed to initialize subagent engine", "error", subErr)
-		os.Exit(1)
+		return subErr
 	}
 	if subagentEng != nil {
 		logger.Info("subagent engine enabled", "summary", subagentEng.Summary())
@@ -161,13 +216,13 @@ func main() {
 	previewSvc, err := buildPreviewService(cfg, logger)
 	if err != nil {
 		logger.Error("failed to initialize preview service", "error", err)
-		os.Exit(1)
+		return err
 	}
 
-	authorizer, err := buildClientAuthorizer(cfg)
+	authorizer, err := security.NewClientAuthorizerFromConfig(cfg)
 	if err != nil {
 		logger.Error("failed to initialize client RBAC authorizer", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
@@ -184,7 +239,7 @@ func main() {
 	})
 	if err != nil {
 		logger.Error("failed to build MCP HTTP handler", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	httpSrv := &http.Server{
@@ -225,9 +280,7 @@ func main() {
 	case serveErr := <-errCh:
 		if serveErr != nil {
 			logger.Error("server exited with error", "error", serveErr)
-			subagentEng.Shutdown()
-			taskMgr.Shutdown()
-			os.Exit(1)
+			return serveErr
 		}
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining HTTP server and background tasks")
@@ -236,10 +289,9 @@ func main() {
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("http server shutdown error", "error", err)
 		}
-		subagentEng.Shutdown()
-		taskMgr.Shutdown()
 		logger.Info("workspace-mcp stopped cleanly")
 	}
+	return nil
 }
 
 func housekeepingInterval(idleTTL time.Duration) time.Duration {
@@ -437,6 +489,8 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 				AllowedEmails:       cfg.Auth.OAuth.AllowedEmails,
 				ClockSkew:           cfg.Auth.OAuth.ClockSkew.Duration,
 				JWKSRefreshInterval: cfg.Auth.OAuth.JWKSRefreshInterval.Duration,
+				TrustedProxies:      cfg.Server.TrustedProxies,
+				ClientIPHeader:      cfg.Server.ClientIPHeader,
 			})
 			if err != nil {
 				return nil, nil, fmt.Errorf("external oauth verifier: %w", err)
@@ -528,23 +582,4 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 		"max_file_bytes", cfg.Preview.MaxFileBytes,
 	)
 	return svc, nil
-}
-
-func buildClientAuthorizer(cfg *config.Config) (*security.ClientAuthorizer, error) {
-	if cfg == nil || len(cfg.Auth.OAuth.Builtin.Clients) == 0 {
-		return nil, nil
-	}
-	policies := make(map[string]security.ClientPolicy, len(cfg.Auth.OAuth.Builtin.Clients))
-	for rawID, c := range cfg.Auth.OAuth.Builtin.Clients {
-		policies[strings.TrimSpace(rawID)] = security.ClientPolicy{
-			Role:                  c.Role,
-			AllowedTools:          c.AllowedTools,
-			DeniedTools:           c.DeniedTools,
-			AllowedProjects:       c.AllowedProjects,
-			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
-			AllowSubagentReview:   c.AllowSubagentReview,
-			AllowSubagentDispatch: c.AllowSubagentDispatch,
-		}
-	}
-	return security.NewClientAuthorizer(policies)
 }

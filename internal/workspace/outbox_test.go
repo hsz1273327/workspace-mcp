@@ -154,3 +154,33 @@ func TestExportAssetSecurityChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestExportAssetRejectsHiddenSourcePaths(t *testing.T) {
+	root := t.TempDir()
+	outbox := t.TempDir()
+	repo := filepath.Join(root, "github.com", "acme", "repo-a")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("SECRET=1"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "config"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatalf("write .git/config: %v", err)
+	}
+
+	guard, err := security.NewPathGuard(root, []string{"github.com/acme/repo-a"})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	svc := NewService(guard)
+
+	for _, src := range []string{
+		"github.com/acme/repo-a/.env",
+		"github.com/acme/repo-a/.git/config",
+	} {
+		if _, err := svc.ExportAsset(outbox, src, "out.txt", 1024, false); err == nil {
+			t.Fatalf("expected ExportAsset(%q) to fail for hidden dot-prefixed source", src)
+		}
+	}
+}

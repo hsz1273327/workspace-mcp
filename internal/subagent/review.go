@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -213,6 +214,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	prepCtx, cancel := context.WithTimeout(ctx, gitPrepTimeout)
 	defer cancel()
 
+	fetchedSHAs := make(map[string]string, 2)
 	// Optionally fetch requested refs from origin so CI/PR reviews see the latest remote commits.
 	if opts.Fetch {
 		for _, rawRef := range []string{baseRef, headRef} {
@@ -220,7 +222,8 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 				continue
 			}
 			refSpec := buildFetchRefspec(rawRef)
-			if _, fetchErr := e.runGit(prepCtx, repoRoot, opts.Git, "fetch", "--no-tags", "origin", refSpec); fetchErr != nil {
+			_, fetchErr := e.runGit(prepCtx, repoRoot, opts.Git, "fetch", "--no-tags", "origin", refSpec)
+			if fetchErr != nil {
 				// Fallback to plain ref fetch (e.g. tags or raw commit SHAs).
 				if refSpec != rawRef {
 					_, fetchErr = e.runGit(prepCtx, repoRoot, opts.Git, "fetch", "--no-tags", "origin", rawRef)
@@ -229,14 +232,26 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 					return nil, fmt.Errorf("fetch git ref %q: %w", rawRef, fetchErr)
 				}
 			}
+			// Full remote refs (e.g. refs/pull/123/head or non-local refs/heads/feature) fetched
+			// without a destination refspec only update FETCH_HEAD; capture the commit SHA before
+			// a subsequent fetch overwrites FETCH_HEAD.
+			if fetchErr == nil && strings.HasPrefix(rawRef, "refs/") {
+				if sha, revErr := e.runGit(prepCtx, repoRoot, opts.Git, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"); revErr == nil && strings.TrimSpace(sha) != "" {
+					fetchedSHAs[rawRef] = strings.TrimSpace(sha)
+				}
+			}
 		}
 	}
 
 	resolvedBase := ""
 	if baseRef != "" {
-		resolvedBase, err = e.resolveGitRef(prepCtx, repoRoot, opts.Git, baseRef, opts.Fetch)
-		if err != nil {
-			return nil, fmt.Errorf("resolve base_ref %q: %w", baseRef, err)
+		if sha, ok := fetchedSHAs[baseRef]; ok {
+			resolvedBase = sha
+		} else {
+			resolvedBase, err = e.resolveGitRef(prepCtx, repoRoot, opts.Git, baseRef, opts.Fetch)
+			if err != nil {
+				return nil, fmt.Errorf("resolve base_ref %q: %w", baseRef, err)
+			}
 		}
 	}
 
@@ -246,9 +261,13 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	cleanup := func() {}
 
 	if headRef != "" && !strings.EqualFold(headRef, "HEAD") {
-		resolvedHead, err = e.resolveGitRef(prepCtx, repoRoot, opts.Git, headRef, opts.Fetch)
-		if err != nil {
-			return nil, fmt.Errorf("resolve head_ref %q: %w", headRef, err)
+		if sha, ok := fetchedSHAs[headRef]; ok {
+			resolvedHead = sha
+		} else {
+			resolvedHead, err = e.resolveGitRef(prepCtx, repoRoot, opts.Git, headRef, opts.Fetch)
+			if err != nil {
+				return nil, fmt.Errorf("resolve head_ref %q: %w", headRef, err)
+			}
 		}
 
 		wtBase := filepath.Join(e.workspaceRoot, ReviewWorktreeDirName)
@@ -480,7 +499,7 @@ func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHe
 
 	combined := strings.Join(sections, "\n\n")
 	if len(combined) > maxChangeSummaryBytes {
-		combined = combined[:maxChangeSummaryBytes] + "\n... [summary truncated]"
+		combined = truncateUTF8Bytes(combined, maxChangeSummaryBytes) + "\n... [summary truncated]"
 	}
 	return combined, nil
 }
@@ -565,12 +584,13 @@ func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHel
 	cmd.Dir = dir
 	cmd.Env = cmdEnv
 
-	var outBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	const maxReviewGitOutputBytes = 4 * 1024 * 1024
+	outBuf := &reviewBoundedBuffer{limit: maxReviewGitOutputBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
 	err := cmd.Run()
 
-	clean := outBuf.Bytes()
+	clean := outBuf.buf.Bytes()
 	if gitHelper != nil {
 		clean = gitHelper.RedactControlSecrets(clean)
 	}
@@ -599,9 +619,23 @@ func (e *Engine) collectFullRepoInventory(ctx context.Context, workDir string, g
 	header := fmt.Sprintf("Total tracked files: %d\n", len(lines))
 	combined := header + trimmed
 	if len(combined) > maxChangeSummaryBytes {
-		combined = combined[:maxChangeSummaryBytes] + "\n... [inventory truncated; use find/ls/grep to explore remaining files]"
+		combined = truncateUTF8Bytes(combined, maxChangeSummaryBytes) + "\n... [inventory truncated; use find/ls/grep to explore remaining files]"
 	}
 	return combined, nil
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func linkedWorktreeMainRepo(dir string) string {
@@ -625,4 +659,28 @@ func linkedWorktreeMainRepo(dir string) string {
 		return filepath.Dir(parent)
 	}
 	return ""
+}
+
+type reviewBoundedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *reviewBoundedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
 }

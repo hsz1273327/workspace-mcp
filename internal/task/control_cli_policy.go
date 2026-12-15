@@ -28,9 +28,9 @@ var DefaultAllowedGitSubcommands = []string{
 	"branch", "checkout", "switch", "add", "commit", "tag",
 	"merge", "rebase", "rev-parse", "rev-list", "remote",
 	"ls-remote", "ls-files", "stash", "reset", "restore",
-	"cherry-pick", "worktree", "describe", "shortlog",
+	"cherry-pick", "describe", "shortlog",
 	"blame", "grep", "rm", "mv", "clean", "revert",
-	"diff-tree", "diff-index", "diff-files", "merge-base", "init",
+	"diff-tree", "diff-index", "diff-files", "merge-base",
 }
 
 type ControlCLIPolicy struct {
@@ -63,9 +63,29 @@ type compiledControlCLIPolicy struct {
 
 // Immutable built-in denylist entries that can never be removed by user configuration.
 var (
-	mandatoryDeniedGitLongFlags  = []string{"--git-dir", "--work-tree", "--config-env", "--exec-path", "--ext-diff"}
+	mandatoryDeniedGitLongFlags = []string{
+		"--git-dir", "--work-tree", "--config-env", "--exec-path", "--ext-diff",
+		"--upload-pack", "--receive-pack", "--exec",
+		"--open-files-in-pager", "--no-index", "--output",
+		"--template", "--separate-git-dir",
+		"--namespace", "--super-prefix", "--attr-source", "--list-cmds",
+	}
 	mandatoryDeniedGitShortFlags = []string{"-C", "-c"}
-	mandatoryDeniedGitSubcmds    = []string{"config"}
+	mandatoryDeniedGitSubcmds    = []string{"config", "difftool", "mergetool"}
+	mandatoryDeniedGHSubcmds     = map[string]string{
+		"extension": "gh extension can install or execute arbitrary host binaries",
+		"ext":       "gh ext can install or execute arbitrary host binaries",
+		"alias":     "gh alias can define or execute arbitrary shell commands",
+		"config":    "gh config can mutate host gh settings such as editor or pager",
+		"codespace": "gh codespace can open remote execution sessions",
+		"cs":        "gh cs can open remote execution sessions",
+	}
+	mandatoryDeniedTeaSubcmds = map[string]string{
+		"login":           "tea login can inspect or mutate host Gitea credentials",
+		"logins":          "tea logins can inspect or mutate host Gitea credentials",
+		"open":            "tea open attempts to launch an external host browser",
+		"shellcompletion": "tea shellcompletion is unnecessary on the control plane",
+	}
 )
 
 func compileControlCLIPolicy(p ControlCLIPolicy) *compiledControlCLIPolicy {
@@ -143,22 +163,35 @@ func (p *compiledControlCLIPolicy) isCLIAllowed(cli string) bool {
 
 func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 	beforeSubcommand := true
+	activeSubcmd := ""
 	for _, arg := range args {
 		if arg == "--" {
+			if beforeSubcommand {
+				return errors.New("git flag -- before subcommand is not allowed in run_control_cli")
+			}
 			break
 		}
 
-		// 1. Mandatory built-in long flags are ALWAYS blocked anywhere before `--`.
+		// 1. Mandatory built-in long flags (and unambiguous Git parse-options
+		// prefix abbreviations such as `--upl=...` for `--upload-pack`) are
+		// ALWAYS blocked anywhere before `--`.
 		for _, denied := range mandatoryDeniedGitLongFlags {
-			if arg == denied || strings.HasPrefix(arg, denied+"=") {
+			if matchesDeniedLongFlag(arg, denied) {
 				return fmt.Errorf("git flag %s is permanently denied in run_control_cli (pass target repository via work_dir instead or use run_bash for non-control-plane git commands)", denied)
 			}
 		}
 
 		if !beforeSubcommand {
-			// Also enforce user-added long-flag denials anywhere before `--`.
+			if activeSubcmd == "rebase" && hasRebaseExecShortFlag(arg) {
+				return errors.New("git rebase flag -x (--exec) is permanently denied in run_control_cli")
+			}
+			if activeSubcmd == "grep" && hasGrepOpenFilesShortFlag(arg) {
+				return errors.New("git grep flag -O (--open-files-in-pager) is permanently denied in run_control_cli")
+			}
+			// Also enforce all user-added flag denials (both long flags, including
+			// prefix abbreviations, and short flags) anywhere before `--`.
 			for _, denied := range p.extraDeniedGitFlags {
-				if strings.HasPrefix(denied, "--") && (arg == denied || strings.HasPrefix(arg, denied+"=")) {
+				if matchesFlag(arg, denied) {
 					return fmt.Errorf("git flag %s is denied by execution.control_cli policy in run_control_cli", denied)
 				}
 			}
@@ -200,17 +233,195 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 				return fmt.Errorf("git subcommand %q is not permitted by execution.control_cli allowlist (configure execution.control_cli.allowed_git_subcommands if needed)", arg)
 			}
 		}
+		activeSubcmd = subcmd
 		beforeSubcommand = false
 	}
 	return nil
 }
 
+// hasRebaseExecShortFlag reports whether arg is `-x` (or a bundled short flag
+// containing `-x`, such as `-ix`) for `git rebase`, while avoiding false positives
+// on value-taking short flags such as `-Xsubtree=prefix`.
+func hasRebaseExecShortFlag(arg string) bool {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
+		return false
+	}
+	for _, ch := range arg[1:] {
+		switch ch {
+		case 'x':
+			return true
+		case 'X', 's', 'S', 'C':
+			// These short flags consume the remainder of the token as their argument.
+			return false
+		}
+	}
+	return false
+}
+
+// validateGHArgs enforces immutable security constraints on control-plane `gh`
+// invocations, blocking subcommands that install/execute arbitrary binaries,
+// mutate host configuration or shell aliases, or exfiltrate/mutate credentials.
+func (p *compiledControlCLIPolicy) validateGHArgs(args []string) error {
+	var positionals []string
+	skipNext := false
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "--" {
+			if len(positionals) == 0 {
+				return errors.New("leading '--' before gh subcommand is not allowed in run_control_cli")
+			}
+			break
+		}
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if arg == "" {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			flagName, _, hasEq := strings.Cut(arg, "=")
+			switch flagName {
+			case "-h", "--help", "--version":
+				continue
+			case "-R", "--repo", "-H", "--hostname":
+				if !hasEq {
+					skipNext = true
+				}
+				continue
+			default:
+				// Reject unknown flags before the top-level subcommand (or between
+				// "auth" and its subcommand) so value-taking global flags cannot shift
+				// positional detection and bypass denied subcommands.
+				if len(positionals) == 0 || (len(positionals) == 1 && positionals[0] == "auth") {
+					return fmt.Errorf("gh global flag %q before subcommand is not permitted in run_control_cli", arg)
+				}
+				continue
+			}
+		}
+		positionals = append(positionals, strings.ToLower(arg))
+		if len(positionals) >= 2 {
+			break
+		}
+	}
+	if len(positionals) == 0 {
+		return nil
+	}
+	cmd1 := positionals[0]
+	if reason, denied := mandatoryDeniedGHSubcmds[cmd1]; denied {
+		return fmt.Errorf("gh subcommand %q is permanently denied in run_control_cli (%s)", cmd1, reason)
+	}
+	if cmd1 == "auth" {
+		if len(positionals) >= 2 && positionals[1] != "status" {
+			return fmt.Errorf("gh subcommand %q is permanently denied in run_control_cli (only read-only 'gh auth status' is permitted)", "auth "+positionals[1])
+		}
+		for _, raw := range args {
+			arg := strings.TrimSpace(raw)
+			if arg == "--" {
+				break
+			}
+			if arg == "--show-token" || strings.HasPrefix(arg, "--show-token=") || hasGHAuthShowTokenShortFlag(arg) {
+				return errors.New("gh auth status flag --show-token (-t) is permanently denied in run_control_cli")
+			}
+		}
+	}
+	return nil
+}
+
+// hasGrepOpenFilesShortFlag reports whether arg is `-O` (or a bundled short flag
+// containing `-O`, such as `-nO` or `-Osh`) for `git grep`, while avoiding false
+// positives on value-taking short flags such as `-eFOO` or `-fOPEN`.
+func hasGrepOpenFilesShortFlag(arg string) bool {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
+		return false
+	}
+	for _, ch := range arg[1:] {
+		switch ch {
+		case 'O':
+			return true
+		case 'e', 'f', 'A', 'B', 'C', 'm':
+			return false
+		}
+	}
+	return false
+}
+
+// hasGHAuthShowTokenShortFlag reports whether arg is `-t` (or a bundled short flag
+// containing `-t`) for `gh auth status`, avoiding false positives on `-h`/`-R`/`-H` values.
+func hasGHAuthShowTokenShortFlag(arg string) bool {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
+		return false
+	}
+	for _, ch := range arg[1:] {
+		switch ch {
+		case 't':
+			return true
+		case 'h', 'H', 'R':
+			return false
+		}
+	}
+	return false
+}
+
+// validateTeaArgs enforces immutable security constraints on control-plane `tea`
+// invocations, blocking credential inspection/mutation and external launcher subcommands.
+func (p *compiledControlCLIPolicy) validateTeaArgs(args []string) error {
+	skipNext := false
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "--" {
+			return errors.New("leading '--' before tea subcommand is not allowed in run_control_cli")
+		}
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if arg == "" {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			flagName, _, hasEq := strings.Cut(arg, "=")
+			switch flagName {
+			case "-h", "--help", "-v", "--version":
+				continue
+			case "-l", "--login", "-r", "--repo", "-o", "--output", "--config":
+				if !hasEq {
+					skipNext = true
+				}
+				continue
+			default:
+				return fmt.Errorf("tea global flag %q before subcommand is not permitted in run_control_cli", arg)
+			}
+		}
+		cmd1 := strings.ToLower(arg)
+		if reason, denied := mandatoryDeniedTeaSubcmds[cmd1]; denied {
+			return fmt.Errorf("tea subcommand %q is permanently denied in run_control_cli (%s)", cmd1, reason)
+		}
+		break
+	}
+	return nil
+}
+
+// matchesDeniedLongFlag reports whether arg matches a denied long flag `--foo`
+// either exactly, with `=value`, or via a Git parse-options prefix abbreviation
+// (e.g., `--upl=/tmp/evil` for `--upload-pack`).
+func matchesDeniedLongFlag(arg, denied string) bool {
+	if !strings.HasPrefix(denied, "--") || !strings.HasPrefix(arg, "--") || arg == "--" {
+		return false
+	}
+	flagName, _, _ := strings.Cut(arg, "=")
+	if len(flagName) <= 2 {
+		return false
+	}
+	return strings.HasPrefix(denied, flagName)
+}
+
 func matchesFlag(arg, flag string) bool {
+	if strings.HasPrefix(flag, "--") {
+		return matchesDeniedLongFlag(arg, flag)
+	}
 	if arg == flag {
 		return true
-	}
-	if strings.HasPrefix(flag, "--") {
-		return strings.HasPrefix(arg, flag+"=")
 	}
 	if strings.HasPrefix(flag, "-") && len(flag) == 2 {
 		return strings.HasPrefix(arg, flag)

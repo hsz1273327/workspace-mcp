@@ -88,21 +88,26 @@ type PollResult struct {
 
 // Manager coordinates synchronous and process-group-backed background command execution.
 type Manager struct {
-	guard         *security.PathGuard
-	router        *runtime.Router
-	output        *security.OutputProcessor
-	limits        Limits
-	controlPolicy *compiledControlCLIPolicy
-	credentials   *ControlCredentials
+	guard             *security.PathGuard
+	router            *runtime.Router
+	output            *security.OutputProcessor
+	limits            Limits
+	controlPolicy     *compiledControlCLIPolicy
+	credentials       *ControlCredentials
+	allowedCloneHosts []string
 
-	mu           sync.Mutex
-	tasks        map[string]*bgTask
-	activeSync   map[string]int
-	pendingBG    int
-	notifier     notify.Notifier
-	shuttingDown bool
-	notifyWG     sync.WaitGroup
-	seq          atomic.Uint64
+	mu              sync.Mutex
+	tasks           map[string]*bgTask
+	activeSync      map[string]int
+	activeLifecycle map[string]int
+	pendingBG       int
+	pendingBGRoots  map[string]int
+	syncCancels     map[uint64]context.CancelFunc
+	notifier        notify.Notifier
+	shuttingDown    bool
+	syncWG          sync.WaitGroup
+	notifyWG        sync.WaitGroup
+	seq             atomic.Uint64
 }
 
 type bgTask struct {
@@ -118,19 +123,88 @@ type bgTask struct {
 	customCancel  func()
 	formatSummary func([]byte) string
 	onComplete    func(BGStatus)
+	flushFn       func()
 	mu            sync.Mutex
 	killRequested bool
 }
 
 // lockedBuffer is a thread-safe bounded sliding-window buffer that optionally tees
 // all output to a persistent log file so long-running tasks cannot OOM the server.
+const defaultRedactOverlapBytes = 256
+
+// streamRedactor performs overlap-aware redaction across arbitrary Write chunk
+// boundaries by retaining a tail of maxLen-1 bytes until more output arrives or Flush is called.
+type streamRedactor struct {
+	redact  func([]byte) []byte
+	maxLen  int
+	pending []byte
+}
+
+func newStreamRedactor(redact func([]byte) []byte, maxLen int) *streamRedactor {
+	if redact == nil {
+		return nil
+	}
+	if maxLen <= 0 {
+		maxLen = defaultRedactOverlapBytes
+	}
+	return &streamRedactor{redact: redact, maxLen: maxLen}
+}
+
+func (r *streamRedactor) write(p []byte, emit func([]byte)) {
+	if r == nil {
+		if len(p) > 0 {
+			emit(p)
+		}
+		return
+	}
+	if len(p) > 0 {
+		r.pending = append(r.pending, p...)
+	}
+	r.drain(emit, false)
+}
+
+func (r *streamRedactor) flush(emit func([]byte)) {
+	if r == nil {
+		return
+	}
+	r.drain(emit, true)
+}
+
+func (r *streamRedactor) drain(emit func([]byte), final bool) {
+	if len(r.pending) == 0 {
+		return
+	}
+	redacted := r.redact(r.pending)
+	if final || r.maxLen <= 1 {
+		if len(redacted) > 0 {
+			emit(redacted)
+		}
+		r.pending = nil
+		return
+	}
+	keep := r.maxLen - 1
+	if len(redacted) <= keep {
+		r.pending = append(r.pending[:0], redacted...)
+		return
+	}
+	emitLen := len(redacted) - keep
+	tail := append([]byte(nil), redacted[emitLen:]...)
+	if emitLen > 0 {
+		emit(redacted[:emitLen])
+	}
+	r.pending = tail
+}
+
 type lockedBuffer struct {
-	mu         sync.Mutex
-	data       []byte
-	baseOffset int64
-	maxBytes   int
-	logFile    *os.File
-	redact     func([]byte) []byte
+	mu          sync.Mutex
+	data        []byte
+	baseOffset  int64
+	maxBytes    int
+	logFile     *os.File
+	ownsLogFile bool
+	spilledPath string
+	onSpill     func() (*os.File, string, error)
+	redactor    *streamRedactor
 }
 
 func newLockedBuffer(maxBytes int, logFile *os.File) *lockedBuffer {
@@ -140,32 +214,89 @@ func newLockedBuffer(maxBytes int, logFile *os.File) *lockedBuffer {
 	}
 }
 
-func newLockedBufferWithRedactor(maxBytes int, logFile *os.File, redact func([]byte) []byte) *lockedBuffer {
-	return &lockedBuffer{
+func newLockedBufferWithRedactor(maxBytes int, logFile *os.File, redact func([]byte) []byte, maxSecretLen ...int) *lockedBuffer {
+	buf := &lockedBuffer{
 		maxBytes: maxBytes,
 		logFile:  logFile,
-		redact:   redact,
 	}
+	if redact != nil {
+		if len(maxSecretLen) == 0 {
+			buf.redactor = newStreamRedactor(redact, defaultRedactOverlapBytes)
+		} else if maxSecretLen[0] > 0 {
+			buf.redactor = newStreamRedactor(redact, maxSecretLen[0])
+		}
+	}
+	return buf
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
 	origLen := len(p)
-	if b.redact != nil && len(p) > 0 {
-		p = b.redact(p)
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.redactor != nil {
+		b.redactor.write(p, b.appendLocked)
+		return origLen, nil
+	}
+	b.appendLocked(p)
+	return origLen, nil
+}
+
+func (b *lockedBuffer) Flush() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.redactor != nil {
+		b.redactor.flush(b.appendLocked)
+	}
+}
+
+// Close flushes any pending redaction tail and closes any internally spilled logFile.
+// Externally provided logFiles remain the caller's responsibility.
+func (b *lockedBuffer) Close() error {
+	b.Flush()
+	b.mu.Lock()
+	var closeErr error
+	if b.ownsLogFile && b.logFile != nil {
+		closeErr = b.logFile.Close()
+		b.logFile = nil
+		b.ownsLogFile = false
+	}
+	b.mu.Unlock()
+	return closeErr
+}
+
+func (b *lockedBuffer) SpilledPath() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.spilledPath
+}
+
+func (b *lockedBuffer) appendLocked(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if b.logFile == nil && b.onSpill != nil && b.maxBytes > 0 && len(b.data)+len(p) > b.maxBytes {
+		spillFn := b.onSpill
+		b.onSpill = nil
+		if f, path, err := spillFn(); err == nil && f != nil {
+			b.logFile = f
+			b.ownsLogFile = true
+			b.spilledPath = path
+			if len(b.data) > 0 {
+				_, _ = b.logFile.Write(b.data)
+			}
+		}
+	}
 	if b.logFile != nil {
 		_, _ = b.logFile.Write(p)
 	}
 	if b.maxBytes <= 0 {
 		b.data = append(b.data, p...)
-		return origLen, nil
+		return
 	}
 	if len(p) >= b.maxBytes {
 		b.baseOffset += int64(len(b.data)) + int64(len(p)-b.maxBytes)
 		b.data = append(b.data[:0], p[len(p)-b.maxBytes:]...)
-		return origLen, nil
+		return
 	}
 	b.data = append(b.data, p...)
 	if len(b.data) > b.maxBytes {
@@ -174,7 +305,6 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 		copy(b.data, b.data[excess:])
 		b.data = b.data[:b.maxBytes]
 	}
-	return origLen, nil
 }
 
 func (b *lockedBuffer) Truncated() bool {
@@ -254,14 +384,23 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 	if limits.MaxBGTimeout <= 0 {
 		limits.MaxBGTimeout = 4 * time.Hour
 	}
+	if output == nil {
+		output = security.NewOutputProcessor("", 32768, nil)
+	}
+	if router != nil {
+		router.SetEnvFilterIfUnset(output.FilterEnv)
+	}
 	return &Manager{
-		guard:         guard,
-		router:        router,
-		output:        output,
-		limits:        limits,
-		controlPolicy: compileControlCLIPolicy(limits.ControlCLI),
-		tasks:         make(map[string]*bgTask),
-		activeSync:    make(map[string]int),
+		guard:           guard,
+		router:          router,
+		output:          output,
+		limits:          limits,
+		controlPolicy:   compileControlCLIPolicy(limits.ControlCLI),
+		tasks:           make(map[string]*bgTask),
+		activeSync:      make(map[string]int),
+		activeLifecycle: make(map[string]int),
+		pendingBGRoots:  make(map[string]int),
+		syncCancels:     make(map[uint64]context.CancelFunc),
 	}
 }
 
@@ -278,7 +417,27 @@ func (m *Manager) SetNotifier(n notify.Notifier) {
 func (m *Manager) SetCredentials(c *ControlCredentials) {
 	m.mu.Lock()
 	m.credentials = c
+	allowedCloneHosts := append([]string(nil), m.allowedCloneHosts...)
+	output := m.output
 	m.mu.Unlock()
+	if c != nil {
+		c.AddAllowedHosts(allowedCloneHosts...)
+		if output != nil {
+			output.AddRedactValues(c.SecretValues()...)
+		}
+	}
+}
+
+// SetAllowedCloneHosts registers additional hosts permitted for outbound clone_repo calls
+// and trusted for global Git credential scoping.
+func (m *Manager) SetAllowedCloneHosts(hosts ...string) {
+	m.mu.Lock()
+	m.allowedCloneHosts = append([]string(nil), hosts...)
+	c := m.credentials
+	m.mu.Unlock()
+	if c != nil {
+		c.AddAllowedHosts(hosts...)
+	}
 }
 
 func (m *Manager) controlCredentials() *ControlCredentials {
@@ -286,6 +445,15 @@ func (m *Manager) controlCredentials() *ControlCredentials {
 	c := m.credentials
 	m.mu.Unlock()
 	return c
+}
+
+func (m *Manager) snapshotAllowedCloneHosts() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.allowedCloneHosts) == 0 {
+		return nil
+	}
+	return append([]string(nil), m.allowedCloneHosts...)
 }
 
 // NotifyMissingTool dispatches an asynchronous failure alert to the configured notifier
@@ -331,11 +499,22 @@ func (m *Manager) dispatchNotification(event notify.TaskCompletionEvent) {
 }
 
 // ActiveRepoRoots returns the set of canonical repository root paths that currently have
-// at least one running synchronous command or background task.
+// at least one running synchronous command, reserved-but-uncommitted background task, or
+// running background task.
 func (m *Manager) ActiveRepoRoots() map[string]struct{} {
 	active := make(map[string]struct{})
 	m.mu.Lock()
 	for repoRoot, count := range m.activeSync {
+		if count > 0 {
+			active[repoRoot] = struct{}{}
+		}
+	}
+	for repoRoot, count := range m.activeLifecycle {
+		if count > 0 {
+			active[repoRoot] = struct{}{}
+		}
+	}
+	for repoRoot, count := range m.pendingBGRoots {
 		if count > 0 {
 			active[repoRoot] = struct{}{}
 		}
@@ -349,6 +528,128 @@ func (m *Manager) ActiveRepoRoots() map[string]struct{} {
 	}
 	m.mu.Unlock()
 	return active
+}
+
+// reserveSyncSlot atomically reserves an in-flight synchronous task slot for repoRoot
+// after checking that no synchronous or background task is already active on it. This
+// closes the TOCTOU window between ActiveRepoRoots() and devcontainer_control execution.
+func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, err error) {
+	key := strings.TrimSpace(repoRoot)
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, false, errors.New("task manager is shutting down")
+	}
+	if key != "" {
+		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.pendingBGRoots[key] > 0 {
+			m.mu.Unlock()
+			return nil, true, nil
+		}
+		for _, bt := range m.tasks {
+			bt.mu.Lock()
+			running := bt.info.Status == BGStatusRunning && bt.repoRoot == key
+			bt.mu.Unlock()
+			if running {
+				m.mu.Unlock()
+				return nil, true, nil
+			}
+		}
+	}
+	if m.activeSync == nil {
+		m.activeSync = make(map[string]int)
+	}
+	if m.activeLifecycle == nil {
+		m.activeLifecycle = make(map[string]int)
+	}
+	if key != "" {
+		m.activeSync[key]++
+		m.activeLifecycle[key]++
+	}
+	m.mu.Unlock()
+
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			if key == "" {
+				return
+			}
+			m.mu.Lock()
+			m.activeSync[key]--
+			if m.activeSync[key] <= 0 {
+				delete(m.activeSync, key)
+			}
+			m.activeLifecycle[key]--
+			if m.activeLifecycle[key] <= 0 {
+				delete(m.activeLifecycle, key)
+			}
+			m.mu.Unlock()
+		})
+	}
+	return release, false, nil
+}
+
+func (m *Manager) beginSyncActivity(repoRoot string) (func(), error) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("task manager is shutting down")
+	}
+	if repoRoot != "" && m.activeLifecycle[repoRoot] > 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cannot execute command while a Dev Container lifecycle operation is in progress for %q", repoRoot)
+	}
+	if m.activeSync == nil {
+		m.activeSync = make(map[string]int)
+	}
+	if repoRoot != "" {
+		m.activeSync[repoRoot]++
+	}
+	m.syncWG.Add(1)
+	m.mu.Unlock()
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			defer m.syncWG.Done()
+			if repoRoot != "" {
+				m.mu.Lock()
+				m.activeSync[repoRoot]--
+				if m.activeSync[repoRoot] <= 0 {
+					delete(m.activeSync, repoRoot)
+				}
+				m.mu.Unlock()
+				m.router.TouchDevContainerIfTracked(repoRoot)
+			}
+		})
+	}
+	return release, nil
+}
+
+// registerSyncCancel registers an in-flight synchronous command's cancel function so
+// Manager.Shutdown() can terminate running synchronous commands promptly.
+func (m *Manager) registerSyncCancel(cancel context.CancelFunc) func() {
+	if cancel == nil {
+		return func() {}
+	}
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		cancel()
+		return func() {}
+	}
+	if m.syncCancels == nil {
+		m.syncCancels = make(map[uint64]context.CancelFunc)
+	}
+	id := m.seq.Add(1)
+	m.syncCancels[id] = cancel
+	m.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			delete(m.syncCancels, id)
+			m.mu.Unlock()
+		})
+	}
 }
 
 // TouchActivity refreshes the idle timestamp of an already-tracked Dev Container when
@@ -396,8 +697,17 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	if !m.controlPolicy.isCLIAllowed(trimmedCLI) {
 		return nil, errControlCLINotAllowed(cli)
 	}
-	if trimmedCLI == "git" {
+	switch trimmedCLI {
+	case "git":
 		if err := m.controlPolicy.validateGitArgs(args); err != nil {
+			return nil, err
+		}
+	case "gh":
+		if err := m.controlPolicy.validateGHArgs(args); err != nil {
+			return nil, err
+		}
+	case "tea":
+		if err := m.controlPolicy.validateTeaArgs(args); err != nil {
 			return nil, err
 		}
 	}
@@ -412,29 +722,24 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	m.mu.Lock()
-	m.activeSync[repoRoot]++
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		m.activeSync[repoRoot]--
-		if m.activeSync[repoRoot] <= 0 {
-			delete(m.activeSync, repoRoot)
-		}
-		m.mu.Unlock()
-		m.router.TouchDevContainerIfTracked(repoRoot)
-	}()
+	releaseSync, err := m.beginSyncActivity(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSync()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 	defer cancel()
+	unregisterCancel := m.registerSyncCancel(cancel)
+	defer unregisterCancel()
 
 	taskID := fmt.Sprintf("cli-%d", m.seq.Add(1))
+	if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
+		return nil, err
+	}
 	effectiveArgs := make([]string, 0, len(args)+20)
 	if trimmedCLI == "git" {
-		if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
-			return nil, err
-		}
 		effectiveArgs = append(effectiveArgs, security.SafeGitArgs(security.IsReadOnlyGitSubcommand(args))...)
 		effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+resolvedDir)
 		if repoRoot != resolvedDir {
@@ -456,12 +761,31 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 
 	creds := m.controlCredentials()
 	cmdEnv, finalArgs := creds.PrepareCommandForHost(trimmedCLI, extractHostFromProjectID(project), m.output.FilterEnv(os.Environ()), effectiveArgs)
+	switch trimmedCLI {
+	case "git":
+		cmdEnv = setEnvPairs(cmdEnv, [][2]string{
+			{"GIT_PAGER", "cat"},
+			{"PAGER", "cat"},
+			{"GIT_EDITOR", "false"},
+			{"GIT_SEQUENCE_EDITOR", "false"},
+			{"EDITOR", "false"},
+			{"GIT_TERMINAL_PROMPT", "0"},
+		})
+	case "gh", "tea":
+		ghEnv := append(security.SafeGitEnvPairs(),
+			[2]string{"GH_PAGER", "cat"},
+			[2]string{"GH_EDITOR", "false"},
+			[2]string{"GH_BROWSER", "false"},
+			[2]string{"BROWSER", "false"},
+		)
+		cmdEnv = setEnvPairs(cmdEnv, ghEnv)
+	}
 	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
 
 	configureProcessGroup(cmd)
-	buf := newLockedBuffer(maxSyncMemoryBytes, nil)
+	buf := m.newSyncOutputBuffer(taskID, creds)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
@@ -490,13 +814,16 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 		killProcessGroup(cmd)
 		waitErr = <-waitDone
 	}
-	if !timedOut && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-		timedOut = true
+	if execCtx.Err() != nil {
+		if !timedOut {
+			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
+		}
+		killProcessGroup(cmd)
 	}
 
 	duration := time.Since(start)
 	exitCode := extractExitCode(waitErr)
-	inline, truncated, logPath, procErr := m.output.Process(taskID, creds.RedactSecrets(buf.Bytes()))
+	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
 	}
@@ -579,22 +906,17 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	m.mu.Lock()
-	m.activeSync[repoRoot]++
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		m.activeSync[repoRoot]--
-		if m.activeSync[repoRoot] <= 0 {
-			delete(m.activeSync, repoRoot)
-		}
-		m.mu.Unlock()
-		m.router.TouchDevContainerIfTracked(repoRoot)
-	}()
+	releaseSync, err := m.beginSyncActivity(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSync()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 	defer cancel()
+	unregisterCancel := m.registerSyncCancel(cancel)
+	defer unregisterCancel()
 
 	taskID := fmt.Sprintf("sync-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", taskID, time.Now().UnixNano())
@@ -636,7 +958,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 			Env:      filteredEnv,
 		})
 	} else {
-		cmd, err = executor.PrepareCommand(execCtx, runtime.CommandSpec{
+		cmd, err = m.prepareDevContainerCommand(execCtx, executor, repoRoot, 1, 0, runtime.CommandSpec{
 			ProjectName: project,
 			RepoRoot:    repoRoot,
 			WorkDir:     resolvedDir,
@@ -654,7 +976,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	}
 
 	configureProcessGroup(cmd)
-	buf := newLockedBuffer(maxSyncMemoryBytes, nil)
+	buf := m.newSyncOutputBuffer(taskID, nil)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
@@ -693,6 +1015,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 		if !timedOut {
 			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
 		}
+		killProcessGroup(cmd)
 		if !cleanedUp && executor.Mode() == runtime.ModeDevContainer {
 			m.cleanupDevContainerExec(repoRoot, execID)
 		}
@@ -700,7 +1023,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 
 	duration := time.Since(start)
 	exitCode := extractExitCode(waitErr)
-	inline, truncated, logPath, procErr := m.output.Process(taskID, buf.Bytes())
+	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
 	}
@@ -761,7 +1084,12 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	commitBG, releaseBG, err := m.reserveBGSlot(nil)
+	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
+		if m.activeLifecycle[repoRoot] > 0 {
+			return fmt.Errorf("cannot start background task for %q while a Dev Container lifecycle operation is in progress", project)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -803,7 +1131,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			Env:      filteredEnv,
 		})
 	} else {
-		cmd, err = executor.PrepareCommand(taskCtx, runtime.CommandSpec{
+		cmd, err = m.prepareDevContainerCommand(taskCtx, executor, repoRoot, 0, 1, runtime.CommandSpec{
 			ProjectName: project,
 			RepoRoot:    repoRoot,
 			WorkDir:     resolvedDir,
@@ -841,7 +1169,14 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	}
 
 	configureProcessGroup(cmd)
-	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
+	var redactFn func([]byte) []byte
+	redactMaxLen := 0
+	if m.output != nil {
+		if redactMaxLen = m.output.MaxRedactValueLen(); redactMaxLen > 0 {
+			redactFn = m.output.RedactSecrets
+		}
+	}
+	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
@@ -850,6 +1185,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		cleanupTempDir()
 		if logFile != nil {
 			_ = logFile.Close()
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
 		}
 		if errors.Is(err, exec.ErrNotFound) {
 			missing := missingToolName(err, cmd.Path)
@@ -940,6 +1278,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if !timedOut {
 			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		}
+		killProcessGroup(bt.cmd)
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
@@ -967,6 +1306,12 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	snap := bt.info
 	bt.mu.Unlock()
 
+	if bt.flushFn != nil {
+		bt.flushFn()
+		bt.flushFn = nil
+	}
+	bt.buf.Flush()
+
 	outputTail := string(bt.buf.Tail(notifyTailBytes))
 	if bt.formatSummary != nil {
 		rawOut := bt.buf.Bytes()
@@ -982,6 +1327,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if summary := strings.TrimSpace(bt.formatSummary(rawOut)); summary != "" {
 			// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
 			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
+			bt.buf.Flush()
 			outputTail = truncateUTF8(summary, notifyTailBytes)
 		}
 	}
@@ -1251,7 +1597,8 @@ func (m *Manager) ListBG() []BGTaskInfo {
 	return list
 }
 
-// Shutdown terminates all running background tasks cleanly and waits briefly for in-flight notifications.
+// Shutdown terminates all running background and in-flight synchronous tasks cleanly
+// and waits briefly for in-flight notifications.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	m.shuttingDown = true
@@ -1264,10 +1611,41 @@ func (m *Manager) Shutdown() {
 			ids = append(ids, id)
 		}
 	}
+	syncCancels := make([]context.CancelFunc, 0, len(m.syncCancels))
+	for id, cancelFn := range m.syncCancels {
+		syncCancels = append(syncCancels, cancelFn)
+		delete(m.syncCancels, id)
+	}
 	m.mu.Unlock()
 
+	for _, cancelFn := range syncCancels {
+		cancelFn()
+	}
+
+	// Kill running tasks concurrently: KillBG waits up to 3s per task for its process
+	// group to exit, so serializing N tasks could block Shutdown for N*3s and exceed
+	// the 10s HTTP server drain window. Bound the whole phase (BG + sync drain) by 4s.
+	var killWG sync.WaitGroup
+	killWG.Add(1)
+	go func() {
+		defer killWG.Done()
+		m.syncWG.Wait()
+	}()
 	for _, id := range ids {
-		_, _ = m.KillBG(id)
+		killWG.Add(1)
+		go func(id string) {
+			defer killWG.Done()
+			_, _ = m.KillBG(id)
+		}(id)
+	}
+	killDone := make(chan struct{})
+	go func() {
+		killWG.Wait()
+		close(killDone)
+	}()
+	select {
+	case <-killDone:
+	case <-time.After(4 * time.Second):
 	}
 
 	done := make(chan struct{})
@@ -1391,7 +1769,8 @@ func (m *Manager) TailBG(id string, maxBytes int) (*PollResult, error) {
 // Callers must defer release() and invoke commit(id, bt) once cmd.Start() succeeds;
 // commit re-checks m.shuttingDown in the same critical section and terminates the
 // child process group if Shutdown() raced with task startup.
-func (m *Manager) reserveBGSlot(extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
+func (m *Manager) reserveBGSlot(repoRoot string, extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
+	trimmedRoot := strings.TrimSpace(repoRoot)
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
@@ -1416,23 +1795,35 @@ func (m *Manager) reserveBGSlot(extraCheckLocked func() error) (commit func(id s
 		return nil, nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
 	}
 	m.pendingBG++
+	if trimmedRoot != "" {
+		if m.pendingBGRoots == nil {
+			m.pendingBGRoots = make(map[string]int)
+		}
+		m.pendingBGRoots[trimmedRoot]++
+	}
 	m.mu.Unlock()
 
 	settled := false
-	release = func() {
-		m.mu.Lock()
+	releaseLocked := func() {
 		if !settled {
 			m.pendingBG--
+			if trimmedRoot != "" {
+				m.pendingBGRoots[trimmedRoot]--
+				if m.pendingBGRoots[trimmedRoot] <= 0 {
+					delete(m.pendingBGRoots, trimmedRoot)
+				}
+			}
 			settled = true
 		}
+	}
+	release = func() {
+		m.mu.Lock()
+		releaseLocked()
 		m.mu.Unlock()
 	}
 	commit = func(id string, bt *bgTask) error {
 		m.mu.Lock()
-		if !settled {
-			m.pendingBG--
-			settled = true
-		}
+		releaseLocked()
 		if m.shuttingDown {
 			m.mu.Unlock()
 			abortUnregisteredBGTask(bt)
@@ -1444,6 +1835,173 @@ func (m *Manager) reserveBGSlot(extraCheckLocked func() error) (commit func(id s
 		return nil
 	}
 	return commit, release, nil
+}
+
+// reserveDevContainerLifecycleBGSlot atomically checks that no sync, BG, or lifecycle
+// operation is active on repoRoot, reserves a BG slot, and marks repoRoot as undergoing
+// a Dev Container lifecycle operation until either release() (on startup failure) or
+// releaseLifecycle() (on task completion/abort) is called.
+func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act string) (commit func(id string, bt *bgTask) error, release func(), releaseLifecycle func(), err error) {
+	trimmedRoot := strings.TrimSpace(repoRoot)
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, nil, nil, errors.New("task manager is shutting down")
+	}
+	if trimmedRoot != "" {
+		if m.activeLifecycle[trimmedRoot] > 0 || m.activeSync[trimmedRoot] > 0 || m.pendingBGRoots[trimmedRoot] > 0 {
+			m.mu.Unlock()
+			return nil, nil, nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
+		}
+		for _, t := range m.tasks {
+			t.mu.Lock()
+			busy := t.info.Status == BGStatusRunning && t.repoRoot == trimmedRoot
+			t.mu.Unlock()
+			if busy {
+				m.mu.Unlock()
+				return nil, nil, nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
+			}
+		}
+	}
+	active := 0
+	for _, t := range m.tasks {
+		t.mu.Lock()
+		if t.info.Status == BGStatusRunning {
+			active++
+		}
+		t.mu.Unlock()
+	}
+	if m.limits.MaxBGTasks > 0 && active+m.pendingBG >= m.limits.MaxBGTasks {
+		m.mu.Unlock()
+		return nil, nil, nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+	}
+	m.pendingBG++
+	if trimmedRoot != "" {
+		if m.pendingBGRoots == nil {
+			m.pendingBGRoots = make(map[string]int)
+		}
+		m.pendingBGRoots[trimmedRoot]++
+		if m.activeLifecycle == nil {
+			m.activeLifecycle = make(map[string]int)
+		}
+		m.activeLifecycle[trimmedRoot]++
+	}
+	m.mu.Unlock()
+
+	var lifecycleOnce sync.Once
+	releaseLifecycle = func() {
+		lifecycleOnce.Do(func() {
+			if trimmedRoot == "" {
+				return
+			}
+			m.mu.Lock()
+			m.activeLifecycle[trimmedRoot]--
+			if m.activeLifecycle[trimmedRoot] <= 0 {
+				delete(m.activeLifecycle, trimmedRoot)
+			}
+			m.mu.Unlock()
+		})
+	}
+
+	settled := false
+	releaseLocked := func() {
+		if !settled {
+			m.pendingBG--
+			if trimmedRoot != "" {
+				m.pendingBGRoots[trimmedRoot]--
+				if m.pendingBGRoots[trimmedRoot] <= 0 {
+					delete(m.pendingBGRoots, trimmedRoot)
+				}
+			}
+			settled = true
+		}
+	}
+	release = func() {
+		m.mu.Lock()
+		wasUnsettled := !settled
+		releaseLocked()
+		m.mu.Unlock()
+		if wasUnsettled {
+			releaseLifecycle()
+		}
+	}
+	commit = func(id string, bt *bgTask) error {
+		m.mu.Lock()
+		releaseLocked()
+		if m.shuttingDown {
+			m.mu.Unlock()
+			abortUnregisteredBGTask(bt)
+			releaseLifecycle()
+			return errors.New("task manager is shutting down")
+		}
+		m.tasks[id] = bt
+		m.pruneFinishedLocked()
+		m.mu.Unlock()
+		return nil
+	}
+	return commit, release, releaseLifecycle, nil
+}
+
+// setEnvPairs returns a copy of env with each key in pairs replaced (or appended)
+// so non-interactive control-plane defaults cannot be overridden by host env vars.
+func setEnvPairs(env []string, pairs [][2]string) []string {
+	blocked := make(map[string]struct{}, len(pairs))
+	for _, kv := range pairs {
+		blocked[kv[0]] = struct{}{}
+	}
+	out := make([]string, 0, len(env)+len(pairs))
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			if _, override := blocked[k]; override {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for _, kv := range pairs {
+		out = append(out, kv[0]+"="+kv[1])
+	}
+	return out
+}
+
+func (m *Manager) newSyncOutputBuffer(taskID string, creds *ControlCredentials) *lockedBuffer {
+	return m.newSyncOutputBufferWithLimit(taskID, creds, maxSyncMemoryBytes)
+}
+
+func (m *Manager) newSyncOutputBufferWithLimit(taskID string, creds *ControlCredentials, maxBytes int) *lockedBuffer {
+	overlap := defaultRedactOverlapBytes
+	if m.output != nil {
+		if outLen := m.output.MaxRedactValueLen(); outLen > overlap {
+			overlap = outLen
+		}
+	}
+	var redactFn func([]byte) []byte
+	if creds != nil {
+		if credsLen := creds.RedactMaxLen(); credsLen > overlap {
+			overlap = credsLen
+		}
+		redactFn = func(b []byte) []byte {
+			return m.output.RedactSecrets(creds.RedactSecrets(b))
+		}
+	} else if m.output != nil {
+		redactFn = m.output.RedactSecrets
+	}
+	buf := newLockedBufferWithRedactor(maxBytes, nil, redactFn, overlap)
+	if m.output != nil && m.output.LogDir() != "" {
+		buf.onSpill = func() (*os.File, string, error) {
+			return m.output.OpenTaskLog(taskID)
+		}
+	}
+	return buf
+}
+
+func (m *Manager) finalizeSyncOutput(taskID string, buf *lockedBuffer) (inline string, truncated bool, logPath string, err error) {
+	_ = buf.Close()
+	if spilled := buf.SpilledPath(); spilled != "" {
+		inline, truncated, err = m.output.FormatSpilledLog(spilled, buf.TotalLen())
+		return inline, truncated, spilled, err
+	}
+	return m.output.Process(taskID, buf.Bytes())
 }
 
 func abortUnregisteredBGTask(bt *bgTask) {
@@ -1465,10 +2023,78 @@ func abortUnregisteredBGTask(bt *bgTask) {
 	if bt.logFile != nil {
 		_ = bt.logFile.Close()
 	}
+	if bt.info.LogPath != "" {
+		_ = os.Remove(bt.info.LogPath)
+	}
 	if bt.tempDir != "" {
 		_ = os.RemoveAll(bt.tempDir)
 	}
 	if bt.onComplete != nil {
 		bt.onComplete(BGStatusKilled)
 	}
+}
+
+// prepareDevContainerCommand runs executor.PrepareCommand and, whenever repoRoot does not
+// already have a tracked running Dev Container, acquires an exclusive per-repo lifecycle
+// guard across ValidateDevContainerConfig + implicit `devcontainer up` so concurrent direct
+// commands (such as run_python) cannot mutate .devcontainer/devcontainer.json mid-validation.
+func (m *Manager) prepareDevContainerCommand(
+	ctx context.Context,
+	executor runtime.Executor,
+	repoRoot string,
+	ownSyncCount int,
+	ownPendingBGCount int,
+	spec runtime.CommandSpec,
+) (*exec.Cmd, error) {
+	if repoRoot != "" && !m.router.IsDevContainerTracked(repoRoot) {
+		releaseLifecycle, err := m.acquireImplicitLifecycle(repoRoot, ownSyncCount, ownPendingBGCount)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseLifecycle()
+	}
+	return executor.PrepareCommand(ctx, spec)
+}
+
+func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPendingBGCount int) (func(), error) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("task manager is shutting down")
+	}
+	if m.activeLifecycle[repoRoot] > 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cannot start Dev Container for %q while another lifecycle operation is in progress", repoRoot)
+	}
+	if m.activeSync[repoRoot] > ownSyncCount || m.pendingBGRoots[repoRoot] > ownPendingBGCount {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while other commands are active on the repository; wait for active commands to finish or call devcontainer_control(action=\"up\")", repoRoot)
+	}
+	for _, bt := range m.tasks {
+		bt.mu.Lock()
+		status := bt.info.Status
+		repo := bt.repoRoot
+		bt.mu.Unlock()
+		if status == BGStatusRunning && repo == repoRoot {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while background tasks are running on the repository", repoRoot)
+		}
+	}
+	if m.activeLifecycle == nil {
+		m.activeLifecycle = make(map[string]int)
+	}
+	m.activeLifecycle[repoRoot]++
+	m.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			m.activeLifecycle[repoRoot]--
+			if m.activeLifecycle[repoRoot] <= 0 {
+				delete(m.activeLifecycle, repoRoot)
+			}
+			m.mu.Unlock()
+		})
+	}, nil
 }

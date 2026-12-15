@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -16,13 +17,14 @@ const maxGitConfigScanBytes = 1024 * 1024 // 1 MiB cap for repo-local .git/confi
 // control-plane git invocation. They override dangerous repository-local .git/config
 // and .git/hooks execution vectors (core.hooksPath, core.fsmonitor, core.pager,
 // core.sshCommand, core.editor, sequence.editor, core.askPass, core.gitProxy,
-// core.alternateRefsCommand, protocol.ext.allow) so a malicious repository or
-// compromised DevContainer cannot trigger arbitrary command execution on the control plane.
+// core.alternateRefsCommand, protocol.ext.allow, gpg.program, commit.gpgSign,
+// tag.gpgSign, submodule.recurse) so a malicious repository or compromised
+// DevContainer cannot trigger arbitrary command execution on the control plane.
 //
 // When readOnly is true, --no-optional-locks is included to avoid acquiring optional
 // index locks during read-only inspection (e.g. git status, git diff, git show).
 func SafeGitArgs(readOnly bool) []string {
-	args := make([]string, 0, 21)
+	args := make([]string, 0, 33)
 	if readOnly {
 		args = append(args, "--no-optional-locks")
 	}
@@ -37,8 +39,59 @@ func SafeGitArgs(readOnly bool) []string {
 		"-c", "core.gitProxy=",
 		"-c", "core.alternateRefsCommand=",
 		"-c", "protocol.ext.allow=never",
+		"-c", "credential.helper=",
+		"-c", "diff.external=false",
+		"-c", "gpg.program=false",
+		"-c", "gpg.ssh.defaultKeyCommand=false",
+		"-c", "commit.gpgSign=false",
+		"-c", "tag.gpgSign=false",
+		"-c", "submodule.recurse=false",
 	)
 	return args
+}
+
+// SafeGitEnvPairs returns environment variable key/value pairs using Git 2.31+
+// GIT_CONFIG_COUNT / GIT_CONFIG_KEY_N / GIT_CONFIG_VALUE_N plus non-interactive
+// pager/editor/prompt variables so child git processes spawned by control-plane
+// CLIs (such as gh or tea) inherit hardened repository-config overrides.
+func SafeGitEnvPairs() [][2]string {
+	cfgEntries := [][2]string{
+		{"core.hooksPath", os.DevNull},
+		{"core.fsmonitor", "false"},
+		{"core.pager", "cat"},
+		{"core.sshCommand", "ssh"},
+		{"core.editor", "false"},
+		{"sequence.editor", "false"},
+		{"core.askPass", ""},
+		{"core.gitProxy", ""},
+		{"core.alternateRefsCommand", ""},
+		{"protocol.ext.allow", "never"},
+		{"credential.helper", ""},
+		{"diff.external", "false"},
+		{"gpg.program", "false"},
+		{"gpg.ssh.defaultKeyCommand", "false"},
+		{"commit.gpgSign", "false"},
+		{"tag.gpgSign", "false"},
+		{"submodule.recurse", "false"},
+	}
+	out := make([][2]string, 0, 1+len(cfgEntries)*2+6)
+	out = append(out, [2]string{"GIT_CONFIG_COUNT", strconv.Itoa(len(cfgEntries))})
+	for i, kv := range cfgEntries {
+		idx := strconv.Itoa(i)
+		out = append(out,
+			[2]string{"GIT_CONFIG_KEY_" + idx, kv[0]},
+			[2]string{"GIT_CONFIG_VALUE_" + idx, kv[1]},
+		)
+	}
+	out = append(out,
+		[2]string{"GIT_PAGER", "cat"},
+		[2]string{"PAGER", "cat"},
+		[2]string{"GIT_EDITOR", "false"},
+		[2]string{"GIT_SEQUENCE_EDITOR", "false"},
+		[2]string{"EDITOR", "false"},
+		[2]string{"GIT_TERMINAL_PROMPT", "0"},
+	)
+	return out
 }
 
 // findGitSubcommandIndex returns the index of the first non-flag token before "--",
@@ -122,15 +175,27 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 	cur := filepath.Clean(startDir)
 	for {
 		dotGit := filepath.Join(cur, ".git")
-		info, err := os.Stat(dotGit)
+		info, err := os.Lstat(dotGit)
 		if err == nil {
-			if info.IsDir() {
-				return existingPaths(
-					filepath.Join(dotGit, "config"),
-					filepath.Join(dotGit, "config.worktree"),
-				), nil
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("refusing control-plane git execution: symlinked .git %q is forbidden", dotGit)
 			}
-			// Linked worktree or submodule: .git is a regular file containing "gitdir: <path>"
+			curResolved, rErr := filepath.EvalSymlinks(cur)
+			if rErr != nil {
+				return nil, fmt.Errorf("resolve repository root %q: %w", cur, rErr)
+			}
+			if info.IsDir() {
+				dotGitResolved := filepath.Join(curResolved, ".git")
+				configs := existingPaths(
+					filepath.Join(dotGitResolved, "config"),
+					filepath.Join(dotGitResolved, "config.worktree"),
+				)
+				if err := verifyContainedConfigFiles(dotGitResolved, configs); err != nil {
+					return nil, err
+				}
+				return configs, nil
+			}
+			// Linked worktree or submodule: .git is a regular file containing "gitdir: <path>".
 			raw, readErr := os.ReadFile(dotGit)
 			if readErr != nil {
 				return nil, fmt.Errorf("read .git pointer %q: %w", dotGit, readErr)
@@ -141,24 +206,62 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 				return nil, fmt.Errorf("malformed .git pointer file %q", dotGit)
 			}
 			gitDir := strings.TrimSpace(gitDirRel)
+			if gitDir == "" {
+				return nil, fmt.Errorf("empty gitdir in .git pointer file %q", dotGit)
+			}
 			if !filepath.IsAbs(gitDir) {
-				gitDir = filepath.Clean(filepath.Join(cur, gitDir))
+				gitDir = filepath.Clean(filepath.Join(curResolved, gitDir))
+			}
+			gitDirResolved, gErr := filepath.EvalSymlinks(gitDir)
+			if gErr != nil {
+				return nil, fmt.Errorf("resolve .git gitdir %q: %w", gitDir, gErr)
+			}
+			// Enforce containment: gitdir must reside inside the repository root, OR
+			// curResolved must be an isolated review worktree under <wsRoot>/.workspace-mcp-review/<name>
+			// whose gitdir points to a real <repo>/.git/worktrees/<name> inside the same <wsRoot>.
+			allowedRoot := curResolved
+			if wsRoot, wtName, isReviewWT := reviewWorktreeWorkspaceRoot(curResolved); isReviewWT {
+				if filepath.Base(gitDirResolved) == wtName &&
+					filepath.Base(filepath.Dir(gitDirResolved)) == "worktrees" &&
+					filepath.Base(filepath.Dir(filepath.Dir(gitDirResolved))) == ".git" {
+					mainDotGit := filepath.Dir(filepath.Dir(gitDirResolved))
+					mainRepo := filepath.Dir(mainDotGit)
+					if isPathStrictlyInside(wsRoot, mainRepo) || mainRepo == wsRoot {
+						if mainInfo, mErr := os.Lstat(mainDotGit); mErr == nil && mainInfo.IsDir() && mainInfo.Mode()&os.ModeSymlink == 0 {
+							allowedRoot = mainRepo
+						}
+					}
+				}
+			}
+			if !isPathStrictlyInside(allowedRoot, gitDirResolved) {
+				return nil, fmt.Errorf("refusing control-plane git execution: .git gitdir %q escapes repository root %q", gitDir, cur)
 			}
 			candidates := []string{
-				filepath.Join(gitDir, "config"),
-				filepath.Join(gitDir, "config.worktree"),
+				filepath.Join(gitDirResolved, "config"),
+				filepath.Join(gitDirResolved, "config.worktree"),
 			}
-			if commonRaw, cErr := os.ReadFile(filepath.Join(gitDir, "commondir")); cErr == nil {
+			if commonRaw, cErr := os.ReadFile(filepath.Join(gitDirResolved, "commondir")); cErr == nil {
 				commonRel := strings.TrimSpace(string(commonRaw))
 				if commonRel != "" {
 					commonDir := commonRel
 					if !filepath.IsAbs(commonDir) {
-						commonDir = filepath.Clean(filepath.Join(gitDir, commonDir))
+						commonDir = filepath.Clean(filepath.Join(gitDirResolved, commonDir))
 					}
-					candidates = append(candidates, filepath.Join(commonDir, "config"))
+					commonResolved, crErr := filepath.EvalSymlinks(commonDir)
+					if crErr != nil {
+						return nil, fmt.Errorf("resolve .git commondir %q: %w", commonDir, crErr)
+					}
+					if !isPathStrictlyInside(allowedRoot, commonResolved) {
+						return nil, fmt.Errorf("refusing control-plane git execution: .git commondir %q escapes repository root %q", commonDir, cur)
+					}
+					candidates = append(candidates, filepath.Join(commonResolved, "config"))
 				}
 			}
-			return existingPaths(candidates...), nil
+			configs := existingPaths(candidates...)
+			if err := verifyContainedConfigFiles(allowedRoot, configs); err != nil {
+				return nil, err
+			}
+			return configs, nil
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -166,6 +269,39 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 		}
 		cur = parent
 	}
+}
+
+func reviewWorktreeWorkspaceRoot(worktreeDir string) (wsRoot, wtName string, ok bool) {
+	parent := filepath.Dir(worktreeDir)
+	if filepath.Base(parent) != ReviewWorktreeDirName {
+		return "", "", false
+	}
+	wsRoot = filepath.Dir(parent)
+	if wsRoot == "" || wsRoot == parent {
+		return "", "", false
+	}
+	return wsRoot, filepath.Base(worktreeDir), true
+}
+
+func isPathStrictlyInside(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != "" && !filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func verifyContainedConfigFiles(allowedRoot string, paths []string) error {
+	for _, p := range paths {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return fmt.Errorf("resolve git config %q: %w", p, err)
+		}
+		if !isPathStrictlyInside(allowedRoot, resolved) {
+			return fmt.Errorf("refusing control-plane git execution: git config %q escapes repository root %q", p, allowedRoot)
+		}
+	}
+	return nil
 }
 
 func existingPaths(paths ...string) []string {
@@ -301,6 +437,32 @@ func scanGitConfigFile(cfgPath string) error {
 
 func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 	switch section {
+	case "core":
+		switch key {
+		case "worktree":
+			return "repo-local core.worktree can redirect git operations outside the validated workspace", true
+		case "bare":
+			cleanedVal := strings.ToLower(strings.Trim(val, " \t\"'"))
+			switch cleanedVal {
+			case "", "false", "0", "no", "off":
+				// Standard non-bare repository entry written by git init/clone.
+			default:
+				return "repo-local core.bare can alter git working-tree resolution", true
+			}
+		}
+	case "http":
+		switch key {
+		case "sslverify":
+			cleanedVal := strings.ToLower(strings.Trim(val, " \t\"'"))
+			switch cleanedVal {
+			case "true", "1", "yes", "on":
+				// Explicitly enabled TLS verification is safe.
+			default:
+				return "repo-local http.sslVerify can disable TLS certificate verification", true
+			}
+		case "proxy", "extraheader":
+			return "repo-local http." + key + " can redirect or tamper with control-plane HTTP requests", true
+		}
 	case "alias":
 		return "repo-local git aliases can execute arbitrary shell commands", true
 	case "filter":
@@ -317,12 +479,62 @@ func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 		if key == "driver" {
 			return "repo-local git merge drivers can execute arbitrary commands", true
 		}
+	case "difftool":
+		switch key {
+		case "cmd", "path":
+			return "repo-local git difftool." + key + " can execute arbitrary commands", true
+		}
+	case "mergetool":
+		switch key {
+		case "cmd", "path":
+			return "repo-local git mergetool." + key + " can execute arbitrary commands", true
+		}
+	case "man":
+		switch key {
+		case "cmd", "path":
+			return "repo-local git man." + key + " can execute arbitrary commands", true
+		}
+	case "browser":
+		switch key {
+		case "cmd", "path":
+			return "repo-local git browser." + key + " can execute arbitrary commands", true
+		}
+	case "web":
+		if key == "browser" {
+			return "repo-local git web.browser can execute arbitrary commands", true
+		}
 	case "credential":
 		if key == "helper" {
-			cleanedVal := strings.TrimLeft(val, " \t\"'")
-			if strings.HasPrefix(cleanedVal, "!") {
-				return "repo-local shell credential helper (!...) can execute arbitrary commands", true
+			cleanedVal := strings.Trim(val, " \t\"'")
+			if cleanedVal != "" {
+				return "repo-local credential.helper can execute arbitrary commands or redirect credentials", true
 			}
+		}
+	case "gpg":
+		switch key {
+		case "program", "defaultkeycommand":
+			return "repo-local gpg." + key + " can execute arbitrary commands", true
+		}
+	case "pager":
+		return "repo-local [pager] entries can execute arbitrary commands", true
+	case "commit", "tag":
+		if key == "gpgsign" {
+			return "repo-local gpgSign can trigger signing program execution", true
+		}
+	case "submodule":
+		switch key {
+		case "recurse", "update":
+			return "repo-local submodule settings can execute arbitrary commands", true
+		}
+	case "remote":
+		switch key {
+		case "uploadpack", "receivepack", "vcs":
+			return "repo-local remote " + key + " can execute arbitrary commands or external helpers", true
+		}
+	case "url":
+		switch key {
+		case "insteadof", "pushinsteadof":
+			return "repo-local url." + key + " can redirect remote repository URLs", true
 		}
 	}
 	return "", false

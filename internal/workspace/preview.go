@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 )
 
@@ -14,11 +13,13 @@ func (s *Service) ReadFileBytes(target string, maxBytes int64) (string, []byte, 
 	if maxBytes <= 0 {
 		return "", nil, errors.New("maxBytes must be positive")
 	}
-	fullPath, err := s.guard.Resolve(target)
+	f, fullPath, err := s.guard.Open(target)
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("open file: %w", err)
 	}
-	info, err := os.Stat(fullPath)
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
 	if err != nil {
 		return "", nil, fmt.Errorf("stat file: %w", err)
 	}
@@ -28,11 +29,6 @@ func (s *Service) ReadFileBytes(target string, maxBytes int64) (string, []byte, 
 	if info.Size() > maxBytes {
 		return "", nil, fmt.Errorf("file size %d exceeds maximum allowed %d bytes", info.Size(), maxBytes)
 	}
-	f, err := os.Open(fullPath)
-	if err != nil {
-		return "", nil, fmt.Errorf("open file: %w", err)
-	}
-	defer func() { _ = f.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {

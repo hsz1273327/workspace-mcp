@@ -542,6 +542,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				http.Error(w, "invalid or missing CSRF token", http.StatusForbidden)
 				return
 			}
+			deps.OAuthServer.RevokeDashboardSessionCookie(r)
 			deps.OAuthServer.ClearDashboardSessionCookie(w, basePath)
 			http.Redirect(w, r, basePath+"/login", http.StatusSeeOther)
 		})
@@ -592,6 +593,10 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "list_bg") {
+			writeJSONError(w, http.StatusForbidden, "client is not permitted to list background tasks")
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -656,30 +661,30 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			return
 		}
 
-		// Verify task exists and is visible to this client.
-		pollRes, err := deps.Tasks.TailBG(taskID, tasksOutputMaxBytes)
-		if err != nil {
-			writeJSONError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		if !taskVisibleToClient(authz, clientID, pollRes.Task.Project) {
-			writeJSONError(w, http.StatusForbidden, "access denied for task project")
-			return
-		}
-
 		if isKill {
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
 				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 				return
 			}
-			// Lightweight CSRF guard for cookie-authenticated POSTs.
-			if useBuiltinLogin && r.Header.Get("X-Requested-With") != "workspace-mcp-ui" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
+			// Lightweight CSRF guard for all cookie-authenticated (non-Bearer) POSTs,
+			// covering both builtin dashboard sessions and Cloudflare Access CF_Authorization cookies.
+			if r.Header.Get("X-Requested-With") != "workspace-mcp-ui" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
 				writeJSONError(w, http.StatusForbidden, "missing X-Requested-With header")
 				return
 			}
 			if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "kill_bg") {
 				writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
+				return
+			}
+			// Verify task exists and is visible to this client without copying full output.
+			pollRes, err := deps.Tasks.TailBG(taskID, 1)
+			if err != nil {
+				writeJSONError(w, http.StatusNotFound, err.Error())
+				return
+			}
+			if !taskVisibleToClient(authz, clientID, pollRes.Task.Project) {
+				writeJSONError(w, http.StatusForbidden, "access denied for task project")
 				return
 			}
 			killed, killErr := deps.Tasks.KillBG(taskID)
@@ -695,6 +700,20 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "poll_bg") {
+			writeJSONError(w, http.StatusForbidden, "client is not permitted to inspect background task output")
+			return
+		}
+		// Verify task exists and is visible to this client.
+		pollRes, err := deps.Tasks.TailBG(taskID, tasksOutputMaxBytes)
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if !taskVisibleToClient(authz, clientID, pollRes.Task.Project) {
+			writeJSONError(w, http.StatusForbidden, "access denied for task project")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

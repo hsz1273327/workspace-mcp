@@ -3,6 +3,8 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,12 +26,14 @@ const (
 	maxReadImageBytes     = MaxReadImageBytes
 	defaultMaxImportBytes = 50 * 1024 * 1024 // 50 MiB default cap for import_asset
 	defaultMaxExportBytes = 50 * 1024 * 1024 // 50 MiB default cap for export_asset
+	inboxVirtualPrefix    = "inbox"
 	outboxVirtualPrefix   = "outbox"
 	defaultInboxDepth     = 2
 	maxInboxDepth         = 5
 	defaultInboxEntries   = 200
 	maxInboxEntries       = 1000
 	maxSyncRespPreview    = 4096
+	maxSyncRespBytes      = 1 << 20 // 1 MiB cap for parsing full sync/job-status JSON responses
 	defaultSyncTimeout    = 30 * time.Second
 	maxSyncTimeout        = 2 * time.Minute
 )
@@ -115,11 +119,13 @@ type SyncInboxResult struct {
 // ReadImage reads a bounded raster image file (PNG, JPEG, WebP, or GIF up to 5 MiB)
 // inside the workspace boundary and verifies its MIME type from magic bytes.
 func (s *Service) ReadImage(target string) (*ReadImageResult, error) {
-	resolved, err := s.guard.Resolve(target)
+	f, resolved, err := s.guard.Open(target)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open image %q: %w", target, err)
 	}
-	stat, err := os.Stat(resolved)
+	defer func() { _ = f.Close() }()
+
+	stat, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat image %q: %w", target, err)
 	}
@@ -132,12 +138,6 @@ func (s *Service) ReadImage(target string) (*ReadImageResult, error) {
 	if stat.Size() > maxReadImageBytes {
 		return nil, fmt.Errorf("image file %q exceeds maximum readable size of %d bytes", target, maxReadImageBytes)
 	}
-
-	f, err := os.Open(resolved)
-	if err != nil {
-		return nil, fmt.Errorf("open image %q: %w", target, err)
-	}
-	defer func() { _ = f.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxReadImageBytes+1))
 	if err != nil {
@@ -189,11 +189,17 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 	target := "."
 	trimmedSub := strings.TrimSpace(subDir)
 	if trimmedSub != "" {
+		if hasHiddenPathSegment(trimmedSub) {
+			return nil, fmt.Errorf("sub_dir %q must not reference hidden dot-prefixed paths", subDir)
+		}
 		target = trimmedSub
 	}
 	resolved, err := inboxGuard.ResolveDir(target)
 	if err != nil {
 		return nil, err
+	}
+	if relSub, relErr := filepath.Rel(inboxGuard.Root(), resolved); relErr == nil && relSub != "." && hasHiddenPathSegment(relSub) {
+		return nil, fmt.Errorf("sub_dir %q must not reference hidden dot-prefixed paths", subDir)
 	}
 
 	if maxDepth <= 0 {
@@ -304,6 +310,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if trimmedSrc == "" || trimmedSrc == "." {
 		return nil, errors.New("source asset path cannot be empty")
 	}
+	if hasHiddenPathSegment(trimmedSrc) {
+		return nil, fmt.Errorf("source asset %q must not reference hidden dot-prefixed paths", source)
+	}
 	if isPartialSyncFile(filepath.Base(trimmedSrc)) {
 		return nil, fmt.Errorf("source asset %q is an in-flight partial sync file", source)
 	}
@@ -328,11 +337,16 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if err != nil {
 		return nil, fmt.Errorf("initialize inbox guard: %w", err)
 	}
-	srcResolved, err := inboxGuard.Resolve(trimmedSrc)
+	srcFile, srcResolved, err := inboxGuard.Open(trimmedSrc)
 	if err != nil {
-		return nil, fmt.Errorf("resolve inbox source %q: %w", source, err)
+		return nil, fmt.Errorf("open inbox source %q: %w", source, err)
 	}
-	srcStat, err := os.Stat(srcResolved)
+	defer func() { _ = srcFile.Close() }()
+
+	if relSrc, relErr := filepath.Rel(inboxGuard.Root(), srcResolved); relErr == nil && hasHiddenPathSegment(relSrc) {
+		return nil, fmt.Errorf("source asset %q must not reference hidden dot-prefixed paths", source)
+	}
+	srcStat, err := srcFile.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat inbox source %q: %w", source, err)
 	}
@@ -344,7 +358,7 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	}
 
 	// Resolve only the parent directory via PathGuard so an existing symlink at the
-	// destination leaf is inspected directly via Lstat rather than dereferenced.
+	// destination leaf is inspected directly via Lstat inside a pinned os.Root.
 	destDir, err := s.guard.Resolve(parentRel)
 	if err != nil {
 		return nil, fmt.Errorf("resolve destination %q: %w", dest, err)
@@ -354,9 +368,24 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("destination %q must target a file inside a <host>/<owner>/<repo> repository", dest)
 	}
 	destResolved := filepath.Join(destDir, baseName)
+	repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
+	relDestCheck, relErr := filepath.Rel(repoRoot, destResolved)
+	if relErr != nil || relDestCheck == "." || relDestCheck == ".." || strings.HasPrefix(relDestCheck, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("destination %q is outside repository %q", dest, project)
+	}
+	if containsGitMetadataSegment(relDestCheck) {
+		return nil, fmt.Errorf("destination %q must not target .git metadata paths", dest)
+	}
+	relParentDir := filepath.Dir(relDestCheck)
+
+	destRoot, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open repository root for %q: %w", dest, err)
+	}
+	defer func() { _ = destRoot.Close() }()
 
 	overwritten := false
-	if existing, statErr := os.Lstat(destResolved); statErr == nil {
+	if existing, statErr := destRoot.Lstat(relDestCheck); statErr == nil {
 		if existing.IsDir() {
 			return nil, fmt.Errorf("destination %q is a directory", dest)
 		}
@@ -371,36 +400,20 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("check destination %q: %w", dest, statErr)
 	}
 
-	if mkErr := os.MkdirAll(destDir, 0o755); mkErr != nil {
-		return nil, fmt.Errorf("create destination directory for %q: %w", dest, mkErr)
+	if relParentDir != "." && relParentDir != "" {
+		if mkErr := destRoot.MkdirAll(relParentDir, 0o755); mkErr != nil {
+			return nil, fmt.Errorf("create destination directory for %q: %w", dest, mkErr)
+		}
 	}
 
-	// Re-resolve the existing parent directory after MkdirAll so any symlink introduced
-	// in parent components is detected before creating the temp file inside destDir.
-	verifiedDir, err := s.guard.ResolveDir(parentRel)
+	tmpFile, tmpRel, err := createRootTempFile(destRoot, relParentDir, ".import-asset-")
 	if err != nil {
-		return nil, fmt.Errorf("re-verify destination directory for %q after mkdir: %w", dest, err)
+		return nil, fmt.Errorf("create temp file for %q: %w", dest, err)
 	}
-	if s.guard.ProjectID(verifiedDir) != project {
-		return nil, fmt.Errorf("destination %q changed repository boundary", dest)
-	}
-	destDir = verifiedDir
-
-	srcFile, err := os.Open(srcResolved)
-	if err != nil {
-		return nil, fmt.Errorf("open inbox source %q: %w", source, err)
-	}
-	defer func() { _ = srcFile.Close() }()
-
-	tmpFile, err := os.CreateTemp(destDir, ".import-asset-*")
-	if err != nil {
-		return nil, fmt.Errorf("create temp file in %q: %w", destDir, err)
-	}
-	tmpPath := tmpFile.Name()
 	renamed := false
 	defer func() {
 		if !renamed {
-			_ = os.Remove(tmpPath)
+			_ = destRoot.Remove(tmpRel)
 		}
 	}()
 
@@ -415,21 +428,11 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if written > maxBytes {
 		return nil, fmt.Errorf("inbox source %q exceeds max_import_bytes (%d)", source, maxBytes)
 	}
-	if chmodErr := os.Chmod(tmpPath, 0o644); chmodErr != nil {
+	if chmodErr := destRoot.Chmod(tmpRel, 0o644); chmodErr != nil {
 		return nil, fmt.Errorf("chmod imported asset: %w", chmodErr)
 	}
 
-	// Re-verify destination parent directory and leaf immediately before finalizing
-	// to mitigate TOCTOU symlink-swap escapes outside the workspace boundary.
-	finalDir, err := s.guard.ResolveDir(parentRel)
-	if err != nil {
-		return nil, fmt.Errorf("re-verify destination directory for %q before finalize: %w", dest, err)
-	}
-	if finalDir != destDir || s.guard.ProjectID(finalDir) != project {
-		return nil, fmt.Errorf("destination %q changed during import; aborting finalize", dest)
-	}
-	finalDest := filepath.Join(finalDir, baseName)
-	if existing, statErr := os.Lstat(finalDest); statErr == nil {
+	if existing, statErr := destRoot.Lstat(relDestCheck); statErr == nil {
 		if existing.IsDir() {
 			return nil, fmt.Errorf("destination %q is a directory", dest)
 		}
@@ -445,22 +448,22 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	}
 
 	if !overwrite {
-		// Use os.Link for kernel-atomic creation without clobbering an existing file
-		// (tmpPath is in the same directory/filesystem as finalDest).
-		if linkErr := os.Link(tmpPath, finalDest); linkErr != nil {
+		// Use destRoot.Link for kernel-atomic, fd-confined creation without clobbering.
+		if linkErr := destRoot.Link(tmpRel, relDestCheck); linkErr != nil {
 			if errors.Is(linkErr, os.ErrExist) {
 				return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
 			}
 			return nil, fmt.Errorf("finalize imported asset %q: %w", dest, linkErr)
 		}
-		// Keep renamed=false so the deferred os.Remove(tmpPath) removes the temporary hardlink.
+		// Keep renamed=false so deferred destRoot.Remove(tmpRel) removes the temporary hardlink.
 	} else {
-		if renameErr := os.Rename(tmpPath, finalDest); renameErr != nil {
+		if renameErr := destRoot.Rename(tmpRel, relDestCheck); renameErr != nil {
 			return nil, fmt.Errorf("finalize imported asset %q: %w", dest, renameErr)
 		}
 		renamed = true
 	}
 
+	finalDest := filepath.Join(repoRoot, relDestCheck)
 	relSrc, srcRelErr := filepath.Rel(inboxGuard.Root(), srcResolved)
 	if srcRelErr != nil {
 		relSrc = trimmedSrc
@@ -520,6 +523,24 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 		return res, nil
 	}
 
+	if relInbox, isInbox := splitInboxVirtualPath(trimmedSub); isInbox {
+		if trimmedInbox == "" {
+			return nil, errors.New("assets inbox is not configured")
+		}
+		res, err := s.ListInbox(trimmedInbox, relInbox, maxDepth, maxEntries)
+		if err != nil {
+			return nil, err
+		}
+		for i := range res.Entries {
+			res.Entries[i].Scope = "inbox"
+			if needsInboxVirtualPrefix(res.Entries[i].Path) {
+				res.Entries[i].Path = inboxVirtualPrefix + "/" + res.Entries[i].Path
+			}
+		}
+		res.SubDir = trimmedSub
+		return res, nil
+	}
+
 	if trimmedSub != "" && trimmedSub != "." {
 		if trimmedInbox == "" {
 			return nil, errors.New("assets inbox is not configured")
@@ -545,6 +566,9 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 		}
 		for i := range inboxRes.Entries {
 			inboxRes.Entries[i].Scope = "inbox"
+			if needsInboxVirtualPrefix(inboxRes.Entries[i].Path) {
+				inboxRes.Entries[i].Path = inboxVirtualPrefix + "/" + inboxRes.Entries[i].Path
+			}
 		}
 		entries = append(entries, inboxRes.Entries...)
 		truncated = truncated || inboxRes.Truncated
@@ -592,6 +616,12 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 func (s *Service) ImportAssetFromShared(inboxDir, outboxDir, source, dest string, maxBytes int64, overwrite bool) (*ImportAssetResult, error) {
 	trimmedOutbox := strings.TrimSpace(outboxDir)
 	trimmedSrc := strings.TrimSpace(source)
+	if relInbox, isInbox := splitInboxVirtualPath(trimmedSrc); isInbox {
+		if relInbox == "" {
+			return nil, errors.New("source asset path cannot be empty")
+		}
+		return s.ImportAsset(inboxDir, relInbox, dest, maxBytes, overwrite)
+	}
 	if trimmedOutbox != "" {
 		if relOutbox, isOutbox := splitOutboxVirtualPath(trimmedSrc); isOutbox {
 			if relOutbox == "" {
@@ -649,20 +679,32 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 		maxBytes = defaultMaxExportBytes
 	}
 
-	srcResolved, err := s.guard.Resolve(trimmedSrc)
+	srcFile, srcResolved, err := s.guard.Open(trimmedSrc)
 	if err != nil {
-		return nil, fmt.Errorf("resolve workspace source %q: %w", source, err)
+		return nil, fmt.Errorf("open workspace source %q: %w", source, err)
 	}
+	defer func() { _ = srcFile.Close() }()
+
 	project := s.guard.ProjectID(srcResolved)
 	if project == "" {
 		return nil, fmt.Errorf("source %q must target a file inside a <host>/<owner>/<repo> repository", source)
 	}
-	srcStat, err := os.Stat(srcResolved)
+	srcStat, err := srcFile.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat workspace source %q: %w", source, err)
 	}
 	if !srcStat.Mode().IsRegular() {
 		return nil, fmt.Errorf("workspace source %q is not a regular file", source)
+	}
+	repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
+	relSrc, err := filepath.Rel(repoRoot, srcResolved)
+	if err != nil || relSrc == "." || relSrc == ".." || strings.HasPrefix(relSrc, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("source %q is outside repository %q", source, project)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(relSrc), "/") {
+		if strings.HasPrefix(seg, ".") {
+			return nil, fmt.Errorf("source %q must not reference hidden dot-prefixed paths (such as .git or .env)", source)
+		}
 	}
 	if srcStat.Size() > maxBytes {
 		return nil, fmt.Errorf("workspace source %q (%d bytes) exceeds max_export_bytes (%d)", source, srcStat.Size(), maxBytes)
@@ -674,15 +716,29 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	}
 
 	// Resolve only the parent directory via PathGuard so an existing symlink at the
-	// destination leaf is inspected directly via Lstat rather than dereferenced.
+	// destination leaf is inspected directly via Lstat inside a pinned os.Root.
 	destDir, err := outboxGuard.Resolve(parentRel)
 	if err != nil {
 		return nil, fmt.Errorf("resolve outbox destination %q: %w", dest, err)
 	}
 	destResolved := filepath.Join(destDir, baseName)
+	relDestCheck, relErr := filepath.Rel(outboxGuard.Root(), destResolved)
+	if relErr != nil || relDestCheck == "." || relDestCheck == ".." || strings.HasPrefix(relDestCheck, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("destination %q is outside outbox root", dest)
+	}
+	relParentDir := filepath.Dir(relDestCheck)
+
+	if mkErr := os.MkdirAll(outboxGuard.Root(), 0o755); mkErr != nil {
+		return nil, fmt.Errorf("ensure outbox root directory: %w", mkErr)
+	}
+	destRoot, err := os.OpenRoot(outboxGuard.Root())
+	if err != nil {
+		return nil, fmt.Errorf("open outbox root for %q: %w", dest, err)
+	}
+	defer func() { _ = destRoot.Close() }()
 
 	overwritten := false
-	if existing, statErr := os.Lstat(destResolved); statErr == nil {
+	if existing, statErr := destRoot.Lstat(relDestCheck); statErr == nil {
 		if existing.IsDir() {
 			return nil, fmt.Errorf("destination %q is a directory", dest)
 		}
@@ -697,33 +753,20 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 		return nil, fmt.Errorf("check outbox destination %q: %w", dest, statErr)
 	}
 
-	if mkErr := os.MkdirAll(destDir, 0o755); mkErr != nil {
-		return nil, fmt.Errorf("create outbox destination directory for %q: %w", dest, mkErr)
+	if relParentDir != "." && relParentDir != "" {
+		if mkErr := destRoot.MkdirAll(relParentDir, 0o755); mkErr != nil {
+			return nil, fmt.Errorf("create outbox destination directory for %q: %w", dest, mkErr)
+		}
 	}
 
-	// Re-resolve the existing parent directory after MkdirAll so any symlink introduced
-	// in parent components is detected before creating the temp file inside destDir.
-	verifiedDir, err := outboxGuard.ResolveDir(parentRel)
+	tmpFile, tmpRel, err := createRootTempFile(destRoot, relParentDir, ".export-asset-")
 	if err != nil {
-		return nil, fmt.Errorf("re-verify outbox destination directory for %q after mkdir: %w", dest, err)
+		return nil, fmt.Errorf("create temp file for %q: %w", dest, err)
 	}
-	destDir = verifiedDir
-
-	srcFile, err := os.Open(srcResolved)
-	if err != nil {
-		return nil, fmt.Errorf("open workspace source %q: %w", source, err)
-	}
-	defer func() { _ = srcFile.Close() }()
-
-	tmpFile, err := os.CreateTemp(destDir, ".export-asset-*")
-	if err != nil {
-		return nil, fmt.Errorf("create temp file in %q: %w", destDir, err)
-	}
-	tmpPath := tmpFile.Name()
 	renamed := false
 	defer func() {
 		if !renamed {
-			_ = os.Remove(tmpPath)
+			_ = destRoot.Remove(tmpRel)
 		}
 	}()
 
@@ -738,21 +781,11 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	if written > maxBytes {
 		return nil, fmt.Errorf("workspace source %q exceeds max_export_bytes (%d)", source, maxBytes)
 	}
-	if chmodErr := os.Chmod(tmpPath, 0o644); chmodErr != nil {
+	if chmodErr := destRoot.Chmod(tmpRel, 0o644); chmodErr != nil {
 		return nil, fmt.Errorf("chmod exported asset: %w", chmodErr)
 	}
 
-	// Re-verify destination parent directory and leaf immediately before finalizing
-	// to mitigate TOCTOU symlink-swap escapes outside the outbox boundary.
-	finalDir, err := outboxGuard.ResolveDir(parentRel)
-	if err != nil {
-		return nil, fmt.Errorf("re-verify outbox destination directory for %q before finalize: %w", dest, err)
-	}
-	if finalDir != destDir {
-		return nil, fmt.Errorf("destination %q changed during export; aborting finalize", dest)
-	}
-	finalDest := filepath.Join(finalDir, baseName)
-	if existing, statErr := os.Lstat(finalDest); statErr == nil {
+	if existing, statErr := destRoot.Lstat(relDestCheck); statErr == nil {
 		if existing.IsDir() {
 			return nil, fmt.Errorf("destination %q is a directory", dest)
 		}
@@ -768,19 +801,20 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	}
 
 	if !overwrite {
-		if linkErr := os.Link(tmpPath, finalDest); linkErr != nil {
+		if linkErr := destRoot.Link(tmpRel, relDestCheck); linkErr != nil {
 			if errors.Is(linkErr, os.ErrExist) {
 				return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
 			}
 			return nil, fmt.Errorf("finalize exported asset %q: %w", dest, linkErr)
 		}
 	} else {
-		if renameErr := os.Rename(tmpPath, finalDest); renameErr != nil {
+		if renameErr := destRoot.Rename(tmpRel, relDestCheck); renameErr != nil {
 			return nil, fmt.Errorf("finalize exported asset %q: %w", dest, renameErr)
 		}
 		renamed = true
 	}
 
+	finalDest := filepath.Join(outboxGuard.Root(), relDestCheck)
 	relSrc, srcRelErr := filepath.Rel(s.guard.Root(), srcResolved)
 	if srcRelErr != nil {
 		relSrc = trimmedSrc
@@ -798,6 +832,29 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 		BytesCopied: written,
 		Overwritten: overwritten,
 	}, nil
+}
+
+func needsInboxVirtualPrefix(relPath string) bool {
+	return relPath == outboxVirtualPrefix ||
+		strings.HasPrefix(relPath, outboxVirtualPrefix+"/") ||
+		relPath == inboxVirtualPrefix ||
+		strings.HasPrefix(relPath, inboxVirtualPrefix+"/")
+}
+
+func splitInboxVirtualPath(raw string) (rel string, isInbox bool) {
+	slash := filepath.ToSlash(strings.TrimSpace(raw))
+	for strings.HasPrefix(slash, "./") {
+		slash = strings.TrimPrefix(slash, "./")
+	}
+	slash = strings.TrimRight(slash, "/")
+	if slash == inboxVirtualPrefix {
+		return "", true
+	}
+	prefix := inboxVirtualPrefix + "/"
+	if strings.HasPrefix(slash, prefix) {
+		return strings.TrimPrefix(slash, prefix), true
+	}
+	return "", false
 }
 
 func splitOutboxVirtualPath(raw string) (rel string, isOutbox bool) {
@@ -895,8 +952,15 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncRespPreview))
-	preview := strings.TrimSpace(string(bodyBytes))
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSyncRespBytes))
+	if readErr != nil {
+		return nil, fmt.Errorf("read inbox sync response: %w", readErr)
+	}
+	previewBytes := bodyBytes
+	if len(previewBytes) > maxSyncRespPreview {
+		previewBytes = previewBytes[:maxSyncRespPreview]
+	}
+	preview := strings.TrimSpace(string(previewBytes))
 	durationMs := time.Since(start).Milliseconds()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1121,6 +1185,53 @@ func extractJSONErrorMessage(body []byte) string {
 	return ""
 }
 
+func hasHiddenPathSegment(raw string) bool {
+	slashed := filepath.ToSlash(strings.TrimSpace(raw))
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
 func isPartialSyncFile(name string) bool {
 	return strings.HasSuffix(strings.ToLower(name), ".partial")
+}
+
+func containsGitMetadataSegment(relPath string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(relPath), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
+// createRootTempFile creates an exclusive temporary file inside an fd-pinned os.Root
+// directory using cryptographically random naming so temp creation cannot escape root.
+func createRootTempFile(root *os.Root, relDir, prefix string) (*os.File, string, error) {
+	var rnd [8]byte
+	for attempt := 0; attempt < 8; attempt++ {
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return nil, "", fmt.Errorf("generate temp filename: %w", err)
+		}
+		name := prefix + hex.EncodeToString(rnd[:])
+		relPath := name
+		if relDir != "" && relDir != "." {
+			relPath = filepath.Join(relDir, name)
+		}
+		f, err := root.OpenFile(relPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return nil, "", err
+		}
+		return f, relPath, nil
+	}
+	return nil, "", errors.New("exhausted temporary filename attempts")
 }

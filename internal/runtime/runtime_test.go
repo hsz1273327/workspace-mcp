@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+// disableDevContainerValidation lets tests that use synthetic/non-existent workspace
+// directories exercise exec/up wiring without a real .devcontainer/devcontainer.json.
+func disableDevContainerValidation(e *DevContainerExecutor) *DevContainerExecutor {
+	e.validateFn = func(string) error { return nil }
+	return e
+}
+
 func TestRouterSelectionAndCommandPreparation(t *testing.T) {
 	root := t.TempDir()
 	projWithDC := filepath.Join(root, "with-dc")
@@ -63,7 +70,7 @@ func TestRouterSelectionAndCommandPreparation(t *testing.T) {
 }
 
 func TestDevContainerOnDemandEnsureUpAndReuse(t *testing.T) {
-	execDC := NewDevContainerExecutor("devcontainer")
+	execDC := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
 
 	var running atomic.Bool
 	var upCalls atomic.Int32
@@ -111,7 +118,7 @@ func TestDevContainerOnDemandEnsureUpAndReuse(t *testing.T) {
 }
 
 func TestDevContainerEnsureUpConcurrentSingleFlight(t *testing.T) {
-	execDC := NewDevContainerExecutor("devcontainer")
+	execDC := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
 
 	var running atomic.Bool
 	var upCalls atomic.Int32
@@ -157,7 +164,7 @@ func TestDevContainerEnsureUpConcurrentSingleFlight(t *testing.T) {
 }
 
 func TestDevContainerShellFallbackAndSubdir(t *testing.T) {
-	execDC := NewDevContainerExecutor("devcontainer")
+	execDC := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
 	execDC.isRunningFn = func(_ context.Context, _ string) (bool, error) {
 		return true, nil
 	}
@@ -222,6 +229,7 @@ func TestDevContainerShellFallbackAndSubdir(t *testing.T) {
 
 func TestDevContainerExecIDInjectionAndCleanup(t *testing.T) {
 	router := NewRouter(ModeDevContainer, nil, "devcontainer")
+	router.devContainer.validateFn = func(string) error { return nil }
 	router.devContainer.isRunningFn = func(_ context.Context, _ string) (bool, error) {
 		return true, nil
 	}
@@ -273,7 +281,7 @@ func TestDevContainerExecIDInjectionAndCleanup(t *testing.T) {
 
 func TestDevContainerReclaimIdleActiveExemptionAndRestart(t *testing.T) {
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
-	execDC := NewDevContainerExecutor("devcontainer")
+	execDC := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
 	execDC.nowFn = func() time.Time { return now }
 
 	running := map[string]bool{
@@ -402,5 +410,72 @@ func TestRouterAutoModeBlocksSilentDowngrade(t *testing.T) {
 	execOv, err := routerOverride.ResolveChecked("github.com/org/demo", repo)
 	if err != nil || execOv.Mode() != ModeDirect {
 		t.Fatalf("expected explicit ModeDirect override to succeed, got exec=%v err=%v", execOv, err)
+	}
+}
+
+func TestDevContainerReclaimIdleSerializesWithEnsureUp(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	execDC := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
+	execDC.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	const dir = "/workspaces/race-reclaim"
+	execDC.Touch(dir)
+
+	mu.Lock()
+	now = now.Add(3 * time.Hour)
+	mu.Unlock()
+
+	enteredUp := make(chan struct{})
+	finishUp := make(chan struct{})
+	var stopCalls atomic.Int32
+
+	execDC.isRunningFn = func(_ context.Context, _ string) (bool, error) {
+		return false, nil
+	}
+	execDC.upFn = func(_ context.Context, _ string) error {
+		close(enteredUp)
+		<-finishUp
+		return nil
+	}
+	execDC.stopFn = func(_ context.Context, _ string) error {
+		stopCalls.Add(1)
+		return nil
+	}
+
+	upErrCh := make(chan error, 1)
+	go func() {
+		upErrCh <- execDC.EnsureUp(context.Background(), dir)
+	}()
+
+	<-enteredUp
+
+	reclaimDone := make(chan []string, 1)
+	go func() {
+		reclaimDone <- execDC.ReclaimIdle(context.Background(), 2*time.Hour, nil)
+	}()
+
+	// ReclaimIdle must block on workspaceLock(dir) while EnsureUp is in progress.
+	select {
+	case got := <-reclaimDone:
+		t.Fatalf("ReclaimIdle returned while EnsureUp still held workspaceLock: %v", got)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(finishUp)
+	if err := <-upErrCh; err != nil {
+		t.Fatalf("EnsureUp failed: %v", err)
+	}
+	reclaimed := <-reclaimDone
+	if len(reclaimed) != 0 {
+		t.Fatalf("expected 0 reclaimed workspaces after EnsureUp refreshed lastUsed, got %v", reclaimed)
+	}
+	if got := stopCalls.Load(); got != 0 {
+		t.Fatalf("expected stopFn not to be called when EnsureUp refreshed lastUsed, got %d", got)
 	}
 }

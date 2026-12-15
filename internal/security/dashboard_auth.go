@@ -4,7 +4,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +21,7 @@ const (
 type dashboardSessionClaims struct {
 	ClientID string `json:"cid"`
 	Exp      int64  `json:"exp"`
+	JTI      string `json:"jti"`
 }
 
 // VerifyDashboardLogin authenticates a tasks dashboard login using a registered client_id
@@ -77,7 +77,7 @@ func (s *BuiltinOAuthServer) VerifyDashboardCSRF(r *http.Request, formToken stri
 	if err != nil || strings.TrimSpace(formToken) == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(strings.TrimSpace(formToken))) == 1
+	return constantTimeSecretEqual(c.Value, strings.TrimSpace(formToken))
 }
 
 // IssueDashboardSessionCookie mints a signed HttpOnly SameSite=Lax cookie bound to clientID.
@@ -85,9 +85,14 @@ func (s *BuiltinOAuthServer) IssueDashboardSessionCookie(w http.ResponseWriter, 
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
 	claims := dashboardSessionClaims{
 		ClientID: strings.TrimSpace(clientID),
 		Exp:      s.nowFunc().Add(ttl).Unix(),
+		JTI:      hex.EncodeToString(nonce[:]),
 	}
 	raw, err := json.Marshal(claims)
 	if err != nil {
@@ -108,35 +113,90 @@ func (s *BuiltinOAuthServer) IssueDashboardSessionCookie(w http.ResponseWriter, 
 }
 
 // VerifyDashboardSessionCookie validates the signed dashboard session cookie and verifies
-// the bound client_id is still registered and unexpired.
+// the bound client_id is still registered and unexpired, and that the session has not been
+// revoked server-side (logout).
 func (s *BuiltinOAuthServer) VerifyDashboardSessionCookie(r *http.Request) (string, bool) {
-	c, err := r.Cookie(dashboardSessionCookieName)
-	if err != nil || strings.TrimSpace(c.Value) == "" {
+	claims, ok := s.parseDashboardSessionCookie(r)
+	if !ok {
 		return "", false
 	}
-	parts := strings.Split(c.Value, ".")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", false
-	}
-	expectedSig := s.signDashboardPayload(parts[0])
-	if subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedSig)) != 1 {
-		return "", false
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		return "", false
-	}
-	var claims dashboardSessionClaims
-	if err := json.Unmarshal(raw, &claims); err != nil {
-		return "", false
-	}
-	if s.nowFunc().Unix() > claims.Exp {
-		return "", false
-	}
-	if s.findClient(claims.ClientID) == nil {
+	now := s.nowFunc().Unix()
+	if s.isDashboardSessionRevoked(claims.JTI, now) {
 		return "", false
 	}
 	return claims.ClientID, true
+}
+
+// RevokeDashboardSessionCookie revokes the valid dashboard session cookie presented on r
+// so it cannot be replayed after logout, even though the cookie itself is only cleared
+// client-side. Invalid, expired, or already-revoked cookies are ignored.
+func (s *BuiltinOAuthServer) RevokeDashboardSessionCookie(r *http.Request) {
+	claims, ok := s.parseDashboardSessionCookie(r)
+	if !ok {
+		return
+	}
+	now := s.nowFunc().Unix()
+	if claims.Exp <= now {
+		return
+	}
+	s.dashboardMu.Lock()
+	defer s.dashboardMu.Unlock()
+	if s.revokedDashboardJTIs == nil {
+		s.revokedDashboardJTIs = make(map[string]int64)
+	}
+	s.pruneRevokedDashboardJTIsLocked(now)
+	s.revokedDashboardJTIs[claims.JTI] = claims.Exp
+}
+
+// parseDashboardSessionCookie verifies the cookie signature and claims without consulting
+// the revocation list, so both Verify and Revoke can share the same validation path.
+func (s *BuiltinOAuthServer) parseDashboardSessionCookie(r *http.Request) (dashboardSessionClaims, bool) {
+	c, err := r.Cookie(dashboardSessionCookieName)
+	if err != nil || strings.TrimSpace(c.Value) == "" {
+		return dashboardSessionClaims{}, false
+	}
+	parts := strings.Split(c.Value, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return dashboardSessionClaims{}, false
+	}
+	expectedSig := s.signDashboardPayload(parts[0])
+	if !constantTimeSecretEqual(parts[1], expectedSig) {
+		return dashboardSessionClaims{}, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return dashboardSessionClaims{}, false
+	}
+	var claims dashboardSessionClaims
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return dashboardSessionClaims{}, false
+	}
+	if strings.TrimSpace(claims.JTI) == "" {
+		return dashboardSessionClaims{}, false
+	}
+	if s.nowFunc().Unix() > claims.Exp {
+		return dashboardSessionClaims{}, false
+	}
+	if s.findClient(claims.ClientID) == nil {
+		return dashboardSessionClaims{}, false
+	}
+	return claims, true
+}
+
+func (s *BuiltinOAuthServer) isDashboardSessionRevoked(jti string, now int64) bool {
+	s.dashboardMu.Lock()
+	defer s.dashboardMu.Unlock()
+	s.pruneRevokedDashboardJTIsLocked(now)
+	_, revoked := s.revokedDashboardJTIs[jti]
+	return revoked
+}
+
+func (s *BuiltinOAuthServer) pruneRevokedDashboardJTIsLocked(now int64) {
+	for jti, exp := range s.revokedDashboardJTIs {
+		if exp <= now {
+			delete(s.revokedDashboardJTIs, jti)
+		}
+	}
 }
 
 // ClearDashboardSessionCookie expires the dashboard session cookie.

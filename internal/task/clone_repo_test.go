@@ -22,8 +22,8 @@ func TestParseCanonicalCloneURL(t *testing.T) {
 	}{
 		{"https://github.com/hsz1273327/workspace-mcp.git", "github.com", "hsz1273327", "workspace-mcp", "github.com/hsz1273327/workspace-mcp"},
 		{"https://github.com/org/demo", "github.com", "org", "demo", "github.com/org/demo"},
-		{"http://gitea.example.com:3000/team/service.git", "gitea.example.com", "team", "service", "gitea.example.com/team/service"},
-		{"ssh://git@gitea.example.com:2222/team/service.git", "gitea.example.com", "team", "service", "gitea.example.com/team/service"},
+		{"http://127.0.0.1:3000/team/service.git", "127.0.0.1", "team", "service", "127.0.0.1/team/service"},
+		{"ssh://git@github.com:2222/team/service.git", "github.com", "team", "service", "github.com/team/service"},
 		{"git@github.com:org/private-repo.git", "github.com", "org", "private-repo", "github.com/org/private-repo"},
 	}
 	for _, tc := range valid {
@@ -68,6 +68,48 @@ func TestParseCanonicalCloneURL(t *testing.T) {
 		if _, _, _, _, err := parseCanonicalCloneURL(raw); err == nil {
 			t.Errorf("expected parseCanonicalCloneURL(%q) to fail", raw)
 		}
+	}
+}
+
+func TestCloneHostSchemeAndAllowlistPolicy(t *testing.T) {
+	if _, _, _, _, err := parseCanonicalCloneURL("http://gitea.example.com/team/repo.git"); err == nil || !strings.Contains(err.Error(), "plaintext http") {
+		t.Fatalf("expected non-loopback plaintext http rejection, got %v", err)
+	}
+	if _, _, _, _, err := parseCanonicalCloneURL("https://unknown.example.com/team/repo.git"); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("expected unknown clone host rejection, got %v", err)
+	}
+	// Loopback http remains allowed for local tests.
+	if _, _, _, _, err := parseCanonicalCloneURL("http://localhost:3000/team/repo.git"); err != nil {
+		t.Fatalf("expected loopback http clone to be allowed, got %v", err)
+	}
+	// Workspace allowed_clone_hosts allows https clones to that host.
+	if _, proj, err := resolveCloneTarget(CloneRepoOptions{
+		URL:               "https://git.corp.example.com/team/repo.git",
+		AllowedCloneHosts: []string{"git.corp.example.com"},
+	}); err != nil || proj != "git.corp.example.com/team/repo" {
+		t.Fatalf("expected allowed_clone_hosts to permit https clone, proj=%q err=%v", proj, err)
+	}
+	// Plaintext http requires explicit insecure host configuration.
+	if _, _, err := resolveCloneTarget(CloneRepoOptions{
+		URL:               "http://git.corp.example.com/team/repo.git",
+		AllowedCloneHosts: []string{"git.corp.example.com"},
+	}); err == nil || !strings.Contains(err.Error(), "plaintext http") {
+		t.Fatalf("expected non-insecure http host to remain rejected, got %v", err)
+	}
+	if _, proj, err := resolveCloneTarget(CloneRepoOptions{
+		URL:                "http://git.corp.example.com/team/repo.git",
+		AllowedCloneHosts:  []string{"git.corp.example.com"},
+		InsecureCloneHosts: []string{"git.corp.example.com"},
+	}); err != nil || proj != "git.corp.example.com/team/repo" {
+		t.Fatalf("expected configured insecure host to permit http clone, proj=%q err=%v", proj, err)
+	}
+	// Structured host clones are subject to the same allowlist.
+	if _, _, err := resolveCloneTarget(CloneRepoOptions{
+		Host:  "unknown.example.com",
+		Owner: "team",
+		Repo:  "repo",
+	}); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("expected structured unknown host rejection, got %v", err)
 	}
 }
 
@@ -187,5 +229,85 @@ func TestCloneRepoBackgroundEnforcesAllowedProjectsBeforeStartingTask(t *testing
 	}
 	if tasks := mgr.ListBG(); len(tasks) != 0 {
 		t.Fatalf("expected zero background tasks created on rejected clone, got %d", len(tasks))
+	}
+}
+
+func TestCloneRepoStaleLockSelfHealing(t *testing.T) {
+	root := t.TempDir()
+	existing := filepath.Join(root, "github.com", "org", "existing")
+	if err := os.MkdirAll(existing, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct acquireCloneLock: fresh lock blocks, stale lock self-heals and updates mtime.
+	lockFile := filepath.Join(root, "github.com", "org", "stale-direct.clone.lock")
+	if err := os.WriteFile(lockFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireCloneLock(lockFile, "github.com/org/stale-direct", time.Hour); err == nil || !strings.Contains(err.Error(), "already in progress") {
+		t.Fatalf("expected fresh lock to reject acquireCloneLock, got: %v", err)
+	}
+
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(lockFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	token, err := acquireCloneLock(lockFile, "github.com/org/stale-direct", time.Hour)
+	if err != nil {
+		t.Fatalf("expected stale lock to self-heal, got: %v", err)
+	}
+	if token == "" {
+		t.Fatalf("expected non-empty lock ownership token")
+	}
+	info, err := os.Stat(lockFile)
+	if err != nil {
+		t.Fatalf("expected healed lock file to exist: %v", err)
+	}
+	if time.Since(info.ModTime()) > 30*time.Second {
+		t.Fatalf("expected healed lock file to have fresh mtime, got %v", info.ModTime())
+	}
+	// Wrong token must NOT remove another owner's lock file.
+	releaseCloneLock(lockFile, "wrong-token")
+	if _, statErr := os.Stat(lockFile); statErr != nil {
+		t.Fatalf("releaseCloneLock with wrong token removed lock file: %v", statErr)
+	}
+	// Correct token removes the lock file.
+	releaseCloneLock(lockFile, token)
+	if _, statErr := os.Stat(lockFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected releaseCloneLock with matching token to remove lock file, got: %v", statErr)
+	}
+
+	// 2. End-to-end CloneRepoWithOptions: stale .clone.lock older than MaxBGTimeout is cleaned up
+	// so the clone proceeds past lock acquisition (reaching the existing-repo check) and cleans up the lock.
+	guard, err := security.NewPathGuard(root, []string{"github.com/org"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	output := security.NewOutputProcessor(t.TempDir(), 4096, nil)
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		MaxBGTimeout:       time.Hour,
+	})
+	defer mgr.Shutdown()
+
+	existingLock := existing + ".clone.lock"
+	if err := os.WriteFile(existingLock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(existingLock, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CloneRepoWithOptions(context.Background(), CloneRepoOptions{
+		Provider: "github",
+		Owner:    "org",
+		Repo:     "existing",
+	}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected stale lock to self-heal and reach 'already exists', got: %v", err)
+	}
+	if _, statErr := os.Stat(existingLock); !os.IsNotExist(statErr) {
+		t.Fatalf("expected healed lock file to be removed on return, statErr=%v", statErr)
 	}
 }

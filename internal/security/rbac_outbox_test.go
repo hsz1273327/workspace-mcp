@@ -20,7 +20,7 @@ func TestRBACSharedSpaceWriteDefaultDenyAndGrants(t *testing.T) {
 	// Single-writer enforcement also catches shared-space write + developer conflict
 	if _, err := NewClientAuthorizer(map[string]ClientPolicy{
 		"dev-1":        {Role: RoleDeveloper},
-		"export-extra": {AllowedTools: []string{"list_inbox", "export_asset"}},
+		"export-extra": {AllowedTools: []string{"list_inbox", "export_asset"}, AllowSharedSpaceWrite: true},
 	}); err == nil {
 		t.Fatal("expected single-writer error when developer and export_asset client coexist")
 	}
@@ -71,17 +71,34 @@ func TestRBACSharedSpaceWriteDefaultDenyAndGrants(t *testing.T) {
 		t.Fatal("expected denied_tools to override allow_shared_space_write for sync_outbox")
 	}
 
-	// Explicit allowed_tools grant for export_asset only
+	// Explicit allowed_tools naming export_asset is still denied unless allow_shared_space_write=true.
 	explicitExport, err := NewClientAuthorizer(map[string]ClientPolicy{
 		"explicit-export": {AllowedTools: []string{"list_inbox", "export_asset"}},
 	})
 	if err != nil {
 		t.Fatalf("NewClientAuthorizer(explicit-export): %v", err)
 	}
-	if !explicitExport.AllowTool("explicit-export", "export_asset") {
-		t.Fatal("expected explicit-export to be allowed export_asset via allowed_tools")
+	if explicitExport.AllowTool("explicit-export", "export_asset") {
+		t.Fatal("expected explicit-export to be denied export_asset without allow_shared_space_write=true")
+	}
+	if !explicitExport.AllowTool("explicit-export", "list_inbox") {
+		t.Fatal("expected explicit-export to retain list_inbox allowlist access")
 	}
 	if explicitExport.AllowTool("explicit-export", "sync_outbox") {
 		t.Fatal("expected explicit-export to be denied sync_outbox")
+	}
+
+	// Explicit allowed_tools + allow_shared_space_write grants shared-space write tools.
+	explicitGrant, err := NewClientAuthorizer(map[string]ClientPolicy{
+		"explicit-grant": {AllowedTools: []string{"list_inbox", "export_asset"}, AllowSharedSpaceWrite: true},
+	})
+	if err != nil {
+		t.Fatalf("NewClientAuthorizer(explicit-grant): %v", err)
+	}
+	if !explicitGrant.AllowTool("explicit-grant", "export_asset") {
+		t.Fatal("expected explicit-grant to be allowed export_asset with allow_shared_space_write=true")
+	}
+	if !explicitGrant.AllowTool("explicit-grant", "sync_outbox") {
+		t.Fatal("expected explicit-grant to be allowed sync_outbox with allow_shared_space_write=true")
 	}
 }

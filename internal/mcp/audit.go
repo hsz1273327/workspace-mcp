@@ -11,6 +11,7 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
@@ -72,7 +73,7 @@ func (s *toolAuditState) snapshot() (project string, denied bool) {
 // auditReceivingMiddleware emits a structured slog.Info record for every MCP tools/call
 // invocation carrying client_id, tool_name, resolved project (when applicable),
 // status (ok/denied/error), and duration_ms—without ever logging secrets, tokens, or payloads.
-func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks *task.Manager, hostAliases map[string]string) sdkmcp.Middleware {
+func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks *task.Manager, cfg *config.Config) sdkmcp.Middleware {
 	return func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
 		return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
 			if method != "tools/call" {
@@ -95,7 +96,7 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 
 			project, denied := state.snapshot()
 			if project == "" && len(rawArgs) > 0 {
-				project = resolveAuditProjectFromRawArgs(toolName, rawArgs, ws, tasks, hostAliases)
+				project = resolveAuditProjectFromRawArgs(toolName, rawArgs, ws, tasks, cfg)
 			}
 
 			status := auditStatusOK
@@ -136,7 +137,7 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 // resolveAuditProjectFromRawArgs best-effort extracts only the canonical "<host>/<owner>/<repo>"
 // project identifier when a call fails before the tool handler records it (for example,
 // when rejected by RBAC middleware). It never returns raw paths, URLs, or payloads.
-func resolveAuditProjectFromRawArgs(toolName string, rawArgs json.RawMessage, ws *workspace.Service, tasks *task.Manager, hostAliases map[string]string) string {
+func resolveAuditProjectFromRawArgs(toolName string, rawArgs json.RawMessage, ws *workspace.Service, tasks *task.Manager, cfg *config.Config) string {
 	var fields struct {
 		Project  string `json:"project"`
 		WorkDir  string `json:"work_dir"`
@@ -156,14 +157,14 @@ func resolveAuditProjectFromRawArgs(toolName string, rawArgs json.RawMessage, ws
 	}
 
 	if toolName == "clone_repo" {
-		if proj, err := task.ResolveCloneProjectID(task.CloneRepoOptions{
-			URL:         fields.URL,
-			Provider:    fields.Provider,
-			Host:        fields.Host,
-			Owner:       fields.Owner,
-			Repo:        fields.Repo,
-			HostAliases: hostAliases,
-		}); err == nil && isCanonicalProjectID(proj) {
+		opts := cloneOptionsFromConfig(cfg, task.CloneRepoOptions{
+			URL:      fields.URL,
+			Provider: fields.Provider,
+			Host:     fields.Host,
+			Owner:    fields.Owner,
+			Repo:     fields.Repo,
+		})
+		if proj, err := task.ResolveCloneProjectID(opts); err == nil && isCanonicalProjectID(proj) {
 			return proj
 		}
 	}

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
@@ -110,11 +109,13 @@ func detectAudioMIME(data []byte) string {
 // ReadAudio reads a bounded audio file (WAV, MP3, OGG, FLAC, M4A/MP4, AAC, or WebM up to 5 MiB)
 // inside the workspace boundary and verifies its MIME type from magic bytes.
 func (s *Service) ReadAudio(target string) (*ReadAudioResult, error) {
-	resolved, err := s.guard.Resolve(target)
+	f, resolved, err := s.guard.Open(target)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open audio %q: %w", target, err)
 	}
-	stat, err := os.Stat(resolved)
+	defer func() { _ = f.Close() }()
+
+	stat, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat audio %q: %w", target, err)
 	}
@@ -127,12 +128,6 @@ func (s *Service) ReadAudio(target string) (*ReadAudioResult, error) {
 	if stat.Size() > MaxReadAudioBytes {
 		return nil, fmt.Errorf("audio file %q exceeds maximum readable size of %d bytes", target, MaxReadAudioBytes)
 	}
-
-	f, err := os.Open(resolved)
-	if err != nil {
-		return nil, fmt.Errorf("open audio %q: %w", target, err)
-	}
-	defer func() { _ = f.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(f, MaxReadAudioBytes+1))
 	if err != nil {

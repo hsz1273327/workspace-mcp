@@ -420,7 +420,7 @@ WantedBy=multi-user.target
 
 - **两种运行模式（`subagent.runtime`）**：
   - `runtime: "docker"`（容器化推荐）：由 `workspace-mcp` 按需在现有 `dind` Sidecar 中拉起加固容器（`review` 使用一次性 `--read-only` 单仓只读容器，`dispatch` 按仓库隔离容器并以 `subagent.container.name_prefix` 命名），关闭或空闲时自动清理。
-  - `runtime: "direct"`（宿主机原生部署）：直接调用宿主机已安装的 `pi` 可执行文件（`binary: "pi"`）。
+  - `runtime: "direct"`（宿主机原生部署）：直接调用宿主机已安装的 `pi` 可执行文件（`binary: "pi"`）。注意：`direct` 模式直接在控制面执行 `pi` 且不套用 Linux Landlock 沙箱，同时进程环境持有已配置的 LLM API Key；仅适用于单人可信本机环境，生产或多客户端部署请使用 `runtime: "docker"`。
 - **凭据与隔离边界**：
   - 仅通过 `subagent.api_key_envs`（如 `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`）向子代理注入目标模型 API Key，并强制剥离 `GH_TOKEN`/`GITEA_TOKEN` 等控制面 Forge 凭据；所有 Prompt 经 `stdin` 传递，避免进程命令行泄漏。
   - 多客户端 RBAC 下 `review_code` 与 `dispatch_subagent` **默认拒绝**，需按客户端分别显式开启 `allow_subagent_review: true`（只读）与 `allow_subagent_dispatch: true`（写入型，计入单实例写者上限，不可与 `reviewer` 角色组合）。

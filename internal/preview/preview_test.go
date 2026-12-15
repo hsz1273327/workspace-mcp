@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // mockRESPServer is a lightweight in-process RESP2 server for unit testing RedisStore.
@@ -358,5 +359,19 @@ func TestServiceCreateServeRangeAndSecurityHeaders(t *testing.T) {
 	// 5. Oversized file -> rejected.
 	if _, err := svc.Create(context.Background(), "big.bin", bytes.Repeat([]byte("a"), 1025), 0, "gemini-web", "workspace"); err == nil {
 		t.Fatal("expected oversized file error, got nil")
+	}
+}
+
+func TestSanitizeFilenamePreservesValidUTF8(t *testing.T) {
+	longCJK := strings.Repeat("中文", 80) + ".png"
+	got := sanitizeFilename(longCJK)
+	if len(got) > 128 {
+		t.Fatalf("expected sanitized length <= 128, got %d (%q)", len(got), got)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("expected valid UTF-8 after truncation, got %q", got)
+	}
+	if !strings.HasSuffix(got, ".png") {
+		t.Fatalf("expected .png suffix preserved, got %q", got)
 	}
 }

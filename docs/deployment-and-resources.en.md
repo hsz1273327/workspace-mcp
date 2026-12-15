@@ -342,7 +342,7 @@ When `preview.redis_url` is empty, `create_preview_link` is not registered. To e
 
 - **Execution modes (`subagent.runtime`)**:
   - `runtime: "docker"` (recommended for Compose): `workspace-mcp` lazily launches hardened containers inside the existing `dind` sidecar (ephemeral `--read-only` single-repo containers for `review`, per-repo isolated containers for `dispatch` named via `subagent.container.name_prefix`).
-  - `runtime: "direct"` (native host): invokes a host-installed `pi` binary (`binary: "pi"`).
+  - `runtime: "direct"` (native host): invokes a host-installed `pi` binary (`binary: "pi"`). Note: `direct` mode runs `pi` directly on the control plane without Linux Landlock confinement while holding configured LLM API keys in its process environment; reserve it for trusted single-user local setups and use `runtime: "docker"` for production or multi-client deployments.
 - **Credentials & RBAC boundaries**:
   - Only the configured LLM API keys (`subagent.api_key_envs`, e.g. `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`) are injected into the subagent, while control-plane forge tokens (`GH_TOKEN`/`GITEA_TOKEN`) are stripped; prompts are delivered over `stdin` rather than argv.
   - Under multi-client RBAC, both `review_code` and `dispatch_subagent` are **default-deny**: opt in per client via `allow_subagent_review: true` (read-only) and `allow_subagent_dispatch: true` (write-capable; counts toward the single-writer limit and rejected on `reviewer`).

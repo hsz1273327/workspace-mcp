@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
@@ -138,5 +139,17 @@ func TestEmailNotifierMissingPasswordEnvFails(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error when SMTP password env var is empty")
+	}
+}
+
+func TestEmailUTF8TruncationPreservesValidUTF8(t *testing.T) {
+	s := strings.Repeat("中文测试", 20)
+	prefix := truncateUTF8Prefix(s, 10)
+	if !utf8.ValidString(prefix) {
+		t.Fatalf("truncateUTF8Prefix produced invalid UTF-8: %q", prefix)
+	}
+	suffix := truncateUTF8Suffix(s, 10)
+	if !utf8.ValidString(suffix) {
+		t.Fatalf("truncateUTF8Suffix produced invalid UTF-8: %q", suffix)
 	}
 }

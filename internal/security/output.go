@@ -1,11 +1,16 @@
 package security
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
 var (
@@ -19,6 +24,10 @@ type OutputProcessor struct {
 	maxInlineBytes   int
 	redactKeys       []string
 	exactRedactNames map[string]struct{}
+
+	redactMu         sync.RWMutex
+	redactValues     []string
+	redactMaxValueLn int
 }
 
 // NewOutputProcessor creates an OutputProcessor.
@@ -37,7 +46,9 @@ func NewOutputProcessor(logDir string, maxInlineBytes int, redactKeys []string) 
 		logDir:           strings.TrimSpace(logDir),
 		maxInlineBytes:   maxInlineBytes,
 		redactKeys:       upperKeys,
-		exactRedactNames: make(map[string]struct{}),
+		exactRedactNames: map[string]struct{}{
+			"DOCKER_AUTH_CONFIG": {},
+		},
 	}
 }
 
@@ -47,6 +58,7 @@ func (p *OutputProcessor) AddExactRedactEnvNames(names ...string) {
 	if p == nil {
 		return
 	}
+	p.redactMu.Lock()
 	if p.exactRedactNames == nil {
 		p.exactRedactNames = make(map[string]struct{}, len(names))
 	}
@@ -56,10 +68,87 @@ func (p *OutputProcessor) AddExactRedactEnvNames(names ...string) {
 			p.exactRedactNames[trimmed] = struct{}{}
 		}
 	}
+	p.redactMu.Unlock()
 }
 
-// CleanTerminalOutput strips ANSI CSI/OSC escape sequences and collapses carriage-return ('\r')
-// progress overwrite frames (such as git clone/fetch progress bars) so LLM tool responses stay compact.
+// AddRedactValues registers exact secret values (at least 6 bytes long) to scrub
+// from tool outputs and persisted task logs. It is safe for concurrent use.
+func (p *OutputProcessor) AddRedactValues(values ...string) {
+	if p == nil {
+		return
+	}
+	added := false
+	p.redactMu.Lock()
+	if p.redactValues == nil {
+		p.redactValues = make([]string, 0, len(values))
+	}
+	existing := make(map[string]struct{}, len(p.redactValues))
+	for _, v := range p.redactValues {
+		existing[v] = struct{}{}
+	}
+	for _, value := range values {
+		if len(value) < 6 {
+			continue
+		}
+		if _, ok := existing[value]; ok {
+			continue
+		}
+		existing[value] = struct{}{}
+		p.redactValues = append(p.redactValues, value)
+		added = true
+		if len(value) > p.redactMaxValueLn {
+			p.redactMaxValueLn = len(value)
+		}
+	}
+	if added {
+		sort.Slice(p.redactValues, func(i, j int) bool {
+			if len(p.redactValues[i]) != len(p.redactValues[j]) {
+				return len(p.redactValues[i]) > len(p.redactValues[j])
+			}
+			return p.redactValues[i] < p.redactValues[j]
+		})
+	}
+	p.redactMu.Unlock()
+}
+
+// RedactSecrets replaces all registered secret values in raw with [REDACTED].
+func (p *OutputProcessor) RedactSecrets(raw []byte) []byte {
+	if p == nil || len(raw) == 0 {
+		return raw
+	}
+	p.redactMu.RLock()
+	if len(p.redactValues) == 0 {
+		p.redactMu.RUnlock()
+		return raw
+	}
+	values := append([]string(nil), p.redactValues...)
+	p.redactMu.RUnlock()
+
+	out := raw
+	placeholder := []byte("[REDACTED]")
+	for _, secret := range values {
+		needle := []byte(secret)
+		if bytes.Contains(out, needle) {
+			out = bytes.ReplaceAll(out, needle, placeholder)
+		}
+	}
+	return out
+}
+
+// MaxRedactValueLen returns the longest registered secret value length in bytes.
+func (p *OutputProcessor) MaxRedactValueLen() int {
+	if p == nil {
+		return 0
+	}
+	p.redactMu.RLock()
+	defer p.redactMu.RUnlock()
+	return p.redactMaxValueLn
+}
+
+// CleanTerminalOutput strips ANSI CSI/OSC escape sequences, collapses carriage-return ('\r')
+// progress overwrite frames (such as git clone/fetch progress bars), and drops stray C0/DEL
+// control characters (keeping '\n', '\r', and '\t') so LLM tool responses stay compact and
+// free of terminal control bytes.
 // Persistent log files on disk remain raw and unmodified.
 func CleanTerminalOutput(raw string) string {
 	if raw == "" {
@@ -69,25 +158,56 @@ func CleanTerminalOutput(raw string) string {
 	cleaned = ansiCSIRegex.ReplaceAllString(cleaned, "")
 	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
 
-	if !strings.ContainsRune(cleaned, '\r') {
-		return cleaned
+	if strings.ContainsRune(cleaned, '\r') {
+		lines := strings.Split(cleaned, "\n")
+		for i, line := range lines {
+			if !strings.ContainsRune(line, '\r') {
+				continue
+			}
+			frames := strings.Split(line, "\r")
+			lastNonEmpty := ""
+			for _, frame := range frames {
+				if frame != "" {
+					lastNonEmpty = frame
+				}
+			}
+			lines[i] = lastNonEmpty
+		}
+		cleaned = strings.Join(lines, "\n")
 	}
 
-	lines := strings.Split(cleaned, "\n")
-	for i, line := range lines {
-		if !strings.ContainsRune(line, '\r') {
+	return stripControlCharacters(cleaned)
+}
+
+// stripControlCharacters removes C0 control characters (including a bare ESC that survived
+// the ANSI regexes) and DEL (0x7f) while preserving newline, carriage return, and tab.
+func stripControlCharacters(s string) string {
+	hasControl := false
+	for i := 0; i < len(s); i++ {
+		if isDroppedControlByte(s[i]) {
+			hasControl = true
+			break
+		}
+	}
+	if !hasControl {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if isDroppedControlByte(s[i]) {
 			continue
 		}
-		frames := strings.Split(line, "\r")
-		lastNonEmpty := ""
-		for _, frame := range frames {
-			if frame != "" {
-				lastNonEmpty = frame
-			}
-		}
-		lines[i] = lastNonEmpty
+		b.WriteByte(s[i])
 	}
-	return strings.Join(lines, "\n")
+	return b.String()
+}
+
+func isDroppedControlByte(c byte) bool {
+	if c == '\n' || c == '\r' || c == '\t' {
+		return false
+	}
+	return c < 0x20 || c == 0x7f
 }
 
 // FilterEnv removes environment variables whose names match any configured sensitive keyword.
@@ -108,7 +228,10 @@ func (p *OutputProcessor) FilterEnv(env []string) []string {
 }
 
 func (p *OutputProcessor) isSensitiveKey(upperName string) bool {
-	if _, ok := p.exactRedactNames[upperName]; ok {
+	p.redactMu.RLock()
+	_, exact := p.exactRedactNames[upperName]
+	p.redactMu.RUnlock()
+	if exact {
 		return true
 	}
 	for _, kw := range p.redactKeys {
@@ -122,6 +245,7 @@ func (p *OutputProcessor) isSensitiveKey(upperName string) bool {
 // Process returns inline output bounded by maxInlineBytes. When output exceeds the limit,
 // the full output is written to logDir (if configured) and a head+tail summary is returned.
 func (p *OutputProcessor) Process(taskID string, raw []byte) (inline string, truncated bool, logPath string, err error) {
+	raw = p.RedactSecrets(raw)
 	if len(raw) <= p.maxInlineBytes {
 		return string(raw), false, "", nil
 	}
@@ -143,9 +267,95 @@ func (p *OutputProcessor) Process(taskID string, raw []byte) (inline string, tru
 	if headLen+tailLen > len(raw) {
 		return string(raw), false, logPath, nil
 	}
-	omitted := len(raw) - headLen - tailLen
-	marker := fmt.Sprintf("\n... [%d bytes truncated; full log: %s (read via read_file or narrow command output)] ...\n", omitted, logPath)
-	return string(raw[:headLen]) + marker + string(raw[len(raw)-tailLen:]), true, logPath, nil
+	tailStart := len(raw) - tailLen
+	// Never split a multi-byte UTF-8 rune at either truncation boundary.
+	for headLen > 0 && !utf8.RuneStart(raw[headLen]) {
+		headLen--
+	}
+	for tailStart < len(raw) && !utf8.RuneStart(raw[tailStart]) {
+		tailStart++
+	}
+	if tailStart < headLen {
+		tailStart = headLen
+	}
+	omitted := tailStart - headLen
+	var marker string
+	if logPath != "" {
+		marker = fmt.Sprintf("\n... [%d bytes truncated; full log: %s (full log persisted on server; narrow command output if needed)] ...\n", omitted, logPath)
+	} else {
+		marker = fmt.Sprintf("\n... [%d bytes truncated; inline output limit reached and no task log was persisted; narrow command output or raise execution.max_inline_output_bytes] ...\n", omitted)
+	}
+	return string(raw[:headLen]) + marker + string(raw[tailStart:]), true, logPath, nil
+}
+
+// OpenTaskLog creates and opens a 0600 log file inside logDir for streaming full task output.
+func (p *OutputProcessor) OpenTaskLog(taskID string) (*os.File, string, error) {
+	if p.logDir == "" {
+		return nil, "", nil
+	}
+	if err := os.MkdirAll(p.logDir, 0o700); err != nil {
+		return nil, "", fmt.Errorf("create task log dir: %w", err)
+	}
+	safeID := sanitizeFilename(taskID)
+	fullPath := filepath.Join(p.logDir, safeID+".log")
+	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, "", fmt.Errorf("open task log %q: %w", fullPath, err)
+	}
+	return f, fullPath, nil
+}
+
+// FormatSpilledLog builds a UTF-8-safe head+tail inline summary from an already-redacted
+// full log file persisted on disk when streaming output exceeded the in-memory sync buffer.
+func (p *OutputProcessor) FormatSpilledLog(logPath string, totalBytes int64) (string, bool, error) {
+	f, err := os.Open(logPath)
+	if err != nil {
+		return "", true, fmt.Errorf("open spilled task log %q: %w", logPath, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if totalBytes <= int64(p.maxInlineBytes) {
+		data, readErr := io.ReadAll(f)
+		if readErr != nil {
+			return "", false, fmt.Errorf("read spilled task log %q: %w", logPath, readErr)
+		}
+		return string(data), false, nil
+	}
+
+	headLen := p.maxInlineBytes / 2
+	tailLen := p.maxInlineBytes - headLen
+	head := make([]byte, headLen)
+	nHead, err := io.ReadFull(f, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", true, fmt.Errorf("read spilled task log head %q: %w", logPath, err)
+	}
+	head = head[:nHead]
+	// Trim any incomplete trailing UTF-8 sequence at the head boundary.
+	for len(head) > 0 && !utf8.Valid(head) {
+		head = head[:len(head)-1]
+	}
+
+	tailOffset := totalBytes - int64(tailLen)
+	if tailOffset < int64(len(head)) {
+		tailOffset = int64(len(head))
+	}
+	if _, err := f.Seek(tailOffset, io.SeekStart); err != nil {
+		return "", true, fmt.Errorf("seek spilled task log tail %q: %w", logPath, err)
+	}
+	tail, err := io.ReadAll(io.LimitReader(f, int64(tailLen)+4))
+	if err != nil {
+		return "", true, fmt.Errorf("read spilled task log tail %q: %w", logPath, err)
+	}
+	// Advance past any partial leading UTF-8 continuation bytes.
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+	}
+	omitted := totalBytes - int64(len(head)) - int64(len(tail))
+	if omitted < 0 {
+		omitted = 0
+	}
+	marker := fmt.Sprintf("\n... [%d bytes truncated; full log: %s (full log persisted on server; narrow command output if needed)] ...\n", omitted, logPath)
+	return string(head) + marker + string(tail), true, nil
 }
 
 // LogDir returns the configured log persistence directory.

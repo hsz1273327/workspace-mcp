@@ -209,6 +209,18 @@ func (s *Service) ListWorkspaces() ([]Info, error) {
 		}
 	}
 
+	// If two repositories collide on the same workspace alias, fall back to the
+	// canonical <host>/<owner>/<repo> identifier so callers never route to the wrong repo.
+	aliasCounts := make(map[string]int, len(result))
+	for _, item := range result {
+		aliasCounts[item.Alias]++
+	}
+	for i := range result {
+		if aliasCounts[result[i].Alias] > 1 || s.guard.IsAliasAmbiguous(result[i].Alias) {
+			result[i].Alias = result[i].Name
+		}
+	}
+
 	sort.Slice(result, func(i, j int) bool {
 		return result[i].Name < result[j].Name
 	})
@@ -257,6 +269,13 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 		slashedRel := filepath.ToSlash(rel)
 		depth := strings.Count(slashedRel, "/") + 1
 		name := d.Name()
+
+		if s.guard.IsReservedPath(path) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 
 		if !includeHidden && strings.HasPrefix(name, ".") {
 			if d.IsDir() {
@@ -327,21 +346,6 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 
 // ReadFile reads a bounded line range from a file within the workspace root.
 func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileResult, error) {
-	resolved, err := s.guard.Resolve(target)
-	if err != nil {
-		return nil, err
-	}
-	stat, err := os.Stat(resolved)
-	if err != nil {
-		return nil, fmt.Errorf("stat file %q: %w", target, err)
-	}
-	if stat.IsDir() {
-		return nil, fmt.Errorf("path %q is a directory", target)
-	}
-	if stat.Size() > maxReadSourceFileBytes {
-		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
-	}
-
 	if startLine <= 0 {
 		startLine = 1
 	}
@@ -352,37 +356,91 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 		maxLines = maxReadLines
 	}
 
-	f, err := os.Open(resolved)
+	f, resolved, err := s.guard.Open(target)
 	if err != nil {
 		return nil, fmt.Errorf("open file %q: %w", target, err)
 	}
 	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	fdStat, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat opened file %q: %w", target, err)
+	}
+	if fdStat.IsDir() {
+		return nil, fmt.Errorf("path %q is a directory", target)
+	}
+	if !fdStat.Mode().IsRegular() {
+		return nil, fmt.Errorf("path %q is not a regular file", target)
+	}
+	if fdStat.Size() > maxReadSourceFileBytes {
+		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
+	}
+
+	limited := &io.LimitedReader{R: f, N: maxReadSourceFileBytes + 1}
+	reader := bufio.NewReaderSize(limited, 64*1024)
 
 	var out strings.Builder
 	totalLines := 0
 	endLine := startLine - 1
 	truncated := false
+	emitted := false
+	capReached := false
 	writtenBytes := 0
 
-	for scanner.Scan() {
+	for {
+		rawLine, readErr := reader.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, fmt.Errorf("scan file %q: %w", target, readErr)
+		}
+		if len(rawLine) == 0 && errors.Is(readErr, io.EOF) {
+			break
+		}
 		totalLines++
 		if totalLines < startLine {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
 		if totalLines >= startLine+maxLines {
 			truncated = true
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
-		line := scanner.Text()
+		if capReached {
+			truncated = true
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			continue
+		}
+
+		line := strings.TrimSuffix(string(rawLine), "\n")
+		line = strings.TrimSuffix(line, "\r")
 		sepBytes := 0
-		if out.Len() > 0 {
+		if emitted {
 			sepBytes = 1
 		}
 		if writtenBytes+sepBytes+len(line) > maxReadFileBytes {
 			truncated = true
+			capReached = true
+			if !emitted {
+				// First line in range exceeds maxReadFileBytes: emit a bounded prefix
+				// rather than returning empty content for single-line minified files.
+				prefix := line
+				if len(prefix) > maxReadFileBytes {
+					prefix = prefix[:maxReadFileBytes]
+				}
+				out.WriteString(prefix)
+				writtenBytes += len(prefix)
+				emitted = true
+				endLine = totalLines
+			}
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
 		if sepBytes > 0 {
@@ -391,10 +449,14 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 		}
 		out.WriteString(line)
 		writtenBytes += len(line)
+		emitted = true
 		endLine = totalLines
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan file %q: %w", target, err)
+	if limited.N == 0 {
+		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
 	}
 
 	rel, err := filepath.Rel(s.guard.Root(), resolved)
@@ -416,6 +478,15 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 // When ripgrep (rg) is installed on the host, it uses rg for faster search and transparently
 // falls back to the built-in Go walker otherwise.
 func (s *Service) SearchCode(dir, pattern string, maxResults int) ([]SearchMatch, error) {
+	return s.SearchCodeContext(context.Background(), dir, pattern, maxResults)
+}
+
+// SearchCodeContext is like SearchCode but cancels the underlying search (including ripgrep)
+// promptly when ctx is cancelled.
+func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, maxResults int) ([]SearchMatch, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(pattern) == "" {
 		return nil, errors.New("search pattern cannot be empty")
 	}
@@ -436,19 +507,22 @@ func (s *Service) SearchCode(dir, pattern string, maxResults int) ([]SearchMatch
 		maxResults = maxSearchLimit
 	}
 
-	if matches, ok := s.searchCodeWithRG(searchRoot, pattern, maxResults); ok {
+	if matches, ok := s.searchCodeWithRG(ctx, searchRoot, pattern, maxResults); ok {
 		return matches, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return s.searchCodeBuiltin(searchRoot, re, maxResults)
 }
 
-func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) ([]SearchMatch, bool) {
+func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, pattern string, maxResults int) ([]SearchMatch, bool) {
 	rgPath, err := exec.LookPath("rg")
 	if err != nil {
 		return nil, false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, rgPath,
@@ -458,6 +532,7 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 		"--color=never",
 		"--max-filesize", "1M",
 		"--max-count", strconv.Itoa(maxResults),
+		"--glob", "!"+security.ReviewWorktreeDirName+"/**",
 		"--", pattern, searchRoot,
 	)
 	stdout, err := cmd.StdoutPipe()
@@ -471,7 +546,7 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 	var matches []SearchMatch
 	reachedLimit := false
 	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
 		firstColon := strings.IndexByte(line, ':')
@@ -487,8 +562,11 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 		if parseErr != nil {
 			continue
 		}
+		if s.guard.IsReservedPath(line[:firstColon]) {
+			continue
+		}
 		rel, relErr := filepath.Rel(s.guard.Root(), line[:firstColon])
-		if relErr != nil || strings.HasPrefix(rel, "..") {
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
 		matches = append(matches, SearchMatch{
@@ -522,6 +600,12 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 }
 
 func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxResults int) ([]SearchMatch, error) {
+	rootFD, err := os.OpenRoot(s.guard.Root())
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root: %w", err)
+	}
+	defer func() { _ = rootFD.Close() }()
+
 	var matches []SearchMatch
 	stopErr := errors.New("search limit reached")
 
@@ -529,6 +613,12 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 		if err != nil {
 			if path == searchRoot {
 				return err
+			}
+			return nil
+		}
+		if s.guard.IsReservedPath(path) {
+			if d.IsDir() {
+				return filepath.SkipDir
 			}
 			return nil
 		}
@@ -544,7 +634,7 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 			return nil
 		}
 
-		fileMatches, scanErr := searchSingleFile(s.guard.Root(), path, re, maxResults-len(matches))
+		fileMatches, scanErr := searchSingleFile(rootFD, s.guard.Root(), path, re, maxResults-len(matches))
 		if scanErr != nil {
 			return nil
 		}
@@ -561,8 +651,12 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 	return matches, nil
 }
 
-func searchSingleFile(root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
-	f, err := os.Open(path)
+func searchSingleFile(rootFD *os.Root, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
+	relPath, err := filepath.Rel(root, path)
+	if err != nil || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) || filepath.IsAbs(relPath) {
+		return nil, fmt.Errorf("path %q escapes workspace root", path)
+	}
+	f, err := rootFD.Open(relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -587,7 +681,7 @@ func searchSingleFile(root, path string, re *regexp.Regexp, remaining int) ([]Se
 	rel = filepath.ToSlash(rel)
 
 	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	var hits []SearchMatch
 	lineNo := 0
@@ -635,8 +729,15 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	}
 	gitArgs = append(gitArgs, "-C", workDir, "status", "--porcelain=v2", "--branch")
 
+	const maxGitStatusBytes = 4 * 1024 * 1024
+	var outBuf boundedBuffer
+	outBuf.limit = maxGitStatusBytes
+
 	cmd := exec.CommandContext(cmdCtx, "git", gitArgs...)
-	out, err := cmd.CombinedOutput()
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
+	err = cmd.Run()
+	out := outBuf.Bytes()
 	if err != nil {
 		return nil, fmt.Errorf("git status failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -670,4 +771,32 @@ func fileExists(path string) bool {
 func pathExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *boundedBuffer) Bytes() []byte {
+	return b.buf.Bytes()
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
@@ -265,5 +266,21 @@ func TestCustomReviewPromptTemplates(t *testing.T) {
 	defer prepFull.Cleanup()
 	if !strings.Contains(prepFull.Prompt, "CUSTOM FULL AUDIT INSTRUCTIONS: check Go idioms strictly.") {
 		t.Fatalf("expected custom file-backed full prompt, got:\n%s", prepFull.Prompt)
+	}
+}
+
+func TestTruncateUTF8BytesPreservesValidRunes(t *testing.T) {
+	s := "你好世界🚀abc" // 3+3+3+3+4+3 = 19 bytes
+	for maxBytes := 0; maxBytes <= len(s)+2; maxBytes++ {
+		got := truncateUTF8Bytes(s, maxBytes)
+		if !utf8.ValidString(got) {
+			t.Fatalf("truncateUTF8Bytes(%q, %d) produced invalid UTF-8: %x", s, maxBytes, []byte(got))
+		}
+		if len(got) > maxBytes {
+			t.Fatalf("truncateUTF8Bytes(%q, %d) len=%d > maxBytes", s, maxBytes, len(got))
+		}
+		if !strings.HasPrefix(s, got) {
+			t.Fatalf("truncateUTF8Bytes(%q, %d) = %q is not a prefix", s, maxBytes, got)
+		}
 	}
 }

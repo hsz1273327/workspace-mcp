@@ -314,3 +314,105 @@ func idmCheck(res *DevContainerControlResult) string {
 	}
 	return ""
 }
+
+func TestControlDevContainerSyncSlotAtomicallyRejectsConcurrentTask(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	repoRoot := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	release, busy, err := mgr.reserveSyncSlot(repoRoot)
+	if err != nil {
+		t.Fatalf("reserveSyncSlot: %v", err)
+	}
+	if busy {
+		t.Fatal("expected empty repo slot to be reserved")
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, controlErr := mgr.ControlDevContainer(context.Background(), proj, proj, "stop", 0)
+		errCh <- controlErr
+	}()
+	select {
+	case controlErr := <-errCh:
+		if controlErr == nil || !strings.Contains(controlErr.Error(), "while synchronous or background tasks are running") {
+			t.Fatalf("expected concurrent stop to be rejected while sync slot is held, got %v", controlErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ControlDevContainer(stop) did not return while sync slot was held")
+	}
+
+	if _, busy, err := mgr.reserveSyncSlot(repoRoot); err != nil || !busy {
+		t.Fatalf("expected second reservation to report busy without error, got busy=%v err=%v", busy, err)
+	}
+
+	release()
+	releaseAgain, busy, err := mgr.reserveSyncSlot(repoRoot)
+	if err != nil || busy {
+		t.Fatalf("expected slot to be reusable after release, got busy=%v err=%v", busy, err)
+	}
+	releaseAgain()
+
+	mgr.mu.Lock()
+	remaining := mgr.activeSync[repoRoot]
+	mgr.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected activeSync slot to be released, got %d", remaining)
+	}
+}
+
+func TestSyncRebuildClampsTimeoutToMaxSyncTimeout(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "dc-rebuild-clamp")
+	if err := os.MkdirAll(filepath.Join(repo, ".devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".devcontainer", "devcontainer.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub `devcontainer` so rebuild takes much longer than MaxSyncTimeout but still shorter
+	// than the requested timeout; if the handler incorrectly clamps to MaxBGTimeout, this
+	// test would observe a ~2s runtime instead of failing fast at MaxSyncTimeout.
+	stubBinDir := t.TempDir()
+	stubCLI := filepath.Join(stubBinDir, "slow-devcontainer")
+	if err := os.WriteFile(stubCLI, []byte("#!/bin/sh\nexec sleep 2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Provide a stub docker that reports no running container so post-rebuild status is deterministic.
+	if err := os.WriteFile(filepath.Join(stubBinDir, "docker"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", stubBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeAuto, nil, stubCLI)
+	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 50 * time.Millisecond,
+		MaxSyncTimeout:     100 * time.Millisecond,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   time.Second,
+		MaxBGTimeout:       5 * time.Second,
+	})
+	defer mgr.Shutdown()
+
+	const proj = "github.com/org/dc-rebuild-clamp"
+	start := time.Now()
+	_, err = mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+		Project: proj,
+		WorkDir: proj,
+		Action:  "rebuild",
+		Timeout: 4 * time.Second,
+	})
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected sync rebuild to time out at MaxSyncTimeout, got err=%v", err)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("expected sync rebuild to be clamped to MaxSyncTimeout (~100ms), took %v", elapsed)
+	}
+}

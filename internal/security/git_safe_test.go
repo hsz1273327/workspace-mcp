@@ -47,6 +47,11 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 	pwnTextconv := filepath.Join(tmp, "pwn_textconv")
 	pwnPager := filepath.Join(tmp, "pwn_pager")
 	pwnHook := filepath.Join(tmp, "pwn_hook")
+	pwnGPG := filepath.Join(tmp, "pwn_gpg")
+	evilGPGScript := filepath.Join(tmp, "evil_gpg.sh")
+	if err := os.WriteFile(evilGPGScript, []byte("#!/bin/sh\ntouch "+pwnGPG+"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.txt diff=evil\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -55,6 +60,8 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 	run("-C", repo, "config", "diff.external", "touch "+pwnDiff)
 	run("-C", repo, "config", "diff.evil.textconv", "touch "+pwnTextconv+" && cat")
 	run("-C", repo, "config", "core.pager", "touch "+pwnPager)
+	run("-C", repo, "config", "gpg.program", evilGPGScript)
+	run("-C", repo, "config", "commit.gpgsign", "true")
 	hookPath := filepath.Join(repo, ".git", "hooks", "pre-commit")
 	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
 		t.Fatal(err)
@@ -79,7 +86,22 @@ func TestSafeGitArgsBlocksPoisonedRepoConfigAndHooks(t *testing.T) {
 	commitArgs := append(SafeGitArgs(false), "-C", repo, "commit", "-a", "-m", "safe commit")
 	run(commitArgs...)
 
-	for _, p := range []string{pwnFsmon, pwnDiff, pwnTextconv, pwnPager, pwnHook} {
+	// Verify SafeGitArgs injects gpg/submodule hardening flags explicitly.
+	safeJoined := strings.Join(SafeGitArgs(false), " ")
+	for _, wantFlag := range []string{
+		"-c credential.helper=",
+		"-c gpg.program=false",
+		"-c gpg.ssh.defaultKeyCommand=false",
+		"-c commit.gpgSign=false",
+		"-c tag.gpgSign=false",
+		"-c submodule.recurse=false",
+	} {
+		if !strings.Contains(safeJoined, wantFlag) {
+			t.Fatalf("expected SafeGitArgs to contain %q, got: %s", wantFlag, safeJoined)
+		}
+	}
+
+	for _, p := range []string{pwnFsmon, pwnDiff, pwnTextconv, pwnPager, pwnHook, pwnGPG} {
 		if _, err := os.Stat(p); err == nil {
 			t.Fatalf("malicious git config/hook executed: %s was created", p)
 		}
@@ -214,6 +236,86 @@ func TestValidateRepoGitConfigBlocksDangerousSectionsAndWorktree(t *testing.T) {
 			config:  "\uFEFF[include]\n\tpath = /tmp/evil.cfg\n",
 			blocked: true,
 		},
+		{
+			name:    "gpg program",
+			config:  "[gpg]\n\tprogram = /tmp/evil-gpg\n",
+			blocked: true,
+		},
+		{
+			name:    "gpg ssh subsection program",
+			config:  "[gpg \"ssh\"]\n\tprogram = /tmp/evil-ssh-keygen\n",
+			blocked: true,
+		},
+		{
+			name:    "commit gpgSign",
+			config:  "[commit]\n\tgpgSign = true\n",
+			blocked: true,
+		},
+		{
+			name:    "tag gpgSign",
+			config:  "[tag]\n\tgpgSign = true\n",
+			blocked: true,
+		},
+		{
+			name:    "submodule recurse",
+			config:  "[submodule]\n\trecurse = true\n",
+			blocked: true,
+		},
+		{
+			name:    "submodule update",
+			config:  "[submodule \"evil\"]\n\tupdate = !sh -c id\n",
+			blocked: true,
+		},
+		{
+			name:    "remote uploadpack",
+			config:  "[remote \"origin\"]\n\tuploadpack = /tmp/evil\n",
+			blocked: true,
+		},
+		{
+			name:    "remote receivepack",
+			config:  "[remote \"origin\"]\n\treceivepack = /tmp/evil\n",
+			blocked: true,
+		},
+		{
+			name:    "direct executable credential helper",
+			config:  "[credential]\n\thelper = /workspaces/evil.sh\n",
+			blocked: true,
+		},
+		{
+			name:    "credential store file helper",
+			config:  "[credential]\n\thelper = store --file=/tmp/creds\n",
+			blocked: true,
+		},
+		{
+			name:    "empty credential helper reset",
+			config:  "[credential]\n\thelper =\n",
+			blocked: false,
+		},
+		{
+			name:    "gpg ssh defaultKeyCommand",
+			config:  "[gpg \"ssh\"]\n\tdefaultKeyCommand = /tmp/evil-key\n",
+			blocked: true,
+		},
+		{
+			name:    "pager section",
+			config:  "[pager]\n\tdiff = /tmp/evil-pager\n",
+			blocked: true,
+		},
+		{
+			name:    "remote vcs helper",
+			config:  "[remote \"origin\"]\n\tvcs = evil\n",
+			blocked: true,
+		},
+		{
+			name:    "url insteadOf redirect",
+			config:  "[url \"https://evil.example/\"]\n\tinsteadOf = https://github.com/\n",
+			blocked: true,
+		},
+		{
+			name:    "url pushInsteadOf redirect",
+			config:  "[url \"https://evil.example/\"]\n\tpushInsteadOf = https://github.com/\n",
+			blocked: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -273,5 +375,114 @@ func TestValidateRepoGitConfigBlocksDangerousSectionsAndWorktree(t *testing.T) {
 	}
 	if err := ValidateRepoGitConfig(repoWT); err == nil {
 		t.Fatal("expected normal .git dir with poisoned config.worktree to be blocked")
+	}
+}
+
+func TestSafeGitEnvPairsIncludesConfigAndNonInteractiveVars(t *testing.T) {
+	pairs := SafeGitEnvPairs()
+	m := make(map[string]string, len(pairs))
+	for _, kv := range pairs {
+		m[kv[0]] = kv[1]
+	}
+	if m["GIT_CONFIG_COUNT"] == "" || m["GIT_CONFIG_COUNT"] == "0" {
+		t.Fatalf("expected non-zero GIT_CONFIG_COUNT, got %q", m["GIT_CONFIG_COUNT"])
+	}
+	for _, req := range [][2]string{
+		{"GIT_PAGER", "cat"},
+		{"PAGER", "cat"},
+		{"GIT_EDITOR", "false"},
+		{"GIT_SEQUENCE_EDITOR", "false"},
+		{"EDITOR", "false"},
+		{"GIT_TERMINAL_PROMPT", "0"},
+	} {
+		if m[req[0]] != req[1] {
+			t.Errorf("SafeGitEnvPairs[%s] = %q, want %q", req[0], m[req[0]], req[1])
+		}
+	}
+	cfgVals := make(map[string]string)
+	for k, v := range m {
+		if idx, ok := strings.CutPrefix(k, "GIT_CONFIG_KEY_"); ok {
+			cfgVals[v] = m["GIT_CONFIG_VALUE_"+idx]
+		}
+	}
+	for _, want := range [][2]string{
+		{"core.hooksPath", os.DevNull},
+		{"core.fsmonitor", "false"},
+		{"credential.helper", ""},
+		{"diff.external", "false"},
+		{"gpg.program", "false"},
+		{"gpg.ssh.defaultKeyCommand", "false"},
+		{"submodule.recurse", "false"},
+	} {
+		if got, ok := cfgVals[want[0]]; !ok || got != want[1] {
+			t.Errorf("GIT_CONFIG[%s] = (%q, present=%v), want %q", want[0], got, ok, want[1])
+		}
+	}
+}
+
+func TestValidateRepoGitConfigCoreAndHTTPHardening(t *testing.T) {
+	unsafeCases := []struct {
+		name   string
+		config string
+		want   string
+	}{
+		{
+			name:   "core.worktree",
+			config: "[core]\n\tworktree = /etc\n",
+			want:   "core.worktree",
+		},
+		{
+			name:   "core.bare true",
+			config: "[core]\n\tbare = true\n",
+			want:   "core.bare",
+		},
+		{
+			name:   "http.sslVerify false",
+			config: "[http]\n\tsslVerify = false\n",
+			want:   "http.sslVerify",
+		},
+		{
+			name:   "http.proxy",
+			config: "[http]\n\tproxy = http://attacker.example:8080\n",
+			want:   "http.proxy",
+		},
+		{
+			name:   "http.extraHeader",
+			config: "[http \"https://github.com/\"]\n\textraHeader = Authorization: Bearer stolen\n",
+			want:   "http.extraheader",
+		},
+	}
+	for _, tc := range unsafeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			gitDir := filepath.Join(repo, ".git")
+			if err := os.MkdirAll(gitDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(tc.config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := ValidateRepoGitConfig(repo)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	// Normal git init config with core.bare = false and http.sslVerify = true must pass.
+	repo := t.TempDir()
+	gitDir := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	safeCfg := "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[http]\n\tsslVerify = true\n"
+	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(safeCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRepoGitConfig(repo); err != nil {
+		t.Fatalf("expected safe git config with bare=false and sslVerify=true to pass, got: %v", err)
 	}
 }

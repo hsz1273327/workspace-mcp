@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -62,6 +63,9 @@ func (e *DevContainerExecutor) Up(ctx context.Context, workspaceFolder string) (
 	if !hasDevContainerConfig(folder) {
 		return false, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", folder)
 	}
+	if err := e.validateConfig(folder); err != nil {
+		return false, err
+	}
 
 	lk := e.workspaceLock(folder)
 	lk.Lock()
@@ -91,6 +95,9 @@ func (e *DevContainerExecutor) PrepareLifecycleCommand(ctx context.Context, work
 	if !hasDevContainerConfig(folder) {
 		return nil, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", folder)
 	}
+	if err := e.validateConfig(folder); err != nil {
+		return nil, err
+	}
 	if _, err := exec.LookPath(e.cli); err != nil {
 		return nil, fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
@@ -103,6 +110,7 @@ func (e *DevContainerExecutor) PrepareLifecycleCommand(ctx context.Context, work
 
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = folder
+	cmd.Env = e.sanitizeEnv(os.Environ())
 	return cmd, nil
 }
 
@@ -117,6 +125,9 @@ func (e *DevContainerExecutor) Rebuild(ctx context.Context, workspaceFolder stri
 	if !hasDevContainerConfig(folder) {
 		return fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", folder)
 	}
+	if err := e.validateConfig(folder); err != nil {
+		return err
+	}
 
 	lk := e.workspaceLock(folder)
 	lk.Lock()
@@ -130,16 +141,20 @@ func (e *DevContainerExecutor) Rebuild(ctx context.Context, workspaceFolder stri
 }
 
 func (e *DevContainerExecutor) runDevContainerRebuild(ctx context.Context, workspaceFolder string) error {
+	if err := e.validateConfig(workspaceFolder); err != nil {
+		return err
+	}
 	if _, err := exec.LookPath(e.cli); err != nil {
 		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
 	cmd := exec.CommandContext(ctx, e.cli, "up", "--remove-existing-container", "--workspace-folder", workspaceFolder)
-	out, err := cmd.CombinedOutput()
+	cmd.Env = e.sanitizeEnv(os.Environ())
+	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("devcontainer rebuild timed out (image pull or container build may still be needed); call devcontainer_control with action=\"rebuild\" and background=true, then wait with wait_bg/poll_bg before running commands: %w (%s)", ctx.Err(), strings.TrimSpace(string(out)))
+			return fmt.Errorf("devcontainer rebuild timed out (image pull or container build may still be needed); call devcontainer_control with action=\"rebuild\" and background=true, then wait with wait_bg/poll_bg before running commands: %w (%s)", ctx.Err(), out)
 		}
-		return fmt.Errorf("devcontainer rebuild failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("devcontainer rebuild failed: %w (%s)", err, out)
 	}
 	return nil
 }

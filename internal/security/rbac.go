@@ -1,9 +1,12 @@
 package security
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
 const (
@@ -28,6 +31,9 @@ var reviewerPresetTools = []string{
 	"list_bg",
 	"poll_bg",
 	"wait_bg",
+	// create_preview_link is read-only for workspace paths; the container_path branch is
+	// separately gated on run_bash capability inside the tool handler.
+	"create_preview_link",
 }
 
 var developerExtraTools = []string{
@@ -38,7 +44,6 @@ var developerExtraTools = []string{
 	"devcontainer_control",
 	"import_asset",
 	"sync_inbox",
-	"create_preview_link",
 	"clone_repo",
 	"run_control_cli",
 }
@@ -138,10 +143,8 @@ func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
 	if _, denied := p.deniedTools[trimmedTool]; denied {
 		return false
 	}
-	if p.hasToolAllowlist {
-		_, allowed := p.allowedTools[trimmedTool]
-		return allowed
-	}
+	// Shared-space write tools are default-deny and require explicit
+	// allow_shared_space_write=true even when named in allowed_tools.
 	if IsSharedSpaceWriteTool(trimmedTool) && !p.allowSharedSpaceWrite {
 		return false
 	}
@@ -150,6 +153,10 @@ func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
 	}
 	if trimmedTool == ToolDispatchSubagent && !p.allowSubagentDispatch {
 		return false
+	}
+	if p.hasToolAllowlist {
+		_, allowed := p.allowedTools[trimmedTool]
+		return allowed
 	}
 	return true
 }
@@ -166,9 +173,49 @@ func (p compiledClientPolicy) hasWriteCapability() bool {
 // ClientAuthorizer evaluates per-client RBAC policies for MCP tools and projects.
 // When nil or initialized with zero policies, all checks are permitted for backwards compatibility.
 // When initialized with policies, any non-empty client_id not present in the policy map
-// is denied (fail-closed), while an empty client_id (non-built-in OAuth auth modes) is permitted.
+// is denied (fail-closed), while an empty client_id is permitted because it can only occur
+// when per-client identity is intentionally absent (local_dev_bypass returns a nil authorizer).
+// Config.Validate and resolveAuthorizer reject auth.oauth.builtin.clients combined with
+// Cloudflare Access or external OAuth modes, so an empty client_id can never silently bypass
+// configured per-client policies.
 type ClientAuthorizer struct {
 	policies map[string]compiledClientPolicy
+}
+
+// NewClientAuthorizerFromConfig builds a ClientAuthorizer from built-in OAuth per-client
+// RBAC configuration. It returns nil when no per-client policies are configured or when
+// authentication is disabled via local_dev_bypass.
+func NewClientAuthorizerFromConfig(cfg *config.Config) (*ClientAuthorizer, error) {
+	if cfg == nil || len(cfg.Auth.OAuth.Builtin.Clients) == 0 {
+		return nil, nil
+	}
+	if cfg.Auth.LocalDevBypass {
+		return nil, nil
+	}
+	authMode := strings.ToLower(strings.TrimSpace(cfg.Auth.Mode))
+	if authMode == "" {
+		authMode = "oauth"
+	}
+	provider := strings.ToLower(strings.TrimSpace(cfg.Auth.OAuth.Provider))
+	if provider == "" {
+		provider = "builtin"
+	}
+	if authMode != "oauth" || provider != "builtin" {
+		return nil, fmt.Errorf("per-client RBAC under auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q)", authMode, provider)
+	}
+	policies := make(map[string]ClientPolicy, len(cfg.Auth.OAuth.Builtin.Clients))
+	for rawID, c := range cfg.Auth.OAuth.Builtin.Clients {
+		policies[strings.TrimSpace(rawID)] = ClientPolicy{
+			Role:                  c.Role,
+			AllowedTools:          c.AllowedTools,
+			DeniedTools:           c.DeniedTools,
+			AllowedProjects:       c.AllowedProjects,
+			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
+			AllowSubagentReview:   c.AllowSubagentReview,
+			AllowSubagentDispatch: c.AllowSubagentDispatch,
+		}
+	}
+	return NewClientAuthorizer(policies)
 }
 
 // NewClientAuthorizer validates and compiles per-client authorization policies,
@@ -315,6 +362,19 @@ func (a *ClientAuthorizer) AllowTool(clientID, toolName string) bool {
 		return false
 	}
 	return p.allowsTool(trimmedTool)
+}
+
+// AuthorizeTool reports whether the authenticated client attached to ctx may invoke toolName.
+// When RBAC is disabled or no authenticated client_id is present, it returns true.
+func (a *ClientAuthorizer) AuthorizeTool(ctx context.Context, toolName string) bool {
+	if !a.Enabled() {
+		return true
+	}
+	clientID := OAuthClientIDFromContext(ctx)
+	if strings.TrimSpace(clientID) == "" {
+		return true
+	}
+	return a.AllowTool(clientID, toolName)
 }
 
 // HasProjectRestriction reports whether clientID has a per-client allowed_projects restriction

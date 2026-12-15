@@ -1,0 +1,920 @@
+package runtime
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const maxDevContainerConfigBytes = 1 << 20 // 1 MiB
+
+// ValidateDevContainerConfig statically validates a repository's
+// .devcontainer/devcontainer.json before it is handed to `@devcontainers/cli`.
+//
+// The devcontainer CLI runs on the control-plane host outside the Landlock
+// sandbox, so a malicious repository config could otherwise escape the sandbox
+// through host-side lifecycle hooks, privileged containers, or host bind mounts.
+func ValidateDevContainerConfig(workspaceFolder string) error {
+	folder := strings.TrimSpace(workspaceFolder)
+	if folder == "" {
+		return errors.New("workspace folder cannot be empty")
+	}
+	absFolder, err := filepath.Abs(folder)
+	if err != nil {
+		return fmt.Errorf("resolve devcontainer workspace folder %q: %w", folder, err)
+	}
+	resolvedFolder, err := filepath.EvalSymlinks(absFolder)
+	if err != nil {
+		return fmt.Errorf("resolve devcontainer workspace folder %q: %w", folder, err)
+	}
+
+	dcDir := filepath.Join(absFolder, ".devcontainer")
+	dcDirResolved, err := filepath.EvalSymlinks(dcDir)
+	if err != nil {
+		return fmt.Errorf("devcontainer config directory %q is missing or unresolvable: %w", dcDir, err)
+	}
+	if err := ensureStrictlyInside(resolvedFolder, dcDirResolved); err != nil {
+		return fmt.Errorf("devcontainer config directory %q escapes the workspace: %w", dcDir, err)
+	}
+	dcDirInfo, err := os.Stat(dcDirResolved)
+	if err != nil {
+		return fmt.Errorf("stat devcontainer config directory %q: %w", dcDir, err)
+	}
+	if !dcDirInfo.IsDir() {
+		return fmt.Errorf("devcontainer config path %q is not a directory", dcDir)
+	}
+
+	configPath := filepath.Join(dcDir, "devcontainer.json")
+	configResolved, err := filepath.EvalSymlinks(configPath)
+	if err != nil {
+		return fmt.Errorf("devcontainer config %q is missing or unresolvable: %w", configPath, err)
+	}
+	if err := ensureStrictlyInside(resolvedFolder, configResolved); err != nil {
+		return fmt.Errorf("devcontainer config %q escapes the workspace: %w", configPath, err)
+	}
+	configInfo, err := os.Stat(configResolved)
+	if err != nil {
+		return fmt.Errorf("stat devcontainer config %q: %w", configPath, err)
+	}
+	if !configInfo.Mode().IsRegular() {
+		return fmt.Errorf("devcontainer config %q is not a regular file", configPath)
+	}
+	if configInfo.Size() > maxDevContainerConfigBytes {
+		return fmt.Errorf("devcontainer config %q exceeds maximum allowed size of %d bytes", configPath, maxDevContainerConfigBytes)
+	}
+
+	raw, err := os.ReadFile(configResolved)
+	if err != nil {
+		return fmt.Errorf("read devcontainer config %q: %w", configPath, err)
+	}
+	if len(raw) > maxDevContainerConfigBytes {
+		return fmt.Errorf("devcontainer config %q exceeds maximum allowed size of %d bytes", configPath, maxDevContainerConfigBytes)
+	}
+
+	cleaned := stripJSONC(raw)
+	var cfg map[string]any
+	if err := json.Unmarshal(cleaned, &cfg); err != nil {
+		return fmt.Errorf("invalid devcontainer config %q: %w", configPath, err)
+	}
+	if cfg == nil {
+		return fmt.Errorf("invalid devcontainer config %q: expected a JSON object", configPath)
+	}
+
+	if err := validateInitializeCommand(cfg); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateDockerComposeFile(cfg); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateTopLevelSecurityFields(cfg); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateRunArgs(cfg["runArgs"], resolvedFolder); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateMounts(cfg["mounts"], resolvedFolder); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateWorkspaceMount(cfg["workspaceMount"], resolvedFolder); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateFeatures(cfg); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateBuildPaths(cfg, dcDirResolved, resolvedFolder); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	if err := validateLocalEnvReferences(cfg); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	return nil
+}
+
+func ensureStrictlyInside(root, target string) error {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return err
+	}
+	if rel == "." || rel == "" || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path %q is outside workspace root %q", target, root)
+	}
+	return nil
+}
+
+func validateInitializeCommand(cfg map[string]any) error {
+	value, ok := cfg["initializeCommand"]
+	if !ok || value == nil {
+		return nil
+	}
+	switch v := value.(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil
+		}
+	case []any:
+		if len(v) == 0 {
+			return nil
+		}
+	case map[string]any:
+		if len(v) == 0 {
+			return nil
+		}
+	}
+	return errors.New(`initializeCommand is forbidden because @devcontainers/cli executes it on the control-plane host outside the Landlock sandbox`)
+}
+
+// validateDockerComposeFile rejects configs that delegate container definitions to a
+// Docker Compose file. Compose files are loaded by @devcontainers/cli on the control-plane
+// host and can declare privileged containers, host bind mounts, and host-side overrides
+// that never pass through devcontainer.json validation.
+func validateDockerComposeFile(cfg map[string]any) error {
+	value, ok := cfg["dockerComposeFile"]
+	if !ok || value == nil {
+		return nil
+	}
+	present := true
+	switch v := value.(type) {
+	case string:
+		present = strings.TrimSpace(v) != ""
+	case []any:
+		present = len(v) > 0
+	case []string:
+		present = len(v) > 0
+	}
+	if !present {
+		return nil
+	}
+	return errors.New("dockerComposeFile is forbidden because Docker Compose files can specify privileged containers, host bind mounts, and host-side overrides outside devcontainer.json validation")
+}
+
+// validateTopLevelSecurityFields rejects Dev Container spec top-level container
+// privilege/capability/securityOpt properties that @devcontainers/cli translates
+// directly into docker run flags outside runArgs.
+func validateTopLevelSecurityFields(cfg map[string]any) error {
+	if rawPriv, ok := cfg["privileged"]; ok && rawPriv != nil {
+		if b, isBool := rawPriv.(bool); !isBool || b {
+			return errors.New("top-level privileged is forbidden (privileged container)")
+		}
+	}
+	if rawCapAdd, ok := cfg["capAdd"]; ok && rawCapAdd != nil {
+		list, ok := rawCapAdd.([]any)
+		if !ok || len(list) > 0 {
+			return errors.New("top-level capAdd is forbidden (adding Linux capabilities is denied by default)")
+		}
+	}
+	if rawSecOpt, ok := cfg["securityOpt"]; ok && rawSecOpt != nil {
+		list, ok := rawSecOpt.([]any)
+		if !ok {
+			return errors.New("top-level securityOpt must be an array of strings")
+		}
+		for i, item := range list {
+			s, ok := item.(string)
+			if !ok {
+				return fmt.Errorf("top-level securityOpt[%d] must be a string", i)
+			}
+			if isDangerousSecurityOpt(s) {
+				return fmt.Errorf("top-level securityOpt %q is forbidden (disables container isolation)", s)
+			}
+		}
+	}
+	return nil
+}
+
+func validateRunArgs(raw any, workspaceFolder string) error {
+	if raw == nil {
+		return nil
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return errors.New("runArgs must be an array of strings")
+	}
+	args := make([]string, 0, len(list))
+	for i, item := range list {
+		s, ok := item.(string)
+		if !ok {
+			return fmt.Errorf("runArgs[%d] must be a string", i)
+		}
+		args = append(args, s)
+	}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		lower := strings.ToLower(strings.TrimSpace(arg))
+		if lower == "" {
+			continue
+		}
+
+		name, value, hasValue, err := splitDockerFlag(arg)
+		if err != nil {
+			return err
+		}
+		if name == "" {
+			continue
+		}
+
+		switch name {
+		case "--privileged":
+			return fmt.Errorf("runArgs %q is forbidden (privileged container)", arg)
+		case "--pid", "--net", "--network", "--ipc", "--uts", "--userns", "--cgroupns":
+			if !hasValue {
+				if i+1 < len(args) {
+					value = args[i+1]
+					i++
+				}
+			}
+			valLower := strings.ToLower(strings.TrimSpace(value))
+			if valLower == "host" {
+				return fmt.Errorf("runArgs %q is forbidden (host namespace sharing)", arg)
+			}
+			if strings.HasPrefix(valLower, "container:") {
+				return fmt.Errorf("runArgs %q is forbidden (cross-container namespace sharing)", arg)
+			}
+		case "--device", "--device-cgroup-rule", "--gpus":
+			return fmt.Errorf("runArgs %q is forbidden (host device or GPU passthrough)", arg)
+		case "--env-file", "--cidfile", "--label-file":
+			return fmt.Errorf("runArgs %q is forbidden (host file path access outside workspace mount validation)", arg)
+		case "--volumes-from":
+			return fmt.Errorf("runArgs %q is forbidden (mounts volumes from another container)", arg)
+		case "--security-opt":
+			if !hasValue && i+1 < len(args) {
+				value = args[i+1]
+				i++
+			}
+			if isDangerousSecurityOpt(value) {
+				return fmt.Errorf("runArgs %q is forbidden (disables container isolation)", arg)
+			}
+		case "--cap-add":
+			if !hasValue && i+1 < len(args) {
+				value = args[i+1]
+				i++
+			}
+			if !isAllowedCapability(value) {
+				return fmt.Errorf("runArgs %q is forbidden (dangerous Linux capability: adding capabilities is denied by default)", arg)
+			}
+		case "-v", "--volume":
+			if !hasValue && i+1 < len(args) {
+				value = args[i+1]
+				i++
+			}
+			if err := validateVolumeArgument(value, workspaceFolder); err != nil {
+				return err
+			}
+		case "--mount":
+			if !hasValue && i+1 < len(args) {
+				value = args[i+1]
+				i++
+			}
+			if err := validateMountSpec(value, workspaceFolder); err != nil {
+				return err
+			}
+		case "-e", "-l", "-u", "-w", "-h", "-m", "-c", "-p", "-a":
+			if !hasValue && i+1 < len(args) {
+				i++
+			}
+		}
+	}
+	return nil
+}
+
+// splitDockerFlag parses a Docker runArgs flag token, including spf13/pflag short-option
+// clusters (e.g. "-dv", "-iv=/etc:/mnt", "-deFOO=bar"). Unknown or unparseable short
+// clusters fail closed so they cannot smuggle -v or other host-escape flags past validation.
+func splitDockerFlag(arg string) (name, value string, hasValue bool, err error) {
+	trimmed := strings.TrimSpace(arg)
+	if !strings.HasPrefix(trimmed, "-") || trimmed == "-" || trimmed == "--" {
+		return "", "", false, nil
+	}
+	if strings.HasPrefix(trimmed, "--") {
+		if idx := strings.IndexByte(trimmed, '='); idx >= 0 {
+			return strings.ToLower(trimmed[:idx]), trimmed[idx+1:], true, nil
+		}
+		return strings.ToLower(trimmed), "", false, nil
+	}
+
+	// Parse short-option cluster according to Docker/pflag rules:
+	// boolean flags (-d, -i, -t, -P) may precede another short flag in the same token,
+	// while value-taking short flags consume the remainder of the token (optional leading '=')
+	// or the following argument.
+	for j := 1; j < len(trimmed); j++ {
+		ch := trimmed[j]
+		switch ch {
+		case 'd', 'i', 't', 'P':
+			continue
+		case 'v':
+			rest := trimmed[j+1:]
+			if rest == "" {
+				return "-v", "", false, nil
+			}
+			if strings.HasPrefix(rest, "=") {
+				return "-v", rest[1:], true, nil
+			}
+			return "-v", rest, true, nil
+		case 'e', 'l', 'u', 'w', 'h', 'm', 'c', 'p', 'a':
+			rest := trimmed[j+1:]
+			if rest == "" {
+				return "-" + string(ch), "", false, nil
+			}
+			if strings.HasPrefix(rest, "=") {
+				return "-" + string(ch), rest[1:], true, nil
+			}
+			return "-" + string(ch), rest, true, nil
+		default:
+			return "", "", false, fmt.Errorf("runArgs %q contains unsupported or ambiguous short Docker flag '-%c'", arg, ch)
+		}
+	}
+	return "", "", false, nil
+}
+
+func isDangerousSecurityOpt(value string) bool {
+	lower := strings.ToLower(strings.TrimSpace(value))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "unconfined") ||
+		strings.Contains(lower, "label=disable") ||
+		strings.Contains(lower, "label:disable")
+}
+
+// isAllowedCapability enforces a default-deny policy on --cap-add in repo-controlled
+// devcontainer.json so dangerous capabilities (SYS_ADMIN, MKNOD, SYS_RAWIO, BPF, PERFMON,
+// etc.) cannot be granted by untrusted repositories.
+func isAllowedCapability(value string) bool {
+	return strings.TrimSpace(value) == ""
+}
+
+func validateVolumeArgument(value, workspaceFolder string) error {
+	spec := strings.TrimSpace(value)
+	if spec == "" {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(spec), "docker.sock") {
+		return fmt.Errorf("runArgs volume %q is forbidden (Docker socket access)", value)
+	}
+	source := volumeSource(spec)
+	if source == "" || !isHostPathLike(source) {
+		return nil
+	}
+	return ensureMountSourceInsideWorkspace(source, workspaceFolder, "runArgs volume")
+}
+
+func validateMountSpec(value, workspaceFolder string) error {
+	spec := strings.TrimSpace(value)
+	if spec == "" {
+		return nil
+	}
+	lower := strings.ToLower(spec)
+	if strings.Contains(lower, "docker.sock") {
+		return fmt.Errorf("runArgs mount %q is forbidden (Docker socket access)", value)
+	}
+	if strings.Contains(spec, "=") {
+		return validateMountFields(parseCommaFields(spec), workspaceFolder, "runArgs mount")
+	}
+	source := volumeSource(spec)
+	if source == "" || !isHostPathLike(source) {
+		return nil
+	}
+	return ensureMountSourceInsideWorkspace(source, workspaceFolder, "runArgs mount")
+}
+
+func validateMounts(raw any, workspaceFolder string) error {
+	if raw == nil {
+		return nil
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return errors.New("mounts must be an array of strings or objects")
+	}
+	for i, item := range list {
+		switch v := item.(type) {
+		case string:
+			if err := validateMountString(v, workspaceFolder); err != nil {
+				return fmt.Errorf("mounts[%d]: %w", i, err)
+			}
+		case map[string]any:
+			fields := make(map[string]string, len(v))
+			for key, rawVal := range v {
+				if s, ok := rawVal.(string); ok {
+					fields[strings.ToLower(strings.TrimSpace(key))] = strings.TrimSpace(s)
+				}
+			}
+			if err := validateMountFields(fields, workspaceFolder, "mounts entry"); err != nil {
+				return fmt.Errorf("mounts[%d]: %w", i, err)
+			}
+		default:
+			return fmt.Errorf("mounts[%d] must be a string or object", i)
+		}
+	}
+	return nil
+}
+
+func validateWorkspaceMount(raw any, workspaceFolder string) error {
+	if raw == nil {
+		return nil
+	}
+	spec, ok := raw.(string)
+	if !ok {
+		return errors.New("workspaceMount must be a string")
+	}
+	if err := validateMountString(spec, workspaceFolder); err != nil {
+		return fmt.Errorf("workspaceMount: %w", err)
+	}
+	return nil
+}
+
+func validateBuildPaths(cfg map[string]any, dcDirResolved, workspaceFolder string) error {
+	checkRelPath := func(raw any, field string) error {
+		if raw == nil {
+			return nil
+		}
+		s, ok := raw.(string)
+		if !ok {
+			return fmt.Errorf("%s must be a string", field)
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil
+		}
+		if strings.Contains(s, "$") {
+			return fmt.Errorf("%s %q must not use dynamic environment-variable paths", field, s)
+		}
+		var candidate string
+		if filepath.IsAbs(s) {
+			candidate = filepath.Clean(s)
+		} else {
+			candidate = filepath.Clean(filepath.Join(dcDirResolved, filepath.FromSlash(s)))
+		}
+		resolved := evalSymlinksBestEffort(candidate)
+		rel, err := filepath.Rel(workspaceFolder, resolved)
+		if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("%s %q resolves outside workspace root %q", field, s, workspaceFolder)
+		}
+		return nil
+	}
+
+	if err := checkRelPath(cfg["dockerFile"], "dockerFile"); err != nil {
+		return err
+	}
+	if err := checkRelPath(cfg["context"], "context"); err != nil {
+		return err
+	}
+	if rawBuild, ok := cfg["build"]; ok && rawBuild != nil {
+		buildMap, ok := rawBuild.(map[string]any)
+		if !ok {
+			return errors.New("build must be an object")
+		}
+		if err := checkRelPath(buildMap["dockerfile"], "build.dockerfile"); err != nil {
+			return err
+		}
+		if err := checkRelPath(buildMap["dockerFile"], "build.dockerFile"); err != nil {
+			return err
+		}
+		if err := checkRelPath(buildMap["context"], "build.context"); err != nil {
+			return err
+		}
+		if rawOpts, hasOpts := buildMap["options"]; hasOpts && rawOpts != nil {
+			switch v := rawOpts.(type) {
+			case []any:
+				if len(v) > 0 {
+					return errors.New("build.options is forbidden because arbitrary docker build flags (such as --network=host or --output) can bypass isolation or write outside the workspace")
+				}
+			default:
+				return errors.New("build.options is forbidden because arbitrary docker build flags can bypass isolation")
+			}
+		}
+	}
+	return nil
+}
+
+// validateFeatures rejects non-empty Dev Container features declarations because feature
+// metadata (devcontainer-feature.json) can inject privileged containers, capAdd,
+// securityOpt, or host mounts outside devcontainer.json static validation.
+func validateFeatures(cfg map[string]any) error {
+	value, ok := cfg["features"]
+	if !ok || value == nil {
+		return nil
+	}
+	if m, ok := value.(map[string]any); ok && len(m) == 0 {
+		return nil
+	}
+	return errors.New("features is forbidden because Dev Container features can declare privileged containers, extra capabilities, securityOpt, or host bind mounts outside devcontainer.json validation")
+}
+
+// validateLocalEnvReferences walks all string values in devcontainer.json and rejects
+// ${localEnv:VAR} references to any environment variable outside the strict DevContainer
+// allowlist, preventing malicious repos from copying host secrets into the container.
+func validateLocalEnvReferences(v any) error {
+	switch node := v.(type) {
+	case string:
+		return checkLocalEnvInString(node)
+	case []any:
+		for _, item := range node {
+			if err := validateLocalEnvReferences(item); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for _, val := range node {
+			if err := validateLocalEnvReferences(val); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkLocalEnvInString(s string) error {
+	const prefix = "${localEnv:"
+	rest := s
+	for {
+		idx := strings.Index(rest, prefix)
+		if idx < 0 {
+			return nil
+		}
+		rest = rest[idx+len(prefix):]
+		depth := 1
+		end := -1
+		for i := 0; i < len(rest); i++ {
+			if rest[i] == '$' && i+1 < len(rest) && rest[i+1] == '{' {
+				depth++
+				i++
+				continue
+			}
+			if rest[i] == '}' {
+				depth--
+				if depth == 0 {
+					end = i
+					break
+				}
+			}
+		}
+		if end < 0 {
+			return errors.New("malformed ${localEnv:...} reference in devcontainer.json")
+		}
+		expr := rest[:end]
+		rest = rest[end+1:]
+		varName := expr
+		defaultVal := ""
+		if colon := strings.IndexByte(expr, ':'); colon >= 0 {
+			varName = expr[:colon]
+			defaultVal = expr[colon+1:]
+		}
+		varName = strings.TrimSpace(varName)
+		if varName == "" || !isAllowedLocalEnvRef(strings.ToUpper(varName)) {
+			return fmt.Errorf("${localEnv:%s} references a non-allowlisted host environment variable", varName)
+		}
+		if defaultVal != "" {
+			if err := checkLocalEnvInString(defaultVal); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func validateMountString(spec, workspaceFolder string) error {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(trimmed), "docker.sock") {
+		return fmt.Errorf("mount %q is forbidden (Docker socket access)", spec)
+	}
+	if strings.Contains(trimmed, "=") {
+		return validateMountFields(parseCommaFields(trimmed), workspaceFolder, "mount")
+	}
+	source := volumeSource(trimmed)
+	if source == "" || !isHostPathLike(source) {
+		return nil
+	}
+	return ensureMountSourceInsideWorkspace(source, workspaceFolder, "mount")
+}
+
+func validateMountFields(fields map[string]string, workspaceFolder, label string) error {
+	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
+	source := strings.TrimSpace(fields["source"])
+	if source == "" {
+		source = strings.TrimSpace(fields["src"])
+	}
+	if source == "" {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(source), "docker.sock") {
+		return fmt.Errorf("%s %q is forbidden (Docker socket access)", label, source)
+	}
+	// Named volumes are safe: they are managed by Docker rather than bind-mounted
+	// from the host.
+	if mountType == "volume" && !isHostPathLike(source) {
+		return nil
+	}
+	if mountType == "bind" || isHostPathLike(source) {
+		return ensureMountSourceInsideWorkspace(source, workspaceFolder, label)
+	}
+	return nil
+}
+
+func parseCommaFields(spec string) map[string]string {
+	fields := make(map[string]string)
+	for _, part := range strings.Split(spec, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		idx := strings.IndexByte(part, '=')
+		if idx < 0 {
+			fields[strings.ToLower(part)] = ""
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(part[:idx]))
+		val := strings.TrimSpace(part[idx+1:])
+		fields[key] = val
+	}
+	return fields
+}
+
+func volumeSource(spec string) string {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, ":")
+	if len(parts) < 2 {
+		return ""
+	}
+	return strings.TrimSpace(parts[0])
+}
+
+func isHostPathLike(source string) bool {
+	s := strings.TrimSpace(source)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") {
+		return true
+	}
+	if strings.Contains(s, "$") {
+		return true
+	}
+	return false
+}
+
+func ensureMountSourceInsideWorkspace(source, workspaceFolder, label string) error {
+	resolved, err := resolveMountHostPath(source, workspaceFolder)
+	if err != nil {
+		return fmt.Errorf("%s source %q is not a safe host path: %w", label, source, err)
+	}
+	rel, err := filepath.Rel(workspaceFolder, resolved)
+	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%s source %q is outside the workspace root %q", label, source, workspaceFolder)
+	}
+	return nil
+}
+
+func resolveMountHostPath(source, workspaceFolder string) (string, error) {
+	s := strings.TrimSpace(source)
+	if s == "" {
+		return "", errors.New("empty source")
+	}
+	switch {
+	case strings.HasPrefix(s, "${localWorkspaceFolder}"):
+		rest := strings.TrimPrefix(s, "${localWorkspaceFolder}")
+		if rest != "" && !strings.HasPrefix(rest, "/") {
+			return "", errors.New("${localWorkspaceFolder} must be followed by '/' or end of path")
+		}
+		if strings.Contains(rest, "$") {
+			return "", errors.New("dynamic environment-variable host paths are not allowed")
+		}
+		rest = strings.TrimPrefix(rest, "/")
+		return evalSymlinksBestEffort(filepath.Join(workspaceFolder, filepath.FromSlash(rest))), nil
+	case strings.HasPrefix(s, "${workspaceFolder}"):
+		rest := strings.TrimPrefix(s, "${workspaceFolder}")
+		if rest != "" && !strings.HasPrefix(rest, "/") {
+			return "", errors.New("${workspaceFolder} must be followed by '/' or end of path")
+		}
+		if strings.Contains(rest, "$") {
+			return "", errors.New("dynamic environment-variable host paths are not allowed")
+		}
+		rest = strings.TrimPrefix(rest, "/")
+		return evalSymlinksBestEffort(filepath.Join(workspaceFolder, filepath.FromSlash(rest))), nil
+	case strings.Contains(s, "$"):
+		return "", errors.New("dynamic environment-variable host paths are not allowed")
+	case strings.HasPrefix(s, "~"):
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		s = filepath.Join(home, strings.TrimPrefix(s, "~"))
+	}
+	if !filepath.IsAbs(s) {
+		s = filepath.Join(workspaceFolder, s)
+	}
+	return evalSymlinksBestEffort(filepath.Clean(s)), nil
+}
+
+// evalSymlinksBestEffort resolves symlinks in the longest existing prefix of path
+// so non-existent bind-mount targets can still be checked for containment.
+func evalSymlinksBestEffort(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	prefix := path
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(prefix)
+		if parent == prefix {
+			break
+		}
+		suffix = append(suffix, filepath.Base(prefix))
+		prefix = parent
+	}
+	return path
+}
+
+// stripJSONC removes // line comments, /* ... */ block comments, and trailing
+// commas while preserving JSON string literals.
+func stripJSONC(raw []byte) []byte {
+	return stripTrailingCommas(stripJSONComments(raw))
+}
+
+func stripJSONComments(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	inString := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inString {
+			out = append(out, c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			out = append(out, c)
+			continue
+		}
+		if c == '/' && i+1 < len(raw) {
+			switch raw[i+1] {
+			case '/':
+				for i < len(raw) && raw[i] != '\n' {
+					i++
+				}
+				if i < len(raw) {
+					out = append(out, raw[i])
+				}
+				continue
+			case '*':
+				i += 2
+				for i+1 < len(raw) && (raw[i] != '*' || raw[i+1] != '/') {
+					i++
+				}
+				i++ // skip the closing '/', the loop increment advances past it
+				continue
+			}
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func stripTrailingCommas(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	inString := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inString {
+			out = append(out, c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			out = append(out, c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(raw) && isJSONWhitespace(raw[j]) {
+				j++
+			}
+			if j < len(raw) && (raw[j] == '}' || raw[j] == ']') {
+				continue
+			}
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func isJSONWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// SanitizeDevContainerEnv returns a copy of env retaining ONLY a strict allowlist of
+// non-sensitive variables required by the `devcontainer` and `docker` CLIs. Any control-plane
+// secrets, DOCKER_AUTH_CONFIG, or arbitrary host environment variables are stripped so they
+// cannot be inherited or exfiltrated via ${localEnv:...} in repo-controlled configs.
+func SanitizeDevContainerEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		upper := strings.ToUpper(entry[:eq])
+		if isAllowedDevContainerEnv(upper) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// isAllowedLocalEnvRef defines the strict subset of non-secret host environment variables
+// that untrusted repository devcontainer.json files may reference via ${localEnv:VAR}.
+// Proxy variables (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/FTP_PROXY, which may embed user:pass@
+// credentials) and Docker connection variables are intentionally excluded here even though
+// they are passed to the devcontainer/docker CLI process itself by SanitizeDevContainerEnv.
+func isAllowedLocalEnvRef(upperName string) bool {
+	switch upperName {
+	case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP",
+		"LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CI":
+		return true
+	}
+	if strings.HasPrefix(upperName, "LC_") {
+		return true
+	}
+	if strings.HasPrefix(upperName, "XDG_") {
+		for _, kw := range []string{"TOKEN", "SECRET", "KEY", "PASS", "CRED", "AUTH"} {
+			if strings.Contains(upperName, kw) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isAllowedDevContainerEnv(upperName string) bool {
+	if upperName == "DOCKER_AUTH_CONFIG" {
+		return false
+	}
+	switch upperName {
+	case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP",
+		"LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CI",
+		"DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_CONFIG",
+		"DOCKER_BUILDKIT", "COMPOSE_DOCKER_CLI_BUILD",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY":
+		return true
+	}
+	if strings.HasPrefix(upperName, "LC_") {
+		return true
+	}
+	if strings.HasPrefix(upperName, "XDG_") {
+		for _, kw := range []string{"TOKEN", "SECRET", "KEY", "PASS", "CRED", "AUTH"} {
+			if strings.Contains(upperName, kw) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}

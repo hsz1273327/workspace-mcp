@@ -1,6 +1,7 @@
 package security
 
 import (
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -14,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -525,5 +527,208 @@ func TestCleanTerminalOutput(t *testing.T) {
 	want := "Cloning into 'repo'...\nReceiving objects: 100% (100/100), done.\nResolving deltas: 100%, done.\n"
 	if got != want {
 		t.Fatalf("CleanTerminalOutput mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestJWKSUnknownKidRefreshCooldown(t *testing.T) {
+	var fetches atomic.Int32
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	defer jwksSrv.Close()
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	verifier, err := NewOAuthVerifier(OAuthOptions{
+		PublicURL:           "https://mcp.example.com",
+		Issuer:              "https://idp.example.com",
+		JWKSURL:             jwksSrv.URL,
+		Audience:            "test-aud",
+		AllowedSubjects:     []string{"user-1"},
+		JWKSRefreshInterval: time.Minute,
+		HTTPClient:          jwksSrv.Client(),
+		Now:                 func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewOAuthVerifier: %v", err)
+	}
+
+	for i := 0; i < 10; i++ {
+		_, err := verifier.getKey(context.Background(), "unknown-kid-"+strconv.Itoa(i))
+		if err == nil {
+			t.Fatalf("expected error for unknown kid")
+		}
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 JWKS fetch within cooldown window, got %d", got)
+	}
+}
+
+func TestOAuthOpaqueTokenRateLimit(t *testing.T) {
+	var userInfoCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tokeninfo", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"aud": "https://mcp.example.com", "sub": "user-1"})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, _ *http.Request) {
+		userInfoCalls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	idp := httptest.NewServer(mux)
+	defer idp.Close()
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	verifier, err := NewOAuthVerifier(OAuthOptions{
+		PublicURL:       "https://mcp.example.com",
+		Issuer:          "https://idp.example.com",
+		Audience:        "https://mcp.example.com",
+		UserInfoURL:     idp.URL + "/userinfo",
+		TokenInfoURL:    idp.URL + "/tokeninfo",
+		OpaqueTokenMode: "userinfo",
+		AllowedSubjects: []string{"user-1"},
+		HTTPClient:      idp.Client(),
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewOAuthVerifier: %v", err)
+	}
+
+	h := verifier.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for i := 0; i < opaqueRateLimitPerWindow; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		req.RemoteAddr = "203.0.113.10:12345"
+		req.Header.Set("Authorization", "Bearer opaque-token-"+strconv.Itoa(i))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("request %d: expected 401, got %d", i, rec.Code)
+		}
+	}
+	// Next uncached opaque token from same IP must be rate-limited (429) without calling IdP.
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.RemoteAddr = "203.0.113.10:12345"
+	req.Header.Set("Authorization", "Bearer opaque-token-overflow")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests on overflow, got %d", rec.Code)
+	}
+	if got := userInfoCalls.Load(); got != opaqueRateLimitPerWindow {
+		t.Fatalf("expected IdP calls capped at %d, got %d", opaqueRateLimitPerWindow, got)
+	}
+}
+
+func TestOAuthOpaqueRateLimitRespectsTrustedProxiesAndMultiAuth(t *testing.T) {
+	var userInfoCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tokeninfo", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"aud": "https://mcp.example.com", "sub": "user-1"})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, _ *http.Request) {
+		userInfoCalls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	idp := httptest.NewServer(mux)
+	defer idp.Close()
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	verifier, err := NewOAuthVerifier(OAuthOptions{
+		PublicURL:       "https://mcp.example.com",
+		Issuer:          "https://idp.example.com",
+		Audience:        "https://mcp.example.com",
+		UserInfoURL:     idp.URL + "/userinfo",
+		TokenInfoURL:    idp.URL + "/tokeninfo",
+		OpaqueTokenMode: "userinfo",
+		AllowedSubjects: []string{"user-1"},
+		TrustedProxies:  []string{"172.16.0.0/12"},
+		ClientIPHeader:  "CF-Connecting-IP",
+		HTTPClient:      idp.Client(),
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewOAuthVerifier: %v", err)
+	}
+
+	cf, err := NewCFJWTVerifier(AuthOptions{LocalDevBypass: true})
+	if err != nil {
+		t.Fatalf("NewCFJWTVerifier: %v", err)
+	}
+	multi, err := NewMultiAuthVerifier(cf, verifier)
+	if err != nil {
+		t.Fatalf("NewMultiAuthVerifier: %v", err)
+	}
+
+	h := multi.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Exhaust bucket for client A behind trusted proxy 172.18.0.2.
+	for i := 0; i < opaqueRateLimitPerWindow; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		req.RemoteAddr = "172.18.0.2:44321"
+		req.Header.Set("CF-Connecting-IP", "198.51.100.1")
+		req.Header.Set("Authorization", "Bearer opaque-a-"+strconv.Itoa(i))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("client A request %d: expected 401, got %d", i, rec.Code)
+		}
+	}
+	// Client A overflow -> 429.
+	reqOverflow := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	reqOverflow.RemoteAddr = "172.18.0.2:44322"
+	reqOverflow.Header.Set("CF-Connecting-IP", "198.51.100.1")
+	reqOverflow.Header.Set("Authorization", "Bearer opaque-a-overflow")
+	recOverflow := httptest.NewRecorder()
+	h.ServeHTTP(recOverflow, reqOverflow)
+	if recOverflow.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for client A overflow, got %d", recOverflow.Code)
+	}
+
+	// Client B behind the same trusted proxy must have its own bucket (gets 401, not 429).
+	reqB := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	reqB.RemoteAddr = "172.18.0.2:44323"
+	reqB.Header.Set("CF-Connecting-IP", "198.51.100.2")
+	reqB.Header.Set("Authorization", "Bearer opaque-b-0")
+	recB := httptest.NewRecorder()
+	h.ServeHTTP(recB, reqB)
+	if recB.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for independent client B behind trusted proxy, got %d", recB.Code)
+	}
+	if got := userInfoCalls.Load(); got != opaqueRateLimitPerWindow+1 {
+		t.Fatalf("expected %d IdP calls, got %d", opaqueRateLimitPerWindow+1, got)
+	}
+}
+
+func TestPathGuardRejectsReservedReviewWorktree(t *testing.T) {
+	root := t.TempDir()
+	reviewDir := filepath.Join(root, reviewWorktreeDirName, "rev-1")
+	if err := os.MkdirAll(reviewDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reviewDir, "secret.txt"), []byte("isolated review snapshot"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+
+	for _, target := range []string{
+		filepath.Join(reviewDir, "secret.txt"),
+		reviewWorktreeDirName + "/rev-1/secret.txt",
+		reviewWorktreeDirName,
+	} {
+		if _, err := guard.Resolve(target); err == nil || !strings.Contains(err.Error(), "reserved review worktree") {
+			t.Fatalf("expected Resolve(%q) to reject reserved review worktree, got: %v", target, err)
+		}
+	}
+	if got := guard.ProjectID(filepath.Join(reviewDir, "secret.txt")); got != "" {
+		t.Fatalf("expected ProjectID inside review worktree to be empty, got %q", got)
 	}
 }

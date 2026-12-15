@@ -38,7 +38,9 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 
 	deps.Config.Server.AllowedHosts = []string{"mcp.example.com"}
 	deps.Config.Auth.LocalDevBypass = false
-	deps.Config.Auth.Mode = "both"
+	// Per-client RBAC is only valid with auth.mode=oauth + builtin provider; Cloudflare
+	// Access tokens carry no built-in client_id and are covered by config validation.
+	deps.Config.Auth.Mode = "oauth"
 	deps.Config.Auth.CloudflareAccess = config.CloudflareAccessConfig{
 		TeamDomain: "https://team.cloudflareaccess.com",
 		Audience:   "cf-aud",
@@ -334,5 +336,34 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 	})
 	if err == nil && (deniedBash == nil || !deniedBash.IsError) {
 		t.Fatalf("expected dev-b run_bash on repo-a to be denied, got res=%+v", deniedBash)
+	}
+}
+
+func TestResolveAuthorizerAllowedToolsSharedSpaceWriteGating(t *testing.T) {
+	deps := newTestDeps(t, false)
+	deps.Config.Auth.LocalDevBypass = false
+	deps.Config.Auth.Mode = "oauth"
+	deps.Config.Auth.OAuth.Provider = "builtin"
+	deps.Config.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
+		"explicit-without-flag": {
+			AllowedTools: []string{"list_inbox", "export_asset", "sync_outbox"},
+		},
+		"explicit-with-flag": {
+			AllowedTools:          []string{"list_inbox", "export_asset"},
+			AllowSharedSpaceWrite: true,
+		},
+	}
+	authz, err := resolveAuthorizer(deps)
+	if err != nil {
+		t.Fatalf("resolveAuthorizer: %v", err)
+	}
+	if authz.AllowTool("explicit-without-flag", "export_asset") || authz.AllowTool("explicit-without-flag", "sync_outbox") {
+		t.Fatal("expected allowed_tools export_asset/sync_outbox denied without allow_shared_space_write")
+	}
+	if !authz.AllowTool("explicit-without-flag", "list_inbox") {
+		t.Fatal("expected ordinary allowed_tools entry to remain allowed")
+	}
+	if !authz.AllowTool("explicit-with-flag", "export_asset") {
+		t.Fatal("expected export_asset allowed with allow_shared_space_write=true")
 	}
 }

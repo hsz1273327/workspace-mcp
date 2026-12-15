@@ -31,20 +31,21 @@ const (
 	// MinRecommendedPasswordRunes is the recommended minimum length for admin/dashboard passwords.
 	MinRecommendedPasswordRunes = 12
 
-	builtinOAuthSubject       = "owner"
-	builtinAuthCodeTTL        = 60 * time.Second
-	builtinCSRFTokenBytes     = 32
-	builtinTokenBytes         = 32
-	builtinCSRFCookieName     = "workspace_mcp_oauth_csrf"
-	builtinMaxFormBytes       = 16 * 1024
-	builtinMaxCodes           = 128
-	builtinMaxRefresh         = 64
-	builtinMaxRateLimitIPs    = 1024
-	builtinRateLimitMax       = 10
-	builtinGlobalRateLimitMax = 100
-	builtinTokenRateLimitMax  = 20
-	builtinRateLimitWindow    = 15 * time.Minute
-	builtinClockSkew          = time.Minute
+	builtinOAuthSubject          = "owner"
+	builtinAuthCodeTTL           = 60 * time.Second
+	builtinCSRFTokenBytes        = 32
+	builtinTokenBytes            = 32
+	builtinCSRFCookieName        = "workspace_mcp_oauth_csrf"
+	builtinMaxFormBytes          = 16 * 1024
+	builtinMaxCodes              = 128
+	builtinMaxRefresh            = 64
+	builtinMaxRateLimitIPs       = 1024
+	builtinRateLimitMax          = 10
+	builtinGlobalRateLimitMax    = 100
+	builtinGlobalRateLimitWindow = time.Minute
+	builtinTokenRateLimitMax     = 20
+	builtinRateLimitWindow       = 15 * time.Minute
+	builtinClockSkew             = time.Minute
 )
 
 type oauthClientIDContextKey struct{}
@@ -186,6 +187,9 @@ type BuiltinOAuthServer struct {
 	failedLogins       map[string][]time.Time        // keyed by client IP
 	globalFailedLogins []time.Time                   // global failed login timestamps across all IPs
 	failedTokenReqs    map[string][]time.Time        // keyed by client IP for /oauth/token failures
+
+	dashboardMu          sync.Mutex
+	revokedDashboardJTIs map[string]int64 // dashboard session jti -> exp unix timestamp
 }
 
 type authorizeTemplateData struct {
@@ -389,6 +393,8 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 		refreshTokens:    make(map[string]refreshTokenRecord),
 		failedLogins:     make(map[string][]time.Time),
 		failedTokenReqs:  make(map[string][]time.Time),
+
+		revokedDashboardJTIs: make(map[string]int64),
 	}
 
 	if srv.stateFile != "" {
@@ -533,7 +539,7 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 	}
 
 	csrfCookie, err := r.Cookie(builtinCSRFCookieName)
-	if err != nil || csrfForm == "" || subtle.ConstantTimeCompare([]byte(csrfCookie.Value), []byte(csrfForm)) != 1 {
+	if err != nil || csrfForm == "" || !constantTimeSecretEqual(csrfCookie.Value, csrfForm) {
 		newCSRF, _ := s.issueCSRFCookie(w)
 		s.renderAuthorizePage(w, http.StatusForbidden, authorizeTemplateData{
 			ClientID:            clientID,
@@ -596,6 +602,11 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	target, err := url.Parse(redirectURI)
+	if err != nil {
+		http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
+		return
+	}
 	now := s.nowFunc()
 	s.mu.Lock()
 	s.pruneExpiredCodesLocked(now)
@@ -612,12 +623,6 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 		ExpiresAt:     now.Add(builtinAuthCodeTTL),
 	}
 	s.mu.Unlock()
-
-	target, err := url.Parse(redirectURI)
-	if err != nil {
-		http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
-		return
-	}
 	qp := target.Query()
 	qp.Set("code", code)
 	if state != "" {
@@ -696,7 +701,7 @@ func (s *BuiltinOAuthServer) hasConfidentialClient() bool {
 func (s *BuiltinOAuthServer) findClient(clientID string) *registeredOAuthClient {
 	var matched *registeredOAuthClient
 	for _, c := range s.clients {
-		if subtle.ConstantTimeCompare([]byte(clientID), []byte(c.clientID)) == 1 {
+		if constantTimeSecretEqual(clientID, c.clientID) {
 			matched = c
 		}
 	}
@@ -731,7 +736,7 @@ func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, e
 		if client == nil {
 			return "", errors.New("invalid client credentials")
 		}
-		if formID != "" && subtle.ConstantTimeCompare([]byte(formID), []byte(client.clientID)) != 1 {
+		if formID != "" && !constantTimeSecretEqual(formID, client.clientID) {
 			return "", errors.New("invalid client credentials")
 		}
 		if client.clientSecret != "" && !matchBasicCredential(basicPass, client.clientSecret) {
@@ -745,7 +750,7 @@ func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, e
 		return "", errors.New("invalid client credentials")
 	}
 	if client.clientSecret != "" {
-		if subtle.ConstantTimeCompare([]byte(formSecret), []byte(client.clientSecret)) != 1 {
+		if !constantTimeSecretEqual(formSecret, client.clientSecret) {
 			return "", errors.New("invalid client credentials")
 		}
 	}
@@ -754,11 +759,19 @@ func (s *BuiltinOAuthServer) authenticateTokenClient(r *http.Request) (string, e
 
 func matchBasicCredential(raw, expected string) bool {
 	if decoded, err := url.QueryUnescape(raw); err == nil {
-		if subtle.ConstantTimeCompare([]byte(decoded), []byte(expected)) == 1 {
+		if constantTimeSecretEqual(decoded, expected) {
 			return true
 		}
 	}
-	return subtle.ConstantTimeCompare([]byte(raw), []byte(expected)) == 1
+	return constantTimeSecretEqual(raw, expected)
+}
+
+// constantTimeSecretEqual compares arbitrary-length secret strings via fixed-size
+// SHA-256 digests so unequal input lengths do not leak through ConstantTimeCompare timing.
+func constantTimeSecretEqual(a, b string) bool {
+	ah := sha256.Sum256([]byte(a))
+	bh := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ah[:], bh[:]) == 1
 }
 
 func (s *BuiltinOAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, clientID string) bool {
@@ -812,6 +825,7 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 	tokenHash := hashTokenHex(rawRefresh)
 	now := s.nowFunc()
 
+	var persistErr error
 	s.mu.Lock()
 	rec, ok := s.refreshTokens[tokenHash]
 	if ok {
@@ -821,13 +835,18 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 	s.pruneExpiredRefreshLocked(now)
 	if ok && s.stateFile != "" {
 		if err := s.saveStateFileLocked(); err != nil {
-			slog.Warn("failed to persist built-in oauth state_file after rotation", "path", s.stateFile, "error", err)
+			persistErr = err
+			slog.Error("failed to persist built-in oauth state_file after rotation", "path", s.stateFile, "error", err)
 		}
 	}
 	s.mu.Unlock()
 
 	if !ok || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
+		return false
+	}
+	if persistErr != nil {
+		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to persist refresh token rotation")
 		return false
 	}
 
@@ -861,7 +880,11 @@ func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, sco
 	}
 	if s.stateFile != "" {
 		if err := s.saveStateFileLocked(); err != nil {
-			slog.Warn("failed to persist built-in oauth state_file", "path", s.stateFile, "error", err)
+			delete(s.refreshTokens, refreshHash)
+			s.mu.Unlock()
+			slog.Error("failed to persist built-in oauth state_file", "path", s.stateFile, "error", err)
+			writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to persist issued refresh token")
+			return
 		}
 	}
 	s.mu.Unlock()
@@ -1010,11 +1033,11 @@ func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 
 func (s *BuiltinOAuthServer) validateAuthorizeBaseParams(clientID, redirectURI string) error {
 	client := s.findClient(clientID)
-	if client == nil {
-		return errors.New("invalid client_id")
-	}
-	if !client.isRedirectURIAllowed(redirectURI) {
-		return errors.New("redirect_uri is not allowed for this client_id")
+	if client == nil || !client.isRedirectURIAllowed(redirectURI) {
+		// Unauthenticated callers must not be able to enumerate valid client_id
+		// values by distinguishing an unknown client_id from a disallowed
+		// redirect_uri.
+		return errors.New("invalid client_id or redirect_uri")
 	}
 	return nil
 }
@@ -1121,10 +1144,11 @@ func (s *BuiltinOAuthServer) renderAuthorizePage(w http.ResponseWriter, status i
 
 func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
 	now := s.nowFunc()
+	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, cutoff)
+	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, globalCutoff)
 	if len(s.globalFailedLogins) >= builtinGlobalRateLimitMax {
 		return true
 	}
@@ -1139,10 +1163,11 @@ func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
 
 func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {
 	now := s.nowFunc()
+	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, cutoff)
+	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, globalCutoff)
 	if len(s.globalFailedLogins) < builtinGlobalRateLimitMax {
 		s.globalFailedLogins = append(s.globalFailedLogins, now)
 	}
@@ -1152,6 +1177,9 @@ func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {
 func (s *BuiltinOAuthServer) clearFailedLogins(ip string) {
 	s.mu.Lock()
 	delete(s.failedLogins, ip)
+	// A legitimate successful authentication must immediately reset any residual
+	// distributed global failure count instead of leaving an admin blackout in place.
+	s.globalFailedLogins = nil
 	s.mu.Unlock()
 }
 
@@ -1338,7 +1366,7 @@ func (s *BuiltinOAuthServer) saveStateFileLocked() error {
 func verifyPKCES256(verifier, expectedChallenge string) bool {
 	sum := sha256.Sum256([]byte(verifier))
 	computed := base64.RawURLEncoding.EncodeToString(sum[:])
-	return subtle.ConstantTimeCompare([]byte(computed), []byte(expectedChallenge)) == 1
+	return constantTimeSecretEqual(computed, expectedChallenge)
 }
 
 // verifyPassword validates candidate against configured adminPassword in constant time.
@@ -1354,7 +1382,8 @@ func verifyPassword(candidate, configured string) bool {
 			return false
 		}
 		iter, err := strconv.Atoi(parts[0])
-		if err != nil || iter < 10000 || iter > 2000000 {
+		// Upper bound caps CPU cost for attacker-supplied or misconfigured hashes (DoS).
+		if err != nil || iter < 10000 || iter > 600000 {
 			return false
 		}
 		salt, err := base64.RawURLEncoding.DecodeString(parts[1])
@@ -1379,7 +1408,7 @@ func verifyPassword(candidate, configured string) bool {
 		return subtle.ConstantTimeCompare(sum[:], expectedBytes) == 1
 	}
 
-	return subtle.ConstantTimeCompare([]byte(candidate), []byte(configured)) == 1
+	return constantTimeSecretEqual(candidate, configured)
 }
 
 // pbkdf2SHA256 implements RFC 2898 PBKDF2-HMAC-SHA256 using only Go stdlib.

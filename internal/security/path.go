@@ -5,21 +5,30 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 )
 
-const workspaceAliasPrefix = "ws_"
+const (
+	workspaceAliasPrefix = "ws_"
+	// ReviewWorktreeDirName is the reserved hidden directory under workspace.root used by
+	// review_code for isolated detached git worktrees. It must never be reachable through
+	// PathGuard so MCP clients cannot read/list committed review snapshots.
+	ReviewWorktreeDirName = ".workspace-mcp-review"
+	reviewWorktreeDirName = ReviewWorktreeDirName
+)
 
 // PathGuard confines all filesystem and working-directory operations inside a workspace root
 // organized under the canonical <host>/<owner>/<repo> directory layout.
 type PathGuard struct {
-	root            string
-	allowedProjects []string
-	aliasMu         sync.RWMutex
-	aliasCache      map[string]string
+	root             string
+	allowedProjects  []string
+	aliasMu          sync.RWMutex
+	aliasCache       map[string]string
+	ambiguousAliases map[string]struct{}
 }
 
 // NewPathGuard constructs a PathGuard rooted at root, optionally restricted to allowedProjects.
@@ -55,9 +64,10 @@ func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 	}
 
 	return &PathGuard{
-		root:            resolvedRoot,
-		allowedProjects: allowed,
-		aliasCache:      make(map[string]string),
+		root:             resolvedRoot,
+		allowedProjects:  allowed,
+		aliasCache:       make(map[string]string),
+		ambiguousAliases: make(map[string]struct{}),
 	}, nil
 }
 
@@ -125,6 +135,15 @@ func (g *PathGuard) Root() string {
 	return g.root
 }
 
+// IsReservedPath reports whether resolved lies inside an internal reserved workspace
+// directory (such as .workspace-mcp-review) that must never be exposed to MCP clients.
+func (g *PathGuard) IsReservedPath(resolved string) bool {
+	if g == nil {
+		return false
+	}
+	return isReviewWorktreePath(g.root, resolved)
+}
+
 // ProjectID extracts the canonical "<host>/<owner>/<repo>" identifier from a resolved path
 // inside the workspace root, or returns "" if the path is shallower than 3 segments.
 func (g *PathGuard) ProjectID(resolvedPath string) string {
@@ -136,7 +155,7 @@ func (g *PathGuard) ProjectID(resolvedPath string) string {
 		return ""
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
-	if len(parts) < 3 {
+	if len(parts) < 3 || parts[0] == reviewWorktreeDirName {
 		return ""
 	}
 	return parts[0] + "/" + parts[1] + "/" + parts[2]
@@ -178,7 +197,10 @@ func (g *PathGuard) ResolveProject(project string) (string, error) {
 	}
 	norm := strings.Trim(filepath.ToSlash(trimmed), "/")
 	if strings.HasPrefix(norm, workspaceAliasPrefix) && !strings.Contains(norm, "/") {
-		canonical, ok := g.lookupAlias(norm)
+		canonical, ambiguous, ok := g.lookupAlias(norm)
+		if ambiguous {
+			return "", fmt.Errorf("ambiguous workspace alias %q matches multiple repositories; use canonical <host>/<owner>/<repo> path", norm)
+		}
 		if !ok {
 			return "", fmt.Errorf("unknown workspace alias %q", norm)
 		}
@@ -228,6 +250,9 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 	if !isWithinRoot(g.root, resolved) {
 		return "", fmt.Errorf("path %q escapes workspace root", target)
 	}
+	if isReviewWorktreePath(g.root, resolved) {
+		return "", fmt.Errorf("path %q is inside the reserved review worktree directory", target)
+	}
 
 	if len(g.allowedProjects) > 0 {
 		if resolved == g.root {
@@ -256,7 +281,10 @@ func (g *PathGuard) expandAliasPrefix(rel string) (string, error) {
 	if !strings.HasPrefix(seg0, workspaceAliasPrefix) {
 		return rel, nil
 	}
-	canonical, ok := g.lookupAlias(seg0)
+	canonical, ambiguous, ok := g.lookupAlias(seg0)
+	if ambiguous {
+		return "", fmt.Errorf("ambiguous workspace alias %q matches multiple repositories; use canonical <host>/<owner>/<repo> path", seg0)
+	}
 	if !ok {
 		// Fall back to literal path only if a top-level directory with that exact name exists.
 		if _, err := os.Stat(filepath.Join(g.root, seg0)); err == nil {
@@ -270,30 +298,42 @@ func (g *PathGuard) expandAliasPrefix(rel string) (string, error) {
 	return filepath.FromSlash(canonical + "/" + rest), nil
 }
 
-func (g *PathGuard) lookupAlias(alias string) (string, bool) {
+// IsAliasAmbiguous reports whether alias collides across multiple repositories under root.
+func (g *PathGuard) IsAliasAmbiguous(alias string) bool {
+	_, ambiguous, _ := g.lookupAlias(alias)
+	return ambiguous
+}
+
+func (g *PathGuard) lookupAlias(alias string) (string, bool, bool) {
 	g.aliasMu.RLock()
+	_, isAmb := g.ambiguousAliases[alias]
 	cached, ok := g.aliasCache[alias]
 	g.aliasMu.RUnlock()
-	if ok {
+	if !isAmb && ok {
 		if info, err := os.Stat(filepath.Join(g.root, filepath.FromSlash(cached))); err == nil && info.IsDir() {
-			return cached, true
+			return cached, false, true
 		}
 	}
 
-	fresh := g.scanAliases()
+	fresh, ambiguous := g.scanAliases()
 	g.aliasMu.Lock()
 	g.aliasCache = fresh
+	g.ambiguousAliases = ambiguous
 	g.aliasMu.Unlock()
 
+	if _, amb := ambiguous[alias]; amb {
+		return "", true, false
+	}
 	canonical, found := fresh[alias]
-	return canonical, found
+	return canonical, false, found
 }
 
-func (g *PathGuard) scanAliases() map[string]string {
+func (g *PathGuard) scanAliases() (map[string]string, map[string]struct{}) {
 	result := make(map[string]string)
+	ambiguous := make(map[string]struct{})
 	hosts, err := os.ReadDir(g.root)
 	if err != nil {
-		return result
+		return result, ambiguous
 	}
 	for _, hostEntry := range hosts {
 		host := hostEntry.Name()
@@ -321,11 +361,72 @@ func (g *PathGuard) scanAliases() map[string]string {
 					continue
 				}
 				canonical := host + "/" + owner + "/" + repo
-				result[WorkspaceAlias(canonical)] = canonical
+				alias := WorkspaceAlias(canonical)
+				if _, alreadyAmb := ambiguous[alias]; alreadyAmb {
+					slog.Warn("workspace alias collision detected; rejecting ambiguous alias",
+						"alias", alias,
+						"canonical", canonical,
+					)
+					continue
+				}
+				if existing, ok := result[alias]; ok && existing != canonical {
+					slog.Warn("workspace alias collision detected; rejecting ambiguous alias",
+						"alias", alias,
+						"canonical_a", existing,
+						"canonical_b", canonical,
+					)
+					delete(result, alias)
+					ambiguous[alias] = struct{}{}
+					continue
+				}
+				result[alias] = canonical
 			}
 		}
 	}
-	return result
+	return result, ambiguous
+}
+
+// Open validates target and opens it through an fd-pinned os.Root confined to the
+// target's repository root (when inside a <host>/<owner>/<repo> project) or the
+// workspace root otherwise. Using os.OpenRoot eliminates symlink-swap TOCTOU races
+// between path validation and file open.
+func (g *PathGuard) Open(target string) (*os.File, string, error) {
+	resolved, err := g.Resolve(target)
+	if err != nil {
+		return nil, "", err
+	}
+	baseRoot := g.root
+	if proj := g.ProjectID(resolved); proj != "" {
+		baseRoot = filepath.Join(g.root, filepath.FromSlash(proj))
+	}
+	rel, err := filepath.Rel(baseRoot, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, "", fmt.Errorf("path %q is outside confined root", target)
+	}
+	if rel == "." {
+		return nil, "", fmt.Errorf("path %q is a directory (not a regular file)", target)
+	}
+	root, err := os.OpenRoot(baseRoot)
+	if err != nil {
+		return nil, "", fmt.Errorf("open confined root for %q: %w", target, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Stat(rel)
+	if err != nil {
+		return nil, "", err
+	}
+	if info.IsDir() {
+		return nil, "", fmt.Errorf("path %q is a directory", target)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", fmt.Errorf("path %q is not a regular file", target)
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, "", err
+	}
+	return f, resolved, nil
 }
 
 // ResolveDir resolves a path and verifies that it exists and is a directory.
@@ -344,6 +445,18 @@ func (g *PathGuard) ResolveDir(target string) (string, error) {
 	return resolved, nil
 }
 
+func isReviewWorktreePath(root, path string) bool {
+	if path == root {
+		return false
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	return len(parts) > 0 && parts[0] == reviewWorktreeDirName
+}
+
 func isWithinRoot(root, path string) bool {
 	if path == root {
 		return true
@@ -355,9 +468,17 @@ func isWithinRoot(root, path string) bool {
 	return strings.HasPrefix(path, prefix)
 }
 
+const maxMissingSuffixSymlinkHops = 40
+
 // resolveWithMissingSuffix evaluates symlinks on the deepest existing ancestor
-// and appends any non-existent trailing path components cleanly.
+// and appends any non-existent trailing path components cleanly. Dangling symlinks
+// are followed via os.Readlink (bounded by maxMissingSuffixSymlinkHops) so targets
+// escaping the workspace root are detected by subsequent containment checks.
 func resolveWithMissingSuffix(path string) (string, error) {
+	return resolveWithMissingSuffixDepth(path, 0)
+}
+
+func resolveWithMissingSuffixDepth(path string, depth int) (string, error) {
 	cleaned := filepath.Clean(path)
 	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
 		return resolved, nil
@@ -366,6 +487,25 @@ func resolveWithMissingSuffix(path string) (string, error) {
 	var missing []string
 	cur := cleaned
 	for {
+		if info, lstatErr := os.Lstat(cur); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			if depth >= maxMissingSuffixSymlinkHops {
+				return "", errors.New("too many symlink levels")
+			}
+			target, err := os.Readlink(cur)
+			if err != nil {
+				return "", err
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			parts := make([]string, 0, len(missing)+1)
+			parts = append(parts, target)
+			for i := len(missing) - 1; i >= 0; i-- {
+				parts = append(parts, missing[i])
+			}
+			return resolveWithMissingSuffixDepth(filepath.Join(parts...), depth+1)
+		}
+
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return cleaned, nil

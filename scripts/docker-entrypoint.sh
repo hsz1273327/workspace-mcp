@@ -47,6 +47,55 @@ if ! id -u -n >/dev/null 2>&1; then
   fi
 fi
 
+# Respect container cgroup CPU limits (e.g. Docker `cpus: 2.0`) for Go and Node.js
+# runtimes (workspace-mcp, docker CLI, @devcontainers/cli, pi) instead of sizing
+# thread pools against the host CPU count.
+detect_cgroup_cpus() {
+  quota=""
+  period=""
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    read -r quota period < /sys/fs/cgroup/cpu.max || true
+  elif [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then
+    read -r quota < /sys/fs/cgroup/cpu/cpu.cfs_quota_us || true
+    read -r period < /sys/fs/cgroup/cpu/cpu.cfs_period_us || true
+  fi
+  case "$quota" in
+    ""|max|-*) return 1 ;;
+    *[!0-9]*)  return 1 ;;
+  esac
+  case "$period" in
+    ""|0|*[!0-9]*) return 1 ;;
+  esac
+  if [ "$quota" -le 0 ] || [ "$period" -le 0 ]; then
+    return 1
+  fi
+  # Ceiling division: (quota + period - 1) / period, minimum 1.
+  cpus=$(( (quota + period - 1) / period ))
+  if [ "$cpus" -lt 1 ]; then
+    cpus=1
+  fi
+  printf '%s\n' "$cpus"
+}
+
+if cgroup_cpus="$(detect_cgroup_cpus 2>/dev/null)" && [ -n "$cgroup_cpus" ]; then
+  if [ -z "${GOMAXPROCS:-}" ]; then
+    export GOMAXPROCS="$cgroup_cpus"
+  fi
+  if [ -z "${UV_THREADPOOL_SIZE:-}" ]; then
+    export UV_THREADPOOL_SIZE="$cgroup_cpus"
+  fi
+  case " ${NODE_OPTIONS:-} " in
+    *" --v8-pool-size="*) ;;
+    *)
+      if [ -n "${NODE_OPTIONS:-}" ]; then
+        export NODE_OPTIONS="${NODE_OPTIONS} --v8-pool-size=${cgroup_cpus}"
+      else
+        export NODE_OPTIONS="--v8-pool-size=${cgroup_cpus}"
+      fi
+      ;;
+  esac
+fi
+
 # Default to workspace-mcp when invoked with no arguments or with flag arguments
 # (e.g. `-config /etc/workspace-mcp/config.yaml`, `--version`).
 if [ "$#" -eq 0 ] || [ "${1#-}" != "$1" ]; then

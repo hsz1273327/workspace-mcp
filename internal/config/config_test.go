@@ -321,6 +321,34 @@ func TestHostAliasesAndSyncTimeoutDefault(t *testing.T) {
 		t.Fatalf("unexpected loaded host_aliases: %+v", loaded.Workspace.HostAliases)
 	}
 }
+func TestAllowedCloneHostsConfigValidationAndEnvOverride(t *testing.T) {
+	cfg := Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Workspace.AllowedCloneHosts = []string{"git.corp.example.com", "gitea.internal:3000"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid allowed_clone_hosts config, got %v", err)
+	}
+	bad := Default()
+	bad.Auth.LocalDevBypass = true
+	bad.Workspace.Root = t.TempDir()
+	bad.Workspace.AllowedCloneHosts = []string{"https://git.corp.example.com"}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "allowed_clone_hosts") {
+		t.Fatalf("expected URL scheme in allowed_clone_hosts to be rejected, got %v", err)
+	}
+
+	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
+	t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
+	t.Setenv("WORKSPACE_MCP_ALLOWED_CLONE_HOSTS", "git.corp.example.com,gitea.internal:3000")
+	loaded, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with WORKSPACE_MCP_ALLOWED_CLONE_HOSTS failed: %v", err)
+	}
+	if len(loaded.Workspace.AllowedCloneHosts) != 2 || loaded.Workspace.AllowedCloneHosts[0] != "git.corp.example.com" || loaded.Workspace.AllowedCloneHosts[1] != "gitea.internal:3000" {
+		t.Fatalf("unexpected loaded allowed_clone_hosts: %v", loaded.Workspace.AllowedCloneHosts)
+	}
+}
+
 func TestValidateWebhookNotification(t *testing.T) {
 	cfg := Default()
 	cfg.Auth.LocalDevBypass = true
@@ -480,7 +508,9 @@ func TestExecutionSandboxConfigValidationAndEnv(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS", "/opt/py/lib,/opt/extra")
 	t.Setenv("WORKSPACE_MCP_SANDBOX_EXTRA_RW_PATHS", "/var/cache/py")
 	t.Setenv("WORKSPACE_MCP_SANDBOX_BLOCK_TCP", "true")
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		t.Fatalf("applyEnvOverrides: %v", err)
+	}
 	if cfg.Execution.Sandbox.Mode != "off" {
 		t.Fatalf("expected env override execution.sandbox.mode=off, got %q", cfg.Execution.Sandbox.Mode)
 	}
@@ -572,7 +602,9 @@ func TestTrustedProxiesAndSubagentContainerConfig(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT", "128")
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY", "1g")
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS", "1.5")
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		t.Fatalf("applyEnvOverrides: %v", err)
+	}
 
 	cfg.Workspace.Root = t.TempDir()
 	cfg.Auth.LocalDevBypass = true
@@ -594,7 +626,9 @@ func TestSubagentReviewHTTPLimitsConfig(t *testing.T) {
 	}
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT", "4")
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN", "20")
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		t.Fatalf("applyEnvOverrides: %v", err)
+	}
 	if cfg.Subagent.ReviewHTTP.MaxConcurrent != 4 || cfg.Subagent.ReviewHTTP.RateLimitPerMin != 20 {
 		t.Fatalf("unexpected env-overridden review_http limits: %+v", cfg.Subagent.ReviewHTTP)
 	}
@@ -719,4 +753,87 @@ func TestConfigSecretEnvNames(t *testing.T) {
 			t.Errorf("SecretEnvNames() missing %q (got %v)", w, names)
 		}
 	}
+}
+
+func TestLoadRejectsUnknownFieldsAndTabIndent(t *testing.T) {
+	dir := t.TempDir()
+
+	yamlTypo := filepath.Join(dir, "typo.yaml")
+	if err := os.WriteFile(yamlTypo, []byte("workspace:\n  allowed_project:\n    - github.com/acme/repo\n"), 0o600); err != nil {
+		t.Fatalf("write typo.yaml: %v", err)
+	}
+	if _, err := Load(yamlTypo); err == nil {
+		t.Fatalf("expected Load to reject unknown YAML field allowed_project")
+	}
+
+	jsonTypo := filepath.Join(dir, "typo.json")
+	if err := os.WriteFile(jsonTypo, []byte(`{"workspace":{"allowed_project":["github.com/acme/repo"]}}`), 0o600); err != nil {
+		t.Fatalf("write typo.json: %v", err)
+	}
+	if _, err := Load(jsonTypo); err == nil {
+		t.Fatalf("expected Load to reject unknown JSON field allowed_project")
+	}
+
+	yamlTab := filepath.Join(dir, "tab.yaml")
+	if err := os.WriteFile(yamlTab, []byte("workspace:\n\tallowed_projects:\n\t  - github.com/acme/repo\n"), 0o600); err != nil {
+		t.Fatalf("write tab.yaml: %v", err)
+	}
+	if _, err := Load(yamlTab); err == nil {
+		t.Fatalf("expected Load to reject tab-indented YAML")
+	}
+}
+
+func TestBuiltinClientsRequireOAuthBuiltinMode(t *testing.T) {
+	base := func() *Config {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = false
+		cfg.Auth.Mode = "oauth"
+		cfg.Auth.OAuth.Provider = "builtin"
+		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+		cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/cb"}
+		cfg.Auth.OAuth.Builtin.Clients = map[string]BuiltinOAuthClientConfig{
+			"reader": {Role: "reviewer"},
+		}
+		return cfg
+	}
+
+	// Positive control: per-client RBAC under oauth/builtin remains valid.
+	if err := base().Validate(); err != nil {
+		t.Fatalf("expected oauth/builtin clients config to be valid, got: %v", err)
+	}
+
+	t.Run("both mode rejects builtin clients", func(t *testing.T) {
+		cfg := base()
+		cfg.Auth.Mode = "both"
+		cfg.Auth.CloudflareAccess.TeamDomain = "https://team.cloudflareaccess.com"
+		cfg.Auth.CloudflareAccess.Audience = "cf-aud"
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "auth.oauth.builtin.clients requires auth.mode=oauth") {
+			t.Fatalf("expected both mode + builtin clients to fail validation, got: %v", err)
+		}
+	})
+
+	t.Run("cloudflare_access mode rejects builtin clients", func(t *testing.T) {
+		cfg := base()
+		cfg.Auth.Mode = "cloudflare_access"
+		cfg.Auth.CloudflareAccess.TeamDomain = "https://team.cloudflareaccess.com"
+		cfg.Auth.CloudflareAccess.Audience = "cf-aud"
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "auth.oauth.builtin.clients requires auth.mode=oauth") {
+			t.Fatalf("expected cloudflare_access mode + builtin clients to fail validation, got: %v", err)
+		}
+	})
+
+	t.Run("external oauth provider rejects builtin clients", func(t *testing.T) {
+		cfg := base()
+		cfg.Auth.OAuth.Provider = "external"
+		cfg.Auth.OAuth.Issuer = "https://accounts.google.com"
+		cfg.Auth.OAuth.Audience = "client-id.apps.googleusercontent.com"
+		cfg.Auth.OAuth.AllowedEmails = []string{"owner@example.com"}
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "auth.oauth.provider=builtin") {
+			t.Fatalf("expected external provider + builtin clients to fail validation, got: %v", err)
+		}
+	})
 }

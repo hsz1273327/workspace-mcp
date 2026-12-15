@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
@@ -28,27 +29,84 @@ type ExternalBGOptions struct {
 	Timeout       time.Duration
 	Prepare       func(taskCtx context.Context) (*exec.Cmd, func(), error) // returns cmd, optional customCancel, err
 	Redact        func([]byte) []byte
+	RedactMaxLen  int
 	FormatSummary func([]byte) string
 	OnComplete    func(BGStatus)
 }
 
 type redactingWriter struct {
-	dst    io.Writer
-	redact func([]byte) []byte
+	dst     io.Writer
+	redact  func([]byte) []byte
+	maxLen  int
+	mu      sync.Mutex
+	pending []byte
+}
+
+func newRedactingWriter(dst io.Writer, redact func([]byte) []byte, maxLen int) *redactingWriter {
+	return &redactingWriter{dst: dst, redact: redact, maxLen: maxLen}
 }
 
 func (w *redactingWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	out := p
-	if w.redact != nil {
-		out = w.redact(p)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	redactor := &streamRedactor{
+		redact:  w.redact,
+		maxLen:  w.maxLen,
+		pending: w.pending,
 	}
-	if _, err := w.dst.Write(out); err != nil {
-		return 0, err
+	if redactor.redact == nil {
+		redactor.redact = func(b []byte) []byte { return b }
+	}
+	if redactor.maxLen <= 0 {
+		redactor.maxLen = defaultRedactOverlapBytes
+	}
+	var writeErr error
+	redactor.write(p, func(out []byte) {
+		if writeErr != nil || len(out) == 0 {
+			return
+		}
+		if _, err := w.dst.Write(out); err != nil {
+			writeErr = err
+		}
+	})
+	w.pending = redactor.pending
+	if writeErr != nil {
+		return 0, writeErr
 	}
 	return len(p), nil
+}
+
+func (w *redactingWriter) Flush() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.redact == nil && len(w.pending) == 0 {
+		return nil
+	}
+	redactor := &streamRedactor{
+		redact:  w.redact,
+		maxLen:  w.maxLen,
+		pending: w.pending,
+	}
+	if redactor.redact == nil {
+		redactor.redact = func(b []byte) []byte { return b }
+	}
+	if redactor.maxLen <= 0 {
+		redactor.maxLen = defaultRedactOverlapBytes
+	}
+	var writeErr error
+	redactor.flush(func(out []byte) {
+		if writeErr != nil || len(out) == 0 {
+			return
+		}
+		if _, err := w.dst.Write(out); err != nil {
+			writeErr = err
+		}
+	})
+	w.pending = nil
+	return writeErr
 }
 
 // PrepareGitCommand implements subagent.GitCommandHelper using control-plane credentials.
@@ -76,7 +134,17 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		return nil, errors.New("external background task prepare callback is required")
 	}
 
-	commitBG, releaseBG, err := m.reserveBGSlot(nil)
+	repoRoot := strings.TrimSpace(opts.RepoRoot)
+	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
+		if repoRoot != "" && m.activeLifecycle[repoRoot] > 0 {
+			projectLabel := strings.TrimSpace(opts.Project)
+			if projectLabel == "" {
+				projectLabel = repoRoot
+			}
+			return fmt.Errorf("cannot start background task for %q while a Dev Container lifecycle operation is in progress", projectLabel)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +155,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		effTimeout = m.limits.DefaultBGTimeout
 	}
 	if effTimeout <= 0 {
-		effTimeout = 10 * time.Minute
+		effTimeout = 30 * time.Minute
 	}
 	if m.limits.MaxBGTimeout > 0 && effTimeout > m.limits.MaxBGTimeout {
 		effTimeout = m.limits.MaxBGTimeout
@@ -131,8 +199,10 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 	configureProcessGroup(cmd)
 	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
 	var writer io.Writer = buf
+	var redacting *redactingWriter
 	if opts.Redact != nil {
-		writer = &redactingWriter{dst: buf, redact: opts.Redact}
+		redacting = newRedactingWriter(buf, opts.Redact, opts.RedactMaxLen)
+		writer = redacting
 	}
 	cmd.Stdout = writer
 	cmd.Stderr = writer
@@ -141,6 +211,9 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		cancel()
 		if logFile != nil {
 			_ = logFile.Close()
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
 		}
 		if opts.OnComplete != nil {
 			opts.OnComplete(BGStatusFailed)
@@ -180,6 +253,9 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		logFile:       logFile,
 		doneCh:        make(chan struct{}),
 		onComplete:    opts.OnComplete,
+	}
+	if redacting != nil {
+		bt.flushFn = func() { _ = redacting.Flush() }
 	}
 
 	if err := commitBG(id, bt); err != nil {

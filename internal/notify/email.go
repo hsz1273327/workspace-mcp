@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
@@ -130,15 +131,8 @@ func (n *EmailNotifier) formatSubject(event TaskCompletionEvent) string {
 
 func formatBody(event TaskCompletionEvent) string {
 	duration := event.FinishedAt.Sub(event.StartedAt).Round(time.Millisecond)
-	cmdPreview := strings.TrimSpace(event.Command)
-	if len(cmdPreview) > maxCommandPreviewChars {
-		cmdPreview = cmdPreview[:maxCommandPreviewChars] + "..."
-	}
-
-	tail := event.OutputTail
-	if len(tail) > maxEmailOutputTailBytes {
-		tail = tail[len(tail)-maxEmailOutputTailBytes:]
-	}
+	cmdPreview := truncateUTF8Prefix(strings.TrimSpace(event.Command), maxCommandPreviewChars)
+	tail := truncateUTF8Suffix(event.OutputTail, maxEmailOutputTailBytes)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Task ID:   %s\n", event.TaskID)
@@ -260,4 +254,26 @@ func sendSMTPMessage(ctx context.Context, addr, host string, auth smtp.Auth, fro
 
 	_ = client.Quit()
 	return nil
+}
+
+func truncateUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
+}
+
+func truncateUTF8Suffix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }

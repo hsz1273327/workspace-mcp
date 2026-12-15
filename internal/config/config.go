@@ -1,9 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -194,9 +196,10 @@ type CloudflareAccessConfig struct {
 // WorkspaceConfig defines the allowed workspace root, optional project allowlist,
 // and optional dot-free host aliases for URL-free clone_repo calls.
 type WorkspaceConfig struct {
-	Root            string            `json:"root"`
-	AllowedProjects []string          `json:"allowed_projects"`
-	HostAliases     map[string]string `json:"host_aliases"`
+	Root              string            `json:"root"`
+	AllowedProjects   []string          `json:"allowed_projects"`
+	AllowedCloneHosts []string          `json:"allowed_clone_hosts"`
+	HostAliases       map[string]string `json:"host_aliases"`
 }
 
 // RuntimeConfig controls Direct vs DevContainer execution routing.
@@ -279,6 +282,7 @@ type GitCredentialsConfig struct {
 	SSHKnownHostsPath        string                              `json:"ssh_known_hosts_path"`
 	SSHStrictHostKeyChecking string                              `json:"ssh_strict_host_key_checking"`
 	Hosts                    map[string]GitHostCredentialsConfig `json:"hosts"`
+	InsecureURLs             []string                            `json:"insecure_urls"`
 }
 
 // GitHubCredentialsConfig configures control-plane gh CLI and HTTPS git authentication.
@@ -423,7 +427,8 @@ func Default() *Config {
 			},
 		},
 		Workspace: WorkspaceConfig{
-			HostAliases: map[string]string{},
+			AllowedCloneHosts: []string{},
+			HostAliases:       map[string]string{},
 		},
 		Assets: AssetsConfig{
 			MaxImportBytes:    50 * 1024 * 1024,
@@ -486,7 +491,7 @@ func Default() *Config {
 			},
 			Binary:          "pi",
 			APIKeyEnvs:      []string{},
-			DefaultTimeout:  Duration{Duration: 10 * time.Minute},
+			DefaultTimeout:  Duration{Duration: 30 * time.Minute},
 			MaxTimeout:      Duration{Duration: time.Hour},
 			IdleTTL:         Duration{Duration: time.Hour},
 			ReviewEnabled:   true,
@@ -534,7 +539,9 @@ func Load(path string) (*Config, error) {
 		}
 	}
 
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		return nil, err
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -542,10 +549,22 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+func decodeStrictJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("unexpected trailing data in config")
+	}
+	return nil
+}
+
 func unmarshalConfig(path string, raw []byte, cfg *Config) error {
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".json" {
-		return json.Unmarshal(raw, cfg)
+		return decodeStrictJSON(raw, cfg)
 	}
 	// Support the structured YAML subset used by config.example.yaml without external deps.
 	parsed, err := parseSimpleYAML(string(raw))
@@ -556,25 +575,29 @@ func unmarshalConfig(path string, raw []byte, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(jsonBytes, cfg)
+	return decodeStrictJSON(jsonBytes, cfg)
 }
 
-func applyEnvOverrides(cfg *Config) {
+func applyEnvOverrides(cfg *Config) error {
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LISTEN_ADDR")); v != "" {
 		cfg.Server.ListenAddr = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASKS_UI_ENABLED")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Server.TasksUIEnabled = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_TASKS_UI_ENABLED=%q: %w", v, err)
 		}
+		cfg.Server.TasksUIEnabled = b
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASKS_PATH")); v != "" {
 		cfg.Server.TasksPath = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_BG_TASK_RETENTION")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Execution.BGTaskRetention = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_BG_TASK_RETENTION=%q: %w", v, err)
 		}
+		cfg.Execution.BGTaskRetention = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ALLOWED_HOSTS")); v != "" {
 		cfg.Server.AllowedHosts = splitCSV(v)
@@ -587,6 +610,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WORKSPACE_ROOT")); v != "" {
 		cfg.Workspace.Root = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ALLOWED_CLONE_HOSTS")); v != "" {
+		cfg.Workspace.AllowedCloneHosts = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_HOST_ALIASES")); v != "" {
 		if cfg.Workspace.HostAliases == nil {
@@ -607,9 +633,11 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Assets.InboxDir = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES")); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			cfg.Assets.MaxImportBytes = n
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES=%q: %w", v, err)
 		}
+		cfg.Assets.MaxImportBytes = n
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_URL")); v != "" {
 		cfg.Assets.SyncURL = v
@@ -630,15 +658,21 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Assets.SyncBearerTokenEnv = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Assets.SyncTimeout = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT=%q: %w", v, err)
 		}
+		cfg.Assets.SyncTimeout = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_DIR")); v != "" {
 		cfg.Assets.OutboxDir = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES")); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES=%q: %w", v, err)
+		}
+		if n > 0 {
 			cfg.Assets.MaxExportBytes = n
 		}
 	}
@@ -661,9 +695,11 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Assets.OutboxSyncBearerTokenEnv = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Assets.OutboxSyncTimeout = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT=%q: %w", v, err)
 		}
+		cfg.Assets.OutboxSyncTimeout = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_REDIS_URL")); v != "" {
 		cfg.Preview.RedisURL = v
@@ -681,34 +717,46 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Preview.SigningSecretEnv = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_DEFAULT_TTL")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Preview.DefaultTTL = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_PREVIEW_DEFAULT_TTL=%q: %w", v, err)
 		}
+		cfg.Preview.DefaultTTL = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_MAX_TTL")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Preview.MaxTTL = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_PREVIEW_MAX_TTL=%q: %w", v, err)
 		}
+		cfg.Preview.MaxTTL = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_MAX_FILE_BYTES")); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			cfg.Preview.MaxFileBytes = n
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_PREVIEW_MAX_FILE_BYTES=%q: %w", v, err)
 		}
+		cfg.Preview.MaxFileBytes = n
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_DIAL_TIMEOUT")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Preview.DialTimeout = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_PREVIEW_DIAL_TIMEOUT=%q: %w", v, err)
 		}
+		cfg.Preview.DialTimeout = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_IO_TIMEOUT")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Preview.IOTimeout = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_PREVIEW_IO_TIMEOUT=%q: %w", v, err)
 		}
+		cfg.Preview.IOTimeout = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Auth.LocalDevBypass = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_LOCAL_DEV_BYPASS=%q: %w", v, err)
 		}
+		cfg.Auth.LocalDevBypass = b
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CF_TEAM_DOMAIN")); v != "" {
 		cfg.Auth.CloudflareAccess.TeamDomain = v
@@ -741,9 +789,11 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Auth.OAuth.OpaqueTokenMode = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_OPAQUE_CACHE_TTL")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Auth.OAuth.OpaqueCacheTTL = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_OAUTH_OPAQUE_CACHE_TTL=%q: %w", v, err)
 		}
+		cfg.Auth.OAuth.OpaqueCacheTTL = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_AUDIENCE")); v != "" {
 		cfg.Auth.OAuth.Audience = v
@@ -776,14 +826,18 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Auth.OAuth.Builtin.AccessTokenTTL = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL=%q: %w", v, err)
 		}
+		cfg.Auth.OAuth.Builtin.AccessTokenTTL = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Auth.OAuth.Builtin.RefreshTokenTTL = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL=%q: %w", v, err)
 		}
+		cfg.Auth.OAuth.Builtin.RefreshTokenTTL = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_STATE_FILE")); v != "" {
 		cfg.Auth.OAuth.Builtin.StateFile = v
@@ -792,14 +846,18 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Runtime.DefaultMode = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_DEVCONTAINER_IDLE_TTL")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Runtime.DevContainerIdleTTL = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_DEVCONTAINER_IDLE_TTL=%q: %w", v, err)
 		}
+		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_MAX_RETAINED_BG_TASKS")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			cfg.Execution.MaxRetainedBGTasks = n
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_MAX_RETAINED_BG_TASKS=%q: %w", v, err)
 		}
+		cfg.Execution.MaxRetainedBGTasks = n
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_POLICY_MODE")); v != "" {
 		cfg.Execution.ControlCLI.PolicyMode = v
@@ -828,9 +886,11 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Execution.Sandbox.ExtraRWPaths = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SANDBOX_BLOCK_TCP")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Execution.Sandbox.BlockTCP = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SANDBOX_BLOCK_TCP=%q: %w", v, err)
 		}
+		cfg.Execution.Sandbox.BlockTCP = b
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_USER_NAME")); v != "" {
 		cfg.Credentials.Git.UserName = v
@@ -854,9 +914,11 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Credentials.GitHub.Host = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_ENABLED")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Subagent.Enabled = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_ENABLED=%q: %w", v, err)
 		}
+		cfg.Subagent.Enabled = b
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_BACKEND")); v != "" {
 		cfg.Subagent.Backend = v
@@ -874,9 +936,11 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Subagent.Container.NamePrefix = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			cfg.Subagent.Container.PidsLimit = n
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT=%q: %w", v, err)
 		}
+		cfg.Subagent.Container.PidsLimit = n
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY")); v != "" {
 		cfg.Subagent.Container.Memory = v
@@ -906,29 +970,39 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Subagent.SessionDir = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DEFAULT_TIMEOUT")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Subagent.DefaultTimeout = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_DEFAULT_TIMEOUT=%q: %w", v, err)
 		}
+		cfg.Subagent.DefaultTimeout = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_MAX_TIMEOUT")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Subagent.MaxTimeout = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_MAX_TIMEOUT=%q: %w", v, err)
 		}
+		cfg.Subagent.MaxTimeout = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_IDLE_TTL")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Subagent.IdleTTL = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_IDLE_TTL=%q: %w", v, err)
 		}
+		cfg.Subagent.IdleTTL = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_ENABLED")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Subagent.ReviewEnabled = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_REVIEW_ENABLED=%q: %w", v, err)
 		}
+		cfg.Subagent.ReviewEnabled = b
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DISPATCH_ENABLED")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Subagent.DispatchEnabled = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_DISPATCH_ENABLED=%q: %w", v, err)
 		}
+		cfg.Subagent.DispatchEnabled = b
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT")); v != "" {
 		cfg.Subagent.ReviewPrompt = v
@@ -943,9 +1017,11 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Subagent.FullReviewPromptFile = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Subagent.ReviewHTTP.Enabled = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED=%q: %w", v, err)
 		}
+		cfg.Subagent.ReviewHTTP.Enabled = b
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH")); v != "" {
 		cfg.Subagent.ReviewHTTP.Path = v
@@ -954,35 +1030,45 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Subagent.ReviewHTTP.BearerTokenEnv = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			cfg.Subagent.ReviewHTTP.MaxConcurrent = n
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT=%q: %w", v, err)
 		}
+		cfg.Subagent.ReviewHTTP.MaxConcurrent = n
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			cfg.Subagent.ReviewHTTP.RateLimitPerMin = n
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN=%q: %w", v, err)
 		}
+		cfg.Subagent.ReviewHTTP.RateLimitPerMin = n
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_DIR")); v != "" {
 		cfg.Logging.TaskLogDir = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_RETENTION")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Logging.TaskLogRetention = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_TASK_LOG_RETENTION=%q: %w", v, err)
 		}
+		cfg.Logging.TaskLogRetention = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_ENABLED")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Notifications.Email.Enabled = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_EMAIL_ENABLED=%q: %w", v, err)
 		}
+		cfg.Notifications.Email.Enabled = b
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_HOST")); v != "" {
 		cfg.Notifications.Email.SMTPHost = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_PORT")); v != "" {
-		if p, err := strconv.Atoi(v); err == nil {
-			cfg.Notifications.Email.SMTPPort = p
+		p, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SMTP_PORT=%q: %w", v, err)
 		}
+		cfg.Notifications.Email.SMTPPort = p
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_USERNAME")); v != "" {
 		cfg.Notifications.Email.Username = v
@@ -991,9 +1077,11 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Notifications.Email.PasswordEnv = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_USE_IMPLICIT_TLS")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Notifications.Email.UseImplicitTLS = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SMTP_USE_IMPLICIT_TLS=%q: %w", v, err)
 		}
+		cfg.Notifications.Email.UseImplicitTLS = b
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_FROM")); v != "" {
 		cfg.Notifications.Email.From = v
@@ -1012,14 +1100,18 @@ func applyEnvOverrides(cfg *Config) {
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_SEND_TIMEOUT")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Notifications.Email.SendTimeout = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_EMAIL_SEND_TIMEOUT=%q: %w", v, err)
 		}
+		cfg.Notifications.Email.SendTimeout = Duration{Duration: d}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_ENABLED")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Notifications.Webhook.Enabled = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_WEBHOOK_ENABLED=%q: %w", v, err)
 		}
+		cfg.Notifications.Webhook.Enabled = b
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_URL")); v != "" {
 		cfg.Notifications.Webhook.URL = v
@@ -1036,10 +1128,13 @@ func applyEnvOverrides(cfg *Config) {
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_TIMEOUT")); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.Notifications.Webhook.Timeout = Duration{Duration: d}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_WEBHOOK_TIMEOUT=%q: %w", v, err)
 		}
+		cfg.Notifications.Webhook.Timeout = Duration{Duration: d}
 	}
+	return nil
 }
 
 func splitCSV(v string) []string {
@@ -1097,6 +1192,17 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("auth.local_dev_bypass=true is only permitted on loopback listen_addr, got host %q", host)
 		}
 	} else {
+		// Per-client RBAC policies under auth.oauth.builtin.clients are keyed by the
+		// built-in OAuth client_id, which only the builtin provider propagates. Cloudflare
+		// Access JWTs and external OAuth tokens have no built-in client_id, so RBAC would
+		// silently fail open; reject that ambiguous configuration outright.
+		oauthProvider := strings.ToLower(strings.TrimSpace(c.Auth.OAuth.Provider))
+		if oauthProvider == "" {
+			oauthProvider = "builtin"
+		}
+		if len(c.Auth.OAuth.Builtin.Clients) > 0 && (authMode != "oauth" || oauthProvider != "builtin") {
+			return fmt.Errorf("auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q); per-client RBAC is keyed by built-in client_id and cannot be enforced for Cloudflare Access or external OAuth tokens", authMode, oauthProvider)
+		}
 		if authMode == "cloudflare_access" || authMode == "both" {
 			domain := strings.TrimSpace(c.Auth.CloudflareAccess.TeamDomain)
 			aud := strings.TrimSpace(c.Auth.CloudflareAccess.Audience)
@@ -1116,6 +1222,16 @@ func (c *Config) Validate() error {
 
 	if strings.TrimSpace(c.Workspace.Root) == "" {
 		return errors.New("workspace.root is required")
+	}
+	for _, rawProj := range c.Workspace.AllowedProjects {
+		if err := validateAllowedProjectEntry(rawProj); err != nil {
+			return fmt.Errorf("invalid workspace.allowed_projects entry %q: %w", rawProj, err)
+		}
+	}
+	for _, allowedHost := range c.Workspace.AllowedCloneHosts {
+		if err := validateAllowedHost(allowedHost); err != nil {
+			return fmt.Errorf("invalid workspace.allowed_clone_hosts entry %q: %w", allowedHost, err)
+		}
 	}
 	for alias, targetHost := range c.Workspace.HostAliases {
 		trimmedAlias := strings.TrimSpace(alias)
@@ -1780,15 +1896,33 @@ func parseSimpleYAML(input string) (map[string]any, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
+		if hasLeadingTab(line) {
+			return nil, fmt.Errorf("line %d: tab indentation is not supported in YAML config (use spaces)", lineNo+1)
+		}
 		indent := countLeadingSpaces(line)
 		trimmed := strings.TrimSpace(line)
 
-		for len(stack) > 1 && indent <= stack[len(stack)-1].indent {
-			stack = stack[:len(stack)-1]
+		isListItem := strings.HasPrefix(trimmed, "- ") || trimmed == "-"
+		for len(stack) > 1 {
+			cur := stack[len(stack)-1]
+			if indent < cur.indent {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if indent == cur.indent {
+				// YAML allows block sequences at the same indentation level as their
+				// parent mapping key (e.g. items: followed by - a).
+				if isListItem && (cur.list != nil || (cur.parent != nil && len(cur.m) == 0)) {
+					break
+				}
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			break
 		}
 		top := &stack[len(stack)-1]
 
-		if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
+		if isListItem {
 			valStr := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
 			val := parseYAMLScalar(valStr)
 			if top.list == nil {
@@ -1919,9 +2053,17 @@ func stripYAMLComment(line string) string {
 	inSingle := false
 	inDouble := false
 	for i := 0; i < len(line); i++ {
+		if inDouble && line[i] == '\\' && i+1 < len(line) {
+			i++
+			continue
+		}
 		switch line[i] {
 		case '\'':
 			if !inDouble {
+				if inSingle && i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
 				inSingle = !inSingle
 			}
 		case '"':
@@ -1935,6 +2077,20 @@ func stripYAMLComment(line string) string {
 		}
 	}
 	return line
+}
+
+func hasLeadingTab(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ':
+			continue
+		case '\t':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func countLeadingSpaces(s string) int {
@@ -1958,8 +2114,14 @@ func parseYAMLScalar(s string) any {
 	case "null", "~":
 		return nil
 	}
-	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		if unq, err := strconv.Unquote(s); err == nil {
+			return unq
+		}
 		return s[1 : len(s)-1]
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
 	}
 	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return iv
@@ -2013,18 +2175,19 @@ var validRBACToolNames = map[string]struct{}{
 }
 
 var readOnlyRBACToolNames = map[string]struct{}{
-	"list_workspaces": {},
-	"list_dir":        {},
-	"read_file":       {},
-	"read_image":      {},
-	"read_audio":      {},
-	"search_code":     {},
-	"git_status":      {},
-	"list_inbox":      {},
-	"list_bg":         {},
-	"poll_bg":         {},
-	"wait_bg":         {},
-	"review_code":     {},
+	"list_workspaces":     {},
+	"list_dir":            {},
+	"read_file":           {},
+	"read_image":          {},
+	"read_audio":          {},
+	"create_preview_link": {},
+	"search_code":         {},
+	"git_status":          {},
+	"list_inbox":          {},
+	"list_bg":             {},
+	"poll_bg":             {},
+	"wait_bg":             {},
+	"review_code":         {},
 }
 
 func clientHasWriteCapability(c BuiltinOAuthClientConfig) bool {
@@ -2129,6 +2292,15 @@ func validateClientRBACConfig(c BuiltinOAuthClientConfig, fieldPrefix string) er
 		if _, ok := validRBACToolNames[t]; !ok {
 			return fmt.Errorf("unknown %s.allowed_tools entry %q", fieldPrefix, rawTool)
 		}
+		if (t == "export_asset" || t == "sync_outbox") && !c.AllowSharedSpaceWrite {
+			return fmt.Errorf("%s.allowed_tools entry %q requires allow_shared_space_write=true", fieldPrefix, t)
+		}
+		if t == "review_code" && !c.AllowSubagentReview {
+			return fmt.Errorf("%s.allowed_tools entry %q requires allow_subagent_review=true", fieldPrefix, t)
+		}
+		if t == "dispatch_subagent" && !c.AllowSubagentDispatch {
+			return fmt.Errorf("%s.allowed_tools entry %q requires allow_subagent_dispatch=true", fieldPrefix, t)
+		}
 		allowedCount++
 	}
 	if role != "" && allowedCount > 0 {
@@ -2211,6 +2383,30 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 		}
 		if strings.TrimSpace(c.Git.SSHStrictHostKeyChecking) != "" {
 			return errors.New("credentials.git.ssh_key_path is required when credentials.git.ssh_strict_host_key_checking is set")
+		}
+	}
+
+	for _, rawURL := range c.Git.InsecureURLs {
+		trimmed := strings.TrimSpace(rawURL)
+		if trimmed == "" {
+			return errors.New("credentials.git.insecure_urls entries cannot be empty")
+		}
+		if err := validateSingleLineNoNull(trimmed, "credentials.git.insecure_urls"); err != nil {
+			return err
+		}
+		hostPart := trimmed
+		if strings.Contains(hostPart, "://") {
+			u, err := url.Parse(hostPart)
+			if err != nil || strings.TrimSpace(u.Host) == "" {
+				return fmt.Errorf("invalid credentials.git.insecure_urls entry %q", rawURL)
+			}
+			if u.Scheme != "http" && u.Scheme != "https" {
+				return fmt.Errorf("invalid credentials.git.insecure_urls entry %q: scheme must be http or https", rawURL)
+			}
+			hostPart = u.Host
+		}
+		if err := validateAllowedHost(hostPart); err != nil {
+			return fmt.Errorf("invalid credentials.git.insecure_urls entry %q: %w", rawURL, err)
 		}
 	}
 

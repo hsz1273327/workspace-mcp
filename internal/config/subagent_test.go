@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadSubagentYAMLAndRBACSwitches(t *testing.T) {
@@ -315,5 +316,15 @@ func TestValidateSubagentAndRBACSwitchErrors(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+func TestDefaultSubagentTimeouts(t *testing.T) {
+	cfg := Default()
+	if cfg.Subagent.DefaultTimeout.Duration != 30*time.Minute {
+		t.Fatalf("expected default subagent timeout 30m, got %s", cfg.Subagent.DefaultTimeout.Duration)
+	}
+	if cfg.Subagent.MaxTimeout.Duration != time.Hour {
+		t.Fatalf("expected max subagent timeout 1h, got %s", cfg.Subagent.MaxTimeout.Duration)
 	}
 }

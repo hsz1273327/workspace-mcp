@@ -261,7 +261,9 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		return dst
 	}
 
-	rwPaths = appendResolved(rwPaths, req.RepoRoot)
+	if !req.ReadOnlyRepo {
+		rwPaths = appendResolved(rwPaths, req.RepoRoot)
+	}
 	rwPaths = appendResolved(rwPaths, req.TempDir)
 	optionalRWPaths := make([]string, 0, len(req.Config.ExtraRWPaths)*2)
 	for _, extra := range req.Config.ExtraRWPaths {
@@ -300,7 +302,9 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		"/proc/self",
 	}
 	// Shell commands (run_bash / start_bg) need standard POSIX binaries under /bin and /usr/bin,
-	// while intentionally keeping /usr/local/bin (gh, tea, docker, devcontainer) excluded.
+	// while intentionally keeping /usr/local/bin (tea, docker, devcontainer) excluded.
+	// Note: Debian apt packages install gh under /usr/bin/gh, where shell_guard, env filtering,
+	// and Landlock hiding ~/.config/gh + runtime credential dirs prevent unauthorized use.
 	// When python3 resolves to a non-ELF wrapper script (e.g. pyenv/asdf/mise/uv shim),
 	// also allow its shebang interpreter, wrapper directory, and standard POSIX bins.
 	needPOSIXBins := strings.TrimSpace(req.Command) != "python3"
@@ -322,6 +326,9 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		for _, p := range pyEtc {
 			roExecPaths = appendResolved(roExecPaths, p)
 		}
+	}
+	if req.ReadOnlyRepo {
+		roExecPaths = appendResolved(roExecPaths, req.RepoRoot)
 	}
 	roExecPaths = appendResolved(roExecPaths, targetBin)
 	for _, extra := range req.Config.ExtraROPaths {

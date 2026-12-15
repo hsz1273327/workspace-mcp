@@ -56,12 +56,12 @@ func TestClientAuthorizerRolesAndOverrides(t *testing.T) {
 	}
 
 	// reviewer role
-	for _, allowed := range []string{"list_workspaces", "list_dir", "read_file", "read_image", "read_audio", "search_code", "git_status", "list_inbox", "list_bg", "poll_bg", "wait_bg"} {
+	for _, allowed := range []string{"list_workspaces", "list_dir", "read_file", "read_image", "read_audio", "search_code", "git_status", "list_inbox", "list_bg", "poll_bg", "wait_bg", "create_preview_link"} {
 		if !authz.AllowTool("reviewer-a", allowed) {
 			t.Errorf("expected reviewer client to allow %q", allowed)
 		}
 	}
-	for _, denied := range []string{"run_bash", "run_python", "run_control_cli", "clone_repo", "start_bg", "kill_bg", "devcontainer_control", "import_asset", "sync_inbox", "create_preview_link", "export_asset", "sync_outbox"} {
+	for _, denied := range []string{"run_bash", "run_python", "run_control_cli", "clone_repo", "start_bg", "kill_bg", "devcontainer_control", "import_asset", "sync_inbox", "export_asset", "sync_outbox"} {
 		if authz.AllowTool("reviewer-a", denied) {
 			t.Errorf("expected reviewer client to deny %q", denied)
 		}

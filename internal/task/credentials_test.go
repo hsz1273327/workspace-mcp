@@ -395,14 +395,24 @@ func TestControlCredentialsPerHostGitOverrides(t *testing.T) {
 		t.Fatalf("expected global ssh key fallback for gitea.internal:4000, got %q", fbM["GIT_SSH_COMMAND"])
 	}
 
-	// 5. Unmatched host falls back to global defaults
+	// 5. Built-in forge host falls back to global defaults
 	uEnv, uArgs := cc.PrepareCommandForHost("git", "gitlab.com", nil, []string{"status"})
 	uM := envMap(uEnv)
 	if !strings.Contains(joined(uArgs), "user.name=Global Bot") || !strings.Contains(joined(uArgs), "user.email=global@example.com") {
 		t.Fatalf("unexpected global fallback args: %v", uArgs)
 	}
 	if !strings.Contains(uM["GIT_SSH_COMMAND"], globalKey) {
-		t.Fatalf("expected global ssh key for unmatched host, got %q", uM["GIT_SSH_COMMAND"])
+		t.Fatalf("expected global ssh key for built-in forge host, got %q", uM["GIT_SSH_COMMAND"])
+	}
+
+	// 5b. Unconfigured/unknown host must NOT receive the global SSH key or git identity.
+	xEnv, xArgs := cc.PrepareCommandForHost("git", "unknown.example.com", nil, []string{"status"})
+	xM := envMap(xEnv)
+	if strings.Contains(joined(xArgs), "user.name=") || strings.Contains(joined(xArgs), "user.email=") {
+		t.Fatalf("unknown host must not receive global git identity, got args %v", xArgs)
+	}
+	if _, hasSSH := xM["GIT_SSH_COMMAND"]; hasSSH {
+		t.Fatalf("unknown host must not receive global SSH key, got %q", xM["GIT_SSH_COMMAND"])
 	}
 
 	// 6. Unreadable host ssh_key_path must fail closed at startup
@@ -414,6 +424,55 @@ func TestControlCredentialsPerHostGitOverrides(t *testing.T) {
 		},
 	}); err == nil {
 		t.Fatalf("expected fail-closed error for unreadable host ssh_key_path")
+	}
+}
+
+func TestCloneRepoHostPolicyFromCredentials(t *testing.T) {
+	wsRoot := t.TempDir()
+	proj := "gitea.internal.local/team/repo"
+	existing := filepath.Join(wsRoot, filepath.FromSlash(proj))
+	if err := os.MkdirAll(existing, 0o755); err != nil {
+		t.Fatalf("mkdir existing target: %v", err)
+	}
+	t.Setenv("TEST_INSECURE_GITEA_TOKEN_81", "gitea_insecure_secret_token")
+	cc, err := NewControlCredentials(config.CredentialsConfig{
+		Gitea: map[string]config.GiteaCredentialsConfig{
+			"corp": {
+				URL:      "https://gitea.internal.local",
+				TokenEnv: "TEST_INSECURE_GITEA_TOKEN_81",
+				Insecure: true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewControlCredentials: %v", err)
+	}
+	defer cc.Close()
+
+	guard, err := security.NewPathGuard(wsRoot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := security.NewOutputProcessor("", 4096, nil)
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), out, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+	})
+	defer mgr.Shutdown()
+	mgr.SetCredentials(cc)
+
+	// Configured insecure Gitea host permits plaintext http and reaches the existing-target check.
+	if _, err := mgr.CloneRepoWithOptions(context.Background(), CloneRepoOptions{
+		URL: "http://gitea.internal.local/team/repo.git",
+	}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected configured insecure gitea host to pass policy and reach existing check, got %v", err)
+	}
+
+	// Unknown non-loopback host remains blocked by the outbound host allowlist.
+	if _, err := mgr.CloneRepoWithOptions(context.Background(), CloneRepoOptions{
+		URL: "https://evil.example.com/team/repo.git",
+	}); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("expected unknown host to be rejected by clone host allowlist, got %v", err)
 	}
 }
 

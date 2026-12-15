@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
@@ -223,6 +224,16 @@ func (e *Engine) Summary() map[string]any {
 	}
 }
 
+// RedactMaxLen returns the byte length of the longest resolved LLM API key secret
+// (or 0 when no secrets are configured), used by streaming log redactors to size
+// their cross-chunk overlap buffer.
+func (e *Engine) RedactMaxLen() int {
+	if e == nil || len(e.secrets) == 0 {
+		return 0
+	}
+	return len(e.secrets[0])
+}
+
 // RedactSecrets scrubs all resolved LLM API keys from raw bytes before output or log persistence.
 func (e *Engine) RedactSecrets(raw []byte) []byte {
 	if e == nil || len(e.secrets) == 0 || len(raw) == 0 {
@@ -394,16 +405,53 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	runID := fmt.Sprintf("r%d-%d", e.runSeq.Add(1), time.Now().UnixNano())
 
 	if e.runtime == "direct" {
-		cmd := exec.CommandContext(ctx, e.binary, piArgs...)
-		cmd.Dir = workDir
-		cmd.Stdin = strings.NewReader(req.Prompt)
-		configureCmdGroup(cmd)
-		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames))
+		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames)+1)
 		cmdEnv = append(cmdEnv, baseEnv...)
 		for _, k := range e.apiKeyNames {
 			cmdEnv = append(cmdEnv, k+"="+e.apiKeyVals[k])
 		}
-		cmd.Env = cmdEnv
+
+		releaseFn := func() {}
+		var cmd *exec.Cmd
+		if req.Mode == ModeReview {
+			// Confine direct-runtime review subagents to read-only access on workDir
+			// plus an ephemeral temp directory via Linux Landlock so prompt injection
+			// cannot read sibling repositories or host secret files.
+			reviewTmpDir, mkErr := os.MkdirTemp("", "workspace-mcp-review-tmp-*")
+			if mkErr != nil {
+				return nil, fmt.Errorf("create direct review temp dir: %w", mkErr)
+			}
+			releaseFn = func() { _ = os.RemoveAll(reviewTmpDir) }
+			cmdEnv = append(cmdEnv, "HOME="+reviewTmpDir)
+			var extraRO []string
+			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
+				extraRO = append(extraRO, nodePath)
+			}
+			var prepErr error
+			cmd, prepErr = security.PrepareLandlockCommand(ctx, security.LandlockCommandRequest{
+				Config: security.SandboxConfig{
+					Mode:         security.SandboxLandlock,
+					ExtraROPaths: extraRO,
+				},
+				RepoRoot:     workDir,
+				WorkDir:      workDir,
+				TempDir:      reviewTmpDir,
+				Command:      e.binary,
+				Args:         piArgs,
+				Env:          cmdEnv,
+				ReadOnlyRepo: true,
+			})
+			if prepErr != nil {
+				releaseFn()
+				return nil, fmt.Errorf("prepare landlock sandbox for direct review: %w", prepErr)
+			}
+		} else {
+			cmd = exec.CommandContext(ctx, e.binary, piArgs...)
+			cmd.Dir = workDir
+			cmd.Env = cmdEnv
+		}
+		cmd.Stdin = strings.NewReader(req.Prompt)
+		configureCmdGroup(cmd)
 
 		var cancelOnce sync.Once
 		cancel := func() {
@@ -414,7 +462,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		return &PreparedCommand{
 			Cmd:     cmd,
 			RunID:   runID,
-			Release: func() {},
+			Release: releaseFn,
 			Cancel:  cancel,
 		}, nil
 	}
@@ -713,6 +761,12 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 	runCmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 	runCmd.Env = runEnv
 	if out, err := runCmd.CombinedOutput(); err != nil {
+		// Best-effort cleanup in case docker daemon created the container before ctx cancellation/error.
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanCmd := exec.CommandContext(cleanCtx, e.dockerBinary, "rm", "-f", containerName)
+		cleanCmd.Env = baseEnv
+		_ = cleanCmd.Run()
+		cleanCancel()
 		return fmt.Errorf("start subagent docker container %q: %w: %s", containerName, err, e.RedactString(strings.TrimSpace(string(out))))
 	}
 
@@ -755,8 +809,6 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 	e.mu.Lock()
 	for name, mc := range e.containers {
 		if mc.running && mc.activeRuns == 0 && !mc.lastUsed.IsZero() && now.Sub(mc.lastUsed) >= e.cfg.IdleTTL.Duration {
-			mc.running = false
-			delete(e.containers, name)
 			toRemove = append(toRemove, name)
 		}
 	}
@@ -767,14 +819,28 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 	}
 
 	baseEnv := e.output.FilterEnv(os.Environ())
+	reclaimedAny := false
 	for _, name := range toRemove {
 		rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		rmCmd := exec.CommandContext(rmCtx, e.dockerBinary, "rm", "-f", name)
 		rmCmd.Env = baseEnv
-		_ = rmCmd.Run()
+		err := rmCmd.Run()
 		cancel()
+		if err != nil {
+			slog.Warn("failed to remove idle subagent docker container; will retry on next sweep", "container", name, "error", err)
+			continue
+		}
+		e.mu.Lock()
+		if mc := e.containers[name]; mc != nil {
+			mc.running = false
+			if mc.activeRuns == 0 {
+				delete(e.containers, name)
+			}
+		}
+		e.mu.Unlock()
+		reclaimedAny = true
 	}
-	return true
+	return reclaimedAny
 }
 
 // Shutdown stops and removes all managed DinD dispatch subagent containers (if any).
@@ -788,10 +854,8 @@ func (e *Engine) Shutdown() {
 	var toRemove []string
 	e.mu.Lock()
 	for name, mc := range e.containers {
-		if mc.running {
-			mc.running = false
-			toRemove = append(toRemove, name)
-		}
+		mc.running = false
+		toRemove = append(toRemove, name)
 		delete(e.containers, name)
 	}
 	e.mu.Unlock()

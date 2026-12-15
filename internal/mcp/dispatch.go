@@ -25,7 +25,7 @@ type DispatchSubagentInput struct {
 	SessionID  string `json:"session_id,omitempty" jsonschema:"Optional pi session ID to resume/continue an existing subagent session (requires subagent.session_dir)"`
 	Model      string `json:"model,omitempty" jsonschema:"Optional model override for this dispatch run"`
 	Provider   string `json:"provider,omitempty" jsonschema:"Optional provider override for this dispatch run"`
-	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds (bounded by subagent.max_timeout)"`
+	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for large multi-file tasks."`
 }
 
 func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
@@ -114,6 +114,7 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				return pc.Cmd, pc.Cancel, nil
 			},
 			Redact:        deps.Subagent.RedactSecrets,
+			RedactMaxLen:  deps.Subagent.RedactMaxLen(),
 			FormatSummary: subagent.FormatSubagentSummary,
 			OnComplete: func(_ task.BGStatus) {
 				if prepCmd != nil {

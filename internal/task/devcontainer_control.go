@@ -100,6 +100,20 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 		return nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
 	}
 
+	// For synchronous lifecycle actions, atomically reserve an in-flight sync slot under
+	// m.mu so concurrent run_bash/start_bg/devcontainer_control calls cannot race between
+	// the conflict check above and the actual execution below.
+	if !opts.Background {
+		releaseSync, busy, reserveErr := m.reserveSyncSlot(repoRoot)
+		if reserveErr != nil {
+			return nil, reserveErr
+		}
+		if busy {
+			return nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
+		}
+		defer releaseSync()
+	}
+
 	if act == "up" {
 		if opts.Background {
 			st, stErr := m.router.DevContainerStatus(ctx, project, repoRoot)
@@ -172,7 +186,10 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 			return m.startDevContainerLifecycleBG(project, repoRoot, act, opts.Timeout)
 		}
 
-		effTimeout := clampTimeout(opts.Timeout, m.limits.MaxSyncTimeout, m.limits.MaxBGTimeout)
+		// Synchronous rebuild is bounded by MaxSyncTimeout (not MaxBGTimeout) so it cannot
+		// block past HTTP write_timeout or hold an activeSync slot for hours; long rebuilds
+		// must use background=true.
+		effTimeout := clampTimeout(opts.Timeout, m.limits.MaxSyncTimeout, m.limits.MaxSyncTimeout)
 		execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 		defer cancel()
 
@@ -247,20 +264,7 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, timeout time.Duration) (*DevContainerControlResult, error) {
 	rebuild := act == "rebuild"
 
-	commitBG, releaseBG, err := m.reserveBGSlot(func() error {
-		if m.activeSync[repoRoot] > 0 {
-			return fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
-		}
-		for _, t := range m.tasks {
-			t.mu.Lock()
-			busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot
-			t.mu.Unlock()
-			if busy {
-				return fmt.Errorf("cannot %s devcontainer for %q while synchronous or background tasks are running", act, project)
-			}
-		}
-		return nil
-	})
+	commitBG, releaseBG, releaseLifecycle, err := m.reserveDevContainerLifecycleBGSlot(repoRoot, project, act)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +281,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		}
 		return nil, err
 	}
-	cmd.Env = m.output.FilterEnv(os.Environ())
+	cmd.Env = runtime.SanitizeDevContainerEnv(m.output.FilterEnv(os.Environ()))
 
 	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
@@ -299,7 +303,14 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 	}
 
 	configureProcessGroup(cmd)
-	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
+	var redactFn func([]byte) []byte
+	redactMaxLen := 0
+	if m.output != nil {
+		if redactMaxLen = m.output.MaxRedactValueLen(); redactMaxLen > 0 {
+			redactFn = m.output.RedactSecrets
+		}
+	}
+	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
@@ -307,6 +318,9 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		cancel()
 		if logFile != nil {
 			_ = logFile.Close()
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
 		}
 		if errors.Is(err, exec.ErrNotFound) {
 			missing := missingToolName(err, m.router.DevContainerCLI())
@@ -341,6 +355,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		logFile:  logFile,
 		doneCh:   make(chan struct{}),
 		onComplete: func(status BGStatus) {
+			defer releaseLifecycle()
 			if status == BGStatusCompleted {
 				m.router.MarkDevContainerTracked(repoRoot)
 			}

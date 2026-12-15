@@ -2,11 +2,13 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -68,7 +70,7 @@ func (rl *reviewHTTPRateLimiter) Allow(ip string, now time.Time) bool {
 			}
 		}
 		if _, exists := rl.entries[ip]; !exists && len(rl.entries) >= maxReviewHTTPRateTrackedIPs {
-			return false
+			evictReviewOldestBucket(rl.entries)
 		}
 	}
 
@@ -88,6 +90,28 @@ func (rl *reviewHTTPRateLimiter) Allow(ip string, now time.Time) bool {
 	return true
 }
 
+// evictReviewOldestBucket deletes the single bucket whose most recent request is
+// oldest, so spoofed/many-IP traffic cannot permanently 429 new legitimate IPs.
+func evictReviewOldestBucket(entries map[string][]time.Time) {
+	var oldestIP string
+	var oldestTime time.Time
+	first := true
+	for ip, list := range entries {
+		var latest time.Time
+		if len(list) > 0 {
+			latest = list[len(list)-1]
+		}
+		if first || latest.Before(oldestTime) {
+			oldestIP = ip
+			oldestTime = latest
+			first = false
+		}
+	}
+	if !first {
+		delete(entries, oldestIP)
+	}
+}
+
 // ReviewCodeInput is the input schema for the dedicated read-only review_code MCP tool.
 type ReviewCodeInput struct {
 	Mode       string   `json:"mode,omitempty" jsonschema:"Review mode: \"diff\" (default; review branch/working-tree changes) or \"full\" (comprehensive full-repository or paths subtree audit)"`
@@ -101,7 +125,7 @@ type ReviewCodeInput struct {
 	Model      string   `json:"model,omitempty" jsonschema:"Optional model override for this review run"`
 	Title      string   `json:"title,omitempty" jsonschema:"Optional short task label (e.g. 'PR #89 diff review') included in list_bg and completion notifications for self-describing async wake-ups"`
 	Provider   string   `json:"provider,omitempty" jsonschema:"Optional provider override for this review run"`
-	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (bounded by subagent.max_timeout)"`
+	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for mode=full repo audits."`
 }
 
 // ReviewHTTPRequest is the JSON request body accepted by optional POST /v1/review for CI integration.
@@ -240,6 +264,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 			return pc.Cmd, pc.Cancel, nil
 		},
 		Redact:        deps.Subagent.RedactSecrets,
+		RedactMaxLen:  deps.Subagent.RedactMaxLen(),
 		FormatSummary: subagent.FormatSubagentSummary,
 		OnComplete: func(_ task.BGStatus) {
 			if prepCmd != nil {
@@ -264,7 +289,7 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	if expectedToken == "" {
 		return nil, fmt.Errorf("subagent.review_http.bearer_token_env %q is not set or empty", tokenEnv)
 	}
-	expectedBytes := []byte(expectedToken)
+	expectedHash := sha256.Sum256([]byte(expectedToken))
 
 	ipResolver, err := security.NewClientIPResolver(deps.Config.Server.TrustedProxies, deps.Config.Server.ClientIPHeader)
 	if err != nil {
@@ -305,8 +330,8 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			writeJSONError(w, http.StatusUnauthorized, "missing or invalid Authorization Bearer token")
 			return
 		}
-		provided := []byte(strings.TrimSpace(authHeader[len(bearerPrefix):]))
-		if subtle.ConstantTimeCompare(provided, expectedBytes) != 1 {
+		providedHash := sha256.Sum256([]byte(strings.TrimSpace(authHeader[len(bearerPrefix):])))
+		if subtle.ConstantTimeCompare(providedHash[:], expectedHash[:]) != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="workspace-mcp-review"`)
 			writeJSONError(w, http.StatusUnauthorized, "invalid Bearer token")
 			return
@@ -342,7 +367,11 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 
 		projectID, repoRoot, statusCode, err := resolveOrCloneReviewRepo(r.Context(), deps, req)
 		if err != nil {
-			writeJSONError(w, statusCode, err.Error())
+			publicMsg := "failed to resolve repository for review"
+			if statusCode == http.StatusBadRequest {
+				publicMsg = "invalid review request"
+			}
+			writeReviewError(w, deps, statusCode, publicMsg, err)
 			return
 		}
 
@@ -365,7 +394,7 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			Git:      deps.Tasks,
 		})
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			writeReviewError(w, deps, http.StatusBadRequest, "failed to prepare review for the requested repository and refs", err)
 			return
 		}
 		defer prepReview.Cleanup()
@@ -383,7 +412,7 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		}
 		res, err := deps.Subagent.RunReview(r.Context(), prepReview, req.Model, req.Provider, timeout)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeReviewError(w, deps, http.StatusInternalServerError, "review execution failed", err)
 			return
 		}
 
@@ -404,10 +433,9 @@ func resolveOrCloneReviewRepo(ctx context.Context, deps Dependencies, req Review
 		projectID, repoRoot, err := deps.Workspace.ResolveRepoRoot(project)
 		if err == nil {
 			if repoURL != "" {
-				urlProj, urlErr := task.ResolveCloneProjectID(task.CloneRepoOptions{
-					URL:         repoURL,
-					HostAliases: deps.Config.Workspace.HostAliases,
-				})
+				urlProj, urlErr := task.ResolveCloneProjectID(cloneOptionsFromConfig(deps.Config, task.CloneRepoOptions{
+					URL: repoURL,
+				}))
 				if urlErr != nil {
 					return "", "", http.StatusBadRequest, urlErr
 				}
@@ -430,10 +458,9 @@ func resolveOrCloneReviewRepo(ctx context.Context, deps Dependencies, req Review
 		}
 	}
 
-	cloneOpts := task.CloneRepoOptions{
-		URL:         repoURL,
-		HostAliases: deps.Config.Workspace.HostAliases,
-	}
+	cloneOpts := cloneOptionsFromConfig(deps.Config, task.CloneRepoOptions{
+		URL: repoURL,
+	})
 	targetProj, err := task.ResolveCloneProjectID(cloneOpts)
 	if err != nil {
 		return "", "", http.StatusBadRequest, err
@@ -457,6 +484,16 @@ func resolveOrCloneReviewRepo(ctx context.Context, deps Dependencies, req Review
 		return "", "", http.StatusBadGateway, fmt.Errorf("clone repository %q failed (exit=%d): %s", targetProj, cloneRes.ExitCode, cloneRes.Output)
 	}
 	return cloneRes.Project, cloneRes.WorkDir, http.StatusOK, nil
+}
+
+func writeReviewError(w http.ResponseWriter, deps Dependencies, status int, publicMsg string, err error) {
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	// Keep absolute paths, git stderr, and other internal details in server logs only.
+	logger.Error("review HTTP request failed", "status", status, "error", err)
+	writeJSONError(w, status, publicMsg)
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {

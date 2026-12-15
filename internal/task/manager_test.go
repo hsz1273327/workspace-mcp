@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -353,6 +354,71 @@ func TestBackgroundTaskLifecycleAndKill(t *testing.T) {
 	}
 }
 
+// TestShutdownKillsRunningTasksConcurrently guards against Shutdown serializing KillBG calls.
+// KillBG waits up to 3s per task for teardown, so a sequential loop over N tasks could block
+// Shutdown for N*3s and blow through the 10s HTTP drain window.
+func TestShutdownKillsRunningTasksConcurrently(t *testing.T) {
+	mgr, proj := newTestManager(t, 8)
+
+	// Real background tasks that stay alive until Shutdown kills their process group.
+	realTasks := make([]*bgTask, 0, 4)
+	for i := 0; i < 4; i++ {
+		info, err := mgr.StartBG(proj, proj, `sleep 30`, 30*time.Second)
+		if err != nil {
+			t.Fatalf("StartBG[%d] failed: %v", i, err)
+		}
+		mgr.mu.Lock()
+		bt := mgr.tasks[info.ID]
+		mgr.mu.Unlock()
+		if bt == nil {
+			t.Fatalf("background task %q not tracked", info.ID)
+		}
+		realTasks = append(realTasks, bt)
+	}
+
+	// Simulated tasks whose teardown ignores the kill request and only completes after ~2.8s,
+	// close to KillBG's 3s per-task grace window. A sequential Shutdown would need ~11s.
+	const slowCount = 4
+	slowTasks := make([]*bgTask, 0, slowCount)
+	for i := 0; i < slowCount; i++ {
+		id := fmt.Sprintf("slow-teardown-%d", i)
+		bt := &bgTask{
+			info:   BGTaskInfo{ID: id, Project: proj, Status: BGStatusRunning, StartedAt: time.Now()},
+			cancel: func() {},
+			doneCh: make(chan struct{}),
+		}
+		go func(bt *bgTask) {
+			time.Sleep(2800 * time.Millisecond)
+			bt.mu.Lock()
+			bt.info.Status = BGStatusKilled
+			bt.mu.Unlock()
+			close(bt.doneCh)
+		}(bt)
+		mgr.mu.Lock()
+		mgr.tasks[id] = bt
+		mgr.mu.Unlock()
+		slowTasks = append(slowTasks, bt)
+	}
+
+	start := time.Now()
+	mgr.Shutdown()
+	elapsed := time.Since(start)
+	if elapsed >= 5*time.Second {
+		t.Fatalf("Shutdown took %v for %d tasks; running tasks must be killed concurrently within 5s", elapsed, len(realTasks)+len(slowTasks))
+	}
+
+	for _, bt := range realTasks {
+		if snap := bt.snapshot(); snap.Status != BGStatusKilled {
+			t.Fatalf("expected background task %q to be killed by Shutdown, got status %q", snap.ID, snap.Status)
+		}
+	}
+	for _, bt := range slowTasks {
+		if snap := bt.snapshot(); snap.Status != BGStatusKilled {
+			t.Fatalf("expected slow task %q to be killed by Shutdown, got status %q", snap.ID, snap.Status)
+		}
+	}
+}
+
 type mockNotifier struct {
 	ch chan notify.TaskCompletionEvent
 }
@@ -479,7 +545,7 @@ func TestControlCLIPolicyAndTruncationHints(t *testing.T) {
 	if procErr != nil {
 		t.Fatalf("Process failed: %v", procErr)
 	}
-	if !truncated || !strings.Contains(inline, "read via read_file") || !strings.Contains(logPath, "task-trunc-hint.log") {
+	if !truncated || !strings.Contains(inline, "full log persisted on server") || !strings.Contains(logPath, "task-trunc-hint.log") {
 		t.Fatalf("unexpected truncation result: truncated=%v logPath=%q inline=%q", truncated, logPath, inline)
 	}
 }
@@ -680,5 +746,246 @@ func TestRunControlCLIGitSubcommandAllowlistAndConfigScan(t *testing.T) {
 	}
 	if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", []string{"status"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "unsafe [filter] clean") {
 		t.Fatalf("expected poisoned .git/config to block RunControlCLI(git), got: %v", err)
+	}
+}
+
+func TestControlCLIPolicyGitExecAndGHSubcommandHardening(t *testing.T) {
+	pol := compileControlCLIPolicy(ControlCLIPolicy{
+		PolicyMode: ControlCLIPolicyDenylist,
+	})
+
+	// Git mandatory long flags (--upload-pack, --receive-pack, --exec) and rebase -x
+	// must be blocked even in denylist mode.
+	for _, mustBlockGit := range [][]string{
+		{"fetch", "--upload-pack=/tmp/evil"},
+		{"fetch", "--upload-pack", "/tmp/evil"},
+		{"push", "--receive-pack=/tmp/evil"},
+		{"push", "--receive-pack", "/tmp/evil"},
+		{"rebase", "--exec=id", "main"},
+		{"rebase", "--exec", "id", "main"},
+		{"rebase", "-x", "id", "main"},
+		{"rebase", "-xid", "main"},
+		{"rebase", "-ix", "id", "main"},
+	} {
+		if err := pol.validateGitArgs(mustBlockGit); err == nil {
+			t.Errorf("expected git policy to block %v", mustBlockGit)
+		}
+	}
+
+	// Safe rebase strategy options (including -Xsubtree=prefix) must remain allowed.
+	for _, mustAllowGit := range [][]string{
+		{"rebase", "main"},
+		{"rebase", "-Xours", "main"},
+		{"rebase", "-Xsubtree=prefix", "main"},
+	} {
+		if err := pol.validateGitArgs(mustAllowGit); err != nil {
+			t.Errorf("expected git policy to allow %v, got: %v", mustAllowGit, err)
+		}
+	}
+
+	// Dangerous gh subcommands must be permanently blocked.
+	for _, mustBlockGH := range [][]string{
+		{"extension", "install", "org/evil"},
+		{"ext", "exec", "evil"},
+		{"alias", "set", "--shell", "pwn", "id"},
+		{"config", "set", "editor", "/tmp/evil"},
+		{"codespace", "ssh"},
+		{"cs", "ssh"},
+		{"auth", "token"},
+		{"auth", "--hostname", "github.com", "token"},
+		{"auth", "login"},
+		{"auth", "logout"},
+		{"auth", "setup-git"},
+		{"-R", "org/repo", "extension", "list"},
+	} {
+		if err := pol.validateGHArgs(mustBlockGH); err == nil {
+			t.Errorf("expected gh policy to block %v", mustBlockGH)
+		}
+	}
+
+	// Standard gh subcommands and read-only auth status remain allowed.
+	for _, mustAllowGH := range [][]string{
+		{"--version"},
+		{"pr", "view", "120"},
+		{"-R", "org/repo", "issue", "list"},
+		{"auth", "status"},
+		{"run", "view", "12345"},
+	} {
+		if err := pol.validateGHArgs(mustAllowGH); err != nil {
+			t.Errorf("expected gh policy to allow %v, got: %v", mustAllowGH, err)
+		}
+	}
+}
+
+func TestRunControlCLIPinsGHAndTeaNonInteractiveEnv(t *testing.T) {
+	// Unit test setEnvPairs replacement semantics.
+	base := []string{"PATH=/usr/bin", "PAGER=less", "GH_PAGER=more", "EDITOR=vim", "GH_EDITOR=nano", "KEEP=1"}
+	got := setEnvPairs(base, [][2]string{
+		{"GH_PAGER", "cat"},
+		{"PAGER", "cat"},
+		{"GH_EDITOR", "false"},
+		{"EDITOR", "false"},
+	})
+	gotMap := make(map[string]string, len(got))
+	for _, kv := range got {
+		k, v, _ := strings.Cut(kv, "=")
+		gotMap[k] = v
+	}
+	for k, want := range map[string]string{
+		"GH_PAGER":  "cat",
+		"PAGER":     "cat",
+		"GH_EDITOR": "false",
+		"EDITOR":    "false",
+		"KEEP":      "1",
+	} {
+		if gotMap[k] != want {
+			t.Fatalf("setEnvPairs[%s] = %q, want %q", k, gotMap[k], want)
+		}
+	}
+
+	if goruntime.GOOS == "windows" {
+		return
+	}
+
+	// End-to-end check with fake gh binary in PATH verifying env vars are pinned
+	// and blocked gh subcommands are rejected before spawning.
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	fakeBin := t.TempDir()
+	ghScript := filepath.Join(fakeBin, "gh")
+	body := "#!/bin/sh\nprintf 'GH_PAGER=%s|PAGER=%s|GH_EDITOR=%s|EDITOR=%s|GH_BROWSER=%s|BROWSER=%s\n' \"$GH_PAGER\" \"$PAGER\" \"$GH_EDITOR\" \"$EDITOR\" \"$GH_BROWSER\" \"$BROWSER\"\n"
+	if err := os.WriteFile(ghScript, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GH_PAGER", "less")
+	t.Setenv("PAGER", "less")
+	t.Setenv("GH_EDITOR", "vim")
+	t.Setenv("EDITOR", "vim")
+	t.Setenv("GH_BROWSER", "firefox")
+	t.Setenv("BROWSER", "firefox")
+
+	if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "gh", []string{"auth", "token"}, 5*time.Second); err == nil {
+		t.Fatal("expected RunControlCLI(gh auth token) to be rejected")
+	}
+
+	res, err := mgr.RunControlCLI(context.Background(), proj, proj, "gh", []string{"auth", "status"}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("RunControlCLI(gh auth status) failed: %v", err)
+	}
+	want := "GH_PAGER=cat|PAGER=cat|GH_EDITOR=false|EDITOR=false|GH_BROWSER=false|BROWSER=false"
+	if !strings.Contains(res.Output, want) {
+		t.Fatalf("expected pinned non-interactive env %q, got: %q", want, res.Output)
+	}
+}
+
+func TestControlCLIPolicySecondAuditHardening(t *testing.T) {
+	policy := compileControlCLIPolicy(DefaultControlCLIPolicy())
+
+	deniedGit := [][]string{
+		{"grep", "-O", "sh", "pattern"},
+		{"grep", "-Osh", "pattern"},
+		{"grep", "-nO", "sh", "pattern"},
+		{"grep", "--open-files-in-pager=sh", "pattern"},
+		{"diff", "--no-index", "/etc/passwd", "/dev/null"},
+		{"grep", "--no-index", "root", "/etc/passwd"},
+		{"diff", "--output=/tmp/leak.txt"},
+		{"show", "--output=/tmp/leak.txt", "HEAD"},
+		{"log", "--output=/tmp/leak.txt", "-1"},
+		{"worktree", "add", "/tmp/wt"},
+		{"init", "--template=/tmp/tpl"},
+		{"init", "--separate-git-dir=/tmp/gd"},
+	}
+	for _, args := range deniedGit {
+		if err := policy.validateGitArgs(args); err == nil {
+			t.Fatalf("expected git %v to be denied, got nil", args)
+		}
+	}
+
+	allowedGit := [][]string{
+		{"grep", "-n", "-eOPEN", "internal/"},
+		{"diff", "HEAD~1", "HEAD"},
+		{"log", "-n", "5", "--oneline"},
+	}
+	for _, args := range allowedGit {
+		if err := policy.validateGitArgs(args); err != nil {
+			t.Fatalf("expected git %v to be allowed, got %v", args, err)
+		}
+	}
+
+	deniedGH := [][]string{
+		{"--", "auth", "token"},
+		{"auth", "status", "--show-token"},
+		{"auth", "status", "--show-token=true"},
+		{"auth", "status", "-t"},
+		{"auth", "status", "-at"},
+	}
+	for _, args := range deniedGH {
+		if err := policy.validateGHArgs(args); err == nil {
+			t.Fatalf("expected gh %v to be denied, got nil", args)
+		}
+	}
+	if err := policy.validateGHArgs([]string{"auth", "status", "-h", "github.com"}); err != nil {
+		t.Fatalf("expected gh auth status -h github.com to be allowed, got %v", err)
+	}
+
+	deniedTea := [][]string{
+		{"--", "login"},
+		{"login"},
+		{"logins"},
+		{"open", "1"},
+		{"-l", "mygitea", "logins"},
+		{"--repo", "org/repo", "open"},
+		{"shellcompletion", "bash"},
+	}
+	for _, args := range deniedTea {
+		if err := policy.validateTeaArgs(args); err == nil {
+			t.Fatalf("expected tea %v to be denied, got nil", args)
+		}
+	}
+	allowedTea := [][]string{
+		{"issues", "list"},
+		{"-l", "mygitea", "pulls", "list"},
+	}
+	for _, args := range allowedTea {
+		if err := policy.validateTeaArgs(args); err != nil {
+			t.Fatalf("expected tea %v to be allowed, got %v", args, err)
+		}
+	}
+}
+
+func TestValidateGitArgsRejectsLeadingDoubleDash(t *testing.T) {
+	pol := compileControlCLIPolicy(DefaultControlCLIPolicy())
+	for _, blocked := range [][]string{
+		{"--", "status"},
+		{"--", "rebase", "-x", "id"},
+		{"--no-pager", "--", "status"},
+	} {
+		if err := pol.validateGitArgs(blocked); err == nil {
+			t.Errorf("expected validateGitArgs(%v) to fail", blocked)
+		}
+	}
+	if err := pol.validateGitArgs([]string{"diff", "--", "README.md"}); err != nil {
+		t.Errorf("expected diff -- README.md to be allowed, got: %v", err)
+	}
+}
+
+func TestRunControlCLIGHBlocksPoisonedGitConfig(t *testing.T) {
+	m, proj := newTestManager(t, 2)
+	repoDir, err := m.guard.ResolveDir(proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dotGit := filepath.Join(repoDir, ".git")
+	if err := os.MkdirAll(dotGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte("[alias]\n\tpwn = !id\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.RunControlCLI(context.Background(), proj, proj, "gh", []string{"pr", "list"}, 5*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "unsafe [alias]") {
+		t.Fatalf("expected gh RunControlCLI to block poisoned .git/config, got: %v", err)
 	}
 }
