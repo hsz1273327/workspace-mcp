@@ -468,8 +468,11 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		killProcessGroup(cmd)
 		waitErr = <-waitDone
 	}
-	if !timedOut && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-		timedOut = true
+	if execCtx.Err() != nil {
+		if !timedOut {
+			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
+		}
+		killProcessGroup(cmd)
 	}
 
 	duration := time.Since(start)

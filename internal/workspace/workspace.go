@@ -209,6 +209,18 @@ func (s *Service) ListWorkspaces() ([]Info, error) {
 		}
 	}
 
+	// If two repositories collide on the same workspace alias, fall back to the
+	// canonical <host>/<owner>/<repo> identifier so callers never route to the wrong repo.
+	aliasCounts := make(map[string]int, len(result))
+	for _, item := range result {
+		aliasCounts[item.Alias]++
+	}
+	for i := range result {
+		if aliasCounts[result[i].Alias] > 1 || s.guard.IsAliasAmbiguous(result[i].Alias) {
+			result[i].Alias = result[i].Name
+		}
+	}
+
 	sort.Slice(result, func(i, j int) bool {
 		return result[i].Name < result[j].Name
 	})

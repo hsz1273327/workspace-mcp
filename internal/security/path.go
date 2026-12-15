@@ -24,10 +24,11 @@ const (
 // PathGuard confines all filesystem and working-directory operations inside a workspace root
 // organized under the canonical <host>/<owner>/<repo> directory layout.
 type PathGuard struct {
-	root            string
-	allowedProjects []string
-	aliasMu         sync.RWMutex
-	aliasCache      map[string]string
+	root             string
+	allowedProjects  []string
+	aliasMu          sync.RWMutex
+	aliasCache       map[string]string
+	ambiguousAliases map[string]struct{}
 }
 
 // NewPathGuard constructs a PathGuard rooted at root, optionally restricted to allowedProjects.
@@ -63,9 +64,10 @@ func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 	}
 
 	return &PathGuard{
-		root:            resolvedRoot,
-		allowedProjects: allowed,
-		aliasCache:      make(map[string]string),
+		root:             resolvedRoot,
+		allowedProjects:  allowed,
+		aliasCache:       make(map[string]string),
+		ambiguousAliases: make(map[string]struct{}),
 	}, nil
 }
 
@@ -195,7 +197,10 @@ func (g *PathGuard) ResolveProject(project string) (string, error) {
 	}
 	norm := strings.Trim(filepath.ToSlash(trimmed), "/")
 	if strings.HasPrefix(norm, workspaceAliasPrefix) && !strings.Contains(norm, "/") {
-		canonical, ok := g.lookupAlias(norm)
+		canonical, ambiguous, ok := g.lookupAlias(norm)
+		if ambiguous {
+			return "", fmt.Errorf("ambiguous workspace alias %q matches multiple repositories; use canonical <host>/<owner>/<repo> path", norm)
+		}
 		if !ok {
 			return "", fmt.Errorf("unknown workspace alias %q", norm)
 		}
@@ -276,7 +281,10 @@ func (g *PathGuard) expandAliasPrefix(rel string) (string, error) {
 	if !strings.HasPrefix(seg0, workspaceAliasPrefix) {
 		return rel, nil
 	}
-	canonical, ok := g.lookupAlias(seg0)
+	canonical, ambiguous, ok := g.lookupAlias(seg0)
+	if ambiguous {
+		return "", fmt.Errorf("ambiguous workspace alias %q matches multiple repositories; use canonical <host>/<owner>/<repo> path", seg0)
+	}
 	if !ok {
 		// Fall back to literal path only if a top-level directory with that exact name exists.
 		if _, err := os.Stat(filepath.Join(g.root, seg0)); err == nil {
@@ -290,30 +298,42 @@ func (g *PathGuard) expandAliasPrefix(rel string) (string, error) {
 	return filepath.FromSlash(canonical + "/" + rest), nil
 }
 
-func (g *PathGuard) lookupAlias(alias string) (string, bool) {
+// IsAliasAmbiguous reports whether alias collides across multiple repositories under root.
+func (g *PathGuard) IsAliasAmbiguous(alias string) bool {
+	_, ambiguous, _ := g.lookupAlias(alias)
+	return ambiguous
+}
+
+func (g *PathGuard) lookupAlias(alias string) (string, bool, bool) {
 	g.aliasMu.RLock()
+	_, isAmb := g.ambiguousAliases[alias]
 	cached, ok := g.aliasCache[alias]
 	g.aliasMu.RUnlock()
-	if ok {
+	if !isAmb && ok {
 		if info, err := os.Stat(filepath.Join(g.root, filepath.FromSlash(cached))); err == nil && info.IsDir() {
-			return cached, true
+			return cached, false, true
 		}
 	}
 
-	fresh := g.scanAliases()
+	fresh, ambiguous := g.scanAliases()
 	g.aliasMu.Lock()
 	g.aliasCache = fresh
+	g.ambiguousAliases = ambiguous
 	g.aliasMu.Unlock()
 
+	if _, amb := ambiguous[alias]; amb {
+		return "", true, false
+	}
 	canonical, found := fresh[alias]
-	return canonical, found
+	return canonical, false, found
 }
 
-func (g *PathGuard) scanAliases() map[string]string {
+func (g *PathGuard) scanAliases() (map[string]string, map[string]struct{}) {
 	result := make(map[string]string)
+	ambiguous := make(map[string]struct{})
 	hosts, err := os.ReadDir(g.root)
 	if err != nil {
-		return result
+		return result, ambiguous
 	}
 	for _, hostEntry := range hosts {
 		host := hostEntry.Name()
@@ -342,25 +362,28 @@ func (g *PathGuard) scanAliases() map[string]string {
 				}
 				canonical := host + "/" + owner + "/" + repo
 				alias := WorkspaceAlias(canonical)
+				if _, alreadyAmb := ambiguous[alias]; alreadyAmb {
+					slog.Warn("workspace alias collision detected; rejecting ambiguous alias",
+						"alias", alias,
+						"canonical", canonical,
+					)
+					continue
+				}
 				if existing, ok := result[alias]; ok && existing != canonical {
-					kept := existing
-					if canonical < existing {
-						kept = canonical
-					}
-					slog.Warn("workspace alias collision detected; keeping lexicographically smaller canonical path",
+					slog.Warn("workspace alias collision detected; rejecting ambiguous alias",
 						"alias", alias,
 						"canonical_a", existing,
 						"canonical_b", canonical,
-						"kept", kept,
 					)
-					result[alias] = kept
+					delete(result, alias)
+					ambiguous[alias] = struct{}{}
 					continue
 				}
 				result[alias] = canonical
 			}
 		}
 	}
-	return result
+	return result, ambiguous
 }
 
 // Open validates target and opens it through an fd-pinned os.Root confined to the

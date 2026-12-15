@@ -667,8 +667,9 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 				return
 			}
-			// Lightweight CSRF guard for cookie-authenticated POSTs.
-			if useBuiltinLogin && r.Header.Get("X-Requested-With") != "workspace-mcp-ui" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
+			// Lightweight CSRF guard for all cookie-authenticated (non-Bearer) POSTs,
+			// covering both builtin dashboard sessions and Cloudflare Access CF_Authorization cookies.
+			if r.Header.Get("X-Requested-With") != "workspace-mcp-ui" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
 				writeJSONError(w, http.StatusForbidden, "missing X-Requested-With header")
 				return
 			}

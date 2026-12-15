@@ -582,7 +582,7 @@ func checkLocalEnvInString(s string) error {
 			defaultVal = expr[colon+1:]
 		}
 		varName = strings.TrimSpace(varName)
-		if varName == "" || !isAllowedDevContainerEnv(strings.ToUpper(varName)) {
+		if varName == "" || !isAllowedLocalEnvRef(strings.ToUpper(varName)) {
 			return fmt.Errorf("${localEnv:%s} references a non-allowlisted host environment variable", varName)
 		}
 		if defaultVal != "" {
@@ -866,6 +866,31 @@ func SanitizeDevContainerEnv(env []string) []string {
 		}
 	}
 	return out
+}
+
+// isAllowedLocalEnvRef defines the strict subset of non-secret host environment variables
+// that untrusted repository devcontainer.json files may reference via ${localEnv:VAR}.
+// Proxy variables (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/FTP_PROXY, which may embed user:pass@
+// credentials) and Docker connection variables are intentionally excluded here even though
+// they are passed to the devcontainer/docker CLI process itself by SanitizeDevContainerEnv.
+func isAllowedLocalEnvRef(upperName string) bool {
+	switch upperName {
+	case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP",
+		"LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CI":
+		return true
+	}
+	if strings.HasPrefix(upperName, "LC_") {
+		return true
+	}
+	if strings.HasPrefix(upperName, "XDG_") {
+		for _, kw := range []string{"TOKEN", "SECRET", "KEY", "PASS", "CRED", "AUTH"} {
+			if strings.Contains(upperName, kw) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func isAllowedDevContainerEnv(upperName string) bool {

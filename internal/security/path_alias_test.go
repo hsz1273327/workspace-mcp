@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-func TestScanAliasesCollisionKeepsLexicographicallySmaller(t *testing.T) {
+func TestScanAliasesCollisionRejectsAmbiguousAlias(t *testing.T) {
 	seen := make(map[string]string)
 	var alias, canonicalA, canonicalB string
 	for i := 0; i < 200000; i++ {
@@ -42,13 +42,25 @@ func TestScanAliasesCollisionKeepsLexicographicallySmaller(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	defer slog.SetDefault(old)
 
-	aliases := guard.scanAliases()
-	want := canonicalA
-	if canonicalB < canonicalA {
-		want = canonicalB
+	aliases, ambiguous := guard.scanAliases()
+	if _, ok := aliases[alias]; ok {
+		t.Fatalf("expected colliding alias %q to be excluded from unique aliases map", alias)
 	}
-	if got := aliases[alias]; got != want {
-		t.Fatalf("expected alias %q to deterministically keep %q, got %q", alias, want, got)
+	if _, ok := ambiguous[alias]; !ok {
+		t.Fatalf("expected colliding alias %q to be recorded as ambiguous", alias)
+	}
+	if !guard.IsAliasAmbiguous(alias) {
+		t.Fatalf("expected IsAliasAmbiguous(%q) == true", alias)
+	}
+	if _, err := guard.Resolve(alias); err == nil || !strings.Contains(err.Error(), "ambiguous workspace alias") {
+		t.Fatalf("expected Resolve(%q) to reject ambiguous alias, got err=%v", alias, err)
+	}
+	// Canonical paths must still resolve unambiguously.
+	if _, err := guard.Resolve(canonicalA); err != nil {
+		t.Fatalf("expected canonicalA to resolve, got: %v", err)
+	}
+	if _, err := guard.Resolve(canonicalB); err != nil {
+		t.Fatalf("expected canonicalB to resolve, got: %v", err)
 	}
 	logText := logs.String()
 	if !strings.Contains(logText, "workspace alias collision") ||

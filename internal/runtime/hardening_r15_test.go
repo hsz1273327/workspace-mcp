@@ -55,7 +55,7 @@ func TestValidateDevContainerConfig_FeaturesBuildOptionsCapsAndLocalEnv_R15(t *t
 		cfg  string
 	}{
 		{"empty features and empty build.options", `{"build":{"dockerfile":"Dockerfile","options":[]},"features":{}}`},
-		{"allowlisted localEnv LANG and HTTP_PROXY", `{"image":"debian:bookworm-slim","remoteEnv":{"LANG":"${localEnv:LANG:C.UTF-8}","HTTP_PROXY":"${localEnv:HTTP_PROXY}"}}`},
+		{"allowlisted localEnv LANG and TZ", `{"image":"debian:bookworm-slim","remoteEnv":{"LANG":"${localEnv:LANG:C.UTF-8}","TZ":"${localEnv:TZ:UTC}"}}`},
 	}
 	for _, tc := range allowed {
 		t.Run("allow_"+tc.name, func(t *testing.T) {

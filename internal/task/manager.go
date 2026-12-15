@@ -384,7 +384,10 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 	if limits.MaxBGTimeout <= 0 {
 		limits.MaxBGTimeout = 4 * time.Hour
 	}
-	if router != nil && output != nil {
+	if output == nil {
+		output = security.NewOutputProcessor("", 32768, nil)
+	}
+	if router != nil {
 		router.SetEnvFilterIfUnset(output.FilterEnv)
 	}
 	return &Manager{
@@ -811,8 +814,11 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 		killProcessGroup(cmd)
 		waitErr = <-waitDone
 	}
-	if !timedOut && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-		timedOut = true
+	if execCtx.Err() != nil {
+		if !timedOut {
+			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
+		}
+		killProcessGroup(cmd)
 	}
 
 	duration := time.Since(start)
@@ -1009,6 +1015,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 		if !timedOut {
 			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
 		}
+		killProcessGroup(cmd)
 		if !cleanedUp && executor.Mode() == runtime.ModeDevContainer {
 			m.cleanupDevContainerExec(repoRoot, execID)
 		}
@@ -1271,6 +1278,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if !timedOut {
 			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		}
+		killProcessGroup(bt.cmd)
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
@@ -1962,6 +1970,11 @@ func (m *Manager) newSyncOutputBuffer(taskID string, creds *ControlCredentials) 
 
 func (m *Manager) newSyncOutputBufferWithLimit(taskID string, creds *ControlCredentials, maxBytes int) *lockedBuffer {
 	overlap := defaultRedactOverlapBytes
+	if m.output != nil {
+		if outLen := m.output.MaxRedactValueLen(); outLen > overlap {
+			overlap = outLen
+		}
+	}
 	var redactFn func([]byte) []byte
 	if creds != nil {
 		if credsLen := creds.RedactMaxLen(); credsLen > overlap {

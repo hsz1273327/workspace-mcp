@@ -1062,9 +1062,16 @@ func (v *CFJWTVerifier) getKey(ctx context.Context, kid string) (any, error) {
 	if ok && hasFetched && age < v.opts.JWKSRefreshInterval {
 		return key, nil
 	}
-	// Coalesce unknown-kid misses within the refresh cooldown window to prevent
-	// unauthenticated outbound JWKS amplification.
-	if !ok && !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < jwksRefreshCooldown(v.opts.JWKSRefreshInterval) {
+	// Coalesce all JWKS refresh triggers (both unknown-kid misses and stale-cache retries)
+	// within the cooldown window to prevent unauthenticated outbound JWKS amplification.
+	if !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < jwksRefreshCooldown(v.opts.JWKSRefreshInterval) {
+		if ok {
+			maxStale := 2 * v.opts.JWKSRefreshInterval
+			if hasFetched && age <= maxStale {
+				return key, nil
+			}
+			return nil, fmt.Errorf("jwks key %q is stale and refresh is in cooldown", kid)
+		}
 		return nil, fmt.Errorf("jwks key %q not found", kid)
 	}
 	v.lastRefreshAttempt = now
@@ -1121,9 +1128,16 @@ func (v *OAuthVerifier) getKey(ctx context.Context, kid string) (any, error) {
 	if ok && hasFetched && age < v.opts.JWKSRefreshInterval {
 		return key, nil
 	}
-	// Coalesce unknown-kid misses within the refresh cooldown window to prevent
-	// unauthenticated outbound JWKS amplification.
-	if !ok && !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < jwksRefreshCooldown(v.opts.JWKSRefreshInterval) {
+	// Coalesce all JWKS refresh triggers (both unknown-kid misses and stale-cache retries)
+	// within the cooldown window to prevent unauthenticated outbound JWKS amplification.
+	if !v.lastRefreshAttempt.IsZero() && now.Sub(v.lastRefreshAttempt) < jwksRefreshCooldown(v.opts.JWKSRefreshInterval) {
+		if ok {
+			maxStale := 2 * v.opts.JWKSRefreshInterval
+			if hasFetched && age <= maxStale {
+				return key, nil
+			}
+			return nil, fmt.Errorf("jwks key %q is stale and refresh is in cooldown", kid)
+		}
 		return nil, fmt.Errorf("jwks key %q not found", kid)
 	}
 	v.lastRefreshAttempt = now

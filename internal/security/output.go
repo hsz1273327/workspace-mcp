@@ -56,6 +56,7 @@ func (p *OutputProcessor) AddExactRedactEnvNames(names ...string) {
 	if p == nil {
 		return
 	}
+	p.redactMu.Lock()
 	if p.exactRedactNames == nil {
 		p.exactRedactNames = make(map[string]struct{}, len(names))
 	}
@@ -65,6 +66,7 @@ func (p *OutputProcessor) AddExactRedactEnvNames(names ...string) {
 			p.exactRedactNames[trimmed] = struct{}{}
 		}
 	}
+	p.redactMu.Unlock()
 }
 
 // AddRedactValues registers exact secret values (at least 6 bytes long) to scrub
@@ -224,7 +226,10 @@ func (p *OutputProcessor) FilterEnv(env []string) []string {
 }
 
 func (p *OutputProcessor) isSensitiveKey(upperName string) bool {
-	if _, ok := p.exactRedactNames[upperName]; ok {
+	p.redactMu.RLock()
+	_, exact := p.exactRedactNames[upperName]
+	p.redactMu.RUnlock()
+	if exact {
 		return true
 	}
 	for _, kw := range p.redactKeys {
