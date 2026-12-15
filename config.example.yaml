@@ -335,7 +335,7 @@ execution:
       # require_bilingual_parity: true
       # check_bilingual_links: true
       # enforce_doc_branch_only: true
-      # allowed_branch_prefixes: ["feature/", "fix/", "doc/"]
+      # allowed_branch_prefixes: ["feature/", "fix/", "review/", "doc/"]
       # public_surface_globs: ["internal/config/**", "internal/mcp/**", "Dockerfile", "docker-compose*.yml"]
       # doc_globs: ["README.md", "README.*.md", "docs/**", "config.example.*", "docker-compose.example.*", ".env.example"]
       # docs_reviewed_trailer: "Docs-Reviewed: no-change"

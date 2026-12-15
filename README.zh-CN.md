@@ -75,6 +75,10 @@ cp config.example.yaml config.yaml
 
 ## 开发与发布规范
 
-1. **分支策略**：所有具体业务功能均需先创建 Issue，并从 `master` 拉取以 `feature/`（或 `feature` 前缀）命名的功能分支进行开发。
-2. **功能分支 CI**：`.github/workflows/feature-test.yml` 仅在推送 `feature*` 分支（或手动触发）时运行，自动执行 `go vet`、`go test -race`、`golangci-lint`、编译与按需 Docker 构建校验。
-3. **合并与发布**：CI 通过后通过 Pull Request 合并至 `master`；发布 GitHub Release 时自动触发 `.github/workflows/release.yml`（跨平台二进制 + `checksums.txt`）与 `.github/workflows/docker-release.yaml`（`linux/amd64` + `linux/arm64` 多架构容器镜像）。
+1. **工单驱动的分支策略**：所有开发与审计工作均需先创建 Issue，并从 `master` 切出符合控制面白名单前缀的分支（`["feature/", "fix/", "review/", "doc/"]`，与 `execution.control_cli.git_commit_policy.allowed_branch_prefixes` 保持一致）：
+   - **`feature/<slug>` 与 `fix/<slug>`（交互式开发）**：聚焦于交付目标功能或缺陷修复并通过功能/单元测试，不引入无边界的全仓审查蔓延。
+   - **`review/<slug>`（交互式全范围审计加固）**：专用于风险收敛与安全加固的独立分支，执行自主异构双向审查循环（`修复 -> 推送 -> CI -> 独立 review_code` + 自查）；多轮迭代期间保持 PR 开启，仅当双方均报告清零（**0 Blocker 且 0 Major**）且全部 CI 通过时退出（内置有界震荡熔断机制）。
+   - **`doc/<slug>`**：纯文档分支，与源码改动严格隔离（`enforce_doc_branch_only`）。
+   - **无人值守 `v0.6.0`（`#131`）**：控制面 `IssueRunner` 按单工单严格运行 `mode="diff"` 差异审查循环，不执行无边界全仓审计。
+2. **分支 CI 校验矩阵**：`.github/workflows/feature-test.yml` 在推送 `feature*`、`fix*`、`review*` 分支（或手动触发）时自动运行，执行 `go vet`、`go test -race`、`golangci-lint`、跨平台编译与按需 Docker 构建校验。
+3. **合并与发布**：CI 全部通过后通过 Pull Request 合并至 `master`；发布 GitHub Release 时自动触发 `.github/workflows/release.yml`（跨平台二进制 + `checksums.txt`）与 `.github/workflows/docker-release.yaml`（`linux/amd64` + `linux/arm64` 多架构容器镜像）。

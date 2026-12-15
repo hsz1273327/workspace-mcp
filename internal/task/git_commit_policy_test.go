@@ -165,7 +165,7 @@ func TestGitCommitPolicyPublicSurfaceAndTrailer(t *testing.T) {
 func TestGitCommitPolicyDocBranchIsolationAndBranchPrefix(t *testing.T) {
 	mgr, repoDir, proj := initPolicyTestRepo(t, GitCommitPolicy{
 		Enabled:               true,
-		AllowedBranchPrefixes: []string{"feature/", "fix/", "doc/"},
+		AllowedBranchPrefixes: []string{"feature/", "fix/", "review/", "doc/"},
 	})
 	ctx := context.Background()
 
@@ -214,5 +214,19 @@ func TestGitCommitPolicyDocBranchIsolationAndBranchPrefix(t *testing.T) {
 	}
 	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "doc: single-side pathspec bypass", "docs/guide.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
 		t.Fatalf("expected trailing pathspec commit of docs/guide.md without sibling to be blocked, got: %v", err)
+	}
+
+	// 5. Switch to review/* branch -> ALLOWED by branch prefix whitelist and permits code hardening edits.
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"checkout", "--", "docs/guide.md"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"checkout", "-b", "review/security-hardening"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "internal/private/logic.go"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "fix(security): harden logic"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected code hardening commit on review/* branch to succeed, err=%v res=%+v", err, res)
 	}
 }

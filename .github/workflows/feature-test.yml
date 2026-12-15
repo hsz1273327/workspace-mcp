@@ -1,6 +1,6 @@
 name: Feature Branch Test & Lint
 
-# 仅在 feature / fix 前缀的开发分支推送时触发，合并至 master 时不触发
+# 仅在 feature / fix / review 前缀的开发与审计分支推送时触发，合并至 master 时不触发
 on:
   push:
     branches:
@@ -8,6 +8,8 @@ on:
       - 'feature*'
       - 'fix/**'
       - 'fix*'
+      - 'review/**'
+      - 'review*'
   workflow_dispatch:
 
 concurrency:
