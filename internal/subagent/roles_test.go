@@ -1,0 +1,152 @@
+package subagent
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+)
+
+func TestResolveRolePolicyRoutingAndOverrideGuards(t *testing.T) {
+	cfg := config.SubagentConfig{
+		Roles: map[string]config.SubagentRoleConfig{
+			"clerk": {
+				Model:              "gemini-2.5-flash",
+				LLMProvider:        "google",
+				ExecMode:           "direct",
+				WritablePaths:      []string{"docs/**", "README*.md"},
+				DeniedPaths:        []string{"Dockerfile", ".github/workflows/**"},
+				AllowWriteOverride: false,
+				Timeout:            config.Duration{Duration: 15 * time.Minute},
+			},
+			"assistant": {
+				Model:              "claude-sonnet",
+				LLMProvider:        "anthropic",
+				ExecMode:           "devcontainer",
+				WritablePaths:      []string{"**/*_test.go", "tests/**"},
+				DeniedPaths:        []string{"Dockerfile", ".github/workflows/**"},
+				AllowWriteOverride: true,
+			},
+		},
+	}
+
+	// Missing role when roles are configured -> rejected
+	if _, err := ResolveRolePolicy(cfg, "", nil); err == nil || !strings.Contains(err.Error(), "specify role") {
+		t.Fatalf("expected missing role error, got: %v", err)
+	}
+
+	// clerk cannot override writable_paths
+	if _, err := ResolveRolePolicy(cfg, "clerk", []string{"internal/**"}); err == nil || !strings.Contains(err.Error(), "allow_write_override=false") {
+		t.Fatalf("expected clerk override rejection, got: %v", err)
+	}
+
+	// clerk default routing
+	clerkPol, err := ResolveRolePolicy(cfg, "clerk", nil)
+	if err != nil {
+		t.Fatalf("ResolveRolePolicy(clerk): %v", err)
+	}
+	if clerkPol.Model != "gemini-2.5-flash" || clerkPol.Provider != "google" || clerkPol.ExecMode != "subagent" || !clerkPol.EnforceScope {
+		t.Fatalf("unexpected clerk policy: %+v", clerkPol)
+	}
+
+	// assistant override conflicting with denied_paths -> rejected
+	if _, err := ResolveRolePolicy(cfg, "assistant", []string{"Dockerfile"}); err == nil || !strings.Contains(err.Error(), "denied_paths") {
+		t.Fatalf("expected denied_paths conflict rejection, got: %v", err)
+	}
+
+	// assistant valid narrow override -> accepted
+	asstPol, err := ResolveRolePolicy(cfg, "assistant", []string{"internal/helper/**"})
+	if err != nil {
+		t.Fatalf("ResolveRolePolicy(assistant override): %v", err)
+	}
+	if asstPol.ExecMode != "devcontainer" || len(asstPol.WritablePaths) != 1 || asstPol.WritablePaths[0] != "internal/helper/**" {
+		t.Fatalf("unexpected assistant policy: %+v", asstPol)
+	}
+}
+
+func TestEnforceWritePolicyRollbackAndPreservation(t *testing.T) {
+	repoRoot := t.TempDir()
+	for _, dir := range []string{"docs", "internal"} {
+		if err := os.MkdirAll(filepath.Join(repoRoot, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "internal", "core.go"), []byte("package internal\n// original core\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "internal", "core_test.go"), []byte("package internal\n// original test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "docs", "guide.md"), []byte("# Guide\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture baseline before assistant runs
+	snap, err := CaptureWorkspaceSnapshot(repoRoot)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+
+	// Simulate assistant making:
+	// 1) Legal edit to internal/core_test.go
+	// 2) Illegal edit to internal/core.go
+	// 3) Illegal creation of internal/evil.go
+	// 4) Illegal deletion of Dockerfile
+	if err := os.WriteFile(filepath.Join(repoRoot, "internal", "core_test.go"), []byte("package internal\n// updated test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "internal", "core.go"), []byte("package internal\n// UNAUTHORIZED EDIT\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "internal", "evil.go"), []byte("package internal\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repoRoot, "Dockerfile")); err != nil {
+		t.Fatal(err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repoRoot, []string{"**/*_test.go"}, []string{".git/**", "Dockerfile"})
+	if err != nil {
+		t.Fatalf("EnforceWritePolicy: %v", err)
+	}
+	if !audit.PolicyViolation {
+		t.Fatal("expected policy_violation=true")
+	}
+	if len(audit.AllowedChanges) != 1 || audit.AllowedChanges[0] != "internal/core_test.go" {
+		t.Fatalf("expected only internal/core_test.go allowed, got: %v", audit.AllowedChanges)
+	}
+	if len(audit.ViolatedPaths) != 3 || len(audit.RolledBackPaths) != 3 {
+		t.Fatalf("expected 3 violations rolled back, got violated=%v rolled_back=%v", audit.ViolatedPaths, audit.RolledBackPaths)
+	}
+
+	// Verify legal edit preserved and all 3 violations rolled back!
+	if got, _ := os.ReadFile(filepath.Join(repoRoot, "internal", "core_test.go")); !strings.Contains(string(got), "updated test") {
+		t.Fatalf("legal test edit was lost: %q", string(got))
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoRoot, "internal", "core.go")); !strings.Contains(string(got), "original core") {
+		t.Fatalf("illegal core.go edit was not rolled back: %q", string(got))
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, "internal", "evil.go")); !os.IsNotExist(err) {
+		t.Fatal("illegal created file internal/evil.go was not removed")
+	}
+	if got, err := os.ReadFile(filepath.Join(repoRoot, "Dockerfile")); err != nil || string(got) != "FROM scratch\n" {
+		t.Fatalf("deleted Dockerfile was not restored: got=%q err=%v", string(got), err)
+	}
+
+	footer := FormatWritePolicyFooter(audit)
+	if !strings.Contains(footer, "policy_violation: true") || !strings.Contains(footer, "internal/core.go") {
+		t.Fatalf("unexpected policy violation footer:\n%s", footer)
+	}
+
+	// Verify DeriveLandlockRWDirs narrows clerk to docs dir only.
+	clerkDirs := DeriveLandlockRWDirs(repoRoot, []string{"docs/**"})
+	if len(clerkDirs) != 1 || clerkDirs[0] != filepath.Join(repoRoot, "docs") {
+		t.Fatalf("expected Landlock RW dir to be docs only, got: %v", clerkDirs)
+	}
+}

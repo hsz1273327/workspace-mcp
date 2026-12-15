@@ -159,6 +159,28 @@ func TestValidateSubagentAndRBACSwitchErrors(t *testing.T) {
 			wantErr: "invalid subagent.dispatch_exec_mode_prefer",
 		},
 		{
+			name: "role writable_paths dotgit rejected",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.Roles = map[string]SubagentRoleConfig{
+					"clerk": {WritablePaths: []string{".git/config"}},
+				}
+			},
+			wantErr: "cannot target .git metadata",
+		},
+		{
+			name: "role writable_paths traversal rejected",
+			mutate: func(c *Config) {
+				c.Subagent.Enabled = true
+				c.Subagent.Runtime = "direct"
+				c.Subagent.Roles = map[string]SubagentRoleConfig{
+					"clerk": {WritablePaths: []string{"../escape/**"}},
+				}
+			},
+			wantErr: "cannot contain '..' traversal",
+		},
+		{
 			name: "review_http without bearer_token_env",
 			mutate: func(c *Config) {
 				c.Subagent.Enabled = true

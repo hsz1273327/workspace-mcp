@@ -1,0 +1,513 @@
+package subagent
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+)
+
+const (
+	maxSnapshotFiles     = 20000
+	maxSnapshotFileBytes = 5 * 1024 * 1024 // 5 MiB per file for rollback snapshot
+)
+
+var snapshotSkipDirs = map[string]struct{}{
+	".git":         {},
+	"node_modules": {},
+	"vendor":       {},
+	".venv":        {},
+}
+
+// IssueRunSpec is a decoupled single-issue execution specification reserved for
+// interactive role runs (v0.5.0) and future unattended orchestration (v0.6.0 #131).
+type IssueRunSpec struct {
+	QueueID       string        `json:"queue_id,omitempty"`
+	Project       string        `json:"project"`
+	WorkDir       string        `json:"work_dir"`
+	Role          string        `json:"role,omitempty"`
+	IssueNumber   int           `json:"issue_number,omitempty"`
+	Prompt        string        `json:"prompt"`
+	WritablePaths []string      `json:"writable_paths,omitempty"`
+	ExecMode      string        `json:"exec_mode,omitempty"`
+	Timeout       time.Duration `json:"timeout,omitempty"`
+}
+
+// IssueRunResult captures the structured terminal state of a role-scoped subagent run.
+type IssueRunResult struct {
+	QueueID         string   `json:"queue_id,omitempty"`
+	TaskID          string   `json:"task_id"`
+	Role            string   `json:"role,omitempty"`
+	Status          string   `json:"status"`
+	ExitCode        int      `json:"exit_code"`
+	PolicyViolation bool     `json:"policy_violation"`
+	ViolatedPaths   []string `json:"violated_paths,omitempty"`
+	RolledBackPaths []string `json:"rolled_back_paths,omitempty"`
+	AllowedPaths    []string `json:"allowed_paths,omitempty"`
+	Summary         string   `json:"summary,omitempty"`
+}
+
+// ResolvedRolePolicy holds the effective routing and write-boundary policy for a dispatch run.
+type ResolvedRolePolicy struct {
+	RoleName      string
+	Model         string
+	Provider      string
+	ExtraArgs     []string
+	ExecMode      string
+	WritablePaths []string
+	DeniedPaths   []string
+	SystemPrompt  string
+	Timeout       time.Duration
+	EnforceScope  bool
+}
+
+// ResolveRolePolicy resolves the effective role configuration and validates any caller
+// writable_paths override against allow_write_override and denied_paths.
+func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWritable []string) (*ResolvedRolePolicy, error) {
+	trimmedRole := strings.TrimSpace(roleName)
+	if len(cfg.Roles) == 0 {
+		if trimmedRole != "" {
+			return nil, fmt.Errorf("unknown subagent role %q (no subagent.roles configured)", trimmedRole)
+		}
+		if len(overrideWritable) > 0 {
+			for _, p := range overrideWritable {
+				if err := validateRelativeRoleGlob(p); err != nil {
+					return nil, fmt.Errorf("invalid writable_paths entry %q: %w", p, err)
+				}
+			}
+			return &ResolvedRolePolicy{
+				WritablePaths: append([]string(nil), overrideWritable...),
+				DeniedPaths:   []string{".git", ".git/**"},
+				EnforceScope:  true,
+			}, nil
+		}
+		return &ResolvedRolePolicy{}, nil
+	}
+
+	if trimmedRole == "" {
+		names := make([]string, 0, len(cfg.Roles))
+		for k := range cfg.Roles {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		return nil, fmt.Errorf("subagent.roles is configured; specify role (available: %s)", strings.Join(names, ", "))
+	}
+
+	roleCfg, ok := cfg.Roles[trimmedRole]
+	if !ok {
+		names := make([]string, 0, len(cfg.Roles))
+		for k := range cfg.Roles {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		return nil, fmt.Errorf("unknown subagent role %q (available: %s)", trimmedRole, strings.Join(names, ", "))
+	}
+
+	denied := make([]string, 0, len(roleCfg.DeniedPaths)+2)
+	denied = append(denied, ".git", ".git/**")
+	denied = append(denied, roleCfg.DeniedPaths...)
+
+	writable := append([]string(nil), roleCfg.WritablePaths...)
+	if len(overrideWritable) > 0 {
+		if !roleCfg.AllowWriteOverride {
+			return nil, fmt.Errorf("role %q does not permit writable_paths override (allow_write_override=false)", trimmedRole)
+		}
+		cleaned := make([]string, 0, len(overrideWritable))
+		for _, raw := range overrideWritable {
+			p := strings.TrimSpace(raw)
+			if err := validateRelativeRoleGlob(p); err != nil {
+				return nil, fmt.Errorf("invalid writable_paths override %q: %w", raw, err)
+			}
+			if matchesRoleAnyGlob(p, denied) {
+				return nil, fmt.Errorf("writable_paths override %q conflicts with role %q denied_paths", raw, trimmedRole)
+			}
+			cleaned = append(cleaned, p)
+		}
+		writable = cleaned
+	}
+
+	execMode := strings.ToLower(strings.TrimSpace(roleCfg.ExecMode))
+	if execMode == "direct" {
+		execMode = "subagent"
+	}
+
+	return &ResolvedRolePolicy{
+		RoleName:      trimmedRole,
+		Model:         strings.TrimSpace(roleCfg.Model),
+		Provider:      strings.TrimSpace(roleCfg.LLMProvider),
+		ExtraArgs:     append([]string(nil), roleCfg.ExtraArgs...),
+		ExecMode:      execMode,
+		WritablePaths: writable,
+		DeniedPaths:   denied,
+		SystemPrompt:  strings.TrimSpace(roleCfg.SystemPrompt),
+		Timeout:       roleCfg.Timeout.Duration,
+		EnforceScope:  true,
+	}, nil
+}
+
+func validateRelativeRoleGlob(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return errors.New("path pattern cannot be empty")
+	}
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return errors.New("contains control characters")
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") {
+		return errors.New("must be relative to repository root")
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(s, "\\", "/"), "/") {
+		if seg == ".." {
+			return errors.New("cannot contain '..' traversal")
+		}
+		if strings.EqualFold(seg, ".git") {
+			return errors.New("cannot target .git metadata")
+		}
+	}
+	return nil
+}
+
+type snapshotEntry struct {
+	hash     [32]byte
+	mode     fs.FileMode
+	data     []byte
+	captured bool
+}
+
+// WorkspaceSnapshot holds a pre-dispatch baseline of regular files under a repository root.
+type WorkspaceSnapshot struct {
+	repoRoot string
+	files    map[string]snapshotEntry
+}
+
+// CaptureWorkspaceSnapshot captures a bounded in-memory baseline of regular files in repoRoot
+// through an fd-pinned os.Root so post-run violations can be rolled back atomically.
+func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open repo root for snapshot: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	files := make(map[string]snapshotEntry)
+	err = walkRootFiles(root, "", files)
+	if err != nil {
+		return nil, err
+	}
+	return &WorkspaceSnapshot{
+		repoRoot: repoRoot,
+		files:    files,
+	}, nil
+}
+
+func walkRootFiles(root *os.Root, relDir string, out map[string]snapshotEntry) error {
+	var entries []fs.DirEntry
+	var err error
+	if relDir == "" {
+		f, openErr := root.Open(".")
+		if openErr != nil {
+			return openErr
+		}
+		entries, err = f.ReadDir(-1)
+		_ = f.Close()
+	} else {
+		f, openErr := root.Open(relDir)
+		if openErr != nil {
+			return openErr
+		}
+		entries, err = f.ReadDir(-1)
+		_ = f.Close()
+	}
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if len(out) >= maxSnapshotFiles {
+			return nil
+		}
+		rel := name
+		if relDir != "" {
+			rel = relDir + "/" + name
+		}
+		if entry.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		if entry.IsDir() {
+			if _, skip := snapshotSkipDirs[name]; skip {
+				continue
+			}
+			if err := walkRootFiles(root, rel, out); err != nil {
+				return err
+			}
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		info, statErr := entry.Info()
+		if statErr != nil {
+			continue
+		}
+		if info.Size() > maxSnapshotFileBytes {
+			out[rel] = snapshotEntry{mode: info.Mode().Perm(), captured: false}
+			continue
+		}
+		f, openErr := root.Open(rel)
+		if openErr != nil {
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, maxSnapshotFileBytes+1))
+		_ = f.Close()
+		if readErr != nil || len(data) > maxSnapshotFileBytes {
+			continue
+		}
+		out[rel] = snapshotEntry{
+			hash:     sha256.Sum256(data),
+			mode:     info.Mode().Perm(),
+			data:     data,
+			captured: true,
+		}
+	}
+	return nil
+}
+
+// WritePolicyAudit records the post-run enforcement outcome.
+type WritePolicyAudit struct {
+	PolicyViolation bool     `json:"policy_violation"`
+	AllowedChanges  []string `json:"allowed_changes,omitempty"`
+	ViolatedPaths   []string `json:"violated_paths,omitempty"`
+	RolledBackPaths []string `json:"rolled_back_paths,omitempty"`
+}
+
+// EnforceWritePolicy compares the post-run workspace against baseline snap, rolls back
+// any created/modified/deleted file outside writableGlobs or inside deniedGlobs, and
+// returns a structured WritePolicyAudit.
+func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs, deniedGlobs []string) (*WritePolicyAudit, error) {
+	if snap == nil {
+		return &WritePolicyAudit{}, nil
+	}
+	after, err := CaptureWorkspaceSnapshot(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("post-run workspace snapshot: %w", err)
+	}
+
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open repo root for rollback: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	audit := &WritePolicyAudit{}
+	isPermitted := func(rel string) bool {
+		if matchesRoleAnyGlob(rel, deniedGlobs) {
+			return false
+		}
+		if len(writableGlobs) == 0 {
+			return false
+		}
+		return matchesRoleAnyGlob(rel, writableGlobs)
+	}
+
+	// Check created or modified files.
+	for rel, cur := range after.files {
+		orig, existed := snap.files[rel]
+		changed := !existed || orig.hash != cur.hash
+		if !changed {
+			continue
+		}
+		if isPermitted(rel) {
+			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+			continue
+		}
+		audit.PolicyViolation = true
+		audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
+		if !existed {
+			if rmErr := root.Remove(rel); rmErr == nil {
+				audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+			}
+		} else if orig.captured {
+			if restoreErr := restoreFileInRoot(root, rel, orig.data, orig.mode); restoreErr == nil {
+				audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+			}
+		}
+	}
+
+	// Check deleted files.
+	for rel, orig := range snap.files {
+		if _, stillExists := after.files[rel]; stillExists {
+			continue
+		}
+		if isPermitted(rel) {
+			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+			continue
+		}
+		audit.PolicyViolation = true
+		audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
+		if orig.captured {
+			if restoreErr := restoreFileInRoot(root, rel, orig.data, orig.mode); restoreErr == nil {
+				audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+			}
+		}
+	}
+
+	sort.Strings(audit.AllowedChanges)
+	sort.Strings(audit.ViolatedPaths)
+	sort.Strings(audit.RolledBackPaths)
+	return audit, nil
+}
+
+// FormatWritePolicyFooter renders a clear policy violation footer for task output & notifications.
+func FormatWritePolicyFooter(audit *WritePolicyAudit) string {
+	if audit == nil || !audit.PolicyViolation {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n=== POLICY VIOLATION (ROLLED BACK) ===\n")
+	b.WriteString("policy_violation: true\n")
+	b.WriteString("violated_paths: " + strings.Join(audit.ViolatedPaths, ", ") + "\n")
+	b.WriteString("rolled_back_paths: " + strings.Join(audit.RolledBackPaths, ", ") + "\n")
+	return b.String()
+}
+
+func restoreFileInRoot(root *os.Root, relPath string, data []byte, perm fs.FileMode) error {
+	if perm == 0 {
+		perm = 0o644
+	}
+	dir := path.Dir(relPath)
+	if dir != "" && dir != "." {
+		cur := ""
+		for _, seg := range strings.Split(dir, "/") {
+			if cur == "" {
+				cur = seg
+			} else {
+				cur = cur + "/" + seg
+			}
+			_ = root.Mkdir(cur, 0o755)
+		}
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpName := ".workspace-mcp-rb-" + hex.EncodeToString(rnd[:]) + ".tmp"
+	tmpRel := tmpName
+	if dir != "" && dir != "." {
+		tmpRel = dir + "/" + tmpName
+	}
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	if err := root.Chmod(tmpRel, perm); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	return root.Rename(tmpRel, relPath)
+}
+
+// DeriveLandlockRWDirs returns concrete existing directory paths under repoRoot that
+// correspond to writableGlobs for Linux Landlock confinement in direct mode.
+func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
+	seen := make(map[string]struct{})
+	var dirs []string
+	for _, raw := range writableGlobs {
+		g := strings.Trim(filepath.ToSlash(strings.TrimSpace(raw)), "/")
+		if g == "" {
+			continue
+		}
+		segs := strings.Split(g, "/")
+		var concrete []string
+		for _, seg := range segs {
+			if strings.ContainsAny(seg, "*?[") {
+				break
+			}
+			concrete = append(concrete, seg)
+		}
+		if len(concrete) == 0 {
+			// Pattern starts with a wildcard (e.g. "**/*_test.go"): Landlock cannot filter by
+			// filename glob, so allow repoRoot in Landlock and rely on post-run snapshot rollback.
+			return []string{repoRoot}
+		}
+		candidate := filepath.Join(repoRoot, filepath.FromSlash(strings.Join(concrete, "/")))
+		if info, err := os.Stat(candidate); err == nil {
+			target := candidate
+			if !info.IsDir() {
+				target = filepath.Dir(candidate)
+			}
+			if _, ok := seen[target]; !ok {
+				seen[target] = struct{}{}
+				dirs = append(dirs, target)
+			}
+		}
+	}
+	sort.Strings(dirs)
+	return dirs
+}
+
+func matchesRoleAnyGlob(relPath string, globs []string) bool {
+	slashed := filepath.ToSlash(relPath)
+	for _, g := range globs {
+		if matchRoleGlob(strings.TrimSpace(g), slashed) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchRoleGlob(pattern, target string) bool {
+	if pattern == "" {
+		return false
+	}
+	return matchRoleGlobSegments(strings.Split(filepath.ToSlash(pattern), "/"), strings.Split(filepath.ToSlash(target), "/"))
+}
+
+func matchRoleGlobSegments(pSegs, tSegs []string) bool {
+	for len(pSegs) > 0 {
+		if pSegs[0] == "**" {
+			for len(pSegs) > 1 && pSegs[1] == "**" {
+				pSegs = pSegs[1:]
+			}
+			if len(pSegs) == 1 {
+				return true
+			}
+			for i := 0; i <= len(tSegs); i++ {
+				if matchRoleGlobSegments(pSegs[1:], tSegs[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(tSegs) == 0 {
+			return false
+		}
+		ok, err := path.Match(pSegs[0], tSegs[0])
+		if err != nil || !ok {
+			return false
+		}
+		pSegs = pSegs[1:]
+		tSegs = tSegs[1:]
+	}
+	return len(tSegs) == 0
+}

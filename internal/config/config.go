@@ -364,8 +364,23 @@ type SubagentConfig struct {
 	ReviewPrompt           string                   `json:"review_prompt"`
 	ReviewPromptFile     string                   `json:"review_prompt_file"`
 	FullReviewPrompt     string                   `json:"full_review_prompt"`
-	FullReviewPromptFile string                   `json:"full_review_prompt_file"`
-	ReviewHTTP           SubagentReviewHTTPConfig `json:"review_http"`
+	FullReviewPromptFile string                        `json:"full_review_prompt_file"`
+	ReviewHTTP           SubagentReviewHTTPConfig      `json:"review_http"`
+	Roles                map[string]SubagentRoleConfig `json:"roles,omitempty"`
+}
+
+// SubagentRoleConfig defines a named surgical-team role profile (e.g. assistant, clerk)
+// binding heterogeneous model/provider, execution plane, and hard write-scope boundaries.
+type SubagentRoleConfig struct {
+	Model              string   `json:"model,omitempty"`
+	LLMProvider        string   `json:"llm_provider,omitempty"`
+	ExtraArgs          []string `json:"extra_args,omitempty"`
+	ExecMode           string   `json:"exec_mode,omitempty"`
+	WritablePaths      []string `json:"writable_paths,omitempty"`
+	DeniedPaths        []string `json:"denied_paths,omitempty"`
+	AllowWriteOverride bool     `json:"allow_write_override,omitempty"`
+	SystemPrompt       string   `json:"system_prompt,omitempty"`
+	Timeout            Duration `json:"timeout,omitempty"`
 }
 
 // SubagentContainerConfig configures Docker naming, security, and resource bounds for managed subagent containers.
@@ -2602,6 +2617,11 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 	execPrefer := strings.ToLower(strings.TrimSpace(s.DispatchExecModePrefer))
 	if execPrefer != "" && execPrefer != "subagent" && execPrefer != "devcontainer" {
 		return fmt.Errorf("invalid subagent.dispatch_exec_mode_prefer %q (must be \"subagent\" or \"devcontainer\")", s.DispatchExecModePrefer)
+	}
+	for roleName, role := range s.Roles {
+		if err := validateSubagentRoleConfig(roleName, role, s.MaxTimeout.Duration); err != nil {
+			return err
+		}
 	}
 	for _, envName := range s.APIKeyEnvs {
 		if err := validateEnvVarName(envName, "subagent.api_key_envs", true); err != nil {
