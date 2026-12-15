@@ -135,8 +135,8 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) != 13 {
-		t.Fatalf("expected 13 base tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 14 {
+		t.Fatalf("expected 14 base tools, got %d", len(toolsRes.Tools))
 	}
 
 	wsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{

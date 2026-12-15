@@ -40,6 +40,7 @@ var reviewerPresetTools = []string{
 }
 
 var developerExtraTools = []string{
+	"apply_patch",
 	"run_bash",
 	"run_python",
 	"start_bg",

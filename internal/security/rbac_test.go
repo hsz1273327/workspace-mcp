@@ -61,7 +61,7 @@ func TestClientAuthorizerRolesAndOverrides(t *testing.T) {
 			t.Errorf("expected reviewer client to allow %q", allowed)
 		}
 	}
-	for _, denied := range []string{"run_bash", "run_python", "run_control_cli", "clone_repo", "start_bg", "devcontainer_control"} {
+	for _, denied := range []string{"apply_patch", "run_bash", "run_python", "run_control_cli", "clone_repo", "start_bg", "devcontainer_control"} {
 		if authz.AllowTool("reviewer-a", denied) {
 			t.Errorf("expected reviewer client to deny %q", denied)
 		}

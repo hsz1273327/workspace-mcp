@@ -78,6 +78,13 @@ type ReadFileInput struct {
 	MaxLines  int    `json:"max_lines,omitempty" jsonschema:"Maximum number of lines to read (default 200, max 1000)"`
 }
 
+// ApplyPatchInput is the input schema for apply_patch.
+type ApplyPatchInput struct {
+	WorkDir string `json:"work_dir" jsonschema:"Target repository directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>"`
+	Patch   string `json:"patch" jsonschema:"Standard Unified Diff patch (git diff / diff -u format) supporting single- or multi-file create (--- /dev/null), modify, and delete (+++ /dev/null) operations"`
+	DryRun  bool   `json:"dry_run,omitempty" jsonschema:"If true, validate all hunks and return affected file summaries without modifying files on disk (default false)"`
+}
+
 // ReadMediaInput is the input schema for read_media.
 type ReadMediaInput struct {
 	Path          string `json:"path,omitempty" jsonschema:"Workspace media file path (image: PNG, JPEG, WebP, GIF; audio: WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM; max 5 MiB) using dot-free alias (e.g. ws_repo_a1b2c3/shots/frame.png) or canonical <host>/<owner>/<repo>/... (mutually exclusive with container_path)"`
@@ -297,6 +304,23 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			return nil, nil, err
 		}
 		deps.Tasks.TouchActivity(in.Path)
+		return jsonToolResult(res)
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "apply_patch",
+		Description: "Atomically apply a standard Unified Diff patch (single- or multi-file create, modify, delete) in-process inside a repository (accepts dot-free workspace alias ws_... or canonical path). Validates all hunks and exact context lines in memory before writing; refuses symlinks, path traversal, and .git/ metadata edits. Set dry_run=true to preview changes without writing.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ApplyPatchInput) (*sdkmcp.CallToolResult, any, error) {
+		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
+			return nil, nil, err
+		}
+		res, err := deps.Workspace.ApplyPatch(in.WorkDir, in.Patch, in.DryRun)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !in.DryRun {
+			deps.Tasks.TouchActivity(in.WorkDir)
+		}
 		return jsonToolResult(res)
 	})
 
