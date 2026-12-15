@@ -673,7 +673,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				writeJSONError(w, http.StatusForbidden, "missing X-Requested-With header")
 				return
 			}
-			if authz.Enabled() && clientID != "" && !(authz.AllowTool(clientID, "bg_task") && authz.AllowWrite(clientID)) {
+			if authz.Enabled() && clientID != "" && (!authz.AllowTool(clientID, "bg_task") || !authz.AllowWrite(clientID)) {
 				writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
 				return
 			}
