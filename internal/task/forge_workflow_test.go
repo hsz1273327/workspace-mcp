@@ -279,10 +279,15 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		{"pr", "create", "--repo", "other/repo", "--title", "feat", "--body", "Closes #42"},
 		{"-R", "other/repo", "pr", "create", "--title", "feat", "--body", "Closes #42"},
 		{"pr", "create", "-Rother/repo", "--title", "feat", "--body", "Closes #42"},
+		{"pr", "create", "-R", "org/demo", "-R", "other/repo", "--title", "feat", "--body", "Closes #42"},
 	} {
 		if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", args, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
 			t.Fatalf("expected cross-repository gh %v to be blocked, got: %v", args, err)
 		}
+	}
+	// Duplicate `--body` last-wins: `--body "Closes #42" --body "no link"` must NOT bypass PR gate.
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42", "--body", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected duplicate `--body` shadowing not to bypass PR gate, got: %v", err)
 	}
 	// Passing `-h` as the value of `--body` must NOT spoof `--help` to bypass PR gate.
 	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "-h"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
