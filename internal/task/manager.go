@@ -771,6 +771,9 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 			{"EDITOR", "false"},
 			{"GIT_TERMINAL_PROMPT", "0"},
 		})
+		if err := m.evaluateGitCommitPolicy(execCtx, repoRoot, resolvedDir, project, args, cmdEnv); err != nil {
+			return nil, err
+		}
 	case "gh", "tea":
 		ghEnv := append(security.SafeGitEnvPairs(),
 			[2]string{"GH_PAGER", "cat"},

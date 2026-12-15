@@ -323,6 +323,25 @@ execution:
     # 额外追加拦截的 git 子命令（内置强制黑名单 config 不可删减，始终优先拦截；例如可追加 "push" 实现只读控制面 git）
     # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS
     extra_denied_git_subcommands: []
+    # 可选：控制面本地 git commit 静态策略门禁（纯 Go 执行，不运行仓库内任何 hook 脚本，语言无关）
+    # 开启后在 run_control_cli(cli="git", args=["commit", ...]) 前校验：
+    #   1) 双语文档成对更新（README.md <-> README.zh-CN.md、docs/<x>.md <-> docs/<x>.zh-CN.md / .en.md）
+    #   2) 被修改双语文档顶部语言切换相对链接存在性
+    #   3) doc/* 分支禁止暂存非文档源码文件
+    #   4) 可选分支前缀白名单（allowed_branch_prefixes）
+    #   5) 公开面路径代码-文档对齐门禁（触碰 public_surface_globs 且无文档改动时，须附带 Docs-Reviewed: no-change）
+    git_commit_policy:
+      enabled: false
+      # require_bilingual_parity: true
+      # check_bilingual_links: true
+      # enforce_doc_branch_only: true
+      # allowed_branch_prefixes: ["feature/", "fix/", "doc/"]
+      # public_surface_globs: ["internal/config/**", "internal/mcp/**", "Dockerfile", "docker-compose*.yml"]
+      # doc_globs: ["README.md", "README.*.md", "docs/**", "config.example.*", "docker-compose.example.*", ".env.example"]
+      # docs_reviewed_trailer: "Docs-Reviewed: no-change"
+      # projects:
+      #   "github.com/your-org/your-repo":
+      #     enabled: true
   # 控制面 DirectExecutor（run_python 及直跑模式下的 run_bash / start_bg）Linux Landlock LSM 沙箱配置（默认启用）
   sandbox:
     # 沙箱模式:

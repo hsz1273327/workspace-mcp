@@ -215,16 +215,44 @@ type ProjectOverride struct {
 	Mode string `json:"mode"`
 }
 
+// GitCommitPolicyConfig configures the control-plane pre-commit policy gate
+// evaluated before `run_control_cli(cli="git", args=["commit", ...])`.
+type GitCommitPolicyConfig struct {
+	Enabled                bool                              `json:"enabled"`
+	RequireBilingualParity *bool                             `json:"require_bilingual_parity,omitempty"`
+	CheckBilingualLinks    *bool                             `json:"check_bilingual_links,omitempty"`
+	EnforceDocBranchOnly   *bool                             `json:"enforce_doc_branch_only,omitempty"`
+	AllowedBranchPrefixes  []string                          `json:"allowed_branch_prefixes,omitempty"`
+	PublicSurfaceGlobs     []string                          `json:"public_surface_globs,omitempty"`
+	DocGlobs               []string                          `json:"doc_globs,omitempty"`
+	DocsReviewedTrailer    string                            `json:"docs_reviewed_trailer,omitempty"`
+	Projects               map[string]GitCommitProjectPolicy `json:"projects,omitempty"`
+}
+
+// GitCommitProjectPolicy overrides git_commit_policy settings for a specific
+// repository (<host>/<owner>/<repo>) or host/org prefix.
+type GitCommitProjectPolicy struct {
+	Enabled                *bool    `json:"enabled,omitempty"`
+	RequireBilingualParity *bool    `json:"require_bilingual_parity,omitempty"`
+	CheckBilingualLinks    *bool    `json:"check_bilingual_links,omitempty"`
+	EnforceDocBranchOnly   *bool    `json:"enforce_doc_branch_only,omitempty"`
+	AllowedBranchPrefixes  []string `json:"allowed_branch_prefixes,omitempty"`
+	PublicSurfaceGlobs     []string `json:"public_surface_globs,omitempty"`
+	DocGlobs               []string `json:"doc_globs,omitempty"`
+	DocsReviewedTrailer    string   `json:"docs_reviewed_trailer,omitempty"`
+}
+
 // ControlCLIConfig configures allowlist/denylist policy for run_control_cli.
 // Built-in mandatory denylist entries (-C, -c, --git-dir, --work-tree, --config-env,
 // --exec-path, and the git "config" subcommand) are always enforced and cannot be removed.
 type ControlCLIConfig struct {
-	PolicyMode                string   `json:"policy_mode"`
-	AllowedCLIs               []string `json:"allowed_clis"`
-	AllowedGitGlobalFlags     []string `json:"allowed_git_global_flags"`
-	AllowedGitSubcommands     []string `json:"allowed_git_subcommands"`
-	ExtraDeniedGitFlags       []string `json:"extra_denied_git_flags"`
-	ExtraDeniedGitSubcommands []string `json:"extra_denied_git_subcommands"`
+	PolicyMode                string                `json:"policy_mode"`
+	AllowedCLIs               []string              `json:"allowed_clis"`
+	AllowedGitGlobalFlags     []string              `json:"allowed_git_global_flags"`
+	AllowedGitSubcommands     []string              `json:"allowed_git_subcommands"`
+	ExtraDeniedGitFlags       []string              `json:"extra_denied_git_flags"`
+	ExtraDeniedGitSubcommands []string              `json:"extra_denied_git_subcommands"`
+	GitCommitPolicy           GitCommitPolicyConfig `json:"git_commit_policy"`
 }
 
 // SandboxConfig configures Linux Landlock confinement for control-plane DirectExecutor
@@ -1770,6 +1798,34 @@ func validateControlCLIConfig(cc ControlCLIConfig) error {
 		trimmed := strings.TrimSpace(cli)
 		if trimmed == "" || strings.ContainsAny(trimmed, "/\\ \t\r\n") {
 			return fmt.Errorf("invalid execution.control_cli.allowed_clis entry %q (must be a bare binary name)", cli)
+		}
+	}
+	if err := validateGitCommitPolicyConfig(cc.GitCommitPolicy); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateGitCommitPolicyConfig(gcp GitCommitPolicyConfig) error {
+	if containsCRLF(gcp.DocsReviewedTrailer) {
+		return errors.New("execution.control_cli.git_commit_policy.docs_reviewed_trailer cannot contain CR or LF characters")
+	}
+	for _, p := range gcp.AllowedBranchPrefixes {
+		if strings.TrimSpace(p) == "" || containsCRLF(p) {
+			return fmt.Errorf("invalid execution.control_cli.git_commit_policy.allowed_branch_prefixes entry %q", p)
+		}
+	}
+	for projKey, override := range gcp.Projects {
+		if err := validateAllowedProjectEntry(projKey); err != nil {
+			return fmt.Errorf("invalid execution.control_cli.git_commit_policy.projects key %q: %w", projKey, err)
+		}
+		if containsCRLF(override.DocsReviewedTrailer) {
+			return fmt.Errorf("execution.control_cli.git_commit_policy.projects[%q].docs_reviewed_trailer cannot contain CR or LF characters", projKey)
+		}
+		for _, p := range override.AllowedBranchPrefixes {
+			if strings.TrimSpace(p) == "" || containsCRLF(p) {
+				return fmt.Errorf("invalid execution.control_cli.git_commit_policy.projects[%q].allowed_branch_prefixes entry %q", projKey, p)
+			}
 		}
 	}
 	return nil
