@@ -278,19 +278,24 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 				skipNextShellOptArg = false
 				continue
 			}
+			if tok == "--" {
+				if !nextIsShellScript {
+					shellInterp = false
+				}
+				continue
+			}
 			if nextIsShellScript {
 				shellInterp = false
 				nextIsShellScript = false
+				if hasSubst {
+					return "command-substitution", true
+				}
 				if fb, blocked := detectForbiddenShellCLIDepth(tok, depth+1); blocked {
 					return fb, true
 				}
 				continue
 			}
-			if tok == "--" {
-				shellInterp = false
-				continue
-			}
-			if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--init-file" {
+			if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--rc" || tok == "--init-file" {
 				skipNextShellOptArg = true
 				continue
 			}

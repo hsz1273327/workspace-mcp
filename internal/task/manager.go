@@ -2058,7 +2058,11 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 		return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while other commands are active on the repository; wait for active commands to finish or call devcontainer_control(action=\"up\")", repoRoot)
 	}
 	for _, bt := range m.tasks {
-		if bt.info.Status == BGStatusRunning && bt.repoRoot == repoRoot {
+		bt.mu.Lock()
+		status := bt.info.Status
+		repo := bt.repoRoot
+		bt.mu.Unlock()
+		if status == BGStatusRunning && repo == repoRoot {
 			m.mu.Unlock()
 			return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while background tasks are running on the repository", repoRoot)
 		}

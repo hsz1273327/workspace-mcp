@@ -89,6 +89,9 @@ func ValidateDevContainerConfig(workspaceFolder string) error {
 	if err := validateDockerComposeFile(cfg); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
 	}
+	if err := validateTopLevelSecurityFields(cfg); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
 	if err := validateRunArgs(cfg["runArgs"], resolvedFolder); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
 	}
@@ -165,6 +168,39 @@ func validateDockerComposeFile(cfg map[string]any) error {
 		return nil
 	}
 	return errors.New("dockerComposeFile is forbidden because Docker Compose files can specify privileged containers, host bind mounts, and host-side overrides outside devcontainer.json validation")
+}
+
+// validateTopLevelSecurityFields rejects Dev Container spec top-level container
+// privilege/capability/securityOpt properties that @devcontainers/cli translates
+// directly into docker run flags outside runArgs.
+func validateTopLevelSecurityFields(cfg map[string]any) error {
+	if rawPriv, ok := cfg["privileged"]; ok && rawPriv != nil {
+		if b, isBool := rawPriv.(bool); !isBool || b {
+			return errors.New("top-level privileged is forbidden (privileged container)")
+		}
+	}
+	if rawCapAdd, ok := cfg["capAdd"]; ok && rawCapAdd != nil {
+		list, ok := rawCapAdd.([]any)
+		if !ok || len(list) > 0 {
+			return errors.New("top-level capAdd is forbidden (adding Linux capabilities is denied by default)")
+		}
+	}
+	if rawSecOpt, ok := cfg["securityOpt"]; ok && rawSecOpt != nil {
+		list, ok := rawSecOpt.([]any)
+		if !ok {
+			return errors.New("top-level securityOpt must be an array of strings")
+		}
+		for i, item := range list {
+			s, ok := item.(string)
+			if !ok {
+				return fmt.Errorf("top-level securityOpt[%d] must be a string", i)
+			}
+			if isDangerousSecurityOpt(s) {
+				return fmt.Errorf("top-level securityOpt %q is forbidden (disables container isolation)", s)
+			}
+		}
+	}
+	return nil
 }
 
 func validateRunArgs(raw any, workspaceFolder string) error {
@@ -421,7 +457,7 @@ func validateBuildPaths(cfg map[string]any, dcDirResolved, workspaceFolder strin
 		if s == "" {
 			return nil
 		}
-		if strings.HasPrefix(s, "${") || strings.HasPrefix(s, "$") {
+		if strings.Contains(s, "$") {
 			return fmt.Errorf("%s %q must not use dynamic environment-variable paths", field, s)
 		}
 		var candidate string
@@ -518,19 +554,41 @@ func checkLocalEnvInString(s string) error {
 			return nil
 		}
 		rest = rest[idx+len(prefix):]
-		end := strings.IndexByte(rest, '}')
+		depth := 1
+		end := -1
+		for i := 0; i < len(rest); i++ {
+			if rest[i] == '$' && i+1 < len(rest) && rest[i+1] == '{' {
+				depth++
+				i++
+				continue
+			}
+			if rest[i] == '}' {
+				depth--
+				if depth == 0 {
+					end = i
+					break
+				}
+			}
+		}
 		if end < 0 {
 			return errors.New("malformed ${localEnv:...} reference in devcontainer.json")
 		}
 		expr := rest[:end]
 		rest = rest[end+1:]
 		varName := expr
+		defaultVal := ""
 		if colon := strings.IndexByte(expr, ':'); colon >= 0 {
 			varName = expr[:colon]
+			defaultVal = expr[colon+1:]
 		}
 		varName = strings.TrimSpace(varName)
 		if varName == "" || !isAllowedDevContainerEnv(strings.ToUpper(varName)) {
 			return fmt.Errorf("${localEnv:%s} references a non-allowlisted host environment variable", varName)
+		}
+		if defaultVal != "" {
+			if err := checkLocalEnvInString(defaultVal); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -615,7 +673,7 @@ func isHostPathLike(source string) bool {
 	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") {
 		return true
 	}
-	if strings.HasPrefix(s, "${") || strings.HasPrefix(s, "$") {
+	if strings.Contains(s, "$") {
 		return true
 	}
 	return false
@@ -644,6 +702,9 @@ func resolveMountHostPath(source, workspaceFolder string) (string, error) {
 		if rest != "" && !strings.HasPrefix(rest, "/") {
 			return "", errors.New("${localWorkspaceFolder} must be followed by '/' or end of path")
 		}
+		if strings.Contains(rest, "$") {
+			return "", errors.New("dynamic environment-variable host paths are not allowed")
+		}
 		rest = strings.TrimPrefix(rest, "/")
 		return evalSymlinksBestEffort(filepath.Join(workspaceFolder, filepath.FromSlash(rest))), nil
 	case strings.HasPrefix(s, "${workspaceFolder}"):
@@ -651,9 +712,12 @@ func resolveMountHostPath(source, workspaceFolder string) (string, error) {
 		if rest != "" && !strings.HasPrefix(rest, "/") {
 			return "", errors.New("${workspaceFolder} must be followed by '/' or end of path")
 		}
+		if strings.Contains(rest, "$") {
+			return "", errors.New("dynamic environment-variable host paths are not allowed")
+		}
 		rest = strings.TrimPrefix(rest, "/")
 		return evalSymlinksBestEffort(filepath.Join(workspaceFolder, filepath.FromSlash(rest))), nil
-	case strings.HasPrefix(s, "${") || strings.HasPrefix(s, "$"):
+	case strings.Contains(s, "$"):
 		return "", errors.New("dynamic environment-variable host paths are not allowed")
 	case strings.HasPrefix(s, "~"):
 		home, err := os.UserHomeDir()

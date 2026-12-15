@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
@@ -771,8 +772,6 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 	e.mu.Lock()
 	for name, mc := range e.containers {
 		if mc.running && mc.activeRuns == 0 && !mc.lastUsed.IsZero() && now.Sub(mc.lastUsed) >= e.cfg.IdleTTL.Duration {
-			mc.running = false
-			delete(e.containers, name)
 			toRemove = append(toRemove, name)
 		}
 	}
@@ -783,14 +782,28 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 	}
 
 	baseEnv := e.output.FilterEnv(os.Environ())
+	reclaimedAny := false
 	for _, name := range toRemove {
 		rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		rmCmd := exec.CommandContext(rmCtx, e.dockerBinary, "rm", "-f", name)
 		rmCmd.Env = baseEnv
-		_ = rmCmd.Run()
+		err := rmCmd.Run()
 		cancel()
+		if err != nil {
+			slog.Warn("failed to remove idle subagent docker container; will retry on next sweep", "container", name, "error", err)
+			continue
+		}
+		e.mu.Lock()
+		if mc := e.containers[name]; mc != nil {
+			mc.running = false
+			if mc.activeRuns == 0 {
+				delete(e.containers, name)
+			}
+		}
+		e.mu.Unlock()
+		reclaimedAny = true
 	}
-	return true
+	return reclaimedAny
 }
 
 // Shutdown stops and removes all managed DinD dispatch subagent containers (if any).

@@ -536,6 +536,12 @@ func (s *Service) searchCodeWithRG(searchRoot, pattern string, maxResults int) (
 }
 
 func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxResults int) ([]SearchMatch, error) {
+	rootFD, err := os.OpenRoot(s.guard.Root())
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root: %w", err)
+	}
+	defer func() { _ = rootFD.Close() }()
+
 	var matches []SearchMatch
 	stopErr := errors.New("search limit reached")
 
@@ -564,7 +570,7 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 			return nil
 		}
 
-		fileMatches, scanErr := searchSingleFile(s.guard.Root(), path, re, maxResults-len(matches))
+		fileMatches, scanErr := searchSingleFile(rootFD, s.guard.Root(), path, re, maxResults-len(matches))
 		if scanErr != nil {
 			return nil
 		}
@@ -581,8 +587,12 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 	return matches, nil
 }
 
-func searchSingleFile(root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
-	f, err := os.Open(path)
+func searchSingleFile(rootFD *os.Root, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
+	relPath, err := filepath.Rel(root, path)
+	if err != nil || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) || filepath.IsAbs(relPath) {
+		return nil, fmt.Errorf("path %q escapes workspace root", path)
+	}
+	f, err := rootFD.Open(relPath)
 	if err != nil {
 		return nil, err
 	}
