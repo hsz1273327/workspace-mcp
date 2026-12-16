@@ -590,19 +590,24 @@ func Default() *Config {
 // applies environment variable overrides, and validates all security invariants.
 func Load(path string) (*Config, error) {
 	cfg := Default()
+	var meta configLoadMeta
 	if strings.TrimSpace(path) != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("read config file %q: %w", path, err)
 		}
-		if err := unmarshalConfig(path, raw, cfg); err != nil {
+		loadedMeta, err := unmarshalConfigWithMeta(path, raw, cfg)
+		if err != nil {
 			return nil, fmt.Errorf("parse config file %q: %w", path, err)
 		}
+		meta = loadedMeta
 	}
 
 	if err := applyEnvOverrides(cfg); err != nil {
 		return nil, err
 	}
+
+	clampDerivedBGWaitDefaults(cfg, meta)
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -622,21 +627,69 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	return nil
 }
 
-func unmarshalConfig(path string, raw []byte, cfg *Config) error {
+type configLoadMeta struct {
+	explicitMaxBGWaitTimeout     bool
+	explicitDefaultBGWaitTimeout bool
+}
+
+func extractBGWaitMeta(root map[string]any) configLoadMeta {
+	var meta configLoadMeta
+	execRaw, ok := root["execution"]
+	if !ok {
+		return meta
+	}
+	execMap, ok := execRaw.(map[string]any)
+	if !ok {
+		return meta
+	}
+	_, meta.explicitMaxBGWaitTimeout = execMap["max_bg_wait_timeout"]
+	_, meta.explicitDefaultBGWaitTimeout = execMap["default_bg_wait_timeout"]
+	return meta
+}
+
+// clampDerivedBGWaitDefaults preserves backward compatibility for existing configs
+// that set server.write_timeout <= 60s without explicitly configuring bg_wait timeouts.
+func clampDerivedBGWaitDefaults(cfg *Config, meta configLoadMeta) {
+	if cfg.Server.WriteTimeout.Duration <= 0 || meta.explicitMaxBGWaitTimeout {
+		return
+	}
+	if cfg.Execution.MaxBGWaitTimeout.Duration >= cfg.Server.WriteTimeout.Duration {
+		clamped := cfg.Server.WriteTimeout.Duration - time.Second
+		if clamped <= 0 {
+			clamped = cfg.Server.WriteTimeout.Duration / 2
+		}
+		if clamped > 0 {
+			cfg.Execution.MaxBGWaitTimeout = Duration{Duration: clamped}
+		}
+	}
+	if !meta.explicitDefaultBGWaitTimeout && cfg.Execution.DefaultBGWaitTimeout.Duration > cfg.Execution.MaxBGWaitTimeout.Duration {
+		cfg.Execution.DefaultBGWaitTimeout = cfg.Execution.MaxBGWaitTimeout
+	}
+}
+
+func unmarshalConfigWithMeta(path string, raw []byte, cfg *Config) (configLoadMeta, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".json" {
-		return decodeStrictJSON(raw, cfg)
+		if err := decodeStrictJSON(raw, cfg); err != nil {
+			return configLoadMeta{}, err
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(raw, &rawMap); err == nil {
+			return extractBGWaitMeta(rawMap), nil
+		}
+		return configLoadMeta{}, nil
 	}
 	// Support the structured YAML subset used by config.example.yaml without external deps.
 	parsed, err := parseSimpleYAML(string(raw))
 	if err != nil {
-		return err
+		return configLoadMeta{}, err
 	}
+	meta := extractBGWaitMeta(parsed)
 	jsonBytes, err := json.Marshal(parsed)
 	if err != nil {
-		return err
+		return configLoadMeta{}, err
 	}
-	return decodeStrictJSON(jsonBytes, cfg)
+	return meta, decodeStrictJSON(jsonBytes, cfg)
 }
 
 func applyEnvOverrides(cfg *Config) error {

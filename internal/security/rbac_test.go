@@ -327,3 +327,36 @@ func mintTestBuiltinOAuthToken(t *testing.T, srv *BuiltinOAuthServer, clientID, 
 	}
 	return tok
 }
+
+func TestClientAuthorizerMaxBGWaitTimeout(t *testing.T) {
+	var nilAuthz *ClientAuthorizer
+	if got := nilAuthz.MaxBGWaitTimeout("client-a"); got != 0 {
+		t.Fatalf("nil authorizer MaxBGWaitTimeout = %v, want 0", got)
+	}
+
+	authz, err := NewClientAuthorizer(map[string]ClientPolicy{
+		"gemini-web": {
+			Role:             RoleDeveloper,
+			MaxBGWaitTimeout: 15 * time.Second,
+		},
+		"reviewer": {
+			Role: RoleReviewer,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClientAuthorizer failed: %v", err)
+	}
+
+	if got := authz.MaxBGWaitTimeout("gemini-web"); got != 15*time.Second {
+		t.Fatalf("gemini-web MaxBGWaitTimeout = %v, want 15s", got)
+	}
+	if got := authz.MaxBGWaitTimeout("reviewer"); got != 0 {
+		t.Fatalf("reviewer MaxBGWaitTimeout = %v, want 0", got)
+	}
+	if got := authz.MaxBGWaitTimeout(""); got != 0 {
+		t.Fatalf("empty client_id MaxBGWaitTimeout = %v, want 0", got)
+	}
+	if got := authz.MaxBGWaitTimeout("unknown-client"); got != 0 {
+		t.Fatalf("unknown client MaxBGWaitTimeout = %v, want 0", got)
+	}
+}

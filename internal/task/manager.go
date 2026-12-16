@@ -1583,7 +1583,8 @@ type WaitBGOptions struct {
 	ProgressInterval time.Duration // optional explicit heartbeat cadence override (>= effWait suppresses heartbeats); when <= 0, defaults to manager BGWaitProgressInterval with adaptive fallback for short waits
 	// OnProgress is invoked asynchronously on a serialized worker goroutine while waiting.
 	// Implementations must honor the passed context's cancellation promptly; WaitBGWithOptions
-	// cancels the context and waits up to progressShutdownGrace before returning.
+	// cancels the context and waits up to progressShutdownGrace before returning, after which
+	// an uncooperative callback that ignores ctx cancellation may continue running until it returns.
 	OnProgress func(context.Context, WaitProgressEvent)
 }
 

@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -58,6 +59,16 @@ func TestParseForgeMilestonesJSON(t *testing.T) {
 	if err != nil || len(emptyItems) != 0 {
 		t.Fatalf("expected empty slice for null, got %+v (err=%v)", emptyItems, err)
 	}
+
+	noisyJSON := "Warning: gh token scope check skipped\n[{\"number\":9,\"title\":\"v0.9\",\"state\":\"open\"}]\ntrailing notice"
+	noisyItems, err := parseForgeMilestonesJSON(noisyJSON)
+	if err != nil || len(noisyItems) != 1 || noisyItems[0].Number != 9 || noisyItems[0].Title != "v0.9" {
+		t.Fatalf("expected noisy JSON to parse cleanly, got %+v (err=%v)", noisyItems, err)
+	}
+
+	if _, err := parseForgeMilestonesJSON("not-json-at-all"); err == nil {
+		t.Fatal("expected malformed milestone JSON to fail")
+	}
 }
 
 func TestParseForgeIssuesJSON(t *testing.T) {
@@ -98,6 +109,16 @@ func TestParseForgeIssuesJSON(t *testing.T) {
 	if !reflect.DeepEqual(teaItems, wantTea) {
 		t.Fatalf("tea issues = %+v, want %+v", teaItems, wantTea)
 	}
+
+	noisyJSON := "notice: deprecation warning\n[{\"number\":42,\"title\":\"Noisy\",\"state\":\"open\"}]\n"
+	noisyItems, err := parseForgeIssuesJSON(noisyJSON)
+	if err != nil || len(noisyItems) != 1 || noisyItems[0].Number != 42 {
+		t.Fatalf("expected noisy issue JSON to parse cleanly, got %+v (err=%v)", noisyItems, err)
+	}
+
+	if _, err := parseForgeIssuesJSON("{broken"); err == nil {
+		t.Fatal("expected malformed issue JSON to fail")
+	}
 }
 
 func TestForgeWorkflowListActionsEndToEnd(t *testing.T) {
@@ -119,10 +140,20 @@ func TestForgeWorkflowListActionsEndToEnd(t *testing.T) {
 set -eu
 printf '%s\n' "$*" >> "` + ghLog + `"
 if [ "$1" = "api" ]; then
+  case "$*" in
+    *state=closed*) echo '[]'; exit 0 ;;
+  esac
   echo '[{"number":1,"title":"v1.0","state":"open","open_issues":2,"closed_issues":3}]'
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  case "$*" in
+    *trigger-fail*) echo 'simulated gh failure' >&2; exit 2 ;;
+    *--state\ closed*) echo '[]'; exit 0 ;;
+  esac
+  if [ "${FORCE_WARN:-0}" = "1" ]; then
+    echo 'warning: minor stderr note' >&2
+  fi
   echo '[{"number":10,"title":"Bug A","state":"OPEN","milestone":{"title":"v1.0"},"labels":[{"name":"bug"}],"url":"https://github.com/owner/repo/issues/10"}]'
   exit 0
 fi
@@ -176,11 +207,26 @@ exit 1
 	if err != nil {
 		t.Fatalf("gh list_milestones failed: %v", err)
 	}
-	if len(res.Milestones) != 1 || res.Milestones[0].Title != "v1.0" || res.Milestones[0].OpenIssues != 2 {
+	if res.Milestones == nil || len(*res.Milestones) != 1 || (*res.Milestones)[0].Title != "v1.0" || (*res.Milestones)[0].OpenIssues != 2 {
 		t.Fatalf("unexpected gh milestones: %+v", res.Milestones)
 	}
 
+	// Empty list_milestones must still serialize "milestones":[] in JSON
+	emptyMS, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "list_milestones",
+		WorkDir: "github.com/owner/repo",
+		State:   "closed",
+	})
+	if err != nil {
+		t.Fatalf("gh empty list_milestones failed: %v", err)
+	}
+	emptyMSJSON, err := json.Marshal(emptyMS)
+	if err != nil || !strings.Contains(string(emptyMSJSON), `"milestones":[]`) {
+		t.Fatalf("expected empty milestones JSON field, got %s (err=%v)", string(emptyMSJSON), err)
+	}
+
 	// GitHub list_issues with milestone + labels filter
+	t.Setenv("FORCE_WARN", "1")
 	res, err = mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
 		Action:    "list_issues",
 		WorkDir:   "github.com/owner/repo",
@@ -190,9 +236,24 @@ exit 1
 	if err != nil {
 		t.Fatalf("gh list_issues failed: %v", err)
 	}
-	if len(res.Issues) != 1 || res.Issues[0].Number != 10 || res.Issues[0].Milestone != "v1.0" {
+	if res.Issues == nil || len(*res.Issues) != 1 || (*res.Issues)[0].Number != 10 || (*res.Issues)[0].Milestone != "v1.0" {
 		t.Fatalf("unexpected gh issues: %+v", res.Issues)
 	}
+
+	// Empty list_issues must still serialize "issues":[] in JSON
+	emptyIssues, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "list_issues",
+		WorkDir: "github.com/owner/repo",
+		State:   "closed",
+	})
+	if err != nil {
+		t.Fatalf("gh empty list_issues failed: %v", err)
+	}
+	emptyIssuesJSON, err := json.Marshal(emptyIssues)
+	if err != nil || !strings.Contains(string(emptyIssuesJSON), `"issues":[]`) {
+		t.Fatalf("expected empty issues JSON field, got %s (err=%v)", string(emptyIssuesJSON), err)
+	}
+	t.Setenv("FORCE_WARN", "0")
 
 	// Gitea list_milestones + list_issues
 	res, err = mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
@@ -202,7 +263,7 @@ exit 1
 	if err != nil {
 		t.Fatalf("tea list_milestones failed: %v", err)
 	}
-	if len(res.Milestones) != 1 || res.Milestones[0].Number != 3 || res.Milestones[0].Title != "Sprint 1" {
+	if res.Milestones == nil || len(*res.Milestones) != 1 || (*res.Milestones)[0].Number != 3 || (*res.Milestones)[0].Title != "Sprint 1" {
 		t.Fatalf("unexpected tea milestones: %+v", res.Milestones)
 	}
 
@@ -216,7 +277,7 @@ exit 1
 	if err != nil {
 		t.Fatalf("tea list_issues failed: %v", err)
 	}
-	if len(res.Issues) != 1 || res.Issues[0].Number != 4 || res.Issues[0].Title != "Task B" {
+	if res.Issues == nil || len(*res.Issues) != 1 || (*res.Issues)[0].Number != 4 || (*res.Issues)[0].Title != "Task B" {
 		t.Fatalf("unexpected tea issues: %+v", res.Issues)
 	}
 
@@ -230,9 +291,25 @@ exit 1
 	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: "github.com/owner/repo", Milestone: "--inject"}); err == nil {
 		t.Fatal("expected leading '-' milestone to be rejected")
 	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: "github.com/owner/repo", Labels: []string{"--bad"}}); err == nil {
+		t.Fatal("expected leading '-' label to be rejected")
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: "github.com/owner/repo", Milestone: "trigger-fail"}); err == nil {
+		t.Fatal("expected non-zero gh exit to return error")
+	}
 
 	ghLogged, _ := os.ReadFile(ghLog)
-	if !strings.Contains(string(ghLogged), "per_page=100") {
-		t.Fatalf("expected limit clamped to 100 in gh args, got: %s", string(ghLogged))
+	ghArgs := string(ghLogged)
+	if !strings.Contains(ghArgs, "per_page=100") {
+		t.Fatalf("expected limit clamped to 100 in gh args, got: %s", ghArgs)
+	}
+	if !strings.Contains(ghArgs, "issue list --repo owner/repo --state open --limit 30") {
+		t.Fatalf("expected gh issue list to pass explicit --repo owner/repo, got: %s", ghArgs)
+	}
+	teaLogged, _ := os.ReadFile(teaLog)
+	teaArgs := string(teaLogged)
+	if !strings.Contains(teaArgs, "milestones list --state open --limit 30 --fields id,title,state,items_open,items_closed,duedate,description --output json") ||
+		!strings.Contains(teaArgs, "issues list --state open --kind issues --limit 10 --fields index,title,state,milestone,labels,url --output json --milestones Sprint 1 --labels dev") {
+		t.Fatalf("unexpected tea args: %s", teaArgs)
 	}
 }

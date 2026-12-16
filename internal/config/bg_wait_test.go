@@ -154,3 +154,66 @@ execution:
 			cfg.Auth.OAuth.Builtin.Clients["gemini-web"].MaxBGWaitTimeout.Duration)
 	}
 }
+
+func TestBGWaitTimeoutLegacyWriteTimeoutCompatibility(t *testing.T) {
+	dir := t.TempDir()
+	wsRoot := filepath.Join(dir, "ws")
+	if err := os.MkdirAll(wsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy config with server.write_timeout=45s and no explicit bg_wait keys:
+	// derived max_bg_wait_timeout clamps to 44s while default stays 25s.
+	p45 := filepath.Join(dir, "legacy45.yaml")
+	raw45 := `
+server:
+  write_timeout: "45s"
+workspace:
+  root: "` + wsRoot + `"
+auth:
+  local_dev_bypass: true
+`
+	if err := os.WriteFile(p45, []byte(raw45), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg45, err := Load(p45)
+	if err != nil {
+		t.Fatalf("expected legacy 45s write_timeout config to load, got: %v", err)
+	}
+	if cfg45.Execution.MaxBGWaitTimeout.Duration != 44*time.Second || cfg45.Execution.DefaultBGWaitTimeout.Duration != 25*time.Second {
+		t.Fatalf("unexpected clamped timeouts for 45s write_timeout: default=%v max=%v", cfg45.Execution.DefaultBGWaitTimeout.Duration, cfg45.Execution.MaxBGWaitTimeout.Duration)
+	}
+
+	// Legacy config with server.write_timeout=15s: both max and default clamp to 14s.
+	p15 := filepath.Join(dir, "legacy15.yaml")
+	raw15 := strings.ReplaceAll(raw45, `"45s"`, `"15s"`)
+	if err := os.WriteFile(p15, []byte(raw15), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg15, err := Load(p15)
+	if err != nil {
+		t.Fatalf("expected legacy 15s write_timeout config to load, got: %v", err)
+	}
+	if cfg15.Execution.MaxBGWaitTimeout.Duration != 14*time.Second || cfg15.Execution.DefaultBGWaitTimeout.Duration != 14*time.Second {
+		t.Fatalf("unexpected clamped timeouts for 15s write_timeout: default=%v max=%v", cfg15.Execution.DefaultBGWaitTimeout.Duration, cfg15.Execution.MaxBGWaitTimeout.Duration)
+	}
+
+	// Explicit misconfiguration (max_bg_wait_timeout >= write_timeout) must still fail closed.
+	pExplicit := filepath.Join(dir, "explicit-bad.yaml")
+	rawExplicit := `
+server:
+  write_timeout: "45s"
+workspace:
+  root: "` + wsRoot + `"
+auth:
+  local_dev_bypass: true
+execution:
+  max_bg_wait_timeout: "60s"
+`
+	if err := os.WriteFile(pExplicit, []byte(rawExplicit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(pExplicit); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {
+		t.Fatalf("expected explicit max_bg_wait_timeout >= write_timeout to fail closed, got: %v", err)
+	}
+}
