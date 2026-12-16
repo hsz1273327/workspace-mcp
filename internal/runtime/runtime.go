@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -171,14 +172,59 @@ func (e *DevContainerExecutor) workspaceLock(folder string) *sync.Mutex {
 	return lk
 }
 
-func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceFolder string) error {
+func (e *DevContainerExecutor) buildDevContainerUpArgs(workspaceFolder string, rebuild bool) ([]string, func(), error) {
+	noop := func() {}
 	if err := e.validateConfig(workspaceFolder); err != nil {
+		return nil, noop, err
+	}
+	args := []string{"up"}
+	if rebuild {
+		args = append(args, "--remove-existing-container")
+	}
+	cleanup := noop
+	if hasDevContainerConfig(workspaceFolder) {
+		lookupEnv := envSliceLookup(e.sanitizeEnv(os.Environ()))
+		cfg, changed, err := resolveDevContainerConfig(workspaceFolder, lookupEnv)
+		if err != nil {
+			return nil, noop, err
+		}
+		if changed {
+			data, err := json.Marshal(cfg)
+			if err != nil {
+				return nil, noop, fmt.Errorf("marshal resolved devcontainer config: %w", err)
+			}
+			f, err := os.CreateTemp("", "workspace-mcp-devcontainer-*.json")
+			if err != nil {
+				return nil, noop, fmt.Errorf("create devcontainer override config: %w", err)
+			}
+			overridePath := f.Name()
+			if _, err := f.Write(data); err != nil {
+				_ = f.Close()
+				_ = os.Remove(overridePath)
+				return nil, noop, fmt.Errorf("write devcontainer override config: %w", err)
+			}
+			if err := f.Close(); err != nil {
+				_ = os.Remove(overridePath)
+				return nil, noop, fmt.Errorf("close devcontainer override config: %w", err)
+			}
+			args = append(args, "--override-config", overridePath)
+			cleanup = func() { _ = os.Remove(overridePath) }
+		}
+	}
+	args = append(args, "--workspace-folder", workspaceFolder)
+	return args, cleanup, nil
+}
+
+func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceFolder string) error {
+	args, cleanup, err := e.buildDevContainerUpArgs(workspaceFolder, false)
+	if err != nil {
 		return err
 	}
+	defer cleanup()
 	if _, err := exec.LookPath(e.cli); err != nil {
 		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
-	cmd := exec.CommandContext(ctx, e.cli, "up", "--workspace-folder", workspaceFolder)
+	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Env = e.sanitizeEnv(os.Environ())
 	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {

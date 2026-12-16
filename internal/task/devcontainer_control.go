@@ -273,7 +273,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
 
-	cmd, err := m.router.PrepareDevContainerLifecycleCommand(taskCtx, repoRoot, rebuild)
+	cmd, cleanupOverride, err := m.router.PrepareDevContainerLifecycleCommandWithCleanup(taskCtx, repoRoot, rebuild)
 	if err != nil {
 		cancel()
 		if errors.Is(err, exec.ErrNotFound) {
@@ -290,12 +290,14 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 	var logPath string
 	if logDir := m.output.LogDir(); logDir != "" {
 		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
+			cleanupOverride()
 			cancel()
 			return nil, fmt.Errorf("create task log dir: %w", mkErr)
 		}
 		logPath = filepath.Join(logDir, id+".log")
 		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
+			cleanupOverride()
 			cancel()
 			return nil, fmt.Errorf("create background log file: %w", openErr)
 		}
@@ -315,6 +317,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 	cmd.Stderr = buf
 
 	if err := cmd.Start(); err != nil {
+		cleanupOverride()
 		cancel()
 		if logFile != nil {
 			_ = logFile.Close()
@@ -355,6 +358,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		logFile:  logFile,
 		doneCh:   make(chan struct{}),
 		onComplete: func(status BGStatus) {
+			defer cleanupOverride()
 			defer releaseLifecycle()
 			if status == BGStatusCompleted {
 				m.router.MarkDevContainerTracked(repoRoot)
@@ -363,6 +367,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 	}
 
 	if err := commitBG(id, bt); err != nil {
+		cleanupOverride()
 		return nil, err
 	}
 
