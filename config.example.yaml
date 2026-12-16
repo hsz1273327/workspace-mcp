@@ -86,6 +86,7 @@ auth:
       #   allow_shared_space_write: false  # 显式授予 shared_assets(action="export"|"sync", target="outbox") 权限（默认拒绝，即使是 developer 角色也需显式开启；不可与 reviewer 组合）
       #   allow_subagent_review: false     # 显式授予只读 review_code 工具权限（默认拒绝，可授予 reviewer 或 developer）
       #   allow_subagent_dispatch: false   # 显式授予写入型 dispatch_subagent 工具权限（默认拒绝，计入单实例写者上限，不可与 reviewer 组合）
+      #   max_bg_wait_timeout: "15s"       # 可选：客户端级 bg_task(action="wait") 等待软上限（与全局 execution.max_bg_wait_timeout 取较小值，适配短 RPC 超时客户端）
       clients: {}
       #   gemini-web:
       #     client_secret_env: "WORKSPACE_MCP_OAUTH_GEMINI_SECRET"
@@ -286,6 +287,10 @@ execution:
   default_bg_timeout: "30m"
   # 后台任务允许的最大存活时间上限（默认 "4h"）
   max_bg_timeout: "4h"
+  # bg_task(action="wait") 默认单次等待时长（默认 "25s"；配合 MCP notifications/progress 心跳与可选客户端级 max_bg_wait_timeout 软上限）
+  default_bg_wait_timeout: "25s"
+  # bg_task(action="wait") 允许的最大单次等待时长上限（默认 "60s"）
+  max_bg_wait_timeout: "60s"
   # 单次工具返回的最大输出字节数，超出部分完整写入 task_log_dir 并返回首尾摘要（默认 32768）
   max_inline_output_bytes: 32768
   # 子进程执行前需过滤的敏感环境变量关键字（不区分大小写，匹配即剔除）

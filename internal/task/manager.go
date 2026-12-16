@@ -21,25 +21,29 @@ import (
 )
 
 const (
-	maxSyncMemoryBytes = 4 * 1024 * 1024 // 4 MiB in-memory cap for sync command output
-	maxBGMemoryBytes   = 1024 * 1024     // 1 MiB sliding in-memory window per background task
-	defaultWaitTimeout = 25 * time.Second
-	maxWaitTimeout     = 60 * time.Second
-	notifyTailBytes    = 4096
+	maxSyncMemoryBytes          = 4 * 1024 * 1024 // 4 MiB in-memory cap for sync command output
+	maxBGMemoryBytes            = 1024 * 1024     // 1 MiB sliding in-memory window per background task
+	defaultWaitTimeout          = 25 * time.Second
+	maxWaitTimeout              = 60 * time.Second
+	defaultWaitProgressInterval = 5 * time.Second
+	notifyTailBytes             = 4096
 )
 
 // Limits bounds sync and background task execution, resource retention, and control-plane CLI policy.
 type Limits struct {
-	DefaultSyncTimeout time.Duration
-	MaxSyncTimeout     time.Duration
-	MaxBGTasks         int
-	MaxRetainedBGTasks int
-	BGTaskRetention    time.Duration
-	DefaultBGTimeout   time.Duration
-	MaxBGTimeout       time.Duration
-	TaskLogRetention   time.Duration
-	ControlCLI         ControlCLIPolicy
-	Sandbox            security.SandboxConfig
+	DefaultSyncTimeout     time.Duration
+	MaxSyncTimeout         time.Duration
+	MaxBGTasks             int
+	MaxRetainedBGTasks     int
+	BGTaskRetention        time.Duration
+	DefaultBGTimeout       time.Duration
+	MaxBGTimeout           time.Duration
+	DefaultBGWaitTimeout   time.Duration
+	MaxBGWaitTimeout       time.Duration
+	BGWaitProgressInterval time.Duration
+	TaskLogRetention       time.Duration
+	ControlCLI             ControlCLIPolicy
+	Sandbox                security.SandboxConfig
 }
 
 // SyncResult captures the outcome of a synchronous command execution.
@@ -102,13 +106,13 @@ type Manager struct {
 	activeLifecycle       map[string]int
 	activeReviewWorktrees map[string]int
 	pendingBG             int
-	pendingBGRoots  map[string]int
-	syncCancels     map[uint64]context.CancelFunc
-	notifier        notify.Notifier
-	shuttingDown    bool
-	syncWG          sync.WaitGroup
-	notifyWG        sync.WaitGroup
-	seq             atomic.Uint64
+	pendingBGRoots        map[string]int
+	syncCancels           map[uint64]context.CancelFunc
+	notifier              notify.Notifier
+	shuttingDown          bool
+	syncWG                sync.WaitGroup
+	notifyWG              sync.WaitGroup
+	seq                   atomic.Uint64
 }
 
 type bgTask struct {
@@ -385,6 +389,18 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 	if limits.MaxBGTimeout <= 0 {
 		limits.MaxBGTimeout = 4 * time.Hour
 	}
+	if limits.DefaultBGWaitTimeout <= 0 {
+		limits.DefaultBGWaitTimeout = defaultWaitTimeout
+	}
+	if limits.MaxBGWaitTimeout <= 0 {
+		limits.MaxBGWaitTimeout = maxWaitTimeout
+	}
+	if limits.DefaultBGWaitTimeout > limits.MaxBGWaitTimeout {
+		limits.DefaultBGWaitTimeout = limits.MaxBGWaitTimeout
+	}
+	if limits.BGWaitProgressInterval <= 0 {
+		limits.BGWaitProgressInterval = defaultWaitProgressInterval
+	}
 	if output == nil {
 		output = security.NewOutputProcessor("", 32768, nil)
 	}
@@ -392,17 +408,17 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		router.SetEnvFilterIfUnset(output.FilterEnv)
 	}
 	return &Manager{
-		guard:           guard,
-		router:          router,
-		output:          output,
-		limits:          limits,
-		controlPolicy:   compileControlCLIPolicy(limits.ControlCLI),
+		guard:                 guard,
+		router:                router,
+		output:                output,
+		limits:                limits,
+		controlPolicy:         compileControlCLIPolicy(limits.ControlCLI),
 		tasks:                 make(map[string]*bgTask),
 		activeSync:            make(map[string]int),
 		activeLifecycle:       make(map[string]int),
 		activeReviewWorktrees: make(map[string]int),
 		pendingBGRoots:        make(map[string]int),
-		syncCancels:     make(map[uint64]context.CancelFunc),
+		syncCancels:           make(map[uint64]context.CancelFunc),
 	}
 }
 
@@ -1521,9 +1537,33 @@ func (m *Manager) pollBGTask(bt *bgTask, offset int64, maxBytes int) *PollResult
 	}
 }
 
+// WaitProgressEvent describes a periodic heartbeat emitted while WaitBGWithOptions is blocking.
+type WaitProgressEvent struct {
+	TaskID    string
+	Status    BGStatus
+	Elapsed   time.Duration
+	WaitLimit time.Duration
+}
+
+// WaitBGOptions configures blocking wait behavior for bg_task(action="wait").
+type WaitBGOptions struct {
+	WaitTimeout      time.Duration
+	MaxWaitOverride  time.Duration // optional per-client soft cap; effective max = min(global, override) when > 0
+	ProgressInterval time.Duration // optional heartbeat cadence override; defaults to manager BGWaitProgressInterval
+	OnProgress       func(WaitProgressEvent)
+}
+
 // WaitBG blocks until the background task finishes, waitTimeout elapses, or ctx is cancelled,
 // then returns the latest incremental output and task state.
 func (m *Manager) WaitBG(ctx context.Context, id string, offset int64, maxBytes int, waitTimeout time.Duration) (*PollResult, error) {
+	return m.WaitBGWithOptions(ctx, id, offset, maxBytes, WaitBGOptions{WaitTimeout: waitTimeout})
+}
+
+// WaitBGWithOptions blocks until the background task finishes, the effective wait timeout elapses
+// (clamped to global execution.max_bg_wait_timeout and optional per-client MaxWaitOverride), or
+// ctx is cancelled, optionally invoking OnProgress on a periodic heartbeat while waiting.
+// Reaching the wait timeout always returns a normal incremental PollResult without error.
+func (m *Manager) WaitBGWithOptions(ctx context.Context, id string, offset int64, maxBytes int, opts WaitBGOptions) (*PollResult, error) {
 	m.mu.Lock()
 	bt, ok := m.tasks[id]
 	m.mu.Unlock()
@@ -1531,15 +1571,50 @@ func (m *Manager) WaitBG(ctx context.Context, id string, offset int64, maxBytes 
 		return nil, fmt.Errorf("background task %q not found (call bg_task with action=\"list\" to inspect active/retained task IDs; completed tasks may have been evicted or expired)", id)
 	}
 
-	effWait := clampTimeout(waitTimeout, defaultWaitTimeout, maxWaitTimeout)
+	effMax := m.limits.MaxBGWaitTimeout
+	if opts.MaxWaitOverride > 0 && opts.MaxWaitOverride < effMax {
+		effMax = opts.MaxWaitOverride
+	}
+	effDefault := m.limits.DefaultBGWaitTimeout
+	if effDefault > effMax {
+		effDefault = effMax
+	}
+	effWait := clampTimeout(opts.WaitTimeout, effDefault, effMax)
+
+	startedAt := time.Now()
 	timer := time.NewTimer(effWait)
 	defer timer.Stop()
 
-	select {
-	case <-bt.doneCh:
-	case <-timer.C:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	var tickCh <-chan time.Time
+	if opts.OnProgress != nil {
+		interval := opts.ProgressInterval
+		if interval <= 0 {
+			interval = m.limits.BGWaitProgressInterval
+		}
+		if interval > 0 && interval < effWait {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			tickCh = ticker.C
+		}
+	}
+
+waitLoop:
+	for {
+		select {
+		case <-bt.doneCh:
+			break waitLoop
+		case <-timer.C:
+			break waitLoop
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-tickCh:
+			opts.OnProgress(WaitProgressEvent{
+				TaskID:    id,
+				Status:    bt.snapshot().Status,
+				Elapsed:   time.Since(startedAt),
+				WaitLimit: effWait,
+			})
+		}
 	}
 
 	// Read directly from the held task reference so WaitBG never fails with "not found"

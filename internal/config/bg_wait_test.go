@@ -1,0 +1,66 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestBGWaitTimeoutConfigDefaultsAndValidation(t *testing.T) {
+	cfg := Default()
+	if cfg.Execution.DefaultBGWaitTimeout.Duration != 25*time.Second {
+		t.Fatalf("expected default_bg_wait_timeout=25s, got %v", cfg.Execution.DefaultBGWaitTimeout.Duration)
+	}
+	if cfg.Execution.MaxBGWaitTimeout.Duration != 60*time.Second {
+		t.Fatalf("expected max_bg_wait_timeout=60s, got %v", cfg.Execution.MaxBGWaitTimeout.Duration)
+	}
+
+	validBase := func() *Config {
+		c := Default()
+		c.Workspace.Root = t.TempDir()
+		c.Auth.LocalDevBypass = true
+		return c
+	}
+
+	c := validBase()
+	c.Execution.DefaultBGWaitTimeout = Duration{Duration: 90 * time.Second}
+	c.Execution.MaxBGWaitTimeout = Duration{Duration: 60 * time.Second}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "default_bg_wait_timeout") {
+		t.Fatalf("expected error when default_bg_wait_timeout > max_bg_wait_timeout, got: %v", err)
+	}
+
+	c = validBase()
+	c.Execution.DefaultBGWaitTimeout = Duration{Duration: 0}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "bg wait timeouts must be positive") {
+		t.Fatalf("expected error when default_bg_wait_timeout <= 0, got: %v", err)
+	}
+
+	c = Default()
+	c.Workspace.Root = t.TempDir()
+	c.Auth.Mode = "oauth"
+	c.Auth.OAuth.Provider = "builtin"
+	c.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	c.Auth.OAuth.Builtin.AdminPasswordEnv = "ADMIN_PW"
+	c.Auth.OAuth.Builtin.SigningSecretEnv = "SIGN_SEC"
+	c.Auth.OAuth.Builtin.Clients = map[string]BuiltinOAuthClientConfig{
+		"client-a": {
+			ClientSecretEnv:     "CLIENT_A_SECRET",
+			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
+			Role:                "developer",
+			MaxBGWaitTimeout:    Duration{Duration: -5 * time.Second},
+		},
+	}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "max_bg_wait_timeout cannot be negative") {
+		t.Fatalf("expected negative per-client max_bg_wait_timeout error, got: %v", err)
+	}
+
+	c.Auth.OAuth.Builtin.Clients["client-a"] = BuiltinOAuthClientConfig{
+		ClientSecretEnv:     "CLIENT_A_SECRET",
+		AllowedRedirectURIs: []string{"https://client.example.com/cb"},
+		Role:                "developer",
+		MaxBGWaitTimeout:    Duration{Duration: 15 * time.Second},
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected valid per-client max_bg_wait_timeout to pass, got: %v", err)
+	}
+}

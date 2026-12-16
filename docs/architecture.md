@@ -51,7 +51,7 @@
 | `run_bash` | 同步执行 | `work_dir`、`script` | `project`、`timeout_sec` | 在仓库内同步执行短 Shell 脚本（默认 `30s`、默认硬上限 `45s`；存在 `.devcontainer` 时在容器内执行，无 `bash` 时回退 `sh`；禁止直接调用 `gh`/`tea`） |
 | `run_python` | 同步执行 | `work_dir`、`script` | `project`、`timeout_sec` | 在 DevContainer 外的控制面同步执行短 `python3` 脚本（默认 `30s`、默认硬上限 `45s`） |
 | `start_bg` | 后台任务 | `work_dir`、`command` | `project`、`timeout_sec` | 启动独立进程组后台命令并落盘完整日志，返回任务 `id`（存在 `.devcontainer` 时在容器内执行；禁止直接调用 `gh`/`tea`） |
-| `bg_task` | 后台任务 | `action`（`list` \| `wait` \| `kill`） | `id`、`offset`、`max_bytes`（默认 32768）、`wait_timeout_sec`（`0` 等价即时轮询，省略默认 `25`，上限 `60`）、`raw_output` | 统一管理后台任务：`list` 列出所有任务、`wait` 等待或轮询增量输出（默认清洗 ANSI 与 `\r` 进度条）、`kill` 强杀进程组并清理 DevContainer 内子孙进程（`kill` 需要写权限） |
+| `bg_task` | 后台任务 | `action`（`list` \| `wait` \| `kill`） | `id`、`offset`、`max_bytes`（默认 32768）、`wait_timeout_sec`（`0` 等价即时轮询；省略默认按 `execution.default_bg_wait_timeout` 为 `25s`，上限按 `execution.max_bg_wait_timeout` 为 `60s` 并受客户端级 `max_bg_wait_timeout` 软上限收敛）、`raw_output` | 统一管理后台任务：`list` 列出所有任务、`wait` 等待或轮询增量输出（默认清洗 ANSI 与 `\r` 进度条，调用方携带 MCP `progressToken` 时定期推送 `notifications/progress` 心跳防超时）、`kill` 强杀进程组并清理 DevContainer 内子孙进程（`kill` 需要写权限） |
 | `runtime_ops` | 运维自观测 | `action`（`diagnostics` \| `gc`） | `dry_run`（`gc` 默认 `true`）、`scopes`（`idle_devcontainers` \| `orphan_review_worktrees` \| `expired_logs` \| `docker_dangling`） | `diagnostics`（只读）汇报 cgroup v2/v1 PIDs/CPU/内存水位、goroutine、僵尸进程、日志与孤儿 review worktree 统计及 sidecar 健康摘要；`gc`（写权限门控，默认 `dry_run: true`）按白名单安全回收，严守 `activeLifecycle` 锁 |
 
 ### 条件注册工具（可选，最多 4 个）

@@ -197,7 +197,7 @@ type BGTaskInput struct {
 	ID             string `json:"id,omitempty" jsonschema:"Background task ID returned by start_bg, clone_repo(background=true), devcontainer_control(background=true), review_code, or dispatch_subagent (required for action=wait and action=kill)"`
 	Offset         int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from (for action=wait)"`
 	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768, for action=wait)"`
-	WaitTimeoutSec *int   `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion (for action=wait): 0 for immediate non-blocking poll, omitted defaults to 25s, max 60s"`
+	WaitTimeoutSec *int   `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion (for action=wait): 0 for immediate non-blocking poll, omitted uses server default (default 25s), clamped to server/per-client max_bg_wait_timeout (default 60s)"`
 	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false, for action=wait)"`
 }
 
@@ -876,8 +876,8 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "bg_task",
-		Description: "Inspect, wait/poll, or terminate background tasks. Use action=list to list tracked tasks; action=wait to wait up to wait_timeout_sec (default 25s, max 60s; set wait_timeout_sec=0 for immediate non-blocking poll) and read incremental output (pass next_offset on subsequent calls; strips ANSI/CR by default unless raw_output=true); action=kill to terminate a running task and its process group (requires write capability).",
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
+		Description: "Inspect, wait/poll, or terminate background tasks. Use action=list to list tracked tasks; action=wait to wait up to wait_timeout_sec (defaults to server execution.default_bg_wait_timeout [25s], smoothly clamped to execution.max_bg_wait_timeout [60s] and optional per-client max_bg_wait_timeout; set wait_timeout_sec=0 for immediate non-blocking poll; emits MCP notifications/progress heartbeats when a progressToken is supplied) and read incremental output (pass next_offset on subsequent calls; strips ANSI/CR by default unless raw_output=true); action=kill to terminate a running task and its process group (requires write capability).",
+	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
 		action := strings.ToLower(strings.TrimSpace(in.Action))
 		switch action {
 		case "list":
@@ -913,7 +913,27 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				if in.WaitTimeoutSec != nil {
 					waitDur = time.Duration(*in.WaitTimeoutSec) * time.Second
 				}
-				res, err = deps.Tasks.WaitBG(ctx, in.ID, in.Offset, in.MaxBytes, waitDur)
+				opts := task.WaitBGOptions{
+					WaitTimeout:     waitDur,
+					MaxWaitOverride: authz.MaxBGWaitTimeout(security.OAuthClientIDFromContext(ctx)),
+				}
+				var progressToken any
+				if req != nil && req.Params != nil {
+					progressToken = req.Params.GetProgressToken()
+				}
+				if progressToken != nil && req != nil && req.Session != nil {
+					opts.OnProgress = func(ev task.WaitProgressEvent) {
+						notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+						defer cancel()
+						_ = req.Session.NotifyProgress(notifyCtx, &sdkmcp.ProgressNotificationParams{
+							ProgressToken: progressToken,
+							Progress:      ev.Elapsed.Seconds(),
+							Total:         ev.WaitLimit.Seconds(),
+							Message:       fmt.Sprintf("waiting for %s (%s, %.0fs/%.0fs)", ev.TaskID, ev.Status, ev.Elapsed.Seconds(), ev.WaitLimit.Seconds()),
+						})
+					}
+				}
+				res, err = deps.Tasks.WaitBGWithOptions(ctx, in.ID, in.Offset, in.MaxBytes, opts)
 			}
 			if err != nil {
 				return nil, nil, err

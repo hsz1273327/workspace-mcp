@@ -115,14 +115,16 @@ func runServer(configPath string) error {
 
 	wsSvc := workspace.NewService(guard)
 	taskMgr := task.NewManager(guard, router, outputProc, task.Limits{
-		DefaultSyncTimeout: cfg.Execution.DefaultSyncTimeout.Duration,
-		MaxSyncTimeout:     cfg.Execution.MaxSyncTimeout.Duration,
-		MaxBGTasks:         cfg.Execution.MaxBGTasks,
-		MaxRetainedBGTasks: cfg.Execution.MaxRetainedBGTasks,
-		BGTaskRetention:    cfg.Execution.BGTaskRetention.Duration,
-		DefaultBGTimeout:   cfg.Execution.DefaultBGTimeout.Duration,
-		MaxBGTimeout:       cfg.Execution.MaxBGTimeout.Duration,
-		TaskLogRetention:   cfg.Logging.TaskLogRetention.Duration,
+		DefaultSyncTimeout:   cfg.Execution.DefaultSyncTimeout.Duration,
+		MaxSyncTimeout:       cfg.Execution.MaxSyncTimeout.Duration,
+		MaxBGTasks:           cfg.Execution.MaxBGTasks,
+		MaxRetainedBGTasks:   cfg.Execution.MaxRetainedBGTasks,
+		BGTaskRetention:      cfg.Execution.BGTaskRetention.Duration,
+		DefaultBGTimeout:     cfg.Execution.DefaultBGTimeout.Duration,
+		MaxBGTimeout:         cfg.Execution.MaxBGTimeout.Duration,
+		DefaultBGWaitTimeout: cfg.Execution.DefaultBGWaitTimeout.Duration,
+		MaxBGWaitTimeout:     cfg.Execution.MaxBGWaitTimeout.Duration,
+		TaskLogRetention:     cfg.Logging.TaskLogRetention.Duration,
 		ControlCLI: task.ControlCLIPolicy{
 			PolicyMode:                task.ControlCLIPolicyMode(cfg.Execution.ControlCLI.PolicyMode),
 			AllowedCLIs:               cfg.Execution.ControlCLI.AllowedCLIs,
