@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
@@ -122,6 +123,7 @@ type ClientPolicy struct {
 	AllowSharedSpaceWrite bool
 	AllowSubagentReview   bool
 	AllowSubagentDispatch bool
+	MaxBGWaitTimeout      time.Duration
 }
 
 type compiledClientPolicy struct {
@@ -132,6 +134,7 @@ type compiledClientPolicy struct {
 	allowSharedSpaceWrite bool
 	allowSubagentReview   bool
 	allowSubagentDispatch bool
+	maxBGWaitTimeout      time.Duration
 }
 
 func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
@@ -210,6 +213,7 @@ func NewClientAuthorizerFromConfig(cfg *config.Config) (*ClientAuthorizer, error
 			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
 			AllowSubagentReview:   c.AllowSubagentReview,
 			AllowSubagentDispatch: c.AllowSubagentDispatch,
+			MaxBGWaitTimeout:      c.MaxBGWaitTimeout.Duration,
 		}
 	}
 	return NewClientAuthorizer(policies)
@@ -241,6 +245,9 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 		}
 		if role == RoleReviewer && p.AllowSubagentDispatch {
 			return nil, fmt.Errorf("client %q cannot set allow_subagent_dispatch=true with role %q", clientID, role)
+		}
+		if p.MaxBGWaitTimeout < 0 {
+			return nil, fmt.Errorf("client %q max_bg_wait_timeout cannot be negative", clientID)
 		}
 
 		allowedList := make([]string, 0, len(p.AllowedTools))
@@ -292,6 +299,7 @@ func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, e
 			allowSharedSpaceWrite: p.AllowSharedSpaceWrite,
 			allowSubagentReview:   p.AllowSubagentReview,
 			allowSubagentDispatch: p.AllowSubagentDispatch,
+			maxBGWaitTimeout:      p.MaxBGWaitTimeout,
 		}
 		switch {
 		case len(allowedList) > 0:
@@ -446,4 +454,17 @@ func (a *ClientAuthorizer) AllowProject(clientID, projectID string) bool {
 		return false
 	}
 	return MatchAllowedProject(projectID, p.allowedProjects)
+}
+
+// MaxBGWaitTimeout returns the optional per-client soft cap for bg_task(action="wait"),
+// or 0 when no per-client override is configured.
+func (a *ClientAuthorizer) MaxBGWaitTimeout(clientID string) time.Duration {
+	if !a.Enabled() || strings.TrimSpace(clientID) == "" {
+		return 0
+	}
+	p, ok := a.policies[strings.TrimSpace(clientID)]
+	if !ok {
+		return 0
+	}
+	return p.maxBGWaitTimeout
 }

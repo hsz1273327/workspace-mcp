@@ -165,6 +165,7 @@ type BuiltinOAuthClientConfig struct {
 	AllowSharedSpaceWrite      bool     `json:"allow_shared_space_write"`
 	AllowSubagentReview        bool     `json:"allow_subagent_review"`
 	AllowSubagentDispatch      bool     `json:"allow_subagent_dispatch"`
+	MaxBGWaitTimeout           Duration `json:"max_bg_wait_timeout,omitempty"`
 }
 
 // BuiltinOAuthConfig configures the built-in single-user OAuth 2.0 Authorization Server
@@ -275,17 +276,20 @@ type SandboxConfig struct {
 
 // ExecutionConfig bounds command execution timeouts, concurrency, and output sizes.
 type ExecutionConfig struct {
-	DefaultSyncTimeout   Duration         `json:"default_sync_timeout"`
-	MaxSyncTimeout       Duration         `json:"max_sync_timeout"`
-	MaxBGTasks           int              `json:"max_bg_tasks"`
-	MaxRetainedBGTasks   int              `json:"max_retained_bg_tasks"`
-	BGTaskRetention      Duration         `json:"bg_task_retention"`
-	DefaultBGTimeout     Duration         `json:"default_bg_timeout"`
-	MaxBGTimeout         Duration         `json:"max_bg_timeout"`
-	MaxInlineOutputBytes int              `json:"max_inline_output_bytes"`
-	RedactEnvKeys        []string         `json:"redact_env_keys"`
-	ControlCLI           ControlCLIConfig `json:"control_cli"`
-	Sandbox              SandboxConfig    `json:"sandbox"`
+	DefaultSyncTimeout     Duration         `json:"default_sync_timeout"`
+	MaxSyncTimeout         Duration         `json:"max_sync_timeout"`
+	MaxBGTasks             int              `json:"max_bg_tasks"`
+	MaxRetainedBGTasks     int              `json:"max_retained_bg_tasks"`
+	BGTaskRetention        Duration         `json:"bg_task_retention"`
+	DefaultBGTimeout       Duration         `json:"default_bg_timeout"`
+	MaxBGTimeout           Duration         `json:"max_bg_timeout"`
+	DefaultBGWaitTimeout   Duration         `json:"default_bg_wait_timeout"`
+	MaxBGWaitTimeout       Duration         `json:"max_bg_wait_timeout"`
+	BGWaitProgressInterval Duration         `json:"bg_wait_progress_interval"`
+	MaxInlineOutputBytes   int              `json:"max_inline_output_bytes"`
+	RedactEnvKeys          []string         `json:"redact_env_keys"`
+	ControlCLI             ControlCLIConfig `json:"control_cli"`
+	Sandbox                SandboxConfig    `json:"sandbox"`
 }
 
 // CredentialsConfig configures instance-level control-plane credentials for git, gh, and tea.
@@ -342,31 +346,31 @@ type GiteaCredentialsConfig struct {
 // live inside workspace-mcp; LLM API keys are referenced strictly via api_key_envs and
 // forwarded only to the subagent process or managed DinD container.
 type SubagentConfig struct {
-	Enabled              bool                     `json:"enabled"`
-	Backend              string                   `json:"backend"`
-	Runtime              string                   `json:"runtime"`
-	DockerImage          string                   `json:"docker_image"`
-	DockerBinary         string                   `json:"docker_binary"`
-	Container            SubagentContainerConfig  `json:"container"`
-	Binary               string                   `json:"binary"`
-	Model                string                   `json:"model"`
-	LLMProvider          string                   `json:"llm_provider"`
-	ReviewModel          string                   `json:"review_model"`
-	ReviewLLMProvider    string                   `json:"review_llm_provider"`
-	APIKeyEnvs           []string                 `json:"api_key_envs"`
-	SessionDir           string                   `json:"session_dir"`
-	DefaultTimeout       Duration                 `json:"default_timeout"`
-	MaxTimeout           Duration                 `json:"max_timeout"`
-	IdleTTL              Duration                 `json:"idle_ttl"`
-	ReviewEnabled          bool                     `json:"review_enabled"`
-	DispatchEnabled        bool                     `json:"dispatch_enabled"`
-	DispatchExecModePrefer string                   `json:"dispatch_exec_mode_prefer"`
-	ReviewPrompt           string                   `json:"review_prompt"`
-	ReviewPromptFile     string                   `json:"review_prompt_file"`
-	FullReviewPrompt     string                   `json:"full_review_prompt"`
-	FullReviewPromptFile string                        `json:"full_review_prompt_file"`
-	ReviewHTTP           SubagentReviewHTTPConfig      `json:"review_http"`
-	Roles                map[string]SubagentRoleConfig `json:"roles,omitempty"`
+	Enabled                bool                          `json:"enabled"`
+	Backend                string                        `json:"backend"`
+	Runtime                string                        `json:"runtime"`
+	DockerImage            string                        `json:"docker_image"`
+	DockerBinary           string                        `json:"docker_binary"`
+	Container              SubagentContainerConfig       `json:"container"`
+	Binary                 string                        `json:"binary"`
+	Model                  string                        `json:"model"`
+	LLMProvider            string                        `json:"llm_provider"`
+	ReviewModel            string                        `json:"review_model"`
+	ReviewLLMProvider      string                        `json:"review_llm_provider"`
+	APIKeyEnvs             []string                      `json:"api_key_envs"`
+	SessionDir             string                        `json:"session_dir"`
+	DefaultTimeout         Duration                      `json:"default_timeout"`
+	MaxTimeout             Duration                      `json:"max_timeout"`
+	IdleTTL                Duration                      `json:"idle_ttl"`
+	ReviewEnabled          bool                          `json:"review_enabled"`
+	DispatchEnabled        bool                          `json:"dispatch_enabled"`
+	DispatchExecModePrefer string                        `json:"dispatch_exec_mode_prefer"`
+	ReviewPrompt           string                        `json:"review_prompt"`
+	ReviewPromptFile       string                        `json:"review_prompt_file"`
+	FullReviewPrompt       string                        `json:"full_review_prompt"`
+	FullReviewPromptFile   string                        `json:"full_review_prompt_file"`
+	ReviewHTTP             SubagentReviewHTTPConfig      `json:"review_http"`
+	Roles                  map[string]SubagentRoleConfig `json:"roles,omitempty"`
 }
 
 // SubagentRoleConfig defines a named surgical-team role profile (e.g. assistant, clerk)
@@ -504,15 +508,18 @@ func Default() *Config {
 			ProjectOverrides:    map[string]ProjectOverride{},
 		},
 		Execution: ExecutionConfig{
-			DefaultSyncTimeout:   Duration{Duration: 30 * time.Second},
-			MaxSyncTimeout:       Duration{Duration: 45 * time.Second},
-			MaxBGTasks:           8,
-			MaxRetainedBGTasks:   32,
-			BGTaskRetention:      Duration{Duration: 48 * time.Hour},
-			DefaultBGTimeout:     Duration{Duration: 30 * time.Minute},
-			MaxBGTimeout:         Duration{Duration: 4 * time.Hour},
-			MaxInlineOutputBytes: 32768,
-			RedactEnvKeys:        []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"},
+			DefaultSyncTimeout:     Duration{Duration: 30 * time.Second},
+			MaxSyncTimeout:         Duration{Duration: 45 * time.Second},
+			MaxBGTasks:             8,
+			MaxRetainedBGTasks:     32,
+			BGTaskRetention:        Duration{Duration: 48 * time.Hour},
+			DefaultBGTimeout:       Duration{Duration: 30 * time.Minute},
+			MaxBGTimeout:           Duration{Duration: 4 * time.Hour},
+			DefaultBGWaitTimeout:   Duration{Duration: 25 * time.Second},
+			MaxBGWaitTimeout:       Duration{Duration: 60 * time.Second},
+			BGWaitProgressInterval: Duration{Duration: 5 * time.Second},
+			MaxInlineOutputBytes:   32768,
+			RedactEnvKeys:          []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"},
 			ControlCLI: ControlCLIConfig{
 				PolicyMode:                "allowlist",
 				AllowedCLIs:               []string{"gh", "tea", "git"},
@@ -542,11 +549,11 @@ func Default() *Config {
 				Memory:     "2g",
 				CPUs:       "2.0",
 			},
-			Binary:          "pi",
-			APIKeyEnvs:      []string{},
-			DefaultTimeout:  Duration{Duration: 30 * time.Minute},
-			MaxTimeout:      Duration{Duration: time.Hour},
-			IdleTTL:         Duration{Duration: time.Hour},
+			Binary:                 "pi",
+			APIKeyEnvs:             []string{},
+			DefaultTimeout:         Duration{Duration: 30 * time.Minute},
+			MaxTimeout:             Duration{Duration: time.Hour},
+			IdleTTL:                Duration{Duration: time.Hour},
 			ReviewEnabled:          true,
 			DispatchEnabled:        true,
 			DispatchExecModePrefer: "subagent",
@@ -1345,6 +1352,18 @@ func (c *Config) Validate() error {
 	}
 	if c.Execution.DefaultBGTimeout.Duration > c.Execution.MaxBGTimeout.Duration {
 		return errors.New("execution.default_bg_timeout cannot exceed execution.max_bg_timeout")
+	}
+	if c.Execution.DefaultBGWaitTimeout.Duration <= 0 || c.Execution.MaxBGWaitTimeout.Duration <= 0 {
+		return errors.New("execution bg wait timeouts must be positive")
+	}
+	if c.Execution.DefaultBGWaitTimeout.Duration > c.Execution.MaxBGWaitTimeout.Duration {
+		return errors.New("execution.default_bg_wait_timeout cannot exceed execution.max_bg_wait_timeout")
+	}
+	if c.Server.WriteTimeout.Duration > 0 && c.Execution.MaxBGWaitTimeout.Duration >= c.Server.WriteTimeout.Duration {
+		return errors.New("execution.max_bg_wait_timeout must be less than server.write_timeout")
+	}
+	if c.Execution.BGWaitProgressInterval.Duration <= 0 {
+		return errors.New("execution.bg_wait_progress_interval must be positive")
 	}
 	if c.Execution.MaxInlineOutputBytes <= 0 {
 		return errors.New("execution.max_inline_output_bytes must be positive")
@@ -2359,6 +2378,9 @@ func validateClientRBACConfig(c BuiltinOAuthClientConfig, fieldPrefix string) er
 	}
 	if role == "reviewer" && c.AllowSubagentDispatch {
 		return fmt.Errorf("%s cannot set allow_subagent_dispatch=true with role \"reviewer\"", fieldPrefix)
+	}
+	if c.MaxBGWaitTimeout.Duration < 0 {
+		return fmt.Errorf("%s.max_bg_wait_timeout cannot be negative", fieldPrefix)
 	}
 
 	allowedCount := 0
