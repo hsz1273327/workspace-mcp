@@ -273,12 +273,21 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 }
 
 func sanitizeOneLineTitle(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := security.CleanTerminalOutput(raw)
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s = strings.TrimSpace(b.String())
 	if s == "" {
 		return ""
 	}
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
 	if runes := []rune(s); len(runes) > 120 {
 		s = string(runes[:120])
 	}

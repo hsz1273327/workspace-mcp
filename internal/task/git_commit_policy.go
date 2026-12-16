@@ -153,13 +153,9 @@ func isGitCommitCommand(args []string) (bool, []string) {
 			return false, nil
 		}
 		subArgs := args[i+1:]
-		for _, sa := range subArgs {
-			if sa == "--" {
-				break
-			}
-			if sa == "--help" || sa == "-h" || sa == "--dry-run" {
-				return false, nil
-			}
+		parsed := parseGitCommitArgs(subArgs)
+		if parsed.hasHelp || parsed.hasDryRun {
+			return false, nil
 		}
 		return true, subArgs
 	}
@@ -650,6 +646,8 @@ func commitHasPathspecFromFile(commitArgs []string) bool {
 
 type parsedGitCommitArgs struct {
 	hasAll    bool
+	hasHelp   bool
+	hasDryRun bool
 	pathspecs []string
 	msgParts  []string
 	msgFiles  []string
@@ -673,6 +671,10 @@ func parseGitCommitArgs(commitArgs []string) parsedGitCommitArgs {
 		if strings.HasPrefix(arg, "--") {
 			flagName, eqVal, hasEq := strings.Cut(arg, "=")
 			switch flagName {
+			case "--help":
+				out.hasHelp = true
+			case "--dry-run":
+				out.hasDryRun = true
 			case "--all":
 				out.hasAll = true
 			case "--message":
@@ -689,8 +691,15 @@ func parseGitCommitArgs(commitArgs []string) parsedGitCommitArgs {
 					i++
 					out.msgFiles = append(out.msgFiles, commitArgs[i])
 				}
+			case "--trailer":
+				if hasEq {
+					out.msgParts = append(out.msgParts, eqVal)
+				} else if i+1 < len(commitArgs) {
+					i++
+					out.msgParts = append(out.msgParts, commitArgs[i])
+				}
 			case "--reuse-message", "--reedit-message", "--template", "--author",
-				"--date", "--cleanup", "--fixup", "--squash", "--trailer",
+				"--date", "--cleanup", "--fixup", "--squash",
 				"--pathspec-from-file":
 				if !hasEq && i+1 < len(commitArgs) {
 					i++
@@ -701,6 +710,8 @@ func parseGitCommitArgs(commitArgs []string) parsedGitCommitArgs {
 		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
+				case 'h':
+					out.hasHelp = true
 				case 'a':
 					out.hasAll = true
 				case 'm':

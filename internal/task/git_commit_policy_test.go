@@ -292,6 +292,18 @@ func TestGitCommitPolicyShortFlagParsing(t *testing.T) {
 	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "--gpg-sign", "docs/guide.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
 		t.Fatalf("expected git commit --gpg-sign docs/guide.md without paired doc to be blocked, got: %v", err)
 	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "-h", "docs/guide.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
+		t.Fatalf("expected git commit -m -h docs/guide.md without paired doc to be blocked, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "--dry-run", "docs/guide.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
+		t.Fatalf("expected git commit -m --dry-run docs/guide.md without paired doc to be blocked, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"reset", "HEAD", "--", "docs/guide.md"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"checkout", "--", "docs/guide.md"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(repoDir, "internal", "config", "cfg.go"), []byte("package config\n// changed 2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -300,5 +312,14 @@ func TestGitCommitPolicyShortFlagParsing(t *testing.T) {
 	}
 	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-S", "-m", "feat(config): signed\n\nDocs-Reviewed: no-change\n"}, 5*time.Second); err != nil && strings.Contains(err.Error(), "Docs-Reviewed") {
 		t.Fatalf("expected -S not to swallow -m trailer, got: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "internal", "config", "cfg.go"), []byte("package config\n// changed 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "internal/config/cfg.go"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "feat(config): trailer flag", "--trailer", "Docs-Reviewed: no-change"}, 5*time.Second); err != nil && strings.Contains(err.Error(), "Docs-Reviewed") {
+		t.Fatalf("expected --trailer Docs-Reviewed: no-change to be recognized, got: %v", err)
 	}
 }

@@ -980,7 +980,7 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		return "", "", fmt.Errorf("no passing background test task record found for project %q; run tests via start_bg first (or pass evidence_source=%q with a traceable note/evidence_id)", project, EvidenceSourceExternal)
 
 	case "docs":
-		// Link with #129 bilingual parity & top-link checks on staged/modified/HEAD docs.
+		// Link with #129 bilingual parity & top-link checks on active staged or unstaged docs.
 		cmdEnv := setEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
 		staged, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 		if err != nil {
@@ -988,6 +988,14 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		}
 		tmpPolicy := m.controlPolicy.gitCommitPolicy
 		tmpPolicy.Enabled = true
+		if len(tmpPolicy.Projects) > 0 {
+			projCopy := make(map[string]GitCommitProjectPolicy, len(tmpPolicy.Projects))
+			for k, v := range tmpPolicy.Projects {
+				v.Enabled = nil
+				projCopy[k] = v
+			}
+			tmpPolicy.Projects = projCopy
+		}
 		var checkedFiles []string
 		if len(staged) > 0 {
 			if err := m.evaluateGitCommitPolicyWithOverride(ctx, repoRoot, resolvedDir, project, []string{"commit", "-m", "docs check"}, cmdEnv, tmpPolicy); err != nil {
@@ -995,29 +1003,19 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			}
 			checkedFiles = staged
 		} else {
-			// When nothing is staged, still verify unstaged working-tree edits or HEAD commit doc parity.
 			unstagedFiles, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
 			if modErr != nil {
 				return "", "", fmt.Errorf("cannot verify [docs] checkpoint: inspect unstaged git changes failed: %w", modErr)
-			}
-			headFiles, headErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
-			if headErr != nil && len(unstagedFiles) == 0 {
-				return "", "", fmt.Errorf("cannot verify [docs] checkpoint: inspect HEAD commit changes failed: %w", headErr)
 			}
 			if len(unstagedFiles) > 0 {
 				if err := checkBilingualDocsOnFiles(repoRoot, unstagedFiles, tmpPolicy, project); err != nil {
 					return "", "", err
 				}
 			}
-			if len(headFiles) > 0 {
-				if err := checkBilingualDocsOnFiles(repoRoot, headFiles, tmpPolicy, project); err != nil {
-					return "", "", err
-				}
-			}
-			checkedFiles = mergeUniqueSorted(unstagedFiles, headFiles)
+			checkedFiles = unstagedFiles
 		}
 		if !hasDocumentationFiles(checkedFiles, tmpPolicy, project) {
-			return "", "", fmt.Errorf("cannot verify [docs] checkpoint: no modified or recently committed documentation files found; stage or commit documentation updates (or pass evidence_source=%q with a traceable note if no docs changes are needed)", EvidenceSourceExternal)
+			return "", "", fmt.Errorf("cannot verify [docs] checkpoint: no staged or modified documentation files found; stage or modify documentation updates (or pass evidence_source=%q with a traceable note if no docs changes are needed)", EvidenceSourceExternal)
 		}
 		if evID != "" {
 			cleanEV, err := sanitizeEvidenceID(evID)

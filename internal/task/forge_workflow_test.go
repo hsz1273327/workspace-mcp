@@ -703,15 +703,15 @@ func TestForgeWorkflowDocsEvidenceClassificationAndGiteaCreateLabels(t *testing.
 		IssueNumber: 7,
 		ItemIndex:   1,
 		EvidenceID:  "2026-05-01",
-	}); err == nil || !strings.Contains(err.Error(), "no modified or recently committed documentation files") {
+	}); err == nil || !strings.Contains(err.Error(), "no staged or modified documentation files found") {
 		t.Fatalf("expected [docs] check without documentation changes to fail, got: %v", err)
 	}
 
-	// Commit an actual documentation file so control-plane [docs] verification inspects real docs.
+	// Stage an actual documentation file so control-plane [docs] verification inspects active docs.
 	if err := os.WriteFile(filepath.Join(ghDir, "README.md"), []byte("# Docs\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, gitArgs := range [][]string{{"add", "README.md"}, {"commit", "-m", "docs: add README"}} {
+	for _, gitArgs := range [][]string{{"add", "README.md"}} {
 		cmd := exec.Command("git", gitArgs...)
 		cmd.Dir = ghDir
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -830,19 +830,49 @@ func TestForgeWorkflowPRGateGlobalFlagsCrossHostAndDirtyDocs(t *testing.T) {
 		t.Fatalf("expected cross-host URL --repo to be blocked, got: %v", err)
 	}
 
-	// 3. [docs] verification must still find committed docs in HEAD even with dirty non-doc working-tree files.
-	res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+	// 3. [docs] verification must NOT pass on HEAD-only docs when only non-doc files are dirty; external note is required.
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
 		Action:      "check_item",
 		WorkDir:     ghProj,
 		IssueNumber: 1,
 		ItemIndex:   1,
+	}); err == nil || !strings.Contains(err.Error(), "no staged or modified documentation files found") {
+		t.Fatalf("expected [docs] check without staged/modified docs to fail, got: %v", err)
+	}
+	res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:         "check_item",
+		WorkDir:        ghProj,
+		IssueNumber:    1,
+		ItemIndex:      1,
+		EvidenceSource: EvidenceSourceExternal,
+		Note:           "Docs-Reviewed: no-change",
 	})
 	if err != nil {
-		t.Fatalf("expected [docs] check to succeed with HEAD docs + dirty non-doc file, got: %v", err)
+		t.Fatalf("expected [docs] external check to succeed, got: %v", err)
 	}
-	if res.EvidenceSource != EvidenceSourceControlPlane {
-		t.Fatalf("expected control_plane evidence source, got %q", res.EvidenceSource)
+	if res.EvidenceSource != EvidenceSourceExternal {
+		t.Fatalf("expected external evidence source, got %q", res.EvidenceSource)
 	}
+
+	// Verify project-level git_commit_policy enabled=false cannot bypass [docs] bilingual parity check.
+	mgr.controlPolicy.gitCommitPolicy.Projects = map[string]GitCommitProjectPolicy{
+		ghProj: {Enabled: new(bool)},
+	}
+	if err := os.WriteFile(filepath.Join(ghDir, "README.zh-CN.md"), []byte("# 文档\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ghDir, "README.md"), []byte("# Updated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "check_item",
+		WorkDir:     ghProj,
+		IssueNumber: 1,
+		ItemIndex:   1,
+	}); err == nil || !strings.Contains(err.Error(), "README.zh-CN.md") {
+		t.Fatalf("expected [docs] check to enforce bilingual parity even when project policy enabled=false, got: %v", err)
+	}
+	mgr.controlPolicy.gitCommitPolicy.Projects = nil
 
 	// 4. CLI-aware PR gate flag parsing: boolean -d/-m must not swallow -R/--body, and --hostname/-r/--login must be enforced.
 	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "-d", "-R", "org/other", "--body", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
