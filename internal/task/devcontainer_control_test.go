@@ -491,3 +491,135 @@ func TestControlDevContainerWithOptions_BackgroundRespectsRouterEnvFilter(t *tes
 		t.Fatalf("expected LANG=C.UTF-8 in background lifecycle env, got:\n%s", string(dumped))
 	}
 }
+
+func TestControlDevContainerWithOptions_BackgroundUpIdempotencySerializesWithConcurrentStop(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "dc-bg-idem-race")
+	dcDir := filepath.Join(repo, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{"image":"debian:bookworm-slim"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stubBinDir := t.TempDir()
+	enteredFile := filepath.Join(stubBinDir, "ps.entered")
+	releaseFile := filepath.Join(stubBinDir, "ps.release")
+	runningFlag := filepath.Join(stubBinDir, "running.flag")
+	if err := os.WriteFile(runningFlag, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dockerScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "ps" ]; then
+  if [ ! -f %q ]; then
+    touch %q
+    i=0
+    while [ ! -f %q ] && [ "$i" -lt 100 ]; do
+      sleep 0.02
+      i=$((i + 1))
+    done
+  fi
+  if [ -f %q ]; then
+    echo "deadbeef1234"
+  fi
+  exit 0
+fi
+if [ "$1" = "stop" ]; then
+  rm -f %q
+  exit 0
+fi
+exit 0
+`, enteredFile, enteredFile, releaseFile, runningFlag, runningFlag)
+	if err := os.WriteFile(filepath.Join(stubBinDir, "docker"), []byte(dockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubCLI := filepath.Join(stubBinDir, "devcontainer")
+	if err := os.WriteFile(stubCLI, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", stubBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeAuto, nil, stubCLI)
+	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 2 * time.Second,
+		MaxSyncTimeout:     5 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   5 * time.Second,
+		MaxBGTimeout:       10 * time.Second,
+	})
+	defer mgr.Shutdown()
+
+	const proj = "github.com/org/dc-bg-idem-race"
+
+	type upOutcome struct {
+		res *DevContainerControlResult
+		err error
+	}
+	upCh := make(chan upOutcome, 1)
+	go func() {
+		res, err := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+			Project:    proj,
+			WorkDir:    proj,
+			Action:     "up",
+			Background: true,
+		})
+		upCh <- upOutcome{res: res, err: err}
+	}()
+
+	// Wait until background up has reserved the lifecycle slot and entered docker ps.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(enteredFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(enteredFile); err != nil {
+		t.Fatal("background up did not enter DevContainerStatus within timeout")
+	}
+
+	// Concurrent stop must be rejected while background up holds the atomic lifecycle reservation.
+	if _, stopErr := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+		Project: proj,
+		WorkDir: proj,
+		Action:  "stop",
+	}); stopErr == nil || !strings.Contains(stopErr.Error(), "while synchronous or background tasks are running") {
+		_ = os.WriteFile(releaseFile, []byte("1"), 0o644)
+		t.Fatalf("expected concurrent stop to be rejected during background up idempotency check, got: %v", stopErr)
+	}
+
+	// Release docker ps and verify idempotent background up completes and releases its reservation.
+	if err := os.WriteFile(releaseFile, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := <-upCh
+	if out.err != nil {
+		t.Fatalf("ControlDevContainerWithOptions(up, background=true): %v", out.err)
+	}
+	if out.res.Background || out.res.TaskID != "" || !out.res.Running || out.res.Started || !out.res.Tracked {
+		t.Fatalf("unexpected idempotent background up result: %+v", out.res)
+	}
+	if len(mgr.ActiveRepoRoots()) != 0 {
+		t.Fatalf("expected lifecycle reservation to be released after idempotent background up, got %v", mgr.ActiveRepoRoots())
+	}
+
+	// Subsequent stop should now succeed cleanly.
+	stopRes, err := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+		Project: proj,
+		WorkDir: proj,
+		Action:  "stop",
+	})
+	if err != nil {
+		t.Fatalf("subsequent stop after idempotent background up: %v", err)
+	}
+	if stopRes.Running || !stopRes.Stopped {
+		t.Fatalf("unexpected subsequent stop result: %+v", stopRes)
+	}
+}

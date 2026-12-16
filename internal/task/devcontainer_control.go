@@ -116,31 +116,7 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 
 	if act == "up" {
 		if opts.Background {
-			st, stErr := m.router.DevContainerStatus(ctx, project, repoRoot)
-			if stErr == nil {
-				if !st.HasConfig {
-					return nil, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", repoRoot)
-				}
-				if st.Running {
-					m.router.MarkDevContainerTracked(repoRoot)
-					refreshed, _ := m.router.DevContainerStatus(ctx, project, repoRoot)
-					if refreshed != nil {
-						st = refreshed
-					}
-					return &DevContainerControlResult{
-						Project:        project,
-						RepoRoot:       st.RepoRoot,
-						Action:         act,
-						HasConfig:      st.HasConfig,
-						ConfiguredMode: st.ConfiguredMode,
-						Running:        true,
-						Started:        false,
-						Tracked:        true,
-						LastUsedAt:     st.LastUsedAt,
-					}, nil
-				}
-			}
-			return m.startDevContainerLifecycleBG(project, repoRoot, act, opts.Timeout)
+			return m.startDevContainerLifecycleBG(ctx, project, repoRoot, act, opts.Timeout)
 		}
 
 		effTimeout := clampTimeout(opts.Timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
@@ -183,7 +159,7 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 
 	if act == "rebuild" {
 		if opts.Background {
-			return m.startDevContainerLifecycleBG(project, repoRoot, act, opts.Timeout)
+			return m.startDevContainerLifecycleBG(ctx, project, repoRoot, act, opts.Timeout)
 		}
 
 		// Synchronous rebuild is bounded by MaxSyncTimeout (not MaxBGTimeout) so it cannot
@@ -261,7 +237,7 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 	}, nil
 }
 
-func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, timeout time.Duration) (*DevContainerControlResult, error) {
+func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, repoRoot, act string, timeout time.Duration) (*DevContainerControlResult, error) {
 	rebuild := act == "rebuild"
 
 	commitBG, releaseBG, releaseLifecycle, err := m.reserveDevContainerLifecycleBGSlot(repoRoot, project, act)
@@ -269,6 +245,35 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		return nil, err
 	}
 	defer releaseBG()
+
+	if act == "up" {
+		st, stErr := m.router.DevContainerStatus(ctx, project, repoRoot)
+		if stErr == nil {
+			if !st.HasConfig {
+				return nil, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", repoRoot)
+			}
+			if st.Running {
+				m.router.MarkDevContainerTracked(repoRoot)
+				refreshed, refreshErr := m.router.DevContainerStatus(ctx, project, repoRoot)
+				if refreshErr == nil && refreshed != nil {
+					st = refreshed
+				}
+				if st.Running {
+					return &DevContainerControlResult{
+						Project:        project,
+						RepoRoot:       st.RepoRoot,
+						Action:         act,
+						HasConfig:      st.HasConfig,
+						ConfiguredMode: st.ConfiguredMode,
+						Running:        st.Running,
+						Started:        false,
+						Tracked:        st.Tracked,
+						LastUsedAt:     st.LastUsedAt,
+					}, nil
+				}
+			}
+		}
+	}
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)

@@ -462,7 +462,15 @@ func validateMounts(raw any, workspaceFolder string) error {
 			fields := make(map[string]string, len(v))
 			for key, rawVal := range v {
 				if s, ok := rawVal.(string); ok {
-					fields[strings.ToLower(strings.TrimSpace(key))] = strings.TrimSpace(s)
+					normKey := strings.ToLower(strings.TrimSpace(key))
+					val := strings.TrimSpace(s)
+					prev, exists := fields[normKey]
+					if exists && prev != "" && val != "" && prev != val {
+						return fmt.Errorf("mounts[%d]: conflicting duplicate %q keys (%q vs %q)", i, normKey, prev, val)
+					}
+					if !exists || prev == "" {
+						fields[normKey] = val
+					}
 				}
 			}
 			if err := validateMountFields(fields, workspaceFolder, "mounts entry"); err != nil {
@@ -519,11 +527,23 @@ func validateBuildPaths(cfg map[string]any, dcDirResolved, workspaceFolder strin
 		return nil
 	}
 
+	hasNonEmptyString := func(raw any) bool {
+		s, ok := raw.(string)
+		return ok && strings.TrimSpace(s) != ""
+	}
+
 	if err := checkRelPath(cfg["dockerFile"], "dockerFile"); err != nil {
 		return err
 	}
 	if err := checkRelPath(cfg["context"], "context"); err != nil {
 		return err
+	}
+	hasTopDockerFile := hasNonEmptyString(cfg["dockerFile"])
+	hasTopContext := hasNonEmptyString(cfg["context"])
+	if hasTopContext && !hasTopDockerFile {
+		if err := checkRelPath("Dockerfile", "default Dockerfile"); err != nil {
+			return err
+		}
 	}
 	if rawBuild, ok := cfg["build"]; ok && rawBuild != nil {
 		buildMap, ok := rawBuild.(map[string]any)
@@ -538,6 +558,12 @@ func validateBuildPaths(cfg map[string]any, dcDirResolved, workspaceFolder strin
 		}
 		if err := checkRelPath(buildMap["context"], "build.context"); err != nil {
 			return err
+		}
+		hasBuildDockerFile := hasNonEmptyString(buildMap["dockerfile"]) || hasNonEmptyString(buildMap["dockerFile"])
+		if !hasBuildDockerFile && !hasTopDockerFile {
+			if err := checkRelPath("Dockerfile", "build.dockerfile (default)"); err != nil {
+				return err
+			}
 		}
 		if rawOpts, hasOpts := buildMap["options"]; hasOpts && rawOpts != nil {
 			switch v := rawOpts.(type) {
@@ -670,9 +696,14 @@ func validateMountString(spec, workspaceFolder string) error {
 
 func validateMountFields(fields map[string]string, workspaceFolder, label string) error {
 	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
-	source := strings.TrimSpace(fields["source"])
+	sourceVal := strings.TrimSpace(fields["source"])
+	srcVal := strings.TrimSpace(fields["src"])
+	if sourceVal != "" && srcVal != "" && sourceVal != srcVal {
+		return fmt.Errorf("%s specifies conflicting source (%q) and src (%q) values", label, sourceVal, srcVal)
+	}
+	source := sourceVal
 	if source == "" {
-		source = strings.TrimSpace(fields["src"])
+		source = srcVal
 	}
 	if source == "" {
 		return nil
@@ -1247,7 +1278,9 @@ func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (s
 		if err := validateParsedDevContainerConfig(cfg, configPath, dcDirResolved, resolvedFolder); err != nil {
 			return nil, false, err
 		}
-		normalizeOverrideBuildPaths(cfg, dcDirResolved)
+		if err := normalizeOverrideBuildPaths(cfg, dcDirResolved, resolvedFolder); err != nil {
+			return nil, false, err
+		}
 		normalizeOverrideMountPaths(cfg, resolvedFolder)
 	}
 	return cfg, changed, nil
@@ -1258,7 +1291,15 @@ func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (s
 // top-level context is present) to canonical absolute paths anchored at dcDirResolved
 // before writing an --override-config file in os.TempDir(), preserving .devcontainer
 // relative-path semantics.
-func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
+func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved, workspaceFolder string) error {
+	ensureInsideWorkspace := func(resolved, field string) error {
+		rel, err := filepath.Rel(workspaceFolder, resolved)
+		if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("%s %q resolves outside workspace root %q", field, resolved, workspaceFolder)
+		}
+		return nil
+	}
+
 	resolveRel := func(raw any) (string, bool) {
 		s, ok := raw.(string)
 		if !ok {
@@ -1275,6 +1316,9 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
 	defaultDockerfile := evalSymlinksBestEffort(filepath.Join(dcDirResolved, "Dockerfile"))
 	hasTopDockerFile := false
 	if abs, ok := resolveRel(cfg["dockerFile"]); ok {
+		if err := ensureInsideWorkspace(abs, "dockerFile"); err != nil {
+			return err
+		}
 		cfg["dockerFile"] = abs
 		hasTopDockerFile = true
 	} else if s, ok := cfg["dockerFile"].(string); ok && strings.TrimSpace(s) != "" {
@@ -1282,6 +1326,9 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
 	}
 	hasTopContext := false
 	if abs, ok := resolveRel(cfg["context"]); ok {
+		if err := ensureInsideWorkspace(abs, "context"); err != nil {
+			return err
+		}
 		cfg["context"] = abs
 		hasTopContext = true
 	} else if s, ok := cfg["context"].(string); ok && strings.TrimSpace(s) != "" {
@@ -1290,6 +1337,9 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
 	if hasTopDockerFile && !hasTopContext {
 		cfg["context"] = dcDirResolved
 	} else if hasTopContext && !hasTopDockerFile {
+		if err := ensureInsideWorkspace(defaultDockerfile, "default Dockerfile"); err != nil {
+			return err
+		}
 		cfg["dockerFile"] = defaultDockerfile
 	}
 
@@ -1297,6 +1347,9 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
 		hasBuildDockerFile := false
 		for _, key := range []string{"dockerfile", "dockerFile"} {
 			if abs, ok := resolveRel(buildMap[key]); ok {
+				if err := ensureInsideWorkspace(abs, "build."+key); err != nil {
+					return err
+				}
 				buildMap[key] = abs
 				hasBuildDockerFile = true
 			} else if s, ok := buildMap[key].(string); ok && strings.TrimSpace(s) != "" {
@@ -1305,18 +1358,25 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
 		}
 		hasBuildContext := false
 		if abs, ok := resolveRel(buildMap["context"]); ok {
+			if err := ensureInsideWorkspace(abs, "build.context"); err != nil {
+				return err
+			}
 			buildMap["context"] = abs
 			hasBuildContext = true
 		} else if s, ok := buildMap["context"].(string); ok && strings.TrimSpace(s) != "" {
 			hasBuildContext = true
 		}
 		if !hasBuildDockerFile && !hasTopDockerFile {
+			if err := ensureInsideWorkspace(defaultDockerfile, "build.dockerfile (default)"); err != nil {
+				return err
+			}
 			buildMap["dockerfile"] = defaultDockerfile
 		}
 		if !hasBuildContext {
 			buildMap["context"] = dcDirResolved
 		}
 	}
+	return nil
 }
 
 // normalizeOverrideMountPaths rebases relative bind/mount host paths in mounts,
@@ -1400,7 +1460,8 @@ func isRelativeMountHostSource(source string) bool {
 }
 
 func rebaseMountMap(m map[string]any, workspaceFolder string) {
-	var mountType, sourceKey, sourceVal string
+	var mountType, sourceVal, srcVal string
+	var sourceKeys []string
 	for k, rawVal := range m {
 		s, ok := rawVal.(string)
 		if !ok {
@@ -1409,19 +1470,30 @@ func rebaseMountMap(m map[string]any, workspaceFolder string) {
 		switch strings.ToLower(strings.TrimSpace(k)) {
 		case "type":
 			mountType = strings.ToLower(strings.TrimSpace(s))
-		case "source", "src":
-			if sourceKey == "" || strings.EqualFold(strings.TrimSpace(k), "source") {
-				sourceKey = k
+		case "source":
+			sourceKeys = append(sourceKeys, k)
+			if sourceVal == "" {
 				sourceVal = strings.TrimSpace(s)
+			}
+		case "src":
+			sourceKeys = append(sourceKeys, k)
+			if srcVal == "" {
+				srcVal = strings.TrimSpace(s)
 			}
 		}
 	}
-	if sourceKey == "" || sourceVal == "" || (mountType == "volume" && !isHostPathLike(sourceVal)) {
+	effectiveSource := sourceVal
+	if effectiveSource == "" {
+		effectiveSource = srcVal
+	}
+	if len(sourceKeys) == 0 || effectiveSource == "" || (mountType == "volume" && !isHostPathLike(effectiveSource)) {
 		return
 	}
-	if (mountType == "bind" || isHostPathLike(sourceVal)) && isRelativeMountHostSource(sourceVal) {
-		if resolved, err := resolveMountHostPath(sourceVal, workspaceFolder); err == nil {
-			m[sourceKey] = resolved
+	if (mountType == "bind" || isHostPathLike(effectiveSource)) && isRelativeMountHostSource(effectiveSource) {
+		if resolved, err := resolveMountHostPath(effectiveSource, workspaceFolder); err == nil {
+			for _, k := range sourceKeys {
+				m[k] = resolved
+			}
 		}
 	}
 }

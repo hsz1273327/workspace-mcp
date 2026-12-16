@@ -636,6 +636,7 @@ func TestDevContainerExecutor_DockerHelpersUseEnvFilter(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 	t.Setenv("FILTERED_SECRET_VAR", "must_not_leak")
+	t.Setenv("HTTPS_PROXY", "http://alice:supersecret@proxy.internal:8080")
 
 	executor := NewDevContainerExecutor("devcontainer")
 	executor.SetEnvFilter(func(env []string) []string {
@@ -666,6 +667,9 @@ func TestDevContainerExecutor_DockerHelpersUseEnvFilter(t *testing.T) {
 	}
 	if strings.Contains(string(data), "must_not_leak") {
 		t.Fatalf("expected envFilter to strip FILTERED_SECRET_VAR from docker helpers, got %s", string(data))
+	}
+	if strings.Contains(string(data), "supersecret") || strings.Contains(string(data), "alice:") {
+		t.Fatalf("expected sanitizeDevContainerExecEnv to strip proxy userinfo from docker helpers, got %s", string(data))
 	}
 	if strings.Count(string(data), "---") != 5 {
 		t.Fatalf("expected 5 docker invocations, got %d", strings.Count(string(data), "---"))
@@ -1118,4 +1122,108 @@ func TestDevContainerLifecycle_CleansUpOverrideOnFailureAndStripsProxyInOverride
 			t.Fatalf("expected temp override file %q to be removed on failure, stat err=%v", p, err)
 		}
 	}
+}
+
+func TestResolveDevContainerConfig_RejectsOutsideImplicitDefaultDockerfileSymlink(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+	}{
+		{
+			name:   "build object without explicit dockerfile",
+			config: `{"build":{},"containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"}}`,
+		},
+		{
+			name:   "top-level context without explicit dockerFile",
+			config: `{"context":".","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outsideDir := t.TempDir()
+			outsideFile := filepath.Join(outsideDir, "host-secret.Dockerfile")
+			if err := os.WriteFile(outsideFile, []byte("FROM scratch\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			ws := t.TempDir()
+			dcDir := filepath.Join(ws, ".devcontainer")
+			if err := os.MkdirAll(dcDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outsideFile, filepath.Join(dcDir, "Dockerfile")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(tc.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := ValidateDevContainerConfig(ws); err == nil || !strings.Contains(err.Error(), "outside workspace root") {
+				t.Fatalf("expected ValidateDevContainerConfig to reject outside implicit Dockerfile symlink, got %v", err)
+			}
+			if _, _, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false }); err == nil || !strings.Contains(err.Error(), "outside workspace root") {
+				t.Fatalf("expected resolveDevContainerConfig to reject outside implicit Dockerfile symlink, got %v", err)
+			}
+		})
+	}
+}
+
+func TestResolveDevContainerConfig_MountSourceAndSrcAliases(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	safeDir := filepath.Join(ws, "safe")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(safeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wsResolved := evalSymlinksBestEffort(ws)
+	safeResolved := evalSymlinksBestEffort(safeDir)
+
+	t.Run("empty source falls back to src and rebases both keys", func(t *testing.T) {
+		cfg := `{"image":"debian:bookworm-slim","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"},"mounts":[{"type":"bind","source":"","src":".","target":"/work"}]}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err != nil || !changed {
+			t.Fatalf("resolveDevContainerConfig = (%v, %v), want changed=true err=nil", changed, err)
+		}
+		mounts := resolved["mounts"].([]any)
+		m := mounts[0].(map[string]any)
+		if m["source"] != wsResolved || m["src"] != wsResolved {
+			t.Fatalf("expected both source and src to rebase to %q, got source=%v src=%v", wsResolved, m["source"], m["src"])
+		}
+	})
+
+	t.Run("conflicting non-empty source and src rejected", func(t *testing.T) {
+		cfg := `{"image":"debian:bookworm-slim","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"},"mounts":[{"type":"bind","source":"./safe","src":".","target":"/work"}]}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateDevContainerConfig(ws); err == nil || !strings.Contains(err.Error(), "conflicting source") {
+			t.Fatalf("expected ValidateDevContainerConfig to reject conflicting source/src, got %v", err)
+		}
+		if _, _, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false }); err == nil || !strings.Contains(err.Error(), "conflicting source") {
+			t.Fatalf("expected resolveDevContainerConfig to reject conflicting source/src, got %v", err)
+		}
+	})
+
+	t.Run("matching source and src both rebased", func(t *testing.T) {
+		cfg := `{"image":"debian:bookworm-slim","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"},"mounts":[{"type":"bind","source":"./safe","src":"./safe","target":"/work"}]}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err != nil || !changed {
+			t.Fatalf("resolveDevContainerConfig = (%v, %v), want changed=true err=nil", changed, err)
+		}
+		mounts := resolved["mounts"].([]any)
+		m := mounts[0].(map[string]any)
+		if m["source"] != safeResolved || m["src"] != safeResolved {
+			t.Fatalf("expected both source and src to rebase to %q, got source=%v src=%v", safeResolved, m["source"], m["src"])
+		}
+	})
 }
