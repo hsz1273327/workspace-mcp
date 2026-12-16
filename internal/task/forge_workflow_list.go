@@ -147,6 +147,11 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 			args = append(args, "--milestones", ms)
 		}
 		if len(cleanLabels) > 0 {
+			for _, lbl := range cleanLabels {
+				if strings.ContainsRune(lbl, ',') {
+					return nil, fmt.Errorf("gitea label %q cannot contain commas", lbl)
+				}
+			}
 			args = append(args, "--labels", strings.Join(cleanLabels, ","))
 		}
 	}

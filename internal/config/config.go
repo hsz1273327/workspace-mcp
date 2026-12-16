@@ -2338,6 +2338,7 @@ var readOnlyRBACToolNames = map[string]struct{}{
 	"shared_assets":       {},
 	"bg_task":             {},
 	"runtime_ops":         {},
+	"forge_workflow":      {},
 	"review_code":         {},
 }
 

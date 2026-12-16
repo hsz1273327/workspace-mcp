@@ -814,10 +814,12 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		switch action {
 		case "list_milestones", "list_issues", "verify_gate":
 			// Read-only forge_workflow actions are permitted for read-only / reviewer clients.
-		default:
+		case "create_milestone", "create_issue", "check_item", "create_release":
 			if err := authorizeWriteAction(ctx, authz, fmt.Sprintf("forge_workflow(action=%s)", action)); err != nil {
 				return nil, nil, err
 			}
+		default:
+			return nil, nil, fmt.Errorf("invalid forge_workflow action %q (must be list_milestones, list_issues, create_milestone, create_issue, check_item, verify_gate, or create_release)", in.Action)
 		}
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {

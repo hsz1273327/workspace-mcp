@@ -412,4 +412,19 @@ func TestResolveAuthorizerReviewerForgeWorkflowReadOnly(t *testing.T) {
 	if authz.AuthorizeWrite(security.WithOAuthClientID(context.Background(), "reviewer-client")) {
 		t.Fatal("expected reviewer role to remain denied write capability for mutating forge_workflow actions")
 	}
+
+	// Config validation must also classify forge_workflow as read-only so a developer client
+	// can coexist with a custom allowed_tools read-only client that includes forge_workflow.
+	t.Setenv("TEST_OAUTH_SIGNING_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("TEST_OAUTH_ADMIN_PASS", "test-admin-password")
+	deps.Config.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	deps.Config.Auth.OAuth.Builtin.SigningSecretEnv = "TEST_OAUTH_SIGNING_SECRET"
+	deps.Config.Auth.OAuth.Builtin.AdminPasswordEnv = "TEST_OAUTH_ADMIN_PASS"
+	deps.Config.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/cb"}
+	deps.Config.Auth.OAuth.Builtin.Clients["reviewer-client"] = config.BuiltinOAuthClientConfig{Role: "reviewer"}
+	deps.Config.Auth.OAuth.Builtin.Clients["dev-client"] = config.BuiltinOAuthClientConfig{Role: "developer"}
+	deps.Config.Auth.OAuth.Builtin.Clients["custom-ro"] = config.BuiltinOAuthClientConfig{AllowedTools: []string{"read_file", "forge_workflow"}}
+	if err := deps.Config.Validate(); err != nil {
+		t.Fatalf("expected developer + custom read-only client with forge_workflow to pass config.Validate(), got: %v", err)
+	}
 }
