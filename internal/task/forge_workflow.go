@@ -129,22 +129,42 @@ var (
 )
 
 // extractEvidenceTag splits a trailing "(evidence: <val>)" tag from a checkpoint line.
-// Using LastIndex on "(evidence:" lets human-readable notes contain parentheses
-// (such as "commit abc1234 (verified Foo())") while keeping round-trip parsing exact.
+// It walks backwards from the final ')' with balanced-parenthesis depth counting to locate
+// the matching opening '(' of the trailing group, then verifies that group starts with
+// "(evidence:". This permits balanced parentheses inside notes while rejecting lines where
+// an earlier "(evidence: ...)" is followed by another parenthesized group or unbalanced parens.
 func extractEvidenceTag(text string) (string, string) {
 	trimmed := strings.TrimSpace(text)
 	if !strings.HasSuffix(trimmed, ")") {
 		return trimmed, ""
 	}
-	idx := strings.LastIndex(trimmed, "(evidence:")
-	if idx < 0 {
+	depth := 0
+	openIdx := -1
+	for i := len(trimmed) - 1; i >= 0; i-- {
+		switch trimmed[i] {
+		case ')':
+			depth++
+		case '(':
+			depth--
+			if depth == 0 {
+				openIdx = i
+			}
+		}
+		if openIdx >= 0 {
+			break
+		}
+	}
+	if openIdx < 0 || (openIdx > 0 && trimmed[openIdx-1] != ' ' && trimmed[openIdx-1] != '\t') {
 		return trimmed, ""
 	}
-	ev := strings.TrimSpace(trimmed[idx+len("(evidence:") : len(trimmed)-1])
+	if !strings.HasPrefix(trimmed[openIdx:], "(evidence:") {
+		return trimmed, ""
+	}
+	ev := strings.TrimSpace(trimmed[openIdx+len("(evidence:") : len(trimmed)-1])
 	if ev == "" {
 		return trimmed, ""
 	}
-	return strings.TrimSpace(trimmed[:idx]), ev
+	return strings.TrimSpace(trimmed[:openIdx]), ev
 }
 
 // RenderIssueBody validates structured fields and renders the standardized issue Markdown,
@@ -389,7 +409,7 @@ func sanitizeEvidenceID(raw string) (string, error) {
 
 // sanitizeEvidenceNote validates a human-readable checkpoint note so it cannot break
 // single-line markdown checkpoints, inject forged `- [x]` lines, or embed nested
-// "(evidence:" delimiters, while permitting ordinary punctuation including parentheses.
+// "(evidence:" delimiters, while permitting ordinary punctuation including balanced parentheses.
 func sanitizeEvidenceNote(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -400,6 +420,21 @@ func sanitizeEvidenceNote(raw string) (string, error) {
 	}
 	if strings.Contains(strings.ToLower(trimmed), "(evidence:") {
 		return "", errors.New("note cannot contain nested '(evidence:' delimiter")
+	}
+	depth := 0
+	for _, r := range trimmed {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return "", errors.New("note must have balanced parentheses")
+			}
+		}
+	}
+	if depth != 0 {
+		return "", errors.New("note must have balanced parentheses")
 	}
 	return trimmed, nil
 }

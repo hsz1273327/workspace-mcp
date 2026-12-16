@@ -346,6 +346,15 @@ func TestForgeWorkflowInputAndEvidenceSanitization(t *testing.T) {
 	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "forged (evidence: rev-fake)"); err == nil {
 		t.Fatal("expected ApplyCheckpointUpdate to reject nested '(evidence:' delimiter")
 	}
+	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "forged (EVIDENCE: rev-fake)"); err == nil {
+		t.Fatal("expected ApplyCheckpointUpdate to reject uppercase nested '(EVIDENCE:' delimiter")
+	}
+	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "unbalanced (open"); err == nil {
+		t.Fatal("expected ApplyCheckpointUpdate to reject unbalanced opening parenthesis")
+	}
+	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "extra close)"); err == nil {
+		t.Fatal("expected ApplyCheckpointUpdate to reject unbalanced closing parenthesis")
+	}
 	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "has\x00nul"); err == nil {
 		t.Fatal("expected ApplyCheckpointUpdate to reject NUL byte in evidence")
 	}
@@ -387,6 +396,24 @@ func TestForgeWorkflowInputAndEvidenceSanitization(t *testing.T) {
 	}
 	if gate := EvaluateWorkflowGate(151, updatedAll); !gate.Passed {
 		t.Fatalf("expected workflow gate to pass with parenthesized note, got: %+v", gate)
+	}
+
+	// Regression: trailing non-evidence parenthesized group or unbalanced parens after an earlier
+	// "(evidence: ...)" must NOT be misparsed as a verified evidence tag or corrupt checkpoint text.
+	for _, rawLine := range []string{
+		"- [x] [review] Review (evidence: log) (see #1)",
+		"- [x] [review] Review (evidence: log) extra)",
+	} {
+		parsed := ParseIssueCheckpoints(rawLine)
+		if len(parsed) != 1 || parsed[0].Evidence != "" {
+			t.Fatalf("expected empty evidence for %q, got %+v", rawLine, parsed)
+		}
+		if !strings.Contains(parsed[0].Text, "(evidence: log)") {
+			t.Fatalf("expected full checkpoint text preserved for %q, got %q", rawLine, parsed[0].Text)
+		}
+		if gate := EvaluateWorkflowGate(151, rawLine); gate.Passed || len(gate.MissingEvidence) != 1 {
+			t.Fatalf("expected gate to fail missing evidence for %q, got %+v", rawLine, gate)
+		}
 	}
 
 	// Leading '-' and newline CLI arg injection must be rejected.
