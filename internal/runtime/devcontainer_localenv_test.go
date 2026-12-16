@@ -281,12 +281,12 @@ func TestResolveDevContainerConfig_RevalidatesAfterExpansion(t *testing.T) {
 			cfg:  `{"image":"debian:bookworm-slim","runArgs":["${localEnv:NO_COLOR:-v}","/:/host"]}`,
 		},
 		{
-			name: "securityOpt default synthesizes label=disable",
-			cfg:  `{"image":"debian:bookworm-slim","securityOpt":["${localEnv:NO_COLOR:label=disable}"]}`,
+			name: "securityOpt split token synthesizes label=disable",
+			cfg:  `{"image":"debian:bookworm-slim","securityOpt":["${localEnv:NO_COLOR:label=}disable"]}`,
 		},
 		{
-			name: "mounts default synthesizes host /etc bind mount",
-			cfg:  `{"image":"debian:bookworm-slim","mounts":["${localEnv:NO_COLOR:type=bind,source=/etc,target=/mnt}"]}`,
+			name: "mounts split token synthesizes host /etc bind mount",
+			cfg:  `{"image":"debian:bookworm-slim","mounts":["${localEnv:NO_COLOR:sour}ce=/etc,target=/mnt"]}`,
 		},
 	}
 
@@ -395,5 +395,279 @@ func TestPrepareLifecycleCommandWithCleanup_OverrideConfig(t *testing.T) {
 	defer cleanup2()
 	if strings.Contains(strings.Join(cmd2.Args, " "), "--override-config") {
 		t.Fatalf("did not expect --override-config when no localEnv is present, got %v", cmd2.Args)
+	}
+}
+
+
+func TestPrepareCommand_StripsProxyCredentialsForExec(t *testing.T) {
+	binDir := t.TempDir()
+	fakeCLI := filepath.Join(binDir, "devcontainer")
+	if err := os.WriteFile(fakeCLI, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	t.Setenv("HTTPS_PROXY", "http://alice:supersecret@proxy.internal:8080")
+	t.Setenv("http_proxy", "http://bob:pw123@127.0.0.1:7890")
+
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{"image":"debian:bookworm-slim"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	executor := NewDevContainerExecutor("devcontainer")
+	executor.isRunningFn = func(context.Context, string) (bool, error) { return true, nil }
+
+	cmd, err := executor.PrepareCommand(context.Background(), CommandSpec{
+		RepoRoot: ws,
+		WorkDir:  ws,
+		Command:  "echo",
+		Args:     []string{"hi"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand: %v", err)
+	}
+	joined := strings.Join(cmd.Env, "\n")
+	if strings.Contains(joined, "supersecret") || strings.Contains(joined, "pw123") {
+		t.Fatalf("expected proxy credentials to be stripped from devcontainer exec env, got %v", cmd.Env)
+	}
+	if !strings.Contains(joined, "HTTPS_PROXY=http://proxy.internal:8080") {
+		t.Fatalf("expected sanitized HTTPS_PROXY host:port in env, got %v", cmd.Env)
+	}
+	if !strings.Contains(joined, "http_proxy=http://127.0.0.1:7890") {
+		t.Fatalf("expected sanitized http_proxy host:port in env, got %v", cmd.Env)
+	}
+
+	// Also verify spec.Env path.
+	cmd2, err := executor.PrepareCommand(context.Background(), CommandSpec{
+		RepoRoot: ws,
+		WorkDir:  ws,
+		Command:  "echo",
+		Env:      []string{"HTTPS_PROXY=http://alice:supersecret@proxy.internal:8080", "LANG=C.UTF-8"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand (spec.Env): %v", err)
+	}
+	if strings.Contains(strings.Join(cmd2.Env, "\n"), "supersecret") {
+		t.Fatalf("expected spec.Env proxy credentials to be stripped, got %v", cmd2.Env)
+	}
+}
+
+func TestReadFile_StripsProxyCredentialsForExec(t *testing.T) {
+	binDir := t.TempDir()
+	envOut := filepath.Join(t.TempDir(), "exec.env")
+	fakeCLI := filepath.Join(binDir, "devcontainer")
+	script := "#!/bin/sh\nenv > " + envOut + "\nprintf 'ok'\n"
+	if err := os.WriteFile(fakeCLI, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	t.Setenv("HTTPS_PROXY", "http://alice:supersecret@proxy.internal:8080")
+
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{"image":"debian:bookworm-slim"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	executor := NewDevContainerExecutor("devcontainer")
+	executor.isRunningFn = func(context.Context, string) (bool, error) { return true, nil }
+
+	data, err := executor.ReadFile(context.Background(), ws, "/tmp/demo.txt", 1024)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(data) != "ok" {
+		t.Fatalf("unexpected ReadFile output: %q", string(data))
+	}
+	captured, err := os.ReadFile(envOut)
+	if err != nil {
+		t.Fatalf("read captured env: %v", err)
+	}
+	if strings.Contains(string(captured), "supersecret") {
+		t.Fatalf("expected ReadFile devcontainer exec env to strip proxy credentials, got %s", string(captured))
+	}
+	if !strings.Contains(string(captured), "HTTPS_PROXY=http://proxy.internal:8080") {
+		t.Fatalf("expected sanitized HTTPS_PROXY in ReadFile env, got %s", string(captured))
+	}
+}
+
+func TestSanitizeLocalEnvValue_FailClosedOnMalformedProxy(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "malformed URL with invalid percent escape strips userinfo",
+			raw:  "http://user:p%zz@proxy.internal:8080",
+			want: "http://proxy.internal:8080",
+		},
+		{
+			name: "malformed URL with space strips userinfo",
+			raw:  "http://user:secret@bad host:7890",
+			want: "http://bad host:7890",
+		},
+		{
+			name: "schemeless user:pass@host:port strips userinfo",
+			raw:  "user:secret@127.0.0.1:7890",
+			want: "127.0.0.1:7890",
+		},
+		{
+			name: "valid URL with userinfo strips userinfo",
+			raw:  "http://user:secret@proxy.internal:8080/path",
+			want: "http://proxy.internal:8080/path",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeLocalEnvValue("HTTPS_PROXY", tc.raw)
+			if got != tc.want {
+				t.Fatalf("sanitizeLocalEnvValue(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+			if strings.Contains(got, "secret") {
+				t.Fatalf("secret leaked in %q", got)
+			}
+		})
+	}
+}
+
+func TestResolveDevContainerConfig_MapKeysAndNonStringEnv(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Secret variable referenced inside a map key must be rejected.
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{
+		"image": "debian:bookworm-slim",
+		"containerEnv": {
+			"KEY_${localEnv:ADMIN_PASS}": "val"
+		}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resolveDevContainerConfig(ws, envSliceLookup([]string{"ADMIN_PASS=s3cr3t"})); err == nil {
+		t.Fatal("expected map key referencing ADMIN_PASS to be rejected")
+	}
+
+	// Allowed localEnv in map key and nested non-string env-map value should expand cleanly.
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{
+		"image": "debian:bookworm-slim",
+		"containerEnv": {
+			"APP_${localEnv:LC_ALL:C}": "ok"
+		},
+		"build": {
+			"args": {
+				"NESTED": ["${localEnv:LANG:C.UTF-8}"]
+			}
+		}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolved, changed, err := resolveDevContainerConfig(ws, envSliceLookup([]string{"LC_ALL=POSIX", "LANG=en_US.UTF-8"}))
+	if err != nil {
+		t.Fatalf("resolveDevContainerConfig: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true")
+	}
+	ce := resolved["containerEnv"].(map[string]any)
+	if ce["APP_POSIX"] != "ok" {
+		t.Fatalf("expected expanded map key APP_POSIX=ok, got %v", ce)
+	}
+	buildArgs := resolved["build"].(map[string]any)["args"].(map[string]any)
+	nested := buildArgs["NESTED"].([]any)
+	if nested[0] != "en_US.UTF-8" {
+		t.Fatalf("expected expanded nested build.args value en_US.UTF-8, got %v", nested)
+	}
+}
+
+func TestResolveDevContainerConfig_WorkspacePathWithDollar(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "repo$with$dollar")
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{
+		"build": {
+			"dockerfile": "Dockerfile",
+			"context": "."
+		},
+		"containerEnv": {
+			"LANG": "${localEnv:LANG:C.UTF-8}"
+		}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, changed, err := resolveDevContainerConfig(ws, envSliceLookup(nil))
+	if err != nil {
+		t.Fatalf("expected workspace path with $ to succeed, got: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true")
+	}
+	buildMap := resolved["build"].(map[string]any)
+	if !strings.Contains(buildMap["context"].(string), "repo$with$dollar") {
+		t.Fatalf("expected normalized build.context to preserve $ dir, got %v", buildMap["context"])
+	}
+}
+
+func TestDevContainerExecutor_DockerHelpersUseEnvFilter(t *testing.T) {
+	binDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "docker.env")
+	fakeDocker := filepath.Join(binDir, "docker")
+	script := "#!/bin/sh\n" +
+		"env >> " + logFile + "\n" +
+		"echo '---' >> " + logFile + "\n" +
+		"if [ \"$1\" = \"ps\" ]; then echo 'cid123'; fi\n" +
+		"exit 0\n"
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	t.Setenv("FILTERED_SECRET_VAR", "must_not_leak")
+
+	executor := NewDevContainerExecutor("devcontainer")
+	executor.SetEnvFilter(func(env []string) []string {
+		out := make([]string, 0, len(env))
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "FILTERED_SECRET_VAR=") {
+				continue
+			}
+			out = append(out, kv)
+		}
+		return out
+	})
+
+	running, err := executor.isDevContainerRunning(context.Background(), "/tmp/ws")
+	if err != nil || !running {
+		t.Fatalf("isDevContainerRunning = (%v, %v), want (true, nil)", running, err)
+	}
+	if err := executor.cleanupDevContainerExecByID(context.Background(), "/tmp/ws", "exec-1"); err != nil {
+		t.Fatalf("cleanupDevContainerExecByID: %v", err)
+	}
+	if err := executor.stopDevContainerByFolder(context.Background(), "/tmp/ws"); err != nil {
+		t.Fatalf("stopDevContainerByFolder: %v", err)
+	}
+
+	data, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read docker env log: %v", err)
+	}
+	if strings.Contains(string(data), "must_not_leak") {
+		t.Fatalf("expected envFilter to strip FILTERED_SECRET_VAR from docker helpers, got %s", string(data))
+	}
+	if strings.Count(string(data), "---") != 5 {
+		t.Fatalf("expected 5 docker invocations, got %d", strings.Count(string(data), "---"))
 	}
 }

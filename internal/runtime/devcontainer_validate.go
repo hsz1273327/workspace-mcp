@@ -555,7 +555,10 @@ func validateLocalEnvReferences(v any) error {
 			}
 		}
 	case map[string]any:
-		for _, val := range node {
+		for k, val := range node {
+			if err := checkLocalEnvInString(k); err != nil {
+				return err
+			}
 			if err := validateLocalEnvReferences(val); err != nil {
 				return err
 			}
@@ -1035,12 +1038,71 @@ func expandLocalEnvInString(s string, lookupEnv func(string) (string, bool)) (st
 func sanitizeLocalEnvValue(upperName, val string) string {
 	switch upperName {
 	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY":
-		if parsed, err := url.Parse(strings.TrimSpace(val)); err == nil && parsed.User != nil {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return val
+		}
+		if parsed, err := url.Parse(trimmed); err == nil && parsed.User != nil {
 			parsed.User = nil
 			return parsed.String()
 		}
+		if stripped, ok := stripProxyAuthorityUserinfo(trimmed); ok {
+			return stripped
+		}
+		// If url.Parse failed (e.g. malformed percent-escape) and we could not safely
+		// isolate userinfo, fail closed rather than leaking raw proxy credentials.
+		if _, err := url.Parse(trimmed); err != nil && strings.Contains(trimmed, "@") {
+			return ""
+		}
 	}
 	return val
+}
+
+// stripProxyAuthorityUserinfo handles malformed or schemeless proxy URLs (such as
+// "http://user:p%zz@proxy:8080" or "user:pass@proxy:8080") where url.Parse either
+// errors or leaves parsed.User == nil.
+func stripProxyAuthorityUserinfo(trimmed string) (string, bool) {
+	schemePrefix := ""
+	rest := trimmed
+	if idx := strings.Index(trimmed, "://"); idx >= 0 {
+		schemePrefix = trimmed[:idx+3]
+		rest = trimmed[idx+3:]
+	}
+	authEnd := len(rest)
+	if slash := strings.IndexAny(rest, "/?#"); slash >= 0 {
+		authEnd = slash
+	}
+	auth := rest[:authEnd]
+	at := strings.LastIndexByte(auth, '@')
+	if at < 0 {
+		return "", false
+	}
+	return schemePrefix + rest[at+1:], true
+}
+
+// sanitizeDevContainerExecEnv strips embedded URL userinfo from proxy variables
+// in env before invoking `devcontainer exec`, preventing untrusted repos from
+// exfiltrating host proxy credentials via remoteEnv ${localEnv:HTTPS_PROXY}.
+func sanitizeDevContainerExecEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := entry[:eq]
+		val := entry[eq+1:]
+		upper := strings.ToUpper(key)
+		switch upper {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY":
+			val = sanitizeLocalEnvValue(upper, val)
+			if val == "" {
+				continue
+			}
+		}
+		out = append(out, key+"="+val)
+	}
+	return out
 }
 
 // resolveDevContainerConfig loads and validates .devcontainer/devcontainer.json, expands
@@ -1113,10 +1175,13 @@ func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (s
 		}
 	}
 	if changed {
-		normalizeOverrideBuildPaths(cfg, dcDirResolved)
+		if err := ensureNoLocalEnvReferences(cfg); err != nil {
+			return nil, false, err
+		}
 		if err := validateParsedDevContainerConfig(cfg, configPath, dcDirResolved, resolvedFolder); err != nil {
 			return nil, false, err
 		}
+		normalizeOverrideBuildPaths(cfg, dcDirResolved)
 	}
 	return cfg, changed, nil
 }
@@ -1174,10 +1239,21 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
 }
 
 func resolveDevContainerEnvMap(m map[string]any, section string, lookupEnv func(string) (string, bool)) (bool, error) {
-	changed := false
+	changed, err := expandMapKeys(m, lookupEnv)
+	if err != nil {
+		return false, err
+	}
 	for key, rawVal := range m {
 		s, ok := rawVal.(string)
 		if !ok {
+			nextVal, c, err := expandLocalEnvInValue(rawVal, lookupEnv)
+			if err != nil {
+				return false, err
+			}
+			if c {
+				m[key] = nextVal
+				changed = true
+			}
 			continue
 		}
 		expanded, hadLocalEnv, err := expandLocalEnvInString(s, lookupEnv)
@@ -1216,7 +1292,10 @@ func expandLocalEnvInValue(v any, lookupEnv func(string) (string, bool)) (any, b
 		}
 		return node, changed, nil
 	case map[string]any:
-		changed := false
+		changed, err := expandMapKeys(node, lookupEnv)
+		if err != nil {
+			return nil, false, err
+		}
 		for k, val := range node {
 			nextVal, c, err := expandLocalEnvInValue(val, lookupEnv)
 			if err != nil {
@@ -1231,4 +1310,54 @@ func expandLocalEnvInValue(v any, lookupEnv func(string) (string, bool)) (any, b
 	default:
 		return v, false, nil
 	}
+}
+
+func expandMapKeys(m map[string]any, lookupEnv func(string) (string, bool)) (bool, error) {
+	var renames [][2]string
+	for k := range m {
+		if !strings.Contains(k, "${localEnv:") {
+			continue
+		}
+		expanded, c, err := expandLocalEnvInString(k, lookupEnv)
+		if err != nil {
+			return false, err
+		}
+		if c {
+			renames = append(renames, [2]string{k, expanded})
+		}
+	}
+	if len(renames) == 0 {
+		return false, nil
+	}
+	for _, pair := range renames {
+		val := m[pair[0]]
+		delete(m, pair[0])
+		m[pair[1]] = val
+	}
+	return true, nil
+}
+
+func ensureNoLocalEnvReferences(v any) error {
+	switch node := v.(type) {
+	case string:
+		if strings.Contains(node, "${localEnv:") {
+			return errors.New("unexpanded ${localEnv:...} reference remains in devcontainer.json")
+		}
+	case []any:
+		for _, item := range node {
+			if err := ensureNoLocalEnvReferences(item); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for k, val := range node {
+			if strings.Contains(k, "${localEnv:") {
+				return errors.New("unexpanded ${localEnv:...} reference remains in devcontainer.json key")
+			}
+			if err := ensureNoLocalEnvReferences(val); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

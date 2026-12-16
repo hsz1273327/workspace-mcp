@@ -37,7 +37,7 @@ func (e *DevContainerExecutor) ReadFile(ctx context.Context, workspaceFolder, co
 	defer cancel()
 
 	cmd := exec.CommandContext(readCtx, e.cli, "exec", "--workspace-folder", folder, "sh", "-c", devContainerReadFileScript, "_", cleanPath)
-	cmd.Env = e.sanitizeEnv(os.Environ())
+	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("create stdout pipe: %w", err)

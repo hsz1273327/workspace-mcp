@@ -140,15 +140,15 @@ func NewDevContainerExecutor(cli string) *DevContainerExecutor {
 		cli = "devcontainer"
 	}
 	e := &DevContainerExecutor{
-		cli:           cli,
-		lastUsed:      make(map[string]time.Time),
-		wsLocks:       make(map[string]*sync.Mutex),
-		nowFn:         time.Now,
-		isRunningFn:   isDevContainerRunning,
-		stopFn:        stopDevContainerByFolder,
-		cleanupExecFn: cleanupDevContainerExecByID,
-		validateFn:    ValidateDevContainerConfig,
+		cli:        cli,
+		lastUsed:   make(map[string]time.Time),
+		wsLocks:    make(map[string]*sync.Mutex),
+		nowFn:      time.Now,
+		validateFn: ValidateDevContainerConfig,
 	}
+	e.isRunningFn = e.isDevContainerRunning
+	e.stopFn = e.stopDevContainerByFolder
+	e.cleanupExecFn = e.cleanupDevContainerExecByID
 	e.upFn = e.runDevContainerUp
 	return e
 }
@@ -292,9 +292,9 @@ func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandS
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = spec.WorkDir
 	if len(spec.Env) > 0 {
-		cmd.Env = e.sanitizeEnv(spec.Env)
+		cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(spec.Env))
 	} else {
-		cmd.Env = e.sanitizeEnv(os.Environ())
+		cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	}
 	e.Touch(folder)
 	return cmd, nil
@@ -447,7 +447,7 @@ func (e *DevContainerExecutor) ReclaimIdle(ctx context.Context, idleTTL time.Dur
 	return reclaimed
 }
 
-func isDevContainerRunning(ctx context.Context, workspaceFolder string) (bool, error) {
+func (e *DevContainerExecutor) isDevContainerRunning(ctx context.Context, workspaceFolder string) (bool, error) {
 	dockerPath, err := exec.LookPath("docker")
 	if err != nil {
 		return false, err
@@ -457,7 +457,7 @@ func isDevContainerRunning(ctx context.Context, workspaceFolder string) (bool, e
 
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
 	psCmd := exec.CommandContext(checkCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
-	psCmd.Env = SanitizeDevContainerEnv(os.Environ())
+	psCmd.Env = e.sanitizeEnv(os.Environ())
 	out, err := psCmd.Output()
 	if err != nil {
 		return false, err
@@ -465,7 +465,7 @@ func isDevContainerRunning(ctx context.Context, workspaceFolder string) (bool, e
 	return len(strings.Fields(string(out))) > 0, nil
 }
 
-func cleanupDevContainerExecByID(ctx context.Context, workspaceFolder, execID string) error {
+func (e *DevContainerExecutor) cleanupDevContainerExecByID(ctx context.Context, workspaceFolder, execID string) error {
 	dockerPath, err := exec.LookPath("docker")
 	if err != nil {
 		return err
@@ -475,7 +475,7 @@ func cleanupDevContainerExecByID(ctx context.Context, workspaceFolder, execID st
 
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
 	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
-	psCmd.Env = SanitizeDevContainerEnv(os.Environ())
+	psCmd.Env = e.sanitizeEnv(os.Environ())
 	out, err := psCmd.Output()
 	if err != nil {
 		return err
@@ -489,7 +489,7 @@ func cleanupDevContainerExecByID(ctx context.Context, workspaceFolder, execID st
 	for _, cid := range ids {
 		killCtx, killCancel := context.WithTimeout(ctx, 10*time.Second)
 		cmd := exec.CommandContext(killCtx, dockerPath, "exec", cid, "sh", "-c", devContainerCleanupExecScript, "_", execID)
-		cmd.Env = SanitizeDevContainerEnv(os.Environ())
+		cmd.Env = e.sanitizeEnv(os.Environ())
 		runErr := cmd.Run()
 		killCancel()
 		if runErr != nil && firstErr == nil {
@@ -499,7 +499,7 @@ func cleanupDevContainerExecByID(ctx context.Context, workspaceFolder, execID st
 	return firstErr
 }
 
-func stopDevContainerByFolder(ctx context.Context, workDir string) error {
+func (e *DevContainerExecutor) stopDevContainerByFolder(ctx context.Context, workDir string) error {
 	dockerPath, err := exec.LookPath("docker")
 	if err != nil {
 		return err
@@ -509,7 +509,7 @@ func stopDevContainerByFolder(ctx context.Context, workDir string) error {
 
 	filter := "label=devcontainer.local_folder=" + workDir
 	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter)
-	psCmd.Env = SanitizeDevContainerEnv(os.Environ())
+	psCmd.Env = e.sanitizeEnv(os.Environ())
 	out, err := psCmd.Output()
 	if err != nil {
 		return err
@@ -523,7 +523,7 @@ func stopDevContainerByFolder(ctx context.Context, workDir string) error {
 	defer stopCancel()
 	args := append([]string{"stop"}, ids...)
 	stopCmd := exec.CommandContext(stopCtx, dockerPath, args...)
-	stopCmd.Env = SanitizeDevContainerEnv(os.Environ())
+	stopCmd.Env = e.sanitizeEnv(os.Environ())
 	return stopCmd.Run()
 }
 
