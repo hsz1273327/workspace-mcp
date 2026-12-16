@@ -22,6 +22,9 @@ const (
 
 	defaultWorkflowTemplateDir = ".workspace-mcp/templates"
 	maxWorkflowTemplateBytes   = 64 * 1024
+
+	defaultWorkflowListLimit = 30
+	maxWorkflowListLimit     = 100
 )
 
 // ForgeWorkflowPolicy configures the forge_workflow engine and PR gate.
@@ -57,6 +60,10 @@ type ForgeWorkflowRequest struct {
 	Description string
 	DueOn       string // YYYY-MM-DD (milestone)
 
+	// list_milestones / list_issues
+	State string // optional: "open" | "closed" | "all" (default "open")
+	Limit int    // optional: max items returned (default 30, max 100)
+
 	// create_issue
 	Background  string
 	Scope       string
@@ -82,17 +89,40 @@ type ForgeWorkflowRequest struct {
 	EN         *ReleaseNotesLang
 }
 
+// ForgeMilestoneItem is a normalized compact milestone summary returned by list_milestones.
+type ForgeMilestoneItem struct {
+	Number       int    `json:"number,omitempty"`
+	Title        string `json:"title"`
+	State        string `json:"state,omitempty"`
+	DueOn        string `json:"due_on,omitempty"`
+	OpenIssues   int    `json:"open_issues"`
+	ClosedIssues int    `json:"closed_issues"`
+	Description  string `json:"description,omitempty"`
+}
+
+// ForgeIssueItem is a normalized compact issue summary returned by list_issues.
+type ForgeIssueItem struct {
+	Number    int      `json:"number"`
+	Title     string   `json:"title"`
+	State     string   `json:"state,omitempty"`
+	Milestone string   `json:"milestone,omitempty"`
+	Labels    []string `json:"labels,omitempty"`
+	URL       string   `json:"url,omitempty"`
+}
+
 // ForgeWorkflowResult is returned by Manager.RunForgeWorkflow.
 type ForgeWorkflowResult struct {
-	Action           string              `json:"action"`
-	Platform         string              `json:"platform"`
-	Project          string              `json:"project"`
-	DryRun           bool                `json:"dry_run,omitempty"`
-	RenderedBody     string              `json:"rendered_body,omitempty"`
-	CLIOutput        string              `json:"cli_output,omitempty"`
-	IssueNumber      int                 `json:"issue_number,omitempty"`
-	VerifiedEvidence string              `json:"verified_evidence,omitempty"`
-	Gate             *WorkflowGateResult `json:"gate,omitempty"`
+	Action           string               `json:"action"`
+	Platform         string               `json:"platform"`
+	Project          string               `json:"project"`
+	DryRun           bool                 `json:"dry_run,omitempty"`
+	RenderedBody     string               `json:"rendered_body,omitempty"`
+	CLIOutput        string               `json:"cli_output,omitempty"`
+	IssueNumber      int                  `json:"issue_number,omitempty"`
+	VerifiedEvidence string               `json:"verified_evidence,omitempty"`
+	Gate             *WorkflowGateResult  `json:"gate,omitempty"`
+	Milestones       []ForgeMilestoneItem `json:"milestones,omitempty"`
+	Issues           []ForgeIssueItem     `json:"issues,omitempty"`
 }
 
 // WorkflowCheckpointState represents a parsed checkpoint line from an Issue body.
@@ -511,6 +541,10 @@ func (m *Manager) RunForgeWorkflow(ctx context.Context, req ForgeWorkflowRequest
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
+	case "list_milestones":
+		return m.workflowListMilestones(ctx, project, resolvedDir, platform, req)
+	case "list_issues":
+		return m.workflowListIssues(ctx, project, resolvedDir, platform, req)
 	case "create_milestone":
 		return m.workflowCreateMilestone(ctx, project, resolvedDir, platform, req)
 	case "create_issue":
@@ -522,7 +556,7 @@ func (m *Manager) RunForgeWorkflow(ctx context.Context, req ForgeWorkflowRequest
 	case "create_release":
 		return m.workflowCreateRelease(ctx, project, resolvedDir, platform, req)
 	default:
-		return nil, fmt.Errorf("invalid forge_workflow action %q (must be create_milestone, create_issue, check_item, verify_gate, or create_release)", req.Action)
+		return nil, fmt.Errorf("invalid forge_workflow action %q (must be list_milestones, list_issues, create_milestone, create_issue, check_item, verify_gate, or create_release)", req.Action)
 	}
 }
 
