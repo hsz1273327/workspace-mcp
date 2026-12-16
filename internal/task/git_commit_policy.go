@@ -147,6 +147,9 @@ func isGitCommitCommand(args []string) (bool, []string) {
 			return false, nil
 		}
 		if strings.HasPrefix(arg, "-") {
+			if arg == "--help" || arg == "-h" || arg == "--version" {
+				return false, nil
+			}
 			continue
 		}
 		if !strings.EqualFold(arg, "commit") {
@@ -193,7 +196,7 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	}
 	if pathspecs := parsedCommit.pathspecs; len(pathspecs) > 0 {
 		diffArgs := append([]string{"diff", "--name-only", "-z", "HEAD", "--"}, pathspecs...)
-		if psFiles, psErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, diffArgs); psErr == nil {
+		if psFiles, psErr := gitNameOnlyListInDir(ctx, resolvedDir, repoRoot, resolvedDir, cmdEnv, diffArgs); psErr == nil {
 			stagedFiles = mergeUniqueSorted(stagedFiles, psFiles)
 		} else {
 			// Fallback: resolve explicit pathspecs directly relative to repoRoot (e.g. unborn HEAD).
@@ -298,6 +301,10 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 }
 
 func gitNameOnlyList(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, subArgs []string) ([]string, error) {
+	return gitNameOnlyListInDir(ctx, repoRoot, repoRoot, resolvedDir, cmdEnv, subArgs)
+}
+
+func gitNameOnlyListInDir(ctx context.Context, cmdDir, repoRoot, resolvedDir string, cmdEnv []string, subArgs []string) ([]string, error) {
 	args := make([]string, 0, len(subArgs)+16)
 	args = append(args, security.SafeGitArgs(true)...)
 	args = append(args, "-c", "safe.directory="+repoRoot)
@@ -306,7 +313,7 @@ func gitNameOnlyList(ctx context.Context, repoRoot, resolvedDir string, cmdEnv [
 	}
 	args = append(args, subArgs...)
 	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = repoRoot
+	cmd.Dir = cmdDir
 	cmd.Env = cmdEnv
 	out, err := cmd.Output()
 	if err != nil {

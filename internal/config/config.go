@@ -1927,6 +1927,11 @@ func validateControlCLIConfig(cc ControlCLIConfig) error {
 	if err := validateGitCommitPolicyConfig(cc.GitCommitPolicy); err != nil {
 		return err
 	}
+	for _, prefix := range cc.ForgeWorkflow.ExemptPrefixes {
+		if strings.TrimSpace(prefix) == "" || containsCRLF(prefix) {
+			return fmt.Errorf("invalid execution.control_cli.forge_workflow.exempt_prefixes entry %q", prefix)
+		}
+	}
 	return nil
 }
 

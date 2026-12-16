@@ -70,16 +70,18 @@ const (
 
 // BGTaskInfo is an immutable snapshot of a background task's metadata.
 type BGTaskInfo struct {
-	ID          string       `json:"id"`
-	Project     string       `json:"project,omitempty"`
-	WorkDir     string       `json:"work_dir"`
-	Command     string       `json:"command"`
-	Status      BGStatus     `json:"status"`
-	ExitCode    int          `json:"exit_code"`
-	StartedAt   time.Time    `json:"started_at"`
-	FinishedAt  *time.Time   `json:"finished_at,omitempty"`
-	LogPath     string       `json:"log_path,omitempty"`
-	RuntimeMode runtime.Mode `json:"runtime_mode"`
+	ID            string       `json:"id"`
+	Kind          string       `json:"kind,omitempty"`
+	Project       string       `json:"project,omitempty"`
+	WorkDir       string       `json:"work_dir"`
+	Command       string       `json:"command"`
+	Status        BGStatus     `json:"status"`
+	ExitCode      int          `json:"exit_code"`
+	StartedAt     time.Time    `json:"started_at"`
+	FinishedAt    *time.Time   `json:"finished_at,omitempty"`
+	LogPath       string       `json:"log_path,omitempty"`
+	RuntimeMode   runtime.Mode `json:"runtime_mode"`
+	ReviewVerdict string       `json:"review_verdict,omitempty"`
 }
 
 // PollResult returns incremental output and updated state for a background task.
@@ -1233,6 +1235,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	bt := &bgTask{
 		info: BGTaskInfo{
 			ID:          id,
+			Kind:        "start_bg",
 			Project:     project,
 			WorkDir:     resolvedDir,
 			Command:     command,
@@ -1353,6 +1356,21 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
 			bt.buf.Flush()
 			outputTail = truncateUTF8(summary, notifyTailBytes)
+			if strings.HasPrefix(snap.ID, "rev-") {
+				if v := extractReviewVerdict(summary); v != "" {
+					bt.mu.Lock()
+					bt.info.ReviewVerdict = v
+					snap = bt.info
+					bt.mu.Unlock()
+				}
+			}
+		}
+	} else if strings.HasPrefix(snap.ID, "rev-") {
+		if v := extractReviewVerdict(string(bt.buf.Bytes())); v != "" {
+			bt.mu.Lock()
+			bt.info.ReviewVerdict = v
+			snap = bt.info
+			bt.mu.Unlock()
 		}
 	}
 
@@ -1393,6 +1411,39 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		LogPath:    snap.LogPath,
 		OutputTail: outputTail,
 	})
+}
+
+func extractReviewVerdict(text string) string {
+	normalize := func(raw string) string {
+		s := strings.TrimSpace(raw)
+		s = strings.Trim(s, "`*_.,:;!()[]\"'")
+		switch strings.ToUpper(strings.TrimSpace(s)) {
+		case "APPROVE":
+			return "APPROVE"
+		case "REQUEST_CHANGES":
+			return "REQUEST_CHANGES"
+		case "REJECT":
+			return "REJECT"
+		case "COMMENT":
+			return "COMMENT"
+		default:
+			return ""
+		}
+	}
+	lines := strings.Split(text, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		lower := strings.ToLower(line)
+		if idx := strings.Index(lower, "verdict"); idx >= 0 {
+			rest := line[idx+len("verdict"):]
+			if colon := strings.Index(rest, ":"); colon >= 0 {
+				if v := normalize(rest[colon+1:]); v != "" {
+					return v
+				}
+			}
+		}
+	}
+	return normalize(text)
 }
 
 // pruneFinishedLocked evicts the oldest completed/failed/killed/timed-out tasks when

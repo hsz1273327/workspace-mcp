@@ -35,6 +35,18 @@ func TestBGWaitTimeoutConfigDefaultsAndValidation(t *testing.T) {
 	}
 
 	c = validBase()
+	c.Execution.ControlCLI.ForgeWorkflow.ExemptPrefixes = []string{""}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "exempt_prefixes") {
+		t.Fatalf("expected blank forge_workflow.exempt_prefixes entry to be rejected, got: %v", err)
+	}
+
+	c = validBase()
+	c.Execution.ControlCLI.ForgeWorkflow.ExemptPrefixes = []string{"hotfix/\n"}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "exempt_prefixes") {
+		t.Fatalf("expected CRLF forge_workflow.exempt_prefixes entry to be rejected, got: %v", err)
+	}
+
+	c = validBase()
 	c.Execution.DefaultBGWaitTimeout = Duration{Duration: 0}
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "bg wait timeouts must be positive") {
 		t.Fatalf("expected error when default_bg_wait_timeout <= 0, got: %v", err)

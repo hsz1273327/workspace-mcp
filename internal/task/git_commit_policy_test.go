@@ -322,4 +322,17 @@ func TestGitCommitPolicyShortFlagParsing(t *testing.T) {
 	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "feat(config): trailer flag", "--trailer", "Docs-Reviewed: no-change"}, 5*time.Second); err != nil && strings.Contains(err.Error(), "Docs-Reviewed") {
 		t.Fatalf("expected --trailer Docs-Reviewed: no-change to be recognized, got: %v", err)
 	}
+
+	// Global --help before commit subcommand must not be blocked by policy.
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"--help", "commit"}, 5*time.Second); err != nil && strings.Contains(err.Error(), "git commit policy gate") {
+		t.Fatalf("expected git --help commit not to trigger commit policy gate, got: %v", err)
+	}
+
+	// Subdirectory pathspec commit of a one-sided bilingual doc must be blocked.
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "guide.md"), []byte("# Updated in subdir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj+"/docs", "git", []string{"commit", "-m", "docs: subdir update", "guide.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
+		t.Fatalf("expected subdirectory pathspec commit of docs/guide.md without paired doc to be blocked, got: %v", err)
+	}
 }

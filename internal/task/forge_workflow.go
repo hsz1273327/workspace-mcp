@@ -686,6 +686,11 @@ func (m *Manager) validateExplicitForgePlatform(project, platform string) error 
 		if projectHost == "github.com" || strings.HasSuffix(projectHost, ".github.com") {
 			return fmt.Errorf("forge workflow platform override %q is not permitted for GitHub host %q", platform, projectHost)
 		}
+		if creds := m.controlCredentials(); creds != nil {
+			if ghHost := normalizeForgeHost(creds.ghHost); ghHost != "" && projectHost == ghHost {
+				return fmt.Errorf("forge workflow platform override %q is not permitted for configured GitHub host %q", platform, projectHost)
+			}
+		}
 	}
 	return nil
 }
@@ -948,7 +953,7 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			if evID != "" && t.ID != evID {
 				continue
 			}
-			if t.Status == BGStatusCompleted && t.ExitCode == 0 {
+			if t.Status == BGStatusCompleted && t.ExitCode == 0 && strings.EqualFold(t.ReviewVerdict, "APPROVE") {
 				return t.ID + " [verified]", EvidenceSourceControlPlane, nil
 			}
 		}
@@ -958,10 +963,10 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		return "", "", fmt.Errorf("no completed review_code (rev-*) record found for project %q; run review_code first (or pass evidence_source=%q with a traceable note/evidence_id)", project, EvidenceSourceExternal)
 
 	case "test":
-		// Require a real completed bg task (non-rev) for this project.
+		// Require a real completed start_bg task for this project.
 		tasks := m.ListBG()
 		for _, t := range tasks {
-			if strings.HasPrefix(t.ID, "rev-") {
+			if t.Kind != "start_bg" {
 				continue
 			}
 			if strings.Trim(filepath.ToSlash(t.Project), "/") != normProj {
@@ -1022,8 +1027,7 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			if err != nil {
 				return "", "", err
 			}
-			ev := "docs-verified:" + cleanEV
-			return ev, classifyEvidenceSource(ev), nil
+			return "docs-verified:" + cleanEV, classifyEvidenceSource(cleanEV), nil
 		}
 		return "docs-verified", EvidenceSourceControlPlane, nil
 
@@ -1260,9 +1264,7 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	}
 	for _, rawLogin := range parsed.LoginFlags {
 		if strings.TrimSpace(rawLogin) != "" {
-			if creds := m.controlCredentials(); creds != nil && creds.teaConfigured {
-				return fmt.Errorf("forge workflow PR gate blocked `%s %s --login %s`: explicit login overrides are not permitted on PR mutations", cli, subAction, rawLogin)
-			}
+			return fmt.Errorf("forge workflow PR gate blocked `%s %s --login %s`: explicit login overrides are not permitted on PR mutations", cli, subAction, rawLogin)
 		}
 	}
 

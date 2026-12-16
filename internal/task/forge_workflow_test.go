@@ -295,8 +295,8 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		t.Fatalf("expected `--body -h` not to bypass PR gate, got: %v", err)
 	}
 	// Leading global flag before `tea pulls create` must still trigger PR gate.
-	if _, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"--login", "mygitea", "pulls", "create", "--title", "feat", "--description", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
-		t.Fatalf("expected leading-flag `tea --login mygitea pulls create` to trigger PR gate, got: %v", err)
+	if _, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"--output", "json", "pulls", "create", "--title", "feat", "--description", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected leading-flag `tea --output json pulls create` to trigger PR gate, got: %v", err)
 	}
 	// Genuine `--help` in flag position is still allowed.
 	if ok, _ := detectPRCreateOrMerge("gh", []string{"pr", "create", "--help"}); ok {
@@ -887,7 +887,7 @@ func TestForgeWorkflowPRGateGlobalFlagsCrossHostAndDirtyDocs(t *testing.T) {
 	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "tea", []string{"-r", "org/other", "pulls", "create", "--description", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
 		t.Fatalf("expected tea -r org/other to be blocked, got: %v", err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "tea", []string{"--login", "other", "pulls", "create", "--description", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "tea", []string{"--login", "other", "pulls", "create", "--description", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "explicit login overrides") {
 		t.Fatalf("expected tea --login other without issue link to be blocked by PR gate, got: %v", err)
 	}
 	// Boolean -d on gh pr create must NOT swallow --body (verified after issue #1 is checked).
@@ -896,10 +896,10 @@ func TestForgeWorkflowPRGateGlobalFlagsCrossHostAndDirtyDocs(t *testing.T) {
 	}
 	// When tea credentials are configured, explicit --login overrides on PR mutations must be blocked.
 	mgr.mu.Lock()
-	mgr.credentials = &ControlCredentials{teaConfigured: true}
+	mgr.credentials = &ControlCredentials{teaConfigured: false}
 	mgr.mu.Unlock()
 	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "tea", []string{"--login", "other", "pulls", "create", "--description", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "explicit login overrides") {
-		t.Fatalf("expected tea --login other to be blocked when teaConfigured=true, got: %v", err)
+		t.Fatalf("expected tea --login other to be blocked even when teaConfigured=false, got: %v", err)
 	}
 
 	// 5. Cross-host explicit platform overrides must be rejected to prevent RBAC host confusion.
@@ -920,5 +920,78 @@ func TestForgeWorkflowPRGateGlobalFlagsCrossHostAndDirtyDocs(t *testing.T) {
 	}
 	if _, err := mgrCross.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: ghProj, Platform: "gitea"}); err == nil || !strings.Contains(err.Error(), "not permitted for GitHub host") {
 		t.Fatalf("expected github project with platform=gitea to be rejected, got: %v", err)
+	}
+	mgrCross.mu.Lock()
+	mgrCross.credentials = &ControlCredentials{ghHost: "ghe.example.com"}
+	mgrCross.mu.Unlock()
+	gheProj := "ghe.example.com/org/gatedemo"
+	if err := os.MkdirAll(filepath.Join(root, "ghe.example.com", "org", "gatedemo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guardGHE, err := security.NewPathGuard(root, []string{gheProj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrGHE := NewManager(guardGHE, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 65536, nil), Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+	})
+	mgrGHE.mu.Lock()
+	mgrGHE.credentials = &ControlCredentials{ghHost: "ghe.example.com"}
+	mgrGHE.mu.Unlock()
+	if _, err := mgrGHE.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: gheProj, Platform: "gitea"}); err == nil || !strings.Contains(err.Error(), "configured GitHub host") {
+		t.Fatalf("expected GHE project with platform=gitea to be rejected, got: %v", err)
+	}
+
+	// 6. Control-plane evidence strictness: reject non-APPROVE rev-* and non-start_bg tasks, and classify docs external: prefix.
+	nonBG, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "sub",
+		Project:      ghProj,
+		RepoRoot:     ghDir,
+		WorkDir:      ghDir,
+		CommandLabel: "dispatch_subagent",
+		Timeout:      10 * time.Second,
+		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
+			return exec.CommandContext(taskCtx, "echo", "done"), nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.WaitBG(ctx, nonBG.ID, 0, 4096, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := mgr.verifyCheckpointEvidence(ctx, ghProj, ghDir, ghDir, "test", nonBG.ID, "", ""); err == nil {
+		t.Fatalf("expected [test] verification to reject non-start_bg task %s", nonBG.ID)
+	}
+	rejRev, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "rev",
+		Project:      ghProj,
+		RepoRoot:     ghDir,
+		WorkDir:      ghDir,
+		CommandLabel: "review_code",
+		Timeout:      10 * time.Second,
+		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
+			return exec.CommandContext(taskCtx, "echo", "REQUEST_CHANGES"), nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.WaitBG(ctx, rejRev.ID, 0, 4096, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := mgr.verifyCheckpointEvidence(ctx, ghProj, ghDir, ghDir, "review", rejRev.ID, "", ""); err == nil {
+		t.Fatalf("expected [review] verification to reject REQUEST_CHANGES task %s", rejRev.ID)
+	}
+	for _, gitArgs := range [][]string{{"add", "README.md", "README.zh-CN.md"}} {
+		cmd := exec.Command("git", gitArgs...)
+		cmd.Dir = ghDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", gitArgs, err, string(out))
+		}
+	}
+	if _, src, err := mgr.verifyCheckpointEvidence(ctx, ghProj, ghDir, ghDir, "docs", "external:ci-run", "", ""); err != nil || src != EvidenceSourceExternal {
+		t.Fatalf("expected [docs] external:ci-run to classify as external, got src=%q err=%v", src, err)
 	}
 }
