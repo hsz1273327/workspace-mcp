@@ -478,4 +478,19 @@ func TestDetectForgePlatform(t *testing.T) {
 	if err != nil || got != ForgePlatformGitea {
 		t.Fatalf("expected non-GHE custom host to resolve to gitea, got %q (err=%v)", got, err)
 	}
+
+	// Configured GHE host with explicit port must still match port-stripped canonical project host.
+	mGHEPort := &Manager{
+		credentials: &ControlCredentials{
+			ghHost: "ghe.corp.local:8443",
+		},
+	}
+	got, err = mGHEPort.detectForgePlatform("ghe.corp.local/team/repo", "")
+	if err != nil || got != ForgePlatformGitHub {
+		t.Fatalf("expected configured GHE host:port to match canonical project host, got %q (err=%v)", got, err)
+	}
+	got, err = mGHEPort.detectForgePlatform("ghe.corp.local:8443/team/repo", "")
+	if err != nil || got != ForgePlatformGitHub {
+		t.Fatalf("expected configured GHE host:port to match host:port project, got %q (err=%v)", got, err)
+	}
 }

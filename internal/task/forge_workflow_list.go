@@ -80,7 +80,7 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 		Action:     "list_milestones",
 		Platform:   platform,
 		Project:    project,
-		Milestones: items,
+		Milestones: &items,
 	}, nil
 }
 
@@ -110,9 +110,14 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 	var cli string
 	var args []string
 	if platform == ForgePlatformGitHub {
+		owner, repo, err := splitOwnerRepo(project)
+		if err != nil {
+			return nil, err
+		}
 		cli = "gh"
 		args = []string{
 			"issue", "list",
+			"--repo", owner + "/" + repo,
 			"--state", state,
 			"--limit", strconv.Itoa(limit),
 			"--json", "number,title,state,milestone,labels,url",
@@ -157,17 +162,35 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 		Action:   "list_issues",
 		Platform: platform,
 		Project:  project,
-		Issues:   items,
+		Issues:   &items,
 	}, nil
 }
 
-func parseForgeMilestonesJSON(raw string) ([]ForgeMilestoneItem, error) {
+// unmarshalForgeJSONArray decodes a JSON array from combined CLI output, tolerating
+// benign non-JSON warning lines emitted on stderr before or after the JSON payload.
+func unmarshalForgeJSONArray(raw string) ([]map[string]any, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "null" {
 		return nil, nil
 	}
 	var rows []map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &rows); err != nil {
+	if err := json.Unmarshal([]byte(trimmed), &rows); err == nil {
+		return rows, nil
+	} else {
+		start := strings.IndexByte(trimmed, '[')
+		end := strings.LastIndexByte(trimmed, ']')
+		if start >= 0 && end > start {
+			if err2 := json.Unmarshal([]byte(trimmed[start:end+1]), &rows); err2 == nil {
+				return rows, nil
+			}
+		}
+		return nil, err
+	}
+}
+
+func parseForgeMilestonesJSON(raw string) ([]ForgeMilestoneItem, error) {
+	rows, err := unmarshalForgeJSONArray(raw)
+	if err != nil {
 		return nil, err
 	}
 	items := make([]ForgeMilestoneItem, 0, len(rows))
@@ -187,12 +210,8 @@ func parseForgeMilestonesJSON(raw string) ([]ForgeMilestoneItem, error) {
 }
 
 func parseForgeIssuesJSON(raw string) ([]ForgeIssueItem, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "null" {
-		return nil, nil
-	}
-	var rows []map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &rows); err != nil {
+	rows, err := unmarshalForgeJSONArray(raw)
+	if err != nil {
 		return nil, err
 	}
 	items := make([]ForgeIssueItem, 0, len(rows))

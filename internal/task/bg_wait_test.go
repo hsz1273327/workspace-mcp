@@ -223,7 +223,10 @@ func TestWaitBGWithOptionsEdgeCases(t *testing.T) {
 	if slowElapsed > 1200*time.Millisecond {
 		t.Fatalf("slow OnProgress stalled wait deadline: took %v", slowElapsed)
 	}
-	if slowCalls < 1 {
+	mu.Lock()
+	gotSlowCalls := slowCalls
+	mu.Unlock()
+	if gotSlowCalls < 1 {
 		t.Fatalf("expected slow OnProgress to have been invoked at least once")
 	}
 

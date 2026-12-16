@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -112,17 +113,17 @@ type ForgeIssueItem struct {
 
 // ForgeWorkflowResult is returned by Manager.RunForgeWorkflow.
 type ForgeWorkflowResult struct {
-	Action           string               `json:"action"`
-	Platform         string               `json:"platform"`
-	Project          string               `json:"project"`
-	DryRun           bool                 `json:"dry_run,omitempty"`
-	RenderedBody     string               `json:"rendered_body,omitempty"`
-	CLIOutput        string               `json:"cli_output,omitempty"`
-	IssueNumber      int                  `json:"issue_number,omitempty"`
-	VerifiedEvidence string               `json:"verified_evidence,omitempty"`
-	Gate             *WorkflowGateResult  `json:"gate,omitempty"`
-	Milestones       []ForgeMilestoneItem `json:"milestones,omitempty"`
-	Issues           []ForgeIssueItem     `json:"issues,omitempty"`
+	Action           string                `json:"action"`
+	Platform         string                `json:"platform"`
+	Project          string                `json:"project"`
+	DryRun           bool                  `json:"dry_run,omitempty"`
+	RenderedBody     string                `json:"rendered_body,omitempty"`
+	CLIOutput        string                `json:"cli_output,omitempty"`
+	IssueNumber      int                   `json:"issue_number,omitempty"`
+	VerifiedEvidence string                `json:"verified_evidence,omitempty"`
+	Gate             *WorkflowGateResult   `json:"gate,omitempty"`
+	Milestones       *[]ForgeMilestoneItem `json:"milestones,omitempty"`
+	Issues           *[]ForgeIssueItem     `json:"issues,omitempty"`
 }
 
 // WorkflowCheckpointState represents a parsed checkpoint line from an Issue body.
@@ -560,6 +561,17 @@ func (m *Manager) RunForgeWorkflow(ctx context.Context, req ForgeWorkflowRequest
 	}
 }
 
+func normalizeForgeHost(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	if h == "" {
+		return ""
+	}
+	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+		return strings.Trim(hostOnly, "[]")
+	}
+	return strings.Trim(h, "[]")
+}
+
 func (m *Manager) detectForgePlatform(project, explicit string) (string, error) {
 	if p := strings.ToLower(strings.TrimSpace(explicit)); p != "" {
 		switch p {
@@ -569,11 +581,11 @@ func (m *Manager) detectForgePlatform(project, explicit string) (string, error) 
 			return "", fmt.Errorf("invalid platform %q (must be github or gitea)", explicit)
 		}
 	}
-	host := strings.ToLower(strings.TrimSpace(extractHostFromProjectID(project)))
+	host := normalizeForgeHost(extractHostFromProjectID(project))
 	if host == "" || host == "github.com" || strings.HasSuffix(host, ".github.com") {
 		return ForgePlatformGitHub, nil
 	}
-	if creds := m.controlCredentials(); creds != nil && creds.ghHost != "" && host == creds.ghHost {
+	if creds := m.controlCredentials(); creds != nil && creds.ghHost != "" && host == normalizeForgeHost(creds.ghHost) {
 		return ForgePlatformGitHub, nil
 	}
 	return ForgePlatformGitea, nil
