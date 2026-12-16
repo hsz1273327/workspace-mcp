@@ -47,9 +47,9 @@ type ReleaseNotesLang struct {
 
 // ForgeWorkflowRequest is the unified request for Manager.RunForgeWorkflow.
 type ForgeWorkflowRequest struct {
-	Action string
-	WorkDir string
-	Project string
+	Action   string
+	WorkDir  string
+	Project  string
 	Platform string // optional: "github" | "gitea" (auto-detected if empty)
 
 	// create_milestone / create_issue / create_release
@@ -84,15 +84,15 @@ type ForgeWorkflowRequest struct {
 
 // ForgeWorkflowResult is returned by Manager.RunForgeWorkflow.
 type ForgeWorkflowResult struct {
-	Action          string               `json:"action"`
-	Platform        string               `json:"platform"`
-	Project         string               `json:"project"`
-	DryRun          bool                 `json:"dry_run,omitempty"`
-	RenderedBody    string               `json:"rendered_body,omitempty"`
-	CLIOutput       string               `json:"cli_output,omitempty"`
-	IssueNumber     int                  `json:"issue_number,omitempty"`
+	Action           string              `json:"action"`
+	Platform         string              `json:"platform"`
+	Project          string              `json:"project"`
+	DryRun           bool                `json:"dry_run,omitempty"`
+	RenderedBody     string              `json:"rendered_body,omitempty"`
+	CLIOutput        string              `json:"cli_output,omitempty"`
+	IssueNumber      int                 `json:"issue_number,omitempty"`
 	VerifiedEvidence string              `json:"verified_evidence,omitempty"`
-	Gate            *WorkflowGateResult  `json:"gate,omitempty"`
+	Gate             *WorkflowGateResult `json:"gate,omitempty"`
 }
 
 // WorkflowCheckpointState represents a parsed checkpoint line from an Issue body.
@@ -124,10 +124,48 @@ var (
 		"review":   {},
 	}
 	checkpointLineRe = regexp.MustCompile(`^-\s*\[([ xX])\]\s*\[([a-zA-Z]+)\]\s*(.+)$`)
-	evidenceTagRe    = regexp.MustCompile(`\(evidence:\s*([^)]+)\)\s*$`)
 	issueLinkRe      = regexp.MustCompile(`(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b`)
 	semverTagRe      = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
 )
+
+// extractEvidenceTag splits a trailing "(evidence: <val>)" tag from a checkpoint line.
+// It walks backwards from the final ')' with balanced-parenthesis depth counting to locate
+// the matching opening '(' of the trailing group, then verifies that group starts with
+// "(evidence:". This permits balanced parentheses inside notes while rejecting lines where
+// an earlier "(evidence: ...)" is followed by another parenthesized group or unbalanced parens.
+func extractEvidenceTag(text string) (string, string) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasSuffix(trimmed, ")") {
+		return trimmed, ""
+	}
+	depth := 0
+	openIdx := -1
+	for i := len(trimmed) - 1; i >= 0; i-- {
+		switch trimmed[i] {
+		case ')':
+			depth++
+		case '(':
+			depth--
+			if depth == 0 {
+				openIdx = i
+			}
+		}
+		if openIdx >= 0 {
+			break
+		}
+	}
+	if openIdx < 0 || (openIdx > 0 && trimmed[openIdx-1] != ' ' && trimmed[openIdx-1] != '\t') {
+		return trimmed, ""
+	}
+	if !strings.HasPrefix(trimmed[openIdx:], "(evidence:") {
+		return trimmed, ""
+	}
+	ev := strings.TrimSpace(trimmed[openIdx+len("(evidence:") : len(trimmed)-1])
+	if ev == "" {
+		return trimmed, ""
+	}
+	return strings.TrimSpace(trimmed[:openIdx]), ev
+}
 
 // RenderIssueBody validates structured fields and renders the standardized issue Markdown,
 // honoring an optional repo-local template under <template_dir>/issue.md (read via os.OpenRoot).
@@ -303,11 +341,7 @@ func ParseIssueCheckpoints(body string) []WorkflowCheckpointState {
 		idx++
 		checked := m[1] == "x" || m[1] == "X"
 		text := strings.TrimSpace(m[3])
-		evidence := ""
-		if em := evidenceTagRe.FindStringSubmatch(text); em != nil {
-			evidence = strings.TrimSpace(em[1])
-			text = strings.TrimSpace(text[:len(text)-len(em[0])])
-		}
+		text, evidence := extractEvidenceTag(text)
 		items = append(items, WorkflowCheckpointState{
 			Index:    idx,
 			Kind:     kind,
@@ -360,22 +394,54 @@ func validateSafeSingleLineArg(val, field string) error {
 	return nil
 }
 
-// sanitizeEvidenceTag validates and normalizes an evidence tag so it cannot break
-// single-line markdown checkpoints or inject forged `- [x]` checklist lines.
-func sanitizeEvidenceTag(raw string) (string, error) {
+// sanitizeEvidenceID validates a structured evidence_id (such as rev-... or bg-...)
+// strictly so it cannot contain control bytes or parentheses.
+func sanitizeEvidenceID(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", nil
 	}
 	if strings.ContainsAny(trimmed, "\r\n\x00()") {
-		return "", errors.New("evidence_id/note cannot contain newlines, NUL bytes, or parentheses")
+		return "", errors.New("evidence_id cannot contain newlines, NUL bytes, or parentheses")
+	}
+	return trimmed, nil
+}
+
+// sanitizeEvidenceNote validates a human-readable checkpoint note so it cannot break
+// single-line markdown checkpoints, inject forged `- [x]` lines, or embed nested
+// "(evidence:" delimiters, while permitting ordinary punctuation including balanced parentheses.
+func sanitizeEvidenceNote(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(trimmed, "\r\n\x00") {
+		return "", errors.New("note cannot contain newlines or NUL bytes")
+	}
+	if strings.Contains(strings.ToLower(trimmed), "(evidence:") {
+		return "", errors.New("note cannot contain nested '(evidence:' delimiter")
+	}
+	depth := 0
+	for _, r := range trimmed {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return "", errors.New("note must have balanced parentheses")
+			}
+		}
+	}
+	if depth != 0 {
+		return "", errors.New("note must have balanced parentheses")
 	}
 	return trimmed, nil
 }
 
 // ApplyCheckpointUpdate marks the matched checkpoint as [x] with verified evidence tag.
 func ApplyCheckpointUpdate(body string, itemIndex int, itemMatch, verifiedEvidence string) (string, WorkflowCheckpointState, error) {
-	cleanEvidence, err := sanitizeEvidenceTag(verifiedEvidence)
+	cleanEvidence, err := sanitizeEvidenceNote(verifiedEvidence)
 	if err != nil {
 		return "", WorkflowCheckpointState{}, err
 	}
@@ -399,10 +465,7 @@ func ApplyCheckpointUpdate(body string, itemIndex int, itemMatch, verifiedEviden
 			continue
 		}
 		curIdx++
-		text := strings.TrimSpace(m[3])
-		if em := evidenceTagRe.FindStringSubmatch(text); em != nil {
-			text = strings.TrimSpace(text[:len(text)-len(em[0])])
-		}
+		text, _ := extractEvidenceTag(m[3])
 		isMatch := false
 		if itemIndex > 0 && curIdx == itemIndex {
 			isMatch = true
@@ -761,7 +824,7 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			}
 		}
 		if evID != "" {
-			cleanEV, err := sanitizeEvidenceTag(evID)
+			cleanEV, err := sanitizeEvidenceID(evID)
 			if err != nil {
 				return "", err
 			}
@@ -772,10 +835,10 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 	default:
 		// research / dev
 		if evID != "" {
-			return sanitizeEvidenceTag(evID)
+			return sanitizeEvidenceID(evID)
 		}
 		if noteClean != "" {
-			return sanitizeEvidenceTag(noteClean)
+			return sanitizeEvidenceNote(noteClean)
 		}
 		return "", fmt.Errorf("provide evidence_id or note to record traceable evidence for [%s]", kind)
 	}
