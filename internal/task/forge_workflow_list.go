@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -52,7 +53,10 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 			return nil, err
 		}
 		cli = "gh"
-		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones?state=%s&per_page=%d", owner, repo, state, limit)}
+		q := url.Values{}
+		q.Set("state", state)
+		q.Set("per_page", strconv.Itoa(limit))
+		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones?%s", url.PathEscape(owner), url.PathEscape(repo), q.Encode())}
 	} else {
 		cli = "tea"
 		args = []string{

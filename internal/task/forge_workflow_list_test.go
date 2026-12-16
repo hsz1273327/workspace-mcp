@@ -297,6 +297,9 @@ exit 1
 	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: "github.com/owner/repo", Milestone: "trigger-fail"}); err == nil {
 		t.Fatal("expected non-zero gh exit to return error")
 	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: "gitea.example.com/org/app", Labels: []string{"bug,p1"}}); err == nil || !strings.Contains(err.Error(), "commas") {
+		t.Fatalf("expected gitea label with comma to be rejected, got: %v", err)
+	}
 
 	ghLogged, _ := os.ReadFile(ghLog)
 	ghArgs := string(ghLogged)
@@ -335,6 +338,23 @@ func TestUnmarshalForgeJSONArrayEdgeCases(t *testing.T) {
 	warnThenObj := "[warn] rate limit near\n{\n  \"message\": \"failed\",\n  \"errors\":\n  [\n    {\"code\": 1}\n  ]\n}\n"
 	if rows, err := unmarshalForgeJSONArray(warnThenObj); err == nil {
 		t.Fatalf("expected warning + JSON object with nested array to fail, got rows=%+v", rows)
+	}
+
+	// parseForgeIssueBody must tolerate stderr warnings and preserve intentionally empty bodies.
+	noisyBody, err := parseForgeIssueBody("[warn] deprecated\n{\"body\":\"hello world\"}\n[notice] done\n")
+	if err != nil || noisyBody != "hello world" {
+		t.Fatalf("expected noisy JSON issue body to parse, got %q (err=%v)", noisyBody, err)
+	}
+	emptyBody, err := parseForgeIssueBody(`{"body":""}`)
+	if err != nil || emptyBody != "" {
+		t.Fatalf("expected empty JSON issue body to return empty string, got %q (err=%v)", emptyBody, err)
+	}
+	descBody, err := parseForgeIssueBody(`{"description":"gitea body"}`)
+	if err != nil || descBody != "gitea body" {
+		t.Fatalf("expected gitea description to parse, got %q (err=%v)", descBody, err)
+	}
+	if _, err := parseForgeIssueBody("not json at all"); err == nil {
+		t.Fatal("expected non-JSON issue body output to return error")
 	}
 }
 

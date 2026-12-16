@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -695,7 +696,7 @@ func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolved
 			return nil, err
 		}
 		cli = "gh"
-		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones", owner, repo), "-X", "POST", "-f", "title=" + title, "-f", "description=" + desc}
+		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones", url.PathEscape(owner), url.PathEscape(repo)), "-X", "POST", "-f", "title=" + title, "-f", "description=" + desc}
 		if dueOn != "" {
 			args = append(args, "-f", "due_on="+dueOn+"T23:59:59Z")
 		}
@@ -962,8 +963,15 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		} else {
 			// When nothing is staged, still verify unstaged working-tree edits or HEAD commit doc parity.
 			files, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
-			if modErr == nil && len(files) == 0 {
-				files, _ = gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
+			if modErr != nil {
+				return "", "", fmt.Errorf("cannot verify [docs] checkpoint: inspect unstaged git changes failed: %w", modErr)
+			}
+			if len(files) == 0 {
+				var headErr error
+				files, headErr = gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
+				if headErr != nil {
+					return "", "", fmt.Errorf("cannot verify [docs] checkpoint: inspect HEAD commit changes failed: %w", headErr)
+				}
 			}
 			if len(files) > 0 {
 				if err := checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project); err != nil {
@@ -987,14 +995,14 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			if err != nil {
 				return "", "", err
 			}
-			return cleanID, EvidenceSourceControlPlane, nil
+			return cleanID, classifyEvidenceSource(cleanID), nil
 		}
 		if noteClean != "" {
 			cleanNote, err := sanitizeEvidenceNote(noteClean)
 			if err != nil {
 				return "", "", err
 			}
-			return cleanNote, EvidenceSourceControlPlane, nil
+			return cleanNote, classifyEvidenceSource(cleanNote), nil
 		}
 		return "", "", fmt.Errorf("provide evidence_id or note to record traceable evidence for [%s]", kind)
 	}
@@ -1110,19 +1118,59 @@ func (m *Manager) fetchIssueBody(ctx context.Context, project, resolvedDir, plat
 	if err != nil {
 		return "", fmt.Errorf("fetch issue #%d via %s: %w", issueNumber, cli, err)
 	}
-	var payload struct {
-		Body        string `json:"body"`
-		Description string `json:"description"`
+	body, err := parseForgeIssueBody(fullOutput)
+	if err != nil {
+		return "", fmt.Errorf("parse issue #%d body from %s: %w", issueNumber, cli, err)
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(fullOutput)), &payload); err == nil {
-		if payload.Body != "" {
-			return payload.Body, nil
-		}
-		if payload.Description != "" {
-			return payload.Description, nil
-		}
+	return body, nil
+}
+
+// parseForgeIssueBody extracts the issue body/description from JSON CLI output,
+// tolerating stderr warning lines before/after the JSON object while preserving
+// intentionally empty bodies and rejecting malformed JSON.
+func parseForgeIssueBody(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	type issuePayload struct {
+		Body        *string `json:"body"`
+		Description *string `json:"description"`
 	}
-	return fullOutput, nil
+	extract := func(p issuePayload) string {
+		if p.Body != nil {
+			return *p.Body
+		}
+		if p.Description != nil {
+			return *p.Description
+		}
+		return ""
+	}
+	var payload issuePayload
+	firstErr := json.Unmarshal([]byte(trimmed), &payload)
+	if firstErr == nil {
+		return extract(payload), nil
+	}
+	offset := 0
+	for offset < len(trimmed) {
+		lineEnd := strings.IndexByte(trimmed[offset:], '\n')
+		var line string
+		var nextOffset int
+		if lineEnd < 0 {
+			line = trimmed[offset:]
+			nextOffset = len(trimmed)
+		} else {
+			line = trimmed[offset : offset+lineEnd]
+			nextOffset = offset + lineEnd + 1
+		}
+		leadingWS := len(line) - len(strings.TrimLeft(line, " \t\r"))
+		if leadingWS < len(line) && line[leadingWS] == '{' {
+			dec := json.NewDecoder(strings.NewReader(trimmed[offset+leadingWS:]))
+			var candidate issuePayload
+			if err := dec.Decode(&candidate); err == nil {
+				return extract(candidate), nil
+			}
+		}
+		offset = nextOffset
+	}
+	return "", firstErr
 }
 
 // evaluateForgePRGate intercepts `gh pr create|merge` and `tea pulls create|merge` when
