@@ -346,6 +346,14 @@ type GiteaCredentialsConfig struct {
 // All orchestration, RBAC enforcement, diff/prompt assembly, and optional CI HTTP exposure
 // live inside workspace-mcp; LLM API keys are referenced strictly via api_key_envs and
 // forwarded only to the subagent process or managed DinD container.
+const (
+	// DefaultReviewMaxDiffBytes is the default cap (64 KiB) for unified diff patches
+	// injected into diff-mode code review prompts.
+	DefaultReviewMaxDiffBytes = 64 * 1024
+	// MaxReviewMaxDiffBytes is the hard upper bound (512 KiB) for injected diff patches.
+	MaxReviewMaxDiffBytes = 512 * 1024
+)
+
 type SubagentConfig struct {
 	Enabled                bool                          `json:"enabled"`
 	Backend                string                        `json:"backend"`
@@ -366,6 +374,7 @@ type SubagentConfig struct {
 	ReviewEnabled          bool                          `json:"review_enabled"`
 	DispatchEnabled        bool                          `json:"dispatch_enabled"`
 	DispatchExecModePrefer string                        `json:"dispatch_exec_mode_prefer"`
+	ReviewMaxDiffBytes     int                           `json:"review_max_diff_bytes"`
 	ReviewPrompt           string                        `json:"review_prompt"`
 	ReviewPromptFile       string                        `json:"review_prompt_file"`
 	FullReviewPrompt       string                        `json:"full_review_prompt"`
@@ -558,6 +567,7 @@ func Default() *Config {
 			ReviewEnabled:          true,
 			DispatchEnabled:        true,
 			DispatchExecModePrefer: "subagent",
+			ReviewMaxDiffBytes:     DefaultReviewMaxDiffBytes,
 			ReviewHTTP: SubagentReviewHTTPConfig{
 				Enabled:         false,
 				Path:            "/v1/review",
@@ -1121,6 +1131,13 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER")); v != "" {
 		cfg.Subagent.DispatchExecModePrefer = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES=%q: %w", v, err)
+		}
+		cfg.Subagent.ReviewMaxDiffBytes = n
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT")); v != "" {
 		cfg.Subagent.ReviewPrompt = v
@@ -2688,6 +2705,9 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 	}
 	if s.IdleTTL.Duration < 0 {
 		return errors.New("subagent.idle_ttl cannot be negative")
+	}
+	if s.ReviewMaxDiffBytes < 0 || s.ReviewMaxDiffBytes > MaxReviewMaxDiffBytes {
+		return fmt.Errorf("subagent.review_max_diff_bytes must be between 0 and %d", MaxReviewMaxDiffBytes)
 	}
 	if err := validateEnvVarName(s.ReviewHTTP.BearerTokenEnv, "subagent.review_http.bearer_token_env", false); err != nil {
 		return err

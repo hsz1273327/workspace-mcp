@@ -358,4 +358,71 @@ func TestDefaultSubagentTimeouts(t *testing.T) {
 	if cfg.Subagent.MaxTimeout.Duration != time.Hour {
 		t.Fatalf("expected max subagent timeout 1h, got %s", cfg.Subagent.MaxTimeout.Duration)
 	}
+	if cfg.Subagent.ReviewMaxDiffBytes != DefaultReviewMaxDiffBytes {
+		t.Fatalf("expected default review_max_diff_bytes %d, got %d", DefaultReviewMaxDiffBytes, cfg.Subagent.ReviewMaxDiffBytes)
+	}
+}
+
+func TestSubagentReviewMaxDiffBytesValidationAndEnv(t *testing.T) {
+	cfg := Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Subagent.ReviewMaxDiffBytes = -1
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "review_max_diff_bytes") {
+		t.Fatalf("expected negative review_max_diff_bytes error, got: %v", err)
+	}
+	cfg.Subagent.ReviewMaxDiffBytes = MaxReviewMaxDiffBytes + 1
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "review_max_diff_bytes") {
+		t.Fatalf("expected oversized review_max_diff_bytes error, got: %v", err)
+	}
+	cfg.Subagent.ReviewMaxDiffBytes = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected 0 review_max_diff_bytes (use default) to validate, got: %v", err)
+	}
+	cfg.Subagent.ReviewMaxDiffBytes = 128 * 1024
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid review_max_diff_bytes to pass, got: %v", err)
+	}
+
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES", "32768")
+	loaded := Default()
+	if err := applyEnvOverrides(loaded); err != nil {
+		t.Fatalf("applyEnvOverrides: %v", err)
+	}
+	if loaded.Subagent.ReviewMaxDiffBytes != 32768 {
+		t.Fatalf("expected env override 32768, got %d", loaded.Subagent.ReviewMaxDiffBytes)
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	t.Setenv("ADMIN_PASS", "testpass")
+	if err := os.WriteFile(cfgPath, []byte(`server:
+  listen_addr: "127.0.0.1:8080"
+auth:
+  mode: "oauth"
+  oauth:
+    provider: "builtin"
+    public_url: "https://mcp.example.com"
+    builtin:
+      admin_password_env: "ADMIN_PASS"
+      allowed_redirect_uri_prefixes:
+        - "https://oauth-redirect.googleusercontent.com/r/"
+      clients:
+        gemini-dev:
+          role: "developer"
+workspace:
+  root: "/tmp/ws"
+`), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES", "999999")
+	if _, err := Load(cfgPath); err == nil || !strings.Contains(err.Error(), "review_max_diff_bytes") {
+		t.Fatalf("expected Load error for out-of-range review_max_diff_bytes env, got: %v", err)
+	}
+
+	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES", "not-an-int")
+	if _, err := Load(cfgPath); err == nil || !strings.Contains(err.Error(), "WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES") {
+		t.Fatalf("expected Load error for invalid int review_max_diff_bytes env, got: %v", err)
+	}
 }

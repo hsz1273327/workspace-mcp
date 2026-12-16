@@ -89,8 +89,9 @@ func TestPrepareAndRunReviewIsolatedWorktree(t *testing.T) {
 set -eu
 PROMPT=$(cat)
 VLINE=$(grep 'return ' app.go)
-printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"VERDICT=APPROVE LINE=%s HAS_SUMMARY=%s"}],"stopReason":"stop"}}\n' \
-  "$VLINE" "$(printf '%s' "$PROMPT" | grep -c 'app.go')"
+HAS_DIFF=$(printf '%s' "$PROMPT" | grep -c '## Diff Patch (git)')
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"VERDICT=APPROVE LINE=%s HAS_DIFF=%s"}],"stopReason":"stop"}}\n' \
+  "$VLINE" "$HAS_DIFF"
 `
 	if err := os.WriteFile(mockPi, []byte(script), 0o700); err != nil {
 		t.Fatalf("write mock pi: %v", err)
@@ -127,13 +128,22 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 	if !strings.Contains(prep.Prompt, "return value accuracy") || !strings.Contains(prep.Prompt, "app.go") {
 		t.Fatalf("built-in prompt missing expected focus or change summary:\n%s", prep.Prompt)
 	}
+	if !strings.Contains(prep.ChangeSummary, "Diff stat:") || !strings.Contains(prep.ChangeSummary, "M\tapp.go") {
+		t.Fatalf("expected both --name-status and --stat in ChangeSummary, got:\n%s", prep.ChangeSummary)
+	}
+	if !strings.Contains(prep.DiffPatch, "+func V() int { return 2 }") || !strings.Contains(prep.DiffPatch, "-func V() int { return 1 }") {
+		t.Fatalf("expected unified diff hunks in DiffPatch, got:\n%s", prep.DiffPatch)
+	}
+	if !strings.Contains(prep.Prompt, "## Diff Patch (git)") || !strings.Contains(prep.Prompt, "+func V() int { return 2 }") {
+		t.Fatalf("expected Diff Patch section in prompt, got:\n%s", prep.Prompt)
+	}
 
 	res, err := eng.RunReview(context.Background(), prep, "", "", 0)
 	if err != nil {
 		prep.Cleanup()
 		t.Fatalf("RunReview: %v", err)
 	}
-	if res.ExitCode != 0 || !strings.Contains(res.FinalText, "return 2") || !strings.Contains(res.FinalText, "HAS_SUMMARY=1") {
+	if res.ExitCode != 0 || !strings.Contains(res.FinalText, "return 2") || !strings.Contains(res.FinalText, "HAS_DIFF=1") {
 		prep.Cleanup()
 		t.Fatalf("unexpected review result: %+v", res)
 	}
@@ -282,5 +292,183 @@ func TestTruncateUTF8BytesPreservesValidRunes(t *testing.T) {
 		if !strings.HasPrefix(s, got) {
 			t.Fatalf("truncateUTF8Bytes(%q, %d) = %q is not a prefix", s, maxBytes, got)
 		}
+	}
+}
+
+func TestPrepareReviewDiffPatchTruncationAndFence(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+
+	runGitTest(t, repoRoot, "init", "-b", "master")
+	if err := os.WriteFile(filepath.Join(repoRoot, "README.md"), []byte("# Demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoRoot, "add", "README.md")
+	runGitTest(t, repoRoot, "commit", "-m", "initial")
+
+	// Add a large diff containing multi-byte UTF-8 and triple backticks.
+	bigContent := "# Demo\n\n```go\n" + strings.Repeat("// 你好世界-line-payload\n", 20) + "```\n"
+	if err := os.WriteFile(filepath.Join(repoRoot, "README.md"), []byte(bigContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoRoot, "add", "README.md")
+	runGitTest(t, repoRoot, "commit", "-m", "expand readme")
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:            true,
+		Runtime:            "direct",
+		Binary:             "/bin/true",
+		DefaultTimeout:     config.Duration{Duration: 15 * time.Second},
+		MaxTimeout:         config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:      true,
+		ReviewMaxDiffBytes: 240,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// 1. Clean branch with no base_ref falls back to latest commit diff and truncates cleanly.
+	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Project:  "github.com/acme/demo",
+		RepoRoot: repoRoot,
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview: %v", err)
+	}
+	defer prep.Cleanup()
+
+	if !utf8.ValidString(prep.DiffPatch) {
+		t.Fatalf("truncated DiffPatch is not valid UTF-8")
+	}
+	if len(prep.DiffPatch) > 240 {
+		t.Fatalf("expected truncated DiffPatch length <= 240, got %d", len(prep.DiffPatch))
+	}
+	if !strings.Contains(prep.DiffPatch, "[diff truncated at 240 bytes; inspect remaining changed files with read/grep]") {
+		t.Fatalf("expected truncation marker in DiffPatch, got:\n%s", prep.DiffPatch)
+	}
+	if !strings.Contains(prep.Prompt, "````diff\n") {
+		t.Fatalf("expected 4-backtick fence when diff contains triple backticks, got:\n%s", prep.Prompt)
+	}
+
+	// 2. Uncommitted working-tree changes are captured when base_ref is empty.
+	engDefault, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         "/bin/true",
+		DefaultTimeout: config.Duration{Duration: 15 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:  true,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine(default): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "README.md"), []byte(bigContent+"uncommitted-marker\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prepDirty, err := engDefault.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Project:  "github.com/acme/demo",
+		RepoRoot: repoRoot,
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(dirty): %v", err)
+	}
+	defer prepDirty.Cleanup()
+	if !strings.Contains(prepDirty.DiffPatch, "+uncommitted-marker") {
+		t.Fatalf("expected uncommitted diff hunk in DiffPatch, got:\n%s", prepDirty.DiffPatch)
+	}
+
+	// 3. Full mode must never inject Diff Patch even if DiffPatch is supplied to BuildReviewPrompt.
+	fullPrompt := BuildReviewPrompt(ReviewPromptInput{
+		Mode:          ReviewModeFull,
+		ChangeSummary: "README.md",
+		DiffPatch:     "+should-not-appear",
+	})
+	if strings.Contains(fullPrompt, "## Diff Patch (git)") || strings.Contains(fullPrompt, "+should-not-appear") {
+		t.Fatalf("expected full mode prompt to omit Diff Patch section, got:\n%s", fullPrompt)
+	}
+}
+
+func TestPrepareReviewDiffPatchInvalidUTF8PathsAndBestEffortFailure(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(filepath.Join(repoRoot, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runGitTest(t, repoRoot, "init", "-b", "master")
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "b.txt"), []byte("world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoRoot, "add", ".")
+	runGitTest(t, repoRoot, "commit", "-m", "initial")
+
+	runGitTest(t, repoRoot, "checkout", "-b", "feat/paths")
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "a.txt"), []byte{'b', 'a', 'd', 0xff, 0xfe, '\n'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "b.txt"), []byte("world v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoRoot, "add", ".")
+	runGitTest(t, repoRoot, "commit", "-m", "commit feat/paths")
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "a.txt"), []byte{'b', 'a', 'd', 0xff, 0xfe, '\n', 'w', 'i', 'p', '\n'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "b.txt"), []byte("world v2 uncommitted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         "/bin/true",
+		DefaultTimeout: config.Duration{Duration: 15 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:  true,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Project:  "github.com/acme/demo",
+		RepoRoot: repoRoot,
+		BaseRef:  "master",
+		Paths:    []string{"pkg/a.txt"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview: %v", err)
+	}
+	defer prep.Cleanup()
+
+	if !utf8.ValidString(prep.DiffPatch) {
+		t.Fatalf("expected invalid UTF-8 diff bytes to be sanitized")
+	}
+	if !strings.Contains(prep.DiffPatch, "# Uncommitted working-tree diff") || !strings.Contains(prep.DiffPatch, "+wip") {
+		t.Fatalf("expected uncommitted working-tree diff for pkg/a.txt, got:\n%s", prep.DiffPatch)
+	}
+	if strings.Contains(prep.DiffPatch, "pkg/b.txt") {
+		t.Fatalf("expected paths filter to exclude pkg/b.txt, got:\n%s", prep.DiffPatch)
+	}
+
+	promptWithBacktickSummary := BuildReviewPrompt(ReviewPromptInput{
+		Mode:          ReviewModeDiff,
+		ChangeSummary: "M\tfile```name.go",
+	})
+	if !strings.Contains(promptWithBacktickSummary, "````\nM\tfile```name.go\n````") {
+		t.Fatalf("expected dynamic 4-backtick fence for summary, got:\n%s", promptWithBacktickSummary)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	fallback := eng.collectDiffPatchBestEffort(canceledCtx, repoRoot, nil, "master", "HEAD", false, nil, 4096)
+	if !strings.Contains(fallback, "(diff patch unavailable:") {
+		t.Fatalf("expected non-fatal fallback marker on diff error, got: %q", fallback)
 	}
 }
