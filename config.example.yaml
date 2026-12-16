@@ -508,13 +508,17 @@ subagent:
   #     writable_paths: ["docs/**", "README*.md", ".notes/**"]
   #     denied_paths: [".github/workflows/**", "Dockerfile"]
   #     allow_write_override: false
+  # diff 模式代码审查注入 unified diff 的最大字节上限（默认 65536 = 64 KiB，0 使用默认值，最大 524288 = 512 KiB；
+  # 超出上限时按 UTF-8 安全截断并提示模型通过 read/grep 查阅剩余变更文件）
+  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES
+  review_max_diff_bytes: 65536
   # 自定义代码审查 Prompt 基础模板（以下为 workspace-mcp 内置默认值，可直接在此基础上微调；
-  # 系统会自动在其后追加目标仓库、分支范围、关注点及变更/文件清单）。
+  # 系统会自动在其后追加目标仓库、分支范围、关注点、变更统计及有界 unified diff 补丁）。
   # 如需从外部文件加载，可改用 review_prompt_file / full_review_prompt_file（绝对路径，与内联字段互斥）。
   # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT / WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT_FILE
   review_prompt: |
     You are an independent, read-only senior code reviewer running inside the target repository.
-    Inspect the changed files and their surrounding codebase directly using your read-only tools (read, grep, find, ls) to verify callers, types, error paths, concurrency, security boundaries, and tests.
+    Start from the provided changed-files summary and unified diff patch below, then use your read-only tools (read, grep, find, ls) selectively to inspect surrounding context, callers, types, error paths, concurrency, security boundaries, and tests.
 
     Review checklist & output format:
     1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.

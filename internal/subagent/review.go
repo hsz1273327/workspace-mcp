@@ -8,11 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -36,7 +38,7 @@ const (
 // DefaultDiffReviewPrompt is the default instruction template used for diff-mode code reviews
 // when neither subagent.review_prompt nor subagent.review_prompt_file is configured.
 const DefaultDiffReviewPrompt = `You are an independent, read-only senior code reviewer running inside the target repository.
-Inspect the changed files and their surrounding codebase directly using your read-only tools (read, grep, find, ls) to verify callers, types, error paths, concurrency, security boundaries, and tests.
+Start from the provided changed-files summary and unified diff patch below, then use your read-only tools (read, grep, find, ls) selectively to inspect surrounding context, callers, types, error paths, concurrency, security boundaries, and tests.
 
 Review checklist & output format:
 1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
@@ -120,6 +122,7 @@ type PreparedReview struct {
 	HeadRef       string
 	Isolated      bool
 	ChangeSummary string
+	DiffPatch     string
 	Prompt        string
 	Cleanup       func()
 }
@@ -297,10 +300,14 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	}
 
 	var summary string
+	var diffPatch string
 	if mode == ReviewModeFull {
 		summary, err = e.collectFullRepoInventory(prepCtx, reviewWorkDir, opts.Git, cleanPaths)
 	} else {
 		summary, err = e.collectChangeSummary(prepCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, cleanPaths)
+		if err == nil {
+			diffPatch, err = e.collectDiffPatch(prepCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, cleanPaths, e.reviewMaxDiffBytes())
+		}
 	}
 	if err != nil {
 		cleanup()
@@ -321,6 +328,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		Paths:         cleanPaths,
 		Focus:         strings.TrimSpace(opts.Focus),
 		ChangeSummary: summary,
+		DiffPatch:     diffPatch,
 	})
 
 	return &PreparedReview{
@@ -332,6 +340,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		HeadRef:       headRef,
 		Isolated:      isolated,
 		ChangeSummary: summary,
+		DiffPatch:     diffPatch,
 		Prompt:        prompt,
 		Cleanup:       cleanup,
 	}, nil
@@ -348,6 +357,7 @@ type ReviewPromptInput struct {
 	Paths         []string
 	Focus         string
 	ChangeSummary string
+	DiffPatch     string
 }
 
 // BuildReviewPrompt constructs workspace-mcp's built-in adversarial code review instructions.
@@ -406,6 +416,17 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 		b.WriteString(strings.TrimSpace(in.ChangeSummary))
 		b.WriteString("\n```\n")
 	}
+	if mode != ReviewModeFull && strings.TrimSpace(in.DiffPatch) != "" {
+		patch := strings.TrimSpace(in.DiffPatch)
+		fence := markdownCodeFence(patch)
+		b.WriteString("\n## Diff Patch (git)\n")
+		b.WriteString(fence)
+		b.WriteString("diff\n")
+		b.WriteString(patch)
+		b.WriteString("\n")
+		b.WriteString(fence)
+		b.WriteString("\n")
+	}
 
 	return b.String()
 }
@@ -442,6 +463,36 @@ func (e *Engine) RunReview(ctx context.Context, prep *PreparedReview, model, pro
 	}, nil
 }
 
+func (e *Engine) reviewMaxDiffBytes() int {
+	if e == nil || e.cfg.ReviewMaxDiffBytes <= 0 {
+		return config.DefaultReviewMaxDiffBytes
+	}
+	if e.cfg.ReviewMaxDiffBytes > config.MaxReviewMaxDiffBytes {
+		return config.MaxReviewMaxDiffBytes
+	}
+	return e.cfg.ReviewMaxDiffBytes
+}
+
+func (e *Engine) runGitDiffRange(ctx context.Context, workDir string, gitHelper GitCommandHelper, rangeSpec string, extraFlags, paths []string) (string, error) {
+	buildArgs := func(r string) []string {
+		args := make([]string, 0, len(extraFlags)+len(paths)+3)
+		args = append(args, "diff")
+		args = append(args, extraFlags...)
+		args = append(args, r)
+		if len(paths) > 0 {
+			args = append(args, "--")
+			args = append(args, paths...)
+		}
+		return args
+	}
+	out, err := e.runGit(ctx, workDir, gitHelper, buildArgs(rangeSpec)...)
+	if err != nil {
+		// Fallback to two-dot diff when there is no common merge-base (e.g. shallow clone).
+		out, err = e.runGit(ctx, workDir, gitHelper, buildArgs(strings.Replace(rangeSpec, "...", "..", 1))...)
+	}
+	return out, err
+}
+
 func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string) (string, error) {
 	var sections []string
 
@@ -450,22 +501,15 @@ func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHe
 		if !isolated {
 			rangeSpec = resolvedBase + "...HEAD"
 		}
-		args := []string{"diff", "--name-status", "--stat", rangeSpec}
-		if len(paths) > 0 {
-			args = append(args, "--")
-			args = append(args, paths...)
-		}
-		out, err := e.runGit(ctx, workDir, gitHelper, args...)
+		nameStatusOut, err := e.runGitDiffRange(ctx, workDir, gitHelper, rangeSpec, []string{"--name-status"}, paths)
 		if err != nil {
-			// Fallback to two-dot diff when there is no common merge-base (e.g. shallow clone).
-			args[3] = strings.Replace(rangeSpec, "...", "..", 1)
-			out, err = e.runGit(ctx, workDir, gitHelper, args...)
-			if err != nil {
-				return "", fmt.Errorf("compute git diff summary: %w", err)
-			}
+			return "", fmt.Errorf("compute git diff summary: %w", err)
 		}
-		if s := strings.TrimSpace(out); s != "" {
+		if s := strings.TrimSpace(nameStatusOut); s != "" {
 			sections = append(sections, s)
+		}
+		if statOut, statErr := e.runGitDiffRange(ctx, workDir, gitHelper, rangeSpec, []string{"--stat"}, paths); statErr == nil && strings.TrimSpace(statOut) != "" {
+			sections = append(sections, "Diff stat:\n"+strings.TrimSpace(statOut))
 		}
 	}
 
@@ -502,6 +546,79 @@ func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHe
 		combined = truncateUTF8Bytes(combined, maxChangeSummaryBytes) + "\n... [summary truncated]"
 	}
 	return combined, nil
+}
+
+func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string, maxBytes int) (string, error) {
+	if maxBytes <= 0 {
+		return "", nil
+	}
+	var sections []string
+
+	if resolvedBase != "" {
+		rangeSpec := resolvedBase + "..." + resolvedHead
+		if !isolated {
+			rangeSpec = resolvedBase + "...HEAD"
+		}
+		out, err := e.runGitDiffRange(ctx, workDir, gitHelper, rangeSpec, []string{"--no-color", "--unified=3"}, paths)
+		if err != nil {
+			return "", fmt.Errorf("compute git diff patch: %w", err)
+		}
+		if s := strings.TrimSpace(out); s != "" {
+			sections = append(sections, s)
+		}
+	}
+
+	if !isolated {
+		diffArgs := []string{"diff", "--no-color", "--unified=3", "HEAD"}
+		if len(paths) > 0 {
+			diffArgs = append(diffArgs, "--")
+			diffArgs = append(diffArgs, paths...)
+		}
+		if dOut, err := e.runGit(ctx, workDir, gitHelper, diffArgs...); err == nil && strings.TrimSpace(dOut) != "" {
+			if resolvedBase == "" {
+				sections = append(sections, strings.TrimSpace(dOut))
+			} else {
+				sections = append(sections, "# Uncommitted working-tree diff\n"+strings.TrimSpace(dOut))
+			}
+		}
+	}
+
+	if len(sections) == 0 && resolvedBase == "" {
+		showArgs := []string{"show", "--no-color", "--format=", "--unified=3", "-n", "1", "HEAD"}
+		if len(paths) > 0 {
+			showArgs = append(showArgs, "--")
+			showArgs = append(showArgs, paths...)
+		}
+		if showOut, err := e.runGit(ctx, workDir, gitHelper, showArgs...); err == nil && strings.TrimSpace(showOut) != "" {
+			sections = append(sections, strings.TrimSpace(showOut))
+		}
+	}
+
+	combined := strings.Join(sections, "\n\n")
+	if len(combined) > maxBytes {
+		combined = truncateUTF8Bytes(combined, maxBytes) + "\n... [diff truncated at " + strconv.Itoa(maxBytes) + " bytes; inspect remaining changed files with read/grep]"
+	}
+	return combined, nil
+}
+
+func markdownCodeFence(content string) string {
+	maxRun := 0
+	cur := 0
+	for i := 0; i < len(content); i++ {
+		if content[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	n := 3
+	if maxRun >= n {
+		n = maxRun + 1
+	}
+	return strings.Repeat("`", n)
 }
 
 func buildFetchRefspec(ref string) string {
