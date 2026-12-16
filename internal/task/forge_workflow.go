@@ -967,23 +967,25 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			checkedFiles = staged
 		} else {
 			// When nothing is staged, still verify unstaged working-tree edits or HEAD commit doc parity.
-			files, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
+			unstagedFiles, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
 			if modErr != nil {
 				return "", "", fmt.Errorf("cannot verify [docs] checkpoint: inspect unstaged git changes failed: %w", modErr)
 			}
-			if len(files) == 0 {
-				var headErr error
-				files, headErr = gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
-				if headErr != nil {
-					return "", "", fmt.Errorf("cannot verify [docs] checkpoint: inspect HEAD commit changes failed: %w", headErr)
-				}
+			headFiles, headErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
+			if headErr != nil && len(unstagedFiles) == 0 {
+				return "", "", fmt.Errorf("cannot verify [docs] checkpoint: inspect HEAD commit changes failed: %w", headErr)
 			}
-			if len(files) > 0 {
-				if err := checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project); err != nil {
+			if len(unstagedFiles) > 0 {
+				if err := checkBilingualDocsOnFiles(repoRoot, unstagedFiles, tmpPolicy, project); err != nil {
 					return "", "", err
 				}
 			}
-			checkedFiles = files
+			if len(headFiles) > 0 {
+				if err := checkBilingualDocsOnFiles(repoRoot, headFiles, tmpPolicy, project); err != nil {
+					return "", "", err
+				}
+			}
+			checkedFiles = mergeUniqueSorted(unstagedFiles, headFiles)
 		}
 		if !hasDocumentationFiles(checkedFiles, tmpPolicy, project) {
 			return "", "", fmt.Errorf("cannot verify [docs] checkpoint: no modified or recently committed documentation files found; stage or commit documentation updates (or pass evidence_source=%q with a traceable note if no docs changes are needed)", EvidenceSourceExternal)
@@ -1210,19 +1212,14 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	if repoFlags := extractAllFlagValues(args, "--repo", "-R"); len(repoFlags) > 0 {
 		owner, repo, splitErr := splitOwnerRepo(project)
 		expectedSlug := strings.ToLower(owner + "/" + repo)
+		expectedHost := strings.ToLower(strings.SplitN(strings.TrimSpace(project), "/", 2)[0])
 		for _, rawFlag := range repoFlags {
 			repoFlag := strings.TrimSpace(rawFlag)
 			if repoFlag == "" {
 				continue
 			}
-			normFlag := strings.TrimSuffix(strings.Trim(strings.ToLower(repoFlag), "/"), ".git")
-			// Allow matching "<owner>/<repo>" or "<host>/<owner>/<repo>" only.
-			parts := strings.Split(normFlag, "/")
-			flagSlug := normFlag
-			if len(parts) >= 2 {
-				flagSlug = parts[len(parts)-2] + "/" + parts[len(parts)-1]
-			}
-			if splitErr != nil || flagSlug != expectedSlug {
+			flagHost, flagSlug, ok := parseForgeRepoFlag(repoFlag)
+			if !ok || splitErr != nil || flagSlug != expectedSlug || (flagHost != "" && flagHost != expectedHost) {
 				return fmt.Errorf("forge workflow PR gate blocked cross-repository `%s %s --repo %s`: run inside the target repository work_dir instead", cli, subAction, repoFlag)
 			}
 		}
@@ -1275,9 +1272,55 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	return nil
 }
 
+func parseForgeRepoFlag(rawFlag string) (host, slug string, ok bool) {
+	s := strings.TrimSuffix(strings.Trim(strings.ToLower(strings.TrimSpace(rawFlag)), "/"), ".git")
+	if s == "" {
+		return "", "", false
+	}
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		rest := s[idx+3:]
+		parts := strings.Split(rest, "/")
+		if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+			return "", "", false
+		}
+		hostPart := parts[0]
+		if at := strings.LastIndex(hostPart, "@"); at >= 0 {
+			hostPart = hostPart[at+1:]
+		}
+		return hostPart, parts[1] + "/" + parts[2], true
+	}
+	if colon := strings.Index(s, ":"); colon > 0 && !strings.Contains(s[:colon], "/") {
+		hostPart := s[:colon]
+		if at := strings.LastIndex(hostPart, "@"); at >= 0 {
+			hostPart = hostPart[at+1:]
+		}
+		pathParts := strings.Split(strings.TrimPrefix(s[colon+1:], "/"), "/")
+		if len(pathParts) != 2 || hostPart == "" || pathParts[0] == "" || pathParts[1] == "" {
+			return "", "", false
+		}
+		return hostPart, pathParts[0] + "/" + pathParts[1], true
+	}
+	parts := strings.Split(s, "/")
+	switch len(parts) {
+	case 2:
+		if parts[0] == "" || parts[1] == "" {
+			return "", "", false
+		}
+		return "", parts[0] + "/" + parts[1], true
+	case 3:
+		if parts[0] == "" || parts[1] == "" || parts[2] == "" {
+			return "", "", false
+		}
+		return parts[0], parts[1] + "/" + parts[2], true
+	default:
+		return "", "", false
+	}
+}
+
 func forgeFlagConsumesNextArg(arg string) bool {
 	switch arg {
 	case "-R", "--repo", "-l", "--login",
+		"--hostname", "--config",
 		"-b", "--body", "-F", "--body-file",
 		"-t", "--title", "-d", "--description",
 		"-B", "--base", "-H", "--head",
@@ -1394,11 +1437,9 @@ func extractLinkedIssueNumber(text string) int {
 }
 
 func (m *Manager) evaluateGitCommitPolicyWithOverride(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string, policy GitCommitPolicy) error {
-	saved := m.controlPolicy.gitCommitPolicy
 	orig := m.controlPolicy
 	cloned := *orig
 	cloned.gitCommitPolicy = policy
 	// Evaluate using a temporary copy without mutating m.controlPolicy (race-free!).
-	_ = saved
 	return evaluateGitCommitPolicyStatic(ctx, repoRoot, resolvedDir, project, args, cmdEnv, cloned.gitCommitPolicy)
 }

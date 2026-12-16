@@ -179,6 +179,9 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	if !eff.enabled {
 		return nil
 	}
+	if commitHasPathspecFromFile(commitArgs) {
+		return fmt.Errorf("git commit policy gate blocked commit: --pathspec-from-file is not permitted when git_commit_policy is enabled (stage files with git add or pass explicit pathspecs instead)")
+	}
 
 	// 1. Collect staged files (and tracked modified files when -a/--all is passed).
 	stagedFiles, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
@@ -664,6 +667,22 @@ func checkBilingualDocsInRoot(root *os.Root, files []string, fileSet map[string]
 		}
 	}
 	return nil
+}
+
+func commitHasPathspecFromFile(commitArgs []string) bool {
+	for _, arg := range commitArgs {
+		if arg == "--" {
+			break
+		}
+		if arg == "--pathspec-from-file" || strings.HasPrefix(arg, "--pathspec-from-file=") {
+			return true
+		}
+		// Also reject Git's long-flag prefix abbreviations for --pathspec-from-file (e.g. --pathspec-from-fil=...).
+		if matchesDeniedLongFlag(arg, "--pathspec-from-file") {
+			return true
+		}
+	}
+	return false
 }
 
 // extractCommitPathspecs returns positional pathspec arguments passed to `git commit`

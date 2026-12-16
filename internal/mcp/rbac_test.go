@@ -435,3 +435,95 @@ func TestResolveAuthorizerReviewerForgeWorkflowReadOnly(t *testing.T) {
 		t.Fatalf("expected developer + custom read-only client with forge_workflow to pass config.Validate(), got: %v", err)
 	}
 }
+
+func TestForgeWorkflowRBACOverMCP(t *testing.T) {
+	deps := newTestDeps(t, true)
+	root := deps.Config.Workspace.Root
+	repoA := filepath.Join(root, "github.com", "org", "repo-a")
+	repoB := filepath.Join(root, "github.com", "org", "repo-b")
+	for _, dir := range []string{repoA, repoB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fakeBin := t.TempDir()
+	ghStub := "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then\n  echo '[{\"number\":1,\"title\":\"v0.5.2\",\"state\":\"open\",\"open_issues\":1,\"closed_issues\":0}]'\n  exit 0\nfi\nif [ \"$1\" = \"issue\" ] && [ \"$2\" = \"list\" ]; then\n  echo '[{\"number\":10,\"title\":\"Test issue\",\"state\":\"OPEN\",\"url\":\"https://github.com/org/repo-a/issues/10\"}]'\n  exit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(fakeBin, "gh"), []byte(ghStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	deps.Config.Auth.LocalDevBypass = false
+	deps.Config.Auth.Mode = "oauth"
+	deps.Config.Auth.OAuth = config.OAuthConfig{
+		Provider:        "builtin",
+		PublicURL:       "https://mcp.example.com",
+		ScopesSupported: []string{"mcp"},
+		Builtin: config.BuiltinOAuthConfig{
+			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
+			AccessTokenTTL:      config.Duration{Duration: time.Hour},
+			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
+			Clients: map[string]config.BuiltinOAuthClientConfig{
+				"reviewer-a": {
+					Role:            "reviewer",
+					AllowedProjects: []string{"github.com/org/repo-a"},
+				},
+			},
+		},
+	}
+
+	srv, err := NewServer(deps)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	st, ct := sdkmcp.NewInMemoryTransports()
+	ctx := security.WithOAuthClientID(context.Background(), "reviewer-a")
+	srvSess, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("srv.Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = srvSess.Close() })
+	cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "rev-client", Version: "1.0"}, nil)
+	cliSess, err := cli.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("cli.Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = cliSess.Close() })
+
+	// 1. Read-only list_milestones and list_issues succeed on allowed project repo-a.
+	msRes, err := cliSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "forge_workflow",
+		Arguments: map[string]any{"action": "list_milestones", "work_dir": "github.com/org/repo-a"},
+	})
+	if err != nil || msRes.IsError || !strings.Contains(msRes.Content[0].(*sdkmcp.TextContent).Text, "v0.5.2") {
+		t.Fatalf("expected reviewer-a list_milestones on repo-a to succeed, err=%v res=%+v", err, msRes)
+	}
+	issRes, err := cliSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "forge_workflow",
+		Arguments: map[string]any{"action": "list_issues", "work_dir": "github.com/org/repo-a"},
+	})
+	if err != nil || issRes.IsError || !strings.Contains(issRes.Content[0].(*sdkmcp.TextContent).Text, "Test issue") {
+		t.Fatalf("expected reviewer-a list_issues on repo-a to succeed, err=%v res=%+v", err, issRes)
+	}
+
+	// 2. Read-only list_issues on disallowed project repo-b is denied.
+	deniedProj, err := cliSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "forge_workflow",
+		Arguments: map[string]any{"action": "list_issues", "work_dir": "github.com/org/repo-b"},
+	})
+	if err == nil && (deniedProj == nil || !deniedProj.IsError) {
+		t.Fatalf("expected reviewer-a list_issues on repo-b to be denied, got res=%+v", deniedProj)
+	}
+
+	// 3. Mutating forge_workflow actions are denied for reviewer role.
+	for _, act := range []string{"create_milestone", "create_issue", "check_item", "create_release"} {
+		deniedWrite, callErr := cliSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+			Name:      "forge_workflow",
+			Arguments: map[string]any{"action": act, "work_dir": "github.com/org/repo-a"},
+		})
+		if callErr == nil && (deniedWrite == nil || !deniedWrite.IsError) {
+			t.Fatalf("expected reviewer-a forge_workflow(action=%s) to be denied, got res=%+v", act, deniedWrite)
+		}
+	}
+}

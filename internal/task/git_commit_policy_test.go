@@ -216,6 +216,19 @@ func TestGitCommitPolicyDocBranchIsolationAndBranchPrefix(t *testing.T) {
 		t.Fatalf("expected trailing pathspec commit of docs/guide.md without sibling to be blocked, got: %v", err)
 	}
 
+	// 4b. --pathspec-from-file (both =file and separate arg forms) must fail closed when policy is enabled.
+	psList := filepath.Join(repoDir, "docs", "paths.txt")
+	if err := os.WriteFile(psList, []byte("docs/guide.md\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "doc: pathspec-from-file eq", "--pathspec-from-file=docs/paths.txt"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "--pathspec-from-file") {
+		t.Fatalf("expected --pathspec-from-file=file to be blocked, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "doc: pathspec-from-file sep", "--pathspec-from-file", "docs/paths.txt"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "--pathspec-from-file") {
+		t.Fatalf("expected --pathspec-from-file file to be blocked, got: %v", err)
+	}
+	_ = os.Remove(psList)
+
 	// 5. Switch to review/* branch -> ALLOWED by branch prefix whitelist and permits code hardening edits.
 	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"checkout", "--", "docs/guide.md"}, 5*time.Second); err != nil {
 		t.Fatal(err)

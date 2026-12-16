@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -746,5 +747,100 @@ func TestForgeWorkflowDocsEvidenceClassificationAndGiteaCreateLabels(t *testing.
 		Labels: []string{"bug,p1"},
 	}); err == nil || !strings.Contains(err.Error(), "comma") {
 		t.Fatalf("expected Gitea create_issue comma-label rejection, got: %v", err)
+	}
+}
+
+func TestForgeWorkflowPRGateGlobalFlagsCrossHostAndDirtyDocs(t *testing.T) {
+	root := t.TempDir()
+	ghProj := "github.com/org/gatedemo"
+	ghDir := filepath.Join(root, filepath.FromSlash(ghProj))
+	if err := os.MkdirAll(ghDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, gitArgs := range [][]string{
+		{"init"},
+		{"config", "user.name", "Tester"},
+		{"config", "user.email", "tester@example.com"},
+	} {
+		cmd := exec.Command("git", gitArgs...)
+		cmd.Dir = ghDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", gitArgs, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ghDir, "README.md"), []byte("# Docs\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ghDir, "app.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, gitArgs := range [][]string{{"add", "README.md", "app.go"}, {"commit", "-m", "docs: add README"}} {
+		cmd := exec.Command("git", gitArgs...)
+		cmd.Dir = ghDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", gitArgs, err, string(out))
+		}
+	}
+	// Dirty non-doc working-tree change after committed docs in HEAD.
+	if err := os.WriteFile(filepath.Join(ghDir, "app.go"), []byte("package main\n// dirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := t.TempDir()
+	issueBody := "## Checkpoints\n- [ ] [docs] Update README\n"
+	ghStub := "#!/bin/sh\nif [ \"$1\" = \"issue\" ] && [ \"$2\" = \"view\" ]; then\n  printf '{\"body\":%s}\\n' " + strconv.Quote(strconv.Quote(issueBody)) + "\n  exit 0\nfi\necho '{\"ok\":true}'\n"
+	teaStub := "#!/bin/sh\necho '{\"ok\":true}'\n"
+	if err := os.WriteFile(filepath.Join(fakeBin, "gh"), []byte(ghStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeBin, "tea"), []byte(teaStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(root, []string{ghProj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := DefaultControlCLIPolicy()
+	cp.ForgeWorkflow.PRGateEnabled = true
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 65536, nil), Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+		ControlCLI:         cp,
+	})
+	ctx := context.Background()
+
+	// 1. Global flags --hostname (gh) and --config (tea) must NOT shift positionals and bypass PR gate.
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"--hostname", "github.com", "pr", "create", "--title", "feat", "--body", "no issue link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected gh --hostname pr create without issue link to be blocked, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "tea", []string{"--config", "/tmp/tea.yml", "pulls", "create", "--title", "feat", "--description", "no issue link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected tea --config pulls create without issue link to be blocked, got: %v", err)
+	}
+
+	// 2. Cross-host --repo with matching owner/repo slug must be blocked.
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--repo", "ghe.example.com/org/gatedemo", "--title", "feat", "--body", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
+		t.Fatalf("expected cross-host --repo to be blocked, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--repo", "https://other.example/org/gatedemo.git", "--title", "feat", "--body", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
+		t.Fatalf("expected cross-host URL --repo to be blocked, got: %v", err)
+	}
+
+	// 3. [docs] verification must still find committed docs in HEAD even with dirty non-doc working-tree files.
+	res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "check_item",
+		WorkDir:     ghProj,
+		IssueNumber: 1,
+		ItemIndex:   1,
+	})
+	if err != nil {
+		t.Fatalf("expected [docs] check to succeed with HEAD docs + dirty non-doc file, got: %v", err)
+	}
+	if res.EvidenceSource != EvidenceSourceControlPlane {
+		t.Fatalf("expected control_plane evidence source, got %q", res.EvidenceSource)
 	}
 }
