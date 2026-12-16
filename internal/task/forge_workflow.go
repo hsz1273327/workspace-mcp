@@ -535,14 +535,14 @@ func (m *Manager) detectForgePlatform(project, explicit string) (string, error) 
 			return "", fmt.Errorf("invalid platform %q (must be github or gitea)", explicit)
 		}
 	}
-	host := strings.ToLower(extractHostFromProjectID(project))
-	if host == "github.com" || strings.HasSuffix(host, ".github.com") {
+	host := strings.ToLower(strings.TrimSpace(extractHostFromProjectID(project)))
+	if host == "" || host == "github.com" || strings.HasSuffix(host, ".github.com") {
 		return ForgePlatformGitHub, nil
 	}
-	if strings.Contains(host, "gitea") {
-		return ForgePlatformGitea, nil
+	if creds := m.controlCredentials(); creds != nil && creds.ghHost != "" && host == creds.ghHost {
+		return ForgePlatformGitHub, nil
 	}
-	return ForgePlatformGitHub, nil
+	return ForgePlatformGitea, nil
 }
 
 func splitOwnerRepo(project string) (string, string, error) {

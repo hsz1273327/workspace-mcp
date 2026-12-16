@@ -424,3 +424,58 @@ func TestForgeWorkflowInputAndEvidenceSanitization(t *testing.T) {
 		t.Fatal("expected multiline single-line arg to be rejected")
 	}
 }
+
+func TestDetectForgePlatform(t *testing.T) {
+	m := &Manager{}
+
+	cases := []struct {
+		name     string
+		project  string
+		explicit string
+		want     string
+		wantErr  bool
+	}{
+		{name: "github.com", project: "github.com/owner/repo", want: ForgePlatformGitHub},
+		{name: "github subdomain", project: "ssh.github.com/owner/repo", want: ForgePlatformGitHub},
+		{name: "custom gitea host without gitea substring", project: "git.realmoss.top/creationexploration/SectorOrders", want: ForgePlatformGitea},
+		{name: "gitea host with gitea substring", project: "gitea.example.com/org/app", want: ForgePlatformGitea},
+		{name: "other self-hosted domain", project: "code.internal.corp/team/service", want: ForgePlatformGitea},
+		{name: "empty host fallback", project: "", want: ForgePlatformGitHub},
+		{name: "explicit github overrides custom host", project: "git.realmoss.top/org/repo", explicit: "github", want: ForgePlatformGitHub},
+		{name: "explicit gitea overrides github.com", project: "github.com/owner/repo", explicit: "GITEA", want: ForgePlatformGitea},
+		{name: "invalid explicit platform", project: "github.com/owner/repo", explicit: "gitlab", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := m.detectForgePlatform(tc.project, tc.explicit)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for explicit=%q, got platform=%q", tc.explicit, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("detectForgePlatform(%q, %q) = %q, want %q", tc.project, tc.explicit, got, tc.want)
+			}
+		})
+	}
+
+	// Configured GitHub Enterprise host must still resolve to github while other custom hosts resolve to gitea.
+	mGHE := &Manager{
+		credentials: &ControlCredentials{
+			ghHost: "ghe.corp.local",
+		},
+	}
+	got, err := mGHE.detectForgePlatform("ghe.corp.local/team/repo", "")
+	if err != nil || got != ForgePlatformGitHub {
+		t.Fatalf("expected configured GHE host to resolve to github, got %q (err=%v)", got, err)
+	}
+	got, err = mGHE.detectForgePlatform("git.realmoss.top/org/repo", "")
+	if err != nil || got != ForgePlatformGitea {
+		t.Fatalf("expected non-GHE custom host to resolve to gitea, got %q (err=%v)", got, err)
+	}
+}
