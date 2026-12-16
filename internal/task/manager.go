@@ -1545,20 +1545,25 @@ type WaitProgressEvent struct {
 	WaitLimit time.Duration
 }
 
-const minWaitProgressInterval = 100 * time.Millisecond
+const (
+	minWaitProgressInterval = 100 * time.Millisecond
+	progressShutdownGrace   = 250 * time.Millisecond
+)
 
 func effectiveWaitProgressInterval(override, defaultInterval, effWait time.Duration) time.Duration {
 	if effWait <= 0 {
 		return 0
 	}
-	interval := override
-	if interval <= 0 {
-		interval = defaultInterval
+	if override > 0 {
+		if override >= effWait {
+			return 0
+		}
+		return override
 	}
-	if interval <= 0 {
+	if defaultInterval <= 0 {
 		return 0
 	}
-	if interval >= effWait {
+	if defaultInterval >= effWait {
 		adaptive := effWait / 2
 		if adaptive < minWaitProgressInterval {
 			adaptive = minWaitProgressInterval
@@ -1568,15 +1573,18 @@ func effectiveWaitProgressInterval(override, defaultInterval, effWait time.Durat
 		}
 		return adaptive
 	}
-	return interval
+	return defaultInterval
 }
 
 // WaitBGOptions configures blocking wait behavior for bg_task(action="wait").
 type WaitBGOptions struct {
 	WaitTimeout      time.Duration
 	MaxWaitOverride  time.Duration // optional per-client soft cap; effective max = min(global, override) when > 0
-	ProgressInterval time.Duration // optional heartbeat cadence override; defaults to manager BGWaitProgressInterval
-	OnProgress       func(context.Context, WaitProgressEvent)
+	ProgressInterval time.Duration // optional explicit heartbeat cadence override (>= effWait suppresses heartbeats); when <= 0, defaults to manager BGWaitProgressInterval with adaptive fallback for short waits
+	// OnProgress is invoked asynchronously on a serialized worker goroutine while waiting.
+	// Implementations must honor the passed context's cancellation promptly; WaitBGWithOptions
+	// cancels the context and waits up to progressShutdownGrace before returning.
+	OnProgress func(context.Context, WaitProgressEvent)
 }
 
 // WaitBG blocks until the background task finishes, waitTimeout elapses, or ctx is cancelled,
@@ -1645,7 +1653,17 @@ func (m *Manager) WaitBGWithOptions(ctx context.Context, id string, offset int64
 			defer func() {
 				cancelProgress()
 				close(progressCh)
-				progressWG.Wait()
+				done := make(chan struct{})
+				go func() {
+					progressWG.Wait()
+					close(done)
+				}()
+				grace := time.NewTimer(progressShutdownGrace)
+				defer grace.Stop()
+				select {
+				case <-done:
+				case <-grace.C:
+				}
 			}()
 		}
 	}

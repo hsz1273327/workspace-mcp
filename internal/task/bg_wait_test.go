@@ -226,4 +226,89 @@ func TestWaitBGWithOptionsEdgeCases(t *testing.T) {
 	if slowCalls < 1 {
 		t.Fatalf("expected slow OnProgress to have been invoked at least once")
 	}
+
+	// 4. Non-cooperative OnProgress callback (ignores ctx.Done()) must not block WaitBGWithOptions
+	// indefinitely past effWait + progressShutdownGrace.
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	t2 := time.Now()
+	resStuck, err := mgr.WaitBGWithOptions(context.Background(), started.ID, 0, 4096, WaitBGOptions{
+		WaitTimeout:      5 * time.Second,
+		MaxWaitOverride:  200 * time.Millisecond,
+		ProgressInterval: 50 * time.Millisecond,
+		OnProgress: func(_ context.Context, _ WaitProgressEvent) {
+			<-release
+		},
+	})
+	stuckElapsed := time.Since(t2)
+	if err != nil || resStuck == nil || resStuck.Task.Status != BGStatusRunning {
+		t.Fatalf("non-cooperative callback wait failed: res=%+v err=%v", resStuck, err)
+	}
+	if stuckElapsed > 1200*time.Millisecond {
+		t.Fatalf("non-cooperative OnProgress stalled wait beyond grace window: took %v", stuckElapsed)
+	}
+}
+
+func TestEffectiveWaitProgressInterval(t *testing.T) {
+	cases := []struct {
+		name            string
+		override        time.Duration
+		defaultInterval time.Duration
+		effWait         time.Duration
+		want            time.Duration
+	}{
+		{
+			name:            "zero effWait disables ticker",
+			defaultInterval: 5 * time.Second,
+			effWait:         0,
+			want:            0,
+		},
+		{
+			name:            "explicit override smaller than effWait is used verbatim",
+			override:        250 * time.Millisecond,
+			defaultInterval: 5 * time.Second,
+			effWait:         2 * time.Second,
+			want:            250 * time.Millisecond,
+		},
+		{
+			name:            "explicit override >= effWait suppresses heartbeats",
+			override:        5 * time.Second,
+			defaultInterval: 1 * time.Second,
+			effWait:         2 * time.Second,
+			want:            0,
+		},
+		{
+			name:            "default interval smaller than effWait is used verbatim",
+			defaultInterval: 5 * time.Second,
+			effWait:         25 * time.Second,
+			want:            5 * time.Second,
+		},
+		{
+			name:            "default interval >= effWait adapts to effWait/2",
+			defaultInterval: 5 * time.Second,
+			effWait:         3 * time.Second,
+			want:            1500 * time.Millisecond,
+		},
+		{
+			name:            "adaptive fallback clamps to minWaitProgressInterval",
+			defaultInterval: 5 * time.Second,
+			effWait:         150 * time.Millisecond,
+			want:            minWaitProgressInterval,
+		},
+		{
+			name:            "effWait <= minWaitProgressInterval disables ticker",
+			defaultInterval: 5 * time.Second,
+			effWait:         80 * time.Millisecond,
+			want:            0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := effectiveWaitProgressInterval(tc.override, tc.defaultInterval, tc.effWait)
+			if got != tc.want {
+				t.Fatalf("effectiveWaitProgressInterval(%v, %v, %v) = %v, want %v",
+					tc.override, tc.defaultInterval, tc.effWait, got, tc.want)
+			}
+		})
+	}
 }

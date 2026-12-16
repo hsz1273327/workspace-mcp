@@ -923,8 +923,12 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				}
 				if progressToken != nil && req != nil && req.Session != nil {
 					opts.OnProgress = func(notifyParentCtx context.Context, ev task.WaitProgressEvent) {
+						remaining := ev.WaitLimit - ev.Elapsed
+						if remaining <= 0 {
+							return
+						}
 						timeout := 2 * time.Second
-						if remaining := ev.WaitLimit - ev.Elapsed; remaining > 0 && remaining < timeout {
+						if remaining < timeout {
 							timeout = remaining
 						}
 						notifyCtx, cancel := context.WithTimeout(notifyParentCtx, timeout)

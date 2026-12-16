@@ -124,6 +124,7 @@ func runServer(configPath string) error {
 		MaxBGTimeout:         cfg.Execution.MaxBGTimeout.Duration,
 		DefaultBGWaitTimeout: cfg.Execution.DefaultBGWaitTimeout.Duration,
 		MaxBGWaitTimeout:     cfg.Execution.MaxBGWaitTimeout.Duration,
+		BGWaitProgressInterval: cfg.Execution.BGWaitProgressInterval.Duration,
 		TaskLogRetention:     cfg.Logging.TaskLogRetention.Duration,
 		ControlCLI: task.ControlCLIPolicy{
 			PolicyMode:                task.ControlCLIPolicyMode(cfg.Execution.ControlCLI.PolicyMode),

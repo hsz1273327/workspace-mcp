@@ -285,6 +285,7 @@ type ExecutionConfig struct {
 	MaxBGTimeout         Duration         `json:"max_bg_timeout"`
 	DefaultBGWaitTimeout Duration         `json:"default_bg_wait_timeout"`
 	MaxBGWaitTimeout     Duration         `json:"max_bg_wait_timeout"`
+	BGWaitProgressInterval Duration       `json:"bg_wait_progress_interval"`
 	MaxInlineOutputBytes int              `json:"max_inline_output_bytes"`
 	RedactEnvKeys        []string         `json:"redact_env_keys"`
 	ControlCLI           ControlCLIConfig `json:"control_cli"`
@@ -516,6 +517,7 @@ func Default() *Config {
 			MaxBGTimeout:         Duration{Duration: 4 * time.Hour},
 			DefaultBGWaitTimeout: Duration{Duration: 25 * time.Second},
 			MaxBGWaitTimeout:     Duration{Duration: 60 * time.Second},
+			BGWaitProgressInterval: Duration{Duration: 5 * time.Second},
 			MaxInlineOutputBytes: 32768,
 			RedactEnvKeys:        []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"},
 			ControlCLI: ControlCLIConfig{
@@ -1359,6 +1361,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.WriteTimeout.Duration > 0 && c.Execution.MaxBGWaitTimeout.Duration >= c.Server.WriteTimeout.Duration {
 		return errors.New("execution.max_bg_wait_timeout must be less than server.write_timeout")
+	}
+	if c.Execution.BGWaitProgressInterval.Duration <= 0 {
+		return errors.New("execution.bg_wait_progress_interval must be positive")
 	}
 	if c.Execution.MaxInlineOutputBytes <= 0 {
 		return errors.New("execution.max_inline_output_bytes must be positive")

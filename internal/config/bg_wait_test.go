@@ -16,6 +16,9 @@ func TestBGWaitTimeoutConfigDefaultsAndValidation(t *testing.T) {
 	if cfg.Execution.MaxBGWaitTimeout.Duration != 60*time.Second {
 		t.Fatalf("expected max_bg_wait_timeout=60s, got %v", cfg.Execution.MaxBGWaitTimeout.Duration)
 	}
+	if cfg.Execution.BGWaitProgressInterval.Duration != 5*time.Second {
+		t.Fatalf("expected bg_wait_progress_interval=5s, got %v", cfg.Execution.BGWaitProgressInterval.Duration)
+	}
 
 	validBase := func() *Config {
 		c := Default()
@@ -80,6 +83,12 @@ func TestBGWaitTimeoutConfigDefaultsAndValidation(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("expected max_bg_wait_timeout allowed when server.write_timeout is disabled (0), got: %v", err)
 	}
+
+	c = validBase()
+	c.Execution.BGWaitProgressInterval = Duration{Duration: 0}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "bg_wait_progress_interval") {
+		t.Fatalf("expected error when bg_wait_progress_interval <= 0, got: %v", err)
+	}
 }
 
 func TestBGWaitTimeoutConfigYAMLLoad(t *testing.T) {
@@ -112,6 +121,7 @@ auth:
 execution:
   default_bg_wait_timeout: "20s"
   max_bg_wait_timeout: "45s"
+  bg_wait_progress_interval: "3s"
 `
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
@@ -122,10 +132,12 @@ execution:
 	}
 	if cfg.Execution.DefaultBGWaitTimeout.Duration != 20*time.Second ||
 		cfg.Execution.MaxBGWaitTimeout.Duration != 45*time.Second ||
+		cfg.Execution.BGWaitProgressInterval.Duration != 3*time.Second ||
 		cfg.Auth.OAuth.Builtin.Clients["gemini-web"].MaxBGWaitTimeout.Duration != 15*time.Second {
-		t.Fatalf("unexpected loaded bg wait timeouts: default=%v max=%v client=%v",
+		t.Fatalf("unexpected loaded bg wait timeouts: default=%v max=%v interval=%v client=%v",
 			cfg.Execution.DefaultBGWaitTimeout.Duration,
 			cfg.Execution.MaxBGWaitTimeout.Duration,
+			cfg.Execution.BGWaitProgressInterval.Duration,
 			cfg.Auth.OAuth.Builtin.Clients["gemini-web"].MaxBGWaitTimeout.Duration)
 	}
 }

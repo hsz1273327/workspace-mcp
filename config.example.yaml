@@ -291,6 +291,8 @@ execution:
   default_bg_wait_timeout: "25s"
   # bg_task(action="wait") 允许的最大单次等待时长上限（默认 "60s"；当 server.write_timeout > 0 时须小于 server.write_timeout）
   max_bg_wait_timeout: "60s"
+  # bg_task(action="wait") 在调用方携带 MCP progressToken 时的默认进度心跳间隔（默认 "5s"；有效等待时长 <= 该间隔时自动自适应收敛，下限 100ms）
+  bg_wait_progress_interval: "5s"
   # 单次工具返回的最大输出字节数，超出部分完整写入 task_log_dir 并返回首尾摘要（默认 32768）
   max_inline_output_bytes: 32768
   # 子进程执行前需过滤的敏感环境变量关键字（不区分大小写，匹配即剔除）
