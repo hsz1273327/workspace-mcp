@@ -1,9 +1,11 @@
 package runtime
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -435,7 +437,11 @@ func validateMountSpec(value, workspaceFolder string) error {
 		return fmt.Errorf("runArgs mount %q is forbidden (Docker socket access)", value)
 	}
 	if strings.Contains(spec, "=") {
-		return validateMountFields(parseCommaFields(spec), workspaceFolder, "runArgs mount")
+		fields, _, err := parseCommaFields(spec)
+		if err != nil {
+			return fmt.Errorf("runArgs mount %q is invalid: %w", value, err)
+		}
+		return validateMountFields(fields, workspaceFolder, "runArgs mount")
 	}
 	source := volumeSource(spec)
 	if source == "" || !isHostPathLike(source) {
@@ -685,7 +691,11 @@ func validateMountString(spec, workspaceFolder string) error {
 		return fmt.Errorf("mount %q is forbidden (Docker socket access)", spec)
 	}
 	if strings.Contains(trimmed, "=") {
-		return validateMountFields(parseCommaFields(trimmed), workspaceFolder, "mount")
+		fields, _, err := parseCommaFields(trimmed)
+		if err != nil {
+			return fmt.Errorf("mount %q is invalid: %w", spec, err)
+		}
+		return validateMountFields(fields, workspaceFolder, "mount")
 	}
 	source := volumeSource(trimmed)
 	if source == "" || !isHostPathLike(source) {
@@ -722,9 +732,20 @@ func validateMountFields(fields map[string]string, workspaceFolder, label string
 	return nil
 }
 
-func parseCommaFields(spec string) map[string]string {
+func parseCommaFields(spec string) (map[string]string, []string, error) {
+	if strings.ContainsAny(spec, "\r\n") {
+		return nil, nil, errors.New("mount specification must not contain newlines")
+	}
+	r := csv.NewReader(strings.NewReader(spec))
+	parts, err := r.Read()
+	if err != nil {
+		return nil, nil, fmt.Errorf("malformed CSV mount fields: %w", err)
+	}
+	if _, extraErr := r.Read(); extraErr != io.EOF {
+		return nil, nil, errors.New("mount specification must be a single CSV record")
+	}
 	fields := make(map[string]string)
-	for _, part := range strings.Split(spec, ",") {
+	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -736,9 +757,15 @@ func parseCommaFields(spec string) map[string]string {
 		}
 		key := strings.ToLower(strings.TrimSpace(part[:idx]))
 		val := strings.TrimSpace(part[idx+1:])
-		fields[key] = val
+		prev, exists := fields[key]
+		if exists && prev != "" && val != "" && prev != val {
+			return nil, nil, fmt.Errorf("conflicting duplicate %q mount fields (%q vs %q)", key, prev, val)
+		}
+		if !exists || prev == "" {
+			fields[key] = val
+		}
 	}
-	return fields
+	return fields, parts, nil
 }
 
 func volumeSource(spec string) string {
@@ -761,10 +788,30 @@ func isHostPathLike(source string) bool {
 	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") {
 		return true
 	}
-	if strings.Contains(s, "$") {
+	if strings.Contains(s, "$") || strings.ContainsAny(s, "/\\") {
 		return true
 	}
-	return false
+	return !isValidDockerVolumeName(s)
+}
+
+func isValidDockerVolumeName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && c != '_' && c != '.' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func ensureMountSourceInsideWorkspace(source, workspaceFolder, label string) error {
@@ -1315,13 +1362,16 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved, workspaceFol
 
 	defaultDockerfile := evalSymlinksBestEffort(filepath.Join(dcDirResolved, "Dockerfile"))
 	hasTopDockerFile := false
+	topDockerFilePath := ""
 	if abs, ok := resolveRel(cfg["dockerFile"]); ok {
 		if err := ensureInsideWorkspace(abs, "dockerFile"); err != nil {
 			return err
 		}
 		cfg["dockerFile"] = abs
+		topDockerFilePath = abs
 		hasTopDockerFile = true
 	} else if s, ok := cfg["dockerFile"].(string); ok && strings.TrimSpace(s) != "" {
+		topDockerFilePath = evalSymlinksBestEffort(filepath.Clean(strings.TrimSpace(s)))
 		hasTopDockerFile = true
 	}
 	hasTopContext := false
@@ -1335,7 +1385,11 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved, workspaceFol
 		hasTopContext = true
 	}
 	if hasTopDockerFile && !hasTopContext {
-		cfg["context"] = dcDirResolved
+		defaultCtx := filepath.Dir(topDockerFilePath)
+		if err := ensureInsideWorkspace(defaultCtx, "context (default)"); err != nil {
+			return err
+		}
+		cfg["context"] = defaultCtx
 	} else if hasTopContext && !hasTopDockerFile {
 		if err := ensureInsideWorkspace(defaultDockerfile, "default Dockerfile"); err != nil {
 			return err
@@ -1345,14 +1399,21 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved, workspaceFol
 
 	if buildMap, ok := cfg["build"].(map[string]any); ok {
 		hasBuildDockerFile := false
+		buildDockerFilePath := ""
 		for _, key := range []string{"dockerfile", "dockerFile"} {
 			if abs, ok := resolveRel(buildMap[key]); ok {
 				if err := ensureInsideWorkspace(abs, "build."+key); err != nil {
 					return err
 				}
 				buildMap[key] = abs
+				if buildDockerFilePath == "" {
+					buildDockerFilePath = abs
+				}
 				hasBuildDockerFile = true
 			} else if s, ok := buildMap[key].(string); ok && strings.TrimSpace(s) != "" {
+				if buildDockerFilePath == "" {
+					buildDockerFilePath = evalSymlinksBestEffort(filepath.Clean(strings.TrimSpace(s)))
+				}
 				hasBuildDockerFile = true
 			}
 		}
@@ -1371,9 +1432,21 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved, workspaceFol
 				return err
 			}
 			buildMap["dockerfile"] = defaultDockerfile
+			buildDockerFilePath = defaultDockerfile
 		}
 		if !hasBuildContext {
-			buildMap["context"] = dcDirResolved
+			effectiveDockerFile := buildDockerFilePath
+			if effectiveDockerFile == "" {
+				effectiveDockerFile = topDockerFilePath
+			}
+			if effectiveDockerFile == "" {
+				effectiveDockerFile = defaultDockerfile
+			}
+			defaultCtx := filepath.Dir(effectiveDockerFile)
+			if err := ensureInsideWorkspace(defaultCtx, "build.context (default)"); err != nil {
+				return err
+			}
+			buildMap["context"] = defaultCtx
 		}
 	}
 	return nil
@@ -1510,7 +1583,10 @@ func rebaseMountString(spec, workspaceFolder string) (string, bool) {
 }
 
 func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool) {
-	fields := parseCommaFields(spec)
+	fields, parts, err := parseCommaFields(spec)
+	if err != nil {
+		return spec, false
+	}
 	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
 	source := strings.TrimSpace(fields["source"])
 	if source == "" {
@@ -1526,7 +1602,6 @@ func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool) {
 	if err != nil {
 		return spec, false
 	}
-	parts := strings.Split(spec, ",")
 	changed := false
 	for i, part := range parts {
 		idx := strings.IndexByte(part, '=')
@@ -1542,7 +1617,16 @@ func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool) {
 	if !changed {
 		return spec, false
 	}
-	return strings.Join(parts, ","), true
+	var buf strings.Builder
+	w := csv.NewWriter(&buf)
+	if err := w.Write(parts); err != nil {
+		return spec, false
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return spec, false
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), true
 }
 
 func rebaseVolumeSpec(spec, workspaceFolder string) (string, bool) {

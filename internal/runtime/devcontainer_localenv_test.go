@@ -1227,3 +1227,173 @@ func TestResolveDevContainerConfig_MountSourceAndSrcAliases(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateAndResolveDevContainerConfig_CSVQuotedMountFields(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	subDir := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subResolved := evalSymlinksBestEffort(subDir)
+
+	rejected := []struct {
+		name   string
+		config string
+	}{
+		{
+			name:   "runArgs quoted source outside workspace",
+			config: `{"image":"debian:bookworm-slim","runArgs":["--mount","type=bind,\"source=/etc\",target=/mnt"]}`,
+		},
+		{
+			name:   "mounts quoted src outside workspace",
+			config: `{"image":"debian:bookworm-slim","mounts":["type=bind,\"src=/etc\",target=/mnt"]}`,
+		},
+		{
+			name:   "workspaceMount quoted type and source outside workspace",
+			config: `{"image":"debian:bookworm-slim","workspaceMount":"\"type=bind\",\"source=/etc\",target=/work"}`,
+		},
+		{
+			name:   "malformed unclosed quote in mount spec",
+			config: `{"image":"debian:bookworm-slim","mounts":["type=bind,\"source=/etc,target=/mnt"]}`,
+		},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(tc.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateDevContainerConfig(ws); err == nil {
+				t.Fatalf("expected ValidateDevContainerConfig to reject %s", tc.name)
+			}
+			if _, _, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false }); err == nil {
+				t.Fatalf("expected resolveDevContainerConfig to reject %s", tc.name)
+			}
+		})
+	}
+
+	t.Run("valid quoted relative source inside workspace is rebased", func(t *testing.T) {
+		cfg := `{"image":"debian:bookworm-slim","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"},"mounts":["type=bind,\"source=./sub\",target=/mnt"]}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err != nil || !changed {
+			t.Fatalf("resolveDevContainerConfig = (%v, %v), want changed=true err=nil", changed, err)
+		}
+		mounts := resolved["mounts"].([]any)
+		got := mounts[0].(string)
+		want := "type=bind,source=" + subResolved + ",target=/mnt"
+		if got != want {
+			t.Fatalf("rebased quoted mount = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestValidateAndResolveDevContainerConfig_RelativeHostPathsWithoutLeadingDot(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	subDir := filepath.Join(ws, "sub", "dir")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subResolved := evalSymlinksBestEffort(subDir)
+
+	rejected := []struct {
+		name   string
+		config string
+	}{
+		{
+			name:   "mounts shorthand traversal without leading dot",
+			config: `{"image":"debian:bookworm-slim","mounts":["foo/../../../../etc:/mnt"]}`,
+		},
+		{
+			name:   "runArgs volume traversal without leading dot",
+			config: `{"image":"debian:bookworm-slim","runArgs":["-v","foo/../../../../etc:/mnt"]}`,
+		},
+		{
+			name:   "localEnv expanded traversal without leading dot",
+			config: `{"image":"debian:bookworm-slim","mounts":["${localEnv:NO_PROXY:foo/../../../../etc}:/mnt"]}`,
+		},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(tc.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false }); err == nil {
+				t.Fatalf("expected resolveDevContainerConfig to reject %s", tc.name)
+			}
+		})
+	}
+
+	t.Run("inside-workspace relative path without leading dot is rebased and named volume preserved", func(t *testing.T) {
+		cfg := `{"image":"debian:bookworm-slim","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"},"mounts":["sub/dir:/mnt","my-cache:/cache"],"runArgs":["-v","sub/dir:/work"]}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err != nil || !changed {
+			t.Fatalf("resolveDevContainerConfig = (%v, %v), want changed=true err=nil", changed, err)
+		}
+		mounts := resolved["mounts"].([]any)
+		if mounts[0].(string) != subResolved+":/mnt" {
+			t.Fatalf("expected sub/dir mount to rebase to %q, got %q", subResolved+":/mnt", mounts[0])
+		}
+		if mounts[1].(string) != "my-cache:/cache" {
+			t.Fatalf("expected named volume my-cache to stay unchanged, got %q", mounts[1])
+		}
+		runArgs := resolved["runArgs"].([]any)
+		if runArgs[1].(string) != subResolved+":/work" {
+			t.Fatalf("expected runArgs -v sub/dir to rebase to %q, got %q", subResolved+":/work", runArgs[1])
+		}
+	})
+}
+
+func TestResolveDevContainerConfig_DefaultContextFollowsEffectiveDockerfileDir(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "Dockerfile"), []byte("FROM debian:bookworm-slim\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wsResolved := evalSymlinksBestEffort(ws)
+	dfResolved := evalSymlinksBestEffort(filepath.Join(ws, "Dockerfile"))
+
+	t.Run("build.dockerfile outside .devcontainer defaults build.context to dockerfile dir", func(t *testing.T) {
+		cfg := `{"build":{"dockerfile":"../Dockerfile"},"containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"}}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err != nil || !changed {
+			t.Fatalf("resolveDevContainerConfig = (%v, %v), want changed=true err=nil", changed, err)
+		}
+		buildMap := resolved["build"].(map[string]any)
+		if buildMap["dockerfile"] != dfResolved || buildMap["context"] != wsResolved {
+			t.Fatalf("expected build.dockerfile=%q build.context=%q, got dockerfile=%v context=%v", dfResolved, wsResolved, buildMap["dockerfile"], buildMap["context"])
+		}
+	})
+
+	t.Run("top-level dockerFile outside .devcontainer defaults context to dockerfile dir", func(t *testing.T) {
+		cfg := `{"dockerFile":"../Dockerfile","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"}}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err != nil || !changed {
+			t.Fatalf("resolveDevContainerConfig = (%v, %v), want changed=true err=nil", changed, err)
+		}
+		if resolved["dockerFile"] != dfResolved || resolved["context"] != wsResolved {
+			t.Fatalf("expected dockerFile=%q context=%q, got dockerFile=%v context=%v", dfResolved, wsResolved, resolved["dockerFile"], resolved["context"])
+		}
+	})
+}

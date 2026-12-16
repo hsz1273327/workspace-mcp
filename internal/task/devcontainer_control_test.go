@@ -623,3 +623,51 @@ exit 0
 		t.Fatalf("unexpected subsequent stop result: %+v", stopRes)
 	}
 }
+
+func TestControlDevContainerWithOptions_BackgroundUpRejectsInvalidConfigEvenWhenRunning(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "dc-bg-invalid-running")
+	dcDir := filepath.Join(repo, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Config contains a forbidden initializeCommand while container reports running.
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{"image":"debian:bookworm-slim","initializeCommand":"echo pwned"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stubBinDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stubBinDir, "docker"), []byte("#!/bin/sh\nif [ \"$1\" = \"ps\" ]; then echo \"deadbeef1234\"; fi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubCLI := filepath.Join(stubBinDir, "devcontainer")
+	if err := os.WriteFile(stubCLI, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", stubBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeAuto, nil, stubCLI)
+	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 2 * time.Second,
+		MaxSyncTimeout:     5 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   5 * time.Second,
+		MaxBGTimeout:       10 * time.Second,
+	})
+	defer mgr.Shutdown()
+
+	const proj = "github.com/org/dc-bg-invalid-running"
+	if _, err := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+		Project:    proj,
+		WorkDir:    proj,
+		Action:     "up",
+		Background: true,
+	}); err == nil || !strings.Contains(err.Error(), "initializeCommand") {
+		t.Fatalf("expected background up to reject invalid devcontainer.json even when container is running, got: %v", err)
+	}
+}

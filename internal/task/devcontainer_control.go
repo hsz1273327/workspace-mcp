@@ -252,6 +252,9 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 			if !st.HasConfig {
 				return nil, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", repoRoot)
 			}
+			if err := runtime.ValidateDevContainerConfig(repoRoot); err != nil {
+				return nil, err
+			}
 			if st.Running {
 				m.router.MarkDevContainerTracked(repoRoot)
 				refreshed, refreshErr := m.router.DevContainerStatus(ctx, project, repoRoot)
