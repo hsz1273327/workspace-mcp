@@ -633,9 +633,21 @@ type configLoadMeta struct {
 	explicitDefaultBGWaitTimeout bool
 }
 
+func lookupMapCaseInsensitive(m map[string]any, key string) (any, bool) {
+	if v, ok := m[key]; ok {
+		return v, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
 func extractBGWaitMeta(root map[string]any) configLoadMeta {
 	var meta configLoadMeta
-	execRaw, ok := root["execution"]
+	execRaw, ok := lookupMapCaseInsensitive(root, "execution")
 	if !ok {
 		return meta
 	}
@@ -643,8 +655,8 @@ func extractBGWaitMeta(root map[string]any) configLoadMeta {
 	if !ok {
 		return meta
 	}
-	_, meta.explicitMaxBGWaitTimeout = execMap["max_bg_wait_timeout"]
-	_, meta.explicitDefaultBGWaitTimeout = execMap["default_bg_wait_timeout"]
+	_, meta.explicitMaxBGWaitTimeout = lookupMapCaseInsensitive(execMap, "max_bg_wait_timeout")
+	_, meta.explicitDefaultBGWaitTimeout = lookupMapCaseInsensitive(execMap, "default_bg_wait_timeout")
 	return meta
 }
 

@@ -196,35 +196,35 @@ func TestApplyPatchSecurityBoundaries(t *testing.T) {
 		patch string
 	}{
 		{
-			name: "dotdot traversal",
+			name:  "dotdot traversal",
 			patch: "--- /dev/null\n+++ b/../evil.txt\n@@ -0,0 +1 @@\n+pwn\n",
 		},
 		{
-			name: "absolute path",
+			name:  "absolute path",
 			patch: "--- /dev/null\n+++ /tmp/evil.txt\n@@ -0,0 +1 @@\n+pwn\n",
 		},
 		{
-			name: "dotgit config modify",
+			name:  "dotgit config modify",
 			patch: "--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-[core]\n+[alias]\n",
 		},
 		{
-			name: "dotgit hook create",
+			name:  "dotgit hook create",
 			patch: "--- /dev/null\n+++ b/.git/hooks/pre-commit\n@@ -0,0 +1 @@\n+#!/bin/sh\n",
 		},
 		{
-			name: "uppercase dotgit",
+			name:  "uppercase dotgit",
 			patch: "--- /dev/null\n+++ b/.GIT/evil\n@@ -0,0 +1 @@\n+pwn\n",
 		},
 		{
-			name: "symlink modify",
+			name:  "symlink modify",
 			patch: "--- a/escape-link.txt\n+++ b/escape-link.txt\n@@ -1 +1 @@\n-secret\n+pwned\n",
 		},
 		{
-			name: "dangling symlink create",
+			name:  "dangling symlink create",
 			patch: "--- /dev/null\n+++ b/dangling-link.txt\n@@ -0,0 +1 @@\n+pwned\n",
 		},
 		{
-			name: "symlink parent dir create",
+			name:  "symlink parent dir create",
 			patch: "--- /dev/null\n+++ b/escape-dir/injected.txt\n@@ -0,0 +1 @@\n+pwned\n",
 		},
 	}

@@ -19,17 +19,17 @@ import (
 
 // DispatchSubagentInput is the input schema for the write-capable, always-async dispatch_subagent MCP tool.
 type DispatchSubagentInput struct {
-	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical <host>/<owner>/<repo> project ID; auto-derived from work_dir if omitted"`
-	WorkDir    string `json:"work_dir,omitempty" jsonschema:"Working directory inside an authorized repository using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>/... (defaults to project if omitted)"`
-	Title      string `json:"title,omitempty" jsonschema:"Optional short task label (e.g. '#86 implement dispatch_subagent') included in bg_task(action=list) and completion notifications for self-describing async wake-ups"`
-	Prompt     string `json:"prompt" jsonschema:"Complete task brief / instructions delivered to the sideloaded subagent via stdin"`
-	SessionID  string `json:"session_id,omitempty" jsonschema:"Optional pi session ID to resume/continue an existing subagent session (requires subagent.session_dir)"`
+	Project       string   `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical <host>/<owner>/<repo> project ID; auto-derived from work_dir if omitted"`
+	WorkDir       string   `json:"work_dir,omitempty" jsonschema:"Working directory inside an authorized repository using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>/... (defaults to project if omitted)"`
+	Title         string   `json:"title,omitempty" jsonschema:"Optional short task label (e.g. '#86 implement dispatch_subagent') included in bg_task(action=list) and completion notifications for self-describing async wake-ups"`
+	Prompt        string   `json:"prompt" jsonschema:"Complete task brief / instructions delivered to the sideloaded subagent via stdin"`
+	SessionID     string   `json:"session_id,omitempty" jsonschema:"Optional pi session ID to resume/continue an existing subagent session (requires subagent.session_dir)"`
 	Model         string   `json:"model,omitempty" jsonschema:"Optional model override for this dispatch run"`
 	Provider      string   `json:"provider,omitempty" jsonschema:"Optional provider override for this dispatch run"`
 	Role          string   `json:"role,omitempty" jsonschema:"Named subagent role profile from subagent.roles (e.g. assistant, clerk); required when subagent.roles is configured"`
 	WritablePaths []string `json:"writable_paths,omitempty" jsonschema:"Optional relative path/glob write allowlist override (only permitted when the role sets allow_write_override=true)"`
 	ExecMode      string   `json:"exec_mode,omitempty" jsonschema:"Optional execution mode override: subagent (default) or devcontainer (routes build/test commands through control-plane DevContainer bridge)"`
-	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for large multi-file tasks."`
+	TimeoutSec    int      `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for large multi-file tasks."`
 }
 
 func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
@@ -136,11 +136,11 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 		}
 
 		var (
-			prepCmd        *subagent.PreparedCommand
-			bridge         *task.SubagentExecBridge
-			snapshot       *subagent.WorkspaceSnapshot
-			policyOnce     sync.Once
-			policyFooter   string
+			prepCmd      *subagent.PreparedCommand
+			bridge       *task.SubagentExecBridge
+			snapshot     *subagent.WorkspaceSnapshot
+			policyOnce   sync.Once
+			policyFooter string
 		)
 		enforceRolePolicy := func() string {
 			policyOnce.Do(func() {

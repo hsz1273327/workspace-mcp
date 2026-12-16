@@ -295,4 +295,14 @@ auth:
 		t.Fatalf("unexpected clamped timeouts for 1s write_timeout: default=%v max=%v",
 			cfg1s.Execution.DefaultBGWaitTimeout.Duration, cfg1s.Execution.MaxBGWaitTimeout.Duration)
 	}
+
+	// Mixed-case JSON config with explicit Max_BG_Wait_Timeout >= write_timeout must still fail closed.
+	pJSON := filepath.Join(dir, "mixed-case.json")
+	rawJSON := `{"Server":{"Write_Timeout":"45s"},"Workspace":{"Root":` + `"` + strings.ReplaceAll(wsRoot, `\`, `\\`) + `"` + `},"Auth":{"Local_Dev_Bypass":true},"Execution":{"Max_BG_Wait_Timeout":"60s"}}`
+	if err := os.WriteFile(pJSON, []byte(rawJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(pJSON); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {
+		t.Fatalf("expected mixed-case JSON explicit Max_BG_Wait_Timeout >= write_timeout to fail closed, got: %v", err)
+	}
 }

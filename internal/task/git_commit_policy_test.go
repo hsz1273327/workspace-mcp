@@ -243,3 +243,42 @@ func TestGitCommitPolicyDocBranchIsolationAndBranchPrefix(t *testing.T) {
 		t.Fatalf("expected code hardening commit on review/* branch to succeed, err=%v res=%+v", err, res)
 	}
 }
+
+func TestGitCommitPolicyShortFlagParsing(t *testing.T) {
+	mgr, repoDir, proj := initPolicyTestRepo(t, GitCommitPolicy{
+		Enabled:            true,
+		PublicSurfaceGlobs: []string{"internal/config/**"},
+	})
+	ctx := context.Background()
+
+	// Short-flag cluster parsing: -am "README.md" and -mchange must not spoof docs changes, and -Ffile must be read.
+	if err := os.WriteFile(filepath.Join(repoDir, "internal", "config", "cfg.go"), []byte("package config\n// changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "internal/config/cfg.go"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// -mchange contains 'a' after -m, so it must NOT trigger --all and pick up unstaged README.md.
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-mchange"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "Docs-Reviewed") {
+		t.Fatalf("expected -mchange not to trigger --all and be blocked for missing docs/trailer, got: %v", err)
+	}
+	// Reset README.md so it is unmodified; -am "README.md" must NOT treat message "README.md" as a pathspec.
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"checkout", "--", "README.md"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-am", "README.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "Docs-Reviewed") {
+		t.Fatalf("expected -am 'README.md' not to spoof doc pathspec, got: %v", err)
+	}
+	// Attached -Ffile must be parsed for Docs-Reviewed trailer.
+	msgFile := filepath.Join(repoDir, "msg.txt")
+	if err := os.WriteFile(msgFile, []byte("feat(config): update\n\nDocs-Reviewed: no-change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-Fmsg.txt"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected attached -Fmsg.txt with Docs-Reviewed trailer to succeed, err=%v res=%+v", err, res)
+	}
+	_ = os.Remove(msgFile)
+}

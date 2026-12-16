@@ -43,9 +43,9 @@ func NewOutputProcessor(logDir string, maxInlineBytes int, redactKeys []string) 
 		}
 	}
 	return &OutputProcessor{
-		logDir:           strings.TrimSpace(logDir),
-		maxInlineBytes:   maxInlineBytes,
-		redactKeys:       upperKeys,
+		logDir:         strings.TrimSpace(logDir),
+		maxInlineBytes: maxInlineBytes,
+		redactKeys:     upperKeys,
 		exactRedactNames: map[string]struct{}{
 			"DOCKER_AUTH_CONFIG": {},
 		},

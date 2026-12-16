@@ -37,10 +37,10 @@ func TestStartExternalBGRejectsDuringActiveLifecycleR19(t *testing.T) {
 
 	prepared := false
 	_, err = mgr.StartExternalBG(ExternalBGOptions{
-		IDPrefix: "sub",
-		Project:  "github.com/acme/demo",
-		RepoRoot: repoRoot,
-		WorkDir:  repoRoot,
+		IDPrefix:     "sub",
+		Project:      "github.com/acme/demo",
+		RepoRoot:     repoRoot,
+		WorkDir:      repoRoot,
 		CommandLabel: "test-external",
 		Prepare: func(ctx context.Context) (*exec.Cmd, func(), error) {
 			prepared = true

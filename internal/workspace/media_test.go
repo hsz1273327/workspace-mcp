@@ -41,7 +41,7 @@ func TestValidateAudioBytesMagicDetection(t *testing.T) {
 		[]byte("<html><script>alert(1)</script></html>"),
 		[]byte("<svg xmlns='http://www.w3.org/2000/svg'/>"),
 		[]byte("plain text notes"),
-		[]byte{0xFF, 0xD8, 0xFF, 0xE0}, // JPEG should not match audio
+		{0xFF, 0xD8, 0xFF, 0xE0}, // JPEG should not match audio
 	} {
 		if _, err := ValidateAudioBytes("bad", bad); err == nil {
 			t.Fatalf("expected ValidateAudioBytes to reject %x", bad)

@@ -188,15 +188,16 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	if err != nil {
 		return fmt.Errorf("git commit policy gate: list staged files: %w", err)
 	}
-	if commitHasAllFlag(commitArgs) {
+	parsedCommit := parseGitCommitArgs(commitArgs)
+	if parsedCommit.hasAll {
 		modified, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
 		if modErr == nil {
 			stagedFiles = mergeUniqueSorted(stagedFiles, modified)
 		}
 	}
-	if pathspecs := extractCommitPathspecs(commitArgs); len(pathspecs) > 0 {
+	if pathspecs := parsedCommit.pathspecs; len(pathspecs) > 0 {
 		diffArgs := append([]string{"diff", "--name-only", "-z", "HEAD", "--"}, pathspecs...)
-		if psFiles, psErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, diffArgs); psErr == nil && len(psFiles) > 0 {
+		if psFiles, psErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, diffArgs); psErr == nil {
 			stagedFiles = mergeUniqueSorted(stagedFiles, psFiles)
 		} else {
 			// Fallback: resolve explicit pathspecs directly relative to repoRoot (e.g. unborn HEAD).
@@ -354,23 +355,6 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	return strings.TrimSpace(string(revOut)), nil
 }
 
-func commitHasAllFlag(commitArgs []string) bool {
-	for _, arg := range commitArgs {
-		if arg == "--" {
-			break
-		}
-		if arg == "--all" {
-			return true
-		}
-		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
-			if strings.ContainsRune(arg[1:], 'a') {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func mergeUniqueSorted(a, b []string) []string {
 	set := make(map[string]struct{}, len(a)+len(b))
 	for _, s := range a {
@@ -475,33 +459,12 @@ func checkTopRelativeMarkdownLinks(root *os.Root, relPath string, stagedSet map[
 }
 
 func extractCommitMessage(root *os.Root, commitArgs []string) string {
-	var parts []string
-	for i := 0; i < len(commitArgs); i++ {
-		arg := commitArgs[i]
-		if arg == "--" {
-			break
-		}
-		switch {
-		case arg == "-m" || arg == "--message":
-			if i+1 < len(commitArgs) {
-				parts = append(parts, commitArgs[i+1])
-				i++
-			}
-		case strings.HasPrefix(arg, "--message="):
-			parts = append(parts, strings.TrimPrefix(arg, "--message="))
-		case strings.HasPrefix(arg, "-m") && len(arg) > 2:
-			parts = append(parts, arg[2:])
-		case arg == "-F" || arg == "--file":
-			if i+1 < len(commitArgs) {
-				if content := readCommitMsgFile(root, commitArgs[i+1]); content != "" {
-					parts = append(parts, content)
-				}
-				i++
-			}
-		case strings.HasPrefix(arg, "--file="):
-			if content := readCommitMsgFile(root, strings.TrimPrefix(arg, "--file=")); content != "" {
-				parts = append(parts, content)
-			}
+	parsed := parseGitCommitArgs(commitArgs)
+	parts := make([]string, 0, len(parsed.msgParts)+len(parsed.msgFiles))
+	parts = append(parts, parsed.msgParts...)
+	for _, f := range parsed.msgFiles {
+		if content := readCommitMsgFile(root, f); content != "" {
+			parts = append(parts, content)
 		}
 	}
 	return strings.Join(parts, "\n")
@@ -685,17 +648,21 @@ func commitHasPathspecFromFile(commitArgs []string) bool {
 	return false
 }
 
-// extractCommitPathspecs returns positional pathspec arguments passed to `git commit`
-// (e.g. `git commit -m "msg" README.md` or `git commit -m "msg" -- docs/a.md`), which
-// commit working-tree modifications directly without staging them in the index.
-func extractCommitPathspecs(commitArgs []string) []string {
-	var out []string
+type parsedGitCommitArgs struct {
+	hasAll    bool
+	pathspecs []string
+	msgParts  []string
+	msgFiles  []string
+}
+
+func parseGitCommitArgs(commitArgs []string) parsedGitCommitArgs {
+	var out parsedGitCommitArgs
 	afterDoubleDash := false
 	for i := 0; i < len(commitArgs); i++ {
 		arg := commitArgs[i]
 		if afterDoubleDash {
 			if strings.TrimSpace(arg) != "" {
-				out = append(out, arg)
+				out.pathspecs = append(out.pathspecs, arg)
 			}
 			continue
 		}
@@ -703,19 +670,66 @@ func extractCommitPathspecs(commitArgs []string) []string {
 			afterDoubleDash = true
 			continue
 		}
-		if strings.HasPrefix(arg, "-") {
-			// Skip the value of flags that consume the next separate argument.
-			switch arg {
-			case "-m", "--message", "-F", "--file", "-C", "--reuse-message",
-				"-c", "--reedit-message", "-t", "--template", "--author",
+		if strings.HasPrefix(arg, "--") {
+			flagName, eqVal, hasEq := strings.Cut(arg, "=")
+			switch flagName {
+			case "--all":
+				out.hasAll = true
+			case "--message":
+				if hasEq {
+					out.msgParts = append(out.msgParts, eqVal)
+				} else if i+1 < len(commitArgs) {
+					i++
+					out.msgParts = append(out.msgParts, commitArgs[i])
+				}
+			case "--file":
+				if hasEq {
+					out.msgFiles = append(out.msgFiles, eqVal)
+				} else if i+1 < len(commitArgs) {
+					i++
+					out.msgFiles = append(out.msgFiles, commitArgs[i])
+				}
+			case "--reuse-message", "--reedit-message", "--template", "--author",
 				"--date", "--cleanup", "--fixup", "--squash", "--trailer",
-				"--pathspec-from-file":
-				i++
+				"--pathspec-from-file", "--gpg-sign", "--untracked-files":
+				if !hasEq && i+1 < len(commitArgs) {
+					i++
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'a':
+					out.hasAll = true
+				case 'm':
+					if j+1 < len(arg) {
+						out.msgParts = append(out.msgParts, arg[j+1:])
+					} else if i+1 < len(commitArgs) {
+						i++
+						out.msgParts = append(out.msgParts, commitArgs[i])
+					}
+					j = len(arg) // rest of token is message value
+				case 'F':
+					if j+1 < len(arg) {
+						out.msgFiles = append(out.msgFiles, arg[j+1:])
+					} else if i+1 < len(commitArgs) {
+						i++
+						out.msgFiles = append(out.msgFiles, commitArgs[i])
+					}
+					j = len(arg) // rest of token is file value
+				case 'C', 'c', 't', 'S', 'u':
+					if j+1 == len(arg) && i+1 < len(commitArgs) {
+						i++
+					}
+					j = len(arg) // rest of token is option value
+				}
 			}
 			continue
 		}
 		if strings.TrimSpace(arg) != "" {
-			out = append(out, arg)
+			out.pathspecs = append(out.pathspecs, arg)
 		}
 	}
 	return out

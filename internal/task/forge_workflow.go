@@ -1202,18 +1202,19 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	if !wf.PRGateEnabled {
 		return nil
 	}
-	isPRMutate, subAction := detectPRCreateOrMerge(cli, args)
-	if !isPRMutate {
+	parsed := parseForgePRGateCommand(cli, args)
+	if !parsed.IsPRMutate {
 		return nil
 	}
+	subAction := parsed.SubAction
+	expectedHost := strings.ToLower(strings.SplitN(strings.TrimSpace(project), "/", 2)[0])
 
 	// Reject cross-repository --repo / -R overrides (checking EVERY occurrence so
 	// duplicate flag shadowing like `-R org/demo -R other/repo` cannot bypass the gate).
-	if repoFlags := extractAllFlagValues(args, "--repo", "-R"); len(repoFlags) > 0 {
+	if len(parsed.RepoFlags) > 0 {
 		owner, repo, splitErr := splitOwnerRepo(project)
 		expectedSlug := strings.ToLower(owner + "/" + repo)
-		expectedHost := strings.ToLower(strings.SplitN(strings.TrimSpace(project), "/", 2)[0])
-		for _, rawFlag := range repoFlags {
+		for _, rawFlag := range parsed.RepoFlags {
 			repoFlag := strings.TrimSpace(rawFlag)
 			if repoFlag == "" {
 				continue
@@ -1221,6 +1222,19 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 			flagHost, flagSlug, ok := parseForgeRepoFlag(repoFlag)
 			if !ok || splitErr != nil || flagSlug != expectedSlug || (flagHost != "" && flagHost != expectedHost) {
 				return fmt.Errorf("forge workflow PR gate blocked cross-repository `%s %s --repo %s`: run inside the target repository work_dir instead", cli, subAction, repoFlag)
+			}
+		}
+	}
+	for _, rawHost := range parsed.HostFlags {
+		hostVal := strings.ToLower(strings.TrimSpace(rawHost))
+		if hostVal != "" && hostVal != expectedHost {
+			return fmt.Errorf("forge workflow PR gate blocked cross-host `%s %s --hostname %s`: run inside the target repository work_dir instead", cli, subAction, rawHost)
+		}
+	}
+	for _, rawLogin := range parsed.LoginFlags {
+		if strings.TrimSpace(rawLogin) != "" {
+			if creds := m.controlCredentials(); creds != nil && creds.teaConfigured {
+				return fmt.Errorf("forge workflow PR gate blocked `%s %s --login %s`: explicit login overrides are not permitted on PR mutations", cli, subAction, rawLogin)
 			}
 		}
 	}
@@ -1239,12 +1253,9 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	// Extract PR body/title for Closes #N link.
 	// Note: Only administrator-configured exempt_prefixes may bypass the PR gate;
 	// untrusted PR body trailers are never trusted to self-exempt.
-	bodyText := extractFlagValue(args, "--body", "-b", "--description", "-d")
-
-	issueNum := extractLinkedIssueNumber(bodyText)
+	issueNum := extractLinkedIssueNumber(parsed.BodyText)
 	if issueNum == 0 {
-		titleText := extractFlagValue(args, "--title", "-t")
-		issueNum = extractLinkedIssueNumber(titleText)
+		issueNum = extractLinkedIssueNumber(parsed.TitleText)
 	}
 	if issueNum == 0 {
 		return fmt.Errorf("forge workflow PR gate blocked `%s %s`: PR must link an issue (e.g. 'Closes #<number>') or specify an exempt branch prefix", cli, subAction)
@@ -1317,29 +1328,98 @@ func parseForgeRepoFlag(rawFlag string) (host, slug string, ok bool) {
 	}
 }
 
-func forgeFlagConsumesNextArg(arg string) bool {
-	switch arg {
-	case "-R", "--repo", "-l", "--login",
-		"--hostname", "--config",
-		"-b", "--body", "-F", "--body-file",
-		"-t", "--title", "-d", "--description",
-		"-B", "--base", "-H", "--head",
-		"-a", "--assignee", "-r", "--reviewer",
-		"--label", "-m", "--milestone", "-p", "--project",
-		"--template", "-o", "--output",
-		"--match-head-commit", "--subject", "--author-email":
-		return true
-	default:
-		return false
-	}
+type forgePRGateParsed struct {
+	IsPRMutate bool
+	SubAction  string
+	RepoFlags  []string
+	HostFlags  []string
+	LoginFlags []string
+	BodyText   string
+	TitleText  string
 }
 
-func detectPRCreateOrMerge(cli string, args []string) (bool, string) {
+func forgePRGateConsumesValue(cli, subCmd string, beforeSubcmd bool, flagName string) bool {
+	if beforeSubcmd {
+		switch cli {
+		case "gh":
+			return flagName == "-R" || flagName == "--repo" || flagName == "-H" || flagName == "--hostname"
+		case "tea":
+			return flagName == "-l" || flagName == "--login" || flagName == "-r" || flagName == "--repo" || flagName == "-o" || flagName == "--output" || flagName == "--config"
+		}
+		return false
+	}
+	if cli == "gh" {
+		switch flagName {
+		case "-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--title":
+			return true
+		}
+		if subCmd == "pr merge" {
+			switch flagName {
+			case "--match-head-commit", "--subject", "-A", "--author-email":
+				return true
+			}
+			return false
+		}
+		// gh pr create (or flags between "pr" and sub-action)
+		switch flagName {
+		case "-B", "--base", "-H", "--head", "-a", "--assignee", "-r", "--reviewer",
+			"-l", "--label", "-m", "--milestone", "-p", "--project", "-T", "--template":
+			return true
+		}
+		return false
+	}
+	if cli == "tea" {
+		switch flagName {
+		case "-l", "--login", "-r", "--repo", "-o", "--output", "--config",
+			"-t", "--title", "-d", "--description", "-b", "--base", "-H", "--head",
+			"-a", "--assignees", "--labels", "-m", "--milestone", "--style", "--message":
+			return true
+		}
+	}
+	return false
+}
+
+func parseForgePRGateCommand(cli string, args []string) forgePRGateParsed {
+	var out forgePRGateParsed
 	if len(args) < 2 {
-		return false, ""
+		return out
 	}
 	var positionals []string
 	afterDoubleDash := false
+	recordFlag := func(flagName, val string, beforeSubcmd bool) {
+		switch cli {
+		case "gh":
+			switch flagName {
+			case "--repo", "-R":
+				out.RepoFlags = append(out.RepoFlags, val)
+			case "--hostname":
+				out.HostFlags = append(out.HostFlags, val)
+			case "-H":
+				if beforeSubcmd {
+					out.HostFlags = append(out.HostFlags, val)
+				}
+			case "--body", "-b":
+				out.BodyText = val
+			case "--title", "-t":
+				out.TitleText = val
+			}
+		case "tea":
+			switch flagName {
+			case "--repo", "-r":
+				out.RepoFlags = append(out.RepoFlags, val)
+			case "--login":
+				out.LoginFlags = append(out.LoginFlags, val)
+			case "-l":
+				if beforeSubcmd {
+					out.LoginFlags = append(out.LoginFlags, val)
+				}
+			case "--description", "-d", "--body", "-b":
+				out.BodyText = val
+			case "--title", "-t":
+				out.TitleText = val
+			}
+		}
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterDoubleDash {
@@ -1348,11 +1428,37 @@ func detectPRCreateOrMerge(cli string, args []string) (bool, string) {
 				continue
 			}
 			if arg == "--help" || arg == "-h" {
-				return false, ""
+				return forgePRGateParsed{}
 			}
 			if strings.HasPrefix(arg, "-") {
-				if !strings.Contains(arg, "=") && forgeFlagConsumesNextArg(arg) {
-					i++ // skip the value of this flag so values like `--body -h` cannot spoof help
+				beforeSubcmd := len(positionals) == 0
+				subCmd := ""
+				if len(positionals) >= 2 {
+					subCmd = strings.ToLower(strings.TrimSpace(positionals[0])) + " " + strings.ToLower(strings.TrimSpace(positionals[1]))
+				}
+				if strings.HasPrefix(arg, "--") {
+					flagName, eqVal, hasEq := strings.Cut(arg, "=")
+					if hasEq {
+						recordFlag(flagName, eqVal, beforeSubcmd)
+					} else if forgePRGateConsumesValue(cli, subCmd, beforeSubcmd, flagName) && i+1 < len(args) {
+						i++
+						recordFlag(flagName, args[i], beforeSubcmd)
+					}
+				} else if len(arg) >= 2 {
+					for j := 1; j < len(arg); j++ {
+						sf := "-" + string(arg[j])
+						if forgePRGateConsumesValue(cli, subCmd, beforeSubcmd, sf) {
+							var val string
+							if j+1 < len(arg) {
+								val = arg[j+1:]
+							} else if i+1 < len(args) {
+								i++
+								val = args[i]
+							}
+							recordFlag(sf, val, beforeSubcmd)
+							break
+						}
+					}
 				}
 				continue
 			}
@@ -1360,68 +1466,23 @@ func detectPRCreateOrMerge(cli string, args []string) (bool, string) {
 		positionals = append(positionals, arg)
 	}
 	if len(positionals) < 2 {
-		return false, ""
+		return out
 	}
 	first := strings.ToLower(strings.TrimSpace(positionals[0]))
 	second := strings.ToLower(strings.TrimSpace(positionals[1]))
 	if cli == "gh" && first == "pr" && (second == "create" || second == "merge") {
-		return true, "pr " + second
+		out.IsPRMutate = true
+		out.SubAction = "pr " + second
+	} else if cli == "tea" && (first == "pulls" || first == "pr") && (second == "create" || second == "merge") {
+		out.IsPRMutate = true
+		out.SubAction = first + " " + second
 	}
-	if cli == "tea" && (first == "pulls" || first == "pr") && (second == "create" || second == "merge") {
-		return true, first + " " + second
-	}
-	return false, ""
+	return out
 }
 
-// extractAllFlagValues returns every value supplied for any of names in args (respecting
-// `--`, `=`, compact short flags like `-Rother/repo`, and skipping unrelated flag values).
-func extractAllFlagValues(args []string, names ...string) []string {
-	var values []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-		matched := false
-		for _, name := range names {
-			if arg == name && i+1 < len(args) {
-				values = append(values, args[i+1])
-				i++
-				matched = true
-				break
-			}
-			if strings.HasPrefix(arg, name+"=") {
-				values = append(values, strings.TrimPrefix(arg, name+"="))
-				matched = true
-				break
-			}
-			// Support compact short flags such as `-Rother/repo` or `-bCloses #42`.
-			if len(name) == 2 && strings.HasPrefix(name, "-") && !strings.HasPrefix(name, "--") &&
-				strings.HasPrefix(arg, name) && len(arg) > 2 {
-				values = append(values, strings.TrimPrefix(arg, name))
-				matched = true
-				break
-			}
-		}
-		if matched {
-			continue
-		}
-		// Skip the value of unrelated value-taking flags so e.g. `--title -R` is not misparsed.
-		if strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=") && forgeFlagConsumesNextArg(arg) {
-			i++
-		}
-	}
-	return values
-}
-
-// extractFlagValue returns the last effective value for any of names (matching pflag/cobra
-// last-wins semantics so duplicate flags like `--body "Closes #42" --body "no link"` cannot spoof).
-func extractFlagValue(args []string, names ...string) string {
-	vals := extractAllFlagValues(args, names...)
-	if len(vals) == 0 {
-		return ""
-	}
-	return vals[len(vals)-1]
+func detectPRCreateOrMerge(cli string, args []string) (bool, string) {
+	parsed := parseForgePRGateCommand(cli, args)
+	return parsed.IsPRMutate, parsed.SubAction
 }
 
 func extractLinkedIssueNumber(text string) int {

@@ -843,4 +843,32 @@ func TestForgeWorkflowPRGateGlobalFlagsCrossHostAndDirtyDocs(t *testing.T) {
 	if res.EvidenceSource != EvidenceSourceControlPlane {
 		t.Fatalf("expected control_plane evidence source, got %q", res.EvidenceSource)
 	}
+
+	// 4. CLI-aware PR gate flag parsing: boolean -d/-m must not swallow -R/--body, and --hostname/-r/--login must be enforced.
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "-d", "-R", "org/other", "--body", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
+		t.Fatalf("expected gh pr create -d -R org/other to be blocked, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "merge", "-m", "-R", "org/other", "--body", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
+		t.Fatalf("expected gh pr merge -m -R org/other to be blocked, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"--hostname", "other.example", "-R", "org/gatedemo", "pr", "create", "--body", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-host") {
+		t.Fatalf("expected gh --hostname other.example to be blocked, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "tea", []string{"-r", "org/other", "pulls", "create", "--description", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
+		t.Fatalf("expected tea -r org/other to be blocked, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "tea", []string{"--login", "other", "pulls", "create", "--description", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected tea --login other without issue link to be blocked by PR gate, got: %v", err)
+	}
+	// Boolean -d on gh pr create must NOT swallow --body (verified after issue #1 is checked).
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "-d", "--body", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "unchecked:") {
+		t.Fatalf("expected gh pr create -d --body 'Closes #1' to inspect issue #1 (not falsely block missing issue link), got: %v", err)
+	}
+	// When tea credentials are configured, explicit --login overrides on PR mutations must be blocked.
+	mgr.mu.Lock()
+	mgr.credentials = &ControlCredentials{teaConfigured: true}
+	mgr.mu.Unlock()
+	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "tea", []string{"--login", "other", "pulls", "create", "--description", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "explicit login overrides") {
+		t.Fatalf("expected tea --login other to be blocked when teaConfigured=true, got: %v", err)
+	}
 }
