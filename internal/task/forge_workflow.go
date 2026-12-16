@@ -752,6 +752,9 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 			if err := validateSafeSingleLineArg(t, "label"); err != nil {
 				return nil, err
 			}
+			if platform == ForgePlatformGitea && strings.Contains(t, ",") {
+				return nil, fmt.Errorf("invalid label %q: Gitea comma-separated --labels flag does not support commas inside a label name", t)
+			}
 			cleanLabels = append(cleanLabels, t)
 		}
 	}
@@ -984,7 +987,8 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			if err != nil {
 				return "", "", err
 			}
-			return "docs-verified:" + cleanEV, EvidenceSourceControlPlane, nil
+			ev := "docs-verified:" + cleanEV
+			return ev, classifyEvidenceSource(ev), nil
 		}
 		return "docs-verified", EvidenceSourceControlPlane, nil
 
@@ -1134,19 +1138,22 @@ func parseForgeIssueBody(raw string) (string, error) {
 		Body        *string `json:"body"`
 		Description *string `json:"description"`
 	}
-	extract := func(p issuePayload) string {
+	extract := func(p issuePayload) (string, bool) {
 		if p.Body != nil {
-			return *p.Body
+			return *p.Body, true
 		}
 		if p.Description != nil {
-			return *p.Description
+			return *p.Description, true
 		}
-		return ""
+		return "", false
 	}
 	var payload issuePayload
 	firstErr := json.Unmarshal([]byte(trimmed), &payload)
 	if firstErr == nil {
-		return extract(payload), nil
+		if body, ok := extract(payload); ok {
+			return body, nil
+		}
+		firstErr = errors.New("issue JSON payload missing body/description field")
 	}
 	offset := 0
 	for offset < len(trimmed) {
@@ -1165,7 +1172,9 @@ func parseForgeIssueBody(raw string) (string, error) {
 			dec := json.NewDecoder(strings.NewReader(trimmed[offset+leadingWS:]))
 			var candidate issuePayload
 			if err := dec.Decode(&candidate); err == nil {
-				return extract(candidate), nil
+				if body, ok := extract(candidate); ok {
+					return body, nil
+				}
 			}
 		}
 		offset = nextOffset

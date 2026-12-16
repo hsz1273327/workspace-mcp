@@ -628,3 +628,100 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 		t.Fatalf("expected strict PR gate to block external evidence, got: %v", err)
 	}
 }
+
+func TestForgeWorkflowDocsEvidenceClassificationAndGiteaCreateLabels(t *testing.T) {
+	root := t.TempDir()
+	giteaProj := "git.realmoss.top/org/demo"
+	giteaDir := filepath.Join(root, filepath.FromSlash(giteaProj))
+	if err := os.MkdirAll(giteaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ghProj := "github.com/org/docsdemo"
+	ghDir := filepath.Join(root, filepath.FromSlash(ghProj))
+	if err := os.MkdirAll(ghDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ghDir, "app.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, gitArgs := range [][]string{
+		{"init"}, {"config", "user.email", "test@example.com"}, {"config", "user.name", "Tester"},
+		{"add", "app.go"}, {"commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", gitArgs...)
+		cmd.Dir = ghDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", gitArgs, err, string(out))
+		}
+	}
+
+	stateFile := filepath.Join(t.TempDir(), "issue.md")
+	initialBody := "## Checkpoints\n- [ ] [docs] Sync bilingual docs\n"
+	if err := os.WriteFile(stateFile, []byte(initialBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	ghScript := "#!/bin/sh\nset -eu\n" +
+		"if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"view\" ]; then\n" +
+		"  python3 -c 'import json,sys; print(json.dumps({\"body\": open(sys.argv[1]).read()}))' " + stateFile + "\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"edit\" ]; then\n" +
+		"  shift 3\n" +
+		"  while [ $# -gt 0 ]; do\n" +
+		"    if [ \"$1\" = \"--body\" ]; then printf '%s' \"$2\" > " + stateFile + "; exit 0; fi\n" +
+		"    shift\n" +
+		"  done\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"echo ok\n"
+	if err := os.WriteFile(filepath.Join(fakeBin, "gh"), []byte(ghScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(root, []string{giteaProj, ghProj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := DefaultControlCLIPolicy()
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 65536, nil), Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+		ControlCLI:         cp,
+	})
+	ctx := context.Background()
+
+	// [docs] evidence_id carrying an [external] marker must report consistent EvidenceSource with Gate.
+	res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "check_item",
+		WorkDir:     ghProj,
+		IssueNumber: 7,
+		ItemIndex:   1,
+		EvidenceID:  "2026-05-01 [external]",
+	})
+	if err != nil {
+		t.Fatalf("check_item [docs] failed: %v", err)
+	}
+	if res.EvidenceSource != EvidenceSourceExternal || len(res.Gate.ExternalEvidence) != 1 {
+		t.Fatalf("expected [docs] external marker classification parity, got source=%q gate=%+v", res.EvidenceSource, res.Gate)
+	}
+
+	// Gitea create_issue must reject commas inside a label name (matching list_issues).
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:     "create_issue",
+		WorkDir:    giteaProj,
+		Title:      "Test comma label",
+		Background: "Validate Gitea comma-label rejection",
+		Scope:      "Unit test",
+		Checkpoints: []WorkflowCheckpointInput{
+			{Kind: "test", Text: "Run unit tests"},
+		},
+		Labels: []string{"bug,p1"},
+	}); err == nil || !strings.Contains(err.Error(), "comma") {
+		t.Fatalf("expected Gitea create_issue comma-label rejection, got: %v", err)
+	}
+}

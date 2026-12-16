@@ -356,6 +356,15 @@ func TestUnmarshalForgeJSONArrayEdgeCases(t *testing.T) {
 	if _, err := parseForgeIssueBody("not json at all"); err == nil {
 		t.Fatal("expected non-JSON issue body output to return error")
 	}
+	if _, err := parseForgeIssueBody(`{}`); err == nil {
+		t.Fatal("expected empty JSON object without body/description to return error")
+	}
+	if _, err := parseForgeIssueBody(`{"message":"Not Found"}`); err == nil {
+		t.Fatal("expected error JSON object without body/description to return error")
+	}
+	if _, err := parseForgeIssueBody(`null`); err == nil {
+		t.Fatal("expected JSON null to return error")
+	}
 }
 
 func TestForgeWorkflowTruncatedOutputHandling(t *testing.T) {

@@ -648,14 +648,19 @@ func extractBGWaitMeta(root map[string]any) configLoadMeta {
 	return meta
 }
 
+// bgWaitWriteTimeoutMargin reserves headroom between max_bg_wait_timeout and
+// server.write_timeout for WaitBG progress shutdown grace (250ms) and HTTP
+// response serialization.
+const bgWaitWriteTimeoutMargin = time.Second
+
 // clampDerivedBGWaitDefaults preserves backward compatibility for existing configs
 // that set server.write_timeout <= 60s without explicitly configuring bg_wait timeouts.
 func clampDerivedBGWaitDefaults(cfg *Config, meta configLoadMeta) {
 	if cfg.Server.WriteTimeout.Duration <= 0 || meta.explicitMaxBGWaitTimeout {
 		return
 	}
-	if cfg.Execution.MaxBGWaitTimeout.Duration >= cfg.Server.WriteTimeout.Duration {
-		clamped := cfg.Server.WriteTimeout.Duration - time.Second
+	if cfg.Execution.MaxBGWaitTimeout.Duration+bgWaitWriteTimeoutMargin > cfg.Server.WriteTimeout.Duration {
+		clamped := cfg.Server.WriteTimeout.Duration - bgWaitWriteTimeoutMargin
 		if clamped <= 0 {
 			clamped = cfg.Server.WriteTimeout.Duration / 2
 		}
@@ -1413,8 +1418,8 @@ func (c *Config) Validate() error {
 	if c.Execution.DefaultBGWaitTimeout.Duration > c.Execution.MaxBGWaitTimeout.Duration {
 		return errors.New("execution.default_bg_wait_timeout cannot exceed execution.max_bg_wait_timeout")
 	}
-	if c.Server.WriteTimeout.Duration > 0 && c.Execution.MaxBGWaitTimeout.Duration >= c.Server.WriteTimeout.Duration {
-		return errors.New("execution.max_bg_wait_timeout must be less than server.write_timeout")
+	if c.Server.WriteTimeout.Duration > 0 && c.Execution.MaxBGWaitTimeout.Duration+bgWaitWriteTimeoutMargin > c.Server.WriteTimeout.Duration {
+		return fmt.Errorf("execution.max_bg_wait_timeout must leave at least %s margin below server.write_timeout", bgWaitWriteTimeoutMargin)
 	}
 	if c.Execution.BGWaitProgressInterval.Duration < 100*time.Millisecond {
 		return errors.New("execution.bg_wait_progress_interval must be at least 100ms")

@@ -69,12 +69,26 @@ func TestBGWaitTimeoutConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("expected valid per-client max_bg_wait_timeout to pass, got: %v", err)
 	}
 
-	// Global max_bg_wait_timeout must be strictly less than positive server.write_timeout.
+	// Global max_bg_wait_timeout must leave at least 1s margin below positive server.write_timeout.
 	c = validBase()
 	c.Server.WriteTimeout = Duration{Duration: 60 * time.Second}
 	c.Execution.MaxBGWaitTimeout = Duration{Duration: 60 * time.Second}
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {
 		t.Fatalf("expected error when max_bg_wait_timeout >= server.write_timeout, got: %v", err)
+	}
+
+	c = validBase()
+	c.Server.WriteTimeout = Duration{Duration: 60 * time.Second}
+	c.Execution.MaxBGWaitTimeout = Duration{Duration: 59*time.Second + 900*time.Millisecond}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {
+		t.Fatalf("expected error when max_bg_wait_timeout leaves less than 1s margin below server.write_timeout, got: %v", err)
+	}
+
+	c = validBase()
+	c.Server.WriteTimeout = Duration{Duration: 60 * time.Second}
+	c.Execution.MaxBGWaitTimeout = Duration{Duration: 59 * time.Second}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected max_bg_wait_timeout with 1s margin below server.write_timeout to pass, got: %v", err)
 	}
 
 	c = validBase()
