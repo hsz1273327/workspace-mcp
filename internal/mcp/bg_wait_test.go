@@ -218,6 +218,56 @@ func TestBGTaskWaitProgressNotificationAndPerClientTimeout(t *testing.T) {
 	if err != nil || overflowRes.IsError {
 		t.Fatalf("CallTool(bg_task huge wait_timeout_sec) failed: res=%+v err=%v", overflowRes, err)
 	}
+
+	// Omitted wait_timeout_sec without progressToken must still be bounded by per-client MaxBGWaitTimeout (400ms).
+	tOmit := time.Now()
+	omitRes, err := cliSession.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "bg_task",
+		Arguments: map[string]any{
+			"action": "wait",
+			"id":     started.ID,
+		},
+	})
+	omitElapsed := time.Since(tOmit)
+	if err != nil || omitRes.IsError {
+		t.Fatalf("CallTool(bg_task omitted wait_timeout_sec) failed: res=%+v err=%v", omitRes, err)
+	}
+	if omitElapsed > 1200*time.Millisecond {
+		t.Fatalf("expected omitted wait_timeout_sec to be bounded by per-client cap (400ms), took %v", omitElapsed)
+	}
+
+	// raw_output=true during a heartbeat wait must preserve raw carriage-return bytes while emitting progress.
+	rawStart, err := tasks.StartBG(proj, proj, "printf 'a\\rb\\n'; sleep 0.5", 10*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG(raw): %v", err)
+	}
+	t.Cleanup(func() { _, _ = tasks.KillBG(rawStart.ID) })
+	mu.Lock()
+	beforeRaw := len(progress)
+	mu.Unlock()
+	rawRes, err := cliSession.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "bg_task",
+		Meta: sdkmcp.Meta{"progressToken": "tok-raw"},
+		Arguments: map[string]any{
+			"action":           "wait",
+			"id":               rawStart.ID,
+			"wait_timeout_sec": 1,
+			"raw_output":       true,
+		},
+	})
+	if err != nil || rawRes.IsError {
+		t.Fatalf("CallTool(bg_task raw_output=true) failed: res=%+v err=%v", rawRes, err)
+	}
+	rawText := rawRes.Content[0].(*sdkmcp.TextContent).Text
+	if !strings.Contains(rawText, "\\r") {
+		t.Fatalf("expected raw CR byte in raw_output=true result, got: %s", rawText)
+	}
+	mu.Lock()
+	afterRaw := len(progress)
+	mu.Unlock()
+	if afterRaw <= beforeRaw {
+		t.Fatalf("expected progress notifications during raw_output=true heartbeat wait (before=%d after=%d)", beforeRaw, afterRaw)
+	}
 }
 
 func TestBGTaskWaitStreamableHTTPEndToEnd(t *testing.T) {

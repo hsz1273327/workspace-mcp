@@ -609,6 +609,11 @@ func (m *Manager) RunForgeWorkflow(ctx context.Context, req ForgeWorkflowRequest
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(req.Platform) != "" {
+		if err := m.validateExplicitForgePlatform(project, platform); err != nil {
+			return nil, err
+		}
+	}
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
@@ -659,6 +664,30 @@ func (m *Manager) detectForgePlatform(project, explicit string) (string, error) 
 		return ForgePlatformGitHub, nil
 	}
 	return ForgePlatformGitea, nil
+}
+
+func (m *Manager) validateExplicitForgePlatform(project, platform string) error {
+	projectHost := normalizeForgeHost(extractHostFromProjectID(project))
+	if projectHost == "" {
+		return nil
+	}
+	switch platform {
+	case ForgePlatformGitHub:
+		targetHost := "github.com"
+		if creds := m.controlCredentials(); creds != nil {
+			if ghHost := normalizeForgeHost(creds.ghHost); ghHost != "" {
+				targetHost = ghHost
+			}
+		}
+		if projectHost != targetHost && projectHost != "github.com" && !strings.HasSuffix(projectHost, ".github.com") {
+			return fmt.Errorf("forge workflow platform override %q targets host %q which does not match project host %q", platform, targetHost, projectHost)
+		}
+	case ForgePlatformGitea:
+		if projectHost == "github.com" || strings.HasSuffix(projectHost, ".github.com") {
+			return fmt.Errorf("forge workflow platform override %q is not permitted for GitHub host %q", platform, projectHost)
+		}
+	}
+	return nil
 }
 
 func splitOwnerRepo(project string) (string, string, error) {

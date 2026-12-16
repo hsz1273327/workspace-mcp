@@ -871,4 +871,24 @@ func TestForgeWorkflowPRGateGlobalFlagsCrossHostAndDirtyDocs(t *testing.T) {
 	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "tea", []string{"--login", "other", "pulls", "create", "--description", "Closes #1"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "explicit login overrides") {
 		t.Fatalf("expected tea --login other to be blocked when teaConfigured=true, got: %v", err)
 	}
+
+	// 5. Cross-host explicit platform overrides must be rejected to prevent RBAC host confusion.
+	giteaProj := "gitea.example.com/org/gatedemo"
+	if err := os.MkdirAll(filepath.Join(root, "gitea.example.com", "org", "gatedemo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guardCross, err := security.NewPathGuard(root, []string{ghProj, giteaProj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrCross := NewManager(guardCross, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 65536, nil), Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+	})
+	if _, err := mgrCross.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: giteaProj, Platform: "github"}); err == nil || !strings.Contains(err.Error(), "does not match project host") {
+		t.Fatalf("expected gitea project with platform=github to be rejected, got: %v", err)
+	}
+	if _, err := mgrCross.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: ghProj, Platform: "gitea"}); err == nil || !strings.Contains(err.Error(), "not permitted for GitHub host") {
+		t.Fatalf("expected github project with platform=gitea to be rejected, got: %v", err)
+	}
 }

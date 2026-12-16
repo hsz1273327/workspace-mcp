@@ -691,7 +691,7 @@ func parseGitCommitArgs(commitArgs []string) parsedGitCommitArgs {
 				}
 			case "--reuse-message", "--reedit-message", "--template", "--author",
 				"--date", "--cleanup", "--fixup", "--squash", "--trailer",
-				"--pathspec-from-file", "--gpg-sign", "--untracked-files":
+				"--pathspec-from-file":
 				if !hasEq && i+1 < len(commitArgs) {
 					i++
 				}
@@ -719,11 +719,15 @@ func parseGitCommitArgs(commitArgs []string) parsedGitCommitArgs {
 						out.msgFiles = append(out.msgFiles, commitArgs[i])
 					}
 					j = len(arg) // rest of token is file value
-				case 'C', 'c', 't', 'S', 'u':
+				case 'C', 'c', 't':
 					if j+1 == len(arg) && i+1 < len(commitArgs) {
 						i++
 					}
 					j = len(arg) // rest of token is option value
+				case 'S', 'u':
+					// Optional-value flags: accept only attached values (-SKEY, -uall)
+					// and never consume the next argv token (which may be a pathspec or -m).
+					j = len(arg)
 				}
 			}
 			continue

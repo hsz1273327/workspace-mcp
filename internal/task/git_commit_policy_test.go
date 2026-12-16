@@ -281,4 +281,24 @@ func TestGitCommitPolicyShortFlagParsing(t *testing.T) {
 		t.Fatalf("expected attached -Fmsg.txt with Docs-Reviewed trailer to succeed, err=%v res=%+v", err, res)
 	}
 	_ = os.Remove(msgFile)
+
+	// Optional-value flags (-S, --gpg-sign) must not swallow pathspec or -m arguments.
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "guide.md"), []byte("# Guide v2\n\n**简体中文** | [English](guide.en.md)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-S", "docs/guide.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
+		t.Fatalf("expected git commit -S docs/guide.md without paired doc to be blocked, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "--gpg-sign", "docs/guide.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
+		t.Fatalf("expected git commit --gpg-sign docs/guide.md without paired doc to be blocked, got: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "internal", "config", "cfg.go"), []byte("package config\n// changed 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "internal/config/cfg.go"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-S", "-m", "feat(config): signed\n\nDocs-Reviewed: no-change\n"}, 5*time.Second); err != nil && strings.Contains(err.Error(), "Docs-Reviewed") {
+		t.Fatalf("expected -S not to swallow -m trailer, got: %v", err)
+	}
 }
