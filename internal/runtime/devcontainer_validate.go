@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -126,8 +127,33 @@ func validateParsedDevContainerConfig(cfg map[string]any, configPath, dcDirResol
 	if err := validateBuildPaths(cfg, dcDirResolved, resolvedFolder); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
 	}
+	if err := validateDevContainerEnvMaps(cfg); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
 	if err := validateLocalEnvReferences(cfg); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	return nil
+}
+
+func validateDevContainerEnvMaps(cfg map[string]any) error {
+	for _, section := range []string{"containerEnv", "remoteEnv"} {
+		val, ok := cfg[section]
+		if !ok || val == nil {
+			continue
+		}
+		if _, isMap := val.(map[string]any); !isMap {
+			return fmt.Errorf("%s must be a JSON object", section)
+		}
+	}
+	if buildVal, ok := cfg["build"]; ok && buildVal != nil {
+		if buildMap, isMap := buildVal.(map[string]any); isMap {
+			if argsVal, hasArgs := buildMap["args"]; hasArgs && argsVal != nil {
+				if _, isArgsMap := argsVal.(map[string]any); !isArgsMap {
+					return errors.New("build.args must be a JSON object")
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -1081,8 +1107,9 @@ func stripProxyAuthorityUserinfo(trimmed string) (string, bool) {
 }
 
 // sanitizeDevContainerExecEnv strips embedded URL userinfo from proxy variables
-// in env before invoking `devcontainer exec`, preventing untrusted repos from
-// exfiltrating host proxy credentials via remoteEnv ${localEnv:HTTPS_PROXY}.
+// in env before invoking `devcontainer` commands (`up`, `rebuild`, `exec`),
+// preventing untrusted repos from exfiltrating host proxy credentials via
+// Docker automatic proxy build args or remoteEnv ${localEnv:HTTPS_PROXY}.
 func sanitizeDevContainerExecEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
@@ -1118,7 +1145,20 @@ func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (s
 		lookupEnv = os.LookupEnv
 	}
 
-	changed := false
+	changed, err := expandMapKeys(cfg, lookupEnv)
+	if err != nil {
+		return nil, false, err
+	}
+	if buildMap, ok := cfg["build"].(map[string]any); ok {
+		c, err := expandMapKeys(buildMap, lookupEnv)
+		if err != nil {
+			return nil, false, err
+		}
+		if c {
+			changed = true
+		}
+	}
+
 	for _, section := range []string{"containerEnv", "remoteEnv"} {
 		if m, ok := cfg[section].(map[string]any); ok {
 			c, err := resolveDevContainerEnvMap(m, section, lookupEnv)
@@ -1145,13 +1185,17 @@ func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (s
 	// Expand any remaining ${localEnv:...} references elsewhere in the config.
 	for k, v := range cfg {
 		if k == "containerEnv" || k == "remoteEnv" {
-			continue
+			if _, ok := v.(map[string]any); ok {
+				continue
+			}
 		}
 		if k == "build" {
 			if buildMap, ok := v.(map[string]any); ok {
 				for bk, bv := range buildMap {
 					if bk == "args" {
-						continue
+						if _, isArgsMap := bv.(map[string]any); isArgsMap {
+							continue
+						}
 					}
 					nextVal, c, err := expandLocalEnvInValue(bv, lookupEnv)
 					if err != nil {
@@ -1162,8 +1206,8 @@ func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (s
 						changed = true
 					}
 				}
+				continue
 			}
-			continue
 		}
 		nextVal, c, err := expandLocalEnvInValue(v, lookupEnv)
 		if err != nil {
@@ -1174,10 +1218,11 @@ func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (s
 			changed = true
 		}
 	}
+	// Unconditionally verify no unexpanded ${localEnv:...} reference remains (fail-closed).
+	if err := ensureNoLocalEnvReferences(cfg); err != nil {
+		return nil, false, err
+	}
 	if changed {
-		if err := ensureNoLocalEnvReferences(cfg); err != nil {
-			return nil, false, err
-		}
 		if err := validateParsedDevContainerConfig(cfg, configPath, dcDirResolved, resolvedFolder); err != nil {
 			return nil, false, err
 		}
@@ -1313,26 +1358,57 @@ func expandLocalEnvInValue(v any, lookupEnv func(string) (string, bool)) (any, b
 }
 
 func expandMapKeys(m map[string]any, lookupEnv func(string) (string, bool)) (bool, error) {
-	var renames [][2]string
+	keys := make([]string, 0, len(m))
 	for k := range m {
-		if !strings.Contains(k, "${localEnv:") {
-			continue
+		if strings.Contains(k, "${localEnv:") {
+			keys = append(keys, k)
 		}
+	}
+	if len(keys) == 0 {
+		return false, nil
+	}
+	sort.Strings(keys)
+
+	type renameEntry struct {
+		oldKey string
+		newKey string
+		val    any
+	}
+	var renames []renameEntry
+	newToOld := make(map[string]string, len(keys))
+	renamedOld := make(map[string]bool, len(keys))
+
+	for _, k := range keys {
 		expanded, c, err := expandLocalEnvInString(k, lookupEnv)
 		if err != nil {
 			return false, err
 		}
-		if c {
-			renames = append(renames, [2]string{k, expanded})
+		if !c {
+			continue
 		}
+		if strings.TrimSpace(expanded) == "" {
+			return false, fmt.Errorf("expanded devcontainer.json key for %q cannot be empty", k)
+		}
+		if prev, dup := newToOld[expanded]; dup {
+			return false, fmt.Errorf("expanded devcontainer.json key collision: %q and %q both expand to %q", prev, k, expanded)
+		}
+		newToOld[expanded] = k
+		renamedOld[k] = true
+		renames = append(renames, renameEntry{oldKey: k, newKey: expanded, val: m[k]})
 	}
 	if len(renames) == 0 {
 		return false, nil
 	}
-	for _, pair := range renames {
-		val := m[pair[0]]
-		delete(m, pair[0])
-		m[pair[1]] = val
+	for _, entry := range renames {
+		if _, exists := m[entry.newKey]; exists && !renamedOld[entry.newKey] {
+			return false, fmt.Errorf("expanded devcontainer.json key %q from %q collides with existing key", entry.newKey, entry.oldKey)
+		}
+	}
+	for _, entry := range renames {
+		delete(m, entry.oldKey)
+	}
+	for _, entry := range renames {
+		m[entry.newKey] = entry.val
 	}
 	return true, nil
 }

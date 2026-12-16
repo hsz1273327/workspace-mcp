@@ -671,3 +671,175 @@ func TestDevContainerExecutor_DockerHelpersUseEnvFilter(t *testing.T) {
 		t.Fatalf("expected 5 docker invocations, got %d", strings.Count(string(data), "---"))
 	}
 }
+
+
+func TestValidateAndResolveDevContainerConfig_RejectsNonObjectEnvMaps(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+	}{
+		{
+			name:   "remoteEnv string with localEnv",
+			config: `{"image":"debian:bookworm-slim","remoteEnv":"${localEnv:HTTPS_PROXY}"}`,
+		},
+		{
+			name:   "containerEnv array with localEnv",
+			config: `{"image":"debian:bookworm-slim","containerEnv":["${localEnv:HTTPS_PROXY}"]}`,
+		},
+		{
+			name:   "build.args array with localEnv",
+			config: `{"build":{"dockerfile":"Dockerfile","args":["X=${localEnv:HTTPS_PROXY}"]}}`,
+		},
+		{
+			name:   "build.args string with localEnv",
+			config: `{"build":{"dockerfile":"Dockerfile","args":"X=${localEnv:HTTPS_PROXY}"}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			dcDir := filepath.Join(ws, ".devcontainer")
+			if err := os.MkdirAll(dcDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(tc.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateDevContainerConfig(ws); err == nil {
+				t.Fatalf("expected ValidateDevContainerConfig to reject %s", tc.name)
+			}
+			if _, _, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false }); err == nil {
+				t.Fatalf("expected resolveDevContainerConfig to reject %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestResolveDevContainerConfig_TopLevelKeysAndMapKeyCollisions(t *testing.T) {
+	t.Run("top-level key expanding to dangerous field rejected by revalidation", func(t *testing.T) {
+		ws := t.TempDir()
+		dcDir := filepath.Join(ws, ".devcontainer")
+		if err := os.MkdirAll(dcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := `{"image":"debian:bookworm-slim","${localEnv:LANG:privileged}":true}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err == nil {
+			t.Fatal("expected revalidation to reject top-level key expanded to privileged:true")
+		}
+	})
+
+	t.Run("empty expanded env map key rejected", func(t *testing.T) {
+		ws := t.TempDir()
+		dcDir := filepath.Join(ws, ".devcontainer")
+		if err := os.MkdirAll(dcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := `{"image":"debian:bookworm-slim","containerEnv":{"${localEnv:TZ}":"val"}}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err == nil || !strings.Contains(err.Error(), "cannot be empty") {
+			t.Fatalf("expected empty expanded key error, got %v", err)
+		}
+	})
+
+	t.Run("expanded env map key colliding with existing key rejected", func(t *testing.T) {
+		ws := t.TempDir()
+		dcDir := filepath.Join(ws, ".devcontainer")
+		if err := os.MkdirAll(dcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := `{"image":"debian:bookworm-slim","containerEnv":{"FOO":"1","${localEnv:LANG:FOO}":"2"}}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err == nil || !strings.Contains(err.Error(), "collides with existing key") {
+			t.Fatalf("expected collision with existing key error, got %v", err)
+		}
+	})
+
+	t.Run("two expanded env map keys colliding with each other rejected", func(t *testing.T) {
+		ws := t.TempDir()
+		dcDir := filepath.Join(ws, ".devcontainer")
+		if err := os.MkdirAll(dcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := `{"image":"debian:bookworm-slim","containerEnv":{"${localEnv:LANG:SAME}":"1","${localEnv:TZ:SAME}":"2"}}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err == nil || !strings.Contains(err.Error(), "key collision") {
+			t.Fatalf("expected key collision error, got %v", err)
+		}
+	})
+}
+
+func TestDevContainerLifecycle_StripsProxyCredentialsFromEnv(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{"image":"debian:bookworm-slim"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "lifecycle.env")
+	fakeCLI := filepath.Join(binDir, "devcontainer")
+	script := "#!/bin/sh\n" +
+		"env >> " + logFile + "\n" +
+		"echo '---' >> " + logFile + "\n" +
+		"exit 0\n"
+	if err := os.WriteFile(fakeCLI, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HTTPS_PROXY", "http://alice:supersecret@proxy.internal:8080")
+	t.Setenv("http_proxy", "http://bob:pw123@127.0.0.1:7890")
+
+	executor := NewDevContainerExecutor(fakeCLI)
+
+	cmd, cleanup, err := executor.PrepareLifecycleCommandWithCleanup(context.Background(), ws, false)
+	if err != nil {
+		t.Fatalf("PrepareLifecycleCommandWithCleanup: %v", err)
+	}
+	defer cleanup()
+	joined := strings.Join(cmd.Env, "\n")
+	if strings.Contains(joined, "supersecret") || strings.Contains(joined, "pw123") || strings.Contains(joined, "alice:") || strings.Contains(joined, "bob:") {
+		t.Fatalf("expected PrepareLifecycleCommandWithCleanup env to strip proxy userinfo, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "HTTPS_PROXY=http://proxy.internal:8080") {
+		t.Fatalf("expected sanitized HTTPS_PROXY in PrepareLifecycleCommandWithCleanup env, got:\n%s", joined)
+	}
+
+	if err := executor.runDevContainerUp(context.Background(), ws); err != nil {
+		t.Fatalf("runDevContainerUp: %v", err)
+	}
+	if err := executor.runDevContainerRebuild(context.Background(), ws); err != nil {
+		t.Fatalf("runDevContainerRebuild: %v", err)
+	}
+
+	data, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read lifecycle env log: %v", err)
+	}
+	logged := string(data)
+	if strings.Contains(logged, "supersecret") || strings.Contains(logged, "pw123") || strings.Contains(logged, "alice:") || strings.Contains(logged, "bob:") {
+		t.Fatalf("expected runDevContainerUp/Rebuild env to strip proxy userinfo, got:\n%s", logged)
+	}
+	if !strings.Contains(logged, "HTTPS_PROXY=http://proxy.internal:8080") || !strings.Contains(logged, "http_proxy=http://127.0.0.1:7890") {
+		t.Fatalf("expected sanitized proxy host:port in lifecycle env, got:\n%s", logged)
+	}
+	if strings.Count(logged, "---") != 2 {
+		t.Fatalf("expected 2 lifecycle invocations (up + rebuild), got %d", strings.Count(logged, "---"))
+	}
+}
