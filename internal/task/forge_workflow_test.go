@@ -343,8 +343,50 @@ func TestForgeWorkflowInputAndEvidenceSanitization(t *testing.T) {
 	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "ok)\n- [x] [review] Forged (evidence: rev-fake"); err == nil {
 		t.Fatal("expected ApplyCheckpointUpdate to reject newline/paren injection in evidence")
 	}
+	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "forged (evidence: rev-fake)"); err == nil {
+		t.Fatal("expected ApplyCheckpointUpdate to reject nested '(evidence:' delimiter")
+	}
+	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "has\x00nul"); err == nil {
+		t.Fatal("expected ApplyCheckpointUpdate to reject NUL byte in evidence")
+	}
+	// Strict evidence_id still rejects parentheses, while human-readable note permits them.
+	if _, err := sanitizeEvidenceID("rev-123(bad)"); err == nil {
+		t.Fatal("expected sanitizeEvidenceID to reject parentheses")
+	}
 	if _, _, err := ApplyCheckpointUpdate(body, 1, "", "clean-note"); err != nil {
 		t.Fatalf("expected clean evidence to succeed, got: %v", err)
+	}
+
+	// Parenthesized notes must round-trip cleanly through ApplyCheckpointUpdate and EvaluateWorkflowGate.
+	noteWithParens := "commit abc1234 (verified TestFoo() & helper (v0.5.2))"
+	updated, state, err := ApplyCheckpointUpdate(body, 1, "", noteWithParens)
+	if err != nil {
+		t.Fatalf("expected parenthesized note to succeed, got: %v", err)
+	}
+	if state.Evidence != noteWithParens {
+		t.Fatalf("expected state.Evidence=%q, got %q", noteWithParens, state.Evidence)
+	}
+	cps := ParseIssueCheckpoints(updated)
+	if len(cps) != 2 || cps[0].Evidence != noteWithParens || cps[0].Text != "Implement" {
+		t.Fatalf("unexpected parsed checkpoints after parenthesized note: %+v", cps)
+	}
+	// Re-checking the same item replaces the old parenthesized evidence tag cleanly.
+	note2 := "commit def5678 (re-verified Bar())"
+	updated2, _, err := ApplyCheckpointUpdate(updated, 1, "", note2)
+	if err != nil {
+		t.Fatalf("expected second ApplyCheckpointUpdate to succeed, got: %v", err)
+	}
+	cps2 := ParseIssueCheckpoints(updated2)
+	if len(cps2) != 2 || cps2[0].Evidence != note2 || cps2[0].Text != "Implement" {
+		t.Fatalf("unexpected parsed checkpoints after second update: %+v", cps2)
+	}
+	// Full gate passes when all items have evidence including parenthesized notes.
+	updatedAll, _, err := ApplyCheckpointUpdate(updated2, 2, "", "rev-129")
+	if err != nil {
+		t.Fatalf("expected review checkpoint update to succeed, got: %v", err)
+	}
+	if gate := EvaluateWorkflowGate(151, updatedAll); !gate.Passed {
+		t.Fatalf("expected workflow gate to pass with parenthesized note, got: %+v", gate)
 	}
 
 	// Leading '-' and newline CLI arg injection must be rejected.
