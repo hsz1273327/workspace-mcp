@@ -78,6 +78,13 @@ func TestBGWaitTimeoutConfigDefaultsAndValidation(t *testing.T) {
 	}
 
 	c = validBase()
+	c.Server.WriteTimeout = Duration{Duration: 60 * time.Second}
+	c.Execution.MaxBGWaitTimeout = Duration{Duration: 90 * time.Second}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {
+		t.Fatalf("expected error when max_bg_wait_timeout > server.write_timeout, got: %v", err)
+	}
+
+	c = validBase()
 	c.Server.WriteTimeout = Duration{Duration: 0}
 	c.Execution.MaxBGWaitTimeout = Duration{Duration: 180 * time.Second}
 	if err := c.Validate(); err != nil {
@@ -88,6 +95,12 @@ func TestBGWaitTimeoutConfigDefaultsAndValidation(t *testing.T) {
 	c.Execution.BGWaitProgressInterval = Duration{Duration: 0}
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "bg_wait_progress_interval") {
 		t.Fatalf("expected error when bg_wait_progress_interval <= 0, got: %v", err)
+	}
+
+	c = validBase()
+	c.Execution.BGWaitProgressInterval = Duration{Duration: -1 * time.Second}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "bg_wait_progress_interval") {
+		t.Fatalf("expected error when bg_wait_progress_interval < 0, got: %v", err)
 	}
 }
 

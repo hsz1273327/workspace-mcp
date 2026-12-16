@@ -276,20 +276,20 @@ type SandboxConfig struct {
 
 // ExecutionConfig bounds command execution timeouts, concurrency, and output sizes.
 type ExecutionConfig struct {
-	DefaultSyncTimeout   Duration         `json:"default_sync_timeout"`
-	MaxSyncTimeout       Duration         `json:"max_sync_timeout"`
-	MaxBGTasks           int              `json:"max_bg_tasks"`
-	MaxRetainedBGTasks   int              `json:"max_retained_bg_tasks"`
-	BGTaskRetention      Duration         `json:"bg_task_retention"`
-	DefaultBGTimeout     Duration         `json:"default_bg_timeout"`
-	MaxBGTimeout         Duration         `json:"max_bg_timeout"`
-	DefaultBGWaitTimeout Duration         `json:"default_bg_wait_timeout"`
-	MaxBGWaitTimeout     Duration         `json:"max_bg_wait_timeout"`
-	BGWaitProgressInterval Duration       `json:"bg_wait_progress_interval"`
-	MaxInlineOutputBytes int              `json:"max_inline_output_bytes"`
-	RedactEnvKeys        []string         `json:"redact_env_keys"`
-	ControlCLI           ControlCLIConfig `json:"control_cli"`
-	Sandbox              SandboxConfig    `json:"sandbox"`
+	DefaultSyncTimeout     Duration         `json:"default_sync_timeout"`
+	MaxSyncTimeout         Duration         `json:"max_sync_timeout"`
+	MaxBGTasks             int              `json:"max_bg_tasks"`
+	MaxRetainedBGTasks     int              `json:"max_retained_bg_tasks"`
+	BGTaskRetention        Duration         `json:"bg_task_retention"`
+	DefaultBGTimeout       Duration         `json:"default_bg_timeout"`
+	MaxBGTimeout           Duration         `json:"max_bg_timeout"`
+	DefaultBGWaitTimeout   Duration         `json:"default_bg_wait_timeout"`
+	MaxBGWaitTimeout       Duration         `json:"max_bg_wait_timeout"`
+	BGWaitProgressInterval Duration         `json:"bg_wait_progress_interval"`
+	MaxInlineOutputBytes   int              `json:"max_inline_output_bytes"`
+	RedactEnvKeys          []string         `json:"redact_env_keys"`
+	ControlCLI             ControlCLIConfig `json:"control_cli"`
+	Sandbox                SandboxConfig    `json:"sandbox"`
 }
 
 // CredentialsConfig configures instance-level control-plane credentials for git, gh, and tea.
@@ -508,18 +508,18 @@ func Default() *Config {
 			ProjectOverrides:    map[string]ProjectOverride{},
 		},
 		Execution: ExecutionConfig{
-			DefaultSyncTimeout:   Duration{Duration: 30 * time.Second},
-			MaxSyncTimeout:       Duration{Duration: 45 * time.Second},
-			MaxBGTasks:           8,
-			MaxRetainedBGTasks:   32,
-			BGTaskRetention:      Duration{Duration: 48 * time.Hour},
-			DefaultBGTimeout:     Duration{Duration: 30 * time.Minute},
-			MaxBGTimeout:         Duration{Duration: 4 * time.Hour},
-			DefaultBGWaitTimeout: Duration{Duration: 25 * time.Second},
-			MaxBGWaitTimeout:     Duration{Duration: 60 * time.Second},
+			DefaultSyncTimeout:     Duration{Duration: 30 * time.Second},
+			MaxSyncTimeout:         Duration{Duration: 45 * time.Second},
+			MaxBGTasks:             8,
+			MaxRetainedBGTasks:     32,
+			BGTaskRetention:        Duration{Duration: 48 * time.Hour},
+			DefaultBGTimeout:       Duration{Duration: 30 * time.Minute},
+			MaxBGTimeout:           Duration{Duration: 4 * time.Hour},
+			DefaultBGWaitTimeout:   Duration{Duration: 25 * time.Second},
+			MaxBGWaitTimeout:       Duration{Duration: 60 * time.Second},
 			BGWaitProgressInterval: Duration{Duration: 5 * time.Second},
-			MaxInlineOutputBytes: 32768,
-			RedactEnvKeys:        []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"},
+			MaxInlineOutputBytes:   32768,
+			RedactEnvKeys:          []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"},
 			ControlCLI: ControlCLIConfig{
 				PolicyMode:                "allowlist",
 				AllowedCLIs:               []string{"gh", "tea", "git"},

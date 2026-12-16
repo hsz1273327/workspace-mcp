@@ -1620,10 +1620,8 @@ func (m *Manager) WaitBGWithOptions(ctx context.Context, id string, offset int64
 	defer timer.Stop()
 
 	var (
-		tickCh         <-chan time.Time
-		progressCh     chan WaitProgressEvent
-		progressWG     sync.WaitGroup
-		cancelProgress context.CancelFunc
+		tickCh     <-chan time.Time
+		progressCh chan WaitProgressEvent
 	)
 	if opts.OnProgress != nil {
 		interval := effectiveWaitProgressInterval(opts.ProgressInterval, m.limits.BGWaitProgressInterval, effWait)
@@ -1632,18 +1630,17 @@ func (m *Manager) WaitBGWithOptions(ctx context.Context, id string, offset int64
 			defer ticker.Stop()
 			tickCh = ticker.C
 
-			var progressCtx context.Context
-			progressCtx, cancelProgress = context.WithCancel(ctx)
+			progressCtx, cancelProgress := context.WithCancel(ctx)
 			progressCh = make(chan WaitProgressEvent, 1)
-			progressWG.Add(1)
+			workerDone := make(chan struct{})
 			go func() {
-				defer progressWG.Done()
+				defer close(workerDone)
 				for {
 					select {
 					case <-progressCtx.Done():
 						return
-					case ev, ok := <-progressCh:
-						if !ok || progressCtx.Err() != nil {
+					case ev := <-progressCh:
+						if progressCtx.Err() != nil {
 							return
 						}
 						opts.OnProgress(progressCtx, ev)
@@ -1652,16 +1649,10 @@ func (m *Manager) WaitBGWithOptions(ctx context.Context, id string, offset int64
 			}()
 			defer func() {
 				cancelProgress()
-				close(progressCh)
-				done := make(chan struct{})
-				go func() {
-					progressWG.Wait()
-					close(done)
-				}()
 				grace := time.NewTimer(progressShutdownGrace)
 				defer grace.Stop()
 				select {
-				case <-done:
+				case <-workerDone:
 				case <-grace.C:
 				}
 			}()

@@ -278,6 +278,13 @@ func TestEffectiveWaitProgressInterval(t *testing.T) {
 			want:            0,
 		},
 		{
+			name:            "explicit override == effWait suppresses heartbeats",
+			override:        2 * time.Second,
+			defaultInterval: 1 * time.Second,
+			effWait:         2 * time.Second,
+			want:            0,
+		},
+		{
 			name:            "default interval smaller than effWait is used verbatim",
 			defaultInterval: 5 * time.Second,
 			effWait:         25 * time.Second,
@@ -290,15 +297,47 @@ func TestEffectiveWaitProgressInterval(t *testing.T) {
 			want:            1500 * time.Millisecond,
 		},
 		{
+			name:            "default interval == effWait adapts to effWait/2",
+			defaultInterval: 2 * time.Second,
+			effWait:         2 * time.Second,
+			want:            1 * time.Second,
+		},
+		{
+			name:            "adaptive fallback exactly hits minWaitProgressInterval",
+			defaultInterval: 5 * time.Second,
+			effWait:         2 * minWaitProgressInterval,
+			want:            minWaitProgressInterval,
+		},
+		{
 			name:            "adaptive fallback clamps to minWaitProgressInterval",
 			defaultInterval: 5 * time.Second,
 			effWait:         150 * time.Millisecond,
 			want:            minWaitProgressInterval,
 		},
 		{
+			name:            "effWait == minWaitProgressInterval disables ticker",
+			defaultInterval: 5 * time.Second,
+			effWait:         minWaitProgressInterval,
+			want:            0,
+		},
+		{
 			name:            "effWait <= minWaitProgressInterval disables ticker",
 			defaultInterval: 5 * time.Second,
 			effWait:         80 * time.Millisecond,
+			want:            0,
+		},
+		{
+			name:            "negative override falls back to default interval",
+			override:        -1 * time.Second,
+			defaultInterval: 5 * time.Second,
+			effWait:         25 * time.Second,
+			want:            5 * time.Second,
+		},
+		{
+			name:            "negative override and non-positive default disable ticker",
+			override:        -1 * time.Second,
+			defaultInterval: -2 * time.Second,
+			effWait:         25 * time.Second,
 			want:            0,
 		},
 	}
