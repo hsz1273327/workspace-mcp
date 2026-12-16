@@ -1357,6 +1357,9 @@ func (c *Config) Validate() error {
 	if c.Execution.DefaultBGWaitTimeout.Duration > c.Execution.MaxBGWaitTimeout.Duration {
 		return errors.New("execution.default_bg_wait_timeout cannot exceed execution.max_bg_wait_timeout")
 	}
+	if c.Server.WriteTimeout.Duration > 0 && c.Execution.MaxBGWaitTimeout.Duration >= c.Server.WriteTimeout.Duration {
+		return errors.New("execution.max_bg_wait_timeout must be less than server.write_timeout")
+	}
 	if c.Execution.MaxInlineOutputBytes <= 0 {
 		return errors.New("execution.max_inline_output_bytes must be positive")
 	}

@@ -55,7 +55,7 @@ func TestWaitBGWithOptionsProgressHeartbeatsAndTimeoutCap(t *testing.T) {
 		WaitTimeout:      5 * time.Second,
 		MaxWaitOverride:  250 * time.Millisecond,
 		ProgressInterval: 50 * time.Millisecond,
-		OnProgress: func(ev WaitProgressEvent) {
+		OnProgress: func(_ context.Context, ev WaitProgressEvent) {
 			mu.Lock()
 			events = append(events, ev)
 			mu.Unlock()
@@ -108,5 +108,122 @@ func TestWaitBGWithOptionsProgressHeartbeatsAndTimeoutCap(t *testing.T) {
 	}
 	if elapsed3 > 1500*time.Millisecond {
 		t.Fatalf("expected global MaxBGWaitTimeout (600ms) to cap wait, took %v", elapsed3)
+	}
+}
+
+func TestWaitBGWithOptionsEdgeCases(t *testing.T) {
+	root := t.TempDir()
+	proj := "github.com/org/wait-edge"
+	projDir := filepath.Join(root, "github.com", "org", "wait-edge")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := security.NewOutputProcessor(t.TempDir(), 4096, nil)
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	// Use default 5s BGWaitProgressInterval to verify adaptive cadence for short waits.
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout:   5 * time.Second,
+		MaxSyncTimeout:       10 * time.Second,
+		MaxBGTasks:           4,
+		DefaultBGTimeout:     30 * time.Second,
+		MaxBGTimeout:         time.Minute,
+		DefaultBGWaitTimeout: 2 * time.Second,
+		MaxBGWaitTimeout:     5 * time.Second,
+	})
+	t.Cleanup(mgr.Shutdown)
+
+	started, err := mgr.StartBG(proj, proj, "sleep 5", 10*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG: %v", err)
+	}
+	t.Cleanup(func() { _, _ = mgr.KillBG(started.ID) })
+
+	// 1. Short effective wait (<= default 5s interval) still emits adaptive heartbeat.
+	var (
+		mu          sync.Mutex
+		shortEvents int
+	)
+	res, err := mgr.WaitBGWithOptions(context.Background(), started.ID, 0, 4096, WaitBGOptions{
+		WaitTimeout:     5 * time.Second,
+		MaxWaitOverride: 350 * time.Millisecond,
+		OnProgress: func(_ context.Context, _ WaitProgressEvent) {
+			mu.Lock()
+			shortEvents++
+			mu.Unlock()
+		},
+	})
+	if err != nil || res == nil || res.Task.Status != BGStatusRunning {
+		t.Fatalf("short wait failed: res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	gotShort := shortEvents
+	mu.Unlock()
+	if gotShort < 1 {
+		t.Fatalf("expected adaptive heartbeat for 350ms wait under default 5s interval, got %d", gotShort)
+	}
+
+	// 2. Context cancellation returns promptly and emits no heartbeats after return.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(180 * time.Millisecond)
+		cancel()
+	}()
+	var cancelEvents int
+	t0 := time.Now()
+	_, err = mgr.WaitBGWithOptions(cancelCtx, started.ID, 0, 4096, WaitBGOptions{
+		WaitTimeout:      5 * time.Second,
+		ProgressInterval: 50 * time.Millisecond,
+		OnProgress: func(_ context.Context, _ WaitProgressEvent) {
+			mu.Lock()
+			cancelEvents++
+			mu.Unlock()
+		},
+	})
+	cancelElapsed := time.Since(t0)
+	if err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if cancelElapsed > 1200*time.Millisecond {
+		t.Fatalf("expected prompt return on ctx cancellation, took %v", cancelElapsed)
+	}
+	mu.Lock()
+	countAtReturn := cancelEvents
+	mu.Unlock()
+	time.Sleep(150 * time.Millisecond)
+	mu.Lock()
+	countLater := cancelEvents
+	mu.Unlock()
+	if countLater != countAtReturn {
+		t.Fatalf("expected no heartbeats after WaitBGWithOptions returned (atReturn=%d later=%d)", countAtReturn, countLater)
+	}
+
+	// 3. Slow/blocking OnProgress callback (respecting ctx) must not stall the wait deadline.
+	var slowCalls int
+	t1 := time.Now()
+	resSlow, err := mgr.WaitBGWithOptions(context.Background(), started.ID, 0, 4096, WaitBGOptions{
+		WaitTimeout:      5 * time.Second,
+		MaxWaitOverride:  250 * time.Millisecond,
+		ProgressInterval: 50 * time.Millisecond,
+		OnProgress: func(cbCtx context.Context, _ WaitProgressEvent) {
+			mu.Lock()
+			slowCalls++
+			mu.Unlock()
+			<-cbCtx.Done()
+		},
+	})
+	slowElapsed := time.Since(t1)
+	if err != nil || resSlow == nil || resSlow.Task.Status != BGStatusRunning {
+		t.Fatalf("slow callback wait failed: res=%+v err=%v", resSlow, err)
+	}
+	if slowElapsed > 1200*time.Millisecond {
+		t.Fatalf("slow OnProgress stalled wait deadline: took %v", slowElapsed)
+	}
+	if slowCalls < 1 {
+		t.Fatalf("expected slow OnProgress to have been invoked at least once")
 	}
 }

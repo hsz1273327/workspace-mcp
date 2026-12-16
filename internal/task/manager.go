@@ -1545,12 +1545,38 @@ type WaitProgressEvent struct {
 	WaitLimit time.Duration
 }
 
+const minWaitProgressInterval = 100 * time.Millisecond
+
+func effectiveWaitProgressInterval(override, defaultInterval, effWait time.Duration) time.Duration {
+	if effWait <= 0 {
+		return 0
+	}
+	interval := override
+	if interval <= 0 {
+		interval = defaultInterval
+	}
+	if interval <= 0 {
+		return 0
+	}
+	if interval >= effWait {
+		adaptive := effWait / 2
+		if adaptive < minWaitProgressInterval {
+			adaptive = minWaitProgressInterval
+		}
+		if adaptive >= effWait {
+			return 0
+		}
+		return adaptive
+	}
+	return interval
+}
+
 // WaitBGOptions configures blocking wait behavior for bg_task(action="wait").
 type WaitBGOptions struct {
 	WaitTimeout      time.Duration
 	MaxWaitOverride  time.Duration // optional per-client soft cap; effective max = min(global, override) when > 0
 	ProgressInterval time.Duration // optional heartbeat cadence override; defaults to manager BGWaitProgressInterval
-	OnProgress       func(WaitProgressEvent)
+	OnProgress       func(context.Context, WaitProgressEvent)
 }
 
 // WaitBG blocks until the background task finishes, waitTimeout elapses, or ctx is cancelled,
@@ -1585,16 +1611,42 @@ func (m *Manager) WaitBGWithOptions(ctx context.Context, id string, offset int64
 	timer := time.NewTimer(effWait)
 	defer timer.Stop()
 
-	var tickCh <-chan time.Time
+	var (
+		tickCh         <-chan time.Time
+		progressCh     chan WaitProgressEvent
+		progressWG     sync.WaitGroup
+		cancelProgress context.CancelFunc
+	)
 	if opts.OnProgress != nil {
-		interval := opts.ProgressInterval
-		if interval <= 0 {
-			interval = m.limits.BGWaitProgressInterval
-		}
-		if interval > 0 && interval < effWait {
+		interval := effectiveWaitProgressInterval(opts.ProgressInterval, m.limits.BGWaitProgressInterval, effWait)
+		if interval > 0 {
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			tickCh = ticker.C
+
+			var progressCtx context.Context
+			progressCtx, cancelProgress = context.WithCancel(ctx)
+			progressCh = make(chan WaitProgressEvent, 1)
+			progressWG.Add(1)
+			go func() {
+				defer progressWG.Done()
+				for {
+					select {
+					case <-progressCtx.Done():
+						return
+					case ev, ok := <-progressCh:
+						if !ok || progressCtx.Err() != nil {
+							return
+						}
+						opts.OnProgress(progressCtx, ev)
+					}
+				}
+			}()
+			defer func() {
+				cancelProgress()
+				close(progressCh)
+				progressWG.Wait()
+			}()
 		}
 	}
 
@@ -1608,12 +1660,17 @@ waitLoop:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-tickCh:
-			opts.OnProgress(WaitProgressEvent{
+			ev := WaitProgressEvent{
 				TaskID:    id,
 				Status:    bt.snapshot().Status,
 				Elapsed:   time.Since(startedAt),
 				WaitLimit: effWait,
-			})
+			}
+			select {
+			case progressCh <- ev:
+			default:
+				// Drop/coalesce while a previous heartbeat is still in flight so waitLoop never stalls.
+			}
 		}
 	}
 

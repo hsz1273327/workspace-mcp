@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -62,5 +64,68 @@ func TestBGWaitTimeoutConfigDefaultsAndValidation(t *testing.T) {
 	}
 	if err := c.Validate(); err != nil {
 		t.Fatalf("expected valid per-client max_bg_wait_timeout to pass, got: %v", err)
+	}
+
+	// Global max_bg_wait_timeout must be strictly less than positive server.write_timeout.
+	c = validBase()
+	c.Server.WriteTimeout = Duration{Duration: 60 * time.Second}
+	c.Execution.MaxBGWaitTimeout = Duration{Duration: 60 * time.Second}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {
+		t.Fatalf("expected error when max_bg_wait_timeout >= server.write_timeout, got: %v", err)
+	}
+
+	c = validBase()
+	c.Server.WriteTimeout = Duration{Duration: 0}
+	c.Execution.MaxBGWaitTimeout = Duration{Duration: 180 * time.Second}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected max_bg_wait_timeout allowed when server.write_timeout is disabled (0), got: %v", err)
+	}
+}
+
+func TestBGWaitTimeoutConfigYAMLLoad(t *testing.T) {
+	dir := t.TempDir()
+	wsRoot := filepath.Join(dir, "ws")
+	if err := os.MkdirAll(wsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.yaml")
+	raw := `
+server:
+  write_timeout: "90s"
+workspace:
+  root: "` + wsRoot + `"
+auth:
+  mode: "oauth"
+  oauth:
+    provider: "builtin"
+    public_url: "https://mcp.example.com"
+    builtin:
+      admin_password_env: "ADMIN_PW"
+      signing_secret_env: "SIGN_SEC"
+      clients:
+        gemini-web:
+          client_secret_env: "GEMINI_SEC"
+          allowed_redirect_uris:
+            - "https://client.example.com/cb"
+          role: "developer"
+          max_bg_wait_timeout: "15s"
+execution:
+  default_bg_wait_timeout: "20s"
+  max_bg_wait_timeout: "45s"
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Execution.DefaultBGWaitTimeout.Duration != 20*time.Second ||
+		cfg.Execution.MaxBGWaitTimeout.Duration != 45*time.Second ||
+		cfg.Auth.OAuth.Builtin.Clients["gemini-web"].MaxBGWaitTimeout.Duration != 15*time.Second {
+		t.Fatalf("unexpected loaded bg wait timeouts: default=%v max=%v client=%v",
+			cfg.Execution.DefaultBGWaitTimeout.Duration,
+			cfg.Execution.MaxBGWaitTimeout.Duration,
+			cfg.Auth.OAuth.Builtin.Clients["gemini-web"].MaxBGWaitTimeout.Duration)
 	}
 }
