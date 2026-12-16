@@ -985,11 +985,15 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		return "", "", fmt.Errorf("no passing background test task record found for project %q; run tests via start_bg first (or pass evidence_source=%q with a traceable note/evidence_id)", project, EvidenceSourceExternal)
 
 	case "docs":
-		// Link with #129 bilingual parity & top-link checks on active staged or unstaged docs.
+		// Link with #129 bilingual parity & top-link checks on active staged and unstaged docs.
 		cmdEnv := setEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
 		staged, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 		if err != nil {
 			return "", "", fmt.Errorf("inspect staged files for docs check: %w", err)
+		}
+		unstagedFiles, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
+		if modErr != nil {
+			return "", "", fmt.Errorf("cannot verify [docs] checkpoint: inspect unstaged git changes failed: %w", modErr)
 		}
 		tmpPolicy := m.controlPolicy.gitCommitPolicy
 		tmpPolicy.Enabled = true
@@ -1001,23 +1005,11 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			}
 			tmpPolicy.Projects = projCopy
 		}
-		var checkedFiles []string
-		if len(staged) > 0 {
-			if err := m.evaluateGitCommitPolicyWithOverride(ctx, repoRoot, resolvedDir, project, []string{"commit", "-m", "docs check"}, cmdEnv, tmpPolicy); err != nil {
+		checkedFiles := mergeUniqueSorted(staged, unstagedFiles)
+		if len(checkedFiles) > 0 {
+			if err := checkBilingualDocsOnFiles(repoRoot, checkedFiles, tmpPolicy, project); err != nil {
 				return "", "", err
 			}
-			checkedFiles = staged
-		} else {
-			unstagedFiles, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
-			if modErr != nil {
-				return "", "", fmt.Errorf("cannot verify [docs] checkpoint: inspect unstaged git changes failed: %w", modErr)
-			}
-			if len(unstagedFiles) > 0 {
-				if err := checkBilingualDocsOnFiles(repoRoot, unstagedFiles, tmpPolicy, project); err != nil {
-					return "", "", err
-				}
-			}
-			checkedFiles = unstagedFiles
 		}
 		if !hasDocumentationFiles(checkedFiles, tmpPolicy, project) {
 			return "", "", fmt.Errorf("cannot verify [docs] checkpoint: no staged or modified documentation files found; stage or modify documentation updates (or pass evidence_source=%q with a traceable note if no docs changes are needed)", EvidenceSourceExternal)
@@ -1524,12 +1516,4 @@ func extractLinkedIssueNumber(text string) int {
 		return 0
 	}
 	return n
-}
-
-func (m *Manager) evaluateGitCommitPolicyWithOverride(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string, policy GitCommitPolicy) error {
-	orig := m.controlPolicy
-	cloned := *orig
-	cloned.gitCommitPolicy = policy
-	// Evaluate using a temporary copy without mutating m.controlPolicy (race-free!).
-	return evaluateGitCommitPolicyStatic(ctx, repoRoot, resolvedDir, project, args, cmdEnv, cloned.gitCommitPolicy)
 }

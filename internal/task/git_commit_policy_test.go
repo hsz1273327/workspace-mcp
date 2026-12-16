@@ -335,4 +335,34 @@ func TestGitCommitPolicyShortFlagParsing(t *testing.T) {
 	if _, err := mgr.RunControlCLI(ctx, proj, proj+"/docs", "git", []string{"commit", "-m", "docs: subdir update", "guide.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
 		t.Fatalf("expected subdirectory pathspec commit of docs/guide.md without paired doc to be blocked, got: %v", err)
 	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"checkout", "--", "docs/guide.md"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subdirectory -F msg.txt must resolve relative to resolvedDir (no root decoy bypass, no subdir false block).
+	if err := os.WriteFile(filepath.Join(repoDir, "internal", "config", "cfg.go"), []byte("package config\n// changed 4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "internal/config/cfg.go"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	rootDecoyMsg := filepath.Join(repoDir, "msg.txt")
+	subMsg := filepath.Join(repoDir, "docs", "msg.txt")
+	if err := os.WriteFile(rootDecoyMsg, []byte("feat(config): decoy\n\nDocs-Reviewed: no-change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subMsg, []byte("feat(config): missing trailer in subdir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj+"/docs", "git", []string{"commit", "-F", "msg.txt"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "Docs-Reviewed") {
+		t.Fatalf("expected subdirectory -F msg.txt not to use root decoy trailer, got: %v", err)
+	}
+	_ = os.Remove(rootDecoyMsg)
+	if err := os.WriteFile(subMsg, []byte("feat(config): subdir trailer\n\nDocs-Reviewed: no-change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := mgr.RunControlCLI(ctx, proj, proj+"/docs", "git", []string{"commit", "-F", "msg.txt"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected subdirectory -F msg.txt with Docs-Reviewed trailer to succeed, err=%v res=%+v", err, res)
+	}
+	_ = os.Remove(subMsg)
 }

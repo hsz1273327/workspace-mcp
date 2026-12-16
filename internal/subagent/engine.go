@@ -131,6 +131,7 @@ func NewEngine(cfg config.SubagentConfig, workspaceRoot string, output *security
 	if rt == "" {
 		rt = "docker"
 	}
+	cfg.Runtime = rt
 	dockerBin := strings.TrimSpace(cfg.DockerBinary)
 	if dockerBin == "" {
 		dockerBin = "docker"
@@ -460,10 +461,23 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("prepare landlock sandbox for direct review: %w", prepErr)
 			}
 		} else if req.EnforceScope || len(req.WritablePaths) > 0 {
+			dispatchTmpDir, mkErr := os.MkdirTemp("", "workspace-mcp-dispatch-tmp-*")
+			if mkErr != nil {
+				return nil, fmt.Errorf("create direct dispatch temp dir: %w", mkErr)
+			}
+			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
+			cmdEnv = append(cmdEnv, "HOME="+dispatchTmpDir)
 			repoRoot := repoRootForWorkDir(e.workspaceRoot, workDir)
 			var rwDirs []string
 			if len(req.WritablePaths) > 0 {
 				rwDirs = DeriveLandlockRWDirs(repoRoot, req.WritablePaths)
+			}
+			if sessionDir := e.dispatchSessionDir(workDir); sessionDir != "" {
+				if mkSessErr := os.MkdirAll(sessionDir, 0o700); mkSessErr != nil {
+					releaseFn()
+					return nil, fmt.Errorf("create direct dispatch session dir: %w", mkSessErr)
+				}
+				rwDirs = append(rwDirs, sessionDir)
 			}
 			for _, extraRW := range req.ExtraRWPaths {
 				if trimmed := strings.TrimSpace(extraRW); trimmed != "" {
@@ -483,12 +497,14 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				},
 				RepoRoot:     repoRoot,
 				WorkDir:      workDir,
+				TempDir:      dispatchTmpDir,
 				Command:      e.binary,
 				Args:         piArgs,
 				Env:          append(cmdEnv, req.ExtraEnv...),
 				ReadOnlyRepo: true,
 			})
 			if prepErr != nil {
+				releaseFn()
 				return nil, fmt.Errorf("prepare landlock sandbox for role-scoped dispatch: %w", prepErr)
 			}
 		} else {

@@ -190,9 +190,10 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	parsedCommit := parseGitCommitArgs(commitArgs)
 	if parsedCommit.hasAll {
 		modified, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
-		if modErr == nil {
-			stagedFiles = mergeUniqueSorted(stagedFiles, modified)
+		if modErr != nil {
+			return fmt.Errorf("git commit policy gate: list modified files for -a/--all: %w", modErr)
 		}
+		stagedFiles = mergeUniqueSorted(stagedFiles, modified)
 	}
 	if pathspecs := parsedCommit.pathspecs; len(pathspecs) > 0 {
 		diffArgs := append([]string{"diff", "--name-only", "-z", "HEAD", "--"}, pathspecs...)
@@ -286,7 +287,7 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 			}
 		}
 		if len(publicTouched) > 0 && !hasDocChange {
-			commitMsg := extractCommitMessage(root, commitArgs)
+			commitMsg := extractCommitMessage(root, repoRoot, resolvedDir, commitArgs)
 			if !hasTrailerLine(commitMsg, eff.docsReviewedTrailer) {
 				return fmt.Errorf(
 					"git commit policy gate blocked commit: staged public-surface files (%s) have no matching documentation/example-config changes; either stage aligned docs or include trailer %q in the commit message",
@@ -461,24 +462,37 @@ func checkTopRelativeMarkdownLinks(root *os.Root, relPath string, stagedSet map[
 	return broken, nil
 }
 
-func extractCommitMessage(root *os.Root, commitArgs []string) string {
+func extractCommitMessage(root *os.Root, repoRoot, resolvedDir string, commitArgs []string) string {
 	parsed := parseGitCommitArgs(commitArgs)
 	parts := make([]string, 0, len(parsed.msgParts)+len(parsed.msgFiles))
 	parts = append(parts, parsed.msgParts...)
 	for _, f := range parsed.msgFiles {
-		if content := readCommitMsgFile(root, f); content != "" {
+		if content := readCommitMsgFile(root, repoRoot, resolvedDir, f); content != "" {
 			parts = append(parts, content)
 		}
 	}
 	return strings.Join(parts, "\n")
 }
 
-func readCommitMsgFile(root *os.Root, filePath string) string {
+func readCommitMsgFile(root *os.Root, repoRoot, resolvedDir, filePath string) string {
 	trimmed := strings.TrimSpace(filePath)
-	if trimmed == "" || trimmed == "-" || strings.HasPrefix(trimmed, "/") {
+	if trimmed == "" || trimmed == "-" || filepath.IsAbs(trimmed) {
 		return ""
 	}
-	f, err := root.Open(filepath.ToSlash(trimmed))
+	baseDir := resolvedDir
+	if strings.TrimSpace(baseDir) == "" {
+		baseDir = repoRoot
+	}
+	absPath := filepath.Join(baseDir, trimmed)
+	rel, err := filepath.Rel(repoRoot, absPath)
+	if err != nil {
+		return ""
+	}
+	relSlash := filepath.ToSlash(filepath.Clean(rel))
+	if relSlash == "." || relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+		return ""
+	}
+	f, err := root.Open(relSlash)
 	if err != nil {
 		return ""
 	}

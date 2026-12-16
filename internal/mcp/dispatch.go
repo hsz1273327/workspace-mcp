@@ -176,8 +176,8 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				}
 				var extraRWPaths []string
 				if execMode == "devcontainer" {
-					if strings.EqualFold(strings.TrimSpace(deps.Subagent.Config().Runtime), "docker") {
-						return nil, nil, fmt.Errorf("devcontainer bridge fail-closed for %q: exec_mode=devcontainer requires subagent.runtime=local (host unix bridge socket is not mounted into docker subagent containers)", projectID)
+					if !strings.EqualFold(strings.TrimSpace(deps.Subagent.Config().Runtime), "direct") {
+						return nil, nil, fmt.Errorf("devcontainer bridge fail-closed for %q: exec_mode=devcontainer requires subagent.runtime=\"direct\" (host unix bridge socket is not mounted into non-direct subagent runtimes)", projectID)
 					}
 					br, brErr := deps.Tasks.StartSubagentDevContainerBridge(taskCtx, projectID, repoRoot, workDir)
 					if brErr != nil {

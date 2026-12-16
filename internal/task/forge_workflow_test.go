@@ -994,4 +994,35 @@ func TestForgeWorkflowPRGateGlobalFlagsCrossHostAndDirtyDocs(t *testing.T) {
 	if _, src, err := mgr.verifyCheckpointEvidence(ctx, ghProj, ghDir, ghDir, "docs", "external:ci-run", "", ""); err != nil || src != EvidenceSourceExternal {
 		t.Fatalf("expected [docs] external:ci-run to classify as external, got src=%q err=%v", src, err)
 	}
+
+	// 7. Mixed staged unrelated file + unstaged docs edits must evaluate the union for [docs] parity & presence.
+	for _, gitArgs := range [][]string{{"commit", "-m", "docs: commit pair"}} {
+		cmd := exec.Command("git", gitArgs...)
+		cmd.Dir = ghDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", gitArgs, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ghDir, "notes.txt"), []byte("unrelated staged change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "add", "notes.txt")
+	cmd.Dir = ghDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git add notes.txt failed: %v: %s", err, string(out))
+	}
+	// One-sided unstaged doc edit while notes.txt is staged must fail bilingual parity.
+	if err := os.WriteFile(filepath.Join(ghDir, "README.md"), []byte("# Demo v3\n\n[中文](README.zh-CN.md)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := mgr.verifyCheckpointEvidence(ctx, ghProj, ghDir, ghDir, "docs", "", "", ""); err == nil || !strings.Contains(err.Error(), "README.zh-CN.md") {
+		t.Fatalf("expected [docs] check to catch unstaged one-sided doc edit when unrelated file is staged, got: %v", err)
+	}
+	// Updating the paired unstaged sibling must allow [docs] check to pass.
+	if err := os.WriteFile(filepath.Join(ghDir, "README.zh-CN.md"), []byte("# Demo v3 中文\n\n[English](README.md)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ev, src, err := mgr.verifyCheckpointEvidence(ctx, ghProj, ghDir, ghDir, "docs", "", "", ""); err != nil || ev != "docs-verified" || src != EvidenceSourceControlPlane {
+		t.Fatalf("expected [docs] check to pass with staged non-doc + paired unstaged docs, got ev=%q src=%q err=%v", ev, src, err)
+	}
 }

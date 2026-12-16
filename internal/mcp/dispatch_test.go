@@ -277,7 +277,7 @@ func TestDispatchSubagentRoleExecModeCannotBeOverridden(t *testing.T) {
 	subCfg := config.SubagentConfig{
 		Enabled:         true,
 		DispatchEnabled: true,
-		Runtime:         "local",
+		Runtime:         "direct",
 		Binary:          mockPi,
 		DefaultTimeout:  config.Duration{Duration: 30 * time.Second},
 		MaxTimeout:      config.Duration{Duration: time.Minute},
@@ -329,5 +329,91 @@ func TestDispatchSubagentRoleExecModeCannotBeOverridden(t *testing.T) {
 	})
 	if callErr == nil && (res == nil || !res.IsError) {
 		t.Fatalf("expected conflicting exec_mode override to be rejected, got res=%+v", res)
+	}
+}
+
+func TestDispatchSubagentEmptyRuntimeFailsClosedForDevContainer(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 4096, nil)
+	router := runtime.NewRouter(runtime.ModeAuto, nil, "devcontainer")
+	mgr := task.NewManager(guard, router, outProc, task.Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     20 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+	})
+	// Empty Runtime defaults to "docker" inside NewEngine and MUST fail closed for exec_mode="devcontainer".
+	subCfg := config.SubagentConfig{
+		Enabled:         true,
+		DispatchEnabled: true,
+		Runtime:         "",
+		DockerImage:     "img:latest",
+		DefaultTimeout:  config.Duration{Duration: 30 * time.Second},
+		MaxTimeout:      config.Duration{Duration: time.Minute},
+	}
+	eng, err := subagent.NewEngine(subCfg, wsRoot, outProc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := eng.Config().Runtime; got != "docker" {
+		t.Fatalf("expected normalized Config().Runtime=\"docker\", got %q", got)
+	}
+	cfg := &config.Config{Subagent: subCfg}
+	srv, err := NewServer(Dependencies{
+		Workspace: workspace.NewService(guard),
+		Tasks:     mgr,
+		Subagent:  eng,
+		Config:    cfg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, t2 := sdkmcp.NewInMemoryTransports()
+	ctx := context.Background()
+	srvSess, err := srv.Connect(ctx, t1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srvSess.Close() }()
+	cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-cli", Version: "1.0"}, nil)
+	cliSess, err := cli.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cliSess.Close() }()
+
+	res, callErr := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: security.ToolDispatchSubagent,
+		Arguments: map[string]any{
+			"project":   "github.com/acme/demo",
+			"exec_mode": "devcontainer",
+			"prompt":    "Run inside devcontainer",
+		},
+	})
+	if callErr == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected empty/docker runtime with exec_mode=devcontainer to fail closed, got res=%+v", res)
+	}
+	var errText strings.Builder
+	if callErr != nil {
+		errText.WriteString(callErr.Error())
+	}
+	if res != nil {
+		for _, c := range res.Content {
+			if tc, ok := c.(*sdkmcp.TextContent); ok {
+				errText.WriteString(tc.Text)
+			}
+		}
+	}
+	if !strings.Contains(errText.String(), `subagent.runtime="direct"`) {
+		t.Fatalf("expected fail-closed error mentioning subagent.runtime=\"direct\", got: %s", errText.String())
 	}
 }

@@ -436,3 +436,68 @@ exit 0
 		}
 	}
 }
+
+func TestNewEngineNormalizesEmptyRuntime(t *testing.T) {
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:         true,
+		Runtime:         "",
+		DispatchEnabled: true,
+	}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if got := eng.Config().Runtime; got != "docker" {
+		t.Fatalf("expected Config().Runtime=\"docker\", got %q", got)
+	}
+}
+
+func TestPrepareCommandDirectRoleScopedHomeAndSessionDir(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoA := filepath.Join(wsRoot, "github.com", "acme", "repo-a")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessDir := filepath.Join(t.TempDir(), "sessions")
+	mockPi := filepath.Join(t.TempDir(), "mock-pi.sh")
+	if err := os.WriteFile(mockPi, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:         true,
+		Runtime:         "direct",
+		Binary:          mockPi,
+		SessionDir:      sessDir,
+		DispatchEnabled: true,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	pc, err := eng.PrepareCommand(context.Background(), RunRequest{
+		Mode:          ModeDispatch,
+		WorkDir:       repoA,
+		Prompt:        "Update docs",
+		WritablePaths: []string{"docs/**"},
+		EnforceScope:  true,
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand(direct role-scoped): %v", err)
+	}
+	if _, statErr := os.Stat(sessDir); statErr != nil {
+		t.Fatalf("expected session dir %q to be created, err=%v", sessDir, statErr)
+	}
+	var homeDir string
+	for _, kv := range pc.Cmd.Env {
+		if strings.HasPrefix(kv, "HOME=") {
+			homeDir = strings.TrimPrefix(kv, "HOME=")
+		}
+	}
+	if !strings.Contains(filepath.Base(homeDir), "workspace-mcp-dispatch-tmp-") {
+		t.Fatalf("expected ephemeral dispatch HOME temp dir in Cmd.Env, got HOME=%q", homeDir)
+	}
+	if pc.Release != nil {
+		pc.Release()
+	}
+	if _, statErr := os.Stat(homeDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected Release() to clean up ephemeral dispatch HOME dir %q", homeDir)
+	}
+}
