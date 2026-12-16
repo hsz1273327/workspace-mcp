@@ -143,12 +143,12 @@ func TestBGTaskWaitProgressNotificationAndPerClientTimeout(t *testing.T) {
 	}
 
 	mu.Lock()
-	gotProgress := len(progress)
+	snapshot := append([]*sdkmcp.ProgressNotificationParams(nil), progress...)
 	mu.Unlock()
-	if gotProgress < 1 {
-		t.Fatalf("expected at least 1 MCP notifications/progress heartbeat, got %d", gotProgress)
+	if len(snapshot) < 1 {
+		t.Fatalf("expected at least 1 MCP notifications/progress heartbeat, got %d", len(snapshot))
 	}
-	for _, p := range progress {
+	for _, p := range snapshot {
 		if p.ProgressToken != "wait-tok-1" {
 			t.Fatalf("expected progressToken=wait-tok-1, got %v", p.ProgressToken)
 		}
@@ -174,6 +174,49 @@ func TestBGTaskWaitProgressNotificationAndPerClientTimeout(t *testing.T) {
 	mu.Unlock()
 	if gotNoTok != 0 {
 		t.Fatalf("expected 0 progress notifications when no progressToken supplied, got %d", gotNoTok)
+	}
+
+	// wait_timeout_sec=0 must perform an immediate non-blocking poll.
+	pollStart := time.Now()
+	zeroRes, err := cliSession.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "bg_task",
+		Arguments: map[string]any{
+			"action":           "wait",
+			"id":               started.ID,
+			"wait_timeout_sec": 0,
+		},
+	})
+	if err != nil || zeroRes.IsError {
+		t.Fatalf("CallTool(bg_task wait_timeout_sec=0) failed: res=%+v err=%v", zeroRes, err)
+	}
+	if time.Since(pollStart) > 400*time.Millisecond {
+		t.Fatalf("expected immediate non-blocking poll for wait_timeout_sec=0, took %v", time.Since(pollStart))
+	}
+
+	// Negative wait_timeout_sec must be rejected.
+	negRes, err := cliSession.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "bg_task",
+		Arguments: map[string]any{
+			"action":           "wait",
+			"id":               started.ID,
+			"wait_timeout_sec": -1,
+		},
+	})
+	if err == nil && (negRes == nil || !negRes.IsError) {
+		t.Fatalf("expected negative wait_timeout_sec to be rejected, got res=%+v err=%v", negRes, err)
+	}
+
+	// Huge wait_timeout_sec that would overflow time.Duration*time.Second must clamp safely.
+	overflowRes, err := cliSession.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "bg_task",
+		Arguments: map[string]any{
+			"action":           "wait",
+			"id":               started.ID,
+			"wait_timeout_sec": 10000000000,
+		},
+	})
+	if err != nil || overflowRes.IsError {
+		t.Fatalf("CallTool(bg_task huge wait_timeout_sec) failed: res=%+v err=%v", overflowRes, err)
 	}
 }
 
@@ -370,12 +413,12 @@ func TestBGTaskWaitStreamableHTTPEndToEnd(t *testing.T) {
 		t.Fatalf("expected OAuth per-client max_bg_wait_timeout (450ms) over HTTP, took %v", elapsed)
 	}
 	mu.Lock()
-	gotProgress := len(progress)
+	snapshot := append([]*sdkmcp.ProgressNotificationParams(nil), progress...)
 	mu.Unlock()
-	if gotProgress < 1 {
-		t.Fatalf("expected >=1 Streamable HTTP SSE progress notification, got %d", gotProgress)
+	if len(snapshot) < 1 {
+		t.Fatalf("expected >=1 Streamable HTTP SSE progress notification, got %d", len(snapshot))
 	}
-	for _, p := range progress {
+	for _, p := range snapshot {
 		if p.ProgressToken != "http-tok-1" {
 			t.Fatalf("expected progressToken=http-tok-1, got %v", p.ProgressToken)
 		}

@@ -1416,8 +1416,8 @@ func (c *Config) Validate() error {
 	if c.Server.WriteTimeout.Duration > 0 && c.Execution.MaxBGWaitTimeout.Duration >= c.Server.WriteTimeout.Duration {
 		return errors.New("execution.max_bg_wait_timeout must be less than server.write_timeout")
 	}
-	if c.Execution.BGWaitProgressInterval.Duration <= 0 {
-		return errors.New("execution.bg_wait_progress_interval must be positive")
+	if c.Execution.BGWaitProgressInterval.Duration < 100*time.Millisecond {
+		return errors.New("execution.bg_wait_progress_interval must be at least 100ms")
 	}
 	if c.Execution.MaxInlineOutputBytes <= 0 {
 		return errors.New("execution.max_inline_output_bytes must be positive")
@@ -2338,6 +2338,7 @@ var readOnlyRBACToolNames = map[string]struct{}{
 	"shared_assets":       {},
 	"bg_task":             {},
 	"runtime_ops":         {},
+	"forge_workflow":      {},
 	"review_code":         {},
 }
 

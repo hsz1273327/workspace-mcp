@@ -41,6 +41,10 @@ var reviewerPresetTools = []string{
 	// runtime_ops is read-only for action="diagnostics"; action="gc" requires write capability
 	// inside the tool handler.
 	"runtime_ops",
+	// forge_workflow is read-only for action="list_milestones"|"list_issues"|"verify_gate";
+	// mutating actions (create_milestone, create_issue, check_item, create_release) require
+	// write capability inside the tool handler.
+	"forge_workflow",
 }
 
 var developerExtraTools = []string{
@@ -51,7 +55,6 @@ var developerExtraTools = []string{
 	"devcontainer_control",
 	"clone_repo",
 	"run_control_cli",
-	"forge_workflow",
 }
 
 const (

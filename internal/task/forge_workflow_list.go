@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -52,7 +53,10 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 			return nil, err
 		}
 		cli = "gh"
-		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones?state=%s&per_page=%d", owner, repo, state, limit)}
+		q := url.Values{}
+		q.Set("state", state)
+		q.Set("per_page", strconv.Itoa(limit))
+		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones?%s", url.PathEscape(owner), url.PathEscape(repo), q.Encode())}
 	} else {
 		cli = "tea"
 		args = []string{
@@ -72,7 +76,12 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 		return nil, fmt.Errorf("%s list_milestones failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
 
-	items, err := parseForgeMilestonesJSON(res.Output)
+	fullOutput, err := readCompleteSyncOutput(res)
+	if err != nil {
+		return nil, fmt.Errorf("%s list_milestones: %w", cli, err)
+	}
+
+	items, err := parseForgeMilestonesJSON(fullOutput)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s list_milestones output: %w", cli, err)
 	}
@@ -142,6 +151,11 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 			args = append(args, "--milestones", ms)
 		}
 		if len(cleanLabels) > 0 {
+			for _, lbl := range cleanLabels {
+				if strings.ContainsRune(lbl, ',') {
+					return nil, fmt.Errorf("gitea label %q cannot contain commas", lbl)
+				}
+			}
 			args = append(args, "--labels", strings.Join(cleanLabels, ","))
 		}
 	}
@@ -154,7 +168,12 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 		return nil, fmt.Errorf("%s list_issues failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
 
-	items, err := parseForgeIssuesJSON(res.Output)
+	fullOutput, err := readCompleteSyncOutput(res)
+	if err != nil {
+		return nil, fmt.Errorf("%s list_issues: %w", cli, err)
+	}
+
+	items, err := parseForgeIssuesJSON(fullOutput)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s list_issues output: %w", cli, err)
 	}
@@ -167,25 +186,58 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 }
 
 // unmarshalForgeJSONArray decodes a JSON array from combined CLI output, tolerating
-// benign non-JSON warning lines emitted on stderr before or after the JSON payload.
+// benign non-JSON warning lines emitted on stderr before or after the JSON payload
+// while rejecting non-array JSON payloads (such as error objects containing nested arrays).
 func unmarshalForgeJSONArray(raw string) ([]map[string]any, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "null" {
 		return nil, nil
 	}
 	var rows []map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &rows); err == nil {
+	firstErr := json.Unmarshal([]byte(trimmed), &rows)
+	if firstErr == nil {
 		return rows, nil
-	} else {
-		start := strings.IndexByte(trimmed, '[')
-		end := strings.LastIndexByte(trimmed, ']')
-		if start >= 0 && end > start {
-			if err2 := json.Unmarshal([]byte(trimmed[start:end+1]), &rows); err2 == nil {
-				return rows, nil
+	}
+	// If the entire trimmed payload is valid JSON of another type (e.g. a JSON object
+	// containing a nested array), fail instead of extracting the nested array as rows.
+	if json.Valid([]byte(trimmed)) {
+		return nil, firstErr
+	}
+	// Scan line starts for a standalone JSON value so bracketed warning lines
+	// (e.g. "[warn] ...") before or after the payload do not break array parsing,
+	// and an object payload preceded by warnings is rejected rather than misparsed.
+	offset := 0
+	for offset < len(trimmed) {
+		lineEnd := strings.IndexByte(trimmed[offset:], '\n')
+		var line string
+		var nextOffset int
+		if lineEnd < 0 {
+			line = trimmed[offset:]
+			nextOffset = len(trimmed)
+		} else {
+			line = trimmed[offset : offset+lineEnd]
+			nextOffset = offset + lineEnd + 1
+		}
+		leadingWS := len(line) - len(strings.TrimLeft(line, " \t\r"))
+		if leadingWS < len(line) {
+			switch line[leadingWS] {
+			case '{':
+				dec := json.NewDecoder(strings.NewReader(trimmed[offset+leadingWS:]))
+				var obj map[string]any
+				if err := dec.Decode(&obj); err == nil {
+					return nil, firstErr
+				}
+			case '[':
+				dec := json.NewDecoder(strings.NewReader(trimmed[offset+leadingWS:]))
+				var candidate []map[string]any
+				if err := dec.Decode(&candidate); err == nil {
+					return candidate, nil
+				}
 			}
 		}
-		return nil, err
+		offset = nextOffset
 	}
+	return nil, firstErr
 }
 
 func parseForgeMilestonesJSON(raw string) ([]ForgeMilestoneItem, error) {
