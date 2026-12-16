@@ -25,6 +25,7 @@ const (
 
 	maxChangeSummaryBytes = 16 * 1024 // 16 KiB cap for git diff --stat / tracked file inventory
 	gitPrepTimeout        = 60 * time.Second
+	diffPatchTimeout      = 15 * time.Second
 )
 
 // ReviewMode selects between change-focused diff review and whole-repository (or subtree) full audit.
@@ -305,13 +306,15 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		summary, err = e.collectFullRepoInventory(prepCtx, reviewWorkDir, opts.Git, cleanPaths)
 	} else {
 		summary, err = e.collectChangeSummary(prepCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, cleanPaths)
-		if err == nil {
-			diffPatch, err = e.collectDiffPatch(prepCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, cleanPaths, e.reviewMaxDiffBytes())
-		}
 	}
 	if err != nil {
 		cleanup()
 		return nil, err
+	}
+	if mode != ReviewModeFull {
+		diffCtx, diffCancel := context.WithTimeout(ctx, diffPatchTimeout)
+		diffPatch = e.collectDiffPatchBestEffort(diffCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, cleanPaths, e.reviewMaxDiffBytes())
+		diffCancel()
 	}
 
 	template := e.diffReviewPrompt
@@ -407,14 +410,19 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 		fmt.Fprintf(&b, "- Review Focus: %s\n", in.Focus)
 	}
 
-	if strings.TrimSpace(in.ChangeSummary) != "" {
+	if summary := strings.TrimSpace(in.ChangeSummary); summary != "" {
+		fence := markdownCodeFence(summary)
 		if mode == ReviewModeFull {
-			b.WriteString("\n## Repository Tracked Files Inventory\n```\n")
+			b.WriteString("\n## Repository Tracked Files Inventory\n")
 		} else {
-			b.WriteString("\n## Changed Files Summary (git)\n```\n")
+			b.WriteString("\n## Changed Files Summary (git)\n")
 		}
-		b.WriteString(strings.TrimSpace(in.ChangeSummary))
-		b.WriteString("\n```\n")
+		b.WriteString(fence)
+		b.WriteString("\n")
+		b.WriteString(summary)
+		b.WriteString("\n")
+		b.WriteString(fence)
+		b.WriteString("\n")
 	}
 	if mode != ReviewModeFull && strings.TrimSpace(in.DiffPatch) != "" {
 		patch := strings.TrimSpace(in.DiffPatch)
@@ -541,11 +549,24 @@ func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHe
 		}
 	}
 
-	combined := strings.Join(sections, "\n\n")
+	combined := strings.ToValidUTF8(strings.Join(sections, "\n\n"), "\uFFFD")
 	if len(combined) > maxChangeSummaryBytes {
-		combined = truncateUTF8Bytes(combined, maxChangeSummaryBytes) + "\n... [summary truncated]"
+		marker := "\n... [summary truncated]"
+		if budget := maxChangeSummaryBytes - len(marker); budget > 0 {
+			combined = truncateUTF8Bytes(combined, budget) + marker
+		} else {
+			combined = truncateUTF8Bytes(combined, maxChangeSummaryBytes)
+		}
 	}
 	return combined, nil
+}
+
+func (e *Engine) collectDiffPatchBestEffort(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string, maxBytes int) string {
+	diffPatch, err := e.collectDiffPatch(ctx, workDir, gitHelper, resolvedBase, resolvedHead, isolated, paths, maxBytes)
+	if err != nil {
+		return fmt.Sprintf("(diff patch unavailable: %v; inspect changed files with read/grep)", err)
+	}
+	return diffPatch
 }
 
 func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string, maxBytes int) (string, error) {
@@ -594,9 +615,14 @@ func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper
 		}
 	}
 
-	combined := strings.Join(sections, "\n\n")
+	combined := strings.ToValidUTF8(strings.Join(sections, "\n\n"), "\uFFFD")
 	if len(combined) > maxBytes {
-		combined = truncateUTF8Bytes(combined, maxBytes) + "\n... [diff truncated at " + strconv.Itoa(maxBytes) + " bytes; inspect remaining changed files with read/grep]"
+		marker := "\n... [diff truncated at " + strconv.Itoa(maxBytes) + " bytes; inspect remaining changed files with read/grep]"
+		if budget := maxBytes - len(marker); budget > 0 {
+			combined = truncateUTF8Bytes(combined, budget) + marker
+		} else {
+			combined = truncateUTF8Bytes(combined, maxBytes)
+		}
 	}
 	return combined, nil
 }

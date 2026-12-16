@@ -324,7 +324,7 @@ func TestPrepareReviewDiffPatchTruncationAndFence(t *testing.T) {
 		DefaultTimeout:     config.Duration{Duration: 15 * time.Second},
 		MaxTimeout:         config.Duration{Duration: 30 * time.Second},
 		ReviewEnabled:      true,
-		ReviewMaxDiffBytes: 180,
+		ReviewMaxDiffBytes: 240,
 	}, wsRoot, nil)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
@@ -343,7 +343,10 @@ func TestPrepareReviewDiffPatchTruncationAndFence(t *testing.T) {
 	if !utf8.ValidString(prep.DiffPatch) {
 		t.Fatalf("truncated DiffPatch is not valid UTF-8")
 	}
-	if !strings.Contains(prep.DiffPatch, "[diff truncated at 180 bytes; inspect remaining changed files with read/grep]") {
+	if len(prep.DiffPatch) > 240 {
+		t.Fatalf("expected truncated DiffPatch length <= 240, got %d", len(prep.DiffPatch))
+	}
+	if !strings.Contains(prep.DiffPatch, "[diff truncated at 240 bytes; inspect remaining changed files with read/grep]") {
 		t.Fatalf("expected truncation marker in DiffPatch, got:\n%s", prep.DiffPatch)
 	}
 	if !strings.Contains(prep.Prompt, "````diff\n") {
@@ -385,5 +388,87 @@ func TestPrepareReviewDiffPatchTruncationAndFence(t *testing.T) {
 	})
 	if strings.Contains(fullPrompt, "## Diff Patch (git)") || strings.Contains(fullPrompt, "+should-not-appear") {
 		t.Fatalf("expected full mode prompt to omit Diff Patch section, got:\n%s", fullPrompt)
+	}
+}
+
+func TestPrepareReviewDiffPatchInvalidUTF8PathsAndBestEffortFailure(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(filepath.Join(repoRoot, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runGitTest(t, repoRoot, "init", "-b", "master")
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "b.txt"), []byte("world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoRoot, "add", ".")
+	runGitTest(t, repoRoot, "commit", "-m", "initial")
+
+	runGitTest(t, repoRoot, "checkout", "-b", "feat/paths")
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "a.txt"), []byte{'b', 'a', 'd', 0xff, 0xfe, '\n'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "b.txt"), []byte("world v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoRoot, "add", ".")
+	runGitTest(t, repoRoot, "commit", "-m", "commit feat/paths")
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "a.txt"), []byte{'b', 'a', 'd', 0xff, 0xfe, '\n', 'w', 'i', 'p', '\n'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "pkg", "b.txt"), []byte("world v2 uncommitted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         "/bin/true",
+		DefaultTimeout: config.Duration{Duration: 15 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:  true,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Project:  "github.com/acme/demo",
+		RepoRoot: repoRoot,
+		BaseRef:  "master",
+		Paths:    []string{"pkg/a.txt"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview: %v", err)
+	}
+	defer prep.Cleanup()
+
+	if !utf8.ValidString(prep.DiffPatch) {
+		t.Fatalf("expected invalid UTF-8 diff bytes to be sanitized")
+	}
+	if !strings.Contains(prep.DiffPatch, "# Uncommitted working-tree diff") || !strings.Contains(prep.DiffPatch, "+wip") {
+		t.Fatalf("expected uncommitted working-tree diff for pkg/a.txt, got:\n%s", prep.DiffPatch)
+	}
+	if strings.Contains(prep.DiffPatch, "pkg/b.txt") {
+		t.Fatalf("expected paths filter to exclude pkg/b.txt, got:\n%s", prep.DiffPatch)
+	}
+
+	promptWithBacktickSummary := BuildReviewPrompt(ReviewPromptInput{
+		Mode:          ReviewModeDiff,
+		ChangeSummary: "M\tfile```name.go",
+	})
+	if !strings.Contains(promptWithBacktickSummary, "````\nM\tfile```name.go\n````") {
+		t.Fatalf("expected dynamic 4-backtick fence for summary, got:\n%s", promptWithBacktickSummary)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	fallback := eng.collectDiffPatchBestEffort(canceledCtx, repoRoot, nil, "master", "HEAD", false, nil, 4096)
+	if !strings.Contains(fallback, "(diff patch unavailable:") {
+		t.Fatalf("expected non-fatal fallback marker on diff error, got: %q", fallback)
 	}
 }

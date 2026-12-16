@@ -427,6 +427,7 @@ WantedBy=multi-user.target
 - **代码审查（MCP `review_code` 纯异步 + 可选 HTTP `POST /v1/review` 同步）**：
   - 支持 `diff`（差异审查，默认）与 `full`（全量/子树审计）两种模式；自动在 `<workspace.root>/.workspace-mcp-review/` 下创建只读 detached git worktree（冷启动 CI 自动克隆白名单仓库），结束后自动清理。
   - `config.example.yaml` 已预填 `review_prompt` 与 `full_review_prompt` 默认模板，可直接在 YAML 中微调或通过 `review_prompt_file` / `full_review_prompt_file` 外挂文件覆盖。
+  - `diff` 模式默认自动注入 `--name-status`/`--stat` 摘要及有界 unified diff 补丁（`subagent.review_max_diff_bytes`，默认 `65536` = 64 KiB、`0` 使用默认值、上限 `524288` = 512 KiB，可通过 `WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES` 覆盖），超出时安全截断并提示模型按需 `read`/`grep`。
   - 如需在 GitHub/Gitea Actions 中调用，可显式开启 `subagent.review_http.enabled: true` 并配置独立环境变量 `subagent.review_http.bearer_token_env`（如 `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`），仅暴露 `POST /v1/review`（绝不暴露 HTTP 任务派发接口）。
 - **纯异步任务派发（`dispatch_subagent`）**：
   - 始终以异步后台任务方式运行并立即返回 `task_id`，不阻塞远端 Agent 会话；支持 `title`（人类可读任务标题）与 `session_id`（续跑已有会话）。

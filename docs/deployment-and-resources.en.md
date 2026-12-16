@@ -349,6 +349,7 @@ When `preview.redis_url` is empty, `create_preview_link` is not registered. To e
 - **Code review (pure-async MCP `review_code` & synchronous optional HTTP `POST /v1/review`)**:
   - Supports `mode: "diff"` (default) and `mode: "full"` (full-repo or `paths` subtree audit) inside isolated detached git worktrees under `<workspace.root>/.workspace-mcp-review/` (auto-cloning allowlisted repos for cold CI runs and cleaning up afterward).
   - `config.example.yaml` includes pre-filled `review_prompt` and `full_review_prompt` defaults that you can tune inline or override via `review_prompt_file` / `full_review_prompt_file`.
+  - `diff` mode injects `--name-status`/`--stat` summaries plus a bounded unified diff patch (`subagent.review_max_diff_bytes`, default `65536` = 64 KiB, `0` uses the default, max `524288` = 512 KiB; overridable via `WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES`), truncating cleanly while directing the reviewer to `read`/`grep` remaining files.
   - For GitHub/Gitea Actions CI, optionally enable `subagent.review_http.enabled: true` with an independent `subagent.review_http.bearer_token_env` (e.g. `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`) to expose **only** `POST /v1/review` (task dispatch is never exposed over HTTP).
 - **Pure-async task dispatch (`dispatch_subagent`)**:
   - Always runs asynchronously and returns `task_id` immediately without blocking the caller session; supports optional `title` and `session_id` resume.
