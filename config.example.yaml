@@ -289,7 +289,7 @@ execution:
   max_bg_timeout: "4h"
   # bg_task(action="wait") 默认单次等待时长（默认 "25s"；配合 MCP notifications/progress 心跳与可选客户端级 max_bg_wait_timeout 软上限）
   default_bg_wait_timeout: "25s"
-  # bg_task(action="wait") 允许的最大单次等待时长上限（默认 "60s"；当 server.write_timeout > 0 时须小于 server.write_timeout）
+  # bg_task(action="wait") 允许的最大单次等待时长上限（默认 "60s"；当 server.write_timeout > 1s 时须至少比 server.write_timeout 小 1s）
   max_bg_wait_timeout: "60s"
   # bg_task(action="wait") 在调用方携带 MCP progressToken 时的默认进度心跳间隔（默认 "5s"；有效等待时长 <= 该间隔时自动自适应收敛，下限 100ms）
   bg_wait_progress_interval: "5s"

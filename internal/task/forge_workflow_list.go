@@ -222,15 +222,17 @@ func unmarshalForgeJSONArray(raw string) ([]map[string]any, error) {
 		if leadingWS < len(line) {
 			switch line[leadingWS] {
 			case '{':
-				dec := json.NewDecoder(strings.NewReader(trimmed[offset+leadingWS:]))
+				tail := trimmed[offset+leadingWS:]
+				dec := json.NewDecoder(strings.NewReader(tail))
 				var obj map[string]any
-				if err := dec.Decode(&obj); err == nil {
+				if err := dec.Decode(&obj); err == nil && jsonDecoderEndsOnLineBoundary(tail, dec.InputOffset()) {
 					return nil, firstErr
 				}
 			case '[':
-				dec := json.NewDecoder(strings.NewReader(trimmed[offset+leadingWS:]))
+				tail := trimmed[offset+leadingWS:]
+				dec := json.NewDecoder(strings.NewReader(tail))
 				var candidate []map[string]any
-				if err := dec.Decode(&candidate); err == nil {
+				if err := dec.Decode(&candidate); err == nil && jsonDecoderEndsOnLineBoundary(tail, dec.InputOffset()) {
 					return candidate, nil
 				}
 			}
@@ -238,6 +240,27 @@ func unmarshalForgeJSONArray(raw string) ([]map[string]any, error) {
 		offset = nextOffset
 	}
 	return nil, firstErr
+}
+
+// jsonDecoderEndsOnLineBoundary checks that a streaming json.Decoder value ended at
+// EOF or before a newline (ignoring horizontal whitespace), preventing same-line
+// trailing garbage such as "[]garbage" from being silently accepted.
+func jsonDecoderEndsOnLineBoundary(tail string, consumed int64) bool {
+	if consumed < 0 || consumed > int64(len(tail)) {
+		return false
+	}
+	rest := tail[consumed:]
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case ' ', '\t', '\r':
+			continue
+		case '\n':
+			return true
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func parseForgeMilestonesJSON(raw string) ([]ForgeMilestoneItem, error) {

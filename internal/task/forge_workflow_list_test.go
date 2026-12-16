@@ -340,6 +340,14 @@ func TestUnmarshalForgeJSONArrayEdgeCases(t *testing.T) {
 		t.Fatalf("expected warning + JSON object with nested array to fail, got rows=%+v", rows)
 	}
 
+	// Trailing garbage on the same line as a JSON array must be rejected.
+	if rows, err := unmarshalForgeJSONArray(`[]garbage`); err == nil {
+		t.Fatalf("expected []garbage to fail, got rows=%+v", rows)
+	}
+	if rows, err := unmarshalForgeJSONArray(`[{"number":1}]garbage`); err == nil {
+		t.Fatalf("expected array with same-line trailing garbage to fail, got rows=%+v", rows)
+	}
+
 	// parseForgeIssueBody must tolerate stderr warnings and preserve intentionally empty bodies.
 	noisyBody, err := parseForgeIssueBody("[warn] deprecated\n{\"body\":\"hello world\"}\n[notice] done\n")
 	if err != nil || noisyBody != "hello world" {
@@ -364,6 +372,18 @@ func TestUnmarshalForgeJSONArrayEdgeCases(t *testing.T) {
 	}
 	if _, err := parseForgeIssueBody(`null`); err == nil {
 		t.Fatal("expected JSON null to return error")
+	}
+	// Pretty-printed error object containing a nested "body" key must not be misparsed as an issue body.
+	nestedErrObj := "{\n  \"message\": \"Not Found\",\n  \"details\":\n  {\n    \"body\": \"oops\"\n  }\n}"
+	if body, err := parseForgeIssueBody(nestedErrObj); err == nil {
+		t.Fatalf("expected pretty-printed error object with nested body to fail, got %q", body)
+	}
+	noisyNestedErrObj := "[warn] api error\n" + nestedErrObj + "\n"
+	if body, err := parseForgeIssueBody(noisyNestedErrObj); err == nil {
+		t.Fatalf("expected noisy error object with nested body to fail, got %q", body)
+	}
+	if body, err := parseForgeIssueBody(`[{"body":"from array"}]`); err == nil {
+		t.Fatalf("expected top-level JSON array to fail, got %q", body)
 	}
 }
 

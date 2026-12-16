@@ -230,4 +230,53 @@ execution:
 	if _, err := Load(pExplicit); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {
 		t.Fatalf("expected explicit max_bg_wait_timeout >= write_timeout to fail closed, got: %v", err)
 	}
+
+	// Setting only max_bg_wait_timeout below the 25s default (with normal or disabled write_timeout)
+	// must automatically clamp the omitted default_bg_wait_timeout instead of failing validation.
+	pMaxOnly := filepath.Join(dir, "max-only.yaml")
+	rawMaxOnly := `
+server:
+  write_timeout: "0s"
+workspace:
+  root: "` + wsRoot + `"
+auth:
+  local_dev_bypass: true
+execution:
+  max_bg_wait_timeout: "15s"
+`
+	if err := os.WriteFile(pMaxOnly, []byte(rawMaxOnly), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgMaxOnly, err := Load(pMaxOnly)
+	if err != nil {
+		t.Fatalf("expected max_bg_wait_timeout-only config to load, got: %v", err)
+	}
+	if cfgMaxOnly.Execution.MaxBGWaitTimeout.Duration != 15*time.Second ||
+		cfgMaxOnly.Execution.DefaultBGWaitTimeout.Duration != 15*time.Second {
+		t.Fatalf("expected derived default_bg_wait_timeout clamped to 15s, got default=%v max=%v",
+			cfgMaxOnly.Execution.DefaultBGWaitTimeout.Duration, cfgMaxOnly.Execution.MaxBGWaitTimeout.Duration)
+	}
+
+	// Legacy config with server.write_timeout=1s (<= 1s margin) clamps to 500ms and still loads.
+	p1s := filepath.Join(dir, "legacy1s.yaml")
+	raw1s := `
+server:
+  write_timeout: "1s"
+workspace:
+  root: "` + wsRoot + `"
+auth:
+  local_dev_bypass: true
+`
+	if err := os.WriteFile(p1s, []byte(raw1s), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg1s, err := Load(p1s)
+	if err != nil {
+		t.Fatalf("expected legacy 1s write_timeout config to load, got: %v", err)
+	}
+	if cfg1s.Execution.MaxBGWaitTimeout.Duration != 500*time.Millisecond ||
+		cfg1s.Execution.DefaultBGWaitTimeout.Duration != 500*time.Millisecond {
+		t.Fatalf("unexpected clamped timeouts for 1s write_timeout: default=%v max=%v",
+			cfg1s.Execution.DefaultBGWaitTimeout.Duration, cfg1s.Execution.MaxBGWaitTimeout.Duration)
+	}
 }

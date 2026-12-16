@@ -1153,7 +1153,10 @@ func parseForgeIssueBody(raw string) (string, error) {
 		if body, ok := extract(payload); ok {
 			return body, nil
 		}
-		firstErr = errors.New("issue JSON payload missing body/description field")
+		return "", errors.New("issue JSON payload missing body/description field")
+	}
+	if json.Valid([]byte(trimmed)) {
+		return "", firstErr
 	}
 	offset := 0
 	for offset < len(trimmed) {
@@ -1167,14 +1170,15 @@ func parseForgeIssueBody(raw string) (string, error) {
 			line = trimmed[offset : offset+lineEnd]
 			nextOffset = offset + lineEnd + 1
 		}
-		leadingWS := len(line) - len(strings.TrimLeft(line, " \t\r"))
-		if leadingWS < len(line) && line[leadingWS] == '{' {
-			dec := json.NewDecoder(strings.NewReader(trimmed[offset+leadingWS:]))
+		if len(line) > 0 && line[0] == '{' {
+			tail := trimmed[offset:]
+			dec := json.NewDecoder(strings.NewReader(tail))
 			var candidate issuePayload
-			if err := dec.Decode(&candidate); err == nil {
+			if err := dec.Decode(&candidate); err == nil && jsonDecoderEndsOnLineBoundary(tail, dec.InputOffset()) {
 				if body, ok := extract(candidate); ok {
 					return body, nil
 				}
+				return "", errors.New("issue JSON payload missing body/description field")
 			}
 		}
 		offset = nextOffset

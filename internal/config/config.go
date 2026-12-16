@@ -656,19 +656,18 @@ const bgWaitWriteTimeoutMargin = time.Second
 // clampDerivedBGWaitDefaults preserves backward compatibility for existing configs
 // that set server.write_timeout <= 60s without explicitly configuring bg_wait timeouts.
 func clampDerivedBGWaitDefaults(cfg *Config, meta configLoadMeta) {
-	if cfg.Server.WriteTimeout.Duration <= 0 || meta.explicitMaxBGWaitTimeout {
-		return
-	}
-	if cfg.Execution.MaxBGWaitTimeout.Duration+bgWaitWriteTimeoutMargin > cfg.Server.WriteTimeout.Duration {
-		clamped := cfg.Server.WriteTimeout.Duration - bgWaitWriteTimeoutMargin
-		if clamped <= 0 {
-			clamped = cfg.Server.WriteTimeout.Duration / 2
+	if cfg.Server.WriteTimeout.Duration > 0 && !meta.explicitMaxBGWaitTimeout {
+		if cfg.Execution.MaxBGWaitTimeout.Duration+bgWaitWriteTimeoutMargin > cfg.Server.WriteTimeout.Duration {
+			clamped := cfg.Server.WriteTimeout.Duration - bgWaitWriteTimeoutMargin
+			if clamped <= 0 {
+				clamped = cfg.Server.WriteTimeout.Duration / 2
+			}
+			if clamped > 0 {
+				cfg.Execution.MaxBGWaitTimeout = Duration{Duration: clamped}
+			}
 		}
-		if clamped > 0 {
-			cfg.Execution.MaxBGWaitTimeout = Duration{Duration: clamped}
-		}
 	}
-	if !meta.explicitDefaultBGWaitTimeout && cfg.Execution.DefaultBGWaitTimeout.Duration > cfg.Execution.MaxBGWaitTimeout.Duration {
+	if !meta.explicitDefaultBGWaitTimeout && cfg.Execution.MaxBGWaitTimeout.Duration > 0 && cfg.Execution.DefaultBGWaitTimeout.Duration > cfg.Execution.MaxBGWaitTimeout.Duration {
 		cfg.Execution.DefaultBGWaitTimeout = cfg.Execution.MaxBGWaitTimeout
 	}
 }
@@ -1418,8 +1417,14 @@ func (c *Config) Validate() error {
 	if c.Execution.DefaultBGWaitTimeout.Duration > c.Execution.MaxBGWaitTimeout.Duration {
 		return errors.New("execution.default_bg_wait_timeout cannot exceed execution.max_bg_wait_timeout")
 	}
-	if c.Server.WriteTimeout.Duration > 0 && c.Execution.MaxBGWaitTimeout.Duration+bgWaitWriteTimeoutMargin > c.Server.WriteTimeout.Duration {
-		return fmt.Errorf("execution.max_bg_wait_timeout must leave at least %s margin below server.write_timeout", bgWaitWriteTimeoutMargin)
+	if c.Server.WriteTimeout.Duration > 0 {
+		if c.Server.WriteTimeout.Duration > bgWaitWriteTimeoutMargin {
+			if c.Execution.MaxBGWaitTimeout.Duration+bgWaitWriteTimeoutMargin > c.Server.WriteTimeout.Duration {
+				return fmt.Errorf("execution.max_bg_wait_timeout must leave at least %s margin below server.write_timeout", bgWaitWriteTimeoutMargin)
+			}
+		} else if c.Execution.MaxBGWaitTimeout.Duration >= c.Server.WriteTimeout.Duration {
+			return errors.New("execution.max_bg_wait_timeout must be less than server.write_timeout")
+		}
 	}
 	if c.Execution.BGWaitProgressInterval.Duration < 100*time.Millisecond {
 		return errors.New("execution.bg_wait_progress_interval must be at least 100ms")
