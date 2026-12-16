@@ -11,17 +11,15 @@ import (
 
 func TestExpandLocalEnvInString(t *testing.T) {
 	env := map[string]string{
-		"LANG":       "en_US.UTF-8",
-		"http_proxy": "http://10.0.0.2:3128",
-		"EMPTY_SET":  "",
+		"LANG":        "en_US.UTF-8",
+		"http_proxy":  "http://10.0.0.2:3128",
+		"HTTPS_PROXY": "http://user:pass@proxy.internal:8080",
+		"TZ":          "",
 	}
 	lookup := func(k string) (string, bool) {
 		v, ok := env[k]
 		return v, ok
 	}
-	// Allow EMPTY_SET in test? Wait: EMPTY_SET is not allowlisted; use TZ for empty-set test.
-	delete(env, "EMPTY_SET")
-	env["TZ"] = ""
 
 	tests := []struct {
 		name        string
@@ -55,6 +53,12 @@ func TestExpandLocalEnvInString(t *testing.T) {
 			wantChanged: true,
 		},
 		{
+			name:        "proxy URL userinfo is stripped when expanded",
+			input:       "${localEnv:HTTPS_PROXY}",
+			want:        "http://proxy.internal:8080",
+			wantChanged: true,
+		},
+		{
 			name:        "unset var without default expands to empty",
 			input:       "${localEnv:https_proxy}",
 			want:        "",
@@ -79,6 +83,12 @@ func TestExpandLocalEnvInString(t *testing.T) {
 			wantChanged: true,
 		},
 		{
+			name:        "unset proxy fallback URL userinfo is stripped",
+			input:       "${localEnv:ALL_PROXY:http://user:pass@127.0.0.1:7890}",
+			want:        "http://127.0.0.1:7890",
+			wantChanged: true,
+		},
+		{
 			name:        "set empty var returns empty",
 			input:       "${localEnv:TZ:UTC}",
 			want:        "",
@@ -98,6 +108,16 @@ func TestExpandLocalEnvInString(t *testing.T) {
 		{
 			name:    "malformed unclosed localEnv rejected",
 			input:   "${localEnv:LANG",
+			wantErr: true,
+		},
+		{
+			name:    "malformed empty var name rejected",
+			input:   "${localEnv:}",
+			wantErr: true,
+		},
+		{
+			name:    "malformed unclosed nested default rejected",
+			input:   "${localEnv:LANG:${localEnv:NO_COLOR}",
 			wantErr: true,
 		},
 	}
@@ -187,6 +207,115 @@ func TestResolveDevContainerConfig_PrunesEmptyLocalEnvKeys(t *testing.T) {
 	}
 	if got := buildArgs["TZ"]; got != "UTC" {
 		t.Fatalf("expected TZ=UTC, got %v", got)
+	}
+
+	// Relative build.dockerfile must be normalized to canonical absolute path under .devcontainer,
+	// and omitted build.context must default to dcDirResolved.
+	resolvedWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedDCDir := filepath.Join(resolvedWS, ".devcontainer")
+	buildMap := resolved["build"].(map[string]any)
+	if got, want := buildMap["dockerfile"], filepath.Join(resolvedDCDir, "Dockerfile"); got != want {
+		t.Fatalf("expected normalized build.dockerfile=%q, got %v", want, got)
+	}
+	if got, want := buildMap["context"], resolvedDCDir; got != want {
+		t.Fatalf("expected defaulted build.context=%q, got %v", want, got)
+	}
+}
+
+func TestResolveDevContainerConfig_NormalizesRelativeContext(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgJSON := `{
+		"build": {
+			"dockerfile": "Dockerfile",
+			"context": ".."
+		},
+		"containerEnv": {
+			"http_proxy": "${localEnv:http_proxy:}"
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfgJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, changed, err := resolveDevContainerConfig(ws, envSliceLookup(nil))
+	if err != nil {
+		t.Fatalf("resolveDevContainerConfig: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true")
+	}
+	resolvedWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildMap := resolved["build"].(map[string]any)
+	if got, want := buildMap["context"], resolvedWS; got != want {
+		t.Fatalf("expected normalized build.context=%q, got %v", want, got)
+	}
+}
+
+func TestResolveDevContainerConfig_RevalidatesAfterExpansion(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		cfg  string
+	}{
+		{
+			name: "runArgs default synthesizes --privileged",
+			cfg:  `{"image":"debian:bookworm-slim","runArgs":["${localEnv:NO_COLOR:--privileged}"]}`,
+		},
+		{
+			name: "runArgs default synthesizes host-root bind mount",
+			cfg:  `{"image":"debian:bookworm-slim","runArgs":["${localEnv:NO_COLOR:-v}","/:/host"]}`,
+		},
+		{
+			name: "securityOpt default synthesizes label=disable",
+			cfg:  `{"image":"debian:bookworm-slim","securityOpt":["${localEnv:NO_COLOR:label=disable}"]}`,
+		},
+		{
+			name: "mounts default synthesizes host /etc bind mount",
+			cfg:  `{"image":"debian:bookworm-slim","mounts":["${localEnv:NO_COLOR:type=bind,source=/etc,target=/mnt}"]}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(tc.cfg), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := resolveDevContainerConfig(ws, envSliceLookup(nil)); err == nil {
+				t.Fatalf("expected resolveDevContainerConfig to reject %s after expansion", tc.name)
+			}
+		})
+	}
+
+	// Safe array field expansion (e.g. runArgs -e) should still succeed.
+	safeCfg := `{"image":"debian:bookworm-slim","runArgs":["-e","LANG=${localEnv:LANG:C.UTF-8}"]}`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(safeCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolved, changed, err := resolveDevContainerConfig(ws, envSliceLookup([]string{"LANG=en_US.UTF-8"}))
+	if err != nil {
+		t.Fatalf("expected safe runArgs localEnv expansion to succeed, got: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true")
+	}
+	runArgs := resolved["runArgs"].([]any)
+	if runArgs[1] != "LANG=en_US.UTF-8" {
+		t.Fatalf("expected expanded runArgs[1]=LANG=en_US.UTF-8, got %v", runArgs[1])
 	}
 }
 

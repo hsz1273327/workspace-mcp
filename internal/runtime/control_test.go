@@ -186,18 +186,20 @@ func TestDevContainerUpIdempotentAndTimeoutGuidance(t *testing.T) {
 		t.Fatalf("expected actionable timeout guidance, got: %v", err)
 	}
 
-	// PrepareDevContainerLifecycleCommand builds expected up/rebuild argv.
-	upCmd, err := router.PrepareDevContainerLifecycleCommand(context.Background(), repoWithDC, false)
+	// PrepareDevContainerLifecycleCommandWithCleanup builds expected up/rebuild argv.
+	upCmd, upCleanup, err := router.PrepareDevContainerLifecycleCommandWithCleanup(context.Background(), repoWithDC, false)
 	if err != nil {
-		t.Fatalf("PrepareDevContainerLifecycleCommand(up): %v", err)
+		t.Fatalf("PrepareDevContainerLifecycleCommandWithCleanup(up): %v", err)
 	}
+	defer upCleanup()
 	if got, want := strings.Join(upCmd.Args[1:], " "), "up --workspace-folder "+repoWithDC; got != want {
 		t.Fatalf("unexpected prepared up args: got %q, want %q", got, want)
 	}
-	rebuildCmd, err := router.PrepareDevContainerLifecycleCommand(context.Background(), repoWithDC, true)
+	rebuildCmd, rebuildCleanup, err := router.PrepareDevContainerLifecycleCommandWithCleanup(context.Background(), repoWithDC, true)
 	if err != nil {
-		t.Fatalf("PrepareDevContainerLifecycleCommand(rebuild): %v", err)
+		t.Fatalf("PrepareDevContainerLifecycleCommandWithCleanup(rebuild): %v", err)
 	}
+	defer rebuildCleanup()
 	if got, want := strings.Join(rebuildCmd.Args[1:], " "), "up --remove-existing-container --workspace-folder "+repoWithDC; got != want {
 		t.Fatalf("unexpected prepared rebuild args: got %q, want %q", got, want)
 	}

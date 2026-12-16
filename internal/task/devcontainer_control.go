@@ -281,7 +281,6 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		}
 		return nil, err
 	}
-	cmd.Env = runtime.SanitizeDevContainerEnv(m.output.FilterEnv(os.Environ()))
 
 	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())

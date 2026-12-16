@@ -114,12 +114,13 @@ func TestDevContainerExecutor_CustomEnvFilterAppliedEverywhere_R14(t *testing.T)
 		}
 	}
 
-	// 1. PrepareLifecycleCommand
-	lifeCmd, err := router.devContainer.PrepareLifecycleCommand(context.Background(), ws, false)
+	// 1. PrepareLifecycleCommandWithCleanup
+	lifeCmd, cleanup, err := router.devContainer.PrepareLifecycleCommandWithCleanup(context.Background(), ws, false)
 	if err != nil {
-		t.Fatalf("PrepareLifecycleCommand: %v", err)
+		t.Fatalf("PrepareLifecycleCommandWithCleanup: %v", err)
 	}
-	assertEnvClean(t, "PrepareLifecycleCommand", lifeCmd.Env)
+	defer cleanup()
+	assertEnvClean(t, "PrepareLifecycleCommandWithCleanup", lifeCmd.Env)
 
 	// 2. Up (executes runDevContainerUp)
 	if _, err := router.devContainer.Up(context.Background(), ws); err != nil {

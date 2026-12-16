@@ -85,13 +85,6 @@ func (e *DevContainerExecutor) Up(ctx context.Context, workspaceFolder string) (
 	return true, nil
 }
 
-// PrepareLifecycleCommand constructs an exec.Cmd for `devcontainer up` (or rebuild with
-// `--remove-existing-container`) so callers can run it asynchronously with full log streaming.
-func (e *DevContainerExecutor) PrepareLifecycleCommand(ctx context.Context, workspaceFolder string, rebuild bool) (*exec.Cmd, error) {
-	cmd, _, err := e.PrepareLifecycleCommandWithCleanup(ctx, workspaceFolder, rebuild)
-	return cmd, err
-}
-
 // PrepareLifecycleCommandWithCleanup constructs an exec.Cmd for `devcontainer up` (or rebuild)
 // and returns a cleanup callback to remove any temporary `--override-config` file once the
 // command completes or fails to start.
@@ -225,12 +218,6 @@ func (r *Router) DevContainerStatus(ctx context.Context, projectName, repoRoot s
 // UpDevContainer ensures the Dev Container for repoRoot is running.
 func (r *Router) UpDevContainer(ctx context.Context, repoRoot string) (bool, error) {
 	return r.devContainer.Up(ctx, repoRoot)
-}
-
-// PrepareDevContainerLifecycleCommand prepares a `devcontainer up` (or rebuild) command
-// for asynchronous background execution.
-func (r *Router) PrepareDevContainerLifecycleCommand(ctx context.Context, repoRoot string, rebuild bool) (*exec.Cmd, error) {
-	return r.devContainer.PrepareLifecycleCommand(ctx, repoRoot, rebuild)
 }
 
 // PrepareDevContainerLifecycleCommandWithCleanup prepares a `devcontainer up` (or rebuild) command
