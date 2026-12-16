@@ -148,6 +148,9 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 			"--output", "json",
 		}
 		if ms != "" {
+			if strings.ContainsRune(ms, ',') {
+				return nil, fmt.Errorf("gitea milestone %q cannot contain commas", ms)
+			}
 			args = append(args, "--milestones", ms)
 		}
 		if len(cleanLabels) > 0 {

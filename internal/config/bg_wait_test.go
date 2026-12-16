@@ -92,6 +92,22 @@ func TestBGWaitTimeoutConfigDefaultsAndValidation(t *testing.T) {
 	}
 
 	c = validBase()
+	c.Server.WriteTimeout = Duration{Duration: time.Second}
+	c.Execution.DefaultBGWaitTimeout = Duration{Duration: 500 * time.Millisecond}
+	c.Execution.MaxBGWaitTimeout = Duration{Duration: 999 * time.Millisecond}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {
+		t.Fatalf("expected explicit 999ms max_bg_wait_timeout with 1s write_timeout to fail, got: %v", err)
+	}
+
+	c = validBase()
+	c.Server.WriteTimeout = Duration{Duration: time.Second}
+	c.Execution.DefaultBGWaitTimeout = Duration{Duration: 500 * time.Millisecond}
+	c.Execution.MaxBGWaitTimeout = Duration{Duration: 500 * time.Millisecond}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected explicit 500ms max_bg_wait_timeout with 1s write_timeout to pass, got: %v", err)
+	}
+
+	c = validBase()
 	c.Server.WriteTimeout = Duration{Duration: 60 * time.Second}
 	c.Execution.MaxBGWaitTimeout = Duration{Duration: 90 * time.Second}
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {

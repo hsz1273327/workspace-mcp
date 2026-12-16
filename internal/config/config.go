@@ -657,11 +657,11 @@ const bgWaitWriteTimeoutMargin = time.Second
 // that set server.write_timeout <= 60s without explicitly configuring bg_wait timeouts.
 func clampDerivedBGWaitDefaults(cfg *Config, meta configLoadMeta) {
 	if cfg.Server.WriteTimeout.Duration > 0 && !meta.explicitMaxBGWaitTimeout {
-		if cfg.Execution.MaxBGWaitTimeout.Duration+bgWaitWriteTimeoutMargin > cfg.Server.WriteTimeout.Duration {
+		if cfg.Server.WriteTimeout.Duration > bgWaitWriteTimeoutMargin && cfg.Execution.MaxBGWaitTimeout.Duration > cfg.Server.WriteTimeout.Duration-bgWaitWriteTimeoutMargin {
 			clamped := cfg.Server.WriteTimeout.Duration - bgWaitWriteTimeoutMargin
-			if clamped <= 0 {
-				clamped = cfg.Server.WriteTimeout.Duration / 2
-			}
+			cfg.Execution.MaxBGWaitTimeout = Duration{Duration: clamped}
+		} else if cfg.Server.WriteTimeout.Duration <= bgWaitWriteTimeoutMargin && cfg.Execution.MaxBGWaitTimeout.Duration > cfg.Server.WriteTimeout.Duration/2 {
+			clamped := cfg.Server.WriteTimeout.Duration / 2
 			if clamped > 0 {
 				cfg.Execution.MaxBGWaitTimeout = Duration{Duration: clamped}
 			}
@@ -1419,11 +1419,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.WriteTimeout.Duration > 0 {
 		if c.Server.WriteTimeout.Duration > bgWaitWriteTimeoutMargin {
-			if c.Execution.MaxBGWaitTimeout.Duration+bgWaitWriteTimeoutMargin > c.Server.WriteTimeout.Duration {
+			if c.Execution.MaxBGWaitTimeout.Duration > c.Server.WriteTimeout.Duration-bgWaitWriteTimeoutMargin {
 				return fmt.Errorf("execution.max_bg_wait_timeout must leave at least %s margin below server.write_timeout", bgWaitWriteTimeoutMargin)
 			}
-		} else if c.Execution.MaxBGWaitTimeout.Duration >= c.Server.WriteTimeout.Duration {
-			return errors.New("execution.max_bg_wait_timeout must be less than server.write_timeout")
+		} else if c.Execution.MaxBGWaitTimeout.Duration > c.Server.WriteTimeout.Duration/2 {
+			return errors.New("execution.max_bg_wait_timeout must not exceed half of server.write_timeout when server.write_timeout <= 1s")
 		}
 	}
 	if c.Execution.BGWaitProgressInterval.Duration < 100*time.Millisecond {

@@ -399,7 +399,8 @@ func TestResolveAuthorizerReviewerForgeWorkflowReadOnly(t *testing.T) {
 	deps.Config.Auth.OAuth.Provider = "builtin"
 	deps.Config.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
 		"reviewer-client": {
-			Role: "reviewer",
+			Role:            "reviewer",
+			AllowedProjects: []string{"github.com/org/allowed"},
 		},
 	}
 	authz, err := resolveAuthorizer(deps)
@@ -411,6 +412,12 @@ func TestResolveAuthorizerReviewerForgeWorkflowReadOnly(t *testing.T) {
 	}
 	if authz.AuthorizeWrite(security.WithOAuthClientID(context.Background(), "reviewer-client")) {
 		t.Fatal("expected reviewer role to remain denied write capability for mutating forge_workflow actions")
+	}
+	if !authz.AllowProject("reviewer-client", "github.com/org/allowed") {
+		t.Fatal("expected reviewer role to access allowed project for forge_workflow list actions")
+	}
+	if authz.AllowProject("reviewer-client", "github.com/org/forbidden") {
+		t.Fatal("expected reviewer role to be denied unauthorized project for forge_workflow list actions")
 	}
 
 	// Config validation must also classify forge_workflow as read-only so a developer client

@@ -959,10 +959,12 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		}
 		tmpPolicy := m.controlPolicy.gitCommitPolicy
 		tmpPolicy.Enabled = true
+		var checkedFiles []string
 		if len(staged) > 0 {
 			if err := m.evaluateGitCommitPolicyWithOverride(ctx, repoRoot, resolvedDir, project, []string{"commit", "-m", "docs check"}, cmdEnv, tmpPolicy); err != nil {
 				return "", "", err
 			}
+			checkedFiles = staged
 		} else {
 			// When nothing is staged, still verify unstaged working-tree edits or HEAD commit doc parity.
 			files, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
@@ -981,6 +983,10 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 					return "", "", err
 				}
 			}
+			checkedFiles = files
+		}
+		if !hasDocumentationFiles(checkedFiles, tmpPolicy, project) {
+			return "", "", fmt.Errorf("cannot verify [docs] checkpoint: no modified or recently committed documentation files found; stage or commit documentation updates (or pass evidence_source=%q with a traceable note if no docs changes are needed)", EvidenceSourceExternal)
 		}
 		if evID != "" {
 			cleanEV, err := sanitizeEvidenceID(evID)
@@ -1170,8 +1176,9 @@ func parseForgeIssueBody(raw string) (string, error) {
 			line = trimmed[offset : offset+lineEnd]
 			nextOffset = offset + lineEnd + 1
 		}
-		if len(line) > 0 && line[0] == '{' {
-			tail := trimmed[offset:]
+		leadingWS := len(line) - len(strings.TrimLeft(line, " \t\r"))
+		if leadingWS < len(line) && line[leadingWS] == '{' {
+			tail := trimmed[offset+leadingWS:]
 			dec := json.NewDecoder(strings.NewReader(tail))
 			var candidate issuePayload
 			if err := dec.Decode(&candidate); err == nil && jsonDecoderEndsOnLineBoundary(tail, dec.InputOffset()) {

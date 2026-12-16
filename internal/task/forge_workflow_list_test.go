@@ -300,6 +300,9 @@ exit 1
 	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: "gitea.example.com/org/app", Labels: []string{"bug,p1"}}); err == nil || !strings.Contains(err.Error(), "commas") {
 		t.Fatalf("expected gitea label with comma to be rejected, got: %v", err)
 	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "list_issues", WorkDir: "gitea.example.com/org/app", Milestone: "v1.0,v2.0"}); err == nil || !strings.Contains(err.Error(), "commas") {
+		t.Fatalf("expected gitea milestone with comma to be rejected, got: %v", err)
+	}
 
 	ghLogged, _ := os.ReadFile(ghLog)
 	ghArgs := string(ghLogged)
@@ -352,6 +355,10 @@ func TestUnmarshalForgeJSONArrayEdgeCases(t *testing.T) {
 	noisyBody, err := parseForgeIssueBody("[warn] deprecated\n{\"body\":\"hello world\"}\n[notice] done\n")
 	if err != nil || noisyBody != "hello world" {
 		t.Fatalf("expected noisy JSON issue body to parse, got %q (err=%v)", noisyBody, err)
+	}
+	indentedBody, err := parseForgeIssueBody("[warn] deprecated\n  {\"body\":\"indented world\"}\n")
+	if err != nil || indentedBody != "indented world" {
+		t.Fatalf("expected indented JSON issue body after warning to parse, got %q (err=%v)", indentedBody, err)
 	}
 	emptyBody, err := parseForgeIssueBody(`{"body":""}`)
 	if err != nil || emptyBody != "" {

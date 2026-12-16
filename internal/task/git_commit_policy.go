@@ -610,6 +610,16 @@ func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommit
 	return checkBilingualDocsInRoot(root, files, fileSet, eff)
 }
 
+func hasDocumentationFiles(files []string, policy GitCommitPolicy, project string) bool {
+	eff := resolveEffectiveGitCommitPolicy(policy, project)
+	for _, f := range files {
+		if matchesAnyGlob(f, eff.docGlobs) || isBilingualMarkdownPath(f) {
+			return true
+		}
+	}
+	return false
+}
+
 func checkBilingualDocsInRoot(root *os.Root, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {
 	// 5. Bilingual document parity check.
 	if eff.requireBilingualParity {

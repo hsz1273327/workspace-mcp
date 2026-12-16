@@ -695,6 +695,29 @@ func TestForgeWorkflowDocsEvidenceClassificationAndGiteaCreateLabels(t *testing.
 	})
 	ctx := context.Background()
 
+	// An app.go-only commit without any documentation changes must be rejected for control-plane [docs].
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "check_item",
+		WorkDir:     ghProj,
+		IssueNumber: 7,
+		ItemIndex:   1,
+		EvidenceID:  "2026-05-01",
+	}); err == nil || !strings.Contains(err.Error(), "no modified or recently committed documentation files") {
+		t.Fatalf("expected [docs] check without documentation changes to fail, got: %v", err)
+	}
+
+	// Commit an actual documentation file so control-plane [docs] verification inspects real docs.
+	if err := os.WriteFile(filepath.Join(ghDir, "README.md"), []byte("# Docs\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, gitArgs := range [][]string{{"add", "README.md"}, {"commit", "-m", "docs: add README"}} {
+		cmd := exec.Command("git", gitArgs...)
+		cmd.Dir = ghDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", gitArgs, err, string(out))
+		}
+	}
+
 	// [docs] evidence_id carrying an [external] marker must report consistent EvidenceSource with Gate.
 	res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
 		Action:      "check_item",
