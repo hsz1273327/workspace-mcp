@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os/exec"
@@ -809,6 +810,15 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Name:        "forge_workflow",
 		Description: "Unified template-enforced GitHub (gh) / Gitea (tea) workflow tool: list_milestones, list_issues (compact normalized JSON), create_milestone, create_issue (with structured checkpoints), check_item (tiered evidence: control_plane verified default for [review]/[test]/[docs], or explicit external with traceable note/evidence_id), verify_gate, and create_release (enforcing bilingual zh+en release notes).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ForgeWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		switch action {
+		case "list_milestones", "list_issues", "verify_gate":
+			// Read-only forge_workflow actions are permitted for read-only / reviewer clients.
+		default:
+			if err := authorizeWriteAction(ctx, authz, fmt.Sprintf("forge_workflow(action=%s)", action)); err != nil {
+				return nil, nil, err
+			}
+		}
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
 			return nil, nil, err
@@ -917,7 +927,13 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			} else {
 				var waitDur time.Duration
 				if in.WaitTimeoutSec != nil {
-					waitDur = time.Duration(*in.WaitTimeoutSec) * time.Second
+					sec := int64(*in.WaitTimeoutSec)
+					const maxDurationSec = math.MaxInt64 / int64(time.Second)
+					if sec > maxDurationSec {
+						waitDur = time.Duration(math.MaxInt64)
+					} else {
+						waitDur = time.Duration(sec) * time.Second
+					}
 				}
 				opts := task.WaitBGOptions{
 					WaitTimeout:     waitDur,

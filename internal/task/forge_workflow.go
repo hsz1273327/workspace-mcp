@@ -29,7 +29,40 @@ const (
 
 	defaultWorkflowListLimit = 30
 	maxWorkflowListLimit     = 100
+	maxForgePayloadReadBytes = 8 * 1024 * 1024
 )
+
+// readCompleteSyncOutput returns the full, untruncated output of a synchronous
+// control-plane CLI invocation. When inline output was truncated by OutputProcessor,
+// it reads the complete redacted log persisted at res.LogPath (bounded by
+// maxForgePayloadReadBytes); if no log was persisted or reading fails, it returns
+// an actionable error so callers never parse truncated JSON or overwrite issue bodies
+// with corrupted content.
+func readCompleteSyncOutput(res *SyncResult) (string, error) {
+	if res == nil {
+		return "", errors.New("empty control-plane CLI result")
+	}
+	if !res.Truncated {
+		return res.Output, nil
+	}
+	logPath := strings.TrimSpace(res.LogPath)
+	if logPath == "" {
+		return "", errors.New("forge CLI output exceeded execution.max_inline_output_bytes and no full task log was persisted; lower limit or raise execution.max_inline_output_bytes")
+	}
+	f, err := os.Open(logPath)
+	if err != nil {
+		return "", fmt.Errorf("forge CLI output was truncated and full log could not be opened: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxForgePayloadReadBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read full forge CLI log: %w", err)
+	}
+	if int64(len(data)) > maxForgePayloadReadBytes {
+		return "", fmt.Errorf("forge CLI output exceeded maximum supported payload size (%d bytes); narrow the query or lower limit", maxForgePayloadReadBytes)
+	}
+	return string(data), nil
+}
 
 // ForgeWorkflowPolicy configures the forge_workflow engine and PR gate.
 type ForgeWorkflowPolicy struct {
@@ -1073,11 +1106,15 @@ func (m *Manager) fetchIssueBody(ctx context.Context, project, resolvedDir, plat
 	if res.ExitCode != 0 {
 		return "", fmt.Errorf("fetch issue #%d via %s failed (exit %d): %s", issueNumber, cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
+	fullOutput, err := readCompleteSyncOutput(res)
+	if err != nil {
+		return "", fmt.Errorf("fetch issue #%d via %s: %w", issueNumber, cli, err)
+	}
 	var payload struct {
 		Body        string `json:"body"`
 		Description string `json:"description"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Output)), &payload); err == nil {
+	if err := json.Unmarshal([]byte(strings.TrimSpace(fullOutput)), &payload); err == nil {
 		if payload.Body != "" {
 			return payload.Body, nil
 		}
@@ -1085,7 +1122,7 @@ func (m *Manager) fetchIssueBody(ctx context.Context, project, resolvedDir, plat
 			return payload.Description, nil
 		}
 	}
-	return res.Output, nil
+	return fullOutput, nil
 }
 
 // evaluateForgePRGate intercepts `gh pr create|merge` and `tea pulls create|merge` when

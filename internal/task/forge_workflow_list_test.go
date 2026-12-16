@@ -313,3 +313,150 @@ exit 1
 		t.Fatalf("unexpected tea args: %s", teaArgs)
 	}
 }
+
+func TestUnmarshalForgeJSONArrayEdgeCases(t *testing.T) {
+	// Bracketed stderr warning lines before and after a valid JSON array must be tolerated.
+	withBracketedWarnings := "[warn] deprecated flag\n[{\"number\": 7, \"title\": \"ok\"}]\n[notice] done\n"
+	rows, err := unmarshalForgeJSONArray(withBracketedWarnings)
+	if err != nil {
+		t.Fatalf("expected bracketed warnings around JSON array to parse, got err: %v", err)
+	}
+	if len(rows) != 1 || rows[0]["title"] != "ok" {
+		t.Fatalf("unexpected rows: %+v", rows)
+	}
+
+	// A pure JSON object containing a nested array must be rejected, not misparsed as rows.
+	errObj := `{"message":"validation failed","errors":[{"resource":"Issue","code":"invalid"}]}`
+	if rows, err := unmarshalForgeJSONArray(errObj); err == nil {
+		t.Fatalf("expected JSON object with nested array to fail, got rows=%+v", rows)
+	}
+
+	// A warning line followed by a JSON object containing a nested array must also be rejected.
+	warnThenObj := "[warn] rate limit near\n{\n  \"message\": \"failed\",\n  \"errors\":\n  [\n    {\"code\": 1}\n  ]\n}\n"
+	if rows, err := unmarshalForgeJSONArray(warnThenObj); err == nil {
+		t.Fatalf("expected warning + JSON object with nested array to fail, got rows=%+v", rows)
+	}
+}
+
+func TestForgeWorkflowTruncatedOutputHandling(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "owner", "bigrepo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a JSON array of 10 issues and an oversized issue body that exceed a small 512-byte inline limit.
+	var issues []map[string]any
+	for i := 1; i <= 10; i++ {
+		issues = append(issues, map[string]any{
+			"number": i,
+			"title":  "Long issue title padding " + strings.Repeat("x", 80),
+			"state":  "OPEN",
+			"url":    "https://github.com/owner/bigrepo/issues/1",
+		})
+	}
+	bigListJSON, err := json.Marshal(issues)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigBody := "## Background\n" + strings.Repeat("Long context line.\n", 60) + "\n## Checkpoints\n- [ ] `[test]` unit tests\n"
+	bigIssueJSON, err := json.Marshal(map[string]string{"body": bigBody})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	editCalledFile := filepath.Join(t.TempDir(), "edit_called")
+	listFile := filepath.Join(t.TempDir(), "list.json")
+	issueFile := filepath.Join(t.TempDir(), "issue.json")
+	if err := os.WriteFile(listFile, bigListJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(issueFile, bigIssueJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ghStub := `#!/bin/sh
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  cat "` + listFile + `"
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  cat "` + issueFile + `"
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "edit" ]; then
+  echo "edited" > "` + editCalledFile + `"
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(binDir, "gh"), []byte(ghStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(wsRoot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+
+	// Case 1: With logDir configured, truncated inline output recovers full JSON from LogPath.
+	withLogProc := security.NewOutputProcessor(t.TempDir(), 512, nil)
+	mgrWithLog := NewManager(guard, router, withLogProc, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     20 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+		ControlCLI:         DefaultControlCLIPolicy(),
+	})
+	listRes, err := mgrWithLog.RunForgeWorkflow(context.Background(), ForgeWorkflowRequest{
+		Action:  "list_issues",
+		WorkDir: "github.com/owner/bigrepo",
+	})
+	if err != nil {
+		t.Fatalf("expected truncated list_issues to recover via LogPath, got err: %v", err)
+	}
+	if listRes.Issues == nil || len(*listRes.Issues) != 10 {
+		t.Fatalf("expected 10 recovered issues, got %+v", listRes.Issues)
+	}
+	if _, err := mgrWithLog.RunForgeWorkflow(context.Background(), ForgeWorkflowRequest{
+		Action:      "verify_gate",
+		WorkDir:     "github.com/owner/bigrepo",
+		IssueNumber: 1,
+	}); err != nil {
+		t.Fatalf("expected truncated verify_gate to recover full issue body via LogPath, got err: %v", err)
+	}
+
+	// Case 2: Without logDir (no persisted full log), truncated output must fail cleanly
+	// and check_item must NOT edit/corrupt the issue body.
+	noLogProc := security.NewOutputProcessor("", 512, nil)
+	mgrNoLog := NewManager(guard, router, noLogProc, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     20 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+		ControlCLI:         DefaultControlCLIPolicy(),
+	})
+	if _, err := mgrNoLog.RunForgeWorkflow(context.Background(), ForgeWorkflowRequest{
+		Action:  "list_issues",
+		WorkDir: "github.com/owner/bigrepo",
+	}); err == nil || !strings.Contains(err.Error(), "max_inline_output_bytes") {
+		t.Fatalf("expected actionable truncation error for list_issues without logDir, got: %v", err)
+	}
+	if _, err := mgrNoLog.RunForgeWorkflow(context.Background(), ForgeWorkflowRequest{
+		Action:         "check_item",
+		WorkDir:        "github.com/owner/bigrepo",
+		IssueNumber:    1,
+		ItemIndex:      1,
+		EvidenceSource: EvidenceSourceExternal,
+		Note:           "ran outside",
+	}); err == nil || !strings.Contains(err.Error(), "max_inline_output_bytes") {
+		t.Fatalf("expected actionable truncation error for check_item without logDir, got: %v", err)
+	}
+	if _, statErr := os.Stat(editCalledFile); statErr == nil {
+		t.Fatal("check_item must NOT invoke gh issue edit when fetched issue body was truncated")
+	}
+}

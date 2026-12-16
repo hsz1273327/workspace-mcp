@@ -391,3 +391,25 @@ func TestResolveAuthorizerAllowedToolsSharedSpaceWriteGating(t *testing.T) {
 		t.Fatal("expected shared-space write allowed with allow_shared_space_write=true")
 	}
 }
+
+func TestResolveAuthorizerReviewerForgeWorkflowReadOnly(t *testing.T) {
+	deps := newTestDeps(t, false)
+	deps.Config.Auth.LocalDevBypass = false
+	deps.Config.Auth.Mode = "oauth"
+	deps.Config.Auth.OAuth.Provider = "builtin"
+	deps.Config.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
+		"reviewer-client": {
+			Role: "reviewer",
+		},
+	}
+	authz, err := resolveAuthorizer(deps)
+	if err != nil {
+		t.Fatalf("resolveAuthorizer: %v", err)
+	}
+	if !authz.AllowTool("reviewer-client", "forge_workflow") {
+		t.Fatal("expected reviewer role to be allowed to invoke read-only forge_workflow actions")
+	}
+	if authz.AuthorizeWrite(security.WithOAuthClientID(context.Background(), "reviewer-client")) {
+		t.Fatal("expected reviewer role to remain denied write capability for mutating forge_workflow actions")
+	}
+}
