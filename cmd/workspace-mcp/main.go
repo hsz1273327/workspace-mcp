@@ -135,9 +135,10 @@ func runServer(configPath string) error {
 			ExtraDeniedGitSubcommands: cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands,
 			GitCommitPolicy:           buildTaskGitCommitPolicy(cfg.Execution.ControlCLI.GitCommitPolicy),
 			ForgeWorkflow: task.ForgeWorkflowPolicy{
-				PRGateEnabled:  cfg.Execution.ControlCLI.ForgeWorkflow.PRGateEnabled,
-				ExemptPrefixes: cfg.Execution.ControlCLI.ForgeWorkflow.ExemptPrefixes,
-				TemplateDir:    cfg.Execution.ControlCLI.ForgeWorkflow.TemplateDir,
+				PRGateEnabled:           cfg.Execution.ControlCLI.ForgeWorkflow.PRGateEnabled,
+				RequireVerifiedEvidence: cfg.Execution.ControlCLI.ForgeWorkflow.RequireVerifiedEvidence,
+				ExemptPrefixes:          cfg.Execution.ControlCLI.ForgeWorkflow.ExemptPrefixes,
+				TemplateDir:             cfg.Execution.ControlCLI.ForgeWorkflow.TemplateDir,
 			},
 		},
 		Sandbox: security.SandboxConfig{

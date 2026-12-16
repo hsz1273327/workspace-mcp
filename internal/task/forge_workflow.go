@@ -21,6 +21,9 @@ const (
 	ForgePlatformGitHub = "github"
 	ForgePlatformGitea  = "gitea"
 
+	EvidenceSourceControlPlane = "control_plane"
+	EvidenceSourceExternal     = "external"
+
 	defaultWorkflowTemplateDir = ".workspace-mcp/templates"
 	maxWorkflowTemplateBytes   = 64 * 1024
 
@@ -30,9 +33,10 @@ const (
 
 // ForgeWorkflowPolicy configures the forge_workflow engine and PR gate.
 type ForgeWorkflowPolicy struct {
-	PRGateEnabled  bool
-	ExemptPrefixes []string
-	TemplateDir    string
+	PRGateEnabled           bool
+	RequireVerifiedEvidence bool
+	ExemptPrefixes          []string
+	TemplateDir             string
 }
 
 // WorkflowCheckpointInput defines one structured checkpoint item for create_issue.
@@ -74,11 +78,12 @@ type ForgeWorkflowRequest struct {
 	Labels      []string
 
 	// check_item / verify_gate
-	IssueNumber int
-	ItemIndex   int    // 1-based checkpoint index
-	ItemMatch   string // substring match if ItemIndex == 0
-	EvidenceID  string
-	Note        string
+	IssueNumber    int
+	ItemIndex      int    // 1-based checkpoint index
+	ItemMatch      string // substring match if ItemIndex == 0
+	EvidenceID     string
+	Note           string
+	EvidenceSource string // optional: "control_plane" (default) | "external"
 
 	// create_release
 	Tag        string
@@ -121,6 +126,7 @@ type ForgeWorkflowResult struct {
 	CLIOutput        string                `json:"cli_output,omitempty"`
 	IssueNumber      int                   `json:"issue_number,omitempty"`
 	VerifiedEvidence string                `json:"verified_evidence,omitempty"`
+	EvidenceSource   string                `json:"evidence_source,omitempty"`
 	Gate             *WorkflowGateResult   `json:"gate,omitempty"`
 	Milestones       *[]ForgeMilestoneItem `json:"milestones,omitempty"`
 	Issues           *[]ForgeIssueItem     `json:"issues,omitempty"`
@@ -128,22 +134,24 @@ type ForgeWorkflowResult struct {
 
 // WorkflowCheckpointState represents a parsed checkpoint line from an Issue body.
 type WorkflowCheckpointState struct {
-	Index    int    `json:"index"`
-	Kind     string `json:"kind"`
-	Checked  bool   `json:"checked"`
-	Text     string `json:"text"`
-	Evidence string `json:"evidence,omitempty"`
+	Index          int    `json:"index"`
+	Kind           string `json:"kind"`
+	Checked        bool   `json:"checked"`
+	Text           string `json:"text"`
+	Evidence       string `json:"evidence,omitempty"`
+	EvidenceSource string `json:"evidence_source,omitempty"`
 }
 
 // WorkflowGateResult reports checkpoint completion and evidence verification for an Issue.
 type WorkflowGateResult struct {
-	Passed          bool                      `json:"passed"`
-	IssueNumber     int                       `json:"issue_number"`
-	TotalItems      int                       `json:"total_items"`
-	CompletedItems  int                       `json:"completed_items"`
-	MissingItems    []string                  `json:"missing_items,omitempty"`
-	MissingEvidence []string                  `json:"missing_evidence,omitempty"`
-	Checkpoints     []WorkflowCheckpointState `json:"checkpoints,omitempty"`
+	Passed           bool                      `json:"passed"`
+	IssueNumber      int                       `json:"issue_number"`
+	TotalItems       int                       `json:"total_items"`
+	CompletedItems   int                       `json:"completed_items"`
+	MissingItems     []string                  `json:"missing_items,omitempty"`
+	MissingEvidence  []string                  `json:"missing_evidence,omitempty"`
+	ExternalEvidence []string                  `json:"external_evidence,omitempty"`
+	Checkpoints      []WorkflowCheckpointState `json:"checkpoints,omitempty"`
 }
 
 var (
@@ -355,6 +363,19 @@ func writeReleaseSection(b *strings.Builder, heading string, items []string) {
 	b.WriteString("\n")
 }
 
+func classifyEvidenceSource(evidence string) string {
+	ev := strings.ToLower(strings.TrimSpace(evidence))
+	if ev == "" {
+		return ""
+	}
+	if strings.HasPrefix(ev, "external:") ||
+		strings.HasSuffix(ev, "[external]") ||
+		strings.HasSuffix(ev, "[unverified]") {
+		return EvidenceSourceExternal
+	}
+	return EvidenceSourceControlPlane
+}
+
 // ParseIssueCheckpoints extracts standardized checkpoint items from an Issue body.
 func ParseIssueCheckpoints(body string) []WorkflowCheckpointState {
 	var items []WorkflowCheckpointState
@@ -374,18 +395,25 @@ func ParseIssueCheckpoints(body string) []WorkflowCheckpointState {
 		text := strings.TrimSpace(m[3])
 		text, evidence := extractEvidenceTag(text)
 		items = append(items, WorkflowCheckpointState{
-			Index:    idx,
-			Kind:     kind,
-			Checked:  checked,
-			Text:     text,
-			Evidence: evidence,
+			Index:          idx,
+			Kind:           kind,
+			Checked:        checked,
+			Text:           text,
+			Evidence:       evidence,
+			EvidenceSource: classifyEvidenceSource(evidence),
 		})
 	}
 	return items
 }
 
-// EvaluateWorkflowGate checks whether all parsed checkpoints are completed and carry evidence.
+// EvaluateWorkflowGate checks whether all parsed checkpoints are completed and carry evidence
+// (allowing explicit external evidence while surfacing it in ExternalEvidence).
 func EvaluateWorkflowGate(issueNumber int, body string) *WorkflowGateResult {
+	return EvaluateWorkflowGateWithOptions(issueNumber, body, false)
+}
+
+// EvaluateWorkflowGateWithOptions evaluates checkpoints and optionally requires control-plane verified evidence.
+func EvaluateWorkflowGateWithOptions(issueNumber int, body string, requireVerified bool) *WorkflowGateResult {
 	cps := ParseIssueCheckpoints(body)
 	res := &WorkflowGateResult{
 		IssueNumber: issueNumber,
@@ -403,8 +431,15 @@ func EvaluateWorkflowGate(issueNumber int, body string) *WorkflowGateResult {
 		} else {
 			res.MissingItems = append(res.MissingItems, fmt.Sprintf("#%d [%s] %s", cp.Index, cp.Kind, cp.Text))
 		}
-		if cp.Checked && (cp.Kind == "review" || cp.Kind == "test" || cp.Kind == "docs") && cp.Evidence == "" {
-			res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (missing verified evidence)", cp.Index, cp.Kind, cp.Text))
+		if cp.Checked && (cp.Kind == "review" || cp.Kind == "test" || cp.Kind == "docs") {
+			if cp.Evidence == "" {
+				res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (missing verified evidence)", cp.Index, cp.Kind, cp.Text))
+			} else if cp.EvidenceSource == EvidenceSourceExternal {
+				res.ExternalEvidence = append(res.ExternalEvidence, fmt.Sprintf("#%d [%s] %s (%s)", cp.Index, cp.Kind, cp.Text, cp.Evidence))
+				if requireVerified {
+					res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (external evidence rejected under require_verified_evidence)", cp.Index, cp.Kind, cp.Text))
+				}
+			}
 		}
 	}
 	res.Passed = len(res.MissingItems) == 0 && len(res.MissingEvidence) == 0
@@ -506,11 +541,12 @@ func ApplyCheckpointUpdate(body string, itemIndex int, itemMatch, verifiedEviden
 		if isMatch {
 			matchedLine = i
 			matchedState = WorkflowCheckpointState{
-				Index:    curIdx,
-				Kind:     kind,
-				Checked:  true,
-				Text:     text,
-				Evidence: verifiedEvidence,
+				Index:          curIdx,
+				Kind:           kind,
+				Checked:        true,
+				Text:           text,
+				Evidence:       verifiedEvidence,
+				EvidenceSource: classifyEvidenceSource(verifiedEvidence),
 			}
 			break
 		}
@@ -755,9 +791,9 @@ func (m *Manager) workflowCheckItem(ctx context.Context, project, repoRoot, reso
 		return nil, fmt.Errorf("checkpoint not found in issue #%d (item_index=%d item_match=%q)", req.IssueNumber, req.ItemIndex, req.ItemMatch)
 	}
 
-	verifiedEvidence, err := m.verifyCheckpointEvidence(ctx, project, repoRoot, resolvedDir, target.Kind, req.EvidenceID, req.Note)
+	verifiedEvidence, resolvedSource, err := m.verifyCheckpointEvidence(ctx, project, repoRoot, resolvedDir, target.Kind, req.EvidenceID, req.Note, req.EvidenceSource)
 	if err != nil {
-		return nil, fmt.Errorf("cannot check [%s] item #%d without valid control-plane evidence: %w", target.Kind, target.Index, err)
+		return nil, fmt.Errorf("cannot check [%s] item #%d without valid evidence: %w", target.Kind, target.Index, err)
 	}
 
 	updatedBody, _, err := ApplyCheckpointUpdate(body, target.Index, "", verifiedEvidence)
@@ -782,22 +818,55 @@ func (m *Manager) workflowCheckItem(ctx context.Context, project, repoRoot, reso
 		return nil, fmt.Errorf("%s check_item edit failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
 
-	gate := EvaluateWorkflowGate(req.IssueNumber, updatedBody)
+	gate := EvaluateWorkflowGateWithOptions(req.IssueNumber, updatedBody, m.controlPolicy.forgeWorkflow.RequireVerifiedEvidence)
 	return &ForgeWorkflowResult{
 		Action:           "check_item",
 		Platform:         platform,
 		Project:          project,
 		IssueNumber:      req.IssueNumber,
 		VerifiedEvidence: verifiedEvidence,
+		EvidenceSource:   resolvedSource,
 		Gate:             gate,
 		CLIOutput:        strings.TrimSpace(res.Output),
 	}, nil
 }
 
-func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoot, resolvedDir, kind, evidenceID, note string) (string, error) {
+func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoot, resolvedDir, kind, evidenceID, note, evidenceSource string) (string, string, error) {
 	evID := strings.TrimSpace(evidenceID)
 	noteClean := strings.TrimSpace(note)
 	normProj := strings.Trim(filepath.ToSlash(strings.TrimSpace(project)), "/")
+
+	source := strings.ToLower(strings.TrimSpace(evidenceSource))
+	switch source {
+	case "", EvidenceSourceControlPlane:
+		// default: verify against control-plane records below
+	case EvidenceSourceExternal:
+		var parts []string
+		if evID != "" {
+			cleanID, err := sanitizeEvidenceID(evID)
+			if err != nil {
+				return "", "", err
+			}
+			parts = append(parts, cleanID)
+		}
+		if noteClean != "" {
+			cleanNote, err := sanitizeEvidenceNote(noteClean)
+			if err != nil {
+				return "", "", err
+			}
+			parts = append(parts, cleanNote)
+		}
+		summary := strings.TrimSpace(strings.Join(parts, " - "))
+		for strings.HasPrefix(strings.ToLower(summary), "external:") {
+			summary = strings.TrimSpace(summary[len("external:"):])
+		}
+		if summary == "" {
+			return "", "", fmt.Errorf("evidence_source=%q requires a non-empty note or evidence_id describing the external evidence for [%s]", EvidenceSourceExternal, kind)
+		}
+		return "external: " + summary, EvidenceSourceExternal, nil
+	default:
+		return "", "", fmt.Errorf("invalid evidence_source %q (must be %q or %q)", evidenceSource, EvidenceSourceControlPlane, EvidenceSourceExternal)
+	}
 
 	switch kind {
 	case "review":
@@ -814,13 +883,13 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 				continue
 			}
 			if t.Status == BGStatusCompleted && t.ExitCode == 0 {
-				return t.ID, nil
+				return t.ID + " [verified]", EvidenceSourceControlPlane, nil
 			}
 		}
 		if evID != "" {
-			return "", fmt.Errorf("no completed review_code task %q found for project %q", evID, project)
+			return "", "", fmt.Errorf("no completed review_code task %q found for project %q (or pass evidence_source=%q with a traceable note/evidence_id)", evID, project, EvidenceSourceExternal)
 		}
-		return "", fmt.Errorf("no completed review_code (rev-*) record found for project %q; run review_code first", project)
+		return "", "", fmt.Errorf("no completed review_code (rev-*) record found for project %q; run review_code first (or pass evidence_source=%q with a traceable note/evidence_id)", project, EvidenceSourceExternal)
 
 	case "test":
 		// Require a real completed bg task (non-rev) for this project.
@@ -836,26 +905,26 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 				continue
 			}
 			if t.Status == BGStatusCompleted && t.ExitCode == 0 {
-				return t.ID, nil
+				return t.ID + " [verified]", EvidenceSourceControlPlane, nil
 			}
 		}
 		if evID != "" {
-			return "", fmt.Errorf("no passing background test task %q found for project %q", evID, project)
+			return "", "", fmt.Errorf("no passing background test task %q found for project %q (or pass evidence_source=%q with a traceable note/evidence_id)", evID, project, EvidenceSourceExternal)
 		}
-		return "", fmt.Errorf("no passing background test task record found for project %q; run tests via start_bg first", project)
+		return "", "", fmt.Errorf("no passing background test task record found for project %q; run tests via start_bg first (or pass evidence_source=%q with a traceable note/evidence_id)", project, EvidenceSourceExternal)
 
 	case "docs":
 		// Link with #129 bilingual parity & top-link checks on staged/modified/HEAD docs.
 		cmdEnv := setEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
 		staged, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 		if err != nil {
-			return "", fmt.Errorf("inspect staged files for docs check: %w", err)
+			return "", "", fmt.Errorf("inspect staged files for docs check: %w", err)
 		}
 		tmpPolicy := m.controlPolicy.gitCommitPolicy
 		tmpPolicy.Enabled = true
 		if len(staged) > 0 {
 			if err := m.evaluateGitCommitPolicyWithOverride(ctx, repoRoot, resolvedDir, project, []string{"commit", "-m", "docs check"}, cmdEnv, tmpPolicy); err != nil {
-				return "", err
+				return "", "", err
 			}
 		} else {
 			// When nothing is staged, still verify unstaged working-tree edits or HEAD commit doc parity.
@@ -865,28 +934,36 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			}
 			if len(files) > 0 {
 				if err := checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project); err != nil {
-					return "", err
+					return "", "", err
 				}
 			}
 		}
 		if evID != "" {
 			cleanEV, err := sanitizeEvidenceID(evID)
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
-			return "docs-verified:" + cleanEV, nil
+			return "docs-verified:" + cleanEV, EvidenceSourceControlPlane, nil
 		}
-		return "docs-verified", nil
+		return "docs-verified", EvidenceSourceControlPlane, nil
 
 	default:
 		// research / dev
 		if evID != "" {
-			return sanitizeEvidenceID(evID)
+			cleanID, err := sanitizeEvidenceID(evID)
+			if err != nil {
+				return "", "", err
+			}
+			return cleanID, EvidenceSourceControlPlane, nil
 		}
 		if noteClean != "" {
-			return sanitizeEvidenceNote(noteClean)
+			cleanNote, err := sanitizeEvidenceNote(noteClean)
+			if err != nil {
+				return "", "", err
+			}
+			return cleanNote, EvidenceSourceControlPlane, nil
 		}
-		return "", fmt.Errorf("provide evidence_id or note to record traceable evidence for [%s]", kind)
+		return "", "", fmt.Errorf("provide evidence_id or note to record traceable evidence for [%s]", kind)
 	}
 }
 
@@ -898,7 +975,7 @@ func (m *Manager) workflowVerifyGate(ctx context.Context, project, resolvedDir, 
 	if err != nil {
 		return nil, err
 	}
-	gate := EvaluateWorkflowGate(req.IssueNumber, body)
+	gate := EvaluateWorkflowGateWithOptions(req.IssueNumber, body, m.controlPolicy.forgeWorkflow.RequireVerifiedEvidence)
 	return &ForgeWorkflowResult{
 		Action:      "verify_gate",
 		Platform:    platform,
@@ -1079,7 +1156,7 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	if err != nil {
 		return fmt.Errorf("forge workflow PR gate failed to inspect issue #%d: %w", issueNum, err)
 	}
-	gate := EvaluateWorkflowGate(issueNum, body)
+	gate := EvaluateWorkflowGateWithOptions(issueNum, body, wf.RequireVerifiedEvidence)
 	if !gate.Passed {
 		var reasons []string
 		if len(gate.MissingItems) > 0 {

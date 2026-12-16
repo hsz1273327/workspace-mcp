@@ -246,9 +246,10 @@ type GitCommitProjectPolicy struct {
 // ForgeWorkflowConfig configures the unified forge_workflow tool and optional
 // evidence-backed PR create/merge gate for gh/tea.
 type ForgeWorkflowConfig struct {
-	PRGateEnabled  bool     `json:"pr_gate_enabled"`
-	ExemptPrefixes []string `json:"exempt_prefixes,omitempty"`
-	TemplateDir    string   `json:"template_dir,omitempty"`
+	PRGateEnabled           bool     `json:"pr_gate_enabled"`
+	RequireVerifiedEvidence bool     `json:"require_verified_evidence"`
+	ExemptPrefixes          []string `json:"exempt_prefixes,omitempty"`
+	TemplateDir             string   `json:"template_dir,omitempty"`
 }
 
 // ControlCLIConfig configures allowlist/denylist policy for run_control_cli.
