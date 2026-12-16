@@ -256,7 +256,7 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		IssueNumber: 42,
 		ItemIndex:   1,
 	})
-	if err != nil || chk1.VerifiedEvidence != bgInfo.ID {
+	if err != nil || chk1.VerifiedEvidence != bgInfo.ID+" [verified]" || chk1.EvidenceSource != EvidenceSourceControlPlane {
 		t.Fatalf("expected [test] check_item to succeed with %s, got res=%+v err=%v", bgInfo.ID, chk1, err)
 	}
 	chk2, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
@@ -265,7 +265,7 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		IssueNumber: 42,
 		ItemIndex:   2,
 	})
-	if err != nil || chk2.VerifiedEvidence != revInfo.ID || !chk2.Gate.Passed {
+	if err != nil || chk2.VerifiedEvidence != revInfo.ID+" [verified]" || chk2.EvidenceSource != EvidenceSourceControlPlane || !chk2.Gate.Passed {
 		t.Fatalf("expected [review] check_item to succeed and pass gate, got res=%+v err=%v", chk2, err)
 	}
 
@@ -492,5 +492,139 @@ func TestDetectForgePlatform(t *testing.T) {
 	got, err = mGHEPort.detectForgePlatform("ghe.corp.local:8443/team/repo", "")
 	if err != nil || got != ForgePlatformGitHub {
 		t.Fatalf("expected configured GHE host:port to match host:port project, got %q (err=%v)", got, err)
+	}
+}
+
+func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
+	// 1. Parsing & classification: legacy untagged -> control_plane; [verified] -> control_plane; external: -> external.
+	legacyBody := "## Checkpoints\n" +
+		"- [x] [test] Legacy test (evidence: bg-legacy)\n" +
+		"- [x] [review] Verified review (evidence: rev-100 [verified])\n" +
+		"- [x] [test] External test (evidence: external: Node.js 18 unit tests (11/11 passed))\n"
+	gateDefault := EvaluateWorkflowGate(43, legacyBody)
+	if !gateDefault.Passed {
+		t.Fatalf("expected default gate to pass with external evidence, got: %+v", gateDefault)
+	}
+	if len(gateDefault.ExternalEvidence) != 1 || !strings.Contains(gateDefault.ExternalEvidence[0], "11/11 passed") {
+		t.Fatalf("expected 1 external_evidence entry, got: %+v", gateDefault.ExternalEvidence)
+	}
+	if gateDefault.Checkpoints[0].EvidenceSource != EvidenceSourceControlPlane ||
+		gateDefault.Checkpoints[1].EvidenceSource != EvidenceSourceControlPlane ||
+		gateDefault.Checkpoints[2].EvidenceSource != EvidenceSourceExternal {
+		t.Fatalf("unexpected evidence_source classification: %+v", gateDefault.Checkpoints)
+	}
+
+	// Strict mode rejects external evidence in MissingEvidence.
+	gateStrict := EvaluateWorkflowGateWithOptions(43, legacyBody, true)
+	if gateStrict.Passed || len(gateStrict.MissingEvidence) != 1 || !strings.Contains(gateStrict.MissingEvidence[0], "require_verified_evidence") {
+		t.Fatalf("expected strict gate to reject external evidence, got: %+v", gateStrict)
+	}
+
+	// Spoofing [verified] inside external evidence still classifies as external.
+	if got := classifyEvidenceSource("external: bg-123 [verified]"); got != EvidenceSourceExternal {
+		t.Fatalf("expected external prefix to override trailing [verified], got %q", got)
+	}
+
+	// 2. End-to-end check_item with evidence_source="external" without any local start_bg/rev-* records.
+	root := t.TempDir()
+	ghProj := "github.com/org/extdemo"
+	repoDir := filepath.Join(root, filepath.FromSlash(ghProj))
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(t.TempDir(), "issue43.md")
+	initialBody := "## Checkpoints\n- [ ] [test] Run Node.js unit tests\n- [ ] [review] Peer review\n"
+	if err := os.WriteFile(stateFile, []byte(initialBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	ghScript := "#!/bin/sh\nset -eu\n" +
+		"if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"view\" ]; then\n" +
+		"  python3 -c 'import json,sys; print(json.dumps({\"body\": open(sys.argv[1]).read()}))' " + stateFile + "\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"edit\" ]; then\n" +
+		"  shift 3\n" +
+		"  while [ $# -gt 0 ]; do\n" +
+		"    if [ \"$1\" = \"--body\" ]; then printf '%s' \"$2\" > " + stateFile + "; exit 0; fi\n" +
+		"    shift\n" +
+		"  done\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"echo ok\n"
+	if err := os.WriteFile(filepath.Join(fakeBin, "gh"), []byte(ghScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(root, []string{ghProj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := DefaultControlCLIPolicy()
+	cp.ForgeWorkflow = ForgeWorkflowPolicy{PRGateEnabled: true, RequireVerifiedEvidence: false}
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 65536, nil), Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+		ControlCLI:         cp,
+	})
+	ctx := context.Background()
+
+	// Validation failures
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "check_item", WorkDir: ghProj, IssueNumber: 43, ItemIndex: 1, EvidenceSource: "bogus", Note: "x"}); err == nil {
+		t.Fatal("expected invalid evidence_source to fail")
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "check_item", WorkDir: ghProj, IssueNumber: 43, ItemIndex: 1, EvidenceSource: EvidenceSourceExternal}); err == nil {
+		t.Fatal("expected external evidence without note or evidence_id to fail")
+	}
+
+	// External [test] with balanced parentheses + redundant "external:" prefix stripped cleanly.
+	r1, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:         "check_item",
+		WorkDir:        ghProj,
+		IssueNumber:    43,
+		ItemIndex:      1,
+		EvidenceSource: EvidenceSourceExternal,
+		Note:           "external: Node.js 18 unit tests (11/11 passed)",
+	})
+	if err != nil || r1.EvidenceSource != EvidenceSourceExternal || r1.VerifiedEvidence != "external: Node.js 18 unit tests (11/11 passed)" {
+		t.Fatalf("unexpected external [test] result: res=%+v err=%v", r1, err)
+	}
+
+	// External [review] combining CI URL evidence_id + note -> gate passes with 2 external_evidence entries.
+	r2, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:         "check_item",
+		WorkDir:        ghProj,
+		IssueNumber:    43,
+		ItemIndex:      2,
+		EvidenceSource: EvidenceSourceExternal,
+		EvidenceID:     "https://github.com/org/extdemo/actions/runs/999",
+		Note:           "approved externally",
+	})
+	if err != nil || !r2.Gate.Passed || len(r2.Gate.ExternalEvidence) != 2 {
+		t.Fatalf("expected external [review] to pass default gate with 2 external items, got res=%+v err=%v", r2, err)
+	}
+
+	// Default pr_gate_enabled allows PR create when external evidence is present.
+	if res, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #43"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected default PR gate to allow external evidence, res=%+v err=%v", res, err)
+	}
+
+	// Strict PR gate (RequireVerifiedEvidence=true) blocks PR create when external evidence is present.
+	cpStrict := DefaultControlCLIPolicy()
+	cpStrict.ForgeWorkflow = ForgeWorkflowPolicy{PRGateEnabled: true, RequireVerifiedEvidence: true}
+	mgrStrict := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 65536, nil), Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+		ControlCLI:         cpStrict,
+	})
+	if _, err := mgrStrict.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #43"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "require_verified_evidence") {
+		t.Fatalf("expected strict PR gate to block external evidence, got: %v", err)
 	}
 }

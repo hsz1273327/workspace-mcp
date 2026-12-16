@@ -156,33 +156,34 @@ type RunControlCLIInput struct {
 
 // ForgeWorkflowInput is the input schema for forge_workflow.
 type ForgeWorkflowInput struct {
-	Action      string                         `json:"action" jsonschema:"Workflow action: list_milestones, list_issues, create_milestone, create_issue, check_item, verify_gate, or create_release"`
-	Project     string                         `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
-	WorkDir     string                         `json:"work_dir" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>"`
-	Platform    string                         `json:"platform,omitempty" jsonschema:"Optional forge platform override: github or gitea (auto-detected from repository host when omitted)"`
-	Title       string                         `json:"title,omitempty" jsonschema:"Title for create_milestone, create_issue, or create_release"`
-	Description string                         `json:"description,omitempty" jsonschema:"Goal description for create_milestone"`
-	DueOn       string                         `json:"due_on,omitempty" jsonschema:"Optional milestone due date (YYYY-MM-DD)"`
-	State       string                         `json:"state,omitempty" jsonschema:"Optional state filter for list_milestones and list_issues: open, closed, or all (default open)"`
-	Limit       int                            `json:"limit,omitempty" jsonschema:"Optional max items for list_milestones and list_issues (default 30, max 100)"`
-	Background  string                         `json:"background,omitempty" jsonschema:"Issue background section (for create_issue)"`
-	Scope       string                         `json:"scope,omitempty" jsonschema:"Issue proposed scope section (for create_issue)"`
-	Invariants  string                         `json:"invariants,omitempty" jsonschema:"Optional security/engineering invariants section (for create_issue)"`
-	Checkpoints []task.WorkflowCheckpointInput `json:"checkpoints,omitempty" jsonschema:"Structured checkpoints list [{kind: research|dev|test|docs|review, text: ...}] (for create_issue)"`
-	Milestone   string                         `json:"milestone,omitempty" jsonschema:"Optional milestone name (for create_issue or list_issues filter)"`
-	Labels      []string                       `json:"labels,omitempty" jsonschema:"Optional label names (for create_issue or list_issues filter)"`
-	IssueNumber int                            `json:"issue_number,omitempty" jsonschema:"Target issue number (for check_item and verify_gate)"`
-	ItemIndex   int                            `json:"item_index,omitempty" jsonschema:"1-based checkpoint index to mark complete (for check_item)"`
-	ItemMatch   string                         `json:"item_match,omitempty" jsonschema:"Substring matching a checkpoint item when item_index is omitted (for check_item)"`
-	EvidenceID  string                         `json:"evidence_id,omitempty" jsonschema:"Optional control-plane task ID (e.g. rev-... or bg-...) or reference verifying the checkpoint (for check_item)"`
-	Note        string                         `json:"note,omitempty" jsonschema:"Traceable evidence note for research/dev checkpoints (for check_item)"`
-	Tag         string                         `json:"tag,omitempty" jsonschema:"Semver release tag such as v0.5.0 (for create_release)"`
-	Target      string                         `json:"target,omitempty" jsonschema:"Optional target branch or commit SHA (for create_release)"`
-	Draft       bool                           `json:"draft,omitempty" jsonschema:"Create release as draft (for create_release)"`
-	Prerelease  bool                           `json:"prerelease,omitempty" jsonschema:"Mark release as prerelease (for create_release)"`
-	DryRun      bool                           `json:"dry_run,omitempty" jsonschema:"Render and validate template without publishing (for create_issue and create_release)"`
-	ZH          *task.ReleaseNotesLang         `json:"zh,omitempty" jsonschema:"Chinese release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
-	EN          *task.ReleaseNotesLang         `json:"en,omitempty" jsonschema:"English release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
+	Action         string                         `json:"action" jsonschema:"Workflow action: list_milestones, list_issues, create_milestone, create_issue, check_item, verify_gate, or create_release"`
+	Project        string                         `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
+	WorkDir        string                         `json:"work_dir" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>"`
+	Platform       string                         `json:"platform,omitempty" jsonschema:"Optional forge platform override: github or gitea (auto-detected from repository host when omitted)"`
+	Title          string                         `json:"title,omitempty" jsonschema:"Title for create_milestone, create_issue, or create_release"`
+	Description    string                         `json:"description,omitempty" jsonschema:"Goal description for create_milestone"`
+	DueOn          string                         `json:"due_on,omitempty" jsonschema:"Optional milestone due date (YYYY-MM-DD)"`
+	State          string                         `json:"state,omitempty" jsonschema:"Optional state filter for list_milestones and list_issues: open, closed, or all (default open)"`
+	Limit          int                            `json:"limit,omitempty" jsonschema:"Optional max items for list_milestones and list_issues (default 30, max 100)"`
+	Background     string                         `json:"background,omitempty" jsonschema:"Issue background section (for create_issue)"`
+	Scope          string                         `json:"scope,omitempty" jsonschema:"Issue proposed scope section (for create_issue)"`
+	Invariants     string                         `json:"invariants,omitempty" jsonschema:"Optional security/engineering invariants section (for create_issue)"`
+	Checkpoints    []task.WorkflowCheckpointInput `json:"checkpoints,omitempty" jsonschema:"Structured checkpoints list [{kind: research|dev|test|docs|review, text: ...}] (for create_issue)"`
+	Milestone      string                         `json:"milestone,omitempty" jsonschema:"Optional milestone name (for create_issue or list_issues filter)"`
+	Labels         []string                       `json:"labels,omitempty" jsonschema:"Optional label names (for create_issue or list_issues filter)"`
+	IssueNumber    int                            `json:"issue_number,omitempty" jsonschema:"Target issue number (for check_item and verify_gate)"`
+	ItemIndex      int                            `json:"item_index,omitempty" jsonschema:"1-based checkpoint index to mark complete (for check_item)"`
+	ItemMatch      string                         `json:"item_match,omitempty" jsonschema:"Substring matching a checkpoint item when item_index is omitted (for check_item)"`
+	EvidenceID     string                         `json:"evidence_id,omitempty" jsonschema:"Optional control-plane task ID (e.g. rev-... or bg-...) or external CI/run reference verifying the checkpoint (for check_item)"`
+	Note           string                         `json:"note,omitempty" jsonschema:"Traceable evidence note for research/dev or external checkpoints (for check_item; balanced parentheses allowed)"`
+	EvidenceSource string                         `json:"evidence_source,omitempty" jsonschema:"Evidence source for check_item: control_plane (default; verifies local start_bg/review_code/docs checks) or external (allows external CI/terminal evidence with required note or evidence_id, tagged as external)"`
+	Tag            string                         `json:"tag,omitempty" jsonschema:"Semver release tag such as v0.5.0 (for create_release)"`
+	Target         string                         `json:"target,omitempty" jsonschema:"Optional target branch or commit SHA (for create_release)"`
+	Draft          bool                           `json:"draft,omitempty" jsonschema:"Create release as draft (for create_release)"`
+	Prerelease     bool                           `json:"prerelease,omitempty" jsonschema:"Mark release as prerelease (for create_release)"`
+	DryRun         bool                           `json:"dry_run,omitempty" jsonschema:"Render and validate template without publishing (for create_issue and create_release)"`
+	ZH             *task.ReleaseNotesLang         `json:"zh,omitempty" jsonschema:"Chinese release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
+	EN             *task.ReleaseNotesLang         `json:"en,omitempty" jsonschema:"English release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
 }
 
 // StartBGInput is the input schema for start_bg.
@@ -806,7 +807,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "forge_workflow",
-		Description: "Unified template-enforced GitHub (gh) / Gitea (tea) workflow tool: list_milestones, list_issues (compact normalized JSON), create_milestone, create_issue (with structured checkpoints), check_item (with control-plane evidence verification for [review]/[test]/[docs]), verify_gate, and create_release (enforcing bilingual zh+en release notes).",
+		Description: "Unified template-enforced GitHub (gh) / Gitea (tea) workflow tool: list_milestones, list_issues (compact normalized JSON), create_milestone, create_issue (with structured checkpoints), check_item (tiered evidence: control_plane verified default for [review]/[test]/[docs], or explicit external with traceable note/evidence_id), verify_gate, and create_release (enforcing bilingual zh+en release notes).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ForgeWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
@@ -821,33 +822,34 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			return nil, nil, err
 		}
 		res, err := deps.Tasks.RunForgeWorkflow(ctx, task.ForgeWorkflowRequest{
-			Action:      in.Action,
-			Project:     proj,
-			WorkDir:     in.WorkDir,
-			Platform:    in.Platform,
-			Title:       in.Title,
-			Description: in.Description,
-			DueOn:       in.DueOn,
-			State:       in.State,
-			Limit:       in.Limit,
-			Background:  in.Background,
-			Scope:       in.Scope,
-			Invariants:  in.Invariants,
-			Checkpoints: in.Checkpoints,
-			Milestone:   in.Milestone,
-			Labels:      in.Labels,
-			IssueNumber: in.IssueNumber,
-			ItemIndex:   in.ItemIndex,
-			ItemMatch:   in.ItemMatch,
-			EvidenceID:  in.EvidenceID,
-			Note:        in.Note,
-			Tag:         in.Tag,
-			Target:      in.Target,
-			Draft:       in.Draft,
-			Prerelease:  in.Prerelease,
-			DryRun:      in.DryRun,
-			ZH:          in.ZH,
-			EN:          in.EN,
+			Action:         in.Action,
+			Project:        proj,
+			WorkDir:        in.WorkDir,
+			Platform:       in.Platform,
+			Title:          in.Title,
+			Description:    in.Description,
+			DueOn:          in.DueOn,
+			State:          in.State,
+			Limit:          in.Limit,
+			Background:     in.Background,
+			Scope:          in.Scope,
+			Invariants:     in.Invariants,
+			Checkpoints:    in.Checkpoints,
+			Milestone:      in.Milestone,
+			Labels:         in.Labels,
+			IssueNumber:    in.IssueNumber,
+			ItemIndex:      in.ItemIndex,
+			ItemMatch:      in.ItemMatch,
+			EvidenceID:     in.EvidenceID,
+			Note:           in.Note,
+			EvidenceSource: in.EvidenceSource,
+			Tag:            in.Tag,
+			Target:         in.Target,
+			Draft:          in.Draft,
+			Prerelease:     in.Prerelease,
+			DryRun:         in.DryRun,
+			ZH:             in.ZH,
+			EN:             in.EN,
 		})
 		if err != nil {
 			return nil, nil, err
