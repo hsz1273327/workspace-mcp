@@ -1026,3 +1026,23 @@ func TestForgeWorkflowPRGateGlobalFlagsCrossHostAndDirtyDocs(t *testing.T) {
 		t.Fatalf("expected [docs] check to pass with staged non-doc + paired unstaged docs, got ev=%q src=%q err=%v", ev, src, err)
 	}
 }
+
+func TestParseForgePRGateCommandPostSubcmdHostname(t *testing.T) {
+	// gh pr create --hostname other.example ... must record HostFlags and preserve IsPRMutate.
+	p1 := parseForgePRGateCommand("gh", []string{"pr", "create", "--hostname", "other.example", "--body", "Closes #42"})
+	if !p1.IsPRMutate || p1.SubAction != "pr create" {
+		t.Fatalf("expected IsPRMutate=true subAction='pr create', got %+v", p1)
+	}
+	if len(p1.HostFlags) != 1 || p1.HostFlags[0] != "other.example" {
+		t.Fatalf("expected HostFlags=[other.example], got %+v", p1.HostFlags)
+	}
+
+	// gh pr --hostname other.example create ... must not shift positionals or miss HostFlags.
+	p2 := parseForgePRGateCommand("gh", []string{"pr", "--hostname", "other.example", "create", "--body", "Closes #42"})
+	if !p2.IsPRMutate || p2.SubAction != "pr create" {
+		t.Fatalf("expected IsPRMutate=true subAction='pr create', got %+v", p2)
+	}
+	if len(p2.HostFlags) != 1 || p2.HostFlags[0] != "other.example" {
+		t.Fatalf("expected HostFlags=[other.example], got %+v", p2.HostFlags)
+	}
+}

@@ -1371,7 +1371,7 @@ func forgePRGateConsumesValue(cli, subCmd string, beforeSubcmd bool, flagName st
 	}
 	if cli == "gh" {
 		switch flagName {
-		case "-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--title":
+		case "-R", "--repo", "--hostname", "-b", "--body", "-F", "--body-file", "-t", "--title":
 			return true
 		}
 		if subCmd == "pr merge" {

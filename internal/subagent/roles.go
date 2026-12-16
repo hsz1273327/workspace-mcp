@@ -572,6 +572,7 @@ func removeDirTreeInRoot(root *os.Root, relDir string) error {
 // DeriveLandlockRWDirs returns concrete existing directory paths under repoRoot that
 // correspond to writableGlobs for Linux Landlock confinement in direct mode.
 func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
+	cleanRepo := filepath.Clean(repoRoot)
 	seen := make(map[string]struct{})
 	var dirs []string
 	for _, raw := range writableGlobs {
@@ -590,14 +591,28 @@ func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
 		if len(concrete) == 0 {
 			// Pattern starts with a wildcard (e.g. "**/*_test.go"): Landlock cannot filter by
 			// filename glob, so allow repoRoot in Landlock and rely on post-run snapshot rollback.
-			return []string{repoRoot}
+			return []string{cleanRepo}
 		}
-		candidate := filepath.Join(repoRoot, filepath.FromSlash(strings.Join(concrete, "/")))
-		if info, err := os.Stat(candidate); err == nil {
-			target := candidate
-			if !info.IsDir() {
-				target = filepath.Dir(candidate)
+		candidate := filepath.Join(cleanRepo, filepath.FromSlash(strings.Join(concrete, "/")))
+		var target string
+		for cur := candidate; ; {
+			if info, err := os.Stat(cur); err == nil {
+				target = cur
+				if !info.IsDir() {
+					target = filepath.Dir(cur)
+				}
+				break
 			}
+			if cur == cleanRepo {
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+		if target != "" {
 			if _, ok := seen[target]; !ok {
 				seen[target] = struct{}{}
 				dirs = append(dirs, target)

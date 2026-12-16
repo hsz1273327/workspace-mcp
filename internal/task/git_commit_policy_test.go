@@ -366,3 +366,24 @@ func TestGitCommitPolicyShortFlagParsing(t *testing.T) {
 	}
 	_ = os.Remove(subMsg)
 }
+
+func TestCommitHasPathspecFromFileIgnoresFlagValues(t *testing.T) {
+	if commitHasPathspecFromFile([]string{"-m", "--pathspec-from-file"}) {
+		t.Fatal("expected -m value '--pathspec-from-file' not to trigger pathspec-from-file block")
+	}
+	if commitHasPathspecFromFile([]string{"--message", "--pathspec-from-file=paths.txt"}) {
+		t.Fatal("expected --message value not to trigger pathspec-from-file block")
+	}
+	if commitHasPathspecFromFile([]string{"--trailer", "--pathspec-from-file"}) {
+		t.Fatal("expected --trailer value not to trigger pathspec-from-file block")
+	}
+	if !commitHasPathspecFromFile([]string{"-m", "docs: ok", "--pathspec-from-file=paths.txt"}) {
+		t.Fatal("expected real --pathspec-from-file=paths.txt to be detected")
+	}
+	if !commitHasPathspecFromFile([]string{"-m", "docs: ok", "--pathspec-from-file", "paths.txt"}) {
+		t.Fatal("expected real --pathspec-from-file paths.txt to be detected")
+	}
+	if !commitHasPathspecFromFile([]string{"-m", "docs: ok", "--pathspec-from-fil=paths.txt"}) {
+		t.Fatal("expected abbreviated --pathspec-from-fil=paths.txt to be detected")
+	}
+}

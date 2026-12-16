@@ -650,28 +650,17 @@ func checkBilingualDocsInRoot(root *os.Root, files []string, fileSet map[string]
 }
 
 func commitHasPathspecFromFile(commitArgs []string) bool {
-	for _, arg := range commitArgs {
-		if arg == "--" {
-			break
-		}
-		if arg == "--pathspec-from-file" || strings.HasPrefix(arg, "--pathspec-from-file=") {
-			return true
-		}
-		// Also reject Git's long-flag prefix abbreviations for --pathspec-from-file (e.g. --pathspec-from-fil=...).
-		if matchesDeniedLongFlag(arg, "--pathspec-from-file") {
-			return true
-		}
-	}
-	return false
+	return parseGitCommitArgs(commitArgs).hasPathspecFromFile
 }
 
 type parsedGitCommitArgs struct {
-	hasAll    bool
-	hasHelp   bool
-	hasDryRun bool
-	pathspecs []string
-	msgParts  []string
-	msgFiles  []string
+	hasAll              bool
+	hasHelp             bool
+	hasDryRun           bool
+	hasPathspecFromFile bool
+	pathspecs           []string
+	msgParts            []string
+	msgFiles            []string
 }
 
 func parseGitCommitArgs(commitArgs []string) parsedGitCommitArgs {
@@ -691,6 +680,10 @@ func parseGitCommitArgs(commitArgs []string) parsedGitCommitArgs {
 		}
 		if strings.HasPrefix(arg, "--") {
 			flagName, eqVal, hasEq := strings.Cut(arg, "=")
+			// Also reject Git's long-flag prefix abbreviations for --pathspec-from-file (e.g. --pathspec-from-fil=...).
+			if flagName == "--pathspec-from-file" || matchesDeniedLongFlag(arg, "--pathspec-from-file") {
+				out.hasPathspecFromFile = true
+			}
 			switch flagName {
 			case "--help":
 				out.hasHelp = true

@@ -262,3 +262,33 @@ func TestEnforceWritePolicyRestoresFileReplacedBySymlinkOrDirectory(t *testing.T
 		t.Fatalf("expected internal/other.go content %q, got %q", origOther, string(got))
 	}
 }
+
+func TestDeriveLandlockRWDirsNonexistentPaths(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "internal", "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nonexistent top-level directory falls back to repoRoot so Landlock permits creating it.
+	gotMissingTop := DeriveLandlockRWDirs(repo, []string{"docs/**"})
+	if len(gotMissingTop) != 1 || gotMissingTop[0] != filepath.Clean(repo) {
+		t.Fatalf("expected fallback to repoRoot %q for missing docs/**, got %v", repo, gotMissingTop)
+	}
+
+	// Nonexistent file under existing subdirectory falls back to the nearest existing ancestor dir.
+	gotMissingFile := DeriveLandlockRWDirs(repo, []string{"internal/config/new.go"})
+	wantCfgDir := filepath.Join(repo, "internal", "config")
+	if len(gotMissingFile) != 1 || gotMissingFile[0] != wantCfgDir {
+		t.Fatalf("expected fallback to %q for missing internal/config/new.go, got %v", wantCfgDir, gotMissingFile)
+	}
+
+	// Existing directory still narrows directly to that directory.
+	docsDir := filepath.Join(repo, "docs")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotExisting := DeriveLandlockRWDirs(repo, []string{"docs/**"})
+	if len(gotExisting) != 1 || gotExisting[0] != docsDir {
+		t.Fatalf("expected existing docs dir %q, got %v", docsDir, gotExisting)
+	}
+}
