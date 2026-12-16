@@ -225,6 +225,7 @@ func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceF
 		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
 	cmd := exec.CommandContext(ctx, e.cli, args...)
+	cmd.Dir = workspaceFolder
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {

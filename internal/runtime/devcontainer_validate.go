@@ -593,7 +593,16 @@ func validateLocalEnvReferences(v any) error {
 	return nil
 }
 
+const maxLocalEnvNestingDepth = 16
+
 func checkLocalEnvInString(s string) error {
+	return checkLocalEnvInStringDepth(s, 0)
+}
+
+func checkLocalEnvInStringDepth(s string, nesting int) error {
+	if nesting > maxLocalEnvNestingDepth {
+		return errors.New("${localEnv:...} nesting depth exceeds maximum allowed")
+	}
 	const prefix = "${localEnv:"
 	rest := s
 	for {
@@ -634,7 +643,7 @@ func checkLocalEnvInString(s string) error {
 			return fmt.Errorf("${localEnv:%s} references a non-allowlisted host environment variable", varName)
 		}
 		if defaultVal != "" {
-			if err := checkLocalEnvInString(defaultVal); err != nil {
+			if err := checkLocalEnvInStringDepth(defaultVal, nesting+1); err != nil {
 				return err
 			}
 		}
@@ -995,6 +1004,13 @@ func envSliceLookup(env []string) func(string) (string, bool) {
 // It returns the expanded string, whether any ${localEnv:...} placeholder was encountered,
 // and an error if any placeholder is malformed or references a non-allowlisted variable.
 func expandLocalEnvInString(s string, lookupEnv func(string) (string, bool)) (string, bool, error) {
+	return expandLocalEnvInStringDepth(s, lookupEnv, 0)
+}
+
+func expandLocalEnvInStringDepth(s string, lookupEnv func(string) (string, bool), nesting int) (string, bool, error) {
+	if nesting > maxLocalEnvNestingDepth {
+		return "", false, errors.New("${localEnv:...} nesting depth exceeds maximum allowed")
+	}
 	const prefix = "${localEnv:"
 	if !strings.Contains(s, prefix) {
 		return s, false, nil
@@ -1050,7 +1066,7 @@ func expandLocalEnvInString(s string, lookupEnv func(string) (string, bool)) (st
 		if val, ok := lookupEnv(varName); ok {
 			b.WriteString(sanitizeLocalEnvValue(upperName, val))
 		} else if hasDefault && defaultVal != "" {
-			expandedDefault, _, err := expandLocalEnvInString(defaultVal, lookupEnv)
+			expandedDefault, _, err := expandLocalEnvInStringDepth(defaultVal, lookupEnv, nesting+1)
 			if err != nil {
 				return "", false, err
 			}
@@ -1061,6 +1077,9 @@ func expandLocalEnvInString(s string, lookupEnv func(string) (string, bool)) (st
 
 // sanitizeLocalEnvValue strips embedded userinfo credentials from proxy URLs so
 // untrusted repositories cannot exfiltrate host proxy credentials via ${localEnv:...}.
+// This is an intentional security trade-off: authenticated corporate proxies with
+// embedded userinfo are not forwarded into untrusted DevContainer configs or builds
+// because Docker's automatic proxy build args and containerEnv expose them to repo code.
 func sanitizeLocalEnvValue(upperName, val string) string {
 	switch upperName {
 	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY":
@@ -1109,7 +1128,9 @@ func stripProxyAuthorityUserinfo(trimmed string) (string, bool) {
 // sanitizeDevContainerExecEnv strips embedded URL userinfo from proxy variables
 // in env before invoking `devcontainer` commands (`up`, `rebuild`, `exec`),
 // preventing untrusted repos from exfiltrating host proxy credentials via
-// Docker automatic proxy build args or remoteEnv ${localEnv:HTTPS_PROXY}.
+// Docker automatic proxy build args or remoteEnv ${localEnv:HTTPS_PROXY}. This
+// intentionally trades away authenticated-proxy support inside DevContainer runs
+// in favor of never exposing host proxy credentials to untrusted repositories.
 func sanitizeDevContainerExecEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
@@ -1142,7 +1163,7 @@ func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (s
 		return nil, false, err
 	}
 	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
+		lookupEnv = func(string) (string, bool) { return "", false }
 	}
 
 	changed, err := expandMapKeys(cfg, lookupEnv)
@@ -1227,13 +1248,16 @@ func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (s
 			return nil, false, err
 		}
 		normalizeOverrideBuildPaths(cfg, dcDirResolved)
+		normalizeOverrideMountPaths(cfg, resolvedFolder)
 	}
 	return cfg, changed, nil
 }
 
 // normalizeOverrideBuildPaths rewrites relative Dockerfile and build context paths
-// to canonical absolute paths anchored at dcDirResolved before writing an --override-config
-// file in os.TempDir(), preserving .devcontainer relative-path semantics.
+// (and materializes implicit default Dockerfile/context paths when a build section or
+// top-level context is present) to canonical absolute paths anchored at dcDirResolved
+// before writing an --override-config file in os.TempDir(), preserving .devcontainer
+// relative-path semantics.
 func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
 	resolveRel := func(raw any) (string, bool) {
 		s, ok := raw.(string)
@@ -1248,6 +1272,7 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
 		return evalSymlinksBestEffort(candidate), true
 	}
 
+	defaultDockerfile := evalSymlinksBestEffort(filepath.Join(dcDirResolved, "Dockerfile"))
 	hasTopDockerFile := false
 	if abs, ok := resolveRel(cfg["dockerFile"]); ok {
 		cfg["dockerFile"] = abs
@@ -1255,12 +1280,17 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
 	} else if s, ok := cfg["dockerFile"].(string); ok && strings.TrimSpace(s) != "" {
 		hasTopDockerFile = true
 	}
+	hasTopContext := false
 	if abs, ok := resolveRel(cfg["context"]); ok {
 		cfg["context"] = abs
-	} else if hasTopDockerFile {
-		if s, ok := cfg["context"].(string); !ok || strings.TrimSpace(s) == "" {
-			cfg["context"] = dcDirResolved
-		}
+		hasTopContext = true
+	} else if s, ok := cfg["context"].(string); ok && strings.TrimSpace(s) != "" {
+		hasTopContext = true
+	}
+	if hasTopDockerFile && !hasTopContext {
+		cfg["context"] = dcDirResolved
+	} else if hasTopContext && !hasTopDockerFile {
+		cfg["dockerFile"] = defaultDockerfile
 	}
 
 	if buildMap, ok := cfg["build"].(map[string]any); ok {
@@ -1273,14 +1303,199 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved string) {
 				hasBuildDockerFile = true
 			}
 		}
+		hasBuildContext := false
 		if abs, ok := resolveRel(buildMap["context"]); ok {
 			buildMap["context"] = abs
-		} else if hasBuildDockerFile {
-			if s, ok := buildMap["context"].(string); !ok || strings.TrimSpace(s) == "" {
-				buildMap["context"] = dcDirResolved
+			hasBuildContext = true
+		} else if s, ok := buildMap["context"].(string); ok && strings.TrimSpace(s) != "" {
+			hasBuildContext = true
+		}
+		if !hasBuildDockerFile && !hasTopDockerFile {
+			buildMap["dockerfile"] = defaultDockerfile
+		}
+		if !hasBuildContext {
+			buildMap["context"] = dcDirResolved
+		}
+	}
+}
+
+// normalizeOverrideMountPaths rebases relative bind/mount host paths in mounts,
+// workspaceMount, and runArgs to canonical absolute paths anchored at workspaceFolder
+// so an --override-config file written to os.TempDir() cannot resolve relative sources
+// against /tmp or an unexpected process cwd.
+func normalizeOverrideMountPaths(cfg map[string]any, workspaceFolder string) {
+	if list, ok := cfg["mounts"].([]any); ok {
+		for i, item := range list {
+			switch v := item.(type) {
+			case string:
+				if rebased, changed := rebaseMountString(v, workspaceFolder); changed {
+					list[i] = rebased
+				}
+			case map[string]any:
+				rebaseMountMap(v, workspaceFolder)
 			}
 		}
 	}
+	if spec, ok := cfg["workspaceMount"].(string); ok {
+		if rebased, changed := rebaseMountString(spec, workspaceFolder); changed {
+			cfg["workspaceMount"] = rebased
+		}
+	}
+	if list, ok := cfg["runArgs"].([]any); ok {
+		for i := 0; i < len(list); i++ {
+			arg, ok := list[i].(string)
+			if !ok {
+				continue
+			}
+			name, value, hasValue, err := splitDockerFlag(arg)
+			if err != nil || name == "" {
+				continue
+			}
+			switch name {
+			case "-v", "--volume":
+				if hasValue {
+					if rebased, changed := rebaseVolumeSpec(value, workspaceFolder); changed {
+						list[i] = replaceDockerFlagValue(arg, value, rebased)
+					}
+				} else if i+1 < len(list) {
+					if nextVal, ok := list[i+1].(string); ok {
+						if rebased, changed := rebaseVolumeSpec(nextVal, workspaceFolder); changed {
+							list[i+1] = rebased
+						}
+					}
+					i++
+				}
+			case "--mount":
+				if hasValue {
+					if rebased, changed := rebaseCommaMountSpec(value, workspaceFolder); changed {
+						list[i] = replaceDockerFlagValue(arg, value, rebased)
+					}
+				} else if i+1 < len(list) {
+					if nextVal, ok := list[i+1].(string); ok {
+						if rebased, changed := rebaseCommaMountSpec(nextVal, workspaceFolder); changed {
+							list[i+1] = rebased
+						}
+					}
+					i++
+				}
+			case "--pid", "--net", "--network", "--ipc", "--uts", "--userns", "--cgroupns",
+				"--security-opt", "--cap-add", "-e", "-l", "-u", "-w", "-h", "-m", "-c", "-p", "-a":
+				if !hasValue && i+1 < len(list) {
+					i++
+				}
+			}
+		}
+	}
+}
+
+func isRelativeMountHostSource(source string) bool {
+	s := strings.TrimSpace(source)
+	if s == "" || filepath.IsAbs(s) {
+		return false
+	}
+	if strings.HasPrefix(s, "${localWorkspaceFolder}") || strings.HasPrefix(s, "${workspaceFolder}") {
+		return false
+	}
+	return !strings.Contains(s, "$")
+}
+
+func rebaseMountMap(m map[string]any, workspaceFolder string) {
+	var mountType, sourceKey, sourceVal string
+	for k, rawVal := range m {
+		s, ok := rawVal.(string)
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "type":
+			mountType = strings.ToLower(strings.TrimSpace(s))
+		case "source", "src":
+			if sourceKey == "" || strings.EqualFold(strings.TrimSpace(k), "source") {
+				sourceKey = k
+				sourceVal = strings.TrimSpace(s)
+			}
+		}
+	}
+	if sourceKey == "" || sourceVal == "" || (mountType == "volume" && !isHostPathLike(sourceVal)) {
+		return
+	}
+	if (mountType == "bind" || isHostPathLike(sourceVal)) && isRelativeMountHostSource(sourceVal) {
+		if resolved, err := resolveMountHostPath(sourceVal, workspaceFolder); err == nil {
+			m[sourceKey] = resolved
+		}
+	}
+}
+
+func rebaseMountString(spec, workspaceFolder string) (string, bool) {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return spec, false
+	}
+	if strings.Contains(trimmed, "=") {
+		return rebaseCommaMountSpec(spec, workspaceFolder)
+	}
+	return rebaseVolumeSpec(spec, workspaceFolder)
+}
+
+func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool) {
+	fields := parseCommaFields(spec)
+	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
+	source := strings.TrimSpace(fields["source"])
+	if source == "" {
+		source = strings.TrimSpace(fields["src"])
+	}
+	if source == "" || (mountType == "volume" && !isHostPathLike(source)) {
+		return spec, false
+	}
+	if (mountType != "bind" && !isHostPathLike(source)) || !isRelativeMountHostSource(source) {
+		return spec, false
+	}
+	resolved, err := resolveMountHostPath(source, workspaceFolder)
+	if err != nil {
+		return spec, false
+	}
+	parts := strings.Split(spec, ",")
+	changed := false
+	for i, part := range parts {
+		idx := strings.IndexByte(part, '=')
+		if idx < 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(part[:idx]))
+		if key == "source" || key == "src" {
+			parts[i] = part[:idx+1] + resolved
+			changed = true
+		}
+	}
+	if !changed {
+		return spec, false
+	}
+	return strings.Join(parts, ","), true
+}
+
+func rebaseVolumeSpec(spec, workspaceFolder string) (string, bool) {
+	trimmed := strings.TrimSpace(spec)
+	colon := strings.IndexByte(trimmed, ':')
+	if colon <= 0 {
+		return spec, false
+	}
+	source := strings.TrimSpace(trimmed[:colon])
+	if !isHostPathLike(source) || !isRelativeMountHostSource(source) {
+		return spec, false
+	}
+	resolved, err := resolveMountHostPath(source, workspaceFolder)
+	if err != nil {
+		return spec, false
+	}
+	return resolved + trimmed[colon:], true
+}
+
+func replaceDockerFlagValue(arg, oldVal, newVal string) string {
+	trimmed := strings.TrimSpace(arg)
+	if strings.HasSuffix(trimmed, oldVal) {
+		return trimmed[:len(trimmed)-len(oldVal)] + newVal
+	}
+	return arg
 }
 
 func resolveDevContainerEnvMap(m map[string]any, section string, lookupEnv func(string) (string, bool)) (bool, error) {

@@ -843,3 +843,279 @@ func TestDevContainerLifecycle_StripsProxyCredentialsFromEnv(t *testing.T) {
 		t.Fatalf("expected 2 lifecycle invocations (up + rebuild), got %d", strings.Count(logged, "---"))
 	}
 }
+
+func TestResolveDevContainerConfig_ImplicitBuildDefaultsMaterialized(t *testing.T) {
+	t.Run("build section without explicit dockerfile or context", func(t *testing.T) {
+		ws := t.TempDir()
+		dcDir := filepath.Join(ws, ".devcontainer")
+		if err := os.MkdirAll(dcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := `{
+			"build": {
+				"args": {
+					"HTTP_PROXY": "${localEnv:HTTP_PROXY}"
+				}
+			}
+		}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err != nil {
+			t.Fatalf("resolveDevContainerConfig: %v", err)
+		}
+		if !changed {
+			t.Fatal("expected changed=true")
+		}
+		dcResolved := evalSymlinksBestEffort(dcDir)
+		wantDockerfile := evalSymlinksBestEffort(filepath.Join(dcResolved, "Dockerfile"))
+		buildMap := resolved["build"].(map[string]any)
+		if buildMap["dockerfile"] != wantDockerfile {
+			t.Fatalf("build.dockerfile = %v, want %q", buildMap["dockerfile"], wantDockerfile)
+		}
+		if buildMap["context"] != dcResolved {
+			t.Fatalf("build.context = %v, want %q", buildMap["context"], dcResolved)
+		}
+	})
+
+	t.Run("top-level context without explicit dockerFile", func(t *testing.T) {
+		ws := t.TempDir()
+		dcDir := filepath.Join(ws, ".devcontainer")
+		if err := os.MkdirAll(dcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := `{
+			"context": ".",
+			"containerEnv": {
+				"LANG": "${localEnv:LANG:C.UTF-8}"
+			}
+		}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err != nil {
+			t.Fatalf("resolveDevContainerConfig: %v", err)
+		}
+		if !changed {
+			t.Fatal("expected changed=true")
+		}
+		dcResolved := evalSymlinksBestEffort(dcDir)
+		wantDockerfile := evalSymlinksBestEffort(filepath.Join(dcResolved, "Dockerfile"))
+		if resolved["dockerFile"] != wantDockerfile {
+			t.Fatalf("dockerFile = %v, want %q", resolved["dockerFile"], wantDockerfile)
+		}
+		if resolved["context"] != dcResolved {
+			t.Fatalf("context = %v, want %q", resolved["context"], dcResolved)
+		}
+	})
+}
+
+func TestResolveDevContainerConfig_RebasesRelativeMountPaths(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "sub2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{
+		"image": "debian:bookworm-slim",
+		"containerEnv": {
+			"LANG": "${localEnv:LANG:C.UTF-8}"
+		},
+		"workspaceMount": "type=bind,source=.,target=/workspace",
+		"mounts": [
+			"type=bind,source=./sub,target=/mnt/sub",
+			"./sub2:/mnt/sub2:ro",
+			"type=volume,source=named_vol,target=/cache",
+			"type=bind,source=${localWorkspaceFolder}/sub,target=/mnt/ws",
+			{"type": "bind", "source": "./sub", "target": "/mnt/obj"}
+		],
+		"runArgs": [
+			"-v", "./sub:/mnt/v1",
+			"--volume=./sub2:/mnt/v2:ro",
+			"--mount", "type=bind,source=./sub,target=/mnt/m1",
+			"--mount=type=bind,src=./sub2,dst=/mnt/m2"
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("resolveDevContainerConfig: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true")
+	}
+	wsResolved := evalSymlinksBestEffort(ws)
+	subAbs := evalSymlinksBestEffort(filepath.Join(wsResolved, "sub"))
+	sub2Abs := evalSymlinksBestEffort(filepath.Join(wsResolved, "sub2"))
+
+	if got := resolved["workspaceMount"]; got != "type=bind,source="+wsResolved+",target=/workspace" {
+		t.Fatalf("workspaceMount = %v", got)
+	}
+	mounts := resolved["mounts"].([]any)
+	if mounts[0] != "type=bind,source="+subAbs+",target=/mnt/sub" {
+		t.Fatalf("mounts[0] = %v", mounts[0])
+	}
+	if mounts[1] != sub2Abs+":/mnt/sub2:ro" {
+		t.Fatalf("mounts[1] = %v", mounts[1])
+	}
+	if mounts[2] != "type=volume,source=named_vol,target=/cache" {
+		t.Fatalf("mounts[2] (named volume) should remain unchanged, got %v", mounts[2])
+	}
+	if mounts[3] != "type=bind,source=${localWorkspaceFolder}/sub,target=/mnt/ws" {
+		t.Fatalf("mounts[3] (${localWorkspaceFolder}) should remain unchanged, got %v", mounts[3])
+	}
+	objMount := mounts[4].(map[string]any)
+	if objMount["source"] != subAbs {
+		t.Fatalf("mounts[4].source = %v, want %q", objMount["source"], subAbs)
+	}
+
+	runArgs := resolved["runArgs"].([]any)
+	if runArgs[1] != subAbs+":/mnt/v1" {
+		t.Fatalf("runArgs[1] = %v", runArgs[1])
+	}
+	if runArgs[2] != "--volume="+sub2Abs+":/mnt/v2:ro" {
+		t.Fatalf("runArgs[2] = %v", runArgs[2])
+	}
+	if runArgs[4] != "type=bind,source="+subAbs+",target=/mnt/m1" {
+		t.Fatalf("runArgs[4] = %v", runArgs[4])
+	}
+	if runArgs[5] != "--mount=type=bind,src="+sub2Abs+",dst=/mnt/m2" {
+		t.Fatalf("runArgs[5] = %v", runArgs[5])
+	}
+}
+
+func TestResolveDevContainerConfig_NilLookupFailsClosed(t *testing.T) {
+	t.Setenv("LANG", "en_US.UTF-8")
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{"image":"debian:bookworm-slim","containerEnv":{"LANG":"${localEnv:LANG}"}}`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolved, changed, err := resolveDevContainerConfig(ws, nil)
+	if err != nil {
+		t.Fatalf("resolveDevContainerConfig: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true")
+	}
+	ce := resolved["containerEnv"].(map[string]any)
+	if _, exists := ce["LANG"]; exists {
+		t.Fatalf("expected nil lookup to fail closed and prune LANG, got %v", ce)
+	}
+}
+
+func TestLocalEnv_NestingDepthCap(t *testing.T) {
+	nested := "ok"
+	for i := 0; i < maxLocalEnvNestingDepth+2; i++ {
+		nested = "${localEnv:LANG:" + nested + "}"
+	}
+	if err := checkLocalEnvInString(nested); err == nil || !strings.Contains(err.Error(), "nesting depth") {
+		t.Fatalf("expected checkLocalEnvInString nesting depth error, got %v", err)
+	}
+	if _, _, err := expandLocalEnvInString(nested, func(string) (string, bool) { return "", false }); err == nil || !strings.Contains(err.Error(), "nesting depth") {
+		t.Fatalf("expected expandLocalEnvInString nesting depth error, got %v", err)
+	}
+}
+
+func TestDevContainerLifecycle_CleansUpOverrideOnFailureAndStripsProxyInOverride(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{"image":"debian:bookworm-slim","containerEnv":{"HTTPS_PROXY":"${localEnv:HTTPS_PROXY}"}}`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	outDir := t.TempDir()
+	pathLog := filepath.Join(outDir, "override.path")
+	pwdLog := filepath.Join(outDir, "pwd.log")
+	jsonCopy := filepath.Join(outDir, "override.json")
+	fakeCLI := filepath.Join(binDir, "devcontainer")
+	script := "#!/bin/sh\n" +
+		"pwd >> " + pwdLog + "\n" +
+		"while [ $# -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"--override-config\" ]; then\n" +
+		"    shift\n" +
+		"    echo \"$1\" >> " + pathLog + "\n" +
+		"    cp \"$1\" " + jsonCopy + "\n" +
+		"  fi\n" +
+		"  shift\n" +
+		"done\n" +
+		"exit 1\n"
+	if err := os.WriteFile(fakeCLI, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HTTPS_PROXY", "http://alice:supersecret@proxy.internal:8080")
+	executor := NewDevContainerExecutor(fakeCLI)
+
+	if err := executor.runDevContainerUp(context.Background(), ws); err == nil {
+		t.Fatal("expected runDevContainerUp to fail when CLI exits 1")
+	}
+	if err := executor.runDevContainerRebuild(context.Background(), ws); err == nil {
+		t.Fatal("expected runDevContainerRebuild to fail when CLI exits 1")
+	}
+
+	// Verify cmd.Dir was consistently set to workspaceFolder.
+	pwdBytes, err := os.ReadFile(pwdLog)
+	if err != nil {
+		t.Fatalf("read pwd.log: %v", err)
+	}
+	wsResolved := evalSymlinksBestEffort(ws)
+	pwdLines := strings.Split(strings.TrimSpace(string(pwdBytes)), "\n")
+	if len(pwdLines) != 2 {
+		t.Fatalf("expected 2 pwd entries, got %v", pwdLines)
+	}
+	for _, line := range pwdLines {
+		if evalSymlinksBestEffort(strings.TrimSpace(line)) != wsResolved {
+			t.Fatalf("expected cmd.Dir=%q, got %q", wsResolved, line)
+		}
+	}
+
+	// Verify override JSON stripped proxy userinfo.
+	overrideBytes, err := os.ReadFile(jsonCopy)
+	if err != nil {
+		t.Fatalf("read override.json copy: %v", err)
+	}
+	if strings.Contains(string(overrideBytes), "supersecret") || strings.Contains(string(overrideBytes), "alice:") {
+		t.Fatalf("override JSON leaked proxy userinfo: %s", string(overrideBytes))
+	}
+	if !strings.Contains(string(overrideBytes), "http://proxy.internal:8080") {
+		t.Fatalf("override JSON missing sanitized proxy URL: %s", string(overrideBytes))
+	}
+
+	// Verify both temporary --override-config files were cleaned up on failure.
+	pathsBytes, err := os.ReadFile(pathLog)
+	if err != nil {
+		t.Fatalf("read override.path: %v", err)
+	}
+	overridePaths := strings.Split(strings.TrimSpace(string(pathsBytes)), "\n")
+	if len(overridePaths) != 2 {
+		t.Fatalf("expected 2 override config paths, got %v", overridePaths)
+	}
+	for _, p := range overridePaths {
+		if _, err := os.Stat(strings.TrimSpace(p)); !os.IsNotExist(err) {
+			t.Fatalf("expected temp override file %q to be removed on failure, stat err=%v", p, err)
+		}
+	}
+}
