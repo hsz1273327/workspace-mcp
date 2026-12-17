@@ -2,6 +2,8 @@ package subagent
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,13 +41,17 @@ func TestPrepareReviewFetchFullPullRefR19(t *testing.T) {
 	runGitTest(t, seedDir, "add", ".")
 	runGitTest(t, seedDir, "commit", "-m", "pr 123 commit")
 	runGitTest(t, seedDir, "push", "origin", "HEAD:refs/pull/123/head")
+	runGitTest(t, originBare, "update-server-info")
+
+	srv := httptest.NewServer(http.FileServer(http.Dir(originBare)))
+	defer srv.Close()
 
 	// Clone into workspace repo (does NOT have refs/pull/123/head locally).
 	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
 	if err := os.MkdirAll(filepath.Dir(repoRoot), 0o755); err != nil {
 		t.Fatalf("mkdir repo parent: %v", err)
 	}
-	runGitTest(t, filepath.Dir(repoRoot), "clone", originBare, repoRoot)
+	runGitTest(t, filepath.Dir(repoRoot), "clone", srv.URL, repoRoot)
 
 	eng, err := NewEngine(config.SubagentConfig{
 		Enabled:        true,

@@ -474,16 +474,31 @@ func validateMounts(raw any, workspaceFolder string) error {
 		case map[string]any:
 			fields := make(map[string]string, len(v))
 			for key, rawVal := range v {
-				if s, ok := rawVal.(string); ok {
-					normKey := strings.ToLower(strings.TrimSpace(key))
-					val := strings.TrimSpace(s)
-					prev, exists := fields[normKey]
-					if exists && prev != "" && val != "" && prev != val {
-						return fmt.Errorf("mounts[%d]: conflicting duplicate %q keys (%q vs %q)", i, normKey, prev, val)
+				normKey := strings.ToLower(strings.TrimSpace(key))
+				var val string
+				switch rv := rawVal.(type) {
+				case string:
+					val = strings.TrimSpace(rv)
+				case bool:
+					switch normKey {
+					case "readonly", "ro", "bind-nonrecursive", "volume-nocopy":
+						if rv {
+							val = "true"
+						} else {
+							val = "false"
+						}
+					default:
+						return fmt.Errorf("mounts[%d]: field %q must be a string", i, normKey)
 					}
-					if !exists || prev == "" {
-						fields[normKey] = val
-					}
+				default:
+					return fmt.Errorf("mounts[%d]: field %q must be a string", i, normKey)
+				}
+				prev, exists := fields[normKey]
+				if exists && prev != "" && val != "" && prev != val {
+					return fmt.Errorf("mounts[%d]: conflicting duplicate %q keys (%q vs %q)", i, normKey, prev, val)
+				}
+				if !exists || prev == "" {
+					fields[normKey] = val
 				}
 			}
 			if err := validateMountFields(fields, workspaceFolder, "mounts entry"); err != nil {
@@ -743,6 +758,12 @@ func hasRecognizedMountKey(fields map[string]string) bool {
 
 func validateMountFields(fields map[string]string, workspaceFolder, label string) error {
 	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
+	if _, hasDriver := fields["volume-driver"]; hasDriver {
+		return fmt.Errorf("%s specifies forbidden volume-driver option", label)
+	}
+	if _, hasOpt := fields["volume-opt"]; hasOpt {
+		return fmt.Errorf("%s specifies forbidden volume-opt option", label)
+	}
 	sourceVal := strings.TrimSpace(fields["source"])
 	srcVal := strings.TrimSpace(fields["src"])
 	if sourceVal != "" && srcVal != "" && sourceVal != srcVal {

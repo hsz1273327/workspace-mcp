@@ -341,7 +341,7 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		OptionalRWPaths: dedupeStrings(optionalRWPaths),
 		ROExecPaths:     dedupeStrings(roExecPaths),
 		DevRWFiles:      []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
-		AllowRWExec:     strings.TrimSpace(req.Command) != "python3",
+		AllowRWExec:     !req.DisallowRWExec && strings.TrimSpace(req.Command) != "python3",
 		BlockTCPConnect: req.Config.BlockTCPConnect,
 		RequireTCPBlock: req.Config.BlockTCPConnect && mode != SandboxAuto,
 	}

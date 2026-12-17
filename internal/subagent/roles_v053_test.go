@@ -1,0 +1,98 @@
+package subagent
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestEnforceWritePolicyGitMetadataModeAndDirs(t *testing.T) {
+	repo := t.TempDir()
+	for _, dir := range []string{
+		filepath.Join(repo, ".git", "info"),
+		filepath.Join(repo, ".git", "refs", "heads"),
+		filepath.Join(repo, "docs"),
+		filepath.Join(repo, "keepdir"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origHead := "ref: refs/heads/main\n"
+	origRef := "0123456789abcdef0123456789abcdef01234567\n"
+	if err := os.WriteFile(filepath.Join(repo, ".git", "HEAD"), []byte(origHead), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "refs", "heads", "main"), []byte(origRef), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "script.sh"), []byte("#!/bin/sh\necho hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+
+	// 1. Tamper with .git/HEAD, .git/refs/heads/main, and plant .git/info/attributes.
+	if err := os.WriteFile(filepath.Join(repo, ".git", "HEAD"), []byte("ref: refs/heads/evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "refs", "heads", "main"), []byte("ffffffffffffffffffffffffffffffffffffffff\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "info", "attributes"), []byte("* filter=evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Permission-only modification on protected file.
+	if err := os.Chmod(filepath.Join(repo, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 3. Unauthorized directory creation & deletion.
+	if err := os.MkdirAll(filepath.Join(repo, "rogue", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repo, "keepdir")); err != nil {
+		t.Fatal(err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err != nil {
+		t.Fatalf("EnforceWritePolicy: %v", err)
+	}
+	if !audit.PolicyViolation {
+		t.Fatalf("expected PolicyViolation=true, got %+v", audit)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, ".git", "HEAD")); string(got) != origHead {
+		t.Fatalf(".git/HEAD not restored: %q", string(got))
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, ".git", "refs", "heads", "main")); string(got) != origRef {
+		t.Fatalf(".git/refs/heads/main not restored: %q", string(got))
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".git", "info", "attributes")); !os.IsNotExist(err) {
+		t.Fatalf("planted .git/info/attributes was not removed: err=%v", err)
+	}
+	info, err := os.Stat(filepath.Join(repo, "script.sh"))
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("expected script.sh mode restored to 0644, got %o (err=%v)", info.Mode().Perm(), err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "rogue")); !os.IsNotExist(err) {
+		t.Fatalf("unauthorized directory rogue was not removed: err=%v", err)
+	}
+	if st, err := os.Stat(filepath.Join(repo, "keepdir")); err != nil || !st.IsDir() {
+		t.Fatalf("deleted directory keepdir was not restored: err=%v", err)
+	}
+}
+
+func TestDeriveLandlockRWDirsDoesNotWidenConcreteFileToRepoRoot(t *testing.T) {
+	repo := t.TempDir()
+	readme := filepath.Join(repo, "README.md")
+	if err := os.WriteFile(readme, []byte("# hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirs := DeriveLandlockRWDirs(repo, []string{"README.md"})
+	if len(dirs) != 1 || dirs[0] != readme {
+		t.Fatalf("expected concrete file %q (not repoRoot %q), got: %v", readme, repo, dirs)
+	}
+}

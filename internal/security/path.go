@@ -305,16 +305,6 @@ func (g *PathGuard) IsAliasAmbiguous(alias string) bool {
 }
 
 func (g *PathGuard) lookupAlias(alias string) (string, bool, bool) {
-	g.aliasMu.RLock()
-	_, isAmb := g.ambiguousAliases[alias]
-	cached, ok := g.aliasCache[alias]
-	g.aliasMu.RUnlock()
-	if !isAmb && ok {
-		if info, err := os.Stat(filepath.Join(g.root, filepath.FromSlash(cached))); err == nil && info.IsDir() {
-			return cached, false, true
-		}
-	}
-
 	fresh, ambiguous := g.scanAliases()
 	g.aliasMu.Lock()
 	g.aliasCache = fresh

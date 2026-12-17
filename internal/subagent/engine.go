@@ -481,12 +481,13 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 					ExtraROPaths: extraRO,
 					ExtraRWPaths: rwDirs,
 				},
-				RepoRoot:     repoRoot,
-				WorkDir:      workDir,
-				Command:      e.binary,
-				Args:         piArgs,
-				Env:          append(cmdEnv, req.ExtraEnv...),
-				ReadOnlyRepo: true,
+				RepoRoot:       repoRoot,
+				WorkDir:        workDir,
+				Command:        e.binary,
+				Args:           piArgs,
+				Env:            append(cmdEnv, req.ExtraEnv...),
+				ReadOnlyRepo:   true,
+				DisallowRWExec: true,
 			})
 			if prepErr != nil {
 				return nil, fmt.Errorf("prepare landlock sandbox for role-scoped dispatch: %w", prepErr)

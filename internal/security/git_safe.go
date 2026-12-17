@@ -24,7 +24,7 @@ const maxGitConfigScanBytes = 1024 * 1024 // 1 MiB cap for repo-local .git/confi
 // When readOnly is true, --no-optional-locks is included to avoid acquiring optional
 // index locks during read-only inspection (e.g. git status, git diff, git show).
 func SafeGitArgs(readOnly bool) []string {
-	args := make([]string, 0, 33)
+	args := make([]string, 0, 37)
 	if readOnly {
 		args = append(args, "--no-optional-locks")
 	}
@@ -39,6 +39,8 @@ func SafeGitArgs(readOnly bool) []string {
 		"-c", "core.gitProxy=",
 		"-c", "core.alternateRefsCommand=",
 		"-c", "protocol.ext.allow=never",
+		"-c", "protocol.file.allow=never",
+		"-c", "uploadpack.packObjectsHook=",
 		"-c", "credential.helper=",
 		"-c", "diff.external=false",
 		"-c", "gpg.program=false",
@@ -66,6 +68,8 @@ func SafeGitEnvPairs() [][2]string {
 		{"core.gitProxy", ""},
 		{"core.alternateRefsCommand", ""},
 		{"protocol.ext.allow", "never"},
+		{"protocol.file.allow", "never"},
+		{"uploadpack.packObjectsHook", ""},
 		{"credential.helper", ""},
 		{"diff.external", "false"},
 		{"gpg.program", "false"},
@@ -526,10 +530,18 @@ func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 		case "recurse", "update":
 			return "repo-local submodule settings can execute arbitrary commands", true
 		}
+	case "uploadpack":
+		if key == "packobjectshook" {
+			return "repo-local uploadpack.packObjectsHook can execute arbitrary commands on the control plane", true
+		}
 	case "remote":
 		switch key {
 		case "uploadpack", "receivepack", "vcs":
 			return "repo-local remote " + key + " can execute arbitrary commands or external helpers", true
+		case "url", "pushurl":
+			if reason, unsafe := isUnsafeRemoteURL(val); unsafe {
+				return reason, true
+			}
 		}
 	case "url":
 		switch key {
@@ -538,6 +550,36 @@ func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func isUnsafeRemoteURL(raw string) (string, bool) {
+	cleaned := strings.TrimSpace(strings.Trim(raw, "\"'"))
+	if cleaned == "" {
+		return "", false
+	}
+	lower := strings.ToLower(cleaned)
+	if strings.HasPrefix(lower, "ext::") {
+		return "repo-local remote url with ext:: helper can execute arbitrary commands", true
+	}
+	if strings.HasPrefix(lower, "file://") {
+		return "repo-local remote url with file:// transport can execute local upload-pack hooks", true
+	}
+	if strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "ssh://") ||
+		strings.HasPrefix(lower, "git://") {
+		return "", false
+	}
+	if strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, ".") || strings.HasPrefix(cleaned, "~") || strings.Contains(cleaned, "\\") {
+		return "repo-local remote url pointing to a local filesystem path can trigger local git-upload-pack hooks", true
+	}
+	colonIdx := strings.IndexByte(cleaned, ':')
+	slashIdx := strings.IndexByte(cleaned, '/')
+	if colonIdx > 0 && (slashIdx < 0 || colonIdx < slashIdx) && !strings.Contains(cleaned, "://") {
+		// Standard SCP-style SSH remote (e.g. git@github.com:owner/repo.git).
+		return "", false
+	}
+	return "repo-local remote url uses a disallowed or local transport", true
 }
 
 // findSectionHeaderEnd finds the closing ']' of a Git config section header,

@@ -104,6 +104,7 @@ type Manager struct {
 	tasks                 map[string]*bgTask
 	activeSync            map[string]int
 	activeLifecycle       map[string]int
+	activeScopedDispatch  map[string]int
 	activeReviewWorktrees map[string]int
 	pendingBG             int
 	pendingBGRoots        map[string]int
@@ -416,6 +417,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		tasks:                 make(map[string]*bgTask),
 		activeSync:            make(map[string]int),
 		activeLifecycle:       make(map[string]int),
+		activeScopedDispatch:  make(map[string]int),
 		activeReviewWorktrees: make(map[string]int),
 		pendingBGRoots:        make(map[string]int),
 		syncCancels:           make(map[uint64]context.CancelFunc),
@@ -607,6 +609,61 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 }
 
 func (m *Manager) beginSyncActivity(repoRoot string) (func(), error) {
+	return m.beginSyncActivityWithOptions(repoRoot, false)
+}
+
+// BeginScopedDispatch acquires exclusive write-scope coordination for repoRoot so
+// concurrent mutations (apply_patch, run_bash, start_bg, or another scoped dispatch)
+// cannot race with role-policy workspace snapshots and rollbacks.
+func (m *Manager) BeginScopedDispatch(repoRoot string) (func(), error) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("task manager is shutting down")
+	}
+	if repoRoot != "" {
+		if m.activeLifecycle[repoRoot] > 0 {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("cannot start role-scoped dispatch while a Dev Container lifecycle operation is in progress for %q", repoRoot)
+		}
+		if m.activeScopedDispatch[repoRoot] > 0 {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("another role-scoped subagent dispatch is already active for %q; wait for it to finish before starting another", repoRoot)
+		}
+		if m.activeSync[repoRoot] > 0 || m.pendingBGRoots[repoRoot] > 0 {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("cannot start role-scoped dispatch while commands are actively running in %q", repoRoot)
+		}
+		if m.activeScopedDispatch == nil {
+			m.activeScopedDispatch = make(map[string]int)
+		}
+		m.activeScopedDispatch[repoRoot]++
+	}
+	m.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if repoRoot == "" {
+				return
+			}
+			m.mu.Lock()
+			m.activeScopedDispatch[repoRoot]--
+			if m.activeScopedDispatch[repoRoot] <= 0 {
+				delete(m.activeScopedDispatch, repoRoot)
+			}
+			m.mu.Unlock()
+		})
+	}, nil
+}
+
+// IsScopedDispatchActive reports whether a role-scoped subagent dispatch is active for repoRoot.
+func (m *Manager) IsScopedDispatchActive(repoRoot string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.activeScopedDispatch[repoRoot] > 0
+}
+
+func (m *Manager) beginSyncActivityWithOptions(repoRoot string, allowDuringScopedDispatch bool) (func(), error) {
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
@@ -615,6 +672,10 @@ func (m *Manager) beginSyncActivity(repoRoot string) (func(), error) {
 	if repoRoot != "" && m.activeLifecycle[repoRoot] > 0 {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("cannot execute command while a Dev Container lifecycle operation is in progress for %q", repoRoot)
+	}
+	if !allowDuringScopedDispatch && repoRoot != "" && m.activeScopedDispatch[repoRoot] > 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cannot execute command while a role-scoped subagent dispatch is active for %q", repoRoot)
 	}
 	if m.activeSync == nil {
 		m.activeSync = make(map[string]int)
@@ -695,7 +756,17 @@ func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, 
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
 	}
-	return m.runSync(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false)
+	return m.runSyncWithOptions(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, false)
+}
+
+func (m *Manager) runBashFromBridge(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
+	if strings.TrimSpace(script) == "" {
+		return nil, errors.New("script cannot be empty")
+	}
+	if forbidden, ok := detectForbiddenShellCLI(script); ok {
+		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
+	}
+	return m.runSyncWithOptions(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, true)
 }
 
 // RunPython executes a python3 script synchronously inside a <host>/<owner>/<repo> directory.
@@ -920,6 +991,10 @@ func (m *Manager) cleanupDevContainerExec(repoRoot, execID string) {
 }
 
 func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect bool) (*SyncResult, error) {
+	return m.runSyncWithOptions(ctx, project, workDir, command, args, timeout, forceDirect, false)
+}
+
+func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect, allowDuringScopedDispatch bool) (*SyncResult, error) {
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
 		return nil, err
@@ -930,7 +1005,7 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	releaseSync, err := m.beginSyncActivity(repoRoot)
+	releaseSync, err := m.beginSyncActivityWithOptions(repoRoot, allowDuringScopedDispatch)
 	if err != nil {
 		return nil, err
 	}
@@ -1040,9 +1115,12 @@ func (m *Manager) runSync(ctx context.Context, project, workDir, command string,
 			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
 		}
 		killProcessGroup(cmd)
-		if !cleanedUp && executor.Mode() == runtime.ModeDevContainer {
-			m.cleanupDevContainerExec(repoRoot, execID)
-		}
+	}
+	// Always clean up tagged in-container processes on completion (including normal exit)
+	// so detached background processes cannot survive past command return and bypass
+	// post-run role write-policy enforcement.
+	if !cleanedUp && executor.Mode() == runtime.ModeDevContainer {
+		m.cleanupDevContainerExec(repoRoot, execID)
 	}
 
 	duration := time.Since(start)
@@ -1111,6 +1189,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
 		if m.activeLifecycle[repoRoot] > 0 {
 			return fmt.Errorf("cannot start background task for %q while a Dev Container lifecycle operation is in progress", project)
+		}
+		if m.activeScopedDispatch[repoRoot] > 0 {
+			return fmt.Errorf("cannot start background task for %q while a role-scoped subagent dispatch is active", project)
 		}
 		return nil
 	})

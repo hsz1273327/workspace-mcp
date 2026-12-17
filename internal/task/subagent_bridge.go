@@ -167,9 +167,9 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 			timeout = time.Duration(req.TimeoutSec) * time.Second
 		}
 
-		// Execute strictly through Manager.RunBash, which enforces DevContainer routing,
+		// Execute strictly through Manager.runBashFromBridge, which enforces DevContainer routing,
 		// SanitizeDevContainerEnv (zero secret leakage), activeLifecycle checks, and shutdown.
-		res, runErr := m.RunBash(bridgeCtx, project, targetDir, req.Command, timeout)
+		res, runErr := m.runBashFromBridge(bridgeCtx, project, targetDir, req.Command, timeout)
 		if runErr != nil {
 			http.Error(w, runErr.Error(), http.StatusBadGateway)
 			return
@@ -221,6 +221,24 @@ func (m *Manager) IsLifecycleActiveForPath(rawPath string) bool {
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
 	return m.IsLifecycleActive(repoRoot)
+}
+
+// IsScopedDispatchActiveForPath resolves a workspace path to its canonical repository root and
+// reports whether a role-scoped subagent dispatch is currently active for that repository.
+func (m *Manager) IsScopedDispatchActiveForPath(rawPath string) bool {
+	if m == nil || m.guard == nil {
+		return false
+	}
+	resolved, err := m.guard.Resolve(rawPath)
+	if err != nil {
+		return false
+	}
+	proj := m.guard.ProjectID(resolved)
+	if proj == "" {
+		return false
+	}
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
+	return m.IsScopedDispatchActive(repoRoot)
 }
 
 // Dir returns the ephemeral 0700 directory hosting the bridge Unix socket and dc-exec helper.

@@ -138,12 +138,16 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 		var (
 			prepCmd        *subagent.PreparedCommand
 			bridge         *task.SubagentExecBridge
+			releaseScoped  func()
 			snapshot       *subagent.WorkspaceSnapshot
 			policyOnce     sync.Once
 			policyFooter   string
 		)
 		enforceRolePolicy := func() string {
 			policyOnce.Do(func() {
+				if bridge != nil {
+					bridge.Close()
+				}
 				if !rolePolicy.EnforceScope || snapshot == nil {
 					return
 				}
@@ -163,8 +167,15 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			Timeout:      timeout,
 			Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
 				if rolePolicy.EnforceScope {
+					rel, lockErr := deps.Tasks.BeginScopedDispatch(repoRoot)
+					if lockErr != nil {
+						return nil, nil, lockErr
+					}
+					releaseScoped = rel
 					snap, snapErr := subagent.CaptureWorkspaceSnapshot(repoRoot)
 					if snapErr != nil {
+						releaseScoped()
+						releaseScoped = nil
 						return nil, nil, fmt.Errorf("capture pre-dispatch workspace snapshot: %w", snapErr)
 					}
 					snapshot = snap
@@ -176,11 +187,20 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				}
 				var extraRWPaths []string
 				if execMode == "devcontainer" {
-					if strings.EqualFold(strings.TrimSpace(deps.Subagent.Config().Runtime), "docker") {
+					rt := strings.TrimSpace(deps.Subagent.Config().Runtime)
+					if rt == "" || strings.EqualFold(rt, "docker") {
+						if releaseScoped != nil {
+							releaseScoped()
+							releaseScoped = nil
+						}
 						return nil, nil, fmt.Errorf("devcontainer bridge fail-closed for %q: exec_mode=devcontainer requires subagent.runtime=local (host unix bridge socket is not mounted into docker subagent containers)", projectID)
 					}
 					br, brErr := deps.Tasks.StartSubagentDevContainerBridge(taskCtx, projectID, repoRoot, workDir)
 					if brErr != nil {
+						if releaseScoped != nil {
+							releaseScoped()
+							releaseScoped = nil
+						}
 						return nil, nil, brErr
 					}
 					bridge = br
@@ -207,6 +227,10 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 					if bridge != nil {
 						bridge.Close()
 						bridge = nil
+					}
+					if releaseScoped != nil {
+						releaseScoped()
+						releaseScoped = nil
 					}
 					return nil, nil, prepErr
 				}
@@ -235,6 +259,9 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				_ = enforceRolePolicy()
 				if bridge != nil {
 					bridge.Close()
+				}
+				if releaseScoped != nil {
+					releaseScoped()
 				}
 				if prepCmd != nil {
 					prepCmd.Release()

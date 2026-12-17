@@ -191,11 +191,13 @@ type WorkspaceSnapshot struct {
 	repoRoot string
 	files    map[string]snapshotEntry
 	symlinks map[string]string
+	dirs     map[string]fs.FileMode
+	other    map[string]fs.FileMode
 }
 
 // CaptureWorkspaceSnapshot captures a bounded in-memory baseline of regular files, symlinks,
-// and sensitive .git metadata in repoRoot through an fd-pinned os.Root so post-run violations
-// can be rolled back atomically.
+// directories, non-regular entries, and sensitive .git metadata in repoRoot through an
+// fd-pinned os.Root so post-run violations can be rolled back atomically.
 func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 	root, err := os.OpenRoot(repoRoot)
 	if err != nil {
@@ -205,7 +207,9 @@ func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 
 	files := make(map[string]snapshotEntry)
 	symlinks := make(map[string]string)
-	err = walkRootFiles(root, repoRoot, "", files, symlinks)
+	dirs := make(map[string]fs.FileMode)
+	other := make(map[string]fs.FileMode)
+	err = walkRootFiles(root, repoRoot, "", files, symlinks, dirs, other)
 	if err != nil {
 		return nil, err
 	}
@@ -214,6 +218,8 @@ func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 		repoRoot: repoRoot,
 		files:    files,
 		symlinks: symlinks,
+		dirs:     dirs,
+		other:    other,
 	}, nil
 }
 
@@ -252,21 +258,40 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 		}
 	}
 
-	captureSingle(".git/config")
-	if hooksDir, err := root.Open(".git/hooks"); err == nil {
-		if entries, rdErr := hooksDir.ReadDir(-1); rdErr == nil {
-			for _, e := range entries {
-				if e.IsDir() {
-					continue
-				}
-				captureSingle(".git/hooks/" + e.Name())
-			}
+	for _, meta := range []string{".git/config", ".git/HEAD", ".git/index", ".git/packed-refs"} {
+		captureSingle(meta)
+	}
+
+	var walkGitSubtree func(relDir string)
+	walkGitSubtree = func(relDir string) {
+		d, err := root.Open(relDir)
+		if err != nil {
+			return
 		}
-		_ = hooksDir.Close()
+		entries, rdErr := d.ReadDir(-1)
+		_ = d.Close()
+		if rdErr != nil {
+			return
+		}
+		for _, e := range entries {
+			child := relDir + "/" + e.Name()
+			if e.Type()&fs.ModeSymlink != 0 {
+				captureSingle(child)
+				continue
+			}
+			if e.IsDir() {
+				walkGitSubtree(child)
+				continue
+			}
+			captureSingle(child)
+		}
+	}
+	for _, sub := range []string{".git/hooks", ".git/info", ".git/refs"} {
+		walkGitSubtree(sub)
 	}
 }
 
-func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string) error {
+func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode) error {
 	var entries []fs.DirEntry
 	var err error
 	if relDir == "" {
@@ -291,7 +316,7 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 	for _, entry := range entries {
 		name := entry.Name()
 		if len(out) >= maxSnapshotFiles {
-			return nil
+			return fmt.Errorf("workspace exceeds role-policy snapshot limit (%d files); refusing to run scoped write enforcement without full coverage", maxSnapshotFiles)
 		}
 		rel := name
 		if relDir != "" {
@@ -306,12 +331,22 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 			if _, skip := snapshotSkipDirs[name]; skip {
 				continue
 			}
-			if err := walkRootFiles(root, repoRoot, rel, out, symlinks); err != nil {
+			if info, statErr := entry.Info(); statErr == nil {
+				dirs[rel] = info.Mode().Perm()
+			} else {
+				dirs[rel] = 0o755
+			}
+			if err := walkRootFiles(root, repoRoot, rel, out, symlinks, dirs, other); err != nil {
 				return err
 			}
 			continue
 		}
 		if !entry.Type().IsRegular() {
+			if info, statErr := entry.Info(); statErr == nil {
+				other[rel] = info.Mode()
+			} else {
+				other[rel] = entry.Type()
+			}
 			continue
 		}
 		info, statErr := entry.Info()
@@ -417,10 +452,21 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		}
 	}
 
+	// 1b. Check created non-regular files (FIFOs, sockets, devices) unconditionally as violations.
+	for rel := range after.other {
+		if _, existed := snap.other[rel]; existed {
+			continue
+		}
+		recordViolation(rel)
+		if rmErr := root.Remove(rel); rmErr == nil {
+			recordRollback(rel)
+		}
+	}
+
 	// 2. Check created or modified regular files.
 	for rel, cur := range after.files {
 		orig, existed := snap.files[rel]
-		changed := !existed || orig.hash != cur.hash
+		changed := !existed || orig.hash != cur.hash || orig.mode != cur.mode
 		if !changed {
 			continue
 		}
@@ -431,6 +477,10 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		recordViolation(rel)
 		if !existed {
 			if rmErr := root.Remove(rel); rmErr == nil {
+				recordRollback(rel)
+			}
+		} else if orig.hash == cur.hash && orig.mode != cur.mode {
+			if chmodErr := root.Chmod(rel, orig.mode); chmodErr == nil {
 				recordRollback(rel)
 			}
 		} else if orig.captured {
@@ -468,6 +518,69 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		}
 		recordViolation(rel)
 		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
+			recordRollback(rel)
+		}
+	}
+
+	// 5. Check created directories outside permitted scope (remove deepest-first).
+	var createdDirs []string
+	for rel := range after.dirs {
+		if _, existed := snap.dirs[rel]; !existed {
+			createdDirs = append(createdDirs, rel)
+		}
+	}
+	sort.Slice(createdDirs, func(i, j int) bool {
+		return len(createdDirs[i]) > len(createdDirs[j])
+	})
+	isAncestorOfAllowed := func(dirRel string) bool {
+		prefix := dirRel + "/"
+		for _, allowed := range audit.AllowedChanges {
+			if strings.HasPrefix(allowed, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, rel := range createdDirs {
+		if isPermitted(rel) || isAncestorOfAllowed(rel) {
+			continue
+		}
+		// Skip paths that were originally regular files or symlinks (already restored above).
+		if _, wasFile := snap.files[rel]; wasFile {
+			continue
+		}
+		if _, wasSym := snap.symlinks[rel]; wasSym {
+			continue
+		}
+		if info, lerr := root.Lstat(rel); lerr != nil || !info.IsDir() {
+			continue
+		}
+		recordViolation(rel)
+		if rmErr := root.Remove(rel); rmErr == nil {
+			recordRollback(rel)
+		}
+	}
+
+	// 6. Check deleted directories outside permitted scope (recreate shallowest-first).
+	var deletedDirs []string
+	for rel := range snap.dirs {
+		if _, stillExists := after.dirs[rel]; !stillExists {
+			deletedDirs = append(deletedDirs, rel)
+		}
+	}
+	sort.Slice(deletedDirs, func(i, j int) bool {
+		return len(deletedDirs[i]) < len(deletedDirs[j])
+	})
+	for _, rel := range deletedDirs {
+		if isPermitted(rel) {
+			continue
+		}
+		recordViolation(rel)
+		perm := snap.dirs[rel]
+		if perm == 0 {
+			perm = 0o755
+		}
+		if mkErr := root.Mkdir(rel, perm); mkErr == nil {
 			recordRollback(rel)
 		}
 	}
@@ -595,12 +708,11 @@ func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
 		candidate := filepath.Join(repoRoot, filepath.FromSlash(strings.Join(concrete, "/")))
 		if info, err := os.Stat(candidate); err == nil {
 			target := candidate
-			if !info.IsDir() {
-				target = filepath.Dir(candidate)
-			}
-			if _, ok := seen[target]; !ok {
-				seen[target] = struct{}{}
-				dirs = append(dirs, target)
+			if info.IsDir() || info.Mode().IsRegular() {
+				if _, ok := seen[target]; !ok {
+					seen[target] = struct{}{}
+					dirs = append(dirs, target)
+				}
 			}
 		}
 	}
