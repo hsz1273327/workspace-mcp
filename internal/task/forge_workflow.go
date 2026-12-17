@@ -1118,12 +1118,61 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 		return nil
 	}
 
-	// Reject cross-repository --repo / -R overrides (checking EVERY occurrence so
+	expectedHost, owner, repo, splitErr := splitHostOwnerRepo(project)
+	expectedHost = strings.ToLower(expectedHost)
+	expectedSlug := strings.ToLower(owner + "/" + repo)
+
+	// Reject cross-host overrides via gh --hostname (or global -H before subcommand) and tea --login / -l.
+	if cli == "gh" {
+		hostFlags := extractAllFlagValues(args, "--hostname")
+		// Also capture global -H before the first positional subcommand (after subcommand, -H is --head).
+		for i := 0; i < len(args); i++ {
+			arg := args[i]
+			if arg == "--" {
+				break
+			}
+			if !strings.HasPrefix(arg, "-") {
+				break // reached subcommand
+			}
+			if arg == "-H" && i+1 < len(args) {
+				hostFlags = append(hostFlags, args[i+1])
+				i++
+			} else if strings.HasPrefix(arg, "-H=") {
+				hostFlags = append(hostFlags, strings.TrimPrefix(arg, "-H="))
+			} else if strings.HasPrefix(arg, "-H") && len(arg) > 2 {
+				hostFlags = append(hostFlags, arg[2:])
+			} else if !strings.Contains(arg, "=") && forgeFlagConsumesNextArg(arg) {
+				i++
+			}
+		}
+		for _, rawHost := range hostFlags {
+			h := strings.ToLower(strings.TrimSpace(rawHost))
+			if h == "" {
+				continue
+			}
+			if splitErr != nil || h != expectedHost {
+				return fmt.Errorf("forge workflow PR gate blocked cross-host `%s %s --hostname %s`: run inside the target repository work_dir instead", cli, subAction, rawHost)
+			}
+		}
+	} else if cli == "tea" {
+		for _, rawLogin := range extractAllFlagValues(args, "--login", "-l") {
+			l := strings.ToLower(strings.TrimSpace(rawLogin))
+			if l == "" {
+				continue
+			}
+			if splitErr != nil || !m.controlCredentials().GiteaLoginMatchesHost(l, expectedHost) {
+				return fmt.Errorf("forge workflow PR gate blocked cross-host `%s %s --login %s`: run inside the target repository work_dir instead", cli, subAction, rawLogin)
+			}
+		}
+	}
+
+	// Reject cross-repository --repo / -R (and tea -r) overrides (checking EVERY occurrence so
 	// duplicate flag shadowing like `-R org/demo -R other/repo` cannot bypass the gate).
-	if repoFlags := extractAllFlagValues(args, "--repo", "-R"); len(repoFlags) > 0 {
-		expectedHost, owner, repo, splitErr := splitHostOwnerRepo(project)
-		expectedHost = strings.ToLower(expectedHost)
-		expectedSlug := strings.ToLower(owner + "/" + repo)
+	repoFlagNames := []string{"--repo", "-R"}
+	if cli == "tea" {
+		repoFlagNames = append(repoFlagNames, "-r")
+	}
+	if repoFlags := extractAllFlagValues(args, repoFlagNames...); len(repoFlags) > 0 {
 		for _, rawFlag := range repoFlags {
 			repoFlag := strings.TrimSpace(rawFlag)
 			if repoFlag == "" {

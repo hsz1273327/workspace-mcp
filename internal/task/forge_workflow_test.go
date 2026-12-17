@@ -294,7 +294,7 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		t.Fatalf("expected `--body -h` not to bypass PR gate, got: %v", err)
 	}
 	// Leading global flag before `tea pulls create` must still trigger PR gate.
-	if _, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"--login", "mygitea", "pulls", "create", "--title", "feat", "--description", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+	if _, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"--login", "gitea.example.com", "pulls", "create", "--title", "feat", "--description", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
 		t.Fatalf("expected leading-flag `tea --login mygitea pulls create` to trigger PR gate, got: %v", err)
 	}
 	// Genuine `--help` in flag position is still allowed.

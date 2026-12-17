@@ -56,6 +56,7 @@ type ControlCredentials struct {
 
 	teaConfigured bool
 	teaXDGDir     string
+	giteaLogins   []resolvedGiteaLogin
 
 	httpsCreds      []gitHTTPSCred
 	insecureGitURLs []string
@@ -271,6 +272,7 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 			}
 		}
 		cc.teaConfigured = true
+		cc.giteaLogins = giteaLogins
 	}
 
 	if len(httpsByHost) > 0 {
@@ -850,4 +852,23 @@ func extractGitHost(cloneURL, projectID string) string {
 		}
 	}
 	return extractHostFromProjectID(projectID)
+}
+
+// GiteaLoginMatchesHost reports whether loginName resolves to expectedHost using configured
+// Gitea logins (or direct hostname equality when no Gitea logins are configured).
+func (c *ControlCredentials) GiteaLoginMatchesHost(loginName, expectedHost string) bool {
+	want := strings.ToLower(strings.TrimSpace(expectedHost))
+	got := strings.ToLower(strings.TrimSpace(loginName))
+	if want == "" || got == "" {
+		return false
+	}
+	if c != nil && len(c.giteaLogins) > 0 {
+		for _, login := range c.giteaLogins {
+			if strings.EqualFold(login.name, got) {
+				return strings.EqualFold(login.sshHost, want) || strings.EqualFold(login.host, want)
+			}
+		}
+		return false
+	}
+	return got == want
 }

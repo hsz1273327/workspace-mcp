@@ -537,7 +537,9 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 	if canRunGit {
 		rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(rmCtx, "git", "-C", mainRepo, "worktree", "remove", "--force", fullPath)
+		rmArgs := append([]string{}, security.SafeGitArgs(false)...)
+		rmArgs = append(rmArgs, "-c", "safe.directory="+mainRepo, "-C", mainRepo, "worktree", "remove", "--force", fullPath)
+		cmd := exec.CommandContext(rmCtx, "git", rmArgs...)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 		if err := cmd.Run(); err == nil {
 			if _, statErr := os.Stat(fullPath); os.IsNotExist(statErr) {
@@ -551,7 +553,9 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 	if canRunGit {
 		pruneCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(pruneCtx, "git", "-C", mainRepo, "worktree", "prune")
+		pruneArgs := append([]string{}, security.SafeGitArgs(false)...)
+		pruneArgs = append(pruneArgs, "-c", "safe.directory="+mainRepo, "-C", mainRepo, "worktree", "prune")
+		cmd := exec.CommandContext(pruneCtx, "git", pruneArgs...)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 		_ = cmd.Run()
 	}

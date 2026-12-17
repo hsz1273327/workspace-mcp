@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -51,5 +53,27 @@ func TestValidatePreviewConfig_RejectsUserinfoQueryFragment(t *testing.T) {
 		if err == nil {
 			t.Errorf("expected error for preview.public_url %q", bad)
 		}
+	}
+}
+
+func TestValidateAssetsConfig_RejectsSymlinkOverlap(t *testing.T) {
+	tmp := t.TempDir()
+	inbox := filepath.Join(tmp, "inbox")
+	if err := os.MkdirAll(filepath.Join(inbox, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir inbox: %v", err)
+	}
+	outboxLink := filepath.Join(tmp, "outbox-link")
+	if err := os.Symlink(filepath.Join(inbox, "sub"), outboxLink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	err := validateAssetsConfig(AssetsConfig{
+		InboxDir:       inbox,
+		OutboxDir:      outboxLink,
+		MaxImportBytes: 1024,
+		MaxExportBytes: 1024,
+		SyncTimeout:    Duration{Duration: 5 * time.Second},
+	})
+	if err == nil {
+		t.Fatal("expected symlinked outbox inside inbox to be rejected")
 	}
 }

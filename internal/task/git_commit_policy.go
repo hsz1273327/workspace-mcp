@@ -397,7 +397,8 @@ func commitHasPathspecFromFileFlag(commitArgs []string) bool {
 		if arg == "--" {
 			break
 		}
-		if arg == "--pathspec-from-file" || strings.HasPrefix(arg, "--pathspec-from-file=") || arg == "--pathspec-file-nul" {
+		flagName, _, _ := strings.Cut(arg, "=")
+		if len(flagName) >= len("--path") && (matchesDeniedLongFlag(arg, "--pathspec-from-file") || matchesDeniedLongFlag(arg, "--pathspec-file-nul")) {
 			return true
 		}
 	}

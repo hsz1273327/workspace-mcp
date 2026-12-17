@@ -385,9 +385,6 @@ func (e *Engine) dispatchSessionDir(workDir string) string {
 	if sd == "" {
 		return ""
 	}
-	if e.runtime != "docker" {
-		return sd
-	}
 	wd := strings.TrimSpace(workDir)
 	if wd == "" {
 		return sd

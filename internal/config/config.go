@@ -1479,15 +1479,40 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func evalSymlinksBestEffort(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	prefix := p
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(prefix)
+		if parent == prefix {
+			break
+		}
+		suffix = append(suffix, filepath.Base(prefix))
+		prefix = parent
+	}
+	return p
+}
+
 func pathsOverlap(a, b string) bool {
 	cleanA := filepath.Clean(a)
 	if absA, err := filepath.Abs(cleanA); err == nil {
 		cleanA = absA
 	}
+	cleanA = evalSymlinksBestEffort(cleanA)
 	cleanB := filepath.Clean(b)
 	if absB, err := filepath.Abs(cleanB); err == nil {
 		cleanB = absB
 	}
+	cleanB = evalSymlinksBestEffort(cleanB)
 	isWithin := func(parent, child string) bool {
 		rel, err := filepath.Rel(parent, child)
 		if err != nil {
