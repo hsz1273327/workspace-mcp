@@ -142,8 +142,9 @@ func newCloneHostPolicy(allowedHosts, insecureHosts []string, allowLoopback bool
 }
 
 func cloneHostPolicyFromOptions(opts CloneRepoOptions) cloneHostPolicy {
-	allowed := make([]string, 0, len(opts.AllowedCloneHosts)+len(opts.HostAliases))
+	allowed := make([]string, 0, len(opts.AllowedCloneHosts)+len(opts.DerivedCloneHosts)+len(opts.HostAliases))
 	allowed = append(allowed, opts.AllowedCloneHosts...)
+	allowed = append(allowed, opts.DerivedCloneHosts...)
 	for _, target := range opts.HostAliases {
 		allowed = append(allowed, target)
 	}
@@ -289,6 +290,7 @@ type CloneRepoOptions struct {
 	Background         bool
 	HostAliases        map[string]string
 	AllowedCloneHosts  []string
+	DerivedCloneHosts  []string
 	InsecureCloneHosts []string
 }
 
@@ -338,7 +340,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 			opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, allowed...)
 		}
 		if creds := m.controlCredentials(); creds != nil {
-			opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, creds.AllowedGitHosts()...)
+			opts.DerivedCloneHosts = append(opts.DerivedCloneHosts, creds.AllowedGitHosts()...)
 			opts.InsecureCloneHosts = append(opts.InsecureCloneHosts, creds.InsecureGitHosts()...)
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -1087,10 +1088,16 @@ func normalizeSyncJobID(raw any) (any, bool, error) {
 		if v == 0 {
 			return nil, false, errors.New("invalid job_id 0: must be a positive integer")
 		}
+		if uint64(v) > math.MaxInt64 {
+			return nil, false, fmt.Errorf("invalid job_id %d: exceeds maximum int64 value", v)
+		}
 		return int64(v), true, nil
 	case uint64:
 		if v == 0 {
 			return nil, false, errors.New("invalid job_id 0: must be a positive integer")
+		}
+		if v > math.MaxInt64 {
+			return nil, false, fmt.Errorf("invalid job_id %d: exceeds maximum int64 value", v)
 		}
 		return int64(v), true, nil
 	case float64:

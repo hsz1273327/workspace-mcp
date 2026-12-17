@@ -385,6 +385,11 @@ func (g *PathGuard) Open(target string) (*os.File, string, error) {
 	if rel == "." {
 		return nil, "", fmt.Errorf("path %q is a directory (not a regular file)", target)
 	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return nil, "", fmt.Errorf("path %q accesses protected .git metadata", target)
+		}
+	}
 	root, err := os.OpenRoot(baseRoot)
 	if err != nil {
 		return nil, "", fmt.Errorf("open confined root for %q: %w", target, err)

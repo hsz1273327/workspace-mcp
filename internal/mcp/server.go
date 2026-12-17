@@ -1231,7 +1231,7 @@ func cloneOptionsFromConfig(cfg *config.Config, opts task.CloneRepoOptions) task
 	opts.HostAliases = cfg.Workspace.HostAliases
 	opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, cfg.Workspace.AllowedCloneHosts...)
 	allowed, insecure := task.CloneHostsFromConfig(cfg.Credentials)
-	opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, allowed...)
+	opts.DerivedCloneHosts = append(opts.DerivedCloneHosts, allowed...)
 	opts.InsecureCloneHosts = append(opts.InsecureCloneHosts, insecure...)
 	return opts
 }
