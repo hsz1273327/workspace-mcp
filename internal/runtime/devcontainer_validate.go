@@ -25,7 +25,7 @@ const maxDevContainerConfigBytes = 1 << 20 // 1 MiB
 // sandbox, so a malicious repository config could otherwise escape the sandbox
 // through host-side lifecycle hooks, privileged containers, or host bind mounts.
 func ValidateDevContainerConfig(workspaceFolder string) error {
-	return ValidateDevContainerConfigWithLookup(workspaceFolder, os.LookupEnv)
+	return ValidateDevContainerConfigWithLookup(workspaceFolder, envSliceLookup(SanitizeDevContainerEnv(os.Environ())))
 }
 
 // ValidateDevContainerConfigWithLookup validates .devcontainer/devcontainer.json using
@@ -890,6 +890,15 @@ func resolveMountHostPath(source, workspaceFolder string) (string, error) {
 		rest = strings.TrimPrefix(rest, "/")
 		return evalSymlinksBestEffort(filepath.Join(workspaceFolder, filepath.FromSlash(rest))), nil
 	case strings.Contains(s, "$"):
+		// Allow literal '$' characters that come strictly from the workspace root path itself
+		// (e.g. an absolute bind source inside a workspace named "repo$dollar"), while still
+		// rejecting dynamic environment-variable syntax such as ${...} or $HOME.
+		if filepath.IsAbs(s) && !strings.Contains(s, "${") {
+			resolved := evalSymlinksBestEffort(filepath.Clean(s))
+			if rel, err := filepath.Rel(workspaceFolder, resolved); err == nil && !filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !strings.Contains(rel, "$") {
+				return resolved, nil
+			}
+		}
 		return "", errors.New("dynamic environment-variable host paths are not allowed")
 	case strings.HasPrefix(s, "~"):
 		home, err := os.UserHomeDir()
@@ -1053,18 +1062,7 @@ func isAllowedLocalEnvRef(upperName string) bool {
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY":
 		return true
 	}
-	if strings.HasPrefix(upperName, "LC_") {
-		return true
-	}
-	if strings.HasPrefix(upperName, "XDG_") {
-		for _, kw := range []string{"TOKEN", "SECRET", "KEY", "PASS", "CRED", "AUTH"} {
-			if strings.Contains(upperName, kw) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+	return isAllowedLocaleOrXDGEnv(upperName)
 }
 
 func isAllowedDevContainerEnv(upperName string) bool {
@@ -1079,15 +1077,21 @@ func isAllowedDevContainerEnv(upperName string) bool {
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY":
 		return true
 	}
-	if strings.HasPrefix(upperName, "LC_") {
-		return true
-	}
-	if strings.HasPrefix(upperName, "XDG_") {
-		for _, kw := range []string{"TOKEN", "SECRET", "KEY", "PASS", "CRED", "AUTH"} {
-			if strings.Contains(upperName, kw) {
-				return false
-			}
-		}
+	return isAllowedLocaleOrXDGEnv(upperName)
+}
+
+// isAllowedLocaleOrXDGEnv permits only standard POSIX/glibc locale categories and
+// non-secret XDG Base Directory / desktop variables, rejecting custom LC_* or XDG_*
+// variables such as LC_PASSWORD or XDG_SESSION_COOKIE.
+func isAllowedLocaleOrXDGEnv(upperName string) bool {
+	switch upperName {
+	case "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY",
+		"LC_NUMERIC", "LC_TIME", "LC_ADDRESS", "LC_IDENTIFICATION",
+		"LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE",
+		"XDG_CACHE_HOME", "XDG_CONFIG_DIRS", "XDG_CONFIG_HOME",
+		"XDG_DATA_DIRS", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME",
+		"XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP",
+		"XDG_DESKTOP_DIR", "XDG_DOWNLOAD_DIR", "XDG_DOCUMENTS_DIR":
 		return true
 	}
 	return false
@@ -1520,12 +1524,12 @@ func normalizeOverrideMountPaths(cfg map[string]any, workspaceFolder string) {
 				}
 			case "--mount":
 				if hasValue {
-					if rebased, changed := rebaseCommaMountSpec(value, workspaceFolder); changed {
+					if rebased, changed := rebaseMountString(value, workspaceFolder); changed {
 						list[i] = replaceDockerFlagValue(arg, value, rebased)
 					}
 				} else if i+1 < len(list) {
 					if nextVal, ok := list[i+1].(string); ok {
-						if rebased, changed := rebaseCommaMountSpec(nextVal, workspaceFolder); changed {
+						if rebased, changed := rebaseMountString(nextVal, workspaceFolder); changed {
 							list[i+1] = rebased
 						}
 					}

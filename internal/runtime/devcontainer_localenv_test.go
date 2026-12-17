@@ -1568,3 +1568,100 @@ func TestIdempotentUpAndRouterValidation_RespectEnvFilter(t *testing.T) {
 		t.Fatalf("expected idempotent EnsureUp to reject config when envFilter removes HTTPS_PROXY")
 	}
 }
+
+func TestAllowedLocalEnvAndDevContainerEnv_RejectsSecretLCAndXDG(t *testing.T) {
+	blocked := []string{"LC_PASSWORD", "LC_SESSION_COOKIE", "LC_SECRET", "XDG_SESSION_COOKIE", "XDG_ACTIVATION_TOKEN", "XDG_SSH_AUTH_SOCK"}
+	for _, name := range blocked {
+		if isAllowedLocalEnvRef(name) {
+			t.Fatalf("expected isAllowedLocalEnvRef(%q) == false", name)
+		}
+		if isAllowedDevContainerEnv(name) {
+			t.Fatalf("expected isAllowedDevContainerEnv(%q) == false", name)
+		}
+	}
+
+	allowed := []string{"LC_ALL", "LC_CTYPE", "LC_MESSAGES", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"}
+	for _, name := range allowed {
+		if !isAllowedLocalEnvRef(name) {
+			t.Fatalf("expected isAllowedLocalEnvRef(%q) == true", name)
+		}
+		if !isAllowedDevContainerEnv(name) {
+			t.Fatalf("expected isAllowedDevContainerEnv(%q) == true", name)
+		}
+	}
+
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"LC_PASSWORD", "XDG_SESSION_COOKIE"} {
+		cfg := `{"image":"debian:bookworm-slim","containerEnv":{"LEAK":"${localEnv:` + name + `}"}}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateDevContainerConfig(ws); err == nil {
+			t.Fatalf("expected ValidateDevContainerConfig to reject ${localEnv:%s}", name)
+		}
+	}
+}
+
+func TestResolveMountHostPath_AbsolutePathInsideDollarWorkspace(t *testing.T) {
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "repo$with$dollar")
+	dcDir := filepath.Join(ws, ".devcontainer")
+	subDir := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subResolved := evalSymlinksBestEffort(subDir)
+
+	// Absolute in-workspace bind mount path whose '$' comes solely from workspace root must pass.
+	cfg := `{"image":"debian:bookworm-slim","mounts":["type=bind,source=` + subResolved + `,target=/mnt"]}`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateDevContainerConfig(ws); err != nil {
+		t.Fatalf("expected absolute bind source inside '$'-named workspace to pass, got %v", err)
+	}
+
+	// Dynamic env-var syntax in mount source must still be rejected.
+	for _, bad := range []string{`{"image":"debian:bookworm-slim","mounts":["$HOME/sub:/mnt"]}`, `{"image":"debian:bookworm-slim","mounts":["/tmp/$USER/sub:/mnt"]}`} {
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(bad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateDevContainerConfig(ws); err == nil {
+			t.Fatalf("expected dynamic env-var mount %s to be rejected", bad)
+		}
+	}
+}
+
+func TestNormalizeOverrideMountPaths_RunArgsMountShorthandWithEquals(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	eqDir := filepath.Join(ws, "a=b")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(eqDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eqDirResolved := evalSymlinksBestEffort(eqDir)
+
+	cfg := `{"image":"debian:bookworm-slim","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"},"runArgs":["--mount","./a=b:/mnt"]}`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+	if err != nil || !changed {
+		t.Fatalf("resolveDevContainerConfig = (%v, %v), want changed=true err=nil", changed, err)
+	}
+	runArgs := resolved["runArgs"].([]any)
+	want := eqDirResolved + ":/mnt"
+	if runArgs[1].(string) != want {
+		t.Fatalf("expected runArgs --mount shorthand to rebase to %q, got %q", want, runArgs[1])
+	}
+}
