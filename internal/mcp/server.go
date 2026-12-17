@@ -365,12 +365,11 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			return nil, nil, err
 		}
 		if !in.DryRun && deps.Tasks != nil {
-			if deps.Tasks.IsLifecycleActiveForPath(in.WorkDir) {
-				return nil, nil, errors.New("repository DevContainer lifecycle operation is currently in progress; retry apply_patch after lifecycle completes")
+			releaseWrite, lockErr := deps.Tasks.BeginRepoWriteActivity(in.WorkDir)
+			if lockErr != nil {
+				return nil, nil, lockErr
 			}
-			if deps.Tasks.IsScopedDispatchActiveForPath(in.WorkDir) {
-				return nil, nil, errors.New("repository has an active role-scoped subagent dispatch; retry apply_patch after it completes")
-			}
+			defer releaseWrite()
 		}
 		res, err := deps.Workspace.ApplyPatch(in.WorkDir, in.Patch, in.DryRun)
 		if err != nil {

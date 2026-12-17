@@ -16,6 +16,18 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 )
 
+type externalBGTaskIDContextKey struct{}
+
+// ExternalBGTaskIDFromContext returns the task ID assigned by StartExternalBG
+// to its Prepare callback context, or "" if ctx is not an external BG task context.
+func ExternalBGTaskIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(externalBGTaskIDContextKey{}).(string)
+	return id
+}
+
 // ExternalBGOptions registers an externally prepared *exec.Cmd (such as an async subagent
 // review_code or dispatch_subagent run) with Manager's background task tracker so callers
 // can inspect it via poll_bg/wait_bg/kill_bg/list_bg and receive completion notifications.
@@ -174,6 +186,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 	}
 	id := fmt.Sprintf("%s-%d", prefix, m.seq.Add(1))
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+	taskCtx = context.WithValue(taskCtx, externalBGTaskIDContextKey{}, id)
 
 	cmd, customCancel, err := opts.Prepare(taskCtx)
 	if err != nil {

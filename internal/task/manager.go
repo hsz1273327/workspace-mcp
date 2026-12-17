@@ -114,6 +114,7 @@ type Manager struct {
 	syncWG                sync.WaitGroup
 	notifyWG              sync.WaitGroup
 	seq                   atomic.Uint64
+	cleanupExecHook       func(repoRoot, execID string)
 }
 
 type bgTask struct {
@@ -534,6 +535,11 @@ func (m *Manager) ActiveRepoRoots() map[string]struct{} {
 			active[repoRoot] = struct{}{}
 		}
 	}
+	for repoRoot, count := range m.activeScopedDispatch {
+		if count > 0 {
+			active[repoRoot] = struct{}{}
+		}
+	}
 	for repoRoot, count := range m.pendingBGRoots {
 		if count > 0 {
 			active[repoRoot] = struct{}{}
@@ -561,7 +567,7 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 		return nil, false, errors.New("task manager is shutting down")
 	}
 	if key != "" {
-		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.pendingBGRoots[key] > 0 {
+		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.activeScopedDispatch[key] > 0 || m.pendingBGRoots[key] > 0 {
 			m.mu.Unlock()
 			return nil, true, nil
 		}
@@ -610,6 +616,25 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 
 func (m *Manager) beginSyncActivity(repoRoot string) (func(), error) {
 	return m.beginSyncActivityWithOptions(repoRoot, false)
+}
+
+// BeginRepoWriteActivity atomically checks that no DevContainer lifecycle mutation
+// or role-scoped subagent dispatch is active for the repository containing rawPath,
+// and holds a synchronous activity slot until the returned release callback is invoked.
+func (m *Manager) BeginRepoWriteActivity(rawPath string) (func(), error) {
+	if m == nil || m.guard == nil {
+		return func() {}, nil
+	}
+	resolved, err := m.guard.Resolve(rawPath)
+	if err != nil {
+		return func() {}, nil
+	}
+	proj := m.guard.ProjectID(resolved)
+	if proj == "" {
+		return func() {}, nil
+	}
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
+	return m.beginSyncActivity(repoRoot)
 }
 
 // BeginScopedDispatch acquires exclusive write-scope coordination for repoRoot so
@@ -766,17 +791,17 @@ func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, 
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
 	}
-	return m.runSyncWithOptions(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, false)
+	return m.runSyncWithOptions(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, false, "")
 }
 
-func (m *Manager) runBashFromBridge(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
+func (m *Manager) runBashFromBridge(ctx context.Context, project, workDir, script string, timeout time.Duration, exemptBGTaskID string) (*SyncResult, error) {
 	if strings.TrimSpace(script) == "" {
 		return nil, errors.New("script cannot be empty")
 	}
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
 	}
-	return m.runSyncWithOptions(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, true)
+	return m.runSyncWithOptions(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, true, exemptBGTaskID)
 }
 
 // RunPython executes a python3 script synchronously inside a <host>/<owner>/<repo> directory.
@@ -989,6 +1014,10 @@ func (m *Manager) resolveCanonicalProject(project, workDir, resolvedDir string) 
 }
 
 func (m *Manager) cleanupDevContainerExec(repoRoot, execID string) {
+	if m.cleanupExecHook != nil {
+		m.cleanupExecHook(repoRoot, execID)
+		return
+	}
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := m.router.CleanupDevContainerExecution(cleanupCtx, repoRoot, execID); err != nil {
@@ -1001,10 +1030,10 @@ func (m *Manager) cleanupDevContainerExec(repoRoot, execID string) {
 }
 
 func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect bool) (*SyncResult, error) {
-	return m.runSyncWithOptions(ctx, project, workDir, command, args, timeout, forceDirect, false)
+	return m.runSyncWithOptions(ctx, project, workDir, command, args, timeout, forceDirect, false, "")
 }
 
-func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect, allowDuringScopedDispatch bool) (*SyncResult, error) {
+func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect, allowDuringScopedDispatch bool, exemptBGTaskID string) (*SyncResult, error) {
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
 		return nil, err
@@ -1067,7 +1096,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 			Env:      filteredEnv,
 		})
 	} else {
-		cmd, err = m.prepareDevContainerCommand(execCtx, executor, repoRoot, 1, 0, runtime.CommandSpec{
+		cmd, err = m.prepareDevContainerCommand(execCtx, executor, repoRoot, 1, 0, exemptBGTaskID, runtime.CommandSpec{
 			ProjectName: project,
 			RepoRoot:    repoRoot,
 			WorkDir:     resolvedDir,
@@ -1246,7 +1275,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			Env:      filteredEnv,
 		})
 	} else {
-		cmd, err = m.prepareDevContainerCommand(taskCtx, executor, repoRoot, 0, 1, runtime.CommandSpec{
+		cmd, err = m.prepareDevContainerCommand(taskCtx, executor, repoRoot, 0, 1, "", runtime.CommandSpec{
 			ProjectName: project,
 			RepoRoot:    repoRoot,
 			WorkDir:     resolvedDir,
@@ -2094,7 +2123,7 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 		return nil, nil, nil, errors.New("task manager is shutting down")
 	}
 	if trimmedRoot != "" {
-		if m.activeLifecycle[trimmedRoot] > 0 || m.activeSync[trimmedRoot] > 0 || m.pendingBGRoots[trimmedRoot] > 0 {
+		if m.activeLifecycle[trimmedRoot] > 0 || m.activeSync[trimmedRoot] > 0 || m.activeScopedDispatch[trimmedRoot] > 0 || m.pendingBGRoots[trimmedRoot] > 0 {
 			m.mu.Unlock()
 			return nil, nil, nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
 		}
@@ -2289,10 +2318,11 @@ func (m *Manager) prepareDevContainerCommand(
 	repoRoot string,
 	ownSyncCount int,
 	ownPendingBGCount int,
+	exemptBGTaskID string,
 	spec runtime.CommandSpec,
 ) (*exec.Cmd, error) {
 	if repoRoot != "" && !m.router.IsDevContainerTracked(repoRoot) {
-		releaseLifecycle, err := m.acquireImplicitLifecycle(repoRoot, ownSyncCount, ownPendingBGCount)
+		releaseLifecycle, err := m.acquireImplicitLifecycle(repoRoot, ownSyncCount, ownPendingBGCount, exemptBGTaskID)
 		if err != nil {
 			return nil, err
 		}
@@ -2301,7 +2331,7 @@ func (m *Manager) prepareDevContainerCommand(
 	return executor.PrepareCommand(ctx, spec)
 }
 
-func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPendingBGCount int) (func(), error) {
+func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPendingBGCount int, exemptBGTaskID string) (func(), error) {
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
@@ -2315,7 +2345,10 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 		m.mu.Unlock()
 		return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while other commands are active on the repository; wait for active commands to finish or call devcontainer_control(action=\"up\")", repoRoot)
 	}
-	for _, bt := range m.tasks {
+	for btID, bt := range m.tasks {
+		if exemptBGTaskID != "" && btID == exemptBGTaskID {
+			continue
+		}
 		bt.mu.Lock()
 		status := bt.info.Status
 		repo := bt.repoRoot

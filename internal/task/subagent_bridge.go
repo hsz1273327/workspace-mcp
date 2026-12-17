@@ -132,6 +132,7 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 		return nil, fmt.Errorf("write dc-exec helper: %w", err)
 	}
 
+	ownerTaskID := ExternalBGTaskIDFromContext(ctx)
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	expectedAuth := "Bearer " + token
 
@@ -169,7 +170,7 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 
 		// Execute strictly through Manager.runBashFromBridge, which enforces DevContainer routing,
 		// SanitizeDevContainerEnv (zero secret leakage), activeLifecycle checks, and shutdown.
-		res, runErr := m.runBashFromBridge(bridgeCtx, project, targetDir, req.Command, timeout)
+		res, runErr := m.runBashFromBridge(bridgeCtx, project, targetDir, req.Command, timeout, ownerTaskID)
 		if runErr != nil {
 			http.Error(w, runErr.Error(), http.StatusBadGateway)
 			return

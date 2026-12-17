@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,7 +52,7 @@ func TestBeginScopedDispatchBlocksConcurrentMutations(t *testing.T) {
 	}
 
 	// Bridge execution MUST still be permitted while scoped dispatch is active.
-	res, err := mgr.runBashFromBridge(context.Background(), "github.com/acme/demo", "github.com/acme/demo", "echo bridge-ok", 5*time.Second)
+	res, err := mgr.runBashFromBridge(context.Background(), "github.com/acme/demo", "github.com/acme/demo", "echo bridge-ok", 5*time.Second, "")
 	if err != nil || !strings.Contains(res.Output, "bridge-ok") {
 		t.Fatalf("expected runBashFromBridge to succeed during scoped dispatch, got res=%+v err=%v", res, err)
 	}
@@ -149,4 +150,191 @@ func TestScopedDispatchExternalBGIntegrationAndRunningBGRejection(t *testing.T) 
 		t.Fatalf("expected scoped ExternalBG to complete with output, got res=%+v err=%v", res, err)
 	}
 	<-doneCh
+}
+
+func TestBeginRepoWriteActivityAndScopedDispatchMutualExclusion(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	mgr := NewManager(guard, router, nil, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     30 * time.Second,
+		MaxBGTasks:         4,
+		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
+	})
+
+	// 1. Active scoped dispatch must be visible in ActiveRepoRoots and block
+	// reserveSyncSlot, reserveDevContainerLifecycleBGSlot, and BeginRepoWriteActivity.
+	releaseScoped, err := mgr.BeginScopedDispatch(repoRoot)
+	if err != nil {
+		t.Fatalf("BeginScopedDispatch: %v", err)
+	}
+	if _, ok := mgr.ActiveRepoRoots()[repoRoot]; !ok {
+		t.Fatal("expected ActiveRepoRoots to include repoRoot during scoped dispatch")
+	}
+	if _, busy, err := mgr.reserveSyncSlot(repoRoot); err != nil || !busy {
+		t.Fatalf("expected reserveSyncSlot to report busy=true during scoped dispatch, got busy=%v err=%v", busy, err)
+	}
+	if _, _, _, err := mgr.reserveDevContainerLifecycleBGSlot(repoRoot, "github.com/acme/demo", "rebuild"); err == nil {
+		t.Fatal("expected reserveDevContainerLifecycleBGSlot to reject during scoped dispatch")
+	}
+	if _, err := mgr.BeginRepoWriteActivity("github.com/acme/demo"); err == nil || !strings.Contains(err.Error(), "role-scoped") {
+		t.Fatalf("expected BeginRepoWriteActivity to reject during scoped dispatch, got: %v", err)
+	}
+	releaseScoped()
+
+	// 2. Active repo write activity (e.g. apply_patch) must block BeginScopedDispatch
+	// and reserveSyncSlot until released.
+	releaseWrite, err := mgr.BeginRepoWriteActivity("github.com/acme/demo")
+	if err != nil {
+		t.Fatalf("BeginRepoWriteActivity after release: %v", err)
+	}
+	if _, ok := mgr.ActiveRepoRoots()[repoRoot]; !ok {
+		t.Fatal("expected ActiveRepoRoots to include repoRoot during BeginRepoWriteActivity")
+	}
+	if _, err := mgr.BeginScopedDispatch(repoRoot); err == nil {
+		t.Fatal("expected BeginScopedDispatch to reject while BeginRepoWriteActivity is active")
+	}
+	if _, busy, err := mgr.reserveSyncSlot(repoRoot); err != nil || !busy {
+		t.Fatalf("expected reserveSyncSlot to report busy=true during BeginRepoWriteActivity, got busy=%v err=%v", busy, err)
+	}
+	releaseWrite()
+
+	releaseScoped2, err := mgr.BeginScopedDispatch(repoRoot)
+	if err != nil {
+		t.Fatalf("expected BeginScopedDispatch to succeed after BeginRepoWriteActivity released, got: %v", err)
+	}
+	releaseScoped2()
+}
+
+func TestAcquireImplicitLifecycleExemptsOwningExternalBGTask(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	mgr := NewManager(guard, router, nil, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     30 * time.Second,
+		MaxBGTasks:         4,
+		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
+	})
+
+	var capturedTaskID string
+	info, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "sub",
+		Project:      "github.com/acme/demo",
+		RepoRoot:     repoRoot,
+		WorkDir:      repoRoot,
+		CommandLabel: "bridge-owner-test",
+		Timeout:      10 * time.Second,
+		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
+			capturedTaskID = ExternalBGTaskIDFromContext(taskCtx)
+			cmd := exec.CommandContext(taskCtx, "/bin/sh", "-c", "sleep 2")
+			cmd.Dir = repoRoot
+			return cmd, nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartExternalBG: %v", err)
+	}
+	defer func() {
+		_, _ = mgr.KillBG(info.ID)
+		_, _ = mgr.WaitBG(context.Background(), info.ID, 0, 1024, 5*time.Second)
+	}()
+	if capturedTaskID == "" || capturedTaskID != info.ID {
+		t.Fatalf("expected ExternalBGTaskIDFromContext=%q, got %q", info.ID, capturedTaskID)
+	}
+
+	// Without exemption, acquireImplicitLifecycle MUST reject the running BG task.
+	if _, err := mgr.acquireImplicitLifecycle(repoRoot, 1, 0, ""); err == nil || !strings.Contains(err.Error(), "background tasks") {
+		t.Fatalf("expected acquireImplicitLifecycle without exemption to reject, got: %v", err)
+	}
+
+	// Exempting the owning ExternalBG task MUST succeed.
+	release, err := mgr.acquireImplicitLifecycle(repoRoot, 1, 0, capturedTaskID)
+	if err != nil {
+		t.Fatalf("expected acquireImplicitLifecycle exempting owner %q to succeed, got: %v", capturedTaskID, err)
+	}
+	release()
+
+	// Adding a second unrelated running BG task MUST still block even with owner exempted.
+	other, err := mgr.StartBG("github.com/acme/demo", "github.com/acme/demo", "sleep 2", 10*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG other: %v", err)
+	}
+	defer func() {
+		_, _ = mgr.KillBG(other.ID)
+		_, _ = mgr.WaitBG(context.Background(), other.ID, 0, 1024, 5*time.Second)
+	}()
+	if _, err := mgr.acquireImplicitLifecycle(repoRoot, 1, 0, capturedTaskID); err == nil || !strings.Contains(err.Error(), "background tasks") {
+		t.Fatalf("expected acquireImplicitLifecycle to reject unrelated BG task, got: %v", err)
+	}
+}
+
+func TestWatchBGTaskCleansUpDevContainerExecOnNormalExit(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	mgr := NewManager(guard, router, nil, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     30 * time.Second,
+		MaxBGTasks:         4,
+		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
+	})
+
+	var mu sync.Mutex
+	var cleaned []string
+	mgr.cleanupExecHook = func(gotRepo, gotExecID string) {
+		mu.Lock()
+		cleaned = append(cleaned, gotRepo+":"+gotExecID)
+		mu.Unlock()
+	}
+
+	taskCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	cmd := exec.CommandContext(taskCtx, "/bin/sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:          "bg-dc-normal",
+			Status:      BGStatusRunning,
+			RuntimeMode: runtime.ModeDevContainer,
+		},
+		repoRoot: repoRoot,
+		execID:   "exec-normal-1",
+		cmd:      cmd,
+		cancel:   cancel,
+		buf:      newLockedBuffer(1024, nil),
+		doneCh:   make(chan struct{}),
+	}
+	mgr.watchBGTask(taskCtx, bt)
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := repoRoot + ":exec-normal-1"
+	if len(cleaned) != 1 || cleaned[0] != want {
+		t.Fatalf("expected watchBGTask to clean up DevContainer exec once on normal exit (%q), got: %v", want, cleaned)
+	}
 }

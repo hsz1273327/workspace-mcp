@@ -88,7 +88,7 @@ func TestAcquireImplicitLifecycle_NoDataRaceWithRunningBGTask_R16(t *testing.T) 
 	go func() {
 		defer wg.Done()
 		for range 100 {
-			release, acqErr := mgr.acquireImplicitLifecycle(repoRoot, 0, 0)
+			release, acqErr := mgr.acquireImplicitLifecycle(repoRoot, 0, 0, "")
 			if acqErr == nil && release != nil {
 				release()
 			}

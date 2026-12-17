@@ -268,11 +268,35 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		rwPaths = appendResolved(rwPaths, req.RepoRoot)
 	}
 	rwPaths = appendResolved(rwPaths, req.TempDir)
+	cleanRepoRoot := filepath.Clean(strings.TrimSpace(req.RepoRoot))
+	realRepoRoot := cleanRepoRoot
+	if cleanRepoRoot != "" {
+		if resolved, err := filepath.EvalSymlinks(cleanRepoRoot); err == nil && resolved != "" {
+			realRepoRoot = filepath.Clean(resolved)
+		}
+	}
 	optionalRWPaths := make([]string, 0, len(req.Config.ExtraRWPaths)*2)
 	for _, extra := range req.Config.ExtraRWPaths {
 		trimmed := strings.TrimSpace(extra)
 		if trimmed == "" {
 			continue
+		}
+		// Defense-in-depth: if an extra RW path lies under RepoRoot (e.g. role-scoped
+		// writable paths), refuse symlinks or targets that resolve outside RepoRoot so a
+		// repo-controlled symlink can never widen Landlock RW access onto host paths.
+		cleanExtra := filepath.Clean(trimmed)
+		if cleanRepoRoot != "" && strings.HasPrefix(cleanExtra, cleanRepoRoot+string(filepath.Separator)) {
+			if linfo, lerr := os.Lstat(cleanExtra); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+				slog.Warn("refusing repo-internal symlink in Landlock extra_rw_paths", "path", cleanExtra)
+				continue
+			}
+			if realExtra, evalErr := filepath.EvalSymlinks(cleanExtra); evalErr == nil {
+				realExtra = filepath.Clean(realExtra)
+				if realExtra != realRepoRoot && !strings.HasPrefix(realExtra, realRepoRoot+string(filepath.Separator)) {
+					slog.Warn("refusing repo-internal path resolving outside repo root in Landlock extra_rw_paths", "path", cleanExtra, "resolved", realExtra)
+					continue
+				}
+			}
 		}
 		if _, statErr := os.Stat(trimmed); statErr != nil && os.IsNotExist(statErr) {
 			slog.Warn("execution.sandbox.extra_rw_paths entry does not exist; skipping Landlock RW rule",

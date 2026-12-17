@@ -53,3 +53,50 @@ func TestLandlockDisallowRWExecBlocksWritableScript(t *testing.T) {
 		t.Fatalf("expected script creation in writable dir to succeed before exec denial, stat err=%v (out=%s)", statErr, string(out))
 	}
 }
+
+func TestBuildCommandLandlockSpecRejectsSymlinkExtraRW(t *testing.T) {
+	outside := t.TempDir()
+	repo := t.TempDir()
+	realDir := filepath.Join(repo, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(repo, "docs")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	internalLink := filepath.Join(repo, "alias")
+	if err := os.Symlink(realDir, internalLink); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		path      string
+		forbidden []string
+	}{
+		{name: "escaping_symlink", path: escapeLink, forbidden: []string{escapeLink, outside}},
+		{name: "internal_symlink", path: internalLink, forbidden: []string{internalLink, realDir}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := buildCommandLandlockSpec("/bin/sh", LandlockCommandRequest{
+				Config: SandboxConfig{
+					Mode:         SandboxLandlock,
+					ExtraRWPaths: []string{tc.path},
+				},
+				RepoRoot:     repo,
+				WorkDir:      repo,
+				TempDir:      t.TempDir(),
+				ReadOnlyRepo: true,
+			}, SandboxLandlock)
+			allRW := append(append([]string(nil), spec.RWPaths...), spec.OptionalRWPaths...)
+			for _, rw := range allRW {
+				for _, bad := range tc.forbidden {
+					if rw == bad {
+						t.Fatalf("expected buildCommandLandlockSpec to omit %s (%q) from RW rules, got RW=%v OptionalRW=%v", tc.name, bad, spec.RWPaths, spec.OptionalRWPaths)
+					}
+				}
+			}
+		})
+	}
+}

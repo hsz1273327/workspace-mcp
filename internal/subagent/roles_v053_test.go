@@ -2,8 +2,10 @@ package subagent
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -186,5 +188,61 @@ func TestEnforceWritePolicyDetectsOversizedFileAndGitConfigTampering(t *testing.
 	}
 	if !foundBig || !foundGit {
 		t.Fatalf("expected both big.bin and .git/config in ViolatedPaths, got: %v", audit.ViolatedPaths)
+	}
+}
+
+func TestEnforceWritePolicyPostSnapshotCapErrorAndFooter(t *testing.T) {
+	origCap := maxSnapshotFiles
+	maxSnapshotFiles = 5
+	t.Cleanup(func() { maxSnapshotFiles = origCap })
+
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "keep.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		p := filepath.Join(repo, fmt.Sprintf("flood-%d.txt", i))
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, enforceErr := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if enforceErr == nil {
+		t.Fatal("expected EnforceWritePolicy to fail when post-run snapshot exceeds maxSnapshotFiles")
+	}
+	footer := FormatWritePolicyErrorFooter(enforceErr)
+	if !strings.Contains(footer, "WRITE POLICY ENFORCEMENT FAILED") || !strings.Contains(footer, "policy_violation: true") {
+		t.Fatalf("unexpected error footer: %q", footer)
+	}
+	if !strings.Contains(footer, enforceErr.Error()) {
+		t.Fatalf("expected footer to include enforcement error %q, got: %q", enforceErr.Error(), footer)
+	}
+}
+
+func TestDeriveLandlockRWDirsRejectsEscapingSymlinks(t *testing.T) {
+	outside := t.TempDir()
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "safe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "docs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "nested", "sub")); err != nil {
+		t.Fatal(err)
+	}
+
+	dirs := DeriveLandlockRWDirs(repo, []string{"docs/**", "nested/sub/**", "safe/**"})
+	want := filepath.Join(repo, "safe")
+	if len(dirs) != 1 || dirs[0] != want {
+		t.Fatalf("expected only %q (symlinks rejected), got: %v", want, dirs)
 	}
 }

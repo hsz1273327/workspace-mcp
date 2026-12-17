@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -151,9 +152,13 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				if !rolePolicy.EnforceScope || snapshot == nil {
 					return
 				}
-				if audit, auditErr := subagent.EnforceWritePolicy(snapshot, repoRoot, rolePolicy.WritablePaths, rolePolicy.DeniedPaths); auditErr == nil {
-					policyFooter = subagent.FormatWritePolicyFooter(audit)
+				audit, auditErr := subagent.EnforceWritePolicy(snapshot, repoRoot, rolePolicy.WritablePaths, rolePolicy.DeniedPaths)
+				if auditErr != nil {
+					slog.Error("role write-policy enforcement failed", "project", projectID, "role", rolePolicy.RoleName, "error", auditErr)
+					policyFooter = subagent.FormatWritePolicyErrorFooter(auditErr)
+					return
 				}
+				policyFooter = subagent.FormatWritePolicyFooter(audit)
 			})
 			return policyFooter
 		}

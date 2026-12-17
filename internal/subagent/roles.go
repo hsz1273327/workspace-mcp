@@ -18,8 +18,10 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
+// maxSnapshotFiles bounds role-policy snapshot cardinality (var for unit tests).
+var maxSnapshotFiles = 20000
+
 const (
-	maxSnapshotFiles     = 20000
 	maxSnapshotFileBytes = 5 * 1024 * 1024 // 5 MiB per file for rollback snapshot
 )
 
@@ -663,6 +665,19 @@ func FormatWritePolicyFooter(audit *WritePolicyAudit) string {
 	return b.String()
 }
 
+// FormatWritePolicyErrorFooter renders an explicit fail-closed policy enforcement error
+// footer when post-run snapshot capture or rollback cannot complete (e.g. snapshot cap overflow).
+func FormatWritePolicyErrorFooter(err error) string {
+	if err == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n=== WRITE POLICY ENFORCEMENT FAILED ===\n")
+	b.WriteString("policy_violation: true\n")
+	b.WriteString("enforcement_error: " + err.Error() + "\n")
+	return b.String()
+}
+
 func restoreFileInRoot(root *os.Root, relPath string, data []byte, perm fs.FileMode) error {
 	if perm == 0 {
 		perm = 0o644
@@ -743,7 +758,16 @@ func removeDirTreeInRoot(root *os.Root, relDir string) error {
 
 // DeriveLandlockRWDirs returns concrete existing directory paths under repoRoot that
 // correspond to writableGlobs for Linux Landlock confinement in direct mode.
+// Any path traversing or resolving through a symlink (or escaping repoRoot) is rejected
+// so repository-controlled symlinks cannot widen Landlock RW access outside the repo.
 func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
+	realRepoRoot, err := filepath.EvalSymlinks(repoRoot)
+	if err != nil {
+		realRepoRoot = filepath.Clean(repoRoot)
+	} else {
+		realRepoRoot = filepath.Clean(realRepoRoot)
+	}
+	repoPrefix := realRepoRoot + string(filepath.Separator)
 	seen := make(map[string]struct{})
 	var dirs []string
 	for _, raw := range writableGlobs {
@@ -764,14 +788,36 @@ func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
 			// filename glob, so allow repoRoot in Landlock and rely on post-run snapshot rollback.
 			return []string{repoRoot}
 		}
+		// Reject any symlink component from repoRoot down to candidate so a repo-controlled
+		// symlink (e.g. docs -> /etc) can never be granted a Landlock RW rule.
+		cur := repoRoot
+		hasSymlink := false
+		var leafInfo fs.FileInfo
+		for _, seg := range concrete {
+			cur = filepath.Join(cur, seg)
+			linfo, lerr := os.Lstat(cur)
+			if lerr != nil || linfo.Mode()&fs.ModeSymlink != 0 {
+				hasSymlink = true
+				break
+			}
+			leafInfo = linfo
+		}
+		if hasSymlink || leafInfo == nil {
+			continue
+		}
 		candidate := filepath.Join(repoRoot, filepath.FromSlash(strings.Join(concrete, "/")))
-		if info, err := os.Stat(candidate); err == nil {
-			target := candidate
-			if info.IsDir() || info.Mode().IsRegular() {
-				if _, ok := seen[target]; !ok {
-					seen[target] = struct{}{}
-					dirs = append(dirs, target)
-				}
+		realCand, evalErr := filepath.EvalSymlinks(candidate)
+		if evalErr != nil {
+			continue
+		}
+		realCand = filepath.Clean(realCand)
+		if realCand != realRepoRoot && !strings.HasPrefix(realCand, repoPrefix) {
+			continue
+		}
+		if leafInfo.IsDir() || leafInfo.Mode().IsRegular() {
+			if _, ok := seen[candidate]; !ok {
+				seen[candidate] = struct{}{}
+				dirs = append(dirs, candidate)
 			}
 		}
 	}
