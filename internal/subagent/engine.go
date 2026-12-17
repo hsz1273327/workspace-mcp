@@ -48,11 +48,11 @@ type RunRequest struct {
 	SessionID string
 	Model     string
 	Provider  string
-	Timeout       time.Duration
+	Timeout   time.Duration
 	// ExtraEnv holds optional non-secret control-plane bridge env vars (only forwarded in ModeDispatch).
-	ExtraEnv      []string
+	ExtraEnv []string
 	// ExtraArgs holds optional role-configured CLI arguments (only forwarded in ModeDispatch).
-	ExtraArgs     []string
+	ExtraArgs []string
 	// WritablePaths holds role-effective relative path globs for Landlock direct-mode write confinement.
 	WritablePaths []string
 	// EnforceScope forces Landlock confinement in local mode even when WritablePaths is empty (read-only role).
@@ -453,13 +453,14 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 					Mode:         security.SandboxLandlock,
 					ExtraROPaths: extraRO,
 				},
-				RepoRoot:     workDir,
-				WorkDir:      workDir,
-				TempDir:      reviewTmpDir,
-				Command:      e.binary,
-				Args:         piArgs,
-				Env:          cmdEnv,
-				ReadOnlyRepo: true,
+				RepoRoot:       workDir,
+				WorkDir:        workDir,
+				TempDir:        reviewTmpDir,
+				Command:        e.binary,
+				Args:           piArgs,
+				Env:            cmdEnv,
+				ReadOnlyRepo:   true,
+				DisallowRWExec: true,
 			})
 			if prepErr != nil {
 				releaseFn()

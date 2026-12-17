@@ -77,7 +77,7 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 	cc := &ControlCredentials{
 		gitUserName:  strings.TrimSpace(cfg.Git.UserName),
 		gitUserEmail: strings.TrimSpace(cfg.Git.UserEmail),
-		allowedHosts: newCloneHostSet(),
+		allowedHosts: newCloneHostSet(false),
 	}
 
 	globalSSHKey := strings.TrimSpace(cfg.Git.SSHKeyPath)
@@ -661,7 +661,7 @@ func (c *ControlCredentials) AddAllowedHosts(hosts ...string) {
 		return
 	}
 	if c.allowedHosts == nil {
-		c.allowedHosts = newCloneHostSet()
+		c.allowedHosts = newCloneHostSet(false)
 	}
 	for _, host := range hosts {
 		addCloneHostVariants(c.allowedHosts, host)

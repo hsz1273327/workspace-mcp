@@ -617,10 +617,16 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 			"-d": true, "--desc": true, "--filename": true,
 		}
 		var pos []string
+		afterDoubleDash := false
 		for i := 0; i < len(args); i++ {
 			arg := strings.TrimSpace(args[i])
+			if afterDoubleDash {
+				pos = append(pos, arg)
+				continue
+			}
 			if arg == "--" {
-				break
+				afterDoubleDash = true
+				continue
 			}
 			if strings.HasPrefix(arg, "-") {
 				flagName, _, hasEq := strings.Cut(arg, "=")

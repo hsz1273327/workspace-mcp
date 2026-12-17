@@ -44,17 +44,20 @@ var builtinCloneHosts = map[string]struct{}{
 }
 
 type cloneHostPolicy struct {
-	allowed  map[string]struct{}
-	insecure map[string]struct{}
+	allowed       map[string]struct{}
+	insecure      map[string]struct{}
+	allowLoopback bool
 }
 
-func newCloneHostSet(extra ...string) map[string]struct{} {
+func newCloneHostSet(includeLoopback bool, extra ...string) map[string]struct{} {
 	set := make(map[string]struct{}, len(builtinCloneHosts)+len(extra)+3)
 	for host := range builtinCloneHosts {
 		set[host] = struct{}{}
 	}
-	for _, host := range []string{"localhost", "127.0.0.1", "::1"} {
-		set[host] = struct{}{}
+	if includeLoopback {
+		for _, host := range []string{"localhost", "127.0.0.1", "::1"} {
+			set[host] = struct{}{}
+		}
 	}
 	for _, host := range extra {
 		addCloneHostVariants(set, host)
@@ -129,13 +132,13 @@ func isLoopbackCloneHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func newCloneHostPolicy(allowedHosts, insecureHosts []string) cloneHostPolicy {
-	allowed := newCloneHostSet(allowedHosts...)
+func newCloneHostPolicy(allowedHosts, insecureHosts []string, allowLoopback bool) cloneHostPolicy {
+	allowed := newCloneHostSet(allowLoopback, allowedHosts...)
 	insecure := make(map[string]struct{}, len(insecureHosts))
 	for _, host := range insecureHosts {
 		addCloneHostVariants(insecure, host)
 	}
-	return cloneHostPolicy{allowed: allowed, insecure: insecure}
+	return cloneHostPolicy{allowed: allowed, insecure: insecure, allowLoopback: allowLoopback}
 }
 
 func cloneHostPolicyFromOptions(opts CloneRepoOptions) cloneHostPolicy {
@@ -145,11 +148,13 @@ func cloneHostPolicyFromOptions(opts CloneRepoOptions) cloneHostPolicy {
 		allowed = append(allowed, target)
 	}
 	insecure := append([]string(nil), opts.InsecureCloneHosts...)
-	return newCloneHostPolicy(allowed, insecure)
+	// Only auto-allow loopback hosts when no explicit allowed_clone_hosts allowlist is configured.
+	allowLoopback := len(opts.AllowedCloneHosts) == 0
+	return newCloneHostPolicy(allowed, insecure, allowLoopback)
 }
 
 func (p cloneHostPolicy) isAllowed(host, fullHost string) bool {
-	if isLoopbackCloneHost(host) {
+	if p.allowLoopback && isLoopbackCloneHost(host) {
 		return true
 	}
 	if p.allowed != nil {
@@ -173,7 +178,7 @@ func (p cloneHostPolicy) isAllowed(host, fullHost string) bool {
 }
 
 func (p cloneHostPolicy) isInsecure(host, fullHost string) bool {
-	if isLoopbackCloneHost(host) {
+	if p.allowLoopback && isLoopbackCloneHost(host) {
 		return true
 	}
 	if p.insecure == nil {
@@ -845,7 +850,7 @@ func resolveProviderHost(provider string, customAliases map[string]string) (stri
 
 // parseCanonicalCloneURL validates rawURL using the default built-in/loopback clone host policy.
 func parseCanonicalCloneURL(rawURL string) (host, owner, repo, projectID string, err error) {
-	return parseCanonicalCloneURLWithPolicy(rawURL, newCloneHostPolicy(nil, nil))
+	return parseCanonicalCloneURLWithPolicy(rawURL, newCloneHostPolicy(nil, nil, true))
 }
 
 // parseCanonicalCloneURLWithPolicy validates rawURL (supporting https://, http://, ssh://, and SCP-style

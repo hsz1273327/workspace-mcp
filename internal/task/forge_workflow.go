@@ -417,6 +417,13 @@ func EvaluateWorkflowGate(issueNumber int, body string) *WorkflowGateResult {
 
 // EvaluateWorkflowGateWithOptions evaluates checkpoints and optionally requires control-plane verified evidence.
 func EvaluateWorkflowGateWithOptions(issueNumber int, body string, requireVerified bool) *WorkflowGateResult {
+	return EvaluateWorkflowGateWithVerifier(issueNumber, body, requireVerified, nil)
+}
+
+// EvaluateWorkflowGateWithVerifier evaluates checkpoints and, when requireVerified is true and
+// isVerified is provided, confirms that control-plane evidence was recorded server-side rather
+// than forged directly in the issue body.
+func EvaluateWorkflowGateWithVerifier(issueNumber int, body string, requireVerified bool, isVerified func(kind, evidence string) bool) *WorkflowGateResult {
 	cps := ParseIssueCheckpoints(body)
 	res := &WorkflowGateResult{
 		IssueNumber: issueNumber,
@@ -442,11 +449,48 @@ func EvaluateWorkflowGateWithOptions(issueNumber int, body string, requireVerifi
 				if requireVerified {
 					res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (external evidence rejected under require_verified_evidence)", cp.Index, cp.Kind, cp.Text))
 				}
+			} else if requireVerified && isVerified != nil && !isVerified(cp.Kind, cp.Evidence) {
+				res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (evidence %q not verified by control plane)", cp.Index, cp.Kind, cp.Text, cp.Evidence))
 			}
 		}
 	}
 	res.Passed = len(res.MissingItems) == 0 && len(res.MissingEvidence) == 0
 	return res
+}
+
+func verifiedEvidenceKey(project string, issueNumber int, kind, evidence string) string {
+	normProj := strings.Trim(filepath.ToSlash(strings.TrimSpace(project)), "/")
+	return fmt.Sprintf("%s|%d|%s|%s", normProj, issueNumber, strings.ToLower(strings.TrimSpace(kind)), strings.TrimSpace(evidence))
+}
+
+func (m *Manager) recordVerifiedCheckpointEvidence(project string, issueNumber int, kind, evidence string) {
+	if m == nil || strings.TrimSpace(evidence) == "" {
+		return
+	}
+	key := verifiedEvidenceKey(project, issueNumber, kind, evidence)
+	m.mu.Lock()
+	if m.verifiedEvidence == nil {
+		m.verifiedEvidence = make(map[string]struct{})
+	}
+	m.verifiedEvidence[key] = struct{}{}
+	m.mu.Unlock()
+}
+
+func (m *Manager) hasVerifiedCheckpointEvidence(project string, issueNumber int, kind, evidence string) bool {
+	if m == nil || strings.TrimSpace(evidence) == "" {
+		return false
+	}
+	key := verifiedEvidenceKey(project, issueNumber, kind, evidence)
+	m.mu.Lock()
+	_, ok := m.verifiedEvidence[key]
+	m.mu.Unlock()
+	return ok
+}
+
+func (m *Manager) evaluateWorkflowGate(project string, issueNumber int, body string, requireVerified bool) *WorkflowGateResult {
+	return EvaluateWorkflowGateWithVerifier(issueNumber, body, requireVerified, func(kind, evidence string) bool {
+		return m.hasVerifiedCheckpointEvidence(project, issueNumber, kind, evidence)
+	})
 }
 
 // validateSafeSingleLineArg rejects leading '-' (flag injection) and control/newline bytes.
@@ -829,7 +873,11 @@ func (m *Manager) workflowCheckItem(ctx context.Context, project, repoRoot, reso
 		return nil, fmt.Errorf("%s check_item edit failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
 
-	gate := EvaluateWorkflowGateWithOptions(req.IssueNumber, updatedBody, m.controlPolicy.forgeWorkflow.RequireVerifiedEvidence)
+	if resolvedSource == EvidenceSourceControlPlane && verifiedEvidence != "" {
+		m.recordVerifiedCheckpointEvidence(project, req.IssueNumber, target.Kind, verifiedEvidence)
+	}
+
+	gate := m.evaluateWorkflowGate(project, req.IssueNumber, updatedBody, m.controlPolicy.forgeWorkflow.RequireVerifiedEvidence)
 	return &ForgeWorkflowResult{
 		Action:           "check_item",
 		Platform:         platform,
@@ -996,7 +1044,7 @@ func (m *Manager) workflowVerifyGate(ctx context.Context, project, resolvedDir, 
 	if err != nil {
 		return nil, err
 	}
-	gate := EvaluateWorkflowGateWithOptions(req.IssueNumber, body, m.controlPolicy.forgeWorkflow.RequireVerifiedEvidence)
+	gate := m.evaluateWorkflowGate(project, req.IssueNumber, body, m.controlPolicy.forgeWorkflow.RequireVerifiedEvidence)
 	return &ForgeWorkflowResult{
 		Action:      "verify_gate",
 		Platform:    platform,
@@ -1236,7 +1284,7 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	if err != nil {
 		return fmt.Errorf("forge workflow PR gate failed to inspect issue #%d: %w", issueNum, err)
 	}
-	gate := EvaluateWorkflowGateWithOptions(issueNum, body, wf.RequireVerifiedEvidence)
+	gate := m.evaluateWorkflowGate(project, issueNum, body, wf.RequireVerifiedEvidence)
 	if !gate.Passed {
 		var reasons []string
 		if len(gate.MissingItems) > 0 {

@@ -151,7 +151,7 @@ func TestVerifyCheckpointEvidence_DocsFailsClosedOnGitError(t *testing.T) {
 }
 
 func TestCloneHostPolicy_ExplicitPortDoesNotWidenHost(t *testing.T) {
-	policy := newCloneHostPolicy([]string{"gitea.internal:3000"}, []string{"gitea.internal:3000"})
+	policy := newCloneHostPolicy([]string{"gitea.internal:3000"}, []string{"gitea.internal:3000"}, false)
 	if !policy.isAllowed("gitea.internal", "gitea.internal:3000") {
 		t.Fatal("expected gitea.internal:3000 to be allowed")
 	}

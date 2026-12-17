@@ -120,6 +120,7 @@ type Manager struct {
 	activeLifecycle       map[string]int
 	activeScopedDispatch  map[string]int
 	activeReviewWorktrees map[string]int
+	verifiedEvidence      map[string]struct{}
 	pendingBG             int
 	pendingBGRoots        map[string]int
 	pendingBGTaskRoots    map[string]string
@@ -435,6 +436,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		activeLifecycle:       make(map[string]int),
 		activeScopedDispatch:  make(map[string]int),
 		activeReviewWorktrees: make(map[string]int),
+		verifiedEvidence:      make(map[string]struct{}),
 		pendingBGRoots:        make(map[string]int),
 		pendingBGTaskRoots:    make(map[string]string),
 		syncCancels:           make(map[uint64]context.CancelFunc),
