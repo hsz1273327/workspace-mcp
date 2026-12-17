@@ -909,10 +909,8 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			return jsonToolResult(map[string]any{"tasks": tasks})
 
 		case "wait":
-			if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
-				if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
-					return nil, nil, err
-				}
+			authFn := func(project string) error {
+				return authorizeProjectID(ctx, authz, project)
 			}
 			var (
 				res *task.PollResult
@@ -922,7 +920,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				return nil, nil, errors.New("wait_timeout_sec must be >= 0")
 			}
 			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec == 0 {
-				res, err = deps.Tasks.PollBG(in.ID, in.Offset, in.MaxBytes)
+				res, err = deps.Tasks.PollBGAuthorized(in.ID, in.Offset, in.MaxBytes, authFn)
 			} else {
 				var waitDur time.Duration
 				if in.WaitTimeoutSec != nil {
@@ -931,6 +929,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				opts := task.WaitBGOptions{
 					WaitTimeout:     waitDur,
 					MaxWaitOverride: authz.MaxBGWaitTimeout(security.OAuthClientIDFromContext(ctx)),
+					Authorize:       authFn,
 				}
 				var progressToken any
 				if req != nil && req.Params != nil {
@@ -970,12 +969,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			if err := authorizeWriteAction(ctx, authz, "bg_task(action=kill)"); err != nil {
 				return nil, nil, err
 			}
-			if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
-				if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
-					return nil, nil, err
-				}
+			authFn := func(project string) error {
+				return authorizeProjectID(ctx, authz, project)
 			}
-			res, err := deps.Tasks.KillBG(in.ID)
+			res, err := deps.Tasks.KillBGAuthorized(in.ID, authFn)
 			if err != nil {
 				return nil, nil, err
 			}

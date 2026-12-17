@@ -797,9 +797,7 @@ func applyEnvOverrides(cfg *Config) error {
 		if err != nil {
 			return fmt.Errorf("invalid WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES=%q: %w", v, err)
 		}
-		if n > 0 {
-			cfg.Assets.MaxExportBytes = n
-		}
+		cfg.Assets.MaxExportBytes = n
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_URL")); v != "" {
 		cfg.Assets.OutboxSyncURL = v

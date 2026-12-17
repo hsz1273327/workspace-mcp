@@ -171,8 +171,8 @@ func TestEnforceWritePolicyDetectsOversizedFileAndGitConfigTampering(t *testing.
 	}
 
 	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
-	if err != nil {
-		t.Fatalf("EnforceWritePolicy: %v", err)
+	if err == nil {
+		t.Fatalf("expected fail-closed error when oversized protected files cannot be restored, got nil (audit=%+v)", audit)
 	}
 	if !audit.PolicyViolation {
 		t.Fatalf("expected oversized file tampering to trigger PolicyViolation, got %+v", audit)
@@ -188,6 +188,18 @@ func TestEnforceWritePolicyDetectsOversizedFileAndGitConfigTampering(t *testing.
 	}
 	if !foundBig || !foundGit {
 		t.Fatalf("expected both big.bin and .git/config in ViolatedPaths, got: %v", audit.ViolatedPaths)
+	}
+	unrestoredBig, unrestoredGit := false, false
+	for _, p := range audit.UnrestoredPaths {
+		if p == "big.bin" {
+			unrestoredBig = true
+		}
+		if p == ".git/config" {
+			unrestoredGit = true
+		}
+	}
+	if !unrestoredBig || !unrestoredGit {
+		t.Fatalf("expected both big.bin and .git/config in UnrestoredPaths, got: %v", audit.UnrestoredPaths)
 	}
 }
 
@@ -287,5 +299,55 @@ func TestEnforceWritePolicyRestoresWorktreeConfigAndAlternates(t *testing.T) {
 	}
 	if _, err := os.Stat(altPath); !os.IsNotExist(err) {
 		t.Fatalf("planted .git/objects/info/alternates was not removed: err=%v", err)
+	}
+}
+
+func TestCaptureWorkspaceSnapshotTotalBytesBudgetFailClosed(t *testing.T) {
+	origBudget := maxSnapshotTotalBytes
+	maxSnapshotTotalBytes = 1024
+	t.Cleanup(func() { maxSnapshotTotalBytes = origBudget })
+
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origGitCfg := "[core]\n\tbare = false\n"
+	if err := os.WriteFile(filepath.Join(repo, ".git", "config"), []byte(origGitCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Write two 900-byte regular files so the aggregate snapshot budget (1024 B) is exceeded.
+	if err := os.WriteFile(filepath.Join(repo, "a.bin"), bytes.Repeat([]byte("A"), 900), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "b.bin"), bytes.Repeat([]byte("B"), 900), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	if !snap.files[".git/config"].captured {
+		t.Fatalf("expected .git/config to be prioritized inside snapshot byte budget")
+	}
+	if snap.files["a.bin"].captured && snap.files["b.bin"].captured {
+		t.Fatalf("expected aggregate byte budget to leave at least one regular file hash-only")
+	}
+
+	// Tamper with the uncaptured file: EnforceWritePolicy must fail closed with UnrestoredPaths.
+	target := "b.bin"
+	if !snap.files["a.bin"].captured {
+		target = "a.bin"
+	}
+	if err := os.WriteFile(filepath.Join(repo, target), bytes.Repeat([]byte("Z"), 900), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	audit, enforceErr := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if enforceErr == nil || len(audit.UnrestoredPaths) == 0 {
+		t.Fatalf("expected fail-closed error and UnrestoredPaths for budget-capped file %q, got err=%v audit=%+v", target, enforceErr, audit)
+	}
+	footer := FormatWritePolicyFooter(audit)
+	if !strings.Contains(footer, "INCOMPLETE ROLLBACK") || !strings.Contains(footer, target) {
+		t.Fatalf("expected INCOMPLETE ROLLBACK footer mentioning %q, got:\n%s", target, footer)
 	}
 }

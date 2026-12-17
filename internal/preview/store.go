@@ -40,6 +40,7 @@ type Store interface {
 	Ping(ctx context.Context) error
 	Put(ctx context.Context, art Artifact, ttl time.Duration) error
 	Get(ctx context.Context, id string) (Artifact, bool, error)
+	Delete(ctx context.Context, id string) error
 }
 
 // RedisOptions configures a zero-dependency RESP2 Redis/Valkey store.
@@ -217,6 +218,24 @@ func (s *RedisStore) Get(ctx context.Context, id string) (Artifact, bool, error)
 		return Artifact{}, false, fmt.Errorf("decode preview artifact %q: %w", id, err)
 	}
 	return art, true, nil
+}
+
+// Delete removes the preview artifact by ID (idempotent no-op if already missing/expired).
+func (s *RedisStore) Delete(ctx context.Context, id string) error {
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+
+	conn, r, err := s.openConn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, _, err := s.execCommand(conn, r, "DEL", s.keyPrefix+id); err != nil {
+		return fmt.Errorf("redis DEL failed: %w", err)
+	}
+	return nil
 }
 
 func (s *RedisStore) openConn(ctx context.Context) (net.Conn, *bufio.Reader, error) {

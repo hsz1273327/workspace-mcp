@@ -45,6 +45,21 @@ func TestAssetsOutboxDefaultsAndEnvOverrides(t *testing.T) {
 	}
 }
 
+func TestAssetsMaxExportBytesNonPositiveEnvRejected(t *testing.T) {
+	for _, raw := range []string{"0", "-1024"} {
+		t.Run("raw="+raw, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", dir)
+			t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
+			t.Setenv("WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES", raw)
+
+			if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "assets.max_export_bytes") {
+				t.Fatalf("expected validation error for WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES=%q, got %v", raw, err)
+			}
+		})
+	}
+}
+
 func TestAssetsOutboxValidationErrors(t *testing.T) {
 	baseCfg := func() *Config {
 		c := Default()

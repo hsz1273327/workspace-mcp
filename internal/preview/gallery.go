@@ -114,9 +114,19 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 	}
 
 	storedItems := make([]GalleryItemResult, 0, len(items))
+	cleanupStored := func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		for _, stored := range storedItems {
+			if delErr := s.store.Delete(cleanCtx, stored.ID); delErr != nil {
+				slog.Warn("failed to clean up orphaned preview gallery artifact", "id", stored.ID, "error", delErr)
+			}
+		}
+	}
 	for _, it := range items {
 		created, err := s.Create(ctx, it.Filename, it.Data, effectiveTTL, clientID, it.Source)
 		if err != nil {
+			cleanupStored()
 			return GalleryCreateResult{}, err
 		}
 		label := sanitizeGalleryLabel(it.Label)
@@ -148,11 +158,13 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 	}
 	manifestBytes, err := json.Marshal(manifest)
 	if err != nil {
+		cleanupStored()
 		return GalleryCreateResult{}, fmt.Errorf("marshal gallery manifest: %w", err)
 	}
 
 	idBytes := make([]byte, 16)
 	if _, err := rand.Read(idBytes); err != nil {
+		cleanupStored()
 		return GalleryCreateResult{}, fmt.Errorf("generate gallery id: %w", err)
 	}
 	galleryID := hex.EncodeToString(idBytes)
@@ -167,6 +179,7 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		Data:      manifestBytes,
 	}
 	if err := s.store.Put(ctx, art, effectiveTTL); err != nil {
+		cleanupStored()
 		return GalleryCreateResult{}, fmt.Errorf("store gallery manifest: %w", err)
 	}
 

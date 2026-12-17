@@ -21,6 +21,10 @@ import (
 // maxSnapshotFiles bounds role-policy snapshot cardinality (var for unit tests).
 var maxSnapshotFiles = 20000
 
+// maxSnapshotTotalBytes bounds aggregate in-memory rollback buffer size across all
+// captured files in a single WorkspaceSnapshot (var for unit tests).
+var maxSnapshotTotalBytes int64 = 128 * 1024 * 1024 // 128 MiB
+
 const (
 	maxSnapshotFileBytes      = 5 * 1024 * 1024 // 5 MiB per file for rollback snapshot
 	maxSkippedDirContentBytes = 4 * 1024 * 1024 // 4 MiB content-hash budget per skipped dir
@@ -204,6 +208,10 @@ type WorkspaceSnapshot struct {
 // directories, non-regular entries, and sensitive .git metadata in repoRoot through an
 // fd-pinned os.Root so post-run violations can be rolled back atomically.
 func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
+	return captureWorkspaceSnapshot(repoRoot, true)
+}
+
+func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnapshot, error) {
 	root, err := os.OpenRoot(repoRoot)
 	if err != nil {
 		return nil, fmt.Errorf("open repo root for snapshot: %w", err)
@@ -215,17 +223,18 @@ func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 	dirs := make(map[string]fs.FileMode)
 	other := make(map[string]fs.FileMode)
 	skippedDirs := make(map[string][32]byte)
-	err = walkRootFiles(root, repoRoot, "", files, symlinks, dirs, other, skippedDirs)
-	if err != nil {
-		return nil, err
-	}
+	var capturedBytes int64
 	checkCap := func() error {
 		if len(files)+len(symlinks)+len(dirs)+len(other) >= maxSnapshotFiles {
 			return fmt.Errorf("workspace exceeds role-policy snapshot limit (%d files); refusing to run scoped write enforcement without full coverage", maxSnapshotFiles)
 		}
 		return nil
 	}
-	if err := captureGitMetadataSnapshot(root, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap); err != nil {
+	// Capture .git metadata first so security-critical Git files always get priority in maxSnapshotTotalBytes.
+	if err := captureGitMetadataSnapshot(root, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap, captureData, &capturedBytes); err != nil {
+		return nil, err
+	}
+	if err := walkRootFiles(root, repoRoot, "", files, symlinks, dirs, other, skippedDirs, captureData, &capturedBytes); err != nil {
 		return nil, err
 	}
 	return &WorkspaceSnapshot{
@@ -254,7 +263,44 @@ func hashFileInRoot(root *os.Root, rel string) ([32]byte, error) {
 	return sum, nil
 }
 
-func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error) error {
+func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData bool, capturedBytes *int64) (snapshotEntry, bool) {
+	if !captureData || info.Size() > maxSnapshotFileBytes || *capturedBytes+info.Size() > maxSnapshotTotalBytes {
+		sum, err := hashFileInRoot(root, rel)
+		if err != nil {
+			return snapshotEntry{}, false
+		}
+		return snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}, true
+	}
+	limit := int64(maxSnapshotFileBytes)
+	if rem := maxSnapshotTotalBytes - *capturedBytes; rem < limit {
+		limit = rem
+	}
+	f, openErr := root.Open(rel)
+	if openErr != nil {
+		return snapshotEntry{}, false
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, limit+1))
+	_ = f.Close()
+	if readErr != nil {
+		return snapshotEntry{}, false
+	}
+	if int64(len(data)) > limit {
+		sum, err := hashFileInRoot(root, rel)
+		if err != nil {
+			return snapshotEntry{}, false
+		}
+		return snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}, true
+	}
+	*capturedBytes += int64(len(data))
+	return snapshotEntry{
+		hash:     sha256.Sum256(data),
+		mode:     info.Mode().Perm(),
+		data:     data,
+		captured: true,
+	}, true
+}
+
+func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes *int64) error {
 	gitInfo, err := root.Lstat(".git")
 	if err != nil || !gitInfo.IsDir() {
 		return nil
@@ -278,30 +324,8 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		if info.Size() > maxSnapshotFileBytes {
-			sum, _ := hashFileInRoot(root, rel)
-			files[rel] = snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}
-			return nil
-		}
-		f, openErr := root.Open(rel)
-		if openErr != nil {
-			return nil
-		}
-		data, readErr := io.ReadAll(io.LimitReader(f, maxSnapshotFileBytes+1))
-		_ = f.Close()
-		if readErr != nil {
-			return nil
-		}
-		if len(data) > maxSnapshotFileBytes {
-			sum, _ := hashFileInRoot(root, rel)
-			files[rel] = snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}
-			return nil
-		}
-		files[rel] = snapshotEntry{
-			hash:     sha256.Sum256(data),
-			mode:     info.Mode().Perm(),
-			data:     data,
-			captured: true,
+		if entry, ok := captureRegularFile(root, rel, info, captureData, capturedBytes); ok {
+			files[rel] = entry
 		}
 		return nil
 	}
@@ -399,6 +423,11 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string) ([32]byte, error
 		})
 		for _, e := range entries {
 			child := cur + "/" + e.Name()
+			// .git/objects/info/alternates is tracked individually with full content
+			// rollback in snap.files; exclude it from the skipped-dir digest so restoring it doesn't flag .git/objects.
+			if child == ".git/objects/info/alternates" {
+				continue
+			}
 			_, _ = fmt.Fprintf(h, "%s\x00%s\x00", child, e.Type().String())
 			if e.Type()&fs.ModeSymlink != 0 {
 				target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(child)))
@@ -436,7 +465,7 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string) ([32]byte, error
 	return sum, nil
 }
 
-func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte) error {
+func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, captureData bool, capturedBytes *int64) error {
 	var entries []fs.DirEntry
 	var err error
 	if relDir == "" {
@@ -489,7 +518,7 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 			} else {
 				dirs[rel] = 0o755
 			}
-			if err := walkRootFiles(root, repoRoot, rel, out, symlinks, dirs, other, skippedDirs); err != nil {
+			if err := walkRootFiles(root, repoRoot, rel, out, symlinks, dirs, other, skippedDirs, captureData, capturedBytes); err != nil {
 				return err
 			}
 			continue
@@ -506,30 +535,8 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 		if statErr != nil {
 			continue
 		}
-		if info.Size() > maxSnapshotFileBytes {
-			sum, _ := hashFileInRoot(root, rel)
-			out[rel] = snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}
-			continue
-		}
-		f, openErr := root.Open(rel)
-		if openErr != nil {
-			continue
-		}
-		data, readErr := io.ReadAll(io.LimitReader(f, maxSnapshotFileBytes+1))
-		_ = f.Close()
-		if readErr != nil {
-			continue
-		}
-		if len(data) > maxSnapshotFileBytes {
-			sum, _ := hashFileInRoot(root, rel)
-			out[rel] = snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}
-			continue
-		}
-		out[rel] = snapshotEntry{
-			hash:     sha256.Sum256(data),
-			mode:     info.Mode().Perm(),
-			data:     data,
-			captured: true,
+		if snapEntry, ok := captureRegularFile(root, rel, info, captureData, capturedBytes); ok {
+			out[rel] = snapEntry
 		}
 	}
 	return nil
@@ -541,6 +548,7 @@ type WritePolicyAudit struct {
 	AllowedChanges  []string `json:"allowed_changes,omitempty"`
 	ViolatedPaths   []string `json:"violated_paths,omitempty"`
 	RolledBackPaths []string `json:"rolled_back_paths,omitempty"`
+	UnrestoredPaths []string `json:"unrestored_paths,omitempty"`
 }
 
 // EnforceWritePolicy compares the post-run workspace against baseline snap, rolls back
@@ -550,7 +558,9 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	if snap == nil {
 		return &WritePolicyAudit{}, nil
 	}
-	after, err := CaptureWorkspaceSnapshot(repoRoot)
+	// Post-run comparison only needs hashes and metadata, avoiding a second in-memory copy
+	// of workspace file contents while the baseline snapshot is still held.
+	after, err := captureWorkspaceSnapshot(repoRoot, false)
 	if err != nil {
 		return nil, fmt.Errorf("post-run workspace snapshot: %w", err)
 	}
@@ -778,9 +788,24 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		recordViolation(rel)
 	}
 
+	for _, rel := range audit.ViolatedPaths {
+		if _, ok := rolledBackSet[rel]; !ok {
+			audit.UnrestoredPaths = append(audit.UnrestoredPaths, rel)
+		}
+	}
+
 	sort.Strings(audit.AllowedChanges)
 	sort.Strings(audit.ViolatedPaths)
 	sort.Strings(audit.RolledBackPaths)
+	sort.Strings(audit.UnrestoredPaths)
+	if len(audit.UnrestoredPaths) > 0 {
+		return audit, fmt.Errorf(
+			"incomplete write-policy rollback: %d violated path(s) could not be restored (%s); rolled back: [%s]",
+			len(audit.UnrestoredPaths),
+			strings.Join(audit.UnrestoredPaths, ", "),
+			strings.Join(audit.RolledBackPaths, ", "),
+		)
+	}
 	return audit, nil
 }
 
@@ -790,10 +815,17 @@ func FormatWritePolicyFooter(audit *WritePolicyAudit) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n=== POLICY VIOLATION (ROLLED BACK) ===\n")
+	if len(audit.UnrestoredPaths) > 0 {
+		b.WriteString("\n=== POLICY VIOLATION (INCOMPLETE ROLLBACK) ===\n")
+	} else {
+		b.WriteString("\n=== POLICY VIOLATION (ROLLED BACK) ===\n")
+	}
 	b.WriteString("policy_violation: true\n")
 	b.WriteString("violated_paths: " + strings.Join(audit.ViolatedPaths, ", ") + "\n")
 	b.WriteString("rolled_back_paths: " + strings.Join(audit.RolledBackPaths, ", ") + "\n")
+	if len(audit.UnrestoredPaths) > 0 {
+		b.WriteString("unrestored_paths: " + strings.Join(audit.UnrestoredPaths, ", ") + "\n")
+	}
 	return b.String()
 }
 

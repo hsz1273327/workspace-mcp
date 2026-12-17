@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -189,16 +190,23 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	if err != nil {
 		return fmt.Errorf("git commit policy gate: list staged files: %w", err)
 	}
+	worktreeOverrides := make(map[string]struct{})
 	if commitHasAllFlag(commitArgs) {
 		modified, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
 		if modErr == nil {
 			stagedFiles = mergeUniqueSorted(stagedFiles, modified)
+			for _, f := range modified {
+				worktreeOverrides[f] = struct{}{}
+			}
 		}
 	}
 	if pathspecs := extractCommitPathspecs(commitArgs); len(pathspecs) > 0 {
 		diffArgs := append([]string{"diff", "--name-only", "-z", "HEAD", "--"}, pathspecs...)
 		if psFiles, psErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, diffArgs); psErr == nil && len(psFiles) > 0 {
 			stagedFiles = mergeUniqueSorted(stagedFiles, psFiles)
+			for _, f := range psFiles {
+				worktreeOverrides[f] = struct{}{}
+			}
 		} else {
 			// Fallback: resolve explicit pathspecs directly relative to repoRoot (e.g. unborn HEAD).
 			var normPS []string
@@ -215,6 +223,9 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 				}
 			}
 			stagedFiles = mergeUniqueSorted(stagedFiles, normPS)
+			for _, f := range normPS {
+				worktreeOverrides[f] = struct{}{}
+			}
 		}
 	}
 
@@ -266,8 +277,17 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 		stagedSet[f] = struct{}{}
 	}
 
-	// 5 & 6. Bilingual document parity and top-of-file language switch relative link checks.
-	if err := checkBilingualDocsInRoot(root, stagedFiles, stagedSet, eff); err != nil {
+	// 5 & 6. Bilingual document parity and top-of-file language switch relative link checks
+	// against the actual Git index blobs (with working-tree overrides only for -a/pathspec commits).
+	docSrc := &gitIndexDocSource{
+		ctx:               ctx,
+		repoRoot:          repoRoot,
+		resolvedDir:       resolvedDir,
+		cmdEnv:            cmdEnv,
+		root:              root,
+		worktreeOverrides: worktreeOverrides,
+	}
+	if err := checkBilingualDocsWithSource(docSrc, stagedFiles, stagedSet, eff); err != nil {
 		return err
 	}
 
@@ -434,14 +454,106 @@ func isBilingualMarkdownPath(relPath string) bool {
 
 var mdLinkPattern = regexp.MustCompile(`\[[^\]]+\]\(([^)\s]+)\)`)
 
-func checkTopRelativeMarkdownLinks(root *os.Root, relPath string, stagedSet map[string]struct{}) ([]string, error) {
-	f, err := root.Open(relPath)
+type commitDocSource interface {
+	Exists(relPath string) bool
+	ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error)
+}
+
+type rootDocSource struct {
+	root *os.Root
+}
+
+func (s *rootDocSource) Exists(relPath string) bool {
+	_, err := s.root.Stat(relPath)
+	return err == nil
+}
+
+func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
+	f, err := s.root.Open(relPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return nil, false, err
+	}
+	return b, true, nil
+}
+
+type gitIndexDocSource struct {
+	ctx               context.Context
+	repoRoot          string
+	resolvedDir       string
+	cmdEnv            []string
+	root              *os.Root
+	worktreeOverrides map[string]struct{}
+}
+
+func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
+	args := make([]string, 0, len(subArgs)+16)
+	args = append(args, security.SafeGitArgs(true)...)
+	args = append(args, "-c", "safe.directory="+s.repoRoot)
+	if s.resolvedDir != "" && s.resolvedDir != s.repoRoot {
+		args = append(args, "-c", "safe.directory="+s.resolvedDir)
+	}
+	args = append(args, subArgs...)
+	return args
+}
+
+func (s *gitIndexDocSource) Exists(relPath string) bool {
+	if _, ok := s.worktreeOverrides[relPath]; ok {
+		_, err := s.root.Stat(relPath)
+		return err == nil
+	}
+	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", ":"+relPath)...)
+	cmd.Dir = s.repoRoot
+	cmd.Env = s.cmdEnv
+	return cmd.Run() == nil
+}
+
+func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
+	if _, ok := s.worktreeOverrides[relPath]; ok {
+		return (&rootDocSource{root: s.root}).ReadPrefix(relPath, maxBytes)
+	}
+	if !s.Exists(relPath) {
+		return nil, false, nil
+	}
+	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "blob", ":"+relPath)...)
+	cmd.Dir = s.repoRoot
+	cmd.Env = s.cmdEnv
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, false, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes))
+	_ = stdout.Close()
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	if waitErr != nil && int64(len(data)) < maxBytes {
+		return nil, false, waitErr
+	}
+	return data, true, nil
+}
+
+func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]string, error) {
+	data, exists, err := src.ReadPrefix(relPath, 64*1024)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
+	if !exists {
+		return nil, nil
+	}
 
-	scanner := bufio.NewScanner(io.LimitReader(f, 64*1024))
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	dir := path.Dir(relPath)
 	var broken []string
 	lineNum := 0
@@ -474,12 +586,7 @@ func checkTopRelativeMarkdownLinks(root *os.Root, relPath string, stagedSet map[
 				broken = append(broken, rawTarget)
 				continue
 			}
-			if _, ok := stagedSet[resolved]; ok {
-				if _, statErr := root.Stat(resolved); statErr == nil {
-					continue
-				}
-			}
-			if _, statErr := root.Stat(resolved); statErr != nil {
+			if !src.Exists(resolved) {
 				broken = append(broken, rawTarget)
 			}
 		}
@@ -643,10 +750,10 @@ func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommit
 	for _, f := range files {
 		fileSet[f] = struct{}{}
 	}
-	return checkBilingualDocsInRoot(root, files, fileSet, eff)
+	return checkBilingualDocsWithSource(&rootDocSource{root: root}, files, fileSet, eff)
 }
 
-func checkBilingualDocsInRoot(root *os.Root, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {
+func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {
 	// 5. Bilingual document parity check.
 	if eff.requireBilingualParity {
 		var missing []string
@@ -656,7 +763,7 @@ func checkBilingualDocsInRoot(root *os.Root, files []string, fileSet map[string]
 				if _, alreadyIncluded := fileSet[sib]; alreadyIncluded {
 					continue
 				}
-				if _, statErr := root.Stat(sib); statErr == nil {
+				if src.Exists(sib) {
 					missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, sib))
 				}
 			}
@@ -674,10 +781,10 @@ func checkBilingualDocsInRoot(root *os.Root, files []string, fileSet map[string]
 				continue
 			}
 			// Skip deleted files.
-			if _, statErr := root.Stat(f); statErr != nil {
+			if !src.Exists(f) {
 				continue
 			}
-			badLinks, linkErr := checkTopRelativeMarkdownLinks(root, f, fileSet)
+			badLinks, linkErr := checkTopRelativeMarkdownLinks(src, f)
 			if linkErr != nil {
 				return fmt.Errorf("git commit policy gate: check links in %q: %w", f, linkErr)
 			}

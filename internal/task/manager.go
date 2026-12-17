@@ -1641,13 +1641,32 @@ func (m *Manager) CleanExpiredLogs(now time.Time) int {
 	return removed
 }
 
-// PollBG returns incremental output starting at offset along with the task's current status.
-func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, error) {
+func (m *Manager) lookupBGTask(id string, authorize func(project string) error) (*bgTask, error) {
 	m.mu.Lock()
 	bt, ok := m.tasks[id]
 	m.mu.Unlock()
 	if !ok {
 		return nil, fmt.Errorf("background task %q not found (call bg_task with action=\"list\" to inspect active/retained task IDs; completed tasks may have been evicted or expired)", id)
+	}
+	if authorize != nil {
+		if err := authorize(bt.snapshot().Project); err != nil {
+			return nil, err
+		}
+	}
+	return bt, nil
+}
+
+// PollBG returns incremental output starting at offset along with the task's current status.
+func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, error) {
+	return m.PollBGAuthorized(id, offset, maxBytes, nil)
+}
+
+// PollBGAuthorized atomically resolves task id, authorizes its owning project via authorize
+// on that exact task reference, and returns incremental output starting at offset.
+func (m *Manager) PollBGAuthorized(id string, offset int64, maxBytes int, authorize func(project string) error) (*PollResult, error) {
+	bt, err := m.lookupBGTask(id, authorize)
+	if err != nil {
+		return nil, err
 	}
 
 	return m.pollBGTask(bt, offset, maxBytes), nil
@@ -1717,6 +1736,9 @@ type WaitBGOptions struct {
 	// cancels the context and waits up to progressShutdownGrace before returning, after which
 	// an uncooperative callback that ignores ctx cancellation may continue running until it returns.
 	OnProgress func(context.Context, WaitProgressEvent)
+	// Authorize, when non-nil, is invoked with the resolved task's canonical project ID
+	// before blocking or returning output, preventing ID-lookup TOCTOU races.
+	Authorize func(project string) error
 }
 
 // WaitBG blocks until the background task finishes, waitTimeout elapses, or ctx is cancelled,
@@ -1730,11 +1752,9 @@ func (m *Manager) WaitBG(ctx context.Context, id string, offset int64, maxBytes 
 // ctx is cancelled, optionally invoking OnProgress on a periodic heartbeat while waiting.
 // Reaching the wait timeout always returns a normal incremental PollResult without error.
 func (m *Manager) WaitBGWithOptions(ctx context.Context, id string, offset int64, maxBytes int, opts WaitBGOptions) (*PollResult, error) {
-	m.mu.Lock()
-	bt, ok := m.tasks[id]
-	m.mu.Unlock()
-	if !ok {
-		return nil, fmt.Errorf("background task %q not found (call bg_task with action=\"list\" to inspect active/retained task IDs; completed tasks may have been evicted or expired)", id)
+	bt, err := m.lookupBGTask(id, opts.Authorize)
+	if err != nil {
+		return nil, err
 	}
 
 	effMax := m.limits.MaxBGWaitTimeout
@@ -1822,11 +1842,15 @@ waitLoop:
 
 // KillBG terminates a background task and its entire process group.
 func (m *Manager) KillBG(id string) (*BGTaskInfo, error) {
-	m.mu.Lock()
-	bt, ok := m.tasks[id]
-	m.mu.Unlock()
-	if !ok {
-		return nil, fmt.Errorf("background task %q not found (call bg_task with action=\"list\" to inspect active/retained task IDs; completed tasks may have been evicted or expired)", id)
+	return m.KillBGAuthorized(id, nil)
+}
+
+// KillBGAuthorized atomically resolves task id, authorizes its owning project via authorize
+// on that exact task reference, and terminates the task and its process group.
+func (m *Manager) KillBGAuthorized(id string, authorize func(project string) error) (*BGTaskInfo, error) {
+	bt, err := m.lookupBGTask(id, authorize)
+	if err != nil {
+		return nil, err
 	}
 
 	bt.mu.Lock()

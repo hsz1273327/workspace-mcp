@@ -309,8 +309,8 @@ func TestEnforceWritePolicyDetectsSkippedDirsAndFullGitSubtree(t *testing.T) {
 	}
 
 	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
-	if err != nil {
-		t.Fatalf("EnforceWritePolicy: %v", err)
+	if err == nil {
+		t.Fatalf("expected fail-closed error for unrestorable skippedDirs modifications, got nil (audit=%+v)", audit)
 	}
 	if !audit.PolicyViolation {
 		t.Fatalf("expected policy_violation=true, got %+v", audit)
@@ -337,5 +337,21 @@ func TestEnforceWritePolicyDetectsSkippedDirsAndFullGitSubtree(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(repo, ".git", "logs", "HEAD")); string(got) != "orig-.git/logs/HEAD\n" {
 		t.Fatalf("expected .git/logs/HEAD to be restored, got %q", string(got))
+	}
+	hasUnrestored := func(target string) bool {
+		for _, p := range audit.UnrestoredPaths {
+			if p == target {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"vendor", ".git/objects"} {
+		if !hasUnrestored(want) {
+			t.Fatalf("expected %q in UnrestoredPaths, got %v", want, audit.UnrestoredPaths)
+		}
+	}
+	if footer := FormatWritePolicyFooter(audit); !strings.Contains(footer, "INCOMPLETE ROLLBACK") {
+		t.Fatalf("expected INCOMPLETE ROLLBACK in footer, got:\n%s", footer)
 	}
 }
