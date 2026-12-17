@@ -33,6 +33,7 @@ func ExternalBGTaskIDFromContext(ctx context.Context) string {
 // can inspect it via poll_bg/wait_bg/kill_bg/list_bg and receive completion notifications.
 type ExternalBGOptions struct {
 	IDPrefix                  string
+	Kind                      BGTaskKind
 	Project                   string
 	RepoRoot                  string
 	WorkDir                   string
@@ -253,9 +254,21 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		"work_dir", opts.WorkDir,
 	)
 
+	kind := opts.Kind
+	if kind == "" {
+		switch prefix {
+		case "rev":
+			kind = BGTaskKindReview
+		case "sub":
+			kind = BGTaskKindSubagent
+		default:
+			kind = BGTaskKindExternal
+		}
+	}
 	bt := &bgTask{
 		info: BGTaskInfo{
 			ID:          id,
+			Kind:        kind,
 			Project:     opts.Project,
 			WorkDir:     opts.WorkDir,
 			Command:     opts.CommandLabel,

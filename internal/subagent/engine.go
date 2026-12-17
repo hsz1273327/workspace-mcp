@@ -57,9 +57,12 @@ type RunRequest struct {
 	WritablePaths []string
 	// EnforceScope forces Landlock confinement in local mode even when WritablePaths is empty (read-only role).
 	EnforceScope bool
-	// ExtraRWPaths holds additional trusted host directories (e.g. per-run 0700 DevContainer bridge dir)
+	// ExtraRWPaths holds additional trusted host directories (e.g. per-run 0700 DevContainer bridge socket dir)
 	// allowed inside Landlock when EnforceScope is active.
 	ExtraRWPaths []string
+	// ExtraROExecPaths holds additional trusted read-only executable files/directories
+	// (e.g. the dc-exec DevContainer bridge helper) allowed inside Landlock when EnforceScope is active.
+	ExtraROExecPaths []string
 }
 
 // PreparedCommand bundles a ready-to-start *exec.Cmd with idempotent lifecycle hooks.
@@ -487,6 +490,11 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			var extraRO []string
 			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
 				extraRO = append(extraRO, nodePath)
+			}
+			for _, extraROExec := range req.ExtraROExecPaths {
+				if trimmed := strings.TrimSpace(extraROExec); trimmed != "" {
+					extraRO = append(extraRO, trimmed)
+				}
 			}
 			var prepErr error
 			cmd, prepErr = security.PrepareLandlockCommand(ctx, security.LandlockCommandRequest{

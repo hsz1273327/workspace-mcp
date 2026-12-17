@@ -232,6 +232,9 @@ func RenderIssueBody(repoRoot, templateDir string, req ForgeWorkflowRequest) (st
 		if text == "" {
 			return "", fmt.Errorf("checkpoint %d text cannot be empty", i+1)
 		}
+		if strings.ContainsAny(cp.Text, "\r\n\x00") {
+			return "", fmt.Errorf("checkpoint %d text must be a single line without CR/LF/NUL characters", i+1)
+		}
 		cpLines = append(cpLines, fmt.Sprintf("- [ ] [%s] %s", kind, text))
 	}
 	checkpointsBlock := strings.Join(cpLines, "\n")
@@ -627,12 +630,20 @@ func (m *Manager) detectForgePlatform(project, explicit string) (string, error) 
 	return ForgePlatformGitea, nil
 }
 
-func splitOwnerRepo(project string) (string, string, error) {
+func splitHostOwnerRepo(project string) (string, string, string, error) {
 	parts := strings.Split(strings.Trim(filepath.ToSlash(strings.TrimSpace(project)), "/"), "/")
 	if len(parts) < 3 {
-		return "", "", fmt.Errorf("cannot derive owner/repo from project %q", project)
+		return "", "", "", fmt.Errorf("cannot derive owner/repo from project %q", project)
 	}
-	return parts[1], parts[2], nil
+	return parts[0], parts[1], parts[2], nil
+}
+
+func splitOwnerRepo(project string) (string, string, error) {
+	_, owner, repo, err := splitHostOwnerRepo(project)
+	if err != nil {
+		return "", "", err
+	}
+	return owner, repo, nil
 }
 
 func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -892,10 +903,10 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		return "", "", fmt.Errorf("no completed review_code (rev-*) record found for project %q; run review_code first (or pass evidence_source=%q with a traceable note/evidence_id)", project, EvidenceSourceExternal)
 
 	case "test":
-		// Require a real completed bg task (non-rev) for this project.
+		// Require a real completed start_bg shell task for this project (excluding clone/devcontainer/subagent/review tasks).
 		tasks := m.ListBG()
 		for _, t := range tasks {
-			if strings.HasPrefix(t.ID, "rev-") {
+			if t.Kind != BGTaskKindShell {
 				continue
 			}
 			if strings.Trim(filepath.ToSlash(t.Project), "/") != normProj {
@@ -929,8 +940,15 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		} else {
 			// When nothing is staged, still verify unstaged working-tree edits or HEAD commit doc parity.
 			files, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
-			if modErr == nil && len(files) == 0 {
-				files, _ = gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
+			if modErr != nil {
+				return "", "", fmt.Errorf("inspect modified files for docs check: %w", modErr)
+			}
+			if len(files) == 0 {
+				var headErr error
+				files, headErr = gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
+				if headErr != nil {
+					return "", "", fmt.Errorf("inspect HEAD files for docs check: %w", headErr)
+				}
 			}
 			if len(files) > 0 {
 				if err := checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project); err != nil {
@@ -1103,7 +1121,8 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	// Reject cross-repository --repo / -R overrides (checking EVERY occurrence so
 	// duplicate flag shadowing like `-R org/demo -R other/repo` cannot bypass the gate).
 	if repoFlags := extractAllFlagValues(args, "--repo", "-R"); len(repoFlags) > 0 {
-		owner, repo, splitErr := splitOwnerRepo(project)
+		expectedHost, owner, repo, splitErr := splitHostOwnerRepo(project)
+		expectedHost = strings.ToLower(expectedHost)
 		expectedSlug := strings.ToLower(owner + "/" + repo)
 		for _, rawFlag := range repoFlags {
 			repoFlag := strings.TrimSpace(rawFlag)
@@ -1111,13 +1130,22 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 				continue
 			}
 			normFlag := strings.TrimSuffix(strings.Trim(strings.ToLower(repoFlag), "/"), ".git")
-			// Allow matching "<owner>/<repo>" or "<host>/<owner>/<repo>" only.
-			parts := strings.Split(normFlag, "/")
-			flagSlug := normFlag
-			if len(parts) >= 2 {
-				flagSlug = parts[len(parts)-2] + "/" + parts[len(parts)-1]
+			if splitErr != nil || strings.Contains(normFlag, "://") {
+				return fmt.Errorf("forge workflow PR gate blocked cross-repository `%s %s --repo %s`: run inside the target repository work_dir instead", cli, subAction, repoFlag)
 			}
-			if splitErr != nil || flagSlug != expectedSlug {
+			// Allow matching "<owner>/<repo>" or "<expectedHost>/<owner>/<repo>" only.
+			parts := strings.Split(normFlag, "/")
+			var flagHost, flagSlug string
+			switch len(parts) {
+			case 2:
+				flagSlug = parts[0] + "/" + parts[1]
+			case 3:
+				flagHost = parts[0]
+				flagSlug = parts[1] + "/" + parts[2]
+			default:
+				return fmt.Errorf("forge workflow PR gate blocked cross-repository `%s %s --repo %s`: run inside the target repository work_dir instead", cli, subAction, repoFlag)
+			}
+			if flagSlug != expectedSlug || (flagHost != "" && flagHost != expectedHost) {
 				return fmt.Errorf("forge workflow PR gate blocked cross-repository `%s %s --repo %s`: run inside the target repository work_dir instead", cli, subAction, repoFlag)
 			}
 		}
@@ -1173,7 +1201,7 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 func forgeFlagConsumesNextArg(arg string) bool {
 	switch arg {
 	case "-R", "--repo", "-l", "--login",
-		"-b", "--body", "-F", "--body-file",
+		"--hostname", "--config", "-b", "--body", "-F", "--body-file",
 		"-t", "--title", "-d", "--description",
 		"-B", "--base", "-H", "--head",
 		"-a", "--assignee", "-r", "--reviewer",

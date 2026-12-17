@@ -1479,6 +1479,25 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func pathsOverlap(a, b string) bool {
+	cleanA := filepath.Clean(a)
+	if absA, err := filepath.Abs(cleanA); err == nil {
+		cleanA = absA
+	}
+	cleanB := filepath.Clean(b)
+	if absB, err := filepath.Abs(cleanB); err == nil {
+		cleanB = absB
+	}
+	isWithin := func(parent, child string) bool {
+		rel, err := filepath.Rel(parent, child)
+		if err != nil {
+			return false
+		}
+		return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	}
+	return isWithin(cleanA, cleanB) || isWithin(cleanB, cleanA)
+}
+
 func validateAssetsConfig(a AssetsConfig) error {
 	if a.MaxImportBytes <= 0 {
 		return errors.New("assets.max_import_bytes must be positive")
@@ -1488,8 +1507,8 @@ func validateAssetsConfig(a AssetsConfig) error {
 	}
 	inbox := strings.TrimSpace(a.InboxDir)
 	outbox := strings.TrimSpace(a.OutboxDir)
-	if inbox != "" && outbox != "" && filepath.Clean(inbox) == filepath.Clean(outbox) {
-		return errors.New("assets.outbox_dir must be distinct from assets.inbox_dir to preserve read-only inbox isolation")
+	if inbox != "" && outbox != "" && pathsOverlap(inbox, outbox) {
+		return errors.New("assets.outbox_dir must be distinct from and non-overlapping with assets.inbox_dir to preserve read-only inbox isolation")
 	}
 
 	syncURL := strings.TrimSpace(a.SyncURL)
@@ -1620,6 +1639,9 @@ func validatePreviewConfig(p PreviewConfig, oauthPublicURL string, localDevBypas
 	pub, err := url.Parse(effectivePublicURL)
 	if err != nil || strings.TrimSpace(pub.Host) == "" {
 		return errors.New("preview.public_url must be a valid URL")
+	}
+	if pub.User != nil || pub.RawQuery != "" || pub.Fragment != "" {
+		return errors.New("preview.public_url must not contain userinfo, query parameters, or fragments")
 	}
 	if !strings.EqualFold(pub.Scheme, "https") {
 		if !localDevBypass || !strings.EqualFold(pub.Scheme, "http") || !isLoopbackHost(pub.Hostname()) {

@@ -355,6 +355,7 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 	bt := &bgTask{
 		info: BGTaskInfo{
 			ID:          id,
+			Kind:        BGTaskKindDevContainer,
 			Project:     project,
 			WorkDir:     repoRoot,
 			Command:     cmdDesc,

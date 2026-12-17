@@ -960,22 +960,43 @@ func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
 		}
 		// Reject any symlink component from repoRoot down to candidate so a repo-controlled
 		// symlink (e.g. docs -> /etc) can never be granted a Landlock RW rule.
+		// If a concrete writable target does not exist yet, fall back to its deepest existing
+		// ancestor directory (up to repoRoot) so Landlock permits creating new files/dirs there.
 		cur := repoRoot
-		hasSymlink := false
+		deepestExisting := repoRoot
+		hasInvalid := false
+		missingLeaf := false
 		var leafInfo fs.FileInfo
 		for _, seg := range concrete {
 			cur = filepath.Join(cur, seg)
 			linfo, lerr := os.Lstat(cur)
-			if lerr != nil || linfo.Mode()&fs.ModeSymlink != 0 {
-				hasSymlink = true
+			if lerr != nil {
+				if os.IsNotExist(lerr) {
+					missingLeaf = true
+					break
+				}
+				hasInvalid = true
 				break
 			}
+			if linfo.Mode()&fs.ModeSymlink != 0 {
+				hasInvalid = true
+				break
+			}
+			deepestExisting = cur
 			leafInfo = linfo
 		}
-		if hasSymlink || leafInfo == nil {
+		if hasInvalid {
 			continue
 		}
-		candidate := filepath.Join(repoRoot, filepath.FromSlash(strings.Join(concrete, "/")))
+		candidate := deepestExisting
+		if missingLeaf {
+			// Cannot create children under an existing regular file.
+			if leafInfo != nil && !leafInfo.IsDir() {
+				continue
+			}
+		} else if leafInfo == nil || (!leafInfo.IsDir() && !leafInfo.Mode().IsRegular()) {
+			continue
+		}
 		realCand, evalErr := filepath.EvalSymlinks(candidate)
 		if evalErr != nil {
 			continue
@@ -984,11 +1005,9 @@ func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
 		if realCand != realRepoRoot && !strings.HasPrefix(realCand, repoPrefix) {
 			continue
 		}
-		if leafInfo.IsDir() || leafInfo.Mode().IsRegular() {
-			if _, ok := seen[candidate]; !ok {
-				seen[candidate] = struct{}{}
-				dirs = append(dirs, candidate)
-			}
+		if _, ok := seen[candidate]; !ok {
+			seen[candidate] = struct{}{}
+			dirs = append(dirs, candidate)
 		}
 	}
 	sort.Strings(dirs)

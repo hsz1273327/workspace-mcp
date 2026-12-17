@@ -832,23 +832,25 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 	var persistErr error
 	s.mu.Lock()
 	rec, ok := s.refreshTokens[tokenHash]
-	if ok {
-		// Strict rotation: invalidate old refresh token immediately.
-		delete(s.refreshTokens, tokenHash)
+	if !ok || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
+		if ok && now.After(rec.ExpiresAt) {
+			delete(s.refreshTokens, tokenHash)
+		}
+		s.pruneExpiredRefreshLocked(now)
+		s.mu.Unlock()
+		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
+		return false
 	}
+	// Strict rotation: invalidate validated refresh token atomically after client/expiry verification.
+	delete(s.refreshTokens, tokenHash)
 	s.pruneExpiredRefreshLocked(now)
-	if ok && s.stateFile != "" {
+	if s.stateFile != "" {
 		if err := s.saveStateFileLocked(); err != nil {
 			persistErr = err
 			slog.Error("failed to persist built-in oauth state_file after rotation", "path", s.stateFile, "error", err)
 		}
 	}
 	s.mu.Unlock()
-
-	if !ok || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
-		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
-		return false
-	}
 	if persistErr != nil {
 		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to persist refresh token rotation")
 		return false

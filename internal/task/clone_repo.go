@@ -84,10 +84,10 @@ func addCloneHostVariants(set map[string]struct{}, raw string) {
 		}
 	}
 	full, hostOnly := splitHostVariants(trimmed)
+	// Preserve explicit host:port entries verbatim without widening them to all ports on hostOnly.
 	if full != "" {
 		set[full] = struct{}{}
-	}
-	if hostOnly != "" {
+	} else if hostOnly != "" {
 		set[hostOnly] = struct{}{}
 	}
 }
@@ -210,10 +210,10 @@ func CloneHostsFromConfig(cfg config.CredentialsConfig) (allowed, insecure []str
 			return
 		}
 		full, hostOnly := splitHostVariants(trimmed)
+		// Preserve explicit host:port entries verbatim without widening them to all ports on hostOnly.
 		if full != "" {
 			allowedSet[full] = struct{}{}
-		}
-		if hostOnly != "" {
+		} else if hostOnly != "" {
 			allowedSet[hostOnly] = struct{}{}
 		}
 	}
@@ -231,8 +231,7 @@ func CloneHostsFromConfig(cfg config.CredentialsConfig) (allowed, insecure []str
 		if full != "" {
 			allowedSet[full] = struct{}{}
 			insecureSet[full] = struct{}{}
-		}
-		if hostOnly != "" {
+		} else if hostOnly != "" {
 			allowedSet[hostOnly] = struct{}{}
 			insecureSet[hostOnly] = struct{}{}
 		}
@@ -699,6 +698,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 	bt := &bgTask{
 		info: BGTaskInfo{
 			ID:          id,
+			Kind:        BGTaskKindClone,
 			Project:     projectID,
 			WorkDir:     targetDir,
 			Command:     "git clone " + projectID,

@@ -533,6 +533,7 @@ func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, patter
 	cmd := exec.CommandContext(ctx, rgPath,
 		"--no-heading",
 		"--with-filename",
+		"--null",
 		"--line-number",
 		"--color=never",
 		"--hidden",
@@ -560,30 +561,31 @@ func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, patter
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
-		firstColon := strings.IndexByte(line, ':')
-		if firstColon <= 0 {
+		nulIdx := strings.IndexByte(line, 0)
+		if nulIdx <= 0 {
 			continue
 		}
-		rest := line[firstColon+1:]
-		secondColon := strings.IndexByte(rest, ':')
-		if secondColon <= 0 {
+		filePath := line[:nulIdx]
+		rest := line[nulIdx+1:]
+		colonIdx := strings.IndexByte(rest, ':')
+		if colonIdx <= 0 {
 			continue
 		}
-		lineNo, parseErr := strconv.Atoi(rest[:secondColon])
+		lineNo, parseErr := strconv.Atoi(rest[:colonIdx])
 		if parseErr != nil {
 			continue
 		}
-		if s.guard.IsReservedPath(line[:firstColon]) {
+		if s.guard.IsReservedPath(filePath) {
 			continue
 		}
-		rel, relErr := filepath.Rel(s.guard.Root(), line[:firstColon])
+		rel, relErr := filepath.Rel(s.guard.Root(), filePath)
 		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
 		matches = append(matches, SearchMatch{
 			File: filepath.ToSlash(rel),
 			Line: lineNo,
-			Text: strings.TrimSpace(rest[secondColon+1:]),
+			Text: strings.TrimSpace(rest[colonIdx+1:]),
 		})
 		if len(matches) >= maxResults {
 			reachedLimit = true

@@ -68,9 +68,23 @@ const (
 	BGStatusTimedOut  BGStatus = "timed_out"
 )
 
+// BGTaskKind categorizes the origin of a background task so workflow evidence
+// checks can distinguish real shell/test runs from clone/lifecycle/subagent jobs.
+type BGTaskKind string
+
+const (
+	BGTaskKindShell        BGTaskKind = "shell"
+	BGTaskKindClone        BGTaskKind = "clone"
+	BGTaskKindDevContainer BGTaskKind = "devcontainer"
+	BGTaskKindReview       BGTaskKind = "review"
+	BGTaskKindSubagent     BGTaskKind = "subagent"
+	BGTaskKindExternal     BGTaskKind = "external"
+)
+
 // BGTaskInfo is an immutable snapshot of a background task's metadata.
 type BGTaskInfo struct {
 	ID          string       `json:"id"`
+	Kind        BGTaskKind   `json:"kind,omitempty"`
 	Project     string       `json:"project,omitempty"`
 	WorkDir     string       `json:"work_dir"`
 	Command     string       `json:"command"`
@@ -1356,6 +1370,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	bt := &bgTask{
 		info: BGTaskInfo{
 			ID:          id,
+			Kind:        BGTaskKindShell,
 			Project:     project,
 			WorkDir:     resolvedDir,
 			Command:     command,

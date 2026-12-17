@@ -113,7 +113,18 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 		return nil, fmt.Errorf("chmod bridge dir: %w", err)
 	}
 
-	sockPath := filepath.Join(dir, "bridge.sock")
+	sockDir := filepath.Join(dir, "sock")
+	if err := os.Mkdir(sockDir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("create bridge sock dir: %w", err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.Mkdir(binDir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("create bridge bin dir: %w", err)
+	}
+
+	sockPath := filepath.Join(sockDir, "bridge.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		_ = os.RemoveAll(dir)
@@ -125,8 +136,8 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 		return nil, fmt.Errorf("chmod bridge socket: %w", err)
 	}
 
-	execBin := filepath.Join(dir, "dc-exec")
-	if err := os.WriteFile(execBin, []byte(dcExecHelperScript), 0o700); err != nil {
+	execBin := filepath.Join(binDir, "dc-exec")
+	if err := os.WriteFile(execBin, []byte(dcExecHelperScript), 0o500); err != nil {
 		_ = ln.Close()
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("write dc-exec helper: %w", err)
@@ -248,6 +259,22 @@ func (b *SubagentExecBridge) Dir() string {
 		return ""
 	}
 	return b.dir
+}
+
+// SocketDir returns the ephemeral 0700 directory hosting only the bridge Unix socket (RW, noexec).
+func (b *SubagentExecBridge) SocketDir() string {
+	if b == nil || b.sockPath == "" {
+		return ""
+	}
+	return filepath.Dir(b.sockPath)
+}
+
+// ExecBin returns the absolute path to the read-only dc-exec helper script.
+func (b *SubagentExecBridge) ExecBin() string {
+	if b == nil {
+		return ""
+	}
+	return b.execBin
 }
 
 // SocketPath returns the bridge Unix socket path.

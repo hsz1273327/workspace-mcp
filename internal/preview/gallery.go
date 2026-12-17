@@ -10,6 +10,7 @@ import (
 	"html"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -254,9 +255,13 @@ func renderGalleryHTML(m galleryManifest, publicBaseURL string) string {
 	b.WriteString("</div></header><main class=\"grid\">")
 
 	baseTrim := strings.TrimRight(publicBaseURL, "/")
+	var originPrefix string
+	if parsedBase, err := url.Parse(baseTrim); err == nil && parsedBase.Scheme != "" && parsedBase.Host != "" {
+		originPrefix = parsedBase.Scheme + "://" + parsedBase.Host
+	}
 	toSameOrigin := func(u string) string {
-		if baseTrim != "" && strings.HasPrefix(u, baseTrim+"/") {
-			return strings.TrimPrefix(u, baseTrim)
+		if originPrefix != "" && baseTrim != "" && strings.HasPrefix(u, baseTrim+"/") {
+			return strings.TrimPrefix(u, originPrefix)
 		}
 		return u
 	}

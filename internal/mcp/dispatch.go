@@ -196,10 +196,11 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 					prompt = rolePolicy.SystemPrompt + "\n\n" + prompt
 				}
 				var extraRWPaths []string
+				var extraROExecPaths []string
 				if execMode == "devcontainer" {
 					rt := strings.TrimSpace(deps.Subagent.Config().Runtime)
 					if rt == "" || strings.EqualFold(rt, "docker") {
-						return nil, nil, fmt.Errorf("devcontainer bridge fail-closed for %q: exec_mode=devcontainer requires subagent.runtime=local (host unix bridge socket is not mounted into docker subagent containers)", projectID)
+						return nil, nil, fmt.Errorf("devcontainer bridge fail-closed for %q: exec_mode=devcontainer requires subagent.runtime=direct (host unix bridge socket is not mounted into docker subagent containers)", projectID)
 					}
 					br, brErr := deps.Tasks.StartSubagentDevContainerBridge(taskCtx, projectID, repoRoot, workDir)
 					if brErr != nil {
@@ -207,23 +208,27 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 					}
 					bridge = br
 					extraEnv = br.EnvVars()
-					if brDir := br.Dir(); brDir != "" {
-						extraRWPaths = append(extraRWPaths, brDir)
+					if sockDir := br.SocketDir(); sockDir != "" {
+						extraRWPaths = append(extraRWPaths, sockDir)
+					}
+					if execBin := br.ExecBin(); execBin != "" {
+						extraROExecPaths = append(extraROExecPaths, execBin)
 					}
 					prompt = br.PromptNotice() + prompt
 				}
 				pc, prepErr := deps.Subagent.PrepareCommand(taskCtx, subagent.RunRequest{
-					Mode:          subagent.ModeDispatch,
-					WorkDir:       workDir,
-					Prompt:        prompt,
-					SessionID:     input.SessionID,
-					Model:         effModel,
-					Provider:      effProvider,
-					ExtraEnv:      extraEnv,
-					ExtraArgs:     rolePolicy.ExtraArgs,
-					WritablePaths: rolePolicy.WritablePaths,
-					EnforceScope:  rolePolicy.EnforceScope,
-					ExtraRWPaths:  extraRWPaths,
+					Mode:             subagent.ModeDispatch,
+					WorkDir:          workDir,
+					Prompt:           prompt,
+					SessionID:        input.SessionID,
+					Model:            effModel,
+					Provider:         effProvider,
+					ExtraEnv:         extraEnv,
+					ExtraArgs:        rolePolicy.ExtraArgs,
+					WritablePaths:    rolePolicy.WritablePaths,
+					EnforceScope:     rolePolicy.EnforceScope,
+					ExtraRWPaths:     extraRWPaths,
+					ExtraROExecPaths: extraROExecPaths,
 				})
 				if prepErr != nil {
 					if bridge != nil {
