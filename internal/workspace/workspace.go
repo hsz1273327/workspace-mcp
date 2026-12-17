@@ -285,6 +285,10 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 			return nil
 		}
 
+		if d.IsDir() && (name == ".git" || name == "node_modules" || name == "vendor" || name == ".venv") {
+			return filepath.SkipDir
+		}
+
 		if len(entries) >= maxEntries {
 			truncated = true
 			return stopErr
@@ -307,13 +311,8 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 			Size: size,
 		})
 
-		if d.IsDir() {
-			if depth >= maxDepth {
-				return filepath.SkipDir
-			}
-			if name == ".git" || name == "node_modules" || name == "vendor" || name == ".venv" {
-				return filepath.SkipDir
-			}
+		if d.IsDir() && depth >= maxDepth {
+			return filepath.SkipDir
 		}
 		return nil
 	})

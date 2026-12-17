@@ -838,24 +838,23 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	if !m.controlPolicy.isCLIAllowed(trimmedCLI) {
 		return nil, errControlCLINotAllowed(cli)
 	}
-	switch trimmedCLI {
-	case "git":
-		if err := m.controlPolicy.validateGitArgs(args); err != nil {
-			return nil, err
-		}
-	case "gh":
-		if err := m.controlPolicy.validateGHArgs(args); err != nil {
-			return nil, err
-		}
-	case "tea":
-		if err := m.controlPolicy.validateTeaArgs(args); err != nil {
-			return nil, err
-		}
-	}
-
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
 		return nil, err
+	}
+	switch trimmedCLI {
+	case "git":
+		if err := m.controlPolicy.validateGitArgsInDir(args, resolvedDir); err != nil {
+			return nil, err
+		}
+	case "gh":
+		if err := m.controlPolicy.validateGHArgsInDir(args, resolvedDir); err != nil {
+			return nil, err
+		}
+	case "tea":
+		if err := m.controlPolicy.validateTeaArgsInDir(args, resolvedDir); err != nil {
+			return nil, err
+		}
 	}
 	project, err = m.resolveCanonicalProject(project, workDir, resolvedDir)
 	if err != nil {

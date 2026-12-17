@@ -1123,18 +1123,22 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
 				return
 			}
-			// Verify task exists and is visible to this client without copying full output.
-			pollRes, err := deps.Tasks.TailBG(taskID, 1)
-			if err != nil {
-				writeJSONError(w, http.StatusNotFound, err.Error())
-				return
-			}
-			if !taskVisibleToClient(authz, clientID, pollRes.Task.Project) {
-				writeJSONError(w, http.StatusForbidden, "access denied for task project")
-				return
-			}
-			killed, killErr := deps.Tasks.KillBG(taskID)
+			errAccessDenied := errors.New("access denied for task project")
+			killed, killErr := deps.Tasks.KillBGAuthorized(taskID, func(project string) error {
+				if !taskVisibleToClient(authz, clientID, project) {
+					return errAccessDenied
+				}
+				return nil
+			})
 			if killErr != nil {
+				if errors.Is(killErr, errAccessDenied) {
+					writeJSONError(w, http.StatusForbidden, errAccessDenied.Error())
+					return
+				}
+				if strings.Contains(strings.ToLower(killErr.Error()), "not found") {
+					writeJSONError(w, http.StatusNotFound, killErr.Error())
+					return
+				}
 				writeJSONError(w, http.StatusInternalServerError, killErr.Error())
 				return
 			}

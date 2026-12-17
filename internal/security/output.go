@@ -71,7 +71,7 @@ func (p *OutputProcessor) AddExactRedactEnvNames(names ...string) {
 	p.redactMu.Unlock()
 }
 
-// AddRedactValues registers exact secret values (at least 6 bytes long) to scrub
+// AddRedactValues registers exact non-empty secret values to scrub
 // from tool outputs and persisted task logs. It is safe for concurrent use.
 func (p *OutputProcessor) AddRedactValues(values ...string) {
 	if p == nil {
@@ -87,7 +87,7 @@ func (p *OutputProcessor) AddRedactValues(values ...string) {
 		existing[v] = struct{}{}
 	}
 	for _, value := range values {
-		if len(value) < 6 {
+		if value == "" {
 			continue
 		}
 		if _, ok := existing[value]; ok {
