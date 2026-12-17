@@ -3,6 +3,7 @@ package task
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -242,6 +243,9 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 		activeSubcmd = subcmd
 		beforeSubcommand = false
 	}
+	if err := validateCLIFilePathFlags("git", args); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -309,6 +313,9 @@ func (p *compiledControlCLIPolicy) validateGHArgs(args []string) error {
 		if len(positionals) >= 2 {
 			break
 		}
+	}
+	if err := validateCLIFilePathFlags("gh", args); err != nil {
+		return err
 	}
 	if len(positionals) == 0 {
 		return nil
@@ -404,6 +411,116 @@ func (p *compiledControlCLIPolicy) validateTeaArgs(args []string) error {
 			return fmt.Errorf("tea subcommand %q is permanently denied in run_control_cli (%s)", cmd1, reason)
 		}
 		break
+	}
+	if err := validateCLIFilePathFlags("tea", args); err != nil {
+		return err
+	}
+	return nil
+}
+
+func isOutsideWorkspaceFilePath(raw string) bool {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return false
+	}
+	if strings.HasPrefix(v, "@") {
+		v = strings.TrimSpace(v[1:])
+	}
+	if v == "" || v == "-" {
+		return false
+	}
+	if filepath.IsAbs(v) || strings.HasPrefix(v, "~") {
+		return true
+	}
+	clean := filepath.ToSlash(filepath.Clean(v))
+	return clean == ".." || strings.HasPrefix(clean, "../")
+}
+
+func validateCLIFilePathFlags(cli string, args []string) error {
+	checkVal := func(flagName, val string) error {
+		if isOutsideWorkspaceFilePath(val) {
+			return fmt.Errorf("%s flag %s must not reference a path outside the repository workspace (%q)", cli, flagName, val)
+		}
+		return nil
+	}
+	fileFlags := map[string]bool{
+		"-F": true, "--file": true, "--body-file": true, "--input": true,
+		"--template": true, "-t": true, "--description-file": true,
+		"--output": true, "-o": true,
+	}
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		flagName, eqVal, hasEq := strings.Cut(arg, "=")
+		if cli == "git" && (flagName == "-t" || flagName == "--file" || flagName == "-F" || flagName == "--template") {
+			val := eqVal
+			if !hasEq && i+1 < len(args) {
+				val = args[i+1]
+				i++
+			}
+			if err := checkVal(flagName, val); err != nil {
+				return err
+			}
+			continue
+		}
+		if cli == "gh" || cli == "tea" {
+			if fileFlags[flagName] {
+				val := eqVal
+				if !hasEq && i+1 < len(args) {
+					val = args[i+1]
+					i++
+				}
+				// For gh api -F key=@/path, extract the value after =@.
+				if _, atPath, ok := strings.Cut(val, "=@"); ok {
+					val = "@" + atPath
+				}
+				if err := checkVal(flagName, val); err != nil {
+					return err
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "-F") && len(arg) > 2 {
+				val := arg[2:]
+				if _, atPath, ok := strings.Cut(val, "=@"); ok {
+					val = "@" + atPath
+				}
+				if err := checkVal("-F", val); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	// Reject positional outside-workspace paths on gh release create/upload and gh repo clone destination.
+	if cli == "gh" {
+		var pos []string
+		for _, raw := range args {
+			arg := strings.TrimSpace(raw)
+			if arg == "--" {
+				break
+			}
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+			pos = append(pos, arg)
+		}
+		if len(pos) >= 3 && strings.EqualFold(pos[0], "release") && (strings.EqualFold(pos[1], "create") || strings.EqualFold(pos[1], "upload")) {
+			for _, asset := range pos[3:] {
+				assetPath, _, _ := strings.Cut(asset, "#")
+				if isOutsideWorkspaceFilePath(assetPath) {
+					return fmt.Errorf("gh release %s asset path must not be outside the repository workspace (%q)", pos[1], assetPath)
+				}
+			}
+		}
+		if len(pos) >= 4 && strings.EqualFold(pos[0], "repo") && strings.EqualFold(pos[1], "clone") {
+			if isOutsideWorkspaceFilePath(pos[3]) {
+				return fmt.Errorf("gh repo clone destination must not be outside the repository workspace (%q)", pos[3])
+			}
+		}
 	}
 	return nil
 }

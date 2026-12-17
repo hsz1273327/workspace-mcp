@@ -937,26 +937,49 @@ func resolveMountHostPath(source, workspaceFolder string) (string, error) {
 // evalSymlinksBestEffort resolves symlinks in the longest existing prefix of path
 // so non-existent bind-mount targets can still be checked for containment.
 func evalSymlinksBestEffort(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
-	}
-	prefix := path
-	var suffix []string
-	for {
-		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
-			for i := len(suffix) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, suffix[i])
-			}
+	cur := filepath.Clean(path)
+	const maxHops = 40
+	for hop := 0; hop < maxHops; hop++ {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
 			return resolved
 		}
-		parent := filepath.Dir(prefix)
-		if parent == prefix {
-			break
+		prefix := cur
+		var suffix []string
+		followedSymlink := false
+		for {
+			if info, lerr := os.Lstat(prefix); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+				target, rerr := os.Readlink(prefix)
+				if rerr != nil {
+					return cur
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(prefix), target)
+				}
+				for i := len(suffix) - 1; i >= 0; i-- {
+					target = filepath.Join(target, suffix[i])
+				}
+				cur = filepath.Clean(target)
+				followedSymlink = true
+				break
+			}
+			if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+				for i := len(suffix) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, suffix[i])
+				}
+				return resolved
+			}
+			parent := filepath.Dir(prefix)
+			if parent == prefix {
+				break
+			}
+			suffix = append(suffix, filepath.Base(prefix))
+			prefix = parent
 		}
-		suffix = append(suffix, filepath.Base(prefix))
-		prefix = parent
+		if !followedSymlink {
+			return cur
+		}
 	}
-	return path
+	return cur
 }
 
 // stripJSONC removes // line comments, /* ... */ block comments, and trailing

@@ -154,12 +154,16 @@ func isGitCommitCommand(args []string) (bool, []string) {
 			return false, nil
 		}
 		subArgs := args[i+1:]
-		for _, sa := range subArgs {
+		for j := 0; j < len(subArgs); j++ {
+			sa := subArgs[j]
 			if sa == "--" {
 				break
 			}
 			if sa == "--help" || sa == "-h" || sa == "--dry-run" {
 				return false, nil
+			}
+			if strings.HasPrefix(sa, "-") && !strings.Contains(sa, "=") && commitOptionConsumesNextArg(sa) {
+				j++ // skip the option value so `-m --help` / `-m --dry-run` cannot bypass commit policy
 			}
 		}
 		return true, subArgs
@@ -373,6 +377,25 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 		return "", revErr
 	}
 	return strings.TrimSpace(string(revOut)), nil
+}
+
+func commitOptionConsumesNextArg(arg string) bool {
+	switch arg {
+	case "-m", "--message",
+		"-F", "--file",
+		"-t", "--template",
+		"-C", "--reuse-message",
+		"-c", "--reedit-message",
+		"--fixup", "--squash",
+		"--author", "--date",
+		"--cleanup", "--trailer",
+		"--pathspec-from-file",
+		"-u", "--untracked-files",
+		"-S", "--gpg-sign":
+		return true
+	default:
+		return false
+	}
 }
 
 func commitHasAllFlag(commitArgs []string) bool {

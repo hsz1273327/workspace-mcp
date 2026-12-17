@@ -1418,8 +1418,10 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	var waitErr error
 	timedOut := false
 	cleanedUp := false
+	leaderReaped := false
 	select {
 	case waitErr = <-waitDone:
+		leaderReaped = true
 	case <-taskCtx.Done():
 		timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		killProcessGroup(bt.cmd)
@@ -1431,6 +1433,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			cleanedUp = true
 		}
 		waitErr = <-waitDone
+		leaderReaped = true
 	}
 
 	bt.mu.Lock()
@@ -1440,7 +1443,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if !timedOut {
 			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		}
-		killProcessGroup(bt.cmd)
+		if !leaderReaped {
+			killProcessGroup(bt.cmd)
+		}
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}

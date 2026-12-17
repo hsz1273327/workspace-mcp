@@ -723,7 +723,26 @@ func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHel
 	finalArgs := safeSubArgs
 	cmdEnv := baseEnv
 	if gitHelper != nil {
-		cmdEnv, finalArgs = gitHelper.PrepareGitCommand(baseEnv, safeSubArgs)
+		if hostHelper, ok := gitHelper.(interface {
+			PrepareGitCommandForHost(host string, baseEnv []string, args []string) ([]string, []string)
+		}); ok {
+			host := ""
+			baseDir := dir
+			if parentRepo := linkedWorktreeMainRepo(dir); parentRepo != "" {
+				baseDir = parentRepo
+			}
+			if e.workspaceRoot != "" && baseDir != "" {
+				if rel, err := filepath.Rel(filepath.Clean(e.workspaceRoot), filepath.Clean(baseDir)); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					parts := strings.Split(filepath.ToSlash(rel), "/")
+					if len(parts) >= 3 {
+						host = parts[0]
+					}
+				}
+			}
+			cmdEnv, finalArgs = hostHelper.PrepareGitCommandForHost(host, baseEnv, safeSubArgs)
+		} else {
+			cmdEnv, finalArgs = gitHelper.PrepareGitCommand(baseEnv, safeSubArgs)
+		}
 	}
 	// Prepend hardened control-plane git flags and scope safe.directory to dir (plus parent repo if linked worktree).
 	withSafe := make([]string, 0, len(finalArgs)+20)

@@ -425,7 +425,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			cmdEnv = append(cmdEnv, k+"="+e.apiKeyVals[k])
 		}
 
-		releaseFn := func() {}
+		var releaseFn func()
 		var cmd *exec.Cmd
 		if req.Mode == ModeReview {
 			// Confine direct-runtime review subagents to read-only access on workDir
@@ -514,9 +514,56 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("prepare landlock sandbox for role-scoped dispatch: %w", prepErr)
 			}
 		} else {
-			cmd = exec.CommandContext(ctx, e.binary, piArgs...)
-			cmd.Dir = workDir
-			cmd.Env = append(cmdEnv, req.ExtraEnv...)
+			repoRoot := repoRootForWorkDir(e.workspaceRoot, workDir)
+			dispatchTmpDir, mkErr := os.MkdirTemp("", "workspace-mcp-dispatch-tmp-*")
+			if mkErr != nil {
+				return nil, fmt.Errorf("create direct dispatch temp dir: %w", mkErr)
+			}
+			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
+			cmdEnv = append(cmdEnv, "HOME="+dispatchTmpDir)
+
+			var rwDirs []string
+			for _, extraRW := range req.ExtraRWPaths {
+				if trimmed := strings.TrimSpace(extraRW); trimmed != "" {
+					rwDirs = append(rwDirs, trimmed)
+				}
+			}
+			if sd := e.dispatchSessionDir(workDir); sd != "" {
+				if mkErr := os.MkdirAll(sd, 0o700); mkErr != nil {
+					releaseFn()
+					return nil, fmt.Errorf("create subagent session_dir %q: %w", sd, mkErr)
+				}
+				rwDirs = append(rwDirs, sd)
+			}
+			var extraRO []string
+			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
+				extraRO = append(extraRO, nodePath)
+			}
+			for _, extraROExec := range req.ExtraROExecPaths {
+				if trimmed := strings.TrimSpace(extraROExec); trimmed != "" {
+					extraRO = append(extraRO, trimmed)
+				}
+			}
+			var prepErr error
+			cmd, prepErr = security.PrepareLandlockCommand(ctx, security.LandlockCommandRequest{
+				Config: security.SandboxConfig{
+					Mode:         security.SandboxAuto,
+					ExtraROPaths: extraRO,
+					ExtraRWPaths: rwDirs,
+				},
+				RepoRoot:       repoRoot,
+				WorkDir:        workDir,
+				TempDir:        dispatchTmpDir,
+				Command:        e.binary,
+				Args:           piArgs,
+				Env:            append(cmdEnv, req.ExtraEnv...),
+				ReadOnlyRepo:   false,
+				DisallowRWExec: true,
+			})
+			if prepErr != nil {
+				releaseFn()
+				return nil, fmt.Errorf("prepare landlock sandbox for direct dispatch: %w", prepErr)
+			}
 		}
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		configureCmdGroup(cmd)

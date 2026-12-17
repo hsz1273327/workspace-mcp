@@ -131,6 +131,14 @@ func (m *Manager) PrepareGitCommand(baseEnv []string, args []string) ([]string, 
 	return m.controlCredentials().PrepareCommand("git", baseEnv, args)
 }
 
+// PrepareGitCommandForHost prepares a control-plane git command using per-host credentials.
+func (m *Manager) PrepareGitCommandForHost(host string, baseEnv []string, args []string) ([]string, []string) {
+	if m == nil {
+		return baseEnv, args
+	}
+	return m.controlCredentials().PrepareCommandForHost("git", host, baseEnv, args)
+}
+
 // RedactControlSecrets implements subagent.GitCommandHelper using control-plane credentials.
 func (m *Manager) RedactControlSecrets(raw []byte) []byte {
 	if m == nil {
