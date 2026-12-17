@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -77,6 +78,7 @@ func TestBuildCommandLandlockSpecRejectsSymlinkExtraRW(t *testing.T) {
 	}{
 		{name: "escaping_symlink", path: escapeLink, forbidden: []string{escapeLink, outside}},
 		{name: "internal_symlink", path: internalLink, forbidden: []string{internalLink, realDir}},
+		{name: "dangling_intermediate_symlink", path: filepath.Join(escapeLink, "nonexistent"), forbidden: []string{filepath.Join(escapeLink, "nonexistent"), escapeLink, outside}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spec := buildCommandLandlockSpec("/bin/sh", LandlockCommandRequest{
@@ -98,5 +100,34 @@ func TestBuildCommandLandlockSpecRejectsSymlinkExtraRW(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestValidateGitRepositoryConfigRejectsFIFO(t *testing.T) {
+	repo := t.TempDir()
+	gitDir := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(gitDir, "config")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- ValidateRepoGitConfig(repo)
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected ValidateGitRepositoryConfig to reject FIFO .git/config")
+		}
+		if !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file rejection error, got: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ValidateGitRepositoryConfig blocked on FIFO .git/config")
 	}
 }

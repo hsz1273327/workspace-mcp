@@ -246,3 +246,46 @@ func TestDeriveLandlockRWDirsRejectsEscapingSymlinks(t *testing.T) {
 		t.Fatalf("expected only %q (symlinks rejected), got: %v", want, dirs)
 	}
 }
+
+func TestEnforceWritePolicyRestoresWorktreeConfigAndAlternates(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git", "objects", "info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origWorktreeCfg := "[core]\n\tbare = false\n"
+	wtCfgPath := filepath.Join(repo, ".git", "config.worktree")
+	altPath := filepath.Join(repo, ".git", "objects", "info", "alternates")
+	if err := os.WriteFile(wtCfgPath, []byte(origWorktreeCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+
+	// Tamper with .git/config.worktree and plant .git/objects/info/alternates.
+	if err := os.WriteFile(wtCfgPath, []byte("[core]\n\tfsmonitor = evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(altPath, []byte("/tmp/evil-objects\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err != nil {
+		t.Fatalf("EnforceWritePolicy: %v", err)
+	}
+	if !audit.PolicyViolation {
+		t.Fatalf("expected PolicyViolation=true, got %+v", audit)
+	}
+	if got, _ := os.ReadFile(wtCfgPath); string(got) != origWorktreeCfg {
+		t.Fatalf(".git/config.worktree was not restored: %q", string(got))
+	}
+	if _, err := os.Stat(altPath); !os.IsNotExist(err) {
+		t.Fatalf("planted .git/objects/info/alternates was not removed: err=%v", err)
+	}
+}

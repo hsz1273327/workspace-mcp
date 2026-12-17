@@ -533,6 +533,11 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dest); err != nil {
 					return nil, nil, err
 				}
+				releaseWrite, lockErr := deps.Tasks.BeginRepoWriteActivity(in.Dest)
+				if lockErr != nil {
+					return nil, nil, lockErr
+				}
+				defer releaseWrite()
 				res, err := deps.Workspace.ImportAssetFromShared(inboxDir, outboxDir, in.Source, in.Dest, maxImportBytes, in.Overwrite)
 				if err != nil {
 					return nil, nil, err

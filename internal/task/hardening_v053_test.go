@@ -338,3 +338,108 @@ func TestWatchBGTaskCleansUpDevContainerExecOnNormalExit(t *testing.T) {
 		t.Fatalf("expected watchBGTask to clean up DevContainer exec once on normal exit (%q), got: %v", want, cleaned)
 	}
 }
+
+func TestAcquireImplicitLifecycleExemptsPendingOwnBGTask(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	mgr := NewManager(guard, router, nil, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     30 * time.Second,
+		MaxBGTasks:         4,
+		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
+	})
+
+	// Reserve an uncommitted BG slot for "sub-pending-1" (simulating the window between
+	// cmd.Start() and commitBG() while the bridge is already accepting requests).
+	commit, abort, err := mgr.reserveBGSlotWithID("sub-pending-1", repoRoot, nil)
+	if err != nil {
+		t.Fatalf("reserveBGSlotWithID: %v", err)
+	}
+	_ = commit
+	defer abort()
+
+	release, err := mgr.acquireImplicitLifecycle(repoRoot, 1, 0, "sub-pending-1")
+	if err != nil {
+		t.Fatalf("expected acquireImplicitLifecycle to exempt owning pending BG task, got: %v", err)
+	}
+	release()
+
+	if _, err := mgr.acquireImplicitLifecycle(repoRoot, 1, 0, "sub-other"); err == nil || !strings.Contains(err.Error(), "other commands are active") {
+		t.Fatalf("expected acquireImplicitLifecycle to reject unrelated pending BG task, got: %v", err)
+	}
+}
+
+func TestConcurrentScopedDispatchWriteActivitySyncAndExternalBGRace(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	mgr := NewManager(guard, router, nil, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     30 * time.Second,
+		MaxBGTasks:         8,
+		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
+	})
+	t.Cleanup(mgr.Shutdown)
+
+	const workers = 4
+	const iters = 15
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if rel, err := mgr.BeginScopedDispatch(repoRoot); err == nil {
+					rel()
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if rel, err := mgr.BeginRepoWriteActivity("github.com/acme/demo"); err == nil {
+					rel()
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if rel, busy, err := mgr.reserveSyncSlot(repoRoot); err == nil && !busy && rel != nil {
+					rel()
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if commit, abort, err := mgr.reserveBGSlotWithID("", repoRoot, nil); err == nil {
+					_ = commit
+					abort()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	if len(mgr.activeScopedDispatch) != 0 || len(mgr.activeSync) != 0 || len(mgr.activeLifecycle) != 0 || len(mgr.pendingBGRoots) != 0 || len(mgr.pendingBGTaskRoots) != 0 {
+		t.Fatalf("expected all coordination maps empty after concurrent race, got scoped=%v sync=%v lifecycle=%v pending=%v pendingIDs=%v", mgr.activeScopedDispatch, mgr.activeSync, mgr.activeLifecycle, mgr.pendingBGRoots, mgr.pendingBGTaskRoots)
+	}
+}

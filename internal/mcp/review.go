@@ -179,9 +179,11 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if _, statErr := os.Stat(repoRoot); statErr != nil {
 			return nil, nil, fmt.Errorf("repository %q is not present locally: %w", projectID, statErr)
 		}
-		if deps.Tasks != nil && deps.Tasks.IsScopedDispatchActive(repoRoot) {
-			return nil, nil, fmt.Errorf("cannot start code review for %q while a role-scoped subagent dispatch is active", projectID)
+		releasePrep, lockErr := deps.Tasks.BeginRepoWriteActivity(projectID)
+		if lockErr != nil {
+			return nil, nil, lockErr
 		}
+		defer releasePrep()
 
 		prepReview, err := deps.Subagent.PrepareReview(ctx, subagent.ReviewPrepareOptions{
 			Mode:     input.Mode,
@@ -392,6 +394,12 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		} else if strings.TrimSpace(req.BaseRef) == "" && strings.TrimSpace(req.HeadRef) == "" {
 			shouldFetch = false
 		}
+		releaseReview, lockErr := deps.Tasks.BeginRepoWriteActivity(projectID)
+		if lockErr != nil {
+			writeReviewError(w, deps, http.StatusConflict, "repository is busy with a scoped dispatch or lifecycle operation", lockErr)
+			return
+		}
+		defer releaseReview()
 
 		prepReview, err := deps.Subagent.PrepareReview(r.Context(), subagent.ReviewPrepareOptions{
 			Mode:     req.Mode,

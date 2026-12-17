@@ -108,6 +108,7 @@ type Manager struct {
 	activeReviewWorktrees map[string]int
 	pendingBG             int
 	pendingBGRoots        map[string]int
+	pendingBGTaskRoots    map[string]string
 	syncCancels           map[uint64]context.CancelFunc
 	notifier              notify.Notifier
 	shuttingDown          bool
@@ -421,6 +422,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		activeScopedDispatch:  make(map[string]int),
 		activeReviewWorktrees: make(map[string]int),
 		pendingBGRoots:        make(map[string]int),
+		pendingBGTaskRoots:    make(map[string]string),
 		syncCancels:           make(map[uint64]context.CancelFunc),
 	}
 }
@@ -2044,7 +2046,12 @@ func (m *Manager) TailBG(id string, maxBytes int) (*PollResult, error) {
 // commit re-checks m.shuttingDown in the same critical section and terminates the
 // child process group if Shutdown() raced with task startup.
 func (m *Manager) reserveBGSlot(repoRoot string, extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
+	return m.reserveBGSlotWithID("", repoRoot, extraCheckLocked)
+}
+
+func (m *Manager) reserveBGSlotWithID(taskID, repoRoot string, extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
+	trimmedTaskID := strings.TrimSpace(taskID)
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
@@ -2074,6 +2081,12 @@ func (m *Manager) reserveBGSlot(repoRoot string, extraCheckLocked func() error) 
 			m.pendingBGRoots = make(map[string]int)
 		}
 		m.pendingBGRoots[trimmedRoot]++
+		if trimmedTaskID != "" {
+			if m.pendingBGTaskRoots == nil {
+				m.pendingBGTaskRoots = make(map[string]string)
+			}
+			m.pendingBGTaskRoots[trimmedTaskID] = trimmedRoot
+		}
 	}
 	m.mu.Unlock()
 
@@ -2085,6 +2098,9 @@ func (m *Manager) reserveBGSlot(repoRoot string, extraCheckLocked func() error) 
 				m.pendingBGRoots[trimmedRoot]--
 				if m.pendingBGRoots[trimmedRoot] <= 0 {
 					delete(m.pendingBGRoots, trimmedRoot)
+				}
+				if trimmedTaskID != "" {
+					delete(m.pendingBGTaskRoots, trimmedTaskID)
 				}
 			}
 			settled = true
@@ -2341,7 +2357,11 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 		m.mu.Unlock()
 		return nil, fmt.Errorf("cannot start Dev Container for %q while another lifecycle operation is in progress", repoRoot)
 	}
-	if m.activeSync[repoRoot] > ownSyncCount || m.pendingBGRoots[repoRoot] > ownPendingBGCount {
+	effectivePending := m.pendingBGRoots[repoRoot]
+	if exemptBGTaskID != "" && m.pendingBGTaskRoots[exemptBGTaskID] == repoRoot && effectivePending > 0 {
+		effectivePending--
+	}
+	if m.activeSync[repoRoot] > ownSyncCount || effectivePending > ownPendingBGCount {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while other commands are active on the repository; wait for active commands to finish or call devcontainer_control(action=\"up\")", repoRoot)
 	}

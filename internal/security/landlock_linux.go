@@ -286,16 +286,46 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		// repo-controlled symlink can never widen Landlock RW access onto host paths.
 		cleanExtra := filepath.Clean(trimmed)
 		if cleanRepoRoot != "" && strings.HasPrefix(cleanExtra, cleanRepoRoot+string(filepath.Separator)) {
-			if linfo, lerr := os.Lstat(cleanExtra); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			rel, relErr := filepath.Rel(cleanRepoRoot, cleanExtra)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				slog.Warn("refusing repo-internal path outside repo root in Landlock extra_rw_paths", "path", cleanExtra)
+				continue
+			}
+			cur := cleanRepoRoot
+			deepestExisting := cleanRepoRoot
+			hasSymlink := false
+			for _, part := range strings.Split(rel, string(filepath.Separator)) {
+				if part == "" || part == "." {
+					continue
+				}
+				cur = filepath.Join(cur, part)
+				linfo, lerr := os.Lstat(cur)
+				if lerr != nil {
+					if os.IsNotExist(lerr) {
+						break
+					}
+					hasSymlink = true
+					break
+				}
+				if linfo.Mode()&os.ModeSymlink != 0 {
+					hasSymlink = true
+					break
+				}
+				deepestExisting = cur
+			}
+			if hasSymlink {
 				slog.Warn("refusing repo-internal symlink in Landlock extra_rw_paths", "path", cleanExtra)
 				continue
 			}
-			if realExtra, evalErr := filepath.EvalSymlinks(cleanExtra); evalErr == nil {
-				realExtra = filepath.Clean(realExtra)
-				if realExtra != realRepoRoot && !strings.HasPrefix(realExtra, realRepoRoot+string(filepath.Separator)) {
-					slog.Warn("refusing repo-internal path resolving outside repo root in Landlock extra_rw_paths", "path", cleanExtra, "resolved", realExtra)
-					continue
-				}
+			realDeep, evalErr := filepath.EvalSymlinks(deepestExisting)
+			if evalErr != nil {
+				slog.Warn("refusing unresolvable repo-internal path in Landlock extra_rw_paths", "path", cleanExtra, "error", evalErr)
+				continue
+			}
+			realDeep = filepath.Clean(realDeep)
+			if realDeep != realRepoRoot && !strings.HasPrefix(realDeep, realRepoRoot+string(filepath.Separator)) {
+				slog.Warn("refusing repo-internal path resolving outside repo root in Landlock extra_rw_paths", "path", cleanExtra, "resolved", realDeep)
+				continue
 			}
 		}
 		if _, statErr := os.Stat(trimmed); statErr != nil && os.IsNotExist(statErr) {

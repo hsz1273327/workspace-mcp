@@ -325,6 +325,20 @@ func existingPaths(paths ...string) []string {
 }
 
 func scanGitConfigFile(cfgPath string) error {
+	linfo, err := os.Lstat(cfgPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat repository git config %q: %w", cfgPath, err)
+	}
+	if !linfo.Mode().IsRegular() {
+		slog.Warn("blocked control-plane git execution: repository git config is not a regular file",
+			"config_path", cfgPath,
+			"mode", linfo.Mode().String(),
+		)
+		return fmt.Errorf("refusing control-plane git execution: repository config %q is not a regular file", cfgPath)
+	}
 	f, err := os.Open(cfgPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -337,6 +351,9 @@ func scanGitConfigFile(cfgPath string) error {
 	info, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("stat repository git config %q: %w", cfgPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing control-plane git execution: repository config %q is not a regular file", cfgPath)
 	}
 	if info.Size() > maxGitConfigScanBytes {
 		slog.Warn("blocked control-plane git execution: repository .git/config exceeds size limit",

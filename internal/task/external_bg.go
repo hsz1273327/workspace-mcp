@@ -147,8 +147,13 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		return nil, errors.New("external background task prepare callback is required")
 	}
 
+	prefix := strings.TrimSpace(opts.IDPrefix)
+	if prefix == "" {
+		prefix = "bg"
+	}
+	id := fmt.Sprintf("%s-%d", prefix, m.seq.Add(1))
 	repoRoot := strings.TrimSpace(opts.RepoRoot)
-	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
+	commitBG, releaseBG, err := m.reserveBGSlotWithID(id, repoRoot, func() error {
 		if repoRoot == "" {
 			return nil
 		}
@@ -180,11 +185,6 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		effTimeout = m.limits.MaxBGTimeout
 	}
 
-	prefix := strings.TrimSpace(opts.IDPrefix)
-	if prefix == "" {
-		prefix = "bg"
-	}
-	id := fmt.Sprintf("%s-%d", prefix, m.seq.Add(1))
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
 	taskCtx = context.WithValue(taskCtx, externalBGTaskIDContextKey{}, id)
 

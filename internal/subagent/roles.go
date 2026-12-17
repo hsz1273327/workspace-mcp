@@ -296,7 +296,7 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 		return nil
 	}
 
-	for _, meta := range []string{".git/config", ".git/HEAD", ".git/index", ".git/packed-refs"} {
+	for _, meta := range []string{".git/config", ".git/config.worktree", ".git/HEAD", ".git/index", ".git/packed-refs", ".git/objects/info/alternates"} {
 		if err := captureSingle(meta); err != nil {
 			return err
 		}
