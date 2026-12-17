@@ -78,6 +78,7 @@ type landlockExecSpec struct {
 	TargetBinary    string   `json:"target_binary"`
 	RWPaths         []string `json:"rw_paths"`
 	OptionalRWPaths []string `json:"optional_rw_paths,omitempty"`
+	ROPaths         []string `json:"ro_paths,omitempty"`
 	ROExecPaths     []string `json:"ro_exec_paths"`
 	DevRWFiles      []string `json:"dev_rw_files"`
 	AllowRWExec     bool     `json:"allow_rw_exec,omitempty"`

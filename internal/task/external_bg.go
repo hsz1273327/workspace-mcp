@@ -20,18 +20,19 @@ import (
 // review_code or dispatch_subagent run) with Manager's background task tracker so callers
 // can inspect it via poll_bg/wait_bg/kill_bg/list_bg and receive completion notifications.
 type ExternalBGOptions struct {
-	IDPrefix      string
-	Project       string
-	RepoRoot      string
-	WorkDir       string
-	CommandLabel  string
-	RuntimeMode   runtime.Mode
-	Timeout       time.Duration
-	Prepare       func(taskCtx context.Context) (*exec.Cmd, func(), error) // returns cmd, optional customCancel, err
-	Redact        func([]byte) []byte
-	RedactMaxLen  int
-	FormatSummary func([]byte) string
-	OnComplete    func(BGStatus)
+	IDPrefix                  string
+	Project                   string
+	RepoRoot                  string
+	WorkDir                   string
+	CommandLabel              string
+	RuntimeMode               runtime.Mode
+	Timeout                   time.Duration
+	AllowDuringScopedDispatch bool
+	Prepare                   func(taskCtx context.Context) (*exec.Cmd, func(), error) // returns cmd, optional customCancel, err
+	Redact                    func([]byte) []byte
+	RedactMaxLen              int
+	FormatSummary             func([]byte) string
+	OnComplete                func(BGStatus)
 }
 
 type redactingWriter struct {
@@ -136,12 +137,18 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 
 	repoRoot := strings.TrimSpace(opts.RepoRoot)
 	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
-		if repoRoot != "" && m.activeLifecycle[repoRoot] > 0 {
-			projectLabel := strings.TrimSpace(opts.Project)
-			if projectLabel == "" {
-				projectLabel = repoRoot
-			}
+		if repoRoot == "" {
+			return nil
+		}
+		projectLabel := strings.TrimSpace(opts.Project)
+		if projectLabel == "" {
+			projectLabel = repoRoot
+		}
+		if m.activeLifecycle[repoRoot] > 0 {
 			return fmt.Errorf("cannot start background task for %q while a Dev Container lifecycle operation is in progress", projectLabel)
+		}
+		if !opts.AllowDuringScopedDispatch && m.activeScopedDispatch[repoRoot] > 0 {
+			return fmt.Errorf("cannot start background task for %q while a role-scoped subagent dispatch is active", projectLabel)
 		}
 		return nil
 	})

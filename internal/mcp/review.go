@@ -179,6 +179,9 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if _, statErr := os.Stat(repoRoot); statErr != nil {
 			return nil, nil, fmt.Errorf("repository %q is not present locally: %w", projectID, statErr)
 		}
+		if deps.Tasks != nil && deps.Tasks.IsScopedDispatchActive(repoRoot) {
+			return nil, nil, fmt.Errorf("cannot start code review for %q while a role-scoped subagent dispatch is active", projectID)
+		}
 
 		prepReview, err := deps.Subagent.PrepareReview(ctx, subagent.ReviewPrepareOptions{
 			Mode:     input.Mode,

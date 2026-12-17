@@ -1,6 +1,7 @@
 package security
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +37,26 @@ func TestValidateRepoGitConfigBlocksUploadPackHookAndLocalRemotes(t *testing.T) 
 		{
 			name:      "ext helper remote url",
 			cfg:       "[remote \"origin\"]\n\turl = ext::sh -c id\n",
+			wantBlock: true,
+		},
+		{
+			name:      "arbitrary remote helper double-colon url",
+			cfg:       "[remote \"origin\"]\n\turl = foo::bar\n",
+			wantBlock: true,
+		},
+		{
+			name:      "fd remote helper url",
+			cfg:       "[remote \"origin\"]\n\turl = fd::17/foo\n",
+			wantBlock: true,
+		},
+		{
+			name:      "single-slash file scheme remote url",
+			cfg:       "[remote \"origin\"]\n\turl = file:/tmp/evil-repo\n",
+			wantBlock: true,
+		},
+		{
+			name:      "disallowed ftp scheme remote url",
+			cfg:       "[remote \"origin\"]\n\turl = ftp://example.com/repo.git\n",
 			wantBlock: true,
 		},
 		{
@@ -103,5 +124,50 @@ func TestSafeGitArgsAndEnvIncludeProtocolFileAndPackObjectsHook(t *testing.T) {
 	}
 	if !foundFile || !foundHook {
 		t.Fatalf("expected SafeGitEnvPairs to include protocol.file.allow=never and uploadpack.packObjectsHook=, got file=%v hook=%v", foundFile, foundHook)
+	}
+}
+
+func TestPathGuardAliasCollisionAfterInitFailClosed(t *testing.T) {
+	// Find two distinct canonical repo IDs with the exact same WorkspaceAlias.
+	seen := make(map[string]string, 8192)
+	var idA, idB, sharedAlias string
+	for i := 0; i < 200000; i++ {
+		cand := fmt.Sprintf("github.com/org%d/demo", i)
+		al := WorkspaceAlias(cand)
+		if prev, ok := seen[al]; ok && prev != cand {
+			idA, idB, sharedAlias = prev, cand, al
+			break
+		}
+		seen[al] = cand
+	}
+	if sharedAlias == "" {
+		t.Fatal("failed to find colliding workspace aliases")
+	}
+
+	wsRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsRoot, filepath.FromSlash(idA)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := NewPathGuard(wsRoot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Before collision, alias resolves cleanly to idA.
+	gotProj, err := guard.ResolveProject(sharedAlias)
+	if err != nil || gotProj != idA {
+		t.Fatalf("expected alias %q to resolve to %q before collision, got proj=%q err=%v", sharedAlias, idA, gotProj, err)
+	}
+	// Create colliding repository AFTER PathGuard initialization.
+	if err := os.MkdirAll(filepath.Join(wsRoot, filepath.FromSlash(idB)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !guard.IsAliasAmbiguous(sharedAlias) {
+		t.Fatalf("expected IsAliasAmbiguous(%q) to be true after runtime collision", sharedAlias)
+	}
+	if _, err := guard.ResolveProject(sharedAlias); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ResolveProject(%q) to fail closed on collision, got: %v", sharedAlias, err)
+	}
+	if _, err := guard.Resolve(sharedAlias); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected Resolve(%q) to fail closed on collision, got: %v", sharedAlias, err)
 	}
 }

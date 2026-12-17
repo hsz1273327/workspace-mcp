@@ -213,7 +213,15 @@ func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	captureGitMetadataSnapshot(root, repoRoot, files, symlinks)
+	checkCap := func() error {
+		if len(files)+len(symlinks)+len(dirs)+len(other) >= maxSnapshotFiles {
+			return fmt.Errorf("workspace exceeds role-policy snapshot limit (%d files); refusing to run scoped write enforcement without full coverage", maxSnapshotFiles)
+		}
+		return nil
+	}
+	if err := captureGitMetadataSnapshot(root, repoRoot, files, symlinks, checkCap); err != nil {
+		return nil, err
+	}
 	return &WorkspaceSnapshot{
 		repoRoot: repoRoot,
 		files:    files,
@@ -223,32 +231,59 @@ func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 	}, nil
 }
 
-func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string) {
-	captureSingle := func(rel string) {
+func hashFileInRoot(root *os.Root, rel string) ([32]byte, error) {
+	var zero [32]byte
+	f, err := root.Open(rel)
+	if err != nil {
+		return zero, err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return zero, err
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
+}
+
+func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, checkCap func() error) error {
+	captureSingle := func(rel string) error {
 		info, err := root.Lstat(rel)
 		if err != nil {
-			return
+			return nil
+		}
+		if checkCap != nil {
+			if err := checkCap(); err != nil {
+				return err
+			}
 		}
 		if info.Mode()&fs.ModeSymlink != 0 {
 			target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(rel)))
 			symlinks[rel] = target
-			return
+			return nil
 		}
 		if !info.Mode().IsRegular() {
-			return
+			return nil
 		}
 		if info.Size() > maxSnapshotFileBytes {
-			files[rel] = snapshotEntry{mode: info.Mode().Perm(), captured: false}
-			return
+			sum, _ := hashFileInRoot(root, rel)
+			files[rel] = snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}
+			return nil
 		}
 		f, openErr := root.Open(rel)
 		if openErr != nil {
-			return
+			return nil
 		}
 		data, readErr := io.ReadAll(io.LimitReader(f, maxSnapshotFileBytes+1))
 		_ = f.Close()
-		if readErr != nil || len(data) > maxSnapshotFileBytes {
-			return
+		if readErr != nil {
+			return nil
+		}
+		if len(data) > maxSnapshotFileBytes {
+			sum, _ := hashFileInRoot(root, rel)
+			files[rel] = snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}
+			return nil
 		}
 		files[rel] = snapshotEntry{
 			hash:     sha256.Sum256(data),
@@ -256,39 +291,52 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 			data:     data,
 			captured: true,
 		}
+		return nil
 	}
 
 	for _, meta := range []string{".git/config", ".git/HEAD", ".git/index", ".git/packed-refs"} {
-		captureSingle(meta)
+		if err := captureSingle(meta); err != nil {
+			return err
+		}
 	}
 
-	var walkGitSubtree func(relDir string)
-	walkGitSubtree = func(relDir string) {
+	var walkGitSubtree func(relDir string) error
+	walkGitSubtree = func(relDir string) error {
 		d, err := root.Open(relDir)
 		if err != nil {
-			return
+			return nil
 		}
 		entries, rdErr := d.ReadDir(-1)
 		_ = d.Close()
 		if rdErr != nil {
-			return
+			return nil
 		}
 		for _, e := range entries {
 			child := relDir + "/" + e.Name()
 			if e.Type()&fs.ModeSymlink != 0 {
-				captureSingle(child)
+				if err := captureSingle(child); err != nil {
+					return err
+				}
 				continue
 			}
 			if e.IsDir() {
-				walkGitSubtree(child)
+				if err := walkGitSubtree(child); err != nil {
+					return err
+				}
 				continue
 			}
-			captureSingle(child)
+			if err := captureSingle(child); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
 	for _, sub := range []string{".git/hooks", ".git/info", ".git/refs"} {
-		walkGitSubtree(sub)
+		if err := walkGitSubtree(sub); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode) error {
@@ -315,7 +363,7 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 
 	for _, entry := range entries {
 		name := entry.Name()
-		if len(out) >= maxSnapshotFiles {
+		if len(out)+len(symlinks)+len(dirs)+len(other) >= maxSnapshotFiles {
 			return fmt.Errorf("workspace exceeds role-policy snapshot limit (%d files); refusing to run scoped write enforcement without full coverage", maxSnapshotFiles)
 		}
 		rel := name
@@ -354,7 +402,8 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 			continue
 		}
 		if info.Size() > maxSnapshotFileBytes {
-			out[rel] = snapshotEntry{mode: info.Mode().Perm(), captured: false}
+			sum, _ := hashFileInRoot(root, rel)
+			out[rel] = snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}
 			continue
 		}
 		f, openErr := root.Open(rel)
@@ -363,7 +412,12 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 		}
 		data, readErr := io.ReadAll(io.LimitReader(f, maxSnapshotFileBytes+1))
 		_ = f.Close()
-		if readErr != nil || len(data) > maxSnapshotFileBytes {
+		if readErr != nil {
+			continue
+		}
+		if len(data) > maxSnapshotFileBytes {
+			sum, _ := hashFileInRoot(root, rel)
+			out[rel] = snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}
 			continue
 		}
 		out[rel] = snapshotEntry{
@@ -581,7 +635,12 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			perm = 0o755
 		}
 		if mkErr := root.Mkdir(rel, perm); mkErr == nil {
+			_ = root.Chmod(rel, perm)
 			recordRollback(rel)
+		} else if errors.Is(mkErr, os.ErrExist) {
+			if chErr := root.Chmod(rel, perm); chErr == nil {
+				recordRollback(rel)
+			}
 		}
 	}
 

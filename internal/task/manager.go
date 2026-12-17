@@ -634,6 +634,16 @@ func (m *Manager) BeginScopedDispatch(repoRoot string) (func(), error) {
 			m.mu.Unlock()
 			return nil, fmt.Errorf("cannot start role-scoped dispatch while commands are actively running in %q", repoRoot)
 		}
+		for _, bt := range m.tasks {
+			bt.mu.Lock()
+			status := bt.info.Status
+			repo := bt.repoRoot
+			bt.mu.Unlock()
+			if status == BGStatusRunning && repo == repoRoot {
+				m.mu.Unlock()
+				return nil, fmt.Errorf("cannot start role-scoped dispatch while background tasks are actively running in %q", repoRoot)
+			}
+		}
 		if m.activeScopedDispatch == nil {
 			m.activeScopedDispatch = make(map[string]int)
 		}
@@ -1389,7 +1399,11 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		}
 		if !cleanedUp && bt.info.RuntimeMode == runtime.ModeDevContainer {
 			m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
+			cleanedUp = true
 		}
+	}
+	if !cleanedUp && bt.info.RuntimeMode == runtime.ModeDevContainer {
+		m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
 	}
 
 	now := time.Now()

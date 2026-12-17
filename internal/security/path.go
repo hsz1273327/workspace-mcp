@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 )
 
 const (
@@ -24,11 +23,8 @@ const (
 // PathGuard confines all filesystem and working-directory operations inside a workspace root
 // organized under the canonical <host>/<owner>/<repo> directory layout.
 type PathGuard struct {
-	root             string
-	allowedProjects  []string
-	aliasMu          sync.RWMutex
-	aliasCache       map[string]string
-	ambiguousAliases map[string]struct{}
+	root            string
+	allowedProjects []string
 }
 
 // NewPathGuard constructs a PathGuard rooted at root, optionally restricted to allowedProjects.
@@ -64,10 +60,8 @@ func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 	}
 
 	return &PathGuard{
-		root:             resolvedRoot,
-		allowedProjects:  allowed,
-		aliasCache:       make(map[string]string),
-		ambiguousAliases: make(map[string]struct{}),
+		root:            resolvedRoot,
+		allowedProjects: allowed,
 	}, nil
 }
 
@@ -306,11 +300,6 @@ func (g *PathGuard) IsAliasAmbiguous(alias string) bool {
 
 func (g *PathGuard) lookupAlias(alias string) (string, bool, bool) {
 	fresh, ambiguous := g.scanAliases()
-	g.aliasMu.Lock()
-	g.aliasCache = fresh
-	g.ambiguousAliases = ambiguous
-	g.aliasMu.Unlock()
-
 	if _, amb := ambiguous[alias]; amb {
 		return "", true, false
 	}

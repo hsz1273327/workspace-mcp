@@ -94,6 +94,9 @@ const (
 		landlockAccessFSReadDir |
 		landlockAccessFSExecute
 
+	landlockRODirAccess uint64 = landlockAccessFSReadFile |
+		landlockAccessFSReadDir
+
 	landlockDevRWFileAccess uint64 = landlockAccessFSReadFile |
 		landlockAccessFSWriteFile |
 		landlockAccessFSTruncate
@@ -327,8 +330,13 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 			roExecPaths = appendResolved(roExecPaths, p)
 		}
 	}
+	var roPaths []string
 	if req.ReadOnlyRepo {
-		roExecPaths = appendResolved(roExecPaths, req.RepoRoot)
+		if req.DisallowRWExec {
+			roPaths = appendResolved(roPaths, req.RepoRoot)
+		} else {
+			roExecPaths = appendResolved(roExecPaths, req.RepoRoot)
+		}
 	}
 	roExecPaths = appendResolved(roExecPaths, targetBin)
 	for _, extra := range req.Config.ExtraROPaths {
@@ -339,6 +347,7 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		TargetBinary:    targetBin,
 		RWPaths:         dedupeStrings(rwPaths),
 		OptionalRWPaths: dedupeStrings(optionalRWPaths),
+		ROPaths:         dedupeStrings(roPaths),
 		ROExecPaths:     dedupeStrings(roExecPaths),
 		DevRWFiles:      []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
 		AllowRWExec:     !req.DisallowRWExec && strings.TrimSpace(req.Command) != "python3",
@@ -447,6 +456,11 @@ func applyLandlockRuleset(spec landlockExecSpec) error {
 			return fmt.Errorf("add optional RW rule for %q: %w", p, err)
 		}
 	}
+	for _, p := range spec.ROPaths {
+		if err := addLandlockPathRule(rulesetFd, p, landlockRODirAccess, handled, false); err != nil {
+			return fmt.Errorf("add RO-noexec rule for %q: %w", p, err)
+		}
+	}
 	for _, p := range spec.ROExecPaths {
 		if err := addLandlockPathRule(rulesetFd, p, landlockROExecDirAccess, handled, false); err != nil {
 			return fmt.Errorf("add RO rule for %q: %w", p, err)
@@ -471,22 +485,6 @@ func applyLandlockRuleset(spec landlockExecSpec) error {
 }
 
 func addLandlockPathRule(rulesetFd int, path string, desiredAccess, handled uint64, required bool) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) && !required {
-			return nil
-		}
-		return err
-	}
-
-	access := desiredAccess & handled
-	if !info.IsDir() {
-		access &= landlockFileCompatibleMask
-	}
-	if access == 0 {
-		return nil
-	}
-
 	fd, err := syscall.Open(path, oPath|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) && !required {
@@ -495,6 +493,19 @@ func addLandlockPathRule(rulesetFd int, path string, desiredAccess, handled uint
 		return err
 	}
 	defer func() { _ = syscall.Close(fd) }()
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return err
+	}
+
+	access := desiredAccess & handled
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFDIR {
+		access &= landlockFileCompatibleMask
+	}
+	if access == 0 {
+		return nil
+	}
 
 	rule := landlockPathBeneathAttr{
 		allowedAccess: access,

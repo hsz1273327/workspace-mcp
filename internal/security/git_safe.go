@@ -558,11 +558,11 @@ func isUnsafeRemoteURL(raw string) (string, bool) {
 		return "", false
 	}
 	lower := strings.ToLower(cleaned)
-	if strings.HasPrefix(lower, "ext::") {
-		return "repo-local remote url with ext:: helper can execute arbitrary commands", true
+	if strings.Contains(cleaned, "::") {
+		return "repo-local remote url with remote-helper (::) syntax can execute arbitrary helpers", true
 	}
-	if strings.HasPrefix(lower, "file://") {
-		return "repo-local remote url with file:// transport can execute local upload-pack hooks", true
+	if strings.HasPrefix(lower, "file:") {
+		return "repo-local remote url with file: transport can execute local upload-pack hooks", true
 	}
 	if strings.HasPrefix(lower, "https://") ||
 		strings.HasPrefix(lower, "http://") ||
@@ -570,14 +570,24 @@ func isUnsafeRemoteURL(raw string) (string, bool) {
 		strings.HasPrefix(lower, "git://") {
 		return "", false
 	}
+	if strings.Contains(cleaned, "://") {
+		return "repo-local remote url uses a disallowed transport scheme", true
+	}
 	if strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, ".") || strings.HasPrefix(cleaned, "~") || strings.Contains(cleaned, "\\") {
 		return "repo-local remote url pointing to a local filesystem path can trigger local git-upload-pack hooks", true
 	}
 	colonIdx := strings.IndexByte(cleaned, ':')
 	slashIdx := strings.IndexByte(cleaned, '/')
-	if colonIdx > 0 && (slashIdx < 0 || colonIdx < slashIdx) && !strings.Contains(cleaned, "://") {
-		// Standard SCP-style SSH remote (e.g. git@github.com:owner/repo.git).
-		return "", false
+	if colonIdx > 0 && (slashIdx < 0 || colonIdx < slashIdx) {
+		hostPart := cleaned[:colonIdx]
+		pathPart := cleaned[colonIdx+1:]
+		if pathPart != "" &&
+			!strings.HasPrefix(hostPart, "-") &&
+			!strings.ContainsAny(hostPart, " \t") &&
+			(strings.Contains(hostPart, "@") || strings.Contains(hostPart, ".")) {
+			// Standard SCP-style SSH remote (e.g. git@github.com:owner/repo.git or github.com:owner/repo.git).
+			return "", false
+		}
 	}
 	return "repo-local remote url uses a disallowed or local transport", true
 }

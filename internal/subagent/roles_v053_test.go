@@ -1,6 +1,7 @@
 package subagent
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -94,5 +95,96 @@ func TestDeriveLandlockRWDirsDoesNotWidenConcreteFileToRepoRoot(t *testing.T) {
 	dirs := DeriveLandlockRWDirs(repo, []string{"README.md"})
 	if len(dirs) != 1 || dirs[0] != readme {
 		t.Fatalf("expected concrete file %q (not repoRoot %q), got: %v", readme, repo, dirs)
+	}
+}
+
+func TestEnforceWritePolicyRestoresDeletedNonEmptyDirMode(t *testing.T) {
+	repo := t.TempDir()
+	secretDir := filepath.Join(repo, "restricted")
+	if err := os.MkdirAll(secretDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(secretDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secretDir, "data.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+
+	if err := os.RemoveAll(secretDir); err != nil {
+		t.Fatal(err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err != nil {
+		t.Fatalf("EnforceWritePolicy: %v", err)
+	}
+	if !audit.PolicyViolation {
+		t.Fatalf("expected PolicyViolation=true, got %+v", audit)
+	}
+	info, err := os.Stat(secretDir)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected deleted non-empty dir to be restored, err=%v", err)
+	}
+	if info.Mode().Perm() != 0o750 {
+		t.Fatalf("expected restored dir mode 0750, got %o", info.Mode().Perm())
+	}
+}
+
+func TestEnforceWritePolicyDetectsOversizedFileAndGitConfigTampering(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bigPath := filepath.Join(repo, "big.bin")
+	bigGitCfg := filepath.Join(repo, ".git", "config")
+	payload := bytes.Repeat([]byte("A"), maxSnapshotFileBytes+64)
+	if err := os.WriteFile(bigPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bigGitCfg, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+
+	tampered := append([]byte(nil), payload...)
+	tampered[len(tampered)-1] = 'B'
+	if err := os.WriteFile(bigPath, tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bigGitCfg, tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err != nil {
+		t.Fatalf("EnforceWritePolicy: %v", err)
+	}
+	if !audit.PolicyViolation {
+		t.Fatalf("expected oversized file tampering to trigger PolicyViolation, got %+v", audit)
+	}
+	foundBig, foundGit := false, false
+	for _, p := range audit.ViolatedPaths {
+		if p == "big.bin" {
+			foundBig = true
+		}
+		if p == ".git/config" {
+			foundGit = true
+		}
+	}
+	if !foundBig || !foundGit {
+		t.Fatalf("expected both big.bin and .git/config in ViolatedPaths, got: %v", audit.ViolatedPaths)
 	}
 }
