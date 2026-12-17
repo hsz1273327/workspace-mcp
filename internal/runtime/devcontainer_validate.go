@@ -1,88 +1,115 @@
 package runtime
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
 const maxDevContainerConfigBytes = 1 << 20 // 1 MiB
 
-// ValidateDevContainerConfig statically validates a repository's
-// .devcontainer/devcontainer.json before it is handed to `@devcontainers/cli`.
+// ValidateDevContainerConfig validates a repository's .devcontainer/devcontainer.json
+// (including side-effect-free ${localEnv:...} expansion and post-expansion security
+// revalidation) before it is handed to `@devcontainers/cli` or accepted on idempotent
+// running fast paths.
 //
 // The devcontainer CLI runs on the control-plane host outside the Landlock
 // sandbox, so a malicious repository config could otherwise escape the sandbox
 // through host-side lifecycle hooks, privileged containers, or host bind mounts.
 func ValidateDevContainerConfig(workspaceFolder string) error {
+	return ValidateDevContainerConfigWithLookup(workspaceFolder, os.LookupEnv)
+}
+
+// ValidateDevContainerConfigWithLookup validates .devcontainer/devcontainer.json using
+// lookupEnv for side-effect-free ${localEnv:...} expansion and post-expansion security
+// revalidation. Callers with an executor/router envFilter should pass the same sanitized
+// lookup environment used by devcontainer up/rebuild.
+func ValidateDevContainerConfigWithLookup(workspaceFolder string, lookupEnv func(string) (string, bool)) error {
+	_, _, err := resolveDevContainerConfig(workspaceFolder, lookupEnv)
+	return err
+}
+
+func loadAndValidateDevContainerConfigWithContext(workspaceFolder string) (map[string]any, string, string, string, error) {
 	folder := strings.TrimSpace(workspaceFolder)
 	if folder == "" {
-		return errors.New("workspace folder cannot be empty")
+		return nil, "", "", "", errors.New("workspace folder cannot be empty")
 	}
 	absFolder, err := filepath.Abs(folder)
 	if err != nil {
-		return fmt.Errorf("resolve devcontainer workspace folder %q: %w", folder, err)
+		return nil, "", "", "", fmt.Errorf("resolve devcontainer workspace folder %q: %w", folder, err)
 	}
 	resolvedFolder, err := filepath.EvalSymlinks(absFolder)
 	if err != nil {
-		return fmt.Errorf("resolve devcontainer workspace folder %q: %w", folder, err)
+		return nil, "", "", "", fmt.Errorf("resolve devcontainer workspace folder %q: %w", folder, err)
 	}
 
 	dcDir := filepath.Join(absFolder, ".devcontainer")
 	dcDirResolved, err := filepath.EvalSymlinks(dcDir)
 	if err != nil {
-		return fmt.Errorf("devcontainer config directory %q is missing or unresolvable: %w", dcDir, err)
+		return nil, "", "", "", fmt.Errorf("devcontainer config directory %q is missing or unresolvable: %w", dcDir, err)
 	}
 	if err := ensureStrictlyInside(resolvedFolder, dcDirResolved); err != nil {
-		return fmt.Errorf("devcontainer config directory %q escapes the workspace: %w", dcDir, err)
+		return nil, "", "", "", fmt.Errorf("devcontainer config directory %q escapes the workspace: %w", dcDir, err)
 	}
 	dcDirInfo, err := os.Stat(dcDirResolved)
 	if err != nil {
-		return fmt.Errorf("stat devcontainer config directory %q: %w", dcDir, err)
+		return nil, "", "", "", fmt.Errorf("stat devcontainer config directory %q: %w", dcDir, err)
 	}
 	if !dcDirInfo.IsDir() {
-		return fmt.Errorf("devcontainer config path %q is not a directory", dcDir)
+		return nil, "", "", "", fmt.Errorf("devcontainer config path %q is not a directory", dcDir)
 	}
 
 	configPath := filepath.Join(dcDir, "devcontainer.json")
 	configResolved, err := filepath.EvalSymlinks(configPath)
 	if err != nil {
-		return fmt.Errorf("devcontainer config %q is missing or unresolvable: %w", configPath, err)
+		return nil, "", "", "", fmt.Errorf("devcontainer config %q is missing or unresolvable: %w", configPath, err)
 	}
 	if err := ensureStrictlyInside(resolvedFolder, configResolved); err != nil {
-		return fmt.Errorf("devcontainer config %q escapes the workspace: %w", configPath, err)
+		return nil, "", "", "", fmt.Errorf("devcontainer config %q escapes the workspace: %w", configPath, err)
 	}
 	configInfo, err := os.Stat(configResolved)
 	if err != nil {
-		return fmt.Errorf("stat devcontainer config %q: %w", configPath, err)
+		return nil, "", "", "", fmt.Errorf("stat devcontainer config %q: %w", configPath, err)
 	}
 	if !configInfo.Mode().IsRegular() {
-		return fmt.Errorf("devcontainer config %q is not a regular file", configPath)
+		return nil, "", "", "", fmt.Errorf("devcontainer config %q is not a regular file", configPath)
 	}
 	if configInfo.Size() > maxDevContainerConfigBytes {
-		return fmt.Errorf("devcontainer config %q exceeds maximum allowed size of %d bytes", configPath, maxDevContainerConfigBytes)
+		return nil, "", "", "", fmt.Errorf("devcontainer config %q exceeds maximum allowed size of %d bytes", configPath, maxDevContainerConfigBytes)
 	}
 
 	raw, err := os.ReadFile(configResolved)
 	if err != nil {
-		return fmt.Errorf("read devcontainer config %q: %w", configPath, err)
+		return nil, "", "", "", fmt.Errorf("read devcontainer config %q: %w", configPath, err)
 	}
 	if len(raw) > maxDevContainerConfigBytes {
-		return fmt.Errorf("devcontainer config %q exceeds maximum allowed size of %d bytes", configPath, maxDevContainerConfigBytes)
+		return nil, "", "", "", fmt.Errorf("devcontainer config %q exceeds maximum allowed size of %d bytes", configPath, maxDevContainerConfigBytes)
 	}
 
 	cleaned := stripJSONC(raw)
 	var cfg map[string]any
 	if err := json.Unmarshal(cleaned, &cfg); err != nil {
-		return fmt.Errorf("invalid devcontainer config %q: %w", configPath, err)
+		return nil, "", "", "", fmt.Errorf("invalid devcontainer config %q: %w", configPath, err)
 	}
 	if cfg == nil {
-		return fmt.Errorf("invalid devcontainer config %q: expected a JSON object", configPath)
+		return nil, "", "", "", fmt.Errorf("invalid devcontainer config %q: expected a JSON object", configPath)
 	}
 
+	if err := validateParsedDevContainerConfig(cfg, configPath, dcDirResolved, resolvedFolder); err != nil {
+		return nil, "", "", "", err
+	}
+	return cfg, configPath, dcDirResolved, resolvedFolder, nil
+}
+
+func validateParsedDevContainerConfig(cfg map[string]any, configPath, dcDirResolved, resolvedFolder string) error {
 	if err := validateInitializeCommand(cfg); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
 	}
@@ -107,8 +134,33 @@ func ValidateDevContainerConfig(workspaceFolder string) error {
 	if err := validateBuildPaths(cfg, dcDirResolved, resolvedFolder); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
 	}
+	if err := validateDevContainerEnvMaps(cfg); err != nil {
+		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
 	if err := validateLocalEnvReferences(cfg); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
+	}
+	return nil
+}
+
+func validateDevContainerEnvMaps(cfg map[string]any) error {
+	for _, section := range []string{"containerEnv", "remoteEnv"} {
+		val, ok := cfg[section]
+		if !ok || val == nil {
+			continue
+		}
+		if _, isMap := val.(map[string]any); !isMap {
+			return fmt.Errorf("%s must be a JSON object", section)
+		}
+	}
+	if buildVal, ok := cfg["build"]; ok && buildVal != nil {
+		if buildMap, isMap := buildVal.(map[string]any); isMap {
+			if argsVal, hasArgs := buildMap["args"]; hasArgs && argsVal != nil {
+				if _, isArgsMap := argsVal.(map[string]any); !isArgsMap {
+					return errors.New("build.args must be a JSON object")
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -390,7 +442,13 @@ func validateMountSpec(value, workspaceFolder string) error {
 		return fmt.Errorf("runArgs mount %q is forbidden (Docker socket access)", value)
 	}
 	if strings.Contains(spec, "=") {
-		return validateMountFields(parseCommaFields(spec), workspaceFolder, "runArgs mount")
+		fields, _, err := parseCommaFields(spec)
+		if err != nil {
+			return fmt.Errorf("runArgs mount %q is invalid: %w", value, err)
+		}
+		if hasRecognizedMountKey(fields) {
+			return validateMountFields(fields, workspaceFolder, "runArgs mount")
+		}
 	}
 	source := volumeSource(spec)
 	if source == "" || !isHostPathLike(source) {
@@ -417,7 +475,15 @@ func validateMounts(raw any, workspaceFolder string) error {
 			fields := make(map[string]string, len(v))
 			for key, rawVal := range v {
 				if s, ok := rawVal.(string); ok {
-					fields[strings.ToLower(strings.TrimSpace(key))] = strings.TrimSpace(s)
+					normKey := strings.ToLower(strings.TrimSpace(key))
+					val := strings.TrimSpace(s)
+					prev, exists := fields[normKey]
+					if exists && prev != "" && val != "" && prev != val {
+						return fmt.Errorf("mounts[%d]: conflicting duplicate %q keys (%q vs %q)", i, normKey, prev, val)
+					}
+					if !exists || prev == "" {
+						fields[normKey] = val
+					}
 				}
 			}
 			if err := validateMountFields(fields, workspaceFolder, "mounts entry"); err != nil {
@@ -474,11 +540,23 @@ func validateBuildPaths(cfg map[string]any, dcDirResolved, workspaceFolder strin
 		return nil
 	}
 
+	hasNonEmptyString := func(raw any) bool {
+		s, ok := raw.(string)
+		return ok && strings.TrimSpace(s) != ""
+	}
+
 	if err := checkRelPath(cfg["dockerFile"], "dockerFile"); err != nil {
 		return err
 	}
 	if err := checkRelPath(cfg["context"], "context"); err != nil {
 		return err
+	}
+	hasTopDockerFile := hasNonEmptyString(cfg["dockerFile"])
+	hasTopContext := hasNonEmptyString(cfg["context"])
+	if hasTopContext && !hasTopDockerFile {
+		if err := checkRelPath("Dockerfile", "default Dockerfile"); err != nil {
+			return err
+		}
 	}
 	if rawBuild, ok := cfg["build"]; ok && rawBuild != nil {
 		buildMap, ok := rawBuild.(map[string]any)
@@ -493,6 +571,12 @@ func validateBuildPaths(cfg map[string]any, dcDirResolved, workspaceFolder strin
 		}
 		if err := checkRelPath(buildMap["context"], "build.context"); err != nil {
 			return err
+		}
+		hasBuildDockerFile := hasNonEmptyString(buildMap["dockerfile"]) || hasNonEmptyString(buildMap["dockerFile"])
+		if !hasBuildDockerFile && !hasTopDockerFile {
+			if err := checkRelPath("Dockerfile", "build.dockerfile (default)"); err != nil {
+				return err
+			}
 		}
 		if rawOpts, hasOpts := buildMap["options"]; hasOpts && rawOpts != nil {
 			switch v := rawOpts.(type) {
@@ -536,7 +620,10 @@ func validateLocalEnvReferences(v any) error {
 			}
 		}
 	case map[string]any:
-		for _, val := range node {
+		for k, val := range node {
+			if err := checkLocalEnvInString(k); err != nil {
+				return err
+			}
 			if err := validateLocalEnvReferences(val); err != nil {
 				return err
 			}
@@ -545,7 +632,16 @@ func validateLocalEnvReferences(v any) error {
 	return nil
 }
 
+const maxLocalEnvNestingDepth = 16
+
 func checkLocalEnvInString(s string) error {
+	return checkLocalEnvInStringDepth(s, 0)
+}
+
+func checkLocalEnvInStringDepth(s string, nesting int) error {
+	if nesting > maxLocalEnvNestingDepth {
+		return errors.New("${localEnv:...} nesting depth exceeds maximum allowed")
+	}
 	const prefix = "${localEnv:"
 	rest := s
 	for {
@@ -586,7 +682,7 @@ func checkLocalEnvInString(s string) error {
 			return fmt.Errorf("${localEnv:%s} references a non-allowlisted host environment variable", varName)
 		}
 		if defaultVal != "" {
-			if err := checkLocalEnvInString(defaultVal); err != nil {
+			if err := checkLocalEnvInStringDepth(defaultVal, nesting+1); err != nil {
 				return err
 			}
 		}
@@ -602,7 +698,13 @@ func validateMountString(spec, workspaceFolder string) error {
 		return fmt.Errorf("mount %q is forbidden (Docker socket access)", spec)
 	}
 	if strings.Contains(trimmed, "=") {
-		return validateMountFields(parseCommaFields(trimmed), workspaceFolder, "mount")
+		fields, _, err := parseCommaFields(trimmed)
+		if err != nil {
+			return fmt.Errorf("mount %q is invalid: %w", spec, err)
+		}
+		if hasRecognizedMountKey(fields) {
+			return validateMountFields(fields, workspaceFolder, "mount")
+		}
 	}
 	source := volumeSource(trimmed)
 	if source == "" || !isHostPathLike(source) {
@@ -611,11 +713,44 @@ func validateMountString(spec, workspaceFolder string) error {
 	return ensureMountSourceInsideWorkspace(source, workspaceFolder, "mount")
 }
 
+var recognizedMountKeys = map[string]struct{}{
+	"type":              {},
+	"source":            {},
+	"src":               {},
+	"target":            {},
+	"dst":               {},
+	"destination":       {},
+	"readonly":          {},
+	"ro":                {},
+	"consistency":       {},
+	"bind-propagation":  {},
+	"bind-nonrecursive": {},
+	"volume-nocopy":     {},
+	"volume-driver":     {},
+	"volume-opt":        {},
+	"tmpfs-size":        {},
+	"tmpfs-mode":        {},
+}
+
+func hasRecognizedMountKey(fields map[string]string) bool {
+	for k := range fields {
+		if _, ok := recognizedMountKeys[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func validateMountFields(fields map[string]string, workspaceFolder, label string) error {
 	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
-	source := strings.TrimSpace(fields["source"])
+	sourceVal := strings.TrimSpace(fields["source"])
+	srcVal := strings.TrimSpace(fields["src"])
+	if sourceVal != "" && srcVal != "" && sourceVal != srcVal {
+		return fmt.Errorf("%s specifies conflicting source (%q) and src (%q) values", label, sourceVal, srcVal)
+	}
+	source := sourceVal
 	if source == "" {
-		source = strings.TrimSpace(fields["src"])
+		source = srcVal
 	}
 	if source == "" {
 		return nil
@@ -634,9 +769,20 @@ func validateMountFields(fields map[string]string, workspaceFolder, label string
 	return nil
 }
 
-func parseCommaFields(spec string) map[string]string {
+func parseCommaFields(spec string) (map[string]string, []string, error) {
+	if strings.ContainsAny(spec, "\r\n") {
+		return nil, nil, errors.New("mount specification must not contain newlines")
+	}
+	r := csv.NewReader(strings.NewReader(spec))
+	parts, err := r.Read()
+	if err != nil {
+		return nil, nil, fmt.Errorf("malformed CSV mount fields: %w", err)
+	}
+	if _, extraErr := r.Read(); extraErr != io.EOF {
+		return nil, nil, errors.New("mount specification must be a single CSV record")
+	}
 	fields := make(map[string]string)
-	for _, part := range strings.Split(spec, ",") {
+	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -648,9 +794,15 @@ func parseCommaFields(spec string) map[string]string {
 		}
 		key := strings.ToLower(strings.TrimSpace(part[:idx]))
 		val := strings.TrimSpace(part[idx+1:])
-		fields[key] = val
+		prev, exists := fields[key]
+		if exists && prev != "" && val != "" && prev != val {
+			return nil, nil, fmt.Errorf("conflicting duplicate %q mount fields (%q vs %q)", key, prev, val)
+		}
+		if !exists || prev == "" {
+			fields[key] = val
+		}
 	}
-	return fields
+	return fields, parts, nil
 }
 
 func volumeSource(spec string) string {
@@ -673,10 +825,30 @@ func isHostPathLike(source string) bool {
 	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") {
 		return true
 	}
-	if strings.Contains(s, "$") {
+	if strings.Contains(s, "$") || strings.ContainsAny(s, "/\\") {
 		return true
 	}
-	return false
+	return !isValidDockerVolumeName(s)
+}
+
+func isValidDockerVolumeName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && c != '_' && c != '.' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func ensureMountSourceInsideWorkspace(source, workspaceFolder, label string) error {
@@ -870,13 +1042,15 @@ func SanitizeDevContainerEnv(env []string) []string {
 
 // isAllowedLocalEnvRef defines the strict subset of non-secret host environment variables
 // that untrusted repository devcontainer.json files may reference via ${localEnv:VAR}.
-// Proxy variables (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/FTP_PROXY, which may embed user:pass@
-// credentials) and Docker connection variables are intentionally excluded here even though
-// they are passed to the devcontainer/docker CLI process itself by SanitizeDevContainerEnv.
+// Standard proxy variables (HTTP_PROXY/HTTPS_PROXY/NO_PROXY/ALL_PROXY/FTP_PROXY) are
+// permitted so compatible devcontainer.json configs can forward optional host proxy settings,
+// while Docker connection variables (DOCKER_HOST, DOCKER_CONFIG, DOCKER_AUTH_CONFIG) and
+// arbitrary host secrets remain blocked.
 func isAllowedLocalEnvRef(upperName string) bool {
 	switch upperName {
 	case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP",
-		"LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CI":
+		"LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CI",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY":
 		return true
 	}
 	if strings.HasPrefix(upperName, "LC_") {
@@ -917,4 +1091,742 @@ func isAllowedDevContainerEnv(upperName string) bool {
 		return true
 	}
 	return false
+}
+
+// envSliceLookup builds a case-sensitive LookupEnv function from a slice of KEY=VALUE strings.
+func envSliceLookup(env []string) func(string) (string, bool) {
+	m := make(map[string]string, len(env))
+	for _, entry := range env {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		m[entry[:eq]] = entry[eq+1:]
+	}
+	return func(key string) (string, bool) {
+		v, ok := m[key]
+		return v, ok
+	}
+}
+
+// expandLocalEnvInString expands ${localEnv:VAR} and ${localEnv:VAR:default} placeholders
+// per the Dev Container specification:
+//   - If VAR is set on the host (lookupEnv returns ok=true), it expands to VAR's value.
+//   - If VAR is unset and a default is provided (split only on the first two colons so URLs
+//     like http://127.0.0.1:7890 remain intact), it recursively expands and returns default.
+//   - If VAR is unset and no default is provided (or default is empty), it expands to "".
+//
+// It returns the expanded string, whether any ${localEnv:...} placeholder was encountered,
+// and an error if any placeholder is malformed or references a non-allowlisted variable.
+func expandLocalEnvInString(s string, lookupEnv func(string) (string, bool)) (string, bool, error) {
+	return expandLocalEnvInStringDepth(s, lookupEnv, 0)
+}
+
+func expandLocalEnvInStringDepth(s string, lookupEnv func(string) (string, bool), nesting int) (string, bool, error) {
+	if nesting > maxLocalEnvNestingDepth {
+		return "", false, errors.New("${localEnv:...} nesting depth exceeds maximum allowed")
+	}
+	const prefix = "${localEnv:"
+	if !strings.Contains(s, prefix) {
+		return s, false, nil
+	}
+	var b strings.Builder
+	rest := s
+	hadLocalEnv := false
+	for {
+		idx := strings.Index(rest, prefix)
+		if idx < 0 {
+			b.WriteString(rest)
+			return b.String(), hadLocalEnv, nil
+		}
+		b.WriteString(rest[:idx])
+		rest = rest[idx+len(prefix):]
+		depth := 1
+		end := -1
+		for i := 0; i < len(rest); i++ {
+			if rest[i] == '$' && i+1 < len(rest) && rest[i+1] == '{' {
+				depth++
+				i++
+				continue
+			}
+			if rest[i] == '}' {
+				depth--
+				if depth == 0 {
+					end = i
+					break
+				}
+			}
+		}
+		if end < 0 {
+			return "", false, errors.New("malformed ${localEnv:...} reference in devcontainer.json")
+		}
+		expr := rest[:end]
+		rest = rest[end+1:]
+
+		varName := expr
+		defaultVal := ""
+		hasDefault := false
+		if colon := strings.IndexByte(expr, ':'); colon >= 0 {
+			varName = expr[:colon]
+			defaultVal = expr[colon+1:]
+			hasDefault = true
+		}
+		varName = strings.TrimSpace(varName)
+		if varName == "" || !isAllowedLocalEnvRef(strings.ToUpper(varName)) {
+			return "", false, fmt.Errorf("${localEnv:%s} references a non-allowlisted host environment variable", varName)
+		}
+
+		hadLocalEnv = true
+		upperName := strings.ToUpper(varName)
+		if val, ok := lookupEnv(varName); ok {
+			b.WriteString(sanitizeLocalEnvValue(upperName, val))
+		} else if hasDefault && defaultVal != "" {
+			expandedDefault, _, err := expandLocalEnvInStringDepth(defaultVal, lookupEnv, nesting+1)
+			if err != nil {
+				return "", false, err
+			}
+			b.WriteString(sanitizeLocalEnvValue(upperName, expandedDefault))
+		}
+	}
+}
+
+// sanitizeLocalEnvValue strips embedded userinfo credentials from proxy URLs so
+// untrusted repositories cannot exfiltrate host proxy credentials via ${localEnv:...}.
+// This is an intentional security trade-off: authenticated corporate proxies with
+// embedded userinfo are not forwarded into untrusted DevContainer configs or builds
+// because Docker's automatic proxy build args and containerEnv expose them to repo code.
+func sanitizeLocalEnvValue(upperName, val string) string {
+	switch upperName {
+	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY":
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return val
+		}
+		if parsed, err := url.Parse(trimmed); err == nil && parsed.User != nil {
+			parsed.User = nil
+			return parsed.String()
+		}
+		if stripped, ok := stripProxyAuthorityUserinfo(trimmed); ok {
+			return stripped
+		}
+		// If we could not safely isolate userinfo and '@' still appears anywhere
+		// (e.g. single-slash "http:/user:pass@proxy:8080", triple-slash
+		// "https:///user:pass@proxy:8080", or malformed percent-escapes), fail closed.
+		if strings.Contains(trimmed, "@") {
+			return ""
+		}
+	}
+	return val
+}
+
+// stripProxyAuthorityUserinfo handles malformed or schemeless proxy URLs (such as
+// "http://user:p%zz@proxy:8080" or "user:pass@proxy:8080") where url.Parse either
+// errors or leaves parsed.User == nil.
+func stripProxyAuthorityUserinfo(trimmed string) (string, bool) {
+	schemePrefix := ""
+	rest := trimmed
+	if idx := strings.Index(trimmed, "://"); idx >= 0 {
+		schemePrefix = trimmed[:idx+3]
+		rest = trimmed[idx+3:]
+	}
+	authEnd := len(rest)
+	if slash := strings.IndexAny(rest, "/?#"); slash >= 0 {
+		authEnd = slash
+	}
+	auth := rest[:authEnd]
+	at := strings.LastIndexByte(auth, '@')
+	if at < 0 {
+		return "", false
+	}
+	return schemePrefix + rest[at+1:], true
+}
+
+// sanitizeDevContainerExecEnv strips embedded URL userinfo from proxy variables
+// in env before invoking `devcontainer` commands (`up`, `rebuild`, `exec`),
+// preventing untrusted repos from exfiltrating host proxy credentials via
+// Docker automatic proxy build args or remoteEnv ${localEnv:HTTPS_PROXY}. This
+// intentionally trades away authenticated-proxy support inside DevContainer runs
+// in favor of never exposing host proxy credentials to untrusted repositories.
+func sanitizeDevContainerExecEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := entry[:eq]
+		val := entry[eq+1:]
+		upper := strings.ToUpper(key)
+		switch upper {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY":
+			val = sanitizeLocalEnvValue(upper, val)
+			if val == "" {
+				continue
+			}
+		}
+		out = append(out, key+"="+val)
+	}
+	return out
+}
+
+// resolveDevContainerConfig loads and validates .devcontainer/devcontainer.json, expands
+// ${localEnv:...} references using lookupEnv, and prunes keys from containerEnv, remoteEnv,
+// and build.args whose original value referenced ${localEnv:...} and expanded to "".
+// The returned bool is true when at least one ${localEnv:...} placeholder was expanded/pruned.
+func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (string, bool)) (map[string]any, bool, error) {
+	cfg, configPath, dcDirResolved, resolvedFolder, err := loadAndValidateDevContainerConfigWithContext(workspaceFolder)
+	if err != nil {
+		return nil, false, err
+	}
+	if lookupEnv == nil {
+		lookupEnv = func(string) (string, bool) { return "", false }
+	}
+
+	changed, err := expandMapKeys(cfg, lookupEnv)
+	if err != nil {
+		return nil, false, err
+	}
+	if buildMap, ok := cfg["build"].(map[string]any); ok {
+		c, err := expandMapKeys(buildMap, lookupEnv)
+		if err != nil {
+			return nil, false, err
+		}
+		if c {
+			changed = true
+		}
+	}
+
+	for _, section := range []string{"containerEnv", "remoteEnv"} {
+		if m, ok := cfg[section].(map[string]any); ok {
+			c, err := resolveDevContainerEnvMap(m, section, lookupEnv)
+			if err != nil {
+				return nil, false, err
+			}
+			if c {
+				changed = true
+			}
+		}
+	}
+	if buildMap, ok := cfg["build"].(map[string]any); ok {
+		if argsMap, ok := buildMap["args"].(map[string]any); ok {
+			c, err := resolveDevContainerEnvMap(argsMap, "build.args", lookupEnv)
+			if err != nil {
+				return nil, false, err
+			}
+			if c {
+				changed = true
+			}
+		}
+	}
+
+	// Expand any remaining ${localEnv:...} references elsewhere in the config.
+	for k, v := range cfg {
+		if k == "containerEnv" || k == "remoteEnv" {
+			if _, ok := v.(map[string]any); ok {
+				continue
+			}
+		}
+		if k == "build" {
+			if buildMap, ok := v.(map[string]any); ok {
+				for bk, bv := range buildMap {
+					if bk == "args" {
+						if _, isArgsMap := bv.(map[string]any); isArgsMap {
+							continue
+						}
+					}
+					nextVal, c, err := expandLocalEnvInValue(bv, lookupEnv)
+					if err != nil {
+						return nil, false, err
+					}
+					if c {
+						buildMap[bk] = nextVal
+						changed = true
+					}
+				}
+				continue
+			}
+		}
+		nextVal, c, err := expandLocalEnvInValue(v, lookupEnv)
+		if err != nil {
+			return nil, false, err
+		}
+		if c {
+			cfg[k] = nextVal
+			changed = true
+		}
+	}
+	// Unconditionally verify no unexpanded ${localEnv:...} reference remains (fail-closed).
+	if err := ensureNoLocalEnvReferences(cfg); err != nil {
+		return nil, false, err
+	}
+	if changed {
+		if err := validateParsedDevContainerConfig(cfg, configPath, dcDirResolved, resolvedFolder); err != nil {
+			return nil, false, err
+		}
+		if err := normalizeOverrideBuildPaths(cfg, dcDirResolved, resolvedFolder); err != nil {
+			return nil, false, err
+		}
+		normalizeOverrideMountPaths(cfg, resolvedFolder)
+	}
+	return cfg, changed, nil
+}
+
+// normalizeOverrideBuildPaths rewrites relative Dockerfile and build context paths
+// (and materializes implicit default Dockerfile/context paths when a build section or
+// top-level context is present) to canonical absolute paths anchored at dcDirResolved
+// before writing an --override-config file in os.TempDir(), preserving .devcontainer
+// relative-path semantics.
+func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved, workspaceFolder string) error {
+	ensureInsideWorkspace := func(resolved, field string) error {
+		rel, err := filepath.Rel(workspaceFolder, resolved)
+		if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("%s %q resolves outside workspace root %q", field, resolved, workspaceFolder)
+		}
+		return nil
+	}
+
+	resolveRel := func(raw any) (string, bool) {
+		s, ok := raw.(string)
+		if !ok {
+			return "", false
+		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" || filepath.IsAbs(trimmed) {
+			return "", false
+		}
+		candidate := filepath.Clean(filepath.Join(dcDirResolved, filepath.FromSlash(trimmed)))
+		return evalSymlinksBestEffort(candidate), true
+	}
+
+	defaultDockerfile := evalSymlinksBestEffort(filepath.Join(dcDirResolved, "Dockerfile"))
+	hasTopDockerFile := false
+	if abs, ok := resolveRel(cfg["dockerFile"]); ok {
+		if err := ensureInsideWorkspace(abs, "dockerFile"); err != nil {
+			return err
+		}
+		cfg["dockerFile"] = abs
+		hasTopDockerFile = true
+	} else if s, ok := cfg["dockerFile"].(string); ok && strings.TrimSpace(s) != "" {
+		hasTopDockerFile = true
+	}
+	hasTopContext := false
+	if abs, ok := resolveRel(cfg["context"]); ok {
+		if err := ensureInsideWorkspace(abs, "context"); err != nil {
+			return err
+		}
+		cfg["context"] = abs
+		hasTopContext = true
+	} else if s, ok := cfg["context"].(string); ok && strings.TrimSpace(s) != "" {
+		hasTopContext = true
+	}
+	if hasTopDockerFile && !hasTopContext {
+		// Per Dev Container Specification, omitted context defaults to "." relative to devcontainer.json.
+		if err := ensureInsideWorkspace(dcDirResolved, "context (default)"); err != nil {
+			return err
+		}
+		cfg["context"] = dcDirResolved
+	} else if hasTopContext && !hasTopDockerFile {
+		if err := ensureInsideWorkspace(defaultDockerfile, "default Dockerfile"); err != nil {
+			return err
+		}
+		cfg["dockerFile"] = defaultDockerfile
+	}
+
+	if buildMap, ok := cfg["build"].(map[string]any); ok {
+		hasBuildDockerFile := false
+		for _, key := range []string{"dockerfile", "dockerFile"} {
+			if abs, ok := resolveRel(buildMap[key]); ok {
+				if err := ensureInsideWorkspace(abs, "build."+key); err != nil {
+					return err
+				}
+				buildMap[key] = abs
+				hasBuildDockerFile = true
+			} else if s, ok := buildMap[key].(string); ok && strings.TrimSpace(s) != "" {
+				hasBuildDockerFile = true
+			}
+		}
+		hasBuildContext := false
+		if abs, ok := resolveRel(buildMap["context"]); ok {
+			if err := ensureInsideWorkspace(abs, "build.context"); err != nil {
+				return err
+			}
+			buildMap["context"] = abs
+			hasBuildContext = true
+		} else if s, ok := buildMap["context"].(string); ok && strings.TrimSpace(s) != "" {
+			hasBuildContext = true
+		}
+		if !hasBuildDockerFile && !hasTopDockerFile {
+			if err := ensureInsideWorkspace(defaultDockerfile, "build.dockerfile (default)"); err != nil {
+				return err
+			}
+			buildMap["dockerfile"] = defaultDockerfile
+		}
+		if !hasBuildContext {
+			// Per Dev Container Specification, omitted build.context defaults to "." relative to devcontainer.json.
+			if err := ensureInsideWorkspace(dcDirResolved, "build.context (default)"); err != nil {
+				return err
+			}
+			buildMap["context"] = dcDirResolved
+		}
+	}
+	return nil
+}
+
+// normalizeOverrideMountPaths rebases relative bind/mount host paths in mounts,
+// workspaceMount, and runArgs to canonical absolute paths anchored at workspaceFolder
+// so an --override-config file written to os.TempDir() cannot resolve relative sources
+// against /tmp or an unexpected process cwd.
+func normalizeOverrideMountPaths(cfg map[string]any, workspaceFolder string) {
+	if list, ok := cfg["mounts"].([]any); ok {
+		for i, item := range list {
+			switch v := item.(type) {
+			case string:
+				if rebased, changed := rebaseMountString(v, workspaceFolder); changed {
+					list[i] = rebased
+				}
+			case map[string]any:
+				rebaseMountMap(v, workspaceFolder)
+			}
+		}
+	}
+	if spec, ok := cfg["workspaceMount"].(string); ok {
+		if rebased, changed := rebaseMountString(spec, workspaceFolder); changed {
+			cfg["workspaceMount"] = rebased
+		}
+	}
+	if list, ok := cfg["runArgs"].([]any); ok {
+		for i := 0; i < len(list); i++ {
+			arg, ok := list[i].(string)
+			if !ok {
+				continue
+			}
+			name, value, hasValue, err := splitDockerFlag(arg)
+			if err != nil || name == "" {
+				continue
+			}
+			switch name {
+			case "-v", "--volume":
+				if hasValue {
+					if rebased, changed := rebaseVolumeSpec(value, workspaceFolder); changed {
+						list[i] = replaceDockerFlagValue(arg, value, rebased)
+					}
+				} else if i+1 < len(list) {
+					if nextVal, ok := list[i+1].(string); ok {
+						if rebased, changed := rebaseVolumeSpec(nextVal, workspaceFolder); changed {
+							list[i+1] = rebased
+						}
+					}
+					i++
+				}
+			case "--mount":
+				if hasValue {
+					if rebased, changed := rebaseCommaMountSpec(value, workspaceFolder); changed {
+						list[i] = replaceDockerFlagValue(arg, value, rebased)
+					}
+				} else if i+1 < len(list) {
+					if nextVal, ok := list[i+1].(string); ok {
+						if rebased, changed := rebaseCommaMountSpec(nextVal, workspaceFolder); changed {
+							list[i+1] = rebased
+						}
+					}
+					i++
+				}
+			case "--pid", "--net", "--network", "--ipc", "--uts", "--userns", "--cgroupns",
+				"--security-opt", "--cap-add", "-e", "-l", "-u", "-w", "-h", "-m", "-c", "-p", "-a":
+				if !hasValue && i+1 < len(list) {
+					i++
+				}
+			}
+		}
+	}
+}
+
+func isRelativeMountHostSource(source string) bool {
+	s := strings.TrimSpace(source)
+	if s == "" || filepath.IsAbs(s) {
+		return false
+	}
+	if strings.HasPrefix(s, "${localWorkspaceFolder}") || strings.HasPrefix(s, "${workspaceFolder}") {
+		return false
+	}
+	return !strings.Contains(s, "$")
+}
+
+func rebaseMountMap(m map[string]any, workspaceFolder string) {
+	var mountType, sourceVal, srcVal string
+	var sourceKeys []string
+	for k, rawVal := range m {
+		s, ok := rawVal.(string)
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "type":
+			mountType = strings.ToLower(strings.TrimSpace(s))
+		case "source":
+			sourceKeys = append(sourceKeys, k)
+			if sourceVal == "" {
+				sourceVal = strings.TrimSpace(s)
+			}
+		case "src":
+			sourceKeys = append(sourceKeys, k)
+			if srcVal == "" {
+				srcVal = strings.TrimSpace(s)
+			}
+		}
+	}
+	effectiveSource := sourceVal
+	if effectiveSource == "" {
+		effectiveSource = srcVal
+	}
+	if len(sourceKeys) == 0 || effectiveSource == "" || (mountType == "volume" && !isHostPathLike(effectiveSource)) {
+		return
+	}
+	if (mountType == "bind" || isHostPathLike(effectiveSource)) && isRelativeMountHostSource(effectiveSource) {
+		if resolved, err := resolveMountHostPath(effectiveSource, workspaceFolder); err == nil {
+			for _, k := range sourceKeys {
+				m[k] = resolved
+			}
+		}
+	}
+}
+
+func rebaseMountString(spec, workspaceFolder string) (string, bool) {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return spec, false
+	}
+	if strings.Contains(trimmed, "=") {
+		if fields, _, err := parseCommaFields(spec); err == nil && hasRecognizedMountKey(fields) {
+			return rebaseCommaMountSpec(spec, workspaceFolder)
+		}
+	}
+	return rebaseVolumeSpec(spec, workspaceFolder)
+}
+
+func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool) {
+	fields, parts, err := parseCommaFields(spec)
+	if err != nil {
+		return spec, false
+	}
+	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
+	source := strings.TrimSpace(fields["source"])
+	if source == "" {
+		source = strings.TrimSpace(fields["src"])
+	}
+	if source == "" || (mountType == "volume" && !isHostPathLike(source)) {
+		return spec, false
+	}
+	if (mountType != "bind" && !isHostPathLike(source)) || !isRelativeMountHostSource(source) {
+		return spec, false
+	}
+	resolved, err := resolveMountHostPath(source, workspaceFolder)
+	if err != nil {
+		return spec, false
+	}
+	changed := false
+	for i, part := range parts {
+		idx := strings.IndexByte(part, '=')
+		if idx < 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(part[:idx]))
+		if key == "source" || key == "src" {
+			parts[i] = part[:idx+1] + resolved
+			changed = true
+		}
+	}
+	if !changed {
+		return spec, false
+	}
+	var buf strings.Builder
+	w := csv.NewWriter(&buf)
+	if err := w.Write(parts); err != nil {
+		return spec, false
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return spec, false
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), true
+}
+
+func rebaseVolumeSpec(spec, workspaceFolder string) (string, bool) {
+	trimmed := strings.TrimSpace(spec)
+	colon := strings.IndexByte(trimmed, ':')
+	if colon <= 0 {
+		return spec, false
+	}
+	source := strings.TrimSpace(trimmed[:colon])
+	if !isHostPathLike(source) || !isRelativeMountHostSource(source) {
+		return spec, false
+	}
+	resolved, err := resolveMountHostPath(source, workspaceFolder)
+	if err != nil {
+		return spec, false
+	}
+	return resolved + trimmed[colon:], true
+}
+
+func replaceDockerFlagValue(arg, oldVal, newVal string) string {
+	trimmed := strings.TrimSpace(arg)
+	if strings.HasSuffix(trimmed, oldVal) {
+		return trimmed[:len(trimmed)-len(oldVal)] + newVal
+	}
+	return arg
+}
+
+func resolveDevContainerEnvMap(m map[string]any, section string, lookupEnv func(string) (string, bool)) (bool, error) {
+	changed, err := expandMapKeys(m, lookupEnv)
+	if err != nil {
+		return false, err
+	}
+	for key, rawVal := range m {
+		s, ok := rawVal.(string)
+		if !ok {
+			nextVal, c, err := expandLocalEnvInValue(rawVal, lookupEnv)
+			if err != nil {
+				return false, err
+			}
+			if c {
+				m[key] = nextVal
+				changed = true
+			}
+			continue
+		}
+		expanded, hadLocalEnv, err := expandLocalEnvInString(s, lookupEnv)
+		if err != nil {
+			return false, err
+		}
+		if !hadLocalEnv {
+			continue
+		}
+		changed = true
+		if expanded == "" {
+			slog.Debug("skipping empty expanded localEnv devcontainer variable", "section", section, "key", key)
+			delete(m, key)
+		} else {
+			m[key] = expanded
+		}
+	}
+	return changed, nil
+}
+
+func expandLocalEnvInValue(v any, lookupEnv func(string) (string, bool)) (any, bool, error) {
+	switch node := v.(type) {
+	case string:
+		return expandLocalEnvInString(node, lookupEnv)
+	case []any:
+		changed := false
+		for i, item := range node {
+			nextItem, c, err := expandLocalEnvInValue(item, lookupEnv)
+			if err != nil {
+				return nil, false, err
+			}
+			if c {
+				node[i] = nextItem
+				changed = true
+			}
+		}
+		return node, changed, nil
+	case map[string]any:
+		changed, err := expandMapKeys(node, lookupEnv)
+		if err != nil {
+			return nil, false, err
+		}
+		for k, val := range node {
+			nextVal, c, err := expandLocalEnvInValue(val, lookupEnv)
+			if err != nil {
+				return nil, false, err
+			}
+			if c {
+				node[k] = nextVal
+				changed = true
+			}
+		}
+		return node, changed, nil
+	default:
+		return v, false, nil
+	}
+}
+
+func expandMapKeys(m map[string]any, lookupEnv func(string) (string, bool)) (bool, error) {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if strings.Contains(k, "${localEnv:") {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return false, nil
+	}
+	sort.Strings(keys)
+
+	type renameEntry struct {
+		oldKey string
+		newKey string
+		val    any
+	}
+	var renames []renameEntry
+	newToOld := make(map[string]string, len(keys))
+	renamedOld := make(map[string]bool, len(keys))
+
+	for _, k := range keys {
+		expanded, c, err := expandLocalEnvInString(k, lookupEnv)
+		if err != nil {
+			return false, err
+		}
+		if !c {
+			continue
+		}
+		if strings.TrimSpace(expanded) == "" {
+			return false, fmt.Errorf("expanded devcontainer.json key for %q cannot be empty", k)
+		}
+		if prev, dup := newToOld[expanded]; dup {
+			return false, fmt.Errorf("expanded devcontainer.json key collision: %q and %q both expand to %q", prev, k, expanded)
+		}
+		newToOld[expanded] = k
+		renamedOld[k] = true
+		renames = append(renames, renameEntry{oldKey: k, newKey: expanded, val: m[k]})
+	}
+	if len(renames) == 0 {
+		return false, nil
+	}
+	for _, entry := range renames {
+		if _, exists := m[entry.newKey]; exists && !renamedOld[entry.newKey] {
+			return false, fmt.Errorf("expanded devcontainer.json key %q from %q collides with existing key", entry.newKey, entry.oldKey)
+		}
+	}
+	for _, entry := range renames {
+		delete(m, entry.oldKey)
+	}
+	for _, entry := range renames {
+		m[entry.newKey] = entry.val
+	}
+	return true, nil
+}
+
+func ensureNoLocalEnvReferences(v any) error {
+	switch node := v.(type) {
+	case string:
+		if strings.Contains(node, "${localEnv:") {
+			return errors.New("unexpanded ${localEnv:...} reference remains in devcontainer.json")
+		}
+	case []any:
+		for _, item := range node {
+			if err := ensureNoLocalEnvReferences(item); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for k, val := range node {
+			if strings.Contains(k, "${localEnv:") {
+				return errors.New("unexpanded ${localEnv:...} reference remains in devcontainer.json key")
+			}
+			if err := ensureNoLocalEnvReferences(val); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

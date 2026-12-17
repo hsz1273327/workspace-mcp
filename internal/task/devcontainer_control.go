@@ -116,31 +116,7 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 
 	if act == "up" {
 		if opts.Background {
-			st, stErr := m.router.DevContainerStatus(ctx, project, repoRoot)
-			if stErr == nil {
-				if !st.HasConfig {
-					return nil, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", repoRoot)
-				}
-				if st.Running {
-					m.router.MarkDevContainerTracked(repoRoot)
-					refreshed, _ := m.router.DevContainerStatus(ctx, project, repoRoot)
-					if refreshed != nil {
-						st = refreshed
-					}
-					return &DevContainerControlResult{
-						Project:        project,
-						RepoRoot:       st.RepoRoot,
-						Action:         act,
-						HasConfig:      st.HasConfig,
-						ConfiguredMode: st.ConfiguredMode,
-						Running:        true,
-						Started:        false,
-						Tracked:        true,
-						LastUsedAt:     st.LastUsedAt,
-					}, nil
-				}
-			}
-			return m.startDevContainerLifecycleBG(project, repoRoot, act, opts.Timeout)
+			return m.startDevContainerLifecycleBG(ctx, project, repoRoot, act, opts.Timeout)
 		}
 
 		effTimeout := clampTimeout(opts.Timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
@@ -183,7 +159,7 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 
 	if act == "rebuild" {
 		if opts.Background {
-			return m.startDevContainerLifecycleBG(project, repoRoot, act, opts.Timeout)
+			return m.startDevContainerLifecycleBG(ctx, project, repoRoot, act, opts.Timeout)
 		}
 
 		// Synchronous rebuild is bounded by MaxSyncTimeout (not MaxBGTimeout) so it cannot
@@ -261,7 +237,7 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 	}, nil
 }
 
-func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, timeout time.Duration) (*DevContainerControlResult, error) {
+func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, repoRoot, act string, timeout time.Duration) (*DevContainerControlResult, error) {
 	rebuild := act == "rebuild"
 
 	commitBG, releaseBG, releaseLifecycle, err := m.reserveDevContainerLifecycleBGSlot(repoRoot, project, act)
@@ -270,10 +246,42 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 	}
 	defer releaseBG()
 
+	if act == "up" {
+		st, stErr := m.router.DevContainerStatus(ctx, project, repoRoot)
+		if stErr == nil {
+			if !st.HasConfig {
+				return nil, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", repoRoot)
+			}
+			if err := m.router.ValidateDevContainerConfig(repoRoot); err != nil {
+				return nil, err
+			}
+			if st.Running {
+				m.router.MarkDevContainerTracked(repoRoot)
+				refreshed, refreshErr := m.router.DevContainerStatus(ctx, project, repoRoot)
+				if refreshErr == nil && refreshed != nil {
+					st = refreshed
+				}
+				if st.Running {
+					return &DevContainerControlResult{
+						Project:        project,
+						RepoRoot:       st.RepoRoot,
+						Action:         act,
+						HasConfig:      st.HasConfig,
+						ConfiguredMode: st.ConfiguredMode,
+						Running:        st.Running,
+						Started:        false,
+						Tracked:        st.Tracked,
+						LastUsedAt:     st.LastUsedAt,
+					}, nil
+				}
+			}
+		}
+	}
+
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
 
-	cmd, err := m.router.PrepareDevContainerLifecycleCommand(taskCtx, repoRoot, rebuild)
+	cmd, cleanupOverride, err := m.router.PrepareDevContainerLifecycleCommandWithCleanup(taskCtx, repoRoot, rebuild)
 	if err != nil {
 		cancel()
 		if errors.Is(err, exec.ErrNotFound) {
@@ -281,7 +289,6 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		}
 		return nil, err
 	}
-	cmd.Env = runtime.SanitizeDevContainerEnv(m.output.FilterEnv(os.Environ()))
 
 	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
@@ -290,12 +297,14 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 	var logPath string
 	if logDir := m.output.LogDir(); logDir != "" {
 		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
+			cleanupOverride()
 			cancel()
 			return nil, fmt.Errorf("create task log dir: %w", mkErr)
 		}
 		logPath = filepath.Join(logDir, id+".log")
 		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
+			cleanupOverride()
 			cancel()
 			return nil, fmt.Errorf("create background log file: %w", openErr)
 		}
@@ -315,6 +324,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 	cmd.Stderr = buf
 
 	if err := cmd.Start(); err != nil {
+		cleanupOverride()
 		cancel()
 		if logFile != nil {
 			_ = logFile.Close()
@@ -355,6 +365,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 		logFile:  logFile,
 		doneCh:   make(chan struct{}),
 		onComplete: func(status BGStatus) {
+			defer cleanupOverride()
 			defer releaseLifecycle()
 			if status == BGStatusCompleted {
 				m.router.MarkDevContainerTracked(repoRoot)
@@ -363,6 +374,7 @@ func (m *Manager) startDevContainerLifecycleBG(project, repoRoot, act string, ti
 	}
 
 	if err := commitBG(id, bt); err != nil {
+		cleanupOverride()
 		return nil, err
 	}
 

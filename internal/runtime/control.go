@@ -85,33 +85,31 @@ func (e *DevContainerExecutor) Up(ctx context.Context, workspaceFolder string) (
 	return true, nil
 }
 
-// PrepareLifecycleCommand constructs an exec.Cmd for `devcontainer up` (or rebuild with
-// `--remove-existing-container`) so callers can run it asynchronously with full log streaming.
-func (e *DevContainerExecutor) PrepareLifecycleCommand(ctx context.Context, workspaceFolder string, rebuild bool) (*exec.Cmd, error) {
+// PrepareLifecycleCommandWithCleanup constructs an exec.Cmd for `devcontainer up` (or rebuild)
+// and returns a cleanup callback to remove any temporary `--override-config` file once the
+// command completes or fails to start.
+func (e *DevContainerExecutor) PrepareLifecycleCommandWithCleanup(ctx context.Context, workspaceFolder string, rebuild bool) (*exec.Cmd, func(), error) {
+	noop := func() {}
 	folder := strings.TrimSpace(workspaceFolder)
 	if folder == "" {
-		return nil, errors.New("workspace folder cannot be empty")
+		return nil, noop, errors.New("workspace folder cannot be empty")
 	}
 	if !hasDevContainerConfig(folder) {
-		return nil, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", folder)
+		return nil, noop, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json", folder)
 	}
-	if err := e.validateConfig(folder); err != nil {
-		return nil, err
+	args, cleanup, err := e.buildDevContainerUpArgs(folder, rebuild)
+	if err != nil {
+		return nil, noop, err
 	}
 	if _, err := exec.LookPath(e.cli); err != nil {
-		return nil, fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
+		cleanup()
+		return nil, noop, fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
-
-	args := []string{"up"}
-	if rebuild {
-		args = append(args, "--remove-existing-container")
-	}
-	args = append(args, "--workspace-folder", folder)
 
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = folder
-	cmd.Env = e.sanitizeEnv(os.Environ())
-	return cmd, nil
+	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
+	return cmd, cleanup, nil
 }
 
 // Rebuild recreates the Dev Container for workspaceFolder using
@@ -141,14 +139,17 @@ func (e *DevContainerExecutor) Rebuild(ctx context.Context, workspaceFolder stri
 }
 
 func (e *DevContainerExecutor) runDevContainerRebuild(ctx context.Context, workspaceFolder string) error {
-	if err := e.validateConfig(workspaceFolder); err != nil {
+	args, cleanup, err := e.buildDevContainerUpArgs(workspaceFolder, true)
+	if err != nil {
 		return err
 	}
+	defer cleanup()
 	if _, err := exec.LookPath(e.cli); err != nil {
 		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
-	cmd := exec.CommandContext(ctx, e.cli, "up", "--remove-existing-container", "--workspace-folder", workspaceFolder)
-	cmd.Env = e.sanitizeEnv(os.Environ())
+	cmd := exec.CommandContext(ctx, e.cli, args...)
+	cmd.Dir = workspaceFolder
+	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -215,15 +216,21 @@ func (r *Router) DevContainerStatus(ctx context.Context, projectName, repoRoot s
 	return r.devContainer.Status(ctx, repoRoot, r.EffectiveMode(projectName))
 }
 
+// ValidateDevContainerConfig validates repoRoot's Dev Container configuration using
+// the router's DevContainerExecutor sanitized + envFiltered lookup environment.
+func (r *Router) ValidateDevContainerConfig(repoRoot string) error {
+	return r.devContainer.ValidateConfig(repoRoot)
+}
+
 // UpDevContainer ensures the Dev Container for repoRoot is running.
 func (r *Router) UpDevContainer(ctx context.Context, repoRoot string) (bool, error) {
 	return r.devContainer.Up(ctx, repoRoot)
 }
 
-// PrepareDevContainerLifecycleCommand prepares a `devcontainer up` (or rebuild) command
-// for asynchronous background execution.
-func (r *Router) PrepareDevContainerLifecycleCommand(ctx context.Context, repoRoot string, rebuild bool) (*exec.Cmd, error) {
-	return r.devContainer.PrepareLifecycleCommand(ctx, repoRoot, rebuild)
+// PrepareDevContainerLifecycleCommandWithCleanup prepares a `devcontainer up` (or rebuild) command
+// for asynchronous background execution and returns a cleanup callback for temporary override configs.
+func (r *Router) PrepareDevContainerLifecycleCommandWithCleanup(ctx context.Context, repoRoot string, rebuild bool) (*exec.Cmd, func(), error) {
+	return r.devContainer.PrepareLifecycleCommandWithCleanup(ctx, repoRoot, rebuild)
 }
 
 // RebuildDevContainer rebuilds the Dev Container for repoRoot.

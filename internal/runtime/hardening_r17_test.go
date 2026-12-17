@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestValidateDevContainerConfig_LocalEnvExcludesProxyAndDockerVars_R17(t *testing.T) {
+func TestValidateDevContainerConfig_LocalEnvAllowsProxyAndExcludesDockerVars_R17(t *testing.T) {
 	ws := t.TempDir()
 	dcDir := filepath.Join(ws, ".devcontainer")
 	if err := os.MkdirAll(dcDir, 0o755); err != nil {
@@ -20,14 +20,29 @@ func TestValidateDevContainerConfig_LocalEnvExcludesProxyAndDockerVars_R17(t *te
 		}
 	}
 
+	allowed := []struct {
+		name string
+		cfg  string
+	}{
+		{"HTTP_PROXY", `{"image":"debian:bookworm-slim","containerEnv":{"http_proxy":"${localEnv:HTTP_PROXY}"}}`},
+		{"HTTPS_PROXY", `{"image":"debian:bookworm-slim","remoteEnv":{"https_proxy":"${localEnv:HTTPS_PROXY:http://127.0.0.1:7890}"}}`},
+		{"NO_PROXY", `{"image":"debian:bookworm-slim","remoteEnv":{"no_proxy":"${localEnv:NO_PROXY}"}}`},
+		{"ALL_PROXY", `{"image":"debian:bookworm-slim","build":{"args":{"P":"${localEnv:ALL_PROXY}"}}}`},
+		{"FTP_PROXY", `{"image":"debian:bookworm-slim","remoteEnv":{"ftp_proxy":"${localEnv:FTP_PROXY}"}}`},
+	}
+	for _, tc := range allowed {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			writeCfg(t, tc.cfg)
+			if err := ValidateDevContainerConfig(ws); err != nil {
+				t.Fatalf("expected ${localEnv:%s} to be allowed in devcontainer.json, got: %v", tc.name, err)
+			}
+		})
+	}
+
 	blocked := []struct {
 		name string
 		cfg  string
 	}{
-		{"HTTP_PROXY", `{"image":"debian:bookworm-slim","containerEnv":{"LEAK":"${localEnv:HTTP_PROXY}"}}`},
-		{"HTTPS_PROXY", `{"image":"debian:bookworm-slim","remoteEnv":{"LEAK":"${localEnv:HTTPS_PROXY}"}}`},
-		{"ALL_PROXY", `{"image":"debian:bookworm-slim","build":{"args":{"P":"${localEnv:ALL_PROXY}"}}}`},
-		{"FTP_PROXY", `{"image":"debian:bookworm-slim","remoteEnv":{"LEAK":"${localEnv:FTP_PROXY}"}}`},
 		{"DOCKER_HOST", `{"image":"debian:bookworm-slim","remoteEnv":{"LEAK":"${localEnv:DOCKER_HOST}"}}`},
 		{"DOCKER_CONFIG", `{"image":"debian:bookworm-slim","remoteEnv":{"LEAK":"${localEnv:DOCKER_CONFIG}"}}`},
 	}
