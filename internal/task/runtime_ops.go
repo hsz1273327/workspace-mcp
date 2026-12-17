@@ -133,13 +133,9 @@ func (m *Manager) CollectRuntimeDiagnostics(ctx context.Context, opts Diagnostic
 
 	allTasks := m.ListBG()
 	runningCount := 0
-	runningReviewIDs := make(map[string]struct{})
 	for _, t := range allTasks {
 		if t.Status == BGStatusRunning {
 			runningCount++
-			if strings.HasPrefix(t.ID, "rev-") {
-				runningReviewIDs[t.ID] = struct{}{}
-			}
 		}
 	}
 
@@ -152,7 +148,7 @@ func (m *Manager) CollectRuntimeDiagnostics(ctx context.Context, opts Diagnostic
 		logDir = m.output.LogDir()
 	}
 	logFiles, logBytes := scanDirStats(logDir)
-	orphanList, _ := m.findOrphanReviewWorktrees(runningReviewIDs)
+	orphanList, _ := m.findOrphanReviewWorktrees()
 	orphanWorktrees := len(orphanList)
 
 	dockerStatus := "unavailable"
@@ -212,13 +208,9 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 	}
 
 	allTasks := m.ListBG()
-	runningReviewIDs := make(map[string]struct{})
 	activeLogPaths := make(map[string]struct{})
 	for _, t := range allTasks {
 		if t.Status == BGStatusRunning {
-			if strings.HasPrefix(t.ID, "rev-") {
-				runningReviewIDs[t.ID] = struct{}{}
-			}
 			if t.LogPath != "" {
 				activeLogPaths[filepath.Clean(t.LogPath)] = struct{}{}
 			}
@@ -234,7 +226,7 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 	for _, scope := range effScopes {
 		switch scope {
 		case GCScopeOrphanReviewWorktrees:
-			orphans, skippedActive := m.findOrphanReviewWorktrees(runningReviewIDs)
+			orphans, skippedActive := m.findOrphanReviewWorktrees()
 			res.SkippedActiveLocked += skippedActive
 			for _, fullPath := range orphans {
 				size := dirSizeBytes(fullPath)
@@ -249,7 +241,7 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 					})
 					continue
 				}
-				if rmErr := os.RemoveAll(fullPath); rmErr != nil {
+				if rmErr := m.removeOrphanReviewWorktree(ctx, fullPath); rmErr != nil {
 					res.Items = append(res.Items, GCItemSummary{
 						Scope:  scope,
 						Target: name,
@@ -472,7 +464,10 @@ func (m *Manager) isReviewWorktreeActive(dir string) bool {
 	return m.activeReviewWorktrees[clean] > 0
 }
 
-func (m *Manager) findOrphanReviewWorktrees(runningReviewIDs map[string]struct{}) ([]string, int) {
+// findOrphanReviewWorktrees lists review worktree directories that are not
+// currently registered in activeReviewWorktrees (PrepareReview registers each
+// worktree via RegisterActiveReviewWorktree before running git worktree add).
+func (m *Manager) findOrphanReviewWorktrees() ([]string, int) {
 	if m.guard == nil {
 		return nil, 0
 	}
@@ -489,7 +484,7 @@ func (m *Manager) findOrphanReviewWorktrees(runningReviewIDs map[string]struct{}
 		}
 		name := entry.Name()
 		fullPath := filepath.Join(reviewBase, name)
-		if _, running := runningReviewIDs[name]; running || m.isReviewWorktreeActive(fullPath) {
+		if m.isReviewWorktreeActive(fullPath) {
 			skippedActive++
 			continue
 		}
@@ -497,6 +492,70 @@ func (m *Manager) findOrphanReviewWorktrees(runningReviewIDs map[string]struct{}
 	}
 	sort.Strings(orphans)
 	return orphans, skippedActive
+}
+
+// resolveMainRepoFromWorktree parses a worktree's .git file ("gitdir: ...") and
+// returns the owning main repository root if it resides inside m.guard.Root().
+func (m *Manager) resolveMainRepoFromWorktree(wtDir string) string {
+	if m.guard == nil {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(wtDir, ".git"))
+	if err != nil || len(raw) > 4096 {
+		return ""
+	}
+	line := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(line, "gitdir:") {
+		return ""
+	}
+	gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if gitDir == "" {
+		return ""
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(wtDir, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+	if filepath.Base(filepath.Dir(gitDir)) != "worktrees" {
+		return ""
+	}
+	dotGit := filepath.Dir(filepath.Dir(gitDir))
+	if filepath.Base(dotGit) != ".git" {
+		return ""
+	}
+	mainRepo := filepath.Dir(dotGit)
+	root := filepath.Clean(m.guard.Root())
+	if rel, err := filepath.Rel(root, mainRepo); err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return mainRepo
+}
+
+func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath string) error {
+	mainRepo := m.resolveMainRepoFromWorktree(fullPath)
+	canRunGit := mainRepo != "" && security.ValidateRepoGitConfig(mainRepo) == nil
+	if canRunGit {
+		rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(rmCtx, "git", "-C", mainRepo, "worktree", "remove", "--force", fullPath)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
+		if err := cmd.Run(); err == nil {
+			if _, statErr := os.Stat(fullPath); os.IsNotExist(statErr) {
+				return nil
+			}
+		}
+	}
+	if rmErr := os.RemoveAll(fullPath); rmErr != nil {
+		return rmErr
+	}
+	if canRunGit {
+		pruneCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(pruneCtx, "git", "-C", mainRepo, "worktree", "prune")
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
+		_ = cmd.Run()
+	}
+	return nil
 }
 
 // ReadCgroupStats parses Linux cgroup v2 or v1 resource watermarks under cgroupRoot.

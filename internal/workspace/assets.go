@@ -376,6 +376,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if containsGitMetadataSegment(relDestCheck) {
 		return nil, fmt.Errorf("destination %q must not target .git metadata paths", dest)
 	}
+	if hasHiddenPathSegment(relDestCheck) {
+		return nil, fmt.Errorf("destination %q must not reference hidden dot-prefixed paths (such as .git or .env)", dest)
+	}
 	relParentDir := filepath.Dir(relDestCheck)
 
 	destRoot, err := os.OpenRoot(repoRoot)

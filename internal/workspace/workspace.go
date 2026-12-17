@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -431,7 +432,11 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 				// rather than returning empty content for single-line minified files.
 				prefix := line
 				if len(prefix) > maxReadFileBytes {
-					prefix = prefix[:maxReadFileBytes]
+					cut := maxReadFileBytes
+					for cut > 0 && !utf8.RuneStart(prefix[cut]) {
+						cut--
+					}
+					prefix = prefix[:cut]
 				}
 				out.WriteString(prefix)
 				writtenBytes += len(prefix)

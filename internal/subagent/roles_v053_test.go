@@ -351,3 +351,39 @@ func TestCaptureWorkspaceSnapshotTotalBytesBudgetFailClosed(t *testing.T) {
 		t.Fatalf("expected INCOMPLETE ROLLBACK footer mentioning %q, got:\n%s", target, footer)
 	}
 }
+
+func TestEnforceWritePolicyRestoresSymlinkInsideDeletedDir(t *testing.T) {
+	repo := t.TempDir()
+	assetsDir := filepath.Join(repo, "assets", "sprites")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(assetsDir, "hero.png")
+	if err := os.Symlink("../shared/hero.png", linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+
+	// Delete the entire parent directory containing the tracked symlink.
+	if err := os.RemoveAll(filepath.Join(repo, "assets")); err != nil {
+		t.Fatal(err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err != nil {
+		t.Fatalf("expected full rollback without error, got err=%v audit=%+v", err, audit)
+	}
+	if !audit.PolicyViolation || len(audit.UnrestoredPaths) != 0 {
+		t.Fatalf("expected PolicyViolation=true and UnrestoredPaths empty, got %+v", audit)
+	}
+	if gotTarget, err := os.Readlink(linkPath); err != nil || gotTarget != "../shared/hero.png" {
+		t.Fatalf("expected symlink %q restored to ../shared/hero.png, got target=%q err=%v", linkPath, gotTarget, err)
+	}
+}

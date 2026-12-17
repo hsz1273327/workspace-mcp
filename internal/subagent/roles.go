@@ -676,22 +676,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		}
 	}
 
-	// 4. Check deleted symlinks.
-	for rel, origTarget := range snap.symlinks {
-		if _, stillExists := after.symlinks[rel]; stillExists {
-			continue
-		}
-		if isPermitted(rel) {
-			audit.AllowedChanges = append(audit.AllowedChanges, rel)
-			continue
-		}
-		recordViolation(rel)
-		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
-			recordRollback(rel)
-		}
-	}
-
-	// 5. Check created directories outside permitted scope (remove deepest-first).
+	// 4. Check created directories outside permitted scope (remove deepest-first).
 	var createdDirs []string
 	for rel := range after.dirs {
 		if _, existed := snap.dirs[rel]; !existed {
@@ -730,7 +715,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		}
 	}
 
-	// 6. Check deleted directories outside permitted scope (recreate shallowest-first).
+	// 5. Check deleted directories outside permitted scope (recreate shallowest-first).
 	var deletedDirs []string
 	for rel := range snap.dirs {
 		if _, stillExists := after.dirs[rel]; !stillExists {
@@ -756,6 +741,27 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			if chErr := root.Chmod(rel, perm); chErr == nil {
 				recordRollback(rel)
 			}
+		}
+	}
+
+	// 6. Check deleted symlinks AFTER deleted directories are recreated so symlinks
+	// inside deleted directories can be restored cleanly without ENOENT.
+	for rel, origTarget := range snap.symlinks {
+		if _, stillExists := after.symlinks[rel]; stillExists {
+			continue
+		}
+		if isPermitted(rel) {
+			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+			continue
+		}
+		recordViolation(rel)
+		if parent := path.Dir(rel); parent != "." && parent != "" {
+			if mkErr := root.MkdirAll(parent, 0o755); mkErr != nil {
+				continue
+			}
+		}
+		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
+			recordRollback(rel)
 		}
 	}
 

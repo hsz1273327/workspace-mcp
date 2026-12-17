@@ -593,24 +593,25 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 		m.activeSync[key]++
 		m.activeLifecycle[key]++
 	}
+	m.syncWG.Add(1)
 	m.mu.Unlock()
 
 	var once sync.Once
 	release = func() {
 		once.Do(func() {
-			if key == "" {
-				return
+			defer m.syncWG.Done()
+			if key != "" {
+				m.mu.Lock()
+				m.activeSync[key]--
+				if m.activeSync[key] <= 0 {
+					delete(m.activeSync, key)
+				}
+				m.activeLifecycle[key]--
+				if m.activeLifecycle[key] <= 0 {
+					delete(m.activeLifecycle, key)
+				}
+				m.mu.Unlock()
 			}
-			m.mu.Lock()
-			m.activeSync[key]--
-			if m.activeSync[key] <= 0 {
-				delete(m.activeSync, key)
-			}
-			m.activeLifecycle[key]--
-			if m.activeLifecycle[key] <= 0 {
-				delete(m.activeLifecycle, key)
-			}
-			m.mu.Unlock()
 		})
 	}
 	return release, false, nil

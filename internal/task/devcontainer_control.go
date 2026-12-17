@@ -122,6 +122,8 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 		effTimeout := clampTimeout(opts.Timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 		execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 		defer cancel()
+		unregCancel := m.registerSyncCancel(cancel)
+		defer unregCancel()
 
 		started, err := m.router.UpDevContainer(execCtx, repoRoot)
 		if err != nil {
@@ -168,6 +170,8 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 		effTimeout := clampTimeout(opts.Timeout, m.limits.MaxSyncTimeout, m.limits.MaxSyncTimeout)
 		execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 		defer cancel()
+		unregCancel := m.registerSyncCancel(cancel)
+		defer unregCancel()
 
 		if err := m.router.RebuildDevContainer(execCtx, repoRoot); err != nil {
 			if errors.Is(err, exec.ErrNotFound) {
@@ -206,6 +210,8 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 	effTimeout := clampTimeout(opts.Timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 	defer cancel()
+	unregCancel := m.registerSyncCancel(cancel)
+	defer unregCancel()
 
 	stopped, err := m.router.StopDevContainer(execCtx, repoRoot)
 	if err != nil {

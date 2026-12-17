@@ -302,8 +302,10 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 			cleanupOnce.Do(func() {
 				rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer rmCancel()
-				_, _ = e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "remove", "--force", wtDir)
-				_ = os.RemoveAll(wtDir)
+				if _, rmErr := e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "remove", "--force", wtDir); rmErr != nil {
+					_ = os.RemoveAll(wtDir)
+					_, _ = e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "prune")
+				}
 				if unregWT != nil {
 					unregWT()
 				}
