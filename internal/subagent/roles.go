@@ -502,6 +502,11 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 			continue
 		}
 		if entry.IsDir() {
+			if info, statErr := entry.Info(); statErr == nil {
+				dirs[rel] = info.Mode().Perm()
+			} else {
+				dirs[rel] = 0o755
+			}
 			if _, skip := snapshotSkipDirs[name]; skip {
 				if rel == ".git" {
 					continue
@@ -512,11 +517,6 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 				}
 				skippedDirs[rel] = digest
 				continue
-			}
-			if info, statErr := entry.Info(); statErr == nil {
-				dirs[rel] = info.Mode().Perm()
-			} else {
-				dirs[rel] = 0o755
 			}
 			if err := walkRootFiles(root, repoRoot, rel, out, symlinks, dirs, other, skippedDirs, captureData, capturedBytes); err != nil {
 				return err
@@ -741,6 +741,25 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			if chErr := root.Chmod(rel, perm); chErr == nil {
 				recordRollback(rel)
 			}
+		}
+	}
+
+	// 5b. Check permission mode changes on pre-existing directories outside permitted scope.
+	for rel, origPerm := range snap.dirs {
+		curPerm, stillExists := after.dirs[rel]
+		if !stillExists || curPerm == origPerm {
+			continue
+		}
+		if isPermitted(rel) {
+			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+			continue
+		}
+		recordViolation(rel)
+		if origPerm == 0 {
+			origPerm = 0o755
+		}
+		if chErr := root.Chmod(rel, origPerm); chErr == nil {
+			recordRollback(rel)
 		}
 	}
 

@@ -518,7 +518,7 @@ func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, ma
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return s.searchCodeBuiltin(searchRoot, re, maxResults)
+	return s.searchCodeBuiltin(ctx, searchRoot, re, maxResults)
 }
 
 func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, pattern string, maxResults int) ([]SearchMatch, bool) {
@@ -612,7 +612,10 @@ func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, patter
 	return matches, true
 }
 
-func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxResults int) ([]SearchMatch, error) {
+func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *regexp.Regexp, maxResults int) ([]SearchMatch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rootFD, err := os.OpenRoot(s.guard.Root())
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root: %w", err)
@@ -623,6 +626,9 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 	stopErr := errors.New("search limit reached")
 
 	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			if path == searchRoot {
 				return err
@@ -647,8 +653,11 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 			return nil
 		}
 
-		fileMatches, scanErr := searchSingleFile(rootFD, s.guard.Root(), path, re, maxResults-len(matches))
+		fileMatches, scanErr := searchSingleFile(ctx, rootFD, s.guard.Root(), path, re, maxResults-len(matches))
 		if scanErr != nil {
+			if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
+				return scanErr
+			}
 			return nil
 		}
 		matches = append(matches, fileMatches...)
@@ -659,12 +668,15 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 	})
 
 	if walkErr != nil && !errors.Is(walkErr, stopErr) {
+		if errors.Is(walkErr, context.Canceled) || errors.Is(walkErr, context.DeadlineExceeded) {
+			return nil, walkErr
+		}
 		return nil, fmt.Errorf("walk directory: %w", walkErr)
 	}
 	return matches, nil
 }
 
-func searchSingleFile(rootFD *os.Root, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
+func searchSingleFile(ctx context.Context, rootFD *os.Root, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
 	relPath, err := filepath.Rel(root, path)
 	if err != nil || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) || filepath.IsAbs(relPath) {
 		return nil, fmt.Errorf("path %q escapes workspace root", path)
@@ -699,6 +711,9 @@ func searchSingleFile(rootFD *os.Root, root, path string, re *regexp.Regexp, rem
 	var hits []SearchMatch
 	lineNo := 0
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		lineNo++
 		line := scanner.Text()
 		if re.MatchString(line) {

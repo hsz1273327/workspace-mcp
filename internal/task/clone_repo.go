@@ -585,21 +585,41 @@ func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) (str
 		if statErr == nil {
 			age := time.Since(info.ModTime())
 			if age > staleAfter {
-				// Atomically claim the stale lock via Rename so concurrent callers
-				// cannot unlink a fresh lock created by another winner.
-				stalePath := lockPath + ".stale." + token
-				if renameErr := os.Rename(lockPath, stalePath); renameErr == nil {
-					slog.Warn("removing stale clone lock file",
-						"project", projectID,
-						"lock_path", lockPath,
-						"age", age.Round(time.Second).String(),
-						"max_bg_timeout", staleAfter.String(),
-					)
-					_ = os.Remove(stalePath)
-					if retryErr := createLock(); retryErr == nil {
-						return token, nil
-					} else if !os.IsExist(retryErr) {
-						return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+				// Serialize stale-lock takeover across separate processes using an atomic
+				// claim directory, then re-verify staleness before renaming the lock file.
+				claimDir := lockPath + ".claim"
+				claimErr := os.Mkdir(claimDir, 0o700)
+				if os.IsExist(claimErr) {
+					if cInfo, cStatErr := os.Stat(claimDir); cStatErr == nil && time.Since(cInfo.ModTime()) > 30*time.Second {
+						_ = os.Remove(claimDir)
+						claimErr = os.Mkdir(claimDir, 0o700)
+					}
+				}
+				if claimErr == nil {
+					defer func() { _ = os.Remove(claimDir) }()
+					reInfo, reStatErr := os.Stat(lockPath)
+					if reStatErr == nil && time.Since(reInfo.ModTime()) > staleAfter {
+						stalePath := lockPath + ".stale." + token
+						if renameErr := os.Rename(lockPath, stalePath); renameErr == nil {
+							slog.Warn("removing stale clone lock file",
+								"project", projectID,
+								"lock_path", lockPath,
+								"age", time.Since(reInfo.ModTime()).Round(time.Second).String(),
+								"max_bg_timeout", staleAfter.String(),
+							)
+							_ = os.Remove(stalePath)
+							if retryErr := createLock(); retryErr == nil {
+								return token, nil
+							} else if !os.IsExist(retryErr) {
+								return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+							}
+						}
+					} else if os.IsNotExist(reStatErr) {
+						if retryErr := createLock(); retryErr == nil {
+							return token, nil
+						} else if !os.IsExist(retryErr) {
+							return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+						}
 					}
 				}
 			}

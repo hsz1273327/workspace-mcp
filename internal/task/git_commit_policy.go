@@ -338,7 +338,7 @@ func gitNameOnlyList(ctx context.Context, repoRoot, resolvedDir string, cmdEnv [
 	}
 	var files []string
 	for _, raw := range bytes.Split(out, []byte{0}) {
-		s := strings.TrimSpace(string(raw))
+		s := string(raw)
 		if s != "" {
 			files = append(files, filepath.ToSlash(s))
 		}

@@ -56,3 +56,35 @@ func TestDispatchSessionDir_IsolatesPerRepoInDirectMode(t *testing.T) {
 		t.Fatalf("distinct repos must get distinct session_dirs in direct mode: %q", dirA)
 	}
 }
+
+func TestEnforceWritePolicy_DetectsAndRollsBackProtectedDirChmod(t *testing.T) {
+	repoRoot := t.TempDir()
+	protDir := filepath.Join(repoRoot, "protected")
+	if err := os.MkdirAll(protDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Chmod(protDir, 0o755); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	snap, err := CaptureWorkspaceSnapshot(repoRoot)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	if err := os.Chmod(protDir, 0o700); err != nil {
+		t.Fatalf("chmod mutate: %v", err)
+	}
+	audit, err := EnforceWritePolicy(snap, repoRoot, []string{"docs/**"}, nil)
+	if err != nil {
+		t.Fatalf("EnforceWritePolicy: %v", err)
+	}
+	if !slices.Contains(audit.ViolatedPaths, "protected") || !slices.Contains(audit.RolledBackPaths, "protected") {
+		t.Fatalf("expected protected dir chmod violation and rollback, got %+v", audit)
+	}
+	info, err := os.Stat(protDir)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("expected protected dir mode restored to 0755, got %04o", info.Mode().Perm())
+	}
+}

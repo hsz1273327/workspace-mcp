@@ -190,16 +190,49 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 			}
 			if info.IsDir() {
 				dotGitResolved := filepath.Join(curResolved, ".git")
-				configs := existingPaths(
+				candidates := []string{
 					filepath.Join(dotGitResolved, "config"),
 					filepath.Join(dotGitResolved, "config.worktree"),
-				)
-				if err := verifyContainedConfigFiles(dotGitResolved, configs); err != nil {
+				}
+				// Git also honors $GIT_DIR/commondir even in standard .git directories; validate
+				// and scan any commondir target so a malicious repo cannot redirect config loading.
+				commonFile := filepath.Join(dotGitResolved, "commondir")
+				if cInfo, cStatErr := os.Lstat(commonFile); cStatErr == nil {
+					if cInfo.Mode()&os.ModeSymlink != 0 || !cInfo.Mode().IsRegular() {
+						return nil, fmt.Errorf("refusing control-plane git execution: unsafe .git/commondir %q", commonFile)
+					}
+					commonRaw, cReadErr := os.ReadFile(commonFile)
+					if cReadErr != nil {
+						return nil, fmt.Errorf("read .git/commondir %q: %w", commonFile, cReadErr)
+					}
+					if commonRel := strings.TrimSpace(string(commonRaw)); commonRel != "" {
+						commonDir := commonRel
+						if !filepath.IsAbs(commonDir) {
+							commonDir = filepath.Clean(filepath.Join(dotGitResolved, commonDir))
+						}
+						commonResolved, crErr := filepath.EvalSymlinks(commonDir)
+						if crErr != nil {
+							return nil, fmt.Errorf("resolve .git/commondir %q: %w", commonDir, crErr)
+						}
+						if !isPathStrictlyInside(curResolved, commonResolved) {
+							return nil, fmt.Errorf("refusing control-plane git execution: .git/commondir %q escapes repository root %q", commonDir, cur)
+						}
+						candidates = append(candidates,
+							filepath.Join(commonResolved, "config"),
+							filepath.Join(commonResolved, "config.worktree"),
+						)
+					}
+				} else if !os.IsNotExist(cStatErr) {
+					return nil, fmt.Errorf("stat .git/commondir %q: %w", commonFile, cStatErr)
+				}
+				configs := existingPaths(candidates...)
+				if err := verifyContainedConfigFiles(curResolved, configs); err != nil {
 					return nil, err
 				}
 				return configs, nil
 			}
-			// Linked worktree or submodule: .git is a regular file containing "gitdir: <path>".
+			// Linked worktree: .git is a regular file containing "gitdir: <path>"
+			// (submodules whose gitdir resides outside the checkout root are fail-closed).
 			raw, readErr := os.ReadFile(dotGit)
 			if readErr != nil {
 				return nil, fmt.Errorf("read .git pointer %q: %w", dotGit, readErr)

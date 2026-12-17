@@ -1,7 +1,10 @@
 package workspace
 
 import (
+	"context"
+	"errors"
 	"os"
+	"regexp"
 	"path/filepath"
 	"testing"
 
@@ -31,5 +34,27 @@ func TestSearchCode_FilenameWithColon(t *testing.T) {
 	}
 	if len(matches) != 1 || matches[0].File != "github.com/org/demo/dir:v1/a:b.txt" || matches[0].Line != 1 {
 		t.Fatalf("unexpected matches for colon path: %+v", matches)
+	}
+}
+
+func TestSearchCodeBuiltin_HonorsContextCancellation(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "demo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("needle\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	guard, err := security.NewPathGuard(root, []string{"github.com/org/demo"})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	svc := NewService(guard)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = svc.searchCodeBuiltin(ctx, repo, regexp.MustCompile("needle"), 10)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from searchCodeBuiltin, got %v", err)
 	}
 }

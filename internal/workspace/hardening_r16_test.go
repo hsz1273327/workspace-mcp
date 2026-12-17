@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -42,12 +43,12 @@ func TestSearchCodeBuiltin_UsesOSRootToRejectSymlinkEscape_R16(t *testing.T) {
 	}
 	defer func() { _ = rootFD.Close() }()
 
-	if _, err := searchSingleFile(rootFD, guard.Root(), linkPath, regexp.MustCompile("OUTSIDE_SECRET_TOKEN_R16"), 10); err == nil {
+	if _, err := searchSingleFile(context.Background(), rootFD, guard.Root(), linkPath, regexp.MustCompile("OUTSIDE_SECRET_TOKEN_R16"), 10); err == nil {
 		t.Fatal("expected searchSingleFile with os.Root to reject symlink pointing outside workspace root")
 	}
 
 	// Builtin search must find safe file and never leak outside symlink target.
-	secretMatches, err := svc.searchCodeBuiltin(repoDir, regexp.MustCompile("OUTSIDE_SECRET_TOKEN_R16"), 10)
+	secretMatches, err := svc.searchCodeBuiltin(context.Background(), repoDir, regexp.MustCompile("OUTSIDE_SECRET_TOKEN_R16"), 10)
 	if err != nil {
 		t.Fatalf("searchCodeBuiltin(secret): %v", err)
 	}
@@ -55,7 +56,7 @@ func TestSearchCodeBuiltin_UsesOSRootToRejectSymlinkEscape_R16(t *testing.T) {
 		t.Fatalf("expected 0 matches for outside symlink target, got %+v", secretMatches)
 	}
 
-	safeMatches, err := svc.searchCodeBuiltin(repoDir, regexp.MustCompile("SAFE_TOKEN_R16"), 10)
+	safeMatches, err := svc.searchCodeBuiltin(context.Background(), repoDir, regexp.MustCompile("SAFE_TOKEN_R16"), 10)
 	if err != nil {
 		t.Fatalf("searchCodeBuiltin(safe): %v", err)
 	}
