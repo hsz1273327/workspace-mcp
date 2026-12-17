@@ -649,7 +649,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		}
 		runArgs = append(runArgs, e.dockerSecurityArgs()...)
 		if repoRoot != "" {
-			runArgs = append(runArgs, "-v", repoRoot+":"+repoRoot+":rw")
+			runArgs = append(runArgs, buildScopedDockerRepoMounts(repoRoot, req.WritablePaths)...)
 		}
 		if sd := e.dispatchSessionDir(repoRoot); sd != "" {
 			if err := os.MkdirAll(sd, 0o700); err != nil {
@@ -1154,4 +1154,44 @@ func (b *boundedBuffer) Bytes() []byte {
 	out := make([]byte, b.buf.Len())
 	copy(out, b.buf.Bytes())
 	return out
+}
+
+// buildScopedDockerRepoMounts builds Docker -v mount flags for role-scoped dispatch.
+// Mirroring direct-mode Landlock confinement, the repository root is mounted read-only
+// and only concrete writable directories derived from writableGlobs are overlaid :rw.
+// When a top-level file glob requires the repository root itself to be :rw, .git and
+// pre-existing skipped dependency directories are overlaid :ro so they cannot be poisoned.
+func buildScopedDockerRepoMounts(repoRoot string, writableGlobs []string) []string {
+	cleanRoot := filepath.Clean(repoRoot)
+	realRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		realRoot = cleanRoot
+	}
+	rwDirs := DeriveLandlockRWDirs(cleanRoot, writableGlobs)
+	rootWritable := false
+	for _, d := range rwDirs {
+		if filepath.Clean(d) == cleanRoot || filepath.Clean(d) == realRoot {
+			rootWritable = true
+			break
+		}
+	}
+	if !rootWritable {
+		args := []string{"-v", cleanRoot + ":" + cleanRoot + ":ro"}
+		for _, d := range rwDirs {
+			args = append(args, "-v", d+":"+d+":rw")
+		}
+		return args
+	}
+
+	args := []string{"-v", cleanRoot + ":" + cleanRoot + ":rw"}
+	for _, protected := range []string{".git", "node_modules", "vendor", ".venv"} {
+		if protected != ".git" && matchesRoleAnyGlob(protected, writableGlobs) {
+			continue
+		}
+		p := filepath.Join(cleanRoot, protected)
+		if info, lerr := os.Lstat(p); lerr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			args = append(args, "-v", p+":"+p+":ro")
+		}
+	}
+	return args
 }

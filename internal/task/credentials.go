@@ -3,6 +3,7 @@ package task
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -871,4 +872,53 @@ func (c *ControlCredentials) GiteaLoginMatchesHost(loginName, expectedHost strin
 		return false
 	}
 	return got == want
+}
+
+// resolveOriginHostPort extracts the host (including non-default :port when present)
+// from a repository's [remote "origin"] url in .git/config without invoking git.
+func resolveOriginHostPort(repoRoot string) string {
+	if strings.TrimSpace(repoRoot) == "" {
+		return ""
+	}
+	cfgPath := filepath.Join(repoRoot, ".git", "config")
+	f, err := os.Open(cfgPath)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, 128*1024))
+	if err != nil {
+		return ""
+	}
+	inOrigin := false
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inOrigin = strings.EqualFold(line, `[remote "origin"]`)
+			continue
+		}
+		if !inOrigin {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "url") {
+			continue
+		}
+		rawURL := strings.TrimSpace(v)
+		if strings.Contains(rawURL, "://") {
+			if u, parseErr := url.Parse(rawURL); parseErr == nil && strings.TrimSpace(u.Host) != "" {
+				return strings.ToLower(strings.TrimSpace(u.Host))
+			}
+		}
+		if _, rest, hasAt := strings.Cut(rawURL, "@"); hasAt {
+			if hostPart, _, hasColon := strings.Cut(rest, ":"); hasColon && strings.TrimSpace(hostPart) != "" {
+				return strings.ToLower(strings.TrimSpace(hostPart))
+			}
+		}
+		return ""
+	}
+	return ""
 }

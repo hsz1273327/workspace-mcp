@@ -902,7 +902,13 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	)
 
 	creds := m.controlCredentials()
-	cmdEnv, finalArgs := creds.PrepareCommandForHost(trimmedCLI, extractHostFromProjectID(project), m.output.FilterEnv(os.Environ()), effectiveArgs)
+	targetHost := extractHostFromProjectID(project)
+	if trimmedCLI == "git" {
+		if remoteHost := resolveOriginHostPort(repoRoot); remoteHost != "" {
+			targetHost = remoteHost
+		}
+	}
+	cmdEnv, finalArgs := creds.PrepareCommandForHost(trimmedCLI, targetHost, m.output.FilterEnv(os.Environ()), effectiveArgs)
 	switch trimmedCLI {
 	case "git":
 		cmdEnv = setEnvPairs(cmdEnv, [][2]string{
@@ -1474,12 +1480,12 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	bt.info.ExitCode = exitCode
 	bt.info.FinishedAt = &now
 	switch {
+	case waitErr == nil:
+		bt.info.Status = BGStatusCompleted
 	case bt.killRequested:
 		bt.info.Status = BGStatusKilled
 	case timedOut:
 		bt.info.Status = BGStatusTimedOut
-	case waitErr == nil:
-		bt.info.Status = BGStatusCompleted
 	default:
 		bt.info.Status = BGStatusFailed
 	}

@@ -523,6 +523,27 @@ func (s *Service) SearchCode(dir, pattern string, maxResults int) ([]SearchMatch
 	return s.SearchCodeContext(context.Background(), dir, pattern, maxResults)
 }
 
+func (s *Service) hasSkippedRepoSegment(absPath string) bool {
+	if s.guard.IsReservedPath(absPath) {
+		return true
+	}
+	project := s.guard.ProjectID(absPath)
+	if project == "" {
+		return false
+	}
+	repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
+	relFromRepo, err := filepath.Rel(repoRoot, absPath)
+	if err != nil || relFromRepo == "." || relFromRepo == "" {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(relFromRepo), "/") {
+		if strings.EqualFold(seg, ".git") || seg == "node_modules" || seg == "vendor" || seg == ".venv" {
+			return true
+		}
+	}
+	return false
+}
+
 // SearchCodeContext is like SearchCode but cancels the underlying search (including ripgrep)
 // promptly when ctx is cancelled.
 func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, maxResults int) ([]SearchMatch, error) {
@@ -540,6 +561,9 @@ func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, ma
 	searchRoot, err := s.guard.ResolveDir(dir)
 	if err != nil {
 		return nil, err
+	}
+	if s.hasSkippedRepoSegment(searchRoot) {
+		return []SearchMatch{}, nil
 	}
 
 	if maxResults <= 0 {
@@ -612,7 +636,7 @@ func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, patter
 		if parseErr != nil {
 			continue
 		}
-		if s.guard.IsReservedPath(filePath) {
+		if s.hasSkippedRepoSegment(filePath) {
 			continue
 		}
 		rel, relErr := filepath.Rel(s.guard.Root(), filePath)
@@ -672,7 +696,7 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 			}
 			return nil
 		}
-		if s.guard.IsReservedPath(path) {
+		if s.hasSkippedRepoSegment(path) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -680,7 +704,7 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 		}
 		if d.IsDir() {
 			name := d.Name()
-			if name == ".git" || name == "node_modules" || name == "vendor" || name == ".venv" {
+			if strings.EqualFold(name, ".git") || name == "node_modules" || name == "vendor" || name == ".venv" {
 				return filepath.SkipDir
 			}
 			return nil

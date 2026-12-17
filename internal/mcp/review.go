@@ -474,7 +474,7 @@ func resolveOrCloneReviewRepo(ctx context.Context, deps Dependencies, req Review
 					repoURL = "https://" + projectID + ".git"
 				}
 			}
-		} else if repoURL == "" {
+		} else {
 			return "", "", http.StatusForbidden, err
 		}
 	}
