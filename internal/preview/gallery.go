@@ -114,6 +114,9 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		galleryTitle = "Artifact Comparison Gallery"
 	}
 
+	now := s.nowFn().UTC()
+	expiresAt := now.Add(effectiveTTL)
+
 	storedItems := make([]GalleryItemResult, 0, len(items))
 	cleanupStored := func() {
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -125,7 +128,7 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		}
 	}
 	for _, it := range items {
-		created, err := s.Create(ctx, it.Filename, it.Data, effectiveTTL, clientID, it.Source)
+		created, err := s.createWithDeadline(ctx, it.Filename, it.Data, now, expiresAt, clientID, it.Source)
 		if err != nil {
 			cleanupStored()
 			return GalleryCreateResult{}, err
@@ -149,8 +152,6 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		})
 	}
 
-	now := s.nowFn().UTC()
-	expiresAt := now.Add(effectiveTTL)
 	manifest := galleryManifest{
 		Title:     galleryTitle,
 		CreatedAt: now.Format(time.RFC3339),
@@ -170,6 +171,12 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 	}
 	galleryID := hex.EncodeToString(idBytes)
 
+	manifestTTL := expiresAt.Sub(s.nowFn().UTC())
+	if manifestTTL <= 0 {
+		cleanupStored()
+		return GalleryCreateResult{}, errors.New("preview gallery TTL expired before manifest storage")
+	}
+
 	art := Artifact{
 		ID:        galleryID,
 		Filename:  "gallery.json",
@@ -179,7 +186,7 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		ExpiresAt: expiresAt,
 		Data:      manifestBytes,
 	}
-	if err := s.store.Put(ctx, art, effectiveTTL); err != nil {
+	if err := s.store.Put(ctx, art, manifestTTL); err != nil {
 		cleanupStored()
 		return GalleryCreateResult{}, fmt.Errorf("store gallery manifest: %w", err)
 	}

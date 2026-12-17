@@ -203,6 +203,7 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
 	}
 	go func() {
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -335,7 +336,9 @@ func (b *SubagentExecBridge) Close() {
 		}
 		if b.server != nil {
 			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = b.server.Shutdown(shutCtx)
+			if err := b.server.Shutdown(shutCtx); err != nil {
+				_ = b.server.Close()
+			}
 			cancel()
 		}
 		if b.dir != "" {

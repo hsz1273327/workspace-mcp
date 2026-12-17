@@ -253,6 +253,44 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 	truncated := false
 	stopErr := errors.New("list_dir entry limit reached")
 
+	skipRoot := s.guard.IsReservedPath(resolved)
+	if !skipRoot {
+		if project := s.guard.ProjectID(resolved); project != "" {
+			repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
+			if relFromRepo, relErr := filepath.Rel(repoRoot, resolved); relErr == nil && relFromRepo != "." && relFromRepo != "" {
+				for _, seg := range strings.Split(filepath.ToSlash(relFromRepo), "/") {
+					if seg == ".git" || seg == "node_modules" || seg == "vendor" || seg == ".venv" {
+						skipRoot = true
+						break
+					}
+					if !includeHidden && strings.HasPrefix(seg, ".") {
+						skipRoot = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if skipRoot {
+		relDir, relErr := filepath.Rel(s.guard.Root(), resolved)
+		if relErr != nil {
+			relDir = resolved
+		}
+		project := s.guard.ProjectID(resolved)
+		alias := ""
+		if project != "" {
+			alias = security.WorkspaceAlias(project)
+		}
+		return &ListDirResult{
+			Dir:           filepath.ToSlash(relDir),
+			Project:       project,
+			Alias:         alias,
+			Entries:       entries,
+			TotalReturned: 0,
+			Truncated:     false,
+		}, nil
+	}
+
 	walkErr := filepath.WalkDir(resolved, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if path == resolved {

@@ -263,13 +263,19 @@ func hashFileInRoot(root *os.Root, rel string) ([32]byte, error) {
 	return sum, nil
 }
 
+const snapshotModeMask = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+
+func normalizeSnapshotMode(m fs.FileMode) fs.FileMode {
+	return m & snapshotModeMask
+}
+
 func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData bool, capturedBytes *int64) (snapshotEntry, error) {
 	if !captureData || info.Size() > maxSnapshotFileBytes || *capturedBytes+info.Size() > maxSnapshotTotalBytes {
 		sum, err := hashFileInRoot(root, rel)
 		if err != nil {
 			return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
 		}
-		return snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}, nil
+		return snapshotEntry{hash: sum, mode: normalizeSnapshotMode(info.Mode()), captured: false}, nil
 	}
 	limit := int64(maxSnapshotFileBytes)
 	if rem := maxSnapshotTotalBytes - *capturedBytes; rem < limit {
@@ -289,12 +295,12 @@ func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData
 		if err != nil {
 			return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
 		}
-		return snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}, nil
+		return snapshotEntry{hash: sum, mode: normalizeSnapshotMode(info.Mode()), captured: false}, nil
 	}
 	*capturedBytes += int64(len(data))
 	return snapshotEntry{
 		hash:     sha256.Sum256(data),
-		mode:     info.Mode().Perm(),
+		mode:     normalizeSnapshotMode(info.Mode()),
 		data:     data,
 		captured: true,
 	}, nil
@@ -372,7 +378,7 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 					}
 				}
 				if info, statErr := e.Info(); statErr == nil {
-					dirs[child] = info.Mode().Perm()
+					dirs[child] = normalizeSnapshotMode(info.Mode())
 				} else {
 					dirs[child] = 0o755
 				}
@@ -441,7 +447,7 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string) ([32]byte, error
 				continue
 			}
 			if e.IsDir() {
-				_, _ = fmt.Fprintf(h, "D:%o\x00", info.Mode().Perm())
+				_, _ = fmt.Fprintf(h, "D:%o\x00", normalizeSnapshotMode(info.Mode()))
 				if err := walk(child); err != nil {
 					return err
 				}
@@ -505,7 +511,7 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 		}
 		if entry.IsDir() {
 			if info, statErr := entry.Info(); statErr == nil {
-				dirs[rel] = info.Mode().Perm()
+				dirs[rel] = normalizeSnapshotMode(info.Mode())
 			} else {
 				dirs[rel] = 0o755
 			}
@@ -896,7 +902,7 @@ func restoreFileInRoot(root *os.Root, relPath string, data []byte, perm fs.FileM
 	if dir != "" && dir != "." {
 		tmpRel = dir + "/" + tmpName
 	}
-	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm.Perm())
 	if err != nil {
 		return err
 	}

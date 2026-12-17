@@ -205,21 +205,37 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 
 	var logFile *os.File
 	var logPath string
+	handedOff := false
+	cleanupOnFailure := func() {
+		if handedOff {
+			return
+		}
+		handedOff = true
+		cancel()
+		if customCancel != nil {
+			customCancel()
+		}
+		if logFile != nil {
+			_ = logFile.Close()
+			logFile = nil
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
+			logPath = ""
+		}
+		if opts.OnComplete != nil {
+			opts.OnComplete(BGStatusFailed)
+		}
+	}
 	if logDir := m.output.LogDir(); logDir != "" {
 		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
-			cancel()
-			if opts.OnComplete != nil {
-				opts.OnComplete(BGStatusFailed)
-			}
+			cleanupOnFailure()
 			return nil, fmt.Errorf("create task log dir: %w", mkErr)
 		}
 		logPath = filepath.Join(logDir, id+".log")
 		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
-			cancel()
-			if opts.OnComplete != nil {
-				opts.OnComplete(BGStatusFailed)
-			}
+			cleanupOnFailure()
 			return nil, fmt.Errorf("create background log file: %w", openErr)
 		}
 		logFile = f
@@ -237,16 +253,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 	cmd.Stderr = writer
 
 	if err := cmd.Start(); err != nil {
-		cancel()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		if logPath != "" {
-			_ = os.Remove(logPath)
-		}
-		if opts.OnComplete != nil {
-			opts.OnComplete(BGStatusFailed)
-		}
+		cleanupOnFailure()
 		return nil, fmt.Errorf("start background command: %w", err)
 	}
 
@@ -299,6 +306,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		bt.flushFn = func() { _ = redacting.Flush() }
 	}
 
+	handedOff = true
 	if err := commitBG(id, bt); err != nil {
 		return nil, err
 	}

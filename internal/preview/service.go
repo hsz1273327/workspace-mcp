@@ -128,13 +128,6 @@ func (s *Service) Ping(ctx context.Context) error {
 
 // Create stores data in the backing Store with a bounded TTL and returns a signed preview URL.
 func (s *Service) Create(ctx context.Context, filename string, data []byte, ttl time.Duration, clientID, source string) (CreateResult, error) {
-	if len(data) == 0 {
-		return CreateResult{}, errors.New("preview file is empty")
-	}
-	if int64(len(data)) > s.maxFileBytes {
-		return CreateResult{}, fmt.Errorf("preview file size %d exceeds maximum allowed %d bytes", len(data), s.maxFileBytes)
-	}
-
 	effectiveTTL := ttl
 	if effectiveTTL <= 0 {
 		effectiveTTL = s.defaultTTL
@@ -146,6 +139,24 @@ func (s *Service) Create(ctx context.Context, filename string, data []byte, ttl 
 		effectiveTTL = time.Second
 	}
 
+	now := s.nowFn().UTC()
+	return s.createWithDeadline(ctx, filename, data, now, now.Add(effectiveTTL), clientID, source)
+}
+
+func (s *Service) createWithDeadline(ctx context.Context, filename string, data []byte, createdAt, expiresAt time.Time, clientID, source string) (CreateResult, error) {
+	if len(data) == 0 {
+		return CreateResult{}, errors.New("preview file is empty")
+	}
+	if int64(len(data)) > s.maxFileBytes {
+		return CreateResult{}, fmt.Errorf("preview file size %d exceeds maximum allowed %d bytes", len(data), s.maxFileBytes)
+	}
+
+	remaining := expiresAt.Sub(s.nowFn().UTC())
+	if remaining <= 0 {
+		return CreateResult{}, errors.New("preview artifact TTL expired before storage")
+	}
+	effectiveTTL := expiresAt.Sub(createdAt)
+
 	safeName := sanitizeFilename(filename)
 	mimeType := detectSafeMIME(safeName, data)
 	inline := isSafeInlineMIME(safeName, mimeType)
@@ -156,19 +167,16 @@ func (s *Service) Create(ctx context.Context, filename string, data []byte, ttl 
 	}
 	id := hex.EncodeToString(idBytes)
 
-	now := s.nowFn().UTC()
-	expiresAt := now.Add(effectiveTTL)
-
 	art := Artifact{
 		ID:        id,
 		Filename:  safeName,
 		MIMEType:  mimeType,
 		Size:      int64(len(data)),
-		CreatedAt: now,
+		CreatedAt: createdAt,
 		ExpiresAt: expiresAt,
 		Data:      data,
 	}
-	if err := s.store.Put(ctx, art, effectiveTTL); err != nil {
+	if err := s.store.Put(ctx, art, remaining); err != nil {
 		return CreateResult{}, fmt.Errorf("store preview artifact: %w", err)
 	}
 
