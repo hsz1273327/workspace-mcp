@@ -715,6 +715,25 @@ func TestStartSubagentDevContainerBridge_RespectsRouterEnvFilter(t *testing.T) {
 		t.Fatalf("expected StartSubagentDevContainerBridge to reject config when router envFilter strips HTTPS_PROXY")
 	}
 
+	allowRouter := runtime.NewRouter(runtime.ModeDevContainer, nil, "devcontainer")
+	allowRouter.SetEnvFilter(func(env []string) []string { return env })
+	allowMgr := NewManager(guard, allowRouter, output, Limits{
+		DefaultSyncTimeout: 2 * time.Second,
+		MaxSyncTimeout:     5 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   5 * time.Second,
+		MaxBGTimeout:       10 * time.Second,
+	})
+	defer allowMgr.Shutdown()
+	br, err := allowMgr.StartSubagentDevContainerBridge(context.Background(), "github.com/org/bridge-envfilter", repo, repo)
+	if err != nil {
+		t.Fatalf("expected StartSubagentDevContainerBridge to succeed when router envFilter preserves HTTPS_PROXY, got %v", err)
+	}
+	if br == nil {
+		t.Fatalf("expected non-nil SubagentExecBridge on success")
+	}
+	br.Close()
+
 	nilRouterMgr := NewManager(guard, nil, output, Limits{
 		DefaultSyncTimeout: 2 * time.Second,
 		MaxSyncTimeout:     5 * time.Second,

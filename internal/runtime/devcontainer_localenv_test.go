@@ -1604,6 +1604,25 @@ func TestAllowedLocalEnvAndDevContainerEnv_RejectsSecretLCAndXDG(t *testing.T) {
 			t.Fatalf("expected ValidateDevContainerConfig to reject ${localEnv:%s}", name)
 		}
 	}
+
+	sanitized := SanitizeDevContainerEnv([]string{
+		"LC_ALL=C.UTF-8",
+		"LC_PASSWORD=secret",
+		"XDG_RUNTIME_DIR=/run/user/1000",
+		"XDG_SESSION_COOKIE=cookie",
+	})
+	kept := make(map[string]bool, len(sanitized))
+	for _, entry := range sanitized {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			kept[k] = true
+		}
+	}
+	if !kept["LC_ALL"] || !kept["XDG_RUNTIME_DIR"] {
+		t.Fatalf("expected SanitizeDevContainerEnv to keep LC_ALL and XDG_RUNTIME_DIR, got %v", sanitized)
+	}
+	if kept["LC_PASSWORD"] || kept["XDG_SESSION_COOKIE"] {
+		t.Fatalf("expected SanitizeDevContainerEnv to drop LC_PASSWORD and XDG_SESSION_COOKIE, got %v", sanitized)
+	}
 }
 
 func TestResolveMountHostPath_AbsolutePathInsideDollarWorkspace(t *testing.T) {
