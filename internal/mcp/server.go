@@ -990,6 +990,13 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		action := strings.ToLower(strings.TrimSpace(in.Action))
 		switch action {
 		case "diagnostics":
+			if authz != nil && authz.Enabled() {
+				clientID := security.OAuthClientIDFromContext(ctx)
+				if clientID != "" && authz.HasProjectRestriction(clientID) {
+					markAuditDenied(ctx)
+					return nil, nil, fmt.Errorf("%w: client %q has allowed_projects restrictions and cannot run global runtime_ops(action=diagnostics)", errAccessDenied, clientID)
+				}
+			}
 			opts := task.DiagnosticsOptions{
 				HasRcloneSync: strings.TrimSpace(assetsCfg.SyncURL) != "" || strings.TrimSpace(assetsCfg.OutboxSyncURL) != "",
 			}

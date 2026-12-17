@@ -393,13 +393,26 @@ func commitOptionConsumesNextArg(arg string) bool {
 		"-u", "--untracked-files",
 		"-S", "--gpg-sign":
 		return true
-	default:
-		return false
 	}
+	// Parse bundled short options (e.g. -am, -aF, -sC): if a required-value short
+	// option appears at the end of the cluster with no attached value, it consumes
+	// the next argument; if characters follow it in the same token, they are its
+	// attached argument.
+	if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2 {
+		shorts := arg[1:]
+		for j := 0; j < len(shorts); j++ {
+			switch shorts[j] {
+			case 'm', 'F', 't', 'C', 'c':
+				return j == len(shorts)-1
+			}
+		}
+	}
+	return false
 }
 
 func commitHasAllFlag(commitArgs []string) bool {
-	for _, arg := range commitArgs {
+	for i := 0; i < len(commitArgs); i++ {
+		arg := commitArgs[i]
 		if arg == "--" {
 			break
 		}
@@ -407,9 +420,18 @@ func commitHasAllFlag(commitArgs []string) bool {
 			return true
 		}
 		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
-			if strings.ContainsRune(arg[1:], 'a') {
-				return true
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'a':
+					return true
+				case 'm', 'F', 't', 'C', 'c':
+					// Remainder of token (or next arg) is the option value, not flags.
+					j = len(arg)
+				}
 			}
+		}
+		if strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=") && commitOptionConsumesNextArg(arg) {
+			i++
 		}
 	}
 	return false
@@ -842,12 +864,8 @@ func extractCommitPathspecs(commitArgs []string) []string {
 			continue
 		}
 		if strings.HasPrefix(arg, "-") {
-			// Skip the value of flags that consume the next separate argument.
-			switch arg {
-			case "-m", "--message", "-F", "--file", "-C", "--reuse-message",
-				"-c", "--reedit-message", "-t", "--template", "--author",
-				"--date", "--cleanup", "--fixup", "--squash", "--trailer",
-				"--pathspec-from-file":
+			// Skip the value of standalone or bundled flags that consume the next argument.
+			if !strings.Contains(arg, "=") && commitOptionConsumesNextArg(arg) {
 				i++
 			}
 			continue

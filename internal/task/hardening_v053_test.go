@@ -51,10 +51,14 @@ func TestBeginScopedDispatchBlocksConcurrentMutations(t *testing.T) {
 		t.Fatalf("expected StartBG to be blocked during scoped dispatch, got: %v", err)
 	}
 
-	// Bridge execution MUST still be permitted while scoped dispatch is active.
-	res, err := mgr.runBashFromBridge(context.Background(), "github.com/acme/demo", "github.com/acme/demo", "echo bridge-ok", 5*time.Second, "")
+	// Bridge execution MUST fail closed when resolved executor is direct (not devcontainer).
+	if _, err := mgr.runBashFromBridge(context.Background(), "github.com/acme/demo", "github.com/acme/demo", "echo bridge-ok", 5*time.Second, ""); err == nil || !strings.Contains(err.Error(), "fail-closed") {
+		t.Fatalf("expected runBashFromBridge to fail closed on direct router, got err=%v", err)
+	}
+	// Internal allowDuringScopedDispatch path still permits exempted sync execution while scoped dispatch is active.
+	res, err := mgr.runSyncWithOptions(context.Background(), "github.com/acme/demo", "github.com/acme/demo", "bash", []string{"-c", "echo bridge-ok"}, 5*time.Second, false, true, false, "")
 	if err != nil || !strings.Contains(res.Output, "bridge-ok") {
-		t.Fatalf("expected runBashFromBridge to succeed during scoped dispatch, got res=%+v err=%v", res, err)
+		t.Fatalf("expected allowDuringScopedDispatch sync exec to succeed during scoped dispatch, got res=%+v err=%v", res, err)
 	}
 
 	release()

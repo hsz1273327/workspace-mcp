@@ -155,6 +155,15 @@ func TestRuntimeOpsGCDeniedForProjectScopedDeveloper(t *testing.T) {
 
 	ctx := context.Background()
 
+	// Project-scoped developer MUST be denied global runtime_ops(action="diagnostics").
+	diagRes, diagErr := scopedSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "runtime_ops",
+		Arguments: map[string]any{"action": "diagnostics"},
+	})
+	if diagErr == nil && (diagRes == nil || !diagRes.IsError) {
+		t.Fatalf("expected project-scoped developer to be denied global runtime_ops(diagnostics), got res=%+v", diagRes)
+	}
+
 	// Project-scoped developer MUST be denied global runtime_ops(action="gc").
 	gcRes, gcErr := scopedSess.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "runtime_ops",

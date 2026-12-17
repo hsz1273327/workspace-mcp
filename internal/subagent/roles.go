@@ -263,13 +263,13 @@ func hashFileInRoot(root *os.Root, rel string) ([32]byte, error) {
 	return sum, nil
 }
 
-func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData bool, capturedBytes *int64) (snapshotEntry, bool) {
+func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData bool, capturedBytes *int64) (snapshotEntry, error) {
 	if !captureData || info.Size() > maxSnapshotFileBytes || *capturedBytes+info.Size() > maxSnapshotTotalBytes {
 		sum, err := hashFileInRoot(root, rel)
 		if err != nil {
-			return snapshotEntry{}, false
+			return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
 		}
-		return snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}, true
+		return snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}, nil
 	}
 	limit := int64(maxSnapshotFileBytes)
 	if rem := maxSnapshotTotalBytes - *capturedBytes; rem < limit {
@@ -277,19 +277,19 @@ func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData
 	}
 	f, openErr := root.Open(rel)
 	if openErr != nil {
-		return snapshotEntry{}, false
+		return snapshotEntry{}, fmt.Errorf("open %q: %w", rel, openErr)
 	}
 	data, readErr := io.ReadAll(io.LimitReader(f, limit+1))
 	_ = f.Close()
 	if readErr != nil {
-		return snapshotEntry{}, false
+		return snapshotEntry{}, fmt.Errorf("read %q: %w", rel, readErr)
 	}
 	if int64(len(data)) > limit {
 		sum, err := hashFileInRoot(root, rel)
 		if err != nil {
-			return snapshotEntry{}, false
+			return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
 		}
-		return snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}, true
+		return snapshotEntry{hash: sum, mode: info.Mode().Perm(), captured: false}, nil
 	}
 	*capturedBytes += int64(len(data))
 	return snapshotEntry{
@@ -297,7 +297,7 @@ func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData
 		mode:     info.Mode().Perm(),
 		data:     data,
 		captured: true,
-	}, true
+	}, nil
 }
 
 func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes *int64) error {
@@ -324,9 +324,11 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		if entry, ok := captureRegularFile(root, rel, info, captureData, capturedBytes); ok {
-			files[rel] = entry
+		entry, capErr := captureRegularFile(root, rel, info, captureData, capturedBytes)
+		if capErr != nil {
+			return capErr
 		}
+		files[rel] = entry
 		return nil
 	}
 
@@ -533,11 +535,13 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 		}
 		info, statErr := entry.Info()
 		if statErr != nil {
-			continue
+			return fmt.Errorf("stat %q: %w", rel, statErr)
 		}
-		if snapEntry, ok := captureRegularFile(root, rel, info, captureData, capturedBytes); ok {
-			out[rel] = snapEntry
+		snapEntry, capErr := captureRegularFile(root, rel, info, captureData, capturedBytes)
+		if capErr != nil {
+			return capErr
 		}
+		out[rel] = snapEntry
 	}
 	return nil
 }

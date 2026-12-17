@@ -926,6 +926,9 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 
 	case "docs":
 		// Link with #129 bilingual parity & top-link checks on staged/modified/HEAD docs.
+		if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
+			return "", "", err
+		}
 		cmdEnv := setEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
 		staged, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 		if err != nil {

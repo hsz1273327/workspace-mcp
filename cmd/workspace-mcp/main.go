@@ -294,12 +294,16 @@ func runServer(configPath string) error {
 		}
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining HTTP server and background tasks")
+		if subagentEng != nil {
+			subagentEng.CancelActiveRuns()
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("http server shutdown error", "error", err)
+		} else {
+			logger.Info("workspace-mcp stopped cleanly")
 		}
-		logger.Info("workspace-mcp stopped cleanly")
 	}
 	return nil
 }

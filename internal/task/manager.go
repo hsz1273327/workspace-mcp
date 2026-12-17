@@ -808,7 +808,7 @@ func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, 
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
 	}
-	return m.runSyncWithOptions(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, false, "")
+	return m.runSyncWithOptions(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, false, false, "")
 }
 
 func (m *Manager) runBashFromBridge(ctx context.Context, project, workDir, script string, timeout time.Duration, exemptBGTaskID string) (*SyncResult, error) {
@@ -818,7 +818,7 @@ func (m *Manager) runBashFromBridge(ctx context.Context, project, workDir, scrip
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
 	}
-	return m.runSyncWithOptions(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, true, exemptBGTaskID)
+	return m.runSyncWithOptions(ctx, project, workDir, "bash", []string{"-c", script}, timeout, false, true, true, exemptBGTaskID)
 }
 
 // RunPython executes a python3 script synchronously inside a <host>/<owner>/<repo> directory.
@@ -1046,10 +1046,10 @@ func (m *Manager) cleanupDevContainerExec(repoRoot, execID string) {
 }
 
 func (m *Manager) runSync(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect bool) (*SyncResult, error) {
-	return m.runSyncWithOptions(ctx, project, workDir, command, args, timeout, forceDirect, false, "")
+	return m.runSyncWithOptions(ctx, project, workDir, command, args, timeout, forceDirect, false, false, "")
 }
 
-func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect, allowDuringScopedDispatch bool, exemptBGTaskID string) (*SyncResult, error) {
+func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, command string, args []string, timeout time.Duration, forceDirect, allowDuringScopedDispatch, requireDevContainer bool, exemptBGTaskID string) (*SyncResult, error) {
 	resolvedDir, err := m.guard.ResolveDir(workDir)
 	if err != nil {
 		return nil, err
@@ -1082,6 +1082,9 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		executor, err = m.router.ResolveChecked(project, repoRoot)
 		if err != nil {
 			return nil, err
+		}
+		if requireDevContainer && executor.Mode() != runtime.ModeDevContainer {
+			return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: resolved executor mode is %s (expected devcontainer)", project, executor.Mode())
 		}
 	}
 	slog.Debug("executing sync command",

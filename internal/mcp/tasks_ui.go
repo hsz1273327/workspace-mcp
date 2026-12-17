@@ -851,23 +851,23 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 
 	useBuiltinLogin := deps.OAuthServer != nil && !deps.Config.Auth.LocalDevBypass
 
-	// Authenticate helper: returns (clientID, authenticated).
+	// Authenticate helper: passes (clientID, isBearerAuth) to next.
 	// Supports builtin signed session cookie first; otherwise falls back to deps.Auth middleware.
-	withTasksAuth := func(isHTML bool, next func(http.ResponseWriter, *http.Request, string)) http.Handler {
+	withTasksAuth := func(isHTML bool, next func(http.ResponseWriter, *http.Request, string, bool)) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if deps.Config.Auth.LocalDevBypass {
-				next(w, r, "")
+				next(w, r, "", false)
 				return
 			}
 			if useBuiltinLogin {
 				if cid, ok := deps.OAuthServer.VerifyDashboardSessionCookie(r); ok {
-					next(w, r, cid)
+					next(w, r, cid, false)
 					return
 				}
 				// Also allow Bearer token on JSON API endpoints (e.g. curl/scripts).
 				if !isHTML && strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
 					deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
-						next(w2, r2, security.OAuthClientIDFromContext(r2.Context()))
+						next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), true)
 					})).ServeHTTP(w, r)
 					return
 				}
@@ -879,8 +879,13 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				return
 			}
 			// Non-builtin modes (Cloudflare Access / external OAuth): delegate to configured auth middleware.
+			hasBearer := strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") &&
+				strings.TrimSpace(r.Header.Get("Cf-Access-Jwt-Assertion")) == ""
+			if _, err := r.Cookie("CF_Authorization"); err == nil {
+				hasBearer = false
+			}
 			deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
-				next(w2, r2, security.OAuthClientIDFromContext(r2.Context()))
+				next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), hasBearer)
 			})).ServeHTTP(w, r)
 		})
 	}
@@ -995,7 +1000,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 	}
 
 	// Main HTML page
-	pageHandler := withTasksAuth(true, func(w http.ResponseWriter, r *http.Request, clientID string) {
+	pageHandler := withTasksAuth(true, func(w http.ResponseWriter, r *http.Request, clientID string, _ bool) {
 		if r.URL.Path != basePath && r.URL.Path != basePath+"/" {
 			http.NotFound(w, r)
 			return
@@ -1035,7 +1040,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 	mux.Handle(basePath+"/", pageHandler)
 
 	// JSON API: list tasks
-	mux.Handle(basePath+"/api", withTasksAuth(false, func(w http.ResponseWriter, r *http.Request, clientID string) {
+	mux.Handle(basePath+"/api", withTasksAuth(false, func(w http.ResponseWriter, r *http.Request, clientID string, _ bool) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -1088,7 +1093,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 
 	// JSON API: task detail output & kill action
 	apiPrefix := basePath + "/api/"
-	mux.Handle(apiPrefix, withTasksAuth(false, func(w http.ResponseWriter, r *http.Request, clientID string) {
+	mux.Handle(apiPrefix, withTasksAuth(false, func(w http.ResponseWriter, r *http.Request, clientID string, isBearerAuth bool) {
 		w.Header().Set("Cache-Control", "no-store")
 		rest := strings.TrimPrefix(r.URL.Path, apiPrefix)
 		rest = strings.Trim(rest, "/")
@@ -1115,7 +1120,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			}
 			// Lightweight CSRF guard for all cookie-authenticated (non-Bearer) POSTs,
 			// covering both builtin dashboard sessions and Cloudflare Access CF_Authorization cookies.
-			if r.Header.Get("X-Requested-With") != "workspace-mcp-ui" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
+			if !isBearerAuth && r.Header.Get("X-Requested-With") != "workspace-mcp-ui" {
 				writeJSONError(w, http.StatusForbidden, "missing X-Requested-With header")
 				return
 			}

@@ -263,7 +263,13 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 			}
 			retention := m.limits.TaskLogRetention
 			if retention <= 0 {
-				retention = 7 * 24 * time.Hour
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: "expired_task_logs",
+					Action: "skipped",
+					Detail: "task_log_retention is disabled (<= 0s)",
+				})
+				continue
 			}
 			cutoff := time.Now().Add(-retention)
 			if logDir != "" {

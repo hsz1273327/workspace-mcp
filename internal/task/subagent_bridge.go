@@ -94,6 +94,16 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 	if err := m.router.ValidateDevContainerConfig(repoRoot); err != nil {
 		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: %w", project, err)
 	}
+	executor, err := m.router.ResolveChecked(project, repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: %w", project, err)
+	}
+	if executor.Mode() != runtime.ModeDevContainer {
+		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: resolved runtime mode is %s, not devcontainer", project, executor.Mode())
+	}
+	// Pin/remember this repo as DevContainer-backed so deleting .devcontainer/devcontainer.json
+	// after bridge creation cannot silently downgrade bridged commands to DirectExecutor.
+	m.router.MarkDevContainerTracked(repoRoot)
 	if m.IsLifecycleActive(repoRoot) {
 		return nil, fmt.Errorf("devcontainer bridge rejected for %q: a DevContainer lifecycle operation is currently active", project)
 	}

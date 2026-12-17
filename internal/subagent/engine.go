@@ -121,6 +121,11 @@ type Engine struct {
 	containerMu sync.Mutex
 	mu          sync.Mutex
 	containers  map[string]*managedContainer
+
+	activeMu      sync.Mutex
+	activeSeq     uint64
+	activeCancels map[uint64]context.CancelFunc
+	activeWG      sync.WaitGroup
 }
 
 // NewEngine initializes the sideloaded subagent engine from config.
@@ -211,6 +216,7 @@ func NewEngine(cfg config.SubagentConfig, workspaceRoot string, output *security
 		diffReviewPrompt: diffPrompt,
 		fullReviewPrompt: fullPrompt,
 		containers:       make(map[string]*managedContainer),
+		activeCancels:    make(map[uint64]context.CancelFunc),
 	}, nil
 }
 
@@ -765,6 +771,8 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	unregisterRun := e.registerActiveRun(cancel)
+	defer unregisterRun()
 
 	prep, err := e.PrepareCommand(execCtx, req)
 	if err != nil {
@@ -1036,9 +1044,49 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 	return reclaimedAny
 }
 
-// Shutdown stops and removes all managed DinD dispatch subagent containers (if any).
+func (e *Engine) registerActiveRun(cancel context.CancelFunc) func() {
+	e.activeMu.Lock()
+	if e.activeCancels == nil {
+		e.activeCancels = make(map[uint64]context.CancelFunc)
+	}
+	e.activeSeq++
+	id := e.activeSeq
+	e.activeCancels[id] = cancel
+	e.activeWG.Add(1)
+	e.activeMu.Unlock()
+	return func() {
+		e.activeMu.Lock()
+		delete(e.activeCancels, id)
+		e.activeMu.Unlock()
+		e.activeWG.Done()
+	}
+}
+
+// CancelActiveRuns cancels all in-flight synchronous Engine.Run executions (such as /v1/review).
+func (e *Engine) CancelActiveRuns() {
+	if e == nil {
+		return
+	}
+	e.activeMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(e.activeCancels))
+	for _, fn := range e.activeCancels {
+		cancels = append(cancels, fn)
+	}
+	e.activeMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+// Shutdown cancels all in-flight synchronous runs, waits for their cleanup, and
+// stops/removes all managed DinD dispatch subagent containers (if any).
 func (e *Engine) Shutdown() {
-	if e == nil || e.runtime != "docker" {
+	if e == nil {
+		return
+	}
+	e.CancelActiveRuns()
+	e.activeWG.Wait()
+	if e.runtime != "docker" {
 		return
 	}
 	e.containerMu.Lock()
