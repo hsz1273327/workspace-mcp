@@ -572,7 +572,8 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	// of workspace file contents while the baseline snapshot is still held.
 	after, err := captureWorkspaceSnapshot(repoRoot, false)
 	if err != nil {
-		return nil, fmt.Errorf("post-run workspace snapshot: %w", err)
+		audit := recoverBaselineOnSnapshotError(snap, repoRoot, writableGlobs, deniedGlobs)
+		return audit, fmt.Errorf("post-run workspace snapshot: %w", err)
 	}
 
 	root, err := os.OpenRoot(repoRoot)
@@ -686,6 +687,22 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		}
 	}
 
+	// 3b. Remove newly created skipped dependency subtrees (e.g. rogue/node_modules)
+	// BEFORE removing newly created parent directories so parent removal does not fail ENOTEMPTY.
+	for rel := range after.skippedDirs {
+		if _, existed := snap.skippedDirs[rel]; existed {
+			continue
+		}
+		if isPermitted(rel) {
+			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+			continue
+		}
+		recordViolation(rel)
+		if rmErr := removeDirTreeInRoot(root, rel); rmErr == nil {
+			recordRollback(rel)
+		}
+	}
+
 	// 4. Check created directories outside permitted scope (remove deepest-first).
 	var createdDirs []string
 	for rel := range after.dirs {
@@ -714,6 +731,9 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			continue
 		}
 		if _, wasSym := snap.symlinks[rel]; wasSym {
+			continue
+		}
+		if _, rolledSkipped := rolledBackSet[rel]; rolledSkipped {
 			continue
 		}
 		if info, lerr := root.Lstat(rel); lerr != nil || !info.IsDir() {
@@ -789,16 +809,32 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 				continue
 			}
 		}
+		// Clear any replacement directory or file planted at the former symlink path.
+		if info, lerr := root.Lstat(rel); lerr == nil {
+			if info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
+				if rmErr := removeDirTreeInRoot(root, rel); rmErr != nil {
+					continue
+				}
+			} else {
+				if rmErr := root.Remove(rel); rmErr != nil {
+					continue
+				}
+			}
+		}
 		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
 			recordRollback(rel)
 		}
 	}
 
-	// 7. Check skipped dependency trees (node_modules, vendor, .venv) and .git/objects
+	// 7. Check pre-existing skipped dependency trees (node_modules, vendor, .venv) and .git/objects
 	// via deterministic tree digests so writes inside them cannot bypass write policy.
+	// (Newly created skipped trees were already removed in step 3b.)
 	for rel, afterDigest := range after.skippedDirs {
 		origDigest, existed := snap.skippedDirs[rel]
-		if existed && origDigest == afterDigest {
+		if !existed {
+			continue
+		}
+		if origDigest == afterDigest {
 			continue
 		}
 		if isPermitted(rel) {
@@ -806,11 +842,6 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			continue
 		}
 		recordViolation(rel)
-		if !existed {
-			if rmErr := removeDirTreeInRoot(root, rel); rmErr == nil {
-				recordRollback(rel)
-			}
-		}
 	}
 	for rel := range snap.skippedDirs {
 		if _, stillExists := after.skippedDirs[rel]; stillExists {
@@ -1087,4 +1118,241 @@ func matchRoleGlobSegments(pSegs, tSegs []string) bool {
 		tSegs = tSegs[1:]
 	}
 	return len(tSegs) == 0
+}
+
+// recoverBaselineOnSnapshotError performs a fail-closed emergency rollback from the
+// baseline snapshot whenever post-run snapshot capture fails (for example, if a rogue
+// subagent chmods a file to 0000 or creates more than maxSnapshotFiles entries to trigger
+// a snapshot error). It restores all non-permitted baseline files, .git metadata, dirs,
+// and symlinks, and sweeps newly created non-permitted entries.
+func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, writableGlobs, deniedGlobs []string) *WritePolicyAudit {
+	audit := &WritePolicyAudit{PolicyViolation: true}
+	if snap == nil {
+		return audit
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return audit
+	}
+	defer func() { _ = root.Close() }()
+
+	violatedSet := make(map[string]struct{})
+	rolledBackSet := make(map[string]struct{})
+	recordViolation := func(rel string) {
+		if _, dup := violatedSet[rel]; !dup {
+			violatedSet[rel] = struct{}{}
+			audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
+		}
+	}
+	recordRollback := func(rel string) {
+		if _, dup := rolledBackSet[rel]; !dup {
+			rolledBackSet[rel] = struct{}{}
+			audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
+		}
+	}
+	isPermitted := func(rel string) bool {
+		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+			return false
+		}
+		if matchesRoleAnyGlob(rel, deniedGlobs) {
+			return false
+		}
+		if len(writableGlobs) == 0 {
+			return false
+		}
+		return matchesRoleAnyGlob(rel, writableGlobs)
+	}
+
+	// 1. Ensure non-permitted baseline directories exist and are traversable (shallowest-first).
+	baselineDirs := make([]string, 0, len(snap.dirs))
+	for rel := range snap.dirs {
+		baselineDirs = append(baselineDirs, rel)
+	}
+	sort.Slice(baselineDirs, func(i, j int) bool {
+		return len(baselineDirs[i]) < len(baselineDirs[j])
+	})
+	for _, rel := range baselineDirs {
+		if isPermitted(rel) {
+			continue
+		}
+		origPerm := snap.dirs[rel]
+		if origPerm == 0 {
+			origPerm = 0o755
+		}
+		info, lerr := root.Lstat(rel)
+		if lerr != nil {
+			recordViolation(rel)
+			if mkErr := root.MkdirAll(rel, origPerm.Perm()); mkErr == nil {
+				_ = root.Chmod(rel, origPerm)
+				recordRollback(rel)
+			}
+			continue
+		}
+		if !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+			recordViolation(rel)
+			if rmErr := root.Remove(rel); rmErr == nil {
+				if mkErr := root.Mkdir(rel, origPerm.Perm()); mkErr == nil {
+					_ = root.Chmod(rel, origPerm)
+					recordRollback(rel)
+				}
+			}
+			continue
+		}
+		if normalizeSnapshotMode(info.Mode()) != origPerm {
+			recordViolation(rel)
+			if chErr := root.Chmod(rel, origPerm); chErr == nil {
+				recordRollback(rel)
+			}
+		}
+	}
+
+	// 2. Restore all non-permitted baseline regular files (including .git metadata).
+	for rel, orig := range snap.files {
+		if isPermitted(rel) {
+			continue
+		}
+		needsRestore := false
+		info, lerr := root.Lstat(rel)
+		if lerr != nil || !info.Mode().IsRegular() || info.Mode()&fs.ModeSymlink != 0 {
+			needsRestore = true
+		} else {
+			if normalizeSnapshotMode(info.Mode()) != orig.mode {
+				needsRestore = true
+			}
+			sum, hashErr := hashFileInRoot(root, rel)
+			if hashErr != nil || sum != orig.hash {
+				needsRestore = true
+			}
+		}
+		if !needsRestore {
+			continue
+		}
+		recordViolation(rel)
+		if lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
+			_ = root.Remove(rel)
+		} else if lerr == nil && info.Mode().IsRegular() {
+			// Ensure chmod-000 files are writable/replaceable before restoration.
+			_ = root.Chmod(rel, 0o600)
+		}
+		if orig.captured {
+			if restoreErr := restoreFileInRoot(root, rel, orig.data, orig.mode); restoreErr == nil {
+				recordRollback(rel)
+			}
+		} else if lerr == nil && info.Mode().IsRegular() {
+			if chErr := root.Chmod(rel, orig.mode); chErr == nil {
+				if sum, hashErr := hashFileInRoot(root, rel); hashErr == nil && sum == orig.hash {
+					recordRollback(rel)
+				}
+			}
+		}
+	}
+
+	// 3. Restore all non-permitted baseline symlinks.
+	for rel, origTarget := range snap.symlinks {
+		if isPermitted(rel) {
+			continue
+		}
+		info, lerr := root.Lstat(rel)
+		if lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
+			if curTarget, rErr := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(rel))); rErr == nil && curTarget == origTarget {
+				continue
+			}
+		}
+		recordViolation(rel)
+		if lerr == nil {
+			if info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
+				_ = removeDirTreeInRoot(root, rel)
+			} else {
+				_ = root.Remove(rel)
+			}
+		}
+		if parent := path.Dir(rel); parent != "." && parent != "" {
+			_ = root.MkdirAll(parent, 0o755)
+		}
+		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
+			recordRollback(rel)
+		}
+	}
+
+	// 4. Best-effort sweep of newly created non-permitted entries (without snapshot cap).
+	var sweep func(relDir string)
+	sweep = func(relDir string) {
+		openTarget := "."
+		if relDir != "" {
+			openTarget = relDir
+		}
+		d, openErr := root.Open(openTarget)
+		if openErr != nil {
+			if relDir != "" {
+				_ = root.Chmod(relDir, 0o700)
+				d, openErr = root.Open(openTarget)
+			}
+			if openErr != nil {
+				return
+			}
+		}
+		entries, rdErr := d.ReadDir(-1)
+		_ = d.Close()
+		if rdErr != nil {
+			return
+		}
+		for _, e := range entries {
+			name := e.Name()
+			rel := name
+			if relDir != "" {
+				rel = relDir + "/" + name
+			}
+			if e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
+				if _, existed := snap.dirs[rel]; !existed {
+					if !isPermitted(rel) {
+						// Only remove whole dir if no permitted files live beneath it.
+						sweep(rel)
+						if rmErr := root.Remove(rel); rmErr == nil {
+							recordViolation(rel)
+							recordRollback(rel)
+						}
+					}
+					continue
+				}
+				if _, skip := snapshotSkipDirs[name]; skip && rel != ".git" {
+					continue
+				}
+				if rel == ".git/objects" {
+					continue
+				}
+				sweep(rel)
+				continue
+			}
+			if e.Type()&fs.ModeSymlink != 0 {
+				if _, existed := snap.symlinks[rel]; !existed {
+					recordViolation(rel)
+					if rmErr := root.Remove(rel); rmErr == nil {
+						recordRollback(rel)
+					}
+				}
+				continue
+			}
+			if _, existed := snap.files[rel]; !existed {
+				if isPermitted(rel) {
+					continue
+				}
+				recordViolation(rel)
+				_ = root.Chmod(rel, 0o600)
+				if rmErr := root.Remove(rel); rmErr == nil {
+					recordRollback(rel)
+				}
+			}
+		}
+	}
+	sweep("")
+
+	for _, rel := range audit.ViolatedPaths {
+		if _, ok := rolledBackSet[rel]; !ok {
+			audit.UnrestoredPaths = append(audit.UnrestoredPaths, rel)
+		}
+	}
+	sort.Strings(audit.ViolatedPaths)
+	sort.Strings(audit.RolledBackPaths)
+	sort.Strings(audit.UnrestoredPaths)
+	return audit
 }

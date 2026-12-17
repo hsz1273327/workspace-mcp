@@ -664,9 +664,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			runArgs = append(runArgs, "-e", k)
 			runEnv = append(runEnv, k+"="+e.apiKeyVals[k])
 		}
-		for _, kv := range req.ExtraEnv {
-			runArgs = append(runArgs, "-e", kv)
-		}
+		runArgs, runEnv = appendDockerEnv(runArgs, runEnv, req.ExtraEnv)
 		runArgs = append(runArgs, "--entrypoint", e.binary, strings.TrimSpace(e.cfg.DockerImage))
 		runArgs = append(runArgs, piArgs...)
 
@@ -726,9 +724,9 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	pidFile := "/tmp/ws-pi-" + runID + ".pid"
 	execArgs := make([]string, 0, len(piArgs)+13+len(req.ExtraEnv)*2)
 	execArgs = append(execArgs, "exec", "-i", "-w", workDir, "-e", "WORKSPACE_MCP_RUN_ID="+runID)
-	for _, kv := range req.ExtraEnv {
-		execArgs = append(execArgs, "-e", kv)
-	}
+	execEnv := make([]string, 0, len(baseEnv)+len(req.ExtraEnv))
+	execEnv = append(execEnv, baseEnv...)
+	execArgs, execEnv = appendDockerEnv(execArgs, execEnv, req.ExtraEnv)
 	execArgs = append(execArgs, dispatchContainer,
 		"sh", "-c", `printf '%s\n' "$$" > "$1"; shift; exec "$@"`, "_", pidFile, e.binary,
 	)
@@ -736,7 +734,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 
 	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
 	cmd.Stdin = strings.NewReader(req.Prompt)
-	cmd.Env = baseEnv
+	cmd.Env = execEnv
 	configureCmdGroup(cmd)
 
 	var cancelOnce sync.Once
@@ -1194,4 +1192,22 @@ func buildScopedDockerRepoMounts(repoRoot string, writableGlobs []string) []stri
 		}
 	}
 	return args
+}
+
+// appendDockerEnv passes only `-e NAME` in Docker CLI arguments and supplies `NAME=VALUE`
+// through the docker process environment so secrets (such as bridge bearer tokens) never
+// appear in process argv (/proc/<pid>/cmdline).
+func appendDockerEnv(args, env, extraEnv []string) ([]string, []string) {
+	for _, kv := range extraEnv {
+		k, _, hasEq := strings.Cut(kv, "=")
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		args = append(args, "-e", k)
+		if hasEq {
+			env = append(env, kv)
+		}
+	}
+	return args, env
 }

@@ -374,11 +374,11 @@ func commitStagedPatches(root *os.Root, staged []stagedFilePatch) error {
 		switch st.op {
 		case patchOpCreate, patchOpModify:
 			dirs, err := mkdirAllInRoot(root, path.Dir(st.relPath))
+			createdDirs = append(createdDirs, dirs...)
 			if err != nil {
 				rollback()
 				return fmt.Errorf("create parent directories for %q: %w", st.relPath, err)
 			}
-			createdDirs = append(createdDirs, dirs...)
 			if err := writeAtomicInRoot(root, st.relPath, st.newBytes, st.origMode); err != nil {
 				rollback()
 				return fmt.Errorf("write %q: %w", st.relPath, err)
