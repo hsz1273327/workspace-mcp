@@ -671,3 +671,136 @@ func TestControlDevContainerWithOptions_BackgroundUpRejectsInvalidConfigEvenWhen
 		t.Fatalf("expected background up to reject invalid devcontainer.json even when container is running, got: %v", err)
 	}
 }
+
+func TestStartSubagentDevContainerBridge_RespectsRouterEnvFilter(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "bridge-envfilter")
+	dcDir := filepath.Join(repo, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{"image":"debian:bookworm-slim","runArgs":["${localEnv:HTTPS_PROXY:--privileged}"]}`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDevContainer, nil, "devcontainer")
+	router.SetEnvFilter(func(env []string) []string {
+		out := make([]string, 0, len(env))
+		for _, entry := range env {
+			if strings.HasPrefix(strings.ToUpper(entry), "HTTPS_PROXY=") {
+				continue
+			}
+			out = append(out, entry)
+		}
+		return out
+	})
+	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 2 * time.Second,
+		MaxSyncTimeout:     5 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   5 * time.Second,
+		MaxBGTimeout:       10 * time.Second,
+	})
+	defer mgr.Shutdown()
+
+	if _, err := mgr.StartSubagentDevContainerBridge(context.Background(), "github.com/org/bridge-envfilter", repo, repo); err == nil {
+		t.Fatalf("expected StartSubagentDevContainerBridge to reject config when router envFilter strips HTTPS_PROXY")
+	}
+
+	allowRouter := runtime.NewRouter(runtime.ModeDevContainer, nil, "devcontainer")
+	allowRouter.SetEnvFilter(func(env []string) []string { return env })
+	allowMgr := NewManager(guard, allowRouter, output, Limits{
+		DefaultSyncTimeout: 2 * time.Second,
+		MaxSyncTimeout:     5 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   5 * time.Second,
+		MaxBGTimeout:       10 * time.Second,
+	})
+	defer allowMgr.Shutdown()
+	br, err := allowMgr.StartSubagentDevContainerBridge(context.Background(), "github.com/org/bridge-envfilter", repo, repo)
+	if err != nil {
+		t.Fatalf("expected StartSubagentDevContainerBridge to succeed when router envFilter preserves HTTPS_PROXY, got %v", err)
+	}
+	if br == nil {
+		t.Fatalf("expected non-nil SubagentExecBridge on success")
+	}
+	br.Close()
+
+	nilRouterMgr := NewManager(guard, nil, output, Limits{
+		DefaultSyncTimeout: 2 * time.Second,
+		MaxSyncTimeout:     5 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   5 * time.Second,
+		MaxBGTimeout:       10 * time.Second,
+	})
+	defer nilRouterMgr.Shutdown()
+	if _, err := nilRouterMgr.StartSubagentDevContainerBridge(context.Background(), "github.com/org/bridge-envfilter", repo, repo); err == nil || !strings.Contains(err.Error(), "router is not configured") {
+		t.Fatalf("expected StartSubagentDevContainerBridge with nil router to fail closed, got %v", err)
+	}
+}
+
+func TestControlDevContainerBG_CleansUpOverrideConfigOnStartFailure(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "bg-start-fail-cleanup")
+	dcDir := filepath.Join(repo, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Use ${localEnv:...} so an --override-config temp file is created in TMPDIR.
+	cfg := `{"image":"debian:bookworm-slim","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"}}`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an executable file with an invalid shebang interpreter so LookPath succeeds
+	// but cmd.Start() fails with ENOENT/ENOEXEC, exercising cleanupOverride on Start failure.
+	binDir := t.TempDir()
+	brokenCLI := filepath.Join(binDir, "devcontainer")
+	if err := os.WriteFile(brokenCLI, []byte("#!/nonexistent-interpreter-for-test\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDevContainer, nil, brokenCLI)
+	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 2 * time.Second,
+		MaxSyncTimeout:     5 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   5 * time.Second,
+		MaxBGTimeout:       10 * time.Second,
+	})
+	defer mgr.Shutdown()
+
+	if _, err := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+		Project:    "github.com/org/bg-start-fail-cleanup",
+		WorkDir:    "github.com/org/bg-start-fail-cleanup",
+		Action:     "up",
+		Background: true,
+	}); err == nil {
+		t.Fatalf("expected background up to fail when devcontainer CLI fails cmd.Start()")
+	}
+
+	leftover, err := filepath.Glob(filepath.Join(tmpDir, "workspace-mcp-devcontainer-*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftover) != 0 {
+		t.Fatalf("expected temporary override config to be cleaned up on cmd.Start failure, found leftover: %v", leftover)
+	}
+}

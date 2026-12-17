@@ -85,10 +85,13 @@ type bridgeExecRequest struct {
 // silently downgrading to direct host execution) and starts an ephemeral control-plane
 // execution bridge bound to a 0700 temp directory.
 func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, repoRoot, workDir string) (*SubagentExecBridge, error) {
-	if m.router != nil && m.router.EffectiveMode(project) == runtime.ModeDirect {
+	if m.router == nil {
+		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: runtime router is not configured", project)
+	}
+	if m.router.EffectiveMode(project) == runtime.ModeDirect {
 		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: runtime.mode is direct (DevContainer execution is disabled)", project)
 	}
-	if err := runtime.ValidateDevContainerConfig(repoRoot); err != nil {
+	if err := m.router.ValidateDevContainerConfig(repoRoot); err != nil {
 		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: %w", project, err)
 	}
 	if m.IsLifecycleActive(repoRoot) {
