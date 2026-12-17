@@ -878,14 +878,10 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				writeJSONError(w, http.StatusUnauthorized, "authentication required")
 				return
 			}
-			// Non-builtin modes (Cloudflare Access / external OAuth): delegate to configured auth middleware.
-			hasBearer := strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") &&
-				strings.TrimSpace(r.Header.Get("Cf-Access-Jwt-Assertion")) == ""
-			if _, err := r.Cookie("CF_Authorization"); err == nil {
-				hasBearer = false
-			}
+			// Non-builtin modes (Cloudflare Access / external OAuth): delegate to configured auth middleware
+			// and derive Bearer status from the credential that actually authenticated the request.
 			deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
-				next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), hasBearer)
+				next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
 			})).ServeHTTP(w, r)
 		})
 	}

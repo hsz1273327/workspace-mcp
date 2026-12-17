@@ -48,6 +48,19 @@ var (
 
 type authClientIPContextKey struct{}
 
+type bearerAuthContextKey struct{}
+
+// WithBearerAuthenticated marks ctx as authenticated via an HTTP Authorization Bearer token.
+func WithBearerAuthenticated(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bearerAuthContextKey{}, true)
+}
+
+// IsBearerAuthenticated reports whether ctx was authenticated via an HTTP Authorization Bearer token.
+func IsBearerAuthenticated(ctx context.Context) bool {
+	ok, _ := ctx.Value(bearerAuthContextKey{}).(bool)
+	return ok
+}
+
 func withAuthClientIP(ctx context.Context, ip string) context.Context {
 	if strings.TrimSpace(ip) == "" {
 		return ctx
@@ -459,7 +472,7 @@ func (v *OAuthVerifier) Middleware(next http.Handler) http.Handler {
 			writeUnauthorized(w, v.resourceMetaURL, "invalid Bearer access token")
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(WithBearerAuthenticated(r.Context())))
 	})
 }
 
@@ -498,16 +511,16 @@ func (m *MultiAuthVerifier) Middleware(next http.Handler) http.Handler {
 					writeUnauthorized(w, m.resourceMetaURL, "invalid Bearer access token")
 					return
 				}
+				ctx := WithBearerAuthenticated(r.Context())
 				if clientID != "" {
 					slog.Info("built-in oauth request authenticated",
 						"client_id", clientID,
 						"method", r.Method,
 						"path", r.URL.Path,
 					)
-					next.ServeHTTP(w, r.WithContext(WithOAuthClientID(r.Context(), clientID)))
-					return
+					ctx = WithOAuthClientID(ctx, clientID)
 				}
-				next.ServeHTTP(w, r)
+				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 			clientIP := requestRemoteIP(r)
@@ -527,7 +540,7 @@ func (m *MultiAuthVerifier) Middleware(next http.Handler) http.Handler {
 				writeUnauthorized(w, m.resourceMetaURL, "invalid Bearer access token")
 				return
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(WithBearerAuthenticated(r.Context())))
 			return
 		}
 		if cfToken != "" {

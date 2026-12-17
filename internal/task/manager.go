@@ -1477,20 +1477,21 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	exitCode := extractExitCode(waitErr)
 
 	bt.mu.Lock()
-	bt.info.ExitCode = exitCode
-	bt.info.FinishedAt = &now
+	wasKilled := bt.killRequested
+	logPath := bt.info.LogPath
+	bt.mu.Unlock()
+
+	var finalStatus BGStatus
 	switch {
 	case waitErr == nil:
-		bt.info.Status = BGStatusCompleted
-	case bt.killRequested:
-		bt.info.Status = BGStatusKilled
+		finalStatus = BGStatusCompleted
+	case wasKilled:
+		finalStatus = BGStatusKilled
 	case timedOut:
-		bt.info.Status = BGStatusTimedOut
+		finalStatus = BGStatusTimedOut
 	default:
-		bt.info.Status = BGStatusFailed
+		finalStatus = BGStatusFailed
 	}
-	snap := bt.info
-	bt.mu.Unlock()
 
 	if bt.flushFn != nil {
 		bt.flushFn()
@@ -1501,8 +1502,8 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	outputTail := string(bt.buf.Tail(notifyTailBytes))
 	if bt.formatSummary != nil {
 		rawOut := bt.buf.Bytes()
-		if bt.buf.Truncated() && snap.LogPath != "" {
-			if head := readLogHeader(snap.LogPath, 4096); len(head) > 0 {
+		if bt.buf.Truncated() && logPath != "" {
+			if head := readLogHeader(logPath, 4096); len(head) > 0 {
 				combined := make([]byte, 0, len(head)+1+len(rawOut))
 				combined = append(combined, head...)
 				combined = append(combined, '\n')
@@ -1518,12 +1519,22 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		}
 	}
 
-	// Prune finished tasks before closing doneCh so callers waking from WaitBG
-	// always observe the retention limit deterministically.
+	// Run completion hooks (e.g. clone cleanup, review lock release, write-policy
+	// rollback) BEFORE publishing terminal status and closing doneCh so callers
+	// observing terminal status via WaitBG/KillBG/ListBG never race with cleanup.
 	if bt.onComplete != nil {
-		bt.onComplete(snap.Status)
+		bt.onComplete(finalStatus)
 	}
 
+	bt.mu.Lock()
+	bt.info.ExitCode = exitCode
+	bt.info.FinishedAt = &now
+	bt.info.Status = finalStatus
+	snap := bt.info
+	bt.mu.Unlock()
+
+	// Prune finished tasks before closing doneCh so callers waking from WaitBG
+	// always observe the retention limit deterministically.
 	m.mu.Lock()
 	m.pruneFinishedLocked()
 	m.mu.Unlock()
@@ -1897,10 +1908,10 @@ func (m *Manager) KillBGAuthorized(id string, authorize func(project string) err
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
-		select {
-		case <-bt.doneCh:
-		case <-time.After(3 * time.Second):
-		}
+	}
+	select {
+	case <-bt.doneCh:
+	case <-time.After(3 * time.Second):
 	}
 
 	snap := bt.snapshot()

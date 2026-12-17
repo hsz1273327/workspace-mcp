@@ -1037,7 +1037,7 @@ func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 			"method", r.Method,
 			"path", r.URL.Path,
 		)
-		next.ServeHTTP(w, r.WithContext(WithOAuthClientID(r.Context(), claims.ClientID)))
+		next.ServeHTTP(w, r.WithContext(WithBearerAuthenticated(WithOAuthClientID(r.Context(), claims.ClientID))))
 	})
 }
 

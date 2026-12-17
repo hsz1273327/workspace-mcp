@@ -183,7 +183,16 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if lockErr != nil {
 			return nil, nil, lockErr
 		}
-		defer releasePrep()
+		var releaseOnce sync.Once
+		releaseLock := func() {
+			releaseOnce.Do(releasePrep)
+		}
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				releaseLock()
+			}
+		}()
 
 		var regWT func(string) func()
 		if deps.Tasks != nil {
@@ -214,11 +223,12 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if subCfg.MaxTimeout.Duration > 0 && timeout > subCfg.MaxTimeout.Duration {
 			timeout = subCfg.MaxTimeout.Duration
 		}
-		bgInfo, bgErr := startBackgroundReview(deps, prepReview, title, input.Model, input.Provider, timeout)
+		bgInfo, bgErr := startBackgroundReview(deps, prepReview, releaseLock, title, input.Model, input.Provider, timeout)
 		if bgErr != nil {
 			prepReview.Cleanup()
 			return nil, nil, bgErr
 		}
+		handedOff = true
 		notifChannels, tasksURL, asyncHint := buildAsyncHint(deps.Config, "Review")
 		resp := map[string]any{
 			"task_id":       bgInfo.ID,
@@ -242,7 +252,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 	})
 }
 
-func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, title, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
+func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, onRelease func(), title, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
 	var prepCmd *subagent.PreparedCommand
 	label := fmt.Sprintf("review_code[%s] (%s)", prepReview.Mode, prepReview.Project)
 	if prepReview.Mode == subagent.ReviewModeDiff && (prepReview.BaseRef != "" || prepReview.HeadRef != "") {
@@ -281,6 +291,9 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 				prepCmd.Release()
 			}
 			prepReview.Cleanup()
+			if onRelease != nil {
+				onRelease()
+			}
 		},
 	})
 }

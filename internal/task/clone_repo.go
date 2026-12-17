@@ -741,6 +741,12 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 		buf:      buf,
 		logFile:  logFile,
 		doneCh:   make(chan struct{}),
+		onComplete: func(status BGStatus) {
+			if status != BGStatusCompleted {
+				_ = os.RemoveAll(targetDir)
+			}
+			releaseCloneLock(lockPath, lockToken)
+		},
 	}
 
 	if err := commitBG(id, bt); err != nil {
@@ -750,13 +756,6 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 	}
 
 	go m.watchBGTask(taskCtx, bt)
-	go func() {
-		<-bt.doneCh
-		if bt.snapshot().Status != BGStatusCompleted {
-			_ = os.RemoveAll(targetDir)
-		}
-		releaseCloneLock(lockPath, lockToken)
-	}()
 
 	return &CloneRepoResult{
 		Project:     projectID,

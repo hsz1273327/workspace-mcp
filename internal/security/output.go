@@ -43,9 +43,9 @@ func NewOutputProcessor(logDir string, maxInlineBytes int, redactKeys []string) 
 		}
 	}
 	return &OutputProcessor{
-		logDir:           strings.TrimSpace(logDir),
-		maxInlineBytes:   maxInlineBytes,
-		redactKeys:       upperKeys,
+		logDir:         strings.TrimSpace(logDir),
+		maxInlineBytes: maxInlineBytes,
+		redactKeys:     upperKeys,
 		exactRedactNames: map[string]struct{}{
 			"DOCKER_AUTH_CONFIG": {},
 		},
@@ -342,7 +342,7 @@ func (p *OutputProcessor) FormatSpilledLog(logPath string, totalBytes int64) (st
 	if _, err := f.Seek(tailOffset, io.SeekStart); err != nil {
 		return "", true, fmt.Errorf("seek spilled task log tail %q: %w", logPath, err)
 	}
-	tail, err := io.ReadAll(io.LimitReader(f, int64(tailLen)+4))
+	tail, err := io.ReadAll(io.LimitReader(f, int64(tailLen)))
 	if err != nil {
 		return "", true, fmt.Errorf("read spilled task log tail %q: %w", logPath, err)
 	}
