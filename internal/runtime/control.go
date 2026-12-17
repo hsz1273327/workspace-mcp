@@ -216,6 +216,12 @@ func (r *Router) DevContainerStatus(ctx context.Context, projectName, repoRoot s
 	return r.devContainer.Status(ctx, repoRoot, r.EffectiveMode(projectName))
 }
 
+// ValidateDevContainerConfig validates repoRoot's Dev Container configuration using
+// the router's DevContainerExecutor sanitized + envFiltered lookup environment.
+func (r *Router) ValidateDevContainerConfig(repoRoot string) error {
+	return r.devContainer.ValidateConfig(repoRoot)
+}
+
 // UpDevContainer ensures the Dev Container for repoRoot is running.
 func (r *Router) UpDevContainer(ctx context.Context, repoRoot string) (bool, error) {
 	return r.devContainer.Up(ctx, repoRoot)

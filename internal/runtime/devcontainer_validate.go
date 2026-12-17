@@ -25,7 +25,15 @@ const maxDevContainerConfigBytes = 1 << 20 // 1 MiB
 // sandbox, so a malicious repository config could otherwise escape the sandbox
 // through host-side lifecycle hooks, privileged containers, or host bind mounts.
 func ValidateDevContainerConfig(workspaceFolder string) error {
-	_, _, err := resolveDevContainerConfig(workspaceFolder, os.LookupEnv)
+	return ValidateDevContainerConfigWithLookup(workspaceFolder, os.LookupEnv)
+}
+
+// ValidateDevContainerConfigWithLookup validates .devcontainer/devcontainer.json using
+// lookupEnv for side-effect-free ${localEnv:...} expansion and post-expansion security
+// revalidation. Callers with an executor/router envFilter should pass the same sanitized
+// lookup environment used by devcontainer up/rebuild.
+func ValidateDevContainerConfigWithLookup(workspaceFolder string, lookupEnv func(string) (string, bool)) error {
+	_, _, err := resolveDevContainerConfig(workspaceFolder, lookupEnv)
 	return err
 }
 
@@ -438,7 +446,9 @@ func validateMountSpec(value, workspaceFolder string) error {
 		if err != nil {
 			return fmt.Errorf("runArgs mount %q is invalid: %w", value, err)
 		}
-		return validateMountFields(fields, workspaceFolder, "runArgs mount")
+		if hasRecognizedMountKey(fields) {
+			return validateMountFields(fields, workspaceFolder, "runArgs mount")
+		}
 	}
 	source := volumeSource(spec)
 	if source == "" || !isHostPathLike(source) {
@@ -692,13 +702,43 @@ func validateMountString(spec, workspaceFolder string) error {
 		if err != nil {
 			return fmt.Errorf("mount %q is invalid: %w", spec, err)
 		}
-		return validateMountFields(fields, workspaceFolder, "mount")
+		if hasRecognizedMountKey(fields) {
+			return validateMountFields(fields, workspaceFolder, "mount")
+		}
 	}
 	source := volumeSource(trimmed)
 	if source == "" || !isHostPathLike(source) {
 		return nil
 	}
 	return ensureMountSourceInsideWorkspace(source, workspaceFolder, "mount")
+}
+
+var recognizedMountKeys = map[string]struct{}{
+	"type":              {},
+	"source":            {},
+	"src":               {},
+	"target":            {},
+	"dst":               {},
+	"destination":       {},
+	"readonly":          {},
+	"ro":                {},
+	"consistency":       {},
+	"bind-propagation":  {},
+	"bind-nonrecursive": {},
+	"volume-nocopy":     {},
+	"volume-driver":     {},
+	"volume-opt":        {},
+	"tmpfs-size":        {},
+	"tmpfs-mode":        {},
+}
+
+func hasRecognizedMountKey(fields map[string]string) bool {
+	for k := range fields {
+		if _, ok := recognizedMountKeys[k]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func validateMountFields(fields map[string]string, workspaceFolder, label string) error {
@@ -1557,7 +1597,9 @@ func rebaseMountString(spec, workspaceFolder string) (string, bool) {
 		return spec, false
 	}
 	if strings.Contains(trimmed, "=") {
-		return rebaseCommaMountSpec(spec, workspaceFolder)
+		if fields, _, err := parseCommaFields(spec); err == nil && hasRecognizedMountKey(fields) {
+			return rebaseCommaMountSpec(spec, workspaceFolder)
+		}
 	}
 	return rebaseVolumeSpec(spec, workspaceFolder)
 }

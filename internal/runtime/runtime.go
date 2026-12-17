@@ -140,17 +140,28 @@ func NewDevContainerExecutor(cli string) *DevContainerExecutor {
 		cli = "devcontainer"
 	}
 	e := &DevContainerExecutor{
-		cli:        cli,
-		lastUsed:   make(map[string]time.Time),
-		wsLocks:    make(map[string]*sync.Mutex),
-		nowFn:      time.Now,
-		validateFn: ValidateDevContainerConfig,
+		cli:      cli,
+		lastUsed: make(map[string]time.Time),
+		wsLocks:  make(map[string]*sync.Mutex),
+		nowFn:    time.Now,
 	}
+	e.validateFn = e.validateDevContainerConfig
 	e.isRunningFn = e.isDevContainerRunning
 	e.stopFn = e.stopDevContainerByFolder
 	e.cleanupExecFn = e.cleanupDevContainerExecByID
 	e.upFn = e.runDevContainerUp
 	return e
+}
+
+func (e *DevContainerExecutor) validateDevContainerConfig(workspaceFolder string) error {
+	lookupEnv := envSliceLookup(e.sanitizeEnv(os.Environ()))
+	return ValidateDevContainerConfigWithLookup(workspaceFolder, lookupEnv)
+}
+
+// ValidateConfig validates workspaceFolder's Dev Container configuration using the
+// executor's sanitized and envFilter-applied lookup environment.
+func (e *DevContainerExecutor) ValidateConfig(workspaceFolder string) error {
+	return e.validateConfig(workspaceFolder)
 }
 
 // Mode returns ModeDevContainer.

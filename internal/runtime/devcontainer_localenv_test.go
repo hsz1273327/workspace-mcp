@@ -1468,3 +1468,103 @@ func TestIdempotentUpAndEnsureUp_RejectPostExpansionForbiddenConfig(t *testing.T
 		})
 	}
 }
+
+func TestValidateAndResolveDevContainerConfig_ShorthandMountWithEquals(t *testing.T) {
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	eqDir := filepath.Join(ws, "a=b")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(eqDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eqDirResolved := evalSymlinksBestEffort(eqDir)
+
+	rejected := []struct {
+		name   string
+		config string
+	}{
+		{
+			name:   "mounts shorthand outside workspace with equals",
+			config: `{"image":"debian:bookworm-slim","mounts":["/tmp/a=b:/mnt"]}`,
+		},
+		{
+			name:   "runArgs mount shorthand outside workspace with equals",
+			config: `{"image":"debian:bookworm-slim","runArgs":["--mount","/tmp/a=b:/mnt"]}`,
+		},
+		{
+			name:   "mounts relative traversal with equals",
+			config: `{"image":"debian:bookworm-slim","mounts":["../a=b:/mnt"]}`,
+		},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(tc.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateDevContainerConfig(ws); err == nil {
+				t.Fatalf("expected ValidateDevContainerConfig to reject %s", tc.name)
+			}
+		})
+	}
+
+	t.Run("inside-workspace relative shorthand with equals is accepted and rebased", func(t *testing.T) {
+		cfg := `{"image":"debian:bookworm-slim","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"},"mounts":["./a=b:/data"]}`
+		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resolved, changed, err := resolveDevContainerConfig(ws, func(string) (string, bool) { return "", false })
+		if err != nil || !changed {
+			t.Fatalf("resolveDevContainerConfig = (%v, %v), want changed=true err=nil", changed, err)
+		}
+		mounts := resolved["mounts"].([]any)
+		want := eqDirResolved + ":/data"
+		if mounts[0].(string) != want {
+			t.Fatalf("rebased shorthand mount with equals = %q, want %q", mounts[0], want)
+		}
+	})
+}
+
+func TestIdempotentUpAndRouterValidation_RespectEnvFilter(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+
+	ws := t.TempDir()
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{"image":"debian:bookworm-slim","runArgs":["${localEnv:HTTPS_PROXY:--privileged}"]}`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stripHTTPSProxy := func(env []string) []string {
+		out := make([]string, 0, len(env))
+		for _, entry := range env {
+			if strings.HasPrefix(strings.ToUpper(entry), "HTTPS_PROXY=") {
+				continue
+			}
+			out = append(out, entry)
+		}
+		return out
+	}
+
+	router := NewRouter(ModeDevContainer, nil, "devcontainer")
+	router.devContainer.SetEnvFilter(stripHTTPSProxy)
+	router.devContainer.isRunningFn = func(context.Context, string) (bool, error) { return true, nil }
+	router.devContainer.upFn = func(context.Context, string) error {
+		t.Fatalf("upFn should not be called when envFiltered validation rejects config")
+		return nil
+	}
+
+	if err := router.ValidateDevContainerConfig(ws); err == nil {
+		t.Fatalf("expected Router.ValidateDevContainerConfig to reject config when envFilter removes HTTPS_PROXY")
+	}
+	if _, err := router.UpDevContainer(context.Background(), ws); err == nil {
+		t.Fatalf("expected idempotent UpDevContainer to reject config when envFilter removes HTTPS_PROXY")
+	}
+	if err := router.devContainer.EnsureUp(context.Background(), ws); err == nil {
+		t.Fatalf("expected idempotent EnsureUp to reject config when envFilter removes HTTPS_PROXY")
+	}
+}
