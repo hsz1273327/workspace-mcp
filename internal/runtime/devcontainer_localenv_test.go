@@ -1356,7 +1356,7 @@ func TestValidateAndResolveDevContainerConfig_RelativeHostPathsWithoutLeadingDot
 	})
 }
 
-func TestResolveDevContainerConfig_DefaultContextFollowsEffectiveDockerfileDir(t *testing.T) {
+func TestResolveDevContainerConfig_DefaultContextStaysDevContainerDir(t *testing.T) {
 	ws := t.TempDir()
 	dcDir := filepath.Join(ws, ".devcontainer")
 	if err := os.MkdirAll(dcDir, 0o755); err != nil {
@@ -1365,10 +1365,10 @@ func TestResolveDevContainerConfig_DefaultContextFollowsEffectiveDockerfileDir(t
 	if err := os.WriteFile(filepath.Join(ws, "Dockerfile"), []byte("FROM debian:bookworm-slim\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	wsResolved := evalSymlinksBestEffort(ws)
+	dcDirResolved := evalSymlinksBestEffort(dcDir)
 	dfResolved := evalSymlinksBestEffort(filepath.Join(ws, "Dockerfile"))
 
-	t.Run("build.dockerfile outside .devcontainer defaults build.context to dockerfile dir", func(t *testing.T) {
+	t.Run("build.dockerfile outside .devcontainer keeps build.context at .devcontainer", func(t *testing.T) {
 		cfg := `{"build":{"dockerfile":"../Dockerfile"},"containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"}}`
 		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
 			t.Fatal(err)
@@ -1378,12 +1378,12 @@ func TestResolveDevContainerConfig_DefaultContextFollowsEffectiveDockerfileDir(t
 			t.Fatalf("resolveDevContainerConfig = (%v, %v), want changed=true err=nil", changed, err)
 		}
 		buildMap := resolved["build"].(map[string]any)
-		if buildMap["dockerfile"] != dfResolved || buildMap["context"] != wsResolved {
-			t.Fatalf("expected build.dockerfile=%q build.context=%q, got dockerfile=%v context=%v", dfResolved, wsResolved, buildMap["dockerfile"], buildMap["context"])
+		if buildMap["dockerfile"] != dfResolved || buildMap["context"] != dcDirResolved {
+			t.Fatalf("expected build.dockerfile=%q build.context=%q, got dockerfile=%v context=%v", dfResolved, dcDirResolved, buildMap["dockerfile"], buildMap["context"])
 		}
 	})
 
-	t.Run("top-level dockerFile outside .devcontainer defaults context to dockerfile dir", func(t *testing.T) {
+	t.Run("top-level dockerFile outside .devcontainer keeps context at .devcontainer", func(t *testing.T) {
 		cfg := `{"dockerFile":"../Dockerfile","containerEnv":{"LANG":"${localEnv:LANG:C.UTF-8}"}}`
 		if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(cfg), 0o644); err != nil {
 			t.Fatal(err)
@@ -1392,8 +1392,79 @@ func TestResolveDevContainerConfig_DefaultContextFollowsEffectiveDockerfileDir(t
 		if err != nil || !changed {
 			t.Fatalf("resolveDevContainerConfig = (%v, %v), want changed=true err=nil", changed, err)
 		}
-		if resolved["dockerFile"] != dfResolved || resolved["context"] != wsResolved {
-			t.Fatalf("expected dockerFile=%q context=%q, got dockerFile=%v context=%v", dfResolved, wsResolved, resolved["dockerFile"], resolved["context"])
+		if resolved["dockerFile"] != dfResolved || resolved["context"] != dcDirResolved {
+			t.Fatalf("expected dockerFile=%q context=%q, got dockerFile=%v context=%v", dfResolved, dcDirResolved, resolved["dockerFile"], resolved["context"])
 		}
 	})
+}
+
+func TestSanitizeLocalEnvValue_MalformedSingleAndTripleSlashProxyFailClosed(t *testing.T) {
+	cases := []string{
+		"http:/user:pass@proxy:8080",
+		"https:///user:pass@proxy:8080",
+		"http:/alice:supersecret@127.0.0.1:7890/path",
+	}
+	for _, raw := range cases {
+		if got := sanitizeLocalEnvValue("HTTP_PROXY", raw); got != "" {
+			t.Fatalf("sanitizeLocalEnvValue(%q) = %q, want empty string (fail-closed)", raw, got)
+		}
+		env := sanitizeDevContainerExecEnv([]string{"HTTPS_PROXY=" + raw, "KEEP=1"})
+		joined := strings.Join(env, "\n")
+		if strings.Contains(joined, "pass") || strings.Contains(joined, "supersecret") || strings.Contains(joined, "HTTPS_PROXY=") {
+			t.Fatalf("sanitizeDevContainerExecEnv(%q) leaked credential: %v", raw, env)
+		}
+		if !strings.Contains(joined, "KEEP=1") {
+			t.Fatalf("expected unrelated env preserved, got %v", env)
+		}
+	}
+}
+
+func TestIdempotentUpAndEnsureUp_RejectPostExpansionForbiddenConfig(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+	}{
+		{
+			name:   "top-level key expands to privileged",
+			config: `{"image":"debian:bookworm-slim","${localEnv:NO_COLOR:privileged}":true}`,
+		},
+		{
+			name:   "runArgs element expands to --privileged",
+			config: `{"image":"debian:bookworm-slim","runArgs":["${localEnv:NO_COLOR:--privileged}"]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NO_COLOR", "")
+			_ = os.Unsetenv("NO_COLOR")
+
+			ws := t.TempDir()
+			dcDir := filepath.Join(ws, ".devcontainer")
+			if err := os.MkdirAll(dcDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(tc.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := ValidateDevContainerConfig(ws); err == nil {
+				t.Fatalf("expected ValidateDevContainerConfig to reject %s", tc.name)
+			}
+
+			exec := NewDevContainerExecutor("devcontainer")
+			exec.isRunningFn = func(context.Context, string) (bool, error) { return true, nil }
+			exec.upFn = func(context.Context, string) error {
+				t.Fatalf("upFn should not be called when post-expansion validation fails")
+				return nil
+			}
+
+			if _, err := exec.Up(context.Background(), ws); err == nil {
+				t.Fatalf("expected idempotent Up to reject %s even when container is running", tc.name)
+			}
+			if err := exec.EnsureUp(context.Background(), ws); err == nil {
+				t.Fatalf("expected idempotent EnsureUp to reject %s even when container is running", tc.name)
+			}
+		})
+	}
 }

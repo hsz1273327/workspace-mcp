@@ -16,20 +16,17 @@ import (
 
 const maxDevContainerConfigBytes = 1 << 20 // 1 MiB
 
-// ValidateDevContainerConfig statically validates a repository's
-// .devcontainer/devcontainer.json before it is handed to `@devcontainers/cli`.
+// ValidateDevContainerConfig validates a repository's .devcontainer/devcontainer.json
+// (including side-effect-free ${localEnv:...} expansion and post-expansion security
+// revalidation) before it is handed to `@devcontainers/cli` or accepted on idempotent
+// running fast paths.
 //
 // The devcontainer CLI runs on the control-plane host outside the Landlock
 // sandbox, so a malicious repository config could otherwise escape the sandbox
 // through host-side lifecycle hooks, privileged containers, or host bind mounts.
 func ValidateDevContainerConfig(workspaceFolder string) error {
-	_, err := loadAndValidateDevContainerConfig(workspaceFolder)
+	_, _, err := resolveDevContainerConfig(workspaceFolder, os.LookupEnv)
 	return err
-}
-
-func loadAndValidateDevContainerConfig(workspaceFolder string) (map[string]any, error) {
-	cfg, _, _, _, err := loadAndValidateDevContainerConfigWithContext(workspaceFolder)
-	return cfg, err
 }
 
 func loadAndValidateDevContainerConfigWithContext(workspaceFolder string) (map[string]any, string, string, string, error) {
@@ -1172,9 +1169,10 @@ func sanitizeLocalEnvValue(upperName, val string) string {
 		if stripped, ok := stripProxyAuthorityUserinfo(trimmed); ok {
 			return stripped
 		}
-		// If url.Parse failed (e.g. malformed percent-escape) and we could not safely
-		// isolate userinfo, fail closed rather than leaking raw proxy credentials.
-		if _, err := url.Parse(trimmed); err != nil && strings.Contains(trimmed, "@") {
+		// If we could not safely isolate userinfo and '@' still appears anywhere
+		// (e.g. single-slash "http:/user:pass@proxy:8080", triple-slash
+		// "https:///user:pass@proxy:8080", or malformed percent-escapes), fail closed.
+		if strings.Contains(trimmed, "@") {
 			return ""
 		}
 	}
@@ -1362,16 +1360,13 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved, workspaceFol
 
 	defaultDockerfile := evalSymlinksBestEffort(filepath.Join(dcDirResolved, "Dockerfile"))
 	hasTopDockerFile := false
-	topDockerFilePath := ""
 	if abs, ok := resolveRel(cfg["dockerFile"]); ok {
 		if err := ensureInsideWorkspace(abs, "dockerFile"); err != nil {
 			return err
 		}
 		cfg["dockerFile"] = abs
-		topDockerFilePath = abs
 		hasTopDockerFile = true
 	} else if s, ok := cfg["dockerFile"].(string); ok && strings.TrimSpace(s) != "" {
-		topDockerFilePath = evalSymlinksBestEffort(filepath.Clean(strings.TrimSpace(s)))
 		hasTopDockerFile = true
 	}
 	hasTopContext := false
@@ -1385,11 +1380,11 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved, workspaceFol
 		hasTopContext = true
 	}
 	if hasTopDockerFile && !hasTopContext {
-		defaultCtx := filepath.Dir(topDockerFilePath)
-		if err := ensureInsideWorkspace(defaultCtx, "context (default)"); err != nil {
+		// Per Dev Container Specification, omitted context defaults to "." relative to devcontainer.json.
+		if err := ensureInsideWorkspace(dcDirResolved, "context (default)"); err != nil {
 			return err
 		}
-		cfg["context"] = defaultCtx
+		cfg["context"] = dcDirResolved
 	} else if hasTopContext && !hasTopDockerFile {
 		if err := ensureInsideWorkspace(defaultDockerfile, "default Dockerfile"); err != nil {
 			return err
@@ -1399,21 +1394,14 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved, workspaceFol
 
 	if buildMap, ok := cfg["build"].(map[string]any); ok {
 		hasBuildDockerFile := false
-		buildDockerFilePath := ""
 		for _, key := range []string{"dockerfile", "dockerFile"} {
 			if abs, ok := resolveRel(buildMap[key]); ok {
 				if err := ensureInsideWorkspace(abs, "build."+key); err != nil {
 					return err
 				}
 				buildMap[key] = abs
-				if buildDockerFilePath == "" {
-					buildDockerFilePath = abs
-				}
 				hasBuildDockerFile = true
 			} else if s, ok := buildMap[key].(string); ok && strings.TrimSpace(s) != "" {
-				if buildDockerFilePath == "" {
-					buildDockerFilePath = evalSymlinksBestEffort(filepath.Clean(strings.TrimSpace(s)))
-				}
 				hasBuildDockerFile = true
 			}
 		}
@@ -1432,21 +1420,13 @@ func normalizeOverrideBuildPaths(cfg map[string]any, dcDirResolved, workspaceFol
 				return err
 			}
 			buildMap["dockerfile"] = defaultDockerfile
-			buildDockerFilePath = defaultDockerfile
 		}
 		if !hasBuildContext {
-			effectiveDockerFile := buildDockerFilePath
-			if effectiveDockerFile == "" {
-				effectiveDockerFile = topDockerFilePath
-			}
-			if effectiveDockerFile == "" {
-				effectiveDockerFile = defaultDockerfile
-			}
-			defaultCtx := filepath.Dir(effectiveDockerFile)
-			if err := ensureInsideWorkspace(defaultCtx, "build.context (default)"); err != nil {
+			// Per Dev Container Specification, omitted build.context defaults to "." relative to devcontainer.json.
+			if err := ensureInsideWorkspace(dcDirResolved, "build.context (default)"); err != nil {
 				return err
 			}
-			buildMap["context"] = defaultCtx
+			buildMap["context"] = dcDirResolved
 		}
 	}
 	return nil
