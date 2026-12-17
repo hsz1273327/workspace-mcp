@@ -434,3 +434,34 @@ except PermissionError:
 		t.Fatalf("unexpected output: %s", string(out))
 	}
 }
+
+func TestPrepareLandlockCommandNormalizesRelativeBinaryPath(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	relDir := filepath.Join(cwd, "localbin")
+	if err := os.MkdirAll(relDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(relDir, "tool.sh")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho OK\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherWorkDir := t.TempDir()
+
+	cmd, err := PrepareLandlockCommand(context.Background(), LandlockCommandRequest{
+		Config:   SandboxConfig{Mode: SandboxOff},
+		RepoRoot: otherWorkDir,
+		WorkDir:  otherWorkDir,
+		Command:  "./localbin/tool.sh",
+		Env:      os.Environ(),
+	})
+	if err != nil {
+		t.Fatalf("PrepareLandlockCommand: %v", err)
+	}
+	if !filepath.IsAbs(cmd.Path) {
+		t.Fatalf("expected absolute cmd.Path for relative command, got %q", cmd.Path)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "OK") {
+		t.Fatalf("expected command to run from different WorkDir, err=%v out=%q", err, string(out))
+	}
+}

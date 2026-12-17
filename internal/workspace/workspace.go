@@ -530,9 +530,15 @@ func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, patter
 		"--with-filename",
 		"--line-number",
 		"--color=never",
+		"--hidden",
+		"--no-ignore",
 		"--max-filesize", "1M",
 		"--max-count", strconv.Itoa(maxResults),
-		"--glob", "!"+security.ReviewWorktreeDirName+"/**",
+		"--glob", "!**/.git/**",
+		"--glob", "!**/node_modules/**",
+		"--glob", "!**/vendor/**",
+		"--glob", "!**/.venv/**",
+		"--glob", "!**/"+security.ReviewWorktreeDirName+"/**",
 		"--", pattern, searchRoot,
 	)
 	stdout, err := cmd.StdoutPipe()

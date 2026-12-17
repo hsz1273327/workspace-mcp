@@ -837,3 +837,29 @@ func TestBuiltinClientsRequireOAuthBuiltinMode(t *testing.T) {
 		}
 	})
 }
+
+func TestSubagentDirectBinaryRejectsRelativePath(t *testing.T) {
+	for _, bad := range []string{"./pi", "bin/pi", "../pi"} {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+		cfg.Subagent.Enabled = true
+		cfg.Subagent.Runtime = "direct"
+		cfg.Subagent.Binary = bad
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "must be an absolute path or a bare command name") {
+			t.Fatalf("expected relative subagent.binary %q to fail validation, got: %v", bad, err)
+		}
+	}
+	for _, good := range []string{"pi", "/usr/local/bin/pi"} {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+		cfg.Subagent.Enabled = true
+		cfg.Subagent.Runtime = "direct"
+		cfg.Subagent.Binary = good
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected subagent.binary %q to pass validation, got: %v", good, err)
+		}
+	}
+}

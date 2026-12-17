@@ -262,3 +262,80 @@ func TestEnforceWritePolicyRestoresFileReplacedBySymlinkOrDirectory(t *testing.T
 		t.Fatalf("expected internal/other.go content %q, got %q", origOther, string(got))
 	}
 }
+
+func TestEnforceWritePolicyDetectsSkippedDirsAndFullGitSubtree(t *testing.T) {
+	repo := t.TempDir()
+	for _, rel := range []string{
+		"docs/guide.md",
+		"vendor/pkg/lib.go",
+		".git/HEAD",
+		".git/logs/HEAD",
+		".git/objects/info/packs",
+	} {
+		p := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("orig-"+rel+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+
+	// 1. Modify an existing file inside vendor/ (same byte length to catch coarse-mtime skips).
+	if err := os.WriteFile(filepath.Join(repo, "vendor", "pkg", "lib.go"), []byte("evil-vendor/pkg/lib.go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Create a brand-new node_modules/ directory with a payload file.
+	if err := os.MkdirAll(filepath.Join(repo, "node_modules", "evil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "node_modules", "evil", "index.js"), []byte("pwn"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 3. Create .git/COMMIT_EDITMSG, modify .git/logs/HEAD, and plant a file in .git/objects/.
+	if err := os.WriteFile(filepath.Join(repo, ".git", "COMMIT_EDITMSG"), []byte("forged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "logs", "HEAD"), []byte("tampered\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "objects", "info", "packs"), []byte("tampered-pack\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err != nil {
+		t.Fatalf("EnforceWritePolicy: %v", err)
+	}
+	if !audit.PolicyViolation {
+		t.Fatalf("expected policy_violation=true, got %+v", audit)
+	}
+	hasViolated := func(target string) bool {
+		for _, p := range audit.ViolatedPaths {
+			if p == target {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"vendor", "node_modules", ".git/COMMIT_EDITMSG", ".git/logs/HEAD", ".git/objects"} {
+		if !hasViolated(want) {
+			t.Fatalf("expected %q in ViolatedPaths, got %v", want, audit.ViolatedPaths)
+		}
+	}
+	// Newly created node_modules and .git/COMMIT_EDITMSG must be removed; .git/logs/HEAD restored.
+	if _, err := os.Lstat(filepath.Join(repo, "node_modules")); !os.IsNotExist(err) {
+		t.Fatalf("expected newly created node_modules to be rolled back, err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(repo, ".git", "COMMIT_EDITMSG")); !os.IsNotExist(err) {
+		t.Fatalf("expected newly created .git/COMMIT_EDITMSG to be rolled back, err=%v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, ".git", "logs", "HEAD")); string(got) != "orig-.git/logs/HEAD\n" {
+		t.Fatalf("expected .git/logs/HEAD to be restored, got %q", string(got))
+	}
+}

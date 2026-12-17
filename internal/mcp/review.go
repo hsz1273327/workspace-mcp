@@ -185,27 +185,24 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}
 		defer releasePrep()
 
+		var regWT func(string) func()
+		if deps.Tasks != nil {
+			regWT = deps.Tasks.RegisterActiveReviewWorktree
+		}
 		prepReview, err := deps.Subagent.PrepareReview(ctx, subagent.ReviewPrepareOptions{
-			Mode:     input.Mode,
-			Project:  projectID,
-			RepoRoot: repoRoot,
-			BaseRef:  input.BaseRef,
-			HeadRef:  input.HeadRef,
-			Paths:    input.Paths,
-			Focus:    input.Focus,
-			Fetch:    input.Fetch,
-			Git:      deps.Tasks,
+			Mode:             input.Mode,
+			Project:          projectID,
+			RepoRoot:         repoRoot,
+			BaseRef:          input.BaseRef,
+			HeadRef:          input.HeadRef,
+			Paths:            input.Paths,
+			Focus:            input.Focus,
+			Fetch:            input.Fetch,
+			Git:              deps.Tasks,
+			RegisterWorktree: regWT,
 		})
 		if err != nil {
 			return nil, nil, err
-		}
-		if prepReview.Isolated && prepReview.ReviewWorkDir != "" && deps.Tasks != nil {
-			unregWT := deps.Tasks.RegisterActiveReviewWorktree(prepReview.ReviewWorkDir)
-			origCleanup := prepReview.Cleanup
-			prepReview.Cleanup = func() {
-				origCleanup()
-				unregWT()
-			}
 		}
 
 		title := sanitizeOneLineTitle(input.Title)
@@ -401,28 +398,25 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		}
 		defer releaseReview()
 
+		var regWT func(string) func()
+		if deps.Tasks != nil {
+			regWT = deps.Tasks.RegisterActiveReviewWorktree
+		}
 		prepReview, err := deps.Subagent.PrepareReview(r.Context(), subagent.ReviewPrepareOptions{
-			Mode:     req.Mode,
-			Project:  projectID,
-			RepoRoot: repoRoot,
-			BaseRef:  req.BaseRef,
-			HeadRef:  req.HeadRef,
-			Paths:    req.Paths,
-			Focus:    req.Focus,
-			Fetch:    shouldFetch,
-			Git:      deps.Tasks,
+			Mode:             req.Mode,
+			Project:          projectID,
+			RepoRoot:         repoRoot,
+			BaseRef:          req.BaseRef,
+			HeadRef:          req.HeadRef,
+			Paths:            req.Paths,
+			Focus:            req.Focus,
+			Fetch:            shouldFetch,
+			Git:              deps.Tasks,
+			RegisterWorktree: regWT,
 		})
 		if err != nil {
 			writeReviewError(w, deps, http.StatusBadRequest, "failed to prepare review for the requested repository and refs", err)
 			return
-		}
-		if prepReview.Isolated && prepReview.ReviewWorkDir != "" && deps.Tasks != nil {
-			unregWT := deps.Tasks.RegisterActiveReviewWorktree(prepReview.ReviewWorkDir)
-			origCleanup := prepReview.Cleanup
-			prepReview.Cleanup = func() {
-				origCleanup()
-				unregWT()
-			}
 		}
 		defer prepReview.Cleanup()
 

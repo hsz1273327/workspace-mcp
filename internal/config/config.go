@@ -2791,6 +2791,9 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		if strings.HasPrefix(bin, "-") || strings.ContainsAny(bin, "\r\n\x00") {
 			return fmt.Errorf("invalid subagent.binary %q", s.Binary)
 		}
+		if !filepath.IsAbs(bin) && strings.ContainsAny(bin, "/\\") {
+			return fmt.Errorf("subagent.binary %q must be an absolute path or a bare command name when subagent.runtime is \"direct\"", s.Binary)
+		}
 	default:
 		return fmt.Errorf("invalid subagent.runtime %q (must be docker or direct)", s.Runtime)
 	}

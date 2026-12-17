@@ -180,6 +180,10 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 		return nil
 	}
 
+	if commitHasPathspecFromFileFlag(commitArgs) {
+		return fmt.Errorf("git commit policy gate blocked commit: --pathspec-from-file and --pathspec-file-nul are not allowed when commit policy is enforced")
+	}
+
 	// 1. Collect staged files (and tracked modified files when -a/--all is passed).
 	stagedFiles, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 	if err != nil {
@@ -283,7 +287,7 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 			}
 		}
 		if len(publicTouched) > 0 && !hasDocChange {
-			commitMsg := extractCommitMessage(root, commitArgs)
+			commitMsg := extractCommitMessage(root, repoRoot, resolvedDir, commitArgs)
 			if !hasTrailerLine(commitMsg, eff.docsReviewedTrailer) {
 				return fmt.Errorf(
 					"git commit policy gate blocked commit: staged public-surface files (%s) have no matching documentation/example-config changes; either stage aligned docs or include trailer %q in the commit message",
@@ -363,6 +367,18 @@ func commitHasAllFlag(commitArgs []string) bool {
 			if strings.ContainsRune(arg[1:], 'a') {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func commitHasPathspecFromFileFlag(commitArgs []string) bool {
+	for _, arg := range commitArgs {
+		if arg == "--" {
+			break
+		}
+		if arg == "--pathspec-from-file" || strings.HasPrefix(arg, "--pathspec-from-file=") || arg == "--pathspec-file-nul" {
+			return true
 		}
 	}
 	return false
@@ -471,7 +487,7 @@ func checkTopRelativeMarkdownLinks(root *os.Root, relPath string, stagedSet map[
 	return broken, nil
 }
 
-func extractCommitMessage(root *os.Root, commitArgs []string) string {
+func extractCommitMessage(root *os.Root, repoRoot, resolvedDir string, commitArgs []string) string {
 	var parts []string
 	for i := 0; i < len(commitArgs); i++ {
 		arg := commitArgs[i]
@@ -490,13 +506,17 @@ func extractCommitMessage(root *os.Root, commitArgs []string) string {
 			parts = append(parts, arg[2:])
 		case arg == "-F" || arg == "--file":
 			if i+1 < len(commitArgs) {
-				if content := readCommitMsgFile(root, commitArgs[i+1]); content != "" {
+				if content := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); content != "" {
 					parts = append(parts, content)
 				}
 				i++
 			}
 		case strings.HasPrefix(arg, "--file="):
-			if content := readCommitMsgFile(root, strings.TrimPrefix(arg, "--file=")); content != "" {
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, strings.TrimPrefix(arg, "--file=")); content != "" {
+				parts = append(parts, content)
+			}
+		case strings.HasPrefix(arg, "-F") && len(arg) > 2:
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, arg[2:]); content != "" {
 				parts = append(parts, content)
 			}
 		}
@@ -504,12 +524,28 @@ func extractCommitMessage(root *os.Root, commitArgs []string) string {
 	return strings.Join(parts, "\n")
 }
 
-func readCommitMsgFile(root *os.Root, filePath string) string {
+func readCommitMsgFile(root *os.Root, repoRoot, resolvedDir, filePath string) string {
 	trimmed := strings.TrimSpace(filePath)
-	if trimmed == "" || trimmed == "-" || strings.HasPrefix(trimmed, "/") {
+	if trimmed == "" || trimmed == "-" {
 		return ""
 	}
-	f, err := root.Open(filepath.ToSlash(trimmed))
+	absPath := trimmed
+	if !filepath.IsAbs(absPath) {
+		base := resolvedDir
+		if base == "" {
+			base = repoRoot
+		}
+		absPath = filepath.Join(base, trimmed)
+	}
+	rel, err := filepath.Rel(repoRoot, filepath.Clean(absPath))
+	if err != nil {
+		return ""
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(rel))
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
+		return ""
+	}
+	f, err := root.Open(cleanRel)
 	if err != nil {
 		return ""
 	}

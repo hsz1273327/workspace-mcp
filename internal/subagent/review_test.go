@@ -472,3 +472,64 @@ func TestPrepareReviewDiffPatchInvalidUTF8PathsAndBestEffortFailure(t *testing.T
 		t.Fatalf("expected non-fatal fallback marker on diff error, got: %q", fallback)
 	}
 }
+
+func TestPrepareReviewRegistersWorktreeBeforeCreation(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "wt-order")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoRoot, "init", "-b", "master")
+	if err := os.WriteFile(filepath.Join(repoRoot, "README.md"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoRoot, "add", ".")
+	runGitTest(t, repoRoot, "commit", "-m", "init")
+	runGitTest(t, repoRoot, "checkout", "-b", "feat/wt")
+	if err := os.WriteFile(filepath.Join(repoRoot, "README.md"), []byte("hi v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoRoot, "add", ".")
+	runGitTest(t, repoRoot, "commit", "-m", "v2")
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         "/bin/true",
+		DefaultTimeout: config.Duration{Duration: 15 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:  true,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	var registeredDir string
+	var existedAtRegister bool
+	unregistered := false
+	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Project:  "github.com/acme/wt-order",
+		RepoRoot: repoRoot,
+		BaseRef:  "master",
+		HeadRef:  "feat/wt",
+		RegisterWorktree: func(dir string) func() {
+			registeredDir = dir
+			_, statErr := os.Stat(dir)
+			existedAtRegister = statErr == nil
+			return func() { unregistered = true }
+		},
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview: %v", err)
+	}
+	if registeredDir == "" || registeredDir != prep.ReviewWorkDir {
+		t.Fatalf("expected RegisterWorktree(%q), got %q", prep.ReviewWorkDir, registeredDir)
+	}
+	if existedAtRegister {
+		t.Fatalf("expected RegisterWorktree to be called BEFORE git worktree add created %q", registeredDir)
+	}
+	prep.Cleanup()
+	if !unregistered {
+		t.Fatalf("expected unregister callback to run during Cleanup")
+	}
+}

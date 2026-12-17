@@ -22,7 +22,9 @@ import (
 var maxSnapshotFiles = 20000
 
 const (
-	maxSnapshotFileBytes = 5 * 1024 * 1024 // 5 MiB per file for rollback snapshot
+	maxSnapshotFileBytes      = 5 * 1024 * 1024 // 5 MiB per file for rollback snapshot
+	maxSkippedDirContentBytes = 4 * 1024 * 1024 // 4 MiB content-hash budget per skipped dir
+	maxSkippedDirContentFiles = 500             // max regular files content-hashed per skipped dir
 )
 
 var snapshotSkipDirs = map[string]struct{}{
@@ -190,11 +192,12 @@ type snapshotEntry struct {
 // WorkspaceSnapshot holds a pre-dispatch baseline of regular files, symlinks,
 // and sensitive git metadata (.git/config, .git/hooks/*) under a repository root.
 type WorkspaceSnapshot struct {
-	repoRoot string
-	files    map[string]snapshotEntry
-	symlinks map[string]string
-	dirs     map[string]fs.FileMode
-	other    map[string]fs.FileMode
+	repoRoot    string
+	files       map[string]snapshotEntry
+	symlinks    map[string]string
+	dirs        map[string]fs.FileMode
+	other       map[string]fs.FileMode
+	skippedDirs map[string][32]byte
 }
 
 // CaptureWorkspaceSnapshot captures a bounded in-memory baseline of regular files, symlinks,
@@ -211,7 +214,8 @@ func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 	symlinks := make(map[string]string)
 	dirs := make(map[string]fs.FileMode)
 	other := make(map[string]fs.FileMode)
-	err = walkRootFiles(root, repoRoot, "", files, symlinks, dirs, other)
+	skippedDirs := make(map[string][32]byte)
+	err = walkRootFiles(root, repoRoot, "", files, symlinks, dirs, other, skippedDirs)
 	if err != nil {
 		return nil, err
 	}
@@ -221,15 +225,16 @@ func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 		}
 		return nil
 	}
-	if err := captureGitMetadataSnapshot(root, repoRoot, files, symlinks, checkCap); err != nil {
+	if err := captureGitMetadataSnapshot(root, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap); err != nil {
 		return nil, err
 	}
 	return &WorkspaceSnapshot{
-		repoRoot: repoRoot,
-		files:    files,
-		symlinks: symlinks,
-		dirs:     dirs,
-		other:    other,
+		repoRoot:    repoRoot,
+		files:       files,
+		symlinks:    symlinks,
+		dirs:        dirs,
+		other:       other,
+		skippedDirs: skippedDirs,
 	}, nil
 }
 
@@ -249,7 +254,12 @@ func hashFileInRoot(root *os.Root, rel string) ([32]byte, error) {
 	return sum, nil
 }
 
-func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, checkCap func() error) error {
+func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error) error {
+	gitInfo, err := root.Lstat(".git")
+	if err != nil || !gitInfo.IsDir() {
+		return nil
+	}
+
 	captureSingle := func(rel string) error {
 		info, err := root.Lstat(rel)
 		if err != nil {
@@ -296,10 +306,10 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 		return nil
 	}
 
-	for _, meta := range []string{".git/config", ".git/config.worktree", ".git/HEAD", ".git/index", ".git/packed-refs", ".git/objects/info/alternates"} {
-		if err := captureSingle(meta); err != nil {
-			return err
-		}
+	// Always capture .git/objects/info/alternates with full rollback content even though
+	// .git/objects as a whole is tracked via a bounded tree digest in skippedDirs.
+	if err := captureSingle(".git/objects/info/alternates"); err != nil {
+		return err
 	}
 
 	var walkGitSubtree func(relDir string) error
@@ -322,8 +332,39 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 				continue
 			}
 			if e.IsDir() {
+				if child == ".git/objects" {
+					digest, digestErr := hashSkippedDirTree(root, repoRoot, child)
+					if digestErr != nil {
+						return digestErr
+					}
+					skippedDirs[child] = digest
+					continue
+				}
+				if checkCap != nil {
+					if err := checkCap(); err != nil {
+						return err
+					}
+				}
+				if info, statErr := e.Info(); statErr == nil {
+					dirs[child] = info.Mode().Perm()
+				} else {
+					dirs[child] = 0o755
+				}
 				if err := walkGitSubtree(child); err != nil {
 					return err
+				}
+				continue
+			}
+			if !e.Type().IsRegular() {
+				if checkCap != nil {
+					if err := checkCap(); err != nil {
+						return err
+					}
+				}
+				if info, statErr := e.Info(); statErr == nil {
+					other[child] = info.Mode()
+				} else {
+					other[child] = e.Type()
 				}
 				continue
 			}
@@ -333,15 +374,69 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 		}
 		return nil
 	}
-	for _, sub := range []string{".git/hooks", ".git/info", ".git/refs"} {
-		if err := walkGitSubtree(sub); err != nil {
-			return err
-		}
-	}
-	return nil
+	return walkGitSubtree(".git")
 }
 
-func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode) error {
+func hashSkippedDirTree(root *os.Root, repoRoot, relDir string) ([32]byte, error) {
+	var zero [32]byte
+	h := sha256.New()
+	var bytesHashed int64
+	filesHashed := 0
+
+	var walk func(cur string) error
+	walk = func(cur string) error {
+		d, err := root.Open(cur)
+		if err != nil {
+			return err
+		}
+		entries, rdErr := d.ReadDir(-1)
+		_ = d.Close()
+		if rdErr != nil {
+			return rdErr
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].Name() < entries[j].Name()
+		})
+		for _, e := range entries {
+			child := cur + "/" + e.Name()
+			_, _ = fmt.Fprintf(h, "%s\x00%s\x00", child, e.Type().String())
+			if e.Type()&fs.ModeSymlink != 0 {
+				target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(child)))
+				_, _ = fmt.Fprintf(h, "L:%s\x00", target)
+				continue
+			}
+			info, statErr := e.Info()
+			if statErr != nil {
+				continue
+			}
+			if e.IsDir() {
+				_, _ = fmt.Fprintf(h, "D:%o\x00", info.Mode().Perm())
+				if err := walk(child); err != nil {
+					return err
+				}
+				continue
+			}
+			_, _ = fmt.Fprintf(h, "F:%o:%d:%d\x00", info.Mode(), info.Size(), info.ModTime().UnixNano())
+			if info.Mode().IsRegular() && filesHashed < maxSkippedDirContentFiles && bytesHashed+info.Size() <= maxSkippedDirContentBytes {
+				if f, openErr := root.Open(child); openErr == nil {
+					n, _ := io.Copy(h, io.LimitReader(f, info.Size()+1))
+					_ = f.Close()
+					bytesHashed += n
+					filesHashed++
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(relDir); err != nil {
+		return zero, err
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
+}
+
+func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte) error {
 	var entries []fs.DirEntry
 	var err error
 	if relDir == "" {
@@ -379,6 +474,14 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 		}
 		if entry.IsDir() {
 			if _, skip := snapshotSkipDirs[name]; skip {
+				if rel == ".git" {
+					continue
+				}
+				digest, digestErr := hashSkippedDirTree(root, repoRoot, rel)
+				if digestErr != nil {
+					return digestErr
+				}
+				skippedDirs[rel] = digest
 				continue
 			}
 			if info, statErr := entry.Info(); statErr == nil {
@@ -386,7 +489,7 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 			} else {
 				dirs[rel] = 0o755
 			}
-			if err := walkRootFiles(root, repoRoot, rel, out, symlinks, dirs, other); err != nil {
+			if err := walkRootFiles(root, repoRoot, rel, out, symlinks, dirs, other, skippedDirs); err != nil {
 				return err
 			}
 			continue
@@ -644,6 +747,35 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 				recordRollback(rel)
 			}
 		}
+	}
+
+	// 7. Check skipped dependency trees (node_modules, vendor, .venv) and .git/objects
+	// via deterministic tree digests so writes inside them cannot bypass write policy.
+	for rel, afterDigest := range after.skippedDirs {
+		origDigest, existed := snap.skippedDirs[rel]
+		if existed && origDigest == afterDigest {
+			continue
+		}
+		if isPermitted(rel) {
+			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+			continue
+		}
+		recordViolation(rel)
+		if !existed {
+			if rmErr := removeDirTreeInRoot(root, rel); rmErr == nil {
+				recordRollback(rel)
+			}
+		}
+	}
+	for rel := range snap.skippedDirs {
+		if _, stillExists := after.skippedDirs[rel]; stillExists {
+			continue
+		}
+		if isPermitted(rel) {
+			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+			continue
+		}
+		recordViolation(rel)
 	}
 
 	sort.Strings(audit.AllowedChanges)

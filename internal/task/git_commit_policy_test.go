@@ -230,3 +230,45 @@ func TestGitCommitPolicyDocBranchIsolationAndBranchPrefix(t *testing.T) {
 		t.Fatalf("expected code hardening commit on review/* branch to succeed, err=%v res=%+v", err, res)
 	}
 }
+
+func TestGitCommitPolicyRejectsPathspecFromFileAndResolvesSubdirMessageFile(t *testing.T) {
+	mgr, repoDir, proj := initPolicyTestRepo(t, GitCommitPolicy{
+		Enabled:             true,
+		PublicSurfaceGlobs:  []string{"internal/mcp/**"},
+		DocGlobs:            []string{"docs/**"},
+		DocsReviewedTrailer: "Docs-Reviewed: no-change",
+	})
+	subDir := filepath.Join(repoDir, "internal", "mcp")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "tool.go"), []byte("package mcp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// 1. --pathspec-from-file and --pathspec-file-nul must be blocked fail-closed.
+	if err := os.WriteFile(filepath.Join(subDir, "tool.go"), []byte("package mcp\n// v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "bypass", "--pathspec-from-file=-"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "--pathspec-from-file") {
+		t.Fatalf("expected --pathspec-from-file to be rejected, got: %v", err)
+	}
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "bypass", "--pathspec-file-nul"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "--pathspec-from-file") {
+		t.Fatalf("expected --pathspec-file-nul to be rejected, got: %v", err)
+	}
+
+	// 2. -F msg.txt from subdirectory work_dir resolves relative to resolvedDir.
+	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "internal/mcp/tool.go"}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	msgFile := filepath.Join(subDir, "commit-msg.txt")
+	if err := os.WriteFile(msgFile, []byte("fix(mcp): internal tweak\n\nDocs-Reviewed: no-change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subWorkDir := proj + "/internal/mcp"
+	res, err := mgr.RunControlCLI(ctx, proj, subWorkDir, "git", []string{"commit", "-Fcommit-msg.txt"}, 5*time.Second)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected -Fcommit-msg.txt relative to subdir work_dir to satisfy trailer check, err=%v res=%+v", err, res)
+	}
+}

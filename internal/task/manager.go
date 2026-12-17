@@ -1433,6 +1433,11 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			cleanedUp = true
 		}
 	}
+	// Always quiesce external background processes (e.g. Docker subagent containers
+	// or detached child groups) before formatSummary / EnforceWritePolicy executes.
+	if bt.customCancel != nil {
+		bt.customCancel()
+	}
 	if !cleanedUp && bt.info.RuntimeMode == runtime.ModeDevContainer {
 		m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
 	}

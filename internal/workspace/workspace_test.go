@@ -144,3 +144,57 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchCodeIncludesHiddenAndGitignoredExcludesSkippedDirs(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "search-parity")
+	for rel, body := range map[string]string{
+		".gitignore":                "ignored.txt\n",
+		"ignored.txt":               "NEEDLE_PARITY ignored\n",
+		".github/workflows/ci.yml":  "NEEDLE_PARITY hidden\n",
+		".git/config":               "NEEDLE_PARITY git\n",
+		"node_modules/pkg/index.js": "NEEDLE_PARITY nodemod\n",
+		"vendor/pkg/lib.go":         "NEEDLE_PARITY vendor\n",
+		".venv/lib/site.py":         "NEEDLE_PARITY venv\n",
+	} {
+		p := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/org/search-parity"})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	svc := NewService(guard)
+	matches, err := svc.SearchCode("github.com/org/search-parity", "NEEDLE_PARITY", 50)
+	if err != nil {
+		t.Fatalf("SearchCode: %v", err)
+	}
+	found := make(map[string]bool, len(matches))
+	for _, m := range matches {
+		found[m.File] = true
+	}
+	for _, want := range []string{
+		"github.com/org/search-parity/ignored.txt",
+		"github.com/org/search-parity/.github/workflows/ci.yml",
+	} {
+		if !found[want] {
+			t.Fatalf("expected SearchCode to find %q, got matches: %+v", want, matches)
+		}
+	}
+	for _, forbid := range []string{
+		"github.com/org/search-parity/.git/config",
+		"github.com/org/search-parity/node_modules/pkg/index.js",
+		"github.com/org/search-parity/vendor/pkg/lib.go",
+		"github.com/org/search-parity/.venv/lib/site.py",
+	} {
+		if found[forbid] {
+			t.Fatalf("expected SearchCode to exclude %q, got matches: %+v", forbid, matches)
+		}
+	}
+}

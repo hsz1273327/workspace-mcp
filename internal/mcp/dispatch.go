@@ -146,6 +146,9 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 		)
 		enforceRolePolicy := func() string {
 			policyOnce.Do(func() {
+				if prepCmd != nil && prepCmd.Cancel != nil {
+					prepCmd.Cancel()
+				}
 				if bridge != nil {
 					bridge.Close()
 				}

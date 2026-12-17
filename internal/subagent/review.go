@@ -101,15 +101,16 @@ type GitCommandHelper interface {
 
 // ReviewPrepareOptions describes which repository and ref range to prepare for code review.
 type ReviewPrepareOptions struct {
-	Mode     string // "diff" (default) or "full"
-	Project  string
-	RepoRoot string
-	BaseRef  string
-	HeadRef  string
-	Paths    []string
-	Focus    string
-	Fetch    bool
-	Git      GitCommandHelper
+	Mode             string // "diff" (default) or "full"
+	Project          string
+	RepoRoot         string
+	BaseRef          string
+	HeadRef          string
+	Paths            []string
+	Focus            string
+	Fetch            bool
+	Git              GitCommandHelper
+	RegisterWorktree func(dir string) func()
 }
 
 // PreparedReview holds the isolated review working directory (or current repo working tree),
@@ -282,8 +283,15 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 			return nil, fmt.Errorf("create review worktree base dir: %w", err)
 		}
 		wtDir := filepath.Join(wtBase, fmt.Sprintf("rev-%d-%d", e.runSeq.Add(1), time.Now().UnixNano()))
+		var unregWT func()
+		if opts.RegisterWorktree != nil {
+			unregWT = opts.RegisterWorktree(wtDir)
+		}
 		if _, err := e.runGit(prepCtx, repoRoot, opts.Git, "worktree", "add", "--detach", wtDir, resolvedHead); err != nil {
 			_ = os.RemoveAll(wtDir)
+			if unregWT != nil {
+				unregWT()
+			}
 			return nil, fmt.Errorf("create isolated review worktree for %q: %w", headRef, err)
 		}
 		reviewWorkDir = wtDir
@@ -296,6 +304,9 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 				defer rmCancel()
 				_, _ = e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "remove", "--force", wtDir)
 				_ = os.RemoveAll(wtDir)
+				if unregWT != nil {
+					unregWT()
+				}
 			})
 		}
 	}

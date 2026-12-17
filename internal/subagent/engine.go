@@ -461,6 +461,13 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			}
 		} else if req.EnforceScope || len(req.WritablePaths) > 0 {
 			repoRoot := repoRootForWorkDir(e.workspaceRoot, workDir)
+			dispatchTmpDir, mkErr := os.MkdirTemp("", "workspace-mcp-dispatch-tmp-*")
+			if mkErr != nil {
+				return nil, fmt.Errorf("create direct scoped dispatch temp dir: %w", mkErr)
+			}
+			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
+			cmdEnv = append(cmdEnv, "HOME="+dispatchTmpDir)
+
 			var rwDirs []string
 			if len(req.WritablePaths) > 0 {
 				rwDirs = DeriveLandlockRWDirs(repoRoot, req.WritablePaths)
@@ -469,6 +476,13 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				if trimmed := strings.TrimSpace(extraRW); trimmed != "" {
 					rwDirs = append(rwDirs, trimmed)
 				}
+			}
+			if sd := e.dispatchSessionDir(workDir); sd != "" {
+				if mkErr := os.MkdirAll(sd, 0o700); mkErr != nil {
+					releaseFn()
+					return nil, fmt.Errorf("create subagent session_dir %q: %w", sd, mkErr)
+				}
+				rwDirs = append(rwDirs, sd)
 			}
 			var extraRO []string
 			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
@@ -483,6 +497,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				},
 				RepoRoot:       repoRoot,
 				WorkDir:        workDir,
+				TempDir:        dispatchTmpDir,
 				Command:        e.binary,
 				Args:           piArgs,
 				Env:            append(cmdEnv, req.ExtraEnv...),
@@ -490,6 +505,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				DisallowRWExec: true,
 			})
 			if prepErr != nil {
+				releaseFn()
 				return nil, fmt.Errorf("prepare landlock sandbox for role-scoped dispatch: %w", prepErr)
 			}
 		} else {
@@ -562,6 +578,59 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		}, nil
 	}
 
+	// Scoped ModeDispatch: run in a dedicated ephemeral per-run container so no detached
+	// background process can survive past main process exit and bypass EnforceWritePolicy.
+	if req.EnforceScope || len(req.WritablePaths) > 0 {
+		scopedContainer := fmt.Sprintf("%s-dispatch-%s-%s", e.containerName, shortRepoHash(repoRoot), runID)
+		runArgs := []string{
+			"run", "--rm", "-i",
+			"--name", scopedContainer,
+			"--label", "workspace-mcp.managed=true",
+			"--label", "workspace-mcp.role=subagent-dispatch-scoped",
+		}
+		runArgs = append(runArgs, e.dockerSecurityArgs()...)
+		if repoRoot != "" {
+			runArgs = append(runArgs, "-v", repoRoot+":"+repoRoot+":rw")
+		}
+		if sd := e.dispatchSessionDir(repoRoot); sd != "" {
+			if err := os.MkdirAll(sd, 0o700); err != nil {
+				return nil, fmt.Errorf("create per-repo subagent session_dir %q: %w", sd, err)
+			}
+			runArgs = append(runArgs, "-v", sd+":"+sd+":rw")
+		}
+		runArgs = append(runArgs, "-w", workDir)
+		runEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames))
+		runEnv = append(runEnv, baseEnv...)
+		for _, k := range e.apiKeyNames {
+			runArgs = append(runArgs, "-e", k)
+			runEnv = append(runEnv, k+"="+e.apiKeyVals[k])
+		}
+		for _, kv := range req.ExtraEnv {
+			runArgs = append(runArgs, "-e", kv)
+		}
+		runArgs = append(runArgs, "--entrypoint", e.binary, strings.TrimSpace(e.cfg.DockerImage))
+		runArgs = append(runArgs, piArgs...)
+
+		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
+		cmd.Stdin = strings.NewReader(req.Prompt)
+		cmd.Env = runEnv
+		configureCmdGroup(cmd)
+
+		var cancelOnce sync.Once
+		cancel := func() {
+			cancelOnce.Do(func() {
+				killCmdGroup(cmd)
+				e.forceRemoveDockerContainer(scopedContainer, baseEnv)
+			})
+		}
+		return &PreparedCommand{
+			Cmd:     cmd,
+			RunID:   runID,
+			Release: func() {},
+			Cancel:  cancel,
+		}, nil
+	}
+
 	// ModeDispatch: per-repo hardened managed container mounting ONLY repoRoot as :rw.
 	dispatchContainer := fmt.Sprintf("%s-dispatch-%s", e.containerName, shortRepoHash(repoRoot))
 	e.mu.Lock()
@@ -596,8 +665,8 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	// Record the container-side PID via POSIX sh before `exec "$@"` replaces sh with pi
 	// (preserving stdin, stdout, stderr, and exit code under the exact same PID).
 	pidFile := "/tmp/ws-pi-" + runID + ".pid"
-	execArgs := make([]string, 0, len(piArgs)+11+len(req.ExtraEnv)*2)
-	execArgs = append(execArgs, "exec", "-i", "-w", workDir)
+	execArgs := make([]string, 0, len(piArgs)+13+len(req.ExtraEnv)*2)
+	execArgs = append(execArgs, "exec", "-i", "-w", workDir, "-e", "WORKSPACE_MCP_RUN_ID="+runID)
 	for _, kv := range req.ExtraEnv {
 		execArgs = append(execArgs, "-e", kv)
 	}
@@ -615,7 +684,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	cancel := func() {
 		cancelOnce.Do(func() {
 			killCmdGroup(cmd)
-			e.killDockerRun(dispatchContainer, pidFile, baseEnv)
+			e.killDockerRun(dispatchContainer, pidFile, runID, baseEnv)
 		})
 	}
 
@@ -678,14 +747,11 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		prep.Cancel()
 		waitErr = <-waitDone
 	}
-	if execCtx.Err() != nil {
-		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-			timedOut = true
-		}
-		// Ensure idempotent host + container cleanup runs even if exec.CommandContext
-		// terminated the local process before select picked <-execCtx.Done().
-		prep.Cancel()
+	if execCtx.Err() != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+		timedOut = true
 	}
+	// Always quiesce any lingering host/container processes on completion (idempotent).
+	prep.Cancel()
 
 	duration := time.Since(start)
 	exitCode := 0
@@ -739,17 +805,42 @@ func (e *Engine) forceRemoveDockerContainer(containerName string, baseEnv []stri
 	_ = rmCmd.Run()
 }
 
-func (e *Engine) killDockerRun(containerName, pidFile string, baseEnv []string) {
-	if e == nil || e.runtime != "docker" || strings.TrimSpace(containerName) == "" || strings.TrimSpace(pidFile) == "" {
+func (e *Engine) killDockerRun(containerName, pidFile, runID string, baseEnv []string) {
+	if e == nil || e.runtime != "docker" || strings.TrimSpace(containerName) == "" || (strings.TrimSpace(pidFile) == "" && strings.TrimSpace(runID) == "") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	cleanupScript := `
+pid_file="$1"
+tag="$2"
+pid=""
+if [ -n "$pid_file" ]; then
+  pid=$(cat "$pid_file" 2>/dev/null || true)
+  rm -f "$pid_file"
+fi
+kill_tagged() {
+  sig="$1"
+  if [ -n "$pid" ]; then
+    kill -"$sig" -- -"$pid" "$pid" 2>/dev/null || true
+  fi
+  if [ -n "$tag" ]; then
+    for p in /proc/[0-9]*; do
+      pnum="${p#/proc/}"
+      if [ "$pnum" = "1" ] || [ "$pnum" = "$$" ]; then continue; fi
+      if tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -Fxq "WORKSPACE_MCP_RUN_ID=$tag"; then
+        kill -"$sig" "$pnum" 2>/dev/null || true
+      fi
+    done
+  fi
+}
+kill_tagged TERM
+sleep 0.2
+kill_tagged KILL
+`
 	killCmd := exec.CommandContext(ctx, e.dockerBinary,
 		"exec", containerName,
-		"sh", "-c",
-		`pid=$(cat "$1" 2>/dev/null || true); rm -f "$1"; if [ -n "$pid" ]; then kill -TERM -- -"$pid" "$pid" 2>/dev/null || true; sleep 0.2; kill -KILL -- -"$pid" "$pid" 2>/dev/null || true; fi`,
-		"_", pidFile,
+		"sh", "-c", cleanupScript, "_", pidFile, runID,
 	)
 	killCmd.Env = baseEnv
 	_ = killCmd.Run()

@@ -195,6 +195,13 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 	if err != nil {
 		return nil, err
 	}
+	if !filepath.IsAbs(targetBin) {
+		absBin, absErr := filepath.Abs(targetBin)
+		if absErr != nil {
+			return nil, fmt.Errorf("resolve absolute path for %q: %w", command, absErr)
+		}
+		targetBin = absBin
+	}
 
 	env := withTempDirEnv(req.Env, req.TempDir)
 
