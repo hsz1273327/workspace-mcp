@@ -283,6 +283,7 @@ func mintTestBuiltinOAuthToken(t *testing.T, srv *BuiltinOAuthServer, clientID, 
 		"code_challenge_method": {"S256"},
 		"state":                 {"st-multi"},
 		"csrf_token":            {csrfCookie.Value},
+		"decision":              {"approve"},
 		"password":              {"owner-password"},
 	}
 	postReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))

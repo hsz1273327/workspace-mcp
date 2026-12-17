@@ -199,9 +199,6 @@ func (m *Manager) CollectRuntimeDiagnostics(ctx context.Context, opts Diagnostic
 
 // RunRuntimeGC previews (dryRun=true) or executes (dryRun=false) whitelisted safe garbage collection.
 func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool, idleTTL time.Duration) (*RuntimeGCResult, error) {
-	if idleTTL <= 0 {
-		idleTTL = 2 * time.Hour
-	}
 	effScopes, err := normalizeGCScopes(scopes)
 	if err != nil {
 		return nil, err
@@ -317,6 +314,15 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 			}
 
 		case GCScopeIdleDevContainers:
+			if idleTTL <= 0 {
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: "idle_managed_devcontainers",
+					Action: "skipped",
+					Detail: "devcontainer_idle_ttl is disabled (<= 0s)",
+				})
+				continue
+			}
 			m.mu.Lock()
 			activeCount := len(m.activeLifecycle)
 			m.mu.Unlock()

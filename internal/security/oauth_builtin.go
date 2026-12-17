@@ -563,6 +563,10 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 		redirectOAuthError(w, r, redirectURI, "access_denied", "user denied authorization", state)
 		return
 	}
+	if !strings.EqualFold(decision, "approve") {
+		redirectOAuthError(w, r, redirectURI, "invalid_request", "invalid authorization decision", state)
+		return
+	}
 
 	clientIP := s.clientIP(r)
 	if s.isRateLimited(clientIP) {

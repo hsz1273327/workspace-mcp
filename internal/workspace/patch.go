@@ -518,8 +518,8 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 
 	for hi, h := range hunks {
 		var targetIdx int
-		if h.oldStart == 0 && h.oldCount == 0 {
-			targetIdx = 0
+		if h.oldCount == 0 {
+			targetIdx = h.oldStart
 		} else {
 			targetIdx = h.oldStart - 1
 		}

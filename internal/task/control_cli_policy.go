@@ -515,70 +515,92 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 		}
 		return nil
 	}
-	fileFlags := map[string]bool{
-		"-F": true, "--field": true, "--file": true, "--body-file": true,
-		"--notes-file": true, "--input": true, "--template": true, "-t": true,
-		"--description-file": true, "--output": true, "-o": true,
+	gitLongFileFlags := []string{"--file", "--template"}
+	gitShortFileFlags := map[byte]bool{'F': true, 't': true}
+	forgeLongFileFlags := []string{
+		"--field", "--file", "--body-file", "--notes-file",
+		"--input", "--template", "--description-file", "--output",
 	}
+	forgeShortFileFlags := map[byte]bool{'F': true, 't': true, 'o': true}
+
+	normalizeForgeVal := func(val string) string {
+		// For gh api -F/--field key=@/path, extract the value after =@.
+		if _, atPath, ok := strings.Cut(val, "=@"); ok {
+			return "@" + atPath
+		}
+		return val
+	}
+
+	matchLongList := func(arg string, list []string) (string, bool) {
+		for _, lf := range list {
+			if matchesDeniedLongFlag(arg, lf) {
+				return lf, true
+			}
+		}
+		return "", false
+	}
+
+	var longFileFlags []string
+	var shortFileFlags map[byte]bool
+	isForge := false
+	switch cli {
+	case "git":
+		longFileFlags = gitLongFileFlags
+		shortFileFlags = gitShortFileFlags
+	case "gh", "tea":
+		longFileFlags = forgeLongFileFlags
+		shortFileFlags = forgeShortFileFlags
+		isForge = true
+	}
+
 	for i := 0; i < len(args); i++ {
 		arg := strings.TrimSpace(args[i])
 		if arg == "--" {
 			break
 		}
-		if !strings.HasPrefix(arg, "-") {
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
 			continue
 		}
-		flagName, eqVal, hasEq := strings.Cut(arg, "=")
-		if cli == "git" {
-			if flagName == "-t" || flagName == "--file" || flagName == "-F" || flagName == "--template" {
+		if strings.HasPrefix(arg, "--") {
+			_, eqVal, hasEq := strings.Cut(arg, "=")
+			if matched, ok := matchLongList(arg, longFileFlags); ok {
 				val := eqVal
 				if !hasEq && i+1 < len(args) {
 					val = args[i+1]
 					i++
 				}
-				if err := checkVal(flagName, val); err != nil {
+				if isForge {
+					val = normalizeForgeVal(val)
+				}
+				if err := checkVal(matched, val); err != nil {
 					return err
 				}
-				continue
 			}
-			if strings.HasPrefix(arg, "-F") && len(arg) > 2 {
-				if err := checkVal("-F", arg[2:]); err != nil {
-					return err
-				}
-				continue
-			}
-			if strings.HasPrefix(arg, "-t") && len(arg) > 2 {
-				if err := checkVal("-t", arg[2:]); err != nil {
-					return err
-				}
-				continue
-			}
+			continue
 		}
-		if cli == "gh" || cli == "tea" {
-			if fileFlags[flagName] {
-				val := eqVal
-				if !hasEq && i+1 < len(args) {
-					val = args[i+1]
-					i++
-				}
-				// For gh api -F/--field key=@/path, extract the value after =@.
-				if _, atPath, ok := strings.Cut(val, "=@"); ok {
-					val = "@" + atPath
-				}
-				if err := checkVal(flagName, val); err != nil {
-					return err
-				}
+		// Short option or short-option cluster (e.g. -F/path, -sF/path, -iF body=@/path).
+		shorts := arg[1:]
+		for j := 0; j < len(shorts); j++ {
+			ch := shorts[j]
+			if !shortFileFlags[ch] {
 				continue
 			}
-			if strings.HasPrefix(arg, "-F") && len(arg) > 2 {
-				val := arg[2:]
-				if _, atPath, ok := strings.Cut(val, "=@"); ok {
-					val = "@" + atPath
-				}
-				if err := checkVal("-F", val); err != nil {
-					return err
-				}
+			flagName := "-" + string(ch)
+			var val string
+			if j+1 < len(shorts) {
+				val = shorts[j+1:]
+				val = strings.TrimPrefix(val, "=")
+			} else if i+1 < len(args) {
+				val = args[i+1]
+				i++
 			}
+			if isForge {
+				val = normalizeForgeVal(val)
+			}
+			if err := checkVal(flagName, val); err != nil {
+				return err
+			}
+			break
 		}
 	}
 	// Reject positional outside-workspace or symlink paths on gh subcommands that read/write local paths.
