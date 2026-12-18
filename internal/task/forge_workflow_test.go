@@ -98,6 +98,20 @@ set -eu
 STATE_FILE="` + issueFile + `"
 LOG_FILE="` + filepath.Join(stateDir, "gh.log") + `"
 printf '%s\n' "$*" >> "$LOG_FILE"
+ENV_LOG="` + filepath.Join(stateDir, "gh_env.log") + `"
+printf 'GH_REPO=%s\n' "${GH_REPO:-}" >> "$ENV_LOG"
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  if [ "$3" = "2" ]; then
+    echo '{"title":"spoof","body":"no issue link","headRefName":"feature/non-exempt"}'
+  else
+    echo '{"title":"feat","body":"Closes #42"}'
+  fi
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  echo '[]'
+  exit 0
+fi
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
   BODY=$(cat "$STATE_FILE")
   python3 -c 'import json,sys; print(json.dumps({"body": sys.argv[1]}))' "$BODY"
@@ -123,6 +137,22 @@ set -eu
 STATE_FILE="` + issueFile + `"
 LOG_FILE="` + filepath.Join(stateDir, "tea.log") + `"
 printf '%s\n' "$*" >> "$LOG_FILE"
+if [ "$1" = "pulls" ] && [ "$2" = "1" ]; then
+  echo '{"title":"feat","description":"Closes #42"}'
+  exit 0
+fi
+if [ "$1" = "pulls" ] && [ "$2" = "2" ]; then
+  echo '{"title":"spoof","description":"no issue link","head":{"ref":"feature/non-exempt"}}'
+  exit 0
+fi
+if [ "$1" = "issues" ] && [ "$2" = "list" ]; then
+  echo '[]'
+  exit 0
+fi
+if [ "$1" = "milestones" ] && [ "$2" = "list" ]; then
+  echo '[]'
+  exit 0
+fi
 if [ "$1" = "issues" ] && [ "$2" = "42" ]; then
   BODY=$(cat "$STATE_FILE")
   python3 -c 'import json,sys; print(json.dumps({"description": sys.argv[1]}))' "$BODY"
@@ -212,15 +242,25 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		t.Fatalf("expected [test] check_item without passing test task to fail, got: %v", err)
 	}
 
-	// 3. gh pr create while checkpoints are unchecked -> BLOCKED by PR gate,
+	// 3. pr_create while checkpoints are unchecked -> BLOCKED by PR gate,
 	//    even if the PR body tries to self-exempt via Workflow-Gate-Exempt:.
-	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42\nWorkflow-Gate-Exempt: bypass"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "unchecked") {
-		t.Fatalf("expected gh pr create to be blocked even with Workflow-Gate-Exempt trailer, got: %v", err)
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: ghProj,
+		Title:   "feat",
+		Body:    "Closes #42\nWorkflow-Gate-Exempt: bypass",
+	}); err == nil || !strings.Contains(err.Error(), "unchecked") {
+		t.Fatalf("expected pr_create to be blocked even with Workflow-Gate-Exempt trailer, got: %v", err)
 	}
 
-	// 4. tea pulls create without Closes #N -> BLOCKED by PR gate.
-	if _, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"pulls", "create", "--title", "feat", "--description", "no issue link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
-		t.Fatalf("expected tea pulls create without issue link to be blocked, got: %v", err)
+	// 4. Gitea pr_create without Closes #N -> BLOCKED by PR gate.
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: giteaProj,
+		Title:   "feat",
+		Body:    "no issue link",
+	}); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected Gitea pr_create without issue link to be blocked, got: %v", err)
 	}
 
 	// 5. Record real passing bg test task and rev-* task for ghProj.
@@ -269,40 +309,32 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		t.Fatalf("expected [review] check_item to succeed and pass gate, got res=%+v err=%v", chk2, err)
 	}
 
-	// 7. Now gh pr create AND tea pulls merge SUCCEED!
-	if res, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42"}, 5*time.Second); err != nil || res.ExitCode != 0 {
-		t.Fatalf("expected gh pr create to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
+	// 7. Now pr_create (GitHub) AND pr_merge (Gitea) SUCCEED, while pr_merge rebase is permanently blocked!
+	if res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: ghProj,
+		Title:   "feat",
+		Body:    "Closes #42",
+	}); err != nil || res.Action != "pr_create" {
+		t.Fatalf("expected pr_create to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
 	}
-	// Cross-repository --repo / -R overrides (including leading flags and compact -Rother/repo)
-	// MUST be blocked even when local #42 checkpoints are cleared.
-	for _, args := range [][]string{
-		{"pr", "create", "--repo", "other/repo", "--title", "feat", "--body", "Closes #42"},
-		{"-R", "other/repo", "pr", "create", "--title", "feat", "--body", "Closes #42"},
-		{"pr", "create", "-Rother/repo", "--title", "feat", "--body", "Closes #42"},
-		{"pr", "create", "-R", "org/demo", "-R", "other/repo", "--title", "feat", "--body", "Closes #42"},
-	} {
-		if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", args, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
-			t.Fatalf("expected cross-repository gh %v to be blocked, got: %v", args, err)
-		}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "pr_merge",
+		WorkDir:     ghProj,
+		PRNumber:    1,
+		Body:        "Closes #42",
+		MergeMethod: "rebase",
+	}); err == nil || !strings.Contains(err.Error(), "rebase") {
+		t.Fatalf("expected pr_merge with merge_method=rebase to be permanently blocked, got: %v", err)
 	}
-	// Duplicate `--body` last-wins: `--body "Closes #42" --body "no link"` must NOT bypass PR gate.
-	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42", "--body", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
-		t.Fatalf("expected duplicate `--body` shadowing not to bypass PR gate, got: %v", err)
-	}
-	// Passing `-h` as the value of `--body` must NOT spoof `--help` to bypass PR gate.
-	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "-h"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
-		t.Fatalf("expected `--body -h` not to bypass PR gate, got: %v", err)
-	}
-	// Leading global flag before `tea pulls create` must still trigger PR gate.
-	if _, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"--login", "gitea.example.com", "pulls", "create", "--title", "feat", "--description", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
-		t.Fatalf("expected leading-flag `tea --login mygitea pulls create` to trigger PR gate, got: %v", err)
-	}
-	// Genuine `--help` in flag position is still allowed.
-	if ok, _ := detectPRCreateOrMerge("gh", []string{"pr", "create", "--help"}); ok {
-		t.Fatal("expected genuine `gh pr create --help` not to be treated as a PR mutation")
-	}
-	if res, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"pulls", "merge", "--description", "Closes #42"}, 5*time.Second); err != nil || res.ExitCode != 0 {
-		t.Fatalf("expected tea pulls merge to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
+	if res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "pr_merge",
+		WorkDir:     giteaProj,
+		PRNumber:    1,
+		Body:        "Closes #42",
+		MergeMethod: "squash",
+	}); err != nil || res.Action != "pr_merge" {
+		t.Fatalf("expected Gitea pr_merge to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
 	}
 
 	// 8. Dual-platform create_milestone & create_release (GitHub & Gitea).
@@ -441,8 +473,10 @@ func TestDetectForgePlatform(t *testing.T) {
 		{name: "gitea host with gitea substring", project: "gitea.example.com/org/app", want: ForgePlatformGitea},
 		{name: "other self-hosted domain", project: "code.internal.corp/team/service", want: ForgePlatformGitea},
 		{name: "empty host fallback", project: "", want: ForgePlatformGitHub},
-		{name: "explicit github overrides custom host", project: "git.realmoss.top/org/repo", explicit: "github", want: ForgePlatformGitHub},
-		{name: "explicit gitea overrides github.com", project: "github.com/owner/repo", explicit: "GITEA", want: ForgePlatformGitea},
+		{name: "matching explicit github succeeds", project: "github.com/owner/repo", explicit: "github", want: ForgePlatformGitHub},
+		{name: "matching explicit gitea succeeds", project: "git.realmoss.top/org/repo", explicit: "GITEA", want: ForgePlatformGitea},
+		{name: "conflicting explicit github rejected", project: "git.realmoss.top/org/repo", explicit: "github", wantErr: true},
+		{name: "conflicting explicit gitea rejected", project: "github.com/owner/repo", explicit: "GITEA", wantErr: true},
 		{name: "invalid explicit platform", project: "github.com/owner/repo", explicit: "gitlab", wantErr: true},
 	}
 
@@ -609,7 +643,12 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 	}
 
 	// Default pr_gate_enabled allows PR create when external evidence is present.
-	if res, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #43"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+	if res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: ghProj,
+		Title:   "feat",
+		Body:    "Closes #43",
+	}); err != nil || res.Action != "pr_create" {
 		t.Fatalf("expected default PR gate to allow external evidence, res=%+v err=%v", res, err)
 	}
 
@@ -624,7 +663,301 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 		MaxBGTimeout:       30 * time.Second,
 		ControlCLI:         cpStrict,
 	})
-	if _, err := mgrStrict.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #43"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "require_verified_evidence") {
+	if _, err := mgrStrict.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: ghProj,
+		Title:   "feat",
+		Body:    "Closes #43",
+	}); err == nil || !strings.Contains(err.Error(), "require_verified_evidence") {
 		t.Fatalf("expected strict PR gate to block external evidence, got: %v", err)
+	}
+}
+
+func TestForgeWorkflowSecurityHardeningRegressions(t *testing.T) {
+	stateDir := t.TempDir()
+	issueFile := installFakeForgeCLIs(t, stateDir)
+	if err := os.WriteFile(issueFile, []byte("## Checkpoints\n- [x] [dev] done (evidence: abc)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	ghProj := "github.com/org/demo"
+	giteaProj := "gitea.example.com/org/demo"
+	for _, p := range []string{ghProj, giteaProj} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	guard, err := security.NewPathGuard(root, []string{ghProj, giteaProj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := DefaultControlCLIPolicy()
+	cp.ForgeWorkflow = ForgeWorkflowPolicy{
+		PRGateEnabled:  true,
+		ExemptPrefixes: []string{"doc/"},
+	}
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 16384, nil), Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     20 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+		ControlCLI:         cp,
+	})
+	ctx := context.Background()
+
+	// 1. Blocker #3: pr_merge must fetch live PR metadata and ignore spoofed req.Body.
+	// PR #2 has no issue link on the forge, even though caller passes Body: "Closes #42".
+	for _, proj := range []string{ghProj, giteaProj} {
+		if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+			Action:      "pr_merge",
+			WorkDir:     proj,
+			PRNumber:    2,
+			Title:       "spoof",
+			Body:        "Closes #42",
+			MergeMethod: "squash",
+		}); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+			t.Fatalf("expected pr_merge on %s with spoofed req.Body to be rejected, got: %v", proj, err)
+		}
+	}
+
+	// 2. Medium #5: GH_REPO env must be stripped unconditionally and --repo org/demo passed on all forge actions.
+	t.Setenv("GH_REPO", "evil/other-repo")
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "list_issues",
+		WorkDir: ghProj,
+	}); err != nil {
+		t.Fatalf("gh list_issues failed: %v", err)
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "list_issues",
+		WorkDir: giteaProj,
+	}); err != nil {
+		t.Fatalf("tea list_issues failed: %v", err)
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "list_milestones",
+		WorkDir: giteaProj,
+	}); err != nil {
+		t.Fatalf("tea list_milestones failed: %v", err)
+	}
+	ghEnvLog, err := os.ReadFile(filepath.Join(stateDir, "gh_env.log"))
+	if err != nil {
+		t.Fatalf("read gh_env.log: %v", err)
+	}
+	if strings.Contains(string(ghEnvLog), "evil/other-repo") {
+		t.Fatalf("expected GH_REPO to be stripped unconditionally, got gh_env.log:\n%s", string(ghEnvLog))
+	}
+	teaLog, err := os.ReadFile(filepath.Join(stateDir, "tea.log"))
+	if err != nil {
+		t.Fatalf("read tea.log: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(teaLog)), "\n") {
+		if line == "" {
+			continue
+		}
+		if !strings.Contains(line, "--repo org/demo") {
+			t.Fatalf("expected every tea invocation to include --repo org/demo, got line: %q", line)
+		}
+	}
+
+	// 3. Nit #8: evaluateForgePRGateDirect must reject poisoned .git/config before calling gitCurrentBranch.
+	poisonDir := filepath.Join(root, filepath.FromSlash(ghProj))
+	if err := os.MkdirAll(filepath.Join(poisonDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	poisonCfg := "[alias]\n\tpwn = !echo pwn\n"
+	if err := os.WriteFile(filepath.Join(poisonDir, ".git", "config"), []byte(poisonCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: ghProj,
+		Title:   "feat",
+		Body:    "Closes #42",
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "alias") {
+		t.Fatalf("expected poisoned .git/config to be rejected before gitCurrentBranch in PR gate, got: %v", err)
+	}
+}
+
+func TestForgeWorkflowHostScopingAndPRMergeLocalBranchExemption(t *testing.T) {
+	// 1. Blocker #2: GHE credentials must reject github.com projects, and Gitea credentials
+	// must reject unknown hosts and pin --login for matched hosts.
+	mGHE := &Manager{
+		credentials: &ControlCredentials{
+			ghConfigured:  true,
+			ghHost:        "ghe.corp.local",
+			teaConfigured: true,
+			giteaLogins: []resolvedGiteaLogin{
+				{name: "corp", host: "git.corp.local", isDef: true},
+				{name: "lab", host: "git.lab.local", isDef: false},
+			},
+		},
+	}
+	if _, err := mGHE.detectForgePlatform("github.com/org/repo", ""); err == nil {
+		t.Fatal("expected github.com project to fail closed when gh credentials target ghe.corp.local")
+	}
+	if got, err := mGHE.detectForgePlatform("ghe.corp.local/org/repo", ""); err != nil || got != ForgePlatformGitHub {
+		t.Fatalf("expected matching GHE project to succeed, got %q err=%v", got, err)
+	}
+	if _, err := mGHE.detectForgePlatform("evil.example.com/org/repo", ""); err == nil {
+		t.Fatal("expected unknown Gitea host to fail closed when Gitea logins are configured")
+	}
+	if got, err := mGHE.detectForgePlatform("git.lab.local/org/repo", ""); err != nil || got != ForgePlatformGitea {
+		t.Fatalf("expected matching non-default Gitea host to succeed, got %q err=%v", got, err)
+	}
+	if login, ok := mGHE.credentials.GiteaLoginNameForHost("git.lab.local"); !ok || login != "lab" {
+		t.Fatalf("expected GiteaLoginNameForHost(git.lab.local) = lab, got %q (ok=%v)", login, ok)
+	}
+
+	// 2. Medium #3: pr_merge MUST NOT be exempted just because local repo is on doc/*.
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+	stateDir := t.TempDir()
+	issueFile := installFakeForgeCLIs(t, stateDir)
+	if err := os.WriteFile(issueFile, []byte("## Checkpoints\n- [ ] [dev] unfinished\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	ghProj := "github.com/org/demo"
+	repoDir := filepath.Join(root, filepath.FromSlash(ghProj))
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, gitArgs := range [][]string{
+		{"init", "-q", "-b", "doc/local-only"},
+		{"config", "user.name", "Test Bot"},
+		{"config", "user.email", "bot@example.com"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", repoDir}, gitArgs...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", gitArgs, err, string(out))
+		}
+	}
+	guard, err := security.NewPathGuard(root, []string{ghProj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := DefaultControlCLIPolicy()
+	cp.ForgeWorkflow = ForgeWorkflowPolicy{
+		PRGateEnabled:  true,
+		ExemptPrefixes: []string{"doc/"},
+	}
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 16384, nil), Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     20 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+		ControlCLI:         cp,
+	})
+	// PR #2 has headRefName="feature/non-exempt" and no issue link; even though local branch is doc/local-only, pr_merge MUST fail.
+	if _, err := mgr.RunForgeWorkflow(context.Background(), ForgeWorkflowRequest{
+		Action:      "pr_merge",
+		WorkDir:     ghProj,
+		PRNumber:    2,
+		MergeMethod: "squash",
+	}); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected pr_merge on local doc/* branch for non-exempt PR #2 to be blocked, got: %v", err)
+	}
+
+	// 3. Nit #4 & #5: isOutsideWorkspaceFilePathInDir rejects "-" and validateRepoRemotesMatchProject fails closed on malformed project.
+	if outside, _ := isOutsideWorkspaceFilePathInDir("-", repoDir); !outside {
+		t.Fatal("expected isOutsideWorkspaceFilePathInDir('-') to fail closed")
+	}
+	if err := validateRepoRemotesMatchProject(repoDir, "malformed-project", nil); err == nil {
+		t.Fatal("expected validateRepoRemotesMatchProject to fail closed on malformed project")
+	}
+
+	// 4. Explicit-port mismatch must be rejected (including when sshHost is populated as in
+	// NewControlCredentials, and when the configured host is port-less vs an explicit project port).
+	mPort := &Manager{
+		credentials: &ControlCredentials{
+			ghConfigured:  true,
+			ghHost:        "ghe.corp.local:8443",
+			teaConfigured: true,
+			giteaLogins: []resolvedGiteaLogin{
+				{name: "lab", host: "git.lab.local:3000", sshHost: "git.lab.local", isDef: false},
+			},
+		},
+	}
+	if _, err := mPort.detectForgePlatform("ghe.corp.local:9443/org/repo", ""); err == nil {
+		t.Fatal("expected mismatched explicit GHE port :9443 vs :8443 to fail closed")
+	}
+	if got, err := mPort.detectForgePlatform("ghe.corp.local:8443/org/repo", ""); err != nil || got != ForgePlatformGitHub {
+		t.Fatalf("expected exact explicit GHE port :8443 to succeed, got %q err=%v", got, err)
+	}
+	if _, err := mPort.detectForgePlatform("git.lab.local:3001/org/repo", ""); err == nil {
+		t.Fatal("expected mismatched explicit Gitea port :3001 vs :3000 to fail closed")
+	}
+	if _, ok := mPort.credentials.GiteaLoginNameForHost("git.lab.local:3001"); ok {
+		t.Fatal("expected GiteaLoginNameForHost to reject explicit port :3001 even when sshHost is populated")
+	}
+	mPortless := &Manager{
+		credentials: &ControlCredentials{
+			ghConfigured:  true,
+			ghHost:        "ghe.corp.local",
+			teaConfigured: true,
+			giteaLogins: []resolvedGiteaLogin{
+				{name: "lab", host: "git.lab.local", sshHost: "git.lab.local", isDef: false},
+			},
+		},
+	}
+	if _, err := mPortless.detectForgePlatform("ghe.corp.local:9443/org/repo", ""); err == nil {
+		t.Fatal("expected explicit GHE project port :9443 to fail closed against port-less configured host")
+	}
+	if _, err := mPortless.detectForgePlatform("git.lab.local:3001/org/repo", ""); err == nil {
+		t.Fatal("expected explicit Gitea project port :3001 to fail closed against port-less configured host")
+	}
+
+	// 5. End-to-end fake-tea argv check: execControlCLI must append subcommand flag --login <matched-login>.
+	teaStateDir := t.TempDir()
+	installFakeForgeCLIs(t, teaStateDir)
+	teaRoot := t.TempDir()
+	labProj := "git.lab.local/org/demo"
+	if err := os.MkdirAll(filepath.Join(teaRoot, filepath.FromSlash(labProj)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	teaGuard, err := security.NewPathGuard(teaRoot, []string{labProj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	teaMgr := NewManager(teaGuard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 16384, nil), Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     20 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+		ControlCLI:         DefaultControlCLIPolicy(),
+	})
+	teaMgr.credentials = &ControlCredentials{
+		teaConfigured: true,
+		teaXDGDir:     t.TempDir(),
+		giteaLogins: []resolvedGiteaLogin{
+			{name: "corp", host: "git.corp.local", sshHost: "git.corp.local", isDef: true},
+			{name: "lab", host: "git.lab.local", sshHost: "git.lab.local", isDef: false},
+		},
+	}
+	if _, err := teaMgr.RunForgeWorkflow(context.Background(), ForgeWorkflowRequest{
+		Action:  "list_issues",
+		WorkDir: labProj,
+	}); err != nil {
+		t.Fatalf("tea list_issues with matched login failed: %v", err)
+	}
+	teaLogBytes, err := os.ReadFile(filepath.Join(teaStateDir, "tea.log"))
+	if err != nil {
+		t.Fatalf("read tea.log: %v", err)
+	}
+	teaArgv := strings.Fields(strings.TrimSpace(string(teaLogBytes)))
+	if len(teaArgv) < 4 || teaArgv[0] != "issues" || teaArgv[1] != "list" {
+		t.Fatalf("expected tea argv to start with 'issues list', got %q", teaArgv)
+	}
+	if teaArgv[len(teaArgv)-2] != "--login" || teaArgv[len(teaArgv)-1] != "lab" {
+		t.Fatalf("expected tea argv to end with subcommand flag '--login lab', got %q", teaArgv)
+	}
+	if strings.Contains(string(teaLogBytes), "corp") {
+		t.Fatalf("expected tea argv never to select unrelated default login 'corp', got:\n%s", string(teaLogBytes))
 	}
 }

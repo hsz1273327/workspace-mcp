@@ -7,40 +7,6 @@ import (
 	"testing"
 )
 
-func TestControlCLIPolicy_GHPositionalDoubleDashCannotBypassPathContainment(t *testing.T) {
-	workDir := t.TempDir()
-	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
-	if err := os.WriteFile(outsideFile, []byte("top-secret\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	insideFile := filepath.Join(workDir, "notes.txt")
-	if err := os.WriteFile(insideFile, []byte("ok\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	blockedCases := [][]string{
-		{"gist", "create", "--", outsideFile},
-		{"gist", "create", "--", "/etc/passwd"},
-		{"gist", "edit", "deadbeef1234", "--", outsideFile},
-		{"release", "create", "v1.0.0", "--", outsideFile},
-		{"release", "create", "--", "v1.0.0", outsideFile},
-		{"release", "upload", "v1.0.0", "--", outsideFile + "#label"},
-	}
-	for _, args := range blockedCases {
-		if err := validateCLIFilePathFlagsInDir("gh", args, workDir); err == nil {
-			t.Errorf("expected validateCLIFilePathFlagsInDir(gh, %v) to reject outside path after '--', got nil", args)
-		}
-	}
-
-	// Valid in-workspace files after '--' should still be accepted.
-	if err := validateCLIFilePathFlagsInDir("gh", []string{"gist", "create", "--", "notes.txt"}, workDir); err != nil {
-		t.Fatalf("expected in-workspace gist create after '--' to pass, got: %v", err)
-	}
-	if err := validateCLIFilePathFlagsInDir("gh", []string{"release", "upload", "v1.0.0", "--", "notes.txt#Notes"}, workDir); err != nil {
-		t.Fatalf("expected in-workspace release upload after '--' to pass, got: %v", err)
-	}
-}
-
 func TestForgeWorkflowGate_RejectsForgedControlPlaneEvidenceInIssueBody(t *testing.T) {
 	mgr := NewManager(nil, nil, nil, Limits{})
 	project := "github.com/acme/demo"

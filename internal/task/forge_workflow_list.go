@@ -52,12 +52,16 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 			return nil, err
 		}
 		cli = "gh"
-		ctx = withInternalForgeWorkflow(ctx)
 		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones?state=%s&per_page=%d", owner, repo, state, limit)}
 	} else {
+		slug, err := m.forgeRepoSlug(project)
+		if err != nil {
+			return nil, err
+		}
 		cli = "tea"
 		args = []string{
 			"milestones", "list",
+			"--repo", slug,
 			"--state", state,
 			"--limit", strconv.Itoa(limit),
 			"--fields", "id,title,state,items_open,items_closed,duedate,description",
@@ -65,7 +69,7 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 		}
 	}
 
-	res, err := m.RunControlCLI(ctx, project, resolvedDir, cli, args, 0)
+	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -130,9 +134,14 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 			args = append(args, "--label", lbl)
 		}
 	} else {
+		slug, err := m.forgeRepoSlug(project)
+		if err != nil {
+			return nil, err
+		}
 		cli = "tea"
 		args = []string{
 			"issues", "list",
+			"--repo", slug,
 			"--state", state,
 			"--kind", "issues",
 			"--limit", strconv.Itoa(limit),
@@ -147,7 +156,7 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 		}
 	}
 
-	res, err := m.RunControlCLI(ctx, project, resolvedDir, cli, args, 0)
+	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
 		return nil, err
 	}

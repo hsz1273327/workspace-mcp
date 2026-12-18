@@ -451,6 +451,16 @@ func TestValidateRepoGitConfigCoreAndHTTPHardening(t *testing.T) {
 			config: "[http \"https://github.com/\"]\n\textraHeader = Authorization: Bearer stolen\n",
 			want:   "http.extraheader",
 		},
+		{
+			name:   "remote.push force refspec",
+			config: "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n\tpush = +refs/heads/*:refs/heads/*\n",
+			want:   "remote push",
+		},
+		{
+			name:   "remote.mirror force mirror",
+			config: "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n\tmirror = true\n",
+			want:   "remote mirror",
+		},
 	}
 	for _, tc := range unsafeCases {
 		t.Run(tc.name, func(t *testing.T) {

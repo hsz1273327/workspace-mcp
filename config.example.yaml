@@ -159,12 +159,12 @@ workspace:
   # 可选：白名单支持三段式仓库标识（github.com/example-org/demo）或域名/组前缀（gitea.example.com/team）
   # 为空（[]）时默认允许 root 下所有符合 <host>/<owner>/<repo> 结构的仓库
   allowed_projects: []
-  # 可选：clone_repo 允许访问的外部 Git 主机白名单（除内置 github.com/gitlab.com/bitbucket.org/codeberg.org/gitea.com、
+  # 可选：git_workflow(action=clone) 允许访问的外部 Git 主机白名单（除内置 github.com/gitlab.com/bitbucket.org/codeberg.org/gitea.com、
   # workspace.host_aliases 目标主机、credentials.gitea 与 credentials.git.hosts 已配置主机及回环地址外，
   # 额外显式允许的主机；留空时仍只允许上述内置/已配置主机）
   # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_ALLOWED_CLONE_HOSTS="git.example.com,gitea.internal:3000"
   allowed_clone_hosts: []
-  # 可选：自定义无点号主机别名（供 clone_repo 的 provider 参数使用，规避 MCP 宿主层 URL/域名拦截）
+  # 可选：自定义无点号主机别名（供 git_workflow(action=clone) 的 provider 参数使用，规避 MCP 宿主层 URL/域名拦截）
   # 环境变量覆盖: WORKSPACE_MCP_HOST_ALIASES="mygitea=gitea.example.com:3000"
   # 内置别名已包含 github/gh、gitlab/gl、bitbucket/bb、codeberg
   host_aliases: {}
@@ -271,9 +271,9 @@ runtime:
   #     mode: "devcontainer"
 
 execution:
-  # 同步命令（run_bash / run_python / run_control_cli）默认超时（默认 "30s"）
+  # 同步命令（run_bash / run_python / git_workflow / forge_workflow）默认超时（默认 "30s"）
   default_sync_timeout: "30s"
-  # 同步命令硬上限（默认 45s 以对齐主流 MCP 宿主单次 RPC 超时窗口；长任务请使用 start_bg 或 clone_repo background=true）
+  # 同步命令硬上限（默认 45s 以对齐主流 MCP 宿主单次 RPC 超时窗口；长任务请使用 start_bg 或 git_workflow(action=clone, background=true)）
   max_sync_timeout: "45s"
   # 允许同时运行的最大后台任务并发数（默认 8）
   max_bg_tasks: 8
@@ -302,12 +302,12 @@ execution:
     - "KEY"
     - "PASSWORD"
     - "CREDENTIAL"
-  # 控制面专用 CLI 工具（run_control_cli）策略配置
+  # 控制面工作流（git_workflow / forge_workflow）策略配置
   control_cli:
     # 策略模式: "allowlist"（默认，子命令前仅放行 allowed_git_global_flags）| "denylist"（按黑名单拦截）
     # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_POLICY_MODE
     policy_mode: "allowlist"
-    # 允许通过 run_control_cli 在控制面直接执行的 CLI 白名单（环境变量覆盖用逗号分隔）
+    # 控制面工作流允许使用的底层 CLI 白名单（环境变量覆盖用逗号分隔）
     # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_ALLOWED_CLIS
     allowed_clis:
       - "gh"
@@ -337,7 +337,7 @@ execution:
     # 环境变量覆盖: WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS
     extra_denied_git_subcommands: []
     # 可选：控制面本地 git commit 静态策略门禁（纯 Go 执行，不运行仓库内任何 hook 脚本，语言无关）
-    # 开启后在 run_control_cli(cli="git", args=["commit", ...]) 前校验：
+    # 开启后在 git_workflow(action="commit") 前校验：
     #   1) 双语文档成对更新（README.md <-> README.zh-CN.md、docs/<x>.md <-> docs/<x>.zh-CN.md / .en.md）
     #   2) 被修改双语文档顶部语言切换相对链接存在性
     #   3) doc/* 分支禁止暂存非文档源码文件
@@ -393,7 +393,7 @@ execution:
 credentials:
   # 实例级控制面 CLI（git / gh / tea）启动凭据配置（生产推荐方式；所有 Token 仅通过 *_env 引用环境变量，严禁明文写入 YAML）
   # 安全边界与隔离规则：
-  #   - 凭据仅在控制面注入给 run_control_cli（git / gh / tea）与 clone_repo，绝不暴露给 run_bash、run_python、start_bg 或 DevContainer，
+  #   - 凭据仅在控制面注入给 git_workflow（git）与 forge_workflow（gh / tea），绝不暴露给 run_bash、run_python、start_bg 或 DevContainer，
   #     且所有已解析 Token 在输出与日志落盘前都会自动脱敏为 [REDACTED]。
   #   - 凡在下方配置了对应工具段（git / github / gitea），默认自动与宿主机挂载配置（~/.gitconfig / ~/.ssh / ~/.config/gh / ~/.config/tea）隔离，
   #     避免宿主机个人全量凭据越权串入；仅当某工具段完全留空时，才兼容回退到容器内挂载的宿主机配置（仅建议本地单人开发使用）。

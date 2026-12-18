@@ -700,6 +700,8 @@ func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
 		switch key {
 		case "uploadpack", "receivepack", "vcs":
 			return "repo-local remote " + key + " can execute arbitrary commands or external helpers", true
+		case "push", "mirror":
+			return "repo-local remote " + key + " can force-update or mirror remote refs", true
 		case "url", "pushurl":
 			if reason, unsafe := isUnsafeRemoteURL(val); unsafe {
 				return reason, true

@@ -873,34 +873,18 @@ func (m *Manager) RunPython(ctx context.Context, project, workDir, script string
 	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout, true)
 }
 
-// RunControlCLI executes an allowlisted control-plane CLI (default: "gh", "tea", or "git") directly
-// on the control plane (always outside DevContainer) without invoking a shell interpreter.
-func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli string, args []string, timeout time.Duration) (*SyncResult, error) {
+// execControlCLI executes a control-plane CLI ("git", "gh", or "tea") directly outside
+// DevContainer on behalf of the strongly-typed git_workflow and forge_workflow engines.
+//
+// Why: All user-facing invocations must arrive via typed workflow actions rather than
+// free-form argument arrays, so this unexported executor enforces .git/config safety,
+// remote ownership, host-scoped credentials, and non-interactive env uniformly.
+func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli string, args []string, timeout time.Duration, checkRemotes bool, runCommitPolicy bool) (*SyncResult, error) {
 	trimmedCLI := strings.TrimSpace(cli)
-	if !m.controlPolicy.isCLIAllowed(trimmedCLI) {
-		return nil, errControlCLINotAllowed(cli)
-	}
-	resolvedDir, err := m.guard.ResolveDir(workDir)
-	if err != nil {
-		return nil, err
-	}
 	switch trimmedCLI {
-	case "git":
-		if err := m.controlPolicy.validateGitArgsInDir(args, resolvedDir); err != nil {
-			return nil, err
-		}
-	case "gh":
-		if err := m.controlPolicy.validateGHArgsInDir(args, resolvedDir); err != nil {
-			return nil, err
-		}
-	case "tea":
-		if err := m.controlPolicy.validateTeaArgsInDir(args, resolvedDir); err != nil {
-			return nil, err
-		}
-	}
-	project, err = m.resolveCanonicalProject(project, workDir, resolvedDir)
-	if err != nil {
-		return nil, err
+	case "git", "gh", "tea":
+	default:
+		return nil, fmt.Errorf("unsupported internal control-plane CLI %q", cli)
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
@@ -944,8 +928,31 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	creds := m.controlCredentials()
 	cmdCreds := creds
 	targetHost := extractHostFromProjectID(project)
-	if err := validateControlCLIRepoScope(trimmedCLI, project, resolvedDir, args, creds); err != nil {
-		return nil, err
+	//Why: Validate configured .git/config remotes for all gh/tea calls and remote git calls
+	// so a tampered origin URL can never redirect control-plane credentials to another repo.
+	if checkRemotes || trimmedCLI == "gh" || trimmedCLI == "tea" {
+		if err := validateRepoRemotesMatchProject(resolvedDir, project, creds); err != nil {
+			return nil, err
+		}
+	}
+	if trimmedCLI == "gh" && cmdCreds != nil && cmdCreds.ghConfigured && targetHost != "" {
+		expectedGHHost := strings.TrimSpace(cmdCreds.ghHost)
+		if expectedGHHost == "" {
+			expectedGHHost = "github.com"
+		}
+		if !forgeHostMatches(targetHost, expectedGHHost) {
+			return nil, fmt.Errorf("blocked gh operation for project %q: configured GitHub host is %q, not %q", project, expectedGHHost, targetHost)
+		}
+	}
+	if trimmedCLI == "tea" && cmdCreds != nil && cmdCreds.teaConfigured && targetHost != "" {
+		loginName, ok := cmdCreds.GiteaLoginNameForHost(targetHost)
+		if !ok {
+			return nil, fmt.Errorf("blocked tea operation for project %q: no configured Gitea login matches host %q", project, targetHost)
+		}
+		//Why: Explicitly pin --login to the project host's matching Gitea login so tea never
+		// falls back to an unrelated default login on another Gitea server. In tea v0.16.x,
+		// --login is a subcommand flag (not a global option), so it must follow the subcommand.
+		effectiveArgs = append(append([]string(nil), effectiveArgs...), "--login", loginName)
 	}
 	if trimmedCLI == "git" {
 		//Why: Pass resolvedDir (not repoRoot) so credential host scoping inspects the exact
@@ -977,10 +984,15 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 			{"EDITOR", "false"},
 			{"GIT_TERMINAL_PROMPT", "0"},
 		})
-		if err := m.evaluateGitCommitPolicy(execCtx, repoRoot, resolvedDir, project, args, cmdEnv); err != nil {
-			return nil, err
+		if runCommitPolicy {
+			if err := m.evaluateGitCommitPolicy(execCtx, repoRoot, resolvedDir, project, args, cmdEnv); err != nil {
+				return nil, err
+			}
 		}
 	case "gh", "tea":
+		//Why: Strip GH_REPO unconditionally (even when cmdCreds is nil) so ambient host env
+		// cannot redirect gh commands away from the validated repository.
+		cmdEnv = filterEnvKeys(cmdEnv, map[string]struct{}{"GH_REPO": {}}, "")
 		ghEnv := append(security.SafeGitEnvPairs(),
 			[2]string{"GH_PAGER", "cat"},
 			[2]string{"GH_EDITOR", "false"},
@@ -988,9 +1000,6 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 			[2]string{"BROWSER", "false"},
 		)
 		cmdEnv = setEnvPairs(cmdEnv, ghEnv)
-		if err := m.evaluateForgePRGate(execCtx, repoRoot, resolvedDir, project, trimmedCLI, args, cmdEnv); err != nil {
-			return nil, err
-		}
 	}
 	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir
@@ -1006,7 +1015,11 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 		if errors.Is(err, exec.ErrNotFound) {
 			missing := missingToolName(err, trimmedCLI)
 			missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", missing, err)
-			m.NotifyMissingTool("run_control_cli", resolvedDir, missing, missingErr)
+			toolName := "forge_workflow"
+			if trimmedCLI == "git" {
+				toolName = "git_workflow"
+			}
+			m.NotifyMissingTool(toolName, resolvedDir, missing, missingErr)
 			return nil, missingErr
 		}
 		return nil, fmt.Errorf("start control-plane CLI %q: %w", trimmedCLI, err)

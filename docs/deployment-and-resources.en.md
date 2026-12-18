@@ -42,7 +42,7 @@ Control-plane peak RSS ≈ 20 MiB (Go runtime & baseline services)
 
 | Deployment Mode | Path Mapping | Isolation and Operations |
 | --- | --- | --- |
-| **Docker Compose (Built-In DinD Sidecar, Recommended for Containers)** | Any host directory -> `/workspaces` (no path coupling) | Single `docker compose up -d` supports core tools (`run_control_cli`, `read_media`, `git`, `git-lfs`, `openssh-client`, `gh`, `tea`, `python3`, `ripgrep`) and `.devcontainer`; `workspace-mcp` runs non-root and unprivileged while AI Dev Containers run inside isolated `dind` and survive `workspace-mcp` upgrades. |
+| **Docker Compose (Built-In DinD Sidecar, Recommended for Containers)** | Any host directory -> `/workspaces` (no path coupling) | Single `docker compose up -d` supports core tools (`git_workflow`, `forge_workflow`, `read_media`, `git`, `git-lfs`, `openssh-client`, `gh`, `tea`, `python3`, `ripgrep`) and `.devcontainer`; `workspace-mcp` runs non-root and unprivileged while AI Dev Containers run inside isolated `dind` and survive `workspace-mcp` upgrades. |
 | **Native Host Binary + `systemd`** | Uses host paths directly | Minimal footprint and direct reuse of host Docker image cache; missing binaries report errors directly and trigger optional SMTP alerts when configured. |
 
 > **Why DinD Sidecar instead of `FROM docker:dind` or mounting host `/var/run/docker.sock` (DooD)?**
@@ -85,7 +85,7 @@ cp config.example.yaml config.yaml
    - **Local auth bypass (explicit opt-in only)**: Authentication is never bypassed by default. For local-only testing, set `auth.local_dev_bypass: true` with a loopback `server.listen_addr` (`127.0.0.1:8080` or `localhost:8080`); combining `local_dev_bypass: true` with `0.0.0.0` is rejected at startup.
    - `runtime.devcontainer_idle_ttl` defaults to `"2h"` (minimum `"1h"`, `"0s"` to disable).
 3. **Configure Control-Plane `git` / `gh` / `tea` Credentials (Startup Config Recommended; Host Mounts Local-Dev Fallback Only)**:
-   - `run_control_cli` always executes outside DevContainers via argument arrays (no shell), while `run_bash`, `run_python`, and `start_bg` never receive control-plane credentials, keeping tokens and keys strictly inside the control-plane boundary.
+   - `git_workflow` and `forge_workflow` always execute outside DevContainers via strongly-typed argument arrays (no shell), while `run_bash`, `run_python`, and `start_bg` never receive control-plane credentials, keeping tokens and keys strictly inside the control-plane boundary.
    - **Recommended (Production Default): Instance-level `credentials:` in `config.yaml` + `.env`**
      - Directly mounting host `~/.ssh`, `~/.config/gh`, or `~/.config/tea` hands the host operator's full personal identity to the MCP instance, violating least privilege and breaking per-instance isolation.
      - Instead, issue minimal-privilege fine-grained PATs / Gitea tokens scoped only to `workspace.allowed_projects` (and an optional dedicated SSH deploy key) and bind them in `config.yaml` via `*_env` references (never store plaintext secrets in YAML):
@@ -118,10 +118,10 @@ cp config.example.yaml config.yaml
        ```
      - **Isolation & Secret Protection**:
        - Whenever `credentials.git`, `credentials.github`, or `credentials.gitea` is configured, `workspace-mcp` automatically isolates that tool from host-mounted configs (`GIT_CONFIG_GLOBAL=/dev/null`, isolated `GH_CONFIG_DIR`, `0600` runtime `tea/config.yml` inside a `0700` private dir, and a secret-free host-scoped `GIT_ASKPASS` helper).
-       - Configured credentials apply to both `run_control_cli` (`git` / `gh` / `tea`) and `clone_repo`, and all resolved tokens are automatically scrubbed as `[REDACTED]` from CLI outputs and persisted task logs. Missing env vars or unreadable `ssh_key_path` fail closed at startup.
+       - Configured credentials apply to both `git_workflow` (`git`) and `forge_workflow` (`gh` / `tea`), and all resolved tokens are automatically scrubbed as `[REDACTED]` from CLI outputs and persisted task logs. Missing env vars or unreadable `ssh_key_path` fail closed at startup.
        - You can also customize `allowlist` / `denylist` rules under `execution.control_cli` in `config.yaml`.
    - **Optional Fallback (Local Single-User Dev Only): Host Config Mounts**
-     - When a tool's `credentials.*` section is **left empty**, `run_control_cli` falls back to mounted configs under `/home/workspace/` in `docker-compose.example.yml` (Docker Compose does not expand `~`; use explicit absolute paths):
+     - When a tool's `credentials.*` section is **left empty**, `git_workflow` and `forge_workflow` fall back to mounted configs under `/home/workspace/` in `docker-compose.example.yml` (Docker Compose does not expand `~`; use explicit absolute paths):
 
      | Tool / Purpose | Container Mount Target | Linux Host Path | macOS Host Path | Windows Host Path (Git Bash / WSL2 / Compose) |
      | --- | --- | --- | --- | --- |
@@ -300,7 +300,7 @@ auth:
   ```
 - **UID / GID permissions and non-root compatibility**: `GIT_SAFE_DIRECTORY_WILDCARD=true` is enabled by default (`--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` to disable). Set `user: "<uid>:<gid>"` in `docker-compose.example.yml` if host mounts use a non-default UID/GID; the entrypoint handles `libnss-wrapper` fallback under `no-new-privileges:true`.
 - **Cross-side UID alignment**: Keep UID/GID aligned across the control plane (default `1000:1000`), host workspace directories, and project DevContainers (typically `1000:1000`, or `"updateRemoteUserUID": true` in `.devcontainer/devcontainer.json`).
-- **Sync timeouts vs. background tasks**: `run_bash` and `run_python` default to a `30s` timeout and `45s` hard cap; use `start_bg` or `clone_repo` (`background: true`) for operations expected to exceed 15-20s.
+- **Sync timeouts vs. background tasks**: `run_bash` and `run_python` default to a `30s` timeout and `45s` hard cap; use `start_bg` or `git_workflow(action=clone, background=true)` for operations expected to exceed 15-20s.
 - **`direct` vs. `devcontainer` isolation**: `direct` runs commands directly on the control-plane host/container without container isolation from sibling directories; add `.devcontainer/devcontainer.json` with `runtime.default_mode: "auto"` for isolated Dev Container execution.
 
 ## 5. Native Host Deployment (`systemd`)
@@ -363,7 +363,7 @@ Every MCP `tools/call` invocation emits a structured JSON `slog.Info` record wit
 |---|---|---|
 | `msg` | string | Always `"mcp tool call"` |
 | `client_id` | string | Authenticated built-in OAuth `client_id` (empty string for Cloudflare Access, external IdP, or local dev bypass) |
-| `tool_name` | string | Invoked MCP tool name (e.g. `read_file`, `run_bash`, `run_control_cli`) |
+| `tool_name` | string | Invoked MCP tool name (e.g. `read_file`, `run_bash`, `git_workflow`, `forge_workflow`) |
 | `project` | string | Resolved canonical repository ID (`<host>/<owner>/<repo>`) when applicable (omitted for non-project tools such as `list_workspaces`) |
 | `status` | string | Outcome: `ok`, `denied` (rejected by RBAC), or `error` (tool/validation failure) |
 | `duration_ms` | integer | End-to-end tool call duration in milliseconds |
