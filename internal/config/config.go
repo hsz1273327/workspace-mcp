@@ -1583,8 +1583,14 @@ func validateAssetsConfig(a AssetsConfig, workspaceRoot string) error {
 		if hasBasic && hasBearer {
 			return errors.New("assets.sync_basic_auth_user and assets.sync_bearer_token_env cannot both be set")
 		}
-		if hasBasic && strings.TrimSpace(a.SyncBasicAuthPassEnv) == "" {
-			return errors.New("assets.sync_basic_auth_password_env is required when assets.sync_basic_auth_user is set")
+		if err := validateEnvVarName(a.SyncBasicAuthPassEnv, "assets.sync_basic_auth_password_env", hasBasic); err != nil {
+			if hasBasic && strings.TrimSpace(a.SyncBasicAuthPassEnv) == "" {
+				return errors.New("assets.sync_basic_auth_password_env is required when assets.sync_basic_auth_user is set")
+			}
+			return err
+		}
+		if err := validateEnvVarName(a.SyncBearerTokenEnv, "assets.sync_bearer_token_env", false); err != nil {
+			return err
 		}
 	}
 
@@ -1617,8 +1623,14 @@ func validateAssetsConfig(a AssetsConfig, workspaceRoot string) error {
 		if hasBasic && hasBearer {
 			return errors.New("assets.outbox_sync_basic_auth_user and assets.outbox_sync_bearer_token_env cannot both be set")
 		}
-		if hasBasic && strings.TrimSpace(a.OutboxSyncBasicAuthPassEnv) == "" {
-			return errors.New("assets.outbox_sync_basic_auth_password_env is required when assets.outbox_sync_basic_auth_user is set")
+		if err := validateEnvVarName(a.OutboxSyncBasicAuthPassEnv, "assets.outbox_sync_basic_auth_password_env", hasBasic); err != nil {
+			if hasBasic && strings.TrimSpace(a.OutboxSyncBasicAuthPassEnv) == "" {
+				return errors.New("assets.outbox_sync_basic_auth_password_env is required when assets.outbox_sync_basic_auth_user is set")
+			}
+			return err
+		}
+		if err := validateEnvVarName(a.OutboxSyncBearerTokenEnv, "assets.outbox_sync_bearer_token_env", false); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2041,8 +2053,12 @@ func validateEmailNotification(e EmailNotificationConfig) error {
 	if containsCRLF(e.SubjectPrefix) {
 		return errors.New("notifications.email.subject_prefix cannot contain CR or LF characters")
 	}
-	if strings.TrimSpace(e.Username) != "" && strings.TrimSpace(e.PasswordEnv) == "" {
-		return errors.New("notifications.email.password_env is required when notifications.email.username is set")
+	needPass := strings.TrimSpace(e.Username) != ""
+	if err := validateEnvVarName(e.PasswordEnv, "notifications.email.password_env", needPass); err != nil {
+		if needPass && strings.TrimSpace(e.PasswordEnv) == "" {
+			return errors.New("notifications.email.password_env is required when notifications.email.username is set")
+		}
+		return err
 	}
 	if e.SendTimeout.Duration <= 0 {
 		return errors.New("notifications.email.send_timeout must be positive")

@@ -727,6 +727,9 @@ func (r *Router) Resolve(projectName, repoRoot string) Executor {
 
 // TouchDevContainerIfTracked refreshes the activity timestamp for repoRoot if it has a tracked Dev Container.
 func (r *Router) TouchDevContainerIfTracked(repoRoot string) {
+	if r == nil || r.devContainer == nil {
+		return
+	}
 	r.devContainer.TouchIfTracked(repoRoot)
 }
 

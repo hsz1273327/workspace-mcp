@@ -404,6 +404,12 @@ func (m *Manager) hasActiveDockerWorkload() (bool, string) {
 	if n := len(m.activeLifecycle); n > 0 {
 		return true, fmt.Sprintf("skipped while %d DevContainer lifecycle lock(s) are active", n)
 	}
+	if n := len(m.activeSync); n > 0 {
+		return true, fmt.Sprintf("skipped while %d synchronous workspace operation(s) are active", n)
+	}
+	if n := len(m.activeReviewWorktrees); n > 0 {
+		return true, fmt.Sprintf("skipped while %d isolated review worktree(s) are active", n)
+	}
 	if n := len(m.activeScopedDispatch); n > 0 {
 		return true, fmt.Sprintf("skipped while %d scoped subagent dispatch(es) are active", n)
 	}

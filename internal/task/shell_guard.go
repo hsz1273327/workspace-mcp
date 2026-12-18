@@ -36,7 +36,9 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 
 func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 	if depth > maxShellGuardDepth {
-		return "", false
+		//Why: Fail closed past maxShellGuardDepth so deeply nested eval / bash -c /
+		// command-substitution chains cannot hide forbidden forge CLI invocations.
+		return "nesting-depth", true
 	}
 	expectCmd := true
 	wrapperCmd := ""
@@ -103,7 +105,7 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 
 		// Skip shell redirection operators and their targets (e.g. `2>&1`, `1<&0`,
 		// `>/dev/null`, `2> /tmp/err`, `&>/dev/null`, `<<'EOF'`, `<<< 'cmd'`) without consuming or resetting expectCmd.
-		if nextIdx, isRedir, hd, hereStr, isHereStr, forbidden, blocked := skipShellRedirection(script, i); isRedir {
+		if nextIdx, isRedir, hd, hereStr, isHereStr, forbidden, blocked := skipShellRedirection(script, i, depth); isRedir {
 			if blocked {
 				return forbidden, true
 			}
@@ -179,7 +181,7 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 			continue
 		}
 
-		tok, nextIdx, hasSubst, forbidden, blocked := readShellWord(script, i)
+		tok, nextIdx, hasSubst, forbidden, blocked := readShellWord(script, i, depth)
 		if blocked {
 			return forbidden, true
 		}
@@ -326,7 +328,7 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 // (optional fd digits + `<`/`>`, or `&>`/`&>>`), skips the operator and its target word
 // (scanning any command substitutions inside non-heredoc targets), records pending heredocs
 // for `<<` / `<<-`, and returns the next index.
-func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, hd *pendingHeredoc, hereStr string, isHereStr bool, forbidden string, blocked bool) {
+func skipShellRedirection(script string, start, depth int) (nextIdx int, isRedir bool, hd *pendingHeredoc, hereStr string, isHereStr bool, forbidden string, blocked bool) {
 	n := len(script)
 	i := start
 	isHeredoc := false
@@ -392,7 +394,7 @@ func skipShellRedirection(script string, start int) (nextIdx int, isRedir bool, 
 				quoted:    quoted,
 			}, "", false, "", false
 		}
-		word, wordEnd, _, fb, blk := readShellWord(script, i)
+		word, wordEnd, _, fb, blk := readShellWord(script, i, depth)
 		if blk {
 			return wordEnd, true, nil, "", false, fb, true
 		}
@@ -499,7 +501,7 @@ func consumePendingHeredocs(script string, start int, heredocs []pendingHeredoc,
 					return i, fb, true
 				}
 			} else if !hd.quoted {
-				if fb, ok := scanUnquotedHeredocBody(body); ok {
+				if fb, ok := scanUnquotedHeredocBody(body, depth); ok {
 					return i, fb, true
 				}
 			}
@@ -549,7 +551,7 @@ func stripUnquotedHeredocContinuations(body string) string {
 
 // scanUnquotedHeredocBody scans an unquoted heredoc body for unescaped command substitutions
 // ($(...) and `...`) and recursively inspects their inner commands.
-func scanUnquotedHeredocBody(body string) (string, bool) {
+func scanUnquotedHeredocBody(body string, depth int) (string, bool) {
 	body = stripUnquotedHeredocContinuations(body)
 	i := 0
 	n := len(body)
@@ -563,7 +565,7 @@ func scanUnquotedHeredocBody(body string) (string, bool) {
 		case '$':
 			if i+1 < n && body[i+1] == '(' {
 				inner, after := extractCommandSubst(body, i+2)
-				if fb, ok := detectForbiddenShellCLI(inner); ok {
+				if fb, ok := detectForbiddenShellCLIDepth(inner, depth+1); ok {
 					return fb, true
 				}
 				i = after
@@ -571,7 +573,7 @@ func scanUnquotedHeredocBody(body string) (string, bool) {
 			}
 		case '`':
 			inner, after := extractBacktickSubst(body, i+1)
-			if fb, ok := detectForbiddenShellCLI(inner); ok {
+			if fb, ok := detectForbiddenShellCLIDepth(inner, depth+1); ok {
 				return fb, true
 			}
 			i = after
@@ -590,7 +592,7 @@ func isShellDelimiter(ch byte) bool {
 
 // readShellWord parses one shell word starting at start, recursively scanning any embedded
 // command substitutions ($(...) and `...`) and normalizing Bash ANSI-C ($'...') / locale ($"...") quotes.
-func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst bool, forbidden string, blocked bool) {
+func readShellWord(script string, start int, depth int) (tok string, nextIdx int, hasSubst bool, forbidden string, blocked bool) {
 	var word strings.Builder
 	i := start
 	n := len(script)
@@ -636,7 +638,7 @@ func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst 
 				if script[i] == '$' && i+1 < n && script[i+1] == '(' {
 					hasSubst = true
 					inner, afterSubst := extractCommandSubst(script, i+2)
-					if fb, ok := detectForbiddenShellCLI(inner); ok {
+					if fb, ok := detectForbiddenShellCLIDepth(inner, depth+1); ok {
 						return "", afterSubst, true, fb, true
 					}
 					i = afterSubst
@@ -645,7 +647,7 @@ func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst 
 				if script[i] == '`' {
 					hasSubst = true
 					inner, afterSubst := extractBacktickSubst(script, i+1)
-					if fb, ok := detectForbiddenShellCLI(inner); ok {
+					if fb, ok := detectForbiddenShellCLIDepth(inner, depth+1); ok {
 						return "", afterSubst, true, fb, true
 					}
 					i = afterSubst
@@ -661,7 +663,7 @@ func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst 
 			if i+1 < n && script[i+1] == '(' {
 				hasSubst = true
 				inner, afterSubst := extractCommandSubst(script, i+2)
-				if fb, ok := detectForbiddenShellCLI(inner); ok {
+				if fb, ok := detectForbiddenShellCLIDepth(inner, depth+1); ok {
 					return "", afterSubst, true, fb, true
 				}
 				i = afterSubst
@@ -695,7 +697,7 @@ func readShellWord(script string, start int) (tok string, nextIdx int, hasSubst 
 		case '`':
 			hasSubst = true
 			inner, afterSubst := extractBacktickSubst(script, i+1)
-			if fb, ok := detectForbiddenShellCLI(inner); ok {
+			if fb, ok := detectForbiddenShellCLIDepth(inner, depth+1); ok {
 				return "", afterSubst, true, fb, true
 			}
 			i = afterSubst

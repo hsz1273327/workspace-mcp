@@ -783,7 +783,9 @@ func (m *Manager) beginSyncActivityWithOptions(repoRoot string, allowDuringScope
 					delete(m.activeSync, repoRoot)
 				}
 				m.mu.Unlock()
-				m.router.TouchDevContainerIfTracked(repoRoot)
+				if m.router != nil {
+					m.router.TouchDevContainerIfTracked(repoRoot)
+				}
 			}
 		})
 	}
@@ -830,7 +832,9 @@ func (m *Manager) TouchActivity(target string) {
 		return
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
-	m.router.TouchDevContainerIfTracked(repoRoot)
+	if m.router != nil {
+		m.router.TouchDevContainerIfTracked(repoRoot)
+	}
 }
 
 // RunBash executes a shell script synchronously inside a <host>/<owner>/<repo> directory.
@@ -937,6 +941,9 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	creds := m.controlCredentials()
 	cmdCreds := creds
 	targetHost := extractHostFromProjectID(project)
+	if err := validateControlCLIRepoScope(trimmedCLI, project, args, creds); err != nil {
+		return nil, err
+	}
 	if trimmedCLI == "git" {
 		//Why: Pass resolvedDir (not repoRoot) so credential host scoping inspects the exact
 		// same gitdir/worktree/nested-repo config set validated by ValidateRepoGitConfig.
@@ -1597,7 +1604,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	m.mu.Unlock()
 
 	close(bt.doneCh)
-	m.router.TouchDevContainerIfTracked(bt.repoRoot)
+	if m.router != nil {
+		m.router.TouchDevContainerIfTracked(bt.repoRoot)
+	}
 
 	slog.Debug("background task finished",
 		"task_id", snap.ID,
@@ -1803,7 +1812,9 @@ func (m *Manager) PollBGAuthorized(id string, offset int64, maxBytes int, author
 }
 
 func (m *Manager) pollBGTask(bt *bgTask, offset int64, maxBytes int) *PollResult {
-	m.router.TouchDevContainerIfTracked(bt.repoRoot)
+	if m.router != nil {
+		m.router.TouchDevContainerIfTracked(bt.repoRoot)
+	}
 
 	if maxBytes <= 0 {
 		maxBytes = 32768
