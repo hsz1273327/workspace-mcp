@@ -79,8 +79,8 @@ func (r *ClientIPResolver) ClientIP(req *http.Request) string {
 
 	if strings.EqualFold(r.header, "X-Forwarded-For") {
 		parts := strings.Split(strings.Join(values, ","), ",")
-		var firstValid netip.Addr
-		hasFirstValid := false
+		var leftmostValid netip.Addr
+		hasValid := false
 		// Walk right-to-left: skip hops that belong to trusted proxies and return the
 		// first untrusted client IP appended by our trusted edge.
 		for i := len(parts) - 1; i >= 0; i-- {
@@ -89,16 +89,17 @@ func (r *ClientIPResolver) ClientIP(req *http.Request) string {
 				// Stop walking left on malformed entries so attacker-supplied left hops cannot be trusted.
 				break
 			}
-			if !hasFirstValid {
-				firstValid = addr
-				hasFirstValid = true
-			}
+			leftmostValid = addr
+			hasValid = true
 			if !r.isTrusted(addr) {
 				return addr.String()
 			}
 		}
-		if hasFirstValid {
-			return firstValid.String()
+		if hasValid {
+			//Why: When every valid hop belongs to trusted_proxies, return the leftmost
+			// valid hop (originating client) instead of the rightmost edge proxy so clients
+			// behind nested trusted proxies do not collapse into a single rate-limit bucket.
+			return leftmostValid.String()
 		}
 		return peerStr
 	}

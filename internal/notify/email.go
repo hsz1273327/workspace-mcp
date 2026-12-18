@@ -2,7 +2,9 @@ package notify
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -161,12 +163,33 @@ func buildRFC822Message(from string, to []string, subject, body string) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "From: %s\r\n", sanitizeHeader(from))
 	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(sanitizeRecipients(to), ", "))
+	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z))
+	fmt.Fprintf(&b, "Message-ID: <%s@%s>\r\n", randomMessageIDLocal(), extractEmailDomain(from))
 	fmt.Fprintf(&b, "Subject: %s\r\n", sanitizeHeader(subject))
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
 	b.WriteString("\r\n")
 	b.WriteString(body)
 	return []byte(b.String())
+}
+
+func randomMessageIDLocal() string {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("ws-%d", time.Now().UTC().UnixNano())
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+func extractEmailDomain(from string) string {
+	cleaned := strings.Trim(sanitizeHeader(strings.TrimSpace(from)), "<>")
+	if _, domain, ok := strings.Cut(cleaned, "@"); ok {
+		domain = strings.TrimSpace(strings.TrimRight(domain, ">"))
+		if domain != "" && !strings.ContainsAny(domain, " \t<>") {
+			return domain
+		}
+	}
+	return "workspace-mcp.local"
 }
 
 func sanitizeHeader(s string) string {

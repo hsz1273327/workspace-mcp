@@ -905,13 +905,25 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	)
 
 	creds := m.controlCredentials()
+	cmdCreds := creds
 	targetHost := extractHostFromProjectID(project)
 	if trimmedCLI == "git" {
-		if remoteHost := resolveOriginHostPort(repoRoot); remoteHost != "" {
-			targetHost = remoteHost
+		resolvedHost, allowCreds := resolveGitCredentialHost(repoRoot, project, args, creds)
+		if !allowCreds {
+			slog.Warn("suppressing control-plane git credentials due to untrusted or unparseable remote/pushurl host",
+				"project", project,
+				"repo_root", repoRoot,
+			)
+			cmdCreds = nil
+			targetHost = ""
+		} else {
+			targetHost = resolvedHost
 		}
 	}
-	cmdEnv, finalArgs := creds.PrepareCommandForHost(trimmedCLI, targetHost, m.output.FilterEnv(os.Environ()), effectiveArgs)
+	cmdEnv, finalArgs := m.output.FilterEnv(os.Environ()), effectiveArgs
+	if cmdCreds != nil {
+		cmdEnv, finalArgs = cmdCreds.PrepareCommandForHost(trimmedCLI, targetHost, cmdEnv, effectiveArgs)
+	}
 	switch trimmedCLI {
 	case "git":
 		cmdEnv = setEnvPairs(cmdEnv, [][2]string{

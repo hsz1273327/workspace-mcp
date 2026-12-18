@@ -851,6 +851,10 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 	s.pruneExpiredRefreshLocked(now)
 	if s.stateFile != "" {
 		if err := s.saveStateFileLocked(); err != nil {
+			//Why: Roll back the in-memory deletion if persisting the rotated state fails so
+			// memory stays consistent with the unchanged on-disk state file instead of
+			// returning 500 while leaving the old token resurrectable after a restart.
+			s.refreshTokens[tokenHash] = rec
 			persistErr = err
 			slog.Error("failed to persist built-in oauth state_file after rotation", "path", s.stateFile, "error", err)
 		}
