@@ -393,9 +393,7 @@ func commitOptionConsumesNextArg(arg string) bool {
 		"--fixup", "--squash",
 		"--author", "--date",
 		"--cleanup", "--trailer",
-		"--pathspec-from-file",
-		"-u", "--untracked-files",
-		"-S", "--gpg-sign":
+		"--pathspec-from-file":
 		return true
 	}
 	// Parse bundled short options (e.g. -am, -aF, -sC): if a required-value short

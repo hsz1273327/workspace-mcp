@@ -850,6 +850,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 	}
 
 	useBuiltinLogin := deps.OAuthServer != nil && !deps.Config.Auth.LocalDevBypass
+	allowCFAuth := strings.EqualFold(strings.TrimSpace(deps.Config.Auth.Mode), "both")
 
 	// Authenticate helper: passes (clientID, isBearerAuth) to next.
 	// Supports builtin signed session cookie first; otherwise falls back to deps.Auth middleware.
@@ -867,8 +868,34 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				// Also allow Bearer token on JSON API endpoints (e.g. curl/scripts).
 				if !isHTML && strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
 					deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
-						next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), true)
+						next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
 					})).ServeHTTP(w, r)
+					return
+				}
+				// In auth.mode=both with built-in OAuth, also accept Cloudflare Access credentials
+				// (CF_Authorization cookie or Cf-Access-Jwt-Assertion header) on HTML and JSON routes.
+				hasCFCred := strings.TrimSpace(r.Header.Get("Cf-Access-Jwt-Assertion")) != ""
+				if !hasCFCred {
+					if c, err := r.Cookie("CF_Authorization"); err == nil && strings.TrimSpace(c.Value) != "" {
+						hasCFCred = true
+					}
+				}
+				if allowCFAuth && hasCFCred && deps.Auth != nil {
+					if !isHTML {
+						deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
+							next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
+						})).ServeHTTP(w, r)
+						return
+					}
+					authenticated := false
+					deps.Auth.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r2 *http.Request) {
+						authenticated = true
+						next(w, r2, security.OAuthClientIDFromContext(r2.Context()), false)
+					})).ServeHTTP(newDiscardResponseWriter(), r)
+					if authenticated {
+						return
+					}
+					http.Redirect(w, r, basePath+"/login", http.StatusSeeOther)
 					return
 				}
 				if isHTML {
@@ -1228,3 +1255,15 @@ func setDashboardSecurityHeaders(w http.ResponseWriter, nonce string, allowScrip
 		w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; img-src 'self'; frame-ancestors 'none'", nonce))
 	}
 }
+
+type discardResponseWriter struct {
+	header http.Header
+}
+
+func newDiscardResponseWriter() *discardResponseWriter {
+	return &discardResponseWriter{header: make(http.Header)}
+}
+
+func (d *discardResponseWriter) Header() http.Header         { return d.header }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d *discardResponseWriter) WriteHeader(_ int)           {}

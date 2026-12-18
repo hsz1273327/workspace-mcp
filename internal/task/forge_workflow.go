@@ -1179,7 +1179,7 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 
 	// Reject cross-host overrides via gh --hostname (or global -H before subcommand) and tea --login / -l.
 	if cli == "gh" {
-		hostFlags := extractAllFlagValues(args, "--hostname")
+		hostFlags := extractAllFlagValuesFor(cli, subAction, args, "--hostname")
 		// Also capture global -H before the first positional subcommand (after subcommand, -H is --head).
 		for i := 0; i < len(args); i++ {
 			arg := args[i]
@@ -1196,7 +1196,7 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 				hostFlags = append(hostFlags, strings.TrimPrefix(arg, "-H="))
 			} else if strings.HasPrefix(arg, "-H") && len(arg) > 2 {
 				hostFlags = append(hostFlags, arg[2:])
-			} else if !strings.Contains(arg, "=") && forgeFlagConsumesNextArg(arg) {
+			} else if !strings.Contains(arg, "=") && forgeFlagConsumesNextArgFor(cli, subAction, arg) {
 				i++
 			}
 		}
@@ -1210,7 +1210,7 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 			}
 		}
 	} else if cli == "tea" {
-		for _, rawLogin := range extractAllFlagValues(args, "--login", "-l") {
+		for _, rawLogin := range extractAllFlagValuesFor(cli, subAction, args, "--login", "-l") {
 			l := strings.ToLower(strings.TrimSpace(rawLogin))
 			if l == "" {
 				continue
@@ -1227,7 +1227,7 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	if cli == "tea" {
 		repoFlagNames = append(repoFlagNames, "-r")
 	}
-	if repoFlags := extractAllFlagValues(args, repoFlagNames...); len(repoFlags) > 0 {
+	if repoFlags := extractAllFlagValuesFor(cli, subAction, args, repoFlagNames...); len(repoFlags) > 0 {
 		for _, rawFlag := range repoFlags {
 			repoFlag := strings.TrimSpace(rawFlag)
 			if repoFlag == "" {
@@ -1269,11 +1269,15 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	// Extract PR body/title for Closes #N link.
 	// Note: Only administrator-configured exempt_prefixes may bypass the PR gate;
 	// untrusted PR body trailers are never trusted to self-exempt.
-	bodyText := extractFlagValue(args, "--body", "-b", "--description", "-d")
+	bodyFlags := []string{"--body", "-b"}
+	if cli == "tea" {
+		bodyFlags = []string{"--description", "-d", "--body", "-b"}
+	}
+	bodyText := extractFlagValueFor(cli, subAction, args, bodyFlags...)
 
 	issueNum := extractLinkedIssueNumber(bodyText)
 	if issueNum == 0 {
-		titleText := extractFlagValue(args, "--title", "-t")
+		titleText := extractFlagValueFor(cli, subAction, args, "--title", "-t")
 		issueNum = extractLinkedIssueNumber(titleText)
 	}
 	if issueNum == 0 {
@@ -1302,18 +1306,43 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	return nil
 }
 
-func forgeFlagConsumesNextArg(arg string) bool {
+func forgeFlagConsumesNextArgFor(cli, subAction, arg string) bool {
+	// Common long value-taking flags shared across gh and tea.
 	switch arg {
-	case "-R", "--repo", "-l", "--login",
-		"--hostname", "--config", "-b", "--body", "-F", "--body-file",
-		"-t", "--title", "-d", "--description",
-		"-B", "--base", "-H", "--head",
-		"-a", "--assignee", "-r", "--reviewer",
-		"--label", "-m", "--milestone", "-p", "--project",
-		"--template", "-o", "--output",
-		"--match-head-commit", "--subject", "--author-email":
+	case "--repo", "--login", "--hostname", "--config",
+		"--body", "--body-file", "--title", "--description",
+		"--base", "--head", "--assignee", "--reviewer",
+		"--label", "--milestone", "--project", "--template",
+		"--output", "--match-head-commit", "--subject", "--author-email":
 		return true
+	}
+	switch cli {
+	case "gh":
+		// Never treat gh boolean flags (-d/--draft/--delete-branch, -s/--squash) as value-taking,
+		// and on `gh pr merge` (or unknown subAction) never treat -m (--merge) or -r (--rebase)
+		// as value-taking so they cannot hide subsequent flags like -R or --body.
+		switch arg {
+		case "-R", "-b", "-F", "-t":
+			return true
+		case "-A":
+			return subAction == "pr merge"
+		case "-H":
+			return subAction == "" || subAction == "pr create"
+		case "-B", "-a", "-l", "-m", "-p", "-r", "-T":
+			return subAction == "pr create"
+		}
+		return false
+	case "tea":
+		switch arg {
+		case "-r", "-l", "-t", "-d", "-b", "-H", "-m", "-o", "-s":
+			return true
+		}
+		return false
 	default:
+		switch arg {
+		case "-R", "-l", "-b", "-F", "-t":
+			return true
+		}
 		return false
 	}
 }
@@ -1335,7 +1364,11 @@ func detectPRCreateOrMerge(cli string, args []string) (bool, string) {
 				return false, ""
 			}
 			if strings.HasPrefix(arg, "-") {
-				if !strings.Contains(arg, "=") && forgeFlagConsumesNextArg(arg) {
+				curSub := ""
+				if len(positionals) >= 2 {
+					curSub = strings.ToLower(strings.TrimSpace(positionals[0])) + " " + strings.ToLower(strings.TrimSpace(positionals[1]))
+				}
+				if !strings.Contains(arg, "=") && forgeFlagConsumesNextArgFor(cli, curSub, arg) {
 					i++ // skip the value of this flag so values like `--body -h` cannot spoof help
 				}
 				continue
@@ -1359,7 +1392,7 @@ func detectPRCreateOrMerge(cli string, args []string) (bool, string) {
 
 // extractAllFlagValues returns every value supplied for any of names in args (respecting
 // `--`, `=`, compact short flags like `-Rother/repo`, and skipping unrelated flag values).
-func extractAllFlagValues(args []string, names ...string) []string {
+func extractAllFlagValuesFor(cli, subAction string, args []string, names ...string) []string {
 	var values []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -1391,17 +1424,17 @@ func extractAllFlagValues(args []string, names ...string) []string {
 			continue
 		}
 		// Skip the value of unrelated value-taking flags so e.g. `--title -R` is not misparsed.
-		if strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=") && forgeFlagConsumesNextArg(arg) {
+		if strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=") && forgeFlagConsumesNextArgFor(cli, subAction, arg) {
 			i++
 		}
 	}
 	return values
 }
 
-// extractFlagValue returns the last effective value for any of names (matching pflag/cobra
+// extractFlagValueFor returns the last effective value for any of names (matching pflag/cobra
 // last-wins semantics so duplicate flags like `--body "Closes #42" --body "no link"` cannot spoof).
-func extractFlagValue(args []string, names ...string) string {
-	vals := extractAllFlagValues(args, names...)
+func extractFlagValueFor(cli, subAction string, args []string, names ...string) string {
+	vals := extractAllFlagValuesFor(cli, subAction, args, names...)
 	if len(vals) == 0 {
 		return ""
 	}
@@ -1440,7 +1473,7 @@ func isForgeAPISubcommand(cli string, args []string) bool {
 			break
 		}
 		if strings.HasPrefix(arg, "-") {
-			if !strings.Contains(arg, "=") && forgeFlagConsumesNextArg(arg) {
+			if !strings.Contains(arg, "=") && forgeFlagConsumesNextArgFor(cli, "", arg) {
 				i++
 			}
 			continue
