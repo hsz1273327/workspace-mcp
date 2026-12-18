@@ -259,7 +259,7 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 			repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
 			if relFromRepo, relErr := filepath.Rel(repoRoot, resolved); relErr == nil && relFromRepo != "." && relFromRepo != "" {
 				for _, seg := range strings.Split(filepath.ToSlash(relFromRepo), "/") {
-					if seg == ".git" || seg == "node_modules" || seg == "vendor" || seg == ".venv" {
+					if isSkippedRepoDirName(seg) {
 						skipRoot = true
 						break
 					}
@@ -323,7 +323,7 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 			return nil
 		}
 
-		if d.IsDir() && (name == ".git" || name == "node_modules" || name == "vendor" || name == ".venv") {
+		if d.IsDir() && isSkippedRepoDirName(name) {
 			return filepath.SkipDir
 		}
 
@@ -380,6 +380,16 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 		TotalReturned: len(entries),
 		Truncated:     truncated,
 	}, nil
+}
+
+// isSkippedRepoDirName reports whether a directory segment should be skipped during
+// workspace enumeration using case-insensitive matching so case-insensitive filesystems
+// (macOS/Windows) cannot bypass `.git` hiding via `.GIT`.
+func isSkippedRepoDirName(name string) bool {
+	return strings.EqualFold(name, ".git") ||
+		strings.EqualFold(name, "node_modules") ||
+		strings.EqualFold(name, "vendor") ||
+		strings.EqualFold(name, ".venv")
 }
 
 // ReadFile reads a bounded line range from a file within the workspace root.

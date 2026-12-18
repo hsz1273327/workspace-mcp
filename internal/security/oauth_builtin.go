@@ -820,8 +820,7 @@ func (s *BuiltinOAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter,
 		return false
 	}
 
-	s.issueTokenPair(w, clientID, rec.Scope)
-	return true
+	return s.issueTokenPair(w, clientID, rec.Scope)
 }
 
 func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, clientID string) bool {
@@ -854,8 +853,8 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 	return s.issueTokenPairWithRotation(w, clientID, scope, tokenHash)
 }
 
-func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, scope string) {
-	_ = s.issueTokenPairWithRotation(w, clientID, scope, "")
+func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, scope string) bool {
+	return s.issueTokenPairWithRotation(w, clientID, scope, "")
 }
 
 func (s *BuiltinOAuthServer) issueTokenPairWithRotation(w http.ResponseWriter, clientID, scope, rotateFromHash string) bool {

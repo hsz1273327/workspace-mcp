@@ -662,13 +662,16 @@ func (m *Manager) BeginRepoWriteActivity(rawPath string) (func(), error) {
 	if m == nil || m.guard == nil {
 		return func() {}, nil
 	}
+	//Why: Fail closed on path resolution or missing project ID instead of silently returning
+	// a no-op lock, so repo writers (apply_patch, shared_assets import) can never bypass
+	// per-repo serialization or scoped-dispatch mutual exclusion.
 	resolved, err := m.guard.Resolve(rawPath)
 	if err != nil {
-		return func() {}, nil
+		return nil, fmt.Errorf("begin repo write activity: resolve %q: %w", rawPath, err)
 	}
 	proj := m.guard.ProjectID(resolved)
 	if proj == "" {
-		return func() {}, nil
+		return nil, fmt.Errorf("begin repo write activity: path %q is not inside a repository project", rawPath)
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
 	//Why: Serialize concurrent repo writers (apply_patch, shared_assets import) per

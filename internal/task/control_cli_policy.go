@@ -3,6 +3,7 @@ package task
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1019,21 +1020,30 @@ func validateControlCLIRepoScope(cli, project, workDir string, args []string, cr
 	switch cli {
 	case "gh":
 		subAction := ghFirstSubcommand(args)
+		sub2 := ghSecondSubcommand(args)
 		hostFlags := extractAllFlagValuesFor("gh", subAction, args, "--hostname")
-		for i := 0; i < len(args); i++ {
-			arg := args[i]
-			if arg == "--" || !strings.HasPrefix(arg, "-") {
-				break
-			}
-			if arg == "-H" && i+1 < len(args) {
-				hostFlags = append(hostFlags, args[i+1])
-				i++
-			} else if strings.HasPrefix(arg, "-H=") {
-				hostFlags = append(hostFlags, strings.TrimPrefix(arg, "-H="))
-			} else if strings.HasPrefix(arg, "-H") && len(arg) > 2 {
-				hostFlags = append(hostFlags, arg[2:])
-			} else if !strings.Contains(arg, "=") && forgeFlagConsumesNextArgFor("gh", subAction, arg) {
-				i++
+		//Why: In gh CLI, -H means --hostname for commands such as `gh auth` or `gh search`
+		// and may appear after the subcommand; only `gh api -H` (--header) and
+		// `gh pr create|list -H` (--head) use -H for non-hostname semantics.
+		allowDashHNonHost := subAction == "api" || (subAction == "pr" && (sub2 == "create" || sub2 == "list"))
+		if !allowDashHNonHost {
+			hostFlags = append(hostFlags, extractAllFlagValuesFor("gh", subAction, args, "-H")...)
+		} else {
+			for i := 0; i < len(args); i++ {
+				arg := args[i]
+				if arg == "--" || !strings.HasPrefix(arg, "-") {
+					break
+				}
+				if arg == "-H" && i+1 < len(args) {
+					hostFlags = append(hostFlags, args[i+1])
+					i++
+				} else if strings.HasPrefix(arg, "-H=") {
+					hostFlags = append(hostFlags, strings.TrimPrefix(arg, "-H="))
+				} else if strings.HasPrefix(arg, "-H") && len(arg) > 2 {
+					hostFlags = append(hostFlags, arg[2:])
+				} else if !strings.Contains(arg, "=") && forgeFlagConsumesNextArgFor("gh", subAction, arg) {
+					i++
+				}
 			}
 		}
 		for _, rawHost := range hostFlags {
@@ -1281,13 +1291,43 @@ func validateTeaRepoPositionalScope(project, expectedHost, expectedSlug string, 
 	}
 	sub2 := strings.ToLower(positionals[1])
 	for _, target := range positionals[2:] {
-		if strings.Contains(target, "/") || looksLikeGitRemoteURL(target) {
-			if err := validateRepoTargetMatchesProject("tea "+positionals[0]+" "+sub2, project, expectedHost, expectedSlug, target, creds); err != nil {
-				return err
-			}
+		//Why: Bare repo names (e.g. `tea repos delete other-repo`) can resolve under the
+		// authenticated Gitea user's namespace; fail closed just like gh repo targets.
+		if err := validateRepoTargetMatchesProject("tea "+positionals[0]+" "+sub2, project, expectedHost, expectedSlug, target, creds); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func ghSecondSubcommand(args []string) string {
+	sub1 := ""
+	skipNext := false
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "" {
+			continue
+		}
+		if arg == "--" {
+			break
+		}
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && forgeFlagConsumesNextArgFor("gh", sub1, arg) {
+				skipNext = true
+			}
+			continue
+		}
+		if sub1 == "" {
+			sub1 = strings.ToLower(arg)
+			continue
+		}
+		return strings.ToLower(arg)
+	}
+	return ""
 }
 
 func ghAPIFlagConsumesNextArg(arg string) bool {
@@ -1348,15 +1388,34 @@ func validateGHAPIRepoScope(project, expectedSlug string, args []string) error {
 		epPath, _, _ := strings.Cut(rawEP, "?")
 		epPath, _, _ = strings.Cut(epPath, "#")
 		epPath = strings.TrimPrefix(epPath, "/")
-		for _, seg := range strings.Split(epPath, "/") {
+		lowerPath := strings.ToLower(epPath)
+		//Why: Reject backslashes and percent-encoded dot/slash/percent sequences before
+		// unescaping so encoded traversal (`%2e%2e`, `%2f`, `%5c`, `%252e`) cannot bypass
+		// `repos/<owner>/<repo>` scoping on upstream proxies/routers.
+		if strings.Contains(epPath, `\`) ||
+			strings.Contains(lowerPath, "%2e") ||
+			strings.Contains(lowerPath, "%2f") ||
+			strings.Contains(lowerPath, "%5c") ||
+			strings.Contains(lowerPath, "%25") {
+			return fmt.Errorf("run_control_cli blocked gh api endpoint with encoded traversal or path separator %q for project %q", rawEP, project)
+		}
+		decodedPath, err := url.PathUnescape(epPath)
+		if err != nil {
+			return fmt.Errorf("run_control_cli blocked gh api endpoint with invalid percent-encoding %q for project %q", rawEP, project)
+		}
+		decodedPath = strings.TrimPrefix(decodedPath, "/")
+		if strings.Contains(decodedPath, `\`) {
+			return fmt.Errorf("run_control_cli blocked gh api endpoint with path separator %q for project %q", rawEP, project)
+		}
+		for _, seg := range strings.Split(decodedPath, "/") {
 			if seg == ".." || seg == "." {
 				return fmt.Errorf("run_control_cli blocked gh api endpoint with path traversal %q for project %q", rawEP, project)
 			}
 		}
-		if !strings.HasPrefix(strings.ToLower(epPath), "repos/") {
+		if !strings.HasPrefix(strings.ToLower(decodedPath), "repos/") {
 			return fmt.Errorf("run_control_cli blocked unscoped gh api endpoint %q for project %q: only repos/%s/... (or repos/{owner}/{repo}/...) is permitted", rawEP, project, expectedSlug)
 		}
-		rest := epPath[len("repos/"):]
+		rest := decodedPath[len("repos/"):]
 		parts := strings.Split(rest, "/")
 		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
 			return fmt.Errorf("run_control_cli blocked incomplete gh api endpoint %q for project %q", rawEP, project)
@@ -1414,7 +1473,8 @@ func isGitRemoteSubcommand(args []string) bool {
 			continue
 		}
 		switch strings.ToLower(arg) {
-		case "push", "fetch", "pull", "ls-remote", "remote", "clone", "submodule", "send-email", "archive":
+		case "push", "fetch", "pull", "ls-remote", "remote", "clone", "submodule", "send-email", "archive",
+			"send-pack", "fetch-pack", "upload-pack", "receive-pack", "http-fetch", "http-push", "bundle":
 			return true
 		default:
 			return false
