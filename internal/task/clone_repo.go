@@ -478,7 +478,8 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		if !timedOut {
 			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
 		}
-		killProcessGroup(cmd)
+		//Why: cmd.Wait() has already returned and reaped the leader PID, so calling
+		// killProcessGroup(cmd) here would risk signaling a recycled PID/PGID.
 	}
 
 	duration := time.Since(start)

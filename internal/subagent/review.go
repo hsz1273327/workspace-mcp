@@ -222,6 +222,19 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	fetchedSHAs := make(map[string]string, 2)
 	// Optionally fetch requested refs from origin so CI/PR reviews see the latest remote commits.
 	if opts.Fetch {
+		//Why: Validate configured git remotes against the canonical project before fetching so a
+		// tampered .git/config cannot redirect review fetch to an unauthorized repo or host.
+		if remoteValidator, ok := opts.Git.(interface {
+			ValidateGitRemotesForProject(workDir, project string) error
+		}); ok {
+			targetProject := strings.TrimSpace(opts.Project)
+			if targetProject == "" {
+				targetProject = e.canonicalProjectForDir(repoRoot)
+			}
+			if err := remoteValidator.ValidateGitRemotesForProject(repoRoot, targetProject); err != nil {
+				return nil, fmt.Errorf("validate git remotes before review fetch: %w", err)
+			}
+		}
 		for _, rawRef := range []string{baseRef, headRef} {
 			if rawRef == "" || strings.EqualFold(rawRef, "HEAD") {
 				continue
@@ -714,9 +727,68 @@ func (e *Engine) gitRefExists(ctx context.Context, repoRoot string, gitHelper Gi
 	return err == nil
 }
 
+func (e *Engine) canonicalProjectForDir(dir string) string {
+	if e == nil || e.workspaceRoot == "" || dir == "" {
+		return ""
+	}
+	baseDir := dir
+	if parentRepo := linkedWorktreeMainRepo(dir); parentRepo != "" {
+		baseDir = parentRepo
+	}
+	rel, err := filepath.Rel(filepath.Clean(e.workspaceRoot), filepath.Clean(baseDir))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[0] + "/" + parts[1] + "/" + parts[2]
+}
+
+func isRemoteGitSubcommand(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := strings.TrimSpace(args[i])
+		if a == "" {
+			continue
+		}
+		if a == "--" {
+			return false
+		}
+		if strings.HasPrefix(a, "-") {
+			if a == "-c" || a == "-C" || a == "--git-dir" || a == "--work-tree" || a == "--namespace" {
+				i++
+			}
+			continue
+		}
+		switch strings.ToLower(a) {
+		case "fetch", "ls-remote", "pull", "push", "clone":
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHelper, args ...string) (string, error) {
 	if err := security.ValidateRepoGitConfig(dir); err != nil {
 		return "", err
+	}
+	if gitHelper != nil && isRemoteGitSubcommand(args) {
+		if remoteValidator, ok := gitHelper.(interface {
+			ValidateGitRemotesForProject(workDir, project string) error
+		}); ok {
+			baseDir := dir
+			if parentRepo := linkedWorktreeMainRepo(dir); parentRepo != "" {
+				baseDir = parentRepo
+			}
+			if project := e.canonicalProjectForDir(baseDir); project != "" {
+				if err := remoteValidator.ValidateGitRemotesForProject(baseDir, project); err != nil {
+					return "", err
+				}
+			}
+		}
 	}
 	baseEnv := e.output.FilterEnv(os.Environ())
 	safeSubArgs := security.InjectNoExtDiff(args)

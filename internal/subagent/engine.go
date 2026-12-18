@@ -74,6 +74,16 @@ type PreparedCommand struct {
 	RunID   string
 	Release func()
 	Cancel  func()
+	reaped  *atomic.Bool
+}
+
+// MarkReaped records that Cmd.Wait() has returned and the host leader PID has been reaped,
+// preventing subsequent Cancel() calls from signaling a potentially recycled PID/PGID while
+// still allowing idempotent container-side cleanup to run.
+func (p *PreparedCommand) MarkReaped() {
+	if p != nil && p.reaped != nil {
+		p.reaped.Store(true)
+	}
 }
 
 // RunResult captures the structured outcome of a subagent execution.
@@ -581,9 +591,12 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		configureCmdGroup(cmd)
 
 		var cancelOnce sync.Once
+		reaped := &atomic.Bool{}
 		cancel := func() {
 			cancelOnce.Do(func() {
-				killCmdGroup(cmd)
+				if !reaped.Load() {
+					killCmdGroup(cmd)
+				}
 			})
 		}
 		return &PreparedCommand{
@@ -591,6 +604,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			RunID:   runID,
 			Release: releaseFn,
 			Cancel:  cancel,
+			reaped:  reaped,
 		}, nil
 	}
 
@@ -628,9 +642,12 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		configureCmdGroup(cmd)
 
 		var cancelOnce sync.Once
+		reaped := &atomic.Bool{}
 		cancel := func() {
 			cancelOnce.Do(func() {
-				killCmdGroup(cmd)
+				if !reaped.Load() {
+					killCmdGroup(cmd)
+				}
 				e.forceRemoveDockerContainer(reviewContainer, baseEnv)
 			})
 		}
@@ -639,6 +656,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			RunID:   runID,
 			Release: func() {},
 			Cancel:  cancel,
+			reaped:  reaped,
 		}, nil
 	}
 
@@ -679,9 +697,12 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		configureCmdGroup(cmd)
 
 		var cancelOnce sync.Once
+		reaped := &atomic.Bool{}
 		cancel := func() {
 			cancelOnce.Do(func() {
-				killCmdGroup(cmd)
+				if !reaped.Load() {
+					killCmdGroup(cmd)
+				}
 				e.forceRemoveDockerContainer(scopedContainer, baseEnv)
 			})
 		}
@@ -690,6 +711,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			RunID:   runID,
 			Release: func() {},
 			Cancel:  cancel,
+			reaped:  reaped,
 		}, nil
 	}
 
@@ -743,9 +765,12 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	configureCmdGroup(cmd)
 
 	var cancelOnce sync.Once
+	reaped := &atomic.Bool{}
 	cancel := func() {
 		cancelOnce.Do(func() {
-			killCmdGroup(cmd)
+			if !reaped.Load() {
+				killCmdGroup(cmd)
+			}
 			e.killDockerRun(dispatchContainer, pidFile, runID, baseEnv)
 		})
 	}
@@ -755,6 +780,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		RunID:   runID,
 		Release: release,
 		Cancel:  cancel,
+		reaped:  reaped,
 	}, nil
 }
 
@@ -811,6 +837,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		prep.Cancel()
 		waitErr = <-waitDone
 	}
+	prep.MarkReaped()
 	if execCtx.Err() != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 		timedOut = true
 	}

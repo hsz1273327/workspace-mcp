@@ -45,6 +45,7 @@ type ExternalBGOptions struct {
 	Redact                    func([]byte) []byte
 	RedactMaxLen              int
 	FormatSummary             func([]byte) string
+	OnReaped                  func()
 	OnComplete                func(BGStatus)
 }
 
@@ -137,6 +138,17 @@ func (m *Manager) PrepareGitCommandForHost(host string, baseEnv []string, args [
 		return baseEnv, args
 	}
 	return m.controlCredentials().PrepareCommandForHost("git", host, baseEnv, args)
+}
+
+// ValidateGitRemotesForProject validates that configured git remotes in workDir
+// match the canonical project host/owner/repo and configured control-plane host policy.
+// Why: Exposed for subagent review fetches so tampered .git/config remotes fail closed
+// before git fetch/ls-remote can contact an unauthorized repository or host.
+func (m *Manager) ValidateGitRemotesForProject(workDir, project string) error {
+	if m == nil {
+		return nil
+	}
+	return validateRepoRemotesMatchProject(workDir, project, m.controlCredentials())
 }
 
 // RedactControlSecrets implements subagent.GitCommandHelper using control-plane credentials.
@@ -300,6 +312,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		buf:           buf,
 		logFile:       logFile,
 		doneCh:        make(chan struct{}),
+		onReaped:      opts.OnReaped,
 		onComplete:    opts.OnComplete,
 	}
 	if redacting != nil {

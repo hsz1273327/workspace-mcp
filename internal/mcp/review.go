@@ -286,6 +286,11 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 		Redact:        deps.Subagent.RedactSecrets,
 		RedactMaxLen:  deps.Subagent.RedactMaxLen(),
 		FormatSummary: subagent.FormatSubagentSummary,
+		OnReaped: func() {
+			if prepCmd != nil {
+				prepCmd.MarkReaped()
+			}
+		},
 		OnComplete: func(_ task.BGStatus) {
 			if prepCmd != nil {
 				prepCmd.Release()

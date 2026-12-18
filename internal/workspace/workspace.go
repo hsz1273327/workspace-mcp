@@ -216,8 +216,10 @@ func (s *Service) ListWorkspaces() ([]Info, error) {
 	for _, item := range result {
 		aliasCounts[item.Alias]++
 	}
+	ambiguousAliases := s.guard.AmbiguousAliases()
 	for i := range result {
-		if aliasCounts[result[i].Alias] > 1 || s.guard.IsAliasAmbiguous(result[i].Alias) {
+		_, isAmbiguous := ambiguousAliases[result[i].Alias]
+		if aliasCounts[result[i].Alias] > 1 || isAmbiguous {
 			result[i].Alias = result[i].Name
 		}
 	}

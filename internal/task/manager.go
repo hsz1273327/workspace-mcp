@@ -148,6 +148,7 @@ type bgTask struct {
 	doneCh        chan struct{}
 	customCancel  func()
 	formatSummary func([]byte) string
+	onReaped      func()
 	onComplete    func(BGStatus)
 	flushFn       func()
 	mu            sync.Mutex
@@ -1043,7 +1044,8 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		if !timedOut {
 			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
 		}
-		killProcessGroup(cmd)
+		//Why: cmd.Wait() has already returned and reaped the leader PID, so calling
+		// killProcessGroup(cmd) here would risk signaling a recycled PID/PGID.
 	}
 
 	duration := time.Since(start)
@@ -1251,7 +1253,8 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		if !timedOut {
 			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
 		}
-		killProcessGroup(cmd)
+		//Why: cmd.Wait() has already returned and reaped the leader PID, so calling
+		// killProcessGroup(cmd) here would risk signaling a recycled PID/PGID.
 	}
 	// Always clean up tagged in-container processes on completion (including normal exit)
 	// so detached background processes cannot survive past command return and bypass
@@ -1506,6 +1509,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	select {
 	case waitErr = <-waitDone:
 		leaderReaped = true
+		if bt.onReaped != nil {
+			bt.onReaped()
+		}
 	case <-taskCtx.Done():
 		timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		killProcessGroup(bt.cmd)
@@ -1518,6 +1524,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		}
 		waitErr = <-waitDone
 		leaderReaped = true
+		if bt.onReaped != nil {
+			bt.onReaped()
+		}
 	}
 
 	bt.mu.Lock()

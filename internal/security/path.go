@@ -299,6 +299,13 @@ func (g *PathGuard) IsAliasAmbiguous(alias string) bool {
 	return ambiguous
 }
 
+// AmbiguousAliases returns the set of workspace aliases that currently collide across
+// multiple repositories under root in a single directory scan.
+func (g *PathGuard) AmbiguousAliases() map[string]struct{} {
+	_, ambiguous := g.scanAliases()
+	return ambiguous
+}
+
 func (g *PathGuard) lookupAlias(alias string) (string, bool, bool) {
 	fresh, ambiguous := g.scanAliases()
 	if _, amb := ambiguous[alias]; amb {

@@ -485,8 +485,23 @@ func containsString(values []string, needle string) bool {
 
 func (c *ControlCredentials) prepareGit(targetHost string, baseEnv []string, args []string) ([]string, []string) {
 	prof := c.resolveGitProfile(targetHost)
+	//Why: Scope injected GIT_ASKPASS credentials to targetHost whenever a target host is known,
+	// preventing a git subprocess operating on one repository/host from ever receiving HTTPS tokens
+	// belonging to another configured forge host.
+	activeHTTPSCreds := c.httpsCreds
+	if trimmedHost := strings.TrimSpace(targetHost); trimmedHost != "" && len(c.httpsCreds) > 0 {
+		activeHTTPSCreds = make([]gitHTTPSCred, 0, 1)
+		for _, cred := range c.httpsCreds {
+			if forgeHostMatches(trimmedHost, cred.host) {
+				activeHTTPSCreds = append(activeHTTPSCreds, cred)
+			}
+		}
+	}
 	if !prof.isolateGit && len(c.httpsCreds) == 0 && len(c.insecureGitURLs) == 0 {
 		return baseEnv, args
+	}
+	if !prof.isolateGit && len(activeHTTPSCreds) == 0 && len(c.insecureGitURLs) == 0 {
+		return filterEnvKeys(baseEnv, nil, "WORKSPACE_MCP_GIT_CRED_"), args
 	}
 
 	var prefixArgs []string
@@ -535,13 +550,13 @@ func (c *ControlCredentials) prepareGit(targetHost string, baseEnv []string, arg
 	if prof.sshCmd != "" {
 		env = append(env, "GIT_SSH_COMMAND="+prof.sshCmd)
 	}
-	if len(c.httpsCreds) > 0 && c.askpassPath != "" {
+	if len(activeHTTPSCreds) > 0 && c.askpassPath != "" {
 		env = append(env,
 			"GIT_TERMINAL_PROMPT=0",
 			"GIT_ASKPASS="+c.askpassPath,
-			"WORKSPACE_MCP_GIT_CRED_COUNT="+strconv.Itoa(len(c.httpsCreds)),
+			"WORKSPACE_MCP_GIT_CRED_COUNT="+strconv.Itoa(len(activeHTTPSCreds)),
 		)
-		for i, cred := range c.httpsCreds {
+		for i, cred := range activeHTTPSCreds {
 			idx := strconv.Itoa(i)
 			env = append(env,
 				"WORKSPACE_MCP_GIT_CRED_"+idx+"_HOST="+cred.host,

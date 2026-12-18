@@ -261,6 +261,11 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				}
 				return base
 			},
+			OnReaped: func() {
+				if prepCmd != nil {
+					prepCmd.MarkReaped()
+				}
+			},
 			OnComplete: func(_ task.BGStatus) {
 				_ = enforceRolePolicy()
 				if bridge != nil {

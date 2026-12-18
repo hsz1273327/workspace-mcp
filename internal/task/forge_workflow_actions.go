@@ -196,7 +196,24 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 	if err != nil {
 		return nil, err
 	}
-	if err := m.evaluateForgePRGateDirect(ctx, repoRoot, resolvedDir, project, platform, "pr_create", title, body, "", true); err != nil {
+	var validBase, validHead string
+	if base := strings.TrimSpace(req.Base); base != "" {
+		var bErr error
+		validBase, bErr = validateGitBranchOrTagName(base, "base")
+		if bErr != nil {
+			return nil, bErr
+		}
+	}
+	if head := strings.TrimSpace(req.Head); head != "" {
+		var hErr error
+		validHead, hErr = validateGitBranchOrTagName(head, "head")
+		if hErr != nil {
+			return nil, hErr
+		}
+	}
+	//Why: Pass explicit req.Head into the PR gate so a caller cannot sit on a local exempt
+	// branch (e.g. doc/x) while opening a PR from a non-exempt head branch without an issue link.
+	if err := m.evaluateForgePRGateDirect(ctx, repoRoot, resolvedDir, project, platform, "pr_create", title, body, validHead, validHead == ""); err != nil {
 		return nil, err
 	}
 
@@ -205,18 +222,10 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
 		args = []string{"pr", "create", "--repo", slug, "--title", title, "--body", body}
-		if base := strings.TrimSpace(req.Base); base != "" {
-			validBase, bErr := validateGitBranchOrTagName(base, "base")
-			if bErr != nil {
-				return nil, bErr
-			}
+		if validBase != "" {
 			args = append(args, "--base", validBase)
 		}
-		if head := strings.TrimSpace(req.Head); head != "" {
-			validHead, hErr := validateGitBranchOrTagName(head, "head")
-			if hErr != nil {
-				return nil, hErr
-			}
+		if validHead != "" {
 			args = append(args, "--head", validHead)
 		}
 		if req.Draft {
@@ -235,18 +244,10 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 	} else {
 		cli = "tea"
 		args = []string{"pulls", "create", "--repo", slug, "--title", title, "--description", body}
-		if base := strings.TrimSpace(req.Base); base != "" {
-			validBase, bErr := validateGitBranchOrTagName(base, "base")
-			if bErr != nil {
-				return nil, bErr
-			}
+		if validBase != "" {
 			args = append(args, "--base", validBase)
 		}
-		if head := strings.TrimSpace(req.Head); head != "" {
-			validHead, hErr := validateGitBranchOrTagName(head, "head")
-			if hErr != nil {
-				return nil, hErr
-			}
+		if validHead != "" {
 			args = append(args, "--head", validHead)
 		}
 	}
