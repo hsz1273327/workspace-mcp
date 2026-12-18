@@ -96,7 +96,7 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 			}
 			return &ResolvedRolePolicy{
 				WritablePaths: append([]string(nil), overrideWritable...),
-				DeniedPaths:   []string{".git", ".git/**"},
+				DeniedPaths:   []string{".git", ".git/**", "**/.git", "**/.git/**"},
 				EnforceScope:  true,
 			}, nil
 		}
@@ -123,7 +123,7 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 	}
 
 	denied := make([]string, 0, len(roleCfg.DeniedPaths)+2)
-	denied = append(denied, ".git", ".git/**")
+	denied = append(denied, ".git", ".git/**", "**/.git", "**/.git/**")
 	denied = append(denied, roleCfg.DeniedPaths...)
 
 	writable := append([]string(nil), roleCfg.WritablePaths...)
@@ -599,8 +599,8 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		}
 	}
 	isPermitted := func(rel string) bool {
-		// Never permit edits to .git metadata (e.g. .git/config, .git/hooks/*).
-		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		// Never permit edits to root or nested .git metadata (e.g. .git/config, sub/.git/config).
+		if hasGitMetadataSegment(rel) {
 			return false
 		}
 		if matchesRoleAnyGlob(rel, deniedGlobs) {
@@ -1151,7 +1151,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 		}
 	}
 	isPermitted := func(rel string) bool {
-		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		if hasGitMetadataSegment(rel) {
 			return false
 		}
 		if matchesRoleAnyGlob(rel, deniedGlobs) {
@@ -1355,4 +1355,14 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 	sort.Strings(audit.RolledBackPaths)
 	sort.Strings(audit.UnrestoredPaths)
 	return audit
+}
+
+func hasGitMetadataSegment(rel string) bool {
+	clean := path.Clean(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "./"))
+	for _, seg := range strings.Split(clean, "/") {
+		if seg == ".git" {
+			return true
+		}
+	}
+	return false
 }

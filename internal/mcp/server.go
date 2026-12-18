@@ -1133,7 +1133,7 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 
 	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))
 
-	return hostAllowlistMiddleware(allowedHosts, mux), nil
+	return hostAllowlistMiddleware(allowedHosts, healthPath, mux), nil
 }
 
 type oauthProtectedResourceMetadata struct {
@@ -1173,7 +1173,7 @@ func oauthProtectedResourceHandler(oauth config.OAuthConfig, mcpPath string) htt
 	})
 }
 
-func hostAllowlistMiddleware(allowedHosts []string, next http.Handler) http.Handler {
+func hostAllowlistMiddleware(allowedHosts []string, healthPath string, next http.Handler) http.Handler {
 	normalized := make(map[string]struct{}, len(allowedHosts))
 	for _, h := range allowedHosts {
 		trimmed := strings.ToLower(strings.TrimSpace(h))
@@ -1183,6 +1183,12 @@ func hostAllowlistMiddleware(allowedHosts []string, next http.Handler) http.Hand
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isHostAllowed(r.Host, normalized) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// Preserve local container/systemd health probes (e.g. http://127.0.0.1:8080/healthz)
+		// when server.allowed_hosts is explicitly configured for a public domain.
+		if healthPath != "" && r.URL.Path == healthPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) && isHostAllowed(r.Host, nil) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -1202,8 +1208,8 @@ func isHostAllowed(rawHost string, allowed map[string]struct{}) bool {
 		hostname = strings.Trim(hostname, "[]")
 	}
 
-	if hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1" {
-		return true
+	if len(allowed) == 0 {
+		return hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1"
 	}
 	if _, ok := allowed[trimmed]; ok {
 		return true

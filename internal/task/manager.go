@@ -1411,14 +1411,17 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 
 func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	defer bt.cancel()
-	defer func() {
+	closeResources := func() {
 		if bt.logFile != nil {
 			_ = bt.logFile.Close()
+			bt.logFile = nil
 		}
 		if bt.tempDir != "" {
 			_ = os.RemoveAll(bt.tempDir)
+			bt.tempDir = ""
 		}
-	}()
+	}
+	defer closeResources()
 
 	waitDone := make(chan error, 1)
 	go func() {
@@ -1525,6 +1528,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	if bt.onComplete != nil {
 		bt.onComplete(finalStatus)
 	}
+	closeResources()
 
 	bt.mu.Lock()
 	bt.info.ExitCode = exitCode
