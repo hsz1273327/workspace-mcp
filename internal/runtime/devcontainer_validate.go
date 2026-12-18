@@ -308,6 +308,9 @@ func validateRunArgs(raw any, workspaceFolder string) error {
 			return fmt.Errorf("runArgs %q is forbidden (host device or GPU passthrough)", arg)
 		case "--env-file", "--cidfile", "--label-file":
 			return fmt.Errorf("runArgs %q is forbidden (host file path access outside workspace mount validation)", arg)
+		//Why: DevContainerExecutor identifies, stops, and cleans up containers strictly via Docker labels (devcontainer.local_folder); allowing repo-controlled --label/-l lets an untrusted repo spoof another workspace's container identity.
+		case "-l", "--label":
+			return fmt.Errorf("runArgs %q is forbidden (Docker container label injection can collide with DevContainer identity labels)", arg)
 		case "--volumes-from":
 			return fmt.Errorf("runArgs %q is forbidden (mounts volumes from another container)", arg)
 		case "--security-opt":
@@ -342,7 +345,7 @@ func validateRunArgs(raw any, workspaceFolder string) error {
 			if err := validateMountSpec(value, workspaceFolder); err != nil {
 				return err
 			}
-		case "-e", "-l", "-u", "-w", "-h", "-m", "-c", "-p", "-a":
+		case "-e", "-u", "-w", "-h", "-m", "-c", "-p", "-a":
 			if !hasValue && i+1 < len(args) {
 				i++
 			}
@@ -779,8 +782,9 @@ func validateMountFields(fields map[string]string, workspaceFolder, label string
 	if strings.Contains(strings.ToLower(source), "docker.sock") {
 		return fmt.Errorf("%s %q is forbidden (Docker socket access)", label, source)
 	}
-	// Named volumes are safe: they are managed by Docker rather than bind-mounted
-	// from the host.
+	//Why: Plain Docker named volumes (with volume-driver/volume-opt already blocked above)
+	// are intentionally permitted for standard DevContainer build caches (e.g. go-mod-cache)
+	// under workspace-mcp's dedicated DinD daemon rather than host bind mounts.
 	if mountType == "volume" && !isHostPathLike(source) {
 		return nil
 	}

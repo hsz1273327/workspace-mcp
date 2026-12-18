@@ -1419,6 +1419,13 @@ func (s *BuiltinOAuthServer) saveStateFileLocked() error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	//Why: Sync the temp file before closing and renaming so a sudden crash or power loss
+	// cannot persist an empty/truncated OAuth state file that would fail-closed on restart.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
@@ -1426,6 +1433,10 @@ func (s *BuiltinOAuthServer) saveStateFileLocked() error {
 	if err := os.Rename(tmpPath, s.stateFile); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
+	}
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
 	}
 	return nil
 }

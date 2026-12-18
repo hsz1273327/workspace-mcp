@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -474,6 +475,13 @@ func EvaluateWorkflowGateWithVerifier(issueNumber int, body string, requireVerif
 	return res
 }
 
+const maxVerifiedEvidenceEntries = 1024
+
+type verifiedEvidenceEntry struct {
+	recordedAt time.Time
+	taskID     string
+}
+
 func verifiedEvidenceKey(project string, issueNumber int, kind, evidence string) string {
 	normProj := strings.Trim(filepath.ToSlash(strings.TrimSpace(project)), "/")
 	return fmt.Sprintf("%s|%d|%s|%s", normProj, issueNumber, strings.ToLower(strings.TrimSpace(kind)), strings.TrimSpace(evidence))
@@ -483,13 +491,68 @@ func (m *Manager) recordVerifiedCheckpointEvidence(project string, issueNumber i
 	if m == nil || strings.TrimSpace(evidence) == "" {
 		return
 	}
-	key := verifiedEvidenceKey(project, issueNumber, kind, evidence)
+	trimmedEvidence := strings.TrimSpace(evidence)
+	key := verifiedEvidenceKey(project, issueNumber, kind, trimmedEvidence)
+	now := time.Now()
 	m.mu.Lock()
 	if m.verifiedEvidence == nil {
-		m.verifiedEvidence = make(map[string]struct{})
+		m.verifiedEvidence = make(map[string]verifiedEvidenceEntry)
 	}
-	m.verifiedEvidence[key] = struct{}{}
+	m.verifiedEvidence[key] = verifiedEvidenceEntry{
+		recordedAt: now,
+		taskID:     trimmedEvidence,
+	}
+	m.pruneVerifiedEvidenceLocked(now)
 	m.mu.Unlock()
+}
+
+// invalidateVerifiedEvidenceForTaskLocked drops any cached checkpoint evidence tied
+// to an evicted background/review task ID so expired task records are not trusted indefinitely.
+//Why: Keeping stale entries after BGTaskRetention/MaxRetainedBGTasks eviction allows unbounded
+// memory growth and outlives the backing task audit trail.
+func (m *Manager) invalidateVerifiedEvidenceForTaskLocked(taskID string) {
+	if taskID == "" || len(m.verifiedEvidence) == 0 {
+		return
+	}
+	for k, entry := range m.verifiedEvidence {
+		if entry.taskID == taskID {
+			delete(m.verifiedEvidence, k)
+		}
+	}
+}
+
+// pruneVerifiedEvidenceLocked expires entries older than BGTaskRetention and enforces
+// a hard upper bound (maxVerifiedEvidenceEntries) by evicting the oldest entries.
+func (m *Manager) pruneVerifiedEvidenceLocked(now time.Time) {
+	if len(m.verifiedEvidence) == 0 {
+		return
+	}
+	if m.limits.BGTaskRetention > 0 {
+		cutoff := now.Add(-m.limits.BGTaskRetention)
+		for k, entry := range m.verifiedEvidence {
+			if entry.recordedAt.Before(cutoff) {
+				delete(m.verifiedEvidence, k)
+			}
+		}
+	}
+	if len(m.verifiedEvidence) <= maxVerifiedEvidenceEntries {
+		return
+	}
+	type evictItem struct {
+		key string
+		ts  time.Time
+	}
+	items := make([]evictItem, 0, len(m.verifiedEvidence))
+	for k, entry := range m.verifiedEvidence {
+		items = append(items, evictItem{key: k, ts: entry.recordedAt})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].ts.Before(items[j].ts)
+	})
+	evictCount := len(items) - maxVerifiedEvidenceEntries
+	for i := 0; i < evictCount; i++ {
+		delete(m.verifiedEvidence, items[i].key)
+	}
 }
 
 func (m *Manager) hasVerifiedCheckpointEvidence(project string, issueNumber int, kind, evidence string) bool {
@@ -498,7 +561,11 @@ func (m *Manager) hasVerifiedCheckpointEvidence(project string, issueNumber int,
 	}
 	key := verifiedEvidenceKey(project, issueNumber, kind, evidence)
 	m.mu.Lock()
-	_, ok := m.verifiedEvidence[key]
+	entry, ok := m.verifiedEvidence[key]
+	if ok && m.limits.BGTaskRetention > 0 && time.Since(entry.recordedAt) > m.limits.BGTaskRetention {
+		delete(m.verifiedEvidence, key)
+		ok = false
+	}
 	m.mu.Unlock()
 	return ok
 }

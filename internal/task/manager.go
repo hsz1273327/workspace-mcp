@@ -123,7 +123,7 @@ type Manager struct {
 	activeScopedDispatch  map[string]int
 	activeReviewWorktrees map[string]int
 	repoWriteLocks        map[string]*sync.Mutex
-	verifiedEvidence      map[string]struct{}
+	verifiedEvidence      map[string]verifiedEvidenceEntry
 	pendingBG             int
 	pendingBGRoots        map[string]int
 	pendingBGTaskRoots    map[string]string
@@ -441,7 +441,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		activeLifecycle:       make(map[string]int),
 		activeScopedDispatch:  make(map[string]int),
 		activeReviewWorktrees: make(map[string]int),
-		verifiedEvidence:      make(map[string]struct{}),
+		verifiedEvidence:      make(map[string]verifiedEvidenceEntry),
 		pendingBGRoots:        make(map[string]int),
 		pendingBGTaskRoots:    make(map[string]string),
 		syncCancels:           make(map[uint64]context.CancelFunc),
@@ -1688,9 +1688,11 @@ func (m *Manager) cleanExpiredBGTasksLocked(now time.Time) int {
 		bt.mu.Unlock()
 		if finished && ts.Before(cutoff) {
 			delete(m.tasks, id)
+			m.invalidateVerifiedEvidenceForTaskLocked(id)
 			removed++
 		}
 	}
+	m.pruneVerifiedEvidenceLocked(now)
 	return removed
 }
 
@@ -1723,7 +1725,9 @@ func (m *Manager) pruneFinishedLocked() {
 	})
 	evictCount := len(finished) - m.limits.MaxRetainedBGTasks
 	for i := 0; i < evictCount; i++ {
-		delete(m.tasks, finished[i].id)
+		evictedID := finished[i].id
+		delete(m.tasks, evictedID)
+		m.invalidateVerifiedEvidenceForTaskLocked(evictedID)
 	}
 }
 
