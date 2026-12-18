@@ -1884,8 +1884,12 @@ func validateEnvVarName(raw, field string, required bool) error {
 		}
 		return nil
 	}
-	if strings.ContainsAny(trimmed, "= \t\r\n") {
-		return fmt.Errorf("%s must be a valid environment variable name (do not put raw secrets in config)", field)
+	//Why: Reject '=' and all ASCII control/whitespace bytes (including NUL) so YAML/JSON
+	// configs cannot smuggle non-printable bytes into environment variable lookups.
+	for i := 0; i < len(trimmed); i++ {
+		if c := trimmed[i]; c <= 0x20 || c == 0x7f || c == '=' {
+			return fmt.Errorf("%s must be a valid environment variable name (do not put raw secrets in config)", field)
+		}
 	}
 	return nil
 }
@@ -2077,11 +2081,11 @@ func validateWebhookNotification(w WebhookNotificationConfig) error {
 	if w.Timeout.Duration <= 0 || w.Timeout.Duration > 2*time.Minute {
 		return errors.New("notifications.webhook.timeout must be between 1ns and 2m")
 	}
-	if envName := strings.TrimSpace(w.BearerTokenEnv); envName != "" && (containsCRLF(envName) || strings.ContainsAny(envName, " 	")) {
-		return fmt.Errorf("invalid notifications.webhook.bearer_token_env %q", w.BearerTokenEnv)
+	if err := validateEnvVarName(w.BearerTokenEnv, "notifications.webhook.bearer_token_env", false); err != nil {
+		return err
 	}
-	if envName := strings.TrimSpace(w.SecretEnv); envName != "" && (containsCRLF(envName) || strings.ContainsAny(envName, " 	")) {
-		return fmt.Errorf("invalid notifications.webhook.secret_env %q", w.SecretEnv)
+	if err := validateEnvVarName(w.SecretEnv, "notifications.webhook.secret_env", false); err != nil {
+		return err
 	}
 	for _, st := range w.OnStatuses {
 		switch st {

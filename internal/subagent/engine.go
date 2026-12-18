@@ -821,9 +821,14 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	exitCode := 0
 	if waitErr != nil {
 		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
+		switch {
+		//Why: Treat exec.ErrWaitDelay using cmd.ProcessState when the subagent process
+		// exited cleanly (0) and only an escaped grandchild held stdio pipes open.
+		case errors.Is(waitErr, exec.ErrWaitDelay) && cmd != nil && cmd.ProcessState != nil:
+			exitCode = cmd.ProcessState.ExitCode()
+		case errors.As(waitErr, &exitErr):
 			exitCode = exitErr.ExitCode()
-		} else {
+		default:
 			exitCode = -1
 		}
 	}

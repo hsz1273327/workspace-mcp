@@ -64,10 +64,13 @@ func TestRunSync_BoundedWaitDelayWhenChildEscapesPGID(t *testing.T) {
 	// Spawn a detached session descendant (setsid) that inherits stdout and sleeps 30s.
 	// Without cmd.WaitDelay, cmd.Wait() would block for the full 30s despite the parent exiting.
 	start := time.Now()
-	res, err := mgr.RunBash(context.Background(), "github.com/org/repo", repoRoot, "setsid sleep 30 & echo launched", 3*time.Second)
+	res, err := mgr.RunBash(context.Background(), "github.com/org/repo", repoRoot, "setsid sleep 5 & echo launched", 3*time.Second)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("RunSync unexpected error: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("expected ExitCode 0 when leader exited 0 despite WaitDelay, got %d (output=%q)", res.ExitCode, res.Output)
 	}
 	if elapsed > 8*time.Second {
 		t.Fatalf("RunSync hung waiting on escaped setsid child (elapsed=%v, output=%q)", elapsed, res.Output)

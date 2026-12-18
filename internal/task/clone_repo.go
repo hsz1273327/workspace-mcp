@@ -482,7 +482,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	}
 
 	duration := time.Since(start)
-	exitCode := extractExitCode(waitErr)
+	exitCode := extractCommandExitCode(cmd, waitErr)
 	if exitCode != 0 || timedOut {
 		_ = os.RemoveAll(targetDir)
 	}

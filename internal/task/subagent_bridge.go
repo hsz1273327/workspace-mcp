@@ -28,7 +28,19 @@ if [ "$#" -lt 1 ]; then
   echo "usage: $0 <command>" >&2
   exit 2
 fi
-CMD="$*"
+if [ "$#" -eq 1 ]; then
+  CMD="$1"
+else
+  CMD=""
+  for arg in "$@"; do
+    escaped=$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")
+    if [ -z "$CMD" ]; then
+      CMD="'$escaped'"
+    else
+      CMD="$CMD '$escaped'"
+    fi
+  done
+fi
 SOCK="${WORKSPACE_MCP_DC_BRIDGE_SOCK:?missing WORKSPACE_MCP_DC_BRIDGE_SOCK}"
 TOKEN="${WORKSPACE_MCP_DC_BRIDGE_TOKEN:?missing WORKSPACE_MCP_DC_BRIDGE_TOKEN}"
 exec python3 - "$SOCK" "$TOKEN" "$CMD" <<'PY'

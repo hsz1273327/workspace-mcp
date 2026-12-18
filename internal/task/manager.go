@@ -994,7 +994,7 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	}
 
 	duration := time.Since(start)
-	exitCode := extractExitCode(waitErr)
+	exitCode := extractCommandExitCode(cmd, waitErr)
 	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
@@ -1208,7 +1208,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	}
 
 	duration := time.Since(start)
-	exitCode := extractExitCode(waitErr)
+	exitCode := extractCommandExitCode(cmd, waitErr)
 	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
@@ -1495,7 +1495,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	}
 
 	now := time.Now()
-	exitCode := extractExitCode(waitErr)
+	exitCode := extractCommandExitCode(bt.cmd, waitErr)
 
 	bt.mu.Lock()
 	wasKilled := bt.killRequested
@@ -1504,7 +1504,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 
 	var finalStatus BGStatus
 	switch {
-	case waitErr == nil:
+	case waitErr == nil || (errors.Is(waitErr, exec.ErrWaitDelay) && exitCode == 0):
 		finalStatus = BGStatusCompleted
 	case wasKilled:
 		finalStatus = BGStatusKilled
@@ -2048,8 +2048,10 @@ func (m *Manager) Shutdown() {
 		killWG.Wait()
 		close(killDone)
 	}()
+	drained := false
 	select {
 	case <-killDone:
+		drained = true
 	case <-time.After(4 * time.Second):
 	}
 
@@ -2063,8 +2065,15 @@ func (m *Manager) Shutdown() {
 	case <-time.After(3 * time.Second):
 	}
 
-	if creds := m.controlCredentials(); creds != nil {
-		creds.Close()
+	//Why: Only remove ephemeral control credential/askpass files inside Shutdown
+	// once all background and sync tasks have actually drained; otherwise a still-running
+	// child could fail mid-flight and main.go's ordered defer will close creds after subagents exit.
+	if drained {
+		if creds := m.controlCredentials(); creds != nil {
+			creds.Close()
+		}
+	} else {
+		slog.Warn("skipping early control credentials cleanup because tasks did not finish draining within shutdown window")
 	}
 }
 
@@ -2088,6 +2097,19 @@ func clampTimeout(requested, def, max time.Duration) time.Duration {
 		return max
 	}
 	return d
+}
+
+// Why: When a command exits 0 but an escaped descendant keeps stdout/stderr open,
+// Go's cmd.Wait() returns exec.ErrWaitDelay after WaitDelay while cmd.ProcessState
+// holds the authoritative exit status (0). Checking ProcessState prevents false failures.
+func extractCommandExitCode(cmd *exec.Cmd, err error) int {
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, exec.ErrWaitDelay) && cmd != nil && cmd.ProcessState != nil {
+		return cmd.ProcessState.ExitCode()
+	}
+	return extractExitCode(err)
 }
 
 func extractExitCode(err error) int {
