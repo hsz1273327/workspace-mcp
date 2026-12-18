@@ -141,34 +141,57 @@ func resolveEffectiveGitCommitPolicy(policy GitCommitPolicy, project string) eff
 	return eff
 }
 
-// isGitCommitCommand reports whether args invokes `git commit` (excluding --help/-h/--dry-run).
-func isGitCommitCommand(args []string) (bool, []string) {
-	for i, arg := range args {
+func gitGlobalOptionConsumesNextArg(flag string) bool {
+	switch flag {
+	case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source":
+		return true
+	default:
+		return false
+	}
+}
+
+// findGitSubcommand locates the git subcommand and its index in args, skipping
+// leading global git flags and any separate values they consume.
+// Why: Skipping global option values (e.g. `git -c key=val commit` or
+// `git -C dir push`) prevents option values from being mistaken for the
+// subcommand or bypassing commit-policy / credential-scoping checks.
+func findGitSubcommand(args []string) (string, int) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if arg == "--" {
-			return false, nil
+			return "", -1
 		}
 		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && gitGlobalOptionConsumesNextArg(arg) {
+				i++
+			}
 			continue
 		}
-		if !strings.EqualFold(arg, "commit") {
+		return strings.ToLower(strings.TrimSpace(arg)), i
+	}
+	return "", -1
+}
+
+// isGitCommitCommand reports whether args invokes `git commit` (excluding --help/-h/--dry-run).
+func isGitCommitCommand(args []string) (bool, []string) {
+	subcmd, idx := findGitSubcommand(args)
+	if subcmd != "commit" || idx < 0 {
+		return false, nil
+	}
+	subArgs := args[idx+1:]
+	for j := 0; j < len(subArgs); j++ {
+		sa := subArgs[j]
+		if sa == "--" {
+			break
+		}
+		if sa == "--help" || sa == "-h" || sa == "--dry-run" {
 			return false, nil
 		}
-		subArgs := args[i+1:]
-		for j := 0; j < len(subArgs); j++ {
-			sa := subArgs[j]
-			if sa == "--" {
-				break
-			}
-			if sa == "--help" || sa == "-h" || sa == "--dry-run" {
-				return false, nil
-			}
-			if strings.HasPrefix(sa, "-") && !strings.Contains(sa, "=") && commitOptionConsumesNextArg(sa) {
-				j++ // skip the option value so `-m --help` / `-m --dry-run` cannot bypass commit policy
-			}
+		if strings.HasPrefix(sa, "-") && !strings.Contains(sa, "=") && commitOptionConsumesNextArg(sa) {
+			j++ // skip the option value so `-m --help` / `-m --dry-run` cannot bypass commit policy
 		}
-		return true, subArgs
 	}
-	return false, nil
+	return true, subArgs
 }
 
 func (m *Manager) evaluateGitCommitPolicy(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string) error {

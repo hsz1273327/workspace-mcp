@@ -1345,6 +1345,17 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 				rel = relDir + "/" + name
 			}
 			if e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
+				//Why: Directories tracked via bounded tree digests (such as .git/objects
+				// or pre-existing snapshotSkipDirs) live in snap.skippedDirs rather than
+				// snap.dirs; check snap.skippedDirs and .git/objects before the "!existed"
+				// branch so emergency recovery never recursively deletes baseline git
+				// objects or pre-existing skipped directories.
+				if _, existedSkipped := snap.skippedDirs[rel]; existedSkipped {
+					continue
+				}
+				if strings.EqualFold(rel, ".git/objects") {
+					continue
+				}
 				if _, existed := snap.dirs[rel]; !existed {
 					if !isPermitted(rel) {
 						// Only remove whole dir if no permitted files live beneath it.
@@ -1357,9 +1368,6 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 					continue
 				}
 				if _, skip := snapshotSkipDirs[strings.ToLower(name)]; skip && !strings.EqualFold(rel, ".git") {
-					continue
-				}
-				if strings.EqualFold(rel, ".git/objects") {
 					continue
 				}
 				sweep(rel)
@@ -1375,6 +1383,11 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 				continue
 			}
 			if _, existed := snap.files[rel]; !existed {
+				//Why: Pre-existing non-regular entries (FIFOs, sockets) are recorded in
+				// snap.other rather than snap.files; preserve them during emergency recovery.
+				if _, existedOther := snap.other[rel]; existedOther {
+					continue
+				}
 				if isPermitted(rel) {
 					continue
 				}

@@ -171,11 +171,14 @@ func ValidateReviewPaths(paths []string) ([]string, error) {
 		if p == "" {
 			continue
 		}
-		if strings.HasPrefix(p, "-") || filepath.IsAbs(p) || strings.ContainsAny(p, "\r\n\x00") {
+		//Why: Reject leading ':' because git still interprets pathspec magic
+		// (e.g. ":/", ":(top,...)", ":(glob)**") after "--", which would let callers
+		// broaden or reinterpret the requested repository-relative review scope.
+		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || filepath.IsAbs(p) || strings.ContainsAny(p, "\r\n\x00") {
 			return nil, fmt.Errorf("invalid review path %q", raw)
 		}
 		cleaned := filepath.ToSlash(filepath.Clean(p))
-		if cleaned == ".." || strings.HasPrefix(cleaned, "../") || cleaned == "." {
+		if cleaned == ".." || strings.HasPrefix(cleaned, "../") || cleaned == "." || strings.HasPrefix(cleaned, ":") {
 			return nil, fmt.Errorf("invalid review path %q", raw)
 		}
 		out = append(out, cleaned)

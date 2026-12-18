@@ -1080,18 +1080,56 @@ func extractGitRemoteHostPort(rawURL string) string {
 	return ""
 }
 
+func isGitRemoteArgSubcommand(subcmd string) bool {
+	switch subcmd {
+	case "fetch", "pull", "push", "ls-remote", "clone", "remote", "submodule", "archive", "lfs", "subtree", "request-pull", "send-email":
+		return true
+	default:
+		return false
+	}
+}
+
+func gitRemoteNonURLOption(flag string) bool {
+	switch flag {
+	case "-m", "--message", "-F", "--file", "-o", "--push-option":
+		return true
+	default:
+		return false
+	}
+}
+
 func extractGitArgRemoteURLs(args []string) ([]string, bool) {
+	//Why: Only remote-capable git subcommands accept remote URL arguments.
+	// Scanning every argument of local subcommands (e.g. `git commit -m "see https://..."`
+	// or `foo::bar`) causes false positives that suppress control-plane git identity
+	// and SSH config for ordinary commits/tags/merges.
+	subcmd, subcmdIdx := findGitSubcommand(args)
+	if !isGitRemoteArgSubcommand(subcmd) || subcmdIdx < 0 {
+		return nil, false
+	}
 	var urls []string
-	for _, arg := range args {
-		candidate := strings.TrimSpace(arg)
+	afterDoubleDash := false
+	subArgs := args[subcmdIdx+1:]
+	for i := 0; i < len(subArgs); i++ {
+		candidate := strings.TrimSpace(subArgs[i])
 		if candidate == "" {
+			continue
+		}
+		if !afterDoubleDash && candidate == "--" {
+			afterDoubleDash = true
 			continue
 		}
 		// Inspect attached option values such as --repo=ssh://attacker.example/repo.git
 		// so explicit remote URLs cannot hide inside long flags.
-		if strings.HasPrefix(candidate, "-") {
-			_, optVal, hasEq := strings.Cut(candidate, "=")
+		if !afterDoubleDash && strings.HasPrefix(candidate, "-") {
+			optName, optVal, hasEq := strings.Cut(candidate, "=")
 			if !hasEq {
+				if gitRemoteNonURLOption(optName) {
+					i++
+				}
+				continue
+			}
+			if gitRemoteNonURLOption(optName) {
 				continue
 			}
 			candidate = strings.TrimSpace(optVal)
