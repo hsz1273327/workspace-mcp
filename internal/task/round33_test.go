@@ -37,7 +37,7 @@ func TestRound33_ControlCLIRepoScopeBlocksCrossRepoTargets(t *testing.T) {
 		{"git", []string{"fetch", "git@github.com:other-org/other-repo.git"}},
 	}
 	for _, tc := range blocked {
-		if err := validateControlCLIRepoScope(tc.cli, project, tc.args, nil); err == nil {
+		if err := validateControlCLIRepoScope(tc.cli, project, "", tc.args, nil); err == nil {
 			t.Errorf("expected %s %v to be blocked for project %s, got nil", tc.cli, tc.args, project)
 		}
 	}
@@ -54,7 +54,7 @@ func TestRound33_ControlCLIRepoScopeBlocksCrossRepoTargets(t *testing.T) {
 		{"git", []string{"fetch", "https://github.com/org/allowed-repo.git"}},
 	}
 	for _, tc := range allowed {
-		if err := validateControlCLIRepoScope(tc.cli, project, tc.args, nil); err != nil {
+		if err := validateControlCLIRepoScope(tc.cli, project, "", tc.args, nil); err != nil {
 			t.Errorf("expected %s %v to be allowed for project %s, got: %v", tc.cli, tc.args, project, err)
 		}
 	}

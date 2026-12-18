@@ -1184,14 +1184,18 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			writeJSONError(w, http.StatusForbidden, "client is not permitted to inspect background task output")
 			return
 		}
-		// Verify task exists and is visible to this client.
-		pollRes, err := deps.Tasks.TailBG(taskID, tasksOutputMaxBytes)
+		//Why: Authorize owning project BEFORE reading/copying task output and return a
+		// uniform 404 for both nonexistent and out-of-scope tasks so project-restricted
+		// clients cannot probe whether an arbitrary task ID exists.
+		errAccessDenied := errors.New("access denied for task project")
+		pollRes, err := deps.Tasks.TailBGAuthorized(taskID, tasksOutputMaxBytes, func(project string) error {
+			if !taskVisibleToClient(authz, clientID, project) {
+				return errAccessDenied
+			}
+			return nil
+		})
 		if err != nil {
-			writeJSONError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		if !taskVisibleToClient(authz, clientID, pollRes.Task.Project) {
-			writeJSONError(w, http.StatusForbidden, "access denied for task project")
+			writeJSONError(w, http.StatusNotFound, "task not found")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

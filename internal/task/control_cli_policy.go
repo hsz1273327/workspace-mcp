@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // ControlCLIPolicyMode selects whether run_control_cli git global flags default to allowlist or denylist.
@@ -999,13 +1001,14 @@ func gitPostSubcmdOptionConsumesValue(subcmd, arg string) bool {
 
 // validateControlCLIRepoScope enforces that control-plane CLI invocations (gh, tea, git)
 // cannot escape the resolved canonical project (<host>/<owner>/<repo>) via cross-repo or
-// cross-host flags (-R/--repo/-r, --hostname/-H, --login/-l), gh api repos/<o>/<r> paths,
-// or explicit git remote URLs, regardless of whether forge PR gating is enabled.
+// cross-host flags (-R/--repo/-r, --hostname/-H, --login/-l), positional gh/tea repo
+// arguments, non-repo gh api endpoints (including graphql), explicit git remote URLs, or
+// configured .git/config remotes, regardless of whether forge PR gating is enabled.
 //
 // Why: Per-client RBAC allowed_projects authorizes work_dir/project on the workspace plane;
 // without target scoping on run_control_cli, a project-restricted client could invoke gh/tea/git
 // against another repository using instance control-plane credentials.
-func validateControlCLIRepoScope(cli, project string, args []string, creds *ControlCredentials) error {
+func validateControlCLIRepoScope(cli, project, workDir string, args []string, creds *ControlCredentials) error {
 	expectedHost, owner, repo, splitErr := splitHostOwnerRepo(project)
 	if splitErr != nil {
 		return nil
@@ -1044,6 +1047,11 @@ func validateControlCLIRepoScope(cli, project string, args []string, creds *Cont
 				return err
 			}
 		}
+		if subAction == "repo" {
+			if err := validateGHRepoPositionalScope(project, expectedHost, owner, expectedSlug, args, creds); err != nil {
+				return err
+			}
+		}
 		if subAction == "api" {
 			if err := validateGHAPIRepoScope(project, expectedSlug, args); err != nil {
 				return err
@@ -1069,22 +1077,35 @@ func validateControlCLIRepoScope(cli, project string, args []string, creds *Cont
 				return err
 			}
 		}
+		if subAction == "repo" || subAction == "repos" {
+			if err := validateTeaRepoPositionalScope(project, expectedHost, expectedSlug, args, creds); err != nil {
+				return err
+			}
+		}
 	case "git":
-		for _, rawArg := range args {
-			arg := strings.TrimSpace(rawArg)
-			if arg == "" || strings.HasPrefix(arg, "-") {
-				continue
+		//Why: Reuse only configured insecure hosts (and loopback only when the project host
+		// itself is loopback) so plaintext http:// remote URLs cannot bypass credentials.git.insecure_urls.
+		policy := buildProjectGitScopePolicy(expectedHost, creds)
+		argURLs, argUnparseable := extractGitArgRemoteURLs(args)
+		if argUnparseable {
+			return fmt.Errorf("run_control_cli blocked unparseable or remote-helper git URL argument for project %q", project)
+		}
+		for _, rawURL := range argURLs {
+			if err := validateGitRemoteURLMatchesProject(rawURL, project, expectedHost, expectedSlug, policy); err != nil {
+				return err
 			}
-			if !looksLikeGitRemoteURL(arg) {
-				continue
-			}
-			urlHost, urlOwner, urlRepo, _, err := parseCanonicalCloneURLWithPolicy(arg, newCloneHostPolicy([]string{expectedHost}, []string{expectedHost}, true))
+		}
+		//Why: A repo-scoped client with RW access to .git/config could add a remote pointing
+		// to another repository on the same trusted host and run `git push <remote> main`.
+		if strings.TrimSpace(workDir) != "" && isGitRemoteSubcommand(args) {
+			entries, err := security.ExtractRepoRemoteURLs(workDir)
 			if err != nil {
-				return fmt.Errorf("run_control_cli blocked unparseable or cross-project git remote URL %q for project %q", arg, project)
+				return fmt.Errorf("run_control_cli blocked git remote command: failed to inspect repository remotes for %q: %w", project, err)
 			}
-			urlSlug := strings.ToLower(urlOwner + "/" + urlRepo)
-			if strings.ToLower(urlHost) != expectedHost || urlSlug != expectedSlug {
-				return fmt.Errorf("run_control_cli blocked cross-repository git remote URL %q for project %q: run inside the target repository work_dir instead", arg, project)
+			for _, entry := range entries {
+				if err := validateGitRemoteURLMatchesProject(entry.Value, project, expectedHost, expectedSlug, policy); err != nil {
+					return fmt.Errorf("run_control_cli blocked git remote %q (%s=%q) outside project %q: %w", entry.RemoteName, entry.Key, entry.Value, project, err)
+				}
 			}
 		}
 	}
@@ -1117,38 +1138,110 @@ func validateRepoFlagMatchesProject(cli, project, expectedHost, expectedSlug, ra
 	return nil
 }
 
-func validateGHAPIRepoScope(project, expectedSlug string, args []string) error {
+// validateRepoTargetMatchesProject validates a positional repository target (either
+// owner/repo, host/owner/repo, or a full clone URL) against the canonical project.
+func validateRepoTargetMatchesProject(label, project, expectedHost, expectedSlug, rawTarget string, creds *ControlCredentials) error {
+	target := strings.TrimSpace(rawTarget)
+	if target == "" {
+		return nil
+	}
+	if looksLikeGitRemoteURL(target) {
+		policy := buildProjectGitScopePolicy(expectedHost, creds)
+		if err := validateGitRemoteURLMatchesProject(target, project, expectedHost, expectedSlug, policy); err != nil {
+			return fmt.Errorf("run_control_cli blocked cross-repository %s target %q for project %q: run inside the target repository work_dir instead", label, rawTarget, project)
+		}
+		return nil
+	}
+	norm := strings.TrimSuffix(strings.Trim(strings.ToLower(target), "/"), ".git")
+	parts := strings.Split(norm, "/")
+	var targetHost, targetSlug string
+	switch len(parts) {
+	case 2:
+		targetSlug = parts[0] + "/" + parts[1]
+	case 3:
+		targetHost = parts[0]
+		targetSlug = parts[1] + "/" + parts[2]
+	default:
+		//Why: Bare repo names (e.g. `gh repo delete other-repo`) resolve under the
+		// authenticated user's namespace and can target a different repository; fail closed.
+		return fmt.Errorf("run_control_cli blocked unqualified or cross-repository %s target %q for project %q: specify %s or run inside the target repository work_dir", label, rawTarget, project, expectedSlug)
+	}
+	if targetSlug != expectedSlug || (targetHost != "" && targetHost != expectedHost) {
+		return fmt.Errorf("run_control_cli blocked cross-repository %s target %q for project %q: run inside the target repository work_dir instead", label, rawTarget, project)
+	}
+	return nil
+}
+
+func ghRepoFlagConsumesNextArg(arg string) bool {
+	switch arg {
+	case "-R", "--repo", "-H", "--hostname",
+		"-b", "--branch", "-d", "--description",
+		"-g", "--gitignore", "-l", "--license", "--language",
+		"-L", "--limit", "-p", "--template", "-q", "--jq",
+		"-r", "--remote", "--remote-name", "-s", "--source",
+		"-t", "--team", "--topic", "--add-topic", "--remove-topic",
+		"--default-branch", "--homepage", "--visibility",
+		"--fork-name", "--org", "--json":
+		return true
+	}
+	return false
+}
+
+func validateGHRepoPositionalScope(project, expectedHost, expectedOwner, expectedSlug string, args []string, creds *ControlCredentials) error {
+	var positionals []string
+	afterDoubleDash := false
 	skipNext := false
 	for _, raw := range args {
 		arg := strings.TrimSpace(raw)
-		if arg == "" || arg == "--" {
+		if arg == "" {
 			continue
 		}
-		if skipNext {
-			skipNext = false
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
-			if !strings.Contains(arg, "=") && forgeFlagConsumesNextArgFor("gh", "api", arg) {
-				skipNext = true
+		if !afterDoubleDash {
+			if arg == "--" {
+				afterDoubleDash = true
+				continue
 			}
-			continue
-		}
-		if strings.EqualFold(arg, "api") {
-			continue
-		}
-		ep := strings.TrimPrefix(arg, "/")
-		if strings.HasPrefix(strings.ToLower(ep), "repos/") {
-			rest := ep[len("repos/"):]
-			parts := strings.Split(rest, "/")
-			if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
-				// Allow gh's built-in {owner}/{repo} placeholders (resolved from work_dir).
-				if strings.EqualFold(parts[0], "{owner}") && strings.EqualFold(parts[1], "{repo}") {
-					continue
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				if !strings.Contains(arg, "=") && ghRepoFlagConsumesNextArg(arg) {
+					skipNext = true
 				}
-				slug := strings.ToLower(parts[0] + "/" + parts[1])
-				if slug != expectedSlug {
-					return fmt.Errorf("run_control_cli blocked cross-repository gh api endpoint %q for project %q: run inside the target repository work_dir instead", arg, project)
+				continue
+			}
+		}
+		positionals = append(positionals, arg)
+	}
+	if len(positionals) < 2 {
+		return nil
+	}
+	sub2 := strings.ToLower(positionals[1])
+	rest := positionals[2:]
+	if len(rest) == 0 {
+		return nil
+	}
+	switch sub2 {
+	case "delete", "edit", "archive", "unarchive", "view", "fork", "sync", "set-default", "create", "credits":
+		for _, target := range rest {
+			if err := validateRepoTargetMatchesProject("gh repo "+sub2, project, expectedHost, expectedSlug, target, creds); err != nil {
+				return err
+			}
+		}
+	case "clone":
+		if err := validateRepoTargetMatchesProject("gh repo clone", project, expectedHost, expectedSlug, rest[0], creds); err != nil {
+			return err
+		}
+	case "list":
+		if !strings.EqualFold(strings.TrimSpace(rest[0]), expectedOwner) {
+			return fmt.Errorf("run_control_cli blocked cross-owner gh repo list target %q for project %q", rest[0], project)
+		}
+	default:
+		for _, target := range rest {
+			if strings.Contains(target, "/") || looksLikeGitRemoteURL(target) {
+				if err := validateRepoTargetMatchesProject("gh repo "+sub2, project, expectedHost, expectedSlug, target, creds); err != nil {
+					return err
 				}
 			}
 		}
@@ -1156,13 +1249,197 @@ func validateGHAPIRepoScope(project, expectedSlug string, args []string) error {
 	return nil
 }
 
+func validateTeaRepoPositionalScope(project, expectedHost, expectedSlug string, args []string, creds *ControlCredentials) error {
+	var positionals []string
+	afterDoubleDash := false
+	skipNext := false
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "" {
+			continue
+		}
+		if !afterDoubleDash {
+			if arg == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				if !strings.Contains(arg, "=") && forgeFlagConsumesNextArgFor("tea", "repo", arg) {
+					skipNext = true
+				}
+				continue
+			}
+		}
+		positionals = append(positionals, arg)
+	}
+	if len(positionals) < 3 {
+		return nil
+	}
+	sub2 := strings.ToLower(positionals[1])
+	for _, target := range positionals[2:] {
+		if strings.Contains(target, "/") || looksLikeGitRemoteURL(target) {
+			if err := validateRepoTargetMatchesProject("tea "+positionals[0]+" "+sub2, project, expectedHost, expectedSlug, target, creds); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func ghAPIFlagConsumesNextArg(arg string) bool {
+	switch arg {
+	case "-X", "--method", "-H", "--header",
+		"-f", "--raw-field", "-F", "--field",
+		"-q", "--jq", "-t", "--template",
+		"-p", "--preview", "--input", "--cache",
+		"--hostname", "-R", "--repo":
+		return true
+	}
+	return false
+}
+
+// validateGHAPIRepoScope restricts `gh api` calls strictly to REST endpoints under
+// `repos/<expectedOwner>/<expectedRepo>` (or gh's built-in `{owner}/{repo}` / `:owner/:repo`
+// work_dir placeholders), rejecting `graphql`, `orgs/...`, `users/...`, full URLs, and
+// path-traversal segments.
+//
+// Why: GraphQL queries/mutations and non-`repos/` endpoints can read or mutate arbitrary
+// repositories accessible to the instance GitHub token regardless of work_dir.
+func validateGHAPIRepoScope(project, expectedSlug string, args []string) error {
+	var endpoints []string
+	afterDoubleDash := false
+	skipNext := false
+	seenAPI := false
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "" {
+			continue
+		}
+		if !afterDoubleDash {
+			if arg == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				if !strings.Contains(arg, "=") && ghAPIFlagConsumesNextArg(arg) {
+					skipNext = true
+				}
+				continue
+			}
+		}
+		if !seenAPI && strings.EqualFold(arg, "api") {
+			seenAPI = true
+			continue
+		}
+		endpoints = append(endpoints, arg)
+	}
+	for _, rawEP := range endpoints {
+		if strings.Contains(rawEP, "://") {
+			return fmt.Errorf("run_control_cli blocked non-repository gh api URL endpoint %q for project %q: use repos/%s/... instead", rawEP, project, expectedSlug)
+		}
+		epPath, _, _ := strings.Cut(rawEP, "?")
+		epPath, _, _ = strings.Cut(epPath, "#")
+		epPath = strings.TrimPrefix(epPath, "/")
+		for _, seg := range strings.Split(epPath, "/") {
+			if seg == ".." || seg == "." {
+				return fmt.Errorf("run_control_cli blocked gh api endpoint with path traversal %q for project %q", rawEP, project)
+			}
+		}
+		if !strings.HasPrefix(strings.ToLower(epPath), "repos/") {
+			return fmt.Errorf("run_control_cli blocked unscoped gh api endpoint %q for project %q: only repos/%s/... (or repos/{owner}/{repo}/...) is permitted", rawEP, project, expectedSlug)
+		}
+		rest := epPath[len("repos/"):]
+		parts := strings.Split(rest, "/")
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			return fmt.Errorf("run_control_cli blocked incomplete gh api endpoint %q for project %q", rawEP, project)
+		}
+		// Allow gh's built-in {owner}/{repo} and :owner/:repo placeholders (resolved from work_dir).
+		ownerIsPlaceholder := strings.EqualFold(parts[0], "{owner}") || strings.EqualFold(parts[0], ":owner")
+		repoIsPlaceholder := strings.EqualFold(parts[1], "{repo}") || strings.EqualFold(parts[1], ":repo")
+		if ownerIsPlaceholder && repoIsPlaceholder {
+			continue
+		}
+		slug := strings.ToLower(parts[0] + "/" + parts[1])
+		if slug != expectedSlug {
+			return fmt.Errorf("run_control_cli blocked cross-repository gh api endpoint %q for project %q: run inside the target repository work_dir instead", rawEP, project)
+		}
+	}
+	return nil
+}
+
+func buildProjectGitScopePolicy(expectedHost string, creds *ControlCredentials) cloneHostPolicy {
+	var insecureHosts []string
+	if creds != nil {
+		insecureHosts = creds.InsecureGitHosts()
+	}
+	allowLoopback := isLoopbackCloneHost(hostWithoutPort(expectedHost))
+	return newCloneHostPolicy([]string{expectedHost}, insecureHosts, allowLoopback)
+}
+
+func validateGitRemoteURLMatchesProject(rawURL, project, expectedHost, expectedSlug string, policy cloneHostPolicy) error {
+	urlHost, urlOwner, urlRepo, _, err := parseCanonicalCloneURLWithPolicy(rawURL, policy)
+	if err != nil {
+		return fmt.Errorf("run_control_cli blocked unparseable, insecure, or cross-project git remote URL %q for project %q", rawURL, project)
+	}
+	urlSlug := strings.ToLower(urlOwner + "/" + urlRepo)
+	//Why: parseCanonicalCloneURLWithPolicy strips ports from urlHost; when expectedHost
+	// explicitly includes a port (e.g. gitea.internal:3000), compare against host:port.
+	hostMatched := strings.ToLower(urlHost) == expectedHost
+	if !hostMatched && hostWithoutPort(expectedHost) != expectedHost {
+		if fullHost := extractGitRemoteHostPort(rawURL); fullHost != "" {
+			hostMatched = strings.EqualFold(fullHost, expectedHost)
+		}
+	}
+	if !hostMatched || urlSlug != expectedSlug {
+		return fmt.Errorf("run_control_cli blocked cross-repository git remote URL %q for project %q: run inside the target repository work_dir instead", rawURL, project)
+	}
+	return nil
+}
+
+func isGitRemoteSubcommand(args []string) bool {
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "" || arg == "--" {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		switch strings.ToLower(arg) {
+		case "push", "fetch", "pull", "ls-remote", "remote", "clone", "submodule", "send-email", "archive":
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func looksLikeGitRemoteURL(arg string) bool {
 	lower := strings.ToLower(arg)
 	if strings.Contains(lower, "://") {
 		return true
 	}
-	// SCP-style git remote: user@host:owner/repo(.git)
-	atIdx := strings.IndexByte(arg, '@')
+	// SCP-style git remote: user@host:owner/repo(.git) or host.example:owner/repo(.git)
 	colonIdx := strings.IndexByte(arg, ':')
-	return atIdx > 0 && colonIdx > atIdx+1 && !strings.Contains(arg[:atIdx], "/")
+	slashIdx := strings.IndexByte(arg, '/')
+	if colonIdx <= 0 || (slashIdx >= 0 && colonIdx > slashIdx) {
+		return false
+	}
+	hostPart := arg[:colonIdx]
+	pathPart := arg[colonIdx+1:]
+	return pathPart != "" &&
+		!strings.HasPrefix(hostPart, "-") &&
+		!strings.HasPrefix(hostPart, "+") &&
+		!strings.ContainsAny(hostPart, " \t") &&
+		(strings.Contains(hostPart, "@") || strings.Contains(hostPart, ".") ||
+			strings.EqualFold(hostPart, "localhost") || strings.HasPrefix(hostPart, "["))
 }

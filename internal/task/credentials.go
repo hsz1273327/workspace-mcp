@@ -889,20 +889,43 @@ func resolveOriginHostPort(repoRoot string) string {
 // Fail closed unless every configured remote url/pushurl (and any explicit remote URL
 // in args) parses cleanly, is trusted, and maps to the same credential profile.
 func resolveGitCredentialHost(workDir, project string, args []string, creds *ControlCredentials) (string, bool) {
-	originHost, remoteHosts, hasUnparseable := resolveRepoRemoteHosts(workDir)
+	originHost, remoteHosts, remoteURLs, hasUnparseable := resolveRepoRemotes(workDir)
 	if hasUnparseable {
 		return "", false
 	}
 
 	allHosts := append([]string(nil), remoteHosts...)
-	argHosts, argUnparseable := extractGitArgRemoteHosts(args)
+	argURLs, argUnparseable := extractGitArgRemoteURLs(args)
 	if argUnparseable {
 		return "", false
 	}
-	allHosts = append(allHosts, argHosts...)
+	for _, rawURL := range argURLs {
+		h := extractGitRemoteHostPort(rawURL)
+		if h == "" {
+			return "", false
+		}
+		allHosts = append(allHosts, h)
+	}
 
 	if len(allHosts) == 0 {
 		return extractHostFromProjectID(project), true
+	}
+
+	//Why: Host-only credential scoping still allows a repo-scoped client with RW access to
+	// .git/config to add a remote pointing to another repository on the same trusted host
+	// (e.g. github.com/other-org/other-repo) or downgrade transport to plaintext http://.
+	// Require every configured remote URL/pushurl and explicit arg URL to match the canonical
+	// project host + owner/repo and transport policy before attaching control-plane credentials.
+	if expectedHost, expectedOwner, expectedRepo, splitErr := splitHostOwnerRepo(project); splitErr == nil {
+		expectedHost = strings.ToLower(expectedHost)
+		expectedSlug := strings.ToLower(expectedOwner + "/" + expectedRepo)
+		policy := buildProjectGitScopePolicy(expectedHost, creds)
+		allURLs := append(append([]string(nil), remoteURLs...), argURLs...)
+		for _, rawURL := range allURLs {
+			if err := validateGitRemoteURLMatchesProject(rawURL, project, expectedHost, expectedSlug, policy); err != nil {
+				return "", false
+			}
+		}
 	}
 
 	selectedHost := originHost
@@ -957,24 +980,30 @@ func (c *ControlCredentials) isHostTrustedForGit(targetHost string) bool {
 // [remote ...] url and pushurl host. Sets hasUnparseable=true on any config read/parse
 // error or unparseable remote URL.
 func resolveRepoRemoteHosts(workDir string) (originHost string, hosts []string, hasUnparseable bool) {
+	originHost, hosts, _, hasUnparseable = resolveRepoRemotes(workDir)
+	return originHost, hosts, hasUnparseable
+}
+
+func resolveRepoRemotes(workDir string) (originHost string, hosts []string, rawURLs []string, hasUnparseable bool) {
 	if strings.TrimSpace(workDir) == "" {
-		return "", nil, false
+		return "", nil, nil, false
 	}
 	entries, err := security.ExtractRepoRemoteURLs(workDir)
 	if err != nil {
-		return "", nil, true
+		return "", nil, nil, true
 	}
 	for _, entry := range entries {
 		host := extractGitRemoteHostPort(entry.Value)
 		if host == "" {
-			return "", nil, true
+			return "", nil, nil, true
 		}
 		hosts = append(hosts, host)
+		rawURLs = append(rawURLs, entry.Value)
 		if entry.RemoteName == "origin" && entry.Key == "url" && originHost == "" {
 			originHost = host
 		}
 	}
-	return originHost, hosts, false
+	return originHost, hosts, rawURLs, false
 }
 
 func extractGitRemoteHostPort(rawURL string) string {
@@ -1004,8 +1033,8 @@ func extractGitRemoteHostPort(rawURL string) string {
 	return ""
 }
 
-func extractGitArgRemoteHosts(args []string) ([]string, bool) {
-	var hosts []string
+func extractGitArgRemoteURLs(args []string) ([]string, bool) {
+	var urls []string
 	for _, arg := range args {
 		candidate := strings.TrimSpace(arg)
 		if candidate == "" {
@@ -1027,11 +1056,7 @@ func extractGitArgRemoteHosts(args []string) ([]string, bool) {
 			return nil, true
 		}
 		if strings.Contains(candidate, "://") {
-			h := extractGitRemoteHostPort(candidate)
-			if h == "" {
-				return nil, true
-			}
-			hosts = append(hosts, h)
+			urls = append(urls, candidate)
 			continue
 		}
 		// SCP-style remote URL passed directly to git push/fetch/ls-remote, with or without
@@ -1047,13 +1072,9 @@ func extractGitArgRemoteHosts(args []string) ([]string, bool) {
 				!strings.ContainsAny(hostPart, " \t") &&
 				(strings.Contains(hostPart, "@") || strings.Contains(hostPart, ".") ||
 					strings.EqualFold(hostPart, "localhost") || strings.HasPrefix(hostPart, "[")) {
-				h := extractGitRemoteHostPort(candidate)
-				if h == "" {
-					return nil, true
-				}
-				hosts = append(hosts, h)
+				urls = append(urls, candidate)
 			}
 		}
 	}
-	return hosts, false
+	return urls, false
 }

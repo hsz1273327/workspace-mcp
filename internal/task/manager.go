@@ -941,7 +941,7 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	creds := m.controlCredentials()
 	cmdCreds := creds
 	targetHost := extractHostFromProjectID(project)
-	if err := validateControlCLIRepoScope(trimmedCLI, project, args, creds); err != nil {
+	if err := validateControlCLIRepoScope(trimmedCLI, project, resolvedDir, args, creds); err != nil {
 		return nil, err
 	}
 	if trimmedCLI == "git" {
@@ -2211,6 +2211,15 @@ func truncateUTF8(s string, maxBytes int) string {
 // TailBG returns the latest snapshot and up to maxBytes of the most recent cleaned output
 // for a background task (ideal for status UIs that always want the latest progress/summary).
 func (m *Manager) TailBG(id string, maxBytes int) (*PollResult, error) {
+	return m.TailBGAuthorized(id, maxBytes, nil)
+}
+
+// TailBGAuthorized atomically resolves task id and authorizes its owning project via
+// authorize BEFORE reading or copying any task output.
+//
+// Why: Checking visibility after TailBG copies task output wastes work and creates a
+// task-existence oracle for project-restricted dashboard clients.
+func (m *Manager) TailBGAuthorized(id string, maxBytes int, authorize func(project string) error) (*PollResult, error) {
 	if maxBytes <= 0 {
 		maxBytes = 32768
 	}
@@ -2219,6 +2228,14 @@ func (m *Manager) TailBG(id string, maxBytes int) (*PollResult, error) {
 	m.mu.Unlock()
 	if !ok {
 		return nil, fmt.Errorf("background task %q not found", id)
+	}
+	if authorize != nil {
+		bt.mu.Lock()
+		project := bt.info.Project
+		bt.mu.Unlock()
+		if err := authorize(project); err != nil {
+			return nil, err
+		}
 	}
 	tail := bt.buf.Tail(maxBytes)
 	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {

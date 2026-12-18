@@ -200,7 +200,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 		t.Fatalf("expected only repo-a task %s, got %+v", infoA.ID, listResp.Tasks)
 	}
 
-	// 6. Detail endpoint for repo-a works; repo-b returns 403; kill denied for reviewer.
+	// 6. Detail endpoint for repo-a works; repo-b and unknown IDs return uniform 404 (no existence oracle); kill denied for reviewer.
 	detReq := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api/"+infoA.ID, nil)
 	for _, c := range sessCookies {
 		detReq.AddCookie(c)
@@ -217,8 +217,21 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	}
 	recDetB := httptest.NewRecorder()
 	handler.ServeHTTP(recDetB, detBReq)
-	if recDetB.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for repo-b task, got %d", recDetB.Code)
+	if recDetB.Code != http.StatusNotFound {
+		t.Fatalf("expected uniform 404 for cross-project repo-b task, got %d: %s", recDetB.Code, recDetB.Body.String())
+	}
+
+	detUnknownReq := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api/bg-does-not-exist", nil)
+	for _, c := range sessCookies {
+		detUnknownReq.AddCookie(c)
+	}
+	recDetUnknown := httptest.NewRecorder()
+	handler.ServeHTTP(recDetUnknown, detUnknownReq)
+	if recDetUnknown.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown task, got %d", recDetUnknown.Code)
+	}
+	if recDetB.Body.String() != recDetUnknown.Body.String() {
+		t.Fatalf("expected identical response body for cross-project and unknown task IDs, got %q vs %q", recDetB.Body.String(), recDetUnknown.Body.String())
 	}
 
 	killReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/api/"+infoA.ID+"/kill", nil)

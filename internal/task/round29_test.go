@@ -53,8 +53,8 @@ func TestRound29ResolveGitCredentialHostFailsClosedOnUntrustedRemoteOrPushURL(t 
 		}
 	})
 
-	t.Run("all trusted remotes allowed", func(t *testing.T) {
-		repo := writeTestGitConfig(t, "[remote \"origin\"] # comment\n\turl = \"https://github.com/org/repo.git\"\n[remote \"upstream\"]\n\turl = git@github.com:upstream/repo.git\n")
+	t.Run("all trusted same-repo remotes allowed", func(t *testing.T) {
+		repo := writeTestGitConfig(t, "[remote \"origin\"] # comment\n\turl = \"https://github.com/org/repo.git\"\n[remote \"ssh-mirror\"]\n\turl = git@github.com:org/repo.git\n")
 		host, allow := resolveGitCredentialHost(repo, "github.com/org/repo", []string{"push", "origin", "HEAD"}, creds)
 		if !allow || host != "github.com" {
 			t.Fatalf("expected github.com allowed, got host=%q allow=%v", host, allow)
