@@ -26,39 +26,3 @@ func TestRound11_IsGitCommitCommandSkipsOptionValues(t *testing.T) {
 		})
 	}
 }
-
-func TestRound11_ValidateCLIFilePathFlags(t *testing.T) {
-	blocked := []struct {
-		cli  string
-		args []string
-	}{
-		{cli: "git", args: []string{"commit", "-F", "/etc/passwd"}},
-		{cli: "git", args: []string{"commit", "--file=../secret.txt"}},
-		{cli: "gh", args: []string{"issue", "create", "--body-file", "/etc/passwd"}},
-		{cli: "gh", args: []string{"api", "-F", "file=@/etc/passwd"}},
-		{cli: "gh", args: []string{"release", "create", "v1.0", "/etc/passwd"}},
-		{cli: "gh", args: []string{"repo", "clone", "owner/repo", "/tmp/out"}},
-		{cli: "tea", args: []string{"issues", "create", "--body-file", "~/.ssh/id_rsa"}},
-	}
-	for _, tc := range blocked {
-		if err := validateCLIFilePathFlags(tc.cli, tc.args); err == nil {
-			t.Errorf("expected validateCLIFilePathFlags(%q, %v) to fail", tc.cli, tc.args)
-		}
-	}
-
-	allowed := []struct {
-		cli  string
-		args []string
-	}{
-		{cli: "git", args: []string{"commit", "-F", "docs/msg.txt"}},
-		{cli: "gh", args: []string{"issue", "create", "--body-file", "-"}},
-		{cli: "gh", args: []string{"api", "-F", "title=hello"}},
-		{cli: "gh", args: []string{"release", "create", "v1.0", "dist/app.tar.gz"}},
-		{cli: "tea", args: []string{"issues", "create", "--title", "hi"}},
-	}
-	for _, tc := range allowed {
-		if err := validateCLIFilePathFlags(tc.cli, tc.args); err != nil {
-			t.Errorf("expected validateCLIFilePathFlags(%q, %v) to succeed, got: %v", tc.cli, tc.args, err)
-		}
-	}
-}

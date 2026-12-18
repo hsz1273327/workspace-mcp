@@ -212,15 +212,25 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		t.Fatalf("expected [test] check_item without passing test task to fail, got: %v", err)
 	}
 
-	// 3. gh pr create while checkpoints are unchecked -> BLOCKED by PR gate,
+	// 3. pr_create while checkpoints are unchecked -> BLOCKED by PR gate,
 	//    even if the PR body tries to self-exempt via Workflow-Gate-Exempt:.
-	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42\nWorkflow-Gate-Exempt: bypass"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "unchecked") {
-		t.Fatalf("expected gh pr create to be blocked even with Workflow-Gate-Exempt trailer, got: %v", err)
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: ghProj,
+		Title:   "feat",
+		Body:    "Closes #42\nWorkflow-Gate-Exempt: bypass",
+	}); err == nil || !strings.Contains(err.Error(), "unchecked") {
+		t.Fatalf("expected pr_create to be blocked even with Workflow-Gate-Exempt trailer, got: %v", err)
 	}
 
-	// 4. tea pulls create without Closes #N -> BLOCKED by PR gate.
-	if _, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"pulls", "create", "--title", "feat", "--description", "no issue link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
-		t.Fatalf("expected tea pulls create without issue link to be blocked, got: %v", err)
+	// 4. Gitea pr_create without Closes #N -> BLOCKED by PR gate.
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: giteaProj,
+		Title:   "feat",
+		Body:    "no issue link",
+	}); err == nil || !strings.Contains(err.Error(), "must link an issue") {
+		t.Fatalf("expected Gitea pr_create without issue link to be blocked, got: %v", err)
 	}
 
 	// 5. Record real passing bg test task and rev-* task for ghProj.
@@ -269,40 +279,32 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		t.Fatalf("expected [review] check_item to succeed and pass gate, got res=%+v err=%v", chk2, err)
 	}
 
-	// 7. Now gh pr create AND tea pulls merge SUCCEED!
-	if res, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42"}, 5*time.Second); err != nil || res.ExitCode != 0 {
-		t.Fatalf("expected gh pr create to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
+	// 7. Now pr_create (GitHub) AND pr_merge (Gitea) SUCCEED, while pr_merge rebase is permanently blocked!
+	if res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: ghProj,
+		Title:   "feat",
+		Body:    "Closes #42",
+	}); err != nil || res.Action != "pr_create" {
+		t.Fatalf("expected pr_create to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
 	}
-	// Cross-repository --repo / -R overrides (including leading flags and compact -Rother/repo)
-	// MUST be blocked even when local #42 checkpoints are cleared.
-	for _, args := range [][]string{
-		{"pr", "create", "--repo", "other/repo", "--title", "feat", "--body", "Closes #42"},
-		{"-R", "other/repo", "pr", "create", "--title", "feat", "--body", "Closes #42"},
-		{"pr", "create", "-Rother/repo", "--title", "feat", "--body", "Closes #42"},
-		{"pr", "create", "-R", "org/demo", "-R", "other/repo", "--title", "feat", "--body", "Closes #42"},
-	} {
-		if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", args, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cross-repository") {
-			t.Fatalf("expected cross-repository gh %v to be blocked, got: %v", args, err)
-		}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "pr_merge",
+		WorkDir:     ghProj,
+		PRNumber:    1,
+		Body:        "Closes #42",
+		MergeMethod: "rebase",
+	}); err == nil || !strings.Contains(err.Error(), "rebase") {
+		t.Fatalf("expected pr_merge with merge_method=rebase to be permanently blocked, got: %v", err)
 	}
-	// Duplicate `--body` last-wins: `--body "Closes #42" --body "no link"` must NOT bypass PR gate.
-	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #42", "--body", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
-		t.Fatalf("expected duplicate `--body` shadowing not to bypass PR gate, got: %v", err)
-	}
-	// Passing `-h` as the value of `--body` must NOT spoof `--help` to bypass PR gate.
-	if _, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "-h"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
-		t.Fatalf("expected `--body -h` not to bypass PR gate, got: %v", err)
-	}
-	// Leading global flag before `tea pulls create` must still trigger PR gate.
-	if _, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"--login", "gitea.example.com", "pulls", "create", "--title", "feat", "--description", "no link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "must link an issue") {
-		t.Fatalf("expected leading-flag `tea --login mygitea pulls create` to trigger PR gate, got: %v", err)
-	}
-	// Genuine `--help` in flag position is still allowed.
-	if ok, _ := detectPRCreateOrMerge("gh", []string{"pr", "create", "--help"}); ok {
-		t.Fatal("expected genuine `gh pr create --help` not to be treated as a PR mutation")
-	}
-	if res, err := mgr.RunControlCLI(ctx, giteaProj, giteaProj, "tea", []string{"pulls", "merge", "--description", "Closes #42"}, 5*time.Second); err != nil || res.ExitCode != 0 {
-		t.Fatalf("expected tea pulls merge to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
+	if res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "pr_merge",
+		WorkDir:     giteaProj,
+		PRNumber:    1,
+		Body:        "Closes #42",
+		MergeMethod: "squash",
+	}); err != nil || res.Action != "pr_merge" {
+		t.Fatalf("expected Gitea pr_merge to pass gate after checkpoints cleared, res=%+v err=%v", res, err)
 	}
 
 	// 8. Dual-platform create_milestone & create_release (GitHub & Gitea).
@@ -609,7 +611,12 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 	}
 
 	// Default pr_gate_enabled allows PR create when external evidence is present.
-	if res, err := mgr.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #43"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+	if res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: ghProj,
+		Title:   "feat",
+		Body:    "Closes #43",
+	}); err != nil || res.Action != "pr_create" {
 		t.Fatalf("expected default PR gate to allow external evidence, res=%+v err=%v", res, err)
 	}
 
@@ -624,7 +631,12 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 		MaxBGTimeout:       30 * time.Second,
 		ControlCLI:         cpStrict,
 	})
-	if _, err := mgrStrict.RunControlCLI(ctx, ghProj, ghProj, "gh", []string{"pr", "create", "--title", "feat", "--body", "Closes #43"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "require_verified_evidence") {
+	if _, err := mgrStrict.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: ghProj,
+		Title:   "feat",
+		Body:    "Closes #43",
+	}); err == nil || !strings.Contains(err.Error(), "require_verified_evidence") {
 		t.Fatalf("expected strict PR gate to block external evidence, got: %v", err)
 	}
 }

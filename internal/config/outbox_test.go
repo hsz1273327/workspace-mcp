@@ -157,7 +157,7 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 			"          role: developer",
 			"          allow_shared_space_write: true",
 			"          denied_tools:",
-			"            - clone_repo",
+			"            - devcontainer_control",
 			"workspace:",
 			"  root: " + filepath.Join(dir, "workspaces"),
 			"assets:",

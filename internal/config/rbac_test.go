@@ -26,7 +26,7 @@ auth:
             - "https://gemini.google.com/callback"
           role: "developer"
           denied_tools:
-            - "clone_repo"
+            - "devcontainer_control"
         chatgpt-reviewer:
           allowed_redirect_uris:
             - "https://chatgpt.com/connector_platform_oauth_redirect"

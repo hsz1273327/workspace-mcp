@@ -12,26 +12,6 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
-func TestValidateTeaArgs_BlocksConfigFlagEverywhere(t *testing.T) {
-	pol := compileControlCLIPolicy(DefaultControlCLIPolicy())
-
-	blocked := [][]string{
-		{"--config", "/home/workspace/.config/tea/config.yml", "issues", "list"},
-		{"--config=/etc/passwd", "issues", "list"},
-		{"issues", "list", "--config", "/home/workspace/.config/tea/config.yml"},
-		{"issues", "list", "--config=./tea.yml"},
-	}
-	for _, args := range blocked {
-		if err := pol.validateTeaArgsInDir(args, ""); err == nil {
-			t.Errorf("expected tea %v to be blocked, got nil", args)
-		}
-	}
-
-	if err := pol.validateTeaArgsInDir([]string{"issues", "list"}, ""); err != nil {
-		t.Errorf("expected normal tea issues list to pass, got: %v", err)
-	}
-}
-
 func TestExtractCommitMessage_ParsesTrailerFlag(t *testing.T) {
 	msg1 := extractCommitMessage(context.Background(), nil, "", "", nil, []string{"-m", "feat: update api", "--trailer", "Docs-Reviewed: no-change"})
 	if !hasTrailerLine(msg1, "Docs-Reviewed: no-change") {

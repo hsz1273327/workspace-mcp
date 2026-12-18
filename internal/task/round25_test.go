@@ -8,40 +8,6 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
-func TestValidateGitArgs_SubcommandAwareOptionValueAllowlist(t *testing.T) {
-	pol := compileControlCLIPolicy(DefaultControlCLIPolicy())
-
-	blocked := [][]string{
-		{"log", "-m", "--output=/tmp/leak.txt", "-1"},
-		{"show", "-m", "--output=/tmp/leak.txt"},
-		{"diff", "-m", "--output=/tmp/leak.txt"},
-		{"rebase", "-m", "--exec=id", "main"},
-		{"rebase", "-S", "--exec=id", "main"},
-		{"branch", "-m", "--output=/tmp/leak.txt"},
-	}
-	for _, args := range blocked {
-		if err := pol.validateGitArgsInDir(args, ""); err == nil {
-			t.Errorf("expected git %v to be blocked by mandatory denylist, got nil", args)
-		}
-	}
-
-	allowed := [][]string{
-		{"commit", "-m", "--output"},
-		{"commit", "-am", "--git-dir"},
-		{"tag", "-m", "--upload-pack"},
-		{"stash", "push", "-m", "--output"},
-		{"log", "--grep", "--output"},
-		{"log", "-S", "--output"},
-		{"merge", "-m", "--output"},
-		{"branch", "--format", "--output"},
-	}
-	for _, args := range allowed {
-		if err := pol.validateGitArgsInDir(args, ""); err != nil {
-			t.Errorf("expected ergonomic git %v to be allowed, got: %v", args, err)
-		}
-	}
-}
-
 func TestRunRuntimeGC_SkipsDockerDanglingWhenActiveWorkloadPresent(t *testing.T) {
 	wsRoot := t.TempDir()
 	guard, err := security.NewPathGuard(wsRoot, nil)

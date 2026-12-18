@@ -12,34 +12,6 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
-func TestRound32_GHRepoClonePositionalBypassBlocked(t *testing.T) {
-	workDir := t.TempDir()
-
-	blocked := [][]string{
-		{"repo", "clone", "--branch", "main", "https://github.com/o/r.git", "/tmp/outside"},
-		{"repo", "clone", "--depth", "1", "https://github.com/o/r.git", "../../outside"},
-		{"repo", "clone", "https://github.com/o/r.git", "--branch", "main", "/tmp/outside"},
-		{"repo", "clone", "--upstream-remote-name", "up", "o/r", "../escape"},
-		{"repo", "clone", "--unknown-flag", "val", "o/r", "/tmp/outside"},
-		{"gist", "clone", "--unknown-flag", "val", "abc123", "/tmp/outside"},
-	}
-	for _, args := range blocked {
-		if err := validateCLIFilePathFlagsInDir("gh", args, workDir); err == nil {
-			t.Errorf("expected gh %v to be blocked, got nil", args)
-		}
-	}
-
-	allowed := [][]string{
-		{"repo", "clone", "--branch", "main", "https://github.com/o/r.git", "local-subdir"},
-		{"repo", "clone", "--depth", "1", "o/r", "sub/dir"},
-	}
-	for _, args := range allowed {
-		if err := validateCLIFilePathFlagsInDir("gh", args, workDir); err != nil {
-			t.Errorf("expected gh %v to be allowed, got: %v", args, err)
-		}
-	}
-}
-
 func TestRound32_BeginRepoWriteActivitySerializesConcurrentWriters(t *testing.T) {
 	wsRoot := t.TempDir()
 	repoRoot := filepath.Join(wsRoot, "github.com", "org", "repo")

@@ -135,8 +135,8 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) != 16 {
-		t.Fatalf("expected 16 base tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 14 {
+		t.Fatalf("expected 14 base tools, got %d", len(toolsRes.Tools))
 	}
 
 	wsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
@@ -171,19 +171,14 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 
 	if _, err := exec.LookPath("git"); err == nil {
 		cliRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-			Name: "run_control_cli",
+			Name: "git_workflow",
 			Arguments: map[string]any{
 				"work_dir": "github.com/org/sample",
-				"cli":      "git",
-				"args":     []string{"--version"},
+				"action":   "rebase",
 			},
 		})
-		if err != nil {
-			t.Fatalf("CallTool run_control_cli: %v", err)
-		}
-		cliText, ok := cliRes.Content[0].(*sdkmcp.TextContent)
-		if !ok || !strings.Contains(cliText.Text, "git version") {
-			t.Fatalf("unexpected run_control_cli output: %#v", cliRes.Content[0])
+		if err == nil && (cliRes == nil || !cliRes.IsError) {
+			t.Fatalf("expected git_workflow(action=rebase) to be rejected, got: %#v", cliRes)
 		}
 	}
 
@@ -237,17 +232,18 @@ func TestStreamableHTTPEndToEndTools(t *testing.T) {
 		t.Fatalf("unexpected run_bash via alias output: %#v", aliasBashRes.Content[0])
 	}
 
-	// clone_repo (structured URL-free params) must reject existing directory cleanly
+	// git_workflow(action=clone) (structured URL-free params) must reject existing directory cleanly
 	cloneRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name: "clone_repo",
+		Name: "git_workflow",
 		Arguments: map[string]any{
+			"action":   "clone",
 			"provider": "github",
 			"owner":    "org",
 			"repo":     "sample",
 		},
 	})
 	if err == nil && (cloneRes == nil || !cloneRes.IsError) {
-		t.Fatalf("expected clone_repo to reject existing directory, got err=%v res=%+v", err, cloneRes)
+		t.Fatalf("expected git_workflow(action=clone) to reject existing directory, got err=%v res=%+v", err, cloneRes)
 	}
 }
 

@@ -18,9 +18,9 @@ type pendingHeredoc struct {
 // why detectForbiddenShellCLI rejected a script or command.
 func formatForbiddenShellCLIError(toolName, forbidden string) error {
 	if forbidden == "command-substitution" {
-		return fmt.Errorf("dynamic command name via command substitution ($(...) or backticks) is not allowed in %s; invoke the target command directly (or use run_control_cli for gh/tea)", toolName)
+		return fmt.Errorf("dynamic command name via command substitution ($(...) or backticks) is not allowed in %s; invoke the target command directly (or use forge_workflow for gh/tea)", toolName)
 	}
-	return fmt.Errorf("direct invocation of %q is not allowed in %s; use run_control_cli instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
+	return fmt.Errorf("direct invocation of %q is not allowed in %s; use forge_workflow instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
 }
 
 // detectForbiddenShellCLI inspects a shell script or command line and reports whether it

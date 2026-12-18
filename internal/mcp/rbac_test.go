@@ -224,7 +224,7 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 	if !readerToolSet["read_file"] || !readerToolSet["list_workspaces"] {
 		t.Fatalf("expected reader-a to see read_file and list_workspaces, got %v", readerToolSet)
 	}
-	if readerToolSet["run_bash"] || readerToolSet["run_control_cli"] || readerToolSet["clone_repo"] {
+	if readerToolSet["run_bash"] || readerToolSet["apply_patch"] || readerToolSet["start_bg"] {
 		t.Fatalf("expected reader-a NOT to see mutating/execution tools, got %v", readerToolSet)
 	}
 
@@ -236,8 +236,8 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 	for _, tool := range devTools.Tools {
 		devToolSet[tool.Name] = true
 	}
-	if !devToolSet["run_bash"] || !devToolSet["start_bg"] || !devToolSet["run_control_cli"] || !devToolSet["clone_repo"] {
-		t.Fatalf("expected dev-b (unique developer) to see run_bash, start_bg, run_control_cli, and clone_repo, got %v", devToolSet)
+	if !devToolSet["run_bash"] || !devToolSet["start_bg"] || !devToolSet["git_workflow"] || !devToolSet["forge_workflow"] {
+		t.Fatalf("expected dev-b (unique developer) to see run_bash, start_bg, git_workflow, and forge_workflow, got %v", devToolSet)
 	}
 	if devToolSet["devcontainer_control"] {
 		t.Fatalf("expected dev-b NOT to see denied tool devcontainer_control, got %v", devToolSet)
@@ -251,11 +251,23 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 	for _, tool := range revOpenTools.Tools {
 		revOpenToolSet[tool.Name] = true
 	}
-	if !revOpenToolSet["read_file"] || revOpenToolSet["run_bash"] || revOpenToolSet["run_control_cli"] {
+	if !revOpenToolSet["read_file"] || !revOpenToolSet["git_workflow"] || !revOpenToolSet["forge_workflow"] || revOpenToolSet["run_bash"] || revOpenToolSet["apply_patch"] {
 		t.Fatalf("expected reviewer-open to see only read-only tools, got %v", revOpenToolSet)
 	}
 
 	// 2. Fail-closed tools/call enforcement for unauthorized tools
+	if res, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "git_workflow",
+		Arguments: map[string]any{"work_dir": "github.com/org/repo-a", "action": "commit", "message": "test"},
+	}); err == nil && (res == nil || !res.IsError) {
+		t.Fatal("expected reader-a CallTool(git_workflow action=commit) to be rejected")
+	}
+	if res, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "forge_workflow",
+		Arguments: map[string]any{"work_dir": "github.com/org/repo-a", "action": "pr_create", "title": "test", "body": "Closes #1"},
+	}); err == nil && (res == nil || !res.IsError) {
+		t.Fatal("expected reader-a CallTool(forge_workflow action=pr_create) to be rejected")
+	}
 	if _, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
 		Name:      "run_bash",
 		Arguments: map[string]any{"work_dir": "github.com/org/repo-a", "script": "echo hi"},

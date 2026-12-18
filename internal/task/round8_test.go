@@ -2,33 +2,11 @@ package task
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
-
-func TestDetectPRCreateOrMerge_GlobalValueFlags(t *testing.T) {
-	cases := []struct {
-		cli  string
-		args []string
-		want bool
-	}{
-		{"tea", []string{"--config", "/tmp/tea.yml", "pulls", "create", "--title", "fix"}, true},
-		{"tea", []string{"--config", "/tmp/tea.yml", "pr", "merge", "12"}, true},
-		{"gh", []string{"--hostname", "ghe.example.com", "pr", "create", "--title", "fix"}, true},
-		{"gh", []string{"--hostname", "ghe.example.com", "pr", "merge", "12"}, true},
-		{"gh", []string{"--hostname", "ghe.example.com", "pr", "view", "12"}, false},
-		{"tea", []string{"--config", "/tmp/tea.yml", "pulls", "list"}, false},
-	}
-	for _, tc := range cases {
-		got, _ := detectPRCreateOrMerge(tc.cli, tc.args)
-		if got != tc.want {
-			t.Errorf("detectPRCreateOrMerge(%q, %v) = %v, want %v", tc.cli, tc.args, got, tc.want)
-		}
-	}
-}
 
 func TestRenderIssueBody_RejectsMultilineCheckpointText(t *testing.T) {
 	for _, bad := range []string{
@@ -44,36 +22,6 @@ func TestRenderIssueBody_RejectsMultilineCheckpointText(t *testing.T) {
 		})
 		if err == nil {
 			t.Fatalf("expected error for multiline/NUL checkpoint text %q", bad)
-		}
-	}
-}
-
-func TestEvaluateForgePRGate_CrossHostRepoFlagBlocked(t *testing.T) {
-	mgr, proj := newTestManager(t, 4)
-	mgr.controlPolicy.forgeWorkflow.PRGateEnabled = true
-	repoRoot := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
-
-	for _, badRepo := range []string{
-		"evil.example.com/org/demo",
-		"https://github.com/org/demo",
-		"evil.example.com/org/demo.git",
-		"just-one-segment",
-	} {
-		err := mgr.evaluateForgePRGate(context.Background(), repoRoot, repoRoot, proj, "gh", []string{
-			"pr", "create", "--repo", badRepo, "--title", "Closes #1",
-		}, os.Environ())
-		if err == nil || !strings.Contains(err.Error(), "cross-repository") {
-			t.Fatalf("expected cross-repository block for --repo %q, got %v", badRepo, err)
-		}
-	}
-
-	// Same host/owner/repo passes the cross-repo check (will fail later on missing Closes #N, not cross-repo).
-	for _, okRepo := range []string{"org/demo", "github.com/org/demo"} {
-		err := mgr.evaluateForgePRGate(context.Background(), repoRoot, repoRoot, proj, "gh", []string{
-			"pr", "create", "--repo", okRepo, "--title", "no issue link",
-		}, os.Environ())
-		if err == nil || strings.Contains(err.Error(), "cross-repository") {
-			t.Fatalf("expected %q to pass cross-repo check, got %v", okRepo, err)
 		}
 	}
 }

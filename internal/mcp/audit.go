@@ -139,6 +139,7 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 // when rejected by RBAC middleware). It never returns raw paths, URLs, or payloads.
 func resolveAuditProjectFromRawArgs(toolName string, rawArgs json.RawMessage, ws *workspace.Service, tasks *task.Manager, cfg *config.Config) string {
 	var fields struct {
+		Action   string `json:"action"`
 		Project  string `json:"project"`
 		WorkDir  string `json:"work_dir"`
 		Dir      string `json:"dir"`
@@ -156,7 +157,7 @@ func resolveAuditProjectFromRawArgs(toolName string, rawArgs json.RawMessage, ws
 		return ""
 	}
 
-	if toolName == "clone_repo" {
+	if toolName == "git_workflow" && strings.EqualFold(strings.TrimSpace(fields.Action), "clone") {
 		opts := cloneOptionsFromConfig(cfg, task.CloneRepoOptions{
 			URL:      fields.URL,
 			Provider: fields.Provider,
