@@ -63,6 +63,8 @@ func TestControlCLIPolicy_GHandTeaGlobalFlags_R14(t *testing.T) {
 		{"--config=/tmp/tea.yml", "logins"},
 		{"--unknown", "foo", "login"},
 		{"-l", "mygitea", "open", "1"},
+		{"--config", "/tmp/tea.yml", "issues", "list"},
+		{"--config=/tmp/tea.yml", "pulls", "list"},
 	}
 	for _, args := range teaBlocked {
 		if err := pol.validateTeaArgs(args); err == nil {
@@ -71,8 +73,6 @@ func TestControlCLIPolicy_GHandTeaGlobalFlags_R14(t *testing.T) {
 	}
 
 	teaAllowed := [][]string{
-		{"--config", "/tmp/tea.yml", "issues", "list"},
-		{"--config=/tmp/tea.yml", "pulls", "list"},
 		{"-l", "mygitea", "issues", "list"},
 		{"--version"},
 	}

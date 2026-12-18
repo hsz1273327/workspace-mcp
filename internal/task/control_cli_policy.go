@@ -416,6 +416,17 @@ func (p *compiledControlCLIPolicy) validateTeaArgs(args []string) error {
 }
 
 func (p *compiledControlCLIPolicy) validateTeaArgsInDir(args []string, workDir string) error {
+	//Why: Permanently reject `tea --config` anywhere before `--` so callers cannot override
+	// prepareTea's isolated XDG_CONFIG_HOME or point tea at host config files outside the workspace.
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "--" {
+			break
+		}
+		if arg == "--config" || strings.HasPrefix(arg, "--config=") {
+			return errors.New("tea flag --config is permanently denied in run_control_cli to preserve control-plane credential isolation")
+		}
+	}
 	skipNext := false
 	for _, raw := range args {
 		arg := strings.TrimSpace(raw)
@@ -434,7 +445,7 @@ func (p *compiledControlCLIPolicy) validateTeaArgsInDir(args []string, workDir s
 			switch flagName {
 			case "-h", "--help", "-v", "--version":
 				continue
-			case "-l", "--login", "-r", "--repo", "-o", "--output", "--config":
+			case "-l", "--login", "-r", "--repo", "-o", "--output":
 				if !hasEq {
 					skipNext = true
 				}
@@ -528,7 +539,7 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 	forgeLongFileFlags := []string{
 		"--field", "--file", "--body-file", "--notes-file",
 		"--input", "--template", "--description-file", "--output",
-		"--env-file", "--source",
+		"--env-file", "--source", "--config",
 	}
 	forgeShortFileFlags := map[byte]bool{'F': true, 't': true, 'o': true}
 	if cli == "gh" {

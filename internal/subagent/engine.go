@@ -555,9 +555,11 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				}
 			}
 			var prepErr error
+			//Why: Match the review and role-scoped branches by failing closed with SandboxLandlock
+			// so write-capable direct dispatch cannot silently downgrade to unsandboxed execution on Linux.
 			cmd, prepErr = security.PrepareLandlockCommand(ctx, security.LandlockCommandRequest{
 				Config: security.SandboxConfig{
-					Mode:         security.SandboxAuto,
+					Mode:         security.SandboxLandlock,
 					ExtraROPaths: extraRO,
 					ExtraRWPaths: rwDirs,
 				},

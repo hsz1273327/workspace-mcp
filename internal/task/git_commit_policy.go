@@ -674,6 +674,13 @@ func extractCommitMessage(root *os.Root, repoRoot, resolvedDir string, commitArg
 			if content := readCommitMsgFile(root, repoRoot, resolvedDir, arg[2:]); content != "" {
 				parts = append(parts, content)
 			}
+		case arg == "--trailer":
+			if i+1 < len(commitArgs) {
+				parts = append(parts, commitArgs[i+1])
+				i++
+			}
+		case strings.HasPrefix(arg, "--trailer="):
+			parts = append(parts, strings.TrimPrefix(arg, "--trailer="))
 		}
 	}
 	return strings.Join(parts, "\n")
