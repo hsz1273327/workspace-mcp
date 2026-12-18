@@ -798,6 +798,7 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 			"-d": true, "--desc": true, "--filename": true,
 			"-D": true, "--dir": true, "--destination": true,
 			"-a": true, "--add": true, "-r": true, "--remove": true,
+			"--branch": true, "--depth": true, "--upstream-remote-name": true, "-u": true,
 		}
 		var pos []string
 		afterDoubleDash := false
@@ -820,17 +821,25 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 			}
 			pos = append(pos, arg)
 		}
+		//Why: Validate all remaining positionals from pos[2:] (skipping URLs) rather than
+		// only a fixed index like pos[3], so an unrecognized value-taking flag can never
+		// shift a clone destination or asset path past boundary validation.
 		if len(pos) >= 3 && strings.EqualFold(pos[0], "release") && (strings.EqualFold(pos[1], "create") || strings.EqualFold(pos[1], "upload")) {
-			for _, asset := range pos[3:] {
+			for _, asset := range pos[2:] {
 				assetPath, _, _ := strings.Cut(asset, "#")
 				if bad, reason := isOutsideWorkspaceFilePathInDir(assetPath, workDir); bad {
 					return fmt.Errorf("gh release %s asset path %s (%q)", pos[1], reason, assetPath)
 				}
 			}
 		}
-		if len(pos) >= 4 && strings.EqualFold(pos[0], "repo") && strings.EqualFold(pos[1], "clone") {
-			if bad, reason := isOutsideWorkspaceFilePathInDir(pos[3], workDir); bad {
-				return fmt.Errorf("gh repo clone destination %s (%q)", reason, pos[3])
+		if len(pos) >= 3 && strings.EqualFold(pos[0], "repo") && strings.EqualFold(pos[1], "clone") {
+			for _, candidate := range pos[2:] {
+				if strings.Contains(candidate, "://") {
+					continue
+				}
+				if bad, reason := isOutsideWorkspaceFilePathInDir(candidate, workDir); bad {
+					return fmt.Errorf("gh repo clone destination %s (%q)", reason, candidate)
+				}
 			}
 		}
 		if len(pos) >= 3 && strings.EqualFold(pos[0], "gist") && strings.EqualFold(pos[1], "create") {
@@ -840,16 +849,21 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 				}
 			}
 		}
-		if len(pos) >= 4 && strings.EqualFold(pos[0], "gist") && strings.EqualFold(pos[1], "edit") {
-			for _, gistFile := range pos[3:] {
+		if len(pos) >= 3 && strings.EqualFold(pos[0], "gist") && strings.EqualFold(pos[1], "edit") {
+			for _, gistFile := range pos[2:] {
 				if bad, reason := isOutsideWorkspaceFilePathInDir(gistFile, workDir); bad {
 					return fmt.Errorf("gh gist edit file path %s (%q)", reason, gistFile)
 				}
 			}
 		}
-		if len(pos) >= 4 && strings.EqualFold(pos[0], "gist") && strings.EqualFold(pos[1], "clone") {
-			if bad, reason := isOutsideWorkspaceFilePathInDir(pos[3], workDir); bad {
-				return fmt.Errorf("gh gist clone destination %s (%q)", reason, pos[3])
+		if len(pos) >= 3 && strings.EqualFold(pos[0], "gist") && strings.EqualFold(pos[1], "clone") {
+			for _, candidate := range pos[2:] {
+				if strings.Contains(candidate, "://") {
+					continue
+				}
+				if bad, reason := isOutsideWorkspaceFilePathInDir(candidate, workDir); bad {
+					return fmt.Errorf("gh gist clone destination %s (%q)", reason, candidate)
+				}
 			}
 		}
 	}

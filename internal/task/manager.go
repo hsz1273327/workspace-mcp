@@ -122,6 +122,7 @@ type Manager struct {
 	activeLifecycle       map[string]int
 	activeScopedDispatch  map[string]int
 	activeReviewWorktrees map[string]int
+	repoWriteLocks        map[string]*sync.Mutex
 	verifiedEvidence      map[string]struct{}
 	pendingBG             int
 	pendingBGRoots        map[string]int
@@ -640,6 +641,20 @@ func (m *Manager) beginSyncActivity(repoRoot string) (func(), error) {
 	return m.beginSyncActivityWithOptions(repoRoot, false)
 }
 
+func (m *Manager) repoWriteLock(repoRoot string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.repoWriteLocks == nil {
+		m.repoWriteLocks = make(map[string]*sync.Mutex)
+	}
+	lock := m.repoWriteLocks[repoRoot]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		m.repoWriteLocks[repoRoot] = lock
+	}
+	return lock
+}
+
 // BeginRepoWriteActivity atomically checks that no DevContainer lifecycle mutation
 // or role-scoped subagent dispatch is active for the repository containing rawPath,
 // and holds a synchronous activity slot until the returned release callback is invoked.
@@ -656,7 +671,22 @@ func (m *Manager) BeginRepoWriteActivity(rawPath string) (func(), error) {
 		return func() {}, nil
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
-	return m.beginSyncActivity(repoRoot)
+	//Why: Serialize concurrent repo writers (apply_patch, shared_assets import) per
+	// repository so overlapping stage/commit/rollback cycles cannot clobber each other.
+	repoMu := m.repoWriteLock(repoRoot)
+	repoMu.Lock()
+	releaseSync, err := m.beginSyncActivity(repoRoot)
+	if err != nil {
+		repoMu.Unlock()
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			releaseSync()
+			repoMu.Unlock()
+		})
+	}, nil
 }
 
 // BeginScopedDispatch acquires exclusive write-scope coordination for repoRoot so

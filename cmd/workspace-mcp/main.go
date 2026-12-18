@@ -173,11 +173,9 @@ func runServer(configPath string) error {
 		logger.Error("failed to initialize control-plane CLI credentials", "error", credErr)
 		return credErr
 	}
-	cloneAllowedHosts := append([]string(nil), cfg.Workspace.AllowedCloneHosts...)
-	for _, targetHost := range cfg.Workspace.HostAliases {
-		cloneAllowedHosts = append(cloneAllowedHosts, targetHost)
-	}
-	taskMgr.SetAllowedCloneHosts(cloneAllowedHosts...)
+	//Why: Keep explicit allowed_clone_hosts separate from host_aliases so configuring
+	// host_aliases alone does not silently disable default loopback clone allowance.
+	taskMgr.SetAllowedCloneHosts(cfg.Workspace.AllowedCloneHosts...)
 	if controlCreds != nil {
 		taskMgr.SetCredentials(controlCreds)
 		outputProc.AddRedactValues(controlCreds.SecretValues()...)

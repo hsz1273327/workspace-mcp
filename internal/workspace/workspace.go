@@ -840,6 +840,8 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	outBuf.limit = maxGitStatusBytes
 
 	cmd := exec.CommandContext(cmdCtx, "git", gitArgs...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat")
+	configureWorkspaceCmdGroup(cmd)
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
 	err = cmd.Run()

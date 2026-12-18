@@ -343,6 +343,7 @@ func ensureSameGitTopLevel(ctx context.Context, repoRoot, resolvedDir string, cm
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
+	configureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("git commit policy gate: resolve git toplevel for work_dir: %w", err)
@@ -379,6 +380,7 @@ func gitNameOnlyListInDir(ctx context.Context, repoRoot, resolvedDir, cmdDir str
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = cmdDir
 	cmd.Env = cmdEnv
+	configureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -404,6 +406,7 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
 	cmd.Env = cmdEnv
+	configureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err == nil {
 		return strings.TrimSpace(string(out)), nil
@@ -415,6 +418,7 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	revCmd := exec.CommandContext(ctx, "git", revArgs...)
 	revCmd.Dir = repoRoot
 	revCmd.Env = cmdEnv
+	configureProcessGroup(revCmd)
 	revOut, revErr := revCmd.Output()
 	if revErr != nil {
 		return "", revErr
@@ -599,6 +603,7 @@ func (s *gitIndexDocSource) Exists(relPath string) bool {
 	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", ":"+relPath)...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
+	configureProcessGroup(cmd)
 	return cmd.Run() == nil
 }
 
@@ -612,6 +617,7 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "blob", ":"+relPath)...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
+	configureProcessGroup(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, false, err
@@ -836,6 +842,7 @@ func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
 	cmd.Env = cmdEnv
+	configureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
