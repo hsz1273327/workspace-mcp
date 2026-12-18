@@ -584,14 +584,13 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 			Error:               "Too many failed login attempts. Please wait and try again.",
 		})
 	}
-	if s.isIPRateLimited(clientIP) {
+	ipLimited, globalLimited := s.reserveLoginAttempt(clientIP)
+	if ipLimited {
 		renderRateLimited()
 		return
 	}
-	globalLimited := s.isGlobalRateLimited()
 
 	if !verifyPassword(password, s.adminPassword) {
-		s.recordFailedLogin(clientIP)
 		if globalLimited {
 			renderRateLimited()
 			return
@@ -662,7 +661,7 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 		}
 
 		clientIP := s.clientIP(r)
-		if s.isTokenRateLimited(clientIP) {
+		if s.reserveTokenAttempt(clientIP) {
 			w.Header().Set("Retry-After", strconv.Itoa(int(builtinRateLimitWindow.Seconds())))
 			writeOAuthTokenError(w, http.StatusTooManyRequests, "slow_down", "too many failed token requests; try again later")
 			return
@@ -676,7 +675,6 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 
 		clientID, err := s.authenticateTokenClient(r)
 		if err != nil {
-			s.recordFailedTokenReq(clientIP)
 			if s.hasConfidentialClient() {
 				w.Header().Set("WWW-Authenticate", `Basic realm="workspace-mcp"`)
 			}
@@ -689,17 +687,12 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 		case "authorization_code":
 			if s.handleAuthorizationCodeGrant(w, r, clientID) {
 				s.clearFailedTokenReqs(clientIP)
-			} else {
-				s.recordFailedTokenReq(clientIP)
 			}
 		case "refresh_token":
 			if s.handleRefreshTokenGrant(w, r, clientID) {
 				s.clearFailedTokenReqs(clientIP)
-			} else {
-				s.recordFailedTokenReq(clientIP)
 			}
 		default:
-			s.recordFailedTokenReq(clientIP)
 			writeOAuthTokenError(w, http.StatusBadRequest, "unsupported_grant_type", "supported grant types are authorization_code and refresh_token")
 		}
 	})
@@ -1187,6 +1180,36 @@ func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
 	return s.isGlobalRateLimited() || s.isIPRateLimited(ip)
 }
 
+// reserveLoginAttempt atomically checks the per-IP and global sliding windows and
+// reserves a failure slot under s.mu before expensive password verification runs,
+// eliminating concurrent TOCTOU bursts. Successful authentication clears the slot
+// via clearFailedLogins.
+func (s *BuiltinOAuthServer) reserveLoginAttempt(ip string) (ipLimited bool, globalLimited bool) {
+	now := s.nowFunc()
+	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
+	cutoff := now.Add(-builtinRateLimitWindow)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	kept := filterTimestampsAfter(s.failedLogins[ip], cutoff)
+	if len(kept) == 0 {
+		delete(s.failedLogins, ip)
+	} else {
+		s.failedLogins[ip] = kept
+	}
+	if len(kept) >= builtinRateLimitMax {
+		return true, false
+	}
+
+	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, globalCutoff)
+	globalLimited = len(s.globalFailedLogins) >= builtinGlobalRateLimitMax
+	if !globalLimited {
+		s.globalFailedLogins = append(s.globalFailedLogins, now)
+	}
+	recordBoundedIPFailureLocked(s.failedLogins, ip, now, cutoff)
+	return false, globalLimited
+}
+
 func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {
 	now := s.nowFunc()
 	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
@@ -1209,21 +1232,9 @@ func (s *BuiltinOAuthServer) clearFailedLogins(ip string) {
 	s.mu.Unlock()
 }
 
-func (s *BuiltinOAuthServer) isTokenRateLimited(ip string) bool {
-	now := s.nowFunc()
-	cutoff := now.Add(-builtinRateLimitWindow)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	kept := filterTimestampsAfter(s.failedTokenReqs[ip], cutoff)
-	if len(kept) == 0 {
-		delete(s.failedTokenReqs, ip)
-		return false
-	}
-	s.failedTokenReqs[ip] = kept
-	return len(kept) >= builtinTokenRateLimitMax
-}
-
-func (s *BuiltinOAuthServer) recordFailedTokenReq(ip string) {
+// reserveTokenAttempt atomically checks the per-IP token rate limit and reserves a
+// failure slot under s.mu before client/token verification runs.
+func (s *BuiltinOAuthServer) reserveTokenAttempt(ip string) bool {
 	now := s.nowFunc()
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
@@ -1231,7 +1242,17 @@ func (s *BuiltinOAuthServer) recordFailedTokenReq(ip string) {
 	if s.failedTokenReqs == nil {
 		s.failedTokenReqs = make(map[string][]time.Time)
 	}
+	kept := filterTimestampsAfter(s.failedTokenReqs[ip], cutoff)
+	if len(kept) == 0 {
+		delete(s.failedTokenReqs, ip)
+	} else {
+		s.failedTokenReqs[ip] = kept
+	}
+	if len(kept) >= builtinTokenRateLimitMax {
+		return true
+	}
 	recordBoundedIPFailureLocked(s.failedTokenReqs, ip, now, cutoff)
+	return false
 }
 
 func (s *BuiltinOAuthServer) clearFailedTokenReqs(ip string) {

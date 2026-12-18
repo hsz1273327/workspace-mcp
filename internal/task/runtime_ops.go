@@ -353,6 +353,16 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 			}
 
 		case GCScopeDockerDangling:
+			if busy, reason := m.hasActiveDockerWorkload(); busy {
+				res.SkippedActiveLocked++
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: "docker_dangling_images_and_build_cache",
+					Action: "skipped",
+					Detail: reason,
+				})
+				continue
+			}
 			if dryRun {
 				res.Items = append(res.Items, GCItemSummary{
 					Scope:  scope,
@@ -394,6 +404,30 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 	}
 
 	return res, nil
+}
+
+func (m *Manager) hasActiveDockerWorkload() (bool, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n := len(m.activeLifecycle); n > 0 {
+		return true, fmt.Sprintf("skipped while %d DevContainer lifecycle lock(s) are active", n)
+	}
+	if n := len(m.activeScopedDispatch); n > 0 {
+		return true, fmt.Sprintf("skipped while %d scoped subagent dispatch(es) are active", n)
+	}
+	runningBG := m.pendingBG
+	for _, bt := range m.tasks {
+		bt.mu.Lock()
+		isRunning := bt.info.Status == BGStatusRunning
+		bt.mu.Unlock()
+		if isRunning {
+			runningBG++
+		}
+	}
+	if runningBG > 0 {
+		return true, fmt.Sprintf("skipped while %d background task(s) are running", runningBG)
+	}
+	return false, ""
 }
 
 func normalizeGCScopes(raw []string) ([]string, error) {

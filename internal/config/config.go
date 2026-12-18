@@ -1376,7 +1376,7 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	if err := validateAssetsConfig(c.Assets); err != nil {
+	if err := validateAssetsConfig(c.Assets, c.Workspace.Root); err != nil {
 		return err
 	}
 	if err := validatePreviewConfig(c.Preview, c.Auth.OAuth.PublicURL, c.Auth.LocalDevBypass); err != nil {
@@ -1523,7 +1523,7 @@ func pathsOverlap(a, b string) bool {
 	return isWithin(cleanA, cleanB) || isWithin(cleanB, cleanA)
 }
 
-func validateAssetsConfig(a AssetsConfig) error {
+func validateAssetsConfig(a AssetsConfig, workspaceRoot string) error {
 	if a.MaxImportBytes <= 0 {
 		return errors.New("assets.max_import_bytes must be positive")
 	}
@@ -1534,6 +1534,14 @@ func validateAssetsConfig(a AssetsConfig) error {
 	outbox := strings.TrimSpace(a.OutboxDir)
 	if inbox != "" && outbox != "" && pathsOverlap(inbox, outbox) {
 		return errors.New("assets.outbox_dir must be distinct from and non-overlapping with assets.inbox_dir to preserve read-only inbox isolation")
+	}
+	if wsRoot := strings.TrimSpace(workspaceRoot); wsRoot != "" {
+		if inbox != "" && pathsOverlap(inbox, wsRoot) {
+			return errors.New("assets.inbox_dir must not overlap workspace.root to preserve project isolation")
+		}
+		if outbox != "" && pathsOverlap(outbox, wsRoot) {
+			return errors.New("assets.outbox_dir must not overlap workspace.root to preserve project isolation")
+		}
 	}
 
 	syncURL := strings.TrimSpace(a.SyncURL)

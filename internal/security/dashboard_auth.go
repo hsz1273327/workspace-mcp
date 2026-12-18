@@ -28,16 +28,15 @@ type dashboardSessionClaims struct {
 // and the built-in admin password, sharing the per-IP sliding-window brute-force rate limiter.
 func (s *BuiltinOAuthServer) VerifyDashboardLogin(r *http.Request, clientID, password string) (rateLimited bool, ok bool) {
 	ip := s.clientIP(r)
-	if s.isIPRateLimited(ip) {
+	ipLimited, globalLimited := s.reserveLoginAttempt(ip)
+	if ipLimited {
 		return true, false
 	}
-	globalLimited := s.isGlobalRateLimited()
 
 	cid := strings.TrimSpace(clientID)
 	client := s.findClient(cid)
 	passOK := verifyPassword(password, s.adminPassword)
 	if client == nil || !passOK {
-		s.recordFailedLogin(ip)
 		if globalLimited {
 			return true, false
 		}

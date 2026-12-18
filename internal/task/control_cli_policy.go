@@ -727,15 +727,93 @@ func errControlCLINotAllowed(cli string) error {
 	return fmt.Errorf("cli %q is not allowed by execution.control_cli in run_control_cli (use run_bash/start_bg for workspace/container commands instead)", cli)
 }
 
+// gitPostSubcmdOptionConsumesValue reports whether arg (a flag token appearing after
+// subcmd without an inline '=') genuinely consumes the next argument token as its value.
+//
+// Why: A subcommand-agnostic heuristic cannot distinguish short flags whose semantics flip
+// across git subcommands (e.g., -m is value-taking in commit/tag but boolean in log/show/
+// diff/rebase; -S is pickaxe in log/show/diff but optional-attached --gpg-sign in rebase).
+// Using an explicit per-subcommand allowlist guarantees boolean or optional-attached flags
+// can never swallow a following mandatory-denied flag (--output, --exec) while keeping
+// common git workflows ergonomic.
 func gitPostSubcmdOptionConsumesValue(subcmd, arg string) bool {
 	if !strings.HasPrefix(arg, "-") || arg == "-" || strings.Contains(arg, "=") {
 		return false
 	}
-	if subcmd == "commit" && commitOptionConsumesNextArg(arg) {
-		return true
+	switch subcmd {
+	case "commit":
+		return commitOptionConsumesNextArg(arg)
+	case "tag":
+		switch arg {
+		case "-m", "--message", "-F", "--file", "-u", "--local-user",
+			"--cleanup", "--sort", "--format", "--points-at",
+			"--contains", "--no-contains", "--merged", "--no-merged":
+			return true
+		}
+		return false
+	case "notes":
+		switch arg {
+		case "-m", "--message", "-F", "--file", "-C", "--reuse-message",
+			"-c", "--reedit-message", "--ref":
+			return true
+		}
+		return false
+	case "stash":
+		switch arg {
+		case "-m", "--message", "--pathspec-from-file":
+			return true
+		}
+		return false
+	case "log", "rev-list", "shortlog", "whatchanged":
+		switch arg {
+		case "--grep", "--author", "--committer", "--since", "--after",
+			"--until", "--before", "--format", "--pretty", "--date",
+			"-n", "--max-count", "--skip", "-L", "-S", "-G":
+			return true
+		}
+		return false
+	case "show", "diff":
+		switch arg {
+		case "--format", "--pretty", "--date", "-U", "--unified",
+			"-L", "-S", "-G", "--relative", "--src-prefix", "--dst-prefix":
+			return true
+		}
+		return false
+	case "rebase":
+		switch arg {
+		case "--onto", "--strategy", "--strategy-option", "-X", "--empty", "--whitespace":
+			return true
+		}
+		return false
+	case "merge", "cherry-pick", "revert":
+		switch arg {
+		case "-m", "--message", "-F", "--file", "--strategy", "--strategy-option", "-X", "--into-name":
+			return true
+		}
+		return false
+	case "branch":
+		switch arg {
+		case "--sort", "--format", "--contains", "--no-contains",
+			"--merged", "--no-merged", "--points-at", "--set-upstream-to", "-u":
+			return true
+		}
+		return false
+	case "checkout", "switch":
+		switch arg {
+		case "-b", "-B", "-c", "-C", "--orphan", "--conflict":
+			return true
+		}
+		return false
+	case "grep":
+		switch arg {
+		case "-e", "-f", "--max-depth", "-A", "-B", "-C", "--threads":
+			return true
+		}
+		return false
 	}
+	// Fallback for other subcommands: only unambiguous long value-taking text flags.
 	switch arg {
-	case "-m", "--message", "--author", "--date", "--trailer", "--grep", "-S", "-G":
+	case "--message", "--author", "--date", "--trailer", "--grep":
 		return true
 	}
 	return false

@@ -22,7 +22,7 @@ func TestValidateAssetsConfig_RejectsOverlappingInboxOutbox(t *testing.T) {
 		cfg := base
 		cfg.InboxDir = pair[0]
 		cfg.OutboxDir = pair[1]
-		if err := validateAssetsConfig(cfg); err == nil {
+		if err := validateAssetsConfig(cfg, ""); err == nil {
 			t.Errorf("expected overlap error for inbox=%q outbox=%q", pair[0], pair[1])
 		}
 	}
@@ -30,7 +30,7 @@ func TestValidateAssetsConfig_RejectsOverlappingInboxOutbox(t *testing.T) {
 	cfgOK := base
 	cfgOK.InboxDir = "/shared/assets/inbox"
 	cfgOK.OutboxDir = "/shared/assets/outbox"
-	if err := validateAssetsConfig(cfgOK); err != nil {
+	if err := validateAssetsConfig(cfgOK, ""); err != nil {
 		t.Fatalf("expected sibling inbox/outbox to pass, got %v", err)
 	}
 }
@@ -72,7 +72,7 @@ func TestValidateAssetsConfig_RejectsSymlinkOverlap(t *testing.T) {
 		MaxImportBytes: 1024,
 		MaxExportBytes: 1024,
 		SyncTimeout:    Duration{Duration: 5 * time.Second},
-	})
+	}, "")
 	if err == nil {
 		t.Fatal("expected symlinked outbox inside inbox to be rejected")
 	}

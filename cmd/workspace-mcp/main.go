@@ -540,6 +540,14 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 			return nil, fmt.Errorf("preview redis password env var %q is empty", envName)
 		}
 	}
+	var signingSecret []byte
+	if envName := strings.TrimSpace(cfg.Preview.SigningSecretEnv); envName != "" {
+		raw := strings.TrimSpace(os.Getenv(envName))
+		if raw == "" {
+			return nil, fmt.Errorf("preview.signing_secret_env %q is configured but empty or unset", envName)
+		}
+		signingSecret = []byte(raw)
+	}
 
 	store, err := preview.NewRedisStore(preview.RedisOptions{
 		URL:         redisURL,
@@ -561,20 +569,6 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 	publicBase := strings.TrimSpace(cfg.Preview.PublicURL)
 	if publicBase == "" {
 		publicBase = strings.TrimSpace(cfg.Auth.OAuth.PublicURL)
-	}
-
-	var signingSecret []byte
-	if envName := strings.TrimSpace(cfg.Preview.SigningSecretEnv); envName != "" {
-		if raw := os.Getenv(envName); raw != "" {
-			signingSecret = []byte(raw)
-		}
-	}
-	if len(signingSecret) == 0 {
-		if envName := strings.TrimSpace(cfg.Auth.OAuth.Builtin.SigningSecretEnv); envName != "" {
-			if raw := os.Getenv(envName); raw != "" {
-				signingSecret = []byte(raw)
-			}
-		}
 	}
 
 	svc, err := preview.NewService(preview.Options{

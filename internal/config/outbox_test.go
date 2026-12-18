@@ -21,7 +21,7 @@ func TestAssetsOutboxDefaultsAndEnvOverrides(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_USER", "rclone")
 	t.Setenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_PASSWORD_ENV", "RCLONE_PASS")
 	t.Setenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT", "45s")
-	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", dir)
+	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", filepath.Join(dir, "workspaces"))
 	t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
 
 	cfg, err := Load("")
@@ -159,7 +159,7 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 			"          denied_tools:",
 			"            - clone_repo",
 			"workspace:",
-			"  root: " + dir,
+			"  root: " + filepath.Join(dir, "workspaces"),
 			"assets:",
 			"  inbox_dir: " + filepath.Join(dir, "inbox"),
 			"  outbox_dir: " + filepath.Join(dir, "outbox"),
