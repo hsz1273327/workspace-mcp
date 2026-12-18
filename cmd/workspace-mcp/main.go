@@ -131,6 +131,8 @@ func runServer(configPath string) error {
 			AllowedCLIs:               cfg.Execution.ControlCLI.AllowedCLIs,
 			AllowedGitGlobalFlags:     cfg.Execution.ControlCLI.AllowedGitGlobalFlags,
 			AllowedGitSubcommands:     cfg.Execution.ControlCLI.AllowedGitSubcommands,
+			AllowedGHSubcommands:      cfg.Execution.ControlCLI.AllowedGHSubcommands,
+			AllowedTeaSubcommands:     cfg.Execution.ControlCLI.AllowedTeaSubcommands,
 			ExtraDeniedGitFlags:       cfg.Execution.ControlCLI.ExtraDeniedGitFlags,
 			ExtraDeniedGitSubcommands: cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands,
 			GitCommitPolicy:           buildTaskGitCommitPolicy(cfg.Execution.ControlCLI.GitCommitPolicy),

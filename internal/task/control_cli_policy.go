@@ -35,11 +35,34 @@ var DefaultAllowedGitSubcommands = []string{
 	"diff-tree", "diff-index", "diff-files", "merge-base",
 }
 
+// DefaultAllowedGHSubcommands is the default set of safe GitHub CLI subcommands
+// permitted in allowlist mode, blocking host-mutating or credential/local-file
+// subcommands (such as secret, variable, gist, ssh-key, gpg-key, extension) by default.
+// Why: `gh` executes unsandboxed on the control plane with forge credentials; using an
+// explicit subcommand allowlist (matching git) prevents newly added or obscure gh
+// subcommands from exposing unexpected host filesystem or credential access.
+var DefaultAllowedGHSubcommands = []string{
+	"pr", "issue", "release", "run", "workflow",
+	"repo", "api", "label", "project", "status", "search", "auth",
+}
+
+// DefaultAllowedTeaSubcommands is the default set of safe Gitea CLI subcommands
+// permitted in allowlist mode.
+var DefaultAllowedTeaSubcommands = []string{
+	"issues", "issue", "pulls", "pull", "pr",
+	"releases", "release", "repos", "repo",
+	"milestones", "milestone", "labels", "label",
+	"branches", "branch", "comment", "notifications",
+	"orgs", "org", "times", "whoami",
+}
+
 type ControlCLIPolicy struct {
 	PolicyMode                ControlCLIPolicyMode
 	AllowedCLIs               []string
 	AllowedGitGlobalFlags     []string
 	AllowedGitSubcommands     []string
+	AllowedGHSubcommands      []string
+	AllowedTeaSubcommands     []string
 	ExtraDeniedGitFlags       []string
 	ExtraDeniedGitSubcommands []string
 	GitCommitPolicy           GitCommitPolicy
@@ -53,6 +76,8 @@ func DefaultControlCLIPolicy() ControlCLIPolicy {
 		AllowedCLIs:           []string{"gh", "tea", "git"},
 		AllowedGitGlobalFlags: []string{"--no-pager", "-P", "--version", "-v", "--help", "-h"},
 		AllowedGitSubcommands: append([]string(nil), DefaultAllowedGitSubcommands...),
+		AllowedGHSubcommands:  append([]string(nil), DefaultAllowedGHSubcommands...),
+		AllowedTeaSubcommands: append([]string(nil), DefaultAllowedTeaSubcommands...),
 	}
 }
 
@@ -61,6 +86,8 @@ type compiledControlCLIPolicy struct {
 	allowedCLIs           map[string]struct{}
 	allowedGitGlobalFlags map[string]struct{}
 	allowedGitSubcommands map[string]struct{}
+	allowedGHSubcommands  map[string]struct{}
+	allowedTeaSubcommands map[string]struct{}
 	extraDeniedGitFlags   []string
 	deniedGitSubcommands  map[string]struct{}
 	gitCommitPolicy       GitCommitPolicy
@@ -142,6 +169,28 @@ func compileControlCLIPolicy(p ControlCLIPolicy) *compiledControlCLIPolicy {
 		}
 	}
 
+	rawGHSubcmds := p.AllowedGHSubcommands
+	if len(rawGHSubcmds) == 0 {
+		rawGHSubcmds = def.AllowedGHSubcommands
+	}
+	allowedGHSubcmds := make(map[string]struct{}, len(rawGHSubcmds))
+	for _, sc := range rawGHSubcmds {
+		if trimmed := strings.ToLower(strings.TrimSpace(sc)); trimmed != "" {
+			allowedGHSubcmds[trimmed] = struct{}{}
+		}
+	}
+
+	rawTeaSubcmds := p.AllowedTeaSubcommands
+	if len(rawTeaSubcmds) == 0 {
+		rawTeaSubcmds = def.AllowedTeaSubcommands
+	}
+	allowedTeaSubcmds := make(map[string]struct{}, len(rawTeaSubcmds))
+	for _, sc := range rawTeaSubcmds {
+		if trimmed := strings.ToLower(strings.TrimSpace(sc)); trimmed != "" {
+			allowedTeaSubcmds[trimmed] = struct{}{}
+		}
+	}
+
 	deniedSubcmds := make(map[string]struct{}, len(mandatoryDeniedGitSubcmds)+len(p.ExtraDeniedGitSubcommands))
 	for _, sc := range mandatoryDeniedGitSubcmds {
 		deniedSubcmds[sc] = struct{}{}
@@ -157,6 +206,8 @@ func compileControlCLIPolicy(p ControlCLIPolicy) *compiledControlCLIPolicy {
 		allowedCLIs:           allowedCLIs,
 		allowedGitGlobalFlags: allowedFlags,
 		allowedGitSubcommands: allowedSubcmds,
+		allowedGHSubcommands:  allowedGHSubcmds,
+		allowedTeaSubcommands: allowedTeaSubcmds,
 		extraDeniedGitFlags:   extraDeniedFlags,
 		deniedGitSubcommands:  deniedSubcmds,
 		gitCommitPolicy:       p.GitCommitPolicy,
@@ -351,8 +402,16 @@ func (p *compiledControlCLIPolicy) validateGHArgsInDir(args []string, workDir st
 	if reason, denied := mandatoryDeniedGHSubcmds[cmd1]; denied {
 		return fmt.Errorf("gh subcommand %q is permanently denied in run_control_cli (%s)", cmd1, reason)
 	}
+	if p.mode == ControlCLIPolicyAllowlist {
+		if _, ok := p.allowedGHSubcommands[cmd1]; !ok {
+			return fmt.Errorf("gh subcommand %q is not permitted by execution.control_cli allowlist (configure execution.control_cli.allowed_gh_subcommands if needed)", cmd1)
+		}
+	}
 	if cmd1 == "repo" && len(positionals) >= 2 && positionals[1] == "clone" && dashIdx >= 0 {
 		return errors.New("gh repo clone '--' git-flag passthrough is not permitted in run_control_cli")
+	}
+	if cmd1 == "gist" && len(positionals) >= 2 && positionals[1] == "clone" && dashIdx >= 0 {
+		return errors.New("gh gist clone '--' git-flag passthrough is not permitted in run_control_cli")
 	}
 	if cmd1 == "auth" {
 		if len(positionals) >= 2 && positionals[1] != "status" {
@@ -458,6 +517,11 @@ func (p *compiledControlCLIPolicy) validateTeaArgsInDir(args []string, workDir s
 		if reason, denied := mandatoryDeniedTeaSubcmds[cmd1]; denied {
 			return fmt.Errorf("tea subcommand %q is permanently denied in run_control_cli (%s)", cmd1, reason)
 		}
+		if p.mode == ControlCLIPolicyAllowlist {
+			if _, ok := p.allowedTeaSubcommands[cmd1]; !ok {
+				return fmt.Errorf("tea subcommand %q is not permitted by execution.control_cli allowlist (configure execution.control_cli.allowed_tea_subcommands if needed)", cmd1)
+			}
+		}
 		break
 	}
 	if err := validateCLIFilePathFlagsInDir("tea", args, workDir); err != nil {
@@ -527,6 +591,37 @@ func validateCLIFilePathFlags(cli string, args []string) error {
 	return validateCLIFilePathFlagsInDir(cli, args, "")
 }
 
+// ghFirstSubcommand extracts the top-level gh subcommand while skipping values of
+// allowed value-taking global flags (-R/--repo, -H/--hostname).
+// Why: A naive scan that stops at the first non-flag token mistakes the value of
+// `-R org/repo` for the subcommand, causing subcommand-specific short-flag checks
+// (such as `secret`/`variable` `-f`) to be bypassed.
+func ghFirstSubcommand(args []string) string {
+	skipNext := false
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "--" {
+			return ""
+		}
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if arg == "" {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			flagName, _, hasEq := strings.Cut(arg, "=")
+			if !hasEq && (flagName == "-R" || flagName == "--repo" || flagName == "-H" || flagName == "--hostname") {
+				skipNext = true
+			}
+			continue
+		}
+		return strings.ToLower(arg)
+	}
+	return ""
+}
+
 func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) error {
 	checkVal := func(flagName, val string) error {
 		if bad, reason := isOutsideWorkspaceFilePathInDir(val, workDir); bad {
@@ -540,21 +635,13 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 		"--field", "--file", "--body-file", "--notes-file",
 		"--input", "--template", "--description-file", "--output",
 		"--env-file", "--source", "--config",
+		"--dir", "--destination",
 	}
-	forgeShortFileFlags := map[byte]bool{'F': true, 't': true, 'o': true}
+	forgeShortFileFlags := map[byte]bool{'F': true, 't': true, 'o': true, 'D': true}
 	if cli == "gh" {
-		for _, a := range args {
-			if a == "--" {
-				break
-			}
-			if strings.HasPrefix(a, "-") {
-				continue
-			}
-			firstPos := strings.ToLower(strings.TrimSpace(a))
-			if firstPos == "secret" || firstPos == "variable" {
-				forgeShortFileFlags['f'] = true
-			}
-			break
+		firstPos := ghFirstSubcommand(args)
+		if firstPos == "secret" || firstPos == "variable" {
+			forgeShortFileFlags['f'] = true
 		}
 	}
 
@@ -650,6 +737,7 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 			"--config": true, "-X": true, "--method": true, "--header": true,
 			"-q": true, "--jq": true, "--cache": true, "--preview": true,
 			"-d": true, "--desc": true, "--filename": true,
+			"-D": true, "--dir": true, "--destination": true,
 		}
 		var pos []string
 		afterDoubleDash := false
@@ -697,6 +785,11 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 				if bad, reason := isOutsideWorkspaceFilePathInDir(gistFile, workDir); bad {
 					return fmt.Errorf("gh gist edit file path %s (%q)", reason, gistFile)
 				}
+			}
+		}
+		if len(pos) >= 4 && strings.EqualFold(pos[0], "gist") && strings.EqualFold(pos[1], "clone") {
+			if bad, reason := isOutsideWorkspaceFilePathInDir(pos[3], workDir); bad {
+				return fmt.Errorf("gh gist clone destination %s (%q)", reason, pos[3])
 			}
 		}
 	}

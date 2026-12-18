@@ -189,6 +189,16 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 		return fmt.Errorf("git commit policy gate blocked commit: --pathspec-from-file and --pathspec-file-nul are not allowed when commit policy is enforced")
 	}
 
+	// 0. Ensure resolvedDir belongs to the canonical repository root (not a nested git repo).
+	// Why: RunControlCLI executes `git commit` in resolvedDir while policy commands inspect
+	// canonical repoRoot; rejecting nested repositories prevents committing in an inner repo
+	// while the outer repo's empty index bypasses branch/doc/public-surface gates.
+	if resolvedDir != "" && resolvedDir != repoRoot {
+		if err := ensureSameGitTopLevel(ctx, repoRoot, resolvedDir, cmdEnv); err != nil {
+			return err
+		}
+	}
+
 	// 1. Collect staged files (and tracked modified files when -a/--all is passed).
 	stagedFiles, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 	if err != nil {
@@ -311,7 +321,7 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 			}
 		}
 		if len(publicTouched) > 0 && !hasDocChange {
-			commitMsg := extractCommitMessage(root, repoRoot, resolvedDir, commitArgs)
+			commitMsg := extractCommitMessage(ctx, root, repoRoot, resolvedDir, cmdEnv, commitArgs)
 			if !hasTrailerLine(commitMsg, eff.docsReviewedTrailer) {
 				return fmt.Errorf(
 					"git commit policy gate blocked commit: staged public-surface files (%s) have no matching documentation/example-config changes; either stage aligned docs or include trailer %q in the commit message",
@@ -322,6 +332,35 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 		}
 	}
 
+	return nil
+}
+
+func ensureSameGitTopLevel(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) error {
+	args := make([]string, 0, 16)
+	args = append(args, security.SafeGitArgs(true)...)
+	args = append(args, "-c", "safe.directory="+repoRoot, "-c", "safe.directory="+resolvedDir)
+	args = append(args, "rev-parse", "--show-toplevel")
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = resolvedDir
+	cmd.Env = cmdEnv
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("git commit policy gate: resolve git toplevel for work_dir: %w", err)
+	}
+	top := filepath.Clean(strings.TrimSpace(string(out)))
+	canonRoot := filepath.Clean(repoRoot)
+	if evalTop, err := filepath.EvalSymlinks(top); err == nil {
+		top = evalTop
+	}
+	if evalRoot, err := filepath.EvalSymlinks(canonRoot); err == nil {
+		canonRoot = evalRoot
+	}
+	if top != canonRoot {
+		return fmt.Errorf(
+			"git commit policy gate blocked commit: work_dir belongs to a nested git repository (%s) outside canonical repository root; commit policy only permits commits against the canonical workspace repository",
+			top,
+		)
+	}
 	return nil
 }
 
@@ -642,7 +681,7 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 	return broken, nil
 }
 
-func extractCommitMessage(root *os.Root, repoRoot, resolvedDir string, commitArgs []string) string {
+func extractCommitMessage(ctx context.Context, root *os.Root, repoRoot, resolvedDir string, cmdEnv, commitArgs []string) string {
 	var parts []string
 	for i := 0; i < len(commitArgs); i++ {
 		arg := commitArgs[i]
@@ -674,6 +713,44 @@ func extractCommitMessage(root *os.Root, repoRoot, resolvedDir string, commitArg
 			if content := readCommitMsgFile(root, repoRoot, resolvedDir, arg[2:]); content != "" {
 				parts = append(parts, content)
 			}
+		case arg == "-t" || arg == "--template":
+			if i+1 < len(commitArgs) {
+				if content := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); content != "" {
+					parts = append(parts, content)
+				}
+				i++
+			}
+		case strings.HasPrefix(arg, "--template="):
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, strings.TrimPrefix(arg, "--template=")); content != "" {
+				parts = append(parts, content)
+			}
+		case strings.HasPrefix(arg, "-t") && len(arg) > 2:
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, arg[2:]); content != "" {
+				parts = append(parts, content)
+			}
+		case arg == "-C" || arg == "--reuse-message" || arg == "-c" || arg == "--reedit-message":
+			if i+1 < len(commitArgs) {
+				if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, commitArgs[i+1]); content != "" {
+					parts = append(parts, content)
+				}
+				i++
+			}
+		case strings.HasPrefix(arg, "--reuse-message="):
+			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, strings.TrimPrefix(arg, "--reuse-message=")); content != "" {
+				parts = append(parts, content)
+			}
+		case strings.HasPrefix(arg, "--reedit-message="):
+			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, strings.TrimPrefix(arg, "--reedit-message=")); content != "" {
+				parts = append(parts, content)
+			}
+		case strings.HasPrefix(arg, "-C") && len(arg) > 2:
+			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, arg[2:]); content != "" {
+				parts = append(parts, content)
+			}
+		case strings.HasPrefix(arg, "-c") && len(arg) > 2:
+			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, arg[2:]); content != "" {
+				parts = append(parts, content)
+			}
 		case arg == "--trailer":
 			if i+1 < len(commitArgs) {
 				parts = append(parts, commitArgs[i+1])
@@ -684,6 +761,27 @@ func extractCommitMessage(root *os.Root, repoRoot, resolvedDir string, commitArg
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return ""
+	}
+	args := append([]string{}, security.SafeGitArgs(true)...)
+	args = append(args, "-c", "safe.directory="+repoRoot)
+	if resolvedDir != "" && resolvedDir != repoRoot {
+		args = append(args, "-c", "safe.directory="+resolvedDir)
+	}
+	args = append(args, "log", "-1", "--format=%B", trimmed, "--")
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = repoRoot
+	cmd.Env = cmdEnv
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return string(out)
 }
 
 func readCommitMsgFile(root *os.Root, repoRoot, resolvedDir, filePath string) string {

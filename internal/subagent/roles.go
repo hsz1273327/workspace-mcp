@@ -25,10 +25,16 @@ var maxSnapshotFiles = 20000
 // captured files in a single WorkspaceSnapshot (var for unit tests).
 var maxSnapshotTotalBytes int64 = 128 * 1024 * 1024 // 128 MiB
 
+// maxSkippedDirContentBytes and maxSkippedDirContentFiles bound streaming SHA-256
+// hashing of skipped directories (.git/objects, vendor, node_modules, .venv).
+// Var for unit tests.
+var (
+	maxSkippedDirContentBytes int64 = 64 * 1024 * 1024 // 64 MiB streaming content-hash budget per skipped dir
+	maxSkippedDirContentFiles       = 20000            // max regular files content-hashed per skipped dir
+)
+
 const (
-	maxSnapshotFileBytes      = 5 * 1024 * 1024 // 5 MiB per file for rollback snapshot
-	maxSkippedDirContentBytes = 4 * 1024 * 1024 // 4 MiB content-hash budget per skipped dir
-	maxSkippedDirContentFiles = 500             // max regular files content-hashed per skipped dir
+	maxSnapshotFileBytes = 5 * 1024 * 1024 // 5 MiB per file for rollback snapshot
 )
 
 var snapshotSkipDirs = map[string]struct{}{
@@ -454,13 +460,30 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string) ([32]byte, error
 				continue
 			}
 			_, _ = fmt.Fprintf(h, "F:%o:%d:%d\x00", info.Mode(), info.Size(), info.ModTime().UnixNano())
-			if info.Mode().IsRegular() && filesHashed < maxSkippedDirContentFiles && bytesHashed+info.Size() <= maxSkippedDirContentBytes {
-				if f, openErr := root.Open(child); openErr == nil {
-					n, _ := io.Copy(h, io.LimitReader(f, info.Size()+1))
-					_ = f.Close()
-					bytesHashed += n
-					filesHashed++
+			if info.Mode().IsRegular() {
+				// Why: Never silently downgrade skipped-dir integrity verification to metadata-only
+				// (mode/size/mtime), because when direct-mode Landlock falls back to repoRoot for
+				// wildcard globs, a same-size/same-mtime rewrite could bypass EnforceWritePolicy.
+				if filesHashed >= maxSkippedDirContentFiles || bytesHashed+info.Size() > maxSkippedDirContentBytes {
+					return fmt.Errorf(
+						"skipped directory %q exceeds content-hash snapshot budget (%d files / %d bytes); refusing metadata-only verification",
+						relDir, maxSkippedDirContentFiles, maxSkippedDirContentBytes,
+					)
 				}
+				f, openErr := root.Open(child)
+				if openErr != nil {
+					return fmt.Errorf("hash skipped file %q: %w", child, openErr)
+				}
+				n, copyErr := io.Copy(h, io.LimitReader(f, info.Size()+1))
+				_ = f.Close()
+				if copyErr != nil {
+					return fmt.Errorf("read skipped file %q: %w", child, copyErr)
+				}
+				if n > info.Size() || bytesHashed+n > maxSkippedDirContentBytes {
+					return fmt.Errorf("skipped file %q exceeded expected size/budget during hashing", child)
+				}
+				bytesHashed += n
+				filesHashed++
 			}
 		}
 		return nil
