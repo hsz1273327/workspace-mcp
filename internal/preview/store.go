@@ -21,6 +21,7 @@ const (
 	defaultDialTimeout = 5 * time.Second
 	defaultIOTimeout   = 30 * time.Second
 	maxMetaHeaderBytes = 64 * 1024
+	maxRESPLineBytes   = 64 * 1024
 	maxBulkReplyBytes  = 256 * 1024 * 1024
 )
 
@@ -45,25 +46,27 @@ type Store interface {
 
 // RedisOptions configures a zero-dependency RESP2 Redis/Valkey store.
 type RedisOptions struct {
-	URL         string
-	Password    string
-	KeyPrefix   string
-	DialTimeout time.Duration
-	IOTimeout   time.Duration
+	URL               string
+	Password          string
+	KeyPrefix         string
+	DialTimeout       time.Duration
+	IOTimeout         time.Duration
+	MaxBulkReplyBytes int64
 }
 
 // RedisStore implements Store over raw TCP/TLS using the standard RESP2 protocol,
 // compatible with Redis, Valkey, Dragonfly, and KeyDB without external dependencies.
 type RedisStore struct {
-	addr        string
-	useTLS      bool
-	serverName  string
-	username    string
-	password    string
-	db          int
-	keyPrefix   string
-	dialTimeout time.Duration
-	ioTimeout   time.Duration
+	addr         string
+	useTLS       bool
+	serverName   string
+	username     string
+	password     string
+	db           int
+	keyPrefix    string
+	dialTimeout  time.Duration
+	ioTimeout    time.Duration
+	maxBulkBytes int64
 }
 
 // NewRedisStore parses opts.URL (redis:// or rediss://) and returns a ready-to-use RedisStore.
@@ -127,17 +130,22 @@ func NewRedisStore(opts RedisOptions) (*RedisStore, error) {
 	if ioTimeout <= 0 {
 		ioTimeout = defaultIOTimeout
 	}
+	maxBulk := opts.MaxBulkReplyBytes
+	if maxBulk <= 0 || maxBulk > maxBulkReplyBytes {
+		maxBulk = maxBulkReplyBytes
+	}
 
 	return &RedisStore{
-		addr:        net.JoinHostPort(host, port),
-		useTLS:      useTLS,
-		serverName:  host,
-		username:    username,
-		password:    password,
-		db:          db,
-		keyPrefix:   prefix,
-		dialTimeout: dialTimeout,
-		ioTimeout:   ioTimeout,
+		addr:         net.JoinHostPort(host, port),
+		useTLS:       useTLS,
+		serverName:   host,
+		username:     username,
+		password:     password,
+		db:           db,
+		keyPrefix:    prefix,
+		dialTimeout:  dialTimeout,
+		ioTimeout:    ioTimeout,
+		maxBulkBytes: maxBulk,
 	}, nil
 }
 
@@ -301,7 +309,7 @@ func (s *RedisStore) execCommandBytes(conn net.Conn, r *bufio.Reader, args ...[]
 	if err := writeRESPCommand(conn, args...); err != nil {
 		return nil, false, err
 	}
-	return readRESPReply(r)
+	return readRESPReplyWithCap(r, s.maxBulkBytes)
 }
 
 func writeRESPCommand(w io.Writer, args ...[]byte) error {
@@ -323,7 +331,11 @@ func writeRESPCommand(w io.Writer, args ...[]byte) error {
 	return bw.Flush()
 }
 
-func readRESPReply(r *bufio.Reader) ([]byte, bool, error) {
+func readRESPReplyWithCap(r *bufio.Reader, maxBulk int64) ([]byte, bool, error) {
+	if maxBulk <= 0 {
+		maxBulk = maxBulkReplyBytes
+	}
+
 	line, err := readRESPLine(r)
 	if err != nil {
 		return nil, false, err
@@ -347,8 +359,8 @@ func readRESPReply(r *bufio.Reader) ([]byte, bool, error) {
 		if length < 0 {
 			return nil, false, nil
 		}
-		if length > maxBulkReplyBytes {
-			return nil, false, fmt.Errorf("RESP bulk reply length %d exceeds safety cap %d", length, maxBulkReplyBytes)
+		if int64(length) > maxBulk {
+			return nil, false, fmt.Errorf("RESP bulk reply length %d exceeds safety cap %d", length, maxBulk)
 		}
 		buf := make([]byte, length+2)
 		if _, err := io.ReadFull(r, buf); err != nil {
@@ -363,11 +375,25 @@ func readRESPReply(r *bufio.Reader) ([]byte, bool, error) {
 	}
 }
 
+// Why: bufio.Reader.ReadString('\n') allocates without bound on a newline-free stream;
+// bounding RESP header lines via ReadSlice prevents memory exhaustion from a corrupt peer.
 func readRESPLine(r *bufio.Reader) (string, error) {
-	line, err := r.ReadString('\n')
-	if err != nil {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxRESPLineBytes {
+			return "", fmt.Errorf("RESP line exceeds safety cap of %d bytes", maxRESPLineBytes)
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
 		return "", err
 	}
+	line := string(buf)
 	if !strings.HasSuffix(line, "\r\n") {
 		return "", errors.New("malformed RESP line ending")
 	}

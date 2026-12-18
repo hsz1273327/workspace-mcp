@@ -93,6 +93,7 @@ type BGTaskInfo struct {
 	StartedAt   time.Time    `json:"started_at"`
 	FinishedAt  *time.Time   `json:"finished_at,omitempty"`
 	LogPath     string       `json:"log_path,omitempty"`
+	SessionID   string       `json:"session_id,omitempty"`
 	RuntimeMode runtime.Mode `json:"runtime_mode"`
 }
 
@@ -117,6 +118,7 @@ type Manager struct {
 	mu                    sync.Mutex
 	tasks                 map[string]*bgTask
 	activeSync            map[string]int
+	activeSyncLogs        map[string]struct{}
 	activeLifecycle       map[string]int
 	activeScopedDispatch  map[string]int
 	activeReviewWorktrees map[string]int
@@ -433,6 +435,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		controlPolicy:         compileControlCLIPolicy(limits.ControlCLI),
 		tasks:                 make(map[string]*bgTask),
 		activeSync:            make(map[string]int),
+		activeSyncLogs:        make(map[string]struct{}),
 		activeLifecycle:       make(map[string]int),
 		activeScopedDispatch:  make(map[string]int),
 		activeReviewWorktrees: make(map[string]int),
@@ -1503,6 +1506,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	bt.buf.Flush()
 
 	outputTail := string(bt.buf.Tail(notifyTailBytes))
+	var trustedSessionID string
 	if bt.formatSummary != nil {
 		rawOut := bt.buf.Bytes()
 		if bt.buf.Truncated() && logPath != "" {
@@ -1515,6 +1519,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			}
 		}
 		if summary := strings.TrimSpace(bt.formatSummary(rawOut)); summary != "" {
+			trustedSessionID = extractTrustedSummarySessionID(summary)
 			// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
 			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
 			bt.buf.Flush()
@@ -1534,6 +1539,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	bt.info.ExitCode = exitCode
 	bt.info.FinishedAt = &now
 	bt.info.Status = finalStatus
+	if trustedSessionID != "" {
+		bt.info.SessionID = trustedSessionID
+	}
 	snap := bt.info
 	bt.mu.Unlock()
 
@@ -1640,16 +1648,15 @@ func (m *Manager) pruneFinishedLocked() {
 	}
 }
 
-// CleanExpiredLogs removes task log files in task_log_dir older than TaskLogRetention,
-// preserving any logs currently written by active background tasks.
-func (m *Manager) CleanExpiredLogs(now time.Time) int {
-	logDir := m.output.LogDir()
-	if logDir == "" || m.limits.TaskLogRetention <= 0 {
-		return 0
-	}
-
+// activeLogPaths returns the set of task log file paths currently written by
+// either running background tasks or in-flight spilled synchronous commands.
+// Why: Sync commands that spill >4 MiB to disk write to task_log_dir too; both
+// CleanExpiredLogs and RunRuntimeGC(GCScopeExpiredLogs) must exempt them alongside
+// active background task logs so GC cannot delete an in-flight sync log.
+func (m *Manager) activeLogPaths() map[string]struct{} {
 	activeLogs := make(map[string]struct{})
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, bt := range m.tasks {
 		bt.mu.Lock()
 		if bt.info.Status == BGStatusRunning && bt.info.LogPath != "" {
@@ -1657,7 +1664,39 @@ func (m *Manager) CleanExpiredLogs(now time.Time) int {
 		}
 		bt.mu.Unlock()
 	}
-	m.mu.Unlock()
+	for p := range m.activeSyncLogs {
+		activeLogs[p] = struct{}{}
+	}
+	return activeLogs
+}
+
+// extractTrustedSummarySessionID parses "Session ID: <id>" strictly from the
+// trusted metadata header of a subagent summary, stopping before "Final Output:".
+// Why: Scanning the full rendered log with strings.LastIndex("Session ID: ") allowed
+// untrusted subagent output after "Final Output:" to spoof the dashboard session_id.
+func extractTrustedSummarySessionID(summary string) string {
+	const prefix = "Session ID: "
+	for _, rawLine := range strings.Split(summary, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "Final Output:" || strings.HasPrefix(line, "Final Output:") {
+			break
+		}
+		if strings.HasPrefix(line, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		}
+	}
+	return ""
+}
+
+// CleanExpiredLogs removes task log files in task_log_dir older than TaskLogRetention,
+// preserving any logs currently written by active background tasks or spilled sync commands.
+func (m *Manager) CleanExpiredLogs(now time.Time) int {
+	logDir := m.output.LogDir()
+	if logDir == "" || m.limits.TaskLogRetention <= 0 {
+		return 0
+	}
+
+	activeLogs := m.activeLogPaths()
 
 	entries, err := os.ReadDir(logDir)
 	if err != nil {
@@ -2354,7 +2393,17 @@ func (m *Manager) newSyncOutputBufferWithLimit(taskID string, creds *ControlCred
 	buf := newLockedBufferWithRedactor(maxBytes, nil, redactFn, overlap)
 	if m.output != nil && m.output.LogDir() != "" {
 		buf.onSpill = func() (*os.File, string, error) {
-			return m.output.OpenTaskLog(taskID)
+			f, path, err := m.output.OpenTaskLog(taskID)
+			if err != nil {
+				return nil, "", err
+			}
+			m.mu.Lock()
+			if m.activeSyncLogs == nil {
+				m.activeSyncLogs = make(map[string]struct{})
+			}
+			m.activeSyncLogs[path] = struct{}{}
+			m.mu.Unlock()
+			return f, path, nil
 		}
 	}
 	return buf
@@ -2363,6 +2412,11 @@ func (m *Manager) newSyncOutputBufferWithLimit(taskID string, creds *ControlCred
 func (m *Manager) finalizeSyncOutput(taskID string, buf *lockedBuffer) (inline string, truncated bool, logPath string, err error) {
 	_ = buf.Close()
 	if spilled := buf.SpilledPath(); spilled != "" {
+		defer func() {
+			m.mu.Lock()
+			delete(m.activeSyncLogs, spilled)
+			m.mu.Unlock()
+		}()
 		inline, truncated, err = m.output.FormatSpilledLog(spilled, buf.TotalLen())
 		return inline, truncated, spilled, err
 	}

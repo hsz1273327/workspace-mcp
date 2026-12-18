@@ -201,7 +201,7 @@ type BGTaskInput struct {
 	Offset         int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from (for action=wait)"`
 	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768, for action=wait)"`
 	WaitTimeoutSec *int   `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion (for action=wait): 0 for immediate non-blocking poll, omitted uses server default (default 25s), clamped to server/per-client max_bg_wait_timeout (default 60s)"`
-	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false, for action=wait)"`
+	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false, for action=wait; set true for offset-consistent streaming when ANSI/CR sequences may span chunk boundaries)"`
 }
 
 // RuntimeOpsInput is the input schema for runtime_ops.
@@ -349,7 +349,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Path); err != nil {
 			return nil, nil, err
 		}
-		res, err := deps.Workspace.ReadFile(in.Path, in.StartLine, in.MaxLines)
+		res, err := deps.Workspace.ReadFileContext(ctx, in.Path, in.StartLine, in.MaxLines)
 		if err != nil {
 			return nil, nil, err
 		}

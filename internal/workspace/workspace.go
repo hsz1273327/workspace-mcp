@@ -384,6 +384,18 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 
 // ReadFile reads a bounded line range from a file within the workspace root.
 func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileResult, error) {
+	return s.ReadFileContext(context.Background(), target, startLine, maxLines)
+}
+
+// ReadFileContext reads a bounded line range from a file within the workspace root,
+// checking ctx cancellation periodically while scanning up to maxReadSourceFileBytes.
+func (s *Service) ReadFileContext(ctx context.Context, target string, startLine, maxLines int) (*ReadFileResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if startLine <= 0 {
 		startLine = 1
 	}
@@ -426,6 +438,11 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 	writtenBytes := 0
 
 	for {
+		if totalLines&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		rawLine, readErr := reader.ReadBytes('\n')
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return nil, fmt.Errorf("scan file %q: %w", target, readErr)

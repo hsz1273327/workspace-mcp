@@ -549,12 +549,19 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 		signingSecret = []byte(raw)
 	}
 
+	var maxBulkReply int64
+	if cfg.Preview.MaxFileBytes > 0 {
+		//Why: Bound RESP bulk replies closely to preview.max_file_bytes (+128 KiB framing headroom)
+		// instead of allowing a 256 MiB allocation when preview.max_file_bytes is much smaller.
+		maxBulkReply = cfg.Preview.MaxFileBytes + 128*1024
+	}
 	store, err := preview.NewRedisStore(preview.RedisOptions{
-		URL:         redisURL,
-		Password:    redisPass,
-		KeyPrefix:   cfg.Preview.KeyPrefix,
-		DialTimeout: cfg.Preview.DialTimeout.Duration,
-		IOTimeout:   cfg.Preview.IOTimeout.Duration,
+		URL:               redisURL,
+		Password:          redisPass,
+		KeyPrefix:         cfg.Preview.KeyPrefix,
+		DialTimeout:       cfg.Preview.DialTimeout.Duration,
+		IOTimeout:         cfg.Preview.IOTimeout.Duration,
+		MaxBulkReplyBytes: maxBulkReply,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("configure preview redis store: %w", err)

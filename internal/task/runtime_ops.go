@@ -204,15 +204,7 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 		return nil, err
 	}
 
-	allTasks := m.ListBG()
-	activeLogPaths := make(map[string]struct{})
-	for _, t := range allTasks {
-		if t.Status == BGStatusRunning {
-			if t.LogPath != "" {
-				activeLogPaths[filepath.Clean(t.LogPath)] = struct{}{}
-			}
-		}
-	}
+	activeLogPaths := m.activeLogPaths()
 
 	res := &RuntimeGCResult{
 		DryRun: dryRun,

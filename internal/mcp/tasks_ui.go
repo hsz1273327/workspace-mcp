@@ -1198,7 +1198,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"task":       pollRes.Task,
 			"output":     pollRes.Output,
-			"session_id": extractSessionIDFromSummary(pollRes.Output),
+			"session_id": pollRes.Task.SessionID,
 			"truncated":  pollRes.Truncated,
 		})
 	}))
@@ -1215,19 +1215,6 @@ func taskVisibleToClient(authz *security.ClientAuthorizer, clientID, projectID s
 		return false
 	}
 	return authz.AllowProject(clientID, projectID)
-}
-
-func extractSessionIDFromSummary(output string) string {
-	const prefix = "Session ID: "
-	idx := strings.LastIndex(output, prefix)
-	if idx < 0 {
-		return ""
-	}
-	rest := output[idx+len(prefix):]
-	if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
-		rest = rest[:nl]
-	}
-	return strings.TrimSpace(rest)
 }
 
 func renderTasksLogin(w http.ResponseWriter, status int, data tasksLoginTemplateData) {
