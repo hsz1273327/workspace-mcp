@@ -330,10 +330,9 @@ func (p *OutputProcessor) FormatSpilledLog(logPath string, totalBytes int64) (st
 		return "", true, fmt.Errorf("read spilled task log head %q: %w", logPath, err)
 	}
 	head = head[:nHead]
-	// Trim any incomplete trailing UTF-8 sequence at the head boundary.
-	for len(head) > 0 && !utf8.Valid(head) {
-		head = head[:len(head)-1]
-	}
+	// Trim only an incomplete trailing UTF-8 sequence at the head boundary
+	// so invalid/binary bytes earlier in head do not discard valid content after them.
+	head = trimIncompleteTrailingUTF8(head)
 
 	tailOffset := totalBytes - int64(tailLen)
 	if tailOffset < int64(len(head)) {
@@ -378,4 +377,30 @@ func sanitizeFilename(name string) string {
 		}
 	}
 	return b.String()
+}
+
+func trimIncompleteTrailingUTF8(b []byte) []byte {
+	n := len(b)
+	if n == 0 {
+		return b
+	}
+	limit := n - utf8.UTFMax
+	if limit < 0 {
+		limit = 0
+	}
+	for i := n - 1; i >= limit; i-- {
+		// Skip UTF-8 continuation bytes (10xxxxxx).
+		if b[i]&0xC0 == 0x80 {
+			continue
+		}
+		// ASCII byte terminates any prior sequence cleanly.
+		if b[i] < 0x80 {
+			return b
+		}
+		if !utf8.FullRune(b[i:]) {
+			return b[:i]
+		}
+		return b
+	}
+	return b
 }

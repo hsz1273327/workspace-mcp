@@ -176,7 +176,12 @@ func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
 func (p *compiledControlCLIPolicy) validateGitArgsInDir(args []string, workDir string) error {
 	beforeSubcommand := true
 	activeSubcmd := ""
+	skipNextVal := false
 	for _, arg := range args {
+		if skipNextVal {
+			skipNextVal = false
+			continue
+		}
 		if arg == "--" {
 			if beforeSubcommand {
 				return errors.New("git flag -- before subcommand is not allowed in run_control_cli")
@@ -206,6 +211,9 @@ func (p *compiledControlCLIPolicy) validateGitArgsInDir(args []string, workDir s
 				if matchesFlag(arg, denied) {
 					return fmt.Errorf("git flag %s is denied by execution.control_cli policy in run_control_cli", denied)
 				}
+			}
+			if gitPostSubcmdOptionConsumesValue(activeSubcmd, arg) {
+				skipNextVal = true
 			}
 			continue
 		}
@@ -520,8 +528,24 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 	forgeLongFileFlags := []string{
 		"--field", "--file", "--body-file", "--notes-file",
 		"--input", "--template", "--description-file", "--output",
+		"--env-file", "--source",
 	}
 	forgeShortFileFlags := map[byte]bool{'F': true, 't': true, 'o': true}
+	if cli == "gh" {
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			firstPos := strings.ToLower(strings.TrimSpace(a))
+			if firstPos == "secret" || firstPos == "variable" {
+				forgeShortFileFlags['f'] = true
+			}
+			break
+		}
+	}
 
 	normalizeForgeVal := func(val string) string {
 		// For gh api -F/--field key=@/path, extract the value after =@.
@@ -701,4 +725,18 @@ func errControlCLINotAllowed(cli string) error {
 		return errors.New("cli cannot be empty in run_control_cli; specify an allowlisted CLI such as gh, tea, or git")
 	}
 	return fmt.Errorf("cli %q is not allowed by execution.control_cli in run_control_cli (use run_bash/start_bg for workspace/container commands instead)", cli)
+}
+
+func gitPostSubcmdOptionConsumesValue(subcmd, arg string) bool {
+	if !strings.HasPrefix(arg, "-") || arg == "-" || strings.Contains(arg, "=") {
+		return false
+	}
+	if subcmd == "commit" && commitOptionConsumesNextArg(arg) {
+		return true
+	}
+	switch arg {
+	case "-m", "--message", "--author", "--date", "--trailer", "--grep", "-S", "-G":
+		return true
+	}
+	return false
 }

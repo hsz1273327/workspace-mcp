@@ -318,6 +318,9 @@ func (e *Engine) BuildPiArgs(req RunRequest) ([]string, error) {
 			args = append(args, "--session-dir", sessionDir)
 		}
 		if sessionID != "" {
+			if sessionDir == "" {
+				return nil, errors.New("session_id requires subagent.session_dir to be configured")
+			}
 			args = append(args, "--session", sessionID)
 		} else if sessionDir == "" {
 			args = append(args, "--no-session")

@@ -569,7 +569,7 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 	}
 
 	clientIP := s.clientIP(r)
-	if s.isRateLimited(clientIP) {
+	renderRateLimited := func() {
 		w.Header().Set("Retry-After", strconv.Itoa(int(builtinRateLimitWindow.Seconds())))
 		newCSRF, _ := s.issueCSRFCookie(w)
 		s.renderAuthorizePage(w, http.StatusTooManyRequests, authorizeTemplateData{
@@ -583,11 +583,19 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 			CSRFToken:           newCSRF,
 			Error:               "Too many failed login attempts. Please wait and try again.",
 		})
+	}
+	if s.isIPRateLimited(clientIP) {
+		renderRateLimited()
 		return
 	}
+	globalLimited := s.isGlobalRateLimited()
 
 	if !verifyPassword(password, s.adminPassword) {
 		s.recordFailedLogin(clientIP)
+		if globalLimited {
+			renderRateLimited()
+			return
+		}
 		newCSRF, _ := s.issueCSRFCookie(w)
 		s.renderAuthorizePage(w, http.StatusUnauthorized, authorizeTemplateData{
 			ClientID:            clientID,
@@ -1152,16 +1160,11 @@ func (s *BuiltinOAuthServer) renderAuthorizePage(w http.ResponseWriter, status i
 	_ = authorizePageTmpl.Execute(w, data)
 }
 
-func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
+func (s *BuiltinOAuthServer) isIPRateLimited(ip string) bool {
 	now := s.nowFunc()
-	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, globalCutoff)
-	if len(s.globalFailedLogins) >= builtinGlobalRateLimitMax {
-		return true
-	}
 	kept := filterTimestampsAfter(s.failedLogins[ip], cutoff)
 	if len(kept) == 0 {
 		delete(s.failedLogins, ip)
@@ -1169,6 +1172,19 @@ func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
 	}
 	s.failedLogins[ip] = kept
 	return len(kept) >= builtinRateLimitMax
+}
+
+func (s *BuiltinOAuthServer) isGlobalRateLimited() bool {
+	now := s.nowFunc()
+	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, globalCutoff)
+	return len(s.globalFailedLogins) >= builtinGlobalRateLimitMax
+}
+
+func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
+	return s.isGlobalRateLimited() || s.isIPRateLimited(ip)
 }
 
 func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {

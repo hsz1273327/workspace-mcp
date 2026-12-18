@@ -717,6 +717,7 @@ func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolved
 			return nil, err
 		}
 		cli = "gh"
+		ctx = withInternalForgeWorkflow(ctx)
 		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones", owner, repo), "-X", "POST", "-f", "title=" + title, "-f", "description=" + desc}
 		if dueOn != "" {
 			args = append(args, "-f", "due_on="+dueOn+"T23:59:59Z")
@@ -1164,6 +1165,9 @@ func (m *Manager) evaluateForgePRGate(ctx context.Context, repoRoot, resolvedDir
 	if !wf.PRGateEnabled {
 		return nil
 	}
+	if !isInternalForgeWorkflow(ctx) && isForgeAPISubcommand(cli, args) {
+		return fmt.Errorf("forge workflow PR gate blocks raw `%s api` calls while pr_gate_enabled is true; use standard forge subcommands or forge_workflow instead", cli)
+	}
 	isPRMutate, subAction := detectPRCreateOrMerge(cli, args)
 	if !isPRMutate {
 		return nil
@@ -1424,4 +1428,35 @@ func (m *Manager) evaluateGitCommitPolicyWithOverride(ctx context.Context, repoR
 	// Evaluate using a temporary copy without mutating m.controlPolicy (race-free!).
 	_ = saved
 	return evaluateGitCommitPolicyStatic(ctx, repoRoot, resolvedDir, project, args, cmdEnv, cloned.gitCommitPolicy)
+}
+
+func isForgeAPISubcommand(cli string, args []string) bool {
+	if cli != "gh" && cli != "tea" {
+		return false
+	}
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		if arg == "--" {
+			break
+		}
+		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && forgeFlagConsumesNextArg(arg) {
+				i++
+			}
+			continue
+		}
+		return strings.EqualFold(arg, "api")
+	}
+	return false
+}
+
+type internalForgeWorkflowContextKey struct{}
+
+func withInternalForgeWorkflow(ctx context.Context) context.Context {
+	return context.WithValue(ctx, internalForgeWorkflowContextKey{}, true)
+}
+
+func isInternalForgeWorkflow(ctx context.Context) bool {
+	ok, _ := ctx.Value(internalForgeWorkflowContextKey{}).(bool)
+	return ok
 }
