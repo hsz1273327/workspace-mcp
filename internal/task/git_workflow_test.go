@@ -181,6 +181,69 @@ func TestGitWorkflowEndToEndSafeOperations(t *testing.T) {
 	}
 }
 
+func TestGitWorkflowPathTraversalAndPullNoRebaseHardening(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	ctx := context.Background()
+
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit(repoDir, "init", "-q", "-b", "main")
+	runGit(repoDir, "config", "user.name", "Test Bot")
+	runGit(repoDir, "config", "user.email", "bot@example.com")
+
+	// 1. Raw ".." segments (e.g. symlink/../target) and leading "@" paths must be rejected.
+	if err := os.MkdirAll(filepath.Join(repoDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "target.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, badPath := range []string{"sub/../target.txt", "a/b/../c", "../escape.txt"} {
+		if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+			Action:  "add",
+			Project: proj,
+			WorkDir: proj,
+			Paths:   []string{badPath},
+		}); err == nil {
+			t.Fatalf("expected path %q to be rejected by validateGitWorkspacePaths", badPath)
+		}
+	}
+
+	// 2. pull with ff_only=true must still pass --no-rebase so pull.rebase=true cannot rebase.
+	args, _, _, err := buildGitWorkflowArgs("pull", repoDir, GitWorkflowRequest{
+		Action: "pull",
+		Branch: "main",
+		FFOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("buildGitWorkflowArgs(pull, ff_only=true) failed: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--no-rebase") || !strings.Contains(joined, "--ff-only") {
+		t.Fatalf("expected pull with ff_only=true to include both --no-rebase and --ff-only, got: %v", args)
+	}
+
+	// 3. Leading '+' refspec (force push bypass) must be rejected on push/fetch/pull.
+	for _, action := range []string{"push", "fetch", "pull"} {
+		if _, _, _, err := buildGitWorkflowArgs(action, repoDir, GitWorkflowRequest{
+			Action: action,
+			Branch: "+main",
+		}); err == nil {
+			t.Fatalf("expected %s with leading '+' branch '+main' to be rejected", action)
+		}
+	}
+}
+
 func TestWorkflowReadOnlyActionClassification(t *testing.T) {
 	for _, ro := range []string{"status", "diff", "log", "show", "branch_list", "tag_list", "rev_parse"} {
 		if !IsGitWorkflowReadOnlyAction(ro) {

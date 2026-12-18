@@ -563,6 +563,7 @@ func (c *ControlCredentials) prepareGH(baseEnv []string, args []string) ([]strin
 		"GH_ENTERPRISE_TOKEN":     {},
 		"GITHUB_ENTERPRISE_TOKEN": {},
 		"GH_HOST":                 {},
+		"GH_REPO":                 {},
 		"GH_CONFIG_DIR":           {},
 		"GH_PROMPT_DISABLED":      {},
 		"GH_NO_UPDATE_NOTIFIER":   {},
@@ -853,6 +854,37 @@ func extractGitHost(cloneURL, projectID string) string {
 		}
 	}
 	return extractHostFromProjectID(projectID)
+}
+
+// GiteaLoginNameForHost returns the configured Gitea login name matching expectedHost,
+// preferring the default login when multiple entries share the same host.
+func (c *ControlCredentials) GiteaLoginNameForHost(expectedHost string) (string, bool) {
+	wantHost, _, wantHasPort := splitForgeHostPort(expectedHost)
+	if wantHost == "" || c == nil || len(c.giteaLogins) == 0 {
+		return "", false
+	}
+	var matched string
+	for _, login := range c.giteaLogins {
+		//Why: NewControlCredentials populates login.sshHost with a port-less hostname, so only
+		// consult sshHost when expectedHost is port-less; otherwise an explicit project port
+		// (e.g. git.lab.local:3001) could match a login configured for another port (:3000).
+		hostMatched := forgeHostMatches(expectedHost, login.host)
+		if !hostMatched && !wantHasPort {
+			hostMatched = forgeHostMatches(expectedHost, login.sshHost)
+		}
+		if hostMatched {
+			if login.isDef {
+				return login.name, true
+			}
+			if matched == "" {
+				matched = login.name
+			}
+		}
+	}
+	if matched != "" {
+		return matched, true
+	}
+	return "", false
 }
 
 // GiteaLoginMatchesHost reports whether loginName resolves to expectedHost using configured

@@ -692,34 +692,80 @@ func (m *Manager) RunForgeWorkflow(ctx context.Context, req ForgeWorkflowRequest
 	}
 }
 
-func normalizeForgeHost(raw string) string {
+func splitForgeHostPort(raw string) (host, port string, hasPort bool) {
 	h := strings.ToLower(strings.TrimSpace(raw))
 	if h == "" {
-		return ""
+		return "", "", false
 	}
-	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
-		return strings.Trim(hostOnly, "[]")
+	if hostOnly, p, err := net.SplitHostPort(h); err == nil {
+		return strings.Trim(hostOnly, "[]"), strings.TrimSpace(p), strings.TrimSpace(p) != ""
 	}
-	return strings.Trim(h, "[]")
+	return strings.Trim(h, "[]"), "", false
+}
+
+func normalizeForgeHost(raw string) string {
+	host, _, _ := splitForgeHostPort(raw)
+	return host
+}
+
+// forgeHostMatches compares a canonical project host against a configured forge host.
+// Why: Canonical clone project IDs are usually port-less, so a port-less project host
+// may match a configured host:port; however, whenever the project host specifies an explicit
+// port, require exact configured host:port equality so a port-less configured host never
+// wildcard-matches distinct services on different ports.
+func forgeHostMatches(projectHost, configuredHost string) bool {
+	pHost, pPort, pHasPort := splitForgeHostPort(projectHost)
+	cHost, cPort, cHasPort := splitForgeHostPort(configuredHost)
+	if pHost == "" || cHost == "" || pHost != cHost {
+		return false
+	}
+	if pHasPort {
+		return cHasPort && pPort == cPort
+	}
+	return true
 }
 
 func (m *Manager) detectForgePlatform(project, explicit string) (string, error) {
+	rawHost := strings.TrimSpace(extractHostFromProjectID(project))
+	host := normalizeForgeHost(rawHost)
+	inferred := ForgePlatformGitea
+	creds := m.controlCredentials()
+	if host == "" || host == "github.com" || strings.HasSuffix(host, ".github.com") {
+		inferred = ForgePlatformGitHub
+	} else if creds != nil && creds.ghHost != "" && forgeHostMatches(rawHost, creds.ghHost) {
+		inferred = ForgePlatformGitHub
+	}
+	//Why: Client-supplied platform overrides must never redirect a project on one forge host
+	// (e.g. gitea.example.com/org/repo) to another forge's control-plane credentials (github.com/org/repo).
 	if p := strings.ToLower(strings.TrimSpace(explicit)); p != "" {
 		switch p {
 		case ForgePlatformGitHub, ForgePlatformGitea:
-			return p, nil
+			if p != inferred {
+				return "", fmt.Errorf("platform override %q conflicts with canonical project host %q (expected %q)", explicit, rawHost, inferred)
+			}
 		default:
 			return "", fmt.Errorf("invalid platform %q (must be github or gitea)", explicit)
 		}
 	}
-	host := normalizeForgeHost(extractHostFromProjectID(project))
-	if host == "" || host == "github.com" || strings.HasSuffix(host, ".github.com") {
-		return ForgePlatformGitHub, nil
+	//Why: Enforce strict host scoping against configured control-plane credentials so a GHE
+	// token or default Gitea login can never be used against a mismatched project host.
+	if creds != nil && rawHost != "" {
+		if inferred == ForgePlatformGitHub && creds.ghConfigured {
+			expectedGHHost := strings.TrimSpace(creds.ghHost)
+			if expectedGHHost == "" {
+				expectedGHHost = "github.com"
+			}
+			if !forgeHostMatches(rawHost, expectedGHHost) {
+				return "", fmt.Errorf("project host %q does not match configured GitHub host %q", rawHost, expectedGHHost)
+			}
+		}
+		if inferred == ForgePlatformGitea && creds.teaConfigured {
+			if _, ok := creds.GiteaLoginNameForHost(rawHost); !ok {
+				return "", fmt.Errorf("project host %q does not match any configured Gitea login", rawHost)
+			}
+		}
 	}
-	if creds := m.controlCredentials(); creds != nil && creds.ghHost != "" && host == normalizeForgeHost(creds.ghHost) {
-		return ForgePlatformGitHub, nil
-	}
-	return ForgePlatformGitea, nil
+	return inferred, nil
 }
 
 func splitHostOwnerRepo(project string) (string, string, string, error) {
@@ -770,8 +816,12 @@ func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolved
 			args = append(args, "-f", "due_on="+dueOn+"T23:59:59Z")
 		}
 	} else {
+		slug, err := m.forgeRepoSlug(project)
+		if err != nil {
+			return nil, err
+		}
 		cli = "tea"
-		args = []string{"milestones", "create", "--title", title, "--description", desc}
+		args = []string{"milestones", "create", "--repo", slug, "--title", title, "--description", desc}
 		if dueOn != "" {
 			args = append(args, "--deadline", dueOn)
 		}
@@ -825,11 +875,15 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 		}
 	}
 
+	slug, err := m.forgeRepoSlug(project)
+	if err != nil {
+		return nil, err
+	}
 	var cli string
 	var args []string
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
-		args = []string{"issue", "create", "--title", title, "--body", body}
+		args = []string{"issue", "create", "--repo", slug, "--title", title, "--body", body}
 		if ms != "" {
 			args = append(args, "--milestone", ms)
 		}
@@ -838,7 +892,7 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 		}
 	} else {
 		cli = "tea"
-		args = []string{"issues", "create", "--title", title, "--description", body}
+		args = []string{"issues", "create", "--repo", slug, "--title", title, "--description", body}
 		if ms != "" {
 			args = append(args, "--milestone", ms)
 		}
@@ -904,14 +958,18 @@ func (m *Manager) workflowCheckItem(ctx context.Context, project, repoRoot, reso
 		return nil, err
 	}
 
+	slug, err := m.forgeRepoSlug(project)
+	if err != nil {
+		return nil, err
+	}
 	var cli string
 	var args []string
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
-		args = []string{"issue", "edit", strconv.Itoa(req.IssueNumber), "--body", updatedBody}
+		args = []string{"issue", "edit", strconv.Itoa(req.IssueNumber), "--repo", slug, "--body", updatedBody}
 	} else {
 		cli = "tea"
-		args = []string{"issues", "edit", strconv.Itoa(req.IssueNumber), "--description", updatedBody}
+		args = []string{"issues", "edit", strconv.Itoa(req.IssueNumber), "--repo", slug, "--description", updatedBody}
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
@@ -1129,11 +1187,15 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	if err := validateSafeSingleLineArg(tgt, "target"); err != nil {
 		return nil, err
 	}
+	slug, err := m.forgeRepoSlug(project)
+	if err != nil {
+		return nil, err
+	}
 	var cli string
 	var args []string
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
-		args = []string{"release", "create", tag, "--title", title, "--notes", notes}
+		args = []string{"release", "create", tag, "--repo", slug, "--title", title, "--notes", notes}
 		if req.Draft {
 			args = append(args, "--draft")
 		}
@@ -1145,7 +1207,7 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 		}
 	} else {
 		cli = "tea"
-		args = []string{"releases", "create", "--tag", tag, "--title", title, "--note", notes}
+		args = []string{"releases", "create", "--repo", slug, "--tag", tag, "--title", title, "--note", notes}
 		if req.Draft {
 			args = append(args, "--draft")
 		}
@@ -1174,14 +1236,18 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 }
 
 func (m *Manager) fetchIssueBody(ctx context.Context, project, resolvedDir, platform string, issueNumber int) (string, error) {
+	slug, err := m.forgeRepoSlug(project)
+	if err != nil {
+		return "", err
+	}
 	var cli string
 	var args []string
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
-		args = []string{"issue", "view", strconv.Itoa(issueNumber), "--json", "body"}
+		args = []string{"issue", "view", strconv.Itoa(issueNumber), "--repo", slug, "--json", "body"}
 	} else {
 		cli = "tea"
-		args = []string{"issues", strconv.Itoa(issueNumber), "--output", "json"}
+		args = []string{"issues", strconv.Itoa(issueNumber), "--repo", slug, "--output", "json"}
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {

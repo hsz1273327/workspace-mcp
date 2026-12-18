@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -35,17 +36,29 @@ func (m *Manager) forgeRepoSlug(project string) (string, error) {
 
 // evaluateForgePRGateDirect enforces the issue-checkpoint PR gate directly from typed
 // forge_workflow fields (no fragile CLI flag scraping).
-func (m *Manager) evaluateForgePRGateDirect(ctx context.Context, repoRoot, resolvedDir, project, platform, action, title, body string) error {
+func (m *Manager) evaluateForgePRGateDirect(ctx context.Context, repoRoot, resolvedDir, project, platform, action, title, body, prHeadBranch string, useLocalBranch bool) error {
 	wf := m.controlPolicy.forgeWorkflow
 	if !wf.PRGateEnabled {
 		return nil
 	}
 	// Check branch exemption (e.g. doc/*).
+	// Why: For pr_create we inspect the local working branch (after validating .git/config);
+	// for pr_merge we MUST only inspect the live PR head branch from the forge so a caller
+	// checked out on a local doc/* branch cannot bypass the gate when merging a non-exempt PR.
 	if len(wf.ExemptPrefixes) > 0 {
-		cmdEnv := setEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
-		if branch, err := gitCurrentBranch(ctx, repoRoot, resolvedDir, cmdEnv); err == nil {
+		branch := strings.TrimSpace(prHeadBranch)
+		if useLocalBranch {
+			if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
+				return err
+			}
+			cmdEnv := setEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
+			if cur, err := gitCurrentBranch(ctx, repoRoot, resolvedDir, cmdEnv); err == nil {
+				branch = strings.TrimSpace(cur)
+			}
+		}
+		if branch != "" {
 			for _, prefix := range wf.ExemptPrefixes {
-				if strings.HasPrefix(branch, prefix) {
+				if p := strings.TrimSpace(prefix); p != "" && strings.HasPrefix(branch, p) {
 					return nil
 				}
 			}
@@ -183,7 +196,7 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 	if err != nil {
 		return nil, err
 	}
-	if err := m.evaluateForgePRGateDirect(ctx, repoRoot, resolvedDir, project, platform, "pr_create", title, body); err != nil {
+	if err := m.evaluateForgePRGateDirect(ctx, repoRoot, resolvedDir, project, platform, "pr_create", title, body, "", true); err != nil {
 		return nil, err
 	}
 
@@ -370,11 +383,13 @@ func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolv
 		return nil, err
 	}
 	if m.controlPolicy.forgeWorkflow.PRGateEnabled {
-		prView, vErr := m.workflowPRView(ctx, project, resolvedDir, platform, req)
+		//Why: Derive PR title/body strictly from live forge metadata—never trust caller-supplied
+		// req.Title/req.Body, which could spoof a 'Closes #N' link on an unrelated PR.
+		prTitle, prBody, prHead, vErr := m.fetchPRMetadata(ctx, project, resolvedDir, platform, req.PRNumber)
 		if vErr != nil {
 			return nil, fmt.Errorf("forge workflow PR gate failed to inspect PR #%d: %w", req.PRNumber, vErr)
 		}
-		if gErr := m.evaluateForgePRGateDirect(ctx, repoRoot, resolvedDir, project, platform, "pr_merge", req.Title, prView.CLIOutput+"\n"+req.Body); gErr != nil {
+		if gErr := m.evaluateForgePRGateDirect(ctx, repoRoot, resolvedDir, project, platform, "pr_merge", prTitle, prBody, prHead, false); gErr != nil {
 			return nil, gErr
 		}
 	}
@@ -721,4 +736,61 @@ func (m *Manager) workflowAuthStatus(ctx context.Context, project, resolvedDir, 
 		return nil, err
 	}
 	return &ForgeWorkflowResult{Action: "auth_status", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, nil
+}
+
+func (m *Manager) fetchPRMetadata(ctx context.Context, project, resolvedDir, platform string, prNumber int) (string, string, string, error) {
+	slug, err := m.forgeRepoSlug(project)
+	if err != nil {
+		return "", "", "", err
+	}
+	num := strconv.Itoa(prNumber)
+	var cli string
+	var args []string
+	if platform == ForgePlatformGitHub {
+		cli = "gh"
+		args = []string{"pr", "view", num, "--repo", slug, "--json", "title,body,headRefName"}
+	} else {
+		cli = "tea"
+		args = []string{"pulls", num, "--repo", slug, "--output", "json"}
+	}
+	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
+	if err != nil {
+		return "", "", "", err
+	}
+	if res.ExitCode != 0 {
+		return "", "", "", fmt.Errorf("%s fetch PR #%d metadata failed (exit %d): %s", cli, prNumber, res.ExitCode, strings.TrimSpace(res.Output))
+	}
+	var payload struct {
+		Title       string          `json:"title"`
+		Body        string          `json:"body"`
+		Description string          `json:"description"`
+		HeadRefName string          `json:"headRefName"`
+		Head        json.RawMessage `json:"head"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Output)), &payload); err == nil {
+		body := payload.Body
+		if body == "" {
+			body = payload.Description
+		}
+		headBranch := strings.TrimSpace(payload.HeadRefName)
+		if headBranch == "" && len(payload.Head) > 0 {
+			var headStr string
+			if err := json.Unmarshal(payload.Head, &headStr); err == nil {
+				headBranch = strings.TrimSpace(headStr)
+			} else {
+				var headObj struct {
+					Ref  string `json:"ref"`
+					Name string `json:"name"`
+				}
+				if err := json.Unmarshal(payload.Head, &headObj); err == nil {
+					headBranch = strings.TrimSpace(headObj.Ref)
+					if headBranch == "" {
+						headBranch = strings.TrimSpace(headObj.Name)
+					}
+				}
+			}
+		}
+		return payload.Title, body, headBranch, nil
+	}
+	return "", res.Output, "", nil
 }

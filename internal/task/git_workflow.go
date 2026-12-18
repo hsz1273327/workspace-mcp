@@ -508,13 +508,11 @@ func buildGitWorkflowArgs(action, resolvedDir string, req GitWorkflowRequest) (a
 		return args, true, false, nil
 
 	case "pull":
-		//Why: Explicitly pass --no-rebase (or --ff-only) so even a repo-local pull.rebase=true
-		// config can never trigger a history-rewriting rebase.
-		args = []string{"pull"}
+		//Why: Always pass --no-rebase (even with --ff-only) so a repo-local pull.rebase=true
+		// or branch.<name>.rebase=true config can never trigger a history-rewriting rebase.
+		args = []string{"pull", "--no-rebase"}
 		if req.FFOnly {
 			args = append(args, "--ff-only")
-		} else {
-			args = append(args, "--no-rebase")
 		}
 		args = append(args, "origin")
 		if strings.TrimSpace(req.Branch) != "" {
@@ -559,8 +557,8 @@ func validateGitBranchOrTagName(raw, fieldName string) (string, error) {
 	if v == "" {
 		return "", fmt.Errorf("git_workflow requires non-empty %s", fieldName)
 	}
-	if strings.HasPrefix(v, "-") {
-		return "", fmt.Errorf("git_workflow %s %q cannot start with '-'", fieldName, raw)
+	if strings.HasPrefix(v, "-") || strings.HasPrefix(v, "+") {
+		return "", fmt.Errorf("git_workflow %s %q cannot start with '-' or '+'", fieldName, raw)
 	}
 	if strings.ContainsAny(v, " \t\r\n\x00\\~^:?*[]") ||
 		strings.Contains(v, "..") ||
@@ -607,7 +605,7 @@ func validateGitWorkspacePaths(paths []string, resolvedDir string) ([]string, er
 		if clean == ".." || strings.HasPrefix(clean, "../") {
 			return nil, fmt.Errorf("git_workflow path %q escapes repository workspace", raw)
 		}
-		out = append(out, p)
+		out = append(out, clean)
 	}
 	return out, nil
 }

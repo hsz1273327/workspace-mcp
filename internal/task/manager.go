@@ -935,6 +935,25 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 			return nil, err
 		}
 	}
+	if trimmedCLI == "gh" && cmdCreds != nil && cmdCreds.ghConfigured && targetHost != "" {
+		expectedGHHost := strings.TrimSpace(cmdCreds.ghHost)
+		if expectedGHHost == "" {
+			expectedGHHost = "github.com"
+		}
+		if !forgeHostMatches(targetHost, expectedGHHost) {
+			return nil, fmt.Errorf("blocked gh operation for project %q: configured GitHub host is %q, not %q", project, expectedGHHost, targetHost)
+		}
+	}
+	if trimmedCLI == "tea" && cmdCreds != nil && cmdCreds.teaConfigured && targetHost != "" {
+		loginName, ok := cmdCreds.GiteaLoginNameForHost(targetHost)
+		if !ok {
+			return nil, fmt.Errorf("blocked tea operation for project %q: no configured Gitea login matches host %q", project, targetHost)
+		}
+		//Why: Explicitly pin --login to the project host's matching Gitea login so tea never
+		// falls back to an unrelated default login on another Gitea server. In tea v0.16.x,
+		// --login is a subcommand flag (not a global option), so it must follow the subcommand.
+		effectiveArgs = append(append([]string(nil), effectiveArgs...), "--login", loginName)
+	}
 	if trimmedCLI == "git" {
 		//Why: Pass resolvedDir (not repoRoot) so credential host scoping inspects the exact
 		// same gitdir/worktree/nested-repo config set validated by ValidateRepoGitConfig.
@@ -971,6 +990,9 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 			}
 		}
 	case "gh", "tea":
+		//Why: Strip GH_REPO unconditionally (even when cmdCreds is nil) so ambient host env
+		// cannot redirect gh commands away from the validated repository.
+		cmdEnv = filterEnvKeys(cmdEnv, map[string]struct{}{"GH_REPO": {}}, "")
 		ghEnv := append(security.SafeGitEnvPairs(),
 			[2]string{"GH_PAGER", "cat"},
 			[2]string{"GH_EDITOR", "false"},

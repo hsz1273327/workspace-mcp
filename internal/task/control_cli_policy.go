@@ -63,14 +63,18 @@ func isOutsideWorkspaceFilePathInDir(raw, workDir string) (bool, string) {
 	if v == "" {
 		return false, ""
 	}
-	if strings.HasPrefix(v, "@") {
-		v = strings.TrimSpace(v[1:])
-	}
-	if v == "" || v == "-" {
-		return false, ""
+	if v == "-" {
+		return true, "must not be '-'"
 	}
 	if filepath.IsAbs(v) || strings.HasPrefix(v, "~") {
 		return true, "must be a relative path inside the repository workspace"
+	}
+	//Why: Reject any raw '..' segment before filepath.Clean so paths like 'symlink/../target'
+	// cannot pass lexical validation and then traverse a symlink differently in Git.
+	for _, seg := range strings.FieldsFunc(v, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true, "must not contain '..' parent traversal segments"
+		}
 	}
 	clean := filepath.Clean(v)
 	slashed := filepath.ToSlash(clean)
@@ -152,9 +156,12 @@ func validateGitRemoteURLMatchesProject(rawURL, project, expectedHost, expectedS
 // remotes fail-closed prevents a repo-scoped client from tampering with `.git/config`
 // to reach another repository with control-plane credentials.
 func validateRepoRemotesMatchProject(workDir, project string, creds *ControlCredentials) error {
+	if strings.TrimSpace(workDir) == "" {
+		return fmt.Errorf("blocked control-plane operation: empty working directory for project %q", project)
+	}
 	expectedHost, owner, repo, splitErr := splitHostOwnerRepo(project)
-	if splitErr != nil || strings.TrimSpace(workDir) == "" {
-		return nil
+	if splitErr != nil {
+		return fmt.Errorf("blocked control-plane operation: invalid canonical project %q: %w", project, splitErr)
 	}
 	expectedHost = strings.ToLower(expectedHost)
 	expectedSlug := strings.ToLower(owner + "/" + repo)

@@ -2001,6 +2001,23 @@ func validateControlCLIConfig(cc ControlCLIConfig) error {
 	if err := validateGitCommitPolicyConfig(cc.GitCommitPolicy); err != nil {
 		return err
 	}
+	for _, p := range cc.ForgeWorkflow.ExemptPrefixes {
+		if strings.TrimSpace(p) == "" || containsCRLF(p) {
+			return fmt.Errorf("invalid execution.control_cli.forge_workflow.exempt_prefixes entry %q (must be non-empty single-line prefix)", p)
+		}
+	}
+	if td := strings.TrimSpace(cc.ForgeWorkflow.TemplateDir); td != "" {
+		if containsCRLF(td) || strings.ContainsRune(td, 0) || filepath.IsAbs(td) {
+			return fmt.Errorf("invalid execution.control_cli.forge_workflow.template_dir %q (must be a relative path inside the repository)", cc.ForgeWorkflow.TemplateDir)
+		}
+		if strings.Contains(td, "..") {
+			return fmt.Errorf("invalid execution.control_cli.forge_workflow.template_dir %q (must not contain '..')", cc.ForgeWorkflow.TemplateDir)
+		}
+		cleanTD := filepath.ToSlash(filepath.Clean(td))
+		if cleanTD == ".." || strings.HasPrefix(cleanTD, "../") {
+			return fmt.Errorf("invalid execution.control_cli.forge_workflow.template_dir %q (must not escape repository root)", cc.ForgeWorkflow.TemplateDir)
+		}
+	}
 	return nil
 }
 
