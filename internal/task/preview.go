@@ -23,5 +23,12 @@ func (m *Manager) ReadContainerFile(ctx context.Context, workDir, containerPath 
 		return nil, err
 	}
 	defer releaseSync()
+	if !m.router.IsDevContainerTracked(repoRoot) {
+		releaseLifecycle, lcErr := m.acquireImplicitLifecycle(repoRoot, 1, 0, "")
+		if lcErr != nil {
+			return nil, lcErr
+		}
+		defer releaseLifecycle()
+	}
 	return m.router.ReadContainerFile(ctx, proj, repoRoot, containerPath, maxBytes)
 }

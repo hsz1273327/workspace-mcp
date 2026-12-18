@@ -52,6 +52,7 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 			return nil, err
 		}
 		cli = "gh"
+		ctx = withInternalForgeWorkflow(ctx)
 		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones?state=%s&per_page=%d", owner, repo, state, limit)}
 	} else {
 		cli = "tea"

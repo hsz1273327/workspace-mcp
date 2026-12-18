@@ -2898,7 +2898,7 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		if path == "" {
 			path = "/v1/review"
 		}
-		if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, " \t\r\n?#") {
+		if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, " \t\r\n?#{}") {
 			return fmt.Errorf("invalid subagent.review_http.path %q (must start with / without whitespace or query)", s.ReviewHTTP.Path)
 		}
 		if err := validateReviewHTTPPathConflict(path, srv); err != nil {
@@ -2982,7 +2982,7 @@ func validateServerEndpointPaths(srv ServerConfig) error {
 	if mcpPath == "" {
 		mcpPath = "/mcp"
 	}
-	if !strings.HasPrefix(mcpPath, "/") || containsCRLF(mcpPath) || strings.ContainsAny(mcpPath, " \t?#") {
+	if !strings.HasPrefix(mcpPath, "/") || containsCRLF(mcpPath) || strings.ContainsAny(mcpPath, " \t?#{}") {
 		return fmt.Errorf("invalid server.mcp_path %q: must be a clean path starting with '/'", srv.MCPPath)
 	}
 	mcpNorm := strings.TrimRight(mcpPath, "/")
@@ -2994,7 +2994,7 @@ func validateServerEndpointPaths(srv ServerConfig) error {
 	if healthPath == "" {
 		healthPath = "/healthz"
 	}
-	if !strings.HasPrefix(healthPath, "/") || healthPath == "/" || containsCRLF(healthPath) || strings.ContainsAny(healthPath, " \t?#") {
+	if !strings.HasPrefix(healthPath, "/") || healthPath == "/" || containsCRLF(healthPath) || strings.ContainsAny(healthPath, " \t?#{}") {
 		return fmt.Errorf("invalid server.health_path %q: must be a clean non-root path starting with '/'", srv.HealthPath)
 	}
 	healthNorm := strings.TrimRight(healthPath, "/")
@@ -3036,7 +3036,7 @@ func validateServerEndpointPaths(srv ServerConfig) error {
 		if tp == "" {
 			tp = "/tasks"
 		}
-		if !strings.HasPrefix(tp, "/") || tp == "/" || containsCRLF(tp) || strings.ContainsAny(tp, " \t?#") {
+		if !strings.HasPrefix(tp, "/") || tp == "/" || containsCRLF(tp) || strings.ContainsAny(tp, " \t?#{}") {
 			return fmt.Errorf("invalid server.tasks_path %q: must be a clean non-root path starting with '/'", srv.TasksPath)
 		}
 		cleanTP := strings.TrimRight(tp, "/")

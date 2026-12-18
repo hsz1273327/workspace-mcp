@@ -968,7 +968,7 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 		killProcessGroup(cmd)
 		waitErr = <-waitDone
 	}
-	if execCtx.Err() != nil {
+	if waitErr != nil && execCtx.Err() != nil {
 		if !timedOut {
 			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
 		}
@@ -1176,7 +1176,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		waitErr = <-waitDone
 	}
 
-	if execCtx.Err() != nil {
+	if waitErr != nil && execCtx.Err() != nil {
 		if !timedOut {
 			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
 		}
