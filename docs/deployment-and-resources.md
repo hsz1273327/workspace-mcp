@@ -411,7 +411,7 @@ WantedBy=multi-user.target
 
 - **零依赖默认行为**：`preview.redis_url` 留空时，控制面不会连接 Redis，也不会在 MCP 中暴露 `create_preview_link` 工具。
 - **启用方式**：
-  1. 在 `config.yaml` 中配置 `preview.redis_url: "redis://valkey-preview:6379/0"`（如需密码，配合 `preview.redis_password_env: "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD"`，禁止将密码写进 URL）；`preview.public_url` 与 `preview.signing_secret_env` 留空时会自动复用 `auth.oauth.public_url` 与 `auth.oauth.builtin.signing_secret_env`。
+  1. 在 `config.yaml` 中配置 `preview.redis_url: "redis://valkey-preview:6379/0"`（如需密码，配合 `preview.redis_password_env: "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD"`，禁止将密码写进 URL）；`preview.public_url` 留空时会自动复用 `auth.oauth.public_url`；`preview.signing_secret_env` 留空时会自动生成进程级临时随机密钥（重启后旧链接失效，不再复用 OAuth 密钥；若显式配置该环境变量名但值为空，服务会 fail-closed 拒绝启动）。
   2. 使用 `docker compose -f docker-compose.example.yml --profile preview up -d` 启动纯内存 `valkey/valkey:8-alpine` Sidecar（默认 `--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`，自动限容与 LRU 淘汰，零磁盘持久化）。
 - **DevContainer `/tmp` 无侵入提取**：Agent 可在容器内把调试产物直接写到 `/tmp/demo.mp3`，无需修改 `.devcontainer/devcontainer.json` 或新增任何挂载点；需要给用户试听/评审时调用 `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` 即可按需拉取并签发短期 HTTPS 预览链接。
 ### 可插拔外挂子代理（`pi`：`review_code`、`dispatch_subagent` 与可选 `POST /v1/review`）
@@ -420,7 +420,7 @@ WantedBy=multi-user.target
 
 - **两种运行模式（`subagent.runtime`）**：
   - `runtime: "docker"`（容器化推荐）：由 `workspace-mcp` 按需在现有 `dind` Sidecar 中拉起加固容器（`review` 使用一次性 `--read-only` 单仓只读容器，`dispatch` 按仓库隔离容器并以 `subagent.container.name_prefix` 命名），关闭或空闲时自动清理。
-  - `runtime: "direct"`（宿主机原生部署）：直接调用宿主机已安装的 `pi` 可执行文件（`binary: "pi"`）。注意：`direct` 模式直接在控制面执行 `pi` 且不套用 Linux Landlock 沙箱，同时进程环境持有已配置的 LLM API Key；仅适用于单人可信本机环境，生产或多客户端部署请使用 `runtime: "docker"`。
+  - `runtime: "direct"`（宿主机原生部署）：直接调用宿主机已安装的 `pi` 可执行文件（`binary: "pi"`）。在 Linux 宿主机上会强制套用 fail-closed 的 Linux Landlock 文件系统沙箱（`review` 为目标仓只读，`dispatch` 仅放行目标仓或角色白名单路径，并隔离临时 `HOME`）；但在非 Linux 宿主机上无内核级 Landlock 约束，且进程环境仍持有已配置的 LLM API Key，生产或多客户端部署仍推荐使用 `runtime: "docker"`。
 - **凭据与隔离边界**：
   - 仅通过 `subagent.api_key_envs`（如 `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`）向子代理注入目标模型 API Key，并强制剥离 `GH_TOKEN`/`GITEA_TOKEN` 等控制面 Forge 凭据；所有 Prompt 经 `stdin` 传递，避免进程命令行泄漏。
   - 多客户端 RBAC 下 `review_code` 与 `dispatch_subagent` **默认拒绝**，需按客户端分别显式开启 `allow_subagent_review: true`（只读）与 `allow_subagent_dispatch: true`（写入型，计入单实例写者上限，不可与 `reviewer` 角色组合）。

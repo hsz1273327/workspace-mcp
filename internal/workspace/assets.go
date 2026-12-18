@@ -496,7 +496,11 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 	if trimmedInbox == "" && trimmedOutbox == "" {
 		return nil, errors.New("shared assets directory is not configured")
 	}
+	trimmedSub := strings.TrimSpace(subDir)
 	if trimmedOutbox == "" {
+		if _, isOutbox := splitOutboxVirtualPath(trimmedSub); isOutbox {
+			return nil, errors.New("assets outbox is not configured")
+		}
 		return s.ListInbox(trimmedInbox, subDir, maxDepth, maxEntries)
 	}
 
@@ -513,7 +517,6 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 		maxEntries = maxInboxEntries
 	}
 
-	trimmedSub := strings.TrimSpace(subDir)
 	if relOutbox, isOutbox := splitOutboxVirtualPath(trimmedSub); isOutbox {
 		res, err := s.ListInbox(trimmedOutbox, relOutbox, maxDepth, maxEntries)
 		if err != nil {

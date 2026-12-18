@@ -515,8 +515,8 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 			} else {
 				dirs[rel] = 0o755
 			}
-			if _, skip := snapshotSkipDirs[name]; skip {
-				if rel == ".git" {
+			if _, skip := snapshotSkipDirs[strings.ToLower(name)]; skip {
+				if strings.EqualFold(rel, ".git") {
 					continue
 				}
 				digest, digestErr := hashSkippedDirTree(root, repoRoot, rel)
@@ -1314,10 +1314,10 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 					}
 					continue
 				}
-				if _, skip := snapshotSkipDirs[name]; skip && rel != ".git" {
+				if _, skip := snapshotSkipDirs[strings.ToLower(name)]; skip && !strings.EqualFold(rel, ".git") {
 					continue
 				}
-				if rel == ".git/objects" {
+				if strings.EqualFold(rel, ".git/objects") {
 					continue
 				}
 				sweep(rel)
@@ -1357,10 +1357,12 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 	return audit
 }
 
+// Why: Use case-insensitive .git segment matching so case-insensitive filesystems
+// (macOS/Windows) cannot bypass metadata write protection via paths like .GIT/config.
 func hasGitMetadataSegment(rel string) bool {
 	clean := path.Clean(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "./"))
 	for _, seg := range strings.Split(clean, "/") {
-		if seg == ".git" {
+		if strings.EqualFold(seg, ".git") {
 			return true
 		}
 	}

@@ -245,7 +245,7 @@ preview:
   # 可选：对外可访问的预览链接基址（留空时自动复用 auth.oauth.public_url）
   # 环境变量覆盖: WORKSPACE_MCP_PREVIEW_PUBLIC_URL
   public_url: ""
-  # 可选：预览链接 HMAC-SHA256 签名密钥环境变量名（留空时自动复用 auth.oauth.builtin.signing_secret_env）
+  # 可选：预览链接 HMAC-SHA256 签名密钥环境变量名（留空时生成进程级临时随机密钥，重启后旧链接自动失效；若配置则必须非空且 >=32 字节，不复用 OAuth 密钥）
   # 环境变量覆盖: WORKSPACE_MCP_PREVIEW_SIGNING_SECRET_ENV
   signing_secret_env: ""
   # 默认与最大链接有效期（默认 30m，最大 2h，上限 24h）

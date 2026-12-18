@@ -333,7 +333,7 @@ WantedBy=multi-user.target
 
 When `preview.redis_url` is empty, `create_preview_link` is not registered. To enable short-lived HMAC-SHA256 signed HTTPS preview links without polluting Git or shared cloud storage:
 
-1. Configure `preview.redis_url` (and `preview.redis_password_env` if needed; never embed passwords in the URL) in `config.yaml`.
+1. Configure `preview.redis_url` (and `preview.redis_password_env` if needed; never embed passwords in the URL) in `config.yaml`. Leave `preview.signing_secret_env` empty to use an ephemeral per-process HMAC secret (links expire on restart and never reuse the OAuth signing key), or set a dedicated env var with at least 32 bytes (fails closed if configured but empty).
 2. Start `valkey/valkey:8-alpine` via `docker compose -f docker-compose.example.yml --profile preview up -d` (`--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`).
 3. Call `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` to pull artifacts from a workspace or DevContainer `/tmp` path without modifying `.devcontainer/devcontainer.json`.
 ### Pluggable Sideloaded Subagent (`pi`: `review_code`, `dispatch_subagent`, and Optional `POST /v1/review`)
@@ -342,7 +342,7 @@ When `preview.redis_url` is empty, `create_preview_link` is not registered. To e
 
 - **Execution modes (`subagent.runtime`)**:
   - `runtime: "docker"` (recommended for Compose): `workspace-mcp` lazily launches hardened containers inside the existing `dind` sidecar (ephemeral `--read-only` single-repo containers for `review`, per-repo isolated containers for `dispatch` named via `subagent.container.name_prefix`).
-  - `runtime: "direct"` (native host): invokes a host-installed `pi` binary (`binary: "pi"`). Note: `direct` mode runs `pi` directly on the control plane without Linux Landlock confinement while holding configured LLM API keys in its process environment; reserve it for trusted single-user local setups and use `runtime: "docker"` for production or multi-client deployments.
+  - `runtime: "direct"` (native host): invokes a host-installed `pi` binary (`binary: "pi"`). On Linux hosts, both direct `review` and `dispatch` enforce fail-closed Linux Landlock confinement (read-only repo for `review`, repo or role-scoped writable paths for `dispatch`, plus an isolated temporary `HOME`). On non-Linux hosts Landlock is unavailable and the process still holds configured LLM API keys, so `runtime: "docker"` remains recommended for production or multi-client deployments.
 - **Credentials & RBAC boundaries**:
   - Only the configured LLM API keys (`subagent.api_key_envs`, e.g. `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`) are injected into the subagent, while control-plane forge tokens (`GH_TOKEN`/`GITEA_TOKEN`) are stripped; prompts are delivered over `stdin` rather than argv.
   - Under multi-client RBAC, both `review_code` and `dispatch_subagent` are **default-deny**: opt in per client via `allow_subagent_review: true` (read-only) and `allow_subagent_dispatch: true` (write-capable; counts toward the single-writer limit and rejected on `reviewer`).

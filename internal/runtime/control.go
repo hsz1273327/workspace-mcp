@@ -150,6 +150,7 @@ func (e *DevContainerExecutor) runDevContainerRebuild(ctx context.Context, works
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = workspaceFolder
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
+	configureRuntimeCmdGroup(cmd)
 	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {

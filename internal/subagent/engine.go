@@ -431,7 +431,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames)+1)
 		cmdEnv = append(cmdEnv, baseEnv...)
 		for _, k := range e.apiKeyNames {
-			cmdEnv = append(cmdEnv, k+"="+e.apiKeyVals[k])
+			cmdEnv = mergeEnvPairs(cmdEnv, k+"="+e.apiKeyVals[k])
 		}
 
 		var releaseFn func()
@@ -445,7 +445,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("create direct review temp dir: %w", mkErr)
 			}
 			releaseFn = func() { _ = os.RemoveAll(reviewTmpDir) }
-			cmdEnv = append(cmdEnv, "HOME="+reviewTmpDir)
+			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+reviewTmpDir)
 			var extraRO []string
 			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
 				extraRO = append(extraRO, nodePath)
@@ -476,7 +476,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("create direct scoped dispatch temp dir: %w", mkErr)
 			}
 			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
-			cmdEnv = append(cmdEnv, "HOME="+dispatchTmpDir)
+			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+dispatchTmpDir)
 
 			var rwDirs []string
 			if len(req.WritablePaths) > 0 {
@@ -515,7 +515,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				TempDir:        dispatchTmpDir,
 				Command:        e.binary,
 				Args:           piArgs,
-				Env:            append(cmdEnv, req.ExtraEnv...),
+				Env:            mergeEnvPairs(cmdEnv, req.ExtraEnv...),
 				ReadOnlyRepo:   true,
 				DisallowRWExec: true,
 			})
@@ -530,7 +530,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("create direct dispatch temp dir: %w", mkErr)
 			}
 			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
-			cmdEnv = append(cmdEnv, "HOME="+dispatchTmpDir)
+			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+dispatchTmpDir)
 
 			var rwDirs []string
 			for _, extraRW := range req.ExtraRWPaths {
@@ -568,7 +568,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				TempDir:        dispatchTmpDir,
 				Command:        e.binary,
 				Args:           piArgs,
-				Env:            append(cmdEnv, req.ExtraEnv...),
+				Env:            mergeEnvPairs(cmdEnv, req.ExtraEnv...),
 				ReadOnlyRepo:   false,
 				DisallowRWExec: true,
 			})
@@ -1215,4 +1215,31 @@ func appendDockerEnv(args, env, extraEnv []string) ([]string, []string) {
 		}
 	}
 	return args, env
+}
+
+// mergeEnvPairs replaces existing KEY=... entries in base with overrides instead of
+// appending duplicates.
+// Why: baseEnv retains host HOME after FilterEnv; appending a second HOME=... leaves
+// Unix getenv() returning the first (host) value instead of the isolated temp HOME.
+func mergeEnvPairs(base []string, overrides ...string) []string {
+	out := make([]string, len(base))
+	copy(out, base)
+	for _, pair := range overrides {
+		key, _, ok := strings.Cut(pair, "=")
+		if !ok || key == "" {
+			continue
+		}
+		prefix := key + "="
+		replaced := false
+		for i, existing := range out {
+			if strings.HasPrefix(existing, prefix) {
+				out[i] = pair
+				replaced = true
+			}
+		}
+		if !replaced {
+			out = append(out, pair)
+		}
+	}
+	return out
 }
