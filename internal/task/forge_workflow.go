@@ -487,6 +487,15 @@ func verifiedEvidenceKey(project string, issueNumber int, kind, evidence string)
 	return fmt.Sprintf("%s|%d|%s|%s", normProj, issueNumber, strings.ToLower(strings.TrimSpace(kind)), strings.TrimSpace(evidence))
 }
 
+// extractVerifiedEvidenceTaskID normalizes a verified evidence string (e.g. "rev-123 [verified]")
+// back to its backing background task ID ("rev-123") for retention/eviction invalidation.
+//Why: verifyCheckpointEvidence appends " [verified]" for display, while Manager prunes tasks
+// by raw task ID; stripping the suffix ensures eviction invalidates real check_item records.
+func extractVerifiedEvidenceTaskID(evidence string) string {
+	trimmed := strings.TrimSpace(evidence)
+	return strings.TrimSpace(strings.TrimSuffix(trimmed, " [verified]"))
+}
+
 func (m *Manager) recordVerifiedCheckpointEvidence(project string, issueNumber int, kind, evidence string) {
 	if m == nil || strings.TrimSpace(evidence) == "" {
 		return
@@ -500,7 +509,7 @@ func (m *Manager) recordVerifiedCheckpointEvidence(project string, issueNumber i
 	}
 	m.verifiedEvidence[key] = verifiedEvidenceEntry{
 		recordedAt: now,
-		taskID:     trimmedEvidence,
+		taskID:     extractVerifiedEvidenceTaskID(trimmedEvidence),
 	}
 	m.pruneVerifiedEvidenceLocked(now)
 	m.mu.Unlock()

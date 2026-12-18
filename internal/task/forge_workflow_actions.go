@@ -371,9 +371,11 @@ func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolv
 	if req.PRNumber <= 0 {
 		return nil, errors.New("pr_merge requires positive pr_number")
 	}
+	//Why: Default to non-destructive "merge" to match the MCP schema contract
+	// (ForgeWorkflowInput.MergeMethod: "default merge; rebase is permanently unsupported").
 	method := strings.ToLower(strings.TrimSpace(req.MergeMethod))
 	if method == "" {
-		method = "squash"
+		method = "merge"
 	}
 	//Why: Permanently exclude rebase merge method to match the no-rebase history policy.
 	if method != "merge" && method != "squash" {

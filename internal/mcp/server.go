@@ -375,7 +375,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			return nil, nil, err
 		}
 		if !in.DryRun && deps.Tasks != nil {
-			releaseWrite, lockErr := deps.Tasks.BeginRepoWriteActivity(in.WorkDir)
+			releaseWrite, lockErr := deps.Tasks.BeginRepoWriteActivityContext(ctx, in.WorkDir)
 			if lockErr != nil {
 				return nil, nil, lockErr
 			}
@@ -543,7 +543,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dest); err != nil {
 					return nil, nil, err
 				}
-				releaseWrite, lockErr := deps.Tasks.BeginRepoWriteActivity(in.Dest)
+				releaseWrite, lockErr := deps.Tasks.BeginRepoWriteActivityContext(ctx, in.Dest)
 				if lockErr != nil {
 					return nil, nil, lockErr
 				}

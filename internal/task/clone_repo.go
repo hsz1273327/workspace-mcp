@@ -460,27 +460,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		return nil, fmt.Errorf("start git clone: %w", err)
 	}
 
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
-
-	var waitErr error
-	timedOut := false
-	select {
-	case waitErr = <-waitDone:
-	case <-execCtx.Done():
-		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		killProcessGroup(cmd)
-		waitErr = <-waitDone
-	}
-	if waitErr != nil && execCtx.Err() != nil {
-		if !timedOut {
-			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		}
-		//Why: cmd.Wait() has already returned and reaped the leader PID, so calling
-		// killProcessGroup(cmd) here would risk signaling a recycled PID/PGID.
-	}
+	waitErr, timedOut := waitForCommandContext(execCtx, cmd, nil)
 
 	duration := time.Since(start)
 	exitCode := extractCommandExitCode(cmd, waitErr)

@@ -102,11 +102,12 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 	if effectiveTTL <= 0 {
 		effectiveTTL = s.defaultTTL
 	}
-	if effectiveTTL > s.maxTTL {
-		effectiveTTL = s.maxTTL
-	}
 	if effectiveTTL < time.Second {
 		effectiveTTL = time.Second
+	}
+	//Why: Clamp to s.maxTTL after applying the 1s floor so gallery links/storage never exceed preview.max_ttl.
+	if effectiveTTL > s.maxTTL {
+		effectiveTTL = s.maxTTL
 	}
 
 	galleryTitle := sanitizeGalleryLabel(title)

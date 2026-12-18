@@ -132,11 +132,12 @@ func (s *Service) Create(ctx context.Context, filename string, data []byte, ttl 
 	if effectiveTTL <= 0 {
 		effectiveTTL = s.defaultTTL
 	}
-	if effectiveTTL > s.maxTTL {
-		effectiveTTL = s.maxTTL
-	}
 	if effectiveTTL < time.Second {
 		effectiveTTL = time.Second
+	}
+	//Why: Clamp to s.maxTTL after applying the 1s floor so links/storage never exceed preview.max_ttl.
+	if effectiveTTL > s.maxTTL {
+		effectiveTTL = s.maxTTL
 	}
 
 	now := s.nowFn().UTC()

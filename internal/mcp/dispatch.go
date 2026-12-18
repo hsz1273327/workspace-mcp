@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -177,6 +179,16 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			releaseScoped = rel
 		}
 
+		var bridgeToken atomic.Pointer[string]
+		redactMaxLen := deps.Subagent.RedactMaxLen()
+		if execMode == "devcontainer" {
+			//Why: SubagentExecBridge generates a 64-hex-char ephemeral bearer token; ensure
+			// the stream redactor overlap window covers it across arbitrary chunk boundaries.
+			if redactMaxLen < 64 {
+				redactMaxLen = 64
+			}
+		}
+
 		bgInfo, err := deps.Tasks.StartExternalBG(task.ExternalBGOptions{
 			IDPrefix:                  "sub",
 			Project:                   projectID,
@@ -210,6 +222,9 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 						return nil, nil, brErr
 					}
 					bridge = br
+					if tok := br.Token(); tok != "" {
+						bridgeToken.Store(&tok)
+					}
 					extraEnv = br.EnvVars()
 					if sockDir := br.SocketDir(); sockDir != "" {
 						extraRWPaths = append(extraRWPaths, sockDir)
@@ -251,8 +266,16 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				}
 				return pc.Cmd, cancelAll, nil
 			},
-			Redact:       deps.Subagent.RedactSecrets,
-			RedactMaxLen: deps.Subagent.RedactMaxLen(),
+			Redact: func(p []byte) []byte {
+				out := deps.Subagent.RedactSecrets(p)
+				//Why: Redact the ephemeral DevContainer bridge bearer token so printing env
+				// inside a subagent run cannot persist WORKSPACE_MCP_DC_BRIDGE_TOKEN to task logs.
+				if tp := bridgeToken.Load(); tp != nil && *tp != "" {
+					out = bytes.ReplaceAll(out, []byte(*tp), []byte("[REDACTED]"))
+				}
+				return out
+			},
+			RedactMaxLen: redactMaxLen,
 			FormatSummary: func(raw []byte) string {
 				base := subagent.FormatSubagentSummary(raw)
 				footer := enforceRolePolicy()

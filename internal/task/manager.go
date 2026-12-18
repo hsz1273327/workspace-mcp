@@ -122,7 +122,7 @@ type Manager struct {
 	activeLifecycle       map[string]int
 	activeScopedDispatch  map[string]int
 	activeReviewWorktrees map[string]int
-	repoWriteLocks        map[string]*sync.Mutex
+	repoWriteLocks        map[string]chan struct{}
 	verifiedEvidence      map[string]verifiedEvidenceEntry
 	pendingBG             int
 	pendingBGRoots        map[string]int
@@ -153,6 +153,7 @@ type bgTask struct {
 	flushFn       func()
 	mu            sync.Mutex
 	killRequested bool
+	reaped        bool
 }
 
 // lockedBuffer is a thread-safe bounded sliding-window buffer that optionally tees
@@ -642,15 +643,15 @@ func (m *Manager) beginSyncActivity(repoRoot string) (func(), error) {
 	return m.beginSyncActivityWithOptions(repoRoot, false)
 }
 
-func (m *Manager) repoWriteLock(repoRoot string) *sync.Mutex {
+func (m *Manager) repoWriteLock(repoRoot string) chan struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.repoWriteLocks == nil {
-		m.repoWriteLocks = make(map[string]*sync.Mutex)
+		m.repoWriteLocks = make(map[string]chan struct{})
 	}
 	lock := m.repoWriteLocks[repoRoot]
 	if lock == nil {
-		lock = &sync.Mutex{}
+		lock = make(chan struct{}, 1)
 		m.repoWriteLocks[repoRoot] = lock
 	}
 	return lock
@@ -660,8 +661,19 @@ func (m *Manager) repoWriteLock(repoRoot string) *sync.Mutex {
 // or role-scoped subagent dispatch is active for the repository containing rawPath,
 // and holds a synchronous activity slot until the returned release callback is invoked.
 func (m *Manager) BeginRepoWriteActivity(rawPath string) (func(), error) {
+	return m.BeginRepoWriteActivityContext(context.Background(), rawPath)
+}
+
+// BeginRepoWriteActivityContext is the context-aware variant of BeginRepoWriteActivity.
+//Why: Using a channel-based per-repo semaphore lets HTTP/MCP writers (apply_patch,
+// shared_assets import) abort promptly when ctx is canceled or times out instead of
+// hanging indefinitely behind another slow operation.
+func (m *Manager) BeginRepoWriteActivityContext(ctx context.Context, rawPath string) (func(), error) {
 	if m == nil || m.guard == nil {
 		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	//Why: Fail closed on path resolution or missing project ID instead of silently returning
 	// a no-op lock, so repo writers (apply_patch, shared_assets import) can never bypass
@@ -677,20 +689,86 @@ func (m *Manager) BeginRepoWriteActivity(rawPath string) (func(), error) {
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
 	//Why: Serialize concurrent repo writers (apply_patch, shared_assets import) per
 	// repository so overlapping stage/commit/rollback cycles cannot clobber each other.
-	repoMu := m.repoWriteLock(repoRoot)
-	repoMu.Lock()
+	sem := m.repoWriteLock(repoRoot)
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("begin repo write activity for %q: %w", proj, ctx.Err())
+	}
 	releaseSync, err := m.beginSyncActivity(repoRoot)
 	if err != nil {
-		repoMu.Unlock()
+		<-sem
 		return nil, err
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			releaseSync()
-			repoMu.Unlock()
+			<-sem
 		})
 	}, nil
+}
+
+// BeginRepoReadActivity registers a non-exclusive synchronous activity slot for the
+// repository containing rawPath without holding the per-repo exclusive write mutex.
+//Why: Long-running read-only code reviews (up to 30m) must still block conflicting
+// scoped dispatches and DevContainer lifecycle mutations via activeSync, without
+// blocking unrelated concurrent repo writers (apply_patch, shared_assets import).
+func (m *Manager) BeginRepoReadActivity(rawPath string) (func(), error) {
+	if m == nil || m.guard == nil {
+		return func() {}, nil
+	}
+	resolved, err := m.guard.Resolve(rawPath)
+	if err != nil {
+		return nil, fmt.Errorf("begin repo read activity: resolve %q: %w", rawPath, err)
+	}
+	proj := m.guard.ProjectID(resolved)
+	if proj == "" {
+		return nil, fmt.Errorf("begin repo read activity: path %q is not inside a repository project", rawPath)
+	}
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
+	releaseSync, err := m.beginSyncActivity(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(releaseSync)
+	}, nil
+}
+
+// waitForCommandContext waits for cmd.Wait() while honoring ctx cancellation without
+// racing killProcessGroup(cmd) against a leader PID that cmd.Wait() has already reaped.
+//Why: Commands created via exec.CommandContext + configureProcessGroup already run
+// killProcessGroup inside os/exec's synchronized cmd.Cancel hook on ctx cancellation;
+// manual fallback only fires when cmd.Cancel is nil and reaped is still false.
+func waitForCommandContext(ctx context.Context, cmd *exec.Cmd, onCancel func()) (error, bool) {
+	var reaped atomic.Bool
+	waitDone := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		reaped.Store(true)
+		waitDone <- err
+	}()
+
+	var waitErr error
+	timedOut := false
+	select {
+	case waitErr = <-waitDone:
+	case <-ctx.Done():
+		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
+		if cmd != nil && cmd.Cancel == nil && !reaped.Load() {
+			killProcessGroup(cmd)
+		}
+		if onCancel != nil {
+			onCancel()
+		}
+		waitErr = <-waitDone
+	}
+	if waitErr != nil && ctx.Err() != nil && !timedOut {
+		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
+	}
+	return waitErr, timedOut
 }
 
 // BeginScopedDispatch acquires exclusive write-scope coordination for repoRoot so
@@ -1026,27 +1104,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		return nil, fmt.Errorf("start control-plane CLI %q: %w", trimmedCLI, err)
 	}
 
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
-
-	var waitErr error
-	timedOut := false
-	select {
-	case waitErr = <-waitDone:
-	case <-execCtx.Done():
-		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		killProcessGroup(cmd)
-		waitErr = <-waitDone
-	}
-	if waitErr != nil && execCtx.Err() != nil {
-		if !timedOut {
-			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		}
-		//Why: cmd.Wait() has already returned and reaped the leader PID, so calling
-		// killProcessGroup(cmd) here would risk signaling a recycled PID/PGID.
-	}
+	waitErr, timedOut := waitForCommandContext(execCtx, cmd, nil)
 
 	duration := time.Since(start)
 	exitCode := extractCommandExitCode(cmd, waitErr)
@@ -1229,33 +1287,13 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		return nil, fmt.Errorf("start command: %w", err)
 	}
 
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
-
-	var waitErr error
-	timedOut := false
 	cleanedUp := false
-	select {
-	case waitErr = <-waitDone:
-	case <-execCtx.Done():
-		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		killProcessGroup(cmd)
+	waitErr, timedOut := waitForCommandContext(execCtx, cmd, func() {
 		if executor.Mode() == runtime.ModeDevContainer {
 			m.cleanupDevContainerExec(repoRoot, execID)
 			cleanedUp = true
 		}
-		waitErr = <-waitDone
-	}
-
-	if waitErr != nil && execCtx.Err() != nil {
-		if !timedOut {
-			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		}
-		//Why: cmd.Wait() has already returned and reaped the leader PID, so calling
-		// killProcessGroup(cmd) here would risk signaling a recycled PID/PGID.
-	}
+	})
 	// Always clean up tagged in-container processes on completion (including normal exit)
 	// so detached background processes cannot survive past command return and bypass
 	// post-run role write-policy enforcement.
@@ -1499,7 +1537,11 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 
 	waitDone := make(chan error, 1)
 	go func() {
-		waitDone <- bt.cmd.Wait()
+		err := bt.cmd.Wait()
+		bt.mu.Lock()
+		bt.reaped = true
+		bt.mu.Unlock()
+		waitDone <- err
 	}()
 
 	var waitErr error
@@ -1514,7 +1556,16 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		}
 	case <-taskCtx.Done():
 		timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
-		killProcessGroup(bt.cmd)
+		//Why: Rely on os/exec's synchronized cmd.Cancel hook when present; only fall back
+		// to manual killProcessGroup under bt.mu when cmd.Cancel is nil and leader not yet reaped.
+		if bt.cmd != nil && bt.cmd.Cancel == nil {
+			bt.mu.Lock()
+			stillLive := !bt.reaped
+			bt.mu.Unlock()
+			if stillLive {
+				killProcessGroup(bt.cmd)
+			}
+		}
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
@@ -1536,8 +1587,13 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if !timedOut {
 			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		}
-		if !leaderReaped {
-			killProcessGroup(bt.cmd)
+		if !leaderReaped && bt.cmd != nil && bt.cmd.Cancel == nil {
+			bt.mu.Lock()
+			stillLive := !bt.reaped
+			bt.mu.Unlock()
+			if stillLive {
+				killProcessGroup(bt.cmd)
+			}
 		}
 		if bt.customCancel != nil {
 			bt.customCancel()
@@ -2025,6 +2081,7 @@ func (m *Manager) KillBGAuthorized(id string, authorize func(project string) err
 
 	bt.mu.Lock()
 	alreadyDone := bt.info.Status != BGStatusRunning
+	reaped := bt.reaped
 	if !alreadyDone {
 		bt.killRequested = true
 	}
@@ -2032,7 +2089,16 @@ func (m *Manager) KillBGAuthorized(id string, authorize func(project string) err
 
 	if !alreadyDone {
 		bt.cancel()
-		killProcessGroup(bt.cmd)
+		//Why: bt.cancel() triggers os/exec's synchronized cmd.Cancel hook for CommandContext
+		// processes; avoid an unsynchronized killProcessGroup call that could race with cmd.Wait().
+		if !reaped && bt.cmd != nil && bt.cmd.Cancel == nil {
+			bt.mu.Lock()
+			stillLive := !bt.reaped
+			bt.mu.Unlock()
+			if stillLive {
+				killProcessGroup(bt.cmd)
+			}
+		}
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
@@ -2554,7 +2620,7 @@ func abortUnregisteredBGTask(bt *bgTask) {
 	if bt.cancel != nil {
 		bt.cancel()
 	}
-	if bt.cmd != nil {
+	if bt.cmd != nil && bt.cmd.Cancel == nil {
 		killProcessGroup(bt.cmd)
 	}
 	if bt.customCancel != nil {
