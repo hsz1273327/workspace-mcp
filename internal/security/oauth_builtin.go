@@ -834,7 +834,6 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 	tokenHash := hashTokenHex(rawRefresh)
 	now := s.nowFunc()
 
-	var persistErr error
 	s.mu.Lock()
 	rec, ok := s.refreshTokens[tokenHash]
 	if !ok || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
@@ -846,44 +845,53 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
 		return false
 	}
-	// Strict rotation: invalidate validated refresh token atomically after client/expiry verification.
-	delete(s.refreshTokens, tokenHash)
-	s.pruneExpiredRefreshLocked(now)
-	if s.stateFile != "" {
-		if err := s.saveStateFileLocked(); err != nil {
-			//Why: Roll back the in-memory deletion if persisting the rotated state fails so
-			// memory stays consistent with the unchanged on-disk state file instead of
-			// returning 500 while leaving the old token resurrectable after a restart.
-			s.refreshTokens[tokenHash] = rec
-			persistErr = err
-			slog.Error("failed to persist built-in oauth state_file after rotation", "path", s.stateFile, "error", err)
-		}
-	}
+	scope := rec.Scope
 	s.mu.Unlock()
-	if persistErr != nil {
-		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to persist refresh token rotation")
-		return false
-	}
 
-	s.issueTokenPair(w, clientID, rec.Scope)
-	return true
+	//Why: Perform refresh token rotation (validate old -> delete old -> prune/evict -> insert new ->
+	// single state_file persist) as one atomic transaction under s.mu with full map snapshot rollback
+	// so a transient write failure neither drops the old token on disk nor loses evicted entries.
+	return s.issueTokenPairWithRotation(w, clientID, scope, tokenHash)
 }
 
 func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, scope string) {
+	_ = s.issueTokenPairWithRotation(w, clientID, scope, "")
+}
+
+func (s *BuiltinOAuthServer) issueTokenPairWithRotation(w http.ResponseWriter, clientID, scope, rotateFromHash string) bool {
 	now := s.nowFunc()
 	accessToken, err := s.signAccessToken(clientID, scope, now)
 	if err != nil {
 		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to mint access token")
-		return
+		return false
 	}
 	refreshToken, err := randomBase64URL(builtinTokenBytes)
 	if err != nil {
 		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to mint refresh token")
-		return
+		return false
 	}
 
 	refreshHash := hashTokenHex(refreshToken)
 	s.mu.Lock()
+	if rotateFromHash != "" {
+		rec, ok := s.refreshTokens[rotateFromHash]
+		if !ok || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
+			if ok && now.After(rec.ExpiresAt) {
+				delete(s.refreshTokens, rotateFromHash)
+			}
+			s.pruneExpiredRefreshLocked(now)
+			s.mu.Unlock()
+			writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
+			return false
+		}
+	}
+	var snapshot map[string]refreshTokenRecord
+	if s.stateFile != "" {
+		snapshot = cloneRefreshTokens(s.refreshTokens)
+	}
+	if rotateFromHash != "" {
+		delete(s.refreshTokens, rotateFromHash)
+	}
 	s.pruneExpiredRefreshLocked(now)
 	if len(s.refreshTokens) >= builtinMaxRefresh {
 		s.evictOldestRefreshLocked()
@@ -895,11 +903,11 @@ func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, sco
 	}
 	if s.stateFile != "" {
 		if err := s.saveStateFileLocked(); err != nil {
-			delete(s.refreshTokens, refreshHash)
+			s.refreshTokens = snapshot
 			s.mu.Unlock()
 			slog.Error("failed to persist built-in oauth state_file", "path", s.stateFile, "error", err)
 			writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to persist issued refresh token")
-			return
+			return false
 		}
 	}
 	s.mu.Unlock()
@@ -914,6 +922,15 @@ func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, sco
 		RefreshToken: refreshToken,
 		Scope:        scope,
 	})
+	return true
+}
+
+func cloneRefreshTokens(src map[string]refreshTokenRecord) map[string]refreshTokenRecord {
+	dst := make(map[string]refreshTokenRecord, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 func (s *BuiltinOAuthServer) signAccessToken(clientID, scope string, now time.Time) (string, error) {

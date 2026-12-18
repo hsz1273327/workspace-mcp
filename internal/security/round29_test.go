@@ -1,6 +1,7 @@
 package security
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,9 +32,12 @@ func TestRound29RefreshTokenRotationRollsBackMemoryOnPersistFailure(t *testing.T
 		t.Fatalf("WriteFile: %v", err)
 	}
 	s := &BuiltinOAuthServer{
-		stateFile:     filepath.Join(blocker, "state.json"),
-		refreshTokens: make(map[string]refreshTokenRecord),
-		nowFunc:       func() time.Time { return time.Unix(1700000000, 0) },
+		signingSecret:   []byte("0123456789abcdef0123456789abcdef"),
+		accessTokenTTL:  time.Hour,
+		refreshTokenTTL: 24 * time.Hour,
+		stateFile:       filepath.Join(blocker, "state.json"),
+		refreshTokens:   make(map[string]refreshTokenRecord),
+		nowFunc:         func() time.Time { return time.Unix(1700000000, 0) },
 	}
 	rawToken := "test-refresh-token-r29"
 	tokHash := hashTokenHex(rawToken)
@@ -54,5 +58,49 @@ func TestRound29RefreshTokenRotationRollsBackMemoryOnPersistFailure(t *testing.T
 	}
 	if _, exists := s.refreshTokens[tokHash]; !exists {
 		t.Fatalf("expected old refresh token to be restored in memory when state persistence fails")
+	}
+	if len(s.refreshTokens) != 1 {
+		t.Fatalf("expected no leaked new refresh token in memory on failed rotation, got %d tokens", len(s.refreshTokens))
+	}
+}
+
+func TestRound29IssueTokenPairRestoresEvictedTokenOnPersistFailure(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	now := time.Unix(1700000000, 0)
+	s := &BuiltinOAuthServer{
+		signingSecret:   []byte("0123456789abcdef0123456789abcdef"),
+		accessTokenTTL:  time.Hour,
+		refreshTokenTTL: 24 * time.Hour,
+		stateFile:       filepath.Join(blocker, "state.json"),
+		refreshTokens:   make(map[string]refreshTokenRecord, builtinMaxRefresh),
+		nowFunc:         func() time.Time { return now },
+	}
+	oldestHash := hashTokenHex("oldest-token")
+	s.refreshTokens[oldestHash] = refreshTokenRecord{
+		ClientID:  "client-0",
+		Scope:     "mcp",
+		ExpiresAt: now.Add(time.Minute),
+	}
+	for i := 1; i < builtinMaxRefresh; i++ {
+		s.refreshTokens[hashTokenHex(fmt.Sprintf("tok-%d", i))] = refreshTokenRecord{
+			ClientID:  "client-other",
+			Scope:     "mcp",
+			ExpiresAt: now.Add(time.Duration(i+2) * time.Minute),
+		}
+	}
+	rec := httptest.NewRecorder()
+	s.issueTokenPair(rec, "client-new", "mcp")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if _, exists := s.refreshTokens[oldestHash]; !exists {
+		t.Fatalf("expected evicted oldest refresh token to be restored on persist failure")
+	}
+	if len(s.refreshTokens) != builtinMaxRefresh {
+		t.Fatalf("refreshTokens len = %d, want %d", len(s.refreshTokens), builtinMaxRefresh)
 	}
 }

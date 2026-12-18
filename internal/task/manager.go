@@ -908,11 +908,14 @@ func (m *Manager) RunControlCLI(ctx context.Context, project, workDir, cli strin
 	cmdCreds := creds
 	targetHost := extractHostFromProjectID(project)
 	if trimmedCLI == "git" {
-		resolvedHost, allowCreds := resolveGitCredentialHost(repoRoot, project, args, creds)
+		//Why: Pass resolvedDir (not repoRoot) so credential host scoping inspects the exact
+		// same gitdir/worktree/nested-repo config set validated by ValidateRepoGitConfig.
+		resolvedHost, allowCreds := resolveGitCredentialHost(resolvedDir, project, args, creds)
 		if !allowCreds {
 			slog.Warn("suppressing control-plane git credentials due to untrusted or unparseable remote/pushurl host",
 				"project", project,
 				"repo_root", repoRoot,
+				"work_dir", resolvedDir,
 			)
 			cmdCreds = nil
 			targetHost = ""

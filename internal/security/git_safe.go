@@ -158,6 +158,13 @@ func IsReadOnlyGitSubcommand(args []string) bool {
 // config vectors that cannot be exhaustively overridden via static -c flags, including
 // [alias], [include]/[includeIf], [filter *] clean/smudge/process, [diff *] external/command/textconv,
 // [merge *] driver, and shell [credential] helpers (!...).
+// GitRemoteEntry represents a remote url/pushurl entry discovered in repository git config.
+type GitRemoteEntry struct {
+	RemoteName string // lowercase remote name (e.g. "origin")
+	Key        string // "url" or "pushurl"
+	Value      string // cleaned remote URL value
+}
+
 func ValidateRepoGitConfig(workDir string) error {
 	trimmed := strings.TrimSpace(workDir)
 	if trimmed == "" {
@@ -168,11 +175,37 @@ func ValidateRepoGitConfig(workDir string) error {
 		return err
 	}
 	for _, cfgPath := range cfgPaths {
-		if err := scanGitConfigFile(cfgPath); err != nil {
+		if err := scanGitConfigFile(cfgPath, nil); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// ExtractRepoRemoteURLs discovers the exact same repository git config set validated by
+// ValidateRepoGitConfig (nearest gitdir, commondir, and config.worktree for workDir) and
+// extracts all [remote ...] url/pushurl entries using the shared fail-closed scanner.
+// Why: Sharing the config discovery and parser with ValidateRepoGitConfig guarantees that
+// credential host scoping cannot diverge on nested repos, worktrees, BOMs, line
+// continuations, inline assignments, legacy [remote.name] headers, or oversized configs.
+func ExtractRepoRemoteURLs(workDir string) ([]GitRemoteEntry, error) {
+	trimmed := strings.TrimSpace(workDir)
+	if trimmed == "" {
+		return nil, nil
+	}
+	cfgPaths, err := discoverRepoGitConfigPaths(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	var entries []GitRemoteEntry
+	for _, cfgPath := range cfgPaths {
+		if err := scanGitConfigFile(cfgPath, func(entry GitRemoteEntry) {
+			entries = append(entries, entry)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return entries, nil
 }
 
 func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
@@ -357,7 +390,7 @@ func existingPaths(paths ...string) []string {
 	return out
 }
 
-func scanGitConfigFile(cfgPath string) error {
+func scanGitConfigFile(cfgPath string, onRemote func(GitRemoteEntry)) error {
 	linfo, err := os.Lstat(cfgPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -396,10 +429,21 @@ func scanGitConfigFile(cfgPath string) error {
 		return fmt.Errorf("refusing control-plane git execution: repository config %q exceeds %d bytes", cfgPath, maxGitConfigScanBytes)
 	}
 
-	scanner := bufio.NewScanner(io.LimitReader(f, maxGitConfigScanBytes+1))
+	rawBytes, err := io.ReadAll(io.LimitReader(f, maxGitConfigScanBytes+1))
+	if err != nil {
+		return fmt.Errorf("read repository git config %q: %w", cfgPath, err)
+	}
+	if len(rawBytes) > maxGitConfigScanBytes {
+		slog.Warn("blocked control-plane git execution: repository .git/config exceeds size limit during read",
+			"config_path", cfgPath,
+		)
+		return fmt.Errorf("refusing control-plane git execution: repository config %q exceeds %d bytes", cfgPath, maxGitConfigScanBytes)
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(rawBytes)))
 	scanner.Buffer(make([]byte, 0, 64*1024), maxGitConfigScanBytes+1)
 
 	currentSection := ""
+	currentSubsection := ""
 	firstLine := true
 	var pending strings.Builder
 	processLine := func(rawLine string) error {
@@ -414,15 +458,13 @@ func scanGitConfigFile(cfgPath string) error {
 		if strings.HasPrefix(line, "[") {
 			end := findSectionHeaderEnd(line)
 			if end < 0 {
+				if onRemote != nil {
+					return fmt.Errorf("refusing control-plane git execution: malformed section header in repository git config %q", cfgPath)
+				}
 				return nil
 			}
 			header := strings.TrimSpace(line[1:end])
-			sectionName := header
-			// Handle both `[section "subsection"]` and legacy `[section.subsection]` syntax.
-			if sep := strings.IndexAny(header, " \t\"."); sep >= 0 {
-				sectionName = header[:sep]
-			}
-			currentSection = strings.ToLower(strings.TrimSpace(sectionName))
+			currentSection, currentSubsection = parseGitSectionHeader(header)
 			if currentSection == "include" || currentSection == "includeif" {
 				slog.Warn("blocked control-plane git execution due to unsafe repository .git/config section",
 					"config_path", cfgPath,
@@ -460,6 +502,13 @@ func scanGitConfigFile(cfgPath string) error {
 			)
 			return fmt.Errorf("refusing control-plane git execution: unsafe [%s] %s in repository git config (%s)", currentSection, key, reason)
 		}
+		if onRemote != nil && currentSection == "remote" && (key == "url" || key == "pushurl") {
+			onRemote(GitRemoteEntry{
+				RemoteName: strings.ToLower(strings.TrimSpace(currentSubsection)),
+				Key:        key,
+				Value:      stripGitConfigValue(val),
+			})
+		}
 		return nil
 	}
 
@@ -487,6 +536,69 @@ func scanGitConfigFile(cfgPath string) error {
 		return fmt.Errorf("scan repository git config %q: %w", cfgPath, err)
 	}
 	return nil
+}
+
+// parseGitSectionHeader parses both `[section "subsection"]` and legacy `[section.subsection]`
+// headers, returning the lowercased section name and unquoted subsection name.
+func parseGitSectionHeader(header string) (section, subsection string) {
+	sep := strings.IndexAny(header, " \t\".")
+	if sep < 0 {
+		return strings.ToLower(strings.TrimSpace(header)), ""
+	}
+	section = strings.ToLower(strings.TrimSpace(header[:sep]))
+	rest := strings.TrimSpace(header[sep:])
+	if strings.HasPrefix(rest, ".") {
+		return section, strings.TrimSpace(rest[1:])
+	}
+	if strings.HasPrefix(rest, "\"") && len(rest) >= 2 {
+		var b strings.Builder
+		escaped := false
+		for i := 1; i < len(rest); i++ {
+			ch := rest[i]
+			if escaped {
+				b.WriteByte(ch)
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				break
+			}
+			b.WriteByte(ch)
+		}
+		return section, b.String()
+	}
+	return section, rest
+}
+
+func stripGitConfigValue(raw string) string {
+	var b strings.Builder
+	inQuotes := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if escaped {
+			b.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' && inQuotes {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inQuotes = !inQuotes
+			continue
+		}
+		if !inQuotes && (ch == '#' || ch == ';') {
+			break
+		}
+		b.WriteByte(ch)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {

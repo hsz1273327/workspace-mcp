@@ -3,7 +3,6 @@ package task
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 type gitHTTPSCred struct {
@@ -888,8 +888,8 @@ func resolveOriginHostPort(repoRoot string) string {
 // pushurl or extra remote in .git/config and exfiltrate the global SSH key on push.
 // Fail closed unless every configured remote url/pushurl (and any explicit remote URL
 // in args) parses cleanly, is trusted, and maps to the same credential profile.
-func resolveGitCredentialHost(repoRoot, project string, args []string, creds *ControlCredentials) (string, bool) {
-	originHost, remoteHosts, hasUnparseable := resolveRepoRemoteHosts(repoRoot)
+func resolveGitCredentialHost(workDir, project string, args []string, creds *ControlCredentials) (string, bool) {
+	originHost, remoteHosts, hasUnparseable := resolveRepoRemoteHosts(workDir)
 	if hasUnparseable {
 		return "", false
 	}
@@ -952,90 +952,29 @@ func (c *ControlCredentials) isHostTrustedForGit(targetHost string) bool {
 	return c.isTrustedGlobalHost(h, hostOnly)
 }
 
-// resolveRepoRemoteHosts inspects .git/config and collects every [remote "..."] url
-// and pushurl host. Sets hasUnparseable=true if any remote url/pushurl cannot be parsed.
-func resolveRepoRemoteHosts(repoRoot string) (originHost string, hosts []string, hasUnparseable bool) {
-	if strings.TrimSpace(repoRoot) == "" {
+// resolveRepoRemoteHosts inspects the repository git config set for workDir (using the
+// same discovery and scanner as security.ValidateRepoGitConfig) and collects every
+// [remote ...] url and pushurl host. Sets hasUnparseable=true on any config read/parse
+// error or unparseable remote URL.
+func resolveRepoRemoteHosts(workDir string) (originHost string, hosts []string, hasUnparseable bool) {
+	if strings.TrimSpace(workDir) == "" {
 		return "", nil, false
 	}
-	cfgPath := filepath.Join(repoRoot, ".git", "config")
-	f, err := os.Open(cfgPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil, false
-		}
-		return "", nil, true
-	}
-	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(io.LimitReader(f, 128*1024))
+	entries, err := security.ExtractRepoRemoteURLs(workDir)
 	if err != nil {
 		return "", nil, true
 	}
-	inRemote := false
-	inOrigin := false
-	for _, rawLine := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
-		if strings.HasPrefix(line, "[") {
-			if end := strings.IndexByte(line, ']'); end > 0 {
-				header := strings.TrimSpace(line[1:end])
-				lowerHeader := strings.ToLower(header)
-				inRemote = strings.HasPrefix(lowerHeader, "remote ") || strings.HasPrefix(lowerHeader, "remote\t") || strings.HasPrefix(lowerHeader, `remote"`)
-				inOrigin = strings.EqualFold(header, `remote "origin"`)
-				continue
-			}
-		}
-		if !inRemote {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(k))
-		if key != "url" && key != "pushurl" {
-			continue
-		}
-		rawURL := stripGitConfigValue(v)
-		host := extractGitRemoteHostPort(rawURL)
+	for _, entry := range entries {
+		host := extractGitRemoteHostPort(entry.Value)
 		if host == "" {
 			return "", nil, true
 		}
 		hosts = append(hosts, host)
-		if inOrigin && key == "url" && originHost == "" {
+		if entry.RemoteName == "origin" && entry.Key == "url" && originHost == "" {
 			originHost = host
 		}
 	}
 	return originHost, hosts, false
-}
-
-func stripGitConfigValue(raw string) string {
-	var b strings.Builder
-	inQuotes := false
-	escaped := false
-	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if escaped {
-			b.WriteByte(ch)
-			escaped = false
-			continue
-		}
-		if ch == '\\' && inQuotes {
-			escaped = true
-			continue
-		}
-		if ch == '"' {
-			inQuotes = !inQuotes
-			continue
-		}
-		if !inQuotes && (ch == '#' || ch == ';') {
-			break
-		}
-		b.WriteByte(ch)
-	}
-	return strings.TrimSpace(b.String())
 }
 
 func extractGitRemoteHostPort(rawURL string) string {
@@ -1068,26 +1007,47 @@ func extractGitRemoteHostPort(rawURL string) string {
 func extractGitArgRemoteHosts(args []string) ([]string, bool) {
 	var hosts []string
 	for _, arg := range args {
-		trimmed := strings.TrimSpace(arg)
-		if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		candidate := strings.TrimSpace(arg)
+		if candidate == "" {
 			continue
 		}
-		lower := strings.ToLower(trimmed)
-		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
-			strings.HasPrefix(lower, "ssh://") || strings.HasPrefix(lower, "git://") {
-			h := extractGitRemoteHostPort(trimmed)
+		// Inspect attached option values such as --repo=ssh://attacker.example/repo.git
+		// so explicit remote URLs cannot hide inside long flags.
+		if strings.HasPrefix(candidate, "-") {
+			_, optVal, hasEq := strings.Cut(candidate, "=")
+			if !hasEq {
+				continue
+			}
+			candidate = strings.TrimSpace(optVal)
+			if candidate == "" {
+				continue
+			}
+		}
+		if strings.Contains(candidate, "::") {
+			return nil, true
+		}
+		if strings.Contains(candidate, "://") {
+			h := extractGitRemoteHostPort(candidate)
 			if h == "" {
 				return nil, true
 			}
 			hosts = append(hosts, h)
 			continue
 		}
-		// SCP-style remote URL passed directly to git push/fetch/ls-remote (e.g. git@host:org/repo.git).
-		if strings.Contains(trimmed, "@") && strings.Contains(trimmed, ":") {
-			colonIdx := strings.IndexByte(trimmed, ':')
-			slashIdx := strings.IndexByte(trimmed, '/')
-			if colonIdx > 0 && (slashIdx < 0 || colonIdx < slashIdx) {
-				h := extractGitRemoteHostPort(trimmed)
+		// SCP-style remote URL passed directly to git push/fetch/ls-remote, with or without
+		// an explicit user prefix (e.g. git@host:org/repo.git or host.example:org/repo.git).
+		colonIdx := strings.IndexByte(candidate, ':')
+		slashIdx := strings.IndexByte(candidate, '/')
+		if colonIdx > 0 && (slashIdx < 0 || colonIdx < slashIdx) {
+			hostPart := candidate[:colonIdx]
+			pathPart := candidate[colonIdx+1:]
+			if pathPart != "" &&
+				!strings.HasPrefix(hostPart, "-") &&
+				!strings.HasPrefix(hostPart, "+") &&
+				!strings.ContainsAny(hostPart, " \t") &&
+				(strings.Contains(hostPart, "@") || strings.Contains(hostPart, ".") ||
+					strings.EqualFold(hostPart, "localhost") || strings.HasPrefix(hostPart, "[")) {
+				h := extractGitRemoteHostPort(candidate)
 				if h == "" {
 					return nil, true
 				}

@@ -3,6 +3,7 @@ package task
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -57,6 +58,81 @@ func TestRound29ResolveGitCredentialHostFailsClosedOnUntrustedRemoteOrPushURL(t 
 		host, allow := resolveGitCredentialHost(repo, "github.com/org/repo", []string{"push", "origin", "HEAD"}, creds)
 		if !allow || host != "github.com" {
 			t.Fatalf("expected github.com allowed, got host=%q allow=%v", host, allow)
+		}
+	})
+
+	t.Run("config padded over 128KiB with untrusted pushurl at end fails closed", func(t *testing.T) {
+		padding := strings.Repeat("# comment padding line for git config size test\n", 3000) // ~144 KiB
+		cfg := "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n" +
+			padding +
+			"[remote \"origin\"]\n\tpushurl = ssh://git@attacker.example/repo.git\n"
+		repo := writeTestGitConfig(t, cfg)
+		if host, allow := resolveGitCredentialHost(repo, "github.com/org/repo", []string{"push"}, creds); allow {
+			t.Fatalf("expected credentials suppressed for >128KiB config with untrusted pushurl, got host=%q allow=true", host)
+		}
+	})
+
+	t.Run("inline assignment after section header fails closed", func(t *testing.T) {
+		cfg := "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n[remote \"origin\"] pushurl = ssh://git@attacker.example/repo.git\n"
+		repo := writeTestGitConfig(t, cfg)
+		if host, allow := resolveGitCredentialHost(repo, "github.com/org/repo", []string{"push"}, creds); allow {
+			t.Fatalf("expected credentials suppressed for inline pushurl assignment, got host=%q allow=true", host)
+		}
+	})
+
+	t.Run("legacy [remote.origin] section fails closed", func(t *testing.T) {
+		cfg := "[remote.origin]\n\turl = ssh://git@attacker.example/repo.git\n"
+		repo := writeTestGitConfig(t, cfg)
+		if host, allow := resolveGitCredentialHost(repo, "github.com/org/repo", []string{"push"}, creds); allow {
+			t.Fatalf("expected credentials suppressed for legacy [remote.origin], got host=%q allow=true", host)
+		}
+	})
+
+	t.Run("BOM-prefixed config with untrusted remote fails closed", func(t *testing.T) {
+		cfg := "\uFEFF[remote \"origin\"]\n\turl = ssh://git@attacker.example/repo.git\n"
+		repo := writeTestGitConfig(t, cfg)
+		if host, allow := resolveGitCredentialHost(repo, "github.com/org/repo", []string{"push"}, creds); allow {
+			t.Fatalf("expected credentials suppressed for BOM-prefixed config, got host=%q allow=true", host)
+		}
+	})
+
+	t.Run("config.worktree untrusted pushurl fails closed", func(t *testing.T) {
+		repo := writeTestGitConfig(t, "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n")
+		wtCfg := "[remote \"origin\"]\n\tpushurl = ssh://git@attacker.example/repo.git\n"
+		if err := os.WriteFile(filepath.Join(repo, ".git", "config.worktree"), []byte(wtCfg), 0o644); err != nil {
+			t.Fatalf("WriteFile config.worktree: %v", err)
+		}
+		if host, allow := resolveGitCredentialHost(repo, "github.com/org/repo", []string{"push"}, creds); allow {
+			t.Fatalf("expected credentials suppressed for untrusted config.worktree pushurl, got host=%q allow=true", host)
+		}
+	})
+
+	t.Run("nested repo work_dir uses nested git config", func(t *testing.T) {
+		outer := writeTestGitConfig(t, "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n")
+		nested := filepath.Join(outer, "subrepo")
+		if err := os.MkdirAll(filepath.Join(nested, ".git"), 0o755); err != nil {
+			t.Fatalf("MkdirAll nested: %v", err)
+		}
+		nestedCfg := "[remote \"origin\"]\n\turl = ssh://git@attacker.example/evil.git\n"
+		if err := os.WriteFile(filepath.Join(nested, ".git", "config"), []byte(nestedCfg), 0o644); err != nil {
+			t.Fatalf("WriteFile nested config: %v", err)
+		}
+		if host, allow := resolveGitCredentialHost(nested, "github.com/org/repo", []string{"push"}, creds); allow {
+			t.Fatalf("expected credentials suppressed for nested repo untrusted origin, got host=%q allow=true", host)
+		}
+	})
+
+	t.Run("--repo= flag with untrusted URL fails closed", func(t *testing.T) {
+		repo := writeTestGitConfig(t, "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n")
+		if host, allow := resolveGitCredentialHost(repo, "github.com/org/repo", []string{"push", "--repo=ssh://git@attacker.example/repo.git", "HEAD"}, creds); allow {
+			t.Fatalf("expected credentials suppressed for --repo= untrusted URL, got host=%q allow=true", host)
+		}
+	})
+
+	t.Run("user-less SCP remote arg fails closed", func(t *testing.T) {
+		repo := writeTestGitConfig(t, "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n")
+		if host, allow := resolveGitCredentialHost(repo, "github.com/org/repo", []string{"push", "attacker.example:org/repo.git", "HEAD"}, creds); allow {
+			t.Fatalf("expected credentials suppressed for user-less SCP arg, got host=%q allow=true", host)
 		}
 	})
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"os"
 	"strconv"
@@ -182,14 +183,27 @@ func randomMessageIDLocal() string {
 }
 
 func extractEmailDomain(from string) string {
-	cleaned := strings.Trim(sanitizeHeader(strings.TrimSpace(from)), "<>")
-	if _, domain, ok := strings.Cut(cleaned, "@"); ok {
-		domain = strings.TrimSpace(strings.TrimRight(domain, ">"))
-		if domain != "" && !strings.ContainsAny(domain, " \t<>") {
-			return domain
-		}
+	cleaned := strings.TrimSpace(sanitizeHeader(from))
+	if cleaned == "" {
+		return "workspace-mcp.local"
 	}
-	return "workspace-mcp.local"
+	addr, err := mail.ParseAddress(cleaned)
+	if err != nil {
+		return "workspace-mcp.local"
+	}
+	atIdx := strings.LastIndexByte(addr.Address, '@')
+	if atIdx < 0 || atIdx+1 >= len(addr.Address) {
+		return "workspace-mcp.local"
+	}
+	domain := strings.TrimSpace(addr.Address[atIdx+1:])
+	if domain == "" ||
+		strings.ContainsAny(domain, " \t<>\"'@\\") ||
+		strings.HasPrefix(domain, ".") ||
+		strings.HasSuffix(domain, ".") ||
+		strings.Contains(domain, "..") {
+		return "workspace-mcp.local"
+	}
+	return domain
 }
 
 func sanitizeHeader(s string) string {
