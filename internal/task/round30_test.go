@@ -39,8 +39,10 @@ func TestRound30_GHTeaSubcommandAllowlistAndFilePaths(t *testing.T) {
 		{"release", "download", "v0.5.3", "-D", "/home/workspace/.ssh"},
 		{"release", "download", "v0.5.3", "-D/etc"},
 		{"release", "download", "v0.5.3", "--dir", "../outside"},
+		{"release", "download", "v0.5.3", "-O", "/tmp/outside"},
 		{"run", "download", "123", "--dir=/tmp/out"},
 		{"run", "download", "123", "--destination", "/tmp/out"},
+		{"run", "download", "123", "-O/tmp/out"},
 	}
 	for _, args := range blockedGH {
 		if err := pol.validateGHArgsInDir(args, ""); err == nil {
@@ -58,6 +60,8 @@ func TestRound30_GHTeaSubcommandAllowlistAndFilePaths(t *testing.T) {
 		{"-R", "org/repo", "variable", "set", "BAR", "-f", "../secret"},
 		{"gist", "clone", "abc123", "/tmp/outside"},
 		{"gist", "clone", "abc123", "dest", "--", "--upload-pack=/bin/sh"},
+		{"gist", "edit", "--add", "/etc/passwd", "abc123"},
+		{"gist", "edit", "-a", "/etc/passwd", "abc123"},
 	} {
 		if err := denyPol.validateGHArgsInDir(args, ""); err == nil {
 			t.Errorf("expected denylist-mode file-path check to block gh %v", args)
@@ -70,6 +74,8 @@ func TestRound30_GHTeaSubcommandAllowlistAndFilePaths(t *testing.T) {
 		{"pulls", "list"},
 		{"releases", "list"},
 		{"release", "create", "--tag", "v0.5.3"},
+		// Exact long-flag matching prevents --note text from being misclassified as --notes-file.
+		{"releases", "create", "--tag", "v0.5.3", "--note", "/release/path-like-note"},
 	} {
 		if err := pol.validateTeaArgsInDir(args, ""); err != nil {
 			t.Errorf("expected default allowlist to permit tea %v, got: %v", args, err)
@@ -79,9 +85,25 @@ func TestRound30_GHTeaSubcommandAllowlistAndFilePaths(t *testing.T) {
 		{"admin", "users"},
 		{"webhooks", "list"},
 		{"releases", "list", "--dir", "/tmp/outside"},
+		{"releases", "create", "--tag", "v0.5.3", "--assets", "/etc/passwd"},
+		{"releases", "create", "--tag", "v0.5.3", "--assets", "ok.bin,/etc/passwd"},
+		{"releases", "create", "--tag", "v0.5.3", "-a", "/etc/passwd"},
+		{"releases", "create", "--tag", "v0.5.3", "--note-file", "/etc/passwd"},
 	} {
 		if err := pol.validateTeaArgsInDir(args, ""); err == nil {
 			t.Errorf("expected default allowlist to block tea %v", args)
+		}
+	}
+
+	// Optional-arg Git flags (--pretty, --relative) must not swallow following mandatory-denied flags.
+	for _, gitArgs := range [][]string{
+		{"log", "--pretty", "--output=/tmp/leak", "-1"},
+		{"diff", "--relative", "--output=/tmp/leak"},
+		{"show", "--pretty", "--output=/tmp/leak", "HEAD"},
+		{"log", "--format", "--output=/tmp/leak", "-1"},
+	} {
+		if err := pol.validateGitArgs(gitArgs); err == nil {
+			t.Errorf("expected optional-arg git bypass %v to be blocked", gitArgs)
 		}
 	}
 }
@@ -174,5 +196,24 @@ func TestRound30_GitCommitPolicyReusedMessageAndTemplate(t *testing.T) {
 	}
 	if err := evaluateGitCommitPolicyStatic(context.Background(), repo, repo, "github.com/o/r", []string{"commit", "-t", "commit_tpl.txt"}, os.Environ(), policy); err != nil {
 		t.Fatalf("expected commit -t template with Docs-Reviewed trailer to pass, got: %v", err)
+	}
+
+	// Git ignores -t when -m is also passed; template trailer must NOT bypass the gate.
+	if err := evaluateGitCommitPolicyStatic(context.Background(), repo, repo, "github.com/o/r", []string{"commit", "-t", "commit_tpl.txt", "-m", "chore: no trailer"}, os.Environ(), policy); err == nil {
+		t.Fatalf("expected commit -t <trailer-tpl> -m <no-trailer> to be blocked")
+	}
+
+	// --cleanup=scissors truncates everything after the scissors line.
+	scissorsMsg := "chore: update\n# ------------------------ >8 ------------------------\nDocs-Reviewed: no-change\n"
+	if err := evaluateGitCommitPolicyStatic(context.Background(), repo, repo, "github.com/o/r", []string{"commit", "--cleanup=scissors", "-m", scissorsMsg}, os.Environ(), policy); err == nil {
+		t.Fatalf("expected commit with trailer only after scissors cut line to be blocked")
+	}
+
+	// Bundled short options (-am, -aC) must be parsed properly.
+	if err := evaluateGitCommitPolicyStatic(context.Background(), repo, repo, "github.com/o/r", []string{"commit", "-am", "chore: update\n\nDocs-Reviewed: no-change"}, os.Environ(), policy); err != nil {
+		t.Fatalf("expected commit -am with Docs-Reviewed trailer to pass, got: %v", err)
+	}
+	if err := evaluateGitCommitPolicyStatic(context.Background(), repo, repo, "github.com/o/r", []string{"commit", "-aC", "HEAD"}, os.Environ(), policy); err != nil {
+		t.Fatalf("expected commit -aC HEAD with Docs-Reviewed trailer to pass, got: %v", err)
 	}
 }

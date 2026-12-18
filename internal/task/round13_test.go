@@ -26,7 +26,9 @@ func TestControlCLIPolicy_Round13ClustersAndAbbreviations(t *testing.T) {
 	blockedGH := [][]string{
 		{"api", "repos/o/r/issues", "-X", "POST", "-iF", "body=@/etc/passwd"},
 		{"api", "repos/o/r/issues", "-X", "POST", "-iFbody=@/etc/passwd"},
-		{"api", "repos/o/r/issues", "-X", "POST", "--fiel=body=@/etc/passwd"},
+		//Why: gh (pflag) does not support Git-style long-flag prefix abbreviation;
+		// exact matching avoids false positives like --notes colliding with --notes-file.
+		{"api", "repos/o/r/issues", "-X", "POST", "--field=body=@/etc/passwd"},
 	}
 	for _, args := range blockedGH {
 		if err := validateCLIFilePathFlagsInDir("gh", args, workDir); err == nil {

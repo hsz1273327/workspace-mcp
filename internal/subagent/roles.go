@@ -230,6 +230,7 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 	other := make(map[string]fs.FileMode)
 	skippedDirs := make(map[string][32]byte)
 	var capturedBytes int64
+	skippedBudget := &skippedDirBudget{}
 	checkCap := func() error {
 		if len(files)+len(symlinks)+len(dirs)+len(other) >= maxSnapshotFiles {
 			return fmt.Errorf("workspace exceeds role-policy snapshot limit (%d files); refusing to run scoped write enforcement without full coverage", maxSnapshotFiles)
@@ -237,10 +238,10 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 		return nil
 	}
 	// Capture .git metadata first so security-critical Git files always get priority in maxSnapshotTotalBytes.
-	if err := captureGitMetadataSnapshot(root, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap, captureData, &capturedBytes); err != nil {
+	if err := captureGitMetadataSnapshot(root, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap, captureData, &capturedBytes, skippedBudget); err != nil {
 		return nil, err
 	}
-	if err := walkRootFiles(root, repoRoot, "", files, symlinks, dirs, other, skippedDirs, captureData, &capturedBytes); err != nil {
+	if err := walkRootFiles(root, repoRoot, "", files, symlinks, dirs, other, skippedDirs, captureData, &capturedBytes, skippedBudget); err != nil {
 		return nil, err
 	}
 	return &WorkspaceSnapshot{
@@ -312,7 +313,7 @@ func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData
 	}, nil
 }
 
-func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes *int64) error {
+func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
 	gitInfo, err := root.Lstat(".git")
 	if err != nil || !gitInfo.IsDir() {
 		return nil
@@ -371,7 +372,7 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 			}
 			if e.IsDir() {
 				if child == ".git/objects" {
-					digest, digestErr := hashSkippedDirTree(root, repoRoot, child)
+					digest, digestErr := hashSkippedDirTree(root, repoRoot, child, skippedBudget)
 					if digestErr != nil {
 						return digestErr
 					}
@@ -415,11 +416,22 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 	return walkGitSubtree(".git")
 }
 
-func hashSkippedDirTree(root *os.Root, repoRoot, relDir string) ([32]byte, error) {
+// skippedDirBudget tracks aggregate entry, regular-file, and byte consumption
+// across all skipped directories in a single WorkspaceSnapshot capture.
+// Why: A per-directory budget that only counts regular files allows unbounded
+// directory/symlink fan-out or multiplying the cap across many skipped trees.
+type skippedDirBudget struct {
+	entries int
+	files   int
+	bytes   int64
+}
+
+func hashSkippedDirTree(root *os.Root, repoRoot, relDir string, budget *skippedDirBudget) ([32]byte, error) {
 	var zero [32]byte
+	if budget == nil {
+		budget = &skippedDirBudget{}
+	}
 	h := sha256.New()
-	var bytesHashed int64
-	filesHashed := 0
 
 	var walk func(cur string) error
 	walk = func(cur string) error {
@@ -436,6 +448,13 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string) ([32]byte, error
 			return entries[i].Name() < entries[j].Name()
 		})
 		for _, e := range entries {
+			budget.entries++
+			if budget.entries > maxSkippedDirContentFiles {
+				return fmt.Errorf(
+					"skipped directory %q exceeds aggregate entry snapshot budget (%d entries); refusing metadata-only verification",
+					relDir, maxSkippedDirContentFiles,
+				)
+			}
 			child := cur + "/" + e.Name()
 			// .git/objects/info/alternates is tracked individually with full content
 			// rollback in snap.files; exclude it from the skipped-dir digest so restoring it doesn't flag .git/objects.
@@ -464,7 +483,7 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string) ([32]byte, error
 				// Why: Never silently downgrade skipped-dir integrity verification to metadata-only
 				// (mode/size/mtime), because when direct-mode Landlock falls back to repoRoot for
 				// wildcard globs, a same-size/same-mtime rewrite could bypass EnforceWritePolicy.
-				if filesHashed >= maxSkippedDirContentFiles || bytesHashed+info.Size() > maxSkippedDirContentBytes {
+				if budget.files >= maxSkippedDirContentFiles || budget.bytes+info.Size() > maxSkippedDirContentBytes {
 					return fmt.Errorf(
 						"skipped directory %q exceeds content-hash snapshot budget (%d files / %d bytes); refusing metadata-only verification",
 						relDir, maxSkippedDirContentFiles, maxSkippedDirContentBytes,
@@ -479,11 +498,11 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string) ([32]byte, error
 				if copyErr != nil {
 					return fmt.Errorf("read skipped file %q: %w", child, copyErr)
 				}
-				if n > info.Size() || bytesHashed+n > maxSkippedDirContentBytes {
+				if n > info.Size() || budget.bytes+n > maxSkippedDirContentBytes {
 					return fmt.Errorf("skipped file %q exceeded expected size/budget during hashing", child)
 				}
-				bytesHashed += n
-				filesHashed++
+				budget.bytes += n
+				budget.files++
 			}
 		}
 		return nil
@@ -496,7 +515,7 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string) ([32]byte, error
 	return sum, nil
 }
 
-func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, captureData bool, capturedBytes *int64) error {
+func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
 	var entries []fs.DirEntry
 	var err error
 	if relDir == "" {
@@ -542,14 +561,14 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 				if strings.EqualFold(rel, ".git") {
 					continue
 				}
-				digest, digestErr := hashSkippedDirTree(root, repoRoot, rel)
+				digest, digestErr := hashSkippedDirTree(root, repoRoot, rel, skippedBudget)
 				if digestErr != nil {
 					return digestErr
 				}
 				skippedDirs[rel] = digest
 				continue
 			}
-			if err := walkRootFiles(root, repoRoot, rel, out, symlinks, dirs, other, skippedDirs, captureData, capturedBytes); err != nil {
+			if err := walkRootFiles(root, repoRoot, rel, out, symlinks, dirs, other, skippedDirs, captureData, capturedBytes, skippedBudget); err != nil {
 				return err
 			}
 			continue

@@ -622,6 +622,29 @@ func ghFirstSubcommand(args []string) string {
 	return ""
 }
 
+func teaFirstSubcommand(args []string) string {
+	skipNext := false
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		if arg == "" {
+			continue
+		}
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			flagName, _, hasEq := strings.Cut(arg, "=")
+			if !hasEq && (flagName == "-l" || flagName == "--login" || flagName == "-r" || flagName == "--repo" || flagName == "-R" || flagName == "--remote" || flagName == "-o" || flagName == "--output") {
+				skipNext = true
+			}
+			continue
+		}
+		return strings.ToLower(arg)
+	}
+	return ""
+}
+
 func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) error {
 	checkVal := func(flagName, val string) error {
 		if bad, reason := isOutsideWorkspaceFilePathInDir(val, workDir); bad {
@@ -629,19 +652,42 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 		}
 		return nil
 	}
+	checkForgeVal := func(flagName, val string) error {
+		//Why: tea releases --assets/-a accepts comma-separated file paths, so each
+		// element must be validated individually against the workspace boundary.
+		if cli == "tea" && (flagName == "--assets" || flagName == "-a") {
+			for _, part := range strings.Split(val, ",") {
+				if err := checkVal(flagName, strings.TrimSpace(part)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return checkVal(flagName, val)
+	}
 	gitLongFileFlags := []string{"--file", "--template"}
 	gitShortFileFlags := map[byte]bool{'F': true, 't': true}
 	forgeLongFileFlags := []string{
-		"--field", "--file", "--body-file", "--notes-file",
+		"--field", "--file", "--body-file", "--notes-file", "--note-file",
 		"--input", "--template", "--description-file", "--output",
 		"--env-file", "--source", "--config",
-		"--dir", "--destination",
+		"--dir", "--destination", "--assets",
 	}
-	forgeShortFileFlags := map[byte]bool{'F': true, 't': true, 'o': true, 'D': true}
-	if cli == "gh" {
+	forgeShortFileFlags := map[byte]bool{'F': true, 't': true, 'o': true, 'O': true, 'D': true}
+	switch cli {
+	case "gh":
 		firstPos := ghFirstSubcommand(args)
 		if firstPos == "secret" || firstPos == "variable" {
 			forgeShortFileFlags['f'] = true
+		}
+		if firstPos == "gist" {
+			forgeLongFileFlags = append(forgeLongFileFlags, "--add")
+			forgeShortFileFlags['a'] = true
+		}
+	case "tea":
+		firstPos := teaFirstSubcommand(args)
+		if firstPos == "releases" || firstPos == "release" || firstPos == "r" {
+			forgeShortFileFlags['a'] = true
 		}
 	}
 
@@ -653,10 +699,19 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 		return val
 	}
 
-	matchLongList := func(arg string, list []string) (string, bool) {
+	matchLongList := func(arg string, list []string, allowPrefixAbbrev bool) (string, bool) {
+		flagName, _, _ := strings.Cut(arg, "=")
 		for _, lf := range list {
-			if matchesDeniedLongFlag(arg, lf) {
-				return lf, true
+			if allowPrefixAbbrev {
+				if matchesDeniedLongFlag(arg, lf) {
+					return lf, true
+				}
+			} else {
+				//Why: Cobra/urfave flags in gh and tea do not support Git-style
+				// prefix abbreviation; exact matching prevents --note from colliding with --notes-file.
+				if flagName == lf {
+					return lf, true
+				}
 			}
 		}
 		return "", false
@@ -685,7 +740,7 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 		}
 		if strings.HasPrefix(arg, "--") {
 			_, eqVal, hasEq := strings.Cut(arg, "=")
-			if matched, ok := matchLongList(arg, longFileFlags); ok {
+			if matched, ok := matchLongList(arg, longFileFlags, !isForge); ok {
 				val := eqVal
 				if !hasEq && i+1 < len(args) {
 					val = args[i+1]
@@ -693,8 +748,10 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 				}
 				if isForge {
 					val = normalizeForgeVal(val)
-				}
-				if err := checkVal(matched, val); err != nil {
+					if err := checkForgeVal(matched, val); err != nil {
+						return err
+					}
+				} else if err := checkVal(matched, val); err != nil {
 					return err
 				}
 			}
@@ -718,8 +775,10 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 			}
 			if isForge {
 				val = normalizeForgeVal(val)
-			}
-			if err := checkVal(flagName, val); err != nil {
+				if err := checkForgeVal(flagName, val); err != nil {
+					return err
+				}
+			} else if err := checkVal(flagName, val); err != nil {
 				return err
 			}
 			break
@@ -733,11 +792,12 @@ func validateCLIFilePathFlagsInDir(cli string, args []string, workDir string) er
 			"-t": true, "--title": true, "-b": true, "--body": true,
 			"--body-file": true, "--notes": true, "--notes-file": true,
 			"--target": true, "--input": true, "--template": true,
-			"--description-file": true, "-o": true, "--output": true,
+			"--description-file": true, "-o": true, "-O": true, "--output": true,
 			"--config": true, "-X": true, "--method": true, "--header": true,
 			"-q": true, "--jq": true, "--cache": true, "--preview": true,
 			"-d": true, "--desc": true, "--filename": true,
 			"-D": true, "--dir": true, "--destination": true,
+			"-a": true, "--add": true, "-r": true, "--remove": true,
 		}
 		var pos []string
 		afterDoubleDash := false
@@ -839,7 +899,9 @@ func errControlCLINotAllowed(cli string) error {
 // diff/rebase; -S is pickaxe in log/show/diff but optional-attached --gpg-sign in rebase).
 // Using an explicit per-subcommand allowlist guarantees boolean or optional-attached flags
 // can never swallow a following mandatory-denied flag (--output, --exec) while keeping
-// common git workflows ergonomic.
+// common git workflows ergonomic. Optional-argument (OPTARG) flags such as --pretty,
+// --format, --relative, --contains, --merged, and --points-at are intentionally excluded
+// because Git allows them without a following value token.
 func gitPostSubcmdOptionConsumesValue(subcmd, arg string) bool {
 	if !strings.HasPrefix(arg, "-") || arg == "-" || strings.Contains(arg, "=") {
 		return false
@@ -850,8 +912,7 @@ func gitPostSubcmdOptionConsumesValue(subcmd, arg string) bool {
 	case "tag":
 		switch arg {
 		case "-m", "--message", "-F", "--file", "-u", "--local-user",
-			"--cleanup", "--sort", "--format", "--points-at",
-			"--contains", "--no-contains", "--merged", "--no-merged":
+			"--cleanup", "--sort", "--format":
 			return true
 		}
 		return false
@@ -871,15 +932,15 @@ func gitPostSubcmdOptionConsumesValue(subcmd, arg string) bool {
 	case "log", "rev-list", "shortlog", "whatchanged":
 		switch arg {
 		case "--grep", "--author", "--committer", "--since", "--after",
-			"--until", "--before", "--format", "--pretty", "--date",
+			"--until", "--before", "--date",
 			"-n", "--max-count", "--skip", "-L", "-S", "-G":
 			return true
 		}
 		return false
 	case "show", "diff":
 		switch arg {
-		case "--format", "--pretty", "--date", "-U", "--unified",
-			"-L", "-S", "-G", "--relative", "--src-prefix", "--dst-prefix":
+		case "--date", "-U", "--unified",
+			"-L", "-S", "-G", "--src-prefix", "--dst-prefix":
 			return true
 		}
 		return false
@@ -897,8 +958,7 @@ func gitPostSubcmdOptionConsumesValue(subcmd, arg string) bool {
 		return false
 	case "branch":
 		switch arg {
-		case "--sort", "--format", "--contains", "--no-contains",
-			"--merged", "--no-merged", "--points-at", "--set-upstream-to", "-u":
+		case "--sort", "--format", "--set-upstream-to", "-u":
 			return true
 		}
 		return false

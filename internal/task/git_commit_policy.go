@@ -682,85 +682,144 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 }
 
 func extractCommitMessage(ctx context.Context, root *os.Root, repoRoot, resolvedDir string, cmdEnv, commitArgs []string) string {
-	var parts []string
+	// Why: Model Git's commit-message precedence and --cleanup=scissors semantics so an
+	// ignored `-t/--template` or text after a scissors cut line cannot satisfy the
+	// Docs-Reviewed trailer check when the real commit message lacks it.
+	var explicitParts []string
+	var templateParts []string
+	var trailerParts []string
+	cleanupMode := ""
+
+	addShortVal := func(ch byte, val string) {
+		switch ch {
+		case 'm':
+			explicitParts = append(explicitParts, val)
+		case 'F':
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, val); content != "" {
+				explicitParts = append(explicitParts, content)
+			}
+		case 't':
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, val); content != "" {
+				templateParts = append(templateParts, content)
+			}
+		case 'C', 'c':
+			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, val); content != "" {
+				explicitParts = append(explicitParts, content)
+			}
+		}
+	}
+
 	for i := 0; i < len(commitArgs); i++ {
 		arg := commitArgs[i]
 		if arg == "--" {
 			break
 		}
 		switch {
-		case arg == "-m" || arg == "--message":
+		case arg == "--message":
 			if i+1 < len(commitArgs) {
-				parts = append(parts, commitArgs[i+1])
+				explicitParts = append(explicitParts, commitArgs[i+1])
 				i++
 			}
 		case strings.HasPrefix(arg, "--message="):
-			parts = append(parts, strings.TrimPrefix(arg, "--message="))
-		case strings.HasPrefix(arg, "-m") && len(arg) > 2:
-			parts = append(parts, arg[2:])
-		case arg == "-F" || arg == "--file":
+			explicitParts = append(explicitParts, strings.TrimPrefix(arg, "--message="))
+		case arg == "--file":
 			if i+1 < len(commitArgs) {
 				if content := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); content != "" {
-					parts = append(parts, content)
+					explicitParts = append(explicitParts, content)
 				}
 				i++
 			}
 		case strings.HasPrefix(arg, "--file="):
 			if content := readCommitMsgFile(root, repoRoot, resolvedDir, strings.TrimPrefix(arg, "--file=")); content != "" {
-				parts = append(parts, content)
+				explicitParts = append(explicitParts, content)
 			}
-		case strings.HasPrefix(arg, "-F") && len(arg) > 2:
-			if content := readCommitMsgFile(root, repoRoot, resolvedDir, arg[2:]); content != "" {
-				parts = append(parts, content)
-			}
-		case arg == "-t" || arg == "--template":
+		case arg == "--template":
 			if i+1 < len(commitArgs) {
 				if content := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); content != "" {
-					parts = append(parts, content)
+					templateParts = append(templateParts, content)
 				}
 				i++
 			}
 		case strings.HasPrefix(arg, "--template="):
 			if content := readCommitMsgFile(root, repoRoot, resolvedDir, strings.TrimPrefix(arg, "--template=")); content != "" {
-				parts = append(parts, content)
+				templateParts = append(templateParts, content)
 			}
-		case strings.HasPrefix(arg, "-t") && len(arg) > 2:
-			if content := readCommitMsgFile(root, repoRoot, resolvedDir, arg[2:]); content != "" {
-				parts = append(parts, content)
-			}
-		case arg == "-C" || arg == "--reuse-message" || arg == "-c" || arg == "--reedit-message":
+		case arg == "--reuse-message" || arg == "--reedit-message":
 			if i+1 < len(commitArgs) {
 				if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, commitArgs[i+1]); content != "" {
-					parts = append(parts, content)
+					explicitParts = append(explicitParts, content)
 				}
 				i++
 			}
 		case strings.HasPrefix(arg, "--reuse-message="):
 			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, strings.TrimPrefix(arg, "--reuse-message=")); content != "" {
-				parts = append(parts, content)
+				explicitParts = append(explicitParts, content)
 			}
 		case strings.HasPrefix(arg, "--reedit-message="):
 			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, strings.TrimPrefix(arg, "--reedit-message=")); content != "" {
-				parts = append(parts, content)
+				explicitParts = append(explicitParts, content)
 			}
-		case strings.HasPrefix(arg, "-C") && len(arg) > 2:
-			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, arg[2:]); content != "" {
-				parts = append(parts, content)
+		case arg == "--cleanup":
+			if i+1 < len(commitArgs) {
+				cleanupMode = strings.ToLower(strings.TrimSpace(commitArgs[i+1]))
+				i++
 			}
-		case strings.HasPrefix(arg, "-c") && len(arg) > 2:
-			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, arg[2:]); content != "" {
-				parts = append(parts, content)
-			}
+		case strings.HasPrefix(arg, "--cleanup="):
+			cleanupMode = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--cleanup=")))
 		case arg == "--trailer":
 			if i+1 < len(commitArgs) {
-				parts = append(parts, commitArgs[i+1])
+				trailerParts = append(trailerParts, commitArgs[i+1])
 				i++
 			}
 		case strings.HasPrefix(arg, "--trailer="):
-			parts = append(parts, strings.TrimPrefix(arg, "--trailer="))
+			trailerParts = append(trailerParts, strings.TrimPrefix(arg, "--trailer="))
+		case strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) >= 2:
+			// Parse standalone or bundled short options (e.g. -am "msg", -aF file, -aC HEAD).
+			shorts := arg[1:]
+			for j := 0; j < len(shorts); j++ {
+				ch := shorts[j]
+				switch ch {
+				case 'm', 'F', 't', 'C', 'c':
+					var val string
+					if j+1 < len(shorts) {
+						val = shorts[j+1:]
+					} else if i+1 < len(commitArgs) {
+						val = commitArgs[i+1]
+						i++
+					}
+					addShortVal(ch, val)
+					j = len(shorts) // remainder consumed as option value
+				}
+			}
 		}
 	}
-	return strings.Join(parts, "\n")
+
+	bodyParts := explicitParts
+	if len(bodyParts) == 0 {
+		bodyParts = templateParts
+	}
+	body := strings.Join(bodyParts, "\n")
+	if cleanupMode == "scissors" {
+		body = stripGitScissorsTail(body)
+	}
+	if len(trailerParts) == 0 {
+		return body
+	}
+	if body == "" {
+		return strings.Join(trailerParts, "\n")
+	}
+	return body + "\n" + strings.Join(trailerParts, "\n")
+}
+
+func stripGitScissorsTail(msg string) string {
+	lines := strings.Split(msg, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") && strings.Contains(trimmed, ">8") && strings.Contains(trimmed, "----") {
+			return strings.Join(lines[:i], "\n")
+		}
+	}
+	return msg
 }
 
 func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string) string {
