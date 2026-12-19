@@ -9,7 +9,9 @@ import (
 
 func validateSubagentRoleConfig(name string, role SubagentRoleConfig, maxTimeout time.Duration) error {
 	trimmed := strings.TrimSpace(name)
-	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n/\\:\x00") {
+	//Why: Reject leading/trailing whitespace in role map keys so configured roles cannot pass
+	// validation while remaining unreachable via trimmed runtime lookups.
+	if trimmed == "" || trimmed != name || strings.ContainsAny(trimmed, " \t\r\n/\\:\x00") {
 		return fmt.Errorf("invalid subagent.roles name %q", name)
 	}
 	em := strings.ToLower(strings.TrimSpace(role.ExecMode))

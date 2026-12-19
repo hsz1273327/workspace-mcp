@@ -1090,20 +1090,57 @@ func (c *registeredOAuthClient) isRedirectURIAllowed(redirectURI string) bool {
 	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Fragment != "" {
 		return false
 	}
-	lowerEscaped := strings.ToLower(u.EscapedPath())
-	if strings.Contains(u.Path, "..") || strings.Contains(lowerEscaped, "..") || strings.Contains(lowerEscaped, "%2e") {
+	//Why: Repeatedly unescape the raw path until convergence so double-encoded traversal
+	// sequences (e.g. %252e%252e or %255c) cannot escape the allowed callback path prefix
+	// on downstream servers that decode more than once.
+	cur := u.EscapedPath()
+	for step := 0; step < 8; step++ {
+		if !isSafeRedirectPath(cur) {
+			return false
+		}
+		next, unescErr := url.PathUnescape(cur)
+		if unescErr != nil {
+			return false
+		}
+		if next == cur {
+			break
+		}
+		cur = next
+		if step == 7 {
+			return false
+		}
+	}
+	if !isSafeRedirectPath(u.Path) || !isSafeRedirectPath(cur) {
 		return false
 	}
-	cleaned := path.Clean(u.Path)
+	cleaned := path.Clean(cur)
 	for _, rule := range c.allowedRedirectPrefixes {
 		if !strings.EqualFold(u.Scheme, rule.scheme) || !strings.EqualFold(u.Host, rule.host) {
 			continue
 		}
-		if strings.HasPrefix(u.Path, rule.path) && (strings.HasPrefix(cleaned, rule.path) || cleaned+"/" == rule.path) {
+		if strings.HasPrefix(u.Path, rule.path) && strings.HasPrefix(cur, rule.path) && (strings.HasPrefix(cleaned, rule.path) || cleaned+"/" == rule.path) {
 			return true
 		}
 	}
 	return false
+}
+
+func isSafeRedirectPath(p string) bool {
+	lower := strings.ToLower(p)
+	if strings.Contains(p, "..") || strings.Contains(p, "\\") || strings.Contains(p, "//") || strings.Contains(lower, "%2e") || strings.Contains(lower, "%5c") {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] <= 0x20 || p[i] == 0x7f {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func parseRedirectPrefixRule(raw string) (redirectPrefixRule, error) {

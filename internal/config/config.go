@@ -1769,7 +1769,9 @@ func validateBuiltinOAuthConfig(b BuiltinOAuthConfig) error {
 	if len(b.Clients) > 0 {
 		for rawID, c := range b.Clients {
 			clientID := strings.TrimSpace(rawID)
-			if clientID == "" || strings.ContainsAny(clientID, " \t\r\n") {
+			//Why: Reject leading/trailing whitespace in map keys because main.go registers raw keys
+			// while RBAC/OAuth lookups normalize trimmed IDs, which would silently fail closed.
+			if clientID == "" || clientID != rawID || strings.ContainsAny(clientID, " \t\r\n") {
 				return fmt.Errorf("invalid auth.oauth.builtin.clients key %q (must be a non-empty identifier without whitespace)", rawID)
 			}
 			fieldPrefix := fmt.Sprintf("auth.oauth.builtin.clients[%q]", clientID)

@@ -93,8 +93,10 @@ func NewWebhookNotifier(cfg config.WebhookNotificationConfig) (*WebhookNotifier,
 
 	statuses := make(map[string]struct{}, len(cfg.OnStatuses))
 	for _, s := range cfg.OnStatuses {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			statuses[trimmed] = struct{}{}
+		//Why: Config validation accepts case-insensitive on_statuses values, so normalize
+		// to lowercase here to match lowercase runtime task statuses.
+		if normalized := strings.ToLower(strings.TrimSpace(s)); normalized != "" {
+			statuses[normalized] = struct{}{}
 		}
 	}
 
@@ -126,7 +128,7 @@ func (n *WebhookNotifier) RedactedTarget() string {
 // NotifyTaskCompleted posts a structured JSON payload if event.Status matches configured statuses.
 func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCompletionEvent) error {
 	if len(n.statuses) > 0 {
-		if _, ok := n.statuses[event.Status]; !ok {
+		if _, ok := n.statuses[strings.ToLower(strings.TrimSpace(event.Status))]; !ok {
 			return nil
 		}
 	}

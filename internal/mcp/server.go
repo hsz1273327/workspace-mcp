@@ -530,6 +530,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			action := strings.ToLower(strings.TrimSpace(in.Action))
 			switch action {
 			case "list":
+				//Why: The shared assets inbox/outbox is intentionally a global cross-repo exchange
+				// space (verified by TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd); allowed_projects
+				// gates import/export repository targets, while admins who want to hide shared-space
+				// listings from a specific client can exclude "shared_assets" via denied_tools.
 				res, err := deps.Workspace.ListSharedAssets(inboxDir, outboxDir, in.SubDir, in.MaxDepth, in.MaxEntries)
 				if err != nil {
 					return nil, nil, err
