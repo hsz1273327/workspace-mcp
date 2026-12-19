@@ -9,6 +9,13 @@ import (
 	"unicode"
 )
 
+//Why: Normalize backslashes on all platforms (matching internal/config) so
+// Windows-style separators in denied_paths/writable_paths are not treated as
+// path.Match escape characters on Unix.
+func normalizeGlobSlash(s string) string {
+	return strings.ReplaceAll(filepath.ToSlash(s), "\\", "/")
+}
+
 // ValidateRelativeGlob validates a repository-relative glob pattern, rejecting
 // empty patterns, absolute paths, parent traversal (..), case-insensitive .git
 // segments, control characters, and malformed character classes.
@@ -37,7 +44,7 @@ func ValidateRelativeGlobWithOptions(pattern string, allowDotGit bool) error {
 	if !allowDotGit && HasGitMetadataSegment(pattern) {
 		return fmt.Errorf("glob pattern %q must not reference .git metadata", pattern)
 	}
-	slashed := filepath.ToSlash(pattern)
+	slashed := normalizeGlobSlash(pattern)
 	segs := strings.Split(slashed, "/")
 	for _, seg := range segs {
 		if seg == "" || seg == "." || seg == ".." {
@@ -52,6 +59,9 @@ func ValidateRelativeGlobWithOptions(pattern string, allowDotGit bool) error {
 		if seg != "**" {
 			if _, ok := parseSegmentGlob(seg); !ok {
 				return fmt.Errorf("glob pattern %q has malformed segment %q", pattern, seg)
+			}
+			if _, err := path.Match(seg, ""); err != nil {
+				return fmt.Errorf("glob pattern %q has malformed segment %q: %w", pattern, seg, err)
 			}
 		}
 	}
@@ -70,15 +80,18 @@ func MatchGlob(pattern, relPath string) bool {
 			return false
 		}
 	}
-	pSegs := strings.Split(filepath.ToSlash(pattern), "/")
+	pSegs := strings.Split(normalizeGlobSlash(pattern), "/")
 	for _, seg := range pSegs {
 		if seg != "**" {
 			if _, ok := parseSegmentGlob(seg); !ok {
 				return false
 			}
+			if _, err := path.Match(seg, ""); err != nil {
+				return false
+			}
 		}
 	}
-	tSegs := strings.Split(filepath.ToSlash(relPath), "/")
+	tSegs := strings.Split(normalizeGlobSlash(relPath), "/")
 	return matchGlobSegments(pSegs, tSegs)
 }
 
@@ -87,7 +100,7 @@ func MatchAnyGlob(patterns []string, relPath string) bool {
 	if relPath == "" {
 		return false
 	}
-	slashed := filepath.ToSlash(relPath)
+	slashed := normalizeGlobSlash(relPath)
 	for _, g := range patterns {
 		if MatchGlob(strings.TrimSpace(g), slashed) {
 			return true
@@ -142,10 +155,13 @@ func parseGlobSegmentsStrict(pattern string) ([]string, bool) {
 			return nil, false
 		}
 	}
-	segs := strings.Split(filepath.ToSlash(pattern), "/")
+	segs := strings.Split(normalizeGlobSlash(pattern), "/")
 	for _, seg := range segs {
 		if seg != "**" {
 			if _, ok := parseSegmentGlob(seg); !ok {
+				return nil, false
+			}
+			if _, err := path.Match(seg, ""); err != nil {
 				return nil, false
 			}
 		}
@@ -387,7 +403,9 @@ func runeIntervalsOverlap(a, b [][2]rune) bool {
 func segmentGlobsOverlap(a, b string) bool {
 	atomsA, okA := parseSegmentGlob(a)
 	atomsB, okB := parseSegmentGlob(b)
-	if !okA || !okB {
+	_, errA := path.Match(a, "")
+	_, errB := path.Match(b, "")
+	if !okA || !okB || errA != nil || errB != nil {
 		//Why: Fail closed on malformed glob syntax so invalid patterns cannot bypass overlap checks.
 		return true
 	}

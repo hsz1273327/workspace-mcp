@@ -272,7 +272,11 @@ func normalizeSnapshotMode(m fs.FileMode) fs.FileMode {
 }
 
 func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInfo, captureData bool, capturedBytes *int64) (snapshotEntry, error) {
-	if !captureData || info.Size() > maxSnapshotFileBytes || *capturedBytes+info.Size() > maxSnapshotTotalBytes {
+	//Why: Compute remaining budget explicitly and require rem > 0 so a 0-byte stat
+	// when capturedBytes == maxSnapshotTotalBytes never passes MaxBytes == 0
+	// (unbounded) into security.ReadFileInRoot.
+	rem := maxSnapshotTotalBytes - *capturedBytes
+	if !captureData || rem <= 0 || info.Size() < 0 || info.Size() > maxSnapshotFileBytes || info.Size() > rem {
 		sum, err := hashFileInRoot(safeRoot, rel)
 		if err != nil {
 			return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
@@ -280,7 +284,7 @@ func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInf
 		return snapshotEntry{hash: sum, mode: normalizeSnapshotMode(info.Mode()), captured: false}, nil
 	}
 	limit := int64(maxSnapshotFileBytes)
-	if rem := maxSnapshotTotalBytes - *capturedBytes; rem < limit {
+	if rem < limit {
 		limit = rem
 	}
 	data, readErr := security.ReadFileInRoot(safeRoot, rel, security.SafeOpenOptions{

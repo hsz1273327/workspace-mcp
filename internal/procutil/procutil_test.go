@@ -25,7 +25,7 @@ func TestConfigureProcessGroupLeaderExitWithLingeringChild(t *testing.T) {
 	// to os.ErrProcessDone.
 	for i := 0; i < 5; i++ {
 		ctx, cancel := context.WithCancel(context.Background())
-		cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 30 >/dev/null 2>&1 </dev/null & exit 0")
+		cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 1 >/dev/null 2>&1 </dev/null & exit 0")
 		ConfigureProcessGroup(cmd)
 		if err := cmd.Start(); err != nil {
 			cancel()
@@ -57,6 +57,33 @@ func TestConfigureProcessGroupNaturalExitRace(t *testing.T) {
 			t.Fatalf("iter %d: expected nil Wait() error on natural exit race, got: %v", i, err)
 		}
 	}
+}
+
+func TestConfigureProcessGroupConcurrentNaturalExitVsCancel(t *testing.T) {
+	//Why: Stress concurrent natural exit vs ctx cancellation under -race to verify
+	// that wrapped cmd.Cancel stays synchronized with os.Process.Wait without races.
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", "-c", "exit 0")
+			ConfigureProcessGroup(cmd)
+			if err := cmd.Start(); err != nil {
+				t.Errorf("start: %v", err)
+				return
+			}
+			go func() {
+				time.Sleep(time.Millisecond)
+				cancel()
+			}()
+			_ = cmd.Wait()
+			_ = KillProcessGroup(cmd, syscall.SIGKILL)
+		}()
+	}
+	wg.Wait()
 }
 
 func TestConfigureProcessGroupPreservesWaitDelayAndCancelOptOut(t *testing.T) {
@@ -120,6 +147,16 @@ func TestKillProcessGroupGuardsAndErrors(t *testing.T) {
 	}()
 	if err := KillProcessGroup(live, syscall.Signal(99999)); err == nil || errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
 		t.Fatalf("expected non-ESRCH error for invalid signal 99999, got: %v", err)
+	}
+
+	// After a process exits cleanly and is reaped, KillProcessGroup must return os.ErrProcessDone.
+	doneCmd := exec.Command("sh", "-c", "exit 0")
+	ConfigureProcessGroup(doneCmd)
+	if err := doneCmd.Run(); err != nil {
+		t.Fatalf("run doneCmd: %v", err)
+	}
+	if err := KillProcessGroup(doneCmd, syscall.SIGKILL); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("KillProcessGroup(exited) = %v, want os.ErrProcessDone", err)
 	}
 }
 

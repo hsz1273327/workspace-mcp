@@ -797,9 +797,10 @@ func (m *Manager) BeginRepoReadActivity(rawPath string) (func(), error) {
 
 // waitForCommandContext waits for cmd.Wait() while honoring ctx cancellation without
 // racing killProcessGroup(cmd) against a leader PID that cmd.Wait() has already reaped.
-//Why: Commands created via exec.CommandContext + configureProcessGroup already run
-// killProcessGroup inside os/exec's synchronized cmd.Cancel hook on ctx cancellation;
-// manual fallback only fires when cmd.Cancel is nil and reaped is still false.
+//Why: ConfigureProcessGroup delegates cmd.Cancel to os.Process.Kill (leader-only,
+// synchronized via sigMu/pidfd) to avoid signaling a recycled PID from watchCtx.
+// waitForCommandContext therefore always tears down the full process group (-pid)
+// under ReapGuard on ctx cancellation so non-leader descendants are killed cleanly.
 func waitForCommandContext(ctx context.Context, cmd *exec.Cmd, onCancel func()) (error, bool) {
 	var reaped procutil.ReapGuard
 	waitDone := make(chan error, 1)
@@ -815,7 +816,7 @@ func waitForCommandContext(ctx context.Context, cmd *exec.Cmd, onCancel func()) 
 	case waitErr = <-waitDone:
 	case <-ctx.Done():
 		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-		if cmd != nil && cmd.Cancel == nil {
+		if cmd != nil {
 			reaped.DoIfNotReaped(func() {
 				_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
 			})

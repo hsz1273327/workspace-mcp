@@ -32,6 +32,8 @@ func TestValidateRelativeGlob(t *testing.T) {
 		"foo./bar",
 		"foo /bar",
 		"unclosed[abc",
+		"bad[a-]",
+		"bad[]a]",
 	}
 	for _, g := range invalid {
 		if err := ValidateRelativeGlob(g); err == nil {
@@ -60,8 +62,12 @@ func TestMatchGlobAndMatchAnyGlob(t *testing.T) {
 		{"internal/*/foo.go", "internal/a/b/foo.go", false},
 		{"file?.txt", "file1.txt", true},
 		{"file?.txt", "file12.txt", false},
+		{"secret\\key.txt", "secret/key.txt", true},
+		{"secret/*", "secret\\key.txt", true},
 		{"", "anything", false},
 		{"[unclosed", "a", false},
+		{"[a-]", "a", false},
+		{"[]a]", "a", false},
 	}
 	for _, tc := range cases {
 		if got := MatchGlob(tc.pattern, tc.target); got != tc.want {
@@ -87,6 +93,7 @@ func TestGlobsOverlapAndOverlapsAnyGlob(t *testing.T) {
 		{"[a-c].txt", "[b-d].txt"},
 		{"[^a-bd-f]", "[b-d]"},
 		{"[b-d]", "[^a-bd-f]"},
+		{"secret\\key.txt", "secret/*"},
 		// Fail-closed on malformed or empty globs.
 		{"", "internal/**"},
 		{"internal/**", ""},
@@ -94,6 +101,8 @@ func TestGlobsOverlapAndOverlapsAnyGlob(t *testing.T) {
 		{"internal/**", "[unclosed"},
 		{"other/[unclosed", "internal/**"},
 		{"internal/**", "other/[unclosed"},
+		{"[a-]", "internal/**"},
+		{"internal/**", "[]a]"},
 	}
 	for _, pair := range overlapping {
 		if !GlobsOverlap(pair[0], pair[1]) {

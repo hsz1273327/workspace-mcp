@@ -11,8 +11,8 @@ import (
 )
 
 // ConfigureProcessGroup places cmd in its own process group, applies a bounded
-// default WaitDelay when unset, and upgrades any existing cmd.Cancel hook to
-// terminate the whole process group.
+// default WaitDelay when unset, and wraps any existing cmd.Cancel hook so that
+// natural leader exit races return os.ErrProcessDone without raw PID signaling.
 func ConfigureProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
@@ -27,14 +27,16 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 	if cmd.WaitDelay == 0 {
 		cmd.WaitDelay = defaultCmdWaitDelay
 	}
-	//Why: Only override cmd.Cancel when non-nil to preserve explicit opt-out semantics.
-	// Returning os.ErrProcessDone when SIGKILL succeeds or the process is already gone
-	// prevents os/exec watchCtx from overwriting a natural exit with ctx.Err() when the
-	// leader exited cleanly while a child still held the PGID, while propagating real
-	// kernel errors such as EPERM.
+	//Why: Only wrap cmd.Cancel when non-nil to preserve explicit opt-out semantics.
+	// Delegating to origCancel (cmd.Process.Kill) keeps cancellation synchronized with
+	// os.Process's internal sigMu/pidfd state so watchCtx can never signal a recycled
+	// PID/PGID after Process.Wait reaps the leader; full PGID teardown is performed by
+	// callers under ReapGuard via KillProcessGroup. Mapping nil/ESRCH/ErrProcessDone to
+	// os.ErrProcessDone prevents watchCtx from clobbering a natural exit with ctx.Err().
 	if cmd.Cancel != nil {
+		origCancel := cmd.Cancel
 		cmd.Cancel = func() error {
-			err := KillProcessGroup(cmd, syscall.SIGKILL)
+			err := origCancel()
 			if err == nil || errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
 				return os.ErrProcessDone
 			}
@@ -43,8 +45,9 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
-// KillProcessGroup sends sig to cmd's process group (-pid), falling back to the
-// leader PID if the group signal fails. Rejects non-positive signals fail-closed.
+// KillProcessGroup sends sig strictly to cmd's process group (-pid) without a
+// positive-PID fallback so a reaped leader PID cannot be signaled if recycled.
+// Rejects non-positive signals fail-closed.
 func KillProcessGroup(cmd *exec.Cmd, sig syscall.Signal) error {
 	if sig <= 0 {
 		return fmt.Errorf("procutil: invalid signal %d: must be positive", sig)
@@ -57,15 +60,8 @@ func KillProcessGroup(cmd *exec.Cmd, sig syscall.Signal) error {
 	if err == nil {
 		return nil
 	}
-	fallbackErr := syscall.Kill(pid, sig)
-	if fallbackErr == nil {
-		return nil
-	}
-	if errors.Is(err, syscall.ESRCH) && errors.Is(fallbackErr, syscall.ESRCH) {
+	if errors.Is(err, syscall.ESRCH) {
 		return os.ErrProcessDone
 	}
-	if !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	return fallbackErr
+	return err
 }
