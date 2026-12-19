@@ -284,7 +284,9 @@ func (m *Manager) workflowPRComment(ctx context.Context, project, resolvedDir, p
 		args = []string{"pr", "comment", num, "--repo", slug, "--body", body}
 	} else {
 		cli = "tea"
-		args = []string{"comment", num, body, "--repo", slug}
+		//Why: Place all flags before "--" so a comment body starting with '-' or '--'
+		// cannot be parsed as a Cobra/pflag CLI option by tea.
+		args = []string{"comment", "--repo", slug, "--", num, body}
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
@@ -490,7 +492,9 @@ func (m *Manager) workflowIssueComment(ctx context.Context, project, resolvedDir
 		args = []string{"issue", "comment", num, "--repo", slug, "--body", body}
 	} else {
 		cli = "tea"
-		args = []string{"comment", num, body, "--repo", slug}
+		//Why: Place all flags before "--" so a comment body starting with '-' or '--'
+		// cannot be parsed as a Cobra/pflag CLI option by tea.
+		args = []string{"comment", "--repo", slug, "--", num, body}
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {

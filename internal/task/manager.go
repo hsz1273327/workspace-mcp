@@ -1087,7 +1087,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		//Why: Explicitly pin --login to the project host's matching Gitea login so tea never
 		// falls back to an unrelated default login on another Gitea server. In tea v0.16.x,
 		// --login is a subcommand flag (not a global option), so it must follow the subcommand.
-		effectiveArgs = append(append([]string(nil), effectiveArgs...), "--login", loginName)
+		effectiveArgs = insertTeaLoginFlag(effectiveArgs, loginName)
 	}
 	if trimmedCLI == "git" {
 		//Why: Pass resolvedDir (not repoRoot) so credential host scoping inspects the exact

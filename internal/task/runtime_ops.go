@@ -373,10 +373,11 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 				})
 				continue
 			}
-			pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			imgOut, imgErr := exec.CommandContext(pruneCtx, "docker", "image", "prune", "-f").CombinedOutput()
-			bldOut, bldErr := exec.CommandContext(pruneCtx, "docker", "builder", "prune", "-f").CombinedOutput()
-			cancel()
+			//Why: Give each Docker prune command its own timeout and bounded output buffer so
+			// a slow image prune cannot starve builder prune and huge ID lists cannot bloat memory.
+			const maxGCPruneOutputBytes = 64 * 1024
+			imgOut, imgErr := runBoundedDockerPrune(ctx, 30*time.Second, maxGCPruneOutputBytes, "image", "prune", "-f")
+			bldOut, bldErr := runBoundedDockerPrune(ctx, 30*time.Second, maxGCPruneOutputBytes, "builder", "prune", "-f")
 			if imgErr != nil || bldErr != nil {
 				res.Items = append(res.Items, GCItemSummary{
 					Scope:  scope,
@@ -389,13 +390,64 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 					Scope:  scope,
 					Target: "docker_dangling_images_and_build_cache",
 					Action: "removed",
-					Detail: strings.TrimSpace(string(imgOut) + " " + string(bldOut)),
+					Detail: strings.TrimSpace(imgOut + " " + bldOut),
 				})
 			}
 		}
 	}
 
 	return res, nil
+}
+
+// insertTeaLoginFlag inserts "--login <loginName>" before the first "--" option terminator
+// (or appends it at the end if no "--" is present) so positional operands after "--" stay protected.
+func insertTeaLoginFlag(args []string, loginName string) []string {
+	out := make([]string, 0, len(args)+2)
+	for i, a := range args {
+		if a == "--" {
+			out = append(out, "--login", loginName)
+			out = append(out, args[i:]...)
+			return out
+		}
+		out = append(out, a)
+	}
+	return append(out, "--login", loginName)
+}
+
+type gcBoundedWriter struct {
+	limit     int
+	truncated bool
+	buf       strings.Builder
+}
+
+func (w *gcBoundedWriter) Write(p []byte) (int, error) {
+	rem := w.limit - w.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = w.buf.Write(p)
+		} else {
+			_, _ = w.buf.Write(p[:rem])
+			w.truncated = true
+		}
+	} else if len(p) > 0 {
+		w.truncated = true
+	}
+	return len(p), nil
+}
+
+func runBoundedDockerPrune(ctx context.Context, timeout time.Duration, maxBytes int, args ...string) (string, error) {
+	pruneCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(pruneCtx, "docker", args...)
+	w := &gcBoundedWriter{limit: maxBytes}
+	cmd.Stdout = w
+	cmd.Stderr = w
+	err := cmd.Run()
+	out := strings.TrimSpace(w.buf.String())
+	if w.truncated {
+		out += " ...[truncated]"
+	}
+	return out, err
 }
 
 func (m *Manager) hasActiveDockerWorkload() (bool, string) {

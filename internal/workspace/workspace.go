@@ -852,7 +852,9 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	outBuf.limit = maxGitStatusBytes
 
 	cmd := exec.CommandContext(cmdCtx, "git", gitArgs...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat")
+	//Why: Use a minimal allowlisted environment plus SafeGitEnvPairs so read-only git status
+	// never exposes ambient control-plane secret environment variables to git subprocesses.
+	cmd.Env = safeGitStatusEnv()
 	configureWorkspaceCmdGroup(cmd)
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
@@ -919,4 +921,26 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 
 func (b *boundedBuffer) Bytes() []byte {
 	return b.buf.Bytes()
+}
+
+func safeGitStatusEnv() []string {
+	allowed := map[string]struct{}{
+		"PATH": {}, "HOME": {}, "USER": {}, "TMPDIR": {}, "TEMP": {}, "TMP": {},
+		"LANG": {}, "LC_ALL": {}, "LC_CTYPE": {}, "TZ": {},
+	}
+	env := make([]string, 0, len(allowed)+8)
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if _, keep := allowed[k]; keep {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat")
+	for _, pair := range security.SafeGitEnvPairs() {
+		env = append(env, pair[0]+"="+pair[1])
+	}
+	return env
 }
