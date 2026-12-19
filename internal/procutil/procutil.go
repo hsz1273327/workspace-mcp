@@ -106,6 +106,10 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	if cmd == nil {
 		return errors.New("procutil: nil command"), false
 	}
+	//Why: Pin the leader PID via pidfd before spawning cmd.Wait() so the kernel
+	// cannot recycle the PID/PGID between kernel reap and MarkReaped().
+	pgPin := PinProcessGroup(cmd)
+	defer pgPin.Close()
 	if reaped == nil {
 		reaped = &ReapGuard{}
 	}

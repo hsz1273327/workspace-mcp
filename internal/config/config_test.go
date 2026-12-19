@@ -903,7 +903,7 @@ func TestGitCommitPolicyGlobValidation(t *testing.T) {
 		return cfg
 	}
 
-	for _, bad := range []string{"", " docs/**", "unclosed[abc", "../escape/**", ".git/**"} {
+	for _, bad := range []string{"", " docs/**", "unclosed[abc", "bad[z-a]", "bad[]a]", "../escape/**", ".git/**"} {
 		cfg := newValid()
 		cfg.Execution.ControlCLI.GitCommitPolicy.PublicSurfaceGlobs = []string{bad}
 		if err := cfg.Validate(); err == nil {

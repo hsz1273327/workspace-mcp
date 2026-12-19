@@ -77,6 +77,9 @@ func validateRolePathGlob(raw string, forbidDotGit bool) error {
 			return errors.New("writable_paths cannot target .git metadata")
 		}
 		if seg != "**" {
+			if !validSegmentGlobRanges(seg) {
+				return fmt.Errorf("path pattern has malformed segment %q", seg)
+			}
 			if _, err := path.Match(seg, ""); err != nil {
 				return fmt.Errorf("path pattern has malformed segment %q: %w", seg, err)
 			}
@@ -90,4 +93,55 @@ func validateRolePathGlob(raw string, forbidDotGit bool) error {
 		}
 	}
 	return nil
+}
+
+// validSegmentGlobRanges mirrors security.parseSegmentGlob character-class
+// validation (including rejecting inverted lo > hi ranges such as [z-a] that
+// path.Match accepts) without introducing an internal/config -> internal/security cycle.
+func validSegmentGlobRanges(pattern string) bool {
+	runes := []rune(pattern)
+	for i := 0; i < len(runes); i++ {
+		switch runes[i] {
+		case '\\':
+			if i+1 < len(runes) {
+				i++
+			}
+		case '[':
+			i++
+			if i < len(runes) && (runes[i] == '^' || runes[i] == '!') {
+				i++
+			}
+			closed := false
+			count := 0
+			for i < len(runes) {
+				if runes[i] == ']' && count > 0 {
+					closed = true
+					break
+				}
+				lo := runes[i]
+				if lo == '\\' && i+1 < len(runes) {
+					i++
+					lo = runes[i]
+				}
+				hi := lo
+				if i+2 < len(runes) && runes[i+1] == '-' && runes[i+2] != ']' {
+					i += 2
+					hi = runes[i]
+					if hi == '\\' && i+1 < len(runes) {
+						i++
+						hi = runes[i]
+					}
+				}
+				if lo > hi {
+					return false
+				}
+				count++
+				i++
+			}
+			if !closed {
+				return false
+			}
+		}
+	}
+	return true
 }

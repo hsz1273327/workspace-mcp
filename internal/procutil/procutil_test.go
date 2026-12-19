@@ -351,3 +351,19 @@ func TestOutputWithContextCapsStderr(t *testing.T) {
 		t.Fatalf("ExitError.Stderr length %d exceeded bounded cap %d", len(exitErr.Stderr), 2*defaultOutputStderrCap+128)
 	}
 }
+
+func TestPinProcessGroupNilSafeAndIdempotentClose(t *testing.T) {
+	var nilPin *ProcessGroupPin
+	nilPin.Close()
+	if pin := PinProcessGroup(nil); pin != nil {
+		t.Fatalf("PinProcessGroup(nil) = %v, want nil", pin)
+	}
+	cmd := exec.Command("sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	pin := PinProcessGroup(cmd)
+	_ = cmd.Wait()
+	pin.Close()
+	pin.Close()
+}

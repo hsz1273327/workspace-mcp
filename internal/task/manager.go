@@ -1588,6 +1588,10 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	}
 	defer closeResources()
 
+	//Why: Pin the leader PID via pidfd before spawning cmd.Wait() so the kernel
+	// cannot recycle the PID/PGID while watchBGTask/customCancel coordinate teardown.
+	pgPin := procutil.PinProcessGroup(bt.cmd)
+	defer pgPin.Close()
 	waitDone := make(chan error, 1)
 	go func() {
 		err := bt.cmd.Wait()

@@ -37,6 +37,7 @@ func TestValidateRelativeGlob(t *testing.T) {
 		"unclosed[abc",
 		"bad[a-]",
 		"bad[]a]",
+		"bad[z-a]",
 		" docs/**",
 		"docs/** ",
 	}
@@ -72,6 +73,7 @@ func TestMatchGlobAndMatchAnyGlob(t *testing.T) {
 		{"[unclosed", "a", false},
 		{"[a-]", "a", false},
 		{"[]a]", "a", false},
+		{"**/a/**/a/**/a/**/a/**/a/**/a/**/a/**/a/z", "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/x", false},
 	}
 	for _, tc := range cases {
 		if got := MatchGlob(tc.pattern, tc.target); got != tc.want {

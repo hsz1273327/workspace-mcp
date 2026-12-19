@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // KillTaggedProcesses terminates lingering Linux processes whose /proc/<pid>/environ
@@ -29,26 +31,20 @@ func KillTaggedProcesses(envKey, tagValue string, sig syscall.Signal) int {
 	)
 	signaled := make(map[int]struct{})
 	for pass := 0; pass < maxPasses; pass++ {
-		pids := findTaggedPIDs(needle, selfPID)
-		if len(pids) == 0 {
+		if signalTaggedPIDs(needle, selfPID, sig, signaled) == 0 {
 			break
-		}
-		for _, pid := range pids {
-			if err := syscall.Kill(pid, sig); err == nil {
-				signaled[pid] = struct{}{}
-			}
 		}
 		time.Sleep(pollInterval)
 	}
 	return len(signaled)
 }
 
-func findTaggedPIDs(needle []byte, selfPID int) []int {
+func signalTaggedPIDs(needle []byte, selfPID int, sig syscall.Signal, signaled map[int]struct{}) int {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil
+		return 0
 	}
-	var matched []int
+	found := 0
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -57,15 +53,38 @@ func findTaggedPIDs(needle []byte, selfPID int) []int {
 		if err != nil || pid <= 1 || pid == selfPID {
 			continue
 		}
-		envBytes, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
-		if err != nil || len(envBytes) == 0 {
+		//Why: Open a pidfd BEFORE reading /proc/<pid>/environ and signal via
+		// pidfd_send_signal so a process exiting mid-scan cannot cause a PID-reuse
+		// kill against an unrelated replacement process.
+		pidfd, fdErr := unix.PidfdOpen(pid, 0)
+		if fdErr == nil {
+			envBytes, readErr := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
+			if readErr == nil && len(envBytes) > 0 && hasExactEnvironEntry(envBytes, needle) {
+				found++
+				if err := unix.PidfdSendSignal(pidfd, sig, nil, 0); err == nil {
+					signaled[pid] = struct{}{}
+				}
+			}
+			_ = unix.Close(pidfd)
 			continue
 		}
-		if hasExactEnvironEntry(envBytes, needle) {
-			matched = append(matched, pid)
+		if fdErr != unix.ENOSYS && fdErr != unix.EPERM {
+			continue
+		}
+		envBytes, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
+		if err != nil || len(envBytes) == 0 || !hasExactEnvironEntry(envBytes, needle) {
+			continue
+		}
+		recheck, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
+		if err != nil || !hasExactEnvironEntry(recheck, needle) {
+			continue
+		}
+		found++
+		if err := syscall.Kill(pid, sig); err == nil {
+			signaled[pid] = struct{}{}
 		}
 	}
-	return matched
+	return found
 }
 
 func hasExactEnvironEntry(envBytes, needle []byte) bool {

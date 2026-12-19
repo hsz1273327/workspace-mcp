@@ -184,32 +184,47 @@ func OverlapsAnyGlob(pattern string, candidates []string) bool {
 }
 
 func matchGlobSegments(pSegs, tSegs []string) bool {
-	for len(pSegs) > 0 {
-		if pSegs[0] == "**" {
-			for len(pSegs) > 1 && pSegs[1] == "**" {
-				pSegs = pSegs[1:]
-			}
-			if len(pSegs) == 1 {
-				return true
-			}
-			for i := 0; i <= len(tSegs); i++ {
-				if matchGlobSegments(pSegs[1:], tSegs[i:]) {
-					return true
-				}
-			}
-			return false
+	//Why: Collapse adjacent "**" segments and memoize (pi, ti) states so repeated
+	// wildcards in client-supplied writable_paths cannot trigger exponential backtracking.
+	collapsed := make([]string, 0, len(pSegs))
+	for _, seg := range pSegs {
+		if seg == "**" && len(collapsed) > 0 && collapsed[len(collapsed)-1] == "**" {
+			continue
 		}
-		if len(tSegs) == 0 {
-			return false
-		}
-		ok, err := path.Match(pSegs[0], tSegs[0])
-		if err != nil || !ok {
-			return false
-		}
-		pSegs = pSegs[1:]
-		tSegs = tSegs[1:]
+		collapsed = append(collapsed, seg)
 	}
-	return len(tSegs) == 0
+	pn, tn := len(collapsed), len(tSegs)
+	stride := tn + 1
+	memo := make([]uint8, (pn+1)*stride) // 0=unvisited, 1=false, 2=true
+	var match func(pi, ti int) bool
+	match = func(pi, ti int) bool {
+		if pi == pn {
+			return ti == tn
+		}
+		idx := pi*stride + ti
+		if memo[idx] != 0 {
+			return memo[idx] == 2
+		}
+		ok := false
+		if collapsed[pi] == "**" {
+			if pi+1 == pn {
+				ok = true
+			} else {
+				ok = match(pi+1, ti) || (ti < tn && match(pi, ti+1))
+			}
+		} else if ti < tn {
+			if m, err := path.Match(collapsed[pi], tSegs[ti]); err == nil && m {
+				ok = match(pi+1, ti+1)
+			}
+		}
+		if ok {
+			memo[idx] = 2
+		} else {
+			memo[idx] = 1
+		}
+		return ok
+	}
+	return match(0, 0)
 }
 
 type segmentAtomKind uint8

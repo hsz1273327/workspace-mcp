@@ -835,6 +835,10 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start subagent (%s): %w", e.runtime, err)
 	}
+	//Why: Pin the leader PID via pidfd before spawning cmd.Wait() so the kernel
+	// cannot recycle the PID/PGID while timeout/Cancel coordinate teardown.
+	pgPin := procutil.PinProcessGroup(cmd)
+	defer pgPin.Close()
 
 	waitDone := make(chan error, 1)
 	go func() {
