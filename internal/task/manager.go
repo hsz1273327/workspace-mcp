@@ -1620,13 +1620,12 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	go func() {
 		if !pinned && procutil.WaitBeforeReap(bt.cmd) {
 			//Why: Without a pidfd pin, the leader is still an un-reaped zombie whose
-			// PID/PGID cannot be reused yet. Quiesce lingering same-PGID descendants
-			// when kill/timeout was requested or customCancel requires full teardown,
-			// then mark bt.reaped before cmd.Wait() without firing onReaped early.
+			// PID/PGID cannot be reused yet. Unconditionally quiesce any lingering
+			// same-PGID descendants before marking bt.reaped (matching WaitWithContext
+			// and Engine.Run) so a late KillBG/timeout during WaitDelay cannot leak
+			// children after raw -pid signaling is disabled, without firing onReaped early.
 			bt.mu.Lock()
-			if bt.killRequested || taskCtx.Err() != nil || bt.customCancel != nil {
-				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
-			}
+			_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 			bt.reaped = true
 			bt.mu.Unlock()
 		}

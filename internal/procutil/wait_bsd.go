@@ -23,12 +23,12 @@ func WaitBeforeReap(cmd *exec.Cmd) bool {
 	}
 	defer func() { _ = unix.Close(kq) }()
 
-	changes := []unix.Kevent_t{{
-		Ident:  uint64(cmd.Process.Pid),
-		Filter: unix.EVFILT_PROC,
-		Flags:  unix.EV_ADD | unix.EV_ONESHOT,
-		Fflags: unix.NOTE_EXIT,
-	}}
+	//Why: unix.SetKevent populates Ident with the target-native integer width
+	// (uint64 on 64-bit Darwin/BSD and uint32 on 32-bit BSD targets).
+	var ev unix.Kevent_t
+	unix.SetKevent(&ev, cmd.Process.Pid, unix.EVFILT_PROC, unix.EV_ADD|unix.EV_ONESHOT)
+	ev.Fflags = unix.NOTE_EXIT
+	changes := []unix.Kevent_t{ev}
 	events := make([]unix.Kevent_t, 1)
 	for {
 		_, err := unix.Kevent(kq, changes, events, nil)

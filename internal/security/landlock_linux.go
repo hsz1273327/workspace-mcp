@@ -206,6 +206,11 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 	env := withTempDirEnv(req.Env, req.TempDir)
 
 	if mode == SandboxOff {
+		//Why: Silently running unsandboxed when block_tcp, read-only repo, or no-exec
+		// confinement was requested would drop mandatory security boundaries (mirroring landlock_other.go).
+		if req.Config.BlockTCPConnect || req.ReadOnlyRepo || req.DisallowRWExec {
+			return nil, fmt.Errorf("linux landlock confinement (block_tcp=%t, read_only=%t, disallow_rw_exec=%t) cannot be enforced when execution.sandbox.mode is %q", req.Config.BlockTCPConnect, req.ReadOnlyRepo, req.DisallowRWExec, mode)
+		}
 		cmd := exec.CommandContext(ctx, targetBin, req.Args...)
 		cmd.Dir = req.WorkDir
 		cmd.Env = env
@@ -215,6 +220,10 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 	abi := LandlockABIVersion()
 	if abi < 1 {
 		if mode == SandboxAuto {
+			//Why: Fail closed on ABI=0 kernels when mandatory confinement flags cannot be enforced.
+			if req.Config.BlockTCPConnect || req.ReadOnlyRepo || req.DisallowRWExec {
+				return nil, fmt.Errorf("linux landlock confinement (block_tcp=%t, read_only=%t, disallow_rw_exec=%t) cannot be enforced on this kernel (ABI=0)", req.Config.BlockTCPConnect, req.ReadOnlyRepo, req.DisallowRWExec)
+			}
 			slog.Warn("Linux Landlock LSM unavailable on this kernel; running control-plane command without Landlock sandbox (execution.sandbox.mode=auto)",
 				"command", command,
 			)
