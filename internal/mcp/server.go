@@ -40,20 +40,6 @@ type Dependencies struct {
 // ListWorkspacesInput is the input schema for list_workspaces.
 type ListWorkspacesInput struct{}
 
-// CloneRepoInput is the input schema for clone_repo.
-type CloneRepoInput struct {
-	Provider   string `json:"provider,omitempty" jsonschema:"Recommended URL-free provider or workspace.host_aliases key (e.g. github, gitlab, bitbucket, codeberg, or custom alias) used with owner and repo"`
-	Host       string `json:"host,omitempty" jsonschema:"Optional explicit Git host when provider is not used"`
-	Owner      string `json:"owner,omitempty" jsonschema:"Repository owner or organization name (used with provider or host)"`
-	Repo       string `json:"repo,omitempty" jsonschema:"Repository name (used with provider or host)"`
-	Protocol   string `json:"protocol,omitempty" jsonschema:"Clone protocol when using provider/host: https (default) or ssh"`
-	URL        string `json:"url,omitempty" jsonschema:"Legacy full Git repository URL (prefer provider+owner+repo to avoid MCP host URL filtering)"`
-	Branch     string `json:"branch,omitempty" jsonschema:"Optional branch or tag to check out"`
-	Depth      int    `json:"depth,omitempty" jsonschema:"Optional shallow clone depth (positive integer)"`
-	Background bool   `json:"background,omitempty" jsonschema:"Run git clone as a background task returning task_id for bg_task(action=wait) (recommended for large repos)"`
-	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
-}
-
 // DevContainerControlInput is the input schema for devcontainer_control.
 type DevContainerControlInput struct {
 	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
@@ -132,11 +118,6 @@ type SearchCodeInput struct {
 	MaxResults int    `json:"max_results,omitempty" jsonschema:"Maximum matches to return (default 50, max 200)"`
 }
 
-// GitStatusInput is the input schema for git_status.
-type GitStatusInput struct {
-	Dir string `json:"dir" jsonschema:"Git repository directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>"`
-}
-
 // RunCommandInput is the input schema for run_bash and run_python.
 type RunCommandInput struct {
 	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
@@ -145,45 +126,102 @@ type RunCommandInput struct {
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional sync timeout in seconds (default 30s, capped at server max_sync_timeout default 45s; use start_bg for >15-20s operations)"`
 }
 
-// RunControlCLIInput is the input schema for run_control_cli.
-type RunControlCLIInput struct {
-	Project    string   `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
-	WorkDir    string   `json:"work_dir" jsonschema:"Working directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>/..."`
-	CLI        string   `json:"cli" jsonschema:"Control-plane CLI binary to run outside DevContainer (must be one of: gh, tea, git)"`
-	Args       []string `json:"args" jsonschema:"Argument array passed directly to the CLI without shell interpretation"`
-	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
+// GitWorkflowInput is the strongly-typed input schema for git_workflow.
+type GitWorkflowInput struct {
+	Action     string `json:"action" jsonschema:"Git workflow action. Read-only: status, diff, log, show, branch_list, tag_list, rev_parse. Write-gated: clone, switch, branch_create, branch_delete, add, commit, restore, reset (soft/mixed only), stash, merge, cherry_pick, revert, tag_create, rm, mv, fetch, pull (--no-rebase/--ff-only), push (origin only, no --force). Note: rebase is permanently unsupported."`
+	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
+	WorkDir    string `json:"work_dir,omitempty" jsonschema:"Repository directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo> (required for all actions except clone)"`
+	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds"`
+
+	// Clone parameters (action=clone)
+	Provider   string `json:"provider,omitempty" jsonschema:"For action=clone: recommended URL-free provider or workspace.host_aliases key (e.g. github, gitlab, bitbucket, codeberg, or custom alias) used with owner and repo"`
+	Host       string `json:"host,omitempty" jsonschema:"For action=clone: optional explicit Git host when provider is not used"`
+	Owner      string `json:"owner,omitempty" jsonschema:"For action=clone: repository owner or organization name (used with provider or host)"`
+	Repo       string `json:"repo,omitempty" jsonschema:"For action=clone: repository name (used with provider or host)"`
+	Protocol   string `json:"protocol,omitempty" jsonschema:"For action=clone: clone protocol when using provider/host: https (default) or ssh"`
+	URL        string `json:"url,omitempty" jsonschema:"For action=clone: legacy full Git repository URL (prefer provider+owner+repo)"`
+	Depth      int    `json:"depth,omitempty" jsonschema:"For action=clone: optional shallow clone depth (positive integer)"`
+	Background bool   `json:"background,omitempty" jsonschema:"For action=clone: run git clone as a background task returning task_id for bg_task(action=wait)"`
+
+	// Diff / Log / Show / RevParse
+	Ref      string `json:"ref,omitempty" jsonschema:"Git ref/commit/range for diff, log, show, or rev_parse"`
+	BaseRef  string `json:"base_ref,omitempty" jsonschema:"Base ref for diff range (used with head_ref)"`
+	HeadRef  string `json:"head_ref,omitempty" jsonschema:"Head ref for diff range (used with base_ref)"`
+	Staged   bool   `json:"staged,omitempty" jsonschema:"For diff/restore: operate on staged index changes"`
+	StatOnly bool   `json:"stat_only,omitempty" jsonschema:"For diff/show: show diffstat summary only"`
+	NameOnly bool   `json:"name_only,omitempty" jsonschema:"For diff/show: show changed file names only"`
+	Limit    int    `json:"limit,omitempty" jsonschema:"For log: maximum commits to return (default 20, max 200)"`
+	Oneline  bool   `json:"oneline,omitempty" jsonschema:"For log: compact one-line format"`
+	Short    bool   `json:"short,omitempty" jsonschema:"For rev_parse: print short SHA"`
+
+	// Paths / File operations (validated inside work_dir)
+	Paths       []string `json:"paths,omitempty" jsonschema:"Repository-relative file paths (for diff, log, add, commit, restore, reset, rm, mv)"`
+	All         bool     `json:"all,omitempty" jsonschema:"For add: stage all changes (git add -A); for branch_list: include remote branches"`
+	Destination string   `json:"destination,omitempty" jsonschema:"For mv: destination repository-relative path"`
+
+	// Branch / Tag / Merge / Remote sync
+	Branch      string `json:"branch,omitempty" jsonschema:"Branch name (for clone, switch, branch_create, branch_delete, merge, pull, push)"`
+	StartPoint  string `json:"start_point,omitempty" jsonschema:"Optional start ref for branch_create"`
+	Tag         string `json:"tag,omitempty" jsonschema:"Tag name (for tag_create)"`
+	Message     string `json:"message,omitempty" jsonschema:"Commit, tag, or stash message"`
+	NoFF        bool   `json:"no_ff,omitempty" jsonschema:"For merge: create a merge commit (--no-ff)"`
+	FFOnly      bool   `json:"ff_only,omitempty" jsonschema:"For merge/pull: fast-forward only (--ff-only)"`
+	Force       bool   `json:"force,omitempty" jsonschema:"For branch_delete: force-delete unmerged branch (-D). Ignored/forbidden on push."`
+	SetUpstream bool   `json:"set_upstream,omitempty" jsonschema:"For push: set upstream tracking (-u)"`
+	Tags        bool   `json:"tags,omitempty" jsonschema:"For fetch/push: include tags (--tags)"`
+	Prune       bool   `json:"prune,omitempty" jsonschema:"For fetch: prune deleted remote-tracking branches (--prune)"`
+
+	// Stash / Reset / Revert / CherryPick
+	StashAction string `json:"stash_action,omitempty" jsonschema:"For stash: list, push, pop, apply, or drop"`
+	StashRef    string `json:"stash_ref,omitempty" jsonschema:"For stash pop/apply/drop: stash ref such as stash@{0}"`
+	ResetMode   string `json:"reset_mode,omitempty" jsonschema:"For reset: soft or mixed (default mixed; hard is forbidden)"`
+	Commit      string `json:"commit,omitempty" jsonschema:"Target commit SHA or ref (for cherry_pick, revert, tag_create)"`
+	NoCommit    bool   `json:"no_commit,omitempty" jsonschema:"For cherry_pick/revert: apply changes without creating a commit (--no-commit)"`
 }
 
 // ForgeWorkflowInput is the input schema for forge_workflow.
 type ForgeWorkflowInput struct {
-	Action         string                         `json:"action" jsonschema:"Workflow action: list_milestones, list_issues, create_milestone, create_issue, check_item, verify_gate, or create_release"`
+	Action         string                         `json:"action" jsonschema:"Workflow action. Read-only: list_milestones, list_issues, verify_gate, pr_list, pr_view, pr_checks, issue_view, run_list, run_view, release_list, release_view, auth_status. Write-gated: create_milestone, create_issue, check_item, create_release, pr_create, pr_comment, pr_edit, pr_merge (merge/squash only, no rebase), issue_comment, issue_edit, issue_close."`
 	Project        string                         `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
 	WorkDir        string                         `json:"work_dir" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>"`
 	Platform       string                         `json:"platform,omitempty" jsonschema:"Optional forge platform override: github or gitea (auto-detected from repository host when omitted)"`
-	Title          string                         `json:"title,omitempty" jsonschema:"Title for create_milestone, create_issue, or create_release"`
+	Title          string                         `json:"title,omitempty" jsonschema:"Title for create_milestone, create_issue, create_release, pr_create, pr_edit, or issue_edit"`
 	Description    string                         `json:"description,omitempty" jsonschema:"Goal description for create_milestone"`
 	DueOn          string                         `json:"due_on,omitempty" jsonschema:"Optional milestone due date (YYYY-MM-DD)"`
-	State          string                         `json:"state,omitempty" jsonschema:"Optional state filter for list_milestones and list_issues: open, closed, or all (default open)"`
-	Limit          int                            `json:"limit,omitempty" jsonschema:"Optional max items for list_milestones and list_issues (default 30, max 100)"`
+	State          string                         `json:"state,omitempty" jsonschema:"Optional state filter for list_milestones, list_issues, and pr_list (open, closed, merged, all)"`
+	Limit          int                            `json:"limit,omitempty" jsonschema:"Optional max items for list actions (default 30, max 100)"`
 	Background     string                         `json:"background,omitempty" jsonschema:"Issue background section (for create_issue)"`
 	Scope          string                         `json:"scope,omitempty" jsonschema:"Issue proposed scope section (for create_issue)"`
 	Invariants     string                         `json:"invariants,omitempty" jsonschema:"Optional security/engineering invariants section (for create_issue)"`
 	Checkpoints    []task.WorkflowCheckpointInput `json:"checkpoints,omitempty" jsonschema:"Structured checkpoints list [{kind: research|dev|test|docs|review, text: ...}] (for create_issue)"`
-	Milestone      string                         `json:"milestone,omitempty" jsonschema:"Optional milestone name (for create_issue or list_issues filter)"`
-	Labels         []string                       `json:"labels,omitempty" jsonschema:"Optional label names (for create_issue or list_issues filter)"`
-	IssueNumber    int                            `json:"issue_number,omitempty" jsonschema:"Target issue number (for check_item and verify_gate)"`
+	Milestone      string                         `json:"milestone,omitempty" jsonschema:"Optional milestone name (for create_issue, issue_edit, or list_issues filter)"`
+	Labels         []string                       `json:"labels,omitempty" jsonschema:"Optional label names (for create_issue, pr_create, or list_issues filter)"`
+	IssueNumber    int                            `json:"issue_number,omitempty" jsonschema:"Target issue number (for check_item, verify_gate, issue_view, issue_comment, issue_edit, issue_close)"`
 	ItemIndex      int                            `json:"item_index,omitempty" jsonschema:"1-based checkpoint index to mark complete (for check_item)"`
 	ItemMatch      string                         `json:"item_match,omitempty" jsonschema:"Substring matching a checkpoint item when item_index is omitted (for check_item)"`
 	EvidenceID     string                         `json:"evidence_id,omitempty" jsonschema:"Optional control-plane task ID (e.g. rev-... or bg-...) or external CI/run reference verifying the checkpoint (for check_item)"`
 	Note           string                         `json:"note,omitempty" jsonschema:"Traceable evidence note for research/dev or external checkpoints (for check_item; balanced parentheses allowed)"`
 	EvidenceSource string                         `json:"evidence_source,omitempty" jsonschema:"Evidence source for check_item: control_plane (default; verifies local start_bg/review_code/docs checks) or external (allows external CI/terminal evidence with required note or evidence_id, tagged as external)"`
-	Tag            string                         `json:"tag,omitempty" jsonschema:"Semver release tag such as v0.5.0 (for create_release)"`
+	Tag            string                         `json:"tag,omitempty" jsonschema:"Semver release tag such as v0.5.0 (for create_release or release_view)"`
 	Target         string                         `json:"target,omitempty" jsonschema:"Optional target branch or commit SHA (for create_release)"`
-	Draft          bool                           `json:"draft,omitempty" jsonschema:"Create release as draft (for create_release)"`
+	Draft          bool                           `json:"draft,omitempty" jsonschema:"Create release or PR as draft (for create_release or pr_create)"`
 	Prerelease     bool                           `json:"prerelease,omitempty" jsonschema:"Mark release as prerelease (for create_release)"`
 	DryRun         bool                           `json:"dry_run,omitempty" jsonschema:"Render and validate template without publishing (for create_issue and create_release)"`
 	ZH             *task.ReleaseNotesLang         `json:"zh,omitempty" jsonschema:"Chinese release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
 	EN             *task.ReleaseNotesLang         `json:"en,omitempty" jsonschema:"English release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
+	PRNumber       int                            `json:"pr_number,omitempty" jsonschema:"Target pull request number (for pr_view, pr_comment, pr_edit, pr_merge, pr_checks)"`
+	Body           string                         `json:"body,omitempty" jsonschema:"Body/comment text (for pr_create, pr_comment, pr_edit, issue_comment, issue_edit)"`
+	Base           string                         `json:"base,omitempty" jsonschema:"Target base branch (for pr_create, pr_edit)"`
+	Head           string                         `json:"head,omitempty" jsonschema:"Source head branch (for pr_create)"`
+	AddLabels      []string                       `json:"add_labels,omitempty" jsonschema:"Labels to add (for pr_edit, issue_edit)"`
+	RemoveLabels   []string                       `json:"remove_labels,omitempty" jsonschema:"Labels to remove (for pr_edit, issue_edit)"`
+	MergeMethod    string                         `json:"merge_method,omitempty" jsonschema:"For pr_merge: merge or squash (default merge; rebase is permanently unsupported)"`
+	DeleteBranch   bool                           `json:"delete_branch,omitempty" jsonschema:"For pr_merge: delete remote head branch after merge"`
+	Reason         string                         `json:"reason,omitempty" jsonschema:"For issue_close (GitHub): completed or not_planned"`
+	Branch         string                         `json:"branch,omitempty" jsonschema:"For run_list: filter CI runs by branch"`
+	Workflow       string                         `json:"workflow,omitempty" jsonschema:"For run_list: filter CI runs by workflow file or name"`
+	RunID          int64                          `json:"run_id,omitempty" jsonschema:"For run_view: numeric CI workflow run ID"`
+	LogFailed      bool                           `json:"log_failed,omitempty" jsonschema:"For run_view: include failed step logs (--log-failed)"`
 }
 
 // StartBGInput is the input schema for start_bg.
@@ -197,11 +235,11 @@ type StartBGInput struct {
 // BGTaskInput is the input schema for bg_task.
 type BGTaskInput struct {
 	Action         string `json:"action" jsonschema:"Background task action: list (list all tracked tasks), wait (wait for completion or poll incremental output; set wait_timeout_sec=0 for immediate non-blocking poll), or kill (terminate a running task and its process group)"`
-	ID             string `json:"id,omitempty" jsonschema:"Background task ID returned by start_bg, clone_repo(background=true), devcontainer_control(background=true), review_code, or dispatch_subagent (required for action=wait and action=kill)"`
+	ID             string `json:"id,omitempty" jsonschema:"Background task ID returned by start_bg, git_workflow(action=clone, background=true), devcontainer_control(background=true), review_code, or dispatch_subagent (required for action=wait and action=kill)"`
 	Offset         int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from (for action=wait)"`
 	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768, for action=wait)"`
 	WaitTimeoutSec *int   `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion (for action=wait): 0 for immediate non-blocking poll, omitted uses server default (default 25s), clamped to server/per-client max_bg_wait_timeout (default 60s)"`
-	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false, for action=wait)"`
+	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false, for action=wait; set true for offset-consistent streaming when ANSI/CR sequences may span chunk boundaries)"`
 }
 
 // RuntimeOpsInput is the input schema for runtime_ops.
@@ -269,34 +307,6 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "clone_repo",
-		Description: "Clone a remote Git repository into the canonical <host>/<owner>/<repo> workspace directory on the control plane (enforcing allowed_projects) and return its dot-free alias. Prefer passing URL-free provider+owner+repo (e.g. provider=github) to avoid host URL interception, and set background=true for large repos.",
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CloneRepoInput) (*sdkmcp.CallToolResult, any, error) {
-		cloneOpts := cloneOptionsFromConfig(deps.Config, task.CloneRepoOptions{
-			URL:        in.URL,
-			Provider:   in.Provider,
-			Host:       in.Host,
-			Owner:      in.Owner,
-			Repo:       in.Repo,
-			Protocol:   in.Protocol,
-			Branch:     in.Branch,
-			Depth:      in.Depth,
-			Timeout:    time.Duration(in.TimeoutSec) * time.Second,
-			Background: in.Background,
-		})
-		if projID, resolveErr := task.ResolveCloneProjectID(cloneOpts); resolveErr != nil {
-			return nil, nil, resolveErr
-		} else if err := authorizeProjectID(ctx, authz, projID); err != nil {
-			return nil, nil, err
-		}
-		res, err := deps.Tasks.CloneRepoWithOptions(ctx, cloneOpts)
-		if err != nil {
-			return nil, nil, err
-		}
-		return jsonToolResult(res)
-	})
-
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "devcontainer_control",
 		Description: "Inspect status, start/warm up (up), rebuild (--remove-existing-container), or stop the Dev Container for a repository (accepts dot-free workspace alias ws_... or canonical path). Set background=true for up or rebuild when pulling/building large images, then track progress with bg_task(action=wait).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DevContainerControlInput) (*sdkmcp.CallToolResult, any, error) {
@@ -349,7 +359,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Path); err != nil {
 			return nil, nil, err
 		}
-		res, err := deps.Workspace.ReadFile(in.Path, in.StartLine, in.MaxLines)
+		res, err := deps.Workspace.ReadFileContext(ctx, in.Path, in.StartLine, in.MaxLines)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -364,8 +374,12 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
-		if !in.DryRun && deps.Tasks != nil && deps.Tasks.IsLifecycleActiveForPath(in.WorkDir) {
-			return nil, nil, errors.New("repository DevContainer lifecycle operation is currently in progress; retry apply_patch after lifecycle completes")
+		if !in.DryRun && deps.Tasks != nil {
+			releaseWrite, lockErr := deps.Tasks.BeginRepoWriteActivityContext(ctx, in.WorkDir)
+			if lockErr != nil {
+				return nil, nil, lockErr
+			}
+			defer releaseWrite()
 		}
 		res, err := deps.Workspace.ApplyPatch(in.WorkDir, in.Patch, in.DryRun)
 		if err != nil {
@@ -516,6 +530,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			action := strings.ToLower(strings.TrimSpace(in.Action))
 			switch action {
 			case "list":
+				//Why: The shared assets inbox/outbox is intentionally a global cross-repo exchange
+				// space (verified by TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd); allowed_projects
+				// gates import/export repository targets, while admins who want to hide shared-space
+				// listings from a specific client can exclude "shared_assets" via denied_tools.
 				res, err := deps.Workspace.ListSharedAssets(inboxDir, outboxDir, in.SubDir, in.MaxDepth, in.MaxEntries)
 				if err != nil {
 					return nil, nil, err
@@ -529,6 +547,11 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dest); err != nil {
 					return nil, nil, err
 				}
+				releaseWrite, lockErr := deps.Tasks.BeginRepoWriteActivityContext(ctx, in.Dest)
+				if lockErr != nil {
+					return nil, nil, lockErr
+				}
+				defer releaseWrite()
 				res, err := deps.Workspace.ImportAssetFromShared(inboxDir, outboxDir, in.Source, in.Dest, maxImportBytes, in.Overwrite)
 				if err != nil {
 					return nil, nil, err
@@ -718,27 +741,113 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "git_status",
-		Description: "Inspect read-only Git branch and working-tree status for a repository (accepts dot-free workspace alias ws_... or canonical path).",
-		Annotations: readOnlyAnn,
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in GitStatusInput) (*sdkmcp.CallToolResult, any, error) {
-		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.Dir); err != nil {
-			return nil, nil, err
+		Name:        "git_workflow",
+		Description: "Strongly-typed control-plane Git workflow tool (reusing control-plane credentials and safe.directory). Read-only actions: status, diff, log, show, branch_list, tag_list, rev_parse. Write-gated actions: clone (URL-free provider+owner+repo, optional background=true), switch, branch_create, branch_delete, add, commit (with git_commit_policy), restore, reset (soft/mixed only), stash, merge, cherry_pick, revert, tag_create, rm, mv, fetch, pull (--no-rebase/--ff-only), push (origin only, no --force). Permanently bans git rebase.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in GitWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		if action == "" {
+			return nil, nil, errors.New("git_workflow requires non-empty action")
 		}
-		res, err := deps.Workspace.GitStatus(ctx, in.Dir)
-		if err != nil {
-			if errors.Is(err, exec.ErrNotFound) {
-				deps.Tasks.NotifyMissingTool("git_status", in.Dir, "git", err)
+		if !task.IsGitWorkflowReadOnlyAction(action) {
+			if err := authorizeWriteAction(ctx, authz, "git_workflow(action="+action+")"); err != nil {
+				return nil, nil, err
 			}
-			return nil, nil, err
 		}
-		deps.Tasks.TouchActivity(in.Dir)
-		return jsonToolResult(res)
+		switch action {
+		case "status":
+			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
+				return nil, nil, err
+			}
+			res, err := deps.Workspace.GitStatus(ctx, in.WorkDir)
+			if err != nil {
+				if errors.Is(err, exec.ErrNotFound) {
+					deps.Tasks.NotifyMissingTool("git_workflow", in.WorkDir, "git", err)
+				}
+				return nil, nil, err
+			}
+			deps.Tasks.TouchActivity(in.WorkDir)
+			return jsonToolResult(res)
+
+		case "clone":
+			cloneOpts := cloneOptionsFromConfig(deps.Config, task.CloneRepoOptions{
+				URL:        in.URL,
+				Provider:   in.Provider,
+				Host:       in.Host,
+				Owner:      in.Owner,
+				Repo:       in.Repo,
+				Protocol:   in.Protocol,
+				Branch:     in.Branch,
+				Depth:      in.Depth,
+				Timeout:    time.Duration(in.TimeoutSec) * time.Second,
+				Background: in.Background,
+			})
+			if projID, resolveErr := task.ResolveCloneProjectID(cloneOpts); resolveErr != nil {
+				return nil, nil, resolveErr
+			} else if err := authorizeProjectID(ctx, authz, projID); err != nil {
+				return nil, nil, err
+			}
+			res, err := deps.Tasks.CloneRepoWithOptions(ctx, cloneOpts)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(res)
+
+		default:
+			proj, err := deps.Workspace.ResolveProject(in.Project)
+			if err != nil {
+				return nil, nil, err
+			}
+			if proj != "" {
+				if err := authorizeProjectID(ctx, authz, proj); err != nil {
+					return nil, nil, err
+				}
+			}
+			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
+				return nil, nil, err
+			}
+			res, err := deps.Tasks.RunGitWorkflow(ctx, task.GitWorkflowRequest{
+				Action:      action,
+				Project:     proj,
+				WorkDir:     in.WorkDir,
+				TimeoutSec:  in.TimeoutSec,
+				Ref:         in.Ref,
+				BaseRef:     in.BaseRef,
+				HeadRef:     in.HeadRef,
+				Staged:      in.Staged,
+				StatOnly:    in.StatOnly,
+				NameOnly:    in.NameOnly,
+				Limit:       in.Limit,
+				Oneline:     in.Oneline,
+				Short:       in.Short,
+				Paths:       in.Paths,
+				All:         in.All,
+				Destination: in.Destination,
+				Branch:      in.Branch,
+				StartPoint:  in.StartPoint,
+				Tag:         in.Tag,
+				Message:     in.Message,
+				NoFF:        in.NoFF,
+				FFOnly:      in.FFOnly,
+				Force:       in.Force,
+				SetUpstream: in.SetUpstream,
+				Tags:        in.Tags,
+				Prune:       in.Prune,
+				StashAction: in.StashAction,
+				StashRef:    in.StashRef,
+				ResetMode:   in.ResetMode,
+				Commit:      in.Commit,
+				NoCommit:    in.NoCommit,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(res)
+		}
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_bash",
-		Description: "Run a short bash script synchronously inside a repository (accepts dot-free workspace alias ws_...; routed into DevContainer when configured). Default timeout is 30s (hard cap default 45s to stay within MCP host RPC limits); for commands expected to take >15-20s (clones, installs, builds, long tests), use start_bg instead. Direct invocation of gh or tea is forbidden here; use run_control_cli.",
+		Description: "Run a short bash script synchronously inside a repository (accepts dot-free workspace alias ws_...; routed into DevContainer when configured). Default timeout is 30s (hard cap default 45s to stay within MCP host RPC limits); for commands expected to take >15-20s (clones, installs, builds, long tests), use start_bg instead. Direct invocation of gh or tea is forbidden here; use forge_workflow.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
@@ -783,32 +892,15 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "run_control_cli",
-		Description: "Run a whitelisted control-plane CLI (gh, tea, or git) directly outside DevContainer using an argument array (no shell; accepts dot-free workspace alias ws_...), reusing control-plane credentials and safe.directory.",
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunControlCLIInput) (*sdkmcp.CallToolResult, any, error) {
-		proj, err := deps.Workspace.ResolveProject(in.Project)
-		if err != nil {
-			return nil, nil, err
-		}
-		if proj != "" {
-			if err := authorizeProjectID(ctx, authz, proj); err != nil {
+		Name:        "forge_workflow",
+		Description: "Unified strongly-typed GitHub (gh) / Gitea (tea) workflow tool (repo-locked, zero raw CLI args). Read-only actions: list_milestones, list_issues, verify_gate, pr_list, pr_view, pr_checks, issue_view, run_list, run_view, release_list, release_view, auth_status. Write-gated actions: create_milestone, create_issue (with structured checkpoints), check_item (tiered evidence verification), create_release (bilingual zh+en release notes), pr_create (with PR gate), pr_comment, pr_edit, pr_merge (merge/squash only, no rebase, with PR gate), issue_comment, issue_edit, issue_close.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ForgeWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		if !task.IsForgeWorkflowReadOnlyAction(action) {
+			if err := authorizeWriteAction(ctx, authz, "forge_workflow(action="+action+")"); err != nil {
 				return nil, nil, err
 			}
 		}
-		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
-			return nil, nil, err
-		}
-		res, err := deps.Tasks.RunControlCLI(ctx, proj, in.WorkDir, in.CLI, in.Args, time.Duration(in.TimeoutSec)*time.Second)
-		if err != nil {
-			return nil, nil, err
-		}
-		return jsonToolResult(res)
-	})
-
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "forge_workflow",
-		Description: "Unified template-enforced GitHub (gh) / Gitea (tea) workflow tool: list_milestones, list_issues (compact normalized JSON), create_milestone, create_issue (with structured checkpoints), check_item (tiered evidence: control_plane verified default for [review]/[test]/[docs], or explicit external with traceable note/evidence_id), verify_gate, and create_release (enforcing bilingual zh+en release notes).",
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ForgeWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
 			return nil, nil, err
@@ -822,7 +914,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			return nil, nil, err
 		}
 		res, err := deps.Tasks.RunForgeWorkflow(ctx, task.ForgeWorkflowRequest{
-			Action:         in.Action,
+			Action:         action,
 			Project:        proj,
 			WorkDir:        in.WorkDir,
 			Platform:       in.Platform,
@@ -850,6 +942,19 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			DryRun:         in.DryRun,
 			ZH:             in.ZH,
 			EN:             in.EN,
+			PRNumber:       in.PRNumber,
+			Body:           in.Body,
+			Base:           in.Base,
+			Head:           in.Head,
+			AddLabels:      in.AddLabels,
+			RemoveLabels:   in.RemoveLabels,
+			MergeMethod:    in.MergeMethod,
+			DeleteBranch:   in.DeleteBranch,
+			Reason:         in.Reason,
+			Branch:         in.Branch,
+			Workflow:       in.Workflow,
+			RunID:          in.RunID,
+			LogFailed:      in.LogFailed,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -859,7 +964,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "start_bg",
-		Description: "Start a long-running shell command in the background inside a repository (accepts dot-free workspace alias ws_...) with its own process group and persistent log file. Use for operations expected to take >15-20s. Direct invocation of gh or tea is forbidden here; use run_control_cli.",
+		Description: "Start a long-running shell command in the background inside a repository (accepts dot-free workspace alias ws_...) with its own process group and persistent log file. Use for operations expected to take >15-20s. Direct invocation of gh or tea is forbidden here; use forge_workflow.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in StartBGInput) (*sdkmcp.CallToolResult, any, error) {
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
@@ -900,10 +1005,8 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			return jsonToolResult(map[string]any{"tasks": tasks})
 
 		case "wait":
-			if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
-				if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
-					return nil, nil, err
-				}
+			authFn := func(project string) error {
+				return authorizeProjectID(ctx, authz, project)
 			}
 			var (
 				res *task.PollResult
@@ -913,7 +1016,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				return nil, nil, errors.New("wait_timeout_sec must be >= 0")
 			}
 			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec == 0 {
-				res, err = deps.Tasks.PollBG(in.ID, in.Offset, in.MaxBytes)
+				res, err = deps.Tasks.PollBGAuthorized(in.ID, in.Offset, in.MaxBytes, authFn)
 			} else {
 				var waitDur time.Duration
 				if in.WaitTimeoutSec != nil {
@@ -922,6 +1025,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 				opts := task.WaitBGOptions{
 					WaitTimeout:     waitDur,
 					MaxWaitOverride: authz.MaxBGWaitTimeout(security.OAuthClientIDFromContext(ctx)),
+					Authorize:       authFn,
 				}
 				var progressToken any
 				if req != nil && req.Params != nil {
@@ -961,12 +1065,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 			if err := authorizeWriteAction(ctx, authz, "bg_task(action=kill)"); err != nil {
 				return nil, nil, err
 			}
-			if taskProj, ok := deps.Tasks.TaskProject(in.ID); ok {
-				if err := authorizeProjectID(ctx, authz, taskProj); err != nil {
-					return nil, nil, err
-				}
+			authFn := func(project string) error {
+				return authorizeProjectID(ctx, authz, project)
 			}
-			res, err := deps.Tasks.KillBG(in.ID)
+			res, err := deps.Tasks.KillBGAuthorized(in.ID, authFn)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -984,6 +1086,13 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		action := strings.ToLower(strings.TrimSpace(in.Action))
 		switch action {
 		case "diagnostics":
+			if authz != nil && authz.Enabled() {
+				clientID := security.OAuthClientIDFromContext(ctx)
+				if clientID != "" && authz.HasProjectRestriction(clientID) {
+					markAuditDenied(ctx)
+					return nil, nil, fmt.Errorf("%w: client %q has allowed_projects restrictions and cannot run global runtime_ops(action=diagnostics)", errAccessDenied, clientID)
+				}
+			}
 			opts := task.DiagnosticsOptions{
 				HasRcloneSync: strings.TrimSpace(assetsCfg.SyncURL) != "" || strings.TrimSpace(assetsCfg.OutboxSyncURL) != "",
 			}
@@ -1120,7 +1229,7 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 
 	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))
 
-	return hostAllowlistMiddleware(allowedHosts, mux), nil
+	return hostAllowlistMiddleware(allowedHosts, healthPath, mux), nil
 }
 
 type oauthProtectedResourceMetadata struct {
@@ -1160,7 +1269,7 @@ func oauthProtectedResourceHandler(oauth config.OAuthConfig, mcpPath string) htt
 	})
 }
 
-func hostAllowlistMiddleware(allowedHosts []string, next http.Handler) http.Handler {
+func hostAllowlistMiddleware(allowedHosts []string, healthPath string, next http.Handler) http.Handler {
 	normalized := make(map[string]struct{}, len(allowedHosts))
 	for _, h := range allowedHosts {
 		trimmed := strings.ToLower(strings.TrimSpace(h))
@@ -1170,6 +1279,12 @@ func hostAllowlistMiddleware(allowedHosts []string, next http.Handler) http.Hand
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isHostAllowed(r.Host, normalized) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// Preserve local container/systemd health probes (e.g. http://127.0.0.1:8080/healthz)
+		// when server.allowed_hosts is explicitly configured for a public domain.
+		if healthPath != "" && r.URL.Path == healthPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) && isHostAllowed(r.Host, nil) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -1189,8 +1304,8 @@ func isHostAllowed(rawHost string, allowed map[string]struct{}) bool {
 		hostname = strings.Trim(hostname, "[]")
 	}
 
-	if hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1" {
-		return true
+	if len(allowed) == 0 {
+		return hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1"
 	}
 	if _, ok := allowed[trimmed]; ok {
 		return true
@@ -1218,7 +1333,7 @@ func cloneOptionsFromConfig(cfg *config.Config, opts task.CloneRepoOptions) task
 	opts.HostAliases = cfg.Workspace.HostAliases
 	opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, cfg.Workspace.AllowedCloneHosts...)
 	allowed, insecure := task.CloneHostsFromConfig(cfg.Credentials)
-	opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, allowed...)
+	opts.DerivedCloneHosts = append(opts.DerivedCloneHosts, allowed...)
 	opts.InsecureCloneHosts = append(opts.InsecureCloneHosts, insecure...)
 	return opts
 }

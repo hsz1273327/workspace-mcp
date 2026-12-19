@@ -10,6 +10,7 @@ import (
 	"html"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -101,11 +102,12 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 	if effectiveTTL <= 0 {
 		effectiveTTL = s.defaultTTL
 	}
-	if effectiveTTL > s.maxTTL {
-		effectiveTTL = s.maxTTL
-	}
 	if effectiveTTL < time.Second {
 		effectiveTTL = time.Second
+	}
+	//Why: Clamp to s.maxTTL after applying the 1s floor so gallery links/storage never exceed preview.max_ttl.
+	if effectiveTTL > s.maxTTL {
+		effectiveTTL = s.maxTTL
 	}
 
 	galleryTitle := sanitizeGalleryLabel(title)
@@ -113,10 +115,23 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		galleryTitle = "Artifact Comparison Gallery"
 	}
 
+	now := s.nowFn().UTC()
+	expiresAt := now.Add(effectiveTTL)
+
 	storedItems := make([]GalleryItemResult, 0, len(items))
+	cleanupStored := func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		for _, stored := range storedItems {
+			if delErr := s.store.Delete(cleanCtx, stored.ID); delErr != nil {
+				slog.Warn("failed to clean up orphaned preview gallery artifact", "id", stored.ID, "error", delErr)
+			}
+		}
+	}
 	for _, it := range items {
-		created, err := s.Create(ctx, it.Filename, it.Data, effectiveTTL, clientID, it.Source)
+		created, err := s.createWithDeadline(ctx, it.Filename, it.Data, now, expiresAt, clientID, it.Source)
 		if err != nil {
+			cleanupStored()
 			return GalleryCreateResult{}, err
 		}
 		label := sanitizeGalleryLabel(it.Label)
@@ -138,8 +153,6 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		})
 	}
 
-	now := s.nowFn().UTC()
-	expiresAt := now.Add(effectiveTTL)
 	manifest := galleryManifest{
 		Title:     galleryTitle,
 		CreatedAt: now.Format(time.RFC3339),
@@ -148,14 +161,22 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 	}
 	manifestBytes, err := json.Marshal(manifest)
 	if err != nil {
+		cleanupStored()
 		return GalleryCreateResult{}, fmt.Errorf("marshal gallery manifest: %w", err)
 	}
 
 	idBytes := make([]byte, 16)
 	if _, err := rand.Read(idBytes); err != nil {
+		cleanupStored()
 		return GalleryCreateResult{}, fmt.Errorf("generate gallery id: %w", err)
 	}
 	galleryID := hex.EncodeToString(idBytes)
+
+	manifestTTL := expiresAt.Sub(s.nowFn().UTC())
+	if manifestTTL <= 0 {
+		cleanupStored()
+		return GalleryCreateResult{}, errors.New("preview gallery TTL expired before manifest storage")
+	}
 
 	art := Artifact{
 		ID:        galleryID,
@@ -166,7 +187,8 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		ExpiresAt: expiresAt,
 		Data:      manifestBytes,
 	}
-	if err := s.store.Put(ctx, art, effectiveTTL); err != nil {
+	if err := s.store.Put(ctx, art, manifestTTL); err != nil {
+		cleanupStored()
 		return GalleryCreateResult{}, fmt.Errorf("store gallery manifest: %w", err)
 	}
 
@@ -241,9 +263,13 @@ func renderGalleryHTML(m galleryManifest, publicBaseURL string) string {
 	b.WriteString("</div></header><main class=\"grid\">")
 
 	baseTrim := strings.TrimRight(publicBaseURL, "/")
+	var originPrefix string
+	if parsedBase, err := url.Parse(baseTrim); err == nil && parsedBase.Scheme != "" && parsedBase.Host != "" {
+		originPrefix = parsedBase.Scheme + "://" + parsedBase.Host
+	}
 	toSameOrigin := func(u string) string {
-		if baseTrim != "" && strings.HasPrefix(u, baseTrim+"/") {
-			return strings.TrimPrefix(u, baseTrim)
+		if originPrefix != "" && baseTrim != "" && strings.HasPrefix(u, baseTrim+"/") {
+			return strings.TrimPrefix(u, originPrefix)
 		}
 		return u
 	}

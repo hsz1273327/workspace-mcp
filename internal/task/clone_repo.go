@@ -44,17 +44,20 @@ var builtinCloneHosts = map[string]struct{}{
 }
 
 type cloneHostPolicy struct {
-	allowed  map[string]struct{}
-	insecure map[string]struct{}
+	allowed       map[string]struct{}
+	insecure      map[string]struct{}
+	allowLoopback bool
 }
 
-func newCloneHostSet(extra ...string) map[string]struct{} {
+func newCloneHostSet(includeLoopback bool, extra ...string) map[string]struct{} {
 	set := make(map[string]struct{}, len(builtinCloneHosts)+len(extra)+3)
 	for host := range builtinCloneHosts {
 		set[host] = struct{}{}
 	}
-	for _, host := range []string{"localhost", "127.0.0.1", "::1"} {
-		set[host] = struct{}{}
+	if includeLoopback {
+		for _, host := range []string{"localhost", "127.0.0.1", "::1"} {
+			set[host] = struct{}{}
+		}
 	}
 	for _, host := range extra {
 		addCloneHostVariants(set, host)
@@ -84,10 +87,10 @@ func addCloneHostVariants(set map[string]struct{}, raw string) {
 		}
 	}
 	full, hostOnly := splitHostVariants(trimmed)
+	// Preserve explicit host:port entries verbatim without widening them to all ports on hostOnly.
 	if full != "" {
 		set[full] = struct{}{}
-	}
-	if hostOnly != "" {
+	} else if hostOnly != "" {
 		set[hostOnly] = struct{}{}
 	}
 }
@@ -129,27 +132,30 @@ func isLoopbackCloneHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func newCloneHostPolicy(allowedHosts, insecureHosts []string) cloneHostPolicy {
-	allowed := newCloneHostSet(allowedHosts...)
+func newCloneHostPolicy(allowedHosts, insecureHosts []string, allowLoopback bool) cloneHostPolicy {
+	allowed := newCloneHostSet(allowLoopback, allowedHosts...)
 	insecure := make(map[string]struct{}, len(insecureHosts))
 	for _, host := range insecureHosts {
 		addCloneHostVariants(insecure, host)
 	}
-	return cloneHostPolicy{allowed: allowed, insecure: insecure}
+	return cloneHostPolicy{allowed: allowed, insecure: insecure, allowLoopback: allowLoopback}
 }
 
 func cloneHostPolicyFromOptions(opts CloneRepoOptions) cloneHostPolicy {
-	allowed := make([]string, 0, len(opts.AllowedCloneHosts)+len(opts.HostAliases))
+	allowed := make([]string, 0, len(opts.AllowedCloneHosts)+len(opts.DerivedCloneHosts)+len(opts.HostAliases))
 	allowed = append(allowed, opts.AllowedCloneHosts...)
+	allowed = append(allowed, opts.DerivedCloneHosts...)
 	for _, target := range opts.HostAliases {
 		allowed = append(allowed, target)
 	}
 	insecure := append([]string(nil), opts.InsecureCloneHosts...)
-	return newCloneHostPolicy(allowed, insecure)
+	// Only auto-allow loopback hosts when no explicit allowed_clone_hosts allowlist is configured.
+	allowLoopback := len(opts.AllowedCloneHosts) == 0
+	return newCloneHostPolicy(allowed, insecure, allowLoopback)
 }
 
 func (p cloneHostPolicy) isAllowed(host, fullHost string) bool {
-	if isLoopbackCloneHost(host) {
+	if p.allowLoopback && isLoopbackCloneHost(host) {
 		return true
 	}
 	if p.allowed != nil {
@@ -173,7 +179,7 @@ func (p cloneHostPolicy) isAllowed(host, fullHost string) bool {
 }
 
 func (p cloneHostPolicy) isInsecure(host, fullHost string) bool {
-	if isLoopbackCloneHost(host) {
+	if p.allowLoopback && isLoopbackCloneHost(host) {
 		return true
 	}
 	if p.insecure == nil {
@@ -210,10 +216,10 @@ func CloneHostsFromConfig(cfg config.CredentialsConfig) (allowed, insecure []str
 			return
 		}
 		full, hostOnly := splitHostVariants(trimmed)
+		// Preserve explicit host:port entries verbatim without widening them to all ports on hostOnly.
 		if full != "" {
 			allowedSet[full] = struct{}{}
-		}
-		if hostOnly != "" {
+		} else if hostOnly != "" {
 			allowedSet[hostOnly] = struct{}{}
 		}
 	}
@@ -231,8 +237,7 @@ func CloneHostsFromConfig(cfg config.CredentialsConfig) (allowed, insecure []str
 		if full != "" {
 			allowedSet[full] = struct{}{}
 			insecureSet[full] = struct{}{}
-		}
-		if hostOnly != "" {
+		} else if hostOnly != "" {
 			allowedSet[hostOnly] = struct{}{}
 			insecureSet[hostOnly] = struct{}{}
 		}
@@ -285,6 +290,7 @@ type CloneRepoOptions struct {
 	Background         bool
 	HostAliases        map[string]string
 	AllowedCloneHosts  []string
+	DerivedCloneHosts  []string
 	InsecureCloneHosts []string
 }
 
@@ -334,7 +340,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 			opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, allowed...)
 		}
 		if creds := m.controlCredentials(); creds != nil {
-			opts.AllowedCloneHosts = append(opts.AllowedCloneHosts, creds.AllowedGitHosts()...)
+			opts.DerivedCloneHosts = append(opts.DerivedCloneHosts, creds.AllowedGitHosts()...)
 			opts.InsecureCloneHosts = append(opts.InsecureCloneHosts, creds.InsecureGitHosts()...)
 		}
 	}
@@ -454,29 +460,10 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		return nil, fmt.Errorf("start git clone: %w", err)
 	}
 
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
-
-	var waitErr error
-	timedOut := false
-	select {
-	case waitErr = <-waitDone:
-	case <-execCtx.Done():
-		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		killProcessGroup(cmd)
-		waitErr = <-waitDone
-	}
-	if execCtx.Err() != nil {
-		if !timedOut {
-			timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		}
-		killProcessGroup(cmd)
-	}
+	waitErr, timedOut := waitForCommandContext(execCtx, cmd, nil)
 
 	duration := time.Since(start)
-	exitCode := extractExitCode(waitErr)
+	exitCode := extractCommandExitCode(cmd, waitErr)
 	if exitCode != 0 || timedOut {
 		_ = os.RemoveAll(targetDir)
 	}
@@ -586,21 +573,41 @@ func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) (str
 		if statErr == nil {
 			age := time.Since(info.ModTime())
 			if age > staleAfter {
-				// Atomically claim the stale lock via Rename so concurrent callers
-				// cannot unlink a fresh lock created by another winner.
-				stalePath := lockPath + ".stale." + token
-				if renameErr := os.Rename(lockPath, stalePath); renameErr == nil {
-					slog.Warn("removing stale clone lock file",
-						"project", projectID,
-						"lock_path", lockPath,
-						"age", age.Round(time.Second).String(),
-						"max_bg_timeout", staleAfter.String(),
-					)
-					_ = os.Remove(stalePath)
-					if retryErr := createLock(); retryErr == nil {
-						return token, nil
-					} else if !os.IsExist(retryErr) {
-						return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+				// Serialize stale-lock takeover across separate processes using an atomic
+				// claim directory, then re-verify staleness before renaming the lock file.
+				claimDir := lockPath + ".claim"
+				claimErr := os.Mkdir(claimDir, 0o700)
+				if os.IsExist(claimErr) {
+					if cInfo, cStatErr := os.Stat(claimDir); cStatErr == nil && time.Since(cInfo.ModTime()) > 30*time.Second {
+						_ = os.Remove(claimDir)
+						claimErr = os.Mkdir(claimDir, 0o700)
+					}
+				}
+				if claimErr == nil {
+					defer func() { _ = os.Remove(claimDir) }()
+					reInfo, reStatErr := os.Stat(lockPath)
+					if reStatErr == nil && time.Since(reInfo.ModTime()) > staleAfter {
+						stalePath := lockPath + ".stale." + token
+						if renameErr := os.Rename(lockPath, stalePath); renameErr == nil {
+							slog.Warn("removing stale clone lock file",
+								"project", projectID,
+								"lock_path", lockPath,
+								"age", time.Since(reInfo.ModTime()).Round(time.Second).String(),
+								"max_bg_timeout", staleAfter.String(),
+							)
+							_ = os.Remove(stalePath)
+							if retryErr := createLock(); retryErr == nil {
+								return token, nil
+							} else if !os.IsExist(retryErr) {
+								return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+							}
+						}
+					} else if os.IsNotExist(reStatErr) {
+						if retryErr := createLock(); retryErr == nil {
+							return token, nil
+						} else if !os.IsExist(retryErr) {
+							return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
+						}
 					}
 				}
 			}
@@ -632,7 +639,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 	defer releaseBG()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
-	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
 
 	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
@@ -679,6 +686,19 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
+	//Why: Re-check shuttingDown immediately before cmd.Start() so shutdown races do not
+	// launch new background git clone processes once Shutdown has started draining.
+	if m.isShuttingDown() {
+		cancel()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
+		}
+		return nil, errors.New("task manager is shutting down")
+	}
+
 	if err := cmd.Start(); err != nil {
 		cancel()
 		if logFile != nil {
@@ -699,6 +719,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 	bt := &bgTask{
 		info: BGTaskInfo{
 			ID:          id,
+			Kind:        BGTaskKindClone,
 			Project:     projectID,
 			WorkDir:     targetDir,
 			Command:     "git clone " + projectID,
@@ -714,6 +735,12 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 		buf:      buf,
 		logFile:  logFile,
 		doneCh:   make(chan struct{}),
+		onComplete: func(status BGStatus) {
+			if status != BGStatusCompleted {
+				_ = os.RemoveAll(targetDir)
+			}
+			releaseCloneLock(lockPath, lockToken)
+		},
 	}
 
 	if err := commitBG(id, bt); err != nil {
@@ -723,13 +750,6 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 	}
 
 	go m.watchBGTask(taskCtx, bt)
-	go func() {
-		<-bt.doneCh
-		if bt.snapshot().Status != BGStatusCompleted {
-			_ = os.RemoveAll(targetDir)
-		}
-		releaseCloneLock(lockPath, lockToken)
-	}()
 
 	return &CloneRepoResult{
 		Project:     projectID,
@@ -825,7 +845,7 @@ func resolveProviderHost(provider string, customAliases map[string]string) (stri
 
 // parseCanonicalCloneURL validates rawURL using the default built-in/loopback clone host policy.
 func parseCanonicalCloneURL(rawURL string) (host, owner, repo, projectID string, err error) {
-	return parseCanonicalCloneURLWithPolicy(rawURL, newCloneHostPolicy(nil, nil))
+	return parseCanonicalCloneURLWithPolicy(rawURL, newCloneHostPolicy(nil, nil, true))
 }
 
 // parseCanonicalCloneURLWithPolicy validates rawURL (supporting https://, http://, ssh://, and SCP-style
@@ -924,7 +944,9 @@ func isValidRepoSegment(seg string) bool {
 	if hasASCIIControl(seg) {
 		return false
 	}
-	return !strings.ContainsAny(seg, "/\\ \t")
+	//Why: Reject URL/query/fragment/path metacharacters in owner/repo segments so cloned
+	// workspace directory names cannot smuggle query separators or percent-escapes into forge APIs.
+	return !strings.ContainsAny(seg, "/\\ \t?#%&;")
 }
 
 func hasASCIIControl(s string) bool {

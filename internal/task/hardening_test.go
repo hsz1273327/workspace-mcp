@@ -164,7 +164,7 @@ func TestRunBashAndRunControlCLIRejectAfterShutdown(t *testing.T) {
 	if _, err := mgr.RunBash(context.Background(), proj, proj, "echo hi", 2*time.Second); err == nil || !strings.Contains(err.Error(), "shutting down") {
 		t.Fatalf("expected RunBash to reject after Shutdown, got %v", err)
 	}
-	if _, err := mgr.RunControlCLI(context.Background(), proj, proj, "git", []string{"--no-pager", "--version"}, 2*time.Second); err == nil || !strings.Contains(err.Error(), "shutting down") {
+	if _, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{Action: "branch_list", Project: proj, WorkDir: proj}); err == nil || !strings.Contains(err.Error(), "shutting down") {
 		t.Fatalf("expected RunControlCLI to reject after Shutdown, got %v", err)
 	}
 }

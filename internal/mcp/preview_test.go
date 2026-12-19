@@ -45,6 +45,13 @@ func (m *memPreviewStore) Get(_ context.Context, id string) (preview.Artifact, b
 	return art, ok, nil
 }
 
+func (m *memPreviewStore) Delete(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.data, id)
+	return nil
+}
+
 func TestConditionalPreviewToolRegistrationAndServing(t *testing.T) {
 	// 1. Default deps (Preview == nil): create_preview_link must NOT be registered.
 	depsDisabled := newTestDeps(t, true)

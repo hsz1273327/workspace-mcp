@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -46,7 +47,7 @@ func TestListDirAndSearchCodeSkipReservedReviewWorktree(t *testing.T) {
 	}
 
 	// 2. Builtin search walker must never read files inside .workspace-mcp-review.
-	builtinMatches, err := svc.searchCodeBuiltin(guard.Root(), regexp.MustCompile("TOP_SECRET_REVIEW_SNAPSHOT"), 50)
+	builtinMatches, err := svc.searchCodeBuiltin(context.Background(), guard.Root(), regexp.MustCompile("TOP_SECRET_REVIEW_SNAPSHOT"), 50)
 	if err != nil {
 		t.Fatalf("searchCodeBuiltin: %v", err)
 	}

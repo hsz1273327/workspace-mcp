@@ -308,6 +308,9 @@ func validateRunArgs(raw any, workspaceFolder string) error {
 			return fmt.Errorf("runArgs %q is forbidden (host device or GPU passthrough)", arg)
 		case "--env-file", "--cidfile", "--label-file":
 			return fmt.Errorf("runArgs %q is forbidden (host file path access outside workspace mount validation)", arg)
+		//Why: DevContainerExecutor identifies, stops, and cleans up containers strictly via Docker labels (devcontainer.local_folder); allowing repo-controlled --label/-l lets an untrusted repo spoof another workspace's container identity.
+		case "-l", "--label":
+			return fmt.Errorf("runArgs %q is forbidden (Docker container label injection can collide with DevContainer identity labels)", arg)
 		case "--volumes-from":
 			return fmt.Errorf("runArgs %q is forbidden (mounts volumes from another container)", arg)
 		case "--security-opt":
@@ -342,7 +345,7 @@ func validateRunArgs(raw any, workspaceFolder string) error {
 			if err := validateMountSpec(value, workspaceFolder); err != nil {
 				return err
 			}
-		case "-e", "-l", "-u", "-w", "-h", "-m", "-c", "-p", "-a":
+		case "-e", "-u", "-w", "-h", "-m", "-c", "-p", "-a":
 			if !hasValue && i+1 < len(args) {
 				i++
 			}
@@ -474,16 +477,31 @@ func validateMounts(raw any, workspaceFolder string) error {
 		case map[string]any:
 			fields := make(map[string]string, len(v))
 			for key, rawVal := range v {
-				if s, ok := rawVal.(string); ok {
-					normKey := strings.ToLower(strings.TrimSpace(key))
-					val := strings.TrimSpace(s)
-					prev, exists := fields[normKey]
-					if exists && prev != "" && val != "" && prev != val {
-						return fmt.Errorf("mounts[%d]: conflicting duplicate %q keys (%q vs %q)", i, normKey, prev, val)
+				normKey := strings.ToLower(strings.TrimSpace(key))
+				var val string
+				switch rv := rawVal.(type) {
+				case string:
+					val = strings.TrimSpace(rv)
+				case bool:
+					switch normKey {
+					case "readonly", "ro", "bind-nonrecursive", "volume-nocopy":
+						if rv {
+							val = "true"
+						} else {
+							val = "false"
+						}
+					default:
+						return fmt.Errorf("mounts[%d]: field %q must be a string", i, normKey)
 					}
-					if !exists || prev == "" {
-						fields[normKey] = val
-					}
+				default:
+					return fmt.Errorf("mounts[%d]: field %q must be a string", i, normKey)
+				}
+				prev, exists := fields[normKey]
+				if exists && prev != "" && val != "" && prev != val {
+					return fmt.Errorf("mounts[%d]: conflicting duplicate %q keys (%q vs %q)", i, normKey, prev, val)
+				}
+				if !exists || prev == "" {
+					fields[normKey] = val
 				}
 			}
 			if err := validateMountFields(fields, workspaceFolder, "mounts entry"); err != nil {
@@ -743,6 +761,12 @@ func hasRecognizedMountKey(fields map[string]string) bool {
 
 func validateMountFields(fields map[string]string, workspaceFolder, label string) error {
 	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
+	if _, hasDriver := fields["volume-driver"]; hasDriver {
+		return fmt.Errorf("%s specifies forbidden volume-driver option", label)
+	}
+	if _, hasOpt := fields["volume-opt"]; hasOpt {
+		return fmt.Errorf("%s specifies forbidden volume-opt option", label)
+	}
 	sourceVal := strings.TrimSpace(fields["source"])
 	srcVal := strings.TrimSpace(fields["src"])
 	if sourceVal != "" && srcVal != "" && sourceVal != srcVal {
@@ -758,8 +782,9 @@ func validateMountFields(fields map[string]string, workspaceFolder, label string
 	if strings.Contains(strings.ToLower(source), "docker.sock") {
 		return fmt.Errorf("%s %q is forbidden (Docker socket access)", label, source)
 	}
-	// Named volumes are safe: they are managed by Docker rather than bind-mounted
-	// from the host.
+	//Why: Plain Docker named volumes (with volume-driver/volume-opt already blocked above)
+	// are intentionally permitted for standard DevContainer build caches (e.g. go-mod-cache)
+	// under workspace-mcp's dedicated DinD daemon rather than host bind mounts.
 	if mountType == "volume" && !isHostPathLike(source) {
 		return nil
 	}
@@ -916,26 +941,49 @@ func resolveMountHostPath(source, workspaceFolder string) (string, error) {
 // evalSymlinksBestEffort resolves symlinks in the longest existing prefix of path
 // so non-existent bind-mount targets can still be checked for containment.
 func evalSymlinksBestEffort(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
-	}
-	prefix := path
-	var suffix []string
-	for {
-		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
-			for i := len(suffix) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, suffix[i])
-			}
+	cur := filepath.Clean(path)
+	const maxHops = 40
+	for hop := 0; hop < maxHops; hop++ {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
 			return resolved
 		}
-		parent := filepath.Dir(prefix)
-		if parent == prefix {
-			break
+		prefix := cur
+		var suffix []string
+		followedSymlink := false
+		for {
+			if info, lerr := os.Lstat(prefix); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+				target, rerr := os.Readlink(prefix)
+				if rerr != nil {
+					return cur
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(prefix), target)
+				}
+				for i := len(suffix) - 1; i >= 0; i-- {
+					target = filepath.Join(target, suffix[i])
+				}
+				cur = filepath.Clean(target)
+				followedSymlink = true
+				break
+			}
+			if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+				for i := len(suffix) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, suffix[i])
+				}
+				return resolved
+			}
+			parent := filepath.Dir(prefix)
+			if parent == prefix {
+				break
+			}
+			suffix = append(suffix, filepath.Base(prefix))
+			prefix = parent
 		}
-		suffix = append(suffix, filepath.Base(prefix))
-		prefix = parent
+		if !followedSymlink {
+			return cur
+		}
 	}
-	return path
+	return cur
 }
 
 // stripJSONC removes // line comments, /* ... */ block comments, and trailing

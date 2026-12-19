@@ -2,6 +2,7 @@ package preview
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,16 +13,26 @@ import (
 
 type memGalleryStore struct {
 	items map[string]Artifact
+	failPutAt int
+	putCount  int
 }
 
 func (m *memGalleryStore) Ping(_ context.Context) error { return nil }
 func (m *memGalleryStore) Put(_ context.Context, art Artifact, _ time.Duration) error {
+	m.putCount++
+	if m.failPutAt > 0 && m.putCount == m.failPutAt {
+		return errors.New("injected put failure")
+	}
 	m.items[art.ID] = art
 	return nil
 }
 func (m *memGalleryStore) Get(_ context.Context, id string) (Artifact, bool, error) {
 	art, ok := m.items[id]
 	return art, ok, nil
+}
+func (m *memGalleryStore) Delete(_ context.Context, id string) error {
+	delete(m.items, id)
+	return nil
 }
 
 func TestGalleryCreateServeXSSCSPDownloadTamperAndExpiry(t *testing.T) {
@@ -112,4 +123,53 @@ func TestGalleryCreateServeXSSCSPDownloadTamperAndExpiry(t *testing.T) {
 	if _, err := svc.CreateGallery(context.Background(), "too many", tooMany, 5*time.Minute, "dev-1"); err == nil {
 		t.Fatal("expected error when exceeding MaxGalleryItems")
 	}
+}
+
+func TestCreateGalleryCleansUpOrphansOnFailure(t *testing.T) {
+	newSvc := func(store *memGalleryStore) *Service {
+		t.Helper()
+		svc, err := NewService(Options{
+			Store:         store,
+			PublicBaseURL: "https://mcp.example.com",
+			SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
+			DefaultTTL:    30 * time.Minute,
+			MaxTTL:        2 * time.Hour,
+			MaxFileBytes:  16,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		return svc
+	}
+
+	t.Run("later item exceeds max file bytes", func(t *testing.T) {
+		store := &memGalleryStore{items: make(map[string]Artifact)}
+		svc := newSvc(store)
+		_, err := svc.CreateGallery(context.Background(), "partial", []GalleryItemInput{
+			{Filename: "ok.txt", Data: []byte("small")},
+			{Filename: "too-big.txt", Data: []byte("this payload exceeds 16 bytes")},
+		}, 5*time.Minute, "dev-1")
+		if err == nil {
+			t.Fatal("expected error when second item exceeds MaxFileBytes")
+		}
+		if len(store.items) != 0 {
+			t.Fatalf("expected orphaned item artifacts to be deleted, remaining: %d", len(store.items))
+		}
+	})
+
+	t.Run("manifest store put failure", func(t *testing.T) {
+		// 2 items succeed (puts 1 & 2), manifest Put (put 3) fails.
+		store := &memGalleryStore{items: make(map[string]Artifact), failPutAt: 3}
+		svc := newSvc(store)
+		_, err := svc.CreateGallery(context.Background(), "manifest-fail", []GalleryItemInput{
+			{Filename: "a.txt", Data: []byte("a")},
+			{Filename: "b.txt", Data: []byte("b")},
+		}, 5*time.Minute, "dev-1")
+		if err == nil {
+			t.Fatal("expected error when manifest Put fails")
+		}
+		if len(store.items) != 0 {
+			t.Fatalf("expected orphaned item artifacts to be deleted on manifest failure, remaining: %d", len(store.items))
+		}
+	})
 }

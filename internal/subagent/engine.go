@@ -48,18 +48,23 @@ type RunRequest struct {
 	SessionID string
 	Model     string
 	Provider  string
-	Timeout       time.Duration
+	Timeout   time.Duration
 	// ExtraEnv holds optional non-secret control-plane bridge env vars (only forwarded in ModeDispatch).
-	ExtraEnv      []string
+	ExtraEnv []string
 	// ExtraArgs holds optional role-configured CLI arguments (only forwarded in ModeDispatch).
-	ExtraArgs     []string
+	ExtraArgs []string
 	// WritablePaths holds role-effective relative path globs for Landlock direct-mode write confinement.
 	WritablePaths []string
+	// DeniedPaths holds role-effective denied relative path globs for Landlock/Docker confinement.
+	DeniedPaths []string
 	// EnforceScope forces Landlock confinement in local mode even when WritablePaths is empty (read-only role).
 	EnforceScope bool
-	// ExtraRWPaths holds additional trusted host directories (e.g. per-run 0700 DevContainer bridge dir)
+	// ExtraRWPaths holds additional trusted host directories (e.g. per-run 0700 DevContainer bridge socket dir)
 	// allowed inside Landlock when EnforceScope is active.
 	ExtraRWPaths []string
+	// ExtraROExecPaths holds additional trusted read-only executable files/directories
+	// (e.g. the dc-exec DevContainer bridge helper) allowed inside Landlock when EnforceScope is active.
+	ExtraROExecPaths []string
 }
 
 // PreparedCommand bundles a ready-to-start *exec.Cmd with idempotent lifecycle hooks.
@@ -71,6 +76,16 @@ type PreparedCommand struct {
 	RunID   string
 	Release func()
 	Cancel  func()
+	reaped  *atomic.Bool
+}
+
+// MarkReaped records that Cmd.Wait() has returned and the host leader PID has been reaped,
+// preventing subsequent Cancel() calls from signaling a potentially recycled PID/PGID while
+// still allowing idempotent container-side cleanup to run.
+func (p *PreparedCommand) MarkReaped() {
+	if p != nil && p.reaped != nil {
+		p.reaped.Store(true)
+	}
 }
 
 // RunResult captures the structured outcome of a subagent execution.
@@ -118,6 +133,11 @@ type Engine struct {
 	containerMu sync.Mutex
 	mu          sync.Mutex
 	containers  map[string]*managedContainer
+
+	activeMu      sync.Mutex
+	activeSeq     uint64
+	activeCancels map[uint64]context.CancelFunc
+	activeWG      sync.WaitGroup
 }
 
 // NewEngine initializes the sideloaded subagent engine from config.
@@ -208,6 +228,7 @@ func NewEngine(cfg config.SubagentConfig, workspaceRoot string, output *security
 		diffReviewPrompt: diffPrompt,
 		fullReviewPrompt: fullPrompt,
 		containers:       make(map[string]*managedContainer),
+		activeCancels:    make(map[uint64]context.CancelFunc),
 	}, nil
 }
 
@@ -309,6 +330,9 @@ func (e *Engine) BuildPiArgs(req RunRequest) ([]string, error) {
 			args = append(args, "--session-dir", sessionDir)
 		}
 		if sessionID != "" {
+			if sessionDir == "" {
+				return nil, errors.New("session_id requires subagent.session_dir to be configured")
+			}
 			args = append(args, "--session", sessionID)
 		} else if sessionDir == "" {
 			args = append(args, "--no-session")
@@ -382,9 +406,6 @@ func (e *Engine) dispatchSessionDir(workDir string) string {
 	if sd == "" {
 		return ""
 	}
-	if e.runtime != "docker" {
-		return sd
-	}
 	wd := strings.TrimSpace(workDir)
 	if wd == "" {
 		return sd
@@ -422,10 +443,13 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames)+1)
 		cmdEnv = append(cmdEnv, baseEnv...)
 		for _, k := range e.apiKeyNames {
-			cmdEnv = append(cmdEnv, k+"="+e.apiKeyVals[k])
+			cmdEnv = mergeEnvPairs(cmdEnv, k+"="+e.apiKeyVals[k])
 		}
 
-		releaseFn := func() {}
+		var releaseFn func()
+		//Why: Tag direct-runtime subagent process trees with the unique runID so
+		// post-reap cleanup can still terminate setsid()-detached descendants on Linux.
+		cmdEnv = mergeEnvPairs(cmdEnv, subagentRunIDEnv+"="+runID)
 		var cmd *exec.Cmd
 		if req.Mode == ModeReview {
 			// Confine direct-runtime review subagents to read-only access on workDir
@@ -436,7 +460,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("create direct review temp dir: %w", mkErr)
 			}
 			releaseFn = func() { _ = os.RemoveAll(reviewTmpDir) }
-			cmdEnv = append(cmdEnv, "HOME="+reviewTmpDir)
+			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+reviewTmpDir)
 			var extraRO []string
 			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
 				extraRO = append(extraRO, nodePath)
@@ -447,13 +471,14 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 					Mode:         security.SandboxLandlock,
 					ExtraROPaths: extraRO,
 				},
-				RepoRoot:     workDir,
-				WorkDir:      workDir,
-				TempDir:      reviewTmpDir,
-				Command:      e.binary,
-				Args:         piArgs,
-				Env:          cmdEnv,
-				ReadOnlyRepo: true,
+				RepoRoot:       workDir,
+				WorkDir:        workDir,
+				TempDir:        reviewTmpDir,
+				Command:        e.binary,
+				Args:           piArgs,
+				Env:            cmdEnv,
+				ReadOnlyRepo:   true,
+				DisallowRWExec: true,
 			})
 			if prepErr != nil {
 				releaseFn()
@@ -461,18 +486,37 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			}
 		} else if req.EnforceScope || len(req.WritablePaths) > 0 {
 			repoRoot := repoRootForWorkDir(e.workspaceRoot, workDir)
+			dispatchTmpDir, mkErr := os.MkdirTemp("", "workspace-mcp-dispatch-tmp-*")
+			if mkErr != nil {
+				return nil, fmt.Errorf("create direct scoped dispatch temp dir: %w", mkErr)
+			}
+			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
+			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+dispatchTmpDir)
+
 			var rwDirs []string
 			if len(req.WritablePaths) > 0 {
-				rwDirs = DeriveLandlockRWDirs(repoRoot, req.WritablePaths)
+				rwDirs = DeriveLandlockRWDirsWithDenied(repoRoot, req.WritablePaths, req.DeniedPaths)
 			}
 			for _, extraRW := range req.ExtraRWPaths {
 				if trimmed := strings.TrimSpace(extraRW); trimmed != "" {
 					rwDirs = append(rwDirs, trimmed)
 				}
 			}
+			if sd := e.dispatchSessionDir(workDir); sd != "" {
+				if mkErr := os.MkdirAll(sd, 0o700); mkErr != nil {
+					releaseFn()
+					return nil, fmt.Errorf("create subagent session_dir %q: %w", sd, mkErr)
+				}
+				rwDirs = append(rwDirs, sd)
+			}
 			var extraRO []string
 			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
 				extraRO = append(extraRO, nodePath)
+			}
+			for _, extraROExec := range req.ExtraROExecPaths {
+				if trimmed := strings.TrimSpace(extraROExec); trimmed != "" {
+					extraRO = append(extraRO, trimmed)
+				}
 			}
 			var prepErr error
 			cmd, prepErr = security.PrepareLandlockCommand(ctx, security.LandlockCommandRequest{
@@ -481,35 +525,94 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 					ExtraROPaths: extraRO,
 					ExtraRWPaths: rwDirs,
 				},
-				RepoRoot:     repoRoot,
-				WorkDir:      workDir,
-				Command:      e.binary,
-				Args:         piArgs,
-				Env:          append(cmdEnv, req.ExtraEnv...),
-				ReadOnlyRepo: true,
+				RepoRoot:       repoRoot,
+				WorkDir:        workDir,
+				TempDir:        dispatchTmpDir,
+				Command:        e.binary,
+				Args:           piArgs,
+				Env:            mergeEnvPairs(cmdEnv, req.ExtraEnv...),
+				ReadOnlyRepo:   true,
+				DisallowRWExec: true,
 			})
 			if prepErr != nil {
+				releaseFn()
 				return nil, fmt.Errorf("prepare landlock sandbox for role-scoped dispatch: %w", prepErr)
 			}
 		} else {
-			cmd = exec.CommandContext(ctx, e.binary, piArgs...)
-			cmd.Dir = workDir
-			cmd.Env = append(cmdEnv, req.ExtraEnv...)
+			repoRoot := repoRootForWorkDir(e.workspaceRoot, workDir)
+			dispatchTmpDir, mkErr := os.MkdirTemp("", "workspace-mcp-dispatch-tmp-*")
+			if mkErr != nil {
+				return nil, fmt.Errorf("create direct dispatch temp dir: %w", mkErr)
+			}
+			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
+			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+dispatchTmpDir)
+
+			var rwDirs []string
+			for _, extraRW := range req.ExtraRWPaths {
+				if trimmed := strings.TrimSpace(extraRW); trimmed != "" {
+					rwDirs = append(rwDirs, trimmed)
+				}
+			}
+			if sd := e.dispatchSessionDir(workDir); sd != "" {
+				if mkErr := os.MkdirAll(sd, 0o700); mkErr != nil {
+					releaseFn()
+					return nil, fmt.Errorf("create subagent session_dir %q: %w", sd, mkErr)
+				}
+				rwDirs = append(rwDirs, sd)
+			}
+			var extraRO []string
+			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
+				extraRO = append(extraRO, nodePath)
+			}
+			for _, extraROExec := range req.ExtraROExecPaths {
+				if trimmed := strings.TrimSpace(extraROExec); trimmed != "" {
+					extraRO = append(extraRO, trimmed)
+				}
+			}
+			var prepErr error
+			//Why: Match the review and role-scoped branches by failing closed with SandboxLandlock
+			// so write-capable direct dispatch cannot silently downgrade to unsandboxed execution on Linux.
+			cmd, prepErr = security.PrepareLandlockCommand(ctx, security.LandlockCommandRequest{
+				Config: security.SandboxConfig{
+					Mode:         security.SandboxLandlock,
+					ExtraROPaths: extraRO,
+					ExtraRWPaths: rwDirs,
+				},
+				RepoRoot:       repoRoot,
+				WorkDir:        workDir,
+				TempDir:        dispatchTmpDir,
+				Command:        e.binary,
+				Args:           piArgs,
+				Env:            mergeEnvPairs(cmdEnv, req.ExtraEnv...),
+				ReadOnlyRepo:   false,
+				DisallowRWExec: true,
+			})
+			if prepErr != nil {
+				releaseFn()
+				return nil, fmt.Errorf("prepare landlock sandbox for direct dispatch: %w", prepErr)
+			}
 		}
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		configureCmdGroup(cmd)
 
-		var cancelOnce sync.Once
+		var pgidKillOnce sync.Once
+		reaped := &atomic.Bool{}
 		cancel := func() {
-			cancelOnce.Do(func() {
-				killCmdGroup(cmd)
-			})
+			if !reaped.Load() {
+				pgidKillOnce.Do(func() {
+					killCmdGroup(cmd)
+				})
+			}
+			//Why: Always sweep tagged descendants idempotently even after MarkReaped()
+			// so setsid()-detached children cannot mutate the repo after rollback.
+			killDirectTaggedProcesses(runID)
 		}
 		return &PreparedCommand{
 			Cmd:     cmd,
 			RunID:   runID,
 			Release: releaseFn,
 			Cancel:  cancel,
+			reaped:  reaped,
 		}, nil
 	}
 
@@ -547,9 +650,12 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		configureCmdGroup(cmd)
 
 		var cancelOnce sync.Once
+		reaped := &atomic.Bool{}
 		cancel := func() {
 			cancelOnce.Do(func() {
-				killCmdGroup(cmd)
+				if !reaped.Load() {
+					killCmdGroup(cmd)
+				}
 				e.forceRemoveDockerContainer(reviewContainer, baseEnv)
 			})
 		}
@@ -558,6 +664,62 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			RunID:   runID,
 			Release: func() {},
 			Cancel:  cancel,
+			reaped:  reaped,
+		}, nil
+	}
+
+	// Scoped ModeDispatch: run in a dedicated ephemeral per-run container so no detached
+	// background process can survive past main process exit and bypass EnforceWritePolicy.
+	if req.EnforceScope || len(req.WritablePaths) > 0 {
+		scopedContainer := fmt.Sprintf("%s-dispatch-%s-%s", e.containerName, shortRepoHash(repoRoot), runID)
+		runArgs := []string{
+			"run", "--rm", "-i",
+			"--name", scopedContainer,
+			"--label", "workspace-mcp.managed=true",
+			"--label", "workspace-mcp.role=subagent-dispatch-scoped",
+		}
+		runArgs = append(runArgs, e.dockerSecurityArgs()...)
+		if repoRoot != "" {
+			runArgs = append(runArgs, buildScopedDockerRepoMountsWithDenied(repoRoot, req.WritablePaths, req.DeniedPaths)...)
+		}
+		if sd := e.dispatchSessionDir(repoRoot); sd != "" {
+			if err := os.MkdirAll(sd, 0o700); err != nil {
+				return nil, fmt.Errorf("create per-repo subagent session_dir %q: %w", sd, err)
+			}
+			runArgs = append(runArgs, "-v", sd+":"+sd+":rw")
+		}
+		runArgs = append(runArgs, "-w", workDir)
+		runEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames))
+		runEnv = append(runEnv, baseEnv...)
+		for _, k := range e.apiKeyNames {
+			runArgs = append(runArgs, "-e", k)
+			runEnv = append(runEnv, k+"="+e.apiKeyVals[k])
+		}
+		runArgs, runEnv = appendDockerEnv(runArgs, runEnv, req.ExtraEnv)
+		runArgs = append(runArgs, "--entrypoint", e.binary, strings.TrimSpace(e.cfg.DockerImage))
+		runArgs = append(runArgs, piArgs...)
+
+		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
+		cmd.Stdin = strings.NewReader(req.Prompt)
+		cmd.Env = runEnv
+		configureCmdGroup(cmd)
+
+		var cancelOnce sync.Once
+		reaped := &atomic.Bool{}
+		cancel := func() {
+			cancelOnce.Do(func() {
+				if !reaped.Load() {
+					killCmdGroup(cmd)
+				}
+				e.forceRemoveDockerContainer(scopedContainer, baseEnv)
+			})
+		}
+		return &PreparedCommand{
+			Cmd:     cmd,
+			RunID:   runID,
+			Release: func() {},
+			Cancel:  cancel,
+			reaped:  reaped,
 		}, nil
 	}
 
@@ -595,11 +757,11 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	// Record the container-side PID via POSIX sh before `exec "$@"` replaces sh with pi
 	// (preserving stdin, stdout, stderr, and exit code under the exact same PID).
 	pidFile := "/tmp/ws-pi-" + runID + ".pid"
-	execArgs := make([]string, 0, len(piArgs)+11+len(req.ExtraEnv)*2)
-	execArgs = append(execArgs, "exec", "-i", "-w", workDir)
-	for _, kv := range req.ExtraEnv {
-		execArgs = append(execArgs, "-e", kv)
-	}
+	execArgs := make([]string, 0, len(piArgs)+13+len(req.ExtraEnv)*2)
+	execArgs = append(execArgs, "exec", "-i", "-w", workDir, "-e", "WORKSPACE_MCP_RUN_ID="+runID)
+	execEnv := make([]string, 0, len(baseEnv)+len(req.ExtraEnv))
+	execEnv = append(execEnv, baseEnv...)
+	execArgs, execEnv = appendDockerEnv(execArgs, execEnv, req.ExtraEnv)
 	execArgs = append(execArgs, dispatchContainer,
 		"sh", "-c", `printf '%s\n' "$$" > "$1"; shift; exec "$@"`, "_", pidFile, e.binary,
 	)
@@ -607,14 +769,17 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 
 	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
 	cmd.Stdin = strings.NewReader(req.Prompt)
-	cmd.Env = baseEnv
+	cmd.Env = execEnv
 	configureCmdGroup(cmd)
 
 	var cancelOnce sync.Once
+	reaped := &atomic.Bool{}
 	cancel := func() {
 		cancelOnce.Do(func() {
-			killCmdGroup(cmd)
-			e.killDockerRun(dispatchContainer, pidFile, baseEnv)
+			if !reaped.Load() {
+				killCmdGroup(cmd)
+			}
+			e.killDockerRun(dispatchContainer, pidFile, runID, baseEnv)
 		})
 	}
 
@@ -623,6 +788,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		RunID:   runID,
 		Release: release,
 		Cancel:  cancel,
+		reaped:  reaped,
 	}, nil
 }
 
@@ -643,6 +809,8 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	unregisterRun := e.registerActiveRun(cancel)
+	defer unregisterRun()
 
 	prep, err := e.PrepareCommand(execCtx, req)
 	if err != nil {
@@ -677,22 +845,25 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		prep.Cancel()
 		waitErr = <-waitDone
 	}
-	if execCtx.Err() != nil {
-		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-			timedOut = true
-		}
-		// Ensure idempotent host + container cleanup runs even if exec.CommandContext
-		// terminated the local process before select picked <-execCtx.Done().
-		prep.Cancel()
+	prep.MarkReaped()
+	if execCtx.Err() != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+		timedOut = true
 	}
+	// Always quiesce any lingering host/container processes on completion (idempotent).
+	prep.Cancel()
 
 	duration := time.Since(start)
 	exitCode := 0
 	if waitErr != nil {
 		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
+		switch {
+		//Why: Treat exec.ErrWaitDelay using cmd.ProcessState when the subagent process
+		// exited cleanly (0) and only an escaped grandchild held stdio pipes open.
+		case errors.Is(waitErr, exec.ErrWaitDelay) && cmd != nil && cmd.ProcessState != nil:
+			exitCode = cmd.ProcessState.ExitCode()
+		case errors.As(waitErr, &exitErr):
 			exitCode = exitErr.ExitCode()
-		} else {
+		default:
 			exitCode = -1
 		}
 	}
@@ -738,17 +909,42 @@ func (e *Engine) forceRemoveDockerContainer(containerName string, baseEnv []stri
 	_ = rmCmd.Run()
 }
 
-func (e *Engine) killDockerRun(containerName, pidFile string, baseEnv []string) {
-	if e == nil || e.runtime != "docker" || strings.TrimSpace(containerName) == "" || strings.TrimSpace(pidFile) == "" {
+func (e *Engine) killDockerRun(containerName, pidFile, runID string, baseEnv []string) {
+	if e == nil || e.runtime != "docker" || strings.TrimSpace(containerName) == "" || (strings.TrimSpace(pidFile) == "" && strings.TrimSpace(runID) == "") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	cleanupScript := `
+pid_file="$1"
+tag="$2"
+pid=""
+if [ -n "$pid_file" ]; then
+  pid=$(cat "$pid_file" 2>/dev/null || true)
+  rm -f "$pid_file"
+fi
+kill_tagged() {
+  sig="$1"
+  if [ -n "$pid" ]; then
+    kill -"$sig" -- -"$pid" "$pid" 2>/dev/null || true
+  fi
+  if [ -n "$tag" ]; then
+    for p in /proc/[0-9]*; do
+      pnum="${p#/proc/}"
+      if [ "$pnum" = "1" ] || [ "$pnum" = "$$" ]; then continue; fi
+      if tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -Fxq "WORKSPACE_MCP_RUN_ID=$tag"; then
+        kill -"$sig" "$pnum" 2>/dev/null || true
+      fi
+    done
+  fi
+}
+kill_tagged TERM
+sleep 0.2
+kill_tagged KILL
+`
 	killCmd := exec.CommandContext(ctx, e.dockerBinary,
 		"exec", containerName,
-		"sh", "-c",
-		`pid=$(cat "$1" 2>/dev/null || true); rm -f "$1"; if [ -n "$pid" ]; then kill -TERM -- -"$pid" "$pid" 2>/dev/null || true; sleep 0.2; kill -KILL -- -"$pid" "$pid" 2>/dev/null || true; fi`,
-		"_", pidFile,
+		"sh", "-c", cleanupScript, "_", pidFile, runID,
 	)
 	killCmd.Env = baseEnv
 	_ = killCmd.Run()
@@ -892,9 +1088,49 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 	return reclaimedAny
 }
 
-// Shutdown stops and removes all managed DinD dispatch subagent containers (if any).
+func (e *Engine) registerActiveRun(cancel context.CancelFunc) func() {
+	e.activeMu.Lock()
+	if e.activeCancels == nil {
+		e.activeCancels = make(map[uint64]context.CancelFunc)
+	}
+	e.activeSeq++
+	id := e.activeSeq
+	e.activeCancels[id] = cancel
+	e.activeWG.Add(1)
+	e.activeMu.Unlock()
+	return func() {
+		e.activeMu.Lock()
+		delete(e.activeCancels, id)
+		e.activeMu.Unlock()
+		e.activeWG.Done()
+	}
+}
+
+// CancelActiveRuns cancels all in-flight synchronous Engine.Run executions (such as /v1/review).
+func (e *Engine) CancelActiveRuns() {
+	if e == nil {
+		return
+	}
+	e.activeMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(e.activeCancels))
+	for _, fn := range e.activeCancels {
+		cancels = append(cancels, fn)
+	}
+	e.activeMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+// Shutdown cancels all in-flight synchronous runs, waits for their cleanup, and
+// stops/removes all managed DinD dispatch subagent containers (if any).
 func (e *Engine) Shutdown() {
-	if e == nil || e.runtime != "docker" {
+	if e == nil {
+		return
+	}
+	e.CancelActiveRuns()
+	e.activeWG.Wait()
+	if e.runtime != "docker" {
 		return
 	}
 	e.containerMu.Lock()
@@ -960,5 +1196,110 @@ func (b *boundedBuffer) Bytes() []byte {
 	defer b.mu.Unlock()
 	out := make([]byte, b.buf.Len())
 	copy(out, b.buf.Bytes())
+	return out
+}
+
+// buildScopedDockerRepoMounts builds Docker -v mount flags for role-scoped dispatch.
+// Mirroring direct-mode Landlock confinement, the repository root is mounted read-only
+// and only concrete writable directories derived from writableGlobs are overlaid :rw.
+// When a top-level file glob requires the repository root itself to be :rw, .git and
+// pre-existing skipped dependency directories are overlaid :ro so they cannot be poisoned.
+func buildScopedDockerRepoMounts(repoRoot string, writableGlobs []string) []string {
+	return buildScopedDockerRepoMountsWithDenied(repoRoot, writableGlobs, nil)
+}
+
+func buildScopedDockerRepoMountsWithDenied(repoRoot string, writableGlobs, deniedGlobs []string) []string {
+	cleanRoot := filepath.Clean(repoRoot)
+	realRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		realRoot = cleanRoot
+	}
+	rwDirs := DeriveLandlockRWDirsWithDenied(cleanRoot, writableGlobs, deniedGlobs)
+	rootWritable := false
+	for _, d := range rwDirs {
+		if filepath.Clean(d) == cleanRoot || filepath.Clean(d) == realRoot {
+			rootWritable = true
+			break
+		}
+	}
+	deniedOverlays := deriveConcreteDeniedPaths(cleanRoot, deniedGlobs)
+	seenRO := make(map[string]struct{}, len(deniedOverlays)+4)
+	appendRO := func(args []string, p string) []string {
+		cp := filepath.Clean(p)
+		if _, ok := seenRO[cp]; ok {
+			return args
+		}
+		seenRO[cp] = struct{}{}
+		return append(args, "-v", cp+":"+cp+":ro")
+	}
+	if !rootWritable {
+		args := []string{"-v", cleanRoot + ":" + cleanRoot + ":ro"}
+		for _, d := range rwDirs {
+			args = append(args, "-v", d+":"+d+":rw")
+		}
+		for _, dp := range deniedOverlays {
+			args = appendRO(args, dp)
+		}
+		return args
+	}
+
+	args := []string{"-v", cleanRoot + ":" + cleanRoot + ":rw"}
+	for _, protected := range []string{".git", "node_modules", "vendor", ".venv"} {
+		if protected != ".git" && matchesRoleAnyGlob(protected, writableGlobs) && !matchesRoleAnyGlob(protected, deniedGlobs) {
+			continue
+		}
+		p := filepath.Join(cleanRoot, protected)
+		if info, lerr := os.Lstat(p); lerr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			args = appendRO(args, p)
+		}
+	}
+	for _, dp := range deniedOverlays {
+		args = appendRO(args, dp)
+	}
+	return args
+}
+
+// appendDockerEnv passes only `-e NAME` in Docker CLI arguments and supplies `NAME=VALUE`
+// through the docker process environment so secrets (such as bridge bearer tokens) never
+// appear in process argv (/proc/<pid>/cmdline).
+func appendDockerEnv(args, env, extraEnv []string) ([]string, []string) {
+	for _, kv := range extraEnv {
+		k, _, hasEq := strings.Cut(kv, "=")
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		args = append(args, "-e", k)
+		if hasEq {
+			env = append(env, kv)
+		}
+	}
+	return args, env
+}
+
+// mergeEnvPairs replaces existing KEY=... entries in base with overrides instead of
+// appending duplicates.
+// Why: baseEnv retains host HOME after FilterEnv; appending a second HOME=... leaves
+// Unix getenv() returning the first (host) value instead of the isolated temp HOME.
+func mergeEnvPairs(base []string, overrides ...string) []string {
+	out := make([]string, len(base))
+	copy(out, base)
+	for _, pair := range overrides {
+		key, _, ok := strings.Cut(pair, "=")
+		if !ok || key == "" {
+			continue
+		}
+		prefix := key + "="
+		replaced := false
+		for i, existing := range out {
+			if strings.HasPrefix(existing, prefix) {
+				out[i] = pair
+				replaced = true
+			}
+		}
+		if !replaced {
+			out = append(out, pair)
+		}
+	}
 	return out
 }

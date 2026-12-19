@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -52,11 +53,21 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 			return nil, err
 		}
 		cli = "gh"
-		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones?state=%s&per_page=%d", owner, repo, state, limit)}
+		//Why: Escape owner/repo path segments and encode query parameters via url.Values
+		// so URL metacharacters in workspace directory names cannot inject or truncate query params.
+		q := url.Values{}
+		q.Set("state", state)
+		q.Set("per_page", strconv.Itoa(limit))
+		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones?%s", url.PathEscape(owner), url.PathEscape(repo), q.Encode())}
 	} else {
+		slug, err := m.forgeRepoSlug(project)
+		if err != nil {
+			return nil, err
+		}
 		cli = "tea"
 		args = []string{
 			"milestones", "list",
+			"--repo", slug,
 			"--state", state,
 			"--limit", strconv.Itoa(limit),
 			"--fields", "id,title,state,items_open,items_closed,duedate,description",
@@ -64,7 +75,7 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 		}
 	}
 
-	res, err := m.RunControlCLI(ctx, project, resolvedDir, cli, args, 0)
+	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -129,9 +140,14 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 			args = append(args, "--label", lbl)
 		}
 	} else {
+		slug, err := m.forgeRepoSlug(project)
+		if err != nil {
+			return nil, err
+		}
 		cli = "tea"
 		args = []string{
 			"issues", "list",
+			"--repo", slug,
 			"--state", state,
 			"--kind", "issues",
 			"--limit", strconv.Itoa(limit),
@@ -146,7 +162,7 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 		}
 	}
 
-	res, err := m.RunControlCLI(ctx, project, resolvedDir, cli, args, 0)
+	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
 		return nil, err
 	}

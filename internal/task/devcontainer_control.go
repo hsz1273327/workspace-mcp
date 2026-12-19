@@ -122,6 +122,8 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 		effTimeout := clampTimeout(opts.Timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 		execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 		defer cancel()
+		unregCancel := m.registerSyncCancel(cancel)
+		defer unregCancel()
 
 		started, err := m.router.UpDevContainer(execCtx, repoRoot)
 		if err != nil {
@@ -168,6 +170,8 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 		effTimeout := clampTimeout(opts.Timeout, m.limits.MaxSyncTimeout, m.limits.MaxSyncTimeout)
 		execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 		defer cancel()
+		unregCancel := m.registerSyncCancel(cancel)
+		defer unregCancel()
 
 		if err := m.router.RebuildDevContainer(execCtx, repoRoot); err != nil {
 			if errors.Is(err, exec.ErrNotFound) {
@@ -206,6 +210,8 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 	effTimeout := clampTimeout(opts.Timeout, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
 	execCtx, cancel := context.WithTimeout(ctx, effTimeout)
 	defer cancel()
+	unregCancel := m.registerSyncCancel(cancel)
+	defer unregCancel()
 
 	stopped, err := m.router.StopDevContainer(execCtx, repoRoot)
 	if err != nil {
@@ -279,7 +285,7 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 	}
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
-	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
 
 	cmd, cleanupOverride, err := m.router.PrepareDevContainerLifecycleCommandWithCleanup(taskCtx, repoRoot, rebuild)
 	if err != nil {
@@ -323,6 +329,20 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
+	//Why: Re-check shuttingDown immediately before cmd.Start() so shutdown races do not
+	// launch new background devcontainer lifecycle processes once Shutdown has started.
+	if m.isShuttingDown() {
+		cleanupOverride()
+		cancel()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
+		}
+		return nil, errors.New("task manager is shutting down")
+	}
+
 	if err := cmd.Start(); err != nil {
 		cleanupOverride()
 		cancel()
@@ -349,6 +369,7 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 	bt := &bgTask{
 		info: BGTaskInfo{
 			ID:          id,
+			Kind:        BGTaskKindDevContainer,
 			Project:     project,
 			WorkDir:     repoRoot,
 			Command:     cmdDesc,

@@ -24,7 +24,7 @@ func TestClientAuthorizerRolesAndOverrides(t *testing.T) {
 		},
 		"dev": {
 			Role:            RoleDeveloper,
-			DeniedTools:     []string{"devcontainer_control", "clone_repo"},
+			DeniedTools:     []string{"devcontainer_control", "run_python"},
 			AllowedProjects: []string{"github.com/org"},
 		},
 		"custom-ro": {
@@ -37,7 +37,7 @@ func TestClientAuthorizerRolesAndOverrides(t *testing.T) {
 	}
 
 	// Empty client_id (non-builtin OAuth / Cloudflare Access / local bypass) passes through
-	if !authz.AllowTool("", "run_control_cli") {
+	if !authz.AllowTool("", "git_workflow") {
 		t.Error("expected empty client_id to be allowed")
 	}
 	if !authz.AllowProject("", "github.com/any/repo") {
@@ -56,12 +56,12 @@ func TestClientAuthorizerRolesAndOverrides(t *testing.T) {
 	}
 
 	// reviewer role
-	for _, allowed := range []string{"list_workspaces", "list_dir", "read_file", "read_media", "search_code", "git_status", "shared_assets", "bg_task", "create_preview_link"} {
+	for _, allowed := range []string{"list_workspaces", "list_dir", "read_file", "read_media", "search_code", "git_workflow", "forge_workflow", "shared_assets", "bg_task", "create_preview_link"} {
 		if !authz.AllowTool("reviewer-a", allowed) {
 			t.Errorf("expected reviewer client to allow %q", allowed)
 		}
 	}
-	for _, denied := range []string{"apply_patch", "run_bash", "run_python", "run_control_cli", "clone_repo", "start_bg", "devcontainer_control"} {
+	for _, denied := range []string{"apply_patch", "run_bash", "run_python", "start_bg", "devcontainer_control"} {
 		if authz.AllowTool("reviewer-a", denied) {
 			t.Errorf("expected reviewer client to deny %q", denied)
 		}
@@ -80,11 +80,11 @@ func TestClientAuthorizerRolesAndOverrides(t *testing.T) {
 	}
 
 	// developer role includes control-plane CLI and workspace dev tools; denied_tools still wins
-	if !authz.AllowTool("dev", "run_bash") || !authz.AllowTool("dev", "create_preview_link") || !authz.AllowTool("dev", "run_control_cli") {
-		t.Error("expected developer to allow run_bash, create_preview_link, and run_control_cli")
+	if !authz.AllowTool("dev", "run_bash") || !authz.AllowTool("dev", "create_preview_link") || !authz.AllowTool("dev", "git_workflow") {
+		t.Error("expected developer to allow run_bash, create_preview_link, and git_workflow")
 	}
-	if authz.AllowTool("dev", "devcontainer_control") || authz.AllowTool("dev", "clone_repo") {
-		t.Error("expected denied_tools to override developer role for devcontainer_control and clone_repo")
+	if authz.AllowTool("dev", "devcontainer_control") || authz.AllowTool("dev", "run_python") {
+		t.Error("expected denied_tools to override developer role for devcontainer_control and run_python")
 	}
 	if !authz.AllowProject("dev", "github.com/org/repo-b") || authz.AllowProject("dev", "github.com/other/repo") {
 		t.Error("expected developer project prefix github.com/org to match org repos only")
@@ -106,7 +106,7 @@ func TestClientAuthorizerRolesAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy single-client NewClientAuthorizer failed: %v", err)
 	}
-	if !legacyAuthz.AllowTool("legacy-open", "run_control_cli") || !legacyAuthz.AllowProject("legacy-open", "github.com/any/repo") {
+	if !legacyAuthz.AllowTool("legacy-open", "git_workflow") || !legacyAuthz.AllowProject("legacy-open", "github.com/any/repo") {
 		t.Error("expected single legacy client without RBAC restrictions to retain full access")
 	}
 	if legacyAuthz.HasProjectRestriction("legacy-open") {
@@ -283,6 +283,7 @@ func mintTestBuiltinOAuthToken(t *testing.T, srv *BuiltinOAuthServer, clientID, 
 		"code_challenge_method": {"S256"},
 		"state":                 {"st-multi"},
 		"csrf_token":            {csrfCookie.Value},
+		"decision":              {"approve"},
 		"password":              {"owner-password"},
 	}
 	postReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))

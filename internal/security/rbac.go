@@ -27,7 +27,12 @@ var reviewerPresetTools = []string{
 	"read_file",
 	"read_media",
 	"search_code",
-	"git_status",
+	// git_workflow is read-only for status/diff/log/show/branch_list/tag_list/rev_parse;
+	// all mutating actions (clone, commit, push, etc.) require write capability inside the handler.
+	"git_workflow",
+	// forge_workflow is read-only for list/view/checks/verify_gate/auth_status actions;
+	// all mutating actions require write capability inside the tool handler.
+	"forge_workflow",
 	// shared_assets is read-only for action="list"; write actions ("import", "sync" inbox)
 	// require write capability, and shared-space write actions ("export", "sync" outbox)
 	// require explicit allow_shared_space_write=true inside the tool handler.
@@ -49,9 +54,6 @@ var developerExtraTools = []string{
 	"run_python",
 	"start_bg",
 	"devcontainer_control",
-	"clone_repo",
-	"run_control_cli",
-	"forge_workflow",
 }
 
 const (

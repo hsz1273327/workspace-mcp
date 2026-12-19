@@ -95,10 +95,10 @@ func TestGitCommitPolicyBilingualParityAndLinks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Demo v2\n\n**English** | [简体中文](README.zh-CN.md)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "README.md"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"README.md"}}); err != nil {
 		t.Fatalf("git add README.md: %v", err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "docs: update english readme only"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "README.zh-CN.md") {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "docs: update english readme only"}); err == nil || !strings.Contains(err.Error(), "README.zh-CN.md") {
 		t.Fatalf("expected bilingual parity block mentioning README.zh-CN.md, got: %v", err)
 	}
 
@@ -106,10 +106,10 @@ func TestGitCommitPolicyBilingualParityAndLinks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "README.zh-CN.md"), []byte("# Demo v2\n\n[English](MISSING.md) | **简体中文**\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "README.zh-CN.md"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"README.zh-CN.md"}}); err != nil {
 		t.Fatalf("git add README.zh-CN.md: %v", err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "docs: broken link"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "MISSING.md") {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "docs: broken link"}); err == nil || !strings.Contains(err.Error(), "MISSING.md") {
 		t.Fatalf("expected broken link block mentioning MISSING.md, got: %v", err)
 	}
 
@@ -117,10 +117,10 @@ func TestGitCommitPolicyBilingualParityAndLinks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "README.zh-CN.md"), []byte("# Demo v2\n\n[English](README.md) | **简体中文**\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "README.zh-CN.md"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"README.zh-CN.md"}}); err != nil {
 		t.Fatalf("git add fixed README.zh-CN.md: %v", err)
 	}
-	res, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "docs: update bilingual readme"}, 5*time.Second)
+	res, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "docs: update bilingual readme"})
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("expected paired bilingual commit to succeed, err=%v res=%+v", err, res)
 	}
@@ -137,10 +137,10 @@ func TestGitCommitPolicyPublicSurfaceAndTrailer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "internal", "private", "logic.go"), []byte("package private\n// internal refactor\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "internal/private/logic.go"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"internal/private/logic.go"}}); err != nil {
 		t.Fatal(err)
 	}
-	if res, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "refactor: internal helper"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+	if res, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "refactor: internal helper"}); err != nil || res.ExitCode != 0 {
 		t.Fatalf("expected internal non-public commit to pass without docs, err=%v res=%+v", err, res)
 	}
 
@@ -148,16 +148,16 @@ func TestGitCommitPolicyPublicSurfaceAndTrailer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "internal", "config", "cfg.go"), []byte("package config\n// new flag\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "internal/config/cfg.go"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"internal/config/cfg.go"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "feat(config): add flag"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "Docs-Reviewed: no-change") {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "feat(config): add flag"}); err == nil || !strings.Contains(err.Error(), "Docs-Reviewed: no-change") {
 		t.Fatalf("expected public-surface doc-alignment block, got: %v", err)
 	}
 
 	// 3. Same staged public-surface file WITH explicit Docs-Reviewed: no-change trailer -> ALLOWED.
 	msg := "feat(config): internal validation tweak\n\nDocs-Reviewed: no-change"
-	if res, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", msg}, 5*time.Second); err != nil || res.ExitCode != 0 {
+	if res, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: msg}); err != nil || res.ExitCode != 0 {
 		t.Fatalf("expected commit with Docs-Reviewed trailer to succeed, err=%v res=%+v", err, res)
 	}
 }
@@ -170,29 +170,29 @@ func TestGitCommitPolicyDocBranchIsolationAndBranchPrefix(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Disallowed branch prefix -> BLOCKED.
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"checkout", "-b", "chore/bad-prefix"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "branch_create", Project: proj, WorkDir: proj, Branch: "chore/bad-prefix"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(repoDir, "internal", "private", "logic.go"), []byte("package private\n// edit\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "internal/private/logic.go"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"internal/private/logic.go"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "chore: test"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "branch name must start with") {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "chore: test"}); err == nil || !strings.Contains(err.Error(), "branch name must start with") {
 		t.Fatalf("expected branch prefix rejection, got: %v", err)
 	}
 
 	// 2. Switch to doc/* branch with staged Go source file -> BLOCKED.
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"checkout", "-b", "doc/update-readme"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "branch_create", Project: proj, WorkDir: proj, Branch: "doc/update-readme"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "doc: accidentally staged go file"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "non-documentation files staged") {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "doc: accidentally staged go file"}); err == nil || !strings.Contains(err.Error(), "non-documentation files staged") {
 		t.Fatalf("expected doc/* branch source isolation block, got: %v", err)
 	}
 
 	// 3. Unstage Go file and stage paired docs -> ALLOWED on doc/* branch.
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"reset", "HEAD", "internal/private/logic.go"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "reset", Project: proj, WorkDir: proj, Ref: "HEAD", Paths: []string{"internal/private/logic.go"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(repoDir, "docs", "guide.md"), []byte("# Guide v2\n\n**简体中文** | [English](guide.en.md)\n"), 0o644); err != nil {
@@ -201,10 +201,10 @@ func TestGitCommitPolicyDocBranchIsolationAndBranchPrefix(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "docs", "guide.en.md"), []byte("# Guide v2\n\n[简体中文](guide.md) | **English**\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "docs/guide.md", "docs/guide.en.md"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"docs/guide.md", "docs/guide.en.md"}}); err != nil {
 		t.Fatal(err)
 	}
-	if res, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "doc: update bilingual guide"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+	if res, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "doc: update bilingual guide"}); err != nil || res.ExitCode != 0 {
 		t.Fatalf("expected pure doc commit on doc/* branch to succeed, err=%v res=%+v", err, res)
 	}
 
@@ -212,21 +212,62 @@ func TestGitCommitPolicyDocBranchIsolationAndBranchPrefix(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "docs", "guide.md"), []byte("# Guide v3\n\n**简体中文** | [English](guide.en.md)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "doc: single-side pathspec bypass", "docs/guide.md"}, 5*time.Second); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "doc: single-side pathspec bypass", Paths: []string{"docs/guide.md"}}); err == nil || !strings.Contains(err.Error(), "guide.en.md") {
 		t.Fatalf("expected trailing pathspec commit of docs/guide.md without sibling to be blocked, got: %v", err)
 	}
 
 	// 5. Switch to review/* branch -> ALLOWED by branch prefix whitelist and permits code hardening edits.
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"checkout", "--", "docs/guide.md"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "restore", Project: proj, WorkDir: proj, Paths: []string{"docs/guide.md"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"checkout", "-b", "review/security-hardening"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "branch_create", Project: proj, WorkDir: proj, Branch: "review/security-hardening"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"add", "internal/private/logic.go"}, 5*time.Second); err != nil {
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"internal/private/logic.go"}}); err != nil {
 		t.Fatal(err)
 	}
-	if res, err := mgr.RunControlCLI(ctx, proj, proj, "git", []string{"commit", "-m", "fix(security): harden logic"}, 5*time.Second); err != nil || res.ExitCode != 0 {
+	if res, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "fix(security): harden logic"}); err != nil || res.ExitCode != 0 {
 		t.Fatalf("expected code hardening commit on review/* branch to succeed, err=%v res=%+v", err, res)
+	}
+}
+
+func TestGitCommitPolicyRejectsPathspecFromFileAndResolvesSubdirMessageFile(t *testing.T) {
+	mgr, repoDir, proj := initPolicyTestRepo(t, GitCommitPolicy{
+		Enabled:             true,
+		PublicSurfaceGlobs:  []string{"internal/mcp/**"},
+		DocGlobs:            []string{"docs/**"},
+		DocsReviewedTrailer: "Docs-Reviewed: no-change",
+	})
+	subDir := filepath.Join(repoDir, "internal", "mcp")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "tool.go"), []byte("package mcp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// 1. --pathspec-from-file and --pathspec-file-nul must be blocked fail-closed.
+	if err := os.WriteFile(filepath.Join(subDir, "tool.go"), []byte("package mcp\n// v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.execControlCLI(ctx, proj, repoDir, "git", []string{"commit", "-m", "bypass", "--pathspec-from-file=-"}, 5*time.Second, false, true); err == nil || !strings.Contains(err.Error(), "--pathspec-from-file") {
+		t.Fatalf("expected --pathspec-from-file to be rejected, got: %v", err)
+	}
+	if _, err := mgr.execControlCLI(ctx, proj, repoDir, "git", []string{"commit", "-m", "bypass", "--pathspec-file-nul"}, 5*time.Second, false, true); err == nil || !strings.Contains(err.Error(), "--pathspec-from-file") {
+		t.Fatalf("expected --pathspec-file-nul to be rejected, got: %v", err)
+	}
+
+	// 2. -F msg.txt from subdirectory work_dir resolves relative to resolvedDir.
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"internal/mcp/tool.go"}}); err != nil {
+		t.Fatal(err)
+	}
+	msgFile := filepath.Join(subDir, "commit-msg.txt")
+	if err := os.WriteFile(msgFile, []byte("fix(mcp): internal tweak\n\nDocs-Reviewed: no-change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.execControlCLI(ctx, proj, subDir, "git", []string{"commit", "-Fcommit-msg.txt"}, 5*time.Second, false, true)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected -Fcommit-msg.txt relative to subdir work_dir to satisfy trailer check, err=%v res=%+v", err, res)
 	}
 }

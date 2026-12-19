@@ -837,3 +837,60 @@ func TestBuiltinClientsRequireOAuthBuiltinMode(t *testing.T) {
 		}
 	})
 }
+
+func TestSubagentDirectBinaryRejectsRelativePath(t *testing.T) {
+	for _, bad := range []string{"./pi", "bin/pi", "../pi"} {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+		cfg.Subagent.Enabled = true
+		cfg.Subagent.Runtime = "direct"
+		cfg.Subagent.Binary = bad
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "must be an absolute path or a bare command name") {
+			t.Fatalf("expected relative subagent.binary %q to fail validation, got: %v", bad, err)
+		}
+	}
+	for _, good := range []string{"pi", "/usr/local/bin/pi"} {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+		cfg.Subagent.Enabled = true
+		cfg.Subagent.Runtime = "direct"
+		cfg.Subagent.Binary = good
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected subagent.binary %q to pass validation, got: %v", good, err)
+		}
+	}
+}
+
+func TestControlCLIForgeWorkflowConfigValidation(t *testing.T) {
+	newValid := func() *Config {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+		return cfg
+	}
+
+	for _, badPrefix := range []string{"", "   ", "doc/\nfix/"} {
+		cfg := newValid()
+		cfg.Execution.ControlCLI.ForgeWorkflow.ExemptPrefixes = []string{badPrefix}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected invalid exempt_prefixes %q to fail validation", badPrefix)
+		}
+	}
+	for _, badDir := range []string{"/etc/templates", "../outside", "a/../../outside", "a..b", "dir\x00bad", "dir\nline2"} {
+		cfg := newValid()
+		cfg.Execution.ControlCLI.ForgeWorkflow.TemplateDir = badDir
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected invalid template_dir %q to fail validation", badDir)
+		}
+	}
+
+	cfg := newValid()
+	cfg.Execution.ControlCLI.ForgeWorkflow.ExemptPrefixes = []string{"doc/", "hotfix/"}
+	cfg.Execution.ControlCLI.ForgeWorkflow.TemplateDir = ".workspace-mcp/templates"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid forge_workflow config to pass, got: %v", err)
+	}
+}

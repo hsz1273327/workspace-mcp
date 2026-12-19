@@ -2,10 +2,13 @@ package notify
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"os"
 	"strconv"
@@ -75,8 +78,10 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 
 	statuses := make(map[string]struct{}, len(cfg.OnStatuses))
 	for _, s := range cfg.OnStatuses {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			statuses[trimmed] = struct{}{}
+		//Why: Config validation accepts case-insensitive on_statuses values, so normalize
+		// to lowercase here to match lowercase runtime task statuses.
+		if normalized := strings.ToLower(strings.TrimSpace(s)); normalized != "" {
+			statuses[normalized] = struct{}{}
 		}
 	}
 
@@ -90,7 +95,7 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 // NotifyTaskCompleted sends an SMTP email if event.Status matches the configured statuses.
 func (n *EmailNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCompletionEvent) error {
 	if len(n.statuses) > 0 {
-		if _, ok := n.statuses[event.Status]; !ok {
+		if _, ok := n.statuses[strings.ToLower(strings.TrimSpace(event.Status))]; !ok {
 			return nil
 		}
 	}
@@ -161,12 +166,46 @@ func buildRFC822Message(from string, to []string, subject, body string) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "From: %s\r\n", sanitizeHeader(from))
 	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(sanitizeRecipients(to), ", "))
+	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z))
+	fmt.Fprintf(&b, "Message-ID: <%s@%s>\r\n", randomMessageIDLocal(), extractEmailDomain(from))
 	fmt.Fprintf(&b, "Subject: %s\r\n", sanitizeHeader(subject))
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
 	b.WriteString("\r\n")
 	b.WriteString(body)
 	return []byte(b.String())
+}
+
+func randomMessageIDLocal() string {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("ws-%d", time.Now().UTC().UnixNano())
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+func extractEmailDomain(from string) string {
+	cleaned := strings.TrimSpace(sanitizeHeader(from))
+	if cleaned == "" {
+		return "workspace-mcp.local"
+	}
+	addr, err := mail.ParseAddress(cleaned)
+	if err != nil {
+		return "workspace-mcp.local"
+	}
+	atIdx := strings.LastIndexByte(addr.Address, '@')
+	if atIdx < 0 || atIdx+1 >= len(addr.Address) {
+		return "workspace-mcp.local"
+	}
+	domain := strings.TrimSpace(addr.Address[atIdx+1:])
+	if domain == "" ||
+		strings.ContainsAny(domain, " \t<>\"'@\\") ||
+		strings.HasPrefix(domain, ".") ||
+		strings.HasSuffix(domain, ".") ||
+		strings.Contains(domain, "..") {
+		return "workspace-mcp.local"
+	}
+	return domain
 }
 
 func sanitizeHeader(s string) string {

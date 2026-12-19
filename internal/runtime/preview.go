@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -14,6 +13,29 @@ import (
 )
 
 const devContainerReadFileScript = `if [ ! -f "$1" ]; then echo "file not found or not a regular file" >&2; exit 2; fi; exec cat -- "$1"`
+
+type cappedByteWriter struct {
+	buf      bytes.Buffer
+	maxBytes int64
+	exceeded bool
+	onExceed func()
+}
+
+func (w *cappedByteWriter) Write(p []byte) (int, error) {
+	if w.exceeded {
+		return len(p), nil
+	}
+	rem := w.maxBytes - int64(w.buf.Len())
+	if int64(len(p)) > rem {
+		w.exceeded = true
+		if w.onExceed != nil {
+			w.onExceed()
+		}
+		return len(p), nil
+	}
+	_, _ = w.buf.Write(p)
+	return len(p), nil
+}
 
 // ReadFile reads a bounded regular file from inside the repository's Dev Container
 // (such as /tmp/demo.mp3) without modifying .devcontainer/devcontainer.json or adding mounts.
@@ -38,28 +60,21 @@ func (e *DevContainerExecutor) ReadFile(ctx context.Context, workspaceFolder, co
 
 	cmd := exec.CommandContext(readCtx, e.cli, "exec", "--workspace-folder", folder, "sh", "-c", devContainerReadFileScript, "_", cleanPath)
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("create stdout pipe: %w", err)
+	configureRuntimeCmdGroup(cmd)
+	//Why: Route stdout through a capped io.Writer with cmd.Run() + WaitDelay instead of
+	// io.ReadAll(StdoutPipe) before cmd.Wait so an escaped descendant holding stdout open
+	// cannot hang ReadContainerFile past readCtx's deadline.
+	stdoutBuf := &cappedByteWriter{
+		maxBytes: maxBytes,
+		onExceed: cancel,
 	}
+	cmd.Stdout = stdoutBuf
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start devcontainer file read: %w", err)
-	}
-
-	limited := io.LimitReader(stdout, maxBytes+1)
-	data, readErr := io.ReadAll(limited)
-	if int64(len(data)) > maxBytes {
-		cancel()
-		_ = cmd.Wait()
+	waitErr := cmd.Run()
+	if stdoutBuf.exceeded {
 		return nil, fmt.Errorf("container file %q exceeds maximum allowed size of %d bytes", cleanPath, maxBytes)
-	}
-
-	waitErr := cmd.Wait()
-	if readErr != nil {
-		return nil, fmt.Errorf("read container file %q: %w", cleanPath, readErr)
 	}
 	if waitErr != nil {
 		errMsg := strings.TrimSpace(stderr.String())
@@ -70,7 +85,7 @@ func (e *DevContainerExecutor) ReadFile(ctx context.Context, workspaceFolder, co
 	}
 
 	e.Touch(folder)
-	return data, nil
+	return stdoutBuf.buf.Bytes(), nil
 }
 
 // ReadContainerFile extracts a bounded regular file from inside the Dev Container associated

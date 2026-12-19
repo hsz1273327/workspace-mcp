@@ -300,8 +300,8 @@ exit 0
 	if err != nil {
 		t.Fatalf("read docker log: %v", err)
 	}
-	if !strings.Contains(string(logBytes), "kill -TERM -- -") {
-		t.Fatalf("expected container-side process-group cancel after dispatch timeout, got log:\n%s", string(logBytes))
+	if !strings.Contains(string(logBytes), "WORKSPACE_MCP_RUN_ID=") || !strings.Contains(string(logBytes), "kill_tagged TERM") {
+		t.Fatalf("expected container-side tagged process cleanup after dispatch timeout, got log:\n%s", string(logBytes))
 	}
 
 	// 2. ModeReview timeout force-removes the ephemeral review container.
@@ -434,5 +434,123 @@ exit 0
 		if !strings.Contains(logStr, want) {
 			t.Fatalf("expected docker args %q not found in log:\n%s", want, logStr)
 		}
+	}
+}
+
+func TestDockerScopedDispatchUsesEphemeralContainerAndCleansUp(t *testing.T) {
+	wsRoot := t.TempDir()
+	repo := filepath.Join(wsRoot, "github.com", "org", "scoped-repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mockDocker := filepath.Join(t.TempDir(), "mock-docker-scoped.sh")
+	logFile := filepath.Join(t.TempDir(), "docker-scoped.log")
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "` + logFile + `"
+if [ "${1:-}" = "run" ]; then
+  echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"scoped ok"}],"stopReason":"stop"}}'
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(mockDocker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WORKSPACE_MCP_TEST_DOCKER_BIN", mockDocker)
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:         true,
+		Runtime:         "docker",
+		DockerBinary:    mockDocker,
+		Binary:          "pi",
+		SessionDir:      filepath.Join(t.TempDir(), "sessions"),
+		DefaultTimeout:  config.Duration{Duration: 5 * time.Second},
+		MaxTimeout:      config.Duration{Duration: 10 * time.Second},
+		DispatchEnabled: true,
+		Container: config.SubagentContainerConfig{
+			NamePrefix: "ws-pi",
+		},
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	res, err := eng.Run(context.Background(), RunRequest{
+		Mode:          ModeDispatch,
+		WorkDir:       repo,
+		Prompt:        "Scoped edit",
+		EnforceScope:  true,
+		WritablePaths: []string{"docs/**"},
+	})
+	if err != nil {
+		t.Fatalf("Run(scoped dispatch): %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("expected exit 0, got %+v", res)
+	}
+	logRaw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr := string(logRaw)
+	if !strings.Contains(logStr, "run --rm -i --name ws-pi-dispatch-") {
+		t.Fatalf("expected scoped dispatch to use ephemeral docker run --rm container, got log:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "rm -f ws-pi-dispatch-") {
+		t.Fatalf("expected scoped dispatch to force-remove ephemeral container on completion, got log:\n%s", logStr)
+	}
+}
+
+func TestDirectScopedDispatchSetsTempDirHomeAndSessionDir(t *testing.T) {
+	wsRoot := t.TempDir()
+	repo := filepath.Join(wsRoot, "github.com", "org", "direct-scoped")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessRoot := filepath.Join(t.TempDir(), "sessions")
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:         true,
+		Runtime:         "direct",
+		Binary:          "/bin/true",
+		SessionDir:      sessRoot,
+		DefaultTimeout:  config.Duration{Duration: 5 * time.Second},
+		MaxTimeout:      config.Duration{Duration: 10 * time.Second},
+		DispatchEnabled: true,
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	prep, err := eng.PrepareCommand(context.Background(), RunRequest{
+		Mode:          ModeDispatch,
+		WorkDir:       repo,
+		Prompt:        "Scoped direct edit",
+		EnforceScope:  true,
+		WritablePaths: []string{"docs/**"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand: %v", err)
+	}
+	var homeVal string
+	for _, kv := range prep.Cmd.Env {
+		if strings.HasPrefix(kv, "HOME=") {
+			homeVal = strings.TrimPrefix(kv, "HOME=")
+		}
+	}
+	if homeVal == "" || !strings.Contains(homeVal, "workspace-mcp-dispatch-") {
+		t.Fatalf("expected per-run dispatch HOME temp dir, got %q", homeVal)
+	}
+	if _, err := os.Stat(homeVal); err != nil {
+		t.Fatalf("expected dispatch temp dir %q to exist before Cancel: %v", homeVal, err)
+	}
+	if _, err := os.Stat(sessRoot); err != nil {
+		t.Fatalf("expected session_dir %q to be created: %v", sessRoot, err)
+	}
+	prep.Cancel()
+	prep.Release()
+	if _, err := os.Stat(homeVal); !os.IsNotExist(err) {
+		t.Fatalf("expected dispatch temp dir %q to be removed after Release, err=%v", homeVal, err)
 	}
 }

@@ -154,12 +154,12 @@ func TestFormatForbiddenShellCLIError(t *testing.T) {
 	mgr, proj := newTestManager(t, 4)
 	defer mgr.Shutdown()
 
-	// Direct forge CLI error mentions run_control_cli.
+	// Direct forge CLI error mentions forge_workflow.
 	_, err := mgr.RunBash(context.Background(), proj, proj, `gh issue list`, 2*time.Second)
 	if err == nil {
 		t.Fatal("expected gh invocation to be blocked")
 	}
-	if !strings.Contains(err.Error(), `direct invocation of "gh" is not allowed in run_bash`) || !strings.Contains(err.Error(), "run_control_cli") {
+	if !strings.Contains(err.Error(), `direct invocation of "gh" is not allowed in run_bash`) || !strings.Contains(err.Error(), "forge_workflow") {
 		t.Fatalf("unexpected gh block error: %v", err)
 	}
 

@@ -563,9 +563,13 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 		redirectOAuthError(w, r, redirectURI, "access_denied", "user denied authorization", state)
 		return
 	}
+	if !strings.EqualFold(decision, "approve") {
+		redirectOAuthError(w, r, redirectURI, "invalid_request", "invalid authorization decision", state)
+		return
+	}
 
 	clientIP := s.clientIP(r)
-	if s.isRateLimited(clientIP) {
+	renderRateLimited := func() {
 		w.Header().Set("Retry-After", strconv.Itoa(int(builtinRateLimitWindow.Seconds())))
 		newCSRF, _ := s.issueCSRFCookie(w)
 		s.renderAuthorizePage(w, http.StatusTooManyRequests, authorizeTemplateData{
@@ -579,11 +583,18 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 			CSRFToken:           newCSRF,
 			Error:               "Too many failed login attempts. Please wait and try again.",
 		})
+	}
+	ipLimited, globalLimited := s.reserveLoginAttempt(clientIP)
+	if ipLimited {
+		renderRateLimited()
 		return
 	}
 
 	if !verifyPassword(password, s.adminPassword) {
-		s.recordFailedLogin(clientIP)
+		if globalLimited {
+			renderRateLimited()
+			return
+		}
 		newCSRF, _ := s.issueCSRFCookie(w)
 		s.renderAuthorizePage(w, http.StatusUnauthorized, authorizeTemplateData{
 			ClientID:            clientID,
@@ -650,7 +661,7 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 		}
 
 		clientIP := s.clientIP(r)
-		if s.isTokenRateLimited(clientIP) {
+		if s.reserveTokenAttempt(clientIP) {
 			w.Header().Set("Retry-After", strconv.Itoa(int(builtinRateLimitWindow.Seconds())))
 			writeOAuthTokenError(w, http.StatusTooManyRequests, "slow_down", "too many failed token requests; try again later")
 			return
@@ -664,7 +675,6 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 
 		clientID, err := s.authenticateTokenClient(r)
 		if err != nil {
-			s.recordFailedTokenReq(clientIP)
 			if s.hasConfidentialClient() {
 				w.Header().Set("WWW-Authenticate", `Basic realm="workspace-mcp"`)
 			}
@@ -677,17 +687,12 @@ func (s *BuiltinOAuthServer) TokenHandler() http.Handler {
 		case "authorization_code":
 			if s.handleAuthorizationCodeGrant(w, r, clientID) {
 				s.clearFailedTokenReqs(clientIP)
-			} else {
-				s.recordFailedTokenReq(clientIP)
 			}
 		case "refresh_token":
 			if s.handleRefreshTokenGrant(w, r, clientID) {
 				s.clearFailedTokenReqs(clientIP)
-			} else {
-				s.recordFailedTokenReq(clientIP)
 			}
 		default:
-			s.recordFailedTokenReq(clientIP)
 			writeOAuthTokenError(w, http.StatusBadRequest, "unsupported_grant_type", "supported grant types are authorization_code and refresh_token")
 		}
 	})
@@ -815,8 +820,7 @@ func (s *BuiltinOAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter,
 		return false
 	}
 
-	s.issueTokenPair(w, clientID, rec.Scope)
-	return true
+	return s.issueTokenPair(w, clientID, rec.Scope)
 }
 
 func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, clientID string) bool {
@@ -829,50 +833,64 @@ func (s *BuiltinOAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *h
 	tokenHash := hashTokenHex(rawRefresh)
 	now := s.nowFunc()
 
-	var persistErr error
 	s.mu.Lock()
 	rec, ok := s.refreshTokens[tokenHash]
-	if ok {
-		// Strict rotation: invalidate old refresh token immediately.
-		delete(s.refreshTokens, tokenHash)
-	}
-	s.pruneExpiredRefreshLocked(now)
-	if ok && s.stateFile != "" {
-		if err := s.saveStateFileLocked(); err != nil {
-			persistErr = err
-			slog.Error("failed to persist built-in oauth state_file after rotation", "path", s.stateFile, "error", err)
-		}
-	}
-	s.mu.Unlock()
-
 	if !ok || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
+		if ok && now.After(rec.ExpiresAt) {
+			delete(s.refreshTokens, tokenHash)
+		}
+		s.pruneExpiredRefreshLocked(now)
+		s.mu.Unlock()
 		writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
 		return false
 	}
-	if persistErr != nil {
-		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to persist refresh token rotation")
-		return false
-	}
+	scope := rec.Scope
+	s.mu.Unlock()
 
-	s.issueTokenPair(w, clientID, rec.Scope)
-	return true
+	//Why: Perform refresh token rotation (validate old -> delete old -> prune/evict -> insert new ->
+	// single state_file persist) as one atomic transaction under s.mu with full map snapshot rollback
+	// so a transient write failure neither drops the old token on disk nor loses evicted entries.
+	return s.issueTokenPairWithRotation(w, clientID, scope, tokenHash)
 }
 
-func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, scope string) {
+func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, scope string) bool {
+	return s.issueTokenPairWithRotation(w, clientID, scope, "")
+}
+
+func (s *BuiltinOAuthServer) issueTokenPairWithRotation(w http.ResponseWriter, clientID, scope, rotateFromHash string) bool {
 	now := s.nowFunc()
 	accessToken, err := s.signAccessToken(clientID, scope, now)
 	if err != nil {
 		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to mint access token")
-		return
+		return false
 	}
 	refreshToken, err := randomBase64URL(builtinTokenBytes)
 	if err != nil {
 		writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to mint refresh token")
-		return
+		return false
 	}
 
 	refreshHash := hashTokenHex(refreshToken)
 	s.mu.Lock()
+	if rotateFromHash != "" {
+		rec, ok := s.refreshTokens[rotateFromHash]
+		if !ok || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
+			if ok && now.After(rec.ExpiresAt) {
+				delete(s.refreshTokens, rotateFromHash)
+			}
+			s.pruneExpiredRefreshLocked(now)
+			s.mu.Unlock()
+			writeOAuthTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
+			return false
+		}
+	}
+	var snapshot map[string]refreshTokenRecord
+	if s.stateFile != "" {
+		snapshot = cloneRefreshTokens(s.refreshTokens)
+	}
+	if rotateFromHash != "" {
+		delete(s.refreshTokens, rotateFromHash)
+	}
 	s.pruneExpiredRefreshLocked(now)
 	if len(s.refreshTokens) >= builtinMaxRefresh {
 		s.evictOldestRefreshLocked()
@@ -884,11 +902,11 @@ func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, sco
 	}
 	if s.stateFile != "" {
 		if err := s.saveStateFileLocked(); err != nil {
-			delete(s.refreshTokens, refreshHash)
+			s.refreshTokens = snapshot
 			s.mu.Unlock()
 			slog.Error("failed to persist built-in oauth state_file", "path", s.stateFile, "error", err)
 			writeOAuthTokenError(w, http.StatusInternalServerError, "server_error", "failed to persist issued refresh token")
-			return
+			return false
 		}
 	}
 	s.mu.Unlock()
@@ -903,6 +921,15 @@ func (s *BuiltinOAuthServer) issueTokenPair(w http.ResponseWriter, clientID, sco
 		RefreshToken: refreshToken,
 		Scope:        scope,
 	})
+	return true
+}
+
+func cloneRefreshTokens(src map[string]refreshTokenRecord) map[string]refreshTokenRecord {
+	dst := make(map[string]refreshTokenRecord, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 func (s *BuiltinOAuthServer) signAccessToken(clientID, scope string, now time.Time) (string, error) {
@@ -1031,7 +1058,7 @@ func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 			"method", r.Method,
 			"path", r.URL.Path,
 		)
-		next.ServeHTTP(w, r.WithContext(WithOAuthClientID(r.Context(), claims.ClientID)))
+		next.ServeHTTP(w, r.WithContext(WithBearerAuthenticated(WithOAuthClientID(r.Context(), claims.ClientID))))
 	})
 }
 
@@ -1063,20 +1090,57 @@ func (c *registeredOAuthClient) isRedirectURIAllowed(redirectURI string) bool {
 	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Fragment != "" {
 		return false
 	}
-	lowerEscaped := strings.ToLower(u.EscapedPath())
-	if strings.Contains(u.Path, "..") || strings.Contains(lowerEscaped, "..") || strings.Contains(lowerEscaped, "%2e") {
+	//Why: Repeatedly unescape the raw path until convergence so double-encoded traversal
+	// sequences (e.g. %252e%252e or %255c) cannot escape the allowed callback path prefix
+	// on downstream servers that decode more than once.
+	cur := u.EscapedPath()
+	for step := 0; step < 8; step++ {
+		if !isSafeRedirectPath(cur) {
+			return false
+		}
+		next, unescErr := url.PathUnescape(cur)
+		if unescErr != nil {
+			return false
+		}
+		if next == cur {
+			break
+		}
+		cur = next
+		if step == 7 {
+			return false
+		}
+	}
+	if !isSafeRedirectPath(u.Path) || !isSafeRedirectPath(cur) {
 		return false
 	}
-	cleaned := path.Clean(u.Path)
+	cleaned := path.Clean(cur)
 	for _, rule := range c.allowedRedirectPrefixes {
 		if !strings.EqualFold(u.Scheme, rule.scheme) || !strings.EqualFold(u.Host, rule.host) {
 			continue
 		}
-		if strings.HasPrefix(u.Path, rule.path) && (strings.HasPrefix(cleaned, rule.path) || cleaned+"/" == rule.path) {
+		if strings.HasPrefix(u.Path, rule.path) && strings.HasPrefix(cur, rule.path) && (strings.HasPrefix(cleaned, rule.path) || cleaned+"/" == rule.path) {
 			return true
 		}
 	}
 	return false
+}
+
+func isSafeRedirectPath(p string) bool {
+	lower := strings.ToLower(p)
+	if strings.Contains(p, "..") || strings.Contains(p, "\\") || strings.Contains(p, "//") || strings.Contains(lower, "%2e") || strings.Contains(lower, "%5c") {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] <= 0x20 || p[i] == 0x7f {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func parseRedirectPrefixRule(raw string) (redirectPrefixRule, error) {
@@ -1146,16 +1210,11 @@ func (s *BuiltinOAuthServer) renderAuthorizePage(w http.ResponseWriter, status i
 	_ = authorizePageTmpl.Execute(w, data)
 }
 
-func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
+func (s *BuiltinOAuthServer) isIPRateLimited(ip string) bool {
 	now := s.nowFunc()
-	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, globalCutoff)
-	if len(s.globalFailedLogins) >= builtinGlobalRateLimitMax {
-		return true
-	}
 	kept := filterTimestampsAfter(s.failedLogins[ip], cutoff)
 	if len(kept) == 0 {
 		delete(s.failedLogins, ip)
@@ -1163,6 +1222,49 @@ func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
 	}
 	s.failedLogins[ip] = kept
 	return len(kept) >= builtinRateLimitMax
+}
+
+func (s *BuiltinOAuthServer) isGlobalRateLimited() bool {
+	now := s.nowFunc()
+	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, globalCutoff)
+	return len(s.globalFailedLogins) >= builtinGlobalRateLimitMax
+}
+
+func (s *BuiltinOAuthServer) isRateLimited(ip string) bool {
+	return s.isGlobalRateLimited() || s.isIPRateLimited(ip)
+}
+
+// reserveLoginAttempt atomically checks the per-IP and global sliding windows and
+// reserves a failure slot under s.mu before expensive password verification runs,
+// eliminating concurrent TOCTOU bursts. Successful authentication clears the slot
+// via clearFailedLogins.
+func (s *BuiltinOAuthServer) reserveLoginAttempt(ip string) (ipLimited bool, globalLimited bool) {
+	now := s.nowFunc()
+	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)
+	cutoff := now.Add(-builtinRateLimitWindow)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	kept := filterTimestampsAfter(s.failedLogins[ip], cutoff)
+	if len(kept) == 0 {
+		delete(s.failedLogins, ip)
+	} else {
+		s.failedLogins[ip] = kept
+	}
+	if len(kept) >= builtinRateLimitMax {
+		return true, false
+	}
+
+	s.globalFailedLogins = filterTimestampsAfter(s.globalFailedLogins, globalCutoff)
+	globalLimited = len(s.globalFailedLogins) >= builtinGlobalRateLimitMax
+	if !globalLimited {
+		s.globalFailedLogins = append(s.globalFailedLogins, now)
+	}
+	recordBoundedIPFailureLocked(s.failedLogins, ip, now, cutoff)
+	return false, globalLimited
 }
 
 func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {
@@ -1187,21 +1289,9 @@ func (s *BuiltinOAuthServer) clearFailedLogins(ip string) {
 	s.mu.Unlock()
 }
 
-func (s *BuiltinOAuthServer) isTokenRateLimited(ip string) bool {
-	now := s.nowFunc()
-	cutoff := now.Add(-builtinRateLimitWindow)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	kept := filterTimestampsAfter(s.failedTokenReqs[ip], cutoff)
-	if len(kept) == 0 {
-		delete(s.failedTokenReqs, ip)
-		return false
-	}
-	s.failedTokenReqs[ip] = kept
-	return len(kept) >= builtinTokenRateLimitMax
-}
-
-func (s *BuiltinOAuthServer) recordFailedTokenReq(ip string) {
+// reserveTokenAttempt atomically checks the per-IP token rate limit and reserves a
+// failure slot under s.mu before client/token verification runs.
+func (s *BuiltinOAuthServer) reserveTokenAttempt(ip string) bool {
 	now := s.nowFunc()
 	cutoff := now.Add(-builtinRateLimitWindow)
 	s.mu.Lock()
@@ -1209,7 +1299,17 @@ func (s *BuiltinOAuthServer) recordFailedTokenReq(ip string) {
 	if s.failedTokenReqs == nil {
 		s.failedTokenReqs = make(map[string][]time.Time)
 	}
+	kept := filterTimestampsAfter(s.failedTokenReqs[ip], cutoff)
+	if len(kept) == 0 {
+		delete(s.failedTokenReqs, ip)
+	} else {
+		s.failedTokenReqs[ip] = kept
+	}
+	if len(kept) >= builtinTokenRateLimitMax {
+		return true
+	}
 	recordBoundedIPFailureLocked(s.failedTokenReqs, ip, now, cutoff)
+	return false
 }
 
 func (s *BuiltinOAuthServer) clearFailedTokenReqs(ip string) {
@@ -1356,6 +1456,13 @@ func (s *BuiltinOAuthServer) saveStateFileLocked() error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	//Why: Sync the temp file before closing and renaming so a sudden crash or power loss
+	// cannot persist an empty/truncated OAuth state file that would fail-closed on restart.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
@@ -1363,6 +1470,10 @@ func (s *BuiltinOAuthServer) saveStateFileLocked() error {
 	if err := os.Rename(tmpPath, s.stateFile); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
+	}
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
 	}
 	return nil
 }

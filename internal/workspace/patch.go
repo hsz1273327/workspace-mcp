@@ -153,10 +153,13 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 	seenPaths := make(map[string]struct{}, len(parsed))
 	staged := make([]stagedFilePatch, 0, len(parsed))
 	for _, fp := range parsed {
-		if _, dup := seenPaths[fp.relPath]; dup {
+		//Why: Fold case after slash normalization so case-insensitive filesystems (macOS/Windows)
+		// cannot stage colliding targets such as Foo.go and foo.go in the same patch.
+		canonKey := strings.ToLower(path.Clean(filepath.ToSlash(fp.relPath)))
+		if _, dup := seenPaths[canonKey]; dup {
 			return nil, fmt.Errorf("patch targets %q more than once", fp.relPath)
 		}
-		seenPaths[fp.relPath] = struct{}{}
+		seenPaths[canonKey] = struct{}{}
 
 		st, err := stageFilePatch(root, fp)
 		if err != nil {
@@ -374,11 +377,11 @@ func commitStagedPatches(root *os.Root, staged []stagedFilePatch) error {
 		switch st.op {
 		case patchOpCreate, patchOpModify:
 			dirs, err := mkdirAllInRoot(root, path.Dir(st.relPath))
+			createdDirs = append(createdDirs, dirs...)
 			if err != nil {
 				rollback()
 				return fmt.Errorf("create parent directories for %q: %w", st.relPath, err)
 			}
-			createdDirs = append(createdDirs, dirs...)
 			if err := writeAtomicInRoot(root, st.relPath, st.newBytes, st.origMode); err != nil {
 				rollback()
 				return fmt.Errorf("write %q: %w", st.relPath, err)
@@ -518,8 +521,8 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 
 	for hi, h := range hunks {
 		var targetIdx int
-		if h.oldStart == 0 && h.oldCount == 0 {
-			targetIdx = 0
+		if h.oldCount == 0 {
+			targetIdx = h.oldStart
 		} else {
 			targetIdx = h.oldStart - 1
 		}

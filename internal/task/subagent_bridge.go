@@ -28,7 +28,19 @@ if [ "$#" -lt 1 ]; then
   echo "usage: $0 <command>" >&2
   exit 2
 fi
-CMD="$*"
+if [ "$#" -eq 1 ]; then
+  CMD="$1"
+else
+  CMD=""
+  for arg in "$@"; do
+    escaped=$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")
+    if [ -z "$CMD" ]; then
+      CMD="'$escaped'"
+    else
+      CMD="$CMD '$escaped'"
+    fi
+  done
+fi
 SOCK="${WORKSPACE_MCP_DC_BRIDGE_SOCK:?missing WORKSPACE_MCP_DC_BRIDGE_SOCK}"
 TOKEN="${WORKSPACE_MCP_DC_BRIDGE_TOKEN:?missing WORKSPACE_MCP_DC_BRIDGE_TOKEN}"
 exec python3 - "$SOCK" "$TOKEN" "$CMD" <<'PY'
@@ -94,6 +106,13 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 	if err := m.router.ValidateDevContainerConfig(repoRoot); err != nil {
 		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: %w", project, err)
 	}
+	executor, err := m.router.ResolveChecked(project, repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: %w", project, err)
+	}
+	if executor.Mode() != runtime.ModeDevContainer {
+		return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: resolved runtime mode is %s, not devcontainer", project, executor.Mode())
+	}
 	if m.IsLifecycleActive(repoRoot) {
 		return nil, fmt.Errorf("devcontainer bridge rejected for %q: a DevContainer lifecycle operation is currently active", project)
 	}
@@ -113,7 +132,18 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 		return nil, fmt.Errorf("chmod bridge dir: %w", err)
 	}
 
-	sockPath := filepath.Join(dir, "bridge.sock")
+	sockDir := filepath.Join(dir, "sock")
+	if err := os.Mkdir(sockDir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("create bridge sock dir: %w", err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.Mkdir(binDir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("create bridge bin dir: %w", err)
+	}
+
+	sockPath := filepath.Join(sockDir, "bridge.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		_ = os.RemoveAll(dir)
@@ -125,13 +155,14 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 		return nil, fmt.Errorf("chmod bridge socket: %w", err)
 	}
 
-	execBin := filepath.Join(dir, "dc-exec")
-	if err := os.WriteFile(execBin, []byte(dcExecHelperScript), 0o700); err != nil {
+	execBin := filepath.Join(binDir, "dc-exec")
+	if err := os.WriteFile(execBin, []byte(dcExecHelperScript), 0o500); err != nil {
 		_ = ln.Close()
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("write dc-exec helper: %w", err)
 	}
 
+	ownerTaskID := ExternalBGTaskIDFromContext(ctx)
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	expectedAuth := "Bearer " + token
 
@@ -167,9 +198,9 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 			timeout = time.Duration(req.TimeoutSec) * time.Second
 		}
 
-		// Execute strictly through Manager.RunBash, which enforces DevContainer routing,
+		// Execute strictly through Manager.runBashFromBridge, which enforces DevContainer routing,
 		// SanitizeDevContainerEnv (zero secret leakage), activeLifecycle checks, and shutdown.
-		res, runErr := m.RunBash(bridgeCtx, project, targetDir, req.Command, timeout)
+		res, runErr := m.runBashFromBridge(bridgeCtx, project, targetDir, req.Command, timeout, ownerTaskID)
 		if runErr != nil {
 			http.Error(w, runErr.Error(), http.StatusBadGateway)
 			return
@@ -181,12 +212,17 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
 	}
 	go func() {
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			_ = serveErr
 		}
 	}()
+
+	// Pin/remember this repo as DevContainer-backed only after lifecycle checks and
+	// bridge initialization succeed so failed attempts never pollute tracking state.
+	m.router.MarkDevContainerTracked(repoRoot)
 
 	return &SubagentExecBridge{
 		dir:      dir,
@@ -223,12 +259,46 @@ func (m *Manager) IsLifecycleActiveForPath(rawPath string) bool {
 	return m.IsLifecycleActive(repoRoot)
 }
 
+// IsScopedDispatchActiveForPath resolves a workspace path to its canonical repository root and
+// reports whether a role-scoped subagent dispatch is currently active for that repository.
+func (m *Manager) IsScopedDispatchActiveForPath(rawPath string) bool {
+	if m == nil || m.guard == nil {
+		return false
+	}
+	resolved, err := m.guard.Resolve(rawPath)
+	if err != nil {
+		return false
+	}
+	proj := m.guard.ProjectID(resolved)
+	if proj == "" {
+		return false
+	}
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
+	return m.IsScopedDispatchActive(repoRoot)
+}
+
 // Dir returns the ephemeral 0700 directory hosting the bridge Unix socket and dc-exec helper.
 func (b *SubagentExecBridge) Dir() string {
 	if b == nil {
 		return ""
 	}
 	return b.dir
+}
+
+// SocketDir returns the ephemeral 0700 directory hosting only the bridge Unix socket (RW, noexec).
+func (b *SubagentExecBridge) SocketDir() string {
+	if b == nil || b.sockPath == "" {
+		return ""
+	}
+	return filepath.Dir(b.sockPath)
+}
+
+// ExecBin returns the absolute path to the read-only dc-exec helper script.
+func (b *SubagentExecBridge) ExecBin() string {
+	if b == nil {
+		return ""
+	}
+	return b.execBin
 }
 
 // SocketPath returns the bridge Unix socket path.
@@ -279,7 +349,9 @@ func (b *SubagentExecBridge) Close() {
 		}
 		if b.server != nil {
 			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = b.server.Shutdown(shutCtx)
+			if err := b.server.Shutdown(shutCtx); err != nil {
+				_ = b.server.Close()
+			}
 			cancel()
 		}
 		if b.dir != "" {

@@ -28,7 +28,8 @@ type dashboardSessionClaims struct {
 // and the built-in admin password, sharing the per-IP sliding-window brute-force rate limiter.
 func (s *BuiltinOAuthServer) VerifyDashboardLogin(r *http.Request, clientID, password string) (rateLimited bool, ok bool) {
 	ip := s.clientIP(r)
-	if s.isRateLimited(ip) {
+	ipLimited, globalLimited := s.reserveLoginAttempt(ip)
+	if ipLimited {
 		return true, false
 	}
 
@@ -36,7 +37,9 @@ func (s *BuiltinOAuthServer) VerifyDashboardLogin(r *http.Request, clientID, pas
 	client := s.findClient(cid)
 	passOK := verifyPassword(password, s.adminPassword)
 	if client == nil || !passOK {
-		s.recordFailedLogin(ip)
+		if globalLimited {
+			return true, false
+		}
 		return false, false
 	}
 
@@ -69,6 +72,41 @@ func (s *BuiltinOAuthServer) IssueDashboardCSRFCookieWithTTL(w http.ResponseWrit
 		SameSite: http.SameSiteLaxMode,
 	})
 	return tok, nil
+}
+
+// EnsureDashboardCSRFCookieWithTTL reuses a valid existing dashboard CSRF cookie token on r
+// (refreshing its TTL on w) or mints a fresh token when absent/malformed.
+//
+//Why: Rotating the CSRF cookie on every GET /tasks invalidates logout forms in other open
+// dashboard tabs; reusing a valid 48-hex-char token preserves multi-tab logout while still
+// refreshing the cookie TTL to match the dashboard session lifetime.
+func (s *BuiltinOAuthServer) EnsureDashboardCSRFCookieWithTTL(w http.ResponseWriter, r *http.Request, cookiePath string, ttl time.Duration) (string, error) {
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	if r != nil {
+		if c, err := r.Cookie(dashboardCSRFCookieName); err == nil && isValidDashboardCSRFToken(c.Value) {
+			http.SetCookie(w, &http.Cookie{
+				Name:     dashboardCSRFCookieName,
+				Value:    c.Value,
+				Path:     cookiePath,
+				MaxAge:   int(ttl.Seconds()),
+				HttpOnly: true,
+				Secure:   strings.HasPrefix(strings.ToLower(s.publicURL), "https://"),
+				SameSite: http.SameSiteLaxMode,
+			})
+			return c.Value, nil
+		}
+	}
+	return s.IssueDashboardCSRFCookieWithTTL(w, cookiePath, ttl)
+}
+
+func isValidDashboardCSRFToken(tok string) bool {
+	if len(tok) != 48 {
+		return false
+	}
+	_, err := hex.DecodeString(tok)
+	return err == nil
 }
 
 // VerifyDashboardCSRF validates the double-submit CSRF token from cookie and form submission.

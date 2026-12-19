@@ -21,7 +21,7 @@ func TestAssetsOutboxDefaultsAndEnvOverrides(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_USER", "rclone")
 	t.Setenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_PASSWORD_ENV", "RCLONE_PASS")
 	t.Setenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT", "45s")
-	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", dir)
+	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", filepath.Join(dir, "workspaces"))
 	t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
 
 	cfg, err := Load("")
@@ -42,6 +42,21 @@ func TestAssetsOutboxDefaultsAndEnvOverrides(t *testing.T) {
 	}
 	if cfg.Assets.OutboxSyncTimeout.Duration != 45*time.Second {
 		t.Fatalf("OutboxSyncTimeout = %v, want 45s", cfg.Assets.OutboxSyncTimeout.Duration)
+	}
+}
+
+func TestAssetsMaxExportBytesNonPositiveEnvRejected(t *testing.T) {
+	for _, raw := range []string{"0", "-1024"} {
+		t.Run("raw="+raw, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", dir)
+			t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
+			t.Setenv("WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES", raw)
+
+			if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "assets.max_export_bytes") {
+				t.Fatalf("expected validation error for WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES=%q, got %v", raw, err)
+			}
+		})
 	}
 }
 
@@ -142,9 +157,9 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 			"          role: developer",
 			"          allow_shared_space_write: true",
 			"          denied_tools:",
-			"            - clone_repo",
+			"            - devcontainer_control",
 			"workspace:",
-			"  root: " + dir,
+			"  root: " + filepath.Join(dir, "workspaces"),
 			"assets:",
 			"  inbox_dir: " + filepath.Join(dir, "inbox"),
 			"  outbox_dir: " + filepath.Join(dir, "outbox"),

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -140,30 +141,57 @@ func resolveEffectiveGitCommitPolicy(policy GitCommitPolicy, project string) eff
 	return eff
 }
 
-// isGitCommitCommand reports whether args invokes `git commit` (excluding --help/-h/--dry-run).
-func isGitCommitCommand(args []string) (bool, []string) {
-	for i, arg := range args {
+func gitGlobalOptionConsumesNextArg(flag string) bool {
+	switch flag {
+	case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source":
+		return true
+	default:
+		return false
+	}
+}
+
+// findGitSubcommand locates the git subcommand and its index in args, skipping
+// leading global git flags and any separate values they consume.
+// Why: Skipping global option values (e.g. `git -c key=val commit` or
+// `git -C dir push`) prevents option values from being mistaken for the
+// subcommand or bypassing commit-policy / credential-scoping checks.
+func findGitSubcommand(args []string) (string, int) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if arg == "--" {
-			return false, nil
+			return "", -1
 		}
 		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && gitGlobalOptionConsumesNextArg(arg) {
+				i++
+			}
 			continue
 		}
-		if !strings.EqualFold(arg, "commit") {
+		return strings.ToLower(strings.TrimSpace(arg)), i
+	}
+	return "", -1
+}
+
+// isGitCommitCommand reports whether args invokes `git commit` (excluding --help/-h/--dry-run).
+func isGitCommitCommand(args []string) (bool, []string) {
+	subcmd, idx := findGitSubcommand(args)
+	if subcmd != "commit" || idx < 0 {
+		return false, nil
+	}
+	subArgs := args[idx+1:]
+	for j := 0; j < len(subArgs); j++ {
+		sa := subArgs[j]
+		if sa == "--" {
+			break
+		}
+		if sa == "--help" || sa == "-h" || sa == "--dry-run" {
 			return false, nil
 		}
-		subArgs := args[i+1:]
-		for _, sa := range subArgs {
-			if sa == "--" {
-				break
-			}
-			if sa == "--help" || sa == "-h" || sa == "--dry-run" {
-				return false, nil
-			}
+		if strings.HasPrefix(sa, "-") && !strings.Contains(sa, "=") && commitOptionConsumesNextArg(sa) {
+			j++ // skip the option value so `-m --help` / `-m --dry-run` cannot bypass commit policy
 		}
-		return true, subArgs
 	}
-	return false, nil
+	return true, subArgs
 }
 
 func (m *Manager) evaluateGitCommitPolicy(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string) error {
@@ -180,21 +208,42 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 		return nil
 	}
 
+	if commitHasPathspecFromFileFlag(commitArgs) {
+		return fmt.Errorf("git commit policy gate blocked commit: --pathspec-from-file and --pathspec-file-nul are not allowed when commit policy is enforced")
+	}
+
+	// 0. Ensure resolvedDir belongs to the canonical repository root (not a nested git repo).
+	// Why: RunControlCLI executes `git commit` in resolvedDir while policy commands inspect
+	// canonical repoRoot; rejecting nested repositories prevents committing in an inner repo
+	// while the outer repo's empty index bypasses branch/doc/public-surface gates.
+	if resolvedDir != "" && resolvedDir != repoRoot {
+		if err := ensureSameGitTopLevel(ctx, repoRoot, resolvedDir, cmdEnv); err != nil {
+			return err
+		}
+	}
+
 	// 1. Collect staged files (and tracked modified files when -a/--all is passed).
 	stagedFiles, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 	if err != nil {
 		return fmt.Errorf("git commit policy gate: list staged files: %w", err)
 	}
+	worktreeOverrides := make(map[string]struct{})
 	if commitHasAllFlag(commitArgs) {
 		modified, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
 		if modErr == nil {
 			stagedFiles = mergeUniqueSorted(stagedFiles, modified)
+			for _, f := range modified {
+				worktreeOverrides[f] = struct{}{}
+			}
 		}
 	}
 	if pathspecs := extractCommitPathspecs(commitArgs); len(pathspecs) > 0 {
 		diffArgs := append([]string{"diff", "--name-only", "-z", "HEAD", "--"}, pathspecs...)
-		if psFiles, psErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, diffArgs); psErr == nil && len(psFiles) > 0 {
+		if psFiles, psErr := gitNameOnlyListInDir(ctx, repoRoot, resolvedDir, resolvedDir, cmdEnv, diffArgs); psErr == nil && len(psFiles) > 0 {
 			stagedFiles = mergeUniqueSorted(stagedFiles, psFiles)
+			for _, f := range psFiles {
+				worktreeOverrides[f] = struct{}{}
+			}
 		} else {
 			// Fallback: resolve explicit pathspecs directly relative to repoRoot (e.g. unborn HEAD).
 			var normPS []string
@@ -211,6 +260,9 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 				}
 			}
 			stagedFiles = mergeUniqueSorted(stagedFiles, normPS)
+			for _, f := range normPS {
+				worktreeOverrides[f] = struct{}{}
+			}
 		}
 	}
 
@@ -262,8 +314,17 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 		stagedSet[f] = struct{}{}
 	}
 
-	// 5 & 6. Bilingual document parity and top-of-file language switch relative link checks.
-	if err := checkBilingualDocsInRoot(root, stagedFiles, stagedSet, eff); err != nil {
+	// 5 & 6. Bilingual document parity and top-of-file language switch relative link checks
+	// against the actual Git index blobs (with working-tree overrides only for -a/pathspec commits).
+	docSrc := &gitIndexDocSource{
+		ctx:               ctx,
+		repoRoot:          repoRoot,
+		resolvedDir:       resolvedDir,
+		cmdEnv:            cmdEnv,
+		root:              root,
+		worktreeOverrides: worktreeOverrides,
+	}
+	if err := checkBilingualDocsWithSource(docSrc, stagedFiles, stagedSet, eff); err != nil {
 		return err
 	}
 
@@ -283,7 +344,7 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 			}
 		}
 		if len(publicTouched) > 0 && !hasDocChange {
-			commitMsg := extractCommitMessage(root, commitArgs)
+			commitMsg := extractCommitMessage(ctx, root, repoRoot, resolvedDir, cmdEnv, commitArgs)
 			if !hasTrailerLine(commitMsg, eff.docsReviewedTrailer) {
 				return fmt.Errorf(
 					"git commit policy gate blocked commit: staged public-surface files (%s) have no matching documentation/example-config changes; either stage aligned docs or include trailer %q in the commit message",
@@ -297,7 +358,41 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	return nil
 }
 
+func ensureSameGitTopLevel(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) error {
+	args := make([]string, 0, 16)
+	args = append(args, security.SafeGitArgs(true)...)
+	args = append(args, "-c", "safe.directory="+repoRoot, "-c", "safe.directory="+resolvedDir)
+	args = append(args, "rev-parse", "--show-toplevel")
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = resolvedDir
+	cmd.Env = cmdEnv
+	configureProcessGroup(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("git commit policy gate: resolve git toplevel for work_dir: %w", err)
+	}
+	top := filepath.Clean(strings.TrimSpace(string(out)))
+	canonRoot := filepath.Clean(repoRoot)
+	if evalTop, err := filepath.EvalSymlinks(top); err == nil {
+		top = evalTop
+	}
+	if evalRoot, err := filepath.EvalSymlinks(canonRoot); err == nil {
+		canonRoot = evalRoot
+	}
+	if top != canonRoot {
+		return fmt.Errorf(
+			"git commit policy gate blocked commit: work_dir belongs to a nested git repository (%s) outside canonical repository root; commit policy only permits commits against the canonical workspace repository",
+			top,
+		)
+	}
+	return nil
+}
+
 func gitNameOnlyList(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, subArgs []string) ([]string, error) {
+	return gitNameOnlyListInDir(ctx, repoRoot, resolvedDir, repoRoot, cmdEnv, subArgs)
+}
+
+func gitNameOnlyListInDir(ctx context.Context, repoRoot, resolvedDir, cmdDir string, cmdEnv []string, subArgs []string) ([]string, error) {
 	args := make([]string, 0, len(subArgs)+16)
 	args = append(args, security.SafeGitArgs(true)...)
 	args = append(args, "-c", "safe.directory="+repoRoot)
@@ -306,15 +401,16 @@ func gitNameOnlyList(ctx context.Context, repoRoot, resolvedDir string, cmdEnv [
 	}
 	args = append(args, subArgs...)
 	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = repoRoot
+	cmd.Dir = cmdDir
 	cmd.Env = cmdEnv
+	configureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
 	var files []string
 	for _, raw := range bytes.Split(out, []byte{0}) {
-		s := strings.TrimSpace(string(raw))
+		s := string(raw)
 		if s != "" {
 			files = append(files, filepath.ToSlash(s))
 		}
@@ -333,6 +429,7 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
 	cmd.Env = cmdEnv
+	configureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err == nil {
 		return strings.TrimSpace(string(out)), nil
@@ -344,6 +441,7 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	revCmd := exec.CommandContext(ctx, "git", revArgs...)
 	revCmd.Dir = repoRoot
 	revCmd.Env = cmdEnv
+	configureProcessGroup(revCmd)
 	revOut, revErr := revCmd.Output()
 	if revErr != nil {
 		return "", revErr
@@ -351,8 +449,38 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	return strings.TrimSpace(string(revOut)), nil
 }
 
+func commitOptionConsumesNextArg(arg string) bool {
+	switch arg {
+	case "-m", "--message",
+		"-F", "--file",
+		"-t", "--template",
+		"-C", "--reuse-message",
+		"-c", "--reedit-message",
+		"--fixup", "--squash",
+		"--author", "--date",
+		"--cleanup", "--trailer",
+		"--pathspec-from-file":
+		return true
+	}
+	// Parse bundled short options (e.g. -am, -aF, -sC): if a required-value short
+	// option appears at the end of the cluster with no attached value, it consumes
+	// the next argument; if characters follow it in the same token, they are its
+	// attached argument.
+	if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2 {
+		shorts := arg[1:]
+		for j := 0; j < len(shorts); j++ {
+			switch shorts[j] {
+			case 'm', 'F', 't', 'C', 'c':
+				return j == len(shorts)-1
+			}
+		}
+	}
+	return false
+}
+
 func commitHasAllFlag(commitArgs []string) bool {
-	for _, arg := range commitArgs {
+	for i := 0; i < len(commitArgs); i++ {
+		arg := commitArgs[i]
 		if arg == "--" {
 			break
 		}
@@ -360,9 +488,31 @@ func commitHasAllFlag(commitArgs []string) bool {
 			return true
 		}
 		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
-			if strings.ContainsRune(arg[1:], 'a') {
-				return true
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'a':
+					return true
+				case 'm', 'F', 't', 'C', 'c':
+					// Remainder of token (or next arg) is the option value, not flags.
+					j = len(arg)
+				}
 			}
+		}
+		if strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=") && commitOptionConsumesNextArg(arg) {
+			i++
+		}
+	}
+	return false
+}
+
+func commitHasPathspecFromFileFlag(commitArgs []string) bool {
+	for _, arg := range commitArgs {
+		if arg == "--" {
+			break
+		}
+		flagName, _, _ := strings.Cut(arg, "=")
+		if len(flagName) >= len("--path") && (strings.HasPrefix("--pathspec-from-file", flagName) || strings.HasPrefix("--pathspec-file-nul", flagName)) {
+			return true
 		}
 	}
 	return false
@@ -418,14 +568,116 @@ func isBilingualMarkdownPath(relPath string) bool {
 
 var mdLinkPattern = regexp.MustCompile(`\[[^\]]+\]\(([^)\s]+)\)`)
 
-func checkTopRelativeMarkdownLinks(root *os.Root, relPath string, stagedSet map[string]struct{}) ([]string, error) {
-	f, err := root.Open(relPath)
+type commitDocSource interface {
+	Exists(relPath string) bool
+	ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error)
+}
+
+type rootDocSource struct {
+	root *os.Root
+}
+
+func (s *rootDocSource) Exists(relPath string) bool {
+	_, err := s.root.Stat(relPath)
+	return err == nil
+}
+
+func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
+	f, err := s.root.Open(relPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return nil, false, err
+	}
+	return b, true, nil
+}
+
+type gitIndexDocSource struct {
+	ctx               context.Context
+	repoRoot          string
+	resolvedDir       string
+	cmdEnv            []string
+	root              *os.Root
+	worktreeOverrides map[string]struct{}
+}
+
+func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
+	args := make([]string, 0, len(subArgs)+16)
+	args = append(args, security.SafeGitArgs(true)...)
+	args = append(args, "-c", "safe.directory="+s.repoRoot)
+	if s.resolvedDir != "" && s.resolvedDir != s.repoRoot {
+		args = append(args, "-c", "safe.directory="+s.resolvedDir)
+	}
+	args = append(args, subArgs...)
+	return args
+}
+
+func (s *gitIndexDocSource) Exists(relPath string) bool {
+	if _, ok := s.worktreeOverrides[relPath]; ok {
+		_, err := s.root.Stat(relPath)
+		return err == nil
+	}
+	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", ":"+relPath)...)
+	cmd.Dir = s.repoRoot
+	cmd.Env = s.cmdEnv
+	configureProcessGroup(cmd)
+	return cmd.Run() == nil
+}
+
+func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
+	if _, ok := s.worktreeOverrides[relPath]; ok {
+		return (&rootDocSource{root: s.root}).ReadPrefix(relPath, maxBytes)
+	}
+	if !s.Exists(relPath) {
+		return nil, false, nil
+	}
+	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "blob", ":"+relPath)...)
+	cmd.Dir = s.repoRoot
+	cmd.Env = s.cmdEnv
+	configureProcessGroup(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, false, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes))
+	_ = stdout.Close()
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	if waitErr != nil && int64(len(data)) < maxBytes {
+		return nil, false, waitErr
+	}
+	return data, true, nil
+}
+
+func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]string, error) {
+	data, exists, err := src.ReadPrefix(relPath, 64*1024)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
+	if !exists {
+		return nil, nil
+	}
 
-	scanner := bufio.NewScanner(io.LimitReader(f, 64*1024))
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	//Why: data is already bounded to a 64 KiB prefix by ReadPrefix; size the scanner buffer to
+	// len(data)+1 and check scanner.Err() so a long first line (>64 KiB) cannot trigger
+	// bufio.ErrTooLong and silently bypass bilingual top-of-file link verification.
+	maxTok := len(data) + 1
+	if maxTok < 64*1024 {
+		maxTok = 64 * 1024
+	}
+	scanner.Buffer(make([]byte, 0, maxTok), maxTok)
 	dir := path.Dir(relPath)
 	var broken []string
 	lineNum := 0
@@ -458,58 +710,202 @@ func checkTopRelativeMarkdownLinks(root *os.Root, relPath string, stagedSet map[
 				broken = append(broken, rawTarget)
 				continue
 			}
-			if _, ok := stagedSet[resolved]; ok {
-				if _, statErr := root.Stat(resolved); statErr == nil {
-					continue
-				}
-			}
-			if _, statErr := root.Stat(resolved); statErr != nil {
+			if !src.Exists(resolved) {
 				broken = append(broken, rawTarget)
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan markdown links in %s: %w", relPath, err)
+	}
 	return broken, nil
 }
 
-func extractCommitMessage(root *os.Root, commitArgs []string) string {
-	var parts []string
+func extractCommitMessage(ctx context.Context, root *os.Root, repoRoot, resolvedDir string, cmdEnv, commitArgs []string) string {
+	// Why: Model Git's commit-message precedence and --cleanup=scissors semantics so an
+	// ignored `-t/--template` or text after a scissors cut line cannot satisfy the
+	// Docs-Reviewed trailer check when the real commit message lacks it.
+	var explicitParts []string
+	var templateParts []string
+	var trailerParts []string
+	cleanupMode := ""
+
+	addShortVal := func(ch byte, val string) {
+		switch ch {
+		case 'm':
+			explicitParts = append(explicitParts, val)
+		case 'F':
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, val); content != "" {
+				explicitParts = append(explicitParts, content)
+			}
+		case 't':
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, val); content != "" {
+				templateParts = append(templateParts, content)
+			}
+		case 'C', 'c':
+			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, val); content != "" {
+				explicitParts = append(explicitParts, content)
+			}
+		}
+	}
+
 	for i := 0; i < len(commitArgs); i++ {
 		arg := commitArgs[i]
 		if arg == "--" {
 			break
 		}
 		switch {
-		case arg == "-m" || arg == "--message":
+		case arg == "--message":
 			if i+1 < len(commitArgs) {
-				parts = append(parts, commitArgs[i+1])
+				explicitParts = append(explicitParts, commitArgs[i+1])
 				i++
 			}
 		case strings.HasPrefix(arg, "--message="):
-			parts = append(parts, strings.TrimPrefix(arg, "--message="))
-		case strings.HasPrefix(arg, "-m") && len(arg) > 2:
-			parts = append(parts, arg[2:])
-		case arg == "-F" || arg == "--file":
+			explicitParts = append(explicitParts, strings.TrimPrefix(arg, "--message="))
+		case arg == "--file":
 			if i+1 < len(commitArgs) {
-				if content := readCommitMsgFile(root, commitArgs[i+1]); content != "" {
-					parts = append(parts, content)
+				if content := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); content != "" {
+					explicitParts = append(explicitParts, content)
 				}
 				i++
 			}
 		case strings.HasPrefix(arg, "--file="):
-			if content := readCommitMsgFile(root, strings.TrimPrefix(arg, "--file=")); content != "" {
-				parts = append(parts, content)
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, strings.TrimPrefix(arg, "--file=")); content != "" {
+				explicitParts = append(explicitParts, content)
+			}
+		case arg == "--template":
+			if i+1 < len(commitArgs) {
+				if content := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); content != "" {
+					templateParts = append(templateParts, content)
+				}
+				i++
+			}
+		case strings.HasPrefix(arg, "--template="):
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, strings.TrimPrefix(arg, "--template=")); content != "" {
+				templateParts = append(templateParts, content)
+			}
+		case arg == "--reuse-message" || arg == "--reedit-message":
+			if i+1 < len(commitArgs) {
+				if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, commitArgs[i+1]); content != "" {
+					explicitParts = append(explicitParts, content)
+				}
+				i++
+			}
+		case strings.HasPrefix(arg, "--reuse-message="):
+			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, strings.TrimPrefix(arg, "--reuse-message=")); content != "" {
+				explicitParts = append(explicitParts, content)
+			}
+		case strings.HasPrefix(arg, "--reedit-message="):
+			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, strings.TrimPrefix(arg, "--reedit-message=")); content != "" {
+				explicitParts = append(explicitParts, content)
+			}
+		case arg == "--cleanup":
+			if i+1 < len(commitArgs) {
+				cleanupMode = strings.ToLower(strings.TrimSpace(commitArgs[i+1]))
+				i++
+			}
+		case strings.HasPrefix(arg, "--cleanup="):
+			cleanupMode = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--cleanup=")))
+		case arg == "--trailer":
+			if i+1 < len(commitArgs) {
+				trailerParts = append(trailerParts, commitArgs[i+1])
+				i++
+			}
+		case strings.HasPrefix(arg, "--trailer="):
+			trailerParts = append(trailerParts, strings.TrimPrefix(arg, "--trailer="))
+		case strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) >= 2:
+			// Parse standalone or bundled short options (e.g. -am "msg", -aF file, -aC HEAD).
+			shorts := arg[1:]
+			for j := 0; j < len(shorts); j++ {
+				ch := shorts[j]
+				switch ch {
+				case 'm', 'F', 't', 'C', 'c':
+					var val string
+					if j+1 < len(shorts) {
+						val = shorts[j+1:]
+					} else if i+1 < len(commitArgs) {
+						val = commitArgs[i+1]
+						i++
+					}
+					addShortVal(ch, val)
+					j = len(shorts) // remainder consumed as option value
+				}
 			}
 		}
 	}
-	return strings.Join(parts, "\n")
+
+	bodyParts := explicitParts
+	if len(bodyParts) == 0 {
+		bodyParts = templateParts
+	}
+	body := strings.Join(bodyParts, "\n")
+	if cleanupMode == "scissors" {
+		body = stripGitScissorsTail(body)
+	}
+	if len(trailerParts) == 0 {
+		return body
+	}
+	if body == "" {
+		return strings.Join(trailerParts, "\n")
+	}
+	return body + "\n" + strings.Join(trailerParts, "\n")
 }
 
-func readCommitMsgFile(root *os.Root, filePath string) string {
-	trimmed := strings.TrimSpace(filePath)
-	if trimmed == "" || trimmed == "-" || strings.HasPrefix(trimmed, "/") {
+func stripGitScissorsTail(msg string) string {
+	lines := strings.Split(msg, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") && strings.Contains(trimmed, ">8") && strings.Contains(trimmed, "----") {
+			return strings.Join(lines[:i], "\n")
+		}
+	}
+	return msg
+}
+
+func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
 		return ""
 	}
-	f, err := root.Open(filepath.ToSlash(trimmed))
+	args := append([]string{}, security.SafeGitArgs(true)...)
+	args = append(args, "-c", "safe.directory="+repoRoot)
+	if resolvedDir != "" && resolvedDir != repoRoot {
+		args = append(args, "-c", "safe.directory="+resolvedDir)
+	}
+	args = append(args, "log", "-1", "--format=%B", trimmed, "--")
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = repoRoot
+	cmd.Env = cmdEnv
+	configureProcessGroup(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
+func readCommitMsgFile(root *os.Root, repoRoot, resolvedDir, filePath string) string {
+	trimmed := strings.TrimSpace(filePath)
+	if trimmed == "" || trimmed == "-" {
+		return ""
+	}
+	absPath := trimmed
+	if !filepath.IsAbs(absPath) {
+		base := resolvedDir
+		if base == "" {
+			base = repoRoot
+		}
+		absPath = filepath.Join(base, trimmed)
+	}
+	rel, err := filepath.Rel(repoRoot, filepath.Clean(absPath))
+	if err != nil {
+		return ""
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(rel))
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
+		return ""
+	}
+	f, err := root.Open(cleanRel)
 	if err != nil {
 		return ""
 	}
@@ -607,10 +1003,10 @@ func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommit
 	for _, f := range files {
 		fileSet[f] = struct{}{}
 	}
-	return checkBilingualDocsInRoot(root, files, fileSet, eff)
+	return checkBilingualDocsWithSource(&rootDocSource{root: root}, files, fileSet, eff)
 }
 
-func checkBilingualDocsInRoot(root *os.Root, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {
+func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {
 	// 5. Bilingual document parity check.
 	if eff.requireBilingualParity {
 		var missing []string
@@ -620,7 +1016,7 @@ func checkBilingualDocsInRoot(root *os.Root, files []string, fileSet map[string]
 				if _, alreadyIncluded := fileSet[sib]; alreadyIncluded {
 					continue
 				}
-				if _, statErr := root.Stat(sib); statErr == nil {
+				if src.Exists(sib) {
 					missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, sib))
 				}
 			}
@@ -638,10 +1034,10 @@ func checkBilingualDocsInRoot(root *os.Root, files []string, fileSet map[string]
 				continue
 			}
 			// Skip deleted files.
-			if _, statErr := root.Stat(f); statErr != nil {
+			if !src.Exists(f) {
 				continue
 			}
-			badLinks, linkErr := checkTopRelativeMarkdownLinks(root, f, fileSet)
+			badLinks, linkErr := checkTopRelativeMarkdownLinks(src, f)
 			if linkErr != nil {
 				return fmt.Errorf("git commit policy gate: check links in %q: %w", f, linkErr)
 			}
@@ -675,12 +1071,8 @@ func extractCommitPathspecs(commitArgs []string) []string {
 			continue
 		}
 		if strings.HasPrefix(arg, "-") {
-			// Skip the value of flags that consume the next separate argument.
-			switch arg {
-			case "-m", "--message", "-F", "--file", "-C", "--reuse-message",
-				"-c", "--reedit-message", "-t", "--template", "--author",
-				"--date", "--cleanup", "--fixup", "--squash", "--trailer",
-				"--pathspec-from-file":
+			// Skip the value of standalone or bundled flags that consume the next argument.
+			if !strings.Contains(arg, "=") && commitOptionConsumesNextArg(arg) {
 				i++
 			}
 			continue

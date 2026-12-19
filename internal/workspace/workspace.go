@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -215,8 +216,10 @@ func (s *Service) ListWorkspaces() ([]Info, error) {
 	for _, item := range result {
 		aliasCounts[item.Alias]++
 	}
+	ambiguousAliases := s.guard.AmbiguousAliases()
 	for i := range result {
-		if aliasCounts[result[i].Alias] > 1 || s.guard.IsAliasAmbiguous(result[i].Alias) {
+		_, isAmbiguous := ambiguousAliases[result[i].Alias]
+		if aliasCounts[result[i].Alias] > 1 || isAmbiguous {
 			result[i].Alias = result[i].Name
 		}
 	}
@@ -252,6 +255,44 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 	truncated := false
 	stopErr := errors.New("list_dir entry limit reached")
 
+	skipRoot := s.guard.IsReservedPath(resolved)
+	if !skipRoot {
+		if project := s.guard.ProjectID(resolved); project != "" {
+			repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
+			if relFromRepo, relErr := filepath.Rel(repoRoot, resolved); relErr == nil && relFromRepo != "." && relFromRepo != "" {
+				for _, seg := range strings.Split(filepath.ToSlash(relFromRepo), "/") {
+					if isSkippedRepoDirName(seg) {
+						skipRoot = true
+						break
+					}
+					if !includeHidden && strings.HasPrefix(seg, ".") {
+						skipRoot = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if skipRoot {
+		relDir, relErr := filepath.Rel(s.guard.Root(), resolved)
+		if relErr != nil {
+			relDir = resolved
+		}
+		project := s.guard.ProjectID(resolved)
+		alias := ""
+		if project != "" {
+			alias = security.WorkspaceAlias(project)
+		}
+		return &ListDirResult{
+			Dir:           filepath.ToSlash(relDir),
+			Project:       project,
+			Alias:         alias,
+			Entries:       entries,
+			TotalReturned: 0,
+			Truncated:     false,
+		}, nil
+	}
+
 	walkErr := filepath.WalkDir(resolved, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if path == resolved {
@@ -284,6 +325,10 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 			return nil
 		}
 
+		if d.IsDir() && isSkippedRepoDirName(name) {
+			return filepath.SkipDir
+		}
+
 		if len(entries) >= maxEntries {
 			truncated = true
 			return stopErr
@@ -306,13 +351,8 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 			Size: size,
 		})
 
-		if d.IsDir() {
-			if depth >= maxDepth {
-				return filepath.SkipDir
-			}
-			if name == ".git" || name == "node_modules" || name == "vendor" || name == ".venv" {
-				return filepath.SkipDir
-			}
+		if d.IsDir() && depth >= maxDepth {
+			return filepath.SkipDir
 		}
 		return nil
 	})
@@ -344,8 +384,30 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 	}, nil
 }
 
+// isSkippedRepoDirName reports whether a directory segment should be skipped during
+// workspace enumeration using case-insensitive matching so case-insensitive filesystems
+// (macOS/Windows) cannot bypass `.git` hiding via `.GIT`.
+func isSkippedRepoDirName(name string) bool {
+	return strings.EqualFold(name, ".git") ||
+		strings.EqualFold(name, "node_modules") ||
+		strings.EqualFold(name, "vendor") ||
+		strings.EqualFold(name, ".venv")
+}
+
 // ReadFile reads a bounded line range from a file within the workspace root.
 func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileResult, error) {
+	return s.ReadFileContext(context.Background(), target, startLine, maxLines)
+}
+
+// ReadFileContext reads a bounded line range from a file within the workspace root,
+// checking ctx cancellation periodically while scanning up to maxReadSourceFileBytes.
+func (s *Service) ReadFileContext(ctx context.Context, target string, startLine, maxLines int) (*ReadFileResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if startLine <= 0 {
 		startLine = 1
 	}
@@ -388,6 +450,11 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 	writtenBytes := 0
 
 	for {
+		if totalLines&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		rawLine, readErr := reader.ReadBytes('\n')
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return nil, fmt.Errorf("scan file %q: %w", target, readErr)
@@ -431,7 +498,11 @@ func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileRes
 				// rather than returning empty content for single-line minified files.
 				prefix := line
 				if len(prefix) > maxReadFileBytes {
-					prefix = prefix[:maxReadFileBytes]
+					cut := maxReadFileBytes
+					for cut > 0 && !utf8.RuneStart(prefix[cut]) {
+						cut--
+					}
+					prefix = prefix[:cut]
 				}
 				out.WriteString(prefix)
 				writtenBytes += len(prefix)
@@ -481,6 +552,27 @@ func (s *Service) SearchCode(dir, pattern string, maxResults int) ([]SearchMatch
 	return s.SearchCodeContext(context.Background(), dir, pattern, maxResults)
 }
 
+func (s *Service) hasSkippedRepoSegment(absPath string) bool {
+	if s.guard.IsReservedPath(absPath) {
+		return true
+	}
+	project := s.guard.ProjectID(absPath)
+	if project == "" {
+		return false
+	}
+	repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
+	relFromRepo, err := filepath.Rel(repoRoot, absPath)
+	if err != nil || relFromRepo == "." || relFromRepo == "" {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(relFromRepo), "/") {
+		if strings.EqualFold(seg, ".git") || seg == "node_modules" || seg == "vendor" || seg == ".venv" {
+			return true
+		}
+	}
+	return false
+}
+
 // SearchCodeContext is like SearchCode but cancels the underlying search (including ripgrep)
 // promptly when ctx is cancelled.
 func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, maxResults int) ([]SearchMatch, error) {
@@ -499,6 +591,9 @@ func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, ma
 	if err != nil {
 		return nil, err
 	}
+	if s.hasSkippedRepoSegment(searchRoot) {
+		return []SearchMatch{}, nil
+	}
 
 	if maxResults <= 0 {
 		maxResults = defaultMaxSearch
@@ -513,7 +608,7 @@ func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, ma
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return s.searchCodeBuiltin(searchRoot, re, maxResults)
+	return s.searchCodeBuiltin(ctx, searchRoot, re, maxResults)
 }
 
 func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, pattern string, maxResults int) ([]SearchMatch, bool) {
@@ -528,11 +623,18 @@ func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, patter
 	cmd := exec.CommandContext(ctx, rgPath,
 		"--no-heading",
 		"--with-filename",
+		"--null",
 		"--line-number",
 		"--color=never",
+		"--hidden",
+		"--no-ignore",
 		"--max-filesize", "1M",
 		"--max-count", strconv.Itoa(maxResults),
-		"--glob", "!"+security.ReviewWorktreeDirName+"/**",
+		"--glob", "!**/.git/**",
+		"--glob", "!**/node_modules/**",
+		"--glob", "!**/vendor/**",
+		"--glob", "!**/.venv/**",
+		"--glob", "!**/"+security.ReviewWorktreeDirName+"/**",
 		"--", pattern, searchRoot,
 	)
 	stdout, err := cmd.StdoutPipe()
@@ -549,30 +651,31 @@ func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, patter
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
-		firstColon := strings.IndexByte(line, ':')
-		if firstColon <= 0 {
+		nulIdx := strings.IndexByte(line, 0)
+		if nulIdx <= 0 {
 			continue
 		}
-		rest := line[firstColon+1:]
-		secondColon := strings.IndexByte(rest, ':')
-		if secondColon <= 0 {
+		filePath := line[:nulIdx]
+		rest := line[nulIdx+1:]
+		colonIdx := strings.IndexByte(rest, ':')
+		if colonIdx <= 0 {
 			continue
 		}
-		lineNo, parseErr := strconv.Atoi(rest[:secondColon])
+		lineNo, parseErr := strconv.Atoi(rest[:colonIdx])
 		if parseErr != nil {
 			continue
 		}
-		if s.guard.IsReservedPath(line[:firstColon]) {
+		if s.hasSkippedRepoSegment(filePath) {
 			continue
 		}
-		rel, relErr := filepath.Rel(s.guard.Root(), line[:firstColon])
+		rel, relErr := filepath.Rel(s.guard.Root(), filePath)
 		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
 		matches = append(matches, SearchMatch{
 			File: filepath.ToSlash(rel),
 			Line: lineNo,
-			Text: strings.TrimSpace(rest[secondColon+1:]),
+			Text: strings.TrimSpace(rest[colonIdx+1:]),
 		})
 		if len(matches) >= maxResults {
 			reachedLimit = true
@@ -599,7 +702,10 @@ func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, patter
 	return matches, true
 }
 
-func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxResults int) ([]SearchMatch, error) {
+func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *regexp.Regexp, maxResults int) ([]SearchMatch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rootFD, err := os.OpenRoot(s.guard.Root())
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root: %w", err)
@@ -610,13 +716,16 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 	stopErr := errors.New("search limit reached")
 
 	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			if path == searchRoot {
 				return err
 			}
 			return nil
 		}
-		if s.guard.IsReservedPath(path) {
+		if s.hasSkippedRepoSegment(path) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -624,7 +733,7 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 		}
 		if d.IsDir() {
 			name := d.Name()
-			if name == ".git" || name == "node_modules" || name == "vendor" || name == ".venv" {
+			if strings.EqualFold(name, ".git") || name == "node_modules" || name == "vendor" || name == ".venv" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -634,8 +743,11 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 			return nil
 		}
 
-		fileMatches, scanErr := searchSingleFile(rootFD, s.guard.Root(), path, re, maxResults-len(matches))
+		fileMatches, scanErr := searchSingleFile(ctx, rootFD, s.guard.Root(), path, re, maxResults-len(matches))
 		if scanErr != nil {
+			if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
+				return scanErr
+			}
 			return nil
 		}
 		matches = append(matches, fileMatches...)
@@ -646,12 +758,15 @@ func (s *Service) searchCodeBuiltin(searchRoot string, re *regexp.Regexp, maxRes
 	})
 
 	if walkErr != nil && !errors.Is(walkErr, stopErr) {
+		if errors.Is(walkErr, context.Canceled) || errors.Is(walkErr, context.DeadlineExceeded) {
+			return nil, walkErr
+		}
 		return nil, fmt.Errorf("walk directory: %w", walkErr)
 	}
 	return matches, nil
 }
 
-func searchSingleFile(rootFD *os.Root, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
+func searchSingleFile(ctx context.Context, rootFD *os.Root, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
 	relPath, err := filepath.Rel(root, path)
 	if err != nil || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) || filepath.IsAbs(relPath) {
 		return nil, fmt.Errorf("path %q escapes workspace root", path)
@@ -686,6 +801,9 @@ func searchSingleFile(rootFD *os.Root, root, path string, re *regexp.Regexp, rem
 	var hits []SearchMatch
 	lineNo := 0
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		lineNo++
 		line := scanner.Text()
 		if re.MatchString(line) {
@@ -734,6 +852,10 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	outBuf.limit = maxGitStatusBytes
 
 	cmd := exec.CommandContext(cmdCtx, "git", gitArgs...)
+	//Why: Use a minimal allowlisted environment plus SafeGitEnvPairs so read-only git status
+	// never exposes ambient control-plane secret environment variables to git subprocesses.
+	cmd.Env = safeGitStatusEnv()
+	configureWorkspaceCmdGroup(cmd)
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
 	err = cmd.Run()
@@ -799,4 +921,26 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 
 func (b *boundedBuffer) Bytes() []byte {
 	return b.buf.Bytes()
+}
+
+func safeGitStatusEnv() []string {
+	allowed := map[string]struct{}{
+		"PATH": {}, "HOME": {}, "USER": {}, "TMPDIR": {}, "TEMP": {}, "TMP": {},
+		"LANG": {}, "LC_ALL": {}, "LC_CTYPE": {}, "TZ": {},
+	}
+	env := make([]string, 0, len(allowed)+8)
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if _, keep := allowed[k]; keep {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat")
+	for _, pair := range security.SafeGitEnvPairs() {
+		env = append(env, pair[0]+"="+pair[1])
+	}
+	return env
 }

@@ -850,25 +850,52 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 	}
 
 	useBuiltinLogin := deps.OAuthServer != nil && !deps.Config.Auth.LocalDevBypass
+	allowCFAuth := strings.EqualFold(strings.TrimSpace(deps.Config.Auth.Mode), "both")
 
-	// Authenticate helper: returns (clientID, authenticated).
+	// Authenticate helper: passes (clientID, isBearerAuth) to next.
 	// Supports builtin signed session cookie first; otherwise falls back to deps.Auth middleware.
-	withTasksAuth := func(isHTML bool, next func(http.ResponseWriter, *http.Request, string)) http.Handler {
+	withTasksAuth := func(isHTML bool, next func(http.ResponseWriter, *http.Request, string, bool)) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if deps.Config.Auth.LocalDevBypass {
-				next(w, r, "")
+				next(w, r, "", false)
 				return
 			}
 			if useBuiltinLogin {
 				if cid, ok := deps.OAuthServer.VerifyDashboardSessionCookie(r); ok {
-					next(w, r, cid)
+					next(w, r, cid, false)
 					return
 				}
 				// Also allow Bearer token on JSON API endpoints (e.g. curl/scripts).
 				if !isHTML && strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
 					deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
-						next(w2, r2, security.OAuthClientIDFromContext(r2.Context()))
+						next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
 					})).ServeHTTP(w, r)
+					return
+				}
+				// In auth.mode=both with built-in OAuth, also accept Cloudflare Access credentials
+				// (CF_Authorization cookie or Cf-Access-Jwt-Assertion header) on HTML and JSON routes.
+				hasCFCred := strings.TrimSpace(r.Header.Get("Cf-Access-Jwt-Assertion")) != ""
+				if !hasCFCred {
+					if c, err := r.Cookie("CF_Authorization"); err == nil && strings.TrimSpace(c.Value) != "" {
+						hasCFCred = true
+					}
+				}
+				if allowCFAuth && hasCFCred && deps.Auth != nil {
+					if !isHTML {
+						deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
+							next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
+						})).ServeHTTP(w, r)
+						return
+					}
+					authenticated := false
+					deps.Auth.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r2 *http.Request) {
+						authenticated = true
+						next(w, r2, security.OAuthClientIDFromContext(r2.Context()), false)
+					})).ServeHTTP(newDiscardResponseWriter(), r)
+					if authenticated {
+						return
+					}
+					http.Redirect(w, r, basePath+"/login", http.StatusSeeOther)
 					return
 				}
 				if isHTML {
@@ -878,9 +905,10 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				writeJSONError(w, http.StatusUnauthorized, "authentication required")
 				return
 			}
-			// Non-builtin modes (Cloudflare Access / external OAuth): delegate to configured auth middleware.
+			// Non-builtin modes (Cloudflare Access / external OAuth): delegate to configured auth middleware
+			// and derive Bearer status from the credential that actually authenticated the request.
 			deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
-				next(w2, r2, security.OAuthClientIDFromContext(r2.Context()))
+				next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
 			})).ServeHTTP(w, r)
 		})
 	}
@@ -995,7 +1023,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 	}
 
 	// Main HTML page
-	pageHandler := withTasksAuth(true, func(w http.ResponseWriter, r *http.Request, clientID string) {
+	pageHandler := withTasksAuth(true, func(w http.ResponseWriter, r *http.Request, clientID string, _ bool) {
 		if r.URL.Path != basePath && r.URL.Path != basePath+"/" {
 			http.NotFound(w, r)
 			return
@@ -1012,7 +1040,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 		}
 		var logoutCSRF string
 		if useBuiltinLogin {
-			logoutCSRF, err = deps.OAuthServer.IssueDashboardCSRFCookieWithTTL(w, basePath, tasksDashboardSessionTTL)
+			logoutCSRF, err = deps.OAuthServer.EnsureDashboardCSRFCookieWithTTL(w, r, basePath, tasksDashboardSessionTTL)
 			if err != nil {
 				http.Error(w, "failed to initialize CSRF token", http.StatusInternalServerError)
 				return
@@ -1035,7 +1063,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 	mux.Handle(basePath+"/", pageHandler)
 
 	// JSON API: list tasks
-	mux.Handle(basePath+"/api", withTasksAuth(false, func(w http.ResponseWriter, r *http.Request, clientID string) {
+	mux.Handle(basePath+"/api", withTasksAuth(false, func(w http.ResponseWriter, r *http.Request, clientID string, _ bool) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -1088,7 +1116,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 
 	// JSON API: task detail output & kill action
 	apiPrefix := basePath + "/api/"
-	mux.Handle(apiPrefix, withTasksAuth(false, func(w http.ResponseWriter, r *http.Request, clientID string) {
+	mux.Handle(apiPrefix, withTasksAuth(false, func(w http.ResponseWriter, r *http.Request, clientID string, isBearerAuth bool) {
 		w.Header().Set("Cache-Control", "no-store")
 		rest := strings.TrimPrefix(r.URL.Path, apiPrefix)
 		rest = strings.Trim(rest, "/")
@@ -1115,7 +1143,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			}
 			// Lightweight CSRF guard for all cookie-authenticated (non-Bearer) POSTs,
 			// covering both builtin dashboard sessions and Cloudflare Access CF_Authorization cookies.
-			if r.Header.Get("X-Requested-With") != "workspace-mcp-ui" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
+			if !isBearerAuth && r.Header.Get("X-Requested-With") != "workspace-mcp-ui" {
 				writeJSONError(w, http.StatusForbidden, "missing X-Requested-With header")
 				return
 			}
@@ -1123,18 +1151,22 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
 				return
 			}
-			// Verify task exists and is visible to this client without copying full output.
-			pollRes, err := deps.Tasks.TailBG(taskID, 1)
-			if err != nil {
-				writeJSONError(w, http.StatusNotFound, err.Error())
-				return
-			}
-			if !taskVisibleToClient(authz, clientID, pollRes.Task.Project) {
-				writeJSONError(w, http.StatusForbidden, "access denied for task project")
-				return
-			}
-			killed, killErr := deps.Tasks.KillBG(taskID)
+			errAccessDenied := errors.New("access denied for task project")
+			killed, killErr := deps.Tasks.KillBGAuthorized(taskID, func(project string) error {
+				if !taskVisibleToClient(authz, clientID, project) {
+					return errAccessDenied
+				}
+				return nil
+			})
 			if killErr != nil {
+				if errors.Is(killErr, errAccessDenied) {
+					writeJSONError(w, http.StatusForbidden, errAccessDenied.Error())
+					return
+				}
+				if strings.Contains(strings.ToLower(killErr.Error()), "not found") {
+					writeJSONError(w, http.StatusNotFound, killErr.Error())
+					return
+				}
 				writeJSONError(w, http.StatusInternalServerError, killErr.Error())
 				return
 			}
@@ -1152,21 +1184,25 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 			writeJSONError(w, http.StatusForbidden, "client is not permitted to inspect background task output")
 			return
 		}
-		// Verify task exists and is visible to this client.
-		pollRes, err := deps.Tasks.TailBG(taskID, tasksOutputMaxBytes)
+		//Why: Authorize owning project BEFORE reading/copying task output and return a
+		// uniform 404 for both nonexistent and out-of-scope tasks so project-restricted
+		// clients cannot probe whether an arbitrary task ID exists.
+		errAccessDenied := errors.New("access denied for task project")
+		pollRes, err := deps.Tasks.TailBGAuthorized(taskID, tasksOutputMaxBytes, func(project string) error {
+			if !taskVisibleToClient(authz, clientID, project) {
+				return errAccessDenied
+			}
+			return nil
+		})
 		if err != nil {
-			writeJSONError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		if !taskVisibleToClient(authz, clientID, pollRes.Task.Project) {
-			writeJSONError(w, http.StatusForbidden, "access denied for task project")
+			writeJSONError(w, http.StatusNotFound, "task not found")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"task":       pollRes.Task,
 			"output":     pollRes.Output,
-			"session_id": extractSessionIDFromSummary(pollRes.Output),
+			"session_id": pollRes.Task.SessionID,
 			"truncated":  pollRes.Truncated,
 		})
 	}))
@@ -1183,19 +1219,6 @@ func taskVisibleToClient(authz *security.ClientAuthorizer, clientID, projectID s
 		return false
 	}
 	return authz.AllowProject(clientID, projectID)
-}
-
-func extractSessionIDFromSummary(output string) string {
-	const prefix = "Session ID: "
-	idx := strings.LastIndex(output, prefix)
-	if idx < 0 {
-		return ""
-	}
-	rest := output[idx+len(prefix):]
-	if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
-		rest = rest[:nl]
-	}
-	return strings.TrimSpace(rest)
 }
 
 func renderTasksLogin(w http.ResponseWriter, status int, data tasksLoginTemplateData) {
@@ -1223,3 +1246,15 @@ func setDashboardSecurityHeaders(w http.ResponseWriter, nonce string, allowScrip
 		w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; img-src 'self'; frame-ancestors 'none'", nonce))
 	}
 }
+
+type discardResponseWriter struct {
+	header http.Header
+}
+
+func newDiscardResponseWriter() *discardResponseWriter {
+	return &discardResponseWriter{header: make(http.Header)}
+}
+
+func (d *discardResponseWriter) Header() http.Header         { return d.header }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d *discardResponseWriter) WriteHeader(_ int)           {}

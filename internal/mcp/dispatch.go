@@ -1,13 +1,16 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -19,17 +22,17 @@ import (
 
 // DispatchSubagentInput is the input schema for the write-capable, always-async dispatch_subagent MCP tool.
 type DispatchSubagentInput struct {
-	Project    string `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical <host>/<owner>/<repo> project ID; auto-derived from work_dir if omitted"`
-	WorkDir    string `json:"work_dir,omitempty" jsonschema:"Working directory inside an authorized repository using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>/... (defaults to project if omitted)"`
-	Title      string `json:"title,omitempty" jsonschema:"Optional short task label (e.g. '#86 implement dispatch_subagent') included in bg_task(action=list) and completion notifications for self-describing async wake-ups"`
-	Prompt     string `json:"prompt" jsonschema:"Complete task brief / instructions delivered to the sideloaded subagent via stdin"`
-	SessionID  string `json:"session_id,omitempty" jsonschema:"Optional pi session ID to resume/continue an existing subagent session (requires subagent.session_dir)"`
+	Project       string   `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical <host>/<owner>/<repo> project ID; auto-derived from work_dir if omitted"`
+	WorkDir       string   `json:"work_dir,omitempty" jsonschema:"Working directory inside an authorized repository using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>/... (defaults to project if omitted)"`
+	Title         string   `json:"title,omitempty" jsonschema:"Optional short task label (e.g. '#86 implement dispatch_subagent') included in bg_task(action=list) and completion notifications for self-describing async wake-ups"`
+	Prompt        string   `json:"prompt" jsonschema:"Complete task brief / instructions delivered to the sideloaded subagent via stdin"`
+	SessionID     string   `json:"session_id,omitempty" jsonschema:"Optional pi session ID to resume/continue an existing subagent session (requires subagent.session_dir)"`
 	Model         string   `json:"model,omitempty" jsonschema:"Optional model override for this dispatch run"`
 	Provider      string   `json:"provider,omitempty" jsonschema:"Optional provider override for this dispatch run"`
 	Role          string   `json:"role,omitempty" jsonschema:"Named subagent role profile from subagent.roles (e.g. assistant, clerk); required when subagent.roles is configured"`
 	WritablePaths []string `json:"writable_paths,omitempty" jsonschema:"Optional relative path/glob write allowlist override (only permitted when the role sets allow_write_override=true)"`
 	ExecMode      string   `json:"exec_mode,omitempty" jsonschema:"Optional execution mode override: subagent (default) or devcontainer (routes build/test commands through control-plane DevContainer bridge)"`
-	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for large multi-file tasks."`
+	TimeoutSec    int      `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for large multi-file tasks."`
 }
 
 func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
@@ -86,6 +89,9 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 		}
 
 		subCfg := deps.Subagent.Config()
+		if strings.TrimSpace(input.SessionID) != "" && strings.TrimSpace(subCfg.SessionDir) == "" {
+			return nil, nil, errors.New("session_id requires subagent.session_dir to be configured")
+		}
 		rolePolicy, roleErr := subagent.ResolveRolePolicy(subCfg, input.Role, input.WritablePaths)
 		if roleErr != nil {
 			return nil, nil, roleErr
@@ -136,31 +142,61 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 		}
 
 		var (
-			prepCmd        *subagent.PreparedCommand
-			bridge         *task.SubagentExecBridge
-			snapshot       *subagent.WorkspaceSnapshot
-			policyOnce     sync.Once
-			policyFooter   string
+			prepCmd       *subagent.PreparedCommand
+			bridge        *task.SubagentExecBridge
+			releaseScoped func()
+			snapshot      *subagent.WorkspaceSnapshot
+			policyOnce    sync.Once
+			policyFooter  string
 		)
 		enforceRolePolicy := func() string {
 			policyOnce.Do(func() {
+				if prepCmd != nil && prepCmd.Cancel != nil {
+					prepCmd.Cancel()
+				}
+				if bridge != nil {
+					bridge.Close()
+				}
 				if !rolePolicy.EnforceScope || snapshot == nil {
 					return
 				}
-				if audit, auditErr := subagent.EnforceWritePolicy(snapshot, repoRoot, rolePolicy.WritablePaths, rolePolicy.DeniedPaths); auditErr == nil {
-					policyFooter = subagent.FormatWritePolicyFooter(audit)
+				audit, auditErr := subagent.EnforceWritePolicy(snapshot, repoRoot, rolePolicy.WritablePaths, rolePolicy.DeniedPaths)
+				if auditErr != nil {
+					slog.Error("role write-policy enforcement failed", "project", projectID, "role", rolePolicy.RoleName, "error", auditErr)
+					policyFooter = subagent.FormatWritePolicyErrorFooter(auditErr)
+					return
 				}
+				policyFooter = subagent.FormatWritePolicyFooter(audit)
 			})
 			return policyFooter
 		}
 
+		if rolePolicy.EnforceScope {
+			rel, lockErr := deps.Tasks.BeginScopedDispatch(repoRoot)
+			if lockErr != nil {
+				return nil, nil, lockErr
+			}
+			releaseScoped = rel
+		}
+
+		var bridgeToken atomic.Pointer[string]
+		redactMaxLen := deps.Subagent.RedactMaxLen()
+		if execMode == "devcontainer" {
+			//Why: SubagentExecBridge generates a 64-hex-char ephemeral bearer token; ensure
+			// the stream redactor overlap window covers it across arbitrary chunk boundaries.
+			if redactMaxLen < 64 {
+				redactMaxLen = 64
+			}
+		}
+
 		bgInfo, err := deps.Tasks.StartExternalBG(task.ExternalBGOptions{
-			IDPrefix:     "sub",
-			Project:      projectID,
-			RepoRoot:     repoRoot,
-			WorkDir:      workDir,
-			CommandLabel: label,
-			Timeout:      timeout,
+			IDPrefix:                  "sub",
+			Project:                   projectID,
+			RepoRoot:                  repoRoot,
+			WorkDir:                   workDir,
+			CommandLabel:              label,
+			Timeout:                   timeout,
+			AllowDuringScopedDispatch: rolePolicy.EnforceScope,
 			Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
 				if rolePolicy.EnforceScope {
 					snap, snapErr := subagent.CaptureWorkspaceSnapshot(repoRoot)
@@ -175,33 +211,43 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 					prompt = rolePolicy.SystemPrompt + "\n\n" + prompt
 				}
 				var extraRWPaths []string
+				var extraROExecPaths []string
 				if execMode == "devcontainer" {
-					if strings.EqualFold(strings.TrimSpace(deps.Subagent.Config().Runtime), "docker") {
-						return nil, nil, fmt.Errorf("devcontainer bridge fail-closed for %q: exec_mode=devcontainer requires subagent.runtime=local (host unix bridge socket is not mounted into docker subagent containers)", projectID)
+					rt := strings.TrimSpace(deps.Subagent.Config().Runtime)
+					if rt == "" || strings.EqualFold(rt, "docker") {
+						return nil, nil, fmt.Errorf("devcontainer bridge fail-closed for %q: exec_mode=devcontainer requires subagent.runtime=direct (host unix bridge socket is not mounted into docker subagent containers)", projectID)
 					}
 					br, brErr := deps.Tasks.StartSubagentDevContainerBridge(taskCtx, projectID, repoRoot, workDir)
 					if brErr != nil {
 						return nil, nil, brErr
 					}
 					bridge = br
+					if tok := br.Token(); tok != "" {
+						bridgeToken.Store(&tok)
+					}
 					extraEnv = br.EnvVars()
-					if brDir := br.Dir(); brDir != "" {
-						extraRWPaths = append(extraRWPaths, brDir)
+					if sockDir := br.SocketDir(); sockDir != "" {
+						extraRWPaths = append(extraRWPaths, sockDir)
+					}
+					if execBin := br.ExecBin(); execBin != "" {
+						extraROExecPaths = append(extraROExecPaths, execBin)
 					}
 					prompt = br.PromptNotice() + prompt
 				}
 				pc, prepErr := deps.Subagent.PrepareCommand(taskCtx, subagent.RunRequest{
-					Mode:          subagent.ModeDispatch,
-					WorkDir:       workDir,
-					Prompt:        prompt,
-					SessionID:     input.SessionID,
-					Model:         effModel,
-					Provider:      effProvider,
-					ExtraEnv:      extraEnv,
-					ExtraArgs:     rolePolicy.ExtraArgs,
-					WritablePaths: rolePolicy.WritablePaths,
-					EnforceScope:  rolePolicy.EnforceScope,
-					ExtraRWPaths:  extraRWPaths,
+					Mode:             subagent.ModeDispatch,
+					WorkDir:          workDir,
+					Prompt:           prompt,
+					SessionID:        input.SessionID,
+					Model:            effModel,
+					Provider:         effProvider,
+					ExtraEnv:         extraEnv,
+					ExtraArgs:        rolePolicy.ExtraArgs,
+					WritablePaths:    rolePolicy.WritablePaths,
+					DeniedPaths:      rolePolicy.DeniedPaths,
+					EnforceScope:     rolePolicy.EnforceScope,
+					ExtraRWPaths:     extraRWPaths,
+					ExtraROExecPaths: extraROExecPaths,
 				})
 				if prepErr != nil {
 					if bridge != nil {
@@ -221,8 +267,16 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				}
 				return pc.Cmd, cancelAll, nil
 			},
-			Redact:       deps.Subagent.RedactSecrets,
-			RedactMaxLen: deps.Subagent.RedactMaxLen(),
+			Redact: func(p []byte) []byte {
+				out := deps.Subagent.RedactSecrets(p)
+				//Why: Redact the ephemeral DevContainer bridge bearer token so printing env
+				// inside a subagent run cannot persist WORKSPACE_MCP_DC_BRIDGE_TOKEN to task logs.
+				if tp := bridgeToken.Load(); tp != nil && *tp != "" {
+					out = bytes.ReplaceAll(out, []byte(*tp), []byte("[REDACTED]"))
+				}
+				return out
+			},
+			RedactMaxLen: redactMaxLen,
 			FormatSummary: func(raw []byte) string {
 				base := subagent.FormatSubagentSummary(raw)
 				footer := enforceRolePolicy()
@@ -231,10 +285,18 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				}
 				return base
 			},
+			OnReaped: func() {
+				if prepCmd != nil {
+					prepCmd.MarkReaped()
+				}
+			},
 			OnComplete: func(_ task.BGStatus) {
 				_ = enforceRolePolicy()
 				if bridge != nil {
 					bridge.Close()
+				}
+				if releaseScoped != nil {
+					releaseScoped()
 				}
 				if prepCmd != nil {
 					prepCmd.Release()
@@ -242,6 +304,9 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			},
 		})
 		if err != nil {
+			if releaseScoped != nil {
+				releaseScoped()
+			}
 			return nil, nil, err
 		}
 

@@ -179,28 +179,37 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if _, statErr := os.Stat(repoRoot); statErr != nil {
 			return nil, nil, fmt.Errorf("repository %q is not present locally: %w", projectID, statErr)
 		}
+		//Why: Hold the exclusive repo write lock only during PrepareReview (git fetch/worktree add),
+		// then hand off a non-exclusive repo read activity slot for the long-running review so
+		// concurrent apply_patch/shared_assets writers are not blocked for up to 30m.
+		releasePrep, lockErr := deps.Tasks.BeginRepoWriteActivityContext(ctx, projectID)
+		if lockErr != nil {
+			return nil, nil, lockErr
+		}
+		var prepOnce sync.Once
+		releasePrepLock := func() {
+			prepOnce.Do(releasePrep)
+		}
+		defer releasePrepLock()
 
+		var regWT func(string) func()
+		if deps.Tasks != nil {
+			regWT = deps.Tasks.RegisterActiveReviewWorktree
+		}
 		prepReview, err := deps.Subagent.PrepareReview(ctx, subagent.ReviewPrepareOptions{
-			Mode:     input.Mode,
-			Project:  projectID,
-			RepoRoot: repoRoot,
-			BaseRef:  input.BaseRef,
-			HeadRef:  input.HeadRef,
-			Paths:    input.Paths,
-			Focus:    input.Focus,
-			Fetch:    input.Fetch,
-			Git:      deps.Tasks,
+			Mode:             input.Mode,
+			Project:          projectID,
+			RepoRoot:         repoRoot,
+			BaseRef:          input.BaseRef,
+			HeadRef:          input.HeadRef,
+			Paths:            input.Paths,
+			Focus:            input.Focus,
+			Fetch:            input.Fetch,
+			Git:              deps.Tasks,
+			RegisterWorktree: regWT,
 		})
 		if err != nil {
 			return nil, nil, err
-		}
-		if prepReview.Isolated && prepReview.ReviewWorkDir != "" && deps.Tasks != nil {
-			unregWT := deps.Tasks.RegisterActiveReviewWorktree(prepReview.ReviewWorkDir)
-			origCleanup := prepReview.Cleanup
-			prepReview.Cleanup = func() {
-				origCleanup()
-				unregWT()
-			}
 		}
 
 		title := sanitizeOneLineTitle(input.Title)
@@ -212,11 +221,28 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if subCfg.MaxTimeout.Duration > 0 && timeout > subCfg.MaxTimeout.Duration {
 			timeout = subCfg.MaxTimeout.Duration
 		}
-		bgInfo, bgErr := startBackgroundReview(deps, prepReview, title, input.Model, input.Provider, timeout)
+		releaseRead, readErr := deps.Tasks.BeginRepoReadActivity(projectID)
+		if readErr != nil {
+			prepReview.Cleanup()
+			return nil, nil, readErr
+		}
+		releasePrepLock()
+		var readOnce sync.Once
+		releaseReadLock := func() {
+			readOnce.Do(releaseRead)
+		}
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				releaseReadLock()
+			}
+		}()
+		bgInfo, bgErr := startBackgroundReview(deps, prepReview, releaseReadLock, title, input.Model, input.Provider, timeout)
 		if bgErr != nil {
 			prepReview.Cleanup()
 			return nil, nil, bgErr
 		}
+		handedOff = true
 		notifChannels, tasksURL, asyncHint := buildAsyncHint(deps.Config, "Review")
 		resp := map[string]any{
 			"task_id":       bgInfo.ID,
@@ -240,7 +266,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 	})
 }
 
-func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, title, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
+func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, onRelease func(), title, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
 	var prepCmd *subagent.PreparedCommand
 	label := fmt.Sprintf("review_code[%s] (%s)", prepReview.Mode, prepReview.Project)
 	if prepReview.Mode == subagent.ReviewModeDiff && (prepReview.BaseRef != "" || prepReview.HeadRef != "") {
@@ -274,11 +300,19 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 		Redact:        deps.Subagent.RedactSecrets,
 		RedactMaxLen:  deps.Subagent.RedactMaxLen(),
 		FormatSummary: subagent.FormatSubagentSummary,
+		OnReaped: func() {
+			if prepCmd != nil {
+				prepCmd.MarkReaped()
+			}
+		},
 		OnComplete: func(_ task.BGStatus) {
 			if prepCmd != nil {
 				prepCmd.Release()
 			}
 			prepReview.Cleanup()
+			if onRelease != nil {
+				onRelease()
+			}
 		},
 	})
 }
@@ -389,31 +423,47 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		} else if strings.TrimSpace(req.BaseRef) == "" && strings.TrimSpace(req.HeadRef) == "" {
 			shouldFetch = false
 		}
+		//Why: Hold the exclusive repo write lock only during PrepareReview; keep a non-exclusive
+		// repo read activity slot across RunReview so concurrent writers do not hang on /v1/review.
+		releasePrep, lockErr := deps.Tasks.BeginRepoWriteActivityContext(r.Context(), projectID)
+		if lockErr != nil {
+			writeReviewError(w, deps, http.StatusConflict, "repository is busy with a scoped dispatch or lifecycle operation", lockErr)
+			return
+		}
+		var prepOnce sync.Once
+		releasePrepLock := func() {
+			prepOnce.Do(releasePrep)
+		}
+		defer releasePrepLock()
 
+		var regWT func(string) func()
+		if deps.Tasks != nil {
+			regWT = deps.Tasks.RegisterActiveReviewWorktree
+		}
 		prepReview, err := deps.Subagent.PrepareReview(r.Context(), subagent.ReviewPrepareOptions{
-			Mode:     req.Mode,
-			Project:  projectID,
-			RepoRoot: repoRoot,
-			BaseRef:  req.BaseRef,
-			HeadRef:  req.HeadRef,
-			Paths:    req.Paths,
-			Focus:    req.Focus,
-			Fetch:    shouldFetch,
-			Git:      deps.Tasks,
+			Mode:             req.Mode,
+			Project:          projectID,
+			RepoRoot:         repoRoot,
+			BaseRef:          req.BaseRef,
+			HeadRef:          req.HeadRef,
+			Paths:            req.Paths,
+			Focus:            req.Focus,
+			Fetch:            shouldFetch,
+			Git:              deps.Tasks,
+			RegisterWorktree: regWT,
 		})
 		if err != nil {
 			writeReviewError(w, deps, http.StatusBadRequest, "failed to prepare review for the requested repository and refs", err)
 			return
 		}
-		if prepReview.Isolated && prepReview.ReviewWorkDir != "" && deps.Tasks != nil {
-			unregWT := deps.Tasks.RegisterActiveReviewWorktree(prepReview.ReviewWorkDir)
-			origCleanup := prepReview.Cleanup
-			prepReview.Cleanup = func() {
-				origCleanup()
-				unregWT()
-			}
-		}
 		defer prepReview.Cleanup()
+		releaseRead, readErr := deps.Tasks.BeginRepoReadActivity(projectID)
+		if readErr != nil {
+			writeReviewError(w, deps, http.StatusConflict, "repository is busy with a scoped dispatch or lifecycle operation", readErr)
+			return
+		}
+		releasePrepLock()
+		defer releaseRead()
 
 		timeout := time.Duration(req.TimeoutSec) * time.Second
 		effDeadline := timeout
@@ -469,7 +519,7 @@ func resolveOrCloneReviewRepo(ctx context.Context, deps Dependencies, req Review
 					repoURL = "https://" + projectID + ".git"
 				}
 			}
-		} else if repoURL == "" {
+		} else {
 			return "", "", http.StatusForbidden, err
 		}
 	}

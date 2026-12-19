@@ -238,6 +238,7 @@ func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceF
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = workspaceFolder
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
+	configureRuntimeCmdGroup(cmd)
 	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -470,6 +471,7 @@ func (e *DevContainerExecutor) isDevContainerRunning(ctx context.Context, worksp
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
 	psCmd := exec.CommandContext(checkCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
+	configureRuntimeCmdGroup(psCmd)
 	out, err := psCmd.Output()
 	if err != nil {
 		return false, err
@@ -488,6 +490,7 @@ func (e *DevContainerExecutor) cleanupDevContainerExecByID(ctx context.Context, 
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
 	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
+	configureRuntimeCmdGroup(psCmd)
 	out, err := psCmd.Output()
 	if err != nil {
 		return err
@@ -502,6 +505,7 @@ func (e *DevContainerExecutor) cleanupDevContainerExecByID(ctx context.Context, 
 		killCtx, killCancel := context.WithTimeout(ctx, 10*time.Second)
 		cmd := exec.CommandContext(killCtx, dockerPath, "exec", cid, "sh", "-c", devContainerCleanupExecScript, "_", execID)
 		cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
+		configureRuntimeCmdGroup(cmd)
 		runErr := cmd.Run()
 		killCancel()
 		if runErr != nil && firstErr == nil {
@@ -522,6 +526,7 @@ func (e *DevContainerExecutor) stopDevContainerByFolder(ctx context.Context, wor
 	filter := "label=devcontainer.local_folder=" + workDir
 	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter)
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
+	configureRuntimeCmdGroup(psCmd)
 	out, err := psCmd.Output()
 	if err != nil {
 		return err
@@ -536,6 +541,7 @@ func (e *DevContainerExecutor) stopDevContainerByFolder(ctx context.Context, wor
 	args := append([]string{"stop"}, ids...)
 	stopCmd := exec.CommandContext(stopCtx, dockerPath, args...)
 	stopCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
+	configureRuntimeCmdGroup(stopCmd)
 	return stopCmd.Run()
 }
 
@@ -721,6 +727,9 @@ func (r *Router) Resolve(projectName, repoRoot string) Executor {
 
 // TouchDevContainerIfTracked refreshes the activity timestamp for repoRoot if it has a tracked Dev Container.
 func (r *Router) TouchDevContainerIfTracked(repoRoot string) {
+	if r == nil || r.devContainer == nil {
+		return
+	}
 	r.devContainer.TouchIfTracked(repoRoot)
 }
 
@@ -781,6 +790,7 @@ func runBoundedCombinedOutput(cmd *exec.Cmd, limit int) (string, error) {
 	b := &boundedOutputBuffer{limit: limit}
 	cmd.Stdout = b
 	cmd.Stderr = b
+	configureRuntimeCmdGroup(cmd)
 	err := cmd.Run()
 	out := strings.TrimSpace(b.buf.String())
 	if b.truncated {

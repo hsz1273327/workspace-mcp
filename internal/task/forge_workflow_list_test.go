@@ -308,8 +308,8 @@ exit 1
 	}
 	teaLogged, _ := os.ReadFile(teaLog)
 	teaArgs := string(teaLogged)
-	if !strings.Contains(teaArgs, "milestones list --state open --limit 30 --fields id,title,state,items_open,items_closed,duedate,description --output json") ||
-		!strings.Contains(teaArgs, "issues list --state open --kind issues --limit 10 --fields index,title,state,milestone,labels,url --output json --milestones Sprint 1 --labels dev") {
+	if !strings.Contains(teaArgs, "milestones list --repo org/app --state open --limit 30 --fields id,title,state,items_open,items_closed,duedate,description --output json") ||
+		!strings.Contains(teaArgs, "issues list --repo org/app --state open --kind issues --limit 10 --fields index,title,state,milestone,labels,url --output json --milestones Sprint 1 --labels dev") {
 		t.Fatalf("unexpected tea args: %s", teaArgs)
 	}
 }

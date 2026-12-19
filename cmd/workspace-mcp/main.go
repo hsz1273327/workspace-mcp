@@ -131,6 +131,8 @@ func runServer(configPath string) error {
 			AllowedCLIs:               cfg.Execution.ControlCLI.AllowedCLIs,
 			AllowedGitGlobalFlags:     cfg.Execution.ControlCLI.AllowedGitGlobalFlags,
 			AllowedGitSubcommands:     cfg.Execution.ControlCLI.AllowedGitSubcommands,
+			AllowedGHSubcommands:      cfg.Execution.ControlCLI.AllowedGHSubcommands,
+			AllowedTeaSubcommands:     cfg.Execution.ControlCLI.AllowedTeaSubcommands,
 			ExtraDeniedGitFlags:       cfg.Execution.ControlCLI.ExtraDeniedGitFlags,
 			ExtraDeniedGitSubcommands: cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands,
 			GitCommitPolicy:           buildTaskGitCommitPolicy(cfg.Execution.ControlCLI.GitCommitPolicy),
@@ -156,11 +158,14 @@ func runServer(configPath string) error {
 	// Ordered shutdown: stop active tasks first, then managed subagent containers,
 	// then remove temporary credential files so in-flight tasks never lose config mid-run.
 	defer func() {
-		taskMgr.Shutdown()
+		drained := taskMgr.ShutdownWithStatus()
 		if subagentEng != nil {
 			subagentEng.Shutdown()
 		}
-		if controlCreds != nil {
+		//Why: taskMgr.ShutdownWithStatus() leaves credential cleanup to main.go so ephemeral
+		// askpass/gh/tea configs are removed only AFTER both taskMgr and subagentEng finish
+		// draining, avoiding deleting credentials underneath straggling child processes.
+		if controlCreds != nil && drained {
 			controlCreds.Close()
 		}
 	}()
@@ -171,11 +176,9 @@ func runServer(configPath string) error {
 		logger.Error("failed to initialize control-plane CLI credentials", "error", credErr)
 		return credErr
 	}
-	cloneAllowedHosts := append([]string(nil), cfg.Workspace.AllowedCloneHosts...)
-	for _, targetHost := range cfg.Workspace.HostAliases {
-		cloneAllowedHosts = append(cloneAllowedHosts, targetHost)
-	}
-	taskMgr.SetAllowedCloneHosts(cloneAllowedHosts...)
+	//Why: Keep explicit allowed_clone_hosts separate from host_aliases so configuring
+	// host_aliases alone does not silently disable default loopback clone allowance.
+	taskMgr.SetAllowedCloneHosts(cfg.Workspace.AllowedCloneHosts...)
 	if controlCreds != nil {
 		taskMgr.SetCredentials(controlCreds)
 		outputProc.AddRedactValues(controlCreds.SecretValues()...)
@@ -294,12 +297,19 @@ func runServer(configPath string) error {
 		}
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining HTTP server and background tasks")
+		if subagentEng != nil {
+			subagentEng.CancelActiveRuns()
+		}
+		//Why: Cancel in-flight synchronous tasks and pending BG prepares before httpSrv.Shutdown
+		// so active HTTP handlers unwind promptly instead of stalling the 10s HTTP drain window.
+		taskMgr.CancelActiveRuns()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("http server shutdown error", "error", err)
+		} else {
+			logger.Info("workspace-mcp stopped cleanly")
 		}
-		logger.Info("workspace-mcp stopped cleanly")
 	}
 	return nil
 }
@@ -536,13 +546,28 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 			return nil, fmt.Errorf("preview redis password env var %q is empty", envName)
 		}
 	}
+	var signingSecret []byte
+	if envName := strings.TrimSpace(cfg.Preview.SigningSecretEnv); envName != "" {
+		raw := strings.TrimSpace(os.Getenv(envName))
+		if raw == "" {
+			return nil, fmt.Errorf("preview.signing_secret_env %q is configured but empty or unset", envName)
+		}
+		signingSecret = []byte(raw)
+	}
 
+	var maxBulkReply int64
+	if cfg.Preview.MaxFileBytes > 0 {
+		//Why: Bound RESP bulk replies closely to preview.max_file_bytes (+128 KiB framing headroom)
+		// instead of allowing a 256 MiB allocation when preview.max_file_bytes is much smaller.
+		maxBulkReply = cfg.Preview.MaxFileBytes + 128*1024
+	}
 	store, err := preview.NewRedisStore(preview.RedisOptions{
-		URL:         redisURL,
-		Password:    redisPass,
-		KeyPrefix:   cfg.Preview.KeyPrefix,
-		DialTimeout: cfg.Preview.DialTimeout.Duration,
-		IOTimeout:   cfg.Preview.IOTimeout.Duration,
+		URL:               redisURL,
+		Password:          redisPass,
+		KeyPrefix:         cfg.Preview.KeyPrefix,
+		DialTimeout:       cfg.Preview.DialTimeout.Duration,
+		IOTimeout:         cfg.Preview.IOTimeout.Duration,
+		MaxBulkReplyBytes: maxBulkReply,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("configure preview redis store: %w", err)
@@ -557,20 +582,6 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 	publicBase := strings.TrimSpace(cfg.Preview.PublicURL)
 	if publicBase == "" {
 		publicBase = strings.TrimSpace(cfg.Auth.OAuth.PublicURL)
-	}
-
-	var signingSecret []byte
-	if envName := strings.TrimSpace(cfg.Preview.SigningSecretEnv); envName != "" {
-		if raw := os.Getenv(envName); raw != "" {
-			signingSecret = []byte(raw)
-		}
-	}
-	if len(signingSecret) == 0 {
-		if envName := strings.TrimSpace(cfg.Auth.OAuth.Builtin.SigningSecretEnv); envName != "" {
-			if raw := os.Getenv(envName); raw != "" {
-				signingSecret = []byte(raw)
-			}
-		}
 	}
 
 	svc, err := preview.NewService(preview.Options{

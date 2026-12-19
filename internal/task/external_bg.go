@@ -16,22 +16,37 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 )
 
+type externalBGTaskIDContextKey struct{}
+
+// ExternalBGTaskIDFromContext returns the task ID assigned by StartExternalBG
+// to its Prepare callback context, or "" if ctx is not an external BG task context.
+func ExternalBGTaskIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(externalBGTaskIDContextKey{}).(string)
+	return id
+}
+
 // ExternalBGOptions registers an externally prepared *exec.Cmd (such as an async subagent
 // review_code or dispatch_subagent run) with Manager's background task tracker so callers
 // can inspect it via poll_bg/wait_bg/kill_bg/list_bg and receive completion notifications.
 type ExternalBGOptions struct {
-	IDPrefix      string
-	Project       string
-	RepoRoot      string
-	WorkDir       string
-	CommandLabel  string
-	RuntimeMode   runtime.Mode
-	Timeout       time.Duration
-	Prepare       func(taskCtx context.Context) (*exec.Cmd, func(), error) // returns cmd, optional customCancel, err
-	Redact        func([]byte) []byte
-	RedactMaxLen  int
-	FormatSummary func([]byte) string
-	OnComplete    func(BGStatus)
+	IDPrefix                  string
+	Kind                      BGTaskKind
+	Project                   string
+	RepoRoot                  string
+	WorkDir                   string
+	CommandLabel              string
+	RuntimeMode               runtime.Mode
+	Timeout                   time.Duration
+	AllowDuringScopedDispatch bool
+	Prepare                   func(taskCtx context.Context) (*exec.Cmd, func(), error) // returns cmd, optional customCancel, err
+	Redact                    func([]byte) []byte
+	RedactMaxLen              int
+	FormatSummary             func([]byte) string
+	OnReaped                  func()
+	OnComplete                func(BGStatus)
 }
 
 type redactingWriter struct {
@@ -117,6 +132,25 @@ func (m *Manager) PrepareGitCommand(baseEnv []string, args []string) ([]string, 
 	return m.controlCredentials().PrepareCommand("git", baseEnv, args)
 }
 
+// PrepareGitCommandForHost prepares a control-plane git command using per-host credentials.
+func (m *Manager) PrepareGitCommandForHost(host string, baseEnv []string, args []string) ([]string, []string) {
+	if m == nil {
+		return baseEnv, args
+	}
+	return m.controlCredentials().PrepareCommandForHost("git", host, baseEnv, args)
+}
+
+// ValidateGitRemotesForProject validates that configured git remotes in workDir
+// match the canonical project host/owner/repo and configured control-plane host policy.
+// Why: Exposed for subagent review fetches so tampered .git/config remotes fail closed
+// before git fetch/ls-remote can contact an unauthorized repository or host.
+func (m *Manager) ValidateGitRemotesForProject(workDir, project string) error {
+	if m == nil {
+		return nil
+	}
+	return validateRepoRemotesMatchProject(workDir, project, m.controlCredentials())
+}
+
 // RedactControlSecrets implements subagent.GitCommandHelper using control-plane credentials.
 func (m *Manager) RedactControlSecrets(raw []byte) []byte {
 	if m == nil {
@@ -134,14 +168,25 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		return nil, errors.New("external background task prepare callback is required")
 	}
 
+	prefix := strings.TrimSpace(opts.IDPrefix)
+	if prefix == "" {
+		prefix = "bg"
+	}
+	id := fmt.Sprintf("%s-%d", prefix, m.seq.Add(1))
 	repoRoot := strings.TrimSpace(opts.RepoRoot)
-	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
-		if repoRoot != "" && m.activeLifecycle[repoRoot] > 0 {
-			projectLabel := strings.TrimSpace(opts.Project)
-			if projectLabel == "" {
-				projectLabel = repoRoot
-			}
+	commitBG, releaseBG, err := m.reserveBGSlotWithID(id, repoRoot, func() error {
+		if repoRoot == "" {
+			return nil
+		}
+		projectLabel := strings.TrimSpace(opts.Project)
+		if projectLabel == "" {
+			projectLabel = repoRoot
+		}
+		if m.activeLifecycle[repoRoot] > 0 {
 			return fmt.Errorf("cannot start background task for %q while a Dev Container lifecycle operation is in progress", projectLabel)
+		}
+		if !opts.AllowDuringScopedDispatch && m.activeScopedDispatch[repoRoot] > 0 {
+			return fmt.Errorf("cannot start background task for %q while a role-scoped subagent dispatch is active", projectLabel)
 		}
 		return nil
 	})
@@ -161,36 +206,56 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		effTimeout = m.limits.MaxBGTimeout
 	}
 
-	prefix := strings.TrimSpace(opts.IDPrefix)
-	if prefix == "" {
-		prefix = "bg"
-	}
-	id := fmt.Sprintf("%s-%d", prefix, m.seq.Add(1))
-	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
+	taskCtx = context.WithValue(taskCtx, externalBGTaskIDContextKey{}, id)
 
 	cmd, customCancel, err := opts.Prepare(taskCtx)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
+	if customCancel != nil {
+		//Why: Wrap customCancel in sync.Once so cancellation, kill, cleanupOnFailure,
+		// abortUnregisteredBGTask, and post-exit quiesce paths can never invoke a caller's
+		// cancel callback more than once even if it is not self-idempotent.
+		rawCancel := customCancel
+		var cancelOnce sync.Once
+		customCancel = func() { cancelOnce.Do(rawCancel) }
+	}
 
 	var logFile *os.File
 	var logPath string
+	handedOff := false
+	cleanupOnFailure := func(status BGStatus) {
+		if handedOff {
+			return
+		}
+		handedOff = true
+		cancel()
+		if customCancel != nil {
+			customCancel()
+		}
+		if logFile != nil {
+			_ = logFile.Close()
+			logFile = nil
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
+			logPath = ""
+		}
+		if opts.OnComplete != nil {
+			opts.OnComplete(status)
+		}
+	}
 	if logDir := m.output.LogDir(); logDir != "" {
 		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
-			cancel()
-			if opts.OnComplete != nil {
-				opts.OnComplete(BGStatusFailed)
-			}
+			cleanupOnFailure(BGStatusFailed)
 			return nil, fmt.Errorf("create task log dir: %w", mkErr)
 		}
 		logPath = filepath.Join(logDir, id+".log")
 		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
-			cancel()
-			if opts.OnComplete != nil {
-				opts.OnComplete(BGStatusFailed)
-			}
+			cleanupOnFailure(BGStatusFailed)
 			return nil, fmt.Errorf("create background log file: %w", openErr)
 		}
 		logFile = f
@@ -207,17 +272,15 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 	cmd.Stdout = writer
 	cmd.Stderr = writer
 
+	//Why: Re-check shuttingDown immediately before cmd.Start() so shutdown races do not
+	// launch new external subagent/review processes once Shutdown has started draining.
+	if m.isShuttingDown() {
+		cleanupOnFailure(BGStatusKilled)
+		return nil, errors.New("task manager is shutting down")
+	}
+
 	if err := cmd.Start(); err != nil {
-		cancel()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		if logPath != "" {
-			_ = os.Remove(logPath)
-		}
-		if opts.OnComplete != nil {
-			opts.OnComplete(BGStatusFailed)
-		}
+		cleanupOnFailure(BGStatusFailed)
 		return nil, fmt.Errorf("start background command: %w", err)
 	}
 
@@ -233,9 +296,21 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		"work_dir", opts.WorkDir,
 	)
 
+	kind := opts.Kind
+	if kind == "" {
+		switch prefix {
+		case "rev":
+			kind = BGTaskKindReview
+		case "sub":
+			kind = BGTaskKindSubagent
+		default:
+			kind = BGTaskKindExternal
+		}
+	}
 	bt := &bgTask{
 		info: BGTaskInfo{
 			ID:          id,
+			Kind:        kind,
 			Project:     opts.Project,
 			WorkDir:     opts.WorkDir,
 			Command:     opts.CommandLabel,
@@ -252,12 +327,14 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		buf:           buf,
 		logFile:       logFile,
 		doneCh:        make(chan struct{}),
+		onReaped:      opts.OnReaped,
 		onComplete:    opts.OnComplete,
 	}
 	if redacting != nil {
 		bt.flushFn = func() { _ = redacting.Flush() }
 	}
 
+	handedOff = true
 	if err := commitBG(id, bt); err != nil {
 		return nil, err
 	}

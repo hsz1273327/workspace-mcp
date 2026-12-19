@@ -142,6 +142,7 @@ func TestToolAuditLoggingStatusesAndRedaction(t *testing.T) {
 		"code_challenge_method": {"S256"},
 		"state":                 {"st-audit"},
 		"csrf_token":            {csrfCookie.Value},
+		"decision":              {"approve"},
 		"password":              {"owner-pass"},
 	}
 	postReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))

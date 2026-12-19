@@ -5,6 +5,7 @@ package security
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os/exec"
 	"strings"
@@ -38,17 +39,25 @@ func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exe
 }
 
 // PrepareLandlockCommand executes a DirectExecutor command directly on non-Linux hosts,
-// logging a one-time warning when sandbox mode is not explicitly "off".
+// failing closed whenever Landlock, TCP blocking, or read-only/no-exec confinement is required.
 func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*exec.Cmd, error) {
 	mode := req.Config.Mode
 	if mode == "" {
 		mode = SandboxLandlock
 	}
-	if mode != SandboxOff || req.Config.BlockTCPConnect {
+	//Why: Silently running unsandboxed on non-Linux when landlock, block_tcp, or read-only/no-exec
+	// confinement was requested would silently drop mandatory security boundaries. Only permit
+	// non-Linux direct execution when mode is explicitly "off" or "auto" with no hard confinement flags.
+	if mode == SandboxLandlock {
+		return nil, errors.New("Linux Landlock sandbox is required (mode=landlock) but unsupported on this OS; set execution.sandbox.mode to \"auto\" or \"off\" to opt out")
+	}
+	if req.Config.BlockTCPConnect || req.ReadOnlyRepo || req.DisallowRWExec {
+		return nil, fmt.Errorf("Linux Landlock confinement (block_tcp=%t, read_only=%t, disallow_rw_exec=%t) is unsupported on this OS", req.Config.BlockTCPConnect, req.ReadOnlyRepo, req.DisallowRWExec)
+	}
+	if mode != SandboxOff {
 		nonLinuxLandlockWarnOnce.Do(func() {
 			slog.Warn("Linux Landlock sandbox is only supported on Linux; running control-plane commands without Landlock confinement on this OS",
 				"mode", mode,
-				"block_tcp", req.Config.BlockTCPConnect,
 			)
 		})
 	}

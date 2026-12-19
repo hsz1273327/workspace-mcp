@@ -43,9 +43,9 @@ func NewOutputProcessor(logDir string, maxInlineBytes int, redactKeys []string) 
 		}
 	}
 	return &OutputProcessor{
-		logDir:           strings.TrimSpace(logDir),
-		maxInlineBytes:   maxInlineBytes,
-		redactKeys:       upperKeys,
+		logDir:         strings.TrimSpace(logDir),
+		maxInlineBytes: maxInlineBytes,
+		redactKeys:     upperKeys,
 		exactRedactNames: map[string]struct{}{
 			"DOCKER_AUTH_CONFIG": {},
 		},
@@ -71,7 +71,7 @@ func (p *OutputProcessor) AddExactRedactEnvNames(names ...string) {
 	p.redactMu.Unlock()
 }
 
-// AddRedactValues registers exact secret values (at least 6 bytes long) to scrub
+// AddRedactValues registers exact non-empty secret values to scrub
 // from tool outputs and persisted task logs. It is safe for concurrent use.
 func (p *OutputProcessor) AddRedactValues(values ...string) {
 	if p == nil {
@@ -87,7 +87,7 @@ func (p *OutputProcessor) AddRedactValues(values ...string) {
 		existing[v] = struct{}{}
 	}
 	for _, value := range values {
-		if len(value) < 6 {
+		if value == "" {
 			continue
 		}
 		if _, ok := existing[value]; ok {
@@ -330,10 +330,9 @@ func (p *OutputProcessor) FormatSpilledLog(logPath string, totalBytes int64) (st
 		return "", true, fmt.Errorf("read spilled task log head %q: %w", logPath, err)
 	}
 	head = head[:nHead]
-	// Trim any incomplete trailing UTF-8 sequence at the head boundary.
-	for len(head) > 0 && !utf8.Valid(head) {
-		head = head[:len(head)-1]
-	}
+	// Trim only an incomplete trailing UTF-8 sequence at the head boundary
+	// so invalid/binary bytes earlier in head do not discard valid content after them.
+	head = trimIncompleteTrailingUTF8(head)
 
 	tailOffset := totalBytes - int64(tailLen)
 	if tailOffset < int64(len(head)) {
@@ -342,7 +341,7 @@ func (p *OutputProcessor) FormatSpilledLog(logPath string, totalBytes int64) (st
 	if _, err := f.Seek(tailOffset, io.SeekStart); err != nil {
 		return "", true, fmt.Errorf("seek spilled task log tail %q: %w", logPath, err)
 	}
-	tail, err := io.ReadAll(io.LimitReader(f, int64(tailLen)+4))
+	tail, err := io.ReadAll(io.LimitReader(f, int64(tailLen)))
 	if err != nil {
 		return "", true, fmt.Errorf("read spilled task log tail %q: %w", logPath, err)
 	}
@@ -378,4 +377,30 @@ func sanitizeFilename(name string) string {
 		}
 	}
 	return b.String()
+}
+
+func trimIncompleteTrailingUTF8(b []byte) []byte {
+	n := len(b)
+	if n == 0 {
+		return b
+	}
+	limit := n - utf8.UTFMax
+	if limit < 0 {
+		limit = 0
+	}
+	for i := n - 1; i >= limit; i-- {
+		// Skip UTF-8 continuation bytes (10xxxxxx).
+		if b[i]&0xC0 == 0x80 {
+			continue
+		}
+		// ASCII byte terminates any prior sequence cleanly.
+		if b[i] < 0x80 {
+			return b
+		}
+		if !utf8.FullRune(b[i:]) {
+			return b[:i]
+		}
+		return b
+	}
+	return b
 }

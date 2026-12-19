@@ -2,9 +2,18 @@
 
 package task
 
-import "os/exec"
+import (
+	"os/exec"
+	"time"
+)
 
-func configureProcessGroup(_ *exec.Cmd) {}
+const defaultCmdWaitDelay = 2 * time.Second
+
+func configureProcessGroup(cmd *exec.Cmd) {
+	if cmd != nil && cmd.WaitDelay == 0 {
+		cmd.WaitDelay = defaultCmdWaitDelay
+	}
+}
 
 func killProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {

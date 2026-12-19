@@ -59,6 +59,7 @@ func issueTestOAuthToken(t *testing.T, handler http.Handler, clientID, clientSec
 		"code_challenge_method": {"S256"},
 		"state":                 {"st-" + clientID},
 		"csrf_token":            {csrfCookie.Value},
+		"decision":              {"approve"},
 		"password":              {"owner-pass"},
 	}
 	postReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))

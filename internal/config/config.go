@@ -260,6 +260,8 @@ type ControlCLIConfig struct {
 	AllowedCLIs               []string              `json:"allowed_clis"`
 	AllowedGitGlobalFlags     []string              `json:"allowed_git_global_flags"`
 	AllowedGitSubcommands     []string              `json:"allowed_git_subcommands"`
+	AllowedGHSubcommands      []string              `json:"allowed_gh_subcommands"`
+	AllowedTeaSubcommands     []string              `json:"allowed_tea_subcommands"`
 	ExtraDeniedGitFlags       []string              `json:"extra_denied_git_flags"`
 	ExtraDeniedGitSubcommands []string              `json:"extra_denied_git_subcommands"`
 	GitCommitPolicy           GitCommitPolicyConfig `json:"git_commit_policy"`
@@ -535,6 +537,8 @@ func Default() *Config {
 				AllowedCLIs:               []string{"gh", "tea", "git"},
 				AllowedGitGlobalFlags:     []string{"--no-pager", "-P", "--version", "-v", "--help", "-h"},
 				AllowedGitSubcommands:     []string{},
+				AllowedGHSubcommands:      []string{},
+				AllowedTeaSubcommands:     []string{},
 				ExtraDeniedGitFlags:       []string{},
 				ExtraDeniedGitSubcommands: []string{},
 			},
@@ -797,9 +801,7 @@ func applyEnvOverrides(cfg *Config) error {
 		if err != nil {
 			return fmt.Errorf("invalid WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES=%q: %w", v, err)
 		}
-		if n > 0 {
-			cfg.Assets.MaxExportBytes = n
-		}
+		cfg.Assets.MaxExportBytes = n
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_URL")); v != "" {
 		cfg.Assets.OutboxSyncURL = v
@@ -994,6 +996,12 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GIT_SUBCOMMANDS")); v != "" {
 		cfg.Execution.ControlCLI.AllowedGitSubcommands = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GH_SUBCOMMANDS")); v != "" {
+		cfg.Execution.ControlCLI.AllowedGHSubcommands = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_TEA_SUBCOMMANDS")); v != "" {
+		cfg.Execution.ControlCLI.AllowedTeaSubcommands = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS")); v != "" {
 		cfg.Execution.ControlCLI.ExtraDeniedGitFlags = splitCSV(v)
@@ -1378,7 +1386,7 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	if err := validateAssetsConfig(c.Assets); err != nil {
+	if err := validateAssetsConfig(c.Assets, c.Workspace.Root); err != nil {
 		return err
 	}
 	if err := validatePreviewConfig(c.Preview, c.Auth.OAuth.PublicURL, c.Auth.LocalDevBypass); err != nil {
@@ -1429,6 +1437,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Execution.DefaultBGWaitTimeout.Duration > c.Execution.MaxBGWaitTimeout.Duration {
 		return errors.New("execution.default_bg_wait_timeout cannot exceed execution.max_bg_wait_timeout")
+	}
+	if c.Server.ReadTimeout.Duration < 0 || c.Server.WriteTimeout.Duration < 0 || c.Server.IdleTimeout.Duration < 0 {
+		return errors.New("server.read_timeout, server.write_timeout, and server.idle_timeout cannot be negative")
 	}
 	if c.Server.WriteTimeout.Duration > 0 && c.Execution.MaxBGWaitTimeout.Duration >= c.Server.WriteTimeout.Duration {
 		return errors.New("execution.max_bg_wait_timeout must be less than server.write_timeout")
@@ -1481,7 +1492,51 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func validateAssetsConfig(a AssetsConfig) error {
+func evalSymlinksBestEffort(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	prefix := p
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(prefix)
+		if parent == prefix {
+			break
+		}
+		suffix = append(suffix, filepath.Base(prefix))
+		prefix = parent
+	}
+	return p
+}
+
+func pathsOverlap(a, b string) bool {
+	cleanA := filepath.Clean(a)
+	if absA, err := filepath.Abs(cleanA); err == nil {
+		cleanA = absA
+	}
+	cleanA = evalSymlinksBestEffort(cleanA)
+	cleanB := filepath.Clean(b)
+	if absB, err := filepath.Abs(cleanB); err == nil {
+		cleanB = absB
+	}
+	cleanB = evalSymlinksBestEffort(cleanB)
+	isWithin := func(parent, child string) bool {
+		rel, err := filepath.Rel(parent, child)
+		if err != nil {
+			return false
+		}
+		return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	}
+	return isWithin(cleanA, cleanB) || isWithin(cleanB, cleanA)
+}
+
+func validateAssetsConfig(a AssetsConfig, workspaceRoot string) error {
 	if a.MaxImportBytes <= 0 {
 		return errors.New("assets.max_import_bytes must be positive")
 	}
@@ -1490,8 +1545,16 @@ func validateAssetsConfig(a AssetsConfig) error {
 	}
 	inbox := strings.TrimSpace(a.InboxDir)
 	outbox := strings.TrimSpace(a.OutboxDir)
-	if inbox != "" && outbox != "" && filepath.Clean(inbox) == filepath.Clean(outbox) {
-		return errors.New("assets.outbox_dir must be distinct from assets.inbox_dir to preserve read-only inbox isolation")
+	if inbox != "" && outbox != "" && pathsOverlap(inbox, outbox) {
+		return errors.New("assets.outbox_dir must be distinct from and non-overlapping with assets.inbox_dir to preserve read-only inbox isolation")
+	}
+	if wsRoot := strings.TrimSpace(workspaceRoot); wsRoot != "" {
+		if inbox != "" && pathsOverlap(inbox, wsRoot) {
+			return errors.New("assets.inbox_dir must not overlap workspace.root to preserve project isolation")
+		}
+		if outbox != "" && pathsOverlap(outbox, wsRoot) {
+			return errors.New("assets.outbox_dir must not overlap workspace.root to preserve project isolation")
+		}
 	}
 
 	syncURL := strings.TrimSpace(a.SyncURL)
@@ -1523,8 +1586,14 @@ func validateAssetsConfig(a AssetsConfig) error {
 		if hasBasic && hasBearer {
 			return errors.New("assets.sync_basic_auth_user and assets.sync_bearer_token_env cannot both be set")
 		}
-		if hasBasic && strings.TrimSpace(a.SyncBasicAuthPassEnv) == "" {
-			return errors.New("assets.sync_basic_auth_password_env is required when assets.sync_basic_auth_user is set")
+		if err := validateEnvVarName(a.SyncBasicAuthPassEnv, "assets.sync_basic_auth_password_env", hasBasic); err != nil {
+			if hasBasic && strings.TrimSpace(a.SyncBasicAuthPassEnv) == "" {
+				return errors.New("assets.sync_basic_auth_password_env is required when assets.sync_basic_auth_user is set")
+			}
+			return err
+		}
+		if err := validateEnvVarName(a.SyncBearerTokenEnv, "assets.sync_bearer_token_env", false); err != nil {
+			return err
 		}
 	}
 
@@ -1557,16 +1626,30 @@ func validateAssetsConfig(a AssetsConfig) error {
 		if hasBasic && hasBearer {
 			return errors.New("assets.outbox_sync_basic_auth_user and assets.outbox_sync_bearer_token_env cannot both be set")
 		}
-		if hasBasic && strings.TrimSpace(a.OutboxSyncBasicAuthPassEnv) == "" {
-			return errors.New("assets.outbox_sync_basic_auth_password_env is required when assets.outbox_sync_basic_auth_user is set")
+		if err := validateEnvVarName(a.OutboxSyncBasicAuthPassEnv, "assets.outbox_sync_basic_auth_password_env", hasBasic); err != nil {
+			if hasBasic && strings.TrimSpace(a.OutboxSyncBasicAuthPassEnv) == "" {
+				return errors.New("assets.outbox_sync_basic_auth_password_env is required when assets.outbox_sync_basic_auth_user is set")
+			}
+			return err
+		}
+		if err := validateEnvVarName(a.OutboxSyncBearerTokenEnv, "assets.outbox_sync_bearer_token_env", false); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+// MaxPreviewFileBytes bounds preview.max_file_bytes below Redis/Valkey's 256 MiB bulk-string
+// limit (proto-max-bulk-len) with headroom for JSON envelope metadata.
+const MaxPreviewFileBytes = 256*1024*1024 - 128*1024
+
 func validatePreviewConfig(p PreviewConfig, oauthPublicURL string, localDevBypass bool) error {
 	if p.MaxFileBytes <= 0 {
 		return errors.New("preview.max_file_bytes must be positive")
+	}
+	//Why: Prevent oversized preview payloads from exceeding Valkey/Redis bulk-string limits or exhausting memory.
+	if p.MaxFileBytes > MaxPreviewFileBytes {
+		return fmt.Errorf("preview.max_file_bytes cannot exceed %d bytes", MaxPreviewFileBytes)
 	}
 	if p.DefaultTTL.Duration <= 0 || p.MaxTTL.Duration <= 0 {
 		return errors.New("preview.default_ttl and preview.max_ttl must be positive")
@@ -1622,6 +1705,9 @@ func validatePreviewConfig(p PreviewConfig, oauthPublicURL string, localDevBypas
 	pub, err := url.Parse(effectivePublicURL)
 	if err != nil || strings.TrimSpace(pub.Host) == "" {
 		return errors.New("preview.public_url must be a valid URL")
+	}
+	if pub.User != nil || pub.RawQuery != "" || pub.Fragment != "" {
+		return errors.New("preview.public_url must not contain userinfo, query parameters, or fragments")
 	}
 	if !strings.EqualFold(pub.Scheme, "https") {
 		if !localDevBypass || !strings.EqualFold(pub.Scheme, "http") || !isLoopbackHost(pub.Hostname()) {
@@ -1694,7 +1780,9 @@ func validateBuiltinOAuthConfig(b BuiltinOAuthConfig) error {
 	if len(b.Clients) > 0 {
 		for rawID, c := range b.Clients {
 			clientID := strings.TrimSpace(rawID)
-			if clientID == "" || strings.ContainsAny(clientID, " \t\r\n") {
+			//Why: Reject leading/trailing whitespace in map keys because main.go registers raw keys
+			// while RBAC/OAuth lookups normalize trimmed IDs, which would silently fail closed.
+			if clientID == "" || clientID != rawID || strings.ContainsAny(clientID, " \t\r\n") {
 				return fmt.Errorf("invalid auth.oauth.builtin.clients key %q (must be a non-empty identifier without whitespace)", rawID)
 			}
 			fieldPrefix := fmt.Sprintf("auth.oauth.builtin.clients[%q]", clientID)
@@ -1821,8 +1909,12 @@ func validateEnvVarName(raw, field string, required bool) error {
 		}
 		return nil
 	}
-	if strings.ContainsAny(trimmed, "= \t\r\n") {
-		return fmt.Errorf("%s must be a valid environment variable name (do not put raw secrets in config)", field)
+	//Why: Reject '=' and all ASCII control/whitespace bytes (including NUL) so YAML/JSON
+	// configs cannot smuggle non-printable bytes into environment variable lookups.
+	for i := 0; i < len(trimmed); i++ {
+		if c := trimmed[i]; c <= 0x20 || c == 0x7f || c == '=' {
+			return fmt.Errorf("%s must be a valid environment variable name (do not put raw secrets in config)", field)
+		}
 	}
 	return nil
 }
@@ -1922,6 +2014,23 @@ func validateControlCLIConfig(cc ControlCLIConfig) error {
 	if err := validateGitCommitPolicyConfig(cc.GitCommitPolicy); err != nil {
 		return err
 	}
+	for _, p := range cc.ForgeWorkflow.ExemptPrefixes {
+		if strings.TrimSpace(p) == "" || containsCRLF(p) {
+			return fmt.Errorf("invalid execution.control_cli.forge_workflow.exempt_prefixes entry %q (must be non-empty single-line prefix)", p)
+		}
+	}
+	if td := strings.TrimSpace(cc.ForgeWorkflow.TemplateDir); td != "" {
+		if containsCRLF(td) || strings.ContainsRune(td, 0) || filepath.IsAbs(td) {
+			return fmt.Errorf("invalid execution.control_cli.forge_workflow.template_dir %q (must be a relative path inside the repository)", cc.ForgeWorkflow.TemplateDir)
+		}
+		if strings.Contains(td, "..") {
+			return fmt.Errorf("invalid execution.control_cli.forge_workflow.template_dir %q (must not contain '..')", cc.ForgeWorkflow.TemplateDir)
+		}
+		cleanTD := filepath.ToSlash(filepath.Clean(td))
+		if cleanTD == ".." || strings.HasPrefix(cleanTD, "../") {
+			return fmt.Errorf("invalid execution.control_cli.forge_workflow.template_dir %q (must not escape repository root)", cc.ForgeWorkflow.TemplateDir)
+		}
+	}
 	return nil
 }
 
@@ -1974,14 +2083,18 @@ func validateEmailNotification(e EmailNotificationConfig) error {
 	if containsCRLF(e.SubjectPrefix) {
 		return errors.New("notifications.email.subject_prefix cannot contain CR or LF characters")
 	}
-	if strings.TrimSpace(e.Username) != "" && strings.TrimSpace(e.PasswordEnv) == "" {
-		return errors.New("notifications.email.password_env is required when notifications.email.username is set")
+	needPass := strings.TrimSpace(e.Username) != ""
+	if err := validateEnvVarName(e.PasswordEnv, "notifications.email.password_env", needPass); err != nil {
+		if needPass && strings.TrimSpace(e.PasswordEnv) == "" {
+			return errors.New("notifications.email.password_env is required when notifications.email.username is set")
+		}
+		return err
 	}
 	if e.SendTimeout.Duration <= 0 {
 		return errors.New("notifications.email.send_timeout must be positive")
 	}
 	for _, st := range e.OnStatuses {
-		switch st {
+		switch strings.ToLower(strings.TrimSpace(st)) {
 		case "completed", "failed", "killed", "timed_out":
 		default:
 			return fmt.Errorf("invalid notifications.email.on_statuses entry %q", st)
@@ -2014,14 +2127,14 @@ func validateWebhookNotification(w WebhookNotificationConfig) error {
 	if w.Timeout.Duration <= 0 || w.Timeout.Duration > 2*time.Minute {
 		return errors.New("notifications.webhook.timeout must be between 1ns and 2m")
 	}
-	if envName := strings.TrimSpace(w.BearerTokenEnv); envName != "" && (containsCRLF(envName) || strings.ContainsAny(envName, " 	")) {
-		return fmt.Errorf("invalid notifications.webhook.bearer_token_env %q", w.BearerTokenEnv)
+	if err := validateEnvVarName(w.BearerTokenEnv, "notifications.webhook.bearer_token_env", false); err != nil {
+		return err
 	}
-	if envName := strings.TrimSpace(w.SecretEnv); envName != "" && (containsCRLF(envName) || strings.ContainsAny(envName, " 	")) {
-		return fmt.Errorf("invalid notifications.webhook.secret_env %q", w.SecretEnv)
+	if err := validateEnvVarName(w.SecretEnv, "notifications.webhook.secret_env", false); err != nil {
+		return err
 	}
 	for _, st := range w.OnStatuses {
-		switch st {
+		switch strings.ToLower(strings.TrimSpace(st)) {
 		case "completed", "failed", "killed", "timed_out":
 		default:
 			return fmt.Errorf("invalid notifications.webhook.on_statuses entry %q", st)
@@ -2323,7 +2436,6 @@ func validateHTTPTargetURL(rawURL, fieldName string) error {
 
 var validRBACToolNames = map[string]struct{}{
 	"list_workspaces":      {},
-	"clone_repo":           {},
 	"devcontainer_control": {},
 	"list_dir":             {},
 	"read_file":            {},
@@ -2332,10 +2444,9 @@ var validRBACToolNames = map[string]struct{}{
 	"shared_assets":        {},
 	"create_preview_link":  {},
 	"search_code":          {},
-	"git_status":           {},
+	"git_workflow":         {},
 	"run_bash":             {},
 	"run_python":           {},
-	"run_control_cli":      {},
 	"forge_workflow":       {},
 	"start_bg":             {},
 	"bg_task":              {},
@@ -2351,7 +2462,8 @@ var readOnlyRBACToolNames = map[string]struct{}{
 	"read_media":          {},
 	"create_preview_link": {},
 	"search_code":         {},
-	"git_status":          {},
+	"git_workflow":        {},
+	"forge_workflow":      {},
 	"shared_assets":       {},
 	"bg_task":             {},
 	"runtime_ops":         {},
@@ -2791,6 +2903,9 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		if strings.HasPrefix(bin, "-") || strings.ContainsAny(bin, "\r\n\x00") {
 			return fmt.Errorf("invalid subagent.binary %q", s.Binary)
 		}
+		if !filepath.IsAbs(bin) && strings.ContainsAny(bin, "/\\") {
+			return fmt.Errorf("subagent.binary %q must be an absolute path or a bare command name when subagent.runtime is \"direct\"", s.Binary)
+		}
 	default:
 		return fmt.Errorf("invalid subagent.runtime %q (must be docker or direct)", s.Runtime)
 	}
@@ -2850,7 +2965,7 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		if path == "" {
 			path = "/v1/review"
 		}
-		if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, " \t\r\n?#") {
+		if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, " \t\r\n?#{}") {
 			return fmt.Errorf("invalid subagent.review_http.path %q (must start with / without whitespace or query)", s.ReviewHTTP.Path)
 		}
 		if err := validateReviewHTTPPathConflict(path, srv); err != nil {
@@ -2934,7 +3049,7 @@ func validateServerEndpointPaths(srv ServerConfig) error {
 	if mcpPath == "" {
 		mcpPath = "/mcp"
 	}
-	if !strings.HasPrefix(mcpPath, "/") || containsCRLF(mcpPath) || strings.ContainsAny(mcpPath, " \t?#") {
+	if !strings.HasPrefix(mcpPath, "/") || containsCRLF(mcpPath) || strings.ContainsAny(mcpPath, " \t?#{}") {
 		return fmt.Errorf("invalid server.mcp_path %q: must be a clean path starting with '/'", srv.MCPPath)
 	}
 	mcpNorm := strings.TrimRight(mcpPath, "/")
@@ -2946,7 +3061,7 @@ func validateServerEndpointPaths(srv ServerConfig) error {
 	if healthPath == "" {
 		healthPath = "/healthz"
 	}
-	if !strings.HasPrefix(healthPath, "/") || healthPath == "/" || containsCRLF(healthPath) || strings.ContainsAny(healthPath, " \t?#") {
+	if !strings.HasPrefix(healthPath, "/") || healthPath == "/" || containsCRLF(healthPath) || strings.ContainsAny(healthPath, " \t?#{}") {
 		return fmt.Errorf("invalid server.health_path %q: must be a clean non-root path starting with '/'", srv.HealthPath)
 	}
 	healthNorm := strings.TrimRight(healthPath, "/")
@@ -2988,7 +3103,7 @@ func validateServerEndpointPaths(srv ServerConfig) error {
 		if tp == "" {
 			tp = "/tasks"
 		}
-		if !strings.HasPrefix(tp, "/") || tp == "/" || containsCRLF(tp) || strings.ContainsAny(tp, " \t?#") {
+		if !strings.HasPrefix(tp, "/") || tp == "/" || containsCRLF(tp) || strings.ContainsAny(tp, " \t?#{}") {
 			return fmt.Errorf("invalid server.tasks_path %q: must be a clean non-root path starting with '/'", srv.TasksPath)
 		}
 		cleanTP := strings.TrimRight(tp, "/")

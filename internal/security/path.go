@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 )
 
 const (
@@ -24,11 +23,8 @@ const (
 // PathGuard confines all filesystem and working-directory operations inside a workspace root
 // organized under the canonical <host>/<owner>/<repo> directory layout.
 type PathGuard struct {
-	root             string
-	allowedProjects  []string
-	aliasMu          sync.RWMutex
-	aliasCache       map[string]string
-	ambiguousAliases map[string]struct{}
+	root            string
+	allowedProjects []string
 }
 
 // NewPathGuard constructs a PathGuard rooted at root, optionally restricted to allowedProjects.
@@ -64,10 +60,8 @@ func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 	}
 
 	return &PathGuard{
-		root:             resolvedRoot,
-		allowedProjects:  allowed,
-		aliasCache:       make(map[string]string),
-		ambiguousAliases: make(map[string]struct{}),
+		root:            resolvedRoot,
+		allowedProjects: allowed,
 	}, nil
 }
 
@@ -155,7 +149,8 @@ func (g *PathGuard) ProjectID(resolvedPath string) string {
 		return ""
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
-	if len(parts) < 3 || parts[0] == reviewWorktreeDirName {
+	//Why: Case-insensitive filesystems (macOS/Windows) resolve .WORKSPACE-MCP-REVIEW to the same reserved dir.
+	if len(parts) < 3 || strings.EqualFold(parts[0], reviewWorktreeDirName) {
 		return ""
 	}
 	return parts[0] + "/" + parts[1] + "/" + parts[2]
@@ -304,23 +299,15 @@ func (g *PathGuard) IsAliasAmbiguous(alias string) bool {
 	return ambiguous
 }
 
+// AmbiguousAliases returns the set of workspace aliases that currently collide across
+// multiple repositories under root in a single directory scan.
+func (g *PathGuard) AmbiguousAliases() map[string]struct{} {
+	_, ambiguous := g.scanAliases()
+	return ambiguous
+}
+
 func (g *PathGuard) lookupAlias(alias string) (string, bool, bool) {
-	g.aliasMu.RLock()
-	_, isAmb := g.ambiguousAliases[alias]
-	cached, ok := g.aliasCache[alias]
-	g.aliasMu.RUnlock()
-	if !isAmb && ok {
-		if info, err := os.Stat(filepath.Join(g.root, filepath.FromSlash(cached))); err == nil && info.IsDir() {
-			return cached, false, true
-		}
-	}
-
 	fresh, ambiguous := g.scanAliases()
-	g.aliasMu.Lock()
-	g.aliasCache = fresh
-	g.ambiguousAliases = ambiguous
-	g.aliasMu.Unlock()
-
 	if _, amb := ambiguous[alias]; amb {
 		return "", true, false
 	}
@@ -406,13 +393,33 @@ func (g *PathGuard) Open(target string) (*os.File, string, error) {
 	if rel == "." {
 		return nil, "", fmt.Errorf("path %q is a directory (not a regular file)", target)
 	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return nil, "", fmt.Errorf("path %q accesses protected .git metadata", target)
+		}
+	}
 	root, err := os.OpenRoot(baseRoot)
 	if err != nil {
 		return nil, "", fmt.Errorf("open confined root for %q: %w", target, err)
 	}
 	defer func() { _ = root.Close() }()
 
-	info, err := root.Stat(rel)
+	//Why: g.Resolve has already resolved all legitimate symlinks, so no component of rel
+	// should be a symlink inside baseRoot. Lstat every path prefix via os.Root before opening
+	// and verify os.SameFile on the opened fd so a concurrent writer cannot swap a component
+	// to an in-repo symlink pointing at .git/ between Resolve and root.Open.
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i := range parts {
+		prefix := filepath.FromSlash(strings.Join(parts[:i+1], "/"))
+		linfo, lerr := root.Lstat(prefix)
+		if lerr != nil {
+			return nil, "", lerr
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return nil, "", fmt.Errorf("path %q traverses unexpected symlink component %q", target, parts[i])
+		}
+	}
+	info, err := root.Lstat(rel)
 	if err != nil {
 		return nil, "", err
 	}
@@ -425,6 +432,15 @@ func (g *PathGuard) Open(target string) (*os.File, string, error) {
 	f, err := root.Open(rel)
 	if err != nil {
 		return nil, "", err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, "", err
+	}
+	if !os.SameFile(info, finfo) || !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, "", fmt.Errorf("path %q changed concurrently during open", target)
 	}
 	return f, resolved, nil
 }
@@ -454,7 +470,7 @@ func isReviewWorktreePath(root, path string) bool {
 		return false
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
-	return len(parts) > 0 && parts[0] == reviewWorktreeDirName
+	return len(parts) > 0 && strings.EqualFold(parts[0], reviewWorktreeDirName)
 }
 
 func isWithinRoot(root, path string) bool {

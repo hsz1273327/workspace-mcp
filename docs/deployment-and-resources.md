@@ -42,7 +42,7 @@
 
 | 部署模式 | 路径映射要求 | 隔离性与运维特点 |
 | --- | --- | --- |
-| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持全部核心工具（含 `run_control_cli`、`read_media` 及 `git`/`git-lfs`/`openssh-client`/`gh`/`tea`/`python3`/`ripgrep`）及 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
+| **Docker Compose（内置 DinD Sidecar，容器化推荐）** | 宿主机任意目录 -> `/workspaces`（零路径耦合） | 一条 `docker compose up -d` 开箱支持全部核心工具（含 `git_workflow`、`forge_workflow`、`read_media` 及 `git`/`git-lfs`/`openssh-client`/`gh`/`tea`/`python3`/`ripgrep`）及 `.devcontainer`；`workspace-mcp` 本体非 root 非特权；AI 拉起的 Dev Container 关在独立 `dind` 中，与宿主机 Gitea/NAS 等其他容器彻底隔离；升级 `workspace-mcp` 不会中断运行中的 Dev Container |
 | **宿主机原生二进制 + `systemd`** | 直接使用宿主机真实路径 | 单二进制零侵入、内存开销最低、直接复用宿主机现有 Docker 镜像缓存；宿主机缺工具时直接报错，若已配置 SMTP 邮件通知则自动发送缺工具告警 |
 
 > **为什么推荐 DinD Sidecar，而不是将 `docker:dind` 作为基镜像或直接挂载宿主机 `/var/run/docker.sock`（DooD）？**
@@ -85,7 +85,7 @@ cp config.example.yaml config.yaml
    - **本地免鉴权试跑（仅显式 Opt-In，非默认）**：因为本服务面向个人机器公网暴露，**绝不会默认跳过鉴权**。若仅在纯本机调试，需手动将 `auth.local_dev_bypass` 改为 `true` 且 `server.listen_addr` 保持回环地址（`127.0.0.1:8080` / `localhost:8080`）；在 `0.0.0.0` 上开启 `local_dev_bypass: true` 会被启动校验直接拒绝。
    - `runtime.devcontainer_idle_ttl` 默认为 `"2h"`（最低 `"1h"`，设为 `"0s"` 关闭），一般保持默认即可。
 3. **配置控制面 `git` / `gh` / `tea` 实例级凭据（推荐启动配置；宿主机挂载仅作本地开发回退）**：
-   - `run_control_cli` 始终在 DevContainer 外的控制面直接以参数数组执行（不经 Shell），而 `run_bash`、`run_python` 与 `start_bg` 禁止且不会接触控制面凭据，确保 Token 与密钥严格留在控制面边界内、不暴露给 DevContainer。
+   - `git_workflow` 与 `forge_workflow` 始终在 DevContainer 外的控制面以强类型参数数组直接执行（不经 Shell），而 `run_bash`、`run_python` 与 `start_bg` 禁止且不会接触控制面凭据，确保 Token 与密钥严格留在控制面边界内、不暴露给 DevContainer。
    - **推荐方式（生产默认）：在 `config.yaml` 中配置 `credentials:` + `.env` 注入最小权限凭据**
      - 直接挂载宿主机 `~/.ssh`、`~/.config/gh`、`~/.config/tea` 等同于把宿主机控制人的全量个人身份暴露给 MCP 实例，既违背最小权限原则，也破坏“一人一实例”的多实例隔离。
      - 建议为每个 `workspace-mcp` 实例单独签发仅覆盖 `workspace.allowed_projects` 范围的 Fine-grained PAT / Gitea Token（以及可选的专用 SSH deploy key），在 `config.yaml` 中配置 `credentials:`（所有密钥仅通过 `*_env` 引用环境变量，严禁明文写入 YAML）：
@@ -118,10 +118,10 @@ cp config.example.yaml config.yaml
        ```
      - **默认隔离与防泄漏保障**：
        - 一旦配置了 `credentials.git` / `credentials.github` / `credentials.gitea`，`workspace-mcp` 会自动隔离对应的宿主机配置（`GIT_CONFIG_GLOBAL=/dev/null`、独立 `GH_CONFIG_DIR`、私有 `0700` 目录下 `0600` 权限的运行时 `tea/config.yml`、以及按主机名严格匹配的无密钥静态 `GIT_ASKPASS` 脚本），防止宿主机配置串号。
-       - 凭据同时作用于 `run_control_cli`（`git` / `gh` / `tea`）与 `clone_repo`，并自动对 CLI 输出及落盘日志中的 Token 做 `[REDACTED]` 脱敏；启动时若引用的环境变量为空或 `ssh_key_path` 不可读，服务会直接 fail-closed 拒绝启动。
+       - 凭据同时作用于 `git_workflow`（`git`）与 `forge_workflow`（`gh` / `tea`），并自动对 CLI 输出及落盘日志中的 Token 做 `[REDACTED]` 脱敏；启动时若引用的环境变量为空或 `ssh_key_path` 不可读，服务会直接 fail-closed 拒绝启动。
        - 同时可按需在 `config.yaml` 的 `execution.control_cli` 中调整 `allowlist` / `denylist` 策略。
    - **可选兼容（仅限本机单人开发）：宿主机配置挂载回退**
-     - 当 `credentials.git` / `credentials.github` / `credentials.gitea` 对应项**留空未配置**时，仍兼容通过在 `docker-compose.example.yml` 中只读挂载宿主机配置目录到 `/home/workspace/` 下供 `run_control_cli` 复用（Docker Compose 不展开 `~`，须使用显式绝对路径）：
+     - 当 `credentials.git` / `credentials.github` / `credentials.gitea` 对应项**留空未配置**时，仍兼容通过在 `docker-compose.example.yml` 中只读挂载宿主机配置目录到 `/home/workspace/` 下供 `git_workflow` 与 `forge_workflow` 复用（Docker Compose 不展开 `~`，须使用显式绝对路径）：
 
      | 工具 / 用途 | 容器内挂载目标路径 | Linux 宿主机路径 | macOS 宿主机路径 | Windows 宿主机路径（Git Bash / WSL2 / Compose） |
      | --- | --- | --- | --- | --- |
@@ -367,9 +367,9 @@ auth:
   ```bash
   docker exec workspace-mcp docker system prune -f
   ```
-- **UID / GID 写入权限与任意非 root UID 兼容**：镜像默认启用 `GIT_SAFE_DIRECTORY_WILDCARD=true`（安全加固自构建可通过 `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` 关闭），默认非 root 用户 `workspace`（UID `1000`、GID `1000`）可直接执行 `git_status` 与只读检索；若宿主机 `/srv/workspaces` 或挂载的 `.ssh` / `.config/gh` / `.config/tea` 属主为其他 UID/GID，可在 `docker-compose.example.yml` 中设置对应的 `user: "<uid>:<gid>"`（如 `user: "1000:1000"` 或 `user: "1001:1001"`）——容器启动脚本会自动检测 `id -u -n` 并在无特权（`no-new-privileges:true`）下通过 `libnss-wrapper` 生成临时 `/tmp` 账号映射，避免 `Command failed: id -u -n`。
+- **UID / GID 写入权限与任意非 root UID 兼容**：镜像默认启用 `GIT_SAFE_DIRECTORY_WILDCARD=true`（安全加固自构建可通过 `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` 关闭），默认非 root 用户 `workspace`（UID `1000`、GID `1000`）可直接执行 `git_workflow(action=status)` 与只读检索；若宿主机 `/srv/workspaces` 或挂载的 `.ssh` / `.config/gh` / `.config/tea` 属主为其他 UID/GID，可在 `docker-compose.example.yml` 中设置对应的 `user: "<uid>:<gid>"`（如 `user: "1000:1000"` 或 `user: "1001:1001"`）——容器启动脚本会自动检测 `id -u -n` 并在无特权（`no-new-privileges:true`）下通过 `libnss-wrapper` 生成临时 `/tmp` 账号映射，避免 `Command failed: id -u -n`。
 - **控制面与 DevContainer 交叉读写 UID 对齐**：控制面容器（默认 `1000:1000`）、宿主机工作区目录与项目 DevContainer 镜像的用户 UID/GID 建议保持对齐（通常统一使用 `1000:1000`，或在项目 `.devcontainer/devcontainer.json` 中开启 `"updateRemoteUserUID": true`）；若各侧非 root UID 不一致，控制面与 DevContainer 交叉修改或创建工作区文件时可能出现权限不足。
-- **同步超时与后台任务边界**：`run_bash` / `run_python` 默认同步超时为 `30s`、硬上限默认 `45s`（对齐主流 MCP 宿主单次 RPC 超时窗口，避免 `DEADLINE_EXCEEDED`）；对于预计超过 15–20s 的操作（如大仓库克隆、依赖安装、首次 `.devcontainer` 冷启动预热或构建测试），请直接使用 `start_bg` 或 `clone_repo`（设置 `background: true`）。
+- **同步超时与后台任务边界**：`run_bash` / `run_python` 默认同步超时为 `30s`、硬上限默认 `45s`（对齐主流 MCP 宿主单次 RPC 超时窗口，避免 `DEADLINE_EXCEEDED`）；对于预计超过 15–20s 的操作（如大仓库克隆、依赖安装、首次 `.devcontainer` 冷启动预热或构建测试），请直接使用 `start_bg` 或 `git_workflow(action=clone, background=true)`。
 - **`direct` 与 `devcontainer` 隔离边界**：`direct` 模式下 `run_bash` 直接在控制面宿主机/容器内执行，依赖文件系统权限而非容器边界（可访问同级工作区目录）；需要强隔离的项目请配置 `.devcontainer/devcontainer.json`（`runtime.default_mode: "auto"` 会自动路由至独立 Dev Container）。
 
 ## 5. 宿主机原生部署（systemd）
@@ -411,7 +411,7 @@ WantedBy=multi-user.target
 
 - **零依赖默认行为**：`preview.redis_url` 留空时，控制面不会连接 Redis，也不会在 MCP 中暴露 `create_preview_link` 工具。
 - **启用方式**：
-  1. 在 `config.yaml` 中配置 `preview.redis_url: "redis://valkey-preview:6379/0"`（如需密码，配合 `preview.redis_password_env: "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD"`，禁止将密码写进 URL）；`preview.public_url` 与 `preview.signing_secret_env` 留空时会自动复用 `auth.oauth.public_url` 与 `auth.oauth.builtin.signing_secret_env`。
+  1. 在 `config.yaml` 中配置 `preview.redis_url: "redis://valkey-preview:6379/0"`（如需密码，配合 `preview.redis_password_env: "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD"`，禁止将密码写进 URL）；`preview.public_url` 留空时会自动复用 `auth.oauth.public_url`；`preview.signing_secret_env` 留空时会自动生成进程级临时随机密钥（重启后旧链接失效，不再复用 OAuth 密钥；若显式配置该环境变量名但值为空，服务会 fail-closed 拒绝启动）。
   2. 使用 `docker compose -f docker-compose.example.yml --profile preview up -d` 启动纯内存 `valkey/valkey:8-alpine` Sidecar（默认 `--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`，自动限容与 LRU 淘汰，零磁盘持久化）。
 - **DevContainer `/tmp` 无侵入提取**：Agent 可在容器内把调试产物直接写到 `/tmp/demo.mp3`，无需修改 `.devcontainer/devcontainer.json` 或新增任何挂载点；需要给用户试听/评审时调用 `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` 即可按需拉取并签发短期 HTTPS 预览链接。
 ### 可插拔外挂子代理（`pi`：`review_code`、`dispatch_subagent` 与可选 `POST /v1/review`）
@@ -420,7 +420,7 @@ WantedBy=multi-user.target
 
 - **两种运行模式（`subagent.runtime`）**：
   - `runtime: "docker"`（容器化推荐）：由 `workspace-mcp` 按需在现有 `dind` Sidecar 中拉起加固容器（`review` 使用一次性 `--read-only` 单仓只读容器，`dispatch` 按仓库隔离容器并以 `subagent.container.name_prefix` 命名），关闭或空闲时自动清理。
-  - `runtime: "direct"`（宿主机原生部署）：直接调用宿主机已安装的 `pi` 可执行文件（`binary: "pi"`）。注意：`direct` 模式直接在控制面执行 `pi` 且不套用 Linux Landlock 沙箱，同时进程环境持有已配置的 LLM API Key；仅适用于单人可信本机环境，生产或多客户端部署请使用 `runtime: "docker"`。
+  - `runtime: "direct"`（宿主机原生部署）：直接调用宿主机已安装的 `pi` 可执行文件（`binary: "pi"`）。在 Linux 宿主机上会强制套用 fail-closed 的 Linux Landlock 文件系统沙箱（`review` 为目标仓只读，`dispatch` 仅放行目标仓或角色白名单路径，并隔离临时 `HOME`）；但在非 Linux 宿主机上无内核级 Landlock 约束，且进程环境仍持有已配置的 LLM API Key，生产或多客户端部署仍推荐使用 `runtime: "docker"`。
 - **凭据与隔离边界**：
   - 仅通过 `subagent.api_key_envs`（如 `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`）向子代理注入目标模型 API Key，并强制剥离 `GH_TOKEN`/`GITEA_TOKEN` 等控制面 Forge 凭据；所有 Prompt 经 `stdin` 传递，避免进程命令行泄漏。
   - 多客户端 RBAC 下 `review_code` 与 `dispatch_subagent` **默认拒绝**，需按客户端分别显式开启 `allow_subagent_review: true`（只读）与 `allow_subagent_dispatch: true`（写入型，计入单实例写者上限，不可与 `reviewer` 角色组合）。
@@ -441,7 +441,7 @@ WantedBy=multi-user.target
 |---|---|---|
 | `msg` | string | 固定为 `"mcp tool call"` |
 | `client_id` | string | 内置 OAuth 鉴权客户端 ID（Cloudflare Access / 外部 IdP / 本地开发绕过模式为空字符串） |
-| `tool_name` | string | 调用的 MCP 工具名（如 `read_file`、`run_bash`、`run_control_cli`） |
+| `tool_name` | string | 调用的 MCP 工具名（如 `read_file`、`run_bash`、`git_workflow`、`forge_workflow`） |
 | `project` | string | 解析后的规范仓库 ID（`<host>/<owner>/<repo>`，仅在适用时出现，例如 `list_workspaces` 等全局工具不输出此字段） |
 | `status` | string | 调用结果：`ok`（成功）、`denied`（被 RBAC 拒绝）或 `error`（执行/参数报错） |
 | `duration_ms` | integer | 本次工具调用耗时（毫秒） |

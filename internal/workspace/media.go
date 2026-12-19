@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -69,6 +70,10 @@ func ValidateAudioBytes(label string, data []byte) (string, error) {
 	if int64(len(data)) > MaxReadAudioBytes {
 		return "", fmt.Errorf("audio file %q exceeds maximum readable size of %d bytes", label, MaxReadAudioBytes)
 	}
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(label))) {
+	case ".m4v", ".mov", ".mkv", ".avi", ".wmv", ".flv":
+		return "", fmt.Errorf("file %q has unsupported video extension (read_media supports images and audio only)", label)
+	}
 	mimeType := detectAudioMIME(data)
 	if mimeType == "" {
 		return "", fmt.Errorf("file %q has unsupported audio format (supported: WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM)", label)
@@ -89,20 +94,30 @@ func detectAudioMIME(data []byte) string {
 	if len(data) >= 4 && bytes.Equal(data[0:4], []byte("fLaC")) {
 		return "audio/flac"
 	}
-	// WebM / Matroska EBML header
+	// WebM EBML header (reject Matroska video containers and WebM files containing video tracks)
 	if len(data) >= 4 && data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3 {
-		return "audio/webm"
+		if !isEBMLVideoContainer(data) {
+			return "audio/webm"
+		}
+		return ""
 	}
 	// MP3 with ID3v2 tag
 	if len(data) >= 3 && bytes.Equal(data[0:3], []byte("ID3")) {
 		return "audio/mpeg"
 	}
-	// M4A / MP4 audio (ISO BMFF ftyp box)
+	// M4A / MP4 audio (ISO BMFF ftyp box; reject containers carrying video tracks)
 	if len(data) >= 12 && bytes.Equal(data[4:8], []byte("ftyp")) {
+		if hasISOBMFFHandler(data, "vide") {
+			return ""
+		}
 		brand := string(data[8:12])
 		switch brand {
-		case "M4A ", "M4B ", "mp41", "mp42", "isom", "dash":
+		case "M4A ", "M4B ":
 			return "audio/mp4"
+		case "mp41", "mp42", "isom", "dash":
+			if hasISOBMFFHandler(data, "soun") || hasISOBMFFCompatibleAudioBrand(data) {
+				return "audio/mp4"
+			}
 		}
 	}
 	// AAC ADTS frame sync: 12-bit 0xFFF syncword + layer bits == 00
@@ -246,4 +261,73 @@ func (s *Service) ReadAudio(target string) (*ReadAudioResult, error) {
 		SizeBytes: int64(len(data)),
 		Data:      data,
 	}, nil
+}
+
+func isEBMLVideoContainer(data []byte) bool {
+	// Inspect a bounded prefix for Matroska DocType or WebM/Matroska video track/codec markers.
+	probe := data
+	if len(probe) > 65536 {
+		probe = probe[:65536]
+	}
+	headerPrefix := probe
+	if len(headerPrefix) > 256 {
+		headerPrefix = headerPrefix[:256]
+	}
+	if bytes.Contains(headerPrefix, []byte("matroska")) {
+		return true
+	}
+	// EBML TrackType element: ID 0x83, size 0x81 (1 byte), value 0x01 (video).
+	if bytes.Contains(probe, []byte{0x83, 0x81, 0x01}) {
+		return true
+	}
+	for _, codec := range [][]byte{
+		[]byte("V_VP8"),
+		[]byte("V_VP9"),
+		[]byte("V_AV1"),
+		[]byte("V_MPEG4"),
+		[]byte("V_MS/VFW"),
+		[]byte("V_THEORA"),
+	} {
+		if bytes.Contains(probe, codec) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasISOBMFFHandler(data []byte, handlerType string) bool {
+	if len(handlerType) != 4 {
+		return false
+	}
+	needle := []byte("hdlr")
+	target := []byte(handlerType)
+	search := data
+	for {
+		idx := bytes.Index(search, needle)
+		if idx < 0 {
+			return false
+		}
+		// ISO BMFF hdlr box payload: "hdlr" (4) + version/flags (4) + pre_defined (4) + handler_type (4).
+		if idx+16 <= len(search) && bytes.Equal(search[idx+12:idx+16], target) {
+			return true
+		}
+		search = search[idx+4:]
+	}
+}
+
+func hasISOBMFFCompatibleAudioBrand(data []byte) bool {
+	if len(data) < 16 {
+		return false
+	}
+	boxSize := int(data[0])<<24 | int(data[1])<<16 | int(data[2])<<8 | int(data[3])
+	if boxSize < 16 || boxSize > len(data) || boxSize > 1024 {
+		return false
+	}
+	for off := 16; off+4 <= boxSize; off += 4 {
+		compat := string(data[off : off+4])
+		if compat == "M4A " || compat == "M4B " {
+			return true
+		}
+	}
+	return false
 }

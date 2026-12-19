@@ -63,20 +63,22 @@ type LandlockPythonRequest struct {
 // LandlockCommandRequest describes a single control-plane DirectExecutor command
 // invocation (such as python3 or bash) to run under Linux Landlock confinement.
 type LandlockCommandRequest struct {
-	Config       SandboxConfig
-	RepoRoot     string
-	WorkDir      string
-	TempDir      string
-	Command      string
-	ReadOnlyRepo bool
-	Args         []string
-	Env          []string
+	Config         SandboxConfig
+	RepoRoot       string
+	WorkDir        string
+	TempDir        string
+	Command        string
+	ReadOnlyRepo   bool
+	DisallowRWExec bool
+	Args           []string
+	Env            []string
 }
 
 type landlockExecSpec struct {
 	TargetBinary    string   `json:"target_binary"`
 	RWPaths         []string `json:"rw_paths"`
 	OptionalRWPaths []string `json:"optional_rw_paths,omitempty"`
+	ROPaths         []string `json:"ro_paths,omitempty"`
 	ROExecPaths     []string `json:"ro_exec_paths"`
 	DevRWFiles      []string `json:"dev_rw_files"`
 	AllowRWExec     bool     `json:"allow_rw_exec,omitempty"`

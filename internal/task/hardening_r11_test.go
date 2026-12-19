@@ -11,65 +11,6 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
-func TestControlCLIPolicy_GitLongFlagAbbreviationsBlocked(t *testing.T) {
-	pol := compileControlCLIPolicy(DefaultControlCLIPolicy())
-
-	blockedCases := [][]string{
-		{"fetch", "origin", "--upl=/tmp/evil"},
-		{"fetch", "origin", "--upload-=/tmp/evil"},
-		{"fetch", "origin", "--u=/tmp/evil"},
-		{"push", "origin", "--rece=/tmp/evil"},
-		{"push", "origin", "--rec", "/tmp/evil"},
-		{"rebase", "--ex=id", "main"},
-		{"diff", "--no-in", "/etc/passwd", "/dev/null"},
-		{"diff", "--out=/tmp/pwn"},
-		{"grep", "--open-files", "secret"},
-		{"diff", "--ext-d"},
-		{"--git-d=/tmp/repo", "status"},
-		{"--work-t=/tmp", "status"},
-	}
-	for _, args := range blockedCases {
-		if err := pol.validateGitArgs(args); err == nil {
-			t.Fatalf("expected git args %v to be blocked, got nil", args)
-		}
-	}
-
-	allowedCases := [][]string{
-		{"log", "--graph", "--oneline", "--grep=fix", "--stat", "--no-merges"},
-		{"status", "--short", "--untracked-files=all"},
-		{"push", "--set-upstream", "origin", "main"},
-		{"diff", "--cached", "--word-diff"},
-		{"log", "--", "--upl=/tmp/literal-filename"},
-	}
-	for _, args := range allowedCases {
-		if err := pol.validateGitArgs(args); err != nil {
-			t.Fatalf("expected safe git args %v to be allowed, got: %v", args, err)
-		}
-	}
-}
-
-func TestControlCLIPolicy_ExtraDeniedShortAndLongFlagsAfterSubcommand(t *testing.T) {
-	base := DefaultControlCLIPolicy()
-	base.ExtraDeniedGitFlags = []string{"-G", "--custom-danger"}
-	pol := compileControlCLIPolicy(base)
-
-	for _, args := range [][]string{
-		{"log", "-G", "secret"},
-		{"log", "-Gsecret"},
-		{"log", "--custom-danger"},
-		{"log", "--custom-d=1"},
-	} {
-		if err := pol.validateGitArgs(args); err == nil {
-			t.Fatalf("expected extra denied git args %v to be blocked, got nil", args)
-		}
-	}
-
-	// After `--`, literals matching denied flags must still be allowed.
-	if err := pol.validateGitArgs([]string{"log", "--", "-G", "--custom-d"}); err != nil {
-		t.Fatalf("expected args after -- to be allowed, got: %v", err)
-	}
-}
-
 func TestReserveSyncSlot_BlocksConcurrentSyncAndBGTasks(t *testing.T) {
 	wsRoot := t.TempDir()
 	repoRoot := filepath.Join(wsRoot, "github.com", "org", "repo")

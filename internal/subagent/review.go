@@ -101,15 +101,16 @@ type GitCommandHelper interface {
 
 // ReviewPrepareOptions describes which repository and ref range to prepare for code review.
 type ReviewPrepareOptions struct {
-	Mode     string // "diff" (default) or "full"
-	Project  string
-	RepoRoot string
-	BaseRef  string
-	HeadRef  string
-	Paths    []string
-	Focus    string
-	Fetch    bool
-	Git      GitCommandHelper
+	Mode             string // "diff" (default) or "full"
+	Project          string
+	RepoRoot         string
+	BaseRef          string
+	HeadRef          string
+	Paths            []string
+	Focus            string
+	Fetch            bool
+	Git              GitCommandHelper
+	RegisterWorktree func(dir string) func()
 }
 
 // PreparedReview holds the isolated review working directory (or current repo working tree),
@@ -170,11 +171,14 @@ func ValidateReviewPaths(paths []string) ([]string, error) {
 		if p == "" {
 			continue
 		}
-		if strings.HasPrefix(p, "-") || filepath.IsAbs(p) || strings.ContainsAny(p, "\r\n\x00") {
+		//Why: Reject leading ':' because git still interprets pathspec magic
+		// (e.g. ":/", ":(top,...)", ":(glob)**") after "--", which would let callers
+		// broaden or reinterpret the requested repository-relative review scope.
+		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || filepath.IsAbs(p) || strings.ContainsAny(p, "\r\n\x00") {
 			return nil, fmt.Errorf("invalid review path %q", raw)
 		}
 		cleaned := filepath.ToSlash(filepath.Clean(p))
-		if cleaned == ".." || strings.HasPrefix(cleaned, "../") || cleaned == "." {
+		if cleaned == ".." || strings.HasPrefix(cleaned, "../") || cleaned == "." || strings.HasPrefix(cleaned, ":") {
 			return nil, fmt.Errorf("invalid review path %q", raw)
 		}
 		out = append(out, cleaned)
@@ -221,6 +225,19 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	fetchedSHAs := make(map[string]string, 2)
 	// Optionally fetch requested refs from origin so CI/PR reviews see the latest remote commits.
 	if opts.Fetch {
+		//Why: Validate configured git remotes against the canonical project before fetching so a
+		// tampered .git/config cannot redirect review fetch to an unauthorized repo or host.
+		if remoteValidator, ok := opts.Git.(interface {
+			ValidateGitRemotesForProject(workDir, project string) error
+		}); ok {
+			targetProject := strings.TrimSpace(opts.Project)
+			if targetProject == "" {
+				targetProject = e.canonicalProjectForDir(repoRoot)
+			}
+			if err := remoteValidator.ValidateGitRemotesForProject(repoRoot, targetProject); err != nil {
+				return nil, fmt.Errorf("validate git remotes before review fetch: %w", err)
+			}
+		}
 		for _, rawRef := range []string{baseRef, headRef} {
 			if rawRef == "" || strings.EqualFold(rawRef, "HEAD") {
 				continue
@@ -282,8 +299,15 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 			return nil, fmt.Errorf("create review worktree base dir: %w", err)
 		}
 		wtDir := filepath.Join(wtBase, fmt.Sprintf("rev-%d-%d", e.runSeq.Add(1), time.Now().UnixNano()))
+		var unregWT func()
+		if opts.RegisterWorktree != nil {
+			unregWT = opts.RegisterWorktree(wtDir)
+		}
 		if _, err := e.runGit(prepCtx, repoRoot, opts.Git, "worktree", "add", "--detach", wtDir, resolvedHead); err != nil {
 			_ = os.RemoveAll(wtDir)
+			if unregWT != nil {
+				unregWT()
+			}
 			return nil, fmt.Errorf("create isolated review worktree for %q: %w", headRef, err)
 		}
 		reviewWorkDir = wtDir
@@ -294,8 +318,13 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 			cleanupOnce.Do(func() {
 				rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer rmCancel()
-				_, _ = e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "remove", "--force", wtDir)
-				_ = os.RemoveAll(wtDir)
+				if _, rmErr := e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "remove", "--force", wtDir); rmErr != nil {
+					_ = os.RemoveAll(wtDir)
+					_, _ = e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "prune")
+				}
+				if unregWT != nil {
+					unregWT()
+				}
 			})
 		}
 	}
@@ -701,16 +730,94 @@ func (e *Engine) gitRefExists(ctx context.Context, repoRoot string, gitHelper Gi
 	return err == nil
 }
 
+func (e *Engine) canonicalProjectForDir(dir string) string {
+	if e == nil || e.workspaceRoot == "" || dir == "" {
+		return ""
+	}
+	baseDir := dir
+	if parentRepo := linkedWorktreeMainRepo(dir); parentRepo != "" {
+		baseDir = parentRepo
+	}
+	rel, err := filepath.Rel(filepath.Clean(e.workspaceRoot), filepath.Clean(baseDir))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[0] + "/" + parts[1] + "/" + parts[2]
+}
+
+func isRemoteGitSubcommand(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := strings.TrimSpace(args[i])
+		if a == "" {
+			continue
+		}
+		if a == "--" {
+			return false
+		}
+		if strings.HasPrefix(a, "-") {
+			if a == "-c" || a == "-C" || a == "--git-dir" || a == "--work-tree" || a == "--namespace" {
+				i++
+			}
+			continue
+		}
+		switch strings.ToLower(a) {
+		case "fetch", "ls-remote", "pull", "push", "clone":
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHelper, args ...string) (string, error) {
 	if err := security.ValidateRepoGitConfig(dir); err != nil {
 		return "", err
+	}
+	if gitHelper != nil && isRemoteGitSubcommand(args) {
+		if remoteValidator, ok := gitHelper.(interface {
+			ValidateGitRemotesForProject(workDir, project string) error
+		}); ok {
+			baseDir := dir
+			if parentRepo := linkedWorktreeMainRepo(dir); parentRepo != "" {
+				baseDir = parentRepo
+			}
+			if project := e.canonicalProjectForDir(baseDir); project != "" {
+				if err := remoteValidator.ValidateGitRemotesForProject(baseDir, project); err != nil {
+					return "", err
+				}
+			}
+		}
 	}
 	baseEnv := e.output.FilterEnv(os.Environ())
 	safeSubArgs := security.InjectNoExtDiff(args)
 	finalArgs := safeSubArgs
 	cmdEnv := baseEnv
 	if gitHelper != nil {
-		cmdEnv, finalArgs = gitHelper.PrepareGitCommand(baseEnv, safeSubArgs)
+		if hostHelper, ok := gitHelper.(interface {
+			PrepareGitCommandForHost(host string, baseEnv []string, args []string) ([]string, []string)
+		}); ok {
+			host := ""
+			baseDir := dir
+			if parentRepo := linkedWorktreeMainRepo(dir); parentRepo != "" {
+				baseDir = parentRepo
+			}
+			if e.workspaceRoot != "" && baseDir != "" {
+				if rel, err := filepath.Rel(filepath.Clean(e.workspaceRoot), filepath.Clean(baseDir)); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					parts := strings.Split(filepath.ToSlash(rel), "/")
+					if len(parts) >= 3 {
+						host = parts[0]
+					}
+				}
+			}
+			cmdEnv, finalArgs = hostHelper.PrepareGitCommandForHost(host, baseEnv, safeSubArgs)
+		} else {
+			cmdEnv, finalArgs = gitHelper.PrepareGitCommand(baseEnv, safeSubArgs)
+		}
 	}
 	// Prepend hardened control-plane git flags and scope safe.directory to dir (plus parent repo if linked worktree).
 	withSafe := make([]string, 0, len(finalArgs)+20)
@@ -725,7 +832,10 @@ func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHel
 
 	cmd := exec.CommandContext(ctx, "git", withSafe...)
 	cmd.Dir = dir
-	cmd.Env = cmdEnv
+	//Why: Prevent interactive credential prompts and isolate git + remote-helper children
+	// in their own process group with bounded WaitDelay so timeouts never hang on open pipes.
+	cmd.Env = mergeEnvPairs(cmdEnv, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat")
+	configureCmdGroup(cmd)
 
 	const maxReviewGitOutputBytes = 4 * 1024 * 1024
 	outBuf := &reviewBoundedBuffer{limit: maxReviewGitOutputBytes}

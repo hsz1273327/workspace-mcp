@@ -1,444 +1,180 @@
 package task
 
 import (
-	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
-// ControlCLIPolicyMode selects whether run_control_cli git global flags default to allowlist or denylist.
+// ControlCLIPolicyMode is retained for backward-compatible YAML configuration loading.
 type ControlCLIPolicyMode string
 
 const (
-	// ControlCLIPolicyAllowlist (default) only permits explicitly allowlisted safe global git flags
-	// before the subcommand while still enforcing all mandatory and user-configured denylists.
 	ControlCLIPolicyAllowlist ControlCLIPolicyMode = "allowlist"
-	// ControlCLIPolicyDenylist permits non-denied global git flags while still strictly enforcing
-	// all built-in mandatory denylists plus user-configured extra denylists.
-	ControlCLIPolicyDenylist ControlCLIPolicyMode = "denylist"
+	ControlCLIPolicyDenylist  ControlCLIPolicyMode = "denylist"
 )
 
-// ControlCLIPolicy configures user-customizable allowlist/denylist rules for RunControlCLI.
-// Built-in mandatory denylist entries are non-removable and always take precedence over
-// user allowlists or policy mode settings.
-// DefaultAllowedGitSubcommands is the default set of standard safe git subcommands
-// permitted in allowlist mode, blocking arbitrary repo-local .git/config aliases.
-var DefaultAllowedGitSubcommands = []string{
-	"status", "diff", "log", "show", "fetch", "pull", "push",
-	"branch", "checkout", "switch", "add", "commit", "tag",
-	"merge", "rebase", "rev-parse", "rev-list", "remote",
-	"ls-remote", "ls-files", "stash", "reset", "restore",
-	"cherry-pick", "describe", "shortlog",
-	"blame", "grep", "rm", "mv", "clean", "revert",
-	"diff-tree", "diff-index", "diff-files", "merge-base",
-}
-
+// ControlCLIPolicy configures control-plane workflow policies (GitCommitPolicy and
+// ForgeWorkflow). Legacy free-form CLI allowlist/denylist fields are retained on the
+// struct only for backward-compatible config deserialization after retiring run_control_cli.
+//
+// Why: Control-plane Git, GitHub (gh), and Gitea (tea) operations are now exposed solely
+// through the strongly-typed git_workflow and forge_workflow tools, eliminating heuristic
+// raw-argument parsing.
 type ControlCLIPolicy struct {
 	PolicyMode                ControlCLIPolicyMode
 	AllowedCLIs               []string
 	AllowedGitGlobalFlags     []string
 	AllowedGitSubcommands     []string
+	AllowedGHSubcommands      []string
+	AllowedTeaSubcommands     []string
 	ExtraDeniedGitFlags       []string
 	ExtraDeniedGitSubcommands []string
 	GitCommitPolicy           GitCommitPolicy
 	ForgeWorkflow             ForgeWorkflowPolicy
 }
 
-// DefaultControlCLIPolicy returns the secure default allowlist policy.
+// DefaultControlCLIPolicy returns the default control-plane workflow policy.
 func DefaultControlCLIPolicy() ControlCLIPolicy {
 	return ControlCLIPolicy{
-		PolicyMode:            ControlCLIPolicyAllowlist,
-		AllowedCLIs:           []string{"gh", "tea", "git"},
-		AllowedGitGlobalFlags: []string{"--no-pager", "-P", "--version", "-v", "--help", "-h"},
-		AllowedGitSubcommands: append([]string(nil), DefaultAllowedGitSubcommands...),
+		PolicyMode: ControlCLIPolicyAllowlist,
 	}
 }
 
 type compiledControlCLIPolicy struct {
-	mode                  ControlCLIPolicyMode
-	allowedCLIs           map[string]struct{}
-	allowedGitGlobalFlags map[string]struct{}
-	allowedGitSubcommands map[string]struct{}
-	extraDeniedGitFlags   []string
-	deniedGitSubcommands  map[string]struct{}
-	gitCommitPolicy       GitCommitPolicy
-	forgeWorkflow         ForgeWorkflowPolicy
+	gitCommitPolicy GitCommitPolicy
+	forgeWorkflow   ForgeWorkflowPolicy
 }
-
-// Immutable built-in denylist entries that can never be removed by user configuration.
-var (
-	mandatoryDeniedGitLongFlags = []string{
-		"--git-dir", "--work-tree", "--config-env", "--exec-path", "--ext-diff",
-		"--upload-pack", "--receive-pack", "--exec",
-		"--open-files-in-pager", "--no-index", "--output",
-		"--template", "--separate-git-dir",
-		"--namespace", "--super-prefix", "--attr-source", "--list-cmds",
-	}
-	mandatoryDeniedGitShortFlags = []string{"-C", "-c"}
-	mandatoryDeniedGitSubcmds    = []string{"config", "difftool", "mergetool"}
-	mandatoryDeniedGHSubcmds     = map[string]string{
-		"extension": "gh extension can install or execute arbitrary host binaries",
-		"ext":       "gh ext can install or execute arbitrary host binaries",
-		"alias":     "gh alias can define or execute arbitrary shell commands",
-		"config":    "gh config can mutate host gh settings such as editor or pager",
-		"codespace": "gh codespace can open remote execution sessions",
-		"cs":        "gh cs can open remote execution sessions",
-	}
-	mandatoryDeniedTeaSubcmds = map[string]string{
-		"login":           "tea login can inspect or mutate host Gitea credentials",
-		"logins":          "tea logins can inspect or mutate host Gitea credentials",
-		"open":            "tea open attempts to launch an external host browser",
-		"shellcompletion": "tea shellcompletion is unnecessary on the control plane",
-	}
-)
 
 func compileControlCLIPolicy(p ControlCLIPolicy) *compiledControlCLIPolicy {
-	def := DefaultControlCLIPolicy()
-
-	mode := p.PolicyMode
-	if mode != ControlCLIPolicyAllowlist && mode != ControlCLIPolicyDenylist {
-		mode = def.PolicyMode
-	}
-
-	rawCLIs := p.AllowedCLIs
-	if len(rawCLIs) == 0 {
-		rawCLIs = def.AllowedCLIs
-	}
-	allowedCLIs := make(map[string]struct{}, len(rawCLIs))
-	for _, c := range rawCLIs {
-		if trimmed := strings.TrimSpace(c); trimmed != "" {
-			allowedCLIs[trimmed] = struct{}{}
-		}
-	}
-
-	rawFlags := p.AllowedGitGlobalFlags
-	if len(rawFlags) == 0 {
-		rawFlags = def.AllowedGitGlobalFlags
-	}
-	allowedFlags := make(map[string]struct{}, len(rawFlags))
-	for _, f := range rawFlags {
-		if trimmed := strings.TrimSpace(f); trimmed != "" {
-			allowedFlags[trimmed] = struct{}{}
-		}
-	}
-
-	extraDeniedFlags := make([]string, 0, len(p.ExtraDeniedGitFlags))
-	for _, f := range p.ExtraDeniedGitFlags {
-		if trimmed := strings.TrimSpace(f); trimmed != "" {
-			extraDeniedFlags = append(extraDeniedFlags, trimmed)
-		}
-	}
-
-	rawSubcmds := p.AllowedGitSubcommands
-	if len(rawSubcmds) == 0 {
-		rawSubcmds = def.AllowedGitSubcommands
-	}
-	allowedSubcmds := make(map[string]struct{}, len(rawSubcmds))
-	for _, sc := range rawSubcmds {
-		if trimmed := strings.ToLower(strings.TrimSpace(sc)); trimmed != "" {
-			allowedSubcmds[trimmed] = struct{}{}
-		}
-	}
-
-	deniedSubcmds := make(map[string]struct{}, len(mandatoryDeniedGitSubcmds)+len(p.ExtraDeniedGitSubcommands))
-	for _, sc := range mandatoryDeniedGitSubcmds {
-		deniedSubcmds[sc] = struct{}{}
-	}
-	for _, sc := range p.ExtraDeniedGitSubcommands {
-		if trimmed := strings.ToLower(strings.TrimSpace(sc)); trimmed != "" {
-			deniedSubcmds[trimmed] = struct{}{}
-		}
-	}
-
 	return &compiledControlCLIPolicy{
-		mode:                  mode,
-		allowedCLIs:           allowedCLIs,
-		allowedGitGlobalFlags: allowedFlags,
-		allowedGitSubcommands: allowedSubcmds,
-		extraDeniedGitFlags:   extraDeniedFlags,
-		deniedGitSubcommands:  deniedSubcmds,
-		gitCommitPolicy:       p.GitCommitPolicy,
-		forgeWorkflow:         p.ForgeWorkflow,
+		gitCommitPolicy: p.GitCommitPolicy,
+		forgeWorkflow:   p.ForgeWorkflow,
 	}
 }
 
-func (p *compiledControlCLIPolicy) isCLIAllowed(cli string) bool {
-	_, ok := p.allowedCLIs[cli]
-	return ok
+// isOutsideWorkspaceFilePathInDir reports whether raw is an absolute path, home-relative
+// path, parent-traversal path, or symlink escaping workDir.
+func isOutsideWorkspaceFilePathInDir(raw, workDir string) (bool, string) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return false, ""
+	}
+	if v == "-" {
+		return true, "must not be '-'"
+	}
+	if filepath.IsAbs(v) || strings.HasPrefix(v, "~") {
+		return true, "must be a relative path inside the repository workspace"
+	}
+	//Why: Reject any raw '..' segment before filepath.Clean so paths like 'symlink/../target'
+	// cannot pass lexical validation and then traverse a symlink differently in Git.
+	for _, seg := range strings.FieldsFunc(v, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true, "must not contain '..' parent traversal segments"
+		}
+	}
+	clean := filepath.Clean(v)
+	slashed := filepath.ToSlash(clean)
+	if slashed == ".." || strings.HasPrefix(slashed, "../") {
+		return true, "must not escape the repository workspace"
+	}
+	if workDir == "" {
+		return false, ""
+	}
+	rootDir := filepath.Clean(workDir)
+	if resolved, err := filepath.EvalSymlinks(rootDir); err == nil {
+		rootDir = resolved
+	}
+	if slashed != "." {
+		parts := strings.Split(slashed, "/")
+		cur := rootDir
+		for _, part := range parts {
+			if part == "" || part == "." {
+				continue
+			}
+			cur = filepath.Join(cur, part)
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				if os.IsNotExist(err) {
+					break
+				}
+				return true, "could not verify path containment"
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return true, "must not traverse or target symlinks"
+			}
+		}
+	}
+	rel, err := filepath.Rel(rootDir, filepath.Join(rootDir, clean))
+	if err != nil {
+		return true, "could not verify path containment"
+	}
+	relSlashed := filepath.ToSlash(rel)
+	if relSlashed == ".." || strings.HasPrefix(relSlashed, "../") {
+		return true, "must not escape the repository workspace"
+	}
+	return false, ""
 }
 
-func (p *compiledControlCLIPolicy) validateGitArgs(args []string) error {
-	beforeSubcommand := true
-	activeSubcmd := ""
-	for _, arg := range args {
-		if arg == "--" {
-			if beforeSubcommand {
-				return errors.New("git flag -- before subcommand is not allowed in run_control_cli")
-			}
-			break
-		}
+func buildProjectGitScopePolicy(expectedHost string, creds *ControlCredentials) cloneHostPolicy {
+	var insecureHosts []string
+	if creds != nil {
+		insecureHosts = creds.InsecureGitHosts()
+	}
+	allowLoopback := isLoopbackCloneHost(hostWithoutPort(expectedHost))
+	return newCloneHostPolicy([]string{expectedHost}, insecureHosts, allowLoopback)
+}
 
-		// 1. Mandatory built-in long flags (and unambiguous Git parse-options
-		// prefix abbreviations such as `--upl=...` for `--upload-pack`) are
-		// ALWAYS blocked anywhere before `--`.
-		for _, denied := range mandatoryDeniedGitLongFlags {
-			if matchesDeniedLongFlag(arg, denied) {
-				return fmt.Errorf("git flag %s is permanently denied in run_control_cli (pass target repository via work_dir instead or use run_bash for non-control-plane git commands)", denied)
-			}
+func validateGitRemoteURLMatchesProject(rawURL, project, expectedHost, expectedSlug string, policy cloneHostPolicy) error {
+	urlHost, urlOwner, urlRepo, _, err := parseCanonicalCloneURLWithPolicy(rawURL, policy)
+	if err != nil {
+		return fmt.Errorf("blocked unparseable, insecure, or cross-project git remote URL %q for project %q", rawURL, project)
+	}
+	urlSlug := strings.ToLower(urlOwner + "/" + urlRepo)
+	//Why: parseCanonicalCloneURLWithPolicy strips ports from urlHost; when expectedHost
+	// explicitly includes a port (e.g. gitea.internal:3000), compare against host:port.
+	hostMatched := strings.ToLower(urlHost) == expectedHost
+	if !hostMatched && hostWithoutPort(expectedHost) != expectedHost {
+		if fullHost := extractGitRemoteHostPort(rawURL); fullHost != "" {
+			hostMatched = strings.EqualFold(fullHost, expectedHost)
 		}
-
-		if !beforeSubcommand {
-			if activeSubcmd == "rebase" && hasRebaseExecShortFlag(arg) {
-				return errors.New("git rebase flag -x (--exec) is permanently denied in run_control_cli")
-			}
-			if activeSubcmd == "grep" && hasGrepOpenFilesShortFlag(arg) {
-				return errors.New("git grep flag -O (--open-files-in-pager) is permanently denied in run_control_cli")
-			}
-			// Also enforce all user-added flag denials (both long flags, including
-			// prefix abbreviations, and short flags) anywhere before `--`.
-			for _, denied := range p.extraDeniedGitFlags {
-				if matchesFlag(arg, denied) {
-					return fmt.Errorf("git flag %s is denied by execution.control_cli policy in run_control_cli", denied)
-				}
-			}
-			continue
-		}
-
-		// 2. Mandatory built-in short prefix flags (-C, -c) are ALWAYS blocked before subcommand.
-		for _, denied := range mandatoryDeniedGitShortFlags {
-			if strings.HasPrefix(arg, denied) {
-				return fmt.Errorf("git flag %s is permanently denied in run_control_cli (pass target repository via work_dir instead or use run_bash for non-control-plane git commands)", denied)
-			}
-		}
-
-		// 3. User-appended extra denied flags are ALWAYS blocked before subcommand.
-		for _, denied := range p.extraDeniedGitFlags {
-			if matchesFlag(arg, denied) {
-				return fmt.Errorf("git flag %s is denied by execution.control_cli policy in run_control_cli", denied)
-			}
-		}
-
-		if strings.HasPrefix(arg, "-") {
-			// 4. In default allowlist mode, only explicitly allowlisted safe global flags are permitted.
-			if p.mode == ControlCLIPolicyAllowlist {
-				if _, ok := p.allowedGitGlobalFlags[arg]; !ok {
-					return fmt.Errorf("git global flag %q is not permitted by execution.control_cli policy (default allowlist mode permits only safe flags such as --no-pager/--version/--help; adjust execution.control_cli in config if needed)", arg)
-				}
-			}
-			continue
-		}
-
-		// First non-flag token is the git subcommand: enforce mandatory + user-appended denylist first,
-		// then enforce subcommand allowlist in default allowlist mode (blocking arbitrary .git/config aliases).
-		subcmd := strings.ToLower(arg)
-		if _, denied := p.deniedGitSubcommands[subcmd]; denied {
-			return fmt.Errorf("git subcommand %q is not allowed in run_control_cli (git config is permanently blocked; other blocked subcommands can be reviewed against execution.control_cli)", arg)
-		}
-		if p.mode == ControlCLIPolicyAllowlist {
-			if _, ok := p.allowedGitSubcommands[subcmd]; !ok {
-				return fmt.Errorf("git subcommand %q is not permitted by execution.control_cli allowlist (configure execution.control_cli.allowed_git_subcommands if needed)", arg)
-			}
-		}
-		activeSubcmd = subcmd
-		beforeSubcommand = false
+	}
+	if !hostMatched || urlSlug != expectedSlug {
+		return fmt.Errorf("blocked cross-repository git remote URL %q for project %q: run inside the target repository work_dir instead", rawURL, project)
 	}
 	return nil
 }
 
-// hasRebaseExecShortFlag reports whether arg is `-x` (or a bundled short flag
-// containing `-x`, such as `-ix`) for `git rebase`, while avoiding false positives
-// on value-taking short flags such as `-Xsubtree=prefix`.
-func hasRebaseExecShortFlag(arg string) bool {
-	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
-		return false
+// validateRepoRemotesMatchProject verifies that every configured remote URL/pushurl in
+// workDir's .git/config belongs to the resolved canonical project (<host>/<owner>/<repo>).
+//
+// Why: Both git remote sync (`fetch`/`pull`/`push`) and forge CLIs (`gh`/`tea`) read
+// `.git/config` remotes to determine the target repository; validating all configured
+// remotes fail-closed prevents a repo-scoped client from tampering with `.git/config`
+// to reach another repository with control-plane credentials.
+func validateRepoRemotesMatchProject(workDir, project string, creds *ControlCredentials) error {
+	if strings.TrimSpace(workDir) == "" {
+		return fmt.Errorf("blocked control-plane operation: empty working directory for project %q", project)
 	}
-	for _, ch := range arg[1:] {
-		switch ch {
-		case 'x':
-			return true
-		case 'X', 's', 'S', 'C':
-			// These short flags consume the remainder of the token as their argument.
-			return false
-		}
+	expectedHost, owner, repo, splitErr := splitHostOwnerRepo(project)
+	if splitErr != nil {
+		return fmt.Errorf("blocked control-plane operation: invalid canonical project %q: %w", project, splitErr)
 	}
-	return false
-}
+	expectedHost = strings.ToLower(expectedHost)
+	expectedSlug := strings.ToLower(owner + "/" + repo)
+	policy := buildProjectGitScopePolicy(expectedHost, creds)
 
-// validateGHArgs enforces immutable security constraints on control-plane `gh`
-// invocations, blocking subcommands that install/execute arbitrary binaries,
-// mutate host configuration or shell aliases, or exfiltrate/mutate credentials.
-func (p *compiledControlCLIPolicy) validateGHArgs(args []string) error {
-	var positionals []string
-	skipNext := false
-	for _, raw := range args {
-		arg := strings.TrimSpace(raw)
-		if arg == "--" {
-			if len(positionals) == 0 {
-				return errors.New("leading '--' before gh subcommand is not allowed in run_control_cli")
-			}
-			break
-		}
-		if skipNext {
-			skipNext = false
-			continue
-		}
-		if arg == "" {
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
-			flagName, _, hasEq := strings.Cut(arg, "=")
-			switch flagName {
-			case "-h", "--help", "--version":
-				continue
-			case "-R", "--repo", "-H", "--hostname":
-				if !hasEq {
-					skipNext = true
-				}
-				continue
-			default:
-				// Reject unknown flags before the top-level subcommand (or between
-				// "auth" and its subcommand) so value-taking global flags cannot shift
-				// positional detection and bypass denied subcommands.
-				if len(positionals) == 0 || (len(positionals) == 1 && positionals[0] == "auth") {
-					return fmt.Errorf("gh global flag %q before subcommand is not permitted in run_control_cli", arg)
-				}
-				continue
-			}
-		}
-		positionals = append(positionals, strings.ToLower(arg))
-		if len(positionals) >= 2 {
-			break
-		}
+	entries, err := security.ExtractRepoRemoteURLs(workDir)
+	if err != nil {
+		return fmt.Errorf("blocked control-plane operation: failed to inspect repository remotes for %q: %w", project, err)
 	}
-	if len(positionals) == 0 {
-		return nil
-	}
-	cmd1 := positionals[0]
-	if reason, denied := mandatoryDeniedGHSubcmds[cmd1]; denied {
-		return fmt.Errorf("gh subcommand %q is permanently denied in run_control_cli (%s)", cmd1, reason)
-	}
-	if cmd1 == "auth" {
-		if len(positionals) >= 2 && positionals[1] != "status" {
-			return fmt.Errorf("gh subcommand %q is permanently denied in run_control_cli (only read-only 'gh auth status' is permitted)", "auth "+positionals[1])
-		}
-		for _, raw := range args {
-			arg := strings.TrimSpace(raw)
-			if arg == "--" {
-				break
-			}
-			if arg == "--show-token" || strings.HasPrefix(arg, "--show-token=") || hasGHAuthShowTokenShortFlag(arg) {
-				return errors.New("gh auth status flag --show-token (-t) is permanently denied in run_control_cli")
-			}
+	for _, entry := range entries {
+		if err := validateGitRemoteURLMatchesProject(entry.Value, project, expectedHost, expectedSlug, policy); err != nil {
+			return fmt.Errorf("blocked remote %q (%s=%q) outside project %q: %w", entry.RemoteName, entry.Key, entry.Value, project, err)
 		}
 	}
 	return nil
-}
-
-// hasGrepOpenFilesShortFlag reports whether arg is `-O` (or a bundled short flag
-// containing `-O`, such as `-nO` or `-Osh`) for `git grep`, while avoiding false
-// positives on value-taking short flags such as `-eFOO` or `-fOPEN`.
-func hasGrepOpenFilesShortFlag(arg string) bool {
-	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
-		return false
-	}
-	for _, ch := range arg[1:] {
-		switch ch {
-		case 'O':
-			return true
-		case 'e', 'f', 'A', 'B', 'C', 'm':
-			return false
-		}
-	}
-	return false
-}
-
-// hasGHAuthShowTokenShortFlag reports whether arg is `-t` (or a bundled short flag
-// containing `-t`) for `gh auth status`, avoiding false positives on `-h`/`-R`/`-H` values.
-func hasGHAuthShowTokenShortFlag(arg string) bool {
-	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
-		return false
-	}
-	for _, ch := range arg[1:] {
-		switch ch {
-		case 't':
-			return true
-		case 'h', 'H', 'R':
-			return false
-		}
-	}
-	return false
-}
-
-// validateTeaArgs enforces immutable security constraints on control-plane `tea`
-// invocations, blocking credential inspection/mutation and external launcher subcommands.
-func (p *compiledControlCLIPolicy) validateTeaArgs(args []string) error {
-	skipNext := false
-	for _, raw := range args {
-		arg := strings.TrimSpace(raw)
-		if arg == "--" {
-			return errors.New("leading '--' before tea subcommand is not allowed in run_control_cli")
-		}
-		if skipNext {
-			skipNext = false
-			continue
-		}
-		if arg == "" {
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
-			flagName, _, hasEq := strings.Cut(arg, "=")
-			switch flagName {
-			case "-h", "--help", "-v", "--version":
-				continue
-			case "-l", "--login", "-r", "--repo", "-o", "--output", "--config":
-				if !hasEq {
-					skipNext = true
-				}
-				continue
-			default:
-				return fmt.Errorf("tea global flag %q before subcommand is not permitted in run_control_cli", arg)
-			}
-		}
-		cmd1 := strings.ToLower(arg)
-		if reason, denied := mandatoryDeniedTeaSubcmds[cmd1]; denied {
-			return fmt.Errorf("tea subcommand %q is permanently denied in run_control_cli (%s)", cmd1, reason)
-		}
-		break
-	}
-	return nil
-}
-
-// matchesDeniedLongFlag reports whether arg matches a denied long flag `--foo`
-// either exactly, with `=value`, or via a Git parse-options prefix abbreviation
-// (e.g., `--upl=/tmp/evil` for `--upload-pack`).
-func matchesDeniedLongFlag(arg, denied string) bool {
-	if !strings.HasPrefix(denied, "--") || !strings.HasPrefix(arg, "--") || arg == "--" {
-		return false
-	}
-	flagName, _, _ := strings.Cut(arg, "=")
-	if len(flagName) <= 2 {
-		return false
-	}
-	return strings.HasPrefix(denied, flagName)
-}
-
-func matchesFlag(arg, flag string) bool {
-	if strings.HasPrefix(flag, "--") {
-		return matchesDeniedLongFlag(arg, flag)
-	}
-	if arg == flag {
-		return true
-	}
-	if strings.HasPrefix(flag, "-") && len(flag) == 2 {
-		return strings.HasPrefix(arg, flag)
-	}
-	return false
-}
-
-// errControlCLINotAllowed builds a clear error when a CLI is not in AllowedCLIs.
-func errControlCLINotAllowed(cli string) error {
-	if strings.TrimSpace(cli) == "" {
-		return errors.New("cli cannot be empty in run_control_cli; specify an allowlisted CLI such as gh, tea, or git")
-	}
-	return fmt.Errorf("cli %q is not allowed by execution.control_cli in run_control_cli (use run_bash/start_bg for workspace/container commands instead)", cli)
 }

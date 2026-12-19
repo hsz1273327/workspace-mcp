@@ -94,6 +94,9 @@ const (
 		landlockAccessFSReadDir |
 		landlockAccessFSExecute
 
+	landlockRODirAccess uint64 = landlockAccessFSReadFile |
+		landlockAccessFSReadDir
+
 	landlockDevRWFileAccess uint64 = landlockAccessFSReadFile |
 		landlockAccessFSWriteFile |
 		landlockAccessFSTruncate
@@ -192,6 +195,13 @@ func PrepareLandlockCommand(ctx context.Context, req LandlockCommandRequest) (*e
 	if err != nil {
 		return nil, err
 	}
+	if !filepath.IsAbs(targetBin) {
+		absBin, absErr := filepath.Abs(targetBin)
+		if absErr != nil {
+			return nil, fmt.Errorf("resolve absolute path for %q: %w", command, absErr)
+		}
+		targetBin = absBin
+	}
 
 	env := withTempDirEnv(req.Env, req.TempDir)
 
@@ -265,11 +275,65 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		rwPaths = appendResolved(rwPaths, req.RepoRoot)
 	}
 	rwPaths = appendResolved(rwPaths, req.TempDir)
+	cleanRepoRoot := filepath.Clean(strings.TrimSpace(req.RepoRoot))
+	realRepoRoot := cleanRepoRoot
+	if cleanRepoRoot != "" {
+		if resolved, err := filepath.EvalSymlinks(cleanRepoRoot); err == nil && resolved != "" {
+			realRepoRoot = filepath.Clean(resolved)
+		}
+	}
 	optionalRWPaths := make([]string, 0, len(req.Config.ExtraRWPaths)*2)
 	for _, extra := range req.Config.ExtraRWPaths {
 		trimmed := strings.TrimSpace(extra)
 		if trimmed == "" {
 			continue
+		}
+		// Defense-in-depth: if an extra RW path lies under RepoRoot (e.g. role-scoped
+		// writable paths), refuse symlinks or targets that resolve outside RepoRoot so a
+		// repo-controlled symlink can never widen Landlock RW access onto host paths.
+		cleanExtra := filepath.Clean(trimmed)
+		if cleanRepoRoot != "" && strings.HasPrefix(cleanExtra, cleanRepoRoot+string(filepath.Separator)) {
+			rel, relErr := filepath.Rel(cleanRepoRoot, cleanExtra)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				slog.Warn("refusing repo-internal path outside repo root in Landlock extra_rw_paths", "path", cleanExtra)
+				continue
+			}
+			cur := cleanRepoRoot
+			deepestExisting := cleanRepoRoot
+			hasSymlink := false
+			for _, part := range strings.Split(rel, string(filepath.Separator)) {
+				if part == "" || part == "." {
+					continue
+				}
+				cur = filepath.Join(cur, part)
+				linfo, lerr := os.Lstat(cur)
+				if lerr != nil {
+					if os.IsNotExist(lerr) {
+						break
+					}
+					hasSymlink = true
+					break
+				}
+				if linfo.Mode()&os.ModeSymlink != 0 {
+					hasSymlink = true
+					break
+				}
+				deepestExisting = cur
+			}
+			if hasSymlink {
+				slog.Warn("refusing repo-internal symlink in Landlock extra_rw_paths", "path", cleanExtra)
+				continue
+			}
+			realDeep, evalErr := filepath.EvalSymlinks(deepestExisting)
+			if evalErr != nil {
+				slog.Warn("refusing unresolvable repo-internal path in Landlock extra_rw_paths", "path", cleanExtra, "error", evalErr)
+				continue
+			}
+			realDeep = filepath.Clean(realDeep)
+			if realDeep != realRepoRoot && !strings.HasPrefix(realDeep, realRepoRoot+string(filepath.Separator)) {
+				slog.Warn("refusing repo-internal path resolving outside repo root in Landlock extra_rw_paths", "path", cleanExtra, "resolved", realDeep)
+				continue
+			}
 		}
 		if _, statErr := os.Stat(trimmed); statErr != nil && os.IsNotExist(statErr) {
 			slog.Warn("execution.sandbox.extra_rw_paths entry does not exist; skipping Landlock RW rule",
@@ -327,8 +391,13 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 			roExecPaths = appendResolved(roExecPaths, p)
 		}
 	}
+	var roPaths []string
 	if req.ReadOnlyRepo {
-		roExecPaths = appendResolved(roExecPaths, req.RepoRoot)
+		if req.DisallowRWExec {
+			roPaths = appendResolved(roPaths, req.RepoRoot)
+		} else {
+			roExecPaths = appendResolved(roExecPaths, req.RepoRoot)
+		}
 	}
 	roExecPaths = appendResolved(roExecPaths, targetBin)
 	for _, extra := range req.Config.ExtraROPaths {
@@ -339,9 +408,10 @@ func buildCommandLandlockSpec(targetBin string, req LandlockCommandRequest, mode
 		TargetBinary:    targetBin,
 		RWPaths:         dedupeStrings(rwPaths),
 		OptionalRWPaths: dedupeStrings(optionalRWPaths),
+		ROPaths:         dedupeStrings(roPaths),
 		ROExecPaths:     dedupeStrings(roExecPaths),
 		DevRWFiles:      []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"},
-		AllowRWExec:     strings.TrimSpace(req.Command) != "python3",
+		AllowRWExec:     !req.DisallowRWExec && strings.TrimSpace(req.Command) != "python3",
 		BlockTCPConnect: req.Config.BlockTCPConnect,
 		RequireTCPBlock: req.Config.BlockTCPConnect && mode != SandboxAuto,
 	}
@@ -447,6 +517,11 @@ func applyLandlockRuleset(spec landlockExecSpec) error {
 			return fmt.Errorf("add optional RW rule for %q: %w", p, err)
 		}
 	}
+	for _, p := range spec.ROPaths {
+		if err := addLandlockPathRule(rulesetFd, p, landlockRODirAccess, handled, false); err != nil {
+			return fmt.Errorf("add RO-noexec rule for %q: %w", p, err)
+		}
+	}
 	for _, p := range spec.ROExecPaths {
 		if err := addLandlockPathRule(rulesetFd, p, landlockROExecDirAccess, handled, false); err != nil {
 			return fmt.Errorf("add RO rule for %q: %w", p, err)
@@ -471,22 +546,6 @@ func applyLandlockRuleset(spec landlockExecSpec) error {
 }
 
 func addLandlockPathRule(rulesetFd int, path string, desiredAccess, handled uint64, required bool) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) && !required {
-			return nil
-		}
-		return err
-	}
-
-	access := desiredAccess & handled
-	if !info.IsDir() {
-		access &= landlockFileCompatibleMask
-	}
-	if access == 0 {
-		return nil
-	}
-
 	fd, err := syscall.Open(path, oPath|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) && !required {
@@ -495,6 +554,19 @@ func addLandlockPathRule(rulesetFd int, path string, desiredAccess, handled uint
 		return err
 	}
 	defer func() { _ = syscall.Close(fd) }()
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return err
+	}
+
+	access := desiredAccess & handled
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFDIR {
+		access &= landlockFileCompatibleMask
+	}
+	if access == 0 {
+		return nil
+	}
 
 	rule := landlockPathBeneathAttr{
 		allowedAccess: access,

@@ -110,7 +110,7 @@ func TestOutputProcessorValueBasedRedaction(t *testing.T) {
 	logDir := t.TempDir()
 	proc := NewOutputProcessor(logDir, 4096, nil)
 	secret := "superSecretValue12345"
-	proc.AddRedactValues(secret, "short") // <6 chars ignored
+	proc.AddRedactValues(secret, "short", "") // empty ignored; short explicit secrets redacted
 	raw := []byte("prefix " + secret + " and abcde short suffix")
 	inline, truncated, logPath, err := proc.Process("secret-task", raw)
 	if err != nil {
@@ -122,8 +122,8 @@ func TestOutputProcessorValueBasedRedaction(t *testing.T) {
 	if strings.Contains(inline, secret) || !strings.Contains(inline, "[REDACTED]") {
 		t.Fatalf("expected secret value redacted inline, got %q", inline)
 	}
-	if !strings.Contains(inline, "abcde short") {
-		t.Fatalf("short value should not be redacted, got %q", inline)
+	if strings.Contains(inline, "short") {
+		t.Fatalf("explicitly registered short secret should be redacted, got %q", inline)
 	}
 
 	// Persisted log output must also be value-redacted before truncation persistence.

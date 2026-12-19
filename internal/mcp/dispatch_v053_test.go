@@ -1,0 +1,280 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/subagent"
+	"github.com/hsz1273327/workspace-mcp/internal/task"
+	"github.com/hsz1273327/workspace-mcp/internal/workspace"
+)
+
+func TestDispatchSubagentEnforceWritePolicyErrorSurfaced(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(filepath.Join(repoRoot, "docs"), 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "docs", "readme.md"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatalf("write readme: %v", err)
+	}
+
+	// Mock subagent signals readiness in allowed docs/ and sleeps briefly so the test can
+	// remove repoRoot before exit, forcing subagent.EnforceWritePolicy to fail on os.OpenRoot.
+	mockPi := filepath.Join(wsRoot, "mock-pi-policy-err.sh")
+	script := "#!/bin/sh\nset -eu\ncat >/dev/null\n: > docs/ready\nsleep 0.3\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"DONE\"}],\"stopReason\":\"stop\"}}\\n'\n"
+	if err := os.WriteFile(mockPi, []byte(script), 0o700); err != nil {
+		t.Fatalf("write mock pi: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.Root = wsRoot
+	cfg.Workspace.AllowedProjects = []string{"github.com/acme/demo"}
+	cfg.Subagent.Enabled = true
+	cfg.Subagent.Runtime = "direct"
+	cfg.Subagent.Binary = mockPi
+	cfg.Subagent.SessionDir = filepath.Join(wsRoot, ".pi-sessions")
+	cfg.Subagent.DispatchEnabled = true
+	cfg.Subagent.DefaultTimeout = config.Duration{Duration: 15 * time.Second}
+	cfg.Subagent.MaxTimeout = config.Duration{Duration: 30 * time.Second}
+	cfg.Subagent.Roles = map[string]config.SubagentRoleConfig{
+		"docs-writer": {
+			WritablePaths: []string{"docs/**"},
+		},
+	}
+
+	guard, err := security.NewPathGuard(wsRoot, cfg.Workspace.AllowedProjects)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 32768, nil)
+	wsSvc := workspace.NewService(guard)
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	taskMgr := task.NewManager(guard, router, outProc, task.Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     30 * time.Second,
+		MaxBGTasks:         4,
+		MaxRetainedBGTasks: 10,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
+	})
+	t.Cleanup(taskMgr.Shutdown)
+
+	notifier := newCaptureNotifier()
+	taskMgr.SetNotifier(notifier)
+
+	subEng, err := subagent.NewEngine(cfg.Subagent, wsRoot, outProc)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	authz, err := security.NewClientAuthorizer(map[string]security.ClientPolicy{
+		"dev-writer": {
+			Role:                  security.RoleDeveloper,
+			AllowSubagentDispatch: true,
+			AllowedProjects:       []string{"github.com/acme/demo"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClientAuthorizer: %v", err)
+	}
+	verifier, err := security.NewCFJWTVerifier(security.AuthOptions{LocalDevBypass: true})
+	if err != nil {
+		t.Fatalf("NewCFJWTVerifier: %v", err)
+	}
+	srv, err := NewServer(Dependencies{
+		Version:    "test",
+		Config:     cfg,
+		Auth:       verifier,
+		Authorizer: authz,
+		Workspace:  wsSvc,
+		Tasks:      taskMgr,
+		Subagent:   subEng,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	t1, t2 := sdkmcp.NewInMemoryTransports()
+	ctxDev := security.WithOAuthClientID(context.Background(), "dev-writer")
+	srvSess, err := srv.Connect(ctxDev, t1, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = srvSess.Close() }()
+
+	cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-dev", Version: "1.0"}, nil)
+	cliSess, err := cli.Connect(ctxDev, t2, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = cliSess.Close() }()
+
+	callRes, err := cliSess.CallTool(ctxDev, &sdkmcp.CallToolParams{
+		Name: security.ToolDispatchSubagent,
+		Arguments: map[string]any{
+			"project": "github.com/acme/demo",
+			"role":    "docs-writer",
+			"prompt":  "Edit docs",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(dispatch_subagent): %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(callRes.Content[0].(*sdkmcp.TextContent).Text), &payload); err != nil {
+		t.Fatalf("unmarshal dispatch response: %v", err)
+	}
+	taskID, _ := payload["task_id"].(string)
+	readyPath := filepath.Join(repoRoot, "docs", "ready")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, statErr := os.Stat(readyPath); statErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for mock subagent ready signal at %s", readyPath)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := os.RemoveAll(repoRoot); err != nil {
+		t.Fatalf("RemoveAll(repoRoot): %v", err)
+	}
+
+	waitRes, err := taskMgr.WaitBG(context.Background(), taskID, 0, 32768, 10*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	for _, want := range []string{"WRITE POLICY ENFORCEMENT FAILED", "policy_violation: true"} {
+		if !strings.Contains(waitRes.Output, want) {
+			t.Fatalf("expected %q in WaitBG output, got:\n%s", want, waitRes.Output)
+		}
+	}
+	select {
+	case ev := <-notifier.ch:
+		for _, want := range []string{"WRITE POLICY ENFORCEMENT FAILED", "policy_violation: true"} {
+			if !strings.Contains(ev.OutputTail, want) {
+				t.Fatalf("expected %q in notification OutputTail, got:\n%s", want, ev.OutputTail)
+			}
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for completion notification")
+	}
+}
+
+func TestScopedDispatchBlocksSharedAssetsImportAndReviewHTTP(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inboxDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(inboxDir, "sprite.png"), []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.Root = wsRoot
+	cfg.Workspace.AllowedProjects = []string{"github.com/acme/demo"}
+	cfg.Assets.InboxDir = inboxDir
+	cfg.Subagent.Enabled = true
+	cfg.Subagent.ReviewEnabled = true
+	cfg.Subagent.ReviewHTTP.BearerTokenEnv = "TEST_REVIEW_HTTP_TOKEN_V053"
+	t.Setenv("TEST_REVIEW_HTTP_TOKEN_V053", "review-secret-token-v053")
+
+	guard, err := security.NewPathGuard(wsRoot, cfg.Workspace.AllowedProjects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 32768, nil)
+	wsSvc := workspace.NewService(guard)
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	taskMgr := task.NewManager(guard, router, outProc, task.Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     30 * time.Second,
+		MaxBGTasks:         4,
+		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
+	})
+	t.Cleanup(taskMgr.Shutdown)
+
+	subEng, err := subagent.NewEngine(cfg.Subagent, wsRoot, outProc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := security.NewCFJWTVerifier(security.AuthOptions{LocalDevBypass: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := Dependencies{
+		Version:   "test",
+		Config:    cfg,
+		Auth:      verifier,
+		Workspace: wsSvc,
+		Tasks:     taskMgr,
+		Subagent:  subEng,
+	}
+
+	releaseScoped, err := taskMgr.BeginScopedDispatch(repoRoot)
+	if err != nil {
+		t.Fatalf("BeginScopedDispatch: %v", err)
+	}
+	defer releaseScoped()
+
+	// 1. Review HTTP endpoint MUST return 409 Conflict during scoped dispatch.
+	h, err := NewReviewHTTPHandler(deps)
+	if err != nil {
+		t.Fatalf("NewReviewHTTPHandler: %v", err)
+	}
+	body := bytes.NewBufferString(`{"project":"github.com/acme/demo","mode":"diff"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/review", body)
+	req.Header.Set("Authorization", "Bearer review-secret-token-v053")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected HTTP 409 Conflict during scoped dispatch, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. shared_assets(action=import) MUST be rejected during scoped dispatch.
+	srv, err := NewServer(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, t2 := sdkmcp.NewInMemoryTransports()
+	srvSess, err := srv.Connect(context.Background(), t1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srvSess.Close() }()
+	cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-cli", Version: "1.0"}, nil)
+	cliSess, err := cli.Connect(context.Background(), t2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cliSess.Close() }()
+	res, err := cliSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "shared_assets",
+		Arguments: map[string]any{
+			"action": "import",
+			"source": "inbox/sprite.png",
+			"dest":   "github.com/acme/demo/sprite.png",
+		},
+	})
+	if err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected shared_assets(action=import) to be rejected during scoped dispatch, got res=%+v", res)
+	}
+}

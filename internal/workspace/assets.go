@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -376,6 +377,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if containsGitMetadataSegment(relDestCheck) {
 		return nil, fmt.Errorf("destination %q must not target .git metadata paths", dest)
 	}
+	if hasHiddenPathSegment(relDestCheck) {
+		return nil, fmt.Errorf("destination %q must not reference hidden dot-prefixed paths (such as .git or .env)", dest)
+	}
 	relParentDir := filepath.Dir(relDestCheck)
 
 	destRoot, err := os.OpenRoot(repoRoot)
@@ -492,7 +496,11 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 	if trimmedInbox == "" && trimmedOutbox == "" {
 		return nil, errors.New("shared assets directory is not configured")
 	}
+	trimmedSub := strings.TrimSpace(subDir)
 	if trimmedOutbox == "" {
+		if _, isOutbox := splitOutboxVirtualPath(trimmedSub); isOutbox {
+			return nil, errors.New("assets outbox is not configured")
+		}
 		return s.ListInbox(trimmedInbox, subDir, maxDepth, maxEntries)
 	}
 
@@ -509,7 +517,6 @@ func (s *Service) ListSharedAssets(inboxDir, outboxDir, subDir string, maxDepth,
 		maxEntries = maxInboxEntries
 	}
 
-	trimmedSub := strings.TrimSpace(subDir)
 	if relOutbox, isOutbox := splitOutboxVirtualPath(trimmedSub); isOutbox {
 		res, err := s.ListInbox(trimmedOutbox, relOutbox, maxDepth, maxEntries)
 		if err != nil {
@@ -1084,10 +1091,16 @@ func normalizeSyncJobID(raw any) (any, bool, error) {
 		if v == 0 {
 			return nil, false, errors.New("invalid job_id 0: must be a positive integer")
 		}
+		if uint64(v) > math.MaxInt64 {
+			return nil, false, fmt.Errorf("invalid job_id %d: exceeds maximum int64 value", v)
+		}
 		return int64(v), true, nil
 	case uint64:
 		if v == 0 {
 			return nil, false, errors.New("invalid job_id 0: must be a positive integer")
+		}
+		if v > math.MaxInt64 {
+			return nil, false, fmt.Errorf("invalid job_id %d: exceeds maximum int64 value", v)
 		}
 		return int64(v), true, nil
 	case float64:
