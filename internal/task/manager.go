@@ -1364,7 +1364,11 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	commitBG, releaseBG, err := m.reserveBGSlot(repoRoot, func() error {
+	//Why: Generate the task ID before reserving the pending slot so pendingBGTaskRoots[id]
+	// is tracked identically to StartExternalBG and acquireImplicitLifecycle can explicitly
+	// exempt this task's own pending reservation by ID.
+	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
+	commitBG, releaseBG, err := m.reserveBGSlotWithID(id, repoRoot, func() error {
 		if m.activeLifecycle[repoRoot] > 0 {
 			return fmt.Errorf("cannot start background task for %q while a Dev Container lifecycle operation is in progress", project)
 		}
@@ -1381,7 +1385,6 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
 	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
 
-	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
 
 	executor, err := m.router.ResolveChecked(project, repoRoot)
@@ -1414,7 +1417,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			Env:      filteredEnv,
 		})
 	} else {
-		cmd, err = m.prepareDevContainerCommand(taskCtx, executor, repoRoot, 0, 1, "", runtime.CommandSpec{
+		cmd, err = m.prepareDevContainerCommand(taskCtx, executor, repoRoot, 0, 0, id, runtime.CommandSpec{
 			ProjectName: project,
 			RepoRoot:    repoRoot,
 			WorkDir:     resolvedDir,

@@ -931,7 +931,9 @@ func isValidRepoSegment(seg string) bool {
 	if hasASCIIControl(seg) {
 		return false
 	}
-	return !strings.ContainsAny(seg, "/\\ \t")
+	//Why: Reject URL/query/fragment/path metacharacters in owner/repo segments so cloned
+	// workspace directory names cannot smuggle query separators or percent-escapes into forge APIs.
+	return !strings.ContainsAny(seg, "/\\ \t?#%&;")
 }
 
 func hasASCIIControl(s string) bool {

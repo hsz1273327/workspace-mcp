@@ -458,10 +458,10 @@ func scanGitConfigFile(cfgPath string, onRemote func(GitRemoteEntry)) error {
 		if strings.HasPrefix(line, "[") {
 			end := findSectionHeaderEnd(line)
 			if end < 0 {
-				if onRemote != nil {
-					return fmt.Errorf("refusing control-plane git execution: malformed section header in repository git config %q", cfgPath)
-				}
-				return nil
+				//Why: Fail closed on unterminated [section headers in both ValidateRepoGitConfig
+				// and ExtractRepoRemoteURLs so malformed .git/config files cannot silently parse
+				// subsequent entries under a stale section or diverge between callers.
+				return fmt.Errorf("refusing control-plane git execution: malformed section header in repository git config %q", cfgPath)
 			}
 			header := strings.TrimSpace(line[1:end])
 			currentSection, currentSubsection = parseGitSectionHeader(header)

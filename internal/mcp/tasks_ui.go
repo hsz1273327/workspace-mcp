@@ -1040,7 +1040,7 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 		}
 		var logoutCSRF string
 		if useBuiltinLogin {
-			logoutCSRF, err = deps.OAuthServer.IssueDashboardCSRFCookieWithTTL(w, basePath, tasksDashboardSessionTTL)
+			logoutCSRF, err = deps.OAuthServer.EnsureDashboardCSRFCookieWithTTL(w, r, basePath, tasksDashboardSessionTTL)
 			if err != nil {
 				http.Error(w, "failed to initialize CSRF token", http.StatusInternalServerError)
 				return

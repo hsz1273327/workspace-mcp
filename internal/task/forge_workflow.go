@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -887,7 +888,9 @@ func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolved
 			return nil, err
 		}
 		cli = "gh"
-		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones", owner, repo), "-X", "POST", "-f", "title=" + title, "-f", "description=" + desc}
+		//Why: Escape owner and repo path segments so unusual workspace directory names
+		// containing URL metacharacters (?, #, %, &) cannot alter the gh api endpoint path.
+		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones", url.PathEscape(owner), url.PathEscape(repo)), "-X", "POST", "-f", "title=" + title, "-f", "description=" + desc}
 		if dueOn != "" {
 			args = append(args, "-f", "due_on="+dueOn+"T23:59:59Z")
 		}
