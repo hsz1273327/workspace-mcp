@@ -1,6 +1,6 @@
 //go:build linux
 
-package subagent
+package procutil
 
 import (
 	"bytes"
@@ -11,32 +11,36 @@ import (
 	"time"
 )
 
-const subagentRunIDEnv = "WORKSPACE_MCP_SUBAGENT_RUN_ID"
-
-// killDirectTaggedProcesses terminates any lingering descendant processes on Linux that
-// inherited WORKSPACE_MCP_SUBAGENT_RUN_ID=<runID>, including detached children that called
-// setsid() and escaped the leader's process group before MarkReaped().
-func killDirectTaggedProcesses(runID string) {
-	if runID == "" {
-		return
+// KillTaggedProcesses terminates lingering Linux processes whose /proc/<pid>/environ
+// contains the exact entry envKey=tagValue, skipping init (pid<=1) and the current
+// process. Returns 0 fail-closed if envKey, tagValue, or sig is invalid.
+func KillTaggedProcesses(envKey, tagValue string, sig syscall.Signal) int {
+	//Why: Empty envKey/tagValue would match broad or empty prefixes and sig<=0 would
+	// turn a termination sweep into POSIX existence probes; fail closed immediately.
+	if envKey == "" || tagValue == "" || sig <= 0 {
+		return 0
 	}
-	needle := []byte(subagentRunIDEnv + "=" + runID)
+	needle := []byte(envKey + "=" + tagValue)
 	selfPID := os.Getpid()
 
 	const (
 		maxPasses    = 20
 		pollInterval = 25 * time.Millisecond
 	)
+	signaled := make(map[int]struct{})
 	for pass := 0; pass < maxPasses; pass++ {
 		pids := findTaggedPIDs(needle, selfPID)
 		if len(pids) == 0 {
-			return
+			break
 		}
 		for _, pid := range pids {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+			if err := syscall.Kill(pid, sig); err == nil {
+				signaled[pid] = struct{}{}
+			}
 		}
 		time.Sleep(pollInterval)
 	}
+	return len(signaled)
 }
 
 func findTaggedPIDs(needle []byte, selfPID int) []int {

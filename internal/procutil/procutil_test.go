@@ -1,0 +1,238 @@
+//go:build unix
+
+package procutil
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestConfigureProcessGroupLeaderExitWithLingeringChild(t *testing.T) {
+	//Why: When a command leader exits 0 while a lingering child remains in its PGID,
+	// cancelling ctx during the natural-exit race must still let cmd.Wait() return nil
+	// (not context.Canceled or "exec: canceling Cmd") because cmd.Cancel maps nil/ESRCH
+	// to os.ErrProcessDone.
+	for i := 0; i < 5; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 30 >/dev/null 2>&1 </dev/null & exit 0")
+		ConfigureProcessGroup(cmd)
+		if err := cmd.Start(); err != nil {
+			cancel()
+			t.Fatalf("start: %v", err)
+		}
+		// Give the leader a moment to spawn the background sleeper and exit cleanly,
+		// then trigger ctx cancellation while the child still holds the PGID.
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+		err := cmd.Wait()
+		if err != nil {
+			t.Fatalf("iter %d: expected nil Wait() error after leader exited 0, got: %v", i, err)
+		}
+	}
+}
+
+func TestConfigureProcessGroupNaturalExitRace(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cmd := exec.CommandContext(ctx, "sh", "-c", "exit 0")
+		ConfigureProcessGroup(cmd)
+		if err := cmd.Start(); err != nil {
+			cancel()
+			t.Fatalf("start: %v", err)
+		}
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("iter %d: expected nil Wait() error on natural exit race, got: %v", i, err)
+		}
+	}
+}
+
+func TestConfigureProcessGroupPreservesWaitDelayAndCancelOptOut(t *testing.T) {
+	// Nil-safe.
+	ConfigureProcessGroup(nil)
+
+	// Pre-set non-zero WaitDelay must be preserved; cmd.Cancel == nil opt-out preserved.
+	plain := exec.Command("true")
+	plain.WaitDelay = 7 * time.Second
+	ConfigureProcessGroup(plain)
+	if !plain.SysProcAttr.Setpgid {
+		t.Fatalf("expected Setpgid=true")
+	}
+	if plain.WaitDelay != 7*time.Second {
+		t.Fatalf("WaitDelay = %v, want 7s", plain.WaitDelay)
+	}
+	if plain.Cancel != nil {
+		t.Fatalf("expected cmd.Cancel to stay nil when opting out of CommandContext")
+	}
+
+	// Zero WaitDelay gets bounded default; CommandContext gets non-nil Cancel.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctxCmd := exec.CommandContext(ctx, "true")
+	ConfigureProcessGroup(ctxCmd)
+	if ctxCmd.WaitDelay != defaultCmdWaitDelay {
+		t.Fatalf("WaitDelay = %v, want %v", ctxCmd.WaitDelay, defaultCmdWaitDelay)
+	}
+	if ctxCmd.Cancel == nil {
+		t.Fatalf("expected non-nil Cancel for CommandContext")
+	}
+}
+
+func TestKillProcessGroupGuardsAndErrors(t *testing.T) {
+	cmd := exec.Command("true")
+	// Non-positive signal must fail closed.
+	if err := KillProcessGroup(cmd, 0); err == nil {
+		t.Fatalf("expected error for sig=0")
+	}
+	if err := KillProcessGroup(cmd, -1); err == nil {
+		t.Fatalf("expected error for sig=-1")
+	}
+	// Nil / unstarted command returns os.ErrProcessDone.
+	if err := KillProcessGroup(nil, syscall.SIGKILL); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("KillProcessGroup(nil) = %v, want os.ErrProcessDone", err)
+	}
+	if err := KillProcessGroup(cmd, syscall.SIGKILL); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("KillProcessGroup(unstarted) = %v, want os.ErrProcessDone", err)
+	}
+	// Non-ESRCH error propagation: signaling an invalid signal number (> max) returns EINVAL.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	live := exec.CommandContext(ctx, "sleep", "10")
+	ConfigureProcessGroup(live)
+	if err := live.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	defer func() {
+		_ = KillProcessGroup(live, syscall.SIGKILL)
+		_ = live.Wait()
+	}()
+	if err := KillProcessGroup(live, syscall.Signal(99999)); err == nil || errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("expected non-ESRCH error for invalid signal 99999, got: %v", err)
+	}
+}
+
+func TestKillTaggedProcessesFailClosed(t *testing.T) {
+	if n := KillTaggedProcesses("", "tag", syscall.SIGKILL); n != 0 {
+		t.Fatalf("empty envKey returned %d, want 0", n)
+	}
+	if n := KillTaggedProcesses("KEY", "", syscall.SIGKILL); n != 0 {
+		t.Fatalf("empty tagValue returned %d, want 0", n)
+	}
+	if n := KillTaggedProcesses("KEY", "VAL", 0); n != 0 {
+		t.Fatalf("sig=0 returned %d, want 0", n)
+	}
+	if n := KillTaggedProcesses("KEY", "VAL", -9); n != 0 {
+		t.Fatalf("sig=-9 returned %d, want 0", n)
+	}
+}
+
+func TestKillTaggedProcessesKillsDetachedChild(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only /proc tagged descendant sweep")
+	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	envKey := "WORKSPACE_MCP_PROCUTIL_TEST_TAG"
+	tagVal := "tag-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	pidFile := filepath.Join(t.TempDir(), "detached.pid")
+
+	cmd := exec.Command("sh", "-c", `setsid sh -c 'echo $$ > "$1"; sleep 30' _ "$1" </dev/null >/dev/null 2>&1 &`, "_", pidFile)
+	cmd.Env = append(os.Environ(), envKey+"="+tagVal)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("spawn detached child: %v", err)
+	}
+
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if p, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && p > 1 {
+				childPID = p
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if childPID == 0 {
+		t.Fatal("detached child PID was not recorded")
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+	})
+
+	killed := KillTaggedProcesses(envKey, tagVal, syscall.SIGKILL)
+	if killed < 1 {
+		t.Fatalf("expected KillTaggedProcesses to signal >= 1 process, got %d", killed)
+	}
+}
+
+func TestExtractExitCode(t *testing.T) {
+	if got := ExtractExitCode(nil, nil); got != 0 {
+		t.Fatalf("ExtractExitCode(nil, nil) = %d, want 0", got)
+	}
+	if got := ExtractExitCode(nil, errors.New("boom")); got != -1 {
+		t.Fatalf("ExtractExitCode(nil, boom) = %d, want -1", got)
+	}
+	failCmd := exec.Command("sh", "-c", "exit 42")
+	failErr := failCmd.Run()
+	if got := ExtractExitCode(failCmd, failErr); got != 42 {
+		t.Fatalf("ExtractExitCode(exit 42) = %d, want 42", got)
+	}
+
+	// Leader exits 0 while a child holds stdout pipe open -> Wait returns exec.ErrWaitDelay,
+	// but ProcessState.ExitCode() is 0.
+	var buf bytes.Buffer
+	delayCmd := exec.Command("sh", "-c", "sleep 10 & exit 0")
+	delayCmd.Stdout = &buf
+	delayCmd.WaitDelay = 80 * time.Millisecond
+	ConfigureProcessGroup(delayCmd)
+	waitErr := delayCmd.Run()
+	if !errors.Is(waitErr, exec.ErrWaitDelay) {
+		t.Fatalf("expected exec.ErrWaitDelay, got %v", waitErr)
+	}
+	if got := ExtractExitCode(delayCmd, waitErr); got != 0 {
+		t.Fatalf("ExtractExitCode(ErrWaitDelay with exit 0) = %d, want 0", got)
+	}
+}
+
+func TestReapGuardNilSafetyAndConcurrency(t *testing.T) {
+	var nilGuard *ReapGuard
+	nilGuard.MarkReaped()
+	if nilGuard.IsReaped() {
+		t.Fatalf("nil ReapGuard.IsReaped() = true, want false")
+	}
+
+	g := &ReapGuard{}
+	if g.IsReaped() {
+		t.Fatalf("initial IsReaped() = true, want false")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				g.MarkReaped()
+			} else {
+				_ = g.IsReaped()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if !g.IsReaped() {
+		t.Fatalf("expected IsReaped() = true after concurrent MarkReaped")
+	}
+}

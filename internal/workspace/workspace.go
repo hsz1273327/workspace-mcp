@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -706,7 +707,7 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	rootFD, err := os.OpenRoot(s.guard.Root())
+	rootFD, err := security.OpenSafeRoot(s.guard.Root())
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root: %w", err)
 	}
@@ -766,12 +767,16 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 	return matches, nil
 }
 
-func searchSingleFile(ctx context.Context, rootFD *os.Root, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
+func searchSingleFile(ctx context.Context, rootFD *security.SafeRoot, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
 	relPath, err := filepath.Rel(root, path)
 	if err != nil || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) || filepath.IsAbs(relPath) {
 		return nil, fmt.Errorf("path %q escapes workspace root", path)
 	}
-	f, err := rootFD.Open(relPath)
+	f, err := security.OpenReadOnlyInRoot(rootFD, filepath.ToSlash(relPath), security.SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -855,7 +860,7 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	//Why: Use a minimal allowlisted environment plus SafeGitEnvPairs so read-only git status
 	// never exposes ambient control-plane secret environment variables to git subprocesses.
 	cmd.Env = safeGitStatusEnv()
-	configureWorkspaceCmdGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
 	err = cmd.Run()

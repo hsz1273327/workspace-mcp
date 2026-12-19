@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 )
 
@@ -261,7 +262,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		logFile = f
 	}
 
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
 	var writer io.Writer = buf
 	var redacting *redactingWriter

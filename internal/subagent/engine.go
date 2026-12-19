@@ -17,9 +17,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -38,6 +40,7 @@ const (
 	ReadOnlyPiTools = "read,grep,find,ls"
 
 	maxCaptureBytes = 4 * 1024 * 1024 // 4 MiB
+	subagentRunIDEnv = "WORKSPACE_MCP_SUBAGENT_RUN_ID"
 )
 
 // RunRequest describes a single subagent execution request.
@@ -76,15 +79,15 @@ type PreparedCommand struct {
 	RunID   string
 	Release func()
 	Cancel  func()
-	reaped  *atomic.Bool
+	reaped  *procutil.ReapGuard
 }
 
 // MarkReaped records that Cmd.Wait() has returned and the host leader PID has been reaped,
 // preventing subsequent Cancel() calls from signaling a potentially recycled PID/PGID while
 // still allowing idempotent container-side cleanup to run.
 func (p *PreparedCommand) MarkReaped() {
-	if p != nil && p.reaped != nil {
-		p.reaped.Store(true)
+	if p != nil {
+		p.reaped.MarkReaped()
 	}
 }
 
@@ -443,13 +446,13 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames)+1)
 		cmdEnv = append(cmdEnv, baseEnv...)
 		for _, k := range e.apiKeyNames {
-			cmdEnv = mergeEnvPairs(cmdEnv, k+"="+e.apiKeyVals[k])
+			cmdEnv = security.MergeEnvPairs(cmdEnv, []string{k + "=" + e.apiKeyVals[k]})
 		}
 
 		var releaseFn func()
 		//Why: Tag direct-runtime subagent process trees with the unique runID so
 		// post-reap cleanup can still terminate setsid()-detached descendants on Linux.
-		cmdEnv = mergeEnvPairs(cmdEnv, subagentRunIDEnv+"="+runID)
+		cmdEnv = security.MergeEnvPairs(cmdEnv, []string{subagentRunIDEnv + "=" + runID})
 		var cmd *exec.Cmd
 		if req.Mode == ModeReview {
 			// Confine direct-runtime review subagents to read-only access on workDir
@@ -460,7 +463,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("create direct review temp dir: %w", mkErr)
 			}
 			releaseFn = func() { _ = os.RemoveAll(reviewTmpDir) }
-			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+reviewTmpDir)
+			cmdEnv = security.MergeEnvPairs(cmdEnv, []string{"HOME=" + reviewTmpDir})
 			var extraRO []string
 			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
 				extraRO = append(extraRO, nodePath)
@@ -491,7 +494,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("create direct scoped dispatch temp dir: %w", mkErr)
 			}
 			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
-			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+dispatchTmpDir)
+			cmdEnv = security.MergeEnvPairs(cmdEnv, []string{"HOME=" + dispatchTmpDir})
 
 			var rwDirs []string
 			if len(req.WritablePaths) > 0 {
@@ -530,7 +533,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				TempDir:        dispatchTmpDir,
 				Command:        e.binary,
 				Args:           piArgs,
-				Env:            mergeEnvPairs(cmdEnv, req.ExtraEnv...),
+				Env:            security.MergeEnvPairs(cmdEnv, req.ExtraEnv),
 				ReadOnlyRepo:   true,
 				DisallowRWExec: true,
 			})
@@ -545,7 +548,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("create direct dispatch temp dir: %w", mkErr)
 			}
 			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
-			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+dispatchTmpDir)
+			cmdEnv = security.MergeEnvPairs(cmdEnv, []string{"HOME=" + dispatchTmpDir})
 
 			var rwDirs []string
 			for _, extraRW := range req.ExtraRWPaths {
@@ -583,7 +586,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				TempDir:        dispatchTmpDir,
 				Command:        e.binary,
 				Args:           piArgs,
-				Env:            mergeEnvPairs(cmdEnv, req.ExtraEnv...),
+				Env:            security.MergeEnvPairs(cmdEnv, req.ExtraEnv),
 				ReadOnlyRepo:   false,
 				DisallowRWExec: true,
 			})
@@ -593,19 +596,19 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			}
 		}
 		cmd.Stdin = strings.NewReader(req.Prompt)
-		configureCmdGroup(cmd)
+		procutil.ConfigureProcessGroup(cmd)
 
 		var pgidKillOnce sync.Once
-		reaped := &atomic.Bool{}
+		reaped := &procutil.ReapGuard{}
 		cancel := func() {
-			if !reaped.Load() {
+			if !reaped.IsReaped() {
 				pgidKillOnce.Do(func() {
-					killCmdGroup(cmd)
+					_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
 				})
 			}
 			//Why: Always sweep tagged descendants idempotently even after MarkReaped()
 			// so setsid()-detached children cannot mutate the repo after rollback.
-			killDirectTaggedProcesses(runID)
+			_ = procutil.KillTaggedProcesses(subagentRunIDEnv, runID, syscall.SIGKILL)
 		}
 		return &PreparedCommand{
 			Cmd:     cmd,
@@ -647,14 +650,14 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
-		configureCmdGroup(cmd)
+		procutil.ConfigureProcessGroup(cmd)
 
 		var cancelOnce sync.Once
-		reaped := &atomic.Bool{}
+		reaped := &procutil.ReapGuard{}
 		cancel := func() {
 			cancelOnce.Do(func() {
-				if !reaped.Load() {
-					killCmdGroup(cmd)
+				if !reaped.IsReaped() {
+					_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
 				}
 				e.forceRemoveDockerContainer(reviewContainer, baseEnv)
 			})
@@ -702,14 +705,14 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
-		configureCmdGroup(cmd)
+		procutil.ConfigureProcessGroup(cmd)
 
 		var cancelOnce sync.Once
-		reaped := &atomic.Bool{}
+		reaped := &procutil.ReapGuard{}
 		cancel := func() {
 			cancelOnce.Do(func() {
-				if !reaped.Load() {
-					killCmdGroup(cmd)
+				if !reaped.IsReaped() {
+					_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
 				}
 				e.forceRemoveDockerContainer(scopedContainer, baseEnv)
 			})
@@ -770,14 +773,14 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
 	cmd.Stdin = strings.NewReader(req.Prompt)
 	cmd.Env = execEnv
-	configureCmdGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 
 	var cancelOnce sync.Once
-	reaped := &atomic.Bool{}
+	reaped := &procutil.ReapGuard{}
 	cancel := func() {
 		cancelOnce.Do(func() {
-			if !reaped.Load() {
-				killCmdGroup(cmd)
+			if !reaped.IsReaped() {
+				_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
 			}
 			e.killDockerRun(dispatchContainer, pidFile, runID, baseEnv)
 		})
@@ -1275,31 +1278,4 @@ func appendDockerEnv(args, env, extraEnv []string) ([]string, []string) {
 		}
 	}
 	return args, env
-}
-
-// mergeEnvPairs replaces existing KEY=... entries in base with overrides instead of
-// appending duplicates.
-// Why: baseEnv retains host HOME after FilterEnv; appending a second HOME=... leaves
-// Unix getenv() returning the first (host) value instead of the isolated temp HOME.
-func mergeEnvPairs(base []string, overrides ...string) []string {
-	out := make([]string, len(base))
-	copy(out, base)
-	for _, pair := range overrides {
-		key, _, ok := strings.Cut(pair, "=")
-		if !ok || key == "" {
-			continue
-		}
-		prefix := key + "="
-		replaced := false
-		for i, existing := range out {
-			if strings.HasPrefix(existing, prefix) {
-				out[i] = pair
-				replaced = true
-			}
-		}
-		if !replaced {
-			out = append(out, pair)
-		}
-	}
-	return out
 }

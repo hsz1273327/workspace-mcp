@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 )
 
 func TestKillDirectTaggedProcessesKillsDetachedChild(t *testing.T) {
@@ -52,7 +53,7 @@ func TestKillDirectTaggedProcessesKillsDetachedChild(t *testing.T) {
 		t.Fatalf("expected detached child %d to be alive before sweep: %v", childPID, err)
 	}
 
-	killDirectTaggedProcesses(runID)
+	_ = procutil.KillTaggedProcesses(subagentRunIDEnv, runID, syscall.SIGKILL)
 
 	if err := syscall.Kill(childPID, 0); err == nil {
 		t.Fatalf("expected detached child %d to be killed by killDirectTaggedProcesses", childPID)

@@ -12,10 +12,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -814,7 +816,7 @@ func waitForCommandContext(ctx context.Context, cmd *exec.Cmd, onCancel func()) 
 	case <-ctx.Done():
 		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 		if cmd != nil && cmd.Cancel == nil && !reaped.Load() {
-			killProcessGroup(cmd)
+			_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
 		}
 		if onCancel != nil {
 			onCancel()
@@ -1111,7 +1113,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 	}
 	switch trimmedCLI {
 	case "git":
-		cmdEnv = setEnvPairs(cmdEnv, [][2]string{
+		cmdEnv = security.SetEnvPairs(cmdEnv, [][2]string{
 			{"GIT_PAGER", "cat"},
 			{"PAGER", "cat"},
 			{"GIT_EDITOR", "false"},
@@ -1134,13 +1136,13 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 			[2]string{"GH_BROWSER", "false"},
 			[2]string{"BROWSER", "false"},
 		)
-		cmdEnv = setEnvPairs(cmdEnv, ghEnv)
+		cmdEnv = security.SetEnvPairs(cmdEnv, ghEnv)
 	}
 	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
 
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	buf := m.newSyncOutputBuffer(taskID, creds)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -1163,7 +1165,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 	waitErr, timedOut := waitForCommandContext(execCtx, cmd, nil)
 
 	duration := time.Since(start)
-	exitCode := extractCommandExitCode(cmd, waitErr)
+	exitCode := procutil.ExtractExitCode(cmd, waitErr)
 	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
@@ -1327,7 +1329,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		return nil, err
 	}
 
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	buf := m.newSyncOutputBuffer(taskID, nil)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -1358,7 +1360,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	}
 
 	duration := time.Since(start)
-	exitCode := extractCommandExitCode(cmd, waitErr)
+	exitCode := procutil.ExtractExitCode(cmd, waitErr)
 	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
@@ -1510,7 +1512,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		logFile = f
 	}
 
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	var redactFn func([]byte) []byte
 	redactMaxLen := 0
 	if m.output != nil {
@@ -1639,7 +1641,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			stillLive := !bt.reaped
 			bt.mu.Unlock()
 			if stillLive {
-				killProcessGroup(bt.cmd)
+				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 			}
 		}
 		if bt.customCancel != nil {
@@ -1668,7 +1670,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			stillLive := !bt.reaped
 			bt.mu.Unlock()
 			if stillLive {
-				killProcessGroup(bt.cmd)
+				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 			}
 		}
 		if bt.customCancel != nil {
@@ -1689,7 +1691,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	}
 
 	now := time.Now()
-	exitCode := extractCommandExitCode(bt.cmd, waitErr)
+	exitCode := procutil.ExtractExitCode(bt.cmd, waitErr)
 
 	bt.mu.Lock()
 	wasKilled := bt.killRequested
@@ -2183,7 +2185,7 @@ func (m *Manager) signalKillBGTask(bt *bgTask) {
 			stillLive := !bt.reaped
 			bt.mu.Unlock()
 			if stillLive {
-				killProcessGroup(bt.cmd)
+				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 			}
 		}
 		if bt.customCancel != nil {
@@ -2358,30 +2360,6 @@ func clampTimeout(requested, def, max time.Duration) time.Duration {
 		return max
 	}
 	return d
-}
-
-// Why: When a command exits 0 but an escaped descendant keeps stdout/stderr open,
-// Go's cmd.Wait() returns exec.ErrWaitDelay after WaitDelay while cmd.ProcessState
-// holds the authoritative exit status (0). Checking ProcessState prevents false failures.
-func extractCommandExitCode(cmd *exec.Cmd, err error) int {
-	if err == nil {
-		return 0
-	}
-	if errors.Is(err, exec.ErrWaitDelay) && cmd != nil && cmd.ProcessState != nil {
-		return cmd.ProcessState.ExitCode()
-	}
-	return extractExitCode(err)
-}
-
-func extractExitCode(err error) int {
-	if err == nil {
-		return 0
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode()
-	}
-	return -1
 }
 
 func missingToolName(err error, fallback string) string {
@@ -2685,28 +2663,6 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 	return commit, release, releaseLifecycle, nil
 }
 
-// setEnvPairs returns a copy of env with each key in pairs replaced (or appended)
-// so non-interactive control-plane defaults cannot be overridden by host env vars.
-func setEnvPairs(env []string, pairs [][2]string) []string {
-	blocked := make(map[string]struct{}, len(pairs))
-	for _, kv := range pairs {
-		blocked[kv[0]] = struct{}{}
-	}
-	out := make([]string, 0, len(env)+len(pairs))
-	for _, entry := range env {
-		if k, _, ok := strings.Cut(entry, "="); ok {
-			if _, override := blocked[k]; override {
-				continue
-			}
-		}
-		out = append(out, entry)
-	}
-	for _, kv := range pairs {
-		out = append(out, kv[0]+"="+kv[1])
-	}
-	return out
-}
-
 func (m *Manager) newSyncOutputBuffer(taskID string, creds *ControlCredentials) *lockedBuffer {
 	return m.newSyncOutputBufferWithLimit(taskID, creds, maxSyncMemoryBytes)
 }
@@ -2770,7 +2726,7 @@ func abortUnregisteredBGTask(bt *bgTask) {
 		bt.cancel()
 	}
 	if bt.cmd != nil && bt.cmd.Cancel == nil {
-		killProcessGroup(bt.cmd)
+		_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 	}
 	if bt.customCancel != nil {
 		bt.customCancel()

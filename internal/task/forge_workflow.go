@@ -310,51 +310,25 @@ func loadRepoIssueTemplate(repoRoot, templateDir string) string {
 			return ""
 		}
 	}
-	root, err := os.OpenRoot(repoRoot)
+	safeRoot, err := security.OpenSafeRoot(repoRoot)
 	if err != nil {
 		return ""
 	}
-	defer func() { _ = root.Close() }()
+	defer func() { _ = safeRoot.Close() }()
 
-	//Why: Validate every path component via root.Lstat before opening with O_NONBLOCK so
-	// in-root symlinks (e.g. -> ../../.git/config), non-regular files, or FIFOs cannot
+	//Why: Open through SafeRoot with RejectSymlinks, DenyGitMetadata, and RegularOnly so
+	// in-root symlinks, non-regular files, FIFOs, or .git/config hardlinks cannot
 	// leak git credentials or stall the control plane.
-	parts := append(append([]string(nil), segs...), "issue.md")
-	var leafInfo os.FileInfo
-	cur := ""
-	for i, seg := range parts {
-		if i == 0 {
-			cur = seg
-		} else {
-			cur += "/" + seg
-		}
-		info, lerr := root.Lstat(cur)
-		if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
-			return ""
-		}
-		if i < len(parts)-1 {
-			if !info.IsDir() {
-				return ""
-			}
-		} else {
-			if !info.Mode().IsRegular() {
-				return ""
-			}
-			leafInfo = info
-		}
-	}
-	f, err := openReadOnlyNoBlock(root, cur)
+	rel := strings.Join(append(append([]string(nil), segs...), "issue.md"), "/")
+	f, err := security.OpenReadOnlyInRoot(safeRoot, rel, security.SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+	})
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = f.Close() }()
-	finfo, err := f.Stat()
-	if err != nil || !finfo.Mode().IsRegular() || !os.SameFile(leafInfo, finfo) {
-		return ""
-	}
-	if gitCfgInfo, gerr := root.Lstat(".git/config"); gerr == nil && os.SameFile(finfo, gitCfgInfo) {
-		return ""
-	}
 	data, err := io.ReadAll(io.LimitReader(f, maxWorkflowTemplateBytes))
 	if err != nil {
 		return ""
@@ -1208,7 +1182,7 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
 			return "", "", err
 		}
-		cmdEnv := setEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
+		cmdEnv := security.SetEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
 		staged, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 		if err != nil {
 			return "", "", fmt.Errorf("inspect staged files for docs check: %w", err)

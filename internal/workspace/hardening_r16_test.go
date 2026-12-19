@@ -36,10 +36,10 @@ func TestSearchCodeBuiltin_UsesOSRootToRejectSymlinkEscape_R16(t *testing.T) {
 	}
 	svc := NewService(guard)
 
-	// Direct searchSingleFile with os.Root must refuse to open symlink escaping root.
-	rootFD, err := os.OpenRoot(guard.Root())
+	// Direct searchSingleFile with SafeRoot must refuse to open symlink escaping root.
+	rootFD, err := security.OpenSafeRoot(guard.Root())
 	if err != nil {
-		t.Fatalf("os.OpenRoot: %v", err)
+		t.Fatalf("OpenSafeRoot: %v", err)
 	}
 	defer func() { _ = rootFD.Close() }()
 

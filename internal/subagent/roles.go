@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // maxSnapshotFiles bounds role-policy snapshot cardinality (var for unit tests).
@@ -229,6 +230,11 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 		return nil, fmt.Errorf("open repo root for snapshot: %w", err)
 	}
 	defer func() { _ = root.Close() }()
+	safeRoot, err := security.OpenSafeRoot(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open safe repo root for snapshot: %w", err)
+	}
+	defer func() { _ = safeRoot.Close() }()
 
 	files := make(map[string]snapshotEntry)
 	symlinks := make(map[string]string)
@@ -244,10 +250,10 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 		return nil
 	}
 	// Capture .git metadata first so security-critical Git files always get priority in maxSnapshotTotalBytes.
-	if err := captureGitMetadataSnapshot(root, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap, captureData, &capturedBytes, skippedBudget); err != nil {
+	if err := captureGitMetadataSnapshot(root, safeRoot, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap, captureData, &capturedBytes, skippedBudget); err != nil {
 		return nil, err
 	}
-	if err := walkRootFiles(root, repoRoot, "", files, symlinks, dirs, other, skippedDirs, captureData, &capturedBytes, skippedBudget); err != nil {
+	if err := walkRootFiles(root, safeRoot, repoRoot, "", files, symlinks, dirs, other, skippedDirs, captureData, &capturedBytes, skippedBudget); err != nil {
 		return nil, err
 	}
 	return &WorkspaceSnapshot{
@@ -260,9 +266,14 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 	}, nil
 }
 
-func hashFileInRoot(root *os.Root, rel string) ([32]byte, error) {
+func hashFileInRoot(safeRoot *security.SafeRoot, rel string) ([32]byte, error) {
 	var zero [32]byte
-	f, err := root.Open(rel)
+	//Why: Snapshot hashing intentionally reads .git/ metadata files as well as workspace files,
+	// so DenyGitMetadata stays false while RejectSymlinks and RegularOnly prevent TOCTOU swaps.
+	f, err := security.OpenReadOnlyInRoot(safeRoot, rel, security.SafeOpenOptions{
+		RejectSymlinks: true,
+		RegularOnly:    true,
+	})
 	if err != nil {
 		return zero, err
 	}
@@ -282,9 +293,9 @@ func normalizeSnapshotMode(m fs.FileMode) fs.FileMode {
 	return m & snapshotModeMask
 }
 
-func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData bool, capturedBytes *int64) (snapshotEntry, error) {
+func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInfo, captureData bool, capturedBytes *int64) (snapshotEntry, error) {
 	if !captureData || info.Size() > maxSnapshotFileBytes || *capturedBytes+info.Size() > maxSnapshotTotalBytes {
-		sum, err := hashFileInRoot(root, rel)
+		sum, err := hashFileInRoot(safeRoot, rel)
 		if err != nil {
 			return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
 		}
@@ -294,21 +305,20 @@ func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData
 	if rem := maxSnapshotTotalBytes - *capturedBytes; rem < limit {
 		limit = rem
 	}
-	f, openErr := root.Open(rel)
-	if openErr != nil {
-		return snapshotEntry{}, fmt.Errorf("open %q: %w", rel, openErr)
-	}
-	data, readErr := io.ReadAll(io.LimitReader(f, limit+1))
-	_ = f.Close()
+	data, readErr := security.ReadFileInRoot(safeRoot, rel, security.SafeOpenOptions{
+		RejectSymlinks: true,
+		RegularOnly:    true,
+		MaxBytes:       limit,
+	})
 	if readErr != nil {
-		return snapshotEntry{}, fmt.Errorf("read %q: %w", rel, readErr)
-	}
-	if int64(len(data)) > limit {
-		sum, err := hashFileInRoot(root, rel)
-		if err != nil {
-			return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
+		if errors.Is(readErr, security.ErrFileTooLarge) {
+			sum, err := hashFileInRoot(safeRoot, rel)
+			if err != nil {
+				return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
+			}
+			return snapshotEntry{hash: sum, mode: normalizeSnapshotMode(info.Mode()), captured: false}, nil
 		}
-		return snapshotEntry{hash: sum, mode: normalizeSnapshotMode(info.Mode()), captured: false}, nil
+		return snapshotEntry{}, fmt.Errorf("read %q: %w", rel, readErr)
 	}
 	*capturedBytes += int64(len(data))
 	return snapshotEntry{
@@ -319,7 +329,7 @@ func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData
 	}, nil
 }
 
-func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
+func captureGitMetadataSnapshot(root *os.Root, safeRoot *security.SafeRoot, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
 	gitInfo, err := root.Lstat(".git")
 	if err != nil || !gitInfo.IsDir() {
 		return nil
@@ -343,7 +353,7 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		entry, capErr := captureRegularFile(root, rel, info, captureData, capturedBytes)
+		entry, capErr := captureRegularFile(safeRoot, rel, info, captureData, capturedBytes)
 		if capErr != nil {
 			return capErr
 		}
@@ -521,7 +531,7 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string, budget *skippedD
 	return sum, nil
 }
 
-func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
+func walkRootFiles(root *os.Root, safeRoot *security.SafeRoot, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
 	var entries []fs.DirEntry
 	var err error
 	if relDir == "" {
@@ -574,7 +584,7 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 				skippedDirs[rel] = digest
 				continue
 			}
-			if err := walkRootFiles(root, repoRoot, rel, out, symlinks, dirs, other, skippedDirs, captureData, capturedBytes, skippedBudget); err != nil {
+			if err := walkRootFiles(root, safeRoot, repoRoot, rel, out, symlinks, dirs, other, skippedDirs, captureData, capturedBytes, skippedBudget); err != nil {
 				return err
 			}
 			continue
@@ -591,7 +601,7 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 		if statErr != nil {
 			return fmt.Errorf("stat %q: %w", rel, statErr)
 		}
-		snapEntry, capErr := captureRegularFile(root, rel, info, captureData, capturedBytes)
+		snapEntry, capErr := captureRegularFile(safeRoot, rel, info, captureData, capturedBytes)
 		if capErr != nil {
 			return capErr
 		}
@@ -1195,263 +1205,13 @@ func deriveConcreteDeniedPaths(repoRoot string, deniedGlobs []string) []string {
 }
 
 func matchesRoleAnyGlob(relPath string, globs []string) bool {
-	slashed := filepath.ToSlash(relPath)
-	for _, g := range globs {
-		if matchRoleGlob(strings.TrimSpace(g), slashed) {
-			return true
-		}
-	}
-	return false
+	return security.MatchAnyGlob(globs, relPath)
 }
 
 // overlapsRoleAnyGlob reports whether a writable glob pattern can match any path also
 // matched by any glob in denied.
 func overlapsRoleAnyGlob(pattern string, denied []string) bool {
-	p := strings.Trim(filepath.ToSlash(strings.TrimSpace(pattern)), "/")
-	if p == "" {
-		return false
-	}
-	for _, raw := range denied {
-		d := strings.Trim(filepath.ToSlash(strings.TrimSpace(raw)), "/")
-		if d == "" {
-			continue
-		}
-		if roleGlobsOverlap(p, d) {
-			return true
-		}
-	}
-	return false
-}
-
-func roleGlobsOverlap(a, b string) bool {
-	aSegs := strings.Split(a, "/")
-	bSegs := strings.Split(b, "/")
-	memo := make(map[[2]int]bool, (len(aSegs)+1)*(len(bSegs)+1))
-	var dp func(i, j int) bool
-	dp = func(i, j int) bool {
-		key := [2]int{i, j}
-		if v, ok := memo[key]; ok {
-			return v
-		}
-		var res bool
-		switch {
-		case i == len(aSegs) && j == len(bSegs):
-			res = true
-		case i < len(aSegs) && aSegs[i] == "**":
-			res = dp(i+1, j) || (j < len(bSegs) && dp(i, j+1))
-		case j < len(bSegs) && bSegs[j] == "**":
-			res = dp(i, j+1) || (i < len(aSegs) && dp(i+1, j))
-		case i == len(aSegs) || j == len(bSegs):
-			res = false
-		default:
-			res = segmentGlobsOverlap(aSegs[i], bSegs[j]) && dp(i+1, j+1)
-		}
-		memo[key] = res
-		return res
-	}
-	return dp(0, 0)
-}
-
-type segmentAtomKind uint8
-
-const (
-	atomLit segmentAtomKind = iota
-	atomAny
-	atomStar
-	atomClass
-)
-
-type segmentAtom struct {
-	kind   segmentAtomKind
-	lit    rune
-	negate bool
-	ranges [][2]rune
-}
-
-func parseSegmentGlob(pattern string) ([]segmentAtom, bool) {
-	runes := []rune(pattern)
-	atoms := make([]segmentAtom, 0, len(runes))
-	for i := 0; i < len(runes); i++ {
-		switch runes[i] {
-		case '*':
-			if len(atoms) == 0 || atoms[len(atoms)-1].kind != atomStar {
-				atoms = append(atoms, segmentAtom{kind: atomStar})
-			}
-		case '?':
-			atoms = append(atoms, segmentAtom{kind: atomAny})
-		case '\\':
-			if i+1 >= len(runes) {
-				return nil, false
-			}
-			i++
-			atoms = append(atoms, segmentAtom{kind: atomLit, lit: runes[i]})
-		case '[':
-			i++
-			neg := false
-			if i < len(runes) && runes[i] == '^' {
-				neg = true
-				i++
-			}
-			var ranges [][2]rune
-			closed := false
-			for i < len(runes) {
-				if runes[i] == ']' && len(ranges) > 0 {
-					closed = true
-					break
-				}
-				lo := runes[i]
-				if lo == '\\' && i+1 < len(runes) {
-					i++
-					lo = runes[i]
-				}
-				hi := lo
-				if i+2 < len(runes) && runes[i+1] == '-' && runes[i+2] != ']' {
-					i += 2
-					hi = runes[i]
-					if hi == '\\' && i+1 < len(runes) {
-						i++
-						hi = runes[i]
-					}
-				}
-				if lo > hi {
-					return nil, false
-				}
-				ranges = append(ranges, [2]rune{lo, hi})
-				i++
-			}
-			if !closed {
-				return nil, false
-			}
-			atoms = append(atoms, segmentAtom{kind: atomClass, negate: neg, ranges: ranges})
-		default:
-			atoms = append(atoms, segmentAtom{kind: atomLit, lit: runes[i]})
-		}
-	}
-	return atoms, true
-}
-
-func (a segmentAtom) matchesRune(r rune) bool {
-	switch a.kind {
-	case atomAny:
-		return r != '/'
-	case atomLit:
-		return r == a.lit
-	case atomClass:
-		if r == '/' {
-			return false
-		}
-		inRange := false
-		for _, rg := range a.ranges {
-			if r >= rg[0] && r <= rg[1] {
-				inRange = true
-				break
-			}
-		}
-		if a.negate {
-			return !inRange
-		}
-		return inRange
-	default:
-		return false
-	}
-}
-
-func atomsOverlapSingleChar(a, b segmentAtom) bool {
-	if a.kind == atomAny || b.kind == atomAny {
-		return true
-	}
-	if a.kind == atomLit {
-		return b.matchesRune(a.lit)
-	}
-	if b.kind == atomLit {
-		return a.matchesRune(b.lit)
-	}
-	// Both are character classes: check boundary candidates plus a witness outside ranges.
-	candidates := make([]rune, 0, len(a.ranges)*2+len(b.ranges)*2+4)
-	for _, rg := range a.ranges {
-		candidates = append(candidates, rg[0], rg[1])
-	}
-	for _, rg := range b.ranges {
-		candidates = append(candidates, rg[0], rg[1])
-	}
-	candidates = append(candidates, 'a', 'A', '0', '_', '\u0100')
-	for _, c := range candidates {
-		if a.matchesRune(c) && b.matchesRune(c) {
-			return true
-		}
-	}
-	if a.negate && b.negate {
-		return true
-	}
-	return false
-}
-
-// segmentGlobsOverlap reports whether two single path-segment globs can match a common string.
-func segmentGlobsOverlap(a, b string) bool {
-	atomsA, okA := parseSegmentGlob(a)
-	atomsB, okB := parseSegmentGlob(b)
-	if !okA || !okB {
-		// Fail closed on malformed glob syntax so invalid patterns cannot bypass overlap checks.
-		return true
-	}
-	n, m := len(atomsA), len(atomsB)
-	dp := make([][]bool, n+1)
-	for i := range dp {
-		dp[i] = make([]bool, m+1)
-	}
-	dp[n][m] = true
-	for i := n; i >= 0; i-- {
-		for j := m; j >= 0; j-- {
-			if i == n && j == m {
-				continue
-			}
-			switch {
-			case i < n && atomsA[i].kind == atomStar:
-				dp[i][j] = dp[i+1][j] || (j < m && dp[i][j+1])
-			case j < m && atomsB[j].kind == atomStar:
-				dp[i][j] = dp[i][j+1] || (i < n && dp[i+1][j])
-			case i < n && j < m:
-				dp[i][j] = atomsOverlapSingleChar(atomsA[i], atomsB[j]) && dp[i+1][j+1]
-			}
-		}
-	}
-	return dp[0][0]
-}
-
-func matchRoleGlob(pattern, target string) bool {
-	if pattern == "" {
-		return false
-	}
-	return matchRoleGlobSegments(strings.Split(filepath.ToSlash(pattern), "/"), strings.Split(filepath.ToSlash(target), "/"))
-}
-
-func matchRoleGlobSegments(pSegs, tSegs []string) bool {
-	for len(pSegs) > 0 {
-		if pSegs[0] == "**" {
-			for len(pSegs) > 1 && pSegs[1] == "**" {
-				pSegs = pSegs[1:]
-			}
-			if len(pSegs) == 1 {
-				return true
-			}
-			for i := 0; i <= len(tSegs); i++ {
-				if matchRoleGlobSegments(pSegs[1:], tSegs[i:]) {
-					return true
-				}
-			}
-			return false
-		}
-		if len(tSegs) == 0 {
-			return false
-		}
-		ok, err := path.Match(pSegs[0], tSegs[0])
-		if err != nil || !ok {
-			return false
-		}
-		pSegs = pSegs[1:]
-		tSegs = tSegs[1:]
-	}
-	return len(tSegs) == 0
+	return security.OverlapsAnyGlob(pattern, denied)
 }
 
 // recoverBaselineOnSnapshotError performs a fail-closed emergency rollback from the
@@ -1469,6 +1229,11 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 		return audit
 	}
 	defer func() { _ = root.Close() }()
+	safeRoot, err := security.OpenSafeRoot(repoRoot)
+	if err != nil {
+		return audit
+	}
+	defer func() { _ = safeRoot.Close() }()
 
 	violatedSet := make(map[string]struct{})
 	rolledBackSet := make(map[string]struct{})
@@ -1553,7 +1318,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 			if normalizeSnapshotMode(info.Mode()) != orig.mode {
 				needsRestore = true
 			}
-			sum, hashErr := hashFileInRoot(root, rel)
+			sum, hashErr := hashFileInRoot(safeRoot, rel)
 			if hashErr != nil || sum != orig.hash {
 				needsRestore = true
 			}
@@ -1574,7 +1339,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 			}
 		} else if lerr == nil && info.Mode().IsRegular() {
 			if chErr := root.Chmod(rel, orig.mode); chErr == nil {
-				if sum, hashErr := hashFileInRoot(root, rel); hashErr == nil && sum == orig.hash {
+				if sum, hashErr := hashFileInRoot(safeRoot, rel); hashErr == nil && sum == orig.hash {
 					recordRollback(rel)
 				}
 			}
@@ -1707,11 +1472,5 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 // Why: Use case-insensitive .git segment matching so case-insensitive filesystems
 // (macOS/Windows) cannot bypass metadata write protection via paths like .GIT/config.
 func hasGitMetadataSegment(rel string) bool {
-	clean := path.Clean(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "./"))
-	for _, seg := range strings.Split(clean, "/") {
-		if strings.EqualFold(seg, ".git") {
-			return true
-		}
-	}
-	return false
+	return security.HasGitMetadataSegment(strings.TrimSpace(rel))
 }

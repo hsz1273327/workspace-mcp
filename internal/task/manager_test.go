@@ -637,7 +637,7 @@ func TestRunControlCLIGitSubcommandAllowlistAndConfigScan(t *testing.T) {
 func TestRunControlCLIPinsGHAndTeaNonInteractiveEnv(t *testing.T) {
 	// Unit test setEnvPairs replacement semantics.
 	base := []string{"PATH=/usr/bin", "PAGER=less", "GH_PAGER=more", "EDITOR=vim", "GH_EDITOR=nano", "KEEP=1"}
-	got := setEnvPairs(base, [][2]string{
+	got := security.SetEnvPairs(base, [][2]string{
 		{"GH_PAGER", "cat"},
 		{"PAGER", "cat"},
 		{"GH_EDITOR", "false"},

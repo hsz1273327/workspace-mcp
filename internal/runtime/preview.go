@@ -10,6 +10,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 )
 
 const devContainerReadFileScript = `if [ ! -f "$1" ]; then echo "file not found or not a regular file" >&2; exit 2; fi; exec cat -- "$1"`
@@ -60,7 +62,7 @@ func (e *DevContainerExecutor) ReadFile(ctx context.Context, workspaceFolder, co
 
 	cmd := exec.CommandContext(readCtx, e.cli, "exec", "--workspace-folder", folder, "sh", "-c", devContainerReadFileScript, "_", cleanPath)
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
-	configureRuntimeCmdGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	//Why: Route stdout through a capped io.Writer with cmd.Run() + WaitDelay instead of
 	// io.ReadAll(StdoutPipe) before cmd.Wait so an escaped descendant holding stdout open
 	// cannot hang ReadContainerFile past readCtx's deadline.

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 )
 
@@ -317,7 +318,7 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 		logFile = f
 	}
 
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	var redactFn func([]byte) []byte
 	redactMaxLen := 0
 	if m.output != nil {

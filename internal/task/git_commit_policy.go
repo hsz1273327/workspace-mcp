@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -294,7 +295,7 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	if eff.enforceDocBranchOnly && (strings.HasPrefix(branch, "doc/") || strings.HasPrefix(branch, "docs/")) {
 		var nonDoc []string
 		for _, f := range stagedFiles {
-			if !matchesAnyGlob(f, eff.docGlobs) && !strings.HasSuffix(strings.ToLower(f), ".md") {
+			if !security.MatchAnyGlob(eff.docGlobs, f) && !strings.HasSuffix(strings.ToLower(f), ".md") {
 				nonDoc = append(nonDoc, f)
 			}
 		}
@@ -333,13 +334,13 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 		var publicTouched []string
 		hasDocChange := false
 		for _, f := range stagedFiles {
-			if matchesAnyGlob(f, eff.docGlobs) {
+			if security.MatchAnyGlob(eff.docGlobs, f) {
 				hasDocChange = true
 			}
 			if isTestFilePath(f) {
 				continue
 			}
-			if matchesAnyGlob(f, eff.publicSurfaceGlobs) {
+			if security.MatchAnyGlob(eff.publicSurfaceGlobs, f) {
 				publicTouched = append(publicTouched, f)
 			}
 		}
@@ -366,7 +367,7 @@ func ensureSameGitTopLevel(ctx context.Context, repoRoot, resolvedDir string, cm
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("git commit policy gate: resolve git toplevel for work_dir: %w", err)
@@ -403,7 +404,7 @@ func gitNameOnlyListInDir(ctx context.Context, repoRoot, resolvedDir, cmdDir str
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = cmdDir
 	cmd.Env = cmdEnv
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -429,7 +430,7 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
 	cmd.Env = cmdEnv
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err == nil {
 		return strings.TrimSpace(string(out)), nil
@@ -441,7 +442,7 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	revCmd := exec.CommandContext(ctx, "git", revArgs...)
 	revCmd.Dir = repoRoot
 	revCmd.Env = cmdEnv
-	configureProcessGroup(revCmd)
+	procutil.ConfigureProcessGroup(revCmd)
 	revOut, revErr := revCmd.Output()
 	if revErr != nil {
 		return "", revErr
@@ -626,7 +627,7 @@ func (s *gitIndexDocSource) Exists(relPath string) bool {
 	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", ":"+relPath)...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	return cmd.Run() == nil
 }
 
@@ -640,7 +641,7 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "blob", ":"+relPath)...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, false, err
@@ -876,7 +877,7 @@ func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
 	cmd.Env = cmdEnv
-	configureProcessGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -936,56 +937,6 @@ func isTestFilePath(relPath string) bool {
 	return strings.HasSuffix(base, "_test.go") ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.")
-}
-
-func matchesAnyGlob(relPath string, globs []string) bool {
-	slashed := filepath.ToSlash(relPath)
-	for _, g := range globs {
-		if matchGlob(strings.TrimSpace(g), slashed) {
-			return true
-		}
-	}
-	return false
-}
-
-// matchGlob matches slash-separated paths against patterns supporting *, ?, and ** (zero or more segments).
-func matchGlob(pattern, target string) bool {
-	if pattern == "" {
-		return false
-	}
-	pSegs := strings.Split(filepath.ToSlash(pattern), "/")
-	tSegs := strings.Split(filepath.ToSlash(target), "/")
-	return matchGlobSegments(pSegs, tSegs)
-}
-
-func matchGlobSegments(pSegs, tSegs []string) bool {
-	for len(pSegs) > 0 {
-		if pSegs[0] == "**" {
-			// Skip consecutive **
-			for len(pSegs) > 1 && pSegs[1] == "**" {
-				pSegs = pSegs[1:]
-			}
-			if len(pSegs) == 1 {
-				return true
-			}
-			for i := 0; i <= len(tSegs); i++ {
-				if matchGlobSegments(pSegs[1:], tSegs[i:]) {
-					return true
-				}
-			}
-			return false
-		}
-		if len(tSegs) == 0 {
-			return false
-		}
-		ok, err := path.Match(pSegs[0], tSegs[0])
-		if err != nil || !ok {
-			return false
-		}
-		pSegs = pSegs[1:]
-		tSegs = tSegs[1:]
-	}
-	return len(tSegs) == 0
 }
 
 func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommitPolicy, project string) error {

@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 )
 
 // DevContainerStatus reports the configuration, running state, and idle tracking metadata
@@ -150,7 +152,7 @@ func (e *DevContainerExecutor) runDevContainerRebuild(ctx context.Context, works
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = workspaceFolder
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
-	configureRuntimeCmdGroup(cmd)
+	procutil.ConfigureProcessGroup(cmd)
 	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {

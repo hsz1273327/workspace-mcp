@@ -1,0 +1,79 @@
+//go:build !unix
+
+package security
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+)
+
+// SafeRoot wraps an os.Root handle on non-Unix platforms.
+type SafeRoot struct {
+	mu       sync.RWMutex
+	root     *os.Root
+	rootPath string
+	closed   bool
+}
+
+// OpenSafeRoot opens dir as a rooted handle on non-Unix platforms.
+func OpenSafeRoot(dir string) (*SafeRoot, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("safefs: root directory must not be empty")
+	}
+	cleanDir := filepath.Clean(dir)
+	root, err := os.OpenRoot(cleanDir)
+	if err != nil {
+		return nil, fmt.Errorf("safefs: open root %q: %w", cleanDir, err)
+	}
+	return &SafeRoot{root: root, rootPath: cleanDir}, nil
+}
+
+// Close releases the underlying root handle. Safe to call multiple times.
+func (r *SafeRoot) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.root == nil {
+		return nil
+	}
+	r.closed = true
+	err := r.root.Close()
+	r.root = nil
+	return err
+}
+
+// OpenReadOnlyInRoot fails closed on non-Unix platforms when symlink-free or .git-denying
+// semantics are requested, because component-pinned O_NOFOLLOW openat is unavailable.
+func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.File, error) {
+	if root == nil {
+		return nil, fmt.Errorf("safefs: nil root")
+	}
+	if _, err := parseSafeRelSegments(rel, opts.DenyGitMetadata); err != nil {
+		return nil, err
+	}
+	if opts.RejectSymlinks || opts.DenyGitMetadata || opts.DenyHardlinks {
+		return nil, fmt.Errorf("safefs: symlink-free and hardlink-checked open is unsupported on %s", runtime.GOOS)
+	}
+	root.mu.RLock()
+	defer root.mu.RUnlock()
+	if root.closed || root.root == nil {
+		return nil, os.ErrClosed
+	}
+	f, err := root.root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	if opts.RegularOnly {
+		info, statErr := f.Stat()
+		if statErr != nil || !info.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, fmt.Errorf("safefs: %q is not a regular file", rel)
+		}
+	}
+	return f, nil
+}
