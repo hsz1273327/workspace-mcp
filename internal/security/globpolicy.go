@@ -151,7 +151,7 @@ func GlobsOverlap(a, b string) bool {
 }
 
 func parseGlobSegmentsStrict(pattern string) ([]string, bool) {
-	if pattern == "" {
+	if strings.TrimSpace(pattern) == "" || pattern != strings.TrimSpace(pattern) {
 		return nil, false
 	}
 	for _, r := range pattern {
@@ -159,8 +159,20 @@ func parseGlobSegmentsStrict(pattern string) ([]string, bool) {
 			return nil, false
 		}
 	}
+	if strings.HasPrefix(pattern, "/") || strings.HasPrefix(pattern, "\\") {
+		return nil, false
+	}
+	if len(pattern) >= 2 && isASCIIAlpha(pattern[0]) && pattern[1] == ':' {
+		return nil, false
+	}
 	segs := strings.Split(normalizeGlobPattern(pattern), "/")
 	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, false
+		}
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return nil, false
+		}
 		if seg != "**" {
 			if _, ok := parseSegmentGlob(seg); !ok {
 				return nil, false

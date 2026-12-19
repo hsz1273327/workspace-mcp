@@ -367,3 +367,42 @@ func TestPinProcessGroupNilSafeAndIdempotentClose(t *testing.T) {
 	pin.Close()
 	pin.Close()
 }
+
+func TestConfigureProcessGroupCancelKillsDescendant(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
+	ConfigureProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	// Wait briefly for child PID file.
+	deadline := time.Now().Add(2 * time.Second)
+	var childPID int
+	for time.Now().Before(deadline) {
+		b, err := os.ReadFile(pidFile)
+		if err == nil && len(strings.TrimSpace(string(b))) > 0 {
+			if n, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && n > 1 {
+				childPID = n
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = cmd.Wait()
+	if childPID <= 1 {
+		t.Fatalf("failed to capture descendant pid")
+	}
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		if err := syscall.Kill(childPID, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = syscall.Kill(childPID, syscall.SIGKILL)
+	t.Fatalf("descendant pid %d survived ConfigureProcessGroup context cancellation", childPID)
+}

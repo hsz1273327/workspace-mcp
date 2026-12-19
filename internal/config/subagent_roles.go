@@ -108,7 +108,7 @@ func validSegmentGlobRanges(pattern string) bool {
 			}
 		case '[':
 			i++
-			if i < len(runes) && (runes[i] == '^' || runes[i] == '!') {
+			if i < len(runes) && runes[i] == '^' {
 				i++
 			}
 			closed := false

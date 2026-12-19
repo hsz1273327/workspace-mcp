@@ -933,3 +933,12 @@ func TestGitCommitPolicyGlobValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRolePathGlobBangLiteralParity(t *testing.T) {
+	if !validSegmentGlobRanges("[!]") {
+		t.Fatalf("validSegmentGlobRanges([!]) = false, want true (literal '!' matching path.Match)")
+	}
+	if !validSegmentGlobRanges("[!a-z]") {
+		t.Fatalf("validSegmentGlobRanges([!a-z]) = false, want true")
+	}
+}

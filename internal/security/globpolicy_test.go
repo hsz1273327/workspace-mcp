@@ -120,6 +120,12 @@ func TestGlobsOverlapAndOverlapsAnyGlob(t *testing.T) {
 		{"internal/**", "other/[unclosed"},
 		{"[a-]", "internal/**"},
 		{"internal/**", "[]a]"},
+		{"../x/**", "internal/**"},
+		{"/etc/**", "internal/**"},
+		{"C:/foo/**", "internal/**"},
+		{"a//b", "internal/**"},
+		{" docs/**", "internal/**"},
+		{"docs./**", "internal/**"},
 	}
 	for _, pair := range overlapping {
 		if !GlobsOverlap(pair[0], pair[1]) {
@@ -132,6 +138,7 @@ func TestGlobsOverlapAndOverlapsAnyGlob(t *testing.T) {
 		{"*.go", "*.md"},
 		{"docs/*.md", "internal/**/*.go"},
 		{"a/b", "a/b/c"},
+		{".git/**", "internal/**"},
 		{"[a-c].txt", "[d-f].txt"},
 		{"[^a-f]", "[b-d]"},
 		{"[b-d]", "[^a-f]"},

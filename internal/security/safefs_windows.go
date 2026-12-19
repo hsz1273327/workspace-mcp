@@ -3,6 +3,7 @@
 package security
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -61,32 +62,19 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	}
 	rejectSymlinks := opts.RejectSymlinks || opts.DenyGitMetadata
 	denyHardlinks := opts.DenyHardlinks || opts.DenyGitMetadata
+	if rejectSymlinks || opts.DenyGitMetadata {
+		//Why: Windows lacks Unix stepwise openat(O_DIRECTORY|O_NOFOLLOW) on a pinned dirfd,
+		// and Lstat + os.Root.Open + SameFile leaves an intermediate-parent junction/symlink
+		// TOCTOU window that can bypass DenyGitMetadata. Fail closed until handle-based
+		// per-component reparse-point traversal is implemented.
+		return nil, fmt.Errorf("safefs: no-symlink/git-metadata confinement on windows: %w", errors.ErrUnsupported)
+	}
 	cleanRel := path.Join(segments...)
 
 	root.mu.RLock()
 	defer root.mu.RUnlock()
 	if root.closed || root.root == nil {
 		return nil, os.ErrClosed
-	}
-
-	var leafLstat os.FileInfo
-	if rejectSymlinks {
-		//Why: os.Root enforces root confinement on Windows, while stepwise Lstat rejects
-		// in-root symlinks and directory junctions/reparse points before opening.
-		for i := range segments {
-			prefix := path.Join(segments[:i+1]...)
-			st, lerr := root.root.Lstat(prefix)
-			if lerr != nil {
-				return nil, lerr
-			}
-			if st.Mode()&os.ModeSymlink != 0 || st.Mode()&os.ModeIrregular != 0 {
-				return nil, fmt.Errorf("safefs: %q traverses symlink or reparse point", rel)
-			}
-			if i < len(segments)-1 && !st.IsDir() {
-				return nil, fmt.Errorf("safefs: %q intermediate segment %q is not a directory", rel, segments[i])
-			}
-			leafLstat = st
-		}
 	}
 
 	f, err := root.root.Open(cleanRel)
@@ -97,10 +85,6 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	if err != nil {
 		_ = f.Close()
 		return nil, err
-	}
-	if leafLstat != nil && !os.SameFile(leafLstat, info) {
-		_ = f.Close()
-		return nil, fmt.Errorf("safefs: %q changed concurrently during open", rel)
 	}
 	if opts.RegularOnly && !info.Mode().IsRegular() {
 		_ = f.Close()

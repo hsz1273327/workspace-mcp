@@ -28,15 +28,13 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 		cmd.WaitDelay = defaultCmdWaitDelay
 	}
 	//Why: Only wrap cmd.Cancel when non-nil to preserve explicit opt-out semantics.
-	// Delegating to origCancel (cmd.Process.Kill) keeps cancellation synchronized with
-	// os.Process's internal sigMu/pidfd state so watchCtx can never signal a recycled
-	// PID/PGID after Process.Wait reaps the leader; full PGID teardown is performed by
-	// callers under ReapGuard via KillProcessGroup. Mapping nil/ESRCH/ErrProcessDone to
-	// os.ErrProcessDone prevents watchCtx from clobbering a natural exit with ctx.Err().
+	// Kill the entire process group (-pid) so direct exec.CommandContext users do not
+	// leave same-PGID descendants alive. Mapping nil/ESRCH/ErrProcessDone to
+	// os.ErrProcessDone prevents os/exec watchCtx from clobbering a natural leader exit
+	// with ctx.Err() while descendants still hold the PGID. Real errors (e.g. EPERM) propagate.
 	if cmd.Cancel != nil {
-		origCancel := cmd.Cancel
 		cmd.Cancel = func() error {
-			err := origCancel()
+			err := KillProcessGroup(cmd, syscall.SIGKILL)
 			if err == nil || errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
 				return os.ErrProcessDone
 			}

@@ -316,7 +316,7 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 		}
 	}
 
-	root, err := os.OpenRoot(repoRoot)
+	root, err := security.OpenSafeRoot(repoRoot)
 	if err != nil {
 		return fmt.Errorf("git commit policy gate: open repo root: %w", err)
 	}
@@ -583,16 +583,28 @@ type commitDocSource interface {
 }
 
 type rootDocSource struct {
-	root *os.Root
+	root *security.SafeRoot
 }
 
 func (s *rootDocSource) Exists(relPath string) bool {
-	_, err := s.root.Stat(relPath)
-	return err == nil
+	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+	})
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
 }
 
 func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
-	f, err := s.root.Open(relPath)
+	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
@@ -612,7 +624,7 @@ type gitIndexDocSource struct {
 	repoRoot          string
 	resolvedDir       string
 	cmdEnv            []string
-	root              *os.Root
+	root              *security.SafeRoot
 	worktreeOverrides map[string]struct{}
 }
 
@@ -629,8 +641,7 @@ func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
 
 func (s *gitIndexDocSource) Exists(relPath string) bool {
 	if _, ok := s.worktreeOverrides[relPath]; ok {
-		_, err := s.root.Stat(relPath)
-		return err == nil
+		return (&rootDocSource{root: s.root}).Exists(relPath)
 	}
 	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", ":"+relPath)...)
 	cmd.Dir = s.repoRoot
@@ -729,7 +740,7 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 	return broken, nil
 }
 
-func extractCommitMessage(ctx context.Context, root *os.Root, repoRoot, resolvedDir string, cmdEnv, commitArgs []string) string {
+func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot, resolvedDir string, cmdEnv, commitArgs []string) string {
 	// Why: Model Git's commit-message precedence and --cleanup=scissors semantics so an
 	// ignored `-t/--template` or text after a scissors cut line cannot satisfy the
 	// Docs-Reviewed trailer check when the real commit message lacks it.
@@ -891,7 +902,7 @@ func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, 
 	return string(out)
 }
 
-func readCommitMsgFile(root *os.Root, repoRoot, resolvedDir, filePath string) string {
+func readCommitMsgFile(root *security.SafeRoot, repoRoot, resolvedDir, filePath string) string {
 	trimmed := strings.TrimSpace(filePath)
 	if trimmed == "" || trimmed == "-" {
 		return ""
@@ -912,12 +923,12 @@ func readCommitMsgFile(root *os.Root, repoRoot, resolvedDir, filePath string) st
 	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
 		return ""
 	}
-	f, err := root.Open(cleanRel)
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = f.Close() }()
-	b, err := io.ReadAll(io.LimitReader(f, maxCommitMsgFileBytes))
+	b, err := security.ReadFileInRoot(root, cleanRel, security.SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+		MaxBytes:        maxCommitMsgFileBytes,
+	})
 	if err != nil {
 		return ""
 	}
@@ -950,7 +961,7 @@ func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommit
 		return nil
 	}
 	eff := resolveEffectiveGitCommitPolicy(policy, project)
-	root, err := os.OpenRoot(repoRoot)
+	root, err := security.OpenSafeRoot(repoRoot)
 	if err != nil {
 		return fmt.Errorf("git commit policy gate: open repo root: %w", err)
 	}
