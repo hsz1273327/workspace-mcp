@@ -11,8 +11,9 @@ import (
 )
 
 // ConfigureProcessGroup places cmd in its own process group, applies a bounded
-// default WaitDelay when unset, and wraps any existing cmd.Cancel hook so that
-// natural leader exit races return os.ErrProcessDone without raw PID signaling.
+// default WaitDelay when unset, and replaces any non-nil cmd.Cancel hook with
+// full process-group SIGKILL teardown (mapping nil/ESRCH/ErrProcessDone to
+// os.ErrProcessDone so natural leader exit races are not clobbered by ctx.Err()).
 func ConfigureProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil {
 		return

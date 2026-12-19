@@ -131,15 +131,11 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		canceled = true
 		if cmd != nil {
 			reaped.DoIfNotReaped(func() {
-				if pgPin.Pinned() {
-					_ = KillProcessGroup(cmd, syscall.SIGKILL)
-				} else if cmd.Process != nil {
-					//Why: Without a kernel pidfd pin, raw kill(-pid) can race with
-					// kernel reap and hit a recycled PGID; fall back to os.Process.Kill
-					// (leader-only; known residual descendant leak on kernels/seccomp
-					// blocking pidfd_open) which stdlib synchronizes via sigMu.
-					_ = cmd.Process.Kill()
-				}
+				//Why: On Linux, pgPin holds a pidfd pinning the leader PID/PGID until
+				// WaitWithContext returns; on non-Linux Unix (darwin/BSD) or kernels without
+				// pidfd_open, KillProcessGroup under ReapGuard preserves full PGID teardown
+				// without leaking descendants (Windows KillProcessGroup delegates to Process.Kill).
+				_ = KillProcessGroup(cmd, syscall.SIGKILL)
 			})
 		}
 		if onCancel != nil {

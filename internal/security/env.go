@@ -13,13 +13,13 @@ func envKeyNorm(key string) string {
 }
 
 // MergeEnvPairs returns a copy of base with KEY=VALUE entries from overrides
-// replacing any matching keys in-place (deduplicating repeated keys in base,
-// case-insensitively on Windows to match os/exec) and appending new keys in
-// deterministic order.
+// replacing any matching keys in-place (deduplicating repeated keys in base
+// using deterministic first-occurrence order, case-insensitively on Windows)
+// and appending new keys in deterministic order.
 func MergeEnvPairs(base, overrides []string) []string {
-	//Why: Unix getenv() returns the first matching KEY= entry while Windows os/exec
-	// deduplicates case-insensitively keeping the last entry; replacing in-place and
-	// deduplicating with platform key semantics guarantees overrides always win.
+	//Why: Keep deterministic first-occurrence deduplication (matching Unix getenv()
+	// lookup order) while normalizing keys case-insensitively on Windows so an
+	// override always replaces any casing variant and leaves no shadowing duplicate.
 	overrideVal := make(map[string]string, len(overrides))
 	overrideOrder := make([]string, 0, len(overrides))
 	for _, pair := range overrides {

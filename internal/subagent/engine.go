@@ -850,35 +850,23 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}()
 
 	var waitErr error
-	timedOut := false
+	canceled := false
 	select {
 	case waitErr = <-waitDone:
 	case <-execCtx.Done():
-		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
+		canceled = true
 		prep.Cancel()
 		waitErr = <-waitDone
-	}
-	if execCtx.Err() != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-		timedOut = true
 	}
 	// Always quiesce any lingering host/container processes on completion (idempotent).
 	prep.Cancel()
 
 	duration := time.Since(start)
-	exitCode := 0
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		switch {
-		//Why: Treat exec.ErrWaitDelay using cmd.ProcessState when the subagent process
-		// exited cleanly (0) and only an escaped grandchild held stdio pipes open.
-		case errors.Is(waitErr, exec.ErrWaitDelay) && cmd != nil && cmd.ProcessState != nil:
-			exitCode = cmd.ProcessState.ExitCode()
-		case errors.As(waitErr, &exitErr):
-			exitCode = exitErr.ExitCode()
-		default:
-			exitCode = -1
-		}
-	}
+	exitCode := procutil.ExtractExitCode(cmd, waitErr)
+	//Why: Mirror procutil.WaitWithContext so a clean exit-0 (including ErrWaitDelay
+	// after leader exit-0) racing execCtx deadline expiry is never misclassified as timed out.
+	timedOut := canceled && errors.Is(execCtx.Err(), context.DeadlineExceeded) &&
+		waitErr != nil && (!errors.Is(waitErr, exec.ErrWaitDelay) || exitCode != 0)
 
 	cleanStdout := e.RedactSecrets(stdoutBuf.Bytes())
 	cleanStderr := e.RedactSecrets(stderrBuf.Bytes())

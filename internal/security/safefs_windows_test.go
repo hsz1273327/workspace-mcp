@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -59,5 +60,34 @@ func TestSafeRootWindowsBasicAndHardlinkGuards(t *testing.T) {
 	}
 	if _, err := OpenReadOnlyInRoot(root, "alias.txt", SafeOpenOptions{DenyGitMetadata: true, RegularOnly: true}); err == nil {
 		t.Fatalf("expected hardlink to .git/config to be rejected")
+	}
+}
+
+func TestSafeRootWindowsRejectsJunctionAndSymlink(t *testing.T) {
+	dir := t.TempDir()
+	gitDir := filepath.Join(dir, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	junction := filepath.Join(dir, "sub")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, gitDir).CombinedOutput(); err != nil {
+		t.Skipf("mklink /J unavailable in test environment: %v (%s)", err, string(out))
+	}
+
+	root, err := OpenSafeRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenSafeRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if _, err := OpenReadOnlyInRoot(root, "sub/config", SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+	}); err == nil {
+		t.Fatalf("expected junction traversal sub/config -> .git/config to be rejected")
 	}
 }
