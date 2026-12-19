@@ -185,11 +185,12 @@ func isGitCommitCommand(args []string) (bool, []string) {
 		if sa == "--" {
 			break
 		}
-		if sa == "--help" || sa == "-h" || sa == "--dry-run" {
+		canon := canonicalizeCommitLongOption(sa)
+		if canon == "--help" || sa == "-h" || canon == "--dry-run" {
 			return false, nil
 		}
 		if strings.HasPrefix(sa, "-") && !strings.Contains(sa, "=") && commitOptionConsumesNextArg(sa) {
-			j++ // skip the option value so `-m --help` / `-m --dry-run` cannot bypass commit policy
+			j++ // skip the option value so `-m --help` / `--mess --dry-run` cannot bypass commit policy
 		}
 	}
 	return true, subArgs
@@ -469,8 +470,46 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	return strings.TrimSpace(string(revOut)), nil
 }
 
+// gitCommitLongOptions is the canonical list of `git commit` long options used to
+// expand unambiguous Git parse-options abbreviations (e.g. `--mess` -> `--message`,
+// `--cle` -> `--cleanup`, `--dry` -> `--dry-run`) so abbreviations cannot bypass policy.
+var gitCommitLongOptions = []string{
+	"--ahead-behind", "--all", "--allow-empty", "--allow-empty-message", "--amend",
+	"--author", "--branch", "--cleanup", "--date", "--dry-run", "--edit", "--file",
+	"--fixup", "--gpg-sign", "--help", "--include", "--interactive", "--long",
+	"--message", "--no-ahead-behind", "--no-edit", "--no-gpg-sign", "--no-post-rewrite",
+	"--no-signoff", "--no-status", "--no-verify", "--null", "--only", "--patch",
+	"--pathspec-file-nul", "--pathspec-from-file", "--porcelain", "--quiet",
+	"--reedit-message", "--reset-author", "--reuse-message", "--short", "--signoff",
+	"--squash", "--status", "--template", "--trailer", "--untracked-files",
+	"--verbose", "--verify",
+}
+
+func canonicalizeCommitLongOption(flagName string) string {
+	if !strings.HasPrefix(flagName, "--") || len(flagName) <= 2 || strings.Contains(flagName, "=") {
+		return flagName
+	}
+	match := ""
+	for _, opt := range gitCommitLongOptions {
+		if opt == flagName {
+			return opt
+		}
+		if strings.HasPrefix(opt, flagName) {
+			if match != "" {
+				return flagName // ambiguous abbreviation
+			}
+			match = opt
+		}
+	}
+	if match != "" {
+		return match
+	}
+	return flagName
+}
+
 func commitOptionConsumesNextArg(arg string) bool {
-	switch arg {
+	canon := canonicalizeCommitLongOption(arg)
+	switch canon {
 	case "-m", "--message",
 		"-F", "--file",
 		"-t", "--template",
@@ -509,7 +548,7 @@ func commitHasAllFlag(commitArgs []string) bool {
 		if arg == "--" {
 			break
 		}
-		if arg == "--all" {
+		if canonicalizeCommitLongOption(arg) == "--all" {
 			return true
 		}
 		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
@@ -852,65 +891,63 @@ func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot
 		if arg == "--" {
 			break
 		}
+		flagPart, eqVal, hasEq := strings.Cut(arg, "=")
+		canonFlag := canonicalizeCommitLongOption(flagPart)
 		switch {
-		case arg == "--message":
+		case canonFlag == "--message" && !hasEq:
 			if i+1 < len(commitArgs) {
 				explicitParts = append(explicitParts, commitArgs[i+1])
 				i++
 			}
-		case strings.HasPrefix(arg, "--message="):
-			explicitParts = append(explicitParts, strings.TrimPrefix(arg, "--message="))
-		case arg == "--file":
+		case canonFlag == "--message" && hasEq:
+			explicitParts = append(explicitParts, eqVal)
+		case canonFlag == "--file" && !hasEq:
 			if i+1 < len(commitArgs) {
 				if content := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); content != "" {
 					explicitParts = append(explicitParts, content)
 				}
 				i++
 			}
-		case strings.HasPrefix(arg, "--file="):
-			if content := readCommitMsgFile(root, repoRoot, resolvedDir, strings.TrimPrefix(arg, "--file=")); content != "" {
+		case canonFlag == "--file" && hasEq:
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, eqVal); content != "" {
 				explicitParts = append(explicitParts, content)
 			}
-		case arg == "--template":
+		case canonFlag == "--template" && !hasEq:
 			if i+1 < len(commitArgs) {
 				if content := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); content != "" {
 					templateParts = append(templateParts, content)
 				}
 				i++
 			}
-		case strings.HasPrefix(arg, "--template="):
-			if content := readCommitMsgFile(root, repoRoot, resolvedDir, strings.TrimPrefix(arg, "--template=")); content != "" {
+		case canonFlag == "--template" && hasEq:
+			if content := readCommitMsgFile(root, repoRoot, resolvedDir, eqVal); content != "" {
 				templateParts = append(templateParts, content)
 			}
-		case arg == "--reuse-message" || arg == "--reedit-message":
+		case (canonFlag == "--reuse-message" || canonFlag == "--reedit-message") && !hasEq:
 			if i+1 < len(commitArgs) {
 				if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, commitArgs[i+1]); content != "" {
 					explicitParts = append(explicitParts, content)
 				}
 				i++
 			}
-		case strings.HasPrefix(arg, "--reuse-message="):
-			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, strings.TrimPrefix(arg, "--reuse-message=")); content != "" {
+		case (canonFlag == "--reuse-message" || canonFlag == "--reedit-message") && hasEq:
+			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, eqVal); content != "" {
 				explicitParts = append(explicitParts, content)
 			}
-		case strings.HasPrefix(arg, "--reedit-message="):
-			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, strings.TrimPrefix(arg, "--reedit-message=")); content != "" {
-				explicitParts = append(explicitParts, content)
-			}
-		case arg == "--cleanup":
+		case canonFlag == "--cleanup" && !hasEq:
 			if i+1 < len(commitArgs) {
 				cleanupMode = strings.ToLower(strings.TrimSpace(commitArgs[i+1]))
 				i++
 			}
-		case strings.HasPrefix(arg, "--cleanup="):
-			cleanupMode = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--cleanup=")))
-		case arg == "--trailer":
+		case canonFlag == "--cleanup" && hasEq:
+			cleanupMode = strings.ToLower(strings.TrimSpace(eqVal))
+		case canonFlag == "--trailer" && !hasEq:
 			if i+1 < len(commitArgs) {
 				trailerParts = append(trailerParts, commitArgs[i+1])
 				i++
 			}
-		case strings.HasPrefix(arg, "--trailer="):
-			trailerParts = append(trailerParts, strings.TrimPrefix(arg, "--trailer="))
+		case canonFlag == "--trailer" && hasEq:
+			trailerParts = append(trailerParts, eqVal)
 		case strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) >= 2:
 			// Parse standalone or bundled short options (e.g. -am "msg", -aF file, -aC HEAD).
 			shorts := arg[1:]

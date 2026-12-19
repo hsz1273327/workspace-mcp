@@ -318,3 +318,29 @@ func TestSafeRootConcurrentCloseAndOpenRace(t *testing.T) {
 		t.Fatalf("expected os.ErrClosed after Close, got: %v", err)
 	}
 }
+
+
+func TestPathGuardOpenFIFONonBlocking(t *testing.T) {
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "guard.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	guard, err := NewPathGuard(dir, nil)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, openErr := guard.Open(fifoPath)
+		done <- openErr
+	}()
+	select {
+	case openErr := <-done:
+		if openErr == nil {
+			t.Fatalf("expected PathGuard.Open on FIFO to fail")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("PathGuard.Open blocked on FIFO instead of failing non-blockingly")
+	}
+}

@@ -858,11 +858,15 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	waitDone := make(chan error, 1)
 	go func() {
-		if !pinned && procutil.WaitBeforeReap(cmd) {
-			//Why: Without a pidfd pin, quiesce any lingering same-PGID descendants
-			// (including env-scrubbed children) while the leader is still an un-reaped
-			// zombie before MarkReaped() + cmd.Wait() reaps it.
-			prep.Cancel()
+		if !pinned {
+			if procutil.WaitBeforeReap(cmd) {
+				//Why: Without a pidfd pin, quiesce any lingering same-PGID descendants
+				// (including env-scrubbed children) while the leader is still an un-reaped
+				// zombie before MarkReaped() + cmd.Wait() reaps it.
+				prep.Cancel()
+			}
+			//Why: Also mark reaped before cmd.Wait() if WaitBeforeReap returned false
+			// so concurrent cancellation never issues raw kill(-pid) across a reap.
 			prep.MarkReaped()
 		}
 		err := cmd.Wait()
@@ -877,6 +881,9 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	case <-execCtx.Done():
 		canceled = true
 		prep.Cancel()
+		if !pinned && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 		waitErr = <-waitDone
 	}
 	// Always quiesce any lingering host/container processes on completion (idempotent).

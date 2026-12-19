@@ -159,12 +159,18 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	defer reaped.ClosePin()
 	waitDone := make(chan error, 1)
 	go func() {
-		if !pinned && WaitBeforeReap(cmd) {
-			//Why: Without a pidfd pin, the leader is currently an un-reaped zombie
-			// whose PID/PGID cannot be reused yet. Quiesce any lingering same-PGID
-			// descendants while still un-reaped so they cannot leak or stall WaitDelay
-			// after MarkReaped() blocks subsequent raw PGID signaling.
-			_ = KillProcessGroup(cmd, syscall.SIGKILL)
+		if !pinned {
+			if WaitBeforeReap(cmd) {
+				//Why: Without a pidfd pin, the leader is currently an un-reaped zombie
+				// whose PID/PGID cannot be reused yet. Quiesce any lingering same-PGID
+				// descendants while still un-reaped so they cannot leak or stall WaitDelay
+				// after MarkReaped() blocks subsequent raw PGID signaling.
+				_ = KillProcessGroup(cmd, syscall.SIGKILL)
+			}
+			//Why: Even if WaitBeforeReap returned false (e.g. wait_other.go or waitid
+			// blocked), mark reaped BEFORE cmd.Wait() so concurrent cancellation never
+			// sends raw kill(-pid) across a kernel reap boundary; ctx.Done falls back
+			// to cmd.Process.Kill() which is protected by os.Process's internal done state.
 			reaped.MarkReaped()
 		}
 		err := cmd.Wait()
@@ -184,10 +190,13 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 			if cmd != nil {
 				//Why: DoIfNotReaped allows signaling while !reaped OR while the pidfd pin
 				// is active (preventing PID/PGID reuse even during WaitDelay), and blocks
-				// post-reap raw PGID signals on unpinned platforms.
-				reaped.DoIfNotReaped(func() {
+				// post-reap raw PGID signals on unpinned platforms; if blocked, fall back
+				// to cmd.Process.Kill() which synchronizes with os.Process's done state.
+				if !reaped.DoIfNotReaped(func() {
 					_ = KillProcessGroup(cmd, syscall.SIGKILL)
-				})
+				}) && cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
 			}
 			if onCancel != nil {
 				onCancel()

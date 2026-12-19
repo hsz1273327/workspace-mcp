@@ -226,3 +226,20 @@ func TestCommitOptionalShortOptionClusterAndCommentCharStripping(t *testing.T) {
 		t.Fatalf("stripGitCommentLines(';') leaked trailer: %q", got)
 	}
 }
+
+
+func TestCommitAbbreviatedLongOptionsCannotBypassPolicy(t *testing.T) {
+	// --mess expands to --message and consumes --dry-run as its value, so isGitCommitCommand must stay true.
+	isCommit, _ := isGitCommitCommand([]string{"commit", "--mess", "--dry-run"})
+	if !isCommit {
+		t.Fatalf("expected `git commit --mess --dry-run` to remain recognized as a commit")
+	}
+	// --cle=scissors expands to --cleanup=scissors and must strip the scissors tail.
+	got := extractCommitMessage(context.Background(), nil, "", "", nil, []string{
+		"--cle=scissors",
+		"--mess=feat: test\n# ------------------------ >8 ------------------------\nDocs-Reviewed: no-change",
+	})
+	if strings.Contains(got, "Docs-Reviewed") {
+		t.Fatalf("expected --cle=scissors to strip trailer after scissors cut, got %q", got)
+	}
+}

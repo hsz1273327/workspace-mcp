@@ -34,6 +34,9 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 	// os.ErrProcessDone prevents os/exec watchCtx from clobbering a natural leader exit
 	// with ctx.Err() while descendants still hold the PGID. Real errors (e.g. EPERM) propagate.
 	if cmd.Cancel != nil {
+		//Why: Callers needing guaranteed post-reap PID-reuse protection must use
+		// ConfigureManagedProcessGroup + WaitWithContext (os/exec writes ProcessState
+		// concurrently with watchCtx calling Cancel, so Cancel cannot read ProcessState).
 		cmd.Cancel = func() error {
 			err := KillProcessGroup(cmd, syscall.SIGKILL)
 			if err == nil || errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {

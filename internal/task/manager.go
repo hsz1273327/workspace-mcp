@@ -1618,18 +1618,27 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	}
 	waitDone := make(chan error, 1)
 	go func() {
-		if !pinned && procutil.WaitBeforeReap(bt.cmd) {
-			//Why: Without a pidfd pin, the leader is still an un-reaped zombie whose
-			// PID/PGID cannot be reused yet. Unconditionally quiesce any lingering
-			// same-PGID descendants and consume the sync.Once-wrapped customCancel
-			// while still un-reaped so a concurrent KillBG/taskCtx.Done() cannot
-			// invoke customCancel() between cmd.Wait() reaping and fireOnReaped().
-			bt.mu.Lock()
-			_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
-			bt.reaped = true
-			bt.mu.Unlock()
-			if bt.customCancel != nil {
-				bt.customCancel()
+		if !pinned {
+			if procutil.WaitBeforeReap(bt.cmd) {
+				//Why: Without a pidfd pin, the leader is still an un-reaped zombie whose
+				// PID/PGID cannot be reused yet. Unconditionally quiesce any lingering
+				// same-PGID descendants and consume the sync.Once-wrapped customCancel
+				// while still un-reaped so a concurrent KillBG/taskCtx.Done() cannot
+				// invoke customCancel() between cmd.Wait() reaping and fireOnReaped().
+				bt.mu.Lock()
+				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+				bt.reaped = true
+				bt.mu.Unlock()
+				if bt.customCancel != nil {
+					bt.customCancel()
+				}
+			} else {
+				//Why: Neither pidfd nor WaitBeforeReap is available; fail closed by
+				// marking bt.reaped before cmd.Wait() so KillBG/ctx.Done falls back
+				// to cmd.Process.Kill() instead of racing raw kill(-pid) with reap.
+				bt.mu.Lock()
+				bt.reaped = true
+				bt.mu.Unlock()
 			}
 		}
 		err := bt.cmd.Wait()
@@ -1691,10 +1700,15 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	// WaitWithContext, and Engine.Run) before releasing repo locks or running post hooks.
 	if bt.cmd != nil {
 		bt.mu.Lock()
+		signaled := false
 		if !bt.reaped || bt.pgPin.Pinned() {
 			_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+			signaled = true
 		}
 		bt.mu.Unlock()
+		if !signaled && bt.cmd.Process != nil {
+			_ = bt.cmd.Process.Kill()
+		}
 	}
 	// Always quiesce external background processes (e.g. Docker subagent containers
 	// or detached/env-scrubbed child groups) before formatSummary / EnforceWritePolicy executes.

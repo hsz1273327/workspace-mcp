@@ -398,49 +398,22 @@ func (g *PathGuard) Open(target string) (*os.File, string, error) {
 			return nil, "", fmt.Errorf("path %q accesses protected .git metadata", target)
 		}
 	}
-	root, err := os.OpenRoot(baseRoot)
+	//Why: Delegate to SafeRoot/OpenReadOnlyInRoot (O_NONBLOCK + fd-pinned openat2/stepwise
+	// O_NOFOLLOW on Unix, NtCreateFile FILE_OPEN_REPARSE_POINT on Windows) so ReadFileContext
+	// and ReadFileBytes cannot hang on a concurrently swapped FIFO or traverse a swapped symlink.
+	safeRoot, err := OpenSafeRoot(baseRoot)
 	if err != nil {
 		return nil, "", fmt.Errorf("open confined root for %q: %w", target, err)
 	}
-	defer func() { _ = root.Close() }()
+	defer func() { _ = safeRoot.Close() }()
 
-	//Why: g.Resolve has already resolved all legitimate symlinks, so no component of rel
-	// should be a symlink inside baseRoot. Lstat every path prefix via os.Root before opening
-	// and verify os.SameFile on the opened fd so a concurrent writer cannot swap a component
-	// to an in-repo symlink pointing at .git/ between Resolve and root.Open.
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	for i := range parts {
-		prefix := filepath.FromSlash(strings.Join(parts[:i+1], "/"))
-		linfo, lerr := root.Lstat(prefix)
-		if lerr != nil {
-			return nil, "", lerr
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			return nil, "", fmt.Errorf("path %q traverses unexpected symlink component %q", target, parts[i])
-		}
-	}
-	info, err := root.Lstat(rel)
+	f, err := OpenReadOnlyInRoot(safeRoot, filepath.ToSlash(rel), SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+	})
 	if err != nil {
 		return nil, "", err
-	}
-	if info.IsDir() {
-		return nil, "", fmt.Errorf("path %q is a directory", target)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, "", fmt.Errorf("path %q is not a regular file", target)
-	}
-	f, err := root.Open(rel)
-	if err != nil {
-		return nil, "", err
-	}
-	finfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, "", err
-	}
-	if !os.SameFile(info, finfo) || !finfo.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, "", fmt.Errorf("path %q changed concurrently during open", target)
 	}
 	return f, resolved, nil
 }
