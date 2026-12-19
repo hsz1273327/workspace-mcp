@@ -214,6 +214,14 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		cancel()
 		return nil, err
 	}
+	if customCancel != nil {
+		//Why: Wrap customCancel in sync.Once so cancellation, kill, cleanupOnFailure,
+		// abortUnregisteredBGTask, and post-exit quiesce paths can never invoke a caller's
+		// cancel callback more than once even if it is not self-idempotent.
+		rawCancel := customCancel
+		var cancelOnce sync.Once
+		customCancel = func() { cancelOnce.Do(rawCancel) }
+	}
 
 	var logFile *os.File
 	var logPath string

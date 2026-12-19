@@ -670,6 +670,14 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 	}
 
 	scanner := bufio.NewScanner(bytes.NewReader(data))
+	//Why: data is already bounded to a 64 KiB prefix by ReadPrefix; size the scanner buffer to
+	// len(data)+1 and check scanner.Err() so a long first line (>64 KiB) cannot trigger
+	// bufio.ErrTooLong and silently bypass bilingual top-of-file link verification.
+	maxTok := len(data) + 1
+	if maxTok < 64*1024 {
+		maxTok = 64 * 1024
+	}
+	scanner.Buffer(make([]byte, 0, maxTok), maxTok)
 	dir := path.Dir(relPath)
 	var broken []string
 	lineNum := 0
@@ -706,6 +714,9 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 				broken = append(broken, rawTarget)
 			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan markdown links in %s: %w", relPath, err)
 	}
 	return broken, nil
 }

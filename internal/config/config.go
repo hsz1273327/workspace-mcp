@@ -2081,7 +2081,7 @@ func validateEmailNotification(e EmailNotificationConfig) error {
 		return errors.New("notifications.email.send_timeout must be positive")
 	}
 	for _, st := range e.OnStatuses {
-		switch st {
+		switch strings.ToLower(strings.TrimSpace(st)) {
 		case "completed", "failed", "killed", "timed_out":
 		default:
 			return fmt.Errorf("invalid notifications.email.on_statuses entry %q", st)
@@ -2121,7 +2121,7 @@ func validateWebhookNotification(w WebhookNotificationConfig) error {
 		return err
 	}
 	for _, st := range w.OnStatuses {
-		switch st {
+		switch strings.ToLower(strings.TrimSpace(st)) {
 		case "completed", "failed", "killed", "timed_out":
 		default:
 			return fmt.Errorf("invalid notifications.webhook.on_statuses entry %q", st)

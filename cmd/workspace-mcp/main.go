@@ -158,11 +158,13 @@ func runServer(configPath string) error {
 	// Ordered shutdown: stop active tasks first, then managed subagent containers,
 	// then remove temporary credential files so in-flight tasks never lose config mid-run.
 	defer func() {
-		taskMgr.Shutdown()
+		drained := taskMgr.ShutdownWithStatus()
 		if subagentEng != nil {
 			subagentEng.Shutdown()
 		}
-		if controlCreds != nil {
+		//Why: Only remove ephemeral control credential files if all tasks actually drained;
+		// otherwise avoid deleting askpass/gh/tea configs underneath straggling child processes.
+		if controlCreds != nil && drained {
 			controlCreds.Close()
 		}
 	}()

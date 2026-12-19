@@ -404,7 +404,22 @@ func (g *PathGuard) Open(target string) (*os.File, string, error) {
 	}
 	defer func() { _ = root.Close() }()
 
-	info, err := root.Stat(rel)
+	//Why: g.Resolve has already resolved all legitimate symlinks, so no component of rel
+	// should be a symlink inside baseRoot. Lstat every path prefix via os.Root before opening
+	// and verify os.SameFile on the opened fd so a concurrent writer cannot swap a component
+	// to an in-repo symlink pointing at .git/ between Resolve and root.Open.
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i := range parts {
+		prefix := filepath.FromSlash(strings.Join(parts[:i+1], "/"))
+		linfo, lerr := root.Lstat(prefix)
+		if lerr != nil {
+			return nil, "", lerr
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return nil, "", fmt.Errorf("path %q traverses unexpected symlink component %q", target, parts[i])
+		}
+	}
+	info, err := root.Lstat(rel)
 	if err != nil {
 		return nil, "", err
 	}
@@ -417,6 +432,15 @@ func (g *PathGuard) Open(target string) (*os.File, string, error) {
 	f, err := root.Open(rel)
 	if err != nil {
 		return nil, "", err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, "", err
+	}
+	if !os.SameFile(info, finfo) || !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, "", fmt.Errorf("path %q changed concurrently during open", target)
 	}
 	return f, resolved, nil
 }

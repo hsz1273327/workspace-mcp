@@ -2144,6 +2144,13 @@ func (m *Manager) ListBG() []BGTaskInfo {
 // Shutdown terminates all running background and in-flight synchronous tasks cleanly
 // and waits briefly for in-flight notifications.
 func (m *Manager) Shutdown() {
+	_ = m.ShutdownWithStatus()
+}
+
+// ShutdownWithStatus terminates all running background and in-flight synchronous tasks,
+// waits briefly for in-flight notifications, and reports whether all running tasks
+// drained within the shutdown window.
+func (m *Manager) ShutdownWithStatus() bool {
 	m.mu.Lock()
 	m.shuttingDown = true
 	ids := make([]string, 0, len(m.tasks))
@@ -2214,6 +2221,7 @@ func (m *Manager) Shutdown() {
 	} else {
 		slog.Warn("skipping early control credentials cleanup because tasks did not finish draining within shutdown window")
 	}
+	return drained
 }
 
 func (bt *bgTask) snapshot() BGTaskInfo {
