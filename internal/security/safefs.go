@@ -57,7 +57,11 @@ func ReadFileInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) ([]byte, e
 	defer func() { _ = f.Close() }()
 
 	if opts.MaxBytes > 0 {
-		if info, statErr := f.Stat(); statErr == nil && info.Size() > opts.MaxBytes {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return nil, statErr
+		}
+		if info.Size() > opts.MaxBytes {
 			return nil, ErrFileTooLarge
 		}
 		//Why: Guard opts.MaxBytes == math.MaxInt64 so LimitReader never wraps to a negative limit.

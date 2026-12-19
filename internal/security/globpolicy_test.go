@@ -37,6 +37,8 @@ func TestValidateRelativeGlob(t *testing.T) {
 		"unclosed[abc",
 		"bad[a-]",
 		"bad[]a]",
+		" docs/**",
+		"docs/** ",
 	}
 	for _, g := range invalid {
 		if err := ValidateRelativeGlob(g); err == nil {

@@ -315,3 +315,39 @@ func TestRunWithContextKillsProcessGroupOnTimeout(t *testing.T) {
 	_ = syscall.Kill(childPID, syscall.SIGKILL)
 	t.Fatalf("descendant pid %d survived RunWithContext timeout", childPID)
 }
+
+func TestWaitWithContextNilCmdAndPreCanceledRun(t *testing.T) {
+	if err, timedOut := WaitWithContext(context.Background(), nil, nil, nil); err == nil || timedOut {
+		t.Fatalf("WaitWithContext(nil) = (%v, %v), want (non-nil error, false)", err, timedOut)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cmd := exec.CommandContext(ctx, "sleep", "5")
+	if err := RunWithContext(ctx, cmd); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunWithContext(pre-canceled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestOutputWithContextCapsStderr(t *testing.T) {
+	// Emit 128 KiB to stderr and exit non-zero; ExitError.Stderr must be capped
+	// around 2*defaultOutputStderrCap with the omission marker rather than unbounded.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "sh", "-c", "head -c 131072 /dev/zero | tr '\\0' 'x' >&2; exit 2")
+	_, err := OutputWithContext(ctx, cmd)
+	if err == nil {
+		t.Fatalf("expected non-zero exit error from OutputWithContext")
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected *exec.ExitError, got %T: %v", err, err)
+	}
+	if !bytes.Contains(exitErr.Stderr, []byte("... omitting ")) {
+		t.Fatalf("expected capped ExitError.Stderr to contain omission marker, len=%d", len(exitErr.Stderr))
+	}
+	if len(exitErr.Stderr) > 2*defaultOutputStderrCap+128 {
+		t.Fatalf("ExitError.Stderr length %d exceeded bounded cap %d", len(exitErr.Stderr), 2*defaultOutputStderrCap+128)
+	}
+}

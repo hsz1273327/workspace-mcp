@@ -36,6 +36,9 @@ func ValidateRelativeGlobWithOptions(pattern string, allowDotGit bool) error {
 			return fmt.Errorf("glob pattern contains control character")
 		}
 	}
+	if pattern != strings.TrimSpace(pattern) {
+		return fmt.Errorf("glob pattern %q must not have leading or trailing whitespace", pattern)
+	}
 	if strings.HasPrefix(pattern, "/") || strings.HasPrefix(pattern, "\\") {
 		return fmt.Errorf("glob pattern %q must be relative", pattern)
 	}

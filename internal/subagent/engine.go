@@ -596,7 +596,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			}
 		}
 		cmd.Stdin = strings.NewReader(req.Prompt)
-		procutil.ConfigureProcessGroup(cmd)
+		procutil.ConfigureManagedProcessGroup(cmd)
 
 		var pgidKillOnce sync.Once
 		reaped := &procutil.ReapGuard{}
@@ -652,7 +652,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
-		procutil.ConfigureProcessGroup(cmd)
+		procutil.ConfigureManagedProcessGroup(cmd)
 
 		var cancelOnce sync.Once
 		reaped := &procutil.ReapGuard{}
@@ -707,7 +707,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
-		procutil.ConfigureProcessGroup(cmd)
+		procutil.ConfigureManagedProcessGroup(cmd)
 
 		var cancelOnce sync.Once
 		reaped := &procutil.ReapGuard{}
@@ -775,7 +775,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
 	cmd.Stdin = strings.NewReader(req.Prompt)
 	cmd.Env = execEnv
-	procutil.ConfigureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 
 	var cancelOnce sync.Once
 	reaped := &procutil.ReapGuard{}

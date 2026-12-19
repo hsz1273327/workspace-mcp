@@ -944,9 +944,8 @@ func safeGitStatusEnv() []string {
 			env = append(env, kv)
 		}
 	}
-	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat")
-	for _, pair := range security.SafeGitEnvPairs() {
-		env = append(env, pair[0]+"="+pair[1])
-	}
-	return env
+	gitPairs := make([][2]string, 0, len(security.SafeGitEnvPairs())+1)
+	gitPairs = append(gitPairs, [2]string{"GIT_TERMINAL_PROMPT", "0"})
+	gitPairs = append(gitPairs, security.SafeGitEnvPairs()...)
+	return security.SetEnvPairs(env, gitPairs)
 }

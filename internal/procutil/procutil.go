@@ -5,12 +5,16 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 )
 
-const defaultCmdWaitDelay = 2 * time.Second
+const (
+	defaultCmdWaitDelay    = 2 * time.Second
+	defaultOutputStderrCap = 32 << 10
+)
 
 // ExtractExitCode returns the exit code for a completed command, handling
 // exec.ErrWaitDelay by falling back to cmd.ProcessState.ExitCode() when available.
@@ -99,6 +103,9 @@ func ConfigureManagedProcessGroup(cmd *exec.Cmd) {
 // Callers should configure cmd with ConfigureManagedProcessGroup before Start so
 // os/exec's watchCtx does not race ahead of full process-group teardown.
 func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCancel func()) (error, bool) {
+	if cmd == nil {
+		return errors.New("procutil: nil command"), false
+	}
 	if reaped == nil {
 		reaped = &ReapGuard{}
 	}
@@ -164,9 +171,9 @@ func OutputWithContext(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	captureStderr := cmd.Stderr == nil
-	var stderr bytes.Buffer
+	stderr := &prefixSuffixSaver{N: defaultOutputStderrCap}
 	if captureStderr {
-		cmd.Stderr = &stderr
+		cmd.Stderr = stderr
 	}
 	err := RunWithContext(ctx, cmd)
 	if err != nil && captureStderr {
@@ -176,4 +183,61 @@ func OutputWithContext(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 		}
 	}
 	return stdout.Bytes(), err
+}
+
+// prefixSuffixSaver is an io.Writer that retains the first N bytes and the last
+// N bytes written to it, matching os/exec.Cmd.Output's bounded stderr capture.
+type prefixSuffixSaver struct {
+	N         int
+	prefix    []byte
+	suffix    []byte
+	suffixOff int
+	skipped   int64
+}
+
+func (w *prefixSuffixSaver) Write(p []byte) (int, error) {
+	lenp := len(p)
+	p = w.fill(&w.prefix, p)
+	if overage := len(p) - w.N; overage > 0 {
+		p = p[overage:]
+		w.skipped += int64(overage)
+	}
+	p = w.fill(&w.suffix, p)
+	for len(p) > 0 {
+		n := copy(w.suffix[w.suffixOff:], p)
+		p = p[n:]
+		w.skipped += int64(n)
+		w.suffixOff += n
+		if w.suffixOff == len(w.suffix) {
+			w.suffixOff = 0
+		}
+	}
+	return lenp, nil
+}
+
+func (w *prefixSuffixSaver) fill(dst *[]byte, p []byte) []byte {
+	if remain := w.N - len(*dst); remain > 0 {
+		add := min(len(p), remain)
+		*dst = append(*dst, p[:add]...)
+		p = p[add:]
+	}
+	return p
+}
+
+func (w *prefixSuffixSaver) Bytes() []byte {
+	if w.suffix == nil {
+		return w.prefix
+	}
+	if w.skipped == 0 {
+		return append(w.prefix, w.suffix...)
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(w.prefix) + len(w.suffix) + 50)
+	buf.Write(w.prefix)
+	buf.WriteString("\n... omitting ")
+	buf.WriteString(strconv.FormatInt(w.skipped, 10))
+	buf.WriteString(" bytes ...\n")
+	buf.Write(w.suffix[w.suffixOff:])
+	buf.Write(w.suffix[:w.suffixOff])
+	return buf.Bytes()
 }

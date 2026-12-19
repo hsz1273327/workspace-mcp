@@ -271,3 +271,21 @@ func TestGitCommitPolicyRejectsPathspecFromFileAndResolvesSubdirMessageFile(t *t
 		t.Fatalf("expected -Fcommit-msg.txt relative to subdir work_dir to satisfy trailer check, err=%v res=%+v", err, res)
 	}
 }
+
+func TestGitCommitPolicyFailsClosedOnMalformedGlobs(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		policy GitCommitPolicy
+	}{
+		{name: "bad_public_surface", policy: GitCommitPolicy{Enabled: true, PublicSurfaceGlobs: []string{"unclosed[abc"}}},
+		{name: "bad_doc_globs", policy: GitCommitPolicy{Enabled: true, DocGlobs: []string{" docs/**"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, _, proj := initPolicyTestRepo(t, tc.policy)
+			if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "chore: test"}); err == nil || !strings.Contains(err.Error(), "invalid") {
+				t.Fatalf("expected malformed glob to fail closed, got: %v", err)
+			}
+		})
+	}
+}

@@ -208,6 +208,18 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	if !eff.enabled {
 		return nil
 	}
+	//Why: Fail closed on malformed globs even when GitCommitPolicy is constructed
+	// programmatically without config.Load so broken patterns never silently disable gates.
+	for _, g := range eff.publicSurfaceGlobs {
+		if err := security.ValidateRelativeGlob(g); err != nil {
+			return fmt.Errorf("git commit policy gate: invalid public_surface_globs entry %q: %w", g, err)
+		}
+	}
+	for _, g := range eff.docGlobs {
+		if err := security.ValidateRelativeGlob(g); err != nil {
+			return fmt.Errorf("git commit policy gate: invalid doc_globs entry %q: %w", g, err)
+		}
+	}
 
 	if commitHasPathspecFromFileFlag(commitArgs) {
 		return fmt.Errorf("git commit policy gate blocked commit: --pathspec-from-file and --pathspec-file-nul are not allowed when commit policy is enforced")
