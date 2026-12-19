@@ -76,24 +76,12 @@ func ValidateRelativeGlobWithOptions(pattern string, allowDotGit bool) error {
 // segments supporting *, ?, character classes, and ** (zero or more segments).
 // Returns false on empty or malformed patterns.
 func MatchGlob(pattern, relPath string) bool {
-	if pattern == "" || relPath == "" {
+	if relPath == "" {
 		return false
 	}
-	for _, r := range pattern {
-		if r < 0x20 || r == 0x7f {
-			return false
-		}
-	}
-	pSegs := strings.Split(normalizeGlobPattern(pattern), "/")
-	for _, seg := range pSegs {
-		if seg != "**" {
-			if _, ok := parseSegmentGlob(seg); !ok {
-				return false
-			}
-			if _, err := path.Match(seg, ""); err != nil {
-				return false
-			}
-		}
+	pSegs, ok := parseGlobSegmentsStrict(pattern)
+	if !ok {
+		return false
 	}
 	tSegs := strings.Split(filepath.ToSlash(relPath), "/")
 	return matchGlobSegments(pSegs, tSegs)

@@ -1,14 +1,25 @@
 package security
 
-import "strings"
+import (
+	"runtime"
+	"strings"
+)
+
+func envKeyNorm(key string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(key)
+	}
+	return key
+}
 
 // MergeEnvPairs returns a copy of base with KEY=VALUE entries from overrides
-// replacing any matching keys in-place (deduplicating repeated keys in base)
-// and appending new keys in deterministic order.
+// replacing any matching keys in-place (deduplicating repeated keys in base,
+// case-insensitively on Windows to match os/exec) and appending new keys in
+// deterministic order.
 func MergeEnvPairs(base, overrides []string) []string {
-	//Why: Unix getenv() returns the first matching KEY= entry; replacing in-place and
-	// deduplicating guarantees overrides (such as isolated HOME or GIT_TERMINAL_PROMPT)
-	// always win regardless of host environment ordering.
+	//Why: Unix getenv() returns the first matching KEY= entry while Windows os/exec
+	// deduplicates case-insensitively keeping the last entry; replacing in-place and
+	// deduplicating with platform key semantics guarantees overrides always win.
 	overrideVal := make(map[string]string, len(overrides))
 	overrideOrder := make([]string, 0, len(overrides))
 	for _, pair := range overrides {
@@ -16,36 +27,38 @@ func MergeEnvPairs(base, overrides []string) []string {
 		if !ok || key == "" {
 			continue
 		}
-		if _, seen := overrideVal[key]; !seen {
-			overrideOrder = append(overrideOrder, key)
+		nk := envKeyNorm(key)
+		if _, seen := overrideVal[nk]; !seen {
+			overrideOrder = append(overrideOrder, nk)
 		}
-		overrideVal[key] = pair
+		overrideVal[nk] = pair
 	}
 
 	out := make([]string, 0, len(base)+len(overrideOrder))
 	emitted := make(map[string]bool, len(base)+len(overrideOrder))
 	for _, entry := range base {
 		if key, _, ok := strings.Cut(entry, "="); ok && key != "" {
-			if emitted[key] {
+			nk := envKeyNorm(key)
+			if emitted[nk] {
 				continue
 			}
-			emitted[key] = true
-			if val, override := overrideVal[key]; override {
+			emitted[nk] = true
+			if val, override := overrideVal[nk]; override {
 				out = append(out, val)
 				continue
 			}
 		}
 		out = append(out, entry)
 	}
-	for _, key := range overrideOrder {
-		if !emitted[key] {
-			out = append(out, overrideVal[key])
+	for _, nk := range overrideOrder {
+		if !emitted[nk] {
+			out = append(out, overrideVal[nk])
 		}
 	}
 	return out
 }
 
-// SetEnvPairs applies [key, value] pairs onto base with exact-key deduplication
+// SetEnvPairs applies [key, value] pairs onto base with key deduplication
 // and deterministic ordering. Directly compatible with SafeGitEnvPairs().
 func SetEnvPairs(base []string, pairs [][2]string) []string {
 	overrides := make([]string, 0, len(pairs))

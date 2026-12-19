@@ -160,3 +160,15 @@ func TestGlobsOverlapAndOverlapsAnyGlob(t *testing.T) {
 		t.Fatalf("expected malformed glob to fail closed (overlap=true)")
 	}
 }
+
+func TestMatchGlobRejectsStructurallyInvalidPatterns(t *testing.T) {
+	if MatchGlob("../x", "../x") {
+		t.Fatalf("MatchGlob(../x, ../x) = true, want false")
+	}
+	if MatchGlob("docs//*.md", "docs//a.md") {
+		t.Fatalf("MatchGlob(docs//*.md, docs//a.md) = true, want false")
+	}
+	if MatchGlob("/etc/passwd", "/etc/passwd") {
+		t.Fatalf("MatchGlob(/etc/passwd, /etc/passwd) = true, want false")
+	}
+}

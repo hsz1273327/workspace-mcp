@@ -426,3 +426,27 @@ func TestWaitWithContextCleanExitWithExpiredContextNotTimedOut(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitWithContextErrWaitDelayCleanExitNotTimedOut(t *testing.T) {
+	// Leader exits 0 immediately while a background child keeps stdout open;
+	// WaitDelay expires after the context deadline elapses, producing ErrWaitDelay
+	// with exit code 0. WaitWithContext must not report timedOut=true.
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+
+	var stdout bytes.Buffer
+	cmd := exec.Command("sh", "-c", "(sleep 5) & exit 0")
+	cmd.Stdout = &stdout
+	cmd.WaitDelay = 250 * time.Millisecond
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	waitErr, timedOut := WaitWithContext(ctx, cmd, nil, nil)
+	if timedOut {
+		t.Fatalf("WaitWithContext returned timedOut=true for leader exit-0 with lingering stdout (waitErr=%v)", waitErr)
+	}
+	if code := ExtractExitCode(cmd, waitErr); code != 0 {
+		t.Fatalf("ExtractExitCode = %d, want 0 (waitErr=%v)", code, waitErr)
+	}
+}

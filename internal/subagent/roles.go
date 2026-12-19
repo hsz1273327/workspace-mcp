@@ -137,6 +137,16 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 		return nil, fmt.Errorf("unknown subagent role %q (available: %s)", trimmedRole, strings.Join(names, ", "))
 	}
 
+	for _, raw := range roleCfg.WritablePaths {
+		if err := security.ValidateRelativeGlob(raw); err != nil {
+			return nil, fmt.Errorf("role %q has invalid writable_paths entry %q: %w", trimmedRole, raw, err)
+		}
+	}
+	for _, raw := range roleCfg.DeniedPaths {
+		if err := security.ValidateRelativeGlobWithOptions(raw, true); err != nil {
+			return nil, fmt.Errorf("role %q has invalid denied_paths entry %q: %w", trimmedRole, raw, err)
+		}
+	}
 	denied := make([]string, 0, len(roleCfg.DeniedPaths)+2)
 	denied = append(denied, ".git", ".git/**", "**/.git", "**/.git/**")
 	denied = append(denied, roleCfg.DeniedPaths...)
@@ -1006,7 +1016,11 @@ func restoreFileInRoot(root *os.Root, relPath string, data []byte, perm fs.FileM
 			return rmDirErr
 		}
 	}
-	return root.Rename(tmpRel, relPath)
+	if err := root.Rename(tmpRel, relPath); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	return nil
 }
 
 func removeDirTreeInRoot(root *os.Root, relDir string) error {
