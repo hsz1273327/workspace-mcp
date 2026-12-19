@@ -297,20 +297,64 @@ func loadRepoIssueTemplate(repoRoot, templateDir string) string {
 	if dir == "" {
 		dir = defaultWorkflowTemplateDir
 	}
-	dir = strings.Trim(filepath.ToSlash(dir), "/")
-	if dir == "" || strings.HasPrefix(dir, "/") || strings.Contains(dir, "..") {
+	if strings.ContainsAny(dir, "\r\n\x00\\") {
 		return ""
+	}
+	dir = strings.Trim(dir, "/")
+	if dir == "" {
+		return ""
+	}
+	segs := strings.Split(dir, "/")
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." || strings.EqualFold(seg, ".git") {
+			return ""
+		}
 	}
 	root, err := os.OpenRoot(repoRoot)
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = root.Close() }()
-	f, err := root.Open(dir + "/issue.md")
+
+	//Why: Validate every path component via root.Lstat before opening with O_NONBLOCK so
+	// in-root symlinks (e.g. -> ../../.git/config), non-regular files, or FIFOs cannot
+	// leak git credentials or stall the control plane.
+	parts := append(append([]string(nil), segs...), "issue.md")
+	var leafInfo os.FileInfo
+	cur := ""
+	for i, seg := range parts {
+		if i == 0 {
+			cur = seg
+		} else {
+			cur += "/" + seg
+		}
+		info, lerr := root.Lstat(cur)
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
+			return ""
+		}
+		if i < len(parts)-1 {
+			if !info.IsDir() {
+				return ""
+			}
+		} else {
+			if !info.Mode().IsRegular() {
+				return ""
+			}
+			leafInfo = info
+		}
+	}
+	f, err := openReadOnlyNoBlock(root, cur)
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = f.Close() }()
+	finfo, err := f.Stat()
+	if err != nil || !finfo.Mode().IsRegular() || !os.SameFile(leafInfo, finfo) {
+		return ""
+	}
+	if gitCfgInfo, gerr := root.Lstat(".git/config"); gerr == nil && os.SameFile(finfo, gitCfgInfo) {
+		return ""
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxWorkflowTemplateBytes))
 	if err != nil {
 		return ""

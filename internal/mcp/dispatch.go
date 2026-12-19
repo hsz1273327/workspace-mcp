@@ -244,6 +244,7 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 					ExtraEnv:         extraEnv,
 					ExtraArgs:        rolePolicy.ExtraArgs,
 					WritablePaths:    rolePolicy.WritablePaths,
+					DeniedPaths:      rolePolicy.DeniedPaths,
 					EnforceScope:     rolePolicy.EnforceScope,
 					ExtraRWPaths:     extraRWPaths,
 					ExtraROExecPaths: extraROExecPaths,

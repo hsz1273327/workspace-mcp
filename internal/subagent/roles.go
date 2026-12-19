@@ -131,6 +131,12 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 	denied := make([]string, 0, len(roleCfg.DeniedPaths)+2)
 	denied = append(denied, ".git", ".git/**", "**/.git", "**/.git/**")
 	denied = append(denied, roleCfg.DeniedPaths...)
+	//Why: Keep "**/.git/**" out of glob-overlap checks so valid narrow recursive overrides
+	// (e.g. "internal/helper/**") are not false-rejected; explicit .git segments are blocked by
+	// validateRelativeRoleGlob and runtime EnforceWritePolicy still protects all nested .git dirs.
+	overrideDenied := make([]string, 0, len(roleCfg.DeniedPaths)+2)
+	overrideDenied = append(overrideDenied, ".git", ".git/**")
+	overrideDenied = append(overrideDenied, roleCfg.DeniedPaths...)
 
 	writable := append([]string(nil), roleCfg.WritablePaths...)
 	if len(overrideWritable) > 0 {
@@ -143,7 +149,7 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 			if err := validateRelativeRoleGlob(p); err != nil {
 				return nil, fmt.Errorf("invalid writable_paths override %q: %w", raw, err)
 			}
-			if matchesRoleAnyGlob(p, denied) {
+			if matchesRoleAnyGlob(p, denied) || overlapsRoleAnyGlob(p, overrideDenied) {
 				return nil, fmt.Errorf("writable_paths override %q conflicts with role %q denied_paths", raw, trimmedRole)
 			}
 			cleaned = append(cleaned, p)
@@ -1033,6 +1039,12 @@ func removeDirTreeInRoot(root *os.Root, relDir string) error {
 // Any path traversing or resolving through a symlink (or escaping repoRoot) is rejected
 // so repository-controlled symlinks cannot widen Landlock RW access outside the repo.
 func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
+	return DeriveLandlockRWDirsWithDenied(repoRoot, writableGlobs, nil)
+}
+
+// DeriveLandlockRWDirsWithDenied is like DeriveLandlockRWDirs but also excludes concrete
+// candidate paths that directly match any role denied_paths glob.
+func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs []string) []string {
 	realRepoRoot, err := filepath.EvalSymlinks(repoRoot)
 	if err != nil {
 		realRepoRoot = filepath.Clean(repoRoot)
@@ -1107,6 +1119,12 @@ func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
 		if realCand != realRepoRoot && !strings.HasPrefix(realCand, repoPrefix) {
 			continue
 		}
+		if len(deniedGlobs) > 0 && realCand != realRepoRoot {
+			relCand := filepath.ToSlash(strings.TrimPrefix(realCand, repoPrefix))
+			if matchesRoleAnyGlob(relCand, deniedGlobs) {
+				continue
+			}
+		}
 		if _, ok := seen[candidate]; !ok {
 			seen[candidate] = struct{}{}
 			dirs = append(dirs, candidate)
@@ -1114,6 +1132,66 @@ func DeriveLandlockRWDirs(repoRoot string, writableGlobs []string) []string {
 	}
 	sort.Strings(dirs)
 	return dirs
+}
+
+// deriveConcreteDeniedPaths resolves concrete non-symlink existing files or directories
+// under repoRoot named by deniedGlobs so Docker scoped mounts can overlay them read-only.
+func deriveConcreteDeniedPaths(repoRoot string, deniedGlobs []string) []string {
+	realRepoRoot, err := filepath.EvalSymlinks(repoRoot)
+	if err != nil {
+		realRepoRoot = filepath.Clean(repoRoot)
+	} else {
+		realRepoRoot = filepath.Clean(realRepoRoot)
+	}
+	repoPrefix := realRepoRoot + string(filepath.Separator)
+	seen := make(map[string]struct{})
+	var out []string
+	for _, raw := range deniedGlobs {
+		g := strings.Trim(filepath.ToSlash(strings.TrimSpace(raw)), "/")
+		if g == "" {
+			continue
+		}
+		segs := strings.Split(g, "/")
+		var concrete []string
+		for _, seg := range segs {
+			if strings.ContainsAny(seg, "*?[") {
+				break
+			}
+			concrete = append(concrete, seg)
+		}
+		if len(concrete) == 0 {
+			continue
+		}
+		cur := repoRoot
+		valid := true
+		var leafInfo fs.FileInfo
+		for _, seg := range concrete {
+			cur = filepath.Join(cur, seg)
+			linfo, lerr := os.Lstat(cur)
+			if lerr != nil || linfo.Mode()&fs.ModeSymlink != 0 {
+				valid = false
+				break
+			}
+			leafInfo = linfo
+		}
+		if !valid || leafInfo == nil || (!leafInfo.IsDir() && !leafInfo.Mode().IsRegular()) {
+			continue
+		}
+		realCand, evalErr := filepath.EvalSymlinks(cur)
+		if evalErr != nil {
+			continue
+		}
+		realCand = filepath.Clean(realCand)
+		if realCand == realRepoRoot || !strings.HasPrefix(realCand, repoPrefix) {
+			continue
+		}
+		if _, ok := seen[cur]; !ok {
+			seen[cur] = struct{}{}
+			out = append(out, cur)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func matchesRoleAnyGlob(relPath string, globs []string) bool {
@@ -1124,6 +1202,220 @@ func matchesRoleAnyGlob(relPath string, globs []string) bool {
 		}
 	}
 	return false
+}
+
+// overlapsRoleAnyGlob reports whether a writable glob pattern can match any path also
+// matched by any glob in denied.
+func overlapsRoleAnyGlob(pattern string, denied []string) bool {
+	p := strings.Trim(filepath.ToSlash(strings.TrimSpace(pattern)), "/")
+	if p == "" {
+		return false
+	}
+	for _, raw := range denied {
+		d := strings.Trim(filepath.ToSlash(strings.TrimSpace(raw)), "/")
+		if d == "" {
+			continue
+		}
+		if roleGlobsOverlap(p, d) {
+			return true
+		}
+	}
+	return false
+}
+
+func roleGlobsOverlap(a, b string) bool {
+	aSegs := strings.Split(a, "/")
+	bSegs := strings.Split(b, "/")
+	memo := make(map[[2]int]bool, (len(aSegs)+1)*(len(bSegs)+1))
+	var dp func(i, j int) bool
+	dp = func(i, j int) bool {
+		key := [2]int{i, j}
+		if v, ok := memo[key]; ok {
+			return v
+		}
+		var res bool
+		switch {
+		case i == len(aSegs) && j == len(bSegs):
+			res = true
+		case i < len(aSegs) && aSegs[i] == "**":
+			res = dp(i+1, j) || (j < len(bSegs) && dp(i, j+1))
+		case j < len(bSegs) && bSegs[j] == "**":
+			res = dp(i, j+1) || (i < len(aSegs) && dp(i+1, j))
+		case i == len(aSegs) || j == len(bSegs):
+			res = false
+		default:
+			res = segmentGlobsOverlap(aSegs[i], bSegs[j]) && dp(i+1, j+1)
+		}
+		memo[key] = res
+		return res
+	}
+	return dp(0, 0)
+}
+
+type segmentAtomKind uint8
+
+const (
+	atomLit segmentAtomKind = iota
+	atomAny
+	atomStar
+	atomClass
+)
+
+type segmentAtom struct {
+	kind   segmentAtomKind
+	lit    rune
+	negate bool
+	ranges [][2]rune
+}
+
+func parseSegmentGlob(pattern string) ([]segmentAtom, bool) {
+	runes := []rune(pattern)
+	atoms := make([]segmentAtom, 0, len(runes))
+	for i := 0; i < len(runes); i++ {
+		switch runes[i] {
+		case '*':
+			if len(atoms) == 0 || atoms[len(atoms)-1].kind != atomStar {
+				atoms = append(atoms, segmentAtom{kind: atomStar})
+			}
+		case '?':
+			atoms = append(atoms, segmentAtom{kind: atomAny})
+		case '\\':
+			if i+1 >= len(runes) {
+				return nil, false
+			}
+			i++
+			atoms = append(atoms, segmentAtom{kind: atomLit, lit: runes[i]})
+		case '[':
+			i++
+			neg := false
+			if i < len(runes) && runes[i] == '^' {
+				neg = true
+				i++
+			}
+			var ranges [][2]rune
+			closed := false
+			for i < len(runes) {
+				if runes[i] == ']' && len(ranges) > 0 {
+					closed = true
+					break
+				}
+				lo := runes[i]
+				if lo == '\\' && i+1 < len(runes) {
+					i++
+					lo = runes[i]
+				}
+				hi := lo
+				if i+2 < len(runes) && runes[i+1] == '-' && runes[i+2] != ']' {
+					i += 2
+					hi = runes[i]
+					if hi == '\\' && i+1 < len(runes) {
+						i++
+						hi = runes[i]
+					}
+				}
+				if lo > hi {
+					return nil, false
+				}
+				ranges = append(ranges, [2]rune{lo, hi})
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			atoms = append(atoms, segmentAtom{kind: atomClass, negate: neg, ranges: ranges})
+		default:
+			atoms = append(atoms, segmentAtom{kind: atomLit, lit: runes[i]})
+		}
+	}
+	return atoms, true
+}
+
+func (a segmentAtom) matchesRune(r rune) bool {
+	switch a.kind {
+	case atomAny:
+		return r != '/'
+	case atomLit:
+		return r == a.lit
+	case atomClass:
+		if r == '/' {
+			return false
+		}
+		inRange := false
+		for _, rg := range a.ranges {
+			if r >= rg[0] && r <= rg[1] {
+				inRange = true
+				break
+			}
+		}
+		if a.negate {
+			return !inRange
+		}
+		return inRange
+	default:
+		return false
+	}
+}
+
+func atomsOverlapSingleChar(a, b segmentAtom) bool {
+	if a.kind == atomAny || b.kind == atomAny {
+		return true
+	}
+	if a.kind == atomLit {
+		return b.matchesRune(a.lit)
+	}
+	if b.kind == atomLit {
+		return a.matchesRune(b.lit)
+	}
+	// Both are character classes: check boundary candidates plus a witness outside ranges.
+	candidates := make([]rune, 0, len(a.ranges)*2+len(b.ranges)*2+4)
+	for _, rg := range a.ranges {
+		candidates = append(candidates, rg[0], rg[1])
+	}
+	for _, rg := range b.ranges {
+		candidates = append(candidates, rg[0], rg[1])
+	}
+	candidates = append(candidates, 'a', 'A', '0', '_', '\u0100')
+	for _, c := range candidates {
+		if a.matchesRune(c) && b.matchesRune(c) {
+			return true
+		}
+	}
+	if a.negate && b.negate {
+		return true
+	}
+	return false
+}
+
+// segmentGlobsOverlap reports whether two single path-segment globs can match a common string.
+func segmentGlobsOverlap(a, b string) bool {
+	atomsA, okA := parseSegmentGlob(a)
+	atomsB, okB := parseSegmentGlob(b)
+	if !okA || !okB {
+		// Fail closed on malformed glob syntax so invalid patterns cannot bypass overlap checks.
+		return true
+	}
+	n, m := len(atomsA), len(atomsB)
+	dp := make([][]bool, n+1)
+	for i := range dp {
+		dp[i] = make([]bool, m+1)
+	}
+	dp[n][m] = true
+	for i := n; i >= 0; i-- {
+		for j := m; j >= 0; j-- {
+			if i == n && j == m {
+				continue
+			}
+			switch {
+			case i < n && atomsA[i].kind == atomStar:
+				dp[i][j] = dp[i+1][j] || (j < m && dp[i][j+1])
+			case j < m && atomsB[j].kind == atomStar:
+				dp[i][j] = dp[i][j+1] || (i < n && dp[i+1][j])
+			case i < n && j < m:
+				dp[i][j] = atomsOverlapSingleChar(atomsA[i], atomsB[j]) && dp[i+1][j+1]
+			}
+		}
+	}
+	return dp[0][0]
 }
 
 func matchRoleGlob(pattern, target string) bool {

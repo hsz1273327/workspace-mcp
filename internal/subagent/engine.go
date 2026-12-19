@@ -55,6 +55,8 @@ type RunRequest struct {
 	ExtraArgs []string
 	// WritablePaths holds role-effective relative path globs for Landlock direct-mode write confinement.
 	WritablePaths []string
+	// DeniedPaths holds role-effective denied relative path globs for Landlock/Docker confinement.
+	DeniedPaths []string
 	// EnforceScope forces Landlock confinement in local mode even when WritablePaths is empty (read-only role).
 	EnforceScope bool
 	// ExtraRWPaths holds additional trusted host directories (e.g. per-run 0700 DevContainer bridge socket dir)
@@ -445,6 +447,9 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		}
 
 		var releaseFn func()
+		//Why: Tag direct-runtime subagent process trees with the unique runID so
+		// post-reap cleanup can still terminate setsid()-detached descendants on Linux.
+		cmdEnv = mergeEnvPairs(cmdEnv, subagentRunIDEnv+"="+runID)
 		var cmd *exec.Cmd
 		if req.Mode == ModeReview {
 			// Confine direct-runtime review subagents to read-only access on workDir
@@ -490,7 +495,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 
 			var rwDirs []string
 			if len(req.WritablePaths) > 0 {
-				rwDirs = DeriveLandlockRWDirs(repoRoot, req.WritablePaths)
+				rwDirs = DeriveLandlockRWDirsWithDenied(repoRoot, req.WritablePaths, req.DeniedPaths)
 			}
 			for _, extraRW := range req.ExtraRWPaths {
 				if trimmed := strings.TrimSpace(extraRW); trimmed != "" {
@@ -590,14 +595,17 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		configureCmdGroup(cmd)
 
-		var cancelOnce sync.Once
+		var pgidKillOnce sync.Once
 		reaped := &atomic.Bool{}
 		cancel := func() {
-			cancelOnce.Do(func() {
-				if !reaped.Load() {
+			if !reaped.Load() {
+				pgidKillOnce.Do(func() {
 					killCmdGroup(cmd)
-				}
-			})
+				})
+			}
+			//Why: Always sweep tagged descendants idempotently even after MarkReaped()
+			// so setsid()-detached children cannot mutate the repo after rollback.
+			killDirectTaggedProcesses(runID)
 		}
 		return &PreparedCommand{
 			Cmd:     cmd,
@@ -672,7 +680,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		}
 		runArgs = append(runArgs, e.dockerSecurityArgs()...)
 		if repoRoot != "" {
-			runArgs = append(runArgs, buildScopedDockerRepoMounts(repoRoot, req.WritablePaths)...)
+			runArgs = append(runArgs, buildScopedDockerRepoMountsWithDenied(repoRoot, req.WritablePaths, req.DeniedPaths)...)
 		}
 		if sd := e.dispatchSessionDir(repoRoot); sd != "" {
 			if err := os.MkdirAll(sd, 0o700); err != nil {
@@ -1197,12 +1205,16 @@ func (b *boundedBuffer) Bytes() []byte {
 // When a top-level file glob requires the repository root itself to be :rw, .git and
 // pre-existing skipped dependency directories are overlaid :ro so they cannot be poisoned.
 func buildScopedDockerRepoMounts(repoRoot string, writableGlobs []string) []string {
+	return buildScopedDockerRepoMountsWithDenied(repoRoot, writableGlobs, nil)
+}
+
+func buildScopedDockerRepoMountsWithDenied(repoRoot string, writableGlobs, deniedGlobs []string) []string {
 	cleanRoot := filepath.Clean(repoRoot)
 	realRoot, err := filepath.EvalSymlinks(cleanRoot)
 	if err != nil {
 		realRoot = cleanRoot
 	}
-	rwDirs := DeriveLandlockRWDirs(cleanRoot, writableGlobs)
+	rwDirs := DeriveLandlockRWDirsWithDenied(cleanRoot, writableGlobs, deniedGlobs)
 	rootWritable := false
 	for _, d := range rwDirs {
 		if filepath.Clean(d) == cleanRoot || filepath.Clean(d) == realRoot {
@@ -1210,23 +1222,39 @@ func buildScopedDockerRepoMounts(repoRoot string, writableGlobs []string) []stri
 			break
 		}
 	}
+	deniedOverlays := deriveConcreteDeniedPaths(cleanRoot, deniedGlobs)
+	seenRO := make(map[string]struct{}, len(deniedOverlays)+4)
+	appendRO := func(args []string, p string) []string {
+		cp := filepath.Clean(p)
+		if _, ok := seenRO[cp]; ok {
+			return args
+		}
+		seenRO[cp] = struct{}{}
+		return append(args, "-v", cp+":"+cp+":ro")
+	}
 	if !rootWritable {
 		args := []string{"-v", cleanRoot + ":" + cleanRoot + ":ro"}
 		for _, d := range rwDirs {
 			args = append(args, "-v", d+":"+d+":rw")
+		}
+		for _, dp := range deniedOverlays {
+			args = appendRO(args, dp)
 		}
 		return args
 	}
 
 	args := []string{"-v", cleanRoot + ":" + cleanRoot + ":rw"}
 	for _, protected := range []string{".git", "node_modules", "vendor", ".venv"} {
-		if protected != ".git" && matchesRoleAnyGlob(protected, writableGlobs) {
+		if protected != ".git" && matchesRoleAnyGlob(protected, writableGlobs) && !matchesRoleAnyGlob(protected, deniedGlobs) {
 			continue
 		}
 		p := filepath.Join(cleanRoot, protected)
 		if info, lerr := os.Lstat(p); lerr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-			args = append(args, "-v", p+":"+p+":ro")
+			args = appendRO(args, p)
 		}
+	}
+	for _, dp := range deniedOverlays {
+		args = appendRO(args, dp)
 	}
 	return args
 }

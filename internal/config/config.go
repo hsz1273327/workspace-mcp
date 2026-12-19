@@ -1438,6 +1438,9 @@ func (c *Config) Validate() error {
 	if c.Execution.DefaultBGWaitTimeout.Duration > c.Execution.MaxBGWaitTimeout.Duration {
 		return errors.New("execution.default_bg_wait_timeout cannot exceed execution.max_bg_wait_timeout")
 	}
+	if c.Server.ReadTimeout.Duration < 0 || c.Server.WriteTimeout.Duration < 0 || c.Server.IdleTimeout.Duration < 0 {
+		return errors.New("server.read_timeout, server.write_timeout, and server.idle_timeout cannot be negative")
+	}
 	if c.Server.WriteTimeout.Duration > 0 && c.Execution.MaxBGWaitTimeout.Duration >= c.Server.WriteTimeout.Duration {
 		return errors.New("execution.max_bg_wait_timeout must be less than server.write_timeout")
 	}
@@ -1636,9 +1639,17 @@ func validateAssetsConfig(a AssetsConfig, workspaceRoot string) error {
 	return nil
 }
 
+// MaxPreviewFileBytes bounds preview.max_file_bytes below Redis/Valkey's 256 MiB bulk-string
+// limit (proto-max-bulk-len) with headroom for JSON envelope metadata.
+const MaxPreviewFileBytes = 256*1024*1024 - 128*1024
+
 func validatePreviewConfig(p PreviewConfig, oauthPublicURL string, localDevBypass bool) error {
 	if p.MaxFileBytes <= 0 {
 		return errors.New("preview.max_file_bytes must be positive")
+	}
+	//Why: Prevent oversized preview payloads from exceeding Valkey/Redis bulk-string limits or exhausting memory.
+	if p.MaxFileBytes > MaxPreviewFileBytes {
+		return fmt.Errorf("preview.max_file_bytes cannot exceed %d bytes", MaxPreviewFileBytes)
 	}
 	if p.DefaultTTL.Duration <= 0 || p.MaxTTL.Duration <= 0 {
 		return errors.New("preview.default_ttl and preview.max_ttl must be positive")
