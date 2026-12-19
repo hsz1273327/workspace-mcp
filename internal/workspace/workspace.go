@@ -862,10 +862,9 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	//Why: Use a minimal allowlisted environment plus SafeGitEnvPairs so read-only git status
 	// never exposes ambient control-plane secret environment variables to git subprocesses.
 	cmd.Env = safeGitStatusEnv()
-	procutil.ConfigureProcessGroup(cmd)
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
-	err = cmd.Run()
+	err = procutil.RunWithContext(cmdCtx, cmd)
 	out := outBuf.Bytes()
 	if err != nil {
 		return nil, fmt.Errorf("git status failed: %w (%s)", err, strings.TrimSpace(string(out)))

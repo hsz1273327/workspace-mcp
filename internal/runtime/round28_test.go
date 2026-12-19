@@ -15,7 +15,7 @@ func TestRound28RunBoundedCombinedOutputReturnsPromptlyWithEscapedChild(t *testi
 
 	cmd := exec.CommandContext(ctx, "sh", "-c", "(sleep 30) & sleep 30")
 	start := time.Now()
-	_, err := runBoundedCombinedOutput(cmd, 4096)
+	_, err := runBoundedCombinedOutput(ctx, cmd, 4096)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatalf("expected timeout error from runBoundedCombinedOutput")

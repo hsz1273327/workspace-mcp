@@ -836,13 +836,12 @@ func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHel
 	//Why: Prevent interactive credential prompts and isolate git + remote-helper children
 	// in their own process group with bounded WaitDelay so timeouts never hang on open pipes.
 	cmd.Env = security.MergeEnvPairs(cmdEnv, []string{"GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat"})
-	procutil.ConfigureProcessGroup(cmd)
 
 	const maxReviewGitOutputBytes = 4 * 1024 * 1024
 	outBuf := &reviewBoundedBuffer{limit: maxReviewGitOutputBytes}
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
-	err := cmd.Run()
+	err := procutil.RunWithContext(ctx, cmd)
 
 	clean := outBuf.buf.Bytes()
 	if gitHelper != nil {

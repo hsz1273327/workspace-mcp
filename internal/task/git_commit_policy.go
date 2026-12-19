@@ -367,8 +367,7 @@ func ensureSameGitTopLevel(ctx context.Context, repoRoot, resolvedDir string, cm
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
-	procutil.ConfigureProcessGroup(cmd)
-	out, err := cmd.Output()
+	out, err := procutil.OutputWithContext(ctx, cmd)
 	if err != nil {
 		return fmt.Errorf("git commit policy gate: resolve git toplevel for work_dir: %w", err)
 	}
@@ -404,8 +403,7 @@ func gitNameOnlyListInDir(ctx context.Context, repoRoot, resolvedDir, cmdDir str
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = cmdDir
 	cmd.Env = cmdEnv
-	procutil.ConfigureProcessGroup(cmd)
-	out, err := cmd.Output()
+	out, err := procutil.OutputWithContext(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}
@@ -430,8 +428,7 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
 	cmd.Env = cmdEnv
-	procutil.ConfigureProcessGroup(cmd)
-	out, err := cmd.Output()
+	out, err := procutil.OutputWithContext(ctx, cmd)
 	if err == nil {
 		return strings.TrimSpace(string(out)), nil
 	}
@@ -442,8 +439,7 @@ func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 	revCmd := exec.CommandContext(ctx, "git", revArgs...)
 	revCmd.Dir = repoRoot
 	revCmd.Env = cmdEnv
-	procutil.ConfigureProcessGroup(revCmd)
-	revOut, revErr := revCmd.Output()
+	revOut, revErr := procutil.OutputWithContext(ctx, revCmd)
 	if revErr != nil {
 		return "", revErr
 	}
@@ -627,8 +623,7 @@ func (s *gitIndexDocSource) Exists(relPath string) bool {
 	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", ":"+relPath)...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
-	procutil.ConfigureProcessGroup(cmd)
-	return cmd.Run() == nil
+	return procutil.RunWithContext(s.ctx, cmd) == nil
 }
 
 func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
@@ -641,7 +636,7 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "blob", ":"+relPath)...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
-	procutil.ConfigureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, false, err
@@ -651,7 +646,7 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 	}
 	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes))
 	_ = stdout.Close()
-	waitErr := cmd.Wait()
+	waitErr, _ := procutil.WaitWithContext(s.ctx, cmd, nil, nil)
 	if readErr != nil {
 		return nil, false, readErr
 	}
@@ -877,8 +872,7 @@ func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
 	cmd.Env = cmdEnv
-	procutil.ConfigureProcessGroup(cmd)
-	out, err := cmd.Output()
+	out, err := procutil.OutputWithContext(ctx, cmd)
 	if err != nil {
 		return ""
 	}

@@ -286,3 +286,32 @@ func TestReapGuardNilSafetyAndConcurrency(t *testing.T) {
 		t.Fatalf("DoIfNotReaped after MarkReaped must not run fn")
 	}
 }
+
+func TestRunWithContextKillsProcessGroupOnTimeout(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 30 >/dev/null 2>&1 </dev/null & echo $! > \"$1\"; wait", "sh", pidFile)
+	err := RunWithContext(ctx, cmd)
+	if err == nil {
+		t.Fatalf("expected timeout error from RunWithContext, got nil")
+	}
+	raw, readErr := os.ReadFile(pidFile)
+	if readErr != nil {
+		t.Fatalf("read child pid file: %v", readErr)
+	}
+	childPID, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if parseErr != nil || childPID <= 0 {
+		t.Fatalf("invalid child pid %q: %v", string(raw), parseErr)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if killErr := syscall.Kill(childPID, 0); errors.Is(killErr, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = syscall.Kill(childPID, syscall.SIGKILL)
+	t.Fatalf("descendant pid %d survived RunWithContext timeout", childPID)
+}

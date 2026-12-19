@@ -1,6 +1,9 @@
 package security
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func TestValidateRelativeGlob(t *testing.T) {
 	valid := []string{
@@ -63,7 +66,6 @@ func TestMatchGlobAndMatchAnyGlob(t *testing.T) {
 		{"file?.txt", "file1.txt", true},
 		{"file?.txt", "file12.txt", false},
 		{"secret\\key.txt", "secret/key.txt", true},
-		{"secret/*", "secret\\key.txt", true},
 		{"", "anything", false},
 		{"[unclosed", "a", false},
 		{"[a-]", "a", false},
@@ -73,6 +75,17 @@ func TestMatchGlobAndMatchAnyGlob(t *testing.T) {
 		if got := MatchGlob(tc.pattern, tc.target); got != tc.want {
 			t.Errorf("MatchGlob(%q, %q) = %v, want %v", tc.pattern, tc.target, got, tc.want)
 		}
+	}
+
+	wantBackslashTarget := runtime.GOOS == "windows"
+	if got := MatchGlob("docs/**", "docs\\evil.go"); got != wantBackslashTarget {
+		t.Errorf("MatchGlob(docs/**, docs\\evil.go) = %v, want %v on %s", got, wantBackslashTarget, runtime.GOOS)
+	}
+	if got := MatchGlob("secret/*", "secret\\key.txt"); got != wantBackslashTarget {
+		t.Errorf("MatchGlob(secret/*, secret\\key.txt) = %v, want %v on %s", got, wantBackslashTarget, runtime.GOOS)
+	}
+	if got := MatchAnyGlob([]string{"docs/**"}, "docs\\evil.go"); got != wantBackslashTarget {
+		t.Errorf("MatchAnyGlob([docs/**], docs\\evil.go) = %v, want %v on %s", got, wantBackslashTarget, runtime.GOOS)
 	}
 
 	if !MatchAnyGlob([]string{"README.md", "docs/**"}, "docs/design/v0.5.4.md") {

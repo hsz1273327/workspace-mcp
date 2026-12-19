@@ -445,7 +445,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	cmd.Dir = m.guard.Root()
 	cmd.Env = cmdEnv
 
-	procutil.ConfigureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	buf := m.newSyncOutputBuffer(taskID, creds)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -672,7 +672,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 		logFile = f
 	}
 
-	procutil.ConfigureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	redactMaxLen := creds.RedactMaxLen()
 	redactFn := creds.RedactSecrets
 	if m.output != nil {

@@ -6,7 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -219,11 +222,82 @@ func TestRound39WaitForCommandContextHandlesFastExitAndCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", "exit 0")
-	procutil.ConfigureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	if waitErr, timedOut := waitForCommandContext(ctx, cmd, nil); waitErr != nil || timedOut {
 		t.Fatalf("expected clean exit, got err=%v timedOut=%v", waitErr, timedOut)
 	}
+}
+
+func TestStartBGKillAndTimeoutKillProcessGroupDescendants(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("process group descendant signal test is Unix-specific")
+	}
+	wsRoot := t.TempDir()
+	proj := "github.com/org/repo"
+	repoDir := filepath.Join(wsRoot, filepath.FromSlash(proj))
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{proj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), nil, Limits{
+		DefaultBGTimeout: 30 * time.Second,
+		MaxBGTimeout:     60 * time.Second,
+	})
+	defer mgr.Shutdown()
+
+	waitChildPID := func(t *testing.T, pidFile string) int {
+		t.Helper()
+		var childPID int
+		readDeadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(readDeadline) {
+			if raw, readErr := os.ReadFile(pidFile); readErr == nil {
+				if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(raw))); parseErr == nil && pid > 0 {
+					childPID = pid
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if childPID <= 0 {
+			t.Fatalf("child pid file %q was not populated", pidFile)
+		}
+		return childPID
+	}
+	waitPIDDead := func(t *testing.T, childPID int) {
+		t.Helper()
+		killDeadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(killDeadline) {
+			if killErr := syscall.Kill(childPID, 0); errors.Is(killErr, syscall.ESRCH) {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+		t.Fatalf("descendant pid %d survived background task termination", childPID)
+	}
+
+	// 1. Explicit KillBG must kill non-leader descendants in the background task's PGID.
+	killPIDFile := filepath.Join(repoDir, "kill-child.pid")
+	info, err := mgr.StartBG(proj, proj, "sleep 30 >/dev/null 2>&1 </dev/null & echo $! > kill-child.pid; wait", 30*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG (kill): %v", err)
+	}
+	killChildPID := waitChildPID(t, killPIDFile)
+	if _, err := mgr.KillBG(info.ID); err != nil {
+		t.Fatalf("KillBG: %v", err)
+	}
+	waitPIDDead(t, killChildPID)
+
+	// 2. Timeout must also kill non-leader descendants in the background task's PGID.
+	timeoutPIDFile := filepath.Join(repoDir, "timeout-child.pid")
+	if _, err := mgr.StartBG(proj, proj, "sleep 30 >/dev/null 2>&1 </dev/null & echo $! > timeout-child.pid; wait", 1*time.Second); err != nil {
+		t.Fatalf("StartBG (timeout): %v", err)
+	}
+	waitPIDDead(t, waitChildPID(t, timeoutPIDFile))
 }

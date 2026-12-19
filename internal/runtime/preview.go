@@ -62,8 +62,7 @@ func (e *DevContainerExecutor) ReadFile(ctx context.Context, workspaceFolder, co
 
 	cmd := exec.CommandContext(readCtx, e.cli, "exec", "--workspace-folder", folder, "sh", "-c", devContainerReadFileScript, "_", cleanPath)
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
-	procutil.ConfigureProcessGroup(cmd)
-	//Why: Route stdout through a capped io.Writer with cmd.Run() + WaitDelay instead of
+	//Why: Route stdout through a capped io.Writer with RunWithContext + WaitDelay instead of
 	// io.ReadAll(StdoutPipe) before cmd.Wait so an escaped descendant holding stdout open
 	// cannot hang ReadContainerFile past readCtx's deadline.
 	stdoutBuf := &cappedByteWriter{
@@ -74,7 +73,7 @@ func (e *DevContainerExecutor) ReadFile(ctx context.Context, workspaceFolder, co
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
-	waitErr := cmd.Run()
+	waitErr := procutil.RunWithContext(readCtx, cmd)
 	if stdoutBuf.exceeded {
 		return nil, fmt.Errorf("container file %q exceeds maximum allowed size of %d bytes", cleanPath, maxBytes)
 	}

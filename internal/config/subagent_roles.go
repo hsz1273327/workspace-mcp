@@ -49,22 +49,24 @@ func validateRolePathGlob(raw string, forbidDotGit bool) error {
 	//Why: Keep in strict parity with security.ValidateRelativeGlobWithOptions;
 	// internal/security/rbac.go imports internal/config so internal/config cannot
 	// import internal/security directly without introducing a package cycle.
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	if strings.TrimSpace(raw) == "" {
 		return errors.New("path pattern cannot be empty")
 	}
-	for _, r := range s {
+	for _, r := range raw {
 		if r < 0x20 || r == 0x7f {
 			return errors.New("path pattern contains control characters")
 		}
 	}
-	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") {
+	if raw != strings.TrimSpace(raw) {
+		return errors.New("path pattern must not have leading or trailing whitespace")
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") {
 		return errors.New("path pattern must be relative to repository root")
 	}
-	if len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' {
+	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
 		return errors.New("path pattern must not include drive prefix")
 	}
-	for _, seg := range strings.Split(strings.ReplaceAll(s, "\\", "/"), "/") {
+	for _, seg := range strings.Split(strings.ReplaceAll(raw, "\\", "/"), "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return errors.New("path pattern cannot contain '..' traversal")
 		}
@@ -81,7 +83,7 @@ func validateRolePathGlob(raw string, forbidDotGit bool) error {
 		}
 	}
 	if forbidDotGit {
-		for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == '\\' }) {
+		for _, seg := range strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == '\\' }) {
 			if strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
 				return errors.New("writable_paths cannot target .git metadata")
 			}

@@ -240,8 +240,7 @@ func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceF
 	cmd := exec.CommandContext(ctx, e.cli, args...)
 	cmd.Dir = workspaceFolder
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
-	procutil.ConfigureProcessGroup(cmd)
-	out, err := runBoundedCombinedOutput(cmd, maxDevContainerLifecycleOutputBytes)
+	out, err := runBoundedCombinedOutput(ctx, cmd, maxDevContainerLifecycleOutputBytes)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return fmt.Errorf("devcontainer up timed out (image pull or container build may still be needed); call devcontainer_control with action=\"up\" and background=true, then wait with wait_bg/poll_bg before running commands: %w (%s)", ctx.Err(), out)
@@ -473,8 +472,7 @@ func (e *DevContainerExecutor) isDevContainerRunning(ctx context.Context, worksp
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
 	psCmd := exec.CommandContext(checkCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
-	procutil.ConfigureProcessGroup(psCmd)
-	out, err := psCmd.Output()
+	out, err := procutil.OutputWithContext(checkCtx, psCmd)
 	if err != nil {
 		return false, err
 	}
@@ -492,8 +490,7 @@ func (e *DevContainerExecutor) cleanupDevContainerExecByID(ctx context.Context, 
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
 	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
-	procutil.ConfigureProcessGroup(psCmd)
-	out, err := psCmd.Output()
+	out, err := procutil.OutputWithContext(listCtx, psCmd)
 	if err != nil {
 		return err
 	}
@@ -507,8 +504,7 @@ func (e *DevContainerExecutor) cleanupDevContainerExecByID(ctx context.Context, 
 		killCtx, killCancel := context.WithTimeout(ctx, 10*time.Second)
 		cmd := exec.CommandContext(killCtx, dockerPath, "exec", cid, "sh", "-c", devContainerCleanupExecScript, "_", execID)
 		cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
-		procutil.ConfigureProcessGroup(cmd)
-		runErr := cmd.Run()
+		runErr := procutil.RunWithContext(killCtx, cmd)
 		killCancel()
 		if runErr != nil && firstErr == nil {
 			firstErr = runErr
@@ -528,8 +524,7 @@ func (e *DevContainerExecutor) stopDevContainerByFolder(ctx context.Context, wor
 	filter := "label=devcontainer.local_folder=" + workDir
 	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter)
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
-	procutil.ConfigureProcessGroup(psCmd)
-	out, err := psCmd.Output()
+	out, err := procutil.OutputWithContext(listCtx, psCmd)
 	if err != nil {
 		return err
 	}
@@ -543,8 +538,7 @@ func (e *DevContainerExecutor) stopDevContainerByFolder(ctx context.Context, wor
 	args := append([]string{"stop"}, ids...)
 	stopCmd := exec.CommandContext(stopCtx, dockerPath, args...)
 	stopCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
-	procutil.ConfigureProcessGroup(stopCmd)
-	return stopCmd.Run()
+	return procutil.RunWithContext(stopCtx, stopCmd)
 }
 
 // IsTracked reports whether folder currently has a tracked Dev Container entry.
@@ -788,12 +782,11 @@ func (b *boundedOutputBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func runBoundedCombinedOutput(cmd *exec.Cmd, limit int) (string, error) {
+func runBoundedCombinedOutput(ctx context.Context, cmd *exec.Cmd, limit int) (string, error) {
 	b := &boundedOutputBuffer{limit: limit}
 	cmd.Stdout = b
 	cmd.Stderr = b
-	procutil.ConfigureProcessGroup(cmd)
-	err := cmd.Run()
+	err := procutil.RunWithContext(ctx, cmd)
 	out := strings.TrimSpace(b.buf.String())
 	if b.truncated {
 		out += "... [output truncated]"

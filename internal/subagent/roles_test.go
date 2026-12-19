@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -384,5 +385,34 @@ func TestCaptureRegularFileZeroRemainingBudgetFallsBackToHash(t *testing.T) {
 	}
 	if wantHash := sha256.Sum256(nil); entry.hash != wantHash {
 		t.Fatalf("hash mismatch: got %x, want %x", entry.hash, wantHash)
+	}
+}
+
+func TestEnforceWritePolicyRejectsBackslashFilenameOnUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("literal backslash filenames are Unix-specific")
+	}
+	if matchesRoleAnyGlob("docs\\evil.go", []string{"docs/**"}) {
+		t.Fatalf("expected docs\\evil.go to be denied by docs/** on Unix")
+	}
+	repo := t.TempDir()
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	evilPath := filepath.Join(repo, "docs\\evil.go")
+	if err := os.WriteFile(evilPath, []byte("package evil\n"), 0o644); err != nil {
+		t.Fatalf("write backslash file: %v", err)
+	}
+	//Why: SafeRoot rejects literal backslashes in relative paths, so post-run
+	// snapshot fails closed instead of allowing a backslash-named root file.
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err == nil && !audit.PolicyViolation {
+		t.Fatalf("expected EnforceWritePolicy to fail closed or flag violation for docs\\evil.go, got audit=%+v", audit)
+	}
+	if err == nil {
+		if _, statErr := os.Lstat(evilPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected docs\\evil.go to be rolled back, err=%v", statErr)
+		}
 	}
 }

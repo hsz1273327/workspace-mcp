@@ -262,7 +262,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		logFile = f
 	}
 
-	procutil.ConfigureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
 	var writer io.Writer = buf
 	var redacting *redactingWriter

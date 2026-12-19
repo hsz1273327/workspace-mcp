@@ -318,7 +318,7 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 		logFile = f
 	}
 
-	procutil.ConfigureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	var redactFn func([]byte) []byte
 	redactMaxLen := 0
 	if m.output != nil {

@@ -9,10 +9,11 @@ import (
 	"unicode"
 )
 
-//Why: Normalize backslashes on all platforms (matching internal/config) so
+//Why: Normalize backslashes in glob patterns only (matching internal/config) so
 // Windows-style separators in denied_paths/writable_paths are not treated as
-// path.Match escape characters on Unix.
-func normalizeGlobSlash(s string) string {
+// path.Match escape characters on Unix, while target paths keep literal backslashes
+// on Unix so filenames like "docs\evil.go" cannot masquerade as "docs/evil.go".
+func normalizeGlobPattern(s string) string {
 	return strings.ReplaceAll(filepath.ToSlash(s), "\\", "/")
 }
 
@@ -44,7 +45,7 @@ func ValidateRelativeGlobWithOptions(pattern string, allowDotGit bool) error {
 	if !allowDotGit && HasGitMetadataSegment(pattern) {
 		return fmt.Errorf("glob pattern %q must not reference .git metadata", pattern)
 	}
-	slashed := normalizeGlobSlash(pattern)
+	slashed := normalizeGlobPattern(pattern)
 	segs := strings.Split(slashed, "/")
 	for _, seg := range segs {
 		if seg == "" || seg == "." || seg == ".." {
@@ -80,7 +81,7 @@ func MatchGlob(pattern, relPath string) bool {
 			return false
 		}
 	}
-	pSegs := strings.Split(normalizeGlobSlash(pattern), "/")
+	pSegs := strings.Split(normalizeGlobPattern(pattern), "/")
 	for _, seg := range pSegs {
 		if seg != "**" {
 			if _, ok := parseSegmentGlob(seg); !ok {
@@ -91,7 +92,7 @@ func MatchGlob(pattern, relPath string) bool {
 			}
 		}
 	}
-	tSegs := strings.Split(normalizeGlobSlash(relPath), "/")
+	tSegs := strings.Split(filepath.ToSlash(relPath), "/")
 	return matchGlobSegments(pSegs, tSegs)
 }
 
@@ -100,7 +101,7 @@ func MatchAnyGlob(patterns []string, relPath string) bool {
 	if relPath == "" {
 		return false
 	}
-	slashed := normalizeGlobSlash(relPath)
+	slashed := filepath.ToSlash(relPath)
 	for _, g := range patterns {
 		if MatchGlob(strings.TrimSpace(g), slashed) {
 			return true
@@ -155,7 +156,7 @@ func parseGlobSegmentsStrict(pattern string) ([]string, bool) {
 			return nil, false
 		}
 	}
-	segs := strings.Split(normalizeGlobSlash(pattern), "/")
+	segs := strings.Split(normalizeGlobPattern(pattern), "/")
 	for _, seg := range segs {
 		if seg != "**" {
 			if _, ok := parseSegmentGlob(seg); !ok {

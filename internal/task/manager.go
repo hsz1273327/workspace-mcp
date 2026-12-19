@@ -797,39 +797,11 @@ func (m *Manager) BeginRepoReadActivity(rawPath string) (func(), error) {
 
 // waitForCommandContext waits for cmd.Wait() while honoring ctx cancellation without
 // racing killProcessGroup(cmd) against a leader PID that cmd.Wait() has already reaped.
-//Why: ConfigureProcessGroup delegates cmd.Cancel to os.Process.Kill (leader-only,
-// synchronized via sigMu/pidfd) to avoid signaling a recycled PID from watchCtx.
-// waitForCommandContext therefore always tears down the full process group (-pid)
-// under ReapGuard on ctx cancellation so non-leader descendants are killed cleanly.
+//Why: Callers configure cmd with ConfigureManagedProcessGroup (cmd.Cancel = nil)
+// so procutil.WaitWithContext owns cancellation exclusively and tears down the full
+// process group (-pid) under ReapGuard without racing os/exec's watchCtx goroutine.
 func waitForCommandContext(ctx context.Context, cmd *exec.Cmd, onCancel func()) (error, bool) {
-	var reaped procutil.ReapGuard
-	waitDone := make(chan error, 1)
-	go func() {
-		err := cmd.Wait()
-		reaped.MarkReaped()
-		waitDone <- err
-	}()
-
-	var waitErr error
-	timedOut := false
-	select {
-	case waitErr = <-waitDone:
-	case <-ctx.Done():
-		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-		if cmd != nil {
-			reaped.DoIfNotReaped(func() {
-				_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
-			})
-		}
-		if onCancel != nil {
-			onCancel()
-		}
-		waitErr = <-waitDone
-	}
-	if waitErr != nil && ctx.Err() != nil && !timedOut {
-		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-	}
-	return waitErr, timedOut
+	return procutil.WaitWithContext(ctx, cmd, nil, onCancel)
 }
 
 // BeginScopedDispatch acquires exclusive write-scope coordination for repoRoot so
@@ -1145,7 +1117,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
 
-	procutil.ConfigureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	buf := m.newSyncOutputBuffer(taskID, creds)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -1332,7 +1304,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		return nil, err
 	}
 
-	procutil.ConfigureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	buf := m.newSyncOutputBuffer(taskID, nil)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -1515,7 +1487,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		logFile = f
 	}
 
-	procutil.ConfigureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	var redactFn func([]byte) []byte
 	redactMaxLen := 0
 	if m.output != nil {
@@ -1640,9 +1612,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		leaderReaped = true
 	case <-taskCtx.Done():
 		timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
-		//Why: Rely on os/exec's synchronized cmd.Cancel hook when present; only fall back
-		// to manual killProcessGroup under bt.mu when cmd.Cancel is nil and leader not yet reaped.
-		if bt.cmd != nil && bt.cmd.Cancel == nil {
+		//Why: Background tasks use ConfigureManagedProcessGroup (cmd.Cancel = nil) so
+		// watchBGTask owns full process-group teardown (-pid) under bt.mu before reap.
+		if bt.cmd != nil {
 			bt.mu.Lock()
 			if !bt.reaped {
 				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
@@ -1667,7 +1639,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if !timedOut {
 			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		}
-		if !leaderReaped && bt.cmd != nil && bt.cmd.Cancel == nil {
+		if !leaderReaped && bt.cmd != nil {
 			bt.mu.Lock()
 			if !bt.reaped {
 				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
@@ -2179,9 +2151,9 @@ func (m *Manager) signalKillBGTask(bt *bgTask) {
 
 	if !alreadyDone {
 		bt.cancel()
-		//Why: bt.cancel() triggers os/exec's synchronized cmd.Cancel hook for CommandContext
-		// processes; avoid an unsynchronized killProcessGroup call that could race with cmd.Wait().
-		if !reaped && bt.cmd != nil && bt.cmd.Cancel == nil {
+		//Why: Background tasks use ConfigureManagedProcessGroup (cmd.Cancel = nil);
+		// kill the entire process group (-pid) under bt.mu while !bt.reaped.
+		if !reaped && bt.cmd != nil {
 			bt.mu.Lock()
 			if !bt.reaped {
 				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
@@ -2725,7 +2697,7 @@ func abortUnregisteredBGTask(bt *bgTask) {
 	if bt.cancel != nil {
 		bt.cancel()
 	}
-	if bt.cmd != nil && bt.cmd.Cancel == nil {
+	if bt.cmd != nil {
 		_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 	}
 	if bt.customCancel != nil {
