@@ -130,7 +130,11 @@ type Manager struct {
 	syncCancels           map[uint64]context.CancelFunc
 	notifier              notify.Notifier
 	shuttingDown          bool
+	shutdownCtx           context.Context
+	shutdownCancel        context.CancelFunc
 	syncWG                sync.WaitGroup
+	pendingBGWG           sync.WaitGroup
+	bgWG                  sync.WaitGroup
 	notifyWG              sync.WaitGroup
 	seq                   atomic.Uint64
 	cleanupExecHook       func(repoRoot, execID string)
@@ -154,6 +158,7 @@ type bgTask struct {
 	mu            sync.Mutex
 	killRequested bool
 	reaped        bool
+	trackedInBGWG bool
 }
 
 // lockedBuffer is a thread-safe bounded sliding-window buffer that optionally tees
@@ -430,6 +435,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 	if router != nil {
 		router.SetEnvFilterIfUnset(output.FilterEnv)
 	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	return &Manager{
 		guard:                 guard,
 		router:                router,
@@ -446,6 +452,56 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		pendingBGRoots:        make(map[string]int),
 		pendingBGTaskRoots:    make(map[string]string),
 		syncCancels:           make(map[uint64]context.CancelFunc),
+		shutdownCtx:           shutdownCtx,
+		shutdownCancel:        shutdownCancel,
+	}
+}
+
+// baseContext returns the manager-scoped context that is canceled as soon as shutdown begins.
+func (m *Manager) baseContext() context.Context {
+	m.mu.Lock()
+	ctx := m.shutdownCtx
+	m.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (m *Manager) isShuttingDown() bool {
+	m.mu.Lock()
+	sd := m.shuttingDown
+	m.mu.Unlock()
+	return sd
+}
+
+// CancelActiveRuns transitions Manager into shutting-down state and cancels in-flight
+// synchronous commands and pending background task Prepare contexts without waiting
+// for process drain or removing credential files.
+func (m *Manager) CancelActiveRuns() {
+	m.mu.Lock()
+	m.shuttingDown = true
+	//Why: Mark running background tasks as killRequested before canceling shutdownCtx so
+	// watchBGTask classifies shutdown-driven termination as BGStatusKilled rather than BGStatusFailed.
+	for _, bt := range m.tasks {
+		bt.mu.Lock()
+		if bt.info.Status == BGStatusRunning {
+			bt.killRequested = true
+		}
+		bt.mu.Unlock()
+	}
+	shutdownCancel := m.shutdownCancel
+	syncCancels := make([]context.CancelFunc, 0, len(m.syncCancels))
+	for id, cancelFn := range m.syncCancels {
+		syncCancels = append(syncCancels, cancelFn)
+		delete(m.syncCancels, id)
+	}
+	m.mu.Unlock()
+	if shutdownCancel != nil {
+		shutdownCancel()
+	}
+	for _, cancelFn := range syncCancels {
+		cancelFn()
 	}
 }
 
@@ -1383,7 +1439,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	defer releaseBG()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
-	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
 
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
 
@@ -1466,6 +1522,20 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
+	//Why: Re-check shuttingDown immediately before cmd.Start() so shutdown races do not
+	// spawn new child processes after Shutdown has already begun draining.
+	if m.isShuttingDown() {
+		cancel()
+		cleanupTempDir()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
+		}
+		return nil, errors.New("task manager is shutting down")
+	}
+
 	if err := cmd.Start(); err != nil {
 		cancel()
 		cleanupTempDir()
@@ -1525,6 +1595,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 }
 
 func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
+	if bt.trackedInBGWG {
+		defer m.bgWG.Done()
+	}
 	defer bt.cancel()
 	closeResources := func() {
 		if bt.logFile != nil {
@@ -2082,6 +2155,17 @@ func (m *Manager) KillBGAuthorized(id string, authorize func(project string) err
 		return nil, err
 	}
 
+	m.signalKillBGTask(bt)
+	select {
+	case <-bt.doneCh:
+	case <-time.After(3 * time.Second):
+	}
+
+	snap := bt.snapshot()
+	return &snap, nil
+}
+
+func (m *Manager) signalKillBGTask(bt *bgTask) {
 	bt.mu.Lock()
 	alreadyDone := bt.info.Status != BGStatusRunning
 	reaped := bt.reaped
@@ -2106,13 +2190,6 @@ func (m *Manager) KillBGAuthorized(id string, authorize func(project string) err
 			bt.customCancel()
 		}
 	}
-	select {
-	case <-bt.doneCh:
-	case <-time.After(3 * time.Second):
-	}
-
-	snap := bt.snapshot()
-	return &snap, nil
 }
 
 // TaskProject returns the canonical project ID associated with background task id, if found.
@@ -2144,22 +2221,33 @@ func (m *Manager) ListBG() []BGTaskInfo {
 // Shutdown terminates all running background and in-flight synchronous tasks cleanly
 // and waits briefly for in-flight notifications.
 func (m *Manager) Shutdown() {
-	_ = m.ShutdownWithStatus()
+	_ = m.shutdown(true)
 }
 
 // ShutdownWithStatus terminates all running background and in-flight synchronous tasks,
 // waits briefly for in-flight notifications, and reports whether all running tasks
-// drained within the shutdown window.
+// drained within the shutdown window. Callers (such as main.go) are responsible for
+// closing ControlCredentials after any dependent engines (e.g. subagent.Engine) also shut down.
 func (m *Manager) ShutdownWithStatus() bool {
+	return m.shutdown(false)
+}
+
+func (m *Manager) shutdown(closeCreds bool) bool {
 	m.mu.Lock()
 	m.shuttingDown = true
-	ids := make([]string, 0, len(m.tasks))
-	for id, bt := range m.tasks {
+	shutdownCancel := m.shutdownCancel
+	runningTasks := make([]*bgTask, 0, len(m.tasks))
+	for _, bt := range m.tasks {
 		bt.mu.Lock()
 		running := bt.info.Status == BGStatusRunning
+		if running {
+			//Why: Set killRequested before shutdownCancel() fires so watchBGTask records
+			// BGStatusKilled instead of racing with context cancellation and recording BGStatusFailed.
+			bt.killRequested = true
+		}
 		bt.mu.Unlock()
 		if running {
-			ids = append(ids, id)
+			runningTasks = append(runningTasks, bt)
 		}
 	}
 	syncCancels := make([]context.CancelFunc, 0, len(m.syncCancels))
@@ -2169,25 +2257,49 @@ func (m *Manager) ShutdownWithStatus() bool {
 	}
 	m.mu.Unlock()
 
+	if shutdownCancel != nil {
+		shutdownCancel()
+	}
 	for _, cancelFn := range syncCancels {
 		cancelFn()
 	}
 
-	// Kill running tasks concurrently: KillBG waits up to 3s per task for its process
-	// group to exit, so serializing N tasks could block Shutdown for N*3s and exceed
-	// the 10s HTTP server drain window. Bound the whole phase (BG + sync drain) by 4s.
+	// Kill running tasks concurrently and wait for sync tasks, pending BG startup
+	// reservations, committed watchBGTask goroutines (including OnComplete hooks), and
+	// each running task's doneCh within a single bounded 4s drain window.
+	//Why: Waiting directly on bgWG, pendingBGWG, syncWG, and bt.doneCh (rather than
+	// KillBG's 3s silent-timeout wrapper) eliminates false-positive drained=true reports
+	// when a task or OnComplete hook takes longer than 3s to finalize.
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer drainCancel()
+
+	var allTasksDrained atomic.Bool
+	allTasksDrained.Store(true)
 	var killWG sync.WaitGroup
-	killWG.Add(1)
+	killWG.Add(3)
 	go func() {
 		defer killWG.Done()
 		m.syncWG.Wait()
 	}()
-	for _, id := range ids {
+	go func() {
+		defer killWG.Done()
+		m.pendingBGWG.Wait()
+	}()
+	go func() {
+		defer killWG.Done()
+		m.bgWG.Wait()
+	}()
+	for _, bt := range runningTasks {
 		killWG.Add(1)
-		go func(id string) {
+		go func(bt *bgTask) {
 			defer killWG.Done()
-			_, _ = m.KillBG(id)
-		}(id)
+			m.signalKillBGTask(bt)
+			select {
+			case <-bt.doneCh:
+			case <-drainCtx.Done():
+				allTasksDrained.Store(false)
+			}
+		}(bt)
 	}
 	killDone := make(chan struct{})
 	go func() {
@@ -2197,8 +2309,8 @@ func (m *Manager) ShutdownWithStatus() bool {
 	drained := false
 	select {
 	case <-killDone:
-		drained = true
-	case <-time.After(4 * time.Second):
+		drained = allTasksDrained.Load()
+	case <-drainCtx.Done():
 	}
 
 	done := make(chan struct{})
@@ -2211,15 +2323,17 @@ func (m *Manager) ShutdownWithStatus() bool {
 	case <-time.After(3 * time.Second):
 	}
 
-	//Why: Only remove ephemeral control credential/askpass files inside Shutdown
+	//Why: Only remove ephemeral control credential/askpass files inside standalone Shutdown
 	// once all background and sync tasks have actually drained; otherwise a still-running
 	// child could fail mid-flight and main.go's ordered defer will close creds after subagents exit.
-	if drained {
-		if creds := m.controlCredentials(); creds != nil {
-			creds.Close()
+	if closeCreds {
+		if drained {
+			if creds := m.controlCredentials(); creds != nil {
+				creds.Close()
+			}
+		} else {
+			slog.Warn("skipping early control credentials cleanup because tasks did not finish draining within shutdown window")
 		}
-	} else {
-		slog.Warn("skipping early control credentials cleanup because tasks did not finish draining within shutdown window")
 	}
 	return drained
 }
@@ -2403,7 +2517,11 @@ func (m *Manager) reserveBGSlotWithID(taskID, repoRoot string, extraCheckLocked 
 			m.pendingBGTaskRoots[trimmedTaskID] = trimmedRoot
 		}
 	}
+	m.pendingBGWG.Add(1)
 	m.mu.Unlock()
+
+	var pendingWGDone sync.Once
+	finishPendingWG := func() { pendingWGDone.Do(func() { m.pendingBGWG.Done() }) }
 
 	settled := false
 	releaseLocked := func() {
@@ -2425,18 +2543,29 @@ func (m *Manager) reserveBGSlotWithID(taskID, repoRoot string, extraCheckLocked 
 		m.mu.Lock()
 		releaseLocked()
 		m.mu.Unlock()
+		finishPendingWG()
 	}
 	commit = func(id string, bt *bgTask) error {
 		m.mu.Lock()
 		releaseLocked()
 		if m.shuttingDown {
 			m.mu.Unlock()
+			//Why: Wait until any container-side exec cleanup and abortUnregisteredBGTask
+			// (including cmd.Wait and OnComplete) finish before releasing pendingBGWG so
+			// ShutdownWithStatus never reports drained=true while abort cleanup is in flight.
+			if bt != nil && bt.info.RuntimeMode == runtime.ModeDevContainer {
+				m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
+			}
 			abortUnregisteredBGTask(bt)
+			finishPendingWG()
 			return errors.New("task manager is shutting down")
 		}
+		bt.trackedInBGWG = true
+		m.bgWG.Add(1)
 		m.tasks[id] = bt
 		m.pruneFinishedLocked()
 		m.mu.Unlock()
+		finishPendingWG()
 		return nil
 	}
 	return commit, release, nil
@@ -2491,7 +2620,11 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 		}
 		m.activeLifecycle[trimmedRoot]++
 	}
+	m.pendingBGWG.Add(1)
 	m.mu.Unlock()
+
+	var pendingWGDone sync.Once
+	finishPendingWG := func() { pendingWGDone.Do(func() { m.pendingBGWG.Done() }) }
 
 	var lifecycleOnce sync.Once
 	releaseLifecycle = func() {
@@ -2529,6 +2662,7 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 		if wasUnsettled {
 			releaseLifecycle()
 		}
+		finishPendingWG()
 	}
 	commit = func(id string, bt *bgTask) error {
 		m.mu.Lock()
@@ -2537,11 +2671,15 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 			m.mu.Unlock()
 			abortUnregisteredBGTask(bt)
 			releaseLifecycle()
+			finishPendingWG()
 			return errors.New("task manager is shutting down")
 		}
+		bt.trackedInBGWG = true
+		m.bgWG.Add(1)
 		m.tasks[id] = bt
 		m.pruneFinishedLocked()
 		m.mu.Unlock()
+		finishPendingWG()
 		return nil
 	}
 	return commit, release, releaseLifecycle, nil

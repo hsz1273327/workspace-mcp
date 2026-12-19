@@ -162,8 +162,9 @@ func runServer(configPath string) error {
 		if subagentEng != nil {
 			subagentEng.Shutdown()
 		}
-		//Why: Only remove ephemeral control credential files if all tasks actually drained;
-		// otherwise avoid deleting askpass/gh/tea configs underneath straggling child processes.
+		//Why: taskMgr.ShutdownWithStatus() leaves credential cleanup to main.go so ephemeral
+		// askpass/gh/tea configs are removed only AFTER both taskMgr and subagentEng finish
+		// draining, avoiding deleting credentials underneath straggling child processes.
 		if controlCreds != nil && drained {
 			controlCreds.Close()
 		}
@@ -299,6 +300,9 @@ func runServer(configPath string) error {
 		if subagentEng != nil {
 			subagentEng.CancelActiveRuns()
 		}
+		//Why: Cancel in-flight synchronous tasks and pending BG prepares before httpSrv.Shutdown
+		// so active HTTP handlers unwind promptly instead of stalling the 10s HTTP drain window.
+		taskMgr.CancelActiveRuns()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {

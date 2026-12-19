@@ -153,10 +153,13 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 	seenPaths := make(map[string]struct{}, len(parsed))
 	staged := make([]stagedFilePatch, 0, len(parsed))
 	for _, fp := range parsed {
-		if _, dup := seenPaths[fp.relPath]; dup {
+		//Why: Fold case after slash normalization so case-insensitive filesystems (macOS/Windows)
+		// cannot stage colliding targets such as Foo.go and foo.go in the same patch.
+		canonKey := strings.ToLower(path.Clean(filepath.ToSlash(fp.relPath)))
+		if _, dup := seenPaths[canonKey]; dup {
 			return nil, fmt.Errorf("patch targets %q more than once", fp.relPath)
 		}
-		seenPaths[fp.relPath] = struct{}{}
+		seenPaths[canonKey] = struct{}{}
 
 		st, err := stageFilePatch(root, fp)
 		if err != nil {

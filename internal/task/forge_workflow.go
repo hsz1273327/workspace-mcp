@@ -926,15 +926,6 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 	if err != nil {
 		return nil, err
 	}
-	if req.DryRun {
-		return &ForgeWorkflowResult{
-			Action:       "create_issue",
-			Platform:     platform,
-			Project:      project,
-			DryRun:       true,
-			RenderedBody: body,
-		}, nil
-	}
 
 	title := strings.TrimSpace(req.Title)
 	if err := validateSafeSingleLineArg(title, "title"); err != nil {
@@ -952,6 +943,17 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 			}
 			cleanLabels = append(cleanLabels, t)
 		}
+	}
+	//Why: Validate single-line CLI arguments before returning dry-run previews so dry_run
+	// catches the same argument-injection/newline rejections as actual issue creation.
+	if req.DryRun {
+		return &ForgeWorkflowResult{
+			Action:       "create_issue",
+			Platform:     platform,
+			Project:      project,
+			DryRun:       true,
+			RenderedBody: body,
+		}, nil
 	}
 
 	slug, err := m.forgeRepoSlug(project)
@@ -1244,15 +1246,6 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	if err != nil {
 		return nil, err
 	}
-	if req.DryRun {
-		return &ForgeWorkflowResult{
-			Action:       "create_release",
-			Platform:     platform,
-			Project:      project,
-			DryRun:       true,
-			RenderedBody: notes,
-		}, nil
-	}
 
 	tag := strings.TrimSpace(req.Tag)
 	title := strings.TrimSpace(req.Title)
@@ -1265,6 +1258,17 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	}
 	if err := validateSafeSingleLineArg(tgt, "target"); err != nil {
 		return nil, err
+	}
+	//Why: Validate tag/title/target before dry-run return so dry_run previews match the
+	// exact single-line CLI validation enforced on publish.
+	if req.DryRun {
+		return &ForgeWorkflowResult{
+			Action:       "create_release",
+			Platform:     platform,
+			Project:      project,
+			DryRun:       true,
+			RenderedBody: notes,
+		}, nil
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {

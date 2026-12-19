@@ -206,7 +206,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		effTimeout = m.limits.MaxBGTimeout
 	}
 
-	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
 	taskCtx = context.WithValue(taskCtx, externalBGTaskIDContextKey{}, id)
 
 	cmd, customCancel, err := opts.Prepare(taskCtx)
@@ -226,7 +226,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 	var logFile *os.File
 	var logPath string
 	handedOff := false
-	cleanupOnFailure := func() {
+	cleanupOnFailure := func(status BGStatus) {
 		if handedOff {
 			return
 		}
@@ -244,18 +244,18 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 			logPath = ""
 		}
 		if opts.OnComplete != nil {
-			opts.OnComplete(BGStatusFailed)
+			opts.OnComplete(status)
 		}
 	}
 	if logDir := m.output.LogDir(); logDir != "" {
 		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
-			cleanupOnFailure()
+			cleanupOnFailure(BGStatusFailed)
 			return nil, fmt.Errorf("create task log dir: %w", mkErr)
 		}
 		logPath = filepath.Join(logDir, id+".log")
 		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
-			cleanupOnFailure()
+			cleanupOnFailure(BGStatusFailed)
 			return nil, fmt.Errorf("create background log file: %w", openErr)
 		}
 		logFile = f
@@ -272,8 +272,15 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 	cmd.Stdout = writer
 	cmd.Stderr = writer
 
+	//Why: Re-check shuttingDown immediately before cmd.Start() so shutdown races do not
+	// launch new external subagent/review processes once Shutdown has started draining.
+	if m.isShuttingDown() {
+		cleanupOnFailure(BGStatusKilled)
+		return nil, errors.New("task manager is shutting down")
+	}
+
 	if err := cmd.Start(); err != nil {
-		cleanupOnFailure()
+		cleanupOnFailure(BGStatusFailed)
 		return nil, fmt.Errorf("start background command: %w", err)
 	}
 

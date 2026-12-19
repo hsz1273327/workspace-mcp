@@ -639,7 +639,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 	defer releaseBG()
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
-	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
 
 	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
@@ -685,6 +685,19 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
+
+	//Why: Re-check shuttingDown immediately before cmd.Start() so shutdown races do not
+	// launch new background git clone processes once Shutdown has started draining.
+	if m.isShuttingDown() {
+		cancel()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
+		}
+		return nil, errors.New("task manager is shutting down")
+	}
 
 	if err := cmd.Start(); err != nil {
 		cancel()

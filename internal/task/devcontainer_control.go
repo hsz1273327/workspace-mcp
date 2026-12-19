@@ -285,7 +285,7 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 	}
 
 	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
-	taskCtx, cancel := context.WithTimeout(context.Background(), effTimeout)
+	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
 
 	cmd, cleanupOverride, err := m.router.PrepareDevContainerLifecycleCommandWithCleanup(taskCtx, repoRoot, rebuild)
 	if err != nil {
@@ -328,6 +328,20 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
+
+	//Why: Re-check shuttingDown immediately before cmd.Start() so shutdown races do not
+	// launch new background devcontainer lifecycle processes once Shutdown has started.
+	if m.isShuttingDown() {
+		cleanupOverride()
+		cancel()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		if logPath != "" {
+			_ = os.Remove(logPath)
+		}
+		return nil, errors.New("task manager is shutting down")
+	}
 
 	if err := cmd.Start(); err != nil {
 		cleanupOverride()
