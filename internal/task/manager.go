@@ -31,6 +31,12 @@ const (
 	notifyTailBytes             = 4096
 )
 
+// Package-level process lifecycle hooks overridable in tests to exercise unpinned/fallback paths.
+var (
+	pinProcessGroupFn = procutil.PinProcessGroup
+	waitBeforeReapFn  = procutil.WaitBeforeReap
+)
+
 // Limits bounds sync and background task execution, resource retention, and control-plane CLI policy.
 type Limits struct {
 	DefaultSyncTimeout     time.Duration
@@ -1572,6 +1578,26 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	return &snapshot, nil
 }
 
+// signalKill terminates bt's process group while the leader is un-reaped or
+// pidfd-pinned; otherwise it falls back to cmd.Process.Kill() so unpinned
+// platforms without WaitBeforeReap (such as Windows) still terminate the leader
+// without racing raw kill(-pid) against PID reuse.
+func (bt *bgTask) signalKill() {
+	if bt == nil || bt.cmd == nil {
+		return
+	}
+	bt.mu.Lock()
+	signaled := false
+	if !bt.reaped || bt.pgPin.Pinned() {
+		_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+		signaled = true
+	}
+	bt.mu.Unlock()
+	if !signaled && bt.cmd.Process != nil {
+		_ = bt.cmd.Process.Kill()
+	}
+}
+
 func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	if bt.trackedInBGWG {
 		defer m.bgWG.Done()
@@ -1592,7 +1618,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	//Why: Pin the leader PID via pidfd on bt under bt.mu before spawning cmd.Wait()
 	// so watchBGTask/signalKillBGTask can safely signal -pid even after leader exit
 	// until the deferred Close() clears bt.pgPin under bt.mu.
-	pgPin := procutil.PinProcessGroup(bt.cmd)
+	pgPin := pinProcessGroupFn(bt.cmd)
 	bt.mu.Lock()
 	bt.pgPin = pgPin
 	bt.mu.Unlock()
@@ -1619,7 +1645,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	waitDone := make(chan error, 1)
 	go func() {
 		if !pinned {
-			if procutil.WaitBeforeReap(bt.cmd) {
+			if waitBeforeReapFn(bt.cmd) {
 				//Why: Without a pidfd pin, the leader is still an un-reaped zombie whose
 				// PID/PGID cannot be reused yet. Unconditionally quiesce any lingering
 				// same-PGID descendants and consume the sync.Once-wrapped customCancel
@@ -1656,13 +1682,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		//Why: Background tasks use ConfigureManagedProcessGroup (cmd.Cancel = nil) so
 		// watchBGTask owns full process-group teardown (-pid) under bt.mu before reap
 		// or while bt.pgPin prevents PID/PGID reuse.
-		if bt.cmd != nil {
-			bt.mu.Lock()
-			if !bt.reaped || bt.pgPin.Pinned() {
-				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
-			}
-			bt.mu.Unlock()
-		}
+		bt.signalKill()
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
@@ -1680,13 +1700,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if !timedOut {
 			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		}
-		if bt.cmd != nil {
-			bt.mu.Lock()
-			if !bt.reaped || bt.pgPin.Pinned() {
-				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
-			}
-			bt.mu.Unlock()
-		}
+		bt.signalKill()
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
@@ -1698,18 +1712,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	//Why: Always quiesce lingering same-PGID descendants on completion while bt.pgPin
 	// still prevents kernel PID/PGID reuse (matching the unpinned WaitBeforeReap path,
 	// WaitWithContext, and Engine.Run) before releasing repo locks or running post hooks.
-	if bt.cmd != nil {
-		bt.mu.Lock()
-		signaled := false
-		if !bt.reaped || bt.pgPin.Pinned() {
-			_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
-			signaled = true
-		}
-		bt.mu.Unlock()
-		if !signaled && bt.cmd.Process != nil {
-			_ = bt.cmd.Process.Kill()
-		}
-	}
+	bt.signalKill()
 	// Always quiesce external background processes (e.g. Docker subagent containers
 	// or detached/env-scrubbed child groups) before formatSummary / EnforceWritePolicy executes.
 	if bt.customCancel != nil {
@@ -2209,13 +2212,7 @@ func (m *Manager) signalKillBGTask(bt *bgTask) {
 		//Why: Background tasks use ConfigureManagedProcessGroup (cmd.Cancel = nil);
 		// kill the entire process group (-pid) under bt.mu while !bt.reaped or while
 		// bt.pgPin prevents kernel PID/PGID reuse.
-		if bt.cmd != nil {
-			bt.mu.Lock()
-			if !bt.reaped || bt.pgPin.Pinned() {
-				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
-			}
-			bt.mu.Unlock()
-		}
+		bt.signalKill()
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}

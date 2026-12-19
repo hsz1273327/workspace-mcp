@@ -243,3 +243,128 @@ func TestCommitAbbreviatedLongOptionsCannotBypassPolicy(t *testing.T) {
 		t.Fatalf("expected --cle=scissors to strip trailer after scissors cut, got %q", got)
 	}
 }
+
+func TestWatchBGTaskUnpinnedEarlyReapedFallbackKillsOnTimeoutAndKillBG(t *testing.T) {
+	origPin := pinProcessGroupFn
+	origWait := waitBeforeReapFn
+	pinProcessGroupFn = func(*exec.Cmd) *procutil.ProcessGroupPin { return nil }
+	waitBeforeReapFn = func(*exec.Cmd) bool { return false }
+	t.Cleanup(func() {
+		pinProcessGroupFn = origPin
+		waitBeforeReapFn = origWait
+	})
+
+	mgr := &Manager{}
+
+	t.Run("timeout", func(t *testing.T) {
+		taskCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		cmd := exec.Command("sleep", "30")
+		procutil.ConfigureManagedProcessGroup(cmd)
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		bt := &bgTask{
+			info:   BGTaskInfo{ID: "bg-r16-timeout", Status: BGStatusRunning, RuntimeMode: runtime.ModeDirect},
+			cmd:    cmd,
+			buf:    newLockedBuffer(4096, nil),
+			cancel: cancel,
+			doneCh: make(chan struct{}),
+		}
+		done := make(chan struct{})
+		go func() {
+			mgr.watchBGTask(taskCtx, bt)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatal("watchBGTask hung on timeout when unpinned and WaitBeforeReap is unavailable")
+		}
+		if bt.snapshot().Status != BGStatusTimedOut {
+			t.Fatalf("status = %s, want %s", bt.snapshot().Status, BGStatusTimedOut)
+		}
+	})
+
+	t.Run("kill", func(t *testing.T) {
+		taskCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cmd := exec.Command("sleep", "30")
+		procutil.ConfigureManagedProcessGroup(cmd)
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		bt := &bgTask{
+			info:   BGTaskInfo{ID: "bg-r16-kill", Status: BGStatusRunning, RuntimeMode: runtime.ModeDirect},
+			cmd:    cmd,
+			buf:    newLockedBuffer(4096, nil),
+			cancel: cancel,
+			doneCh: make(chan struct{}),
+		}
+		done := make(chan struct{})
+		go func() {
+			mgr.watchBGTask(taskCtx, bt)
+			close(done)
+		}()
+		time.Sleep(80 * time.Millisecond)
+		mgr.signalKillBGTask(bt)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatal("watchBGTask hung on signalKillBGTask when unpinned and WaitBeforeReap is unavailable")
+		}
+		if bt.snapshot().Status != BGStatusKilled {
+			t.Fatalf("status = %s, want %s", bt.snapshot().Status, BGStatusKilled)
+		}
+	})
+}
+
+func TestCommitPathspecIgnoresRepoDiffRelativeTrue(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test User")
+	subDir := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "main.go"), []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "sub/main.go")
+	runGit("commit", "-m", "init sub")
+	runGit("config", "diff.relative", "true")
+	if err := os.WriteFile(filepath.Join(subDir, "main.go"), []byte("package sub\n// changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	policy := GitCommitPolicy{
+		Enabled:            true,
+		PublicSurfaceGlobs: []string{"sub/**"},
+		DocGlobs:           []string{"README.md", "docs/**"},
+	}
+	err := evaluateGitCommitPolicyStatic(
+		context.Background(),
+		repo,
+		subDir,
+		"github.com/org/repo",
+		[]string{"commit", "-m", "feat: update sub", "--", "main.go"},
+		os.Environ(),
+		policy,
+	)
+	if err == nil || !strings.Contains(err.Error(), "sub/main.go") {
+		t.Fatalf("expected public-surface gate to catch sub/main.go despite diff.relative=true, got: %v", err)
+	}
+}

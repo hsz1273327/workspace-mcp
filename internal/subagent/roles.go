@@ -626,6 +626,19 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	if snap == nil {
 		return &WritePolicyAudit{}, nil
 	}
+	//Why: Validate policy globs fail-closed even when EnforceWritePolicy is called
+	// directly outside ResolveRolePolicy so malformed deniedGlobs can never silently
+	// evaluate to false (fail-open).
+	for _, raw := range writableGlobs {
+		if err := security.ValidateRelativeGlob(raw); err != nil {
+			return &WritePolicyAudit{PolicyViolation: true}, fmt.Errorf("invalid writable_paths glob %q: %w", raw, err)
+		}
+	}
+	for _, raw := range deniedGlobs {
+		if err := security.ValidateRelativeGlobWithOptions(raw, true); err != nil {
+			return &WritePolicyAudit{PolicyViolation: true}, fmt.Errorf("invalid denied_paths glob %q: %w", raw, err)
+		}
+	}
 	// Post-run comparison only needs hashes and metadata, avoiding a second in-memory copy
 	// of workspace file contents while the baseline snapshot is still held.
 	after, err := captureWorkspaceSnapshot(repoRoot, false)

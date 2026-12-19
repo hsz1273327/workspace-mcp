@@ -24,7 +24,7 @@ const maxGitConfigScanBytes = 1024 * 1024 // 1 MiB cap for repo-local .git/confi
 // When readOnly is true, --no-optional-locks is included to avoid acquiring optional
 // index locks during read-only inspection (e.g. git status, git diff, git show).
 func SafeGitArgs(readOnly bool) []string {
-	args := make([]string, 0, 37)
+	args := make([]string, 0, 39)
 	if readOnly {
 		args = append(args, "--no-optional-locks")
 	}
@@ -43,6 +43,7 @@ func SafeGitArgs(readOnly bool) []string {
 		"-c", "uploadpack.packObjectsHook=",
 		"-c", "credential.helper=",
 		"-c", "diff.external=false",
+		"-c", "diff.relative=false",
 		"-c", "gpg.program=false",
 		"-c", "gpg.ssh.defaultKeyCommand=false",
 		"-c", "commit.gpgSign=false",
@@ -72,6 +73,7 @@ func SafeGitEnvPairs() [][2]string {
 		{"uploadpack.packObjectsHook", ""},
 		{"credential.helper", ""},
 		{"diff.external", "false"},
+		{"diff.relative", "false"},
 		{"gpg.program", "false"},
 		{"gpg.ssh.defaultKeyCommand", "false"},
 		{"commit.gpgSign", "false"},

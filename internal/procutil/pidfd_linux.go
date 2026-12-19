@@ -5,6 +5,7 @@ package procutil
 import (
 	"os/exec"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -17,8 +18,9 @@ var pidfdOpenFn = unix.PidfdOpen
 // process-group signaling with cmd.Wait(). Close must be called only after
 // cmd.Wait() returns and all concurrent signaling paths have finished.
 type ProcessGroupPin struct {
-	once sync.Once
-	fd   int
+	once   sync.Once
+	closed atomic.Bool
+	fd     int
 }
 
 // PinProcessGroup opens a pidfd for cmd.Process on Linux (returning nil if cmd
@@ -38,7 +40,7 @@ func PinProcessGroup(cmd *exec.Cmd) *ProcessGroupPin {
 
 // Pinned reports whether this handle actively pins a leader PID in the kernel.
 func (p *ProcessGroupPin) Pinned() bool {
-	return p != nil
+	return p != nil && !p.closed.Load()
 }
 
 // Close releases the pinned pidfd idempotently.
@@ -47,6 +49,7 @@ func (p *ProcessGroupPin) Close() {
 		return
 	}
 	p.once.Do(func() {
+		p.closed.Store(true)
 		_ = unix.Close(p.fd)
 	})
 }

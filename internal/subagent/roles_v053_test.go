@@ -387,3 +387,21 @@ func TestEnforceWritePolicyRestoresSymlinkInsideDeletedDir(t *testing.T) {
 		t.Fatalf("expected symlink %q restored to ../shared/hero.png, got target=%q err=%v", linkPath, gotTarget, err)
 	}
 }
+
+func TestEnforceWritePolicyRejectsMalformedDeniedGlob(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, []string{"[unclosed"})
+	if err == nil {
+		t.Fatalf("expected EnforceWritePolicy to reject malformed denied glob")
+	}
+	if audit == nil || !audit.PolicyViolation {
+		t.Fatalf("expected PolicyViolation=true on malformed denied glob, got %+v", audit)
+	}
+}

@@ -122,3 +122,24 @@ func TestWaitWithContextPinnedNormalExitQuiescesLingeringChildLinux(t *testing.T
 	}
 	t.Fatalf("lingering same-PGID child %d survived pinned WaitWithContext normal exit", childPID)
 }
+
+func TestProcessGroupPinPinnedFalseAfterCloseLinux(t *testing.T) {
+	cmd := exec.Command("sleep", "10")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	pin := PinProcessGroup(cmd)
+	if !pin.Pinned() {
+		t.Skip("pidfd_open unavailable in this environment")
+	}
+	pin.Close()
+	if pin.Pinned() {
+		t.Fatalf("expected Pinned() == false after Close()")
+	}
+}
