@@ -40,6 +40,46 @@ func ExtractExitCode(cmd *exec.Cmd, err error) int {
 type ReapGuard struct {
 	mu     sync.Mutex
 	reaped bool
+	pin    *ProcessGroupPin
+}
+
+// Pin opens a pidfd-backed ProcessGroupPin for cmd (when supported on this OS)
+// and attaches it to the guard so DoIfNotReaped continues allowing safe -pid
+// signaling until ClosePin releases the pin. Returns true if pinned.
+func (g *ReapGuard) Pin(cmd *exec.Cmd) bool {
+	if g == nil {
+		return false
+	}
+	pin := PinProcessGroup(cmd)
+	g.mu.Lock()
+	old := g.pin
+	g.pin = pin
+	g.mu.Unlock()
+	old.Close()
+	return pin.Pinned()
+}
+
+// Pinned reports whether an active ProcessGroupPin is currently attached.
+func (g *ReapGuard) Pinned() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.pin.Pinned()
+}
+
+// ClosePin detaches and closes any active ProcessGroupPin under g.mu so no
+// concurrent DoIfNotReaped callback can signal after the pidfd is closed.
+func (g *ReapGuard) ClosePin() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	pin := g.pin
+	g.pin = nil
+	g.mu.Unlock()
+	pin.Close()
 }
 
 // MarkReaped records that the associated process has been reaped.
@@ -64,7 +104,8 @@ func (g *ReapGuard) IsReaped() bool {
 }
 
 // DoIfNotReaped runs fn while holding the guard's mutex iff MarkReaped has not
-// been called yet, eliminating check-then-act races between reaping and signaling.
+// been called yet OR an active ProcessGroupPin prevents kernel PID/PGID reuse,
+// eliminating check-then-act races between reaping and signaling.
 // Keep fn short and non-blocking (e.g. a single KillProcessGroup syscall).
 func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
 	if fn == nil {
@@ -76,7 +117,10 @@ func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.reaped {
+	//Why: While an active pidfd pin is held, the kernel prevents PID/PGID
+	// recycling even after cmd.Wait() reaps the leader, so signaling -pid
+	// remains safe until ClosePin() releases the pin under g.mu.
+	if g.reaped && !g.pin.Pinned() {
 		return false
 	}
 	fn()
@@ -106,20 +150,21 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	if cmd == nil {
 		return errors.New("procutil: nil command"), false
 	}
-	//Why: Pin the leader PID via pidfd before spawning cmd.Wait() so the kernel
-	// cannot recycle the PID/PGID between kernel reap and MarkReaped().
-	pgPin := PinProcessGroup(cmd)
-	defer pgPin.Close()
 	if reaped == nil {
 		reaped = &ReapGuard{}
 	}
+	//Why: Pin the leader PID via pidfd inside ReapGuard before spawning cmd.Wait()
+	// so the kernel cannot recycle the PID/PGID until ClosePin() runs after waitDone.
+	pinned := reaped.Pin(cmd)
+	defer reaped.ClosePin()
 	waitDone := make(chan error, 1)
 	go func() {
-		//Why: Wait for leader exit without reaping first (waitid(WNOWAIT) on Linux,
-		// kqueue(EVFILT_PROC, NOTE_EXIT) on Darwin/BSD) and mark ReapGuard before
-		// cmd.Wait() reaps the zombie. This closes the post-reap/WaitDelay window
-		// where raw syscall.Kill(-pid, SIGKILL) could otherwise race PID/PGID reuse.
-		if WaitBeforeReap(cmd) {
+		if !pinned && WaitBeforeReap(cmd) {
+			//Why: Without a pidfd pin, the leader is currently an un-reaped zombie
+			// whose PID/PGID cannot be reused yet. Quiesce any lingering same-PGID
+			// descendants while still un-reaped so they cannot leak or stall WaitDelay
+			// after MarkReaped() blocks subsequent raw PGID signaling.
+			_ = KillProcessGroup(cmd, syscall.SIGKILL)
 			reaped.MarkReaped()
 		}
 		err := cmd.Wait()
@@ -137,18 +182,12 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	case <-ctx.Done():
 		canceled = true
 		if cmd != nil {
-			if pgPin.Pinned() {
-				//Why: On Linux with an active pidfd pin, the kernel prevents PID/PGID reuse
-				// until pgPin.Close() runs after cmd.Wait() returns, so killing -pid remains
-				// safe even during the WaitDelay window after leader exit.
+			//Why: DoIfNotReaped allows signaling while !reaped OR while the pidfd pin
+			// is active (preventing PID/PGID reuse even during WaitDelay), and blocks
+			// post-reap raw PGID signals on unpinned platforms.
+			reaped.DoIfNotReaped(func() {
 				_ = KillProcessGroup(cmd, syscall.SIGKILL)
-			} else {
-				//Why: Without a pidfd pin, WaitBeforeReap marks ReapGuard strictly before
-				// cmd.Wait() reaps the leader, so DoIfNotReaped prevents post-reap PGID signals.
-				reaped.DoIfNotReaped(func() {
-					_ = KillProcessGroup(cmd, syscall.SIGKILL)
-				})
-			}
+			})
 		}
 		if onCancel != nil {
 			onCancel()

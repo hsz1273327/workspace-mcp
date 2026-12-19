@@ -74,7 +74,7 @@ func validateRolePathGlob(raw string, forbidDotGit bool) error {
 			return errors.New("path pattern contains trailing dot or space")
 		}
 		if forbidDotGit && strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
-			return errors.New("writable_paths cannot target .git metadata")
+			return errors.New("path pattern cannot target .git metadata")
 		}
 		if seg != "**" {
 			if !validSegmentGlobRanges(seg) {
@@ -85,7 +85,7 @@ func validateRolePathGlob(raw string, forbidDotGit bool) error {
 			}
 			if forbidDotGit && seg != "*" {
 				if matched, matchErr := path.Match(strings.ToLower(seg), ".git"); matchErr == nil && matched {
-					return errors.New("writable_paths cannot target .git metadata")
+					return errors.New("path pattern cannot target .git metadata")
 				}
 			}
 		}
@@ -93,7 +93,7 @@ func validateRolePathGlob(raw string, forbidDotGit bool) error {
 	if forbidDotGit {
 		for _, seg := range strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == '\\' }) {
 			if strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
-				return errors.New("writable_paths cannot target .git metadata")
+				return errors.New("path pattern cannot target .git metadata")
 			}
 		}
 	}

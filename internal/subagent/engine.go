@@ -91,6 +91,24 @@ func (p *PreparedCommand) MarkReaped() {
 	}
 }
 
+// PinProcessGroup pins the started leader PID via pidfd (when supported) inside
+// the underlying ReapGuard so Cancel() can safely tear down same-PGID descendants
+// even after the leader exits or during WaitDelay until ClosePin() runs.
+func (p *PreparedCommand) PinProcessGroup() bool {
+	if p == nil || p.reaped == nil {
+		return false
+	}
+	return p.reaped.Pin(p.Cmd)
+}
+
+// ClosePin releases any active pidfd pin held by this PreparedCommand's ReapGuard.
+func (p *PreparedCommand) ClosePin() {
+	if p == nil || p.reaped == nil {
+		return
+	}
+	p.reaped.ClosePin()
+}
+
 // RunResult captures the structured outcome of a subagent execution.
 type RunResult struct {
 	ExitCode     int      `json:"exit_code"`
@@ -598,15 +616,13 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		procutil.ConfigureManagedProcessGroup(cmd)
 
-		var pgidKillOnce sync.Once
 		reaped := &procutil.ReapGuard{}
 		cancel := func() {
-			//Why: Serialize PGID signaling with MarkReaped() under ReapGuard so a
-			// concurrent Cancel() cannot signal a recycled PID/PGID after Wait() returns.
+			//Why: Serialize PGID signaling with MarkReaped()/ClosePin() under ReapGuard so a
+			// concurrent Cancel() can still tear down env-scrubbed same-PGID descendants while
+			// pinned, without ever signaling a recycled PID/PGID after ClosePin()/MarkReaped().
 			reaped.DoIfNotReaped(func() {
-				pgidKillOnce.Do(func() {
-					_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
-				})
+				_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
 			})
 			//Why: Always sweep tagged descendants idempotently even after MarkReaped()
 			// so setsid()-detached children cannot mutate the repo after rollback.
@@ -835,16 +851,18 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start subagent (%s): %w", e.runtime, err)
 	}
-	//Why: Pin the leader PID via pidfd before spawning cmd.Wait() so the kernel
-	// cannot recycle the PID/PGID while timeout/Cancel coordinate teardown.
-	pgPin := procutil.PinProcessGroup(cmd)
-	defer pgPin.Close()
+	//Why: Pin the leader PID via pidfd inside prep's ReapGuard before spawning
+	// cmd.Wait() so Cancel() can safely kill same-PGID descendants until ClosePin().
+	pinned := prep.PinProcessGroup()
+	defer prep.ClosePin()
 
 	waitDone := make(chan error, 1)
 	go func() {
-		//Why: Mark reaped strictly before cmd.Wait() reaps the zombie when WaitBeforeReap
-		// is available, closing the WaitDelay post-reap window for raw PGID signaling.
-		if procutil.WaitBeforeReap(cmd) {
+		if !pinned && procutil.WaitBeforeReap(cmd) {
+			//Why: Without a pidfd pin, quiesce any lingering same-PGID descendants
+			// (including env-scrubbed children) while the leader is still an un-reaped
+			// zombie before MarkReaped() + cmd.Wait() reaps it.
+			prep.Cancel()
 			prep.MarkReaped()
 		}
 		err := cmd.Wait()

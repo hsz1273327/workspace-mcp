@@ -3,11 +3,21 @@
 package task
 
 import (
+	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 func TestLoadRepoIssueTemplateSecurity(t *testing.T) {
@@ -92,4 +102,82 @@ func TestLoadRepoIssueTemplateSecurity(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("loadRepoIssueTemplate blocked on FIFO")
 	}
+}
+
+
+func TestKillBG_KillsLingeringSamePGIDChildAfterLeaderExit(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 4096, nil)
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), outProc, Limits{
+		MaxBGTasks: 8,
+	})
+	defer mgr.Shutdown()
+
+	pidFile := filepath.Join(repoRoot, "lingering.pid")
+	var reapedCount atomic.Int32
+	info, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "bgkill",
+		Project:      "github.com/org/repo",
+		RepoRoot:     repoRoot,
+		WorkDir:      repoRoot,
+		CommandLabel: "leader-exit-lingering-child",
+		Timeout:      10 * time.Second,
+		Prepare: func(ctx context.Context) (*exec.Cmd, func(), error) {
+			// Child keeps stdout open so cmd.Wait() waits in WaitDelay after leader exits 0.
+			cmd := exec.CommandContext(ctx, "sh", "-c",
+				`sh -c 'echo $$ > "$1"; sleep 30' _ "$1" & while [ ! -s "$1" ]; do sleep 0.01; done; exit 0`,
+				"_", pidFile)
+			cmd.Dir = repoRoot
+			procutil.ConfigureManagedProcessGroup(cmd)
+			return cmd, nil, nil
+		},
+		OnReaped: func() {
+			reapedCount.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartExternalBG: %v", err)
+	}
+
+	// Wait for pidFile to be written and leader to exit while child still holds stdout open.
+	deadline := time.Now().Add(2 * time.Second)
+	var childPID int
+	for time.Now().Before(deadline) {
+		if raw, readErr := os.ReadFile(pidFile); readErr == nil && len(strings.TrimSpace(string(raw))) > 0 {
+			if p, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && p > 1 {
+				childPID = p
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if childPID <= 1 {
+		t.Fatalf("timed out waiting for lingering child pid file")
+	}
+	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+	time.Sleep(50 * time.Millisecond)
+
+	if _, err := mgr.KillBGAuthorized(info.ID, nil); err != nil {
+		t.Fatalf("KillBGAuthorized: %v", err)
+	}
+	if got := reapedCount.Load(); got != 1 {
+		t.Fatalf("expected OnReaped to run exactly once after Wait, got %d", got)
+	}
+
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		if killErr := syscall.Kill(childPID, 0); errors.Is(killErr, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("lingering same-PGID child %d survived KillBGAuthorized after leader exit", childPID)
 }
