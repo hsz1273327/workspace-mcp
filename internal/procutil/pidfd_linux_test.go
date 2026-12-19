@@ -88,3 +88,37 @@ func TestWaitWithContextUnpinnedLeaderExitKillsLingeringChildLinux(t *testing.T)
 	}
 	t.Fatalf("lingering same-PGID child %d survived unpinned WaitWithContext", childPID)
 }
+
+
+func TestWaitWithContextPinnedNormalExitQuiescesLingeringChildLinux(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child-pinned.pid")
+	cmd := exec.Command("sh", "-c",
+		`sh -c 'echo $$ > "$1"; sleep 30' _ "$1" </dev/null >/dev/null 2>&1 & while [ ! -s "$1" ]; do sleep 0.01; done; exit 0`,
+		"_", pidFile)
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err, timedOut := WaitWithContext(context.Background(), cmd, nil, nil); err != nil || timedOut {
+		t.Fatalf("WaitWithContext(pinned normal exit) = (%v, %v), want (nil, false)", err, timedOut)
+	}
+
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read child pid file: %v", err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || childPID <= 1 {
+		t.Fatalf("invalid child pid %q: %v", string(raw), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if killErr := syscall.Kill(childPID, 0); errors.Is(killErr, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("lingering same-PGID child %d survived pinned WaitWithContext normal exit", childPID)
+}

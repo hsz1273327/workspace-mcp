@@ -31,9 +31,11 @@ func TestConfigureProcessGroupLeaderExitWithLingeringChild(t *testing.T) {
 			cancel()
 			t.Fatalf("start: %v", err)
 		}
-		// Give the leader a moment to spawn the background sleeper and exit cleanly,
-		// then trigger ctx cancellation while the child still holds the PGID.
-		time.Sleep(30 * time.Millisecond)
+		// Wait deterministically until the leader has exited (still un-reaped zombie)
+		// while the child still holds the PGID, then trigger ctx cancellation.
+		if !WaitBeforeReap(cmd) {
+			time.Sleep(30 * time.Millisecond)
+		}
 		cancel()
 		err := cmd.Wait()
 		if err != nil {
@@ -51,7 +53,9 @@ func TestConfigureProcessGroupNaturalExitRace(t *testing.T) {
 			cancel()
 			t.Fatalf("start: %v", err)
 		}
-		time.Sleep(15 * time.Millisecond)
+		if !WaitBeforeReap(cmd) {
+			time.Sleep(15 * time.Millisecond)
+		}
 		cancel()
 		if err := cmd.Wait(); err != nil {
 			t.Fatalf("iter %d: expected nil Wait() error on natural exit race, got: %v", i, err)

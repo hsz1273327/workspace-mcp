@@ -1621,13 +1621,16 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if !pinned && procutil.WaitBeforeReap(bt.cmd) {
 			//Why: Without a pidfd pin, the leader is still an un-reaped zombie whose
 			// PID/PGID cannot be reused yet. Unconditionally quiesce any lingering
-			// same-PGID descendants before marking bt.reaped (matching WaitWithContext
-			// and Engine.Run) so a late KillBG/timeout during WaitDelay cannot leak
-			// children after raw -pid signaling is disabled, without firing onReaped early.
+			// same-PGID descendants and consume the sync.Once-wrapped customCancel
+			// while still un-reaped so a concurrent KillBG/taskCtx.Done() cannot
+			// invoke customCancel() between cmd.Wait() reaping and fireOnReaped().
 			bt.mu.Lock()
 			_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 			bt.reaped = true
 			bt.mu.Unlock()
+			if bt.customCancel != nil {
+				bt.customCancel()
+			}
 		}
 		err := bt.cmd.Wait()
 		fireOnReaped()
@@ -1683,16 +1686,19 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			cleanedUp = true
 		}
 	}
+	//Why: Always quiesce lingering same-PGID descendants on completion while bt.pgPin
+	// still prevents kernel PID/PGID reuse (matching the unpinned WaitBeforeReap path,
+	// WaitWithContext, and Engine.Run) before releasing repo locks or running post hooks.
+	if bt.cmd != nil {
+		bt.mu.Lock()
+		if !bt.reaped || bt.pgPin.Pinned() {
+			_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+		}
+		bt.mu.Unlock()
+	}
 	// Always quiesce external background processes (e.g. Docker subagent containers
 	// or detached/env-scrubbed child groups) before formatSummary / EnforceWritePolicy executes.
 	if bt.customCancel != nil {
-		if bt.cmd != nil {
-			bt.mu.Lock()
-			if !bt.reaped || bt.pgPin.Pinned() {
-				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
-			}
-			bt.mu.Unlock()
-		}
 		bt.customCancel()
 	}
 	if !cleanedUp && bt.info.RuntimeMode == runtime.ModeDevContainer {

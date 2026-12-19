@@ -526,13 +526,17 @@ func commitHasAllFlag(commitArgs []string) bool {
 }
 
 func commitHasPathspecFromFileFlag(commitArgs []string) bool {
-	for _, arg := range commitArgs {
+	for i := 0; i < len(commitArgs); i++ {
+		arg := commitArgs[i]
 		if arg == "--" {
 			break
 		}
 		flagName, _, _ := strings.Cut(arg, "=")
 		if len(flagName) >= len("--path") && (strings.HasPrefix("--pathspec-from-file", flagName) || strings.HasPrefix("--pathspec-file-nul", flagName)) {
 			return true
+		}
+		if strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=") && commitOptionConsumesNextArg(arg) {
+			i++
 		}
 	}
 	return false

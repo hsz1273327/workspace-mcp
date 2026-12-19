@@ -172,27 +172,39 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		waitDone <- err
 	}()
 
-	if ctx == nil {
-		return <-waitDone, false
-	}
 	var waitErr error
 	canceled := false
-	select {
-	case waitErr = <-waitDone:
-	case <-ctx.Done():
-		canceled = true
-		if cmd != nil {
-			//Why: DoIfNotReaped allows signaling while !reaped OR while the pidfd pin
-			// is active (preventing PID/PGID reuse even during WaitDelay), and blocks
-			// post-reap raw PGID signals on unpinned platforms.
-			reaped.DoIfNotReaped(func() {
-				_ = KillProcessGroup(cmd, syscall.SIGKILL)
-			})
-		}
-		if onCancel != nil {
-			onCancel()
-		}
+	if ctx == nil {
 		waitErr = <-waitDone
+	} else {
+		select {
+		case waitErr = <-waitDone:
+		case <-ctx.Done():
+			canceled = true
+			if cmd != nil {
+				//Why: DoIfNotReaped allows signaling while !reaped OR while the pidfd pin
+				// is active (preventing PID/PGID reuse even during WaitDelay), and blocks
+				// post-reap raw PGID signals on unpinned platforms.
+				reaped.DoIfNotReaped(func() {
+					_ = KillProcessGroup(cmd, syscall.SIGKILL)
+				})
+			}
+			if onCancel != nil {
+				onCancel()
+			}
+			waitErr = <-waitDone
+		}
+	}
+	//Why: On the pinned path, quiesce any lingering same-PGID descendants before
+	// ClosePin() releases the pidfd (matching the unpinned WaitBeforeReap path and
+	// Engine.Run) so background children cannot outlive command completion or repo locks.
+	if pinned {
+		reaped.DoIfNotReaped(func() {
+			_ = KillProcessGroup(cmd, syscall.SIGKILL)
+		})
+	}
+	if ctx == nil {
+		return waitErr, false
 	}
 	//Why: Only report timedOut when the ctx.Done() branch actually fired with
 	// DeadlineExceeded and the command failed (excluding exec.ErrWaitDelay when
