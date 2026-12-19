@@ -2736,6 +2736,15 @@ func abortUnregisteredBGTask(bt *bgTask) {
 	if bt == nil {
 		return
 	}
+	//Why: Pin the leader PID before killing/reaping and always fire bt.onReaped()
+	// immediately after cmd.Wait() (strictly before bt.onComplete) so downstream
+	// policy hooks (e.g. enforceRolePolicy -> prepCmd.Cancel) see ReapGuard marked
+	// reaped and can never send raw -pid signals to a recycled PGID.
+	var pin *procutil.ProcessGroupPin
+	if bt.cmd != nil {
+		pin = procutil.PinProcessGroup(bt.cmd)
+		defer pin.Close()
+	}
 	if bt.cancel != nil {
 		bt.cancel()
 	}
@@ -2747,6 +2756,12 @@ func abortUnregisteredBGTask(bt *bgTask) {
 	}
 	if bt.cmd != nil && bt.cmd.Process != nil {
 		_ = bt.cmd.Wait()
+	}
+	bt.mu.Lock()
+	bt.reaped = true
+	bt.mu.Unlock()
+	if bt.onReaped != nil {
+		bt.onReaped()
 	}
 	if bt.logFile != nil {
 		_ = bt.logFile.Close()

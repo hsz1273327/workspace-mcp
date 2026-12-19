@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -933,6 +934,7 @@ func safeGitStatusEnv() []string {
 	allowed := map[string]struct{}{
 		"PATH": {}, "HOME": {}, "USER": {}, "TMPDIR": {}, "TEMP": {}, "TMP": {},
 		"LANG": {}, "LC_ALL": {}, "LC_CTYPE": {}, "TZ": {},
+		"USERPROFILE": {}, "SYSTEMROOT": {}, "COMSPEC": {}, "HOMEDRIVE": {}, "HOMEPATH": {},
 	}
 	env := make([]string, 0, len(allowed)+8)
 	for _, kv := range os.Environ() {
@@ -940,7 +942,11 @@ func safeGitStatusEnv() []string {
 		if !ok {
 			continue
 		}
-		if _, keep := allowed[k]; keep {
+		lookup := k
+		if runtime.GOOS == "windows" {
+			lookup = strings.ToUpper(k)
+		}
+		if _, keep := allowed[lookup]; keep {
 			env = append(env, kv)
 		}
 	}

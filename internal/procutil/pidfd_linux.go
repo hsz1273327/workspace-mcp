@@ -24,7 +24,9 @@ type ProcessGroupPin struct {
 // PinProcessGroup opens a pidfd for cmd.Process on Linux (returning nil if cmd
 // is unstarted or pidfd_open is unsupported/blocked in the current kernel/sandbox).
 func PinProcessGroup(cmd *exec.Cmd) *ProcessGroupPin {
-	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
+	//Why: Refuse to pin after cmd.Wait() has populated cmd.ProcessState; opening
+	// a pidfd on an already-reaped numeric PID could pin a recycled unrelated process.
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 || cmd.ProcessState != nil {
 		return nil
 	}
 	fd, err := pidfdOpenFn(cmd.Process.Pid, 0)

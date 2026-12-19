@@ -490,6 +490,11 @@ func commitOptionConsumesNextArg(arg string) bool {
 		shorts := arg[1:]
 		for j := 0; j < len(shorts); j++ {
 			switch shorts[j] {
+			case 'S', 'u':
+				//Why: -S (<keyid>) and -u (<mode>) take optional attached values;
+				// any trailing characters in the same token are their value, never
+				// another short flag, and they never consume the next argv token.
+				return false
 			case 'm', 'F', 't', 'C', 'c':
 				return j == len(shorts)-1
 			}
@@ -512,8 +517,8 @@ func commitHasAllFlag(commitArgs []string) bool {
 				switch arg[j] {
 				case 'a':
 					return true
-				case 'm', 'F', 't', 'C', 'c':
-					// Remainder of token (or next arg) is the option value, not flags.
+				case 'S', 'u', 'm', 'F', 't', 'C', 'c':
+					// Remainder of token (or next arg for required-value flags) is the option value, not flags.
 					j = len(arg)
 				}
 			}
@@ -912,6 +917,8 @@ func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot
 			for j := 0; j < len(shorts); j++ {
 				ch := shorts[j]
 				switch ch {
+				case 'S', 'u':
+					j = len(shorts) // remainder of token is optional attached value, not flags
 				case 'm', 'F', 't', 'C', 'c':
 					var val string
 					if j+1 < len(shorts) {
@@ -935,6 +942,10 @@ func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot
 	if cleanupMode == "scissors" {
 		body = stripGitScissorsTail(body)
 	}
+	if cleanupMode == "strip" || cleanupMode == "scissors" {
+		commentPrefix := resolveGitCommentPrefix(ctx, repoRoot, resolvedDir, cmdEnv)
+		body = stripGitCommentLines(body, commentPrefix)
+	}
 	if len(trailerParts) == 0 {
 		return body
 	}
@@ -945,14 +956,55 @@ func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot
 }
 
 func stripGitScissorsTail(msg string) string {
+	//Why: Match Git's scissors line independent of leading commentChar (e.g. '#', ';', etc.)
+	// so a custom core.commentChar cannot smuggle a Docs-Reviewed trailer past the scissors cut.
 	lines := strings.Split(msg, "\n")
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") && strings.Contains(trimmed, ">8") && strings.Contains(trimmed, "----") {
+		if strings.Contains(trimmed, ">8") && strings.Contains(trimmed, "----") {
 			return strings.Join(lines[:i], "\n")
 		}
 	}
 	return msg
+}
+
+func resolveGitCommentPrefix(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) string {
+	// Check core.commentString first (Git >= 2.45), then core.commentChar; default "#".
+	for _, key := range []string{"core.commentString", "core.commentChar"} {
+		args := append([]string{}, security.SafeGitArgs(true)...)
+		args = append(args, "-c", "safe.directory="+repoRoot)
+		if resolvedDir != "" && resolvedDir != repoRoot {
+			args = append(args, "-c", "safe.directory="+resolvedDir)
+		}
+		args = append(args, "config", "--get", key)
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = repoRoot
+		cmd.Env = cmdEnv
+		out, err := procutil.OutputWithContext(ctx, cmd)
+		if err != nil {
+			continue
+		}
+		val := strings.TrimRight(string(out), "\r\n")
+		if val != "" && val != "auto" {
+			return val
+		}
+	}
+	return "#"
+}
+
+func stripGitCommentLines(msg, commentPrefix string) string {
+	if commentPrefix == "" {
+		commentPrefix = "#"
+	}
+	lines := strings.Split(msg, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.HasPrefix(line, commentPrefix) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }
 
 func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string) string {

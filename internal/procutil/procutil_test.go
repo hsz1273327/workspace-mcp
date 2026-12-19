@@ -370,6 +370,10 @@ func TestPinProcessGroupNilSafeAndIdempotentClose(t *testing.T) {
 	_ = cmd.Wait()
 	pin.Close()
 	pin.Close()
+	if postPin := PinProcessGroup(cmd); postPin != nil || postPin.Pinned() {
+		postPin.Close()
+		t.Fatalf("expected PinProcessGroup(reaped cmd) to return nil")
+	}
 }
 
 func TestConfigureProcessGroupCancelKillsDescendant(t *testing.T) {

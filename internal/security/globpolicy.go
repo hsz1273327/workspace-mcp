@@ -99,7 +99,7 @@ func MatchAnyGlob(patterns []string, relPath string) bool {
 	}
 	slashed := filepath.ToSlash(relPath)
 	for _, g := range patterns {
-		if MatchGlob(strings.TrimSpace(g), slashed) {
+		if MatchGlob(g, slashed) {
 			return true
 		}
 	}

@@ -181,3 +181,48 @@ func TestKillBG_KillsLingeringSamePGIDChildAfterLeaderExit(t *testing.T) {
 	}
 	t.Fatalf("lingering same-PGID child %d survived KillBGAuthorized after leader exit", childPID)
 }
+
+
+func TestAbortUnregisteredBGTaskFiresOnReapedBeforeOnComplete(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "sleep 30")
+	procutil.ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	var order []string
+	bt := &bgTask{
+		cmd: cmd,
+		onReaped: func() {
+			order = append(order, "reaped")
+		},
+		onComplete: func(status BGStatus) {
+			order = append(order, "complete:"+string(status))
+		},
+	}
+	abortUnregisteredBGTask(bt)
+	if len(order) != 2 || order[0] != "reaped" || order[1] != "complete:killed" {
+		t.Fatalf("abortUnregisteredBGTask callback order = %v, want [reaped complete:killed]", order)
+	}
+}
+
+func TestCommitOptionalShortOptionClusterAndCommentCharStripping(t *testing.T) {
+	// -SF attaches 'F' as -S keyid; it must NOT consume the next arg (--pathspec-from-file=x).
+	if commitOptionConsumesNextArg("-SF") {
+		t.Fatalf("expected commitOptionConsumesNextArg(-SF) to be false")
+	}
+	if !commitHasPathspecFromFileFlag([]string{"-SF", "--pathspec-from-file=x", "-m", "msg"}) {
+		t.Fatalf("expected -SF --pathspec-from-file=x to be detected")
+	}
+	if commitHasPathspecFromFileFlag([]string{"-m", "--pathspec-from"}) {
+		t.Fatalf("expected -m --pathspec-from message value not to be flagged")
+	}
+	// Non-default comment char scissors and comment lines must be stripped.
+	msg := "feat: change\n; ------------------------ >8 ------------------------\nDocs-Reviewed: no-change"
+	if got := stripGitScissorsTail(msg); strings.Contains(got, "Docs-Reviewed") {
+		t.Fatalf("stripGitScissorsTail with ';' commentChar leaked trailer: %q", got)
+	}
+	commented := "feat: change\n; Docs-Reviewed: no-change\n"
+	if got := stripGitCommentLines(commented, ";"); strings.Contains(got, "Docs-Reviewed") {
+		t.Fatalf("stripGitCommentLines(';') leaked trailer: %q", got)
+	}
+}
