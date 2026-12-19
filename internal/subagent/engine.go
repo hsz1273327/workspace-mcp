@@ -842,9 +842,12 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	waitDone := make(chan error, 1)
 	go func() {
+		//Why: Mark reaped strictly before cmd.Wait() reaps the zombie when WaitBeforeReap
+		// is available, closing the WaitDelay post-reap window for raw PGID signaling.
+		if procutil.WaitBeforeReap(cmd) {
+			prep.MarkReaped()
+		}
 		err := cmd.Wait()
-		//Why: Mark reaped immediately after cmd.Wait() inside the wait goroutine before
-		// unblocking select so any racing Cancel() sees reaped=true under ReapGuard.
 		prep.MarkReaped()
 		waitDone <- err
 	}()

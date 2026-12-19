@@ -67,6 +67,11 @@ func ValidateRelativeGlobWithOptions(pattern string, allowDotGit bool) error {
 			if _, err := path.Match(seg, ""); err != nil {
 				return fmt.Errorf("glob pattern %q has malformed segment %q: %w", pattern, seg, err)
 			}
+			if !allowDotGit && seg != "*" {
+				if matched, matchErr := path.Match(strings.ToLower(seg), ".git"); matchErr == nil && matched {
+					return fmt.Errorf("glob pattern %q must not reference .git metadata", pattern)
+				}
+			}
 		}
 	}
 	return nil

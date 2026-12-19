@@ -289,3 +289,25 @@ func TestGitCommitPolicyFailsClosedOnMalformedGlobs(t *testing.T) {
 		})
 	}
 }
+
+func TestGitCommitPolicyDirectoryPathspecIncludeCannotBypass(t *testing.T) {
+	ctx := context.Background()
+	mgr, repoDir, proj := initPolicyTestRepo(t, GitCommitPolicy{
+		Enabled:             true,
+		PublicSurfaceGlobs:  []string{"internal/mcp/**"},
+		DocGlobs:            []string{"docs/**"},
+		DocsReviewedTrailer: "Docs-Reviewed: no-change",
+	})
+	if err := os.MkdirAll(filepath.Join(repoDir, "internal", "mcp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "internal", "mcp", "tool.go"), []byte("package mcp\n// v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"internal/mcp/tool.go"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.execControlCLI(ctx, proj, repoDir, "git", []string{"commit", "--include", "-m", "feat(mcp): bypass attempt", "--", "docs"}, 5*time.Second, false, true); err == nil || !strings.Contains(err.Error(), "Docs-Reviewed: no-change") {
+		t.Fatalf("expected --include with unmodified directory pathspec docs to be blocked by Docs-Reviewed gate, got: %v", err)
+	}
+}

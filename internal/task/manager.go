@@ -1592,18 +1592,28 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	// cannot recycle the PID/PGID while watchBGTask/customCancel coordinate teardown.
 	pgPin := procutil.PinProcessGroup(bt.cmd)
 	defer pgPin.Close()
-	waitDone := make(chan error, 1)
-	go func() {
-		err := bt.cmd.Wait()
+	markReaped := func() {
 		bt.mu.Lock()
+		if bt.reaped {
+			bt.mu.Unlock()
+			return
+		}
 		bt.reaped = true
 		onReaped := bt.onReaped
 		bt.mu.Unlock()
-		//Why: Invoke onReaped immediately inside the wait goroutine right after cmd.Wait()
-		// so ReapGuard blocks any racing customCancel() from signaling a recycled PID/PGID.
+		//Why: Invoke onReaped immediately inside the wait goroutine right before/after
+		// kernel reap so ReapGuard blocks any racing customCancel() from signaling a recycled PID/PGID.
 		if onReaped != nil {
 			onReaped()
 		}
+	}
+	waitDone := make(chan error, 1)
+	go func() {
+		if procutil.WaitBeforeReap(bt.cmd) {
+			markReaped()
+		}
+		err := bt.cmd.Wait()
+		markReaped()
 		waitDone <- err
 	}()
 
@@ -1619,11 +1629,15 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		//Why: Background tasks use ConfigureManagedProcessGroup (cmd.Cancel = nil) so
 		// watchBGTask owns full process-group teardown (-pid) under bt.mu before reap.
 		if bt.cmd != nil {
-			bt.mu.Lock()
-			if !bt.reaped {
+			if pgPin.Pinned() {
 				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+			} else {
+				bt.mu.Lock()
+				if !bt.reaped {
+					_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+				}
+				bt.mu.Unlock()
 			}
-			bt.mu.Unlock()
 		}
 		if bt.customCancel != nil {
 			bt.customCancel()

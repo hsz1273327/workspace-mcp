@@ -252,28 +252,24 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	}
 	if pathspecs := extractCommitPathspecs(commitArgs); len(pathspecs) > 0 {
 		diffArgs := append([]string{"diff", "--name-only", "-z", "HEAD", "--"}, pathspecs...)
-		if psFiles, psErr := gitNameOnlyListInDir(ctx, repoRoot, resolvedDir, resolvedDir, cmdEnv, diffArgs); psErr == nil && len(psFiles) > 0 {
+		psFiles, psErr := gitNameOnlyListInDir(ctx, repoRoot, resolvedDir, resolvedDir, cmdEnv, diffArgs)
+		if psErr != nil {
+			//Why: Never synthesize file paths from raw pathspecs (a directory pathspec like "docs"
+			// matches docs/** via zero-segment ** and would bypass Docs-Reviewed under --include).
+			// Only fall back to tracked index expansion when HEAD is unborn; fail closed on real errors.
+			if gitHasHead(ctx, repoRoot, resolvedDir, cmdEnv) {
+				return fmt.Errorf("git commit policy gate: resolve commit pathspecs: %w", psErr)
+			}
+			lsArgs := append([]string{"ls-files", "--full-name", "-z", "--"}, pathspecs...)
+			lsFiles, lsErr := gitNameOnlyListInDir(ctx, repoRoot, resolvedDir, resolvedDir, cmdEnv, lsArgs)
+			if lsErr != nil {
+				return fmt.Errorf("git commit policy gate: resolve commit pathspecs on unborn HEAD: %w", lsErr)
+			}
+			psFiles = lsFiles
+		}
+		if len(psFiles) > 0 {
 			stagedFiles = mergeUniqueSorted(stagedFiles, psFiles)
 			for _, f := range psFiles {
-				worktreeOverrides[f] = struct{}{}
-			}
-		} else {
-			// Fallback: resolve explicit pathspecs directly relative to repoRoot (e.g. unborn HEAD).
-			var normPS []string
-			for _, p := range pathspecs {
-				absP := p
-				if !filepath.IsAbs(absP) {
-					absP = filepath.Join(resolvedDir, p)
-				}
-				if rel, relErr := filepath.Rel(repoRoot, absP); relErr == nil {
-					cleanRel := filepath.ToSlash(filepath.Clean(rel))
-					if cleanRel != "." && cleanRel != ".." && !strings.HasPrefix(cleanRel, "../") {
-						normPS = append(normPS, cleanRel)
-					}
-				}
-			}
-			stagedFiles = mergeUniqueSorted(stagedFiles, normPS)
-			for _, f := range normPS {
 				worktreeOverrides[f] = struct{}{}
 			}
 		}
@@ -428,6 +424,21 @@ func gitNameOnlyListInDir(ctx context.Context, repoRoot, resolvedDir, cmdDir str
 	}
 	sort.Strings(files)
 	return files, nil
+}
+
+func gitHasHead(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) bool {
+	args := make([]string, 0, 20)
+	args = append(args, security.SafeGitArgs(true)...)
+	args = append(args, "-c", "safe.directory="+repoRoot)
+	if resolvedDir != "" && resolvedDir != repoRoot {
+		args = append(args, "-c", "safe.directory="+resolvedDir)
+	}
+	args = append(args, "rev-parse", "--verify", "-q", "HEAD")
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = repoRoot
+	cmd.Env = cmdEnv
+	_, err := procutil.OutputWithContext(ctx, cmd)
+	return err == nil
 }
 
 func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) (string, error) {
@@ -680,27 +691,58 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 	if !exists {
 		return nil, false, nil
 	}
-	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "blob", ":"+relPath)...)
+	readCtx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
+	cmd := exec.CommandContext(readCtx, "git", s.gitBaseArgs("cat-file", "blob", ":"+relPath)...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
-	procutil.ConfigureManagedProcessGroup(cmd)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, false, err
+	//Why: Route stdout through a capped io.Writer with RunWithContext instead of
+	// io.ReadAll(StdoutPipe) before cmd.Wait so cancellation/WaitDelay cannot hang
+	// if a descendant inherits stdout.
+	stdoutBuf := &cappedPrefixWriter{
+		maxBytes: maxBytes,
+		onLimit:  cancel,
 	}
-	if err := cmd.Start(); err != nil {
-		return nil, false, err
+	cmd.Stdout = stdoutBuf
+	waitErr := procutil.RunWithContext(readCtx, cmd)
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return nil, false, s.ctx.Err()
 	}
-	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes))
-	_ = stdout.Close()
-	waitErr, _ := procutil.WaitWithContext(s.ctx, cmd, nil, nil)
-	if readErr != nil {
-		return nil, false, readErr
-	}
-	if waitErr != nil && int64(len(data)) < maxBytes {
+	if waitErr != nil && !stdoutBuf.reachedLimit {
 		return nil, false, waitErr
 	}
-	return data, true, nil
+	return stdoutBuf.buf.Bytes(), true, nil
+}
+
+type cappedPrefixWriter struct {
+	buf          bytes.Buffer
+	maxBytes     int64
+	reachedLimit bool
+	onLimit      func()
+}
+
+func (w *cappedPrefixWriter) Write(p []byte) (int, error) {
+	if w.reachedLimit {
+		return len(p), nil
+	}
+	rem := w.maxBytes - int64(w.buf.Len())
+	if rem <= 0 {
+		w.reachedLimit = true
+		if w.onLimit != nil {
+			w.onLimit()
+		}
+		return len(p), nil
+	}
+	if int64(len(p)) >= rem {
+		_, _ = w.buf.Write(p[:rem])
+		w.reachedLimit = true
+		if w.onLimit != nil {
+			w.onLimit()
+		}
+		return len(p), nil
+	}
+	_, _ = w.buf.Write(p)
+	return len(p), nil
 }
 
 func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]string, error) {

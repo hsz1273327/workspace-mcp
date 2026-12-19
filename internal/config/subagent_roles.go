@@ -83,6 +83,11 @@ func validateRolePathGlob(raw string, forbidDotGit bool) error {
 			if _, err := path.Match(seg, ""); err != nil {
 				return fmt.Errorf("path pattern has malformed segment %q: %w", seg, err)
 			}
+			if forbidDotGit && seg != "*" {
+				if matched, matchErr := path.Match(strings.ToLower(seg), ".git"); matchErr == nil && matched {
+					return errors.New("writable_paths cannot target .git metadata")
+				}
+			}
 		}
 	}
 	if forbidDotGit {

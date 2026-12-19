@@ -115,6 +115,13 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	}
 	waitDone := make(chan error, 1)
 	go func() {
+		//Why: Wait for leader exit without reaping first (waitid(WNOWAIT) on Linux,
+		// kqueue(EVFILT_PROC, NOTE_EXIT) on Darwin/BSD) and mark ReapGuard before
+		// cmd.Wait() reaps the zombie. This closes the post-reap/WaitDelay window
+		// where raw syscall.Kill(-pid, SIGKILL) could otherwise race PID/PGID reuse.
+		if WaitBeforeReap(cmd) {
+			reaped.MarkReaped()
+		}
 		err := cmd.Wait()
 		reaped.MarkReaped()
 		waitDone <- err
@@ -130,13 +137,18 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	case <-ctx.Done():
 		canceled = true
 		if cmd != nil {
-			reaped.DoIfNotReaped(func() {
-				//Why: On Linux, pgPin holds a pidfd pinning the leader PID/PGID until
-				// WaitWithContext returns; on non-Linux Unix (darwin/BSD) or kernels without
-				// pidfd_open, KillProcessGroup under ReapGuard preserves full PGID teardown
-				// without leaking descendants (Windows KillProcessGroup delegates to Process.Kill).
+			if pgPin.Pinned() {
+				//Why: On Linux with an active pidfd pin, the kernel prevents PID/PGID reuse
+				// until pgPin.Close() runs after cmd.Wait() returns, so killing -pid remains
+				// safe even during the WaitDelay window after leader exit.
 				_ = KillProcessGroup(cmd, syscall.SIGKILL)
-			})
+			} else {
+				//Why: Without a pidfd pin, WaitBeforeReap marks ReapGuard strictly before
+				// cmd.Wait() reaps the leader, so DoIfNotReaped prevents post-reap PGID signals.
+				reaped.DoIfNotReaped(func() {
+					_ = KillProcessGroup(cmd, syscall.SIGKILL)
+				})
+			}
 		}
 		if onCancel != nil {
 			onCancel()
