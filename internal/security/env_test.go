@@ -26,6 +26,13 @@ func TestMergeEnvPairs(t *testing.T) {
 	if !reflect.DeepEqual(got2, want2) {
 		t.Fatalf("MergeEnvPairs(dup overrides) = %#v, want %#v", got2, want2)
 	}
+
+	// Repeated base keys are deduplicated consistently (first wins) even with nil overrides.
+	got3 := MergeEnvPairs([]string{"A=1", "B=1", "A=2"}, nil)
+	want3 := []string{"A=1", "B=1"}
+	if !reflect.DeepEqual(got3, want3) {
+		t.Fatalf("MergeEnvPairs(dup base, nil) = %#v, want %#v", got3, want3)
+	}
 }
 
 func TestSetEnvPairs(t *testing.T) {
@@ -39,6 +46,12 @@ func TestSetEnvPairs(t *testing.T) {
 	want := []string{"GIT_PAGER=cat", "HOME=/home/user", "GIT_TERMINAL_PROMPT=0", "EDITOR=false"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("SetEnvPairs() = %#v, want %#v", got, want)
+	}
+
+	// Empty pairs still deduplicates repeated base keys consistently.
+	gotEmpty := SetEnvPairs([]string{"A=1", "A=2"}, nil)
+	if !reflect.DeepEqual(gotEmpty, []string{"A=1"}) {
+		t.Fatalf("SetEnvPairs(dup base, nil) = %#v, want [A=1]", gotEmpty)
 	}
 
 	// Compatible with SafeGitEnvPairs().

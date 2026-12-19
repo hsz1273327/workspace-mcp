@@ -801,11 +801,11 @@ func (m *Manager) BeginRepoReadActivity(rawPath string) (func(), error) {
 // killProcessGroup inside os/exec's synchronized cmd.Cancel hook on ctx cancellation;
 // manual fallback only fires when cmd.Cancel is nil and reaped is still false.
 func waitForCommandContext(ctx context.Context, cmd *exec.Cmd, onCancel func()) (error, bool) {
-	var reaped atomic.Bool
+	var reaped procutil.ReapGuard
 	waitDone := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
-		reaped.Store(true)
+		reaped.MarkReaped()
 		waitDone <- err
 	}()
 
@@ -815,8 +815,10 @@ func waitForCommandContext(ctx context.Context, cmd *exec.Cmd, onCancel func()) 
 	case waitErr = <-waitDone:
 	case <-ctx.Done():
 		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-		if cmd != nil && cmd.Cancel == nil && !reaped.Load() {
-			_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
+		if cmd != nil && cmd.Cancel == nil {
+			reaped.DoIfNotReaped(func() {
+				_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
+			})
 		}
 		if onCancel != nil {
 			onCancel()
@@ -1618,7 +1620,13 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		err := bt.cmd.Wait()
 		bt.mu.Lock()
 		bt.reaped = true
+		onReaped := bt.onReaped
 		bt.mu.Unlock()
+		//Why: Invoke onReaped immediately inside the wait goroutine right after cmd.Wait()
+		// so ReapGuard blocks any racing customCancel() from signaling a recycled PID/PGID.
+		if onReaped != nil {
+			onReaped()
+		}
 		waitDone <- err
 	}()
 
@@ -1629,20 +1637,16 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	select {
 	case waitErr = <-waitDone:
 		leaderReaped = true
-		if bt.onReaped != nil {
-			bt.onReaped()
-		}
 	case <-taskCtx.Done():
 		timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		//Why: Rely on os/exec's synchronized cmd.Cancel hook when present; only fall back
 		// to manual killProcessGroup under bt.mu when cmd.Cancel is nil and leader not yet reaped.
 		if bt.cmd != nil && bt.cmd.Cancel == nil {
 			bt.mu.Lock()
-			stillLive := !bt.reaped
-			bt.mu.Unlock()
-			if stillLive {
+			if !bt.reaped {
 				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 			}
+			bt.mu.Unlock()
 		}
 		if bt.customCancel != nil {
 			bt.customCancel()
@@ -1653,9 +1657,6 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		}
 		waitErr = <-waitDone
 		leaderReaped = true
-		if bt.onReaped != nil {
-			bt.onReaped()
-		}
 	}
 
 	bt.mu.Lock()
@@ -1667,11 +1668,10 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		}
 		if !leaderReaped && bt.cmd != nil && bt.cmd.Cancel == nil {
 			bt.mu.Lock()
-			stillLive := !bt.reaped
-			bt.mu.Unlock()
-			if stillLive {
+			if !bt.reaped {
 				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 			}
+			bt.mu.Unlock()
 		}
 		if bt.customCancel != nil {
 			bt.customCancel()
@@ -2182,11 +2182,10 @@ func (m *Manager) signalKillBGTask(bt *bgTask) {
 		// processes; avoid an unsynchronized killProcessGroup call that could race with cmd.Wait().
 		if !reaped && bt.cmd != nil && bt.cmd.Cancel == nil {
 			bt.mu.Lock()
-			stillLive := !bt.reaped
-			bt.mu.Unlock()
-			if stillLive {
+			if !bt.reaped {
 				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 			}
+			bt.mu.Unlock()
 		}
 		if bt.customCancel != nil {
 			bt.customCancel()

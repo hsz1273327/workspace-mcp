@@ -746,7 +746,9 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 
 		fileMatches, scanErr := searchSingleFile(ctx, rootFD, s.guard.Root(), path, re, maxResults-len(matches))
 		if scanErr != nil {
-			if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
+			//Why: Never silently swallow unsupported-platform SafeRoot errors as empty search matches.
+			if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) ||
+				errors.Is(scanErr, errors.ErrUnsupported) {
 				return scanErr
 			}
 			return nil

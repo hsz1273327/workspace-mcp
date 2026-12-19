@@ -3,7 +3,7 @@ package procutil
 import (
 	"errors"
 	"os/exec"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
@@ -28,18 +28,22 @@ func ExtractExitCode(cmd *exec.Cmd, err error) int {
 	return -1
 }
 
-// ReapGuard tracks whether a child process has already been reaped on a serialized
-// cancel/wait path so callers avoid sending signals after Wait() completes.
+// ReapGuard serializes child process reap completion with process-group signaling
+// so concurrent Cancel() paths never send raw signals to a PID/PGID after Wait() returns.
 type ReapGuard struct {
-	reaped atomic.Bool
+	mu     sync.Mutex
+	reaped bool
 }
 
 // MarkReaped records that the associated process has been reaped.
+// Blocks until any in-flight DoIfNotReaped callback completes.
 func (g *ReapGuard) MarkReaped() {
 	if g == nil {
 		return
 	}
-	g.reaped.Store(true)
+	g.mu.Lock()
+	g.reaped = true
+	g.mu.Unlock()
 }
 
 // IsReaped reports whether MarkReaped has been called.
@@ -47,5 +51,27 @@ func (g *ReapGuard) IsReaped() bool {
 	if g == nil {
 		return false
 	}
-	return g.reaped.Load()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.reaped
+}
+
+// DoIfNotReaped runs fn while holding the guard's mutex iff MarkReaped has not
+// been called yet, eliminating check-then-act races between reaping and signaling.
+// Keep fn short and non-blocking (e.g. a single KillProcessGroup syscall).
+func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
+	if fn == nil {
+		return false
+	}
+	if g == nil {
+		fn()
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped {
+		return false
+	}
+	fn()
+	return true
 }

@@ -31,11 +31,9 @@ func openInDirFD(dirfd int, rel string, segments []string, rejectSymlinks bool) 
 	}
 	//Why: Older kernels or strict seccomp profiles may block openat2 with ENOSYS/EPERM/EOPNOTSUPP;
 	// fall back to component-pinned openat(O_DIRECTORY|O_NOFOLLOW) on the same pinned dirfd.
+	// Never fall back to plain openat(dirfd, rel), which follows symlinks and could escape root.
 	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EOPNOTSUPP) {
-		if rejectSymlinks {
-			return openNoSymlinksStepwise(dirfd, segments)
-		}
-		return openatRetryEINTR(dirfd, rel, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC)
+		return openNoSymlinksStepwise(dirfd, segments)
 	}
 	return -1, err
 }

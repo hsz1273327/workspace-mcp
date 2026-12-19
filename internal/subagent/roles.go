@@ -97,7 +97,7 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 		}
 		if len(overrideWritable) > 0 {
 			for _, p := range overrideWritable {
-				if err := validateRelativeRoleGlob(p); err != nil {
+				if err := security.ValidateRelativeGlob(p); err != nil {
 					return nil, fmt.Errorf("invalid writable_paths entry %q: %w", p, err)
 				}
 			}
@@ -134,7 +134,7 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 	denied = append(denied, roleCfg.DeniedPaths...)
 	//Why: Keep "**/.git/**" out of glob-overlap checks so valid narrow recursive overrides
 	// (e.g. "internal/helper/**") are not false-rejected; explicit .git segments are blocked by
-	// validateRelativeRoleGlob and runtime EnforceWritePolicy still protects all nested .git dirs.
+	// security.ValidateRelativeGlob and runtime EnforceWritePolicy still protects all nested .git dirs.
 	overrideDenied := make([]string, 0, len(roleCfg.DeniedPaths)+2)
 	overrideDenied = append(overrideDenied, ".git", ".git/**")
 	overrideDenied = append(overrideDenied, roleCfg.DeniedPaths...)
@@ -147,7 +147,7 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 		cleaned := make([]string, 0, len(overrideWritable))
 		for _, raw := range overrideWritable {
 			p := strings.TrimSpace(raw)
-			if err := validateRelativeRoleGlob(p); err != nil {
+			if err := security.ValidateRelativeGlob(p); err != nil {
 				return nil, fmt.Errorf("invalid writable_paths override %q: %w", raw, err)
 			}
 			if matchesRoleAnyGlob(p, denied) || overlapsRoleAnyGlob(p, overrideDenied) {
@@ -175,28 +175,6 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 		Timeout:       roleCfg.Timeout.Duration,
 		EnforceScope:  true,
 	}, nil
-}
-
-func validateRelativeRoleGlob(raw string) error {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return errors.New("path pattern cannot be empty")
-	}
-	if strings.ContainsAny(s, "\r\n\x00") {
-		return errors.New("contains control characters")
-	}
-	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") {
-		return errors.New("must be relative to repository root")
-	}
-	for _, seg := range strings.Split(strings.ReplaceAll(s, "\\", "/"), "/") {
-		if seg == ".." {
-			return errors.New("cannot contain '..' traversal")
-		}
-		if strings.EqualFold(seg, ".git") {
-			return errors.New("cannot target .git metadata")
-		}
-	}
-	return nil
 }
 
 type snapshotEntry struct {

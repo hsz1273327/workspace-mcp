@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 )
@@ -45,22 +46,45 @@ func validateSubagentRoleConfig(name string, role SubagentRoleConfig, maxTimeout
 }
 
 func validateRolePathGlob(raw string, forbidDotGit bool) error {
+	//Why: Keep in strict parity with security.ValidateRelativeGlobWithOptions;
+	// internal/security/rbac.go imports internal/config so internal/config cannot
+	// import internal/security directly without introducing a package cycle.
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return errors.New("path pattern cannot be empty")
 	}
-	if strings.ContainsAny(s, "\r\n\x00") {
-		return errors.New("path pattern contains control characters")
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("path pattern contains control characters")
+		}
 	}
 	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") {
 		return errors.New("path pattern must be relative to repository root")
 	}
+	if len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' {
+		return errors.New("path pattern must not include drive prefix")
+	}
 	for _, seg := range strings.Split(strings.ReplaceAll(s, "\\", "/"), "/") {
-		if seg == ".." {
+		if seg == "" || seg == "." || seg == ".." {
 			return errors.New("path pattern cannot contain '..' traversal")
 		}
-		if forbidDotGit && strings.EqualFold(seg, ".git") {
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return errors.New("path pattern contains trailing dot or space")
+		}
+		if forbidDotGit && strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
 			return errors.New("writable_paths cannot target .git metadata")
+		}
+		if seg != "**" {
+			if _, err := path.Match(seg, ""); err != nil {
+				return fmt.Errorf("path pattern has malformed segment %q: %w", seg, err)
+			}
+		}
+	}
+	if forbidDotGit {
+		for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
+				return errors.New("writable_paths cannot target .git metadata")
+			}
 		}
 	}
 	return nil

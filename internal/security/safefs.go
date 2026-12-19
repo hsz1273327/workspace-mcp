@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"runtime"
 	"strings"
 )
@@ -59,7 +60,12 @@ func ReadFileInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) ([]byte, e
 		if info, statErr := f.Stat(); statErr == nil && info.Size() > opts.MaxBytes {
 			return nil, ErrFileTooLarge
 		}
-		data, err := io.ReadAll(io.LimitReader(f, opts.MaxBytes+1))
+		//Why: Guard opts.MaxBytes == math.MaxInt64 so LimitReader never wraps to a negative limit.
+		limit := opts.MaxBytes
+		if limit < math.MaxInt64 {
+			limit++
+		}
+		data, err := io.ReadAll(io.LimitReader(f, limit))
 		if err != nil {
 			return nil, err
 		}

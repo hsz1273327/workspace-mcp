@@ -1,8 +1,9 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package security
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -57,7 +58,7 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 		return nil, err
 	}
 	if opts.RejectSymlinks || opts.DenyGitMetadata || opts.DenyHardlinks {
-		return nil, fmt.Errorf("safefs: symlink-free and hardlink-checked open is unsupported on %s", runtime.GOOS)
+		return nil, fmt.Errorf("safefs: symlink-free and hardlink-checked open is unsupported on %s: %w", runtime.GOOS, errors.ErrUnsupported)
 	}
 	root.mu.RLock()
 	defer root.mu.RUnlock()

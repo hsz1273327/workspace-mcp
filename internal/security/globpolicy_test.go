@@ -29,12 +29,20 @@ func TestValidateRelativeGlob(t *testing.T) {
 		"sub/.git/hooks/*",
 		"bad\x00glob",
 		"bad\nglob",
+		"foo./bar",
+		"foo /bar",
 		"unclosed[abc",
 	}
 	for _, g := range invalid {
 		if err := ValidateRelativeGlob(g); err == nil {
 			t.Errorf("ValidateRelativeGlob(%q) = nil, want error", g)
 		}
+	}
+	if err := ValidateRelativeGlobWithOptions(".git/**", true); err != nil {
+		t.Errorf("ValidateRelativeGlobWithOptions(.git/**, allowDotGit=true) unexpected error: %v", err)
+	}
+	if err := ValidateRelativeGlobWithOptions(".git/**", false); err == nil {
+		t.Errorf("ValidateRelativeGlobWithOptions(.git/**, allowDotGit=false) = nil, want error")
 	}
 }
 
@@ -77,11 +85,15 @@ func TestGlobsOverlapAndOverlapsAnyGlob(t *testing.T) {
 		{"**/*.env", "config/**/*.env"},
 		{"a/*/c", "a/b/*"},
 		{"[a-c].txt", "[b-d].txt"},
+		{"[^a-bd-f]", "[b-d]"},
+		{"[b-d]", "[^a-bd-f]"},
 		// Fail-closed on malformed or empty globs.
 		{"", "internal/**"},
 		{"internal/**", ""},
 		{"[unclosed", "internal/**"},
 		{"internal/**", "[unclosed"},
+		{"other/[unclosed", "internal/**"},
+		{"internal/**", "other/[unclosed"},
 	}
 	for _, pair := range overlapping {
 		if !GlobsOverlap(pair[0], pair[1]) {
@@ -95,6 +107,8 @@ func TestGlobsOverlapAndOverlapsAnyGlob(t *testing.T) {
 		{"docs/*.md", "internal/**/*.go"},
 		{"a/b", "a/b/c"},
 		{"[a-c].txt", "[d-f].txt"},
+		{"[^a-f]", "[b-d]"},
+		{"[b-d]", "[^a-f]"},
 	}
 	for _, pair := range disjoint {
 		if GlobsOverlap(pair[0], pair[1]) {

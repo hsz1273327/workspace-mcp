@@ -601,11 +601,13 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		var pgidKillOnce sync.Once
 		reaped := &procutil.ReapGuard{}
 		cancel := func() {
-			if !reaped.IsReaped() {
+			//Why: Serialize PGID signaling with MarkReaped() under ReapGuard so a
+			// concurrent Cancel() cannot signal a recycled PID/PGID after Wait() returns.
+			reaped.DoIfNotReaped(func() {
 				pgidKillOnce.Do(func() {
 					_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
 				})
-			}
+			})
 			//Why: Always sweep tagged descendants idempotently even after MarkReaped()
 			// so setsid()-detached children cannot mutate the repo after rollback.
 			_ = procutil.KillTaggedProcesses(subagentRunIDEnv, runID, syscall.SIGKILL)
@@ -656,9 +658,9 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		reaped := &procutil.ReapGuard{}
 		cancel := func() {
 			cancelOnce.Do(func() {
-				if !reaped.IsReaped() {
+				reaped.DoIfNotReaped(func() {
 					_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
-				}
+				})
 				e.forceRemoveDockerContainer(reviewContainer, baseEnv)
 			})
 		}
@@ -711,9 +713,9 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		reaped := &procutil.ReapGuard{}
 		cancel := func() {
 			cancelOnce.Do(func() {
-				if !reaped.IsReaped() {
+				reaped.DoIfNotReaped(func() {
 					_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
-				}
+				})
 				e.forceRemoveDockerContainer(scopedContainer, baseEnv)
 			})
 		}
@@ -779,9 +781,9 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	reaped := &procutil.ReapGuard{}
 	cancel := func() {
 		cancelOnce.Do(func() {
-			if !reaped.IsReaped() {
+			reaped.DoIfNotReaped(func() {
 				_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
-			}
+			})
 			e.killDockerRun(dispatchContainer, pidFile, runID, baseEnv)
 		})
 	}
@@ -836,7 +838,11 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	waitDone := make(chan error, 1)
 	go func() {
-		waitDone <- cmd.Wait()
+		err := cmd.Wait()
+		//Why: Mark reaped immediately after cmd.Wait() inside the wait goroutine before
+		// unblocking select so any racing Cancel() sees reaped=true under ReapGuard.
+		prep.MarkReaped()
+		waitDone <- err
 	}()
 
 	var waitErr error
@@ -848,7 +854,6 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		prep.Cancel()
 		waitErr = <-waitDone
 	}
-	prep.MarkReaped()
 	if execCtx.Err() != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 		timedOut = true
 	}

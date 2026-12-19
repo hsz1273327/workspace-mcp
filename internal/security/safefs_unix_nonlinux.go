@@ -2,11 +2,9 @@
 
 package security
 
-import "golang.org/x/sys/unix"
-
-func openInDirFD(dirfd int, rel string, segments []string, rejectSymlinks bool) (int, error) {
-	if rejectSymlinks {
-		return openNoSymlinksStepwise(dirfd, segments)
-	}
-	return openatRetryEINTR(dirfd, rel, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC)
+//Why: Non-Linux Unix platforms lack openat2(RESOLVE_BENEATH); always walk components
+// with openat(O_DIRECTORY|O_NOFOLLOW) so SafeRoot never follows symlinks that could
+// escape the pinned root directory.
+func openInDirFD(dirfd int, _ string, segments []string, _ bool) (int, error) {
+	return openNoSymlinksStepwise(dirfd, segments)
 }

@@ -91,7 +91,7 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	}
 	if denyHardlinks {
 		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || st.Nlink > 1 {
+		if !ok || st.Nlink != 1 {
 			_ = f.Close()
 			return nil, fmt.Errorf("safefs: %q rejected due to hardlink link count", rel)
 		}

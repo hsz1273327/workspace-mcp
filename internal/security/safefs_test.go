@@ -4,6 +4,7 @@ package security
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -84,6 +85,16 @@ func TestSafeRootSymlinksGitMetadataBackslashAndMaxBytes(t *testing.T) {
 		t.Fatalf("valid ReadFileInRoot = (%q, %v), want (hello world, nil)", string(data), err)
 	}
 
+	// MaxBytes == math.MaxInt64 must not overflow LimitReader.
+	dataMax, err := ReadFileInRoot(root, "sub/hello.txt", SafeOpenOptions{
+		RejectSymlinks: true,
+		RegularOnly:    true,
+		MaxBytes:       math.MaxInt64,
+	})
+	if err != nil || string(dataMax) != "hello world" {
+		t.Fatalf("ReadFileInRoot(MaxInt64) = (%q, %v), want (hello world, nil)", string(dataMax), err)
+	}
+
 	// MaxBytes exceeded -> ErrFileTooLarge.
 	_, err = ReadFileInRoot(root, "sub/hello.txt", SafeOpenOptions{
 		RejectSymlinks: true,
@@ -99,6 +110,10 @@ func TestSafeRootSymlinksGitMetadataBackslashAndMaxBytes(t *testing.T) {
 		if _, err := OpenReadOnlyInRoot(root, link, SafeOpenOptions{RejectSymlinks: true, RegularOnly: true}); err == nil {
 			t.Fatalf("expected symlink %q to be rejected", link)
 		}
+	}
+	// Escaping symlink must be rejected even when RejectSymlinks is false.
+	if _, err := OpenReadOnlyInRoot(root, "escape_link.txt", SafeOpenOptions{RejectSymlinks: false, RegularOnly: true}); err == nil {
+		t.Fatalf("expected escaping symlink to be rejected even when RejectSymlinks=false")
 	}
 
 	// .git / .GIT / backslash paths rejected.

@@ -4,13 +4,22 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
+	"unicode"
 )
 
 // ValidateRelativeGlob validates a repository-relative glob pattern, rejecting
 // empty patterns, absolute paths, parent traversal (..), case-insensitive .git
 // segments, control characters, and malformed character classes.
 func ValidateRelativeGlob(pattern string) error {
+	return ValidateRelativeGlobWithOptions(pattern, false)
+}
+
+// ValidateRelativeGlobWithOptions validates a repository-relative glob pattern.
+// When allowDotGit is false, any .git metadata segment (case-insensitive or with
+// Windows trailing dots/spaces) is rejected.
+func ValidateRelativeGlobWithOptions(pattern string, allowDotGit bool) error {
 	if strings.TrimSpace(pattern) == "" {
 		return fmt.Errorf("glob pattern must not be empty")
 	}
@@ -25,7 +34,7 @@ func ValidateRelativeGlob(pattern string) error {
 	if len(pattern) >= 2 && isASCIIAlpha(pattern[0]) && pattern[1] == ':' {
 		return fmt.Errorf("glob pattern %q must not include drive prefix", pattern)
 	}
-	if HasGitMetadataSegment(pattern) {
+	if !allowDotGit && HasGitMetadataSegment(pattern) {
 		return fmt.Errorf("glob pattern %q must not reference .git metadata", pattern)
 	}
 	slashed := filepath.ToSlash(pattern)
@@ -34,7 +43,10 @@ func ValidateRelativeGlob(pattern string) error {
 		if seg == "" || seg == "." || seg == ".." {
 			return fmt.Errorf("glob pattern %q contains invalid path segment %q", pattern, seg)
 		}
-		if strings.EqualFold(seg, ".git") {
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return fmt.Errorf("glob pattern %q contains trailing dot or space in segment %q", pattern, seg)
+		}
+		if !allowDotGit && strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
 			return fmt.Errorf("glob pattern %q must not reference .git metadata", pattern)
 		}
 		if seg != "**" {
@@ -88,11 +100,13 @@ func MatchAnyGlob(patterns []string, relPath string) bool {
 // Fails closed (returns true) on empty or malformed patterns so invalid rules
 // cannot bypass denied_paths or protected-path checks.
 func GlobsOverlap(a, b string) bool {
-	if a == "" || b == "" {
+	aSegs, okA := parseGlobSegmentsStrict(a)
+	bSegs, okB := parseGlobSegmentsStrict(b)
+	if !okA || !okB {
+		//Why: Pre-validate both full patterns before DP so a malformed tail segment
+		// (e.g. "other/[unclosed") fails closed even when an earlier segment differs.
 		return true
 	}
-	aSegs := strings.Split(filepath.ToSlash(a), "/")
-	bSegs := strings.Split(filepath.ToSlash(b), "/")
 	memo := make(map[[2]int]bool, (len(aSegs)+1)*(len(bSegs)+1))
 	var dp func(i, j int) bool
 	dp = func(i, j int) bool {
@@ -117,6 +131,26 @@ func GlobsOverlap(a, b string) bool {
 		return res
 	}
 	return dp(0, 0)
+}
+
+func parseGlobSegmentsStrict(pattern string) ([]string, bool) {
+	if pattern == "" {
+		return nil, false
+	}
+	for _, r := range pattern {
+		if r < 0x20 || r == 0x7f {
+			return nil, false
+		}
+	}
+	segs := strings.Split(filepath.ToSlash(pattern), "/")
+	for _, seg := range segs {
+		if seg != "**" {
+			if _, ok := parseSegmentGlob(seg); !ok {
+				return nil, false
+			}
+		}
+	}
+	return segs, true
 }
 
 // OverlapsAnyGlob reports whether pattern overlaps with any candidate glob.
@@ -236,56 +270,118 @@ func parseSegmentGlob(pattern string) ([]segmentAtom, bool) {
 	return atoms, true
 }
 
-func (a segmentAtom) matchesRune(r rune) bool {
+func atomsOverlapSingleChar(a, b segmentAtom) bool {
+	//Why: Compute exact rune-interval intersections rather than heuristic sampling so
+	// negated character classes (e.g. "[^a-bd-f]" vs "[b-d]") are always exact.
+	return runeIntervalsOverlap(atomRuneIntervals(a), atomRuneIntervals(b))
+}
+
+func atomRuneIntervals(a segmentAtom) [][2]rune {
+	nonSlash := [][2]rune{{0, '/' - 1}, {'/' + 1, unicode.MaxRune}}
 	switch a.kind {
 	case atomAny:
-		return r != '/'
+		return nonSlash
 	case atomLit:
-		return r == a.lit
+		if a.lit == '/' {
+			return nil
+		}
+		return [][2]rune{{a.lit, a.lit}}
 	case atomClass:
-		if r == '/' {
-			return false
-		}
-		inRange := false
-		for _, rg := range a.ranges {
-			if r >= rg[0] && r <= rg[1] {
-				inRange = true
-				break
-			}
-		}
+		norm := normalizeRuneIntervals(a.ranges)
 		if a.negate {
-			return !inRange
+			return subtractRuneIntervals(nonSlash, norm)
 		}
-		return inRange
+		return subtractRuneIntervals(norm, [][2]rune{{'/', '/'}})
 	default:
-		return false
+		return nil
 	}
 }
 
-func atomsOverlapSingleChar(a, b segmentAtom) bool {
-	if a.kind == atomAny || b.kind == atomAny {
-		return true
+func normalizeRuneIntervals(in [][2]rune) [][2]rune {
+	if len(in) == 0 {
+		return nil
 	}
-	if a.kind == atomLit {
-		return b.matchesRune(a.lit)
+	cp := make([][2]rune, 0, len(in))
+	for _, rg := range in {
+		lo, hi := rg[0], rg[1]
+		if lo < 0 {
+			lo = 0
+		}
+		if hi > unicode.MaxRune {
+			hi = unicode.MaxRune
+		}
+		if lo <= hi {
+			cp = append(cp, [2]rune{lo, hi})
+		}
 	}
-	if b.kind == atomLit {
-		return a.matchesRune(b.lit)
+	if len(cp) == 0 {
+		return nil
 	}
-	candidates := make([]rune, 0, len(a.ranges)*2+len(b.ranges)*2+5)
-	for _, rg := range a.ranges {
-		candidates = append(candidates, rg[0], rg[1])
+	sort.Slice(cp, func(i, j int) bool {
+		if cp[i][0] != cp[j][0] {
+			return cp[i][0] < cp[j][0]
+		}
+		return cp[i][1] < cp[j][1]
+	})
+	out := make([][2]rune, 0, len(cp))
+	cur := cp[0]
+	for _, rg := range cp[1:] {
+		if rg[0] <= cur[1]+1 {
+			if rg[1] > cur[1] {
+				cur[1] = rg[1]
+			}
+			continue
+		}
+		out = append(out, cur)
+		cur = rg
 	}
-	for _, rg := range b.ranges {
-		candidates = append(candidates, rg[0], rg[1])
+	out = append(out, cur)
+	return out
+}
+
+func subtractRuneIntervals(base, sub [][2]rune) [][2]rune {
+	if len(base) == 0 || len(sub) == 0 {
+		return base
 	}
-	candidates = append(candidates, 'a', 'A', '0', '_', '\u0100')
-	for _, c := range candidates {
-		if a.matchesRune(c) && b.matchesRune(c) {
+	out := make([][2]rune, 0, len(base)+len(sub))
+	for _, b := range base {
+		curLo, curHi := b[0], b[1]
+		remaining := true
+		for _, s := range sub {
+			if s[1] < curLo {
+				continue
+			}
+			if s[0] > curHi {
+				break
+			}
+			if s[0] > curLo {
+				out = append(out, [2]rune{curLo, s[0] - 1})
+			}
+			if s[1] >= curHi {
+				remaining = false
+				break
+			}
+			curLo = s[1] + 1
+		}
+		if remaining && curLo <= curHi {
+			out = append(out, [2]rune{curLo, curHi})
+		}
+	}
+	return out
+}
+
+func runeIntervalsOverlap(a, b [][2]rune) bool {
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if a[i][1] < b[j][0] {
+			i++
+		} else if b[j][1] < a[i][0] {
+			j++
+		} else {
 			return true
 		}
 	}
-	return a.negate && b.negate
+	return false
 }
 
 func segmentGlobsOverlap(a, b string) bool {

@@ -214,10 +214,18 @@ func TestReapGuardNilSafetyAndConcurrency(t *testing.T) {
 	if nilGuard.IsReaped() {
 		t.Fatalf("nil ReapGuard.IsReaped() = true, want false")
 	}
+	nilCalled := false
+	if !nilGuard.DoIfNotReaped(func() { nilCalled = true }) || !nilCalled {
+		t.Fatalf("nil ReapGuard.DoIfNotReaped should invoke fn")
+	}
 
 	g := &ReapGuard{}
 	if g.IsReaped() {
 		t.Fatalf("initial IsReaped() = true, want false")
+	}
+	called := false
+	if !g.DoIfNotReaped(func() { called = true }) || !called {
+		t.Fatalf("DoIfNotReaped before MarkReaped should run fn")
 	}
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
@@ -228,11 +236,16 @@ func TestReapGuardNilSafetyAndConcurrency(t *testing.T) {
 				g.MarkReaped()
 			} else {
 				_ = g.IsReaped()
+				g.DoIfNotReaped(func() {})
 			}
 		}(i)
 	}
 	wg.Wait()
 	if !g.IsReaped() {
 		t.Fatalf("expected IsReaped() = true after concurrent MarkReaped")
+	}
+	calledAfter := false
+	if g.DoIfNotReaped(func() { calledAfter = true }) || calledAfter {
+		t.Fatalf("DoIfNotReaped after MarkReaped must not run fn")
 	}
 }

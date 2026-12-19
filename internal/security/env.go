@@ -23,14 +23,15 @@ func MergeEnvPairs(base, overrides []string) []string {
 	}
 
 	out := make([]string, 0, len(base)+len(overrideOrder))
-	emitted := make(map[string]bool, len(overrideOrder))
+	emitted := make(map[string]bool, len(base)+len(overrideOrder))
 	for _, entry := range base {
-		if key, _, ok := strings.Cut(entry, "="); ok {
+		if key, _, ok := strings.Cut(entry, "="); ok && key != "" {
+			if emitted[key] {
+				continue
+			}
+			emitted[key] = true
 			if val, override := overrideVal[key]; override {
-				if !emitted[key] {
-					out = append(out, val)
-					emitted[key] = true
-				}
+				out = append(out, val)
 				continue
 			}
 		}
@@ -47,11 +48,6 @@ func MergeEnvPairs(base, overrides []string) []string {
 // SetEnvPairs applies [key, value] pairs onto base with exact-key deduplication
 // and deterministic ordering. Directly compatible with SafeGitEnvPairs().
 func SetEnvPairs(base []string, pairs [][2]string) []string {
-	if len(pairs) == 0 {
-		out := make([]string, len(base))
-		copy(out, base)
-		return out
-	}
 	overrides := make([]string, 0, len(pairs))
 	for _, kv := range pairs {
 		if kv[0] == "" {
