@@ -97,10 +97,14 @@ func TestCancelActiveRunsCancelsInFlightSyncCommand(t *testing.T) {
 	mgr, proj := newTestManager(t, 4)
 	defer mgr.Shutdown()
 
-	done := make(chan error, 1)
+	type bashOutcome struct {
+		res *SyncResult
+		err error
+	}
+	done := make(chan bashOutcome, 1)
 	go func() {
-		_, err := mgr.RunBash(context.Background(), proj, proj, "sleep 30", 30*time.Second)
-		done <- err
+		res, err := mgr.RunBash(context.Background(), proj, proj, "sleep 30", 30*time.Second)
+		done <- bashOutcome{res: res, err: err}
 	}()
 
 	// Wait briefly for the synchronous task to register its cancel func.
@@ -117,7 +121,10 @@ func TestCancelActiveRunsCancelsInFlightSyncCommand(t *testing.T) {
 
 	mgr.CancelActiveRuns()
 	select {
-	case <-done:
+	case out := <-done:
+		if out.err == nil && (out.res == nil || out.res.ExitCode == 0) {
+			t.Fatalf("expected canceled RunBash to fail or exit non-zero, got res=%+v err=%v", out.res, out.err)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("expected CancelActiveRuns to cancel in-flight RunBash promptly")
 	}
