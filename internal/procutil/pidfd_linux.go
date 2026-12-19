@@ -9,6 +9,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// pidfdOpenFn allows tests to simulate EPERM/ENOSYS when pidfd_open is blocked.
+var pidfdOpenFn = unix.PidfdOpen
+
 // ProcessGroupPin holds a Linux pidfd referencing a started command leader so
 // the kernel cannot recycle its numeric PID/PGID while callers coordinate
 // process-group signaling with cmd.Wait(). Close must be called only after
@@ -19,16 +22,21 @@ type ProcessGroupPin struct {
 }
 
 // PinProcessGroup opens a pidfd for cmd.Process on Linux (returning nil if cmd
-// is unstarted or pidfd_open is unsupported in the current kernel/sandbox).
+// is unstarted or pidfd_open is unsupported/blocked in the current kernel/sandbox).
 func PinProcessGroup(cmd *exec.Cmd) *ProcessGroupPin {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return nil
 	}
-	fd, err := unix.PidfdOpen(cmd.Process.Pid, 0)
+	fd, err := pidfdOpenFn(cmd.Process.Pid, 0)
 	if err != nil {
 		return nil
 	}
 	return &ProcessGroupPin{fd: fd}
+}
+
+// Pinned reports whether this handle actively pins a leader PID in the kernel.
+func (p *ProcessGroupPin) Pinned() bool {
+	return p != nil
 }
 
 // Close releases the pinned pidfd idempotently.

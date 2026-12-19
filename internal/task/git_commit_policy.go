@@ -578,7 +578,7 @@ func isBilingualMarkdownPath(relPath string) bool {
 var mdLinkPattern = regexp.MustCompile(`\[[^\]]+\]\(([^)\s]+)\)`)
 
 type commitDocSource interface {
-	Exists(relPath string) bool
+	Exists(relPath string) (bool, error)
 	ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error)
 }
 
@@ -586,17 +586,20 @@ type rootDocSource struct {
 	root *security.SafeRoot
 }
 
-func (s *rootDocSource) Exists(relPath string) bool {
+func (s *rootDocSource) Exists(relPath string) (bool, error) {
 	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
 		RejectSymlinks:  true,
 		DenyGitMetadata: true,
 		RegularOnly:     true,
 	})
 	if err != nil {
-		return false
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
 	}
 	_ = f.Close()
-	return true
+	return true, nil
 }
 
 func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
@@ -639,21 +642,42 @@ func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
 	return args
 }
 
-func (s *gitIndexDocSource) Exists(relPath string) bool {
+func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).Exists(relPath)
 	}
 	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", ":"+relPath)...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
-	return procutil.RunWithContext(s.ctx, cmd) == nil
+	_, err := procutil.OutputWithContext(s.ctx, cmd)
+	if err == nil {
+		return true, nil
+	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return false, s.ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		stderr := strings.ToLower(strings.TrimSpace(string(exitErr.Stderr)))
+		if strings.Contains(stderr, "does not exist") ||
+			strings.Contains(stderr, "not a valid object name") ||
+			strings.Contains(stderr, "exists on disk, but not in") ||
+			(exitErr.ExitCode() == 1 && stderr == "") {
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("git cat-file -e %q: %w", relPath, err)
 }
 
 func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).ReadPrefix(relPath, maxBytes)
 	}
-	if !s.Exists(relPath) {
+	exists, err := s.Exists(relPath)
+	if err != nil {
+		return nil, false, err
+	}
+	if !exists {
 		return nil, false, nil
 	}
 	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "blob", ":"+relPath)...)
@@ -729,7 +753,11 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 				broken = append(broken, rawTarget)
 				continue
 			}
-			if !src.Exists(resolved) {
+			exists, existsErr := src.Exists(resolved)
+			if existsErr != nil {
+				return nil, fmt.Errorf("check link target %q in %s: %w", rawTarget, relPath, existsErr)
+			}
+			if !exists {
 				broken = append(broken, rawTarget)
 			}
 		}
@@ -984,7 +1012,11 @@ func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet m
 				if _, alreadyIncluded := fileSet[sib]; alreadyIncluded {
 					continue
 				}
-				if src.Exists(sib) {
+				exists, existsErr := src.Exists(sib)
+				if existsErr != nil {
+					return fmt.Errorf("git commit policy gate: inspect sibling %q: %w", sib, existsErr)
+				}
+				if exists {
 					missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, sib))
 				}
 			}
@@ -1002,7 +1034,11 @@ func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet m
 				continue
 			}
 			// Skip deleted files.
-			if !src.Exists(f) {
+			exists, existsErr := src.Exists(f)
+			if existsErr != nil {
+				return fmt.Errorf("git commit policy gate: inspect %q: %w", f, existsErr)
+			}
+			if !exists {
 				continue
 			}
 			badLinks, linkErr := checkTopRelativeMarkdownLinks(src, f)

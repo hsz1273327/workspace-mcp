@@ -416,3 +416,16 @@ func TestEnforceWritePolicyRejectsBackslashFilenameOnUnix(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveRolePolicyNoRolesRejectsGitOverlapOverride(t *testing.T) {
+	if _, err := ResolveRolePolicy(config.SubagentConfig{}, "", []string{"**"}); err == nil {
+		t.Fatalf("expected no-roles override \"**\" to be rejected due to .git overlap")
+	}
+	pol, err := ResolveRolePolicy(config.SubagentConfig{}, "", []string{"docs/**"})
+	if err != nil {
+		t.Fatalf("expected narrow no-roles override \"docs/**\" to succeed, got: %v", err)
+	}
+	if !pol.EnforceScope || len(pol.WritablePaths) != 1 || pol.WritablePaths[0] != "docs/**" {
+		t.Fatalf("unexpected resolved policy: %+v", pol)
+	}
+}

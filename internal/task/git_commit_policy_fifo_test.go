@@ -3,6 +3,7 @@
 package task
 
 import (
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -17,6 +18,12 @@ func TestGitCommitPolicyRejectsFIFOAndSymlink(t *testing.T) {
 	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatalf("mkfifo: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# EN\n"), 0o644); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "README.zh-CN.md"), 0o600); err != nil {
+		t.Fatalf("mkfifo sibling: %v", err)
+	}
 	root, err := security.OpenSafeRoot(dir)
 	if err != nil {
 		t.Fatalf("OpenSafeRoot: %v", err)
@@ -30,11 +37,19 @@ func TestGitCommitPolicyRejectsFIFOAndSymlink(t *testing.T) {
 			t.Errorf("readCommitMsgFile(fifo) = %q, want empty", got)
 		}
 		src := &rootDocSource{root: root}
-		if src.Exists("msg.fifo") {
-			t.Errorf("rootDocSource.Exists(fifo) = true, want false")
+		if exists, err := src.Exists("msg.fifo"); err == nil || exists {
+			t.Errorf("rootDocSource.Exists(fifo) = (%v, %v), want (false, non-nil error)", exists, err)
+		}
+		if exists, err := src.Exists("missing.md"); err != nil || exists {
+			t.Errorf("rootDocSource.Exists(missing) = (%v, %v), want (false, nil)", exists, err)
 		}
 		if _, ok, err := src.ReadPrefix("msg.fifo", 128); err == nil || ok {
 			t.Errorf("rootDocSource.ReadPrefix(fifo) = (ok=%v, err=%v), want error", ok, err)
+		}
+		requireParity := true
+		policy := GitCommitPolicy{RequireBilingualParity: &requireParity}
+		if err := checkBilingualDocsOnFiles(dir, []string{"README.md"}, policy, "test/proj"); err == nil {
+			t.Errorf("checkBilingualDocsOnFiles expected fail-closed error on FIFO sibling, got nil")
 		}
 	}()
 

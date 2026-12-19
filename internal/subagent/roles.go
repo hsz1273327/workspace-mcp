@@ -96,14 +96,22 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 			return nil, fmt.Errorf("unknown subagent role %q (no subagent.roles configured)", trimmedRole)
 		}
 		if len(overrideWritable) > 0 {
-			for _, p := range overrideWritable {
+			denied := []string{".git", ".git/**", "**/.git", "**/.git/**"}
+			overrideDenied := []string{".git", ".git/**"}
+			cleaned := make([]string, 0, len(overrideWritable))
+			for _, raw := range overrideWritable {
+				p := strings.TrimSpace(raw)
 				if err := security.ValidateRelativeGlob(p); err != nil {
-					return nil, fmt.Errorf("invalid writable_paths entry %q: %w", p, err)
+					return nil, fmt.Errorf("invalid writable_paths entry %q: %w", raw, err)
 				}
+				if matchesRoleAnyGlob(p, denied) || overlapsRoleAnyGlob(p, overrideDenied) {
+					return nil, fmt.Errorf("writable_paths override %q conflicts with protected .git denied_paths", raw)
+				}
+				cleaned = append(cleaned, p)
 			}
 			return &ResolvedRolePolicy{
-				WritablePaths: append([]string(nil), overrideWritable...),
-				DeniedPaths:   []string{".git", ".git/**", "**/.git", "**/.git/**"},
+				WritablePaths: cleaned,
+				DeniedPaths:   denied,
 				EnforceScope:  true,
 			}, nil
 		}

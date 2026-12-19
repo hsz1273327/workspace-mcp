@@ -11,5 +11,8 @@ type ProcessGroupPin struct{}
 // PinProcessGroup returns nil on non-Linux platforms.
 func PinProcessGroup(_ *exec.Cmd) *ProcessGroupPin { return nil }
 
+// Pinned always returns false on non-Linux platforms.
+func (p *ProcessGroupPin) Pinned() bool { return false }
+
 // Close is a no-op on non-Linux platforms.
 func (p *ProcessGroupPin) Close() {}

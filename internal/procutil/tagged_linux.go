@@ -56,33 +56,21 @@ func signalTaggedPIDs(needle []byte, selfPID int, sig syscall.Signal, signaled m
 		//Why: Open a pidfd BEFORE reading /proc/<pid>/environ and signal via
 		// pidfd_send_signal so a process exiting mid-scan cannot cause a PID-reuse
 		// kill against an unrelated replacement process.
-		pidfd, fdErr := unix.PidfdOpen(pid, 0)
-		if fdErr == nil {
-			envBytes, readErr := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
-			if readErr == nil && len(envBytes) > 0 && hasExactEnvironEntry(envBytes, needle) {
-				found++
-				if err := unix.PidfdSendSignal(pidfd, sig, nil, 0); err == nil {
-					signaled[pid] = struct{}{}
-				}
+		pidfd, fdErr := pidfdOpenFn(pid, 0)
+		if fdErr != nil {
+			//Why: Fail closed when pidfd_open is unavailable or blocked (ENOSYS/EPERM)
+			// rather than falling back to raw syscall.Kill(pid, sig), which is vulnerable
+			// to PID recycling between reading /proc/<pid>/environ and signaling.
+			continue
+		}
+		envBytes, readErr := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
+		if readErr == nil && len(envBytes) > 0 && hasExactEnvironEntry(envBytes, needle) {
+			found++
+			if err := unix.PidfdSendSignal(pidfd, sig, nil, 0); err == nil {
+				signaled[pid] = struct{}{}
 			}
-			_ = unix.Close(pidfd)
-			continue
 		}
-		if fdErr != unix.ENOSYS && fdErr != unix.EPERM {
-			continue
-		}
-		envBytes, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
-		if err != nil || len(envBytes) == 0 || !hasExactEnvironEntry(envBytes, needle) {
-			continue
-		}
-		recheck, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
-		if err != nil || !hasExactEnvironEntry(recheck, needle) {
-			continue
-		}
-		found++
-		if err := syscall.Kill(pid, sig); err == nil {
-			signaled[pid] = struct{}{}
-		}
+		_ = unix.Close(pidfd)
 	}
 	return found
 }

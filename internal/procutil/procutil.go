@@ -124,14 +124,19 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		return <-waitDone, false
 	}
 	var waitErr error
-	timedOut := false
 	select {
 	case waitErr = <-waitDone:
 	case <-ctx.Done():
-		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 		if cmd != nil {
 			reaped.DoIfNotReaped(func() {
-				_ = KillProcessGroup(cmd, syscall.SIGKILL)
+				if pgPin.Pinned() {
+					_ = KillProcessGroup(cmd, syscall.SIGKILL)
+				} else if cmd.Process != nil {
+					//Why: Without a kernel pidfd pin, raw kill(-pid) can race with
+					// kernel reap and hit a recycled PGID; fall back to os.Process.Kill
+					// which stdlib synchronizes against Process.Wait via sigMu.
+					_ = cmd.Process.Kill()
+				}
 			})
 		}
 		if onCancel != nil {
@@ -139,9 +144,11 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		}
 		waitErr = <-waitDone
 	}
-	if waitErr != nil && ctx.Err() != nil && !timedOut {
-		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-	}
+	//Why: Only report timedOut when the command actually failed (waitErr != nil);
+	// if cmd exited 0 concurrently with context deadline expiry, select may choose
+	// ctx.Done() while waitDone already holds nil, and callers like clone_repo must
+	// not discard a succeeded result.
+	timedOut := waitErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
 	return waitErr, timedOut
 }
 

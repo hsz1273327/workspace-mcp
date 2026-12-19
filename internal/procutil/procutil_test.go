@@ -406,3 +406,23 @@ func TestConfigureProcessGroupCancelKillsDescendant(t *testing.T) {
 	_ = syscall.Kill(childPID, syscall.SIGKILL)
 	t.Fatalf("descendant pid %d survived ConfigureProcessGroup context cancellation", childPID)
 }
+
+func TestWaitWithContextCleanExitWithExpiredContextNotTimedOut(t *testing.T) {
+	// Run a fast exit-0 command and race with an already-expired deadline context.
+	// Even if select picks ctx.Done(), waitErr is nil so timedOut must remain false.
+	for i := 0; i < 20; i++ {
+		cmd := exec.Command("sh", "-c", "exit 0")
+		ConfigureManagedProcessGroup(cmd)
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		// Give the trivial process a brief moment to finish before passing an expired context.
+		time.Sleep(15 * time.Millisecond)
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		waitErr, timedOut := WaitWithContext(ctx, cmd, nil, nil)
+		cancel()
+		if waitErr == nil && timedOut {
+			t.Fatalf("WaitWithContext returned (nil, true) on clean exit with expired deadline")
+		}
+	}
+}
