@@ -278,7 +278,7 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			},
 			RedactMaxLen: redactMaxLen,
 			FormatSummary: func(raw []byte) string {
-				base := subagent.FormatSubagentSummary(raw)
+				base := deps.Subagent.FormatSummary(raw)
 				footer := enforceRolePolicy()
 				if footer != "" {
 					return base + footer

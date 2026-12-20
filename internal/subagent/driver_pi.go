@@ -3,17 +3,99 @@ package subagent
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 )
 
-// ParsedOutput captures structured fields extracted from a `pi --mode json` JSONL event stream.
-type ParsedOutput struct {
-	SessionID    string
-	FinalText    string
-	StopReason   string
-	ErrorMessage string
-	ToolCalls    []string
-	EventCount   int
+// PiDriver implements AgentDriver for the sideloaded `pi` coding/review CLI.
+type PiDriver struct {
+	binary string
+}
+
+// NewPiDriver constructs a PiDriver targeting binary (defaulting to "pi").
+func NewPiDriver(binary string) *PiDriver {
+	bin := strings.TrimSpace(binary)
+	if bin == "" {
+		bin = "pi"
+	}
+	return &PiDriver{binary: bin}
+}
+
+// Name returns the canonical driver name.
+func (d *PiDriver) Name() string {
+	return "pi"
+}
+
+// Binary returns the executable name or path for the `pi` CLI.
+func (d *PiDriver) Binary() string {
+	if d == nil || strings.TrimSpace(d.binary) == "" {
+		return "pi"
+	}
+	return d.binary
+}
+
+// BuildArgs constructs the non-interactive `pi` flag list for req.
+// Prompts are delivered over stdin (not argv) to avoid Linux MAX_ARG_STRLEN limits
+// and prevent prompt text from appearing in process argument listings.
+func (d *PiDriver) BuildArgs(req RunRequest, opts DriverBuildOptions) ([]string, error) {
+	if strings.TrimSpace(req.Prompt) == "" {
+		return nil, errors.New("subagent prompt cannot be empty")
+	}
+	if err := ValidateSessionID(req.SessionID); err != nil {
+		return nil, err
+	}
+
+	args := []string{"--mode", "json"}
+
+	var provider, model string
+	switch req.Mode {
+	case ModeReview:
+		args = append(args, "--tools", ReadOnlyPiTools, "--no-session")
+		provider = firstNonEmpty(req.Provider, opts.ReviewProvider, opts.DefaultProvider)
+		model = firstNonEmpty(req.Model, opts.ReviewModel, opts.DefaultModel)
+	case ModeDispatch:
+		provider = firstNonEmpty(req.Provider, opts.DefaultProvider)
+		model = firstNonEmpty(req.Model, opts.DefaultModel)
+		sessionDir := strings.TrimSpace(opts.SessionDir)
+		sessionID := strings.TrimSpace(req.SessionID)
+		if sessionDir != "" {
+			args = append(args, "--session-dir", sessionDir)
+		}
+		if sessionID != "" {
+			if sessionDir == "" {
+				return nil, errors.New("session_id requires subagent.session_dir to be configured")
+			}
+			args = append(args, "--session", sessionID)
+		} else if sessionDir == "" {
+			args = append(args, "--no-session")
+		}
+		if len(req.ExtraArgs) > 0 {
+			args = append(args, req.ExtraArgs...)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported subagent run mode %q", req.Mode)
+	}
+
+	if provider != "" {
+		if strings.HasPrefix(provider, "-") || strings.ContainsAny(provider, "\r\n\x00") {
+			return nil, fmt.Errorf("invalid provider %q", provider)
+		}
+		args = append(args, "--provider", provider)
+	}
+	if model != "" {
+		if strings.HasPrefix(model, "-") || strings.ContainsAny(model, "\r\n\x00") {
+			return nil, fmt.Errorf("invalid model %q", model)
+		}
+		args = append(args, "--model", model)
+	}
+
+	return args, nil
+}
+
+// ParseOutput parses `pi --mode json` JSONL output into a ParsedOutput.
+func (d *PiDriver) ParseOutput(raw []byte) ParsedOutput {
+	return ParsePiJSONL(raw)
 }
 
 type piEventEnvelope struct {
@@ -144,51 +226,4 @@ func extractMessageText(raw json.RawMessage) string {
 		return strings.TrimSpace(strings.Join(parts, "\n"))
 	}
 	return ""
-}
-
-// FormatSubagentSummary parses a `pi --mode json` JSONL stream and renders a concise,
-// human- and agent-readable summary (session_id, stop_reason, tool_calls, error, final_text)
-// suitable for async completion notification emails and poll_bg footers.
-func FormatSubagentSummary(raw []byte) string {
-	parsed := ParsePiJSONL(raw)
-	if parsed.SessionID == "" && parsed.StopReason == "" && len(parsed.ToolCalls) == 0 && parsed.ErrorMessage == "" && parsed.FinalText == "" {
-		return ""
-	}
-	var b strings.Builder
-	if parsed.SessionID != "" {
-		b.WriteString("Session ID: ")
-		b.WriteString(parsed.SessionID)
-		b.WriteString("\n")
-	}
-	if parsed.StopReason != "" {
-		b.WriteString("Stop Reason: ")
-		b.WriteString(parsed.StopReason)
-		b.WriteString("\n")
-	}
-	if len(parsed.ToolCalls) > 0 {
-		seen := make(map[string]struct{}, len(parsed.ToolCalls))
-		unique := make([]string, 0, len(parsed.ToolCalls))
-		for _, tc := range parsed.ToolCalls {
-			if _, ok := seen[tc]; !ok {
-				seen[tc] = struct{}{}
-				unique = append(unique, tc)
-			}
-		}
-		b.WriteString("Tool Calls: ")
-		b.WriteString(strings.Join(unique, ", "))
-		b.WriteString("\n")
-	}
-	if parsed.ErrorMessage != "" {
-		b.WriteString("Error: ")
-		b.WriteString(parsed.ErrorMessage)
-		b.WriteString("\n")
-	}
-	if parsed.FinalText != "" {
-		if b.Len() > 0 {
-			b.WriteString("\n")
-		}
-		b.WriteString("Final Output:\n")
-		b.WriteString(parsed.FinalText)
-	}
-	return strings.TrimSpace(b.String())
 }

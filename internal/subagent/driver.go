@@ -1,0 +1,144 @@
+package subagent
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"sync"
+)
+
+// DriverBuildOptions passes Engine-resolved defaults and session settings into an AgentDriver.
+type DriverBuildOptions struct {
+	DefaultProvider string
+	DefaultModel    string
+	ReviewProvider  string
+	ReviewModel     string
+	SessionDir      string // resolved by Engine.dispatchSessionDir (may be empty)
+}
+
+// ParsedOutput captures structured fields extracted from a subagent CLI output stream
+// (such as `pi --mode json` JSONL events).
+type ParsedOutput struct {
+	SessionID    string
+	FinalText    string
+	StopReason   string
+	ErrorMessage string
+	ToolCalls    []string
+	EventCount   int
+}
+
+// AgentDriver isolates concrete CLI subagent argument construction and output parsing.
+// v0.5.4 ships PiDriver; v0.6.0 can plug additional CLI drivers without modifying
+// Engine, runner_direct, runner_docker, or MCP handlers.
+type AgentDriver interface {
+	Name() string
+	Binary() string
+	BuildArgs(req RunRequest, opts DriverBuildOptions) ([]string, error)
+	ParseOutput(raw []byte) ParsedOutput
+}
+
+// FormatParsedSummary renders a concise, human- and agent-readable summary
+// (session_id, stop_reason, tool_calls, error, final_text) suitable for async
+// completion notification emails and bg_task footers.
+func FormatParsedSummary(parsed ParsedOutput) string {
+	if parsed.SessionID == "" && parsed.StopReason == "" && len(parsed.ToolCalls) == 0 && parsed.ErrorMessage == "" && parsed.FinalText == "" {
+		return ""
+	}
+	var b strings.Builder
+	if parsed.SessionID != "" {
+		b.WriteString("Session ID: ")
+		b.WriteString(parsed.SessionID)
+		b.WriteString("\n")
+	}
+	if parsed.StopReason != "" {
+		b.WriteString("Stop Reason: ")
+		b.WriteString(parsed.StopReason)
+		b.WriteString("\n")
+	}
+	if len(parsed.ToolCalls) > 0 {
+		seen := make(map[string]struct{}, len(parsed.ToolCalls))
+		unique := make([]string, 0, len(parsed.ToolCalls))
+		for _, tc := range parsed.ToolCalls {
+			if _, ok := seen[tc]; !ok {
+				seen[tc] = struct{}{}
+				unique = append(unique, tc)
+			}
+		}
+		b.WriteString("Tool Calls: ")
+		b.WriteString(strings.Join(unique, ", "))
+		b.WriteString("\n")
+	}
+	if parsed.ErrorMessage != "" {
+		b.WriteString("Error: ")
+		b.WriteString(parsed.ErrorMessage)
+		b.WriteString("\n")
+	}
+	if parsed.FinalText != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("Final Output:\n")
+		b.WriteString(parsed.FinalText)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// FormatSubagentSummary parses a `pi --mode json` JSONL stream and renders a concise,
+// human- and agent-readable summary suitable for async completion notifications and bg_task footers.
+// Retained for backward compatibility; new callers should prefer Engine.FormatSummary.
+func FormatSubagentSummary(raw []byte) string {
+	return FormatParsedSummary(ParsePiJSONL(raw))
+}
+
+// ValidateSessionID ensures an optional session_id cannot inject CLI flags or path traversal.
+func ValidateSessionID(sessionID string) error {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, "/\\ \t\r\n\x00") || strings.Contains(trimmed, "..") {
+		return fmt.Errorf("invalid session_id %q", sessionID)
+	}
+	return nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+type boundedBuffer struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	origLen := len(p)
+	if b.limit <= 0 {
+		_, _ = b.buf.Write(p)
+		return origLen, nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = b.buf.Write(p)
+	}
+	return origLen, nil
+}
+
+func (b *boundedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]byte, b.buf.Len())
+	copy(out, b.buf.Bytes())
+	return out
+}
