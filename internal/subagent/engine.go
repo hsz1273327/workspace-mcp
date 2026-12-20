@@ -622,7 +622,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			// concurrent Cancel() can still tear down env-scrubbed same-PGID descendants while
 			// pinned, without ever signaling a recycled PID/PGID after ClosePin()/MarkReaped().
 			reaped.DoIfNotReaped(func() {
-				_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
+				procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
 			})
 			//Why: Always sweep tagged descendants idempotently even after MarkReaped()
 			// so setsid()-detached children cannot mutate the repo after rollback.
@@ -675,7 +675,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cancel := func() {
 			cancelOnce.Do(func() {
 				reaped.DoIfNotReaped(func() {
-					_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
+					procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
 				})
 				e.forceRemoveDockerContainer(reviewContainer, baseEnv)
 			})
@@ -730,7 +730,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cancel := func() {
 			cancelOnce.Do(func() {
 				reaped.DoIfNotReaped(func() {
-					_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
+					procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
 				})
 				e.forceRemoveDockerContainer(scopedContainer, baseEnv)
 			})
@@ -798,7 +798,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	cancel := func() {
 		cancelOnce.Do(func() {
 			reaped.DoIfNotReaped(func() {
-				_ = procutil.KillProcessGroup(cmd, syscall.SIGKILL)
+				procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
 			})
 			e.killDockerRun(dispatchContainer, pidFile, runID, baseEnv)
 		})

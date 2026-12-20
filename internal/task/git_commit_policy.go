@@ -244,11 +244,12 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	worktreeOverrides := make(map[string]struct{})
 	if commitHasAllFlag(commitArgs) {
 		modified, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
-		if modErr == nil {
-			stagedFiles = mergeUniqueSorted(stagedFiles, modified)
-			for _, f := range modified {
-				worktreeOverrides[f] = struct{}{}
-			}
+		if modErr != nil {
+			return fmt.Errorf("git commit policy gate: list modified tracked files for -a/--all: %w", modErr)
+		}
+		stagedFiles = mergeUniqueSorted(stagedFiles, modified)
+		for _, f := range modified {
+			worktreeOverrides[f] = struct{}{}
 		}
 	}
 	if pathspecs := extractCommitPathspecs(commitArgs); len(pathspecs) > 0 {
@@ -354,7 +355,10 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 			}
 		}
 		if len(publicTouched) > 0 && !hasDocChange {
-			commitMsg := extractCommitMessage(ctx, root, repoRoot, resolvedDir, cmdEnv, commitArgs)
+			commitMsg, msgErr := extractCommitMessage(ctx, root, repoRoot, resolvedDir, cmdEnv, commitArgs)
+			if msgErr != nil {
+				return msgErr
+			}
 			if !hasTrailerLine(commitMsg, eff.docsReviewedTrailer) {
 				return fmt.Errorf(
 					"git commit policy gate blocked commit: staged public-surface files (%s) have no matching documentation/example-config changes; either stage aligned docs or include trailer %q in the commit message",
@@ -858,32 +862,45 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 	return broken, nil
 }
 
-func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot, resolvedDir string, cmdEnv, commitArgs []string) string {
+func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot, resolvedDir string, cmdEnv, commitArgs []string) (string, error) {
 	// Why: Model Git's commit-message precedence and --cleanup=scissors semantics so an
 	// ignored `-t/--template` or text after a scissors cut line cannot satisfy the
-	// Docs-Reviewed trailer check when the real commit message lacks it.
+	// Docs-Reviewed trailer check when the real commit message lacks it. Track explicit
+	// message source presence independently of content and fail closed on unreadable
+	// explicit sources so unreadable `-F`/`-C`/`--amend --no-edit` never falls back to `-t`.
 	var explicitParts []string
 	var templateParts []string
 	var trailerParts []string
 	cleanupMode := ""
+	hasExplicitSource := false
+	hasAmend := false
+	hasNoEdit := false
 
-	addShortVal := func(ch byte, val string) {
+	addShortVal := func(ch byte, val string) error {
 		switch ch {
 		case 'm':
+			hasExplicitSource = true
 			explicitParts = append(explicitParts, val)
 		case 'F':
-			if content := readCommitMsgFile(root, repoRoot, resolvedDir, val); content != "" {
-				explicitParts = append(explicitParts, content)
+			hasExplicitSource = true
+			content, err := readCommitMsgFile(root, repoRoot, resolvedDir, val)
+			if err != nil {
+				return fmt.Errorf("git commit policy gate blocked commit: cannot inspect commit message file %q: %w", val, err)
 			}
+			explicitParts = append(explicitParts, content)
 		case 't':
-			if content := readCommitMsgFile(root, repoRoot, resolvedDir, val); content != "" {
+			if content, err := readCommitMsgFile(root, repoRoot, resolvedDir, val); err == nil && content != "" {
 				templateParts = append(templateParts, content)
 			}
 		case 'C', 'c':
-			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, val); content != "" {
-				explicitParts = append(explicitParts, content)
+			hasExplicitSource = true
+			content, err := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, val)
+			if err != nil {
+				return fmt.Errorf("git commit policy gate blocked commit: cannot inspect reused commit message %q: %w", val, err)
 			}
+			explicitParts = append(explicitParts, content)
 		}
+		return nil
 	}
 
 	for i := 0; i < len(commitArgs); i++ {
@@ -895,45 +912,67 @@ func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot
 		canonFlag := canonicalizeCommitLongOption(flagPart)
 		switch {
 		case canonFlag == "--message" && !hasEq:
+			hasExplicitSource = true
 			if i+1 < len(commitArgs) {
 				explicitParts = append(explicitParts, commitArgs[i+1])
 				i++
 			}
 		case canonFlag == "--message" && hasEq:
+			hasExplicitSource = true
 			explicitParts = append(explicitParts, eqVal)
 		case canonFlag == "--file" && !hasEq:
+			hasExplicitSource = true
 			if i+1 < len(commitArgs) {
-				if content := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); content != "" {
-					explicitParts = append(explicitParts, content)
+				content, err := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1])
+				if err != nil {
+					return "", fmt.Errorf("git commit policy gate blocked commit: cannot inspect commit message file %q: %w", commitArgs[i+1], err)
 				}
+				explicitParts = append(explicitParts, content)
 				i++
+			} else {
+				return "", fmt.Errorf("git commit policy gate blocked commit: --file requires a path argument")
 			}
 		case canonFlag == "--file" && hasEq:
-			if content := readCommitMsgFile(root, repoRoot, resolvedDir, eqVal); content != "" {
-				explicitParts = append(explicitParts, content)
+			hasExplicitSource = true
+			content, err := readCommitMsgFile(root, repoRoot, resolvedDir, eqVal)
+			if err != nil {
+				return "", fmt.Errorf("git commit policy gate blocked commit: cannot inspect commit message file %q: %w", eqVal, err)
 			}
+			explicitParts = append(explicitParts, content)
 		case canonFlag == "--template" && !hasEq:
 			if i+1 < len(commitArgs) {
-				if content := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); content != "" {
+				if content, err := readCommitMsgFile(root, repoRoot, resolvedDir, commitArgs[i+1]); err == nil && content != "" {
 					templateParts = append(templateParts, content)
 				}
 				i++
 			}
 		case canonFlag == "--template" && hasEq:
-			if content := readCommitMsgFile(root, repoRoot, resolvedDir, eqVal); content != "" {
+			if content, err := readCommitMsgFile(root, repoRoot, resolvedDir, eqVal); err == nil && content != "" {
 				templateParts = append(templateParts, content)
 			}
 		case (canonFlag == "--reuse-message" || canonFlag == "--reedit-message") && !hasEq:
+			hasExplicitSource = true
 			if i+1 < len(commitArgs) {
-				if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, commitArgs[i+1]); content != "" {
-					explicitParts = append(explicitParts, content)
+				content, err := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, commitArgs[i+1])
+				if err != nil {
+					return "", fmt.Errorf("git commit policy gate blocked commit: cannot inspect reused commit message %q: %w", commitArgs[i+1], err)
 				}
+				explicitParts = append(explicitParts, content)
 				i++
+			} else {
+				return "", fmt.Errorf("git commit policy gate blocked commit: %s requires a commit argument", canonFlag)
 			}
 		case (canonFlag == "--reuse-message" || canonFlag == "--reedit-message") && hasEq:
-			if content := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, eqVal); content != "" {
-				explicitParts = append(explicitParts, content)
+			hasExplicitSource = true
+			content, err := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, eqVal)
+			if err != nil {
+				return "", fmt.Errorf("git commit policy gate blocked commit: cannot inspect reused commit message %q: %w", eqVal, err)
 			}
+			explicitParts = append(explicitParts, content)
+		case canonFlag == "--amend" && !hasEq:
+			hasAmend = true
+		case canonFlag == "--no-edit" && !hasEq:
+			hasNoEdit = true
 		case canonFlag == "--cleanup" && !hasEq:
 			if i+1 < len(commitArgs) {
 				cleanupMode = strings.ToLower(strings.TrimSpace(commitArgs[i+1]))
@@ -948,6 +987,12 @@ func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot
 			}
 		case canonFlag == "--trailer" && hasEq:
 			trailerParts = append(trailerParts, eqVal)
+		case (canonFlag == "--author" || canonFlag == "--date" || canonFlag == "--fixup" || canonFlag == "--squash" || canonFlag == "--pathspec-from-file") && !hasEq:
+			//Why: Skip separate value tokens of other value-taking options so their
+			// values are never misparsed as commit message flags.
+			if i+1 < len(commitArgs) {
+				i++
+			}
 		case strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) >= 2:
 			// Parse standalone or bundled short options (e.g. -am "msg", -aF file, -aC HEAD).
 			shorts := arg[1:]
@@ -964,15 +1009,29 @@ func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot
 						val = commitArgs[i+1]
 						i++
 					}
-					addShortVal(ch, val)
+					if err := addShortVal(ch, val); err != nil {
+						return "", err
+					}
 					j = len(shorts) // remainder consumed as option value
 				}
 			}
 		}
 	}
 
-	bodyParts := explicitParts
-	if len(bodyParts) == 0 {
+	if !hasExplicitSource && hasAmend && hasNoEdit {
+		//Why: `git commit --amend --no-edit` reuses HEAD's message and ignores `-t/--template`.
+		hasExplicitSource = true
+		content, err := readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, "HEAD")
+		if err != nil {
+			return "", fmt.Errorf("git commit policy gate blocked commit: cannot inspect HEAD commit message for --amend --no-edit: %w", err)
+		}
+		explicitParts = append(explicitParts, content)
+	}
+
+	var bodyParts []string
+	if hasExplicitSource {
+		bodyParts = explicitParts
+	} else {
 		bodyParts = templateParts
 	}
 	body := strings.Join(bodyParts, "\n")
@@ -984,12 +1043,12 @@ func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot
 		body = stripGitCommentLines(body, commentPrefix)
 	}
 	if len(trailerParts) == 0 {
-		return body
+		return body, nil
 	}
 	if body == "" {
-		return strings.Join(trailerParts, "\n")
+		return strings.Join(trailerParts, "\n"), nil
 	}
-	return body + "\n" + strings.Join(trailerParts, "\n")
+	return body + "\n" + strings.Join(trailerParts, "\n"), nil
 }
 
 func stripGitScissorsTail(msg string) string {
@@ -1044,10 +1103,10 @@ func stripGitCommentLines(msg, commentPrefix string) string {
 	return strings.Join(kept, "\n")
 }
 
-func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string) string {
+func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string) (string, error) {
 	trimmed := strings.TrimSpace(ref)
 	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
-		return ""
+		return "", fmt.Errorf("invalid commit reference %q", ref)
 	}
 	args := append([]string{}, security.SafeGitArgs(true)...)
 	args = append(args, "-c", "safe.directory="+repoRoot)
@@ -1060,15 +1119,18 @@ func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, 
 	cmd.Env = cmdEnv
 	out, err := procutil.OutputWithContext(ctx, cmd)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("failed to read reused commit message for %q: %w", trimmed, err)
 	}
-	return string(out)
+	return string(out), nil
 }
 
-func readCommitMsgFile(root *security.SafeRoot, repoRoot, resolvedDir, filePath string) string {
+func readCommitMsgFile(root *security.SafeRoot, repoRoot, resolvedDir, filePath string) (string, error) {
 	trimmed := strings.TrimSpace(filePath)
 	if trimmed == "" || trimmed == "-" {
-		return ""
+		return "", fmt.Errorf("commit message file %q cannot be statically inspected", filePath)
+	}
+	if root == nil {
+		return "", fmt.Errorf("repository root unavailable for commit message file %q", filePath)
 	}
 	absPath := trimmed
 	if !filepath.IsAbs(absPath) {
@@ -1080,11 +1142,11 @@ func readCommitMsgFile(root *security.SafeRoot, repoRoot, resolvedDir, filePath 
 	}
 	rel, err := filepath.Rel(repoRoot, filepath.Clean(absPath))
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("commit message file %q cannot be resolved inside repository: %w", filePath, err)
 	}
 	cleanRel := filepath.ToSlash(filepath.Clean(rel))
 	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
-		return ""
+		return "", fmt.Errorf("commit message file %q is outside repository root", filePath)
 	}
 	b, err := security.ReadFileInRoot(root, cleanRel, security.SafeOpenOptions{
 		RejectSymlinks:  true,
@@ -1093,9 +1155,9 @@ func readCommitMsgFile(root *security.SafeRoot, repoRoot, resolvedDir, filePath 
 		MaxBytes:        maxCommitMsgFileBytes,
 	})
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("cannot read commit message file %q: %w", filePath, err)
 	}
-	return string(b)
+	return string(b), nil
 }
 
 func hasTrailerLine(msg, trailer string) bool {

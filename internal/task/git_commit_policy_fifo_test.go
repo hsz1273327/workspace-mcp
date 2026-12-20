@@ -33,8 +33,8 @@ func TestGitCommitPolicyRejectsFIFOAndSymlink(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if got := readCommitMsgFile(root, dir, dir, "msg.fifo"); got != "" {
-			t.Errorf("readCommitMsgFile(fifo) = %q, want empty", got)
+		if got, err := readCommitMsgFile(root, dir, dir, "msg.fifo"); err == nil || got != "" {
+			t.Errorf("readCommitMsgFile(fifo) = (%q, %v), want empty string and non-nil error", got, err)
 		}
 		src := &rootDocSource{root: root}
 		if exists, err := src.Exists("msg.fifo"); err == nil || exists {

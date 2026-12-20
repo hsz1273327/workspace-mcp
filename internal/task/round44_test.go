@@ -235,10 +235,13 @@ func TestCommitAbbreviatedLongOptionsCannotBypassPolicy(t *testing.T) {
 		t.Fatalf("expected `git commit --mess --dry-run` to remain recognized as a commit")
 	}
 	// --cle=scissors expands to --cleanup=scissors and must strip the scissors tail.
-	got := extractCommitMessage(context.Background(), nil, "", "", nil, []string{
+	got, err := extractCommitMessage(context.Background(), nil, "", "", nil, []string{
 		"--cle=scissors",
 		"--mess=feat: test\n# ------------------------ >8 ------------------------\nDocs-Reviewed: no-change",
 	})
+	if err != nil {
+		t.Fatalf("extractCommitMessage: %v", err)
+	}
 	if strings.Contains(got, "Docs-Reviewed") {
 		t.Fatalf("expected --cle=scissors to strip trailer after scissors cut, got %q", got)
 	}
@@ -366,5 +369,91 @@ func TestCommitPathspecIgnoresRepoDiffRelativeTrue(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "sub/main.go") {
 		t.Fatalf("expected public-surface gate to catch sub/main.go despite diff.relative=true, got: %v", err)
+	}
+}
+
+func TestExtractCommitMessageUnreadableSourceCannotFallBackToTemplate(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	repo := t.TempDir()
+	outsideDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "main.go")
+	runGit("commit", "-m", "init without trailer")
+
+	tplPath := filepath.Join(repo, "tpl.txt")
+	if err := os.WriteFile(tplPath, []byte("feat: from template\n\nDocs-Reviewed: no-change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "empty.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tplPath, filepath.Join(repo, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "big.txt"), make([]byte, maxCommitMsgFileBytes+16), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("feat: outside\n\nDocs-Reviewed: no-change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n// v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "main.go")
+
+	policy := GitCommitPolicy{
+		Enabled:            true,
+		PublicSurfaceGlobs: []string{"main.go"},
+		DocGlobs:           []string{"README.md"},
+	}
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "symlink -F with -t", args: []string{"commit", "-F", "link.txt", "-t", "tpl.txt"}},
+		{name: "outside -F with -t", args: []string{"commit", "-F", outsideFile, "-t", "tpl.txt"}},
+		{name: "oversized -F with -t", args: []string{"commit", "-F", "big.txt", "-t", "tpl.txt"}},
+		{name: "stdin -F - with -t", args: []string{"commit", "-F", "-", "-t", "tpl.txt"}},
+		{name: "empty -F with -t", args: []string{"commit", "-F", "empty.txt", "-t", "tpl.txt"}},
+		{name: "amend --no-edit with -t", args: []string{"commit", "--amend", "--no-edit", "-t", "tpl.txt"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := evaluateGitCommitPolicyStatic(
+				context.Background(), repo, repo, "github.com/org/repo",
+				tc.args, os.Environ(), policy,
+			)
+			if err == nil {
+				t.Fatalf("expected commit policy to reject %s, got nil", tc.name)
+			}
+		})
+	}
+
+	brokenEnv := append(os.Environ(), "GIT_WORK_TREE="+filepath.Join(outsideDir, "missing-worktree"))
+	err := evaluateGitCommitPolicyStatic(
+		context.Background(), repo, repo, "github.com/org/repo",
+		[]string{"commit", "-a", "-m", "feat: update\n\nDocs-Reviewed: no-change"},
+		brokenEnv, policy,
+	)
+	if err == nil {
+		t.Fatalf("expected `git commit -a` to fail closed when git diff --name-only fails")
 	}
 }

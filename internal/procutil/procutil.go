@@ -165,7 +165,7 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 				// whose PID/PGID cannot be reused yet. Quiesce any lingering same-PGID
 				// descendants while still un-reaped so they cannot leak or stall WaitDelay
 				// after MarkReaped() blocks subsequent raw PGID signaling.
-				_ = KillProcessGroup(cmd, syscall.SIGKILL)
+				KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
 			}
 			//Why: Even if WaitBeforeReap returned false (e.g. wait_other.go or waitid
 			// blocked), mark reaped BEFORE cmd.Wait() so concurrent cancellation never
@@ -193,7 +193,7 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 				// post-reap raw PGID signals on unpinned platforms; if blocked, fall back
 				// to cmd.Process.Kill() which synchronizes with os.Process's done state.
 				if !reaped.DoIfNotReaped(func() {
-					_ = KillProcessGroup(cmd, syscall.SIGKILL)
+					KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
 				}) && cmd.Process != nil {
 					_ = cmd.Process.Kill()
 				}
@@ -209,7 +209,7 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	// Engine.Run) so background children cannot outlive command completion or repo locks.
 	if pinned {
 		reaped.DoIfNotReaped(func() {
-			_ = KillProcessGroup(cmd, syscall.SIGKILL)
+			KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
 		})
 	}
 	if ctx == nil {
@@ -223,6 +223,19 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	timedOut := canceled && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
 		waitErr != nil && (!errors.Is(waitErr, exec.ErrWaitDelay) || exitCode != 0)
 	return waitErr, timedOut
+}
+
+// KillProcessGroupOrProcess signals cmd's managed process group and, if that
+// fails (for example ESRCH when the child changed PGID or was not placed in its
+// own process group), falls back to cmd.Process.Kill while the caller's guard
+// still guarantees the leader PID cannot have been recycled.
+func KillProcessGroupOrProcess(cmd *exec.Cmd, sig syscall.Signal) {
+	if cmd == nil {
+		return
+	}
+	if err := KillProcessGroup(cmd, sig); err != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
 }
 
 // RunWithContext configures cmd with ConfigureManagedProcessGroup, starts it, and

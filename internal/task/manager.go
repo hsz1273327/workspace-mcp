@@ -1589,7 +1589,7 @@ func (bt *bgTask) signalKill() {
 	bt.mu.Lock()
 	signaled := false
 	if !bt.reaped || bt.pgPin.Pinned() {
-		_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+		procutil.KillProcessGroupOrProcess(bt.cmd, syscall.SIGKILL)
 		signaled = true
 	}
 	bt.mu.Unlock()

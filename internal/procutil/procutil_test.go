@@ -458,3 +458,25 @@ func TestWaitWithContextErrWaitDelayCleanExitNotTimedOut(t *testing.T) {
 		t.Fatalf("ExtractExitCode = %d, want 0 (waitErr=%v)", code, waitErr)
 	}
 }
+
+func TestWaitWithContextFallsBackToProcessKillWhenPGIDUnavailable(t *testing.T) {
+	// Start child WITHOUT Setpgid so its PID is not a process group leader;
+	// KillProcessGroup returns ESRCH, and WaitWithContext must still terminate
+	// it via KillProcessGroupOrProcess -> cmd.Process.Kill() without hanging.
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	start := time.Now()
+	_, timedOut := WaitWithContext(ctx, cmd, nil, nil)
+	elapsed := time.Since(start)
+	if !timedOut {
+		t.Fatalf("expected timedOut=true when child without own PGID times out")
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("WaitWithContext took %v, expected prompt fallback kill", elapsed)
+	}
+}

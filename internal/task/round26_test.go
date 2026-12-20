@@ -13,12 +13,18 @@ import (
 )
 
 func TestExtractCommitMessage_ParsesTrailerFlag(t *testing.T) {
-	msg1 := extractCommitMessage(context.Background(), nil, "", "", nil, []string{"-m", "feat: update api", "--trailer", "Docs-Reviewed: no-change"})
+	msg1, err := extractCommitMessage(context.Background(), nil, "", "", nil, []string{"-m", "feat: update api", "--trailer", "Docs-Reviewed: no-change"})
+	if err != nil {
+		t.Fatalf("extractCommitMessage: %v", err)
+	}
 	if !hasTrailerLine(msg1, "Docs-Reviewed: no-change") {
 		t.Fatalf("expected --trailer space-separated form to be extracted, got %q", msg1)
 	}
 
-	msg2 := extractCommitMessage(context.Background(), nil, "", "", nil, []string{"-m", "feat: update api", "--trailer=Docs-Reviewed: no-change"})
+	msg2, err := extractCommitMessage(context.Background(), nil, "", "", nil, []string{"-m", "feat: update api", "--trailer=Docs-Reviewed: no-change"})
+	if err != nil {
+		t.Fatalf("extractCommitMessage: %v", err)
+	}
 	if !hasTrailerLine(msg2, "Docs-Reviewed: no-change") {
 		t.Fatalf("expected --trailer= form to be extracted, got %q", msg2)
 	}

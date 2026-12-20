@@ -1079,6 +1079,19 @@ func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs 
 		realRepoRoot = filepath.Clean(realRepoRoot)
 	}
 	repoPrefix := realRepoRoot + string(filepath.Separator)
+	//Why: ResolveRolePolicy always appends synthetic "**/.git" and "**/.git/**"
+	// patterns to DeniedPaths, which syntactically overlap every "<dir>/**" subtree.
+	// Filter only those two synthetic wildcards from the subtree-overlap check (matching
+	// overrideDenied in ResolveRolePolicy), while keeping ".git", ".git/**", and all
+	// role-configured denied globs active.
+	overlapDenied := make([]string, 0, len(deniedGlobs))
+	for _, dg := range deniedGlobs {
+		norm := strings.Trim(filepath.ToSlash(strings.TrimSpace(dg)), "/")
+		if norm == "**/.git" || norm == "**/.git/**" {
+			continue
+		}
+		overlapDenied = append(overlapDenied, dg)
+	}
 	seen := make(map[string]struct{})
 	var dirs []string
 	for _, raw := range writableGlobs {
@@ -1095,6 +1108,11 @@ func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs 
 			concrete = append(concrete, seg)
 		}
 		if len(concrete) == 0 {
+			if len(deniedGlobs) > 0 {
+				//Why: Landlock cannot subtract denied subtrees from an enclosing repoRoot
+				// RW rule; fail closed instead of granting repoRoot RW when deniedGlobs exist.
+				continue
+			}
 			// Pattern starts with a wildcard (e.g. "**/*_test.go"): Landlock cannot filter by
 			// filename glob, so allow repoRoot in Landlock and rely on post-run snapshot rollback.
 			return []string{repoRoot}
@@ -1146,9 +1164,19 @@ func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs 
 		if realCand != realRepoRoot && !strings.HasPrefix(realCand, repoPrefix) {
 			continue
 		}
-		if len(deniedGlobs) > 0 && realCand != realRepoRoot {
+		if len(deniedGlobs) > 0 {
+			if realCand == realRepoRoot {
+				//Why: Falling back to repoRoot for a missing concrete leaf would expose
+				// denied subtrees to writes in Landlock; fail closed.
+				continue
+			}
 			relCand := filepath.ToSlash(strings.TrimPrefix(realCand, repoPrefix))
 			if matchesRoleAnyGlob(relCand, deniedGlobs) {
+				continue
+			}
+			//Why: Exclude enclosing directories whenever any denied glob lies beneath
+			// them, because Landlock cannot carve out read-only exceptions inside an RW dir.
+			if leafInfo != nil && leafInfo.IsDir() && len(overlapDenied) > 0 && overlapsRoleAnyGlob(relCand+"/**", overlapDenied) {
 				continue
 			}
 		}
