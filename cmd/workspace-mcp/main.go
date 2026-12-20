@@ -274,15 +274,11 @@ func runServer(configPath string) error {
 		defer close(housekeepingDone)
 		runHousekeeping(housekeepingCtx, logger, taskMgr, router, subagentEng, cfg.Runtime.DevContainerIdleTTL.Duration)
 	}()
-	//Why: Register housekeeping stop in Phase 1 so ReclaimIdle exits before Phase 3
-	// drains tasks and containers on both signal and server-error exits.
-	shutdownOrch.RegisterStopAccepting(func() {
-		cancelHousekeeping()
-		select {
-		case <-housekeepingDone:
-		case <-time.After(5 * time.Second):
-			logger.Warn("timed out waiting for housekeeping loop to exit during shutdown")
-		}
+	//Why: Cancel housekeeping non-blockingly in Phase 1 so a ReclaimIdle mutex wait never
+	// delays Phase 2 cancellation/HTTP drain; await exit right before Phase 3.
+	shutdownOrch.RegisterStopAccepting(cancelHousekeeping)
+	shutdownOrch.RegisterPreDrain(func() {
+		waitDoneWithTimeout(logger, "housekeeping loop", housekeepingDone, 5*time.Second)
 	})
 
 	errCh := make(chan error, 1)

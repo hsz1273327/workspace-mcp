@@ -381,3 +381,56 @@ func TestDrainHonorsExpiredContextWithoutBlockingOnNotifyWG(t *testing.T) {
 		t.Fatalf("expected Drain with already-expired context to skip 3s notifyWG wait, took %v", elapsed)
 	}
 }
+
+func TestLaunchBGTaskCleanupPreStartRunsBeforeOnCompleteOnSuccess(t *testing.T) {
+	mgr, repoDir := newLifecycleTestManager(t)
+	defer mgr.Shutdown()
+
+	var (
+		mu     sync.Mutex
+		events []string
+		status BGStatus
+	)
+	doneCh := make(chan struct{})
+
+	_, err := mgr.launchBGTask(bgLaunchSpec{
+		IDPrefix:     "dc",
+		Kind:         BGTaskKindDevContainer,
+		Project:      "github.com/org/repo",
+		RepoRoot:     repoDir,
+		WorkDir:      repoDir,
+		CommandLabel: "success-cleanup-order",
+		Prepare: func(ctx context.Context, _, _ string) (*bgPreparedCmd, error) {
+			return &bgPreparedCmd{
+				Cmd: exec.CommandContext(ctx, "sh", "-c", "true"),
+				CleanupPreStart: func() {
+					mu.Lock()
+					events = append(events, "cleanup_pre_start")
+					mu.Unlock()
+				},
+				OnComplete: func(s BGStatus) {
+					mu.Lock()
+					status = s
+					events = append(events, "on_complete")
+					mu.Unlock()
+					close(doneCh)
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("launchBGTask failed: %v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for success-path OnComplete")
+	}
+	if status != BGStatusCompleted {
+		t.Fatalf("expected status %q, got %q", BGStatusCompleted, status)
+	}
+	want := []string{"cleanup_pre_start", "on_complete"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("expected CleanupPreStart before OnComplete (%v), got %v", want, events)
+	}
+}

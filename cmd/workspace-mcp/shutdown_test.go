@@ -44,6 +44,7 @@ func TestShutdownOrchestratorFourPhaseOrderingAndConcurrentDrain(t *testing.T) {
 		record("phase2:http_shutdown")
 		return nil
 	})
+	orch.RegisterPreDrain(func() { record("pre_drain:housekeeping_wait") })
 
 	// Phase 3: prove task drain and subagent drain run concurrently via mutual rendezvous.
 	taskEntered := make(chan struct{})
@@ -92,6 +93,7 @@ func TestShutdownOrchestratorFourPhaseOrderingAndConcurrentDrain(t *testing.T) {
 		"phase2:cancel_task",
 		"phase2:cancel_subagent",
 		"phase2:http_shutdown",
+		"pre_drain:housekeeping_wait",
 		"phase3:drain",
 		"phase3:drain",
 		"phase4:close_secondary",

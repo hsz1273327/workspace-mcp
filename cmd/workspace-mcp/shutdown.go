@@ -54,6 +54,7 @@ type ShutdownOrchestrator struct {
 	stopAccepting   []func()
 	cancelActive    []func()
 	shutdownHTTP    func(ctx context.Context) error
+	preDrain        []func()
 	drainTasks      func(ctx context.Context) bool
 	drainSubagent   func(ctx context.Context) (runsDrained, containersCleaned bool)
 	sharedResources []SharedResource
@@ -89,6 +90,17 @@ func (o *ShutdownOrchestrator) RegisterCancelActive(fn func()) {
 	}
 	o.mu.Lock()
 	o.cancelActive = append(o.cancelActive, fn)
+	o.mu.Unlock()
+}
+
+// RegisterPreDrain adds a hook executed after Phase 2 cancellation/HTTP shutdown and before
+// Phase 3 concurrent drain (for example, awaiting non-blocking housekeeping exit).
+func (o *ShutdownOrchestrator) RegisterPreDrain(fn func()) {
+	if o == nil || fn == nil {
+		return
+	}
+	o.mu.Lock()
+	o.preDrain = append(o.preDrain, fn)
 	o.mu.Unlock()
 }
 
@@ -148,6 +160,7 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 	stopFns := append([]func(){}, o.stopAccepting...)
 	cancelFns := append([]func(){}, o.cancelActive...)
 	httpFn := o.shutdownHTTP
+	preDrainFns := append([]func(){}, o.preDrain...)
 	taskDrainFn := o.drainTasks
 	subagentDrainFn := o.drainSubagent
 	resources := append([]SharedResource{}, o.sharedResources...)
@@ -194,6 +207,12 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 			logger.Error("http server shutdown error", "error", err)
 		}
 		httpCancel()
+	}
+
+	// Wait for auxiliary loops (e.g., housekeeping) after active cancellation/HTTP shutdown
+	// so a mutex-blocked loop never delays Phase 2 while still finishing before Phase 3 drains.
+	for _, fn := range preDrainFns {
+		fn()
 	}
 
 	// Phase 3: Concurrent bounded drain across task manager and subagent engine.
@@ -245,4 +264,15 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 	}
 
 	return res
+}
+
+// waitDoneWithTimeout awaits done up to timeout without leaking a timer.
+func waitDoneWithTimeout(logger *slog.Logger, name string, done <-chan struct{}, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		logger.Warn("timed out waiting for " + name + " to exit during shutdown")
+	}
 }
