@@ -106,10 +106,11 @@ type Engine struct {
 
 	runSeq atomic.Uint64
 
-	// Lock ordering: always acquire containerMu before mu if both are needed.
-	containerMu sync.Mutex
-	mu          sync.Mutex
-	containers  map[string]*managedContainer
+	// Lock ordering: always acquire containerSem (via lockContainers) before mu if both are needed.
+	containerSemOnce sync.Once
+	containerSem     chan struct{}
+	mu               sync.Mutex
+	containers       map[string]*managedContainer
 
 	activeMu      sync.Mutex
 	shuttingDown  bool
@@ -206,37 +207,10 @@ func NewEngine(cfg config.SubagentConfig, workspaceRoot string, output *security
 		secrets:          secrets,
 		diffReviewPrompt: diffPrompt,
 		fullReviewPrompt: fullPrompt,
+		containerSem:     make(chan struct{}, 1),
 		containers:       make(map[string]*managedContainer),
 		activeCancels:    make(map[uint64]context.CancelFunc),
 	}, nil
-}
-
-func (e *Engine) activeDriver() AgentDriver {
-	if e != nil && e.driver != nil {
-		return e.driver
-	}
-	bin := ""
-	if e != nil {
-		bin = e.binary
-	}
-	return NewPiDriver(bin)
-}
-
-// Driver returns the active AgentDriver configured on the engine (defaulting to PiDriver).
-func (e *Engine) Driver() AgentDriver {
-	if e == nil {
-		return nil
-	}
-	return e.activeDriver()
-}
-
-// FormatSummary parses raw subagent output through the engine's active AgentDriver
-// and renders a concise human- and agent-readable summary.
-func (e *Engine) FormatSummary(raw []byte) string {
-	if e == nil {
-		return FormatSubagentSummary(raw)
-	}
-	return FormatParsedSummary(e.activeDriver().ParseOutput(raw))
 }
 
 // Config returns a copy of the engine's SubagentConfig.
@@ -297,22 +271,6 @@ func (e *Engine) RedactString(s string) string {
 	return string(e.RedactSecrets([]byte(s)))
 }
 
-func (e *Engine) driverBuildOptions(workDir string) DriverBuildOptions {
-	return DriverBuildOptions{
-		DefaultProvider: e.cfg.LLMProvider,
-		DefaultModel:    e.cfg.Model,
-		ReviewProvider:  e.cfg.ReviewLLMProvider,
-		ReviewModel:     e.cfg.ReviewModel,
-		SessionDir:      e.dispatchSessionDir(workDir),
-	}
-}
-
-// BuildPiArgs constructs the non-interactive `pi` flag list for req.
-// Retained for backward compatibility; delegates to PiDriver.BuildArgs.
-func (e *Engine) BuildPiArgs(req RunRequest) ([]string, error) {
-	return NewPiDriver(e.binary).BuildArgs(req, e.driverBuildOptions(req.WorkDir))
-}
-
 // PrepareCommand builds a PreparedCommand for req, enforcing strict read-only single-repo
 // ephemeral containers for ModeReview and per-repo hardened containers for ModeDispatch.
 // The prompt is piped via Cmd.Stdin, and only filtered base env plus configured API keys
@@ -321,32 +279,32 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	if e == nil {
 		return nil, errors.New("subagent engine is not enabled")
 	}
-	//Why: Atomically admit PrepareCommand into activeWG under activeMu before preparing
-	// commands or creating Docker containers so async callers (dispatch_subagent, review_code)
-	// cannot race BeginShutdown()/Drain() or have containers deleted underneath active runs.
-	releaseSlot, bindCancel, err := e.acquirePreparedRun()
+	//Why: Register a lightweight context.CancelFunc into activeCancels and activeWG under
+	// activeMu BEFORE preparing commands or creating Docker containers so CancelActiveRuns()
+	// immediately interrupts in-flight Docker prepare calls without blocking on CLI teardown
+	// and cannot race BeginShutdown()/Drain().
+	runCtx, runCancel := context.WithCancel(ctx)
+	releaseSlot, err := e.registerActiveRun(runCancel)
 	if err != nil {
+		runCancel()
 		return nil, err
 	}
 	workDir := strings.TrimSpace(req.WorkDir)
 	if workDir == "" {
+		runCancel()
 		releaseSlot()
 		return nil, errors.New("subagent work_dir cannot be empty")
 	}
 	drv := e.activeDriver()
 	driverArgs, err := drv.BuildArgs(req, e.driverBuildOptions(workDir))
 	if err != nil {
+		runCancel()
 		releaseSlot()
 		return nil, err
 	}
 
 	baseEnv := e.output.FilterEnv(os.Environ())
 	runID := fmt.Sprintf("r%d-%d", e.runSeq.Add(1), time.Now().UnixNano())
-
-	//Why: Bind a lightweight context.CancelFunc into activeCancels instead of pc.Cancel
-	// so CancelActiveRuns() never blocks on synchronous Docker CLI teardown, never races
-	// cmd.Process before cmd.Start(), and causes cmd.Start() to fail closed if canceled early.
-	runCtx, runCancel := context.WithCancel(ctx)
 
 	var pc *PreparedCommand
 	if e.runtime == "direct" {
@@ -360,13 +318,25 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		return nil, err
 	}
 	innerRelease := pc.Release
-	if !bindCancel(runCancel) {
+	//Why: Re-check shuttingDown after prepare so a BeginShutdown() racing with prepare
+	// completion fails closed and releases any acquired container slot before returning.
+	if e.isShuttingDown() {
 		runCancel()
 		if innerRelease != nil {
 			innerRelease()
 		}
 		releaseSlot()
 		return nil, errors.New("subagent engine is shutting down")
+	}
+	//Why: Wire pc.Cmd.Cancel to pc.Cancel so os/exec's watchCtx triggers full process-group
+	// and container-side teardown immediately when runCtx is canceled on async BG runs too,
+	// while os/exec guarantees Cancel is only invoked after cmd.Start() sets cmd.Process.
+	if pc.Cmd != nil && pc.Cancel != nil {
+		cancelFn := pc.Cancel
+		pc.Cmd.Cancel = func() error {
+			cancelFn()
+			return nil
+		}
 	}
 	var releaseOnce sync.Once
 	pc.Release = func() {
@@ -511,17 +481,20 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}, nil
 }
 
-func (e *Engine) acquirePreparedRun() (func(), func(context.CancelFunc) bool, error) {
+func (e *Engine) registerActiveRun(cancel context.CancelFunc) (func(), error) {
 	e.activeMu.Lock()
 	if e.shuttingDown {
 		e.activeMu.Unlock()
-		return nil, nil, errors.New("subagent engine is shutting down")
+		return nil, errors.New("subagent engine is shutting down")
 	}
 	if e.activeCancels == nil {
 		e.activeCancels = make(map[uint64]context.CancelFunc)
 	}
 	e.activeSeq++
 	id := e.activeSeq
+	if cancel != nil {
+		e.activeCancels[id] = cancel
+	}
 	e.activeWG.Add(1)
 	e.activeMu.Unlock()
 
@@ -534,30 +507,13 @@ func (e *Engine) acquirePreparedRun() (func(), func(context.CancelFunc) bool, er
 			e.activeWG.Done()
 		})
 	}
-	bindCancel := func(fn context.CancelFunc) bool {
-		e.activeMu.Lock()
-		defer e.activeMu.Unlock()
-		if e.shuttingDown {
-			return false
-		}
-		if fn != nil {
-			e.activeCancels[id] = fn
-		}
-		return true
-	}
-	return release, bindCancel, nil
+	return release, nil
 }
 
-func (e *Engine) registerActiveRun(cancel context.CancelFunc) (func(), error) {
-	release, bindCancel, err := e.acquirePreparedRun()
-	if err != nil {
-		return nil, err
-	}
-	if !bindCancel(cancel) {
-		release()
-		return nil, errors.New("subagent engine is shutting down")
-	}
-	return release, nil
+func (e *Engine) isShuttingDown() bool {
+	e.activeMu.Lock()
+	defer e.activeMu.Unlock()
+	return e.shuttingDown
 }
 
 // Name returns the subsystem identifier for coordinated shutdown orchestration.
@@ -593,12 +549,13 @@ func (e *Engine) CancelActiveRuns() {
 	}
 }
 
-// Drain seals the engine, cancels all in-flight synchronous runs, waits for them to
-// exit within ctx, and removes any managed DinD containers respecting ctx.
-// Returns true only when all active runs and container cleanups completed before ctx expired.
-func (e *Engine) Drain(ctx context.Context) bool {
+// DrainDetailed seals the engine, cancels all in-flight runs, waits for them to exit
+// within ctx, and removes any managed DinD containers respecting ctx.
+// runsDrained reports whether all active runs finished before ctx expired;
+// containersCleaned reports whether all managed containers were removed cleanly.
+func (e *Engine) DrainDetailed(ctx context.Context) (runsDrained, containersCleaned bool) {
 	if e == nil {
-		return true
+		return true, true
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -613,27 +570,34 @@ func (e *Engine) Drain(ctx context.Context) bool {
 		close(done)
 	}()
 
-	drained := false
 	select {
 	case <-done:
-		drained = true
+		runsDrained = true
 	case <-ctx.Done():
-		drained = false
+		runsDrained = false
 	}
-	if !drained {
+	if !runsDrained {
 		if !entryCanceled && e.runtime == "docker" {
 			//Why: When active runs time out during shutdown drain, perform a bounded best-effort
 			// container cleanup so abandoned :rw DinD containers do not outlive the server process.
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = e.removeManagedContainers(cleanupCtx)
+			containersCleaned = e.removeManagedContainers(cleanupCtx)
 		}
-		return false
+		return false, containersCleaned
 	}
 	if e.runtime != "docker" {
-		return true
+		return true, true
 	}
-	return e.removeManagedContainers(ctx)
+	return true, e.removeManagedContainers(ctx)
+}
+
+// Drain seals the engine, cancels all in-flight runs, waits for them to exit within ctx,
+// and removes any managed DinD containers respecting ctx.
+// Returns true only when all active runs and container cleanups completed before ctx expired.
+func (e *Engine) Drain(ctx context.Context) bool {
+	runsDrained, containersCleaned := e.DrainDetailed(ctx)
+	return runsDrained && containersCleaned
 }
 
 // Shutdown cancels all in-flight runs, waits for their cleanup within a bounded timeout,

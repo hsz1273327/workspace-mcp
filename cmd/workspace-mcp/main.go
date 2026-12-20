@@ -161,15 +161,25 @@ func runServer(configPath string) error {
 		drained := taskMgr.ShutdownWithStatus()
 		if subagentEng != nil {
 			subagentDrainCtx, subagentCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			subagentDrained := subagentEng.Drain(subagentDrainCtx)
+			runsDrained, containersCleaned := subagentEng.DrainDetailed(subagentDrainCtx)
 			subagentCancel()
-			drained = drained && subagentDrained
+			if !containersCleaned {
+				logger.Warn("some managed subagent docker containers could not be removed during shutdown drain")
+			}
+			//Why: Gate credential cleanup only on active process drain, not transient Docker
+			// container removal errors, so ephemeral askpass/gh/tea configs are never leaked
+			// when all processes have already exited.
+			drained = drained && runsDrained
 		}
 		//Why: taskMgr.ShutdownWithStatus() leaves credential cleanup to main.go so ephemeral
 		// askpass/gh/tea configs are removed only AFTER both taskMgr and subagentEng finish
 		// draining, avoiding deleting credentials underneath straggling child processes.
-		if controlCreds != nil && drained {
-			controlCreds.Close()
+		if controlCreds != nil {
+			if drained {
+				controlCreds.Close()
+			} else {
+				logger.Warn("retaining temporary control-plane credential files because shutdown drain did not complete for all active processes")
+			}
 		}
 	}()
 
@@ -271,7 +281,22 @@ func runServer(configPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	go runHousekeeping(ctx, logger, taskMgr, router, subagentEng, cfg.Runtime.DevContainerIdleTTL.Duration)
+	housekeepingCtx, cancelHousekeeping := context.WithCancel(ctx)
+	housekeepingDone := make(chan struct{})
+	go func() {
+		defer close(housekeepingDone)
+		runHousekeeping(housekeepingCtx, logger, taskMgr, router, subagentEng, cfg.Runtime.DevContainerIdleTTL.Duration)
+	}()
+	//Why: Stop and await housekeeping on both signal and server-error exits before the
+	// earlier shutdown defer runs Drain() so ReclaimIdle cannot contend with container cleanup.
+	defer func() {
+		cancelHousekeeping()
+		select {
+		case <-housekeepingDone:
+		case <-time.After(5 * time.Second):
+			logger.Warn("timed out waiting for housekeeping loop to exit during shutdown")
+		}
+	}()
 
 	errCh := make(chan error, 1)
 	go func() {

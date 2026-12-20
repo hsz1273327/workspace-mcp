@@ -270,9 +270,35 @@ kill_tagged KILL
 	_ = killCmd.Run()
 }
 
+// lockContainers acquires the per-engine container lifecycle lock while respecting ctx
+// cancellation so Drain/ReclaimIdle never block past their context deadline when another
+// goroutine is executing slow Docker CLI operations.
+func (e *Engine) lockContainers(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.containerSemOnce.Do(func() {
+		if e.containerSem == nil {
+			e.containerSem = make(chan struct{}, 1)
+		}
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case e.containerSem <- struct{}{}:
+		return func() { <-e.containerSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerName, repoRoot string, baseEnv []string) error {
-	e.containerMu.Lock()
-	defer e.containerMu.Unlock()
+	unlock, err := e.lockContainers(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	inspectCmd := exec.CommandContext(ctx, e.dockerBinary, "inspect", "-f", "{{.State.Running}}", containerName)
 	inspectCmd.Env = baseEnv
@@ -351,7 +377,7 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 		return false
 	}
 
-	// Fast path without blocking on containerMu when clearly nothing is reclaimable.
+	// Fast path without blocking on containerSem when clearly nothing is reclaimable.
 	e.mu.Lock()
 	hasCandidate := false
 	for _, mc := range e.containers {
@@ -367,8 +393,11 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 
 	// Serialize against ensureDispatchDockerContainer so a new run cannot inspect & exec
 	// against a container that is mid-removal.
-	e.containerMu.Lock()
-	defer e.containerMu.Unlock()
+	unlock, err := e.lockContainers(ctx)
+	if err != nil {
+		return false
+	}
+	defer unlock()
 
 	var toRemove []string
 	e.mu.Lock()
@@ -415,8 +444,11 @@ func (e *Engine) removeManagedContainers(ctx context.Context) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	e.containerMu.Lock()
-	defer e.containerMu.Unlock()
+	unlock, err := e.lockContainers(ctx)
+	if err != nil {
+		return false
+	}
+	defer unlock()
 
 	var toRemove []string
 	e.mu.Lock()

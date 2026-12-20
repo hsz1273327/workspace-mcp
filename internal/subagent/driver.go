@@ -184,3 +184,47 @@ func (p *PreparedCommand) ClosePin() {
 	}
 	p.reaped.ClosePin()
 }
+
+func (e *Engine) activeDriver() AgentDriver {
+	if e != nil && e.driver != nil {
+		return e.driver
+	}
+	bin := ""
+	if e != nil {
+		bin = e.binary
+	}
+	return NewPiDriver(bin)
+}
+
+// Driver returns the active AgentDriver configured on the engine (defaulting to PiDriver).
+func (e *Engine) Driver() AgentDriver {
+	if e == nil {
+		return nil
+	}
+	return e.activeDriver()
+}
+
+// FormatSummary parses raw subagent output through the engine's active AgentDriver
+// and renders a concise human- and agent-readable summary.
+func (e *Engine) FormatSummary(raw []byte) string {
+	if e == nil {
+		return FormatSubagentSummary(raw)
+	}
+	return FormatParsedSummary(e.activeDriver().ParseOutput(raw))
+}
+
+func (e *Engine) driverBuildOptions(workDir string) DriverBuildOptions {
+	return DriverBuildOptions{
+		DefaultProvider: e.cfg.LLMProvider,
+		DefaultModel:    e.cfg.Model,
+		ReviewProvider:  e.cfg.ReviewLLMProvider,
+		ReviewModel:     e.cfg.ReviewModel,
+		SessionDir:      e.dispatchSessionDir(workDir),
+	}
+}
+
+// BuildPiArgs constructs the non-interactive driver flag list for req.
+// Retained for backward compatibility; delegates to the engine's active AgentDriver.
+func (e *Engine) BuildPiArgs(req RunRequest) ([]string, error) {
+	return e.activeDriver().BuildArgs(req, e.driverBuildOptions(req.WorkDir))
+}

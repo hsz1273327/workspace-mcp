@@ -111,6 +111,14 @@ func TestEngineFormatSummaryAndPrepareCommandUseActiveDriver(t *testing.T) {
 		}
 	}
 
+	piArgs, err := eng.BuildPiArgs(RunRequest{Mode: ModeReview, WorkDir: repoDir, Prompt: "review"})
+	if err != nil {
+		t.Fatalf("BuildPiArgs(custom driver): %v", err)
+	}
+	if strings.Join(piArgs, " ") != "--custom-flag alpha" {
+		t.Fatalf("expected BuildPiArgs to delegate to activeDriver, got %v", piArgs)
+	}
+
 	pc, err := eng.PrepareCommand(context.Background(), RunRequest{
 		Mode:    ModeReview,
 		WorkDir: repoDir,
@@ -575,5 +583,183 @@ exit 0
 	eng.mu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("expected e.containers to be empty after retry, got %d", remaining)
+	}
+}
+
+func TestEngineDrainInterruptsBlockedDockerPrepare(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	tmpDir := t.TempDir()
+	startedMarker := filepath.Join(tmpDir, "inspect-started")
+	fakeDocker := filepath.Join(tmpDir, "fake-docker")
+	script := `#!/bin/sh
+if [ "$1" = "inspect" ]; then
+  echo started > "` + startedMarker + `"
+  exec sleep 30
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerBinary: fakeDocker,
+		DockerImage:  "example/subagent:test",
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	prepErrCh := make(chan error, 1)
+	go func() {
+		_, prepErr := eng.PrepareCommand(context.Background(), RunRequest{
+			Mode:    ModeDispatch,
+			WorkDir: repoDir,
+			Prompt:  "slow docker prepare",
+		})
+		prepErrCh <- prepErr
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(startedMarker); statErr == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, statErr := os.Stat(startedMarker); statErr != nil {
+		t.Fatalf("fake docker inspect did not start in time")
+	}
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !eng.Drain(drainCtx) {
+		t.Fatalf("expected Drain to interrupt blocked Docker prepare and return true")
+	}
+	if prepErr := <-prepErrCh; prepErr == nil {
+		t.Fatalf("expected blocked PrepareCommand to fail after Drain canceled it")
+	}
+}
+
+func TestEngineDrainPropagatesCancelToAsyncPreparedCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	tmpDir := t.TempDir()
+	startedMarker := filepath.Join(tmpDir, "run-started")
+	rmMarker := filepath.Join(tmpDir, "rm-called")
+	fakeDocker := filepath.Join(tmpDir, "fake-docker")
+	script := `#!/bin/sh
+if [ "$1" = "run" ]; then
+  echo started > "` + startedMarker + `"
+  exec sleep 30
+fi
+if [ "$1" = "rm" ]; then
+  echo rm > "` + rmMarker + `"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerBinary: fakeDocker,
+		DockerImage:  "example/subagent:test",
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Use non-cancelable context.Background() to simulate an external BG task where
+	// Engine.Drain() is called without task manager canceling taskCtx first.
+	pc, err := eng.PrepareCommand(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: repoDir,
+		Prompt:  "async review run",
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand: %v", err)
+	}
+	if err := pc.Cmd.Start(); err != nil {
+		pc.Release()
+		t.Fatalf("Cmd.Start: %v", err)
+	}
+	go func() {
+		_ = pc.Cmd.Wait()
+		pc.MarkReaped()
+		pc.Release()
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(startedMarker); statErr == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, statErr := os.Stat(startedMarker); statErr != nil {
+		t.Fatalf("fake docker run did not start in time")
+	}
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !eng.Drain(drainCtx) {
+		t.Fatalf("expected Drain to cancel async PreparedCommand via Cmd.Cancel and return true")
+	}
+	if _, statErr := os.Stat(rmMarker); statErr != nil {
+		t.Fatalf("expected pc.Cancel to invoke docker rm -f on async cancel, marker missing: %v", statErr)
+	}
+}
+
+func TestEngineDrainRespectsContextWhenContainerLockHeld(t *testing.T) {
+	tmpDir := t.TempDir()
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:     true,
+		Runtime:     "docker",
+		DockerImage: "example/subagent:test",
+	}, tmpDir, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	eng.mu.Lock()
+	eng.containers["ws-held"] = &managedContainer{name: "ws-held", repoRoot: tmpDir, running: true}
+	eng.mu.Unlock()
+
+	unlock, err := eng.lockContainers(context.Background())
+	if err != nil {
+		t.Fatalf("lockContainers: %v", err)
+	}
+	defer unlock()
+
+	start := time.Now()
+	drainCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	runsDrained, containersCleaned := eng.DrainDetailed(drainCtx)
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("expected DrainDetailed to respect ctx when container lock is held, took %v", elapsed)
+	}
+	if !runsDrained {
+		t.Fatalf("expected runsDrained=true when no active runs exist")
+	}
+	if containersCleaned {
+		t.Fatalf("expected containersCleaned=false when container lock timed out")
 	}
 }
