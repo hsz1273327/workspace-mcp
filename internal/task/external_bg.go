@@ -46,6 +46,7 @@ type ExternalBGOptions struct {
 	Redact                    func([]byte) []byte
 	RedactMaxLen              int
 	FormatSummary             func([]byte) string
+	BeforeReap                func() // optional: invoked before cmd.Wait() only in unpinned no-WaitBeforeReap fallback
 	OnReaped                  func()
 	OnComplete                func(BGStatus)
 }
@@ -328,6 +329,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		buf:           buf,
 		logFile:       logFile,
 		doneCh:        make(chan struct{}),
+		beforeReap:    opts.BeforeReap,
 		onReaped:      opts.OnReaped,
 		onComplete:    opts.OnComplete,
 	}

@@ -82,6 +82,10 @@ func ReadFileInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) ([]byte, e
 }
 
 func parseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
+	return parseSafeRelSegmentsForOS(rel, denyGit, runtime.GOOS)
+}
+
+func parseSafeRelSegmentsForOS(rel string, denyGit bool, goos string) ([]string, error) {
 	if rel == "" {
 		return nil, fmt.Errorf("safefs: path must not be empty")
 	}
@@ -95,7 +99,7 @@ func parseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
 	}
 	//Why: Never rewrite '\' to '/' on Unix because '\' is a valid filename byte on POSIX;
 	// rejecting it outright prevents cross-platform path confusion and bypass attempts.
-	if runtime.GOOS != "windows" && strings.ContainsRune(rel, '\\') {
+	if goos != "windows" && strings.ContainsRune(rel, '\\') {
 		return nil, fmt.Errorf("safefs: backslash is not permitted in relative path %q", rel)
 	}
 	if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") {
@@ -105,7 +109,7 @@ func parseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
 		return nil, fmt.Errorf("safefs: path %q must not include drive prefix", rel)
 	}
 	var segs []string
-	if runtime.GOOS == "windows" {
+	if goos == "windows" {
 		segs = strings.Split(strings.ReplaceAll(rel, "\\", "/"), "/")
 	} else {
 		segs = strings.Split(rel, "/")
@@ -116,6 +120,12 @@ func parseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
 		}
 		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
 			return nil, fmt.Errorf("safefs: ambiguous trailing dot or space in segment %q", seg)
+		}
+		//Why: On Windows, NTFS interprets ':' inside a path segment as an Alternate Data
+		// Stream (ADS) specifier (e.g. ".git:stream", "file.txt:stream"), bypassing
+		// segment-name checks such as DenyGitMetadata and regular-file semantics.
+		if goos == "windows" && strings.ContainsRune(seg, ':') {
+			return nil, fmt.Errorf("safefs: colon is not permitted in Windows path segment %q", seg)
 		}
 	}
 	return segs, nil

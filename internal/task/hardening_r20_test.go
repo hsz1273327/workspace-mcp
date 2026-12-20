@@ -1,0 +1,84 @@
+package task
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+func TestWatchBGTaskUnpinnedFallbackInvokesBeforeReapBeforeWaitR20(t *testing.T) {
+	origPin := pinProcessGroupFn
+	origWait := waitBeforeReapFn
+	pinProcessGroupFn = func(*exec.Cmd) *procutil.ProcessGroupPin { return nil }
+	waitBeforeReapFn = func(*exec.Cmd) bool { return false }
+	t.Cleanup(func() {
+		pinProcessGroupFn = origPin
+		waitBeforeReapFn = origWait
+	})
+
+	wsRoot := t.TempDir()
+	proj := "github.com/org/r20"
+	repoDir := filepath.Join(wsRoot, filepath.FromSlash(proj))
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{proj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 4096, nil), Limits{})
+	defer mgr.Shutdown()
+
+	var beforeCalls atomic.Int32
+	var reapedCalls atomic.Int32
+	var orderOK atomic.Bool
+
+	info, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "rev",
+		Kind:         BGTaskKindExternal,
+		Project:      proj,
+		RepoRoot:     repoDir,
+		WorkDir:      repoDir,
+		CommandLabel: "r20-before-reap",
+		Timeout:      5 * time.Second,
+		Prepare: func(_ context.Context) (*exec.Cmd, func(), error) {
+			cmd := exec.Command("sh", "-c", "sleep 0.05")
+			cmd.Dir = repoDir
+			procutil.ConfigureManagedProcessGroup(cmd)
+			return cmd, func() {}, nil
+		},
+		BeforeReap: func() {
+			beforeCalls.Add(1)
+			if reapedCalls.Load() == 0 {
+				orderOK.Store(true)
+			}
+		},
+		OnReaped: func() {
+			reapedCalls.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartExternalBG: %v", err)
+	}
+
+	if _, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, 5*time.Second); err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	if got := beforeCalls.Load(); got != 1 {
+		t.Fatalf("expected BeforeReap called once in unpinned fallback, got %d", got)
+	}
+	if got := reapedCalls.Load(); got != 1 {
+		t.Fatalf("expected OnReaped called once after Wait, got %d", got)
+	}
+	if !orderOK.Load() {
+		t.Fatal("expected BeforeReap to execute before OnReaped")
+	}
+}

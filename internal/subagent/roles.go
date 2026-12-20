@@ -452,6 +452,12 @@ type skippedDirBudget struct {
 }
 
 func hashSkippedDirTree(root *os.Root, repoRoot, relDir string, budget *skippedDirBudget) ([32]byte, error) {
+	return hashSkippedDirTreeWithNestedGit(root, repoRoot, relDir, budget, nil)
+}
+
+// hashSkippedDirTreeWithNestedGit hashes a skipped dependency subtree while splitting out
+// any nested .git metadata entries into nestedGit so writable globs like vendor/** cannot mask them.
+func hashSkippedDirTreeWithNestedGit(root *os.Root, repoRoot, relDir string, budget *skippedDirBudget, nestedGit map[string][32]byte) ([32]byte, error) {
 	var zero [32]byte
 	if budget == nil {
 		budget = &skippedDirBudget{}
@@ -484,6 +490,55 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string, budget *skippedD
 			// .git/objects/info/alternates is tracked individually with full content
 			// rollback in snap.files; exclude it from the skipped-dir digest so restoring it doesn't flag .git/objects.
 			if child == ".git/objects/info/alternates" {
+				continue
+			}
+			//Why: Never allow a permitted dependency tree (e.g. writable_paths: ["vendor/**"])
+			// to absorb edits to nested .git metadata; track nested .git entries separately so
+			// EnforceWritePolicy always rejects them via hasGitMetadataSegment.
+			if nestedGit != nil && !strings.EqualFold(relDir, ".git/objects") && strings.EqualFold(e.Name(), ".git") {
+				if e.Type()&fs.ModeSymlink != 0 {
+					target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(child)))
+					nestedGit[child] = sha256.Sum256([]byte("L:" + target))
+					continue
+				}
+				if e.IsDir() {
+					gitDigest, gitErr := hashSkippedDirTreeWithNestedGit(root, repoRoot, child, budget, nil)
+					if gitErr != nil {
+						return gitErr
+					}
+					nestedGit[child] = gitDigest
+					continue
+				}
+				gitH := sha256.New()
+				_, _ = fmt.Fprintf(gitH, "%s\x00%s\x00", child, e.Type().String())
+				if info, statErr := e.Info(); statErr == nil {
+					_, _ = fmt.Fprintf(gitH, "F:%o:%d:%d\x00", info.Mode(), info.Size(), info.ModTime().UnixNano())
+					if info.Mode().IsRegular() {
+						if budget.files >= maxSkippedDirContentFiles || budget.bytes+info.Size() > maxSkippedDirContentBytes {
+							return fmt.Errorf(
+								"skipped directory %q exceeds content-hash snapshot budget (%d files / %d bytes); refusing metadata-only verification",
+								relDir, maxSkippedDirContentFiles, maxSkippedDirContentBytes,
+							)
+						}
+						f, openErr := root.Open(child)
+						if openErr != nil {
+							return fmt.Errorf("hash skipped file %q: %w", child, openErr)
+						}
+						n, copyErr := io.Copy(gitH, io.LimitReader(f, info.Size()+1))
+						_ = f.Close()
+						if copyErr != nil {
+							return fmt.Errorf("read skipped file %q: %w", child, copyErr)
+						}
+						if n > info.Size() || budget.bytes+n > maxSkippedDirContentBytes {
+							return fmt.Errorf("skipped file %q exceeded expected size/budget during hashing", child)
+						}
+						budget.bytes += n
+						budget.files++
+					}
+				}
+				var gitSum [32]byte
+				copy(gitSum[:], gitH.Sum(nil))
+				nestedGit[child] = gitSum
 				continue
 			}
 			_, _ = fmt.Fprintf(h, "%s\x00%s\x00", child, e.Type().String())
@@ -586,7 +641,7 @@ func walkRootFiles(root *os.Root, safeRoot *security.SafeRoot, repoRoot, relDir 
 				if strings.EqualFold(rel, ".git") {
 					continue
 				}
-				digest, digestErr := hashSkippedDirTree(root, repoRoot, rel, skippedBudget)
+				digest, digestErr := hashSkippedDirTreeWithNestedGit(root, repoRoot, rel, skippedBudget, skippedDirs)
 				if digestErr != nil {
 					return digestErr
 				}
@@ -712,15 +767,36 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		}
 	}
 
-	// 1b. Check created non-regular files (FIFOs, sockets, devices) unconditionally as violations.
-	for rel := range after.other {
-		if _, existed := snap.other[rel]; existed {
+	// 1b. Check created, modified, or deleted non-regular files (FIFOs, sockets, devices).
+	//Why: Newly created non-regular entries are unconditionally violations; deletions or
+	// mode/type changes of baseline non-regular entries outside writable_paths must also
+	// be recorded as violations and fail closed in UnrestoredPaths.
+	for rel, curMode := range after.other {
+		origMode, existed := snap.other[rel]
+		if !existed {
+			recordViolation(rel)
+			if rmErr := root.Remove(rel); rmErr == nil {
+				recordRollback(rel)
+			}
+			continue
+		}
+		if curMode != origMode {
+			if isPermitted(rel) {
+				audit.AllowedChanges = append(audit.AllowedChanges, rel)
+				continue
+			}
+			recordViolation(rel)
+		}
+	}
+	for rel := range snap.other {
+		if _, stillExists := after.other[rel]; stillExists {
+			continue
+		}
+		if isPermitted(rel) {
+			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
 		recordViolation(rel)
-		if rmErr := root.Remove(rel); rmErr == nil {
-			recordRollback(rel)
-		}
 	}
 
 	// 2. Check created or modified regular files.
@@ -791,7 +867,11 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			continue
 		}
 		recordViolation(rel)
-		if rmErr := removeDirTreeInRoot(root, rel); rmErr == nil {
+		if info, lerr := root.Lstat(rel); lerr == nil && (info.Mode()&fs.ModeSymlink != 0 || !info.IsDir()) {
+			if rmErr := root.Remove(rel); rmErr == nil {
+				recordRollback(rel)
+			}
+		} else if rmErr := removeDirTreeInRoot(root, rel); rmErr == nil {
 			recordRollback(rel)
 		}
 	}

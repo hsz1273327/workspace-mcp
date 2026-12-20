@@ -28,7 +28,9 @@ func OpenSafeRoot(dir string) (*SafeRoot, error) {
 		return nil, fmt.Errorf("safefs: root directory must not be empty")
 	}
 	cleanDir := filepath.Clean(dir)
-	fd, err := unix.Open(cleanDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	//Why: Include O_NOFOLLOW so OpenSafeRoot fails closed if the root directory itself
+	// was swapped to a symlink between path validation and opening.
+	fd, err := unix.Open(cleanDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, fmt.Errorf("safefs: open root %q: %w", cleanDir, err)
 	}

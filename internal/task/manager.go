@@ -160,6 +160,7 @@ type bgTask struct {
 	doneCh        chan struct{}
 	customCancel  func()
 	formatSummary func([]byte) string
+	beforeReap    func()
 	onReaped      func()
 	onComplete    func(BGStatus)
 	flushFn       func()
@@ -1661,10 +1662,16 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			} else {
 				//Why: Neither pidfd nor WaitBeforeReap is available; fail closed by
 				// marking bt.reaped before cmd.Wait() so KillBG/ctx.Done falls back
-				// to cmd.Process.Kill() instead of racing raw kill(-pid) with reap.
+				// to cmd.Process.Kill() instead of racing raw kill(-pid) with reap,
+				// and notify beforeReap so external guards (e.g. PreparedCommand) also
+				// suppress raw kill(-pid) in customCancel() before cmd.Wait() begins.
 				bt.mu.Lock()
 				bt.reaped = true
+				beforeReap := bt.beforeReap
 				bt.mu.Unlock()
+				if beforeReap != nil {
+					beforeReap()
+				}
 			}
 		}
 		err := bt.cmd.Wait()
