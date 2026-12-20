@@ -15,9 +15,10 @@ import (
 
 // Package-level hooks overridable in tests to exercise unpinned and WaitBeforeReap paths.
 var (
-	pinProcessGroupInWaitFn = PinProcessGroup
-	waitBeforeReapInWaitFn  = WaitBeforeReap
-	processKillFallbackFn   = func(cmd *exec.Cmd) error { return cmd.Process.Kill() }
+	pinProcessGroupInWaitFn      = PinProcessGroup
+	waitBeforeReapInWaitFn       = WaitBeforeReap
+	osProcessKillSafeAfterReapFn = OSProcessKillSafeAfterReap
+	processKillFallbackFn        = func(cmd *exec.Cmd) error { return cmd.Process.Kill() }
 )
 
 // OSProcessKillSafeAfterReap reports whether Go's os.Process.Kill() is guaranteed
@@ -195,10 +196,18 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 				// after MarkReaped() blocks subsequent raw PGID signaling.
 				KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
 				leaderExited.Store(true)
+				reaped.MarkReaped()
+			} else if osProcessKillSafeAfterReapFn() {
+				//Why: Neither pidfd nor WaitBeforeReap is available, but this OS guarantees
+				// race-free os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE /
+				// Linux waitid). Mark reaped BEFORE cmd.Wait() so cancellation falls back to
+				// cmd.Process.Kill() instead of racing raw kill(-pid) with kernel reap.
+				reaped.MarkReaped()
 			}
-			//Why: Mark reaped BEFORE cmd.Wait() so concurrent cancellation never sends
-			// raw kill(-pid) across a kernel reap boundary.
-			reaped.MarkReaped()
+			//Why: When WaitBeforeReap fails on platforms without race-free post-reap
+			// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
+			// leave reaped unmarked until cmd.Wait() returns so cancellation can still
+			// terminate a live process instead of hanging indefinitely on <-waitDone.
 		}
 		err := cmd.Wait()
 		reaped.MarkReaped()
@@ -229,7 +238,7 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 					// guarantees race-free os.Process.Kill (Windows HANDLE / Linux waitid).
 					if !reaped.DoIfNotReaped(func() {
 						KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
-					}) && !leaderExited.Load() && OSProcessKillSafeAfterReap() && cmd.Process != nil {
+					}) && !leaderExited.Load() && osProcessKillSafeAfterReapFn() && cmd.Process != nil {
 						_ = processKillFallbackFn(cmd)
 					}
 				}

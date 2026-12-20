@@ -866,10 +866,17 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 				// zombie before MarkReaped() + cmd.Wait() reaps it.
 				prep.Cancel()
 				leaderExited.Store(true)
+				prep.MarkReaped()
+			} else if procutil.OSProcessKillSafeAfterReap() {
+				//Why: When WaitBeforeReap is unavailable on platforms with race-free
+				// os.Process.Kill() (Windows HANDLE / Linux waitid), mark reaped before
+				// cmd.Wait() so cancellation falls back to cmd.Process.Kill() safely.
+				prep.MarkReaped()
 			}
-			//Why: Also mark reaped before cmd.Wait() if WaitBeforeReap returned false
-			// so concurrent cancellation never issues raw kill(-pid) across a reap.
-			prep.MarkReaped()
+			//Why: On platforms without WaitBeforeReap and without race-free post-reap
+			// os.Process.Kill() (e.g. Darwin/BSD kqueue failure or Solaris/AIX), leave
+			// prep unmarked until cmd.Wait() returns so execCtx.Done() can still kill
+			// a live child via prep.Cancel() instead of hanging until natural exit.
 		}
 		err := cmd.Wait()
 		prep.MarkReaped()

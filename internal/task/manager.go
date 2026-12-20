@@ -1650,24 +1650,30 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if !pinned {
 			if waitBeforeReapFn(bt.cmd) {
 				//Why: Without a pidfd pin, the leader is still an un-reaped zombie whose
-				// PID/PGID cannot be reused yet. Unconditionally quiesce any lingering
-				// same-PGID descendants and consume the sync.Once-wrapped customCancel
-				// while still un-reaped so a concurrent KillBG/taskCtx.Done() cannot
-				// invoke customCancel() between cmd.Wait() reaping and fireOnReaped().
+				// PID/PGID cannot be reused yet. Quiesce any lingering same-PGID descendants,
+				// invoke customCancel while still un-reaped, and then invoke beforeReap
+				// (e.g. PreparedCommand.MarkReaped) BEFORE cmd.Wait() so a concurrent
+				// KillBG/taskCtx.Done() invoking a non-Once customCancel after cmd.Wait()
+				// starts cannot send raw kill(-pid) to a recycled PGID.
 				bt.mu.Lock()
 				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
 				bt.leaderExited = true
 				bt.reaped = true
+				beforeReap := bt.beforeReap
 				bt.mu.Unlock()
 				if bt.customCancel != nil {
 					bt.customCancel()
 				}
-			} else {
-				//Why: Neither pidfd nor WaitBeforeReap is available; fail closed by
-				// marking bt.reaped before cmd.Wait() so KillBG/ctx.Done falls back
-				// to cmd.Process.Kill() instead of racing raw kill(-pid) with reap,
-				// and notify beforeReap so external guards (e.g. PreparedCommand) also
-				// suppress raw kill(-pid) in customCancel() before cmd.Wait() begins.
+				if beforeReap != nil {
+					beforeReap()
+				}
+			} else if procutil.OSProcessKillSafeAfterReap() {
+				//Why: Neither pidfd nor WaitBeforeReap is available, but this OS guarantees
+				// race-free os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE /
+				// Linux waitid). Mark bt.reaped before cmd.Wait() so KillBG/ctx.Done falls back
+				// to cmd.Process.Kill() instead of racing raw kill(-pid) with reap, and notify
+				// beforeReap so external guards (e.g. PreparedCommand) also suppress raw
+				// kill(-pid) in customCancel() before cmd.Wait() begins.
 				bt.mu.Lock()
 				bt.reaped = true
 				beforeReap := bt.beforeReap
@@ -1676,6 +1682,10 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 					beforeReap()
 				}
 			}
+			//Why: When WaitBeforeReap fails on platforms without race-free post-reap
+			// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
+			// leave bt.reaped unmarked until cmd.Wait() returns so cancellation/KillBG can
+			// still terminate a live process instead of hanging indefinitely on <-waitDone.
 		}
 		err := bt.cmd.Wait()
 		fireOnReaped()
