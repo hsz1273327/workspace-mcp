@@ -366,11 +366,18 @@ func TestGitWorkflowStatusRejectsBackground(t *testing.T) {
 			"background": true,
 		},
 	})
-	if err == nil && (res == nil || !res.IsError) {
-		t.Fatalf("expected git_workflow(action=status, background=true) to fail closed, got res=%+v", res)
+	if err != nil {
+		t.Fatalf("expected tool-level error result, got transport error: %v", err)
 	}
-	if res != nil && len(res.Content) > 0 && !strings.Contains(res.Content[0].(*sdkmcp.TextContent).Text, "background=true is only supported for clone, fetch, and pull") {
-		t.Fatalf("unexpected error text for status+background: %s", res.Content[0].(*sdkmcp.TextContent).Text)
+	if res == nil || !res.IsError || len(res.Content) == 0 {
+		t.Fatalf("expected git_workflow(action=status, background=true) to return tool error, got res=%+v", res)
+	}
+	tc, ok := res.Content[0].(*sdkmcp.TextContent)
+	if !ok {
+		t.Fatalf("expected TextContent in error result, got %T", res.Content[0])
+	}
+	if !strings.Contains(tc.Text, "background=true is only supported for clone, fetch, and pull") {
+		t.Fatalf("unexpected error text for status+background: %s", tc.Text)
 	}
 }
 

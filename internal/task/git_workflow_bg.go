@@ -71,8 +71,15 @@ func (m *Manager) prepareControlGitExec(project, repoRoot, resolvedDir string, a
 	return finalArgs, cmdEnv, creds, nil
 }
 
+func formatActiveGitWriteError(existing, project string) error {
+	if existing == "pending" {
+		return fmt.Errorf("a background git operation is starting for %q", project)
+	}
+	return fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
+}
+
 // acquireSyncGitWriteLock acquires the per-repository write semaphore for a synchronous
-// write-gated git_workflow action, failing fast if a background git operation is already
+// write-gated git_workflow or repo-write action, failing fast if a background git operation is already
 // active on repoRoot so callers do not stall behind a long-running fetch/pull.
 func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project string) (func(), error) {
 	if repoRoot == "" {
@@ -81,7 +88,7 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	m.mu.Lock()
 	if existing := m.activeGitWrite[repoRoot]; existing != "" {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
+		return nil, formatActiveGitWriteError(existing, project)
 	}
 	m.mu.Unlock()
 
@@ -98,7 +105,7 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	if existing := m.activeGitWrite[repoRoot]; existing != "" {
 		m.mu.Unlock()
 		<-sem
-		return nil, fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
+		return nil, formatActiveGitWriteError(existing, project)
 	}
 	m.mu.Unlock()
 
@@ -125,7 +132,7 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 		existing := m.activeGitWrite[repoRoot]
 		m.mu.Unlock()
 		if existing != "" {
-			return nil, fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
+			return nil, formatActiveGitWriteError(existing, project)
 		}
 		return nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
 	}
@@ -179,7 +186,7 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 					return fmt.Errorf("cannot start background git %s while a role-scoped subagent dispatch is active for %q", action, project)
 				}
 				if existing := m.activeGitWrite[repoRoot]; existing != "" && existing != ownerID {
-					return fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
+					return formatActiveGitWriteError(existing, project)
 				}
 				return nil
 			})

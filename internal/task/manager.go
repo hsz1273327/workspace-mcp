@@ -711,22 +711,20 @@ func (m *Manager) BeginRepoWriteActivityContext(ctx context.Context, rawPath str
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
 	//Why: Serialize concurrent repo writers (apply_patch, shared_assets import) per
 	// repository so overlapping stage/commit/rollback cycles cannot clobber each other.
-	sem := m.repoWriteLock(repoRoot)
-	select {
-	case sem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, fmt.Errorf("begin repo write activity for %q: %w", proj, ctx.Err())
+	releaseLock, err := m.acquireSyncGitWriteLock(ctx, repoRoot, proj)
+	if err != nil {
+		return nil, fmt.Errorf("begin repo write activity for %q: %w", proj, err)
 	}
 	releaseSync, err := m.beginSyncActivity(repoRoot)
 	if err != nil {
-		<-sem
+		releaseLock()
 		return nil, err
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			releaseSync()
-			<-sem
+			releaseLock()
 		})
 	}, nil
 }

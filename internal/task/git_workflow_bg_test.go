@@ -160,7 +160,11 @@ func TestGitWorkflowBackgroundFetchPullAndSecretRedaction(t *testing.T) {
 	}
 
 	// 3. Synchronous git_workflow result must populate RuntimeMode (and LogPath when truncated) for parity.
-	bigOutputScript := "#!/bin/sh\nawk 'BEGIN { for (i=0; i<200; i++) printf \"0123456789abcdef0123456789abcdef\\n\" }'\nexit 0\n"
+	bigPayload := filepath.Join(fakeBin, "big_output.txt")
+	if err := os.WriteFile(bigPayload, []byte(strings.Repeat("0123456789abcdef0123456789abcdef\n", 200)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bigOutputScript := "#!/bin/sh\ncat \"" + bigPayload + "\"\nexit 0\n"
 	if err := os.WriteFile(fakeGit, []byte(bigOutputScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +248,15 @@ sleep 30
 		WorkDir: proj,
 	}); err == nil || !strings.Contains(err.Error(), first.TaskID) {
 		t.Fatalf("expected concurrent sync fetch to fail fast citing %s, got: %v", first.TaskID, err)
+	}
+
+	// Concurrent repo-write callers (apply_patch, shared_assets import, review prepare)
+	// must also fail fast instead of stalling behind the background fetch.
+	if releaseRepoWrite, err := mgr.BeginRepoWriteActivityContext(context.Background(), proj); err == nil || !strings.Contains(err.Error(), first.TaskID) {
+		if releaseRepoWrite != nil {
+			releaseRepoWrite()
+		}
+		t.Fatalf("expected BeginRepoWriteActivityContext to fail fast citing %s, got: %v", first.TaskID, err)
 	}
 
 	// Read-only git_workflow actions remain unblocked during background fetch.
