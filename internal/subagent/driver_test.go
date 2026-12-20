@@ -2,6 +2,8 @@ package subagent
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -774,11 +776,10 @@ func TestEnginePreparedCommandCancelPreservesCleanExit(t *testing.T) {
 		t.Fatalf("mkdir repoDir: %v", err)
 	}
 	tmpDir := t.TempDir()
-	doneMarker := filepath.Join(tmpDir, "exited")
 	fakeDocker := filepath.Join(tmpDir, "fake-docker")
 	script := `#!/bin/sh
 if [ "$1" = "run" ]; then
-  echo done > "` + doneMarker + `"
+  echo done
   exit 0
 fi
 exit 0
@@ -809,19 +810,33 @@ exit 0
 	}
 	defer pc.Release()
 
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() { _ = stdoutR.Close() }()
+	pc.Cmd.Stdout = stdoutW
+
 	if err := pc.Cmd.Start(); err != nil {
+		_ = stdoutW.Close()
 		t.Fatalf("Cmd.Start: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, statErr := os.Stat(doneMarker); statErr == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	_ = stdoutW.Close()
+	// Wait deterministically for the child to close stdout upon process exit,
+	// and on Linux confirm the process has transitioned to zombie state before canceling ctx.
+	if _, err := io.ReadAll(stdoutR); err != nil {
+		t.Fatalf("read child stdout: %v", err)
 	}
-	// Give the short-lived shell process a moment to exit cleanly before canceling ctx,
-	// simulating a clean exit-0 racing deadline/context cancellation before cmd.Wait().
-	time.Sleep(50 * time.Millisecond)
+	if runtime.GOOS == "linux" && pc.Cmd.Process != nil {
+		statPath := fmt.Sprintf("/proc/%d/stat", pc.Cmd.Process.Pid)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if data, readErr := os.ReadFile(statPath); readErr == nil && strings.Contains(string(data), ") Z ") {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	cancel()
 	time.Sleep(50 * time.Millisecond)
 
@@ -829,5 +844,62 @@ exit 0
 	pc.MarkReaped()
 	if waitErr != nil {
 		t.Fatalf("expected clean exit-0 to remain nil even when ctx canceled before Wait, got: %v", waitErr)
+	}
+}
+
+func TestEngineDrainDetailedCtxExpiryRechecksActiveCount(t *testing.T) {
+	wsRoot := t.TempDir()
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled: true,
+		Runtime: "direct",
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Case 1: Active run unregisters synchronously during CancelActiveRuns;
+	// even with an already-canceled ctx, DrainDetailed must report runsDrained=true.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	var unregFast func()
+	unregFast, err = eng.registerActiveRun(func() {
+		if unregFast != nil {
+			unregFast()
+		}
+	})
+	if err != nil {
+		t.Fatalf("registerActiveRun(fast): %v", err)
+	}
+	runsDrained, containersCleaned := eng.DrainDetailed(canceledCtx)
+	if !runsDrained || !containersCleaned {
+		t.Fatalf("expected fast-path drain with 0 active runs to report (true, true), got (%v, %v)", runsDrained, containersCleaned)
+	}
+
+	// Case 2: Exercise the ctx.Done() re-check branch deterministically when activeCount
+	// drops to 0 right as ctx expires before activeWG.Wait() unblocks.
+	eng2, err := NewEngine(config.SubagentConfig{
+		Enabled: true,
+		Runtime: "direct",
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine(eng2): %v", err)
+	}
+	eng2.activeWG.Add(1) // hold activeWG so select must take <-ctx.Done()
+	defer eng2.activeWG.Done()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	unreg, err := eng2.registerActiveRun(func() {})
+	if err != nil {
+		t.Fatalf("registerActiveRun(recheck): %v", err)
+	}
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		unreg()
+	}()
+
+	runsDrained, containersCleaned = eng2.DrainDetailed(ctx)
+	if !runsDrained || !containersCleaned {
+		t.Fatalf("expected ctx.Done() re-check with activeRunCount==0 to report (true, true), got (%v, %v)", runsDrained, containersCleaned)
 	}
 }
