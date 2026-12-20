@@ -457,3 +457,28 @@ func TestExtractCommitMessageUnreadableSourceCannotFallBackToTemplate(t *testing
 		t.Fatalf("expected `git commit -a` to fail closed when git diff --name-only fails")
 	}
 }
+
+func TestCheckTopRelativeMarkdownLinksRejectsAbsoluteAndStripsQuery(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "docs", "README.md"), []byte("# nested\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "docs", "guide.md"), []byte("[abs](/README.md) [q](README.md?plain=1#top)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := security.OpenSafeRoot(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	broken, err := checkTopRelativeMarkdownLinks(&rootDocSource{root: root}, "docs/guide.md")
+	if err != nil {
+		t.Fatalf("checkTopRelativeMarkdownLinks: %v", err)
+	}
+	if len(broken) != 1 || broken[0] != "/README.md" {
+		t.Fatalf("expected only /README.md to be flagged broken, got %v", broken)
+	}
+}

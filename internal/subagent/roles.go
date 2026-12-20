@@ -331,14 +331,23 @@ func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInf
 
 func captureGitMetadataSnapshot(root *os.Root, safeRoot *security.SafeRoot, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
 	gitInfo, err := root.Lstat(".git")
-	if err != nil || !gitInfo.IsDir() {
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat .git for snapshot: %w", err)
+	}
+	if !gitInfo.IsDir() {
 		return nil
 	}
 
 	captureSingle := func(rel string) error {
 		info, err := root.Lstat(rel)
 		if err != nil {
-			return nil
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("stat git metadata %q: %w", rel, err)
 		}
 		if checkCap != nil {
 			if err := checkCap(); err != nil {
@@ -371,12 +380,12 @@ func captureGitMetadataSnapshot(root *os.Root, safeRoot *security.SafeRoot, repo
 	walkGitSubtree = func(relDir string) error {
 		d, err := root.Open(relDir)
 		if err != nil {
-			return nil
+			return fmt.Errorf("open git metadata dir %q: %w", relDir, err)
 		}
 		entries, rdErr := d.ReadDir(-1)
 		_ = d.Close()
 		if rdErr != nil {
-			return nil
+			return fmt.Errorf("read git metadata dir %q: %w", relDir, rdErr)
 		}
 		for _, e := range entries {
 			child := relDir + "/" + e.Name()
@@ -760,11 +769,24 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 
 	// 3b. Remove newly created skipped dependency subtrees (e.g. rogue/node_modules)
 	// BEFORE removing newly created parent directories so parent removal does not fail ENOTEMPTY.
+	//Why: Skipped dependency trees are tracked by whole-subtree digest rather than
+	// per-file snapshots. Fail closed whenever any non-synthetic denied glob overlaps
+	// the subtree so nested denied_paths (e.g. vendor/secret/**) cannot be bypassed.
+	skippedOverlapDenied := filterSyntheticGitDeniedGlobs(deniedGlobs)
+	isSkippedDirPermitted := func(rel string) bool {
+		if !isPermitted(rel) {
+			return false
+		}
+		if len(skippedOverlapDenied) > 0 && overlapsRoleAnyGlob(rel+"/**", skippedOverlapDenied) {
+			return false
+		}
+		return true
+	}
 	for rel := range after.skippedDirs {
 		if _, existed := snap.skippedDirs[rel]; existed {
 			continue
 		}
-		if isPermitted(rel) {
+		if isSkippedDirPermitted(rel) {
 			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
@@ -908,7 +930,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		if origDigest == afterDigest {
 			continue
 		}
-		if isPermitted(rel) {
+		if isSkippedDirPermitted(rel) {
 			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
@@ -918,7 +940,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		if _, stillExists := after.skippedDirs[rel]; stillExists {
 			continue
 		}
-		if isPermitted(rel) {
+		if isSkippedDirPermitted(rel) {
 			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
@@ -1079,19 +1101,7 @@ func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs 
 		realRepoRoot = filepath.Clean(realRepoRoot)
 	}
 	repoPrefix := realRepoRoot + string(filepath.Separator)
-	//Why: ResolveRolePolicy always appends synthetic "**/.git" and "**/.git/**"
-	// patterns to DeniedPaths, which syntactically overlap every "<dir>/**" subtree.
-	// Filter only those two synthetic wildcards from the subtree-overlap check (matching
-	// overrideDenied in ResolveRolePolicy), while keeping ".git", ".git/**", and all
-	// role-configured denied globs active.
-	overlapDenied := make([]string, 0, len(deniedGlobs))
-	for _, dg := range deniedGlobs {
-		norm := strings.Trim(filepath.ToSlash(strings.TrimSpace(dg)), "/")
-		if norm == "**/.git" || norm == "**/.git/**" {
-			continue
-		}
-		overlapDenied = append(overlapDenied, dg)
-	}
+	overlapDenied := filterSyntheticGitDeniedGlobs(deniedGlobs)
 	seen := make(map[string]struct{})
 	var dirs []string
 	for _, raw := range writableGlobs {
@@ -1257,6 +1267,22 @@ func matchesRoleAnyGlob(relPath string, globs []string) bool {
 // matched by any glob in denied.
 func overlapsRoleAnyGlob(pattern string, denied []string) bool {
 	return security.OverlapsAnyGlob(pattern, denied)
+}
+
+// filterSyntheticGitDeniedGlobs drops only the two synthetic wildcard patterns
+// ("**/.git" and "**/.git/**") injected by ResolveRolePolicy, which syntactically
+// overlap every "<dir>/**" subtree, while preserving ".git", ".git/**", and all
+// role-configured denied globs.
+func filterSyntheticGitDeniedGlobs(deniedGlobs []string) []string {
+	out := make([]string, 0, len(deniedGlobs))
+	for _, dg := range deniedGlobs {
+		norm := strings.Trim(filepath.ToSlash(strings.TrimSpace(dg)), "/")
+		if norm == "**/.git" || norm == "**/.git/**" {
+			continue
+		}
+		out = append(out, dg)
+	}
+	return out
 }
 
 // recoverBaselineOnSnapshotError performs a fail-closed emergency rollback from the

@@ -128,17 +128,18 @@ func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
 }
 
 // ConfigureManagedProcessGroup configures cmd's process group and WaitDelay like
-// ConfigureProcessGroup, then clears cmd.Cancel so callers waiting via WaitWithContext
-// or manual ReapGuard-protected KillProcessGroup own cancellation exclusively without
-// racing against os/exec's internal watchCtx leader-only kill.
+// ConfigureProcessGroup, then clears cmd.Cancel so os/exec does not invoke an immediate
+// cancel callback on ctx cancellation ahead of callers waiting via WaitWithContext or
+// manual ReapGuard-protected KillProcessGroupOrProcess. WaitDelay remains set as a
+// bounded I/O drain safeguard.
 func ConfigureManagedProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
 	}
 	ConfigureProcessGroup(cmd)
-	//Why: Clearing cmd.Cancel before cmd.Start disables os/exec's watchCtx leader-only
-	// kill goroutine so WaitWithContext/watchBGTask is the sole cancellation owner and
-	// tears down the entire process group (-pid) under ReapGuard before the leader reaps.
+	//Why: Clearing cmd.Cancel before cmd.Start prevents os/exec's immediate ctx-cancel
+	// callback from racing ahead of WaitWithContext/watchBGTask's full process-group
+	// teardown (-pid) under ReapGuard, while keeping WaitDelay for bounded I/O draining.
 	cmd.Cancel = nil
 }
 

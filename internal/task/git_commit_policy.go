@@ -830,11 +830,20 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 				strings.HasPrefix(rawTarget, "#") {
 				continue
 			}
-			// Strip optional #fragment
+			// Strip optional #fragment and ?query before checking suffix/path.
 			if hashIdx := strings.IndexByte(rawTarget, '#'); hashIdx >= 0 {
 				rawTarget = rawTarget[:hashIdx]
 			}
+			if queryIdx := strings.IndexByte(rawTarget, '?'); queryIdx >= 0 {
+				rawTarget = rawTarget[:queryIdx]
+			}
 			if !strings.HasSuffix(strings.ToLower(rawTarget), ".md") {
+				continue
+			}
+			//Why: Reject root-absolute markdown links before path.Join(dir, rawTarget)
+			// because path.Join("docs", "/README.md") silently resolves to "docs/README.md".
+			if strings.HasPrefix(rawTarget, "/") {
+				broken = append(broken, rawTarget)
 				continue
 			}
 			var resolved string

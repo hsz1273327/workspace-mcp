@@ -436,3 +436,44 @@ func TestDeriveLandlockRWDirsWithDeniedExcludesEnclosingDirAndLeadingWildcard(t 
 		t.Fatalf("unexpected non-overlapping RW dirs: %v", dirs)
 	}
 }
+
+func TestEnforceWritePolicySkippedDirDeniedSubtreeAndUnreadableGitDir(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "vendor", "secret"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(repo, "vendor", "secret", "key.txt")
+	if err := os.WriteFile(secretFile, []byte("orig"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	if err := os.WriteFile(secretFile, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	audit, enforceErr := EnforceWritePolicy(snap, repo, []string{"vendor/**"}, []string{"vendor/secret/**"})
+	if enforceErr == nil || audit == nil || !audit.PolicyViolation {
+		t.Fatalf("expected PolicyViolation and fail-closed error for denied subtree under skipped dir, got err=%v audit=%+v", enforceErr, audit)
+	}
+
+	// Baseline capture must fail closed when a .git subdirectory is unreadable (non-root).
+	if os.Geteuid() == 0 {
+		return
+	}
+	gitRepo := t.TempDir()
+	hooksDir := filepath.Join(gitRepo, ".git", "hooks")
+	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hooksDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(hooksDir, 0o755)
+	})
+	if _, err := CaptureWorkspaceSnapshot(gitRepo); err == nil {
+		t.Fatalf("expected CaptureWorkspaceSnapshot to fail closed on unreadable .git/hooks")
+	}
+}
