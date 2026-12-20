@@ -1,0 +1,258 @@
+package task
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+// prepareControlGitExec validates .git/config and remote ownership, constructs SafeGitArgs +
+// safe.directory + no-ext-diff arguments, scopes control-plane credentials to the verified
+// target host, and returns a non-interactive environment. Both synchronous execControlCLI
+// and asynchronous startGitWorkflowBG share this single helper so security invariants never drift.
+func (m *Manager) prepareControlGitExec(project, repoRoot, resolvedDir string, args []string, checkRemotes bool) (finalArgs []string, cmdEnv []string, creds *ControlCredentials, err error) {
+	if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
+		return nil, nil, nil, err
+	}
+	effectiveArgs := make([]string, 0, len(args)+20)
+	effectiveArgs = append(effectiveArgs, security.SafeGitArgs(security.IsReadOnlyGitSubcommand(args))...)
+	effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+resolvedDir)
+	if repoRoot != resolvedDir {
+		effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+repoRoot)
+	}
+	effectiveArgs = append(effectiveArgs, security.InjectNoExtDiff(args)...)
+
+	creds = m.controlCredentials()
+	cmdCreds := creds
+	var targetHost string
+	//Why: Validate configured .git/config remotes for all remote git calls so a tampered
+	// origin URL can never redirect control-plane credentials to another repository.
+	if checkRemotes {
+		if err := validateRepoRemotesMatchProject(resolvedDir, project, creds); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	//Why: Pass resolvedDir (not repoRoot) so credential host scoping inspects the exact
+	// same gitdir/worktree/nested-repo config set validated by ValidateRepoGitConfig.
+	resolvedHost, allowCreds := resolveGitCredentialHost(resolvedDir, project, args, creds)
+	if !allowCreds {
+		slog.Warn("suppressing control-plane git credentials due to untrusted or unparseable remote/pushurl host",
+			"project", project,
+			"repo_root", repoRoot,
+			"work_dir", resolvedDir,
+		)
+		cmdCreds = nil
+		targetHost = ""
+	} else {
+		targetHost = resolvedHost
+	}
+
+	cmdEnv, finalArgs = m.output.FilterEnv(os.Environ()), effectiveArgs
+	if cmdCreds != nil {
+		cmdEnv, finalArgs = cmdCreds.PrepareCommandForHost("git", targetHost, cmdEnv, effectiveArgs)
+	}
+	cmdEnv = security.SetEnvPairs(cmdEnv, [][2]string{
+		{"GIT_PAGER", "cat"},
+		{"PAGER", "cat"},
+		{"GIT_EDITOR", "false"},
+		{"GIT_SEQUENCE_EDITOR", "false"},
+		{"EDITOR", "false"},
+		{"GIT_TERMINAL_PROMPT", "0"},
+	})
+	return finalArgs, cmdEnv, creds, nil
+}
+
+// acquireSyncGitWriteLock acquires the per-repository write semaphore for a synchronous
+// write-gated git_workflow action, failing fast if a background git operation is already
+// active on repoRoot so callers do not stall behind a long-running fetch/pull.
+func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project string) (func(), error) {
+	if repoRoot == "" {
+		return func() {}, nil
+	}
+	m.mu.Lock()
+	if existing := m.activeGitWrite[repoRoot]; existing != "" {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
+	}
+	m.mu.Unlock()
+
+	sem := m.repoWriteLock(repoRoot)
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	//Why: Re-check activeGitWrite after acquiring sem so a racing background git launch
+	// cannot slip in before we hold the semaphore.
+	m.mu.Lock()
+	if existing := m.activeGitWrite[repoRoot]; existing != "" {
+		m.mu.Unlock()
+		<-sem
+		return nil, fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
+	}
+	m.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-sem
+		})
+	}, nil
+}
+
+// startGitWorkflowBG launches a background control-plane git fetch or pull under the unified
+// launchBGTask supervisor, enforcing per-repository write mutual exclusion, host-scoped
+// credentials, SafeGitArgs, --no-rebase, lifecycle tracking, and log secret redaction.
+func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir string, args []string, timeout time.Duration) (*GitWorkflowResult, error) {
+	//Why: Always acquire the per-repository write semaphore BEFORE m.mu to match the strict
+	// lock hierarchy of BeginRepoWriteActivityContext and avoid deadlocks. Use non-blocking
+	// acquisition so callers get an immediate conflict error instead of hanging.
+	sem := m.repoWriteLock(repoRoot)
+	select {
+	case sem <- struct{}{}:
+	default:
+		m.mu.Lock()
+		existing := m.activeGitWrite[repoRoot]
+		m.mu.Unlock()
+		if existing != "" {
+			return nil, fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
+		}
+		return nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
+	}
+
+	var (
+		ownerID     string
+		releaseOnce sync.Once
+	)
+	releaseLock := func() {
+		releaseOnce.Do(func() {
+			m.mu.Lock()
+			if ownerID != "" && m.activeGitWrite[repoRoot] == ownerID {
+				delete(m.activeGitWrite, repoRoot)
+			}
+			m.mu.Unlock()
+			<-sem
+		})
+	}
+	// Keep releaseLock active until the background task is committed to watchBGTask.
+	committed := false
+	defer func() {
+		if !committed {
+			releaseLock()
+		}
+	}()
+
+	cmdLabel := "git " + strings.Join(args, " ")
+	info, err := m.launchBGTask(bgLaunchSpec{
+		IDPrefix:     "git",
+		Kind:         BGTaskKindGit,
+		Project:      project,
+		RepoRoot:     repoRoot,
+		WorkDir:      resolvedDir,
+		CommandLabel: cmdLabel,
+		Timeout:      timeout,
+		Reserve: func(id string) (func(id string, bt *bgTask) error, func(), error) {
+			commit, releaseSlot, rErr := m.reserveBGSlotWithID(id, repoRoot, func() error {
+				if m.activeLifecycle[repoRoot] > 0 {
+					return fmt.Errorf("cannot start background git %s while a Dev Container lifecycle operation is in progress for %q", action, project)
+				}
+				if m.activeScopedDispatch[repoRoot] > 0 {
+					return fmt.Errorf("cannot start background git %s while a role-scoped subagent dispatch is active for %q", action, project)
+				}
+				if existing := m.activeGitWrite[repoRoot]; existing != "" {
+					return fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
+				}
+				return nil
+			})
+			if rErr != nil {
+				return nil, nil, rErr
+			}
+			m.mu.Lock()
+			if m.activeGitWrite == nil {
+				m.activeGitWrite = make(map[string]string)
+			}
+			m.activeGitWrite[repoRoot] = id
+			ownerID = id
+			m.mu.Unlock()
+			wrappedCommit := func(cid string, bt *bgTask) error {
+				if cErr := commit(cid, bt); cErr != nil {
+					return cErr
+				}
+				committed = true
+				return nil
+			}
+			return wrappedCommit, releaseSlot, nil
+		},
+		Prepare: func(taskCtx context.Context, _, _ string) (*bgPreparedCmd, error) {
+			finalArgs, cmdEnv, creds, pErr := m.prepareControlGitExec(project, repoRoot, resolvedDir, args, true)
+			if pErr != nil {
+				return nil, pErr
+			}
+			cmd := exec.CommandContext(taskCtx, "git", finalArgs...)
+			cmd.Dir = resolvedDir
+			cmd.Env = cmdEnv
+
+			redactMaxLen := creds.RedactMaxLen()
+			redactFn := creds.RedactSecrets
+			if m.output != nil {
+				if outMax := m.output.MaxRedactValueLen(); outMax > redactMaxLen {
+					redactMaxLen = outMax
+				}
+				redactFn = func(b []byte) []byte {
+					return m.output.RedactSecrets(creds.RedactSecrets(b))
+				}
+			}
+
+			return &bgPreparedCmd{
+				Cmd:          cmd,
+				RuntimeMode:  runtime.ModeDirect,
+				Redact:       redactFn,
+				RedactMaxLen: redactMaxLen,
+				OnComplete: func(_ BGStatus) {
+					releaseLock()
+				},
+				OnStartError: func(_ *exec.Cmd, startErr error) error {
+					if errors.Is(startErr, exec.ErrNotFound) {
+						missing := missingToolName(startErr, "git")
+						missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", missing, startErr)
+						m.NotifyMissingTool("git_workflow", resolvedDir, missing, missingErr)
+						return missingErr
+					}
+					return fmt.Errorf("start background git %s: %w", action, startErr)
+				},
+			}, nil
+		},
+		OnStarted: func(info BGTaskInfo) {
+			slog.Debug("started background git workflow task",
+				"task_id", info.ID,
+				"project", project,
+				"action", action,
+				"work_dir", resolvedDir,
+			)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &GitWorkflowResult{
+		Action:      action,
+		Project:     project,
+		TaskID:      info.ID,
+		Background:  true,
+		Status:      string(BGStatusRunning),
+		ExitCode:    -1,
+		LogPath:     info.LogPath,
+		RuntimeMode: runtime.ModeDirect,
+	}, nil
+}

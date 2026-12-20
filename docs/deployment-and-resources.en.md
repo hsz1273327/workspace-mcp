@@ -300,7 +300,7 @@ auth:
   ```
 - **UID / GID permissions and non-root compatibility**: `GIT_SAFE_DIRECTORY_WILDCARD=true` is enabled by default (`--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` to disable). Set `user: "<uid>:<gid>"` in `docker-compose.example.yml` if host mounts use a non-default UID/GID; the entrypoint handles `libnss-wrapper` fallback under `no-new-privileges:true`.
 - **Cross-side UID alignment**: Keep UID/GID aligned across the control plane (default `1000:1000`), host workspace directories, and project DevContainers (typically `1000:1000`, or `"updateRemoteUserUID": true` in `.devcontainer/devcontainer.json`).
-- **Sync timeouts vs. background tasks**: `run_bash` and `run_python` default to a `30s` timeout and `45s` hard cap; use `start_bg` or `git_workflow(action=clone, background=true)` for operations expected to exceed 15-20s.
+- **Sync timeouts vs. background tasks**: `run_bash` and `run_python` default to a `30s` timeout and `45s` hard cap; use `start_bg` or `git_workflow(action=clone|fetch|pull, background=true)` for operations expected to exceed 15-20s.
 - **`direct` vs. `devcontainer` isolation**: `direct` runs commands directly on the control-plane host/container without container isolation from sibling directories; add `.devcontainer/devcontainer.json` with `runtime.default_mode: "auto"` for isolated Dev Container execution.
 
 ## 5. Native Host Deployment (`systemd`)

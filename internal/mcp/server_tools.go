@@ -17,7 +17,7 @@ import (
 func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer, assetsCfg config.AssetsConfig) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "git_workflow",
-		Description: "Strongly-typed control-plane Git workflow tool (reusing control-plane credentials and safe.directory). Read-only actions: status, diff, log, show, branch_list, tag_list, rev_parse. Write-gated actions: clone (URL-free provider+owner+repo, optional background=true), switch, branch_create, branch_delete, add, commit (with git_commit_policy), restore, reset (soft/mixed only), stash, merge, cherry_pick, revert, tag_create, rm, mv, fetch, pull (--no-rebase/--ff-only), push (origin only, no --force). Permanently bans git rebase.",
+		Description: "Strongly-typed control-plane Git workflow tool (reusing control-plane credentials and safe.directory). Read-only actions: status, diff, log, show, branch_list, tag_list, rev_parse. Write-gated actions: clone (URL-free provider+owner+repo, optional background=true), switch, branch_create, branch_delete, add, commit (with git_commit_policy), restore, reset (soft/mixed only), stash, merge, cherry_pick, revert, tag_create, rm, mv, fetch (optional background=true), pull (--no-rebase/--ff-only, optional background=true), push (origin only, no --force). Permanently bans git rebase.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in GitWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
 		action := strings.ToLower(strings.TrimSpace(in.Action))
 		if action == "" {
@@ -85,6 +85,7 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 				Project:     proj,
 				WorkDir:     in.WorkDir,
 				TimeoutSec:  in.TimeoutSec,
+				Background:  in.Background,
 				Ref:         in.Ref,
 				BaseRef:     in.BaseRef,
 				HeadRef:     in.HeadRef,

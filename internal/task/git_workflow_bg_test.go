@@ -1,0 +1,245 @@
+package task
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+)
+
+func setupGitRepoWithOrigin(t *testing.T, repoDir, originURL string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+	if out, err := exec.Command("git", "init", "-q", "-b", "main", repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v (%s)", err, string(out))
+	}
+	if out, err := exec.Command("git", "-C", repoDir, "remote", "add", "origin", originURL).CombinedOutput(); err != nil {
+		t.Fatalf("git remote add: %v (%s)", err, string(out))
+	}
+}
+
+func TestGitWorkflowBackgroundRejectsUnsupportedActions(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	for _, action := range []string{"diff", "log", "add", "commit", "push", "switch"} {
+		_, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+			Action:     action,
+			Project:    proj,
+			WorkDir:    proj,
+			Background: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "background=true is only supported for clone, fetch, and pull") {
+			t.Fatalf("expected action=%q with background=true to fail closed, got: %v", action, err)
+		}
+	}
+}
+
+func TestGitWorkflowBackgroundRejectsSpoofedRemoteAndReleasesLock(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	setupGitRepoWithOrigin(t, repoDir, "https://github.com/other/evil.git")
+
+	_, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj,
+		WorkDir:    proj,
+		Background: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "outside project") {
+		t.Fatalf("expected spoofed origin remote to block background fetch, got: %v", err)
+	}
+
+	// Verify the per-repository write lock was released on Prepare failure so subsequent
+	// writes do not wedge.
+	release, lockErr := mgr.acquireSyncGitWriteLock(context.Background(), repoDir, proj)
+	if lockErr != nil {
+		t.Fatalf("expected write lock to be released after failed background fetch, got: %v", lockErr)
+	}
+	release()
+}
+
+func TestGitWorkflowBackgroundFetchPullAndSecretRedaction(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
+
+	secret := "ghp_bg_git_workflow_secret_1234567890"
+	t.Setenv("TEST_BG_GIT_TOKEN", secret)
+	creds, err := NewControlCredentials(config.CredentialsConfig{
+		GitHub: config.GitHubCredentialsConfig{TokenEnv: "TEST_BG_GIT_TOKEN"},
+	})
+	if err != nil {
+		t.Fatalf("NewControlCredentials: %v", err)
+	}
+	defer creds.Close()
+	mgr.SetCredentials(creds)
+
+	// Install a fake git binary in PATH to inspect SafeGitArgs, --no-rebase, and log redaction.
+	fakeBin := t.TempDir()
+	fakeGit := filepath.Join(fakeBin, "git")
+	script := "#!/bin/sh\necho \"ARGS:$*\"\necho \"LEAK:" + secret + "\"\nexit 0\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// 1. Background fetch with prune + tags + branch.
+	fetchRes, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj,
+		WorkDir:    proj,
+		Prune:      true,
+		Tags:       true,
+		Branch:     "main",
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("background fetch failed: %v", err)
+	}
+	if !fetchRes.Background || !strings.HasPrefix(fetchRes.TaskID, "git-") || fetchRes.Status != string(BGStatusRunning) || fetchRes.ExitCode != -1 || fetchRes.RuntimeMode != runtime.ModeDirect {
+		t.Fatalf("unexpected background fetch result: %+v", fetchRes)
+	}
+
+	waitFetch, err := mgr.WaitBG(context.Background(), fetchRes.TaskID, 0, 32768, 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG(fetch) failed: %v", err)
+	}
+	if waitFetch.Task.Status != BGStatusCompleted || waitFetch.Task.ExitCode != 0 || waitFetch.Task.Kind != BGTaskKindGit {
+		t.Fatalf("unexpected completed fetch task: %+v", waitFetch.Task)
+	}
+	if !strings.Contains(waitFetch.Output, "core.hooksPath=/dev/null") {
+		t.Fatalf("expected SafeGitArgs in fetch output, got: %s", waitFetch.Output)
+	}
+	if !strings.Contains(waitFetch.Output, "fetch --prune --tags origin main") {
+		t.Fatalf("expected typed fetch args in output, got: %s", waitFetch.Output)
+	}
+	if strings.Contains(waitFetch.Output, secret) || !strings.Contains(waitFetch.Output, "[REDACTED]") {
+		t.Fatalf("expected secret token to be redacted in background git log, got: %s", waitFetch.Output)
+	}
+
+	// 2. Background pull with ff_only + branch must preserve --no-rebase.
+	pullRes, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "pull",
+		Project:    proj,
+		WorkDir:    proj,
+		FFOnly:     true,
+		Branch:     "main",
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("background pull failed: %v", err)
+	}
+	waitPull, err := mgr.WaitBG(context.Background(), pullRes.TaskID, 0, 32768, 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG(pull) failed: %v", err)
+	}
+	if waitPull.Task.Status != BGStatusCompleted || waitPull.Task.ExitCode != 0 {
+		t.Fatalf("unexpected completed pull task: %+v", waitPull.Task)
+	}
+	if !strings.Contains(waitPull.Output, "pull --no-rebase --ff-only origin main") {
+		t.Fatalf("expected --no-rebase --ff-only in pull output, got: %s", waitPull.Output)
+	}
+}
+
+func TestGitWorkflowBackgroundMutualExclusionAndCancelCleanup(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
+
+	fakeBin := t.TempDir()
+	fakeGit := filepath.Join(fakeBin, "git")
+	// For fetch/pull sleep so we can test concurrent rejection and kill cleanup;
+	// for read-only rev-parse exit immediately to prove read-only ops are not blocked.
+	script := `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "rev-parse" ]; then
+    echo "deadbeef"
+    exit 0
+  fi
+done
+echo "STARTED"
+sleep 30
+`
+	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	first, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj,
+		WorkDir:    proj,
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("first background fetch failed: %v", err)
+	}
+
+	// ActiveRepoRoots must track the repo while background fetch is running.
+	activeRoots := mgr.ActiveRepoRoots()
+	if _, ok := activeRoots[repoDir]; !ok {
+		t.Fatalf("expected ActiveRepoRoots to include %q while background git fetch is active, got %v", repoDir, activeRoots)
+	}
+
+	// Concurrent background pull on the same repo must be rejected immediately.
+	if _, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "pull",
+		Project:    proj,
+		WorkDir:    proj,
+		Background: true,
+	}); err == nil || !strings.Contains(err.Error(), first.TaskID) {
+		t.Fatalf("expected concurrent background pull to fail citing %s, got: %v", first.TaskID, err)
+	}
+
+	// Concurrent synchronous write action on the same repo must also fail fast.
+	if _, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:  "fetch",
+		Project: proj,
+		WorkDir: proj,
+	}); err == nil || !strings.Contains(err.Error(), first.TaskID) {
+		t.Fatalf("expected concurrent sync fetch to fail fast citing %s, got: %v", first.TaskID, err)
+	}
+
+	// Read-only git_workflow actions remain unblocked during background fetch.
+	roRes, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:  "rev_parse",
+		Project: proj,
+		WorkDir: proj,
+	})
+	if err != nil || !strings.Contains(roRes.Output, "deadbeef") {
+		t.Fatalf("expected read-only rev_parse to succeed during background fetch, got res=%+v err=%v", roRes, err)
+	}
+
+	// Killing the background task must release the per-repo write lock cleanly.
+	killed, err := mgr.KillBG(first.TaskID)
+	if err != nil {
+		t.Fatalf("KillBG(%s) failed: %v", first.TaskID, err)
+	}
+	if killed.Status != BGStatusKilled {
+		t.Fatalf("expected killed status, got %q", killed.Status)
+	}
+
+	// A new background pull must now be allowed to start.
+	second, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "pull",
+		Project:    proj,
+		WorkDir:    proj,
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("expected new background pull after KillBG to succeed, got: %v", err)
+	}
+	_, _ = mgr.KillBG(second.TaskID)
+}

@@ -83,6 +83,7 @@ type BGTaskKind string
 const (
 	BGTaskKindShell        BGTaskKind = "shell"
 	BGTaskKindClone        BGTaskKind = "clone"
+	BGTaskKindGit          BGTaskKind = "git"
 	BGTaskKindDevContainer BGTaskKind = "devcontainer"
 	BGTaskKindReview       BGTaskKind = "review"
 	BGTaskKindSubagent     BGTaskKind = "subagent"
@@ -131,6 +132,7 @@ type Manager struct {
 	activeScopedDispatch  map[string]int
 	activeReviewWorktrees map[string]int
 	repoWriteLocks        map[string]chan struct{}
+	activeGitWrite        map[string]string
 	verifiedEvidence      map[string]verifiedEvidenceEntry
 	pendingBG             int
 	pendingBGRoots        map[string]int
@@ -459,6 +461,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		activeLifecycle:       make(map[string]int),
 		activeScopedDispatch:  make(map[string]int),
 		activeReviewWorktrees: make(map[string]int),
+		activeGitWrite:        make(map[string]string),
 		verifiedEvidence:      make(map[string]verifiedEvidenceEntry),
 		pendingBGRoots:        make(map[string]int),
 		pendingBGTaskRoots:    make(map[string]string),
@@ -974,21 +977,6 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 	defer unregisterCancel()
 
 	taskID := fmt.Sprintf("cli-%d", m.seq.Add(1))
-	if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
-		return nil, err
-	}
-	effectiveArgs := make([]string, 0, len(args)+20)
-	if trimmedCLI == "git" {
-		effectiveArgs = append(effectiveArgs, security.SafeGitArgs(security.IsReadOnlyGitSubcommand(args))...)
-		effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+resolvedDir)
-		if repoRoot != resolvedDir {
-			effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+repoRoot)
-		}
-		effectiveArgs = append(effectiveArgs, security.InjectNoExtDiff(args)...)
-	} else {
-		effectiveArgs = append(effectiveArgs, args...)
-	}
-
 	slog.Debug("executing control-plane CLI",
 		"task_id", taskID,
 		"project", project,
@@ -998,71 +986,57 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		"cli", trimmedCLI,
 	)
 
-	creds := m.controlCredentials()
-	cmdCreds := creds
-	targetHost := extractHostFromProjectID(project)
-	//Why: Validate configured .git/config remotes for all gh/tea calls and remote git calls
-	// so a tampered origin URL can never redirect control-plane credentials to another repo.
-	if checkRemotes || trimmedCLI == "gh" || trimmedCLI == "tea" {
-		if err := validateRepoRemotesMatchProject(resolvedDir, project, creds); err != nil {
+	var (
+		finalArgs []string
+		cmdEnv    []string
+		creds     *ControlCredentials
+	)
+	if trimmedCLI == "git" {
+		finalArgs, cmdEnv, creds, err = m.prepareControlGitExec(project, repoRoot, resolvedDir, args, checkRemotes)
+		if err != nil {
 			return nil, err
 		}
-	}
-	if trimmedCLI == "gh" && cmdCreds != nil && cmdCreds.ghConfigured && targetHost != "" {
-		expectedGHHost := strings.TrimSpace(cmdCreds.ghHost)
-		if expectedGHHost == "" {
-			expectedGHHost = "github.com"
-		}
-		if !forgeHostMatches(targetHost, expectedGHHost) {
-			return nil, fmt.Errorf("blocked gh operation for project %q: configured GitHub host is %q, not %q", project, expectedGHHost, targetHost)
-		}
-	}
-	if trimmedCLI == "tea" && cmdCreds != nil && cmdCreds.teaConfigured && targetHost != "" {
-		loginName, ok := cmdCreds.GiteaLoginNameForHost(targetHost)
-		if !ok {
-			return nil, fmt.Errorf("blocked tea operation for project %q: no configured Gitea login matches host %q", project, targetHost)
-		}
-		//Why: Explicitly pin --login to the project host's matching Gitea login so tea never
-		// falls back to an unrelated default login on another Gitea server. In tea v0.16.x,
-		// --login is a subcommand flag (not a global option), so it must follow the subcommand.
-		effectiveArgs = insertTeaLoginFlag(effectiveArgs, loginName)
-	}
-	if trimmedCLI == "git" {
-		//Why: Pass resolvedDir (not repoRoot) so credential host scoping inspects the exact
-		// same gitdir/worktree/nested-repo config set validated by ValidateRepoGitConfig.
-		resolvedHost, allowCreds := resolveGitCredentialHost(resolvedDir, project, args, creds)
-		if !allowCreds {
-			slog.Warn("suppressing control-plane git credentials due to untrusted or unparseable remote/pushurl host",
-				"project", project,
-				"repo_root", repoRoot,
-				"work_dir", resolvedDir,
-			)
-			cmdCreds = nil
-			targetHost = ""
-		} else {
-			targetHost = resolvedHost
-		}
-	}
-	cmdEnv, finalArgs := m.output.FilterEnv(os.Environ()), effectiveArgs
-	if cmdCreds != nil {
-		cmdEnv, finalArgs = cmdCreds.PrepareCommandForHost(trimmedCLI, targetHost, cmdEnv, effectiveArgs)
-	}
-	switch trimmedCLI {
-	case "git":
-		cmdEnv = security.SetEnvPairs(cmdEnv, [][2]string{
-			{"GIT_PAGER", "cat"},
-			{"PAGER", "cat"},
-			{"GIT_EDITOR", "false"},
-			{"GIT_SEQUENCE_EDITOR", "false"},
-			{"EDITOR", "false"},
-			{"GIT_TERMINAL_PROMPT", "0"},
-		})
 		if runCommitPolicy {
 			if err := m.evaluateGitCommitPolicy(execCtx, repoRoot, resolvedDir, project, args, cmdEnv); err != nil {
 				return nil, err
 			}
 		}
-	case "gh", "tea":
+	} else {
+		if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
+			return nil, err
+		}
+		effectiveArgs := append([]string(nil), args...)
+		creds = m.controlCredentials()
+		cmdCreds := creds
+		targetHost := extractHostFromProjectID(project)
+		//Why: Validate configured .git/config remotes for all gh/tea calls so a tampered
+		// origin URL can never redirect control-plane credentials to another repo.
+		if err := validateRepoRemotesMatchProject(resolvedDir, project, creds); err != nil {
+			return nil, err
+		}
+		if trimmedCLI == "gh" && cmdCreds != nil && cmdCreds.ghConfigured && targetHost != "" {
+			expectedGHHost := strings.TrimSpace(cmdCreds.ghHost)
+			if expectedGHHost == "" {
+				expectedGHHost = "github.com"
+			}
+			if !forgeHostMatches(targetHost, expectedGHHost) {
+				return nil, fmt.Errorf("blocked gh operation for project %q: configured GitHub host is %q, not %q", project, expectedGHHost, targetHost)
+			}
+		}
+		if trimmedCLI == "tea" && cmdCreds != nil && cmdCreds.teaConfigured && targetHost != "" {
+			loginName, ok := cmdCreds.GiteaLoginNameForHost(targetHost)
+			if !ok {
+				return nil, fmt.Errorf("blocked tea operation for project %q: no configured Gitea login matches host %q", project, targetHost)
+			}
+			//Why: Explicitly pin --login to the project host's matching Gitea login so tea never
+			// falls back to an unrelated default login on another Gitea server. In tea v0.16.x,
+			// --login is a subcommand flag (not a global option), so it must follow the subcommand.
+			effectiveArgs = insertTeaLoginFlag(effectiveArgs, loginName)
+		}
+		cmdEnv, finalArgs = m.output.FilterEnv(os.Environ()), effectiveArgs
+		if cmdCreds != nil {
+			cmdEnv, finalArgs = cmdCreds.PrepareCommandForHost(trimmedCLI, targetHost, cmdEnv, effectiveArgs)
+		}
 		//Why: Strip GH_REPO unconditionally (even when cmdCreds is nil) so ambient host env
 		// cannot redirect gh commands away from the validated repository.
 		cmdEnv = filterEnvKeys(cmdEnv, map[string]struct{}{"GH_REPO": {}}, "")
