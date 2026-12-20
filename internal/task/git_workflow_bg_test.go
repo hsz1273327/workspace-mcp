@@ -158,6 +158,22 @@ func TestGitWorkflowBackgroundFetchPullAndSecretRedaction(t *testing.T) {
 	if !strings.Contains(waitPull.Output, "pull --no-rebase --ff-only origin main") {
 		t.Fatalf("expected --no-rebase --ff-only in pull output, got: %s", waitPull.Output)
 	}
+
+	// 3. Synchronous git_workflow result must populate RuntimeMode (and LogPath when truncated) for parity.
+	syncRes, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:  "rev_parse",
+		Project: proj,
+		WorkDir: proj,
+	})
+	if err != nil {
+		t.Fatalf("sync rev_parse failed: %v", err)
+	}
+	if syncRes.RuntimeMode != runtime.ModeDirect {
+		t.Fatalf("expected sync GitWorkflowResult.RuntimeMode=%q, got %q", runtime.ModeDirect, syncRes.RuntimeMode)
+	}
+	if syncRes.Background || syncRes.TaskID != "" {
+		t.Fatalf("expected sync result to omit background/task_id, got %+v", syncRes)
+	}
 }
 
 func TestGitWorkflowBackgroundMutualExclusionAndCancelCleanup(t *testing.T) {

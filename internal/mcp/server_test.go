@@ -373,3 +373,80 @@ func TestGitWorkflowStatusRejectsBackground(t *testing.T) {
 		t.Fatalf("unexpected error text for status+background: %s", res.Content[0].(*sdkmcp.TextContent).Text)
 	}
 }
+
+func TestGitWorkflowBackgroundFetchForwarding(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+	deps := newTestDeps(t, true)
+	repoDir := filepath.Join(deps.Config.Workspace.Root, "github.com", "org", "sample")
+	if out, err := exec.Command("git", "init", "-q", "-b", "main", repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v (%s)", err, string(out))
+	}
+	if out, err := exec.Command("git", "-C", repoDir, "remote", "add", "origin", "https://github.com/org/sample.git").CombinedOutput(); err != nil {
+		t.Fatalf("git remote add: %v (%s)", err, string(out))
+	}
+
+	fakeBin := t.TempDir()
+	fakeGit := filepath.Join(fakeBin, "git")
+	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\necho \"MCP_BG_FETCH:$*\"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	handler, err := NewHTTPHandler(deps)
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "git-bg-fetch-test", Version: "0.1.0"}, nil)
+	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		HTTPClient:           ts.Client(),
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "git_workflow",
+		Arguments: map[string]any{
+			"action":     "fetch",
+			"work_dir":   "github.com/org/sample",
+			"background": true,
+		},
+	})
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("expected MCP git_workflow(action=fetch, background=true) to succeed, err=%v res=%+v", err, res)
+	}
+	var payload struct {
+		TaskID      string `json:"task_id"`
+		Background  bool   `json:"background"`
+		Status      string `json:"status"`
+		RuntimeMode string `json:"runtime_mode"`
+	}
+	if err := json.Unmarshal([]byte(res.Content[0].(*sdkmcp.TextContent).Text), &payload); err != nil {
+		t.Fatalf("unmarshal git_workflow result: %v", err)
+	}
+	if !payload.Background || !strings.HasPrefix(payload.TaskID, "git-") || payload.Status != "running" || payload.RuntimeMode != string(runtime.ModeDirect) {
+		t.Fatalf("unexpected MCP background fetch payload: %+v", payload)
+	}
+
+	waitRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "bg_task",
+		Arguments: map[string]any{
+			"action": "wait",
+			"id":     payload.TaskID,
+		},
+	})
+	if err != nil || waitRes == nil || waitRes.IsError || !strings.Contains(waitRes.Content[0].(*sdkmcp.TextContent).Text, "MCP_BG_FETCH:") {
+		t.Fatalf("expected bg_task(wait) on MCP git fetch task to succeed, err=%v res=%+v", err, waitRes)
+	}
+}

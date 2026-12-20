@@ -134,6 +134,15 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 		ownerID     string
 		releaseOnce sync.Once
 	)
+	//Why: Populate activeGitWrite immediately after acquiring sem so a concurrent sync
+	// acquireSyncGitWriteLock fails fast even during the brief window before Reserve assigns id.
+	m.mu.Lock()
+	if m.activeGitWrite == nil {
+		m.activeGitWrite = make(map[string]string)
+	}
+	ownerID = "pending"
+	m.activeGitWrite[repoRoot] = ownerID
+	m.mu.Unlock()
 	releaseLock := func() {
 		releaseOnce.Do(func() {
 			m.mu.Lock()
@@ -169,7 +178,7 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 				if m.activeScopedDispatch[repoRoot] > 0 {
 					return fmt.Errorf("cannot start background git %s while a role-scoped subagent dispatch is active for %q", action, project)
 				}
-				if existing := m.activeGitWrite[repoRoot]; existing != "" {
+				if existing := m.activeGitWrite[repoRoot]; existing != "" && existing != ownerID {
 					return fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
 				}
 				return nil
