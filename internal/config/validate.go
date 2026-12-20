@@ -1,0 +1,439 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Validate enforces configuration completeness and security invariants.
+func (c *Config) Validate() error {
+	host, _, err := net.SplitHostPort(c.Server.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid server.listen_addr %q: %w", c.Server.ListenAddr, err)
+	}
+
+	for _, rawProxy := range c.Server.TrustedProxies {
+		entry := strings.TrimSpace(rawProxy)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if _, err := netip.ParsePrefix(entry); err != nil {
+				return fmt.Errorf("invalid server.trusted_proxies CIDR %q: %w", entry, err)
+			}
+		} else if _, err := netip.ParseAddr(entry); err != nil {
+			return fmt.Errorf("invalid server.trusted_proxies IP %q: %w", entry, err)
+		}
+	}
+	if hdr := strings.TrimSpace(c.Server.ClientIPHeader); hdr != "" && strings.ContainsAny(hdr, "\r\n \t") {
+		return fmt.Errorf("invalid server.client_ip_header %q", c.Server.ClientIPHeader)
+	}
+	for _, allowedHost := range c.Server.AllowedHosts {
+		if err := validateAllowedHost(allowedHost); err != nil {
+			return fmt.Errorf("invalid server.allowed_hosts entry %q: %w", allowedHost, err)
+		}
+	}
+
+	authMode := strings.ToLower(strings.TrimSpace(c.Auth.Mode))
+	if authMode == "" {
+		authMode = "oauth"
+	}
+	switch authMode {
+	case "cloudflare_access", "oauth", "both":
+	default:
+		return fmt.Errorf("invalid auth.mode %q (must be oauth, cloudflare_access, or both)", c.Auth.Mode)
+	}
+
+	if c.Auth.LocalDevBypass {
+		if !isLoopbackHost(host) {
+			return fmt.Errorf("auth.local_dev_bypass=true is only permitted on loopback listen_addr, got host %q", host)
+		}
+	} else {
+		// Per-client RBAC policies under auth.oauth.builtin.clients are keyed by the
+		// built-in OAuth client_id, which only the builtin provider propagates. Cloudflare
+		// Access JWTs and external OAuth tokens have no built-in client_id, so RBAC would
+		// silently fail open; reject that ambiguous configuration outright.
+		oauthProvider := strings.ToLower(strings.TrimSpace(c.Auth.OAuth.Provider))
+		if oauthProvider == "" {
+			oauthProvider = "builtin"
+		}
+		if len(c.Auth.OAuth.Builtin.Clients) > 0 && (authMode != "oauth" || oauthProvider != "builtin") {
+			return fmt.Errorf("auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q); per-client RBAC is keyed by built-in client_id and cannot be enforced for Cloudflare Access or external OAuth tokens", authMode, oauthProvider)
+		}
+		if authMode == "cloudflare_access" || authMode == "both" {
+			domain := strings.TrimSpace(c.Auth.CloudflareAccess.TeamDomain)
+			aud := strings.TrimSpace(c.Auth.CloudflareAccess.Audience)
+			if domain == "" || !strings.HasPrefix(domain, "https://") {
+				return errors.New("auth.cloudflare_access.team_domain must be an https:// URL when cloudflare_access auth is enabled")
+			}
+			if aud == "" {
+				return errors.New("auth.cloudflare_access.audience is required when cloudflare_access auth is enabled")
+			}
+		}
+		if authMode == "oauth" || authMode == "both" {
+			if err := validateOAuthConfig(c.Auth.OAuth); err != nil {
+				return err
+			}
+		}
+	}
+
+	if strings.TrimSpace(c.Workspace.Root) == "" {
+		return errors.New("workspace.root is required")
+	}
+	for _, rawProj := range c.Workspace.AllowedProjects {
+		if err := validateAllowedProjectEntry(rawProj); err != nil {
+			return fmt.Errorf("invalid workspace.allowed_projects entry %q: %w", rawProj, err)
+		}
+	}
+	for _, allowedHost := range c.Workspace.AllowedCloneHosts {
+		if err := validateAllowedHost(allowedHost); err != nil {
+			return fmt.Errorf("invalid workspace.allowed_clone_hosts entry %q: %w", allowedHost, err)
+		}
+	}
+	for alias, targetHost := range c.Workspace.HostAliases {
+		trimmedAlias := strings.TrimSpace(alias)
+		if trimmedAlias == "" || strings.ContainsAny(trimmedAlias, "./\\ \t\r\n:") {
+			return fmt.Errorf("invalid workspace.host_aliases key %q (must be a non-empty dot-free identifier)", alias)
+		}
+		if err := validateAllowedHost(targetHost); err != nil {
+			return fmt.Errorf("invalid workspace.host_aliases[%q] host %q: %w", alias, targetHost, err)
+		}
+	}
+
+	if err := validateAssetsConfig(c.Assets, c.Workspace.Root); err != nil {
+		return err
+	}
+	if err := validatePreviewConfig(c.Preview, c.Auth.OAuth.PublicURL, c.Auth.LocalDevBypass); err != nil {
+		return err
+	}
+
+	if !isValidRuntimeMode(c.Runtime.DefaultMode) {
+		return fmt.Errorf("invalid runtime.default_mode %q (must be auto, direct, or devcontainer)", c.Runtime.DefaultMode)
+	}
+	if c.Runtime.DevContainerIdleTTL.Duration < 0 {
+		return errors.New("runtime.devcontainer_idle_ttl cannot be negative")
+	}
+	if c.Runtime.DevContainerIdleTTL.Duration > 0 && c.Runtime.DevContainerIdleTTL.Duration < time.Hour {
+		return errors.New("runtime.devcontainer_idle_ttl must be 0s (disabled) or at least 1h")
+	}
+	for proj, ov := range c.Runtime.ProjectOverrides {
+		if !isValidRuntimeMode(ov.Mode) {
+			return fmt.Errorf("invalid runtime.project_overrides[%q].mode %q", proj, ov.Mode)
+		}
+	}
+
+	if c.Execution.DefaultSyncTimeout.Duration <= 0 || c.Execution.MaxSyncTimeout.Duration <= 0 {
+		return errors.New("execution sync timeouts must be positive")
+	}
+	if c.Execution.DefaultSyncTimeout.Duration > c.Execution.MaxSyncTimeout.Duration {
+		return errors.New("execution.default_sync_timeout cannot exceed execution.max_sync_timeout")
+	}
+	if c.Execution.MaxBGTasks <= 0 {
+		return errors.New("execution.max_bg_tasks must be positive")
+	}
+	if c.Execution.BGTaskRetention.Duration < 0 {
+		return errors.New("execution.bg_task_retention cannot be negative")
+	}
+	if err := validateServerEndpointPaths(c.Server); err != nil {
+		return err
+	}
+	if c.Execution.MaxRetainedBGTasks <= 0 {
+		return errors.New("execution.max_retained_bg_tasks must be positive")
+	}
+	if c.Execution.DefaultBGTimeout.Duration <= 0 || c.Execution.MaxBGTimeout.Duration <= 0 {
+		return errors.New("execution background timeouts must be positive")
+	}
+	if c.Execution.DefaultBGTimeout.Duration > c.Execution.MaxBGTimeout.Duration {
+		return errors.New("execution.default_bg_timeout cannot exceed execution.max_bg_timeout")
+	}
+	if c.Execution.DefaultBGWaitTimeout.Duration <= 0 || c.Execution.MaxBGWaitTimeout.Duration <= 0 {
+		return errors.New("execution bg wait timeouts must be positive")
+	}
+	if c.Execution.DefaultBGWaitTimeout.Duration > c.Execution.MaxBGWaitTimeout.Duration {
+		return errors.New("execution.default_bg_wait_timeout cannot exceed execution.max_bg_wait_timeout")
+	}
+	if c.Server.ReadTimeout.Duration < 0 || c.Server.WriteTimeout.Duration < 0 || c.Server.IdleTimeout.Duration < 0 {
+		return errors.New("server.read_timeout, server.write_timeout, and server.idle_timeout cannot be negative")
+	}
+	if c.Server.WriteTimeout.Duration > 0 && c.Execution.MaxBGWaitTimeout.Duration >= c.Server.WriteTimeout.Duration {
+		return errors.New("execution.max_bg_wait_timeout must be less than server.write_timeout")
+	}
+	if c.Execution.BGWaitProgressInterval.Duration <= 0 {
+		return errors.New("execution.bg_wait_progress_interval must be positive")
+	}
+	if c.Execution.MaxInlineOutputBytes <= 0 {
+		return errors.New("execution.max_inline_output_bytes must be positive")
+	}
+	if err := validateControlCLIConfig(c.Execution.ControlCLI); err != nil {
+		return err
+	}
+	sandboxMode := strings.ToLower(strings.TrimSpace(c.Execution.Sandbox.Mode))
+	switch sandboxMode {
+	case "", "landlock", "auto", "off":
+	default:
+		return fmt.Errorf("invalid execution.sandbox.mode %q (must be landlock, auto, or off)", c.Execution.Sandbox.Mode)
+	}
+	if c.Execution.Sandbox.BlockTCP && sandboxMode == "off" {
+		return errors.New("execution.sandbox.block_tcp cannot be enabled when execution.sandbox.mode is \"off\"")
+	}
+	for _, p := range c.Execution.Sandbox.ExtraROPaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" && !filepath.IsAbs(trimmed) {
+			return fmt.Errorf("execution.sandbox.extra_ro_paths entry %q must be an absolute path", p)
+		}
+	}
+	for _, p := range c.Execution.Sandbox.ExtraRWPaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" && !filepath.IsAbs(trimmed) {
+			return fmt.Errorf("execution.sandbox.extra_rw_paths entry %q must be an absolute path", p)
+		}
+	}
+	if err := validateCredentialsConfig(c.Credentials); err != nil {
+		return err
+	}
+	if err := validateSubagentConfig(c.Subagent, c.Server); err != nil {
+		return err
+	}
+	if c.Logging.TaskLogRetention.Duration < 0 {
+		return errors.New("logging.task_log_retention cannot be negative")
+	}
+
+	if err := validateEmailNotification(c.Notifications.Email); err != nil {
+		return err
+	}
+	if err := validateWebhookNotification(c.Notifications.Webhook); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func validateAllowedHost(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("host entry cannot be empty")
+	}
+	if strings.ContainsAny(trimmed, "/\\ \t\r\n") || strings.Contains(trimmed, "://") {
+		return errors.New("must be a bare hostname or host:port without scheme or path")
+	}
+	if h, p, err := net.SplitHostPort(trimmed); err == nil {
+		if strings.TrimSpace(h) == "" || strings.TrimSpace(p) == "" {
+			return errors.New("invalid host:port")
+		}
+		port, parseErr := strconv.ParseUint(p, 10, 16)
+		if parseErr != nil || port == 0 {
+			return fmt.Errorf("invalid port %q in host:port (must be 1-65535)", p)
+		}
+		return nil
+	}
+	if strings.Contains(trimmed, ":") {
+		// Reject unbracketed IPv6 or malformed colons
+		if ip := net.ParseIP(trimmed); ip == nil {
+			return errors.New("invalid host:port syntax")
+		}
+	}
+	return nil
+}
+
+func validateEmailNotification(e EmailNotificationConfig) error {
+	if !e.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(e.SMTPHost) == "" {
+		return errors.New("notifications.email.smtp_host is required when email notifications are enabled")
+	}
+	if e.SMTPPort <= 0 || e.SMTPPort > 65535 {
+		return fmt.Errorf("invalid notifications.email.smtp_port %d", e.SMTPPort)
+	}
+	if strings.TrimSpace(e.From) == "" || containsCRLF(e.From) {
+		return errors.New("notifications.email.from must be a valid single-line address")
+	}
+	if len(e.To) == 0 {
+		return errors.New("notifications.email.to requires at least one recipient when email notifications are enabled")
+	}
+	for _, rcpt := range e.To {
+		if strings.TrimSpace(rcpt) == "" || containsCRLF(rcpt) {
+			return fmt.Errorf("invalid notifications.email.to entry %q", rcpt)
+		}
+	}
+	if containsCRLF(e.SubjectPrefix) {
+		return errors.New("notifications.email.subject_prefix cannot contain CR or LF characters")
+	}
+	needPass := strings.TrimSpace(e.Username) != ""
+	if err := validateEnvVarName(e.PasswordEnv, "notifications.email.password_env", needPass); err != nil {
+		if needPass && strings.TrimSpace(e.PasswordEnv) == "" {
+			return errors.New("notifications.email.password_env is required when notifications.email.username is set")
+		}
+		return err
+	}
+	if e.SendTimeout.Duration <= 0 {
+		return errors.New("notifications.email.send_timeout must be positive")
+	}
+	for _, st := range e.OnStatuses {
+		switch strings.ToLower(strings.TrimSpace(st)) {
+		case "completed", "failed", "killed", "timed_out":
+		default:
+			return fmt.Errorf("invalid notifications.email.on_statuses entry %q", st)
+		}
+	}
+	return nil
+}
+
+func validateWebhookNotification(w WebhookNotificationConfig) error {
+	if !w.Enabled {
+		return nil
+	}
+	rawURL := strings.TrimSpace(w.URL)
+	if rawURL == "" {
+		return errors.New("notifications.webhook.url is required when webhook notifications are enabled")
+	}
+	for i := 0; i < len(rawURL); i++ {
+		c := rawURL[i]
+		if c <= 0x20 || c == 0x7f {
+			return errors.New("notifications.webhook.url contains invalid control or whitespace characters")
+		}
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
+		return errors.New("notifications.webhook.url must be a valid http:// or https:// URL")
+	}
+	if u.User != nil {
+		return errors.New("notifications.webhook.url must not contain embedded credentials; use bearer_token_env or secret_env instead")
+	}
+	if w.Timeout.Duration <= 0 || w.Timeout.Duration > 2*time.Minute {
+		return errors.New("notifications.webhook.timeout must be between 1ns and 2m")
+	}
+	if err := validateEnvVarName(w.BearerTokenEnv, "notifications.webhook.bearer_token_env", false); err != nil {
+		return err
+	}
+	if err := validateEnvVarName(w.SecretEnv, "notifications.webhook.secret_env", false); err != nil {
+		return err
+	}
+	for _, st := range w.OnStatuses {
+		switch strings.ToLower(strings.TrimSpace(st)) {
+		case "completed", "failed", "killed", "timed_out":
+		default:
+			return fmt.Errorf("invalid notifications.webhook.on_statuses entry %q", st)
+		}
+	}
+	return nil
+}
+
+func containsCRLF(s string) bool {
+	return strings.ContainsAny(s, "\r\n")
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isValidRuntimeMode(mode string) bool {
+	switch mode {
+	case "auto", "direct", "devcontainer":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateHTTPTargetURL(rawURL, fieldName string) error {
+	for i := 0; i < len(rawURL); i++ {
+		c := rawURL[i]
+		if c <= 0x20 || c == 0x7f {
+			return fmt.Errorf("%s contains invalid control or whitespace characters", fieldName)
+		}
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("%s must be a valid http:// or https:// URL", fieldName)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s must not contain embedded credentials; use sync_basic_auth_* or sync_bearer_token_env instead", fieldName)
+	}
+	return nil
+}
+
+func validateServerEndpointPaths(srv ServerConfig) error {
+	mcpPath := strings.TrimSpace(srv.MCPPath)
+	if mcpPath == "" {
+		mcpPath = "/mcp"
+	}
+	if !strings.HasPrefix(mcpPath, "/") || containsCRLF(mcpPath) || strings.ContainsAny(mcpPath, " \t?#{}") {
+		return fmt.Errorf("invalid server.mcp_path %q: must be a clean path starting with '/'", srv.MCPPath)
+	}
+	mcpNorm := strings.TrimRight(mcpPath, "/")
+	if mcpNorm == "" {
+		mcpNorm = "/"
+	}
+
+	healthPath := strings.TrimSpace(srv.HealthPath)
+	if healthPath == "" {
+		healthPath = "/healthz"
+	}
+	if !strings.HasPrefix(healthPath, "/") || healthPath == "/" || containsCRLF(healthPath) || strings.ContainsAny(healthPath, " \t?#{}") {
+		return fmt.Errorf("invalid server.health_path %q: must be a clean non-root path starting with '/'", srv.HealthPath)
+	}
+	healthNorm := strings.TrimRight(healthPath, "/")
+
+	if mcpNorm == healthNorm {
+		return fmt.Errorf("server.mcp_path %q and server.health_path %q must not collide", mcpPath, healthPath)
+	}
+
+	reservedFixed := []string{
+		"/favicon.ico",
+		"/icon.svg",
+		"/icon.png",
+		"/apple-touch-icon.png",
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-authorization-server",
+		"/oauth/authorize",
+		"/oauth/token",
+	}
+	checkReserved := func(fieldName, rawVal, norm string) error {
+		for _, r := range reservedFixed {
+			if norm == r {
+				return fmt.Errorf("%s %q conflicts with reserved server endpoint %q", fieldName, rawVal, r)
+			}
+		}
+		if norm == "/preview" || strings.HasPrefix(norm, "/preview/") {
+			return fmt.Errorf("%s %q conflicts with reserved /preview/ route prefix", fieldName, rawVal)
+		}
+		return nil
+	}
+	if err := checkReserved("server.mcp_path", srv.MCPPath, mcpNorm); err != nil {
+		return err
+	}
+	if err := checkReserved("server.health_path", srv.HealthPath, healthNorm); err != nil {
+		return err
+	}
+
+	if srv.TasksUIEnabled {
+		tp := strings.TrimSpace(srv.TasksPath)
+		if tp == "" {
+			tp = "/tasks"
+		}
+		if !strings.HasPrefix(tp, "/") || tp == "/" || containsCRLF(tp) || strings.ContainsAny(tp, " \t?#{}") {
+			return fmt.Errorf("invalid server.tasks_path %q: must be a clean non-root path starting with '/'", srv.TasksPath)
+		}
+		cleanTP := strings.TrimRight(tp, "/")
+		if err := checkReserved("server.tasks_path", srv.TasksPath, cleanTP); err != nil {
+			return err
+		}
+		if cleanTP == mcpNorm || strings.HasPrefix(mcpNorm, cleanTP+"/") {
+			return fmt.Errorf("server.tasks_path %q must not collide with mcp_path %q", srv.TasksPath, mcpPath)
+		}
+		if cleanTP == healthNorm || strings.HasPrefix(healthNorm, cleanTP+"/") {
+			return fmt.Errorf("server.tasks_path %q must not collide with health_path %q", srv.TasksPath, healthPath)
+		}
+	}
+	return nil
+}
