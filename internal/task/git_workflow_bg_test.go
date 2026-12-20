@@ -350,3 +350,31 @@ func TestGitWorkflowBackgroundLockReleaseOnStartErrorAndTimeout(t *testing.T) {
 	}
 	release2()
 }
+
+func TestGitWorkflowActiveWritePendingMessageHidesSentinel(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+
+	mgr.mu.Lock()
+	if mgr.activeGitWrite == nil {
+		mgr.activeGitWrite = make(map[string]string)
+	}
+	mgr.activeGitWrite[repoDir] = "pending"
+	mgr.mu.Unlock()
+	defer func() {
+		mgr.mu.Lock()
+		delete(mgr.activeGitWrite, repoDir)
+		mgr.mu.Unlock()
+	}()
+
+	_, err := mgr.acquireSyncGitWriteLock(context.Background(), repoDir, proj)
+	if err == nil || !strings.Contains(err.Error(), "is starting") || strings.Contains(err.Error(), "pending") {
+		t.Fatalf("acquireSyncGitWriteLock() error = %v, want message containing %q and hiding %q", err, "is starting", "pending")
+	}
+
+	_, err = mgr.BeginRepoWriteActivityContext(context.Background(), repoDir)
+	if err == nil || !strings.Contains(err.Error(), "is starting") || strings.Contains(err.Error(), "pending") {
+		t.Fatalf("BeginRepoWriteActivityContext() error = %v, want message containing %q and hiding %q", err, "is starting", "pending")
+	}
+}

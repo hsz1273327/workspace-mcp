@@ -121,14 +121,26 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 // launchBGTask supervisor, enforcing per-repository write mutual exclusion, host-scoped
 // credentials, SafeGitArgs, --no-rebase, lifecycle tracking, and log secret redaction.
 func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir string, args []string, timeout time.Duration) (*GitWorkflowResult, error) {
-	//Why: Always acquire the per-repository write semaphore BEFORE m.mu to match the strict
-	// lock hierarchy of BeginRepoWriteActivityContext and avoid deadlocks. Use non-blocking
-	// acquisition so callers get an immediate conflict error instead of hanging.
 	sem := m.repoWriteLock(repoRoot)
+	var (
+		ownerID     string
+		releaseOnce sync.Once
+	)
+	//Why: Acquire the per-repository write semaphore non-blockingly and publish the "pending"
+	// reservation inside the same m.mu critical section so a concurrent acquireSyncGitWriteLock
+	// (including BeginRepoWriteActivityContext) cannot observe an empty activeGitWrite map while
+	// sem is already held by a background git operation. Because the channel send is strictly
+	// non-blocking, holding m.mu here cannot deadlock against callers waiting on sem.
+	m.mu.Lock()
 	select {
 	case sem <- struct{}{}:
+		if m.activeGitWrite == nil {
+			m.activeGitWrite = make(map[string]string)
+		}
+		ownerID = "pending"
+		m.activeGitWrite[repoRoot] = ownerID
+		m.mu.Unlock()
 	default:
-		m.mu.Lock()
 		existing := m.activeGitWrite[repoRoot]
 		m.mu.Unlock()
 		if existing != "" {
@@ -136,20 +148,6 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 		}
 		return nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
 	}
-
-	var (
-		ownerID     string
-		releaseOnce sync.Once
-	)
-	//Why: Populate activeGitWrite immediately after acquiring sem so a concurrent sync
-	// acquireSyncGitWriteLock fails fast even during the brief window before Reserve assigns id.
-	m.mu.Lock()
-	if m.activeGitWrite == nil {
-		m.activeGitWrite = make(map[string]string)
-	}
-	ownerID = "pending"
-	m.activeGitWrite[repoRoot] = ownerID
-	m.mu.Unlock()
 	releaseLock := func() {
 		releaseOnce.Do(func() {
 			m.mu.Lock()
