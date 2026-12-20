@@ -398,7 +398,6 @@ func TestPrepareLifecycleCommandWithCleanup_OverrideConfig(t *testing.T) {
 	}
 }
 
-
 func TestPrepareCommand_StripsProxyCredentialsForExec(t *testing.T) {
 	binDir := t.TempDir()
 	fakeCLI := filepath.Join(binDir, "devcontainer")
@@ -675,7 +674,6 @@ func TestDevContainerExecutor_DockerHelpersUseEnvFilter(t *testing.T) {
 		t.Fatalf("expected 5 docker invocations, got %d", strings.Count(string(data), "---"))
 	}
 }
-
 
 func TestValidateAndResolveDevContainerConfig_RejectsNonObjectEnvMaps(t *testing.T) {
 	cases := []struct {
