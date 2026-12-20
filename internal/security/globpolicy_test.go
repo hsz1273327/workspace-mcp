@@ -172,3 +172,15 @@ func TestMatchGlobRejectsStructurallyInvalidPatterns(t *testing.T) {
 		t.Fatalf("MatchGlob(/etc/passwd, /etc/passwd) = true, want false")
 	}
 }
+
+func TestGlobCaseInsensitiveFoldingForWindowsAndDarwin(t *testing.T) {
+	if !matchGlobFold("secrets/**", "Secrets/api.key", true) {
+		t.Fatalf("expected case-insensitive MatchGlob to match Secrets/api.key against secrets/**")
+	}
+	if !globsOverlapFold("Secrets/**", "secrets/**", true) {
+		t.Fatalf("expected case-insensitive GlobsOverlap to detect overlap between Secrets/** and secrets/**")
+	}
+	if matchGlobFold("secrets/**", "Secrets/api.key", false) {
+		t.Fatalf("expected case-sensitive MatchGlob not to match Secrets/api.key against secrets/**")
+	}
+}

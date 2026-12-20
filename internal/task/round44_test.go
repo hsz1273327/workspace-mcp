@@ -482,3 +482,29 @@ func TestCheckTopRelativeMarkdownLinksRejectsAbsoluteAndStripsQuery(t *testing.T
 		t.Fatalf("expected only /README.md to be flagged broken, got %v", broken)
 	}
 }
+
+func TestAbortUnregisteredBGTaskKillsEscapedPGIDWithoutHanging(t *testing.T) {
+	// Child intentionally started without Setpgid so strict kill(-pid) fails ESRCH
+	// and abortUnregisteredBGTask must fall back to cmd.Process.Kill().
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	bt := &bgTask{cmd: cmd}
+	start := time.Now()
+	abortUnregisteredBGTask(bt)
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("abortUnregisteredBGTask took %v, expected prompt fallback kill", time.Since(start))
+	}
+}
+
+func TestStripGitScissorsTailPreservesOrdinaryBodyWithArrowsAndDashes(t *testing.T) {
+	body := "fix: handle >8 items ---- see issue #12\n\nDocs-Reviewed: no-change\n"
+	if got := stripGitScissorsTail(body); got != body {
+		t.Fatalf("ordinary body was erroneously truncated:\ngot:  %q\nwant: %q", got, body)
+	}
+	withScissors := "fix: summary\n# ------------------------ >8 ------------------------\nDocs-Reviewed: no-change\n"
+	if got := stripGitScissorsTail(withScissors); got != "fix: summary" {
+		t.Fatalf("actual scissors tail was not stripped: %q", got)
+	}
+}

@@ -1065,12 +1065,34 @@ func stripGitScissorsTail(msg string) string {
 	// so a custom core.commentChar cannot smuggle a Docs-Reviewed trailer past the scissors cut.
 	lines := strings.Split(msg, "\n")
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.Contains(trimmed, ">8") && strings.Contains(trimmed, "----") {
+		if isGitScissorsLine(line) {
 			return strings.Join(lines[:i], "\n")
 		}
 	}
 	return msg
+}
+
+func isGitScissorsLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	// Git's scissors marker starts with a comment prefix (e.g. '#', ';', '//')
+	// followed by whitespace and a dash-flanked ">8" bar ("---- >8 ----").
+	idx := strings.Index(trimmed, ">8")
+	if idx <= 0 {
+		return false
+	}
+	left := strings.TrimRight(trimmed[:idx], " \t")
+	right := strings.TrimSpace(trimmed[idx+2:])
+	if !strings.HasSuffix(left, "----") || !strings.HasPrefix(right, "----") {
+		return false
+	}
+	if strings.Trim(right, "-") != "" {
+		return false
+	}
+	prefixPart := strings.TrimRight(left, "-")
+	if prefixPart == "" || (!strings.HasSuffix(prefixPart, " ") && !strings.HasSuffix(prefixPart, "\t")) {
+		return false
+	}
+	return strings.TrimSpace(prefixPart) != ""
 }
 
 func resolveGitCommentPrefix(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) string {

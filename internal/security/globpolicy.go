@@ -4,10 +4,16 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode"
 )
+
+//Why: Windows and default macOS filesystems are case-insensitive; case-fold glob
+// matching and overlap checks on those platforms so casing variants (e.g. "Secrets/**")
+// cannot bypass denied_paths rules (e.g. "secrets/**").
+var globCaseInsensitive = runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 
 //Why: Normalize backslashes in glob patterns only (matching internal/config) so
 // Windows-style separators in denied_paths/writable_paths are not treated as
@@ -81,8 +87,16 @@ func ValidateRelativeGlobWithOptions(pattern string, allowDotGit bool) error {
 // segments supporting *, ?, character classes, and ** (zero or more segments).
 // Returns false on empty or malformed patterns.
 func MatchGlob(pattern, relPath string) bool {
+	return matchGlobFold(pattern, relPath, globCaseInsensitive)
+}
+
+func matchGlobFold(pattern, relPath string, caseInsensitive bool) bool {
 	if relPath == "" {
 		return false
+	}
+	if caseInsensitive {
+		pattern = strings.ToLower(pattern)
+		relPath = strings.ToLower(relPath)
 	}
 	pSegs, ok := parseGlobSegmentsStrict(pattern)
 	if !ok {
@@ -110,6 +124,14 @@ func MatchAnyGlob(patterns []string, relPath string) bool {
 // Fails closed (returns true) on empty or malformed patterns so invalid rules
 // cannot bypass denied_paths or protected-path checks.
 func GlobsOverlap(a, b string) bool {
+	return globsOverlapFold(a, b, globCaseInsensitive)
+}
+
+func globsOverlapFold(a, b string, caseInsensitive bool) bool {
+	if caseInsensitive {
+		a = strings.ToLower(a)
+		b = strings.ToLower(b)
+	}
 	aSegs, okA := parseGlobSegmentsStrict(a)
 	bSegs, okB := parseGlobSegmentsStrict(b)
 	if !okA || !okB {

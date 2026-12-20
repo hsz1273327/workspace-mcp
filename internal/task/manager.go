@@ -2760,7 +2760,9 @@ func abortUnregisteredBGTask(bt *bgTask) {
 		bt.cancel()
 	}
 	if bt.cmd != nil {
-		_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+		//Why: Fall back to bt.cmd.Process.Kill() if strict -pgid signaling fails
+		// (e.g. escaped PGID or EPERM on group) so bt.cmd.Wait() cannot hang Shutdown.
+		procutil.KillProcessGroupOrProcess(bt.cmd, syscall.SIGKILL)
 	}
 	if bt.customCancel != nil {
 		bt.customCancel()

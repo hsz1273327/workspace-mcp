@@ -480,3 +480,23 @@ func TestWaitWithContextFallsBackToProcessKillWhenPGIDUnavailable(t *testing.T) 
 		t.Fatalf("WaitWithContext took %v, expected prompt fallback kill", elapsed)
 	}
 }
+
+func TestKillProcessGroupOrProcessRejectsZeroSignal(t *testing.T) {
+	cmd := exec.Command("sleep", "5")
+	ConfigureProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() {
+		KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+		_ = cmd.Wait()
+	}()
+
+	KillProcessGroupOrProcess(cmd, 0)
+	KillProcessGroupOrProcess(cmd, -1)
+
+	// Process must still be alive because sig<=0 must fail closed instead of falling back to SIGKILL.
+	if err := syscall.Kill(cmd.Process.Pid, 0); err != nil {
+		t.Fatalf("expected process to remain alive after sig<=0, got %v", err)
+	}
+}

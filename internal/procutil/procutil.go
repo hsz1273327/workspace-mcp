@@ -187,22 +187,28 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		select {
 		case waitErr = <-waitDone:
 		case <-ctx.Done():
-			canceled = true
-			if cmd != nil {
-				//Why: DoIfNotReaped allows signaling while !reaped OR while the pidfd pin
-				// is active (preventing PID/PGID reuse even during WaitDelay), and blocks
-				// post-reap raw PGID signals on unpinned platforms; if blocked, fall back
-				// to cmd.Process.Kill() which synchronizes with os.Process's done state.
-				if !reaped.DoIfNotReaped(func() {
-					KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
-				}) && cmd.Process != nil {
-					_ = cmd.Process.Kill()
+			//Why: Prefer an already-completed process exit over concurrent ctx cancellation
+			// so a command that exited naturally right at the deadline is not mislabeled timedOut.
+			select {
+			case waitErr = <-waitDone:
+			default:
+				canceled = true
+				if cmd != nil {
+					//Why: DoIfNotReaped allows signaling while !reaped OR while the pidfd pin
+					// is active (preventing PID/PGID reuse even during WaitDelay), and blocks
+					// post-reap raw PGID signals on unpinned platforms; if blocked, fall back
+					// to cmd.Process.Kill() which synchronizes with os.Process's done state.
+					if !reaped.DoIfNotReaped(func() {
+						KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+					}) && cmd.Process != nil {
+						_ = cmd.Process.Kill()
+					}
 				}
+				if onCancel != nil {
+					onCancel()
+				}
+				waitErr = <-waitDone
 			}
-			if onCancel != nil {
-				onCancel()
-			}
-			waitErr = <-waitDone
 		}
 	}
 	//Why: On the pinned path, quiesce any lingering same-PGID descendants before
@@ -231,10 +237,12 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 // own process group), falls back to cmd.Process.Kill while the caller's guard
 // still guarantees the leader PID cannot have been recycled.
 func KillProcessGroupOrProcess(cmd *exec.Cmd, sig syscall.Signal) {
-	if cmd == nil {
+	//Why: Preserve KillProcessGroup's fail-closed sig<=0 invariant so passing
+	// an invalid/probe signal (e.g. 0) never falls through to cmd.Process.Kill().
+	if cmd == nil || sig <= 0 {
 		return
 	}
-	if err := KillProcessGroup(cmd, sig); err != nil && cmd.Process != nil {
+	if err := KillProcessGroup(cmd, sig); err != nil && !errors.Is(err, syscall.EINVAL) && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
 }
