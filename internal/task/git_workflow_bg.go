@@ -85,14 +85,34 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	if repoRoot == "" {
 		return func() {}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	sem := m.repoWriteLock(repoRoot)
+	//Why: Check activeGitWrite and attempt a non-blocking semaphore send inside the same
+	// m.mu critical section as startGitWorkflowBG so a racing background launch cannot slip
+	// between the map check and semaphore acquisition and stall this sync caller behind a
+	// long-running fetch/pull. If sem is already held by another sync writer (activeGitWrite
+	// is empty), we fall through to the context-aware blocking wait.
 	m.mu.Lock()
 	if existing := m.activeGitWrite[repoRoot]; existing != "" {
 		m.mu.Unlock()
 		return nil, formatActiveGitWriteError(existing, project)
 	}
-	m.mu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		m.mu.Unlock()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-sem
+			})
+		}, nil
+	default:
+		m.mu.Unlock()
+	}
 
-	sem := m.repoWriteLock(repoRoot)
 	select {
 	case sem <- struct{}{}:
 	case <-ctx.Done():

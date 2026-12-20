@@ -378,3 +378,103 @@ func TestGitWorkflowActiveWritePendingMessageHidesSentinel(t *testing.T) {
 		t.Fatalf("BeginRepoWriteActivityContext() error = %v, want message containing %q and hiding %q", err, "is starting", "pending")
 	}
 }
+
+func TestGitWorkflowBackgroundIndependentPerRepoLocks(t *testing.T) {
+	mgr, proj1 := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir1 := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj1))
+	setupGitRepoWithOrigin(t, repoDir1, "https://"+proj1+".git")
+
+	proj2 := "github.com/org/other-sample"
+	repoDir2 := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj2))
+	if err := os.MkdirAll(repoDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setupGitRepoWithOrigin(t, repoDir2, "https://"+proj2+".git")
+
+	fakeBin := t.TempDir()
+	fakeGit := filepath.Join(fakeBin, "git")
+	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\necho \"STARTED\"\nsleep 15\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	res1, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj1,
+		WorkDir:    proj1,
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("background fetch on proj1 failed: %v", err)
+	}
+	defer func() { _, _ = mgr.KillBG(res1.TaskID) }()
+
+	// A concurrent background fetch on a different repository must not be blocked by proj1's lock.
+	res2, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj2,
+		WorkDir:    proj2,
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("expected independent per-repo lock to allow background fetch on proj2, got: %v", err)
+	}
+	defer func() { _, _ = mgr.KillBG(res2.TaskID) }()
+
+	// A second background fetch on proj1 must still be rejected.
+	if _, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj1,
+		WorkDir:    proj1,
+		Background: true,
+	}); err == nil || !strings.Contains(err.Error(), res1.TaskID) {
+		t.Fatalf("expected concurrent background fetch on proj1 to be rejected with %s, got: %v", res1.TaskID, err)
+	}
+}
+
+func TestGitWorkflowBackgroundShutdownReleasesLock(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
+
+	fakeBin := t.TempDir()
+	fakeGit := filepath.Join(fakeBin, "git")
+	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\necho \"STARTED\"\nsleep 15\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	res, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj,
+		WorkDir:    proj,
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("background fetch failed: %v", err)
+	}
+
+	// Confirm the lock is held while the background fetch is running.
+	if _, err := mgr.acquireSyncGitWriteLock(context.Background(), repoDir, proj); err == nil || !strings.Contains(err.Error(), res.TaskID) {
+		t.Fatalf("expected active background fetch %s to block sync write lock, got: %v", res.TaskID, err)
+	}
+
+	// Shutdown must terminate the background git task and release both activeGitWrite and the semaphore.
+	mgr.Shutdown()
+
+	mgr.mu.Lock()
+	remaining := mgr.activeGitWrite[repoDir]
+	mgr.mu.Unlock()
+	if remaining != "" {
+		t.Fatalf("expected activeGitWrite[%s] to be cleared after Shutdown, got %q", repoDir, remaining)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	release, lockErr := mgr.acquireSyncGitWriteLock(ctx, repoDir, proj)
+	if lockErr != nil {
+		t.Fatalf("expected per-repo write lock to be released after Shutdown, got: %v", lockErr)
+	}
+	release()
+}
