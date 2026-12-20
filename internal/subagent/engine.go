@@ -64,45 +64,6 @@ type RunRequest struct {
 	ExtraROExecPaths []string
 }
 
-// PreparedCommand bundles a ready-to-start *exec.Cmd with idempotent lifecycle hooks.
-// Callers (such as Run or async dispatch_subagent) must invoke Release once execution completes,
-// and may invoke Cancel on timeout/cancellation to terminate both the host process group and
-// (in docker mode) the container-side pi process or ephemeral review container.
-type PreparedCommand struct {
-	Cmd     *exec.Cmd
-	RunID   string
-	Release func()
-	Cancel  func()
-	reaped  *procutil.ReapGuard
-}
-
-// MarkReaped records that Cmd.Wait() has returned and the host leader PID has been reaped,
-// preventing subsequent Cancel() calls from signaling a potentially recycled PID/PGID while
-// still allowing idempotent container-side cleanup to run.
-func (p *PreparedCommand) MarkReaped() {
-	if p != nil {
-		p.reaped.MarkReaped()
-	}
-}
-
-// PinProcessGroup pins the started leader PID via pidfd (when supported) inside
-// the underlying ReapGuard so Cancel() can safely tear down same-PGID descendants
-// even after the leader exits or during WaitDelay until ClosePin() runs.
-func (p *PreparedCommand) PinProcessGroup() bool {
-	if p == nil || p.reaped == nil {
-		return false
-	}
-	return p.reaped.Pin(p.Cmd)
-}
-
-// ClosePin releases any active pidfd pin held by this PreparedCommand's ReapGuard.
-func (p *PreparedCommand) ClosePin() {
-	if p == nil || p.reaped == nil {
-		return
-	}
-	p.reaped.ClosePin()
-}
-
 // RunResult captures the structured outcome of a subagent execution.
 type RunResult struct {
 	ExitCode     int      `json:"exit_code"`
@@ -360,26 +321,59 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	if e == nil {
 		return nil, errors.New("subagent engine is not enabled")
 	}
-	if e.isShuttingDown() {
-		return nil, errors.New("subagent engine is shutting down")
+	//Why: Atomically admit PrepareCommand into activeWG under activeMu before preparing
+	// commands or creating Docker containers so async callers (dispatch_subagent, review_code)
+	// cannot race BeginShutdown()/Drain() or have containers deleted underneath active runs.
+	releaseSlot, bindCancel, err := e.acquirePreparedRun()
+	if err != nil {
+		return nil, err
 	}
 	workDir := strings.TrimSpace(req.WorkDir)
 	if workDir == "" {
+		releaseSlot()
 		return nil, errors.New("subagent work_dir cannot be empty")
 	}
 	drv := e.activeDriver()
 	driverArgs, err := drv.BuildArgs(req, e.driverBuildOptions(workDir))
 	if err != nil {
+		releaseSlot()
 		return nil, err
 	}
 
 	baseEnv := e.output.FilterEnv(os.Environ())
 	runID := fmt.Sprintf("r%d-%d", e.runSeq.Add(1), time.Now().UnixNano())
 
+	var pc *PreparedCommand
 	if e.runtime == "direct" {
-		return e.prepareDirectCommand(ctx, req, workDir, drv.Binary(), driverArgs, baseEnv, runID)
+		pc, err = e.prepareDirectCommand(ctx, req, workDir, drv.Binary(), driverArgs, baseEnv, runID)
+	} else {
+		pc, err = e.prepareDockerCommand(ctx, req, workDir, drv.Binary(), driverArgs, baseEnv, runID)
 	}
-	return e.prepareDockerCommand(ctx, req, workDir, drv.Binary(), driverArgs, baseEnv, runID)
+	if err != nil {
+		releaseSlot()
+		return nil, err
+	}
+	innerRelease := pc.Release
+	if !bindCancel(pc.Cancel) {
+		if pc.Cancel != nil {
+			pc.Cancel()
+		}
+		if innerRelease != nil {
+			innerRelease()
+		}
+		releaseSlot()
+		return nil, errors.New("subagent engine is shutting down")
+	}
+	var releaseOnce sync.Once
+	pc.Release = func() {
+		releaseOnce.Do(func() {
+			if innerRelease != nil {
+				innerRelease()
+			}
+			releaseSlot()
+		})
+	}
+	return pc, nil
 }
 
 // Run executes a subagent request synchronously (bounded by req.Timeout or configured timeouts),
@@ -509,35 +503,53 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}, nil
 }
 
-func (e *Engine) isShuttingDown() bool {
-	if e == nil {
-		return false
-	}
-	e.activeMu.Lock()
-	defer e.activeMu.Unlock()
-	return e.shuttingDown
-}
-
-func (e *Engine) registerActiveRun(cancel context.CancelFunc) (func(), error) {
+func (e *Engine) acquirePreparedRun() (func(), func(context.CancelFunc) bool, error) {
 	e.activeMu.Lock()
 	if e.shuttingDown {
 		e.activeMu.Unlock()
-		return nil, errors.New("subagent engine is shutting down")
+		return nil, nil, errors.New("subagent engine is shutting down")
 	}
 	if e.activeCancels == nil {
 		e.activeCancels = make(map[uint64]context.CancelFunc)
 	}
 	e.activeSeq++
 	id := e.activeSeq
-	e.activeCancels[id] = cancel
 	e.activeWG.Add(1)
 	e.activeMu.Unlock()
-	return func() {
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			e.activeMu.Lock()
+			delete(e.activeCancels, id)
+			e.activeMu.Unlock()
+			e.activeWG.Done()
+		})
+	}
+	bindCancel := func(fn context.CancelFunc) bool {
 		e.activeMu.Lock()
-		delete(e.activeCancels, id)
-		e.activeMu.Unlock()
-		e.activeWG.Done()
-	}, nil
+		defer e.activeMu.Unlock()
+		if e.shuttingDown {
+			return false
+		}
+		if fn != nil {
+			e.activeCancels[id] = fn
+		}
+		return true
+	}
+	return release, bindCancel, nil
+}
+
+func (e *Engine) registerActiveRun(cancel context.CancelFunc) (func(), error) {
+	release, bindCancel, err := e.acquirePreparedRun()
+	if err != nil {
+		return nil, err
+	}
+	if !bindCancel(cancel) {
+		release()
+		return nil, errors.New("subagent engine is shutting down")
+	}
+	return release, nil
 }
 
 // Name returns the subsystem identifier for coordinated shutdown orchestration.
@@ -607,19 +619,13 @@ func (e *Engine) Drain(ctx context.Context) bool {
 	return e.removeManagedContainers(ctx)
 }
 
-// Shutdown cancels all in-flight synchronous runs, waits for their cleanup, and
-// stops/removes all managed DinD dispatch subagent containers (if any).
+// Shutdown cancels all in-flight runs, waits for their cleanup within a bounded timeout,
+// and stops/removes all managed DinD dispatch subagent containers (if any).
 func (e *Engine) Shutdown() {
 	if e == nil {
 		return
 	}
-	e.BeginShutdown()
-	e.CancelActiveRuns()
-	e.activeWG.Wait()
-	if e.runtime != "docker" {
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_ = e.removeManagedContainers(ctx)
+	_ = e.Drain(ctx)
 }

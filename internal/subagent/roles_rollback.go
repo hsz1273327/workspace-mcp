@@ -632,6 +632,3 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 	sort.Strings(audit.UnrestoredPaths)
 	return audit
 }
-
-// Why: Use case-insensitive .git segment matching so case-insensitive filesystems
-// (macOS/Windows) cannot bypass metadata write protection via paths like .GIT/config.

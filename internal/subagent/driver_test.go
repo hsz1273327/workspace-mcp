@@ -2,7 +2,11 @@ package subagent
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -73,17 +77,25 @@ func TestPiDriverAndFormatParsedSummary(t *testing.T) {
 	}
 }
 
-func TestEngineFormatSummaryUsesActiveDriver(t *testing.T) {
+func TestEngineFormatSummaryAndPrepareCommandUseActiveDriver(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+
 	eng, err := NewEngine(config.SubagentConfig{
-		Enabled: true,
-		Runtime: "direct",
-	}, t.TempDir(), nil)
+		Enabled:     true,
+		Runtime:     "docker",
+		DockerImage: "example/subagent:test",
+	}, wsRoot, nil)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
 	eng.driver = &stubDriver{
 		name:   "custom",
 		binary: "custom-cli",
+		args:   []string{"--custom-flag", "alpha"},
 		parsed: ParsedOutput{
 			SessionID:  "custom-sess",
 			StopReason: "done",
@@ -98,13 +110,47 @@ func TestEngineFormatSummaryUsesActiveDriver(t *testing.T) {
 			t.Fatalf("expected %q in Engine.FormatSummary output:\n%s", want, got)
 		}
 	}
+
+	pc, err := eng.PrepareCommand(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: repoDir,
+		Prompt:  "review",
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand(custom driver): %v", err)
+	}
+	defer pc.Release()
+	cmdArgs := strings.Join(pc.Cmd.Args, " ")
+	for _, want := range []string{"--entrypoint custom-cli", "--custom-flag alpha"} {
+		if !strings.Contains(cmdArgs, want) {
+			t.Fatalf("expected %q in docker args %q", want, cmdArgs)
+		}
+	}
 }
 
-func TestEngineBeginShutdownAndDrain(t *testing.T) {
+func TestEngineRunAndPrepareCommandRaceWithBeginShutdownAndDrain(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	// Fake CLI that sleeps until signaled so Drain must cancel and wait for it.
+	fakeBin := filepath.Join(t.TempDir(), "fake-pi")
+	startedMarker := filepath.Join(t.TempDir(), "started")
+	script := "#!/bin/sh\necho started > " + startedMarker + "\nsleep 30\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-pi: %v", err)
+	}
+
 	eng, err := NewEngine(config.SubagentConfig{
-		Enabled: true,
-		Runtime: "direct",
-	}, t.TempDir(), nil)
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         fakeBin,
+		DefaultTimeout: config.Duration{Duration: 15 * time.Second},
+	}, wsRoot, nil)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -112,59 +158,241 @@ func TestEngineBeginShutdownAndDrain(t *testing.T) {
 		t.Fatalf("expected Name()=subagent, got %q", eng.Name())
 	}
 
-	// Register a simulated active run that exits when canceled.
-	runCtx, runCancel := context.WithCancel(context.Background())
-	unregister, err := eng.registerActiveRun(runCancel)
-	if err != nil {
-		t.Fatalf("registerActiveRun: %v", err)
-	}
+	runDone := make(chan struct{}, 1)
 	go func() {
-		<-runCtx.Done()
-		unregister()
+		_, _ = eng.Run(context.Background(), RunRequest{
+			Mode:    ModeReview,
+			WorkDir: repoDir,
+			Prompt:  "audit",
+		})
+		runDone <- struct{}{}
 	}()
 
-	drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// Wait briefly for the real Engine.Run process to start (or exit if Landlock unsupported).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(startedMarker); statErr == nil {
+			break
+		}
+		select {
+		case <-runDone:
+			goto afterStart
+		default:
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+afterStart:
+	drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if !eng.Drain(drainCtx) {
-		t.Fatalf("expected Drain to return true once active run exits")
+		t.Fatalf("expected Drain to return true after canceling in-flight Engine.Run")
 	}
 
 	// New runs must be rejected after BeginShutdown/Drain.
 	if _, err := eng.PrepareCommand(context.Background(), RunRequest{
 		Mode:    ModeReview,
-		WorkDir: t.TempDir(),
+		WorkDir: repoDir,
 		Prompt:  "should be rejected",
 	}); err == nil || !strings.Contains(err.Error(), "shutting down") {
 		t.Fatalf("expected shutting down error from PrepareCommand, got %v", err)
 	}
 	if _, err := eng.Run(context.Background(), RunRequest{
 		Mode:    ModeReview,
-		WorkDir: t.TempDir(),
+		WorkDir: repoDir,
 		Prompt:  "should be rejected",
 	}); err == nil || !strings.Contains(err.Error(), "shutting down") {
 		t.Fatalf("expected shutting down error from Run, got %v", err)
 	}
 }
 
-func TestEngineDrainReturnsFalseOnTimeout(t *testing.T) {
+func TestEngineConcurrentPrepareCommandAndDrain(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+
 	eng, err := NewEngine(config.SubagentConfig{
-		Enabled: true,
-		Runtime: "direct",
-	}, t.TempDir(), nil)
+		Enabled:     true,
+		Runtime:     "docker",
+		DockerImage: "example/subagent:test",
+	}, wsRoot, nil)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
 
-	// Simulate an active run that ignores cancellation until test cleanup.
-	unregister, err := eng.registerActiveRun(func() {})
-	if err != nil {
-		t.Fatalf("registerActiveRun: %v", err)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pc, prepErr := eng.PrepareCommand(context.Background(), RunRequest{
+				Mode:    ModeReview,
+				WorkDir: repoDir,
+				Prompt:  "concurrent review",
+			})
+			if prepErr == nil {
+				time.Sleep(10 * time.Millisecond)
+				pc.Release()
+			}
+		}()
 	}
-	defer unregister()
+
+	time.Sleep(5 * time.Millisecond)
+	drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !eng.Drain(drainCtx) {
+		t.Fatalf("expected Drain to wait for concurrent PrepareCommand releases and return true")
+	}
+	wg.Wait()
+}
+
+func TestEngineDrainReturnsFalseOnTimeout(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:     true,
+		Runtime:     "docker",
+		DockerImage: "example/subagent:test",
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	pc, err := eng.PrepareCommand(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: repoDir,
+		Prompt:  "never released before timeout",
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand: %v", err)
+	}
+	defer pc.Release()
 
 	drainCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	if eng.Drain(drainCtx) {
-		t.Fatalf("expected Drain to return false when active run does not finish before ctx expires")
+		t.Fatalf("expected Drain to return false when active PreparedCommand is not released before ctx expires")
+	}
+}
+
+func TestEngineDrainDockerContainerFailureAndRetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	tmpDir := t.TempDir()
+	stateFile := filepath.Join(tmpDir, "rm-attempts")
+	fakeDocker := filepath.Join(tmpDir, "fake-docker")
+	// First `docker rm -f` fails; second succeeds.
+	script := `#!/bin/sh
+if [ "$1" = "rm" ]; then
+  if [ ! -f "` + stateFile + `" ]; then
+    echo 1 > "` + stateFile + `"
+    echo "simulated daemon error" >&2
+    exit 1
+  fi
+  echo 2 >> "` + stateFile + `"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerBinary: fakeDocker,
+		DockerImage:  "example/subagent:test",
+	}, tmpDir, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	eng.mu.Lock()
+	eng.containers["ws-subagent-dispatch-test"] = &managedContainer{
+		name:     "ws-subagent-dispatch-test",
+		repoRoot: tmpDir,
+		running:  true,
+	}
+	eng.mu.Unlock()
+
+	// First Drain must return false and retain the failed container for retry.
+	if eng.Drain(context.Background()) {
+		t.Fatalf("expected Drain to return false when docker rm -f fails")
+	}
+	eng.mu.Lock()
+	_, stillTracked := eng.containers["ws-subagent-dispatch-test"]
+	eng.mu.Unlock()
+	if !stillTracked {
+		t.Fatalf("expected failed container to remain tracked in e.containers for retry")
+	}
+
+	// Second Drain retries and succeeds, clearing e.containers.
+	if !eng.Drain(context.Background()) {
+		t.Fatalf("expected second Drain retry to succeed and return true")
+	}
+	eng.mu.Lock()
+	remaining := len(eng.containers)
+	eng.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected e.containers to be empty after successful retry, got %d", remaining)
+	}
+}
+
+func TestEngineDrainDockerContainerTimeoutThenRetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	tmpDir := t.TempDir()
+	fakeDocker := filepath.Join(tmpDir, "fake-docker")
+	script := "#!/bin/sh\nexit 0\n"
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerBinary: fakeDocker,
+		DockerImage:  "example/subagent:test",
+	}, tmpDir, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	eng.mu.Lock()
+	eng.containers["ws-subagent-dispatch-timeout"] = &managedContainer{
+		name:     "ws-subagent-dispatch-timeout",
+		repoRoot: tmpDir,
+		running:  true,
+	}
+	eng.mu.Unlock()
+
+	// Already-canceled context must return false without deleting the tracked container.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if eng.Drain(canceledCtx) {
+		t.Fatalf("expected Drain with canceled ctx to return false")
+	}
+	eng.mu.Lock()
+	_, stillTracked := eng.containers["ws-subagent-dispatch-timeout"]
+	eng.mu.Unlock()
+	if !stillTracked {
+		t.Fatalf("expected container to remain tracked after canceled Drain")
+	}
+
+	// Subsequent Drain with fresh context removes the container and returns true.
+	if !eng.Drain(context.Background()) {
+		t.Fatalf("expected subsequent Drain retry with valid ctx to return true")
+	}
+	eng.mu.Lock()
+	remaining := len(eng.containers)
+	eng.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected e.containers to be empty after retry, got %d", remaining)
 	}
 }

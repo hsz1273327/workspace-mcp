@@ -426,6 +426,8 @@ func hasNonSyntheticDeniedGlobs(deniedGlobs []string) bool {
 	return false
 }
 
+// Why: Use case-insensitive .git segment matching so case-insensitive filesystems
+// (macOS/Windows) cannot bypass metadata write protection via paths like .GIT/config.
 func hasGitMetadataSegment(rel string) bool {
 	return security.HasGitMetadataSegment(strings.TrimSpace(rel))
 }

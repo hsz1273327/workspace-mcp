@@ -409,15 +409,16 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 }
 
 func (e *Engine) removeManagedContainers(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	e.containerMu.Lock()
 	defer e.containerMu.Unlock()
 
 	var toRemove []string
 	e.mu.Lock()
-	for name, mc := range e.containers {
-		mc.running = false
+	for name := range e.containers {
 		toRemove = append(toRemove, name)
-		delete(e.containers, name)
 	}
 	e.mu.Unlock()
 
@@ -425,6 +426,7 @@ func (e *Engine) removeManagedContainers(ctx context.Context) bool {
 		return ctx.Err() == nil
 	}
 	baseEnv := e.output.FilterEnv(os.Environ())
+	allRemoved := true
 	for _, name := range toRemove {
 		if ctx.Err() != nil {
 			return false
@@ -432,10 +434,25 @@ func (e *Engine) removeManagedContainers(ctx context.Context) bool {
 		rmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		rmCmd := exec.CommandContext(rmCtx, e.dockerBinary, "rm", "-f", name)
 		rmCmd.Env = baseEnv
-		_ = rmCmd.Run()
+		err := rmCmd.Run()
 		cancel()
+		if err != nil {
+			//Why: Retain failed containers in e.containers so subsequent Drain/Shutdown
+			// or ReclaimIdle retries can still clean them up instead of reporting drained.
+			slog.Warn("failed to remove managed subagent docker container during drain; retaining for retry", "container", name, "error", err)
+			allRemoved = false
+			continue
+		}
+		e.mu.Lock()
+		if mc := e.containers[name]; mc != nil {
+			mc.running = false
+			if mc.activeRuns == 0 {
+				delete(e.containers, name)
+			}
+		}
+		e.mu.Unlock()
 	}
-	return ctx.Err() == nil
+	return allRemoved && ctx.Err() == nil
 }
 
 // buildScopedDockerRepoMounts builds Docker -v mount flags for role-scoped dispatch.

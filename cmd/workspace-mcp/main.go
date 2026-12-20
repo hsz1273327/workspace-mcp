@@ -160,7 +160,10 @@ func runServer(configPath string) error {
 	defer func() {
 		drained := taskMgr.ShutdownWithStatus()
 		if subagentEng != nil {
-			subagentEng.Shutdown()
+			subagentDrainCtx, subagentCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			subagentDrained := subagentEng.Drain(subagentDrainCtx)
+			subagentCancel()
+			drained = drained && subagentDrained
 		}
 		//Why: taskMgr.ShutdownWithStatus() leaves credential cleanup to main.go so ephemeral
 		// askpass/gh/tea configs are removed only AFTER both taskMgr and subagentEng finish
@@ -298,6 +301,7 @@ func runServer(configPath string) error {
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining HTTP server and background tasks")
 		if subagentEng != nil {
+			subagentEng.BeginShutdown()
 			subagentEng.CancelActiveRuns()
 		}
 		//Why: Cancel in-flight synchronous tasks and pending BG prepares before httpSrv.Shutdown

@@ -3,8 +3,11 @@ package subagent
 import (
 	"bytes"
 	"fmt"
+	"os/exec"
 	"strings"
 	"sync"
+
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 )
 
 // DriverBuildOptions passes Engine-resolved defaults and session settings into an AgentDriver.
@@ -141,4 +144,43 @@ func (b *boundedBuffer) Bytes() []byte {
 	out := make([]byte, b.buf.Len())
 	copy(out, b.buf.Bytes())
 	return out
+}
+
+// PreparedCommand bundles a ready-to-start *exec.Cmd with idempotent lifecycle hooks.
+// Callers (such as Run or async dispatch_subagent) must invoke Release once execution completes,
+// and may invoke Cancel on timeout/cancellation to terminate both the host process group and
+// (in docker mode) the container-side pi process or ephemeral review container.
+type PreparedCommand struct {
+	Cmd     *exec.Cmd
+	RunID   string
+	Release func()
+	Cancel  func()
+	reaped  *procutil.ReapGuard
+}
+
+// MarkReaped records that Cmd.Wait() has returned and the host leader PID has been reaped,
+// preventing subsequent Cancel() calls from signaling a potentially recycled PID/PGID while
+// still allowing idempotent container-side cleanup to run.
+func (p *PreparedCommand) MarkReaped() {
+	if p != nil {
+		p.reaped.MarkReaped()
+	}
+}
+
+// PinProcessGroup pins the started leader PID via pidfd (when supported) inside
+// the underlying ReapGuard so Cancel() can safely tear down same-PGID descendants
+// even after the leader exits or during WaitDelay until ClosePin() runs.
+func (p *PreparedCommand) PinProcessGroup() bool {
+	if p == nil || p.reaped == nil {
+		return false
+	}
+	return p.reaped.Pin(p.Cmd)
+}
+
+// ClosePin releases any active pidfd pin held by this PreparedCommand's ReapGuard.
+func (p *PreparedCommand) ClosePin() {
+	if p == nil || p.reaped == nil {
+		return
+	}
+	p.reaped.ClosePin()
 }
