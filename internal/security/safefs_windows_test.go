@@ -91,3 +91,43 @@ func TestSafeRootWindowsRejectsJunctionAndSymlink(t *testing.T) {
 		t.Fatalf("expected junction traversal sub/config -> .git/config to be rejected")
 	}
 }
+
+
+func TestOpenSafeRootRejectsJunctionRootWindows(t *testing.T) {
+	parent := t.TempDir()
+	realDir := filepath.Join(parent, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	junction := filepath.Join(parent, "rootlink")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, realDir).CombinedOutput(); err != nil {
+		t.Skipf("mklink /J unavailable in test environment: %v (%s)", err, string(out))
+	}
+	root, err := OpenSafeRoot(junction)
+	if err == nil {
+		_ = root.Close()
+		t.Fatal("expected OpenSafeRoot to reject junction root directory on Windows")
+	}
+}
+
+func TestOpenReadOnlyInRootRejectsWindowsADS(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := OpenSafeRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenSafeRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	for _, rel := range []string{".git:stream", "file.txt:stream"} {
+		if _, err := OpenReadOnlyInRoot(root, rel, SafeOpenOptions{
+			RejectSymlinks:  true,
+			DenyGitMetadata: true,
+			RegularOnly:     true,
+		}); err == nil {
+			t.Errorf("expected Windows ADS path %q to be rejected", rel)
+		}
+	}
+}

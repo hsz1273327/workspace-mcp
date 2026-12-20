@@ -25,33 +25,64 @@ type SafeRoot struct {
 	closed    bool
 }
 
-// OpenSafeRoot opens dir as a pinned root handle on Windows.
+// OpenSafeRoot opens dir as a pinned root handle on Windows, failing closed if dir
+// itself is a symlink/junction reparse point or not a directory.
 func OpenSafeRoot(dir string) (*SafeRoot, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("safefs: root directory must not be empty")
 	}
 	cleanDir := filepath.Clean(dir)
-	root, err := os.OpenRoot(cleanDir)
-	if err != nil {
-		return nil, fmt.Errorf("safefs: open root %q: %w", cleanDir, err)
-	}
 	pathPtr, err := windows.UTF16PtrFromString(cleanDir)
 	if err != nil {
-		_ = root.Close()
 		return nil, fmt.Errorf("safefs: encode root path %q: %w", cleanDir, err)
 	}
+	//Why: Open the root handle with FILE_FLAG_OPEN_REPARSE_POINT and reject reparse
+	// points before opening os.Root so a symlink/junction root cannot pin outside workspace.
 	h, err := windows.CreateFile(
 		pathPtr,
-		windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE,
+		windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
-		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0,
 	)
 	if err != nil {
-		_ = root.Close()
 		return nil, fmt.Errorf("safefs: open root handle %q: %w", cleanDir, err)
+	}
+	var rootFI windows.ByHandleFileInformation
+	if herr := windows.GetFileInformationByHandle(h, &rootFI); herr != nil {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("safefs: inspect root handle %q: %w", cleanDir, herr)
+	}
+	if rootFI.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("safefs: root %q is a symlink or reparse point", cleanDir)
+	}
+	if rootFI.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("safefs: root %q is not a directory", cleanDir)
+	}
+	root, err := os.OpenRoot(cleanDir)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("safefs: open root %q: %w", cleanDir, err)
+	}
+	//Why: Verify os.Root pinned the exact same non-reparse directory as dirHandle
+	// to close any TOCTOU swap window between the two opens.
+	rootDirFile, oerr := root.Open(".")
+	if oerr != nil {
+		_ = root.Close()
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("safefs: verify os.Root %q: %w", cleanDir, oerr)
+	}
+	var osRootFI windows.ByHandleFileInformation
+	fiErr := windows.GetFileInformationByHandle(windows.Handle(rootDirFile.Fd()), &osRootFI)
+	_ = rootDirFile.Close()
+	if fiErr != nil || !sameWindowsFileID(&rootFI, &osRootFI) {
+		_ = root.Close()
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("safefs: root %q changed during open", cleanDir)
 	}
 	return &SafeRoot{dirHandle: h, root: root, rootPath: cleanDir}, nil
 }
@@ -105,9 +136,14 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 		return nil, os.ErrClosed
 	}
 
+	var denyGitDirID *windows.ByHandleFileInformation
+	if opts.DenyGitMetadata {
+		denyGitDirID = lookupGitDirIDWindows(root.dirHandle)
+	}
+
 	var f *os.File
 	if rejectSymlinks {
-		leafHandle, openErr := openNoReparseStepwiseWindows(root.dirHandle, segments, rel)
+		leafHandle, openErr := openNoReparseStepwiseWindows(root.dirHandle, segments, rel, denyGitDirID)
 		if openErr != nil {
 			return nil, openErr
 		}
@@ -152,7 +188,7 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 // relative to the pinned parent directory handle using NtCreateFile with
 // FILE_OPEN_REPARSE_POINT, rejecting any reparse point (symlink or junction) on
 // the opened handle itself with zero path-re-resolution TOCTOU.
-func openNoReparseStepwiseWindows(rootHandle windows.Handle, segments []string, origRel string) (windows.Handle, error) {
+func openNoReparseStepwiseWindows(rootHandle windows.Handle, segments []string, origRel string, denyGitDirID *windows.ByHandleFileInformation) (windows.Handle, error) {
 	cur := rootHandle
 	owned := false
 	for _, seg := range segments[:len(segments)-1] {
@@ -176,6 +212,12 @@ func openNoReparseStepwiseWindows(rootHandle windows.Handle, segments []string, 
 		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 			_ = windows.CloseHandle(next)
 			return 0, fmt.Errorf("safefs: %q traverses symlink or reparse point", origRel)
+		}
+		//Why: Reject any alternate NTFS name (e.g. 8.3 short name like GIT~1) whose
+		// volume+file ID matches the repository's .git directory.
+		if denyGitDirID != nil && sameWindowsFileID(&fi, denyGitDirID) {
+			_ = windows.CloseHandle(next)
+			return 0, fmt.Errorf("safefs: %q traverses protected .git metadata", origRel)
 		}
 		cur = next
 		owned = true
@@ -201,6 +243,10 @@ func openNoReparseStepwiseWindows(rootHandle windows.Handle, segments []string, 
 	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		_ = windows.CloseHandle(leafHandle)
 		return 0, fmt.Errorf("safefs: %q traverses symlink or reparse point", origRel)
+	}
+	if denyGitDirID != nil && sameWindowsFileID(&fi, denyGitDirID) {
+		_ = windows.CloseHandle(leafHandle)
+		return 0, fmt.Errorf("safefs: %q resolves to protected .git metadata", origRel)
 	}
 	return leafHandle, nil
 }
@@ -242,17 +288,43 @@ func ntOpenRelativeNoReparse(parent windows.Handle, name string, access, options
 	return h, nil
 }
 
-func isSameAsGitConfigHandle(rootHandle windows.Handle, target *windows.ByHandleFileInformation) bool {
-	cfgHandle, err := openNoReparseStepwiseWindows(rootHandle, []string{".git", "config"}, ".git/config")
+func sameWindowsFileID(a, b *windows.ByHandleFileInformation) bool {
+	return a != nil && b != nil &&
+		a.VolumeSerialNumber == b.VolumeSerialNumber &&
+		a.FileIndexHigh == b.FileIndexHigh &&
+		a.FileIndexLow == b.FileIndexLow
+}
+
+func lookupGitDirIDWindows(rootHandle windows.Handle) *windows.ByHandleFileInformation {
+	h, err := ntOpenRelativeNoReparse(
+		rootHandle,
+		".git",
+		windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_REPARSE_POINT,
+	)
 	if err != nil {
-		return false
+		return nil
 	}
-	defer func() { _ = windows.CloseHandle(cfgHandle) }()
-	var cfgInfo windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(cfgHandle, &cfgInfo); err != nil {
-		return false
+	defer func() { _ = windows.CloseHandle(h) }()
+	var fi windows.ByHandleFileInformation
+	if herr := windows.GetFileInformationByHandle(h, &fi); herr != nil {
+		return nil
 	}
-	return target.VolumeSerialNumber == cfgInfo.VolumeSerialNumber &&
-		target.FileIndexHigh == cfgInfo.FileIndexHigh &&
-		target.FileIndexLow == cfgInfo.FileIndexLow
+	return &fi
+}
+
+func isSameAsGitConfigHandle(rootHandle windows.Handle, target *windows.ByHandleFileInformation) bool {
+	for _, relSegs := range [][]string{{".git", "config"}, {".git", "config.worktree"}} {
+		cfgHandle, err := openNoReparseStepwiseWindows(rootHandle, relSegs, path.Join(relSegs...), nil)
+		if err != nil {
+			continue
+		}
+		var cfgInfo windows.ByHandleFileInformation
+		fiErr := windows.GetFileInformationByHandle(cfgHandle, &cfgInfo)
+		_ = windows.CloseHandle(cfgHandle)
+		if fiErr == nil && sameWindowsFileID(target, &cfgInfo) {
+			return true
+		}
+	}
+	return false
 }

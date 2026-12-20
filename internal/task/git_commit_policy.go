@@ -1156,20 +1156,21 @@ func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, 
 }
 
 func readCommitMsgFile(root *security.SafeRoot, repoRoot, resolvedDir, filePath string) (string, error) {
-	trimmed := strings.TrimSpace(filePath)
-	if trimmed == "" || trimmed == "-" {
+	//Why: Never TrimSpace(filePath) before resolving; Git opens the exact raw path argument,
+	// so trimming would inspect a different file than Git commits (e.g. " msg.txt " vs "msg.txt").
+	if filePath == "" || filePath == "-" || strings.TrimSpace(filePath) == "" {
 		return "", fmt.Errorf("commit message file %q cannot be statically inspected", filePath)
 	}
 	if root == nil {
 		return "", fmt.Errorf("repository root unavailable for commit message file %q", filePath)
 	}
-	absPath := trimmed
+	absPath := filePath
 	if !filepath.IsAbs(absPath) {
 		base := resolvedDir
 		if base == "" {
 			base = repoRoot
 		}
-		absPath = filepath.Join(base, trimmed)
+		absPath = filepath.Join(base, filePath)
 	}
 	rel, err := filepath.Rel(repoRoot, filepath.Clean(absPath))
 	if err != nil {

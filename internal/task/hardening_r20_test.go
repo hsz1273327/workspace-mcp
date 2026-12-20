@@ -82,3 +82,24 @@ func TestWatchBGTaskUnpinnedFallbackInvokesBeforeReapBeforeWaitR20(t *testing.T)
 		t.Fatal("expected BeforeReap to execute before OnReaped")
 	}
 }
+
+
+func TestReadCommitMsgFileDoesNotTrimWhitespacePathR21(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "msg.txt"), []byte("docs: clean\n\nDocs-Reviewed: no-change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := security.OpenSafeRoot(repo)
+	if err != nil {
+		t.Fatalf("OpenSafeRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// A whitespace-padded path must NOT silently fall back to reading "msg.txt".
+	if _, err := readCommitMsgFile(root, repo, repo, " msg.txt "); err == nil {
+		t.Fatal("expected readCommitMsgFile to fail on nonexistent whitespace-padded path instead of trimming to msg.txt")
+	}
+	if got, err := readCommitMsgFile(root, repo, repo, "msg.txt"); err != nil || got == "" {
+		t.Fatalf("expected exact msg.txt to succeed, got %q err=%v", got, err)
+	}
+}
