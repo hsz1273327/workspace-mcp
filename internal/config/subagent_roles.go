@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 )
@@ -45,23 +46,107 @@ func validateSubagentRoleConfig(name string, role SubagentRoleConfig, maxTimeout
 }
 
 func validateRolePathGlob(raw string, forbidDotGit bool) error {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	//Why: Keep in strict parity with security.ValidateRelativeGlobWithOptions;
+	// internal/security/rbac.go imports internal/config so internal/config cannot
+	// import internal/security directly without introducing a package cycle.
+	if strings.TrimSpace(raw) == "" {
 		return errors.New("path pattern cannot be empty")
 	}
-	if strings.ContainsAny(s, "\r\n\x00") {
-		return errors.New("path pattern contains control characters")
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("path pattern contains control characters")
+		}
 	}
-	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") {
+	if raw != strings.TrimSpace(raw) {
+		return errors.New("path pattern must not have leading or trailing whitespace")
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") {
 		return errors.New("path pattern must be relative to repository root")
 	}
-	for _, seg := range strings.Split(strings.ReplaceAll(s, "\\", "/"), "/") {
-		if seg == ".." {
+	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
+		return errors.New("path pattern must not include drive prefix")
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(raw, "\\", "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." {
 			return errors.New("path pattern cannot contain '..' traversal")
 		}
-		if forbidDotGit && strings.EqualFold(seg, ".git") {
-			return errors.New("writable_paths cannot target .git metadata")
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return errors.New("path pattern contains trailing dot or space")
+		}
+		if forbidDotGit && strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
+			return errors.New("path pattern cannot target .git metadata")
+		}
+		if seg != "**" {
+			if !validSegmentGlobRanges(seg) {
+				return fmt.Errorf("path pattern has malformed segment %q", seg)
+			}
+			if _, err := path.Match(seg, ""); err != nil {
+				return fmt.Errorf("path pattern has malformed segment %q: %w", seg, err)
+			}
+			if forbidDotGit && seg != "*" {
+				if matched, matchErr := path.Match(strings.ToLower(seg), ".git"); matchErr == nil && matched {
+					return errors.New("path pattern cannot target .git metadata")
+				}
+			}
+		}
+	}
+	if forbidDotGit {
+		for _, seg := range strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
+				return errors.New("path pattern cannot target .git metadata")
+			}
 		}
 	}
 	return nil
+}
+
+// validSegmentGlobRanges mirrors security.parseSegmentGlob character-class
+// validation (including rejecting inverted lo > hi ranges such as [z-a] that
+// path.Match accepts) without introducing an internal/config -> internal/security cycle.
+func validSegmentGlobRanges(pattern string) bool {
+	runes := []rune(pattern)
+	for i := 0; i < len(runes); i++ {
+		switch runes[i] {
+		case '\\':
+			if i+1 < len(runes) {
+				i++
+			}
+		case '[':
+			i++
+			if i < len(runes) && runes[i] == '^' {
+				i++
+			}
+			closed := false
+			count := 0
+			for i < len(runes) {
+				if runes[i] == ']' && count > 0 {
+					closed = true
+					break
+				}
+				lo := runes[i]
+				if lo == '\\' && i+1 < len(runes) {
+					i++
+					lo = runes[i]
+				}
+				hi := lo
+				if i+2 < len(runes) && runes[i+1] == '-' && runes[i+2] != ']' {
+					i += 2
+					hi = runes[i]
+					if hi == '\\' && i+1 < len(runes) {
+						i++
+						hi = runes[i]
+					}
+				}
+				if lo > hi {
+					return false
+				}
+				count++
+				i++
+			}
+			if !closed {
+				return false
+			}
+		}
+	}
+	return true
 }

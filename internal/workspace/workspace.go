@@ -12,12 +12,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -566,7 +568,7 @@ func (s *Service) hasSkippedRepoSegment(absPath string) bool {
 		return false
 	}
 	for _, seg := range strings.Split(filepath.ToSlash(relFromRepo), "/") {
-		if strings.EqualFold(seg, ".git") || seg == "node_modules" || seg == "vendor" || seg == ".venv" {
+		if isSkippedRepoDirName(seg) {
 			return true
 		}
 	}
@@ -706,7 +708,7 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	rootFD, err := os.OpenRoot(s.guard.Root())
+	rootFD, err := security.OpenSafeRoot(s.guard.Root())
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root: %w", err)
 	}
@@ -732,8 +734,7 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 			return nil
 		}
 		if d.IsDir() {
-			name := d.Name()
-			if strings.EqualFold(name, ".git") || name == "node_modules" || name == "vendor" || name == ".venv" {
+			if isSkippedRepoDirName(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -745,7 +746,9 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 
 		fileMatches, scanErr := searchSingleFile(ctx, rootFD, s.guard.Root(), path, re, maxResults-len(matches))
 		if scanErr != nil {
-			if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
+			//Why: Never silently swallow unsupported-platform SafeRoot errors as empty search matches.
+			if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) ||
+				errors.Is(scanErr, errors.ErrUnsupported) {
 				return scanErr
 			}
 			return nil
@@ -766,12 +769,16 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 	return matches, nil
 }
 
-func searchSingleFile(ctx context.Context, rootFD *os.Root, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
+func searchSingleFile(ctx context.Context, rootFD *security.SafeRoot, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
 	relPath, err := filepath.Rel(root, path)
 	if err != nil || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) || filepath.IsAbs(relPath) {
 		return nil, fmt.Errorf("path %q escapes workspace root", path)
 	}
-	f, err := rootFD.Open(relPath)
+	f, err := security.OpenReadOnlyInRoot(rootFD, filepath.ToSlash(relPath), security.SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -855,10 +862,9 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	//Why: Use a minimal allowlisted environment plus SafeGitEnvPairs so read-only git status
 	// never exposes ambient control-plane secret environment variables to git subprocesses.
 	cmd.Env = safeGitStatusEnv()
-	configureWorkspaceCmdGroup(cmd)
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
-	err = cmd.Run()
+	err = procutil.RunWithContext(cmdCtx, cmd)
 	out := outBuf.Bytes()
 	if err != nil {
 		return nil, fmt.Errorf("git status failed: %w (%s)", err, strings.TrimSpace(string(out)))
@@ -927,6 +933,7 @@ func safeGitStatusEnv() []string {
 	allowed := map[string]struct{}{
 		"PATH": {}, "HOME": {}, "USER": {}, "TMPDIR": {}, "TEMP": {}, "TMP": {},
 		"LANG": {}, "LC_ALL": {}, "LC_CTYPE": {}, "TZ": {},
+		"USERPROFILE": {}, "SYSTEMROOT": {}, "COMSPEC": {}, "HOMEDRIVE": {}, "HOMEPATH": {},
 	}
 	env := make([]string, 0, len(allowed)+8)
 	for _, kv := range os.Environ() {
@@ -934,13 +941,16 @@ func safeGitStatusEnv() []string {
 		if !ok {
 			continue
 		}
-		if _, keep := allowed[k]; keep {
+		lookup := k
+		if runtime.GOOS == "windows" {
+			lookup = strings.ToUpper(k)
+		}
+		if _, keep := allowed[lookup]; keep {
 			env = append(env, kv)
 		}
 	}
-	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat")
-	for _, pair := range security.SafeGitEnvPairs() {
-		env = append(env, pair[0]+"="+pair[1])
-	}
-	return env
+	gitPairs := make([][2]string, 0, len(security.SafeGitEnvPairs())+1)
+	gitPairs = append(gitPairs, [2]string{"GIT_TERMINAL_PROMPT", "0"})
+	gitPairs = append(gitPairs, security.SafeGitEnvPairs()...)
+	return security.SetEnvPairs(env, gitPairs)
 }

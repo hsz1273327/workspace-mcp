@@ -12,10 +12,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -27,6 +29,12 @@ const (
 	maxWaitTimeout              = 60 * time.Second
 	defaultWaitProgressInterval = 5 * time.Second
 	notifyTailBytes             = 4096
+)
+
+// Package-level process lifecycle hooks overridable in tests to exercise unpinned/fallback paths.
+var (
+	pinProcessGroupFn = procutil.PinProcessGroup
+	waitBeforeReapFn  = procutil.WaitBeforeReap
 )
 
 // Limits bounds sync and background task execution, resource retention, and control-plane CLI policy.
@@ -152,11 +160,14 @@ type bgTask struct {
 	doneCh        chan struct{}
 	customCancel  func()
 	formatSummary func([]byte) string
+	beforeReap    func()
 	onReaped      func()
 	onComplete    func(BGStatus)
 	flushFn       func()
 	mu            sync.Mutex
+	pgPin         *procutil.ProcessGroupPin
 	killRequested bool
+	leaderExited  bool
 	reaped        bool
 	trackedInBGWG bool
 }
@@ -795,36 +806,11 @@ func (m *Manager) BeginRepoReadActivity(rawPath string) (func(), error) {
 
 // waitForCommandContext waits for cmd.Wait() while honoring ctx cancellation without
 // racing killProcessGroup(cmd) against a leader PID that cmd.Wait() has already reaped.
-//Why: Commands created via exec.CommandContext + configureProcessGroup already run
-// killProcessGroup inside os/exec's synchronized cmd.Cancel hook on ctx cancellation;
-// manual fallback only fires when cmd.Cancel is nil and reaped is still false.
+//Why: Callers configure cmd with ConfigureManagedProcessGroup (cmd.Cancel = nil)
+// so procutil.WaitWithContext owns cancellation exclusively and tears down the full
+// process group (-pid) under ReapGuard without racing os/exec's watchCtx goroutine.
 func waitForCommandContext(ctx context.Context, cmd *exec.Cmd, onCancel func()) (error, bool) {
-	var reaped atomic.Bool
-	waitDone := make(chan error, 1)
-	go func() {
-		err := cmd.Wait()
-		reaped.Store(true)
-		waitDone <- err
-	}()
-
-	var waitErr error
-	timedOut := false
-	select {
-	case waitErr = <-waitDone:
-	case <-ctx.Done():
-		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-		if cmd != nil && cmd.Cancel == nil && !reaped.Load() {
-			killProcessGroup(cmd)
-		}
-		if onCancel != nil {
-			onCancel()
-		}
-		waitErr = <-waitDone
-	}
-	if waitErr != nil && ctx.Err() != nil && !timedOut {
-		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-	}
-	return waitErr, timedOut
+	return procutil.WaitWithContext(ctx, cmd, nil, onCancel)
 }
 
 // BeginScopedDispatch acquires exclusive write-scope coordination for repoRoot so
@@ -1111,7 +1097,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 	}
 	switch trimmedCLI {
 	case "git":
-		cmdEnv = setEnvPairs(cmdEnv, [][2]string{
+		cmdEnv = security.SetEnvPairs(cmdEnv, [][2]string{
 			{"GIT_PAGER", "cat"},
 			{"PAGER", "cat"},
 			{"GIT_EDITOR", "false"},
@@ -1134,13 +1120,13 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 			[2]string{"GH_BROWSER", "false"},
 			[2]string{"BROWSER", "false"},
 		)
-		cmdEnv = setEnvPairs(cmdEnv, ghEnv)
+		cmdEnv = security.SetEnvPairs(cmdEnv, ghEnv)
 	}
 	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
 
-	configureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	buf := m.newSyncOutputBuffer(taskID, creds)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -1163,7 +1149,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 	waitErr, timedOut := waitForCommandContext(execCtx, cmd, nil)
 
 	duration := time.Since(start)
-	exitCode := extractCommandExitCode(cmd, waitErr)
+	exitCode := procutil.ExtractExitCode(cmd, waitErr)
 	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
@@ -1327,7 +1313,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		return nil, err
 	}
 
-	configureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	buf := m.newSyncOutputBuffer(taskID, nil)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -1358,7 +1344,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	}
 
 	duration := time.Since(start)
-	exitCode := extractCommandExitCode(cmd, waitErr)
+	exitCode := procutil.ExtractExitCode(cmd, waitErr)
 	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
 	if procErr != nil {
 		return nil, procErr
@@ -1510,7 +1496,7 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 		logFile = f
 	}
 
-	configureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	var redactFn func([]byte) []byte
 	redactMaxLen := 0
 	if m.output != nil {
@@ -1594,6 +1580,27 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	return &snapshot, nil
 }
 
+// signalKill terminates bt's process group while the leader is un-reaped or
+// pidfd-pinned; otherwise it falls back to cmd.Process.Kill() so unpinned
+// platforms without WaitBeforeReap (such as Windows) still terminate the leader
+// without racing raw kill(-pid) against PID reuse.
+func (bt *bgTask) signalKill() {
+	if bt == nil || bt.cmd == nil {
+		return
+	}
+	bt.mu.Lock()
+	signaled := false
+	leaderExited := bt.leaderExited
+	if !bt.reaped || bt.pgPin.Pinned() {
+		procutil.KillProcessGroupOrProcess(bt.cmd, syscall.SIGKILL)
+		signaled = true
+	}
+	bt.mu.Unlock()
+	if !signaled && !leaderExited && procutil.OSProcessKillSafeAfterReap() && bt.cmd.Process != nil {
+		_ = bt.cmd.Process.Kill()
+	}
+}
+
 func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	if bt.trackedInBGWG {
 		defer m.bgWG.Done()
@@ -1611,37 +1618,91 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	}
 	defer closeResources()
 
-	waitDone := make(chan error, 1)
-	go func() {
-		err := bt.cmd.Wait()
+	//Why: Pin the leader PID via pidfd on bt under bt.mu before spawning cmd.Wait()
+	// so watchBGTask/signalKillBGTask can safely signal -pid even after leader exit
+	// until the deferred Close() clears bt.pgPin under bt.mu.
+	pgPin := pinProcessGroupFn(bt.cmd)
+	bt.mu.Lock()
+	bt.pgPin = pgPin
+	bt.mu.Unlock()
+	defer func() {
+		bt.mu.Lock()
+		pin := bt.pgPin
+		bt.pgPin = nil
+		bt.mu.Unlock()
+		pin.Close()
+	}()
+	pinned := pgPin.Pinned()
+	var onReapedOnce sync.Once
+	fireOnReaped := func() {
 		bt.mu.Lock()
 		bt.reaped = true
+		onReaped := bt.onReaped
 		bt.mu.Unlock()
+		//Why: Invoke onReaped strictly after cmd.Wait() returns so callers relying
+		// on the documented post-Wait contract never observe premature reaping.
+		if onReaped != nil {
+			onReapedOnce.Do(onReaped)
+		}
+	}
+	waitDone := make(chan error, 1)
+	go func() {
+		if !pinned {
+			if waitBeforeReapFn(bt.cmd) {
+				//Why: Without a pidfd pin, the leader is still an un-reaped zombie whose
+				// PID/PGID cannot be reused yet. Quiesce any lingering same-PGID descendants,
+				// invoke customCancel while still un-reaped, and then invoke beforeReap
+				// (e.g. PreparedCommand.MarkReaped) BEFORE cmd.Wait() so a concurrent
+				// KillBG/taskCtx.Done() invoking a non-Once customCancel after cmd.Wait()
+				// starts cannot send raw kill(-pid) to a recycled PGID.
+				bt.mu.Lock()
+				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+				bt.leaderExited = true
+				bt.reaped = true
+				beforeReap := bt.beforeReap
+				bt.mu.Unlock()
+				if bt.customCancel != nil {
+					bt.customCancel()
+				}
+				if beforeReap != nil {
+					beforeReap()
+				}
+			} else if procutil.OSProcessKillSafeAfterReap() {
+				//Why: Neither pidfd nor WaitBeforeReap is available, but this OS guarantees
+				// race-free os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE /
+				// Linux waitid). Mark bt.reaped before cmd.Wait() so KillBG/ctx.Done falls back
+				// to cmd.Process.Kill() instead of racing raw kill(-pid) with reap, and notify
+				// beforeReap so external guards (e.g. PreparedCommand) also suppress raw
+				// kill(-pid) in customCancel() before cmd.Wait() begins.
+				bt.mu.Lock()
+				bt.reaped = true
+				beforeReap := bt.beforeReap
+				bt.mu.Unlock()
+				if beforeReap != nil {
+					beforeReap()
+				}
+			}
+			//Why: When WaitBeforeReap fails on platforms without race-free post-reap
+			// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
+			// leave bt.reaped unmarked until cmd.Wait() returns so cancellation/KillBG can
+			// still terminate a live process instead of hanging indefinitely on <-waitDone.
+		}
+		err := bt.cmd.Wait()
+		fireOnReaped()
 		waitDone <- err
 	}()
 
 	var waitErr error
 	timedOut := false
 	cleanedUp := false
-	leaderReaped := false
 	select {
 	case waitErr = <-waitDone:
-		leaderReaped = true
-		if bt.onReaped != nil {
-			bt.onReaped()
-		}
 	case <-taskCtx.Done():
 		timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
-		//Why: Rely on os/exec's synchronized cmd.Cancel hook when present; only fall back
-		// to manual killProcessGroup under bt.mu when cmd.Cancel is nil and leader not yet reaped.
-		if bt.cmd != nil && bt.cmd.Cancel == nil {
-			bt.mu.Lock()
-			stillLive := !bt.reaped
-			bt.mu.Unlock()
-			if stillLive {
-				killProcessGroup(bt.cmd)
-			}
-		}
+		//Why: Background tasks use ConfigureManagedProcessGroup (cmd.Cancel = nil) so
+		// watchBGTask owns full process-group teardown (-pid) under bt.mu before reap
+		// or while bt.pgPin prevents PID/PGID reuse.
+		bt.signalKill()
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
@@ -1650,10 +1711,6 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			cleanedUp = true
 		}
 		waitErr = <-waitDone
-		leaderReaped = true
-		if bt.onReaped != nil {
-			bt.onReaped()
-		}
 	}
 
 	bt.mu.Lock()
@@ -1663,14 +1720,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if !timedOut {
 			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		}
-		if !leaderReaped && bt.cmd != nil && bt.cmd.Cancel == nil {
-			bt.mu.Lock()
-			stillLive := !bt.reaped
-			bt.mu.Unlock()
-			if stillLive {
-				killProcessGroup(bt.cmd)
-			}
-		}
+		bt.signalKill()
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
@@ -1679,8 +1729,12 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			cleanedUp = true
 		}
 	}
+	//Why: Always quiesce lingering same-PGID descendants on completion while bt.pgPin
+	// still prevents kernel PID/PGID reuse (matching the unpinned WaitBeforeReap path,
+	// WaitWithContext, and Engine.Run) before releasing repo locks or running post hooks.
+	bt.signalKill()
 	// Always quiesce external background processes (e.g. Docker subagent containers
-	// or detached child groups) before formatSummary / EnforceWritePolicy executes.
+	// or detached/env-scrubbed child groups) before formatSummary / EnforceWritePolicy executes.
 	if bt.customCancel != nil {
 		bt.customCancel()
 	}
@@ -1689,7 +1743,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	}
 
 	now := time.Now()
-	exitCode := extractCommandExitCode(bt.cmd, waitErr)
+	exitCode := procutil.ExtractExitCode(bt.cmd, waitErr)
 
 	bt.mu.Lock()
 	wasKilled := bt.killRequested
@@ -2168,7 +2222,6 @@ func (m *Manager) KillBGAuthorized(id string, authorize func(project string) err
 func (m *Manager) signalKillBGTask(bt *bgTask) {
 	bt.mu.Lock()
 	alreadyDone := bt.info.Status != BGStatusRunning
-	reaped := bt.reaped
 	if !alreadyDone {
 		bt.killRequested = true
 	}
@@ -2176,16 +2229,10 @@ func (m *Manager) signalKillBGTask(bt *bgTask) {
 
 	if !alreadyDone {
 		bt.cancel()
-		//Why: bt.cancel() triggers os/exec's synchronized cmd.Cancel hook for CommandContext
-		// processes; avoid an unsynchronized killProcessGroup call that could race with cmd.Wait().
-		if !reaped && bt.cmd != nil && bt.cmd.Cancel == nil {
-			bt.mu.Lock()
-			stillLive := !bt.reaped
-			bt.mu.Unlock()
-			if stillLive {
-				killProcessGroup(bt.cmd)
-			}
-		}
+		//Why: Background tasks use ConfigureManagedProcessGroup (cmd.Cancel = nil);
+		// kill the entire process group (-pid) under bt.mu while !bt.reaped or while
+		// bt.pgPin prevents kernel PID/PGID reuse.
+		bt.signalKill()
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
@@ -2358,30 +2405,6 @@ func clampTimeout(requested, def, max time.Duration) time.Duration {
 		return max
 	}
 	return d
-}
-
-// Why: When a command exits 0 but an escaped descendant keeps stdout/stderr open,
-// Go's cmd.Wait() returns exec.ErrWaitDelay after WaitDelay while cmd.ProcessState
-// holds the authoritative exit status (0). Checking ProcessState prevents false failures.
-func extractCommandExitCode(cmd *exec.Cmd, err error) int {
-	if err == nil {
-		return 0
-	}
-	if errors.Is(err, exec.ErrWaitDelay) && cmd != nil && cmd.ProcessState != nil {
-		return cmd.ProcessState.ExitCode()
-	}
-	return extractExitCode(err)
-}
-
-func extractExitCode(err error) int {
-	if err == nil {
-		return 0
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode()
-	}
-	return -1
 }
 
 func missingToolName(err error, fallback string) string {
@@ -2685,28 +2708,6 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 	return commit, release, releaseLifecycle, nil
 }
 
-// setEnvPairs returns a copy of env with each key in pairs replaced (or appended)
-// so non-interactive control-plane defaults cannot be overridden by host env vars.
-func setEnvPairs(env []string, pairs [][2]string) []string {
-	blocked := make(map[string]struct{}, len(pairs))
-	for _, kv := range pairs {
-		blocked[kv[0]] = struct{}{}
-	}
-	out := make([]string, 0, len(env)+len(pairs))
-	for _, entry := range env {
-		if k, _, ok := strings.Cut(entry, "="); ok {
-			if _, override := blocked[k]; override {
-				continue
-			}
-		}
-		out = append(out, entry)
-	}
-	for _, kv := range pairs {
-		out = append(out, kv[0]+"="+kv[1])
-	}
-	return out
-}
-
 func (m *Manager) newSyncOutputBuffer(taskID string, creds *ControlCredentials) *lockedBuffer {
 	return m.newSyncOutputBufferWithLimit(taskID, creds, maxSyncMemoryBytes)
 }
@@ -2766,17 +2767,34 @@ func abortUnregisteredBGTask(bt *bgTask) {
 	if bt == nil {
 		return
 	}
+	//Why: Pin the leader PID before killing/reaping and always fire bt.onReaped()
+	// immediately after cmd.Wait() (strictly before bt.onComplete) so downstream
+	// policy hooks (e.g. enforceRolePolicy -> prepCmd.Cancel) see ReapGuard marked
+	// reaped and can never send raw -pid signals to a recycled PGID.
+	var pin *procutil.ProcessGroupPin
+	if bt.cmd != nil {
+		pin = procutil.PinProcessGroup(bt.cmd)
+		defer pin.Close()
+	}
 	if bt.cancel != nil {
 		bt.cancel()
 	}
-	if bt.cmd != nil && bt.cmd.Cancel == nil {
-		killProcessGroup(bt.cmd)
+	if bt.cmd != nil {
+		//Why: Fall back to bt.cmd.Process.Kill() if strict -pgid signaling fails
+		// (e.g. escaped PGID or EPERM on group) so bt.cmd.Wait() cannot hang Shutdown.
+		procutil.KillProcessGroupOrProcess(bt.cmd, syscall.SIGKILL)
 	}
 	if bt.customCancel != nil {
 		bt.customCancel()
 	}
 	if bt.cmd != nil && bt.cmd.Process != nil {
 		_ = bt.cmd.Wait()
+	}
+	bt.mu.Lock()
+	bt.reaped = true
+	bt.mu.Unlock()
+	if bt.onReaped != nil {
+		bt.onReaped()
 	}
 	if bt.logFile != nil {
 		_ = bt.logFile.Close()

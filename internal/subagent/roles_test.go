@@ -1,13 +1,16 @@
 package subagent
 
 import (
+	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 func TestResolveRolePolicyRoutingAndOverrideGuards(t *testing.T) {
@@ -353,5 +356,76 @@ func TestEnforceWritePolicyDetectsSkippedDirsAndFullGitSubtree(t *testing.T) {
 	}
 	if footer := FormatWritePolicyFooter(audit); !strings.Contains(footer, "INCOMPLETE ROLLBACK") {
 		t.Fatalf("expected INCOMPLETE ROLLBACK in footer, got:\n%s", footer)
+	}
+}
+
+func TestCaptureRegularFileZeroRemainingBudgetFallsBackToHash(t *testing.T) {
+	repo := t.TempDir()
+	emptyPath := filepath.Join(repo, "empty.txt")
+	if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(emptyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	safeRoot, err := security.OpenSafeRoot(repo)
+	if err != nil {
+		t.Fatalf("OpenSafeRoot: %v", err)
+	}
+	defer func() { _ = safeRoot.Close() }()
+
+	capturedBytes := int64(maxSnapshotTotalBytes)
+	entry, err := captureRegularFile(safeRoot, "empty.txt", info, true, &capturedBytes)
+	if err != nil {
+		t.Fatalf("captureRegularFile: %v", err)
+	}
+	if entry.captured || len(entry.data) != 0 {
+		t.Fatalf("expected hash-only fallback when remaining budget is 0, got captured=%v len=%d", entry.captured, len(entry.data))
+	}
+	if wantHash := sha256.Sum256(nil); entry.hash != wantHash {
+		t.Fatalf("hash mismatch: got %x, want %x", entry.hash, wantHash)
+	}
+}
+
+func TestEnforceWritePolicyRejectsBackslashFilenameOnUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("literal backslash filenames are Unix-specific")
+	}
+	if matchesRoleAnyGlob("docs\\evil.go", []string{"docs/**"}) {
+		t.Fatalf("expected docs\\evil.go to be denied by docs/** on Unix")
+	}
+	repo := t.TempDir()
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	evilPath := filepath.Join(repo, "docs\\evil.go")
+	if err := os.WriteFile(evilPath, []byte("package evil\n"), 0o644); err != nil {
+		t.Fatalf("write backslash file: %v", err)
+	}
+	//Why: SafeRoot rejects literal backslashes in relative paths, so post-run
+	// snapshot fails closed instead of allowing a backslash-named root file.
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err == nil && !audit.PolicyViolation {
+		t.Fatalf("expected EnforceWritePolicy to fail closed or flag violation for docs\\evil.go, got audit=%+v", audit)
+	}
+	if err == nil {
+		if _, statErr := os.Lstat(evilPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected docs\\evil.go to be rolled back, err=%v", statErr)
+		}
+	}
+}
+
+func TestResolveRolePolicyNoRolesRejectsGitOverlapOverride(t *testing.T) {
+	if _, err := ResolveRolePolicy(config.SubagentConfig{}, "", []string{"**"}); err == nil {
+		t.Fatalf("expected no-roles override \"**\" to be rejected due to .git overlap")
+	}
+	pol, err := ResolveRolePolicy(config.SubagentConfig{}, "", []string{"docs/**"})
+	if err != nil {
+		t.Fatalf("expected narrow no-roles override \"docs/**\" to succeed, got: %v", err)
+	}
+	if !pol.EnforceScope || len(pol.WritablePaths) != 1 || pol.WritablePaths[0] != "docs/**" {
+		t.Fatalf("unexpected resolved policy: %+v", pol)
 	}
 }

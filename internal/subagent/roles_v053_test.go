@@ -387,3 +387,93 @@ func TestEnforceWritePolicyRestoresSymlinkInsideDeletedDir(t *testing.T) {
 		t.Fatalf("expected symlink %q restored to ../shared/hero.png, got target=%q err=%v", linkPath, gotTarget, err)
 	}
 }
+
+func TestEnforceWritePolicyRejectsMalformedDeniedGlob(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, []string{"[unclosed"})
+	if err == nil {
+		t.Fatalf("expected EnforceWritePolicy to reject malformed denied glob")
+	}
+	if audit == nil || !audit.PolicyViolation {
+		t.Fatalf("expected PolicyViolation=true on malformed denied glob, got %+v", audit)
+	}
+}
+
+func TestDeriveLandlockRWDirsWithDeniedExcludesEnclosingDirAndLeadingWildcard(t *testing.T) {
+	repo := t.TempDir()
+	for _, rel := range []string{"docs/secret", "docs/public", "src"} {
+		if err := os.MkdirAll(filepath.Join(repo, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Enclosing dir `docs` overlaps `docs/secret/**` and must not be granted RW.
+	dirs := DeriveLandlockRWDirsWithDenied(repo, []string{"docs/**"}, []string{"docs/secret/**"})
+	if len(dirs) != 0 {
+		t.Fatalf("expected enclosing dir with denied descendant to be excluded, got %v", dirs)
+	}
+	// Leading wildcard must never widen to repoRoot when deniedGlobs are active.
+	dirs = DeriveLandlockRWDirsWithDenied(repo, []string{"**/*.md"}, []string{"docs/secret/**"})
+	if len(dirs) != 0 {
+		t.Fatalf("expected leading wildcard with deniedGlobs to fail closed, got %v", dirs)
+	}
+	// Non-overlapping concrete dirs must remain RW.
+	dirs = DeriveLandlockRWDirsWithDenied(repo, []string{"docs/public/**", "src/**"}, []string{"docs/secret/**"})
+	if len(dirs) != 2 {
+		t.Fatalf("expected 2 non-overlapping RW dirs, got %v", dirs)
+	}
+	realRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		realRepo = repo
+	}
+	if dirs[0] != filepath.Join(realRepo, "docs", "public") || dirs[1] != filepath.Join(realRepo, "src") {
+		t.Fatalf("unexpected non-overlapping RW dirs: %v", dirs)
+	}
+}
+
+func TestEnforceWritePolicySkippedDirDeniedSubtreeAndUnreadableGitDir(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "vendor", "secret"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(repo, "vendor", "secret", "key.txt")
+	if err := os.WriteFile(secretFile, []byte("orig"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	if err := os.WriteFile(secretFile, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	audit, enforceErr := EnforceWritePolicy(snap, repo, []string{"vendor/**"}, []string{"vendor/secret/**"})
+	if enforceErr == nil || audit == nil || !audit.PolicyViolation {
+		t.Fatalf("expected PolicyViolation and fail-closed error for denied subtree under skipped dir, got err=%v audit=%+v", enforceErr, audit)
+	}
+
+	// Baseline capture must fail closed when a .git subdirectory is unreadable (non-root).
+	if os.Geteuid() == 0 {
+		return
+	}
+	gitRepo := t.TempDir()
+	hooksDir := filepath.Join(gitRepo, ".git", "hooks")
+	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hooksDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(hooksDir, 0o755)
+	})
+	if _, err := CaptureWorkspaceSnapshot(gitRepo); err == nil {
+		t.Fatalf("expected CaptureWorkspaceSnapshot to fail closed on unreadable .git/hooks")
+	}
+}

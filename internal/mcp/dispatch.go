@@ -285,6 +285,11 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				}
 				return base
 			},
+			BeforeReap: func() {
+				if prepCmd != nil {
+					prepCmd.MarkReaped()
+				}
+			},
 			OnReaped: func() {
 				if prepCmd != nil {
 					prepCmd.MarkReaped()

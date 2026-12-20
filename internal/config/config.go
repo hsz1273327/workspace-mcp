@@ -2043,6 +2043,16 @@ func validateGitCommitPolicyConfig(gcp GitCommitPolicyConfig) error {
 			return fmt.Errorf("invalid execution.control_cli.git_commit_policy.allowed_branch_prefixes entry %q", p)
 		}
 	}
+	for _, g := range gcp.PublicSurfaceGlobs {
+		if err := validateRolePathGlob(g, true); err != nil {
+			return fmt.Errorf("invalid execution.control_cli.git_commit_policy.public_surface_globs entry %q: %w", g, err)
+		}
+	}
+	for _, g := range gcp.DocGlobs {
+		if err := validateRolePathGlob(g, true); err != nil {
+			return fmt.Errorf("invalid execution.control_cli.git_commit_policy.doc_globs entry %q: %w", g, err)
+		}
+	}
 	for projKey, override := range gcp.Projects {
 		if err := validateAllowedProjectEntry(projKey); err != nil {
 			return fmt.Errorf("invalid execution.control_cli.git_commit_policy.projects key %q: %w", projKey, err)
@@ -2053,6 +2063,16 @@ func validateGitCommitPolicyConfig(gcp GitCommitPolicyConfig) error {
 		for _, p := range override.AllowedBranchPrefixes {
 			if strings.TrimSpace(p) == "" || containsCRLF(p) {
 				return fmt.Errorf("invalid execution.control_cli.git_commit_policy.projects[%q].allowed_branch_prefixes entry %q", projKey, p)
+			}
+		}
+		for _, g := range override.PublicSurfaceGlobs {
+			if err := validateRolePathGlob(g, true); err != nil {
+				return fmt.Errorf("invalid execution.control_cli.git_commit_policy.projects[%q].public_surface_globs entry %q: %w", projKey, g, err)
+			}
+		}
+		for _, g := range override.DocGlobs {
+			if err := validateRolePathGlob(g, true); err != nil {
+				return fmt.Errorf("invalid execution.control_cli.git_commit_policy.projects[%q].doc_globs entry %q: %w", projKey, g, err)
 			}
 		}
 	}

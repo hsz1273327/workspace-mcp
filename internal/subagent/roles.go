@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // maxSnapshotFiles bounds role-policy snapshot cardinality (var for unit tests).
@@ -95,14 +96,22 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 			return nil, fmt.Errorf("unknown subagent role %q (no subagent.roles configured)", trimmedRole)
 		}
 		if len(overrideWritable) > 0 {
-			for _, p := range overrideWritable {
-				if err := validateRelativeRoleGlob(p); err != nil {
-					return nil, fmt.Errorf("invalid writable_paths entry %q: %w", p, err)
+			denied := []string{".git", ".git/**", "**/.git", "**/.git/**"}
+			overrideDenied := []string{".git", ".git/**"}
+			cleaned := make([]string, 0, len(overrideWritable))
+			for _, raw := range overrideWritable {
+				p := strings.TrimSpace(raw)
+				if err := security.ValidateRelativeGlob(p); err != nil {
+					return nil, fmt.Errorf("invalid writable_paths entry %q: %w", raw, err)
 				}
+				if matchesRoleAnyGlob(p, denied) || overlapsRoleAnyGlob(p, overrideDenied) {
+					return nil, fmt.Errorf("writable_paths override %q conflicts with protected .git denied_paths", raw)
+				}
+				cleaned = append(cleaned, p)
 			}
 			return &ResolvedRolePolicy{
-				WritablePaths: append([]string(nil), overrideWritable...),
-				DeniedPaths:   []string{".git", ".git/**", "**/.git", "**/.git/**"},
+				WritablePaths: cleaned,
+				DeniedPaths:   denied,
 				EnforceScope:  true,
 			}, nil
 		}
@@ -128,12 +137,22 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 		return nil, fmt.Errorf("unknown subagent role %q (available: %s)", trimmedRole, strings.Join(names, ", "))
 	}
 
+	for _, raw := range roleCfg.WritablePaths {
+		if err := security.ValidateRelativeGlob(raw); err != nil {
+			return nil, fmt.Errorf("role %q has invalid writable_paths entry %q: %w", trimmedRole, raw, err)
+		}
+	}
+	for _, raw := range roleCfg.DeniedPaths {
+		if err := security.ValidateRelativeGlobWithOptions(raw, true); err != nil {
+			return nil, fmt.Errorf("role %q has invalid denied_paths entry %q: %w", trimmedRole, raw, err)
+		}
+	}
 	denied := make([]string, 0, len(roleCfg.DeniedPaths)+2)
 	denied = append(denied, ".git", ".git/**", "**/.git", "**/.git/**")
 	denied = append(denied, roleCfg.DeniedPaths...)
 	//Why: Keep "**/.git/**" out of glob-overlap checks so valid narrow recursive overrides
 	// (e.g. "internal/helper/**") are not false-rejected; explicit .git segments are blocked by
-	// validateRelativeRoleGlob and runtime EnforceWritePolicy still protects all nested .git dirs.
+	// security.ValidateRelativeGlob and runtime EnforceWritePolicy still protects all nested .git dirs.
 	overrideDenied := make([]string, 0, len(roleCfg.DeniedPaths)+2)
 	overrideDenied = append(overrideDenied, ".git", ".git/**")
 	overrideDenied = append(overrideDenied, roleCfg.DeniedPaths...)
@@ -146,7 +165,7 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 		cleaned := make([]string, 0, len(overrideWritable))
 		for _, raw := range overrideWritable {
 			p := strings.TrimSpace(raw)
-			if err := validateRelativeRoleGlob(p); err != nil {
+			if err := security.ValidateRelativeGlob(p); err != nil {
 				return nil, fmt.Errorf("invalid writable_paths override %q: %w", raw, err)
 			}
 			if matchesRoleAnyGlob(p, denied) || overlapsRoleAnyGlob(p, overrideDenied) {
@@ -174,28 +193,6 @@ func ResolveRolePolicy(cfg config.SubagentConfig, roleName string, overrideWrita
 		Timeout:       roleCfg.Timeout.Duration,
 		EnforceScope:  true,
 	}, nil
-}
-
-func validateRelativeRoleGlob(raw string) error {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return errors.New("path pattern cannot be empty")
-	}
-	if strings.ContainsAny(s, "\r\n\x00") {
-		return errors.New("contains control characters")
-	}
-	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") {
-		return errors.New("must be relative to repository root")
-	}
-	for _, seg := range strings.Split(strings.ReplaceAll(s, "\\", "/"), "/") {
-		if seg == ".." {
-			return errors.New("cannot contain '..' traversal")
-		}
-		if strings.EqualFold(seg, ".git") {
-			return errors.New("cannot target .git metadata")
-		}
-	}
-	return nil
 }
 
 type snapshotEntry struct {
@@ -229,6 +226,11 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 		return nil, fmt.Errorf("open repo root for snapshot: %w", err)
 	}
 	defer func() { _ = root.Close() }()
+	safeRoot, err := security.OpenSafeRoot(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open safe repo root for snapshot: %w", err)
+	}
+	defer func() { _ = safeRoot.Close() }()
 
 	files := make(map[string]snapshotEntry)
 	symlinks := make(map[string]string)
@@ -244,10 +246,10 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 		return nil
 	}
 	// Capture .git metadata first so security-critical Git files always get priority in maxSnapshotTotalBytes.
-	if err := captureGitMetadataSnapshot(root, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap, captureData, &capturedBytes, skippedBudget); err != nil {
+	if err := captureGitMetadataSnapshot(root, safeRoot, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap, captureData, &capturedBytes, skippedBudget); err != nil {
 		return nil, err
 	}
-	if err := walkRootFiles(root, repoRoot, "", files, symlinks, dirs, other, skippedDirs, captureData, &capturedBytes, skippedBudget); err != nil {
+	if err := walkRootFiles(root, safeRoot, repoRoot, "", files, symlinks, dirs, other, skippedDirs, captureData, &capturedBytes, skippedBudget); err != nil {
 		return nil, err
 	}
 	return &WorkspaceSnapshot{
@@ -260,9 +262,14 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 	}, nil
 }
 
-func hashFileInRoot(root *os.Root, rel string) ([32]byte, error) {
+func hashFileInRoot(safeRoot *security.SafeRoot, rel string) ([32]byte, error) {
 	var zero [32]byte
-	f, err := root.Open(rel)
+	//Why: Snapshot hashing intentionally reads .git/ metadata files as well as workspace files,
+	// so DenyGitMetadata stays false while RejectSymlinks and RegularOnly prevent TOCTOU swaps.
+	f, err := security.OpenReadOnlyInRoot(safeRoot, rel, security.SafeOpenOptions{
+		RejectSymlinks: true,
+		RegularOnly:    true,
+	})
 	if err != nil {
 		return zero, err
 	}
@@ -282,33 +289,36 @@ func normalizeSnapshotMode(m fs.FileMode) fs.FileMode {
 	return m & snapshotModeMask
 }
 
-func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData bool, capturedBytes *int64) (snapshotEntry, error) {
-	if !captureData || info.Size() > maxSnapshotFileBytes || *capturedBytes+info.Size() > maxSnapshotTotalBytes {
-		sum, err := hashFileInRoot(root, rel)
+func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInfo, captureData bool, capturedBytes *int64) (snapshotEntry, error) {
+	//Why: Compute remaining budget explicitly and require rem > 0 so a 0-byte stat
+	// when capturedBytes == maxSnapshotTotalBytes never passes MaxBytes == 0
+	// (unbounded) into security.ReadFileInRoot.
+	rem := maxSnapshotTotalBytes - *capturedBytes
+	if !captureData || rem <= 0 || info.Size() < 0 || info.Size() > maxSnapshotFileBytes || info.Size() > rem {
+		sum, err := hashFileInRoot(safeRoot, rel)
 		if err != nil {
 			return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
 		}
 		return snapshotEntry{hash: sum, mode: normalizeSnapshotMode(info.Mode()), captured: false}, nil
 	}
 	limit := int64(maxSnapshotFileBytes)
-	if rem := maxSnapshotTotalBytes - *capturedBytes; rem < limit {
+	if rem < limit {
 		limit = rem
 	}
-	f, openErr := root.Open(rel)
-	if openErr != nil {
-		return snapshotEntry{}, fmt.Errorf("open %q: %w", rel, openErr)
-	}
-	data, readErr := io.ReadAll(io.LimitReader(f, limit+1))
-	_ = f.Close()
+	data, readErr := security.ReadFileInRoot(safeRoot, rel, security.SafeOpenOptions{
+		RejectSymlinks: true,
+		RegularOnly:    true,
+		MaxBytes:       limit,
+	})
 	if readErr != nil {
-		return snapshotEntry{}, fmt.Errorf("read %q: %w", rel, readErr)
-	}
-	if int64(len(data)) > limit {
-		sum, err := hashFileInRoot(root, rel)
-		if err != nil {
-			return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
+		if errors.Is(readErr, security.ErrFileTooLarge) {
+			sum, err := hashFileInRoot(safeRoot, rel)
+			if err != nil {
+				return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
+			}
+			return snapshotEntry{hash: sum, mode: normalizeSnapshotMode(info.Mode()), captured: false}, nil
 		}
-		return snapshotEntry{hash: sum, mode: normalizeSnapshotMode(info.Mode()), captured: false}, nil
+		return snapshotEntry{}, fmt.Errorf("read %q: %w", rel, readErr)
 	}
 	*capturedBytes += int64(len(data))
 	return snapshotEntry{
@@ -319,16 +329,25 @@ func captureRegularFile(root *os.Root, rel string, info fs.FileInfo, captureData
 	}, nil
 }
 
-func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
+func captureGitMetadataSnapshot(root *os.Root, safeRoot *security.SafeRoot, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
 	gitInfo, err := root.Lstat(".git")
-	if err != nil || !gitInfo.IsDir() {
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat .git for snapshot: %w", err)
+	}
+	if !gitInfo.IsDir() {
 		return nil
 	}
 
 	captureSingle := func(rel string) error {
 		info, err := root.Lstat(rel)
 		if err != nil {
-			return nil
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("stat git metadata %q: %w", rel, err)
 		}
 		if checkCap != nil {
 			if err := checkCap(); err != nil {
@@ -343,7 +362,7 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		entry, capErr := captureRegularFile(root, rel, info, captureData, capturedBytes)
+		entry, capErr := captureRegularFile(safeRoot, rel, info, captureData, capturedBytes)
 		if capErr != nil {
 			return capErr
 		}
@@ -361,12 +380,12 @@ func captureGitMetadataSnapshot(root *os.Root, repoRoot string, files map[string
 	walkGitSubtree = func(relDir string) error {
 		d, err := root.Open(relDir)
 		if err != nil {
-			return nil
+			return fmt.Errorf("open git metadata dir %q: %w", relDir, err)
 		}
 		entries, rdErr := d.ReadDir(-1)
 		_ = d.Close()
 		if rdErr != nil {
-			return nil
+			return fmt.Errorf("read git metadata dir %q: %w", relDir, rdErr)
 		}
 		for _, e := range entries {
 			child := relDir + "/" + e.Name()
@@ -433,6 +452,12 @@ type skippedDirBudget struct {
 }
 
 func hashSkippedDirTree(root *os.Root, repoRoot, relDir string, budget *skippedDirBudget) ([32]byte, error) {
+	return hashSkippedDirTreeWithNestedGit(root, repoRoot, relDir, budget, nil)
+}
+
+// hashSkippedDirTreeWithNestedGit hashes a skipped dependency subtree while splitting out
+// any nested .git metadata entries into nestedGit so writable globs like vendor/** cannot mask them.
+func hashSkippedDirTreeWithNestedGit(root *os.Root, repoRoot, relDir string, budget *skippedDirBudget, nestedGit map[string][32]byte) ([32]byte, error) {
 	var zero [32]byte
 	if budget == nil {
 		budget = &skippedDirBudget{}
@@ -465,6 +490,55 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string, budget *skippedD
 			// .git/objects/info/alternates is tracked individually with full content
 			// rollback in snap.files; exclude it from the skipped-dir digest so restoring it doesn't flag .git/objects.
 			if child == ".git/objects/info/alternates" {
+				continue
+			}
+			//Why: Never allow a permitted dependency tree (e.g. writable_paths: ["vendor/**"])
+			// to absorb edits to nested .git metadata; track nested .git entries separately so
+			// EnforceWritePolicy always rejects them via hasGitMetadataSegment.
+			if nestedGit != nil && !strings.EqualFold(relDir, ".git/objects") && strings.EqualFold(e.Name(), ".git") {
+				if e.Type()&fs.ModeSymlink != 0 {
+					target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(child)))
+					nestedGit[child] = sha256.Sum256([]byte("L:" + target))
+					continue
+				}
+				if e.IsDir() {
+					gitDigest, gitErr := hashSkippedDirTreeWithNestedGit(root, repoRoot, child, budget, nil)
+					if gitErr != nil {
+						return gitErr
+					}
+					nestedGit[child] = gitDigest
+					continue
+				}
+				gitH := sha256.New()
+				_, _ = fmt.Fprintf(gitH, "%s\x00%s\x00", child, e.Type().String())
+				if info, statErr := e.Info(); statErr == nil {
+					_, _ = fmt.Fprintf(gitH, "F:%o:%d:%d\x00", info.Mode(), info.Size(), info.ModTime().UnixNano())
+					if info.Mode().IsRegular() {
+						if budget.files >= maxSkippedDirContentFiles || budget.bytes+info.Size() > maxSkippedDirContentBytes {
+							return fmt.Errorf(
+								"skipped directory %q exceeds content-hash snapshot budget (%d files / %d bytes); refusing metadata-only verification",
+								relDir, maxSkippedDirContentFiles, maxSkippedDirContentBytes,
+							)
+						}
+						f, openErr := root.Open(child)
+						if openErr != nil {
+							return fmt.Errorf("hash skipped file %q: %w", child, openErr)
+						}
+						n, copyErr := io.Copy(gitH, io.LimitReader(f, info.Size()+1))
+						_ = f.Close()
+						if copyErr != nil {
+							return fmt.Errorf("read skipped file %q: %w", child, copyErr)
+						}
+						if n > info.Size() || budget.bytes+n > maxSkippedDirContentBytes {
+							return fmt.Errorf("skipped file %q exceeded expected size/budget during hashing", child)
+						}
+						budget.bytes += n
+						budget.files++
+					}
+				}
+				var gitSum [32]byte
+				copy(gitSum[:], gitH.Sum(nil))
+				nestedGit[child] = gitSum
 				continue
 			}
 			_, _ = fmt.Fprintf(h, "%s\x00%s\x00", child, e.Type().String())
@@ -521,7 +595,7 @@ func hashSkippedDirTree(root *os.Root, repoRoot, relDir string, budget *skippedD
 	return sum, nil
 }
 
-func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
+func walkRootFiles(root *os.Root, safeRoot *security.SafeRoot, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
 	var entries []fs.DirEntry
 	var err error
 	if relDir == "" {
@@ -567,14 +641,14 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 				if strings.EqualFold(rel, ".git") {
 					continue
 				}
-				digest, digestErr := hashSkippedDirTree(root, repoRoot, rel, skippedBudget)
+				digest, digestErr := hashSkippedDirTreeWithNestedGit(root, repoRoot, rel, skippedBudget, skippedDirs)
 				if digestErr != nil {
 					return digestErr
 				}
 				skippedDirs[rel] = digest
 				continue
 			}
-			if err := walkRootFiles(root, repoRoot, rel, out, symlinks, dirs, other, skippedDirs, captureData, capturedBytes, skippedBudget); err != nil {
+			if err := walkRootFiles(root, safeRoot, repoRoot, rel, out, symlinks, dirs, other, skippedDirs, captureData, capturedBytes, skippedBudget); err != nil {
 				return err
 			}
 			continue
@@ -591,7 +665,7 @@ func walkRootFiles(root *os.Root, repoRoot, relDir string, out map[string]snapsh
 		if statErr != nil {
 			return fmt.Errorf("stat %q: %w", rel, statErr)
 		}
-		snapEntry, capErr := captureRegularFile(root, rel, info, captureData, capturedBytes)
+		snapEntry, capErr := captureRegularFile(safeRoot, rel, info, captureData, capturedBytes)
 		if capErr != nil {
 			return capErr
 		}
@@ -615,6 +689,19 @@ type WritePolicyAudit struct {
 func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs, deniedGlobs []string) (*WritePolicyAudit, error) {
 	if snap == nil {
 		return &WritePolicyAudit{}, nil
+	}
+	//Why: Validate policy globs fail-closed even when EnforceWritePolicy is called
+	// directly outside ResolveRolePolicy so malformed deniedGlobs can never silently
+	// evaluate to false (fail-open).
+	for _, raw := range writableGlobs {
+		if err := security.ValidateRelativeGlob(raw); err != nil {
+			return &WritePolicyAudit{PolicyViolation: true}, fmt.Errorf("invalid writable_paths glob %q: %w", raw, err)
+		}
+	}
+	for _, raw := range deniedGlobs {
+		if err := security.ValidateRelativeGlobWithOptions(raw, true); err != nil {
+			return &WritePolicyAudit{PolicyViolation: true}, fmt.Errorf("invalid denied_paths glob %q: %w", raw, err)
+		}
 	}
 	// Post-run comparison only needs hashes and metadata, avoiding a second in-memory copy
 	// of workspace file contents while the baseline snapshot is still held.
@@ -680,15 +767,36 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		}
 	}
 
-	// 1b. Check created non-regular files (FIFOs, sockets, devices) unconditionally as violations.
-	for rel := range after.other {
-		if _, existed := snap.other[rel]; existed {
+	// 1b. Check created, modified, or deleted non-regular files (FIFOs, sockets, devices).
+	//Why: Newly created non-regular entries are unconditionally violations; deletions or
+	// mode/type changes of baseline non-regular entries outside writable_paths must also
+	// be recorded as violations and fail closed in UnrestoredPaths.
+	for rel, curMode := range after.other {
+		origMode, existed := snap.other[rel]
+		if !existed {
+			recordViolation(rel)
+			if rmErr := root.Remove(rel); rmErr == nil {
+				recordRollback(rel)
+			}
+			continue
+		}
+		if curMode != origMode {
+			if isPermitted(rel) {
+				audit.AllowedChanges = append(audit.AllowedChanges, rel)
+				continue
+			}
+			recordViolation(rel)
+		}
+	}
+	for rel := range snap.other {
+		if _, stillExists := after.other[rel]; stillExists {
+			continue
+		}
+		if isPermitted(rel) {
+			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
 		recordViolation(rel)
-		if rmErr := root.Remove(rel); rmErr == nil {
-			recordRollback(rel)
-		}
 	}
 
 	// 2. Check created or modified regular files.
@@ -737,16 +845,33 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 
 	// 3b. Remove newly created skipped dependency subtrees (e.g. rogue/node_modules)
 	// BEFORE removing newly created parent directories so parent removal does not fail ENOTEMPTY.
+	//Why: Skipped dependency trees are tracked by whole-subtree digest rather than
+	// per-file snapshots. Fail closed whenever any non-synthetic denied glob overlaps
+	// the subtree so nested denied_paths (e.g. vendor/secret/**) cannot be bypassed.
+	skippedOverlapDenied := filterSyntheticGitDeniedGlobs(deniedGlobs)
+	isSkippedDirPermitted := func(rel string) bool {
+		if !isPermitted(rel) {
+			return false
+		}
+		if len(skippedOverlapDenied) > 0 && overlapsRoleAnyGlob(rel+"/**", skippedOverlapDenied) {
+			return false
+		}
+		return true
+	}
 	for rel := range after.skippedDirs {
 		if _, existed := snap.skippedDirs[rel]; existed {
 			continue
 		}
-		if isPermitted(rel) {
+		if isSkippedDirPermitted(rel) {
 			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
 		recordViolation(rel)
-		if rmErr := removeDirTreeInRoot(root, rel); rmErr == nil {
+		if info, lerr := root.Lstat(rel); lerr == nil && (info.Mode()&fs.ModeSymlink != 0 || !info.IsDir()) {
+			if rmErr := root.Remove(rel); rmErr == nil {
+				recordRollback(rel)
+			}
+		} else if rmErr := removeDirTreeInRoot(root, rel); rmErr == nil {
 			recordRollback(rel)
 		}
 	}
@@ -885,7 +1010,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		if origDigest == afterDigest {
 			continue
 		}
-		if isPermitted(rel) {
+		if isSkippedDirPermitted(rel) {
 			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
@@ -895,7 +1020,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		if _, stillExists := after.skippedDirs[rel]; stillExists {
 			continue
 		}
-		if isPermitted(rel) {
+		if isSkippedDirPermitted(rel) {
 			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
@@ -1006,7 +1131,11 @@ func restoreFileInRoot(root *os.Root, relPath string, data []byte, perm fs.FileM
 			return rmDirErr
 		}
 	}
-	return root.Rename(tmpRel, relPath)
+	if err := root.Rename(tmpRel, relPath); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	return nil
 }
 
 func removeDirTreeInRoot(root *os.Root, relDir string) error {
@@ -1052,6 +1181,8 @@ func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs 
 		realRepoRoot = filepath.Clean(realRepoRoot)
 	}
 	repoPrefix := realRepoRoot + string(filepath.Separator)
+	overlapDenied := filterSyntheticGitDeniedGlobs(deniedGlobs)
+	hasNonSyntheticDenied := hasNonSyntheticDeniedGlobs(deniedGlobs)
 	seen := make(map[string]struct{})
 	var dirs []string
 	for _, raw := range writableGlobs {
@@ -1068,6 +1199,13 @@ func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs 
 			concrete = append(concrete, seg)
 		}
 		if len(concrete) == 0 {
+			if hasNonSyntheticDenied {
+				//Why: Landlock cannot subtract role-configured denied subtrees from an
+				// enclosing repoRoot RW rule; fail closed whenever user denied_paths exist,
+				// while allowing synthetic-only .git denies to rely on Docker RO overlays and
+				// post-run .git snapshot rollback.
+				continue
+			}
 			// Pattern starts with a wildcard (e.g. "**/*_test.go"): Landlock cannot filter by
 			// filename glob, so allow repoRoot in Landlock and rely on post-run snapshot rollback.
 			return []string{repoRoot}
@@ -1119,10 +1257,23 @@ func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs 
 		if realCand != realRepoRoot && !strings.HasPrefix(realCand, repoPrefix) {
 			continue
 		}
-		if len(deniedGlobs) > 0 && realCand != realRepoRoot {
-			relCand := filepath.ToSlash(strings.TrimPrefix(realCand, repoPrefix))
-			if matchesRoleAnyGlob(relCand, deniedGlobs) {
-				continue
+		if len(deniedGlobs) > 0 {
+			if realCand == realRepoRoot {
+				if hasNonSyntheticDenied {
+					//Why: Falling back to repoRoot for a missing concrete leaf would expose
+					// role-configured denied subtrees to writes in Landlock; fail closed.
+					continue
+				}
+			} else {
+				relCand := filepath.ToSlash(strings.TrimPrefix(realCand, repoPrefix))
+				if matchesRoleAnyGlob(relCand, deniedGlobs) {
+					continue
+				}
+				//Why: Exclude enclosing directories whenever any denied glob lies beneath
+				// them, because Landlock cannot carve out read-only exceptions inside an RW dir.
+				if leafInfo != nil && leafInfo.IsDir() && len(overlapDenied) > 0 && overlapsRoleAnyGlob(relCand+"/**", overlapDenied) {
+					continue
+				}
 			}
 		}
 		if _, ok := seen[candidate]; !ok {
@@ -1195,263 +1346,42 @@ func deriveConcreteDeniedPaths(repoRoot string, deniedGlobs []string) []string {
 }
 
 func matchesRoleAnyGlob(relPath string, globs []string) bool {
-	slashed := filepath.ToSlash(relPath)
-	for _, g := range globs {
-		if matchRoleGlob(strings.TrimSpace(g), slashed) {
-			return true
-		}
-	}
-	return false
+	return security.MatchAnyGlob(globs, relPath)
 }
 
 // overlapsRoleAnyGlob reports whether a writable glob pattern can match any path also
 // matched by any glob in denied.
 func overlapsRoleAnyGlob(pattern string, denied []string) bool {
-	p := strings.Trim(filepath.ToSlash(strings.TrimSpace(pattern)), "/")
-	if p == "" {
-		return false
-	}
-	for _, raw := range denied {
-		d := strings.Trim(filepath.ToSlash(strings.TrimSpace(raw)), "/")
-		if d == "" {
+	return security.OverlapsAnyGlob(pattern, denied)
+}
+
+// filterSyntheticGitDeniedGlobs drops only the two synthetic wildcard patterns
+// ("**/.git" and "**/.git/**") injected by ResolveRolePolicy, which syntactically
+// overlap every "<dir>/**" subtree, while preserving ".git", ".git/**", and all
+// role-configured denied globs.
+func filterSyntheticGitDeniedGlobs(deniedGlobs []string) []string {
+	out := make([]string, 0, len(deniedGlobs))
+	for _, dg := range deniedGlobs {
+		norm := strings.Trim(filepath.ToSlash(strings.TrimSpace(dg)), "/")
+		if norm == "**/.git" || norm == "**/.git/**" {
 			continue
 		}
-		if roleGlobsOverlap(p, d) {
-			return true
-		}
+		out = append(out, dg)
 	}
-	return false
+	return out
 }
 
-func roleGlobsOverlap(a, b string) bool {
-	aSegs := strings.Split(a, "/")
-	bSegs := strings.Split(b, "/")
-	memo := make(map[[2]int]bool, (len(aSegs)+1)*(len(bSegs)+1))
-	var dp func(i, j int) bool
-	dp = func(i, j int) bool {
-		key := [2]int{i, j}
-		if v, ok := memo[key]; ok {
-			return v
+// hasNonSyntheticDeniedGlobs reports whether deniedGlobs contains any pattern other than
+// the four synthetic .git deny globs always injected by ResolveRolePolicy.
+func hasNonSyntheticDeniedGlobs(deniedGlobs []string) bool {
+	for _, dg := range deniedGlobs {
+		norm := strings.Trim(filepath.ToSlash(strings.TrimSpace(dg)), "/")
+		if norm == "" || norm == ".git" || norm == ".git/**" || norm == "**/.git" || norm == "**/.git/**" {
+			continue
 		}
-		var res bool
-		switch {
-		case i == len(aSegs) && j == len(bSegs):
-			res = true
-		case i < len(aSegs) && aSegs[i] == "**":
-			res = dp(i+1, j) || (j < len(bSegs) && dp(i, j+1))
-		case j < len(bSegs) && bSegs[j] == "**":
-			res = dp(i, j+1) || (i < len(aSegs) && dp(i+1, j))
-		case i == len(aSegs) || j == len(bSegs):
-			res = false
-		default:
-			res = segmentGlobsOverlap(aSegs[i], bSegs[j]) && dp(i+1, j+1)
-		}
-		memo[key] = res
-		return res
-	}
-	return dp(0, 0)
-}
-
-type segmentAtomKind uint8
-
-const (
-	atomLit segmentAtomKind = iota
-	atomAny
-	atomStar
-	atomClass
-)
-
-type segmentAtom struct {
-	kind   segmentAtomKind
-	lit    rune
-	negate bool
-	ranges [][2]rune
-}
-
-func parseSegmentGlob(pattern string) ([]segmentAtom, bool) {
-	runes := []rune(pattern)
-	atoms := make([]segmentAtom, 0, len(runes))
-	for i := 0; i < len(runes); i++ {
-		switch runes[i] {
-		case '*':
-			if len(atoms) == 0 || atoms[len(atoms)-1].kind != atomStar {
-				atoms = append(atoms, segmentAtom{kind: atomStar})
-			}
-		case '?':
-			atoms = append(atoms, segmentAtom{kind: atomAny})
-		case '\\':
-			if i+1 >= len(runes) {
-				return nil, false
-			}
-			i++
-			atoms = append(atoms, segmentAtom{kind: atomLit, lit: runes[i]})
-		case '[':
-			i++
-			neg := false
-			if i < len(runes) && runes[i] == '^' {
-				neg = true
-				i++
-			}
-			var ranges [][2]rune
-			closed := false
-			for i < len(runes) {
-				if runes[i] == ']' && len(ranges) > 0 {
-					closed = true
-					break
-				}
-				lo := runes[i]
-				if lo == '\\' && i+1 < len(runes) {
-					i++
-					lo = runes[i]
-				}
-				hi := lo
-				if i+2 < len(runes) && runes[i+1] == '-' && runes[i+2] != ']' {
-					i += 2
-					hi = runes[i]
-					if hi == '\\' && i+1 < len(runes) {
-						i++
-						hi = runes[i]
-					}
-				}
-				if lo > hi {
-					return nil, false
-				}
-				ranges = append(ranges, [2]rune{lo, hi})
-				i++
-			}
-			if !closed {
-				return nil, false
-			}
-			atoms = append(atoms, segmentAtom{kind: atomClass, negate: neg, ranges: ranges})
-		default:
-			atoms = append(atoms, segmentAtom{kind: atomLit, lit: runes[i]})
-		}
-	}
-	return atoms, true
-}
-
-func (a segmentAtom) matchesRune(r rune) bool {
-	switch a.kind {
-	case atomAny:
-		return r != '/'
-	case atomLit:
-		return r == a.lit
-	case atomClass:
-		if r == '/' {
-			return false
-		}
-		inRange := false
-		for _, rg := range a.ranges {
-			if r >= rg[0] && r <= rg[1] {
-				inRange = true
-				break
-			}
-		}
-		if a.negate {
-			return !inRange
-		}
-		return inRange
-	default:
-		return false
-	}
-}
-
-func atomsOverlapSingleChar(a, b segmentAtom) bool {
-	if a.kind == atomAny || b.kind == atomAny {
-		return true
-	}
-	if a.kind == atomLit {
-		return b.matchesRune(a.lit)
-	}
-	if b.kind == atomLit {
-		return a.matchesRune(b.lit)
-	}
-	// Both are character classes: check boundary candidates plus a witness outside ranges.
-	candidates := make([]rune, 0, len(a.ranges)*2+len(b.ranges)*2+4)
-	for _, rg := range a.ranges {
-		candidates = append(candidates, rg[0], rg[1])
-	}
-	for _, rg := range b.ranges {
-		candidates = append(candidates, rg[0], rg[1])
-	}
-	candidates = append(candidates, 'a', 'A', '0', '_', '\u0100')
-	for _, c := range candidates {
-		if a.matchesRune(c) && b.matchesRune(c) {
-			return true
-		}
-	}
-	if a.negate && b.negate {
 		return true
 	}
 	return false
-}
-
-// segmentGlobsOverlap reports whether two single path-segment globs can match a common string.
-func segmentGlobsOverlap(a, b string) bool {
-	atomsA, okA := parseSegmentGlob(a)
-	atomsB, okB := parseSegmentGlob(b)
-	if !okA || !okB {
-		// Fail closed on malformed glob syntax so invalid patterns cannot bypass overlap checks.
-		return true
-	}
-	n, m := len(atomsA), len(atomsB)
-	dp := make([][]bool, n+1)
-	for i := range dp {
-		dp[i] = make([]bool, m+1)
-	}
-	dp[n][m] = true
-	for i := n; i >= 0; i-- {
-		for j := m; j >= 0; j-- {
-			if i == n && j == m {
-				continue
-			}
-			switch {
-			case i < n && atomsA[i].kind == atomStar:
-				dp[i][j] = dp[i+1][j] || (j < m && dp[i][j+1])
-			case j < m && atomsB[j].kind == atomStar:
-				dp[i][j] = dp[i][j+1] || (i < n && dp[i+1][j])
-			case i < n && j < m:
-				dp[i][j] = atomsOverlapSingleChar(atomsA[i], atomsB[j]) && dp[i+1][j+1]
-			}
-		}
-	}
-	return dp[0][0]
-}
-
-func matchRoleGlob(pattern, target string) bool {
-	if pattern == "" {
-		return false
-	}
-	return matchRoleGlobSegments(strings.Split(filepath.ToSlash(pattern), "/"), strings.Split(filepath.ToSlash(target), "/"))
-}
-
-func matchRoleGlobSegments(pSegs, tSegs []string) bool {
-	for len(pSegs) > 0 {
-		if pSegs[0] == "**" {
-			for len(pSegs) > 1 && pSegs[1] == "**" {
-				pSegs = pSegs[1:]
-			}
-			if len(pSegs) == 1 {
-				return true
-			}
-			for i := 0; i <= len(tSegs); i++ {
-				if matchRoleGlobSegments(pSegs[1:], tSegs[i:]) {
-					return true
-				}
-			}
-			return false
-		}
-		if len(tSegs) == 0 {
-			return false
-		}
-		ok, err := path.Match(pSegs[0], tSegs[0])
-		if err != nil || !ok {
-			return false
-		}
-		pSegs = pSegs[1:]
-		tSegs = tSegs[1:]
-	}
-	return len(tSegs) == 0
 }
 
 // recoverBaselineOnSnapshotError performs a fail-closed emergency rollback from the
@@ -1469,6 +1399,11 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 		return audit
 	}
 	defer func() { _ = root.Close() }()
+	safeRoot, err := security.OpenSafeRoot(repoRoot)
+	if err != nil {
+		return audit
+	}
+	defer func() { _ = safeRoot.Close() }()
 
 	violatedSet := make(map[string]struct{})
 	rolledBackSet := make(map[string]struct{})
@@ -1553,7 +1488,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 			if normalizeSnapshotMode(info.Mode()) != orig.mode {
 				needsRestore = true
 			}
-			sum, hashErr := hashFileInRoot(root, rel)
+			sum, hashErr := hashFileInRoot(safeRoot, rel)
 			if hashErr != nil || sum != orig.hash {
 				needsRestore = true
 			}
@@ -1574,7 +1509,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 			}
 		} else if lerr == nil && info.Mode().IsRegular() {
 			if chErr := root.Chmod(rel, orig.mode); chErr == nil {
-				if sum, hashErr := hashFileInRoot(root, rel); hashErr == nil && sum == orig.hash {
+				if sum, hashErr := hashFileInRoot(safeRoot, rel); hashErr == nil && sum == orig.hash {
 					recordRollback(rel)
 				}
 			}
@@ -1707,11 +1642,5 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 // Why: Use case-insensitive .git segment matching so case-insensitive filesystems
 // (macOS/Windows) cannot bypass metadata write protection via paths like .GIT/config.
 func hasGitMetadataSegment(rel string) bool {
-	clean := path.Clean(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "./"))
-	for _, seg := range strings.Split(clean, "/") {
-		if strings.EqualFold(seg, ".git") {
-			return true
-		}
-	}
-	return false
+	return security.HasGitMetadataSegment(strings.TrimSpace(rel))
 }

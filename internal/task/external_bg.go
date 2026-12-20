@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 )
 
@@ -45,6 +46,7 @@ type ExternalBGOptions struct {
 	Redact                    func([]byte) []byte
 	RedactMaxLen              int
 	FormatSummary             func([]byte) string
+	BeforeReap                func() // optional: invoked before cmd.Wait() in unpinned paths before kernel reap
 	OnReaped                  func()
 	OnComplete                func(BGStatus)
 }
@@ -261,7 +263,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		logFile = f
 	}
 
-	configureProcessGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
 	var writer io.Writer = buf
 	var redacting *redactingWriter
@@ -327,6 +329,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		buf:           buf,
 		logFile:       logFile,
 		doneCh:        make(chan struct{}),
+		beforeReap:    opts.BeforeReap,
 		onReaped:      opts.OnReaped,
 		onComplete:    opts.OnComplete,
 	}

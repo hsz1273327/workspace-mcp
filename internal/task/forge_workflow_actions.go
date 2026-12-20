@@ -51,7 +51,7 @@ func (m *Manager) evaluateForgePRGateDirect(ctx context.Context, repoRoot, resol
 			if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
 				return err
 			}
-			cmdEnv := setEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
+			cmdEnv := security.SetEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
 			if cur, err := gitCurrentBranch(ctx, repoRoot, resolvedDir, cmdEnv); err == nil {
 				branch = strings.TrimSpace(cur)
 			}

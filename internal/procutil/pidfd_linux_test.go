@@ -1,0 +1,145 @@
+//go:build linux
+
+package procutil
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestPidfdUnavailableFailClosedLinux(t *testing.T) {
+	orig := pidfdOpenFn
+	pidfdOpenFn = func(_ int, _ int) (int, error) {
+		return -1, unix.EPERM
+	}
+	defer func() { pidfdOpenFn = orig }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sleep", "10")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if pin := PinProcessGroup(cmd); pin != nil || pin.Pinned() {
+		t.Fatalf("expected nil/unpinned ProcessGroupPin when pidfd_open returns EPERM")
+	}
+	waitErr, timedOut := WaitWithContext(ctx, cmd, nil, nil)
+	if waitErr == nil || !timedOut {
+		t.Fatalf("WaitWithContext(unpinned timeout) = (%v, %v), want (non-nil, true)", waitErr, timedOut)
+	}
+	if killed := KillTaggedProcesses("WORKSPACE_MCP_TEST_TAG", "never-used", syscall.SIGKILL); killed != 0 {
+		t.Fatalf("KillTaggedProcesses with EPERM pidfd_open = %d, want 0", killed)
+	}
+}
+
+
+func TestWaitWithContextUnpinnedLeaderExitKillsLingeringChildLinux(t *testing.T) {
+	orig := pidfdOpenFn
+	pidfdOpenFn = func(_ int, _ int) (int, error) {
+		return -1, unix.EPERM
+	}
+	defer func() { pidfdOpenFn = orig }()
+
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	// Leader spawns a lingering same-PGID child holding stdout open and exits 0 immediately.
+	cmd := exec.CommandContext(ctx, "sh", "-c",
+		`sh -c 'echo $$ > "$1"; sleep 30' _ "$1" & while [ ! -s "$1" ]; do sleep 0.01; done; exit 0`,
+		"_", pidFile)
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	start := time.Now()
+	_, _ = WaitWithContext(ctx, cmd, nil, nil)
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("WaitWithContext stalled for %v on unpinned leader exit with lingering child", elapsed)
+	}
+
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read child pid file: %v", err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || childPID <= 1 {
+		t.Fatalf("invalid child pid %q: %v", string(raw), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if killErr := syscall.Kill(childPID, 0); errors.Is(killErr, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("lingering same-PGID child %d survived unpinned WaitWithContext", childPID)
+}
+
+
+func TestWaitWithContextPinnedNormalExitQuiescesLingeringChildLinux(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child-pinned.pid")
+	cmd := exec.Command("sh", "-c",
+		`sh -c 'echo $$ > "$1"; sleep 30' _ "$1" </dev/null >/dev/null 2>&1 & while [ ! -s "$1" ]; do sleep 0.01; done; exit 0`,
+		"_", pidFile)
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err, timedOut := WaitWithContext(context.Background(), cmd, nil, nil); err != nil || timedOut {
+		t.Fatalf("WaitWithContext(pinned normal exit) = (%v, %v), want (nil, false)", err, timedOut)
+	}
+
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read child pid file: %v", err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || childPID <= 1 {
+		t.Fatalf("invalid child pid %q: %v", string(raw), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if killErr := syscall.Kill(childPID, 0); errors.Is(killErr, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("lingering same-PGID child %d survived pinned WaitWithContext normal exit", childPID)
+}
+
+func TestProcessGroupPinPinnedFalseAfterCloseLinux(t *testing.T) {
+	cmd := exec.Command("sleep", "10")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	pin := PinProcessGroup(cmd)
+	if !pin.Pinned() {
+		t.Skip("pidfd_open unavailable in this environment")
+	}
+	pin.Close()
+	if pin.Pinned() {
+		t.Fatalf("expected Pinned() == false after Close()")
+	}
+}

@@ -17,9 +17,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -38,6 +40,7 @@ const (
 	ReadOnlyPiTools = "read,grep,find,ls"
 
 	maxCaptureBytes = 4 * 1024 * 1024 // 4 MiB
+	subagentRunIDEnv = "WORKSPACE_MCP_SUBAGENT_RUN_ID"
 )
 
 // RunRequest describes a single subagent execution request.
@@ -76,16 +79,34 @@ type PreparedCommand struct {
 	RunID   string
 	Release func()
 	Cancel  func()
-	reaped  *atomic.Bool
+	reaped  *procutil.ReapGuard
 }
 
 // MarkReaped records that Cmd.Wait() has returned and the host leader PID has been reaped,
 // preventing subsequent Cancel() calls from signaling a potentially recycled PID/PGID while
 // still allowing idempotent container-side cleanup to run.
 func (p *PreparedCommand) MarkReaped() {
-	if p != nil && p.reaped != nil {
-		p.reaped.Store(true)
+	if p != nil {
+		p.reaped.MarkReaped()
 	}
+}
+
+// PinProcessGroup pins the started leader PID via pidfd (when supported) inside
+// the underlying ReapGuard so Cancel() can safely tear down same-PGID descendants
+// even after the leader exits or during WaitDelay until ClosePin() runs.
+func (p *PreparedCommand) PinProcessGroup() bool {
+	if p == nil || p.reaped == nil {
+		return false
+	}
+	return p.reaped.Pin(p.Cmd)
+}
+
+// ClosePin releases any active pidfd pin held by this PreparedCommand's ReapGuard.
+func (p *PreparedCommand) ClosePin() {
+	if p == nil || p.reaped == nil {
+		return
+	}
+	p.reaped.ClosePin()
 }
 
 // RunResult captures the structured outcome of a subagent execution.
@@ -443,13 +464,13 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames)+1)
 		cmdEnv = append(cmdEnv, baseEnv...)
 		for _, k := range e.apiKeyNames {
-			cmdEnv = mergeEnvPairs(cmdEnv, k+"="+e.apiKeyVals[k])
+			cmdEnv = security.MergeEnvPairs(cmdEnv, []string{k + "=" + e.apiKeyVals[k]})
 		}
 
 		var releaseFn func()
 		//Why: Tag direct-runtime subagent process trees with the unique runID so
 		// post-reap cleanup can still terminate setsid()-detached descendants on Linux.
-		cmdEnv = mergeEnvPairs(cmdEnv, subagentRunIDEnv+"="+runID)
+		cmdEnv = security.MergeEnvPairs(cmdEnv, []string{subagentRunIDEnv + "=" + runID})
 		var cmd *exec.Cmd
 		if req.Mode == ModeReview {
 			// Confine direct-runtime review subagents to read-only access on workDir
@@ -460,7 +481,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("create direct review temp dir: %w", mkErr)
 			}
 			releaseFn = func() { _ = os.RemoveAll(reviewTmpDir) }
-			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+reviewTmpDir)
+			cmdEnv = security.MergeEnvPairs(cmdEnv, []string{"HOME=" + reviewTmpDir})
 			var extraRO []string
 			if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
 				extraRO = append(extraRO, nodePath)
@@ -491,7 +512,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("create direct scoped dispatch temp dir: %w", mkErr)
 			}
 			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
-			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+dispatchTmpDir)
+			cmdEnv = security.MergeEnvPairs(cmdEnv, []string{"HOME=" + dispatchTmpDir})
 
 			var rwDirs []string
 			if len(req.WritablePaths) > 0 {
@@ -530,7 +551,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				TempDir:        dispatchTmpDir,
 				Command:        e.binary,
 				Args:           piArgs,
-				Env:            mergeEnvPairs(cmdEnv, req.ExtraEnv...),
+				Env:            security.MergeEnvPairs(cmdEnv, req.ExtraEnv),
 				ReadOnlyRepo:   true,
 				DisallowRWExec: true,
 			})
@@ -545,7 +566,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				return nil, fmt.Errorf("create direct dispatch temp dir: %w", mkErr)
 			}
 			releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
-			cmdEnv = mergeEnvPairs(cmdEnv, "HOME="+dispatchTmpDir)
+			cmdEnv = security.MergeEnvPairs(cmdEnv, []string{"HOME=" + dispatchTmpDir})
 
 			var rwDirs []string
 			for _, extraRW := range req.ExtraRWPaths {
@@ -583,7 +604,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 				TempDir:        dispatchTmpDir,
 				Command:        e.binary,
 				Args:           piArgs,
-				Env:            mergeEnvPairs(cmdEnv, req.ExtraEnv...),
+				Env:            security.MergeEnvPairs(cmdEnv, req.ExtraEnv),
 				ReadOnlyRepo:   false,
 				DisallowRWExec: true,
 			})
@@ -593,19 +614,19 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 			}
 		}
 		cmd.Stdin = strings.NewReader(req.Prompt)
-		configureCmdGroup(cmd)
+		procutil.ConfigureManagedProcessGroup(cmd)
 
-		var pgidKillOnce sync.Once
-		reaped := &atomic.Bool{}
+		reaped := &procutil.ReapGuard{}
 		cancel := func() {
-			if !reaped.Load() {
-				pgidKillOnce.Do(func() {
-					killCmdGroup(cmd)
-				})
-			}
+			//Why: Serialize PGID signaling with MarkReaped()/ClosePin() under ReapGuard so a
+			// concurrent Cancel() can still tear down env-scrubbed same-PGID descendants while
+			// pinned, without ever signaling a recycled PID/PGID after ClosePin()/MarkReaped().
+			reaped.DoIfNotReaped(func() {
+				procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+			})
 			//Why: Always sweep tagged descendants idempotently even after MarkReaped()
 			// so setsid()-detached children cannot mutate the repo after rollback.
-			killDirectTaggedProcesses(runID)
+			_ = procutil.KillTaggedProcesses(subagentRunIDEnv, runID, syscall.SIGKILL)
 		}
 		return &PreparedCommand{
 			Cmd:     cmd,
@@ -647,15 +668,15 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
-		configureCmdGroup(cmd)
+		procutil.ConfigureManagedProcessGroup(cmd)
 
 		var cancelOnce sync.Once
-		reaped := &atomic.Bool{}
+		reaped := &procutil.ReapGuard{}
 		cancel := func() {
 			cancelOnce.Do(func() {
-				if !reaped.Load() {
-					killCmdGroup(cmd)
-				}
+				reaped.DoIfNotReaped(func() {
+					procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+				})
 				e.forceRemoveDockerContainer(reviewContainer, baseEnv)
 			})
 		}
@@ -702,15 +723,15 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
-		configureCmdGroup(cmd)
+		procutil.ConfigureManagedProcessGroup(cmd)
 
 		var cancelOnce sync.Once
-		reaped := &atomic.Bool{}
+		reaped := &procutil.ReapGuard{}
 		cancel := func() {
 			cancelOnce.Do(func() {
-				if !reaped.Load() {
-					killCmdGroup(cmd)
-				}
+				reaped.DoIfNotReaped(func() {
+					procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+				})
 				e.forceRemoveDockerContainer(scopedContainer, baseEnv)
 			})
 		}
@@ -770,15 +791,15 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
 	cmd.Stdin = strings.NewReader(req.Prompt)
 	cmd.Env = execEnv
-	configureCmdGroup(cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
 
 	var cancelOnce sync.Once
-	reaped := &atomic.Bool{}
+	reaped := &procutil.ReapGuard{}
 	cancel := func() {
 		cancelOnce.Do(func() {
-			if !reaped.Load() {
-				killCmdGroup(cmd)
-			}
+			reaped.DoIfNotReaped(func() {
+				procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+			})
 			e.killDockerRun(dispatchContainer, pidFile, runID, baseEnv)
 		})
 	}
@@ -830,43 +851,61 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start subagent (%s): %w", e.runtime, err)
 	}
+	//Why: Pin the leader PID via pidfd inside prep's ReapGuard before spawning
+	// cmd.Wait() so Cancel() can safely kill same-PGID descendants until ClosePin().
+	pinned := prep.PinProcessGroup()
+	defer prep.ClosePin()
 
+	var leaderExited atomic.Bool
 	waitDone := make(chan error, 1)
 	go func() {
-		waitDone <- cmd.Wait()
+		if !pinned {
+			if procutil.WaitBeforeReap(cmd) {
+				//Why: Without a pidfd pin, quiesce any lingering same-PGID descendants
+				// (including env-scrubbed children) while the leader is still an un-reaped
+				// zombie before MarkReaped() + cmd.Wait() reaps it.
+				prep.Cancel()
+				leaderExited.Store(true)
+				prep.MarkReaped()
+			} else if procutil.OSProcessKillSafeAfterReap() {
+				//Why: When WaitBeforeReap is unavailable on platforms with race-free
+				// os.Process.Kill() (Windows HANDLE / Linux waitid), mark reaped before
+				// cmd.Wait() so cancellation falls back to cmd.Process.Kill() safely.
+				prep.MarkReaped()
+			}
+			//Why: On platforms without WaitBeforeReap and without race-free post-reap
+			// os.Process.Kill() (e.g. Darwin/BSD kqueue failure or Solaris/AIX), leave
+			// prep unmarked until cmd.Wait() returns so execCtx.Done() can still kill
+			// a live child via prep.Cancel() instead of hanging until natural exit.
+		}
+		err := cmd.Wait()
+		prep.MarkReaped()
+		waitDone <- err
 	}()
 
 	var waitErr error
-	timedOut := false
+	canceled := false
 	select {
 	case waitErr = <-waitDone:
 	case <-execCtx.Done():
-		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
+		canceled = true
 		prep.Cancel()
+		//Why: Never call cmd.Process.Kill() after WaitBeforeReap confirmed leader exit
+		// or on platforms without race-free post-reap os.Process.Kill (Darwin/BSD wait_unimp.go).
+		if !pinned && !leaderExited.Load() && procutil.OSProcessKillSafeAfterReap() && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 		waitErr = <-waitDone
-	}
-	prep.MarkReaped()
-	if execCtx.Err() != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-		timedOut = true
 	}
 	// Always quiesce any lingering host/container processes on completion (idempotent).
 	prep.Cancel()
 
 	duration := time.Since(start)
-	exitCode := 0
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		switch {
-		//Why: Treat exec.ErrWaitDelay using cmd.ProcessState when the subagent process
-		// exited cleanly (0) and only an escaped grandchild held stdio pipes open.
-		case errors.Is(waitErr, exec.ErrWaitDelay) && cmd != nil && cmd.ProcessState != nil:
-			exitCode = cmd.ProcessState.ExitCode()
-		case errors.As(waitErr, &exitErr):
-			exitCode = exitErr.ExitCode()
-		default:
-			exitCode = -1
-		}
-	}
+	exitCode := procutil.ExtractExitCode(cmd, waitErr)
+	//Why: Mirror procutil.WaitWithContext so a clean exit-0 (including ErrWaitDelay
+	// after leader exit-0) racing execCtx deadline expiry is never misclassified as timed out.
+	timedOut := canceled && errors.Is(execCtx.Err(), context.DeadlineExceeded) &&
+		waitErr != nil && (!errors.Is(waitErr, exec.ErrWaitDelay) || exitCode != 0)
 
 	cleanStdout := e.RedactSecrets(stdoutBuf.Bytes())
 	cleanStderr := e.RedactSecrets(stderrBuf.Bytes())
@@ -1275,31 +1314,4 @@ func appendDockerEnv(args, env, extraEnv []string) ([]string, []string) {
 		}
 	}
 	return args, env
-}
-
-// mergeEnvPairs replaces existing KEY=... entries in base with overrides instead of
-// appending duplicates.
-// Why: baseEnv retains host HOME after FilterEnv; appending a second HOME=... leaves
-// Unix getenv() returning the first (host) value instead of the isolated temp HOME.
-func mergeEnvPairs(base []string, overrides ...string) []string {
-	out := make([]string, len(base))
-	copy(out, base)
-	for _, pair := range overrides {
-		key, _, ok := strings.Cut(pair, "=")
-		if !ok || key == "" {
-			continue
-		}
-		prefix := key + "="
-		replaced := false
-		for i, existing := range out {
-			if strings.HasPrefix(existing, prefix) {
-				out[i] = pair
-				replaced = true
-			}
-		}
-		if !replaced {
-			out = append(out, pair)
-		}
-	}
-	return out
 }

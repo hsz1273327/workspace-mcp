@@ -66,9 +66,9 @@ func TestStartExternalBGCustomCancelInvokedAtMostOnceOnKill(t *testing.T) {
 
 type staticCommitDocSource map[string][]byte
 
-func (s staticCommitDocSource) Exists(relPath string) bool {
+func (s staticCommitDocSource) Exists(relPath string) (bool, error) {
 	_, ok := s[relPath]
-	return ok
+	return ok, nil
 }
 
 func (s staticCommitDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {

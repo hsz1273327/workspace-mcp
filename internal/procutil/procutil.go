@@ -1,0 +1,391 @@
+package procutil
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+// Package-level hooks overridable in tests to exercise unpinned and WaitBeforeReap paths.
+var (
+	pinProcessGroupInWaitFn      = PinProcessGroup
+	waitBeforeReapInWaitFn       = WaitBeforeReap
+	osProcessKillSafeAfterReapFn = OSProcessKillSafeAfterReap
+	processKillFallbackFn        = func(cmd *exec.Cmd) error { return cmd.Process.Kill() }
+)
+
+// OSProcessKillSafeAfterReap reports whether Go's os.Process.Kill() is guaranteed
+// free of post-reap PID-reuse races on the current platform (Windows uses a process
+// HANDLE; Linux uses pidfd or waitid pre-reap statusDone synchronization).
+func OSProcessKillSafeAfterReap() bool {
+	return runtime.GOOS == "windows" || runtime.GOOS == "linux"
+}
+
+const (
+	defaultCmdWaitDelay    = 2 * time.Second
+	defaultOutputStderrCap = 32 << 10
+)
+
+// ExtractExitCode returns the exit code for a completed command, handling
+// exec.ErrWaitDelay by falling back to cmd.ProcessState.ExitCode() when available.
+func ExtractExitCode(cmd *exec.Cmd, err error) int {
+	if err == nil {
+		return 0
+	}
+	//Why: When a child exits cleanly while a leaked descendant still holds stdout/stderr
+	// pipes open past WaitDelay, os/exec returns exec.ErrWaitDelay even though ProcessState
+	// records the authoritative exit code.
+	if errors.Is(err, exec.ErrWaitDelay) && cmd != nil && cmd.ProcessState != nil {
+		return cmd.ProcessState.ExitCode()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+// ReapGuard serializes child process reap completion with process-group signaling
+// so concurrent Cancel() paths never send raw signals to a PID/PGID after Wait() returns.
+type ReapGuard struct {
+	mu     sync.Mutex
+	reaped bool
+	pin    *ProcessGroupPin
+}
+
+// Pin opens a pidfd-backed ProcessGroupPin for cmd (when supported on this OS)
+// and attaches it to the guard so DoIfNotReaped continues allowing safe -pid
+// signaling until ClosePin releases the pin. Returns true if pinned.
+func (g *ReapGuard) Pin(cmd *exec.Cmd) bool {
+	if g == nil {
+		return false
+	}
+	pin := PinProcessGroup(cmd)
+	g.mu.Lock()
+	old := g.pin
+	g.pin = pin
+	g.mu.Unlock()
+	old.Close()
+	return pin.Pinned()
+}
+
+// Pinned reports whether an active ProcessGroupPin is currently attached.
+func (g *ReapGuard) Pinned() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.pin.Pinned()
+}
+
+// ClosePin detaches and closes any active ProcessGroupPin under g.mu so no
+// concurrent DoIfNotReaped callback can signal after the pidfd is closed.
+func (g *ReapGuard) ClosePin() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	pin := g.pin
+	g.pin = nil
+	g.mu.Unlock()
+	pin.Close()
+}
+
+// MarkReaped records that the associated process has been reaped.
+// Blocks until any in-flight DoIfNotReaped callback completes.
+func (g *ReapGuard) MarkReaped() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.reaped = true
+	g.mu.Unlock()
+}
+
+// IsReaped reports whether MarkReaped has been called.
+func (g *ReapGuard) IsReaped() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.reaped
+}
+
+// DoIfNotReaped runs fn while holding the guard's mutex iff MarkReaped has not
+// been called yet OR an active ProcessGroupPin prevents kernel PID/PGID reuse,
+// eliminating check-then-act races between reaping and signaling.
+// Keep fn short and non-blocking (e.g. a single KillProcessGroup syscall).
+func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
+	if fn == nil {
+		return false
+	}
+	if g == nil {
+		fn()
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	//Why: While an active pidfd pin is held, the kernel prevents PID/PGID
+	// recycling even after cmd.Wait() reaps the leader, so signaling -pid
+	// remains safe until ClosePin() releases the pin under g.mu.
+	if g.reaped && !g.pin.Pinned() {
+		return false
+	}
+	fn()
+	return true
+}
+
+// ConfigureManagedProcessGroup configures cmd's process group and WaitDelay like
+// ConfigureProcessGroup, then clears cmd.Cancel so os/exec does not invoke an immediate
+// cancel callback on ctx cancellation ahead of callers waiting via WaitWithContext or
+// manual ReapGuard-protected KillProcessGroupOrProcess. WaitDelay remains set as a
+// bounded I/O drain safeguard.
+func ConfigureManagedProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	ConfigureProcessGroup(cmd)
+	//Why: Clearing cmd.Cancel before cmd.Start prevents os/exec's immediate ctx-cancel
+	// callback from racing ahead of WaitWithContext/watchBGTask's full process-group
+	// teardown (-pid) under ReapGuard, while keeping WaitDelay for bounded I/O draining.
+	cmd.Cancel = nil
+}
+
+// WaitWithContext waits for a started cmd while honoring ctx cancellation by killing
+// the entire process group (-pid) under reaped (creating a local ReapGuard when nil).
+// Callers should configure cmd with ConfigureManagedProcessGroup before Start so
+// os/exec's watchCtx does not race ahead of full process-group teardown.
+func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCancel func()) (error, bool) {
+	if cmd == nil {
+		return errors.New("procutil: nil command"), false
+	}
+	if reaped == nil {
+		reaped = &ReapGuard{}
+	}
+	//Why: Pin the leader PID via pidfd inside ReapGuard before spawning cmd.Wait()
+	// so the kernel cannot recycle the PID/PGID until ClosePin() runs after waitDone.
+	pin := pinProcessGroupInWaitFn(cmd)
+	pinned := pin.Pinned()
+	if pinned {
+		reaped.mu.Lock()
+		old := reaped.pin
+		reaped.pin = pin
+		reaped.mu.Unlock()
+		old.Close()
+	} else {
+		pin.Close()
+	}
+	defer reaped.ClosePin()
+	var leaderExited atomic.Bool
+	waitDone := make(chan error, 1)
+	go func() {
+		if !pinned {
+			if waitBeforeReapInWaitFn(cmd) {
+				//Why: Without a pidfd pin, the leader is currently an un-reaped zombie
+				// whose PID/PGID cannot be reused yet. Quiesce any lingering same-PGID
+				// descendants while still un-reaped so they cannot leak or stall WaitDelay
+				// after MarkReaped() blocks subsequent raw PGID signaling.
+				KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+				leaderExited.Store(true)
+				reaped.MarkReaped()
+			} else if osProcessKillSafeAfterReapFn() {
+				//Why: Neither pidfd nor WaitBeforeReap is available, but this OS guarantees
+				// race-free os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE /
+				// Linux waitid). Mark reaped BEFORE cmd.Wait() so cancellation falls back to
+				// cmd.Process.Kill() instead of racing raw kill(-pid) with kernel reap.
+				reaped.MarkReaped()
+			}
+			//Why: When WaitBeforeReap fails on platforms without race-free post-reap
+			// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
+			// leave reaped unmarked until cmd.Wait() returns so cancellation can still
+			// terminate a live process instead of hanging indefinitely on <-waitDone.
+		}
+		err := cmd.Wait()
+		reaped.MarkReaped()
+		waitDone <- err
+	}()
+
+	var waitErr error
+	canceled := false
+	if ctx == nil {
+		waitErr = <-waitDone
+	} else {
+		select {
+		case waitErr = <-waitDone:
+		case <-ctx.Done():
+			//Why: Prefer an already-completed process exit over concurrent ctx cancellation
+			// so a command that exited naturally right at the deadline is not mislabeled timedOut.
+			select {
+			case waitErr = <-waitDone:
+			default:
+				canceled = true
+				if cmd != nil {
+					//Why: DoIfNotReaped allows signaling while !reaped OR while the pidfd pin
+					// is active (preventing PID/PGID reuse even during WaitDelay). If blocked
+					// after WaitBeforeReap confirmed leader exit, never call cmd.Process.Kill()
+					// because on Darwin/BSD (Go wait_unimp.go) concurrent Wait4 can reap and
+					// recycle the PID before os.Process marks statusDone. Only fall back to
+					// cmd.Process.Kill() when WaitBeforeReap did not observe exit AND the OS
+					// guarantees race-free os.Process.Kill (Windows HANDLE / Linux waitid).
+					if !reaped.DoIfNotReaped(func() {
+						KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+					}) && !leaderExited.Load() && osProcessKillSafeAfterReapFn() && cmd.Process != nil {
+						_ = processKillFallbackFn(cmd)
+					}
+				}
+				if onCancel != nil {
+					onCancel()
+				}
+				waitErr = <-waitDone
+			}
+		}
+	}
+	//Why: On the pinned path, quiesce any lingering same-PGID descendants before
+	// ClosePin() releases the pidfd (matching the unpinned WaitBeforeReap path and
+	// Engine.Run) so background children cannot outlive command completion or repo locks.
+	if pinned {
+		reaped.DoIfNotReaped(func() {
+			KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+		})
+	}
+	if ctx == nil {
+		return waitErr, false
+	}
+	//Why: Only report timedOut when the ctx.Done() branch actually fired with
+	// DeadlineExceeded and the command failed (excluding exec.ErrWaitDelay when
+	// the leader already exited 0, so callers like clone_repo do not delete a
+	// succeeded repository on a lingering stdio pipe drain).
+	exitCode := ExtractExitCode(cmd, waitErr)
+	timedOut := canceled && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+		waitErr != nil && (!errors.Is(waitErr, exec.ErrWaitDelay) || exitCode != 0)
+	return waitErr, timedOut
+}
+
+// KillProcessGroupOrProcess signals cmd's managed process group and, if that
+// fails (for example ESRCH when the child changed PGID or was not placed in its
+// own process group), falls back to cmd.Process.Kill while the caller's guard
+// still guarantees the leader PID cannot have been recycled.
+func KillProcessGroupOrProcess(cmd *exec.Cmd, sig syscall.Signal) {
+	//Why: Preserve KillProcessGroup's fail-closed sig<=0 invariant so passing
+	// an invalid/probe signal (e.g. 0) never falls through to cmd.Process.Kill().
+	if cmd == nil || sig <= 0 {
+		return
+	}
+	if err := KillProcessGroup(cmd, sig); err != nil && !errors.Is(err, syscall.EINVAL) && cmd.Process != nil {
+		if sig == syscall.SIGKILL {
+			_ = cmd.Process.Kill()
+		} else {
+			_ = cmd.Process.Signal(sig)
+		}
+	}
+}
+
+// RunWithContext configures cmd with ConfigureManagedProcessGroup, starts it, and
+// waits via WaitWithContext so cancellation/timeout tears down the full process group.
+func RunWithContext(ctx context.Context, cmd *exec.Cmd) error {
+	if cmd == nil {
+		return errors.New("procutil: nil command")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	waitErr, _ := WaitWithContext(ctx, cmd, nil, nil)
+	return waitErr
+}
+
+// OutputWithContext runs cmd like (*exec.Cmd).Output while ensuring cancellation or
+// timeout tears down the entire process group via ConfigureManagedProcessGroup and
+// WaitWithContext.
+func OutputWithContext(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
+	if cmd == nil {
+		return nil, errors.New("procutil: nil command")
+	}
+	if cmd.Stdout != nil {
+		return nil, errors.New("exec: Stdout already set")
+	}
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	captureStderr := cmd.Stderr == nil
+	stderr := &prefixSuffixSaver{N: defaultOutputStderrCap}
+	if captureStderr {
+		cmd.Stderr = stderr
+	}
+	err := RunWithContext(ctx, cmd)
+	if err != nil && captureStderr {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitErr.Stderr = stderr.Bytes()
+		}
+	}
+	return stdout.Bytes(), err
+}
+
+// prefixSuffixSaver is an io.Writer that retains the first N bytes and the last
+// N bytes written to it, matching os/exec.Cmd.Output's bounded stderr capture.
+type prefixSuffixSaver struct {
+	N         int
+	prefix    []byte
+	suffix    []byte
+	suffixOff int
+	skipped   int64
+}
+
+func (w *prefixSuffixSaver) Write(p []byte) (int, error) {
+	lenp := len(p)
+	p = w.fill(&w.prefix, p)
+	if overage := len(p) - w.N; overage > 0 {
+		p = p[overage:]
+		w.skipped += int64(overage)
+	}
+	p = w.fill(&w.suffix, p)
+	for len(p) > 0 {
+		n := copy(w.suffix[w.suffixOff:], p)
+		p = p[n:]
+		w.skipped += int64(n)
+		w.suffixOff += n
+		if w.suffixOff == len(w.suffix) {
+			w.suffixOff = 0
+		}
+	}
+	return lenp, nil
+}
+
+func (w *prefixSuffixSaver) fill(dst *[]byte, p []byte) []byte {
+	if remain := w.N - len(*dst); remain > 0 {
+		add := min(len(p), remain)
+		*dst = append(*dst, p[:add]...)
+		p = p[add:]
+	}
+	return p
+}
+
+func (w *prefixSuffixSaver) Bytes() []byte {
+	if w.suffix == nil {
+		return w.prefix
+	}
+	if w.skipped == 0 {
+		return append(w.prefix, w.suffix...)
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(w.prefix) + len(w.suffix) + 50)
+	buf.Write(w.prefix)
+	buf.WriteString("\n... omitting ")
+	buf.WriteString(strconv.FormatInt(w.skipped, 10))
+	buf.WriteString(" bytes ...\n")
+	buf.Write(w.suffix[w.suffixOff:])
+	buf.Write(w.suffix[:w.suffixOff])
+	return buf.Bytes()
+}

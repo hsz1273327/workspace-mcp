@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 )
 
 type rejectingRemoteGitHelper struct {
@@ -85,10 +87,10 @@ func TestIsRemoteGitSubcommand(t *testing.T) {
 func TestPreparedCommandMarkReapedNilSafe(t *testing.T) {
 	var nilPC *PreparedCommand
 	nilPC.MarkReaped() // must not panic
-	reaped := &atomic.Bool{}
+	reaped := &procutil.ReapGuard{}
 	pc := &PreparedCommand{reaped: reaped}
 	pc.MarkReaped()
-	if !reaped.Load() {
+	if !reaped.IsReaped() {
 		t.Fatalf("expected reaped flag to be true after MarkReaped")
 	}
 }

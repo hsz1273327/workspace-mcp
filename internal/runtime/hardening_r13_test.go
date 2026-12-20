@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -39,7 +40,7 @@ func TestComputeRelativeSubdirHandlesDotDotPrefixNames(t *testing.T) {
 
 func TestRunBoundedCombinedOutputCapsLargeOutput(t *testing.T) {
 	cmd := exec.Command("sh", "-c", "dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'x'")
-	out, err := runBoundedCombinedOutput(cmd, 1024)
+	out, err := runBoundedCombinedOutput(context.Background(), cmd, 1024)
 	if err != nil {
 		t.Fatalf("runBoundedCombinedOutput: %v", err)
 	}

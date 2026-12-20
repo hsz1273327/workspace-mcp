@@ -1,6 +1,8 @@
 package subagent
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 )
 
 func TestKillDirectTaggedProcessesKillsDetachedChild(t *testing.T) {
@@ -52,11 +55,16 @@ func TestKillDirectTaggedProcessesKillsDetachedChild(t *testing.T) {
 		t.Fatalf("expected detached child %d to be alive before sweep: %v", childPID, err)
 	}
 
-	killDirectTaggedProcesses(runID)
+	_ = procutil.KillTaggedProcesses(subagentRunIDEnv, runID, syscall.SIGKILL)
 
-	if err := syscall.Kill(childPID, 0); err == nil {
-		t.Fatalf("expected detached child %d to be killed by killDirectTaggedProcesses", childPID)
+	waitDead := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDead) {
+		if err := syscall.Kill(childPID, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
+	t.Fatalf("expected detached child %d to be killed by KillTaggedProcesses", childPID)
 }
 
 func TestResolveRolePolicyRejectsOverlappingWildcardOverrides(t *testing.T) {
@@ -142,4 +150,120 @@ func TestScopedDockerMountsAndLandlockRespectDeniedPaths(t *testing.T) {
 	if !strings.Contains(joined, wantDockerRO) {
 		t.Fatalf("expected denied file :ro overlay %q in mounts: %s", wantDockerRO, joined)
 	}
+}
+
+func TestEngineRunTimeoutKillsEnvScrubbedSamePGIDChild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix process group test")
+	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(repo, "child.pid")
+	fakePi := filepath.Join(root, "fake-pi.sh")
+	script := "#!/bin/sh\nenv -u " + subagentRunIDEnv + " sh -c 'echo $$ > \"$1\"; sleep 30' _ '" + pidFile + "' </dev/null >/dev/null 2>&1 &\nsleep 30\n"
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TEST_R5_SUBAGENT_KEY", "dummy-secret")
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         fakePi,
+		APIKeyEnvs:     []string{"TEST_R5_SUBAGENT_KEY"},
+		DefaultTimeout: config.Duration{Duration: 400 * time.Millisecond},
+		MaxTimeout:     config.Duration{Duration: 2 * time.Second},
+	}, root, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	_, _ = eng.Run(context.Background(), RunRequest{
+		Mode:    ModeDispatch,
+		WorkDir: repo,
+		Prompt:  "trigger timeout",
+		Timeout: 400 * time.Millisecond,
+	})
+
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read child pid file: %v", err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || childPID <= 1 {
+		t.Fatalf("invalid child pid %q: %v", string(raw), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if killErr := syscall.Kill(childPID, 0); errors.Is(killErr, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("env-scrubbed same-PGID child %d survived Engine.Run timeout", childPID)
+}
+
+
+func TestEngineRunLeaderExitKillsEnvScrubbedSamePGIDChild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix process group test")
+	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "github.com", "org", "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(repo, "child.pid")
+	fakePi := filepath.Join(root, "fake-pi-exit.sh")
+	script := "#!/bin/sh\nenv -u " + subagentRunIDEnv + " sh -c 'echo $$ > \"$1\"; sleep 30' _ '" + pidFile + "' </dev/null >/dev/null 2>&1 &\nwhile [ ! -s '" + pidFile + "' ]; do sleep 0.01; done\nexit 0\n"
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TEST_R11_SUBAGENT_KEY", "dummy-secret")
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         fakePi,
+		APIKeyEnvs:     []string{"TEST_R11_SUBAGENT_KEY"},
+		DefaultTimeout: config.Duration{Duration: 2 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 5 * time.Second},
+	}, root, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	_, err = eng.Run(context.Background(), RunRequest{
+		Mode:    ModeDispatch,
+		WorkDir: repo,
+		Prompt:  "leader exits immediately",
+		Timeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Engine.Run: %v", err)
+	}
+
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read child pid file: %v", err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || childPID <= 1 {
+		t.Fatalf("invalid child pid %q: %v", string(raw), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if killErr := syscall.Kill(childPID, 0); errors.Is(killErr, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("env-scrubbed same-PGID child %d survived Engine.Run after leader exit", childPID)
 }

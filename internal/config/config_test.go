@@ -894,3 +894,51 @@ func TestControlCLIForgeWorkflowConfigValidation(t *testing.T) {
 		t.Fatalf("expected valid forge_workflow config to pass, got: %v", err)
 	}
 }
+
+func TestGitCommitPolicyGlobValidation(t *testing.T) {
+	newValid := func() *Config {
+		cfg := Default()
+		cfg.Workspace.Root = "/workspaces"
+		cfg.Auth.LocalDevBypass = true
+		return cfg
+	}
+
+	for _, bad := range []string{"", " docs/**", "unclosed[abc", "bad[z-a]", "bad[]a]", "../escape/**", ".git/**"} {
+		cfg := newValid()
+		cfg.Execution.ControlCLI.GitCommitPolicy.PublicSurfaceGlobs = []string{bad}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected malformed top-level public_surface_globs %q to fail validation", bad)
+		}
+
+		cfg2 := newValid()
+		cfg2.Execution.ControlCLI.GitCommitPolicy.DocGlobs = []string{bad}
+		if err := cfg2.Validate(); err == nil {
+			t.Fatalf("expected malformed top-level doc_globs %q to fail validation", bad)
+		}
+
+		cfg3 := newValid()
+		cfg3.Execution.ControlCLI.GitCommitPolicy.Projects = map[string]GitCommitProjectPolicy{
+			"github.com/org/repo": {PublicSurfaceGlobs: []string{bad}},
+		}
+		if err := cfg3.Validate(); err == nil {
+			t.Fatalf("expected malformed project public_surface_globs %q to fail validation", bad)
+		}
+
+		cfg4 := newValid()
+		cfg4.Execution.ControlCLI.GitCommitPolicy.Projects = map[string]GitCommitProjectPolicy{
+			"github.com/org/repo": {DocGlobs: []string{bad}},
+		}
+		if err := cfg4.Validate(); err == nil {
+			t.Fatalf("expected malformed project doc_globs %q to fail validation", bad)
+		}
+	}
+}
+
+func TestValidateRolePathGlobBangLiteralParity(t *testing.T) {
+	if !validSegmentGlobRanges("[!]") {
+		t.Fatalf("validSegmentGlobRanges([!]) = false, want true (literal '!' matching path.Match)")
+	}
+	if !validSegmentGlobRanges("[!a-z]") {
+		t.Fatalf("validSegmentGlobRanges([!a-z]) = false, want true")
+	}
+}

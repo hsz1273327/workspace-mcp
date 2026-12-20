@@ -271,3 +271,43 @@ func TestGitCommitPolicyRejectsPathspecFromFileAndResolvesSubdirMessageFile(t *t
 		t.Fatalf("expected -Fcommit-msg.txt relative to subdir work_dir to satisfy trailer check, err=%v res=%+v", err, res)
 	}
 }
+
+func TestGitCommitPolicyFailsClosedOnMalformedGlobs(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		policy GitCommitPolicy
+	}{
+		{name: "bad_public_surface", policy: GitCommitPolicy{Enabled: true, PublicSurfaceGlobs: []string{"unclosed[abc"}}},
+		{name: "bad_doc_globs", policy: GitCommitPolicy{Enabled: true, DocGlobs: []string{" docs/**"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, _, proj := initPolicyTestRepo(t, tc.policy)
+			if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "commit", Project: proj, WorkDir: proj, Message: "chore: test"}); err == nil || !strings.Contains(err.Error(), "invalid") {
+				t.Fatalf("expected malformed glob to fail closed, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestGitCommitPolicyDirectoryPathspecIncludeCannotBypass(t *testing.T) {
+	ctx := context.Background()
+	mgr, repoDir, proj := initPolicyTestRepo(t, GitCommitPolicy{
+		Enabled:             true,
+		PublicSurfaceGlobs:  []string{"internal/mcp/**"},
+		DocGlobs:            []string{"docs/**"},
+		DocsReviewedTrailer: "Docs-Reviewed: no-change",
+	})
+	if err := os.MkdirAll(filepath.Join(repoDir, "internal", "mcp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "internal", "mcp", "tool.go"), []byte("package mcp\n// v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{Action: "add", Project: proj, WorkDir: proj, Paths: []string{"internal/mcp/tool.go"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.execControlCLI(ctx, proj, repoDir, "git", []string{"commit", "--include", "-m", "feat(mcp): bypass attempt", "--", "docs"}, 5*time.Second, false, true); err == nil || !strings.Contains(err.Error(), "Docs-Reviewed: no-change") {
+		t.Fatalf("expected --include with unmodified directory pathspec docs to be blocked by Docs-Reviewed gate, got: %v", err)
+	}
+}

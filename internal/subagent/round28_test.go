@@ -3,6 +3,8 @@ package subagent
 import (
 	"strings"
 	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 func TestRound28HasGitMetadataSegmentCaseInsensitive(t *testing.T) {
@@ -20,7 +22,7 @@ func TestRound28HasGitMetadataSegmentCaseInsensitive(t *testing.T) {
 
 func TestRound28MergeEnvPairsReplacesExistingHome(t *testing.T) {
 	base := []string{"PATH=/usr/bin", "HOME=/host/home", "LANG=C.UTF-8"}
-	got := mergeEnvPairs(base, "HOME=/tmp/isolated", "EXTRA=1")
+	got := security.MergeEnvPairs(base, []string{"HOME=/tmp/isolated", "EXTRA=1"})
 	homeCount := 0
 	var homeVal string
 	for _, kv := range got {
