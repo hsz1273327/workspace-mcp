@@ -1,0 +1,278 @@
+package main
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+)
+
+const (
+	defaultHTTPDrainTimeout     = 10 * time.Second
+	defaultTaskDrainTimeout     = 4 * time.Second
+	defaultSubagentDrainTimeout = 30 * time.Second
+)
+
+// SharedResource represents an externally owned resource (such as ControlCredentials)
+// torn down during Phase 4 in strict reverse registration order (LIFO).
+type SharedResource struct {
+	Name           string
+	RequireDrained bool
+	Close          func()
+}
+
+// ShutdownResult summarizes the outcome of a 4-phase orchestrated shutdown.
+type ShutdownResult struct {
+	HTTPShutdownErr     error
+	HTTPDrained         bool
+	TasksDrained        bool
+	SubagentRunsDrained bool
+	ContainersCleaned   bool
+	AllProcessesDrained bool
+	ClosedResources     []string
+	RetainedResources   []string
+}
+
+// ShutdownOrchestrator enforces a single centralized 4-phase shutdown lifecycle:
+//
+//   - Phase 1 (Stop Accepting): seal task/subagent runtimes (BeginShutdown) and stop housekeeping.
+//   - Phase 2 (CancelActiveRuns): cancel all in-flight sync/BG/subagent runs so active HTTP handlers
+//     unwind promptly, then shut down the HTTP listener within HTTPDrainTimeout.
+//   - Phase 3 (Concurrent Bounded Drain): drain task.Manager and subagent.Engine concurrently within
+//     bounded contexts, aggregating process-drain status.
+//   - Phase 4 (Reverse-Order Shared Resource Teardown): close registered shared resources in strict
+//     LIFO order, gating RequireDrained resources (such as ControlCredentials) on AllProcessesDrained.
+type ShutdownOrchestrator struct {
+	Logger               *slog.Logger
+	HTTPDrainTimeout     time.Duration
+	TaskDrainTimeout     time.Duration
+	SubagentDrainTimeout time.Duration
+
+	mu              sync.Mutex
+	once            sync.Once
+	result          ShutdownResult
+	stopAccepting   []func()
+	cancelActive    []func()
+	shutdownHTTP    func(ctx context.Context) error
+	preDrain        []func()
+	drainTasks      func(ctx context.Context) bool
+	drainSubagent   func(ctx context.Context) (runsDrained, containersCleaned bool)
+	sharedResources []SharedResource
+}
+
+// NewShutdownOrchestrator creates a 4-phase shutdown orchestrator with default bounded drain windows.
+func NewShutdownOrchestrator(logger *slog.Logger) *ShutdownOrchestrator {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &ShutdownOrchestrator{
+		Logger:               logger,
+		HTTPDrainTimeout:     defaultHTTPDrainTimeout,
+		TaskDrainTimeout:     defaultTaskDrainTimeout,
+		SubagentDrainTimeout: defaultSubagentDrainTimeout,
+	}
+}
+
+// RegisterStopAccepting adds a Phase 1 hook that seals a subsystem against new work.
+func (o *ShutdownOrchestrator) RegisterStopAccepting(fn func()) {
+	if o == nil || fn == nil {
+		return
+	}
+	o.mu.Lock()
+	o.stopAccepting = append(o.stopAccepting, fn)
+	o.mu.Unlock()
+}
+
+// RegisterCancelActive adds a Phase 2 non-blocking cancellation hook for in-flight runs.
+func (o *ShutdownOrchestrator) RegisterCancelActive(fn func()) {
+	if o == nil || fn == nil {
+		return
+	}
+	o.mu.Lock()
+	o.cancelActive = append(o.cancelActive, fn)
+	o.mu.Unlock()
+}
+
+// RegisterPreDrain adds a hook executed after Phase 2 cancellation/HTTP shutdown and before
+// Phase 3 concurrent drain (for example, awaiting non-blocking housekeeping exit).
+func (o *ShutdownOrchestrator) RegisterPreDrain(fn func()) {
+	if o == nil || fn == nil {
+		return
+	}
+	o.mu.Lock()
+	o.preDrain = append(o.preDrain, fn)
+	o.mu.Unlock()
+}
+
+// SetHTTPShutdown configures the Phase 2 HTTP server shutdown hook.
+func (o *ShutdownOrchestrator) SetHTTPShutdown(fn func(ctx context.Context) error) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.shutdownHTTP = fn
+	o.mu.Unlock()
+}
+
+// SetTaskDrainer configures the Phase 3 task manager drain hook.
+func (o *ShutdownOrchestrator) SetTaskDrainer(fn func(ctx context.Context) bool) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.drainTasks = fn
+	o.mu.Unlock()
+}
+
+// SetSubagentDrainer configures the Phase 3 subagent engine drain hook.
+func (o *ShutdownOrchestrator) SetSubagentDrainer(fn func(ctx context.Context) (runsDrained, containersCleaned bool)) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.drainSubagent = fn
+	o.mu.Unlock()
+}
+
+// RegisterResource appends a shared resource to be closed in reverse (LIFO) order during Phase 4.
+func (o *ShutdownOrchestrator) RegisterResource(res SharedResource) {
+	if o == nil || res.Close == nil {
+		return
+	}
+	o.mu.Lock()
+	o.sharedResources = append(o.sharedResources, res)
+	o.mu.Unlock()
+}
+
+// Shutdown executes all 4 shutdown phases exactly once and returns the aggregated result.
+func (o *ShutdownOrchestrator) Shutdown() ShutdownResult {
+	if o == nil {
+		return ShutdownResult{TasksDrained: true, SubagentRunsDrained: true, ContainersCleaned: true, AllProcessesDrained: true}
+	}
+	o.once.Do(func() {
+		o.result = o.runShutdown()
+	})
+	return o.result
+}
+
+func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
+	o.mu.Lock()
+	stopFns := append([]func(){}, o.stopAccepting...)
+	cancelFns := append([]func(){}, o.cancelActive...)
+	httpFn := o.shutdownHTTP
+	preDrainFns := append([]func(){}, o.preDrain...)
+	taskDrainFn := o.drainTasks
+	subagentDrainFn := o.drainSubagent
+	resources := append([]SharedResource{}, o.sharedResources...)
+	httpTimeout := o.HTTPDrainTimeout
+	taskTimeout := o.TaskDrainTimeout
+	subagentTimeout := o.SubagentDrainTimeout
+	logger := o.Logger
+	o.mu.Unlock()
+
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if httpTimeout <= 0 {
+		httpTimeout = defaultHTTPDrainTimeout
+	}
+	if taskTimeout <= 0 {
+		taskTimeout = defaultTaskDrainTimeout
+	}
+	if subagentTimeout <= 0 {
+		subagentTimeout = defaultSubagentDrainTimeout
+	}
+
+	res := ShutdownResult{
+		HTTPDrained:         true,
+		TasksDrained:        true,
+		SubagentRunsDrained: true,
+		ContainersCleaned:   true,
+	}
+
+	// Phase 1: Stop accepting new work (seal runtimes + stop housekeeping loop).
+	for _, fn := range stopFns {
+		fn()
+	}
+
+	// Phase 2: Cancel active runs so in-flight HTTP handlers unwind promptly, then drain HTTP.
+	for _, fn := range cancelFns {
+		fn()
+	}
+	if httpFn != nil {
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), httpTimeout)
+		if err := httpFn(httpCtx); err != nil {
+			res.HTTPShutdownErr = err
+			res.HTTPDrained = false
+			logger.Error("http server shutdown error", "error", err)
+		}
+		httpCancel()
+	}
+
+	// Wait for auxiliary loops (e.g., housekeeping) after active cancellation/HTTP shutdown
+	// so a mutex-blocked loop never delays Phase 2 while still finishing before Phase 3 drains.
+	for _, fn := range preDrainFns {
+		fn()
+	}
+
+	// Phase 3: Concurrent bounded drain across task manager and subagent engine.
+	//Why: Draining taskMgr and subagentEng concurrently avoids serializing their bounded
+	// shutdown windows while still gating Phase 4 resource teardown on both completing.
+	var drainWG sync.WaitGroup
+	if taskDrainFn != nil {
+		drainWG.Add(1)
+		go func() {
+			defer drainWG.Done()
+			taskCtx, taskCancel := context.WithTimeout(context.Background(), taskTimeout)
+			defer taskCancel()
+			res.TasksDrained = taskDrainFn(taskCtx)
+		}()
+	}
+	if subagentDrainFn != nil {
+		drainWG.Add(1)
+		go func() {
+			defer drainWG.Done()
+			subCtx, subCancel := context.WithTimeout(context.Background(), subagentTimeout)
+			defer subCancel()
+			runsDrained, containersCleaned := subagentDrainFn(subCtx)
+			res.SubagentRunsDrained = runsDrained
+			res.ContainersCleaned = containersCleaned
+			if !containersCleaned {
+				logger.Warn("some managed subagent docker containers could not be removed during shutdown drain")
+			}
+		}()
+	}
+	drainWG.Wait()
+
+	//Why: Gate credential/resource cleanup on HTTP, task, and subagent process drain (but not
+	// transient Docker container removal errors), so ephemeral askpass/gh/tea configs are never
+	// removed while in-flight HTTP handlers or child processes may still be using them.
+	res.AllProcessesDrained = res.HTTPDrained && res.TasksDrained && res.SubagentRunsDrained
+
+	// Phase 4: Reverse-order (LIFO) shared resource teardown.
+	for i := len(resources) - 1; i >= 0; i-- {
+		r := resources[i]
+		if r.RequireDrained && !res.AllProcessesDrained {
+			res.RetainedResources = append(res.RetainedResources, r.Name)
+			logger.Warn("retaining shared resource because shutdown drain did not complete for all active processes",
+				"resource", r.Name,
+			)
+			continue
+		}
+		r.Close()
+		res.ClosedResources = append(res.ClosedResources, r.Name)
+	}
+
+	return res
+}
+
+// waitDoneWithTimeout awaits done up to timeout without leaking a timer.
+func waitDoneWithTimeout(logger *slog.Logger, name string, done <-chan struct{}, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		logger.Warn("timed out waiting for " + name + " to exit during shutdown")
+	}
+}

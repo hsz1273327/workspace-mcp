@@ -5,13 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 )
 
@@ -285,129 +283,74 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 		}
 	}
 
-	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
-	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
-
-	cmd, cleanupOverride, err := m.router.PrepareDevContainerLifecycleCommandWithCleanup(taskCtx, repoRoot, rebuild)
-	if err != nil {
-		cancel()
-		if errors.Is(err, exec.ErrNotFound) {
-			m.NotifyMissingTool("devcontainer_control", repoRoot, missingToolName(err, m.router.DevContainerCLI()), err)
-		}
-		return nil, err
-	}
-
-	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
-	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
-
-	var logFile *os.File
-	var logPath string
-	if logDir := m.output.LogDir(); logDir != "" {
-		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
-			cleanupOverride()
-			cancel()
-			return nil, fmt.Errorf("create task log dir: %w", mkErr)
-		}
-		logPath = filepath.Join(logDir, id+".log")
-		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if openErr != nil {
-			cleanupOverride()
-			cancel()
-			return nil, fmt.Errorf("create background log file: %w", openErr)
-		}
-		logFile = f
-	}
-
-	procutil.ConfigureManagedProcessGroup(cmd)
-	var redactFn func([]byte) []byte
-	redactMaxLen := 0
-	if m.output != nil {
-		if redactMaxLen = m.output.MaxRedactValueLen(); redactMaxLen > 0 {
-			redactFn = m.output.RedactSecrets
-		}
-	}
-	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
-	cmd.Stdout = buf
-	cmd.Stderr = buf
-
-	//Why: Re-check shuttingDown immediately before cmd.Start() so shutdown races do not
-	// launch new background devcontainer lifecycle processes once Shutdown has started.
-	if m.isShuttingDown() {
-		cleanupOverride()
-		cancel()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		if logPath != "" {
-			_ = os.Remove(logPath)
-		}
-		return nil, errors.New("task manager is shutting down")
-	}
-
-	if err := cmd.Start(); err != nil {
-		cleanupOverride()
-		cancel()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		if logPath != "" {
-			_ = os.Remove(logPath)
-		}
-		if errors.Is(err, exec.ErrNotFound) {
-			missing := missingToolName(err, m.router.DevContainerCLI())
-			missingErr := fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", missing, err)
-			m.NotifyMissingTool("devcontainer_control", repoRoot, missing, missingErr)
-			return nil, missingErr
-		}
-		return nil, fmt.Errorf("start background devcontainer %s: %w", act, err)
-	}
-
 	cmdDesc := "devcontainer up " + project
 	if rebuild {
 		cmdDesc = "devcontainer up --remove-existing-container " + project
 	}
 
-	bt := &bgTask{
-		info: BGTaskInfo{
-			ID:          id,
-			Kind:        BGTaskKindDevContainer,
-			Project:     project,
-			WorkDir:     repoRoot,
-			Command:     cmdDesc,
-			Status:      BGStatusRunning,
-			StartedAt:   time.Now(),
-			LogPath:     logPath,
-			RuntimeMode: runtime.ModeDirect,
+	info, err := m.launchBGTask(bgLaunchSpec{
+		IDPrefix:     "bg",
+		Kind:         BGTaskKindDevContainer,
+		Project:      project,
+		RepoRoot:     repoRoot,
+		WorkDir:      repoRoot,
+		CommandLabel: cmdDesc,
+		Timeout:      timeout,
+		Reserve: func(_ string) (func(id string, bt *bgTask) error, func(), error) {
+			//Why: Slot and activeLifecycle were atomically acquired above before checking
+			// DevContainerStatus; outer defer releaseBG() owns releasing on startup failure.
+			return commitBG, func() {}, nil
 		},
-		repoRoot: repoRoot,
-		execID:   execID,
-		cmd:      cmd,
-		cancel:   cancel,
-		buf:      buf,
-		logFile:  logFile,
-		doneCh:   make(chan struct{}),
-		onComplete: func(status BGStatus) {
-			defer cleanupOverride()
-			defer releaseLifecycle()
-			if status == BGStatusCompleted {
-				m.router.MarkDevContainerTracked(repoRoot)
+		Prepare: func(taskCtx context.Context, _, _ string) (*bgPreparedCmd, error) {
+			cmd, cleanupOverride, err := m.router.PrepareDevContainerLifecycleCommandWithCleanup(taskCtx, repoRoot, rebuild)
+			if err != nil {
+				if errors.Is(err, exec.ErrNotFound) {
+					m.NotifyMissingTool("devcontainer_control", repoRoot, missingToolName(err, m.router.DevContainerCLI()), err)
+				}
+				return nil, err
 			}
+			var redactFn func([]byte) []byte
+			redactMaxLen := 0
+			if m.output != nil {
+				if redactMaxLen = m.output.MaxRedactValueLen(); redactMaxLen > 0 {
+					redactFn = m.output.RedactSecrets
+				}
+			}
+			return &bgPreparedCmd{
+				Cmd:             cmd,
+				RuntimeMode:     runtime.ModeDirect,
+				CleanupPreStart: cleanupOverride,
+				Redact:          redactFn,
+				RedactMaxLen:    redactMaxLen,
+				OnComplete: func(status BGStatus) {
+					defer releaseLifecycle()
+					if status == BGStatusCompleted {
+						m.router.MarkDevContainerTracked(repoRoot)
+					}
+				},
+				OnStartError: func(_ *exec.Cmd, startErr error) error {
+					if errors.Is(startErr, exec.ErrNotFound) {
+						missing := missingToolName(startErr, m.router.DevContainerCLI())
+						missingErr := fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", missing, startErr)
+						m.NotifyMissingTool("devcontainer_control", repoRoot, missing, missingErr)
+						return missingErr
+					}
+					return fmt.Errorf("start background devcontainer %s: %w", act, startErr)
+				},
+			}, nil
 		},
-	}
-
-	if err := commitBG(id, bt); err != nil {
-		cleanupOverride()
+		OnStarted: func(info BGTaskInfo) {
+			slog.Debug("started background devcontainer lifecycle task",
+				"task_id", info.ID,
+				"project", project,
+				"action", act,
+				"repo_root", repoRoot,
+			)
+		},
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	slog.Debug("started background devcontainer lifecycle task",
-		"task_id", id,
-		"project", project,
-		"action", act,
-		"repo_root", repoRoot,
-	)
-
-	go m.watchBGTask(taskCtx, bt)
 
 	return &DevContainerControlResult{
 		Project:        project,
@@ -417,9 +360,9 @@ func (m *Manager) startDevContainerLifecycleBG(ctx context.Context, project, rep
 		ConfiguredMode: m.router.EffectiveMode(project),
 		Running:        false,
 		Tracked:        false,
-		TaskID:         id,
+		TaskID:         info.ID,
 		Background:     true,
 		Status:         string(BGStatusRunning),
-		LogPath:        logPath,
+		LogPath:        info.LogPath,
 	}, nil
 }

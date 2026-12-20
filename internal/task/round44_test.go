@@ -104,7 +104,6 @@ func TestLoadRepoIssueTemplateSecurity(t *testing.T) {
 	}
 }
 
-
 func TestKillBG_KillsLingeringSamePGIDChildAfterLeaderExit(t *testing.T) {
 	wsRoot := t.TempDir()
 	repoRoot := filepath.Join(wsRoot, "github.com", "org", "repo")
@@ -182,7 +181,6 @@ func TestKillBG_KillsLingeringSamePGIDChildAfterLeaderExit(t *testing.T) {
 	t.Fatalf("lingering same-PGID child %d survived KillBGAuthorized after leader exit", childPID)
 }
 
-
 func TestAbortUnregisteredBGTaskFiresOnReapedBeforeOnComplete(t *testing.T) {
 	cmd := exec.Command("sh", "-c", "sleep 30")
 	procutil.ConfigureManagedProcessGroup(cmd)
@@ -226,7 +224,6 @@ func TestCommitOptionalShortOptionClusterAndCommentCharStripping(t *testing.T) {
 		t.Fatalf("stripGitCommentLines(';') leaked trailer: %q", got)
 	}
 }
-
 
 func TestCommitAbbreviatedLongOptionsCannotBypassPolicy(t *testing.T) {
 	// --mess expands to --message and consumes --dry-run as its value, so isGitCommitCommand must stay true.

@@ -633,134 +633,72 @@ func releaseCloneLock(lockPath, token string) {
 }
 
 func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath, lockToken string, args []string, timeout time.Duration) (*CloneRepoResult, error) {
-	commitBG, releaseBG, err := m.reserveBGSlot(targetDir, nil)
+	info, err := m.launchBGTask(bgLaunchSpec{
+		IDPrefix:     "bg",
+		Kind:         BGTaskKindClone,
+		Project:      projectID,
+		RepoRoot:     targetDir,
+		WorkDir:      targetDir,
+		CommandLabel: "git clone " + projectID,
+		Timeout:      timeout,
+		Prepare: func(taskCtx context.Context, _, _ string) (*bgPreparedCmd, error) {
+			creds := m.controlCredentials()
+			cmdEnv, finalArgs := creds.PrepareCommandForHost("git", targetHost, m.output.FilterEnv(os.Environ()), args)
+			cmdEnv = security.SetEnvPairs(cmdEnv, [][2]string{
+				{"GIT_TERMINAL_PROMPT", "0"},
+				{"GIT_PAGER", "cat"},
+				{"GIT_EDITOR", "false"},
+			})
+			cmd := exec.CommandContext(taskCtx, "git", finalArgs...)
+			cmd.Dir = m.guard.Root()
+			cmd.Env = cmdEnv
+
+			redactMaxLen := creds.RedactMaxLen()
+			redactFn := creds.RedactSecrets
+			if m.output != nil {
+				if outMax := m.output.MaxRedactValueLen(); outMax > redactMaxLen {
+					redactMaxLen = outMax
+				}
+				redactFn = func(b []byte) []byte {
+					return m.output.RedactSecrets(creds.RedactSecrets(b))
+				}
+			}
+			return &bgPreparedCmd{
+				Cmd:          cmd,
+				RuntimeMode:  runtime.ModeDirect,
+				Redact:       redactFn,
+				RedactMaxLen: redactMaxLen,
+				OnComplete: func(status BGStatus) {
+					if status != BGStatusCompleted {
+						_ = os.RemoveAll(targetDir)
+					}
+					releaseCloneLock(lockPath, lockToken)
+				},
+				OnStartError: func(_ *exec.Cmd, startErr error) error {
+					if errors.Is(startErr, exec.ErrNotFound) {
+						missing := missingToolName(startErr, "git")
+						missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", missing, startErr)
+						m.NotifyMissingTool("clone_repo", projectID, missing, missingErr)
+						return missingErr
+					}
+					return fmt.Errorf("start background git clone: %w", startErr)
+				},
+			}, nil
+		},
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer releaseBG()
-
-	effTimeout := clampTimeout(timeout, m.limits.DefaultBGTimeout, m.limits.MaxBGTimeout)
-	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
-
-	id := fmt.Sprintf("bg-%d", m.seq.Add(1))
-	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
-
-	creds := m.controlCredentials()
-	cmdEnv, finalArgs := creds.PrepareCommandForHost("git", targetHost, m.output.FilterEnv(os.Environ()), args)
-	cmdEnv = security.SetEnvPairs(cmdEnv, [][2]string{
-		{"GIT_TERMINAL_PROMPT", "0"},
-		{"GIT_PAGER", "cat"},
-		{"GIT_EDITOR", "false"},
-	})
-	cmd := exec.CommandContext(taskCtx, "git", finalArgs...)
-	cmd.Dir = m.guard.Root()
-	cmd.Env = cmdEnv
-
-	var logFile *os.File
-	var logPath string
-	if logDir := m.output.LogDir(); logDir != "" {
-		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
-			cancel()
-			return nil, fmt.Errorf("create task log dir: %w", mkErr)
-		}
-		logPath = filepath.Join(logDir, id+".log")
-		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if openErr != nil {
-			cancel()
-			return nil, fmt.Errorf("create background log file: %w", openErr)
-		}
-		logFile = f
-	}
-
-	procutil.ConfigureManagedProcessGroup(cmd)
-	redactMaxLen := creds.RedactMaxLen()
-	redactFn := creds.RedactSecrets
-	if m.output != nil {
-		if outMax := m.output.MaxRedactValueLen(); outMax > redactMaxLen {
-			redactMaxLen = outMax
-		}
-		redactFn = func(b []byte) []byte {
-			return m.output.RedactSecrets(creds.RedactSecrets(b))
-		}
-	}
-	buf := newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
-	cmd.Stdout = buf
-	cmd.Stderr = buf
-
-	//Why: Re-check shuttingDown immediately before cmd.Start() so shutdown races do not
-	// launch new background git clone processes once Shutdown has started draining.
-	if m.isShuttingDown() {
-		cancel()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		if logPath != "" {
-			_ = os.Remove(logPath)
-		}
-		return nil, errors.New("task manager is shutting down")
-	}
-
-	if err := cmd.Start(); err != nil {
-		cancel()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		if logPath != "" {
-			_ = os.Remove(logPath)
-		}
-		if errors.Is(err, exec.ErrNotFound) {
-			missing := missingToolName(err, "git")
-			missingErr := fmt.Errorf("required tool %q not found in PATH; install it on the host or use the workspace-mcp Docker image: %w", missing, err)
-			m.NotifyMissingTool("clone_repo", projectID, missing, missingErr)
-			return nil, missingErr
-		}
-		return nil, fmt.Errorf("start background git clone: %w", err)
-	}
-
-	bt := &bgTask{
-		info: BGTaskInfo{
-			ID:          id,
-			Kind:        BGTaskKindClone,
-			Project:     projectID,
-			WorkDir:     targetDir,
-			Command:     "git clone " + projectID,
-			Status:      BGStatusRunning,
-			StartedAt:   time.Now(),
-			LogPath:     logPath,
-			RuntimeMode: runtime.ModeDirect,
-		},
-		repoRoot: targetDir,
-		execID:   execID,
-		cmd:      cmd,
-		cancel:   cancel,
-		buf:      buf,
-		logFile:  logFile,
-		doneCh:   make(chan struct{}),
-		onComplete: func(status BGStatus) {
-			if status != BGStatusCompleted {
-				_ = os.RemoveAll(targetDir)
-			}
-			releaseCloneLock(lockPath, lockToken)
-		},
-	}
-
-	if err := commitBG(id, bt); err != nil {
-		_ = os.RemoveAll(targetDir)
-		releaseCloneLock(lockPath, lockToken)
-		return nil, err
-	}
-
-	go m.watchBGTask(taskCtx, bt)
 
 	return &CloneRepoResult{
 		Project:     projectID,
 		Alias:       alias,
 		WorkDir:     targetDir,
-		TaskID:      id,
+		TaskID:      info.ID,
 		Background:  true,
 		Status:      string(BGStatusRunning),
 		ExitCode:    -1,
-		LogPath:     logPath,
+		LogPath:     info.LogPath,
 		RuntimeMode: runtime.ModeDirect,
 	}, nil
 }

@@ -151,40 +151,16 @@ func runServer(configPath string) error {
 		},
 	})
 
-	var (
-		controlCreds *task.ControlCredentials
-		subagentEng  *subagent.Engine
-	)
-	// Ordered shutdown: stop active tasks first, then managed subagent containers,
-	// then remove temporary credential files so in-flight tasks never lose config mid-run.
-	defer func() {
-		drained := taskMgr.ShutdownWithStatus()
-		if subagentEng != nil {
-			subagentDrainCtx, subagentCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			runsDrained, containersCleaned := subagentEng.DrainDetailed(subagentDrainCtx)
-			subagentCancel()
-			if !containersCleaned {
-				logger.Warn("some managed subagent docker containers could not be removed during shutdown drain")
-			}
-			//Why: Gate credential cleanup only on active process drain, not transient Docker
-			// container removal errors, so ephemeral askpass/gh/tea configs are never leaked
-			// when all processes have already exited.
-			drained = drained && runsDrained
-		}
-		//Why: taskMgr.ShutdownWithStatus() leaves credential cleanup to main.go so ephemeral
-		// askpass/gh/tea configs are removed only AFTER both taskMgr and subagentEng finish
-		// draining, avoiding deleting credentials underneath straggling child processes.
-		if controlCreds != nil {
-			if drained {
-				controlCreds.Close()
-			} else {
-				logger.Warn("retaining temporary control-plane credential files because shutdown drain did not complete for all active processes")
-			}
-		}
-	}()
+	// Centralized 4-phase shutdown orchestrator enforcing strict resource ownership:
+	// Phase 1 (stop accepting) -> Phase 2 (CancelActiveRuns + HTTP drain) ->
+	// Phase 3 (concurrent bounded drain) -> Phase 4 (reverse-order shared resource teardown).
+	shutdownOrch := NewShutdownOrchestrator(logger)
+	shutdownOrch.RegisterStopAccepting(taskMgr.BeginShutdown)
+	shutdownOrch.RegisterCancelActive(taskMgr.CancelActiveRuns)
+	shutdownOrch.SetTaskDrainer(taskMgr.Drain)
+	defer func() { _ = shutdownOrch.Shutdown() }()
 
-	var credErr error
-	controlCreds, credErr = task.NewControlCredentials(cfg.Credentials)
+	controlCreds, credErr := task.NewControlCredentials(cfg.Credentials)
 	if credErr != nil {
 		logger.Error("failed to initialize control-plane CLI credentials", "error", credErr)
 		return credErr
@@ -193,6 +169,14 @@ func runServer(configPath string) error {
 	// host_aliases alone does not silently disable default loopback clone allowance.
 	taskMgr.SetAllowedCloneHosts(cfg.Workspace.AllowedCloneHosts...)
 	if controlCreds != nil {
+		//Why: main.go owns ControlCredentials; register it with RequireDrained=true so
+		// Phase 4 removes ephemeral askpass/gh/tea files only AFTER both taskMgr and
+		// subagentEng finish draining active processes.
+		shutdownOrch.RegisterResource(SharedResource{
+			Name:           "control_credentials",
+			RequireDrained: true,
+			Close:          controlCreds.Close,
+		})
 		taskMgr.SetCredentials(controlCreds)
 		outputProc.AddRedactValues(controlCreds.SecretValues()...)
 		logger.Info("control-plane CLI startup credentials enabled", "summary", controlCreds.Summary())
@@ -229,13 +213,15 @@ func runServer(configPath string) error {
 		taskMgr.SetNotifier(combined)
 	}
 
-	var subErr error
-	subagentEng, subErr = subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
+	subagentEng, subErr := subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
 	if subErr != nil {
 		logger.Error("failed to initialize subagent engine", "error", subErr)
 		return subErr
 	}
 	if subagentEng != nil {
+		shutdownOrch.RegisterStopAccepting(subagentEng.BeginShutdown)
+		shutdownOrch.RegisterCancelActive(subagentEng.CancelActiveRuns)
+		shutdownOrch.SetSubagentDrainer(subagentEng.DrainDetailed)
 		logger.Info("subagent engine enabled", "summary", subagentEng.Summary())
 	}
 
@@ -277,6 +263,7 @@ func runServer(configPath string) error {
 		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
 		MaxHeaderBytes:    64 << 10,
 	}
+	shutdownOrch.SetHTTPShutdown(httpSrv.Shutdown)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -287,16 +274,12 @@ func runServer(configPath string) error {
 		defer close(housekeepingDone)
 		runHousekeeping(housekeepingCtx, logger, taskMgr, router, subagentEng, cfg.Runtime.DevContainerIdleTTL.Duration)
 	}()
-	//Why: Stop and await housekeeping on both signal and server-error exits before the
-	// earlier shutdown defer runs Drain() so ReclaimIdle cannot contend with container cleanup.
-	defer func() {
-		cancelHousekeeping()
-		select {
-		case <-housekeepingDone:
-		case <-time.After(5 * time.Second):
-			logger.Warn("timed out waiting for housekeeping loop to exit during shutdown")
-		}
-	}()
+	//Why: Cancel housekeeping non-blockingly in Phase 1 so a ReclaimIdle mutex wait never
+	// delays Phase 2 cancellation/HTTP drain; await exit right before Phase 3.
+	shutdownOrch.RegisterStopAccepting(cancelHousekeeping)
+	shutdownOrch.RegisterPreDrain(func() {
+		waitDoneWithTimeout(logger, "housekeeping loop", housekeepingDone, 5*time.Second)
+	})
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -325,19 +308,17 @@ func runServer(configPath string) error {
 		}
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining HTTP server and background tasks")
-		if subagentEng != nil {
-			subagentEng.BeginShutdown()
-			subagentEng.CancelActiveRuns()
-		}
-		//Why: Cancel in-flight synchronous tasks and pending BG prepares before httpSrv.Shutdown
-		// so active HTTP handlers unwind promptly instead of stalling the 10s HTTP drain window.
-		taskMgr.CancelActiveRuns()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			logger.Error("http server shutdown error", "error", err)
-		} else {
+		res := shutdownOrch.Shutdown()
+		if res.HTTPShutdownErr == nil && res.AllProcessesDrained && len(res.RetainedResources) == 0 {
 			logger.Info("workspace-mcp stopped cleanly")
+		} else {
+			logger.Warn("workspace-mcp stopped with incomplete drain",
+				"http_err", res.HTTPShutdownErr,
+				"http_drained", res.HTTPDrained,
+				"tasks_drained", res.TasksDrained,
+				"subagent_runs_drained", res.SubagentRunsDrained,
+				"retained_resources", res.RetainedResources,
+			)
 		}
 	}
 	return nil

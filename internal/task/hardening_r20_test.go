@@ -83,7 +83,6 @@ func TestWatchBGTaskUnpinnedFallbackInvokesBeforeReapBeforeWaitR20(t *testing.T)
 	}
 }
 
-
 func TestReadCommitMsgFileDoesNotTrimWhitespacePathR21(t *testing.T) {
 	repo := t.TempDir()
 	if err := os.WriteFile(filepath.Join(repo, "msg.txt"), []byte("docs: clean\n\nDocs-Reviewed: no-change\n"), 0o644); err != nil {
