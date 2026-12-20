@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"reflect"
@@ -171,5 +172,45 @@ func TestShutdownOrchestratorIdempotentOnce(t *testing.T) {
 	}
 	if !reflect.DeepEqual(r1, r2) {
 		t.Fatalf("expected identical ShutdownResult across calls: %+v vs %+v", r1, r2)
+	}
+}
+
+func TestShutdownOrchestratorRetainsRequireDrainedResourcesOnHTTPShutdownError(t *testing.T) {
+	orch := NewShutdownOrchestrator(newDiscardLogger())
+	httpErr := errors.New("http drain timed out")
+	orch.SetHTTPShutdown(func(_ context.Context) error { return httpErr })
+	orch.SetTaskDrainer(func(_ context.Context) bool { return true })
+	orch.SetSubagentDrainer(func(_ context.Context) (bool, bool) { return true, true })
+
+	var credsClosed, otherClosed atomic.Bool
+	orch.RegisterResource(SharedResource{
+		Name:           "control_credentials",
+		RequireDrained: true,
+		Close:          func() { credsClosed.Store(true) },
+	})
+	orch.RegisterResource(SharedResource{
+		Name:           "unconditional_handle",
+		RequireDrained: false,
+		Close:          func() { otherClosed.Store(true) },
+	})
+
+	res := orch.Shutdown()
+	if !errors.Is(res.HTTPShutdownErr, httpErr) {
+		t.Fatalf("expected HTTPShutdownErr=%v, got %v", httpErr, res.HTTPShutdownErr)
+	}
+	if res.HTTPDrained {
+		t.Fatal("expected HTTPDrained=false when httpFn returns an error")
+	}
+	if res.AllProcessesDrained {
+		t.Fatal("expected AllProcessesDrained=false when HTTP drain fails")
+	}
+	if credsClosed.Load() {
+		t.Fatal("expected control_credentials to be retained when HTTP drain fails")
+	}
+	if !otherClosed.Load() {
+		t.Fatal("expected unconditional resource to still close when HTTP drain fails")
+	}
+	if !reflect.DeepEqual(res.RetainedResources, []string{"control_credentials"}) {
+		t.Fatalf("unexpected retained resources: %v", res.RetainedResources)
 	}
 }

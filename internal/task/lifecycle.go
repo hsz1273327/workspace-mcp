@@ -139,16 +139,30 @@ func (m *Manager) Drain(ctx context.Context) bool {
 	case <-killDone:
 		drained = allTasksDrained.Load()
 	case <-ctx.Done():
+		//Why: Re-check killDone non-blockingly so a simultaneous completion and deadline
+		// expiry does not falsely report an incomplete drain and retain ephemeral credentials.
+		select {
+		case <-killDone:
+			drained = allTasksDrained.Load()
+		default:
+		}
 	}
 
-	done := make(chan struct{})
-	go func() {
-		m.notifyWG.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
+	//Why: Strictly honor ctx's deadline when waiting for in-flight notification goroutines
+	// so Drain never exceeds the orchestrator's bounded shutdown window.
+	if ctx.Err() == nil {
+		done := make(chan struct{})
+		go func() {
+			m.notifyWG.Wait()
+			close(done)
+		}()
+		notifyTimer := time.NewTimer(3 * time.Second)
+		defer notifyTimer.Stop()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		case <-notifyTimer.C:
+		}
 	}
 
 	return drained

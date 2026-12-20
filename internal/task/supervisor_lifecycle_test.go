@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -228,5 +230,154 @@ func TestManagerShutdownDoesNotCloseExternallyInjectedCredentials(t *testing.T) 
 	creds.Close()
 	if _, statErr := os.Stat(creds.runtimeDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected ControlCredentials runtimeDir to be removed after owner Close(), got %v", statErr)
+	}
+}
+
+func TestStartExternalBGUsesManagerDefaultBGTimeout(t *testing.T) {
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(root, []string{"github.com/org/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	output := security.NewOutputProcessor(t.TempDir(), 32768, nil)
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		DefaultBGTimeout:   150 * time.Millisecond,
+		MaxBGTimeout:       5 * time.Second,
+		MaxBGTasks:         4,
+	})
+	defer mgr.Shutdown()
+
+	doneCh := make(chan BGStatus, 1)
+	_, err = mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "ext",
+		Project:      "github.com/org/repo",
+		RepoRoot:     repoDir,
+		WorkDir:      repoDir,
+		CommandLabel: "default-timeout-test",
+		// Timeout omitted (0) must inherit Limits.DefaultBGTimeout instead of hardcoded 30m.
+		Prepare: func(ctx context.Context) (*exec.Cmd, func(), error) {
+			return exec.CommandContext(ctx, "sleep", "10"), nil, nil
+		},
+		OnComplete: func(status BGStatus) {
+			doneCh <- status
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartExternalBG failed: %v", err)
+	}
+
+	select {
+	case status := <-doneCh:
+		if status != BGStatusTimedOut {
+			t.Fatalf("expected status %q, got %q", BGStatusTimedOut, status)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for StartExternalBG to inherit Limits.DefaultBGTimeout")
+	}
+}
+
+func TestLaunchBGTaskPreStartDeadlineExceededReportsTimedOutAndCleanupOrder(t *testing.T) {
+	mgr, repoDir := newLifecycleTestManager(t)
+	defer mgr.Shutdown()
+
+	var (
+		mu     sync.Mutex
+		events []string
+		status BGStatus
+	)
+	record := func(e string) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	}
+
+	_, err := mgr.launchBGTask(bgLaunchSpec{
+		IDPrefix:     "bg",
+		Kind:         BGTaskKindExternal,
+		Project:      "github.com/org/repo",
+		RepoRoot:     repoDir,
+		WorkDir:      repoDir,
+		CommandLabel: "prestart-deadline-test",
+		Timeout:      60 * time.Millisecond,
+		Prepare: func(ctx context.Context, _, _ string) (*bgPreparedCmd, error) {
+			<-ctx.Done()
+			return &bgPreparedCmd{
+				Cmd: exec.CommandContext(ctx, "sleep", "5"),
+				CleanupPreStart: func() {
+					record("cleanup_pre_start")
+				},
+				OnComplete: func(s BGStatus) {
+					mu.Lock()
+					status = s
+					events = append(events, "on_complete")
+					mu.Unlock()
+				},
+			}, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected launchBGTask to fail when taskCtx deadline expires during Prepare")
+	}
+	if status != BGStatusTimedOut {
+		t.Fatalf("expected pre-Start DeadlineExceeded status %q, got %q", BGStatusTimedOut, status)
+	}
+	wantEvents := []string{"cleanup_pre_start", "on_complete"}
+	if !reflect.DeepEqual(events, wantEvents) {
+		t.Fatalf("expected CleanupPreStart before OnComplete (%v), got %v", wantEvents, events)
+	}
+}
+
+func TestLaunchBGTaskCleanupPreStartRunsBeforeOnCompleteOnStartFailure(t *testing.T) {
+	mgr, repoDir := newLifecycleTestManager(t)
+	defer mgr.Shutdown()
+
+	var events []string
+	_, err := mgr.launchBGTask(bgLaunchSpec{
+		IDPrefix:     "dc",
+		Kind:         BGTaskKindDevContainer,
+		Project:      "github.com/org/repo",
+		RepoRoot:     repoDir,
+		WorkDir:      repoDir,
+		CommandLabel: "start-failure-cleanup-order",
+		Prepare: func(ctx context.Context, _, _ string) (*bgPreparedCmd, error) {
+			return &bgPreparedCmd{
+				Cmd: exec.CommandContext(ctx, filepath.Join(repoDir, "nonexistent-binary-for-test")),
+				CleanupPreStart: func() {
+					events = append(events, "cleanup_pre_start")
+				},
+				OnComplete: func(_ BGStatus) {
+					events = append(events, "on_complete")
+				},
+			}, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected launchBGTask to fail on nonexistent binary")
+	}
+	want := []string{"cleanup_pre_start", "on_complete"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("expected CleanupPreStart before OnComplete (%v), got %v", want, events)
+	}
+}
+
+func TestDrainHonorsExpiredContextWithoutBlockingOnNotifyWG(t *testing.T) {
+	mgr, _ := newLifecycleTestManager(t)
+	mgr.notifyWG.Add(1)
+	defer mgr.notifyWG.Done()
+
+	expiredCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	_ = mgr.Drain(expiredCtx)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("expected Drain with already-expired context to skip 3s notifyWG wait, took %v", elapsed)
 	}
 }

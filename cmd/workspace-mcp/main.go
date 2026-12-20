@@ -313,8 +313,16 @@ func runServer(configPath string) error {
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining HTTP server and background tasks")
 		res := shutdownOrch.Shutdown()
-		if res.HTTPShutdownErr == nil {
+		if res.HTTPShutdownErr == nil && res.AllProcessesDrained && len(res.RetainedResources) == 0 {
 			logger.Info("workspace-mcp stopped cleanly")
+		} else {
+			logger.Warn("workspace-mcp stopped with incomplete drain",
+				"http_err", res.HTTPShutdownErr,
+				"http_drained", res.HTTPDrained,
+				"tasks_drained", res.TasksDrained,
+				"subagent_runs_drained", res.SubagentRunsDrained,
+				"retained_resources", res.RetainedResources,
+			)
 		}
 	}
 	return nil

@@ -190,14 +190,13 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 	repoRoot := strings.TrimSpace(opts.RepoRoot)
 
 	return m.launchBGTask(bgLaunchSpec{
-		IDPrefix:       prefix,
-		Kind:           kind,
-		Project:        opts.Project,
-		RepoRoot:       repoRoot,
-		WorkDir:        opts.WorkDir,
-		CommandLabel:   opts.CommandLabel,
-		Timeout:        opts.Timeout,
-		DefaultTimeout: 30 * time.Minute,
+		IDPrefix:     prefix,
+		Kind:         kind,
+		Project:      opts.Project,
+		RepoRoot:     repoRoot,
+		WorkDir:      opts.WorkDir,
+		CommandLabel: opts.CommandLabel,
+		Timeout:      opts.Timeout,
 		ExtraCheckLocked: func() error {
 			if repoRoot == "" {
 				return nil

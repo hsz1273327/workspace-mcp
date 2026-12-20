@@ -220,13 +220,21 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	//Why: Re-check both shuttingDown and taskCtx.Err() immediately before cmd.Start() so
 	// shutdown races or pre-Start cancellations never launch a new child process across
 	// any of the four background launchers.
-	if m.isShuttingDown() {
+	// Snapshot both states before cleanupOnFailure invokes cancel() so a pre-Start timeout
+	// is accurately reported as BGStatusTimedOut rather than BGStatusKilled.
+	wasShuttingDown := m.isShuttingDown()
+	ctxErr := taskCtx.Err()
+	if wasShuttingDown {
 		cleanupOnFailure(BGStatusKilled)
 		return nil, errors.New("task manager is shutting down")
 	}
-	if err := taskCtx.Err(); err != nil {
-		cleanupOnFailure(BGStatusKilled)
-		return nil, err
+	if ctxErr != nil {
+		status := BGStatusKilled
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			status = BGStatusTimedOut
+		}
+		cleanupOnFailure(status)
+		return nil, ctxErr
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -242,13 +250,14 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		rtMode = runtime.ModeDirect
 	}
 
-	//Why: Ensure CleanupPreStart (such as DevContainer override temp config cleanup) is also
-	// invoked on normal or aborted completion once handed off to bt.onComplete.
+	//Why: Run CleanupPreStart (such as DevContainer override temp config cleanup) BEFORE
+	// prevOnComplete (which releases activeLifecycle / repo locks), so concurrent same-repo
+	// operations can never observe leftover temp artifacts after lock release.
 	finalOnComplete := onComplete
 	if cleanupPreStart != nil {
 		prevOnComplete := finalOnComplete
 		finalOnComplete = func(status BGStatus) {
-			defer cleanupPreStart()
+			cleanupPreStart()
 			if prevOnComplete != nil {
 				prevOnComplete(status)
 			}

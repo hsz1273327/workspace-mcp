@@ -24,6 +24,7 @@ type SharedResource struct {
 // ShutdownResult summarizes the outcome of a 4-phase orchestrated shutdown.
 type ShutdownResult struct {
 	HTTPShutdownErr     error
+	HTTPDrained         bool
 	TasksDrained        bool
 	SubagentRunsDrained bool
 	ContainersCleaned   bool
@@ -170,6 +171,7 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 	}
 
 	res := ShutdownResult{
+		HTTPDrained:         true,
 		TasksDrained:        true,
 		SubagentRunsDrained: true,
 		ContainersCleaned:   true,
@@ -188,6 +190,7 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 		httpCtx, httpCancel := context.WithTimeout(context.Background(), httpTimeout)
 		if err := httpFn(httpCtx); err != nil {
 			res.HTTPShutdownErr = err
+			res.HTTPDrained = false
 			logger.Error("http server shutdown error", "error", err)
 		}
 		httpCancel()
@@ -222,10 +225,10 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 	}
 	drainWG.Wait()
 
-	//Why: Gate credential/resource cleanup only on active process drain, not transient Docker
-	// container removal errors, so ephemeral askpass/gh/tea configs are never leaked once all
-	// child processes have exited.
-	res.AllProcessesDrained = res.TasksDrained && res.SubagentRunsDrained
+	//Why: Gate credential/resource cleanup on HTTP, task, and subagent process drain (but not
+	// transient Docker container removal errors), so ephemeral askpass/gh/tea configs are never
+	// removed while in-flight HTTP handlers or child processes may still be using them.
+	res.AllProcessesDrained = res.HTTPDrained && res.TasksDrained && res.SubagentRunsDrained
 
 	// Phase 4: Reverse-order (LIFO) shared resource teardown.
 	for i := len(resources) - 1; i >= 0; i-- {
