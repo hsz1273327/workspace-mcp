@@ -177,8 +177,9 @@ func validateEnvVarName(raw, field string, required bool) error {
 	}
 	//Why: Reject '=' and all ASCII control/whitespace bytes (including NUL) so YAML/JSON
 	// configs cannot smuggle non-printable bytes into environment variable lookups.
-	for i := 0; i < len(trimmed); i++ {
-		if c := trimmed[i]; c <= 0x20 || c == 0x7f || c == '=' {
+	// Scan raw (not trimmed) so leading/trailing spaces or CR/LF are also rejected.
+	for i := 0; i < len(raw); i++ {
+		if c := raw[i]; c <= 0x20 || c == 0x7f || c == '=' {
 			return fmt.Errorf("%s must be a valid environment variable name (do not put raw secrets in config)", field)
 		}
 	}

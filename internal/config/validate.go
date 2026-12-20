@@ -398,6 +398,11 @@ func validateServerEndpointPaths(srv ServerConfig) error {
 		"/oauth/authorize",
 		"/oauth/token",
 	}
+	//Why: internal/mcp/server.go mounts an additional RFC 9728 protected-resource metadata
+	// route at "/.well-known/oauth-protected-resource" + mcpPath when mcpPath != "/".
+	if mcpNorm != "/" {
+		reservedFixed = append(reservedFixed, "/.well-known/oauth-protected-resource"+mcpNorm)
+	}
 	checkReserved := func(fieldName, rawVal, norm string) error {
 		for _, r := range reservedFixed {
 			if norm == r {

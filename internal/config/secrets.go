@@ -18,18 +18,18 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 	if err := validateSingleLineNoNull(c.Git.UserEmail, "credentials.git.user_email"); err != nil {
 		return err
 	}
+	if err := validateSingleLineNoNull(c.Git.SSHKeyPath, "credentials.git.ssh_key_path"); err != nil {
+		return err
+	}
 	if p := strings.TrimSpace(c.Git.SSHKeyPath); p != "" {
-		if err := validateSingleLineNoNull(p, "credentials.git.ssh_key_path"); err != nil {
-			return err
-		}
 		if !filepath.IsAbs(p) {
 			return fmt.Errorf("credentials.git.ssh_key_path %q must be an absolute path", c.Git.SSHKeyPath)
 		}
 	}
+	if err := validateSingleLineNoNull(c.Git.SSHKnownHostsPath, "credentials.git.ssh_known_hosts_path"); err != nil {
+		return err
+	}
 	if p := strings.TrimSpace(c.Git.SSHKnownHostsPath); p != "" {
-		if err := validateSingleLineNoNull(p, "credentials.git.ssh_known_hosts_path"); err != nil {
-			return err
-		}
 		if !filepath.IsAbs(p) {
 			return fmt.Errorf("credentials.git.ssh_known_hosts_path %q must be an absolute path", c.Git.SSHKnownHostsPath)
 		}
@@ -49,12 +49,12 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 	}
 
 	for _, rawURL := range c.Git.InsecureURLs {
+		if err := validateSingleLineNoNull(rawURL, "credentials.git.insecure_urls"); err != nil {
+			return err
+		}
 		trimmed := strings.TrimSpace(rawURL)
 		if trimmed == "" {
 			return errors.New("credentials.git.insecure_urls entries cannot be empty")
-		}
-		if err := validateSingleLineNoNull(trimmed, "credentials.git.insecure_urls"); err != nil {
-			return err
 		}
 		hostPart := trimmed
 		if strings.Contains(hostPart, "://") {
@@ -100,18 +100,18 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 			if err := validateSingleLineNoNull(hc.UserEmail, prefix+".user_email"); err != nil {
 				return err
 			}
+			if err := validateSingleLineNoNull(hc.SSHKeyPath, prefix+".ssh_key_path"); err != nil {
+				return err
+			}
 			if p := strings.TrimSpace(hc.SSHKeyPath); p != "" {
-				if err := validateSingleLineNoNull(p, prefix+".ssh_key_path"); err != nil {
-					return err
-				}
 				if !filepath.IsAbs(p) {
 					return fmt.Errorf("%s.ssh_key_path %q must be an absolute path", prefix, hc.SSHKeyPath)
 				}
 			}
+			if err := validateSingleLineNoNull(hc.SSHKnownHostsPath, prefix+".ssh_known_hosts_path"); err != nil {
+				return err
+			}
 			if p := strings.TrimSpace(hc.SSHKnownHostsPath); p != "" {
-				if err := validateSingleLineNoNull(p, prefix+".ssh_known_hosts_path"); err != nil {
-					return err
-				}
 				if !filepath.IsAbs(p) {
 					return fmt.Errorf("%s.ssh_known_hosts_path %q must be an absolute path", prefix, hc.SSHKnownHostsPath)
 				}

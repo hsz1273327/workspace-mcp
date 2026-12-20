@@ -710,6 +710,23 @@ func TestValidateServerEndpointPathsAndCollisions(t *testing.T) {
 			},
 			wantErr: "must not collide with mcp_path",
 		},
+		{
+			name: "health_path collides with dynamic oauth protected-resource metadata route",
+			mutate: func(c *Config) {
+				c.Server.MCPPath = "/mcp"
+				c.Server.HealthPath = "/.well-known/oauth-protected-resource/mcp"
+			},
+			wantErr: "conflicts with reserved server endpoint",
+		},
+		{
+			name: "tasks_path collides with dynamic oauth protected-resource metadata route",
+			mutate: func(c *Config) {
+				c.Server.MCPPath = "/api"
+				c.Server.TasksUIEnabled = true
+				c.Server.TasksPath = "/.well-known/oauth-protected-resource/api"
+			},
+			wantErr: "conflicts with reserved server endpoint",
+		},
 	}
 
 	for _, tc := range cases {
