@@ -343,21 +343,25 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	baseEnv := e.output.FilterEnv(os.Environ())
 	runID := fmt.Sprintf("r%d-%d", e.runSeq.Add(1), time.Now().UnixNano())
 
+	//Why: Bind a lightweight context.CancelFunc into activeCancels instead of pc.Cancel
+	// so CancelActiveRuns() never blocks on synchronous Docker CLI teardown, never races
+	// cmd.Process before cmd.Start(), and causes cmd.Start() to fail closed if canceled early.
+	runCtx, runCancel := context.WithCancel(ctx)
+
 	var pc *PreparedCommand
 	if e.runtime == "direct" {
-		pc, err = e.prepareDirectCommand(ctx, req, workDir, drv.Binary(), driverArgs, baseEnv, runID)
+		pc, err = e.prepareDirectCommand(runCtx, req, workDir, drv.Binary(), driverArgs, baseEnv, runID)
 	} else {
-		pc, err = e.prepareDockerCommand(ctx, req, workDir, drv.Binary(), driverArgs, baseEnv, runID)
+		pc, err = e.prepareDockerCommand(runCtx, req, workDir, drv.Binary(), driverArgs, baseEnv, runID)
 	}
 	if err != nil {
+		runCancel()
 		releaseSlot()
 		return nil, err
 	}
 	innerRelease := pc.Release
-	if !bindCancel(pc.Cancel) {
-		if pc.Cancel != nil {
-			pc.Cancel()
-		}
+	if !bindCancel(runCancel) {
+		runCancel()
 		if innerRelease != nil {
 			innerRelease()
 		}
@@ -367,6 +371,7 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 	var releaseOnce sync.Once
 	pc.Release = func() {
 		releaseOnce.Do(func() {
+			runCancel()
 			if innerRelease != nil {
 				innerRelease()
 			}
@@ -413,6 +418,9 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
 
+	if err := execCtx.Err(); err != nil {
+		return nil, err
+	}
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start subagent (%s): %w", e.runtime, err)
@@ -568,7 +576,8 @@ func (e *Engine) BeginShutdown() {
 	e.activeMu.Unlock()
 }
 
-// CancelActiveRuns cancels all in-flight synchronous Engine.Run executions (such as /v1/review).
+// CancelActiveRuns cancels all in-flight Engine.Run and PrepareCommand contexts
+// without blocking on synchronous container teardown.
 func (e *Engine) CancelActiveRuns() {
 	if e == nil {
 		return
@@ -594,6 +603,7 @@ func (e *Engine) Drain(ctx context.Context) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	entryCanceled := ctx.Err() != nil
 	e.BeginShutdown()
 	e.CancelActiveRuns()
 
@@ -611,6 +621,13 @@ func (e *Engine) Drain(ctx context.Context) bool {
 		drained = false
 	}
 	if !drained {
+		if !entryCanceled && e.runtime == "docker" {
+			//Why: When active runs time out during shutdown drain, perform a bounded best-effort
+			// container cleanup so abandoned :rw DinD containers do not outlive the server process.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = e.removeManagedContainers(cleanupCtx)
+		}
 		return false
 	}
 	if e.runtime != "docker" {

@@ -389,11 +389,14 @@ func (e *Engine) ReclaimIdle(ctx context.Context, now time.Time) bool {
 		rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		rmCmd := exec.CommandContext(rmCtx, e.dockerBinary, "rm", "-f", name)
 		rmCmd.Env = baseEnv
-		err := rmCmd.Run()
+		out, err := rmCmd.CombinedOutput()
+		rmCtxErr := rmCtx.Err()
 		cancel()
 		if err != nil {
-			slog.Warn("failed to remove idle subagent docker container; will retry on next sweep", "container", name, "error", err)
-			continue
+			if rmCtxErr != nil || !isDockerContainerNotFound(out) {
+				slog.Warn("failed to remove idle subagent docker container; will retry on next sweep", "container", name, "error", err)
+				continue
+			}
 		}
 		e.mu.Lock()
 		if mc := e.containers[name]; mc != nil {
@@ -434,14 +437,20 @@ func (e *Engine) removeManagedContainers(ctx context.Context) bool {
 		rmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		rmCmd := exec.CommandContext(rmCtx, e.dockerBinary, "rm", "-f", name)
 		rmCmd.Env = baseEnv
-		err := rmCmd.Run()
+		out, err := rmCmd.CombinedOutput()
+		rmCtxErr := rmCtx.Err()
 		cancel()
 		if err != nil {
-			//Why: Retain failed containers in e.containers so subsequent Drain/Shutdown
-			// or ReclaimIdle retries can still clean them up instead of reporting drained.
-			slog.Warn("failed to remove managed subagent docker container during drain; retaining for retry", "container", name, "error", err)
-			allRemoved = false
-			continue
+			if rmCtxErr != nil || !isDockerContainerNotFound(out) {
+				//Why: Retain failed containers in e.containers so subsequent Drain/Shutdown
+				// or ReclaimIdle retries can still clean them up instead of reporting drained.
+				slog.Warn("failed to remove managed subagent docker container during drain; retaining for retry", "container", name, "error", err)
+				allRemoved = false
+				continue
+			}
+			//Why: Treat "No such container" as already removed so stale entries from external
+			// removal or daemon restarts never cause Drain() to fail permanently.
+			slog.Debug("managed subagent docker container already removed before drain", "container", name)
 		}
 		e.mu.Lock()
 		if mc := e.containers[name]; mc != nil {
@@ -453,6 +462,12 @@ func (e *Engine) removeManagedContainers(ctx context.Context) bool {
 		e.mu.Unlock()
 	}
 	return allRemoved && ctx.Err() == nil
+}
+
+func isDockerContainerNotFound(output []byte) bool {
+	lower := strings.ToLower(string(output))
+	return strings.Contains(lower, "no such container") ||
+		strings.Contains(lower, "no such object")
 }
 
 // buildScopedDockerRepoMounts builds Docker -v mount flags for role-scoped dispatch.

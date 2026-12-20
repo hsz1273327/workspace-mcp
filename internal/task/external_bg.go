@@ -280,6 +280,10 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		cleanupOnFailure(BGStatusKilled)
 		return nil, errors.New("task manager is shutting down")
 	}
+	if err := taskCtx.Err(); err != nil {
+		cleanupOnFailure(BGStatusKilled)
+		return nil, err
+	}
 
 	if err := cmd.Start(); err != nil {
 		cleanupOnFailure(BGStatusFailed)

@@ -396,3 +396,184 @@ func TestEngineDrainDockerContainerTimeoutThenRetry(t *testing.T) {
 		t.Fatalf("expected e.containers to be empty after retry, got %d", remaining)
 	}
 }
+
+func TestEngineCancelActiveRunsPreventsPreStartLaunchAndIsNonBlocking(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	// Fake docker binary that sleeps on rm -f so any synchronous docker teardown inside
+	// CancelActiveRuns would fail the latency assertion.
+	fakeDocker := filepath.Join(t.TempDir(), "fake-docker")
+	script := "#!/bin/sh\nif [ \"$1\" = \"rm\" ]; then sleep 2; fi\nexit 0\n"
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerBinary: fakeDocker,
+		DockerImage:  "example/subagent:test",
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	pc, err := eng.PrepareCommand(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: repoDir,
+		Prompt:  "early cancel test",
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand: %v", err)
+	}
+	defer pc.Release()
+
+	start := time.Now()
+	eng.CancelActiveRuns()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("expected CancelActiveRuns to be non-blocking, took %v", elapsed)
+	}
+
+	// Calling Cmd.Start after CancelActiveRuns must fail closed without spawning the process.
+	if err := pc.Cmd.Start(); err == nil {
+		_ = pc.Cmd.Process.Kill()
+		_ = pc.Cmd.Wait()
+		t.Fatalf("expected Cmd.Start to fail after CancelActiveRuns canceled prepared context")
+	}
+
+	pc.Release()
+	if !eng.Drain(context.Background()) {
+		t.Fatalf("expected Drain to return true after canceled PreparedCommand released")
+	}
+}
+
+func TestEngineDrainTimeoutStillCleansUpManagedContainers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	fakeDocker := filepath.Join(t.TempDir(), "fake-docker")
+	if err := os.WriteFile(fakeDocker, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake-docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerBinary: fakeDocker,
+		DockerImage:  "example/subagent:test",
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	pc, err := eng.PrepareCommand(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: repoDir,
+		Prompt:  "stuck run",
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand: %v", err)
+	}
+	defer pc.Release()
+
+	eng.mu.Lock()
+	eng.containers["ws-subagent-dispatch-stuck"] = &managedContainer{
+		name:     "ws-subagent-dispatch-stuck",
+		repoRoot: repoDir,
+		running:  true,
+	}
+	eng.mu.Unlock()
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if eng.Drain(drainCtx) {
+		t.Fatalf("expected Drain to return false when active run times out")
+	}
+
+	eng.mu.Lock()
+	remaining := len(eng.containers)
+	eng.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected best-effort container cleanup on Drain timeout, still tracked: %d", remaining)
+	}
+}
+
+func TestEngineDrainDockerNoSuchContainerAndPartialFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	tmpDir := t.TempDir()
+	flakyFlag := filepath.Join(tmpDir, "flaky-tried")
+	fakeDocker := filepath.Join(tmpDir, "fake-docker")
+	script := `#!/bin/sh
+if [ "$1" = "rm" ]; then
+  target="$3"
+  if [ "$target" = "ws-gone" ]; then
+    echo "Error response from daemon: No such container: ws-gone" >&2
+    exit 1
+  fi
+  if [ "$target" = "ws-flaky" ]; then
+    if [ ! -f "` + flakyFlag + `" ]; then
+      echo 1 > "` + flakyFlag + `"
+      echo "simulated transient daemon error" >&2
+      exit 1
+    fi
+    exit 0
+  fi
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerBinary: fakeDocker,
+		DockerImage:  "example/subagent:test",
+	}, tmpDir, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	eng.mu.Lock()
+	eng.containers["ws-gone"] = &managedContainer{name: "ws-gone", repoRoot: tmpDir, running: true}
+	eng.containers["ws-flaky"] = &managedContainer{name: "ws-flaky", repoRoot: tmpDir, running: true}
+	eng.mu.Unlock()
+
+	// First Drain: ws-gone is pruned as already removed; ws-flaky fails and is retained.
+	if eng.Drain(context.Background()) {
+		t.Fatalf("expected Drain to return false when ws-flaky fails removal")
+	}
+	eng.mu.Lock()
+	_, goneStillTracked := eng.containers["ws-gone"]
+	_, flakyStillTracked := eng.containers["ws-flaky"]
+	eng.mu.Unlock()
+	if goneStillTracked {
+		t.Fatalf("expected No such container entry ws-gone to be pruned as already removed")
+	}
+	if !flakyStillTracked {
+		t.Fatalf("expected transient failure entry ws-flaky to remain tracked for retry")
+	}
+
+	// Second Drain: ws-flaky retry succeeds and Drain returns true.
+	if !eng.Drain(context.Background()) {
+		t.Fatalf("expected second Drain retry to succeed and return true")
+	}
+	eng.mu.Lock()
+	remaining := len(eng.containers)
+	eng.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected e.containers to be empty after retry, got %d", remaining)
+	}
+}
