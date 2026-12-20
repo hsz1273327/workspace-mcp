@@ -763,3 +763,71 @@ func TestEngineDrainRespectsContextWhenContainerLockHeld(t *testing.T) {
 		t.Fatalf("expected containersCleaned=false when container lock timed out")
 	}
 }
+
+func TestEnginePreparedCommandCancelPreservesCleanExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	tmpDir := t.TempDir()
+	doneMarker := filepath.Join(tmpDir, "exited")
+	fakeDocker := filepath.Join(tmpDir, "fake-docker")
+	script := `#!/bin/sh
+if [ "$1" = "run" ]; then
+  echo done > "` + doneMarker + `"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerBinary: fakeDocker,
+		DockerImage:  "example/subagent:test",
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pc, err := eng.PrepareCommand(ctx, RunRequest{
+		Mode:    ModeReview,
+		WorkDir: repoDir,
+		Prompt:  "fast clean exit",
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand: %v", err)
+	}
+	defer pc.Release()
+
+	if err := pc.Cmd.Start(); err != nil {
+		t.Fatalf("Cmd.Start: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(doneMarker); statErr == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Give the short-lived shell process a moment to exit cleanly before canceling ctx,
+	// simulating a clean exit-0 racing deadline/context cancellation before cmd.Wait().
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	time.Sleep(50 * time.Millisecond)
+
+	waitErr := pc.Cmd.Wait()
+	pc.MarkReaped()
+	if waitErr != nil {
+		t.Fatalf("expected clean exit-0 to remain nil even when ctx canceled before Wait, got: %v", waitErr)
+	}
+}

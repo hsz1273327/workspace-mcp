@@ -115,6 +115,7 @@ type Engine struct {
 	activeMu      sync.Mutex
 	shuttingDown  bool
 	activeSeq     uint64
+	activeCount   int
 	activeCancels map[uint64]context.CancelFunc
 	activeWG      sync.WaitGroup
 }
@@ -328,14 +329,16 @@ func (e *Engine) PrepareCommand(ctx context.Context, req RunRequest) (*PreparedC
 		releaseSlot()
 		return nil, errors.New("subagent engine is shutting down")
 	}
-	//Why: Wire pc.Cmd.Cancel to pc.Cancel so os/exec's watchCtx triggers full process-group
-	// and container-side teardown immediately when runCtx is canceled on async BG runs too,
-	// while os/exec guarantees Cancel is only invoked after cmd.Start() sets cmd.Process.
+	//Why: Wire pc.Cmd.Cancel to pc.Cancel and return os.ErrProcessDone so os/exec's
+	// watchCtx triggers full process-group and container-side teardown immediately when
+	// runCtx is canceled (including on async BG runs) without injecting ctx.Err() over
+	// a clean exit-0 that raced cancellation (preserving WaitWithContext's invariant).
+	// os/exec guarantees Cancel is only invoked after cmd.Start() sets cmd.Process.
 	if pc.Cmd != nil && pc.Cancel != nil {
 		cancelFn := pc.Cancel
 		pc.Cmd.Cancel = func() error {
 			cancelFn()
-			return nil
+			return os.ErrProcessDone
 		}
 	}
 	var releaseOnce sync.Once
@@ -495,6 +498,7 @@ func (e *Engine) registerActiveRun(cancel context.CancelFunc) (func(), error) {
 	if cancel != nil {
 		e.activeCancels[id] = cancel
 	}
+	e.activeCount++
 	e.activeWG.Add(1)
 	e.activeMu.Unlock()
 
@@ -503,6 +507,9 @@ func (e *Engine) registerActiveRun(cancel context.CancelFunc) (func(), error) {
 		releaseOnce.Do(func() {
 			e.activeMu.Lock()
 			delete(e.activeCancels, id)
+			if e.activeCount > 0 {
+				e.activeCount--
+			}
 			e.activeMu.Unlock()
 			e.activeWG.Done()
 		})
@@ -514,6 +521,12 @@ func (e *Engine) isShuttingDown() bool {
 	e.activeMu.Lock()
 	defer e.activeMu.Unlock()
 	return e.shuttingDown
+}
+
+func (e *Engine) activeRunCount() int {
+	e.activeMu.Lock()
+	defer e.activeMu.Unlock()
+	return e.activeCount
 }
 
 // Name returns the subsystem identifier for coordinated shutdown orchestration.
@@ -564,17 +577,23 @@ func (e *Engine) DrainDetailed(ctx context.Context) (runsDrained, containersClea
 	e.BeginShutdown()
 	e.CancelActiveRuns()
 
-	done := make(chan struct{})
-	go func() {
-		e.activeWG.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
+	if e.activeRunCount() == 0 {
 		runsDrained = true
-	case <-ctx.Done():
-		runsDrained = false
+	} else {
+		done := make(chan struct{})
+		go func() {
+			e.activeWG.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+			runsDrained = true
+		case <-ctx.Done():
+			//Why: Re-check activeRunCount so a run finishing at the exact instant ctx expires
+			// is not misclassified as undrained (which would unnecessarily retain credentials).
+			runsDrained = e.activeRunCount() == 0
+		}
 	}
 	if !runsDrained {
 		if !entryCanceled && e.runtime == "docker" {

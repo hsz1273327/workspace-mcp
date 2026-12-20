@@ -263,7 +263,19 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		logFile = f
 	}
 
+	hadCancel := cmd.Cancel != nil
 	procutil.ConfigureManagedProcessGroup(cmd)
+	//Why: ConfigureManagedProcessGroup clears cmd.Cancel so Go's default leader-only
+	// Process.Kill cannot race watchBGTask. When cmd was created with CommandContext
+	// (hadCancel) and a customCancel hook is present, re-attach customCancel returning
+	// os.ErrProcessDone so child-context cancellation (e.g. subagent.Engine.Drain)
+	// triggers immediate process-group/container teardown without clobbering clean exits.
+	if hadCancel && customCancel != nil {
+		cmd.Cancel = func() error {
+			customCancel()
+			return os.ErrProcessDone
+		}
+	}
 	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
 	var writer io.Writer = buf
 	var redacting *redactingWriter
