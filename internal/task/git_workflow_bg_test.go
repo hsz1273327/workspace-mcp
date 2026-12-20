@@ -160,6 +160,10 @@ func TestGitWorkflowBackgroundFetchPullAndSecretRedaction(t *testing.T) {
 	}
 
 	// 3. Synchronous git_workflow result must populate RuntimeMode (and LogPath when truncated) for parity.
+	bigOutputScript := "#!/bin/sh\nawk 'BEGIN { for (i=0; i<200; i++) printf \"0123456789abcdef0123456789abcdef\\n\" }'\nexit 0\n"
+	if err := os.WriteFile(fakeGit, []byte(bigOutputScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	syncRes, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Action:  "rev_parse",
 		Project: proj,
@@ -170,6 +174,12 @@ func TestGitWorkflowBackgroundFetchPullAndSecretRedaction(t *testing.T) {
 	}
 	if syncRes.RuntimeMode != runtime.ModeDirect {
 		t.Fatalf("expected sync GitWorkflowResult.RuntimeMode=%q, got %q", runtime.ModeDirect, syncRes.RuntimeMode)
+	}
+	if !syncRes.Truncated || syncRes.LogPath == "" {
+		t.Fatalf("expected truncated sync GitWorkflowResult to populate LogPath, got %+v", syncRes)
+	}
+	if _, statErr := os.Stat(syncRes.LogPath); statErr != nil {
+		t.Fatalf("expected sync LogPath %q to exist on disk: %v", syncRes.LogPath, statErr)
 	}
 	if syncRes.Background || syncRes.TaskID != "" {
 		t.Fatalf("expected sync result to omit background/task_id, got %+v", syncRes)
