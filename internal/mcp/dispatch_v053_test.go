@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -276,5 +277,100 @@ func TestScopedDispatchBlocksSharedAssetsImportAndReviewHTTP(t *testing.T) {
 	})
 	if err == nil && (res == nil || !res.IsError) {
 		t.Fatalf("expected shared_assets(action=import) to be rejected during scoped dispatch, got res=%+v", res)
+	}
+}
+
+func TestStartExternalBGPropagatesEngineDrainCancelImmediately(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	tmpDir := t.TempDir()
+	startedMarker := filepath.Join(tmpDir, "run-started")
+	rmMarker := filepath.Join(tmpDir, "rm-called")
+	fakeDocker := filepath.Join(tmpDir, "fake-docker")
+	script := `#!/bin/sh
+if [ "$1" = "run" ]; then
+  echo started > "` + startedMarker + `"
+  exec sleep 30
+fi
+if [ "$1" = "rm" ]; then
+  echo rm > "` + rmMarker + `"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-docker: %v", err)
+	}
+
+	outProc := security.NewOutputProcessor("", 0, nil)
+	subEng, err := subagent.NewEngine(config.SubagentConfig{
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerBinary: fakeDocker,
+		DockerImage:  "example/subagent:test",
+	}, wsRoot, outProc)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	taskMgr := task.NewManager(nil, nil, outProc, task.Limits{})
+	defer taskMgr.Shutdown()
+
+	var prepCmd *subagent.PreparedCommand
+	bgInfo, err := taskMgr.StartExternalBG(task.ExternalBGOptions{
+		IDPrefix:     "rev",
+		Kind:         task.BGTaskKindReview,
+		Project:      "github.com/acme/demo",
+		WorkDir:      repoRoot,
+		RepoRoot:     repoRoot,
+		CommandLabel: "review_code[diff]: drain propagation test",
+		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
+			pc, prepErr := subEng.PrepareCommand(taskCtx, subagent.RunRequest{
+				Mode:    subagent.ModeReview,
+				WorkDir: repoRoot,
+				Prompt:  "review",
+			})
+			if prepErr != nil {
+				return nil, nil, prepErr
+			}
+			prepCmd = pc
+			return pc.Cmd, pc.Cancel, nil
+		},
+		BeforeReap: func() { prepCmd.MarkReaped() },
+		OnReaped:   func() { prepCmd.MarkReaped() },
+		OnComplete: func(_ task.BGStatus) { prepCmd.Release() },
+	})
+	if err != nil {
+		t.Fatalf("StartExternalBG: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(startedMarker); statErr == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, statErr := os.Stat(startedMarker); statErr != nil {
+		t.Fatalf("fake docker run did not start in time for task %s", bgInfo.ID)
+	}
+
+	// Drain the subagent engine directly without shutting down taskMgr first;
+	// StartExternalBG must preserve the customCancel bridge so Drain tears down
+	// the process and container immediately without falling back to the 2s WaitDelay.
+	start := time.Now()
+	drainCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !subEng.Drain(drainCtx) {
+		t.Fatalf("expected Engine.Drain to cancel StartExternalBG task and return true")
+	}
+	if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
+		t.Fatalf("expected immediate cancellation via preserved Cmd.Cancel (<1.5s), took %v", elapsed)
+	}
+	if _, statErr := os.Stat(rmMarker); statErr != nil {
+		t.Fatalf("expected docker rm -f to be invoked via preserved Cmd.Cancel, marker missing: %v", statErr)
 	}
 }

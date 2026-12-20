@@ -299,7 +299,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 		},
 		Redact:        deps.Subagent.RedactSecrets,
 		RedactMaxLen:  deps.Subagent.RedactMaxLen(),
-		FormatSummary: subagent.FormatSubagentSummary,
+		FormatSummary: deps.Subagent.FormatSummary,
 		BeforeReap: func() {
 			if prepCmd != nil {
 				prepCmd.MarkReaped()

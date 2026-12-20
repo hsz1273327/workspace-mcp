@@ -1,0 +1,230 @@
+package subagent
+
+import (
+	"bytes"
+	"fmt"
+	"os/exec"
+	"strings"
+	"sync"
+
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
+)
+
+// DriverBuildOptions passes Engine-resolved defaults and session settings into an AgentDriver.
+type DriverBuildOptions struct {
+	DefaultProvider string
+	DefaultModel    string
+	ReviewProvider  string
+	ReviewModel     string
+	SessionDir      string // resolved by Engine.dispatchSessionDir (may be empty)
+}
+
+// ParsedOutput captures structured fields extracted from a subagent CLI output stream
+// (such as `pi --mode json` JSONL events).
+type ParsedOutput struct {
+	SessionID    string
+	FinalText    string
+	StopReason   string
+	ErrorMessage string
+	ToolCalls    []string
+	EventCount   int
+}
+
+// AgentDriver isolates concrete CLI subagent argument construction and output parsing.
+// v0.5.4 ships PiDriver; v0.6.0 can plug additional CLI drivers without modifying
+// Engine, runner_direct, runner_docker, or MCP handlers.
+type AgentDriver interface {
+	Name() string
+	Binary() string
+	BuildArgs(req RunRequest, opts DriverBuildOptions) ([]string, error)
+	ParseOutput(raw []byte) ParsedOutput
+}
+
+// FormatParsedSummary renders a concise, human- and agent-readable summary
+// (session_id, stop_reason, tool_calls, error, final_text) suitable for async
+// completion notification emails and bg_task footers.
+func FormatParsedSummary(parsed ParsedOutput) string {
+	if parsed.SessionID == "" && parsed.StopReason == "" && len(parsed.ToolCalls) == 0 && parsed.ErrorMessage == "" && parsed.FinalText == "" {
+		return ""
+	}
+	var b strings.Builder
+	if parsed.SessionID != "" {
+		b.WriteString("Session ID: ")
+		b.WriteString(parsed.SessionID)
+		b.WriteString("\n")
+	}
+	if parsed.StopReason != "" {
+		b.WriteString("Stop Reason: ")
+		b.WriteString(parsed.StopReason)
+		b.WriteString("\n")
+	}
+	if len(parsed.ToolCalls) > 0 {
+		seen := make(map[string]struct{}, len(parsed.ToolCalls))
+		unique := make([]string, 0, len(parsed.ToolCalls))
+		for _, tc := range parsed.ToolCalls {
+			if _, ok := seen[tc]; !ok {
+				seen[tc] = struct{}{}
+				unique = append(unique, tc)
+			}
+		}
+		b.WriteString("Tool Calls: ")
+		b.WriteString(strings.Join(unique, ", "))
+		b.WriteString("\n")
+	}
+	if parsed.ErrorMessage != "" {
+		b.WriteString("Error: ")
+		b.WriteString(parsed.ErrorMessage)
+		b.WriteString("\n")
+	}
+	if parsed.FinalText != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("Final Output:\n")
+		b.WriteString(parsed.FinalText)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// FormatSubagentSummary parses a `pi --mode json` JSONL stream and renders a concise,
+// human- and agent-readable summary suitable for async completion notifications and bg_task footers.
+// Retained for backward compatibility; new callers should prefer Engine.FormatSummary.
+func FormatSubagentSummary(raw []byte) string {
+	return FormatParsedSummary(ParsePiJSONL(raw))
+}
+
+// ValidateSessionID ensures an optional session_id cannot inject CLI flags or path traversal.
+func ValidateSessionID(sessionID string) error {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, "/\\ \t\r\n\x00") || strings.Contains(trimmed, "..") {
+		return fmt.Errorf("invalid session_id %q", sessionID)
+	}
+	return nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+type boundedBuffer struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	origLen := len(p)
+	if b.limit <= 0 {
+		_, _ = b.buf.Write(p)
+		return origLen, nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = b.buf.Write(p)
+	}
+	return origLen, nil
+}
+
+func (b *boundedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]byte, b.buf.Len())
+	copy(out, b.buf.Bytes())
+	return out
+}
+
+// PreparedCommand bundles a ready-to-start *exec.Cmd with idempotent lifecycle hooks.
+// Callers (such as Run or async dispatch_subagent) must invoke Release once execution completes,
+// and may invoke Cancel on timeout/cancellation to terminate both the host process group and
+// (in docker mode) the container-side pi process or ephemeral review container.
+type PreparedCommand struct {
+	Cmd     *exec.Cmd
+	RunID   string
+	Release func()
+	Cancel  func()
+	reaped  *procutil.ReapGuard
+}
+
+// MarkReaped records that Cmd.Wait() has returned and the host leader PID has been reaped,
+// preventing subsequent Cancel() calls from signaling a potentially recycled PID/PGID while
+// still allowing idempotent container-side cleanup to run.
+func (p *PreparedCommand) MarkReaped() {
+	if p != nil {
+		p.reaped.MarkReaped()
+	}
+}
+
+// PinProcessGroup pins the started leader PID via pidfd (when supported) inside
+// the underlying ReapGuard so Cancel() can safely tear down same-PGID descendants
+// even after the leader exits or during WaitDelay until ClosePin() runs.
+func (p *PreparedCommand) PinProcessGroup() bool {
+	if p == nil || p.reaped == nil {
+		return false
+	}
+	return p.reaped.Pin(p.Cmd)
+}
+
+// ClosePin releases any active pidfd pin held by this PreparedCommand's ReapGuard.
+func (p *PreparedCommand) ClosePin() {
+	if p == nil || p.reaped == nil {
+		return
+	}
+	p.reaped.ClosePin()
+}
+
+func (e *Engine) activeDriver() AgentDriver {
+	if e != nil && e.driver != nil {
+		return e.driver
+	}
+	bin := ""
+	if e != nil {
+		bin = e.binary
+	}
+	return NewPiDriver(bin)
+}
+
+// Driver returns the active AgentDriver configured on the engine (defaulting to PiDriver).
+func (e *Engine) Driver() AgentDriver {
+	if e == nil {
+		return nil
+	}
+	return e.activeDriver()
+}
+
+// FormatSummary parses raw subagent output through the engine's active AgentDriver
+// and renders a concise human- and agent-readable summary.
+func (e *Engine) FormatSummary(raw []byte) string {
+	if e == nil {
+		return FormatSubagentSummary(raw)
+	}
+	return FormatParsedSummary(e.activeDriver().ParseOutput(raw))
+}
+
+func (e *Engine) driverBuildOptions(workDir string) DriverBuildOptions {
+	return DriverBuildOptions{
+		DefaultProvider: e.cfg.LLMProvider,
+		DefaultModel:    e.cfg.Model,
+		ReviewProvider:  e.cfg.ReviewLLMProvider,
+		ReviewModel:     e.cfg.ReviewModel,
+		SessionDir:      e.dispatchSessionDir(workDir),
+	}
+}
+
+// BuildPiArgs constructs the non-interactive driver flag list for req.
+// Retained for backward compatibility; delegates to the engine's active AgentDriver.
+func (e *Engine) BuildPiArgs(req RunRequest) ([]string, error) {
+	return e.activeDriver().BuildArgs(req, e.driverBuildOptions(req.WorkDir))
+}

@@ -42,13 +42,18 @@ type ExternalBGOptions struct {
 	RuntimeMode               runtime.Mode
 	Timeout                   time.Duration
 	AllowDuringScopedDispatch bool
-	Prepare                   func(taskCtx context.Context) (*exec.Cmd, func(), error) // returns cmd, optional customCancel, err
-	Redact                    func([]byte) []byte
-	RedactMaxLen              int
-	FormatSummary             func([]byte) string
-	BeforeReap                func() // optional: invoked before cmd.Wait() in unpinned paths before kernel reap
-	OnReaped                  func()
-	OnComplete                func(BGStatus)
+	// Prepare builds the command and optional customCancel hook.
+	// Contract: if cmd was created with exec.CommandContext and the caller wants
+	// child-context cancellation bridged to customCancel via os/exec's cmd.Cancel,
+	// Prepare must return cmd with a non-nil cmd.Cancel (default from CommandContext,
+	// or re-installed if Prepare itself calls ConfigureManagedProcessGroup).
+	Prepare       func(taskCtx context.Context) (*exec.Cmd, func(), error)
+	Redact        func([]byte) []byte
+	RedactMaxLen  int
+	FormatSummary func([]byte) string
+	BeforeReap    func() // optional: invoked before cmd.Wait() in unpinned paths before kernel reap
+	OnReaped      func()
+	OnComplete    func(BGStatus)
 }
 
 type redactingWriter struct {
@@ -263,7 +268,20 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		logFile = f
 	}
 
+	hadCancel := cmd.Cancel != nil
 	procutil.ConfigureManagedProcessGroup(cmd)
+	//Why: ConfigureManagedProcessGroup clears cmd.Cancel so Go's default leader-only
+	// Process.Kill cannot race watchBGTask. Because os/exec rejects setting cmd.Cancel
+	// on commands without a context, we treat a non-nil cmd.Cancel from Prepare (hadCancel)
+	// as the contract signal that cmd is context-backed and re-attach customCancel returning
+	// os.ErrProcessDone so child-context cancellation (e.g. subagent.Engine.Drain) triggers
+	// immediate process-group/container teardown without clobbering clean exits.
+	if hadCancel && customCancel != nil {
+		cmd.Cancel = func() error {
+			customCancel()
+			return os.ErrProcessDone
+		}
+	}
 	buf := newLockedBuffer(maxBGMemoryBytes, logFile)
 	var writer io.Writer = buf
 	var redacting *redactingWriter
@@ -279,6 +297,10 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 	if m.isShuttingDown() {
 		cleanupOnFailure(BGStatusKilled)
 		return nil, errors.New("task manager is shutting down")
+	}
+	if err := taskCtx.Err(); err != nil {
+		cleanupOnFailure(BGStatusKilled)
+		return nil, err
 	}
 
 	if err := cmd.Start(); err != nil {
