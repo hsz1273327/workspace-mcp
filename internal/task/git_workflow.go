@@ -117,7 +117,7 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 	}
 
 	if req.Background && action != "fetch" && action != "pull" {
-		return nil, fmt.Errorf("git_workflow background=true is only supported for clone, fetch, and pull (got %q)", action)
+		return nil, fmt.Errorf("git_workflow background=true is only supported for fetch and pull in RunGitWorkflow (got %q)", action)
 	}
 
 	args, isRemote, isCommit, err := buildGitWorkflowArgs(action, resolvedDir, req)
@@ -143,13 +143,15 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 		return nil, err
 	}
 	return &GitWorkflowResult{
-		Action:     action,
-		Project:    project,
-		ExitCode:   res.ExitCode,
-		Output:     res.Output,
-		Truncated:  res.Truncated,
-		DurationMs: res.DurationMs,
-		TimedOut:   res.TimedOut,
+		Action:      action,
+		Project:     project,
+		ExitCode:    res.ExitCode,
+		Output:      res.Output,
+		Truncated:   res.Truncated,
+		DurationMs:  res.DurationMs,
+		TimedOut:    res.TimedOut,
+		LogPath:     res.LogPath,
+		RuntimeMode: res.RuntimeMode,
 	}, nil
 }
 

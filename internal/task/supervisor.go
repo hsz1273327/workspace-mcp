@@ -56,9 +56,9 @@ type bgLaunchSpec struct {
 }
 
 // launchBGTask is the single unified TaskLifecycle/Supervisor launch primitive shared by
-// all four background task launchers (StartBG, StartExternalBG, startDevContainerLifecycleBG,
-// and startCloneBG). It enforces identical reservation, shutdownCtx derivation, Prepare,
-// pre-Start shutdown/context gate, atomic WaitGroup handoff, watch, and failure cleanup.
+// all five background task launchers (StartBG, StartExternalBG, startDevContainerLifecycleBG,
+// startCloneBG, and startGitWorkflowBG). It enforces identical reservation, shutdownCtx derivation,
+// Prepare, pre-Start shutdown/context gate, atomic WaitGroup handoff, watch, and failure cleanup.
 func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	if m == nil {
 		return nil, errors.New("task manager is nil")
@@ -219,7 +219,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 
 	//Why: Re-check both shuttingDown and taskCtx.Err() immediately before cmd.Start() so
 	// shutdown races or pre-Start cancellations never launch a new child process across
-	// any of the four background launchers.
+	// any of the five background launchers.
 	// Snapshot both states before cleanupOnFailure invokes cancel() so a pre-Start timeout
 	// is accurately reported as BGStatusTimedOut rather than BGStatusKilled.
 	wasShuttingDown := m.isShuttingDown()

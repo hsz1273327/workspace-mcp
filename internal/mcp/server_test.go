@@ -334,3 +334,42 @@ func TestAllowedHostsTunnelHostHeaderAndOAuthProtectedResourceMetadata(t *testin
 	}
 	_ = session.Close()
 }
+
+func TestGitWorkflowStatusRejectsBackground(t *testing.T) {
+	deps := newTestDeps(t, true)
+	handler, err := NewHTTPHandler(deps)
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "git-bg-status-test", Version: "0.1.0"}, nil)
+	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		HTTPClient:           ts.Client(),
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "git_workflow",
+		Arguments: map[string]any{
+			"action":     "status",
+			"work_dir":   "github.com/org/sample",
+			"background": true,
+		},
+	})
+	if err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected git_workflow(action=status, background=true) to fail closed, got res=%+v", res)
+	}
+	if res != nil && len(res.Content) > 0 && !strings.Contains(res.Content[0].(*sdkmcp.TextContent).Text, "background=true is only supported for clone, fetch, and pull") {
+		t.Fatalf("unexpected error text for status+background: %s", res.Content[0].(*sdkmcp.TextContent).Text)
+	}
+}

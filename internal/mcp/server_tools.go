@@ -28,6 +28,11 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 				return nil, nil, err
 			}
 		}
+		//Why: Enforce fail-closed background validation across all git_workflow branches
+		// (including action=status, which bypasses RunGitWorkflow) so unsupported actions never silently run sync.
+		if in.Background && action != "clone" && action != "fetch" && action != "pull" {
+			return nil, nil, fmt.Errorf("git_workflow background=true is only supported for clone, fetch, and pull (got %q)", action)
+		}
 		switch action {
 		case "status":
 			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {

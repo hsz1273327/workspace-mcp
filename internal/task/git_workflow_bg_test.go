@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,14 +31,14 @@ func TestGitWorkflowBackgroundRejectsUnsupportedActions(t *testing.T) {
 	mgr, proj := newTestManager(t, 4)
 	defer mgr.Shutdown()
 
-	for _, action := range []string{"diff", "log", "add", "commit", "push", "switch"} {
+	for _, action := range []string{"clone", "diff", "log", "add", "commit", "push", "switch"} {
 		_, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 			Action:     action,
 			Project:    proj,
 			WorkDir:    proj,
 			Background: true,
 		})
-		if err == nil || !strings.Contains(err.Error(), "background=true is only supported for clone, fetch, and pull") {
+		if err == nil || !strings.Contains(err.Error(), "background=true is only supported for fetch and pull") {
 			t.Fatalf("expected action=%q with background=true to fail closed, got: %v", action, err)
 		}
 	}
@@ -126,6 +127,13 @@ func TestGitWorkflowBackgroundFetchPullAndSecretRedaction(t *testing.T) {
 	}
 	if strings.Contains(waitFetch.Output, secret) || !strings.Contains(waitFetch.Output, "[REDACTED]") {
 		t.Fatalf("expected secret token to be redacted in background git log, got: %s", waitFetch.Output)
+	}
+	persistedLog, err := os.ReadFile(waitFetch.Task.LogPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", waitFetch.Task.LogPath, err)
+	}
+	if strings.Contains(string(persistedLog), secret) || !strings.Contains(string(persistedLog), "[REDACTED]") {
+		t.Fatalf("expected secret token to be redacted in persisted log file %s, got: %s", waitFetch.Task.LogPath, string(persistedLog))
 	}
 
 	// 2. Background pull with ff_only + branch must preserve --no-rebase.
@@ -242,4 +250,64 @@ sleep 30
 		t.Fatalf("expected new background pull after KillBG to succeed, got: %v", err)
 	}
 	_, _ = mgr.KillBG(second.TaskID)
+}
+
+func TestGitWorkflowBackgroundLockReleaseOnStartErrorAndTimeout(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
+
+	// 1. Missing git binary (cmd.Start failure -> OnStartError) must release the per-repo write lock.
+	emptyBin := t.TempDir()
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", emptyBin)
+
+	_, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj,
+		WorkDir:    proj,
+		Background: true,
+	})
+	if err == nil || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected exec.ErrNotFound when git is missing, got: %v", err)
+	}
+	release, lockErr := mgr.acquireSyncGitWriteLock(context.Background(), repoDir, proj)
+	if lockErr != nil {
+		t.Fatalf("expected write lock to be released after cmd.Start failure, got: %v", lockErr)
+	}
+	release()
+
+	// 2. Timeout of a background fetch must also release the per-repo write lock.
+	fakeBin := t.TempDir()
+	fakeGit := filepath.Join(fakeBin, "git")
+	script := "#!/bin/sh\necho \"SLOW_FETCH\"\nsleep 30\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+origPath)
+
+	res, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj,
+		WorkDir:    proj,
+		TimeoutSec: 1,
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("background fetch with short timeout failed to start: %v", err)
+	}
+	waitRes, err := mgr.WaitBG(context.Background(), res.TaskID, 0, 32768, 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG(timeout fetch) failed: %v", err)
+	}
+	if waitRes.Task.Status != BGStatusTimedOut {
+		t.Fatalf("expected timed_out status, got %q", waitRes.Task.Status)
+	}
+	// After timeout cleanup, the per-repo write lock must be free again.
+	release2, lockErr2 := mgr.acquireSyncGitWriteLock(context.Background(), repoDir, proj)
+	if lockErr2 != nil {
+		t.Fatalf("expected write lock to be released after timeout, got: %v", lockErr2)
+	}
+	release2()
 }
