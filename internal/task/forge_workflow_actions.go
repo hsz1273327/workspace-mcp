@@ -36,7 +36,11 @@ func (m *Manager) forgeRepoSlug(project string) (string, error) {
 
 // evaluateForgePRGateDirect enforces the issue-checkpoint PR gate directly from typed
 // forge_workflow fields (no fragile CLI flag scraping).
-func (m *Manager) evaluateForgePRGateDirect(ctx context.Context, repoRoot, resolvedDir, project, platform, action, title, body, prHeadBranch string, useLocalBranch bool) error {
+// Why: pr_create runs with enforceCheckpoints=false so agents can open early or draft=true
+// PRs while still requiring either an exempt branch prefix or a live linked issue (#N);
+// pr_merge runs with enforceCheckpoints=true so all checkpoints and verified-evidence
+// requirements are enforced fail-closed before merging.
+func (m *Manager) evaluateForgePRGateDirect(ctx context.Context, repoRoot, resolvedDir, project, platform, action, title, body, prHeadBranch string, useLocalBranch, enforceCheckpoints bool) error {
 	wf := m.controlPolicy.forgeWorkflow
 	if !wf.PRGateEnabled {
 		return nil
@@ -74,6 +78,9 @@ func (m *Manager) evaluateForgePRGateDirect(ctx context.Context, repoRoot, resol
 	issueBody, err := m.fetchIssueBody(ctx, project, resolvedDir, platform, issueNum)
 	if err != nil {
 		return fmt.Errorf("forge workflow PR gate failed to inspect issue #%d: %w", issueNum, err)
+	}
+	if !enforceCheckpoints {
+		return nil
 	}
 	gate := m.evaluateWorkflowGate(project, issueNum, issueBody, wf.RequireVerifiedEvidence)
 	if !gate.Passed {
@@ -213,7 +220,7 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 	}
 	//Why: Pass explicit req.Head into the PR gate so a caller cannot sit on a local exempt
 	// branch (e.g. doc/x) while opening a PR from a non-exempt head branch without an issue link.
-	if err := m.evaluateForgePRGateDirect(ctx, repoRoot, resolvedDir, project, platform, "pr_create", title, body, validHead, validHead == ""); err != nil {
+	if err := m.evaluateForgePRGateDirect(ctx, repoRoot, resolvedDir, project, platform, "pr_create", title, body, validHead, validHead == "", false); err != nil {
 		return nil, err
 	}
 
@@ -394,7 +401,7 @@ func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolv
 		if vErr != nil {
 			return nil, fmt.Errorf("forge workflow PR gate failed to inspect PR #%d: %w", req.PRNumber, vErr)
 		}
-		if gErr := m.evaluateForgePRGateDirect(ctx, repoRoot, resolvedDir, project, platform, "pr_merge", prTitle, prBody, prHead, false); gErr != nil {
+		if gErr := m.evaluateForgePRGateDirect(ctx, repoRoot, resolvedDir, project, platform, "pr_merge", prTitle, prBody, prHead, false, true); gErr != nil {
 			return nil, gErr
 		}
 	}

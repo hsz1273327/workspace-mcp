@@ -113,6 +113,10 @@ if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  if [ "$3" = "999" ]; then
+    echo "issue #999 not found" >&2
+    exit 1
+  fi
   BODY=$(cat "$STATE_FILE")
   python3 -c 'import json,sys; print(json.dumps({"body": sys.argv[1]}))' "$BODY"
   exit 0
@@ -242,15 +246,33 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		t.Fatalf("expected [test] check_item without passing test task to fail, got: %v", err)
 	}
 
-	// 3. pr_create while checkpoints are unchecked -> BLOCKED by PR gate,
-	//    even if the PR body tries to self-exempt via Workflow-Gate-Exempt:.
-	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+	// 3. pr_create while checkpoints are unchecked -> ALLOWED for early/draft PRs
+	//    as long as the linked issue exists on the forge; missing issues still fail closed.
+	if res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
 		Action:  "pr_create",
 		WorkDir: ghProj,
 		Title:   "feat",
 		Body:    "Closes #42\nWorkflow-Gate-Exempt: bypass",
+		Draft:   true,
+	}); err != nil || !strings.Contains(res.CLIOutput, "--draft") {
+		t.Fatalf("expected early/draft pr_create with existing linked issue to succeed, res=%+v err=%v", res, err)
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:  "pr_create",
+		WorkDir: ghProj,
+		Title:   "feat",
+		Body:    "Closes #999",
+	}); err == nil || !strings.Contains(err.Error(), "failed to inspect issue #999") {
+		t.Fatalf("expected pr_create linking non-existent issue #999 to fail closed, got: %v", err)
+	}
+
+	// 3b. pr_merge while checkpoints are unchecked -> BLOCKED by full checkpoint PR gate.
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:   "pr_merge",
+		WorkDir:  ghProj,
+		PRNumber: 1,
 	}); err == nil || !strings.Contains(err.Error(), "unchecked") {
-		t.Fatalf("expected pr_create to be blocked even with Workflow-Gate-Exempt trailer, got: %v", err)
+		t.Fatalf("expected pr_merge while checkpoints are unchecked to be blocked, got: %v", err)
 	}
 
 	// 4. Gitea pr_create without Closes #N -> BLOCKED by PR gate.
@@ -573,6 +595,10 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 	}
 	fakeBin := t.TempDir()
 	ghScript := "#!/bin/sh\nset -eu\n" +
+		"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n" +
+		"  echo '{\"title\":\"feat\",\"body\":\"Closes #43\",\"headRefName\":\"feature/ext\"}'\n" +
+		"  exit 0\n" +
+		"fi\n" +
 		"if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"view\" ]; then\n" +
 		"  python3 -c 'import json,sys; print(json.dumps({\"body\": open(sys.argv[1]).read()}))' " + stateFile + "\n" +
 		"  exit 0\n" +
@@ -642,7 +668,7 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 		t.Fatalf("expected external [review] to pass default gate with 2 external items, got res=%+v err=%v", r2, err)
 	}
 
-	// Default pr_gate_enabled allows PR create when external evidence is present.
+	// Default pr_gate_enabled allows both pr_create and pr_merge when external evidence is present.
 	if res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
 		Action:  "pr_create",
 		WorkDir: ghProj,
@@ -651,8 +677,16 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 	}); err != nil || res.Action != "pr_create" {
 		t.Fatalf("expected default PR gate to allow external evidence, res=%+v err=%v", res, err)
 	}
+	if res, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:   "pr_merge",
+		WorkDir:  ghProj,
+		PRNumber: 1,
+	}); err != nil || res.Action != "pr_merge" {
+		t.Fatalf("expected default PR gate to allow pr_merge with external evidence, res=%+v err=%v", res, err)
+	}
 
-	// Strict PR gate (RequireVerifiedEvidence=true) blocks PR create when external evidence is present.
+	// Strict PR gate (RequireVerifiedEvidence=true) allows early pr_create (issue exists)
+	// while blocking pr_merge when external evidence is present.
 	cpStrict := DefaultControlCLIPolicy()
 	cpStrict.ForgeWorkflow = ForgeWorkflowPolicy{PRGateEnabled: true, RequireVerifiedEvidence: true}
 	mgrStrict := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 65536, nil), Limits{
@@ -663,13 +697,20 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 		MaxBGTimeout:       30 * time.Second,
 		ControlCLI:         cpStrict,
 	})
-	if _, err := mgrStrict.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+	if res, err := mgrStrict.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
 		Action:  "pr_create",
 		WorkDir: ghProj,
 		Title:   "feat",
 		Body:    "Closes #43",
+	}); err != nil || res.Action != "pr_create" {
+		t.Fatalf("expected strict PR gate to still allow pr_create when linked issue exists, res=%+v err=%v", res, err)
+	}
+	if _, err := mgrStrict.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:   "pr_merge",
+		WorkDir:  ghProj,
+		PRNumber: 1,
 	}); err == nil || !strings.Contains(err.Error(), "require_verified_evidence") {
-		t.Fatalf("expected strict PR gate to block external evidence, got: %v", err)
+		t.Fatalf("expected strict PR gate to block pr_merge with external evidence, got: %v", err)
 	}
 }
 
