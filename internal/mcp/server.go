@@ -1193,10 +1193,15 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		authMode = "oauth"
 	}
 	if !deps.Config.Auth.LocalDevBypass && (authMode == "oauth" || authMode == "both") {
+		mcpNorm := strings.TrimRight(mcpPath, "/")
+		if mcpNorm == "" {
+			mcpNorm = "/"
+		}
 		prHandler := oauthProtectedResourceHandler(deps.Config.Auth.OAuth, mcpPath)
 		mux.Handle("/.well-known/oauth-protected-resource", prHandler)
-		if mcpPath != "/" {
-			mux.Handle("/.well-known/oauth-protected-resource"+mcpPath, prHandler)
+		//Why: Match validateServerEndpointPaths normalization so trailing slashes on mcp_path cannot diverge from reserved-route checks.
+		if mcpNorm != "/" {
+			mux.Handle("/.well-known/oauth-protected-resource"+mcpNorm, prHandler)
 		}
 		if deps.OAuthServer != nil {
 			mux.Handle("/.well-known/oauth-authorization-server", deps.OAuthServer.AuthorizationServerMetadataHandler())

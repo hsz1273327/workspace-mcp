@@ -710,6 +710,31 @@ func TestValidateServerEndpointPathsAndCollisions(t *testing.T) {
 			},
 			wantErr: "must not collide with mcp_path",
 		},
+		{
+			name: "health_path collides with dynamic oauth protected-resource metadata route",
+			mutate: func(c *Config) {
+				c.Server.MCPPath = "/mcp"
+				c.Server.HealthPath = "/.well-known/oauth-protected-resource/mcp"
+			},
+			wantErr: "conflicts with reserved server endpoint",
+		},
+		{
+			name: "trailing-slash mcp_path normalizes dynamic oauth protected-resource metadata route",
+			mutate: func(c *Config) {
+				c.Server.MCPPath = "/mcp/"
+				c.Server.HealthPath = "/.well-known/oauth-protected-resource/mcp"
+			},
+			wantErr: "conflicts with reserved server endpoint",
+		},
+		{
+			name: "tasks_path collides with dynamic oauth protected-resource metadata route",
+			mutate: func(c *Config) {
+				c.Server.MCPPath = "/api"
+				c.Server.TasksUIEnabled = true
+				c.Server.TasksPath = "/.well-known/oauth-protected-resource/api"
+			},
+			wantErr: "conflicts with reserved server endpoint",
+		},
 	}
 
 	for _, tc := range cases {
@@ -728,6 +753,18 @@ func TestValidateServerEndpointPathsAndCollisions(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("root mcp_path does not reserve dynamic metadata subpath", func(t *testing.T) {
+		cfg := Default()
+		cfg.Auth.LocalDevBypass = true
+		cfg.Server.ListenAddr = "127.0.0.1:8080"
+		cfg.Workspace.Root = t.TempDir()
+		cfg.Server.MCPPath = "/"
+		cfg.Server.HealthPath = "/.well-known/oauth-protected-resource/mcp"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected root mcp_path not to reserve subpath, got: %v", err)
+		}
+	})
 }
 
 func TestConfigSecretEnvNames(t *testing.T) {
