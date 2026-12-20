@@ -168,16 +168,19 @@ func validateExternalOAuthConfig(o OAuthConfig) error {
 }
 
 func validateEnvVarName(raw, field string, required bool) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if raw == "" {
 		if required {
 			return fmt.Errorf("%s is required", field)
 		}
 		return nil
 	}
+	if strings.TrimSpace(raw) == "" && required {
+		return fmt.Errorf("%s is required", field)
+	}
 	//Why: Reject '=' and all ASCII control/whitespace bytes (including NUL) so YAML/JSON
 	// configs cannot smuggle non-printable bytes into environment variable lookups.
-	// Scan raw (not trimmed) so leading/trailing spaces or CR/LF are also rejected.
+	// Scan raw (not trimmed) so leading/trailing spaces, whitespace-only optional values,
+	// or CR/LF are all rejected consistently; only literal "" is unset for optional fields.
 	for i := 0; i < len(raw); i++ {
 		if c := raw[i]; c <= 0x20 || c == 0x7f || c == '=' {
 			return fmt.Errorf("%s must be a valid environment variable name (do not put raw secrets in config)", field)
