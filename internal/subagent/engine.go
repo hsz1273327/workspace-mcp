@@ -856,6 +856,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	pinned := prep.PinProcessGroup()
 	defer prep.ClosePin()
 
+	var leaderExited atomic.Bool
 	waitDone := make(chan error, 1)
 	go func() {
 		if !pinned {
@@ -864,6 +865,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 				// (including env-scrubbed children) while the leader is still an un-reaped
 				// zombie before MarkReaped() + cmd.Wait() reaps it.
 				prep.Cancel()
+				leaderExited.Store(true)
 			}
 			//Why: Also mark reaped before cmd.Wait() if WaitBeforeReap returned false
 			// so concurrent cancellation never issues raw kill(-pid) across a reap.
@@ -881,7 +883,9 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	case <-execCtx.Done():
 		canceled = true
 		prep.Cancel()
-		if !pinned && cmd.Process != nil {
+		//Why: Never call cmd.Process.Kill() after WaitBeforeReap confirmed leader exit
+		// or on platforms without race-free post-reap os.Process.Kill (Darwin/BSD wait_unimp.go).
+		if !pinned && !leaderExited.Load() && procutil.OSProcessKillSafeAfterReap() && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 		waitErr = <-waitDone

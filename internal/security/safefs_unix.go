@@ -144,15 +144,19 @@ func isSameAsGitConfigFD(dirfd int, targetInfo os.FileInfo) bool {
 		return false
 	}
 	defer func() { _ = unix.Close(gitFD) }()
-	cfgFD, err := openatRetryEINTR(gitFD, "config", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
-	if err != nil {
-		return false
+	//Why: Check both .git/config and .git/config.worktree for parity with safefs_windows.go
+	// so inode aliases (e.g. bind mounts) to either config file are blocked under DenyGitMetadata.
+	for _, name := range []string{"config", "config.worktree"} {
+		cfgFD, openErr := openatRetryEINTR(gitFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
+		if openErr != nil {
+			continue
+		}
+		cfgFile := os.NewFile(uintptr(cfgFD), ".git/"+name)
+		cfgInfo, statErr := cfgFile.Stat()
+		_ = cfgFile.Close()
+		if statErr == nil && os.SameFile(targetInfo, cfgInfo) {
+			return true
+		}
 	}
-	cfgFile := os.NewFile(uintptr(cfgFD), ".git/config")
-	defer func() { _ = cfgFile.Close() }()
-	cfgInfo, err := cfgFile.Stat()
-	if err != nil {
-		return false
-	}
-	return os.SameFile(targetInfo, cfgInfo)
+	return false
 }

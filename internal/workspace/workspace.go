@@ -568,7 +568,7 @@ func (s *Service) hasSkippedRepoSegment(absPath string) bool {
 		return false
 	}
 	for _, seg := range strings.Split(filepath.ToSlash(relFromRepo), "/") {
-		if strings.EqualFold(seg, ".git") || seg == "node_modules" || seg == "vendor" || seg == ".venv" {
+		if isSkippedRepoDirName(seg) {
 			return true
 		}
 	}
@@ -734,8 +734,7 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 			return nil
 		}
 		if d.IsDir() {
-			name := d.Name()
-			if strings.EqualFold(name, ".git") || name == "node_modules" || name == "vendor" || name == ".venv" {
+			if isSkippedRepoDirName(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

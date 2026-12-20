@@ -167,6 +167,7 @@ type bgTask struct {
 	mu            sync.Mutex
 	pgPin         *procutil.ProcessGroupPin
 	killRequested bool
+	leaderExited  bool
 	reaped        bool
 	trackedInBGWG bool
 }
@@ -1589,12 +1590,13 @@ func (bt *bgTask) signalKill() {
 	}
 	bt.mu.Lock()
 	signaled := false
+	leaderExited := bt.leaderExited
 	if !bt.reaped || bt.pgPin.Pinned() {
 		procutil.KillProcessGroupOrProcess(bt.cmd, syscall.SIGKILL)
 		signaled = true
 	}
 	bt.mu.Unlock()
-	if !signaled && bt.cmd.Process != nil {
+	if !signaled && !leaderExited && procutil.OSProcessKillSafeAfterReap() && bt.cmd.Process != nil {
 		_ = bt.cmd.Process.Kill()
 	}
 }
@@ -1654,6 +1656,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 				// invoke customCancel() between cmd.Wait() reaping and fireOnReaped().
 				bt.mu.Lock()
 				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+				bt.leaderExited = true
 				bt.reaped = true
 				bt.mu.Unlock()
 				if bt.customCancel != nil {

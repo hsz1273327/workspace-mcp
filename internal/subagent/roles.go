@@ -1182,6 +1182,7 @@ func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs 
 	}
 	repoPrefix := realRepoRoot + string(filepath.Separator)
 	overlapDenied := filterSyntheticGitDeniedGlobs(deniedGlobs)
+	hasNonSyntheticDenied := hasNonSyntheticDeniedGlobs(deniedGlobs)
 	seen := make(map[string]struct{})
 	var dirs []string
 	for _, raw := range writableGlobs {
@@ -1198,9 +1199,11 @@ func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs 
 			concrete = append(concrete, seg)
 		}
 		if len(concrete) == 0 {
-			if len(deniedGlobs) > 0 {
-				//Why: Landlock cannot subtract denied subtrees from an enclosing repoRoot
-				// RW rule; fail closed instead of granting repoRoot RW when deniedGlobs exist.
+			if hasNonSyntheticDenied {
+				//Why: Landlock cannot subtract role-configured denied subtrees from an
+				// enclosing repoRoot RW rule; fail closed whenever user denied_paths exist,
+				// while allowing synthetic-only .git denies to rely on Docker RO overlays and
+				// post-run .git snapshot rollback.
 				continue
 			}
 			// Pattern starts with a wildcard (e.g. "**/*_test.go"): Landlock cannot filter by
@@ -1256,18 +1259,21 @@ func DeriveLandlockRWDirsWithDenied(repoRoot string, writableGlobs, deniedGlobs 
 		}
 		if len(deniedGlobs) > 0 {
 			if realCand == realRepoRoot {
-				//Why: Falling back to repoRoot for a missing concrete leaf would expose
-				// denied subtrees to writes in Landlock; fail closed.
-				continue
-			}
-			relCand := filepath.ToSlash(strings.TrimPrefix(realCand, repoPrefix))
-			if matchesRoleAnyGlob(relCand, deniedGlobs) {
-				continue
-			}
-			//Why: Exclude enclosing directories whenever any denied glob lies beneath
-			// them, because Landlock cannot carve out read-only exceptions inside an RW dir.
-			if leafInfo != nil && leafInfo.IsDir() && len(overlapDenied) > 0 && overlapsRoleAnyGlob(relCand+"/**", overlapDenied) {
-				continue
+				if hasNonSyntheticDenied {
+					//Why: Falling back to repoRoot for a missing concrete leaf would expose
+					// role-configured denied subtrees to writes in Landlock; fail closed.
+					continue
+				}
+			} else {
+				relCand := filepath.ToSlash(strings.TrimPrefix(realCand, repoPrefix))
+				if matchesRoleAnyGlob(relCand, deniedGlobs) {
+					continue
+				}
+				//Why: Exclude enclosing directories whenever any denied glob lies beneath
+				// them, because Landlock cannot carve out read-only exceptions inside an RW dir.
+				if leafInfo != nil && leafInfo.IsDir() && len(overlapDenied) > 0 && overlapsRoleAnyGlob(relCand+"/**", overlapDenied) {
+					continue
+				}
 			}
 		}
 		if _, ok := seen[candidate]; !ok {
@@ -1363,6 +1369,19 @@ func filterSyntheticGitDeniedGlobs(deniedGlobs []string) []string {
 		out = append(out, dg)
 	}
 	return out
+}
+
+// hasNonSyntheticDeniedGlobs reports whether deniedGlobs contains any pattern other than
+// the four synthetic .git deny globs always injected by ResolveRolePolicy.
+func hasNonSyntheticDeniedGlobs(deniedGlobs []string) bool {
+	for _, dg := range deniedGlobs {
+		norm := strings.Trim(filepath.ToSlash(strings.TrimSpace(dg)), "/")
+		if norm == "" || norm == ".git" || norm == ".git/**" || norm == "**/.git" || norm == "**/.git/**" {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // recoverBaselineOnSnapshotError performs a fail-closed emergency rollback from the
