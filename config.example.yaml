@@ -357,11 +357,11 @@ execution:
       #     enabled: true
     # 可选：统一模板化工单/里程碑/双语发布与证据型 PR 门禁（forge_workflow 工具，兼容 GitHub gh 与 Gitea tea）
     forge_workflow:
-      # 开启后在执行 gh pr create|merge 或 tea pulls create|merge 前自动拦截，
-      # 要求 PR 关联工单且关联工单的必填检查点均已勾选并附带证据
+      # 开启后：pr_create 仅要求 PR 关联存在的工单（或命中 exempt_prefixes），允许提前创建早期/草稿 PR（draft: true）；
+      # pr_merge 则强制校验关联工单的全部必填检查点均已勾选并附带证据
       pr_gate_enabled: false
       # 可选严格模式：默认 false（放行显式 evidence_source="external" 标记的外部证据并在门禁结果中醒目列出）；
-      # 设为 true 时，verify_gate 与 PR 门禁将拒绝未通过本机控制面验证的 external 证据
+      # 设为 true 时，verify_gate 与 pr_merge 门禁将拒绝未通过本机控制面验证的 external 证据
       # require_verified_evidence: false
       # 免于 PR 门禁校验的分支前缀白名单（如纯文档或紧急热修）
       # exempt_prefixes: ["doc/", "hotfix/"]
