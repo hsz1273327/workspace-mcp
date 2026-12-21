@@ -12,6 +12,18 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
+// Why: Explicit --json field lists omit deprecated GitHub classic Projects fields
+// (projectCards / projectItems) that older gh binaries (e.g. Debian bookworm gh 2.23)
+// still query by default when running `gh issue view` or `gh pr view` without --json,
+// which GitHub's GraphQL API now rejects after sunsetting Projects (classic).
+// Unbounded thread arrays (comments / reviews) are also omitted by default—matching
+// `gh issue view` / `gh pr view` without `--comments`—so routine views stay within
+// execution.max_inline_output_bytes.
+const (
+	ghIssueViewJSONFields = "number,title,body,state,labels,milestone,url,assignees,author,createdAt,updatedAt"
+	ghPRViewJSONFields    = "number,title,body,state,isDraft,url,baseRefName,headRefName,mergeable,mergeStateStatus,reviewDecision,labels,milestone,assignees,author,createdAt,updatedAt,mergedAt"
+)
+
 // IsForgeWorkflowReadOnlyAction reports whether a forge_workflow action is strictly
 // read-only (safe for reviewer clients under RBAC).
 func IsForgeWorkflowReadOnlyAction(action string) bool {
@@ -172,10 +184,11 @@ func (m *Manager) workflowPRView(ctx context.Context, project, resolvedDir, plat
 	var args []string
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
-		args = []string{"pr", "view", num, "--repo", slug}
+		args = []string{"pr", "view", num, "--repo", slug, "--json", ghPRViewJSONFields}
 	} else {
 		cli = "tea"
-		args = []string{"pulls", num, "--repo", slug}
+		// Why: Match GitHub's JSON output mode and fetchPRMetadata so CLIOutput is platform-native JSON on both platforms.
+		args = []string{"pulls", num, "--repo", slug, "--output", "json"}
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
@@ -184,7 +197,15 @@ func (m *Manager) workflowPRView(ctx context.Context, project, resolvedDir, plat
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s pr_view #%d failed (exit %d): %s", cli, req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "pr_view", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return &ForgeWorkflowResult{
+		Action:    "pr_view",
+		Platform:  platform,
+		Project:   project,
+		PRNumber:  req.PRNumber,
+		CLIOutput: strings.TrimSpace(res.Output),
+		Truncated: res.Truncated,
+		LogPath:   res.LogPath,
+	}, nil
 }
 
 func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -461,10 +482,11 @@ func (m *Manager) workflowIssueView(ctx context.Context, project, resolvedDir, p
 	var args []string
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
-		args = []string{"issue", "view", num, "--repo", slug}
+		args = []string{"issue", "view", num, "--repo", slug, "--json", ghIssueViewJSONFields}
 	} else {
 		cli = "tea"
-		args = []string{"issues", num, "--repo", slug}
+		// Why: Match GitHub's JSON output mode and fetchIssueBody so CLIOutput is platform-native JSON on both platforms.
+		args = []string{"issues", num, "--repo", slug, "--output", "json"}
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
@@ -473,7 +495,15 @@ func (m *Manager) workflowIssueView(ctx context.Context, project, resolvedDir, p
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s issue_view #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "issue_view", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return &ForgeWorkflowResult{
+		Action:      "issue_view",
+		Platform:    platform,
+		Project:     project,
+		IssueNumber: req.IssueNumber,
+		CLIOutput:   strings.TrimSpace(res.Output),
+		Truncated:   res.Truncated,
+		LogPath:     res.LogPath,
+	}, nil
 }
 
 func (m *Manager) workflowIssueComment(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
