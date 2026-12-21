@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -69,7 +68,8 @@ func CaptureWorkspaceSnapshot(repoRoot string) (*WorkspaceSnapshot, error) {
 }
 
 func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnapshot, error) {
-	root, err := os.OpenRoot(repoRoot)
+	//Why: Pin repoRoot via OpenSafeOSRoot (O_NOFOLLOW + inode verification) to prevent root symlink swap TOCTOU.
+	root, err := security.OpenSafeOSRoot(repoRoot)
 	if err != nil {
 		return nil, fmt.Errorf("open repo root for snapshot: %w", err)
 	}
@@ -203,7 +203,7 @@ func captureGitMetadataSnapshot(root *os.Root, safeRoot *security.SafeRoot, repo
 			}
 		}
 		if info.Mode()&fs.ModeSymlink != 0 {
-			target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+			target, _ := root.Readlink(rel)
 			symlinks[rel] = target
 			return nil
 		}
@@ -358,7 +358,7 @@ func hashSkippedDirTreeWithNestedGit(root *os.Root, repoRoot, relDir string, bud
 			// EnforceWritePolicy always rejects them via hasGitMetadataSegment.
 			if nestedGit != nil && !strings.EqualFold(relDir, ".git/objects") && strings.EqualFold(e.Name(), ".git") {
 				if e.Type()&fs.ModeSymlink != 0 {
-					target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(child)))
+					target, _ := root.Readlink(child)
 					nestedGit[child] = sha256.Sum256([]byte("L:" + target))
 					continue
 				}
@@ -404,7 +404,7 @@ func hashSkippedDirTreeWithNestedGit(root *os.Root, repoRoot, relDir string, bud
 			}
 			_, _ = fmt.Fprintf(h, "%s\x00%s\x00", child, e.Type().String())
 			if e.Type()&fs.ModeSymlink != 0 {
-				target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(child)))
+				target, _ := root.Readlink(child)
 				_, _ = fmt.Fprintf(h, "L:%s\x00", target)
 				continue
 			}
@@ -488,7 +488,7 @@ func walkRootFiles(root *os.Root, safeRoot *security.SafeRoot, repoRoot, relDir 
 			rel = relDir + "/" + name
 		}
 		if entry.Type()&fs.ModeSymlink != 0 {
-			target, _ := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+			target, _ := root.Readlink(rel)
 			symlinks[rel] = target
 			continue
 		}

@@ -232,7 +232,8 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	}
 	relParentDir := filepath.Dir(relDestCheck)
 
-	destRoot, err := os.OpenRoot(repoRoot)
+	//Why: Pin repoRoot via OpenSafeOSRoot (O_NOFOLLOW + inode verification) to close symlink-swap TOCTOU.
+	destRoot, err := security.OpenSafeOSRoot(repoRoot)
 	if err != nil {
 		return nil, fmt.Errorf("open repository root for %q: %w", dest, err)
 	}

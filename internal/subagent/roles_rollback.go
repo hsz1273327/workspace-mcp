@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -41,7 +40,8 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		return audit, fmt.Errorf("post-run workspace snapshot: %w", err)
 	}
 
-	root, err := os.OpenRoot(repoRoot)
+	//Why: Pin repoRoot via OpenSafeOSRoot (O_NOFOLLOW + inode verification) so symlink swaps cannot redirect rollback writes.
+	root, err := security.OpenSafeOSRoot(repoRoot)
 	if err != nil {
 		return nil, fmt.Errorf("open repo root for rollback: %w", err)
 	}
@@ -88,7 +88,8 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		recordViolation(rel)
 		if rmErr := root.Remove(rel); rmErr == nil {
 			if existed {
-				if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
+				//Why: Restore symlinks through the pinned os.Root instead of path-based os.Symlink.
+				if symErr := root.Symlink(origTarget, rel); symErr == nil {
 					recordRollback(rel)
 				}
 			} else {
@@ -324,7 +325,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 				}
 			}
 		}
-		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
+		if symErr := root.Symlink(origTarget, rel); symErr == nil {
 			recordRollback(rel)
 		}
 	}
@@ -395,7 +396,8 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 	if snap == nil {
 		return audit
 	}
-	root, err := os.OpenRoot(repoRoot)
+	//Why: Pin repoRoot via OpenSafeOSRoot (O_NOFOLLOW + inode verification) so symlink swaps cannot redirect emergency recovery.
+	root, err := security.OpenSafeOSRoot(repoRoot)
 	if err != nil {
 		return audit
 	}
@@ -524,7 +526,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 		}
 		info, lerr := root.Lstat(rel)
 		if lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
-			if curTarget, rErr := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(rel))); rErr == nil && curTarget == origTarget {
+			if curTarget, rErr := root.Readlink(rel); rErr == nil && curTarget == origTarget {
 				continue
 			}
 		}
@@ -539,7 +541,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 		if parent := path.Dir(rel); parent != "." && parent != "" {
 			_ = root.MkdirAll(parent, 0o755)
 		}
-		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
+		if symErr := root.Symlink(origTarget, rel); symErr == nil {
 			recordRollback(rel)
 		}
 	}

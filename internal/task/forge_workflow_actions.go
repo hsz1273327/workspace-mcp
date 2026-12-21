@@ -154,6 +154,14 @@ func (m *Manager) workflowPRList(ctx context.Context, project, resolvedDir, plat
 			args = append(args, "--head", validHead)
 		}
 	} else {
+		//Why: Fail closed instead of silently ignoring caller-supplied branch filters
+		// because tea pulls list does not support --base / --head filtering.
+		if strings.TrimSpace(req.Base) != "" {
+			return nil, errors.New("pr_list base filter is not supported on Gitea repositories")
+		}
+		if strings.TrimSpace(req.Head) != "" {
+			return nil, errors.New("pr_list head filter is not supported on Gitea repositories")
+		}
 		cli = "tea"
 		teaState := state
 		if teaState == "merged" {
@@ -487,7 +495,11 @@ func (m *Manager) workflowPRChecks(ctx context.Context, project, resolvedDir, pl
 	if err != nil {
 		return nil, err
 	}
-	// Note: gh pr checks returns exit code 8 when checks are pending; surface output cleanly.
+	//Why: gh pr checks uses exit code 0 (passing), 1 (failing checks), and 8 (pending checks);
+	// any other non-zero exit (e.g. exit 4 auth/network failure) must fail closed as an error.
+	if res.ExitCode != 0 && res.ExitCode != 1 && res.ExitCode != 8 {
+		return nil, fmt.Errorf("gh pr_checks #%d failed (exit %d): %s", req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
+	}
 	return &ForgeWorkflowResult{Action: "pr_checks", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
 }
 
@@ -678,6 +690,14 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 			args = append(args, "--comment", comment)
 		}
 	} else {
+		//Why: Fail closed instead of silently discarding reason/comment on Gitea
+		// because tea issues close does not support --reason or --comment flags.
+		if strings.TrimSpace(req.Reason) != "" {
+			return nil, errors.New("issue_close reason is not supported on Gitea repositories")
+		}
+		if strings.TrimSpace(req.Body) != "" {
+			return nil, errors.New("issue_close body comment is not supported on Gitea repositories")
+		}
 		cli = "tea"
 		args = []string{"issues", "close", num, "--repo", slug}
 	}
@@ -814,6 +834,11 @@ func (m *Manager) workflowAuthStatus(ctx context.Context, project, resolvedDir, 
 	res, err := m.execControlCLI(ctx, project, resolvedDir, "gh", args, 0, true, false)
 	if err != nil {
 		return nil, err
+	}
+	//Why: gh auth status returns exit 0 when authenticated and exit 1 when unauthenticated;
+	// any other non-zero exit (e.g. CLI/config/network error) must surface as an error.
+	if res.ExitCode != 0 && res.ExitCode != 1 {
+		return nil, fmt.Errorf("gh auth_status failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Output))
 	}
 	return &ForgeWorkflowResult{Action: "auth_status", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, nil
 }

@@ -140,7 +140,9 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 		return nil, fmt.Errorf("patch modifies %d files, exceeding maximum of %d files", len(parsed), MaxPatchFiles)
 	}
 
-	root, err := os.OpenRoot(resolvedDir)
+	//Why: Pin the workspace root via OpenSafeOSRoot (O_NOFOLLOW + inode verification) so a
+	// concurrent symlink swap on work_dir between PathGuard.Resolve and open cannot escape workspace.root.
+	root, err := security.OpenSafeOSRoot(resolvedDir)
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root %q: %w", workDir, err)
 	}
