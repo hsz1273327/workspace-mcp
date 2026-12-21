@@ -3,10 +3,12 @@ package subagent
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // dockerSecurityArgs builds the mandatory capability-drop, no-new-privileges,
@@ -540,6 +543,9 @@ func buildScopedDockerRepoMountsWithDenied(repoRoot string, writableGlobs, denie
 		for _, d := range rwDirs {
 			args = append(args, "-v", d+":"+d+":rw")
 		}
+		for _, p := range collectNestedProtectedDockerOverlays(cleanRoot, rwDirs, writableGlobs, deniedGlobs) {
+			args = appendRO(args, p)
+		}
 		for _, dp := range deniedOverlays {
 			args = appendRO(args, dp)
 		}
@@ -556,10 +562,66 @@ func buildScopedDockerRepoMountsWithDenied(repoRoot string, writableGlobs, denie
 			args = appendRO(args, p)
 		}
 	}
+	for _, p := range collectNestedProtectedDockerOverlays(cleanRoot, []string{cleanRoot}, writableGlobs, deniedGlobs) {
+		args = appendRO(args, p)
+	}
 	for _, dp := range deniedOverlays {
 		args = appendRO(args, dp)
 	}
 	return args
+}
+
+// collectNestedProtectedDockerOverlays walks each writable mount root beneath cleanRoot
+// (without following symlinks) and returns deterministic paths for any nested .git
+// entries (directories or submodule/worktree files) and non-writable protected dependency
+// directories so Docker bind-mount overlays prevent writes even inside writable subtrees.
+func collectNestedProtectedDockerOverlays(cleanRoot string, searchRoots, writableGlobs, deniedGlobs []string) []string {
+	var overlays []string
+	seen := make(map[string]struct{})
+	for _, base := range searchRoots {
+		cleanBase := filepath.Clean(base)
+		_ = filepath.WalkDir(cleanBase, func(entryPath string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if filepath.Clean(entryPath) == cleanRoot {
+				return nil
+			}
+			//Why: Never descend into symlinks when discovering nested protected overlays.
+			if d.Type()&fs.ModeSymlink != 0 {
+				return nil
+			}
+			name := security.NormalizePathSegment(d.Name())
+			if strings.EqualFold(name, ".git") {
+				cp := filepath.Clean(entryPath)
+				if _, ok := seen[cp]; !ok {
+					seen[cp] = struct{}{}
+					overlays = append(overlays, cp)
+				}
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() && (name == "node_modules" || name == "vendor" || name == ".venv") {
+				rel, relErr := filepath.Rel(cleanRoot, entryPath)
+				if relErr == nil {
+					relSlash := filepath.ToSlash(rel)
+					if !matchesRoleAnyGlob(relSlash, writableGlobs) || matchesRoleAnyGlob(relSlash, deniedGlobs) {
+						cp := filepath.Clean(entryPath)
+						if _, ok := seen[cp]; !ok {
+							seen[cp] = struct{}{}
+							overlays = append(overlays, cp)
+						}
+						return filepath.SkipDir
+					}
+				}
+			}
+			return nil
+		})
+	}
+	sort.Strings(overlays)
+	return overlays
 }
 
 // appendDockerEnv passes only `-e NAME` in Docker CLI arguments and supplies `NAME=VALUE`

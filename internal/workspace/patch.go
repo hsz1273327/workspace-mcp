@@ -1,11 +1,8 @@
 package workspace
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -148,6 +145,14 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 	}
 	defer func() { _ = root.Close() }()
 
+	//Why: Pin a second O_NOFOLLOW-capable SafeRoot for symlink-proof reads during staging
+	// so a concurrent symlink swap between Lstat and Open cannot redirect reads inside workDir.
+	safeRoot, err := security.OpenSafeRoot(resolvedDir)
+	if err != nil {
+		return nil, fmt.Errorf("open safe workspace root %q: %w", workDir, err)
+	}
+	defer func() { _ = safeRoot.Close() }()
+
 	seenPaths := make(map[string]struct{}, len(parsed))
 	staged := make([]stagedFilePatch, 0, len(parsed))
 	for _, fp := range parsed {
@@ -159,7 +164,7 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 		}
 		seenPaths[canonKey] = struct{}{}
 
-		st, err := stageFilePatch(root, fp)
+		st, err := stageFilePatch(root, safeRoot, fp)
 		if err != nil {
 			return nil, err
 		}
@@ -204,7 +209,7 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 	}, nil
 }
 
-func stageFilePatch(root *os.Root, fp filePatch) (stagedFilePatch, error) {
+func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (stagedFilePatch, error) {
 	if err := rejectSymlinksInChain(root, fp.relPath); err != nil {
 		return stagedFilePatch{}, err
 	}
@@ -234,7 +239,7 @@ func stageFilePatch(root *os.Root, fp filePatch) (stagedFilePatch, error) {
 		}, nil
 
 	case patchOpDelete:
-		origBytes, origMode, err := readRegularFileFromRoot(root, fp.relPath)
+		origBytes, origMode, err := readRegularFileFromRoot(safeRoot, fp.relPath)
 		if err != nil {
 			return stagedFilePatch{}, err
 		}
@@ -267,7 +272,7 @@ func stageFilePatch(root *os.Root, fp filePatch) (stagedFilePatch, error) {
 		if len(fp.hunks) == 0 {
 			return stagedFilePatch{}, fmt.Errorf("modify patch for %q contains no hunks", fp.relPath)
 		}
-		origBytes, origMode, err := readRegularFileFromRoot(root, fp.relPath)
+		origBytes, origMode, err := readRegularFileFromRoot(safeRoot, fp.relPath)
 		if err != nil {
 			return stagedFilePatch{}, err
 		}
@@ -292,195 +297,6 @@ func stageFilePatch(root *os.Root, fp filePatch) (stagedFilePatch, error) {
 	default:
 		return stagedFilePatch{}, fmt.Errorf("unsupported patch operation %q for %q", fp.op, fp.relPath)
 	}
-}
-
-func readRegularFileFromRoot(root *os.Root, relPath string) ([]byte, fs.FileMode, error) {
-	info, err := root.Lstat(relPath)
-	if err != nil {
-		return nil, 0, fmt.Errorf("stat %q: %w", relPath, err)
-	}
-	if info.Mode()&fs.ModeSymlink != 0 {
-		return nil, 0, fmt.Errorf("refusing to patch symlink %q", relPath)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, 0, fmt.Errorf("path %q is not a regular file", relPath)
-	}
-	if info.Size() > MaxPatchFileBytes {
-		return nil, 0, fmt.Errorf("file %q size %d bytes exceeds maximum %d bytes", relPath, info.Size(), MaxPatchFileBytes)
-	}
-	f, err := root.Open(relPath)
-	if err != nil {
-		return nil, 0, fmt.Errorf("open %q: %w", relPath, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(f, MaxPatchFileBytes+1))
-	if err != nil {
-		return nil, 0, fmt.Errorf("read %q: %w", relPath, err)
-	}
-	if len(data) > MaxPatchFileBytes {
-		return nil, 0, fmt.Errorf("file %q exceeds maximum %d bytes", relPath, MaxPatchFileBytes)
-	}
-	return data, info.Mode().Perm(), nil
-}
-
-// rejectSymlinksInChain checks every existing path component (parents and target)
-// via root.Lstat so neither symlinks nor dangling symlinks can be traversed or overwritten.
-func rejectSymlinksInChain(root *os.Root, relPath string) error {
-	parts := strings.Split(relPath, "/")
-	cur := ""
-	for i, seg := range parts {
-		if cur == "" {
-			cur = seg
-		} else {
-			cur = cur + "/" + seg
-		}
-		info, err := root.Lstat(cur)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("lstat %q: %w", cur, err)
-		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to traverse or modify symlink %q", cur)
-		}
-		if i < len(parts)-1 && !info.IsDir() {
-			return fmt.Errorf("parent path %q is not a directory", cur)
-		}
-	}
-	return nil
-}
-
-func commitStagedPatches(root *os.Root, staged []stagedFilePatch) error {
-	applied := make([]stagedFilePatch, 0, len(staged))
-	var createdDirs []string
-
-	rollback := func() {
-		for i := len(applied) - 1; i >= 0; i-- {
-			st := applied[i]
-			switch st.op {
-			case patchOpCreate:
-				_ = root.Remove(st.relPath)
-			case patchOpModify, patchOpDelete:
-				_ = writeAtomicInRoot(root, st.relPath, st.origBytes, st.origMode)
-			}
-		}
-		for i := len(createdDirs) - 1; i >= 0; i-- {
-			_ = root.Remove(createdDirs[i])
-		}
-	}
-
-	for _, st := range staged {
-		switch st.op {
-		case patchOpCreate, patchOpModify:
-			dirs, err := mkdirAllInRoot(root, path.Dir(st.relPath))
-			createdDirs = append(createdDirs, dirs...)
-			if err != nil {
-				rollback()
-				return fmt.Errorf("create parent directories for %q: %w", st.relPath, err)
-			}
-			if err := writeAtomicInRoot(root, st.relPath, st.newBytes, st.origMode); err != nil {
-				rollback()
-				return fmt.Errorf("write %q: %w", st.relPath, err)
-			}
-		case patchOpDelete:
-			if err := rejectSymlinksInChain(root, st.relPath); err != nil {
-				rollback()
-				return fmt.Errorf("delete %q: %w", st.relPath, err)
-			}
-			if err := root.Remove(st.relPath); err != nil {
-				rollback()
-				return fmt.Errorf("delete %q: %w", st.relPath, err)
-			}
-		}
-		applied = append(applied, st)
-	}
-	return nil
-}
-
-func mkdirAllInRoot(root *os.Root, dir string) ([]string, error) {
-	if dir == "" || dir == "." {
-		return nil, nil
-	}
-	parts := strings.Split(dir, "/")
-	var created []string
-	cur := ""
-	for _, seg := range parts {
-		if cur == "" {
-			cur = seg
-		} else {
-			cur = cur + "/" + seg
-		}
-		info, err := root.Lstat(cur)
-		if err == nil {
-			if info.Mode()&fs.ModeSymlink != 0 {
-				return created, fmt.Errorf("refusing to traverse symlink directory %q", cur)
-			}
-			if !info.IsDir() {
-				return created, fmt.Errorf("path %q exists and is not a directory", cur)
-			}
-			continue
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return created, err
-		}
-		if err := root.Mkdir(cur, 0o755); err != nil {
-			return created, err
-		}
-		created = append(created, cur)
-	}
-	return created, nil
-}
-
-func writeAtomicInRoot(root *os.Root, relPath string, data []byte, perm fs.FileMode) error {
-	if perm == 0 {
-		perm = 0o644
-	}
-	var rnd [8]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
-		return fmt.Errorf("generate temp suffix: %w", err)
-	}
-	dir := path.Dir(relPath)
-	tmpName := ".workspace-mcp-patch-" + hex.EncodeToString(rnd[:]) + ".tmp"
-	tmpRel := tmpName
-	if dir != "" && dir != "." {
-		tmpRel = dir + "/" + tmpName
-	}
-
-	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = root.Remove(tmpRel)
-		}
-	}()
-
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sync temp file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	if err := root.Chmod(tmpRel, perm); err != nil {
-		return fmt.Errorf("chmod temp file: %w", err)
-	}
-	if err := rejectSymlinksInChain(root, relPath); err != nil {
-		return fmt.Errorf("refusing to overwrite symlink %q: %w", relPath, err)
-	}
-	if err := root.Rename(tmpRel, relPath); err != nil {
-		return fmt.Errorf("rename temp file into place: %w", err)
-	}
-	cleanupTmp = false
-	return nil
 }
 
 func splitLines(data []byte) ([]string, bool) {

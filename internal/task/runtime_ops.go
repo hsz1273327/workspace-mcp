@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -577,6 +578,46 @@ func (m *Manager) isReviewWorktreeActive(dir string) bool {
 	return m.activeReviewWorktrees[clean] > 0
 }
 
+// openSafeReviewWorktreeBase pins workspaceRoot via OpenSafeOSRoot and opens the
+// .workspace-mcp-review directory only if it is a real (non-symlink) directory
+// strictly contained inside workspaceRoot.
+func openSafeReviewWorktreeBase(workspaceRoot string) (*os.Root, string, error) {
+	wsRoot, err := security.OpenSafeOSRoot(workspaceRoot)
+	if err != nil {
+		return nil, "", fmt.Errorf("open workspace root: %w", err)
+	}
+	defer func() { _ = wsRoot.Close() }()
+
+	dirName := security.ReviewWorktreeDirName
+	info, err := wsRoot.Lstat(dirName)
+	if err != nil {
+		return nil, "", err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return nil, "", fmt.Errorf("refusing to traverse symlinked review worktree base %q", dirName)
+	}
+	if !info.IsDir() {
+		return nil, "", fmt.Errorf("review worktree base %q is not a directory", dirName)
+	}
+	reviewRoot, err := wsRoot.OpenRoot(dirName)
+	if err != nil {
+		return nil, "", err
+	}
+	openedInfo, statErr := reviewRoot.Stat(".")
+	if statErr != nil || !os.SameFile(info, openedInfo) {
+		_ = reviewRoot.Close()
+		return nil, "", fmt.Errorf("review worktree base %q changed concurrently (possible symlink swap)", dirName)
+	}
+	reviewBase := filepath.Join(workspaceRoot, dirName)
+	realBase, err1 := filepath.EvalSymlinks(workspaceRoot)
+	realReviewBase, err2 := filepath.EvalSymlinks(reviewBase)
+	if err1 != nil || err2 != nil || filepath.Clean(realReviewBase) != filepath.Join(filepath.Clean(realBase), dirName) {
+		_ = reviewRoot.Close()
+		return nil, "", fmt.Errorf("review worktree base %q resolves outside workspace root", dirName)
+	}
+	return reviewRoot, reviewBase, nil
+}
+
 // findOrphanReviewWorktrees lists review worktree directories that are not
 // currently registered in activeReviewWorktrees (PrepareReview registers each
 // worktree via RegisterActiveReviewWorktree before running git worktree add).
@@ -584,15 +625,24 @@ func (m *Manager) findOrphanReviewWorktrees() ([]string, int) {
 	if m.guard == nil {
 		return nil, 0
 	}
-	reviewBase := filepath.Join(m.guard.Root(), security.ReviewWorktreeDirName)
-	entries, err := os.ReadDir(reviewBase)
+	reviewRoot, reviewBase, err := openSafeReviewWorktreeBase(m.guard.Root())
+	if err != nil {
+		return nil, 0
+	}
+	defer func() { _ = reviewRoot.Close() }()
+	dirFile, err := reviewRoot.Open(".")
+	if err != nil {
+		return nil, 0
+	}
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
 	if err != nil {
 		return nil, 0
 	}
 	var orphans []string
 	skippedActive := 0
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if entry.Type()&fs.ModeSymlink != 0 || !entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
@@ -645,6 +695,36 @@ func (m *Manager) resolveMainRepoFromWorktree(wtDir string) string {
 }
 
 func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath string) error {
+	if m.guard == nil {
+		return errors.New("workspace guard is not configured")
+	}
+	//Why: Pin .workspace-mcp-review via OpenSafeOSRoot and verify the target is a direct,
+	// non-symlink child directory strictly inside reviewBase before running git worktree remove
+	// or recursive deletion, preventing GC from deleting symlink-target directories outside workspace.
+	reviewRoot, reviewBase, err := openSafeReviewWorktreeBase(m.guard.Root())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = reviewRoot.Close() }()
+	rel, relErr := filepath.Rel(filepath.Clean(reviewBase), filepath.Clean(fullPath))
+	if relErr != nil || rel == "." || rel == ".." || strings.ContainsAny(rel, "/\\") {
+		return fmt.Errorf("refusing to remove review worktree path %q outside %q", fullPath, reviewBase)
+	}
+	info, lerr := reviewRoot.Lstat(rel)
+	if lerr != nil {
+		if errors.Is(lerr, fs.ErrNotExist) {
+			return nil
+		}
+		return lerr
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("refusing to remove non-directory or symlink review worktree %q", rel)
+	}
+	if realBase, err1 := filepath.EvalSymlinks(reviewBase); err1 != nil {
+		return err1
+	} else if realTarget, err2 := filepath.EvalSymlinks(fullPath); err2 != nil || filepath.Clean(realTarget) != filepath.Join(filepath.Clean(realBase), rel) {
+		return fmt.Errorf("refusing to remove review worktree %q resolving outside review base", rel)
+	}
 	mainRepo := m.resolveMainRepoFromWorktree(fullPath)
 	canRunGit := mainRepo != "" && security.ValidateRepoGitConfig(mainRepo) == nil
 	if canRunGit {
@@ -655,12 +735,12 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 		cmd := exec.CommandContext(rmCtx, "git", rmArgs...)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 		if err := cmd.Run(); err == nil {
-			if _, statErr := os.Stat(fullPath); os.IsNotExist(statErr) {
+			if _, statErr := reviewRoot.Lstat(rel); errors.Is(statErr, fs.ErrNotExist) {
 				return nil
 			}
 		}
 	}
-	if rmErr := os.RemoveAll(fullPath); rmErr != nil {
+	if rmErr := reviewRoot.RemoveAll(rel); rmErr != nil {
 		return rmErr
 	}
 	if canRunGit {

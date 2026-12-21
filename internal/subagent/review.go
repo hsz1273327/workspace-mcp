@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -292,11 +293,12 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 			}
 		}
 
-		wtBase := filepath.Join(e.workspaceRoot, ReviewWorktreeDirName)
-		if e.workspaceRoot == "" {
-			wtBase = filepath.Join(os.TempDir(), ReviewWorktreeDirName)
+		baseRootDir := e.workspaceRoot
+		if baseRootDir == "" {
+			baseRootDir = os.TempDir()
 		}
-		if err := os.MkdirAll(wtBase, 0o755); err != nil {
+		wtBase, err := ensureSafeReviewWorktreeBase(baseRootDir, ReviewWorktreeDirName)
+		if err != nil {
 			return nil, fmt.Errorf("create review worktree base dir: %w", err)
 		}
 		wtDir := filepath.Join(wtBase, fmt.Sprintf("rev-%d-%d", e.runSeq.Add(1), time.Now().UnixNano()))
@@ -320,7 +322,9 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 				rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer rmCancel()
 				if _, rmErr := e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "remove", "--force", wtDir); rmErr != nil {
-					_ = os.RemoveAll(wtDir)
+					if _, verifyErr := ensureSafeReviewWorktreeBase(baseRootDir, ReviewWorktreeDirName); verifyErr == nil {
+						_ = os.RemoveAll(wtDir)
+					}
 					_, _ = e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "prune")
 				}
 				if unregWT != nil {
@@ -377,6 +381,54 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		Prompt:        prompt,
 		Cleanup:       cleanup,
 	}, nil
+}
+
+// ensureSafeReviewWorktreeBase pins baseRootDir via OpenSafeOSRoot and ensures dirName
+// is a real (non-symlink) directory contained directly inside baseRootDir.
+// Why: A symlinked or junctioned .workspace-mcp-review directory would cause `git worktree add`
+// and cleanup removal to create or delete directories outside workspace.root.
+func ensureSafeReviewWorktreeBase(baseRootDir, dirName string) (string, error) {
+	wsRoot, err := security.OpenSafeOSRoot(baseRootDir)
+	if err != nil {
+		return "", fmt.Errorf("open workspace root: %w", err)
+	}
+	defer func() { _ = wsRoot.Close() }()
+
+	info, err := wsRoot.Lstat(dirName)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		if mkErr := wsRoot.Mkdir(dirName, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return "", mkErr
+		}
+		info, err = wsRoot.Lstat(dirName)
+		if err != nil {
+			return "", err
+		}
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return "", fmt.Errorf("refusing to use symlinked review worktree base %q", dirName)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("review worktree base %q is not a directory", dirName)
+	}
+	subRoot, err := wsRoot.OpenRoot(dirName)
+	if err != nil {
+		return "", err
+	}
+	openedInfo, statErr := subRoot.Stat(".")
+	_ = subRoot.Close()
+	if statErr != nil || !os.SameFile(info, openedInfo) {
+		return "", fmt.Errorf("review worktree base %q changed concurrently (possible symlink swap)", dirName)
+	}
+	wtBase := filepath.Join(baseRootDir, dirName)
+	realBase, err1 := filepath.EvalSymlinks(baseRootDir)
+	realWTBase, err2 := filepath.EvalSymlinks(wtBase)
+	if err1 != nil || err2 != nil || filepath.Clean(realWTBase) != filepath.Join(filepath.Clean(realBase), dirName) {
+		return "", fmt.Errorf("review worktree base %q resolves outside workspace root", dirName)
+	}
+	return wtBase, nil
 }
 
 // ReviewPromptInput holds structured metadata for assembling workspace-mcp's built-in review prompt.
