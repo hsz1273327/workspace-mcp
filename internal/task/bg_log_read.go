@@ -20,10 +20,12 @@ const (
 	BGOutputModeSummary  BGOutputMode = "summary"
 	BGOutputModeRendered BGOutputMode = "rendered"
 
-	defaultBGPollMaxBytes    = 32768
-	maxSummaryScanBytes      = 32 * 1024 * 1024 // 32 MiB cap when streaming large JSONL logs
-	summaryHeaderProbeBytes  = 4096
-	maxJSONLLineBytes        = 2 * 1024 * 1024 // 2 MiB per-line cap to prevent OOM on malformed lines
+	defaultBGPollMaxBytes   = 32768
+	maxSummaryScanBytes     = 32 * 1024 * 1024 // 32 MiB cap when streaming large JSONL logs
+	summaryHeaderProbeBytes = 4096
+	maxJSONLLineBytes       = 2 * 1024 * 1024 // 2 MiB per-line cap to prevent OOM on malformed lines
+	//Why: Intentional in-flight live-polling resource bounds while a subagent/review task
+	// is actively streaming; completed tasks reuse the full cached formatSummary output.
 	maxSummaryToolCalls      = 64
 	maxSummaryFinalTextBytes = 256 * 1024
 )
@@ -53,7 +55,14 @@ func validateBGReadOptions(offset int64, tailBytes int, outputMode BGOutputMode)
 	if offset > 0 && tailBytes > 0 {
 		return "", errors.New("offset and tail_bytes cannot both be > 0")
 	}
-	return NormalizeBGOutputMode(string(outputMode))
+	mode, err := NormalizeBGOutputMode(string(outputMode))
+	if err != nil {
+		return "", err
+	}
+	if offset > 0 && mode == BGOutputModeSummary {
+		return "", errors.New("offset cannot be > 0 when output_mode is summary")
+	}
+	return mode, nil
 }
 
 // PollBGWithOptions atomically resolves task id, authorizes its owning project via opts.Authorize,
@@ -82,11 +91,12 @@ func (m *Manager) pollBGTaskWithOptions(bt *bgTask, offset int64, maxBytes int, 
 	}
 
 	snap := bt.snapshot()
+	tailLimit := resolveTailLimit(maxBytes, opts.TailBytes, maxBytesExplicit)
 	if opts.OutputMode == BGOutputModeSummary {
-		return m.pollBGSummary(bt, snap, maxBytes, opts.TailBytes, maxBytesExplicit, opts.RawOutput)
+		return m.pollBGSummary(bt, snap, maxBytes, tailLimit, opts.RawOutput)
 	}
 	if opts.TailBytes > 0 {
-		return pollBGTailResult(bt, snap, opts.TailBytes, opts.RawOutput)
+		return pollBGTailResult(bt, snap, tailLimit, opts.RawOutput)
 	}
 
 	chunk, nextOffset, total, truncated := bt.buf.SliceWithTotal(offset, maxBytes)
@@ -120,9 +130,9 @@ func pollBGTailResult(bt *bgTask, snap BGTaskInfo, limit int, rawOutput bool) *P
 }
 
 // Why: Track whether max_bytes was explicitly supplied so tail_bytes is honored
-// predictably in all summary fallback paths (including review/subagent startup
-// crashes) without treating an explicit max_bytes=32768 as unset.
-func resolveSummaryTailLimit(maxBytes, tailBytes int, maxBytesExplicit bool) int {
+// predictably in both default tail mode and summary fallback paths without
+// treating an explicit max_bytes=32768 as unset.
+func resolveTailLimit(maxBytes, tailBytes int, maxBytesExplicit bool) int {
 	if tailBytes > 0 {
 		if maxBytesExplicit && maxBytes < tailBytes {
 			return maxBytes
@@ -132,10 +142,20 @@ func resolveSummaryTailLimit(maxBytes, tailBytes int, maxBytesExplicit bool) int
 	return maxBytes
 }
 
-func (m *Manager) pollBGSummary(bt *bgTask, snap BGTaskInfo, maxBytes int, tailBytes int, maxBytesExplicit bool, rawOutput bool) *PollResult {
+// isRawFallbackSummary reports whether summary is purely the non-JSONL raw-output
+// wrapper ("Final Output:\n<raw>") produced on startup crashes without structured
+// events or post-run policy footers.
+func isRawFallbackSummary(summary string, rawOut []byte) bool {
+	rawTrimmed := strings.TrimSpace(string(rawOut))
+	if rawTrimmed == "" {
+		return false
+	}
+	return summary == "Final Output:\n"+rawTrimmed
+}
+
+func (m *Manager) pollBGSummary(bt *bgTask, snap BGTaskInfo, maxBytes int, fallbackLimit int, rawOutput bool) *PollResult {
 	total := bt.buf.TotalLen()
 	snap.TotalBytes = total
-	fallbackLimit := resolveSummaryTailLimit(maxBytes, tailBytes, maxBytesExplicit)
 
 	// For non-subagent/non-review tasks, degrade gracefully to tail reading so
 	// output_mode="summary" never fails on shell/git/devcontainer tasks.

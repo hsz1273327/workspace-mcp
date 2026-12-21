@@ -1688,7 +1688,12 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		}
 		if summary := strings.TrimSpace(bt.formatSummary(rawOut)); summary != "" {
 			trustedSessionID = extractTrustedSummarySessionID(summary)
-			renderedSummary = summary
+			//Why: Do not cache renderedSummary when formatSummary only wrapped non-JSONL
+			// crash output as raw fallback text, so terminal output_mode=summary polls
+			// still fall back to tail reading and honor tail_bytes.
+			if !isRawFallbackSummary(summary, rawOut) {
+				renderedSummary = summary
+			}
 			// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
 			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
 			bt.buf.Flush()
@@ -1927,16 +1932,7 @@ func (m *Manager) PollBG(id string, offset int64, maxBytes int) (*PollResult, er
 // PollBGAuthorized atomically resolves task id, authorizes its owning project via authorize
 // on that exact task reference, and returns incremental output starting at offset.
 func (m *Manager) PollBGAuthorized(id string, offset int64, maxBytes int, authorize func(project string) error) (*PollResult, error) {
-	bt, err := m.lookupBGTask(id, authorize)
-	if err != nil {
-		return nil, err
-	}
-
-	return m.pollBGTask(bt, offset, maxBytes), nil
-}
-
-func (m *Manager) pollBGTask(bt *bgTask, offset int64, maxBytes int) *PollResult {
-	return m.pollBGTaskWithOptions(bt, offset, maxBytes, WaitBGOptions{})
+	return m.PollBGWithOptions(id, offset, maxBytes, WaitBGOptions{Authorize: authorize})
 }
 
 // WaitProgressEvent describes a periodic heartbeat emitted while WaitBGWithOptions is blocking.

@@ -353,12 +353,53 @@ func TestBGTaskSummaryFallbackHonorsTailBytesAndExplicitMaxBytes(t *testing.T) {
 	}
 }
 
-func TestBGTaskRejectsNegativeOffsetInManagerAPI(t *testing.T) {
+func TestBGTaskRejectsNegativeOffsetAndSummaryOffsetInManagerAPI(t *testing.T) {
 	mgr := NewManager(nil, nil, nil, Limits{})
+	if _, err := mgr.PollBG("any", -1, 0); err == nil {
+		t.Fatal("expected PollBG to reject negative offset")
+	}
+	if _, err := mgr.PollBGAuthorized("any", -1, 0, nil); err == nil {
+		t.Fatal("expected PollBGAuthorized to reject negative offset")
+	}
 	if _, err := mgr.PollBGWithOptions("any", -1, 0, WaitBGOptions{}); err == nil {
 		t.Fatal("expected PollBGWithOptions to reject negative offset")
 	}
 	if _, err := mgr.WaitBGWithOptions(t.Context(), "any", -1, 0, WaitBGOptions{}); err == nil {
 		t.Fatal("expected WaitBGWithOptions to reject negative offset")
+	}
+	if _, err := mgr.PollBGWithOptions("any", 10, 0, WaitBGOptions{OutputMode: BGOutputModeSummary}); err == nil {
+		t.Fatal("expected PollBGWithOptions to reject offset > 0 with output_mode=summary")
+	}
+}
+
+func TestBGTaskDefaultTailModeHonorsExplicitMaxBytesCap(t *testing.T) {
+	mgr := NewManager(nil, nil, nil, Limits{})
+	payload := strings.Repeat("a", defaultBGPollMaxBytes+2048) + "END_TAIL"
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:     "bg-tail-cap",
+			Kind:   BGTaskKindShell,
+			Status: BGStatusCompleted,
+		},
+		buf:    newLockedBuffer(len(payload)+1024, nil),
+		doneCh: make(chan struct{}),
+	}
+	close(bt.doneCh)
+	_, _ = bt.buf.Write([]byte(payload))
+	mgr.mu.Lock()
+	mgr.tasks[bt.info.ID] = bt
+	mgr.mu.Unlock()
+
+	// Explicit max_bytes smaller than tail_bytes caps default tail mode predictably.
+	capped, err := mgr.PollBGWithOptions(bt.info.ID, 0, 16, WaitBGOptions{TailBytes: 128})
+	if err != nil || len(capped.Output) != 16 || !strings.HasSuffix(capped.Output, "END_TAIL") {
+		t.Fatalf("expected explicit max_bytes=16 to cap tail_bytes=128, err=%v len=%d out=%q", err, len(capped.Output), capped.Output)
+	}
+
+	// Omitted max_bytes (0) honors tail_bytes > defaultBGPollMaxBytes.
+	bigTail := defaultBGPollMaxBytes + 64
+	uncapped, err := mgr.PollBGWithOptions(bt.info.ID, 0, 0, WaitBGOptions{TailBytes: bigTail})
+	if err != nil || len(uncapped.Output) != bigTail {
+		t.Fatalf("expected omitted max_bytes to honor tail_bytes=%d, err=%v len=%d", bigTail, err, len(uncapped.Output))
 	}
 }
