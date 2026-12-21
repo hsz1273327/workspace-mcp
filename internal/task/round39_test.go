@@ -57,6 +57,7 @@ func TestRound39VerifiedEvidenceEvictedViaRealCheckItemPath(t *testing.T) {
 			ID:         "bg-200",
 			Kind:       BGTaskKindShell,
 			Project:    proj,
+			Command:    "go test ./...",
 			Status:     BGStatusCompleted,
 			ExitCode:   0,
 			StartedAt:  t2,

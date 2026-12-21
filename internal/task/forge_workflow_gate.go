@@ -66,11 +66,14 @@ func classifyEvidenceSource(evidence string) string {
 	return EvidenceSourceControlPlane
 }
 
-// ParseIssueCheckpoints extracts standardized checkpoint items from an Issue body.
+// ParseIssueCheckpoints extracts standardized checkpoint items strictly from the
+// bounded checkpoint section of an Issue body.
 func ParseIssueCheckpoints(body string) []WorkflowCheckpointState {
+	lines := strings.Split(body, "\n")
+	start, end, _ := locateCheckpointSectionLines(lines)
 	var items []WorkflowCheckpointState
 	idx := 0
-	for _, rawLine := range strings.Split(body, "\n") {
+	for _, rawLine := range lines[start:end] {
 		line := strings.TrimSpace(rawLine)
 		m := checkpointLineRe.FindStringSubmatch(line)
 		if m == nil {
@@ -136,8 +139,12 @@ func EvaluateWorkflowGateWithVerifier(issueNumber int, body string, requireVerif
 				if requireVerified {
 					res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (external evidence rejected under require_verified_evidence)", cp.Index, cp.Kind, cp.Text))
 				}
-			} else if requireVerified && isVerified != nil && !isVerified(cp.Kind, cp.Evidence) {
-				res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (evidence %q not verified by control plane)", cp.Index, cp.Kind, cp.Text, cp.Evidence))
+			} else if requireVerified {
+				//Why: Fail closed when requireVerified is true and no server-side verifier
+				// callback is supplied so forged non-external evidence strings cannot pass.
+				if isVerified == nil || !isVerified(cp.Kind, cp.Evidence) {
+					res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (evidence %q not verified by control plane)", cp.Index, cp.Kind, cp.Text, cp.Evidence))
+				}
 			}
 		}
 	}
@@ -325,12 +332,13 @@ func ApplyCheckpointUpdate(body string, itemIndex int, itemMatch, verifiedEviden
 	}
 	verifiedEvidence = cleanEvidence
 	lines := strings.Split(body, "\n")
+	start, end, _ := locateCheckpointSectionLines(lines)
 	curIdx := 0
 	matchedLine := -1
 	var matchedState WorkflowCheckpointState
 
-	for i, rawLine := range lines {
-		trimmed := strings.TrimSpace(rawLine)
+	for i := start; i < end; i++ {
+		trimmed := strings.TrimSpace(lines[i])
 		m := checkpointLineRe.FindStringSubmatch(trimmed)
 		if m == nil {
 			continue
@@ -510,6 +518,7 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 
 	case "test":
 		// Require a real completed start_bg shell task for this project (excluding clone/devcontainer/subagent/review tasks).
+		//Why: Also require the command to invoke a recognized test/lint/check runner so trivial commands like "echo ok" cannot forge [test] evidence.
 		tasks := m.ListBG()
 		for _, t := range tasks {
 			if t.Kind != BGTaskKindShell {
@@ -519,6 +528,9 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 				continue
 			}
 			if evID != "" && t.ID != evID {
+				continue
+			}
+			if !isRecognizedTestCommand(t.Command) {
 				continue
 			}
 			if t.Status == BGStatusCompleted && t.ExitCode == 0 {

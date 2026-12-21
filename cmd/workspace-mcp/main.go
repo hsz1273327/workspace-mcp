@@ -117,6 +117,7 @@ func runServer(configPath string) error {
 	taskMgr := task.NewManager(guard, router, outputProc, task.Limits{
 		DefaultSyncTimeout:     cfg.Execution.DefaultSyncTimeout.Duration,
 		MaxSyncTimeout:         cfg.Execution.MaxSyncTimeout.Duration,
+		MaxSyncTasks:           cfg.Execution.MaxSyncTasks,
 		MaxBGTasks:             cfg.Execution.MaxBGTasks,
 		MaxRetainedBGTasks:     cfg.Execution.MaxRetainedBGTasks,
 		BGTaskRetention:        cfg.Execution.BGTaskRetention.Duration,

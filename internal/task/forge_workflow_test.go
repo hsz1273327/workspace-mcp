@@ -286,7 +286,10 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 	}
 
 	// 5. Record real passing bg test task and rev-* task for ghProj.
-	bgInfo, err := mgr.StartBG(ghProj, ghProj, "echo ok", 10*time.Second)
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(ghProj), "run_tests.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bgInfo, err := mgr.StartBG(ghProj, ghProj, "./run_tests.sh", 10*time.Second)
 	if err != nil {
 		t.Fatalf("StartBG: %v", err)
 	}
@@ -570,10 +573,17 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 		t.Fatalf("unexpected evidence_source classification: %+v", gateDefault.Checkpoints)
 	}
 
-	// Strict mode rejects external evidence in MissingEvidence.
+	// Strict mode with nil verifier fails closed on both external and unverified control-plane evidence.
 	gateStrict := EvaluateWorkflowGateWithOptions(43, legacyBody, true)
-	if gateStrict.Passed || len(gateStrict.MissingEvidence) != 1 || !strings.Contains(gateStrict.MissingEvidence[0], "require_verified_evidence") {
-		t.Fatalf("expected strict gate to reject external evidence, got: %+v", gateStrict)
+	if gateStrict.Passed || len(gateStrict.MissingEvidence) != 3 {
+		t.Fatalf("expected strict gate with nil verifier to reject all 3 unverified items, got: %+v", gateStrict)
+	}
+	// Strict mode with a verifier that approves control-plane items still rejects external evidence.
+	gateStrictVerified := EvaluateWorkflowGateWithVerifier(43, legacyBody, true, func(kind, evidence string) bool {
+		return evidence == "bg-legacy" || evidence == "rev-100 [verified]"
+	})
+	if gateStrictVerified.Passed || len(gateStrictVerified.MissingEvidence) != 1 || !strings.Contains(gateStrictVerified.MissingEvidence[0], "require_verified_evidence") {
+		t.Fatalf("expected strict gate with verifier to reject only external evidence, got: %+v", gateStrictVerified)
 	}
 
 	// Spoofing [verified] inside external evidence still classifies as external.

@@ -175,11 +175,34 @@ func hasHiddenPathSegment(raw string) bool {
 		if seg == "" || seg == "." || seg == ".." {
 			continue
 		}
+		//Why: Normalize trailing Windows dots/spaces so hidden names like ".env." or ".git " are caught.
+		if strings.HasPrefix(strings.TrimRight(seg, ". "), ".") {
+			return true
+		}
 		if strings.HasPrefix(seg, ".") {
 			return true
 		}
 	}
 	return false
+}
+
+// validateAssetRelPath validates a relative asset path or filename using
+// security.ParseSafeRelSegments and additionally rejects NTFS Alternate Data Stream
+// colons (':') and hidden dot-prefixed segments consistently across all OSes.
+func validateAssetRelPath(rel string, denyGit bool) error {
+	segs, err := security.ParseSafeRelSegments(rel, denyGit)
+	if err != nil {
+		return err
+	}
+	for _, seg := range segs {
+		if strings.ContainsRune(seg, ':') {
+			return fmt.Errorf("colon is not permitted in asset path segment %q", seg)
+		}
+		if strings.HasPrefix(seg, ".") {
+			return fmt.Errorf("asset path %q must not reference hidden dot-prefixed segments", rel)
+		}
+	}
+	return nil
 }
 
 func isPartialSyncFile(name string) bool {

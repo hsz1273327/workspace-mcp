@@ -23,12 +23,12 @@ This guide covers resource budgeting, tuning recommendations, **zero-third-party
 Control-plane peak RSS ≈ 20 MiB (Go runtime & baseline services)
                        + max_bg_tasks * 1 MiB               (active BG task sliding memory windows)
                        + max_retained_bg_tasks * <=1 MiB     (retained completed BG task memory windows)
-                       + concurrent sync commands * <=4 MiB  (sync command memory cap)
+                       + max_sync_tasks * <=4 MiB           (sync command concurrency & memory cap, default 16)
                        + devcontainer CLI transient peak (~100 MiB, cold start only)
 ```
 
-- **Default settings (`max_bg_tasks: 8`, `max_retained_bg_tasks: 32`)**: Steady-state control-plane memory is roughly **20 - 35 MiB**; set `mem_limit: 512m` on the Compose service to give Node.js `@devcontainers/cli` headroom during cold starts.
-- **Compact settings (for 8 GiB RAM NUC8 / NAS)**: Set `max_bg_tasks: 4`, `max_retained_bg_tasks: 16`, `devcontainer_idle_ttl: "1h"`, and `task_log_retention: "72h"` to limit log memory and avoid keeping idle Dev Containers around.
+- **Default settings (`max_sync_tasks: 16`, `max_bg_tasks: 8`, `max_retained_bg_tasks: 32`)**: Steady-state control-plane memory is roughly **20 - 35 MiB**; set `mem_limit: 512m` on the Compose service to give Node.js `@devcontainers/cli` headroom during cold starts.
+- **Compact settings (for 8 GiB RAM NUC8 / NAS)**: Set `max_sync_tasks: 8`, `max_bg_tasks: 4`, `max_retained_bg_tasks: 16`, `devcontainer_idle_ttl: "1h"`, and `task_log_retention: "72h"` to limit log memory and avoid keeping idle Dev Containers around.
 
 ## 2. Built-In Efficiency and Resource Optimizations
 

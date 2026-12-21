@@ -145,12 +145,21 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if strings.TrimSpace(inboxDir) == "" {
 		return nil, errors.New("assets inbox is not configured")
 	}
+	if strings.HasSuffix(source, " ") {
+		return nil, fmt.Errorf("invalid source asset path %q: trailing space is not permitted", source)
+	}
+	if strings.HasSuffix(dest, " ") {
+		return nil, fmt.Errorf("invalid destination path %q: trailing space is not permitted", dest)
+	}
 	trimmedSrc := strings.TrimSpace(source)
 	if trimmedSrc == "" || trimmedSrc == "." {
 		return nil, errors.New("source asset path cannot be empty")
 	}
 	if hasHiddenPathSegment(trimmedSrc) {
 		return nil, fmt.Errorf("source asset %q must not reference hidden dot-prefixed paths", source)
+	}
+	if err := validateAssetRelPath(trimmedSrc, false); err != nil {
+		return nil, fmt.Errorf("invalid source asset path %q: %w", source, err)
 	}
 	if isPartialSyncFile(filepath.Base(trimmedSrc)) {
 		return nil, fmt.Errorf("source asset %q is an in-flight partial sync file", source)
@@ -162,8 +171,8 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	}
 	parentRel := path.Dir(cleanedDest)
 	baseName := path.Base(cleanedDest)
-	if baseName == "" || baseName == "." || baseName == ".." || strings.ContainsAny(baseName, "/\\") {
-		return nil, fmt.Errorf("invalid destination filename in %q", dest)
+	if err := validateAssetRelPath(baseName, true); err != nil {
+		return nil, fmt.Errorf("invalid destination filename in %q: %w", dest, err)
 	}
 	if parentRel == "." || parentRel == "" {
 		return nil, fmt.Errorf("destination %q must target a file inside a <host>/<owner>/<repo> repository", dest)
@@ -217,6 +226,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	}
 	if hasHiddenPathSegment(relDestCheck) {
 		return nil, fmt.Errorf("destination %q must not reference hidden dot-prefixed paths (such as .git or .env)", dest)
+	}
+	if err := validateAssetRelPath(filepath.ToSlash(relDestCheck), true); err != nil {
+		return nil, fmt.Errorf("invalid destination path %q: %w", dest, err)
 	}
 	relParentDir := filepath.Dir(relDestCheck)
 

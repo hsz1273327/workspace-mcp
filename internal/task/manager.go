@@ -38,6 +38,7 @@ var (
 type Limits struct {
 	DefaultSyncTimeout     time.Duration
 	MaxSyncTimeout         time.Duration
+	MaxSyncTasks           int
 	MaxBGTasks             int
 	MaxRetainedBGTasks     int
 	BGTaskRetention        time.Duration
@@ -128,6 +129,7 @@ type Manager struct {
 	mu                     sync.Mutex
 	tasks                  map[string]*bgTask
 	activeSync             map[string]int
+	activeSyncTotal        int
 	activeSyncLogs         map[string]struct{}
 	activeLifecycle        map[string]int
 	activeScopedDispatch   map[string]int
@@ -192,6 +194,9 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 	}
 	if limits.MaxSyncTimeout <= 0 {
 		limits.MaxSyncTimeout = 5 * time.Minute
+	}
+	if limits.MaxSyncTasks <= 0 {
+		limits.MaxSyncTasks = 16
 	}
 	if limits.MaxBGTasks <= 0 {
 		limits.MaxBGTasks = 8

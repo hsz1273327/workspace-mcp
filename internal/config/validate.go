@@ -135,6 +135,9 @@ func (c *Config) Validate() error {
 	if c.Execution.DefaultSyncTimeout.Duration > c.Execution.MaxSyncTimeout.Duration {
 		return errors.New("execution.default_sync_timeout cannot exceed execution.max_sync_timeout")
 	}
+	if c.Execution.MaxSyncTasks <= 0 {
+		return errors.New("execution.max_sync_tasks must be positive")
+	}
 	if c.Execution.MaxBGTasks <= 0 {
 		return errors.New("execution.max_bg_tasks must be positive")
 	}

@@ -341,9 +341,15 @@ func (m *Manager) acquireSyncActivitySlot(repoRoot, project string, allowDuringS
 			return err
 		}
 	}
+	//Why: Enforce a hard global concurrency cap on in-flight synchronous executions
+	// atomically under m.mu to bound child processes and per-command 4 MiB output buffers.
+	if m.limits.MaxSyncTasks > 0 && m.activeSyncTotal >= m.limits.MaxSyncTasks {
+		return fmt.Errorf("maximum concurrent synchronous tasks (%d) reached", m.limits.MaxSyncTasks)
+	}
 	if m.activeSync == nil {
 		m.activeSync = make(map[string]int)
 	}
+	m.activeSyncTotal++
 	if repoRoot != "" {
 		m.activeSync[repoRoot]++
 		if markRepoRead {
@@ -360,6 +366,9 @@ func (m *Manager) acquireSyncActivitySlot(repoRoot, project string, allowDuringS
 // releaseSyncActivityLocked decrements activeSync (and optionally activeRepoRead)
 // atomically while the caller holds m.mu.
 func (m *Manager) releaseSyncActivityLocked(repoRoot string, decRepoRead bool) {
+	if m.activeSyncTotal > 0 {
+		m.activeSyncTotal--
+	}
 	if repoRoot == "" {
 		return
 	}

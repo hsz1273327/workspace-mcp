@@ -567,6 +567,20 @@ func (m *Manager) workflowIssueEdit(ctx context.Context, project, resolvedDir, p
 		if strings.ContainsRune(body, 0) {
 			return nil, errors.New("issue_edit body cannot contain NUL bytes")
 		}
+		//Why: Prevent issue_edit from forging, checking, unchecking, or removing standardized
+		// checkpoints outside the evidence-verified check_item workflow.
+		if hasStrayCheckpointLines(body) {
+			return nil, errors.New("issue_edit body cannot contain checkpoint lines outside the bounded checkpoint section")
+		}
+		existingBody, fetchErr := m.fetchIssueBody(ctx, project, resolvedDir, platform, req.IssueNumber)
+		if fetchErr != nil {
+			return nil, fmt.Errorf("issue_edit failed to inspect existing issue #%d before body update: %w", req.IssueNumber, fetchErr)
+		}
+		oldCPs := ParseIssueCheckpoints(existingBody)
+		newCPs := ParseIssueCheckpoints(body)
+		if !checkpointsEqual(oldCPs, newCPs) {
+			return nil, errors.New("issue_edit cannot add, remove, or modify standardized checkpoints (use check_item with verified evidence instead)")
+		}
 		args = append(args, "--body", body)
 		changed = true
 	}

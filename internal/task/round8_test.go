@@ -73,6 +73,7 @@ func TestVerifyCheckpointEvidence_TestRequiresShellBGTask(t *testing.T) {
 			ID:        "bg-99",
 			Kind:      BGTaskKindShell,
 			Project:   proj,
+			Command:   "go test -race ./...",
 			Status:    BGStatusCompleted,
 			ExitCode:  0,
 			StartedAt: time.Now(),

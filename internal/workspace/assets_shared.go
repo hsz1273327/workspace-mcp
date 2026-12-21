@@ -180,6 +180,12 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	if strings.TrimSpace(outboxDir) == "" {
 		return nil, errors.New("assets outbox is not configured")
 	}
+	if strings.HasSuffix(source, " ") {
+		return nil, fmt.Errorf("invalid source path %q: trailing space is not permitted", source)
+	}
+	if strings.HasSuffix(dest, " ") {
+		return nil, fmt.Errorf("invalid destination path %q: trailing space is not permitted", dest)
+	}
 	trimmedSrc := strings.TrimSpace(source)
 	if trimmedSrc == "" || trimmedSrc == "." {
 		return nil, errors.New("source path cannot be empty")
@@ -192,18 +198,16 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	if cleanedDest == "" || cleanedDest == "." || cleanedDest == ".." {
 		return nil, errors.New("destination path cannot be empty")
 	}
-	for _, seg := range strings.Split(cleanedDest, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return nil, fmt.Errorf("invalid destination path %q", dest)
-		}
-		if strings.HasPrefix(seg, ".") {
-			return nil, fmt.Errorf("destination %q must not contain hidden dot-prefixed segments", dest)
-		}
+	if hasHiddenPathSegment(cleanedDest) {
+		return nil, fmt.Errorf("destination %q must not contain hidden dot-prefixed segments", dest)
+	}
+	if err := validateAssetRelPath(cleanedDest, true); err != nil {
+		return nil, fmt.Errorf("invalid destination path %q: %w", dest, err)
 	}
 	parentRel := path.Dir(cleanedDest)
 	baseName := path.Base(cleanedDest)
-	if baseName == "" || baseName == "." || baseName == ".." || strings.ContainsAny(baseName, "/\\") {
-		return nil, fmt.Errorf("invalid destination filename in %q", dest)
+	if err := validateAssetRelPath(baseName, true); err != nil {
+		return nil, fmt.Errorf("invalid destination filename in %q: %w", dest, err)
 	}
 	if isPartialSyncFile(baseName) {
 		return nil, fmt.Errorf("destination %q must not use the reserved .partial sync suffix", dest)
@@ -238,6 +242,9 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 		if strings.HasPrefix(seg, ".") {
 			return nil, fmt.Errorf("source %q must not reference hidden dot-prefixed paths (such as .git or .env)", source)
 		}
+	}
+	if err := validateAssetRelPath(filepath.ToSlash(relSrc), true); err != nil {
+		return nil, fmt.Errorf("invalid source path %q: %w", source, err)
 	}
 	if srcStat.Size() > maxBytes {
 		return nil, fmt.Errorf("workspace source %q (%d bytes) exceeds max_export_bytes (%d)", source, srcStat.Size(), maxBytes)
