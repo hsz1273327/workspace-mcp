@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -251,13 +250,10 @@ func (p *OutputProcessor) Process(taskID string, raw []byte) (inline string, tru
 	}
 
 	if p.logDir != "" {
-		if mkErr := os.MkdirAll(p.logDir, 0o700); mkErr != nil {
-			return "", true, "", fmt.Errorf("create task log dir: %w", mkErr)
-		}
 		safeID := sanitizeFilename(taskID)
-		fullPath := filepath.Join(p.logDir, safeID+".log")
-		if writeErr := os.WriteFile(fullPath, raw, 0o600); writeErr != nil {
-			return "", true, "", fmt.Errorf("write task log %q: %w", fullPath, writeErr)
+		fullPath, writeErr := writeTaskLogFileAtomic(p.logDir, safeID+".log", raw)
+		if writeErr != nil {
+			return "", true, "", writeErr
 		}
 		logPath = fullPath
 	}
@@ -293,16 +289,8 @@ func (p *OutputProcessor) OpenTaskLog(taskID string) (*os.File, string, error) {
 	if p.logDir == "" {
 		return nil, "", nil
 	}
-	if err := os.MkdirAll(p.logDir, 0o700); err != nil {
-		return nil, "", fmt.Errorf("create task log dir: %w", err)
-	}
 	safeID := sanitizeFilename(taskID)
-	fullPath := filepath.Join(p.logDir, safeID+".log")
-	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return nil, "", fmt.Errorf("open task log %q: %w", fullPath, err)
-	}
-	return f, fullPath, nil
+	return openTaskLogFileNoFollow(p.logDir, safeID+".log")
 }
 
 // FormatSpilledLog builds a UTF-8-safe head+tail inline summary from an already-redacted

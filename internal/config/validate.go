@@ -205,6 +205,13 @@ func (c *Config) Validate() error {
 	if c.Logging.TaskLogRetention.Duration < 0 {
 		return errors.New("logging.task_log_retention cannot be negative")
 	}
+	if logDir := strings.TrimSpace(c.Logging.TaskLogDir); logDir != "" && strings.TrimSpace(c.Workspace.Root) != "" {
+		//Why: Keep task_log_dir disjoint from workspace.root so repository-controlled files or
+		// symlinks cannot collide with predictable task log filenames (e.g. bg-N.log / sync-N.log).
+		if pathsOverlap(logDir, c.Workspace.Root) {
+			return fmt.Errorf("logging.task_log_dir (%q) must not overlap workspace.root (%q)", logDir, c.Workspace.Root)
+		}
+	}
 
 	if err := validateNotificationFilter(c.Notifications); err != nil {
 		return err

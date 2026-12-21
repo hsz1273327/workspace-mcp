@@ -24,8 +24,9 @@ func MaybeRunLandlockHelper() bool {
 	return false
 }
 
-// PrepareLandlockPython executes python3 directly on non-Linux hosts, logging a
-// one-time warning when sandbox mode is not explicitly "off".
+// PrepareLandlockPython delegates to PrepareLandlockCommand on non-Linux hosts:
+// SandboxLandlock fails closed, SandboxAuto logs a one-time warning and executes
+// directly, and SandboxOff executes directly without a warning.
 func PrepareLandlockPython(ctx context.Context, req LandlockPythonRequest) (*exec.Cmd, error) {
 	return PrepareLandlockCommand(ctx, LandlockCommandRequest{
 		Config:   req.Config,

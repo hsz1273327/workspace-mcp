@@ -18,8 +18,7 @@ type SandboxMode string
 
 const (
 	// SandboxLandlock (default) enforces Linux Landlock confinement and fails
-	// closed on Linux kernels that lack Landlock support. On non-Linux hosts it logs
-	// a warning and executes directly.
+	// closed on Linux kernels that lack Landlock support as well as on non-Linux hosts.
 	SandboxLandlock SandboxMode = "landlock"
 	// SandboxAuto enforces Linux Landlock when supported by the kernel and
 	// falls back with a warning on unsupported kernels or non-Linux hosts.

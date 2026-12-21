@@ -15,7 +15,7 @@ This guide covers resource budgeting, tuning recommendations, **zero-third-party
 | **`valkey-preview` Sidecar (`valkey/valkey:8-alpine`, Optional)** | < 0.1% | 8 - 15 MiB | <= 512 MiB (hard cap, LRU eviction) | Enabled via `--profile preview` with in-memory LRU eviction (`--save "" --appendonly no`) for short-lived signed preview links. |
 | **Lightweight Dev Container (Go / Node / Python)** | < 1% | 150 - 500 MiB / container | 1 - 2 GiB (build/test phase) | Started on demand and stopped after idle timeout (default `2h`). |
 | **Heavy Build (Rust / C++ / Multi-Service)** | Bursty | 300 - 800 MiB / container | 2 - 6 GiB | Pair with `max_bg_tasks` to cap concurrency. |
-| **Task Log Directory (`task_log_dir`)** | - | - | 50 - 500 MiB | Pruned automatically according to `task_log_retention` (default 7 days). |
+| **Task Log Directory (`task_log_dir`)** | - | - | 50 - 500 MiB | Must not overlap `workspace.root`; pruned automatically according to `task_log_retention` (default 7 days). |
 
 ### Control-Plane Memory Cap Formula
 

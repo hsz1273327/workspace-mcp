@@ -266,6 +266,16 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	if relErr != nil || relDestCheck == "." || relDestCheck == ".." || strings.HasPrefix(relDestCheck, ".."+string(filepath.Separator)) {
 		return nil, fmt.Errorf("destination %q is outside outbox root", dest)
 	}
+	//Why: Re-validate the post-symlink-resolution destination path so a symlinked parent
+	// directory inside outbox (e.g. reports -> .git or reports -> .hidden) cannot bypass
+	// the hidden/dot-segment and .git metadata checks applied to the raw dest string.
+	relDestSlash := filepath.ToSlash(relDestCheck)
+	if containsGitMetadataSegment(relDestSlash) || hasHiddenPathSegment(relDestSlash) {
+		return nil, fmt.Errorf("destination %q resolves to hidden or .git metadata path", dest)
+	}
+	if err := validateAssetRelPath(relDestSlash, true); err != nil {
+		return nil, fmt.Errorf("resolved destination %q is invalid: %w", dest, err)
+	}
 	relParentDir := filepath.Dir(relDestCheck)
 
 	if mkErr := os.MkdirAll(outboxGuard.Root(), 0o755); mkErr != nil {

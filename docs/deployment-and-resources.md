@@ -15,7 +15,7 @@
 | **`valkey-preview` Sidecar（`valkey/valkey:8-alpine`，可选）** | < 0.1% | 8 – 15 MiB | ≤ 512 MiB（硬上限，LRU 淘汰） | `--profile preview` 按需启用，纯内存（`--save "" --appendonly no`）缓存过程产物并提供短期签名预览链接 |
 | **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，默认闲置 `2h` 自动停止回收 |
 | **重型构建（Rust / C++ / 多服务）** | 突发型 | 300 – 800 MiB / 容器 | 2 – 6 GiB | 建议配合 `max_bg_tasks` 控制并发数 |
-| **任务日志目录（`task_log_dir`）** | — | — | 50 – 500 MiB | 受 `task_log_retention` 定期自动清理（默认 7 天） |
+| **任务日志目录（`task_log_dir`）** | — | — | 50 – 500 MiB | 严禁与 `workspace.root` 重叠；受 `task_log_retention` 定期自动清理（默认 7 天） |
 
 ### 控制面内存上限公式
 
