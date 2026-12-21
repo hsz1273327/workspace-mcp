@@ -171,7 +171,8 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 
 	// 4. Best-effort sweep of newly created non-permitted entries (without snapshot cap).
 	var sweep func(relDir string)
-	sweep = func(relDir string) {
+	var sweepTree func(relDir string) bool
+	sweepTree = func(relDir string) bool {
 		openTarget := "."
 		if relDir != "" {
 			openTarget = relDir
@@ -183,14 +184,15 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 				d, openErr = root.Open(openTarget)
 			}
 			if openErr != nil {
-				return
+				return false
 			}
 		}
 		entries, rdErr := d.ReadDir(-1)
 		_ = d.Close()
 		if rdErr != nil {
-			return
+			return false
 		}
+		hasPermitted := false
 		for _, e := range entries {
 			name := e.Name()
 			rel := name
@@ -207,20 +209,36 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 					continue
 				}
 				if _, existed := snap.dirs[rel]; !existed {
+					//Why: Always descend into newly created directories (even when the
+					// directory itself is permitted, e.g. docs/new under docs/**) so nested
+					// disallowed entries such as docs/new/.git/config or denied globs are
+					// swept during emergency recovery.
 					if !isPermitted(rel) {
-						// Only remove whole dir if no permitted files live beneath it.
-						sweep(rel)
-						if rmErr := root.Remove(rel); rmErr == nil {
+						_ = root.Chmod(rel, 0o700)
+					}
+					childPermitted := sweepTree(rel)
+					if !isPermitted(rel) {
+						if !childPermitted {
+							// Record violation before removal so a failed Remove still
+							// leaves an UnrestoredPaths entry instead of silently passing.
 							recordViolation(rel)
-							recordRollback(rel)
+							if rmErr := root.Remove(rel); rmErr == nil {
+								recordRollback(rel)
+							}
+						} else {
+							hasPermitted = true
 						}
+					} else {
+						hasPermitted = true
 					}
 					continue
 				}
 				if _, skip := snapshotSkipDirs[strings.ToLower(name)]; skip && !strings.EqualFold(rel, ".git") {
 					continue
 				}
-				sweep(rel)
+				if sweepTree(rel) {
+					hasPermitted = true
+				}
 				continue
 			}
 			if e.Type()&fs.ModeSymlink != 0 {
@@ -239,6 +257,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 					continue
 				}
 				if isPermitted(rel) {
+					hasPermitted = true
 					continue
 				}
 				recordViolation(rel)
@@ -248,7 +267,9 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 				}
 			}
 		}
+		return hasPermitted
 	}
+	sweep = func(relDir string) { _ = sweepTree(relDir) }
 	sweep("")
 
 	// 5. Verify pre-existing skipped directories (including .git/objects) during emergency
@@ -266,12 +287,51 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 		}
 	}
 	unrestoredSkipped := make(map[string]struct{})
+	//Why: Recompute baseline skipped-dir digests using hashSkippedDirTreeWithNestedGit
+	// (matching captureWorkspaceSnapshot) so parent skipped directories with nested .git
+	// metadata (e.g. vendor + vendor/.git) produce identical digests rather than false
+	// unrestored violations during emergency recovery.
+	curSkippedDigests := make(map[string][32]byte, len(snap.skippedDirs))
+	curSkippedErrs := make(map[string]error)
+	for rel := range snap.skippedDirs {
+		if strings.EqualFold(path.Base(rel), ".git") || rel == ".git/objects" {
+			continue
+		}
+		nested := make(map[string][32]byte)
+		curDigest, hashErr := hashSkippedDirTreeWithNestedGit(root, repoRoot, rel, &skippedDirBudget{}, nested)
+		if hashErr != nil {
+			curSkippedErrs[rel] = hashErr
+		} else {
+			curSkippedDigests[rel] = curDigest
+			for nestedRel, nestedDigest := range nested {
+				curSkippedDigests[nestedRel] = nestedDigest
+				if _, existed := snap.skippedDirs[nestedRel]; !existed && !isPermitted(nestedRel) {
+					recordViolation(nestedRel)
+					unrestoredSkipped[nestedRel] = struct{}{}
+				}
+			}
+		}
+	}
 	for rel, origDigest := range snap.skippedDirs {
 		if isPermitted(rel) {
 			continue
 		}
-		curDigest, hashErr := hashSkippedDirTree(root, repoRoot, rel, &skippedDirBudget{})
-		if hashErr != nil || curDigest != origDigest {
+		if _, hadErr := curSkippedErrs[rel]; hadErr {
+			recordViolation(rel)
+			unrestoredSkipped[rel] = struct{}{}
+			continue
+		}
+		curDigest, ok := curSkippedDigests[rel]
+		if !ok {
+			var hashErr error
+			curDigest, hashErr = hashSkippedDirTree(root, repoRoot, rel, &skippedDirBudget{})
+			if hashErr != nil {
+				recordViolation(rel)
+				unrestoredSkipped[rel] = struct{}{}
+				continue
+			}
+		}
+		if curDigest != origDigest {
 			recordViolation(rel)
 			unrestoredSkipped[rel] = struct{}{}
 		}

@@ -2,8 +2,8 @@ package security
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-const maxGitConfigScanBytes = 1024 * 1024 // 1 MiB cap for repo-local .git/config scanning
+const (
+	maxGitConfigScanBytes  = 1024 * 1024 // 1 MiB cap for repo-local .git/config scanning
+	maxGitPointerFileBytes = 64 * 1024   // 64 KiB cap for .git pointer and commondir files
+)
 
 // SafeGitArgs returns hardened global git CLI flags that MUST be prepended to every
 // control-plane git invocation. They override dangerous repository-local .git/config
@@ -232,14 +235,14 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 				// Git also honors $GIT_DIR/commondir even in standard .git directories; validate
 				// and scan any commondir target so a malicious repo cannot redirect config loading.
 				commonFile := filepath.Join(dotGitResolved, "commondir")
-				if cInfo, cStatErr := os.Lstat(commonFile); cStatErr == nil {
-					if cInfo.Mode()&os.ModeSymlink != 0 || !cInfo.Mode().IsRegular() {
-						return nil, fmt.Errorf("refusing control-plane git execution: unsafe .git/commondir %q", commonFile)
-					}
-					commonRaw, cReadErr := os.ReadFile(commonFile)
-					if cReadErr != nil {
-						return nil, fmt.Errorf("read .git/commondir %q: %w", commonFile, cReadErr)
-					}
+				//Why: Read .git/commondir through ReadRegularFileBounded (O_NOFOLLOW|O_NONBLOCK +
+				// RegularOnly + size cap) so a repo-writable FIFO, symlink swap, or huge file cannot
+				// hang or OOM the control plane.
+				commonRaw, cReadErr := ReadRegularFileBounded(commonFile, maxGitPointerFileBytes)
+				if cReadErr != nil && !errors.Is(cReadErr, os.ErrNotExist) {
+					return nil, fmt.Errorf("refusing control-plane git execution: unsafe .git/commondir %q: %w", commonFile, cReadErr)
+				}
+				if cReadErr == nil {
 					if commonRel := strings.TrimSpace(string(commonRaw)); commonRel != "" {
 						commonDir := commonRel
 						if !filepath.IsAbs(commonDir) {
@@ -257,8 +260,6 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 							filepath.Join(commonResolved, "config.worktree"),
 						)
 					}
-				} else if !os.IsNotExist(cStatErr) {
-					return nil, fmt.Errorf("stat .git/commondir %q: %w", commonFile, cStatErr)
 				}
 				configs := existingPaths(candidates...)
 				if err := verifyContainedConfigFiles(curResolved, configs); err != nil {
@@ -268,7 +269,13 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 			}
 			// Linked worktree: .git is a regular file containing "gitdir: <path>"
 			// (submodules whose gitdir resides outside the checkout root are fail-closed).
-			raw, readErr := os.ReadFile(dotGit)
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("refusing control-plane git execution: unsafe .git entry %q is not a regular file", dotGit)
+			}
+			//Why: Use ReadRegularFileBounded on .git pointer files so a FIFO, symlink race,
+			// or oversized file planted in an untrusted repository cannot hang or OOM the control plane.
+			dotGitResolved := filepath.Join(curResolved, ".git")
+			raw, readErr := ReadRegularFileBounded(dotGitResolved, maxGitPointerFileBytes)
 			if readErr != nil {
 				return nil, fmt.Errorf("read .git pointer %q: %w", dotGit, readErr)
 			}
@@ -312,7 +319,12 @@ func discoverRepoGitConfigPaths(startDir string) ([]string, error) {
 				filepath.Join(gitDirResolved, "config"),
 				filepath.Join(gitDirResolved, "config.worktree"),
 			}
-			if commonRaw, cErr := os.ReadFile(filepath.Join(gitDirResolved, "commondir")); cErr == nil {
+			wtCommonFile := filepath.Join(gitDirResolved, "commondir")
+			commonRaw, cErr := ReadRegularFileBounded(wtCommonFile, maxGitPointerFileBytes)
+			if cErr != nil && !errors.Is(cErr, os.ErrNotExist) {
+				return nil, fmt.Errorf("refusing control-plane git execution: unsafe .git commondir %q: %w", wtCommonFile, cErr)
+			}
+			if cErr == nil {
 				commonRel := strings.TrimSpace(string(commonRaw))
 				if commonRel != "" {
 					commonDir := commonRel
@@ -393,53 +405,25 @@ func existingPaths(paths ...string) []string {
 }
 
 func scanGitConfigFile(cfgPath string, onRemote func(GitRemoteEntry)) error {
-	linfo, err := os.Lstat(cfgPath)
+	//Why: Open and read repository git config via ReadRegularFileBounded (pinned parent dirfd,
+	// O_NOFOLLOW|O_NONBLOCK, RegularOnly, and maxGitConfigScanBytes cap) to eliminate Lstat-then-Open
+	// TOCTOU symlink/FIFO swaps and unbounded memory reads.
+	rawBytes, err := ReadRegularFileBounded(cfgPath, maxGitConfigScanBytes)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("stat repository git config %q: %w", cfgPath, err)
-	}
-	if !linfo.Mode().IsRegular() {
-		slog.Warn("blocked control-plane git execution: repository git config is not a regular file",
-			"config_path", cfgPath,
-			"mode", linfo.Mode().String(),
-		)
-		return fmt.Errorf("refusing control-plane git execution: repository config %q is not a regular file", cfgPath)
-	}
-	f, err := os.Open(cfgPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+		if errors.Is(err, ErrFileTooLarge) {
+			slog.Warn("blocked control-plane git execution: repository .git/config exceeds size limit",
+				"config_path", cfgPath,
+			)
+			return fmt.Errorf("refusing control-plane git execution: repository config %q exceeds %d bytes", cfgPath, maxGitConfigScanBytes)
 		}
-		return fmt.Errorf("open repository git config %q: %w", cfgPath, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat repository git config %q: %w", cfgPath, err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing control-plane git execution: repository config %q is not a regular file", cfgPath)
-	}
-	if info.Size() > maxGitConfigScanBytes {
-		slog.Warn("blocked control-plane git execution: repository .git/config exceeds size limit",
+		slog.Warn("blocked control-plane git execution: unsafe repository git config",
 			"config_path", cfgPath,
-			"size_bytes", info.Size(),
+			"error", err,
 		)
-		return fmt.Errorf("refusing control-plane git execution: repository config %q exceeds %d bytes", cfgPath, maxGitConfigScanBytes)
-	}
-
-	rawBytes, err := io.ReadAll(io.LimitReader(f, maxGitConfigScanBytes+1))
-	if err != nil {
-		return fmt.Errorf("read repository git config %q: %w", cfgPath, err)
-	}
-	if len(rawBytes) > maxGitConfigScanBytes {
-		slog.Warn("blocked control-plane git execution: repository .git/config exceeds size limit during read",
-			"config_path", cfgPath,
-		)
-		return fmt.Errorf("refusing control-plane git execution: repository config %q exceeds %d bytes", cfgPath, maxGitConfigScanBytes)
+		return fmt.Errorf("refusing control-plane git execution: repository config %q: %w", cfgPath, err)
 	}
 	scanner := bufio.NewScanner(strings.NewReader(string(rawBytes)))
 	scanner.Buffer(make([]byte, 0, 64*1024), maxGitConfigScanBytes+1)

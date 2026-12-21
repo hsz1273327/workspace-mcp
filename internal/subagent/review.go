@@ -944,7 +944,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 }
 
 func linkedWorktreeMainRepo(dir string) string {
-	raw, err := os.ReadFile(filepath.Join(dir, ".git"))
+	raw, err := security.ReadRegularFileBounded(filepath.Join(dir, ".git"), 64*1024)
 	if err != nil {
 		return ""
 	}

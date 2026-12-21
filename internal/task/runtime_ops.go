@@ -663,8 +663,8 @@ func (m *Manager) resolveMainRepoFromWorktree(wtDir string) string {
 	if m.guard == nil {
 		return ""
 	}
-	raw, err := os.ReadFile(filepath.Join(wtDir, ".git"))
-	if err != nil || len(raw) > 4096 {
+	raw, err := security.ReadRegularFileBounded(filepath.Join(wtDir, ".git"), 4096)
+	if err != nil {
 		return ""
 	}
 	line := strings.TrimSpace(string(raw))

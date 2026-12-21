@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -87,6 +88,29 @@ func ReadFileInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) ([]byte, e
 		return data, nil
 	}
 	return io.ReadAll(f)
+}
+
+// ReadRegularFileBounded pins the parent directory via OpenSafeRoot and reads a single
+// non-symlink regular file with O_NOFOLLOW|O_NONBLOCK and a strict byte cap so untrusted
+// metadata files (such as .git pointers, .git/commondir, or .git/config) cannot block
+// on FIFOs, redirect via symlink races, or exhaust control-plane memory.
+func ReadRegularFileBounded(filePath string, maxBytes int64) ([]byte, error) {
+	clean := filepath.Clean(filePath)
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return nil, fmt.Errorf("safefs: invalid file path %q", filePath)
+	}
+	root, err := OpenSafeRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return ReadFileInRoot(root, base, SafeOpenOptions{
+		RejectSymlinks: true,
+		RegularOnly:    true,
+		MaxBytes:       maxBytes,
+	})
 }
 
 // ParseSafeRelSegments validates a repository-relative path and returns its

@@ -189,16 +189,31 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		}
 		return true
 	}
+	//Why: Sort newly created skipped directories deepest-first so nested entries
+	// (such as vendor/.git under vendor) are removed and accounted for deterministically
+	// before their parent directory, avoiding map-order-dependent false UnrestoredPaths.
+	var newSkippedDirs []string
 	for rel := range after.skippedDirs {
 		if _, existed := snap.skippedDirs[rel]; existed {
 			continue
 		}
+		newSkippedDirs = append(newSkippedDirs, rel)
+	}
+	sort.Slice(newSkippedDirs, func(i, j int) bool {
+		if len(newSkippedDirs[i]) != len(newSkippedDirs[j]) {
+			return len(newSkippedDirs[i]) > len(newSkippedDirs[j])
+		}
+		return newSkippedDirs[i] < newSkippedDirs[j]
+	})
+	for _, rel := range newSkippedDirs {
 		if isSkippedDirPermitted(rel) {
 			audit.AllowedChanges = append(audit.AllowedChanges, rel)
 			continue
 		}
 		recordViolation(rel)
-		if info, lerr := root.Lstat(rel); lerr == nil && (info.Mode()&fs.ModeSymlink != 0 || !info.IsDir()) {
+		if info, lerr := root.Lstat(rel); errors.Is(lerr, os.ErrNotExist) {
+			recordRollback(rel)
+		} else if lerr == nil && (info.Mode()&fs.ModeSymlink != 0 || !info.IsDir()) {
 			if rmErr := root.Remove(rel); rmErr == nil {
 				recordRollback(rel)
 			}
