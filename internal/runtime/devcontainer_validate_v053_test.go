@@ -201,6 +201,38 @@ func TestValidateMountsRejectsWindowsDriveLetterAndUNCShortSyntax(t *testing.T) 
 			}`,
 			wantError: false,
 		},
+		{
+			name: "valid single-letter named volume with ro option still allowed",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "a:/data:ro"]
+			}`,
+			wantError: false,
+		},
+		{
+			name: "valid single-letter named volume with multi-options still allowed",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "a:/data:rw,z,nocopy"]
+			}`,
+			wantError: false,
+		},
+		{
+			name: "windows drive bind mount with options still rejected",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "C:/outside:/mnt:ro"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "windows backslash drive path with ro suffix still rejected",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "C:\\outside:ro"]
+			}`,
+			wantError: true,
+		},
 	}
 
 	for _, tc := range cases {

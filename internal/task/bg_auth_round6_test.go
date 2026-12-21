@@ -17,17 +17,20 @@ func TestBGTaskAtomicProjectAuthorization(t *testing.T) {
 		authCalled = true
 		return errors.New("access_denied: " + project)
 	}
-	if _, err := mgr.PollBGAuthorized("bg-999999", 0, 1024, denyAll); err == nil || !strings.Contains(err.Error(), "not found") {
+	if _, err := mgr.PollBGAuthorized("bg-999999", 0, 1024, denyAll); !errors.Is(err, ErrTaskNotFound) {
 		t.Fatalf("PollBGAuthorized missing ID: got %v, want not found", err)
 	}
 	if _, err := mgr.WaitBGWithOptions(context.Background(), "bg-999999", 0, 1024, WaitBGOptions{
 		WaitTimeout: time.Second,
 		Authorize:   denyAll,
-	}); err == nil || !strings.Contains(err.Error(), "not found") {
+	}); !errors.Is(err, ErrTaskNotFound) {
 		t.Fatalf("WaitBGWithOptions missing ID: got %v, want not found", err)
 	}
-	if _, err := mgr.KillBGAuthorized("bg-999999", denyAll); err == nil || !strings.Contains(err.Error(), "not found") {
+	if _, err := mgr.KillBGAuthorized("bg-999999", denyAll); !errors.Is(err, ErrTaskNotFound) {
 		t.Fatalf("KillBGAuthorized missing ID: got %v, want not found", err)
+	}
+	if _, err := mgr.TailBGAuthorized("bg-999999", 1024, denyAll); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("TailBGAuthorized missing ID: got %v, want ErrTaskNotFound", err)
 	}
 	if authCalled {
 		t.Fatal("authorize callback should not be invoked when task ID is missing")
@@ -70,5 +73,30 @@ func TestBGTaskAtomicProjectAuthorization(t *testing.T) {
 	}
 	if _, err := mgr.KillBGAuthorized(info.ID, onlyDemo); err != nil {
 		t.Fatalf("expected KillBGAuthorized to allow owning project, got %v", err)
+	}
+}
+
+func TestParseCanonicalCloneURLRejectsReservedSegments(t *testing.T) {
+	policy := cloneHostPolicy{
+		allowed: map[string]struct{}{
+			"github.com":            {},
+			".git":                  {},
+			".workspace-mcp-review": {},
+		},
+	}
+	cases := []string{
+		"https://github.com/.git/demo.git",
+		"https://github.com/.GIT/demo.git",
+		"https://github.com/org/.git.git",
+		"https://github.com/org/.GIT",
+		"https://github.com/.workspace-mcp-review/demo.git",
+		"https://github.com/org/.workspace-mcp-review.git",
+		"https://.git/org/demo.git",
+		"https://.workspace-mcp-review/org/demo.git",
+	}
+	for _, raw := range cases {
+		if _, _, _, _, err := parseCanonicalCloneURLWithPolicy(raw, policy); err == nil {
+			t.Fatalf("parseCanonicalCloneURLWithPolicy(%q) succeeded, want rejection for reserved segment", raw)
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 )
 
@@ -249,6 +250,23 @@ func hasWindowsDrivePrefix(s string) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
+// isDockerShortVolumeOptions reports whether s is a valid comma-separated list of
+// Docker short-syntax volume mount options (e.g. "ro", "rw,z", "ro,nocopy,rprivate").
+func isDockerShortVolumeOptions(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, opt := range strings.Split(s, ",") {
+		switch strings.TrimSpace(opt) {
+		case "ro", "rw", "z", "Z", "delegated", "cached", "consistent", "nocopy",
+			"private", "rprivate", "shared", "rshared", "slave", "rslave":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // splitVolumeSpec splits a Docker short-syntax volume/mount spec ("source:target[:opts]")
 // into its source component and the byte index of the source/target separator colon.
 // Why: Splitting blindly on the first ':' misparses Windows drive-letter bind mounts
@@ -258,11 +276,23 @@ func splitVolumeSpec(trimmed string) (source string, sepIdx int, ok bool) {
 		return "", -1, false
 	}
 	searchFrom := 0
-	//Why: Only skip a leading "X:" drive-letter colon when a subsequent source:target
-	// separator colon exists, so single-letter named volumes like "a:/data" still parse
-	// as named volume "a" while Windows bind mounts ("C:\outside:/mnt", "C:outside:/mnt") stay intact.
-	if hasWindowsDrivePrefix(trimmed) && strings.IndexByte(trimmed[2:], ':') >= 0 {
-		searchFrom = 2
+	//Why: Only skip a leading "X:" drive-letter colon when a subsequent ':' exists
+	// AND the spec is not a non-Windows single-letter named volume with short-syntax
+	// options (e.g. "a:/data:ro" or "a:/data:rw,z"). Keep drive-prefix parsing
+	// (fail-closed) on Windows and whenever the suffix after the second ':' is not a
+	// valid Docker short-syntax option list (so "C:/outside:/mnt" and
+	// "C:/outside:/mnt:ro" remain rejected everywhere).
+	if hasWindowsDrivePrefix(trimmed) {
+		if nextColon := strings.IndexByte(trimmed[2:], ':'); nextColon >= 0 {
+			target := trimmed[2 : 2+nextColon]
+			suffix := trimmed[2+nextColon+1:]
+			isSingleLetterNamedWithOpts := goruntime.GOOS != "windows" &&
+				strings.HasPrefix(target, "/") &&
+				isDockerShortVolumeOptions(suffix)
+			if !isSingleLetterNamedWithOpts {
+				searchFrom = 2
+			}
+		}
 	}
 	relIdx := strings.IndexByte(trimmed[searchFrom:], ':')
 	if relIdx < 0 {

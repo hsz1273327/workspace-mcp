@@ -852,7 +852,9 @@ func parseCanonicalCloneURLWithPolicy(rawURL string, policy cloneHostPolicy) (ho
 		pathPart = trimmed[colonIdx+1:]
 	}
 
-	if host == "" || host == "." || host == ".." || strings.HasPrefix(host, "-") || hasASCIIControl(host) || strings.ContainsAny(host, "/\\") {
+	if host == "" || host == "." || host == ".." ||
+		strings.EqualFold(host, ".git") || strings.EqualFold(host, ".workspace-mcp-review") ||
+		strings.HasPrefix(host, "-") || hasASCIIControl(host) || strings.ContainsAny(host, "/\\") {
 		return "", "", "", "", fmt.Errorf("invalid repository host %q", host)
 	}
 	if scheme == "http" && !isLoopbackCloneHost(host) && !policy.isInsecure(host, fullHost) {
@@ -878,6 +880,11 @@ func parseCanonicalCloneURLWithPolicy(rawURL string, policy cloneHostPolicy) (ho
 
 func isValidRepoSegment(seg string) bool {
 	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	//Why: Reject reserved control-directory names so cloned workspace directories
+	// cannot collide with .git metadata or .workspace-mcp-review worktree roots.
+	if strings.EqualFold(seg, ".git") || strings.EqualFold(seg, ".workspace-mcp-review") {
 		return false
 	}
 	if hasASCIIControl(seg) {

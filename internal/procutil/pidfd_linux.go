@@ -3,6 +3,7 @@
 package procutil
 
 import (
+	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,26 @@ import (
 
 // pidfdOpenFn allows tests to simulate EPERM/ENOSYS when pidfd_open is blocked.
 var pidfdOpenFn = unix.PidfdOpen
+
+var (
+	linuxPidfdProbeOnce sync.Once
+	linuxPidfdSupported bool
+)
+
+// linuxPidfdUsable probes pidfd_open(getpid(), 0) once and caches whether the
+// running Linux kernel/sandbox permits pidfd-backed process handles.
+// Why: Go's os.Process.Kill() is only guaranteed free of post-reap PID-reuse
+// races on Linux when pidfd_open is usable (kernel >= 5.4 and not blocked by seccomp).
+func linuxPidfdUsable() bool {
+	linuxPidfdProbeOnce.Do(func() {
+		fd, err := pidfdOpenFn(os.Getpid(), 0)
+		if err == nil {
+			_ = unix.Close(fd)
+			linuxPidfdSupported = true
+		}
+	})
+	return linuxPidfdSupported
+}
 
 // ProcessGroupPin holds a Linux pidfd referencing a started command leader for
 // lifecycle tracking. Note that a pidfd does NOT prevent the kernel from recycling

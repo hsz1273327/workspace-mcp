@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,12 +12,15 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
+// ErrTaskNotFound is returned when a background task ID does not exist or has been evicted.
+var ErrTaskNotFound = errors.New("background task not found")
+
 func (m *Manager) lookupBGTask(id string, authorize func(project string) error) (*bgTask, error) {
 	m.mu.Lock()
 	bt, ok := m.tasks[id]
 	m.mu.Unlock()
 	if !ok {
-		return nil, fmt.Errorf("background task %q not found (call bg_task with action=\"list\" to inspect active/retained task IDs; completed tasks may have been evicted or expired)", id)
+		return nil, fmt.Errorf("%w: %q (call bg_task with action=\"list\" to inspect active/retained task IDs; completed tasks may have been evicted or expired)", ErrTaskNotFound, id)
 	}
 	if authorize != nil {
 		if err := authorize(bt.snapshot().Project); err != nil {
@@ -301,7 +305,7 @@ func (m *Manager) TailBGAuthorized(id string, maxBytes int, authorize func(proje
 	bt, ok := m.tasks[id]
 	m.mu.Unlock()
 	if !ok {
-		return nil, fmt.Errorf("background task %q not found", id)
+		return nil, fmt.Errorf("%w: %q", ErrTaskNotFound, id)
 	}
 	if authorize != nil {
 		bt.mu.Lock()

@@ -5,6 +5,7 @@ package procutil
 import (
 	"context"
 	"os/exec"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -78,5 +79,59 @@ func TestWaitWithContextSkipsProcessKillFallbackWhenUnsafeAfterReap(t *testing.T
 	_, _ = WaitWithContext(ctx, cmd, nil, nil)
 	if got := fallbackCalls.Load(); got != 0 {
 		t.Fatalf("processKillFallbackFn called %d times on unsafe post-reap OS, want 0", got)
+	}
+}
+
+func TestOSProcessKillSafeAfterReapRequiresLinuxPidfdCapability(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only pidfd capability test")
+	}
+	orig := linuxPidfdUsableFn
+	defer func() { linuxPidfdUsableFn = orig }()
+
+	linuxPidfdUsableFn = func() bool { return false }
+	if OSProcessKillSafeAfterReap() {
+		t.Fatal("OSProcessKillSafeAfterReap() = true when linuxPidfdUsableFn=false, want false")
+	}
+	linuxPidfdUsableFn = func() bool { return true }
+	if !OSProcessKillSafeAfterReap() {
+		t.Fatal("OSProcessKillSafeAfterReap() = false when linuxPidfdUsableFn=true, want true")
+	}
+}
+
+func TestWaitWithContextSkipsProcessKillFallbackOnUnpinnedLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only unpinned fallback guard test")
+	}
+	origPin := pinProcessGroupInWaitFn
+	origWait := waitBeforeReapInWaitFn
+	origSafe := osProcessKillSafeAfterReapFn
+	origFallback := processKillFallbackFn
+	defer func() {
+		pinProcessGroupInWaitFn = origPin
+		waitBeforeReapInWaitFn = origWait
+		osProcessKillSafeAfterReapFn = origSafe
+		processKillFallbackFn = origFallback
+	}()
+
+	var fallbackCalls atomic.Int32
+	pinProcessGroupInWaitFn = func(_ *exec.Cmd) *ProcessGroupPin { return nil }
+	waitBeforeReapInWaitFn = func(_ *exec.Cmd) bool { return false }
+	osProcessKillSafeAfterReapFn = func() bool { return true }
+	processKillFallbackFn = func(_ *exec.Cmd) error {
+		fallbackCalls.Add(1)
+		return nil
+	}
+
+	cmd := exec.Command("sh", "-c", "sleep 0.2")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	_, _ = WaitWithContext(ctx, cmd, nil, nil)
+	if got := fallbackCalls.Load(); got != 0 {
+		t.Fatalf("processKillFallbackFn called %d times on unpinned Linux, want 0", got)
 	}
 }

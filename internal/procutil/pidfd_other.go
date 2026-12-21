@@ -4,6 +4,9 @@ package procutil
 
 import "os/exec"
 
+// linuxPidfdUsable always returns false on non-Linux platforms.
+func linuxPidfdUsable() bool { return false }
+
 // ProcessGroupPin is a no-op placeholder on non-Linux platforms where pidfd_open
 // is unavailable.
 type ProcessGroupPin struct{}
