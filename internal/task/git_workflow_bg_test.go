@@ -32,14 +32,14 @@ func TestGitWorkflowBackgroundRejectsUnsupportedActions(t *testing.T) {
 	mgr, proj := newTestManager(t, 4)
 	defer mgr.Shutdown()
 
-	for _, action := range []string{"clone", "diff", "log", "add", "commit", "push", "switch"} {
+	for _, action := range []string{"clone", "diff", "log", "add", "commit", "switch"} {
 		_, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 			Action:     action,
 			Project:    proj,
 			WorkDir:    proj,
 			Background: true,
 		})
-		if err == nil || !strings.Contains(err.Error(), "background=true is only supported for fetch and pull") {
+		if err == nil || !strings.Contains(err.Error(), "background=true is only supported for fetch, pull, and push") {
 			t.Fatalf("expected action=%q with background=true to fail closed, got: %v", action, err)
 		}
 	}
