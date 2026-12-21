@@ -448,11 +448,8 @@ func scanGitConfigFile(cfgPath string, onRemote func(GitRemoteEntry)) error {
 	currentSubsection := ""
 	firstLine := true
 	var pending strings.Builder
+	pendingInQuotes := false
 	processLine := func(rawLine string) error {
-		if firstLine {
-			rawLine = strings.TrimPrefix(rawLine, "\uFEFF")
-			firstLine = false
-		}
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			return nil
@@ -516,10 +513,21 @@ func scanGitConfigFile(cfgPath string, onRemote func(GitRemoteEntry)) error {
 
 	for scanner.Scan() {
 		chunk := scanner.Text()
-		if strings.HasSuffix(chunk, "\\") {
-			pending.WriteString(strings.TrimSuffix(chunk, "\\"))
+		if firstLine {
+			chunk = strings.TrimPrefix(chunk, "\uFEFF")
+			firstLine = false
+		}
+		//Why: Match Git's escape-aware line-continuation rules so even-count trailing
+		// backslashes (`\\`), `#`/`;` comment lines ending in `\`, and inline comments
+		// ending in `\` cannot merge a subsequent `[filter]`/`[credential]` header into
+		// a benign section and bypass config validation.
+		continued, nextInQuotes := gitConfigLineHasContinuation(chunk, pending.Len() > 0, pendingInQuotes)
+		if continued {
+			pending.WriteString(chunk[:len(chunk)-1])
+			pendingInQuotes = nextInQuotes
 			continue
 		}
+		pendingInQuotes = false
 		if pending.Len() > 0 {
 			pending.WriteString(chunk)
 			chunk = pending.String()
@@ -538,6 +546,63 @@ func scanGitConfigFile(cfgPath string, onRemote func(GitRemoteEntry)) error {
 		return fmt.Errorf("scan repository git config %q: %w", cfgPath, err)
 	}
 	return nil
+}
+
+// gitConfigLineHasContinuation reports whether a physical .git/config line continues onto
+// the next physical line per Git's config parser rules:
+//   - Comment lines (`#` or `;`) and inline comments outside double quotes end at the
+//     physical newline regardless of any trailing `\`.
+//   - Line continuation applies only to value lines (after `=`) or already-continuing values.
+//   - Backslashes are escape-aware: `\\` is an escaped literal backslash (not a continuation),
+//     whereas a single unescaped trailing `\` (odd trailing count outside comments) continues.
+func gitConfigLineHasContinuation(chunk string, continuing bool, inQuotes bool) (bool, bool) {
+	scanStr := chunk
+	if !continuing {
+		trimmed := strings.TrimLeft(chunk, " \t")
+		if trimmed == "" || trimmed[0] == '#' || trimmed[0] == ';' {
+			return false, false
+		}
+		if trimmed[0] == '[' {
+			end := findSectionHeaderEnd(trimmed)
+			if end < 0 {
+				return false, false
+			}
+			rest := strings.TrimLeft(trimmed[end+1:], " \t")
+			if rest == "" || rest[0] == '#' || rest[0] == ';' {
+				return false, false
+			}
+			eq := strings.IndexByte(rest, '=')
+			if eq < 0 {
+				return false, false
+			}
+			scanStr = rest[eq+1:]
+		} else {
+			eq := strings.IndexByte(trimmed, '=')
+			if eq < 0 {
+				return false, false
+			}
+			scanStr = trimmed[eq+1:]
+		}
+		inQuotes = false
+	}
+	for i := 0; i < len(scanStr); i++ {
+		ch := scanStr[i]
+		if ch == '\\' {
+			if i+1 < len(scanStr) {
+				i++
+				continue
+			}
+			return true, inQuotes
+		}
+		if ch == '"' {
+			inQuotes = !inQuotes
+			continue
+		}
+		if !inQuotes && (ch == '#' || ch == ';') {
+			return false, false
+		}
+	}
+	return false, false
 }
 
 // parseGitSectionHeader parses both `[section "subsection"]` and legacy `[section.subsection]`

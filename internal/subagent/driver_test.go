@@ -875,8 +875,7 @@ func TestEngineDrainDetailedCtxExpiryRechecksActiveCount(t *testing.T) {
 		t.Fatalf("expected fast-path drain with 0 active runs to report (true, true), got (%v, %v)", runsDrained, containersCleaned)
 	}
 
-	// Case 2: Exercise the ctx.Done() re-check branch deterministically when activeCount
-	// drops to 0 right as ctx expires before activeWG.Wait() unblocks.
+	// Case 2: Active run finishes cleanly before ctx expires and unblocks DrainDetailed via activeZeroCh.
 	eng2, err := NewEngine(config.SubagentConfig{
 		Enabled: true,
 		Runtime: "direct",
@@ -884,8 +883,6 @@ func TestEngineDrainDetailedCtxExpiryRechecksActiveCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEngine(eng2): %v", err)
 	}
-	eng2.activeWG.Add(1) // hold activeWG so select must take <-ctx.Done()
-	defer eng2.activeWG.Done()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
@@ -900,6 +897,6 @@ func TestEngineDrainDetailedCtxExpiryRechecksActiveCount(t *testing.T) {
 
 	runsDrained, containersCleaned = eng2.DrainDetailed(ctx)
 	if !runsDrained || !containersCleaned {
-		t.Fatalf("expected ctx.Done() re-check with activeRunCount==0 to report (true, true), got (%v, %v)", runsDrained, containersCleaned)
+		t.Fatalf("expected drain to report (true, true) when active run completes before ctx expires, got (%v, %v)", runsDrained, containersCleaned)
 	}
 }

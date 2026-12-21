@@ -149,10 +149,10 @@ type Manager struct {
 	shuttingDown           bool
 	shutdownCtx            context.Context
 	shutdownCancel         context.CancelFunc
-	syncWG                 sync.WaitGroup
-	pendingBGWG            sync.WaitGroup
-	bgWG                   sync.WaitGroup
-	notifyWG               sync.WaitGroup
+	syncWG                 drainCounter
+	pendingBGWG            drainCounter
+	bgWG                   drainCounter
+	notifyWG               drainCounter
 	seq                    atomic.Uint64
 	cleanupExecHook        func(repoRoot, execID string)
 }

@@ -865,6 +865,11 @@ func (m *Manager) fetchPRMetadata(ctx context.Context, project, resolvedDir, pla
 	if res.ExitCode != 0 {
 		return "", "", "", fmt.Errorf("%s fetch PR #%d metadata failed (exit %d): %s", cli, prNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
+	if res.Truncated {
+		//Why: Fail closed when PR metadata exceeds inline output cap so pr_merge cannot evaluate
+		// truncated JSON or partial PR text against issue-closure and exempt-branch gates.
+		return "", "", "", fmt.Errorf("%s fetch PR #%d metadata output was truncated; refusing to evaluate incomplete PR metadata", cli, prNumber)
+	}
 	var payload struct {
 		Title       string          `json:"title"`
 		Body        string          `json:"body"`
@@ -872,30 +877,32 @@ func (m *Manager) fetchPRMetadata(ctx context.Context, project, resolvedDir, pla
 		HeadRefName string          `json:"headRefName"`
 		Head        json.RawMessage `json:"head"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Output)), &payload); err == nil {
-		body := payload.Body
-		if body == "" {
-			body = payload.Description
-		}
-		headBranch := strings.TrimSpace(payload.HeadRefName)
-		if headBranch == "" && len(payload.Head) > 0 {
-			var headStr string
-			if err := json.Unmarshal(payload.Head, &headStr); err == nil {
-				headBranch = strings.TrimSpace(headStr)
-			} else {
-				var headObj struct {
-					Ref  string `json:"ref"`
-					Name string `json:"name"`
-				}
-				if err := json.Unmarshal(payload.Head, &headObj); err == nil {
-					headBranch = strings.TrimSpace(headObj.Ref)
-					if headBranch == "" {
-						headBranch = strings.TrimSpace(headObj.Name)
-					}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Output)), &payload); err != nil {
+		//Why: Fail closed on unparseable CLI output instead of falling back to raw text as the PR body,
+		// preventing CLI warning noise or malformed payloads from bypassing exempt-branch or issue-linkage checks.
+		return "", "", "", fmt.Errorf("%s fetch PR #%d metadata returned invalid JSON: %w", cli, prNumber, err)
+	}
+	body := payload.Body
+	if body == "" {
+		body = payload.Description
+	}
+	headBranch := strings.TrimSpace(payload.HeadRefName)
+	if headBranch == "" && len(payload.Head) > 0 {
+		var headStr string
+		if err := json.Unmarshal(payload.Head, &headStr); err == nil {
+			headBranch = strings.TrimSpace(headStr)
+		} else {
+			var headObj struct {
+				Ref  string `json:"ref"`
+				Name string `json:"name"`
+			}
+			if err := json.Unmarshal(payload.Head, &headObj); err == nil {
+				headBranch = strings.TrimSpace(headObj.Ref)
+				if headBranch == "" {
+					headBranch = strings.TrimSpace(headObj.Name)
 				}
 			}
 		}
-		return payload.Title, body, headBranch, nil
 	}
-	return "", res.Output, "", nil
+	return payload.Title, body, headBranch, nil
 }

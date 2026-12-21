@@ -117,7 +117,7 @@ type Engine struct {
 	activeSeq     uint64
 	activeCount   int
 	activeCancels map[uint64]context.CancelFunc
-	activeWG      sync.WaitGroup
+	activeZeroCh  chan struct{}
 }
 
 // NewEngine initializes the sideloaded subagent engine from config.
@@ -500,7 +500,6 @@ func (e *Engine) registerActiveRun(cancel context.CancelFunc) (func(), error) {
 		e.activeCancels[id] = cancel
 	}
 	e.activeCount++
-	e.activeWG.Add(1)
 	e.activeMu.Unlock()
 
 	var releaseOnce sync.Once
@@ -510,9 +509,12 @@ func (e *Engine) registerActiveRun(cancel context.CancelFunc) (func(), error) {
 			delete(e.activeCancels, id)
 			if e.activeCount > 0 {
 				e.activeCount--
+				if e.activeCount == 0 && e.activeZeroCh != nil {
+					close(e.activeZeroCh)
+					e.activeZeroCh = nil
+				}
 			}
 			e.activeMu.Unlock()
-			e.activeWG.Done()
 		})
 	}
 	return release, nil
@@ -536,7 +538,7 @@ func (e *Engine) Name() string {
 }
 
 // BeginShutdown atomically seals the engine against new runs so subsequent Drain calls
-// cannot race activeWG.Add(1) against activeWG.Wait().
+// cannot race new registrations against activeZeroCh drain signaling.
 func (e *Engine) BeginShutdown() {
 	if e == nil {
 		return
@@ -578,17 +580,23 @@ func (e *Engine) DrainDetailed(ctx context.Context) (runsDrained, containersClea
 	e.BeginShutdown()
 	e.CancelActiveRuns()
 
-	if e.activeRunCount() == 0 {
+	//Why: Wait directly on activeZeroCh under activeMu instead of spawning an
+	// activeWG.Wait() goroutine that would leak if ctx expires before runs exit.
+	e.activeMu.Lock()
+	var zeroCh chan struct{}
+	if e.activeCount == 0 {
 		runsDrained = true
 	} else {
-		done := make(chan struct{})
-		go func() {
-			e.activeWG.Wait()
-			close(done)
-		}()
+		if e.activeZeroCh == nil {
+			e.activeZeroCh = make(chan struct{})
+		}
+		zeroCh = e.activeZeroCh
+	}
+	e.activeMu.Unlock()
 
+	if !runsDrained {
 		select {
-		case <-done:
+		case <-zeroCh:
 			runsDrained = true
 		case <-ctx.Done():
 			//Why: Re-check activeRunCount so a run finishing at the exact instant ctx expires
