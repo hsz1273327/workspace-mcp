@@ -104,6 +104,7 @@ type BGTaskInfo struct {
 	LogPath     string       `json:"log_path,omitempty"`
 	SessionID   string       `json:"session_id,omitempty"`
 	RuntimeMode runtime.Mode `json:"runtime_mode"`
+	TotalBytes  int64        `json:"total_bytes,omitempty"`
 }
 
 // PollResult returns incremental output and updated state for a background task.
@@ -111,6 +112,7 @@ type PollResult struct {
 	Task       BGTaskInfo `json:"task"`
 	Output     string     `json:"output"`
 	NextOffset int64      `json:"next_offset"`
+	TotalBytes int64      `json:"total_bytes"`
 	Truncated  bool       `json:"truncated"`
 }
 
@@ -153,27 +155,28 @@ type Manager struct {
 }
 
 type bgTask struct {
-	info          BGTaskInfo
-	repoRoot      string
-	execID        string
-	cmd           *exec.Cmd
-	cancel        context.CancelFunc
-	buf           *lockedBuffer
-	logFile       *os.File
-	tempDir       string
-	doneCh        chan struct{}
-	customCancel  func()
-	formatSummary func([]byte) string
-	beforeReap    func()
-	onReaped      func()
-	onComplete    func(BGStatus)
-	flushFn       func()
-	mu            sync.Mutex
-	pgPin         *procutil.ProcessGroupPin
-	killRequested bool
-	leaderExited  bool
-	reaped        bool
-	trackedInBGWG bool
+	info            BGTaskInfo
+	repoRoot        string
+	execID          string
+	cmd             *exec.Cmd
+	cancel          context.CancelFunc
+	buf             *lockedBuffer
+	logFile         *os.File
+	tempDir         string
+	doneCh          chan struct{}
+	customCancel    func()
+	formatSummary   func([]byte) string
+	beforeReap      func()
+	onReaped        func()
+	onComplete      func(BGStatus)
+	flushFn         func()
+	mu              sync.Mutex
+	pgPin           *procutil.ProcessGroupPin
+	renderedSummary string
+	killRequested   bool
+	leaderExited    bool
+	reaped          bool
+	trackedInBGWG   bool
 }
 
 // lockedBuffer is a thread-safe bounded sliding-window buffer that optionally tees
@@ -389,7 +392,27 @@ func (b *lockedBuffer) Tail(maxBytes int) []byte {
 	return out
 }
 
+func (b *lockedBuffer) TailWithTotal(maxBytes int) ([]byte, int64, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	total := b.baseOffset + int64(len(b.data))
+	if maxBytes <= 0 || len(b.data) <= maxBytes {
+		out := make([]byte, len(b.data))
+		copy(out, b.data)
+		return out, total, total > int64(len(out))
+	}
+	tail := b.data[len(b.data)-maxBytes:]
+	out := make([]byte, len(tail))
+	copy(out, tail)
+	return out, total, total > int64(len(out))
+}
+
 func (b *lockedBuffer) Slice(offset int64, maxBytes int) ([]byte, int64, bool) {
+	cp, nextOffset, _, truncated := b.SliceWithTotal(offset, maxBytes)
+	return cp, nextOffset, truncated
+}
+
+func (b *lockedBuffer) SliceWithTotal(offset int64, maxBytes int) ([]byte, int64, int64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	total := b.baseOffset + int64(len(b.data))
@@ -399,7 +422,7 @@ func (b *lockedBuffer) Slice(offset int64, maxBytes int) ([]byte, int64, bool) {
 		truncated = true
 	}
 	if offset >= total {
-		return nil, total, truncated
+		return nil, total, total, truncated
 	}
 	rel := int(offset - b.baseOffset)
 	avail := b.data[rel:]
@@ -409,7 +432,7 @@ func (b *lockedBuffer) Slice(offset int64, maxBytes int) ([]byte, int64, bool) {
 	}
 	cp := make([]byte, len(avail))
 	copy(cp, avail)
-	return cp, offset + int64(len(cp)), truncated
+	return cp, offset + int64(len(cp)), total, truncated
 }
 
 // NewManager creates a task Manager.
@@ -1649,6 +1672,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 
 	outputTail := string(bt.buf.Tail(notifyTailBytes))
 	var trustedSessionID string
+	var renderedSummary string
 	if bt.formatSummary != nil {
 		rawOut := bt.buf.Bytes()
 		if bt.buf.Truncated() && logPath != "" {
@@ -1662,6 +1686,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		}
 		if summary := strings.TrimSpace(bt.formatSummary(rawOut)); summary != "" {
 			trustedSessionID = extractTrustedSummarySessionID(summary)
+			renderedSummary = summary
 			// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
 			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
 			bt.buf.Flush()
@@ -1683,6 +1708,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	bt.info.Status = finalStatus
 	if trustedSessionID != "" {
 		bt.info.SessionID = trustedSessionID
+	}
+	if renderedSummary != "" {
+		bt.renderedSummary = renderedSummary
 	}
 	snap := bt.info
 	bt.mu.Unlock()
@@ -1906,20 +1934,7 @@ func (m *Manager) PollBGAuthorized(id string, offset int64, maxBytes int, author
 }
 
 func (m *Manager) pollBGTask(bt *bgTask, offset int64, maxBytes int) *PollResult {
-	if m.router != nil {
-		m.router.TouchDevContainerIfTracked(bt.repoRoot)
-	}
-
-	if maxBytes <= 0 {
-		maxBytes = 32768
-	}
-	chunk, nextOffset, truncated := bt.buf.Slice(offset, maxBytes)
-	return &PollResult{
-		Task:       bt.snapshot(),
-		Output:     string(chunk),
-		NextOffset: nextOffset,
-		Truncated:  truncated,
-	}
+	return m.pollBGTaskWithOptions(bt, offset, maxBytes, WaitBGOptions{})
 }
 
 // WaitProgressEvent describes a periodic heartbeat emitted while WaitBGWithOptions is blocking.
@@ -1973,7 +1988,10 @@ type WaitBGOptions struct {
 	OnProgress func(context.Context, WaitProgressEvent)
 	// Authorize, when non-nil, is invoked with the resolved task's canonical project ID
 	// before blocking or returning output, preventing ID-lookup TOCTOU races.
-	Authorize func(project string) error
+	Authorize  func(project string) error
+	TailBytes  int          // optional: read last N bytes instead of forward offset pagination
+	OutputMode BGOutputMode // optional: ""/"default" or "summary"/"rendered"
+	RawOutput  bool         // optional: preserve raw tail bytes without UTF-8 boundary trimming
 }
 
 // WaitBG blocks until the background task finishes, waitTimeout elapses, or ctx is cancelled,
@@ -1987,6 +2005,11 @@ func (m *Manager) WaitBG(ctx context.Context, id string, offset int64, maxBytes 
 // ctx is cancelled, optionally invoking OnProgress on a periodic heartbeat while waiting.
 // Reaching the wait timeout always returns a normal incremental PollResult without error.
 func (m *Manager) WaitBGWithOptions(ctx context.Context, id string, offset int64, maxBytes int, opts WaitBGOptions) (*PollResult, error) {
+	mode, err := validateBGReadOptions(offset, opts.TailBytes, opts.OutputMode)
+	if err != nil {
+		return nil, err
+	}
+	opts.OutputMode = mode
 	bt, err := m.lookupBGTask(id, opts.Authorize)
 	if err != nil {
 		return nil, err
@@ -2072,7 +2095,7 @@ waitLoop:
 
 	// Read directly from the held task reference so WaitBG never fails with "not found"
 	// if the finished task was pruned from m.tasks before doneCh closed.
-	return m.pollBGTask(bt, offset, maxBytes), nil
+	return m.pollBGTaskWithOptions(bt, offset, maxBytes, opts), nil
 }
 
 // KillBG terminates a background task and its entire process group.
@@ -2145,6 +2168,10 @@ func (m *Manager) ListBG() []BGTaskInfo {
 }
 
 func (bt *bgTask) snapshot() BGTaskInfo {
+	var total int64
+	if bt.buf != nil {
+		total = bt.buf.TotalLen()
+	}
 	bt.mu.Lock()
 	defer bt.mu.Unlock()
 	cp := bt.info
@@ -2152,6 +2179,7 @@ func (bt *bgTask) snapshot() BGTaskInfo {
 		t := *bt.info.FinishedAt
 		cp.FinishedAt = &t
 	}
+	cp.TotalBytes = total
 	return cp
 }
 
@@ -2239,16 +2267,18 @@ func (m *Manager) TailBGAuthorized(id string, maxBytes int, authorize func(proje
 			return nil, err
 		}
 	}
-	tail := bt.buf.Tail(maxBytes)
+	tail, total, truncated := bt.buf.TailWithTotal(maxBytes)
 	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
 		tail = tail[1:]
 	}
-	total := bt.buf.TotalLen()
+	snap := bt.snapshot()
+	snap.TotalBytes = total
 	return &PollResult{
-		Task:       bt.snapshot(),
+		Task:       snap,
 		Output:     security.CleanTerminalOutput(string(tail)),
 		NextOffset: total,
-		Truncated:  total > int64(len(tail)),
+		TotalBytes: total,
+		Truncated:  truncated,
 	}, nil
 }
 

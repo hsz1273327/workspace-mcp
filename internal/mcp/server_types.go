@@ -226,6 +226,8 @@ type BGTaskInput struct {
 	ID             string `json:"id,omitempty" jsonschema:"Background task ID returned by start_bg, git_workflow(action=clone|fetch|pull, background=true), devcontainer_control(background=true), review_code, or dispatch_subagent (required for action=wait and action=kill)"`
 	Offset         int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from (for action=wait)"`
 	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768, for action=wait)"`
+	TailBytes      int    `json:"tail_bytes,omitempty" jsonschema:"Read the last N bytes from the end of the task output instead of forward pagination from offset (for action=wait; mutually exclusive with offset > 0)"`
+	OutputMode     string `json:"output_mode,omitempty" jsonschema:"Output formatting mode for action=wait: default (incremental or tail output) or summary/rendered (compact rendered summary for review and subagent tasks stripping thinking_delta JSONL noise)"`
 	WaitTimeoutSec *int   `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion (for action=wait): 0 for immediate non-blocking poll, omitted uses server default (default 25s), clamped to server/per-client max_bg_wait_timeout (default 60s)"`
 	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false, for action=wait; set true for offset-consistent streaming when ANSI/CR sequences may span chunk boundaries)"`
 }
