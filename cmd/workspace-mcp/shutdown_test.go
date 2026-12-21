@@ -288,3 +288,56 @@ func TestShutdownOrchestratorSetHTTPServerSealsBeforeCancelAndDrains(t *testing.
 	}
 	<-serveDone
 }
+
+func TestShutdownOrchestratorDefaultTaskDrainTimeoutAndContextBound(t *testing.T) {
+	orch := NewShutdownOrchestrator(newDiscardLogger())
+	if orch.TaskDrainTimeout != 30*time.Second {
+		t.Fatalf("default TaskDrainTimeout = %v, want 30s", orch.TaskDrainTimeout)
+	}
+
+	// Parent context deadline must bound slow drain hooks and retain RequireDrained resources.
+	orchBounded := NewShutdownOrchestrator(newDiscardLogger())
+	orchBounded.SetTaskDrainer(func(ctx context.Context) bool {
+		<-ctx.Done()
+		return false
+	})
+	orchBounded.SetSubagentDrainer(func(_ context.Context) (bool, bool) { return true, true })
+	var credsClosed atomic.Bool
+	orchBounded.RegisterResource(SharedResource{
+		Name:           "control_credentials",
+		RequireDrained: true,
+		Close:          func() { credsClosed.Store(true) },
+	})
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res := orchBounded.ShutdownContext(parentCtx)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("ShutdownContext ignored parent deadline and ran for %v", elapsed)
+	}
+	if res.TasksDrained || res.AllProcessesDrained {
+		t.Fatalf("expected bounded drain failure, got %+v", res)
+	}
+	if credsClosed.Load() {
+		t.Fatal("expected control_credentials to be retained when parent context expired during drain")
+	}
+
+	// Healthy drain hook completing within budget closes RequireDrained resources.
+	orchOK := NewShutdownOrchestrator(newDiscardLogger())
+	orchOK.SetTaskDrainer(func(_ context.Context) bool {
+		time.Sleep(50 * time.Millisecond)
+		return true
+	})
+	orchOK.SetSubagentDrainer(func(_ context.Context) (bool, bool) { return true, true })
+	var okCredsClosed atomic.Bool
+	orchOK.RegisterResource(SharedResource{
+		Name:           "control_credentials",
+		RequireDrained: true,
+		Close:          func() { okCredsClosed.Store(true) },
+	})
+	resOK := orchOK.ShutdownContext(context.Background())
+	if !resOK.TasksDrained || !resOK.AllProcessesDrained || !okCredsClosed.Load() {
+		t.Fatalf("expected clean drain and credential cleanup, got res=%+v closed=%v", resOK, okCredsClosed.Load())
+	}
+}

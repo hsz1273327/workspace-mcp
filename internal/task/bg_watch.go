@@ -160,7 +160,7 @@ func (bt *bgTask) signalKill() {
 	//Why: Linux pidfd_open does not reserve numeric PID/PGID after cmd.Wait() reaps
 	// the leader, so raw -pid signaling must strictly gate on !bt.reaped.
 	if !bt.reaped {
-		procutil.KillProcessGroupOrProcess(bt.cmd, syscall.SIGKILL)
+		procutil.KillProcessGroupOrProcessGuarded(bt.cmd, syscall.SIGKILL, procutil.OSProcessKillSafeAfterReap())
 		signaled = true
 	}
 	bt.mu.Unlock()

@@ -5,6 +5,7 @@ package procutil
 import (
 	"context"
 	"os/exec"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -40,5 +41,42 @@ func TestWaitWithContextCancelsLiveProcessWhenUnpinnedAndWaitBeforeReapFailsOnUn
 	}
 	if elapsed > 3*time.Second {
 		t.Fatalf("WaitWithContext hung for %v instead of canceling live process", elapsed)
+	}
+}
+
+func TestWaitWithContextSkipsProcessKillFallbackWhenUnsafeAfterReap(t *testing.T) {
+	origPin := pinProcessGroupInWaitFn
+	origWait := waitBeforeReapInWaitFn
+	origSafe := osProcessKillSafeAfterReapFn
+	origFallback := processKillFallbackFn
+	defer func() {
+		pinProcessGroupInWaitFn = origPin
+		waitBeforeReapInWaitFn = origWait
+		osProcessKillSafeAfterReapFn = origSafe
+		processKillFallbackFn = origFallback
+	}()
+
+	var fallbackCalls atomic.Int32
+	pinProcessGroupInWaitFn = func(_ *exec.Cmd) *ProcessGroupPin { return nil }
+	waitBeforeReapInWaitFn = func(_ *exec.Cmd) bool { return false }
+	osProcessKillSafeAfterReapFn = func() bool { return false }
+	processKillFallbackFn = func(_ *exec.Cmd) error {
+		fallbackCalls.Add(1)
+		return nil
+	}
+
+	// Deliberately omit ConfigureManagedProcessGroup so cmd.Process.Pid is NOT a PGID
+	// leader and Kill(-pid, SIGKILL) returns ESRCH, exercising the fallback decision.
+	cmd := exec.Command("sh", "-c", "sleep 0.2")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	_, _ = WaitWithContext(ctx, cmd, nil, nil)
+	if got := fallbackCalls.Load(); got != 0 {
+		t.Fatalf("processKillFallbackFn called %d times on unsafe post-reap OS, want 0", got)
 	}
 }

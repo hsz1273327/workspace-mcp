@@ -228,16 +228,17 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 			default:
 				canceled = true
 				if cmd != nil {
-					//Why: DoIfNotReaped allows signaling while !reaped OR while the pidfd pin
-					// is active (preventing PID/PGID reuse even during WaitDelay). If blocked
-					// after WaitBeforeReap confirmed leader exit, never call cmd.Process.Kill()
-					// because on Darwin/BSD (Go wait_unimp.go) concurrent Wait4 can reap and
-					// recycle the PID before os.Process marks statusDone. Only fall back to
-					// cmd.Process.Kill() when WaitBeforeReap did not observe exit AND the OS
-					// guarantees race-free os.Process.Kill (Windows HANDLE / Linux waitid).
+					//Why: DoIfNotReaped gates raw -pid signaling strictly on !reaped. If
+					// WaitBeforeReap failed on a platform without race-free post-reap
+					// os.Process.Kill (e.g. Darwin/BSD), use group-only signaling inside
+					// DoIfNotReaped so an ESRCH fallback cannot signal a recycled PID. Only
+					// fall back to cmd.Process.Kill() when WaitBeforeReap did not observe
+					// leader exit AND the OS guarantees race-free os.Process.Kill (Windows
+					// HANDLE / Linux waitid).
+					safeFallback := osProcessKillSafeAfterReapFn()
 					if !reaped.DoIfNotReaped(func() {
-						KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
-					}) && !leaderExited.Load() && osProcessKillSafeAfterReapFn() && cmd.Process != nil {
+						KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, safeFallback)
+					}) && !leaderExited.Load() && safeFallback && cmd.Process != nil {
 						_ = processKillFallbackFn(cmd)
 					}
 				}
@@ -267,14 +268,25 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 // own process group), falls back to cmd.Process.Kill while the caller's guard
 // still guarantees the leader PID cannot have been recycled.
 func KillProcessGroupOrProcess(cmd *exec.Cmd, sig syscall.Signal) {
+	KillProcessGroupOrProcessGuarded(cmd, sig, true)
+}
+
+// KillProcessGroupOrProcessGuarded signals cmd's managed process group and, only when
+// allowProcessFallback is true, falls back to cmd.Process.Kill/Signal if group signaling
+// fails (excluding EINVAL).
+// Why: On platforms where WaitBeforeReap fails and OSProcessKillSafeAfterReap() is false,
+// callers leave ReapGuard unmarked until cmd.Wait() returns; an unconditional positive-PID
+// fallback on ESRCH would defeat the caller's post-reap safety guard and could signal a
+// recycled PID.
+func KillProcessGroupOrProcessGuarded(cmd *exec.Cmd, sig syscall.Signal, allowProcessFallback bool) {
 	//Why: Preserve KillProcessGroup's fail-closed sig<=0 invariant so passing
 	// an invalid/probe signal (e.g. 0) never falls through to cmd.Process.Kill().
 	if cmd == nil || sig <= 0 {
 		return
 	}
-	if err := KillProcessGroup(cmd, sig); err != nil && !errors.Is(err, syscall.EINVAL) && cmd.Process != nil {
+	if err := KillProcessGroup(cmd, sig); err != nil && !errors.Is(err, syscall.EINVAL) && allowProcessFallback && cmd.Process != nil {
 		if sig == syscall.SIGKILL {
-			_ = cmd.Process.Kill()
+			_ = processKillFallbackFn(cmd)
 		} else {
 			_ = cmd.Process.Signal(sig)
 		}

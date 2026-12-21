@@ -241,22 +241,50 @@ func parseCommaFields(spec string) (map[string]string, []string, error) {
 	return fields, parts, nil
 }
 
+func hasWindowsDrivePrefix(s string) bool {
+	if len(s) < 2 || s[1] != ':' {
+		return false
+	}
+	c := s[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// splitVolumeSpec splits a Docker short-syntax volume/mount spec ("source:target[:opts]")
+// into its source component and the byte index of the source/target separator colon.
+// Why: Splitting blindly on the first ':' misparses Windows drive-letter bind mounts
+// such as "C:\outside:/mnt" as named volume "C", bypassing host-path containment checks.
+func splitVolumeSpec(trimmed string) (source string, sepIdx int, ok bool) {
+	if trimmed == "" {
+		return "", -1, false
+	}
+	searchFrom := 0
+	if hasWindowsDrivePrefix(trimmed) {
+		searchFrom = 2
+	}
+	relIdx := strings.IndexByte(trimmed[searchFrom:], ':')
+	if relIdx < 0 {
+		if hasWindowsDrivePrefix(trimmed) {
+			return trimmed, -1, true
+		}
+		return "", -1, false
+	}
+	sepIdx = searchFrom + relIdx
+	return strings.TrimSpace(trimmed[:sepIdx]), sepIdx, true
+}
+
 func volumeSource(spec string) string {
 	trimmed := strings.TrimSpace(spec)
-	if trimmed == "" {
-		return ""
-	}
-	parts := strings.Split(trimmed, ":")
-	if len(parts) < 2 {
-		return ""
-	}
-	return strings.TrimSpace(parts[0])
+	source, _, _ := splitVolumeSpec(trimmed)
+	return source
 }
 
 func isHostPathLike(source string) bool {
 	s := strings.TrimSpace(source)
 	if s == "" {
 		return false
+	}
+	if hasWindowsDrivePrefix(s) || strings.HasPrefix(s, `\\`) {
+		return true
 	}
 	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") {
 		return true
@@ -342,6 +370,12 @@ func resolveMountHostPath(source, workspaceFolder string) (string, error) {
 			return "", err
 		}
 		s = filepath.Join(home, strings.TrimPrefix(s, "~"))
+	}
+	//Why: On non-Windows hosts (and for Windows drive-relative paths like "C:foo"),
+	// filepath.IsAbs returns false for Windows drive/UNC paths; reject them fail-closed
+	// before filepath.Join(workspaceFolder, s) can misclassify them as workspace-relative.
+	if (hasWindowsDrivePrefix(s) || strings.HasPrefix(s, `\\`)) && !filepath.IsAbs(s) {
+		return "", errors.New("windows drive or UNC host paths are not allowed")
 	}
 	if !filepath.IsAbs(s) {
 		s = filepath.Join(workspaceFolder, s)
@@ -578,11 +612,10 @@ func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool) {
 
 func rebaseVolumeSpec(spec, workspaceFolder string) (string, bool) {
 	trimmed := strings.TrimSpace(spec)
-	colon := strings.IndexByte(trimmed, ':')
-	if colon <= 0 {
+	source, colon, ok := splitVolumeSpec(trimmed)
+	if !ok || colon <= 0 {
 		return spec, false
 	}
-	source := strings.TrimSpace(trimmed[:colon])
 	if !isHostPathLike(source) || !isRelativeMountHostSource(source) {
 		return spec, false
 	}

@@ -450,12 +450,11 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				return nil
 			})
 			if killErr != nil {
-				if errors.Is(killErr, errAccessDenied) {
-					writeJSONError(w, http.StatusForbidden, errAccessDenied.Error())
-					return
-				}
-				if strings.Contains(strings.ToLower(killErr.Error()), "not found") {
-					writeJSONError(w, http.StatusNotFound, killErr.Error())
+				//Why: Return uniform 404 for both out-of-scope and nonexistent tasks
+				// (matching GET /tasks/api/<id>) so project-restricted write clients
+				// cannot probe whether arbitrary sequential task IDs exist.
+				if errors.Is(killErr, errAccessDenied) || strings.Contains(strings.ToLower(killErr.Error()), "not found") {
+					writeJSONError(w, http.StatusNotFound, "task not found")
 					return
 				}
 				writeJSONError(w, http.StatusInternalServerError, killErr.Error())

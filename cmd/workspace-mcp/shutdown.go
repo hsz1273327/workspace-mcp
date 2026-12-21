@@ -9,8 +9,11 @@ import (
 )
 
 const (
-	defaultHTTPDrainTimeout     = 10 * time.Second
-	defaultTaskDrainTimeout     = 4 * time.Second
+	defaultHTTPDrainTimeout = 10 * time.Second
+	//Why: Background task OnComplete hooks (such as PreparedReview.Cleanup's 15s
+	// git worktree remove or role-policy rollback snapshots) can legitimately take
+	// longer than 4s; align with subagent drain so healthy cleanups finish before exit.
+	defaultTaskDrainTimeout     = 30 * time.Second
 	defaultSubagentDrainTimeout = 30 * time.Second
 )
 
@@ -170,16 +173,25 @@ func (o *ShutdownOrchestrator) RegisterResource(res SharedResource) {
 
 // Shutdown executes all 4 shutdown phases exactly once and returns the aggregated result.
 func (o *ShutdownOrchestrator) Shutdown() ShutdownResult {
+	return o.ShutdownContext(context.Background())
+}
+
+// ShutdownContext executes all 4 shutdown phases once under the caller-supplied parent
+// context (bounding Phase 1/3 drain timeouts) and returns the aggregated result.
+func (o *ShutdownOrchestrator) ShutdownContext(ctx context.Context) ShutdownResult {
 	if o == nil {
 		return ShutdownResult{TasksDrained: true, SubagentRunsDrained: true, ContainersCleaned: true, AllProcessesDrained: true}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	o.once.Do(func() {
-		o.result = o.runShutdown()
+		o.result = o.runShutdown(ctx)
 	})
 	return o.result
 }
 
-func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
+func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownResult {
 	o.mu.Lock()
 	stopFns := append([]func(){}, o.stopAccepting...)
 	cancelFns := append([]func(){}, o.cancelActive...)
@@ -224,7 +236,7 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 		httpFinished bool
 	)
 	if httpFn != nil {
-		httpCtx, httpCancel := context.WithTimeout(context.Background(), httpTimeout)
+		httpCtx, httpCancel := context.WithTimeout(parentCtx, httpTimeout)
 		defer httpCancel()
 		httpDone = make(chan error, 1)
 		//Why: Start HTTP shutdown asynchronously in Phase 1 so listeners stop accepting
@@ -278,7 +290,7 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 		drainWG.Add(1)
 		go func() {
 			defer drainWG.Done()
-			taskCtx, taskCancel := context.WithTimeout(context.Background(), taskTimeout)
+			taskCtx, taskCancel := context.WithTimeout(parentCtx, taskTimeout)
 			defer taskCancel()
 			res.TasksDrained = taskDrainFn(taskCtx)
 		}()
@@ -287,7 +299,7 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 		drainWG.Add(1)
 		go func() {
 			defer drainWG.Done()
-			subCtx, subCancel := context.WithTimeout(context.Background(), subagentTimeout)
+			subCtx, subCancel := context.WithTimeout(parentCtx, subagentTimeout)
 			defer subCancel()
 			runsDrained, containersCleaned := subagentDrainFn(subCtx)
 			res.SubagentRunsDrained = runsDrained

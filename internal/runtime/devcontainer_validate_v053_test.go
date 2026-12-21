@@ -82,3 +82,96 @@ func TestValidateMountsRejectsNonStringFieldsAndVolumeOpts(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMountsRejectsWindowsDriveLetterAndUNCShortSyntax(t *testing.T) {
+	cases := []struct {
+		name      string
+		cfgJSON   string
+		wantError bool
+	}{
+		{
+			name: "runArgs -v Windows drive backslash",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "C:\\outside:/mnt"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "runArgs compact -vC: Windows drive",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-vC:\\outside:/mnt"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "runArgs --volume= Windows drive",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["--volume=C:\\outside:/mnt"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "runArgs -v Windows drive forward slash",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "C:/outside:/mnt"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "runArgs -v Windows drive-relative path",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "C:outside:/mnt"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "runArgs -v Windows UNC path",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "\\\\server\\share:/mnt"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "mounts short-syntax Windows drive",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"mounts": ["C:\\outside:/mnt"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "valid named volume still allowed",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "go-mod-cache:/go/pkg/mod"]
+			}`,
+			wantError: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			dcDir := filepath.Join(ws, ".devcontainer")
+			if err := os.MkdirAll(dcDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(tc.cfgJSON), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := ValidateDevContainerConfig(ws)
+			if tc.wantError && err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !tc.wantError && err != nil {
+				t.Fatalf("expected success for %s, got: %v", tc.name, err)
+			}
+		})
+	}
+}

@@ -110,6 +110,20 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	}
 	if prep == nil || prep.Cmd == nil {
 		cancel()
+		if prep != nil {
+			if prep.CustomCancel != nil {
+				prep.CustomCancel()
+			}
+			if prep.TempDir != "" {
+				_ = os.RemoveAll(prep.TempDir)
+			}
+			if prep.CleanupPreStart != nil {
+				prep.CleanupPreStart()
+			}
+			if prep.OnComplete != nil {
+				prep.OnComplete(BGStatusFailed)
+			}
+		}
 		return nil, errors.New("background task prepare returned nil command")
 	}
 

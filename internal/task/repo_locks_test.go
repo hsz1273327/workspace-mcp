@@ -2,9 +2,11 @@ package task
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -371,5 +373,50 @@ func TestConcurrentWriterRacesReviewDowngradeAndPrepare(t *testing.T) {
 	}()
 	if _, wErr := mgr.BeginRepoWriteActivityContext(context.Background(), "github.com/org/repo"); wErr == nil {
 		t.Fatal("expected non-ReadOnly task with rev prefix to block BeginRepoWriteActivityContext")
+	}
+}
+
+func TestLaunchBGTaskNilCmdRunsPreparedCleanupHooks(t *testing.T) {
+	mgr, repoDir := newLifecycleTestManager(t)
+	defer mgr.Shutdown()
+
+	tmpDir, err := os.MkdirTemp(t.TempDir(), "nilcmd-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+
+	var customCancelCalled, cleanupPreStartCalled, onCompleteCalled atomic.Int32
+	var completedStatus BGStatus
+
+	_, launchErr := mgr.launchBGTask(bgLaunchSpec{
+		IDPrefix:     "bg",
+		Kind:         BGTaskKindShell,
+		Project:      "github.com/org/repo",
+		RepoRoot:     repoDir,
+		WorkDir:      repoDir,
+		CommandLabel: "nil-cmd-cleanup-test",
+		Timeout:      5 * time.Second,
+		Prepare: func(_ context.Context, _, _ string) (*bgPreparedCmd, error) {
+			return &bgPreparedCmd{
+				Cmd:             nil,
+				TempDir:         tmpDir,
+				CustomCancel:    func() { customCancelCalled.Add(1) },
+				CleanupPreStart: func() { cleanupPreStartCalled.Add(1) },
+				OnComplete: func(status BGStatus) {
+					completedStatus = status
+					onCompleteCalled.Add(1)
+				},
+			}, nil
+		},
+	})
+	if launchErr == nil {
+		t.Fatal("expected error when Prepare returns nil Cmd")
+	}
+	if customCancelCalled.Load() != 1 || cleanupPreStartCalled.Load() != 1 || onCompleteCalled.Load() != 1 || completedStatus != BGStatusFailed {
+		t.Fatalf("cleanup hooks not invoked properly: customCancel=%d cleanupPreStart=%d onComplete=%d status=%q",
+			customCancelCalled.Load(), cleanupPreStartCalled.Load(), onCompleteCalled.Load(), completedStatus)
+	}
+	if _, statErr := os.Stat(tmpDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected TempDir %s to be removed, statErr=%v", tmpDir, statErr)
 	}
 }
