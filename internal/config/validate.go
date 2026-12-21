@@ -251,7 +251,7 @@ func validateNotificationFilter(n NotificationsConfig) error {
 		switch strings.ToLower(strings.TrimSpace(kind)) {
 		case "shell", "clone", "git", "devcontainer", "review", "subagent", "external":
 		default:
-			return fmt.Errorf("invalid notifications.always_notify_kinds entry %q", kind)
+			return fmt.Errorf("invalid notifications.always_notify_kinds entry %q (allowed: shell, clone, git, devcontainer, review, subagent, external)", kind)
 		}
 	}
 	return nil

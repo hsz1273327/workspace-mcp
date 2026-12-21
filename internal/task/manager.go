@@ -1739,24 +1739,10 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	m.pruneFinishedLocked()
 	m.mu.Unlock()
 
-	close(bt.doneCh)
-	if m.router != nil {
-		m.router.TouchDevContainerIfTracked(bt.repoRoot)
-	}
-
-	slog.Debug("background task finished",
-		"task_id", snap.ID,
-		"project", snap.Project,
-		"runtime_mode", snap.RuntimeMode,
-		"repo_root", bt.repoRoot,
-		"work_dir", snap.WorkDir,
-		"status", snap.Status,
-		"exit_code", snap.ExitCode,
-		"timed_out", timedOut,
-		"duration_ms", now.Sub(snap.StartedAt).Milliseconds(),
-	)
-
 	duration := now.Sub(snap.StartedAt)
+	//Why: Evaluate policy and enqueue dispatchNotification (which increments m.notifyWG)
+	// BEFORE closing bt.doneCh so WaitBG/Drain callers observing task completion never
+	// race m.notifyWG.Wait() against a concurrent m.notifyWG.Add(1).
 	if m.notifyPolicy.shouldNotify(snap.Kind, duration, bt.notifyOverride) {
 		m.dispatchNotification(notify.TaskCompletionEvent{
 			TaskID:     snap.ID,
@@ -1778,6 +1764,23 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			"duration_ms", duration.Milliseconds(),
 		)
 	}
+
+	close(bt.doneCh)
+	if m.router != nil {
+		m.router.TouchDevContainerIfTracked(bt.repoRoot)
+	}
+
+	slog.Debug("background task finished",
+		"task_id", snap.ID,
+		"project", snap.Project,
+		"runtime_mode", snap.RuntimeMode,
+		"repo_root", bt.repoRoot,
+		"work_dir", snap.WorkDir,
+		"status", snap.Status,
+		"exit_code", snap.ExitCode,
+		"timed_out", timedOut,
+		"duration_ms", duration.Milliseconds(),
+	)
 }
 
 // pruneFinishedLocked evicts the oldest completed/failed/killed/timed-out tasks when

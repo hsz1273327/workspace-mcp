@@ -218,7 +218,7 @@ type StartBGInput struct {
 	WorkDir    string `json:"work_dir" jsonschema:"Working directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>/..."`
 	Command    string `json:"command" jsonschema:"Shell command to run in the background"`
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Optional maximum lifetime in seconds"`
-	Notify     *bool  `json:"notify,omitempty" jsonschema:"Optional per-task completion notification override: true forces notification even for short-lived tasks, false suppresses notifications, omitted uses server notification filter policy (default: always notify review/subagent; notify bg/shell tasks only when duration >= min_bg_duration)"`
+	Notify     *bool  `json:"notify,omitempty" jsonschema:"Optional per-task completion notification override: true forces notification even for short-lived tasks, false suppresses notifications, omitted uses server notification filter policy (default: always notify review/subagent/clone/git/devcontainer; notify bg/shell tasks only when duration >= min_bg_duration [30s])"`
 }
 
 // BGTaskInput is the input schema for bg_task.

@@ -11,7 +11,7 @@ import (
 
 func TestNotificationFilterDefaultsAndExistingConfigCompat(t *testing.T) {
 	def := Default()
-	wantKinds := []string{"review", "subagent"}
+	wantKinds := []string{"review", "subagent", "clone", "git", "devcontainer"}
 	if !reflect.DeepEqual(def.Notifications.AlwaysNotifyKinds, wantKinds) {
 		t.Fatalf("default always_notify_kinds = %v, want %v", def.Notifications.AlwaysNotifyKinds, wantKinds)
 	}
@@ -138,4 +138,34 @@ func TestNotificationFilterEnvOverrides(t *testing.T) {
 	if err := applyEnvOverrides(Default()); err == nil {
 		t.Fatal("expected error for invalid WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION")
 	}
+}
+
+func TestNotificationFilterEnvOverridesFailClosedViaLoad(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	raw := `
+server:
+  listen_addr: "127.0.0.1:8080"
+auth:
+  local_dev_bypass: true
+workspace:
+  root: "` + dir + `"
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("invalid kind via env fails Load", func(t *testing.T) {
+		t.Setenv("WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS", "review,bogus")
+		if _, err := Load(cfgPath); err == nil || !strings.Contains(err.Error(), "always_notify_kinds") {
+			t.Fatalf("expected Load to reject invalid WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS, got %v", err)
+		}
+	})
+
+	t.Run("negative duration via env fails Load", func(t *testing.T) {
+		t.Setenv("WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION", "-5s")
+		if _, err := Load(cfgPath); err == nil || !strings.Contains(err.Error(), "min_bg_duration") {
+			t.Fatalf("expected Load to reject negative WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION, got %v", err)
+		}
+	})
 }

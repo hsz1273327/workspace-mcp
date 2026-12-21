@@ -8,12 +8,31 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 func boolPtr(v bool) *bool { return &v }
+
+func TestAllBGTaskKindsAcceptedByConfigValidation(t *testing.T) {
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Notifications.AlwaysNotifyKinds = []string{
+		string(BGTaskKindShell),
+		string(BGTaskKindClone),
+		string(BGTaskKindGit),
+		string(BGTaskKindDevContainer),
+		string(BGTaskKindReview),
+		string(BGTaskKindSubagent),
+		string(BGTaskKindExternal),
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected all BGTaskKind constants to pass config validation, got: %v", err)
+	}
+}
 
 func TestCompiledNotificationPolicyShouldNotify(t *testing.T) {
 	policy := compileNotificationPolicy(NotificationPolicy{

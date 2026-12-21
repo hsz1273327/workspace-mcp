@@ -245,7 +245,7 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "start_bg",
-		Description: "Start a long-running shell command in the background inside a repository (accepts dot-free workspace alias ws_...) with its own process group and persistent log file. Use for operations expected to take >15-20s. Supports optional per-task notify (true/false) override for completion alerts. Direct invocation of gh or tea is forbidden here; use forge_workflow.",
+		Description: "Start a long-running shell command in the background inside a repository (accepts dot-free workspace alias ws_...) with its own process group and persistent log file. Use for operations expected to take >15-20s. Completion alerts for shell/bg tasks default to notifications.min_bg_duration (30s); pass notify=true to force alerts for shorter tasks or notify=false to suppress them. Direct invocation of gh or tea is forbidden here; use forge_workflow.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in StartBGInput) (*sdkmcp.CallToolResult, any, error) {
 		proj, err := deps.Workspace.ResolveProject(in.Project)
 		if err != nil {
