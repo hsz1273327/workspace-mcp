@@ -175,8 +175,8 @@ func hasHiddenPathSegment(raw string) bool {
 		if seg == "" || seg == "." || seg == ".." {
 			continue
 		}
-		//Why: Normalize trailing Windows dots/spaces so hidden names like ".env." or ".git " are caught.
-		if strings.HasPrefix(strings.TrimRight(seg, ". "), ".") {
+		//Why: Normalize trailing Windows dots/spaces consistently with security.NormalizePathSegment.
+		if strings.HasPrefix(security.NormalizePathSegment(seg), ".") {
 			return true
 		}
 		if strings.HasPrefix(seg, ".") {
@@ -210,12 +210,7 @@ func isPartialSyncFile(name string) bool {
 }
 
 func containsGitMetadataSegment(relPath string) bool {
-	for _, seg := range strings.Split(filepath.ToSlash(relPath), "/") {
-		if strings.EqualFold(seg, ".git") {
-			return true
-		}
-	}
-	return false
+	return security.HasGitMetadataSegment(relPath)
 }
 
 // createRootTempFile creates an exclusive temporary file inside an fd-pinned os.Root

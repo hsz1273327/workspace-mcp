@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
@@ -444,8 +445,10 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	cmd := exec.CommandContext(execCtx, "git", finalArgs...)
 	cmd.Dir = m.guard.Root()
 	cmd.Env = cmdEnv
+	execID := fmt.Sprintf("%s-%d", taskID, time.Now().UnixNano())
 
 	procutil.ConfigureManagedProcessGroup(cmd)
+	attachDirectTaskRunTag(cmd, execID)
 	buf := m.newSyncOutputBuffer(taskID, creds)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -461,7 +464,10 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 		return nil, fmt.Errorf("start git clone: %w", err)
 	}
 
-	waitErr, timedOut := waitForCommandContext(execCtx, cmd, nil)
+	waitErr, timedOut := waitForCommandContext(execCtx, cmd, func() {
+		procutil.KillTaggedProcesses(taskRunIDEnv, execID, syscall.SIGKILL)
+	})
+	procutil.KillTaggedProcesses(taskRunIDEnv, execID, syscall.SIGKILL)
 
 	duration := time.Since(start)
 	exitCode := procutil.ExtractExitCode(cmd, waitErr)
@@ -885,7 +891,7 @@ func parseCanonicalCloneURLWithPolicy(rawURL string, policy cloneHostPolicy) (ho
 // (consistent with security.HasGitMetadataSegment), so ".git." or ".workspace-mcp-review."
 // must be rejected alongside exact ".git" and ".workspace-mcp-review".
 func isReservedWorkspaceSegment(seg string) bool {
-	trimmed := strings.TrimRight(seg, ". ")
+	trimmed := security.NormalizePathSegment(seg)
 	return strings.EqualFold(trimmed, ".git") || strings.EqualFold(trimmed, ".workspace-mcp-review")
 }
 

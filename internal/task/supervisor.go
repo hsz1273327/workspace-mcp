@@ -16,7 +16,24 @@ import (
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
+
+const taskRunIDEnv = "WORKSPACE_MCP_TASK_RUN_ID"
+
+// attachDirectTaskRunTag injects a unique per-execution env marker on direct-mode
+// commands so procutil.KillTaggedProcesses can reap descendants that detach into a
+// new session/process group via setsid/setpgid.
+func attachDirectTaskRunTag(cmd *exec.Cmd, runTag string) {
+	if cmd == nil || strings.TrimSpace(runTag) == "" {
+		return
+	}
+	env := cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	cmd.Env = security.SetEnvPairs(env, [][2]string{{taskRunIDEnv, runTag}})
+}
 
 // bgPreparedCmd holds the command and cleanup hooks returned by a launcher's Prepare callback.
 type bgPreparedCmd struct {
@@ -253,17 +270,20 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		return nil, ctxErr
 	}
 
+	rtMode := prep.RuntimeMode
+	if rtMode == "" {
+		rtMode = runtime.ModeDirect
+	}
+	if rtMode == runtime.ModeDirect {
+		attachDirectTaskRunTag(cmd, execID)
+	}
+
 	if err := cmd.Start(); err != nil {
 		cleanupOnFailure(BGStatusFailed)
 		if prep.OnStartError != nil {
 			return nil, prep.OnStartError(cmd, err)
 		}
 		return nil, fmt.Errorf("start background command: %w", err)
-	}
-
-	rtMode := prep.RuntimeMode
-	if rtMode == "" {
-		rtMode = runtime.ModeDirect
 	}
 
 	//Why: Run CleanupPreStart (such as DevContainer override temp config cleanup) BEFORE
@@ -586,11 +606,22 @@ func abortUnregisteredBGTask(bt *bgTask) {
 		// (e.g. escaped PGID or EPERM on group) so bt.cmd.Wait() cannot hang Shutdown.
 		procutil.KillProcessGroupOrProcess(bt.cmd, syscall.SIGKILL)
 	}
+	if bt.info.RuntimeMode == runtime.ModeDirect && bt.execID != "" {
+		procutil.KillTaggedProcesses(taskRunIDEnv, bt.execID, syscall.SIGKILL)
+	}
 	if bt.customCancel != nil {
 		bt.customCancel()
 	}
+	//Why: Honor the ExternalBGSpec.BeforeReap contract strictly before cmd.Wait()
+	// so external guards (e.g. PreparedCommand) suppress raw -pid signaling before reaping.
+	if bt.beforeReap != nil {
+		bt.beforeReap()
+	}
 	if bt.cmd != nil && bt.cmd.Process != nil {
 		_ = bt.cmd.Wait()
+	}
+	if bt.info.RuntimeMode == runtime.ModeDirect && bt.execID != "" {
+		procutil.KillTaggedProcesses(taskRunIDEnv, bt.execID, syscall.SIGKILL)
 	}
 	bt.mu.Lock()
 	bt.reaped = true

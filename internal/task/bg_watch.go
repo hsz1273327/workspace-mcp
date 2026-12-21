@@ -172,6 +172,11 @@ func (bt *bgTask) signalKill() {
 	if !signaled && !leaderExited && safeFallback && bt.cmd.Process != nil {
 		_ = bt.cmd.Process.Kill()
 	}
+	if bt.info.RuntimeMode == runtime.ModeDirect && bt.execID != "" {
+		//Why: Terminate direct-mode descendants that detached via setsid/setpgid
+		// and therefore escaped process-group (-pid) signaling.
+		procutil.KillTaggedProcesses(taskRunIDEnv, bt.execID, syscall.SIGKILL)
+	}
 }
 
 func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
@@ -308,6 +313,11 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	}
 	if !cleanedUp && bt.info.RuntimeMode == runtime.ModeDevContainer {
 		m.cleanupDevContainerExec(bt.repoRoot, bt.execID)
+	}
+	if bt.info.RuntimeMode == runtime.ModeDirect && bt.execID != "" {
+		//Why: Quiesce any setsid/setpgid-detached descendants spawned by direct-mode
+		// background tasks on cancel, timeout, or normal exit.
+		procutil.KillTaggedProcesses(taskRunIDEnv, bt.execID, syscall.SIGKILL)
 	}
 
 	now := time.Now()

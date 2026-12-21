@@ -149,8 +149,9 @@ func (g *PathGuard) ProjectID(resolvedPath string) string {
 		return ""
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
-	//Why: Case-insensitive filesystems (macOS/Windows) resolve .WORKSPACE-MCP-REVIEW to the same reserved dir.
-	if len(parts) < 3 || strings.EqualFold(parts[0], reviewWorktreeDirName) {
+	//Why: Case-insensitive filesystems and Windows trailing dot/space normalization resolve
+	// variants like ".WORKSPACE-MCP-REVIEW" or ".workspace-mcp-review." to the same reserved dir.
+	if len(parts) < 3 || strings.EqualFold(NormalizePathSegment(parts[0]), reviewWorktreeDirName) {
 		return ""
 	}
 	return parts[0] + "/" + parts[1] + "/" + parts[2]
@@ -443,7 +444,7 @@ func isReviewWorktreePath(root, path string) bool {
 		return false
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
-	return len(parts) > 0 && strings.EqualFold(parts[0], reviewWorktreeDirName)
+	return len(parts) > 0 && strings.EqualFold(NormalizePathSegment(parts[0]), reviewWorktreeDirName)
 }
 
 func isWithinRoot(root, path string) bool {

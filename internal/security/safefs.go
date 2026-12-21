@@ -33,6 +33,14 @@ type SafeOpenOptions struct {
 	MaxBytes int64
 }
 
+// NormalizePathSegment strips trailing Windows-ignored dots and spaces from a single
+// path segment so reserved/skipped directory comparisons stay consistent across OSes.
+// Why: Windows silently strips trailing dots and spaces from path components, allowing
+// names like ".git." or ".workspace-mcp-review " to alias ".git" or ".workspace-mcp-review".
+func NormalizePathSegment(seg string) string {
+	return strings.TrimRight(seg, ". ")
+}
+
 // HasGitMetadataSegment reports whether rel contains a .git path segment when split
 // across both '/' and '\', matched case-insensitively and stripping trailing Windows
 // dot/space ambiguities (such as ".GIT", ".git.", or ".git ").
@@ -40,7 +48,7 @@ func HasGitMetadataSegment(rel string) bool {
 	for _, seg := range strings.FieldsFunc(rel, func(r rune) bool {
 		return r == '/' || r == '\\'
 	}) {
-		if strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
+		if strings.EqualFold(NormalizePathSegment(seg), ".git") {
 			return true
 		}
 	}

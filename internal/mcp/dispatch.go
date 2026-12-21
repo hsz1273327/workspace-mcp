@@ -300,11 +300,13 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				if bridge != nil {
 					bridge.Close()
 				}
-				if releaseScoped != nil {
-					releaseScoped()
-				}
+				//Why: Release the subagent process/temp resources BEFORE releasing the
+				// repo-scoped lock so concurrent tasks cannot observe leftover artifacts.
 				if prepCmd != nil {
 					prepCmd.Release()
+				}
+				if releaseScoped != nil {
+					releaseScoped()
 				}
 			},
 		})

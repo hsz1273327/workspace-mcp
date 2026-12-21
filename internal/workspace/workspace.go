@@ -387,13 +387,14 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 }
 
 // isSkippedRepoDirName reports whether a directory segment should be skipped during
-// workspace enumeration using case-insensitive matching so case-insensitive filesystems
-// (macOS/Windows) cannot bypass `.git` hiding via `.GIT`.
+// workspace enumeration using case-insensitive and Windows trailing-dot/space normalized
+// matching so `.GIT`, `.git.`, or `.git ` cannot bypass `.git` hiding.
 func isSkippedRepoDirName(name string) bool {
-	return strings.EqualFold(name, ".git") ||
-		strings.EqualFold(name, "node_modules") ||
-		strings.EqualFold(name, "vendor") ||
-		strings.EqualFold(name, ".venv")
+	norm := security.NormalizePathSegment(name)
+	return strings.EqualFold(norm, ".git") ||
+		strings.EqualFold(norm, "node_modules") ||
+		strings.EqualFold(norm, "vendor") ||
+		strings.EqualFold(norm, ".venv")
 }
 
 // ReadFile reads a bounded line range from a file within the workspace root.

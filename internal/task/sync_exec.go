@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
@@ -87,6 +88,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 	defer unregisterCancel()
 
 	taskID := fmt.Sprintf("cli-%d", m.seq.Add(1))
+	execID := fmt.Sprintf("%s-%d", taskID, time.Now().UnixNano())
 	slog.Debug("executing control-plane CLI",
 		"task_id", taskID,
 		"project", project,
@@ -163,6 +165,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 	cmd.Env = cmdEnv
 
 	procutil.ConfigureManagedProcessGroup(cmd)
+	attachDirectTaskRunTag(cmd, execID)
 	buf := m.newSyncOutputBuffer(taskID, creds)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -182,7 +185,10 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		return nil, fmt.Errorf("start control-plane CLI %q: %w", trimmedCLI, err)
 	}
 
-	waitErr, timedOut := waitForCommandContext(execCtx, cmd, nil)
+	waitErr, timedOut := waitForCommandContext(execCtx, cmd, func() {
+		procutil.KillTaggedProcesses(taskRunIDEnv, execID, syscall.SIGKILL)
+	})
+	procutil.KillTaggedProcesses(taskRunIDEnv, execID, syscall.SIGKILL)
 
 	duration := time.Since(start)
 	exitCode := procutil.ExtractExitCode(cmd, waitErr)
@@ -353,6 +359,9 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	}
 
 	procutil.ConfigureManagedProcessGroup(cmd)
+	if executor.Mode() == runtime.ModeDirect {
+		attachDirectTaskRunTag(cmd, execID)
+	}
 	buf := m.newSyncOutputBuffer(taskID, nil)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -373,6 +382,8 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		if executor.Mode() == runtime.ModeDevContainer {
 			m.cleanupDevContainerExec(repoRoot, execID)
 			cleanedUp = true
+		} else if executor.Mode() == runtime.ModeDirect {
+			procutil.KillTaggedProcesses(taskRunIDEnv, execID, syscall.SIGKILL)
 		}
 	})
 	// Always clean up tagged in-container processes on completion (including normal exit)
@@ -380,6 +391,10 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	// post-run role write-policy enforcement.
 	if !cleanedUp && executor.Mode() == runtime.ModeDevContainer {
 		m.cleanupDevContainerExec(repoRoot, execID)
+	} else if executor.Mode() == runtime.ModeDirect {
+		//Why: Terminate any setsid/setpgid-detached descendants spawned by direct-mode
+		// sync commands on cancel, timeout, or normal exit.
+		procutil.KillTaggedProcesses(taskRunIDEnv, execID, syscall.SIGKILL)
 	}
 
 	duration := time.Since(start)
