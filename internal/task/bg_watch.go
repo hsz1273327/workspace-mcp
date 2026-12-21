@@ -186,9 +186,9 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	}
 	defer closeResources()
 
-	//Why: Pin the leader PID via pidfd on bt under bt.mu before spawning cmd.Wait()
-	// so watchBGTask/signalKillBGTask can safely signal -pid even after leader exit
-	// until the deferred Close() clears bt.pgPin under bt.mu.
+	//Why: Attach a Linux pidfd handle on bt under bt.mu for lifecycle tracking only;
+	// raw -pid signaling in signalKill is gated strictly on !bt.reaped because pidfd
+	// does not prevent numeric PID/PGID recycling after cmd.Wait() reaps the child.
 	pgPin := pinProcessGroupFn(bt.cmd)
 	bt.mu.Lock()
 	bt.pgPin = pgPin
@@ -264,8 +264,8 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	case <-taskCtx.Done():
 		timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		//Why: Background tasks use ConfigureManagedProcessGroup (cmd.Cancel = nil) so
-		// watchBGTask owns full process-group teardown (-pid) under bt.mu before reap
-		// or while bt.pgPin prevents PID/PGID reuse.
+		// watchBGTask owns full process-group teardown (-pid) under bt.mu strictly
+		// before reap (guarded by !bt.reaped).
 		bt.signalKill()
 		if bt.customCancel != nil {
 			bt.customCancel()

@@ -171,8 +171,9 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	if reaped == nil {
 		reaped = &ReapGuard{}
 	}
-	//Why: Pin the leader PID via pidfd inside ReapGuard before spawning cmd.Wait()
-	// so the kernel cannot recycle the PID/PGID until ClosePin() runs after waitDone.
+	//Why: Attach a Linux pidfd handle inside ReapGuard for lifecycle tracking only;
+	// raw -pgid signaling is gated strictly on !reaped (DoIfNotReaped) because pidfd
+	// does not prevent numeric PID/PGID recycling after cmd.Wait() reaps the child.
 	pin := pinProcessGroupInWaitFn(cmd)
 	pinned := pin.Pinned()
 	if pinned {

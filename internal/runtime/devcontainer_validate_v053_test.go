@@ -193,6 +193,14 @@ func TestValidateMountsRejectsWindowsDriveLetterAndUNCShortSyntax(t *testing.T) 
 			}`,
 			wantError: false,
 		},
+		{
+			name: "valid single-letter named volume still allowed",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "a:/data"]
+			}`,
+			wantError: false,
+		},
 	}
 
 	for _, tc := range cases {

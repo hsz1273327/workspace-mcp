@@ -258,14 +258,14 @@ func splitVolumeSpec(trimmed string) (source string, sepIdx int, ok bool) {
 		return "", -1, false
 	}
 	searchFrom := 0
-	if hasWindowsDrivePrefix(trimmed) {
+	//Why: Only skip a leading "X:" drive-letter colon when a subsequent source:target
+	// separator colon exists, so single-letter named volumes like "a:/data" still parse
+	// as named volume "a" while Windows bind mounts ("C:\outside:/mnt", "C:outside:/mnt") stay intact.
+	if hasWindowsDrivePrefix(trimmed) && strings.IndexByte(trimmed[2:], ':') >= 0 {
 		searchFrom = 2
 	}
 	relIdx := strings.IndexByte(trimmed[searchFrom:], ':')
 	if relIdx < 0 {
-		if hasWindowsDrivePrefix(trimmed) {
-			return trimmed, -1, true
-		}
 		return "", -1, false
 	}
 	sepIdx = searchFrom + relIdx
