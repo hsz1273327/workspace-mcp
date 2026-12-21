@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -139,6 +140,37 @@ func (o *ShutdownOrchestrator) SetHTTPServer(srv *http.Server) {
 	// barrier before Phase 2 cancels in-flight runs.
 	srv.RegisterOnShutdown(func() { once.Do(func() { close(sealed) }) })
 	o.SetHTTPShutdownWithSeal(srv.Shutdown, sealed)
+}
+
+// WireHTTPServer configures srv with a cancellable BaseContext bound to Phase 2
+// CancelActiveRuns, then registers srv for Phase 1 listener sealing and Phase 3 drain.
+// Must be called before srv.Serve / srv.ListenAndServe.
+func (o *ShutdownOrchestrator) WireHTTPServer(srv *http.Server) {
+	if o == nil || srv == nil {
+		return
+	}
+	prevBase := srv.BaseContext
+	reqBaseCtx, cancelHTTPRequests := context.WithCancel(context.Background())
+	//Why: http.Server.Shutdown does not cancel active request contexts; wiring a
+	// cancellable BaseContext into Phase 2 ensures non-Manager HTTP handlers
+	// (e.g., workspace GitStatus/ripgrep 15s, preview Redis 30s) unwind promptly
+	// before Phase 3's bounded HTTP drain budget expires.
+	srv.BaseContext = func(l net.Listener) context.Context {
+		if prevBase != nil {
+			if parent := prevBase(l); parent != nil {
+				ctx, cancel := context.WithCancel(parent)
+				stop := context.AfterFunc(reqBaseCtx, cancel)
+				context.AfterFunc(parent, func() {
+					stop()
+					cancel()
+				})
+				return ctx
+			}
+		}
+		return reqBaseCtx
+	}
+	o.RegisterCancelActive(cancelHTTPRequests)
+	o.SetHTTPServer(srv)
 }
 
 // SetTaskDrainer configures the Phase 3 task manager drain hook.

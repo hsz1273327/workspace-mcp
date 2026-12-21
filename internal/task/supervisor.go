@@ -233,17 +233,18 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		buf       *lockedBuffer
 		redacting *redactingWriter
 	)
+	redactFn, redactMaxLen := m.composeBGRedactor(prep.Redact, prep.RedactMaxLen)
 	if prep.UseRedactingWriter {
 		buf = newLockedBuffer(maxBGMemoryBytes, logFile)
 		var writer io.Writer = buf
-		if prep.Redact != nil {
-			redacting = newRedactingWriter(buf, prep.Redact, prep.RedactMaxLen)
+		if redactFn != nil {
+			redacting = newRedactingWriter(buf, redactFn, redactMaxLen)
 			writer = redacting
 		}
 		cmd.Stdout = writer
 		cmd.Stderr = writer
 	} else {
-		buf = newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, prep.Redact, prep.RedactMaxLen)
+		buf = newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
 		cmd.Stdout = buf
 		cmd.Stderr = buf
 	}
@@ -639,4 +640,46 @@ func abortUnregisteredBGTask(bt *bgTask) {
 	if bt.onComplete != nil {
 		bt.onComplete(BGStatusKilled)
 	}
+}
+
+func (m *Manager) composeBGRedactor(callerRedact func([]byte) []byte, callerMaxLen int) (func([]byte) []byte, int) {
+	creds := m.controlCredentials()
+	maxLen := callerMaxLen
+	hasOutputRedact := false
+	if m.output != nil {
+		if outLen := m.output.MaxRedactValueLen(); outLen > 0 {
+			hasOutputRedact = true
+			if outLen > maxLen {
+				maxLen = outLen
+			}
+		}
+	}
+	hasCredsRedact := false
+	if creds != nil {
+		if credsLen := creds.RedactMaxLen(); credsLen > 0 {
+			hasCredsRedact = true
+			if credsLen > maxLen {
+				maxLen = credsLen
+			}
+		}
+	}
+	if callerRedact == nil && !hasOutputRedact && !hasCredsRedact {
+		return nil, 0
+	}
+	//Why: Compose caller-supplied redactors (e.g., subagent API key / bridge token) with
+	// Manager's OutputProcessor and ControlCredentials whenever any value-level secret is
+	// configured, so external background tasks never bypass global redaction while zero-secret
+	// tasks avoid unnecessary streaming overlap buffering.
+	return func(b []byte) []byte {
+		if callerRedact != nil {
+			b = callerRedact(b)
+		}
+		if hasCredsRedact {
+			b = creds.RedactSecrets(b)
+		}
+		if hasOutputRedact {
+			b = m.output.RedactSecrets(b)
+		}
+		return b
+	}, maxLen
 }
