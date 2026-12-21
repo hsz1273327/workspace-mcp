@@ -118,12 +118,8 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 	if proj == "" {
 		return nil, fmt.Errorf("work_dir %q must target a <host>/<owner>/<repo> repository", workDir)
 	}
-	if relFromRoot, relErr := filepath.Rel(s.guard.Root(), resolvedDir); relErr == nil {
-		for _, seg := range strings.Split(filepath.ToSlash(relFromRoot), "/") {
-			if strings.EqualFold(seg, ".git") {
-				return nil, fmt.Errorf("refusing to apply patch inside .git metadata directory %q", workDir)
-			}
-		}
+	if relFromRoot, relErr := filepath.Rel(s.guard.Root(), resolvedDir); relErr == nil && security.HasGitMetadataSegment(relFromRoot) {
+		return nil, fmt.Errorf("refusing to apply patch inside .git metadata directory %q", workDir)
 	}
 	dirInfo, err := os.Stat(resolvedDir)
 	if err != nil {
@@ -741,35 +737,14 @@ func classifyPatchPaths(oldHeader, newHeader string) (patchOp, string, error) {
 }
 
 func sanitizePatchRelPath(raw string) (string, error) {
-	if raw == "" {
-		return "", errors.New("patch target path cannot be empty")
+	//Why: Delegate patch target path validation to security.ParseSafeRelSegments
+	// so apply_patch enforces the exact same .git alias (.git./.git ), control-char,
+	// Windows ADS, and Unix-backslash invariants as SafeRoot/safefs.
+	segs, err := security.ParseSafeRelSegments(raw, true)
+	if err != nil {
+		return "", fmt.Errorf("patch target path %q rejected: %w", raw, err)
 	}
-	if strings.ContainsRune(raw, 0) {
-		return "", errors.New("patch target path contains null byte")
-	}
-	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") {
-		return "", fmt.Errorf("patch target path %q must be relative to work_dir", raw)
-	}
-	// Reject Windows drive letters like C:\...
-	if len(raw) >= 2 && raw[1] == ':' {
-		return "", fmt.Errorf("patch target path %q must be relative to work_dir", raw)
-	}
-	slashed := strings.ReplaceAll(raw, "\\", "/")
-	segs := strings.Split(slashed, "/")
-	cleanSegs := make([]string, 0, len(segs))
-	for _, seg := range segs {
-		if seg == "" || seg == "." {
-			return "", fmt.Errorf("patch target path %q contains invalid empty or '.' segment", raw)
-		}
-		if seg == ".." {
-			return "", fmt.Errorf("patch target path %q contains forbidden '..' traversal segment", raw)
-		}
-		if strings.EqualFold(seg, ".git") {
-			return "", fmt.Errorf("patch target path %q cannot modify .git metadata", raw)
-		}
-		cleanSegs = append(cleanSegs, seg)
-	}
-	return strings.Join(cleanSegs, "/"), nil
+	return strings.Join(segs, "/"), nil
 }
 
 func parseHunk(lines []string, startIdx int) (diffHunk, int, error) {

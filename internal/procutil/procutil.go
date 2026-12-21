@@ -61,8 +61,8 @@ type ReapGuard struct {
 }
 
 // Pin opens a pidfd-backed ProcessGroupPin for cmd (when supported on this OS)
-// and attaches it to the guard so DoIfNotReaped continues allowing safe -pid
-// signaling until ClosePin releases the pin. Returns true if pinned.
+// and attaches it to the guard for lifecycle tracking until ClosePin releases it.
+// DoIfNotReaped still strictly refuses raw -pid signaling once MarkReaped is called.
 func (g *ReapGuard) Pin(cmd *exec.Cmd) bool {
 	if g == nil {
 		return false
@@ -121,8 +121,7 @@ func (g *ReapGuard) IsReaped() bool {
 }
 
 // DoIfNotReaped runs fn while holding the guard's mutex iff MarkReaped has not
-// been called yet OR an active ProcessGroupPin prevents kernel PID/PGID reuse,
-// eliminating check-then-act races between reaping and signaling.
+// been called yet, eliminating check-then-act races between reaping and signaling.
 // Keep fn short and non-blocking (e.g. a single KillProcessGroup syscall).
 func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
 	if fn == nil {
@@ -134,10 +133,11 @@ func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	//Why: While an active pidfd pin is held, the kernel prevents PID/PGID
-	// recycling even after cmd.Wait() reaps the leader, so signaling -pid
-	// remains safe until ClosePin() releases the pin under g.mu.
-	if g.reaped && !g.pin.Pinned() {
+	//Why: Linux pidfd_open keeps struct pid alive for pidfd_send_signal, but does
+	// NOT reserve the numeric PID/PGID in the PID namespace once cmd.Wait() reaps
+	// the leader. Strictly refuse raw -pid signaling once MarkReaped() is called
+	// even when a pidfd pin is attached.
+	if g.reaped {
 		return false
 	}
 	fn()
@@ -188,27 +188,26 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	var leaderExited atomic.Bool
 	waitDone := make(chan error, 1)
 	go func() {
-		if !pinned {
-			if waitBeforeReapInWaitFn(cmd) {
-				//Why: Without a pidfd pin, the leader is currently an un-reaped zombie
-				// whose PID/PGID cannot be reused yet. Quiesce any lingering same-PGID
-				// descendants while still un-reaped so they cannot leak or stall WaitDelay
-				// after MarkReaped() blocks subsequent raw PGID signaling.
-				KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
-				leaderExited.Store(true)
-				reaped.MarkReaped()
-			} else if osProcessKillSafeAfterReapFn() {
-				//Why: Neither pidfd nor WaitBeforeReap is available, but this OS guarantees
-				// race-free os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE /
-				// Linux waitid). Mark reaped BEFORE cmd.Wait() so cancellation falls back to
-				// cmd.Process.Kill() instead of racing raw kill(-pid) with kernel reap.
-				reaped.MarkReaped()
-			}
-			//Why: When WaitBeforeReap fails on platforms without race-free post-reap
-			// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
-			// leave reaped unmarked until cmd.Wait() returns so cancellation can still
-			// terminate a live process instead of hanging indefinitely on <-waitDone.
+		//Why: Always run WaitBeforeReap before cmd.Wait() (even when pidfd_open
+		// succeeded), because Linux pidfd does not reserve numeric PID/PGID after reap.
+		// Quiescing lingering same-PGID descendants while the leader is still an
+		// un-reaped zombie guarantees zero PID-reuse races and prevents descendants
+		// from leaking or stalling WaitDelay after MarkReaped() blocks raw -pid kills.
+		if waitBeforeReapInWaitFn(cmd) {
+			KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+			leaderExited.Store(true)
+			reaped.MarkReaped()
+		} else if osProcessKillSafeAfterReapFn() {
+			//Why: WaitBeforeReap is unavailable, but this OS guarantees race-free
+			// os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE / Linux
+			// waitid). Mark reaped BEFORE cmd.Wait() so cancellation falls back to
+			// cmd.Process.Kill() instead of racing raw kill(-pid) with kernel reap.
+			reaped.MarkReaped()
 		}
+		//Why: When WaitBeforeReap fails on platforms without race-free post-reap
+		// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
+		// leave reaped unmarked until cmd.Wait() returns so cancellation can still
+		// terminate a live process instead of hanging indefinitely on <-waitDone.
 		err := cmd.Wait()
 		reaped.MarkReaped()
 		waitDone <- err
@@ -249,14 +248,7 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 			}
 		}
 	}
-	//Why: On the pinned path, quiesce any lingering same-PGID descendants before
-	// ClosePin() releases the pidfd (matching the unpinned WaitBeforeReap path and
-	// Engine.Run) so background children cannot outlive command completion or repo locks.
-	if pinned {
-		reaped.DoIfNotReaped(func() {
-			KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
-		})
-	}
+
 	if ctx == nil {
 		return waitErr, false
 	}

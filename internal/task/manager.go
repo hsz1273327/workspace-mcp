@@ -136,6 +136,7 @@ type Manager struct {
 	repoWriteWaiters      map[string]int
 	activeGitWrite        map[string]string
 	activeSyncGitWrite    map[string]int
+	activeRepoRead        map[string]int
 	verifiedEvidence      map[string]verifiedEvidenceEntry
 	pendingBG             int
 	pendingBGRoots        map[string]int
@@ -235,6 +236,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		activeReviewWorktrees: make(map[string]int),
 		activeGitWrite:        make(map[string]string),
 		activeSyncGitWrite:    make(map[string]int),
+		activeRepoRead:        make(map[string]int),
 		verifiedEvidence:      make(map[string]verifiedEvidenceEntry),
 		pendingBGRoots:        make(map[string]int),
 		pendingBGTaskRoots:    make(map[string]string),

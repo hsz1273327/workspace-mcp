@@ -98,7 +98,12 @@ func (m *Manager) hasActiveRepoCommandOrBGTaskLocked(repoRoot string) bool {
 	if repoRoot == "" {
 		return false
 	}
-	if m.activeSync[repoRoot] > 0 || m.pendingBGRoots[repoRoot] > 0 {
+	//Why: Exclude non-exclusive read-only review slots (activeRepoRead) and
+	// serialized repo write holders (activeSyncGitWrite) so concurrent writers
+	// wait on the per-repo semaphore instead of failing fast against each other
+	// or against read-only reviews, while active RunBash/RunPython commands still
+	// trigger immediate mutual exclusion.
+	if m.activeSync[repoRoot] > m.activeRepoRead[repoRoot]+m.activeSyncGitWrite[repoRoot] || m.pendingBGRoots[repoRoot] > 0 {
 		return true
 	}
 	for _, t := range m.tasks {
@@ -264,6 +269,10 @@ func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action str
 		if existing := m.activeGitWrite[trimmedRoot]; existing != "" {
 			m.mu.Unlock()
 			return nil, nil, nil, formatActiveGitWriteError(existing, project)
+		}
+		if m.activeSyncGitWrite[trimmedRoot] > 0 {
+			m.mu.Unlock()
+			return nil, nil, nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
 		}
 		if m.repoWriteWaiters[trimmedRoot] > 0 {
 			m.mu.Unlock()

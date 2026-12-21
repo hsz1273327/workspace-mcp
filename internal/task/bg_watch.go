@@ -146,10 +146,10 @@ func (m *Manager) StartBGWithOptions(project, workDir, command string, timeout t
 	})
 }
 
-// signalKill terminates bt's process group while the leader is un-reaped or
-// pidfd-pinned; otherwise it falls back to cmd.Process.Kill() so unpinned
-// platforms without WaitBeforeReap (such as Windows) still terminate the leader
-// without racing raw kill(-pid) against PID reuse.
+// signalKill terminates bt's process group strictly while the leader is un-reaped;
+// otherwise it falls back to cmd.Process.Kill() when WaitBeforeReap did not observe
+// exit on platforms with race-free post-reap os.Process.Kill() (Windows HANDLE /
+// Linux waitid).
 func (bt *bgTask) signalKill() {
 	if bt == nil || bt.cmd == nil {
 		return
@@ -157,7 +157,9 @@ func (bt *bgTask) signalKill() {
 	bt.mu.Lock()
 	signaled := false
 	leaderExited := bt.leaderExited
-	if !bt.reaped || bt.pgPin.Pinned() {
+	//Why: Linux pidfd_open does not reserve numeric PID/PGID after cmd.Wait() reaps
+	// the leader, so raw -pid signaling must strictly gate on !bt.reaped.
+	if !bt.reaped {
 		procutil.KillProcessGroupOrProcess(bt.cmd, syscall.SIGKILL)
 		signaled = true
 	}
@@ -198,7 +200,6 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		bt.mu.Unlock()
 		pin.Close()
 	}()
-	pinned := pgPin.Pinned()
 	var onReapedOnce sync.Once
 	fireOnReaped := func() {
 		bt.mu.Lock()
@@ -213,46 +214,43 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	}
 	waitDone := make(chan error, 1)
 	go func() {
-		if !pinned {
-			if waitBeforeReapFn(bt.cmd) {
-				//Why: Without a pidfd pin, the leader is still an un-reaped zombie whose
-				// PID/PGID cannot be reused yet. Quiesce any lingering same-PGID descendants,
-				// invoke customCancel while still un-reaped, and then invoke beforeReap
-				// (e.g. PreparedCommand.MarkReaped) BEFORE cmd.Wait() so a concurrent
-				// KillBG/taskCtx.Done() invoking a non-Once customCancel after cmd.Wait()
-				// starts cannot send raw kill(-pid) to a recycled PGID.
-				bt.mu.Lock()
-				_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
-				bt.leaderExited = true
-				bt.reaped = true
-				beforeReap := bt.beforeReap
-				bt.mu.Unlock()
-				if bt.customCancel != nil {
-					bt.customCancel()
-				}
-				if beforeReap != nil {
-					beforeReap()
-				}
-			} else if procutil.OSProcessKillSafeAfterReap() {
-				//Why: Neither pidfd nor WaitBeforeReap is available, but this OS guarantees
-				// race-free os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE /
-				// Linux waitid). Mark bt.reaped before cmd.Wait() so KillBG/ctx.Done falls back
-				// to cmd.Process.Kill() instead of racing raw kill(-pid) with reap, and notify
-				// beforeReap so external guards (e.g. PreparedCommand) also suppress raw
-				// kill(-pid) in customCancel() before cmd.Wait() begins.
-				bt.mu.Lock()
-				bt.reaped = true
-				beforeReap := bt.beforeReap
-				bt.mu.Unlock()
-				if beforeReap != nil {
-					beforeReap()
-				}
+		//Why: Always run WaitBeforeReap before cmd.Wait() (even when pidfd_open
+		// succeeded), because Linux pidfd does not reserve numeric PID/PGID after reap.
+		// Quiescing lingering same-PGID descendants while the leader is still an
+		// un-reaped zombie guarantees zero PID-reuse races and prevents descendants
+		// from leaking or stalling WaitDelay after bt.reaped blocks raw -pid kills.
+		if waitBeforeReapFn(bt.cmd) {
+			bt.mu.Lock()
+			_ = procutil.KillProcessGroup(bt.cmd, syscall.SIGKILL)
+			bt.leaderExited = true
+			bt.reaped = true
+			beforeReap := bt.beforeReap
+			bt.mu.Unlock()
+			if bt.customCancel != nil {
+				bt.customCancel()
 			}
-			//Why: When WaitBeforeReap fails on platforms without race-free post-reap
-			// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
-			// leave bt.reaped unmarked until cmd.Wait() returns so cancellation/KillBG can
-			// still terminate a live process instead of hanging indefinitely on <-waitDone.
+			if beforeReap != nil {
+				beforeReap()
+			}
+		} else if procutil.OSProcessKillSafeAfterReap() {
+			//Why: WaitBeforeReap is unavailable, but this OS guarantees race-free
+			// os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE / Linux
+			// waitid). Mark bt.reaped before cmd.Wait() so KillBG/ctx.Done falls back
+			// to cmd.Process.Kill() instead of racing raw kill(-pid) with reap, and
+			// notify beforeReap so external guards (e.g. PreparedCommand) also suppress
+			// raw kill(-pid) in customCancel() before cmd.Wait() begins.
+			bt.mu.Lock()
+			bt.reaped = true
+			beforeReap := bt.beforeReap
+			bt.mu.Unlock()
+			if beforeReap != nil {
+				beforeReap()
+			}
 		}
+		//Why: When WaitBeforeReap fails on platforms without race-free post-reap
+		// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
+		// leave bt.reaped unmarked until cmd.Wait() returns so cancellation/KillBG can
+		// still terminate a live process instead of hanging indefinitely on <-waitDone.
 		err := bt.cmd.Wait()
 		fireOnReaped()
 		waitDone <- err
@@ -286,7 +284,6 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		if !timedOut {
 			timedOut = errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 		}
-		bt.signalKill()
 		if bt.customCancel != nil {
 			bt.customCancel()
 		}
@@ -295,10 +292,6 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			cleanedUp = true
 		}
 	}
-	//Why: Always quiesce lingering same-PGID descendants on completion while bt.pgPin
-	// still prevents kernel PID/PGID reuse (matching the unpinned WaitBeforeReap path,
-	// WaitWithContext, and Engine.Run) before releasing repo locks or running post hooks.
-	bt.signalKill()
 	// Always quiesce external background processes (e.g. Docker subagent containers
 	// or detached/env-scrubbed child groups) before formatSummary / EnforceWritePolicy executes.
 	if bt.customCancel != nil {

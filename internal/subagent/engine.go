@@ -398,33 +398,30 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start subagent (%s): %w", e.runtime, err)
 	}
-	//Why: Pin the leader PID via pidfd inside prep's ReapGuard before spawning
-	// cmd.Wait() so Cancel() can safely kill same-PGID descendants until ClosePin().
-	pinned := prep.PinProcessGroup()
+	_ = prep.PinProcessGroup()
 	defer prep.ClosePin()
 
 	var leaderExited atomic.Bool
 	waitDone := make(chan error, 1)
 	go func() {
-		if !pinned {
-			if procutil.WaitBeforeReap(cmd) {
-				//Why: Without a pidfd pin, quiesce any lingering same-PGID descendants
-				// (including env-scrubbed children) while the leader is still an un-reaped
-				// zombie before MarkReaped() + cmd.Wait() reaps it.
-				prep.Cancel()
-				leaderExited.Store(true)
-				prep.MarkReaped()
-			} else if procutil.OSProcessKillSafeAfterReap() {
-				//Why: When WaitBeforeReap is unavailable on platforms with race-free
-				// os.Process.Kill() (Windows HANDLE / Linux waitid), mark reaped before
-				// cmd.Wait() so cancellation falls back to cmd.Process.Kill() safely.
-				prep.MarkReaped()
-			}
-			//Why: On platforms without WaitBeforeReap and without race-free post-reap
-			// os.Process.Kill() (e.g. Darwin/BSD kqueue failure or Solaris/AIX), leave
-			// prep unmarked until cmd.Wait() returns so execCtx.Done() can still kill
-			// a live child via prep.Cancel() instead of hanging until natural exit.
+		//Why: Always run WaitBeforeReap before cmd.Wait() (even when pidfd_open
+		// succeeded), because Linux pidfd does not reserve numeric PID/PGID after reap.
+		// Quiescing lingering same-PGID descendants while the leader is still an
+		// un-reaped zombie guarantees zero PID-reuse races before MarkReaped().
+		if procutil.WaitBeforeReap(cmd) {
+			prep.Cancel()
+			leaderExited.Store(true)
+			prep.MarkReaped()
+		} else if procutil.OSProcessKillSafeAfterReap() {
+			//Why: When WaitBeforeReap is unavailable on platforms with race-free
+			// os.Process.Kill() (Windows HANDLE / Linux waitid), mark reaped before
+			// cmd.Wait() so cancellation falls back to cmd.Process.Kill() safely.
+			prep.MarkReaped()
 		}
+		//Why: On platforms without WaitBeforeReap and without race-free post-reap
+		// os.Process.Kill() (e.g. Darwin/BSD kqueue failure or Solaris/AIX), leave
+		// prep unmarked until cmd.Wait() returns so execCtx.Done() can still kill
+		// a live child via prep.Cancel() instead of hanging until natural exit.
 		err := cmd.Wait()
 		prep.MarkReaped()
 		waitDone <- err
@@ -439,7 +436,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		prep.Cancel()
 		//Why: Never call cmd.Process.Kill() after WaitBeforeReap confirmed leader exit
 		// or on platforms without race-free post-reap os.Process.Kill (Darwin/BSD wait_unimp.go).
-		if !pinned && !leaderExited.Load() && procutil.OSProcessKillSafeAfterReap() && cmd.Process != nil {
+		if !leaderExited.Load() && procutil.OSProcessKillSafeAfterReap() && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 		waitErr = <-waitDone

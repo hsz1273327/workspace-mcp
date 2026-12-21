@@ -219,9 +219,9 @@ func (e *Engine) prepareDirectCommand(
 
 	reaped := &procutil.ReapGuard{}
 	cancel := func() {
-		//Why: Serialize PGID signaling with MarkReaped()/ClosePin() under ReapGuard so a
-		// concurrent Cancel() can still tear down env-scrubbed same-PGID descendants while
-		// pinned, without ever signaling a recycled PID/PGID after ClosePin()/MarkReaped().
+		//Why: Serialize PGID signaling with MarkReaped() under ReapGuard so Cancel()
+		// tears down env-scrubbed same-PGID descendants strictly before reap and never
+		// signals a potentially recycled PID/PGID after MarkReaped().
 		reaped.DoIfNotReaped(func() {
 			procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
 		})

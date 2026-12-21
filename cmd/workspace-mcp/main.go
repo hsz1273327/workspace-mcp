@@ -267,7 +267,7 @@ func runServer(configPath string) error {
 		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
 		MaxHeaderBytes:    64 << 10,
 	}
-	shutdownOrch.SetHTTPShutdown(httpSrv.Shutdown)
+	shutdownOrch.SetHTTPServer(httpSrv)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

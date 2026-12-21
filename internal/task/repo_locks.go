@@ -141,12 +141,23 @@ func (m *Manager) BeginRepoWriteActivity(rawPath string) (func(), error) {
 }
 
 // BeginRepoWriteActivityContext is the context-aware variant of BeginRepoWriteActivity.
-// Why: Using a channel-based per-repo semaphore lets HTTP/MCP writers (apply_patch,
-// shared_assets import) abort promptly when ctx is canceled or times out instead of
-// hanging indefinitely behind another slow operation.
+// Why: Using a channel-based per-repo semaphore with activeSyncGitWrite publication lets
+// HTTP/MCP writers (apply_patch, shared_assets import) abort promptly on ctx cancellation
+// while enforcing symmetric mutual exclusion against concurrent RunBash/RunPython/StartBG.
 func (m *Manager) BeginRepoWriteActivityContext(ctx context.Context, rawPath string) (func(), error) {
+	_, releaseAll, err := m.BeginRepoWriteActivityWithHandoff(ctx, rawPath)
+	return releaseAll, err
+}
+
+// BeginRepoWriteActivityWithHandoff acquires both the exclusive per-repo write lock
+// (publishing activeSyncGitWrite so RunBash/RunPython/StartBG are mutually excluded)
+// and a synchronous activity slot (activeSync + syncWG). Calling downgradeToRead
+// releases only the exclusive write lock while continuously keeping the non-exclusive
+// activity slot held with zero gap; releaseAll releases both idempotently.
+func (m *Manager) BeginRepoWriteActivityWithHandoff(ctx context.Context, rawPath string) (downgradeToRead func(), releaseAll func(), err error) {
 	if m == nil || m.guard == nil {
-		return func() {}, nil
+		noop := func() {}
+		return noop, noop, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -156,31 +167,62 @@ func (m *Manager) BeginRepoWriteActivityContext(ctx context.Context, rawPath str
 	// per-repo serialization or scoped-dispatch mutual exclusion.
 	resolved, err := m.guard.Resolve(rawPath)
 	if err != nil {
-		return nil, fmt.Errorf("begin repo write activity: resolve %q: %w", rawPath, err)
+		return nil, nil, fmt.Errorf("begin repo write activity: resolve %q: %w", rawPath, err)
 	}
 	proj := m.guard.ProjectID(resolved)
 	if proj == "" {
-		return nil, fmt.Errorf("begin repo write activity: path %q is not inside a repository project", rawPath)
+		return nil, nil, fmt.Errorf("begin repo write activity: path %q is not inside a repository project", rawPath)
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
-	//Why: Serialize concurrent repo writers (apply_patch, shared_assets import) per
-	// repository so overlapping stage/commit/rollback cycles cannot clobber each other.
-	releaseLock, err := m.acquireSyncGitWriteLock(ctx, repoRoot, proj, false)
+	//Why: Publish activeSyncGitWrite=true so apply_patch, shared_assets import, and
+	// review worktree prep enforce symmetric mutual exclusion with RunBash/RunPython/StartBG.
+	releaseLock, err := m.acquireSyncGitWriteLock(ctx, repoRoot, proj, true)
 	if err != nil {
-		return nil, fmt.Errorf("begin repo write activity for %q: %w", proj, err)
+		return nil, nil, fmt.Errorf("begin repo write activity for %q: %w", proj, err)
 	}
 	releaseSync, err := m.beginSyncActivity(repoRoot)
 	if err != nil {
 		releaseLock()
-		return nil, err
+		return nil, nil, err
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			releaseSync()
+	var (
+		lockOnce, syncOnce sync.Once
+		downgraded         bool
+		releasedAll        bool
+	)
+	downgradeToRead = func() {
+		lockOnce.Do(func() {
+			//Why: Register activeRepoRead BEFORE releasing the write lock so
+			// activeSync remains continuously accounted for with zero gap.
+			m.mu.Lock()
+			if !releasedAll {
+				if m.activeRepoRead == nil {
+					m.activeRepoRead = make(map[string]int)
+				}
+				m.activeRepoRead[repoRoot]++
+				downgraded = true
+			}
+			m.mu.Unlock()
 			releaseLock()
 		})
-	}, nil
+	}
+	releaseAll = func() {
+		syncOnce.Do(func() {
+			m.mu.Lock()
+			releasedAll = true
+			if downgraded {
+				m.activeRepoRead[repoRoot]--
+				if m.activeRepoRead[repoRoot] <= 0 {
+					delete(m.activeRepoRead, repoRoot)
+				}
+				downgraded = false
+			}
+			m.mu.Unlock()
+			releaseSync()
+		})
+		lockOnce.Do(releaseLock)
+	}
+	return downgradeToRead, releaseAll, nil
 }
 
 // BeginRepoReadActivity registers a non-exclusive synchronous activity slot for the
@@ -205,9 +247,23 @@ func (m *Manager) BeginRepoReadActivity(rawPath string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	m.mu.Lock()
+	if m.activeRepoRead == nil {
+		m.activeRepoRead = make(map[string]int)
+	}
+	m.activeRepoRead[repoRoot]++
+	m.mu.Unlock()
 	var once sync.Once
 	return func() {
-		once.Do(releaseSync)
+		once.Do(func() {
+			m.mu.Lock()
+			m.activeRepoRead[repoRoot]--
+			if m.activeRepoRead[repoRoot] <= 0 {
+				delete(m.activeRepoRead, repoRoot)
+			}
+			m.mu.Unlock()
+			releaseSync()
+		})
 	}, nil
 }
 

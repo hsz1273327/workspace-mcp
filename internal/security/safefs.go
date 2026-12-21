@@ -81,6 +81,14 @@ func ReadFileInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) ([]byte, e
 	return io.ReadAll(f)
 }
 
+// ParseSafeRelSegments validates a repository-relative path and returns its
+// normalized path segments, rejecting control characters, absolute/drive paths,
+// traversal segments, trailing Windows dot/space ambiguities, Windows ADS colons,
+// backslashes on Unix, and (when denyGit is true) any .git metadata segment.
+func ParseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
+	return parseSafeRelSegmentsForOS(rel, denyGit, runtime.GOOS)
+}
+
 func parseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
 	return parseSafeRelSegmentsForOS(rel, denyGit, runtime.GOOS)
 }

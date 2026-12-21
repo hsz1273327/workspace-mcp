@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -35,11 +36,12 @@ type ShutdownResult struct {
 
 // ShutdownOrchestrator enforces a single centralized 4-phase shutdown lifecycle:
 //
-//   - Phase 1 (Stop Accepting): seal task/subagent runtimes (BeginShutdown) and stop housekeeping.
-//   - Phase 2 (CancelActiveRuns): cancel all in-flight sync/BG/subagent runs so active HTTP handlers
-//     unwind promptly, then shut down the HTTP listener within HTTPDrainTimeout.
-//   - Phase 3 (Concurrent Bounded Drain): drain task.Manager and subagent.Engine concurrently within
-//     bounded contexts, aggregating process-drain status.
+//   - Phase 1 (Stop Accepting): seal task/subagent runtimes (BeginShutdown), stop housekeeping,
+//     and initiate HTTP server shutdown so listeners close before Phase 2 begins.
+//   - Phase 2 (CancelActiveRuns): cancel all in-flight sync/BG/subagent runs so active HTTP
+//     handlers unwind promptly while the HTTP server drains them.
+//   - Phase 3 (Concurrent Bounded Drain): await HTTP drain, task.Manager drain, and
+//     subagent.Engine drain concurrently within bounded contexts.
 //   - Phase 4 (Reverse-Order Shared Resource Teardown): close registered shared resources in strict
 //     LIFO order, gating RequireDrained resources (such as ControlCredentials) on AllProcessesDrained.
 type ShutdownOrchestrator struct {
@@ -54,6 +56,7 @@ type ShutdownOrchestrator struct {
 	stopAccepting   []func()
 	cancelActive    []func()
 	shutdownHTTP    func(ctx context.Context) error
+	httpSealed      <-chan struct{}
 	preDrain        []func()
 	drainTasks      func(ctx context.Context) bool
 	drainSubagent   func(ctx context.Context) (runsDrained, containersCleaned bool)
@@ -104,14 +107,35 @@ func (o *ShutdownOrchestrator) RegisterPreDrain(fn func()) {
 	o.mu.Unlock()
 }
 
-// SetHTTPShutdown configures the Phase 2 HTTP server shutdown hook.
+// SetHTTPShutdown configures the HTTP server shutdown hook (without an explicit listener-seal barrier).
 func (o *ShutdownOrchestrator) SetHTTPShutdown(fn func(ctx context.Context) error) {
+	o.SetHTTPShutdownWithSeal(fn, nil)
+}
+
+// SetHTTPShutdownWithSeal configures the HTTP server shutdown hook along with an optional
+// sealed channel closed as soon as listeners stop accepting new connections in Phase 1.
+func (o *ShutdownOrchestrator) SetHTTPShutdownWithSeal(fn func(ctx context.Context) error, sealed <-chan struct{}) {
 	if o == nil {
 		return
 	}
 	o.mu.Lock()
 	o.shutdownHTTP = fn
+	o.httpSealed = sealed
 	o.mu.Unlock()
+}
+
+// SetHTTPServer wires a net/http.Server into Phase 1 listener sealing and Phase 3 drain.
+func (o *ShutdownOrchestrator) SetHTTPServer(srv *http.Server) {
+	if o == nil || srv == nil {
+		return
+	}
+	sealed := make(chan struct{})
+	var once sync.Once
+	//Why: net/http invokes RegisterOnShutdown callbacks immediately after closing
+	// listeners inside srv.Shutdown, giving Phase 1 a deterministic listener-sealed
+	// barrier before Phase 2 cancels in-flight runs.
+	srv.RegisterOnShutdown(func() { once.Do(func() { close(sealed) }) })
+	o.SetHTTPShutdownWithSeal(srv.Shutdown, sealed)
 }
 
 // SetTaskDrainer configures the Phase 3 task manager drain hook.
@@ -160,6 +184,7 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 	stopFns := append([]func(){}, o.stopAccepting...)
 	cancelFns := append([]func(){}, o.cancelActive...)
 	httpFn := o.shutdownHTTP
+	httpSealed := o.httpSealed
 	preDrainFns := append([]func(){}, o.preDrain...)
 	taskDrainFn := o.drainTasks
 	subagentDrainFn := o.drainSubagent
@@ -190,35 +215,65 @@ func (o *ShutdownOrchestrator) runShutdown() ShutdownResult {
 		ContainersCleaned:   true,
 	}
 
-	// Phase 1: Stop accepting new work (seal runtimes + stop housekeeping loop).
+	// Phase 1: Stop accepting new work (seal runtimes, stop housekeeping, and close HTTP listeners).
 	for _, fn := range stopFns {
 		fn()
 	}
+	var (
+		httpDone     chan error
+		httpFinished bool
+	)
+	if httpFn != nil {
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), httpTimeout)
+		defer httpCancel()
+		httpDone = make(chan error, 1)
+		//Why: Start HTTP shutdown asynchronously in Phase 1 so listeners stop accepting
+		// new connections BEFORE Phase 2 cancels in-flight runs, while in-flight HTTP
+		// handlers drain concurrently with task/subagent drain in Phase 3.
+		go func() {
+			httpDone <- httpFn(httpCtx)
+		}()
+		if httpSealed != nil {
+			select {
+			case <-httpSealed:
+			case err := <-httpDone:
+				httpFinished = true
+				if err != nil {
+					res.HTTPShutdownErr = err
+					res.HTTPDrained = false
+					logger.Error("http server shutdown error", "error", err)
+				}
+			case <-httpCtx.Done():
+			}
+		}
+	}
 
-	// Phase 2: Cancel active runs so in-flight HTTP handlers unwind promptly, then drain HTTP.
+	// Phase 2: Cancel active runs so in-flight HTTP handlers unwind promptly while HTTP drains.
 	for _, fn := range cancelFns {
 		fn()
 	}
-	if httpFn != nil {
-		httpCtx, httpCancel := context.WithTimeout(context.Background(), httpTimeout)
-		if err := httpFn(httpCtx); err != nil {
-			res.HTTPShutdownErr = err
-			res.HTTPDrained = false
-			logger.Error("http server shutdown error", "error", err)
-		}
-		httpCancel()
-	}
 
-	// Wait for auxiliary loops (e.g., housekeeping) after active cancellation/HTTP shutdown
+	// Wait for auxiliary loops (e.g., housekeeping) after active cancellation
 	// so a mutex-blocked loop never delays Phase 2 while still finishing before Phase 3 drains.
 	for _, fn := range preDrainFns {
 		fn()
 	}
 
-	// Phase 3: Concurrent bounded drain across task manager and subagent engine.
-	//Why: Draining taskMgr and subagentEng concurrently avoids serializing their bounded
-	// shutdown windows while still gating Phase 4 resource teardown on both completing.
+	// Phase 3: Concurrent bounded drain across HTTP server, task manager, and subagent engine.
+	//Why: Draining HTTP, taskMgr, and subagentEng concurrently avoids serializing their bounded
+	// shutdown windows while still gating Phase 4 resource teardown on all three completing.
 	var drainWG sync.WaitGroup
+	if httpDone != nil && !httpFinished {
+		drainWG.Add(1)
+		go func() {
+			defer drainWG.Done()
+			if err := <-httpDone; err != nil {
+				res.HTTPShutdownErr = err
+				res.HTTPDrained = false
+				logger.Error("http server shutdown error", "error", err)
+			}
+		}()
+	}
 	if taskDrainFn != nil {
 		drainWG.Add(1)
 		go func() {

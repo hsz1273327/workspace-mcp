@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -37,12 +39,25 @@ func TestShutdownOrchestratorFourPhaseOrderingAndConcurrentDrain(t *testing.T) {
 	orch.RegisterStopAccepting(func() { record("phase1:stop_subagent") })
 	orch.RegisterStopAccepting(func() { record("phase1:stop_housekeeping") })
 
+	// Phase 1 HTTP listener seal + Phase 2 cancel + Phase 3 HTTP drain
+	httpSealed := make(chan struct{})
+	cancelSeen := make(chan struct{})
+	orch.SetHTTPShutdownWithSeal(func(ctx context.Context) error {
+		record("phase1:http_seal")
+		close(httpSealed)
+		select {
+		case <-cancelSeen:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, httpSealed)
+
 	// Phase 2
 	orch.RegisterCancelActive(func() { record("phase2:cancel_task") })
-	orch.RegisterCancelActive(func() { record("phase2:cancel_subagent") })
-	orch.SetHTTPShutdown(func(_ context.Context) error {
-		record("phase2:http_shutdown")
-		return nil
+	orch.RegisterCancelActive(func() {
+		record("phase2:cancel_subagent")
+		close(cancelSeen)
 	})
 	orch.RegisterPreDrain(func() { record("pre_drain:housekeeping_wait") })
 
@@ -90,9 +105,9 @@ func TestShutdownOrchestratorFourPhaseOrderingAndConcurrentDrain(t *testing.T) {
 		"phase1:stop_task",
 		"phase1:stop_subagent",
 		"phase1:stop_housekeeping",
+		"phase1:http_seal",
 		"phase2:cancel_task",
 		"phase2:cancel_subagent",
-		"phase2:http_shutdown",
 		"pre_drain:housekeeping_wait",
 		"phase3:drain",
 		"phase3:drain",
@@ -215,4 +230,61 @@ func TestShutdownOrchestratorRetainsRequireDrainedResourcesOnHTTPShutdownError(t
 	if !reflect.DeepEqual(res.RetainedResources, []string{"control_credentials"}) {
 		t.Fatalf("unexpected retained resources: %v", res.RetainedResources)
 	}
+}
+
+func TestShutdownOrchestratorSetHTTPServerSealsBeforeCancelAndDrains(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	reqStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(reqStarted)
+			<-releaseHandler
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ln)
+	}()
+
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.Get("http://" + ln.Addr().String() + "/slow")
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		reqDone <- reqErr
+	}()
+	<-reqStarted
+
+	orch := NewShutdownOrchestrator(newDiscardLogger())
+	orch.HTTPDrainTimeout = 3 * time.Second
+	orch.SetHTTPServer(srv)
+
+	var dialErrDuringCancel error
+	orch.RegisterCancelActive(func() {
+		conn, dErr := net.DialTimeout("tcp", ln.Addr().String(), 200*time.Millisecond)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		dialErrDuringCancel = dErr
+		close(releaseHandler)
+	})
+
+	res := orch.Shutdown()
+	if dialErrDuringCancel == nil {
+		t.Fatal("expected HTTP listener to already be sealed in Phase 1 before Phase 2 CancelActiveRuns")
+	}
+	if !res.HTTPDrained || res.HTTPShutdownErr != nil || !res.AllProcessesDrained {
+		t.Fatalf("expected clean HTTP drain after Phase 2 cancel unwound handler, got %+v", res)
+	}
+	if reqErr := <-reqDone; reqErr != nil {
+		t.Fatalf("expected in-flight HTTP request to finish cleanly during drain, got %v", reqErr)
+	}
+	<-serveDone
 }

@@ -43,7 +43,6 @@ func TestPidfdUnavailableFailClosedLinux(t *testing.T) {
 	}
 }
 
-
 func TestWaitWithContextUnpinnedLeaderExitKillsLingeringChildLinux(t *testing.T) {
 	orig := pidfdOpenFn
 	pidfdOpenFn = func(_ int, _ int) (int, error) {
@@ -88,7 +87,6 @@ func TestWaitWithContextUnpinnedLeaderExitKillsLingeringChildLinux(t *testing.T)
 	}
 	t.Fatalf("lingering same-PGID child %d survived unpinned WaitWithContext", childPID)
 }
-
 
 func TestWaitWithContextPinnedNormalExitQuiescesLingeringChildLinux(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "child-pinned.pid")
@@ -141,5 +139,29 @@ func TestProcessGroupPinPinnedFalseAfterCloseLinux(t *testing.T) {
 	pin.Close()
 	if pin.Pinned() {
 		t.Fatalf("expected Pinned() == false after Close()")
+	}
+}
+
+func TestReapGuardDoIfNotReapedRefusesAfterMarkReapedEvenWhenPinnedLinux(t *testing.T) {
+	cmd := exec.Command("sleep", "10")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	guard := &ReapGuard{}
+	if !guard.Pin(cmd) {
+		t.Skip("pidfd_open unavailable in this environment")
+	}
+	defer guard.ClosePin()
+
+	guard.MarkReaped()
+	called := false
+	if ok := guard.DoIfNotReaped(func() { called = true }); ok || called {
+		t.Fatalf("DoIfNotReaped ran after MarkReaped while pinned (ok=%v called=%v); pidfd does not reserve numeric PID/PGID", ok, called)
 	}
 }
