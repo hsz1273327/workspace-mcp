@@ -184,7 +184,8 @@ func (m *Manager) workflowPRView(ctx context.Context, project, resolvedDir, plat
 		args = []string{"pr", "view", num, "--repo", slug, "--json", ghPRViewJSONFields}
 	} else {
 		cli = "tea"
-		args = []string{"pulls", num, "--repo", slug}
+		// Why: Match GitHub's JSON output contract and fetchPRMetadata so CLIOutput is structured JSON on both platforms.
+		args = []string{"pulls", num, "--repo", slug, "--output", "json"}
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
@@ -473,7 +474,8 @@ func (m *Manager) workflowIssueView(ctx context.Context, project, resolvedDir, p
 		args = []string{"issue", "view", num, "--repo", slug, "--json", ghIssueViewJSONFields}
 	} else {
 		cli = "tea"
-		args = []string{"issues", num, "--repo", slug}
+		// Why: Match GitHub's JSON output contract and fetchIssueBody so CLIOutput is structured JSON on both platforms.
+		args = []string{"issues", num, "--repo", slug, "--output", "json"}
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {

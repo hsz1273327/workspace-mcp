@@ -43,6 +43,13 @@ if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
     echo "issue not found" >&2
     exit 1
   fi
+  case "$*" in
+    *"--json "*) ;;
+    *) echo "missing --json flag" >&2; exit 2 ;;
+  esac
+  case "$*" in
+    *projectCards*|*projectItems*) echo "deprecated classic projects field queried" >&2; exit 3 ;;
+  esac
   echo '{"number":201,"title":"Avoid deprecated projectCards","state":"OPEN","body":"details","url":"https://github.com/owner/repo/issues/201"}'
   exit 0
 fi
@@ -51,6 +58,13 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
     echo "pr not found" >&2
     exit 1
   fi
+  case "$*" in
+    *"--json "*) ;;
+    *) echo "missing --json flag" >&2; exit 2 ;;
+  esac
+  case "$*" in
+    *projectCards*|*projectItems*) echo "deprecated classic projects field queried" >&2; exit 3 ;;
+  esac
   echo '{"number":208,"title":"BG fetch and pull","state":"MERGED","headRefName":"feature/bg","baseRefName":"master"}'
   exit 0
 fi
@@ -59,12 +73,16 @@ exit 1
 	teaScript := `#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "` + teaLog + `"
+case "$*" in
+  *"--output json"*) ;;
+  *) echo "missing --output json flag" >&2; exit 2 ;;
+esac
 if [ "$1" = "issues" ] && [ "$2" = "4" ]; then
-  echo "Issue #4: Gitea task"
+  echo '{"index":4,"title":"Gitea task","state":"open"}'
   exit 0
 fi
 if [ "$1" = "pulls" ] && [ "$2" = "9" ]; then
-  echo "PR #9: Gitea pull"
+  echo '{"index":9,"title":"Gitea pull","state":"open"}'
   exit 0
 fi
 exit 1
@@ -128,39 +146,47 @@ exit 1
 		t.Fatalf("expected JSON CLIOutput from gh pr_view, got %q (err=%v)", prRes.CLIOutput, err)
 	}
 
-	// Verify exact gh argv logged.
+	// Verify exact gh argv logged against hardcoded gh 2.23-compatible field lists.
 	ghLogBytes, err := os.ReadFile(ghLog)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ghCalls := strings.Split(strings.TrimSpace(string(ghLogBytes)), "\n")
-	wantIssueCall := "issue view 201 --repo owner/repo --json " + ghIssueViewJSONFields
-	wantPRCall := "pr view 208 --repo owner/repo --json " + ghPRViewJSONFields
+	wantIssueCall := "issue view 201 --repo owner/repo --json number,title,body,state,labels,milestone,url,assignees,author,createdAt,updatedAt,comments"
+	wantPRCall := "pr view 208 --repo owner/repo --json number,title,body,state,isDraft,url,baseRefName,headRefName,mergeable,mergeStateStatus,reviewDecision,labels,milestone,assignees,author,createdAt,updatedAt,mergedAt,comments,reviews"
 	if len(ghCalls) != 2 || ghCalls[0] != wantIssueCall || ghCalls[1] != wantPRCall {
 		t.Fatalf("unexpected gh argv calls:\ngot:  %q\nwant: [%q, %q]", ghCalls, wantIssueCall, wantPRCall)
 	}
 
-	// Gitea issue_view and pr_view remain unchanged (no --json flag).
-	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+	// Gitea issue_view and pr_view pass --output json for platform-symmetric JSON CLIOutput.
+	giteaIssueRes, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
 		Action:      "issue_view",
 		WorkDir:     "gitea.example.com/org/app",
 		IssueNumber: 4,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("gitea issue_view failed: %v", err)
 	}
-	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+	if err := json.Unmarshal([]byte(giteaIssueRes.CLIOutput), &parsedIssue); err != nil {
+		t.Fatalf("expected JSON CLIOutput from tea issue_view, got %q (err=%v)", giteaIssueRes.CLIOutput, err)
+	}
+	giteaPRRes, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
 		Action:   "pr_view",
 		WorkDir:  "gitea.example.com/org/app",
 		PRNumber: 9,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("gitea pr_view failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(giteaPRRes.CLIOutput), &parsedPR); err != nil {
+		t.Fatalf("expected JSON CLIOutput from tea pr_view, got %q (err=%v)", giteaPRRes.CLIOutput, err)
 	}
 	teaLogBytes, err := os.ReadFile(teaLog)
 	if err != nil {
 		t.Fatal(err)
 	}
 	teaCalls := strings.Split(strings.TrimSpace(string(teaLogBytes)), "\n")
-	if len(teaCalls) != 2 || teaCalls[0] != "issues 4 --repo org/app" || teaCalls[1] != "pulls 9 --repo org/app" {
+	if len(teaCalls) != 2 || teaCalls[0] != "issues 4 --repo org/app --output json" || teaCalls[1] != "pulls 9 --repo org/app --output json" {
 		t.Fatalf("unexpected tea argv calls: %q", teaCalls)
 	}
 
