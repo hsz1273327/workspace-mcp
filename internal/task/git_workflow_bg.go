@@ -114,7 +114,7 @@ func (m *Manager) hasActiveRepoCommandOrBGTaskLocked(repoRoot string) bool {
 
 // acquireSyncGitWriteLock acquires the per-repository write semaphore for a synchronous
 // write-gated git_workflow or repo-write action, failing fast if a background git operation is already
-// active on repoRoot so callers do not stall behind a long-running fetch/pull.
+// active on repoRoot so callers do not stall behind a long-running fetch/pull/push.
 // Why: Only synchronous git_workflow writes set publishSyncGitWrite=true so they block concurrent
 // RunBash/RunPython/StartBG/StartExternalBG/BeginRepoReadActivity callers; BeginRepoWriteActivityContext
 // passes publishSyncGitWrite=false because callers such as review_code intentionally hold the write
@@ -131,7 +131,7 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	//Why: Check activeGitWrite and attempt a non-blocking semaphore send inside the same
 	// m.mu critical section as startGitWorkflowBG so a racing background launch cannot slip
 	// between the map check and semaphore acquisition and stall this sync caller behind a
-	// long-running fetch/pull. When sem is held by another sync writer, increment
+	// long-running fetch/pull/push. When sem is held by another sync writer, increment
 	// repoWriteWaiters before releasing m.mu so startGitWorkflowBG cannot jump ahead of
 	// queued sync writers if the current holder releases sem.
 	m.mu.Lock()
@@ -380,9 +380,9 @@ func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action str
 	return commit, release, releaseWriteLock, nil
 }
 
-// startGitWorkflowBG launches a background control-plane git fetch or pull under the unified
+// startGitWorkflowBG launches a background control-plane git fetch, pull, or push under the unified
 // launchBGTask supervisor, enforcing per-repository write mutual exclusion, host-scoped
-// credentials, SafeGitArgs, --no-rebase, lifecycle tracking, and log secret redaction.
+// credentials, SafeGitArgs, origin-only/no-force/--no-rebase guardrails, lifecycle tracking, and log secret redaction.
 func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir string, args []string, timeout time.Duration) (*GitWorkflowResult, error) {
 	var releaseWriteLock func()
 	cmdLabel := "git " + strings.Join(args, " ")
