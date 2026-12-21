@@ -572,6 +572,16 @@ logging:
   task_log_retention: "168h"
 
 notifications:
+  # 始终发送完成通知的后台任务类型（不受 min_bg_duration 耗时阈值过滤；默认 ["review", "subagent"]）
+  # 可选值: shell | clone | git | devcontainer | review | subagent | external
+  # 环境变量覆盖: WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS（逗号分隔；设为 "none" 清空默认列表）
+  always_notify_kinds:
+    - "review"
+    - "subagent"
+  # 非 always_notify_kinds 后台任务（如 start_bg / shell、git、clone 等）触发完成通知的最小运行耗时阈值（默认 "30s"）
+  # 低于该阈值的短命后台任务默认静默（避免与同步 bg_task wait 重复触发邮件唤醒）；设为 "0s" 可禁用耗时过滤，或通过 start_bg(notify=true|false) 逐任务覆盖
+  # 环境变量覆盖: WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION
+  min_bg_duration: "30s"
   email:
     # 开启后，后台任务结束时自动发送摘要邮件（可配合 Gemini 邮件触发器自动唤醒 Agent；默认 false）
     # 环境变量覆盖: WORKSPACE_MCP_EMAIL_ENABLED

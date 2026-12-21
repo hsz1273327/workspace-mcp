@@ -45,6 +45,7 @@ type bgLaunchSpec struct {
 	CommandLabel     string
 	Timeout          time.Duration
 	DefaultTimeout   time.Duration
+	NotifyOverride   *bool
 	ExtraCheckLocked func() error
 	// Reserve overrides default reserveBGSlotWithID (used by DevContainer lifecycle tasks
 	// that must atomically acquire activeLifecycle alongside the BG slot).
@@ -276,19 +277,20 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 			LogPath:     logPath,
 			RuntimeMode: rtMode,
 		},
-		repoRoot:      repoRoot,
-		execID:        execID,
-		cmd:           cmd,
-		cancel:        cancel,
-		customCancel:  customCancel,
-		formatSummary: prep.FormatSummary,
-		buf:           buf,
-		logFile:       logFile,
-		tempDir:       prep.TempDir,
-		doneCh:        make(chan struct{}),
-		beforeReap:    prep.BeforeReap,
-		onReaped:      prep.OnReaped,
-		onComplete:    finalOnComplete,
+		repoRoot:       repoRoot,
+		execID:         execID,
+		cmd:            cmd,
+		cancel:         cancel,
+		customCancel:   customCancel,
+		formatSummary:  prep.FormatSummary,
+		buf:            buf,
+		logFile:        logFile,
+		tempDir:        prep.TempDir,
+		doneCh:         make(chan struct{}),
+		beforeReap:     prep.BeforeReap,
+		onReaped:       prep.OnReaped,
+		onComplete:     finalOnComplete,
+		notifyOverride: cloneBoolPtr(spec.NotifyOverride),
 	}
 	if redacting != nil {
 		bt.flushFn = func() { _ = redacting.Flush() }

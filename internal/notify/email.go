@@ -27,6 +27,7 @@ const (
 // TaskCompletionEvent carries structured metadata for a finished background task.
 type TaskCompletionEvent struct {
 	TaskID     string
+	Kind       string
 	Project    string
 	WorkDir    string
 	Command    string

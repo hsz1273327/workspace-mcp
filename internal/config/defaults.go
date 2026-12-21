@@ -131,6 +131,8 @@ func Default() *Config {
 			TaskLogRetention: Duration{Duration: 168 * time.Hour},
 		},
 		Notifications: NotificationsConfig{
+			AlwaysNotifyKinds: []string{"review", "subagent"},
+			MinBGDuration:     Duration{Duration: 30 * time.Second},
 			Email: EmailNotificationConfig{
 				Enabled:       false,
 				SMTPPort:      587,

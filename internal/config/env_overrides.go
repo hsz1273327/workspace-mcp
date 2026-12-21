@@ -497,6 +497,21 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 		cfg.Logging.TaskLogRetention = Duration{Duration: d}
 	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS")); v != "" {
+		//Why: Allow explicit "none" sentinel so env-only deployments can clear default always_notify_kinds.
+		if strings.EqualFold(v, "none") {
+			cfg.Notifications.AlwaysNotifyKinds = []string{}
+		} else if kinds := splitCSV(v); len(kinds) > 0 {
+			cfg.Notifications.AlwaysNotifyKinds = kinds
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION=%q: %w", v, err)
+		}
+		cfg.Notifications.MinBGDuration = Duration{Duration: d}
+	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_ENABLED")); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {

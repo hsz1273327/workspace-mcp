@@ -52,6 +52,7 @@ type Limits struct {
 	TaskLogRetention       time.Duration
 	ControlCLI             ControlCLIPolicy
 	Sandbox                security.SandboxConfig
+	Notifications          NotificationPolicy
 }
 
 // SyncResult captures the outcome of a synchronous command execution.
@@ -123,6 +124,7 @@ type Manager struct {
 	output            *security.OutputProcessor
 	limits            Limits
 	controlPolicy     *compiledControlCLIPolicy
+	notifyPolicy      compiledNotificationPolicy
 	credentials       *ControlCredentials
 	allowedCloneHosts []string
 
@@ -175,6 +177,7 @@ type bgTask struct {
 	renderedSummary string
 	summaryMu       sync.Mutex
 	liveSummary     *liveSummaryState
+	notifyOverride  *bool
 	killRequested   bool
 	leaderExited    bool
 	reaped          bool
@@ -482,6 +485,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		output:                output,
 		limits:                limits,
 		controlPolicy:         compileControlCLIPolicy(limits.ControlCLI),
+		notifyPolicy:          compileNotificationPolicy(limits.Notifications),
 		tasks:                 make(map[string]*bgTask),
 		activeSync:            make(map[string]int),
 		activeSyncLogs:        make(map[string]struct{}),
@@ -1369,6 +1373,12 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 // process group and returns its initial task metadata. Direct invocations of gh or tea are
 // rejected so forge CLIs always run on the control plane via RunControlCLI.
 func (m *Manager) StartBG(project, workDir, command string, timeout time.Duration) (*BGTaskInfo, error) {
+	return m.StartBGWithOptions(project, workDir, command, timeout, StartBGOptions{})
+}
+
+// StartBGWithOptions starts a long-running command inside a <host>/<owner>/<repo> directory
+// with optional per-task settings such as explicit completion notification overrides.
+func (m *Manager) StartBGWithOptions(project, workDir, command string, timeout time.Duration, opts StartBGOptions) (*BGTaskInfo, error) {
 	if strings.TrimSpace(command) == "" {
 		return nil, errors.New("command cannot be empty")
 	}
@@ -1386,13 +1396,14 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
 	return m.launchBGTask(bgLaunchSpec{
-		IDPrefix:     "bg",
-		Kind:         BGTaskKindShell,
-		Project:      project,
-		RepoRoot:     repoRoot,
-		WorkDir:      resolvedDir,
-		CommandLabel: command,
-		Timeout:      timeout,
+		IDPrefix:       "bg",
+		Kind:           BGTaskKindShell,
+		Project:        project,
+		RepoRoot:       repoRoot,
+		WorkDir:        resolvedDir,
+		CommandLabel:   command,
+		Timeout:        timeout,
+		NotifyOverride: opts.Notify,
 		ExtraCheckLocked: func() error {
 			if m.activeLifecycle[repoRoot] > 0 {
 				return fmt.Errorf("cannot start background task for %q while a Dev Container lifecycle operation is in progress", project)
@@ -1745,18 +1756,28 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		"duration_ms", now.Sub(snap.StartedAt).Milliseconds(),
 	)
 
-	m.dispatchNotification(notify.TaskCompletionEvent{
-		TaskID:     snap.ID,
-		Project:    snap.Project,
-		WorkDir:    snap.WorkDir,
-		Command:    snap.Command,
-		Status:     string(snap.Status),
-		ExitCode:   snap.ExitCode,
-		StartedAt:  snap.StartedAt,
-		FinishedAt: now,
-		LogPath:    snap.LogPath,
-		OutputTail: outputTail,
-	})
+	duration := now.Sub(snap.StartedAt)
+	if m.notifyPolicy.shouldNotify(snap.Kind, duration, bt.notifyOverride) {
+		m.dispatchNotification(notify.TaskCompletionEvent{
+			TaskID:     snap.ID,
+			Kind:       string(snap.Kind),
+			Project:    snap.Project,
+			WorkDir:    snap.WorkDir,
+			Command:    snap.Command,
+			Status:     string(snap.Status),
+			ExitCode:   snap.ExitCode,
+			StartedAt:  snap.StartedAt,
+			FinishedAt: now,
+			LogPath:    snap.LogPath,
+			OutputTail: outputTail,
+		})
+	} else {
+		slog.Debug("suppressed background task notification by policy",
+			"task_id", snap.ID,
+			"kind", snap.Kind,
+			"duration_ms", duration.Milliseconds(),
+		)
+	}
 }
 
 // pruneFinishedLocked evicts the oldest completed/failed/killed/timed-out tasks when
