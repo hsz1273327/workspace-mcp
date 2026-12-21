@@ -170,14 +170,18 @@ func (m *Manager) Drain(ctx context.Context) bool {
 
 // Shutdown terminates all running background and in-flight synchronous tasks cleanly
 // within the default 4s drain window and waits briefly for in-flight notifications.
+// This convenience helper intentionally uses a shorter 4s timeout for direct/test
+// callers; production server shutdown should call Drain(ctx) with a longer budget
+// (e.g. ShutdownOrchestrator's 30s default) so slow OnComplete hooks finish cleanly.
 // It does not close externally injected ControlCredentials.
 func (m *Manager) Shutdown() {
 	_ = m.ShutdownWithStatus()
 }
 
 // ShutdownWithStatus terminates all running background and in-flight synchronous tasks
-// within the default 4s drain window, waits briefly for in-flight notifications, and
-// reports whether all running tasks drained cleanly. It never closes externally injected
+// within the default 4s convenience drain window, waits briefly for in-flight notifications,
+// and reports whether all running tasks drained cleanly. Production shutdown paths should
+// invoke Drain(ctx) with a 30s+ context budget. It never closes externally injected
 // ControlCredentials.
 func (m *Manager) ShutdownWithStatus() bool {
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 4*time.Second)

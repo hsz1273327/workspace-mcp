@@ -13,10 +13,11 @@ import (
 // pidfdOpenFn allows tests to simulate EPERM/ENOSYS when pidfd_open is blocked.
 var pidfdOpenFn = unix.PidfdOpen
 
-// ProcessGroupPin holds a Linux pidfd referencing a started command leader so
-// the kernel cannot recycle its numeric PID/PGID while callers coordinate
-// process-group signaling with cmd.Wait(). Close must be called only after
-// cmd.Wait() returns and all concurrent signaling paths have finished.
+// ProcessGroupPin holds a Linux pidfd referencing a started command leader for
+// lifecycle tracking. Note that a pidfd does NOT prevent the kernel from recycling
+// the numeric PID/PGID after cmd.Wait() reaps the child, so callers must never
+// rely on ProcessGroupPin to justify post-reap numeric PID/PGID signaling (see
+// ReapGuard.DoIfNotReaped). Close must be called only after cmd.Wait() returns.
 type ProcessGroupPin struct {
 	once   sync.Once
 	closed atomic.Bool
@@ -38,7 +39,8 @@ func PinProcessGroup(cmd *exec.Cmd) *ProcessGroupPin {
 	return &ProcessGroupPin{fd: fd}
 }
 
-// Pinned reports whether this handle actively pins a leader PID in the kernel.
+// Pinned reports whether this handle holds an open pidfd for the started leader
+// (for lifecycle tracking only; it does not authorize post-reap numeric signaling).
 func (p *ProcessGroupPin) Pinned() bool {
 	return p != nil && !p.closed.Load()
 }

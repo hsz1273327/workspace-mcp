@@ -371,11 +371,13 @@ func resolveMountHostPath(source, workspaceFolder string) (string, error) {
 		}
 		s = filepath.Join(home, strings.TrimPrefix(s, "~"))
 	}
-	//Why: On non-Windows hosts (and for Windows drive-relative paths like "C:foo"),
-	// filepath.IsAbs returns false for Windows drive/UNC paths; reject them fail-closed
-	// before filepath.Join(workspaceFolder, s) can misclassify them as workspace-relative.
-	if (hasWindowsDrivePrefix(s) || strings.HasPrefix(s, `\\`)) && !filepath.IsAbs(s) {
-		return "", errors.New("windows drive or UNC host paths are not allowed")
+	//Why: On non-Windows hosts (and on Windows for drive-relative paths like "C:foo" or
+	// single-leading-separator rooted paths like "\outside", "/outside", "\??\C:\outside"),
+	// filepath.IsAbs returns false even though Windows/devcontainer CLI resolves them against
+	// a drive root or device namespace; reject them fail-closed before filepath.Join can
+	// misclassify them as workspace-relative.
+	if (hasWindowsDrivePrefix(s) || strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`)) && !filepath.IsAbs(s) {
+		return "", errors.New("rooted, drive-prefixed, or UNC host paths without an absolute host root are not allowed")
 	}
 	if !filepath.IsAbs(s) {
 		s = filepath.Join(workspaceFolder, s)
@@ -503,6 +505,9 @@ func normalizeOverrideMountPaths(cfg map[string]any, workspaceFolder string) {
 func isRelativeMountHostSource(source string) bool {
 	s := strings.TrimSpace(source)
 	if s == "" || filepath.IsAbs(s) {
+		return false
+	}
+	if hasWindowsDrivePrefix(s) || strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) {
 		return false
 	}
 	if strings.HasPrefix(s, "${localWorkspaceFolder}") || strings.HasPrefix(s, "${workspaceFolder}") {

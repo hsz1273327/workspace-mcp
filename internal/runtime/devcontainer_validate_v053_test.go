@@ -146,6 +146,46 @@ func TestValidateMountsRejectsWindowsDriveLetterAndUNCShortSyntax(t *testing.T) 
 			wantError: true,
 		},
 		{
+			name: "runArgs -v single leading backslash rooted path",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "\\outside:/mnt"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "runArgs -v Windows NT device namespace path",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"runArgs": ["-v", "\\??\\C:\\outside:/mnt"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "mounts short-syntax single leading backslash",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"mounts": ["\\outside:/mnt"]
+			}`,
+			wantError: true,
+		},
+		{
+			name: "workspaceMount single leading slash outside workspace",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"workspaceMount": "source=/outside,target=/workspace,type=bind"
+			}`,
+			wantError: true,
+		},
+		{
+			name: "workspaceMount single leading backslash",
+			cfgJSON: `{
+				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+				"workspaceMount": "source=\\outside,target=/workspace,type=bind"
+			}`,
+			wantError: true,
+		},
+		{
 			name: "valid named volume still allowed",
 			cfgJSON: `{
 				"image": "mcr.microsoft.com/devcontainers/base:ubuntu",
@@ -173,5 +213,17 @@ func TestValidateMountsRejectsWindowsDriveLetterAndUNCShortSyntax(t *testing.T) 
 				t.Fatalf("expected success for %s, got: %v", tc.name, err)
 			}
 		})
+	}
+
+	for _, src := range []string{`\outside`, `/outside`, `\??\C:\outside`, `C:\outside`, `C:outside`, `\\server\share`} {
+		if isRelativeMountHostSource(src) {
+			t.Fatalf("isRelativeMountHostSource(%q) = true, want false", src)
+		}
+	}
+	if _, err := resolveMountHostPath(`\outside`, t.TempDir()); err == nil {
+		t.Fatal("resolveMountHostPath(\\outside) succeeded, want error")
+	}
+	if _, err := resolveMountHostPath(`\??\C:\outside`, t.TempDir()); err == nil {
+		t.Fatal("resolveMountHostPath(\\??\\C:\\outside) succeeded, want error")
 	}
 }
