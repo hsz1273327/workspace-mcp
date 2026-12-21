@@ -268,7 +268,7 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "bg_task",
-		Description: "Inspect, wait/poll, or terminate background tasks. Use action=list to list tracked tasks; action=wait to wait up to wait_timeout_sec (defaults to server execution.default_bg_wait_timeout [25s], smoothly clamped to execution.max_bg_wait_timeout [60s] and optional per-client max_bg_wait_timeout; set wait_timeout_sec=0 for immediate non-blocking poll; emits MCP notifications/progress heartbeats when a progressToken is supplied) and read incremental output (pass next_offset on subsequent calls; strips ANSI/CR by default unless raw_output=true); action=kill to terminate a running task and its process group (requires write capability).",
+		Description: "Inspect, wait/poll, or terminate background tasks. Use action=list to list tracked tasks (with total_bytes); action=wait to wait up to wait_timeout_sec (defaults to server execution.default_bg_wait_timeout [25s], smoothly clamped to execution.max_bg_wait_timeout [60s] and optional per-client max_bg_wait_timeout; set wait_timeout_sec=0 for immediate non-blocking poll; emits MCP notifications/progress heartbeats when a progressToken is supplied) and read incremental output (offset/max_bytes), tail output (tail_bytes), or compact review/subagent summaries (output_mode=summary|rendered stripping thinking_delta JSONL noise), returning total_bytes and next_offset (strips ANSI/CR by default unless raw_output=true); action=kill to terminate a running task and its process group (requires write capability).",
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
 		action := strings.ToLower(strings.TrimSpace(in.Action))
 		switch action {
@@ -296,8 +296,14 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec < 0 {
 				return nil, nil, errors.New("wait_timeout_sec must be >= 0")
 			}
+			outputMode := task.BGOutputMode(in.OutputMode)
 			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec == 0 {
-				res, err = deps.Tasks.PollBGAuthorized(in.ID, in.Offset, in.MaxBytes, authFn)
+				res, err = deps.Tasks.PollBGWithOptions(in.ID, in.Offset, in.MaxBytes, task.WaitBGOptions{
+					Authorize:  authFn,
+					TailBytes:  in.TailBytes,
+					OutputMode: outputMode,
+					RawOutput:  in.RawOutput,
+				})
 			} else {
 				var waitDur time.Duration
 				if in.WaitTimeoutSec != nil {
@@ -307,6 +313,9 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 					WaitTimeout:     waitDur,
 					MaxWaitOverride: authz.MaxBGWaitTimeout(security.OAuthClientIDFromContext(ctx)),
 					Authorize:       authFn,
+					TailBytes:       in.TailBytes,
+					OutputMode:      outputMode,
+					RawOutput:       in.RawOutput,
 				}
 				var progressToken any
 				if req != nil && req.Params != nil {
