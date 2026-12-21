@@ -1,0 +1,180 @@
+package task
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+func TestForgeWorkflowViewActionsAvoidDeprecatedProjectCards(t *testing.T) {
+	if strings.Contains(ghIssueViewJSONFields, "projectCards") || strings.Contains(ghIssueViewJSONFields, "projectItems") {
+		t.Fatalf("ghIssueViewJSONFields must not include deprecated classic project fields: %s", ghIssueViewJSONFields)
+	}
+	if strings.Contains(ghPRViewJSONFields, "projectCards") || strings.Contains(ghPRViewJSONFields, "projectItems") {
+		t.Fatalf("ghPRViewJSONFields must not include deprecated classic project fields: %s", ghPRViewJSONFields)
+	}
+
+	wsRoot := t.TempDir()
+	ghRepo := filepath.Join(wsRoot, "github.com", "owner", "repo")
+	giteaRepo := filepath.Join(wsRoot, "gitea.example.com", "org", "app")
+	for _, d := range []string{ghRepo, giteaRepo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stateDir := t.TempDir()
+	binDir := t.TempDir()
+	ghLog := filepath.Join(stateDir, "gh.log")
+	teaLog := filepath.Join(stateDir, "tea.log")
+
+	ghScript := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "` + ghLog + `"
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  if [ "$3" = "999" ]; then
+    echo "issue not found" >&2
+    exit 1
+  fi
+  echo '{"number":201,"title":"Avoid deprecated projectCards","state":"OPEN","body":"details","url":"https://github.com/owner/repo/issues/201"}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  if [ "$3" = "999" ]; then
+    echo "pr not found" >&2
+    exit 1
+  fi
+  echo '{"number":208,"title":"BG fetch and pull","state":"MERGED","headRefName":"feature/bg","baseRefName":"master"}'
+  exit 0
+fi
+exit 1
+`
+	teaScript := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "` + teaLog + `"
+if [ "$1" = "issues" ] && [ "$2" = "4" ]; then
+  echo "Issue #4: Gitea task"
+  exit 0
+fi
+if [ "$1" = "pulls" ] && [ "$2" = "9" ]; then
+  echo "PR #9: Gitea pull"
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(binDir, "gh"), []byte(ghScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "tea"), []byte(teaScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/owner/repo", "gitea.example.com/org/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	outProc := security.NewOutputProcessor(t.TempDir(), 65536, nil)
+	mgr := NewManager(guard, router, outProc, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     20 * time.Second,
+		MaxBGTasks:         4,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+		ControlCLI:         DefaultControlCLIPolicy(),
+	})
+
+	ctx := context.Background()
+
+	// GitHub issue_view passes explicit --json fields without projectCards.
+	issueRes, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "issue_view",
+		WorkDir:     "github.com/owner/repo",
+		IssueNumber: 201,
+	})
+	if err != nil {
+		t.Fatalf("gh issue_view failed: %v", err)
+	}
+	if issueRes.Action != "issue_view" || issueRes.Platform != ForgePlatformGitHub || issueRes.IssueNumber != 201 {
+		t.Fatalf("unexpected issue_view result metadata: %+v", issueRes)
+	}
+	var parsedIssue map[string]any
+	if err := json.Unmarshal([]byte(issueRes.CLIOutput), &parsedIssue); err != nil {
+		t.Fatalf("expected JSON CLIOutput from gh issue_view, got %q (err=%v)", issueRes.CLIOutput, err)
+	}
+
+	// GitHub pr_view passes explicit --json fields without projectCards.
+	prRes, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:   "pr_view",
+		WorkDir:  "github.com/owner/repo",
+		PRNumber: 208,
+	})
+	if err != nil {
+		t.Fatalf("gh pr_view failed: %v", err)
+	}
+	if prRes.Action != "pr_view" || prRes.Platform != ForgePlatformGitHub || prRes.PRNumber != 208 {
+		t.Fatalf("unexpected pr_view result metadata: %+v", prRes)
+	}
+	var parsedPR map[string]any
+	if err := json.Unmarshal([]byte(prRes.CLIOutput), &parsedPR); err != nil {
+		t.Fatalf("expected JSON CLIOutput from gh pr_view, got %q (err=%v)", prRes.CLIOutput, err)
+	}
+
+	// Verify exact gh argv logged.
+	ghLogBytes, err := os.ReadFile(ghLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghCalls := strings.Split(strings.TrimSpace(string(ghLogBytes)), "\n")
+	wantIssueCall := "issue view 201 --repo owner/repo --json " + ghIssueViewJSONFields
+	wantPRCall := "pr view 208 --repo owner/repo --json " + ghPRViewJSONFields
+	if len(ghCalls) != 2 || ghCalls[0] != wantIssueCall || ghCalls[1] != wantPRCall {
+		t.Fatalf("unexpected gh argv calls:\ngot:  %q\nwant: [%q, %q]", ghCalls, wantIssueCall, wantPRCall)
+	}
+
+	// Gitea issue_view and pr_view remain unchanged (no --json flag).
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:      "issue_view",
+		WorkDir:     "gitea.example.com/org/app",
+		IssueNumber: 4,
+	}); err != nil {
+		t.Fatalf("gitea issue_view failed: %v", err)
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{
+		Action:   "pr_view",
+		WorkDir:  "gitea.example.com/org/app",
+		PRNumber: 9,
+	}); err != nil {
+		t.Fatalf("gitea pr_view failed: %v", err)
+	}
+	teaLogBytes, err := os.ReadFile(teaLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	teaCalls := strings.Split(strings.TrimSpace(string(teaLogBytes)), "\n")
+	if len(teaCalls) != 2 || teaCalls[0] != "issues 4 --repo org/app" || teaCalls[1] != "pulls 9 --repo org/app" {
+		t.Fatalf("unexpected tea argv calls: %q", teaCalls)
+	}
+
+	// Non-zero exit and invalid numbers propagate errors cleanly.
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "issue_view", WorkDir: "github.com/owner/repo", IssueNumber: 0}); err == nil {
+		t.Fatal("expected error for non-positive issue_number")
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "pr_view", WorkDir: "github.com/owner/repo", PRNumber: 0}); err == nil {
+		t.Fatal("expected error for non-positive pr_number")
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "issue_view", WorkDir: "github.com/owner/repo", IssueNumber: 999}); err == nil || !strings.Contains(err.Error(), "gh issue_view #999 failed (exit 1)") {
+		t.Fatalf("expected gh issue_view exit error, got: %v", err)
+	}
+	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "pr_view", WorkDir: "github.com/owner/repo", PRNumber: 999}); err == nil || !strings.Contains(err.Error(), "gh pr_view #999 failed (exit 1)") {
+		t.Fatalf("expected gh pr_view exit error, got: %v", err)
+	}
+}

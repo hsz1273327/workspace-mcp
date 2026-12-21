@@ -12,6 +12,15 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
+// Why: Explicit --json field lists omit deprecated GitHub classic Projects fields
+// (projectCards / projectItems) that older gh binaries (e.g. Debian bookworm gh 2.23)
+// still query by default when running `gh issue view` or `gh pr view` without --json,
+// which GitHub's GraphQL API now rejects after sunsetting Projects (classic).
+const (
+	ghIssueViewJSONFields = "number,title,body,state,labels,milestone,url,assignees,author,createdAt,updatedAt,comments"
+	ghPRViewJSONFields    = "number,title,body,state,isDraft,url,baseRefName,headRefName,mergeable,mergeStateStatus,reviewDecision,labels,milestone,assignees,author,createdAt,updatedAt,mergedAt,comments,reviews"
+)
+
 // IsForgeWorkflowReadOnlyAction reports whether a forge_workflow action is strictly
 // read-only (safe for reviewer clients under RBAC).
 func IsForgeWorkflowReadOnlyAction(action string) bool {
@@ -172,7 +181,7 @@ func (m *Manager) workflowPRView(ctx context.Context, project, resolvedDir, plat
 	var args []string
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
-		args = []string{"pr", "view", num, "--repo", slug}
+		args = []string{"pr", "view", num, "--repo", slug, "--json", ghPRViewJSONFields}
 	} else {
 		cli = "tea"
 		args = []string{"pulls", num, "--repo", slug}
@@ -461,7 +470,7 @@ func (m *Manager) workflowIssueView(ctx context.Context, project, resolvedDir, p
 	var args []string
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
-		args = []string{"issue", "view", num, "--repo", slug}
+		args = []string{"issue", "view", num, "--repo", slug, "--json", ghIssueViewJSONFields}
 	} else {
 		cli = "tea"
 		args = []string{"issues", num, "--repo", slug}
