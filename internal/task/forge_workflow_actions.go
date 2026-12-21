@@ -108,16 +108,6 @@ func (m *Manager) evaluateForgePRGateDirect(ctx context.Context, repoRoot, resol
 	return nil
 }
 
-func normalizeForgeLimit(limit int) int {
-	if limit <= 0 {
-		return defaultWorkflowListLimit
-	}
-	if limit > maxWorkflowListLimit {
-		return maxWorkflowListLimit
-	}
-	return limit
-}
-
 func (m *Manager) workflowPRList(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -132,7 +122,11 @@ func (m *Manager) workflowPRList(ctx context.Context, project, resolvedDir, plat
 	default:
 		return nil, fmt.Errorf("invalid pr_list state %q (must be open, closed, merged, or all)", req.State)
 	}
-	limit := normalizeForgeLimit(req.Limit)
+	//Why: Reuse normalizeWorkflowListLimit so negative limits fail closed consistently across all list actions.
+	limit, err := normalizeWorkflowListLimit(req.Limit)
+	if err != nil {
+		return nil, err
+	}
 
 	var cli string
 	var args []string
@@ -719,7 +713,10 @@ func (m *Manager) workflowRunList(ctx context.Context, project, resolvedDir, pla
 	if err != nil {
 		return nil, err
 	}
-	limit := normalizeForgeLimit(req.Limit)
+	limit, err := normalizeWorkflowListLimit(req.Limit)
+	if err != nil {
+		return nil, err
+	}
 	args := []string{"run", "list", "--repo", slug, "--limit", strconv.Itoa(limit)}
 	if branch := strings.TrimSpace(req.Branch); branch != "" {
 		validBranch, bErr := validateGitBranchOrTagName(branch, "branch")
@@ -774,7 +771,10 @@ func (m *Manager) workflowReleaseList(ctx context.Context, project, resolvedDir,
 	if err != nil {
 		return nil, err
 	}
-	limit := normalizeForgeLimit(req.Limit)
+	limit, err := normalizeWorkflowListLimit(req.Limit)
+	if err != nil {
+		return nil, err
+	}
 	var cli string
 	var args []string
 	if platform == ForgePlatformGitHub {

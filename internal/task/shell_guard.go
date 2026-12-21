@@ -53,6 +53,7 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 	var pendingHereStrings []string
 	var cmdArgs []string
 	var pipedInputs []string
+	var execScan executorScanState
 	flushEval := func() (string, bool) {
 		if !inEval {
 			return "", false
@@ -75,6 +76,7 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 		nextIsShellScript = false
 		pendingHereStrings = nil
 		cmdArgs = nil
+		execScan.reset()
 	}
 	var pendingHeredocs []pendingHeredoc
 	i := 0
@@ -133,6 +135,9 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 			if fb, blocked := flushEval(); blocked {
 				return fb, true
 			}
+			if fb, blocked := execScan.flush(depth); blocked {
+				return fb, true
+			}
 			expectCmd = true
 			resetCmdState()
 			i++
@@ -151,6 +156,9 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 		// Command separators and subshell/group openers reset command position.
 		if c == ';' || c == '|' || c == '&' || c == '(' || c == '{' {
 			if fb, blocked := flushEval(); blocked {
+				return fb, true
+			}
+			if fb, blocked := execScan.flush(depth); blocked {
 				return fb, true
 			}
 			isSinglePipe := c == '|' && (i+1 >= n || script[i+1] != '|')
@@ -172,6 +180,9 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 		// Closing delimiters end the current command without starting a new one.
 		if c == ')' || c == '}' {
 			if fb, blocked := flushEval(); blocked {
+				return fb, true
+			}
+			if fb, blocked := execScan.flush(depth); blocked {
 				return fb, true
 			}
 			pipedInputs = nil
@@ -263,6 +274,8 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 						return fb, true
 					}
 				}
+			} else {
+				execScan.enterCommand(baseCmd)
 			}
 			expectCmd = false
 			continue
@@ -271,6 +284,9 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 		if inEval {
 			evalArgs = append(evalArgs, tok)
 			continue
+		}
+		if fb, blocked := execScan.consumeArg(tok, hasSubst, depth); blocked {
+			return fb, true
 		}
 		if !strings.HasPrefix(tok, "-") {
 			cmdArgs = append(cmdArgs, tok)
@@ -319,6 +335,9 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 	}
 
 	if fb, blocked := flushEval(); blocked {
+		return fb, true
+	}
+	if fb, blocked := execScan.flush(depth); blocked {
 		return fb, true
 	}
 	return "", false
@@ -797,111 +816,6 @@ func isShellEnvAssignment(tok string) bool {
 		}
 	}
 	return true
-}
-
-func matchShellCommandPrefix(tok string) (string, bool) {
-	base := path.Base(tok)
-	switch base {
-	case "if", "then", "else", "elif", "do", "while", "until", "!", "time", "env", "command", "exec", "nohup", "builtin", "sudo", "xargs", "timeout", "nice":
-		return base, true
-	default:
-		return "", false
-	}
-}
-
-func isShellInterpreter(base string) bool {
-	switch base {
-	case "bash", "sh", "zsh", "dash", "ksh":
-		return true
-	default:
-		return false
-	}
-}
-
-func parseShellInterpShortFlag(tok string) (hasCmdFlag, takesOptArg bool) {
-	if len(tok) < 2 || (tok[0] != '-' && tok[0] != '+') || strings.HasPrefix(tok, "--") || strings.Contains(tok, "=") {
-		return false, false
-	}
-	for i := 1; i < len(tok); i++ {
-		switch tok[i] {
-		case 'c':
-			if tok[0] == '-' {
-				hasCmdFlag = true
-			}
-		case 'o', 'O':
-			if i == len(tok)-1 {
-				takesOptArg = true
-			}
-			return hasCmdFlag, takesOptArg
-		}
-	}
-	return hasCmdFlag, takesOptArg
-}
-
-func parseEnvWrapperFlag(tok string) (inlineSplit string, expectSplitNext, expectOtherNext bool) {
-	if tok == "-S" || tok == "--split-string" {
-		return "", true, false
-	}
-	if strings.HasPrefix(tok, "--split-string=") {
-		return strings.TrimPrefix(tok, "--split-string="), false, false
-	}
-	if tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" {
-		return "", false, true
-	}
-	if strings.HasPrefix(tok, "--") || len(tok) < 2 || tok[0] != '-' {
-		return "", false, false
-	}
-	for i := 1; i < len(tok); i++ {
-		switch tok[i] {
-		case 'S':
-			if i == len(tok)-1 {
-				return "", true, false
-			}
-			return tok[i+1:], false, false
-		case 'u', 'C':
-			if i == len(tok)-1 {
-				return "", false, true
-			}
-			return "", false, false
-		}
-	}
-	return "", false, false
-}
-
-func wrapperOptionTakesArg(wrapper, opt string) bool {
-	if strings.Contains(opt, "=") {
-		return false
-	}
-	switch wrapper {
-	case "sudo":
-		switch opt {
-		case "-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host",
-			"-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user",
-			"-T", "--command-timeout", "-D", "--chdir", "-R", "--chroot":
-			return true
-		}
-	case "env":
-		switch opt {
-		case "-u", "--unset", "-C", "--chdir":
-			return true
-		}
-	case "exec":
-		return opt == "-a"
-	case "timeout":
-		switch opt {
-		case "-k", "--kill-after", "-s", "--signal":
-			return true
-		}
-	case "nice":
-		return opt == "-n" || opt == "--adjustment"
-	case "xargs":
-		switch opt {
-		case "-a", "--arg-file", "-d", "--delimiter", "-E", "-e", "-I", "-L", "-l",
-			"-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars":
-			return true
-		}
-	}
-	return false
 }
 
 func matchForbiddenForgeCLI(tok string) (string, bool) {

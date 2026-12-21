@@ -1,0 +1,400 @@
+package task
+
+import (
+	"path"
+	"strings"
+)
+
+// executorScanState tracks argument-level command execution patterns inside a
+// single simple command (find -exec/-execdir/-ok/-okdir and inline interpreter
+// payloads for python, perl, ruby, node, and awk) so substitution-style
+// executors cannot bypass detectForbiddenShellCLI.
+type executorScanState struct {
+	inFind            bool
+	inFindExec        bool
+	findExecArgs      []string
+	interpKind        string
+	expectInterpCode  bool
+	skipNextInterpArg bool
+	awkHasFile        bool
+	awkScannedProg    bool
+	awkAfterDash      bool
+}
+
+func (s *executorScanState) reset() {
+	*s = executorScanState{}
+}
+
+func (s *executorScanState) enterCommand(baseCmd string) {
+	lower := strings.ToLower(baseCmd)
+	if lower == "find" {
+		s.inFind = true
+		return
+	}
+	s.interpKind = classifyScriptInterpreter(lower)
+}
+
+func classifyScriptInterpreter(baseCmd string) string {
+	switch {
+	case baseCmd == "python" || baseCmd == "python3" || strings.HasPrefix(baseCmd, "python3.") || strings.HasPrefix(baseCmd, "python2"):
+		return "python"
+	case baseCmd == "perl" || strings.HasPrefix(baseCmd, "perl5"):
+		return "perl"
+	case baseCmd == "ruby" || strings.HasPrefix(baseCmd, "ruby3") || strings.HasPrefix(baseCmd, "ruby2"):
+		return "ruby"
+	case baseCmd == "node" || baseCmd == "nodejs":
+		return "node"
+	case baseCmd == "awk" || baseCmd == "gawk" || baseCmd == "mawk" || baseCmd == "nawk":
+		return "awk"
+	default:
+		return ""
+	}
+}
+
+func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (string, bool) {
+	if s.inFind {
+		if !s.inFindExec {
+			switch tok {
+			case "-exec", "-execdir", "-ok", "-okdir":
+				s.inFindExec = true
+				s.findExecArgs = nil
+			}
+			return "", false
+		}
+		if tok == ";" || tok == "+" {
+			fb, blocked := s.flushFindExec(depth)
+			s.inFindExec = false
+			s.findExecArgs = nil
+			return fb, blocked
+		}
+		if hasSubst && len(s.findExecArgs) == 0 {
+			return "command-substitution", true
+		}
+		s.findExecArgs = append(s.findExecArgs, tok)
+		return "", false
+	}
+
+	if s.interpKind == "" {
+		return "", false
+	}
+	if s.skipNextInterpArg {
+		s.skipNextInterpArg = false
+		return "", false
+	}
+	if s.expectInterpCode {
+		s.expectInterpCode = false
+		return detectForbiddenInterpreterPayload(s.interpKind, tok, depth+1)
+	}
+
+	switch s.interpKind {
+	case "python":
+		if tok == "--" {
+			s.interpKind = ""
+			return "", false
+		}
+		if tok == "-c" {
+			s.expectInterpCode = true
+			return "", false
+		}
+		if strings.HasPrefix(tok, "-c") && len(tok) > 2 {
+			return detectForbiddenInterpreterPayload("python", tok[2:], depth+1)
+		}
+		if tok == "-m" || tok == "-W" || tok == "-X" {
+			s.skipNextInterpArg = true
+			return "", false
+		}
+		if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") {
+			if idx := strings.IndexByte(tok[1:], 'c'); idx >= 0 {
+				rest := tok[2+idx:]
+				if rest != "" {
+					return detectForbiddenInterpreterPayload("python", rest, depth+1)
+				}
+				s.expectInterpCode = true
+			}
+			return "", false
+		}
+		if !strings.HasPrefix(tok, "-") {
+			s.interpKind = ""
+		}
+	case "perl", "ruby":
+		if tok == "--" {
+			s.interpKind = ""
+			return "", false
+		}
+		if tok == "-e" || (s.interpKind == "perl" && tok == "-E") {
+			s.expectInterpCode = true
+			return "", false
+		}
+		if (strings.HasPrefix(tok, "-e") || (s.interpKind == "perl" && strings.HasPrefix(tok, "-E"))) && len(tok) > 2 {
+			return detectForbiddenInterpreterPayload(s.interpKind, tok[2:], depth+1)
+		}
+		if tok == "-I" || tok == "-M" || tok == "-m" || tok == "-r" || tok == "-C" {
+			s.skipNextInterpArg = true
+			return "", false
+		}
+		if !strings.HasPrefix(tok, "-") {
+			s.interpKind = ""
+		}
+	case "node":
+		if tok == "--" {
+			s.interpKind = ""
+			return "", false
+		}
+		switch tok {
+		case "-e", "--eval", "-p", "--print":
+			s.expectInterpCode = true
+			return "", false
+		case "-r", "--require", "-C", "--conditions":
+			s.skipNextInterpArg = true
+			return "", false
+		}
+		for _, prefix := range []string{"--eval=", "--print="} {
+			if strings.HasPrefix(tok, prefix) {
+				return detectForbiddenInterpreterPayload("node", strings.TrimPrefix(tok, prefix), depth+1)
+			}
+		}
+		if !strings.HasPrefix(tok, "-") {
+			s.interpKind = ""
+		}
+	case "awk":
+		if !s.awkAfterDash {
+			if tok == "--" {
+				s.awkAfterDash = true
+				return "", false
+			}
+			if tok == "-f" || tok == "--file" {
+				s.awkHasFile = true
+				s.skipNextInterpArg = true
+				return "", false
+			}
+			if strings.HasPrefix(tok, "-f") || strings.HasPrefix(tok, "--file=") {
+				s.awkHasFile = true
+				return "", false
+			}
+			if tok == "-F" || tok == "-v" || tok == "--field-separator" || tok == "--assign" {
+				s.skipNextInterpArg = true
+				return "", false
+			}
+			if strings.HasPrefix(tok, "-") {
+				return "", false
+			}
+		}
+		if !s.awkHasFile && !s.awkScannedProg {
+			s.awkScannedProg = true
+			return detectForbiddenInterpreterPayload("awk", tok, depth+1)
+		}
+	}
+	return "", false
+}
+
+func (s *executorScanState) flush(depth int) (string, bool) {
+	if s.inFindExec && len(s.findExecArgs) > 0 {
+		fb, blocked := s.flushFindExec(depth)
+		s.inFindExec = false
+		s.findExecArgs = nil
+		return fb, blocked
+	}
+	return "", false
+}
+
+func (s *executorScanState) flushFindExec(depth int) (string, bool) {
+	if len(s.findExecArgs) == 0 {
+		return "", false
+	}
+	//Why: Single-quote each find -exec/-execdir/-ok/-okdir token before recursing
+	// into detectForbiddenShellCLIDepth so nested `sh -c '...'` payloads retain their
+	// argument boundaries and cannot bypass the forge CLI guard.
+	quoted := make([]string, 0, len(s.findExecArgs))
+	for _, arg := range s.findExecArgs {
+		quoted = append(quoted, "'"+strings.ReplaceAll(arg, "'", `'\''`)+"'")
+	}
+	return detectForbiddenShellCLIDepth(strings.Join(quoted, " "), depth+1)
+}
+
+func detectForbiddenInterpreterPayload(kind, code string, depth int) (string, bool) {
+	if !interpreterCodeHasExecPrimitive(kind, code) {
+		return "", false
+	}
+	//Why: Inspect quoted string literals inside inline interpreter payloads whenever
+	// a process-execution primitive is present (e.g. subprocess.run(["gh", ...]),
+	// os.system("gh ..."), awk system("gh ..."), node execSync("gh ...")) without
+	// flagging harmless print/JSON scripts.
+	for _, lit := range extractCodeStringLiterals(code) {
+		trimmed := strings.TrimSpace(lit)
+		if trimmed == "" {
+			continue
+		}
+		if fb, blocked := matchForbiddenForgeCLI(trimmed); blocked {
+			return fb, true
+		}
+		if fb, blocked := detectForbiddenShellCLIDepth(trimmed, depth+1); blocked {
+			return fb, true
+		}
+	}
+	return "", false
+}
+
+func interpreterCodeHasExecPrimitive(kind, code string) bool {
+	lower := strings.ToLower(code)
+	switch kind {
+	case "python":
+		for _, kw := range []string{"subprocess", "os.system", "os.popen", "os.exec", "os.spawn", "pty.spawn", "commands."} {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
+	case "perl":
+		for _, kw := range []string{"system", "exec", "open", "qx", "`"} {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
+	case "ruby":
+		for _, kw := range []string{"system", "exec", "spawn", "open3", "popen", "%x", "`"} {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
+	case "node":
+		for _, kw := range []string{"child_process", "execsync", "execfile", "exec(", "spawn(", "spawnsync"} {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
+	case "awk":
+		return strings.Contains(lower, "system") || strings.Contains(code, "|")
+	}
+	return false
+}
+
+func extractCodeStringLiterals(code string) []string {
+	var out []string
+	n := len(code)
+	for i := 0; i < n; i++ {
+		ch := code[i]
+		if ch != '\'' && ch != '"' && ch != '`' {
+			continue
+		}
+		quote := ch
+		i++
+		var b strings.Builder
+		for i < n && code[i] != quote {
+			if code[i] == '\\' && i+1 < n && quote != '`' {
+				b.WriteByte(code[i+1])
+				i += 2
+				continue
+			}
+			b.WriteByte(code[i])
+			i++
+		}
+		if s := b.String(); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func matchShellCommandPrefix(tok string) (string, bool) {
+	base := path.Base(tok)
+	switch base {
+	case "if", "then", "else", "elif", "do", "while", "until", "!", "time", "env", "command", "exec", "nohup", "builtin", "sudo", "xargs", "timeout", "nice", "busybox", "toybox":
+		return base, true
+	default:
+		return "", false
+	}
+}
+
+func isShellInterpreter(base string) bool {
+	switch base {
+	case "bash", "sh", "zsh", "dash", "ksh":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseShellInterpShortFlag(tok string) (hasCmdFlag, takesOptArg bool) {
+	if len(tok) < 2 || (tok[0] != '-' && tok[0] != '+') || strings.HasPrefix(tok, "--") || strings.Contains(tok, "=") {
+		return false, false
+	}
+	for i := 1; i < len(tok); i++ {
+		switch tok[i] {
+		case 'c':
+			if tok[0] == '-' {
+				hasCmdFlag = true
+			}
+		case 'o', 'O':
+			if i == len(tok)-1 {
+				takesOptArg = true
+			}
+			return hasCmdFlag, takesOptArg
+		}
+	}
+	return hasCmdFlag, takesOptArg
+}
+
+func parseEnvWrapperFlag(tok string) (inlineSplit string, expectSplitNext, expectOtherNext bool) {
+	if tok == "-S" || tok == "--split-string" {
+		return "", true, false
+	}
+	if strings.HasPrefix(tok, "--split-string=") {
+		return strings.TrimPrefix(tok, "--split-string="), false, false
+	}
+	if tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" {
+		return "", false, true
+	}
+	if strings.HasPrefix(tok, "--") || len(tok) < 2 || tok[0] != '-' {
+		return "", false, false
+	}
+	for i := 1; i < len(tok); i++ {
+		switch tok[i] {
+		case 'S':
+			if i == len(tok)-1 {
+				return "", true, false
+			}
+			return tok[i+1:], false, false
+		case 'u', 'C':
+			if i == len(tok)-1 {
+				return "", false, true
+			}
+			return "", false, false
+		}
+	}
+	return "", false, false
+}
+
+func wrapperOptionTakesArg(wrapper, opt string) bool {
+	if strings.Contains(opt, "=") {
+		return false
+	}
+	switch wrapper {
+	case "sudo":
+		switch opt {
+		case "-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host",
+			"-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user",
+			"-T", "--command-timeout", "-D", "--chdir", "-R", "--chroot":
+			return true
+		}
+	case "env":
+		switch opt {
+		case "-u", "--unset", "-C", "--chdir":
+			return true
+		}
+	case "exec":
+		return opt == "-a"
+	case "timeout":
+		switch opt {
+		case "-k", "--kill-after", "-s", "--signal":
+			return true
+		}
+	case "nice":
+		return opt == "-n" || opt == "--adjustment"
+	case "xargs":
+		switch opt {
+		case "-a", "--arg-file", "-d", "--delimiter", "-E", "-e", "-I", "-L", "-l",
+			"-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars":
+			return true
+		}
+	}
+	return false
+}

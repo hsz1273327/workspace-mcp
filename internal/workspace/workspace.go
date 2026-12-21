@@ -532,6 +532,11 @@ func (s *Service) ReadFileContext(ctx context.Context, target string, startLine,
 	if limited.N == 0 {
 		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
 	}
+	if !emitted {
+		//Why: When startLine is beyond EOF (or the file is empty), return EndLine=0
+		// so callers never observe EndLine > TotalLines.
+		endLine = 0
+	}
 
 	rel, err := filepath.Rel(s.guard.Root(), resolved)
 	if err != nil {

@@ -11,8 +11,7 @@ const (
 )
 
 var (
-	markdownHeadingRe   = regexp.MustCompile(`^#{1,6}\s+`)
-	recognizedTestCmdRe = regexp.MustCompile(`(?i)(?:^|[\s;&|()])(?:go\s+(?:test|vet)|golangci-lint|staticcheck|govulncheck|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|lint|typecheck|verify)|vitest|jest|mocha|playwright|cypress|tsc|pytest|unittest|tox|nox|ruff|mypy|flake8|pylint|cargo\s+(?:test|check|clippy|nextest)|(?:mvn|mvnw|gradle|gradlew)\s+[^\n;|&]*(?:test|check|verify)|ctest|(?:make|just|task)\s+[^\n;|&]*(?:test|check|lint|verify)|rspec|phpunit|mix\s+test|(?:dart|flutter|swift|dotnet)\s+test|godot[^\n;|&]*(?:--test|gut|gdunit)|(?:\./|/)[^\s;&|()]*(?:test|check|verify)[^\s;&|()]*)(?:$|[\s;&|()])`)
+	markdownHeadingRe = regexp.MustCompile(`^#{1,6}\s+`)
 )
 
 func isCheckpointSectionHeading(trimmed string) bool {
@@ -147,5 +146,5 @@ func checkpointsEqual(a, b []WorkflowCheckpointState) bool {
 // invokes a recognized test, lint, vet, or verification runner rather than a trivial
 // no-op command like "echo ok".
 func isRecognizedTestCommand(command string) bool {
-	return recognizedTestCmdRe.MatchString(strings.TrimSpace(command))
+	return isRecognizedTestCommandDepth(command, 0)
 }
