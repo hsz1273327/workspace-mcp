@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"strings"
 	"time"
@@ -13,6 +14,20 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/task"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+const maxMCPTimeoutSeconds = int64(math.MaxInt64 / time.Second)
+
+// parseOptionalTimeoutSec validates a user-supplied timeout in seconds before converting
+// to time.Duration, rejecting negative values and int64 nanosecond-overflow inputs.
+func parseOptionalTimeoutSec(field string, sec int) (time.Duration, error) {
+	if sec < 0 {
+		return 0, fmt.Errorf("%s must be >= 0 (got %d)", field, sec)
+	}
+	if int64(sec) > maxMCPTimeoutSeconds {
+		return 0, fmt.Errorf("%s exceeds maximum supported duration (%d seconds)", field, maxMCPTimeoutSeconds)
+	}
+	return time.Duration(sec) * time.Second, nil
+}
 
 func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer, assetsCfg config.AssetsConfig) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -49,6 +64,10 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			return jsonToolResult(res)
 
 		case "clone":
+			timeout, err := parseOptionalTimeoutSec("timeout_sec", in.TimeoutSec)
+			if err != nil {
+				return nil, nil, err
+			}
 			cloneOpts := cloneOptionsFromConfig(deps.Config, task.CloneRepoOptions{
 				URL:        in.URL,
 				Provider:   in.Provider,
@@ -58,7 +77,7 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 				Protocol:   in.Protocol,
 				Branch:     in.Branch,
 				Depth:      in.Depth,
-				Timeout:    time.Duration(in.TimeoutSec) * time.Second,
+				Timeout:    timeout,
 				Background: in.Background,
 			})
 			if projID, resolveErr := task.ResolveCloneProjectID(cloneOpts); resolveErr != nil {
@@ -142,7 +161,11 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
-		res, err := deps.Tasks.RunBash(ctx, proj, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
+		timeout, err := parseOptionalTimeoutSec("timeout_sec", in.TimeoutSec)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := deps.Tasks.RunBash(ctx, proj, in.WorkDir, in.Script, timeout)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -165,7 +188,11 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
-		res, err := deps.Tasks.RunPython(ctx, proj, in.WorkDir, in.Script, time.Duration(in.TimeoutSec)*time.Second)
+		timeout, err := parseOptionalTimeoutSec("timeout_sec", in.TimeoutSec)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := deps.Tasks.RunPython(ctx, proj, in.WorkDir, in.Script, timeout)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -259,7 +286,11 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
-		res, err := deps.Tasks.StartBGWithOptions(proj, in.WorkDir, in.Command, time.Duration(in.TimeoutSec)*time.Second, task.StartBGOptions{
+		timeout, err := parseOptionalTimeoutSec("timeout_sec", in.TimeoutSec)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := deps.Tasks.StartBGWithOptions(proj, in.WorkDir, in.Command, timeout, task.StartBGOptions{
 			Notify: in.Notify,
 		})
 		if err != nil {
@@ -295,8 +326,12 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 				res *task.PollResult
 				err error
 			)
-			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec < 0 {
-				return nil, nil, errors.New("wait_timeout_sec must be >= 0")
+			var waitDur time.Duration
+			if in.WaitTimeoutSec != nil {
+				waitDur, err = parseOptionalTimeoutSec("wait_timeout_sec", *in.WaitTimeoutSec)
+				if err != nil {
+					return nil, nil, err
+				}
 			}
 			outputMode := task.BGOutputMode(in.OutputMode)
 			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec == 0 {
@@ -307,10 +342,6 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 					RawOutput:  in.RawOutput,
 				})
 			} else {
-				var waitDur time.Duration
-				if in.WaitTimeoutSec != nil {
-					waitDur = time.Duration(*in.WaitTimeoutSec) * time.Second
-				}
 				opts := task.WaitBGOptions{
 					WaitTimeout:     waitDur,
 					MaxWaitOverride: authz.MaxBGWaitTimeout(security.OAuthClientIDFromContext(ctx)),

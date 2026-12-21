@@ -216,7 +216,11 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 
 		title := sanitizeOneLineTitle(input.Title)
 		subCfg := deps.Subagent.Config()
-		timeout := time.Duration(input.TimeoutSec) * time.Second
+		timeout, err := parseOptionalTimeoutSec("timeout_sec", input.TimeoutSec)
+		if err != nil {
+			prepReview.Cleanup()
+			return nil, nil, err
+		}
 		if timeout <= 0 {
 			timeout = subCfg.DefaultTimeout.Duration
 		}
@@ -459,7 +463,11 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			downgradeToRead()
 		}
 
-		timeout := time.Duration(req.TimeoutSec) * time.Second
+		timeout, err := parseOptionalTimeoutSec("timeout_sec", req.TimeoutSec)
+		if err != nil {
+			writeReviewError(w, deps, http.StatusBadRequest, "invalid timeout_sec", err)
+			return
+		}
 		effDeadline := timeout
 		if effDeadline <= 0 {
 			effDeadline = deps.Config.Subagent.DefaultTimeout.Duration

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -130,7 +129,10 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			effProvider = rolePolicy.Provider
 		}
 
-		timeout := time.Duration(input.TimeoutSec) * time.Second
+		timeout, err := parseOptionalTimeoutSec("timeout_sec", input.TimeoutSec)
+		if err != nil {
+			return nil, nil, err
+		}
 		if timeout <= 0 && rolePolicy.Timeout > 0 {
 			timeout = rolePolicy.Timeout
 		}

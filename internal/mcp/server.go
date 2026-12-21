@@ -99,12 +99,16 @@ func registerWorkspaceTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
+		timeout, err := parseOptionalTimeoutSec("timeout_sec", in.TimeoutSec)
+		if err != nil {
+			return nil, nil, err
+		}
 		res, err := deps.Tasks.ControlDevContainerWithOptions(ctx, task.DevContainerControlOptions{
 			Project:    proj,
 			WorkDir:    in.WorkDir,
 			Action:     in.Action,
 			Background: in.Background,
-			Timeout:    time.Duration(in.TimeoutSec) * time.Second,
+			Timeout:    timeout,
 		})
 		if err != nil {
 			return nil, nil, err

@@ -231,6 +231,7 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("invalid destination path %q: %w", dest, err)
 	}
 	relParentDir := filepath.Dir(relDestCheck)
+	destBaseName := filepath.Base(relDestCheck)
 
 	//Why: Pin repoRoot via OpenSafeOSRoot (O_NOFOLLOW + inode verification) to close symlink-swap TOCTOU.
 	destRoot, err := security.OpenSafeOSRoot(repoRoot)
@@ -239,8 +240,16 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	}
 	defer func() { _ = destRoot.Close() }()
 
+	//Why: Pin the final parent directory segment-by-segment without following in-root symlinks
+	// so a concurrent swap of an intermediate directory cannot redirect writes into .git or hidden paths.
+	parentRoot, closeParent, err := openOrCreateNoSymlinkParentRoot(destRoot, relParentDir)
+	if err != nil {
+		return nil, fmt.Errorf("open destination directory for %q: %w", dest, err)
+	}
+	defer closeParent()
+
 	overwritten := false
-	if existing, statErr := destRoot.Lstat(relDestCheck); statErr == nil {
+	if existing, statErr := parentRoot.Lstat(destBaseName); statErr == nil {
 		if existing.IsDir() {
 			return nil, fmt.Errorf("destination %q is a directory", dest)
 		}
@@ -255,20 +264,14 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		return nil, fmt.Errorf("check destination %q: %w", dest, statErr)
 	}
 
-	if relParentDir != "." && relParentDir != "" {
-		if mkErr := destRoot.MkdirAll(relParentDir, 0o755); mkErr != nil {
-			return nil, fmt.Errorf("create destination directory for %q: %w", dest, mkErr)
-		}
-	}
-
-	tmpFile, tmpRel, err := createRootTempFile(destRoot, relParentDir, ".import-asset-")
+	tmpFile, tmpRel, err := createRootTempFile(parentRoot, ".", ".import-asset-")
 	if err != nil {
 		return nil, fmt.Errorf("create temp file for %q: %w", dest, err)
 	}
 	renamed := false
 	defer func() {
 		if !renamed {
-			_ = destRoot.Remove(tmpRel)
+			_ = parentRoot.Remove(tmpRel)
 		}
 	}()
 
@@ -283,11 +286,11 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if written > maxBytes {
 		return nil, fmt.Errorf("inbox source %q exceeds max_import_bytes (%d)", source, maxBytes)
 	}
-	if chmodErr := destRoot.Chmod(tmpRel, 0o644); chmodErr != nil {
+	if chmodErr := parentRoot.Chmod(tmpRel, 0o644); chmodErr != nil {
 		return nil, fmt.Errorf("chmod imported asset: %w", chmodErr)
 	}
 
-	if existing, statErr := destRoot.Lstat(relDestCheck); statErr == nil {
+	if existing, statErr := parentRoot.Lstat(destBaseName); statErr == nil {
 		if existing.IsDir() {
 			return nil, fmt.Errorf("destination %q is a directory", dest)
 		}
@@ -303,16 +306,16 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	}
 
 	if !overwrite {
-		// Use destRoot.Link for kernel-atomic, fd-confined creation without clobbering.
-		if linkErr := destRoot.Link(tmpRel, relDestCheck); linkErr != nil {
+		// Use parentRoot.Link for kernel-atomic, fd-confined creation without clobbering.
+		if linkErr := parentRoot.Link(tmpRel, destBaseName); linkErr != nil {
 			if errors.Is(linkErr, os.ErrExist) {
 				return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
 			}
 			return nil, fmt.Errorf("finalize imported asset %q: %w", dest, linkErr)
 		}
-		// Keep renamed=false so deferred destRoot.Remove(tmpRel) removes the temporary hardlink.
+		// Keep renamed=false so deferred parentRoot.Remove(tmpRel) removes the temporary hardlink.
 	} else {
-		if renameErr := destRoot.Rename(tmpRel, relDestCheck); renameErr != nil {
+		if renameErr := parentRoot.Rename(tmpRel, destBaseName); renameErr != nil {
 			return nil, fmt.Errorf("finalize imported asset %q: %w", dest, renameErr)
 		}
 		renamed = true

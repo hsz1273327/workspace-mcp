@@ -1,8 +1,11 @@
 package task
 
 import (
+	"fmt"
 	"os"
 	"sync"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // lockedBuffer is a thread-safe bounded sliding-window buffer that optionally tees
@@ -80,6 +83,7 @@ type lockedBuffer struct {
 	logFile     *os.File
 	ownsLogFile bool
 	spilledPath string
+	logWriteErr error
 	onSpill     func() (*os.File, string, error)
 	redactor    *streamRedactor
 }
@@ -97,11 +101,14 @@ func newLockedBufferWithRedactor(maxBytes int, logFile *os.File, redact func([]b
 		logFile:  logFile,
 	}
 	if redact != nil {
-		if len(maxSecretLen) == 0 {
-			buf.redactor = newStreamRedactor(redact, defaultRedactOverlapBytes)
-		} else if maxSecretLen[0] > 0 {
-			buf.redactor = newStreamRedactor(redact, maxSecretLen[0])
+		overlap := defaultRedactOverlapBytes
+		if len(maxSecretLen) > 0 && maxSecretLen[0] > 0 {
+			overlap = maxSecretLen[0]
 		}
+		//Why: Fail-safe redaction — whenever a non-nil redact callback is provided,
+		// an omitted or non-positive maxSecretLen must fall back to defaultRedactOverlapBytes
+		// rather than silently disabling secret redaction.
+		buf.redactor = newStreamRedactor(redact, overlap)
 	}
 	return buf
 }
@@ -147,6 +154,12 @@ func (b *lockedBuffer) SpilledPath() string {
 	return b.spilledPath
 }
 
+func (b *lockedBuffer) LogWriteErr() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.logWriteErr
+}
+
 func (b *lockedBuffer) appendLocked(p []byte) {
 	if len(p) == 0 {
 		return
@@ -154,17 +167,25 @@ func (b *lockedBuffer) appendLocked(p []byte) {
 	if b.logFile == nil && b.onSpill != nil && b.maxBytes > 0 && len(b.data)+len(p) > b.maxBytes {
 		spillFn := b.onSpill
 		b.onSpill = nil
-		if f, path, err := spillFn(); err == nil && f != nil {
+		f, path, err := spillFn()
+		if err != nil {
+			b.logWriteErr = err
+		} else if f != nil {
 			b.logFile = f
 			b.ownsLogFile = true
 			b.spilledPath = path
 			if len(b.data) > 0 {
-				_, _ = b.logFile.Write(b.data)
+				if _, wErr := b.logFile.Write(b.data); wErr != nil {
+					b.logWriteErr = wErr
+				}
 			}
 		}
 	}
-	if b.logFile != nil {
-		_, _ = b.logFile.Write(p)
+	if b.logFile != nil && b.logWriteErr == nil {
+		//Why: Capture the first log persistence error instead of silently dropping it.
+		if _, wErr := b.logFile.Write(p); wErr != nil {
+			b.logWriteErr = wErr
+		}
 	}
 	if b.maxBytes <= 0 {
 		b.data = append(b.data, p...)
@@ -303,15 +324,28 @@ func (m *Manager) newSyncOutputBufferWithLimit(taskID string, creds *ControlCred
 }
 
 func (m *Manager) finalizeSyncOutput(taskID string, buf *lockedBuffer) (inline string, truncated bool, logPath string, err error) {
-	_ = buf.Close()
+	closeErr := buf.Close()
+	logErr := buf.LogWriteErr()
+	if logErr == nil {
+		logErr = closeErr
+	}
 	if spilled := buf.SpilledPath(); spilled != "" {
 		defer func() {
 			m.mu.Lock()
 			delete(m.activeSyncLogs, spilled)
 			m.mu.Unlock()
 		}()
+		if logErr != nil {
+			//Why: Never treat a failed or partial spill write as a valid persisted log;
+			// remove the partial file and surface the persistence error alongside the in-memory tail.
+			_ = security.RemoveTaskLogNoFollow(spilled)
+			return string(buf.Bytes()), buf.Truncated(), "", fmt.Errorf("persist spilled task log %s: %w", taskID, logErr)
+		}
 		inline, truncated, err = m.output.FormatSpilledLog(spilled, buf.TotalLen())
 		return inline, truncated, spilled, err
+	}
+	if logErr != nil {
+		return string(buf.Bytes()), buf.Truncated(), "", fmt.Errorf("persist spilled task log %s: %w", taskID, logErr)
 	}
 	return m.output.Process(taskID, buf.Bytes())
 }

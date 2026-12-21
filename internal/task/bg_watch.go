@@ -382,6 +382,13 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		bt.onComplete(finalStatus)
 	}
 	closeResources()
+	if logErr := bt.buf.LogWriteErr(); logErr != nil {
+		slog.Warn("background task log persistence failed",
+			"task_id", bt.info.ID,
+			"log_path", logPath,
+			"error", logErr,
+		)
+	}
 
 	bt.mu.Lock()
 	bt.info.ExitCode = exitCode

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -16,7 +17,21 @@ import (
 const (
 	defaultGitLogLimit = 20
 	maxGitLogLimit     = 200
+	maxTimeoutSeconds  = int64(math.MaxInt64 / time.Second)
 )
+
+// parseOptionalTimeoutSec validates an optional timeout_sec parameter (0 = default),
+// rejecting negative values and values that would overflow time.Duration.
+// Why: Multiplying unvalidated int seconds by time.Second can wrap negative on int64 overflow.
+func parseOptionalTimeoutSec(field string, sec int) (time.Duration, error) {
+	if sec < 0 {
+		return 0, fmt.Errorf("%s must be >= 0 (got %d)", field, sec)
+	}
+	if int64(sec) > maxTimeoutSeconds {
+		return 0, fmt.Errorf("%s exceeds maximum supported duration (got %d)", field, sec)
+	}
+	return time.Duration(sec) * time.Second, nil
+}
 
 var stashRefRe = regexp.MustCompile(`^stash@\{[0-9]+\}$`)
 
@@ -126,7 +141,10 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 	}
 
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
-	timeout := time.Duration(req.TimeoutSec) * time.Second
+	timeout, err := parseOptionalTimeoutSec("timeout_sec", req.TimeoutSec)
+	if err != nil {
+		return nil, err
+	}
 	if req.Background {
 		return m.startGitWorkflowBG(action, project, repoRoot, resolvedDir, args, timeout)
 	}

@@ -226,7 +226,9 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 					http.Redirect(w, r, basePath, http.StatusSeeOther)
 					return
 				}
-				csrfTok, err := deps.OAuthServer.IssueDashboardCSRFCookie(w, basePath)
+				//Why: Reuse an existing valid CSRF cookie across concurrent login tabs instead of
+				// rotating on every GET /tasks/login, preventing one tab from invalidating another.
+				csrfTok, err := deps.OAuthServer.EnsureDashboardCSRFCookieWithTTL(w, r, basePath, 0)
 				if err != nil {
 					http.Error(w, "failed to initialize session", http.StatusInternalServerError)
 					return
