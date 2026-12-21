@@ -78,10 +78,27 @@ func formatActiveGitWriteError(existing, project string) error {
 	return fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
 }
 
+func (m *Manager) activeRepoWriteErrorLocked(repoRoot, project string) error {
+	if repoRoot == "" {
+		return nil
+	}
+	if existing := m.activeGitWrite[repoRoot]; existing != "" {
+		return formatActiveGitWriteError(existing, project)
+	}
+	if m.activeSyncGitWrite[repoRoot] > 0 {
+		return fmt.Errorf("another repository write operation is already in progress for %q", project)
+	}
+	return nil
+}
+
 // acquireSyncGitWriteLock acquires the per-repository write semaphore for a synchronous
 // write-gated git_workflow or repo-write action, failing fast if a background git operation is already
 // active on repoRoot so callers do not stall behind a long-running fetch/pull.
-func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project string) (func(), error) {
+// Why: Only synchronous git_workflow writes set publishSyncGitWrite=true so they block concurrent
+// RunBash/RunPython/StartBG/StartExternalBG/BeginRepoReadActivity callers; BeginRepoWriteActivityContext
+// passes publishSyncGitWrite=false because callers such as review_code intentionally hold the write
+// activity while handing off to BeginRepoReadActivity and StartExternalBG.
+func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project string, publishSyncGitWrite bool) (func(), error) {
 	if repoRoot == "" {
 		return func() {}, nil
 	}
@@ -103,11 +120,25 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	}
 	select {
 	case sem <- struct{}{}:
+		if publishSyncGitWrite {
+			if m.activeSyncGitWrite == nil {
+				m.activeSyncGitWrite = make(map[string]int)
+			}
+			m.activeSyncGitWrite[repoRoot]++
+		}
 		m.mu.Unlock()
 		var once sync.Once
 		return func() {
 			once.Do(func() {
+				m.mu.Lock()
 				<-sem
+				if publishSyncGitWrite {
+					m.activeSyncGitWrite[repoRoot]--
+					if m.activeSyncGitWrite[repoRoot] <= 0 {
+						delete(m.activeSyncGitWrite, repoRoot)
+					}
+				}
+				m.mu.Unlock()
 			})
 		}, nil
 	default:
@@ -146,12 +177,26 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 		<-sem
 		return nil, formatActiveGitWriteError(existing, project)
 	}
+	if publishSyncGitWrite {
+		if m.activeSyncGitWrite == nil {
+			m.activeSyncGitWrite = make(map[string]int)
+		}
+		m.activeSyncGitWrite[repoRoot]++
+	}
 	m.mu.Unlock()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			m.mu.Lock()
 			<-sem
+			if publishSyncGitWrite {
+				m.activeSyncGitWrite[repoRoot]--
+				if m.activeSyncGitWrite[repoRoot] <= 0 {
+					delete(m.activeSyncGitWrite, repoRoot)
+				}
+			}
+			m.mu.Unlock()
 		})
 	}, nil
 }
@@ -251,14 +296,17 @@ func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action str
 	var writeLockOnce sync.Once
 	releaseWriteLock = func() {
 		writeLockOnce.Do(func() {
+			//Why: Drain the semaphore and clear activeGitWrite inside one m.mu critical
+			// section (the token is guaranteed present) so concurrent observers never see
+			// an empty activeGitWrite paired with a still-occupied semaphore.
+			m.mu.Lock()
+			<-sem
 			if trimmedRoot != "" {
-				m.mu.Lock()
 				if trimmedTaskID != "" && m.activeGitWrite[trimmedRoot] == trimmedTaskID {
 					delete(m.activeGitWrite, trimmedRoot)
 				}
-				m.mu.Unlock()
 			}
-			<-sem
+			m.mu.Unlock()
 		})
 	}
 

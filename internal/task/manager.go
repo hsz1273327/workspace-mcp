@@ -134,6 +134,7 @@ type Manager struct {
 	repoWriteLocks        map[string]chan struct{}
 	repoWriteWaiters      map[string]int
 	activeGitWrite        map[string]string
+	activeSyncGitWrite    map[string]int
 	verifiedEvidence      map[string]verifiedEvidenceEntry
 	pendingBG             int
 	pendingBGRoots        map[string]int
@@ -463,6 +464,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		activeScopedDispatch:  make(map[string]int),
 		activeReviewWorktrees: make(map[string]int),
 		activeGitWrite:        make(map[string]string),
+		activeSyncGitWrite:    make(map[string]int),
 		verifiedEvidence:      make(map[string]verifiedEvidenceEntry),
 		pendingBGRoots:        make(map[string]int),
 		pendingBGTaskRoots:    make(map[string]string),
@@ -597,6 +599,11 @@ func (m *Manager) ActiveRepoRoots() map[string]struct{} {
 			active[repoRoot] = struct{}{}
 		}
 	}
+	for repoRoot, count := range m.activeSyncGitWrite {
+		if count > 0 {
+			active[repoRoot] = struct{}{}
+		}
+	}
 	for _, bt := range m.tasks {
 		bt.mu.Lock()
 		if bt.info.Status == BGStatusRunning && bt.repoRoot != "" {
@@ -619,7 +626,7 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 		return nil, false, errors.New("task manager is shutting down")
 	}
 	if key != "" {
-		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.activeScopedDispatch[key] > 0 || m.pendingBGRoots[key] > 0 || m.activeGitWrite[key] != "" {
+		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.activeScopedDispatch[key] > 0 || m.pendingBGRoots[key] > 0 || m.activeGitWrite[key] != "" || m.activeSyncGitWrite[key] > 0 {
 			m.mu.Unlock()
 			return nil, true, nil
 		}
@@ -717,7 +724,7 @@ func (m *Manager) BeginRepoWriteActivityContext(ctx context.Context, rawPath str
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
 	//Why: Serialize concurrent repo writers (apply_patch, shared_assets import) per
 	// repository so overlapping stage/commit/rollback cycles cannot clobber each other.
-	releaseLock, err := m.acquireSyncGitWriteLock(ctx, repoRoot, proj)
+	releaseLock, err := m.acquireSyncGitWriteLock(ctx, repoRoot, proj, false)
 	if err != nil {
 		return nil, fmt.Errorf("begin repo write activity for %q: %w", proj, err)
 	}
@@ -753,7 +760,7 @@ func (m *Manager) BeginRepoReadActivity(rawPath string) (func(), error) {
 		return nil, fmt.Errorf("begin repo read activity: path %q is not inside a repository project", rawPath)
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
-	releaseSync, err := m.beginSyncActivity(repoRoot)
+	releaseSync, err := m.beginSyncActivityChecked(repoRoot, proj, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -794,9 +801,9 @@ func (m *Manager) BeginScopedDispatch(repoRoot string) (func(), error) {
 			m.mu.Unlock()
 			return nil, fmt.Errorf("cannot start role-scoped dispatch while commands are actively running in %q", repoRoot)
 		}
-		if existing := m.activeGitWrite[repoRoot]; existing != "" {
+		if err := m.activeRepoWriteErrorLocked(repoRoot, repoRoot); err != nil {
 			m.mu.Unlock()
-			return nil, formatActiveGitWriteError(existing, repoRoot)
+			return nil, err
 		}
 		for _, bt := range m.tasks {
 			bt.mu.Lock()
@@ -856,9 +863,9 @@ func (m *Manager) beginSyncActivityChecked(repoRoot, project string, allowDuring
 		return nil, fmt.Errorf("cannot execute command while a role-scoped subagent dispatch is active for %q", repoRoot)
 	}
 	if rejectActiveGitWrite && repoRoot != "" {
-		if existing := m.activeGitWrite[repoRoot]; existing != "" {
+		if err := m.activeRepoWriteErrorLocked(repoRoot, project); err != nil {
 			m.mu.Unlock()
-			return nil, formatActiveGitWriteError(existing, project)
+			return nil, err
 		}
 	}
 	if m.activeSync == nil {
@@ -1368,8 +1375,8 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			if m.activeScopedDispatch[repoRoot] > 0 {
 				return fmt.Errorf("cannot start background task for %q while a role-scoped subagent dispatch is active", project)
 			}
-			if existing := m.activeGitWrite[repoRoot]; existing != "" {
-				return formatActiveGitWriteError(existing, project)
+			if err := m.activeRepoWriteErrorLocked(repoRoot, project); err != nil {
+				return err
 			}
 			return nil
 		},
@@ -2344,6 +2351,10 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 	if existing := m.activeGitWrite[repoRoot]; existing != "" && existing != exemptBGTaskID {
 		m.mu.Unlock()
 		return nil, formatActiveGitWriteError(existing, repoRoot)
+	}
+	if m.activeSyncGitWrite[repoRoot] > 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("another repository write operation is already in progress for %q", repoRoot)
 	}
 	for btID, bt := range m.tasks {
 		if exemptBGTaskID != "" && btID == exemptBGTaskID {

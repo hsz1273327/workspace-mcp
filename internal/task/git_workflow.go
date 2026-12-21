@@ -131,7 +131,7 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 		return m.startGitWorkflowBG(action, project, repoRoot, resolvedDir, args, timeout)
 	}
 	if !IsGitWorkflowReadOnlyAction(action) {
-		releaseWrite, lockErr := m.acquireSyncGitWriteLock(ctx, repoRoot, project)
+		releaseWrite, lockErr := m.acquireSyncGitWriteLock(ctx, repoRoot, project, true)
 		if lockErr != nil {
 			return nil, lockErr
 		}

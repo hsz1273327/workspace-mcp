@@ -211,6 +211,9 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 			if !opts.AllowDuringScopedDispatch && m.activeScopedDispatch[repoRoot] > 0 {
 				return fmt.Errorf("cannot start background task for %q while a role-scoped subagent dispatch is active", projectLabel)
 			}
+			if err := m.activeRepoWriteErrorLocked(repoRoot, projectLabel); err != nil {
+				return err
+			}
 			return nil
 		},
 		Prepare: func(taskCtx context.Context, _, _ string) (*bgPreparedCmd, error) {
