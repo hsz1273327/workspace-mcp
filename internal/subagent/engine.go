@@ -400,6 +400,10 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 	_ = prep.PinProcessGroup()
 	defer prep.ClosePin()
+	//Why: PinProcessGroup evaluates per-process kernel handle safety BEFORE opening
+	// its own pidfd and requires an active Linux pidfd pin, so partial pidfd syscall
+	// blocks never degrade to raw PID signaling after MarkReaped().
+	safePostReapKill := prep.SafePostReapKill()
 
 	var leaderExited atomic.Bool
 	waitDone := make(chan error, 1)
@@ -412,7 +416,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			prep.Cancel()
 			leaderExited.Store(true)
 			prep.MarkReaped()
-		} else if procutil.OSProcessKillSafeAfterReap() {
+		} else if safePostReapKill {
 			//Why: When WaitBeforeReap is unavailable on platforms with race-free
 			// os.Process.Kill() (Windows HANDLE / Linux waitid), mark reaped before
 			// cmd.Wait() so cancellation falls back to cmd.Process.Kill() safely.
@@ -436,7 +440,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		prep.Cancel()
 		//Why: Never call cmd.Process.Kill() after WaitBeforeReap confirmed leader exit
 		// or on platforms without race-free post-reap os.Process.Kill (Darwin/BSD wait_unimp.go).
-		if !leaderExited.Load() && procutil.OSProcessKillSafeAfterReap() && cmd.Process != nil {
+		if !leaderExited.Load() && safePostReapKill && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 		waitErr = <-waitDone

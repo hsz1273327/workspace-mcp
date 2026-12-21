@@ -80,7 +80,7 @@ func (e *Engine) prepareDockerCommand(
 		cancel := func() {
 			cancelOnce.Do(func() {
 				reaped.DoIfNotReaped(func() {
-					procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, procutil.OSProcessKillSafeAfterReap())
+					procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, reaped.SafePostReapKill())
 				})
 				e.forceRemoveDockerContainer(reviewContainer, baseEnv)
 			})
@@ -135,7 +135,7 @@ func (e *Engine) prepareDockerCommand(
 		cancel := func() {
 			cancelOnce.Do(func() {
 				reaped.DoIfNotReaped(func() {
-					procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, procutil.OSProcessKillSafeAfterReap())
+					procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, reaped.SafePostReapKill())
 				})
 				e.forceRemoveDockerContainer(scopedContainer, baseEnv)
 			})
@@ -203,7 +203,7 @@ func (e *Engine) prepareDockerCommand(
 	cancel := func() {
 		cancelOnce.Do(func() {
 			reaped.DoIfNotReaped(func() {
-				procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, procutil.OSProcessKillSafeAfterReap())
+				procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, reaped.SafePostReapKill())
 			})
 			e.killDockerRun(dispatchContainer, pidFile, runID, baseEnv)
 		})

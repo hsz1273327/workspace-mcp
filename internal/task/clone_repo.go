@@ -742,7 +742,8 @@ func resolveCloneTarget(opts CloneRepoOptions) (cloneURL, projectID string, err 
 	if h, _, splitErr := net.SplitHostPort(hostSpec); splitErr == nil {
 		canonicalHost = h
 	}
-	if canonicalHost == "" || canonicalHost == "." || canonicalHost == ".." || strings.HasPrefix(canonicalHost, "-") {
+	if canonicalHost == "" || canonicalHost == "." || canonicalHost == ".." ||
+		isReservedWorkspaceSegment(canonicalHost) || strings.HasPrefix(canonicalHost, "-") {
 		return "", "", fmt.Errorf("invalid host %q", hostSpec)
 	}
 
@@ -853,7 +854,7 @@ func parseCanonicalCloneURLWithPolicy(rawURL string, policy cloneHostPolicy) (ho
 	}
 
 	if host == "" || host == "." || host == ".." ||
-		strings.EqualFold(host, ".git") || strings.EqualFold(host, ".workspace-mcp-review") ||
+		isReservedWorkspaceSegment(host) ||
 		strings.HasPrefix(host, "-") || hasASCIIControl(host) || strings.ContainsAny(host, "/\\") {
 		return "", "", "", "", fmt.Errorf("invalid repository host %q", host)
 	}
@@ -878,13 +879,23 @@ func parseCanonicalCloneURLWithPolicy(rawURL string, policy cloneHostPolicy) (ho
 	return host, owner, repo, host + "/" + owner + "/" + repo, nil
 }
 
+// isReservedWorkspaceSegment reports whether seg (after stripping Windows-ignored
+// trailing dots/spaces) matches reserved control directory names.
+// Why: Windows path normalization strips trailing dots and spaces from path components
+// (consistent with security.HasGitMetadataSegment), so ".git." or ".workspace-mcp-review."
+// must be rejected alongside exact ".git" and ".workspace-mcp-review".
+func isReservedWorkspaceSegment(seg string) bool {
+	trimmed := strings.TrimRight(seg, ". ")
+	return strings.EqualFold(trimmed, ".git") || strings.EqualFold(trimmed, ".workspace-mcp-review")
+}
+
 func isValidRepoSegment(seg string) bool {
 	if seg == "" || seg == "." || seg == ".." {
 		return false
 	}
 	//Why: Reject reserved control-directory names so cloned workspace directories
 	// cannot collide with .git metadata or .workspace-mcp-review worktree roots.
-	if strings.EqualFold(seg, ".git") || strings.EqualFold(seg, ".workspace-mcp-review") {
+	if isReservedWorkspaceSegment(seg) {
 		return false
 	}
 	if hasASCIIControl(seg) {

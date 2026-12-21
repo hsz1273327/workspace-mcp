@@ -165,3 +165,40 @@ func TestReapGuardDoIfNotReapedRefusesAfterMarkReapedEvenWhenPinnedLinux(t *test
 		t.Fatalf("DoIfNotReaped ran after MarkReaped while pinned (ok=%v called=%v); pidfd does not reserve numeric PID/PGID", ok, called)
 	}
 }
+
+func TestProbeLinuxPidfdUsableRequiresFullSyscallSet(t *testing.T) {
+	origOpen := pidfdOpenFn
+	origSend := pidfdSendSignalFn
+	origWait := waitidPidfdFn
+	defer func() {
+		pidfdOpenFn = origOpen
+		pidfdSendSignalFn = origSend
+		waitidPidfdFn = origWait
+	}()
+
+	// 1. pidfd_open succeeds, but pidfd_send_signal is blocked (EPERM).
+	pidfdSendSignalFn = func(int, unix.Signal, *unix.Siginfo, int) error { return unix.EPERM }
+	waitidPidfdFn = func(int) error { return unix.ECHILD }
+	if probeLinuxPidfdUsable() {
+		t.Fatal("probeLinuxPidfdUsable() = true when pidfd_send_signal returns EPERM, want false")
+	}
+
+	// 2. pidfd_open and pidfd_send_signal succeed, but waitid(P_PIDFD) is blocked (ENOSYS).
+	pidfdSendSignalFn = func(int, unix.Signal, *unix.Siginfo, int) error { return nil }
+	waitidPidfdFn = func(int) error { return unix.ENOSYS }
+	if probeLinuxPidfdUsable() {
+		t.Fatal("probeLinuxPidfdUsable() = true when waitid(P_PIDFD) returns ENOSYS, want false")
+	}
+
+	// 3. waitid(P_PIDFD) returns EPERM (seccomp).
+	waitidPidfdFn = func(int) error { return unix.EPERM }
+	if probeLinuxPidfdUsable() {
+		t.Fatal("probeLinuxPidfdUsable() = true when waitid(P_PIDFD) returns EPERM, want false")
+	}
+
+	// 4. All three syscalls permitted (ECHILD on self pidfd is expected).
+	waitidPidfdFn = func(int) error { return unix.ECHILD }
+	if !probeLinuxPidfdUsable() {
+		t.Fatal("probeLinuxPidfdUsable() = false when all pidfd syscalls are permitted, want true")
+	}
+}

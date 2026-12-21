@@ -3,35 +3,99 @@
 package procutil
 
 import (
+	"errors"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
 
-// pidfdOpenFn allows tests to simulate EPERM/ENOSYS when pidfd_open is blocked.
-var pidfdOpenFn = unix.PidfdOpen
+// Package-level syscall hooks allow tests to simulate partial seccomp/kernel
+// pidfd support (for example pidfd_open allowed while pidfd_send_signal or
+// waitid(P_PIDFD) is blocked).
+var (
+	pidfdOpenFn       = unix.PidfdOpen
+	pidfdSendSignalFn = unix.PidfdSendSignal
+	waitidPidfdFn     = func(fd int) error {
+		return unix.Waitid(unix.P_PIDFD, fd, &unix.Siginfo{}, unix.WEXITED|unix.WNOHANG, nil)
+	}
+	procSelfHasPidfdForPIDFn = procSelfHasPidfdForPID
+)
 
 var (
 	linuxPidfdProbeOnce sync.Once
 	linuxPidfdSupported bool
 )
 
-// linuxPidfdUsable probes pidfd_open(getpid(), 0) once and caches whether the
-// running Linux kernel/sandbox permits pidfd-backed process handles.
-// Why: Go's os.Process.Kill() is only guaranteed free of post-reap PID-reuse
-// races on Linux when pidfd_open is usable (kernel >= 5.4 and not blocked by seccomp).
+// probeLinuxPidfdUsable verifies that pidfd_open, pidfd_send_signal, and
+// waitid(P_PIDFD) are all permitted by the running Linux kernel and seccomp
+// policy (mirroring Go's os/pidfd_linux.go readiness probe).
+// Why: Probing pidfd_open alone is insufficient — if seccomp blocks
+// pidfd_send_signal or waitid(P_PIDFD), Go's os.Process falls back to raw
+// numeric PID signaling, reintroducing the post-reap PID-reuse kill race.
+func probeLinuxPidfdUsable() bool {
+	fd, err := pidfdOpenFn(os.Getpid(), 0)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err := pidfdSendSignalFn(fd, 0, nil, 0); err != nil {
+		return false
+	}
+	if err := waitidPidfdFn(fd); err != nil && !errors.Is(err, unix.ECHILD) {
+		return false
+	}
+	return true
+}
+
+// linuxPidfdUsable probes Linux pidfd syscall readiness once and caches the result.
 func linuxPidfdUsable() bool {
 	linuxPidfdProbeOnce.Do(func() {
-		fd, err := pidfdOpenFn(os.Getpid(), 0)
-		if err == nil {
-			_ = unix.Close(fd)
-			linuxPidfdSupported = true
-		}
+		linuxPidfdSupported = probeLinuxPidfdUsable()
 	})
 	return linuxPidfdSupported
+}
+
+// processHasKernelHandle verifies that Go's os.Process actually holds an open
+// Linux pidfd handle for cmd.Process.Pid (meaning Go's full checkPidfd probe —
+// pidfd_open, waitid(P_PIDFD), pidfd_send_signal, and clone(CLONE_PIDFD) —
+// succeeded for this started child). Callers must invoke this after cmd.Start()
+// and BEFORE PinProcessGroup(cmd) or cmd.Wait() so no local ProcessGroupPin fd
+// aliases Go's internal pidfd.
+func processHasKernelHandle(cmd *exec.Cmd) bool {
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 || cmd.ProcessState != nil {
+		return false
+	}
+	return procSelfHasPidfdForPIDFn(cmd.Process.Pid)
+}
+
+func procSelfHasPidfdForPID(pid int) bool {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return false
+	}
+	wantLine := "Pid:\t" + strconv.Itoa(pid)
+	for _, entry := range entries {
+		name := entry.Name()
+		target, err := os.Readlink("/proc/self/fd/" + name)
+		if err != nil || target != "anon_inode:[pidfd]" {
+			continue
+		}
+		info, err := os.ReadFile("/proc/self/fdinfo/" + name)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(info), "\n") {
+			if strings.TrimSpace(line) == wantLine {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ProcessGroupPin holds a Linux pidfd referencing a started command leader for

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
@@ -22,6 +23,13 @@ const (
 	tasksDashboardSessionTTL = 24 * time.Hour
 	tasksOutputMaxBytes      = 32768
 	maxTasksLoginBodyBytes   = 16 * 1024 // 16 KiB cap for /tasks/login and /tasks/logout POST bodies
+)
+
+var (
+	errTasksUIAccessDenied = errors.New("access denied for task project")
+	tailBGAuthorizedFn     = func(m *task.Manager, id string, maxBytes int, authorize func(project string) error) (*task.PollResult, error) {
+		return m.TailBGAuthorized(id, maxBytes, authorize)
+	}
 )
 
 // configuredNotifications returns the enabled async notification channel names (e.g. ["email", "webhook"]).
@@ -442,10 +450,9 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
 				return
 			}
-			errAccessDenied := errors.New("access denied for task project")
 			killed, killErr := deps.Tasks.KillBGAuthorized(taskID, func(project string) error {
 				if !taskVisibleToClient(authz, clientID, project) {
-					return errAccessDenied
+					return errTasksUIAccessDenied
 				}
 				return nil
 			})
@@ -453,11 +460,12 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 				//Why: Return uniform 404 for both out-of-scope and nonexistent tasks
 				// (matching GET /tasks/api/<id>) so project-restricted write clients
 				// cannot probe whether arbitrary sequential task IDs exist.
-				if errors.Is(killErr, errAccessDenied) || errors.Is(killErr, task.ErrTaskNotFound) {
+				if errors.Is(killErr, errTasksUIAccessDenied) || errors.Is(killErr, task.ErrTaskNotFound) {
 					writeJSONError(w, http.StatusNotFound, "task not found")
 					return
 				}
-				writeJSONError(w, http.StatusInternalServerError, killErr.Error())
+				slog.Warn("tasks_ui: failed to kill background task", "task_id", taskID, "error", killErr)
+				writeJSONError(w, http.StatusInternalServerError, "failed to kill task")
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -477,15 +485,21 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 		//Why: Authorize owning project BEFORE reading/copying task output and return a
 		// uniform 404 for both nonexistent and out-of-scope tasks so project-restricted
 		// clients cannot probe whether an arbitrary task ID exists.
-		errAccessDenied := errors.New("access denied for task project")
-		pollRes, err := deps.Tasks.TailBGAuthorized(taskID, tasksOutputMaxBytes, func(project string) error {
+		pollRes, err := tailBGAuthorizedFn(deps.Tasks, taskID, tasksOutputMaxBytes, func(project string) error {
 			if !taskVisibleToClient(authz, clientID, project) {
-				return errAccessDenied
+				return errTasksUIAccessDenied
 			}
 			return nil
 		})
 		if err != nil {
-			writeJSONError(w, http.StatusNotFound, "task not found")
+			//Why: Only map missing or unauthorized tasks to 404; surface unexpected
+			// backend errors as 500 (matching POST /tasks/api/<id>/kill) instead of masking them.
+			if errors.Is(err, errTasksUIAccessDenied) || errors.Is(err, task.ErrTaskNotFound) {
+				writeJSONError(w, http.StatusNotFound, "task not found")
+				return
+			}
+			slog.Warn("tasks_ui: failed to read background task output", "task_id", taskID, "error", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to read task output")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

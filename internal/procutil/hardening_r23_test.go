@@ -135,3 +135,43 @@ func TestWaitWithContextSkipsProcessKillFallbackOnUnpinnedLinux(t *testing.T) {
 		t.Fatalf("processKillFallbackFn called %d times on unpinned Linux, want 0", got)
 	}
 }
+
+func TestProcessKillSafeAfterReapRequiresKernelHandle(t *testing.T) {
+	origSafe := osProcessKillSafeAfterReapFn
+	origHandle := processHasKernelHandleFn
+	origPin := pinProcessGroupInWaitFn
+	origWait := waitBeforeReapInWaitFn
+	origFallback := processKillFallbackFn
+	defer func() {
+		osProcessKillSafeAfterReapFn = origSafe
+		processHasKernelHandleFn = origHandle
+		pinProcessGroupInWaitFn = origPin
+		waitBeforeReapInWaitFn = origWait
+		processKillFallbackFn = origFallback
+	}()
+
+	osProcessKillSafeAfterReapFn = func() bool { return true }
+	processHasKernelHandleFn = func(_ *exec.Cmd) bool { return false }
+	waitBeforeReapInWaitFn = func(_ *exec.Cmd) bool { return false }
+
+	var fallbackCalls atomic.Int32
+	processKillFallbackFn = func(_ *exec.Cmd) error {
+		fallbackCalls.Add(1)
+		return nil
+	}
+
+	cmd := exec.Command("sh", "-c", "sleep 0.2")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if ProcessKillSafeAfterReap(cmd) {
+		t.Fatal("ProcessKillSafeAfterReap(cmd) = true when processHasKernelHandleFn=false, want false")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _ = WaitWithContext(ctx, cmd, nil, nil)
+	if got := fallbackCalls.Load(); got != 0 {
+		t.Fatalf("processKillFallbackFn called %d times when process lacks kernel handle, want 0", got)
+	}
+}

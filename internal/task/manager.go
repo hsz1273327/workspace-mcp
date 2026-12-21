@@ -156,32 +156,33 @@ type Manager struct {
 }
 
 type bgTask struct {
-	info            BGTaskInfo
-	repoRoot        string
-	execID          string
-	cmd             *exec.Cmd
-	readOnly        bool
-	cancel          context.CancelFunc
-	buf             *lockedBuffer
-	logFile         *os.File
-	tempDir         string
-	doneCh          chan struct{}
-	customCancel    func()
-	formatSummary   func([]byte) string
-	beforeReap      func()
-	onReaped        func()
-	onComplete      func(BGStatus)
-	flushFn         func()
-	mu              sync.Mutex
-	pgPin           *procutil.ProcessGroupPin
-	renderedSummary string
-	summaryMu       sync.Mutex
-	liveSummary     *liveSummaryState
-	notifyOverride  *bool
-	killRequested   bool
-	leaderExited    bool
-	reaped          bool
-	trackedInBGWG   bool
+	info             BGTaskInfo
+	repoRoot         string
+	execID           string
+	cmd              *exec.Cmd
+	readOnly         bool
+	cancel           context.CancelFunc
+	buf              *lockedBuffer
+	logFile          *os.File
+	tempDir          string
+	doneCh           chan struct{}
+	customCancel     func()
+	formatSummary    func([]byte) string
+	beforeReap       func()
+	onReaped         func()
+	onComplete       func(BGStatus)
+	flushFn          func()
+	mu               sync.Mutex
+	pgPin            *procutil.ProcessGroupPin
+	safePostReapKill bool
+	renderedSummary  string
+	summaryMu        sync.Mutex
+	liveSummary      *liveSummaryState
+	notifyOverride   *bool
+	killRequested    bool
+	leaderExited     bool
+	reaped           bool
+	trackedInBGWG    bool
 }
 
 // NewManager creates a task Manager.

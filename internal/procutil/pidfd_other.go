@@ -2,10 +2,19 @@
 
 package procutil
 
-import "os/exec"
+import (
+	"os/exec"
+	"runtime"
+)
 
 // linuxPidfdUsable always returns false on non-Linux platforms.
 func linuxPidfdUsable() bool { return false }
+
+// processHasKernelHandle returns true on Windows (where os.Process always holds
+// a kernel process HANDLE) and false on other non-Linux platforms.
+func processHasKernelHandle(cmd *exec.Cmd) bool {
+	return runtime.GOOS == "windows" && cmd != nil && cmd.Process != nil
+}
 
 // ProcessGroupPin is a no-op placeholder on non-Linux platforms where pidfd_open
 // is unavailable.

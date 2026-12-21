@@ -79,24 +79,48 @@ func TestBGTaskAtomicProjectAuthorization(t *testing.T) {
 func TestParseCanonicalCloneURLRejectsReservedSegments(t *testing.T) {
 	policy := cloneHostPolicy{
 		allowed: map[string]struct{}{
-			"github.com":            {},
-			".git":                  {},
-			".workspace-mcp-review": {},
+			"github.com":             {},
+			".git":                   {},
+			".git.":                  {},
+			".workspace-mcp-review":  {},
+			".workspace-mcp-review.": {},
 		},
 	}
 	cases := []string{
 		"https://github.com/.git/demo.git",
 		"https://github.com/.GIT/demo.git",
+		"https://github.com/.git./demo.git",
+		"https://github.com/.GIT../demo.git",
 		"https://github.com/org/.git.git",
 		"https://github.com/org/.GIT",
+		"https://github.com/org/.git.",
+		"https://github.com/org/.GIT.",
 		"https://github.com/.workspace-mcp-review/demo.git",
+		"https://github.com/.workspace-mcp-review./demo.git",
 		"https://github.com/org/.workspace-mcp-review.git",
+		"https://github.com/org/.workspace-mcp-review.",
 		"https://.git/org/demo.git",
+		"https://.git./org/demo.git",
 		"https://.workspace-mcp-review/org/demo.git",
+		"https://.workspace-mcp-review./org/demo.git",
 	}
 	for _, raw := range cases {
 		if _, _, _, _, err := parseCanonicalCloneURLWithPolicy(raw, policy); err == nil {
 			t.Fatalf("parseCanonicalCloneURLWithPolicy(%q) succeeded, want rejection for reserved segment", raw)
+		}
+	}
+
+	structuredCases := []CloneRepoOptions{
+		{Host: "github.com", Owner: ".git.", Repo: "demo", AllowedCloneHosts: []string{"github.com"}},
+		{Host: "github.com", Owner: "org", Repo: ".git.", AllowedCloneHosts: []string{"github.com"}},
+		{Host: "github.com", Owner: "org", Repo: ".workspace-mcp-review.", AllowedCloneHosts: []string{"github.com"}},
+		{Host: "github.com", Owner: ".workspace-mcp-review.", Repo: "demo", AllowedCloneHosts: []string{"github.com"}},
+		{Host: ".git.", Owner: "org", Repo: "demo", AllowedCloneHosts: []string{".git."}},
+		{Host: ".workspace-mcp-review.", Owner: "org", Repo: "demo", AllowedCloneHosts: []string{".workspace-mcp-review."}},
+	}
+	for _, opts := range structuredCases {
+		if _, _, err := resolveCloneTarget(opts); err == nil {
+			t.Fatalf("resolveCloneTarget(%+v) succeeded, want rejection for reserved segment", opts)
 		}
 	}
 }

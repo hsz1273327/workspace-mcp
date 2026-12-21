@@ -177,6 +177,15 @@ func (p *PreparedCommand) PinProcessGroup() bool {
 	return p.reaped.Pin(p.Cmd)
 }
 
+// SafePostReapKill reports whether PinProcessGroup verified a race-free kernel
+// handle (Windows HANDLE or Linux pidfd + pin) for Cmd.
+func (p *PreparedCommand) SafePostReapKill() bool {
+	if p == nil || p.reaped == nil {
+		return false
+	}
+	return p.reaped.SafePostReapKill()
+}
+
 // ClosePin releases any active pidfd pin held by this PreparedCommand's ReapGuard.
 func (p *PreparedCommand) ClosePin() {
 	if p == nil || p.reaped == nil {

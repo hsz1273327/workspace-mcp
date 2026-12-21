@@ -158,10 +158,10 @@ func (bt *bgTask) signalKill() {
 	bt.mu.Lock()
 	signaled := false
 	leaderExited := bt.leaderExited
-	//Why: On Linux, require both pidfd capability and an active pidfd pin before
-	// authorizing post-reap os.Process.Kill() fallback so a blocked pidfd_open
-	// cannot degrade to raw PID signaling concurrently with cmd.Wait().
-	safeFallback := procutil.OSProcessKillSafeAfterReap() && (goruntime.GOOS != "linux" || bt.pgPin.Pinned())
+	//Why: Use the per-process handle safety captured right after Start() (before Wait()
+	// can release the handle) so partial pidfd syscall blocks never degrade to raw PID
+	// signaling concurrently with cmd.Wait().
+	safeFallback := bt.safePostReapKill
 	//Why: Linux pidfd_open does not reserve numeric PID/PGID after cmd.Wait() reaps
 	// the leader, so raw -pid signaling must strictly gate on !bt.reaped.
 	if !bt.reaped {
@@ -194,9 +194,13 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	//Why: Attach a Linux pidfd handle on bt under bt.mu for lifecycle tracking only;
 	// raw -pid signaling in signalKill is gated strictly on !bt.reaped because pidfd
 	// does not prevent numeric PID/PGID recycling after cmd.Wait() reaps the child.
+	// Evaluate ProcessKillSafeAfterReap BEFORE PinProcessGroup opens our own pidfd.
+	hasHandle := procutil.ProcessKillSafeAfterReap(bt.cmd)
 	pgPin := pinProcessGroupFn(bt.cmd)
+	safePostReapKill := hasHandle && (goruntime.GOOS != "linux" || pgPin.Pinned())
 	bt.mu.Lock()
 	bt.pgPin = pgPin
+	bt.safePostReapKill = safePostReapKill
 	bt.mu.Unlock()
 	defer func() {
 		bt.mu.Lock()
@@ -205,7 +209,6 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		bt.mu.Unlock()
 		pin.Close()
 	}()
-	safePostReapKill := procutil.OSProcessKillSafeAfterReap() && (goruntime.GOOS != "linux" || pgPin.Pinned())
 	var onReapedOnce sync.Once
 	fireOnReaped := func() {
 		bt.mu.Lock()

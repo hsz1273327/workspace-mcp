@@ -223,7 +223,7 @@ func (e *Engine) prepareDirectCommand(
 		// tears down env-scrubbed same-PGID descendants strictly before reap and never
 		// signals a potentially recycled PID/PGID after MarkReaped().
 		reaped.DoIfNotReaped(func() {
-			procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, procutil.OSProcessKillSafeAfterReap())
+			procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, reaped.SafePostReapKill())
 		})
 		//Why: Always sweep tagged descendants idempotently even after MarkReaped()
 		// so setsid()-detached children cannot mutate the repo after rollback.
