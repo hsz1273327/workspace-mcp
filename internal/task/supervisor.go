@@ -426,7 +426,7 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 		return nil, nil, nil, errors.New("task manager is shutting down")
 	}
 	if trimmedRoot != "" {
-		if m.activeLifecycle[trimmedRoot] > 0 || m.activeSync[trimmedRoot] > 0 || m.activeScopedDispatch[trimmedRoot] > 0 || m.pendingBGRoots[trimmedRoot] > 0 {
+		if m.activeLifecycle[trimmedRoot] > 0 || m.activeSync[trimmedRoot] > 0 || m.activeScopedDispatch[trimmedRoot] > 0 || m.pendingBGRoots[trimmedRoot] > 0 || m.activeGitWrite[trimmedRoot] != "" {
 			m.mu.Unlock()
 			return nil, nil, nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
 		}

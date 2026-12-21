@@ -156,61 +156,164 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	}, nil
 }
 
+// reserveGitWorkflowBGSlot atomically checks that no lifecycle, scoped dispatch,
+// sync command, background task, or other repository write is active on repoRoot,
+// acquires the per-repository write semaphore non-blockingly, reserves a BG slot,
+// and publishes activeGitWrite[repoRoot] = taskID inside a single m.mu critical
+// section so concurrent sync/BG/lifecycle callers cannot race past the write lock.
+func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action string) (commit func(id string, bt *bgTask) error, release func(), releaseWriteLock func(), err error) {
+	trimmedRoot := strings.TrimSpace(repoRoot)
+	trimmedTaskID := strings.TrimSpace(taskID)
+	sem := m.repoWriteLock(trimmedRoot)
+
+	//Why: Perform all repo-busy checks, BG concurrency limit checks, non-blocking
+	// semaphore acquisition, pendingBG registration, and activeGitWrite publication
+	// under one m.mu lock so neither sync writers (RunBash/RunPython/StartBG) nor
+	// DevContainer lifecycle or scoped dispatch can slip in via a TOCTOU window.
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, nil, nil, errors.New("task manager is shutting down")
+	}
+	if trimmedRoot != "" {
+		if m.activeLifecycle[trimmedRoot] > 0 {
+			m.mu.Unlock()
+			return nil, nil, nil, fmt.Errorf("cannot start background git %s while a Dev Container lifecycle operation is in progress for %q", action, project)
+		}
+		if m.activeScopedDispatch[trimmedRoot] > 0 {
+			m.mu.Unlock()
+			return nil, nil, nil, fmt.Errorf("cannot start background git %s while a role-scoped subagent dispatch is active for %q", action, project)
+		}
+		if existing := m.activeGitWrite[trimmedRoot]; existing != "" {
+			m.mu.Unlock()
+			return nil, nil, nil, formatActiveGitWriteError(existing, project)
+		}
+		if m.repoWriteWaiters[trimmedRoot] > 0 {
+			m.mu.Unlock()
+			return nil, nil, nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
+		}
+		if m.activeSync[trimmedRoot] > 0 || m.pendingBGRoots[trimmedRoot] > 0 {
+			m.mu.Unlock()
+			return nil, nil, nil, fmt.Errorf("cannot start background git %s while another command or background task is active for %q", action, project)
+		}
+		for _, t := range m.tasks {
+			t.mu.Lock()
+			busy := t.info.Status == BGStatusRunning && t.repoRoot == trimmedRoot
+			t.mu.Unlock()
+			if busy {
+				m.mu.Unlock()
+				return nil, nil, nil, fmt.Errorf("cannot start background git %s while another command or background task is active for %q", action, project)
+			}
+		}
+	}
+	active := 0
+	for _, t := range m.tasks {
+		t.mu.Lock()
+		if t.info.Status == BGStatusRunning {
+			active++
+		}
+		t.mu.Unlock()
+	}
+	if m.limits.MaxBGTasks > 0 && active+m.pendingBG >= m.limits.MaxBGTasks {
+		m.mu.Unlock()
+		return nil, nil, nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+	}
+	select {
+	case sem <- struct{}{}:
+	default:
+		m.mu.Unlock()
+		return nil, nil, nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
+	}
+
+	m.pendingBG++
+	if trimmedRoot != "" {
+		if m.pendingBGRoots == nil {
+			m.pendingBGRoots = make(map[string]int)
+		}
+		m.pendingBGRoots[trimmedRoot]++
+		if trimmedTaskID != "" {
+			if m.pendingBGTaskRoots == nil {
+				m.pendingBGTaskRoots = make(map[string]string)
+			}
+			m.pendingBGTaskRoots[trimmedTaskID] = trimmedRoot
+		}
+		if m.activeGitWrite == nil {
+			m.activeGitWrite = make(map[string]string)
+		}
+		m.activeGitWrite[trimmedRoot] = trimmedTaskID
+	}
+	m.pendingBGWG.Add(1)
+	m.mu.Unlock()
+
+	var pendingWGDone sync.Once
+	finishPendingWG := func() { pendingWGDone.Do(func() { m.pendingBGWG.Done() }) }
+
+	var writeLockOnce sync.Once
+	releaseWriteLock = func() {
+		writeLockOnce.Do(func() {
+			if trimmedRoot != "" {
+				m.mu.Lock()
+				if trimmedTaskID != "" && m.activeGitWrite[trimmedRoot] == trimmedTaskID {
+					delete(m.activeGitWrite, trimmedRoot)
+				}
+				m.mu.Unlock()
+			}
+			<-sem
+		})
+	}
+
+	settled := false
+	releaseLocked := func() {
+		if !settled {
+			m.pendingBG--
+			if trimmedRoot != "" {
+				m.pendingBGRoots[trimmedRoot]--
+				if m.pendingBGRoots[trimmedRoot] <= 0 {
+					delete(m.pendingBGRoots, trimmedRoot)
+				}
+				if trimmedTaskID != "" {
+					delete(m.pendingBGTaskRoots, trimmedTaskID)
+				}
+			}
+			settled = true
+		}
+	}
+	release = func() {
+		m.mu.Lock()
+		wasUnsettled := !settled
+		releaseLocked()
+		m.mu.Unlock()
+		if wasUnsettled {
+			releaseWriteLock()
+		}
+		finishPendingWG()
+	}
+	commit = func(id string, bt *bgTask) error {
+		m.mu.Lock()
+		releaseLocked()
+		if m.shuttingDown {
+			m.mu.Unlock()
+			abortUnregisteredBGTask(bt)
+			releaseWriteLock()
+			finishPendingWG()
+			return errors.New("task manager is shutting down")
+		}
+		bt.trackedInBGWG = true
+		m.bgWG.Add(1)
+		m.tasks[id] = bt
+		m.pruneFinishedLocked()
+		m.mu.Unlock()
+		finishPendingWG()
+		return nil
+	}
+	return commit, release, releaseWriteLock, nil
+}
+
 // startGitWorkflowBG launches a background control-plane git fetch or pull under the unified
 // launchBGTask supervisor, enforcing per-repository write mutual exclusion, host-scoped
 // credentials, SafeGitArgs, --no-rebase, lifecycle tracking, and log secret redaction.
 func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir string, args []string, timeout time.Duration) (*GitWorkflowResult, error) {
-	sem := m.repoWriteLock(repoRoot)
-	var (
-		ownerID     string
-		releaseOnce sync.Once
-	)
-	//Why: Acquire the per-repository write semaphore non-blockingly and publish the "pending"
-	// reservation inside the same m.mu critical section so a concurrent acquireSyncGitWriteLock
-	// (including BeginRepoWriteActivityContext) cannot observe an empty activeGitWrite map while
-	// sem is already held by a background git operation. Also reject when sync writers are
-	// already queued (repoWriteWaiters > 0) so a background launch cannot jump ahead of them
-	// and stall queued sync writers behind a long-running fetch/pull. Because the channel send
-	// is strictly non-blocking, holding m.mu here cannot deadlock against callers waiting on sem.
-	m.mu.Lock()
-	if m.repoWriteWaiters[repoRoot] > 0 {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
-	}
-	select {
-	case sem <- struct{}{}:
-		if m.activeGitWrite == nil {
-			m.activeGitWrite = make(map[string]string)
-		}
-		ownerID = "pending"
-		m.activeGitWrite[repoRoot] = ownerID
-		m.mu.Unlock()
-	default:
-		existing := m.activeGitWrite[repoRoot]
-		m.mu.Unlock()
-		if existing != "" {
-			return nil, formatActiveGitWriteError(existing, project)
-		}
-		return nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
-	}
-	releaseLock := func() {
-		releaseOnce.Do(func() {
-			m.mu.Lock()
-			if ownerID != "" && m.activeGitWrite[repoRoot] == ownerID {
-				delete(m.activeGitWrite, repoRoot)
-			}
-			m.mu.Unlock()
-			<-sem
-		})
-	}
-	// Keep releaseLock active until the background task is committed to watchBGTask.
-	committed := false
-	defer func() {
-		if !committed {
-			releaseLock()
-		}
-	}()
-
+	var releaseWriteLock func()
 	cmdLabel := "git " + strings.Join(args, " ")
 	info, err := m.launchBGTask(bgLaunchSpec{
 		IDPrefix:     "git",
@@ -221,36 +324,12 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 		CommandLabel: cmdLabel,
 		Timeout:      timeout,
 		Reserve: func(id string) (func(id string, bt *bgTask) error, func(), error) {
-			commit, releaseSlot, rErr := m.reserveBGSlotWithID(id, repoRoot, func() error {
-				if m.activeLifecycle[repoRoot] > 0 {
-					return fmt.Errorf("cannot start background git %s while a Dev Container lifecycle operation is in progress for %q", action, project)
-				}
-				if m.activeScopedDispatch[repoRoot] > 0 {
-					return fmt.Errorf("cannot start background git %s while a role-scoped subagent dispatch is active for %q", action, project)
-				}
-				if existing := m.activeGitWrite[repoRoot]; existing != "" && existing != ownerID {
-					return formatActiveGitWriteError(existing, project)
-				}
-				return nil
-			})
+			commit, releaseSlot, releaseGitWrite, rErr := m.reserveGitWorkflowBGSlot(id, repoRoot, project, action)
 			if rErr != nil {
 				return nil, nil, rErr
 			}
-			m.mu.Lock()
-			if m.activeGitWrite == nil {
-				m.activeGitWrite = make(map[string]string)
-			}
-			m.activeGitWrite[repoRoot] = id
-			ownerID = id
-			m.mu.Unlock()
-			wrappedCommit := func(cid string, bt *bgTask) error {
-				if cErr := commit(cid, bt); cErr != nil {
-					return cErr
-				}
-				committed = true
-				return nil
-			}
-			return wrappedCommit, releaseSlot, nil
+			releaseWriteLock = releaseGitWrite
+			return commit, releaseSlot, nil
 		},
 		Prepare: func(taskCtx context.Context, _, _ string) (*bgPreparedCmd, error) {
 			finalArgs, cmdEnv, creds, pErr := m.prepareControlGitExec(project, repoRoot, resolvedDir, args, true)
@@ -278,7 +357,9 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 				Redact:       redactFn,
 				RedactMaxLen: redactMaxLen,
 				OnComplete: func(_ BGStatus) {
-					releaseLock()
+					if releaseWriteLock != nil {
+						releaseWriteLock()
+					}
 				},
 				OnStartError: func(_ *exec.Cmd, startErr error) error {
 					if errors.Is(startErr, exec.ErrNotFound) {

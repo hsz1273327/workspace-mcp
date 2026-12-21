@@ -592,6 +592,11 @@ func (m *Manager) ActiveRepoRoots() map[string]struct{} {
 			active[repoRoot] = struct{}{}
 		}
 	}
+	for repoRoot, owner := range m.activeGitWrite {
+		if owner != "" {
+			active[repoRoot] = struct{}{}
+		}
+	}
 	for _, bt := range m.tasks {
 		bt.mu.Lock()
 		if bt.info.Status == BGStatusRunning && bt.repoRoot != "" {
@@ -614,7 +619,7 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 		return nil, false, errors.New("task manager is shutting down")
 	}
 	if key != "" {
-		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.activeScopedDispatch[key] > 0 || m.pendingBGRoots[key] > 0 {
+		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.activeScopedDispatch[key] > 0 || m.pendingBGRoots[key] > 0 || m.activeGitWrite[key] != "" {
 			m.mu.Unlock()
 			return nil, true, nil
 		}
@@ -789,6 +794,10 @@ func (m *Manager) BeginScopedDispatch(repoRoot string) (func(), error) {
 			m.mu.Unlock()
 			return nil, fmt.Errorf("cannot start role-scoped dispatch while commands are actively running in %q", repoRoot)
 		}
+		if existing := m.activeGitWrite[repoRoot]; existing != "" {
+			m.mu.Unlock()
+			return nil, formatActiveGitWriteError(existing, repoRoot)
+		}
 		for _, bt := range m.tasks {
 			bt.mu.Lock()
 			status := bt.info.Status
@@ -829,6 +838,10 @@ func (m *Manager) IsScopedDispatchActive(repoRoot string) bool {
 }
 
 func (m *Manager) beginSyncActivityWithOptions(repoRoot string, allowDuringScopedDispatch bool) (func(), error) {
+	return m.beginSyncActivityChecked(repoRoot, "", allowDuringScopedDispatch, false)
+}
+
+func (m *Manager) beginSyncActivityChecked(repoRoot, project string, allowDuringScopedDispatch, rejectActiveGitWrite bool) (func(), error) {
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
@@ -841,6 +854,12 @@ func (m *Manager) beginSyncActivityWithOptions(repoRoot string, allowDuringScope
 	if !allowDuringScopedDispatch && repoRoot != "" && m.activeScopedDispatch[repoRoot] > 0 {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("cannot execute command while a role-scoped subagent dispatch is active for %q", repoRoot)
+	}
+	if rejectActiveGitWrite && repoRoot != "" {
+		if existing := m.activeGitWrite[repoRoot]; existing != "" {
+			m.mu.Unlock()
+			return nil, formatActiveGitWriteError(existing, project)
+		}
 	}
 	if m.activeSync == nil {
 		m.activeSync = make(map[string]int)
@@ -1166,16 +1185,10 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	//Why: Fail fast when a background git fetch/pull holds activeGitWrite on repoRoot so
-	// run_bash/run_python cannot mutate the working tree or .git/index concurrently with
-	// an in-flight pull, while read-only git_workflow (execControlCLI) remains allowed.
-	m.mu.Lock()
-	if existing := m.activeGitWrite[repoRoot]; existing != "" {
-		m.mu.Unlock()
-		return nil, formatActiveGitWriteError(existing, project)
-	}
-	m.mu.Unlock()
-	releaseSync, err := m.beginSyncActivityWithOptions(repoRoot, allowDuringScopedDispatch)
+	//Why: Check activeGitWrite and increment activeSync in the same m.mu critical section
+	// so a background git fetch/pull cannot race between the check and registration, while
+	// read-only git_workflow (execControlCLI -> beginSyncActivity) remains allowed.
+	releaseSync, err := m.beginSyncActivityChecked(repoRoot, project, allowDuringScopedDispatch, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2327,6 +2340,10 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 	if m.activeSync[repoRoot] > ownSyncCount || effectivePending > ownPendingBGCount {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while other commands are active on the repository; wait for active commands to finish or call devcontainer_control(action=\"up\")", repoRoot)
+	}
+	if existing := m.activeGitWrite[repoRoot]; existing != "" && existing != exemptBGTaskID {
+		m.mu.Unlock()
+		return nil, formatActiveGitWriteError(existing, repoRoot)
 	}
 	for btID, bt := range m.tasks {
 		if exemptBGTaskID != "" && btID == exemptBGTaskID {

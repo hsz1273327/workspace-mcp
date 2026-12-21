@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -572,5 +573,120 @@ func TestGitWorkflowBackgroundBlocksShellAndPythonCommands(t *testing.T) {
 	}
 	if _, err := mgr.StartBG(proj, proj, "echo hi", 5*time.Second); err == nil || !strings.Contains(err.Error(), res.TaskID) {
 		t.Fatalf("expected StartBG to fail fast with %s during background fetch, got: %v", res.TaskID, err)
+	}
+}
+
+func TestGitWorkflowBackgroundRejectedWhileShellOrBGTaskActive(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
+
+	// Case 1: Active background shell task (StartBG) blocks background git fetch/pull.
+	bgInfo, err := mgr.StartBG(proj, proj, "sleep 15", 20*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG failed: %v", err)
+	}
+	defer func() { _, _ = mgr.KillBG(bgInfo.ID) }()
+
+	for _, action := range []string{"fetch", "pull"} {
+		if _, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+			Action:     action,
+			Project:    proj,
+			WorkDir:    proj,
+			Background: true,
+		}); err == nil || !strings.Contains(err.Error(), "another command or background task is active") {
+			t.Fatalf("expected background git %s to be rejected while StartBG is active, got: %v", action, err)
+		}
+	}
+	if _, err := mgr.KillBG(bgInfo.ID); err != nil {
+		t.Fatalf("KillBG failed: %v", err)
+	}
+	if _, err := mgr.WaitBG(context.Background(), bgInfo.ID, 0, 1024, 5*time.Second); err != nil {
+		t.Fatalf("WaitBG after kill failed: %v", err)
+	}
+
+	// Case 2: Active synchronous shell command (RunBash) blocks background git fetch/pull.
+	started := filepath.Join(repoDir, ".bash_started")
+	release := filepath.Join(repoDir, ".bash_release")
+	bashDone := make(chan error, 1)
+	go func() {
+		_, rErr := mgr.RunBash(context.Background(), proj, proj, "touch .bash_started; while [ ! -f .bash_release ]; do sleep 0.05; done", 15*time.Second)
+		bashDone <- rErr
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, statErr := os.Stat(started); statErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for RunBash to start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, action := range []string{"fetch", "pull"} {
+		if _, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+			Action:     action,
+			Project:    proj,
+			WorkDir:    proj,
+			Background: true,
+		}); err == nil || !strings.Contains(err.Error(), "another command or background task is active") {
+			t.Fatalf("expected background git %s to be rejected while RunBash is active, got: %v", action, err)
+		}
+	}
+	if err := os.WriteFile(release, []byte("go"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-bashDone; err != nil {
+		t.Fatalf("RunBash failed: %v", err)
+	}
+}
+
+func TestGitWorkflowBackgroundAndRunBashConcurrentMutualExclusion(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
+
+	fakeBin := t.TempDir()
+	fakeGit := filepath.Join(fakeBin, "git")
+	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\nsleep 0.25\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for round := 0; round < 6; round++ {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var gitRes *GitWorkflowResult
+		var gitErr, bashErr error
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			gitRes, gitErr = mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+				Action:     "fetch",
+				Project:    proj,
+				WorkDir:    proj,
+				Background: true,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, bashErr = mgr.RunBash(context.Background(), proj, proj, "sleep 0.25", 10*time.Second)
+		}()
+		close(start)
+		wg.Wait()
+
+		if gitErr == nil && bashErr == nil {
+			t.Fatalf("round %d: expected mutual exclusion between background git fetch and RunBash, but both succeeded", round)
+		}
+		if gitErr == nil && gitRes != nil {
+			if _, err := mgr.WaitBG(context.Background(), gitRes.TaskID, 0, 1024, 5*time.Second); err != nil {
+				t.Fatalf("round %d: WaitBG(%s) failed: %v", round, gitRes.TaskID, err)
+			}
+		}
 	}
 }
