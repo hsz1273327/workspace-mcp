@@ -48,7 +48,7 @@ type ExternalBGOptions struct {
 	Redact        func([]byte) []byte
 	RedactMaxLen  int
 	FormatSummary func([]byte) string
-	BeforeReap    func() // optional: invoked before cmd.Wait() in unpinned paths before kernel reap
+	BeforeReap    func() // optional: invoked before cmd.Wait() prior to kernel reap
 	OnReaped      func()
 	OnComplete    func(BGStatus)
 }

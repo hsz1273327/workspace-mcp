@@ -168,8 +168,8 @@ func (p *PreparedCommand) MarkReaped() {
 }
 
 // PinProcessGroup pins the started leader PID via pidfd (when supported) inside
-// the underlying ReapGuard so Cancel() can safely tear down same-PGID descendants
-// even after the leader exits or during WaitDelay until ClosePin() runs.
+// the underlying ReapGuard for lifecycle tracking until ClosePin() runs; raw -pid
+// signaling remains strictly gated on !reaped.
 func (p *PreparedCommand) PinProcessGroup() bool {
 	if p == nil || p.reaped == nil {
 		return false

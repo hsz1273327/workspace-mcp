@@ -180,8 +180,7 @@ func (m *Manager) BeginRepoWriteActivityWithHandoff(ctx context.Context, rawPath
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin repo write activity for %q: %w", proj, err)
 	}
-	releaseSync, err := m.beginSyncActivity(repoRoot)
-	if err != nil {
+	if err := m.acquireSyncActivitySlot(repoRoot, "", false, false, false); err != nil {
 		releaseLock()
 		return nil, nil, err
 	}
@@ -208,17 +207,16 @@ func (m *Manager) BeginRepoWriteActivityWithHandoff(ctx context.Context, rawPath
 	}
 	releaseAll = func() {
 		syncOnce.Do(func() {
+			//Why: Decrement activeSync and activeRepoRead atomically inside one m.mu
+			// critical section so concurrent writers never observe a transient window
+			// where activeSync > activeRepoRead + activeSyncGitWrite.
 			m.mu.Lock()
 			releasedAll = true
-			if downgraded {
-				m.activeRepoRead[repoRoot]--
-				if m.activeRepoRead[repoRoot] <= 0 {
-					delete(m.activeRepoRead, repoRoot)
-				}
-				downgraded = false
-			}
+			decRead := downgraded
+			downgraded = false
+			m.releaseSyncActivityLocked(repoRoot, decRead)
 			m.mu.Unlock()
-			releaseSync()
+			m.finishSyncActivityRelease(repoRoot)
 		})
 		lockOnce.Do(releaseLock)
 	}
@@ -243,26 +241,16 @@ func (m *Manager) BeginRepoReadActivity(rawPath string) (func(), error) {
 		return nil, fmt.Errorf("begin repo read activity: path %q is not inside a repository project", rawPath)
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
-	releaseSync, err := m.beginSyncActivityChecked(repoRoot, proj, false, true)
-	if err != nil {
+	if err := m.acquireSyncActivitySlot(repoRoot, proj, false, true, true); err != nil {
 		return nil, err
 	}
-	m.mu.Lock()
-	if m.activeRepoRead == nil {
-		m.activeRepoRead = make(map[string]int)
-	}
-	m.activeRepoRead[repoRoot]++
-	m.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			m.mu.Lock()
-			m.activeRepoRead[repoRoot]--
-			if m.activeRepoRead[repoRoot] <= 0 {
-				delete(m.activeRepoRead, repoRoot)
-			}
+			m.releaseSyncActivityLocked(repoRoot, true)
 			m.mu.Unlock()
-			releaseSync()
+			m.finishSyncActivityRelease(repoRoot)
 		})
 	}, nil
 }
@@ -336,24 +324,21 @@ func (m *Manager) beginSyncActivityWithOptions(repoRoot string, allowDuringScope
 	return m.beginSyncActivityChecked(repoRoot, "", allowDuringScopedDispatch, false)
 }
 
-func (m *Manager) beginSyncActivityChecked(repoRoot, project string, allowDuringScopedDispatch, rejectActiveGitWrite bool) (func(), error) {
+func (m *Manager) acquireSyncActivitySlot(repoRoot, project string, allowDuringScopedDispatch, rejectActiveGitWrite, markRepoRead bool) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.shuttingDown {
-		m.mu.Unlock()
-		return nil, errors.New("task manager is shutting down")
+		return errors.New("task manager is shutting down")
 	}
 	if repoRoot != "" && m.activeLifecycle[repoRoot] > 0 {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("cannot execute command while a Dev Container lifecycle operation is in progress for %q", repoRoot)
+		return fmt.Errorf("cannot execute command while a Dev Container lifecycle operation is in progress for %q", repoRoot)
 	}
 	if !allowDuringScopedDispatch && repoRoot != "" && m.activeScopedDispatch[repoRoot] > 0 {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("cannot execute command while a role-scoped subagent dispatch is active for %q", repoRoot)
+		return fmt.Errorf("cannot execute command while a role-scoped subagent dispatch is active for %q", repoRoot)
 	}
 	if rejectActiveGitWrite && repoRoot != "" {
 		if err := m.activeRepoWriteErrorLocked(repoRoot, project); err != nil {
-			m.mu.Unlock()
-			return nil, err
+			return err
 		}
 	}
 	if m.activeSync == nil {
@@ -361,24 +346,53 @@ func (m *Manager) beginSyncActivityChecked(repoRoot, project string, allowDuring
 	}
 	if repoRoot != "" {
 		m.activeSync[repoRoot]++
+		if markRepoRead {
+			if m.activeRepoRead == nil {
+				m.activeRepoRead = make(map[string]int)
+			}
+			m.activeRepoRead[repoRoot]++
+		}
 	}
 	m.syncWG.Add(1)
-	m.mu.Unlock()
+	return nil
+}
+
+// releaseSyncActivityLocked decrements activeSync (and optionally activeRepoRead)
+// atomically while the caller holds m.mu.
+func (m *Manager) releaseSyncActivityLocked(repoRoot string, decRepoRead bool) {
+	if repoRoot == "" {
+		return
+	}
+	m.activeSync[repoRoot]--
+	if m.activeSync[repoRoot] <= 0 {
+		delete(m.activeSync, repoRoot)
+	}
+	if decRepoRead {
+		m.activeRepoRead[repoRoot]--
+		if m.activeRepoRead[repoRoot] <= 0 {
+			delete(m.activeRepoRead, repoRoot)
+		}
+	}
+}
+
+func (m *Manager) finishSyncActivityRelease(repoRoot string) {
+	defer m.syncWG.Done()
+	if repoRoot != "" && m.router != nil {
+		m.router.TouchDevContainerIfTracked(repoRoot)
+	}
+}
+
+func (m *Manager) beginSyncActivityChecked(repoRoot, project string, allowDuringScopedDispatch, rejectActiveGitWrite bool) (func(), error) {
+	if err := m.acquireSyncActivitySlot(repoRoot, project, allowDuringScopedDispatch, rejectActiveGitWrite, false); err != nil {
+		return nil, err
+	}
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
-			defer m.syncWG.Done()
-			if repoRoot != "" {
-				m.mu.Lock()
-				m.activeSync[repoRoot]--
-				if m.activeSync[repoRoot] <= 0 {
-					delete(m.activeSync, repoRoot)
-				}
-				m.mu.Unlock()
-				if m.router != nil {
-					m.router.TouchDevContainerIfTracked(repoRoot)
-				}
-			}
+			m.mu.Lock()
+			m.releaseSyncActivityLocked(repoRoot, false)
+			m.mu.Unlock()
+			m.finishSyncActivityRelease(repoRoot)
 		})
 	}
 	return release, nil

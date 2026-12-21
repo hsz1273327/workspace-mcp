@@ -232,8 +232,7 @@ func (m *Manager) signalKillBGTask(bt *bgTask) {
 	if !alreadyDone {
 		bt.cancel()
 		//Why: Background tasks use ConfigureManagedProcessGroup (cmd.Cancel = nil);
-		// kill the entire process group (-pid) under bt.mu while !bt.reaped or while
-		// bt.pgPin prevents kernel PID/PGID reuse.
+		// kill the entire process group (-pid) under bt.mu strictly while !bt.reaped.
 		bt.signalKill()
 		if bt.customCancel != nil {
 			bt.customCancel()

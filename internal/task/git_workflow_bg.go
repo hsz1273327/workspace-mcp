@@ -108,7 +108,11 @@ func (m *Manager) hasActiveRepoCommandOrBGTaskLocked(repoRoot string) bool {
 	}
 	for _, t := range m.tasks {
 		t.mu.Lock()
-		busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot
+		//Why: Async code reviews (BGTaskKindReview) run read-only in isolated detached
+		// worktrees for up to 30m under a downgraded activeRepoRead slot; they must not
+		// block concurrent apply_patch, shared_assets(import), or git_workflow writes
+		// (while still blocking DevContainer lifecycle & scoped dispatch via activeSync).
+		busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot && t.info.Kind != BGTaskKindReview
 		t.mu.Unlock()
 		if busy {
 			return true
@@ -120,10 +124,10 @@ func (m *Manager) hasActiveRepoCommandOrBGTaskLocked(repoRoot string) bool {
 // acquireSyncGitWriteLock acquires the per-repository write semaphore for a synchronous
 // write-gated git_workflow or repo-write action, failing fast if a background git operation is already
 // active on repoRoot so callers do not stall behind a long-running fetch/pull/push.
-// Why: Only synchronous git_workflow writes set publishSyncGitWrite=true so they block concurrent
-// RunBash/RunPython/StartBG/StartExternalBG/BeginRepoReadActivity callers; BeginRepoWriteActivityContext
-// passes publishSyncGitWrite=false because callers such as review_code intentionally hold the write
-// activity while handing off to BeginRepoReadActivity and StartExternalBG.
+// Why: Both synchronous git_workflow writes and BeginRepoWriteActivityWithHandoff/Context set
+// publishSyncGitWrite=true so repo writers (git_workflow, apply_patch, shared_assets import,
+// review worktree prep) enforce symmetric mutual exclusion with RunBash/RunPython/StartBG.
+// Callers like review_code then call downgradeToRead() to transition atomically to activeRepoRead.
 func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project string, publishSyncGitWrite bool) (func(), error) {
 	if repoRoot == "" {
 		return func() {}, nil

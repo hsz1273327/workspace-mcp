@@ -2,7 +2,9 @@ package task
 
 import (
 	"context"
+	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -99,5 +101,101 @@ func TestOverlappingPendingBGTaskRootsCleanedUp(t *testing.T) {
 	mgr.mu.Unlock()
 	if rootsLen != 0 || taskRootsLen != 0 {
 		t.Fatalf("expected pendingBGRoots and pendingBGTaskRoots empty after both settle, got %d and %d", rootsLen, taskRootsLen)
+	}
+}
+
+func TestAsyncReviewBGTaskWithDowngradedReadSlotAllowsRepoWrites(t *testing.T) {
+	mgr, repoDir := newLifecycleTestManager(t)
+	defer mgr.Shutdown()
+
+	downgradeToRead, releaseAll, err := mgr.BeginRepoWriteActivityWithHandoff(context.Background(), "github.com/org/repo")
+	if err != nil {
+		t.Fatalf("BeginRepoWriteActivityWithHandoff: %v", err)
+	}
+	downgradeToRead()
+
+	info, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "rev",
+		Kind:         BGTaskKindReview,
+		Project:      "github.com/org/repo",
+		RepoRoot:     repoDir,
+		WorkDir:      repoDir,
+		CommandLabel: "review_code[diff]: test",
+		Timeout:      10 * time.Second,
+		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
+			cmd := exec.CommandContext(taskCtx, "sleep", "10")
+			return cmd, nil, nil
+		},
+		OnComplete: func(_ BGStatus) {
+			releaseAll()
+		},
+	})
+	if err != nil {
+		releaseAll()
+		t.Fatalf("StartExternalBG(review): %v", err)
+	}
+	defer func() {
+		_, _ = mgr.KillBG(info.ID)
+		_, _ = mgr.WaitBG(context.Background(), info.ID, 0, 1024, 5*time.Second)
+	}()
+
+	// Concurrent repo writer (apply_patch / shared_assets import) must succeed while async review is running.
+	releaseWriter, wErr := mgr.BeginRepoWriteActivityContext(context.Background(), "github.com/org/repo")
+	if wErr != nil {
+		t.Fatalf("expected BeginRepoWriteActivityContext to succeed during running async review, got: %v", wErr)
+	}
+	releaseWriter()
+
+	// Scoped dispatch must still be blocked by the review's downgraded read slot.
+	if _, sdErr := mgr.BeginScopedDispatch(repoDir); sdErr == nil {
+		t.Fatal("expected BeginScopedDispatch to remain blocked while async review is running")
+	}
+
+	if _, kErr := mgr.KillBG(info.ID); kErr != nil {
+		t.Fatalf("KillBG(review): %v", kErr)
+	}
+	_, _ = mgr.WaitBG(context.Background(), info.ID, 0, 1024, 5*time.Second)
+
+	// Once review completes and OnComplete runs releaseAll, scoped dispatch must succeed.
+	releaseSD, sdErr := mgr.BeginScopedDispatch(repoDir)
+	if sdErr != nil {
+		t.Fatalf("expected BeginScopedDispatch to succeed after async review completion, got: %v", sdErr)
+	}
+	releaseSD()
+}
+
+func TestConcurrentReadSlotReleaseAndWriterNoSpuriousConflict(t *testing.T) {
+	mgr, _ := newLifecycleTestManager(t)
+	defer mgr.Shutdown()
+
+	const iterations = 200
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			rel, err := mgr.BeginRepoReadActivity("github.com/org/repo")
+			if err == nil {
+				rel()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			rel, err := mgr.BeginRepoWriteActivityContext(context.Background(), "github.com/org/repo")
+			if err != nil {
+				errCh <- err
+				return
+			}
+			rel()
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("unexpected writer conflict during concurrent read-slot release: %v", err)
 	}
 }
