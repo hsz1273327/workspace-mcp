@@ -818,3 +818,67 @@ func TestGitWorkflowSyncWriteBlocksShellAndBGTasks(t *testing.T) {
 		t.Fatalf("sync git pull failed: %v", err)
 	}
 }
+
+func TestGitWorkflowSyncWriteRejectedWhileShellOrBGTaskActive(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
+
+	// Case 1: Active background shell task (StartBG) blocks synchronous git fetch/pull.
+	bgInfo, err := mgr.StartBG(proj, proj, "sleep 15", 20*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG failed: %v", err)
+	}
+	defer func() { _, _ = mgr.KillBG(bgInfo.ID) }()
+
+	for _, action := range []string{"fetch", "pull"} {
+		if _, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+			Action:  action,
+			Project: proj,
+			WorkDir: proj,
+		}); err == nil || !strings.Contains(err.Error(), "another command or background task is active") {
+			t.Fatalf("expected sync git %s to be rejected while StartBG is active, got: %v", action, err)
+		}
+	}
+	if _, err := mgr.KillBG(bgInfo.ID); err != nil {
+		t.Fatalf("KillBG failed: %v", err)
+	}
+	if _, err := mgr.WaitBG(context.Background(), bgInfo.ID, 0, 1024, 5*time.Second); err != nil {
+		t.Fatalf("WaitBG after kill failed: %v", err)
+	}
+
+	// Case 2: Active synchronous shell command (RunBash) blocks synchronous git fetch/pull.
+	started := filepath.Join(repoDir, ".sync_bash_started")
+	release := filepath.Join(repoDir, ".sync_bash_release")
+	bashDone := make(chan error, 1)
+	go func() {
+		_, rErr := mgr.RunBash(context.Background(), proj, proj, "touch .sync_bash_started; while [ ! -f .sync_bash_release ]; do sleep 0.05; done", 15*time.Second)
+		bashDone <- rErr
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, statErr := os.Stat(started); statErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for RunBash to start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, action := range []string{"fetch", "pull"} {
+		if _, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+			Action:  action,
+			Project: proj,
+			WorkDir: proj,
+		}); err == nil || !strings.Contains(err.Error(), "another command or background task is active") {
+			t.Fatalf("expected sync git %s to be rejected while RunBash is active, got: %v", action, err)
+		}
+	}
+	if err := os.WriteFile(release, []byte("go"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-bashDone; err != nil {
+		t.Fatalf("RunBash failed: %v", err)
+	}
+}

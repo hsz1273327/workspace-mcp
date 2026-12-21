@@ -91,6 +91,27 @@ func (m *Manager) activeRepoWriteErrorLocked(repoRoot, project string) error {
 	return nil
 }
 
+// hasActiveRepoCommandOrBGTaskLocked reports whether any synchronous command,
+// pending background launch, or running background task is currently active on repoRoot.
+// Caller must hold m.mu.
+func (m *Manager) hasActiveRepoCommandOrBGTaskLocked(repoRoot string) bool {
+	if repoRoot == "" {
+		return false
+	}
+	if m.activeSync[repoRoot] > 0 || m.pendingBGRoots[repoRoot] > 0 {
+		return true
+	}
+	for _, t := range m.tasks {
+		t.mu.Lock()
+		busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot
+		t.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
 // acquireSyncGitWriteLock acquires the per-repository write semaphore for a synchronous
 // write-gated git_workflow or repo-write action, failing fast if a background git operation is already
 // active on repoRoot so callers do not stall behind a long-running fetch/pull.
@@ -117,6 +138,12 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	if existing := m.activeGitWrite[repoRoot]; existing != "" {
 		m.mu.Unlock()
 		return nil, formatActiveGitWriteError(existing, project)
+	}
+	//Why: Enforce symmetric mutual exclusion for synchronous git_workflow writes so they
+	// cannot mutate .git/ or the working tree while a shell command or background task is active.
+	if publishSyncGitWrite && m.hasActiveRepoCommandOrBGTaskLocked(repoRoot) {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cannot run git write operation while another command or background task is active for %q", project)
 	}
 	select {
 	case sem <- struct{}{}:
@@ -173,9 +200,14 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	// cannot slip in before we hold the semaphore.
 	m.mu.Lock()
 	if existing := m.activeGitWrite[repoRoot]; existing != "" {
-		m.mu.Unlock()
 		<-sem
+		m.mu.Unlock()
 		return nil, formatActiveGitWriteError(existing, project)
+	}
+	if publishSyncGitWrite && m.hasActiveRepoCommandOrBGTaskLocked(repoRoot) {
+		<-sem
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cannot run git write operation while another command or background task is active for %q", project)
 	}
 	if publishSyncGitWrite {
 		if m.activeSyncGitWrite == nil {
@@ -237,18 +269,9 @@ func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action str
 			m.mu.Unlock()
 			return nil, nil, nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
 		}
-		if m.activeSync[trimmedRoot] > 0 || m.pendingBGRoots[trimmedRoot] > 0 {
+		if m.hasActiveRepoCommandOrBGTaskLocked(trimmedRoot) {
 			m.mu.Unlock()
 			return nil, nil, nil, fmt.Errorf("cannot start background git %s while another command or background task is active for %q", action, project)
-		}
-		for _, t := range m.tasks {
-			t.mu.Lock()
-			busy := t.info.Status == BGStatusRunning && t.repoRoot == trimmedRoot
-			t.mu.Unlock()
-			if busy {
-				m.mu.Unlock()
-				return nil, nil, nil, fmt.Errorf("cannot start background git %s while another command or background task is active for %q", action, project)
-			}
 		}
 	}
 	active := 0
