@@ -203,6 +203,9 @@ func (c *Config) Validate() error {
 		return errors.New("logging.task_log_retention cannot be negative")
 	}
 
+	if err := validateNotificationFilter(c.Notifications); err != nil {
+		return err
+	}
 	if err := validateEmailNotification(c.Notifications.Email); err != nil {
 		return err
 	}
@@ -235,6 +238,20 @@ func validateAllowedHost(raw string) error {
 		// Reject unbracketed IPv6 or malformed colons
 		if ip := net.ParseIP(trimmed); ip == nil {
 			return errors.New("invalid host:port syntax")
+		}
+	}
+	return nil
+}
+
+func validateNotificationFilter(n NotificationsConfig) error {
+	if n.MinBGDuration.Duration < 0 {
+		return errors.New("notifications.min_bg_duration cannot be negative")
+	}
+	for _, kind := range n.AlwaysNotifyKinds {
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "shell", "clone", "git", "devcontainer", "review", "subagent", "external":
+		default:
+			return fmt.Errorf("invalid notifications.always_notify_kinds entry %q (allowed: shell, clone, git, devcontainer, review, subagent, external)", kind)
 		}
 	}
 	return nil

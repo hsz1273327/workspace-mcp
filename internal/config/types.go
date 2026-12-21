@@ -416,8 +416,10 @@ type LoggingConfig struct {
 
 // NotificationsConfig configures asynchronous task completion notifications.
 type NotificationsConfig struct {
-	Email   EmailNotificationConfig   `json:"email"`
-	Webhook WebhookNotificationConfig `json:"webhook"`
+	AlwaysNotifyKinds []string                  `json:"always_notify_kinds"`
+	MinBGDuration     Duration                  `json:"min_bg_duration"`
+	Email             EmailNotificationConfig   `json:"email"`
+	Webhook           WebhookNotificationConfig `json:"webhook"`
 }
 
 // WebhookNotificationConfig configures optional HTTP webhook POST alerts on background task completion.

@@ -131,6 +131,11 @@ func Default() *Config {
 			TaskLogRetention: Duration{Duration: 168 * time.Hour},
 		},
 		Notifications: NotificationsConfig{
+			//Why: Keep review/subagent and explicit background=true git/clone/devcontainer tasks
+			// always-notified by default so min_bg_duration (30s) filters noisy short-lived
+			// start_bg shell commands without silently dropping other async workflow alerts.
+			AlwaysNotifyKinds: []string{"review", "subagent", "clone", "git", "devcontainer"},
+			MinBGDuration:     Duration{Duration: 30 * time.Second},
 			Email: EmailNotificationConfig{
 				Enabled:       false,
 				SMTPPort:      587,

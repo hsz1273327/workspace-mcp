@@ -149,6 +149,10 @@ func runServer(configPath string) error {
 			ExtraRWPaths:    cfg.Execution.Sandbox.ExtraRWPaths,
 			BlockTCPConnect: cfg.Execution.Sandbox.BlockTCP,
 		},
+		Notifications: task.NotificationPolicy{
+			AlwaysNotifyKinds: cfg.Notifications.AlwaysNotifyKinds,
+			MinBGDuration:     cfg.Notifications.MinBGDuration.Duration,
+		},
 	})
 
 	// Centralized 4-phase shutdown orchestrator enforcing strict resource ownership:

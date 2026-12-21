@@ -29,6 +29,7 @@ const (
 type WebhookPayload struct {
 	Event      string `json:"event"`
 	TaskID     string `json:"task_id"`
+	Kind       string `json:"kind,omitempty"`
 	Project    string `json:"project,omitempty"`
 	WorkDir    string `json:"work_dir"`
 	Command    string `json:"command"`
@@ -147,6 +148,7 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 	payload := WebhookPayload{
 		Event:      "task.completed",
 		TaskID:     event.TaskID,
+		Kind:       event.Kind,
 		Project:    event.Project,
 		WorkDir:    event.WorkDir,
 		Command:    cmdPreview,
