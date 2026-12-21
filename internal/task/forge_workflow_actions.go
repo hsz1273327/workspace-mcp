@@ -245,6 +245,17 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 		return nil, err
 	}
 
+	var cleanLabels []string
+	for _, lbl := range req.Labels {
+		l := strings.TrimSpace(lbl)
+		if l == "" {
+			continue
+		}
+		if err := validateSafeSingleLineArg(l, "label"); err != nil {
+			return nil, err
+		}
+		cleanLabels = append(cleanLabels, l)
+	}
 	var cli string
 	var args []string
 	if platform == ForgePlatformGitHub {
@@ -259,17 +270,15 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 		if req.Draft {
 			args = append(args, "--draft")
 		}
-		for _, lbl := range req.Labels {
-			l := strings.TrimSpace(lbl)
-			if l == "" {
-				continue
-			}
-			if err := validateSafeSingleLineArg(l, "label"); err != nil {
-				return nil, err
-			}
+		for _, l := range cleanLabels {
 			args = append(args, "--label", l)
 		}
 	} else {
+		//Why: Fail explicitly instead of silently dropping documented pr_create options
+		// that the Gitea tea CLI does not support (--draft).
+		if req.Draft {
+			return nil, errors.New("pr_create draft is currently supported on GitHub repositories only")
+		}
 		cli = "tea"
 		args = []string{"pulls", "create", "--repo", slug, "--title", title, "--description", body}
 		if validBase != "" {
@@ -277,6 +286,14 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 		}
 		if validHead != "" {
 			args = append(args, "--head", validHead)
+		}
+		if len(cleanLabels) > 0 {
+			for _, l := range cleanLabels {
+				if strings.Contains(l, ",") {
+					return nil, fmt.Errorf("pr_create label %q cannot contain ',' on Gitea", l)
+				}
+			}
+			args = append(args, "--labels", strings.Join(cleanLabels, ","))
 		}
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
@@ -436,6 +453,11 @@ func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolv
 			args = append(args, "--delete-branch")
 		}
 	} else {
+		//Why: Fail explicitly instead of silently ignoring delete_branch on Gitea,
+		// because tea pulls merge does not expose a branch-deletion flag.
+		if req.DeleteBranch {
+			return nil, errors.New("pr_merge delete_branch is currently supported on GitHub repositories only")
+		}
 		cli = "tea"
 		args = []string{"pulls", "merge", num, "--repo", slug, "--style", method}
 	}

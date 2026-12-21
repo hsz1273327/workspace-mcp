@@ -39,6 +39,10 @@ type ExternalBGOptions struct {
 	RuntimeMode               runtime.Mode
 	Timeout                   time.Duration
 	AllowDuringScopedDispatch bool
+	// AllowDuringRepoWrite permits startup when the caller already holds the exclusive
+	// per-repo write lock (via BeginRepoWriteActivityWithHandoff) and transfers lock
+	// ownership to this background task's OnComplete callback (e.g. non-isolated live-tree review_code).
+	AllowDuringRepoWrite bool
 	// ReadOnly marks the background task as explicitly read-only (e.g. an isolated
 	// worktree code review backed by a downgraded non-exclusive repo read slot).
 	// Read-only background tasks do not block concurrent repo writes and are not
@@ -221,7 +225,9 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 			// downgradeToRead()) run in isolated read-only worktrees alongside repo writers;
 			// skipping activeRepoWriteErrorLocked prevents a queued writer that acquires the
 			// write semaphore right after downgradeToRead() from spuriously rejecting startup.
-			if !opts.ReadOnly {
+			// Callers with AllowDuringRepoWrite already own the exclusive repo write lock and
+			// hand it off to this task's OnComplete, so they must not self-reject either.
+			if !opts.ReadOnly && !opts.AllowDuringRepoWrite {
 				if err := m.activeRepoWriteErrorLocked(repoRoot, projectLabel); err != nil {
 					return err
 				}

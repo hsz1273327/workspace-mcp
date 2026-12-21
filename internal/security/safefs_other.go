@@ -32,6 +32,23 @@ func OpenSafeRoot(dir string) (*SafeRoot, error) {
 	return &SafeRoot{root: root, rootPath: cleanDir}, nil
 }
 
+// OpenSafeOSRoot opens an *os.Root confined to dir.
+func OpenSafeOSRoot(dir string) (*os.Root, error) {
+	safeRoot, err := OpenSafeRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	safeRoot.mu.Lock()
+	root := safeRoot.root
+	safeRoot.root = nil
+	safeRoot.mu.Unlock()
+	_ = safeRoot.Close()
+	if root == nil {
+		return nil, fmt.Errorf("safefs: root %q unavailable", dir)
+	}
+	return root, nil
+}
+
 // Close releases the underlying root handle. Safe to call multiple times.
 func (r *SafeRoot) Close() error {
 	if r == nil {

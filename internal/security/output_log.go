@@ -13,14 +13,9 @@ func openTaskLogRoot(logDir string) (*os.Root, string, error) {
 	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
 		return nil, "", fmt.Errorf("create task log dir: %w", err)
 	}
-	//Why: Pin logDir via OpenSafeRoot first so a symlink at task_log_dir itself is rejected
-	// before opening an os.Root handle for confined file operations.
-	safeRoot, err := OpenSafeRoot(cleanDir)
-	if err != nil {
-		return nil, "", fmt.Errorf("verify task log dir %q: %w", cleanDir, err)
-	}
-	_ = safeRoot.Close()
-	root, err := os.OpenRoot(cleanDir)
+	//Why: Pin logDir via OpenSafeOSRoot so symlink rejection and os.Root binding are verified
+	// against the same pinned directory inode/handle without a close-then-reopen TOCTOU window.
+	root, err := OpenSafeOSRoot(cleanDir)
 	if err != nil {
 		return nil, "", fmt.Errorf("open task log root %q: %w", cleanDir, err)
 	}
