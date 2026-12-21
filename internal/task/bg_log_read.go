@@ -29,6 +29,9 @@ const (
 )
 
 // NormalizeBGOutputMode validates and normalizes a caller-supplied output_mode value.
+//
+// Why: Accept "rendered" as a documented alias for "summary" so callers using either
+// term receive the same compact, noise-stripped representation.
 func NormalizeBGOutputMode(raw string) (BGOutputMode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "default":
@@ -41,6 +44,9 @@ func NormalizeBGOutputMode(raw string) (BGOutputMode, error) {
 }
 
 func validateBGReadOptions(offset int64, tailBytes int, outputMode BGOutputMode) (BGOutputMode, error) {
+	if offset < 0 {
+		return "", errors.New("offset must be >= 0")
+	}
 	if tailBytes < 0 {
 		return "", errors.New("tail_bytes must be >= 0")
 	}
@@ -70,31 +76,17 @@ func (m *Manager) pollBGTaskWithOptions(bt *bgTask, offset int64, maxBytes int, 
 	if m.router != nil {
 		m.router.TouchDevContainerIfTracked(bt.repoRoot)
 	}
-	if maxBytes <= 0 {
+	maxBytesExplicit := maxBytes > 0
+	if !maxBytesExplicit {
 		maxBytes = defaultBGPollMaxBytes
 	}
 
 	snap := bt.snapshot()
 	if opts.OutputMode == BGOutputModeSummary {
-		return m.pollBGSummary(bt, snap, maxBytes, opts.TailBytes, opts.RawOutput)
+		return m.pollBGSummary(bt, snap, maxBytes, opts.TailBytes, maxBytesExplicit, opts.RawOutput)
 	}
 	if opts.TailBytes > 0 {
-		tail, total, truncated := bt.buf.TailWithTotal(opts.TailBytes)
-		if !opts.RawOutput {
-			//Why: Trim leading UTF-8 continuation bytes when slicing from the tail so callers
-			// receive valid UTF-8 text instead of a leading replacement rune.
-			for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
-				tail = tail[1:]
-			}
-		}
-		snap.TotalBytes = total
-		return &PollResult{
-			Task:       snap,
-			Output:     string(tail),
-			NextOffset: total,
-			TotalBytes: total,
-			Truncated:  truncated,
-		}
+		return pollBGTailResult(bt, snap, opts.TailBytes, opts.RawOutput)
 	}
 
 	chunk, nextOffset, total, truncated := bt.buf.SliceWithTotal(offset, maxBytes)
@@ -108,31 +100,47 @@ func (m *Manager) pollBGTaskWithOptions(bt *bgTask, offset int64, maxBytes int, 
 	}
 }
 
-func (m *Manager) pollBGSummary(bt *bgTask, snap BGTaskInfo, maxBytes int, tailBytes int, rawOutput bool) *PollResult {
+func pollBGTailResult(bt *bgTask, snap BGTaskInfo, limit int, rawOutput bool) *PollResult {
+	tail, tailTotal, truncated := bt.buf.TailWithTotal(limit)
+	if !rawOutput {
+		//Why: Trim leading UTF-8 continuation bytes when slicing from the tail so callers
+		// receive valid UTF-8 text instead of a leading replacement rune.
+		for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+			tail = tail[1:]
+		}
+	}
+	snap.TotalBytes = tailTotal
+	return &PollResult{
+		Task:       snap,
+		Output:     string(tail),
+		NextOffset: tailTotal,
+		TotalBytes: tailTotal,
+		Truncated:  truncated,
+	}
+}
+
+// Why: Track whether max_bytes was explicitly supplied so tail_bytes is honored
+// predictably in all summary fallback paths (including review/subagent startup
+// crashes) without treating an explicit max_bytes=32768 as unset.
+func resolveSummaryTailLimit(maxBytes, tailBytes int, maxBytesExplicit bool) int {
+	if tailBytes > 0 {
+		if maxBytesExplicit && maxBytes < tailBytes {
+			return maxBytes
+		}
+		return tailBytes
+	}
+	return maxBytes
+}
+
+func (m *Manager) pollBGSummary(bt *bgTask, snap BGTaskInfo, maxBytes int, tailBytes int, maxBytesExplicit bool, rawOutput bool) *PollResult {
 	total := bt.buf.TotalLen()
 	snap.TotalBytes = total
+	fallbackLimit := resolveSummaryTailLimit(maxBytes, tailBytes, maxBytesExplicit)
 
 	// For non-subagent/non-review tasks, degrade gracefully to tail reading so
 	// output_mode="summary" never fails on shell/git/devcontainer tasks.
 	if snap.Kind != BGTaskKindReview && snap.Kind != BGTaskKindSubagent {
-		limit := maxBytes
-		if tailBytes > 0 && (tailBytes < limit || maxBytes == defaultBGPollMaxBytes) {
-			limit = tailBytes
-		}
-		tail, tailTotal, truncated := bt.buf.TailWithTotal(limit)
-		if !rawOutput {
-			for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
-				tail = tail[1:]
-			}
-		}
-		snap.TotalBytes = tailTotal
-		return &PollResult{
-			Task:       snap,
-			Output:     string(tail),
-			NextOffset: tailTotal,
-			TotalBytes: tailTotal,
-			Truncated:  truncated,
-		}
+		return pollBGTailResult(bt, snap, fallbackLimit, rawOutput)
 	}
 
 	//Why: Reuse the cached completion summary when the task is terminal so we avoid
@@ -148,24 +156,11 @@ func (m *Manager) pollBGSummary(bt *bgTask, snap BGTaskInfo, maxBytes int, tailB
 	if status != BGStatusRunning && cached != "" {
 		summary = cached
 	} else {
-		summary = extractLiveSubagentSummary(logPath, bt.buf, status == BGStatusRunning)
+		summary = extractLiveSubagentSummary(bt, logPath, status == BGStatusRunning)
 	}
 	if summary == "" {
 		// Fallback to tail when no structured JSONL events have been emitted yet (e.g. startup crash).
-		tail, tailTotal, truncated := bt.buf.TailWithTotal(maxBytes)
-		if !rawOutput {
-			for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
-				tail = tail[1:]
-			}
-		}
-		snap.TotalBytes = tailTotal
-		return &PollResult{
-			Task:       snap,
-			Output:     string(tail),
-			NextOffset: tailTotal,
-			TotalBytes: tailTotal,
-			Truncated:  truncated,
-		}
+		return pollBGTailResult(bt, snap, fallbackLimit, rawOutput)
 	}
 
 	truncated := false
@@ -204,151 +199,261 @@ type piJSONLContentBlock struct {
 	Text string `json:"text"`
 }
 
-func extractLiveSubagentSummary(logPath string, buf *lockedBuffer, running bool) string {
+// liveSummaryState caches incremental JSONL parse progress per bgTask so repeated
+// non-blocking polls on long-running review/subagent tasks only parse newly appended
+// bytes instead of rescanning the entire log file from byte 0.
+type liveSummaryState struct {
+	logPath      string
+	logOffset    int64
+	lastFileSize int64
+	lastBufTotal int64
+	lastRunning  bool
+	rendered     string
+	parseRuns    int
+
+	sessionID    string
+	stopReason   string
+	errorMessage string
+	finalText    string
+	toolCalls    []string
+	seenTools    map[string]struct{}
+	eventCount   int
+}
+
+func newLiveSummaryState(logPath string) *liveSummaryState {
+	return &liveSummaryState{
+		logPath:   logPath,
+		seenTools: make(map[string]struct{}),
+	}
+}
+
+func (st *liveSummaryState) applyLine(line []byte) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return
+	}
+	var env piJSONLEvent
+	if err := json.Unmarshal(trimmed, &env); err != nil || env.Type == "" {
+		return
+	}
+	st.eventCount++
+	switch env.Type {
+	case "session":
+		if id := strings.TrimSpace(env.ID); id != "" {
+			st.sessionID = id
+		}
+	case "tool_execution_start":
+		if name := strings.TrimSpace(env.ToolName); name != "" {
+			if _, ok := st.seenTools[name]; !ok && len(st.toolCalls) < maxSummaryToolCalls {
+				st.seenTools[name] = struct{}{}
+				st.toolCalls = append(st.toolCalls, name)
+			}
+		}
+	case "message_end", "turn_end":
+		if len(env.Message) > 0 {
+			applyPiJSONLAssistantMessage(env.Message, &st.finalText, &st.stopReason, &st.errorMessage)
+		}
+	case "agent_end":
+		if len(env.Messages) > 0 {
+			var msgs []json.RawMessage
+			if err := json.Unmarshal(env.Messages, &msgs); err == nil {
+				for i := len(msgs) - 1; i >= 0; i-- {
+					if applyPiJSONLAssistantMessage(msgs[i], &st.finalText, &st.stopReason, &st.errorMessage) {
+						break
+					}
+				}
+			}
+		}
+	case "error":
+		if msg := strings.TrimSpace(env.ErrorMessage); msg != "" {
+			st.errorMessage = msg
+		} else if msg := strings.TrimSpace(env.Error); msg != "" {
+			st.errorMessage = msg
+		}
+	}
+}
+
+func (st *liveSummaryState) format(running bool) string {
+	if st.eventCount == 0 {
+		return ""
+	}
+	var b strings.Builder
+	if st.sessionID != "" {
+		b.WriteString("Session ID: ")
+		b.WriteString(st.sessionID)
+		b.WriteString("\n")
+	}
+	if st.stopReason != "" {
+		b.WriteString("Stop Reason: ")
+		b.WriteString(st.stopReason)
+		b.WriteString("\n")
+	}
+	if len(st.toolCalls) > 0 {
+		//Why: Match subagent.FormatParsedSummary ("Tool Calls: a, b") so callers do not
+		// see a format change when a task transitions from running to completed.
+		b.WriteString("Tool Calls: ")
+		b.WriteString(strings.Join(st.toolCalls, ", "))
+		b.WriteString("\n")
+	}
+	if st.errorMessage != "" {
+		b.WriteString("Error: ")
+		b.WriteString(st.errorMessage)
+		b.WriteString("\n")
+	}
+	if st.finalText != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("Final Output:\n")
+		b.WriteString(st.finalText)
+	} else if running {
+		fmt.Fprintf(&b, "Status: running (%d JSONL events processed; waiting for assistant output)\n", st.eventCount)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func extractLiveSubagentSummary(bt *bgTask, logPath string, running bool) string {
+	bt.summaryMu.Lock()
+	defer bt.summaryMu.Unlock()
+
 	if logPath != "" {
-		if f, err := os.Open(logPath); err == nil {
-			defer func() { _ = f.Close() }()
-			if summary, ok := parsePiJSONLFileBounded(f, running); ok {
-				return summary
+		if fi, err := os.Stat(logPath); err == nil {
+			if bt.liveSummary != nil &&
+				bt.liveSummary.logPath == logPath &&
+				bt.liveSummary.lastFileSize == fi.Size() &&
+				bt.liveSummary.lastRunning == running {
+				return bt.liveSummary.rendered
+			}
+			if f, openErr := os.Open(logPath); openErr == nil {
+				defer func() { _ = f.Close() }()
+				if summary, ok := advanceLiveSummaryFromFile(bt, f, logPath, running); ok {
+					return summary
+				}
 			}
 		}
 	}
-	if buf == nil {
+
+	if bt.buf == nil {
 		return ""
 	}
-	raw := buf.Bytes()
+	bufTotal := bt.buf.TotalLen()
+	if bt.liveSummary != nil &&
+		bt.liveSummary.logPath == "" &&
+		bt.liveSummary.lastBufTotal == bufTotal &&
+		bt.liveSummary.lastRunning == running {
+		return bt.liveSummary.rendered
+	}
+	raw := bt.buf.Bytes()
 	if len(raw) == 0 {
 		return ""
 	}
-	summary, _ := parsePiJSONLStream(bytes.NewReader(raw), running)
-	return summary
+	st := newLiveSummaryState("")
+	st.parseRuns = 1
+	st.consumeReader(bytes.NewReader(raw), running)
+	st.lastBufTotal = bufTotal
+	st.lastRunning = running
+	st.rendered = st.format(running)
+	bt.liveSummary = st
+	return st.rendered
 }
 
-func parsePiJSONLFileBounded(f *os.File, running bool) (string, bool) {
+func advanceLiveSummaryFromFile(bt *bgTask, f *os.File, logPath string, running bool) (string, bool) {
 	fi, err := f.Stat()
-	if err != nil || fi.Size() <= maxSummaryScanBytes {
-		return parsePiJSONLStream(io.LimitReader(f, maxSummaryScanBytes), running)
-	}
-	//Why: For logs exceeding maxSummaryScanBytes, read the initial header (for the session
-	// event) plus the final maxSummaryScanBytes window so we preserve session metadata and
-	// never miss the terminal assistant message/agent_end while bounding total I/O.
-	header := make([]byte, summaryHeaderProbeBytes)
-	n, _ := f.ReadAt(header, 0)
-	header = header[:n]
-	tailStart := fi.Size() - maxSummaryScanBytes
-	if _, seekErr := f.Seek(tailStart, io.SeekStart); seekErr != nil {
+	if err != nil {
 		return "", false
 	}
-	combined := io.MultiReader(bytes.NewReader(header), bytes.NewReader([]byte{'\n'}), io.LimitReader(f, maxSummaryScanBytes))
-	return parsePiJSONLStream(combined, running)
+	size := fi.Size()
+	st := bt.liveSummary
+	if st == nil || st.logPath != logPath || size < st.logOffset {
+		st = newLiveSummaryState(logPath)
+		bt.liveSummary = st
+	}
+	if size == st.lastFileSize && st.lastRunning == running && st.parseRuns > 0 {
+		return st.rendered, st.eventCount > 0
+	}
+
+	st.parseRuns++
+	delta := size - st.logOffset
+	if delta > maxSummaryScanBytes {
+		//Why: When unread bytes exceed maxSummaryScanBytes, probe the initial header
+		// once for session metadata, then jump to the final maxSummaryScanBytes window
+		// aligned to the next newline to bound per-poll CPU and I/O.
+		if st.logOffset == 0 {
+			header := make([]byte, summaryHeaderProbeBytes)
+			if n, _ := f.ReadAt(header, 0); n > 0 {
+				savedOffset := st.logOffset
+				st.consumeReader(bytes.NewReader(header[:n]), true)
+				st.logOffset = savedOffset
+			}
+		}
+		tailStart := size - maxSummaryScanBytes
+		if _, seekErr := f.Seek(tailStart, io.SeekStart); seekErr != nil {
+			return "", false
+		}
+		br := bufio.NewReaderSize(io.LimitReader(f, maxSummaryScanBytes), 64*1024)
+		_, skipped, _, hasNL, _ := readBoundedLine(br, maxJSONLLineBytes)
+		if hasNL {
+			st.logOffset = tailStart + skipped
+			st.consumeBuffered(br, running)
+		} else {
+			st.logOffset = tailStart
+		}
+	} else {
+		if _, seekErr := f.Seek(st.logOffset, io.SeekStart); seekErr != nil {
+			return "", false
+		}
+		br := bufio.NewReaderSize(io.LimitReader(f, maxSummaryScanBytes), 64*1024)
+		st.consumeBuffered(br, running)
+	}
+
+	st.lastFileSize = size
+	st.lastRunning = running
+	st.rendered = st.format(running)
+	return st.rendered, st.eventCount > 0
 }
 
-// parsePiJSONLStream streams LF-delimited `pi --mode json` events with bounded per-line
-// memory, stripping token-by-token delta noise (such as message_update / thinking_delta)
-// while tolerating malformed or incomplete trailing lines on in-flight tasks.
-func parsePiJSONLStream(r io.Reader, running bool) (string, bool) {
-	br := bufio.NewReaderSize(r, 64*1024)
-	var (
-		sessionID    string
-		stopReason   string
-		errorMessage string
-		finalText    string
-		toolCalls    []string
-		seenTools    = make(map[string]struct{})
-		totalTools   int
-		eventCount   int
-	)
+func (st *liveSummaryState) consumeReader(r io.Reader, running bool) {
+	st.consumeBuffered(bufio.NewReaderSize(r, 64*1024), running)
+}
 
+func (st *liveSummaryState) consumeBuffered(br *bufio.Reader, running bool) {
 	for {
-		line, oversized, eof := readBoundedLine(br, maxJSONLLineBytes)
-		if !oversized {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 && trimmed[0] == '{' {
-				var env piJSONLEvent
-				if err := json.Unmarshal(trimmed, &env); err == nil && env.Type != "" {
-					eventCount++
-					switch env.Type {
-					case "session":
-						if id := strings.TrimSpace(env.ID); id != "" {
-							sessionID = id
-						}
-					case "tool_execution_start":
-						if name := strings.TrimSpace(env.ToolName); name != "" {
-							totalTools++
-							if _, ok := seenTools[name]; !ok && len(toolCalls) < maxSummaryToolCalls {
-								seenTools[name] = struct{}{}
-								toolCalls = append(toolCalls, name)
-							}
-						}
-					case "message_end", "turn_end":
-						if len(env.Message) > 0 {
-							applyPiJSONLAssistantMessage(env.Message, &finalText, &stopReason, &errorMessage)
-						}
-					case "agent_end":
-						if len(env.Messages) > 0 {
-							var msgs []json.RawMessage
-							if err := json.Unmarshal(env.Messages, &msgs); err == nil {
-								for i := len(msgs) - 1; i >= 0; i-- {
-									if applyPiJSONLAssistantMessage(msgs[i], &finalText, &stopReason, &errorMessage) {
-										break
-									}
-								}
-							}
-						}
-					case "error":
-						if msg := strings.TrimSpace(env.ErrorMessage); msg != "" {
-							errorMessage = msg
-						} else if msg := strings.TrimSpace(env.Error); msg != "" {
-							errorMessage = msg
-						}
-					}
-				}
+		line, rawBytes, oversized, hasNL, eof := readBoundedLine(br, maxJSONLLineBytes)
+		if hasNL {
+			st.logOffset += rawBytes
+			if !oversized {
+				st.applyLine(line)
+			}
+		} else if !running && rawBytes > 0 {
+			// Task is terminal; consume an unterminated trailing line once.
+			st.logOffset += rawBytes
+			if !oversized {
+				st.applyLine(line)
 			}
 		}
 		if eof {
 			break
 		}
 	}
-
-	if eventCount == 0 {
-		return "", false
-	}
-
-	var b strings.Builder
-	if sessionID != "" {
-		b.WriteString("Session ID: ")
-		b.WriteString(sessionID)
-		b.WriteString("\n")
-	}
-	if stopReason != "" {
-		b.WriteString("Stop Reason: ")
-		b.WriteString(stopReason)
-		b.WriteString("\n")
-	}
-	if len(toolCalls) > 0 {
-		fmt.Fprintf(&b, "Tool Calls (%d): %s\n", totalTools, strings.Join(toolCalls, ", "))
-	}
-	if errorMessage != "" {
-		b.WriteString("Error: ")
-		b.WriteString(errorMessage)
-		b.WriteString("\n")
-	}
-	if finalText != "" {
-		if b.Len() > 0 {
-			b.WriteString("\n")
-		}
-		b.WriteString("Final Output:\n")
-		b.WriteString(finalText)
-	} else if running {
-		fmt.Fprintf(&b, "Status: running (%d JSONL events processed; waiting for assistant output)\n", eventCount)
-	}
-	return strings.TrimSpace(b.String()), true
 }
 
-func readBoundedLine(br *bufio.Reader, maxLen int) (line []byte, oversized bool, eof bool) {
+// parsePiJSONLStream streams LF-delimited `pi --mode json` events with bounded per-line
+// memory, stripping token-by-token delta noise (such as message_update / thinking_delta)
+// while tolerating malformed or incomplete trailing lines on in-flight tasks.
+func parsePiJSONLStream(r io.Reader, running bool) (string, bool) {
+	st := newLiveSummaryState("")
+	st.consumeReader(r, running)
+	if st.eventCount == 0 {
+		return "", false
+	}
+	return st.format(running), true
+}
+
+func readBoundedLine(br *bufio.Reader, maxLen int) (line []byte, rawBytes int64, oversized bool, hasNewline bool, eof bool) {
 	var acc []byte
 	for {
 		frag, err := br.ReadSlice('\n')
+		rawBytes += int64(len(frag))
 		if !oversized {
 			if len(acc)+len(frag) > maxLen {
 				oversized = true
@@ -358,12 +463,12 @@ func readBoundedLine(br *bufio.Reader, maxLen int) (line []byte, oversized bool,
 			}
 		}
 		if err == nil {
-			return acc, oversized, false
+			return acc, rawBytes, oversized, true, false
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
-		return acc, oversized, true
+		return acc, rawBytes, oversized, false, true
 	}
 }
 

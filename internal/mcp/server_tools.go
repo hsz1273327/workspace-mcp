@@ -296,19 +296,7 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec < 0 {
 				return nil, nil, errors.New("wait_timeout_sec must be >= 0")
 			}
-			if in.Offset < 0 {
-				return nil, nil, errors.New("offset must be >= 0")
-			}
-			if in.TailBytes < 0 {
-				return nil, nil, errors.New("tail_bytes must be >= 0")
-			}
-			if in.Offset > 0 && in.TailBytes > 0 {
-				return nil, nil, errors.New("offset and tail_bytes cannot both be > 0")
-			}
-			outputMode, modeErr := task.NormalizeBGOutputMode(in.OutputMode)
-			if modeErr != nil {
-				return nil, nil, modeErr
-			}
+			outputMode := task.BGOutputMode(in.OutputMode)
 			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec == 0 {
 				res, err = deps.Tasks.PollBGWithOptions(in.ID, in.Offset, in.MaxBytes, task.WaitBGOptions{
 					Authorize:  authFn,

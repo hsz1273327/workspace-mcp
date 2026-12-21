@@ -126,7 +126,7 @@ func TestBGTaskSummaryModeStripsThinkingDeltaAndHandlesIncompleteLines(t *testin
 	if strings.Contains(live.Output, "thinking_delta") || strings.Contains(live.Output, "verbose reasoning") {
 		t.Fatalf("expected thinking_delta noise stripped, got:\n%s", live.Output)
 	}
-	for _, want := range []string{"Session ID: sess-42", "Tool Calls (3): read, grep", "Status: running"} {
+	for _, want := range []string{"Session ID: sess-42", "Tool Calls: read, grep", "Status: running"} {
 		if !strings.Contains(live.Output, want) {
 			t.Fatalf("expected %q in live summary, got:\n%s", want, live.Output)
 		}
@@ -223,5 +223,142 @@ func TestBGTaskSummaryFallbackForNonJSONLAndShell(t *testing.T) {
 	shellRes, err := mgr.PollBGWithOptions(shell.info.ID, 0, 0, WaitBGOptions{OutputMode: BGOutputModeSummary, TailBytes: 6})
 	if err != nil || shellRes.Output != "line3\n" || !shellRes.Truncated {
 		t.Fatalf("expected shell summary fallback tail 'line3\\n', err=%v res=%+v", err, shellRes)
+	}
+}
+
+func TestBGTaskSummaryIncrementalCachingAndPartialTrailingLine(t *testing.T) {
+	mgr := NewManager(nil, nil, nil, Limits{})
+	logPath := filepath.Join(t.TempDir(), "rev-inc.log")
+	initial := strings.Join([]string{
+		`{"type":"session","id":"sess-inc-1"}`,
+		`{"type":"tool_execution_start","toolName":"read"}`,
+		`{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"noise"}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"First pass"}]}}`,
+	}, "\n") + "\n" + `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Incomp`
+	if err := os.WriteFile(logPath, []byte(initial), 0o600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:      "rev-inc",
+			Kind:    BGTaskKindReview,
+			Status:  BGStatusRunning,
+			LogPath: logPath,
+		},
+		buf:    newLockedBuffer(1024, nil),
+		doneCh: make(chan struct{}),
+	}
+	_, _ = bt.buf.Write([]byte(initial))
+	mgr.mu.Lock()
+	mgr.tasks[bt.info.ID] = bt
+	mgr.mu.Unlock()
+
+	// Poll 1: parses initial complete lines; leaves partial trailing line unread.
+	res1, err := mgr.PollBGWithOptions(bt.info.ID, 0, 0, WaitBGOptions{OutputMode: BGOutputModeSummary})
+	if err != nil {
+		t.Fatalf("poll 1 failed: %v", err)
+	}
+	if !strings.Contains(res1.Output, "Final Output:\nFirst pass") || !strings.Contains(res1.Output, "Tool Calls: read") {
+		t.Fatalf("unexpected poll 1 output:\n%s", res1.Output)
+	}
+	if bt.liveSummary == nil || bt.liveSummary.parseRuns != 1 {
+		t.Fatalf("expected parseRuns=1 after poll 1, got %+v", bt.liveSummary)
+	}
+
+	// Poll 2 with unchanged file: must hit cache without re-parsing.
+	res2, err := mgr.PollBGWithOptions(bt.info.ID, 0, 0, WaitBGOptions{OutputMode: BGOutputModeSummary})
+	if err != nil {
+		t.Fatalf("poll 2 failed: %v", err)
+	}
+	if res2.Output != res1.Output {
+		t.Fatalf("poll 2 output mismatch: got %q want %q", res2.Output, res1.Output)
+	}
+	if bt.liveSummary.parseRuns != 1 {
+		t.Fatalf("expected cache hit with parseRuns=1, got %d", bt.liveSummary.parseRuns)
+	}
+
+	// Complete the previously partial line and append a new tool call.
+	suffix := `lete now complete"}]}}` + "\n" + `{"type":"tool_execution_start","toolName":"grep"}` + "\n"
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("open append: %v", err)
+	}
+	if _, err := f.WriteString(suffix); err != nil {
+		_ = f.Close()
+		t.Fatalf("append suffix: %v", err)
+	}
+	_ = f.Close()
+	_, _ = bt.buf.Write([]byte(suffix))
+
+	// Poll 3: incrementally parses only the newly completed lines.
+	res3, err := mgr.PollBGWithOptions(bt.info.ID, 0, 0, WaitBGOptions{OutputMode: BGOutputModeSummary})
+	if err != nil {
+		t.Fatalf("poll 3 failed: %v", err)
+	}
+	if !strings.Contains(res3.Output, "Incomplete now complete") || !strings.Contains(res3.Output, "Tool Calls: read, grep") {
+		t.Fatalf("expected completed partial line and grep tool call, got:\n%s", res3.Output)
+	}
+	if bt.liveSummary.parseRuns != 2 {
+		t.Fatalf("expected parseRuns=2 after incremental append, got %d", bt.liveSummary.parseRuns)
+	}
+}
+
+func TestBGTaskSummaryFallbackHonorsTailBytesAndExplicitMaxBytes(t *testing.T) {
+	mgr := NewManager(nil, nil, nil, Limits{})
+
+	payload := strings.Repeat("x", defaultBGPollMaxBytes+4096) + "TAIL_MARKER"
+	crash := &bgTask{
+		info: BGTaskInfo{
+			ID:     "rev-crash-tail",
+			Kind:   BGTaskKindReview,
+			Status: BGStatusFailed,
+		},
+		buf:    newLockedBuffer(len(payload)+1024, nil),
+		doneCh: make(chan struct{}),
+	}
+	close(crash.doneCh)
+	_, _ = crash.buf.Write([]byte(payload))
+
+	mgr.mu.Lock()
+	mgr.tasks[crash.info.ID] = crash
+	mgr.mu.Unlock()
+
+	// Review fallback honors tail_bytes when max_bytes is omitted (0).
+	resTail, err := mgr.PollBGWithOptions(crash.info.ID, 0, 0, WaitBGOptions{
+		OutputMode: BGOutputModeSummary,
+		TailBytes:  len("TAIL_MARKER"),
+	})
+	if err != nil || resTail.Output != "TAIL_MARKER" || !resTail.Truncated {
+		t.Fatalf("expected review fallback to honor tail_bytes=11, err=%v res=%+v", err, resTail)
+	}
+
+	// When max_bytes is omitted (0), tail_bytes > defaultBGPollMaxBytes is honored.
+	largeTail := defaultBGPollMaxBytes + 100
+	resLarge, err := mgr.PollBGWithOptions(crash.info.ID, 0, 0, WaitBGOptions{
+		OutputMode: BGOutputModeSummary,
+		TailBytes:  largeTail,
+	})
+	if err != nil || len(resLarge.Output) != largeTail {
+		t.Fatalf("expected omitted max_bytes to allow tail_bytes=%d, err=%v len=%d", largeTail, err, len(resLarge.Output))
+	}
+
+	// When max_bytes is explicitly set to 32768, it caps tail_bytes > 32768 predictably.
+	resCapped, err := mgr.PollBGWithOptions(crash.info.ID, 0, defaultBGPollMaxBytes, WaitBGOptions{
+		OutputMode: BGOutputModeSummary,
+		TailBytes:  largeTail,
+	})
+	if err != nil || len(resCapped.Output) != defaultBGPollMaxBytes {
+		t.Fatalf("expected explicit max_bytes=32768 to cap tail_bytes=%d, err=%v len=%d", largeTail, err, len(resCapped.Output))
+	}
+}
+
+func TestBGTaskRejectsNegativeOffsetInManagerAPI(t *testing.T) {
+	mgr := NewManager(nil, nil, nil, Limits{})
+	if _, err := mgr.PollBGWithOptions("any", -1, 0, WaitBGOptions{}); err == nil {
+		t.Fatal("expected PollBGWithOptions to reject negative offset")
+	}
+	if _, err := mgr.WaitBGWithOptions(t.Context(), "any", -1, 0, WaitBGOptions{}); err == nil {
+		t.Fatal("expected WaitBGWithOptions to reject negative offset")
 	}
 }

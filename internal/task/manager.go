@@ -173,6 +173,8 @@ type bgTask struct {
 	mu              sync.Mutex
 	pgPin           *procutil.ProcessGroupPin
 	renderedSummary string
+	summaryMu       sync.Mutex
+	liveSummary     *liveSummaryState
 	killRequested   bool
 	leaderExited    bool
 	reaped          bool
