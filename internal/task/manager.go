@@ -132,6 +132,7 @@ type Manager struct {
 	activeScopedDispatch  map[string]int
 	activeReviewWorktrees map[string]int
 	repoWriteLocks        map[string]chan struct{}
+	repoWriteWaiters      map[string]int
 	activeGitWrite        map[string]string
 	verifiedEvidence      map[string]verifiedEvidenceEntry
 	pendingBG             int
@@ -1165,6 +1166,15 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
+	//Why: Fail fast when a background git fetch/pull holds activeGitWrite on repoRoot so
+	// run_bash/run_python cannot mutate the working tree or .git/index concurrently with
+	// an in-flight pull, while read-only git_workflow (execControlCLI) remains allowed.
+	m.mu.Lock()
+	if existing := m.activeGitWrite[repoRoot]; existing != "" {
+		m.mu.Unlock()
+		return nil, formatActiveGitWriteError(existing, project)
+	}
+	m.mu.Unlock()
 	releaseSync, err := m.beginSyncActivityWithOptions(repoRoot, allowDuringScopedDispatch)
 	if err != nil {
 		return nil, err
@@ -1344,6 +1354,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			}
 			if m.activeScopedDispatch[repoRoot] > 0 {
 				return fmt.Errorf("cannot start background task for %q while a role-scoped subagent dispatch is active", project)
+			}
+			if existing := m.activeGitWrite[repoRoot]; existing != "" {
+				return formatActiveGitWriteError(existing, project)
 			}
 			return nil
 		},

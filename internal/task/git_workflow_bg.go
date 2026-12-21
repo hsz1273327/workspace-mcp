@@ -93,8 +93,9 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	//Why: Check activeGitWrite and attempt a non-blocking semaphore send inside the same
 	// m.mu critical section as startGitWorkflowBG so a racing background launch cannot slip
 	// between the map check and semaphore acquisition and stall this sync caller behind a
-	// long-running fetch/pull. If sem is already held by another sync writer (activeGitWrite
-	// is empty), we fall through to the context-aware blocking wait.
+	// long-running fetch/pull. When sem is held by another sync writer, increment
+	// repoWriteWaiters before releasing m.mu so startGitWorkflowBG cannot jump ahead of
+	// queued sync writers if the current holder releases sem.
 	m.mu.Lock()
 	if existing := m.activeGitWrite[repoRoot]; existing != "" {
 		m.mu.Unlock()
@@ -110,11 +111,29 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 			})
 		}, nil
 	default:
+		if m.repoWriteWaiters == nil {
+			m.repoWriteWaiters = make(map[string]int)
+		}
+		m.repoWriteWaiters[repoRoot]++
 		m.mu.Unlock()
 	}
+	defer func() {
+		m.mu.Lock()
+		m.repoWriteWaiters[repoRoot]--
+		if m.repoWriteWaiters[repoRoot] <= 0 {
+			delete(m.repoWriteWaiters, repoRoot)
+		}
+		m.mu.Unlock()
+	}()
 
 	select {
 	case sem <- struct{}{}:
+		//Why: If ctx was canceled at the same instant sem became writable, Go's select
+		// may still pick the send case; re-check ctx.Err() so canceled callers never proceed.
+		if err := ctx.Err(); err != nil {
+			<-sem
+			return nil, err
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -149,9 +168,15 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 	//Why: Acquire the per-repository write semaphore non-blockingly and publish the "pending"
 	// reservation inside the same m.mu critical section so a concurrent acquireSyncGitWriteLock
 	// (including BeginRepoWriteActivityContext) cannot observe an empty activeGitWrite map while
-	// sem is already held by a background git operation. Because the channel send is strictly
-	// non-blocking, holding m.mu here cannot deadlock against callers waiting on sem.
+	// sem is already held by a background git operation. Also reject when sync writers are
+	// already queued (repoWriteWaiters > 0) so a background launch cannot jump ahead of them
+	// and stall queued sync writers behind a long-running fetch/pull. Because the channel send
+	// is strictly non-blocking, holding m.mu here cannot deadlock against callers waiting on sem.
 	m.mu.Lock()
+	if m.repoWriteWaiters[repoRoot] > 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
+	}
 	select {
 	case sem <- struct{}{}:
 		if m.activeGitWrite == nil {

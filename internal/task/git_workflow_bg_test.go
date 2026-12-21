@@ -478,3 +478,99 @@ func TestGitWorkflowBackgroundShutdownReleasesLock(t *testing.T) {
 	}
 	release()
 }
+
+func TestGitWorkflowQueuedSyncWriterPreventsBackgroundJump(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
+
+	// S1 holds the per-repo write semaphore.
+	release1, err := mgr.acquireSyncGitWriteLock(context.Background(), repoDir, proj)
+	if err != nil {
+		t.Fatalf("S1 acquireSyncGitWriteLock failed: %v", err)
+	}
+
+	// S2 queues behind S1 on the blocking wait path.
+	type lockResult struct {
+		release func()
+		err     error
+	}
+	s2Ch := make(chan lockResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		rel, lErr := mgr.acquireSyncGitWriteLock(ctx, repoDir, proj)
+		s2Ch <- lockResult{release: rel, err: lErr}
+	}()
+
+	// Wait deterministically until S2 is registered in repoWriteWaiters.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mgr.mu.Lock()
+		waiters := mgr.repoWriteWaiters[repoDir]
+		mgr.mu.Unlock()
+		if waiters > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			release1()
+			t.Fatal("timed out waiting for S2 to register in repoWriteWaiters")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// While S2 is queued, a background git fetch must be rejected and cannot jump ahead of S2.
+	if _, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj,
+		WorkDir:    proj,
+		Background: true,
+	}); err == nil || !strings.Contains(err.Error(), "another repository write operation is already in progress") {
+		release1()
+		t.Fatalf("expected background fetch to be rejected while sync writer is queued, got: %v", err)
+	}
+
+	// Releasing S1 hands the lock to S2 promptly.
+	release1()
+	s2Res := <-s2Ch
+	if s2Res.err != nil {
+		t.Fatalf("expected queued S2 to acquire lock promptly, got: %v", s2Res.err)
+	}
+	s2Res.release()
+}
+
+func TestGitWorkflowBackgroundBlocksShellAndPythonCommands(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
+
+	fakeBin := t.TempDir()
+	fakeGit := filepath.Join(fakeBin, "git")
+	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\necho \"STARTED\"\nsleep 15\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	res, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Action:     "fetch",
+		Project:    proj,
+		WorkDir:    proj,
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("background fetch failed: %v", err)
+	}
+	defer func() { _, _ = mgr.KillBG(res.TaskID) }()
+
+	if _, err := mgr.RunBash(context.Background(), proj, proj, "echo hi", 5*time.Second); err == nil || !strings.Contains(err.Error(), res.TaskID) {
+		t.Fatalf("expected RunBash to fail fast with %s during background fetch, got: %v", res.TaskID, err)
+	}
+	if _, err := mgr.RunPython(context.Background(), proj, proj, "print('hi')", 5*time.Second); err == nil || !strings.Contains(err.Error(), res.TaskID) {
+		t.Fatalf("expected RunPython to fail fast with %s during background fetch, got: %v", res.TaskID, err)
+	}
+	if _, err := mgr.StartBG(proj, proj, "echo hi", 5*time.Second); err == nil || !strings.Contains(err.Error(), res.TaskID) {
+		t.Fatalf("expected StartBG to fail fast with %s during background fetch, got: %v", res.TaskID, err)
+	}
+}
