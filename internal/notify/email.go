@@ -67,8 +67,16 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 	if cfg.SMTPHost == "" || cfg.From == "" || len(cfg.To) == 0 {
 		return nil, errors.New("smtp_host, from, and at least one valid recipient in to are required for email notifications")
 	}
-	if cfg.Username != "" && cfg.PasswordEnv == "" {
-		return nil, errors.New("password_env is required when smtp username is set")
+	if cfg.Username != "" {
+		if cfg.PasswordEnv == "" {
+			return nil, errors.New("password_env is required when smtp username is set")
+		}
+		//Why: Fail fast at startup when smtp_username is configured but password_env is
+		// unset or empty, matching webhook/OAuth/preview startup validation instead of
+		// silently dropping completion notifications at runtime.
+		if os.Getenv(cfg.PasswordEnv) == "" {
+			return nil, fmt.Errorf("smtp password env var %q is empty", cfg.PasswordEnv)
+		}
 	}
 	if cfg.SMTPPort <= 0 {
 		cfg.SMTPPort = 587

@@ -127,18 +127,26 @@ func TestEmailNotifierMissingPasswordEnvFails(t *testing.T) {
 		SendTimeout:   config.Duration{Duration: 5 * time.Second},
 	}
 
-	notifier, err := NewEmailNotifier(cfg)
-	if err != nil {
-		t.Fatalf("NewEmailNotifier: %v", err)
+	if _, err := NewEmailNotifier(cfg); err == nil || !strings.Contains(err.Error(), "NON_EXISTENT_SMTP_PASS_VAR") {
+		t.Fatalf("expected NewEmailNotifier to fail fast on unset password env, got: %v", err)
 	}
 
+	// Verify runtime guard still rejects if the password env var is cleared after startup.
+	const runtimeVar = "TEST_RUNTIME_CLEARED_SMTP_PASS"
+	t.Setenv(runtimeVar, "initial-secret")
+	cfg.PasswordEnv = runtimeVar
+	notifier, err := NewEmailNotifier(cfg)
+	if err != nil {
+		t.Fatalf("NewEmailNotifier with set env: %v", err)
+	}
+	t.Setenv(runtimeVar, "")
 	err = notifier.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{
 		TaskID:  "bg-3",
 		Project: "demo",
 		Status:  "completed",
 	})
-	if err == nil {
-		t.Fatal("expected error when SMTP password env var is empty")
+	if err == nil || !strings.Contains(err.Error(), runtimeVar) {
+		t.Fatalf("expected NotifyTaskCompleted error when SMTP password env var is cleared, got: %v", err)
 	}
 }
 

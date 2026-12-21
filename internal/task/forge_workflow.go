@@ -578,19 +578,28 @@ func (m *Manager) fetchIssueBody(ctx context.Context, project, resolvedDir, plat
 	if res.ExitCode != 0 {
 		return "", fmt.Errorf("fetch issue #%d via %s failed (exit %d): %s", issueNumber, cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
+	if res.Truncated {
+		//Why: Fail closed when issue body output exceeds the inline cap so check_item,
+		// verify_gate, pr_merge, and issue_edit never evaluate truncated JSON or silently
+		// treat an unparseable payload as an empty checkpoint list.
+		return "", fmt.Errorf("fetch issue #%d via %s output was truncated; refusing to evaluate incomplete issue body", issueNumber, cli)
+	}
 	var payload struct {
 		Body        string `json:"body"`
 		Description string `json:"description"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Output)), &payload); err == nil {
-		if payload.Body != "" {
-			return payload.Body, nil
-		}
-		if payload.Description != "" {
-			return payload.Description, nil
-		}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Output)), &payload); err != nil {
+		//Why: Fail closed on invalid JSON instead of returning raw CLI output so warning
+		// noise or malformed payloads cannot corrupt checkpoint parsing or bypass guards.
+		return "", fmt.Errorf("fetch issue #%d via %s returned invalid JSON: %w", issueNumber, cli, err)
 	}
-	return res.Output, nil
+	if payload.Body != "" {
+		return payload.Body, nil
+	}
+	if payload.Description != "" {
+		return payload.Description, nil
+	}
+	return "", nil
 }
 
 func extractLinkedIssueNumber(text string) int {

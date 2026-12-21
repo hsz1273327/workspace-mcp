@@ -156,6 +156,13 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	}
 	select {
 	case sem <- struct{}{}:
+		//Why: Re-check ctx.Err() after acquiring sem on the non-blocking fast path so a
+		// context canceled between entry and lock acquisition never proceeds into git execution.
+		if err := ctx.Err(); err != nil {
+			<-sem
+			m.mu.Unlock()
+			return nil, err
+		}
 		if publishSyncGitWrite {
 			if m.activeSyncGitWrite == nil {
 				m.activeSyncGitWrite = make(map[string]int)
