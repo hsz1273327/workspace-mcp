@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +29,7 @@ const (
 	builtinTokenBytes            = 32
 	builtinCSRFCookieName        = "workspace_mcp_oauth_csrf"
 	builtinMaxFormBytes          = 16 * 1024
+	builtinMaxStateFileBytes     = 4 << 20
 	builtinMaxCodes              = 128
 	builtinMaxRefresh            = 64
 	builtinMaxRateLimitIPs       = 1024
@@ -410,12 +413,68 @@ func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 }
 
 func (s *BuiltinOAuthServer) loadStateFile() error {
-	raw, err := os.ReadFile(s.stateFile)
+	cleaned := filepath.Clean(strings.TrimSpace(s.stateFile))
+	if !filepath.IsAbs(cleaned) {
+		return fmt.Errorf("state_file %q must be an absolute path", s.stateFile)
+	}
+	dir := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	if base == "." || base == string(filepath.Separator) || base == "" {
+		return fmt.Errorf("state_file %q must reference a file", s.stateFile)
+	}
+	//Why: Reject a symlinked parent directory or symlinked/over-permissive state_file
+	// and read via fd-pinned SafeRoot (O_NOFOLLOW + RegularOnly + bounded size) so
+	// untrusted co-tenants cannot swap or plant refresh token hashes via symlinks/FIFOs.
+	if dirInfo, lerr := os.Lstat(dir); lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil
+		}
+		return lerr
+	} else if dirInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("state_file parent directory %q must not be a symlink", dir)
+	}
+	root, err := OpenSafeRoot(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	f, err := OpenReadOnlyInRoot(root, base, SafeOpenOptions{
+		RejectSymlinks: true,
+		RegularOnly:    true,
+		DenyHardlinks:  true,
+		MaxBytes:       builtinMaxStateFileBytes,
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("state_file %q has overly permissive mode %04o (group/other permissions must be 0, e.g. 0600)", s.stateFile, info.Mode().Perm())
+	}
+	if !fileOwnedByCurrentUser(info) {
+		return fmt.Errorf("state_file %q must be owned by the current process user", s.stateFile)
+	}
+	if info.Size() > builtinMaxStateFileBytes {
+		return fmt.Errorf("state_file %q: %w", s.stateFile, ErrFileTooLarge)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, builtinMaxStateFileBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > builtinMaxStateFileBytes {
+		return fmt.Errorf("state_file %q: %w", s.stateFile, ErrFileTooLarge)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil

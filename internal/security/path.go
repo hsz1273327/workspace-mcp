@@ -9,10 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 )
 
 const (
 	workspaceAliasPrefix = "ws_"
+	aliasCacheTTL        = 2 * time.Second
 	// ReviewWorktreeDirName is the reserved hidden directory under workspace.root used by
 	// review_code for isolated detached git worktrees. It must never be reachable through
 	// PathGuard so MCP clients cannot read/list committed review snapshots.
@@ -20,11 +23,26 @@ const (
 	reviewWorktreeDirName = ReviewWorktreeDirName
 )
 
+type dirFingerprint struct {
+	mtimeNano int64
+	size      int64
+	nlink     uint64
+}
+
+type aliasCacheEntry struct {
+	aliases   map[string]string
+	ambiguous map[string]struct{}
+	dirStats  map[string]dirFingerprint
+	scannedAt time.Time
+}
+
 // PathGuard confines all filesystem and working-directory operations inside a workspace root
 // organized under the canonical <host>/<owner>/<repo> directory layout.
 type PathGuard struct {
 	root            string
 	allowedProjects []string
+	aliasMu         sync.RWMutex
+	aliasCache      *aliasCacheEntry
 }
 
 // NewPathGuard constructs a PathGuard rooted at root, optionally restricted to allowedProjects.
@@ -303,25 +321,100 @@ func (g *PathGuard) IsAliasAmbiguous(alias string) bool {
 // AmbiguousAliases returns the set of workspace aliases that currently collide across
 // multiple repositories under root in a single directory scan.
 func (g *PathGuard) AmbiguousAliases() map[string]struct{} {
-	_, ambiguous := g.scanAliases()
-	return ambiguous
+	entry := g.getAliasCache()
+	out := make(map[string]struct{}, len(entry.ambiguous))
+	for k := range entry.ambiguous {
+		out[k] = struct{}{}
+	}
+	return out
 }
 
 func (g *PathGuard) lookupAlias(alias string) (string, bool, bool) {
-	fresh, ambiguous := g.scanAliases()
-	if _, amb := ambiguous[alias]; amb {
+	entry := g.getAliasCache()
+	if _, amb := entry.ambiguous[alias]; amb {
 		return "", true, false
 	}
-	canonical, found := fresh[alias]
+	canonical, found := entry.aliases[alias]
+	if !found {
+		//Why: Refresh once on an unknown alias so newly cloned repositories are
+		// discoverable immediately even before the cache TTL expires.
+		entry = g.refreshAliasCache()
+		if _, amb := entry.ambiguous[alias]; amb {
+			return "", true, false
+		}
+		canonical, found = entry.aliases[alias]
+	}
 	return canonical, false, found
 }
 
+// getAliasCache returns a cached workspace-alias index when TTL and directory
+// fingerprints (root/host/owner mtime, size, and Unix nlink) are unchanged,
+// avoiding O(repos) os.ReadDir walks on every tool invocation while detecting
+// newly added/removed host, owner, or repository directories immediately.
+func (g *PathGuard) getAliasCache() *aliasCacheEntry {
+	g.aliasMu.RLock()
+	cached := g.aliasCache
+	g.aliasMu.RUnlock()
+	if cached != nil && time.Since(cached.scannedAt) < aliasCacheTTL && isAliasCacheFresh(cached) {
+		return cached
+	}
+	return g.refreshAliasCache()
+}
+
+func (g *PathGuard) refreshAliasCache() *aliasCacheEntry {
+	aliases, ambiguous, dirStats := g.scanAliasesWithStats()
+	entry := &aliasCacheEntry{
+		aliases:   aliases,
+		ambiguous: ambiguous,
+		dirStats:  dirStats,
+		scannedAt: time.Now(),
+	}
+	g.aliasMu.Lock()
+	g.aliasCache = entry
+	g.aliasMu.Unlock()
+	return entry
+}
+
+func statDirFingerprint(path string) (dirFingerprint, bool) {
+	info, err := os.Stat(path)
+	if err != nil || !info.IsDir() {
+		return dirFingerprint{}, false
+	}
+	return dirFingerprint{
+		mtimeNano: info.ModTime().UnixNano(),
+		size:      info.Size(),
+		nlink:     fileNlink(info),
+	}, true
+}
+
+func isAliasCacheFresh(entry *aliasCacheEntry) bool {
+	if entry == nil || len(entry.dirStats) == 0 {
+		return false
+	}
+	for dirPath, prev := range entry.dirStats {
+		cur, ok := statDirFingerprint(dirPath)
+		if !ok || cur != prev {
+			return false
+		}
+	}
+	return true
+}
+
 func (g *PathGuard) scanAliases() (map[string]string, map[string]struct{}) {
+	aliases, ambiguous, _ := g.scanAliasesWithStats()
+	return aliases, ambiguous
+}
+
+func (g *PathGuard) scanAliasesWithStats() (map[string]string, map[string]struct{}, map[string]dirFingerprint) {
 	result := make(map[string]string)
 	ambiguous := make(map[string]struct{})
+	dirStats := make(map[string]dirFingerprint)
+	if fp, ok := statDirFingerprint(g.root); ok {
+		dirStats[g.root] = fp
+	}
 	hosts, err := os.ReadDir(g.root)
 	if err != nil {
-		return result, ambiguous
+		return result, ambiguous, dirStats
 	}
 	for _, hostEntry := range hosts {
 		host := hostEntry.Name()
@@ -329,6 +422,9 @@ func (g *PathGuard) scanAliases() (map[string]string, map[string]struct{}) {
 			continue
 		}
 		hostPath := filepath.Join(g.root, host)
+		if fp, ok := statDirFingerprint(hostPath); ok {
+			dirStats[hostPath] = fp
+		}
 		owners, ownerErr := os.ReadDir(hostPath)
 		if ownerErr != nil {
 			continue
@@ -339,6 +435,9 @@ func (g *PathGuard) scanAliases() (map[string]string, map[string]struct{}) {
 				continue
 			}
 			ownerPath := filepath.Join(hostPath, owner)
+			if fp, ok := statDirFingerprint(ownerPath); ok {
+				dirStats[ownerPath] = fp
+			}
 			repos, repoErr := os.ReadDir(ownerPath)
 			if repoErr != nil {
 				continue
@@ -371,7 +470,7 @@ func (g *PathGuard) scanAliases() (map[string]string, map[string]struct{}) {
 			}
 		}
 	}
-	return result, ambiguous
+	return result, ambiguous, dirStats
 }
 
 // Open validates target and opens it through an fd-pinned os.Root confined to the

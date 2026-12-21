@@ -79,7 +79,7 @@ func (c *Config) Validate() error {
 			}
 		}
 		if authMode == "oauth" || authMode == "both" {
-			if err := validateOAuthConfig(c.Auth.OAuth); err != nil {
+			if err := validateOAuthConfig(c.Auth.OAuth, c.Workspace.Root); err != nil {
 				return err
 			}
 		}

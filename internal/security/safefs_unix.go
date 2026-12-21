@@ -200,3 +200,20 @@ func isSameAsGitConfigFD(dirfd int, targetInfo os.FileInfo) bool {
 	}
 	return false
 }
+
+func fileNlink(info os.FileInfo) uint64 {
+	if info == nil {
+		return 0
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		return uint64(st.Nlink)
+	}
+	return 0
+}
+
+func fileOwnedByCurrentUser(info os.FileInfo) bool {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		return st.Uid == uint32(os.Geteuid())
+	}
+	return true
+}

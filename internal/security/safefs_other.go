@@ -95,3 +95,11 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	}
 	return f, nil
 }
+
+func fileNlink(os.FileInfo) uint64 {
+	return 0
+}
+
+func fileOwnedByCurrentUser(os.FileInfo) bool {
+	return true
+}

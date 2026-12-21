@@ -206,7 +206,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		// succeeds so cleanupOnFailure never deletes a pre-existing directory or symlink.
 		f, lp, openErr := m.output.OpenTaskLog(id)
 		if openErr != nil {
-			cleanupOnFailure(BGStatusFailed)
+			cleanupOnFailure(m.classifyPreStartFailureStatus(taskCtx))
 			return nil, fmt.Errorf("create background log file: %w", openErr)
 		}
 		logFile = f
@@ -277,7 +277,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	}
 
 	if err := cmd.Start(); err != nil {
-		cleanupOnFailure(BGStatusFailed)
+		cleanupOnFailure(m.classifyPreStartFailureStatus(taskCtx))
 		if prep.OnStartError != nil {
 			return nil, prep.OnStartError(cmd, err)
 		}
@@ -351,6 +351,25 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	go m.watchBGTask(taskCtx, bt)
 
 	return &snap, nil
+}
+
+// classifyPreStartFailureStatus maps a post-Prepare / pre-Start failure (such as log
+// creation or cmd.Start) to the terminal BGStatus required by the supervisor shutdown
+// contract.
+// Why: Snapshot m.isShuttingDown() and taskCtx.Err() before cleanupOnFailure invokes
+// cancel() so shutdown races report BGStatusKilled and deadline expiry reports
+// BGStatusTimedOut rather than misreporting BGStatusFailed.
+func (m *Manager) classifyPreStartFailureStatus(taskCtx context.Context) BGStatus {
+	if m.isShuttingDown() {
+		return BGStatusKilled
+	}
+	if ctxErr := taskCtx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return BGStatusTimedOut
+		}
+		return BGStatusKilled
+	}
+	return BGStatusFailed
 }
 
 // reserveBGSlotWithID atomically reserves a background-task concurrency slot under m.mu.

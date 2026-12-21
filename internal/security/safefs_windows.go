@@ -348,3 +348,11 @@ func isSameAsGitConfigHandle(rootHandle windows.Handle, target *windows.ByHandle
 	}
 	return false
 }
+
+func fileNlink(os.FileInfo) uint64 {
+	return 0
+}
+
+func fileOwnedByCurrentUser(os.FileInfo) bool {
+	return true
+}
