@@ -98,21 +98,21 @@ func (m *Manager) hasActiveRepoCommandOrBGTaskLocked(repoRoot string) bool {
 	if repoRoot == "" {
 		return false
 	}
-	//Why: Exclude non-exclusive read-only review slots (activeRepoRead) and
-	// serialized repo write holders (activeSyncGitWrite) so concurrent writers
-	// wait on the per-repo semaphore instead of failing fast against each other
-	// or against read-only reviews, while active RunBash/RunPython commands still
-	// trigger immediate mutual exclusion.
-	if m.activeSync[repoRoot] > m.activeRepoRead[repoRoot]+m.activeSyncGitWrite[repoRoot] || m.pendingBGRoots[repoRoot] > 0 {
+	//Why: Exclude non-exclusive read-only slots (activeRepoRead, pendingReadOnlyBGRoots)
+	// and serialized repo write holders (activeSyncGitWrite) so concurrent writers
+	// wait on the per-repo semaphore instead of failing fast against each other or
+	// against read-only reviews (including during review Prepare), while active
+	// RunBash/RunPython commands and mutating BG launches still trigger mutual exclusion.
+	if m.activeSync[repoRoot] > m.activeRepoRead[repoRoot]+m.activeSyncGitWrite[repoRoot] ||
+		m.pendingBGRoots[repoRoot] > m.pendingReadOnlyBGRoots[repoRoot] {
 		return true
 	}
 	for _, t := range m.tasks {
 		t.mu.Lock()
-		//Why: Async code reviews (BGTaskKindReview) run read-only in isolated detached
-		// worktrees for up to 30m under a downgraded activeRepoRead slot; they must not
-		// block concurrent apply_patch, shared_assets(import), or git_workflow writes
-		// (while still blocking DevContainer lifecycle & scoped dispatch via activeSync).
-		busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot && t.info.Kind != BGTaskKindReview
+		//Why: Only tasks explicitly opted in via ReadOnly (e.g. isolated worktree reviews
+		// backed by a downgraded read slot) are non-blocking for repo writes; never infer
+		// read-only exemption from IDPrefix or Kind alone.
+		busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot && !t.readOnly
 		t.mu.Unlock()
 		if busy {
 			return true

@@ -125,33 +125,34 @@ type Manager struct {
 	credentials       *ControlCredentials
 	allowedCloneHosts []string
 
-	mu                    sync.Mutex
-	tasks                 map[string]*bgTask
-	activeSync            map[string]int
-	activeSyncLogs        map[string]struct{}
-	activeLifecycle       map[string]int
-	activeScopedDispatch  map[string]int
-	activeReviewWorktrees map[string]int
-	repoWriteLocks        map[string]chan struct{}
-	repoWriteWaiters      map[string]int
-	activeGitWrite        map[string]string
-	activeSyncGitWrite    map[string]int
-	activeRepoRead        map[string]int
-	verifiedEvidence      map[string]verifiedEvidenceEntry
-	pendingBG             int
-	pendingBGRoots        map[string]int
-	pendingBGTaskRoots    map[string]string
-	syncCancels           map[uint64]context.CancelFunc
-	notifier              notify.Notifier
-	shuttingDown          bool
-	shutdownCtx           context.Context
-	shutdownCancel        context.CancelFunc
-	syncWG                sync.WaitGroup
-	pendingBGWG           sync.WaitGroup
-	bgWG                  sync.WaitGroup
-	notifyWG              sync.WaitGroup
-	seq                   atomic.Uint64
-	cleanupExecHook       func(repoRoot, execID string)
+	mu                     sync.Mutex
+	tasks                  map[string]*bgTask
+	activeSync             map[string]int
+	activeSyncLogs         map[string]struct{}
+	activeLifecycle        map[string]int
+	activeScopedDispatch   map[string]int
+	activeReviewWorktrees  map[string]int
+	repoWriteLocks         map[string]chan struct{}
+	repoWriteWaiters       map[string]int
+	activeGitWrite         map[string]string
+	activeSyncGitWrite     map[string]int
+	activeRepoRead         map[string]int
+	verifiedEvidence       map[string]verifiedEvidenceEntry
+	pendingBG              int
+	pendingBGRoots         map[string]int
+	pendingReadOnlyBGRoots map[string]int
+	pendingBGTaskRoots     map[string]string
+	syncCancels            map[uint64]context.CancelFunc
+	notifier               notify.Notifier
+	shuttingDown           bool
+	shutdownCtx            context.Context
+	shutdownCancel         context.CancelFunc
+	syncWG                 sync.WaitGroup
+	pendingBGWG            sync.WaitGroup
+	bgWG                   sync.WaitGroup
+	notifyWG               sync.WaitGroup
+	seq                    atomic.Uint64
+	cleanupExecHook        func(repoRoot, execID string)
 }
 
 type bgTask struct {
@@ -159,6 +160,7 @@ type bgTask struct {
 	repoRoot        string
 	execID          string
 	cmd             *exec.Cmd
+	readOnly        bool
 	cancel          context.CancelFunc
 	buf             *lockedBuffer
 	logFile         *os.File
@@ -222,27 +224,28 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 	}
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	return &Manager{
-		guard:                 guard,
-		router:                router,
-		output:                output,
-		limits:                limits,
-		controlPolicy:         compileControlCLIPolicy(limits.ControlCLI),
-		notifyPolicy:          compileNotificationPolicy(limits.Notifications),
-		tasks:                 make(map[string]*bgTask),
-		activeSync:            make(map[string]int),
-		activeSyncLogs:        make(map[string]struct{}),
-		activeLifecycle:       make(map[string]int),
-		activeScopedDispatch:  make(map[string]int),
-		activeReviewWorktrees: make(map[string]int),
-		activeGitWrite:        make(map[string]string),
-		activeSyncGitWrite:    make(map[string]int),
-		activeRepoRead:        make(map[string]int),
-		verifiedEvidence:      make(map[string]verifiedEvidenceEntry),
-		pendingBGRoots:        make(map[string]int),
-		pendingBGTaskRoots:    make(map[string]string),
-		syncCancels:           make(map[uint64]context.CancelFunc),
-		shutdownCtx:           shutdownCtx,
-		shutdownCancel:        shutdownCancel,
+		guard:                  guard,
+		router:                 router,
+		output:                 output,
+		limits:                 limits,
+		controlPolicy:          compileControlCLIPolicy(limits.ControlCLI),
+		notifyPolicy:           compileNotificationPolicy(limits.Notifications),
+		tasks:                  make(map[string]*bgTask),
+		activeSync:             make(map[string]int),
+		activeSyncLogs:         make(map[string]struct{}),
+		activeLifecycle:        make(map[string]int),
+		activeScopedDispatch:   make(map[string]int),
+		activeReviewWorktrees:  make(map[string]int),
+		activeGitWrite:         make(map[string]string),
+		activeSyncGitWrite:     make(map[string]int),
+		activeRepoRead:         make(map[string]int),
+		verifiedEvidence:       make(map[string]verifiedEvidenceEntry),
+		pendingBGRoots:         make(map[string]int),
+		pendingReadOnlyBGRoots: make(map[string]int),
+		pendingBGTaskRoots:     make(map[string]string),
+		syncCancels:            make(map[uint64]context.CancelFunc),
+		shutdownCtx:            shutdownCtx,
+		shutdownCancel:         shutdownCancel,
 	}
 }
 

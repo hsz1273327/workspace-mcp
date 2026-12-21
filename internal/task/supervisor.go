@@ -43,6 +43,7 @@ type bgLaunchSpec struct {
 	RepoRoot         string
 	WorkDir          string
 	CommandLabel     string
+	ReadOnly         bool
 	Timeout          time.Duration
 	DefaultTimeout   time.Duration
 	NotifyOverride   *bool
@@ -84,7 +85,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	if spec.Reserve != nil {
 		commitBG, releaseBG, err = spec.Reserve(id)
 	} else {
-		commitBG, releaseBG, err = m.reserveBGSlotWithID(id, repoRoot, spec.ExtraCheckLocked)
+		commitBG, releaseBG, err = m.reserveBGSlot(id, repoRoot, spec.ReadOnly, spec.ExtraCheckLocked)
 	}
 	if err != nil {
 		return nil, err
@@ -280,6 +281,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		repoRoot:       repoRoot,
 		execID:         execID,
 		cmd:            cmd,
+		readOnly:       spec.ReadOnly,
 		cancel:         cancel,
 		customCancel:   customCancel,
 		formatSummary:  prep.FormatSummary,
@@ -324,6 +326,10 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 // commit re-checks m.shuttingDown in the same critical section and terminates the
 // child process group if Shutdown() raced with task startup.
 func (m *Manager) reserveBGSlotWithID(taskID, repoRoot string, extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
+	return m.reserveBGSlot(taskID, repoRoot, false, extraCheckLocked)
+}
+
+func (m *Manager) reserveBGSlot(taskID, repoRoot string, readOnly bool, extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
 	trimmedTaskID := strings.TrimSpace(taskID)
 	m.mu.Lock()
@@ -355,6 +361,15 @@ func (m *Manager) reserveBGSlotWithID(taskID, repoRoot string, extraCheckLocked 
 			m.pendingBGRoots = make(map[string]int)
 		}
 		m.pendingBGRoots[trimmedRoot]++
+		//Why: Track read-only pending BG launches as a subset of pendingBGRoots so
+		// DevContainer lifecycle and scoped-dispatch gates still see pendingBGRoots > 0,
+		// while concurrent repo writers do not spuriously fail fast during review Prepare.
+		if readOnly {
+			if m.pendingReadOnlyBGRoots == nil {
+				m.pendingReadOnlyBGRoots = make(map[string]int)
+			}
+			m.pendingReadOnlyBGRoots[trimmedRoot]++
+		}
 		if trimmedTaskID != "" {
 			if m.pendingBGTaskRoots == nil {
 				m.pendingBGTaskRoots = make(map[string]string)
@@ -376,6 +391,12 @@ func (m *Manager) reserveBGSlotWithID(taskID, repoRoot string, extraCheckLocked 
 				m.pendingBGRoots[trimmedRoot]--
 				if m.pendingBGRoots[trimmedRoot] <= 0 {
 					delete(m.pendingBGRoots, trimmedRoot)
+				}
+				if readOnly {
+					m.pendingReadOnlyBGRoots[trimmedRoot]--
+					if m.pendingReadOnlyBGRoots[trimmedRoot] <= 0 {
+						delete(m.pendingReadOnlyBGRoots, trimmedRoot)
+					}
 				}
 				if trimmedTaskID != "" {
 					delete(m.pendingBGTaskRoots, trimmedTaskID)

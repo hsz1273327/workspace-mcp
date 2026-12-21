@@ -121,6 +121,7 @@ func TestAsyncReviewBGTaskWithDowngradedReadSlotAllowsRepoWrites(t *testing.T) {
 		RepoRoot:     repoDir,
 		WorkDir:      repoDir,
 		CommandLabel: "review_code[diff]: test",
+		ReadOnly:     true,
 		Timeout:      10 * time.Second,
 		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
 			cmd := exec.CommandContext(taskCtx, "sleep", "10")
@@ -177,9 +178,14 @@ func TestConcurrentReadSlotReleaseAndWriterNoSpuriousConflict(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < iterations; i++ {
 			rel, err := mgr.BeginRepoReadActivity("github.com/org/repo")
-			if err == nil {
-				rel()
+			if err != nil {
+				if !strings.Contains(err.Error(), "write operation is already in progress") {
+					errCh <- err
+					return
+				}
+				continue
 			}
+			rel()
 		}
 	}()
 	go func() {
@@ -197,5 +203,173 @@ func TestConcurrentReadSlotReleaseAndWriterNoSpuriousConflict(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("unexpected writer conflict during concurrent read-slot release: %v", err)
+	}
+
+	mgr.mu.Lock()
+	syncLen := len(mgr.activeSync)
+	readLen := len(mgr.activeRepoRead)
+	writeLen := len(mgr.activeSyncGitWrite)
+	mgr.mu.Unlock()
+	if syncLen != 0 || readLen != 0 || writeLen != 0 {
+		t.Fatalf("expected sync/read/write maps empty after concurrent loop, got activeSync=%d activeRepoRead=%d activeSyncGitWrite=%d", syncLen, readLen, writeLen)
+	}
+}
+
+func TestConcurrentWriterRacesReviewDowngradeAndPrepare(t *testing.T) {
+	mgr, repoDir := newLifecycleTestManager(t)
+	defer mgr.Shutdown()
+
+	// 1. Acquire write handoff lock for review preparation.
+	downgradeToRead, releaseAll, err := mgr.BeginRepoWriteActivityWithHandoff(context.Background(), "github.com/org/repo")
+	if err != nil {
+		t.Fatalf("BeginRepoWriteActivityWithHandoff: %v", err)
+	}
+
+	// 2. Queue a concurrent repo writer that will immediately grab the write semaphore
+	// the instant downgradeToRead() releases it (Race 1).
+	writerAcquired := make(chan struct{})
+	releaseWriterCh := make(chan struct{})
+	writerErrCh := make(chan error, 1)
+	go func() {
+		rel, wErr := mgr.BeginRepoWriteActivityContext(context.Background(), "github.com/org/repo")
+		if wErr != nil {
+			writerErrCh <- wErr
+			return
+		}
+		close(writerAcquired)
+		<-releaseWriterCh
+		rel()
+		writerErrCh <- nil
+	}()
+
+	// Wait until the writer is queued on repoWriteWaiters so downgradeToRead hands directly to it.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mgr.mu.Lock()
+		waiters := mgr.repoWriteWaiters[repoDir]
+		mgr.mu.Unlock()
+		if waiters > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for writer goroutine to enqueue on repoWriteWaiters")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	downgradeToRead()
+	select {
+	case <-writerAcquired:
+	case wErr := <-writerErrCh:
+		releaseAll()
+		t.Fatalf("queued writer failed unexpectedly: %v", wErr)
+	case <-time.After(2 * time.Second):
+		releaseAll()
+		t.Fatal("timed out waiting for queued writer to acquire write lock after downgradeToRead")
+	}
+
+	// 3. While the writer holds activeSyncGitWrite, start the ReadOnly review BG task and
+	// pause inside Prepare so pendingReadOnlyBGRoots > 0 is observable (Race 1 + Race 2).
+	prepareEntered := make(chan struct{})
+	allowPrepareFinish := make(chan struct{})
+	type startRes struct {
+		info *BGTaskInfo
+		err  error
+	}
+	startCh := make(chan startRes, 1)
+	go func() {
+		info, startErr := mgr.StartExternalBG(ExternalBGOptions{
+			IDPrefix:     "rev",
+			Kind:         BGTaskKindReview,
+			ReadOnly:     true,
+			Project:      "github.com/org/repo",
+			RepoRoot:     repoDir,
+			WorkDir:      repoDir,
+			CommandLabel: "review_code[diff]: race-test",
+			Timeout:      10 * time.Second,
+			Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
+				close(prepareEntered)
+				<-allowPrepareFinish
+				return exec.CommandContext(taskCtx, "sleep", "10"), nil, nil
+			},
+			OnComplete: func(_ BGStatus) {
+				releaseAll()
+			},
+		})
+		startCh <- startRes{info: info, err: startErr}
+	}()
+
+	select {
+	case <-prepareEntered:
+	case res := <-startCh:
+		close(releaseWriterCh)
+		releaseAll()
+		t.Fatalf("StartExternalBG(ReadOnly) failed before entering Prepare while writer held lock: %v", res.err)
+	case <-time.After(2 * time.Second):
+		close(releaseWriterCh)
+		releaseAll()
+		t.Fatal("timed out waiting for StartExternalBG(ReadOnly) to enter Prepare")
+	}
+
+	// Release first writer, then launch a second writer WHILE review Prepare is still pending (Race 2).
+	close(releaseWriterCh)
+	if wErr := <-writerErrCh; wErr != nil {
+		close(allowPrepareFinish)
+		t.Fatalf("first writer returned error: %v", wErr)
+	}
+	rel2, wErr2 := mgr.BeginRepoWriteActivityContext(context.Background(), "github.com/org/repo")
+	if wErr2 != nil {
+		close(allowPrepareFinish)
+		t.Fatalf("expected repo writer to succeed during pending ReadOnly review Prepare, got: %v", wErr2)
+	}
+	rel2()
+
+	// Scoped dispatch must still be blocked during pending ReadOnly review Prepare.
+	if _, sdErr := mgr.BeginScopedDispatch(repoDir); sdErr == nil {
+		close(allowPrepareFinish)
+		t.Fatal("expected BeginScopedDispatch to remain blocked during pending ReadOnly review Prepare")
+	}
+
+	close(allowPrepareFinish)
+	res := <-startCh
+	if res.err != nil {
+		releaseAll()
+		t.Fatalf("StartExternalBG(ReadOnly) failed: %v", res.err)
+	}
+	if _, kErr := mgr.KillBG(res.info.ID); kErr != nil {
+		t.Fatalf("KillBG: %v", kErr)
+	}
+	_, _ = mgr.WaitBG(context.Background(), res.info.ID, 0, 1024, 5*time.Second)
+
+	// Verify all coordination maps are clean after review finishes.
+	mgr.mu.Lock()
+	if len(mgr.pendingBGRoots) != 0 || len(mgr.pendingReadOnlyBGRoots) != 0 || len(mgr.activeSync) != 0 || len(mgr.activeRepoRead) != 0 || len(mgr.activeSyncGitWrite) != 0 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected all coordination maps empty after review completion, got pending=%v pendingRO=%v sync=%v read=%v syncWrite=%v",
+			mgr.pendingBGRoots, mgr.pendingReadOnlyBGRoots, mgr.activeSync, mgr.activeRepoRead, mgr.activeSyncGitWrite)
+	}
+	mgr.mu.Unlock()
+
+	// 4. Verify non-ReadOnly task with "rev" prefix STILL blocks repo writes (no prefix-based exemption).
+	nonRO, nonROErr := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "rev",
+		Project:      "github.com/org/repo",
+		RepoRoot:     repoDir,
+		WorkDir:      repoDir,
+		CommandLabel: "non-readonly-rev-prefix",
+		Timeout:      10 * time.Second,
+		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
+			return exec.CommandContext(taskCtx, "sleep", "10"), nil, nil
+		},
+	})
+	if nonROErr != nil {
+		t.Fatalf("StartExternalBG(non-ReadOnly): %v", nonROErr)
+	}
+	defer func() {
+		_, _ = mgr.KillBG(nonRO.ID)
+		_, _ = mgr.WaitBG(context.Background(), nonRO.ID, 0, 1024, 5*time.Second)
+	}()
+	if _, wErr := mgr.BeginRepoWriteActivityContext(context.Background(), "github.com/org/repo"); wErr == nil {
+		t.Fatal("expected non-ReadOnly task with rev prefix to block BeginRepoWriteActivityContext")
 	}
 }

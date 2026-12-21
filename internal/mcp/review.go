@@ -268,6 +268,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 		RepoRoot:     prepReview.RepoRoot,
 		WorkDir:      prepReview.ReviewWorkDir,
 		CommandLabel: label,
+		ReadOnly:     true,
 		Timeout:      timeout,
 		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
 			pc, err := deps.Subagent.PrepareCommand(taskCtx, subagent.RunRequest{
