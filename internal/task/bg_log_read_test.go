@@ -403,3 +403,117 @@ func TestBGTaskDefaultTailModeHonorsExplicitMaxBytesCap(t *testing.T) {
 		t.Fatalf("expected omitted max_bytes to honor tail_bytes=%d, err=%v len=%d", bigTail, err, len(uncapped.Output))
 	}
 }
+
+func TestBGTaskSummaryNoEventLogFileCachesWithoutReParsing(t *testing.T) {
+	mgr := NewManager(nil, nil, nil, Limits{})
+	logPath := filepath.Join(t.TempDir(), "rev-noevent.log")
+	raw := "plain stderr line 1\nplain stderr line 2\n"
+	if err := os.WriteFile(logPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:      "rev-noevent",
+			Kind:    BGTaskKindReview,
+			Status:  BGStatusFailed,
+			LogPath: logPath,
+		},
+		buf:    newLockedBuffer(1024, nil),
+		doneCh: make(chan struct{}),
+	}
+	close(bt.doneCh)
+	_, _ = bt.buf.Write([]byte(raw))
+	mgr.mu.Lock()
+	mgr.tasks[bt.info.ID] = bt
+	mgr.mu.Unlock()
+
+	for i := 0; i < 3; i++ {
+		res, err := mgr.PollBGWithOptions(bt.info.ID, 0, 0, WaitBGOptions{
+			OutputMode: BGOutputModeSummary,
+			TailBytes:  20,
+		})
+		if err != nil {
+			t.Fatalf("poll %d failed: %v", i, err)
+		}
+		if res.Output != "plain stderr line 2\n" || !res.Truncated {
+			t.Fatalf("poll %d unexpected tail output: %+v", i, res)
+		}
+	}
+	if bt.liveSummary == nil || bt.liveSummary.logPath != logPath || bt.liveSummary.parseRuns != 1 {
+		t.Fatalf("expected file-backed cache with parseRuns=1 across 3 polls, got %+v", bt.liveSummary)
+	}
+}
+
+func TestBGTaskSummaryTailBytesConsistentAcrossStructuredAndFallback(t *testing.T) {
+	mgr := NewManager(nil, nil, nil, Limits{})
+
+	structuredText := strings.Repeat("S", defaultBGPollMaxBytes+4000)
+	structured := &bgTask{
+		info: BGTaskInfo{
+			ID:     "rev-struct-bound",
+			Kind:   BGTaskKindReview,
+			Status: BGStatusCompleted,
+		},
+		buf:             newLockedBuffer(1024, nil),
+		doneCh:          make(chan struct{}),
+		renderedSummary: structuredText,
+	}
+	close(structured.doneCh)
+	_, _ = structured.buf.Write([]byte("raw"))
+
+	fallbackPayload := strings.Repeat("F", defaultBGPollMaxBytes+4000)
+	fallback := &bgTask{
+		info: BGTaskInfo{
+			ID:     "rev-fallback-bound",
+			Kind:   BGTaskKindReview,
+			Status: BGStatusFailed,
+		},
+		buf:    newLockedBuffer(len(fallbackPayload)+1024, nil),
+		doneCh: make(chan struct{}),
+	}
+	close(fallback.doneCh)
+	_, _ = fallback.buf.Write([]byte(fallbackPayload))
+
+	mgr.mu.Lock()
+	mgr.tasks[structured.info.ID] = structured
+	mgr.tasks[fallback.info.ID] = fallback
+	mgr.mu.Unlock()
+
+	cases := []struct {
+		name      string
+		maxBytes  int
+		tailBytes int
+		wantLen   int
+	}{
+		{"small_tail_omitted_max", 0, 1000, 1000},
+		{"large_tail_omitted_max", 0, defaultBGPollMaxBytes + 512, defaultBGPollMaxBytes + 512},
+		{"large_tail_explicit_default_max", defaultBGPollMaxBytes, defaultBGPollMaxBytes + 512, defaultBGPollMaxBytes},
+		{"small_tail_explicit_large_max", defaultBGPollMaxBytes + 2000, 1000, 1000},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sRes, err := mgr.PollBGWithOptions(structured.info.ID, 0, tc.maxBytes, WaitBGOptions{
+				OutputMode: BGOutputModeSummary,
+				TailBytes:  tc.tailBytes,
+			})
+			if err != nil {
+				t.Fatalf("structured poll failed: %v", err)
+			}
+			fRes, err := mgr.PollBGWithOptions(fallback.info.ID, 0, tc.maxBytes, WaitBGOptions{
+				OutputMode: BGOutputModeSummary,
+				TailBytes:  tc.tailBytes,
+			})
+			if err != nil {
+				t.Fatalf("fallback poll failed: %v", err)
+			}
+			if len(sRes.Output) != tc.wantLen {
+				t.Fatalf("structured len=%d want %d", len(sRes.Output), tc.wantLen)
+			}
+			if len(fRes.Output) != tc.wantLen {
+				t.Fatalf("fallback len=%d want %d", len(fRes.Output), tc.wantLen)
+			}
+		})
+	}
+}

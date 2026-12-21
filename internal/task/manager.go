@@ -1688,15 +1688,15 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		}
 		if summary := strings.TrimSpace(bt.formatSummary(rawOut)); summary != "" {
 			trustedSessionID = extractTrustedSummarySessionID(summary)
-			//Why: Do not cache renderedSummary when formatSummary only wrapped non-JSONL
-			// crash output as raw fallback text, so terminal output_mode=summary polls
-			// still fall back to tail reading and honor tail_bytes.
+			//Why: When formatSummary only wrapped non-JSONL crash output as raw fallback
+			// text, skip caching renderedSummary and avoid appending a duplicate synthetic
+			// wrapper into bt.buf/logFile so total_bytes and tail_bytes reflect clean task output.
 			if !isRawFallbackSummary(summary, rawOut) {
 				renderedSummary = summary
+				// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
+				_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
+				bt.buf.Flush()
 			}
-			// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
-			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
-			bt.buf.Flush()
 			outputTail = truncateUTF8(summary, notifyTailBytes)
 		}
 	}

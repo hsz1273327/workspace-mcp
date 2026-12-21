@@ -93,7 +93,7 @@ func (m *Manager) pollBGTaskWithOptions(bt *bgTask, offset int64, maxBytes int, 
 	snap := bt.snapshot()
 	tailLimit := resolveTailLimit(maxBytes, opts.TailBytes, maxBytesExplicit)
 	if opts.OutputMode == BGOutputModeSummary {
-		return m.pollBGSummary(bt, snap, maxBytes, tailLimit, opts.RawOutput)
+		return m.pollBGSummary(bt, snap, tailLimit, opts.RawOutput)
 	}
 	if opts.TailBytes > 0 {
 		return pollBGTailResult(bt, snap, tailLimit, opts.RawOutput)
@@ -153,14 +153,14 @@ func isRawFallbackSummary(summary string, rawOut []byte) bool {
 	return summary == "Final Output:\n"+rawTrimmed
 }
 
-func (m *Manager) pollBGSummary(bt *bgTask, snap BGTaskInfo, maxBytes int, fallbackLimit int, rawOutput bool) *PollResult {
+func (m *Manager) pollBGSummary(bt *bgTask, snap BGTaskInfo, outputLimit int, rawOutput bool) *PollResult {
 	total := bt.buf.TotalLen()
 	snap.TotalBytes = total
 
 	// For non-subagent/non-review tasks, degrade gracefully to tail reading so
 	// output_mode="summary" never fails on shell/git/devcontainer tasks.
 	if snap.Kind != BGTaskKindReview && snap.Kind != BGTaskKindSubagent {
-		return pollBGTailResult(bt, snap, fallbackLimit, rawOutput)
+		return pollBGTailResult(bt, snap, outputLimit, rawOutput)
 	}
 
 	//Why: Reuse the cached completion summary when the task is terminal so we avoid
@@ -180,12 +180,12 @@ func (m *Manager) pollBGSummary(bt *bgTask, snap BGTaskInfo, maxBytes int, fallb
 	}
 	if summary == "" {
 		// Fallback to tail when no structured JSONL events have been emitted yet (e.g. startup crash).
-		return pollBGTailResult(bt, snap, fallbackLimit, rawOutput)
+		return pollBGTailResult(bt, snap, outputLimit, rawOutput)
 	}
 
 	truncated := false
-	if len(summary) > maxBytes {
-		summary = truncateUTF8(summary, maxBytes)
+	if len(summary) > outputLimit {
+		summary = truncateUTF8(summary, outputLimit)
 		truncated = true
 	}
 	return &PollResult{
@@ -389,7 +389,7 @@ func advanceLiveSummaryFromFile(bt *bgTask, f *os.File, logPath string, running 
 		bt.liveSummary = st
 	}
 	if size == st.lastFileSize && st.lastRunning == running && st.parseRuns > 0 {
-		return st.rendered, st.eventCount > 0
+		return st.rendered, true
 	}
 
 	st.parseRuns++
@@ -429,7 +429,9 @@ func advanceLiveSummaryFromFile(bt *bgTask, f *os.File, logPath string, running 
 	st.lastFileSize = size
 	st.lastRunning = running
 	st.rendered = st.format(running)
-	return st.rendered, st.eventCount > 0
+	//Why: Return fileReadOK=true even when eventCount==0 so no-event crash logs retain
+	// their file-backed cache instead of falling through to the buffer path and thrashing.
+	return st.rendered, true
 }
 
 func (st *liveSummaryState) consumeReader(r io.Reader, running bool) {
