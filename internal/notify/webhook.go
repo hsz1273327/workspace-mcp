@@ -212,7 +212,16 @@ func truncateWebhookUTF8(s string, maxBytes int) string {
 	const suffix = "\n... [truncated]"
 	limit := maxBytes - len(suffix)
 	if limit <= 0 {
-		return s[:maxBytes]
+		//Why: Walk back to a valid UTF-8 rune boundary even when maxBytes is smaller
+		// than the truncation suffix so multi-byte characters are never split.
+		cut := 0
+		for i := range s {
+			if i > maxBytes {
+				break
+			}
+			cut = i
+		}
+		return s[:cut]
 	}
 	cut := 0
 	for i := range s {

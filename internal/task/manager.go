@@ -406,7 +406,16 @@ func truncateUTF8(s string, maxBytes int) string {
 	const suffix = "\n... [truncated]"
 	limit := maxBytes - len(suffix)
 	if limit <= 0 {
-		return s[:maxBytes]
+		//Why: Even when maxBytes cannot fit the truncation marker, walk back to a valid
+		// UTF-8 rune boundary so small max_bytes requests never split a multi-byte rune.
+		cut := 0
+		for i := range s {
+			if i > maxBytes {
+				break
+			}
+			cut = i
+		}
+		return s[:cut]
 	}
 	cut := 0
 	for i := range s {

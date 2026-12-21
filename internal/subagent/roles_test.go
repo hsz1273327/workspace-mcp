@@ -376,7 +376,8 @@ func TestCaptureRegularFileZeroRemainingBudgetFallsBackToHash(t *testing.T) {
 	defer func() { _ = safeRoot.Close() }()
 
 	capturedBytes := int64(maxSnapshotTotalBytes)
-	entry, err := captureRegularFile(safeRoot, "empty.txt", info, true, &capturedBytes)
+	var hashedBytes int64
+	entry, err := captureRegularFile(safeRoot, "empty.txt", info, true, &capturedBytes, &hashedBytes)
 	if err != nil {
 		t.Fatalf("captureRegularFile: %v", err)
 	}

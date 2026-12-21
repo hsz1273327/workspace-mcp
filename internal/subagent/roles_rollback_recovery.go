@@ -102,6 +102,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 	}
 
 	// 2. Restore all non-permitted baseline regular files (including .git metadata).
+	var recoveryHashedBytes int64
 	for rel, orig := range snap.files {
 		if isPermitted(rel) {
 			continue
@@ -114,7 +115,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 			if normalizeSnapshotMode(info.Mode()) != orig.mode {
 				needsRestore = true
 			}
-			sum, hashErr := hashFileInRoot(safeRoot, rel)
+			sum, hashErr := hashFileInRoot(safeRoot, rel, &recoveryHashedBytes)
 			if hashErr != nil || sum != orig.hash {
 				needsRestore = true
 			}
@@ -135,7 +136,7 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 			}
 		} else if lerr == nil && info.Mode().IsRegular() {
 			if chErr := root.Chmod(rel, orig.mode); chErr == nil {
-				if sum, hashErr := hashFileInRoot(safeRoot, rel); hashErr == nil && sum == orig.hash {
+				if sum, hashErr := hashFileInRoot(safeRoot, rel, &recoveryHashedBytes); hashErr == nil && sum == orig.hash {
 					recordRollback(rel)
 				}
 			}

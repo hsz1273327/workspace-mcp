@@ -171,6 +171,16 @@ func abortUnregisteredBGTask(bt *bgTask) {
 	if bt.onReaped != nil {
 		bt.onReaped()
 	}
+	//Why: Flush any pending cross-chunk redactingWriter tail and buffered output
+	// before closing logFile and firing onComplete so aborted tasks do not drop
+	// their final redacted output bytes.
+	if bt.flushFn != nil {
+		bt.flushFn()
+		bt.flushFn = nil
+	}
+	if bt.buf != nil {
+		bt.buf.Flush()
+	}
 	if bt.logFile != nil {
 		_ = bt.logFile.Close()
 	}

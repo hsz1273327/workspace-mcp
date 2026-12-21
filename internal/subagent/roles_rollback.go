@@ -1,6 +1,8 @@
 package subagent
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -399,4 +401,86 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		)
 	}
 	return audit, nil
+}
+
+func restoreFileInRoot(root *os.Root, relPath string, data []byte, perm fs.FileMode) error {
+	if perm == 0 {
+		perm = 0o644
+	}
+	dir := path.Dir(relPath)
+	if dir != "" && dir != "." {
+		cur := ""
+		for _, seg := range strings.Split(dir, "/") {
+			if cur == "" {
+				cur = seg
+			} else {
+				cur = cur + "/" + seg
+			}
+			_ = root.Mkdir(cur, 0o755)
+		}
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpName := ".workspace-mcp-rb-" + hex.EncodeToString(rnd[:]) + ".tmp"
+	tmpRel := tmpName
+	if dir != "" && dir != "." {
+		tmpRel = dir + "/" + tmpName
+	}
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm.Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	if err := root.Chmod(tmpRel, perm); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	// If a rogue subagent replaced a protected file with a directory, remove that directory
+	// inside the fd-pinned os.Root before atomically renaming the restored file into place.
+	if info, lerr := root.Lstat(relPath); lerr == nil && info.IsDir() {
+		if rmDirErr := removeDirTreeInRoot(root, relPath); rmDirErr != nil {
+			_ = root.Remove(tmpRel)
+			return rmDirErr
+		}
+	}
+	if err := root.Rename(tmpRel, relPath); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	return nil
+}
+
+func removeDirTreeInRoot(root *os.Root, relDir string) error {
+	f, err := root.Open(relDir)
+	if err != nil {
+		return err
+	}
+	entries, readErr := f.ReadDir(-1)
+	_ = f.Close()
+	if readErr != nil {
+		return readErr
+	}
+	for _, entry := range entries {
+		child := relDir + "/" + entry.Name()
+		if entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
+			if err := removeDirTreeInRoot(root, child); err != nil {
+				return err
+			}
+		} else {
+			if err := root.Remove(child); err != nil {
+				return err
+			}
+		}
+	}
+	return root.Remove(relDir)
 }

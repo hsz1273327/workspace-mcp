@@ -1,15 +1,12 @@
 package subagent
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"sort"
 	"strings"
 
@@ -29,6 +26,15 @@ var maxSnapshotTotalBytes int64 = 128 * 1024 * 1024 // 128 MiB
 var (
 	maxSkippedDirContentBytes int64 = 64 * 1024 * 1024 // 64 MiB streaming content-hash budget per skipped dir
 	maxSkippedDirContentFiles       = 20000            // max regular files content-hashed per skipped dir
+)
+
+// maxSnapshotHashFileBytes and maxSnapshotHashTotalBytes bound streaming SHA-256
+// hashing of regular files during CaptureWorkspaceSnapshot / EnforceWritePolicy so
+// oversized or sparse files cannot stall subagent completion or shutdown drain.
+// Var for unit tests.
+var (
+	maxSnapshotHashFileBytes  int64 = 64 * 1024 * 1024  // 64 MiB per regular file
+	maxSnapshotHashTotalBytes int64 = 256 * 1024 * 1024 // 256 MiB aggregate streaming hash budget
 )
 
 const (
@@ -86,6 +92,7 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 	other := make(map[string]fs.FileMode)
 	skippedDirs := make(map[string][32]byte)
 	var capturedBytes int64
+	var hashedBytes int64
 	skippedBudget := &skippedDirBudget{}
 	checkCap := func() error {
 		if len(files)+len(symlinks)+len(dirs)+len(other) >= maxSnapshotFiles {
@@ -94,10 +101,10 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 		return nil
 	}
 	// Capture .git metadata first so security-critical Git files always get priority in maxSnapshotTotalBytes.
-	if err := captureGitMetadataSnapshot(root, safeRoot, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap, captureData, &capturedBytes, skippedBudget); err != nil {
+	if err := captureGitMetadataSnapshot(root, safeRoot, repoRoot, files, symlinks, dirs, other, skippedDirs, checkCap, captureData, &capturedBytes, &hashedBytes, skippedBudget); err != nil {
 		return nil, err
 	}
-	if err := walkRootFiles(root, safeRoot, repoRoot, "", files, symlinks, dirs, other, skippedDirs, captureData, &capturedBytes, skippedBudget); err != nil {
+	if err := walkRootFiles(root, safeRoot, repoRoot, "", files, symlinks, dirs, other, skippedDirs, captureData, &capturedBytes, &hashedBytes, skippedBudget); err != nil {
 		return nil, err
 	}
 	return &WorkspaceSnapshot{
@@ -110,8 +117,22 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 	}, nil
 }
 
-func hashFileInRoot(safeRoot *security.SafeRoot, rel string) ([32]byte, error) {
+func hashFileInRoot(safeRoot *security.SafeRoot, rel string, hashedBytes *int64) ([32]byte, error) {
 	var zero [32]byte
+	//Why: Bound both per-file and aggregate streaming hash bytes so oversized or sparse
+	// regular files cannot stall dispatch_subagent completion or the 30s shutdown drain.
+	remTotal := maxSnapshotHashTotalBytes
+	if hashedBytes != nil {
+		remTotal -= *hashedBytes
+	}
+	if remTotal <= 0 {
+		return zero, fmt.Errorf("workspace exceeds role-policy snapshot hash budget (%d bytes); refusing unbounded hashing for %q", maxSnapshotHashTotalBytes, rel)
+	}
+	limit := maxSnapshotHashFileBytes
+	if remTotal < limit {
+		limit = remTotal
+	}
+
 	//Why: Snapshot hashing intentionally reads .git/ metadata files as well as workspace files,
 	// so DenyGitMetadata stays false while RejectSymlinks and RegularOnly prevent TOCTOU swaps.
 	f, err := security.OpenReadOnlyInRoot(safeRoot, rel, security.SafeOpenOptions{
@@ -122,9 +143,25 @@ func hashFileInRoot(safeRoot *security.SafeRoot, rel string) ([32]byte, error) {
 		return zero, err
 	}
 	defer func() { _ = f.Close() }()
+	if st, serr := f.Stat(); serr == nil && st.Size() > limit {
+		if st.Size() > maxSnapshotHashFileBytes {
+			return zero, fmt.Errorf("file %q exceeds role-policy snapshot hash limit (%d bytes); refusing unbounded hashing", rel, maxSnapshotHashFileBytes)
+		}
+		return zero, fmt.Errorf("workspace exceeds role-policy snapshot hash budget (%d bytes) while hashing %q; refusing unbounded hashing", maxSnapshotHashTotalBytes, rel)
+	}
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	n, err := io.Copy(h, io.LimitReader(f, limit+1))
+	if err != nil {
 		return zero, err
+	}
+	if n > limit {
+		if n > maxSnapshotHashFileBytes {
+			return zero, fmt.Errorf("file %q exceeds role-policy snapshot hash limit (%d bytes); refusing unbounded hashing", rel, maxSnapshotHashFileBytes)
+		}
+		return zero, fmt.Errorf("workspace exceeds role-policy snapshot hash budget (%d bytes) while hashing %q; refusing unbounded hashing", maxSnapshotHashTotalBytes, rel)
+	}
+	if hashedBytes != nil {
+		*hashedBytes += n
 	}
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
@@ -137,13 +174,19 @@ func normalizeSnapshotMode(m fs.FileMode) fs.FileMode {
 	return m & snapshotModeMask
 }
 
-func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInfo, captureData bool, capturedBytes *int64) (snapshotEntry, error) {
+func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInfo, captureData bool, capturedBytes, hashedBytes *int64) (snapshotEntry, error) {
+	if info.Size() > maxSnapshotHashFileBytes {
+		return snapshotEntry{}, fmt.Errorf("file %q exceeds role-policy snapshot hash limit (%d bytes); refusing unbounded hashing", rel, maxSnapshotHashFileBytes)
+	}
+	if hashedBytes != nil && info.Size() >= 0 && *hashedBytes+info.Size() > maxSnapshotHashTotalBytes {
+		return snapshotEntry{}, fmt.Errorf("workspace exceeds role-policy snapshot hash budget (%d bytes) while hashing %q; refusing unbounded hashing", maxSnapshotHashTotalBytes, rel)
+	}
 	//Why: Compute remaining budget explicitly and require rem > 0 so a 0-byte stat
 	// when capturedBytes == maxSnapshotTotalBytes never passes MaxBytes == 0
 	// (unbounded) into security.ReadFileInRoot.
 	rem := maxSnapshotTotalBytes - *capturedBytes
 	if !captureData || rem <= 0 || info.Size() < 0 || info.Size() > maxSnapshotFileBytes || info.Size() > rem {
-		sum, err := hashFileInRoot(safeRoot, rel)
+		sum, err := hashFileInRoot(safeRoot, rel, hashedBytes)
 		if err != nil {
 			return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
 		}
@@ -153,6 +196,12 @@ func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInf
 	if rem < limit {
 		limit = rem
 	}
+	if hashedBytes != nil {
+		remHash := maxSnapshotHashTotalBytes - *hashedBytes
+		if remHash < limit {
+			limit = remHash
+		}
+	}
 	data, readErr := security.ReadFileInRoot(safeRoot, rel, security.SafeOpenOptions{
 		RejectSymlinks: true,
 		RegularOnly:    true,
@@ -160,7 +209,7 @@ func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInf
 	})
 	if readErr != nil {
 		if errors.Is(readErr, security.ErrFileTooLarge) {
-			sum, err := hashFileInRoot(safeRoot, rel)
+			sum, err := hashFileInRoot(safeRoot, rel, hashedBytes)
 			if err != nil {
 				return snapshotEntry{}, fmt.Errorf("hash %q: %w", rel, err)
 			}
@@ -169,6 +218,9 @@ func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInf
 		return snapshotEntry{}, fmt.Errorf("read %q: %w", rel, readErr)
 	}
 	*capturedBytes += int64(len(data))
+	if hashedBytes != nil {
+		*hashedBytes += int64(len(data))
+	}
 	return snapshotEntry{
 		hash:     sha256.Sum256(data),
 		mode:     normalizeSnapshotMode(info.Mode()),
@@ -177,7 +229,7 @@ func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInf
 	}, nil
 }
 
-func captureGitMetadataSnapshot(root *os.Root, safeRoot *security.SafeRoot, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
+func captureGitMetadataSnapshot(root *os.Root, safeRoot *security.SafeRoot, repoRoot string, files map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, checkCap func() error, captureData bool, capturedBytes, hashedBytes *int64, skippedBudget *skippedDirBudget) error {
 	gitInfo, err := root.Lstat(".git")
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -210,7 +262,7 @@ func captureGitMetadataSnapshot(root *os.Root, safeRoot *security.SafeRoot, repo
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		entry, capErr := captureRegularFile(safeRoot, rel, info, captureData, capturedBytes)
+		entry, capErr := captureRegularFile(safeRoot, rel, info, captureData, capturedBytes, hashedBytes)
 		if capErr != nil {
 			return capErr
 		}
@@ -456,7 +508,7 @@ func hashSkippedDirTreeWithNestedGit(root *os.Root, repoRoot, relDir string, bud
 	return sum, nil
 }
 
-func walkRootFiles(root *os.Root, safeRoot *security.SafeRoot, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, captureData bool, capturedBytes *int64, skippedBudget *skippedDirBudget) error {
+func walkRootFiles(root *os.Root, safeRoot *security.SafeRoot, repoRoot, relDir string, out map[string]snapshotEntry, symlinks map[string]string, dirs map[string]fs.FileMode, other map[string]fs.FileMode, skippedDirs map[string][32]byte, captureData bool, capturedBytes, hashedBytes *int64, skippedBudget *skippedDirBudget) error {
 	var entries []fs.DirEntry
 	var err error
 	if relDir == "" {
@@ -509,7 +561,7 @@ func walkRootFiles(root *os.Root, safeRoot *security.SafeRoot, repoRoot, relDir 
 				skippedDirs[rel] = digest
 				continue
 			}
-			if err := walkRootFiles(root, safeRoot, repoRoot, rel, out, symlinks, dirs, other, skippedDirs, captureData, capturedBytes, skippedBudget); err != nil {
+			if err := walkRootFiles(root, safeRoot, repoRoot, rel, out, symlinks, dirs, other, skippedDirs, captureData, capturedBytes, hashedBytes, skippedBudget); err != nil {
 				return err
 			}
 			continue
@@ -526,93 +578,11 @@ func walkRootFiles(root *os.Root, safeRoot *security.SafeRoot, repoRoot, relDir 
 		if statErr != nil {
 			return fmt.Errorf("stat %q: %w", rel, statErr)
 		}
-		snapEntry, capErr := captureRegularFile(safeRoot, rel, info, captureData, capturedBytes)
+		snapEntry, capErr := captureRegularFile(safeRoot, rel, info, captureData, capturedBytes, hashedBytes)
 		if capErr != nil {
 			return capErr
 		}
 		out[rel] = snapEntry
 	}
 	return nil
-}
-
-func restoreFileInRoot(root *os.Root, relPath string, data []byte, perm fs.FileMode) error {
-	if perm == 0 {
-		perm = 0o644
-	}
-	dir := path.Dir(relPath)
-	if dir != "" && dir != "." {
-		cur := ""
-		for _, seg := range strings.Split(dir, "/") {
-			if cur == "" {
-				cur = seg
-			} else {
-				cur = cur + "/" + seg
-			}
-			_ = root.Mkdir(cur, 0o755)
-		}
-	}
-	var rnd [8]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
-		return err
-	}
-	tmpName := ".workspace-mcp-rb-" + hex.EncodeToString(rnd[:]) + ".tmp"
-	tmpRel := tmpName
-	if dir != "" && dir != "." {
-		tmpRel = dir + "/" + tmpName
-	}
-	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm.Perm())
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = root.Remove(tmpRel)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = root.Remove(tmpRel)
-		return err
-	}
-	if err := root.Chmod(tmpRel, perm); err != nil {
-		_ = root.Remove(tmpRel)
-		return err
-	}
-	// If a rogue subagent replaced a protected file with a directory, remove that directory
-	// inside the fd-pinned os.Root before atomically renaming the restored file into place.
-	if info, lerr := root.Lstat(relPath); lerr == nil && info.IsDir() {
-		if rmDirErr := removeDirTreeInRoot(root, relPath); rmDirErr != nil {
-			_ = root.Remove(tmpRel)
-			return rmDirErr
-		}
-	}
-	if err := root.Rename(tmpRel, relPath); err != nil {
-		_ = root.Remove(tmpRel)
-		return err
-	}
-	return nil
-}
-
-func removeDirTreeInRoot(root *os.Root, relDir string) error {
-	f, err := root.Open(relDir)
-	if err != nil {
-		return err
-	}
-	entries, readErr := f.ReadDir(-1)
-	_ = f.Close()
-	if readErr != nil {
-		return readErr
-	}
-	for _, entry := range entries {
-		child := relDir + "/" + entry.Name()
-		if entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
-			if err := removeDirTreeInRoot(root, child); err != nil {
-				return err
-			}
-		} else {
-			if err := root.Remove(child); err != nil {
-				return err
-			}
-		}
-	}
-	return root.Remove(relDir)
 }

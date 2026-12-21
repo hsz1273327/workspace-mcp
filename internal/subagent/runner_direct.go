@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,6 +56,71 @@ func shortRepoHash(repoRoot string) string {
 	return hex.EncodeToString(sum[:4])
 }
 
+// sanitizeDirectSubagentEnv filters host environment variables for direct-runtime
+// subagents using a strict allowlist so non-keyword credential carriers
+// (SSH_AUTH_SOCK, DOCKER_HOST, DOCKER_CONFIG, GIT_ASKPASS, KUBECONFIG, etc.)
+// and proxy URLs containing embedded userinfo are never inherited.
+// Why: OutputProcessor.FilterEnv only strips variables matching keyword/exact-name
+// redaction lists; direct-runtime subagents run on the host and must match Docker
+// mode's boundary where only safe runtime basics plus configured api_key_envs
+// (and isolated HOME) are exposed.
+func sanitizeDirectSubagentEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := entry[:eq]
+		val := entry[eq+1:]
+		upper := strings.ToUpper(key)
+		if isDirectSubagentProxyEnv(upper) {
+			if sanitized, ok := sanitizeDirectProxyEnvValue(val); ok {
+				out = append(out, key+"="+sanitized)
+			}
+			continue
+		}
+		if isAllowedDirectSubagentEnv(upper) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func isDirectSubagentProxyEnv(upperName string) bool {
+	switch upperName {
+	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeDirectProxyEnvValue(val string) (string, bool) {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || strings.Contains(trimmed, "@") {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func isAllowedDirectSubagentEnv(upperName string) bool {
+	switch upperName {
+	case "PATH", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP",
+		"LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CI", "NO_PROXY",
+		"LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY",
+		"LC_NUMERIC", "LC_TIME", "LC_ADDRESS", "LC_IDENTIFICATION",
+		"LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE":
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *Engine) prepareDirectCommand(
 	ctx context.Context,
 	req RunRequest,
@@ -62,8 +128,9 @@ func (e *Engine) prepareDirectCommand(
 	driverArgs, baseEnv []string,
 	runID string,
 ) (*PreparedCommand, error) {
-	cmdEnv := make([]string, 0, len(baseEnv)+len(e.apiKeyNames)+1)
-	cmdEnv = append(cmdEnv, baseEnv...)
+	safeBaseEnv := sanitizeDirectSubagentEnv(baseEnv)
+	cmdEnv := make([]string, 0, len(safeBaseEnv)+len(e.apiKeyNames)+2)
+	cmdEnv = append(cmdEnv, safeBaseEnv...)
 	for _, k := range e.apiKeyNames {
 		cmdEnv = security.MergeEnvPairs(cmdEnv, []string{k + "=" + e.apiKeyVals[k]})
 	}
