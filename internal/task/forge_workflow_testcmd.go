@@ -7,22 +7,103 @@ import (
 
 const maxTestCmdDepth = 4
 
+type shellSimpleCmd struct {
+	argv     []string
+	sepAfter string
+}
+
 // isRecognizedTestCommandDepth tokenizes a shell script into simple commands and
-// checks whether at least one executed command (not a comment or argument to echo/printf)
-// invokes a recognized test, lint, vet, or verification runner.
+// checks whether at least one executed command invokes a recognized test, lint, vet,
+// or verification runner whose non-zero exit status cannot be masked by shell control flow.
 func isRecognizedTestCommandDepth(command string, depth int) bool {
 	if depth > maxTestCmdDepth {
 		return false
 	}
-	//Why: Parse shell command boundaries and arguments rather than matching an
-	// unanchored regex so `echo go test`, `printf pytest`, or `true; # pytest`
-	// cannot forge control-plane `[test]` checkpoint evidence.
-	for _, argv := range splitShellSimpleCommands(command) {
-		if matchRecognizedTestArgv(argv, depth) {
-			return true
+	//Why: Preserve shell control operators and fail closed on negation (!), OR-fallback (||),
+	// background (&), pipelines (|), or grouping constructs so `go test || true`,
+	// `true || go test`, `! go test`, `go test | cat`, and `go test; true` cannot forge
+	// verified `[test]` checkpoint evidence with exit code 0.
+	cmds, hasUnsafeOp := splitShellSimpleCommandsChecked(command)
+	if hasUnsafeOp || len(cmds) == 0 {
+		return false
+	}
+
+	errexit := false
+	for idx, item := range cmds {
+		if len(item.argv) == 0 {
+			continue
+		}
+		if hasControlFlowKeyword(item.argv) {
+			return false
+		}
+		if nextErrexit, changed := inspectSetErrexit(item.argv); changed {
+			errexit = nextErrexit
+			continue
+		}
+		if matchRecognizedTestArgv(item.argv, depth) {
+			// A recognized test command is failure-preserving if:
+			// - it is the last command in the script, OR
+			// - it is chained with `&&` (failure short-circuits with non-zero exit), OR
+			// - `set -e` / `set -o errexit` is active before this command runs.
+			isLast := idx == len(cmds)-1
+			if isLast || item.sepAfter == "&&" || errexit {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func hasControlFlowKeyword(argv []string) bool {
+	for _, tok := range argv {
+		if isShellEnvAssignment(tok) {
+			continue
+		}
+		switch strings.ToLower(tok) {
+		case "!", "if", "then", "else", "elif", "fi", "while", "until", "for", "case":
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+func inspectSetErrexit(argv []string) (bool, bool) {
+	if len(argv) < 2 || argv[0] != "set" {
+		return false, false
+	}
+	changed := false
+	enabled := false
+	for i := 1; i < len(argv); i++ {
+		tok := argv[i]
+		if tok == "--" {
+			break
+		}
+		if tok == "-o" && i+1 < len(argv) {
+			if argv[i+1] == "errexit" {
+				enabled = true
+				changed = true
+			}
+			i++
+			continue
+		}
+		if tok == "+o" && i+1 < len(argv) {
+			if argv[i+1] == "errexit" {
+				enabled = false
+				changed = true
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 && !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 'e') {
+			enabled = true
+			changed = true
+		} else if strings.HasPrefix(tok, "+") && len(tok) > 1 && strings.ContainsRune(tok[1:], 'e') {
+			enabled = false
+			changed = true
+		}
+	}
+	return enabled, changed
 }
 
 func matchRecognizedTestArgv(rawArgv []string, depth int) bool {
@@ -135,7 +216,7 @@ func stripCommandPrefixesForTestCheck(argv []string) []string {
 		}
 		base := strings.ToLower(path.Base(tok))
 		switch base {
-		case "if", "then", "else", "elif", "do", "while", "until", "!", "time", "command", "exec", "nohup", "builtin", "xvfb-run":
+		case "time", "command", "exec", "nohup", "builtin", "xvfb-run":
 			i++
 			continue
 		case "env", "sudo", "nice", "timeout":
@@ -226,14 +307,15 @@ func containsAnyToken(s string, needles ...string) bool {
 	return false
 }
 
-// splitShellSimpleCommands splits a shell script into simple command argv slices,
-// honoring quotes, escapes, line continuations, comments, and redirections.
-func splitShellSimpleCommands(script string) [][]string {
-	var cmds [][]string
+// splitShellSimpleCommandsChecked splits a shell script into simple commands along with
+// the separator following each command, and flags unsafe control-flow operators (`||`, `|`,
+// single `&`, `(`, `)`, `{`, `}`) that can mask or skip test failures.
+func splitShellSimpleCommandsChecked(script string) ([]shellSimpleCmd, bool) {
+	var cmds []shellSimpleCmd
 	var cur []string
-	flush := func() {
+	flush := func(sep string) {
 		if len(cur) > 0 {
-			cmds = append(cmds, cur)
+			cmds = append(cmds, shellSimpleCmd{argv: cur, sepAfter: sep})
 			cur = nil
 		}
 	}
@@ -259,10 +341,23 @@ func splitShellSimpleCommands(script string) [][]string {
 			i = nextIdx
 			continue
 		}
-		if c == '\n' || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '{' || c == '}' {
-			flush()
+		if c == '\n' || c == ';' {
+			flush(string(c))
 			i++
 			continue
+		}
+		if c == '&' {
+			if i+1 < n && script[i+1] == '&' {
+				flush("&&")
+				i += 2
+				continue
+			}
+			// Single `&` backgrounds a command and masks its exit status.
+			return nil, true
+		}
+		if c == '|' || c == '(' || c == ')' || c == '{' || c == '}' {
+			// Reject `||`, pipelines `|`, and subshell/group constructs fail-closed.
+			return nil, true
 		}
 		tok, nextIdx, _, _, _ := readShellWord(script, i, maxShellGuardDepth)
 		if nextIdx <= i {
@@ -274,6 +369,6 @@ func splitShellSimpleCommands(script string) [][]string {
 			cur = append(cur, tok)
 		}
 	}
-	flush()
-	return cmds
+	flush("")
+	return cmds, false
 }

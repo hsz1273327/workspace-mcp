@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 const maxDevContainerConfigBytes = 1 << 20 // 1 MiB
@@ -46,47 +48,26 @@ func loadAndValidateDevContainerConfigWithContext(workspaceFolder string) (map[s
 		return nil, "", "", "", fmt.Errorf("resolve devcontainer workspace folder %q: %w", folder, err)
 	}
 
+	root, err := security.OpenSafeRoot(resolvedFolder)
+	if err != nil {
+		return nil, "", "", "", fmt.Errorf("open devcontainer workspace root %q: %w", resolvedFolder, err)
+	}
+	defer func() { _ = root.Close() }()
+
 	dcDir := filepath.Join(absFolder, ".devcontainer")
-	dcDirResolved, err := filepath.EvalSymlinks(dcDir)
-	if err != nil {
-		return nil, "", "", "", fmt.Errorf("devcontainer config directory %q is missing or unresolvable: %w", dcDir, err)
-	}
-	if err := ensureStrictlyInside(resolvedFolder, dcDirResolved); err != nil {
-		return nil, "", "", "", fmt.Errorf("devcontainer config directory %q escapes the workspace: %w", dcDir, err)
-	}
-	dcDirInfo, err := os.Stat(dcDirResolved)
-	if err != nil {
-		return nil, "", "", "", fmt.Errorf("stat devcontainer config directory %q: %w", dcDir, err)
-	}
-	if !dcDirInfo.IsDir() {
-		return nil, "", "", "", fmt.Errorf("devcontainer config path %q is not a directory", dcDir)
-	}
-
+	dcDirResolved := filepath.Join(resolvedFolder, ".devcontainer")
 	configPath := filepath.Join(dcDir, "devcontainer.json")
-	configResolved, err := filepath.EvalSymlinks(configPath)
-	if err != nil {
-		return nil, "", "", "", fmt.Errorf("devcontainer config %q is missing or unresolvable: %w", configPath, err)
-	}
-	if err := ensureStrictlyInside(resolvedFolder, configResolved); err != nil {
-		return nil, "", "", "", fmt.Errorf("devcontainer config %q escapes the workspace: %w", configPath, err)
-	}
-	configInfo, err := os.Stat(configResolved)
-	if err != nil {
-		return nil, "", "", "", fmt.Errorf("stat devcontainer config %q: %w", configPath, err)
-	}
-	if !configInfo.Mode().IsRegular() {
-		return nil, "", "", "", fmt.Errorf("devcontainer config %q is not a regular file", configPath)
-	}
-	if configInfo.Size() > maxDevContainerConfigBytes {
-		return nil, "", "", "", fmt.Errorf("devcontainer config %q exceeds maximum allowed size of %d bytes", configPath, maxDevContainerConfigBytes)
-	}
-
-	raw, err := os.ReadFile(configResolved)
+	//Why: Read .devcontainer/devcontainer.json through a pinned SafeRoot with O_NOFOLLOW,
+	// O_NONBLOCK, regular-file enforcement, and a bounded byte limit so a repo-controlled
+	// process cannot swap the config for a FIFO or an escaping symlink between stat and read.
+	raw, err := security.ReadFileInRoot(root, ".devcontainer/devcontainer.json", security.SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+		MaxBytes:        maxDevContainerConfigBytes,
+	})
 	if err != nil {
 		return nil, "", "", "", fmt.Errorf("read devcontainer config %q: %w", configPath, err)
-	}
-	if len(raw) > maxDevContainerConfigBytes {
-		return nil, "", "", "", fmt.Errorf("devcontainer config %q exceeds maximum allowed size of %d bytes", configPath, maxDevContainerConfigBytes)
 	}
 
 	cleaned := stripJSONC(raw)
@@ -134,17 +115,6 @@ func validateParsedDevContainerConfig(cfg map[string]any, configPath, dcDirResol
 	}
 	if err := validateLocalEnvReferences(cfg); err != nil {
 		return fmt.Errorf("unsafe devcontainer config %q: %w", configPath, err)
-	}
-	return nil
-}
-
-func ensureStrictlyInside(root, target string) error {
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return err
-	}
-	if rel == "." || rel == "" || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("path %q is outside workspace root %q", target, root)
 	}
 	return nil
 }

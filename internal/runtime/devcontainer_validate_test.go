@@ -265,7 +265,7 @@ func TestValidateDevContainerConfigRejectsNonRegularFile(t *testing.T) {
 		t.Skipf("symlink not supported: %v", err)
 	}
 	err := ValidateDevContainerConfig(repo)
-	if err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+	if err == nil || (!strings.Contains(err.Error(), "is not a regular file") && !strings.Contains(err.Error(), "symbolic link") && !strings.Contains(err.Error(), "symlink")) {
 		t.Fatalf("expected non-regular devcontainer.json rejection, got %v", err)
 	}
 }
@@ -278,7 +278,7 @@ func TestValidateDevContainerConfigRejectsSymlinkEscape(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outside, ".devcontainer"), filepath.Join(repo, ".devcontainer")); err != nil {
 		t.Skipf("symlink not supported: %v", err)
 	}
-	if err := ValidateDevContainerConfig(repo); err == nil || !strings.Contains(err.Error(), "escapes the workspace") {
+	if err := ValidateDevContainerConfig(repo); err == nil || (!strings.Contains(err.Error(), "escapes the workspace") && !strings.Contains(err.Error(), "symbolic link") && !strings.Contains(err.Error(), "symlink")) {
 		t.Fatalf("expected .devcontainer symlink escape rejection, got %v", err)
 	}
 
@@ -290,7 +290,7 @@ func TestValidateDevContainerConfigRejectsSymlinkEscape(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outside, ".devcontainer", "devcontainer.json"), filepath.Join(dcDir, "devcontainer.json")); err != nil {
 		t.Skipf("symlink not supported: %v", err)
 	}
-	if err := ValidateDevContainerConfig(repo2); err == nil || !strings.Contains(err.Error(), "escapes the workspace") {
+	if err := ValidateDevContainerConfig(repo2); err == nil || (!strings.Contains(err.Error(), "escapes the workspace") && !strings.Contains(err.Error(), "symbolic link") && !strings.Contains(err.Error(), "symlink")) {
 		t.Fatalf("expected devcontainer.json symlink escape rejection, got %v", err)
 	}
 }

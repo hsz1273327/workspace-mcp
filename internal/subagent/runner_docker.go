@@ -248,8 +248,12 @@ if [ -n "$pid_file" ]; then
 fi
 kill_tagged() {
   sig="$1"
+  #Why: Verify /proc/$pid/environ still carries WORKSPACE_MCP_RUN_ID=$tag before raw
+  # PID/PGID signaling so a recycled PID in a shared per-repo container is never killed.
   if [ -n "$pid" ]; then
-    kill -"$sig" -- -"$pid" "$pid" 2>/dev/null || true
+    if [ -z "$tag" ] || tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -Fxq "WORKSPACE_MCP_RUN_ID=$tag"; then
+      kill -"$sig" -- -"$pid" "$pid" 2>/dev/null || true
+    fi
   fi
   if [ -n "$tag" ]; then
     for p in /proc/[0-9]*; do

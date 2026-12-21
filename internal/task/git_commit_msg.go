@@ -313,7 +313,9 @@ func extractCommitMessage(ctx context.Context, root *security.SafeRoot, repoRoot
 	if body == "" {
 		return strings.Join(trailerParts, "\n"), nil
 	}
-	return body + "\n" + strings.Join(trailerParts, "\n"), nil
+	//Why: Separate --trailer entries into a trailing trailer paragraph (matching Git's
+	// interpret-trailers layout) so strict trailing-block trailer verification recognizes them.
+	return strings.TrimRight(body, "\r\n") + "\n\n" + strings.Join(trailerParts, "\n"), nil
 }
 
 func stripGitScissorsTail(msg string) string {
@@ -448,17 +450,66 @@ func readCommitMsgFile(root *security.SafeRoot, repoRoot, resolvedDir, filePath 
 	return string(b), nil
 }
 
+// hasTrailerLine reports whether trailer appears inside the trailing Git trailer block
+// (the final non-empty paragraph of msg). Prose lines earlier in the commit body are ignored.
 func hasTrailerLine(msg, trailer string) bool {
 	target := strings.ToLower(strings.TrimSpace(trailer))
 	if target == "" {
 		return false
 	}
-	for _, line := range strings.Split(msg, "\n") {
-		if strings.ToLower(strings.TrimSpace(line)) == target {
+	normalized := strings.ReplaceAll(msg, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if end == 0 {
+		return false
+	}
+	start := end
+	for start > 0 && strings.TrimSpace(lines[start-1]) != "" {
+		start--
+	}
+	//Why: Restrict trailer matching to the trailing trailer paragraph per Git trailer rules
+	// so a quoted `Docs-Reviewed: no-change` line embedded in commit body prose cannot satisfy
+	// the public-surface documentation gate.
+	para := lines[start:end]
+	sawTrailer := false
+	for _, raw := range para {
+		if (strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")) && sawTrailer {
+			continue
+		}
+		if !isGitTrailerSyntaxLine(raw) {
+			return false
+		}
+		sawTrailer = true
+	}
+	if !sawTrailer {
+		return false
+	}
+	for _, raw := range para {
+		if strings.ToLower(strings.TrimSpace(raw)) == target {
 			return true
 		}
 	}
 	return false
+}
+
+func isGitTrailerSyntaxLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	colon := strings.IndexByte(trimmed, ':')
+	if colon <= 0 {
+		return false
+	}
+	key := trimmed[:colon]
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		isKeyChar := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+		if !isKeyChar {
+			return false
+		}
+	}
+	return true
 }
 
 // extractCommitPathspecs returns positional pathspec arguments passed to `git commit`

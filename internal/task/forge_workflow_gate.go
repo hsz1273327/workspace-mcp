@@ -564,15 +564,30 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			if modErr != nil {
 				return "", "", fmt.Errorf("inspect modified files for docs check: %w", modErr)
 			}
+			fromHead := false
 			if len(files) == 0 {
 				var headErr error
 				files, headErr = gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
 				if headErr != nil {
 					return "", "", fmt.Errorf("inspect HEAD files for docs check: %w", headErr)
 				}
+				fromHead = true
 			}
 			if len(files) > 0 {
 				if err := checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project); err != nil {
+					return "", "", err
+				}
+				//Why: Enforce public-surface doc-alignment on unstaged and HEAD file sets
+				// identically to the staged path so callers cannot bypass docs_reviewed_trailer
+				// or doc_globs checks simply by leaving changes unstaged or already committed.
+				eff := resolveEffectiveGitCommitPolicy(tmpPolicy, project)
+				var loadMsg func() (string, error)
+				if fromHead {
+					loadMsg = func() (string, error) {
+						return readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, "HEAD")
+					}
+				}
+				if err := checkPublicSurfaceDocAlignment(files, eff, loadMsg); err != nil {
 					return "", "", err
 				}
 			}
