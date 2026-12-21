@@ -108,3 +108,54 @@ func openTaskLogFileNoFollow(logDir, fileName string) (*os.File, string, error) 
 	}
 	return f, fullPath, nil
 }
+
+// OpenTaskLogReadOnly opens an existing task log file for reading without following
+// symlinks or blocking on FIFOs, verifying that the target is a regular file inside
+// a pinned non-symlink parent directory.
+func OpenTaskLogReadOnly(logPath string) (*os.File, error) {
+	cleanPath := filepath.Clean(logPath)
+	if cleanPath == "" || cleanPath == "." {
+		return nil, fmt.Errorf("open task log %q: empty path", logPath)
+	}
+	dir := filepath.Dir(cleanPath)
+	base := filepath.Base(cleanPath)
+	//Why: Pin the parent directory via OpenSafeRoot and open with O_NOFOLLOW|O_NONBLOCK +
+	// RegularOnly so a pre-planted symlink or FIFO at predictable <task_log_dir>/<id>.log
+	// paths cannot redirect reads outside task_log_dir or block the control plane.
+	safeRoot, err := OpenSafeRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open task log dir %q: %w", dir, err)
+	}
+	defer func() { _ = safeRoot.Close() }()
+	return OpenReadOnlyInRoot(safeRoot, base, SafeOpenOptions{
+		RejectSymlinks: true,
+		RegularOnly:    true,
+	})
+}
+
+// RemoveTaskLogNoFollow removes a regular task log file inside a pinned non-symlink
+// parent directory, refusing to delete symlinks, directories, or special files.
+func RemoveTaskLogNoFollow(logPath string) error {
+	cleanPath := filepath.Clean(logPath)
+	if cleanPath == "" || cleanPath == "." {
+		return nil
+	}
+	dir := filepath.Dir(cleanPath)
+	base := filepath.Base(cleanPath)
+	root, err := OpenSafeOSRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open task log root %q: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("remove task log %q: refusing to remove non-regular entry", cleanPath)
+	}
+	return root.Remove(base)
+}

@@ -332,6 +332,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	// 7. Check pre-existing skipped dependency trees (node_modules, vendor, .venv) and .git/objects
 	// via deterministic tree digests so writes inside them cannot bypass write policy.
 	// (Newly created skipped trees were already removed in step 3b.)
+	unrestoredSkipped := make(map[string]struct{})
 	for rel, afterDigest := range after.skippedDirs {
 		origDigest, existed := snap.skippedDirs[rel]
 		if !existed {
@@ -345,6 +346,9 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			continue
 		}
 		recordViolation(rel)
+		//Why: Even if step 5b restored the directory's own mode (e.g. .git/objects),
+		// a subtree digest mismatch cannot be rolled back and must stay unrestored.
+		unrestoredSkipped[rel] = struct{}{}
 	}
 	for rel := range snap.skippedDirs {
 		if _, stillExists := after.skippedDirs[rel]; stillExists {
@@ -355,10 +359,13 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 			continue
 		}
 		recordViolation(rel)
+		unrestoredSkipped[rel] = struct{}{}
 	}
 
 	for _, rel := range audit.ViolatedPaths {
-		if _, ok := rolledBackSet[rel]; !ok {
+		if _, forceUnrestored := unrestoredSkipped[rel]; forceUnrestored {
+			audit.UnrestoredPaths = append(audit.UnrestoredPaths, rel)
+		} else if _, ok := rolledBackSet[rel]; !ok {
 			audit.UnrestoredPaths = append(audit.UnrestoredPaths, rel)
 		}
 	}
@@ -574,9 +581,6 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 				if _, existedSkipped := snap.skippedDirs[rel]; existedSkipped {
 					continue
 				}
-				if strings.EqualFold(rel, ".git/objects") {
-					continue
-				}
 				if _, existed := snap.dirs[rel]; !existed {
 					if !isPermitted(rel) {
 						// Only remove whole dir if no permitted files live beneath it.
@@ -622,8 +626,36 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 	}
 	sweep("")
 
+	// 5. Verify pre-existing skipped directories (including .git/objects) during emergency
+	// recovery: remove any newly planted .git/objects/info/alternates and fail closed if
+	// any non-permitted skipped subtree digest changed or became unreadable.
+	if _, hadAlternates := snap.files[".git/objects/info/alternates"]; !hadAlternates {
+		if info, lerr := root.Lstat(".git/objects/info/alternates"); lerr == nil {
+			recordViolation(".git/objects/info/alternates")
+			if info.Mode().IsRegular() {
+				_ = root.Chmod(".git/objects/info/alternates", 0o600)
+			}
+			if rmErr := root.Remove(".git/objects/info/alternates"); rmErr == nil {
+				recordRollback(".git/objects/info/alternates")
+			}
+		}
+	}
+	unrestoredSkipped := make(map[string]struct{})
+	for rel, origDigest := range snap.skippedDirs {
+		if isPermitted(rel) {
+			continue
+		}
+		curDigest, hashErr := hashSkippedDirTree(root, repoRoot, rel, &skippedDirBudget{})
+		if hashErr != nil || curDigest != origDigest {
+			recordViolation(rel)
+			unrestoredSkipped[rel] = struct{}{}
+		}
+	}
+
 	for _, rel := range audit.ViolatedPaths {
-		if _, ok := rolledBackSet[rel]; !ok {
+		if _, forceUnrestored := unrestoredSkipped[rel]; forceUnrestored {
+			audit.UnrestoredPaths = append(audit.UnrestoredPaths, rel)
+		} else if _, ok := rolledBackSet[rel]; !ok {
 			audit.UnrestoredPaths = append(audit.UnrestoredPaths, rel)
 		}
 	}

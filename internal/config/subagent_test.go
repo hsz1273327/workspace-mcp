@@ -229,7 +229,7 @@ func TestValidateSubagentAndRBACSwitchErrors(t *testing.T) {
 				c.Subagent.Runtime = "direct"
 				c.Subagent.ReviewHTTP.Enabled = true
 				c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_TOK"
-				c.Subagent.ReviewHTTP.Path = "/preview/"
+				c.Subagent.ReviewHTTP.Path = "/preview/item"
 			},
 			wantErr: "conflicts with reserved /preview/ route prefix",
 		},

@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -188,7 +187,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 			logFile = nil
 		}
 		if logPath != "" {
-			_ = os.Remove(logPath)
+			_ = security.RemoveTaskLogNoFollow(logPath)
 			logPath = ""
 		}
 		if prep.TempDir != "" {
@@ -202,18 +201,17 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		}
 	}
 
-	if logDir := m.output.LogDir(); logDir != "" {
-		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
-			cleanupOnFailure(BGStatusFailed)
-			return nil, fmt.Errorf("create task log dir: %w", mkErr)
-		}
-		logPath = filepath.Join(logDir, id+".log")
-		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if m.output.LogDir() != "" {
+		//Why: Route background task log creation through OutputProcessor.OpenTaskLog (pinned
+		// os.Root + O_CREATE|O_EXCL, no symlink follow) and assign logPath only after open
+		// succeeds so cleanupOnFailure never deletes a pre-existing directory or symlink.
+		f, lp, openErr := m.output.OpenTaskLog(id)
 		if openErr != nil {
 			cleanupOnFailure(BGStatusFailed)
 			return nil, fmt.Errorf("create background log file: %w", openErr)
 		}
 		logFile = f
+		logPath = lp
 	}
 
 	hadCancel := cmd.Cancel != nil
@@ -633,7 +631,7 @@ func abortUnregisteredBGTask(bt *bgTask) {
 		_ = bt.logFile.Close()
 	}
 	if bt.info.LogPath != "" {
-		_ = os.Remove(bt.info.LogPath)
+		_ = security.RemoveTaskLogNoFollow(bt.info.LogPath)
 	}
 	if bt.tempDir != "" {
 		_ = os.RemoveAll(bt.tempDir)

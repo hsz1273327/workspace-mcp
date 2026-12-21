@@ -164,8 +164,11 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		if path == "" {
 			path = "/v1/review"
 		}
-		if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, " \t\r\n?#{}") {
-			return fmt.Errorf("invalid subagent.review_http.path %q (must start with / without whitespace or query)", s.ReviewHTTP.Path)
+		if path == "/" {
+			return fmt.Errorf("subagent.review_http.path %q cannot be the root path /", s.ReviewHTTP.Path)
+		}
+		if !isCleanEndpointPath(path, false) {
+			return fmt.Errorf("invalid subagent.review_http.path %q (must be a clean non-root path starting with '/')", s.ReviewHTTP.Path)
 		}
 		if err := validateReviewHTTPPathConflict(path, srv); err != nil {
 			return err

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -389,12 +390,27 @@ func validateHTTPTargetURL(rawURL, fieldName string) error {
 	return nil
 }
 
+// isCleanEndpointPath reports whether p is a canonical absolute HTTP route path with no
+// query/fragment/wildcard syntax, no ".."/"." or empty ("//") segments, and no trailing slash
+// on non-root paths.
+// Why: Go 1.22+ ServeMux treats unclean patterns (e.g. "/../admin", "//mcp") as unmatchable
+// literals and trailing slashes as subtree redirects, silently breaking configured routes.
+func isCleanEndpointPath(p string, allowRoot bool) bool {
+	if !strings.HasPrefix(p, "/") || containsCRLF(p) || strings.ContainsAny(p, " \t?#{}\\") {
+		return false
+	}
+	if !allowRoot && p == "/" {
+		return false
+	}
+	return path.Clean(p) == p
+}
+
 func validateServerEndpointPaths(srv ServerConfig) error {
 	mcpPath := strings.TrimSpace(srv.MCPPath)
 	if mcpPath == "" {
 		mcpPath = "/mcp"
 	}
-	if !strings.HasPrefix(mcpPath, "/") || containsCRLF(mcpPath) || strings.ContainsAny(mcpPath, " \t?#{}") {
+	if !isCleanEndpointPath(mcpPath, true) {
 		return fmt.Errorf("invalid server.mcp_path %q: must be a clean path starting with '/'", srv.MCPPath)
 	}
 	mcpNorm := strings.TrimRight(mcpPath, "/")
@@ -406,7 +422,7 @@ func validateServerEndpointPaths(srv ServerConfig) error {
 	if healthPath == "" {
 		healthPath = "/healthz"
 	}
-	if !strings.HasPrefix(healthPath, "/") || healthPath == "/" || containsCRLF(healthPath) || strings.ContainsAny(healthPath, " \t?#{}") {
+	if !isCleanEndpointPath(healthPath, false) {
 		return fmt.Errorf("invalid server.health_path %q: must be a clean non-root path starting with '/'", srv.HealthPath)
 	}
 	healthNorm := strings.TrimRight(healthPath, "/")
@@ -453,7 +469,7 @@ func validateServerEndpointPaths(srv ServerConfig) error {
 		if tp == "" {
 			tp = "/tasks"
 		}
-		if !strings.HasPrefix(tp, "/") || tp == "/" || containsCRLF(tp) || strings.ContainsAny(tp, " \t?#{}") {
+		if !isCleanEndpointPath(tp, false) {
 			return fmt.Errorf("invalid server.tasks_path %q: must be a clean non-root path starting with '/'", srv.TasksPath)
 		}
 		cleanTP := strings.TrimRight(tp, "/")

@@ -296,7 +296,7 @@ func (p *OutputProcessor) OpenTaskLog(taskID string) (*os.File, string, error) {
 // FormatSpilledLog builds a UTF-8-safe head+tail inline summary from an already-redacted
 // full log file persisted on disk when streaming output exceeded the in-memory sync buffer.
 func (p *OutputProcessor) FormatSpilledLog(logPath string, totalBytes int64) (string, bool, error) {
-	f, err := os.Open(logPath)
+	f, err := OpenTaskLogReadOnly(logPath)
 	if err != nil {
 		return "", true, fmt.Errorf("open spilled task log %q: %w", logPath, err)
 	}

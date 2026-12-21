@@ -245,6 +245,19 @@ func captureGitMetadataSnapshot(root *os.Root, safeRoot *security.SafeRoot, repo
 			}
 			if e.IsDir() {
 				if child == ".git/objects" {
+					if checkCap != nil {
+						if err := checkCap(); err != nil {
+							return err
+						}
+					}
+					//Why: Record .git/objects' own directory mode in dirs before hashing its
+					// subtree so EnforceWritePolicy and emergency recovery detect and revert
+					// chmod mutations on .git/objects itself.
+					if info, statErr := e.Info(); statErr == nil {
+						dirs[child] = normalizeSnapshotMode(info.Mode())
+					} else {
+						dirs[child] = 0o755
+					}
 					digest, digestErr := hashSkippedDirTree(root, repoRoot, child, skippedBudget)
 					if digestErr != nil {
 						return digestErr

@@ -719,12 +719,12 @@ func TestValidateServerEndpointPathsAndCollisions(t *testing.T) {
 			wantErr: "conflicts with reserved server endpoint",
 		},
 		{
-			name: "trailing-slash mcp_path normalizes dynamic oauth protected-resource metadata route",
+			name: "trailing-slash mcp_path rejected as unclean endpoint path",
 			mutate: func(c *Config) {
 				c.Server.MCPPath = "/mcp/"
 				c.Server.HealthPath = "/.well-known/oauth-protected-resource/mcp"
 			},
-			wantErr: "conflicts with reserved server endpoint",
+			wantErr: "must be a clean path",
 		},
 		{
 			name: "tasks_path collides with dynamic oauth protected-resource metadata route",

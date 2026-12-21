@@ -291,7 +291,7 @@ func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool
 							})
 							continue
 						}
-						if rmErr := os.Remove(full); rmErr != nil {
+						if rmErr := security.RemoveTaskLogNoFollow(full); rmErr != nil {
 							res.Items = append(res.Items, GCItemSummary{
 								Scope:  scope,
 								Target: entry.Name(),

@@ -386,7 +386,7 @@ func missingToolName(err error, fallback string) string {
 }
 
 func readLogHeader(path string, maxBytes int) []byte {
-	f, err := os.Open(path)
+	f, err := security.OpenTaskLogReadOnly(path)
 	if err != nil {
 		return nil
 	}

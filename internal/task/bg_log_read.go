@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // BGOutputMode selects how bg_task(action="wait") formats task output.
@@ -337,18 +339,13 @@ func extractLiveSubagentSummary(bt *bgTask, logPath string, running bool) string
 	defer bt.summaryMu.Unlock()
 
 	if logPath != "" {
-		if fi, err := os.Stat(logPath); err == nil {
-			if bt.liveSummary != nil &&
-				bt.liveSummary.logPath == logPath &&
-				bt.liveSummary.lastFileSize == fi.Size() &&
-				bt.liveSummary.lastRunning == running {
-				return bt.liveSummary.rendered
-			}
-			if f, openErr := os.Open(logPath); openErr == nil {
-				defer func() { _ = f.Close() }()
-				if summary, ok := advanceLiveSummaryFromFile(bt, f, logPath, running); ok {
-					return summary
-				}
+		//Why: Open via OpenTaskLogReadOnly (pinned dirfd + O_NOFOLLOW|O_NONBLOCK + regular-file
+		// verification) instead of raw os.Stat/os.Open so symlinks or FIFOs at <task_log_dir>/<id>.log
+		// cannot redirect summary reads or block the control plane.
+		if f, openErr := security.OpenTaskLogReadOnly(logPath); openErr == nil {
+			defer func() { _ = f.Close() }()
+			if summary, ok := advanceLiveSummaryFromFile(bt, f, logPath, running); ok {
+				return summary
 			}
 		}
 	}
