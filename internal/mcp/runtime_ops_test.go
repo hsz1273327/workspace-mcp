@@ -27,7 +27,7 @@ func TestRuntimeOpsMCPDiagnosticsAndRBACGating(t *testing.T) {
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"reviewer-ops": {Role: "reviewer"},
+				"reviewer-ops":  {Role: "reviewer"},
 				"developer-ops": {Role: "developer"},
 			},
 		},

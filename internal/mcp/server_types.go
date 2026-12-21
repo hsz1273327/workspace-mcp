@@ -129,7 +129,7 @@ type GitWorkflowInput struct {
 	Protocol   string `json:"protocol,omitempty" jsonschema:"For action=clone: clone protocol when using provider/host: https (default) or ssh"`
 	URL        string `json:"url,omitempty" jsonschema:"For action=clone: legacy full Git repository URL (prefer provider+owner+repo)"`
 	Depth      int    `json:"depth,omitempty" jsonschema:"For action=clone: optional shallow clone depth (positive integer)"`
-	Background bool   `json:"background,omitempty" jsonschema:"For action=clone: run git clone as a background task returning task_id for bg_task(action=wait)"`
+	Background bool   `json:"background,omitempty" jsonschema:"For action=clone, fetch, or pull: run as a background task returning task_id for bg_task(action=wait)"`
 
 	// Diff / Log / Show / RevParse
 	Ref      string `json:"ref,omitempty" jsonschema:"Git ref/commit/range for diff, log, show, or rev_parse"`
@@ -223,7 +223,7 @@ type StartBGInput struct {
 // BGTaskInput is the input schema for bg_task.
 type BGTaskInput struct {
 	Action         string `json:"action" jsonschema:"Background task action: list (list all tracked tasks), wait (wait for completion or poll incremental output; set wait_timeout_sec=0 for immediate non-blocking poll), or kill (terminate a running task and its process group)"`
-	ID             string `json:"id,omitempty" jsonschema:"Background task ID returned by start_bg, git_workflow(action=clone, background=true), devcontainer_control(background=true), review_code, or dispatch_subagent (required for action=wait and action=kill)"`
+	ID             string `json:"id,omitempty" jsonschema:"Background task ID returned by start_bg, git_workflow(action=clone|fetch|pull, background=true), devcontainer_control(background=true), review_code, or dispatch_subagent (required for action=wait and action=kill)"`
 	Offset         int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from (for action=wait)"`
 	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768, for action=wait)"`
 	WaitTimeoutSec *int   `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion (for action=wait): 0 for immediate non-blocking poll, omitted uses server default (default 25s), clamped to server/per-client max_bg_wait_timeout (default 60s)"`

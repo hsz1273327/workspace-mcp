@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 )
 
 const (
@@ -28,6 +30,7 @@ type GitWorkflowRequest struct {
 	Project    string
 	WorkDir    string
 	TimeoutSec int
+	Background bool
 
 	// Diff / Log / Show / RevParse
 	Ref      string
@@ -67,13 +70,18 @@ type GitWorkflowRequest struct {
 
 // GitWorkflowResult is returned by Manager.RunGitWorkflow.
 type GitWorkflowResult struct {
-	Action     string `json:"action"`
-	Project    string `json:"project"`
-	ExitCode   int    `json:"exit_code"`
-	Output     string `json:"output"`
-	Truncated  bool   `json:"truncated,omitempty"`
-	DurationMs int64  `json:"duration_ms"`
-	TimedOut   bool   `json:"timed_out,omitempty"`
+	Action      string       `json:"action"`
+	Project     string       `json:"project"`
+	TaskID      string       `json:"task_id,omitempty"`
+	Background  bool         `json:"background,omitempty"`
+	Status      string       `json:"status,omitempty"`
+	ExitCode    int          `json:"exit_code"`
+	Output      string       `json:"output"`
+	Truncated   bool         `json:"truncated,omitempty"`
+	LogPath     string       `json:"log_path,omitempty"`
+	DurationMs  int64        `json:"duration_ms"`
+	TimedOut    bool         `json:"timed_out,omitempty"`
+	RuntimeMode runtime.Mode `json:"runtime_mode,omitempty"`
 }
 
 // IsGitWorkflowReadOnlyAction reports whether action is strictly read-only for RBAC.
@@ -108,24 +116,42 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 		return nil, err
 	}
 
+	if req.Background && action != "fetch" && action != "pull" {
+		return nil, fmt.Errorf("git_workflow background=true is only supported for fetch and pull (got %q)", action)
+	}
+
 	args, isRemote, isCommit, err := buildGitWorkflowArgs(action, resolvedDir, req)
 	if err != nil {
 		return nil, err
 	}
 
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 	timeout := time.Duration(req.TimeoutSec) * time.Second
+	if req.Background {
+		return m.startGitWorkflowBG(action, project, repoRoot, resolvedDir, args, timeout)
+	}
+	if !IsGitWorkflowReadOnlyAction(action) {
+		releaseWrite, lockErr := m.acquireSyncGitWriteLock(ctx, repoRoot, project, true)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		defer releaseWrite()
+	}
+
 	res, err := m.execControlCLI(ctx, project, resolvedDir, "git", args, timeout, isRemote, isCommit)
 	if err != nil {
 		return nil, err
 	}
 	return &GitWorkflowResult{
-		Action:     action,
-		Project:    project,
-		ExitCode:   res.ExitCode,
-		Output:     res.Output,
-		Truncated:  res.Truncated,
-		DurationMs: res.DurationMs,
-		TimedOut:   res.TimedOut,
+		Action:      action,
+		Project:     project,
+		ExitCode:    res.ExitCode,
+		Output:      res.Output,
+		Truncated:   res.Truncated,
+		DurationMs:  res.DurationMs,
+		TimedOut:    res.TimedOut,
+		LogPath:     res.LogPath,
+		RuntimeMode: res.RuntimeMode,
 	}, nil
 }
 

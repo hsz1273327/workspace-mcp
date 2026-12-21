@@ -83,6 +83,7 @@ type BGTaskKind string
 const (
 	BGTaskKindShell        BGTaskKind = "shell"
 	BGTaskKindClone        BGTaskKind = "clone"
+	BGTaskKindGit          BGTaskKind = "git"
 	BGTaskKindDevContainer BGTaskKind = "devcontainer"
 	BGTaskKindReview       BGTaskKind = "review"
 	BGTaskKindSubagent     BGTaskKind = "subagent"
@@ -131,6 +132,9 @@ type Manager struct {
 	activeScopedDispatch  map[string]int
 	activeReviewWorktrees map[string]int
 	repoWriteLocks        map[string]chan struct{}
+	repoWriteWaiters      map[string]int
+	activeGitWrite        map[string]string
+	activeSyncGitWrite    map[string]int
 	verifiedEvidence      map[string]verifiedEvidenceEntry
 	pendingBG             int
 	pendingBGRoots        map[string]int
@@ -459,6 +463,8 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		activeLifecycle:       make(map[string]int),
 		activeScopedDispatch:  make(map[string]int),
 		activeReviewWorktrees: make(map[string]int),
+		activeGitWrite:        make(map[string]string),
+		activeSyncGitWrite:    make(map[string]int),
 		verifiedEvidence:      make(map[string]verifiedEvidenceEntry),
 		pendingBGRoots:        make(map[string]int),
 		pendingBGTaskRoots:    make(map[string]string),
@@ -588,6 +594,16 @@ func (m *Manager) ActiveRepoRoots() map[string]struct{} {
 			active[repoRoot] = struct{}{}
 		}
 	}
+	for repoRoot, owner := range m.activeGitWrite {
+		if owner != "" {
+			active[repoRoot] = struct{}{}
+		}
+	}
+	for repoRoot, count := range m.activeSyncGitWrite {
+		if count > 0 {
+			active[repoRoot] = struct{}{}
+		}
+	}
 	for _, bt := range m.tasks {
 		bt.mu.Lock()
 		if bt.info.Status == BGStatusRunning && bt.repoRoot != "" {
@@ -610,7 +626,7 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 		return nil, false, errors.New("task manager is shutting down")
 	}
 	if key != "" {
-		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.activeScopedDispatch[key] > 0 || m.pendingBGRoots[key] > 0 {
+		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.activeScopedDispatch[key] > 0 || m.pendingBGRoots[key] > 0 || m.activeGitWrite[key] != "" || m.activeSyncGitWrite[key] > 0 {
 			m.mu.Unlock()
 			return nil, true, nil
 		}
@@ -708,22 +724,20 @@ func (m *Manager) BeginRepoWriteActivityContext(ctx context.Context, rawPath str
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
 	//Why: Serialize concurrent repo writers (apply_patch, shared_assets import) per
 	// repository so overlapping stage/commit/rollback cycles cannot clobber each other.
-	sem := m.repoWriteLock(repoRoot)
-	select {
-	case sem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, fmt.Errorf("begin repo write activity for %q: %w", proj, ctx.Err())
+	releaseLock, err := m.acquireSyncGitWriteLock(ctx, repoRoot, proj, false)
+	if err != nil {
+		return nil, fmt.Errorf("begin repo write activity for %q: %w", proj, err)
 	}
 	releaseSync, err := m.beginSyncActivity(repoRoot)
 	if err != nil {
-		<-sem
+		releaseLock()
 		return nil, err
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			releaseSync()
-			<-sem
+			releaseLock()
 		})
 	}, nil
 }
@@ -746,7 +760,7 @@ func (m *Manager) BeginRepoReadActivity(rawPath string) (func(), error) {
 		return nil, fmt.Errorf("begin repo read activity: path %q is not inside a repository project", rawPath)
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
-	releaseSync, err := m.beginSyncActivity(repoRoot)
+	releaseSync, err := m.beginSyncActivityChecked(repoRoot, proj, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -786,6 +800,10 @@ func (m *Manager) BeginScopedDispatch(repoRoot string) (func(), error) {
 		if m.activeSync[repoRoot] > 0 || m.pendingBGRoots[repoRoot] > 0 {
 			m.mu.Unlock()
 			return nil, fmt.Errorf("cannot start role-scoped dispatch while commands are actively running in %q", repoRoot)
+		}
+		if err := m.activeRepoWriteErrorLocked(repoRoot, repoRoot); err != nil {
+			m.mu.Unlock()
+			return nil, err
 		}
 		for _, bt := range m.tasks {
 			bt.mu.Lock()
@@ -827,6 +845,10 @@ func (m *Manager) IsScopedDispatchActive(repoRoot string) bool {
 }
 
 func (m *Manager) beginSyncActivityWithOptions(repoRoot string, allowDuringScopedDispatch bool) (func(), error) {
+	return m.beginSyncActivityChecked(repoRoot, "", allowDuringScopedDispatch, false)
+}
+
+func (m *Manager) beginSyncActivityChecked(repoRoot, project string, allowDuringScopedDispatch, rejectActiveGitWrite bool) (func(), error) {
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
@@ -839,6 +861,12 @@ func (m *Manager) beginSyncActivityWithOptions(repoRoot string, allowDuringScope
 	if !allowDuringScopedDispatch && repoRoot != "" && m.activeScopedDispatch[repoRoot] > 0 {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("cannot execute command while a role-scoped subagent dispatch is active for %q", repoRoot)
+	}
+	if rejectActiveGitWrite && repoRoot != "" {
+		if err := m.activeRepoWriteErrorLocked(repoRoot, project); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
 	}
 	if m.activeSync == nil {
 		m.activeSync = make(map[string]int)
@@ -974,21 +1002,6 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 	defer unregisterCancel()
 
 	taskID := fmt.Sprintf("cli-%d", m.seq.Add(1))
-	if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
-		return nil, err
-	}
-	effectiveArgs := make([]string, 0, len(args)+20)
-	if trimmedCLI == "git" {
-		effectiveArgs = append(effectiveArgs, security.SafeGitArgs(security.IsReadOnlyGitSubcommand(args))...)
-		effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+resolvedDir)
-		if repoRoot != resolvedDir {
-			effectiveArgs = append(effectiveArgs, "-c", "safe.directory="+repoRoot)
-		}
-		effectiveArgs = append(effectiveArgs, security.InjectNoExtDiff(args)...)
-	} else {
-		effectiveArgs = append(effectiveArgs, args...)
-	}
-
 	slog.Debug("executing control-plane CLI",
 		"task_id", taskID,
 		"project", project,
@@ -998,71 +1011,57 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		"cli", trimmedCLI,
 	)
 
-	creds := m.controlCredentials()
-	cmdCreds := creds
-	targetHost := extractHostFromProjectID(project)
-	//Why: Validate configured .git/config remotes for all gh/tea calls and remote git calls
-	// so a tampered origin URL can never redirect control-plane credentials to another repo.
-	if checkRemotes || trimmedCLI == "gh" || trimmedCLI == "tea" {
-		if err := validateRepoRemotesMatchProject(resolvedDir, project, creds); err != nil {
+	var (
+		finalArgs []string
+		cmdEnv    []string
+		creds     *ControlCredentials
+	)
+	if trimmedCLI == "git" {
+		finalArgs, cmdEnv, creds, err = m.prepareControlGitExec(project, repoRoot, resolvedDir, args, checkRemotes)
+		if err != nil {
 			return nil, err
 		}
-	}
-	if trimmedCLI == "gh" && cmdCreds != nil && cmdCreds.ghConfigured && targetHost != "" {
-		expectedGHHost := strings.TrimSpace(cmdCreds.ghHost)
-		if expectedGHHost == "" {
-			expectedGHHost = "github.com"
-		}
-		if !forgeHostMatches(targetHost, expectedGHHost) {
-			return nil, fmt.Errorf("blocked gh operation for project %q: configured GitHub host is %q, not %q", project, expectedGHHost, targetHost)
-		}
-	}
-	if trimmedCLI == "tea" && cmdCreds != nil && cmdCreds.teaConfigured && targetHost != "" {
-		loginName, ok := cmdCreds.GiteaLoginNameForHost(targetHost)
-		if !ok {
-			return nil, fmt.Errorf("blocked tea operation for project %q: no configured Gitea login matches host %q", project, targetHost)
-		}
-		//Why: Explicitly pin --login to the project host's matching Gitea login so tea never
-		// falls back to an unrelated default login on another Gitea server. In tea v0.16.x,
-		// --login is a subcommand flag (not a global option), so it must follow the subcommand.
-		effectiveArgs = insertTeaLoginFlag(effectiveArgs, loginName)
-	}
-	if trimmedCLI == "git" {
-		//Why: Pass resolvedDir (not repoRoot) so credential host scoping inspects the exact
-		// same gitdir/worktree/nested-repo config set validated by ValidateRepoGitConfig.
-		resolvedHost, allowCreds := resolveGitCredentialHost(resolvedDir, project, args, creds)
-		if !allowCreds {
-			slog.Warn("suppressing control-plane git credentials due to untrusted or unparseable remote/pushurl host",
-				"project", project,
-				"repo_root", repoRoot,
-				"work_dir", resolvedDir,
-			)
-			cmdCreds = nil
-			targetHost = ""
-		} else {
-			targetHost = resolvedHost
-		}
-	}
-	cmdEnv, finalArgs := m.output.FilterEnv(os.Environ()), effectiveArgs
-	if cmdCreds != nil {
-		cmdEnv, finalArgs = cmdCreds.PrepareCommandForHost(trimmedCLI, targetHost, cmdEnv, effectiveArgs)
-	}
-	switch trimmedCLI {
-	case "git":
-		cmdEnv = security.SetEnvPairs(cmdEnv, [][2]string{
-			{"GIT_PAGER", "cat"},
-			{"PAGER", "cat"},
-			{"GIT_EDITOR", "false"},
-			{"GIT_SEQUENCE_EDITOR", "false"},
-			{"EDITOR", "false"},
-			{"GIT_TERMINAL_PROMPT", "0"},
-		})
 		if runCommitPolicy {
 			if err := m.evaluateGitCommitPolicy(execCtx, repoRoot, resolvedDir, project, args, cmdEnv); err != nil {
 				return nil, err
 			}
 		}
-	case "gh", "tea":
+	} else {
+		if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
+			return nil, err
+		}
+		effectiveArgs := append([]string(nil), args...)
+		creds = m.controlCredentials()
+		cmdCreds := creds
+		targetHost := extractHostFromProjectID(project)
+		//Why: Validate configured .git/config remotes for all gh/tea calls so a tampered
+		// origin URL can never redirect control-plane credentials to another repo.
+		if err := validateRepoRemotesMatchProject(resolvedDir, project, creds); err != nil {
+			return nil, err
+		}
+		if trimmedCLI == "gh" && cmdCreds != nil && cmdCreds.ghConfigured && targetHost != "" {
+			expectedGHHost := strings.TrimSpace(cmdCreds.ghHost)
+			if expectedGHHost == "" {
+				expectedGHHost = "github.com"
+			}
+			if !forgeHostMatches(targetHost, expectedGHHost) {
+				return nil, fmt.Errorf("blocked gh operation for project %q: configured GitHub host is %q, not %q", project, expectedGHHost, targetHost)
+			}
+		}
+		if trimmedCLI == "tea" && cmdCreds != nil && cmdCreds.teaConfigured && targetHost != "" {
+			loginName, ok := cmdCreds.GiteaLoginNameForHost(targetHost)
+			if !ok {
+				return nil, fmt.Errorf("blocked tea operation for project %q: no configured Gitea login matches host %q", project, targetHost)
+			}
+			//Why: Explicitly pin --login to the project host's matching Gitea login so tea never
+			// falls back to an unrelated default login on another Gitea server. In tea v0.16.x,
+			// --login is a subcommand flag (not a global option), so it must follow the subcommand.
+			effectiveArgs = insertTeaLoginFlag(effectiveArgs, loginName)
+		}
+		cmdEnv, finalArgs = m.output.FilterEnv(os.Environ()), effectiveArgs
+		if cmdCreds != nil {
+			cmdEnv, finalArgs = cmdCreds.PrepareCommandForHost(trimmedCLI, targetHost, cmdEnv, effectiveArgs)
+		}
 		//Why: Strip GH_REPO unconditionally (even when cmdCreds is nil) so ambient host env
 		// cannot redirect gh commands away from the validated repository.
 		cmdEnv = filterEnvKeys(cmdEnv, map[string]struct{}{"GH_REPO": {}}, "")
@@ -1193,7 +1192,10 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
-	releaseSync, err := m.beginSyncActivityWithOptions(repoRoot, allowDuringScopedDispatch)
+	//Why: Check activeGitWrite and increment activeSync in the same m.mu critical section
+	// so a background git fetch/pull cannot race between the check and registration, while
+	// read-only git_workflow (execControlCLI -> beginSyncActivity) remains allowed.
+	releaseSync, err := m.beginSyncActivityChecked(repoRoot, project, allowDuringScopedDispatch, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1372,6 +1374,9 @@ func (m *Manager) StartBG(project, workDir, command string, timeout time.Duratio
 			}
 			if m.activeScopedDispatch[repoRoot] > 0 {
 				return fmt.Errorf("cannot start background task for %q while a role-scoped subagent dispatch is active", project)
+			}
+			if err := m.activeRepoWriteErrorLocked(repoRoot, project); err != nil {
+				return err
 			}
 			return nil
 		},
@@ -2342,6 +2347,14 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 	if m.activeSync[repoRoot] > ownSyncCount || effectivePending > ownPendingBGCount {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while other commands are active on the repository; wait for active commands to finish or call devcontainer_control(action=\"up\")", repoRoot)
+	}
+	if existing := m.activeGitWrite[repoRoot]; existing != "" && existing != exemptBGTaskID {
+		m.mu.Unlock()
+		return nil, formatActiveGitWriteError(existing, repoRoot)
+	}
+	if m.activeSyncGitWrite[repoRoot] > 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("another repository write operation is already in progress for %q", repoRoot)
 	}
 	for btID, bt := range m.tasks {
 		if exemptBGTaskID != "" && btID == exemptBGTaskID {
