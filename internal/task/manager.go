@@ -224,7 +224,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		limits.BGWaitProgressInterval = defaultWaitProgressInterval
 	}
 	if output == nil {
-		output = security.NewOutputProcessor("", 32768, nil)
+		output = security.NewOutputProcessor("", 32768, defaultSensitiveEnvKeywords)
 	}
 	if router != nil {
 		router.SetEnvFilterIfUnset(output.FilterEnv)

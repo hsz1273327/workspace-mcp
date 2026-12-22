@@ -432,7 +432,7 @@ func parseRSAPublicKey(nStr, eStr string) (*rsa.PublicKey, error) {
 	if len(eBytes) == 0 || len(eBytes) > 4 {
 		return nil, errors.New("invalid RSA exponent length")
 	}
-	if len(nBytes) > 1024 {
+	if len(nBytes) > 1025 {
 		return nil, fmt.Errorf("invalid RSA modulus byte length: %d", len(nBytes))
 	}
 	var e uint64
@@ -444,8 +444,11 @@ func parseRSAPublicKey(nStr, eStr string) (*rsa.PublicKey, error) {
 	}
 	n := new(big.Int).SetBytes(nBytes)
 	bitLen := n.BitLen()
-	if bitLen < 2048 || bitLen > 8192 || n.Bit(0) == 0 {
+	if bitLen < 2048 || bitLen > 8192 {
 		return nil, fmt.Errorf("invalid RSA modulus size: %d bits", bitLen)
+	}
+	if n.Bit(0) == 0 {
+		return nil, errors.New("invalid RSA modulus: even")
 	}
 	return &rsa.PublicKey{
 		N: n,

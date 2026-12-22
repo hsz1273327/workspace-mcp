@@ -318,12 +318,14 @@ func CountZombieProcesses(procRoot string) ZombieStats {
 	return ZombieStats{Available: true, Count: zombies}
 }
 
+var defaultSensitiveEnvKeywords = []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"}
+
 // Why: Strip control-plane secrets before invoking the docker CLI subprocess so
 // neither health probes nor prune jobs inherit credentials from os.Environ().
 func filteredDockerEnv(out *security.OutputProcessor) []string {
 	if out == nil {
 		// Fall back to standard sensitive env keywords when no configured processor is supplied.
-		out = security.NewOutputProcessor("", 0, []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"})
+		out = security.NewOutputProcessor("", 0, defaultSensitiveEnvKeywords)
 	}
 	return out.FilterEnv(os.Environ())
 }
