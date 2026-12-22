@@ -504,9 +504,13 @@ func buildBuiltinOAuthServer(cfg *config.Config, logger *slog.Logger) (*security
 	}
 	var signingSecret []byte
 	if envName := strings.TrimSpace(bCfg.SigningSecretEnv); envName != "" {
-		if raw := os.Getenv(envName); raw != "" {
-			signingSecret = []byte(raw)
+		raw := os.Getenv(envName)
+		if raw == "" {
+			//Why: Match buildPreviewService/client_secret_env fail-closed semantics so an unset
+			// configured signing_secret_env never silently downgrades to an ephemeral key.
+			return nil, fmt.Errorf("built-in OAuth signing_secret_env %q is configured but empty or unset (set it or clear signing_secret_env for ephemeral mode)", envName)
 		}
+		signingSecret = []byte(raw)
 	}
 
 	builtinOpts := security.BuiltinOAuthOptions{

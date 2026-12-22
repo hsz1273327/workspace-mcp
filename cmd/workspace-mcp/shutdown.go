@@ -264,11 +264,13 @@ func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownRe
 		fn()
 	}
 	var (
+		httpCtx      context.Context
+		httpCancel   context.CancelFunc
 		httpDone     chan error
 		httpFinished bool
 	)
 	if httpFn != nil {
-		httpCtx, httpCancel := context.WithTimeout(parentCtx, httpTimeout)
+		httpCtx, httpCancel = context.WithTimeout(parentCtx, httpTimeout)
 		defer httpCancel()
 		httpDone = make(chan error, 1)
 		//Why: Start HTTP shutdown asynchronously in Phase 1 so listeners stop accepting
@@ -311,10 +313,19 @@ func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownRe
 		drainWG.Add(1)
 		go func() {
 			defer drainWG.Done()
-			if err := <-httpDone; err != nil {
-				res.HTTPShutdownErr = err
+			//Why: Bound Phase 3 waiting on httpCtx.Done() so a custom HTTP shutdown hook
+			// that ignores its context cannot hang process exit indefinitely.
+			select {
+			case err := <-httpDone:
+				if err != nil {
+					res.HTTPShutdownErr = err
+					res.HTTPDrained = false
+					logger.Error("http server shutdown error", "error", err)
+				}
+			case <-httpCtx.Done():
+				res.HTTPShutdownErr = httpCtx.Err()
 				res.HTTPDrained = false
-				logger.Error("http server shutdown error", "error", err)
+				logger.Warn("http server shutdown timed out", "error", httpCtx.Err())
 			}
 		}()
 	}

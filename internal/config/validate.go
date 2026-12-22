@@ -37,10 +37,10 @@ func (c *Config) Validate() error {
 	if err := validateExecutionConfig(c.Execution, c.Server); err != nil {
 		return err
 	}
-	if err := validateCredentialsConfig(c.Credentials); err != nil {
+	if err := validateCredentialsConfig(c.Credentials, c.Workspace.Root); err != nil {
 		return err
 	}
-	if err := validateSubagentConfig(c.Subagent, c.Server); err != nil {
+	if err := validateSubagentConfig(c.Subagent, c.Server, c.Workspace.Root); err != nil {
 		return err
 	}
 	if err := validateLoggingConfig(c.Logging, c.Workspace.Root); err != nil {
@@ -119,11 +119,23 @@ func validateAuthConfig(auth AuthConfig, listenHost, workspaceRoot string) error
 	if authMode == "cloudflare_access" || authMode == "both" {
 		domain := strings.TrimSpace(auth.CloudflareAccess.TeamDomain)
 		aud := strings.TrimSpace(auth.CloudflareAccess.Audience)
-		if domain == "" || !strings.HasPrefix(domain, "https://") {
-			return errors.New("auth.cloudflare_access.team_domain must be an https:// URL when cloudflare_access auth is enabled")
+		if err := validateHTTPSURL(domain, "auth.cloudflare_access.team_domain"); err != nil {
+			return fmt.Errorf("invalid auth.cloudflare_access.team_domain when cloudflare_access auth is enabled: %w", err)
+		}
+		parsedDomain, _ := url.Parse(domain)
+		if parsedDomain == nil || parsedDomain.User != nil || parsedDomain.RawQuery != "" || parsedDomain.Fragment != "" || (parsedDomain.Path != "" && parsedDomain.Path != "/") {
+			return errors.New("auth.cloudflare_access.team_domain must be a bare https:// origin without userinfo, path, query, or fragment")
 		}
 		if aud == "" {
 			return errors.New("auth.cloudflare_access.audience is required when cloudflare_access auth is enabled")
+		}
+		if err := validateSingleLineNoNull(auth.CloudflareAccess.Audience, "auth.cloudflare_access.audience"); err != nil {
+			return err
+		}
+		for i := 0; i < len(aud); i++ {
+			if aud[i] < 0x20 || aud[i] == 0x7f {
+				return errors.New("auth.cloudflare_access.audience contains invalid control characters")
+			}
 		}
 	}
 	if authMode == "oauth" || authMode == "both" {
@@ -320,6 +332,11 @@ func validateSMTPHost(raw, fieldName string) error {
 		if host[i] <= 0x20 || host[i] == 0x7f {
 			return fmt.Errorf("%s contains invalid control or whitespace characters", fieldName)
 		}
+	}
+	//Why: Reject bracketed IPv6 literals (e.g. "[::1]") because net.JoinHostPort wraps IPv6
+	// addresses itself and would otherwise produce invalid dial targets like "[[::1]]:587".
+	if strings.HasPrefix(host, "[") || strings.HasSuffix(host, "]") {
+		return fmt.Errorf("%s must use a bare IPv6 literal without brackets", fieldName)
 	}
 	//Why: smtp_port is configured separately and combined via net.JoinHostPort; rejecting an
 	// embedded ":port" here (while allowing bare IPv6 literals) prevents confusing dial errors.

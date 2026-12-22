@@ -84,6 +84,11 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 			return nil, errors.New("smtp_host contains invalid control or whitespace characters")
 		}
 	}
+	//Why: Reject bracketed IPv6 literals (e.g. "[::1]") because net.JoinHostPort wraps IPv6
+	// addresses itself and would otherwise produce invalid dial targets like "[[::1]]:587".
+	if strings.HasPrefix(cfg.SMTPHost, "[") || strings.HasSuffix(cfg.SMTPHost, "]") {
+		return nil, errors.New("smtp_host must use a bare IPv6 literal without brackets")
+	}
 	//Why: Reject embedded ":port" in smtp_host (while allowing bare IPv6 literals) so
 	// net.JoinHostPort(smtp_host, smtp_port) fails fast at construction instead of at dial time.
 	if net.ParseIP(cfg.SMTPHost) == nil {
