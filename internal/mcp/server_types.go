@@ -205,7 +205,8 @@ type ForgeWorkflowInput struct {
 	RemoveLabels   []string                       `json:"remove_labels,omitempty" jsonschema:"Labels to remove (for pr_edit, issue_edit)"`
 	MergeMethod    string                         `json:"merge_method,omitempty" jsonschema:"For pr_merge: merge or squash (default merge; rebase is permanently unsupported)"`
 	DeleteBranch   bool                           `json:"delete_branch,omitempty" jsonschema:"For pr_merge (GitHub): delete remote head branch after merge"`
-	Reason         string                         `json:"reason,omitempty" jsonschema:"For issue_close (GitHub): completed or not_planned"`
+	Reason         string                         `json:"reason,omitempty" jsonschema:"For issue_close (GitHub): completed, not_planned, or duplicate"`
+	DuplicateOf    int                            `json:"duplicate_of,omitempty" jsonschema:"For issue_close (GitHub, reason=duplicate): canonical issue number"`
 	Branch         string                         `json:"branch,omitempty" jsonschema:"For run_list: filter CI runs by branch"`
 	Workflow       string                         `json:"workflow,omitempty" jsonschema:"For run_list: filter CI runs by workflow file or name"`
 	RunID          int64                          `json:"run_id,omitempty" jsonschema:"For run_view: numeric CI workflow run ID"`

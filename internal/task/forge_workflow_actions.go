@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -208,37 +209,68 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 		return nil, err
 	}
 	num := strconv.Itoa(req.IssueNumber)
+	if req.DuplicateOf < 0 {
+		return nil, errors.New("issue_close duplicate_of must be a positive issue number")
+	}
+	if req.DuplicateOf > 0 && req.DuplicateOf == req.IssueNumber {
+		return nil, errors.New("issue_close duplicate_of cannot reference the same issue")
+	}
 	var cli string
 	var args []string
+	reason := strings.ToLower(strings.TrimSpace(req.Reason))
+	comment := strings.TrimSpace(req.Body)
+	if strings.ContainsRune(comment, 0) {
+		return nil, errors.New("issue_close body cannot contain NUL bytes")
+	}
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
-		args = []string{"issue", "close", num, "--repo", slug}
-		if reason := strings.ToLower(strings.TrimSpace(req.Reason)); reason != "" {
-			if reason != "completed" && reason != "not planned" && reason != "not_planned" {
-				return nil, fmt.Errorf("invalid issue_close reason %q (must be 'completed' or 'not planned')", req.Reason)
+		if reason == "duplicate" {
+			// Why: Use GitHub REST PATCH via gh api because older gh CLI versions reject
+			// --reason duplicate on `gh issue close`.
+			owner, repo, _ := strings.Cut(slug, "/")
+			args = []string{"api", fmt.Sprintf("repos/%s/%s/issues/%s", url.PathEscape(owner), url.PathEscape(repo), num), "-X", "PATCH", "-f", "state=closed", "-f", "state_reason=duplicate"}
+			if req.DuplicateOf > 0 {
+				dupLine := fmt.Sprintf("Duplicate of #%d", req.DuplicateOf)
+				if comment == "" {
+					comment = dupLine
+				} else if !strings.Contains(comment, "#"+strconv.Itoa(req.DuplicateOf)) {
+					comment = dupLine + "\n\n" + comment
+				}
 			}
-			if reason == "not_planned" {
-				reason = "not planned"
+		} else {
+			if req.DuplicateOf > 0 {
+				return nil, errors.New("issue_close duplicate_of requires reason='duplicate'")
 			}
-			args = append(args, "--reason", reason)
-		}
-		if comment := strings.TrimSpace(req.Body); comment != "" {
-			if strings.ContainsRune(comment, 0) {
-				return nil, errors.New("issue_close body cannot contain NUL bytes")
+			args = []string{"issue", "close", num, "--repo", slug}
+			if reason != "" {
+				if reason != "completed" && reason != "not planned" && reason != "not_planned" {
+					return nil, fmt.Errorf("invalid issue_close reason %q (must be 'completed', 'not planned', or 'duplicate')", req.Reason)
+				}
+				if reason == "not_planned" {
+					reason = "not planned"
+				}
+				args = append(args, "--reason", reason)
 			}
-			args = append(args, "--comment", comment)
+			if comment != "" {
+				args = append(args, "--comment", comment)
+				comment = ""
+			}
 		}
 	} else {
 		//Why: Fail closed instead of silently discarding reason/comment on Gitea
 		// because tea issues close does not support --reason or --comment flags.
-		if strings.TrimSpace(req.Reason) != "" {
+		if reason != "" {
 			return nil, errors.New("issue_close reason is not supported on Gitea repositories")
 		}
-		if strings.TrimSpace(req.Body) != "" {
+		if req.DuplicateOf > 0 {
+			return nil, errors.New("issue_close duplicate_of is not supported on Gitea repositories")
+		}
+		if comment != "" {
 			return nil, errors.New("issue_close body comment is not supported on Gitea repositories")
 		}
 		cli = "tea"
 		args = []string{"issues", "close", num, "--repo", slug}
+		comment = ""
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
@@ -246,6 +278,16 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 	}
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s issue_close #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
+	}
+	if platform == ForgePlatformGitHub && comment != "" {
+		cArgs := []string{"issue", "comment", num, "--repo", slug, "--body", comment}
+		cRes, cErr := m.execControlCLI(ctx, project, resolvedDir, cli, cArgs, 0, true, false)
+		if cErr != nil {
+			return nil, fmt.Errorf("issue #%d closed as duplicate, but posting comment failed: %w", req.IssueNumber, cErr)
+		}
+		if cRes.ExitCode != 0 {
+			return nil, fmt.Errorf("issue #%d closed as duplicate, but posting comment failed (exit %d): %s", req.IssueNumber, cRes.ExitCode, strings.TrimSpace(cRes.Output))
+		}
 	}
 	return &ForgeWorkflowResult{Action: "issue_close", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
 }

@@ -265,6 +265,7 @@ func registerForgeWorkflowTool(srv *sdkmcp.Server, deps Dependencies, authz *sec
 			MergeMethod:    in.MergeMethod,
 			DeleteBranch:   in.DeleteBranch,
 			Reason:         in.Reason,
+			DuplicateOf:    in.DuplicateOf,
 			Branch:         in.Branch,
 			Workflow:       in.Workflow,
 			RunID:          in.RunID,
