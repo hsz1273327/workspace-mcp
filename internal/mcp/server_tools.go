@@ -304,7 +304,7 @@ func registerStartBGTool(srv *sdkmcp.Server, deps Dependencies, authz *security.
 func registerBGTaskTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "bg_task",
-		Description: "Inspect, wait/poll, or terminate background tasks. Use action=list to list tracked tasks (with total_bytes); action=wait to wait up to wait_timeout_sec (defaults to server execution.default_bg_wait_timeout [25s], smoothly clamped to execution.max_bg_wait_timeout [60s] and optional per-client max_bg_wait_timeout; set wait_timeout_sec=0 for immediate non-blocking poll; emits MCP notifications/progress heartbeats when a progressToken is supplied) and read incremental output (offset/max_bytes), tail output (tail_bytes), or compact review/subagent summaries (output_mode=summary|rendered stripping thinking_delta JSONL noise), returning total_bytes and next_offset (strips ANSI/CR by default unless raw_output=true); action=kill to terminate a running task and its process group (requires write capability).",
+		Description: "Inspect, wait/poll, read/search logs, or terminate background tasks. Use action=list to list tracked tasks (with total_bytes); action=wait to wait up to wait_timeout_sec (defaults to server execution.default_bg_wait_timeout [25s], smoothly clamped to execution.max_bg_wait_timeout [60s] and optional per-client max_bg_wait_timeout; set wait_timeout_sec=0 for immediate non-blocking poll; emits MCP notifications/progress heartbeats when a progressToken is supplied) and read incremental output (offset/max_bytes), tail output (tail_bytes), or compact review/subagent summaries (output_mode=summary|rendered stripping thinking_delta JSONL noise), returning total_bytes and next_offset (strips ANSI/CR by default unless raw_output=true); action=read_log to read (offset/max_bytes or tail_bytes) or regex-search (pattern, context_lines, max_matches) a tracked bg-* task log or spilled cli-*/sync-*/clone-* log by ID/log_id (respects project RBAC and refuses symlinks); action=kill to terminate a running task and its process group (requires write capability).",
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
 		switch strings.ToLower(strings.TrimSpace(in.Action)) {
 		case "list":
@@ -321,6 +321,8 @@ func registerBGTaskTool(srv *sdkmcp.Server, deps Dependencies, authz *security.C
 			return jsonToolResult(map[string]any{"tasks": tasks})
 		case "wait":
 			return handleBGTaskWait(ctx, req, deps, authz, in)
+		case "read_log":
+			return handleBGTaskReadLog(ctx, deps, authz, in)
 		case "kill":
 			if err := authorizeWriteAction(ctx, authz, "bg_task(action=kill)"); err != nil {
 				return nil, nil, err
@@ -334,7 +336,7 @@ func registerBGTaskTool(srv *sdkmcp.Server, deps Dependencies, authz *security.C
 			}
 			return jsonToolResult(res)
 		default:
-			return nil, nil, fmt.Errorf("invalid bg_task action %q (must be list, wait, or kill)", in.Action)
+			return nil, nil, fmt.Errorf("invalid bg_task action %q (must be list, wait, read_log, or kill)", in.Action)
 		}
 	})
 }
@@ -402,6 +404,26 @@ func handleBGTaskWait(ctx context.Context, req *sdkmcp.CallToolRequest, deps Dep
 	}
 	if !in.RawOutput {
 		res.Output = security.CleanTerminalOutput(res.Output)
+	}
+	return jsonToolResult(res)
+}
+
+func handleBGTaskReadLog(ctx context.Context, deps Dependencies, authz *security.ClientAuthorizer, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
+	authFn := func(project string) error {
+		return authorizeProjectID(ctx, authz, project)
+	}
+	res, err := deps.Tasks.ReadLog(in.ID, task.ReadLogOptions{
+		Offset:       in.Offset,
+		MaxBytes:     in.MaxBytes,
+		TailBytes:    in.TailBytes,
+		Pattern:      in.Pattern,
+		ContextLines: in.ContextLines,
+		MaxMatches:   in.MaxMatches,
+		RawOutput:    in.RawOutput,
+		Authorize:    authFn,
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return jsonToolResult(res)
 }

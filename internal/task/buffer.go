@@ -324,6 +324,10 @@ func (m *Manager) newSyncOutputBufferWithLimit(taskID string, creds *ControlCred
 }
 
 func (m *Manager) finalizeSyncOutput(taskID string, buf *lockedBuffer) (inline string, truncated bool, logPath string, err error) {
+	return m.finalizeSyncOutputForProject(taskID, "", buf)
+}
+
+func (m *Manager) finalizeSyncOutputForProject(taskID, project string, buf *lockedBuffer) (inline string, truncated bool, logPath string, err error) {
 	closeErr := buf.Close()
 	logErr := buf.LogWriteErr()
 	if logErr == nil {
@@ -342,6 +346,9 @@ func (m *Manager) finalizeSyncOutput(taskID string, buf *lockedBuffer) (inline s
 			return string(buf.Bytes()), buf.Truncated(), "", fmt.Errorf("persist spilled task log %s: %w", taskID, logErr)
 		}
 		inline, truncated, err = m.output.FormatSpilledLog(spilled, buf.TotalLen())
+		if err == nil {
+			m.registerSpilledLog(taskID, project, spilled)
+		}
 		return inline, truncated, spilled, err
 	}
 	if logErr != nil {
@@ -361,8 +368,15 @@ func (m *Manager) finalizeSyncOutput(taskID string, buf *lockedBuffer) (inline s
 		if err != nil {
 			return inline, true, logPath, err
 		}
+		if logPath != "" {
+			m.registerSpilledLog(taskID, project, logPath)
+		}
 		prefixMarker := fmt.Sprintf("... [%d leading bytes dropped by in-memory buffer cap (%d total bytes); configure logging.task_log_dir to persist full logs] ...\n", droppedPrefix, buf.TotalLen())
 		return prefixMarker + inline, true, logPath, nil
 	}
-	return m.output.Process(taskID, raw)
+	inline, truncated, logPath, err = m.output.Process(taskID, raw)
+	if err == nil && logPath != "" {
+		m.registerSpilledLog(taskID, project, logPath)
+	}
+	return inline, truncated, logPath, err
 }

@@ -78,6 +78,7 @@ func (m *Manager) workflowIssueView(ctx context.Context, project, resolvedDir, p
 		CLIOutput:   strings.TrimSpace(res.Output),
 		Truncated:   res.Truncated,
 		LogPath:     res.LogPath,
+		LogID:       res.LogID,
 	}, nil
 }
 
@@ -115,7 +116,7 @@ func (m *Manager) workflowIssueComment(ctx context.Context, project, resolvedDir
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s issue_comment #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "issue_comment", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_comment", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowIssueEdit(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -198,7 +199,7 @@ func (m *Manager) workflowIssueEdit(ctx context.Context, project, resolvedDir, p
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("gh issue_edit #%d failed (exit %d): %s", req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "issue_edit", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_edit", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -282,6 +283,7 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 		return nil, fmt.Errorf("%s issue_close #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
 	cliOutput := strings.TrimSpace(res.Output)
+	logSource := res
 	if platform == ForgePlatformGitHub && comment != "" {
 		cArgs := []string{"issue", "comment", num, "--repo", slug, "--body", comment}
 		cRes, cErr := m.execControlCLI(ctx, project, resolvedDir, cli, cArgs, 0, true, false)
@@ -294,8 +296,11 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 		if cOut := strings.TrimSpace(cRes.Output); cOut != "" {
 			cliOutput = strings.TrimSpace(cliOutput + "\n" + cOut)
 		}
+		if cRes.Truncated || (!res.Truncated && cRes.LogID != "") {
+			logSource = cRes
+		}
 	}
-	return &ForgeWorkflowResult{Action: "issue_close", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: cliOutput}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_close", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: cliOutput}, logSource), nil
 }
 
 func containsIssueRef(text string, issueNum int) bool {
@@ -336,7 +341,7 @@ func (m *Manager) workflowRunList(ctx context.Context, project, resolvedDir, pla
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("gh run_list failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "run_list", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "run_list", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowRunView(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -361,7 +366,7 @@ func (m *Manager) workflowRunView(ctx context.Context, project, resolvedDir, pla
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("gh run_view %d failed (exit %d): %s", req.RunID, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "run_view", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "run_view", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowReleaseList(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -389,7 +394,7 @@ func (m *Manager) workflowReleaseList(ctx context.Context, project, resolvedDir,
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s release_list failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "release_list", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "release_list", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowReleaseView(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -416,7 +421,7 @@ func (m *Manager) workflowReleaseView(ctx context.Context, project, resolvedDir,
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("gh release_view %q failed (exit %d): %s", validTag, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "release_view", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "release_view", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowAuthStatus(ctx context.Context, project, resolvedDir, platform string) (*ForgeWorkflowResult, error) {
@@ -438,5 +443,5 @@ func (m *Manager) workflowAuthStatus(ctx context.Context, project, resolvedDir, 
 	if res.ExitCode != 0 && res.ExitCode != 1 {
 		return nil, fmt.Errorf("gh auth_status failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "auth_status", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "auth_status", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }

@@ -85,14 +85,17 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 
 	items, err := parseForgeMilestonesJSON(res.Output)
 	if err != nil {
+		if res.Truncated && res.LogID != "" {
+			return nil, fmt.Errorf("parse %s list_milestones output (output truncated; log_id=%s): %w", cli, res.LogID, err)
+		}
 		return nil, fmt.Errorf("parse %s list_milestones output: %w", cli, err)
 	}
-	return &ForgeWorkflowResult{
+	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:     "list_milestones",
 		Platform:   platform,
 		Project:    project,
 		Milestones: &items,
-	}, nil
+	}, res), nil
 }
 
 func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -177,14 +180,17 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 
 	items, err := parseForgeIssuesJSON(res.Output)
 	if err != nil {
+		if res.Truncated && res.LogID != "" {
+			return nil, fmt.Errorf("parse %s list_issues output (output truncated; log_id=%s): %w", cli, res.LogID, err)
+		}
 		return nil, fmt.Errorf("parse %s list_issues output: %w", cli, err)
 	}
-	return &ForgeWorkflowResult{
+	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:   "list_issues",
 		Platform: platform,
 		Project:  project,
 		Issues:   &items,
-	}, nil
+	}, res), nil
 }
 
 // unmarshalForgeJSONArray decodes a JSON array from combined CLI output, tolerating

@@ -95,6 +95,7 @@ type GitWorkflowResult struct {
 	Output      string       `json:"output"`
 	Truncated   bool         `json:"truncated,omitempty"`
 	LogPath     string       `json:"log_path,omitempty"`
+	LogID       string       `json:"log_id,omitempty"`
 	DurationMs  int64        `json:"duration_ms"`
 	TimedOut    bool         `json:"timed_out,omitempty"`
 	RuntimeMode runtime.Mode `json:"runtime_mode,omitempty"`
@@ -170,6 +171,7 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 		DurationMs:  res.DurationMs,
 		TimedOut:    res.TimedOut,
 		LogPath:     res.LogPath,
+		LogID:       res.LogID,
 		RuntimeMode: res.RuntimeMode,
 	}, nil
 }

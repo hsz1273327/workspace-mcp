@@ -59,6 +59,7 @@ type SyncResult struct {
 	Output      string       `json:"output"`
 	Truncated   bool         `json:"truncated"`
 	LogPath     string       `json:"log_path,omitempty"`
+	LogID       string       `json:"log_id,omitempty"`
 	DurationMs  int64        `json:"duration_ms"`
 	TimedOut    bool         `json:"timed_out"`
 	RuntimeMode runtime.Mode `json:"runtime_mode"`
@@ -131,6 +132,8 @@ type Manager struct {
 	activeSync             map[string]int
 	activeSyncTotal        int
 	activeSyncLogs         map[string]struct{}
+	spilledLogs            map[string]spilledLogEntry
+	spilledLogOrder        []string
 	activeLifecycle        map[string]int
 	activeScopedDispatch   map[string]int
 	activeReviewWorktrees  map[string]int
