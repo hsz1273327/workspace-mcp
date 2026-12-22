@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -210,7 +211,7 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 	}
 	num := strconv.Itoa(req.IssueNumber)
 	if req.DuplicateOf < 0 {
-		return nil, errors.New("issue_close duplicate_of must be a positive issue number")
+		return nil, errors.New("issue_close duplicate_of cannot be negative")
 	}
 	if req.DuplicateOf > 0 && req.DuplicateOf == req.IssueNumber {
 		return nil, errors.New("issue_close duplicate_of cannot reference the same issue")
@@ -233,7 +234,8 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 				dupLine := fmt.Sprintf("Duplicate of #%d", req.DuplicateOf)
 				if comment == "" {
 					comment = dupLine
-				} else if !strings.Contains(comment, "#"+strconv.Itoa(req.DuplicateOf)) {
+				} else if !containsIssueRef(comment, req.DuplicateOf) {
+					//Why: Boundary-aware match prevents #2150 from suppressing Duplicate of #215.
 					comment = dupLine + "\n\n" + comment
 				}
 			}
@@ -279,17 +281,26 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s issue_close #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
+	cliOutput := strings.TrimSpace(res.Output)
 	if platform == ForgePlatformGitHub && comment != "" {
 		cArgs := []string{"issue", "comment", num, "--repo", slug, "--body", comment}
 		cRes, cErr := m.execControlCLI(ctx, project, resolvedDir, cli, cArgs, 0, true, false)
 		if cErr != nil {
-			return nil, fmt.Errorf("issue #%d closed as duplicate, but posting comment failed: %w", req.IssueNumber, cErr)
+			return nil, fmt.Errorf("issue #%d closed as duplicate, but posting comment failed (do not retry close; re-run issue_comment if needed): %w", req.IssueNumber, cErr)
 		}
 		if cRes.ExitCode != 0 {
-			return nil, fmt.Errorf("issue #%d closed as duplicate, but posting comment failed (exit %d): %s", req.IssueNumber, cRes.ExitCode, strings.TrimSpace(cRes.Output))
+			return nil, fmt.Errorf("issue #%d closed as duplicate, but posting comment failed (exit %d; do not retry close; re-run issue_comment if needed): %s", req.IssueNumber, cRes.ExitCode, strings.TrimSpace(cRes.Output))
+		}
+		if cOut := strings.TrimSpace(cRes.Output); cOut != "" {
+			cliOutput = strings.TrimSpace(cliOutput + "\n" + cOut)
 		}
 	}
-	return &ForgeWorkflowResult{Action: "issue_close", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return &ForgeWorkflowResult{Action: "issue_close", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: cliOutput}, nil
+}
+
+func containsIssueRef(text string, issueNum int) bool {
+	re := regexp.MustCompile(fmt.Sprintf(`(^|\D)#%d(\D|$)`, issueNum))
+	return re.MatchString(text)
 }
 
 func (m *Manager) workflowRunList(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
