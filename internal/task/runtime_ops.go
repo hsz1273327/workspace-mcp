@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // CgroupStats reports container cgroup v2 or v1 resource watermarks.
@@ -127,7 +129,7 @@ func (m *Manager) CollectRuntimeDiagnostics(ctx context.Context, opts Diagnostic
 
 	dockerStatus := "unavailable"
 	if !opts.SkipDockerInfo {
-		dockerStatus = probeDockerHealth(ctx)
+		dockerStatus = probeDockerHealthWithEnv(ctx, filteredDockerEnv(m.output))
 	}
 	previewStatus := "not_configured"
 	if opts.CheckPreview != nil {
@@ -316,13 +318,24 @@ func CountZombieProcesses(procRoot string) ZombieStats {
 	return ZombieStats{Available: true, Count: zombies}
 }
 
-func probeDockerHealth(ctx context.Context) string {
+// Why: Strip control-plane secrets before invoking the docker CLI subprocess so
+// neither health probes nor prune jobs inherit credentials from os.Environ().
+func filteredDockerEnv(out *security.OutputProcessor) []string {
+	if out == nil {
+		out = security.NewOutputProcessor("", 0, nil)
+	}
+	return out.FilterEnv(os.Environ())
+}
+
+func probeDockerHealthWithEnv(ctx context.Context, env []string) string {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return "unavailable"
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := exec.CommandContext(probeCtx, "docker", "info", "--format", "{{.ServerVersion}}").Run(); err != nil {
+	cmd := exec.CommandContext(probeCtx, "docker", "info", "--format", "{{.ServerVersion}}")
+	cmd.Env = env
+	if err := cmd.Run(); err != nil {
 		return "unavailable"
 	}
 	return "ok"

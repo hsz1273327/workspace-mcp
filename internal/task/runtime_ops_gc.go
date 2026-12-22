@@ -243,8 +243,9 @@ func (m *Manager) gcDockerDangling(ctx context.Context, scope string, dryRun boo
 	//Why: Give each Docker prune command its own timeout and bounded output buffer so
 	// a slow image prune cannot starve builder prune and huge ID lists cannot bloat memory.
 	const maxGCPruneOutputBytes = 64 * 1024
-	imgOut, imgErr := runBoundedDockerPrune(ctx, 30*time.Second, maxGCPruneOutputBytes, "image", "prune", "-f")
-	bldOut, bldErr := runBoundedDockerPrune(ctx, 30*time.Second, maxGCPruneOutputBytes, "builder", "prune", "-f")
+	dockerEnv := filteredDockerEnv(m.output)
+	imgOut, imgErr := runBoundedDockerPruneWithEnv(ctx, 30*time.Second, maxGCPruneOutputBytes, dockerEnv, "image", "prune", "-f")
+	bldOut, bldErr := runBoundedDockerPruneWithEnv(ctx, 30*time.Second, maxGCPruneOutputBytes, dockerEnv, "builder", "prune", "-f")
 	if imgErr != nil || bldErr != nil {
 		res.Items = append(res.Items, GCItemSummary{
 			Scope:  scope,
@@ -286,12 +287,17 @@ func (w *gcBoundedWriter) Write(p []byte) (int, error) {
 var dockerPruneBinary = "docker"
 
 func runBoundedDockerPrune(ctx context.Context, timeout time.Duration, maxBytes int, args ...string) (string, error) {
+	return runBoundedDockerPruneWithEnv(ctx, timeout, maxBytes, filteredDockerEnv(nil), args...)
+}
+
+func runBoundedDockerPruneWithEnv(ctx context.Context, timeout time.Duration, maxBytes int, env []string, args ...string) (string, error) {
 	pruneCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	//Why: Run docker prune via procutil.RunWithContext so timeout/cancellation tears
 	// down the entire process group and bounds stdio pipe draining via WaitDelay,
 	// preventing lingering Docker CLI plugins/children from hanging GC.
 	cmd := exec.Command(dockerPruneBinary, args...)
+	cmd.Env = env
 	w := &gcBoundedWriter{limit: maxBytes}
 	cmd.Stdout = w
 	cmd.Stderr = w

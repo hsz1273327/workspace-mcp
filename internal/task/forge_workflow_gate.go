@@ -554,6 +554,12 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		}
 		tmpPolicy := m.controlPolicy.gitCommitPolicy
 		tmpPolicy.Enabled = true
+		//Why: Docs checkpoint verification checks bilingual parity and public-surface doc
+		// alignment only; clearing branch-prefix and doc-branch-only commit gates prevents
+		// check_item(kind="docs") from falsely failing on master/main when those gates are set.
+		tmpPolicy.AllowedBranchPrefixes = nil
+		enforceDocOnly := false
+		tmpPolicy.EnforceDocBranchOnly = &enforceDocOnly
 		if len(staged) > 0 {
 			if err := m.evaluateGitCommitPolicyWithOverride(ctx, repoRoot, resolvedDir, project, []string{"commit", "-m", "docs check"}, cmdEnv, tmpPolicy); err != nil {
 				return "", "", err

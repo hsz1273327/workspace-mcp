@@ -73,6 +73,16 @@ func openPinnedDirUnderRoot(rootAbs, resolvedDir string) (*os.Root, error) {
 		if openErr != nil {
 			return nil, fmt.Errorf("open directory segment %q: %w", seg, openErr)
 		}
+		//Why: Confirm the opened directory inode matches the Lstat'd directory to
+		// close the TOCTOU window if seg was swapped between Lstat and OpenRoot.
+		openedInfo, openedStatErr := next.Stat(".")
+		if openedStatErr != nil || !os.SameFile(info, openedInfo) {
+			_ = next.Close()
+			if openedStatErr != nil {
+				return nil, fmt.Errorf("stat opened directory segment %q: %w", seg, openedStatErr)
+			}
+			return nil, fmt.Errorf("directory %q component %q changed concurrently", resolvedDir, seg)
+		}
 		cur = next
 	}
 	return cur, nil

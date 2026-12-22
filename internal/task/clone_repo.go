@@ -414,8 +414,12 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 			cmd.Dir = m.guard.Root()
 			cmd.Env = cmdEnv
 
-			redactMaxLen := creds.RedactMaxLen()
-			redactFn := creds.RedactSecrets
+			var redactMaxLen int
+			var redactFn func([]byte) []byte
+			if creds != nil {
+				redactMaxLen = creds.RedactMaxLen()
+				redactFn = creds.RedactSecrets
+			}
 			if m.output != nil {
 				if outMax := m.output.MaxRedactValueLen(); outMax > redactMaxLen {
 					redactMaxLen = outMax

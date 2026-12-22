@@ -431,8 +431,12 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 			cmd.Dir = resolvedDir
 			cmd.Env = cmdEnv
 
-			redactMaxLen := creds.RedactMaxLen()
-			redactFn := creds.RedactSecrets
+			var redactMaxLen int
+			var redactFn func([]byte) []byte
+			if creds != nil {
+				redactMaxLen = creds.RedactMaxLen()
+				redactFn = creds.RedactSecrets
+			}
 			if m.output != nil {
 				if outMax := m.output.MaxRedactValueLen(); outMax > redactMaxLen {
 					redactMaxLen = outMax
