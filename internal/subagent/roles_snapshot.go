@@ -202,6 +202,11 @@ func captureRegularFile(safeRoot *security.SafeRoot, rel string, info fs.FileInf
 			limit = remHash
 		}
 	}
+	if limit <= 0 {
+		//Why: Never pass MaxBytes <= 0 (unbounded) into security.ReadFileInRoot; fail closed
+		// when the aggregate hash budget is exhausted even for 0-byte stat entries.
+		return snapshotEntry{}, fmt.Errorf("workspace exceeds role-policy snapshot hash budget (%d bytes) while hashing %q; refusing unbounded hashing", maxSnapshotHashTotalBytes, rel)
+	}
 	data, readErr := security.ReadFileInRoot(safeRoot, rel, security.SafeOpenOptions{
 		RejectSymlinks: true,
 		RegularOnly:    true,

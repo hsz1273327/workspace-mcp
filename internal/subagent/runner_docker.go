@@ -320,9 +320,9 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 	}
 
 	// Remove any stopped/stale container with the same name before launching cleanly.
-	rmCmd := exec.CommandContext(ctx, e.dockerBinary, "rm", "-f", containerName)
+	rmCmd := exec.Command(e.dockerBinary, "rm", "-f", containerName)
 	rmCmd.Env = baseEnv
-	_ = rmCmd.Run()
+	_ = procutil.RunWithContext(ctx, rmCmd)
 
 	runArgs := []string{
 		"run", "-d",
@@ -356,16 +356,19 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 		"-c", "while true; do sleep 3600; done",
 	)
 
-	runCmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
+	//Why: procutil.RunWithContext tears down the full process group and bounds pipe draining via WaitDelay.
+	runCmd := exec.Command(e.dockerBinary, runArgs...)
 	runCmd.Env = runEnv
-	if out, err := runCmd.CombinedOutput(); err != nil {
+	var outBuf strings.Builder
+	runCmd.Stdout, runCmd.Stderr = &outBuf, &outBuf
+	if err := procutil.RunWithContext(ctx, runCmd); err != nil {
 		// Best-effort cleanup in case docker daemon created the container before ctx cancellation/error.
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cleanCmd := exec.CommandContext(cleanCtx, e.dockerBinary, "rm", "-f", containerName)
+		cleanCmd := exec.Command(e.dockerBinary, "rm", "-f", containerName)
 		cleanCmd.Env = baseEnv
-		_ = cleanCmd.Run()
+		_ = procutil.RunWithContext(cleanCtx, cleanCmd)
 		cleanCancel()
-		return fmt.Errorf("start subagent docker container %q: %w: %s", containerName, err, e.RedactString(strings.TrimSpace(string(out))))
+		return fmt.Errorf("start subagent docker container %q: %w: %s", containerName, err, e.RedactString(strings.TrimSpace(outBuf.String())))
 	}
 
 	e.mu.Lock()

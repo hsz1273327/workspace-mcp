@@ -645,6 +645,11 @@ func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, patter
 		"--glob", "!**/"+security.ReviewWorktreeDirName+"/**",
 		"--", pattern, searchRoot,
 	)
+	//Why: Keep child process environment free of ambient secrets and RIPGREP_CONFIG_PATH,
+	// and apply process-group + WaitDelay hardening consistent with other control-plane subprocesses.
+	cmd.Env = filterRGEnv(os.Environ())
+	procutil.ConfigureProcessGroup(cmd)
+
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, false
@@ -708,6 +713,29 @@ func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, patter
 		return nil, false
 	}
 	return matches, true
+}
+
+func filterRGEnv(env []string) []string {
+	out := make([]string, 0, 8)
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		switch upper {
+		case "PATH", "LANG", "TERM", "TZ", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "WINDIR":
+			out = append(out, kv)
+		default:
+			if strings.HasPrefix(upper, "LC_") {
+				out = append(out, kv)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return []string{}
+	}
+	return out
 }
 
 func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *regexp.Regexp, maxResults int) ([]SearchMatch, error) {

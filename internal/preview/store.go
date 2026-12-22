@@ -151,14 +151,20 @@ func NewRedisStore(opts RedisOptions) (*RedisStore, error) {
 
 // Ping verifies connectivity and authentication against the configured Redis/Valkey server.
 func (s *RedisStore) Ping(ctx context.Context) error {
-	conn, r, err := s.openConn(ctx)
+	conn, r, stopCancel, err := s.openConn(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		stopCancel()
+		_ = conn.Close()
+	}()
 
 	val, _, err := s.execCommand(conn, r, "PING")
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("redis PING failed: %w", ctxErr)
+		}
 		return fmt.Errorf("redis PING failed: %w", err)
 	}
 	if !strings.EqualFold(string(val), "PONG") {
@@ -182,11 +188,14 @@ func (s *RedisStore) Put(ctx context.Context, art Artifact, ttl time.Duration) e
 		return err
 	}
 
-	conn, r, err := s.openConn(ctx)
+	conn, r, stopCancel, err := s.openConn(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		stopCancel()
+		_ = conn.Close()
+	}()
 
 	_, _, err = s.execCommandBytes(conn, r,
 		[]byte("SET"),
@@ -196,6 +205,9 @@ func (s *RedisStore) Put(ctx context.Context, art Artifact, ttl time.Duration) e
 		[]byte(strconv.FormatInt(ttlSec, 10)),
 	)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("redis SET failed: %w", ctxErr)
+		}
 		return fmt.Errorf("redis SET failed: %w", err)
 	}
 	return nil
@@ -207,14 +219,20 @@ func (s *RedisStore) Get(ctx context.Context, id string) (Artifact, bool, error)
 		return Artifact{}, false, nil
 	}
 
-	conn, r, err := s.openConn(ctx)
+	conn, r, stopCancel, err := s.openConn(ctx)
 	if err != nil {
 		return Artifact{}, false, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		stopCancel()
+		_ = conn.Close()
+	}()
 
 	raw, found, err := s.execCommand(conn, r, "GET", s.keyPrefix+id)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Artifact{}, false, fmt.Errorf("redis GET failed: %w", ctxErr)
+		}
 		return Artifact{}, false, fmt.Errorf("redis GET failed: %w", err)
 	}
 	if !found {
@@ -234,19 +252,25 @@ func (s *RedisStore) Delete(ctx context.Context, id string) error {
 		return nil
 	}
 
-	conn, r, err := s.openConn(ctx)
+	conn, r, stopCancel, err := s.openConn(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		stopCancel()
+		_ = conn.Close()
+	}()
 
 	if _, _, err := s.execCommand(conn, r, "DEL", s.keyPrefix+id); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("redis DEL failed: %w", ctxErr)
+		}
 		return fmt.Errorf("redis DEL failed: %w", err)
 	}
 	return nil
 }
 
-func (s *RedisStore) openConn(ctx context.Context) (net.Conn, *bufio.Reader, error) {
+func (s *RedisStore) openConn(ctx context.Context) (net.Conn, *bufio.Reader, func(), error) {
 	dialer := &net.Dialer{Timeout: s.dialTimeout}
 	var conn net.Conn
 	var err error
@@ -263,7 +287,7 @@ func (s *RedisStore) openConn(ctx context.Context) (net.Conn, *bufio.Reader, err
 		conn, err = dialer.DialContext(ctx, "tcp", s.addr)
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("dial redis %s: %w", s.addr, err)
+		return nil, nil, nil, fmt.Errorf("dial redis %s: %w", s.addr, err)
 	}
 
 	deadline := time.Now().Add(s.ioTimeout)
@@ -271,6 +295,12 @@ func (s *RedisStore) openConn(ctx context.Context) (net.Conn, *bufio.Reader, err
 		deadline = ctxDeadline
 	}
 	_ = conn.SetDeadline(deadline)
+	//Why: Propagate ctx.Done() cancellation onto the active socket after dial so
+	// canceled requests or server shutdowns abort immediately instead of blocking
+	// up to preview.io_timeout.
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
 
 	r := bufio.NewReaderSize(conn, 32*1024)
 
@@ -282,19 +312,27 @@ func (s *RedisStore) openConn(ctx context.Context) (net.Conn, *bufio.Reader, err
 			_, _, authErr = s.execCommand(conn, r, "AUTH", s.password)
 		}
 		if authErr != nil {
+			stopCancel()
 			_ = conn.Close()
-			return nil, nil, fmt.Errorf("redis AUTH failed: %w", authErr)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, nil, nil, fmt.Errorf("redis AUTH failed: %w", ctxErr)
+			}
+			return nil, nil, nil, fmt.Errorf("redis AUTH failed: %w", authErr)
 		}
 	}
 
 	if s.db != 0 {
 		if _, _, selErr := s.execCommand(conn, r, "SELECT", strconv.Itoa(s.db)); selErr != nil {
+			stopCancel()
 			_ = conn.Close()
-			return nil, nil, fmt.Errorf("redis SELECT %d failed: %w", s.db, selErr)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, nil, nil, fmt.Errorf("redis SELECT %d failed: %w", s.db, ctxErr)
+			}
+			return nil, nil, nil, fmt.Errorf("redis SELECT %d failed: %w", s.db, selErr)
 		}
 	}
 
-	return conn, r, nil
+	return conn, r, func() { stopCancel() }, nil
 }
 
 func (s *RedisStore) execCommand(conn net.Conn, r *bufio.Reader, args ...string) ([]byte, bool, error) {

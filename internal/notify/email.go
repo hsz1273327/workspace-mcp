@@ -255,49 +255,77 @@ func sendSMTPMessage(ctx context.Context, addr, host string, auth smtp.Auth, fro
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
+	//Why: Propagate ctx.Done() cancellation onto the active SMTP socket so shutdown/Drain
+	// aborts in-flight SMTP I/O immediately instead of waiting for the full send_timeout.
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
+
+	wrapErr := func(prefix string, opErr error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("%s: %w", prefix, ctxErr)
+		}
+		return fmt.Errorf("%s: %w", prefix, opErr)
+	}
 
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
 		_ = conn.Close()
-		return fmt.Errorf("create smtp client: %w", err)
+		return wrapErr("create smtp client", err)
 	}
 	defer func() { _ = client.Close() }()
 
 	if !implicitTLS {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("smtp starttls: %w", err)
+		}
 		ok, _ := client.Extension("STARTTLS")
 		if !ok {
 			return errors.New("smtp server does not advertise STARTTLS; refusing plaintext delivery")
 		}
 		if err := client.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("smtp starttls: %w", err)
+			return wrapErr("smtp starttls", err)
 		}
 	}
 
 	if auth != nil {
-		if err := client.Auth(auth); err != nil {
+		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("smtp auth: %w", err)
 		}
-	}
-
-	if err := client.Mail(from); err != nil {
-		return fmt.Errorf("smtp MAIL FROM: %w", err)
-	}
-	for _, rcpt := range to {
-		if err := client.Rcpt(rcpt); err != nil {
-			return fmt.Errorf("smtp RCPT TO %q: %w", rcpt, err)
+		if err := client.Auth(auth); err != nil {
+			return wrapErr("smtp auth", err)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("smtp MAIL FROM: %w", err)
+	}
+	if err := client.Mail(from); err != nil {
+		return wrapErr("smtp MAIL FROM", err)
+	}
+	for _, rcpt := range to {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("smtp RCPT TO %q: %w", rcpt, err)
+		}
+		if err := client.Rcpt(rcpt); err != nil {
+			return wrapErr(fmt.Sprintf("smtp RCPT TO %q", rcpt), err)
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("smtp DATA: %w", err)
+	}
 	w, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("smtp DATA: %w", err)
+		return wrapErr("smtp DATA", err)
 	}
 	if _, err := w.Write(msg); err != nil {
 		_ = w.Close()
-		return fmt.Errorf("smtp write body: %w", err)
+		return wrapErr("smtp write body", err)
 	}
 	if err := w.Close(); err != nil {
-		return fmt.Errorf("smtp close data: %w", err)
+		return wrapErr("smtp close data", err)
 	}
 
 	_ = client.Quit()

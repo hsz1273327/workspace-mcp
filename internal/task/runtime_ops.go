@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -436,14 +437,19 @@ func (w *gcBoundedWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+var dockerPruneBinary = "docker"
+
 func runBoundedDockerPrune(ctx context.Context, timeout time.Duration, maxBytes int, args ...string) (string, error) {
 	pruneCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(pruneCtx, "docker", args...)
+	//Why: Run docker prune via procutil.RunWithContext so timeout/cancellation tears
+	// down the entire process group and bounds stdio pipe draining via WaitDelay,
+	// preventing lingering Docker CLI plugins/children from hanging GC.
+	cmd := exec.Command(dockerPruneBinary, args...)
 	w := &gcBoundedWriter{limit: maxBytes}
 	cmd.Stdout = w
 	cmd.Stderr = w
-	err := cmd.Run()
+	err := procutil.RunWithContext(pruneCtx, cmd)
 	out := strings.TrimSpace(w.buf.String())
 	if w.truncated {
 		out += " ...[truncated]"
