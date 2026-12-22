@@ -177,3 +177,80 @@ func TestCollectReviewTargetFilesAndPrepareShardReview(t *testing.T) {
 		t.Fatalf("expected global ChangeSummary to retain pkg/beta/b.go for cross-module context, got:\n%s", sp.ChangeSummary)
 	}
 }
+
+func TestCollectReviewTargetFiles_SpecialNamesAndUntracked(t *testing.T) {
+	wsRoot := t.TempDir()
+	repo := filepath.Join(wsRoot, "local", "owner", "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	run("init", "-b", "main")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test")
+	write("pkg/base/init.go", "package base\n")
+	run("add", ".")
+	run("commit", "-m", "init")
+
+	write("pkg/café/a.go", "package cafe\n")
+	write("pkg/glob/file[1].go", "package glob\n")
+	run("add", "pkg/café/a.go", "pkg/glob/file[1].go")
+	write("pkg/new/untracked.go", "package newpkg\n")
+
+	eng, err := NewEngine(config.SubagentConfig{Enabled: true, ReviewEnabled: true, Runtime: "direct"}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	ctx := context.Background()
+	diffOpts := ReviewPrepareOptions{Mode: "diff", Project: "local/owner/repo", RepoRoot: repo}
+	prep, err := eng.PrepareReview(ctx, diffOpts)
+	if err != nil {
+		t.Fatalf("PrepareReview(diff): %v", err)
+	}
+	defer prep.Cleanup()
+
+	files, err := eng.CollectReviewTargetFiles(ctx, prep, diffOpts)
+	if err != nil {
+		t.Fatalf("CollectReviewTargetFiles(diff): %v", err)
+	}
+	gotSet := make(map[string]bool, len(files))
+	for _, f := range files {
+		gotSet[f] = true
+	}
+	for _, want := range []string{"pkg/café/a.go", "pkg/glob/file[1].go", "pkg/new/untracked.go"} {
+		if !gotSet[want] {
+			t.Fatalf("expected %q in collected files, got %v", want, files)
+		}
+	}
+
+	pathspecs := buildLiteralShardPathspecs([]string{"pkg/glob/file[1].go", "pkg/café/a.go"}, nil)
+	for i, want := range []string{":(literal)pkg/glob/file[1].go", ":(literal)pkg/café/a.go"} {
+		if pathspecs[i] != want {
+			t.Fatalf("pathspec[%d]: got %q, want %q", i, pathspecs[i], want)
+		}
+	}
+
+	sp := eng.PrepareShardReview(ctx, prep, ReviewShard{Index: 1, Total: 1, Module: "pkg/glob", Files: []string{"pkg/glob/file[1].go"}}, diffOpts)
+	if !strings.Contains(sp.DiffPatch, "pkg/glob/file[1].go") || strings.Contains(sp.DiffPatch, "pkg/café/a.go") {
+		t.Fatalf("expected literal shard diff patch scoped only to pkg/glob/file[1].go, got:\n%s", sp.DiffPatch)
+	}
+}

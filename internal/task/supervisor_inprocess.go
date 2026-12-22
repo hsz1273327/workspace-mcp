@@ -202,7 +202,9 @@ func (m *Manager) watchInProcessBGTask(taskCtx context.Context, bt *bgTask, out 
 	if bt.flushFn != nil {
 		bt.flushFn()
 	}
-	timedOut := errors.Is(taskCtx.Err(), context.DeadlineExceeded) && (runErr != nil || exitCode != 0)
+	//Why: Treat a tripped task deadline as timed out even if the Run callback
+	// swallowed ctx.Err() and returned (0, nil).
+	timedOut := errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 	now := time.Now()
 
 	bt.mu.Lock()
@@ -210,7 +212,7 @@ func (m *Manager) watchInProcessBGTask(taskCtx context.Context, bt *bgTask, out 
 	logPath := bt.info.LogPath
 	bt.mu.Unlock()
 
-	finalStatus := classifyBGTerminalStatus(runErr, exitCode, wasKilled, timedOut)
+	finalStatus := classifyInProcessBGTerminalStatus(runErr, exitCode, wasKilled, timedOut)
 	outputTail, trustedSessionID, renderedSummary := finalizeBGTaskSummary(bt, logPath)
 
 	//Why: Run completion hooks (e.g. review worktree cleanup and repo lock release)
@@ -246,5 +248,23 @@ func (m *Manager) watchInProcessBGTask(taskCtx context.Context, bt *bgTask, out 
 	close(bt.doneCh)
 	if m.router != nil {
 		m.router.TouchDevContainerIfTracked(bt.repoRoot)
+	}
+}
+
+//Why: Unlike *exec.Cmd tasks where Wait() always returns a non-nil error for non-zero
+// exit codes, in-process Run callbacks may return (nonZero, nil) for logical failures
+// (e.g. incomplete sharded reviews) or swallow ctx.Err(). Checking wasKilled/timedOut
+// before exitCode/runErr ensures cancellation, timeout, and failure statuses are never
+// masked as BGStatusCompleted.
+func classifyInProcessBGTerminalStatus(runErr error, exitCode int, wasKilled, timedOut bool) BGStatus {
+	switch {
+	case wasKilled:
+		return BGStatusKilled
+	case timedOut:
+		return BGStatusTimedOut
+	case runErr != nil || exitCode != 0:
+		return BGStatusFailed
+	default:
+		return BGStatusCompleted
 	}
 }

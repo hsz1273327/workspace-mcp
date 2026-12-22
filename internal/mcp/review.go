@@ -443,7 +443,10 @@ func startSerialShardedReview(
 				return 1, err
 			}
 			if verdict == "INCOMPLETE" {
-				return 1, nil
+				if err := taskCtx.Err(); err != nil {
+					return 1, err
+				}
+				return 1, errors.New("sharded review incomplete")
 			}
 			return 0, nil
 		},

@@ -134,7 +134,7 @@ func (e *Engine) CollectReviewTargetFiles(ctx context.Context, prep *PreparedRev
 	pathspecs := buildGitReviewPathspecs(prep.CleanPaths, prep.ExcludePaths)
 
 	if !useDiffScope {
-		args := []string{"ls-files"}
+		args := []string{"ls-files", "-z"}
 		if len(pathspecs) > 0 {
 			args = append(args, "--")
 			args = append(args, pathspecs...)
@@ -143,13 +143,15 @@ func (e *Engine) CollectReviewTargetFiles(ctx context.Context, prep *PreparedRev
 		if err != nil {
 			return nil, fmt.Errorf("list files for sharded review: %w", err)
 		}
-		return splitNonEmptyLines(out), nil
+		files := splitNULNonEmpty(out)
+		sort.Strings(files)
+		return files, nil
 	}
 
 	seen := make(map[string]struct{})
-	addLines := func(raw string) {
-		for _, line := range splitNonEmptyLines(raw) {
-			seen[line] = struct{}{}
+	addNUL := func(raw string) {
+		for _, item := range splitNULNonEmpty(raw) {
+			seen[item] = struct{}{}
 		}
 	}
 
@@ -158,30 +160,40 @@ func (e *Engine) CollectReviewTargetFiles(ctx context.Context, prep *PreparedRev
 		if !prep.Isolated {
 			rangeSpec = prep.ResolvedBase + "...HEAD"
 		}
-		out, err := e.runGitDiffRange(ctx, prep.ReviewWorkDir, opts.Git, rangeSpec, []string{"--name-only"}, pathspecs)
+		out, err := e.runGitDiffRange(ctx, prep.ReviewWorkDir, opts.Git, rangeSpec, []string{"--name-only", "-z"}, pathspecs)
 		if err != nil {
 			return nil, fmt.Errorf("list changed files for sharded diff review: %w", err)
 		}
-		addLines(out)
+		addNUL(out)
 	}
 	if !prep.Isolated {
-		diffArgs := []string{"diff", "--name-only", "HEAD"}
+		diffArgs := []string{"diff", "--name-only", "-z", "HEAD"}
 		if len(pathspecs) > 0 {
 			diffArgs = append(diffArgs, "--")
 			diffArgs = append(diffArgs, pathspecs...)
 		}
 		if out, err := e.runGit(ctx, prep.ReviewWorkDir, opts.Git, diffArgs...); err == nil {
-			addLines(out)
+			addNUL(out)
+		}
+		//Why: collectChangeSummary includes untracked files via git status --short for
+		// non-isolated diff reviews, so shard planning must include them too.
+		untrackedArgs := []string{"ls-files", "--others", "--exclude-standard", "-z"}
+		if len(pathspecs) > 0 {
+			untrackedArgs = append(untrackedArgs, "--")
+			untrackedArgs = append(untrackedArgs, pathspecs...)
+		}
+		if out, err := e.runGit(ctx, prep.ReviewWorkDir, opts.Git, untrackedArgs...); err == nil {
+			addNUL(out)
 		}
 	}
 	if len(seen) == 0 && prep.ResolvedBase == "" {
-		showArgs := []string{"show", "--name-only", "--format=", "-n", "1", "HEAD"}
+		showArgs := []string{"show", "--name-only", "-z", "--format=", "-n", "1", "HEAD"}
 		if len(pathspecs) > 0 {
 			showArgs = append(showArgs, "--")
 			showArgs = append(showArgs, pathspecs...)
 		}
 		if out, err := e.runGit(ctx, prep.ReviewWorkDir, opts.Git, showArgs...); err == nil {
-			addLines(out)
+			addNUL(out)
 		}
 	}
 	files := make([]string, 0, len(seen))
@@ -192,19 +204,32 @@ func (e *Engine) CollectReviewTargetFiles(ctx context.Context, prep *PreparedRev
 	return files, nil
 }
 
-func splitNonEmptyLines(raw string) []string {
-	raw = strings.TrimSpace(raw)
+func splitNULNonEmpty(raw string) []string {
 	if raw == "" {
 		return nil
 	}
-	lines := strings.Split(raw, "\n")
-	out := make([]string, 0, len(lines))
-	for _, l := range lines {
-		if s := strings.TrimSpace(l); s != "" {
-			out = append(out, s)
+	parts := strings.Split(raw, "\x00")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
 		}
 	}
 	return out
+}
+
+//Why: Discovered shard file names are literal repository paths; prefixing each with
+// :(literal) prevents git from interpreting glob chars (*?[) or leading :(...) magic
+// in filenames as pathspec expressions.
+func buildLiteralShardPathspecs(files, excludePaths []string) []string {
+	specs := make([]string, 0, len(files)+len(excludePaths))
+	for _, f := range files {
+		if f != "" {
+			specs = append(specs, ":(literal)"+f)
+		}
+	}
+	specs = append(specs, buildGitReviewPathspecs(nil, excludePaths)...)
+	return specs
 }
 
 // PrepareShardReview builds a shard-scoped PreparedReview sharing base's checkout.
@@ -213,7 +238,7 @@ func splitNonEmptyLines(raw string) []string {
 // unified diff patch strictly to the shard's files.
 func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, shard ReviewShard, opts ReviewPrepareOptions) *PreparedReview {
 	useDiffScope := usesDiffReviewScope(base.Mode, base.BaseRef)
-	shardPathspecs := buildGitReviewPathspecs(shard.Files, base.ExcludePaths)
+	shardPathspecs := buildLiteralShardPathspecs(shard.Files, base.ExcludePaths)
 
 	var summary, diffPatch string
 	if !useDiffScope {

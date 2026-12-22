@@ -3,6 +3,8 @@ package task
 import (
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -83,5 +85,117 @@ func TestStartInProcessBG_KillCancelsContext(t *testing.T) {
 	}
 	if res.Task.Status != BGStatusKilled {
 		t.Fatalf("expected killed status, got %q", res.Task.Status)
+	}
+}
+
+func TestStartInProcessBG_NonZeroExitWithNilErrorFails(t *testing.T) {
+	mgr := NewManager(nil, nil, security.NewOutputProcessor("", 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+	var gotStatus atomic.Value
+	info, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "rev",
+		Project:      "github.com/owner/repo",
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: nonzero exit test",
+		ReadOnly:     true,
+		Run: func(_ context.Context, _ io.Writer) (int, error) {
+			return 1, nil
+		},
+		OnComplete: func(status BGStatus) {
+			gotStatus.Store(status)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG: %v", err)
+	}
+	res, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	if res.Task.Status != BGStatusFailed || res.Task.ExitCode != 1 {
+		t.Fatalf("expected failed/exit=1, got %+v", res.Task)
+	}
+	if s, _ := gotStatus.Load().(BGStatus); s != BGStatusFailed {
+		t.Fatalf("expected OnComplete(failed), got %q", s)
+	}
+}
+
+func TestStartInProcessBG_KillWithNilErrorReportsKilled(t *testing.T) {
+	mgr := NewManager(nil, nil, security.NewOutputProcessor("", 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+	started := make(chan struct{})
+	info, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "rev",
+		Project:      "github.com/owner/repo",
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: kill nil err test",
+		ReadOnly:     true,
+		Run: func(ctx context.Context, _ io.Writer) (int, error) {
+			close(started)
+			<-ctx.Done()
+			return 0, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG: %v", err)
+	}
+	<-started
+	if _, err := mgr.KillBG(info.ID); err != nil {
+		t.Fatalf("KillBG: %v", err)
+	}
+	res, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	if res.Task.Status != BGStatusKilled {
+		t.Fatalf("expected killed status, got %q", res.Task.Status)
+	}
+}
+
+func TestStartInProcessBG_TimeoutWithNilErrorReportsTimedOut(t *testing.T) {
+	mgr := NewManager(nil, nil, security.NewOutputProcessor("", 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+	info, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "rev",
+		Project:      "github.com/owner/repo",
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: timeout nil err test",
+		ReadOnly:     true,
+		Timeout:      120 * time.Millisecond,
+		Run: func(ctx context.Context, _ io.Writer) (int, error) {
+			<-ctx.Done()
+			return 0, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG: %v", err)
+	}
+	res, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	if res.Task.Status != BGStatusTimedOut {
+		t.Fatalf("expected timed_out status, got %q", res.Task.Status)
+	}
+}
+
+func TestStartInProcessBG_PreStartFailureCallsOnComplete(t *testing.T) {
+	blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(nil, nil, security.NewOutputProcessor(blockingFile, 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+	var called atomic.Int32
+	_, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "rev",
+		Project:      "github.com/owner/repo",
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: prestart fail test",
+		ReadOnly:     true,
+		Run:          func(_ context.Context, _ io.Writer) (int, error) { return 0, nil },
+		OnComplete:   func(_ BGStatus) { called.Add(1) },
+	})
+	if err == nil {
+		t.Fatal("expected StartInProcessBG to fail when log dir is a regular file")
+	}
+	if called.Load() != 1 {
+		t.Fatalf("expected OnComplete called once on pre-start failure, got %d", called.Load())
 	}
 }
