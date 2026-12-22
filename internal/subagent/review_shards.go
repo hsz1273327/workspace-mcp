@@ -264,14 +264,27 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 		summary = base.ChangeSummary
 	}
 
-	focus := fmt.Sprintf("[Shard %d/%d: module=%s] Review only the files listed in this shard; use the global summary/read-only tools strictly for cross-module contract verification.", shard.Index, shard.Total, shard.Module)
+	scopeHint := "Review only the files listed in this shard; use the global summary/read-only tools strictly for cross-module contract verification."
+	if shard.Module == "." {
+		scopeHint = "Review only the root-level files listed in this shard (do not descend into subdirectories covered by other module shards); use the global summary/read-only tools strictly for cross-module contract verification."
+	}
+	focus := fmt.Sprintf("[Shard %d/%d: module=%s] %s", shard.Index, shard.Total, shard.Module, scopeHint)
 	if base.Focus != "" {
 		focus = base.Focus + " | " + focus
 	}
 
 	promptPaths := shard.Files
 	if len(strings.Join(shard.Files, ", ")) > maxChangeSummaryBytes {
-		promptPaths = []string{shard.Module}
+		if shard.Module != "" && shard.Module != "." {
+			promptPaths = []string{shard.Module}
+		} else {
+			//Why: Never fall back to "." for the root shard because "Restricted Paths: ."
+			// paired with full-repository scope weakens per-shard confinement.
+			promptPaths = boundShardPromptPaths(shard.Files, maxChangeSummaryBytes)
+			if omitted := len(shard.Files) - len(promptPaths); omitted > 0 {
+				focus += fmt.Sprintf(" (%d of %d root files listed in Restricted Paths due to prompt budget)", len(promptPaths), len(shard.Files))
+			}
+		}
 	}
 	prompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:              base.Mode,
@@ -304,18 +317,50 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 	}
 }
 
-//Why: Bound full-mode shard inventories to maxChangeSummaryBytes so large modules
-// cannot inflate the prompt and defeat the per-shard memory ceiling.
+//Why: Bound root-shard Restricted Paths to maxBytes without ever degrading to ".".
+func boundShardPromptPaths(files []string, maxBytes int) []string {
+	if maxBytes <= 0 || len(files) == 0 {
+		return files
+	}
+	out := make([]string, 0, len(files))
+	total := 0
+	for _, f := range files {
+		add := len(f)
+		if len(out) > 0 {
+			add += 2 // ", "
+		}
+		if total+add > maxBytes {
+			break
+		}
+		out = append(out, f)
+		total += add
+	}
+	return out
+}
+
+//Why: Bound full-mode shard inventories strictly within maxBytes (accounting for the
+// first path and the omission marker) so large modules cannot inflate the prompt.
 func formatBoundedShardFileList(files []string, maxBytes int) string {
 	if maxBytes <= 0 || len(files) == 0 {
 		return strings.Join(files, "\n")
 	}
+	full := strings.Join(files, "\n")
+	if len(full) <= maxBytes {
+		return full
+	}
 	var b strings.Builder
 	included := 0
-	for _, f := range files {
-		lineLen := len(f) + 1
-		if included > 0 && b.Len()+lineLen > maxBytes {
-			fmt.Fprintf(&b, "\n... (%d more files omitted; use read-only tools to enumerate module contents)", len(files)-included)
+	for i, f := range files {
+		remaining := len(files) - (i + 1)
+		markerLen := 0
+		if remaining > 0 {
+			markerLen = len(fmt.Sprintf("\n... (%d more files omitted; use read-only tools to enumerate module contents)", remaining))
+		}
+		sepLen := 0
+		if included > 0 {
+			sepLen = 1
+		}
+		if b.Len()+sepLen+len(f)+markerLen > maxBytes {
 			break
 		}
 		if included > 0 {
@@ -324,13 +369,28 @@ func formatBoundedShardFileList(files []string, maxBytes int) string {
 		b.WriteString(f)
 		included++
 	}
+	if omitted := len(files) - included; omitted > 0 {
+		marker := fmt.Sprintf("... (%d more files omitted; use read-only tools to enumerate module contents)", omitted)
+		if included > 0 {
+			b.WriteByte('\n')
+			b.WriteString(marker)
+		} else if len(marker) <= maxBytes {
+			b.WriteString(marker)
+		} else {
+			b.WriteString(marker[:maxBytes])
+		}
+	}
 	return b.String()
 }
 
+func isVerdictTokenByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
 // ParseReviewVerdict extracts APPROVE, REQUEST_CHANGES, COMMENT, or INCOMPLETE from review output.
-//Why: Extract exact verdict tokens after the "Verdict" label and apply conservative
-// precedence (REQUEST_CHANGES > COMMENT > APPROVE > INCOMPLETE) so prose such as
-// "**Verdict**: `COMMENT` — will approve after fix" is never misclassified as APPROVE.
+//Why: Anchor strictly to the immediate verdict token following the standalone "Verdict"
+// label so trailing prose (e.g. "**Verdict**: `APPROVE` — left a comment" or
+// "**Verdict**: `INCOMPLETE` — cannot approve") cannot contaminate or flip the verdict.
 func ParseReviewVerdict(text string) string {
 	for _, line := range strings.Split(text, "\n") {
 		upper := strings.ToUpper(strings.TrimSpace(line))
@@ -338,43 +398,46 @@ func ParseReviewVerdict(text string) string {
 		if idx < 0 {
 			continue
 		}
-		after := upper[idx+len("VERDICT"):]
-		tokens := strings.FieldsFunc(after, func(r rune) bool {
-			return (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_'
-		})
-		var hasReqChanges, hasComment, hasApprove, hasIncomplete bool
-		for _, tok := range tokens {
-			switch tok {
-			case "REQUEST_CHANGES":
-				hasReqChanges = true
-			case "COMMENT":
-				hasComment = true
-			case "APPROVE":
-				hasApprove = true
-			case "INCOMPLETE":
-				hasIncomplete = true
-			}
+		if idx > 0 && isVerdictTokenByte(upper[idx-1]) {
+			continue
 		}
-		switch {
-		case hasReqChanges:
+		endIdx := idx + len("VERDICT")
+		if endIdx < len(upper) && isVerdictTokenByte(upper[endIdx]) {
+			continue
+		}
+		after := upper[endIdx:]
+		start := 0
+		for start < len(after) && !isVerdictTokenByte(after[start]) {
+			start++
+		}
+		if start >= len(after) {
+			continue
+		}
+		end := start
+		for end < len(after) && isVerdictTokenByte(after[end]) {
+			end++
+		}
+		switch after[start:end] {
+		case "REQUEST_CHANGES":
 			return "REQUEST_CHANGES"
-		case hasComment:
-			return "COMMENT"
-		case hasApprove:
-			return "APPROVE"
-		case hasIncomplete:
+		case "INCOMPLETE":
 			return "INCOMPLETE"
+		case "COMMENT":
+			return "COMMENT"
+		case "APPROVE":
+			return "APPROVE"
 		}
 	}
 	return "UNKNOWN"
 }
 
-// HasIncompleteReviewShards reports whether any shard failed, timed out, or exited non-zero.
+// HasIncompleteReviewShards reports whether any shard failed, timed out, exited non-zero,
+// or explicitly reported an INCOMPLETE verdict.
 //Why: AggregateReviewVerdict intentionally displays REQUEST_CHANGES ahead of INCOMPLETE,
-// but task exit status must still reflect incomplete shard coverage.
+// and a shard exiting 0 with an explicit INCOMPLETE verdict must still fail the parent task.
 func HasIncompleteReviewShards(outcomes []ReviewShardOutcome) bool {
 	for _, o := range outcomes {
-		if o.Status != "completed" || o.TimedOut || o.ExitCode != 0 {
+		if o.Status != "completed" || o.TimedOut || o.ExitCode != 0 || strings.EqualFold(o.Verdict, "INCOMPLETE") {
 			return true
 		}
 	}
@@ -382,7 +445,7 @@ func HasIncompleteReviewShards(outcomes []ReviewShardOutcome) bool {
 }
 
 // AggregateReviewVerdict computes the overall verdict across shard outcomes.
-// Precedence: REQUEST_CHANGES > INCOMPLETE (failed/timed out) > COMMENT > APPROVE.
+// Precedence: REQUEST_CHANGES > INCOMPLETE (failed/timed out/explicit INCOMPLETE) > COMMENT > APPROVE.
 func AggregateReviewVerdict(outcomes []ReviewShardOutcome) string {
 	if len(outcomes) == 0 {
 		return "COMMENT"
@@ -390,12 +453,12 @@ func AggregateReviewVerdict(outcomes []ReviewShardOutcome) string {
 	hasIncomplete := false
 	hasComment := false
 	for _, o := range outcomes {
-		if o.Verdict == "REQUEST_CHANGES" {
+		if strings.EqualFold(o.Verdict, "REQUEST_CHANGES") {
 			return "REQUEST_CHANGES"
 		}
-		if o.Status != "completed" || o.TimedOut || o.ExitCode != 0 {
+		if o.Status != "completed" || o.TimedOut || o.ExitCode != 0 || strings.EqualFold(o.Verdict, "INCOMPLETE") {
 			hasIncomplete = true
-		} else if o.Verdict == "COMMENT" || o.Verdict == "UNKNOWN" {
+		} else if strings.EqualFold(o.Verdict, "COMMENT") || strings.EqualFold(o.Verdict, "UNKNOWN") || strings.TrimSpace(o.Verdict) == "" {
 			hasComment = true
 		}
 	}

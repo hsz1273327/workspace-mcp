@@ -831,4 +831,132 @@ func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
 			t.Fatalf("expected released=true and REQUEST_CHANGES verdict, released=%v output=%s", released, res.Output)
 		}
 	})
+
+	t.Run("explicit_incomplete_verdict_exits_0_still_fails_task", func(t *testing.T) {
+		script := "#!/bin/sh\npayload=$(cat)\nif printf '%s' \"$payload\" | grep -q 'module=pkg/alpha'; then\n  printf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"**Verdict**: `APPROVE`\"}],\"stopReason\":\"stop\"}}\\n'\nelse\n  printf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"**Verdict**: `INCOMPLETE` — cannot approve\"}],\"stopReason\":\"stop\"}}\\n'\nfi\n"
+		deps, _, base, shards, prepOpts := setupMultiModuleRepo(t, script)
+		var released bool
+		info, err := startSerialShardedReview(deps, base, prepOpts, shards, func() { released = true }, "serial explicit incomplete", "", "", 10*time.Second)
+		if err != nil {
+			base.Cleanup()
+			t.Fatalf("startSerialShardedReview: %v", err)
+		}
+		res, err := deps.Tasks.WaitBG(context.Background(), info.ID, 0, 16384, 15*time.Second)
+		if err != nil {
+			t.Fatalf("WaitBG: %v", err)
+		}
+		if res.Task.Status != task.BGStatusFailed || res.Task.ExitCode != 1 {
+			t.Fatalf("expected failed/1 for explicit INCOMPLETE shard verdict, got %+v\noutput=%s", res.Task, res.Output)
+		}
+		if !released || !strings.Contains(res.Output, "**Verdict**: `INCOMPLETE`") {
+			t.Fatalf("expected released=true and INCOMPLETE aggregated verdict, released=%v output=%s", released, res.Output)
+		}
+	})
+}
+
+func TestReviewCodeMCPTool_SerialModulesEndToEnd(t *testing.T) {
+	deps, wsRoot := setupReviewTestDeps(t, false)
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	srv, err := NewServer(deps)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t1, t2 := sdkmcp.NewInMemoryTransports()
+	ctx := context.Background()
+	srvSess, err := srv.Connect(ctx, t1, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = srvSess.Close() }()
+	cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-serial", Version: "1.0"}, nil)
+	cliSess, err := cli.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = cliSess.Close() }()
+
+	// Single-module repo with serial_modules=true falls back to standard single background review.
+	singleRes, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: security.ToolReviewCode,
+		Arguments: map[string]any{
+			"project":        "github.com/acme/demo",
+			"mode":           "full",
+			"serial_modules": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(single-shard serial_modules): %v", err)
+	}
+	var singlePayload map[string]any
+	if err := json.Unmarshal([]byte(singleRes.Content[0].(*sdkmcp.TextContent).Text), &singlePayload); err != nil {
+		t.Fatalf("unmarshal single payload: %v", err)
+	}
+	if sc, _ := singlePayload["shard_count"].(float64); sc != 1 {
+		t.Fatalf("expected single-shard fallback shard_count=1, got %+v", singlePayload)
+	}
+	singleTaskID, _ := singlePayload["task_id"].(string)
+	waitSingle, err := deps.Tasks.WaitBG(ctx, singleTaskID, 0, 16384, 15*time.Second)
+	if err != nil || waitSingle.Task.Status != task.BGStatusCompleted || strings.Contains(waitSingle.Task.Command, "[serial ") {
+		t.Fatalf("expected single-shard fallback to standard background review, err=%v res=%+v", err, waitSingle)
+	}
+
+	// Add two distinct modules so serial_modules=true fans out into >=2 shards.
+	for rel, content := range map[string]string{
+		"pkg/alpha/a.go": "package alpha\n",
+		"pkg/beta/b.go":  "package beta\n",
+	} {
+		full := filepath.Join(repoRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "add multi-module files")
+
+	multiRes, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: security.ToolReviewCode,
+		Arguments: map[string]any{
+			"project":        "github.com/acme/demo",
+			"mode":           "full",
+			"serial_modules": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(multi-shard serial_modules): %v", err)
+	}
+	var multiPayload map[string]any
+	if err := json.Unmarshal([]byte(multiRes.Content[0].(*sdkmcp.TextContent).Text), &multiPayload); err != nil {
+		t.Fatalf("unmarshal multi payload: %v", err)
+	}
+	if sm, _ := multiPayload["serial_modules"].(bool); !sm {
+		t.Fatalf("expected serial_modules=true, got %+v", multiPayload)
+	}
+	if sc, _ := multiPayload["shard_count"].(float64); sc < 2 {
+		t.Fatalf("expected shard_count>=2, got %+v", multiPayload)
+	}
+	multiTaskID, _ := multiPayload["task_id"].(string)
+	waitRes, err := deps.Tasks.WaitBG(ctx, multiTaskID, 0, 16384, 15*time.Second)
+	if err != nil || waitRes.Task.Status != task.BGStatusCompleted || waitRes.Task.ExitCode != 0 {
+		t.Fatalf("multi-shard review failed: err=%v res=%+v", err, waitRes)
+	}
+	if !strings.Contains(waitRes.Output, "**Verdict**: `APPROVE`") || !strings.Contains(waitRes.Output, "Shard 1/") {
+		t.Fatalf("expected aggregated APPROVE report, got:\n%s", waitRes.Output)
+	}
 }

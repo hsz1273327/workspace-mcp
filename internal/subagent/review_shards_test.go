@@ -2,6 +2,7 @@ package subagent
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -89,12 +90,25 @@ func TestAggregateReviewVerdictAndReport(t *testing.T) {
 	if got := ParseReviewVerdict("**Verdict**: `COMMENT` — minor nits, will approve after fix"); got != "COMMENT" {
 		t.Fatalf("expected COMMENT (not APPROVE), got %q", got)
 	}
+	if got := ParseReviewVerdict("**Verdict**: `APPROVE` — left a comment"); got != "APPROVE" {
+		t.Fatalf("expected APPROVE (not COMMENT), got %q", got)
+	}
+	if got := ParseReviewVerdict("**Verdict**: `INCOMPLETE` — cannot approve"); got != "INCOMPLETE" {
+		t.Fatalf("expected INCOMPLETE (not APPROVE), got %q", got)
+	}
+	if got := ParseReviewVerdict("**Verdict**: `REQUEST_CHANGES` — would approve once fixed"); got != "REQUEST_CHANGES" {
+		t.Fatalf("expected REQUEST_CHANGES, got %q", got)
+	}
+	if got := ParseReviewVerdict("The verdict from the earlier pass was unclear.\n- **Verdict**: `APPROVE`"); got != "APPROVE" {
+		t.Fatalf("expected APPROVE from actual verdict line, got %q", got)
+	}
 	if got := ParseReviewVerdict("**Verdict**: `INCOMPLETE`"); got != "INCOMPLETE" {
 		t.Fatalf("expected INCOMPLETE, got %q", got)
 	}
 
 	approve := ReviewShardOutcome{Shard: ReviewShard{Index: 1, Total: 2, Module: "a", Files: []string{"a/1.go"}}, Status: "completed", Verdict: "APPROVE"}
 	comment := ReviewShardOutcome{Shard: ReviewShard{Index: 2, Total: 2, Module: "b", Files: []string{"b/1.go"}}, Status: "completed", Verdict: "COMMENT"}
+	explicitIncomplete := ReviewShardOutcome{Shard: ReviewShard{Index: 2, Total: 2, Module: "b", Files: []string{"b/1.go"}}, Status: "completed", ExitCode: 0, Verdict: "INCOMPLETE"}
 	failed := ReviewShardOutcome{Shard: ReviewShard{Index: 2, Total: 2, Module: "b", Files: []string{"b/1.go"}}, Status: "timed_out", Verdict: "UNKNOWN", TimedOut: true, ExitCode: -1, ErrorMessage: "deadline exceeded"}
 	reqChanges := ReviewShardOutcome{Shard: ReviewShard{Index: 2, Total: 2, Module: "b", Files: []string{"b/1.go"}}, Status: "completed", Verdict: "REQUEST_CHANGES", FinalText: "**Verdict**: `REQUEST_CHANGES`"}
 
@@ -107,18 +121,45 @@ func TestAggregateReviewVerdictAndReport(t *testing.T) {
 	if got := AggregateReviewVerdict([]ReviewShardOutcome{approve, failed}); got != "INCOMPLETE" {
 		t.Fatalf("expected INCOMPLETE, got %q", got)
 	}
+	if got := AggregateReviewVerdict([]ReviewShardOutcome{explicitIncomplete}); got != "INCOMPLETE" {
+		t.Fatalf("expected all-INCOMPLETE to return INCOMPLETE, got %q", got)
+	}
+	if got := AggregateReviewVerdict([]ReviewShardOutcome{approve, explicitIncomplete}); got != "INCOMPLETE" {
+		t.Fatalf("expected mixed APPROVE/INCOMPLETE to return INCOMPLETE, got %q", got)
+	}
+	if got := AggregateReviewVerdict([]ReviewShardOutcome{comment, explicitIncomplete}); got != "INCOMPLETE" {
+		t.Fatalf("expected mixed COMMENT/INCOMPLETE to return INCOMPLETE, got %q", got)
+	}
+	if got := AggregateReviewVerdict([]ReviewShardOutcome{explicitIncomplete, reqChanges}); got != "REQUEST_CHANGES" {
+		t.Fatalf("expected REQUEST_CHANGES ahead of explicit INCOMPLETE, got %q", got)
+	}
 	if got := AggregateReviewVerdict([]ReviewShardOutcome{failed, reqChanges}); got != "REQUEST_CHANGES" {
 		t.Fatalf("expected REQUEST_CHANGES to take precedence, got %q", got)
 	}
 	if !HasIncompleteReviewShards([]ReviewShardOutcome{failed, reqChanges}) {
 		t.Fatal("expected HasIncompleteReviewShards to report true when a shard timed out")
 	}
+	if !HasIncompleteReviewShards([]ReviewShardOutcome{approve, explicitIncomplete}) {
+		t.Fatal("expected HasIncompleteReviewShards to report true for explicit INCOMPLETE verdict")
+	}
+	if !HasIncompleteReviewShards([]ReviewShardOutcome{explicitIncomplete, reqChanges}) {
+		t.Fatal("expected HasIncompleteReviewShards to report true for explicit INCOMPLETE alongside REQUEST_CHANGES")
+	}
 	if HasIncompleteReviewShards([]ReviewShardOutcome{approve, comment}) {
 		t.Fatal("expected HasIncompleteReviewShards to report false when all shards completed")
 	}
-	bounded := formatBoundedShardFileList([]string{"pkg/a/file1.go", "pkg/a/file2.go", "pkg/a/file3.go"}, 32)
-	if !strings.Contains(bounded, "more files omitted") {
-		t.Fatalf("expected bounded shard file list truncation marker, got %q", bounded)
+	longList := []string{
+		"pkg/a/file01.go", "pkg/a/file02.go", "pkg/a/file03.go", "pkg/a/file04.go",
+		"pkg/a/file05.go", "pkg/a/file06.go", "pkg/a/file07.go", "pkg/a/file08.go",
+	}
+	for _, capBytes := range []int{32, 95, 110} {
+		bounded := formatBoundedShardFileList(longList, capBytes)
+		if len(bounded) > capBytes {
+			t.Fatalf("formatBoundedShardFileList exceeded maxBytes=%d: len=%d got=%q", capBytes, len(bounded), bounded)
+		}
+		if capBytes >= 80 && !strings.Contains(bounded, "more files omitted") {
+			t.Fatalf("expected bounded shard file list truncation marker for maxBytes=%d, got %q", capBytes, bounded)
+		}
 	}
 
 	report := FormatShardedReviewReport("REQUEST_CHANGES", []ReviewShardOutcome{approve, reqChanges})
@@ -126,6 +167,31 @@ func TestAggregateReviewVerdictAndReport(t *testing.T) {
 		if !strings.Contains(report, want) {
 			t.Fatalf("report missing %q:\n%s", want, report)
 		}
+	}
+}
+
+func TestPrepareShardReview_LargeRootShardDoesNotEmitDotPath(t *testing.T) {
+	eng, err := NewEngine(config.SubagentConfig{Enabled: true, ReviewEnabled: true, Runtime: "direct"}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	rootFiles := make([]string, 0, 1200)
+	for i := 0; i < 1200; i++ {
+		rootFiles = append(rootFiles, fmt.Sprintf("root_file_%04d_padding_name.go", i))
+	}
+	base := &PreparedReview{
+		Mode:          ReviewModeFull,
+		Project:       "local/owner/repo",
+		RepoRoot:      "/tmp/repo",
+		ReviewWorkDir: "/tmp/repo",
+	}
+	shard := ReviewShard{Index: 1, Total: 2, Module: ".", Files: rootFiles}
+	sp := eng.PrepareShardReview(context.Background(), base, shard, ReviewPrepareOptions{Mode: "full"})
+	if strings.Contains(sp.Prompt, "Restricted Paths: .\n") {
+		t.Fatalf("expected root shard prompt not to degrade to Restricted Paths: ., got:\n%s", sp.Prompt)
+	}
+	if !strings.Contains(sp.Prompt, "root-level files listed in this shard") || !strings.Contains(sp.Prompt, "root_file_0000_padding_name.go") {
+		t.Fatalf("expected bounded root shard confinement wording and sample file, got:\n%s", sp.Prompt)
 	}
 }
 
