@@ -71,6 +71,8 @@ func (c *ControlCredentials) isTrustedGlobalHost(full, hostOnly string) bool {
 	if _, ok := builtinCloneHosts[hostOnly]; ok {
 		return true
 	}
+	c.allowedHostsMu.RLock()
+	defer c.allowedHostsMu.RUnlock()
 	if c.allowedHosts != nil {
 		if _, ok := c.allowedHosts[full]; ok {
 			return true
@@ -83,8 +85,13 @@ func (c *ControlCredentials) isTrustedGlobalHost(full, hostOnly string) bool {
 }
 
 func (c *ControlCredentials) addAllowedHost(raw string) {
-	if c == nil || c.allowedHosts == nil {
+	if c == nil {
 		return
+	}
+	c.allowedHostsMu.Lock()
+	defer c.allowedHostsMu.Unlock()
+	if c.allowedHosts == nil {
+		c.allowedHosts = newCloneHostSet(false)
 	}
 	addCloneHostVariants(c.allowedHosts, raw)
 }

@@ -295,8 +295,11 @@ func writeAtomicInParentRoot(parentRoot *os.Root, baseName string, data []byte, 
 		if err := parentRoot.Link(tmpName, baseName); err != nil {
 			return fmt.Errorf("link new file %q into place: %w", baseName, err)
 		}
-		_ = parentRoot.Remove(tmpName)
-		cleanupTmp = false
+		//Why: Only disarm deferred cleanup when immediate unlink succeeds so a transient
+		// remove error still gets one retry in defer instead of leaking tmpName.
+		if parentRoot.Remove(tmpName) == nil {
+			cleanupTmp = false
+		}
 		return nil
 	}
 	if info, err := parentRoot.Lstat(baseName); err == nil {

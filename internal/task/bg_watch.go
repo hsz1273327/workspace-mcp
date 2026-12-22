@@ -621,7 +621,9 @@ func (m *Manager) CleanExpiredLogs(now time.Time) int {
 			continue
 		}
 		if info.ModTime().Before(cutoff) {
-			if rmErr := os.Remove(fullPath); rmErr == nil {
+			//Why: Match runtime_ops_gc.go by using RemoveTaskLogNoFollow so expired log
+			// cleanup refuses symlink swaps between ReadDir/Info and unlink.
+			if rmErr := security.RemoveTaskLogNoFollow(fullPath); rmErr == nil {
 				removed++
 			}
 		}

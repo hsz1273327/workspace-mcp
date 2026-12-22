@@ -60,6 +60,7 @@ type ControlCredentials struct {
 	httpsCreds      []gitHTTPSCred
 	insecureGitURLs []string
 	insecureHosts   []string
+	allowedHostsMu  sync.RWMutex
 	allowedHosts    map[string]struct{}
 	askpassPath     string
 
@@ -458,9 +459,11 @@ func (c *ControlCredentials) AllowedGitHosts() []string {
 	if c == nil {
 		return out
 	}
+	c.allowedHostsMu.RLock()
 	for host := range c.allowedHosts {
 		out = append(out, host)
 	}
+	c.allowedHostsMu.RUnlock()
 	sort.Strings(out)
 	return out
 }
@@ -480,6 +483,10 @@ func (c *ControlCredentials) AddAllowedHosts(hosts ...string) {
 	if c == nil {
 		return
 	}
+	//Why: SetCredentials and SetAllowedCloneHosts invoke AddAllowedHosts outside Manager.mu,
+	// so allowedHosts must be synchronized against concurrent git command preparation readers.
+	c.allowedHostsMu.Lock()
+	defer c.allowedHostsMu.Unlock()
 	if c.allowedHosts == nil {
 		c.allowedHosts = newCloneHostSet(false)
 	}

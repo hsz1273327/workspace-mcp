@@ -215,7 +215,9 @@ func (h *tasksUIHandler) withAuth(isHTML bool, next func(http.ResponseWriter, *h
 				authenticated := false
 				h.deps.Auth.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r2 *http.Request) {
 					authenticated = true
-					next(w, r2, security.OAuthClientIDFromContext(r2.Context()), false)
+					//Why: Derive Bearer status from the authenticated context (matching the JSON branch)
+					// instead of hardcoding false, in case auth.mode=both accepted a Bearer credential.
+					next(w, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
 				})).ServeHTTP(newDiscardResponseWriter(), r)
 				if authenticated {
 					return
