@@ -122,12 +122,13 @@ const MaxJSONEscapeDecodeDepth = 4
 // JSONEscapeStreamOverlapFactor is the per-byte expansion multiplier used by
 // streaming redactors to size their cross-chunk overlap buffer for multi-layer
 // JSON-escaped secrets.
-//Why: An overlap window must cover the maximum decodable expansion within
-// MaxJSONEscapeDecodeDepth (k=4). Backslash-doubled \uXXXX escaping expands each
-// ASCII byte to 2^(k-1)+5 bytes (k=4: 13), while \u005c-chain escaping expands
-// each byte to 5k+1 bytes (k=3: 16, k=4: 21) and is fully decoded by the depth-4
-// cap. Retaining max(2^(k-1)+5, 5k+1) (= 21 at k=4) protects both forms across
-// chunk boundaries; rare recursive \u00XX-of-escape-syntax encodings (theoretical
+//Why: An overlap window must cover the maximum expansion across the supported
+// backslash-doubled and \u005c-chain families within MaxJSONEscapeDecodeDepth
+// (k=4). Backslash-doubled \uXXXX escaping expands each ASCII byte to 2^(k-1)+5
+// bytes (k=4: 13), while \u005c-chain escaping expands each byte to 5k+1 bytes
+// (k=3: 16, k=4: 21) and is fully decoded by the depth-4 cap. Retaining
+// max(2^(k-1)+5, 5k+1) (= 21 at k=4) protects both forms across chunk boundaries;
+// rare recursive \u00XX-of-escape-syntax encodings (theoretical
 // 6^k = 1296x at k=4) are intentionally excluded from the streaming-overlap
 // guarantee to avoid excessive streaming holdback.
 const JSONEscapeStreamOverlapFactor = max((1<<(MaxJSONEscapeDecodeDepth-1))+5, 5*MaxJSONEscapeDecodeDepth+1)
