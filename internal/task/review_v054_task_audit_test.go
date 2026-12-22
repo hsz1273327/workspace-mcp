@@ -1,0 +1,195 @@
+package task
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+func initAuditGitRepo(t *testing.T) (string, string) {
+	t.Helper()
+	ws := t.TempDir()
+	repo := filepath.Join(ws, "github.com", "owner", "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "master")
+	return ws, repo
+}
+
+func newAuditManager(t *testing.T, ws string) *Manager {
+	t.Helper()
+	guard, err := security.NewPathGuard(ws, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(guard, nil, security.NewOutputProcessor(t.TempDir(), 4096, nil), Limits{})
+	m.controlPolicy.gitCommitPolicy = GitCommitPolicy{
+			Enabled:             true,
+			PublicSurfaceGlobs:  []string{"internal/mcp/**"},
+			DocGlobs:            []string{"README.md", "README.zh-CN.md"},
+			DocsReviewedTrailer: "Docs-Reviewed",
+	}
+	return m
+}
+
+func TestVerifyCheckpointEvidenceDocs_RootCommitAndMergeCommit(t *testing.T) {
+	ws, repo := initAuditGitRepo(t)
+	m := newAuditManager(t, ws)
+
+	if err := os.MkdirAll(filepath.Join(repo, "internal", "mcp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "internal", "mcp", "server.go"), []byte("package mcp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	run("add", ".")
+	run("commit", "-m", "root commit touching public surface without docs")
+
+	_, _, err := m.verifyCheckpointEvidence(context.Background(), "github.com/owner/repo", repo, repo, "docs", "", "", "")
+	if err == nil {
+		t.Fatal("expected root commit docs checkpoint without docs/trailer to fail closed")
+	}
+
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "README.md")
+	run("commit", "-m", "add readme")
+	run("checkout", "-b", "topic")
+	if err := os.WriteFile(filepath.Join(repo, "internal", "mcp", "tool.go"), []byte("package mcp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "add tool")
+	run("checkout", "master")
+	if err := os.WriteFile(filepath.Join(repo, "notes.txt"), []byte("note\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "notes.txt")
+	run("commit", "-m", "add note")
+	run("merge", "--no-ff", "topic", "-m", "merge topic")
+
+	_, _, err = m.verifyCheckpointEvidence(context.Background(), "github.com/owner/repo", repo, repo, "docs", "", "", "")
+	if err == nil {
+		t.Fatal("expected merge commit docs checkpoint with public-surface changes and no docs/trailer to fail closed")
+	}
+}
+
+func TestVerifyCheckpointEvidenceDocs_StagedDoesNotMaskUnstagedOrUntracked(t *testing.T) {
+	ws, repo := initAuditGitRepo(t)
+	m := newAuditManager(t, ws)
+
+	if err := os.WriteFile(filepath.Join(repo, "notes.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	run("add", "notes.txt")
+	run("commit", "-m", "base")
+
+	if err := os.WriteFile(filepath.Join(repo, "notes.txt"), []byte("updated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "notes.txt")
+	if err := os.MkdirAll(filepath.Join(repo, "internal", "mcp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "internal", "mcp", "new_tool.go"), []byte("package mcp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := m.verifyCheckpointEvidence(context.Background(), "github.com/owner/repo", repo, repo, "docs", "", "", "")
+	if err == nil {
+		t.Fatal("expected staged non-public edit not to mask untracked public-surface file")
+	}
+}
+
+func TestBuildGitBranchWorktreeArgs_ResetPathsValidation(t *testing.T) {
+	repo := t.TempDir()
+	for _, badMode := range []string{"hard", "soft"} {
+		_, _, err := buildGitBranchWorktreeArgs("reset", repo, GitWorkflowRequest{
+			Action:    "reset",
+			ResetMode: badMode,
+			Paths:     []string{"README.md"},
+		})
+		if err == nil {
+			t.Fatalf("expected reset with paths and reset_mode=%q to be rejected", badMode)
+		}
+	}
+	args, _, err := buildGitBranchWorktreeArgs("reset", repo, GitWorkflowRequest{
+		Action: "reset",
+		Ref:    "HEAD~1",
+		Paths:  []string{"README.md"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := strings.Join(args, " ")
+	if got != "reset HEAD~1 -- README.md" {
+		t.Fatalf("expected 'reset HEAD~1 -- README.md', got %q", got)
+	}
+}
+
+func TestWorkflowCreateIssue_DryRunRejectsGiteaLabelComma(t *testing.T) {
+	ws, repo := initAuditGitRepo(t)
+	m := newAuditManager(t, ws)
+
+	_, err := m.workflowCreateIssue(context.Background(), "git.example.com/owner/repo", repo, repo, ForgePlatformGitea, ForgeWorkflowRequest{
+		Action:      "create_issue",
+		Title:       "Test",
+		Background:  "bg",
+		Scope:       "scope",
+		Checkpoints: []WorkflowCheckpointInput{{Kind: "dev", Text: "do work"}},
+		Labels:      []string{"bug,urgent"},
+		DryRun:      true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "','") {
+		t.Fatalf("expected dry_run on Gitea to reject comma in label, got err=%v", err)
+	}
+}

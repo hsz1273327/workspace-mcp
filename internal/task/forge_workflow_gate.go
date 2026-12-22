@@ -570,49 +570,54 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			DocsReviewedTrailer:    eff.docsReviewedTrailer,
 			Projects:               nil,
 		}
+		//Why: Evaluate staged, unstaged/untracked, and HEAD layers without letting a
+		// non-public staged edit mask unstaged or untracked public-surface changes.
 		if len(staged) > 0 {
 			if err := m.evaluateGitCommitPolicyWithOverride(ctx, repoRoot, resolvedDir, project, []string{"commit", "-m", "docs check"}, cmdEnv, tmpPolicy); err != nil {
 				return "", "", err
 			}
-		} else {
-			// When nothing is staged, still verify unstaged working-tree edits or HEAD commit doc parity.
-			files, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
-			if modErr != nil {
-				return "", "", fmt.Errorf("inspect modified files for docs check: %w", modErr)
+		}
+		modified, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
+		if modErr != nil {
+			return "", "", fmt.Errorf("inspect modified files for docs check: %w", modErr)
+		}
+		untracked, untrackedErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"ls-files", "--others", "--exclude-standard", "-z"})
+		if untrackedErr != nil {
+			return "", "", fmt.Errorf("inspect untracked files for docs check: %w", untrackedErr)
+		}
+		worktreeFiles := mergeUniqueSorted(modified, untracked)
+		if len(worktreeFiles) > 0 {
+			if docsErr := checkBilingualDocsOnFiles(repoRoot, worktreeFiles, tmpPolicy, project); docsErr != nil {
+				return "", "", docsErr
 			}
-			fromHead := false
-			if len(files) == 0 {
-				var headErr error
-				files, headErr = gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
-				if headErr != nil {
-					return "", "", fmt.Errorf("inspect HEAD files for docs check: %w", headErr)
-				}
-				fromHead = true
+			//Why: Enforce public-surface doc-alignment on unstaged and untracked file sets
+			// identically to the staged path so callers cannot bypass docs_reviewed_trailer
+			// or doc_globs checks by leaving changes unstaged or untracked.
+			effLayer := resolveEffectiveGitCommitPolicy(tmpPolicy, project)
+			if err := checkPublicSurfaceDocAlignment(worktreeFiles, effLayer, nil); err != nil {
+				return "", "", err
 			}
-			if len(files) > 0 {
-				var docsErr error
-				if fromHead {
-					//Why: When verifying docs evidence against HEAD, read blobs and sibling existence
-					// from the HEAD tree rather than the working tree so untracked siblings cannot
-					// mask missing bilingual pairs or broken links in the committed tree.
-					docsErr = checkBilingualDocsOnRef(ctx, repoRoot, resolvedDir, cmdEnv, "HEAD", files, tmpPolicy, project)
-				} else {
-					docsErr = checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project)
-				}
-				if docsErr != nil {
+		}
+		if len(staged) == 0 && len(worktreeFiles) == 0 {
+			//Why: Pass --root and -m to diff-tree so root commits and merge commits
+			// still enumerate their changed files instead of returning an empty list.
+			headFilesRaw, headErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--root", "-m", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
+			if headErr != nil {
+				return "", "", fmt.Errorf("inspect HEAD files for docs check: %w", headErr)
+			}
+			headFiles := mergeUniqueSorted(headFilesRaw, nil)
+			if len(headFiles) > 0 {
+				//Why: When verifying docs evidence against HEAD, read blobs and sibling existence
+				// from the HEAD tree rather than the working tree so untracked siblings cannot
+				// mask missing bilingual pairs or broken links in the committed tree.
+				if docsErr := checkBilingualDocsOnRef(ctx, repoRoot, resolvedDir, cmdEnv, "HEAD", headFiles, tmpPolicy, project); docsErr != nil {
 					return "", "", docsErr
 				}
-				//Why: Enforce public-surface doc-alignment on unstaged and HEAD file sets
-				// identically to the staged path so callers cannot bypass docs_reviewed_trailer
-				// or doc_globs checks simply by leaving changes unstaged or already committed.
-				eff := resolveEffectiveGitCommitPolicy(tmpPolicy, project)
-				var loadMsg func() (string, error)
-				if fromHead {
-					loadMsg = func() (string, error) {
-						return readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, "HEAD")
-					}
+				effLayer := resolveEffectiveGitCommitPolicy(tmpPolicy, project)
+				loadMsg := func() (string, error) {
+					return readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, "HEAD")
 				}
-				if err := checkPublicSurfaceDocAlignment(files, eff, loadMsg); err != nil {
+				if err := checkPublicSurfaceDocAlignment(headFiles, effLayer, loadMsg); err != nil {
 					return "", "", err
 				}
 			}

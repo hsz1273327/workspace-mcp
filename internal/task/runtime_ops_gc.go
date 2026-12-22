@@ -595,19 +595,9 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 	}
 	mainRepo := m.resolveMainRepoFromWorktree(fullPath)
 	canRunGit := mainRepo != "" && security.ValidateRepoGitConfig(mainRepo) == nil
-	if canRunGit {
-		rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		rmArgs := append([]string{}, security.SafeGitArgs(false)...)
-		rmArgs = append(rmArgs, "-c", "safe.directory="+mainRepo, "-C", mainRepo, "worktree", "remove", "--force", fullPath)
-		cmd := exec.CommandContext(rmCtx, "git", rmArgs...)
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
-		if err := cmd.Run(); err == nil {
-			if _, statErr := reviewRoot.Lstat(rel); errors.Is(statErr, fs.ErrNotExist) {
-				return nil
-			}
-		}
-	}
+	//Why: Delete strictly through the fd-pinned reviewRoot handle rather than passing
+	// a mutable path string to `git worktree remove`, closing the symlink-swap TOCTOU window,
+	// then prune stale worktree metadata from the main repository.
 	if rmErr := reviewRoot.RemoveAll(rel); rmErr != nil {
 		return rmErr
 	}
