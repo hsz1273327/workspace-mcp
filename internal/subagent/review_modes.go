@@ -79,6 +79,33 @@ func usesDiffReviewScope(mode ReviewMode, baseRef string) bool {
 	return false
 }
 
+// buildGitReviewPathspecs combines optional include paths and validated exclude_paths
+// into git pathspecs passed after "--".
+// Why: Filtering excluded paths at git collection time prevents excluded files from
+// appearing in Repository Tracked Files Inventory, Changed Files Summary, or Diff Patch
+// payloads sent to the external review model.
+func buildGitReviewPathspecs(paths, excludePaths []string) []string {
+	if len(paths) == 0 && len(excludePaths) == 0 {
+		return nil
+	}
+	specs := make([]string, 0, len(paths)+len(excludePaths)+1)
+	if len(paths) > 0 {
+		specs = append(specs, paths...)
+	} else {
+		//Why: Git requires at least one positive pathspec alongside :(exclude) entries
+		// so ls-files, diff, status, and show evaluate exclusions against the repo root.
+		specs = append(specs, ".")
+	}
+	for _, ex := range excludePaths {
+		specs = append(specs, ":(exclude)"+ex)
+	}
+	return specs
+}
+
+// reviewPromptTemplateForMode selects the prompt template for mode.
+// Why: security and arch intentionally use dedicated built-in prompts (not overridden by
+// subagent.review_prompt / full_review_prompt) so custom diff/full prompts cannot
+// silently weaken specialized security or architecture review checklists.
 func reviewPromptTemplateForMode(mode ReviewMode, diffTmpl, fullTmpl string) string {
 	switch mode {
 	case ReviewModeFull:

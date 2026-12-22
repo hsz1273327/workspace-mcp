@@ -90,7 +90,12 @@ func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHe
 
 	if len(sections) == 0 && resolvedBase == "" {
 		// Fallback to latest commit summary when reviewing a clean branch with no base_ref.
-		if showOut, err := e.runGit(ctx, workDir, gitHelper, "show", "--stat", "--oneline", "-n", "1", "HEAD"); err == nil && strings.TrimSpace(showOut) != "" {
+		showArgs := []string{"show", "--stat", "--oneline", "-n", "1", "HEAD"}
+		if len(paths) > 0 {
+			showArgs = append(showArgs, "--")
+			showArgs = append(showArgs, paths...)
+		}
+		if showOut, err := e.runGit(ctx, workDir, gitHelper, showArgs...); err == nil && strings.TrimSpace(showOut) != "" {
 			sections = append(sections, "Latest commit:\n"+strings.TrimSpace(showOut))
 		}
 	}

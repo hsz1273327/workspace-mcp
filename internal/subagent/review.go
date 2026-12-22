@@ -248,12 +248,13 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	}
 
 	useDiffScope := usesDiffReviewScope(mode, baseRef)
+	gitPathspecs := buildGitReviewPathspecs(cleanPaths, excludePaths)
 	var summary string
 	var diffPatch string
 	if !useDiffScope {
-		summary, err = e.collectFullRepoInventory(prepCtx, reviewWorkDir, opts.Git, cleanPaths)
+		summary, err = e.collectFullRepoInventory(prepCtx, reviewWorkDir, opts.Git, gitPathspecs)
 	} else {
-		summary, err = e.collectChangeSummary(prepCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, cleanPaths)
+		summary, err = e.collectChangeSummary(prepCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, gitPathspecs)
 	}
 	if err != nil {
 		cleanup()
@@ -261,7 +262,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	}
 	if useDiffScope {
 		diffCtx, diffCancel := context.WithTimeout(ctx, diffPatchTimeout)
-		diffPatch = e.collectDiffPatchBestEffort(diffCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, cleanPaths, e.reviewMaxDiffBytes())
+		diffPatch = e.collectDiffPatchBestEffort(diffCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, gitPathspecs, e.reviewMaxDiffBytes())
 		diffCancel()
 	}
 

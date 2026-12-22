@@ -211,6 +211,46 @@ func TestReviewCodeMCPToolRBACAndBackground(t *testing.T) {
 		t.Fatalf("unexpected async review outcome: %+v", waitRes)
 	}
 
+	// Arch mode with valid exclusion filters via MCP -> succeeds with mode="arch"
+	archRes, err := cliSess.CallTool(ctxRev, &sdkmcp.CallToolParams{
+		Name: security.ToolReviewCode,
+		Arguments: map[string]any{
+			"mode":               "arch",
+			"project":            "github.com/acme/demo",
+			"base_ref":           "master",
+			"head_ref":           "feature/review-me",
+			"exclude_paths":      []string{"docs/"},
+			"exclude_categories": []string{"style"},
+			"min_severity":       "medium",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(review_code arch): %v", err)
+	}
+	var archPayload map[string]any
+	if err := json.Unmarshal([]byte(archRes.Content[0].(*sdkmcp.TextContent).Text), &archPayload); err != nil {
+		t.Fatalf("unmarshal arch payload: %v", err)
+	}
+	if archPayload["mode"] != string(subagent.ReviewModeArch) {
+		t.Fatalf("expected arch mode payload, got %+v", archPayload)
+	}
+	if tid, _ := archPayload["task_id"].(string); tid != "" {
+		_, _ = deps.Tasks.WaitBG(context.Background(), tid, 0, 32768, 10*time.Second)
+	}
+
+	// Invalid exclude_paths via MCP -> rejected with tool error
+	badFilterRes, badFilterErr := cliSess.CallTool(ctxRev, &sdkmcp.CallToolParams{
+		Name: security.ToolReviewCode,
+		Arguments: map[string]any{
+			"mode":          "security",
+			"project":       "github.com/acme/demo",
+			"exclude_paths": []string{"../escape"},
+		},
+	})
+	if badFilterErr == nil && (badFilterRes == nil || !badFilterRes.IsError) {
+		t.Fatalf("expected error for invalid exclude_paths via MCP, got res=%+v", badFilterRes)
+	}
+
 	// Developer WITHOUT allow_subagent_review=true must NOT see or call review_code.
 	t3, t4 := sdkmcp.NewInMemoryTransports()
 	ctxDev := security.WithOAuthClientID(context.Background(), "dev-no-review")
@@ -328,13 +368,36 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 		t.Fatalf("unexpected HTTP full review response: %+v", fullRes)
 	}
 
-	// Invalid mode -> 400
-	reqBadMode := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"mode":"invalid","project":"github.com/acme/demo","fetch":false}`))
-	reqBadMode.Header.Set("Authorization", "Bearer ci-secret-token-85")
+	// Security mode with valid filters via HTTP -> 200 with mode="security"
+	reqSec := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"mode":"security","project":"github.com/acme/demo","fetch":false,"exclude_paths":["docs/"],"exclude_categories":["style"],"min_severity":"medium"}`))
+	reqSec.Header.Set("Authorization", "Bearer ci-secret-token-85")
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, reqBadMode)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid mode, got %d", rec.Code)
+	h.ServeHTTP(rec, reqSec)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for security review request, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var secRes subagent.ReviewResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &secRes); err != nil {
+		t.Fatalf("unmarshal security response: %v", err)
+	}
+	if secRes.Mode != subagent.ReviewModeSecurity || secRes.ExitCode != 0 {
+		t.Fatalf("unexpected HTTP security review response: %+v", secRes)
+	}
+
+	// Invalid mode / filter values -> 400
+	for _, badBody := range []string{
+		`{"mode":"invalid","project":"github.com/acme/demo","fetch":false}`,
+		`{"mode":"security","project":"github.com/acme/demo","fetch":false,"exclude_paths":["../secret"]}`,
+		`{"mode":"security","project":"github.com/acme/demo","fetch":false,"exclude_categories":["bad cat"]}`,
+		`{"mode":"arch","project":"github.com/acme/demo","fetch":false,"min_severity":"critical"}`,
+	} {
+		reqBad := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(badBody))
+		reqBad.Header.Set("Authorization", "Bearer ci-secret-token-85")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, reqBad)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d (%s)", badBody, rec.Code, rec.Body.String())
+		}
 	}
 }
 

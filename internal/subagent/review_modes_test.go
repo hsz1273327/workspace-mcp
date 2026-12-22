@@ -192,10 +192,16 @@ func TestPrepareReviewSecurityAndArch(t *testing.T) {
 	runGit("init", "-b", "master")
 	runGit("config", "user.email", "test@example.com")
 	runGit("config", "user.name", "Test")
+	if err := os.MkdirAll(filepath.Join(repoDir, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", "main.go")
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "guide.md"), []byte("# Guide\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "main.go", "docs/guide.md")
 	runGit("commit", "-m", "init")
 
 	eng := &Engine{workspaceRoot: root, output: security.NewOutputProcessor("", 0, nil)}
@@ -210,11 +216,12 @@ func TestPrepareReviewSecurityAndArch(t *testing.T) {
 		t.Fatal("expected error for invalid exclude_paths")
 	}
 
-	// Security mode without base_ref runs repository inventory scope.
+	// Security mode without base_ref runs repository inventory scope and excludes docs/.
 	secPrep, err := eng.PrepareReview(ctx, ReviewPrepareOptions{
 		Mode:              "security",
 		Project:           "github.com/example/repo",
 		RepoRoot:          repoDir,
+		ExcludePaths:      []string{"docs/"},
 		ExcludeCategories: []string{"Style"},
 		MinSeverity:       "medium",
 	})
@@ -228,9 +235,15 @@ func TestPrepareReviewSecurityAndArch(t *testing.T) {
 	if !strings.Contains(secPrep.Prompt, "Repository Tracked Files Inventory") || !strings.Contains(secPrep.Prompt, "Minimum Severity: medium") {
 		t.Fatalf("unexpected security prompt:\n%s", secPrep.Prompt)
 	}
+	if strings.Contains(secPrep.ChangeSummary, "docs/guide.md") || !strings.Contains(secPrep.ChangeSummary, "main.go") {
+		t.Fatalf("expected docs/guide.md excluded and main.go kept in inventory, got:\n%s", secPrep.ChangeSummary)
+	}
 
-	// Modify a tracked file so diff summary and patch are populated for arch mode.
+	// Modify both main.go and docs/guide.md; exclude_paths=["docs/"] must omit docs/guide.md from diff summary and patch.
 	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc helper() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "guide.md"), []byte("# Guide updated\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -251,5 +264,27 @@ func TestPrepareReviewSecurityAndArch(t *testing.T) {
 	}
 	if !strings.Contains(archPrep.Prompt, "Changed Files Summary (git)") || !strings.Contains(archPrep.Prompt, "Excluded Paths: docs") {
 		t.Fatalf("unexpected arch prompt:\n%s", archPrep.Prompt)
+	}
+	if strings.Contains(archPrep.ChangeSummary, "docs/guide.md") || strings.Contains(archPrep.DiffPatch, "docs/guide.md") {
+		t.Fatalf("expected docs/guide.md excluded from diff summary/patch:\nsummary=%s\npatch=%s", archPrep.ChangeSummary, archPrep.DiffPatch)
+	}
+	if !strings.Contains(archPrep.DiffPatch, "func helper()") {
+		t.Fatalf("expected main.go diff retained, got:\n%s", archPrep.DiffPatch)
+	}
+}
+
+func TestBuildGitReviewPathspecs(t *testing.T) {
+	if got := buildGitReviewPathspecs(nil, nil); got != nil {
+		t.Fatalf("expected nil, got %v", got)
+	}
+	gotExOnly := buildGitReviewPathspecs(nil, []string{"docs", "testdata/*.txt"})
+	wantExOnly := []string{".", ":(exclude)docs", ":(exclude)testdata/*.txt"}
+	if strings.Join(gotExOnly, "|") != strings.Join(wantExOnly, "|") {
+		t.Fatalf("got %v, want %v", gotExOnly, wantExOnly)
+	}
+	gotBoth := buildGitReviewPathspecs([]string{"internal"}, []string{"internal/vendor"})
+	wantBoth := []string{"internal", ":(exclude)internal/vendor"}
+	if strings.Join(gotBoth, "|") != strings.Join(wantBoth, "|") {
+		t.Fatalf("got %v, want %v", gotBoth, wantBoth)
 	}
 }
