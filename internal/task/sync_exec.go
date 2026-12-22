@@ -145,7 +145,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 			// --login is a subcommand flag (not a global option), so it must follow the subcommand.
 			effectiveArgs = insertTeaLoginFlag(effectiveArgs, loginName)
 		}
-		cmdEnv, finalArgs = m.output.FilterEnv(os.Environ()), effectiveArgs
+		cmdEnv, finalArgs = security.StripAmbientGitRepoEnv(m.output.FilterEnv(os.Environ())), effectiveArgs
 		if cmdCreds != nil {
 			cmdEnv, finalArgs = cmdCreds.PrepareCommandForHost(trimmedCLI, targetHost, cmdEnv, effectiveArgs)
 		}

@@ -186,7 +186,7 @@ func (m *Manager) runCloneSync(ctx context.Context, projectID, alias, cloneURL, 
 	)
 
 	creds := m.controlCredentials()
-	cmdEnv, finalArgs := creds.PrepareCommandForHost("git", extractGitHost(cloneURL, projectID), m.output.FilterEnv(os.Environ()), args)
+	cmdEnv, finalArgs := creds.PrepareCommandForHost("git", extractGitHost(cloneURL, projectID), security.StripAmbientGitRepoEnv(m.output.FilterEnv(os.Environ())), args)
 	cmdEnv = security.SetEnvPairs(cmdEnv, [][2]string{
 		{"GIT_TERMINAL_PROMPT", "0"},
 		{"GIT_PAGER", "cat"},
@@ -404,7 +404,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 		Timeout:      timeout,
 		Prepare: func(taskCtx context.Context, _, _ string) (*bgPreparedCmd, error) {
 			creds := m.controlCredentials()
-			cmdEnv, finalArgs := creds.PrepareCommandForHost("git", targetHost, m.output.FilterEnv(os.Environ()), args)
+			cmdEnv, finalArgs := creds.PrepareCommandForHost("git", targetHost, security.StripAmbientGitRepoEnv(m.output.FilterEnv(os.Environ())), args)
 			cmdEnv = security.SetEnvPairs(cmdEnv, [][2]string{
 				{"GIT_TERMINAL_PROMPT", "0"},
 				{"GIT_PAGER", "cat"},

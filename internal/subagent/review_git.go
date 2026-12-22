@@ -310,7 +310,7 @@ func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHel
 			}
 		}
 	}
-	baseEnv := e.output.FilterEnv(os.Environ())
+	baseEnv := security.StripAmbientGitRepoEnv(e.output.FilterEnv(os.Environ()))
 	safeSubArgs := security.InjectNoExtDiff(args)
 	finalArgs := safeSubArgs
 	cmdEnv := baseEnv

@@ -171,17 +171,54 @@ func (m *Manager) CollectRuntimeDiagnostics(ctx context.Context, opts Diagnostic
 	}
 }
 
+// teaValueTakingFlag reports whether a tea CLI option consumes the immediately following
+// argv token as its value so a value equal to "--" is never treated as the option terminator.
+func teaValueTakingFlag(arg string) bool {
+	if strings.Contains(arg, "=") {
+		return false
+	}
+	switch arg {
+	case "-r", "--repo",
+		"-l", "--login",
+		"-t", "--title",
+		"-d", "--description",
+		"--body",
+		"-n", "--note",
+		"--tag", "--target",
+		"--head", "--base",
+		"--labels", "--add-labels", "--remove-labels",
+		"--milestone", "--state", "--limit",
+		"--deadline", "--style",
+		"-o", "--output",
+		"--fields":
+		return true
+	default:
+		return false
+	}
+}
+
 // insertTeaLoginFlag inserts "--login <loginName>" before the first "--" option terminator
 // (or appends it at the end if no "--" is present) so positional operands after "--" stay protected.
 func insertTeaLoginFlag(args []string, loginName string) []string {
 	out := make([]string, 0, len(args)+2)
+	skipNext := false
 	for i, a := range args {
+		if skipNext {
+			out = append(out, a)
+			skipNext = false
+			continue
+		}
+		//Why: Only treat "--" as the option terminator when it is not the value of a preceding
+		// value-taking tea flag (e.g. "--description --"), preventing "--login" injection into values.
 		if a == "--" {
 			out = append(out, "--login", loginName)
 			out = append(out, args[i:]...)
 			return out
 		}
 		out = append(out, a)
+		if teaValueTakingFlag(a) {
+			skipNext = true
+		}
 	}
 	return append(out, "--login", loginName)
 }

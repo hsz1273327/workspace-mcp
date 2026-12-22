@@ -547,7 +547,7 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
 			return "", "", err
 		}
-		cmdEnv := security.SetEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
+		cmdEnv := security.SetEnvPairs(security.StripAmbientGitRepoEnv(m.output.FilterEnv(os.Environ())), security.SafeGitEnvPairs())
 		staged, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 		if err != nil {
 			return "", "", fmt.Errorf("inspect staged files for docs check: %w", err)

@@ -347,5 +347,22 @@ func (m *Manager) finalizeSyncOutput(taskID string, buf *lockedBuffer) (inline s
 	if logErr != nil {
 		return string(buf.Bytes()), buf.Truncated(), "", fmt.Errorf("persist spilled task log %s: %w", taskID, logErr)
 	}
-	return m.output.Process(taskID, buf.Bytes())
+	raw := buf.Bytes()
+	droppedPrefix := buf.TotalLen() - int64(len(raw))
+	if buf.Truncated() || droppedPrefix > 0 {
+		//Why: When logging.task_log_dir is unset and output exceeded the in-memory ring buffer cap,
+		// droppedPrefix leading bytes were discarded before OutputProcessor.Process sees raw.
+		// Prepend an explicit dropped-prefix header and force truncated=true so callers never get
+		// truncated=false or an understated dropped-byte count.
+		if droppedPrefix < 0 {
+			droppedPrefix = 0
+		}
+		inline, _, logPath, err = m.output.Process(taskID, raw)
+		if err != nil {
+			return inline, true, logPath, err
+		}
+		prefixMarker := fmt.Sprintf("... [%d leading bytes dropped by in-memory buffer cap (%d total bytes); configure logging.task_log_dir to persist full logs] ...\n", droppedPrefix, buf.TotalLen())
+		return prefixMarker + inline, true, logPath, nil
+	}
+	return m.output.Process(taskID, raw)
 }

@@ -56,7 +56,7 @@ func (m *Manager) prepareControlGitExec(project, repoRoot, resolvedDir string, a
 		targetHost = resolvedHost
 	}
 
-	cmdEnv, finalArgs = m.output.FilterEnv(os.Environ()), effectiveArgs
+	cmdEnv, finalArgs = security.StripAmbientGitRepoEnv(m.output.FilterEnv(os.Environ())), effectiveArgs
 	if cmdCreds != nil {
 		cmdEnv, finalArgs = cmdCreds.PrepareCommandForHost("git", targetHost, cmdEnv, effectiveArgs)
 	}

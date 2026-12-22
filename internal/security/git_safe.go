@@ -101,6 +101,45 @@ func SafeGitEnvPairs() [][2]string {
 	return out
 }
 
+var ambientGitRepoEnvKeys = map[string]struct{}{
+	"GIT_DIR":                          {},
+	"GIT_WORK_TREE":                    {},
+	"GIT_INDEX_FILE":                   {},
+	"GIT_COMMON_DIR":                   {},
+	"GIT_OBJECT_DIRECTORY":             {},
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": {},
+	"GIT_NAMESPACE":                    {},
+	"GIT_SUPER_PREFIX":                 {},
+	"GIT_CEILING_DIRECTORIES":          {},
+	"GIT_DISCOVERY_ACROSS_FILESYSTEM":  {},
+	"GIT_CONFIG_PARAMETERS":            {},
+	"GIT_CONFIG_COUNT":                 {},
+}
+
+// StripAmbientGitRepoEnv removes ambient Git repository-selection and config-injection
+// environment variables so host env cannot redirect control-plane git/gh/tea subprocesses
+// away from the validated cmd.Dir and PathGuard-confined repository.
+func StripAmbientGitRepoEnv(env []string) []string {
+	//Why: SafeGitEnvPairs overrides git config keys but does not unset GIT_DIR/GIT_WORK_TREE
+	// or related repo-selection env vars, which otherwise override cmd.Dir repo discovery.
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.ToUpper(kv[:eq])
+		if _, drop := ambientGitRepoEnvKeys[key]; drop {
+			continue
+		}
+		if strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 // findGitSubcommandIndex returns the index of the first non-flag token before "--",
 // which corresponds to the git subcommand even when safe global flags (such as
 // --no-pager or -P) precede it. Returns -1 if no subcommand is present.
