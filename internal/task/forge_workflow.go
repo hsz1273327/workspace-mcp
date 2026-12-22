@@ -460,6 +460,11 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 			args = append(args, "--milestone", ms)
 		}
 		if len(cleanLabels) > 0 {
+			for _, lbl := range cleanLabels {
+				if strings.Contains(lbl, ",") {
+					return nil, fmt.Errorf("create_issue label %q cannot contain ',' on Gitea", lbl)
+				}
+			}
 			args = append(args, "--labels", strings.Join(cleanLabels, ","))
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 const (
@@ -679,6 +680,11 @@ func validateGitWorkspacePaths(paths []string, resolvedDir string) ([]string, er
 		clean := filepath.ToSlash(filepath.Clean(p))
 		if clean == ".." || strings.HasPrefix(clean, "../") {
 			return nil, fmt.Errorf("git_workflow path %q escapes repository workspace", raw)
+		}
+		//Why: Enforce parity with apply_patch/read_file/SafeRoot by rejecting .git metadata
+		// segments (including case/trailing-dot variants) in git_workflow pathspecs.
+		if security.HasGitMetadataSegment(clean) {
+			return nil, fmt.Errorf("git_workflow path %q must not target .git metadata paths", raw)
 		}
 		out = append(out, clean)
 	}

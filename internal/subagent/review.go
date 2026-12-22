@@ -177,6 +177,10 @@ func ValidateReviewPaths(paths []string) ([]string, error) {
 		if cleaned == ".." || strings.HasPrefix(cleaned, "../") || cleaned == "." || strings.HasPrefix(cleaned, ":") {
 			return nil, fmt.Errorf("invalid review path %q", raw)
 		}
+		//Why: Reject .git metadata segments (including case/trailing-dot variants) in review scope filters.
+		if security.HasGitMetadataSegment(cleaned) {
+			return nil, fmt.Errorf("invalid review path %q: must not target .git metadata", raw)
+		}
 		out = append(out, cleaned)
 	}
 	return out, nil
