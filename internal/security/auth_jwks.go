@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -426,25 +427,29 @@ func parseRSAPublicKey(nStr, eStr string) (*rsa.PublicKey, error) {
 		return nil, err
 	}
 	//Why: Bound RSA modulus and exponent sizes from untrusted JWKS payloads to
-	// reject weak keys (<2048 bits), oversized DoS keys (>8192 bits), and non-odd exponents.
+	// reject weak keys (<2048 bits), oversized DoS keys (>8192 bits), even moduli,
+	// and exponents outside crypto/rsa's 3 <= E <= math.MaxInt32 odd contract.
 	if len(eBytes) == 0 || len(eBytes) > 4 {
 		return nil, errors.New("invalid RSA exponent length")
 	}
-	e := 0
-	for _, b := range eBytes {
-		e = (e << 8) | int(b)
+	if len(nBytes) > 1024 {
+		return nil, fmt.Errorf("invalid RSA modulus byte length: %d", len(nBytes))
 	}
-	if e < 3 || e%2 == 0 {
+	var e uint64
+	for _, b := range eBytes {
+		e = (e << 8) | uint64(b)
+	}
+	if e < 3 || e > math.MaxInt32 || e%2 == 0 {
 		return nil, errors.New("invalid RSA exponent")
 	}
 	n := new(big.Int).SetBytes(nBytes)
 	bitLen := n.BitLen()
-	if bitLen < 2048 || bitLen > 8192 {
+	if bitLen < 2048 || bitLen > 8192 || n.Bit(0) == 0 {
 		return nil, fmt.Errorf("invalid RSA modulus size: %d bits", bitLen)
 	}
 	return &rsa.PublicKey{
 		N: n,
-		E: e,
+		E: int(e),
 	}, nil
 }
 

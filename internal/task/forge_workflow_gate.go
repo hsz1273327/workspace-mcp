@@ -552,14 +552,24 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		if err != nil {
 			return "", "", fmt.Errorf("inspect staged files for docs check: %w", err)
 		}
-		tmpPolicy := m.controlPolicy.gitCommitPolicy
-		tmpPolicy.Enabled = true
-		//Why: Docs checkpoint verification checks bilingual parity and public-surface doc
-		// alignment only; clearing branch-prefix and doc-branch-only commit gates prevents
-		// check_item(kind="docs") from falsely failing on master/main when those gates are set.
-		tmpPolicy.AllowedBranchPrefixes = nil
+		//Why: Resolve per-project overrides before clearing branch gates so Projects[...]
+		// cannot re-enable AllowedBranchPrefixes/EnforceDocBranchOnly or disable docs checks
+		// via Enabled=false on the staged path, while preserving project-specific doc rules.
+		eff := resolveEffectiveGitCommitPolicy(m.controlPolicy.gitCommitPolicy, project)
+		reqParity := eff.requireBilingualParity
+		chkLinks := eff.checkBilingualLinks
 		enforceDocOnly := false
-		tmpPolicy.EnforceDocBranchOnly = &enforceDocOnly
+		tmpPolicy := GitCommitPolicy{
+			Enabled:                true,
+			RequireBilingualParity: &reqParity,
+			CheckBilingualLinks:    &chkLinks,
+			EnforceDocBranchOnly:   &enforceDocOnly,
+			AllowedBranchPrefixes:  nil,
+			PublicSurfaceGlobs:     append([]string(nil), eff.publicSurfaceGlobs...),
+			DocGlobs:               append([]string(nil), eff.docGlobs...),
+			DocsReviewedTrailer:    eff.docsReviewedTrailer,
+			Projects:               nil,
+		}
 		if len(staged) > 0 {
 			if err := m.evaluateGitCommitPolicyWithOverride(ctx, repoRoot, resolvedDir, project, []string{"commit", "-m", "docs check"}, cmdEnv, tmpPolicy); err != nil {
 				return "", "", err

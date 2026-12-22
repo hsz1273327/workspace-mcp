@@ -322,7 +322,8 @@ func CountZombieProcesses(procRoot string) ZombieStats {
 // neither health probes nor prune jobs inherit credentials from os.Environ().
 func filteredDockerEnv(out *security.OutputProcessor) []string {
 	if out == nil {
-		out = security.NewOutputProcessor("", 0, nil)
+		// Fall back to standard sensitive env keywords when no configured processor is supplied.
+		out = security.NewOutputProcessor("", 0, []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"})
 	}
 	return out.FilterEnv(os.Environ())
 }

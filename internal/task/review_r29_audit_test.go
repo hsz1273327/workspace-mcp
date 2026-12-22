@@ -21,4 +21,10 @@ func TestFilteredDockerEnvStripsSecretsR29(t *testing.T) {
 	if !strings.Contains(joined, "R29_SAFE_FLAG=visible") {
 		t.Fatalf("expected non-secret env var to remain in docker env")
 	}
+
+	// Nil fallback must still strip standard secret keywords and DOCKER_AUTH_CONFIG.
+	nilJoined := strings.Join(filteredDockerEnv(nil), "\n")
+	if strings.Contains(nilJoined, "super-secret-token") || strings.Contains(nilJoined, "DOCKER_AUTH_CONFIG=") {
+		t.Fatalf("expected nil fallback to strip secrets from docker env, got: %s", nilJoined)
+	}
 }

@@ -20,10 +20,18 @@ func TestParseRSAPublicKeyBoundsR29(t *testing.T) {
 		t.Fatalf("expected valid 2048-bit key to pass, got: %v", err)
 	}
 
-	// Reject weak 1024-bit modulus.
-	weakN := base64.RawURLEncoding.EncodeToString(new(big.Int).Lsh(big.NewInt(1), 1023).Bytes())
+	// Reject weak 1024-bit odd modulus.
+	weakInt := new(big.Int).Lsh(big.NewInt(1), 1023)
+	weakInt.SetBit(weakInt, 0, 1)
+	weakN := base64.RawURLEncoding.EncodeToString(weakInt.Bytes())
 	if _, err := parseRSAPublicKey(weakN, eValid); err == nil {
 		t.Fatalf("expected 1024-bit RSA modulus to be rejected")
+	}
+
+	// Reject even 2048-bit modulus.
+	evenN := base64.RawURLEncoding.EncodeToString(new(big.Int).Lsh(big.NewInt(1), 2047).Bytes())
+	if _, err := parseRSAPublicKey(evenN, eValid); err == nil {
+		t.Fatalf("expected even RSA modulus to be rejected")
 	}
 
 	// Reject oversized >8192-bit modulus.
@@ -32,8 +40,8 @@ func TestParseRSAPublicKeyBoundsR29(t *testing.T) {
 		t.Fatalf("expected >8192-bit RSA modulus to be rejected")
 	}
 
-	// Reject even / tiny / >4-byte exponents.
-	for _, badE := range [][]byte{{2}, {1}, {1, 0, 0, 0, 1}, {}} {
+	// Reject even / tiny / >MaxInt32 / >4-byte exponents.
+	for _, badE := range [][]byte{{2}, {1}, {0x80, 0, 0, 1}, {1, 0, 0, 0, 1}, {}} {
 		eStr := base64.RawURLEncoding.EncodeToString(badE)
 		if _, err := parseRSAPublicKey(nValid, eStr); err == nil {
 			t.Fatalf("expected exponent %x to be rejected", badE)
