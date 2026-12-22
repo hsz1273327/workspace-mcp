@@ -418,7 +418,8 @@ func TestStreamRedactor_ScrubsFullyJSONEscapedBridgeTokenAt383Boundary(t *testin
 	redactFn := func(p []byte) []byte {
 		return nilEng.RedactSecretsWithExtra(p, bridgeToken)
 	}
-	prefix := "prefix="
+	// Prepend > BridgeTokenMaxEscapedLen filler so the first Write triggers drain across the overlap boundary.
+	prefix := strings.Repeat("x", BridgeTokenMaxEscapedLen+64) + "|prefix="
 	payload := prefix + escToken + "=suffix"
 	splitAt := len(prefix) + singleLayerLen - 1 // exact 383/1 boundary of the 384-byte escaped token
 
@@ -439,7 +440,7 @@ func TestStreamRedactor_ScrubsFullyJSONEscapedBridgeTokenAt383Boundary(t *testin
 	}
 
 	got := string(buf.Bytes())
-	if strings.Contains(got, bridgeToken) || strings.Contains(got, `\u0061`) || !strings.Contains(got, "prefix=[REDACTED]=suffix") {
+	if strings.Contains(got, bridgeToken) || strings.Contains(got, `\u0061`) || !strings.Contains(got, "|prefix=[REDACTED]=suffix") {
 		t.Fatalf("lockedBuffer leaked 383/1 split escaped bridge token: %q", got)
 	}
 	logBytes, err := os.ReadFile(logPath)
@@ -479,9 +480,14 @@ func TestStreamRedactor_ScrubsChunkSplitDoubleAndTripleEscapedSecret(t *testing.
 		{"double_layer_full", encodeAll(secret, `\\`)},
 		{"triple_layer_full", encodeAll(secret, `\\\\`)},
 	}
+	cases = append(cases, struct {
+		name    string
+		escaped string
+	}{"quadruple_layer_full", encodeAll(secret, `\\\\\\\\`)})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			prefix := "prefix="
+			// Prepend > RedactMaxLen filler so the first Write actually drains prefix while retaining the overlap tail.
+			prefix := strings.Repeat("x", eng.RedactMaxLen()+64) + "|prefix="
 			payload := prefix + tc.escaped + "=suffix"
 			logPath := filepath.Join(t.TempDir(), tc.name+".log")
 			logFile, err := os.Create(logPath)
@@ -501,7 +507,7 @@ func TestStreamRedactor_ScrubsChunkSplitDoubleAndTripleEscapedSecret(t *testing.
 				t.Fatalf("buf.Close: %v", err)
 			}
 			got := string(buf.Bytes())
-			if strings.Contains(got, secret) || strings.Contains(got, "u0073") || !strings.Contains(got, "prefix=[REDACTED]=suffix") {
+			if strings.Contains(got, secret) || strings.Contains(got, "u0073") || !strings.Contains(got, "|prefix=[REDACTED]=suffix") {
 				t.Fatalf("lockedBuffer leaked chunk-split %s secret: %q", tc.name, got)
 			}
 			logBytes, err := os.ReadFile(logPath)

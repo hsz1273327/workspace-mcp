@@ -112,14 +112,23 @@ func (p *OutputProcessor) AddRedactValues(values ...string) {
 
 var redactedPlaceholder = []byte("[REDACTED]")
 
+// MaxJSONEscapeDecodeDepth is the hard upper bound on iterative JSON-escape
+// decoding passes used during secret redaction.
+//Why: Capping decode passes at a small constant prevents O(N^2) CPU/allocation
+// DoS from linear-size \u005c chains (where each pass shrinks length by only 5
+// bytes) while keeping the decoder coupled to JSONEscapeStreamOverlapFactor.
+const MaxJSONEscapeDecodeDepth = 4
+
 // JSONEscapeStreamOverlapFactor is the per-byte expansion multiplier used by
 // streaming redactors to size their cross-chunk overlap buffer for multi-layer
 // JSON-escaped secrets.
-//Why: Escaping every ASCII byte k layers deep expands each byte to 2^(k-1)+5
-// bytes (1 layer \u00XX = 6, 2 layers \\u00XX = 7, 3 layers \\\\u00XX = 9,
-// 4 layers \\\\\\\\u00XX = 13). Retaining 13x secret length prevents chunk-split
-// multi-layer escaped secrets from leaking across streamRedactor write boundaries.
-const JSONEscapeStreamOverlapFactor = 13
+//Why: Standard backslash-doubled \uXXXX escaping k layers deep expands each
+// ASCII byte to 2^(k-1)+5 bytes (k=1: 6, k=2: 7, k=3: 9, k=4: 13), and the
+// minimum per-byte expansion across backslash-doubling and \u005c chains is
+// min(2^(k-1)+5, 5k+1) (= 13 at k=4). Retaining 13x secret length aligns with
+// MaxJSONEscapeDecodeDepth without unbounded streaming holdback for rare
+// recursive \u00XX-of-escape-syntax encodings (theoretical 6^k).
+const JSONEscapeStreamOverlapFactor = (1 << (MaxJSONEscapeDecodeDepth - 1)) + 5
 
 // FindRedactedPlaceholderSpans returns non-overlapping [start, end) byte intervals
 // of existing literal "[REDACTED]" markers in raw (nil when absent).

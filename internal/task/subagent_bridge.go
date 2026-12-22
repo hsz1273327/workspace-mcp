@@ -26,7 +26,8 @@ const (
 	// BridgeTokenHexLen is the hex-encoded length of the ephemeral DevContainer bridge bearer token.
 	BridgeTokenHexLen = bridgeTokenBytes * 2
 	// BridgeTokenMaxEscapedLen is the worst-case byte length of a BridgeTokenHexLen token
-	// across multi-layer JSON escaping (JSONEscapeStreamOverlapFactor bytes per hex char = 832 bytes).
+	// across MaxJSONEscapeDecodeDepth (4) layers of standard backslash-doubled JSON escaping
+	// (JSONEscapeStreamOverlapFactor bytes per hex char = 832 bytes).
 	BridgeTokenMaxEscapedLen = BridgeTokenHexLen * security.JSONEscapeStreamOverlapFactor
 
 	maxBridgeRequestBytes = 1024 * 1024 // 1 MiB

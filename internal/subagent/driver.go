@@ -385,10 +385,10 @@ func mapRangeThroughLayers(editLayers [][]escapeEdit, depth, dStart, dEnd int) (
 //Why: Single-pass replacement over original raw preserves the placeholder non-rescan
 // invariant (secrets like "RED" never corrupt "[REDACTED]") and avoids json.Unmarshal
 // overhead/precision loss on truncated 4 MiB lines, stderr, and streaming buffers.
-// Iterating until no edits remain naturally terminates in O(log len(raw)) layers
-// because every productive JSON escape strictly shrinks the byte length and halves
-// backslash runs; scanning each decoded layer immediately and discarding it keeps
-// peak memory O(len(raw)) instead of retaining all intermediate copies.
+// Decoding is strictly bounded to security.MaxJSONEscapeDecodeDepth passes so
+// adversarial linear-size \u005c chains (which only shrink by 5 bytes per pass)
+// cannot trigger O(N^2) CPU/allocation DoS; scanning each decoded layer immediately
+// and discarding it keeps peak memory O(len(raw)).
 func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 	if len(raw) == 0 || len(secrets) == 0 {
 		return raw
@@ -438,7 +438,7 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 	// Iteratively scan each decoded layer immediately and discard its buffer so
 	// only edit tables are retained for back-mapping to raw byte ranges.
 	var editLayers [][]escapeEdit
-	for {
+	for len(editLayers) < security.MaxJSONEscapeDecodeDepth {
 		editLayers = append(editLayers, edits)
 		depth := len(editLayers) - 1
 		for _, needle := range needles {
@@ -456,7 +456,7 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 				pos = dEnd
 			}
 		}
-		if bytes.IndexByte(curr, '\\') < 0 {
+		if len(editLayers) >= security.MaxJSONEscapeDecodeDepth || bytes.IndexByte(curr, '\\') < 0 {
 			break
 		}
 		next, nextEdits := decodeJSONEscapeLayer(curr)

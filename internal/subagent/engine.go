@@ -244,10 +244,10 @@ func (e *Engine) RedactMaxLen() int {
 	if e == nil || len(e.secrets) == 0 {
 		return 0
 	}
-	//Why: Multi-layer JSON-escaped secrets expand up to 13 bytes per ASCII byte
-	// at 4 full-character layers (\\u00XX = 7, \\\\u00XX = 9, \\\\\\\\u00XX = 13);
-	// streamRedactor must retain JSONEscapeStreamOverlapFactor*longest-1 bytes so
-	// chunk-split multi-layer escaped secrets cannot bypass streaming redaction.
+	//Why: Standard backslash-doubled JSON-escaped secrets expand up to
+	// security.JSONEscapeStreamOverlapFactor (13) bytes per ASCII byte at
+	// security.MaxJSONEscapeDecodeDepth (4) layers; streamRedactor retains
+	// JSONEscapeStreamOverlapFactor*longest-1 bytes to guard chunk boundaries.
 	return len(e.secrets[0]) * security.JSONEscapeStreamOverlapFactor
 }
 
