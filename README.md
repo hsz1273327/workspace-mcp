@@ -2,6 +2,8 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A self-hosted control-plane Model Context Protocol (MCP) server written in Go for remote workspace engineering. Ships with a **zero-third-party built-in OAuth 2.0 Authorization Server** enabled by default, plus optional integration with external OIDC/OAuth IdPs or Cloudflare Access.
 
 ## Core Capabilities
@@ -84,3 +86,7 @@ See [docs/deployment-and-resources.md](docs/deployment-and-resources.md) for the
    - **Unattended `v0.6.0` (`#131`)**: The control-plane `IssueRunner` runs strictly `mode="diff"` review loops per issue rather than unbounded full-repo audits.
 2. **Branch CI Matrix**: `.github/workflows/feature-test.yml` runs automatically on pushes to `feature*`, `fix*`, and `review*` branches (plus `workflow_dispatch`) to execute `go vet`, `go test -race`, `golangci-lint`, cross-platform compilation, and on-demand Docker build checks.
 3. **Pull Request & Release**: Merge verified branches into `master` via Pull Request. Publish a GitHub Release to trigger `.github/workflows/release.yml` (cross-compiled binaries + `checksums.txt`) and `.github/workflows/docker-release.yaml` (multi-arch `linux/amd64` + `linux/arm64` images).
+
+## License
+
+This project is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`) — see [LICENSE](LICENSE) for full terms.

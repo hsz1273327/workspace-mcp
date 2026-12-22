@@ -2,6 +2,8 @@
 
 [English](README.md) | **简体中文**
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 基于 Go 编写的自建远程工程控制面 MCP（Model Context Protocol）服务，面向个人开发与家庭服务器（如 NUC8 / NAS）场景。**默认内置零第三方依赖的自部署 OAuth 2.0 授权服务器**（安全兜底，开箱直连 Gemini 网页版等远端连接器），同时兼容外接第三方 OIDC/OAuth IdP 与 Cloudflare Access。
 
 ## 核心特性
@@ -83,3 +85,7 @@ cp config.example.yaml config.yaml
    - **无人值守 `v0.6.0`（`#131`）**：控制面 `IssueRunner` 按单工单严格运行 `mode="diff"` 差异审查循环，不执行无边界全仓审计。
 2. **分支 CI 校验矩阵**：`.github/workflows/feature-test.yml` 在推送 `feature*`、`fix*`、`review*` 分支（或手动触发）时自动运行，执行 `go vet`、`go test -race`、`golangci-lint`、跨平台编译与按需 Docker 构建校验。
 3. **合并与发布**：CI 全部通过后通过 Pull Request 合并至 `master`；发布 GitHub Release 时自动触发 `.github/workflows/release.yml`（跨平台二进制 + `checksums.txt`）与 `.github/workflows/docker-release.yaml`（`linux/amd64` + `linux/arm64` 多架构容器镜像）。
+
+## 许可证
+
+本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`）许可协议，详见 [LICENSE](LICENSE)。
