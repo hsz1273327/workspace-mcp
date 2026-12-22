@@ -173,6 +173,7 @@ func (m *Manager) workflowPRView(ctx context.Context, project, resolvedDir, plat
 		CLIOutput: strings.TrimSpace(res.Output),
 		Truncated: res.Truncated,
 		LogPath:   res.LogPath,
+		LogID:     res.LogID,
 	}, nil
 }
 

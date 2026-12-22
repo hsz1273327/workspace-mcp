@@ -225,7 +225,7 @@ func (m *Manager) runCloneSync(ctx context.Context, projectID, alias, cloneURL, 
 		_ = os.RemoveAll(targetDir)
 	}
 
-	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
+	inline, truncated, logPath, procErr := m.finalizeSyncOutputForProject(taskID, projectID, buf)
 	if procErr != nil {
 		return nil, procErr
 	}

@@ -1,0 +1,235 @@
+package task
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+func TestReadLogSpilledPaginationTailAndANSI(t *testing.T) {
+	logDir := t.TempDir()
+	out := security.NewOutputProcessor(logDir, 64, nil)
+	mgr := NewManager(nil, nil, out, Limits{TaskLogRetention: time.Hour})
+
+	logPath := filepath.Join(logDir, "cli-42.log")
+	payload := "\x1b[32malpha\x1b[0m\nline-two\n你好世界\nomega\n"
+	if err := os.WriteFile(logPath, []byte(payload), 0o600); err != nil {
+		t.Fatalf("write spilled log: %v", err)
+	}
+	mgr.registerSpilledLog("cli-42", "github.com/example/repo", logPath)
+
+	// Offset pagination (cleaned ANSI by default)
+	page1, err := mgr.ReadLog("cli-42", ReadLogOptions{
+		Offset:   0,
+		MaxBytes: 18,
+	})
+	if err != nil {
+		t.Fatalf("ReadLog page1: %v", err)
+	}
+	if page1.Source != "spilled_sync" || page1.Project != "github.com/example/repo" {
+		t.Fatalf("unexpected metadata: %+v", page1)
+	}
+	if page1.TotalBytes != int64(len(payload)) || page1.NextOffset != 18 || !page1.Truncated {
+		t.Fatalf("unexpected pagination state: %+v", page1)
+	}
+	if !strings.Contains(page1.Output, "alpha") || strings.Contains(page1.Output, "\x1b[32m") {
+		t.Fatalf("expected ANSI-cleaned output, got %q", page1.Output)
+	}
+
+	// Raw output preserves ANSI sequences verbatim
+	rawPage, err := mgr.ReadLog("cli-42", ReadLogOptions{
+		Offset:    0,
+		MaxBytes:  18,
+		RawOutput: true,
+	})
+	if err != nil {
+		t.Fatalf("ReadLog raw: %v", err)
+	}
+	if !strings.Contains(rawPage.Output, "\x1b[32m") {
+		t.Fatalf("expected raw ANSI escape in output, got %q", rawPage.Output)
+	}
+
+	// Tail mode honors UTF-8 boundaries
+	tail, err := mgr.ReadLog("cli-42", ReadLogOptions{
+		TailBytes: 12,
+	})
+	if err != nil {
+		t.Fatalf("ReadLog tail: %v", err)
+	}
+	if !strings.HasSuffix(tail.Output, "omega\n") || strings.ContainsRune(tail.Output, '\uFFFD') {
+		t.Fatalf("unexpected tail output: %q", tail.Output)
+	}
+}
+
+func TestReadLogRegexSearchContextAndMaxMatches(t *testing.T) {
+	logDir := t.TempDir()
+	out := security.NewOutputProcessor(logDir, 64, nil)
+	mgr := NewManager(nil, nil, out, Limits{})
+
+	var sb strings.Builder
+	for i := 1; i <= 30; i++ {
+		if i%5 == 0 {
+			fmt.Fprintf(&sb, "ERROR code=%d detail=boom\n", i)
+		} else {
+			fmt.Fprintf(&sb, "info line %d\n", i)
+		}
+	}
+	logPath := filepath.Join(logDir, "sync-99.log")
+	if err := os.WriteFile(logPath, []byte(sb.String()), 0o600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+	mgr.registerSpilledLog("sync-99", "github.com/example/repo", logPath)
+
+	ctxLines := 1
+	maxMatches := 2
+	res, err := mgr.ReadLog("sync-99", ReadLogOptions{
+		Pattern:      `ERROR code=\d+`,
+		ContextLines: &ctxLines,
+		MaxMatches:   &maxMatches,
+	})
+	if err != nil {
+		t.Fatalf("ReadLog search: %v", err)
+	}
+	if len(res.Matches) != 2 {
+		t.Fatalf("expected 2 matches, got %d (%+v)", len(res.Matches), res.Matches)
+	}
+	if !res.Truncated {
+		t.Fatalf("expected Truncated=true when max_matches stops scan early")
+	}
+	joinedCtx := strings.Join(res.Matches[0].Context, "\n")
+	if res.Matches[0].Line != 5 || !strings.Contains(res.Matches[0].Snippet, "ERROR code=5") || !strings.Contains(joinedCtx, "info line 4") || !strings.Contains(joinedCtx, "info line 6") {
+		t.Fatalf("expected 1 line of context around line 5, got %+v", res.Matches[0])
+	}
+}
+
+func TestReadLogBGTaskAndSecurityChecks(t *testing.T) {
+	logDir := t.TempDir()
+	out := security.NewOutputProcessor(logDir, 64, nil)
+	mgr := NewManager(nil, nil, out, Limits{})
+
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:      "bg-read-1",
+			Kind:    BGTaskKindShell,
+			Project: "github.com/example/repo",
+			Status:  BGStatusCompleted,
+		},
+		buf:    newLockedBuffer(1024, nil),
+		doneCh: make(chan struct{}),
+	}
+	close(bt.doneCh)
+	_, _ = bt.buf.Write([]byte("line1\nneedle here\nline3\n"))
+	mgr.mu.Lock()
+	mgr.tasks[bt.info.ID] = bt
+	mgr.mu.Unlock()
+
+	res, err := mgr.ReadLog("bg-read-1", ReadLogOptions{Pattern: "needle"})
+	if err != nil {
+		t.Fatalf("ReadLog bg task: %v", err)
+	}
+	if res.Source != "bg_task" || len(res.Matches) != 1 || res.Matches[0].Line != 2 {
+		t.Fatalf("unexpected bg_task search result: %+v", res)
+	}
+
+	// RBAC denial
+	deniedErr := errors.New("forbidden")
+	_, err = mgr.ReadLog("bg-read-1", ReadLogOptions{
+		Authorize: func(project string) error {
+			if project == "github.com/example/repo" {
+				return deniedErr
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, deniedErr) {
+		t.Fatalf("expected RBAC denial error, got %v", err)
+	}
+
+	// Invalid ID / path traversal rejection
+	for _, badID := range []string{"", "../secret", "cli-1/../../etc/passwd", "bad id"} {
+		if _, err := mgr.ReadLog(badID, ReadLogOptions{}); err == nil {
+			t.Fatalf("expected ReadLog to reject invalid id %q", badID)
+		}
+	}
+
+	// Symlink refusal via OpenTaskLogReadOnly
+	if runtime.GOOS != "windows" {
+		target := filepath.Join(t.TempDir(), "secret.txt")
+		if err := os.WriteFile(target, []byte("top-secret\n"), 0o600); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		linkPath := filepath.Join(logDir, "cli-link.log")
+		if err := os.Symlink(target, linkPath); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		mgr.registerSpilledLog("cli-link", "github.com/example/repo", linkPath)
+		if _, err := mgr.ReadLog("cli-link", ReadLogOptions{}); err == nil {
+			t.Fatalf("expected ReadLog to refuse symlink log path")
+		}
+	}
+}
+
+func TestReadLogGCAndConcurrentAccess(t *testing.T) {
+	logDir := t.TempDir()
+	out := security.NewOutputProcessor(logDir, 64, nil)
+	mgr := NewManager(nil, nil, out, Limits{TaskLogRetention: 10 * time.Minute})
+
+	oldPath := filepath.Join(logDir, "cli-old.log")
+	if err := os.WriteFile(oldPath, []byte("old-data\n"), 0o600); err != nil {
+		t.Fatalf("write old log: %v", err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(oldPath, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	mgr.registerSpilledLog("cli-old", "github.com/example/repo", oldPath)
+
+	freshPath := filepath.Join(logDir, "cli-fresh.log")
+	if err := os.WriteFile(freshPath, []byte("fresh-data\n"), 0o600); err != nil {
+		t.Fatalf("write fresh log: %v", err)
+	}
+	mgr.registerSpilledLog("cli-fresh", "github.com/example/repo", freshPath)
+
+	removed := mgr.CleanExpiredLogs(time.Now())
+	if removed != 1 {
+		t.Fatalf("expected 1 expired log removed, got %d", removed)
+	}
+	if _, err := mgr.ReadLog("cli-old", ReadLogOptions{}); err == nil {
+		t.Fatalf("expected pruned cli-old log to be unreadable")
+	}
+	if res, err := mgr.ReadLog("cli-fresh", ReadLogOptions{}); err != nil || !strings.Contains(res.Output, "fresh-data") {
+		t.Fatalf("expected cli-fresh to remain readable, got res=%+v err=%v", res, err)
+	}
+
+	// Concurrent register/read/GC stress test for -race
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				id := fmt.Sprintf("sync-%d-%d", worker, i)
+				p := filepath.Join(logDir, id+".log")
+				_ = os.WriteFile(p, []byte("concurrent payload\n"), 0o600)
+				mgr.registerSpilledLog(id, "github.com/example/repo", p)
+				_, _ = mgr.ReadLog(id, ReadLogOptions{TailBytes: 16})
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			mgr.CleanExpiredLogs(time.Now())
+		}
+	}()
+	wg.Wait()
+}

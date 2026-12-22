@@ -139,6 +139,7 @@ type ForgeWorkflowResult struct {
 	CLIOutput        string                `json:"cli_output,omitempty"`
 	Truncated        bool                  `json:"truncated,omitempty"`
 	LogPath          string                `json:"log_path,omitempty"`
+	LogID            string                `json:"log_id,omitempty"`
 	IssueNumber      int                   `json:"issue_number,omitempty"`
 	PRNumber         int                   `json:"pr_number,omitempty"`
 	VerifiedEvidence string                `json:"verified_evidence,omitempty"`

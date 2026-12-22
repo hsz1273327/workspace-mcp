@@ -324,6 +324,10 @@ func (m *Manager) newSyncOutputBufferWithLimit(taskID string, creds *ControlCred
 }
 
 func (m *Manager) finalizeSyncOutput(taskID string, buf *lockedBuffer) (inline string, truncated bool, logPath string, err error) {
+	return m.finalizeSyncOutputForProject(taskID, "", buf)
+}
+
+func (m *Manager) finalizeSyncOutputForProject(taskID, project string, buf *lockedBuffer) (inline string, truncated bool, logPath string, err error) {
 	closeErr := buf.Close()
 	logErr := buf.LogWriteErr()
 	if logErr == nil {
@@ -342,6 +346,9 @@ func (m *Manager) finalizeSyncOutput(taskID string, buf *lockedBuffer) (inline s
 			return string(buf.Bytes()), buf.Truncated(), "", fmt.Errorf("persist spilled task log %s: %w", taskID, logErr)
 		}
 		inline, truncated, err = m.output.FormatSpilledLog(spilled, buf.TotalLen())
+		if err == nil {
+			m.registerSpilledLog(taskID, project, spilled)
+		}
 		return inline, truncated, spilled, err
 	}
 	if logErr != nil {

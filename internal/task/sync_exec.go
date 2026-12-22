@@ -192,7 +192,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 
 	duration := time.Since(start)
 	exitCode := procutil.ExtractExitCode(cmd, waitErr)
-	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
+	inline, truncated, logPath, procErr := m.finalizeSyncOutputForProject(taskID, project, buf)
 	if procErr != nil {
 		return nil, procErr
 	}
@@ -228,6 +228,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		Output:      inline,
 		Truncated:   truncated,
 		LogPath:     logPath,
+		LogID:       spilledLogID(taskID, logPath),
 		DurationMs:  duration.Milliseconds(),
 		TimedOut:    timedOut,
 		RuntimeMode: runtime.ModeDirect,
@@ -399,7 +400,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 
 	duration := time.Since(start)
 	exitCode := procutil.ExtractExitCode(cmd, waitErr)
-	inline, truncated, logPath, procErr := m.finalizeSyncOutput(taskID, buf)
+	inline, truncated, logPath, procErr := m.finalizeSyncOutputForProject(taskID, project, buf)
 	if procErr != nil {
 		return nil, procErr
 	}
@@ -434,6 +435,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		Output:      inline,
 		Truncated:   truncated,
 		LogPath:     logPath,
+		LogID:       spilledLogID(taskID, logPath),
 		DurationMs:  duration.Milliseconds(),
 		TimedOut:    timedOut,
 		RuntimeMode: executor.Mode(),

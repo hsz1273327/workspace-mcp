@@ -608,6 +608,7 @@ func (m *Manager) CleanExpiredLogs(now time.Time) int {
 
 	cutoff := now.Add(-m.limits.TaskLogRetention)
 	removed := 0
+	var removedPaths map[string]struct{}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
 			continue
@@ -625,8 +626,15 @@ func (m *Manager) CleanExpiredLogs(now time.Time) int {
 			// cleanup refuses symlink swaps between ReadDir/Info and unlink.
 			if rmErr := security.RemoveTaskLogNoFollow(fullPath); rmErr == nil {
 				removed++
+				if removedPaths == nil {
+					removedPaths = make(map[string]struct{})
+				}
+				removedPaths[fullPath] = struct{}{}
 			}
 		}
 	}
+	m.mu.Lock()
+	m.pruneSpilledLogsByPathLocked(removedPaths, cutoff)
+	m.mu.Unlock()
 	return removed
 }
