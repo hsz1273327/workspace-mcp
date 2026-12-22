@@ -49,25 +49,6 @@ func TestEngineRedactParsedOutput_ClosesJSONEscapeBypass(t *testing.T) {
 		t.Fatalf("FormatSummary leaked decoded secret: %s", summary)
 	}
 
-	redacted := eng.redactParsedOutput(ParsedOutput{
-		FinalText:    "final " + secret,
-		SessionID:    "sess-" + secret,
-		StopReason:   "err-" + secret,
-		ErrorMessage: "msg-" + secret,
-		ToolCalls:    []string{"read " + secret},
-	})
-	for name, val := range map[string]string{
-		"FinalText":    redacted.FinalText,
-		"SessionID":    redacted.SessionID,
-		"StopReason":   redacted.StopReason,
-		"ErrorMessage": redacted.ErrorMessage,
-		"ToolCalls[0]": redacted.ToolCalls[0],
-	} {
-		if strings.Contains(val, secret) {
-			t.Fatalf("redactParsedOutput leaked secret in %s: %q", name, val)
-		}
-	}
-
 	// End-to-end Run with a fake script emitting the JSON-escaped secret on stdout.
 	repo := t.TempDir()
 	res, err := eng.Run(context.Background(), RunRequest{
@@ -383,31 +364,112 @@ func TestShortRepoHash_Length128Bits(t *testing.T) {
 }
 
 func TestRedactSecretsWithJSONEscapes_UnpairedSurrogateAndNoPlaceholderRescan(t *testing.T) {
-	secret := "sk-surrogate-6078"
-	// Unpaired high surrogate (\uD800) or low surrogate (\uDC00) immediately before \u0073\u006b ("sk")
-	// must emit U+FFFD for the unpaired surrogate alone and still decode + redact the following secret.
-	highPrefix := `{"text":"\uD800\u0073\u006b-surrogate-6078"}`
-	lowPrefix := `{"text":"\uDC00\u0073\u006b-surrogate-6078"}`
-	for name, input := range map[string]string{
-		"unpaired_high": highPrefix,
-		"unpaired_low":  lowPrefix,
-	} {
-		got := string(redactSecretsWithJSONEscapes([]byte(input), []string{secret}))
-		if strings.Contains(got, secret) || strings.Contains(got, `\u0073\u006b-surrogate-6078`) {
-			t.Fatalf("%s: unpaired surrogate allowed secret bypass: %q", name, got)
-		}
-		if !strings.Contains(got, "[REDACTED]") {
-			t.Fatalf("%s: expected [REDACTED], got %q", name, got)
-		}
+	cases := []struct {
+		name      string
+		secret    string
+		input     string
+		want      string
+		forbidden string
+	}{
+		{
+			name:      "unpaired_high_before_escaped_secret",
+			secret:    "sk-surrogate-6078",
+			input:     `{"text":"\uD800\u0073\u006b-surrogate-6078"}`,
+			want:      `{"text":"\uD800[REDACTED]"}`,
+			forbidden: `\u0073\u006b-surrogate-6078`,
+		},
+		{
+			name:      "unpaired_low_before_escaped_secret",
+			secret:    "sk-surrogate-6078",
+			input:     `{"text":"\uDC00\u0073\u006b-surrogate-6078"}`,
+			want:      `{"text":"\uDC00[REDACTED]"}`,
+			forbidden: `\u0073\u006b-surrogate-6078`,
+		},
+		{
+			name:      "unpaired_high_emits_ufffd",
+			secret:    "\uFFFD-marker",
+			input:     `{"text":"\uD800-marker"}`,
+			want:      `{"text":"[REDACTED]"}`,
+			forbidden: `\uD800-marker`,
+		},
+		{
+			name:      "high_followed_by_high_both_emit_ufffd_without_swallowing_secret",
+			secret:    "sk-surrogate-6078",
+			input:     `{"text":"\uD800\uD801\u0073\u006b-surrogate-6078"}`,
+			want:      `{"text":"\uD800\uD801[REDACTED]"}`,
+			forbidden: `\u0073\u006b-surrogate-6078`,
+		},
+		{
+			name:      "invalid_hex_uZZZZ_does_not_swallow_following_secret",
+			secret:    "sk-surrogate-6078",
+			input:     `{"text":"\uZZZZ\u0073\u006b-surrogate-6078"}`,
+			want:      `{"text":"\uZZZZ[REDACTED]"}`,
+			forbidden: `\u0073\u006b-surrogate-6078`,
+		},
+		{
+			name:      "valid_surrogate_pair_decoded_and_redacted",
+			secret:    "sk-😀-6078",
+			input:     `{"text":"sk-\uD83D\uDE00-6078"}`,
+			want:      `{"text":"[REDACTED]"}`,
+			forbidden: `\uD83D\uDE00`,
+		},
+		{
+			name:      "single_pass_no_placeholder_rescan",
+			secret:    "RED",
+			input:     `{"a":"RED","b":"\\"}`,
+			want:      `{"a":"[REDACTED]","b":"\\"}`,
+			forbidden: `[[REDACTED]`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := string(redactSecretsWithJSONEscapes([]byte(tc.input), []string{tc.secret}))
+			if got != tc.want {
+				t.Fatalf("got  %s\nwant %s", got, tc.want)
+			}
+			if tc.forbidden != "" && strings.Contains(got, tc.forbidden) {
+				t.Fatalf("output still contained forbidden substring %q: %s", tc.forbidden, got)
+			}
+		})
+	}
+}
+
+func TestEngine_FormatSummaryAndRedactSecretsWithExtra_SinglePassAndJSONEscapedBridgeToken(t *testing.T) {
+	// End-to-end FormatSummary must not rescan "[REDACTED]" when a secret is a substring like "RED".
+	t.Setenv("TEST_REV6183_SHORT_KEY", "RED")
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:       true,
+		ReviewEnabled: true,
+		Backend:       "pi",
+		Runtime:       "direct",
+		APIKeyEnvs:    []string{"TEST_REV6183_SHORT_KEY"},
+	}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	raw := []byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"value=RED \\\\ ok"}]}}`)
+	summary := eng.FormatSummary(raw)
+	if strings.Contains(summary, "[[REDACTED]") {
+		t.Fatalf("FormatSummary rescanned [REDACTED] placeholder: %q", summary)
+	}
+	if !strings.Contains(summary, "value=[REDACTED]") {
+		t.Fatalf("FormatSummary did not redact secret cleanly: %q", summary)
 	}
 
-	// Single-pass placeholder non-rescan invariant: a secret that is a substring of "[REDACTED]"
-	// (e.g. "RED") must not corrupt "[REDACTED]" into "[[REDACTED]ACTED]" when a backslash is present.
-	shortInput := `{"a":"RED","b":"\\"}`
-	once := string(redactSecretsWithJSONEscapes([]byte(shortInput), []string{"RED"}))
-	want := `{"a":"[REDACTED]","b":"\\"}`
-	if once != want {
-		t.Fatalf("placeholder rescan corruption:\ngot:  %s\nwant: %s", once, want)
+	// RedactSecretsWithExtra must scrub a JSON-escaped 64-hex bridge token even when Engine is nil.
+	bridgeToken := strings.Repeat("ab", 32)
+	escapedToken := `\u0061\u0062` + bridgeToken[2:]
+	payload := []byte(`{"env":"WORKSPACE_MCP_DC_BRIDGE_TOKEN=` + escapedToken + `"}`)
+	var nilEng *Engine
+	if got := string(nilEng.RedactSecretsWithExtra(payload, bridgeToken)); strings.Contains(got, bridgeToken) || strings.Contains(got, `\u0061\u0062`) || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("nil Engine.RedactSecretsWithExtra failed to scrub JSON-escaped bridge token: %q", got)
+	}
+	// Combined engine secrets + JSON-escaped bridge token in one pass.
+	combined := []byte(`{"k":"RED","t":"` + escapedToken + `"}`)
+	gotCombined := string(eng.RedactSecretsWithExtra(combined, bridgeToken))
+	wantCombined := `{"k":"[REDACTED]","t":"[REDACTED]"}`
+	if gotCombined != wantCombined {
+		t.Fatalf("RedactSecretsWithExtra combined mismatch:\ngot:  %s\nwant: %s", gotCombined, wantCombined)
 	}
 }
 

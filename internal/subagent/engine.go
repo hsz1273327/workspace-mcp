@@ -259,6 +259,45 @@ func (e *Engine) RedactSecrets(raw []byte) []byte {
 	return redactSecretsWithJSONEscapes(raw, e.secrets)
 }
 
+// RedactSecretsWithExtra scrubs all resolved LLM API keys plus any additional
+// caller-supplied ephemeral secrets (such as a DevContainer bridge bearer token)
+// in a single literal + JSON-escape-aware pass.
+func (e *Engine) RedactSecretsWithExtra(raw []byte, extra ...string) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	var base []string
+	if e != nil {
+		base = e.secrets
+	}
+	hasExtra := false
+	for _, s := range extra {
+		if s != "" {
+			hasExtra = true
+			break
+		}
+	}
+	if !hasExtra {
+		return e.RedactSecrets(raw)
+	}
+	merged := make([]string, 0, len(base)+len(extra))
+	merged = append(merged, base...)
+	for _, s := range extra {
+		if s != "" {
+			merged = append(merged, s)
+		}
+	}
+	//Why: Sort longest-first so literal fast-path security.RedactValues matches
+	// overlapping secrets deterministically, matching Engine.secrets ordering.
+	sort.Slice(merged, func(i, j int) bool {
+		if len(merged[i]) != len(merged[j]) {
+			return len(merged[i]) > len(merged[j])
+		}
+		return merged[i] < merged[j]
+	})
+	return redactSecretsWithJSONEscapes(raw, merged)
+}
+
 // RedactString scrubs all resolved LLM API keys from s.
 func (e *Engine) RedactString(s string) string {
 	if e == nil || len(e.secrets) == 0 || s == "" {
@@ -452,9 +491,10 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	cleanStdout := e.RedactSecrets(stdoutBuf.Bytes())
 	cleanStderr := e.RedactSecrets(stderrBuf.Bytes())
-	//Why: Re-redact decoded fields after ParseOutput so JSON unicode-escaped secrets
-	// (e.g. sk-test\u005fsecret) cannot exfiltrate via FinalText or /v1/review.
-	parsed := e.redactParsedOutput(e.activeDriver().ParseOutput(cleanStdout))
+	//Why: RedactSecrets already scrubs both literal and JSON-escaped secrets in a
+	// single pass over raw stdout; parse cleanStdout directly without re-redacting
+	// so "[REDACTED]" placeholders are never rescanned by substring secrets like "RED".
+	parsed := e.activeDriver().ParseOutput(cleanStdout)
 
 	errMsg := parsed.ErrorMessage
 	if errMsg == "" && exitCode != 0 && len(cleanStderr) > 0 {
