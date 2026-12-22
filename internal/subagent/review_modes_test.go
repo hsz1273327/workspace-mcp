@@ -74,6 +74,9 @@ func TestValidateReviewExcludePaths(t *testing.T) {
 		{".git/config"},
 		{"sub/.GIT/HEAD"},
 		{"bad\npath"},
+		{"bad\tpath"},
+		{"bad\x1bpath"},
+		{"docs\\..\\secret"},
 		{strings.Repeat("a", maxReviewExcludePathLen+1)},
 		tooMany,
 	}
@@ -270,6 +273,79 @@ func TestPrepareReviewSecurityAndArch(t *testing.T) {
 	}
 	if !strings.Contains(archPrep.DiffPatch, "func helper()") {
 		t.Fatalf("expected main.go diff retained, got:\n%s", archPrep.DiffPatch)
+	}
+
+	// Commit changes on a feature branch to test diff-range (master...feature/ex) and
+	// clean-tree no-base_ref (git show fallback) exclusion filtering.
+	runGit("checkout", "-b", "feature/ex")
+	runGit("add", "main.go", "docs/guide.md")
+	runGit("commit", "-m", "update main and docs")
+
+	rangePrep, err := eng.PrepareReview(ctx, ReviewPrepareOptions{
+		Mode:         "diff",
+		Project:      "github.com/example/repo",
+		RepoRoot:     repoDir,
+		BaseRef:      "master",
+		HeadRef:      "feature/ex",
+		ExcludePaths: []string{"docs/"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview diff range failed: %v", err)
+	}
+	defer rangePrep.Cleanup()
+	if strings.Contains(rangePrep.ChangeSummary, "docs/guide.md") || strings.Contains(rangePrep.DiffPatch, "docs/guide.md") {
+		t.Fatalf("expected docs/guide.md excluded from diff range:\nsummary=%s\npatch=%s", rangePrep.ChangeSummary, rangePrep.DiffPatch)
+	}
+	if !strings.Contains(rangePrep.DiffPatch, "func helper()") {
+		t.Fatalf("expected main.go retained in diff range, got:\n%s", rangePrep.DiffPatch)
+	}
+
+	showPrep, err := eng.PrepareReview(ctx, ReviewPrepareOptions{
+		Mode:         "diff",
+		Project:      "github.com/example/repo",
+		RepoRoot:     repoDir,
+		ExcludePaths: []string{"docs/"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview clean-tree show fallback failed: %v", err)
+	}
+	defer showPrep.Cleanup()
+	if strings.Contains(showPrep.ChangeSummary, "docs/guide.md") || strings.Contains(showPrep.DiffPatch, "docs/guide.md") {
+		t.Fatalf("expected docs/guide.md excluded from git show fallback:\nsummary=%s\npatch=%s", showPrep.ChangeSummary, showPrep.DiffPatch)
+	}
+	if !strings.Contains(showPrep.DiffPatch, "func helper()") {
+		t.Fatalf("expected main.go retained in git show fallback, got:\n%s", showPrep.DiffPatch)
+	}
+
+	// Regression: custom diff/full prompts apply to diff/full modes only; security/arch always use built-in prompts.
+	customEng := &Engine{
+		workspaceRoot:    root,
+		output:           security.NewOutputProcessor("", 0, nil),
+		diffReviewPrompt: "CUSTOM_DIFF_PROMPT_MARKER",
+		fullReviewPrompt: "CUSTOM_FULL_PROMPT_MARKER",
+	}
+	for _, tc := range []struct {
+		mode        string
+		wantPresent string
+		wantAbsent  string
+	}{
+		{"diff", "CUSTOM_DIFF_PROMPT_MARKER", "application security reviewer"},
+		{"full", "CUSTOM_FULL_PROMPT_MARKER", "principal software architect"},
+		{"security", "application security reviewer", "CUSTOM_DIFF_PROMPT_MARKER"},
+		{"arch", "principal software architect", "CUSTOM_FULL_PROMPT_MARKER"},
+	} {
+		p, err := customEng.PrepareReview(ctx, ReviewPrepareOptions{
+			Mode:     tc.mode,
+			Project:  "github.com/example/repo",
+			RepoRoot: repoDir,
+		})
+		if err != nil {
+			t.Fatalf("PrepareReview(%s) with custom prompts failed: %v", tc.mode, err)
+		}
+		p.Cleanup()
+		if !strings.Contains(p.Prompt, tc.wantPresent) || strings.Contains(p.Prompt, tc.wantAbsent) {
+			t.Fatalf("mode %s prompt contract mismatch: want %q, absent %q\n%s", tc.mode, tc.wantPresent, tc.wantAbsent, p.Prompt)
+		}
 	}
 }
 

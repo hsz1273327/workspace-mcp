@@ -156,7 +156,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        security.ToolReviewCode,
-		Description: "Run an independent, strict read-only code review asynchronously using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's configured review prompt (diff, full, security, or arch mode, plus optional exclude_paths/exclude_categories/min_severity filters). Always returns immediately with a task_id (never blocks the caller session); monitor via bg_task(action=wait|list|kill) or rely on the completion notification (which includes the parsed review summary).",
+		Description: "Run an independent, strict read-only code review asynchronously using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's review prompts (configurable diff/full prompts and built-in security/arch prompts, plus optional exclude_paths/exclude_categories/min_severity filters). Always returns immediately with a task_id (never blocks the caller session); monitor via bg_task(action=wait|list|kill) or rely on the completion notification (which includes the parsed review summary).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input ReviewCodeInput) (*sdkmcp.CallToolResult, any, error) {
 		target := strings.TrimSpace(input.WorkDir)
 		if target == "" {
@@ -274,8 +274,15 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, onRelease func(), title, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
 	var prepCmd *subagent.PreparedCommand
 	label := fmt.Sprintf("review_code[%s] (%s)", prepReview.Mode, prepReview.Project)
-	if prepReview.Mode != subagent.ReviewModeFull && (prepReview.BaseRef != "" || prepReview.HeadRef != "") {
-		label = fmt.Sprintf("review_code[%s] (%s %s...%s)", prepReview.Mode, prepReview.Project, prepReview.BaseRef, prepReview.HeadRef)
+	if prepReview.Mode != subagent.ReviewModeFull {
+		switch {
+		case prepReview.BaseRef != "" && prepReview.HeadRef != "":
+			label = fmt.Sprintf("review_code[%s] (%s %s...%s)", prepReview.Mode, prepReview.Project, prepReview.BaseRef, prepReview.HeadRef)
+		case prepReview.BaseRef != "":
+			label = fmt.Sprintf("review_code[%s] (%s base=%s)", prepReview.Mode, prepReview.Project, prepReview.BaseRef)
+		case prepReview.HeadRef != "":
+			label = fmt.Sprintf("review_code[%s] (%s head=%s)", prepReview.Mode, prepReview.Project, prepReview.HeadRef)
+		}
 	}
 	if title != "" {
 		label = fmt.Sprintf("review_code[%s]: %s (%s)", prepReview.Mode, title, prepReview.Project)

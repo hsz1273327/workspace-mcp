@@ -141,9 +141,10 @@ func ValidateReviewExcludePaths(paths []string) ([]string, error) {
 		if len(p) > maxReviewExcludePathLen {
 			return nil, fmt.Errorf("invalid exclude_paths entry %q: exceeds %d characters", raw, maxReviewExcludePathLen)
 		}
-		//Why: Reject leading '-' and ':' (git pathspec magic) and absolute/control-char inputs
-		// so exclusion filters remain strictly repo-relative and cannot manipulate prompt or shell syntax.
-		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || filepath.IsAbs(p) || strings.ContainsAny(p, "\r\n\x00") {
+		//Why: Reject leading '-' and ':' (git pathspec magic), backslashes (cross-platform
+		// glob/path consistency), and all C0/DEL control chars so exclusion filters remain
+		// strictly repo-relative and cannot manipulate prompt or git pathspec parsing.
+		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || filepath.IsAbs(p) || strings.ContainsRune(p, '\\') || hasControlRune(p) {
 			return nil, fmt.Errorf("invalid exclude_paths entry %q", raw)
 		}
 		cleaned := filepath.ToSlash(filepath.Clean(p))
@@ -191,6 +192,15 @@ func ValidateReviewExcludeCategories(categories []string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+func hasControlRune(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func isValidReviewCategoryToken(s string) bool {

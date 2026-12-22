@@ -234,11 +234,19 @@ func TestReviewCodeMCPToolRBACAndBackground(t *testing.T) {
 	if archPayload["mode"] != string(subagent.ReviewModeArch) {
 		t.Fatalf("expected arch mode payload, got %+v", archPayload)
 	}
-	if tid, _ := archPayload["task_id"].(string); tid != "" {
-		_, _ = deps.Tasks.WaitBG(context.Background(), tid, 0, 32768, 10*time.Second)
+	archTaskID, _ := archPayload["task_id"].(string)
+	if !strings.HasPrefix(archTaskID, "rev-") {
+		t.Fatalf("expected rev- task_id for arch review, got %+v", archPayload)
+	}
+	archWaitRes, err := deps.Tasks.WaitBG(context.Background(), archTaskID, 0, 32768, 10*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG(arch): %v", err)
+	}
+	if archWaitRes.Task.Status != task.BGStatusCompleted || !strings.Contains(archWaitRes.Output, "APPROVE") {
+		t.Fatalf("unexpected arch review outcome: %+v", archWaitRes)
 	}
 
-	// Invalid exclude_paths via MCP -> rejected with tool error
+	// Invalid exclude_paths via MCP -> rejected with exclude_paths validation error
 	badFilterRes, badFilterErr := cliSess.CallTool(ctxRev, &sdkmcp.CallToolParams{
 		Name: security.ToolReviewCode,
 		Arguments: map[string]any{
@@ -247,8 +255,16 @@ func TestReviewCodeMCPToolRBACAndBackground(t *testing.T) {
 			"exclude_paths": []string{"../escape"},
 		},
 	})
-	if badFilterErr == nil && (badFilterRes == nil || !badFilterRes.IsError) {
-		t.Fatalf("expected error for invalid exclude_paths via MCP, got res=%+v", badFilterRes)
+	var badMsg string
+	if badFilterErr != nil {
+		badMsg = badFilterErr.Error()
+	} else if badFilterRes != nil && badFilterRes.IsError && len(badFilterRes.Content) > 0 {
+		if tc, ok := badFilterRes.Content[0].(*sdkmcp.TextContent); ok {
+			badMsg = tc.Text
+		}
+	}
+	if !strings.Contains(badMsg, "exclude_paths") {
+		t.Fatalf("expected exclude_paths validation error via MCP, got err=%v res=%+v", badFilterErr, badFilterRes)
 	}
 
 	// Developer WITHOUT allow_subagent_review=true must NOT see or call review_code.
@@ -298,6 +314,7 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 
 	// 2. Enabled -> auth, method, project allowlist, and happy path
 	deps, _ := setupReviewTestDeps(t, true)
+	deps.Config.Subagent.ReviewHTTP.RateLimitPerMin = 50
 	h, err := NewHTTPHandler(deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler(on): %v", err)

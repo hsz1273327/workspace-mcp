@@ -24,7 +24,7 @@ const (
 	diffPatchTimeout      = 15 * time.Second
 )
 
-// ReviewMode selects between change-focused diff review and whole-repository (or subtree) full audit.
+// ReviewMode selects the code review mode: diff, full, security, or arch.
 type ReviewMode string
 
 const (
