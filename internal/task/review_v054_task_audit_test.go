@@ -47,7 +47,7 @@ func newAuditManager(t *testing.T, ws string) *Manager {
 			Enabled:             true,
 			PublicSurfaceGlobs:  []string{"internal/mcp/**"},
 			DocGlobs:            []string{"README.md", "README.zh-CN.md"},
-			DocsReviewedTrailer: "Docs-Reviewed",
+			DocsReviewedTrailer: "Docs-Reviewed: verified",
 	}
 	return m
 }
@@ -84,6 +84,11 @@ func TestVerifyCheckpointEvidenceDocs_RootCommitAndMergeCommit(t *testing.T) {
 		t.Fatal("expected root commit docs checkpoint without docs/trailer to fail closed")
 	}
 
+	run("commit", "--amend", "-m", "root commit with trailer\n\nDocs-Reviewed: verified")
+	if _, _, err := m.verifyCheckpointEvidence(context.Background(), "github.com/owner/repo", repo, repo, "docs", "", "", ""); err != nil {
+		t.Fatalf("expected root commit with Docs-Reviewed trailer to pass, got %v", err)
+	}
+
 	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# demo\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +111,11 @@ func TestVerifyCheckpointEvidenceDocs_RootCommitAndMergeCommit(t *testing.T) {
 	_, _, err = m.verifyCheckpointEvidence(context.Background(), "github.com/owner/repo", repo, repo, "docs", "", "", "")
 	if err == nil {
 		t.Fatal("expected merge commit docs checkpoint with public-surface changes and no docs/trailer to fail closed")
+	}
+
+	run("commit", "--amend", "-m", "merge topic\n\nDocs-Reviewed: verified")
+	if _, _, err := m.verifyCheckpointEvidence(context.Background(), "github.com/owner/repo", repo, repo, "docs", "", "", ""); err != nil {
+		t.Fatalf("expected merge commit with Docs-Reviewed trailer to pass, got %v", err)
 	}
 }
 
@@ -147,6 +157,46 @@ func TestVerifyCheckpointEvidenceDocs_StagedDoesNotMaskUnstagedOrUntracked(t *te
 	_, _, err := m.verifyCheckpointEvidence(context.Background(), "github.com/owner/repo", repo, repo, "docs", "", "", "")
 	if err == nil {
 		t.Fatal("expected staged non-public edit not to mask untracked public-surface file")
+	}
+
+	// Verify unstaged public-surface change is not masked by staged non-public edit.
+	if err := os.Remove(filepath.Join(repo, "internal", "mcp", "new_tool.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "internal", "mcp", "unstaged_tool.go"), []byte("package mcp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "internal/mcp/unstaged_tool.go")
+	run("commit", "-m", "seed tracked public file\n\nDocs-Reviewed: verified")
+	if err := os.WriteFile(filepath.Join(repo, "internal", "mcp", "unstaged_tool.go"), []byte("package mcp // changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "notes.txt"), []byte("updated again\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "notes.txt")
+	if _, _, err := m.verifyCheckpointEvidence(context.Background(), "github.com/owner/repo", repo, repo, "docs", "", "", ""); err == nil {
+		t.Fatal("expected staged non-public edit not to mask unstaged public-surface file")
+	}
+
+	// Restore tracked public file, commit a public change without docs/trailer,
+	// then verify neither an untracked scratch file nor a staged non-public edit masks HEAD.
+	run("checkout", "--", "internal/mcp/unstaged_tool.go")
+	run("reset", "HEAD", "--", "notes.txt")
+	if err := os.WriteFile(filepath.Join(repo, "internal", "mcp", "head_tool.go"), []byte("package mcp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "internal/mcp/head_tool.go")
+	run("commit", "-m", "head commit touching public surface without docs")
+	if err := os.WriteFile(filepath.Join(repo, "scratch.txt"), []byte("scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.verifyCheckpointEvidence(context.Background(), "github.com/owner/repo", repo, repo, "docs", "", "", ""); err == nil {
+		t.Fatal("expected untracked scratch file not to mask HEAD public-surface change")
+	}
+	run("add", "notes.txt")
+	if _, _, err := m.verifyCheckpointEvidence(context.Background(), "github.com/owner/repo", repo, repo, "docs", "", "", ""); err == nil {
+		t.Fatal("expected staged non-public edit not to mask HEAD public-surface change")
 	}
 }
 

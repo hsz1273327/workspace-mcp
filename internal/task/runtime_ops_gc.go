@@ -608,7 +608,9 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 		pruneArgs = append(pruneArgs, "-c", "safe.directory="+mainRepo, "-C", mainRepo, "worktree", "prune")
 		cmd := exec.CommandContext(pruneCtx, "git", pruneArgs...)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
-		_ = cmd.Run()
+		if pruneErr := cmd.Run(); pruneErr != nil {
+			return fmt.Errorf("removed review worktree %q but git worktree prune failed: %w", rel, pruneErr)
+		}
 	}
 	return nil
 }

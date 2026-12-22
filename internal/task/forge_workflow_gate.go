@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -598,7 +599,14 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 				return "", "", err
 			}
 		}
-		if len(staged) == 0 && len(worktreeFiles) == 0 {
+		//Why: Always inspect HEAD when it exists (independent of staged/worktree layers)
+		// so an untracked scratch file or unrelated non-public edit cannot bypass
+		// HEAD's Docs-Reviewed trailer and doc-glob checks.
+		headCheckArgs := append(append([]string{}, security.SafeGitArgs(false)...), "rev-parse", "--verify", "--quiet", "HEAD")
+		headCheck := exec.CommandContext(ctx, "git", headCheckArgs...)
+		headCheck.Dir = resolvedDir
+		headCheck.Env = cmdEnv
+		if headCheck.Run() == nil {
 			//Why: Pass --root and -m to diff-tree so root commits and merge commits
 			// still enumerate their changed files instead of returning an empty list.
 			headFilesRaw, headErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--root", "-m", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
