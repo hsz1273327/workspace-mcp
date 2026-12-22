@@ -297,75 +297,20 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	}
 	defer closeParent()
 
-	overwritten := false
-	if existing, statErr := parentRoot.Lstat(destBaseName); statErr == nil {
-		if existing.IsDir() {
-			return nil, fmt.Errorf("destination %q is a directory", dest)
-		}
-		if existing.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
-		}
-		if !overwrite {
-			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-		}
-		overwritten = true
-	} else if !os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("check outbox destination %q: %w", dest, statErr)
-	}
-
-	tmpFile, tmpRel, err := createRootTempFile(parentRoot, ".", ".export-asset-")
+	written, overwritten, err := atomicCopyToPinnedDir(parentRoot, pinnedCopySpec{
+		destBaseName:  destBaseName,
+		destLabel:     dest,
+		destKind:      "outbox destination",
+		sourceLabel:   source,
+		sourceKind:    "workspace source",
+		assetKind:     "exported asset",
+		tmpPrefix:     ".export-asset-",
+		maxBytesField: "max_export_bytes",
+		maxBytes:      maxBytes,
+		overwrite:     overwrite,
+	}, srcFile)
 	if err != nil {
-		return nil, fmt.Errorf("create temp file for %q: %w", dest, err)
-	}
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = parentRoot.Remove(tmpRel)
-		}
-	}()
-
-	written, copyErr := io.Copy(tmpFile, io.LimitReader(srcFile, maxBytes+1))
-	closeErr := tmpFile.Close()
-	if copyErr != nil {
-		return nil, fmt.Errorf("copy workspace source %q: %w", source, copyErr)
-	}
-	if closeErr != nil {
-		return nil, fmt.Errorf("close temp file: %w", closeErr)
-	}
-	if written > maxBytes {
-		return nil, fmt.Errorf("workspace source %q exceeds max_export_bytes (%d)", source, maxBytes)
-	}
-	if chmodErr := parentRoot.Chmod(tmpRel, 0o644); chmodErr != nil {
-		return nil, fmt.Errorf("chmod exported asset: %w", chmodErr)
-	}
-
-	if existing, statErr := parentRoot.Lstat(destBaseName); statErr == nil {
-		if existing.IsDir() {
-			return nil, fmt.Errorf("destination %q is a directory", dest)
-		}
-		if existing.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
-		}
-		if !overwrite {
-			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-		}
-		overwritten = true
-	} else if !os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("re-check outbox destination %q: %w", dest, statErr)
-	}
-
-	if !overwrite {
-		if linkErr := parentRoot.Link(tmpRel, destBaseName); linkErr != nil {
-			if errors.Is(linkErr, os.ErrExist) {
-				return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-			}
-			return nil, fmt.Errorf("finalize exported asset %q: %w", dest, linkErr)
-		}
-	} else {
-		if renameErr := parentRoot.Rename(tmpRel, destBaseName); renameErr != nil {
-			return nil, fmt.Errorf("finalize exported asset %q: %w", dest, renameErr)
-		}
-		renamed = true
+		return nil, err
 	}
 
 	finalDest := filepath.Join(outboxGuard.Root(), relDestCheck)
@@ -491,4 +436,96 @@ func openOrCreateNoSymlinkParentRoot(root *os.Root, relParentDir string) (*os.Ro
 		closeCur = func() { _ = cur.Close() }
 	}
 	return cur, closeCur, nil
+}
+
+type pinnedCopySpec struct {
+	destBaseName  string
+	destLabel     string
+	destKind      string
+	sourceLabel   string
+	sourceKind    string
+	assetKind     string
+	tmpPrefix     string
+	maxBytesField string
+	maxBytes      int64
+	overwrite     bool
+}
+
+// atomicCopyToPinnedDir streams src into a temporary file inside a handle-pinned parent
+// directory (enforcing maxBytes) and atomically publishes it via Link (overwrite=false)
+// or Rename (overwrite=true) while refusing directories and symlinks at destBaseName.
+func atomicCopyToPinnedDir(parentRoot *os.Root, spec pinnedCopySpec, src io.Reader) (int64, bool, error) {
+	overwritten, err := checkPinnedDestSlot(parentRoot, spec.destBaseName, spec.destLabel, "check "+spec.destKind, spec.overwrite)
+	if err != nil {
+		return 0, false, err
+	}
+
+	tmpFile, tmpRel, err := createRootTempFile(parentRoot, ".", spec.tmpPrefix)
+	if err != nil {
+		return 0, false, fmt.Errorf("create temp file for %q: %w", spec.destLabel, err)
+	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = parentRoot.Remove(tmpRel)
+		}
+	}()
+
+	written, copyErr := io.Copy(tmpFile, io.LimitReader(src, spec.maxBytes+1))
+	closeErr := tmpFile.Close()
+	if copyErr != nil {
+		return 0, false, fmt.Errorf("copy %s %q: %w", spec.sourceKind, spec.sourceLabel, copyErr)
+	}
+	if closeErr != nil {
+		return 0, false, fmt.Errorf("close temp file: %w", closeErr)
+	}
+	if written > spec.maxBytes {
+		return 0, false, fmt.Errorf("%s %q exceeds %s (%d)", spec.sourceKind, spec.sourceLabel, spec.maxBytesField, spec.maxBytes)
+	}
+	if chmodErr := parentRoot.Chmod(tmpRel, 0o644); chmodErr != nil {
+		return 0, false, fmt.Errorf("chmod %s: %w", spec.assetKind, chmodErr)
+	}
+
+	rechecked, err := checkPinnedDestSlot(parentRoot, spec.destBaseName, spec.destLabel, "re-check "+spec.destKind, spec.overwrite)
+	if err != nil {
+		return 0, false, err
+	}
+	overwritten = overwritten || rechecked
+
+	if !spec.overwrite {
+		// Use parentRoot.Link for kernel-atomic, fd-confined creation without clobbering.
+		if linkErr := parentRoot.Link(tmpRel, spec.destBaseName); linkErr != nil {
+			if errors.Is(linkErr, os.ErrExist) {
+				return 0, false, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", spec.destLabel)
+			}
+			return 0, false, fmt.Errorf("finalize %s %q: %w", spec.assetKind, spec.destLabel, linkErr)
+		}
+		// Keep renamed=false so deferred parentRoot.Remove(tmpRel) removes the temporary hardlink.
+	} else {
+		if renameErr := parentRoot.Rename(tmpRel, spec.destBaseName); renameErr != nil {
+			return 0, false, fmt.Errorf("finalize %s %q: %w", spec.assetKind, spec.destLabel, renameErr)
+		}
+		renamed = true
+	}
+	return written, overwritten, nil
+}
+
+func checkPinnedDestSlot(parentRoot *os.Root, destBaseName, destLabel, opLabel string, overwrite bool) (bool, error) {
+	existing, statErr := parentRoot.Lstat(destBaseName)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%s %q: %w", opLabel, destLabel, statErr)
+	}
+	if existing.IsDir() {
+		return false, fmt.Errorf("destination %q is a directory", destLabel)
+	}
+	if existing.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("destination %q is a symlink; refusing to overwrite", destLabel)
+	}
+	if !overwrite {
+		return false, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", destLabel)
+	}
+	return true, nil
 }

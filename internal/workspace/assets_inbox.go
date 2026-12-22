@@ -3,7 +3,6 @@ package workspace
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -248,77 +247,20 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	}
 	defer closeParent()
 
-	overwritten := false
-	if existing, statErr := parentRoot.Lstat(destBaseName); statErr == nil {
-		if existing.IsDir() {
-			return nil, fmt.Errorf("destination %q is a directory", dest)
-		}
-		if existing.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
-		}
-		if !overwrite {
-			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-		}
-		overwritten = true
-	} else if !os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("check destination %q: %w", dest, statErr)
-	}
-
-	tmpFile, tmpRel, err := createRootTempFile(parentRoot, ".", ".import-asset-")
+	written, overwritten, err := atomicCopyToPinnedDir(parentRoot, pinnedCopySpec{
+		destBaseName:  destBaseName,
+		destLabel:     dest,
+		destKind:      "destination",
+		sourceLabel:   source,
+		sourceKind:    "inbox source",
+		assetKind:     "imported asset",
+		tmpPrefix:     ".import-asset-",
+		maxBytesField: "max_import_bytes",
+		maxBytes:      maxBytes,
+		overwrite:     overwrite,
+	}, srcFile)
 	if err != nil {
-		return nil, fmt.Errorf("create temp file for %q: %w", dest, err)
-	}
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = parentRoot.Remove(tmpRel)
-		}
-	}()
-
-	written, copyErr := io.Copy(tmpFile, io.LimitReader(srcFile, maxBytes+1))
-	closeErr := tmpFile.Close()
-	if copyErr != nil {
-		return nil, fmt.Errorf("copy inbox source %q: %w", source, copyErr)
-	}
-	if closeErr != nil {
-		return nil, fmt.Errorf("close temp file: %w", closeErr)
-	}
-	if written > maxBytes {
-		return nil, fmt.Errorf("inbox source %q exceeds max_import_bytes (%d)", source, maxBytes)
-	}
-	if chmodErr := parentRoot.Chmod(tmpRel, 0o644); chmodErr != nil {
-		return nil, fmt.Errorf("chmod imported asset: %w", chmodErr)
-	}
-
-	if existing, statErr := parentRoot.Lstat(destBaseName); statErr == nil {
-		if existing.IsDir() {
-			return nil, fmt.Errorf("destination %q is a directory", dest)
-		}
-		if existing.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
-		}
-		if !overwrite {
-			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-		}
-		overwritten = true
-	} else if !os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("re-check destination %q: %w", dest, statErr)
-	}
-
-	if !overwrite {
-		// Use parentRoot.Link for kernel-atomic, fd-confined creation without clobbering.
-		if linkErr := parentRoot.Link(tmpRel, destBaseName); linkErr != nil {
-			if errors.Is(linkErr, os.ErrExist) {
-				return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-			}
-			return nil, fmt.Errorf("finalize imported asset %q: %w", dest, linkErr)
-		}
-		// Keep renamed=false so deferred parentRoot.Remove(tmpRel) removes the temporary hardlink.
-	} else {
-		if renameErr := parentRoot.Rename(tmpRel, destBaseName); renameErr != nil {
-			return nil, fmt.Errorf("finalize imported asset %q: %w", dest, renameErr)
-		}
-		renamed = true
+		return nil, err
 	}
 
 	finalDest := filepath.Join(repoRoot, relDestCheck)
