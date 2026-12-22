@@ -13,6 +13,10 @@ import (
 // PathGuard.ResolveDir to deterministically test symlink-swap TOCTOU races.
 var afterResolveDirHook func()
 
+// afterInboxResolveDirHook is an optional test-only hook invoked immediately after
+// inboxGuard.ResolveDir to deterministically test ancestor symlink-swap TOCTOU races.
+var afterInboxResolveDirHook func()
+
 // beforeGitStatusExecHook is an optional test-only hook invoked immediately before
 // running the git status subprocess after pinning the directory handle.
 var beforeGitStatusExecHook func()
@@ -20,11 +24,16 @@ var beforeGitStatusExecHook func()
 // openPinnedDir pins resolvedDir as an *os.Root by opening the workspace root first
 // and descending one path segment at a time while rejecting symlinks and non-directories.
 //
-//Why: PathGuard.ResolveDir returns a path string; re-opening that string later via
+// Why: PathGuard.ResolveDir returns a path string; re-opening that string later via
 // filepath.WalkDir or external subprocesses is vulnerable to symlink-swap TOCTOU races
 // where an intermediate directory is replaced with a symlink outside the workspace.
 func (s *Service) openPinnedDir(resolvedDir string) (*os.Root, error) {
-	rootAbs := s.guard.Root()
+	return openPinnedDirUnderRoot(s.guard.Root(), resolvedDir)
+}
+
+// openPinnedDirUnderRoot pins resolvedDir beneath rootAbs as an *os.Root by descending
+// one path segment at a time while rejecting symlinks and non-directories.
+func openPinnedDirUnderRoot(rootAbs, resolvedDir string) (*os.Root, error) {
 	rel, err := filepath.Rel(rootAbs, resolvedDir)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return nil, fmt.Errorf("directory %q escapes workspace root", resolvedDir)

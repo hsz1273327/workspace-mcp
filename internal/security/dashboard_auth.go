@@ -36,7 +36,10 @@ func (s *BuiltinOAuthServer) VerifyDashboardLogin(r *http.Request, clientID, pas
 
 	cid := strings.TrimSpace(clientID)
 	client := s.findClient(cid)
-	passOK := verifyPassword(password, s.adminPassword)
+	busyLimited, passOK := s.verifyAdminPasswordWithGlobalLimit(password, globalLimited)
+	if busyLimited {
+		return true, false
+	}
 	if client == nil || !passOK {
 		if globalLimited {
 			return true, false
@@ -78,7 +81,7 @@ func (s *BuiltinOAuthServer) IssueDashboardCSRFCookieWithTTL(w http.ResponseWrit
 // EnsureDashboardCSRFCookieWithTTL reuses a valid existing dashboard CSRF cookie token on r
 // (refreshing its TTL on w) or mints a fresh token when absent/malformed.
 //
-//Why: Rotating the CSRF cookie on every GET /tasks invalidates logout forms in other open
+// Why: Rotating the CSRF cookie on every GET /tasks invalidates logout forms in other open
 // dashboard tabs; reusing a valid 48-hex-char token preserves multi-tab logout while still
 // refreshing the cookie TTL to match the dashboard session lifetime.
 func (s *BuiltinOAuthServer) EnsureDashboardCSRFCookieWithTTL(w http.ResponseWriter, r *http.Request, cookiePath string, ttl time.Duration) (string, error) {

@@ -6,12 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -181,6 +177,8 @@ type BuiltinOAuthServer struct {
 	failedLogins       map[string][]time.Time        // keyed by client IP
 	globalFailedLogins []time.Time                   // global failed login timestamps across all IPs
 	failedTokenReqs    map[string][]time.Time        // keyed by client IP for /oauth/token failures
+	globalVerifySem    chan struct{}                 // bounds concurrent password hashing under global rate limit
+	verifyPasswordFn   func(password, configured string) bool
 
 	dashboardMu          sync.Mutex
 	revokedDashboardJTIs map[string]int64 // dashboard session jti -> exp unix timestamp
@@ -321,6 +319,7 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 		refreshTokens:    make(map[string]refreshTokenRecord),
 		failedLogins:     make(map[string][]time.Time),
 		failedTokenReqs:  make(map[string][]time.Time),
+		globalVerifySem:  make(chan struct{}, 1),
 
 		revokedDashboardJTIs: make(map[string]int64),
 	}
@@ -411,164 +410,6 @@ func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 		)
 		next.ServeHTTP(w, r.WithContext(WithBearerAuthenticated(WithOAuthClientID(r.Context(), claims.ClientID))))
 	})
-}
-
-func (s *BuiltinOAuthServer) loadStateFile() error {
-	cleaned := filepath.Clean(strings.TrimSpace(s.stateFile))
-	if !filepath.IsAbs(cleaned) {
-		return fmt.Errorf("state_file %q must be an absolute path", s.stateFile)
-	}
-	dir := filepath.Dir(cleaned)
-	base := filepath.Base(cleaned)
-	if base == "." || base == string(filepath.Separator) || base == "" {
-		return fmt.Errorf("state_file %q must reference a file", s.stateFile)
-	}
-	//Why: Reject a symlinked parent directory or symlinked/over-permissive state_file
-	// and read via fd-pinned SafeRoot (O_NOFOLLOW + RegularOnly + bounded size) so
-	// untrusted co-tenants cannot swap or plant refresh token hashes via symlinks/FIFOs.
-	if dirInfo, lerr := os.Lstat(dir); lerr != nil {
-		if errors.Is(lerr, os.ErrNotExist) {
-			return nil
-		}
-		return lerr
-	} else if dirInfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("state_file parent directory %q must not be a symlink", dir)
-	}
-	root, err := OpenSafeRoot(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	defer func() { _ = root.Close() }()
-
-	f, err := OpenReadOnlyInRoot(root, base, SafeOpenOptions{
-		RejectSymlinks: true,
-		RegularOnly:    true,
-		DenyHardlinks:  true,
-		MaxBytes:       builtinMaxStateFileBytes,
-	})
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("state_file %q has overly permissive mode %04o (group/other permissions must be 0, e.g. 0600)", s.stateFile, info.Mode().Perm())
-	}
-	if !fileOwnedByCurrentUser(info) {
-		return fmt.Errorf("state_file %q must be owned by the current process user", s.stateFile)
-	}
-	if info.Size() > builtinMaxStateFileBytes {
-		return fmt.Errorf("state_file %q: %w", s.stateFile, ErrFileTooLarge)
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, builtinMaxStateFileBytes+1))
-	if err != nil {
-		return err
-	}
-	if int64(len(raw)) > builtinMaxStateFileBytes {
-		return fmt.Errorf("state_file %q: %w", s.stateFile, ErrFileTooLarge)
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil
-	}
-	var st persistedOAuthState
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return err
-	}
-	now := s.nowFunc()
-	for h, rec := range st.RefreshTokens {
-		if now.Before(rec.ExpiresAt) {
-			s.refreshTokens[h] = rec
-		}
-	}
-	nowUnix := now.Unix()
-	if s.revokedDashboardJTIs == nil {
-		s.revokedDashboardJTIs = make(map[string]int64)
-	}
-	for jti, exp := range st.RevokedDashboardJTIs {
-		if jti != "" && exp > nowUnix {
-			s.revokedDashboardJTIs[jti] = exp
-		}
-	}
-	return nil
-}
-
-func (s *BuiltinOAuthServer) saveStateFileLocked() error {
-	if s.stateFile == "" {
-		return nil
-	}
-	dir := filepath.Dir(s.stateFile)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	//Why: Snapshot active dashboard revocations under s.dashboardMu (always acquired after s.mu)
-	// so logout revocations survive server restarts when a persistent signing secret is configured.
-	now := time.Now()
-	if s.nowFunc != nil {
-		now = s.nowFunc()
-	}
-	nowUnix := now.Unix()
-	var revokedCopy map[string]int64
-	s.dashboardMu.Lock()
-	s.pruneRevokedDashboardJTIsLocked(nowUnix)
-	if len(s.revokedDashboardJTIs) > 0 {
-		revokedCopy = make(map[string]int64, len(s.revokedDashboardJTIs))
-		for jti, exp := range s.revokedDashboardJTIs {
-			revokedCopy[jti] = exp
-		}
-	}
-	s.dashboardMu.Unlock()
-	raw, err := json.MarshalIndent(persistedOAuthState{
-		RefreshTokens:        s.refreshTokens,
-		RevokedDashboardJTIs: revokedCopy,
-	}, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".oauth-state-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	//Why: Sync the temp file before closing and renaming so a sudden crash or power loss
-	// cannot persist an empty/truncated OAuth state file that would fail-closed on restart.
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, s.stateFile); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if df, derr := os.Open(dir); derr == nil {
-		_ = df.Sync()
-		_ = df.Close()
-	}
-	return nil
 }
 
 func (s *BuiltinOAuthServer) clientIP(r *http.Request) string {

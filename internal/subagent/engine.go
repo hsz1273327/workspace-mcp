@@ -576,7 +576,6 @@ func (e *Engine) DrainDetailed(ctx context.Context) (runsDrained, containersClea
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	entryCanceled := ctx.Err() != nil
 	e.BeginShutdown()
 	e.CancelActiveRuns()
 
@@ -605,9 +604,10 @@ func (e *Engine) DrainDetailed(ctx context.Context) (runsDrained, containersClea
 		}
 	}
 	if !runsDrained {
-		if !entryCanceled && e.runtime == "docker" {
-			//Why: When active runs time out during shutdown drain, perform a bounded best-effort
-			// container cleanup so abandoned :rw DinD containers do not outlive the server process.
+		if e.runtime == "docker" {
+			//Why: Whenever active runs fail to drain (including when the caller passed an
+			// already-canceled ctx), perform a bounded best-effort container cleanup so abandoned
+			// :rw DinD containers do not outlive the server process.
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			containersCleaned = e.removeManagedContainers(cleanupCtx)

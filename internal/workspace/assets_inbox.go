@@ -39,6 +39,23 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 	if relSub, relErr := filepath.Rel(inboxGuard.Root(), resolved); relErr == nil && relSub != "." && hasHiddenPathSegment(relSub) {
 		return nil, fmt.Errorf("sub_dir %q must not reference hidden dot-prefixed paths", subDir)
 	}
+	if afterInboxResolveDirHook != nil {
+		afterInboxResolveDirHook()
+	}
+	//Why: Pin the resolved inbox directory via fd-anchored *os.Root descent instead of
+	// walking the resolved path string so an ancestor symlink swap after ResolveDir cannot
+	// redirect ListInbox outside the inbox root.
+	targetRoot, err := openPinnedDirUnderRoot(inboxGuard.Root(), resolved)
+	if err != nil {
+		return nil, fmt.Errorf("pin inbox directory %q: %w", subDir, err)
+	}
+	defer func() { _ = targetRoot.Close() }()
+
+	relBase, err := filepath.Rel(inboxGuard.Root(), resolved)
+	if err != nil {
+		return nil, fmt.Errorf("compute relative inbox path: %w", err)
+	}
+	relBase = filepath.ToSlash(relBase)
 
 	if maxDepth <= 0 {
 		maxDepth = defaultInboxDepth
@@ -57,20 +74,20 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 	truncated := false
 	stopErr := errors.New("list_inbox entry limit reached")
 
-	walkErr := filepath.WalkDir(resolved, func(entryPath string, d fs.DirEntry, err error) error {
+	walkErr := fs.WalkDir(targetRoot.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if entryPath == resolved {
+			if relPath == "." {
 				return err
 			}
 			return nil
 		}
-		if entryPath == resolved {
+		if relPath == "." {
 			return nil
 		}
 		name := d.Name()
 		if strings.HasPrefix(name, ".") {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
@@ -78,15 +95,11 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 			return nil
 		}
 
-		rel, relErr := filepath.Rel(inboxGuard.Root(), entryPath)
-		if relErr != nil {
-			return nil
+		depth := strings.Count(relPath, "/") + 1
+		fullRel := relPath
+		if relBase != "" && relBase != "." {
+			fullRel = path.Join(relBase, relPath)
 		}
-		relToStart, startRelErr := filepath.Rel(resolved, entryPath)
-		if startRelErr != nil {
-			return nil
-		}
-		depth := strings.Count(filepath.ToSlash(relToStart), "/") + 1
 
 		if len(entries) >= maxEntries {
 			truncated = true
@@ -101,23 +114,28 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 		} else if d.IsDir() {
 			entryType = "dir"
 		}
-		if info, infoErr := d.Info(); infoErr == nil {
+		if info, infoErr := targetRoot.Lstat(filepath.FromSlash(relPath)); infoErr == nil {
 			modTime = info.ModTime().UTC()
-			if entryType == "file" {
+			if info.Mode()&os.ModeSymlink != 0 {
+				entryType = "symlink"
+			} else if info.IsDir() {
+				entryType = "dir"
+			} else {
+				entryType = "file"
 				size = info.Size()
 			}
 		}
 
 		entries = append(entries, InboxEntry{
 			Name:    name,
-			Path:    filepath.ToSlash(rel),
+			Path:    fullRel,
 			Type:    entryType,
 			Size:    size,
 			ModTime: modTime,
 		})
 
 		if d.IsDir() && depth >= maxDepth {
-			return filepath.SkipDir
+			return fs.SkipDir
 		}
 		return nil
 	})
