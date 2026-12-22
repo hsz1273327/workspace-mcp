@@ -24,10 +24,14 @@ Control-plane peak RSS ≈ 20 MiB (Go runtime & baseline services)
                        + max_bg_tasks * 1 MiB               (active BG task sliding memory windows)
                        + max_retained_bg_tasks * <=1 MiB     (retained completed BG task memory windows)
                        + max_sync_tasks * <=4 MiB           (sync command concurrency & memory cap, default 16)
+                       + concurrent subagents * ~100-130 MiB (review_code / dispatch_subagent, e.g. pi Node.js)
                        + devcontainer CLI transient peak (~100 MiB, cold start only)
 ```
 
-- **Default settings (`max_sync_tasks: 16`, `max_bg_tasks: 8`, `max_retained_bg_tasks: 32`)**: Steady-state control-plane memory is roughly **20 - 35 MiB**; set `mem_limit: 512m` on the Compose service to give Node.js `@devcontainers/cli` headroom during cold starts.
+- **Control-plane only (no concurrent subagents)**: Steady-state Go control-plane memory is roughly **20 - 35 MiB**; `mem_limit: 512m` is barely sufficient when running only control-plane tools and occasional `@devcontainers/cli` cold starts.
+- **With sideloaded `review_code` / `dispatch_subagent` (recommended)**: Each `pi` (Node.js) subprocess consumes roughly **100 - 130 MiB**; in production, 3 concurrent reviews pushed cgroup memory to **~429 MiB / 512 MiB (83.7%)**, leaving minimal headroom before OOM and slowing scheduling.
+  - Single serial review: set at least `mem_limit: 1g`;
+  - 2-3+ concurrent cross-repo reviews: start at `mem_limit: 2g` and pair with a global concurrency cap to prevent memory exhaustion.
 - **Compact settings (for 8 GiB RAM NUC8 / NAS)**: Set `max_sync_tasks: 8`, `max_bg_tasks: 4`, `max_retained_bg_tasks: 16`, `devcontainer_idle_ttl: "1h"`, and `task_log_retention: "72h"` to limit log memory and avoid keeping idle Dev Containers around.
 
 ## 2. Built-In Efficiency and Resource Optimizations

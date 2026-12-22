@@ -24,10 +24,14 @@
                + max_bg_tasks × 1 MiB              (活跃后台任务滑动内存窗口)
                + max_retained_bg_tasks × ≤1 MiB    (保留的已完成任务内存窗口)
                + max_sync_tasks × ≤4 MiB           (同步命令并发与内存上限，默认 16)
+               + 并发侧载子代理数 × ~100–130 MiB   (review_code / dispatch_subagent，如 pi Node.js 进程)
                + devcontainer CLI 短暂峰值 (~100 MiB，仅冷启动期间)
 ```
 
-- **默认配置（`max_sync_tasks: 16`、`max_bg_tasks: 8`、`max_retained_bg_tasks: 32`）**：日常控制面常驻内存约 **20 – 35 MiB**，建议 Compose 容器限制 `mem_limit: 512m` 为 Node.js `devcontainer` CLI 留足冷启动余量。
+- **默认配置（无并发子代理 / 仅 Go 控制面）**：日常控制面常驻内存约 **20 – 35 MiB**，若只跑控制面工具与偶尔的 `devcontainer` CLI 冷启动，`mem_limit: 512m` 勉强够用。
+- **启用 `review_code` / `dispatch_subagent` 侧载子代理（推荐）**：每个 `pi`（Node.js）子进程约占 **100 – 130 MiB**；线上实测 3 路并发即可将容器内存推至 **~429 MiB / 512 MiB（83.7%）**（接近 OOM 且会拖慢调度）。
+  - 单路串行：建议至少 `mem_limit: 1g`；
+  - 2–3 路及以上跨仓库并发审查：建议 `mem_limit: 2g` 起步，并配合后续版本或上层调度的全局并发上限避免内存打满。
 - **紧凑配置（适合 8 GB RAM NUC8 / NAS）**：设为 `max_sync_tasks: 8`、`max_bg_tasks: 4`、`max_retained_bg_tasks: 16`、`devcontainer_idle_ttl: "1h"`、`task_log_retention: "72h"`，既控制日志内存，也防止闲置 Dev Container 长期占内存。
 
 ## 2. 内置效率与资源优化机制
