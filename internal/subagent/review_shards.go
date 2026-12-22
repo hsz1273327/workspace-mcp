@@ -40,8 +40,9 @@ func PlanReviewShards(files []string) []ReviewShard {
 	seen := make(map[string]struct{}, len(files))
 	clean := make([]string, 0, len(files))
 	for _, raw := range files {
-		f := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
-		f = strings.TrimPrefix(f, "./")
+		//Why: Preserve raw NUL-parsed POSIX paths (which may contain leading/trailing
+		// spaces or backslashes); only strip an explicit "./" prefix.
+		f := strings.TrimPrefix(raw, "./")
 		if f == "" {
 			continue
 		}
@@ -221,14 +222,24 @@ func splitNULNonEmpty(raw string) []string {
 //Why: Discovered shard file names are literal repository paths; prefixing each with
 // :(literal) prevents git from interpreting glob chars (*?[) or leading :(...) magic
 // in filenames as pathspec expressions.
+// Do NOT delegate to buildGitReviewPathspecs(nil, excludePaths) because that helper
+// injects "." as a positive pathspec, and git OR-combines positive pathspecs (which
+// would match the entire repository minus exclusions instead of only this shard).
 func buildLiteralShardPathspecs(files, excludePaths []string) []string {
-	specs := make([]string, 0, len(files)+len(excludePaths))
+	specs := make([]string, 0, len(files)+len(excludePaths)+1)
 	for _, f := range files {
 		if f != "" {
 			specs = append(specs, ":(literal)"+f)
 		}
 	}
-	specs = append(specs, buildGitReviewPathspecs(nil, excludePaths)...)
+	if len(specs) == 0 && len(excludePaths) > 0 {
+		specs = append(specs, ".")
+	}
+	for _, ex := range excludePaths {
+		if ex != "" {
+			specs = append(specs, ":(exclude)"+ex)
+		}
+	}
 	return specs
 }
 

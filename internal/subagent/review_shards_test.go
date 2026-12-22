@@ -57,6 +57,23 @@ func TestPlanReviewShards(t *testing.T) {
 			t.Fatalf("expected nil, got %+v", got)
 		}
 	})
+
+	t.Run("preserves_spaces_and_backslashes_in_posix_paths", func(t *testing.T) {
+		shards := PlanReviewShards([]string{
+			"pkg/odd/ lead.go",
+			`pkg/odd/back\slash.go`,
+			"./pkg/odd/trail.go ",
+		})
+		if len(shards) != 1 || len(shards[0].Files) != 3 {
+			t.Fatalf("expected 1 shard with 3 files, got %+v", shards)
+		}
+		want := []string{"pkg/odd/ lead.go", `pkg/odd/back\slash.go`, "pkg/odd/trail.go "}
+		for i, w := range want {
+			if shards[0].Files[i] != w {
+				t.Fatalf("file[%d]: got %q, want %q", i, shards[0].Files[i], w)
+			}
+		}
+	})
 }
 
 func TestAggregateReviewVerdictAndReport(t *testing.T) {
@@ -249,8 +266,26 @@ func TestCollectReviewTargetFiles_SpecialNamesAndUntracked(t *testing.T) {
 		}
 	}
 
+	withExcludes := buildLiteralShardPathspecs([]string{"pkg/glob/file[1].go"}, []string{"vendor/"})
+	wantExcludes := []string{":(literal)pkg/glob/file[1].go", ":(exclude)vendor/"}
+	if len(withExcludes) != len(wantExcludes) {
+		t.Fatalf("withExcludes length: got %v, want %v", withExcludes, wantExcludes)
+	}
+	for i, w := range wantExcludes {
+		if withExcludes[i] != w {
+			t.Fatalf("withExcludes[%d]: got %q, want %q", i, withExcludes[i], w)
+		}
+	}
+
 	sp := eng.PrepareShardReview(ctx, prep, ReviewShard{Index: 1, Total: 1, Module: "pkg/glob", Files: []string{"pkg/glob/file[1].go"}}, diffOpts)
 	if !strings.Contains(sp.DiffPatch, "pkg/glob/file[1].go") || strings.Contains(sp.DiffPatch, "pkg/café/a.go") {
 		t.Fatalf("expected literal shard diff patch scoped only to pkg/glob/file[1].go, got:\n%s", sp.DiffPatch)
+	}
+
+	prepWithExcludes := *prep
+	prepWithExcludes.ExcludePaths = []string{"vendor/"}
+	spEx := eng.PrepareShardReview(ctx, &prepWithExcludes, ReviewShard{Index: 1, Total: 1, Module: "pkg/glob", Files: []string{"pkg/glob/file[1].go"}}, diffOpts)
+	if !strings.Contains(spEx.DiffPatch, "pkg/glob/file[1].go") || strings.Contains(spEx.DiffPatch, "pkg/café/a.go") {
+		t.Fatalf("expected shard diff patch with exclude_paths scoped ONLY to pkg/glob/file[1].go, got:\n%s", spEx.DiffPatch)
 	}
 }

@@ -695,3 +695,116 @@ sleep 5
 		})
 	}
 }
+
+func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
+	setupMultiModuleRepo := func(t *testing.T, script string) (Dependencies, string, *subagent.PreparedReview, []subagent.ReviewShard, subagent.ReviewPrepareOptions) {
+		t.Helper()
+		deps, _ := setupReviewTestDeps(t, false)
+		repoRoot := filepath.Join(deps.Config.Workspace.Root, "github.com", "acme", "demo")
+		write := func(rel, content string) {
+			full := filepath.Join(repoRoot, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runGit := func(args ...string) {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repoRoot
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Tester",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Tester",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		write("pkg/alpha/a.go", "package alpha\n")
+		write("pkg/beta/b.go", "package beta\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "add alpha and beta")
+
+		mockPi := filepath.Join(t.TempDir(), "mock-pi-serial.sh")
+		if err := os.WriteFile(mockPi, []byte(script), 0o700); err != nil {
+			t.Fatalf("write mock pi: %v", err)
+		}
+		deps.Config.Subagent.Binary = mockPi
+		outProc := security.NewOutputProcessor(t.TempDir(), 32768, []string{"TOKEN", "SECRET", "KEY"})
+		eng, err := subagent.NewEngine(deps.Config.Subagent, deps.Config.Workspace.Root, outProc)
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		deps.Subagent = eng
+
+		prepOpts := subagent.ReviewPrepareOptions{
+			Mode:         string(subagent.ReviewModeDiff),
+			Project:      "github.com/acme/demo",
+			RepoRoot:     repoRoot,
+			ExcludePaths: []string{"vendor/"},
+		}
+		base, err := deps.Subagent.PrepareReview(context.Background(), prepOpts)
+		if err != nil {
+			t.Fatalf("PrepareReview: %v", err)
+		}
+		files, err := deps.Subagent.CollectReviewTargetFiles(context.Background(), base, prepOpts)
+		if err != nil {
+			base.Cleanup()
+			t.Fatalf("CollectReviewTargetFiles: %v", err)
+		}
+		shards := subagent.PlanReviewShards(files)
+		if len(shards) < 2 {
+			base.Cleanup()
+			t.Fatalf("expected >=2 shards, got %+v", shards)
+		}
+		return deps, repoRoot, base, shards, prepOpts
+	}
+
+	t.Run("all_shards_approve_and_release", func(t *testing.T) {
+		script := "#!/bin/sh\ncat >/dev/null\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"**Verdict**: `APPROVE`\"}],\"stopReason\":\"stop\"}}\\n'\n"
+		deps, _, base, shards, prepOpts := setupMultiModuleRepo(t, script)
+		var released bool
+		info, err := startSerialShardedReview(deps, base, prepOpts, shards, func() { released = true }, "serial approve", "", "", 10*time.Second)
+		if err != nil {
+			base.Cleanup()
+			t.Fatalf("startSerialShardedReview: %v", err)
+		}
+		res, err := deps.Tasks.WaitBG(context.Background(), info.ID, 0, 16384, 15*time.Second)
+		if err != nil {
+			t.Fatalf("WaitBG: %v", err)
+		}
+		if res.Task.Status != task.BGStatusCompleted || res.Task.ExitCode != 0 {
+			t.Fatalf("expected completed/0, got %+v\noutput=%s", res.Task, res.Output)
+		}
+		if !released {
+			t.Fatal("expected onRelease to be called after sharded review completion")
+		}
+		if !strings.Contains(res.Output, "**Verdict**: `APPROVE`") || !strings.Contains(res.Output, "Shard 1/") {
+			t.Fatalf("expected aggregated APPROVE report, got:\n%s", res.Output)
+		}
+	})
+
+	t.Run("shard_failure_marks_incomplete_task_failed", func(t *testing.T) {
+		script := "#!/bin/sh\ncat >/dev/null\necho 'boom' >&2\nexit 2\n"
+		deps, _, base, shards, prepOpts := setupMultiModuleRepo(t, script)
+		var released bool
+		info, err := startSerialShardedReview(deps, base, prepOpts, shards, func() { released = true }, "serial fail", "", "", 10*time.Second)
+		if err != nil {
+			base.Cleanup()
+			t.Fatalf("startSerialShardedReview: %v", err)
+		}
+		res, err := deps.Tasks.WaitBG(context.Background(), info.ID, 0, 16384, 15*time.Second)
+		if err != nil {
+			t.Fatalf("WaitBG: %v", err)
+		}
+		if res.Task.Status != task.BGStatusFailed || res.Task.ExitCode != 1 {
+			t.Fatalf("expected failed/1 for INCOMPLETE sharded review, got %+v\noutput=%s", res.Task, res.Output)
+		}
+		if !released || !strings.Contains(res.Output, "INCOMPLETE") {
+			t.Fatalf("expected released=true and INCOMPLETE report, released=%v output=%s", released, res.Output)
+		}
+	})
+}
