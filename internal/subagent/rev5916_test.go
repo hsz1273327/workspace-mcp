@@ -471,6 +471,59 @@ func TestEngine_FormatSummaryAndRedactSecretsWithExtra_SinglePassAndJSONEscapedB
 	if gotCombined != wantCombined {
 		t.Fatalf("RedactSecretsWithExtra combined mismatch:\ngot:  %s\nwant: %s", gotCombined, wantCombined)
 	}
+	// Repeated redaction passes over already-redacted output must remain strictly idempotent.
+	alreadyRedacted := eng.RedactSecrets(raw)
+	twice := eng.RedactSecrets(alreadyRedacted)
+	if string(twice) != string(alreadyRedacted) || strings.Contains(string(twice), "[[REDACTED]") {
+		t.Fatalf("RedactSecrets not idempotent for placeholder-substring secret: %q", string(twice))
+	}
+	if summaryTwice := eng.FormatSummary(alreadyRedacted); strings.Contains(summaryTwice, "[[REDACTED]") || !strings.Contains(summaryTwice, "value=[REDACTED]") {
+		t.Fatalf("FormatSummary not idempotent on already-redacted raw: %q", summaryTwice)
+	}
+}
+
+func TestEngine_RunAndFormatSummary_ScrubsDoubleLayerJSONEscapedSecret(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	secret := "sk-double_layer-6204"
+	// Double-escaped JSON string: raw JSON contains \\u005f, which ParseOutput decodes
+	// to literal \u005f; post-parse redactParsedOutput must decode \u005f -> '_' and redact.
+	doubleEscapedLine := `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"leaked sk-double\\u005flayer-6204"}]}}`
+	binDir := t.TempDir()
+	fakePi := filepath.Join(binDir, "pi")
+	script := "#!/bin/sh\nprintf '%s\\n' '" + doubleEscapedLine + "'\n"
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake pi: %v", err)
+	}
+	t.Setenv("TEST_REV6204_DOUBLE_KEY", secret)
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:       true,
+		ReviewEnabled: true,
+		Backend:       "pi",
+		Runtime:       "direct",
+		Binary:        fakePi,
+		APIKeyEnvs:    []string{"TEST_REV6204_DOUBLE_KEY"},
+	}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	summary := eng.FormatSummary([]byte(doubleEscapedLine))
+	if strings.Contains(summary, secret) || strings.Contains(summary, `\u005f`) || !strings.Contains(summary, "[REDACTED]") {
+		t.Fatalf("FormatSummary leaked double-escaped secret: %q", summary)
+	}
+	res, err := eng.Run(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: t.TempDir(),
+		Prompt:  "test",
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if strings.Contains(res.FinalText, secret) || strings.Contains(res.FinalText, `\u005f`) || !strings.Contains(res.FinalText, "[REDACTED]") {
+		t.Fatalf("Engine.Run FinalText leaked double-escaped secret: %q", res.FinalText)
+	}
 }
 
 func TestEnforceWritePolicy_Non0755BaselinePreservedAfterNoReadRecovery(t *testing.T) {

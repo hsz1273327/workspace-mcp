@@ -491,10 +491,10 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	cleanStdout := e.RedactSecrets(stdoutBuf.Bytes())
 	cleanStderr := e.RedactSecrets(stderrBuf.Bytes())
-	//Why: RedactSecrets already scrubs both literal and JSON-escaped secrets in a
-	// single pass over raw stdout; parse cleanStdout directly without re-redacting
-	// so "[REDACTED]" placeholders are never rescanned by substring secrets like "RED".
-	parsed := e.activeDriver().ParseOutput(cleanStdout)
+	//Why: Parse original raw stdout and redact decoded fields so multi-layer JSON
+	// escapes (e.g. \\u005f -> \u005f -> _) cannot bypass redaction into FinalText
+	// or /v1/review, while preserving "[REDACTED]" idempotently.
+	parsed := e.redactParsedOutput(e.activeDriver().ParseOutput(stdoutBuf.Bytes()))
 
 	errMsg := parsed.ErrorMessage
 	if errMsg == "" && exitCode != 0 && len(cleanStderr) > 0 {

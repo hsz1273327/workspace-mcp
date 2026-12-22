@@ -2,11 +2,14 @@ package task
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
@@ -396,5 +399,97 @@ func TestStreamRedactor_ScrubsChunkSplitJSONEscapedSecret(t *testing.T) {
 	logStr := string(logBytes)
 	if strings.Contains(logStr, secret) || strings.Contains(logStr, escStr) {
 		t.Fatalf("persisted task log leaked chunk-split escaped secret: %q", logStr)
+	}
+}
+
+func TestStreamRedactor_ScrubsFullyJSONEscapedBridgeTokenAt383Boundary(t *testing.T) {
+	bridgeToken := strings.Repeat("a1", BridgeTokenHexLen/2)
+	var escaped strings.Builder
+	for i := 0; i < len(bridgeToken); i++ {
+		fmt.Fprintf(&escaped, "\\u%04x", bridgeToken[i])
+	}
+	escToken := escaped.String()
+	if len(escToken) != BridgeTokenMaxEscapedLen {
+		t.Fatalf("expected %d-byte fully escaped bridge token, got %d", BridgeTokenMaxEscapedLen, len(escToken))
+	}
+
+	var nilEng *subagent.Engine
+	redactFn := func(p []byte) []byte {
+		return nilEng.RedactSecretsWithExtra(p, bridgeToken)
+	}
+	prefix := "prefix="
+	payload := prefix + escToken + "=suffix"
+	splitAt := len(prefix) + BridgeTokenMaxEscapedLen - 1 // exact 383/1 boundary of the 384-byte escaped token
+
+	logPath := filepath.Join(t.TempDir(), "bridge-383.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatalf("create log file: %v", err)
+	}
+	buf := newLockedBufferWithRedactor(64*1024, logFile, redactFn, BridgeTokenMaxEscapedLen)
+	if _, err := buf.Write([]byte(payload[:splitAt])); err != nil {
+		t.Fatalf("buf.Write part1: %v", err)
+	}
+	if _, err := buf.Write([]byte(payload[splitAt:])); err != nil {
+		t.Fatalf("buf.Write part2: %v", err)
+	}
+	if err := buf.Close(); err != nil {
+		t.Fatalf("buf.Close: %v", err)
+	}
+
+	got := string(buf.Bytes())
+	if strings.Contains(got, bridgeToken) || strings.Contains(got, `\u0061`) || !strings.Contains(got, "prefix=[REDACTED]=suffix") {
+		t.Fatalf("lockedBuffer leaked 383/1 split escaped bridge token: %q", got)
+	}
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log file: %v", err)
+	}
+	if strings.Contains(string(logBytes), bridgeToken) || strings.Contains(string(logBytes), `\u0061`) {
+		t.Fatalf("persisted log leaked 383/1 split escaped bridge token: %q", string(logBytes))
+	}
+}
+
+func TestStartExternalBG_IdempotentRedactionWithPlaceholderSubstringSecret(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell command test")
+	}
+	t.Setenv("TEST_REV6204_BG_RED", "RED")
+	eng, err := subagent.NewEngine(config.SubagentConfig{
+		Enabled:       true,
+		ReviewEnabled: true,
+		Backend:       "pi",
+		Runtime:       "direct",
+		APIKeyEnvs:    []string{"TEST_REV6204_BG_RED"},
+	}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	mgr := NewManager(nil, nil, security.NewOutputProcessor(t.TempDir(), 64*1024, nil), Limits{
+		MaxBGTasks: 4,
+	})
+	rawJSON := `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"secret=RED \\\\ done"}]}}`
+	info, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "sub",
+		Project:      "github.com/owner/repo",
+		WorkDir:      t.TempDir(),
+		CommandLabel: "idempotent-redaction-test",
+		Timeout:      10 * time.Second,
+		Prepare: func(ctx context.Context) (*exec.Cmd, func(), error) {
+			return exec.CommandContext(ctx, "/bin/sh", "-c", "printf '%s\\n' '"+rawJSON+"'"), nil, nil
+		},
+		Redact:        eng.RedactSecrets,
+		RedactMaxLen:  eng.RedactMaxLen(),
+		FormatSummary: eng.FormatSummary,
+	})
+	if err != nil {
+		t.Fatalf("StartExternalBG: %v", err)
+	}
+	waitRes, err := mgr.WaitBG(context.Background(), info.ID, 0, 64*1024, 10*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	if strings.Contains(waitRes.Output, "[[REDACTED]") || !strings.Contains(waitRes.Output, "[REDACTED]") {
+		t.Fatalf("StartExternalBG output corrupted [REDACTED] placeholder: %q", waitRes.Output)
 	}
 }

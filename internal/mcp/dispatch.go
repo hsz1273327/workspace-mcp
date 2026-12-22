@@ -295,13 +295,12 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 			state.releaseScoped = rel
 		}
 
-		const bridgeTokenMaxEscapedLen = 64 * 6
 		redactMaxLen := deps.Subagent.RedactMaxLen()
-		if params.execMode == "devcontainer" && redactMaxLen < bridgeTokenMaxEscapedLen {
+		if params.execMode == "devcontainer" && redactMaxLen < task.BridgeTokenMaxEscapedLen {
 			//Why: SubagentExecBridge generates a 64-hex-char ephemeral bearer token which
 			// expands up to 6*64=384 bytes when JSON-escaped (\u00XX); ensure the stream
 			// redactor overlap window covers it across arbitrary chunk boundaries.
-			redactMaxLen = bridgeTokenMaxEscapedLen
+			redactMaxLen = task.BridgeTokenMaxEscapedLen
 		}
 
 		bgInfo, err := deps.Tasks.StartExternalBG(task.ExternalBGOptions{

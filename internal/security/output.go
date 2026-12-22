@@ -110,9 +110,43 @@ func (p *OutputProcessor) AddRedactValues(values ...string) {
 	p.redactMu.Unlock()
 }
 
+var redactedPlaceholder = []byte("[REDACTED]")
+
+// FindRedactedPlaceholderSpans returns non-overlapping [start, end) byte intervals
+// of existing literal "[REDACTED]" markers in raw (nil when absent).
+func FindRedactedPlaceholderSpans(raw []byte) [][2]int {
+	first := bytes.Index(raw, redactedPlaceholder)
+	if first < 0 {
+		return nil
+	}
+	var spans [][2]int
+	for pos := first; pos <= len(raw)-len(redactedPlaceholder); {
+		idx := bytes.Index(raw[pos:], redactedPlaceholder)
+		if idx < 0 {
+			break
+		}
+		start := pos + idx
+		end := start + len(redactedPlaceholder)
+		spans = append(spans, [2]int{start, end})
+		pos = end
+	}
+	return spans
+}
+
+// SpanInsidePlaceholder reports whether [start, end) is strictly contained within
+// an existing "[REDACTED]" marker so repeated redaction passes stay idempotent.
+func SpanInsidePlaceholder(start, end int, pSpans [][2]int) bool {
+	for _, ps := range pSpans {
+		if ps[0] <= start && end <= ps[1] {
+			return true
+		}
+	}
+	return false
+}
+
 // RedactValues replaces all occurrences of non-empty secret values in raw with [REDACTED]
 // in a single left-to-right pass over the original input, selecting the longest match at
-// each position and never rescanning emitted [REDACTED] placeholders.
+// each position and preserving existing [REDACTED] placeholders idempotently.
 func RedactValues(raw []byte, values []string) []byte {
 	if len(raw) == 0 || len(values) == 0 {
 		return raw
@@ -139,7 +173,7 @@ func RedactValues(raw []byte, values []string) []byte {
 		return raw
 	}
 
-	placeholder := []byte("[REDACTED]")
+	pSpans := FindRedactedPlaceholderSpans(raw)
 	out := make([]byte, 0, len(raw))
 	pos := 0
 	for {
@@ -149,13 +183,26 @@ func RedactValues(raw []byte, values []string) []byte {
 			if matched[i].next < 0 {
 				continue
 			}
-			if matched[i].next < pos {
-				if rel := bytes.Index(raw[pos:], matched[i].needle); rel >= 0 {
-					matched[i].next = pos + rel
+			//Why: Skip matches contained inside existing "[REDACTED]" markers so
+			// multi-stage redaction (streamRedactor -> FormatSummary -> bg_watch)
+			// stays idempotent even for placeholder-substring secrets like "RED".
+			for matched[i].next >= 0 && (matched[i].next < pos || SpanInsidePlaceholder(matched[i].next, matched[i].next+len(matched[i].needle), pSpans)) {
+				searchFrom := pos
+				if matched[i].next >= searchFrom {
+					searchFrom = matched[i].next + 1
+				}
+				if searchFrom > len(raw)-len(matched[i].needle) {
+					matched[i].next = -1
+					break
+				}
+				if rel := bytes.Index(raw[searchFrom:], matched[i].needle); rel >= 0 {
+					matched[i].next = searchFrom + rel
 				} else {
 					matched[i].next = -1
-					continue
 				}
+			}
+			if matched[i].next < 0 {
+				continue
 			}
 			idx := matched[i].next
 			nLen := len(matched[i].needle)
@@ -165,11 +212,14 @@ func RedactValues(raw []byte, values []string) []byte {
 			}
 		}
 		if bestIdx < 0 {
+			if pos == 0 {
+				return raw
+			}
 			out = append(out, raw[pos:]...)
 			return out
 		}
 		out = append(out, raw[pos:bestIdx]...)
-		out = append(out, placeholder...)
+		out = append(out, redactedPlaceholder...)
 		pos = bestIdx + bestLen
 	}
 }

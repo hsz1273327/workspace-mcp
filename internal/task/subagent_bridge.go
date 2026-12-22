@@ -21,6 +21,13 @@ import (
 )
 
 const (
+	bridgeTokenBytes = 32
+	// BridgeTokenHexLen is the hex-encoded length of the ephemeral DevContainer bridge bearer token.
+	BridgeTokenHexLen = bridgeTokenBytes * 2
+	// BridgeTokenMaxEscapedLen is the worst-case byte length of a BridgeTokenHexLen token
+	// when every ASCII byte is JSON-escaped as \u00XX (6 bytes per byte = 384 bytes).
+	BridgeTokenMaxEscapedLen = BridgeTokenHexLen * 6
+
 	maxBridgeRequestBytes = 1024 * 1024 // 1 MiB
 	dcExecHelperScript    = `#!/bin/sh
 set -eu
@@ -117,7 +124,7 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 		return nil, fmt.Errorf("devcontainer bridge rejected for %q: a DevContainer lifecycle operation is currently active", project)
 	}
 
-	var rnd [32]byte
+	var rnd [bridgeTokenBytes]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, fmt.Errorf("generate bridge token: %w", err)
 	}

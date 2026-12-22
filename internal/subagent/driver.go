@@ -217,6 +217,29 @@ func (e *Engine) Driver() AgentDriver {
 	return e.activeDriver()
 }
 
+// redactParsedOutput scrubs resolved LLM API keys from every decoded driver output
+// field so single- or multi-layer JSON-escaped secrets (e.g. \u005f or \\u005f)
+// cannot survive post-parse unescaping.
+//Why: Parsing original raw bytes and then applying idempotent redaction once per
+// decoded field closes multi-layer escape bypasses without rescanning "[REDACTED]".
+func (e *Engine) redactParsedOutput(p ParsedOutput) ParsedOutput {
+	if e == nil {
+		return p
+	}
+	p.FinalText = e.RedactString(p.FinalText)
+	p.SessionID = e.RedactString(p.SessionID)
+	p.StopReason = e.RedactString(p.StopReason)
+	p.ErrorMessage = e.RedactString(p.ErrorMessage)
+	if len(p.ToolCalls) > 0 {
+		calls := make([]string, len(p.ToolCalls))
+		for i, tc := range p.ToolCalls {
+			calls[i] = e.RedactString(tc)
+		}
+		p.ToolCalls = calls
+	}
+	return p
+}
+
 // redactSecretsWithJSONEscapes scrubs both literal and JSON-escaped secrets
 // (e.g. \u005f, valid UTF-16 surrogate pairs, \/, \\) from raw in a single merged
 // replacement pass over the original bytes.
@@ -361,6 +384,7 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 		start int
 		end   int
 	}
+	pSpans := security.FindRedactedPlaceholderSpans(raw)
 	var spans []byteSpan
 	for _, secret := range secrets {
 		if secret == "" {
@@ -375,7 +399,9 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 			}
 			rStart := pos + idx
 			rEnd := rStart + len(needle)
-			spans = append(spans, byteSpan{start: rStart, end: rEnd})
+			if !security.SpanInsidePlaceholder(rStart, rEnd, pSpans) {
+				spans = append(spans, byteSpan{start: rStart, end: rEnd})
+			}
 			pos = rEnd
 		}
 		// Collect JSON-escaped matches in decoded and map back to exact raw byte ranges.
@@ -386,10 +412,11 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 			}
 			dStart := pos + idx
 			dEnd := dStart + len(needle)
-			spans = append(spans, byteSpan{
-				start: rawStartForDecoded(dStart),
-				end:   rawEndForDecoded(dEnd),
-			})
+			rStart := rawStartForDecoded(dStart)
+			rEnd := rawEndForDecoded(dEnd)
+			if !security.SpanInsidePlaceholder(rStart, rEnd, pSpans) {
+				spans = append(spans, byteSpan{start: rStart, end: rEnd})
+			}
 			pos = dEnd
 		}
 	}
@@ -448,10 +475,10 @@ func (e *Engine) FormatSummary(raw []byte) string {
 	if e == nil {
 		return FormatSubagentSummary(raw)
 	}
-	//Why: Redact raw once before ParseOutput so both literal and JSON-escaped
-	// secrets are scrubbed in a single pass without feeding "[REDACTED]" placeholders
-	// through a second redaction pass in FormatParsedSummary.
-	parsed := e.activeDriver().ParseOutput(e.RedactSecrets(raw))
+	//Why: Parse raw first so multi-layer JSON escapes (e.g. \\u005f) are decoded
+	// before redaction; redactParsedOutput uses idempotent redaction so existing
+	// "[REDACTED]" placeholders from streamRedactor are preserved intact.
+	parsed := e.redactParsedOutput(e.activeDriver().ParseOutput(raw))
 	return FormatParsedSummary(parsed)
 }
 
