@@ -70,6 +70,72 @@ func runServer(configPath string) error {
 		return err
 	}
 
+	router, outputProc, sandboxMode, err := initRuntimeAndSandbox(cfg, logger)
+	if err != nil {
+		return err
+	}
+
+	wsSvc := workspace.NewService(guard)
+	taskMgr := newTaskManager(cfg, guard, router, outputProc, sandboxMode)
+
+	// Centralized 4-phase shutdown orchestrator enforcing strict resource ownership:
+	// Phase 1 (stop accepting) -> Phase 2 (CancelActiveRuns + HTTP drain) ->
+	// Phase 3 (concurrent bounded drain) -> Phase 4 (reverse-order shared resource teardown).
+	shutdownOrch := NewShutdownOrchestrator(logger)
+	shutdownOrch.RegisterStopAccepting(taskMgr.BeginShutdown)
+	shutdownOrch.RegisterCancelActive(taskMgr.CancelActiveRuns)
+	shutdownOrch.SetTaskDrainer(taskMgr.Drain)
+	defer func() { _ = shutdownOrch.Shutdown() }()
+
+	if err := wireCredentialsAndNotifiers(cfg, logger, taskMgr, outputProc, shutdownOrch); err != nil {
+		return err
+	}
+
+	subagentEng, subErr := subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
+	if subErr != nil {
+		logger.Error("failed to initialize subagent engine", "error", subErr)
+		return subErr
+	}
+	if subagentEng != nil {
+		shutdownOrch.RegisterStopAccepting(subagentEng.BeginShutdown)
+		shutdownOrch.RegisterCancelActive(subagentEng.CancelActiveRuns)
+		shutdownOrch.SetSubagentDrainer(subagentEng.DrainDetailed)
+		logger.Info("subagent engine enabled", "summary", subagentEng.Summary())
+	}
+
+	previewSvc, err := buildPreviewService(cfg, logger)
+	if err != nil {
+		logger.Error("failed to initialize preview service", "error", err)
+		return err
+	}
+
+	authorizer, err := security.NewClientAuthorizerFromConfig(cfg)
+	if err != nil {
+		logger.Error("failed to initialize client RBAC authorizer", "error", err)
+		return err
+	}
+
+	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
+		Version:     version,
+		Config:      cfg,
+		Logger:      logger,
+		Auth:        verifier,
+		OAuthServer: builtinOAuth,
+		Authorizer:  authorizer,
+		Workspace:   wsSvc,
+		Tasks:       taskMgr,
+		Preview:     previewSvc,
+		Subagent:    subagentEng,
+	})
+	if err != nil {
+		logger.Error("failed to build MCP HTTP handler", "error", err)
+		return err
+	}
+
+	return serveAndDrain(cfg, logger, guard, handler, taskMgr, router, subagentEng, shutdownOrch)
+}
+
+func initRuntimeAndSandbox(cfg *config.Config, logger *slog.Logger) (*runtime.Router, *security.OutputProcessor, security.SandboxMode, error) {
 	overrides := make(map[string]runtime.Mode, len(cfg.Runtime.ProjectOverrides))
 	for proj, ov := range cfg.Runtime.ProjectOverrides {
 		overrides[proj] = runtime.Mode(ov.Mode)
@@ -94,7 +160,7 @@ func runServer(configPath string) error {
 	sandboxMode, err := security.NormalizeSandboxMode(cfg.Execution.Sandbox.Mode)
 	if err != nil {
 		logger.Error("failed to initialize sandbox mode", "error", err)
-		return err
+		return nil, nil, "", err
 	}
 	if sandboxMode != security.SandboxOff {
 		abi := security.LandlockABIVersion()
@@ -112,9 +178,11 @@ func runServer(configPath string) error {
 			)
 		}
 	}
+	return router, outputProc, sandboxMode, nil
+}
 
-	wsSvc := workspace.NewService(guard)
-	taskMgr := task.NewManager(guard, router, outputProc, task.Limits{
+func newTaskManager(cfg *config.Config, guard *security.PathGuard, router *runtime.Router, outputProc *security.OutputProcessor, sandboxMode security.SandboxMode) *task.Manager {
+	return task.NewManager(guard, router, outputProc, task.Limits{
 		DefaultSyncTimeout:     cfg.Execution.DefaultSyncTimeout.Duration,
 		MaxSyncTimeout:         cfg.Execution.MaxSyncTimeout.Duration,
 		MaxSyncTasks:           cfg.Execution.MaxSyncTasks,
@@ -155,16 +223,9 @@ func runServer(configPath string) error {
 			MinBGDuration:     cfg.Notifications.MinBGDuration.Duration,
 		},
 	})
+}
 
-	// Centralized 4-phase shutdown orchestrator enforcing strict resource ownership:
-	// Phase 1 (stop accepting) -> Phase 2 (CancelActiveRuns + HTTP drain) ->
-	// Phase 3 (concurrent bounded drain) -> Phase 4 (reverse-order shared resource teardown).
-	shutdownOrch := NewShutdownOrchestrator(logger)
-	shutdownOrch.RegisterStopAccepting(taskMgr.BeginShutdown)
-	shutdownOrch.RegisterCancelActive(taskMgr.CancelActiveRuns)
-	shutdownOrch.SetTaskDrainer(taskMgr.Drain)
-	defer func() { _ = shutdownOrch.Shutdown() }()
-
+func wireCredentialsAndNotifiers(cfg *config.Config, logger *slog.Logger, taskMgr *task.Manager, outputProc *security.OutputProcessor, shutdownOrch *ShutdownOrchestrator) error {
 	controlCreds, credErr := task.NewControlCredentials(cfg.Credentials)
 	if credErr != nil {
 		logger.Error("failed to initialize control-plane CLI credentials", "error", credErr)
@@ -217,48 +278,10 @@ func runServer(configPath string) error {
 	if combined := notify.NewMultiNotifier(notifiers...); combined != nil {
 		taskMgr.SetNotifier(combined)
 	}
+	return nil
+}
 
-	subagentEng, subErr := subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
-	if subErr != nil {
-		logger.Error("failed to initialize subagent engine", "error", subErr)
-		return subErr
-	}
-	if subagentEng != nil {
-		shutdownOrch.RegisterStopAccepting(subagentEng.BeginShutdown)
-		shutdownOrch.RegisterCancelActive(subagentEng.CancelActiveRuns)
-		shutdownOrch.SetSubagentDrainer(subagentEng.DrainDetailed)
-		logger.Info("subagent engine enabled", "summary", subagentEng.Summary())
-	}
-
-	previewSvc, err := buildPreviewService(cfg, logger)
-	if err != nil {
-		logger.Error("failed to initialize preview service", "error", err)
-		return err
-	}
-
-	authorizer, err := security.NewClientAuthorizerFromConfig(cfg)
-	if err != nil {
-		logger.Error("failed to initialize client RBAC authorizer", "error", err)
-		return err
-	}
-
-	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
-		Version:     version,
-		Config:      cfg,
-		Logger:      logger,
-		Auth:        verifier,
-		OAuthServer: builtinOAuth,
-		Authorizer:  authorizer,
-		Workspace:   wsSvc,
-		Tasks:       taskMgr,
-		Preview:     previewSvc,
-		Subagent:    subagentEng,
-	})
-	if err != nil {
-		logger.Error("failed to build MCP HTTP handler", "error", err)
-		return err
-	}
-
+func serveAndDrain(cfg *config.Config, logger *slog.Logger, guard *security.PathGuard, handler http.Handler, taskMgr *task.Manager, router *runtime.Router, subagentEng *subagent.Engine, shutdownOrch *ShutdownOrchestrator) error {
 	httpSrv := &http.Server{
 		Addr:              cfg.Server.ListenAddr,
 		Handler:           handler,
@@ -395,9 +418,7 @@ func newLogger(level string) *slog.Logger {
 func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTPMiddleware, *security.BuiltinOAuthServer, error) {
 	if cfg.Auth.LocalDevBypass {
 		logger.Warn("auth.local_dev_bypass=true is active; authentication is disabled on loopback")
-		v, err := security.NewCFJWTVerifier(security.AuthOptions{
-			LocalDevBypass: true,
-		})
+		v, err := security.NewCFJWTVerifier(security.AuthOptions{LocalDevBypass: true})
 		return v, nil, err
 	}
 
@@ -431,82 +452,9 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 		}
 		switch provider {
 		case "builtin":
-			bCfg := cfg.Auth.OAuth.Builtin
-			adminPass := os.Getenv(strings.TrimSpace(bCfg.AdminPasswordEnv))
-			if adminPass == "" {
-				return nil, nil, fmt.Errorf("built-in OAuth admin password env var %q is empty", bCfg.AdminPasswordEnv)
-			}
-			var signingSecret []byte
-			if envName := strings.TrimSpace(bCfg.SigningSecretEnv); envName != "" {
-				if raw := os.Getenv(envName); raw != "" {
-					signingSecret = []byte(raw)
-				}
-			}
-
-			builtinOpts := security.BuiltinOAuthOptions{
-				PublicURL:                  cfg.Auth.OAuth.PublicURL,
-				MCPPath:                    cfg.Server.MCPPath,
-				AdminPassword:              adminPass,
-				SigningSecret:              signingSecret,
-				AllowedRedirectURIs:        bCfg.AllowedRedirectURIs,
-				AllowedRedirectURIPrefixes: bCfg.AllowedRedirectURIPrefixes,
-				ScopesSupported:            cfg.Auth.OAuth.ScopesSupported,
-				AccessTokenTTL:             bCfg.AccessTokenTTL.Duration,
-				RefreshTokenTTL:            bCfg.RefreshTokenTTL.Duration,
-				StateFile:                  bCfg.StateFile,
-				TrustedProxies:             cfg.Server.TrustedProxies,
-				ClientIPHeader:             cfg.Server.ClientIPHeader,
-			}
-			if len(bCfg.Clients) > 0 {
-				clientIDs := make([]string, 0, len(bCfg.Clients))
-				for id := range bCfg.Clients {
-					clientIDs = append(clientIDs, id)
-				}
-				sort.Strings(clientIDs)
-				clients := make([]security.BuiltinOAuthClient, 0, len(clientIDs))
-				for _, id := range clientIDs {
-					cCfg := bCfg.Clients[id]
-					var secret string
-					if envName := strings.TrimSpace(cCfg.ClientSecretEnv); envName != "" {
-						secret = os.Getenv(envName)
-						if secret == "" {
-							return nil, nil, fmt.Errorf("built-in OAuth client %q secret env var %q is empty (set it or clear client_secret_env for public PKCE clients)", id, envName)
-						}
-					}
-					clients = append(clients, security.BuiltinOAuthClient{
-						ClientID:                   id,
-						ClientSecret:               secret,
-						AllowedRedirectURIs:        cCfg.AllowedRedirectURIs,
-						AllowedRedirectURIPrefixes: cCfg.AllowedRedirectURIPrefixes,
-					})
-				}
-				builtinOpts.Clients = clients
-			} else {
-				var clientSecret string
-				if envName := strings.TrimSpace(bCfg.ClientSecretEnv); envName != "" {
-					clientSecret = os.Getenv(envName)
-					if clientSecret == "" {
-						return nil, nil, fmt.Errorf("built-in OAuth client secret env var %q is empty (set it or clear client_secret_env for public PKCE clients)", envName)
-					}
-				}
-				builtinOpts.ClientID = bCfg.ClientID
-				builtinOpts.ClientSecret = clientSecret
-			}
-
-			builtinOAuth, err = security.NewBuiltinOAuthServer(builtinOpts)
+			builtinOAuth, err = buildBuiltinOAuthServer(cfg, logger)
 			if err != nil {
-				return nil, nil, fmt.Errorf("built-in oauth server: %w", err)
-			}
-			if builtinOAuth.EphemeralSigningSecret() {
-				logger.Warn("built-in OAuth signing_secret_env is empty; generated an ephemeral signing secret (issued tokens will invalidate on restart)",
-					"signing_secret_env", bCfg.SigningSecretEnv,
-				)
-			}
-			if weak, reason := security.CheckWeakPassword(adminPass); weak {
-				logger.Warn("built-in OAuth / /tasks admin password appears weak; use a high-entropy password of at least 12 characters",
-					"admin_password_env", bCfg.AdminPasswordEnv,
-					"reason", reason,
-				)
+				return nil, nil, err
 			}
 			oauthVerifier = builtinOAuth
 		case "external":
@@ -546,6 +494,87 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 	default:
 		return nil, nil, fmt.Errorf("unsupported auth.mode %q", cfg.Auth.Mode)
 	}
+}
+
+func buildBuiltinOAuthServer(cfg *config.Config, logger *slog.Logger) (*security.BuiltinOAuthServer, error) {
+	bCfg := cfg.Auth.OAuth.Builtin
+	adminPass := os.Getenv(strings.TrimSpace(bCfg.AdminPasswordEnv))
+	if adminPass == "" {
+		return nil, fmt.Errorf("built-in OAuth admin password env var %q is empty", bCfg.AdminPasswordEnv)
+	}
+	var signingSecret []byte
+	if envName := strings.TrimSpace(bCfg.SigningSecretEnv); envName != "" {
+		if raw := os.Getenv(envName); raw != "" {
+			signingSecret = []byte(raw)
+		}
+	}
+
+	builtinOpts := security.BuiltinOAuthOptions{
+		PublicURL:                  cfg.Auth.OAuth.PublicURL,
+		MCPPath:                    cfg.Server.MCPPath,
+		AdminPassword:              adminPass,
+		SigningSecret:              signingSecret,
+		AllowedRedirectURIs:        bCfg.AllowedRedirectURIs,
+		AllowedRedirectURIPrefixes: bCfg.AllowedRedirectURIPrefixes,
+		ScopesSupported:            cfg.Auth.OAuth.ScopesSupported,
+		AccessTokenTTL:             bCfg.AccessTokenTTL.Duration,
+		RefreshTokenTTL:            bCfg.RefreshTokenTTL.Duration,
+		StateFile:                  bCfg.StateFile,
+		TrustedProxies:             cfg.Server.TrustedProxies,
+		ClientIPHeader:             cfg.Server.ClientIPHeader,
+	}
+	if len(bCfg.Clients) > 0 {
+		clientIDs := make([]string, 0, len(bCfg.Clients))
+		for id := range bCfg.Clients {
+			clientIDs = append(clientIDs, id)
+		}
+		sort.Strings(clientIDs)
+		clients := make([]security.BuiltinOAuthClient, 0, len(clientIDs))
+		for _, id := range clientIDs {
+			cCfg := bCfg.Clients[id]
+			var secret string
+			if envName := strings.TrimSpace(cCfg.ClientSecretEnv); envName != "" {
+				secret = os.Getenv(envName)
+				if secret == "" {
+					return nil, fmt.Errorf("built-in OAuth client %q secret env var %q is empty (set it or clear client_secret_env for public PKCE clients)", id, envName)
+				}
+			}
+			clients = append(clients, security.BuiltinOAuthClient{
+				ClientID:                   id,
+				ClientSecret:               secret,
+				AllowedRedirectURIs:        cCfg.AllowedRedirectURIs,
+				AllowedRedirectURIPrefixes: cCfg.AllowedRedirectURIPrefixes,
+			})
+		}
+		builtinOpts.Clients = clients
+	} else {
+		var clientSecret string
+		if envName := strings.TrimSpace(bCfg.ClientSecretEnv); envName != "" {
+			clientSecret = os.Getenv(envName)
+			if clientSecret == "" {
+				return nil, fmt.Errorf("built-in OAuth client secret env var %q is empty (set it or clear client_secret_env for public PKCE clients)", envName)
+			}
+		}
+		builtinOpts.ClientID = bCfg.ClientID
+		builtinOpts.ClientSecret = clientSecret
+	}
+
+	builtinOAuth, err := security.NewBuiltinOAuthServer(builtinOpts)
+	if err != nil {
+		return nil, fmt.Errorf("built-in oauth server: %w", err)
+	}
+	if builtinOAuth.EphemeralSigningSecret() {
+		logger.Warn("built-in OAuth signing_secret_env is empty; generated an ephemeral signing secret (issued tokens will invalidate on restart)",
+			"signing_secret_env", bCfg.SigningSecretEnv,
+		)
+	}
+	if weak, reason := security.CheckWeakPassword(adminPass); weak {
+		logger.Warn("built-in OAuth / /tasks admin password appears weak; use a high-entropy password of at least 12 characters",
+			"admin_password_env", bCfg.AdminPasswordEnv,
+			"reason", reason,
+		)
+	}
+	return builtinOAuth, nil
 }
 
 func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Service, error) {

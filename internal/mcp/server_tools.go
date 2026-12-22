@@ -30,6 +30,32 @@ func parseOptionalTimeoutSec(field string, sec int) (time.Duration, error) {
 }
 
 func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer, assetsCfg config.AssetsConfig) {
+	registerGitWorkflowTool(srv, deps, authz)
+	registerRunBashTool(srv, deps, authz)
+	registerRunPythonTool(srv, deps, authz)
+	registerForgeWorkflowTool(srv, deps, authz)
+	registerStartBGTool(srv, deps, authz)
+	registerBGTaskTool(srv, deps, authz)
+	registerRuntimeOpsTool(srv, deps, authz, assetsCfg)
+}
+
+func resolveAndAuthorizeProjectWorkDir(ctx context.Context, deps Dependencies, authz *security.ClientAuthorizer, rawProject, rawWorkDir string) (string, error) {
+	proj, err := deps.Workspace.ResolveProject(rawProject)
+	if err != nil {
+		return "", err
+	}
+	if proj != "" {
+		if err := authorizeProjectID(ctx, authz, proj); err != nil {
+			return "", err
+		}
+	}
+	if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, rawWorkDir); err != nil {
+		return "", err
+	}
+	return proj, nil
+}
+
+func registerGitWorkflowTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "git_workflow",
 		Description: "Strongly-typed control-plane Git workflow tool (reusing control-plane credentials and safe.directory). Read-only actions: status, diff, log, show, branch_list, tag_list, rev_parse. Write-gated actions: clone (URL-free provider+owner+repo, optional background=true), switch, branch_create, branch_delete, add, commit (with git_commit_policy), restore, reset (soft/mixed only), stash, merge, cherry_pick, revert, tag_create, rm, mv, fetch (optional background=true), pull (--no-rebase/--ff-only, optional background=true), push (origin only, no --force, optional background=true). Permanently bans git rebase.",
@@ -62,103 +88,95 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			}
 			deps.Tasks.TouchActivity(in.WorkDir)
 			return jsonToolResult(res)
-
 		case "clone":
-			timeout, err := parseOptionalTimeoutSec("timeout_sec", in.TimeoutSec)
-			if err != nil {
-				return nil, nil, err
-			}
-			cloneOpts := cloneOptionsFromConfig(deps.Config, task.CloneRepoOptions{
-				URL:        in.URL,
-				Provider:   in.Provider,
-				Host:       in.Host,
-				Owner:      in.Owner,
-				Repo:       in.Repo,
-				Protocol:   in.Protocol,
-				Branch:     in.Branch,
-				Depth:      in.Depth,
-				Timeout:    timeout,
-				Background: in.Background,
-			})
-			if projID, resolveErr := task.ResolveCloneProjectID(cloneOpts); resolveErr != nil {
-				return nil, nil, resolveErr
-			} else if err := authorizeProjectID(ctx, authz, projID); err != nil {
-				return nil, nil, err
-			}
-			res, err := deps.Tasks.CloneRepoWithOptions(ctx, cloneOpts)
-			if err != nil {
-				return nil, nil, err
-			}
-			return jsonToolResult(res)
-
+			return handleGitWorkflowClone(ctx, deps, authz, in)
 		default:
-			proj, err := deps.Workspace.ResolveProject(in.Project)
-			if err != nil {
-				return nil, nil, err
-			}
-			if proj != "" {
-				if err := authorizeProjectID(ctx, authz, proj); err != nil {
-					return nil, nil, err
-				}
-			}
-			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
-				return nil, nil, err
-			}
-			res, err := deps.Tasks.RunGitWorkflow(ctx, task.GitWorkflowRequest{
-				Action:      action,
-				Project:     proj,
-				WorkDir:     in.WorkDir,
-				TimeoutSec:  in.TimeoutSec,
-				Background:  in.Background,
-				Ref:         in.Ref,
-				BaseRef:     in.BaseRef,
-				HeadRef:     in.HeadRef,
-				Staged:      in.Staged,
-				StatOnly:    in.StatOnly,
-				NameOnly:    in.NameOnly,
-				Limit:       in.Limit,
-				Oneline:     in.Oneline,
-				Short:       in.Short,
-				Paths:       in.Paths,
-				All:         in.All,
-				Destination: in.Destination,
-				Branch:      in.Branch,
-				StartPoint:  in.StartPoint,
-				Tag:         in.Tag,
-				Message:     in.Message,
-				NoFF:        in.NoFF,
-				FFOnly:      in.FFOnly,
-				Force:       in.Force,
-				SetUpstream: in.SetUpstream,
-				Tags:        in.Tags,
-				Prune:       in.Prune,
-				StashAction: in.StashAction,
-				StashRef:    in.StashRef,
-				ResetMode:   in.ResetMode,
-				Commit:      in.Commit,
-				NoCommit:    in.NoCommit,
-			})
-			if err != nil {
-				return nil, nil, err
-			}
-			return jsonToolResult(res)
+			return handleGitWorkflowRepoAction(ctx, deps, authz, action, in)
 		}
 	})
+}
 
+func handleGitWorkflowClone(ctx context.Context, deps Dependencies, authz *security.ClientAuthorizer, in GitWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
+	timeout, err := parseOptionalTimeoutSec("timeout_sec", in.TimeoutSec)
+	if err != nil {
+		return nil, nil, err
+	}
+	cloneOpts := cloneOptionsFromConfig(deps.Config, task.CloneRepoOptions{
+		URL:        in.URL,
+		Provider:   in.Provider,
+		Host:       in.Host,
+		Owner:      in.Owner,
+		Repo:       in.Repo,
+		Protocol:   in.Protocol,
+		Branch:     in.Branch,
+		Depth:      in.Depth,
+		Timeout:    timeout,
+		Background: in.Background,
+	})
+	if projID, resolveErr := task.ResolveCloneProjectID(cloneOpts); resolveErr != nil {
+		return nil, nil, resolveErr
+	} else if err := authorizeProjectID(ctx, authz, projID); err != nil {
+		return nil, nil, err
+	}
+	res, err := deps.Tasks.CloneRepoWithOptions(ctx, cloneOpts)
+	if err != nil {
+		return nil, nil, err
+	}
+	return jsonToolResult(res)
+}
+
+func handleGitWorkflowRepoAction(ctx context.Context, deps Dependencies, authz *security.ClientAuthorizer, action string, in GitWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
+	proj, err := resolveAndAuthorizeProjectWorkDir(ctx, deps, authz, in.Project, in.WorkDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	res, err := deps.Tasks.RunGitWorkflow(ctx, task.GitWorkflowRequest{
+		Action:      action,
+		Project:     proj,
+		WorkDir:     in.WorkDir,
+		TimeoutSec:  in.TimeoutSec,
+		Background:  in.Background,
+		Ref:         in.Ref,
+		BaseRef:     in.BaseRef,
+		HeadRef:     in.HeadRef,
+		Staged:      in.Staged,
+		StatOnly:    in.StatOnly,
+		NameOnly:    in.NameOnly,
+		Limit:       in.Limit,
+		Oneline:     in.Oneline,
+		Short:       in.Short,
+		Paths:       in.Paths,
+		All:         in.All,
+		Destination: in.Destination,
+		Branch:      in.Branch,
+		StartPoint:  in.StartPoint,
+		Tag:         in.Tag,
+		Message:     in.Message,
+		NoFF:        in.NoFF,
+		FFOnly:      in.FFOnly,
+		Force:       in.Force,
+		SetUpstream: in.SetUpstream,
+		Tags:        in.Tags,
+		Prune:       in.Prune,
+		StashAction: in.StashAction,
+		StashRef:    in.StashRef,
+		ResetMode:   in.ResetMode,
+		Commit:      in.Commit,
+		NoCommit:    in.NoCommit,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return jsonToolResult(res)
+}
+
+func registerRunBashTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_bash",
 		Description: "Run a short bash script synchronously inside a repository (accepts dot-free workspace alias ws_...; routed into DevContainer when configured). Default timeout is 30s (hard cap default 45s to stay within MCP host RPC limits); for commands expected to take >15-20s (clones, installs, builds, long tests), use start_bg instead. Direct invocation of gh or tea is forbidden here; use forge_workflow.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
-		proj, err := deps.Workspace.ResolveProject(in.Project)
+		proj, err := resolveAndAuthorizeProjectWorkDir(ctx, deps, authz, in.Project, in.WorkDir)
 		if err != nil {
-			return nil, nil, err
-		}
-		if proj != "" {
-			if err := authorizeProjectID(ctx, authz, proj); err != nil {
-				return nil, nil, err
-			}
-		}
-		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
 		timeout, err := parseOptionalTimeoutSec("timeout_sec", in.TimeoutSec)
@@ -171,21 +189,15 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}
 		return jsonToolResult(res)
 	})
+}
 
+func registerRunPythonTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "run_python",
 		Description: "Run a short Python 3 script synchronously on the control plane (always outside DevContainer; accepts dot-free workspace alias ws_...). Default timeout is 30s (hard cap default 45s); use start_bg for operations expected to take >15-20s.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
-		proj, err := deps.Workspace.ResolveProject(in.Project)
+		proj, err := resolveAndAuthorizeProjectWorkDir(ctx, deps, authz, in.Project, in.WorkDir)
 		if err != nil {
-			return nil, nil, err
-		}
-		if proj != "" {
-			if err := authorizeProjectID(ctx, authz, proj); err != nil {
-				return nil, nil, err
-			}
-		}
-		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
 		timeout, err := parseOptionalTimeoutSec("timeout_sec", in.TimeoutSec)
@@ -198,7 +210,9 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}
 		return jsonToolResult(res)
 	})
+}
 
+func registerForgeWorkflowTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "forge_workflow",
 		Description: "Unified strongly-typed GitHub (gh) / Gitea (tea) workflow tool (repo-locked, zero raw CLI args). Read-only actions: list_milestones, list_issues, verify_gate, pr_list, pr_view (platform-native JSON cli_output; sets truncated/log_path if inline cap exceeded), pr_checks, issue_view (platform-native JSON cli_output; sets truncated/log_path if inline cap exceeded), run_list, run_view, release_list, release_view, auth_status. Write-gated actions: create_milestone, create_issue (with structured checkpoints), check_item (tiered evidence verification), create_release (bilingual zh+en release notes), pr_create (with linked-issue PR gate), pr_comment, pr_edit, pr_merge (merge/squash only, no rebase, with full checkpoint PR gate), issue_comment, issue_edit, issue_close.",
@@ -209,16 +223,8 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 				return nil, nil, err
 			}
 		}
-		proj, err := deps.Workspace.ResolveProject(in.Project)
+		proj, err := resolveAndAuthorizeProjectWorkDir(ctx, deps, authz, in.Project, in.WorkDir)
 		if err != nil {
-			return nil, nil, err
-		}
-		if proj != "" {
-			if err := authorizeProjectID(ctx, authz, proj); err != nil {
-				return nil, nil, err
-			}
-		}
-		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
 		res, err := deps.Tasks.RunForgeWorkflow(ctx, task.ForgeWorkflowRequest{
@@ -269,21 +275,15 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}
 		return jsonToolResult(res)
 	})
+}
 
+func registerStartBGTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "start_bg",
 		Description: "Start a long-running shell command in the background inside a repository (accepts dot-free workspace alias ws_...) with its own process group and persistent log file. Use for operations expected to take >15-20s. Completion alerts for shell/bg tasks default to notifications.min_bg_duration (30s); pass notify=true to force alerts for shorter tasks or notify=false to suppress them. Direct invocation of gh or tea is forbidden here; use forge_workflow.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in StartBGInput) (*sdkmcp.CallToolResult, any, error) {
-		proj, err := deps.Workspace.ResolveProject(in.Project)
+		proj, err := resolveAndAuthorizeProjectWorkDir(ctx, deps, authz, in.Project, in.WorkDir)
 		if err != nil {
-			return nil, nil, err
-		}
-		if proj != "" {
-			if err := authorizeProjectID(ctx, authz, proj); err != nil {
-				return nil, nil, err
-			}
-		}
-		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err
 		}
 		timeout, err := parseOptionalTimeoutSec("timeout_sec", in.TimeoutSec)
@@ -298,13 +298,14 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}
 		return jsonToolResult(res)
 	})
+}
 
+func registerBGTaskTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "bg_task",
 		Description: "Inspect, wait/poll, or terminate background tasks. Use action=list to list tracked tasks (with total_bytes); action=wait to wait up to wait_timeout_sec (defaults to server execution.default_bg_wait_timeout [25s], smoothly clamped to execution.max_bg_wait_timeout [60s] and optional per-client max_bg_wait_timeout; set wait_timeout_sec=0 for immediate non-blocking poll; emits MCP notifications/progress heartbeats when a progressToken is supplied) and read incremental output (offset/max_bytes), tail output (tail_bytes), or compact review/subagent summaries (output_mode=summary|rendered stripping thinking_delta JSONL noise), returning total_bytes and next_offset (strips ANSI/CR by default unless raw_output=true); action=kill to terminate a running task and its process group (requires write capability).",
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
-		action := strings.ToLower(strings.TrimSpace(in.Action))
-		switch action {
+		switch strings.ToLower(strings.TrimSpace(in.Action)) {
 		case "list":
 			tasks := deps.Tasks.ListBG()
 			if clientID := security.OAuthClientIDFromContext(ctx); clientID != "" && authz.Enabled() {
@@ -317,73 +318,8 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 				tasks = filtered
 			}
 			return jsonToolResult(map[string]any{"tasks": tasks})
-
 		case "wait":
-			authFn := func(project string) error {
-				return authorizeProjectID(ctx, authz, project)
-			}
-			var (
-				res *task.PollResult
-				err error
-			)
-			var waitDur time.Duration
-			if in.WaitTimeoutSec != nil {
-				waitDur, err = parseOptionalTimeoutSec("wait_timeout_sec", *in.WaitTimeoutSec)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
-			outputMode := task.BGOutputMode(in.OutputMode)
-			if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec == 0 {
-				res, err = deps.Tasks.PollBGWithOptions(in.ID, in.Offset, in.MaxBytes, task.WaitBGOptions{
-					Authorize:  authFn,
-					TailBytes:  in.TailBytes,
-					OutputMode: outputMode,
-					RawOutput:  in.RawOutput,
-				})
-			} else {
-				opts := task.WaitBGOptions{
-					WaitTimeout:     waitDur,
-					MaxWaitOverride: authz.MaxBGWaitTimeout(security.OAuthClientIDFromContext(ctx)),
-					Authorize:       authFn,
-					TailBytes:       in.TailBytes,
-					OutputMode:      outputMode,
-					RawOutput:       in.RawOutput,
-				}
-				var progressToken any
-				if req != nil && req.Params != nil {
-					progressToken = req.Params.GetProgressToken()
-				}
-				if progressToken != nil && req != nil && req.Session != nil {
-					opts.OnProgress = func(notifyParentCtx context.Context, ev task.WaitProgressEvent) {
-						remaining := ev.WaitLimit - ev.Elapsed
-						if remaining <= 0 {
-							return
-						}
-						timeout := 2 * time.Second
-						if remaining < timeout {
-							timeout = remaining
-						}
-						notifyCtx, cancel := context.WithTimeout(notifyParentCtx, timeout)
-						defer cancel()
-						_ = req.Session.NotifyProgress(notifyCtx, &sdkmcp.ProgressNotificationParams{
-							ProgressToken: progressToken,
-							Progress:      ev.Elapsed.Seconds(),
-							Total:         ev.WaitLimit.Seconds(),
-							Message:       fmt.Sprintf("waiting for %s (%s, %.0fs/%.0fs)", ev.TaskID, ev.Status, ev.Elapsed.Seconds(), ev.WaitLimit.Seconds()),
-						})
-					}
-				}
-				res, err = deps.Tasks.WaitBGWithOptions(ctx, in.ID, in.Offset, in.MaxBytes, opts)
-			}
-			if err != nil {
-				return nil, nil, err
-			}
-			if !in.RawOutput {
-				res.Output = security.CleanTerminalOutput(res.Output)
-			}
-			return jsonToolResult(res)
-
+			return handleBGTaskWait(ctx, req, deps, authz, in)
 		case "kill":
 			if err := authorizeWriteAction(ctx, authz, "bg_task(action=kill)"); err != nil {
 				return nil, nil, err
@@ -396,18 +332,85 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 				return nil, nil, err
 			}
 			return jsonToolResult(res)
-
 		default:
 			return nil, nil, fmt.Errorf("invalid bg_task action %q (must be list, wait, or kill)", in.Action)
 		}
 	})
+}
 
+func handleBGTaskWait(ctx context.Context, req *sdkmcp.CallToolRequest, deps Dependencies, authz *security.ClientAuthorizer, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
+	authFn := func(project string) error {
+		return authorizeProjectID(ctx, authz, project)
+	}
+	var (
+		res     *task.PollResult
+		err     error
+		waitDur time.Duration
+	)
+	if in.WaitTimeoutSec != nil {
+		waitDur, err = parseOptionalTimeoutSec("wait_timeout_sec", *in.WaitTimeoutSec)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	outputMode := task.BGOutputMode(in.OutputMode)
+	if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec == 0 {
+		res, err = deps.Tasks.PollBGWithOptions(in.ID, in.Offset, in.MaxBytes, task.WaitBGOptions{
+			Authorize:  authFn,
+			TailBytes:  in.TailBytes,
+			OutputMode: outputMode,
+			RawOutput:  in.RawOutput,
+		})
+	} else {
+		opts := task.WaitBGOptions{
+			WaitTimeout:     waitDur,
+			MaxWaitOverride: authz.MaxBGWaitTimeout(security.OAuthClientIDFromContext(ctx)),
+			Authorize:       authFn,
+			TailBytes:       in.TailBytes,
+			OutputMode:      outputMode,
+			RawOutput:       in.RawOutput,
+		}
+		var progressToken any
+		if req != nil && req.Params != nil {
+			progressToken = req.Params.GetProgressToken()
+		}
+		if progressToken != nil && req != nil && req.Session != nil {
+			opts.OnProgress = func(notifyParentCtx context.Context, ev task.WaitProgressEvent) {
+				remaining := ev.WaitLimit - ev.Elapsed
+				if remaining <= 0 {
+					return
+				}
+				timeout := 2 * time.Second
+				if remaining < timeout {
+					timeout = remaining
+				}
+				notifyCtx, cancel := context.WithTimeout(notifyParentCtx, timeout)
+				defer cancel()
+				_ = req.Session.NotifyProgress(notifyCtx, &sdkmcp.ProgressNotificationParams{
+					ProgressToken: progressToken,
+					Progress:      ev.Elapsed.Seconds(),
+					Total:         ev.WaitLimit.Seconds(),
+					Message:       fmt.Sprintf("waiting for %s (%s, %.0fs/%.0fs)", ev.TaskID, ev.Status, ev.Elapsed.Seconds(), ev.WaitLimit.Seconds()),
+				})
+			}
+		}
+		res, err = deps.Tasks.WaitBGWithOptions(ctx, in.ID, in.Offset, in.MaxBytes, opts)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if !in.RawOutput {
+		res.Output = security.CleanTerminalOutput(res.Output)
+	}
+	return jsonToolResult(res)
+}
+
+func registerRuntimeOpsTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer, assetsCfg config.AssetsConfig) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "runtime_ops",
 		Description: "Remote control-plane self-observability and safe whitelisted garbage collection. Use action=diagnostics (read-only) to inspect cgroup v2/v1 PIDs/CPU/memory watermarks, goroutines, zombies, task logs, orphan review worktrees, and sidecar health. Use action=gc (write-gated, dry_run defaults to true) to preview or reclaim idle_devcontainers, orphan_review_worktrees, expired_logs, or docker_dangling.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RuntimeOpsInput) (*sdkmcp.CallToolResult, any, error) {
-		action := strings.ToLower(strings.TrimSpace(in.Action))
-		switch action {
+		switch strings.ToLower(strings.TrimSpace(in.Action)) {
 		case "diagnostics":
 			if authz != nil && authz.Enabled() {
 				clientID := security.OAuthClientIDFromContext(ctx)
@@ -424,7 +427,6 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			}
 			res := deps.Tasks.CollectRuntimeDiagnostics(ctx, opts)
 			return jsonToolResult(res)
-
 		case "gc":
 			if err := authorizeWriteAction(ctx, authz, "runtime_ops(action=gc)"); err != nil {
 				return nil, nil, err
@@ -449,10 +451,8 @@ func registerExecutionTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 				return nil, nil, err
 			}
 			return jsonToolResult(res)
-
 		default:
 			return nil, nil, fmt.Errorf("invalid runtime_ops action %q (must be diagnostics or gc)", in.Action)
 		}
 	})
-
 }
