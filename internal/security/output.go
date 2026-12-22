@@ -122,13 +122,15 @@ const MaxJSONEscapeDecodeDepth = 4
 // JSONEscapeStreamOverlapFactor is the per-byte expansion multiplier used by
 // streaming redactors to size their cross-chunk overlap buffer for multi-layer
 // JSON-escaped secrets.
-//Why: Standard backslash-doubled \uXXXX escaping k layers deep expands each
-// ASCII byte to 2^(k-1)+5 bytes (k=1: 6, k=2: 7, k=3: 9, k=4: 13), and the
-// minimum per-byte expansion across backslash-doubling and \u005c chains is
-// min(2^(k-1)+5, 5k+1) (= 13 at k=4). Retaining 13x secret length aligns with
-// MaxJSONEscapeDecodeDepth without unbounded streaming holdback for rare
-// recursive \u00XX-of-escape-syntax encodings (theoretical 6^k).
-const JSONEscapeStreamOverlapFactor = (1 << (MaxJSONEscapeDecodeDepth - 1)) + 5
+//Why: An overlap window must cover the maximum decodable expansion within
+// MaxJSONEscapeDecodeDepth (k=4). Backslash-doubled \uXXXX escaping expands each
+// ASCII byte to 2^(k-1)+5 bytes (k=4: 13), while \u005c-chain escaping expands
+// each byte to 5k+1 bytes (k=3: 16, k=4: 21) and is fully decoded by the depth-4
+// cap. Retaining max(2^(k-1)+5, 5k+1) (= 21 at k=4) protects both forms across
+// chunk boundaries; rare recursive \u00XX-of-escape-syntax encodings (theoretical
+// 6^k = 1296x at k=4) are intentionally excluded from the streaming-overlap
+// guarantee to avoid excessive streaming holdback.
+const JSONEscapeStreamOverlapFactor = max((1<<(MaxJSONEscapeDecodeDepth-1))+5, 5*MaxJSONEscapeDecodeDepth+1)
 
 // FindRedactedPlaceholderSpans returns non-overlapping [start, end) byte intervals
 // of existing literal "[REDACTED]" markers in raw (nil when absent).

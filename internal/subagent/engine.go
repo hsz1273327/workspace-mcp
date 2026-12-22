@@ -244,10 +244,11 @@ func (e *Engine) RedactMaxLen() int {
 	if e == nil || len(e.secrets) == 0 {
 		return 0
 	}
-	//Why: Standard backslash-doubled JSON-escaped secrets expand up to
-	// security.JSONEscapeStreamOverlapFactor (13) bytes per ASCII byte at
+	//Why: Backslash-doubled and \u005c-chain JSON-escaped secrets expand up to
+	// security.JSONEscapeStreamOverlapFactor (21) bytes per ASCII byte at
 	// security.MaxJSONEscapeDecodeDepth (4) layers; streamRedactor retains
-	// JSONEscapeStreamOverlapFactor*longest-1 bytes to guard chunk boundaries.
+	// JSONEscapeStreamOverlapFactor*longest-1 bytes to guard chunk boundaries
+	// (recursive \u00XX-of-escape-syntax 6^k encodings are excluded by design).
 	return len(e.secrets[0]) * security.JSONEscapeStreamOverlapFactor
 }
 

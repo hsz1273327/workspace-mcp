@@ -362,7 +362,8 @@ func TestStreamRedactor_ScrubsChunkSplitJSONEscapedSecret(t *testing.T) {
 		escaped.WriteByte(hexDigits[secret[i]&0x0f])
 	}
 	escStr := escaped.String()
-	payload := `{"type":"message_end","text":"prefix ` + escStr + ` suffix"}` + "\n"
+	// Prepend > RedactMaxLen filler so streamRedactor.drain actually drains across the overlap boundary.
+	payload := strings.Repeat("x", eng.RedactMaxLen()+64) + `|{"type":"message_end","text":"prefix ` + escStr + ` suffix"}` + "\n"
 
 	logPath := filepath.Join(t.TempDir(), "stream.log")
 	logFile, err := os.Create(logPath)
@@ -449,6 +450,59 @@ func TestStreamRedactor_ScrubsFullyJSONEscapedBridgeTokenAt383Boundary(t *testin
 	}
 	if strings.Contains(string(logBytes), bridgeToken) || strings.Contains(string(logBytes), `\u0061`) {
 		t.Fatalf("persisted log leaked 383/1 split escaped bridge token: %q", string(logBytes))
+	}
+}
+
+func TestStreamRedactor_ScrubsFourLayerU005cChainBridgeToken(t *testing.T) {
+	bridgeToken := strings.Repeat("a1", BridgeTokenHexLen/2)
+	var escaped strings.Builder
+	for i := 0; i < len(bridgeToken); i++ {
+		fmt.Fprintf(&escaped, `\u005cu005cu005cu00%02x`, bridgeToken[i])
+	}
+	escToken := escaped.String()
+	wantLen := BridgeTokenHexLen * (5*security.MaxJSONEscapeDecodeDepth + 1)
+	if len(escToken) != wantLen {
+		t.Fatalf("expected %d-byte 4-layer \\u005c-chain bridge token, got %d", wantLen, len(escToken))
+	}
+	if wantLen > BridgeTokenMaxEscapedLen {
+		t.Fatalf("BridgeTokenMaxEscapedLen (%d) is smaller than 4-layer \\u005c-chain token (%d)", BridgeTokenMaxEscapedLen, wantLen)
+	}
+
+	var nilEng *subagent.Engine
+	redactFn := func(p []byte) []byte {
+		return nilEng.RedactSecretsWithExtra(p, bridgeToken)
+	}
+	// Prepend > BridgeTokenMaxEscapedLen filler so Write part1 triggers drain across the overlap boundary.
+	prefix := strings.Repeat("x", BridgeTokenMaxEscapedLen+64) + "|prefix="
+	payload := prefix + escToken + "=suffix"
+	splitAt := len(prefix) + len(escToken) - 1
+
+	logPath := filepath.Join(t.TempDir(), "bridge-4layer-u005c.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatalf("create log file: %v", err)
+	}
+	buf := newLockedBufferWithRedactor(64*1024, logFile, redactFn, BridgeTokenMaxEscapedLen)
+	if _, err := buf.Write([]byte(payload[:splitAt])); err != nil {
+		t.Fatalf("buf.Write part1: %v", err)
+	}
+	if _, err := buf.Write([]byte(payload[splitAt:])); err != nil {
+		t.Fatalf("buf.Write part2: %v", err)
+	}
+	if err := buf.Close(); err != nil {
+		t.Fatalf("buf.Close: %v", err)
+	}
+
+	got := string(buf.Bytes())
+	if strings.Contains(got, bridgeToken) || strings.Contains(got, `\u005c`) || !strings.Contains(got, "|prefix=[REDACTED]=suffix") {
+		t.Fatalf("lockedBuffer leaked split 4-layer \\u005c-chain bridge token: %q", got)
+	}
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log file: %v", err)
+	}
+	if strings.Contains(string(logBytes), bridgeToken) || strings.Contains(string(logBytes), `\u005c`) {
+		t.Fatalf("persisted log leaked split 4-layer \\u005c-chain bridge token: %q", string(logBytes))
 	}
 }
 
