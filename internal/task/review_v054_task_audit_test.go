@@ -243,3 +243,39 @@ func TestWorkflowCreateIssue_DryRunRejectsGiteaLabelComma(t *testing.T) {
 		t.Fatalf("expected dry_run on Gitea to reject comma in label, got err=%v", err)
 	}
 }
+
+func TestSummaryHasErrorStopReason(t *testing.T) {
+	cases := []struct {
+		name    string
+		summary string
+		want    bool
+	}{
+		{
+			name:    "empty summary",
+			summary: "",
+			want:    false,
+		},
+		{
+			name:    "error stop reason without final output",
+			summary: "Session ID: sess-1\nStop Reason: error\nError: UND_ERR_SOCKET",
+			want:    true,
+		},
+		{
+			name:    "error stop reason case-insensitive before final output",
+			summary: "Session ID: sess-2\n  stop reason: Error  \n\nFinal Output:\npartial",
+			want:    true,
+		},
+		{
+			name:    "normal stop quoting error stop reason in final output",
+			summary: "Session ID: sess-3\nStop Reason: stop\n\nFinal Output:\nFixed handling of Stop Reason: error.",
+			want:    false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := summaryHasErrorStopReason(tc.summary); got != tc.want {
+				t.Fatalf("summaryHasErrorStopReason() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

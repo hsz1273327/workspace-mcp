@@ -228,6 +228,13 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 
 	finalStatus := classifyBGTerminalStatus(waitErr, exitCode, wasKilled, timedOut)
 	outputTail, trustedSessionID, renderedSummary := finalizeBGTaskSummary(bt, logPath)
+	//Why: Subagent CLIs (e.g. pi) can exit 0 after exhausting retries on a network
+	// error (UND_ERR_SOCKET/ECONNRESET) and emit `Stop Reason: error` in the summary
+	// header. Downgrade BGStatusCompleted to BGStatusFailed so callers, email alerts,
+	// and checkpoint gates never mistake an aborted subagent run for a clean pass.
+	if finalStatus == BGStatusCompleted && summaryHasErrorStopReason(renderedSummary) {
+		finalStatus = BGStatusFailed
+	}
 
 	// Run completion hooks (e.g. clone cleanup, review lock release, write-policy
 	// rollback) BEFORE publishing terminal status and closing doneCh so callers
@@ -453,6 +460,25 @@ func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessi
 		outputTail = truncateUTF8(summary, notifyTailBytes)
 	}
 	return outputTail, trustedSessionID, renderedSummary
+}
+
+// summaryHasErrorStopReason inspects only the structured metadata header of a rendered
+// subagent summary (before "\n\nFinal Output:\n") so prose quoting "Stop Reason: error"
+// inside a successful review's final output cannot trigger a false failure.
+func summaryHasErrorStopReason(summary string) bool {
+	if strings.TrimSpace(summary) == "" {
+		return false
+	}
+	header := summary
+	if idx := strings.Index(summary, "\n\nFinal Output:\n"); idx >= 0 {
+		header = summary[:idx]
+	}
+	for _, line := range strings.Split(header, "\n") {
+		if strings.EqualFold(strings.TrimSpace(line), "stop reason: error") {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) notifyBGTaskCompletion(snap BGTaskInfo, bt *bgTask, now time.Time, duration time.Duration, outputTail string) {
