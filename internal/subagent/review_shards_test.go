@@ -102,6 +102,12 @@ func TestAggregateReviewVerdictAndReport(t *testing.T) {
 	if got := ParseReviewVerdict("The verdict from the earlier pass was unclear.\n- **Verdict**: `APPROVE`"); got != "APPROVE" {
 		t.Fatalf("expected APPROVE from actual verdict line, got %q", got)
 	}
+	if got := ParseReviewVerdict("Quoted guidance: verdict: APPROVE should not match mid-line.\n### Verdict: REQUEST_CHANGES"); got != "REQUEST_CHANGES" {
+		t.Fatalf("expected mid-line verdict prose to be ignored, got %q", got)
+	}
+	if got := ParseReviewVerdict("Verdict from previous run was APPROVE"); got != "UNKNOWN" {
+		t.Fatalf("expected prose starting with Verdict without separator to return UNKNOWN, got %q", got)
+	}
 	if got := ParseReviewVerdict("**Verdict**: `INCOMPLETE`"); got != "INCOMPLETE" {
 		t.Fatalf("expected INCOMPLETE, got %q", got)
 	}
@@ -148,6 +154,20 @@ func TestAggregateReviewVerdictAndReport(t *testing.T) {
 	if HasIncompleteReviewShards([]ReviewShardOutcome{approve, comment}) {
 		t.Fatal("expected HasIncompleteReviewShards to report false when all shards completed")
 	}
+	unknownVerdict := ReviewShardOutcome{Shard: ReviewShard{Index: 2, Total: 2, Module: "b", Files: []string{"b/1.go"}}, Status: "completed", ExitCode: 0, Verdict: "UNKNOWN"}
+	emptyVerdict := ReviewShardOutcome{Shard: ReviewShard{Index: 2, Total: 2, Module: "b", Files: []string{"b/1.go"}}, Status: "completed", ExitCode: 0, Verdict: ""}
+	if got := AggregateReviewVerdict([]ReviewShardOutcome{approve, unknownVerdict}); got != "INCOMPLETE" {
+		t.Fatalf("expected UNKNOWN shard verdict to aggregate as INCOMPLETE, got %q", got)
+	}
+	if got := AggregateReviewVerdict([]ReviewShardOutcome{approve, emptyVerdict}); got != "INCOMPLETE" {
+		t.Fatalf("expected empty shard verdict to aggregate as INCOMPLETE, got %q", got)
+	}
+	if !HasIncompleteReviewShards([]ReviewShardOutcome{approve, unknownVerdict}) {
+		t.Fatal("expected HasIncompleteReviewShards to report true for UNKNOWN verdict")
+	}
+	if !HasIncompleteReviewShards([]ReviewShardOutcome{approve, emptyVerdict}) {
+		t.Fatal("expected HasIncompleteReviewShards to report true for empty verdict")
+	}
 	longList := []string{
 		"pkg/a/file01.go", "pkg/a/file02.go", "pkg/a/file03.go", "pkg/a/file04.go",
 		"pkg/a/file05.go", "pkg/a/file06.go", "pkg/a/file07.go", "pkg/a/file08.go",
@@ -192,6 +212,68 @@ func TestPrepareShardReview_LargeRootShardDoesNotEmitDotPath(t *testing.T) {
 	}
 	if !strings.Contains(sp.Prompt, "root-level files listed in this shard") || !strings.Contains(sp.Prompt, "root_file_0000_padding_name.go") {
 		t.Fatalf("expected bounded root shard confinement wording and sample file, got:\n%s", sp.Prompt)
+	}
+
+	nonRootFiles := make([]string, 0, 1200)
+	for i := 0; i < 1200; i++ {
+		nonRootFiles = append(nonRootFiles, fmt.Sprintf("pkg/parent/file_%04d_padding_name.go", i))
+	}
+	nonRootShard := ReviewShard{Index: 2, Total: 3, Module: "pkg/parent", Files: nonRootFiles}
+	spNonRoot := eng.PrepareShardReview(context.Background(), base, nonRootShard, ReviewPrepareOptions{Mode: "full"})
+	if strings.Contains(spNonRoot.Prompt, "Restricted Paths: pkg/parent\n") {
+		t.Fatalf("expected large non-root shard not to degrade to module directory path, got:\n%s", spNonRoot.Prompt)
+	}
+	if !strings.Contains(spNonRoot.Prompt, "pkg/parent/file_0000_padding_name.go") {
+		t.Fatalf("expected bounded non-root shard to include sample file, got:\n%s", spNonRoot.Prompt)
+	}
+}
+
+func TestCollectReviewTargetFiles_TruncationFailsClosed(t *testing.T) {
+	wsRoot := t.TempDir()
+	repo := filepath.Join(wsRoot, "local", "owner", "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	run("init", "-b", "main")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test")
+	for i := 0; i < 5; i++ {
+		p := filepath.Join(repo, "pkg", fmt.Sprintf("file_%02d_long_name_for_truncation.go", i))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("package pkg\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("add", ".")
+	run("commit", "-m", "init")
+
+	eng, err := NewEngine(config.SubagentConfig{Enabled: true, ReviewEnabled: true, Runtime: "direct"}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	fullOpts := ReviewPrepareOptions{Mode: "full", Project: "local/owner/repo", RepoRoot: repo}
+	prep, err := eng.PrepareReview(context.Background(), fullOpts)
+	if err != nil {
+		t.Fatalf("PrepareReview: %v", err)
+	}
+	defer prep.Cleanup()
+
+	origLimit := reviewGitMaxOutputBytes
+	reviewGitMaxOutputBytes = 32
+	t.Cleanup(func() { reviewGitMaxOutputBytes = origLimit })
+
+	if _, err := eng.CollectReviewTargetFiles(context.Background(), prep, fullOpts); err == nil || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("expected truncation error from CollectReviewTargetFiles, got: %v", err)
 	}
 }
 

@@ -199,18 +199,20 @@ func (m *Manager) watchInProcessBGTask(taskCtx context.Context, bt *bgTask, out 
 	defer closeLog()
 
 	exitCode, runErr := run(taskCtx, out)
+	//Why: Snapshot runCompleted, killRequested, and deadline state immediately under
+	// bt.mu upon run() returning so a late KillBG or post-run deadline expiration
+	// during flushing/finalization cannot mislabel a clean completion.
+	bt.mu.Lock()
+	bt.runCompleted = true
+	wasKilled := bt.killRequested
+	timedOut := errors.Is(taskCtx.Err(), context.DeadlineExceeded)
+	logPath := bt.info.LogPath
+	bt.mu.Unlock()
+
 	if bt.flushFn != nil {
 		bt.flushFn()
 	}
-	//Why: Treat a tripped task deadline as timed out even if the Run callback
-	// swallowed ctx.Err() and returned (0, nil).
-	timedOut := errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 	now := time.Now()
-
-	bt.mu.Lock()
-	wasKilled := bt.killRequested
-	logPath := bt.info.LogPath
-	bt.mu.Unlock()
 
 	finalStatus := classifyInProcessBGTerminalStatus(runErr, exitCode, wasKilled, timedOut)
 	outputTail, trustedSessionID, renderedSummary := finalizeBGTaskSummary(bt, logPath)

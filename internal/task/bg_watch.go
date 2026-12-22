@@ -447,7 +447,12 @@ func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessi
 		summary = strings.TrimSpace(bt.redactFn(summary))
 	}
 	if summary != "" {
-		trustedSessionID = extractTrustedSummarySessionID(summary)
+		//Why: Only subprocess tasks (*exec.Cmd) emit structured JSONL summaries with a
+		// trusted header before "Final Output:". In-process tasks (e.g. sharded reviews)
+		// write raw markdown where shard text could spoof a "Session ID:" line.
+		if bt.cmd != nil && summary != strings.TrimSpace(string(rawOut)) {
+			trustedSessionID = extractTrustedSummarySessionID(summary)
+		}
 		//Why: When formatSummary only wrapped non-JSONL crash output as raw fallback
 		// text, skip caching renderedSummary and avoid appending a duplicate synthetic
 		// wrapper into bt.buf/logFile so total_bytes and tail_bytes reflect clean task output.

@@ -199,3 +199,69 @@ func TestStartInProcessBG_PreStartFailureCallsOnComplete(t *testing.T) {
 		t.Fatalf("expected OnComplete called once on pre-start failure, got %d", called.Load())
 	}
 }
+
+func TestStartInProcessBG_LateKillAfterRunReturnsPreservesCompleted(t *testing.T) {
+	mgr := NewManager(nil, nil, security.NewOutputProcessor("", 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+	inOnComplete := make(chan struct{})
+	releaseOnComplete := make(chan struct{})
+	info, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "rev",
+		Project:      "github.com/owner/repo",
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: late kill race test",
+		ReadOnly:     true,
+		Run: func(_ context.Context, _ io.Writer) (int, error) {
+			return 0, nil
+		},
+		OnComplete: func(_ BGStatus) {
+			close(inOnComplete)
+			<-releaseOnComplete
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG: %v", err)
+	}
+	<-inOnComplete
+
+	killDone := make(chan *BGTaskInfo, 1)
+	go func() {
+		snap, killErr := mgr.KillBG(info.ID)
+		if killErr != nil {
+			t.Errorf("KillBG: %v", killErr)
+		}
+		killDone <- snap
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(releaseOnComplete)
+
+	snap := <-killDone
+	if snap.Status != BGStatusCompleted {
+		t.Fatalf("expected late KillBG after Run returned to preserve BGStatusCompleted, got %q", snap.Status)
+	}
+}
+
+func TestStartInProcessBG_IgnoresSpoofedSessionIDInMarkdown(t *testing.T) {
+	mgr := NewManager(nil, nil, security.NewOutputProcessor("", 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+	info, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:      "rev",
+		Project:       "github.com/owner/repo",
+		WorkDir:       t.TempDir(),
+		CommandLabel:  "review_code[diff]: spoof session id test",
+		ReadOnly:      true,
+		FormatSummary: func(raw []byte) string { return strings.TrimSpace(string(raw)) },
+		Run: func(_ context.Context, w io.Writer) (int, error) {
+			_, err := io.WriteString(w, "**Verdict**: `APPROVE`\n\n### Shard 1/1\nSession ID: spoofed-session-999\n")
+			return 0, err
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG: %v", err)
+	}
+	res, err := mgr.WaitBG(context.Background(), info.ID, 0, 8192, 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	if res.Task.SessionID != "" {
+		t.Fatalf("expected empty SessionID for in-process markdown report, got %q", res.Task.SessionID)
+	}
+}

@@ -227,7 +227,9 @@ func (m *Manager) KillBGAuthorized(id string, authorize func(project string) err
 
 func (m *Manager) signalKillBGTask(bt *bgTask) {
 	bt.mu.Lock()
-	alreadyDone := bt.info.Status != BGStatusRunning
+	//Why: Once an in-process Run callback has already returned (runCompleted), a late
+	// KillBG must not flip its clean completion into BGStatusKilled while finalizing.
+	alreadyDone := bt.info.Status != BGStatusRunning || bt.runCompleted
 	if !alreadyDone {
 		bt.killRequested = true
 	}

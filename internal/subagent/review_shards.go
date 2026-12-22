@@ -140,7 +140,7 @@ func (e *Engine) CollectReviewTargetFiles(ctx context.Context, prep *PreparedRev
 			args = append(args, "--")
 			args = append(args, pathspecs...)
 		}
-		out, err := e.runGit(ctx, prep.ReviewWorkDir, opts.Git, args...)
+		out, err := e.runGitStrict(ctx, prep.ReviewWorkDir, opts.Git, args...)
 		if err != nil {
 			return nil, fmt.Errorf("list files for sharded review: %w", err)
 		}
@@ -161,19 +161,27 @@ func (e *Engine) CollectReviewTargetFiles(ctx context.Context, prep *PreparedRev
 		if !prep.Isolated {
 			rangeSpec = prep.ResolvedBase + "...HEAD"
 		}
-		out, err := e.runGitDiffRange(ctx, prep.ReviewWorkDir, opts.Git, rangeSpec, []string{"--name-only", "-z"}, pathspecs)
+		out, err := e.runGitDiffRangeStrict(ctx, prep.ReviewWorkDir, opts.Git, rangeSpec, []string{"--name-only", "-z"}, pathspecs)
 		if err != nil {
 			return nil, fmt.Errorf("list changed files for sharded diff review: %w", err)
 		}
 		addNUL(out)
 	}
+	hasHead := false
+	if !prep.Isolated || prep.ResolvedBase == "" {
+		hasHead = e.gitRefExists(ctx, prep.ReviewWorkDir, opts.Git, "HEAD", false)
+	}
 	if !prep.Isolated {
-		diffArgs := []string{"diff", "--name-only", "-z", "HEAD"}
-		if len(pathspecs) > 0 {
-			diffArgs = append(diffArgs, "--")
-			diffArgs = append(diffArgs, pathspecs...)
-		}
-		if out, err := e.runGit(ctx, prep.ReviewWorkDir, opts.Git, diffArgs...); err == nil {
+		if hasHead {
+			diffArgs := []string{"diff", "--name-only", "-z", "HEAD"}
+			if len(pathspecs) > 0 {
+				diffArgs = append(diffArgs, "--")
+				diffArgs = append(diffArgs, pathspecs...)
+			}
+			out, err := e.runGitStrict(ctx, prep.ReviewWorkDir, opts.Git, diffArgs...)
+			if err != nil {
+				return nil, fmt.Errorf("list uncommitted changed files for sharded diff review: %w", err)
+			}
 			addNUL(out)
 		}
 		//Why: collectChangeSummary includes untracked files via git status --short for
@@ -183,19 +191,23 @@ func (e *Engine) CollectReviewTargetFiles(ctx context.Context, prep *PreparedRev
 			untrackedArgs = append(untrackedArgs, "--")
 			untrackedArgs = append(untrackedArgs, pathspecs...)
 		}
-		if out, err := e.runGit(ctx, prep.ReviewWorkDir, opts.Git, untrackedArgs...); err == nil {
-			addNUL(out)
+		out, err := e.runGitStrict(ctx, prep.ReviewWorkDir, opts.Git, untrackedArgs...)
+		if err != nil {
+			return nil, fmt.Errorf("list untracked files for sharded diff review: %w", err)
 		}
+		addNUL(out)
 	}
-	if len(seen) == 0 && prep.ResolvedBase == "" {
+	if len(seen) == 0 && prep.ResolvedBase == "" && hasHead {
 		showArgs := []string{"show", "--name-only", "-z", "--format=", "-n", "1", "HEAD"}
 		if len(pathspecs) > 0 {
 			showArgs = append(showArgs, "--")
 			showArgs = append(showArgs, pathspecs...)
 		}
-		if out, err := e.runGit(ctx, prep.ReviewWorkDir, opts.Git, showArgs...); err == nil {
-			addNUL(out)
+		out, err := e.runGitStrict(ctx, prep.ReviewWorkDir, opts.Git, showArgs...)
+		if err != nil {
+			return nil, fmt.Errorf("list latest commit files for sharded diff review: %w", err)
 		}
+		addNUL(out)
 	}
 	files := make([]string, 0, len(seen))
 	for f := range seen {
@@ -275,15 +287,11 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 
 	promptPaths := shard.Files
 	if len(strings.Join(shard.Files, ", ")) > maxChangeSummaryBytes {
-		if shard.Module != "" && shard.Module != "." {
-			promptPaths = []string{shard.Module}
-		} else {
-			//Why: Never fall back to "." for the root shard because "Restricted Paths: ."
-			// paired with full-repository scope weakens per-shard confinement.
-			promptPaths = boundShardPromptPaths(shard.Files, maxChangeSummaryBytes)
-			if omitted := len(shard.Files) - len(promptPaths); omitted > 0 {
-				focus += fmt.Sprintf(" (%d of %d root files listed in Restricted Paths due to prompt budget)", len(promptPaths), len(shard.Files))
-			}
+		//Why: Never fall back to "." (weakens root confinement) or shard.Module
+		// (which can overlap nested auto-deepened module shards like a/b and a/b/c).
+		promptPaths = boundShardPromptPaths(shard.Files, maxChangeSummaryBytes)
+		if omitted := len(shard.Files) - len(promptPaths); omitted > 0 {
+			focus += fmt.Sprintf(" (%d of %d shard files listed in Restricted Paths due to prompt budget)", len(promptPaths), len(shard.Files))
 		}
 	}
 	prompt := BuildReviewPrompt(ReviewPromptInput{
@@ -388,24 +396,25 @@ func isVerdictTokenByte(b byte) bool {
 }
 
 // ParseReviewVerdict extracts APPROVE, REQUEST_CHANGES, COMMENT, or INCOMPLETE from review output.
-//Why: Anchor strictly to the immediate verdict token following the standalone "Verdict"
-// label so trailing prose (e.g. "**Verdict**: `APPROVE` — left a comment" or
-// "**Verdict**: `INCOMPLETE` — cannot approve") cannot contaminate or flip the verdict.
+//Why: Require a line-start verdict label (after optional markdown heading/list/bold
+// markers) followed by a label separator (:, -, —, – or =) and anchor strictly to
+// the immediate verdict token so prose mentioning "verdict" mid-sentence or trailing
+// commentary (e.g. "**Verdict**: `APPROVE` — left a comment") cannot flip the verdict.
 func ParseReviewVerdict(text string) string {
 	for _, line := range strings.Split(text, "\n") {
 		upper := strings.ToUpper(strings.TrimSpace(line))
-		idx := strings.Index(upper, "VERDICT")
-		if idx < 0 {
+		trimmed := strings.TrimLeft(upper, "#-*+>_` \t")
+		if !strings.HasPrefix(trimmed, "VERDICT") {
 			continue
 		}
-		if idx > 0 && isVerdictTokenByte(upper[idx-1]) {
+		after := trimmed[len("VERDICT"):]
+		if len(after) > 0 && isVerdictTokenByte(after[0]) {
 			continue
 		}
-		endIdx := idx + len("VERDICT")
-		if endIdx < len(upper) && isVerdictTokenByte(upper[endIdx]) {
+		after = strings.TrimLeft(after, "*_` \t")
+		if after == "" || (!strings.HasPrefix(after, ":") && !strings.HasPrefix(after, "-") && !strings.HasPrefix(after, "=") && !strings.HasPrefix(after, "—") && !strings.HasPrefix(after, "–")) {
 			continue
 		}
-		after := upper[endIdx:]
 		start := 0
 		for start < len(after) && !isVerdictTokenByte(after[start]) {
 			start++
@@ -431,13 +440,28 @@ func ParseReviewVerdict(text string) string {
 	return "UNKNOWN"
 }
 
+//Why: A shard that exits 0 without emitting a recognized verdict (UNKNOWN, empty, or
+// malformed) must not silently degrade to a passing COMMENT; treat any non-terminal
+// verdict alongside execution errors/timeouts as incomplete so the parent task fails.
+func isShardIncomplete(o ReviewShardOutcome) bool {
+	if o.Status != "completed" || o.TimedOut || o.ExitCode != 0 {
+		return true
+	}
+	switch strings.ToUpper(strings.TrimSpace(o.Verdict)) {
+	case "APPROVE", "COMMENT", "REQUEST_CHANGES":
+		return false
+	default:
+		return true
+	}
+}
+
 // HasIncompleteReviewShards reports whether any shard failed, timed out, exited non-zero,
-// or explicitly reported an INCOMPLETE verdict.
+// or reported an INCOMPLETE / missing / unparseable verdict.
 //Why: AggregateReviewVerdict intentionally displays REQUEST_CHANGES ahead of INCOMPLETE,
-// and a shard exiting 0 with an explicit INCOMPLETE verdict must still fail the parent task.
+// and any incomplete shard must still fail the parent task.
 func HasIncompleteReviewShards(outcomes []ReviewShardOutcome) bool {
 	for _, o := range outcomes {
-		if o.Status != "completed" || o.TimedOut || o.ExitCode != 0 || strings.EqualFold(o.Verdict, "INCOMPLETE") {
+		if isShardIncomplete(o) {
 			return true
 		}
 	}
@@ -445,7 +469,7 @@ func HasIncompleteReviewShards(outcomes []ReviewShardOutcome) bool {
 }
 
 // AggregateReviewVerdict computes the overall verdict across shard outcomes.
-// Precedence: REQUEST_CHANGES > INCOMPLETE (failed/timed out/explicit INCOMPLETE) > COMMENT > APPROVE.
+// Precedence: REQUEST_CHANGES > INCOMPLETE (failed/timed out/INCOMPLETE/UNKNOWN) > COMMENT > APPROVE.
 func AggregateReviewVerdict(outcomes []ReviewShardOutcome) string {
 	if len(outcomes) == 0 {
 		return "COMMENT"
@@ -456,9 +480,9 @@ func AggregateReviewVerdict(outcomes []ReviewShardOutcome) string {
 		if strings.EqualFold(o.Verdict, "REQUEST_CHANGES") {
 			return "REQUEST_CHANGES"
 		}
-		if o.Status != "completed" || o.TimedOut || o.ExitCode != 0 || strings.EqualFold(o.Verdict, "INCOMPLETE") {
+		if isShardIncomplete(o) {
 			hasIncomplete = true
-		} else if strings.EqualFold(o.Verdict, "COMMENT") || strings.EqualFold(o.Verdict, "UNKNOWN") || strings.TrimSpace(o.Verdict) == "" {
+		} else if strings.EqualFold(o.Verdict, "COMMENT") {
 			hasComment = true
 		}
 	}
