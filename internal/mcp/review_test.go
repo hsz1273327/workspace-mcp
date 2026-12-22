@@ -785,6 +785,9 @@ func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
 		if !strings.Contains(res.Output, "**Verdict**: `APPROVE`") || !strings.Contains(res.Output, "Shard 1/") {
 			t.Fatalf("expected aggregated APPROVE report, got:\n%s", res.Output)
 		}
+		if strings.Contains(res.Output, "=== SUBAGENT SUMMARY ===") {
+			t.Fatalf("expected no duplicate SUBAGENT SUMMARY append for pre-formatted sharded report, got:\n%s", res.Output)
+		}
 	})
 
 	t.Run("shard_failure_marks_incomplete_task_failed", func(t *testing.T) {
@@ -805,6 +808,27 @@ func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
 		}
 		if !released || !strings.Contains(res.Output, "INCOMPLETE") {
 			t.Fatalf("expected released=true and INCOMPLETE report, released=%v output=%s", released, res.Output)
+		}
+	})
+
+	t.Run("mixed_request_changes_and_failed_shard_still_fails_task", func(t *testing.T) {
+		script := "#!/bin/sh\npayload=$(cat)\nif printf '%s' \"$payload\" | grep -q 'module=pkg/alpha'; then\n  printf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"**Verdict**: `REQUEST_CHANGES`\"}],\"stopReason\":\"stop\"}}\\n'\n  exit 0\nfi\necho 'boom' >&2\nexit 2\n"
+		deps, _, base, shards, prepOpts := setupMultiModuleRepo(t, script)
+		var released bool
+		info, err := startSerialShardedReview(deps, base, prepOpts, shards, func() { released = true }, "serial mixed", "", "", 10*time.Second)
+		if err != nil {
+			base.Cleanup()
+			t.Fatalf("startSerialShardedReview: %v", err)
+		}
+		res, err := deps.Tasks.WaitBG(context.Background(), info.ID, 0, 16384, 15*time.Second)
+		if err != nil {
+			t.Fatalf("WaitBG: %v", err)
+		}
+		if res.Task.Status != task.BGStatusFailed || res.Task.ExitCode != 1 {
+			t.Fatalf("expected failed/1 when any shard failed even with REQUEST_CHANGES, got %+v\noutput=%s", res.Task, res.Output)
+		}
+		if !released || !strings.Contains(res.Output, "**Verdict**: `REQUEST_CHANGES`") {
+			t.Fatalf("expected released=true and REQUEST_CHANGES verdict, released=%v output=%s", released, res.Output)
 		}
 	})
 }

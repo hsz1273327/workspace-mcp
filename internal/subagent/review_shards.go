@@ -254,12 +254,14 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 	var summary, diffPatch string
 	if !useDiffScope {
 		summary = fmt.Sprintf("Shard %d/%d module %q (%d files):\n%s",
-			shard.Index, shard.Total, shard.Module, len(shard.Files), strings.Join(shard.Files, "\n"))
-	} else {
+			shard.Index, shard.Total, shard.Module, len(shard.Files), formatBoundedShardFileList(shard.Files, maxChangeSummaryBytes))
+	} else if len(shard.Files) > 0 {
 		summary = base.ChangeSummary
 		diffCtx, cancel := context.WithTimeout(ctx, diffPatchTimeout)
 		diffPatch = e.collectDiffPatchBestEffort(diffCtx, base.ReviewWorkDir, opts.Git, base.ResolvedBase, base.ResolvedHead, base.Isolated, shardPathspecs, e.reviewMaxDiffBytes())
 		cancel()
+	} else {
+		summary = base.ChangeSummary
 	}
 
 	focus := fmt.Sprintf("[Shard %d/%d: module=%s] Review only the files listed in this shard; use the global summary/read-only tools strictly for cross-module contract verification.", shard.Index, shard.Total, shard.Module)
@@ -267,6 +269,10 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 		focus = base.Focus + " | " + focus
 	}
 
+	promptPaths := shard.Files
+	if len(strings.Join(shard.Files, ", ")) > maxChangeSummaryBytes {
+		promptPaths = []string{shard.Module}
+	}
 	prompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:              base.Mode,
 		Template:          base.Template,
@@ -274,7 +280,7 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 		BaseRef:           base.BaseRef,
 		HeadRef:           base.HeadRef,
 		Isolated:          base.Isolated,
-		Paths:             shard.Files,
+		Paths:             promptPaths,
 		ExcludePaths:      base.ExcludePaths,
 		ExcludeCategories: base.ExcludeCategories,
 		MinSeverity:       base.MinSeverity,
@@ -298,23 +304,81 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 	}
 }
 
-// ParseReviewVerdict extracts APPROVE, REQUEST_CHANGES, or COMMENT from review output.
+//Why: Bound full-mode shard inventories to maxChangeSummaryBytes so large modules
+// cannot inflate the prompt and defeat the per-shard memory ceiling.
+func formatBoundedShardFileList(files []string, maxBytes int) string {
+	if maxBytes <= 0 || len(files) == 0 {
+		return strings.Join(files, "\n")
+	}
+	var b strings.Builder
+	included := 0
+	for _, f := range files {
+		lineLen := len(f) + 1
+		if included > 0 && b.Len()+lineLen > maxBytes {
+			fmt.Fprintf(&b, "\n... (%d more files omitted; use read-only tools to enumerate module contents)", len(files)-included)
+			break
+		}
+		if included > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(f)
+		included++
+	}
+	return b.String()
+}
+
+// ParseReviewVerdict extracts APPROVE, REQUEST_CHANGES, COMMENT, or INCOMPLETE from review output.
+//Why: Extract exact verdict tokens after the "Verdict" label and apply conservative
+// precedence (REQUEST_CHANGES > COMMENT > APPROVE > INCOMPLETE) so prose such as
+// "**Verdict**: `COMMENT` — will approve after fix" is never misclassified as APPROVE.
 func ParseReviewVerdict(text string) string {
 	for _, line := range strings.Split(text, "\n") {
 		upper := strings.ToUpper(strings.TrimSpace(line))
-		if !strings.Contains(upper, "VERDICT") {
+		idx := strings.Index(upper, "VERDICT")
+		if idx < 0 {
 			continue
 		}
+		after := upper[idx+len("VERDICT"):]
+		tokens := strings.FieldsFunc(after, func(r rune) bool {
+			return (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_'
+		})
+		var hasReqChanges, hasComment, hasApprove, hasIncomplete bool
+		for _, tok := range tokens {
+			switch tok {
+			case "REQUEST_CHANGES":
+				hasReqChanges = true
+			case "COMMENT":
+				hasComment = true
+			case "APPROVE":
+				hasApprove = true
+			case "INCOMPLETE":
+				hasIncomplete = true
+			}
+		}
 		switch {
-		case strings.Contains(upper, "REQUEST_CHANGES"):
+		case hasReqChanges:
 			return "REQUEST_CHANGES"
-		case strings.Contains(upper, "APPROVE"):
-			return "APPROVE"
-		case strings.Contains(upper, "COMMENT"):
+		case hasComment:
 			return "COMMENT"
+		case hasApprove:
+			return "APPROVE"
+		case hasIncomplete:
+			return "INCOMPLETE"
 		}
 	}
 	return "UNKNOWN"
+}
+
+// HasIncompleteReviewShards reports whether any shard failed, timed out, or exited non-zero.
+//Why: AggregateReviewVerdict intentionally displays REQUEST_CHANGES ahead of INCOMPLETE,
+// but task exit status must still reflect incomplete shard coverage.
+func HasIncompleteReviewShards(outcomes []ReviewShardOutcome) bool {
+	for _, o := range outcomes {
+		if o.Status != "completed" || o.TimedOut || o.ExitCode != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // AggregateReviewVerdict computes the overall verdict across shard outcomes.

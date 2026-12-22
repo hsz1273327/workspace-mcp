@@ -453,9 +453,14 @@ func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessi
 		// wrapper into bt.buf/logFile so total_bytes and tail_bytes reflect clean task output.
 		if !isRawFallbackSummary(summary, rawOut) {
 			renderedSummary = summary
-			// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
-			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
-			bt.buf.Flush()
+			//Why: In-process tasks (such as serial sharded reviews) already write their
+			// final markdown report directly to bt.buf; re-appending the identical text
+			// under a synthetic header would double the report in WaitBG output and logs.
+			if summary != strings.TrimSpace(string(rawOut)) {
+				// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
+				_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
+				bt.buf.Flush()
+			}
 		}
 		outputTail = truncateUTF8(summary, notifyTailBytes)
 	}

@@ -250,7 +250,9 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			shardCount int
 		)
 		if input.SerialModules {
-			files, listErr := deps.Subagent.CollectReviewTargetFiles(ctx, prepReview, prepOpts)
+			collectCtx, cancelCollect := context.WithTimeout(ctx, 60*time.Second)
+			files, listErr := deps.Subagent.CollectReviewTargetFiles(collectCtx, prepReview, prepOpts)
+			cancelCollect()
 			if listErr != nil {
 				prepReview.Cleanup()
 				return nil, nil, listErr
@@ -442,7 +444,7 @@ func startSerialShardedReview(
 			if _, err := io.WriteString(out, report); err != nil {
 				return 1, err
 			}
-			if verdict == "INCOMPLETE" {
+			if verdict == "INCOMPLETE" || subagent.HasIncompleteReviewShards(outcomes) {
 				if err := taskCtx.Err(); err != nil {
 					return 1, err
 				}

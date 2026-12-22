@@ -86,6 +86,12 @@ func TestAggregateReviewVerdictAndReport(t *testing.T) {
 	if got := ParseReviewVerdict("no verdict line here"); got != "UNKNOWN" {
 		t.Fatalf("got %q", got)
 	}
+	if got := ParseReviewVerdict("**Verdict**: `COMMENT` — minor nits, will approve after fix"); got != "COMMENT" {
+		t.Fatalf("expected COMMENT (not APPROVE), got %q", got)
+	}
+	if got := ParseReviewVerdict("**Verdict**: `INCOMPLETE`"); got != "INCOMPLETE" {
+		t.Fatalf("expected INCOMPLETE, got %q", got)
+	}
 
 	approve := ReviewShardOutcome{Shard: ReviewShard{Index: 1, Total: 2, Module: "a", Files: []string{"a/1.go"}}, Status: "completed", Verdict: "APPROVE"}
 	comment := ReviewShardOutcome{Shard: ReviewShard{Index: 2, Total: 2, Module: "b", Files: []string{"b/1.go"}}, Status: "completed", Verdict: "COMMENT"}
@@ -103,6 +109,16 @@ func TestAggregateReviewVerdictAndReport(t *testing.T) {
 	}
 	if got := AggregateReviewVerdict([]ReviewShardOutcome{failed, reqChanges}); got != "REQUEST_CHANGES" {
 		t.Fatalf("expected REQUEST_CHANGES to take precedence, got %q", got)
+	}
+	if !HasIncompleteReviewShards([]ReviewShardOutcome{failed, reqChanges}) {
+		t.Fatal("expected HasIncompleteReviewShards to report true when a shard timed out")
+	}
+	if HasIncompleteReviewShards([]ReviewShardOutcome{approve, comment}) {
+		t.Fatal("expected HasIncompleteReviewShards to report false when all shards completed")
+	}
+	bounded := formatBoundedShardFileList([]string{"pkg/a/file1.go", "pkg/a/file2.go", "pkg/a/file3.go"}, 32)
+	if !strings.Contains(bounded, "more files omitted") {
+		t.Fatalf("expected bounded shard file list truncation marker, got %q", bounded)
 	}
 
 	report := FormatShardedReviewReport("REQUEST_CHANGES", []ReviewShardOutcome{approve, reqChanges})
