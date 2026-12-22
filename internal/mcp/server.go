@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"strings"
 	"time"
@@ -456,7 +457,14 @@ func registerWorkspaceTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CreatePreviewLinkInput) (*sdkmcp.CallToolResult, any, error) {
 			var ttl time.Duration
 			if in.TTLMinutes > 0 {
-				ttl = time.Duration(in.TTLMinutes) * time.Minute
+				//Why: Guard against int64 multiplication overflow so huge ttl_minutes clamp to
+				// preview.max_ttl instead of wrapping negative and silently falling back to default TTL.
+				const maxTTLMinutes = math.MaxInt64 / int64(time.Minute)
+				if int64(in.TTLMinutes) >= maxTTLMinutes {
+					ttl = time.Duration(math.MaxInt64)
+				} else {
+					ttl = time.Duration(in.TTLMinutes) * time.Minute
+				}
 			}
 			clientID := security.OAuthClientIDFromContext(ctx)
 

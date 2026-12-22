@@ -360,7 +360,14 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 				rawOut = combined
 			}
 		}
-		if summary := strings.TrimSpace(bt.formatSummary(rawOut)); summary != "" {
+		summary := strings.TrimSpace(bt.formatSummary(rawOut))
+		//Why: formatSummary parses structured JSONL (which can unescape \u0026, \", \\)
+		// and reconstruct secrets that bypassed raw-stream redaction; re-apply the composed
+		// redactor before caching, appending to bt.buf/logFile, or emitting notifications.
+		if summary != "" && bt.redactFn != nil {
+			summary = strings.TrimSpace(bt.redactFn(summary))
+		}
+		if summary != "" {
 			trustedSessionID = extractTrustedSummarySessionID(summary)
 			//Why: When formatSummary only wrapped non-JSONL crash output as raw fallback
 			// text, skip caching renderedSummary and avoid appending a duplicate synthetic

@@ -117,7 +117,8 @@ type refreshTokenRecord struct {
 }
 
 type persistedOAuthState struct {
-	RefreshTokens map[string]refreshTokenRecord `json:"refresh_tokens"`
+	RefreshTokens        map[string]refreshTokenRecord `json:"refresh_tokens"`
+	RevokedDashboardJTIs map[string]int64              `json:"revoked_dashboard_jtis,omitempty"`
 }
 
 type builtinAuthServerMetadata struct {
@@ -489,6 +490,15 @@ func (s *BuiltinOAuthServer) loadStateFile() error {
 			s.refreshTokens[h] = rec
 		}
 	}
+	nowUnix := now.Unix()
+	if s.revokedDashboardJTIs == nil {
+		s.revokedDashboardJTIs = make(map[string]int64)
+	}
+	for jti, exp := range st.RevokedDashboardJTIs {
+		if jti != "" && exp > nowUnix {
+			s.revokedDashboardJTIs[jti] = exp
+		}
+	}
 	return nil
 }
 
@@ -500,7 +510,27 @@ func (s *BuiltinOAuthServer) saveStateFileLocked() error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(persistedOAuthState{RefreshTokens: s.refreshTokens}, "", "  ")
+	//Why: Snapshot active dashboard revocations under s.dashboardMu (always acquired after s.mu)
+	// so logout revocations survive server restarts when a persistent signing secret is configured.
+	now := time.Now()
+	if s.nowFunc != nil {
+		now = s.nowFunc()
+	}
+	nowUnix := now.Unix()
+	var revokedCopy map[string]int64
+	s.dashboardMu.Lock()
+	s.pruneRevokedDashboardJTIsLocked(nowUnix)
+	if len(s.revokedDashboardJTIs) > 0 {
+		revokedCopy = make(map[string]int64, len(s.revokedDashboardJTIs))
+		for jti, exp := range s.revokedDashboardJTIs {
+			revokedCopy[jti] = exp
+		}
+	}
+	s.dashboardMu.Unlock()
+	raw, err := json.MarshalIndent(persistedOAuthState{
+		RefreshTokens:        s.refreshTokens,
+		RevokedDashboardJTIs: revokedCopy,
+	}, "", "  ")
 	if err != nil {
 		return err
 	}

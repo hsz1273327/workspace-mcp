@@ -170,6 +170,7 @@ type bgTask struct {
 	doneCh           chan struct{}
 	customCancel     func()
 	formatSummary    func([]byte) string
+	redactFn         func(string) string
 	beforeReap       func()
 	onReaped         func()
 	onComplete       func(BGStatus)

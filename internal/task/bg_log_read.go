@@ -369,7 +369,11 @@ func extractLiveSubagentSummary(bt *bgTask, logPath string, running bool) string
 	st.consumeReader(bytes.NewReader(raw), running)
 	st.lastBufTotal = bufTotal
 	st.lastRunning = running
-	st.rendered = st.format(running)
+	rendered := st.format(running)
+	if bt.redactFn != nil {
+		rendered = bt.redactFn(rendered)
+	}
+	st.rendered = rendered
 	bt.liveSummary = st
 	return st.rendered
 }
@@ -425,7 +429,11 @@ func advanceLiveSummaryFromFile(bt *bgTask, f *os.File, logPath string, running 
 
 	st.lastFileSize = size
 	st.lastRunning = running
-	st.rendered = st.format(running)
+	rendered := st.format(running)
+	if bt.redactFn != nil {
+		rendered = bt.redactFn(rendered)
+	}
+	st.rendered = rendered
 	//Why: Return fileReadOK=true even when eventCount==0 so no-event crash logs retain
 	// their file-backed cache instead of falling through to the buffer path and thrashing.
 	return st.rendered, true

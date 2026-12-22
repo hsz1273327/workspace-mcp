@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -177,13 +178,20 @@ func (s *BuiltinOAuthServer) RevokeDashboardSessionCookie(r *http.Request) {
 	if claims.Exp <= now {
 		return
 	}
+	//Why: Acquire s.mu before s.dashboardMu (matching saveStateFileLocked's lock order)
+	// so we can persist dashboard logout revocations to state_file without risking deadlock.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.dashboardMu.Lock()
-	defer s.dashboardMu.Unlock()
 	if s.revokedDashboardJTIs == nil {
 		s.revokedDashboardJTIs = make(map[string]int64)
 	}
 	s.pruneRevokedDashboardJTIsLocked(now)
 	s.revokedDashboardJTIs[claims.JTI] = claims.Exp
+	s.dashboardMu.Unlock()
+	if err := s.saveStateFileLocked(); err != nil {
+		slog.Warn("failed to persist revoked dashboard session", "error", err)
+	}
 }
 
 // parseDashboardSessionCookie verifies the cookie signature and claims without consulting

@@ -298,6 +298,12 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		}
 	}
 
+	var summaryRedactFn func(string) string
+	if redactFn != nil {
+		summaryRedactFn = func(s string) string {
+			return string(redactFn([]byte(s)))
+		}
+	}
 	bt := &bgTask{
 		info: BGTaskInfo{
 			ID:          id,
@@ -317,6 +323,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		cancel:         cancel,
 		customCancel:   customCancel,
 		formatSummary:  prep.FormatSummary,
+		redactFn:       summaryRedactFn,
 		buf:            buf,
 		logFile:        logFile,
 		tempDir:        prep.TempDir,

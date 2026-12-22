@@ -568,7 +568,9 @@ func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) (str
 	// Lock already exists: check if it is stale (e.g. left behind by a crashed process)
 	// or was just removed by a finishing clone, and retry atomically once.
 	if staleAfter > 0 {
-		info, statErr := os.Stat(lockPath)
+		//Why: Use os.Lstat and require a regular file before stale-lock reclamation so a
+		// sibling repository directory or symlink can never be renamed or removed.
+		info, statErr := os.Lstat(lockPath)
 		if os.IsNotExist(statErr) {
 			if retryErr := createLock(); retryErr == nil {
 				return token, nil
@@ -576,6 +578,9 @@ func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) (str
 				return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
 			}
 			return "", fmt.Errorf("a clone for %q is already in progress", projectID)
+		}
+		if statErr == nil && !info.Mode().IsRegular() {
+			return "", fmt.Errorf("clone lock path %q is not a regular file", lockPath)
 		}
 		if statErr == nil {
 			age := time.Since(info.ModTime())
@@ -585,15 +590,15 @@ func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) (str
 				claimDir := lockPath + ".claim"
 				claimErr := os.Mkdir(claimDir, 0o700)
 				if os.IsExist(claimErr) {
-					if cInfo, cStatErr := os.Stat(claimDir); cStatErr == nil && time.Since(cInfo.ModTime()) > 30*time.Second {
+					if cInfo, cStatErr := os.Lstat(claimDir); cStatErr == nil && cInfo.Mode()&os.ModeSymlink == 0 && cInfo.IsDir() && time.Since(cInfo.ModTime()) > 30*time.Second {
 						_ = os.Remove(claimDir)
 						claimErr = os.Mkdir(claimDir, 0o700)
 					}
 				}
 				if claimErr == nil {
 					defer func() { _ = os.Remove(claimDir) }()
-					reInfo, reStatErr := os.Stat(lockPath)
-					if reStatErr == nil && time.Since(reInfo.ModTime()) > staleAfter {
+					reInfo, reStatErr := os.Lstat(lockPath)
+					if reStatErr == nil && reInfo.Mode().IsRegular() && time.Since(reInfo.ModTime()) > staleAfter {
 						stalePath := lockPath + ".stale." + token
 						if renameErr := os.Rename(lockPath, stalePath); renameErr == nil {
 							slog.Warn("removing stale clone lock file",
@@ -892,7 +897,13 @@ func parseCanonicalCloneURLWithPolicy(rawURL string, policy cloneHostPolicy) (ho
 // must be rejected alongside exact ".git" and ".workspace-mcp-review".
 func isReservedWorkspaceSegment(seg string) bool {
 	trimmed := security.NormalizePathSegment(seg)
-	return strings.EqualFold(trimmed, ".git") || strings.EqualFold(trimmed, ".workspace-mcp-review")
+	lower := strings.ToLower(trimmed)
+	//Why: Reject .clone.lock suffixes alongside control directories so a cloned repository
+	// directory can never collide with sibling clone lock or stale-lock reclaim paths.
+	return lower == ".git" ||
+		lower == ".workspace-mcp-review" ||
+		strings.HasSuffix(lower, ".clone.lock") ||
+		strings.Contains(lower, ".clone.lock.")
 }
 
 func isValidRepoSegment(seg string) bool {

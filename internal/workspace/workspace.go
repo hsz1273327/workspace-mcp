@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -240,6 +239,14 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 	if err != nil {
 		return nil, err
 	}
+	if afterResolveDirHook != nil {
+		afterResolveDirHook()
+	}
+	targetRoot, err := s.openPinnedDir(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("pin directory %q: %w", dir, err)
+	}
+	defer func() { _ = targetRoot.Close() }()
 	if maxDepth <= 0 {
 		maxDepth = defaultListDirDepth
 	}
@@ -295,40 +302,39 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 		}, nil
 	}
 
-	walkErr := filepath.WalkDir(resolved, func(path string, d fs.DirEntry, err error) error {
+	//Why: Walk the pinned *os.Root handle rather than the path string so a concurrent
+	// symlink swap on any parent segment cannot redirect ListDir outside the workspace.
+	walkErr := fs.WalkDir(targetRoot.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if path == resolved {
+			if relPath == "." {
 				return err
 			}
 			return nil
 		}
-		if path == resolved {
+		if relPath == "." {
 			return nil
 		}
-		rel, relErr := filepath.Rel(resolved, path)
-		if relErr != nil {
-			return nil
-		}
-		slashedRel := filepath.ToSlash(rel)
+		slashedRel := relPath
+		fullPath := filepath.Join(resolved, filepath.FromSlash(relPath))
 		depth := strings.Count(slashedRel, "/") + 1
 		name := d.Name()
 
-		if s.guard.IsReservedPath(path) {
+		if s.guard.IsReservedPath(fullPath) {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
 
 		if !includeHidden && strings.HasPrefix(name, ".") {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
 
 		if d.IsDir() && isSkippedRepoDirName(name) {
-			return filepath.SkipDir
+			return fs.SkipDir
 		}
 
 		if len(entries) >= maxEntries {
@@ -354,7 +360,7 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 		})
 
 		if d.IsDir() && depth >= maxDepth {
-			return filepath.SkipDir
+			return fs.SkipDir
 		}
 		return nil
 	})
@@ -599,6 +605,9 @@ func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, ma
 	if err != nil {
 		return nil, err
 	}
+	if afterResolveDirHook != nil {
+		afterResolveDirHook()
+	}
 	if s.hasSkippedRepoSegment(searchRoot) {
 		return []SearchMatch{}, nil
 	}
@@ -610,132 +619,13 @@ func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, ma
 		maxResults = maxSearchLimit
 	}
 
-	if matches, ok := s.searchCodeWithRG(ctx, searchRoot, pattern, maxResults); ok {
-		return matches, nil
-	}
+	//Why: Always use the handle-pinned in-root walker instead of shelling out to `rg <path>`,
+	// because external `rg` opens the path string without NO_SYMLINKS pinning and could leak
+	// host files if a directory is swapped to a symlink after ResolveDir.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return s.searchCodeBuiltin(ctx, searchRoot, re, maxResults)
-}
-
-func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, pattern string, maxResults int) ([]SearchMatch, bool) {
-	rgPath, err := exec.LookPath("rg")
-	if err != nil {
-		return nil, false
-	}
-
-	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, rgPath,
-		"--no-heading",
-		"--with-filename",
-		"--null",
-		"--line-number",
-		"--color=never",
-		"--hidden",
-		"--no-ignore",
-		"--max-filesize", "1M",
-		"--max-count", strconv.Itoa(maxResults),
-		"--glob", "!**/.git/**",
-		"--glob", "!**/node_modules/**",
-		"--glob", "!**/vendor/**",
-		"--glob", "!**/.venv/**",
-		"--glob", "!**/"+security.ReviewWorktreeDirName+"/**",
-		"--", pattern, searchRoot,
-	)
-	//Why: Keep child process environment free of ambient secrets and RIPGREP_CONFIG_PATH,
-	// and apply process-group + WaitDelay hardening consistent with other control-plane subprocesses.
-	cmd.Env = filterRGEnv(os.Environ())
-	procutil.ConfigureProcessGroup(cmd)
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, false
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, false
-	}
-
-	var matches []SearchMatch
-	reachedLimit := false
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		nulIdx := strings.IndexByte(line, 0)
-		if nulIdx <= 0 {
-			continue
-		}
-		filePath := line[:nulIdx]
-		rest := line[nulIdx+1:]
-		colonIdx := strings.IndexByte(rest, ':')
-		if colonIdx <= 0 {
-			continue
-		}
-		lineNo, parseErr := strconv.Atoi(rest[:colonIdx])
-		if parseErr != nil {
-			continue
-		}
-		if s.hasSkippedRepoSegment(filePath) {
-			continue
-		}
-		rel, relErr := filepath.Rel(s.guard.Root(), filePath)
-		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		matches = append(matches, SearchMatch{
-			File: filepath.ToSlash(rel),
-			Line: lineNo,
-			Text: strings.TrimSpace(rest[colonIdx+1:]),
-		})
-		if len(matches) >= maxResults {
-			reachedLimit = true
-			cancel()
-			break
-		}
-	}
-	scanErr := scanner.Err()
-	waitErr := cmd.Wait()
-
-	if reachedLimit {
-		return matches, true
-	}
-	if scanErr != nil {
-		return nil, false
-	}
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
-			return []SearchMatch{}, true
-		}
-		return nil, false
-	}
-	return matches, true
-}
-
-func filterRGEnv(env []string) []string {
-	out := make([]string, 0, 8)
-	for _, kv := range env {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || k == "" {
-			continue
-		}
-		upper := strings.ToUpper(k)
-		switch upper {
-		case "PATH", "LANG", "TERM", "TZ", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "WINDIR":
-			out = append(out, kv)
-		default:
-			if strings.HasPrefix(upper, "LC_") {
-				out = append(out, kv)
-			}
-		}
-	}
-	if len(out) == 0 {
-		return []string{}
-	}
-	return out
 }
 
 func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *regexp.Regexp, maxResults int) ([]SearchMatch, error) {
@@ -748,29 +638,42 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 	}
 	defer func() { _ = rootFD.Close() }()
 
+	targetRoot, err := s.openPinnedDir(searchRoot)
+	if err != nil {
+		return nil, fmt.Errorf("pin search directory: %w", err)
+	}
+	defer func() { _ = targetRoot.Close() }()
+
 	var matches []SearchMatch
 	stopErr := errors.New("search limit reached")
 
-	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
+	walkErr := fs.WalkDir(targetRoot.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		if err != nil {
-			if path == searchRoot {
+			if relPath == "." {
 				return err
 			}
 			return nil
 		}
-		if s.hasSkippedRepoSegment(path) {
+		if relPath == "." {
+			return nil
+		}
+		fullPath := filepath.Join(searchRoot, filepath.FromSlash(relPath))
+		if s.hasSkippedRepoSegment(fullPath) {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
 		if d.IsDir() {
 			if isSkippedRepoDirName(d.Name()) {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
 		info, infoErr := d.Info()
@@ -778,7 +681,7 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 			return nil
 		}
 
-		fileMatches, scanErr := searchSingleFile(ctx, rootFD, s.guard.Root(), path, re, maxResults-len(matches))
+		fileMatches, scanErr := searchSingleFile(ctx, rootFD, s.guard.Root(), fullPath, re, maxResults-len(matches))
 		if scanErr != nil {
 			//Why: Never silently swallow unsupported-platform SafeRoot errors as empty search matches.
 			if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) ||
@@ -869,6 +772,14 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	if err != nil {
 		return nil, err
 	}
+	if afterResolveDirHook != nil {
+		afterResolveDirHook()
+	}
+	pinnedDir, err := s.openPinnedDir(workDir)
+	if err != nil {
+		return nil, fmt.Errorf("pin git status directory %q: %w", dir, err)
+	}
+	defer func() { _ = pinnedDir.Close() }()
 	if _, err := exec.LookPath("git"); err != nil {
 		return nil, fmt.Errorf("required tool %q not found in PATH; install git on the host or use the workspace-mcp Docker image: %w", "git", err)
 	}
@@ -898,10 +809,18 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	cmd.Env = safeGitStatusEnv()
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
+	if beforeGitStatusExecHook != nil {
+		beforeGitStatusExecHook()
+	}
 	err = procutil.RunWithContext(cmdCtx, cmd)
 	out := outBuf.Bytes()
 	if err != nil {
 		return nil, fmt.Errorf("git status failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	//Why: Re-verify the directory handle after git completes so any concurrent symlink swap
+	// between pinning and git -C execution cannot leak status from an external repository.
+	if err := s.verifyPinnedDirUnchanged(workDir, pinnedDir); err != nil {
+		return nil, err
 	}
 
 	res := &GitStatusResult{

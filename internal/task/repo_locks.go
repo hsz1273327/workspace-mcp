@@ -66,6 +66,12 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 		m.mu.Unlock()
 		return nil, false, errors.New("task manager is shutting down")
 	}
+	//Why: Enforce execution.max_sync_tasks and maintain activeSyncTotal parity with
+	// acquireSyncActivitySlot so synchronous devcontainer_control calls cannot bypass the cap.
+	if m.limits.MaxSyncTasks > 0 && m.activeSyncTotal >= m.limits.MaxSyncTasks {
+		m.mu.Unlock()
+		return nil, false, fmt.Errorf("too many concurrent sync tasks (%d/%d)", m.activeSyncTotal, m.limits.MaxSyncTasks)
+	}
 	if key != "" {
 		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.activeScopedDispatch[key] > 0 || m.pendingBGRoots[key] > 0 || m.activeGitWrite[key] != "" || m.activeSyncGitWrite[key] > 0 {
 			m.mu.Unlock()
@@ -91,6 +97,7 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 		m.activeSync[key]++
 		m.activeLifecycle[key]++
 	}
+	m.activeSyncTotal++
 	m.syncWG.Add(1)
 	m.mu.Unlock()
 
@@ -98,8 +105,11 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 	release = func() {
 		once.Do(func() {
 			defer m.syncWG.Done()
+			m.mu.Lock()
+			if m.activeSyncTotal > 0 {
+				m.activeSyncTotal--
+			}
 			if key != "" {
-				m.mu.Lock()
 				m.activeSync[key]--
 				if m.activeSync[key] <= 0 {
 					delete(m.activeSync, key)
@@ -108,8 +118,8 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 				if m.activeLifecycle[key] <= 0 {
 					delete(m.activeLifecycle, key)
 				}
-				m.mu.Unlock()
 			}
+			m.mu.Unlock()
 		})
 	}
 	return release, false, nil
