@@ -2,11 +2,13 @@ package subagent
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 )
@@ -236,78 +238,143 @@ func (e *Engine) redactParsedOutput(p ParsedOutput) ParsedOutput {
 	return p
 }
 
-// redactJSONLines scrubs resolved LLM API keys from decoded string values inside
-// JSON/JSONL lines so unicode-escaped secrets (e.g. \u005f) cannot survive in RawOutput.
-func (e *Engine) redactJSONLines(raw []byte) []byte {
-	if e == nil || len(raw) == 0 {
+// redactJSONEscapedSecrets scrubs secrets encoded with JSON escape sequences
+// (e.g. \u005f, surrogate pairs, \/, \\) by mapping decoded spans back to exact
+// original byte ranges.
+//Why: Byte-span replacement works on truncated 4 MiB lines, pretty-printed JSON,
+// stderr log prefixes, and streaming buffers without json.Unmarshal/Marshal, so
+// integer precision (>2^53), key order, and duplicate keys are preserved verbatim.
+func redactJSONEscapedSecrets(raw []byte, secrets []string) []byte {
+	if len(raw) == 0 || len(secrets) == 0 || bytes.IndexByte(raw, '\\') < 0 {
 		return raw
 	}
-	lines := bytes.Split(raw, []byte("\n"))
-	modified := false
-	for i, line := range lines {
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+	decoded := make([]byte, 0, len(raw))
+	origStart := make([]int, 0, len(raw))
+	origEnd := make([]int, 0, len(raw))
+
+	for i := 0; i < len(raw); {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			switch raw[i+1] {
+			case 'u':
+				if i+6 <= len(raw) {
+					if v1, ok := parseHex4(raw[i+2 : i+6]); ok {
+						r := rune(v1)
+						adv := 6
+						if utf16.IsSurrogate(r) && i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+							if v2, ok2 := parseHex4(raw[i+8 : i+12]); ok2 {
+								r = utf16.DecodeRune(r, rune(v2))
+								adv = 12
+							}
+						}
+						var buf [utf8.UTFMax]byte
+						n := utf8.EncodeRune(buf[:], r)
+						for k := 0; k < n; k++ {
+							decoded = append(decoded, buf[k])
+							origStart = append(origStart, i)
+							origEnd = append(origEnd, i+adv)
+						}
+						i += adv
+						continue
+					}
+				}
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				var b byte
+				switch raw[i+1] {
+				case '"', '\\', '/':
+					b = raw[i+1]
+				case 'b':
+					b = '\b'
+				case 'f':
+					b = '\f'
+				case 'n':
+					b = '\n'
+				case 'r':
+					b = '\r'
+				case 't':
+					b = '\t'
+				}
+				decoded = append(decoded, b)
+				origStart = append(origStart, i)
+				origEnd = append(origEnd, i+2)
+				i += 2
+				continue
+			}
+		}
+		decoded = append(decoded, raw[i])
+		origStart = append(origStart, i)
+		origEnd = append(origEnd, i+1)
+		i++
+	}
+
+	type byteSpan struct {
+		start int
+		end   int
+	}
+	var spans []byteSpan
+	for _, secret := range secrets {
+		if secret == "" {
 			continue
 		}
-		var v any
-		if err := json.Unmarshal(trimmed, &v); err != nil {
-			continue
-		}
-		redacted, changed := e.redactJSONValue(v)
-		if !changed {
-			continue
-		}
-		if marshaled, err := json.Marshal(redacted); err == nil {
-			lines[i] = marshaled
-			modified = true
+		needle := []byte(secret)
+		pos := 0
+		for pos <= len(decoded)-len(needle) {
+			idx := bytes.Index(decoded[pos:], needle)
+			if idx < 0 {
+				break
+			}
+			dStart := pos + idx
+			dEnd := dStart + len(needle)
+			spans = append(spans, byteSpan{start: origStart[dStart], end: origEnd[dEnd-1]})
+			pos = dEnd
 		}
 	}
-	if !modified {
+	if len(spans) == 0 {
 		return raw
 	}
-	return e.RedactSecrets(bytes.Join(lines, []byte("\n")))
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	merged := spans[:0]
+	for _, sp := range spans {
+		if len(merged) == 0 || sp.start > merged[len(merged)-1].end {
+			merged = append(merged, sp)
+		} else if sp.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = sp.end
+		}
+	}
+	out := make([]byte, 0, len(raw))
+	cursor := 0
+	for _, sp := range merged {
+		out = append(out, raw[cursor:sp.start]...)
+		out = append(out, "[REDACTED]"...)
+		cursor = sp.end
+	}
+	out = append(out, raw[cursor:]...)
+	return out
 }
 
-func (e *Engine) redactJSONValue(v any) (any, bool) {
-	switch val := v.(type) {
-	case string:
-		redacted := e.RedactString(val)
-		return redacted, redacted != val
-	case []any:
-		changed := false
-		for i, elem := range val {
-			nv, c := e.redactJSONValue(elem)
-			if c {
-				val[i] = nv
-				changed = true
-			}
-		}
-		return val, changed
-	case map[string]any:
-		changed := false
-		var keyUpdates map[string]string
-		for k, elem := range val {
-			nv, c := e.redactJSONValue(elem)
-			if c {
-				val[k] = nv
-				changed = true
-			}
-			if rk := e.RedactString(k); rk != k {
-				if keyUpdates == nil {
-					keyUpdates = make(map[string]string)
-				}
-				keyUpdates[k] = rk
-				changed = true
-			}
-		}
-		for oldK, newK := range keyUpdates {
-			val[newK] = val[oldK]
-			delete(val, oldK)
-		}
-		return val, changed
-	default:
-		return v, false
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) != 4 {
+		return 0, false
 	}
+	var val uint16
+	for _, c := range b {
+		val <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			val |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			val |= uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			val |= uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return val, true
 }
 
 // FormatSummary parses raw subagent output through the engine's active AgentDriver

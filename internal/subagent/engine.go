@@ -247,12 +247,14 @@ func (e *Engine) RedactMaxLen() int {
 	return len(e.secrets[0])
 }
 
-// RedactSecrets scrubs all resolved LLM API keys from raw bytes before output or log persistence.
+// RedactSecrets scrubs all resolved LLM API keys (both literal and JSON-escaped
+// forms such as \u005f) from raw bytes before output or log persistence.
 func (e *Engine) RedactSecrets(raw []byte) []byte {
 	if e == nil || len(e.secrets) == 0 || len(raw) == 0 {
 		return raw
 	}
-	return security.RedactValues(raw, e.secrets)
+	out := security.RedactValues(raw, e.secrets)
+	return redactJSONEscapedSecrets(out, e.secrets)
 }
 
 // RedactString scrubs all resolved LLM API keys from s.
@@ -446,7 +448,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	timedOut := canceled && errors.Is(execCtx.Err(), context.DeadlineExceeded) &&
 		waitErr != nil && (!errors.Is(waitErr, exec.ErrWaitDelay) || exitCode != 0)
 
-	cleanStdout := e.redactJSONLines(e.RedactSecrets(stdoutBuf.Bytes()))
+	cleanStdout := e.RedactSecrets(stdoutBuf.Bytes())
 	cleanStderr := e.RedactSecrets(stderrBuf.Bytes())
 	//Why: Re-redact decoded fields after ParseOutput so JSON unicode-escaped secrets
 	// (e.g. sk-test\u005fsecret) cannot exfiltrate via FinalText or /v1/review.

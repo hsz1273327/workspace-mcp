@@ -328,19 +328,27 @@ func (t *rollbackTracker) prepareRootDirForRollback(snap, after *WorkspaceSnapsh
 	return rootChanged, needsRestore
 }
 
-func (t *rollbackTracker) restoreRootDirMode(snap *WorkspaceSnapshot, rootChanged, needsRestore bool) {
+func (t *rollbackTracker) restoreRootDirMode(snap *WorkspaceSnapshot, rootChanged, needsRestore bool) bool {
 	if snap == nil || !snap.rootModeSet || !needsRestore {
-		return
+		return true
 	}
 	f, err := t.root.Open(".")
 	if err != nil {
-		return
+		//Why: Fail closed even when baseline root was unchanged (e.g. 0500) and
+		// temporarily elevated to 0700; leaving repoRoot at 0700 must surface in UnrestoredPaths.
+		t.recordViolation(".")
+		return false
 	}
 	chErr := f.Chmod(snap.rootMode)
 	_ = f.Close()
-	if chErr == nil && rootChanged {
+	if chErr != nil {
+		t.recordViolation(".")
+		return false
+	}
+	if rootChanged {
 		t.recordRollback(".")
 	}
+	return true
 }
 
 func (t *rollbackTracker) rollbackDirectories(snap, after *WorkspaceSnapshot) {
