@@ -1,0 +1,335 @@
+package subagent
+
+import (
+	"context"
+	"fmt"
+	"path"
+	"sort"
+	"strings"
+)
+
+// ReviewShard represents one deterministic module-directory slice of a sharded
+// full or diff code review.
+type ReviewShard struct {
+	Index  int      `json:"index"`
+	Total  int      `json:"total"`
+	Module string   `json:"module"`
+	Files  []string `json:"files"`
+}
+
+// ReviewShardOutcome captures the execution status and review result of one shard.
+type ReviewShardOutcome struct {
+	Shard        ReviewShard `json:"shard"`
+	Verdict      string      `json:"verdict"`
+	Status       string      `json:"status"`
+	ExitCode     int         `json:"exit_code"`
+	DurationMs   int64       `json:"duration_ms"`
+	TimedOut     bool        `json:"timed_out"`
+	ErrorMessage string      `json:"error_message,omitempty"`
+	FinalText    string      `json:"final_text,omitempty"`
+	StopReason   string      `json:"stop_reason,omitempty"`
+}
+
+// PlanReviewShards groups repo-relative file paths into deterministic, sorted
+// module-directory shards.
+//Why: Grouping by the first two directory segments (e.g. internal/subagent,
+// scripts/ui) keeps each pi review session within the 512 MiB memory ceiling.
+// When all files share a single bucket (e.g. a subtree-scoped review), we
+// automatically deepen by one segment so serial sharding still breaks up large modules.
+func PlanReviewShards(files []string) []ReviewShard {
+	seen := make(map[string]struct{}, len(files))
+	clean := make([]string, 0, len(files))
+	for _, raw := range files {
+		f := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+		f = strings.TrimPrefix(f, "./")
+		if f == "" {
+			continue
+		}
+		if _, dup := seen[f]; dup {
+			continue
+		}
+		seen[f] = struct{}{}
+		clean = append(clean, f)
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	sort.Strings(clean)
+
+	depth := 2
+	buckets := groupFilesByModuleDepth(clean, depth)
+	for len(buckets) == 1 && depth < 6 {
+		next := groupFilesByModuleDepth(clean, depth+1)
+		if len(next) <= 1 {
+			if hasDeeperDir(clean, depth+1) {
+				depth++
+				continue
+			}
+			break
+		}
+		buckets = next
+		break
+	}
+
+	keys := make([]string, 0, len(buckets))
+	for k := range buckets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	shards := make([]ReviewShard, 0, len(keys))
+	total := len(keys)
+	for i, k := range keys {
+		list := buckets[k]
+		sort.Strings(list)
+		shards = append(shards, ReviewShard{
+			Index:  i + 1,
+			Total:  total,
+			Module: k,
+			Files:  list,
+		})
+	}
+	return shards
+}
+
+func groupFilesByModuleDepth(files []string, depth int) map[string][]string {
+	buckets := make(map[string][]string)
+	for _, f := range files {
+		dir := path.Dir(f)
+		var key string
+		if dir == "." || dir == "" {
+			key = "."
+		} else {
+			parts := strings.Split(dir, "/")
+			if len(parts) > depth {
+				parts = parts[:depth]
+			}
+			key = strings.Join(parts, "/")
+		}
+		buckets[key] = append(buckets[key], f)
+	}
+	return buckets
+}
+
+func hasDeeperDir(files []string, minDepth int) bool {
+	for _, f := range files {
+		dir := path.Dir(f)
+		if dir == "." || dir == "" {
+			continue
+		}
+		if len(strings.Split(dir, "/")) >= minDepth {
+			return true
+		}
+	}
+	return false
+}
+
+// CollectReviewTargetFiles returns the sorted, deduplicated repo-relative file list
+// covered by prep (tracked files for non-diff modes; changed files for diff modes).
+func (e *Engine) CollectReviewTargetFiles(ctx context.Context, prep *PreparedReview, opts ReviewPrepareOptions) ([]string, error) {
+	if e == nil || prep == nil {
+		return nil, fmt.Errorf("engine and prepared review are required")
+	}
+	useDiffScope := usesDiffReviewScope(prep.Mode, prep.BaseRef)
+	pathspecs := buildGitReviewPathspecs(prep.CleanPaths, prep.ExcludePaths)
+
+	if !useDiffScope {
+		args := []string{"ls-files"}
+		if len(pathspecs) > 0 {
+			args = append(args, "--")
+			args = append(args, pathspecs...)
+		}
+		out, err := e.runGit(ctx, prep.ReviewWorkDir, opts.Git, args...)
+		if err != nil {
+			return nil, fmt.Errorf("list files for sharded review: %w", err)
+		}
+		return splitNonEmptyLines(out), nil
+	}
+
+	seen := make(map[string]struct{})
+	addLines := func(raw string) {
+		for _, line := range splitNonEmptyLines(raw) {
+			seen[line] = struct{}{}
+		}
+	}
+
+	if prep.ResolvedBase != "" {
+		rangeSpec := prep.ResolvedBase + "..." + prep.ResolvedHead
+		if !prep.Isolated {
+			rangeSpec = prep.ResolvedBase + "...HEAD"
+		}
+		out, err := e.runGitDiffRange(ctx, prep.ReviewWorkDir, opts.Git, rangeSpec, []string{"--name-only"}, pathspecs)
+		if err != nil {
+			return nil, fmt.Errorf("list changed files for sharded diff review: %w", err)
+		}
+		addLines(out)
+	}
+	if !prep.Isolated {
+		diffArgs := []string{"diff", "--name-only", "HEAD"}
+		if len(pathspecs) > 0 {
+			diffArgs = append(diffArgs, "--")
+			diffArgs = append(diffArgs, pathspecs...)
+		}
+		if out, err := e.runGit(ctx, prep.ReviewWorkDir, opts.Git, diffArgs...); err == nil {
+			addLines(out)
+		}
+	}
+	if len(seen) == 0 && prep.ResolvedBase == "" {
+		showArgs := []string{"show", "--name-only", "--format=", "-n", "1", "HEAD"}
+		if len(pathspecs) > 0 {
+			showArgs = append(showArgs, "--")
+			showArgs = append(showArgs, pathspecs...)
+		}
+		if out, err := e.runGit(ctx, prep.ReviewWorkDir, opts.Git, showArgs...); err == nil {
+			addLines(out)
+		}
+	}
+	files := make([]string, 0, len(seen))
+	for f := range seen {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func splitNonEmptyLines(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	lines := strings.Split(raw, "\n")
+	out := make([]string, 0, len(lines))
+	for _, l := range lines {
+		if s := strings.TrimSpace(l); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// PrepareShardReview builds a shard-scoped PreparedReview sharing base's checkout.
+//Why: In diff mode we keep the global compact --stat summary so moved/refactored
+// symbols in large-file splits are not misreported as missing, while scoping the
+// unified diff patch strictly to the shard's files.
+func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, shard ReviewShard, opts ReviewPrepareOptions) *PreparedReview {
+	useDiffScope := usesDiffReviewScope(base.Mode, base.BaseRef)
+	shardPathspecs := buildGitReviewPathspecs(shard.Files, base.ExcludePaths)
+
+	var summary, diffPatch string
+	if !useDiffScope {
+		summary = fmt.Sprintf("Shard %d/%d module %q (%d files):\n%s",
+			shard.Index, shard.Total, shard.Module, len(shard.Files), strings.Join(shard.Files, "\n"))
+	} else {
+		summary = base.ChangeSummary
+		diffCtx, cancel := context.WithTimeout(ctx, diffPatchTimeout)
+		diffPatch = e.collectDiffPatchBestEffort(diffCtx, base.ReviewWorkDir, opts.Git, base.ResolvedBase, base.ResolvedHead, base.Isolated, shardPathspecs, e.reviewMaxDiffBytes())
+		cancel()
+	}
+
+	focus := fmt.Sprintf("[Shard %d/%d: module=%s] Review only the files listed in this shard; use the global summary/read-only tools strictly for cross-module contract verification.", shard.Index, shard.Total, shard.Module)
+	if base.Focus != "" {
+		focus = base.Focus + " | " + focus
+	}
+
+	prompt := BuildReviewPrompt(ReviewPromptInput{
+		Mode:              base.Mode,
+		Template:          base.Template,
+		Project:           base.Project,
+		BaseRef:           base.BaseRef,
+		HeadRef:           base.HeadRef,
+		Isolated:          base.Isolated,
+		Paths:             shard.Files,
+		ExcludePaths:      base.ExcludePaths,
+		ExcludeCategories: base.ExcludeCategories,
+		MinSeverity:       base.MinSeverity,
+		Focus:             focus,
+		ChangeSummary:     summary,
+		DiffPatch:         diffPatch,
+	})
+
+	return &PreparedReview{
+		Mode:          base.Mode,
+		Project:       base.Project,
+		RepoRoot:      base.RepoRoot,
+		ReviewWorkDir: base.ReviewWorkDir,
+		BaseRef:       base.BaseRef,
+		HeadRef:       base.HeadRef,
+		Isolated:      base.Isolated,
+		ChangeSummary: summary,
+		DiffPatch:     diffPatch,
+		Prompt:        prompt,
+		Cleanup:       func() {}, // base owns the shared worktree cleanup
+	}
+}
+
+// ParseReviewVerdict extracts APPROVE, REQUEST_CHANGES, or COMMENT from review output.
+func ParseReviewVerdict(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		upper := strings.ToUpper(strings.TrimSpace(line))
+		if !strings.Contains(upper, "VERDICT") {
+			continue
+		}
+		switch {
+		case strings.Contains(upper, "REQUEST_CHANGES"):
+			return "REQUEST_CHANGES"
+		case strings.Contains(upper, "APPROVE"):
+			return "APPROVE"
+		case strings.Contains(upper, "COMMENT"):
+			return "COMMENT"
+		}
+	}
+	return "UNKNOWN"
+}
+
+// AggregateReviewVerdict computes the overall verdict across shard outcomes.
+// Precedence: REQUEST_CHANGES > INCOMPLETE (failed/timed out) > COMMENT > APPROVE.
+func AggregateReviewVerdict(outcomes []ReviewShardOutcome) string {
+	if len(outcomes) == 0 {
+		return "COMMENT"
+	}
+	hasIncomplete := false
+	hasComment := false
+	for _, o := range outcomes {
+		if o.Verdict == "REQUEST_CHANGES" {
+			return "REQUEST_CHANGES"
+		}
+		if o.Status != "completed" || o.TimedOut || o.ExitCode != 0 {
+			hasIncomplete = true
+		} else if o.Verdict == "COMMENT" || o.Verdict == "UNKNOWN" {
+			hasComment = true
+		}
+	}
+	if hasIncomplete {
+		return "INCOMPLETE"
+	}
+	if hasComment {
+		return "COMMENT"
+	}
+	return "APPROVE"
+}
+
+// FormatShardedReviewReport formats all shard outcomes into one unified markdown report.
+func FormatShardedReviewReport(verdict string, outcomes []ReviewShardOutcome) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Verdict**: `%s`\n\n", verdict)
+	fmt.Fprintf(&b, "**Sharded Review Summary** (%d shards, executed serially)\n\n", len(outcomes))
+	b.WriteString("| # | Module | Files | Status | Verdict | Duration |\n")
+	b.WriteString("|---|--------|-------|--------|---------|----------|\n")
+	for _, o := range outcomes {
+		fmt.Fprintf(&b, "| %d/%d | `%s` | %d | %s | `%s` | %.1fs |\n",
+			o.Shard.Index, o.Shard.Total, o.Shard.Module, len(o.Shard.Files),
+			o.Status, o.Verdict, float64(o.DurationMs)/1000.0)
+	}
+	for _, o := range outcomes {
+		fmt.Fprintf(&b, "\n---\n\n### Shard %d/%d: `%s` (`%s`)\n\n",
+			o.Shard.Index, o.Shard.Total, o.Shard.Module, o.Verdict)
+		if o.ErrorMessage != "" {
+			fmt.Fprintf(&b, "Error: %s\n\n", o.ErrorMessage)
+		}
+		if t := strings.TrimSpace(o.FinalText); t != "" {
+			b.WriteString(t)
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}

@@ -103,17 +103,25 @@ type ReviewPrepareOptions struct {
 // PreparedReview holds the isolated review working directory (or current repo working tree),
 // resolved git metadata, built-in review prompt, and an idempotent cleanup hook.
 type PreparedReview struct {
-	Mode          ReviewMode
-	Project       string
-	RepoRoot      string
-	ReviewWorkDir string
-	BaseRef       string
-	HeadRef       string
-	Isolated      bool
-	ChangeSummary string
-	DiffPatch     string
-	Prompt        string
-	Cleanup       func()
+	Mode              ReviewMode
+	Project           string
+	RepoRoot          string
+	ReviewWorkDir     string
+	BaseRef           string
+	HeadRef           string
+	ResolvedBase      string
+	ResolvedHead      string
+	CleanPaths        []string
+	ExcludePaths      []string
+	ExcludeCategories []string
+	MinSeverity       string
+	Focus             string
+	Template          string
+	Isolated          bool
+	ChangeSummary     string
+	DiffPatch         string
+	Prompt            string
+	Cleanup           func()
 }
 
 // ReviewResult extends RunResult with resolved review target metadata.
@@ -290,17 +298,25 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	})
 
 	return &PreparedReview{
-		Mode:          mode,
-		Project:       strings.TrimSpace(opts.Project),
-		RepoRoot:      repoRoot,
-		ReviewWorkDir: reviewWorkDir,
-		BaseRef:       baseRef,
-		HeadRef:       headRef,
-		Isolated:      isolated,
-		ChangeSummary: summary,
-		DiffPatch:     diffPatch,
-		Prompt:        prompt,
-		Cleanup:       cleanup,
+		Mode:              mode,
+		Project:           strings.TrimSpace(opts.Project),
+		RepoRoot:          repoRoot,
+		ReviewWorkDir:     reviewWorkDir,
+		BaseRef:           baseRef,
+		HeadRef:           headRef,
+		ResolvedBase:      resolvedBase,
+		ResolvedHead:      resolvedHead,
+		CleanPaths:        cleanPaths,
+		ExcludePaths:      excludePaths,
+		ExcludeCategories: excludeCategories,
+		MinSeverity:       minSeverity,
+		Focus:             strings.TrimSpace(opts.Focus),
+		Template:          template,
+		Isolated:          isolated,
+		ChangeSummary:     summary,
+		DiffPatch:         diffPatch,
+		Prompt:            prompt,
+		Cleanup:           cleanup,
 	}, nil
 }
 

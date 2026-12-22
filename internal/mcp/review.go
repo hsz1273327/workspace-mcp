@@ -123,6 +123,7 @@ type ReviewCodeInput struct {
 	ExcludePaths      []string `json:"exclude_paths,omitempty" jsonschema:"Optional repository-relative path or glob exclusions (no traversal, absolute paths, or .git metadata)"`
 	ExcludeCategories []string `json:"exclude_categories,omitempty" jsonschema:"Optional finding category tokens to suppress (e.g. style, naming, docs)"`
 	MinSeverity       string   `json:"min_severity,omitempty" jsonschema:"Optional minimum finding severity to report: \"nit\", \"medium\", or \"blocker\""`
+	SerialModules     bool     `json:"serial_modules,omitempty" jsonschema:"When true, partition full or diff review target files into deterministic module-directory shards executed serially (one isolated pi process per shard) and return one aggregated report and notification."`
 	Focus             string   `json:"focus,omitempty" jsonschema:"Optional short review focus hint (e.g. concurrency, auth, migrations); the full review prompt is built into workspace-mcp"`
 	Fetch             bool     `json:"fetch,omitempty" jsonschema:"Fetch base_ref/head_ref from origin before creating the isolated review worktree (default false)"`
 	Model             string   `json:"model,omitempty" jsonschema:"Optional model override for this review run"`
@@ -204,7 +205,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if deps.Tasks != nil {
 			regWT = deps.Tasks.RegisterActiveReviewWorktree
 		}
-		prepReview, err := deps.Subagent.PrepareReview(ctx, subagent.ReviewPrepareOptions{
+		prepOpts := subagent.ReviewPrepareOptions{
 			Mode:              input.Mode,
 			Project:           projectID,
 			RepoRoot:          repoRoot,
@@ -218,7 +219,8 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			Fetch:             input.Fetch,
 			Git:               deps.Tasks,
 			RegisterWorktree:  regWT,
-		})
+		}
+		prepReview, err := deps.Subagent.PrepareReview(ctx, prepOpts)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -242,7 +244,27 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if prepReview.Isolated {
 			downgradeToRead()
 		}
-		bgInfo, bgErr := startBackgroundReview(deps, prepReview, releaseAll, title, input.Model, input.Provider, timeout)
+		var (
+			bgInfo     *task.BGTaskInfo
+			bgErr      error
+			shardCount int
+		)
+		if input.SerialModules {
+			files, listErr := deps.Subagent.CollectReviewTargetFiles(ctx, prepReview, prepOpts)
+			if listErr != nil {
+				prepReview.Cleanup()
+				return nil, nil, listErr
+			}
+			shards := subagent.PlanReviewShards(files)
+			shardCount = len(shards)
+			if shardCount > 1 {
+				bgInfo, bgErr = startSerialShardedReview(deps, prepReview, prepOpts, shards, releaseAll, title, input.Model, input.Provider, timeout)
+			} else {
+				bgInfo, bgErr = startBackgroundReview(deps, prepReview, releaseAll, title, input.Model, input.Provider, timeout)
+			}
+		} else {
+			bgInfo, bgErr = startBackgroundReview(deps, prepReview, releaseAll, title, input.Model, input.Provider, timeout)
+		}
 		if bgErr != nil {
 			prepReview.Cleanup()
 			return nil, nil, bgErr
@@ -263,6 +285,10 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}
 		if tasksURL != "" {
 			resp["tasks_url"] = tasksURL
+		}
+		if input.SerialModules {
+			resp["serial_modules"] = true
+			resp["shard_count"] = shardCount
 		}
 		if title != "" {
 			resp["title"] = title
@@ -338,6 +364,91 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 				prepCmd.Release()
 			}
 			prepReview.Cleanup()
+			if onRelease != nil {
+				onRelease()
+			}
+		},
+	})
+}
+
+func startSerialShardedReview(
+	deps Dependencies,
+	base *subagent.PreparedReview,
+	prepOpts subagent.ReviewPrepareOptions,
+	shards []subagent.ReviewShard,
+	onRelease func(),
+	title, model, provider string,
+	timeout time.Duration,
+) (*task.BGTaskInfo, error) {
+	label := fmt.Sprintf("%s [serial %d shards]", formatBackgroundReviewLabel(base, title), len(shards))
+	return deps.Tasks.StartInProcessBG(task.InProcessBGOptions{
+		IDPrefix:             "rev",
+		Project:              base.Project,
+		RepoRoot:             base.RepoRoot,
+		WorkDir:              base.ReviewWorkDir,
+		CommandLabel:         label,
+		ReadOnly:             base.Isolated,
+		AllowDuringRepoWrite: !base.Isolated,
+		Timeout:              timeout,
+		Redact:               deps.Subagent.RedactSecrets,
+		RedactMaxLen:         deps.Subagent.RedactMaxLen(),
+		FormatSummary: func(raw []byte) string {
+			//Why: Serial sharded reviews write an already-formatted markdown report
+			// (not raw pi JSONL); return the redacted report directly instead of
+			// running single-shot pi JSONL parsing over it.
+			return strings.TrimSpace(string(raw))
+		},
+		Run: func(taskCtx context.Context, out io.Writer) (int, error) {
+			outcomes := make([]subagent.ReviewShardOutcome, 0, len(shards))
+			for _, shard := range shards {
+				if err := taskCtx.Err(); err != nil {
+					outcomes = append(outcomes, subagent.ReviewShardOutcome{
+						Shard:        shard,
+						Status:       "cancelled",
+						Verdict:      "UNKNOWN",
+						ExitCode:     -1,
+						ErrorMessage: err.Error(),
+					})
+					continue
+				}
+				shardPrep := deps.Subagent.PrepareShardReview(taskCtx, base, shard, prepOpts)
+				res, runErr := deps.Subagent.RunReview(taskCtx, shardPrep, model, provider, timeout)
+				outcome := subagent.ReviewShardOutcome{Shard: shard, Verdict: "UNKNOWN"}
+				if runErr != nil {
+					outcome.Status = "failed"
+					outcome.ExitCode = -1
+					outcome.ErrorMessage = runErr.Error()
+				} else {
+					outcome.ExitCode = res.ExitCode
+					outcome.DurationMs = res.DurationMs
+					outcome.TimedOut = res.TimedOut
+					outcome.ErrorMessage = res.ErrorMessage
+					outcome.FinalText = res.FinalText
+					outcome.StopReason = res.StopReason
+					outcome.Verdict = subagent.ParseReviewVerdict(res.FinalText)
+					switch {
+					case res.TimedOut:
+						outcome.Status = "timed_out"
+					case res.ExitCode != 0 || res.StopReason == "error":
+						outcome.Status = "failed"
+					default:
+						outcome.Status = "completed"
+					}
+				}
+				outcomes = append(outcomes, outcome)
+			}
+			verdict := subagent.AggregateReviewVerdict(outcomes)
+			report := subagent.FormatShardedReviewReport(verdict, outcomes)
+			if _, err := io.WriteString(out, report); err != nil {
+				return 1, err
+			}
+			if verdict == "INCOMPLETE" {
+				return 1, nil
+			}
+			return 0, nil
+		},
+		OnComplete: func(_ task.BGStatus) {
+			base.Cleanup()
 			if onRelease != nil {
 				onRelease()
 			}
