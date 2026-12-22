@@ -1,6 +1,8 @@
 package task
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	taskrt "github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -273,8 +276,12 @@ func TestReadLogSearchContextBudgetAndTruncMarker(t *testing.T) {
 	if len(bigRes.Matches) != 1 || !bigRes.Truncated {
 		t.Fatalf("expected 1 truncated match, got %+v", bigRes)
 	}
-	if len(bigRes.Matches[0].Snippet) > 128 {
-		t.Fatalf("expected first match snippet <= 128 bytes, got %d", len(bigRes.Matches[0].Snippet))
+	totalCost := len(bigRes.Matches[0].Snippet)
+	for _, cl := range bigRes.Matches[0].Context {
+		totalCost += len(cl) + 1
+	}
+	if totalCost > 128 {
+		t.Fatalf("expected first match total Snippet+Context cost <= 128 bytes, got %d (snippet=%d ctx=%+v)", totalCost, len(bigRes.Matches[0].Snippet), bigRes.Matches[0].Context)
 	}
 
 	// 3. Synthetic " ... [line truncated]" suffix must not spuriously match regex "truncated".
@@ -348,5 +355,174 @@ func TestReadLogMemBufBaseOffsetAndRuntimeGCPrune(t *testing.T) {
 	})
 	if !fw.Truncated || fw.LogPath != "/tmp/cli-7.log" || fw.LogID != "cli-7" {
 		t.Fatalf("unexpected ForgeWorkflowResult log fields: %+v", fw)
+	}
+}
+
+func TestReadLogTailRespectsExplicitMaxBytes(t *testing.T) {
+	logDir := t.TempDir()
+	out := security.NewOutputProcessor(logDir, 64, nil)
+	mgr := NewManager(nil, nil, out, Limits{TaskLogRetention: time.Hour})
+
+	payload := strings.Repeat("0123456789", 60) // 600 bytes
+	p := filepath.Join(logDir, "cli-tailcap.log")
+	if err := os.WriteFile(p, []byte(payload), 0o600); err != nil {
+		t.Fatalf("write cli-tailcap.log: %v", err)
+	}
+	mgr.registerSpilledLog("cli-tailcap", "github.com/example/repo", p)
+
+	// Explicit MaxBytes caps TailBytes on file-backed logs.
+	res, err := mgr.ReadLog("cli-tailcap", ReadLogOptions{TailBytes: 500, MaxBytes: 100})
+	if err != nil {
+		t.Fatalf("ReadLog file tail+max_bytes: %v", err)
+	}
+	if len(res.Output) != 100 || !res.Truncated || res.Output != payload[len(payload)-100:] {
+		t.Fatalf("expected exact 100-byte tail capped by max_bytes, got len=%d trunc=%v", len(res.Output), res.Truncated)
+	}
+
+	// Explicit MaxBytes also caps TailBytes on memBuf-backed logs.
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:      "bg-tailcap",
+			Kind:    BGTaskKindShell,
+			Project: "github.com/example/repo",
+			Status:  BGStatusCompleted,
+		},
+		buf:    newLockedBuffer(1024, nil),
+		doneCh: make(chan struct{}),
+	}
+	close(bt.doneCh)
+	_, _ = bt.buf.Write([]byte(payload))
+	mgr.mu.Lock()
+	mgr.tasks[bt.info.ID] = bt
+	mgr.mu.Unlock()
+
+	memRes, err := mgr.ReadLog("bg-tailcap", ReadLogOptions{TailBytes: 500, MaxBytes: 100})
+	if err != nil {
+		t.Fatalf("ReadLog memBuf tail+max_bytes: %v", err)
+	}
+	if len(memRes.Output) != 100 || !memRes.Truncated || memRes.Output != payload[len(payload)-100:] {
+		t.Fatalf("expected exact 100-byte memBuf tail capped by max_bytes, got len=%d trunc=%v", len(memRes.Output), memRes.Truncated)
+	}
+}
+
+func TestReadLogSearchScanLimitBoundary(t *testing.T) {
+	// Use scanLimit > 64 KiB bufio buffer to prove prefetch does not drop valid lines.
+	const scanLimit int64 = 80 * 1024
+	cfg, err := normalizeReadLogOptions(ReadLogOptions{Pattern: "BOUNDARY_HIT"})
+	if err != nil {
+		t.Fatalf("normalizeReadLogOptions: %v", err)
+	}
+	// Build exactly scanLimit bytes where the final line contains BOUNDARY_HIT.
+	hitLine := "BOUNDARY_HIT\n"
+	padLen := int(scanLimit) - len(hitLine)
+	lineUnit := strings.Repeat("a", 1023) + "\n" // 1024 bytes
+	var exactBuf bytes.Buffer
+	for exactBuf.Len()+len(lineUnit) <= padLen {
+		exactBuf.WriteString(lineUnit)
+	}
+	if rem := padLen - exactBuf.Len(); rem > 0 {
+		exactBuf.WriteString(strings.Repeat("b", rem-1) + "\n")
+	}
+	exactBuf.WriteString(hitLine)
+	if int64(exactBuf.Len()) != scanLimit {
+		t.Fatalf("setup mismatch: got %d want %d", exactBuf.Len(), scanLimit)
+	}
+
+	resExact, err := searchLogReaderWithScanLimit(bytes.NewReader(exactBuf.Bytes()), cfg, &ReadLogResult{ID: "exact"}, scanLimit)
+	if err != nil {
+		t.Fatalf("searchLogReaderWithScanLimit exact: %v", err)
+	}
+	if resExact.Truncated || resExact.MatchCount != 1 {
+		t.Fatalf("expected exact scanLimit fit with 1 match and Truncated=false, got %+v", resExact)
+	}
+
+	// Appending an extra line past scanLimit must keep the in-window match and set Truncated=true.
+	overBytes := append(append([]byte(nil), exactBuf.Bytes()...), []byte("BOUNDARY_HIT_OVER\n")...)
+	resOver, err := searchLogReaderWithScanLimit(bytes.NewReader(overBytes), cfg, &ReadLogResult{ID: "over"}, scanLimit)
+	if err != nil {
+		t.Fatalf("searchLogReaderWithScanLimit over: %v", err)
+	}
+	if !resOver.Truncated || resOver.MatchCount != 1 || resOver.Matches[0].Snippet != "BOUNDARY_HIT" {
+		t.Fatalf("expected 1 in-window match with Truncated=true, got %+v", resOver)
+	}
+}
+
+func TestReadLogOptionValidation(t *testing.T) {
+	zero := 0
+	highCtx := maxReadLogContextLines + 10
+	cfg, err := normalizeReadLogOptions(ReadLogOptions{
+		Pattern:      "ok",
+		MaxMatches:   &zero,
+		ContextLines: &highCtx,
+	})
+	if err != nil {
+		t.Fatalf("normalizeReadLogOptions valid defaults/clamps: %v", err)
+	}
+	if cfg.maxMatches != defaultReadLogMatches {
+		t.Fatalf("expected max_matches=0 to default to %d, got %d", defaultReadLogMatches, cfg.maxMatches)
+	}
+	if cfg.contextLines != maxReadLogContextLines {
+		t.Fatalf("expected context_lines clamp to %d, got %d", maxReadLogContextLines, cfg.contextLines)
+	}
+
+	neg := -1
+	invalidCases := []struct {
+		name string
+		opts ReadLogOptions
+	}{
+		{"negative offset", ReadLogOptions{Offset: -1}},
+		{"negative tail", ReadLogOptions{TailBytes: -1}},
+		{"offset and tail", ReadLogOptions{Offset: 10, TailBytes: 10}},
+		{"pattern and offset", ReadLogOptions{Pattern: "a", Offset: 10}},
+		{"pattern and tail", ReadLogOptions{Pattern: "a", TailBytes: 10}},
+		{"invalid regex", ReadLogOptions{Pattern: "[unclosed"}},
+		{"oversized pattern", ReadLogOptions{Pattern: strings.Repeat("a", maxReadLogPatternLen+1)}},
+		{"negative context", ReadLogOptions{Pattern: "a", ContextLines: &neg}},
+		{"negative max_matches", ReadLogOptions{Pattern: "a", MaxMatches: &neg}},
+	}
+	for _, tc := range invalidCases {
+		if _, err := normalizeReadLogOptions(tc.opts); err == nil {
+			t.Errorf("%s: expected error, got nil", tc.name)
+		}
+	}
+}
+
+func TestRunBashTruncatedLogIDE2EReadLog(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash e2e test requires unix shell")
+	}
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "github.com", "example", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	pv, err := security.NewPathGuard(root, []string{"github.com/example/repo"})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	logDir := t.TempDir()
+	out := security.NewOutputProcessor(logDir, 64, nil)
+	mgr := NewManager(pv, taskrt.NewRouter(taskrt.ModeDirect, nil, ""), out, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     15 * time.Second,
+		MaxSyncTasks:       4,
+		TaskLogRetention:   time.Hour,
+	})
+
+	res, err := mgr.RunBash(context.Background(), "github.com/example/repo", "github.com/example/repo",
+		"printf 'BEGIN_MARKER\\n'; head -c 512 /dev/zero | tr '\\0' 'x'; printf '\\nEND_MARKER\\n'", 5*time.Second)
+	if err != nil {
+		t.Fatalf("RunBash: %v", err)
+	}
+	if !res.Truncated || res.LogID == "" || res.LogPath == "" {
+		t.Fatalf("expected truncated RunBash with LogID and LogPath, got %+v", res)
+	}
+
+	readRes, err := mgr.ReadLog(res.LogID, ReadLogOptions{Pattern: "END_MARKER"})
+	if err != nil {
+		t.Fatalf("ReadLog(%q): %v", res.LogID, err)
+	}
+	if readRes.Source != "spilled_sync" || readRes.MatchCount != 1 || readRes.Matches[0].Snippet != "END_MARKER" {
+		t.Fatalf("expected E2E spilled log match for END_MARKER, got %+v", readRes)
 	}
 }

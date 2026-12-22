@@ -368,8 +368,15 @@ func (m *Manager) finalizeSyncOutputForProject(taskID, project string, buf *lock
 		if err != nil {
 			return inline, true, logPath, err
 		}
+		if logPath != "" {
+			m.registerSpilledLog(taskID, project, logPath)
+		}
 		prefixMarker := fmt.Sprintf("... [%d leading bytes dropped by in-memory buffer cap (%d total bytes); configure logging.task_log_dir to persist full logs] ...\n", droppedPrefix, buf.TotalLen())
 		return prefixMarker + inline, true, logPath, nil
 	}
-	return m.output.Process(taskID, raw)
+	inline, truncated, logPath, err = m.output.Process(taskID, raw)
+	if err == nil && logPath != "" {
+		m.registerSpilledLog(taskID, project, logPath)
+	}
+	return inline, truncated, logPath, err
 }

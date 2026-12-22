@@ -291,11 +291,20 @@ func normalizeReadLogOptions(opts ReadLogOptions) (logReadConfig, error) {
 	if opts.TailBytes > 0 {
 		mode = "tail"
 	}
+	tailBytes := opts.TailBytes
+	if tailBytes > maxReadLogOutputBytes {
+		tailBytes = maxReadLogOutputBytes
+	}
+	if opts.MaxBytes > 0 && tailBytes > maxBytes {
+		//Why: Honor explicit max_bytes as an upper bound on tail_bytes,
+		// matching PollBGWithOptions/resolveTailLimit semantics.
+		tailBytes = maxBytes
+	}
 	return logReadConfig{
 		mode:      mode,
 		offset:    opts.Offset,
 		maxBytes:  maxBytes,
-		tailBytes: opts.TailBytes,
+		tailBytes: tailBytes,
 		rawOutput: opts.RawOutput,
 	}, nil
 }
@@ -305,9 +314,6 @@ func readLogFromFile(f *os.File, size int64, cfg logReadConfig, res *ReadLogResu
 	switch cfg.mode {
 	case "tail":
 		limit := cfg.tailBytes
-		if limit > maxReadLogOutputBytes {
-			limit = maxReadLogOutputBytes
-		}
 		start := size - int64(limit)
 		if start < 0 {
 			start = 0
@@ -349,9 +355,6 @@ func readLogFromMemBuf(memBuf *lockedBuffer, cfg logReadConfig, res *ReadLogResu
 	switch cfg.mode {
 	case "tail":
 		limit := cfg.tailBytes
-		if limit > maxReadLogOutputBytes {
-			limit = maxReadLogOutputBytes
-		}
 		data, total, trunc := memBuf.TailWithTotal(limit)
 		res.TotalBytes = total
 		res.Output = finalizeReadLogChunk(data, cfg.rawOutput)
@@ -390,7 +393,10 @@ func finalizeReadLogChunk(data []byte, rawOutput bool) string {
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
 		return s
 	}
 	n := maxBytes
@@ -401,27 +407,35 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 }
 
 func searchLogReader(r io.Reader, cfg logReadConfig, res *ReadLogResult) (*ReadLogResult, error) {
+	return searchLogReaderWithScanLimit(r, cfg, res, maxSummaryScanBytes)
+}
+
+func searchLogReaderWithScanLimit(r io.Reader, cfg logReadConfig, res *ReadLogResult, scanLimit int64) (*ReadLogResult, error) {
 	res.Pattern = cfg.pattern
-	//Why: Cap regex scanning to maxSummaryScanBytes (+1 sentinel byte to detect overflow)
-	// so a multi-GB retained log cannot pin CPU/disk I/O on a non-matching pattern.
-	lr := &io.LimitedReader{R: r, N: maxSummaryScanBytes + 1}
-	br := bufio.NewReaderSize(lr, 64*1024)
+	const scanBufSize = 64 * 1024
+	//Why: Track exact consumed line bytes against scanLimit while keeping an underlying
+	// LimitedReader headroom (+scanBufSize+1) so bufio prefetch never truncates valid
+	// lines inside the scan window, yet a giant newline-less stream remains bounded.
+	lr := &io.LimitedReader{R: r, N: scanLimit + scanBufSize + 1}
+	br := bufio.NewReaderSize(lr, scanBufSize)
 	beforeBuf := make([]string, 0, cfg.contextLines)
 	pendingAfter := -1
 	pendingAfterLeft := 0
 	usedBytes := 0
+	var scanned int64
 	lineNum := 0
 	truncated := false
 
 	for {
-		lineBytes, lineTrunc, err := readBoundedLogLine(br, maxReadLogLineBytes)
+		lineBytes, consumed, lineTrunc, err := readBoundedLogLine(br, maxReadLogLineBytes)
 		if len(lineBytes) == 0 && errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("scan log %q: %w", res.ID, err)
 		}
-		if lr.N <= 0 {
+		scanned += consumed
+		if scanned > scanLimit {
 			truncated = true
 			break
 		}
@@ -456,14 +470,15 @@ func searchLogReader(r io.Reader, cfg logReadConfig, res *ReadLogResult) (*ReadL
 					truncated = true
 					break
 				}
-				//Why: Keep the first match strictly within cfg.maxBytes by trimming snippet
-				// and keeping only as many preceding context lines as fit.
-				snippetBudget := cfg.maxBytes / 2
-				if snippetBudget < 1 {
-					snippetBudget = cfg.maxBytes
+				//Why: Keep the first match strictly within cfg.maxBytes by reserving room for
+				// the "> N: " prefix and separator before splitting across Snippet and Context.
+				prefix := fmt.Sprintf("> %d: ", lineNum)
+				snippetBudget := (cfg.maxBytes - len(prefix) - 1) / 2
+				if snippetBudget < 0 {
+					snippetBudget = 0
 				}
 				displayLine = truncateUTF8Bytes(line, snippetBudget)
-				matchEntry = fmt.Sprintf("> %d: %s", lineNum, displayLine)
+				matchEntry = prefix + displayLine
 				cost = len(displayLine) + len(matchEntry) + 1
 				keptBefore := make([]string, 0, len(beforeBuf))
 				for i := len(beforeBuf) - 1; i >= 0; i-- {
@@ -528,11 +543,13 @@ func searchLogReader(r io.Reader, cfg logReadConfig, res *ReadLogResult) (*ReadL
 	return res, nil
 }
 
-func readBoundedLogLine(br *bufio.Reader, limit int) ([]byte, bool, error) {
+func readBoundedLogLine(br *bufio.Reader, limit int) ([]byte, int64, bool, error) {
 	var out []byte
+	var consumed int64
 	truncated := false
 	for {
-		frag, isPrefix, err := br.ReadLine()
+		frag, err := br.ReadSlice('\n')
+		consumed += int64(len(frag))
 		if len(frag) > 0 {
 			if len(out) < limit {
 				remain := limit - len(out)
@@ -546,8 +563,9 @@ func readBoundedLogLine(br *bufio.Reader, limit int) ([]byte, bool, error) {
 				truncated = true
 			}
 		}
-		if !isPrefix || err != nil {
-			return out, truncated, err
+		if err == bufio.ErrBufferFull {
+			continue
 		}
+		return out, consumed, truncated, err
 	}
 }

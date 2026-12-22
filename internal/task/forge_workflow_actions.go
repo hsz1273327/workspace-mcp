@@ -283,6 +283,7 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 		return nil, fmt.Errorf("%s issue_close #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
 	cliOutput := strings.TrimSpace(res.Output)
+	logSource := res
 	if platform == ForgePlatformGitHub && comment != "" {
 		cArgs := []string{"issue", "comment", num, "--repo", slug, "--body", comment}
 		cRes, cErr := m.execControlCLI(ctx, project, resolvedDir, cli, cArgs, 0, true, false)
@@ -295,8 +296,11 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 		if cOut := strings.TrimSpace(cRes.Output); cOut != "" {
 			cliOutput = strings.TrimSpace(cliOutput + "\n" + cOut)
 		}
+		if cRes.Truncated || (!res.Truncated && cRes.LogID != "") {
+			logSource = cRes
+		}
 	}
-	return &ForgeWorkflowResult{Action: "issue_close", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: cliOutput}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_close", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: cliOutput}, logSource), nil
 }
 
 func containsIssueRef(text string, issueNum int) bool {
