@@ -114,33 +114,39 @@ func evictReviewOldestBucket(entries map[string][]time.Time) {
 
 // ReviewCodeInput is the input schema for the dedicated read-only review_code MCP tool.
 type ReviewCodeInput struct {
-	Mode       string   `json:"mode,omitempty" jsonschema:"Review mode: \"diff\" (default; review branch/working-tree changes) or \"full\" (comprehensive full-repository or paths subtree audit)"`
-	Project    string   `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical <host>/<owner>/<repo> project ID; auto-derived from work_dir if omitted"`
-	WorkDir    string   `json:"work_dir,omitempty" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo> (defaults to project if omitted)"`
-	BaseRef    string   `json:"base_ref,omitempty" jsonschema:"Optional base branch or commit ref to compare against (e.g. master or main)"`
-	HeadRef    string   `json:"head_ref,omitempty" jsonschema:"Optional feature/PR branch or commit ref to review in an isolated detached worktree (omitted reviews the current working tree / HEAD)"`
-	Paths      []string `json:"paths,omitempty" jsonschema:"Optional repository-relative path filters to scope the review"`
-	Focus      string   `json:"focus,omitempty" jsonschema:"Optional short review focus hint (e.g. concurrency, auth, migrations); the full review prompt is built into workspace-mcp"`
-	Fetch      bool     `json:"fetch,omitempty" jsonschema:"Fetch base_ref/head_ref from origin before creating the isolated review worktree (default false)"`
-	Model      string   `json:"model,omitempty" jsonschema:"Optional model override for this review run"`
-	Title      string   `json:"title,omitempty" jsonschema:"Optional short task label (e.g. 'PR #89 diff review') included in bg_task(action=list) and completion notifications for self-describing async wake-ups"`
-	Provider   string   `json:"provider,omitempty" jsonschema:"Optional provider override for this review run"`
-	TimeoutSec int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for mode=full repo audits."`
+	Mode              string   `json:"mode,omitempty" jsonschema:"Review mode: \"diff\" (default; branch/working-tree changes), \"full\" (full-repo or subtree audit), \"security\" (exploitable security audit suppressing non-security style Nits), or \"arch\" (architecture and trade-off review)"`
+	Project           string   `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical <host>/<owner>/<repo> project ID; auto-derived from work_dir if omitted"`
+	WorkDir           string   `json:"work_dir,omitempty" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo> (defaults to project if omitted)"`
+	BaseRef           string   `json:"base_ref,omitempty" jsonschema:"Optional base branch or commit ref to compare against (e.g. master or main)"`
+	HeadRef           string   `json:"head_ref,omitempty" jsonschema:"Optional feature/PR branch or commit ref to review in an isolated detached worktree (omitted reviews the current working tree / HEAD)"`
+	Paths             []string `json:"paths,omitempty" jsonschema:"Optional repository-relative path filters to scope the review"`
+	ExcludePaths      []string `json:"exclude_paths,omitempty" jsonschema:"Optional repository-relative path or glob exclusions (no traversal, absolute paths, or .git metadata)"`
+	ExcludeCategories []string `json:"exclude_categories,omitempty" jsonschema:"Optional finding category tokens to suppress (e.g. style, naming, docs)"`
+	MinSeverity       string   `json:"min_severity,omitempty" jsonschema:"Optional minimum finding severity to report: \"nit\", \"medium\", or \"blocker\""`
+	Focus             string   `json:"focus,omitempty" jsonschema:"Optional short review focus hint (e.g. concurrency, auth, migrations); the full review prompt is built into workspace-mcp"`
+	Fetch             bool     `json:"fetch,omitempty" jsonschema:"Fetch base_ref/head_ref from origin before creating the isolated review worktree (default false)"`
+	Model             string   `json:"model,omitempty" jsonschema:"Optional model override for this review run"`
+	Title             string   `json:"title,omitempty" jsonschema:"Optional short task label (e.g. 'PR #89 diff review') included in bg_task(action=list) and completion notifications for self-describing async wake-ups"`
+	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override for this review run"`
+	TimeoutSec        int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for mode=full repo audits."`
 }
 
 // ReviewHTTPRequest is the JSON request body accepted by optional POST /v1/review for CI integration.
 type ReviewHTTPRequest struct {
-	Mode       string   `json:"mode,omitempty"`
-	Project    string   `json:"project,omitempty"`
-	RepoURL    string   `json:"repo_url,omitempty"`
-	BaseRef    string   `json:"base_ref,omitempty"`
-	HeadRef    string   `json:"head_ref,omitempty"`
-	Paths      []string `json:"paths,omitempty"`
-	Focus      string   `json:"focus,omitempty"`
-	Fetch      *bool    `json:"fetch,omitempty"`
-	Model      string   `json:"model,omitempty"`
-	Provider   string   `json:"provider,omitempty"`
-	TimeoutSec int      `json:"timeout_sec,omitempty"`
+	Mode              string   `json:"mode,omitempty"`
+	Project           string   `json:"project,omitempty"`
+	RepoURL           string   `json:"repo_url,omitempty"`
+	BaseRef           string   `json:"base_ref,omitempty"`
+	HeadRef           string   `json:"head_ref,omitempty"`
+	Paths             []string `json:"paths,omitempty"`
+	ExcludePaths      []string `json:"exclude_paths,omitempty"`
+	ExcludeCategories []string `json:"exclude_categories,omitempty"`
+	MinSeverity       string   `json:"min_severity,omitempty"`
+	Focus             string   `json:"focus,omitempty"`
+	Fetch             *bool    `json:"fetch,omitempty"`
+	Model             string   `json:"model,omitempty"`
+	Provider          string   `json:"provider,omitempty"`
+	TimeoutSec        int      `json:"timeout_sec,omitempty"`
 }
 
 func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
@@ -150,7 +156,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        security.ToolReviewCode,
-		Description: "Run an independent, strict read-only code review asynchronously using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's configured review prompt (diff or full mode). Always returns immediately with a task_id (never blocks the caller session); monitor via bg_task(action=wait|list|kill) or rely on the completion notification (which includes the parsed review summary).",
+		Description: "Run an independent, strict read-only code review asynchronously using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's review prompts (configurable diff/full prompts and built-in security/arch prompts, plus optional exclude_paths/exclude_categories/min_severity filters). Always returns immediately with a task_id (never blocks the caller session); monitor via bg_task(action=wait|list|kill) or rely on the completion notification (which includes the parsed review summary).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input ReviewCodeInput) (*sdkmcp.CallToolResult, any, error) {
 		target := strings.TrimSpace(input.WorkDir)
 		if target == "" {
@@ -199,16 +205,19 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			regWT = deps.Tasks.RegisterActiveReviewWorktree
 		}
 		prepReview, err := deps.Subagent.PrepareReview(ctx, subagent.ReviewPrepareOptions{
-			Mode:             input.Mode,
-			Project:          projectID,
-			RepoRoot:         repoRoot,
-			BaseRef:          input.BaseRef,
-			HeadRef:          input.HeadRef,
-			Paths:            input.Paths,
-			Focus:            input.Focus,
-			Fetch:            input.Fetch,
-			Git:              deps.Tasks,
-			RegisterWorktree: regWT,
+			Mode:              input.Mode,
+			Project:           projectID,
+			RepoRoot:          repoRoot,
+			BaseRef:           input.BaseRef,
+			HeadRef:           input.HeadRef,
+			Paths:             input.Paths,
+			ExcludePaths:      input.ExcludePaths,
+			ExcludeCategories: input.ExcludeCategories,
+			MinSeverity:       input.MinSeverity,
+			Focus:             input.Focus,
+			Fetch:             input.Fetch,
+			Git:               deps.Tasks,
+			RegisterWorktree:  regWT,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -262,15 +271,31 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 	})
 }
 
+func formatBackgroundReviewLabel(prepReview *subagent.PreparedReview, title string) string {
+	if title != "" {
+		return fmt.Sprintf("review_code[%s]: %s (%s)", prepReview.Mode, title, prepReview.Project)
+	}
+	//Why: full mode ignores base_ref (no diff range) but still isolates head_ref in a detached
+	// worktree, so keep head_ref in the task label to distinguish concurrent full audits.
+	baseRef := prepReview.BaseRef
+	if prepReview.Mode == subagent.ReviewModeFull {
+		baseRef = ""
+	}
+	switch {
+	case baseRef != "" && prepReview.HeadRef != "":
+		return fmt.Sprintf("review_code[%s] (%s %s...%s)", prepReview.Mode, prepReview.Project, baseRef, prepReview.HeadRef)
+	case baseRef != "":
+		return fmt.Sprintf("review_code[%s] (%s base=%s)", prepReview.Mode, prepReview.Project, baseRef)
+	case prepReview.HeadRef != "":
+		return fmt.Sprintf("review_code[%s] (%s head=%s)", prepReview.Mode, prepReview.Project, prepReview.HeadRef)
+	default:
+		return fmt.Sprintf("review_code[%s] (%s)", prepReview.Mode, prepReview.Project)
+	}
+}
+
 func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, onRelease func(), title, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
 	var prepCmd *subagent.PreparedCommand
-	label := fmt.Sprintf("review_code[%s] (%s)", prepReview.Mode, prepReview.Project)
-	if prepReview.Mode == subagent.ReviewModeDiff && (prepReview.BaseRef != "" || prepReview.HeadRef != "") {
-		label = fmt.Sprintf("review_code[diff] (%s %s...%s)", prepReview.Project, prepReview.BaseRef, prepReview.HeadRef)
-	}
-	if title != "" {
-		label = fmt.Sprintf("review_code[%s]: %s (%s)", prepReview.Mode, title, prepReview.Project)
-	}
+	label := formatBackgroundReviewLabel(prepReview, title)
 
 	return deps.Tasks.StartExternalBG(task.ExternalBGOptions{
 		IDPrefix:             "rev",
@@ -441,16 +466,19 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			regWT = deps.Tasks.RegisterActiveReviewWorktree
 		}
 		prepReview, err := deps.Subagent.PrepareReview(r.Context(), subagent.ReviewPrepareOptions{
-			Mode:             req.Mode,
-			Project:          projectID,
-			RepoRoot:         repoRoot,
-			BaseRef:          req.BaseRef,
-			HeadRef:          req.HeadRef,
-			Paths:            req.Paths,
-			Focus:            req.Focus,
-			Fetch:            shouldFetch,
-			Git:              deps.Tasks,
-			RegisterWorktree: regWT,
+			Mode:              req.Mode,
+			Project:           projectID,
+			RepoRoot:          repoRoot,
+			BaseRef:           req.BaseRef,
+			HeadRef:           req.HeadRef,
+			Paths:             req.Paths,
+			ExcludePaths:      req.ExcludePaths,
+			ExcludeCategories: req.ExcludeCategories,
+			MinSeverity:       req.MinSeverity,
+			Focus:             req.Focus,
+			Fetch:             shouldFetch,
+			Git:               deps.Tasks,
+			RegisterWorktree:  regWT,
 		})
 		if err != nil {
 			writeReviewError(w, deps, http.StatusBadRequest, "failed to prepare review for the requested repository and refs", err)

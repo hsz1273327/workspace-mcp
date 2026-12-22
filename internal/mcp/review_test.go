@@ -211,6 +211,62 @@ func TestReviewCodeMCPToolRBACAndBackground(t *testing.T) {
 		t.Fatalf("unexpected async review outcome: %+v", waitRes)
 	}
 
+	// Arch mode with valid exclusion filters via MCP -> succeeds with mode="arch"
+	archRes, err := cliSess.CallTool(ctxRev, &sdkmcp.CallToolParams{
+		Name: security.ToolReviewCode,
+		Arguments: map[string]any{
+			"mode":               "arch",
+			"project":            "github.com/acme/demo",
+			"base_ref":           "master",
+			"head_ref":           "feature/review-me",
+			"exclude_paths":      []string{"docs/"},
+			"exclude_categories": []string{"style"},
+			"min_severity":       "medium",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(review_code arch): %v", err)
+	}
+	var archPayload map[string]any
+	if err := json.Unmarshal([]byte(archRes.Content[0].(*sdkmcp.TextContent).Text), &archPayload); err != nil {
+		t.Fatalf("unmarshal arch payload: %v", err)
+	}
+	if archPayload["mode"] != string(subagent.ReviewModeArch) {
+		t.Fatalf("expected arch mode payload, got %+v", archPayload)
+	}
+	archTaskID, _ := archPayload["task_id"].(string)
+	if !strings.HasPrefix(archTaskID, "rev-") {
+		t.Fatalf("expected rev- task_id for arch review, got %+v", archPayload)
+	}
+	archWaitRes, err := deps.Tasks.WaitBG(context.Background(), archTaskID, 0, 32768, 10*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG(arch): %v", err)
+	}
+	if archWaitRes.Task.Status != task.BGStatusCompleted || !strings.Contains(archWaitRes.Output, "APPROVE") {
+		t.Fatalf("unexpected arch review outcome: %+v", archWaitRes)
+	}
+
+	// Invalid exclude_paths via MCP -> rejected with exclude_paths validation error
+	badFilterRes, badFilterErr := cliSess.CallTool(ctxRev, &sdkmcp.CallToolParams{
+		Name: security.ToolReviewCode,
+		Arguments: map[string]any{
+			"mode":          "security",
+			"project":       "github.com/acme/demo",
+			"exclude_paths": []string{"../escape"},
+		},
+	})
+	var badMsg string
+	if badFilterErr != nil {
+		badMsg = badFilterErr.Error()
+	} else if badFilterRes != nil && badFilterRes.IsError && len(badFilterRes.Content) > 0 {
+		if tc, ok := badFilterRes.Content[0].(*sdkmcp.TextContent); ok {
+			badMsg = tc.Text
+		}
+	}
+	if !strings.Contains(badMsg, "exclude_paths") {
+		t.Fatalf("expected exclude_paths validation error via MCP, got err=%v res=%+v", badFilterErr, badFilterRes)
+	}
+
 	// Developer WITHOUT allow_subagent_review=true must NOT see or call review_code.
 	t3, t4 := sdkmcp.NewInMemoryTransports()
 	ctxDev := security.WithOAuthClientID(context.Background(), "dev-no-review")
@@ -258,6 +314,7 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 
 	// 2. Enabled -> auth, method, project allowlist, and happy path
 	deps, _ := setupReviewTestDeps(t, true)
+	deps.Config.Subagent.ReviewHTTP.RateLimitPerMin = 50
 	h, err := NewHTTPHandler(deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler(on): %v", err)
@@ -328,13 +385,36 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 		t.Fatalf("unexpected HTTP full review response: %+v", fullRes)
 	}
 
-	// Invalid mode -> 400
-	reqBadMode := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"mode":"invalid","project":"github.com/acme/demo","fetch":false}`))
-	reqBadMode.Header.Set("Authorization", "Bearer ci-secret-token-85")
+	// Security mode with valid filters via HTTP -> 200 with mode="security"
+	reqSec := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"mode":"security","project":"github.com/acme/demo","fetch":false,"exclude_paths":["docs/"],"exclude_categories":["style"],"min_severity":"medium"}`))
+	reqSec.Header.Set("Authorization", "Bearer ci-secret-token-85")
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, reqBadMode)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid mode, got %d", rec.Code)
+	h.ServeHTTP(rec, reqSec)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for security review request, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var secRes subagent.ReviewResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &secRes); err != nil {
+		t.Fatalf("unmarshal security response: %v", err)
+	}
+	if secRes.Mode != subagent.ReviewModeSecurity || secRes.ExitCode != 0 {
+		t.Fatalf("unexpected HTTP security review response: %+v", secRes)
+	}
+
+	// Invalid mode / filter values -> 400
+	for _, badBody := range []string{
+		`{"mode":"invalid","project":"github.com/acme/demo","fetch":false}`,
+		`{"mode":"security","project":"github.com/acme/demo","fetch":false,"exclude_paths":["../secret"]}`,
+		`{"mode":"security","project":"github.com/acme/demo","fetch":false,"exclude_categories":["bad cat"]}`,
+		`{"mode":"arch","project":"github.com/acme/demo","fetch":false,"min_severity":"critical"}`,
+	} {
+		reqBad := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(badBody))
+		reqBad.Header.Set("Authorization", "Bearer ci-secret-token-85")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, reqBad)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d (%s)", badBody, rec.Code, rec.Body.String())
+		}
 	}
 }
 
@@ -506,5 +586,36 @@ func TestReviewHTTPRateLimiterEvictsOldestWhenSaturated(t *testing.T) {
 	}
 	if len(rl.entries) > maxReviewHTTPRateTrackedIPs {
 		t.Fatalf("expected limiter map to remain capped at %d, got %d", maxReviewHTTPRateTrackedIPs, len(rl.entries))
+	}
+}
+
+func TestFormatBackgroundReviewLabel(t *testing.T) {
+	cases := []struct {
+		name  string
+		prep  subagent.PreparedReview
+		title string
+		want  string
+	}{
+		{
+			name: "full mode preserves head_ref and suppresses base_ref",
+			prep: subagent.PreparedReview{Mode: subagent.ReviewModeFull, Project: "github.com/acme/demo", BaseRef: "master", HeadRef: "feature/x"},
+			want: "review_code[full] (github.com/acme/demo head=feature/x)",
+		},
+		{
+			name: "diff mode includes base and head range",
+			prep: subagent.PreparedReview{Mode: subagent.ReviewModeDiff, Project: "github.com/acme/demo", BaseRef: "master", HeadRef: "feature/x"},
+			want: "review_code[diff] (github.com/acme/demo master...feature/x)",
+		},
+		{
+			name:  "explicit title takes precedence",
+			prep:  subagent.PreparedReview{Mode: subagent.ReviewModeSecurity, Project: "github.com/acme/demo", HeadRef: "feature/x"},
+			title: "PR #219 security check",
+			want:  "review_code[security]: PR #219 security check (github.com/acme/demo)",
+		},
+	}
+	for _, tc := range cases {
+		if got := formatBackgroundReviewLabel(&tc.prep, tc.title); got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
