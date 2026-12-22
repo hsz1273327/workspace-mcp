@@ -1,7 +1,6 @@
 package subagent
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -117,7 +116,7 @@ type Engine struct {
 	activeSeq     uint64
 	activeCount   int
 	activeCancels map[uint64]context.CancelFunc
-	activeWG      sync.WaitGroup
+	activeZeroCh  chan struct{}
 }
 
 // NewEngine initializes the sideloaded subagent engine from config.
@@ -253,15 +252,7 @@ func (e *Engine) RedactSecrets(raw []byte) []byte {
 	if e == nil || len(e.secrets) == 0 || len(raw) == 0 {
 		return raw
 	}
-	out := raw
-	placeholder := []byte("[REDACTED]")
-	for _, secret := range e.secrets {
-		needle := []byte(secret)
-		if bytes.Contains(out, needle) {
-			out = bytes.ReplaceAll(out, needle, placeholder)
-		}
-	}
-	return out
+	return security.RedactValues(raw, e.secrets)
 }
 
 // RedactString scrubs all resolved LLM API keys from s.
@@ -398,33 +389,34 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start subagent (%s): %w", e.runtime, err)
 	}
-	//Why: Pin the leader PID via pidfd inside prep's ReapGuard before spawning
-	// cmd.Wait() so Cancel() can safely kill same-PGID descendants until ClosePin().
-	pinned := prep.PinProcessGroup()
+	_ = prep.PinProcessGroup()
 	defer prep.ClosePin()
+	//Why: PinProcessGroup evaluates per-process kernel handle safety BEFORE opening
+	// its own pidfd and requires an active Linux pidfd pin, so partial pidfd syscall
+	// blocks never degrade to raw PID signaling after MarkReaped().
+	safePostReapKill := prep.SafePostReapKill()
 
 	var leaderExited atomic.Bool
 	waitDone := make(chan error, 1)
 	go func() {
-		if !pinned {
-			if procutil.WaitBeforeReap(cmd) {
-				//Why: Without a pidfd pin, quiesce any lingering same-PGID descendants
-				// (including env-scrubbed children) while the leader is still an un-reaped
-				// zombie before MarkReaped() + cmd.Wait() reaps it.
-				prep.Cancel()
-				leaderExited.Store(true)
-				prep.MarkReaped()
-			} else if procutil.OSProcessKillSafeAfterReap() {
-				//Why: When WaitBeforeReap is unavailable on platforms with race-free
-				// os.Process.Kill() (Windows HANDLE / Linux waitid), mark reaped before
-				// cmd.Wait() so cancellation falls back to cmd.Process.Kill() safely.
-				prep.MarkReaped()
-			}
-			//Why: On platforms without WaitBeforeReap and without race-free post-reap
-			// os.Process.Kill() (e.g. Darwin/BSD kqueue failure or Solaris/AIX), leave
-			// prep unmarked until cmd.Wait() returns so execCtx.Done() can still kill
-			// a live child via prep.Cancel() instead of hanging until natural exit.
+		//Why: Always run WaitBeforeReap before cmd.Wait() (even when pidfd_open
+		// succeeded), because Linux pidfd does not reserve numeric PID/PGID after reap.
+		// Quiescing lingering same-PGID descendants while the leader is still an
+		// un-reaped zombie guarantees zero PID-reuse races before MarkReaped().
+		if procutil.WaitBeforeReap(cmd) {
+			prep.Cancel()
+			leaderExited.Store(true)
+			prep.MarkReaped()
+		} else if safePostReapKill {
+			//Why: When WaitBeforeReap is unavailable on platforms with race-free
+			// os.Process.Kill() (Windows HANDLE / Linux waitid), mark reaped before
+			// cmd.Wait() so cancellation falls back to cmd.Process.Kill() safely.
+			prep.MarkReaped()
 		}
+		//Why: On platforms without WaitBeforeReap and without race-free post-reap
+		// os.Process.Kill() (e.g. Darwin/BSD kqueue failure or Solaris/AIX), leave
+		// prep unmarked until cmd.Wait() returns so execCtx.Done() can still kill
+		// a live child via prep.Cancel() instead of hanging until natural exit.
 		err := cmd.Wait()
 		prep.MarkReaped()
 		waitDone <- err
@@ -439,7 +431,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		prep.Cancel()
 		//Why: Never call cmd.Process.Kill() after WaitBeforeReap confirmed leader exit
 		// or on platforms without race-free post-reap os.Process.Kill (Darwin/BSD wait_unimp.go).
-		if !pinned && !leaderExited.Load() && procutil.OSProcessKillSafeAfterReap() && cmd.Process != nil {
+		if !leaderExited.Load() && safePostReapKill && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 		waitErr = <-waitDone
@@ -499,7 +491,6 @@ func (e *Engine) registerActiveRun(cancel context.CancelFunc) (func(), error) {
 		e.activeCancels[id] = cancel
 	}
 	e.activeCount++
-	e.activeWG.Add(1)
 	e.activeMu.Unlock()
 
 	var releaseOnce sync.Once
@@ -509,9 +500,12 @@ func (e *Engine) registerActiveRun(cancel context.CancelFunc) (func(), error) {
 			delete(e.activeCancels, id)
 			if e.activeCount > 0 {
 				e.activeCount--
+				if e.activeCount == 0 && e.activeZeroCh != nil {
+					close(e.activeZeroCh)
+					e.activeZeroCh = nil
+				}
 			}
 			e.activeMu.Unlock()
-			e.activeWG.Done()
 		})
 	}
 	return release, nil
@@ -535,7 +529,7 @@ func (e *Engine) Name() string {
 }
 
 // BeginShutdown atomically seals the engine against new runs so subsequent Drain calls
-// cannot race activeWG.Add(1) against activeWG.Wait().
+// cannot race new registrations against activeZeroCh drain signaling.
 func (e *Engine) BeginShutdown() {
 	if e == nil {
 		return
@@ -573,21 +567,26 @@ func (e *Engine) DrainDetailed(ctx context.Context) (runsDrained, containersClea
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	entryCanceled := ctx.Err() != nil
 	e.BeginShutdown()
 	e.CancelActiveRuns()
 
-	if e.activeRunCount() == 0 {
+	//Why: Wait directly on activeZeroCh under activeMu instead of spawning an
+	// activeWG.Wait() goroutine that would leak if ctx expires before runs exit.
+	e.activeMu.Lock()
+	var zeroCh chan struct{}
+	if e.activeCount == 0 {
 		runsDrained = true
 	} else {
-		done := make(chan struct{})
-		go func() {
-			e.activeWG.Wait()
-			close(done)
-		}()
+		if e.activeZeroCh == nil {
+			e.activeZeroCh = make(chan struct{})
+		}
+		zeroCh = e.activeZeroCh
+	}
+	e.activeMu.Unlock()
 
+	if !runsDrained {
 		select {
-		case <-done:
+		case <-zeroCh:
 			runsDrained = true
 		case <-ctx.Done():
 			//Why: Re-check activeRunCount so a run finishing at the exact instant ctx expires
@@ -596,9 +595,10 @@ func (e *Engine) DrainDetailed(ctx context.Context) (runsDrained, containersClea
 		}
 	}
 	if !runsDrained {
-		if !entryCanceled && e.runtime == "docker" {
-			//Why: When active runs time out during shutdown drain, perform a bounded best-effort
-			// container cleanup so abandoned :rw DinD containers do not outlive the server process.
+		if e.runtime == "docker" {
+			//Why: Whenever active runs fail to drain (including when the caller passed an
+			// already-canceled ctx), perform a bounded best-effort container cleanup so abandoned
+			// :rw DinD containers do not outlive the server process.
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			containersCleaned = e.removeManagedContainers(cleanupCtx)

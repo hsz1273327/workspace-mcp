@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
@@ -49,8 +48,6 @@ func isBilingualMarkdownPath(relPath string) bool {
 	}
 	return strings.HasPrefix(slashed, "docs/") && strings.HasSuffix(slashed, ".md")
 }
-
-var mdLinkPattern = regexp.MustCompile(`\[[^\]]+\]\(([^)\s]+)\)`)
 
 type commitDocSource interface {
 	Exists(relPath string) (bool, error)
@@ -101,9 +98,17 @@ type gitIndexDocSource struct {
 	ctx               context.Context
 	repoRoot          string
 	resolvedDir       string
+	refPrefix         string // "" for staged index (:<path>), or commit/tree ref such as "HEAD" (<ref>:<path>)
 	cmdEnv            []string
 	root              *security.SafeRoot
 	worktreeOverrides map[string]struct{}
+}
+
+func (s *gitIndexDocSource) objectSpec(relPath string) string {
+	if s.refPrefix != "" {
+		return s.refPrefix + ":" + relPath
+	}
+	return ":" + relPath
 }
 
 func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
@@ -121,7 +126,7 @@ func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).Exists(relPath)
 	}
-	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", ":"+relPath)...)
+	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", s.objectSpec(relPath))...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
 	_, err := procutil.OutputWithContext(s.ctx, cmd)
@@ -157,7 +162,7 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 	}
 	readCtx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	cmd := exec.CommandContext(readCtx, "git", s.gitBaseArgs("cat-file", "blob", ":"+relPath)...)
+	cmd := exec.CommandContext(readCtx, "git", s.gitBaseArgs("cat-file", "blob", s.objectSpec(relPath))...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
 	//Why: Route stdout through a capped io.Writer with RunWithContext instead of
@@ -232,9 +237,8 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 	lineNum := 0
 	for scanner.Scan() && lineNum < bilingualLinkScanLines {
 		lineNum++
-		matches := mdLinkPattern.FindAllStringSubmatch(scanner.Text(), -1)
-		for _, m := range matches {
-			rawTarget := strings.TrimSpace(m[1])
+		for _, rawTarget := range extractMarkdownLinkTargets(scanner.Text()) {
+			rawTarget = strings.TrimSpace(rawTarget)
 			if rawTarget == "" ||
 				strings.HasPrefix(rawTarget, "http://") ||
 				strings.HasPrefix(rawTarget, "https://") ||
@@ -283,6 +287,152 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 	return broken, nil
 }
 
+// extractMarkdownLinkTargets parses CommonMark inline link destinations on a single line,
+// supporting angle-bracket destinations (`[label](<target.md>)`), optional link titles
+// (`[label](target.md "title")`), and backslash-escaped parentheses.
+// Why: A naive regex `\[[^\]]+\]\(([^)\s]+)\)` skips valid CommonMark links containing
+// `<...>` or optional titles, allowing broken bilingual switcher links to bypass the gate.
+func extractMarkdownLinkTargets(line string) []string {
+	var targets []string
+	n := len(line)
+	for i := 0; i < n; i++ {
+		if line[i] == '`' {
+			ticks := 1
+			for i+ticks < n && line[i+ticks] == '`' {
+				ticks++
+			}
+			i += ticks
+			for i < n {
+				if line[i] == '`' {
+					closeTicks := 1
+					for i+closeTicks < n && line[i+closeTicks] == '`' {
+						closeTicks++
+					}
+					if closeTicks == ticks {
+						i += closeTicks - 1
+						break
+					}
+					i += closeTicks
+					continue
+				}
+				i++
+			}
+			continue
+		}
+		if line[i] != '[' || (i > 0 && line[i-1] == '\\') {
+			continue
+		}
+		closeBracket := -1
+		for j := i + 1; j < n; j++ {
+			if line[j] == '\\' && j+1 < n {
+				j++
+				continue
+			}
+			if line[j] == ']' {
+				closeBracket = j
+				break
+			}
+		}
+		if closeBracket < 0 || closeBracket+1 >= n || line[closeBracket+1] != '(' {
+			continue
+		}
+		dest, endParen, ok := parseCommonMarkLinkDestination(line, closeBracket+2)
+		if !ok {
+			continue
+		}
+		if dest != "" {
+			targets = append(targets, dest)
+		}
+		i = endParen
+	}
+	return targets
+}
+
+func parseCommonMarkLinkDestination(line string, start int) (string, int, bool) {
+	n := len(line)
+	k := start
+	for k < n && (line[k] == ' ' || line[k] == '\t') {
+		k++
+	}
+	if k >= n {
+		return "", 0, false
+	}
+	var buf strings.Builder
+	if line[k] == '<' {
+		k++
+		closedAngle := false
+		for k < n {
+			if line[k] == '\\' && k+1 < n {
+				buf.WriteByte(line[k+1])
+				k += 2
+				continue
+			}
+			if line[k] == '>' {
+				closedAngle = true
+				k++
+				break
+			}
+			buf.WriteByte(line[k])
+			k++
+		}
+		if !closedAngle {
+			return "", 0, false
+		}
+	} else {
+		parenDepth := 0
+		for k < n {
+			ch := line[k]
+			if ch == '\\' && k+1 < n {
+				buf.WriteByte(line[k+1])
+				k += 2
+				continue
+			}
+			if ch == ' ' || ch == '\t' {
+				break
+			}
+			if ch == '(' {
+				parenDepth++
+			} else if ch == ')' {
+				if parenDepth == 0 {
+					break
+				}
+				parenDepth--
+			}
+			buf.WriteByte(ch)
+			k++
+		}
+	}
+	for k < n && (line[k] == ' ' || line[k] == '\t') {
+		k++
+	}
+	if k < n && (line[k] == '"' || line[k] == '\'' || line[k] == '(') {
+		openQuote := line[k]
+		closeQuote := openQuote
+		if openQuote == '(' {
+			closeQuote = ')'
+		}
+		k++
+		for k < n {
+			if line[k] == '\\' && k+1 < n {
+				k += 2
+				continue
+			}
+			if line[k] == closeQuote {
+				k++
+				break
+			}
+			k++
+		}
+		for k < n && (line[k] == ' ' || line[k] == '\t') {
+			k++
+		}
+	}
+	if k >= n || line[k] != ')' {
+		return "", 0, false
+	}
+	return buf.String(), k, true
+}
+
 func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommitPolicy, project string) error {
 	if len(files) == 0 {
 		return nil
@@ -299,6 +449,25 @@ func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommit
 		fileSet[f] = struct{}{}
 	}
 	return checkBilingualDocsWithSource(&rootDocSource{root: root}, files, fileSet, eff)
+}
+
+func checkBilingualDocsOnRef(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string, files []string, policy GitCommitPolicy, project string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	eff := resolveEffectiveGitCommitPolicy(policy, project)
+	fileSet := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		fileSet[f] = struct{}{}
+	}
+	src := &gitIndexDocSource{
+		ctx:         ctx,
+		repoRoot:    repoRoot,
+		resolvedDir: resolvedDir,
+		refPrefix:   ref,
+		cmdEnv:      cmdEnv,
+	}
+	return checkBilingualDocsWithSource(src, files, fileSet, eff)
 }
 
 func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {

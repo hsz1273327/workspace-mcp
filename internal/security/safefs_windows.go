@@ -87,6 +87,26 @@ func OpenSafeRoot(dir string) (*SafeRoot, error) {
 	return &SafeRoot{dirHandle: h, root: root, rootPath: cleanDir}, nil
 }
 
+// OpenSafeOSRoot opens an *os.Root verified against a non-reparse directory handle.
+func OpenSafeOSRoot(dir string) (*os.Root, error) {
+	safeRoot, err := OpenSafeRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	//Why: OpenSafeRoot on Windows already verified dirHandle (FILE_FLAG_OPEN_REPARSE_POINT)
+	// matches safeRoot.root via sameWindowsFileID, so detaching the verified *os.Root
+	// avoids a second path-based open entirely.
+	safeRoot.mu.Lock()
+	root := safeRoot.root
+	safeRoot.root = nil
+	safeRoot.mu.Unlock()
+	_ = safeRoot.Close()
+	if root == nil {
+		return nil, fmt.Errorf("safefs: root %q unavailable", dir)
+	}
+	return root, nil
+}
+
 // Close releases the underlying root handles. Safe to call multiple times.
 func (r *SafeRoot) Close() error {
 	if r == nil {
@@ -327,4 +347,12 @@ func isSameAsGitConfigHandle(rootHandle windows.Handle, target *windows.ByHandle
 		}
 	}
 	return false
+}
+
+func fileNlink(os.FileInfo) uint64 {
+	return 0
+}
+
+func fileOwnedByCurrentUser(os.FileInfo) bool {
+	return true
 }

@@ -71,6 +71,8 @@ func (c *ControlCredentials) isTrustedGlobalHost(full, hostOnly string) bool {
 	if _, ok := builtinCloneHosts[hostOnly]; ok {
 		return true
 	}
+	c.allowedHostsMu.RLock()
+	defer c.allowedHostsMu.RUnlock()
 	if c.allowedHosts != nil {
 		if _, ok := c.allowedHosts[full]; ok {
 			return true
@@ -83,8 +85,13 @@ func (c *ControlCredentials) isTrustedGlobalHost(full, hostOnly string) bool {
 }
 
 func (c *ControlCredentials) addAllowedHost(raw string) {
-	if c == nil || c.allowedHosts == nil {
+	if c == nil {
 		return
+	}
+	c.allowedHostsMu.Lock()
+	defer c.allowedHostsMu.Unlock()
+	if c.allowedHosts == nil {
+		c.allowedHosts = newCloneHostSet(false)
 	}
 	addCloneHostVariants(c.allowedHosts, raw)
 }
@@ -165,9 +172,14 @@ func (c *ControlCredentials) prepareGit(targetHost string, baseEnv []string, arg
 	if prof.sshCmd != "" {
 		env = append(env, "GIT_SSH_COMMAND="+prof.sshCmd)
 	}
+	if len(c.httpsCreds) > 0 {
+		//Why: Always restore GIT_TERMINAL_PROMPT=0 after dropping caller env keys even when
+		// host-scoped activeHTTPSCreds is empty, so non-interactive git commands fail fast
+		// instead of hanging on a terminal prompt regardless of caller env ordering.
+		env = append(env, "GIT_TERMINAL_PROMPT=0")
+	}
 	if len(activeHTTPSCreds) > 0 && c.askpassPath != "" {
 		env = append(env,
-			"GIT_TERMINAL_PROMPT=0",
 			"GIT_ASKPASS="+c.askpassPath,
 			"WORKSPACE_MCP_GIT_CRED_COUNT="+strconv.Itoa(len(activeHTTPSCreds)),
 		)

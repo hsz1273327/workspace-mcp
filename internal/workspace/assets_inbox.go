@@ -3,7 +3,6 @@ package workspace
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -40,6 +39,23 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 	if relSub, relErr := filepath.Rel(inboxGuard.Root(), resolved); relErr == nil && relSub != "." && hasHiddenPathSegment(relSub) {
 		return nil, fmt.Errorf("sub_dir %q must not reference hidden dot-prefixed paths", subDir)
 	}
+	if afterInboxResolveDirHook != nil {
+		afterInboxResolveDirHook()
+	}
+	//Why: Pin the resolved inbox directory via fd-anchored *os.Root descent instead of
+	// walking the resolved path string so an ancestor symlink swap after ResolveDir cannot
+	// redirect ListInbox outside the inbox root.
+	targetRoot, err := openPinnedDirUnderRoot(inboxGuard.Root(), resolved)
+	if err != nil {
+		return nil, fmt.Errorf("pin inbox directory %q: %w", subDir, err)
+	}
+	defer func() { _ = targetRoot.Close() }()
+
+	relBase, err := filepath.Rel(inboxGuard.Root(), resolved)
+	if err != nil {
+		return nil, fmt.Errorf("compute relative inbox path: %w", err)
+	}
+	relBase = filepath.ToSlash(relBase)
 
 	if maxDepth <= 0 {
 		maxDepth = defaultInboxDepth
@@ -58,20 +74,20 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 	truncated := false
 	stopErr := errors.New("list_inbox entry limit reached")
 
-	walkErr := filepath.WalkDir(resolved, func(entryPath string, d fs.DirEntry, err error) error {
+	walkErr := fs.WalkDir(targetRoot.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if entryPath == resolved {
+			if relPath == "." {
 				return err
 			}
 			return nil
 		}
-		if entryPath == resolved {
+		if relPath == "." {
 			return nil
 		}
 		name := d.Name()
 		if strings.HasPrefix(name, ".") {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
@@ -79,15 +95,11 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 			return nil
 		}
 
-		rel, relErr := filepath.Rel(inboxGuard.Root(), entryPath)
-		if relErr != nil {
-			return nil
+		depth := strings.Count(relPath, "/") + 1
+		fullRel := relPath
+		if relBase != "" && relBase != "." {
+			fullRel = path.Join(relBase, relPath)
 		}
-		relToStart, startRelErr := filepath.Rel(resolved, entryPath)
-		if startRelErr != nil {
-			return nil
-		}
-		depth := strings.Count(filepath.ToSlash(relToStart), "/") + 1
 
 		if len(entries) >= maxEntries {
 			truncated = true
@@ -102,23 +114,28 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 		} else if d.IsDir() {
 			entryType = "dir"
 		}
-		if info, infoErr := d.Info(); infoErr == nil {
+		if info, infoErr := targetRoot.Lstat(filepath.FromSlash(relPath)); infoErr == nil {
 			modTime = info.ModTime().UTC()
-			if entryType == "file" {
+			if info.Mode()&os.ModeSymlink != 0 {
+				entryType = "symlink"
+			} else if info.IsDir() {
+				entryType = "dir"
+			} else {
+				entryType = "file"
 				size = info.Size()
 			}
 		}
 
 		entries = append(entries, InboxEntry{
 			Name:    name,
-			Path:    filepath.ToSlash(rel),
+			Path:    fullRel,
 			Type:    entryType,
 			Size:    size,
 			ModTime: modTime,
 		})
 
 		if d.IsDir() && depth >= maxDepth {
-			return filepath.SkipDir
+			return fs.SkipDir
 		}
 		return nil
 	})
@@ -145,12 +162,21 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if strings.TrimSpace(inboxDir) == "" {
 		return nil, errors.New("assets inbox is not configured")
 	}
+	if strings.HasSuffix(source, " ") {
+		return nil, fmt.Errorf("invalid source asset path %q: trailing space is not permitted", source)
+	}
+	if strings.HasSuffix(dest, " ") {
+		return nil, fmt.Errorf("invalid destination path %q: trailing space is not permitted", dest)
+	}
 	trimmedSrc := strings.TrimSpace(source)
 	if trimmedSrc == "" || trimmedSrc == "." {
 		return nil, errors.New("source asset path cannot be empty")
 	}
 	if hasHiddenPathSegment(trimmedSrc) {
 		return nil, fmt.Errorf("source asset %q must not reference hidden dot-prefixed paths", source)
+	}
+	if err := validateAssetRelPath(trimmedSrc, false); err != nil {
+		return nil, fmt.Errorf("invalid source asset path %q: %w", source, err)
 	}
 	if isPartialSyncFile(filepath.Base(trimmedSrc)) {
 		return nil, fmt.Errorf("source asset %q is an in-flight partial sync file", source)
@@ -160,10 +186,15 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if cleanedDest == "" || cleanedDest == "." || cleanedDest == ".." {
 		return nil, errors.New("destination path cannot be empty")
 	}
+	//Why: Reject traversal (".."), hidden segments, and invalid destination segments up front
+	// before path.Dir/path.Base splitting so non-canonical paths cannot silently redirect across repos.
+	if err := validateAssetRelPath(cleanedDest, true); err != nil {
+		return nil, fmt.Errorf("invalid destination path %q: %w", dest, err)
+	}
 	parentRel := path.Dir(cleanedDest)
 	baseName := path.Base(cleanedDest)
-	if baseName == "" || baseName == "." || baseName == ".." || strings.ContainsAny(baseName, "/\\") {
-		return nil, fmt.Errorf("invalid destination filename in %q", dest)
+	if err := validateAssetRelPath(baseName, true); err != nil {
+		return nil, fmt.Errorf("invalid destination filename in %q: %w", dest, err)
 	}
 	if parentRel == "." || parentRel == "" {
 		return nil, fmt.Errorf("destination %q must target a file inside a <host>/<owner>/<repo> repository", dest)
@@ -218,91 +249,41 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if hasHiddenPathSegment(relDestCheck) {
 		return nil, fmt.Errorf("destination %q must not reference hidden dot-prefixed paths (such as .git or .env)", dest)
 	}
+	if err := validateAssetRelPath(filepath.ToSlash(relDestCheck), true); err != nil {
+		return nil, fmt.Errorf("invalid destination path %q: %w", dest, err)
+	}
 	relParentDir := filepath.Dir(relDestCheck)
+	destBaseName := filepath.Base(relDestCheck)
 
-	destRoot, err := os.OpenRoot(repoRoot)
+	//Why: Pin repoRoot via OpenSafeOSRoot (O_NOFOLLOW + inode verification) to close symlink-swap TOCTOU.
+	destRoot, err := security.OpenSafeOSRoot(repoRoot)
 	if err != nil {
 		return nil, fmt.Errorf("open repository root for %q: %w", dest, err)
 	}
 	defer func() { _ = destRoot.Close() }()
 
-	overwritten := false
-	if existing, statErr := destRoot.Lstat(relDestCheck); statErr == nil {
-		if existing.IsDir() {
-			return nil, fmt.Errorf("destination %q is a directory", dest)
-		}
-		if existing.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
-		}
-		if !overwrite {
-			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-		}
-		overwritten = true
-	} else if !os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("check destination %q: %w", dest, statErr)
-	}
-
-	if relParentDir != "." && relParentDir != "" {
-		if mkErr := destRoot.MkdirAll(relParentDir, 0o755); mkErr != nil {
-			return nil, fmt.Errorf("create destination directory for %q: %w", dest, mkErr)
-		}
-	}
-
-	tmpFile, tmpRel, err := createRootTempFile(destRoot, relParentDir, ".import-asset-")
+	//Why: Pin the final parent directory segment-by-segment without following in-root symlinks
+	// so a concurrent swap of an intermediate directory cannot redirect writes into .git or hidden paths.
+	parentRoot, closeParent, err := openOrCreateNoSymlinkParentRoot(destRoot, relParentDir)
 	if err != nil {
-		return nil, fmt.Errorf("create temp file for %q: %w", dest, err)
+		return nil, fmt.Errorf("open destination directory for %q: %w", dest, err)
 	}
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = destRoot.Remove(tmpRel)
-		}
-	}()
+	defer closeParent()
 
-	written, copyErr := io.Copy(tmpFile, io.LimitReader(srcFile, maxBytes+1))
-	closeErr := tmpFile.Close()
-	if copyErr != nil {
-		return nil, fmt.Errorf("copy inbox source %q: %w", source, copyErr)
-	}
-	if closeErr != nil {
-		return nil, fmt.Errorf("close temp file: %w", closeErr)
-	}
-	if written > maxBytes {
-		return nil, fmt.Errorf("inbox source %q exceeds max_import_bytes (%d)", source, maxBytes)
-	}
-	if chmodErr := destRoot.Chmod(tmpRel, 0o644); chmodErr != nil {
-		return nil, fmt.Errorf("chmod imported asset: %w", chmodErr)
-	}
-
-	if existing, statErr := destRoot.Lstat(relDestCheck); statErr == nil {
-		if existing.IsDir() {
-			return nil, fmt.Errorf("destination %q is a directory", dest)
-		}
-		if existing.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
-		}
-		if !overwrite {
-			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-		}
-		overwritten = true
-	} else if !os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("re-check destination %q: %w", dest, statErr)
-	}
-
-	if !overwrite {
-		// Use destRoot.Link for kernel-atomic, fd-confined creation without clobbering.
-		if linkErr := destRoot.Link(tmpRel, relDestCheck); linkErr != nil {
-			if errors.Is(linkErr, os.ErrExist) {
-				return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-			}
-			return nil, fmt.Errorf("finalize imported asset %q: %w", dest, linkErr)
-		}
-		// Keep renamed=false so deferred destRoot.Remove(tmpRel) removes the temporary hardlink.
-	} else {
-		if renameErr := destRoot.Rename(tmpRel, relDestCheck); renameErr != nil {
-			return nil, fmt.Errorf("finalize imported asset %q: %w", dest, renameErr)
-		}
-		renamed = true
+	written, overwritten, err := atomicCopyToPinnedDir(parentRoot, pinnedCopySpec{
+		destBaseName:  destBaseName,
+		destLabel:     dest,
+		destKind:      "destination",
+		sourceLabel:   source,
+		sourceKind:    "inbox source",
+		assetKind:     "imported asset",
+		tmpPrefix:     ".import-asset-",
+		maxBytesField: "max_import_bytes",
+		maxBytes:      maxBytes,
+		overwrite:     overwrite,
+	}, srcFile)
+	if err != nil {
+		return nil, err
 	}
 
 	finalDest := filepath.Join(repoRoot, relDestCheck)

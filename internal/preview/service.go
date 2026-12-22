@@ -235,7 +235,8 @@ func (s *Service) HTTPHandler() http.Handler {
 			http.Error(w, "forbidden: invalid preview signature", http.StatusForbidden)
 			return
 		}
-		if s.nowFn().UTC().Unix() > expUnix {
+		//Why: Match standard exclusive expiry semantics so links expire at now >= exp.
+		if s.nowFn().UTC().Unix() >= expUnix {
 			http.Error(w, "preview link expired", http.StatusGone)
 			return
 		}

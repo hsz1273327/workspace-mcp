@@ -66,11 +66,14 @@ func classifyEvidenceSource(evidence string) string {
 	return EvidenceSourceControlPlane
 }
 
-// ParseIssueCheckpoints extracts standardized checkpoint items from an Issue body.
+// ParseIssueCheckpoints extracts standardized checkpoint items strictly from the
+// bounded checkpoint section of an Issue body.
 func ParseIssueCheckpoints(body string) []WorkflowCheckpointState {
+	lines := strings.Split(body, "\n")
+	start, end, _ := locateCheckpointSectionLines(lines)
 	var items []WorkflowCheckpointState
 	idx := 0
-	for _, rawLine := range strings.Split(body, "\n") {
+	for _, rawLine := range lines[start:end] {
 		line := strings.TrimSpace(rawLine)
 		m := checkpointLineRe.FindStringSubmatch(line)
 		if m == nil {
@@ -136,8 +139,12 @@ func EvaluateWorkflowGateWithVerifier(issueNumber int, body string, requireVerif
 				if requireVerified {
 					res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (external evidence rejected under require_verified_evidence)", cp.Index, cp.Kind, cp.Text))
 				}
-			} else if requireVerified && isVerified != nil && !isVerified(cp.Kind, cp.Evidence) {
-				res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (evidence %q not verified by control plane)", cp.Index, cp.Kind, cp.Text, cp.Evidence))
+			} else if requireVerified {
+				//Why: Fail closed when requireVerified is true and no server-side verifier
+				// callback is supplied so forged non-external evidence strings cannot pass.
+				if isVerified == nil || !isVerified(cp.Kind, cp.Evidence) {
+					res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (evidence %q not verified by control plane)", cp.Index, cp.Kind, cp.Text, cp.Evidence))
+				}
 			}
 		}
 	}
@@ -325,12 +332,13 @@ func ApplyCheckpointUpdate(body string, itemIndex int, itemMatch, verifiedEviden
 	}
 	verifiedEvidence = cleanEvidence
 	lines := strings.Split(body, "\n")
+	start, end, _ := locateCheckpointSectionLines(lines)
 	curIdx := 0
 	matchedLine := -1
 	var matchedState WorkflowCheckpointState
 
-	for i, rawLine := range lines {
-		trimmed := strings.TrimSpace(rawLine)
+	for i := start; i < end; i++ {
+		trimmed := strings.TrimSpace(lines[i])
 		m := checkpointLineRe.FindStringSubmatch(trimmed)
 		if m == nil {
 			continue
@@ -510,6 +518,7 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 
 	case "test":
 		// Require a real completed start_bg shell task for this project (excluding clone/devcontainer/subagent/review tasks).
+		//Why: Also require the command to invoke a recognized test/lint/check runner so trivial commands like "echo ok" cannot forge [test] evidence.
 		tasks := m.ListBG()
 		for _, t := range tasks {
 			if t.Kind != BGTaskKindShell {
@@ -519,6 +528,9 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 				continue
 			}
 			if evID != "" && t.ID != evID {
+				continue
+			}
+			if !isRecognizedTestCommand(t.Command) {
 				continue
 			}
 			if t.Status == BGStatusCompleted && t.ExitCode == 0 {
@@ -535,13 +547,29 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
 			return "", "", err
 		}
-		cmdEnv := security.SetEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
+		cmdEnv := security.SetEnvPairs(security.StripAmbientGitRepoEnv(m.output.FilterEnv(os.Environ())), security.SafeGitEnvPairs())
 		staged, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 		if err != nil {
 			return "", "", fmt.Errorf("inspect staged files for docs check: %w", err)
 		}
-		tmpPolicy := m.controlPolicy.gitCommitPolicy
-		tmpPolicy.Enabled = true
+		//Why: Resolve per-project overrides before clearing branch gates so Projects[...]
+		// cannot re-enable AllowedBranchPrefixes/EnforceDocBranchOnly or disable docs checks
+		// via Enabled=false on the staged path, while preserving project-specific doc rules.
+		eff := resolveEffectiveGitCommitPolicy(m.controlPolicy.gitCommitPolicy, project)
+		reqParity := eff.requireBilingualParity
+		chkLinks := eff.checkBilingualLinks
+		enforceDocOnly := false
+		tmpPolicy := GitCommitPolicy{
+			Enabled:                true,
+			RequireBilingualParity: &reqParity,
+			CheckBilingualLinks:    &chkLinks,
+			EnforceDocBranchOnly:   &enforceDocOnly,
+			AllowedBranchPrefixes:  nil,
+			PublicSurfaceGlobs:     append([]string(nil), eff.publicSurfaceGlobs...),
+			DocGlobs:               append([]string(nil), eff.docGlobs...),
+			DocsReviewedTrailer:    eff.docsReviewedTrailer,
+			Projects:               nil,
+		}
 		if len(staged) > 0 {
 			if err := m.evaluateGitCommitPolicyWithOverride(ctx, repoRoot, resolvedDir, project, []string{"commit", "-m", "docs check"}, cmdEnv, tmpPolicy); err != nil {
 				return "", "", err
@@ -552,15 +580,39 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			if modErr != nil {
 				return "", "", fmt.Errorf("inspect modified files for docs check: %w", modErr)
 			}
+			fromHead := false
 			if len(files) == 0 {
 				var headErr error
 				files, headErr = gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
 				if headErr != nil {
 					return "", "", fmt.Errorf("inspect HEAD files for docs check: %w", headErr)
 				}
+				fromHead = true
 			}
 			if len(files) > 0 {
-				if err := checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project); err != nil {
+				var docsErr error
+				if fromHead {
+					//Why: When verifying docs evidence against HEAD, read blobs and sibling existence
+					// from the HEAD tree rather than the working tree so untracked siblings cannot
+					// mask missing bilingual pairs or broken links in the committed tree.
+					docsErr = checkBilingualDocsOnRef(ctx, repoRoot, resolvedDir, cmdEnv, "HEAD", files, tmpPolicy, project)
+				} else {
+					docsErr = checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project)
+				}
+				if docsErr != nil {
+					return "", "", docsErr
+				}
+				//Why: Enforce public-surface doc-alignment on unstaged and HEAD file sets
+				// identically to the staged path so callers cannot bypass docs_reviewed_trailer
+				// or doc_globs checks simply by leaving changes unstaged or already committed.
+				eff := resolveEffectiveGitCommitPolicy(tmpPolicy, project)
+				var loadMsg func() (string, error)
+				if fromHead {
+					loadMsg = func() (string, error) {
+						return readReusedCommitMessage(ctx, repoRoot, resolvedDir, cmdEnv, "HEAD")
+					}
+				}
+				if err := checkPublicSurfaceDocAlignment(files, eff, loadMsg); err != nil {
 					return "", "", err
 				}
 			}

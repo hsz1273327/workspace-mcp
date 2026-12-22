@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +25,7 @@ const (
 	builtinTokenBytes            = 32
 	builtinCSRFCookieName        = "workspace_mcp_oauth_csrf"
 	builtinMaxFormBytes          = 16 * 1024
+	builtinMaxStateFileBytes     = 4 << 20
 	builtinMaxCodes              = 128
 	builtinMaxRefresh            = 64
 	builtinMaxRateLimitIPs       = 1024
@@ -114,7 +113,8 @@ type refreshTokenRecord struct {
 }
 
 type persistedOAuthState struct {
-	RefreshTokens map[string]refreshTokenRecord `json:"refresh_tokens"`
+	RefreshTokens        map[string]refreshTokenRecord `json:"refresh_tokens"`
+	RevokedDashboardJTIs map[string]int64              `json:"revoked_dashboard_jtis,omitempty"`
 }
 
 type builtinAuthServerMetadata struct {
@@ -177,6 +177,8 @@ type BuiltinOAuthServer struct {
 	failedLogins       map[string][]time.Time        // keyed by client IP
 	globalFailedLogins []time.Time                   // global failed login timestamps across all IPs
 	failedTokenReqs    map[string][]time.Time        // keyed by client IP for /oauth/token failures
+	globalVerifySem    chan struct{}                 // bounds concurrent password hashing under global rate limit
+	verifyPasswordFn   func(password, configured string) bool
 
 	dashboardMu          sync.Mutex
 	revokedDashboardJTIs map[string]int64 // dashboard session jti -> exp unix timestamp
@@ -317,6 +319,7 @@ func NewBuiltinOAuthServer(opts BuiltinOAuthOptions) (*BuiltinOAuthServer, error
 		refreshTokens:    make(map[string]refreshTokenRecord),
 		failedLogins:     make(map[string][]time.Time),
 		failedTokenReqs:  make(map[string][]time.Time),
+		globalVerifySem:  make(chan struct{}, 1),
 
 		revokedDashboardJTIs: make(map[string]int64),
 	}
@@ -407,79 +410,6 @@ func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 		)
 		next.ServeHTTP(w, r.WithContext(WithBearerAuthenticated(WithOAuthClientID(r.Context(), claims.ClientID))))
 	})
-}
-
-func (s *BuiltinOAuthServer) loadStateFile() error {
-	raw, err := os.ReadFile(s.stateFile)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil
-	}
-	var st persistedOAuthState
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return err
-	}
-	now := s.nowFunc()
-	for h, rec := range st.RefreshTokens {
-		if now.Before(rec.ExpiresAt) {
-			s.refreshTokens[h] = rec
-		}
-	}
-	return nil
-}
-
-func (s *BuiltinOAuthServer) saveStateFileLocked() error {
-	if s.stateFile == "" {
-		return nil
-	}
-	dir := filepath.Dir(s.stateFile)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(persistedOAuthState{RefreshTokens: s.refreshTokens}, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".oauth-state-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	//Why: Sync the temp file before closing and renaming so a sudden crash or power loss
-	// cannot persist an empty/truncated OAuth state file that would fail-closed on restart.
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, s.stateFile); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if df, derr := os.Open(dir); derr == nil {
-		_ = df.Sync()
-		_ = df.Close()
-	}
-	return nil
 }
 
 func (s *BuiltinOAuthServer) clientIP(r *http.Request) string {

@@ -180,6 +180,12 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	if strings.TrimSpace(outboxDir) == "" {
 		return nil, errors.New("assets outbox is not configured")
 	}
+	if strings.HasSuffix(source, " ") {
+		return nil, fmt.Errorf("invalid source path %q: trailing space is not permitted", source)
+	}
+	if strings.HasSuffix(dest, " ") {
+		return nil, fmt.Errorf("invalid destination path %q: trailing space is not permitted", dest)
+	}
 	trimmedSrc := strings.TrimSpace(source)
 	if trimmedSrc == "" || trimmedSrc == "." {
 		return nil, errors.New("source path cannot be empty")
@@ -192,18 +198,16 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	if cleanedDest == "" || cleanedDest == "." || cleanedDest == ".." {
 		return nil, errors.New("destination path cannot be empty")
 	}
-	for _, seg := range strings.Split(cleanedDest, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return nil, fmt.Errorf("invalid destination path %q", dest)
-		}
-		if strings.HasPrefix(seg, ".") {
-			return nil, fmt.Errorf("destination %q must not contain hidden dot-prefixed segments", dest)
-		}
+	if hasHiddenPathSegment(cleanedDest) {
+		return nil, fmt.Errorf("destination %q must not contain hidden dot-prefixed segments", dest)
+	}
+	if err := validateAssetRelPath(cleanedDest, true); err != nil {
+		return nil, fmt.Errorf("invalid destination path %q: %w", dest, err)
 	}
 	parentRel := path.Dir(cleanedDest)
 	baseName := path.Base(cleanedDest)
-	if baseName == "" || baseName == "." || baseName == ".." || strings.ContainsAny(baseName, "/\\") {
-		return nil, fmt.Errorf("invalid destination filename in %q", dest)
+	if err := validateAssetRelPath(baseName, true); err != nil {
+		return nil, fmt.Errorf("invalid destination filename in %q: %w", dest, err)
 	}
 	if isPartialSyncFile(baseName) {
 		return nil, fmt.Errorf("destination %q must not use the reserved .partial sync suffix", dest)
@@ -239,6 +243,9 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 			return nil, fmt.Errorf("source %q must not reference hidden dot-prefixed paths (such as .git or .env)", source)
 		}
 	}
+	if err := validateAssetRelPath(filepath.ToSlash(relSrc), true); err != nil {
+		return nil, fmt.Errorf("invalid source path %q: %w", source, err)
+	}
 	if srcStat.Size() > maxBytes {
 		return nil, fmt.Errorf("workspace source %q (%d bytes) exceeds max_export_bytes (%d)", source, srcStat.Size(), maxBytes)
 	}
@@ -259,92 +266,51 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	if relErr != nil || relDestCheck == "." || relDestCheck == ".." || strings.HasPrefix(relDestCheck, ".."+string(filepath.Separator)) {
 		return nil, fmt.Errorf("destination %q is outside outbox root", dest)
 	}
+	//Why: Re-validate the post-symlink-resolution destination path so a symlinked parent
+	// directory inside outbox (e.g. reports -> .git or reports -> .hidden) cannot bypass
+	// the hidden/dot-segment and .git metadata checks applied to the raw dest string.
+	relDestSlash := filepath.ToSlash(relDestCheck)
+	if containsGitMetadataSegment(relDestSlash) || hasHiddenPathSegment(relDestSlash) {
+		return nil, fmt.Errorf("destination %q resolves to hidden or .git metadata path", dest)
+	}
+	if err := validateAssetRelPath(relDestSlash, true); err != nil {
+		return nil, fmt.Errorf("resolved destination %q is invalid: %w", dest, err)
+	}
 	relParentDir := filepath.Dir(relDestCheck)
+	destBaseName := filepath.Base(relDestCheck)
 
 	if mkErr := os.MkdirAll(outboxGuard.Root(), 0o755); mkErr != nil {
 		return nil, fmt.Errorf("ensure outbox root directory: %w", mkErr)
 	}
-	destRoot, err := os.OpenRoot(outboxGuard.Root())
+	//Why: Pin outbox root via OpenSafeOSRoot (O_NOFOLLOW + inode verification) to close symlink-swap TOCTOU.
+	destRoot, err := security.OpenSafeOSRoot(outboxGuard.Root())
 	if err != nil {
 		return nil, fmt.Errorf("open outbox root for %q: %w", dest, err)
 	}
 	defer func() { _ = destRoot.Close() }()
 
-	overwritten := false
-	if existing, statErr := destRoot.Lstat(relDestCheck); statErr == nil {
-		if existing.IsDir() {
-			return nil, fmt.Errorf("destination %q is a directory", dest)
-		}
-		if existing.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
-		}
-		if !overwrite {
-			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-		}
-		overwritten = true
-	} else if !os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("check outbox destination %q: %w", dest, statErr)
-	}
-
-	if relParentDir != "." && relParentDir != "" {
-		if mkErr := destRoot.MkdirAll(relParentDir, 0o755); mkErr != nil {
-			return nil, fmt.Errorf("create outbox destination directory for %q: %w", dest, mkErr)
-		}
-	}
-
-	tmpFile, tmpRel, err := createRootTempFile(destRoot, relParentDir, ".export-asset-")
+	//Why: Pin the final parent directory segment-by-segment without following in-root symlinks
+	// so a concurrent swap of an intermediate directory cannot redirect writes into hidden or unrelated paths.
+	parentRoot, closeParent, err := openOrCreateNoSymlinkParentRoot(destRoot, relParentDir)
 	if err != nil {
-		return nil, fmt.Errorf("create temp file for %q: %w", dest, err)
+		return nil, fmt.Errorf("open outbox destination directory for %q: %w", dest, err)
 	}
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = destRoot.Remove(tmpRel)
-		}
-	}()
+	defer closeParent()
 
-	written, copyErr := io.Copy(tmpFile, io.LimitReader(srcFile, maxBytes+1))
-	closeErr := tmpFile.Close()
-	if copyErr != nil {
-		return nil, fmt.Errorf("copy workspace source %q: %w", source, copyErr)
-	}
-	if closeErr != nil {
-		return nil, fmt.Errorf("close temp file: %w", closeErr)
-	}
-	if written > maxBytes {
-		return nil, fmt.Errorf("workspace source %q exceeds max_export_bytes (%d)", source, maxBytes)
-	}
-	if chmodErr := destRoot.Chmod(tmpRel, 0o644); chmodErr != nil {
-		return nil, fmt.Errorf("chmod exported asset: %w", chmodErr)
-	}
-
-	if existing, statErr := destRoot.Lstat(relDestCheck); statErr == nil {
-		if existing.IsDir() {
-			return nil, fmt.Errorf("destination %q is a directory", dest)
-		}
-		if existing.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("destination %q is a symlink; refusing to overwrite", dest)
-		}
-		if !overwrite {
-			return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-		}
-		overwritten = true
-	} else if !os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("re-check outbox destination %q: %w", dest, statErr)
-	}
-
-	if !overwrite {
-		if linkErr := destRoot.Link(tmpRel, relDestCheck); linkErr != nil {
-			if errors.Is(linkErr, os.ErrExist) {
-				return nil, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", dest)
-			}
-			return nil, fmt.Errorf("finalize exported asset %q: %w", dest, linkErr)
-		}
-	} else {
-		if renameErr := destRoot.Rename(tmpRel, relDestCheck); renameErr != nil {
-			return nil, fmt.Errorf("finalize exported asset %q: %w", dest, renameErr)
-		}
-		renamed = true
+	written, overwritten, err := atomicCopyToPinnedDir(parentRoot, pinnedCopySpec{
+		destBaseName:  destBaseName,
+		destLabel:     dest,
+		destKind:      "outbox destination",
+		sourceLabel:   source,
+		sourceKind:    "workspace source",
+		assetKind:     "exported asset",
+		tmpPrefix:     ".export-asset-",
+		maxBytesField: "max_export_bytes",
+		maxBytes:      maxBytes,
+		overwrite:     overwrite,
+	}, srcFile)
+	if err != nil {
+		return nil, err
 	}
 
 	finalDest := filepath.Join(outboxGuard.Root(), relDestCheck)
@@ -404,4 +370,162 @@ func splitOutboxVirtualPath(raw string) (rel string, isOutbox bool) {
 		return strings.TrimPrefix(slash, prefix), true
 	}
 	return "", false
+}
+
+// openOrCreateNoSymlinkParentRoot walks relParentDir segment-by-segment beneath root,
+// creating missing directories while rejecting any intermediate symlink or non-directory.
+// It returns a pinned *os.Root for the final parent directory and a cleanup function.
+func openOrCreateNoSymlinkParentRoot(root *os.Root, relParentDir string) (*os.Root, func(), error) {
+	cleaned := filepath.Clean(relParentDir)
+	if cleaned == "." || cleaned == "" {
+		return root, func() {}, nil
+	}
+	segments := strings.Split(filepath.ToSlash(cleaned), "/")
+	cur := root
+	closeCur := func() {}
+	for _, seg := range segments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			closeCur()
+			return nil, nil, fmt.Errorf("invalid parent directory segment %q", seg)
+		}
+		info, err := cur.Lstat(seg)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				closeCur()
+				return nil, nil, err
+			}
+			if mkErr := cur.Mkdir(seg, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				closeCur()
+				return nil, nil, mkErr
+			}
+			info, err = cur.Lstat(seg)
+			if err != nil {
+				closeCur()
+				return nil, nil, err
+			}
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			closeCur()
+			return nil, nil, fmt.Errorf("parent directory %q is a symlink; refusing to follow", seg)
+		}
+		if !info.IsDir() {
+			closeCur()
+			return nil, nil, fmt.Errorf("parent path %q is not a directory", seg)
+		}
+		//Why: os.Root.OpenRoot follows in-root symlinks; verifying Lstat(seg) against
+		// next.Stat(".") via os.SameFile closes the concurrent symlink-swap TOCTOU window.
+		next, err := cur.OpenRoot(seg)
+		if err != nil {
+			closeCur()
+			return nil, nil, err
+		}
+		openedInfo, err := next.Stat(".")
+		if err != nil || !os.SameFile(info, openedInfo) {
+			_ = next.Close()
+			closeCur()
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, fmt.Errorf("parent directory %q changed concurrently (possible symlink swap)", seg)
+		}
+		closeCur()
+		cur = next
+		closeCur = func() { _ = cur.Close() }
+	}
+	return cur, closeCur, nil
+}
+
+type pinnedCopySpec struct {
+	destBaseName  string
+	destLabel     string
+	destKind      string
+	sourceLabel   string
+	sourceKind    string
+	assetKind     string
+	tmpPrefix     string
+	maxBytesField string
+	maxBytes      int64
+	overwrite     bool
+}
+
+// atomicCopyToPinnedDir streams src into a temporary file inside a handle-pinned parent
+// directory (enforcing maxBytes) and atomically publishes it via Link (overwrite=false)
+// or Rename (overwrite=true) while refusing directories and symlinks at destBaseName.
+func atomicCopyToPinnedDir(parentRoot *os.Root, spec pinnedCopySpec, src io.Reader) (int64, bool, error) {
+	overwritten, err := checkPinnedDestSlot(parentRoot, spec.destBaseName, spec.destLabel, "check "+spec.destKind, spec.overwrite)
+	if err != nil {
+		return 0, false, err
+	}
+
+	tmpFile, tmpRel, err := createRootTempFile(parentRoot, ".", spec.tmpPrefix)
+	if err != nil {
+		return 0, false, fmt.Errorf("create temp file for %q: %w", spec.destLabel, err)
+	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = parentRoot.Remove(tmpRel)
+		}
+	}()
+
+	written, copyErr := io.Copy(tmpFile, io.LimitReader(src, spec.maxBytes+1))
+	closeErr := tmpFile.Close()
+	if copyErr != nil {
+		return 0, false, fmt.Errorf("copy %s %q: %w", spec.sourceKind, spec.sourceLabel, copyErr)
+	}
+	if closeErr != nil {
+		return 0, false, fmt.Errorf("close temp file: %w", closeErr)
+	}
+	if written > spec.maxBytes {
+		return 0, false, fmt.Errorf("%s %q exceeds %s (%d)", spec.sourceKind, spec.sourceLabel, spec.maxBytesField, spec.maxBytes)
+	}
+	if chmodErr := parentRoot.Chmod(tmpRel, 0o644); chmodErr != nil {
+		return 0, false, fmt.Errorf("chmod %s: %w", spec.assetKind, chmodErr)
+	}
+
+	rechecked, err := checkPinnedDestSlot(parentRoot, spec.destBaseName, spec.destLabel, "re-check "+spec.destKind, spec.overwrite)
+	if err != nil {
+		return 0, false, err
+	}
+	overwritten = overwritten || rechecked
+
+	if !spec.overwrite {
+		// Use parentRoot.Link for kernel-atomic, fd-confined creation without clobbering.
+		if linkErr := parentRoot.Link(tmpRel, spec.destBaseName); linkErr != nil {
+			if errors.Is(linkErr, os.ErrExist) {
+				return 0, false, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", spec.destLabel)
+			}
+			return 0, false, fmt.Errorf("finalize %s %q: %w", spec.assetKind, spec.destLabel, linkErr)
+		}
+		// Keep renamed=false so deferred parentRoot.Remove(tmpRel) removes the temporary hardlink.
+	} else {
+		if renameErr := parentRoot.Rename(tmpRel, spec.destBaseName); renameErr != nil {
+			return 0, false, fmt.Errorf("finalize %s %q: %w", spec.assetKind, spec.destLabel, renameErr)
+		}
+		renamed = true
+	}
+	return written, overwritten, nil
+}
+
+func checkPinnedDestSlot(parentRoot *os.Root, destBaseName, destLabel, opLabel string, overwrite bool) (bool, error) {
+	existing, statErr := parentRoot.Lstat(destBaseName)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%s %q: %w", opLabel, destLabel, statErr)
+	}
+	if existing.IsDir() {
+		return false, fmt.Errorf("destination %q is a directory", destLabel)
+	}
+	if existing.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("destination %q is a symlink; refusing to overwrite", destLabel)
+	}
+	if !overwrite {
+		return false, fmt.Errorf("destination %q already exists (set overwrite=true to replace)", destLabel)
+	}
+	return true, nil
 }

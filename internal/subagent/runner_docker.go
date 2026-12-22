@@ -3,10 +3,12 @@ package subagent
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // dockerSecurityArgs builds the mandatory capability-drop, no-new-privileges,
@@ -80,7 +83,7 @@ func (e *Engine) prepareDockerCommand(
 		cancel := func() {
 			cancelOnce.Do(func() {
 				reaped.DoIfNotReaped(func() {
-					procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+					procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, reaped.SafePostReapKill())
 				})
 				e.forceRemoveDockerContainer(reviewContainer, baseEnv)
 			})
@@ -135,7 +138,7 @@ func (e *Engine) prepareDockerCommand(
 		cancel := func() {
 			cancelOnce.Do(func() {
 				reaped.DoIfNotReaped(func() {
-					procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+					procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, reaped.SafePostReapKill())
 				})
 				e.forceRemoveDockerContainer(scopedContainer, baseEnv)
 			})
@@ -203,7 +206,7 @@ func (e *Engine) prepareDockerCommand(
 	cancel := func() {
 		cancelOnce.Do(func() {
 			reaped.DoIfNotReaped(func() {
-				procutil.KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+				procutil.KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, reaped.SafePostReapKill())
 			})
 			e.killDockerRun(dispatchContainer, pidFile, runID, baseEnv)
 		})
@@ -245,8 +248,12 @@ if [ -n "$pid_file" ]; then
 fi
 kill_tagged() {
   sig="$1"
+  #Why: Verify /proc/$pid/environ still carries WORKSPACE_MCP_RUN_ID=$tag before raw
+  # PID/PGID signaling so a recycled PID in a shared per-repo container is never killed.
   if [ -n "$pid" ]; then
-    kill -"$sig" -- -"$pid" "$pid" 2>/dev/null || true
+    if [ -z "$tag" ] || tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -Fxq "WORKSPACE_MCP_RUN_ID=$tag"; then
+      kill -"$sig" -- -"$pid" "$pid" 2>/dev/null || true
+    fi
   fi
   if [ -n "$tag" ]; then
     for p in /proc/[0-9]*; do
@@ -313,9 +320,9 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 	}
 
 	// Remove any stopped/stale container with the same name before launching cleanly.
-	rmCmd := exec.CommandContext(ctx, e.dockerBinary, "rm", "-f", containerName)
+	rmCmd := exec.Command(e.dockerBinary, "rm", "-f", containerName)
 	rmCmd.Env = baseEnv
-	_ = rmCmd.Run()
+	_ = procutil.RunWithContext(ctx, rmCmd)
 
 	runArgs := []string{
 		"run", "-d",
@@ -349,16 +356,19 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 		"-c", "while true; do sleep 3600; done",
 	)
 
-	runCmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
+	//Why: procutil.RunWithContext tears down the full process group and bounds pipe draining via WaitDelay.
+	runCmd := exec.Command(e.dockerBinary, runArgs...)
 	runCmd.Env = runEnv
-	if out, err := runCmd.CombinedOutput(); err != nil {
+	var outBuf strings.Builder
+	runCmd.Stdout, runCmd.Stderr = &outBuf, &outBuf
+	if err := procutil.RunWithContext(ctx, runCmd); err != nil {
 		// Best-effort cleanup in case docker daemon created the container before ctx cancellation/error.
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cleanCmd := exec.CommandContext(cleanCtx, e.dockerBinary, "rm", "-f", containerName)
+		cleanCmd := exec.Command(e.dockerBinary, "rm", "-f", containerName)
 		cleanCmd.Env = baseEnv
-		_ = cleanCmd.Run()
+		_ = procutil.RunWithContext(cleanCtx, cleanCmd)
 		cleanCancel()
-		return fmt.Errorf("start subagent docker container %q: %w: %s", containerName, err, e.RedactString(strings.TrimSpace(string(out))))
+		return fmt.Errorf("start subagent docker container %q: %w: %s", containerName, err, e.RedactString(strings.TrimSpace(outBuf.String())))
 	}
 
 	e.mu.Lock()
@@ -540,6 +550,9 @@ func buildScopedDockerRepoMountsWithDenied(repoRoot string, writableGlobs, denie
 		for _, d := range rwDirs {
 			args = append(args, "-v", d+":"+d+":rw")
 		}
+		for _, p := range collectNestedProtectedDockerOverlays(cleanRoot, rwDirs, writableGlobs, deniedGlobs) {
+			args = appendRO(args, p)
+		}
 		for _, dp := range deniedOverlays {
 			args = appendRO(args, dp)
 		}
@@ -556,10 +569,66 @@ func buildScopedDockerRepoMountsWithDenied(repoRoot string, writableGlobs, denie
 			args = appendRO(args, p)
 		}
 	}
+	for _, p := range collectNestedProtectedDockerOverlays(cleanRoot, []string{cleanRoot}, writableGlobs, deniedGlobs) {
+		args = appendRO(args, p)
+	}
 	for _, dp := range deniedOverlays {
 		args = appendRO(args, dp)
 	}
 	return args
+}
+
+// collectNestedProtectedDockerOverlays walks each writable mount root beneath cleanRoot
+// (without following symlinks) and returns deterministic paths for any nested .git
+// entries (directories or submodule/worktree files) and non-writable protected dependency
+// directories so Docker bind-mount overlays prevent writes even inside writable subtrees.
+func collectNestedProtectedDockerOverlays(cleanRoot string, searchRoots, writableGlobs, deniedGlobs []string) []string {
+	var overlays []string
+	seen := make(map[string]struct{})
+	for _, base := range searchRoots {
+		cleanBase := filepath.Clean(base)
+		_ = filepath.WalkDir(cleanBase, func(entryPath string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if filepath.Clean(entryPath) == cleanRoot {
+				return nil
+			}
+			//Why: Never descend into symlinks when discovering nested protected overlays.
+			if d.Type()&fs.ModeSymlink != 0 {
+				return nil
+			}
+			name := security.NormalizePathSegment(d.Name())
+			if strings.EqualFold(name, ".git") {
+				cp := filepath.Clean(entryPath)
+				if _, ok := seen[cp]; !ok {
+					seen[cp] = struct{}{}
+					overlays = append(overlays, cp)
+				}
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() && (name == "node_modules" || name == "vendor" || name == ".venv") {
+				rel, relErr := filepath.Rel(cleanRoot, entryPath)
+				if relErr == nil {
+					relSlash := filepath.ToSlash(rel)
+					if !matchesRoleAnyGlob(relSlash, writableGlobs) || matchesRoleAnyGlob(relSlash, deniedGlobs) {
+						cp := filepath.Clean(entryPath)
+						if _, ok := seen[cp]; !ok {
+							seen[cp] = struct{}{}
+							overlays = append(overlays, cp)
+						}
+						return filepath.SkipDir
+					}
+				}
+			}
+			return nil
+		})
+	}
+	sort.Strings(overlays)
+	return overlays
 }
 
 // appendDockerEnv passes only `-e NAME` in Docker CLI arguments and supplies `NAME=VALUE`

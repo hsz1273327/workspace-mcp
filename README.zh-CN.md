@@ -35,6 +35,7 @@
 │   ├── mcp/                        # MCP Streamable HTTP 协议层、Host 白名单与 OAuth 端点
 │   ├── notify/                     # 可选 SMTP 邮件与 HTTP Webhook（HMAC-SHA256）完成通知器及 MultiNotifier
 │   ├── preview/                    # 可插拔 Redis/Valkey RESP2 存储与 HMAC 签名短期预览 HTTP 处理器
+│   ├── procutil/                   # 零内部依赖的进程组、环境标签孤儿清理、退出码与 ReapGuard 原语
 │   ├── runtime/                    # Direct / DevContainer 执行器、路由、生命周期控制、孤儿与空闲回收
 │   ├── security/                   # 内置 OAuth 2.0 授权服务器、第三方 JWT/不透明 Token 验签、CF Access、路径/别名守卫与输出清洗
 │   ├── subagent/                   # 外挂 pi 子代理引擎（docker/direct）、独立 git worktree 审查与 JSONL 结构化摘要解析

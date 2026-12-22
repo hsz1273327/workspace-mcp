@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -35,7 +36,10 @@ func (s *BuiltinOAuthServer) VerifyDashboardLogin(r *http.Request, clientID, pas
 
 	cid := strings.TrimSpace(clientID)
 	client := s.findClient(cid)
-	passOK := verifyPassword(password, s.adminPassword)
+	busyLimited, passOK := s.verifyAdminPasswordWithGlobalLimit(password, globalLimited)
+	if busyLimited {
+		return true, false
+	}
 	if client == nil || !passOK {
 		if globalLimited {
 			return true, false
@@ -77,7 +81,7 @@ func (s *BuiltinOAuthServer) IssueDashboardCSRFCookieWithTTL(w http.ResponseWrit
 // EnsureDashboardCSRFCookieWithTTL reuses a valid existing dashboard CSRF cookie token on r
 // (refreshing its TTL on w) or mints a fresh token when absent/malformed.
 //
-//Why: Rotating the CSRF cookie on every GET /tasks invalidates logout forms in other open
+// Why: Rotating the CSRF cookie on every GET /tasks invalidates logout forms in other open
 // dashboard tabs; reusing a valid 48-hex-char token preserves multi-tab logout while still
 // refreshing the cookie TTL to match the dashboard session lifetime.
 func (s *BuiltinOAuthServer) EnsureDashboardCSRFCookieWithTTL(w http.ResponseWriter, r *http.Request, cookiePath string, ttl time.Duration) (string, error) {
@@ -177,13 +181,20 @@ func (s *BuiltinOAuthServer) RevokeDashboardSessionCookie(r *http.Request) {
 	if claims.Exp <= now {
 		return
 	}
+	//Why: Acquire s.mu before s.dashboardMu (matching saveStateFileLocked's lock order)
+	// so we can persist dashboard logout revocations to state_file without risking deadlock.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.dashboardMu.Lock()
-	defer s.dashboardMu.Unlock()
 	if s.revokedDashboardJTIs == nil {
 		s.revokedDashboardJTIs = make(map[string]int64)
 	}
 	s.pruneRevokedDashboardJTIsLocked(now)
 	s.revokedDashboardJTIs[claims.JTI] = claims.Exp
+	s.dashboardMu.Unlock()
+	if err := s.saveStateFileLocked(); err != nil {
+		slog.Warn("failed to persist revoked dashboard session", "error", err)
+	}
 }
 
 // parseDashboardSessionCookie verifies the cookie signature and claims without consulting
@@ -212,7 +223,9 @@ func (s *BuiltinOAuthServer) parseDashboardSessionCookie(r *http.Request) (dashb
 	if strings.TrimSpace(claims.JTI) == "" {
 		return dashboardSessionClaims{}, false
 	}
-	if s.nowFunc().Unix() > claims.Exp {
+	//Why: Match standard JWT exp exclusivity (expired at now >= exp) and stay aligned
+	// with pruneRevokedDashboardJTIsLocked (exp <= now) so revoked sessions cannot slip through at exp == now.
+	if s.nowFunc().Unix() >= claims.Exp {
 		return dashboardSessionClaims{}, false
 	}
 	if s.findClient(claims.ClientID) == nil {

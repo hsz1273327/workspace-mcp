@@ -39,6 +39,15 @@ type ExternalBGOptions struct {
 	RuntimeMode               runtime.Mode
 	Timeout                   time.Duration
 	AllowDuringScopedDispatch bool
+	// AllowDuringRepoWrite permits startup when the caller already holds the exclusive
+	// per-repo write lock (via BeginRepoWriteActivityWithHandoff) and transfers lock
+	// ownership to this background task's OnComplete callback (e.g. non-isolated live-tree review_code).
+	AllowDuringRepoWrite bool
+	// ReadOnly marks the background task as explicitly read-only (e.g. an isolated
+	// worktree code review backed by a downgraded non-exclusive repo read slot).
+	// Read-only background tasks do not block concurrent repo writes and are not
+	// rejected by concurrent repo writes at startup, while still blocking lifecycle & scoped dispatch.
+	ReadOnly bool
 	// Prepare builds the command and optional customCancel hook.
 	// Contract: if cmd was created with exec.CommandContext and the caller wants
 	// child-context cancellation bridged to customCancel via os/exec's cmd.Cancel,
@@ -48,7 +57,7 @@ type ExternalBGOptions struct {
 	Redact        func([]byte) []byte
 	RedactMaxLen  int
 	FormatSummary func([]byte) string
-	BeforeReap    func() // optional: invoked before cmd.Wait() in unpinned paths before kernel reap
+	BeforeReap    func() // optional: invoked before cmd.Wait() prior to kernel reap
 	OnReaped      func()
 	OnComplete    func(BGStatus)
 }
@@ -196,6 +205,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		RepoRoot:     repoRoot,
 		WorkDir:      opts.WorkDir,
 		CommandLabel: opts.CommandLabel,
+		ReadOnly:     opts.ReadOnly,
 		Timeout:      opts.Timeout,
 		ExtraCheckLocked: func() error {
 			if repoRoot == "" {
@@ -211,8 +221,16 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 			if !opts.AllowDuringScopedDispatch && m.activeScopedDispatch[repoRoot] > 0 {
 				return fmt.Errorf("cannot start background task for %q while a role-scoped subagent dispatch is active", projectLabel)
 			}
-			if err := m.activeRepoWriteErrorLocked(repoRoot, projectLabel); err != nil {
-				return err
+			//Why: Explicit ReadOnly background tasks (such as async review_code after
+			// downgradeToRead()) run in isolated read-only worktrees alongside repo writers;
+			// skipping activeRepoWriteErrorLocked prevents a queued writer that acquires the
+			// write semaphore right after downgradeToRead() from spuriously rejecting startup.
+			// Callers with AllowDuringRepoWrite already own the exclusive repo write lock and
+			// hand it off to this task's OnComplete, so they must not self-reject either.
+			if !opts.ReadOnly && !opts.AllowDuringRepoWrite {
+				if err := m.activeRepoWriteErrorLocked(repoRoot, projectLabel); err != nil {
+					return err
+				}
 			}
 			return nil
 		},

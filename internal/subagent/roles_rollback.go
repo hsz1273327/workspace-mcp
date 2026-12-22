@@ -1,17 +1,96 @@
 package subagent
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
+
+type rollbackTracker struct {
+	root                 *os.Root
+	audit                *WritePolicyAudit
+	writableGlobs        []string
+	deniedGlobs          []string
+	skippedOverlapDenied []string
+	violatedSet          map[string]struct{}
+	rolledBackSet        map[string]struct{}
+}
+
+func newRollbackTracker(root *os.Root, writableGlobs, deniedGlobs []string, policyViolation bool) *rollbackTracker {
+	return &rollbackTracker{
+		root:                 root,
+		audit:                &WritePolicyAudit{PolicyViolation: policyViolation},
+		writableGlobs:        writableGlobs,
+		deniedGlobs:          deniedGlobs,
+		skippedOverlapDenied: filterSyntheticGitDeniedGlobs(deniedGlobs),
+		violatedSet:          make(map[string]struct{}),
+		rolledBackSet:        make(map[string]struct{}),
+	}
+}
+
+func (t *rollbackTracker) recordViolation(rel string) {
+	t.audit.PolicyViolation = true
+	if _, dup := t.violatedSet[rel]; !dup {
+		t.violatedSet[rel] = struct{}{}
+		t.audit.ViolatedPaths = append(t.audit.ViolatedPaths, rel)
+	}
+}
+
+func (t *rollbackTracker) recordRollback(rel string) {
+	if _, dup := t.rolledBackSet[rel]; !dup {
+		t.rolledBackSet[rel] = struct{}{}
+		t.audit.RolledBackPaths = append(t.audit.RolledBackPaths, rel)
+	}
+}
+
+func (t *rollbackTracker) isPermitted(rel string) bool {
+	// Never permit edits to root or nested .git metadata (e.g. .git/config, sub/.git/config).
+	if hasGitMetadataSegment(rel) {
+		return false
+	}
+	if matchesRoleAnyGlob(rel, t.deniedGlobs) {
+		return false
+	}
+	if len(t.writableGlobs) == 0 {
+		return false
+	}
+	return matchesRoleAnyGlob(rel, t.writableGlobs)
+}
+
+func (t *rollbackTracker) isSkippedDirPermitted(rel string) bool {
+	//Why: Skipped dependency trees are tracked by whole-subtree digest rather than
+	// per-file snapshots. Fail closed whenever any non-synthetic denied glob overlaps
+	// the subtree so nested denied_paths (e.g. vendor/secret/**) cannot be bypassed.
+	if !t.isPermitted(rel) {
+		return false
+	}
+	if len(t.skippedOverlapDenied) > 0 && overlapsRoleAnyGlob(rel+"/**", t.skippedOverlapDenied) {
+		return false
+	}
+	return true
+}
+
+func (t *rollbackTracker) finalizeUnrestored(unrestoredSkipped map[string]struct{}) {
+	for _, rel := range t.audit.ViolatedPaths {
+		if _, forceUnrestored := unrestoredSkipped[rel]; forceUnrestored {
+			t.audit.UnrestoredPaths = append(t.audit.UnrestoredPaths, rel)
+		} else if _, ok := t.rolledBackSet[rel]; !ok {
+			t.audit.UnrestoredPaths = append(t.audit.UnrestoredPaths, rel)
+		}
+	}
+	sort.Strings(t.audit.AllowedChanges)
+	sort.Strings(t.audit.ViolatedPaths)
+	sort.Strings(t.audit.RolledBackPaths)
+	sort.Strings(t.audit.UnrestoredPaths)
+}
 
 // EnforceWritePolicy compares the post-run workspace against baseline snap, rolls back
 // any created/modified/deleted file outside writableGlobs or inside deniedGlobs, and
@@ -41,42 +120,34 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		return audit, fmt.Errorf("post-run workspace snapshot: %w", err)
 	}
 
-	root, err := os.OpenRoot(repoRoot)
+	//Why: Pin repoRoot via OpenSafeOSRoot (O_NOFOLLOW + inode verification) so symlink swaps cannot redirect rollback writes.
+	root, err := security.OpenSafeOSRoot(repoRoot)
 	if err != nil {
 		return nil, fmt.Errorf("open repo root for rollback: %w", err)
 	}
 	defer func() { _ = root.Close() }()
 
-	audit := &WritePolicyAudit{}
-	violatedSet := make(map[string]struct{})
-	rolledBackSet := make(map[string]struct{})
-	recordViolation := func(rel string) {
-		audit.PolicyViolation = true
-		if _, dup := violatedSet[rel]; !dup {
-			violatedSet[rel] = struct{}{}
-			audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
-		}
-	}
-	recordRollback := func(rel string) {
-		if _, dup := rolledBackSet[rel]; !dup {
-			rolledBackSet[rel] = struct{}{}
-			audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
-		}
-	}
-	isPermitted := func(rel string) bool {
-		// Never permit edits to root or nested .git metadata (e.g. .git/config, sub/.git/config).
-		if hasGitMetadataSegment(rel) {
-			return false
-		}
-		if matchesRoleAnyGlob(rel, deniedGlobs) {
-			return false
-		}
-		if len(writableGlobs) == 0 {
-			return false
-		}
-		return matchesRoleAnyGlob(rel, writableGlobs)
-	}
+	tr := newRollbackTracker(root, writableGlobs, deniedGlobs, false)
+	tr.rollbackSymlinksAndNonRegular(snap, after)
+	tr.rollbackRegularFiles(snap, after)
+	tr.rollbackNewSkippedDirs(snap, after)
+	tr.rollbackDirectories(snap, after)
+	tr.restoreDeletedSymlinks(snap, after)
+	unrestoredSkipped := tr.checkExistingSkippedDirs(snap, after)
+	tr.finalizeUnrestored(unrestoredSkipped)
 
+	if len(tr.audit.UnrestoredPaths) > 0 {
+		return tr.audit, fmt.Errorf(
+			"incomplete write-policy rollback: %d violated path(s) could not be restored (%s); rolled back: [%s]",
+			len(tr.audit.UnrestoredPaths),
+			strings.Join(tr.audit.UnrestoredPaths, ", "),
+			strings.Join(tr.audit.RolledBackPaths, ", "),
+		)
+	}
+	return tr.audit, nil
+}
+
+func (t *rollbackTracker) rollbackSymlinksAndNonRegular(snap, after *WorkspaceSnapshot) {
 	// 1. Check created or modified symlinks FIRST (unconditionally treated as policy violations).
 	// Removing planted symlinks before regular-file restoration ensures a subagent cannot
 	// delete a protected regular file by replacing it with a same-named symlink.
@@ -85,14 +156,15 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		if existed && origTarget == curTarget {
 			continue
 		}
-		recordViolation(rel)
-		if rmErr := root.Remove(rel); rmErr == nil {
+		t.recordViolation(rel)
+		if rmErr := t.root.Remove(rel); rmErr == nil {
 			if existed {
-				if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
-					recordRollback(rel)
+				//Why: Restore symlinks through the pinned os.Root instead of path-based os.Symlink.
+				if symErr := t.root.Symlink(origTarget, rel); symErr == nil {
+					t.recordRollback(rel)
 				}
 			} else {
-				recordRollback(rel)
+				t.recordRollback(rel)
 			}
 		}
 	}
@@ -104,31 +176,33 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	for rel, curMode := range after.other {
 		origMode, existed := snap.other[rel]
 		if !existed {
-			recordViolation(rel)
-			if rmErr := root.Remove(rel); rmErr == nil {
-				recordRollback(rel)
+			t.recordViolation(rel)
+			if rmErr := t.root.Remove(rel); rmErr == nil {
+				t.recordRollback(rel)
 			}
 			continue
 		}
 		if curMode != origMode {
-			if isPermitted(rel) {
-				audit.AllowedChanges = append(audit.AllowedChanges, rel)
+			if t.isPermitted(rel) {
+				t.audit.AllowedChanges = append(t.audit.AllowedChanges, rel)
 				continue
 			}
-			recordViolation(rel)
+			t.recordViolation(rel)
 		}
 	}
 	for rel := range snap.other {
 		if _, stillExists := after.other[rel]; stillExists {
 			continue
 		}
-		if isPermitted(rel) {
-			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+		if t.isPermitted(rel) {
+			t.audit.AllowedChanges = append(t.audit.AllowedChanges, rel)
 			continue
 		}
-		recordViolation(rel)
+		t.recordViolation(rel)
 	}
+}
 
+func (t *rollbackTracker) rollbackRegularFiles(snap, after *WorkspaceSnapshot) {
 	// 2. Check created or modified regular files.
 	for rel, cur := range after.files {
 		orig, existed := snap.files[rel]
@@ -136,22 +210,22 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		if !changed {
 			continue
 		}
-		if isPermitted(rel) {
-			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+		if t.isPermitted(rel) {
+			t.audit.AllowedChanges = append(t.audit.AllowedChanges, rel)
 			continue
 		}
-		recordViolation(rel)
+		t.recordViolation(rel)
 		if !existed {
-			if rmErr := root.Remove(rel); rmErr == nil {
-				recordRollback(rel)
+			if rmErr := t.root.Remove(rel); rmErr == nil {
+				t.recordRollback(rel)
 			}
 		} else if orig.hash == cur.hash && orig.mode != cur.mode {
-			if chmodErr := root.Chmod(rel, orig.mode); chmodErr == nil {
-				recordRollback(rel)
+			if chmodErr := t.root.Chmod(rel, orig.mode); chmodErr == nil {
+				t.recordRollback(rel)
 			}
 		} else if orig.captured {
-			if restoreErr := restoreFileInRoot(root, rel, orig.data, orig.mode); restoreErr == nil {
-				recordRollback(rel)
+			if restoreErr := restoreFileInRoot(t.root, rel, orig.data, orig.mode); restoreErr == nil {
+				t.recordRollback(rel)
 			}
 		}
 	}
@@ -161,51 +235,57 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		if _, stillExists := after.files[rel]; stillExists {
 			continue
 		}
-		if isPermitted(rel) {
-			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+		if t.isPermitted(rel) {
+			t.audit.AllowedChanges = append(t.audit.AllowedChanges, rel)
 			continue
 		}
-		recordViolation(rel)
+		t.recordViolation(rel)
 		if orig.captured {
-			if restoreErr := restoreFileInRoot(root, rel, orig.data, orig.mode); restoreErr == nil {
-				recordRollback(rel)
+			if restoreErr := restoreFileInRoot(t.root, rel, orig.data, orig.mode); restoreErr == nil {
+				t.recordRollback(rel)
 			}
 		}
 	}
+}
 
+func (t *rollbackTracker) rollbackNewSkippedDirs(snap, after *WorkspaceSnapshot) {
 	// 3b. Remove newly created skipped dependency subtrees (e.g. rogue/node_modules)
 	// BEFORE removing newly created parent directories so parent removal does not fail ENOTEMPTY.
-	//Why: Skipped dependency trees are tracked by whole-subtree digest rather than
-	// per-file snapshots. Fail closed whenever any non-synthetic denied glob overlaps
-	// the subtree so nested denied_paths (e.g. vendor/secret/**) cannot be bypassed.
-	skippedOverlapDenied := filterSyntheticGitDeniedGlobs(deniedGlobs)
-	isSkippedDirPermitted := func(rel string) bool {
-		if !isPermitted(rel) {
-			return false
-		}
-		if len(skippedOverlapDenied) > 0 && overlapsRoleAnyGlob(rel+"/**", skippedOverlapDenied) {
-			return false
-		}
-		return true
-	}
+	//Why: Sort newly created skipped directories deepest-first so nested entries
+	// (such as vendor/.git under vendor) are removed and accounted for deterministically
+	// before their parent directory, avoiding map-order-dependent false UnrestoredPaths.
+	var newSkippedDirs []string
 	for rel := range after.skippedDirs {
 		if _, existed := snap.skippedDirs[rel]; existed {
 			continue
 		}
-		if isSkippedDirPermitted(rel) {
-			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+		newSkippedDirs = append(newSkippedDirs, rel)
+	}
+	sort.Slice(newSkippedDirs, func(i, j int) bool {
+		if len(newSkippedDirs[i]) != len(newSkippedDirs[j]) {
+			return len(newSkippedDirs[i]) > len(newSkippedDirs[j])
+		}
+		return newSkippedDirs[i] < newSkippedDirs[j]
+	})
+	for _, rel := range newSkippedDirs {
+		if t.isSkippedDirPermitted(rel) {
+			t.audit.AllowedChanges = append(t.audit.AllowedChanges, rel)
 			continue
 		}
-		recordViolation(rel)
-		if info, lerr := root.Lstat(rel); lerr == nil && (info.Mode()&fs.ModeSymlink != 0 || !info.IsDir()) {
-			if rmErr := root.Remove(rel); rmErr == nil {
-				recordRollback(rel)
+		t.recordViolation(rel)
+		if info, lerr := t.root.Lstat(rel); errors.Is(lerr, os.ErrNotExist) {
+			t.recordRollback(rel)
+		} else if lerr == nil && (info.Mode()&fs.ModeSymlink != 0 || !info.IsDir()) {
+			if rmErr := t.root.Remove(rel); rmErr == nil {
+				t.recordRollback(rel)
 			}
-		} else if rmErr := removeDirTreeInRoot(root, rel); rmErr == nil {
-			recordRollback(rel)
+		} else if rmErr := removeDirTreeInRoot(t.root, rel); rmErr == nil {
+			t.recordRollback(rel)
 		}
 	}
+}
 
+func (t *rollbackTracker) rollbackDirectories(snap, after *WorkspaceSnapshot) {
 	// 4. Check created directories outside permitted scope (remove deepest-first).
 	var createdDirs []string
 	for rel := range after.dirs {
@@ -218,7 +298,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	})
 	isAncestorOfAllowed := func(dirRel string) bool {
 		prefix := dirRel + "/"
-		for _, allowed := range audit.AllowedChanges {
+		for _, allowed := range t.audit.AllowedChanges {
 			if strings.HasPrefix(allowed, prefix) {
 				return true
 			}
@@ -226,25 +306,24 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		return false
 	}
 	for _, rel := range createdDirs {
-		if isPermitted(rel) || isAncestorOfAllowed(rel) {
+		if t.isPermitted(rel) || isAncestorOfAllowed(rel) {
 			continue
 		}
-		// Skip paths that were originally regular files or symlinks (already restored above).
 		if _, wasFile := snap.files[rel]; wasFile {
 			continue
 		}
 		if _, wasSym := snap.symlinks[rel]; wasSym {
 			continue
 		}
-		if _, rolledSkipped := rolledBackSet[rel]; rolledSkipped {
+		if _, rolledSkipped := t.rolledBackSet[rel]; rolledSkipped {
 			continue
 		}
-		if info, lerr := root.Lstat(rel); lerr != nil || !info.IsDir() {
+		if info, lerr := t.root.Lstat(rel); lerr != nil || !info.IsDir() {
 			continue
 		}
-		recordViolation(rel)
-		if rmErr := root.Remove(rel); rmErr == nil {
-			recordRollback(rel)
+		t.recordViolation(rel)
+		if rmErr := t.root.Remove(rel); rmErr == nil {
+			t.recordRollback(rel)
 		}
 	}
 
@@ -259,20 +338,20 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		return len(deletedDirs[i]) < len(deletedDirs[j])
 	})
 	for _, rel := range deletedDirs {
-		if isPermitted(rel) {
+		if t.isPermitted(rel) {
 			continue
 		}
-		recordViolation(rel)
+		t.recordViolation(rel)
 		perm := snap.dirs[rel]
 		if perm == 0 {
 			perm = 0o755
 		}
-		if mkErr := root.Mkdir(rel, perm); mkErr == nil {
-			_ = root.Chmod(rel, perm)
-			recordRollback(rel)
+		if mkErr := t.root.Mkdir(rel, perm); mkErr == nil {
+			_ = t.root.Chmod(rel, perm)
+			t.recordRollback(rel)
 		} else if errors.Is(mkErr, os.ErrExist) {
-			if chErr := root.Chmod(rel, perm); chErr == nil {
-				recordRollback(rel)
+			if chErr := t.root.Chmod(rel, perm); chErr == nil {
+				t.recordRollback(rel)
 			}
 		}
 	}
@@ -283,352 +362,164 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 		if !stillExists || curPerm == origPerm {
 			continue
 		}
-		if isPermitted(rel) {
-			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+		if t.isPermitted(rel) {
+			t.audit.AllowedChanges = append(t.audit.AllowedChanges, rel)
 			continue
 		}
-		recordViolation(rel)
+		t.recordViolation(rel)
 		if origPerm == 0 {
 			origPerm = 0o755
 		}
-		if chErr := root.Chmod(rel, origPerm); chErr == nil {
-			recordRollback(rel)
+		if chErr := t.root.Chmod(rel, origPerm); chErr == nil {
+			t.recordRollback(rel)
 		}
 	}
+}
 
+func (t *rollbackTracker) restoreDeletedSymlinks(snap, after *WorkspaceSnapshot) {
 	// 6. Check deleted symlinks AFTER deleted directories are recreated so symlinks
 	// inside deleted directories can be restored cleanly without ENOENT.
 	for rel, origTarget := range snap.symlinks {
 		if _, stillExists := after.symlinks[rel]; stillExists {
 			continue
 		}
-		if isPermitted(rel) {
-			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+		if t.isPermitted(rel) {
+			t.audit.AllowedChanges = append(t.audit.AllowedChanges, rel)
 			continue
 		}
-		recordViolation(rel)
+		t.recordViolation(rel)
 		if parent := path.Dir(rel); parent != "." && parent != "" {
-			if mkErr := root.MkdirAll(parent, 0o755); mkErr != nil {
+			if mkErr := t.root.MkdirAll(parent, 0o755); mkErr != nil {
 				continue
 			}
 		}
 		// Clear any replacement directory or file planted at the former symlink path.
-		if info, lerr := root.Lstat(rel); lerr == nil {
+		if info, lerr := t.root.Lstat(rel); lerr == nil {
 			if info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
-				if rmErr := removeDirTreeInRoot(root, rel); rmErr != nil {
+				if rmErr := removeDirTreeInRoot(t.root, rel); rmErr != nil {
 					continue
 				}
-			} else {
-				if rmErr := root.Remove(rel); rmErr != nil {
-					continue
-				}
+			} else if rmErr := t.root.Remove(rel); rmErr != nil {
+				continue
 			}
 		}
-		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
-			recordRollback(rel)
+		if symErr := t.root.Symlink(origTarget, rel); symErr == nil {
+			t.recordRollback(rel)
 		}
 	}
+}
 
+func (t *rollbackTracker) checkExistingSkippedDirs(snap, after *WorkspaceSnapshot) map[string]struct{} {
 	// 7. Check pre-existing skipped dependency trees (node_modules, vendor, .venv) and .git/objects
 	// via deterministic tree digests so writes inside them cannot bypass write policy.
 	// (Newly created skipped trees were already removed in step 3b.)
+	unrestoredSkipped := make(map[string]struct{})
 	for rel, afterDigest := range after.skippedDirs {
 		origDigest, existed := snap.skippedDirs[rel]
-		if !existed {
+		if !existed || origDigest == afterDigest {
 			continue
 		}
-		if origDigest == afterDigest {
+		if t.isSkippedDirPermitted(rel) {
+			t.audit.AllowedChanges = append(t.audit.AllowedChanges, rel)
 			continue
 		}
-		if isSkippedDirPermitted(rel) {
-			audit.AllowedChanges = append(audit.AllowedChanges, rel)
-			continue
-		}
-		recordViolation(rel)
+		t.recordViolation(rel)
+		//Why: Even if step 5b restored the directory's own mode (e.g. .git/objects),
+		// a subtree digest mismatch cannot be rolled back and must stay unrestored.
+		unrestoredSkipped[rel] = struct{}{}
 	}
 	for rel := range snap.skippedDirs {
 		if _, stillExists := after.skippedDirs[rel]; stillExists {
 			continue
 		}
-		if isSkippedDirPermitted(rel) {
-			audit.AllowedChanges = append(audit.AllowedChanges, rel)
+		if t.isSkippedDirPermitted(rel) {
+			t.audit.AllowedChanges = append(t.audit.AllowedChanges, rel)
 			continue
 		}
-		recordViolation(rel)
+		t.recordViolation(rel)
+		unrestoredSkipped[rel] = struct{}{}
 	}
-
-	for _, rel := range audit.ViolatedPaths {
-		if _, ok := rolledBackSet[rel]; !ok {
-			audit.UnrestoredPaths = append(audit.UnrestoredPaths, rel)
-		}
-	}
-
-	sort.Strings(audit.AllowedChanges)
-	sort.Strings(audit.ViolatedPaths)
-	sort.Strings(audit.RolledBackPaths)
-	sort.Strings(audit.UnrestoredPaths)
-	if len(audit.UnrestoredPaths) > 0 {
-		return audit, fmt.Errorf(
-			"incomplete write-policy rollback: %d violated path(s) could not be restored (%s); rolled back: [%s]",
-			len(audit.UnrestoredPaths),
-			strings.Join(audit.UnrestoredPaths, ", "),
-			strings.Join(audit.RolledBackPaths, ", "),
-		)
-	}
-	return audit, nil
+	return unrestoredSkipped
 }
 
-// recoverBaselineOnSnapshotError performs a fail-closed emergency rollback from the
-// baseline snapshot whenever post-run snapshot capture fails (for example, if a rogue
-// subagent chmods a file to 0000 or creates more than maxSnapshotFiles entries to trigger
-// a snapshot error). It restores all non-permitted baseline files, .git metadata, dirs,
-// and symlinks, and sweeps newly created non-permitted entries.
-func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, writableGlobs, deniedGlobs []string) *WritePolicyAudit {
-	audit := &WritePolicyAudit{PolicyViolation: true}
-	if snap == nil {
-		return audit
+func restoreFileInRoot(root *os.Root, relPath string, data []byte, perm fs.FileMode) error {
+	if perm == 0 {
+		perm = 0o644
 	}
-	root, err := os.OpenRoot(repoRoot)
-	if err != nil {
-		return audit
-	}
-	defer func() { _ = root.Close() }()
-	safeRoot, err := security.OpenSafeRoot(repoRoot)
-	if err != nil {
-		return audit
-	}
-	defer func() { _ = safeRoot.Close() }()
-
-	violatedSet := make(map[string]struct{})
-	rolledBackSet := make(map[string]struct{})
-	recordViolation := func(rel string) {
-		if _, dup := violatedSet[rel]; !dup {
-			violatedSet[rel] = struct{}{}
-			audit.ViolatedPaths = append(audit.ViolatedPaths, rel)
-		}
-	}
-	recordRollback := func(rel string) {
-		if _, dup := rolledBackSet[rel]; !dup {
-			rolledBackSet[rel] = struct{}{}
-			audit.RolledBackPaths = append(audit.RolledBackPaths, rel)
-		}
-	}
-	isPermitted := func(rel string) bool {
-		if hasGitMetadataSegment(rel) {
-			return false
-		}
-		if matchesRoleAnyGlob(rel, deniedGlobs) {
-			return false
-		}
-		if len(writableGlobs) == 0 {
-			return false
-		}
-		return matchesRoleAnyGlob(rel, writableGlobs)
-	}
-
-	// 1. Ensure non-permitted baseline directories exist and are traversable (shallowest-first).
-	baselineDirs := make([]string, 0, len(snap.dirs))
-	for rel := range snap.dirs {
-		baselineDirs = append(baselineDirs, rel)
-	}
-	sort.Slice(baselineDirs, func(i, j int) bool {
-		return len(baselineDirs[i]) < len(baselineDirs[j])
-	})
-	for _, rel := range baselineDirs {
-		if isPermitted(rel) {
-			continue
-		}
-		origPerm := snap.dirs[rel]
-		if origPerm == 0 {
-			origPerm = 0o755
-		}
-		info, lerr := root.Lstat(rel)
-		if lerr != nil {
-			recordViolation(rel)
-			if mkErr := root.MkdirAll(rel, origPerm.Perm()); mkErr == nil {
-				_ = root.Chmod(rel, origPerm)
-				recordRollback(rel)
-			}
-			continue
-		}
-		if !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
-			recordViolation(rel)
-			if rmErr := root.Remove(rel); rmErr == nil {
-				if mkErr := root.Mkdir(rel, origPerm.Perm()); mkErr == nil {
-					_ = root.Chmod(rel, origPerm)
-					recordRollback(rel)
-				}
-			}
-			continue
-		}
-		if normalizeSnapshotMode(info.Mode()) != origPerm {
-			recordViolation(rel)
-			if chErr := root.Chmod(rel, origPerm); chErr == nil {
-				recordRollback(rel)
-			}
-		}
-	}
-
-	// 2. Restore all non-permitted baseline regular files (including .git metadata).
-	for rel, orig := range snap.files {
-		if isPermitted(rel) {
-			continue
-		}
-		needsRestore := false
-		info, lerr := root.Lstat(rel)
-		if lerr != nil || !info.Mode().IsRegular() || info.Mode()&fs.ModeSymlink != 0 {
-			needsRestore = true
-		} else {
-			if normalizeSnapshotMode(info.Mode()) != orig.mode {
-				needsRestore = true
-			}
-			sum, hashErr := hashFileInRoot(safeRoot, rel)
-			if hashErr != nil || sum != orig.hash {
-				needsRestore = true
-			}
-		}
-		if !needsRestore {
-			continue
-		}
-		recordViolation(rel)
-		if lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
-			_ = root.Remove(rel)
-		} else if lerr == nil && info.Mode().IsRegular() {
-			// Ensure chmod-000 files are writable/replaceable before restoration.
-			_ = root.Chmod(rel, 0o600)
-		}
-		if orig.captured {
-			if restoreErr := restoreFileInRoot(root, rel, orig.data, orig.mode); restoreErr == nil {
-				recordRollback(rel)
-			}
-		} else if lerr == nil && info.Mode().IsRegular() {
-			if chErr := root.Chmod(rel, orig.mode); chErr == nil {
-				if sum, hashErr := hashFileInRoot(safeRoot, rel); hashErr == nil && sum == orig.hash {
-					recordRollback(rel)
-				}
-			}
-		}
-	}
-
-	// 3. Restore all non-permitted baseline symlinks.
-	for rel, origTarget := range snap.symlinks {
-		if isPermitted(rel) {
-			continue
-		}
-		info, lerr := root.Lstat(rel)
-		if lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
-			if curTarget, rErr := os.Readlink(filepath.Join(repoRoot, filepath.FromSlash(rel))); rErr == nil && curTarget == origTarget {
-				continue
-			}
-		}
-		recordViolation(rel)
-		if lerr == nil {
-			if info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
-				_ = removeDirTreeInRoot(root, rel)
+	dir := path.Dir(relPath)
+	if dir != "" && dir != "." {
+		cur := ""
+		for _, seg := range strings.Split(dir, "/") {
+			if cur == "" {
+				cur = seg
 			} else {
-				_ = root.Remove(rel)
+				cur = cur + "/" + seg
 			}
-		}
-		if parent := path.Dir(rel); parent != "." && parent != "" {
-			_ = root.MkdirAll(parent, 0o755)
-		}
-		if symErr := os.Symlink(origTarget, filepath.Join(repoRoot, filepath.FromSlash(rel))); symErr == nil {
-			recordRollback(rel)
+			_ = root.Mkdir(cur, 0o755)
 		}
 	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpName := ".workspace-mcp-rb-" + hex.EncodeToString(rnd[:]) + ".tmp"
+	tmpRel := tmpName
+	if dir != "" && dir != "." {
+		tmpRel = dir + "/" + tmpName
+	}
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm.Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	if err := root.Chmod(tmpRel, perm); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	// If a rogue subagent replaced a protected file with a directory, remove that directory
+	// inside the fd-pinned os.Root before atomically renaming the restored file into place.
+	if info, lerr := root.Lstat(relPath); lerr == nil && info.IsDir() {
+		if rmDirErr := removeDirTreeInRoot(root, relPath); rmDirErr != nil {
+			_ = root.Remove(tmpRel)
+			return rmDirErr
+		}
+	}
+	if err := root.Rename(tmpRel, relPath); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	return nil
+}
 
-	// 4. Best-effort sweep of newly created non-permitted entries (without snapshot cap).
-	var sweep func(relDir string)
-	sweep = func(relDir string) {
-		openTarget := "."
-		if relDir != "" {
-			openTarget = relDir
-		}
-		d, openErr := root.Open(openTarget)
-		if openErr != nil {
-			if relDir != "" {
-				_ = root.Chmod(relDir, 0o700)
-				d, openErr = root.Open(openTarget)
+func removeDirTreeInRoot(root *os.Root, relDir string) error {
+	f, err := root.Open(relDir)
+	if err != nil {
+		return err
+	}
+	entries, readErr := f.ReadDir(-1)
+	_ = f.Close()
+	if readErr != nil {
+		return readErr
+	}
+	for _, entry := range entries {
+		child := relDir + "/" + entry.Name()
+		if entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
+			if err := removeDirTreeInRoot(root, child); err != nil {
+				return err
 			}
-			if openErr != nil {
-				return
-			}
-		}
-		entries, rdErr := d.ReadDir(-1)
-		_ = d.Close()
-		if rdErr != nil {
-			return
-		}
-		for _, e := range entries {
-			name := e.Name()
-			rel := name
-			if relDir != "" {
-				rel = relDir + "/" + name
-			}
-			if e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
-				//Why: Directories tracked via bounded tree digests (such as .git/objects
-				// or pre-existing snapshotSkipDirs) live in snap.skippedDirs rather than
-				// snap.dirs; check snap.skippedDirs and .git/objects before the "!existed"
-				// branch so emergency recovery never recursively deletes baseline git
-				// objects or pre-existing skipped directories.
-				if _, existedSkipped := snap.skippedDirs[rel]; existedSkipped {
-					continue
-				}
-				if strings.EqualFold(rel, ".git/objects") {
-					continue
-				}
-				if _, existed := snap.dirs[rel]; !existed {
-					if !isPermitted(rel) {
-						// Only remove whole dir if no permitted files live beneath it.
-						sweep(rel)
-						if rmErr := root.Remove(rel); rmErr == nil {
-							recordViolation(rel)
-							recordRollback(rel)
-						}
-					}
-					continue
-				}
-				if _, skip := snapshotSkipDirs[strings.ToLower(name)]; skip && !strings.EqualFold(rel, ".git") {
-					continue
-				}
-				sweep(rel)
-				continue
-			}
-			if e.Type()&fs.ModeSymlink != 0 {
-				if _, existed := snap.symlinks[rel]; !existed {
-					recordViolation(rel)
-					if rmErr := root.Remove(rel); rmErr == nil {
-						recordRollback(rel)
-					}
-				}
-				continue
-			}
-			if _, existed := snap.files[rel]; !existed {
-				//Why: Pre-existing non-regular entries (FIFOs, sockets) are recorded in
-				// snap.other rather than snap.files; preserve them during emergency recovery.
-				if _, existedOther := snap.other[rel]; existedOther {
-					continue
-				}
-				if isPermitted(rel) {
-					continue
-				}
-				recordViolation(rel)
-				_ = root.Chmod(rel, 0o600)
-				if rmErr := root.Remove(rel); rmErr == nil {
-					recordRollback(rel)
-				}
+		} else {
+			if err := root.Remove(child); err != nil {
+				return err
 			}
 		}
 	}
-	sweep("")
-
-	for _, rel := range audit.ViolatedPaths {
-		if _, ok := rolledBackSet[rel]; !ok {
-			audit.UnrestoredPaths = append(audit.UnrestoredPaths, rel)
-		}
-	}
-	sort.Strings(audit.ViolatedPaths)
-	sort.Strings(audit.RolledBackPaths)
-	sort.Strings(audit.UnrestoredPaths)
-	return audit
+	return root.Remove(relDir)
 }

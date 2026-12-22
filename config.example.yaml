@@ -275,6 +275,8 @@ execution:
   default_sync_timeout: "30s"
   # 同步命令硬上限（默认 45s 以对齐主流 MCP 宿主单次 RPC 超时窗口；长任务请使用 start_bg 或 git_workflow(action=clone, background=true)）
   max_sync_timeout: "45s"
+  # 允许同时运行的最大同步命令并发数（默认 16，防止并发同步子进程与 4 MiB 内存窗口无界膨胀）
+  max_sync_tasks: 16
   # 允许同时运行的最大后台任务并发数（默认 8）
   max_bg_tasks: 8
   # 内存中保留的已完成后台任务上限，超出后自动淘汰最旧记录释放内存（默认 32）
@@ -564,7 +566,7 @@ subagent:
 logging:
   # 日志级别: "debug" | "info" | "warn" | "error"（默认 "info"；设为 "debug" 可输出命令路由与耗时日志）
   level: "info"
-  # 超长命令输出与后台任务完整日志落盘目录
+  # 超长命令输出与后台任务完整日志落盘目录（严禁与 workspace.root 重叠）
   # 环境变量覆盖: WORKSPACE_MCP_TASK_LOG_DIR
   task_log_dir: "/var/log/workspace-mcp/tasks"
   # 任务日志文件保留时长，超出后定期自动清理；"0s" 表示关闭清理（默认 "168h" 即 7 天）

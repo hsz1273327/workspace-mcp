@@ -293,7 +293,9 @@ func stripYAMLComment(line string) string {
 				inDouble = !inDouble
 			}
 		case '#':
-			if !inSingle && !inDouble {
+			//Why: Per YAML 1.2 §6.6, '#' starts a comment only at line start or when
+			// preceded by whitespace; '#' inside an unquoted scalar (e.g. URL fragment) is literal.
+			if !inSingle && !inDouble && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
 				return line[:i]
 			}
 		}

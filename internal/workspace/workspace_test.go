@@ -102,6 +102,9 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 	for _, e := range dirDeep.Entries {
 		if e.Path == "sub/nested.txt" {
 			foundNested = true
+			if e.Size != int64(len("nested\n")) {
+				t.Fatalf("expected sub/nested.txt size=%d, got %d", len("nested\n"), e.Size)
+			}
 		}
 		if e.Path == ".devcontainer" {
 			foundHidden = true

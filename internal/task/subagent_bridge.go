@@ -193,9 +193,10 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 		if wd := strings.TrimSpace(req.WorkDir); wd != "" {
 			targetDir = wd
 		}
-		var timeout time.Duration
-		if req.TimeoutSec > 0 {
-			timeout = time.Duration(req.TimeoutSec) * time.Second
+		timeout, err := parseOptionalTimeoutSec("timeout_sec", req.TimeoutSec)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 
 		// Execute strictly through Manager.runBashFromBridge, which enforces DevContainer routing,

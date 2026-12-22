@@ -69,6 +69,7 @@ func Default() *Config {
 		Execution: ExecutionConfig{
 			DefaultSyncTimeout:     Duration{Duration: 30 * time.Second},
 			MaxSyncTimeout:         Duration{Duration: 45 * time.Second},
+			MaxSyncTasks:           16,
 			MaxBGTasks:             8,
 			MaxRetainedBGTasks:     32,
 			BGTaskRetention:        Duration{Duration: 48 * time.Hour},

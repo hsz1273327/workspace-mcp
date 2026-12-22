@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -33,6 +34,14 @@ type SafeOpenOptions struct {
 	MaxBytes int64
 }
 
+// NormalizePathSegment strips trailing Windows-ignored dots and spaces from a single
+// path segment so reserved/skipped directory comparisons stay consistent across OSes.
+// Why: Windows silently strips trailing dots and spaces from path components, allowing
+// names like ".git." or ".workspace-mcp-review " to alias ".git" or ".workspace-mcp-review".
+func NormalizePathSegment(seg string) string {
+	return strings.TrimRight(seg, ". ")
+}
+
 // HasGitMetadataSegment reports whether rel contains a .git path segment when split
 // across both '/' and '\', matched case-insensitively and stripping trailing Windows
 // dot/space ambiguities (such as ".GIT", ".git.", or ".git ").
@@ -40,7 +49,7 @@ func HasGitMetadataSegment(rel string) bool {
 	for _, seg := range strings.FieldsFunc(rel, func(r rune) bool {
 		return r == '/' || r == '\\'
 	}) {
-		if strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
+		if strings.EqualFold(NormalizePathSegment(seg), ".git") {
 			return true
 		}
 	}
@@ -79,6 +88,37 @@ func ReadFileInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) ([]byte, e
 		return data, nil
 	}
 	return io.ReadAll(f)
+}
+
+// ReadRegularFileBounded pins the parent directory via OpenSafeRoot and reads a single
+// non-symlink regular file with O_NOFOLLOW|O_NONBLOCK and a strict byte cap so untrusted
+// metadata files (such as .git pointers, .git/commondir, or .git/config) cannot block
+// on FIFOs, redirect via symlink races, or exhaust control-plane memory.
+func ReadRegularFileBounded(filePath string, maxBytes int64) ([]byte, error) {
+	clean := filepath.Clean(filePath)
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return nil, fmt.Errorf("safefs: invalid file path %q", filePath)
+	}
+	root, err := OpenSafeRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return ReadFileInRoot(root, base, SafeOpenOptions{
+		RejectSymlinks: true,
+		RegularOnly:    true,
+		MaxBytes:       maxBytes,
+	})
+}
+
+// ParseSafeRelSegments validates a repository-relative path and returns its
+// normalized path segments, rejecting control characters, absolute/drive paths,
+// traversal segments, trailing Windows dot/space ambiguities, Windows ADS colons,
+// backslashes on Unix, and (when denyGit is true) any .git metadata segment.
+func ParseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
+	return parseSafeRelSegmentsForOS(rel, denyGit, runtime.GOOS)
 }
 
 func parseSafeRelSegments(rel string, denyGit bool) ([]string, error) {

@@ -335,35 +335,52 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	}
 
 	// 7. Public-surface code-to-doc alignment gate.
-	if len(eff.publicSurfaceGlobs) > 0 {
-		var publicTouched []string
-		hasDocChange := false
-		for _, f := range stagedFiles {
-			if security.MatchAnyGlob(eff.docGlobs, f) {
-				hasDocChange = true
-			}
-			if isTestFilePath(f) {
-				continue
-			}
-			if security.MatchAnyGlob(eff.publicSurfaceGlobs, f) {
-				publicTouched = append(publicTouched, f)
-			}
-		}
-		if len(publicTouched) > 0 && !hasDocChange {
-			commitMsg, msgErr := extractCommitMessage(ctx, root, repoRoot, resolvedDir, cmdEnv, commitArgs)
-			if msgErr != nil {
-				return msgErr
-			}
-			if !hasTrailerLine(commitMsg, eff.docsReviewedTrailer) {
-				return fmt.Errorf(
-					"git commit policy gate blocked commit: staged public-surface files (%s) have no matching documentation/example-config changes; either stage aligned docs or include trailer %q in the commit message",
-					strings.Join(publicTouched, ", "),
-					eff.docsReviewedTrailer,
-				)
-			}
-		}
+	if err := checkPublicSurfaceDocAlignment(stagedFiles, eff, func() (string, error) {
+		return extractCommitMessage(ctx, root, repoRoot, resolvedDir, cmdEnv, commitArgs)
+	}); err != nil {
+		return err
 	}
 
+	return nil
+}
+
+// checkPublicSurfaceDocAlignment enforces that public-surface code changes include aligned
+// documentation/example-config changes or an explicit Docs-Reviewed trailer.
+func checkPublicSurfaceDocAlignment(files []string, eff effectiveGitCommitPolicy, loadCommitMsg func() (string, error)) error {
+	if len(eff.publicSurfaceGlobs) == 0 || len(files) == 0 {
+		return nil
+	}
+	var publicTouched []string
+	hasDocChange := false
+	for _, f := range files {
+		if security.MatchAnyGlob(eff.docGlobs, f) {
+			hasDocChange = true
+		}
+		if isTestFilePath(f) {
+			continue
+		}
+		if security.MatchAnyGlob(eff.publicSurfaceGlobs, f) {
+			publicTouched = append(publicTouched, f)
+		}
+	}
+	if len(publicTouched) == 0 || hasDocChange {
+		return nil
+	}
+	commitMsg := ""
+	if loadCommitMsg != nil {
+		var msgErr error
+		commitMsg, msgErr = loadCommitMsg()
+		if msgErr != nil {
+			return msgErr
+		}
+	}
+	if !hasTrailerLine(commitMsg, eff.docsReviewedTrailer) {
+		return fmt.Errorf(
+			"git commit policy gate blocked commit: public-surface files (%s) have no matching documentation/example-config changes; either include aligned docs or add trailer %q in the commit message",
+			strings.Join(publicTouched, ", "),
+			eff.docsReviewedTrailer,
+		)
+	}
 	return nil
 }
 

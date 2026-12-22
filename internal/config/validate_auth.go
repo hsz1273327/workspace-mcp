@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func validateOAuthConfig(o OAuthConfig) error {
+func validateOAuthConfig(o OAuthConfig, workspaceRoot string) error {
 	if err := validateHTTPSURL(o.PublicURL, "auth.oauth.public_url"); err != nil {
 		return err
 	}
@@ -22,7 +22,7 @@ func validateOAuthConfig(o OAuthConfig) error {
 
 	switch provider {
 	case "builtin":
-		return validateBuiltinOAuthConfig(o.Builtin)
+		return validateBuiltinOAuthConfig(o.Builtin, workspaceRoot)
 	case "external":
 		return validateExternalOAuthConfig(o)
 	default:
@@ -30,12 +30,22 @@ func validateOAuthConfig(o OAuthConfig) error {
 	}
 }
 
-func validateBuiltinOAuthConfig(b BuiltinOAuthConfig) error {
+func validateBuiltinOAuthConfig(b BuiltinOAuthConfig, workspaceRoot string) error {
 	if err := validateEnvVarName(b.AdminPasswordEnv, "auth.oauth.builtin.admin_password_env", true); err != nil {
 		return err
 	}
 	if err := validateEnvVarName(b.SigningSecretEnv, "auth.oauth.builtin.signing_secret_env", false); err != nil {
 		return err
+	}
+	if stateFile := strings.TrimSpace(b.StateFile); stateFile != "" {
+		if !filepath.IsAbs(stateFile) {
+			return fmt.Errorf("auth.oauth.builtin.state_file (%q) must be an absolute path", b.StateFile)
+		}
+		//Why: Keep OAuth state_file disjoint from workspace.root so repository-controlled
+		// files or symlinks cannot plant forged refresh token hashes.
+		if strings.TrimSpace(workspaceRoot) != "" && pathsOverlap(stateFile, workspaceRoot) {
+			return fmt.Errorf("auth.oauth.builtin.state_file (%q) must not overlap workspace.root (%q)", b.StateFile, workspaceRoot)
+		}
 	}
 
 	globalRedirects, err := validateRedirectAllowlists(b.AllowedRedirectURIs, b.AllowedRedirectURIPrefixes, "auth.oauth.builtin")

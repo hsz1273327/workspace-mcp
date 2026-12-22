@@ -158,6 +158,11 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 			args = append(args, "--milestones", ms)
 		}
 		if len(cleanLabels) > 0 {
+			for _, lbl := range cleanLabels {
+				if strings.Contains(lbl, ",") {
+					return nil, fmt.Errorf("list_issues label %q cannot contain ',' on Gitea", lbl)
+				}
+			}
 			args = append(args, "--labels", strings.Join(cleanLabels, ","))
 		}
 	}

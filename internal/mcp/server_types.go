@@ -192,7 +192,7 @@ type ForgeWorkflowInput struct {
 	EvidenceSource string                         `json:"evidence_source,omitempty" jsonschema:"Evidence source for check_item: control_plane (default; verifies local start_bg/review_code/docs checks) or external (allows external CI/terminal evidence with required note or evidence_id, tagged as external)"`
 	Tag            string                         `json:"tag,omitempty" jsonschema:"Semver release tag such as v0.5.0 (for create_release or release_view)"`
 	Target         string                         `json:"target,omitempty" jsonschema:"Optional target branch or commit SHA (for create_release)"`
-	Draft          bool                           `json:"draft,omitempty" jsonschema:"Create release or PR as draft (for create_release or pr_create)"`
+	Draft          bool                           `json:"draft,omitempty" jsonschema:"Create release or PR as draft (for create_release, or GitHub pr_create)"`
 	Prerelease     bool                           `json:"prerelease,omitempty" jsonschema:"Mark release as prerelease (for create_release)"`
 	DryRun         bool                           `json:"dry_run,omitempty" jsonschema:"Render and validate template without publishing (for create_issue and create_release)"`
 	ZH             *task.ReleaseNotesLang         `json:"zh,omitempty" jsonschema:"Chinese release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
@@ -204,7 +204,7 @@ type ForgeWorkflowInput struct {
 	AddLabels      []string                       `json:"add_labels,omitempty" jsonschema:"Labels to add (for pr_edit, issue_edit)"`
 	RemoveLabels   []string                       `json:"remove_labels,omitempty" jsonschema:"Labels to remove (for pr_edit, issue_edit)"`
 	MergeMethod    string                         `json:"merge_method,omitempty" jsonschema:"For pr_merge: merge or squash (default merge; rebase is permanently unsupported)"`
-	DeleteBranch   bool                           `json:"delete_branch,omitempty" jsonschema:"For pr_merge: delete remote head branch after merge"`
+	DeleteBranch   bool                           `json:"delete_branch,omitempty" jsonschema:"For pr_merge (GitHub): delete remote head branch after merge"`
 	Reason         string                         `json:"reason,omitempty" jsonschema:"For issue_close (GitHub): completed or not_planned"`
 	Branch         string                         `json:"branch,omitempty" jsonschema:"For run_list: filter CI runs by branch"`
 	Workflow       string                         `json:"workflow,omitempty" jsonschema:"For run_list: filter CI runs by workflow file or name"`

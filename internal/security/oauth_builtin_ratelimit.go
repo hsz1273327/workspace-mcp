@@ -59,6 +59,30 @@ func (s *BuiltinOAuthServer) reserveLoginAttempt(ip string) (ipLimited bool, glo
 	return false, globalLimited
 }
 
+// verifyAdminPasswordWithGlobalLimit bounds CPU-intensive password verification (e.g. PBKDF2-SHA256)
+// when the global failed-login threshold has been reached.
+//
+// Why: Under a rotating-IP brute-force flood (globalLimited == true), running PBKDF2 for every
+// concurrent request allows unbounded CPU exhaustion even when failures return 429 afterwards.
+// Serializing through a 1-slot non-blocking semaphore rejects concurrent flood attempts immediately
+// with rateLimited=true without running PBKDF2, while still letting a single legitimate admin login
+// verify and reset the global failure counter.
+func (s *BuiltinOAuthServer) verifyAdminPasswordWithGlobalLimit(password string, globalLimited bool) (rateLimited bool, ok bool) {
+	if globalLimited && s.globalVerifySem != nil {
+		select {
+		case s.globalVerifySem <- struct{}{}:
+			defer func() { <-s.globalVerifySem }()
+		default:
+			return true, false
+		}
+	}
+	fn := s.verifyPasswordFn
+	if fn == nil {
+		fn = verifyPassword
+	}
+	return false, fn(password, s.adminPassword)
+}
+
 func (s *BuiltinOAuthServer) recordFailedLogin(ip string) {
 	now := s.nowFunc()
 	globalCutoff := now.Add(-builtinGlobalRateLimitWindow)

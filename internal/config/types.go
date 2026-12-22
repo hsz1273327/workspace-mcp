@@ -271,6 +271,7 @@ type SandboxConfig struct {
 type ExecutionConfig struct {
 	DefaultSyncTimeout     Duration         `json:"default_sync_timeout"`
 	MaxSyncTimeout         Duration         `json:"max_sync_timeout"`
+	MaxSyncTasks           int              `json:"max_sync_tasks"`
 	MaxBGTasks             int              `json:"max_bg_tasks"`
 	MaxRetainedBGTasks     int              `json:"max_retained_bg_tasks"`
 	BGTaskRetention        Duration         `json:"bg_task_retention"`

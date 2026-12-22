@@ -19,7 +19,7 @@ func TestValidateRejectsWhitespacePaddedMapKeys(t *testing.T) {
 			},
 		},
 	}
-	if err := validateBuiltinOAuthConfig(cfg); err == nil || !strings.Contains(err.Error(), "auth.oauth.builtin.clients") {
+	if err := validateBuiltinOAuthConfig(cfg, "/workspaces"); err == nil || !strings.Contains(err.Error(), "auth.oauth.builtin.clients") {
 		t.Fatalf("expected whitespace-padded client key to be rejected, got %v", err)
 	}
 

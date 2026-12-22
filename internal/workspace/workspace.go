@@ -1,25 +1,14 @@
 package workspace
 
 import (
-	"bufio"
-	"bytes"
-	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"sort"
-	"strconv"
 	"strings"
-	"time"
-	"unicode/utf8"
 
-	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -240,6 +229,14 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 	if err != nil {
 		return nil, err
 	}
+	if afterResolveDirHook != nil {
+		afterResolveDirHook()
+	}
+	targetRoot, err := s.openPinnedDir(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("pin directory %q: %w", dir, err)
+	}
+	defer func() { _ = targetRoot.Close() }()
 	if maxDepth <= 0 {
 		maxDepth = defaultListDirDepth
 	}
@@ -257,78 +254,43 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 	truncated := false
 	stopErr := errors.New("list_dir entry limit reached")
 
-	skipRoot := s.guard.IsReservedPath(resolved)
-	if !skipRoot {
-		if project := s.guard.ProjectID(resolved); project != "" {
-			repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
-			if relFromRepo, relErr := filepath.Rel(repoRoot, resolved); relErr == nil && relFromRepo != "." && relFromRepo != "" {
-				for _, seg := range strings.Split(filepath.ToSlash(relFromRepo), "/") {
-					if isSkippedRepoDirName(seg) {
-						skipRoot = true
-						break
-					}
-					if !includeHidden && strings.HasPrefix(seg, ".") {
-						skipRoot = true
-						break
-					}
-				}
-			}
-		}
-	}
-	if skipRoot {
-		relDir, relErr := filepath.Rel(s.guard.Root(), resolved)
-		if relErr != nil {
-			relDir = resolved
-		}
-		project := s.guard.ProjectID(resolved)
-		alias := ""
-		if project != "" {
-			alias = security.WorkspaceAlias(project)
-		}
-		return &ListDirResult{
-			Dir:           filepath.ToSlash(relDir),
-			Project:       project,
-			Alias:         alias,
-			Entries:       entries,
-			TotalReturned: 0,
-			Truncated:     false,
-		}, nil
+	if s.shouldSkipListDirRoot(resolved, includeHidden) {
+		return s.buildListDirResult(resolved, entries, false), nil
 	}
 
-	walkErr := filepath.WalkDir(resolved, func(path string, d fs.DirEntry, err error) error {
+	//Why: Walk the pinned *os.Root handle rather than the path string so a concurrent
+	// symlink swap on any parent segment cannot redirect ListDir outside the workspace.
+	walkErr := fs.WalkDir(targetRoot.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if path == resolved {
+			if relPath == "." {
 				return err
 			}
 			return nil
 		}
-		if path == resolved {
+		if relPath == "." {
 			return nil
 		}
-		rel, relErr := filepath.Rel(resolved, path)
-		if relErr != nil {
-			return nil
-		}
-		slashedRel := filepath.ToSlash(rel)
+		slashedRel := relPath
+		fullPath := filepath.Join(resolved, filepath.FromSlash(relPath))
 		depth := strings.Count(slashedRel, "/") + 1
 		name := d.Name()
 
-		if s.guard.IsReservedPath(path) {
+		if s.guard.IsReservedPath(fullPath) {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
 
 		if !includeHidden && strings.HasPrefix(name, ".") {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
 
 		if d.IsDir() && isSkippedRepoDirName(name) {
-			return filepath.SkipDir
+			return fs.SkipDir
 		}
 
 		if len(entries) >= maxEntries {
@@ -342,7 +304,10 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 			entryType = "symlink"
 		} else if d.IsDir() {
 			entryType = "dir"
-		} else if info, infoErr := d.Info(); infoErr == nil {
+		} else if info, infoErr := targetRoot.Lstat(filepath.FromSlash(relPath)); infoErr == nil {
+			//Why: Use handle-pinned targetRoot.Lstat instead of d.Info() because Go < 1.25.8
+			// os.Root.OpenRoot drops parent path prefixes (Go #73868 / CVE-2026-27139), causing
+			// d.Info() to run path-based lstat on truncated relative paths (ENOENT).
 			size = info.Size()
 		}
 
@@ -354,7 +319,7 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 		})
 
 		if d.IsDir() && depth >= maxDepth {
-			return filepath.SkipDir
+			return fs.SkipDir
 		}
 		return nil
 	})
@@ -366,6 +331,42 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 		return entries[i].Path < entries[j].Path
 	})
 
+	return s.buildListDirResult(resolved, entries, truncated), nil
+}
+
+// isSkippedRepoDirName reports whether a directory segment should be skipped during
+// workspace enumeration using case-insensitive and Windows trailing-dot/space normalized
+// matching so `.GIT`, `.git.`, or `.git ` cannot bypass `.git` hiding.
+func isSkippedRepoDirName(name string) bool {
+	norm := security.NormalizePathSegment(name)
+	return strings.EqualFold(norm, ".git") ||
+		strings.EqualFold(norm, "node_modules") ||
+		strings.EqualFold(norm, "vendor") ||
+		strings.EqualFold(norm, ".venv")
+}
+
+func (s *Service) shouldSkipListDirRoot(resolved string, includeHidden bool) bool {
+	if s.guard.IsReservedPath(resolved) {
+		return true
+	}
+	project := s.guard.ProjectID(resolved)
+	if project == "" {
+		return false
+	}
+	repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
+	relFromRepo, relErr := filepath.Rel(repoRoot, resolved)
+	if relErr != nil || relFromRepo == "." || relFromRepo == "" {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(relFromRepo), "/") {
+		if isSkippedRepoDirName(seg) || (!includeHidden && strings.HasPrefix(seg, ".")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) buildListDirResult(resolved string, entries []DirEntry, truncated bool) *ListDirResult {
 	relDir, relErr := filepath.Rel(s.guard.Root(), resolved)
 	if relErr != nil {
 		relDir = resolved
@@ -375,7 +376,6 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 	if project != "" {
 		alias = security.WorkspaceAlias(project)
 	}
-
 	return &ListDirResult{
 		Dir:           filepath.ToSlash(relDir),
 		Project:       project,
@@ -383,512 +383,7 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 		Entries:       entries,
 		TotalReturned: len(entries),
 		Truncated:     truncated,
-	}, nil
-}
-
-// isSkippedRepoDirName reports whether a directory segment should be skipped during
-// workspace enumeration using case-insensitive matching so case-insensitive filesystems
-// (macOS/Windows) cannot bypass `.git` hiding via `.GIT`.
-func isSkippedRepoDirName(name string) bool {
-	return strings.EqualFold(name, ".git") ||
-		strings.EqualFold(name, "node_modules") ||
-		strings.EqualFold(name, "vendor") ||
-		strings.EqualFold(name, ".venv")
-}
-
-// ReadFile reads a bounded line range from a file within the workspace root.
-func (s *Service) ReadFile(target string, startLine, maxLines int) (*ReadFileResult, error) {
-	return s.ReadFileContext(context.Background(), target, startLine, maxLines)
-}
-
-// ReadFileContext reads a bounded line range from a file within the workspace root,
-// checking ctx cancellation periodically while scanning up to maxReadSourceFileBytes.
-func (s *Service) ReadFileContext(ctx context.Context, target string, startLine, maxLines int) (*ReadFileResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if startLine <= 0 {
-		startLine = 1
-	}
-	if maxLines <= 0 {
-		maxLines = defaultReadLines
-	}
-	if maxLines > maxReadLines {
-		maxLines = maxReadLines
-	}
-
-	f, resolved, err := s.guard.Open(target)
-	if err != nil {
-		return nil, fmt.Errorf("open file %q: %w", target, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	fdStat, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat opened file %q: %w", target, err)
-	}
-	if fdStat.IsDir() {
-		return nil, fmt.Errorf("path %q is a directory", target)
-	}
-	if !fdStat.Mode().IsRegular() {
-		return nil, fmt.Errorf("path %q is not a regular file", target)
-	}
-	if fdStat.Size() > maxReadSourceFileBytes {
-		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
-	}
-
-	limited := &io.LimitedReader{R: f, N: maxReadSourceFileBytes + 1}
-	reader := bufio.NewReaderSize(limited, 64*1024)
-
-	var out strings.Builder
-	totalLines := 0
-	endLine := startLine - 1
-	truncated := false
-	emitted := false
-	capReached := false
-	writtenBytes := 0
-
-	for {
-		if totalLines&0xff == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		rawLine, readErr := reader.ReadBytes('\n')
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return nil, fmt.Errorf("scan file %q: %w", target, readErr)
-		}
-		if len(rawLine) == 0 && errors.Is(readErr, io.EOF) {
-			break
-		}
-		totalLines++
-		if totalLines < startLine {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-		if totalLines >= startLine+maxLines {
-			truncated = true
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-		if capReached {
-			truncated = true
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-
-		line := strings.TrimSuffix(string(rawLine), "\n")
-		line = strings.TrimSuffix(line, "\r")
-		sepBytes := 0
-		if emitted {
-			sepBytes = 1
-		}
-		if writtenBytes+sepBytes+len(line) > maxReadFileBytes {
-			truncated = true
-			capReached = true
-			if !emitted {
-				// First line in range exceeds maxReadFileBytes: emit a bounded prefix
-				// rather than returning empty content for single-line minified files.
-				prefix := line
-				if len(prefix) > maxReadFileBytes {
-					cut := maxReadFileBytes
-					for cut > 0 && !utf8.RuneStart(prefix[cut]) {
-						cut--
-					}
-					prefix = prefix[:cut]
-				}
-				out.WriteString(prefix)
-				writtenBytes += len(prefix)
-				emitted = true
-				endLine = totalLines
-			}
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-		if sepBytes > 0 {
-			out.WriteByte('\n')
-			writtenBytes++
-		}
-		out.WriteString(line)
-		writtenBytes += len(line)
-		emitted = true
-		endLine = totalLines
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
-	}
-	if limited.N == 0 {
-		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", target, maxReadSourceFileBytes)
-	}
-
-	rel, err := filepath.Rel(s.guard.Root(), resolved)
-	if err != nil {
-		rel = resolved
-	}
-
-	return &ReadFileResult{
-		Path:       filepath.ToSlash(rel),
-		Content:    out.String(),
-		StartLine:  startLine,
-		EndLine:    endLine,
-		TotalLines: totalLines,
-		Truncated:  truncated,
-	}, nil
-}
-
-// SearchCode searches text files under dir matching the regular expression pattern.
-// When ripgrep (rg) is installed on the host, it uses rg for faster search and transparently
-// falls back to the built-in Go walker otherwise.
-func (s *Service) SearchCode(dir, pattern string, maxResults int) ([]SearchMatch, error) {
-	return s.SearchCodeContext(context.Background(), dir, pattern, maxResults)
-}
-
-func (s *Service) hasSkippedRepoSegment(absPath string) bool {
-	if s.guard.IsReservedPath(absPath) {
-		return true
-	}
-	project := s.guard.ProjectID(absPath)
-	if project == "" {
-		return false
-	}
-	repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(project))
-	relFromRepo, err := filepath.Rel(repoRoot, absPath)
-	if err != nil || relFromRepo == "." || relFromRepo == "" {
-		return false
-	}
-	for _, seg := range strings.Split(filepath.ToSlash(relFromRepo), "/") {
-		if isSkippedRepoDirName(seg) {
-			return true
-		}
-	}
-	return false
-}
-
-// SearchCodeContext is like SearchCode but cancels the underlying search (including ripgrep)
-// promptly when ctx is cancelled.
-func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, maxResults int) ([]SearchMatch, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if strings.TrimSpace(pattern) == "" {
-		return nil, errors.New("search pattern cannot be empty")
-	}
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil, fmt.Errorf("invalid regex %q: %w", pattern, err)
-	}
-
-	searchRoot, err := s.guard.ResolveDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	if s.hasSkippedRepoSegment(searchRoot) {
-		return []SearchMatch{}, nil
-	}
-
-	if maxResults <= 0 {
-		maxResults = defaultMaxSearch
-	}
-	if maxResults > maxSearchLimit {
-		maxResults = maxSearchLimit
-	}
-
-	if matches, ok := s.searchCodeWithRG(ctx, searchRoot, pattern, maxResults); ok {
-		return matches, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return s.searchCodeBuiltin(ctx, searchRoot, re, maxResults)
-}
-
-func (s *Service) searchCodeWithRG(parentCtx context.Context, searchRoot, pattern string, maxResults int) ([]SearchMatch, bool) {
-	rgPath, err := exec.LookPath("rg")
-	if err != nil {
-		return nil, false
-	}
-
-	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, rgPath,
-		"--no-heading",
-		"--with-filename",
-		"--null",
-		"--line-number",
-		"--color=never",
-		"--hidden",
-		"--no-ignore",
-		"--max-filesize", "1M",
-		"--max-count", strconv.Itoa(maxResults),
-		"--glob", "!**/.git/**",
-		"--glob", "!**/node_modules/**",
-		"--glob", "!**/vendor/**",
-		"--glob", "!**/.venv/**",
-		"--glob", "!**/"+security.ReviewWorktreeDirName+"/**",
-		"--", pattern, searchRoot,
-	)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, false
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, false
-	}
-
-	var matches []SearchMatch
-	reachedLimit := false
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		nulIdx := strings.IndexByte(line, 0)
-		if nulIdx <= 0 {
-			continue
-		}
-		filePath := line[:nulIdx]
-		rest := line[nulIdx+1:]
-		colonIdx := strings.IndexByte(rest, ':')
-		if colonIdx <= 0 {
-			continue
-		}
-		lineNo, parseErr := strconv.Atoi(rest[:colonIdx])
-		if parseErr != nil {
-			continue
-		}
-		if s.hasSkippedRepoSegment(filePath) {
-			continue
-		}
-		rel, relErr := filepath.Rel(s.guard.Root(), filePath)
-		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		matches = append(matches, SearchMatch{
-			File: filepath.ToSlash(rel),
-			Line: lineNo,
-			Text: strings.TrimSpace(rest[colonIdx+1:]),
-		})
-		if len(matches) >= maxResults {
-			reachedLimit = true
-			cancel()
-			break
-		}
-	}
-	scanErr := scanner.Err()
-	waitErr := cmd.Wait()
-
-	if reachedLimit {
-		return matches, true
-	}
-	if scanErr != nil {
-		return nil, false
-	}
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
-			return []SearchMatch{}, true
-		}
-		return nil, false
-	}
-	return matches, true
-}
-
-func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *regexp.Regexp, maxResults int) ([]SearchMatch, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	rootFD, err := security.OpenSafeRoot(s.guard.Root())
-	if err != nil {
-		return nil, fmt.Errorf("open workspace root: %w", err)
-	}
-	defer func() { _ = rootFD.Close() }()
-
-	var matches []SearchMatch
-	stopErr := errors.New("search limit reached")
-
-	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if err != nil {
-			if path == searchRoot {
-				return err
-			}
-			return nil
-		}
-		if s.hasSkippedRepoSegment(path) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			if isSkippedRepoDirName(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		info, infoErr := d.Info()
-		if infoErr != nil || info.Size() > maxSearchFileSz || !info.Mode().IsRegular() {
-			return nil
-		}
-
-		fileMatches, scanErr := searchSingleFile(ctx, rootFD, s.guard.Root(), path, re, maxResults-len(matches))
-		if scanErr != nil {
-			//Why: Never silently swallow unsupported-platform SafeRoot errors as empty search matches.
-			if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) ||
-				errors.Is(scanErr, errors.ErrUnsupported) {
-				return scanErr
-			}
-			return nil
-		}
-		matches = append(matches, fileMatches...)
-		if len(matches) >= maxResults {
-			return stopErr
-		}
-		return nil
-	})
-
-	if walkErr != nil && !errors.Is(walkErr, stopErr) {
-		if errors.Is(walkErr, context.Canceled) || errors.Is(walkErr, context.DeadlineExceeded) {
-			return nil, walkErr
-		}
-		return nil, fmt.Errorf("walk directory: %w", walkErr)
-	}
-	return matches, nil
-}
-
-func searchSingleFile(ctx context.Context, rootFD *security.SafeRoot, root, path string, re *regexp.Regexp, remaining int) ([]SearchMatch, error) {
-	relPath, err := filepath.Rel(root, path)
-	if err != nil || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) || filepath.IsAbs(relPath) {
-		return nil, fmt.Errorf("path %q escapes workspace root", path)
-	}
-	f, err := security.OpenReadOnlyInRoot(rootFD, filepath.ToSlash(relPath), security.SafeOpenOptions{
-		RejectSymlinks:  true,
-		DenyGitMetadata: true,
-		RegularOnly:     true,
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-
-	head := make([]byte, 512)
-	n, readErr := f.Read(head)
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return nil, readErr
-	}
-	if bytes.IndexByte(head[:n], 0) >= 0 {
-		return nil, nil // skip binary file
-	}
-	if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
-		return nil, seekErr
-	}
-
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		rel = path
-	}
-	rel = filepath.ToSlash(rel)
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-
-	var hits []SearchMatch
-	lineNo := 0
-	for scanner.Scan() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		lineNo++
-		line := scanner.Text()
-		if re.MatchString(line) {
-			hits = append(hits, SearchMatch{
-				File: rel,
-				Line: lineNo,
-				Text: strings.TrimSpace(line),
-			})
-			if len(hits) >= remaining {
-				break
-			}
-		}
-	}
-	return hits, scanner.Err()
-}
-
-// GitStatus returns read-only Git branch and working-tree status for dir.
-// It scopes Git's safe.directory option to the validated repository path so
-// containerized non-root deployments can inspect host-mounted repositories cleanly.
-func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, error) {
-	workDir, err := s.guard.ResolveDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := exec.LookPath("git"); err != nil {
-		return nil, fmt.Errorf("required tool %q not found in PATH; install git on the host or use the workspace-mcp Docker image: %w", "git", err)
-	}
-
-	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	if err := security.ValidateRepoGitConfig(workDir); err != nil {
-		return nil, err
-	}
-	gitArgs := append(security.SafeGitArgs(true), "-c", "safe.directory="+workDir)
-	if proj := s.guard.ProjectID(workDir); proj != "" {
-		repoRoot := filepath.Join(s.guard.Root(), filepath.FromSlash(proj))
-		if repoRoot != workDir {
-			gitArgs = append(gitArgs, "-c", "safe.directory="+repoRoot)
-		}
-	}
-	gitArgs = append(gitArgs, "-C", workDir, "status", "--porcelain=v2", "--branch")
-
-	const maxGitStatusBytes = 4 * 1024 * 1024
-	var outBuf boundedBuffer
-	outBuf.limit = maxGitStatusBytes
-
-	cmd := exec.CommandContext(cmdCtx, "git", gitArgs...)
-	//Why: Use a minimal allowlisted environment plus SafeGitEnvPairs so read-only git status
-	// never exposes ambient control-plane secret environment variables to git subprocesses.
-	cmd.Env = safeGitStatusEnv()
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
-	err = procutil.RunWithContext(cmdCtx, cmd)
-	out := outBuf.Bytes()
-	if err != nil {
-		return nil, fmt.Errorf("git status failed: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-
-	res := &GitStatusResult{
-		WorkDir: workDir,
-		Entries: []string{},
-	}
-	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
-		if line == "" {
-			continue
-		}
-		if branch, ok := strings.CutPrefix(line, "# branch.head "); ok {
-			res.Branch = branch
-			continue
-		}
-		if strings.HasPrefix(line, "# ") {
-			continue
-		}
-		res.Entries = append(res.Entries, line)
-	}
-	res.Clean = len(res.Entries) == 0
-	return res, nil
 }
 
 func fileExists(path string) bool {
@@ -899,58 +394,4 @@ func fileExists(path string) bool {
 func pathExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
-}
-
-type boundedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	if b.limit <= 0 {
-		return len(p), nil
-	}
-	remaining := b.limit - b.buf.Len()
-	if remaining <= 0 {
-		b.truncated = true
-		return len(p), nil
-	}
-	if len(p) > remaining {
-		_, _ = b.buf.Write(p[:remaining])
-		b.truncated = true
-		return len(p), nil
-	}
-	_, _ = b.buf.Write(p)
-	return len(p), nil
-}
-
-func (b *boundedBuffer) Bytes() []byte {
-	return b.buf.Bytes()
-}
-
-func safeGitStatusEnv() []string {
-	allowed := map[string]struct{}{
-		"PATH": {}, "HOME": {}, "USER": {}, "TMPDIR": {}, "TEMP": {}, "TMP": {},
-		"LANG": {}, "LC_ALL": {}, "LC_CTYPE": {}, "TZ": {},
-		"USERPROFILE": {}, "SYSTEMROOT": {}, "COMSPEC": {}, "HOMEDRIVE": {}, "HOMEPATH": {},
-	}
-	env := make([]string, 0, len(allowed)+8)
-	for _, kv := range os.Environ() {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		lookup := k
-		if runtime.GOOS == "windows" {
-			lookup = strings.ToUpper(k)
-		}
-		if _, keep := allowed[lookup]; keep {
-			env = append(env, kv)
-		}
-	}
-	gitPairs := make([][2]string, 0, len(security.SafeGitEnvPairs())+1)
-	gitPairs = append(gitPairs, [2]string{"GIT_TERMINAL_PROMPT", "0"})
-	gitPairs = append(gitPairs, security.SafeGitEnvPairs()...)
-	return security.SetEnvPairs(env, gitPairs)
 }

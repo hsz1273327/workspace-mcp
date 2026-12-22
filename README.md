@@ -35,6 +35,7 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 │   ├── mcp/                        # Official Go MCP SDK Streamable HTTP server, Host allowlist & OAuth endpoints
 │   ├── notify/                     # Optional SMTP email & HTTP Webhook (HMAC-SHA256) completion notifiers + MultiNotifier
 │   ├── preview/                    # Pluggable Redis/Valkey RESP2 store & HMAC-signed ephemeral preview HTTP handler
+│   ├── procutil/                   # Zero-dependency process-group, env-tagged orphan cleanup, exit-code & ReapGuard primitives
 │   ├── runtime/                    # Direct / DevContainer executors, routing, control, orphan & idle cleanup
 │   ├── security/                   # Built-in OAuth 2.0 AS, external JWT/opaque verifier, CF Access, path/alias guard & output cleaning
 │   ├── subagent/                   # Sideloaded pi engine (docker/direct), isolated git worktree review & JSONL summary parser

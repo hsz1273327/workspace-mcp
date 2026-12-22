@@ -179,18 +179,20 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if _, statErr := os.Stat(repoRoot); statErr != nil {
 			return nil, nil, fmt.Errorf("repository %q is not present locally: %w", projectID, statErr)
 		}
-		//Why: Hold the exclusive repo write lock only during PrepareReview (git fetch/worktree add),
-		// then hand off a non-exclusive repo read activity slot for the long-running review so
-		// concurrent apply_patch/shared_assets writers are not blocked for up to 30m.
-		releasePrep, lockErr := deps.Tasks.BeginRepoWriteActivityContext(ctx, projectID)
+		//Why: Hold the exclusive repo write lock during PrepareReview (git fetch/worktree add).
+		// If PrepareReview produces an isolated detached worktree, downgrade atomically to a
+		// non-exclusive read slot so concurrent writers are not blocked; otherwise retain the
+		// exclusive write lock until review completion so the live working tree cannot be mutated.
+		downgradeToRead, releaseAll, lockErr := deps.Tasks.BeginRepoWriteActivityWithHandoff(ctx, projectID)
 		if lockErr != nil {
 			return nil, nil, lockErr
 		}
-		var prepOnce sync.Once
-		releasePrepLock := func() {
-			prepOnce.Do(releasePrep)
-		}
-		defer releasePrepLock()
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				releaseAll()
+			}
+		}()
 
 		var regWT func(string) func()
 		if deps.Tasks != nil {
@@ -214,30 +216,24 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 
 		title := sanitizeOneLineTitle(input.Title)
 		subCfg := deps.Subagent.Config()
-		timeout := time.Duration(input.TimeoutSec) * time.Second
+		timeout, err := parseOptionalTimeoutSec("timeout_sec", input.TimeoutSec)
+		if err != nil {
+			prepReview.Cleanup()
+			return nil, nil, err
+		}
 		if timeout <= 0 {
 			timeout = subCfg.DefaultTimeout.Duration
 		}
 		if subCfg.MaxTimeout.Duration > 0 && timeout > subCfg.MaxTimeout.Duration {
 			timeout = subCfg.MaxTimeout.Duration
 		}
-		releaseRead, readErr := deps.Tasks.BeginRepoReadActivity(projectID)
-		if readErr != nil {
-			prepReview.Cleanup()
-			return nil, nil, readErr
+		//Why: Only downgrade when reviewing an isolated worktree; non-isolated reviews read
+		// the live working tree directly and must keep the exclusive repo write lock until
+		// OnComplete calls releaseAll().
+		if prepReview.Isolated {
+			downgradeToRead()
 		}
-		releasePrepLock()
-		var readOnce sync.Once
-		releaseReadLock := func() {
-			readOnce.Do(releaseRead)
-		}
-		handedOff := false
-		defer func() {
-			if !handedOff {
-				releaseReadLock()
-			}
-		}()
-		bgInfo, bgErr := startBackgroundReview(deps, prepReview, releaseReadLock, title, input.Model, input.Provider, timeout)
+		bgInfo, bgErr := startBackgroundReview(deps, prepReview, releaseAll, title, input.Model, input.Provider, timeout)
 		if bgErr != nil {
 			prepReview.Cleanup()
 			return nil, nil, bgErr
@@ -277,12 +273,14 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 	}
 
 	return deps.Tasks.StartExternalBG(task.ExternalBGOptions{
-		IDPrefix:     "rev",
-		Project:      prepReview.Project,
-		RepoRoot:     prepReview.RepoRoot,
-		WorkDir:      prepReview.ReviewWorkDir,
-		CommandLabel: label,
-		Timeout:      timeout,
+		IDPrefix:             "rev",
+		Project:              prepReview.Project,
+		RepoRoot:             prepReview.RepoRoot,
+		WorkDir:              prepReview.ReviewWorkDir,
+		CommandLabel:         label,
+		ReadOnly:             prepReview.Isolated,
+		AllowDuringRepoWrite: !prepReview.Isolated,
+		Timeout:              timeout,
 		Prepare: func(taskCtx context.Context) (*exec.Cmd, func(), error) {
 			pc, err := deps.Subagent.PrepareCommand(taskCtx, subagent.RunRequest{
 				Mode:     subagent.ModeReview,
@@ -428,18 +426,15 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		} else if strings.TrimSpace(req.BaseRef) == "" && strings.TrimSpace(req.HeadRef) == "" {
 			shouldFetch = false
 		}
-		//Why: Hold the exclusive repo write lock only during PrepareReview; keep a non-exclusive
-		// repo read activity slot across RunReview so concurrent writers do not hang on /v1/review.
-		releasePrep, lockErr := deps.Tasks.BeginRepoWriteActivityContext(r.Context(), projectID)
+		//Why: Hold the exclusive repo write lock during PrepareReview; downgrade to a
+		// non-exclusive read slot across RunReview only when PrepareReview created an
+		// isolated worktree, keeping the exclusive lock for live working-tree reviews.
+		downgradeToRead, releaseAll, lockErr := deps.Tasks.BeginRepoWriteActivityWithHandoff(r.Context(), projectID)
 		if lockErr != nil {
 			writeReviewError(w, deps, http.StatusConflict, "repository is busy with a scoped dispatch or lifecycle operation", lockErr)
 			return
 		}
-		var prepOnce sync.Once
-		releasePrepLock := func() {
-			prepOnce.Do(releasePrep)
-		}
-		defer releasePrepLock()
+		defer releaseAll()
 
 		var regWT func(string) func()
 		if deps.Tasks != nil {
@@ -462,15 +457,17 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			return
 		}
 		defer prepReview.Cleanup()
-		releaseRead, readErr := deps.Tasks.BeginRepoReadActivity(projectID)
-		if readErr != nil {
-			writeReviewError(w, deps, http.StatusConflict, "repository is busy with a scoped dispatch or lifecycle operation", readErr)
+		//Why: Only downgrade when reviewing an isolated worktree; non-isolated live-tree
+		// reviews must keep the exclusive repo write lock held until deferred releaseAll().
+		if prepReview.Isolated {
+			downgradeToRead()
+		}
+
+		timeout, err := parseOptionalTimeoutSec("timeout_sec", req.TimeoutSec)
+		if err != nil {
+			writeReviewError(w, deps, http.StatusBadRequest, "invalid timeout_sec", err)
 			return
 		}
-		releasePrepLock()
-		defer releaseRead()
-
-		timeout := time.Duration(req.TimeoutSec) * time.Second
 		effDeadline := timeout
 		if effDeadline <= 0 {
 			effDeadline = deps.Config.Subagent.DefaultTimeout.Duration

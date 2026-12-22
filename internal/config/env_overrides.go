@@ -9,41 +9,36 @@ import (
 )
 
 func applyEnvOverrides(cfg *Config) error {
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LISTEN_ADDR")); v != "" {
-		cfg.Server.ListenAddr = v
+	steps := []func(*Config) error{
+		applyServerWorkspaceEnvOverrides,
+		applyAssetsPreviewEnvOverrides,
+		applyAuthEnvOverrides,
+		applyRuntimeExecCredentialsEnvOverrides,
+		applySubagentEnvOverrides,
+		applyLoggingNotifyEnvOverrides,
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASKS_UI_ENABLED")); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_TASKS_UI_ENABLED=%q: %w", v, err)
+	for _, step := range steps {
+		if err := step(cfg); err != nil {
+			return err
 		}
-		cfg.Server.TasksUIEnabled = b
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASKS_PATH")); v != "" {
-		cfg.Server.TasksPath = v
+	return nil
+}
+
+func applyServerWorkspaceEnvOverrides(cfg *Config) error {
+	overrideString("WORKSPACE_MCP_LISTEN_ADDR", &cfg.Server.ListenAddr)
+	if err := overrideBool("WORKSPACE_MCP_TASKS_UI_ENABLED", &cfg.Server.TasksUIEnabled); err != nil {
+		return err
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_BG_TASK_RETENTION")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_BG_TASK_RETENTION=%q: %w", v, err)
-		}
-		cfg.Execution.BGTaskRetention = Duration{Duration: d}
+	overrideString("WORKSPACE_MCP_TASKS_PATH", &cfg.Server.TasksPath)
+	if err := overrideDuration("WORKSPACE_MCP_BG_TASK_RETENTION", &cfg.Execution.BGTaskRetention); err != nil {
+		return err
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ALLOWED_HOSTS")); v != "" {
-		cfg.Server.AllowedHosts = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TRUSTED_PROXIES")); v != "" {
-		cfg.Server.TrustedProxies = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CLIENT_IP_HEADER")); v != "" {
-		cfg.Server.ClientIPHeader = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WORKSPACE_ROOT")); v != "" {
-		cfg.Workspace.Root = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ALLOWED_CLONE_HOSTS")); v != "" {
-		cfg.Workspace.AllowedCloneHosts = splitCSV(v)
-	}
+	overrideCSV("WORKSPACE_MCP_ALLOWED_HOSTS", &cfg.Server.AllowedHosts)
+	overrideCSV("WORKSPACE_MCP_TRUSTED_PROXIES", &cfg.Server.TrustedProxies)
+	overrideString("WORKSPACE_MCP_CLIENT_IP_HEADER", &cfg.Server.ClientIPHeader)
+	overrideString("WORKSPACE_MCP_WORKSPACE_ROOT", &cfg.Workspace.Root)
+	overrideCSV("WORKSPACE_MCP_ALLOWED_CLONE_HOSTS", &cfg.Workspace.AllowedCloneHosts)
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_HOST_ALIASES")); v != "" {
 		if cfg.Workspace.HostAliases == nil {
 			cfg.Workspace.HostAliases = map[string]string{}
@@ -59,443 +54,185 @@ func applyEnvOverrides(cfg *Config) error {
 			}
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_INBOX_DIR")); v != "" {
-		cfg.Assets.InboxDir = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES")); v != "" {
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES=%q: %w", v, err)
-		}
-		cfg.Assets.MaxImportBytes = n
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_URL")); v != "" {
-		cfg.Assets.SyncURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_STATUS_URL")); v != "" {
-		cfg.Assets.SyncStatusURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD")); v != "" {
-		cfg.Assets.SyncPayload = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_USER")); v != "" {
-		cfg.Assets.SyncBasicAuthUser = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_PASSWORD_ENV")); v != "" {
-		cfg.Assets.SyncBasicAuthPassEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_BEARER_TOKEN_ENV")); v != "" {
-		cfg.Assets.SyncBearerTokenEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT=%q: %w", v, err)
-		}
-		cfg.Assets.SyncTimeout = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_DIR")); v != "" {
-		cfg.Assets.OutboxDir = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES")); v != "" {
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES=%q: %w", v, err)
-		}
-		cfg.Assets.MaxExportBytes = n
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_URL")); v != "" {
-		cfg.Assets.OutboxSyncURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_STATUS_URL")); v != "" {
-		cfg.Assets.OutboxSyncStatusURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_PAYLOAD")); v != "" {
-		cfg.Assets.OutboxSyncPayload = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_USER")); v != "" {
-		cfg.Assets.OutboxSyncBasicAuthUser = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_PASSWORD_ENV")); v != "" {
-		cfg.Assets.OutboxSyncBasicAuthPassEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BEARER_TOKEN_ENV")); v != "" {
-		cfg.Assets.OutboxSyncBearerTokenEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT=%q: %w", v, err)
-		}
-		cfg.Assets.OutboxSyncTimeout = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_REDIS_URL")); v != "" {
-		cfg.Preview.RedisURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD_ENV")); v != "" {
-		cfg.Preview.RedisPasswordEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_KEY_PREFIX")); v != "" {
-		cfg.Preview.KeyPrefix = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_PUBLIC_URL")); v != "" {
-		cfg.Preview.PublicURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_SIGNING_SECRET_ENV")); v != "" {
-		cfg.Preview.SigningSecretEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_DEFAULT_TTL")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_PREVIEW_DEFAULT_TTL=%q: %w", v, err)
-		}
-		cfg.Preview.DefaultTTL = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_MAX_TTL")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_PREVIEW_MAX_TTL=%q: %w", v, err)
-		}
-		cfg.Preview.MaxTTL = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_MAX_FILE_BYTES")); v != "" {
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_PREVIEW_MAX_FILE_BYTES=%q: %w", v, err)
-		}
-		cfg.Preview.MaxFileBytes = n
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_DIAL_TIMEOUT")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_PREVIEW_DIAL_TIMEOUT=%q: %w", v, err)
-		}
-		cfg.Preview.DialTimeout = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_PREVIEW_IO_TIMEOUT")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_PREVIEW_IO_TIMEOUT=%q: %w", v, err)
-		}
-		cfg.Preview.IOTimeout = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS")); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_LOCAL_DEV_BYPASS=%q: %w", v, err)
-		}
-		cfg.Auth.LocalDevBypass = b
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CF_TEAM_DOMAIN")); v != "" {
-		cfg.Auth.CloudflareAccess.TeamDomain = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CF_AUDIENCE")); v != "" {
-		cfg.Auth.CloudflareAccess.Audience = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_AUTH_MODE")); v != "" {
-		cfg.Auth.Mode = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_PROVIDER")); v != "" {
-		cfg.Auth.OAuth.Provider = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_PUBLIC_URL")); v != "" {
-		cfg.Auth.OAuth.PublicURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ISSUER")); v != "" {
-		cfg.Auth.OAuth.Issuer = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_JWKS_URL")); v != "" {
-		cfg.Auth.OAuth.JWKSURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_USERINFO_URL")); v != "" {
-		cfg.Auth.OAuth.UserInfoURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_TOKENINFO_URL")); v != "" {
-		cfg.Auth.OAuth.TokenInfoURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_OPAQUE_TOKEN_MODE")); v != "" {
-		cfg.Auth.OAuth.OpaqueTokenMode = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_OPAQUE_CACHE_TTL")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_OAUTH_OPAQUE_CACHE_TTL=%q: %w", v, err)
-		}
-		cfg.Auth.OAuth.OpaqueCacheTTL = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_AUDIENCE")); v != "" {
-		cfg.Auth.OAuth.Audience = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS")); v != "" {
-		cfg.Auth.OAuth.AllowedSubjects = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS")); v != "" {
-		cfg.Auth.OAuth.AllowedEmails = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_SCOPES_SUPPORTED")); v != "" {
-		cfg.Auth.OAuth.ScopesSupported = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_CLIENT_ID")); v != "" {
-		cfg.Auth.OAuth.Builtin.ClientID = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_CLIENT_SECRET_ENV")); v != "" {
-		cfg.Auth.OAuth.Builtin.ClientSecretEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD_ENV")); v != "" {
-		cfg.Auth.OAuth.Builtin.AdminPasswordEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_SIGNING_SECRET_ENV")); v != "" {
-		cfg.Auth.OAuth.Builtin.SigningSecretEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS")); v != "" {
-		cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES")); v != "" {
-		cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL=%q: %w", v, err)
-		}
-		cfg.Auth.OAuth.Builtin.AccessTokenTTL = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL=%q: %w", v, err)
-		}
-		cfg.Auth.OAuth.Builtin.RefreshTokenTTL = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_OAUTH_STATE_FILE")); v != "" {
-		cfg.Auth.OAuth.Builtin.StateFile = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_DEFAULT_RUNTIME_MODE")); v != "" {
-		cfg.Runtime.DefaultMode = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_DEVCONTAINER_IDLE_TTL")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_DEVCONTAINER_IDLE_TTL=%q: %w", v, err)
-		}
-		cfg.Runtime.DevContainerIdleTTL = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_MAX_RETAINED_BG_TASKS")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_MAX_RETAINED_BG_TASKS=%q: %w", v, err)
-		}
-		cfg.Execution.MaxRetainedBGTasks = n
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_POLICY_MODE")); v != "" {
-		cfg.Execution.ControlCLI.PolicyMode = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_CLIS")); v != "" {
-		if items := splitCSV(v); len(items) > 0 {
-			cfg.Execution.ControlCLI.AllowedCLIs = items
-		}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GIT_SUBCOMMANDS")); v != "" {
-		cfg.Execution.ControlCLI.AllowedGitSubcommands = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GH_SUBCOMMANDS")); v != "" {
-		cfg.Execution.ControlCLI.AllowedGHSubcommands = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_TEA_SUBCOMMANDS")); v != "" {
-		cfg.Execution.ControlCLI.AllowedTeaSubcommands = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS")); v != "" {
-		cfg.Execution.ControlCLI.ExtraDeniedGitFlags = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS")); v != "" {
-		cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SANDBOX_MODE")); v != "" {
-		cfg.Execution.Sandbox.Mode = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS")); v != "" {
-		cfg.Execution.Sandbox.ExtraROPaths = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SANDBOX_EXTRA_RW_PATHS")); v != "" {
-		cfg.Execution.Sandbox.ExtraRWPaths = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SANDBOX_BLOCK_TCP")); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SANDBOX_BLOCK_TCP=%q: %w", v, err)
-		}
-		cfg.Execution.Sandbox.BlockTCP = b
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_USER_NAME")); v != "" {
-		cfg.Credentials.Git.UserName = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_USER_EMAIL")); v != "" {
-		cfg.Credentials.Git.UserEmail = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_SSH_KEY_PATH")); v != "" {
-		cfg.Credentials.Git.SSHKeyPath = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_SSH_KNOWN_HOSTS_PATH")); v != "" {
-		cfg.Credentials.Git.SSHKnownHostsPath = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GIT_SSH_STRICT_HOST_KEY_CHECKING")); v != "" {
-		cfg.Credentials.Git.SSHStrictHostKeyChecking = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GITHUB_TOKEN_ENV")); v != "" {
-		cfg.Credentials.GitHub.TokenEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_GITHUB_HOST")); v != "" {
-		cfg.Credentials.GitHub.Host = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_ENABLED")); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_ENABLED=%q: %w", v, err)
-		}
-		cfg.Subagent.Enabled = b
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_BACKEND")); v != "" {
-		cfg.Subagent.Backend = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_RUNTIME")); v != "" {
-		cfg.Subagent.Runtime = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DOCKER_IMAGE")); v != "" {
-		cfg.Subagent.DockerImage = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DOCKER_BINARY")); v != "" {
-		cfg.Subagent.DockerBinary = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_NAME_PREFIX")); v != "" {
-		cfg.Subagent.Container.NamePrefix = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT=%q: %w", v, err)
-		}
-		cfg.Subagent.Container.PidsLimit = n
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY")); v != "" {
-		cfg.Subagent.Container.Memory = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS")); v != "" {
-		cfg.Subagent.Container.CPUs = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_BINARY")); v != "" {
-		cfg.Subagent.Binary = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_MODEL")); v != "" {
-		cfg.Subagent.Model = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_LLM_PROVIDER")); v != "" {
-		cfg.Subagent.LLMProvider = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL")); v != "" {
-		cfg.Subagent.ReviewModel = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_LLM_PROVIDER")); v != "" {
-		cfg.Subagent.ReviewLLMProvider = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS")); v != "" {
-		cfg.Subagent.APIKeyEnvs = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_SESSION_DIR")); v != "" {
-		cfg.Subagent.SessionDir = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DEFAULT_TIMEOUT")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_DEFAULT_TIMEOUT=%q: %w", v, err)
-		}
-		cfg.Subagent.DefaultTimeout = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_MAX_TIMEOUT")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_MAX_TIMEOUT=%q: %w", v, err)
-		}
-		cfg.Subagent.MaxTimeout = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_IDLE_TTL")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_IDLE_TTL=%q: %w", v, err)
-		}
-		cfg.Subagent.IdleTTL = Duration{Duration: d}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_ENABLED")); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_REVIEW_ENABLED=%q: %w", v, err)
-		}
-		cfg.Subagent.ReviewEnabled = b
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DISPATCH_ENABLED")); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_DISPATCH_ENABLED=%q: %w", v, err)
-		}
-		cfg.Subagent.DispatchEnabled = b
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER")); v != "" {
-		cfg.Subagent.DispatchExecModePrefer = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES=%q: %w", v, err)
-		}
-		cfg.Subagent.ReviewMaxDiffBytes = n
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT")); v != "" {
-		cfg.Subagent.ReviewPrompt = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT_FILE")); v != "" {
-		cfg.Subagent.ReviewPromptFile = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT")); v != "" {
-		cfg.Subagent.FullReviewPrompt = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT_FILE")); v != "" {
-		cfg.Subagent.FullReviewPromptFile = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED")); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED=%q: %w", v, err)
-		}
-		cfg.Subagent.ReviewHTTP.Enabled = b
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH")); v != "" {
-		cfg.Subagent.ReviewHTTP.Path = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV")); v != "" {
-		cfg.Subagent.ReviewHTTP.BearerTokenEnv = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT=%q: %w", v, err)
-		}
-		cfg.Subagent.ReviewHTTP.MaxConcurrent = n
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN=%q: %w", v, err)
-		}
-		cfg.Subagent.ReviewHTTP.RateLimitPerMin = n
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_DIR")); v != "" {
-		cfg.Logging.TaskLogDir = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_TASK_LOG_RETENTION")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_TASK_LOG_RETENTION=%q: %w", v, err)
-		}
-		cfg.Logging.TaskLogRetention = Duration{Duration: d}
+	return nil
+}
+
+func applyAssetsPreviewEnvOverrides(cfg *Config) error {
+	overrideString("WORKSPACE_MCP_ASSETS_INBOX_DIR", &cfg.Assets.InboxDir)
+	if err := overrideInt64("WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES", &cfg.Assets.MaxImportBytes); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_ASSETS_SYNC_URL", &cfg.Assets.SyncURL)
+	overrideString("WORKSPACE_MCP_ASSETS_SYNC_STATUS_URL", &cfg.Assets.SyncStatusURL)
+	overrideString("WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD", &cfg.Assets.SyncPayload)
+	overrideString("WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_USER", &cfg.Assets.SyncBasicAuthUser)
+	overrideString("WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_PASSWORD_ENV", &cfg.Assets.SyncBasicAuthPassEnv)
+	overrideString("WORKSPACE_MCP_ASSETS_SYNC_BEARER_TOKEN_ENV", &cfg.Assets.SyncBearerTokenEnv)
+	if err := overrideDuration("WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT", &cfg.Assets.SyncTimeout); err != nil {
+		return err
+	}
+
+	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_DIR", &cfg.Assets.OutboxDir)
+	if err := overrideInt64("WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES", &cfg.Assets.MaxExportBytes); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_URL", &cfg.Assets.OutboxSyncURL)
+	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_STATUS_URL", &cfg.Assets.OutboxSyncStatusURL)
+	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_PAYLOAD", &cfg.Assets.OutboxSyncPayload)
+	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_USER", &cfg.Assets.OutboxSyncBasicAuthUser)
+	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_PASSWORD_ENV", &cfg.Assets.OutboxSyncBasicAuthPassEnv)
+	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BEARER_TOKEN_ENV", &cfg.Assets.OutboxSyncBearerTokenEnv)
+	if err := overrideDuration("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT", &cfg.Assets.OutboxSyncTimeout); err != nil {
+		return err
+	}
+
+	overrideString("WORKSPACE_MCP_PREVIEW_REDIS_URL", &cfg.Preview.RedisURL)
+	overrideString("WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD_ENV", &cfg.Preview.RedisPasswordEnv)
+	overrideString("WORKSPACE_MCP_PREVIEW_KEY_PREFIX", &cfg.Preview.KeyPrefix)
+	overrideString("WORKSPACE_MCP_PREVIEW_PUBLIC_URL", &cfg.Preview.PublicURL)
+	overrideString("WORKSPACE_MCP_PREVIEW_SIGNING_SECRET_ENV", &cfg.Preview.SigningSecretEnv)
+	if err := overrideDuration("WORKSPACE_MCP_PREVIEW_DEFAULT_TTL", &cfg.Preview.DefaultTTL); err != nil {
+		return err
+	}
+	if err := overrideDuration("WORKSPACE_MCP_PREVIEW_MAX_TTL", &cfg.Preview.MaxTTL); err != nil {
+		return err
+	}
+	if err := overrideInt64("WORKSPACE_MCP_PREVIEW_MAX_FILE_BYTES", &cfg.Preview.MaxFileBytes); err != nil {
+		return err
+	}
+	if err := overrideDuration("WORKSPACE_MCP_PREVIEW_DIAL_TIMEOUT", &cfg.Preview.DialTimeout); err != nil {
+		return err
+	}
+	return overrideDuration("WORKSPACE_MCP_PREVIEW_IO_TIMEOUT", &cfg.Preview.IOTimeout)
+}
+
+func applyAuthEnvOverrides(cfg *Config) error {
+	if err := overrideBool("WORKSPACE_MCP_LOCAL_DEV_BYPASS", &cfg.Auth.LocalDevBypass); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_CF_TEAM_DOMAIN", &cfg.Auth.CloudflareAccess.TeamDomain)
+	overrideString("WORKSPACE_MCP_CF_AUDIENCE", &cfg.Auth.CloudflareAccess.Audience)
+	overrideString("WORKSPACE_MCP_AUTH_MODE", &cfg.Auth.Mode)
+	overrideString("WORKSPACE_MCP_OAUTH_PROVIDER", &cfg.Auth.OAuth.Provider)
+	overrideString("WORKSPACE_MCP_OAUTH_PUBLIC_URL", &cfg.Auth.OAuth.PublicURL)
+	overrideString("WORKSPACE_MCP_OAUTH_ISSUER", &cfg.Auth.OAuth.Issuer)
+	overrideString("WORKSPACE_MCP_OAUTH_JWKS_URL", &cfg.Auth.OAuth.JWKSURL)
+	overrideString("WORKSPACE_MCP_OAUTH_USERINFO_URL", &cfg.Auth.OAuth.UserInfoURL)
+	overrideString("WORKSPACE_MCP_OAUTH_TOKENINFO_URL", &cfg.Auth.OAuth.TokenInfoURL)
+	overrideString("WORKSPACE_MCP_OAUTH_OPAQUE_TOKEN_MODE", &cfg.Auth.OAuth.OpaqueTokenMode)
+	if err := overrideDuration("WORKSPACE_MCP_OAUTH_OPAQUE_CACHE_TTL", &cfg.Auth.OAuth.OpaqueCacheTTL); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_OAUTH_AUDIENCE", &cfg.Auth.OAuth.Audience)
+	overrideCSV("WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS", &cfg.Auth.OAuth.AllowedSubjects)
+	overrideCSV("WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS", &cfg.Auth.OAuth.AllowedEmails)
+	overrideCSV("WORKSPACE_MCP_OAUTH_SCOPES_SUPPORTED", &cfg.Auth.OAuth.ScopesSupported)
+	overrideString("WORKSPACE_MCP_OAUTH_CLIENT_ID", &cfg.Auth.OAuth.Builtin.ClientID)
+	overrideString("WORKSPACE_MCP_OAUTH_CLIENT_SECRET_ENV", &cfg.Auth.OAuth.Builtin.ClientSecretEnv)
+	overrideString("WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD_ENV", &cfg.Auth.OAuth.Builtin.AdminPasswordEnv)
+	overrideString("WORKSPACE_MCP_OAUTH_SIGNING_SECRET_ENV", &cfg.Auth.OAuth.Builtin.SigningSecretEnv)
+	overrideCSV("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS", &cfg.Auth.OAuth.Builtin.AllowedRedirectURIs)
+	overrideCSV("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES", &cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes)
+	if err := overrideDuration("WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL", &cfg.Auth.OAuth.Builtin.AccessTokenTTL); err != nil {
+		return err
+	}
+	if err := overrideDuration("WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL", &cfg.Auth.OAuth.Builtin.RefreshTokenTTL); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_OAUTH_STATE_FILE", &cfg.Auth.OAuth.Builtin.StateFile)
+	return nil
+}
+
+func applyRuntimeExecCredentialsEnvOverrides(cfg *Config) error {
+	overrideString("WORKSPACE_MCP_DEFAULT_RUNTIME_MODE", &cfg.Runtime.DefaultMode)
+	if err := overrideDuration("WORKSPACE_MCP_DEVCONTAINER_IDLE_TTL", &cfg.Runtime.DevContainerIdleTTL); err != nil {
+		return err
+	}
+	if err := overrideInt("WORKSPACE_MCP_MAX_RETAINED_BG_TASKS", &cfg.Execution.MaxRetainedBGTasks); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_CONTROL_CLI_POLICY_MODE", &cfg.Execution.ControlCLI.PolicyMode)
+	overrideNonEmptyCSV("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_CLIS", &cfg.Execution.ControlCLI.AllowedCLIs)
+	overrideCSV("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GIT_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedGitSubcommands)
+	overrideCSV("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GH_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedGHSubcommands)
+	overrideCSV("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_TEA_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedTeaSubcommands)
+	overrideCSV("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS", &cfg.Execution.ControlCLI.ExtraDeniedGitFlags)
+	overrideCSV("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS", &cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands)
+	overrideString("WORKSPACE_MCP_SANDBOX_MODE", &cfg.Execution.Sandbox.Mode)
+	overrideCSV("WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS", &cfg.Execution.Sandbox.ExtraROPaths)
+	overrideCSV("WORKSPACE_MCP_SANDBOX_EXTRA_RW_PATHS", &cfg.Execution.Sandbox.ExtraRWPaths)
+	if err := overrideBool("WORKSPACE_MCP_SANDBOX_BLOCK_TCP", &cfg.Execution.Sandbox.BlockTCP); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_GIT_USER_NAME", &cfg.Credentials.Git.UserName)
+	overrideString("WORKSPACE_MCP_GIT_USER_EMAIL", &cfg.Credentials.Git.UserEmail)
+	overrideString("WORKSPACE_MCP_GIT_SSH_KEY_PATH", &cfg.Credentials.Git.SSHKeyPath)
+	overrideString("WORKSPACE_MCP_GIT_SSH_KNOWN_HOSTS_PATH", &cfg.Credentials.Git.SSHKnownHostsPath)
+	overrideString("WORKSPACE_MCP_GIT_SSH_STRICT_HOST_KEY_CHECKING", &cfg.Credentials.Git.SSHStrictHostKeyChecking)
+	overrideString("WORKSPACE_MCP_GITHUB_TOKEN_ENV", &cfg.Credentials.GitHub.TokenEnv)
+	overrideString("WORKSPACE_MCP_GITHUB_HOST", &cfg.Credentials.GitHub.Host)
+	return nil
+}
+
+func applySubagentEnvOverrides(cfg *Config) error {
+	if err := overrideBool("WORKSPACE_MCP_SUBAGENT_ENABLED", &cfg.Subagent.Enabled); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_SUBAGENT_BACKEND", &cfg.Subagent.Backend)
+	overrideString("WORKSPACE_MCP_SUBAGENT_RUNTIME", &cfg.Subagent.Runtime)
+	overrideString("WORKSPACE_MCP_SUBAGENT_DOCKER_IMAGE", &cfg.Subagent.DockerImage)
+	overrideString("WORKSPACE_MCP_SUBAGENT_DOCKER_BINARY", &cfg.Subagent.DockerBinary)
+	overrideString("WORKSPACE_MCP_SUBAGENT_CONTAINER_NAME_PREFIX", &cfg.Subagent.Container.NamePrefix)
+	if err := overrideInt("WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT", &cfg.Subagent.Container.PidsLimit); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY", &cfg.Subagent.Container.Memory)
+	overrideString("WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS", &cfg.Subagent.Container.CPUs)
+	overrideString("WORKSPACE_MCP_SUBAGENT_BINARY", &cfg.Subagent.Binary)
+	overrideString("WORKSPACE_MCP_SUBAGENT_MODEL", &cfg.Subagent.Model)
+	overrideString("WORKSPACE_MCP_SUBAGENT_LLM_PROVIDER", &cfg.Subagent.LLMProvider)
+	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL", &cfg.Subagent.ReviewModel)
+	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_LLM_PROVIDER", &cfg.Subagent.ReviewLLMProvider)
+	overrideCSV("WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS", &cfg.Subagent.APIKeyEnvs)
+	overrideString("WORKSPACE_MCP_SUBAGENT_SESSION_DIR", &cfg.Subagent.SessionDir)
+	if err := overrideDuration("WORKSPACE_MCP_SUBAGENT_DEFAULT_TIMEOUT", &cfg.Subagent.DefaultTimeout); err != nil {
+		return err
+	}
+	if err := overrideDuration("WORKSPACE_MCP_SUBAGENT_MAX_TIMEOUT", &cfg.Subagent.MaxTimeout); err != nil {
+		return err
+	}
+	if err := overrideDuration("WORKSPACE_MCP_SUBAGENT_IDLE_TTL", &cfg.Subagent.IdleTTL); err != nil {
+		return err
+	}
+	if err := overrideBool("WORKSPACE_MCP_SUBAGENT_REVIEW_ENABLED", &cfg.Subagent.ReviewEnabled); err != nil {
+		return err
+	}
+	if err := overrideBool("WORKSPACE_MCP_SUBAGENT_DISPATCH_ENABLED", &cfg.Subagent.DispatchEnabled); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER", &cfg.Subagent.DispatchExecModePrefer)
+	if err := overrideInt("WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES", &cfg.Subagent.ReviewMaxDiffBytes); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT", &cfg.Subagent.ReviewPrompt)
+	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT_FILE", &cfg.Subagent.ReviewPromptFile)
+	overrideString("WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT", &cfg.Subagent.FullReviewPrompt)
+	overrideString("WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT_FILE", &cfg.Subagent.FullReviewPromptFile)
+	if err := overrideBool("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED", &cfg.Subagent.ReviewHTTP.Enabled); err != nil {
+		return err
+	}
+	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH", &cfg.Subagent.ReviewHTTP.Path)
+	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV", &cfg.Subagent.ReviewHTTP.BearerTokenEnv)
+	if err := overrideInt("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT", &cfg.Subagent.ReviewHTTP.MaxConcurrent); err != nil {
+		return err
+	}
+	return overrideInt("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN", &cfg.Subagent.ReviewHTTP.RateLimitPerMin)
+}
+
+func applyLoggingNotifyEnvOverrides(cfg *Config) error {
+	overrideString("WORKSPACE_MCP_TASK_LOG_DIR", &cfg.Logging.TaskLogDir)
+	if err := overrideDuration("WORKSPACE_MCP_TASK_LOG_RETENTION", &cfg.Logging.TaskLogRetention); err != nil {
+		return err
 	}
 	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS")); v != "" {
 		//Why: Allow explicit "none" sentinel so env-only deployments can clear default always_notify_kinds.
@@ -505,94 +242,107 @@ func applyEnvOverrides(cfg *Config) error {
 			cfg.Notifications.AlwaysNotifyKinds = kinds
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION=%q: %w", v, err)
-		}
-		cfg.Notifications.MinBGDuration = Duration{Duration: d}
+	if err := overrideDuration("WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION", &cfg.Notifications.MinBGDuration); err != nil {
+		return err
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_ENABLED")); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_EMAIL_ENABLED=%q: %w", v, err)
-		}
-		cfg.Notifications.Email.Enabled = b
+	if err := overrideBool("WORKSPACE_MCP_EMAIL_ENABLED", &cfg.Notifications.Email.Enabled); err != nil {
+		return err
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_HOST")); v != "" {
-		cfg.Notifications.Email.SMTPHost = v
+	overrideString("WORKSPACE_MCP_SMTP_HOST", &cfg.Notifications.Email.SMTPHost)
+	if err := overrideInt("WORKSPACE_MCP_SMTP_PORT", &cfg.Notifications.Email.SMTPPort); err != nil {
+		return err
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_PORT")); v != "" {
-		p, err := strconv.Atoi(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SMTP_PORT=%q: %w", v, err)
-		}
-		cfg.Notifications.Email.SMTPPort = p
+	overrideString("WORKSPACE_MCP_SMTP_USERNAME", &cfg.Notifications.Email.Username)
+	overrideString("WORKSPACE_MCP_SMTP_PASSWORD_ENV", &cfg.Notifications.Email.PasswordEnv)
+	if err := overrideBool("WORKSPACE_MCP_SMTP_USE_IMPLICIT_TLS", &cfg.Notifications.Email.UseImplicitTLS); err != nil {
+		return err
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_USERNAME")); v != "" {
-		cfg.Notifications.Email.Username = v
+	overrideString("WORKSPACE_MCP_EMAIL_FROM", &cfg.Notifications.Email.From)
+	overrideNonEmptyCSV("WORKSPACE_MCP_EMAIL_TO", &cfg.Notifications.Email.To)
+	overrideString("WORKSPACE_MCP_EMAIL_SUBJECT_PREFIX", &cfg.Notifications.Email.SubjectPrefix)
+	overrideNonEmptyCSV("WORKSPACE_MCP_EMAIL_ON_STATUSES", &cfg.Notifications.Email.OnStatuses)
+	if err := overrideDuration("WORKSPACE_MCP_EMAIL_SEND_TIMEOUT", &cfg.Notifications.Email.SendTimeout); err != nil {
+		return err
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_PASSWORD_ENV")); v != "" {
-		cfg.Notifications.Email.PasswordEnv = v
+	if err := overrideBool("WORKSPACE_MCP_WEBHOOK_ENABLED", &cfg.Notifications.Webhook.Enabled); err != nil {
+		return err
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_SMTP_USE_IMPLICIT_TLS")); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_SMTP_USE_IMPLICIT_TLS=%q: %w", v, err)
-		}
-		cfg.Notifications.Email.UseImplicitTLS = b
+	overrideString("WORKSPACE_MCP_WEBHOOK_URL", &cfg.Notifications.Webhook.URL)
+	overrideString("WORKSPACE_MCP_WEBHOOK_BEARER_TOKEN_ENV", &cfg.Notifications.Webhook.BearerTokenEnv)
+	overrideString("WORKSPACE_MCP_WEBHOOK_SECRET_ENV", &cfg.Notifications.Webhook.SecretEnv)
+	overrideNonEmptyCSV("WORKSPACE_MCP_WEBHOOK_ON_STATUSES", &cfg.Notifications.Webhook.OnStatuses)
+	return overrideDuration("WORKSPACE_MCP_WEBHOOK_TIMEOUT", &cfg.Notifications.Webhook.Timeout)
+}
+
+func overrideString(envKey string, dst *string) {
+	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+		*dst = v
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_FROM")); v != "" {
-		cfg.Notifications.Email.From = v
+}
+
+func overrideCSV(envKey string, dst *[]string) {
+	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+		*dst = splitCSV(v)
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_TO")); v != "" {
-		if recipients := splitCSV(v); len(recipients) > 0 {
-			cfg.Notifications.Email.To = recipients
-		}
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_SUBJECT_PREFIX")); v != "" {
-		cfg.Notifications.Email.SubjectPrefix = v
-	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_ON_STATUSES")); v != "" {
-		if statuses := splitCSV(v); len(statuses) > 0 {
-			cfg.Notifications.Email.OnStatuses = statuses
+}
+
+func overrideNonEmptyCSV(envKey string, dst *[]string) {
+	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+		if items := splitCSV(v); len(items) > 0 {
+			*dst = items
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_EMAIL_SEND_TIMEOUT")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_EMAIL_SEND_TIMEOUT=%q: %w", v, err)
-		}
-		cfg.Notifications.Email.SendTimeout = Duration{Duration: d}
+}
+
+func overrideBool(envKey string, dst *bool) error {
+	v := strings.TrimSpace(os.Getenv(envKey))
+	if v == "" {
+		return nil
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_ENABLED")); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_WEBHOOK_ENABLED=%q: %w", v, err)
-		}
-		cfg.Notifications.Webhook.Enabled = b
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return fmt.Errorf("invalid %s=%q: %w", envKey, v, err)
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_URL")); v != "" {
-		cfg.Notifications.Webhook.URL = v
+	*dst = b
+	return nil
+}
+
+func overrideInt(envKey string, dst *int) error {
+	v := strings.TrimSpace(os.Getenv(envKey))
+	if v == "" {
+		return nil
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_BEARER_TOKEN_ENV")); v != "" {
-		cfg.Notifications.Webhook.BearerTokenEnv = v
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fmt.Errorf("invalid %s=%q: %w", envKey, v, err)
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_SECRET_ENV")); v != "" {
-		cfg.Notifications.Webhook.SecretEnv = v
+	*dst = n
+	return nil
+}
+
+func overrideInt64(envKey string, dst *int64) error {
+	v := strings.TrimSpace(os.Getenv(envKey))
+	if v == "" {
+		return nil
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_ON_STATUSES")); v != "" {
-		if statuses := splitCSV(v); len(statuses) > 0 {
-			cfg.Notifications.Webhook.OnStatuses = statuses
-		}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid %s=%q: %w", envKey, v, err)
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_WEBHOOK_TIMEOUT")); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid WORKSPACE_MCP_WEBHOOK_TIMEOUT=%q: %w", v, err)
-		}
-		cfg.Notifications.Webhook.Timeout = Duration{Duration: d}
+	*dst = n
+	return nil
+}
+
+func overrideDuration(envKey string, dst *Duration) error {
+	v := strings.TrimSpace(os.Getenv(envKey))
+	if v == "" {
+		return nil
 	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return fmt.Errorf("invalid %s=%q: %w", envKey, v, err)
+	}
+	*dst = Duration{Duration: d}
 	return nil
 }
 

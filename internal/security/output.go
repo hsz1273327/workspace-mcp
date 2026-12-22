@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -111,6 +110,70 @@ func (p *OutputProcessor) AddRedactValues(values ...string) {
 	p.redactMu.Unlock()
 }
 
+// RedactValues replaces all occurrences of non-empty secret values in raw with [REDACTED]
+// in a single left-to-right pass over the original input, selecting the longest match at
+// each position and never rescanning emitted [REDACTED] placeholders.
+func RedactValues(raw []byte, values []string) []byte {
+	if len(raw) == 0 || len(values) == 0 {
+		return raw
+	}
+	//Why: Filter to needles that actually appear in raw so the common no-match path
+	// allocates nothing, and scan original raw bytes once left-to-right so short or
+	// placeholder-substring secrets (e.g. "RED", "ACT", "ED") cannot rewrite or amplify
+	// previously emitted "[REDACTED]" markers.
+	type needlePos struct {
+		needle []byte
+		next   int
+	}
+	var matched []needlePos
+	for _, secret := range values {
+		if secret == "" {
+			continue
+		}
+		needle := []byte(secret)
+		if idx := bytes.Index(raw, needle); idx >= 0 {
+			matched = append(matched, needlePos{needle: needle, next: idx})
+		}
+	}
+	if len(matched) == 0 {
+		return raw
+	}
+
+	placeholder := []byte("[REDACTED]")
+	out := make([]byte, 0, len(raw))
+	pos := 0
+	for {
+		bestIdx := -1
+		bestLen := 0
+		for i := range matched {
+			if matched[i].next < 0 {
+				continue
+			}
+			if matched[i].next < pos {
+				if rel := bytes.Index(raw[pos:], matched[i].needle); rel >= 0 {
+					matched[i].next = pos + rel
+				} else {
+					matched[i].next = -1
+					continue
+				}
+			}
+			idx := matched[i].next
+			nLen := len(matched[i].needle)
+			if bestIdx < 0 || idx < bestIdx || (idx == bestIdx && nLen > bestLen) {
+				bestIdx = idx
+				bestLen = nLen
+			}
+		}
+		if bestIdx < 0 {
+			out = append(out, raw[pos:]...)
+			return out
+		}
+		out = append(out, raw[pos:bestIdx]...)
+		out = append(out, placeholder...)
+		pos = bestIdx + bestLen
+	}
+}
+
 // RedactSecrets replaces all registered secret values in raw with [REDACTED].
 func (p *OutputProcessor) RedactSecrets(raw []byte) []byte {
 	if p == nil || len(raw) == 0 {
@@ -124,15 +187,7 @@ func (p *OutputProcessor) RedactSecrets(raw []byte) []byte {
 	values := append([]string(nil), p.redactValues...)
 	p.redactMu.RUnlock()
 
-	out := raw
-	placeholder := []byte("[REDACTED]")
-	for _, secret := range values {
-		needle := []byte(secret)
-		if bytes.Contains(out, needle) {
-			out = bytes.ReplaceAll(out, needle, placeholder)
-		}
-	}
-	return out
+	return RedactValues(raw, values)
 }
 
 // MaxRedactValueLen returns the longest registered secret value length in bytes.
@@ -251,13 +306,10 @@ func (p *OutputProcessor) Process(taskID string, raw []byte) (inline string, tru
 	}
 
 	if p.logDir != "" {
-		if mkErr := os.MkdirAll(p.logDir, 0o700); mkErr != nil {
-			return "", true, "", fmt.Errorf("create task log dir: %w", mkErr)
-		}
 		safeID := sanitizeFilename(taskID)
-		fullPath := filepath.Join(p.logDir, safeID+".log")
-		if writeErr := os.WriteFile(fullPath, raw, 0o600); writeErr != nil {
-			return "", true, "", fmt.Errorf("write task log %q: %w", fullPath, writeErr)
+		fullPath, writeErr := writeTaskLogFileAtomic(p.logDir, safeID+".log", raw)
+		if writeErr != nil {
+			return "", true, "", writeErr
 		}
 		logPath = fullPath
 	}
@@ -293,22 +345,14 @@ func (p *OutputProcessor) OpenTaskLog(taskID string) (*os.File, string, error) {
 	if p.logDir == "" {
 		return nil, "", nil
 	}
-	if err := os.MkdirAll(p.logDir, 0o700); err != nil {
-		return nil, "", fmt.Errorf("create task log dir: %w", err)
-	}
 	safeID := sanitizeFilename(taskID)
-	fullPath := filepath.Join(p.logDir, safeID+".log")
-	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return nil, "", fmt.Errorf("open task log %q: %w", fullPath, err)
-	}
-	return f, fullPath, nil
+	return openTaskLogFileNoFollow(p.logDir, safeID+".log")
 }
 
 // FormatSpilledLog builds a UTF-8-safe head+tail inline summary from an already-redacted
 // full log file persisted on disk when streaming output exceeded the in-memory sync buffer.
 func (p *OutputProcessor) FormatSpilledLog(logPath string, totalBytes int64) (string, bool, error) {
-	f, err := os.Open(logPath)
+	f, err := OpenTaskLogReadOnly(logPath)
 	if err != nil {
 		return "", true, fmt.Errorf("open spilled task log %q: %w", logPath, err)
 	}

@@ -196,35 +196,35 @@ func TestApplyPatchSecurityBoundaries(t *testing.T) {
 		patch string
 	}{
 		{
-			name: "dotdot traversal",
+			name:  "dotdot traversal",
 			patch: "--- /dev/null\n+++ b/../evil.txt\n@@ -0,0 +1 @@\n+pwn\n",
 		},
 		{
-			name: "absolute path",
+			name:  "absolute path",
 			patch: "--- /dev/null\n+++ /tmp/evil.txt\n@@ -0,0 +1 @@\n+pwn\n",
 		},
 		{
-			name: "dotgit config modify",
+			name:  "dotgit config modify",
 			patch: "--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-[core]\n+[alias]\n",
 		},
 		{
-			name: "dotgit hook create",
+			name:  "dotgit hook create",
 			patch: "--- /dev/null\n+++ b/.git/hooks/pre-commit\n@@ -0,0 +1 @@\n+#!/bin/sh\n",
 		},
 		{
-			name: "uppercase dotgit",
+			name:  "uppercase dotgit",
 			patch: "--- /dev/null\n+++ b/.GIT/evil\n@@ -0,0 +1 @@\n+pwn\n",
 		},
 		{
-			name: "symlink modify",
+			name:  "symlink modify",
 			patch: "--- a/escape-link.txt\n+++ b/escape-link.txt\n@@ -1 +1 @@\n-secret\n+pwned\n",
 		},
 		{
-			name: "dangling symlink create",
+			name:  "dangling symlink create",
 			patch: "--- /dev/null\n+++ b/dangling-link.txt\n@@ -0,0 +1 @@\n+pwned\n",
 		},
 		{
-			name: "symlink parent dir create",
+			name:  "symlink parent dir create",
 			patch: "--- /dev/null\n+++ b/escape-dir/injected.txt\n@@ -0,0 +1 @@\n+pwned\n",
 		},
 	}
@@ -278,6 +278,23 @@ func TestApplyPatchRejectsGitMetadataWorkDir(t *testing.T) {
 	for _, wd := range []string{"github.com/org/demo/.git", "github.com/org/demo/.git/hooks"} {
 		if _, err := svc.ApplyPatch(wd, patch, false); err == nil || !strings.Contains(err.Error(), ".git") {
 			t.Fatalf("expected apply_patch to reject work_dir %q, got: %v", wd, err)
+		}
+	}
+}
+
+func TestApplyPatchRejectsGitAliasesControlCharsAndBackslash(t *testing.T) {
+	svc, _, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+	badPaths := []string{
+		".git./config",
+		".git /config",
+		"sub/.GIT./hooks/pre-commit",
+		"foo\x01bar.txt",
+		"sub\\file.txt",
+	}
+	for _, target := range badPaths {
+		patch := fmt.Sprintf("--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+x\n", target)
+		if _, err := svc.ApplyPatch(alias, patch, false); err == nil {
+			t.Fatalf("expected apply_patch to reject unsafe target path %q, got nil", target)
 		}
 	}
 }

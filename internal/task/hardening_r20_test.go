@@ -14,13 +14,13 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
-func TestWatchBGTaskUnpinnedFallbackInvokesBeforeReapBeforeWaitR20(t *testing.T) {
-	origPin := pinProcessGroupFn
+// TestWatchBGTaskWaitBeforeReapFallbackWithPidfdInvokesBeforeReapBeforeWaitR20 verifies
+// that when WaitBeforeReap is unavailable on a pidfd-capable Linux host, BeforeReap still
+// runs before cmd.Wait() / OnReaped, whereas unpinned Linux leaves bt.reaped unmarked until Wait().
+func TestWatchBGTaskWaitBeforeReapFallbackWithPidfdInvokesBeforeReapBeforeWaitR20(t *testing.T) {
 	origWait := waitBeforeReapFn
-	pinProcessGroupFn = func(*exec.Cmd) *procutil.ProcessGroupPin { return nil }
 	waitBeforeReapFn = func(*exec.Cmd) bool { return false }
 	t.Cleanup(func() {
-		pinProcessGroupFn = origPin
 		waitBeforeReapFn = origWait
 	})
 
@@ -72,14 +72,72 @@ func TestWatchBGTaskUnpinnedFallbackInvokesBeforeReapBeforeWaitR20(t *testing.T)
 	if _, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, 5*time.Second); err != nil {
 		t.Fatalf("WaitBG: %v", err)
 	}
-	if got := beforeCalls.Load(); got != 1 {
-		t.Fatalf("expected BeforeReap called once in unpinned fallback, got %d", got)
+	if procutil.OSProcessKillSafeAfterReap() {
+		if got := beforeCalls.Load(); got != 1 {
+			t.Fatalf("expected BeforeReap called once when pidfd post-reap kill is safe, got %d", got)
+		}
+		if !orderOK.Load() {
+			t.Fatal("expected BeforeReap to execute before OnReaped")
+		}
 	}
 	if got := reapedCalls.Load(); got != 1 {
 		t.Fatalf("expected OnReaped called once after Wait, got %d", got)
 	}
-	if !orderOK.Load() {
-		t.Fatal("expected BeforeReap to execute before OnReaped")
+}
+
+func TestWatchBGTaskUnpinnedFallbackSkipsEarlyBeforeReapWhenPidfdUnavailable(t *testing.T) {
+	origPin := pinProcessGroupFn
+	origWait := waitBeforeReapFn
+	pinProcessGroupFn = func(*exec.Cmd) *procutil.ProcessGroupPin { return nil }
+	waitBeforeReapFn = func(*exec.Cmd) bool { return false }
+	t.Cleanup(func() {
+		pinProcessGroupFn = origPin
+		waitBeforeReapFn = origWait
+	})
+
+	wsRoot := t.TempDir()
+	proj := "github.com/org/r20-unpinned"
+	repoDir := filepath.Join(wsRoot, filepath.FromSlash(proj))
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{proj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 4096, nil), Limits{})
+	defer mgr.Shutdown()
+
+	var beforeCalls atomic.Int32
+	var reapedCalls atomic.Int32
+	info, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "rev",
+		Kind:         BGTaskKindExternal,
+		Project:      proj,
+		RepoRoot:     repoDir,
+		WorkDir:      repoDir,
+		CommandLabel: "r20-unpinned-no-early-reap",
+		Timeout:      5 * time.Second,
+		Prepare: func(_ context.Context) (*exec.Cmd, func(), error) {
+			cmd := exec.Command("sh", "-c", "sleep 0.05")
+			cmd.Dir = repoDir
+			procutil.ConfigureManagedProcessGroup(cmd)
+			return cmd, func() {}, nil
+		},
+		BeforeReap: func() { beforeCalls.Add(1) },
+		OnReaped:   func() { reapedCalls.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("StartExternalBG: %v", err)
+	}
+	if _, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, 5*time.Second); err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	if got := beforeCalls.Load(); got != 0 {
+		t.Fatalf("expected BeforeReap NOT called early on unpinned fallback, got %d", got)
+	}
+	if got := reapedCalls.Load(); got != 1 {
+		t.Fatalf("expected OnReaped called once after Wait, got %d", got)
 	}
 }
 

@@ -3,9 +3,77 @@ package task
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 )
+
+// drainCounter tracks active work items with a sync.WaitGroup-compatible API while
+// supporting context-aware WaitContext without spawning waiter goroutines that leak
+// when a drain deadline expires.
+type drainCounter struct {
+	mu     sync.Mutex
+	count  int
+	zeroCh chan struct{}
+}
+
+func (c *drainCounter) Add(delta int) {
+	c.mu.Lock()
+	c.count += delta
+	if c.count < 0 {
+		c.mu.Unlock()
+		panic("task: negative drainCounter")
+	}
+	if c.count == 0 && c.zeroCh != nil {
+		close(c.zeroCh)
+		c.zeroCh = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *drainCounter) Done() {
+	c.Add(-1)
+}
+
+func (c *drainCounter) Wait() {
+	c.mu.Lock()
+	if c.count == 0 {
+		c.mu.Unlock()
+		return
+	}
+	ch := c.zeroCh
+	if ch == nil {
+		ch = make(chan struct{})
+		c.zeroCh = ch
+	}
+	c.mu.Unlock()
+	<-ch
+}
+
+func (c *drainCounter) WaitContext(ctx context.Context) bool {
+	c.mu.Lock()
+	if c.count == 0 {
+		c.mu.Unlock()
+		return true
+	}
+	ch := c.zeroCh
+	if ch == nil {
+		ch = make(chan struct{})
+		c.zeroCh = ch
+	}
+	c.mu.Unlock()
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		//Why: Re-check ch non-blockingly so a simultaneous completion and deadline
+		// expiry does not falsely report an incomplete drain.
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+}
 
 // baseContext returns the manager-scoped context that is canceled as soon as shutdown begins.
 func (m *Manager) baseContext() context.Context {
@@ -98,71 +166,39 @@ func (m *Manager) Drain(ctx context.Context) bool {
 	}
 	m.mu.Unlock()
 
-	//Why: Waiting directly on bgWG, pendingBGWG, syncWG, and bt.doneCh (rather than
-	// KillBG's 3s silent-timeout wrapper) eliminates false-positive drained=true reports
-	// when a task or OnComplete hook takes longer than the drain window to finalize.
-	var allTasksDrained atomic.Bool
-	allTasksDrained.Store(true)
-	var killWG sync.WaitGroup
-	killWG.Add(3)
-	go func() {
-		defer killWG.Done()
-		m.syncWG.Wait()
-	}()
-	go func() {
-		defer killWG.Done()
-		m.pendingBGWG.Wait()
-	}()
-	go func() {
-		defer killWG.Done()
-		m.bgWG.Wait()
-	}()
+	//Why: Signal every running background task up front and then wait via context-aware
+	// drainCounter.WaitContext / select on bt.doneCh directly so Drain never spawns
+	// orphaned WaitGroup waiter goroutines when ctx expires.
 	for _, bt := range runningTasks {
-		killWG.Add(1)
-		go func(bt *bgTask) {
-			defer killWG.Done()
-			m.signalKillBGTask(bt)
+		m.signalKillBGTask(bt)
+	}
+
+	drained := m.syncWG.WaitContext(ctx) &&
+		m.pendingBGWG.WaitContext(ctx) &&
+		m.bgWG.WaitContext(ctx)
+	if drained {
+		for _, bt := range runningTasks {
 			select {
 			case <-bt.doneCh:
 			case <-ctx.Done():
-				allTasksDrained.Store(false)
+				select {
+				case <-bt.doneCh:
+				default:
+					drained = false
+				}
 			}
-		}(bt)
-	}
-	killDone := make(chan struct{})
-	go func() {
-		killWG.Wait()
-		close(killDone)
-	}()
-	drained := false
-	select {
-	case <-killDone:
-		drained = allTasksDrained.Load()
-	case <-ctx.Done():
-		//Why: Re-check killDone non-blockingly so a simultaneous completion and deadline
-		// expiry does not falsely report an incomplete drain and retain ephemeral credentials.
-		select {
-		case <-killDone:
-			drained = allTasksDrained.Load()
-		default:
+			if !drained {
+				break
+			}
 		}
 	}
 
 	//Why: Strictly honor ctx's deadline when waiting for in-flight notification goroutines
-	// so Drain never exceeds the orchestrator's bounded shutdown window.
+	// without spawning a leaky Wait() goroutine if the 3s or ctx deadline expires.
 	if ctx.Err() == nil {
-		done := make(chan struct{})
-		go func() {
-			m.notifyWG.Wait()
-			close(done)
-		}()
-		notifyTimer := time.NewTimer(3 * time.Second)
-		defer notifyTimer.Stop()
-		select {
-		case <-done:
-		case <-ctx.Done():
-		case <-notifyTimer.C:
-		}
+		notifyCtx, notifyCancel := context.WithTimeout(ctx, 3*time.Second)
+		defer notifyCancel()
+		_ = m.notifyWG.WaitContext(notifyCtx)
 	}
 
 	return drained
@@ -170,14 +206,18 @@ func (m *Manager) Drain(ctx context.Context) bool {
 
 // Shutdown terminates all running background and in-flight synchronous tasks cleanly
 // within the default 4s drain window and waits briefly for in-flight notifications.
+// This convenience helper intentionally uses a shorter 4s timeout for direct/test
+// callers; production server shutdown should call Drain(ctx) with a longer budget
+// (e.g. ShutdownOrchestrator's 30s default) so slow OnComplete hooks finish cleanly.
 // It does not close externally injected ControlCredentials.
 func (m *Manager) Shutdown() {
 	_ = m.ShutdownWithStatus()
 }
 
 // ShutdownWithStatus terminates all running background and in-flight synchronous tasks
-// within the default 4s drain window, waits briefly for in-flight notifications, and
-// reports whether all running tasks drained cleanly. It never closes externally injected
+// within the default 4s convenience drain window, waits briefly for in-flight notifications,
+// and reports whether all running tasks drained cleanly. Production shutdown paths should
+// invoke Drain(ctx) with a 30s+ context budget. It never closes externally injected
 // ControlCredentials.
 func (m *Manager) ShutdownWithStatus() bool {
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 4*time.Second)

@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // BGOutputMode selects how bg_task(action="wait") formats task output.
@@ -225,6 +227,7 @@ type piJSONLContentBlock struct {
 type liveSummaryState struct {
 	logPath      string
 	logOffset    int64
+	skipUntilNL  bool
 	lastFileSize int64
 	lastBufTotal int64
 	lastRunning  bool
@@ -337,18 +340,13 @@ func extractLiveSubagentSummary(bt *bgTask, logPath string, running bool) string
 	defer bt.summaryMu.Unlock()
 
 	if logPath != "" {
-		if fi, err := os.Stat(logPath); err == nil {
-			if bt.liveSummary != nil &&
-				bt.liveSummary.logPath == logPath &&
-				bt.liveSummary.lastFileSize == fi.Size() &&
-				bt.liveSummary.lastRunning == running {
-				return bt.liveSummary.rendered
-			}
-			if f, openErr := os.Open(logPath); openErr == nil {
-				defer func() { _ = f.Close() }()
-				if summary, ok := advanceLiveSummaryFromFile(bt, f, logPath, running); ok {
-					return summary
-				}
+		//Why: Open via OpenTaskLogReadOnly (pinned dirfd + O_NOFOLLOW|O_NONBLOCK + regular-file
+		// verification) instead of raw os.Stat/os.Open so symlinks or FIFOs at <task_log_dir>/<id>.log
+		// cannot redirect summary reads or block the control plane.
+		if f, openErr := security.OpenTaskLogReadOnly(logPath); openErr == nil {
+			defer func() { _ = f.Close() }()
+			if summary, ok := advanceLiveSummaryFromFile(bt, f, logPath, running); ok {
+				return summary
 			}
 		}
 	}
@@ -372,7 +370,11 @@ func extractLiveSubagentSummary(bt *bgTask, logPath string, running bool) string
 	st.consumeReader(bytes.NewReader(raw), running)
 	st.lastBufTotal = bufTotal
 	st.lastRunning = running
-	st.rendered = st.format(running)
+	rendered := st.format(running)
+	if bt.redactFn != nil {
+		rendered = bt.redactFn(rendered)
+	}
+	st.rendered = rendered
 	bt.liveSummary = st
 	return st.rendered
 }
@@ -414,9 +416,14 @@ func advanceLiveSummaryFromFile(bt *bgTask, f *os.File, logPath string, running 
 		_, skipped, _, hasNL, _ := readBoundedLine(br, maxJSONLLineBytes)
 		if hasNL {
 			st.logOffset = tailStart + skipped
+			st.skipUntilNL = false
 			st.consumeBuffered(br, running)
 		} else {
-			st.logOffset = tailStart
+			//Why: Advance past the scanned newline-free tail window and mark skipUntilNL so
+			// subsequent polls make monotonic progress instead of re-reading up to 32 MiB on
+			// every growth tick, while discarding the remainder of this oversized line.
+			st.logOffset = tailStart + skipped
+			st.skipUntilNL = true
 		}
 	} else {
 		if _, seekErr := f.Seek(st.logOffset, io.SeekStart); seekErr != nil {
@@ -428,7 +435,11 @@ func advanceLiveSummaryFromFile(bt *bgTask, f *os.File, logPath string, running 
 
 	st.lastFileSize = size
 	st.lastRunning = running
-	st.rendered = st.format(running)
+	rendered := st.format(running)
+	if bt.redactFn != nil {
+		rendered = bt.redactFn(rendered)
+	}
+	st.rendered = rendered
 	//Why: Return fileReadOK=true even when eventCount==0 so no-event crash logs retain
 	// their file-backed cache instead of falling through to the buffer path and thrashing.
 	return st.rendered, true
@@ -441,6 +452,18 @@ func (st *liveSummaryState) consumeReader(r io.Reader, running bool) {
 func (st *liveSummaryState) consumeBuffered(br *bufio.Reader, running bool) {
 	for {
 		line, rawBytes, oversized, hasNL, eof := readBoundedLine(br, maxJSONLLineBytes)
+		if st.skipUntilNL {
+			if rawBytes > 0 {
+				st.logOffset += rawBytes
+			}
+			if hasNL {
+				st.skipUntilNL = false
+			}
+			if eof {
+				break
+			}
+			continue
+		}
 		if hasNL {
 			st.logOffset += rawBytes
 			if !oversized {

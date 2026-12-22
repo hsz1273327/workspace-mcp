@@ -8,15 +8,30 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
+
+const taskRunIDEnv = "WORKSPACE_MCP_TASK_RUN_ID"
+
+// attachDirectTaskRunTag injects a unique per-execution env marker on direct-mode
+// commands so procutil.KillTaggedProcesses can reap descendants that detach into a
+// new session/process group via setsid/setpgid.
+func attachDirectTaskRunTag(cmd *exec.Cmd, runTag string) {
+	if cmd == nil || strings.TrimSpace(runTag) == "" {
+		return
+	}
+	env := cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	cmd.Env = security.SetEnvPairs(env, [][2]string{{taskRunIDEnv, runTag}})
+}
 
 // bgPreparedCmd holds the command and cleanup hooks returned by a launcher's Prepare callback.
 type bgPreparedCmd struct {
@@ -43,6 +58,7 @@ type bgLaunchSpec struct {
 	RepoRoot         string
 	WorkDir          string
 	CommandLabel     string
+	ReadOnly         bool
 	Timeout          time.Duration
 	DefaultTimeout   time.Duration
 	NotifyOverride   *bool
@@ -76,29 +92,13 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
 	repoRoot := strings.TrimSpace(spec.RepoRoot)
 
-	var (
-		commitBG  func(id string, bt *bgTask) error
-		releaseBG func()
-		err       error
-	)
-	if spec.Reserve != nil {
-		commitBG, releaseBG, err = spec.Reserve(id)
-	} else {
-		commitBG, releaseBG, err = m.reserveBGSlotWithID(id, repoRoot, spec.ExtraCheckLocked)
-	}
+	commitBG, releaseBG, err := m.reserveBGSlotForSpec(spec, id, repoRoot)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseBG()
 
-	defTimeout := spec.DefaultTimeout
-	if defTimeout <= 0 {
-		defTimeout = m.limits.DefaultBGTimeout
-	}
-	if defTimeout <= 0 {
-		defTimeout = 30 * time.Minute
-	}
-	effTimeout := clampTimeout(spec.Timeout, defTimeout, m.limits.MaxBGTimeout)
+	effTimeout := m.resolveBGTimeout(spec.Timeout, spec.DefaultTimeout)
 	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
 	taskCtx = context.WithValue(taskCtx, externalBGTaskIDContextKey{}, id)
 
@@ -109,33 +109,12 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	}
 	if prep == nil || prep.Cmd == nil {
 		cancel()
+		cleanupNilPreparedCmd(prep)
 		return nil, errors.New("background task prepare returned nil command")
 	}
 
 	cmd := prep.Cmd
-	customCancel := prep.CustomCancel
-	if customCancel != nil {
-		//Why: Wrap customCancel in sync.Once so cancellation, kill, cleanupOnFailure,
-		// abortUnregisteredBGTask, and post-exit quiesce paths can never invoke a caller's
-		// cancel callback more than once even if it is not self-idempotent.
-		rawCancel := customCancel
-		var cancelOnce sync.Once
-		customCancel = func() { cancelOnce.Do(rawCancel) }
-	}
-	cleanupPreStart := prep.CleanupPreStart
-	if cleanupPreStart != nil {
-		rawCleanup := cleanupPreStart
-		var cleanupOnce sync.Once
-		cleanupPreStart = func() { cleanupOnce.Do(rawCleanup) }
-	}
-	onComplete := prep.OnComplete
-	if onComplete != nil {
-		//Why: Wrap OnComplete in sync.Once so pre-Start failure, commitBG abort, and
-		// watchBGTask completion can never invoke caller completion hooks twice.
-		rawOnComplete := onComplete
-		var completeOnce sync.Once
-		onComplete = func(status BGStatus) { completeOnce.Do(func() { rawOnComplete(status) }) }
-	}
+	customCancel, cleanupPreStart, onComplete := wrapBGPreparedHooks(prep)
 
 	var (
 		logFile   *os.File
@@ -156,7 +135,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 			logFile = nil
 		}
 		if logPath != "" {
-			_ = os.Remove(logPath)
+			_ = security.RemoveTaskLogNoFollow(logPath)
 			logPath = ""
 		}
 		if prep.TempDir != "" {
@@ -170,131 +149,58 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		}
 	}
 
-	if logDir := m.output.LogDir(); logDir != "" {
-		if mkErr := os.MkdirAll(logDir, 0o700); mkErr != nil {
-			cleanupOnFailure(BGStatusFailed)
-			return nil, fmt.Errorf("create task log dir: %w", mkErr)
-		}
-		logPath = filepath.Join(logDir, id+".log")
-		f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if m.output.LogDir() != "" {
+		//Why: Route background task log creation through OutputProcessor.OpenTaskLog (pinned
+		// os.Root + O_CREATE|O_EXCL, no symlink follow) and assign logPath only after open
+		// succeeds so cleanupOnFailure never deletes a pre-existing directory or symlink.
+		f, lp, openErr := m.output.OpenTaskLog(id)
 		if openErr != nil {
-			cleanupOnFailure(BGStatusFailed)
+			cleanupOnFailure(m.classifyPreStartFailureStatus(taskCtx))
 			return nil, fmt.Errorf("create background log file: %w", openErr)
 		}
 		logFile = f
+		logPath = lp
 	}
 
-	hadCancel := cmd.Cancel != nil
-	procutil.ConfigureManagedProcessGroup(cmd)
-	//Why: ConfigureManagedProcessGroup clears cmd.Cancel so Go's default leader-only
-	// Process.Kill cannot race watchBGTask. Because os/exec rejects setting cmd.Cancel
-	// on commands without a context, we treat a non-nil cmd.Cancel from Prepare (hadCancel)
-	// as the contract signal that cmd is context-backed and re-attach customCancel returning
-	// os.ErrProcessDone so child-context cancellation (e.g. subagent.Engine.Drain) triggers
-	// immediate process-group/container teardown without clobbering clean exits.
-	if hadCancel && customCancel != nil {
-		cmd.Cancel = func() error {
-			customCancel()
-			return os.ErrProcessDone
-		}
-	}
+	buf, redacting, redactFn := m.configureBGCommandIO(cmd, prep, customCancel, logFile)
 
-	var (
-		buf       *lockedBuffer
-		redacting *redactingWriter
-	)
-	if prep.UseRedactingWriter {
-		buf = newLockedBuffer(maxBGMemoryBytes, logFile)
-		var writer io.Writer = buf
-		if prep.Redact != nil {
-			redacting = newRedactingWriter(buf, prep.Redact, prep.RedactMaxLen)
-			writer = redacting
-		}
-		cmd.Stdout = writer
-		cmd.Stderr = writer
-	} else {
-		buf = newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, prep.Redact, prep.RedactMaxLen)
-		cmd.Stdout = buf
-		cmd.Stderr = buf
-	}
-
-	//Why: Re-check both shuttingDown and taskCtx.Err() immediately before cmd.Start() so
-	// shutdown races or pre-Start cancellations never launch a new child process across
-	// any of the five background launchers.
-	// Snapshot both states before cleanupOnFailure invokes cancel() so a pre-Start timeout
-	// is accurately reported as BGStatusTimedOut rather than BGStatusKilled.
-	wasShuttingDown := m.isShuttingDown()
-	ctxErr := taskCtx.Err()
-	if wasShuttingDown {
-		cleanupOnFailure(BGStatusKilled)
-		return nil, errors.New("task manager is shutting down")
-	}
-	if ctxErr != nil {
-		status := BGStatusKilled
-		if errors.Is(ctxErr, context.DeadlineExceeded) {
-			status = BGStatusTimedOut
-		}
-		cleanupOnFailure(status)
-		return nil, ctxErr
-	}
-
-	if err := cmd.Start(); err != nil {
-		cleanupOnFailure(BGStatusFailed)
-		if prep.OnStartError != nil {
-			return nil, prep.OnStartError(cmd, err)
-		}
-		return nil, fmt.Errorf("start background command: %w", err)
+	if preStatus, preErr := m.checkBGPreStartGate(taskCtx); preErr != nil {
+		cleanupOnFailure(preStatus)
+		return nil, preErr
 	}
 
 	rtMode := prep.RuntimeMode
 	if rtMode == "" {
 		rtMode = runtime.ModeDirect
 	}
+	if rtMode == runtime.ModeDirect {
+		attachDirectTaskRunTag(cmd, execID)
+	}
 
-	//Why: Run CleanupPreStart (such as DevContainer override temp config cleanup) BEFORE
-	// prevOnComplete (which releases activeLifecycle / repo locks), so concurrent same-repo
-	// operations can never observe leftover temp artifacts after lock release.
-	finalOnComplete := onComplete
-	if cleanupPreStart != nil {
-		prevOnComplete := finalOnComplete
-		finalOnComplete = func(status BGStatus) {
-			cleanupPreStart()
-			if prevOnComplete != nil {
-				prevOnComplete(status)
-			}
+	if err := cmd.Start(); err != nil {
+		cleanupOnFailure(m.classifyPreStartFailureStatus(taskCtx))
+		if prep.OnStartError != nil {
+			return nil, prep.OnStartError(cmd, err)
 		}
+		return nil, fmt.Errorf("start background command: %w", err)
 	}
 
-	bt := &bgTask{
-		info: BGTaskInfo{
-			ID:          id,
-			Kind:        spec.Kind,
-			Project:     spec.Project,
-			WorkDir:     spec.WorkDir,
-			Command:     spec.CommandLabel,
-			Status:      BGStatusRunning,
-			StartedAt:   time.Now(),
-			LogPath:     logPath,
-			RuntimeMode: rtMode,
-		},
-		repoRoot:       repoRoot,
-		execID:         execID,
-		cmd:            cmd,
-		cancel:         cancel,
-		customCancel:   customCancel,
-		formatSummary:  prep.FormatSummary,
-		buf:            buf,
-		logFile:        logFile,
-		tempDir:        prep.TempDir,
-		doneCh:         make(chan struct{}),
-		beforeReap:     prep.BeforeReap,
-		onReaped:       prep.OnReaped,
-		onComplete:     finalOnComplete,
-		notifyOverride: cloneBoolPtr(spec.NotifyOverride),
-	}
-	if redacting != nil {
-		bt.flushFn = func() { _ = redacting.Flush() }
-	}
+	bt := buildLaunchedBGTask(spec, prep, bgTaskLaunchArtifacts{
+		id:              id,
+		execID:          execID,
+		repoRoot:        repoRoot,
+		logPath:         logPath,
+		rtMode:          rtMode,
+		cmd:             cmd,
+		cancel:          cancel,
+		customCancel:    customCancel,
+		cleanupPreStart: cleanupPreStart,
+		onComplete:      onComplete,
+		buf:             buf,
+		logFile:         logFile,
+		redacting:       redacting,
+		redactFn:        redactFn,
+	})
 
 	handedOff = true
 	if err := commitBG(id, bt); err != nil {
@@ -319,11 +225,223 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	return &snap, nil
 }
 
+func (m *Manager) reserveBGSlotForSpec(spec bgLaunchSpec, id, repoRoot string) (commit func(id string, bt *bgTask) error, release func(), err error) {
+	if spec.Reserve != nil {
+		return spec.Reserve(id)
+	}
+	return m.reserveBGSlot(id, repoRoot, spec.ReadOnly, spec.ExtraCheckLocked)
+}
+
+func (m *Manager) resolveBGTimeout(timeout, defaultOverride time.Duration) time.Duration {
+	defTimeout := defaultOverride
+	if defTimeout <= 0 {
+		defTimeout = m.limits.DefaultBGTimeout
+	}
+	if defTimeout <= 0 {
+		defTimeout = 30 * time.Minute
+	}
+	return clampTimeout(timeout, defTimeout, m.limits.MaxBGTimeout)
+}
+
+func cleanupNilPreparedCmd(prep *bgPreparedCmd) {
+	if prep == nil {
+		return
+	}
+	if prep.CustomCancel != nil {
+		prep.CustomCancel()
+	}
+	if prep.TempDir != "" {
+		_ = os.RemoveAll(prep.TempDir)
+	}
+	if prep.CleanupPreStart != nil {
+		prep.CleanupPreStart()
+	}
+	if prep.OnComplete != nil {
+		prep.OnComplete(BGStatusFailed)
+	}
+}
+
+func wrapBGPreparedHooks(prep *bgPreparedCmd) (customCancel func(), cleanupPreStart func(), onComplete func(BGStatus)) {
+	if prep.CustomCancel != nil {
+		//Why: Wrap customCancel in sync.Once so cancellation, kill, cleanupOnFailure,
+		// abortUnregisteredBGTask, and post-exit quiesce paths can never invoke a caller's
+		// cancel callback more than once even if it is not self-idempotent.
+		rawCancel := prep.CustomCancel
+		var cancelOnce sync.Once
+		customCancel = func() { cancelOnce.Do(rawCancel) }
+	}
+	if prep.CleanupPreStart != nil {
+		rawCleanup := prep.CleanupPreStart
+		var cleanupOnce sync.Once
+		cleanupPreStart = func() { cleanupOnce.Do(rawCleanup) }
+	}
+	if prep.OnComplete != nil {
+		//Why: Wrap OnComplete in sync.Once so pre-Start failure, commitBG abort, and
+		// watchBGTask completion can never invoke caller completion hooks twice.
+		rawOnComplete := prep.OnComplete
+		var completeOnce sync.Once
+		onComplete = func(status BGStatus) { completeOnce.Do(func() { rawOnComplete(status) }) }
+	}
+	return customCancel, cleanupPreStart, onComplete
+}
+
+func (m *Manager) configureBGCommandIO(cmd *exec.Cmd, prep *bgPreparedCmd, customCancel func(), logFile *os.File) (*lockedBuffer, *redactingWriter, func([]byte) []byte) {
+	hadCancel := cmd.Cancel != nil
+	procutil.ConfigureManagedProcessGroup(cmd)
+	//Why: ConfigureManagedProcessGroup clears cmd.Cancel so Go's default leader-only
+	// Process.Kill cannot race watchBGTask. Because os/exec rejects setting cmd.Cancel
+	// on commands without a context, we treat a non-nil cmd.Cancel from Prepare (hadCancel)
+	// as the contract signal that cmd is context-backed and re-attach customCancel returning
+	// os.ErrProcessDone so child-context cancellation (e.g. subagent.Engine.Drain) triggers
+	// immediate process-group/container teardown without clobbering clean exits.
+	if hadCancel && customCancel != nil {
+		cmd.Cancel = func() error {
+			customCancel()
+			return os.ErrProcessDone
+		}
+	}
+
+	var (
+		buf       *lockedBuffer
+		redacting *redactingWriter
+	)
+	redactFn, redactMaxLen := m.composeBGRedactor(prep.Redact, prep.RedactMaxLen)
+	if prep.UseRedactingWriter {
+		buf = newLockedBuffer(maxBGMemoryBytes, logFile)
+		var writer io.Writer = buf
+		if redactFn != nil {
+			redacting = newRedactingWriter(buf, redactFn, redactMaxLen)
+			writer = redacting
+		}
+		cmd.Stdout = writer
+		cmd.Stderr = writer
+	} else {
+		buf = newLockedBufferWithRedactor(maxBGMemoryBytes, logFile, redactFn, redactMaxLen)
+		cmd.Stdout = buf
+		cmd.Stderr = buf
+	}
+	return buf, redacting, redactFn
+}
+
+// checkBGPreStartGate re-checks both shuttingDown and taskCtx.Err() immediately before
+// cmd.Start() so shutdown races or pre-Start cancellations never launch a new child process.
+// Snapshot both states before cleanupOnFailure invokes cancel() so a pre-Start timeout
+// is accurately reported as BGStatusTimedOut rather than BGStatusKilled.
+func (m *Manager) checkBGPreStartGate(taskCtx context.Context) (BGStatus, error) {
+	if m.isShuttingDown() {
+		return BGStatusKilled, errors.New("task manager is shutting down")
+	}
+	if ctxErr := taskCtx.Err(); ctxErr != nil {
+		status := BGStatusKilled
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			status = BGStatusTimedOut
+		}
+		return status, ctxErr
+	}
+	return "", nil
+}
+
+type bgTaskLaunchArtifacts struct {
+	id              string
+	execID          string
+	repoRoot        string
+	logPath         string
+	rtMode          runtime.Mode
+	cmd             *exec.Cmd
+	cancel          context.CancelFunc
+	customCancel    func()
+	cleanupPreStart func()
+	onComplete      func(BGStatus)
+	buf             *lockedBuffer
+	logFile         *os.File
+	redacting       *redactingWriter
+	redactFn        func([]byte) []byte
+}
+
+func buildLaunchedBGTask(spec bgLaunchSpec, prep *bgPreparedCmd, a bgTaskLaunchArtifacts) *bgTask {
+	//Why: Run CleanupPreStart (such as DevContainer override temp config cleanup) BEFORE
+	// prevOnComplete (which releases activeLifecycle / repo locks), so concurrent same-repo
+	// operations can never observe leftover temp artifacts after lock release.
+	finalOnComplete := a.onComplete
+	if a.cleanupPreStart != nil {
+		prevOnComplete := finalOnComplete
+		finalOnComplete = func(status BGStatus) {
+			a.cleanupPreStart()
+			if prevOnComplete != nil {
+				prevOnComplete(status)
+			}
+		}
+	}
+
+	var summaryRedactFn func(string) string
+	if a.redactFn != nil {
+		summaryRedactFn = func(s string) string {
+			return string(a.redactFn([]byte(s)))
+		}
+	}
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:          a.id,
+			Kind:        spec.Kind,
+			Project:     spec.Project,
+			WorkDir:     spec.WorkDir,
+			Command:     spec.CommandLabel,
+			Status:      BGStatusRunning,
+			StartedAt:   time.Now(),
+			LogPath:     a.logPath,
+			RuntimeMode: a.rtMode,
+		},
+		repoRoot:       a.repoRoot,
+		execID:         a.execID,
+		cmd:            a.cmd,
+		readOnly:       spec.ReadOnly,
+		cancel:         a.cancel,
+		customCancel:   a.customCancel,
+		formatSummary:  prep.FormatSummary,
+		redactFn:       summaryRedactFn,
+		buf:            a.buf,
+		logFile:        a.logFile,
+		tempDir:        prep.TempDir,
+		doneCh:         make(chan struct{}),
+		beforeReap:     prep.BeforeReap,
+		onReaped:       prep.OnReaped,
+		onComplete:     finalOnComplete,
+		notifyOverride: cloneBoolPtr(spec.NotifyOverride),
+	}
+	if a.redacting != nil {
+		bt.flushFn = func() { _ = a.redacting.Flush() }
+	}
+	return bt
+}
+
+// classifyPreStartFailureStatus maps a post-Prepare / pre-Start failure (such as log
+// creation or cmd.Start) to the terminal BGStatus required by the supervisor shutdown
+// contract.
+// Why: Snapshot m.isShuttingDown() and taskCtx.Err() before cleanupOnFailure invokes
+// cancel() so shutdown races report BGStatusKilled and deadline expiry reports
+// BGStatusTimedOut rather than misreporting BGStatusFailed.
+func (m *Manager) classifyPreStartFailureStatus(taskCtx context.Context) BGStatus {
+	if m.isShuttingDown() {
+		return BGStatusKilled
+	}
+	if ctxErr := taskCtx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return BGStatusTimedOut
+		}
+		return BGStatusKilled
+	}
+	return BGStatusFailed
+}
+
 // reserveBGSlotWithID atomically reserves a background-task concurrency slot under m.mu.
 // Callers must defer release() and invoke commit(id, bt) once cmd.Start() succeeds;
 // commit re-checks m.shuttingDown in the same critical section and terminates the
 // child process group if Shutdown() raced with task startup.
 func (m *Manager) reserveBGSlotWithID(taskID, repoRoot string, extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
+	return m.reserveBGSlot(taskID, repoRoot, false, extraCheckLocked)
+}
+
+func (m *Manager) reserveBGSlot(taskID, repoRoot string, readOnly bool, extraCheckLocked func() error) (commit func(id string, bt *bgTask) error, release func(), err error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
 	trimmedTaskID := strings.TrimSpace(taskID)
 	m.mu.Lock()
@@ -355,6 +473,15 @@ func (m *Manager) reserveBGSlotWithID(taskID, repoRoot string, extraCheckLocked 
 			m.pendingBGRoots = make(map[string]int)
 		}
 		m.pendingBGRoots[trimmedRoot]++
+		//Why: Track read-only pending BG launches as a subset of pendingBGRoots so
+		// DevContainer lifecycle and scoped-dispatch gates still see pendingBGRoots > 0,
+		// while concurrent repo writers do not spuriously fail fast during review Prepare.
+		if readOnly {
+			if m.pendingReadOnlyBGRoots == nil {
+				m.pendingReadOnlyBGRoots = make(map[string]int)
+			}
+			m.pendingReadOnlyBGRoots[trimmedRoot]++
+		}
 		if trimmedTaskID != "" {
 			if m.pendingBGTaskRoots == nil {
 				m.pendingBGTaskRoots = make(map[string]string)
@@ -376,6 +503,12 @@ func (m *Manager) reserveBGSlotWithID(taskID, repoRoot string, extraCheckLocked 
 				m.pendingBGRoots[trimmedRoot]--
 				if m.pendingBGRoots[trimmedRoot] <= 0 {
 					delete(m.pendingBGRoots, trimmedRoot)
+				}
+				if readOnly {
+					m.pendingReadOnlyBGRoots[trimmedRoot]--
+					if m.pendingReadOnlyBGRoots[trimmedRoot] <= 0 {
+						delete(m.pendingReadOnlyBGRoots, trimmedRoot)
+					}
 				}
 				if trimmedTaskID != "" {
 					delete(m.pendingBGTaskRoots, trimmedTaskID)
@@ -414,165 +547,4 @@ func (m *Manager) reserveBGSlotWithID(taskID, repoRoot string, extraCheckLocked 
 		return nil
 	}
 	return commit, release, nil
-}
-
-// reserveDevContainerLifecycleBGSlot atomically checks that no sync, BG, or lifecycle
-// operation is active on repoRoot, reserves a BG slot, and marks repoRoot as undergoing
-// a Dev Container lifecycle operation until either release() (on startup failure) or
-// releaseLifecycle() (on task completion/abort) is called.
-func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act string) (commit func(id string, bt *bgTask) error, release func(), releaseLifecycle func(), err error) {
-	trimmedRoot := strings.TrimSpace(repoRoot)
-	m.mu.Lock()
-	if m.shuttingDown {
-		m.mu.Unlock()
-		return nil, nil, nil, errors.New("task manager is shutting down")
-	}
-	if trimmedRoot != "" {
-		if m.activeLifecycle[trimmedRoot] > 0 || m.activeSync[trimmedRoot] > 0 || m.activeScopedDispatch[trimmedRoot] > 0 || m.pendingBGRoots[trimmedRoot] > 0 || m.activeGitWrite[trimmedRoot] != "" || m.activeSyncGitWrite[trimmedRoot] > 0 {
-			m.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
-		}
-		for _, t := range m.tasks {
-			t.mu.Lock()
-			busy := t.info.Status == BGStatusRunning && t.repoRoot == trimmedRoot
-			t.mu.Unlock()
-			if busy {
-				m.mu.Unlock()
-				return nil, nil, nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
-			}
-		}
-	}
-	active := 0
-	for _, t := range m.tasks {
-		t.mu.Lock()
-		if t.info.Status == BGStatusRunning {
-			active++
-		}
-		t.mu.Unlock()
-	}
-	if m.limits.MaxBGTasks > 0 && active+m.pendingBG >= m.limits.MaxBGTasks {
-		m.mu.Unlock()
-		return nil, nil, nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
-	}
-	m.pendingBG++
-	if trimmedRoot != "" {
-		if m.pendingBGRoots == nil {
-			m.pendingBGRoots = make(map[string]int)
-		}
-		m.pendingBGRoots[trimmedRoot]++
-		if m.activeLifecycle == nil {
-			m.activeLifecycle = make(map[string]int)
-		}
-		m.activeLifecycle[trimmedRoot]++
-	}
-	m.pendingBGWG.Add(1)
-	m.mu.Unlock()
-
-	var pendingWGDone sync.Once
-	finishPendingWG := func() { pendingWGDone.Do(func() { m.pendingBGWG.Done() }) }
-
-	var lifecycleOnce sync.Once
-	releaseLifecycle = func() {
-		lifecycleOnce.Do(func() {
-			if trimmedRoot == "" {
-				return
-			}
-			m.mu.Lock()
-			m.activeLifecycle[trimmedRoot]--
-			if m.activeLifecycle[trimmedRoot] <= 0 {
-				delete(m.activeLifecycle, trimmedRoot)
-			}
-			m.mu.Unlock()
-		})
-	}
-
-	settled := false
-	releaseLocked := func() {
-		if !settled {
-			m.pendingBG--
-			if trimmedRoot != "" {
-				m.pendingBGRoots[trimmedRoot]--
-				if m.pendingBGRoots[trimmedRoot] <= 0 {
-					delete(m.pendingBGRoots, trimmedRoot)
-				}
-			}
-			settled = true
-		}
-	}
-	release = func() {
-		m.mu.Lock()
-		wasUnsettled := !settled
-		releaseLocked()
-		m.mu.Unlock()
-		if wasUnsettled {
-			releaseLifecycle()
-		}
-		finishPendingWG()
-	}
-	commit = func(id string, bt *bgTask) error {
-		m.mu.Lock()
-		releaseLocked()
-		if m.shuttingDown {
-			m.mu.Unlock()
-			abortUnregisteredBGTask(bt)
-			releaseLifecycle()
-			finishPendingWG()
-			return errors.New("task manager is shutting down")
-		}
-		bt.trackedInBGWG = true
-		m.bgWG.Add(1)
-		m.tasks[id] = bt
-		m.pruneFinishedLocked()
-		m.mu.Unlock()
-		finishPendingWG()
-		return nil
-	}
-	return commit, release, releaseLifecycle, nil
-}
-
-func abortUnregisteredBGTask(bt *bgTask) {
-	if bt == nil {
-		return
-	}
-	//Why: Pin the leader PID before killing/reaping and always fire bt.onReaped()
-	// immediately after cmd.Wait() (strictly before bt.onComplete) so downstream
-	// policy hooks (e.g. enforceRolePolicy -> prepCmd.Cancel) see ReapGuard marked
-	// reaped and can never send raw -pid signals to a recycled PGID.
-	var pin *procutil.ProcessGroupPin
-	if bt.cmd != nil {
-		pin = procutil.PinProcessGroup(bt.cmd)
-		defer pin.Close()
-	}
-	if bt.cancel != nil {
-		bt.cancel()
-	}
-	if bt.cmd != nil {
-		//Why: Fall back to bt.cmd.Process.Kill() if strict -pgid signaling fails
-		// (e.g. escaped PGID or EPERM on group) so bt.cmd.Wait() cannot hang Shutdown.
-		procutil.KillProcessGroupOrProcess(bt.cmd, syscall.SIGKILL)
-	}
-	if bt.customCancel != nil {
-		bt.customCancel()
-	}
-	if bt.cmd != nil && bt.cmd.Process != nil {
-		_ = bt.cmd.Wait()
-	}
-	bt.mu.Lock()
-	bt.reaped = true
-	bt.mu.Unlock()
-	if bt.onReaped != nil {
-		bt.onReaped()
-	}
-	if bt.logFile != nil {
-		_ = bt.logFile.Close()
-	}
-	if bt.info.LogPath != "" {
-		_ = os.Remove(bt.info.LogPath)
-	}
-	if bt.tempDir != "" {
-		_ = os.RemoveAll(bt.tempDir)
-	}
-	if bt.onComplete != nil {
-		bt.onComplete(BGStatusKilled)
-	}
 }

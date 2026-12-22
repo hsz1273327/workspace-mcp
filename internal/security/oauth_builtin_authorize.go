@@ -215,7 +215,12 @@ func (s *BuiltinOAuthServer) handleAuthorizePost(w http.ResponseWriter, r *http.
 		return
 	}
 
-	if !verifyPassword(password, s.adminPassword) {
+	busyLimited, passOK := s.verifyAdminPasswordWithGlobalLimit(password, globalLimited)
+	if busyLimited {
+		renderRateLimited()
+		return
+	}
+	if !passOK {
 		if globalLimited {
 			renderRateLimited()
 			return

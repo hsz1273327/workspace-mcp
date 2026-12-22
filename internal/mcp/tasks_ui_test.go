@@ -667,3 +667,136 @@ func TestTasksDashboardRedesignedElementsAndCSP(t *testing.T) {
 		t.Fatalf("dashboard CSP must not contain unsafe-inline: %q", csp)
 	}
 }
+
+func TestTasksAPIKillHidesOutOfScopeTaskExistence(t *testing.T) {
+	root := t.TempDir()
+	repoA := filepath.Join(root, "github.com", "acme", "repo-a")
+	repoB := filepath.Join(root, "github.com", "acme", "repo-b")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatalf("mkdir repo-a: %v", err)
+	}
+	if err := os.MkdirAll(repoB, 0o755); err != nil {
+		t.Fatalf("mkdir repo-b: %v", err)
+	}
+
+	t.Setenv("TEST_KILL_ORACLE_ADMIN_PASS", "super-secret-admin-pass-1234")
+	t.Setenv("TEST_KILL_ORACLE_SIGN_SECRET", "0123456789abcdef0123456789abcdef")
+
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = false
+	cfg.Auth.Mode = "oauth"
+	cfg.Auth.OAuth.Provider = "builtin"
+	cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	cfg.Auth.OAuth.Builtin.AdminPasswordEnv = "TEST_KILL_ORACLE_ADMIN_PASS"
+	cfg.Auth.OAuth.Builtin.SigningSecretEnv = "TEST_KILL_ORACLE_SIGN_SECRET"
+	cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{"https://client.example.com/cb/"}
+	cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
+		"repo-a-writer": {
+			AllowedProjects: []string{"github.com/acme/repo-a"},
+			AllowedTools:    []string{"bg_task", "start_bg"},
+		},
+	}
+	cfg.Workspace.Root = root
+	cfg.Workspace.AllowedProjects = []string{"github.com/acme/repo-a", "github.com/acme/repo-b"}
+	cfg.Server.TasksUIEnabled = true
+	cfg.Server.TasksPath = "/tasks"
+
+	oauthSrv, err := security.NewBuiltinOAuthServer(security.BuiltinOAuthOptions{
+		PublicURL:                  cfg.Auth.OAuth.PublicURL,
+		MCPPath:                    cfg.Server.MCPPath,
+		AdminPassword:              "super-secret-admin-pass-1234",
+		SigningSecret:              []byte("0123456789abcdef0123456789abcdef"),
+		AllowedRedirectURIPrefixes: cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes,
+		Clients: []security.BuiltinOAuthClient{
+			{ClientID: "repo-a-writer"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBuiltinOAuthServer: %v", err)
+	}
+
+	guard, err := security.NewPathGuard(root, cfg.Workspace.AllowedProjects)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 32768, []string{"TOKEN", "SECRET"})
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	mgr := task.NewManager(guard, router, outProc, task.Limits{
+		DefaultSyncTimeout: 5 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		MaxBGTasks:         4,
+		MaxRetainedBGTasks: 10,
+		BGTaskRetention:    time.Hour,
+		DefaultBGTimeout:   10 * time.Second,
+		MaxBGTimeout:       30 * time.Second,
+	})
+	t.Cleanup(mgr.Shutdown)
+
+	infoB, err := mgr.StartBG("", "github.com/acme/repo-b", "sleep 10", 10*time.Second)
+	if err != nil {
+		t.Fatalf("StartBG repo-b: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = mgr.KillBG(infoB.ID)
+		_, _ = mgr.WaitBG(context.Background(), infoB.ID, 0, 1024, 5*time.Second)
+	})
+
+	handler, err := NewHTTPHandler(Dependencies{
+		Version:     "test",
+		Config:      cfg,
+		Auth:        oauthSrv,
+		OAuthServer: oauthSrv,
+		Workspace:   workspace.NewService(guard),
+		Tasks:       mgr,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+
+	// Login as repo-a-writer via /tasks/login.
+	recLoginGet := httptest.NewRecorder()
+	handler.ServeHTTP(recLoginGet, httptest.NewRequest(http.MethodGet, "http://localhost/tasks/login", nil))
+	csrfRe := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
+	m := csrfRe.FindStringSubmatch(recLoginGet.Body.String())
+	if len(m) != 2 {
+		t.Fatalf("csrf_token not found in login HTML")
+	}
+	form := url.Values{
+		"csrf_token": {m[1]},
+		"client_id":  {"repo-a-writer"},
+		"password":   {"super-secret-admin-pass-1234"},
+	}
+	loginReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(form.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range recLoginGet.Result().Cookies() {
+		loginReq.AddCookie(c)
+	}
+	recLoginPost := httptest.NewRecorder()
+	handler.ServeHTTP(recLoginPost, loginReq)
+	if recLoginPost.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tasks/login expected 303, got %d", recLoginPost.Code)
+	}
+	sessCookies := recLoginPost.Result().Cookies()
+
+	doKill := func(id string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/api/"+id+"/kill", nil)
+		req.Header.Set("X-Requested-With", "workspace-mcp-ui")
+		for _, c := range sessCookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	recOutOfScope := doKill(infoB.ID)
+	recMissing := doKill("bg-does-not-exist")
+	if recOutOfScope.Code != http.StatusNotFound || recMissing.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for both out-of-scope and missing kill, got outOfScope=%d (%s) missing=%d (%s)",
+			recOutOfScope.Code, recOutOfScope.Body.String(), recMissing.Code, recMissing.Body.String())
+	}
+	if recOutOfScope.Body.String() != recMissing.Body.String() {
+		t.Fatalf("kill error body leaked task existence: outOfScope=%q vs missing=%q",
+			recOutOfScope.Body.String(), recMissing.Body.String())
+	}
+}

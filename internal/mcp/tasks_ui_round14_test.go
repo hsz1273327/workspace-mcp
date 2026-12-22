@@ -1,6 +1,8 @@
 package mcp
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -8,6 +10,7 @@ import (
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/task"
 )
 
 func TestTasksUIKill_CookieAuthCannotSkipCSRFWithForgedBearerHeader(t *testing.T) {
@@ -71,5 +74,48 @@ func TestTasksUIKill_CookieAuthCannotSkipCSRFWithForgedBearerHeader(t *testing.T
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for cookie-auth kill without X-Requested-With even with forged Authorization header, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestTasksUITail_DistinguishesNotFoundFromInternalError(t *testing.T) {
+	deps := newTestDeps(t, true)
+	deps.Config.Server.AllowedHosts = []string{"mcp.example.com"}
+	deps.Config.Server.TasksUIEnabled = true
+	deps.Config.Server.TasksPath = "/tasks"
+	deps.Config.Auth.LocalDevBypass = true
+
+	handler, err := NewHTTPHandler(deps)
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+
+	origTail := tailBGAuthorizedFn
+	t.Cleanup(func() { tailBGAuthorizedFn = origTail })
+
+	// 1. Missing task maps to 404.
+	tailBGAuthorizedFn = func(*task.Manager, string, int, func(string) error) (*task.PollResult, error) {
+		return nil, fmt.Errorf("%w: %q", task.ErrTaskNotFound, "bg-missing")
+	}
+	req := httptest.NewRequest(http.MethodGet, "/tasks/api/bg-missing", nil)
+	req.Host = "mcp.example.com"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for ErrTaskNotFound, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Unexpected internal error maps to 500 with generic message, not 404.
+	tailBGAuthorizedFn = func(*task.Manager, string, int, func(string) error) (*task.PollResult, error) {
+		return nil, errors.New("unexpected backend read failure")
+	}
+	req = httptest.NewRequest(http.MethodGet, "/tasks/api/bg-1", nil)
+	req.Host = "mcp.example.com"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for unexpected tail error, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); body == "" || body == `{"error":"task not found"}` {
+		t.Fatalf("unexpected 500 body: %q", body)
 	}
 }

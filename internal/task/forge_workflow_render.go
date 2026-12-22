@@ -21,6 +21,17 @@ func RenderIssueBody(repoRoot, templateDir string, req ForgeWorkflowRequest) (st
 	if strings.TrimSpace(req.Scope) == "" {
 		return "", errors.New("create_issue requires non-empty scope")
 	}
+	//Why: Reject checkpoint-like lines, checkpoint section headings, or checkpoint markers
+	// inside free-form narrative fields so callers cannot forge pre-checked items via create_issue.
+	if hasCheckpointInjection(req.Background) {
+		return "", errors.New("create_issue background cannot contain checkpoint lines, checkpoint headings, or checkpoint markers")
+	}
+	if hasCheckpointInjection(req.Scope) {
+		return "", errors.New("create_issue scope cannot contain checkpoint lines, checkpoint headings, or checkpoint markers")
+	}
+	if hasCheckpointInjection(req.Invariants) {
+		return "", errors.New("create_issue invariants cannot contain checkpoint lines, checkpoint headings, or checkpoint markers")
+	}
 	if len(req.Checkpoints) == 0 {
 		return "", errors.New("create_issue requires at least one structured checkpoint")
 	}
@@ -40,13 +51,30 @@ func RenderIssueBody(repoRoot, templateDir string, req ForgeWorkflowRequest) (st
 		}
 		cpLines = append(cpLines, fmt.Sprintf("- [ ] [%s] %s", kind, text))
 	}
-	checkpointsBlock := strings.Join(cpLines, "\n")
+	checkpointsBlock := checkpointSectionStartMarker + "\n" + strings.Join(cpLines, "\n") + "\n" + checkpointSectionEndMarker
 	invariants := strings.TrimSpace(req.Invariants)
 	if invariants == "" {
 		invariants = "- Follow workspace-mcp security boundaries and bilingual documentation alignment."
 	}
 
+	var rendered string
 	if tpl := loadRepoIssueTemplate(repoRoot, templateDir); tpl != "" {
+		//Why: Validate repo-local templates fail-closed so a malicious template cannot inject
+		// pre-checked items or drop structured checkpoints by omitting {{checkpoints}}.
+		for _, rawLine := range strings.Split(tpl, "\n") {
+			trimmed := strings.TrimSpace(rawLine)
+			if strings.Contains(trimmed, "workspace-mcp:checkpoints:") || checkpointLineRe.MatchString(trimmed) {
+				return "", errors.New("repo issue template cannot contain pre-defined checkpoint lines or checkpoint markers")
+			}
+		}
+		hasPlaceholder := strings.Contains(tpl, "{{checkpoints}}")
+		if !hasPlaceholder {
+			for _, rawLine := range strings.Split(tpl, "\n") {
+				if isCheckpointSectionHeading(strings.TrimSpace(rawLine)) {
+					return "", errors.New("repo issue template defines a checkpoint heading without the {{checkpoints}} placeholder")
+				}
+			}
+		}
 		repl := strings.NewReplacer(
 			"{{title}}", strings.TrimSpace(req.Title),
 			"{{background}}", strings.TrimSpace(req.Background),
@@ -54,24 +82,41 @@ func RenderIssueBody(repoRoot, templateDir string, req ForgeWorkflowRequest) (st
 			"{{invariants}}", invariants,
 			"{{checkpoints}}", checkpointsBlock,
 		)
-		rendered := repl.Replace(tpl)
-		if !strings.Contains(rendered, "## 检查点 / Checkpoints") {
+		rendered = repl.Replace(tpl)
+		if !hasPlaceholder {
 			rendered = strings.TrimRight(rendered, "\n") + "\n\n## 检查点 / Checkpoints\n\n" + checkpointsBlock + "\n"
 		}
-		return rendered, nil
+	} else {
+		var b strings.Builder
+		b.WriteString("## 背景 / Background\n\n")
+		b.WriteString(strings.TrimSpace(req.Background))
+		b.WriteString("\n\n## 目标与方案 / Proposed Scope\n\n")
+		b.WriteString(strings.TrimSpace(req.Scope))
+		b.WriteString("\n\n## 安全与工程边界 / Invariants\n\n")
+		b.WriteString(invariants)
+		b.WriteString("\n\n## 检查点 / Checkpoints\n\n")
+		b.WriteString(checkpointsBlock)
+		b.WriteString("\n")
+		rendered = b.String()
 	}
 
-	var b strings.Builder
-	b.WriteString("## 背景 / Background\n\n")
-	b.WriteString(strings.TrimSpace(req.Background))
-	b.WriteString("\n\n## 目标与方案 / Proposed Scope\n\n")
-	b.WriteString(strings.TrimSpace(req.Scope))
-	b.WriteString("\n\n## 安全与工程边界 / Invariants\n\n")
-	b.WriteString(invariants)
-	b.WriteString("\n\n## 检查点 / Checkpoints\n\n")
-	b.WriteString(checkpointsBlock)
-	b.WriteString("\n")
-	return b.String(), nil
+	//Why: Post-render round-trip verification guarantees that the rendered issue body parses
+	// to the exact structured unchecked checkpoints with zero stray checkpoint lines.
+	if hasStrayCheckpointLines(rendered) {
+		return "", errors.New("rendered issue body contains stray checkpoint lines outside the bounded checkpoint section")
+	}
+	parsed := ParseIssueCheckpoints(rendered)
+	if len(parsed) != len(req.Checkpoints) {
+		return "", fmt.Errorf("rendered issue body checkpoint count mismatch: got %d, want %d", len(parsed), len(req.Checkpoints))
+	}
+	for i, cp := range req.Checkpoints {
+		if parsed[i].Checked || parsed[i].Evidence != "" ||
+			parsed[i].Kind != strings.ToLower(strings.TrimSpace(cp.Kind)) ||
+			parsed[i].Text != strings.TrimSpace(cp.Text) {
+			return "", fmt.Errorf("rendered issue body checkpoint #%d does not match structured input", i+1)
+		}
+	}
+	return rendered, nil
 }
 
 func loadRepoIssueTemplate(repoRoot, templateDir string) string {

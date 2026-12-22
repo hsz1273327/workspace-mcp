@@ -15,17 +15,42 @@ import (
 
 // Package-level hooks overridable in tests to exercise unpinned and WaitBeforeReap paths.
 var (
-	pinProcessGroupInWaitFn      = PinProcessGroup
-	waitBeforeReapInWaitFn       = WaitBeforeReap
-	osProcessKillSafeAfterReapFn = OSProcessKillSafeAfterReap
-	processKillFallbackFn        = func(cmd *exec.Cmd) error { return cmd.Process.Kill() }
+	pinProcessGroupInWaitFn          = PinProcessGroup
+	waitBeforeReapInWaitFn           = WaitBeforeReap
+	osProcessKillSafeAfterReapFn     = OSProcessKillSafeAfterReap
+	processHasKernelHandleFn         = processHasKernelHandle
+	processKillSafeAfterReapInWaitFn = ProcessKillSafeAfterReap
+	linuxPidfdUsableFn               = linuxPidfdUsable
+	processKillFallbackFn            = func(cmd *exec.Cmd) error { return cmd.Process.Kill() }
 )
 
 // OSProcessKillSafeAfterReap reports whether Go's os.Process.Kill() is guaranteed
 // free of post-reap PID-reuse races on the current platform (Windows uses a process
-// HANDLE; Linux uses pidfd or waitid pre-reap statusDone synchronization).
+// HANDLE; Linux requires usable pidfd support so Go does not fall back to raw PID signaling).
 func OSProcessKillSafeAfterReap() bool {
-	return runtime.GOOS == "windows" || runtime.GOOS == "linux"
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	if runtime.GOOS == "linux" {
+		return linuxPidfdUsableFn()
+	}
+	return false
+}
+
+// ProcessKillSafeAfterReap reports whether Go's os.Process.Kill() is guaranteed
+// free of post-reap PID-reuse races for this specific started cmd.
+// Why: Even when pidfd_open/pidfd_send_signal/waitid succeed, Go's os.Process
+// only uses pidfd-backed Kill() when os.StartProcess (clone(CLONE_PIDFD)) actually
+// obtained a kernel handle for cmd.Process. Verifying Go's actual kernel handle
+// (Windows HANDLE or Linux /proc/self/fd pidfd) ensures we never assume pidfd-backed
+// Kill() when Go fell back to raw numeric PIDs.
+// Callers must evaluate this after cmd.Start() and BEFORE PinProcessGroup(cmd) or
+// cmd.Wait().
+func ProcessKillSafeAfterReap(cmd *exec.Cmd) bool {
+	if !osProcessKillSafeAfterReapFn() {
+		return false
+	}
+	return processHasKernelHandleFn(cmd)
 }
 
 const (
@@ -55,25 +80,35 @@ func ExtractExitCode(cmd *exec.Cmd, err error) int {
 // ReapGuard serializes child process reap completion with process-group signaling
 // so concurrent Cancel() paths never send raw signals to a PID/PGID after Wait() returns.
 type ReapGuard struct {
-	mu     sync.Mutex
-	reaped bool
-	pin    *ProcessGroupPin
+	mu               sync.Mutex
+	reaped           bool
+	pin              *ProcessGroupPin
+	safePostReapKill atomic.Bool
 }
 
 // Pin opens a pidfd-backed ProcessGroupPin for cmd (when supported on this OS)
-// and attaches it to the guard so DoIfNotReaped continues allowing safe -pid
-// signaling until ClosePin releases the pin. Returns true if pinned.
+// and attaches it to the guard for lifecycle tracking until ClosePin releases it.
+// DoIfNotReaped still strictly refuses raw -pid signaling once MarkReaped is called.
 func (g *ReapGuard) Pin(cmd *exec.Cmd) bool {
 	if g == nil {
 		return false
 	}
+	//Why: Evaluate ProcessKillSafeAfterReap BEFORE PinProcessGroup opens our own
+	// pidfd so /proc/self/fd inspection only observes Go's internal os.Process pidfd.
+	hasHandle := ProcessKillSafeAfterReap(cmd)
 	pin := PinProcessGroup(cmd)
+	g.safePostReapKill.Store(hasHandle && (runtime.GOOS != "linux" || pin.Pinned()))
 	g.mu.Lock()
 	old := g.pin
 	g.pin = pin
 	g.mu.Unlock()
 	old.Close()
 	return pin.Pinned()
+}
+
+// SafePostReapKill reports whether Pin observed a race-free kernel handle for cmd.
+func (g *ReapGuard) SafePostReapKill() bool {
+	return g != nil && g.safePostReapKill.Load()
 }
 
 // Pinned reports whether an active ProcessGroupPin is currently attached.
@@ -121,8 +156,7 @@ func (g *ReapGuard) IsReaped() bool {
 }
 
 // DoIfNotReaped runs fn while holding the guard's mutex iff MarkReaped has not
-// been called yet OR an active ProcessGroupPin prevents kernel PID/PGID reuse,
-// eliminating check-then-act races between reaping and signaling.
+// been called yet, eliminating check-then-act races between reaping and signaling.
 // Keep fn short and non-blocking (e.g. a single KillProcessGroup syscall).
 func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
 	if fn == nil {
@@ -134,10 +168,11 @@ func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	//Why: While an active pidfd pin is held, the kernel prevents PID/PGID
-	// recycling even after cmd.Wait() reaps the leader, so signaling -pid
-	// remains safe until ClosePin() releases the pin under g.mu.
-	if g.reaped && !g.pin.Pinned() {
+	//Why: Linux pidfd_open keeps struct pid alive for pidfd_send_signal, but does
+	// NOT reserve the numeric PID/PGID in the PID namespace once cmd.Wait() reaps
+	// the leader. Strictly refuse raw -pid signaling once MarkReaped() is called
+	// even when a pidfd pin is attached.
+	if g.reaped {
 		return false
 	}
 	fn()
@@ -171,8 +206,12 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	if reaped == nil {
 		reaped = &ReapGuard{}
 	}
-	//Why: Pin the leader PID via pidfd inside ReapGuard before spawning cmd.Wait()
-	// so the kernel cannot recycle the PID/PGID until ClosePin() runs after waitDone.
+	//Why: Attach a Linux pidfd handle inside ReapGuard for lifecycle tracking only;
+	// raw -pgid signaling is gated strictly on !reaped (DoIfNotReaped) because pidfd
+	// does not prevent numeric PID/PGID recycling after cmd.Wait() reaps the child.
+	// Evaluate ProcessKillSafeAfterReap BEFORE PinProcessGroup opens our own pidfd
+	// so /proc/self/fd inspection only observes Go's internal os.Process pidfd.
+	hasHandle := processKillSafeAfterReapInWaitFn(cmd)
 	pin := pinProcessGroupInWaitFn(cmd)
 	pinned := pin.Pinned()
 	if pinned {
@@ -185,30 +224,35 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		pin.Close()
 	}
 	defer reaped.ClosePin()
+	//Why: Require per-process kernel handle verification (ProcessKillSafeAfterReap)
+	// plus an active Linux pidfd pin before authorizing early MarkReaped() + post-reap
+	// os.Process.Kill() fallback, so partial pidfd syscall blocks (e.g. clone(CLONE_PIDFD)
+	// or pidfd_send_signal blocked by seccomp) never degrade to raw PID signaling.
+	safePostReapKill := hasHandle && (runtime.GOOS != "linux" || pinned)
+	reaped.safePostReapKill.Store(safePostReapKill)
 	var leaderExited atomic.Bool
 	waitDone := make(chan error, 1)
 	go func() {
-		if !pinned {
-			if waitBeforeReapInWaitFn(cmd) {
-				//Why: Without a pidfd pin, the leader is currently an un-reaped zombie
-				// whose PID/PGID cannot be reused yet. Quiesce any lingering same-PGID
-				// descendants while still un-reaped so they cannot leak or stall WaitDelay
-				// after MarkReaped() blocks subsequent raw PGID signaling.
-				KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
-				leaderExited.Store(true)
-				reaped.MarkReaped()
-			} else if osProcessKillSafeAfterReapFn() {
-				//Why: Neither pidfd nor WaitBeforeReap is available, but this OS guarantees
-				// race-free os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE /
-				// Linux waitid). Mark reaped BEFORE cmd.Wait() so cancellation falls back to
-				// cmd.Process.Kill() instead of racing raw kill(-pid) with kernel reap.
-				reaped.MarkReaped()
-			}
-			//Why: When WaitBeforeReap fails on platforms without race-free post-reap
-			// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
-			// leave reaped unmarked until cmd.Wait() returns so cancellation can still
-			// terminate a live process instead of hanging indefinitely on <-waitDone.
+		//Why: Always run WaitBeforeReap before cmd.Wait() (even when pidfd_open
+		// succeeded), because Linux pidfd does not reserve numeric PID/PGID after reap.
+		// Quiescing lingering same-PGID descendants while the leader is still an
+		// un-reaped zombie guarantees zero PID-reuse races and prevents descendants
+		// from leaking or stalling WaitDelay after MarkReaped() blocks raw -pid kills.
+		if waitBeforeReapInWaitFn(cmd) {
+			KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
+			leaderExited.Store(true)
+			reaped.MarkReaped()
+		} else if safePostReapKill {
+			//Why: WaitBeforeReap is unavailable, but this OS guarantees race-free
+			// os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE / Linux
+			// pidfd). Mark reaped BEFORE cmd.Wait() so cancellation falls back to
+			// cmd.Process.Kill() instead of racing raw kill(-pid) with kernel reap.
+			reaped.MarkReaped()
 		}
+		//Why: When WaitBeforeReap fails on platforms without race-free post-reap
+		// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
+		// leave reaped unmarked until cmd.Wait() returns so cancellation can still
+		// terminate a live process instead of hanging indefinitely on <-waitDone.
 		err := cmd.Wait()
 		reaped.MarkReaped()
 		waitDone <- err
@@ -229,16 +273,16 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 			default:
 				canceled = true
 				if cmd != nil {
-					//Why: DoIfNotReaped allows signaling while !reaped OR while the pidfd pin
-					// is active (preventing PID/PGID reuse even during WaitDelay). If blocked
-					// after WaitBeforeReap confirmed leader exit, never call cmd.Process.Kill()
-					// because on Darwin/BSD (Go wait_unimp.go) concurrent Wait4 can reap and
-					// recycle the PID before os.Process marks statusDone. Only fall back to
-					// cmd.Process.Kill() when WaitBeforeReap did not observe exit AND the OS
-					// guarantees race-free os.Process.Kill (Windows HANDLE / Linux waitid).
+					//Why: DoIfNotReaped gates raw -pid signaling strictly on !reaped. If
+					// WaitBeforeReap failed on a platform without race-free post-reap
+					// os.Process.Kill (e.g. Darwin/BSD), use group-only signaling inside
+					// DoIfNotReaped so an ESRCH fallback cannot signal a recycled PID. Only
+					// fall back to cmd.Process.Kill() when WaitBeforeReap did not observe
+					// leader exit AND the OS guarantees race-free os.Process.Kill (Windows
+					// HANDLE / Linux pidfd).
 					if !reaped.DoIfNotReaped(func() {
-						KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
-					}) && !leaderExited.Load() && osProcessKillSafeAfterReapFn() && cmd.Process != nil {
+						KillProcessGroupOrProcessGuarded(cmd, syscall.SIGKILL, safePostReapKill)
+					}) && !leaderExited.Load() && safePostReapKill && cmd.Process != nil {
 						_ = processKillFallbackFn(cmd)
 					}
 				}
@@ -249,14 +293,7 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 			}
 		}
 	}
-	//Why: On the pinned path, quiesce any lingering same-PGID descendants before
-	// ClosePin() releases the pidfd (matching the unpinned WaitBeforeReap path and
-	// Engine.Run) so background children cannot outlive command completion or repo locks.
-	if pinned {
-		reaped.DoIfNotReaped(func() {
-			KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
-		})
-	}
+
 	if ctx == nil {
 		return waitErr, false
 	}
@@ -275,14 +312,25 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 // own process group), falls back to cmd.Process.Kill while the caller's guard
 // still guarantees the leader PID cannot have been recycled.
 func KillProcessGroupOrProcess(cmd *exec.Cmd, sig syscall.Signal) {
+	KillProcessGroupOrProcessGuarded(cmd, sig, true)
+}
+
+// KillProcessGroupOrProcessGuarded signals cmd's managed process group and, only when
+// allowProcessFallback is true, falls back to cmd.Process.Kill/Signal if group signaling
+// fails (excluding EINVAL).
+// Why: On platforms where WaitBeforeReap fails and OSProcessKillSafeAfterReap() is false,
+// callers leave ReapGuard unmarked until cmd.Wait() returns; an unconditional positive-PID
+// fallback on ESRCH would defeat the caller's post-reap safety guard and could signal a
+// recycled PID.
+func KillProcessGroupOrProcessGuarded(cmd *exec.Cmd, sig syscall.Signal, allowProcessFallback bool) {
 	//Why: Preserve KillProcessGroup's fail-closed sig<=0 invariant so passing
 	// an invalid/probe signal (e.g. 0) never falls through to cmd.Process.Kill().
 	if cmd == nil || sig <= 0 {
 		return
 	}
-	if err := KillProcessGroup(cmd, sig); err != nil && !errors.Is(err, syscall.EINVAL) && cmd.Process != nil {
+	if err := KillProcessGroup(cmd, sig); err != nil && !errors.Is(err, syscall.EINVAL) && allowProcessFallback && cmd.Process != nil {
 		if sig == syscall.SIGKILL {
-			_ = cmd.Process.Kill()
+			_ = processKillFallbackFn(cmd)
 		} else {
 			_ = cmd.Process.Signal(sig)
 		}

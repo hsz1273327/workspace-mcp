@@ -22,6 +22,10 @@ type SafeRoot struct {
 	closed   bool
 }
 
+// afterSafeRootOpenHook is an optional test-only hook invoked between OpenSafeRoot
+// and os.OpenRoot in OpenSafeOSRoot to deterministically exercise TOCTOU detection.
+var afterSafeRootOpenHook func()
+
 // OpenSafeRoot pins dir via an OS directory file descriptor.
 func OpenSafeRoot(dir string) (*SafeRoot, error) {
 	if dir == "" {
@@ -38,6 +42,42 @@ func OpenSafeRoot(dir string) (*SafeRoot, error) {
 		dirfd:    fd,
 		rootPath: cleanDir,
 	}, nil
+}
+
+// OpenSafeOSRoot opens an *os.Root confined to dir after pinning dir with O_NOFOLLOW
+// and verifying via fstat/Stat(".") that os.OpenRoot bound the exact same directory inode.
+func OpenSafeOSRoot(dir string) (*os.Root, error) {
+	safeRoot, err := OpenSafeRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = safeRoot.Close() }()
+
+	var pinnedStat unix.Stat_t
+	if err := unix.Fstat(safeRoot.dirfd, &pinnedStat); err != nil {
+		return nil, fmt.Errorf("safefs: stat pinned root %q: %w", safeRoot.rootPath, err)
+	}
+	if afterSafeRootOpenHook != nil {
+		afterSafeRootOpenHook()
+	}
+	//Why: Keep safeRoot's O_NOFOLLOW dirfd open across os.OpenRoot and compare Dev/Ino
+	// against root.Stat(".") so a concurrent symlink swap between verification and reopen
+	// is detected and rejected deterministically.
+	root, err := os.OpenRoot(safeRoot.rootPath)
+	if err != nil {
+		return nil, fmt.Errorf("safefs: open os.Root %q: %w", safeRoot.rootPath, err)
+	}
+	rootInfo, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("safefs: verify os.Root %q: %w", safeRoot.rootPath, err)
+	}
+	rootStat, ok := rootInfo.Sys().(*syscall.Stat_t)
+	if !ok || uint64(rootStat.Dev) != uint64(pinnedStat.Dev) || uint64(rootStat.Ino) != uint64(pinnedStat.Ino) {
+		_ = root.Close()
+		return nil, fmt.Errorf("safefs: root %q changed during open", safeRoot.rootPath)
+	}
+	return root, nil
 }
 
 // Close releases the pinned directory file descriptor. Safe to call multiple times.
@@ -159,4 +199,21 @@ func isSameAsGitConfigFD(dirfd int, targetInfo os.FileInfo) bool {
 		}
 	}
 	return false
+}
+
+func fileNlink(info os.FileInfo) uint64 {
+	if info == nil {
+		return 0
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		return uint64(st.Nlink)
+	}
+	return 0
+}
+
+func fileOwnedByCurrentUser(info os.FileInfo) bool {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		return st.Uid == uint32(os.Geteuid())
+	}
+	return true
 }

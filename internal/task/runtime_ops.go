@@ -2,40 +2,16 @@ package task
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
-	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
-
-const (
-	GCScopeIdleDevContainers     = "idle_devcontainers"
-	GCScopeOrphanReviewWorktrees = "orphan_review_worktrees"
-	GCScopeExpiredLogs           = "expired_logs"
-	GCScopeDockerDangling        = "docker_dangling"
-)
-
-var validGCScopes = map[string]struct{}{
-	GCScopeIdleDevContainers:     {},
-	GCScopeOrphanReviewWorktrees: {},
-	GCScopeExpiredLogs:           {},
-	GCScopeDockerDangling:        {},
-}
-
-var defaultGCScopes = []string{
-	GCScopeIdleDevContainers,
-	GCScopeOrphanReviewWorktrees,
-	GCScopeExpiredLogs,
-}
 
 // CgroupStats reports container cgroup v2 or v1 resource watermarks.
 type CgroupStats struct {
@@ -153,7 +129,7 @@ func (m *Manager) CollectRuntimeDiagnostics(ctx context.Context, opts Diagnostic
 
 	dockerStatus := "unavailable"
 	if !opts.SkipDockerInfo {
-		dockerStatus = probeDockerHealth(ctx)
+		dockerStatus = probeDockerHealthWithEnv(ctx, filteredDockerEnv(m.output))
 	}
 	previewStatus := "not_configured"
 	if opts.CheckPreview != nil {
@@ -197,482 +173,56 @@ func (m *Manager) CollectRuntimeDiagnostics(ctx context.Context, opts Diagnostic
 	}
 }
 
-// RunRuntimeGC previews (dryRun=true) or executes (dryRun=false) whitelisted safe garbage collection.
-func (m *Manager) RunRuntimeGC(ctx context.Context, scopes []string, dryRun bool, idleTTL time.Duration) (*RuntimeGCResult, error) {
-	effScopes, err := normalizeGCScopes(scopes)
-	if err != nil {
-		return nil, err
+// teaValueTakingFlag reports whether a tea CLI option consumes the immediately following
+// argv token as its value so a value equal to "--" is never treated as the option terminator.
+func teaValueTakingFlag(arg string) bool {
+	if strings.Contains(arg, "=") {
+		return false
 	}
-
-	activeLogPaths := m.activeLogPaths()
-
-	res := &RuntimeGCResult{
-		DryRun: dryRun,
-		Scopes: effScopes,
-		Items:  make([]GCItemSummary, 0),
+	switch arg {
+	case "-r", "--repo",
+		"-l", "--login",
+		"-t", "--title",
+		"-d", "--description",
+		"--body",
+		"-n", "--note",
+		"--tag", "--target",
+		"--head", "--base",
+		"--labels", "--add-labels", "--remove-labels",
+		"--milestone", "--state", "--limit",
+		"--deadline", "--style",
+		"-o", "--output",
+		"--fields":
+		return true
+	default:
+		return false
 	}
-
-	for _, scope := range effScopes {
-		switch scope {
-		case GCScopeOrphanReviewWorktrees:
-			orphans, skippedActive := m.findOrphanReviewWorktrees()
-			res.SkippedActiveLocked += skippedActive
-			for _, fullPath := range orphans {
-				size := dirSizeBytes(fullPath)
-				res.EstimatedReclaimB += size
-				name := filepath.Base(fullPath)
-				if dryRun {
-					res.Items = append(res.Items, GCItemSummary{
-						Scope:          scope,
-						Target:         name,
-						EstimatedBytes: size,
-						Action:         "would_remove",
-					})
-					continue
-				}
-				if rmErr := m.removeOrphanReviewWorktree(ctx, fullPath); rmErr != nil {
-					res.Items = append(res.Items, GCItemSummary{
-						Scope:  scope,
-						Target: name,
-						Action: "error",
-						Detail: rmErr.Error(),
-					})
-				} else {
-					res.ReclaimedBytes += size
-					res.Items = append(res.Items, GCItemSummary{
-						Scope:          scope,
-						Target:         name,
-						EstimatedBytes: size,
-						Action:         "removed",
-					})
-				}
-			}
-
-		case GCScopeExpiredLogs:
-			logDir := ""
-			if m.output != nil {
-				logDir = m.output.LogDir()
-			}
-			retention := m.limits.TaskLogRetention
-			if retention <= 0 {
-				res.Items = append(res.Items, GCItemSummary{
-					Scope:  scope,
-					Target: "expired_task_logs",
-					Action: "skipped",
-					Detail: "task_log_retention is disabled (<= 0s)",
-				})
-				continue
-			}
-			cutoff := time.Now().Add(-retention)
-			if logDir != "" {
-				entries, readErr := os.ReadDir(logDir)
-				if readErr == nil {
-					for _, entry := range entries {
-						if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
-							continue
-						}
-						full := filepath.Join(logDir, entry.Name())
-						if _, active := activeLogPaths[filepath.Clean(full)]; active {
-							res.SkippedActiveLocked++
-							continue
-						}
-						info, statErr := entry.Info()
-						if statErr != nil || info.ModTime().After(cutoff) {
-							continue
-						}
-						size := info.Size()
-						res.EstimatedReclaimB += size
-						if dryRun {
-							res.Items = append(res.Items, GCItemSummary{
-								Scope:          scope,
-								Target:         entry.Name(),
-								EstimatedBytes: size,
-								Action:         "would_remove",
-							})
-							continue
-						}
-						if rmErr := os.Remove(full); rmErr != nil {
-							res.Items = append(res.Items, GCItemSummary{
-								Scope:  scope,
-								Target: entry.Name(),
-								Action: "error",
-								Detail: rmErr.Error(),
-							})
-						} else {
-							res.ReclaimedBytes += size
-							res.Items = append(res.Items, GCItemSummary{
-								Scope:          scope,
-								Target:         entry.Name(),
-								EstimatedBytes: size,
-								Action:         "removed",
-							})
-						}
-					}
-				}
-			}
-
-		case GCScopeIdleDevContainers:
-			if idleTTL <= 0 {
-				res.Items = append(res.Items, GCItemSummary{
-					Scope:  scope,
-					Target: "idle_managed_devcontainers",
-					Action: "skipped",
-					Detail: "devcontainer_idle_ttl is disabled (<= 0s)",
-				})
-				continue
-			}
-			m.mu.Lock()
-			activeCount := len(m.activeLifecycle)
-			m.mu.Unlock()
-			if activeCount > 0 {
-				res.SkippedActiveLocked += activeCount
-			}
-			if dryRun {
-				res.Items = append(res.Items, GCItemSummary{
-					Scope:  scope,
-					Target: "idle_managed_devcontainers",
-					Action: "would_remove",
-					Detail: fmt.Sprintf("would reap idle managed DevContainers (active lifecycle locks skipped: %d)", activeCount),
-				})
-			} else if m.router != nil {
-				reaped := m.router.ReclaimIdleDevContainers(ctx, idleTTL, m.ActiveRepoRoots())
-				res.Items = append(res.Items, GCItemSummary{
-					Scope:  scope,
-					Target: "idle_managed_devcontainers",
-					Action: "removed",
-					Detail: fmt.Sprintf("reaped %d idle managed DevContainer(s)", len(reaped)),
-				})
-			}
-
-		case GCScopeDockerDangling:
-			if busy, reason := m.hasActiveDockerWorkload(); busy {
-				res.SkippedActiveLocked++
-				res.Items = append(res.Items, GCItemSummary{
-					Scope:  scope,
-					Target: "docker_dangling_images_and_build_cache",
-					Action: "skipped",
-					Detail: reason,
-				})
-				continue
-			}
-			if dryRun {
-				res.Items = append(res.Items, GCItemSummary{
-					Scope:  scope,
-					Target: "docker_dangling_images_and_build_cache",
-					Action: "would_remove",
-					Detail: "would run whitelisted `docker image prune -f` and `docker builder prune -f`",
-				})
-				continue
-			}
-			if _, lookErr := exec.LookPath("docker"); lookErr != nil {
-				res.Items = append(res.Items, GCItemSummary{
-					Scope:  scope,
-					Target: "docker_dangling_images_and_build_cache",
-					Action: "skipped",
-					Detail: "docker CLI unavailable",
-				})
-				continue
-			}
-			//Why: Give each Docker prune command its own timeout and bounded output buffer so
-			// a slow image prune cannot starve builder prune and huge ID lists cannot bloat memory.
-			const maxGCPruneOutputBytes = 64 * 1024
-			imgOut, imgErr := runBoundedDockerPrune(ctx, 30*time.Second, maxGCPruneOutputBytes, "image", "prune", "-f")
-			bldOut, bldErr := runBoundedDockerPrune(ctx, 30*time.Second, maxGCPruneOutputBytes, "builder", "prune", "-f")
-			if imgErr != nil || bldErr != nil {
-				res.Items = append(res.Items, GCItemSummary{
-					Scope:  scope,
-					Target: "docker_dangling_images_and_build_cache",
-					Action: "error",
-					Detail: fmt.Sprintf("image_prune_err=%v builder_prune_err=%v", imgErr, bldErr),
-				})
-			} else {
-				res.Items = append(res.Items, GCItemSummary{
-					Scope:  scope,
-					Target: "docker_dangling_images_and_build_cache",
-					Action: "removed",
-					Detail: strings.TrimSpace(imgOut + " " + bldOut),
-				})
-			}
-		}
-	}
-
-	return res, nil
 }
 
 // insertTeaLoginFlag inserts "--login <loginName>" before the first "--" option terminator
 // (or appends it at the end if no "--" is present) so positional operands after "--" stay protected.
 func insertTeaLoginFlag(args []string, loginName string) []string {
 	out := make([]string, 0, len(args)+2)
+	skipNext := false
 	for i, a := range args {
+		if skipNext {
+			out = append(out, a)
+			skipNext = false
+			continue
+		}
+		//Why: Only treat "--" as the option terminator when it is not the value of a preceding
+		// value-taking tea flag (e.g. "--description --"), preventing "--login" injection into values.
 		if a == "--" {
 			out = append(out, "--login", loginName)
 			out = append(out, args[i:]...)
 			return out
 		}
 		out = append(out, a)
+		if teaValueTakingFlag(a) {
+			skipNext = true
+		}
 	}
 	return append(out, "--login", loginName)
-}
-
-type gcBoundedWriter struct {
-	limit     int
-	truncated bool
-	buf       strings.Builder
-}
-
-func (w *gcBoundedWriter) Write(p []byte) (int, error) {
-	rem := w.limit - w.buf.Len()
-	if rem > 0 {
-		if len(p) <= rem {
-			_, _ = w.buf.Write(p)
-		} else {
-			_, _ = w.buf.Write(p[:rem])
-			w.truncated = true
-		}
-	} else if len(p) > 0 {
-		w.truncated = true
-	}
-	return len(p), nil
-}
-
-func runBoundedDockerPrune(ctx context.Context, timeout time.Duration, maxBytes int, args ...string) (string, error) {
-	pruneCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	cmd := exec.CommandContext(pruneCtx, "docker", args...)
-	w := &gcBoundedWriter{limit: maxBytes}
-	cmd.Stdout = w
-	cmd.Stderr = w
-	err := cmd.Run()
-	out := strings.TrimSpace(w.buf.String())
-	if w.truncated {
-		out += " ...[truncated]"
-	}
-	return out, err
-}
-
-func (m *Manager) hasActiveDockerWorkload() (bool, string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if n := len(m.activeLifecycle); n > 0 {
-		return true, fmt.Sprintf("skipped while %d DevContainer lifecycle lock(s) are active", n)
-	}
-	if n := len(m.activeSync); n > 0 {
-		return true, fmt.Sprintf("skipped while %d synchronous workspace operation(s) are active", n)
-	}
-	if n := len(m.activeReviewWorktrees); n > 0 {
-		return true, fmt.Sprintf("skipped while %d isolated review worktree(s) are active", n)
-	}
-	if n := len(m.activeScopedDispatch); n > 0 {
-		return true, fmt.Sprintf("skipped while %d scoped subagent dispatch(es) are active", n)
-	}
-	runningBG := m.pendingBG
-	for _, bt := range m.tasks {
-		bt.mu.Lock()
-		isRunning := bt.info.Status == BGStatusRunning
-		bt.mu.Unlock()
-		if isRunning {
-			runningBG++
-		}
-	}
-	if runningBG > 0 {
-		return true, fmt.Sprintf("skipped while %d background task(s) are running", runningBG)
-	}
-	return false, ""
-}
-
-func normalizeGCScopes(raw []string) ([]string, error) {
-	if len(raw) == 0 {
-		return append([]string(nil), defaultGCScopes...), nil
-	}
-	seen := make(map[string]struct{}, len(raw))
-	out := make([]string, 0, len(raw))
-	for _, s := range raw {
-		norm := strings.ToLower(strings.TrimSpace(s))
-		if norm == "" {
-			continue
-		}
-		if _, ok := validGCScopes[norm]; !ok {
-			return nil, fmt.Errorf("invalid gc scope %q (allowed: %s, %s, %s, %s)", s, GCScopeIdleDevContainers, GCScopeOrphanReviewWorktrees, GCScopeExpiredLogs, GCScopeDockerDangling)
-		}
-		if _, dup := seen[norm]; !dup {
-			seen[norm] = struct{}{}
-			out = append(out, norm)
-		}
-	}
-	if len(out) == 0 {
-		return nil, errors.New("scopes cannot be empty")
-	}
-	return out, nil
-}
-
-func canonicalWorktreeKey(dir string) string {
-	clean := filepath.Clean(strings.TrimSpace(dir))
-	if clean == "" || clean == "." {
-		return ""
-	}
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
-		return filepath.Clean(resolved)
-	}
-	var tail []string
-	cur := clean
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return clean
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, filepath.Clean(resolved))
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Clean(filepath.Join(parts...))
-		}
-	}
-}
-
-// RegisterActiveReviewWorktree marks an isolated review worktree directory as in-use so
-// runtime_ops(gc) will never delete it while a review is running. Returns an idempotent release func.
-func (m *Manager) RegisterActiveReviewWorktree(dir string) func() {
-	if m == nil {
-		return func() {}
-	}
-	clean := canonicalWorktreeKey(dir)
-	if clean == "" {
-		return func() {}
-	}
-	m.mu.Lock()
-	if m.activeReviewWorktrees == nil {
-		m.activeReviewWorktrees = make(map[string]int)
-	}
-	m.activeReviewWorktrees[clean]++
-	m.mu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			m.mu.Lock()
-			if m.activeReviewWorktrees[clean] > 1 {
-				m.activeReviewWorktrees[clean]--
-			} else {
-				delete(m.activeReviewWorktrees, clean)
-			}
-			m.mu.Unlock()
-		})
-	}
-}
-
-func (m *Manager) isReviewWorktreeActive(dir string) bool {
-	if m == nil {
-		return false
-	}
-	clean := canonicalWorktreeKey(dir)
-	if clean == "" {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.activeReviewWorktrees[clean] > 0
-}
-
-// findOrphanReviewWorktrees lists review worktree directories that are not
-// currently registered in activeReviewWorktrees (PrepareReview registers each
-// worktree via RegisterActiveReviewWorktree before running git worktree add).
-func (m *Manager) findOrphanReviewWorktrees() ([]string, int) {
-	if m.guard == nil {
-		return nil, 0
-	}
-	reviewBase := filepath.Join(m.guard.Root(), security.ReviewWorktreeDirName)
-	entries, err := os.ReadDir(reviewBase)
-	if err != nil {
-		return nil, 0
-	}
-	var orphans []string
-	skippedActive := 0
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		fullPath := filepath.Join(reviewBase, name)
-		if m.isReviewWorktreeActive(fullPath) {
-			skippedActive++
-			continue
-		}
-		orphans = append(orphans, fullPath)
-	}
-	sort.Strings(orphans)
-	return orphans, skippedActive
-}
-
-// resolveMainRepoFromWorktree parses a worktree's .git file ("gitdir: ...") and
-// returns the owning main repository root if it resides inside m.guard.Root().
-func (m *Manager) resolveMainRepoFromWorktree(wtDir string) string {
-	if m.guard == nil {
-		return ""
-	}
-	raw, err := os.ReadFile(filepath.Join(wtDir, ".git"))
-	if err != nil || len(raw) > 4096 {
-		return ""
-	}
-	line := strings.TrimSpace(string(raw))
-	if !strings.HasPrefix(line, "gitdir:") {
-		return ""
-	}
-	gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
-	if gitDir == "" {
-		return ""
-	}
-	if !filepath.IsAbs(gitDir) {
-		gitDir = filepath.Join(wtDir, gitDir)
-	}
-	gitDir = filepath.Clean(gitDir)
-	if filepath.Base(filepath.Dir(gitDir)) != "worktrees" {
-		return ""
-	}
-	dotGit := filepath.Dir(filepath.Dir(gitDir))
-	if filepath.Base(dotGit) != ".git" {
-		return ""
-	}
-	mainRepo := filepath.Dir(dotGit)
-	root := filepath.Clean(m.guard.Root())
-	if rel, err := filepath.Rel(root, mainRepo); err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return ""
-	}
-	return mainRepo
-}
-
-func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath string) error {
-	mainRepo := m.resolveMainRepoFromWorktree(fullPath)
-	canRunGit := mainRepo != "" && security.ValidateRepoGitConfig(mainRepo) == nil
-	if canRunGit {
-		rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		rmArgs := append([]string{}, security.SafeGitArgs(false)...)
-		rmArgs = append(rmArgs, "-c", "safe.directory="+mainRepo, "-C", mainRepo, "worktree", "remove", "--force", fullPath)
-		cmd := exec.CommandContext(rmCtx, "git", rmArgs...)
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
-		if err := cmd.Run(); err == nil {
-			if _, statErr := os.Stat(fullPath); os.IsNotExist(statErr) {
-				return nil
-			}
-		}
-	}
-	if rmErr := os.RemoveAll(fullPath); rmErr != nil {
-		return rmErr
-	}
-	if canRunGit {
-		pruneCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		pruneArgs := append([]string{}, security.SafeGitArgs(false)...)
-		pruneArgs = append(pruneArgs, "-c", "safe.directory="+mainRepo, "-C", mainRepo, "worktree", "prune")
-		cmd := exec.CommandContext(pruneCtx, "git", pruneArgs...)
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
-		_ = cmd.Run()
-	}
-	return nil
 }
 
 // ReadCgroupStats parses Linux cgroup v2 or v1 resource watermarks under cgroupRoot.
@@ -768,13 +318,27 @@ func CountZombieProcesses(procRoot string) ZombieStats {
 	return ZombieStats{Available: true, Count: zombies}
 }
 
-func probeDockerHealth(ctx context.Context) string {
+var defaultSensitiveEnvKeywords = []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"}
+
+// Why: Strip control-plane secrets before invoking the docker CLI subprocess so
+// neither health probes nor prune jobs inherit credentials from os.Environ().
+func filteredDockerEnv(out *security.OutputProcessor) []string {
+	if out == nil {
+		// Fall back to standard sensitive env keywords when no configured processor is supplied.
+		out = security.NewOutputProcessor("", 0, defaultSensitiveEnvKeywords)
+	}
+	return out.FilterEnv(os.Environ())
+}
+
+func probeDockerHealthWithEnv(ctx context.Context, env []string) string {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return "unavailable"
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := exec.CommandContext(probeCtx, "docker", "info", "--format", "{{.ServerVersion}}").Run(); err != nil {
+	cmd := exec.CommandContext(probeCtx, "docker", "info", "--format", "{{.ServerVersion}}")
+	cmd.Env = env
+	if err := cmd.Run(); err != nil {
 		return "unavailable"
 	}
 	return "ok"

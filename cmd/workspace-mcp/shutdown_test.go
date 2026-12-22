@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -37,12 +39,25 @@ func TestShutdownOrchestratorFourPhaseOrderingAndConcurrentDrain(t *testing.T) {
 	orch.RegisterStopAccepting(func() { record("phase1:stop_subagent") })
 	orch.RegisterStopAccepting(func() { record("phase1:stop_housekeeping") })
 
+	// Phase 1 HTTP listener seal + Phase 2 cancel + Phase 3 HTTP drain
+	httpSealed := make(chan struct{})
+	cancelSeen := make(chan struct{})
+	orch.SetHTTPShutdownWithSeal(func(ctx context.Context) error {
+		record("phase1:http_seal")
+		close(httpSealed)
+		select {
+		case <-cancelSeen:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, httpSealed)
+
 	// Phase 2
 	orch.RegisterCancelActive(func() { record("phase2:cancel_task") })
-	orch.RegisterCancelActive(func() { record("phase2:cancel_subagent") })
-	orch.SetHTTPShutdown(func(_ context.Context) error {
-		record("phase2:http_shutdown")
-		return nil
+	orch.RegisterCancelActive(func() {
+		record("phase2:cancel_subagent")
+		close(cancelSeen)
 	})
 	orch.RegisterPreDrain(func() { record("pre_drain:housekeeping_wait") })
 
@@ -90,9 +105,9 @@ func TestShutdownOrchestratorFourPhaseOrderingAndConcurrentDrain(t *testing.T) {
 		"phase1:stop_task",
 		"phase1:stop_subagent",
 		"phase1:stop_housekeeping",
+		"phase1:http_seal",
 		"phase2:cancel_task",
 		"phase2:cancel_subagent",
-		"phase2:http_shutdown",
 		"pre_drain:housekeeping_wait",
 		"phase3:drain",
 		"phase3:drain",
@@ -214,5 +229,115 @@ func TestShutdownOrchestratorRetainsRequireDrainedResourcesOnHTTPShutdownError(t
 	}
 	if !reflect.DeepEqual(res.RetainedResources, []string{"control_credentials"}) {
 		t.Fatalf("unexpected retained resources: %v", res.RetainedResources)
+	}
+}
+
+func TestShutdownOrchestratorSetHTTPServerSealsBeforeCancelAndDrains(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	reqStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(reqStarted)
+			<-releaseHandler
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ln)
+	}()
+
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.Get("http://" + ln.Addr().String() + "/slow")
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		reqDone <- reqErr
+	}()
+	<-reqStarted
+
+	orch := NewShutdownOrchestrator(newDiscardLogger())
+	orch.HTTPDrainTimeout = 3 * time.Second
+	orch.SetHTTPServer(srv)
+
+	var dialErrDuringCancel error
+	orch.RegisterCancelActive(func() {
+		conn, dErr := net.DialTimeout("tcp", ln.Addr().String(), 200*time.Millisecond)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		dialErrDuringCancel = dErr
+		close(releaseHandler)
+	})
+
+	res := orch.Shutdown()
+	if dialErrDuringCancel == nil {
+		t.Fatal("expected HTTP listener to already be sealed in Phase 1 before Phase 2 CancelActiveRuns")
+	}
+	if !res.HTTPDrained || res.HTTPShutdownErr != nil || !res.AllProcessesDrained {
+		t.Fatalf("expected clean HTTP drain after Phase 2 cancel unwound handler, got %+v", res)
+	}
+	if reqErr := <-reqDone; reqErr != nil {
+		t.Fatalf("expected in-flight HTTP request to finish cleanly during drain, got %v", reqErr)
+	}
+	<-serveDone
+}
+
+func TestShutdownOrchestratorDefaultTaskDrainTimeoutAndContextBound(t *testing.T) {
+	orch := NewShutdownOrchestrator(newDiscardLogger())
+	if orch.TaskDrainTimeout != 30*time.Second {
+		t.Fatalf("default TaskDrainTimeout = %v, want 30s", orch.TaskDrainTimeout)
+	}
+
+	// Parent context deadline must bound slow drain hooks and retain RequireDrained resources.
+	orchBounded := NewShutdownOrchestrator(newDiscardLogger())
+	orchBounded.SetTaskDrainer(func(ctx context.Context) bool {
+		<-ctx.Done()
+		return false
+	})
+	orchBounded.SetSubagentDrainer(func(_ context.Context) (bool, bool) { return true, true })
+	var credsClosed atomic.Bool
+	orchBounded.RegisterResource(SharedResource{
+		Name:           "control_credentials",
+		RequireDrained: true,
+		Close:          func() { credsClosed.Store(true) },
+	})
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res := orchBounded.ShutdownContext(parentCtx)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("ShutdownContext ignored parent deadline and ran for %v", elapsed)
+	}
+	if res.TasksDrained || res.AllProcessesDrained {
+		t.Fatalf("expected bounded drain failure, got %+v", res)
+	}
+	if credsClosed.Load() {
+		t.Fatal("expected control_credentials to be retained when parent context expired during drain")
+	}
+
+	// Healthy drain hook completing within budget closes RequireDrained resources.
+	orchOK := NewShutdownOrchestrator(newDiscardLogger())
+	orchOK.SetTaskDrainer(func(_ context.Context) bool {
+		time.Sleep(50 * time.Millisecond)
+		return true
+	})
+	orchOK.SetSubagentDrainer(func(_ context.Context) (bool, bool) { return true, true })
+	var okCredsClosed atomic.Bool
+	orchOK.RegisterResource(SharedResource{
+		Name:           "control_credentials",
+		RequireDrained: true,
+		Close:          func() { okCredsClosed.Store(true) },
+	})
+	resOK := orchOK.ShutdownContext(context.Background())
+	if !resOK.TasksDrained || !resOK.AllProcessesDrained || !okCredsClosed.Load() {
+		t.Fatalf("expected clean drain and credential cleanup, got res=%+v closed=%v", resOK, okCredsClosed.Load())
 	}
 }

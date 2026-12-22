@@ -56,7 +56,7 @@ func (m *Manager) prepareControlGitExec(project, repoRoot, resolvedDir string, a
 		targetHost = resolvedHost
 	}
 
-	cmdEnv, finalArgs = m.output.FilterEnv(os.Environ()), effectiveArgs
+	cmdEnv, finalArgs = security.StripAmbientGitRepoEnv(m.output.FilterEnv(os.Environ())), effectiveArgs
 	if cmdCreds != nil {
 		cmdEnv, finalArgs = cmdCreds.PrepareCommandForHost("git", targetHost, cmdEnv, effectiveArgs)
 	}
@@ -98,12 +98,21 @@ func (m *Manager) hasActiveRepoCommandOrBGTaskLocked(repoRoot string) bool {
 	if repoRoot == "" {
 		return false
 	}
-	if m.activeSync[repoRoot] > 0 || m.pendingBGRoots[repoRoot] > 0 {
+	//Why: Exclude non-exclusive read-only slots (activeRepoRead, pendingReadOnlyBGRoots)
+	// and serialized repo write holders (activeSyncGitWrite) so concurrent writers
+	// wait on the per-repo semaphore instead of failing fast against each other or
+	// against read-only reviews (including during review Prepare), while active
+	// RunBash/RunPython commands and mutating BG launches still trigger mutual exclusion.
+	if m.activeSync[repoRoot] > m.activeRepoRead[repoRoot]+m.activeSyncGitWrite[repoRoot] ||
+		m.pendingBGRoots[repoRoot] > m.pendingReadOnlyBGRoots[repoRoot] {
 		return true
 	}
 	for _, t := range m.tasks {
 		t.mu.Lock()
-		busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot
+		//Why: Only tasks explicitly opted in via ReadOnly (e.g. isolated worktree reviews
+		// backed by a downgraded read slot) are non-blocking for repo writes; never infer
+		// read-only exemption from IDPrefix or Kind alone.
+		busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot && !t.readOnly
 		t.mu.Unlock()
 		if busy {
 			return true
@@ -115,10 +124,10 @@ func (m *Manager) hasActiveRepoCommandOrBGTaskLocked(repoRoot string) bool {
 // acquireSyncGitWriteLock acquires the per-repository write semaphore for a synchronous
 // write-gated git_workflow or repo-write action, failing fast if a background git operation is already
 // active on repoRoot so callers do not stall behind a long-running fetch/pull/push.
-// Why: Only synchronous git_workflow writes set publishSyncGitWrite=true so they block concurrent
-// RunBash/RunPython/StartBG/StartExternalBG/BeginRepoReadActivity callers; BeginRepoWriteActivityContext
-// passes publishSyncGitWrite=false because callers such as review_code intentionally hold the write
-// activity while handing off to BeginRepoReadActivity and StartExternalBG.
+// Why: Both synchronous git_workflow writes and BeginRepoWriteActivityWithHandoff/Context set
+// publishSyncGitWrite=true so repo writers (git_workflow, apply_patch, shared_assets import,
+// review worktree prep) enforce symmetric mutual exclusion with RunBash/RunPython/StartBG.
+// Callers like review_code then call downgradeToRead() to transition atomically to activeRepoRead.
 func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project string, publishSyncGitWrite bool) (func(), error) {
 	if repoRoot == "" {
 		return func() {}, nil
@@ -147,6 +156,13 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	}
 	select {
 	case sem <- struct{}{}:
+		//Why: Re-check ctx.Err() after acquiring sem on the non-blocking fast path so a
+		// context canceled between entry and lock acquisition never proceeds into git execution.
+		if err := ctx.Err(); err != nil {
+			<-sem
+			m.mu.Unlock()
+			return nil, err
+		}
 		if publishSyncGitWrite {
 			if m.activeSyncGitWrite == nil {
 				m.activeSyncGitWrite = make(map[string]int)
@@ -264,6 +280,10 @@ func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action str
 		if existing := m.activeGitWrite[trimmedRoot]; existing != "" {
 			m.mu.Unlock()
 			return nil, nil, nil, formatActiveGitWriteError(existing, project)
+		}
+		if m.activeSyncGitWrite[trimmedRoot] > 0 {
+			m.mu.Unlock()
+			return nil, nil, nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
 		}
 		if m.repoWriteWaiters[trimmedRoot] > 0 {
 			m.mu.Unlock()
@@ -411,8 +431,12 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 			cmd.Dir = resolvedDir
 			cmd.Env = cmdEnv
 
-			redactMaxLen := creds.RedactMaxLen()
-			redactFn := creds.RedactSecrets
+			var redactMaxLen int
+			var redactFn func([]byte) []byte
+			if creds != nil {
+				redactMaxLen = creds.RedactMaxLen()
+				redactFn = creds.RedactSecrets
+			}
 			if m.output != nil {
 				if outMax := m.output.MaxRedactValueLen(); outMax > redactMaxLen {
 					redactMaxLen = outMax

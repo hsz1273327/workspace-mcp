@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
@@ -22,6 +23,13 @@ const (
 	tasksDashboardSessionTTL = 24 * time.Hour
 	tasksOutputMaxBytes      = 32768
 	maxTasksLoginBodyBytes   = 16 * 1024 // 16 KiB cap for /tasks/login and /tasks/logout POST bodies
+)
+
+var (
+	errTasksUIAccessDenied = errors.New("access denied for task project")
+	tailBGAuthorizedFn     = func(m *task.Manager, id string, maxBytes int, authorize func(project string) error) (*task.PollResult, error) {
+		return m.TailBGAuthorized(id, maxBytes, authorize)
+	}
 )
 
 // configuredNotifications returns the enabled async notification channel names (e.g. ["email", "webhook"]).
@@ -126,6 +134,16 @@ var (
 	tasksDashboardTmpl = template.Must(template.ParseFS(tasksTemplatesFS, "templates/tasks_dashboard.html"))
 )
 
+type tasksUIHandler struct {
+	deps            Dependencies
+	authz           *security.ClientAuthorizer
+	basePath        string
+	ver             string
+	retentionStr    string
+	useBuiltinLogin bool
+	allowCFAuth     bool
+}
+
 func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *security.ClientAuthorizer) {
 	if deps.Config == nil || !deps.Config.Server.TasksUIEnabled || deps.Tasks == nil {
 		return
@@ -139,364 +157,392 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 	if deps.Config.Execution.BGTaskRetention.Duration <= 0 {
 		retentionStr = fmt.Sprintf("count-only (max %d)", deps.Config.Execution.MaxRetainedBGTasks)
 	}
+	h := &tasksUIHandler{
+		deps:            deps,
+		authz:           authz,
+		basePath:        basePath,
+		ver:             ver,
+		retentionStr:    retentionStr,
+		useBuiltinLogin: deps.OAuthServer != nil && !deps.Config.Auth.LocalDevBypass,
+		allowCFAuth:     strings.EqualFold(strings.TrimSpace(deps.Config.Auth.Mode), "both"),
+	}
+	if h.useBuiltinLogin {
+		mux.HandleFunc(basePath+"/login", h.handleLogin)
+		mux.HandleFunc(basePath+"/logout", h.handleLogout)
+	}
+	pageHandler := h.withAuth(true, h.handleDashboardPage)
+	mux.Handle(basePath, pageHandler)
+	mux.Handle(basePath+"/", pageHandler)
+	mux.Handle(basePath+"/api", h.withAuth(false, h.handleAPIList))
+	mux.Handle(basePath+"/api/", h.withAuth(false, h.handleAPITask))
+}
 
-	useBuiltinLogin := deps.OAuthServer != nil && !deps.Config.Auth.LocalDevBypass
-	allowCFAuth := strings.EqualFold(strings.TrimSpace(deps.Config.Auth.Mode), "both")
-
-	// Authenticate helper: passes (clientID, isBearerAuth) to next.
-	// Supports builtin signed session cookie first; otherwise falls back to deps.Auth middleware.
-	withTasksAuth := func(isHTML bool, next func(http.ResponseWriter, *http.Request, string, bool)) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if deps.Config.Auth.LocalDevBypass {
-				next(w, r, "", false)
+// withAuth authenticates dashboard routes and passes (clientID, isBearerAuth) to next.
+// Supports builtin signed session cookie first; otherwise falls back to deps.Auth middleware.
+func (h *tasksUIHandler) withAuth(isHTML bool, next func(http.ResponseWriter, *http.Request, string, bool)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.deps.Config.Auth.LocalDevBypass {
+			next(w, r, "", false)
+			return
+		}
+		if h.useBuiltinLogin {
+			if cid, ok := h.deps.OAuthServer.VerifyDashboardSessionCookie(r); ok {
+				next(w, r, cid, false)
 				return
 			}
-			if useBuiltinLogin {
-				if cid, ok := deps.OAuthServer.VerifyDashboardSessionCookie(r); ok {
-					next(w, r, cid, false)
-					return
+			// Also allow Bearer token on JSON API endpoints (e.g. curl/scripts).
+			if !isHTML && strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
+				h.deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
+					next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
+				})).ServeHTTP(w, r)
+				return
+			}
+			// In auth.mode=both with built-in OAuth, also accept Cloudflare Access credentials
+			// (CF_Authorization cookie or Cf-Access-Jwt-Assertion header) on HTML and JSON routes.
+			hasCFCred := strings.TrimSpace(r.Header.Get("Cf-Access-Jwt-Assertion")) != ""
+			if !hasCFCred {
+				if c, err := r.Cookie("CF_Authorization"); err == nil && strings.TrimSpace(c.Value) != "" {
+					hasCFCred = true
 				}
-				// Also allow Bearer token on JSON API endpoints (e.g. curl/scripts).
-				if !isHTML && strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
-					deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
+			}
+			if h.allowCFAuth && hasCFCred && h.deps.Auth != nil {
+				if !isHTML {
+					h.deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
 						next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
 					})).ServeHTTP(w, r)
 					return
 				}
-				// In auth.mode=both with built-in OAuth, also accept Cloudflare Access credentials
-				// (CF_Authorization cookie or Cf-Access-Jwt-Assertion header) on HTML and JSON routes.
-				hasCFCred := strings.TrimSpace(r.Header.Get("Cf-Access-Jwt-Assertion")) != ""
-				if !hasCFCred {
-					if c, err := r.Cookie("CF_Authorization"); err == nil && strings.TrimSpace(c.Value) != "" {
-						hasCFCred = true
-					}
-				}
-				if allowCFAuth && hasCFCred && deps.Auth != nil {
-					if !isHTML {
-						deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
-							next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
-						})).ServeHTTP(w, r)
-						return
-					}
-					authenticated := false
-					deps.Auth.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r2 *http.Request) {
-						authenticated = true
-						next(w, r2, security.OAuthClientIDFromContext(r2.Context()), false)
-					})).ServeHTTP(newDiscardResponseWriter(), r)
-					if authenticated {
-						return
-					}
-					http.Redirect(w, r, basePath+"/login", http.StatusSeeOther)
+				authenticated := false
+				h.deps.Auth.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r2 *http.Request) {
+					authenticated = true
+					//Why: Derive Bearer status from the authenticated context (matching the JSON branch)
+					// instead of hardcoding false, in case auth.mode=both accepted a Bearer credential.
+					next(w, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
+				})).ServeHTTP(newDiscardResponseWriter(), r)
+				if authenticated {
 					return
 				}
-				if isHTML {
-					http.Redirect(w, r, basePath+"/login", http.StatusSeeOther)
-					return
-				}
-				writeJSONError(w, http.StatusUnauthorized, "authentication required")
+				http.Redirect(w, r, h.basePath+"/login", http.StatusSeeOther)
 				return
 			}
-			// Non-builtin modes (Cloudflare Access / external OAuth): delegate to configured auth middleware
-			// and derive Bearer status from the credential that actually authenticated the request.
-			deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
-				next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
-			})).ServeHTTP(w, r)
-		})
-	}
-
-	if useBuiltinLogin {
-		mux.HandleFunc(basePath+"/login", func(w http.ResponseWriter, r *http.Request) {
-			nonce, err := generateCSPNonce()
-			if err != nil {
-				http.Error(w, "failed to initialize security nonce", http.StatusInternalServerError)
+			if isHTML {
+				http.Redirect(w, r, h.basePath+"/login", http.StatusSeeOther)
 				return
 			}
-			setDashboardSecurityHeaders(w, nonce, false)
-			switch r.Method {
-			case http.MethodGet:
-				if _, ok := deps.OAuthServer.VerifyDashboardSessionCookie(r); ok {
-					http.Redirect(w, r, basePath, http.StatusSeeOther)
-					return
-				}
-				csrfTok, err := deps.OAuthServer.IssueDashboardCSRFCookie(w, basePath)
-				if err != nil {
-					http.Error(w, "failed to initialize session", http.StatusInternalServerError)
-					return
-				}
-				renderTasksLogin(w, http.StatusOK, tasksLoginTemplateData{
-					TasksPath: basePath,
-					CSRFToken: csrfTok,
-					CSPNonce:  nonce,
-				})
-			case http.MethodPost:
-				r.Body = http.MaxBytesReader(w, r.Body, maxTasksLoginBodyBytes)
-				if err := r.ParseForm(); err != nil {
-					var maxErr *http.MaxBytesError
-					if errors.As(err, &maxErr) {
-						http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-						return
-					}
-					http.Error(w, "invalid form submission", http.StatusBadRequest)
-					return
-				}
-				clientID := strings.TrimSpace(r.PostFormValue("client_id"))
-				password := r.PostFormValue("password")
-				csrfTok := r.PostFormValue("csrf_token")
-				if !deps.OAuthServer.VerifyDashboardCSRF(r, csrfTok) {
-					newTok, _ := deps.OAuthServer.IssueDashboardCSRFCookie(w, basePath)
-					renderTasksLogin(w, http.StatusForbidden, tasksLoginTemplateData{
-						TasksPath: basePath,
-						ClientID:  clientID,
-						CSRFToken: newTok,
-						CSPNonce:  nonce,
-						Error:     "Invalid or expired session token. Please try again.",
-					})
-					return
-				}
-				rateLimited, ok := deps.OAuthServer.VerifyDashboardLogin(r, clientID, password)
-				if rateLimited {
-					newTok, _ := deps.OAuthServer.IssueDashboardCSRFCookie(w, basePath)
-					renderTasksLogin(w, http.StatusTooManyRequests, tasksLoginTemplateData{
-						TasksPath: basePath,
-						ClientID:  clientID,
-						CSRFToken: newTok,
-						CSPNonce:  nonce,
-						Error:     "Too many failed login attempts. Please wait and try again.",
-					})
-					return
-				}
-				if !ok {
-					newTok, _ := deps.OAuthServer.IssueDashboardCSRFCookie(w, basePath)
-					renderTasksLogin(w, http.StatusUnauthorized, tasksLoginTemplateData{
-						TasksPath: basePath,
-						ClientID:  clientID,
-						CSRFToken: newTok,
-						CSPNonce:  nonce,
-						Error:     "Invalid client ID or admin password.",
-					})
-					return
-				}
-				if err := deps.OAuthServer.IssueDashboardSessionCookie(w, basePath, clientID, tasksDashboardSessionTTL); err != nil {
-					http.Error(w, "failed to create session", http.StatusInternalServerError)
-					return
-				}
-				http.Redirect(w, r, basePath, http.StatusSeeOther)
-			default:
-				w.Header().Set("Allow", "GET, POST")
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			}
-		})
-
-		mux.HandleFunc(basePath+"/logout", func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				w.Header().Set("Allow", http.MethodPost)
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			r.Body = http.MaxBytesReader(w, r.Body, maxTasksLoginBodyBytes)
-			if err := r.ParseForm(); err != nil {
-				var maxErr *http.MaxBytesError
-				if errors.As(err, &maxErr) {
-					http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-					return
-				}
-				http.Error(w, "invalid form submission", http.StatusBadRequest)
-				return
-			}
-			if !deps.OAuthServer.VerifyDashboardCSRF(r, r.PostFormValue("csrf_token")) {
-				http.Error(w, "invalid or missing CSRF token", http.StatusForbidden)
-				return
-			}
-			deps.OAuthServer.RevokeDashboardSessionCookie(r)
-			deps.OAuthServer.ClearDashboardSessionCookie(w, basePath)
-			http.Redirect(w, r, basePath+"/login", http.StatusSeeOther)
-		})
-	}
-
-	// Main HTML page
-	pageHandler := withTasksAuth(true, func(w http.ResponseWriter, r *http.Request, clientID string, _ bool) {
-		if r.URL.Path != basePath && r.URL.Path != basePath+"/" {
-			http.NotFound(w, r)
+			writeJSONError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		nonce, err := generateCSPNonce()
-		if err != nil {
-			http.Error(w, "failed to initialize security nonce", http.StatusInternalServerError)
-			return
-		}
-		var logoutCSRF string
-		if useBuiltinLogin {
-			logoutCSRF, err = deps.OAuthServer.EnsureDashboardCSRFCookieWithTTL(w, r, basePath, tasksDashboardSessionTTL)
-			if err != nil {
-				http.Error(w, "failed to initialize CSRF token", http.StatusInternalServerError)
-				return
-			}
-		}
-		setDashboardSecurityHeaders(w, nonce, true)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_ = tasksDashboardTmpl.Execute(w, tasksPageTemplateData{
-			TasksPath:  basePath,
-			ClientID:   clientID,
-			ShowLogout: useBuiltinLogin,
-			CSRFToken:  logoutCSRF,
-			CSPNonce:   nonce,
-			Retention:  retentionStr,
-			Version:    ver,
-		})
+		// Non-builtin modes (Cloudflare Access / external OAuth): delegate to configured auth middleware
+		// and derive Bearer status from the credential that actually authenticated the request.
+		h.deps.Auth.Middleware(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
+			next(w2, r2, security.OAuthClientIDFromContext(r2.Context()), security.IsBearerAuthenticated(r2.Context()))
+		})).ServeHTTP(w, r)
 	})
-	mux.Handle(basePath, pageHandler)
-	mux.Handle(basePath+"/", pageHandler)
+}
 
-	// JSON API: list tasks
-	mux.Handle(basePath+"/api", withTasksAuth(false, func(w http.ResponseWriter, r *http.Request, clientID string, _ bool) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+func (h *tasksUIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	nonce, err := generateCSPNonce()
+	if err != nil {
+		http.Error(w, "failed to initialize security nonce", http.StatusInternalServerError)
+		return
+	}
+	setDashboardSecurityHeaders(w, nonce, false)
+	switch r.Method {
+	case http.MethodGet:
+		if _, ok := h.deps.OAuthServer.VerifyDashboardSessionCookie(r); ok {
+			http.Redirect(w, r, h.basePath, http.StatusSeeOther)
 			return
 		}
-		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "bg_task") {
-			writeJSONError(w, http.StatusForbidden, "client is not permitted to list background tasks")
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		all := deps.Tasks.ListBG()
-		visible := make([]task.BGTaskInfo, 0, len(all))
-		for _, info := range all {
-			if !taskVisibleToClient(authz, clientID, info.Project) {
-				continue
-			}
-			visible = append(visible, info)
-		}
-		// Sort: running first (newest started first), then finished (newest finished first).
-		sort.Slice(visible, func(i, j int) bool {
-			iRun := visible[i].Status == task.BGStatusRunning
-			jRun := visible[j].Status == task.BGStatusRunning
-			if iRun != jRun {
-				return iRun
-			}
-			ti := visible[i].StartedAt
-			if !iRun && visible[i].FinishedAt != nil {
-				ti = *visible[i].FinishedAt
-			}
-			tj := visible[j].StartedAt
-			if !jRun && visible[j].FinishedAt != nil {
-				tj = *visible[j].FinishedAt
-			}
-			return ti.After(tj)
-		})
-
-		canKill := true
-		if authz.Enabled() && clientID != "" {
-			canKill = authz.AllowTool(clientID, "bg_task") && authz.AllowWrite(clientID)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"tasks":         visible,
-			"retention":     retentionStr,
-			"notifications": configuredNotifications(deps.Config),
-			"can_kill":      canKill,
-			"server_time":   time.Now().UTC().Format(time.RFC3339),
-		})
-	}))
-
-	// JSON API: task detail output & kill action
-	apiPrefix := basePath + "/api/"
-	mux.Handle(apiPrefix, withTasksAuth(false, func(w http.ResponseWriter, r *http.Request, clientID string, isBearerAuth bool) {
-		w.Header().Set("Cache-Control", "no-store")
-		rest := strings.TrimPrefix(r.URL.Path, apiPrefix)
-		rest = strings.Trim(rest, "/")
-		if rest == "" {
-			writeJSONError(w, http.StatusNotFound, "task id required")
-			return
-		}
-		isKill := false
-		taskID := rest
-		if strings.HasSuffix(rest, "/kill") {
-			isKill = true
-			taskID = strings.TrimSuffix(rest, "/kill")
-		}
-		if taskID == "" || strings.Contains(taskID, "/") {
-			writeJSONError(w, http.StatusNotFound, "invalid task path")
-			return
-		}
-
-		if isKill {
-			if r.Method != http.MethodPost {
-				w.Header().Set("Allow", http.MethodPost)
-				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-				return
-			}
-			// Lightweight CSRF guard for all cookie-authenticated (non-Bearer) POSTs,
-			// covering both builtin dashboard sessions and Cloudflare Access CF_Authorization cookies.
-			if !isBearerAuth && r.Header.Get("X-Requested-With") != "workspace-mcp-ui" {
-				writeJSONError(w, http.StatusForbidden, "missing X-Requested-With header")
-				return
-			}
-			if authz.Enabled() && clientID != "" && (!authz.AllowTool(clientID, "bg_task") || !authz.AllowWrite(clientID)) {
-				writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
-				return
-			}
-			errAccessDenied := errors.New("access denied for task project")
-			killed, killErr := deps.Tasks.KillBGAuthorized(taskID, func(project string) error {
-				if !taskVisibleToClient(authz, clientID, project) {
-					return errAccessDenied
-				}
-				return nil
-			})
-			if killErr != nil {
-				if errors.Is(killErr, errAccessDenied) {
-					writeJSONError(w, http.StatusForbidden, errAccessDenied.Error())
-					return
-				}
-				if strings.Contains(strings.ToLower(killErr.Error()), "not found") {
-					writeJSONError(w, http.StatusNotFound, killErr.Error())
-					return
-				}
-				writeJSONError(w, http.StatusInternalServerError, killErr.Error())
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"task": killed})
-			return
-		}
-
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-			return
-		}
-		if authz.Enabled() && clientID != "" && !authz.AllowTool(clientID, "bg_task") {
-			writeJSONError(w, http.StatusForbidden, "client is not permitted to inspect background task output")
-			return
-		}
-		//Why: Authorize owning project BEFORE reading/copying task output and return a
-		// uniform 404 for both nonexistent and out-of-scope tasks so project-restricted
-		// clients cannot probe whether an arbitrary task ID exists.
-		errAccessDenied := errors.New("access denied for task project")
-		pollRes, err := deps.Tasks.TailBGAuthorized(taskID, tasksOutputMaxBytes, func(project string) error {
-			if !taskVisibleToClient(authz, clientID, project) {
-				return errAccessDenied
-			}
-			return nil
-		})
+		//Why: Reuse an existing valid CSRF cookie across concurrent login tabs instead of
+		// rotating on every GET /tasks/login, preventing one tab from invalidating another.
+		csrfTok, err := h.deps.OAuthServer.EnsureDashboardCSRFCookieWithTTL(w, r, h.basePath, 0)
 		if err != nil {
+			http.Error(w, "failed to initialize session", http.StatusInternalServerError)
+			return
+		}
+		renderTasksLogin(w, http.StatusOK, tasksLoginTemplateData{
+			TasksPath: h.basePath,
+			CSRFToken: csrfTok,
+			CSPNonce:  nonce,
+		})
+	case http.MethodPost:
+		h.handleLoginPost(w, r, nonce)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (h *tasksUIHandler) handleLoginPost(w http.ResponseWriter, r *http.Request, nonce string) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxTasksLoginBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	clientID := strings.TrimSpace(r.PostFormValue("client_id"))
+	password := r.PostFormValue("password")
+	csrfTok := r.PostFormValue("csrf_token")
+	if !h.deps.OAuthServer.VerifyDashboardCSRF(r, csrfTok) {
+		newTok, _ := h.deps.OAuthServer.IssueDashboardCSRFCookie(w, h.basePath)
+		renderTasksLogin(w, http.StatusForbidden, tasksLoginTemplateData{
+			TasksPath: h.basePath,
+			ClientID:  clientID,
+			CSRFToken: newTok,
+			CSPNonce:  nonce,
+			Error:     "Invalid or expired session token. Please try again.",
+		})
+		return
+	}
+	rateLimited, ok := h.deps.OAuthServer.VerifyDashboardLogin(r, clientID, password)
+	if rateLimited {
+		newTok, _ := h.deps.OAuthServer.IssueDashboardCSRFCookie(w, h.basePath)
+		renderTasksLogin(w, http.StatusTooManyRequests, tasksLoginTemplateData{
+			TasksPath: h.basePath,
+			ClientID:  clientID,
+			CSRFToken: newTok,
+			CSPNonce:  nonce,
+			Error:     "Too many failed login attempts. Please wait and try again.",
+		})
+		return
+	}
+	if !ok {
+		newTok, _ := h.deps.OAuthServer.IssueDashboardCSRFCookie(w, h.basePath)
+		renderTasksLogin(w, http.StatusUnauthorized, tasksLoginTemplateData{
+			TasksPath: h.basePath,
+			ClientID:  clientID,
+			CSRFToken: newTok,
+			CSPNonce:  nonce,
+			Error:     "Invalid client ID or admin password.",
+		})
+		return
+	}
+	if err := h.deps.OAuthServer.IssueDashboardSessionCookie(w, h.basePath, clientID, tasksDashboardSessionTTL); err != nil {
+		http.Error(w, "failed to create session", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, h.basePath, http.StatusSeeOther)
+}
+
+func (h *tasksUIHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxTasksLoginBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	if !h.deps.OAuthServer.VerifyDashboardCSRF(r, r.PostFormValue("csrf_token")) {
+		http.Error(w, "invalid or missing CSRF token", http.StatusForbidden)
+		return
+	}
+	h.deps.OAuthServer.RevokeDashboardSessionCookie(r)
+	h.deps.OAuthServer.ClearDashboardSessionCookie(w, h.basePath)
+	http.Redirect(w, r, h.basePath+"/login", http.StatusSeeOther)
+}
+
+func (h *tasksUIHandler) handleDashboardPage(w http.ResponseWriter, r *http.Request, clientID string, _ bool) {
+	if r.URL.Path != h.basePath && r.URL.Path != h.basePath+"/" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	nonce, err := generateCSPNonce()
+	if err != nil {
+		http.Error(w, "failed to initialize security nonce", http.StatusInternalServerError)
+		return
+	}
+	var logoutCSRF string
+	if h.useBuiltinLogin {
+		logoutCSRF, err = h.deps.OAuthServer.EnsureDashboardCSRFCookieWithTTL(w, r, h.basePath, tasksDashboardSessionTTL)
+		if err != nil {
+			http.Error(w, "failed to initialize CSRF token", http.StatusInternalServerError)
+			return
+		}
+	}
+	setDashboardSecurityHeaders(w, nonce, true)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = tasksDashboardTmpl.Execute(w, tasksPageTemplateData{
+		TasksPath:  h.basePath,
+		ClientID:   clientID,
+		ShowLogout: h.useBuiltinLogin,
+		CSRFToken:  logoutCSRF,
+		CSPNonce:   nonce,
+		Retention:  h.retentionStr,
+		Version:    h.ver,
+	})
+}
+
+func (h *tasksUIHandler) handleAPIList(w http.ResponseWriter, r *http.Request, clientID string, _ bool) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if h.authz.Enabled() && clientID != "" && !h.authz.AllowTool(clientID, "bg_task") {
+		writeJSONError(w, http.StatusForbidden, "client is not permitted to list background tasks")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	all := h.deps.Tasks.ListBG()
+	visible := make([]task.BGTaskInfo, 0, len(all))
+	for _, info := range all {
+		if !taskVisibleToClient(h.authz, clientID, info.Project) {
+			continue
+		}
+		visible = append(visible, info)
+	}
+	// Sort: running first (newest started first), then finished (newest finished first).
+	sort.Slice(visible, func(i, j int) bool {
+		iRun := visible[i].Status == task.BGStatusRunning
+		jRun := visible[j].Status == task.BGStatusRunning
+		if iRun != jRun {
+			return iRun
+		}
+		ti := visible[i].StartedAt
+		if !iRun && visible[i].FinishedAt != nil {
+			ti = *visible[i].FinishedAt
+		}
+		tj := visible[j].StartedAt
+		if !jRun && visible[j].FinishedAt != nil {
+			tj = *visible[j].FinishedAt
+		}
+		return ti.After(tj)
+	})
+
+	canKill := true
+	if h.authz.Enabled() && clientID != "" {
+		canKill = h.authz.AllowTool(clientID, "bg_task") && h.authz.AllowWrite(clientID)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"tasks":         visible,
+		"retention":     h.retentionStr,
+		"notifications": configuredNotifications(h.deps.Config),
+		"can_kill":      canKill,
+		"server_time":   time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (h *tasksUIHandler) handleAPITask(w http.ResponseWriter, r *http.Request, clientID string, isBearerAuth bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	apiPrefix := h.basePath + "/api/"
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, apiPrefix), "/")
+	if rest == "" {
+		writeJSONError(w, http.StatusNotFound, "task id required")
+		return
+	}
+	isKill := false
+	taskID := rest
+	if strings.HasSuffix(rest, "/kill") {
+		isKill = true
+		taskID = strings.TrimSuffix(rest, "/kill")
+	}
+	if taskID == "" || strings.Contains(taskID, "/") {
+		writeJSONError(w, http.StatusNotFound, "invalid task path")
+		return
+	}
+	if isKill {
+		h.handleAPITaskKill(w, r, clientID, isBearerAuth, taskID)
+		return
+	}
+	h.handleAPITaskOutput(w, r, clientID, taskID)
+}
+
+func (h *tasksUIHandler) handleAPITaskKill(w http.ResponseWriter, r *http.Request, clientID string, isBearerAuth bool, taskID string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	// Lightweight CSRF guard for all cookie-authenticated (non-Bearer) POSTs,
+	// covering both builtin dashboard sessions and Cloudflare Access CF_Authorization cookies.
+	if !isBearerAuth && r.Header.Get("X-Requested-With") != "workspace-mcp-ui" {
+		writeJSONError(w, http.StatusForbidden, "missing X-Requested-With header")
+		return
+	}
+	if h.authz.Enabled() && clientID != "" && (!h.authz.AllowTool(clientID, "bg_task") || !h.authz.AllowWrite(clientID)) {
+		writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
+		return
+	}
+	killed, killErr := h.deps.Tasks.KillBGAuthorized(taskID, func(project string) error {
+		if !taskVisibleToClient(h.authz, clientID, project) {
+			return errTasksUIAccessDenied
+		}
+		return nil
+	})
+	if killErr != nil {
+		//Why: Return uniform 404 for both out-of-scope and nonexistent tasks
+		// (matching GET /tasks/api/<id>) so project-restricted write clients
+		// cannot probe whether arbitrary sequential task IDs exist.
+		if errors.Is(killErr, errTasksUIAccessDenied) || errors.Is(killErr, task.ErrTaskNotFound) {
 			writeJSONError(w, http.StatusNotFound, "task not found")
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"task":       pollRes.Task,
-			"output":     pollRes.Output,
-			"session_id": pollRes.Task.SessionID,
-			"truncated":  pollRes.Truncated,
-		})
-	}))
+		slog.Warn("tasks_ui: failed to kill background task", "task_id", taskID, "error", killErr)
+		writeJSONError(w, http.StatusInternalServerError, "failed to kill task")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"task": killed})
+}
+
+func (h *tasksUIHandler) handleAPITaskOutput(w http.ResponseWriter, r *http.Request, clientID, taskID string) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if h.authz.Enabled() && clientID != "" && !h.authz.AllowTool(clientID, "bg_task") {
+		writeJSONError(w, http.StatusForbidden, "client is not permitted to inspect background task output")
+		return
+	}
+	//Why: Authorize owning project BEFORE reading/copying task output and return a
+	// uniform 404 for both nonexistent and out-of-scope tasks so project-restricted
+	// clients cannot probe whether an arbitrary task ID exists.
+	pollRes, err := tailBGAuthorizedFn(h.deps.Tasks, taskID, tasksOutputMaxBytes, func(project string) error {
+		if !taskVisibleToClient(h.authz, clientID, project) {
+			return errTasksUIAccessDenied
+		}
+		return nil
+	})
+	if err != nil {
+		//Why: Only map missing or unauthorized tasks to 404; surface unexpected
+		// backend errors as 500 (matching POST /tasks/api/<id>/kill) instead of masking them.
+		if errors.Is(err, errTasksUIAccessDenied) || errors.Is(err, task.ErrTaskNotFound) {
+			writeJSONError(w, http.StatusNotFound, "task not found")
+			return
+		}
+		slog.Warn("tasks_ui: failed to read background task output", "task_id", taskID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to read task output")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"task": pollRes.Task,
+		//Why: Strip ANSI CSI/OSC escapes and stray C0/DEL control bytes consistently with
+		// handleBGTaskWait so web dashboard and API consumers receive clean plain text.
+		"output":     security.CleanTerminalOutput(pollRes.Output),
+		"session_id": pollRes.Task.SessionID,
+		"truncated":  pollRes.Truncated,
+	})
 }
 
 func taskVisibleToClient(authz *security.ClientAuthorizer, clientID, projectID string) bool {

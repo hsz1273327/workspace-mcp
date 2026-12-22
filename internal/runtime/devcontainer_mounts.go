@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 )
 
@@ -241,22 +242,79 @@ func parseCommaFields(spec string) (map[string]string, []string, error) {
 	return fields, parts, nil
 }
 
+func hasWindowsDrivePrefix(s string) bool {
+	if len(s) < 2 || s[1] != ':' {
+		return false
+	}
+	c := s[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// isDockerShortVolumeOptions reports whether s is a valid comma-separated list of
+// Docker short-syntax volume mount options (e.g. "ro", "rw,z", "ro,nocopy,rprivate").
+func isDockerShortVolumeOptions(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, opt := range strings.Split(s, ",") {
+		switch strings.TrimSpace(opt) {
+		case "ro", "rw", "z", "Z", "delegated", "cached", "consistent", "nocopy",
+			"private", "rprivate", "shared", "rshared", "slave", "rslave":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// splitVolumeSpec splits a Docker short-syntax volume/mount spec ("source:target[:opts]")
+// into its source component and the byte index of the source/target separator colon.
+// Why: Splitting blindly on the first ':' misparses Windows drive-letter bind mounts
+// such as "C:\outside:/mnt" as named volume "C", bypassing host-path containment checks.
+func splitVolumeSpec(trimmed string) (source string, sepIdx int, ok bool) {
+	if trimmed == "" {
+		return "", -1, false
+	}
+	searchFrom := 0
+	//Why: Only skip a leading "X:" drive-letter colon when a subsequent ':' exists
+	// AND the spec is not a non-Windows single-letter named volume with short-syntax
+	// options (e.g. "a:/data:ro" or "a:/data:rw,z"). Keep drive-prefix parsing
+	// (fail-closed) on Windows and whenever the suffix after the second ':' is not a
+	// valid Docker short-syntax option list (so "C:/outside:/mnt" and
+	// "C:/outside:/mnt:ro" remain rejected everywhere).
+	if hasWindowsDrivePrefix(trimmed) {
+		if nextColon := strings.IndexByte(trimmed[2:], ':'); nextColon >= 0 {
+			target := trimmed[2 : 2+nextColon]
+			suffix := trimmed[2+nextColon+1:]
+			isSingleLetterNamedWithOpts := goruntime.GOOS != "windows" &&
+				strings.HasPrefix(target, "/") &&
+				isDockerShortVolumeOptions(suffix)
+			if !isSingleLetterNamedWithOpts {
+				searchFrom = 2
+			}
+		}
+	}
+	relIdx := strings.IndexByte(trimmed[searchFrom:], ':')
+	if relIdx < 0 {
+		return "", -1, false
+	}
+	sepIdx = searchFrom + relIdx
+	return strings.TrimSpace(trimmed[:sepIdx]), sepIdx, true
+}
+
 func volumeSource(spec string) string {
 	trimmed := strings.TrimSpace(spec)
-	if trimmed == "" {
-		return ""
-	}
-	parts := strings.Split(trimmed, ":")
-	if len(parts) < 2 {
-		return ""
-	}
-	return strings.TrimSpace(parts[0])
+	source, _, _ := splitVolumeSpec(trimmed)
+	return source
 }
 
 func isHostPathLike(source string) bool {
 	s := strings.TrimSpace(source)
 	if s == "" {
 		return false
+	}
+	if hasWindowsDrivePrefix(s) || strings.HasPrefix(s, `\\`) {
+		return true
 	}
 	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") {
 		return true
@@ -343,6 +401,14 @@ func resolveMountHostPath(source, workspaceFolder string) (string, error) {
 		}
 		s = filepath.Join(home, strings.TrimPrefix(s, "~"))
 	}
+	//Why: On non-Windows hosts (and on Windows for drive-relative paths like "C:foo" or
+	// single-leading-separator rooted paths like "\outside", "/outside", "\??\C:\outside"),
+	// filepath.IsAbs returns false even though Windows/devcontainer CLI resolves them against
+	// a drive root or device namespace; reject them fail-closed before filepath.Join can
+	// misclassify them as workspace-relative.
+	if (hasWindowsDrivePrefix(s) || strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`)) && !filepath.IsAbs(s) {
+		return "", errors.New("rooted, drive-prefixed, or UNC host paths without an absolute host root are not allowed")
+	}
 	if !filepath.IsAbs(s) {
 		s = filepath.Join(workspaceFolder, s)
 	}
@@ -395,208 +461,4 @@ func evalSymlinksBestEffort(path string) string {
 		}
 	}
 	return cur
-}
-
-// normalizeOverrideMountPaths rebases relative bind/mount host paths in mounts,
-// workspaceMount, and runArgs to canonical absolute paths anchored at workspaceFolder
-// so an --override-config file written to os.TempDir() cannot resolve relative sources
-// against /tmp or an unexpected process cwd.
-func normalizeOverrideMountPaths(cfg map[string]any, workspaceFolder string) {
-	if list, ok := cfg["mounts"].([]any); ok {
-		for i, item := range list {
-			switch v := item.(type) {
-			case string:
-				if rebased, changed := rebaseMountString(v, workspaceFolder); changed {
-					list[i] = rebased
-				}
-			case map[string]any:
-				rebaseMountMap(v, workspaceFolder)
-			}
-		}
-	}
-	if spec, ok := cfg["workspaceMount"].(string); ok {
-		if rebased, changed := rebaseMountString(spec, workspaceFolder); changed {
-			cfg["workspaceMount"] = rebased
-		}
-	}
-	if list, ok := cfg["runArgs"].([]any); ok {
-		for i := 0; i < len(list); i++ {
-			arg, ok := list[i].(string)
-			if !ok {
-				continue
-			}
-			name, value, hasValue, err := splitDockerFlag(arg)
-			if err != nil || name == "" {
-				continue
-			}
-			switch name {
-			case "-v", "--volume":
-				if hasValue {
-					if rebased, changed := rebaseVolumeSpec(value, workspaceFolder); changed {
-						list[i] = replaceDockerFlagValue(arg, value, rebased)
-					}
-				} else if i+1 < len(list) {
-					if nextVal, ok := list[i+1].(string); ok {
-						if rebased, changed := rebaseVolumeSpec(nextVal, workspaceFolder); changed {
-							list[i+1] = rebased
-						}
-					}
-					i++
-				}
-			case "--mount":
-				if hasValue {
-					if rebased, changed := rebaseMountString(value, workspaceFolder); changed {
-						list[i] = replaceDockerFlagValue(arg, value, rebased)
-					}
-				} else if i+1 < len(list) {
-					if nextVal, ok := list[i+1].(string); ok {
-						if rebased, changed := rebaseMountString(nextVal, workspaceFolder); changed {
-							list[i+1] = rebased
-						}
-					}
-					i++
-				}
-			case "--pid", "--net", "--network", "--ipc", "--uts", "--userns", "--cgroupns",
-				"--security-opt", "--cap-add", "-e", "-l", "-u", "-w", "-h", "-m", "-c", "-p", "-a":
-				if !hasValue && i+1 < len(list) {
-					i++
-				}
-			}
-		}
-	}
-}
-
-func isRelativeMountHostSource(source string) bool {
-	s := strings.TrimSpace(source)
-	if s == "" || filepath.IsAbs(s) {
-		return false
-	}
-	if strings.HasPrefix(s, "${localWorkspaceFolder}") || strings.HasPrefix(s, "${workspaceFolder}") {
-		return false
-	}
-	return !strings.Contains(s, "$")
-}
-
-func rebaseMountMap(m map[string]any, workspaceFolder string) {
-	var mountType, sourceVal, srcVal string
-	var sourceKeys []string
-	for k, rawVal := range m {
-		s, ok := rawVal.(string)
-		if !ok {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "type":
-			mountType = strings.ToLower(strings.TrimSpace(s))
-		case "source":
-			sourceKeys = append(sourceKeys, k)
-			if sourceVal == "" {
-				sourceVal = strings.TrimSpace(s)
-			}
-		case "src":
-			sourceKeys = append(sourceKeys, k)
-			if srcVal == "" {
-				srcVal = strings.TrimSpace(s)
-			}
-		}
-	}
-	effectiveSource := sourceVal
-	if effectiveSource == "" {
-		effectiveSource = srcVal
-	}
-	if len(sourceKeys) == 0 || effectiveSource == "" || (mountType == "volume" && !isHostPathLike(effectiveSource)) {
-		return
-	}
-	if (mountType == "bind" || isHostPathLike(effectiveSource)) && isRelativeMountHostSource(effectiveSource) {
-		if resolved, err := resolveMountHostPath(effectiveSource, workspaceFolder); err == nil {
-			for _, k := range sourceKeys {
-				m[k] = resolved
-			}
-		}
-	}
-}
-
-func rebaseMountString(spec, workspaceFolder string) (string, bool) {
-	trimmed := strings.TrimSpace(spec)
-	if trimmed == "" {
-		return spec, false
-	}
-	if strings.Contains(trimmed, "=") {
-		if fields, _, err := parseCommaFields(spec); err == nil && hasRecognizedMountKey(fields) {
-			return rebaseCommaMountSpec(spec, workspaceFolder)
-		}
-	}
-	return rebaseVolumeSpec(spec, workspaceFolder)
-}
-
-func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool) {
-	fields, parts, err := parseCommaFields(spec)
-	if err != nil {
-		return spec, false
-	}
-	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
-	source := strings.TrimSpace(fields["source"])
-	if source == "" {
-		source = strings.TrimSpace(fields["src"])
-	}
-	if source == "" || (mountType == "volume" && !isHostPathLike(source)) {
-		return spec, false
-	}
-	if (mountType != "bind" && !isHostPathLike(source)) || !isRelativeMountHostSource(source) {
-		return spec, false
-	}
-	resolved, err := resolveMountHostPath(source, workspaceFolder)
-	if err != nil {
-		return spec, false
-	}
-	changed := false
-	for i, part := range parts {
-		idx := strings.IndexByte(part, '=')
-		if idx < 0 {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(part[:idx]))
-		if key == "source" || key == "src" {
-			parts[i] = part[:idx+1] + resolved
-			changed = true
-		}
-	}
-	if !changed {
-		return spec, false
-	}
-	var buf strings.Builder
-	w := csv.NewWriter(&buf)
-	if err := w.Write(parts); err != nil {
-		return spec, false
-	}
-	w.Flush()
-	if err := w.Error(); err != nil {
-		return spec, false
-	}
-	return strings.TrimSuffix(buf.String(), "\n"), true
-}
-
-func rebaseVolumeSpec(spec, workspaceFolder string) (string, bool) {
-	trimmed := strings.TrimSpace(spec)
-	colon := strings.IndexByte(trimmed, ':')
-	if colon <= 0 {
-		return spec, false
-	}
-	source := strings.TrimSpace(trimmed[:colon])
-	if !isHostPathLike(source) || !isRelativeMountHostSource(source) {
-		return spec, false
-	}
-	resolved, err := resolveMountHostPath(source, workspaceFolder)
-	if err != nil {
-		return spec, false
-	}
-	return resolved + trimmed[colon:], true
-}
-
-func replaceDockerFlagValue(arg, oldVal, newVal string) string {
-	trimmed := strings.TrimSpace(arg)
-	if strings.HasSuffix(trimmed, oldVal) {
-		return trimmed[:len(trimmed)-len(oldVal)] + newVal
-	}
-	return arg
 }

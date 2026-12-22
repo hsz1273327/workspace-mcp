@@ -15,7 +15,7 @@
 | **`valkey-preview` Sidecar（`valkey/valkey:8-alpine`，可选）** | < 0.1% | 8 – 15 MiB | ≤ 512 MiB（硬上限，LRU 淘汰） | `--profile preview` 按需启用，纯内存（`--save "" --appendonly no`）缓存过程产物并提供短期签名预览链接 |
 | **轻量 Dev Container（Go / Node / Python）** | < 1% | 150 – 500 MiB / 容器 | 1 – 2 GiB（构建/测试期） | 按需启动，默认闲置 `2h` 自动停止回收 |
 | **重型构建（Rust / C++ / 多服务）** | 突发型 | 300 – 800 MiB / 容器 | 2 – 6 GiB | 建议配合 `max_bg_tasks` 控制并发数 |
-| **任务日志目录（`task_log_dir`）** | — | — | 50 – 500 MiB | 受 `task_log_retention` 定期自动清理（默认 7 天） |
+| **任务日志目录（`task_log_dir`）** | — | — | 50 – 500 MiB | 严禁与 `workspace.root` 重叠；受 `task_log_retention` 定期自动清理（默认 7 天） |
 
 ### 控制面内存上限公式
 
@@ -23,12 +23,12 @@
 控制面峰值内存 ≈ 20 MiB (Go 运行时与基础服务)
                + max_bg_tasks × 1 MiB              (活跃后台任务滑动内存窗口)
                + max_retained_bg_tasks × ≤1 MiB    (保留的已完成任务内存窗口)
-               + 并发同步命令数 × ≤4 MiB           (同步命令内存上限)
+               + max_sync_tasks × ≤4 MiB           (同步命令并发与内存上限，默认 16)
                + devcontainer CLI 短暂峰值 (~100 MiB，仅冷启动期间)
 ```
 
-- **默认配置（`max_bg_tasks: 8`、`max_retained_bg_tasks: 32`）**：日常控制面常驻内存约 **20 – 35 MiB**，建议 Compose 容器限制 `mem_limit: 512m` 为 Node.js `devcontainer` CLI 留足冷启动余量。
-- **紧凑配置（适合 8 GB RAM NUC8 / NAS）**：设为 `max_bg_tasks: 4`、`max_retained_bg_tasks: 16`、`devcontainer_idle_ttl: "1h"`、`task_log_retention: "72h"`，既控制日志内存，也防止闲置 Dev Container 长期占内存。
+- **默认配置（`max_sync_tasks: 16`、`max_bg_tasks: 8`、`max_retained_bg_tasks: 32`）**：日常控制面常驻内存约 **20 – 35 MiB**，建议 Compose 容器限制 `mem_limit: 512m` 为 Node.js `devcontainer` CLI 留足冷启动余量。
+- **紧凑配置（适合 8 GB RAM NUC8 / NAS）**：设为 `max_sync_tasks: 8`、`max_bg_tasks: 4`、`max_retained_bg_tasks: 16`、`devcontainer_idle_ttl: "1h"`、`task_log_retention: "72h"`，既控制日志内存，也防止闲置 Dev Container 长期占内存。
 
 ## 2. 内置效率与资源优化机制
 
