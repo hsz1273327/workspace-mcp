@@ -381,3 +381,120 @@ func TestShortRepoHash_Length128Bits(t *testing.T) {
 		t.Fatalf("expected 32 hex chars (128 bits), got %d (%q)", len(h), h)
 	}
 }
+
+func TestRedactSecretsWithJSONEscapes_UnpairedSurrogateAndNoPlaceholderRescan(t *testing.T) {
+	secret := "sk-surrogate-6078"
+	// Unpaired high surrogate (\uD800) or low surrogate (\uDC00) immediately before \u0073\u006b ("sk")
+	// must emit U+FFFD for the unpaired surrogate alone and still decode + redact the following secret.
+	highPrefix := `{"text":"\uD800\u0073\u006b-surrogate-6078"}`
+	lowPrefix := `{"text":"\uDC00\u0073\u006b-surrogate-6078"}`
+	for name, input := range map[string]string{
+		"unpaired_high": highPrefix,
+		"unpaired_low":  lowPrefix,
+	} {
+		got := string(redactSecretsWithJSONEscapes([]byte(input), []string{secret}))
+		if strings.Contains(got, secret) || strings.Contains(got, `\u0073\u006b-surrogate-6078`) {
+			t.Fatalf("%s: unpaired surrogate allowed secret bypass: %q", name, got)
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Fatalf("%s: expected [REDACTED], got %q", name, got)
+		}
+	}
+
+	// Single-pass placeholder non-rescan invariant: a secret that is a substring of "[REDACTED]"
+	// (e.g. "RED") must not corrupt "[REDACTED]" into "[[REDACTED]ACTED]" when a backslash is present.
+	shortInput := `{"a":"RED","b":"\\"}`
+	once := string(redactSecretsWithJSONEscapes([]byte(shortInput), []string{"RED"}))
+	want := `{"a":"[REDACTED]","b":"\\"}`
+	if once != want {
+		t.Fatalf("placeholder rescan corruption:\ngot:  %s\nwant: %s", once, want)
+	}
+}
+
+func TestEnforceWritePolicy_Non0755BaselinePreservedAfterNoReadRecovery(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("skipping POSIX DAC permission test on Windows or root")
+	}
+	for _, baseMode := range []os.FileMode{0o500, 0o555} {
+		for _, rogueMode := range []os.FileMode{0o000, 0o300} {
+			t.Run(fmt.Sprintf("base_%04o_rogue_%04o", baseMode, rogueMode), func(t *testing.T) {
+				repo := t.TempDir()
+				t.Cleanup(func() { _ = os.Chmod(repo, 0o755) })
+				if err := os.WriteFile(filepath.Join(repo, "keep.txt"), []byte("keep"), 0o644); err != nil {
+					t.Fatalf("write keep.txt: %v", err)
+				}
+				if err := os.Chmod(repo, baseMode); err != nil {
+					t.Fatalf("chmod baseline %04o: %v", baseMode, err)
+				}
+				snap, err := CaptureWorkspaceSnapshot(repo)
+				if err != nil {
+					t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+				}
+				if err := os.Chmod(repo, rogueMode); err != nil {
+					t.Fatalf("chmod rogue %04o: %v", rogueMode, err)
+				}
+
+				audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+				if err == nil {
+					t.Fatalf("expected post-run snapshot error for chmod %04o root", rogueMode)
+				}
+				if !audit.PolicyViolation {
+					t.Fatalf("expected PolicyViolation=true")
+				}
+				st, statErr := os.Stat(repo)
+				if statErr != nil {
+					t.Fatalf("stat repo after recovery: %v", statErr)
+				}
+				if got := st.Mode().Perm(); got != baseMode {
+					t.Fatalf("expected exact baseline mode %04o restored, got %04o", baseMode, got)
+				}
+			})
+		}
+	}
+}
+
+func TestRecoverBaselineOnSnapshotError_FailsClosedOnReopenedInodeMismatch(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("skipping POSIX DAC permission test on Windows or root")
+	}
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	if err := os.Mkdir(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write keep.txt: %v", err)
+	}
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+
+	// Replace repo with a brand-new directory (different inode) containing a decoy file.
+	decoy := filepath.Join(parent, "decoy")
+	if err := os.Mkdir(decoy, 0o755); err != nil {
+		t.Fatalf("mkdir decoy: %v", err)
+	}
+	decoyFile := filepath.Join(decoy, "do_not_touch.txt")
+	if err := os.WriteFile(decoyFile, []byte("untouched"), 0o644); err != nil {
+		t.Fatalf("write decoy file: %v", err)
+	}
+	if err := os.RemoveAll(repo); err != nil {
+		t.Fatalf("remove original repo: %v", err)
+	}
+	if err := os.Rename(decoy, repo); err != nil {
+		t.Fatalf("rename decoy to repo: %v", err)
+	}
+
+	audit := recoverBaselineOnSnapshotError(snap, repo, []string{"docs/**"}, nil)
+	if !audit.PolicyViolation {
+		t.Fatalf("expected PolicyViolation=true on inode mismatch")
+	}
+	// Recovery must abort before touching the swapped directory.
+	if _, statErr := os.Stat(filepath.Join(repo, "do_not_touch.txt")); statErr != nil {
+		t.Fatalf("recovery should not modify swapped directory, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(repo, "keep.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("recovery should not write baseline files into swapped directory, statErr=%v", statErr)
+	}
+}

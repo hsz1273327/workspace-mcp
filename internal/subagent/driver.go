@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // DriverBuildOptions passes Engine-resolved defaults and session settings into an AgentDriver.
@@ -238,19 +239,36 @@ func (e *Engine) redactParsedOutput(p ParsedOutput) ParsedOutput {
 	return p
 }
 
-// redactJSONEscapedSecrets scrubs secrets encoded with JSON escape sequences
-// (e.g. \u005f, surrogate pairs, \/, \\) by mapping decoded spans back to exact
-// original byte ranges.
-//Why: Byte-span replacement works on truncated 4 MiB lines, pretty-printed JSON,
-// stderr log prefixes, and streaming buffers without json.Unmarshal/Marshal, so
-// integer precision (>2^53), key order, and duplicate keys are preserved verbatim.
-func redactJSONEscapedSecrets(raw []byte, secrets []string) []byte {
-	if len(raw) == 0 || len(secrets) == 0 || bytes.IndexByte(raw, '\\') < 0 {
+// redactSecretsWithJSONEscapes scrubs both literal and JSON-escaped secrets
+// (e.g. \u005f, valid UTF-16 surrogate pairs, \/, \\) from raw in a single merged
+// replacement pass over the original bytes.
+//Why: Single-pass replacement over original raw preserves the placeholder non-rescan
+// invariant (secrets like "RED" never corrupt "[REDACTED]") and avoids json.Unmarshal
+// overhead/precision loss on truncated 4 MiB lines, stderr, and streaming buffers.
+// Tracking only escape edits (rather than per-byte index slices) keeps peak memory small.
+func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
+	if len(raw) == 0 || len(secrets) == 0 {
 		return raw
 	}
-	decoded := make([]byte, 0, len(raw))
-	origStart := make([]int, 0, len(raw))
-	origEnd := make([]int, 0, len(raw))
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return security.RedactValues(raw, secrets)
+	}
+
+	type escapeEdit struct {
+		decStart int
+		decEnd   int
+		rawStart int
+		rawEnd   int
+	}
+	var decoded []byte
+	var edits []escapeEdit
+
+	ensureDecoded := func(prefixEnd int) {
+		if decoded == nil {
+			decoded = make([]byte, 0, len(raw))
+			decoded = append(decoded, raw[:prefixEnd]...)
+		}
+	}
 
 	for i := 0; i < len(raw); {
 		if raw[i] == '\\' && i+1 < len(raw) {
@@ -260,19 +278,35 @@ func redactJSONEscapedSecrets(raw []byte, secrets []string) []byte {
 					if v1, ok := parseHex4(raw[i+2 : i+6]); ok {
 						r := rune(v1)
 						adv := 6
-						if utf16.IsSurrogate(r) && i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
-							if v2, ok2 := parseHex4(raw[i+8 : i+12]); ok2 {
-								r = utf16.DecodeRune(r, rune(v2))
-								adv = 12
+						//Why: Match encoding/json strictly: only combine a high surrogate
+						// (0xD800-0xDBFF) with a following low surrogate (0xDC00-0xDFFF).
+						// Any unpaired surrogate emits U+FFFD and advances only 6 bytes so a
+						// following \uXXXX escape is decoded independently rather than swallowed.
+						if r >= 0xD800 && r <= 0xDBFF {
+							if i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+								if v2, ok2 := parseHex4(raw[i+8 : i+12]); ok2 && v2 >= 0xDC00 && v2 <= 0xDFFF {
+									r = utf16.DecodeRune(r, rune(v2))
+									adv = 12
+								} else {
+									r = utf8.RuneError
+								}
+							} else {
+								r = utf8.RuneError
 							}
+						} else if r >= 0xDC00 && r <= 0xDFFF {
+							r = utf8.RuneError
 						}
+						ensureDecoded(i)
+						decStart := len(decoded)
 						var buf [utf8.UTFMax]byte
 						n := utf8.EncodeRune(buf[:], r)
-						for k := 0; k < n; k++ {
-							decoded = append(decoded, buf[k])
-							origStart = append(origStart, i)
-							origEnd = append(origEnd, i+adv)
-						}
+						decoded = append(decoded, buf[:n]...)
+						edits = append(edits, escapeEdit{
+							decStart: decStart,
+							decEnd:   len(decoded),
+							rawStart: i,
+							rawEnd:   i + adv,
+						})
 						i += adv
 						continue
 					}
@@ -293,17 +327,56 @@ func redactJSONEscapedSecrets(raw []byte, secrets []string) []byte {
 				case 't':
 					b = '\t'
 				}
+				ensureDecoded(i)
+				decStart := len(decoded)
 				decoded = append(decoded, b)
-				origStart = append(origStart, i)
-				origEnd = append(origEnd, i+2)
+				edits = append(edits, escapeEdit{
+					decStart: decStart,
+					decEnd:   len(decoded),
+					rawStart: i,
+					rawEnd:   i + 2,
+				})
 				i += 2
 				continue
 			}
 		}
-		decoded = append(decoded, raw[i])
-		origStart = append(origStart, i)
-		origEnd = append(origEnd, i+1)
+		if decoded != nil {
+			decoded = append(decoded, raw[i])
+		}
 		i++
+	}
+
+	if len(edits) == 0 {
+		// No valid JSON escapes present; avoid extra allocation and use literal redaction.
+		return security.RedactValues(raw, secrets)
+	}
+
+	rawStartForDecoded := func(dPos int) int {
+		idx := sort.Search(len(edits), func(j int) bool {
+			return edits[j].decEnd > dPos
+		})
+		if idx < len(edits) && dPos >= edits[idx].decStart {
+			return edits[idx].rawStart
+		}
+		if idx == 0 {
+			return dPos
+		}
+		prev := edits[idx-1]
+		return prev.rawEnd + (dPos - prev.decEnd)
+	}
+	rawEndForDecoded := func(dEnd int) int {
+		dLast := dEnd - 1
+		idx := sort.Search(len(edits), func(j int) bool {
+			return edits[j].decEnd > dLast
+		})
+		if idx < len(edits) && dLast >= edits[idx].decStart {
+			return edits[idx].rawEnd
+		}
+		if idx == 0 {
+			return dLast + 1
+		}
+		prev := edits[idx-1]
+		return prev.rawEnd + (dLast - prev.decEnd) + 1
 	}
 
 	type byteSpan struct {
@@ -316,15 +389,29 @@ func redactJSONEscapedSecrets(raw []byte, secrets []string) []byte {
 			continue
 		}
 		needle := []byte(secret)
-		pos := 0
-		for pos <= len(decoded)-len(needle) {
+		// Collect literal matches directly in raw.
+		for pos := 0; pos <= len(raw)-len(needle); {
+			idx := bytes.Index(raw[pos:], needle)
+			if idx < 0 {
+				break
+			}
+			rStart := pos + idx
+			rEnd := rStart + len(needle)
+			spans = append(spans, byteSpan{start: rStart, end: rEnd})
+			pos = rEnd
+		}
+		// Collect JSON-escaped matches in decoded and map back to exact raw byte ranges.
+		for pos := 0; pos <= len(decoded)-len(needle); {
 			idx := bytes.Index(decoded[pos:], needle)
 			if idx < 0 {
 				break
 			}
 			dStart := pos + idx
 			dEnd := dStart + len(needle)
-			spans = append(spans, byteSpan{start: origStart[dStart], end: origEnd[dEnd-1]})
+			spans = append(spans, byteSpan{
+				start: rawStartForDecoded(dStart),
+				end:   rawEndForDecoded(dEnd),
+			})
 			pos = dEnd
 		}
 	}

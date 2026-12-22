@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/subagent"
 )
 
 func initAuditGitRepo(t *testing.T) (string, string) {
@@ -332,5 +334,67 @@ func TestGitHasHeadStrict_Contract(t *testing.T) {
 	hasHead, err = gitHasHeadStrict(ctx, repo, repo, os.Environ())
 	if err == nil || hasHead {
 		t.Fatalf("cancelled ctx: got (%v, %v), want (false, non-nil err)", hasHead, err)
+	}
+}
+
+func TestStreamRedactor_ScrubsChunkSplitJSONEscapedSecret(t *testing.T) {
+	secret := "sk-stream-6078"
+	t.Setenv("TEST_REV6078_STREAM_KEY", secret)
+
+	eng, err := subagent.NewEngine(config.SubagentConfig{
+		Enabled:    true,
+		Runtime:    "direct",
+		APIKeyEnvs: []string{"TEST_REV6078_STREAM_KEY"},
+	}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Fully \uXXXX-escape every byte of secret so it expands 6x across arbitrary chunk boundaries.
+	var escaped strings.Builder
+	for i := 0; i < len(secret); i++ {
+		escaped.WriteString(`\u00`)
+		const hexDigits = "0123456789abcdef"
+		escaped.WriteByte(hexDigits[secret[i]>>4])
+		escaped.WriteByte(hexDigits[secret[i]&0x0f])
+	}
+	escStr := escaped.String()
+	payload := `{"type":"message_end","text":"prefix ` + escStr + ` suffix"}` + "\n"
+
+	logPath := filepath.Join(t.TempDir(), "stream.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatalf("os.Create: %v", err)
+	}
+	defer func() { _ = logFile.Close() }()
+	buf := newLockedBufferWithRedactor(64*1024, logFile, eng.RedactSecrets, eng.RedactMaxLen())
+	// Feed small 7-byte chunks so the 6x-expanded escaped secret spans multiple writes.
+	for i := 0; i < len(payload); i += 7 {
+		end := i + 7
+		if end > len(payload) {
+			end = len(payload)
+		}
+		if _, wErr := buf.Write([]byte(payload[i:end])); wErr != nil {
+			t.Fatalf("buf.Write: %v", wErr)
+		}
+	}
+	if err := buf.Close(); err != nil {
+		t.Fatalf("buf.Close: %v", err)
+	}
+
+	chunk := string(buf.Bytes())
+	if strings.Contains(chunk, secret) || strings.Contains(chunk, escStr) {
+		t.Fatalf("lockedBuffer leaked chunk-split escaped secret: %q", chunk)
+	}
+	if !strings.Contains(chunk, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in lockedBuffer output, got %q", chunk)
+	}
+	logBytes, rErr := os.ReadFile(logPath)
+	if rErr != nil {
+		t.Fatalf("read log file: %v", rErr)
+	}
+	logStr := string(logBytes)
+	if strings.Contains(logStr, secret) || strings.Contains(logStr, escStr) {
+		t.Fatalf("persisted task log leaked chunk-split escaped secret: %q", logStr)
 	}
 }

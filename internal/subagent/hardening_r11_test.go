@@ -20,8 +20,8 @@ func TestEngineRedactMaxLen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
-	if got := eng.RedactMaxLen(); got != len(longKey) {
-		t.Fatalf("RedactMaxLen() = %d, want %d", got, len(longKey))
+	if want := len(longKey) * 6; eng.RedactMaxLen() != want {
+		t.Fatalf("RedactMaxLen() = %d, want %d", eng.RedactMaxLen(), want)
 	}
 
 	var nilEng *Engine

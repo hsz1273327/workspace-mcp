@@ -244,17 +244,19 @@ func (e *Engine) RedactMaxLen() int {
 	if e == nil || len(e.secrets) == 0 {
 		return 0
 	}
-	return len(e.secrets[0])
+	//Why: A JSON-escaped secret can expand up to 6 bytes per UTF-8 byte (\uXXXX);
+	// streamRedactor must retain at least 6*longest-1 bytes so chunk-split escaped
+	// secrets cannot bypass streaming redaction into task logs.
+	return len(e.secrets[0]) * 6
 }
 
 // RedactSecrets scrubs all resolved LLM API keys (both literal and JSON-escaped
-// forms such as \u005f) from raw bytes before output or log persistence.
+// forms such as \u005f) from raw bytes in a single pass before output or log persistence.
 func (e *Engine) RedactSecrets(raw []byte) []byte {
 	if e == nil || len(e.secrets) == 0 || len(raw) == 0 {
 		return raw
 	}
-	out := security.RedactValues(raw, e.secrets)
-	return redactJSONEscapedSecrets(out, e.secrets)
+	return redactSecretsWithJSONEscapes(raw, e.secrets)
 }
 
 // RedactString scrubs all resolved LLM API keys from s.
