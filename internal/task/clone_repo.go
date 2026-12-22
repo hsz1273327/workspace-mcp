@@ -54,6 +54,7 @@ type CloneRepoResult struct {
 	Output      string       `json:"output"`
 	Truncated   bool         `json:"truncated"`
 	LogPath     string       `json:"log_path,omitempty"`
+	LogID       string       `json:"log_id,omitempty"`
 	DurationMs  int64        `json:"duration_ms"`
 	TimedOut    bool         `json:"timed_out"`
 	RuntimeMode runtime.Mode `json:"runtime_mode"`
@@ -271,6 +272,7 @@ func (m *Manager) runCloneSync(ctx context.Context, projectID, alias, cloneURL, 
 		Output:      inline,
 		Truncated:   truncated,
 		LogPath:     logPath,
+		LogID:       spilledLogID(taskID, logPath),
 		DurationMs:  duration.Milliseconds(),
 		TimedOut:    timedOut,
 		RuntimeMode: runtime.ModeDirect,

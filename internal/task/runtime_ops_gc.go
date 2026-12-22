@@ -126,6 +126,7 @@ func (m *Manager) gcExpiredLogs(scope string, dryRun bool, activeLogPaths map[st
 	if readErr != nil {
 		return
 	}
+	var removedPaths map[string]struct{}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
 			continue
@@ -158,6 +159,10 @@ func (m *Manager) gcExpiredLogs(scope string, dryRun bool, activeLogPaths map[st
 				Detail: rmErr.Error(),
 			})
 		} else {
+			if removedPaths == nil {
+				removedPaths = make(map[string]struct{})
+			}
+			removedPaths[full] = struct{}{}
 			res.ReclaimedBytes += size
 			res.Items = append(res.Items, GCItemSummary{
 				Scope:          scope,
@@ -166,6 +171,11 @@ func (m *Manager) gcExpiredLogs(scope string, dryRun bool, activeLogPaths map[st
 				Action:         "removed",
 			})
 		}
+	}
+	if len(removedPaths) > 0 {
+		m.mu.Lock()
+		m.pruneSpilledLogsByPathLocked(removedPaths, time.Time{})
+		m.mu.Unlock()
 	}
 }
 

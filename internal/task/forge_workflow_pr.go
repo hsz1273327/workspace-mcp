@@ -136,7 +136,7 @@ func (m *Manager) workflowPRList(ctx context.Context, project, resolvedDir, plat
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s pr_list failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "pr_list", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_list", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPRView(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -272,7 +272,7 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s pr_create failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "pr_create", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_create", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPRComment(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -309,7 +309,7 @@ func (m *Manager) workflowPRComment(ctx context.Context, project, resolvedDir, p
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s pr_comment #%d failed (exit %d): %s", cli, req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "pr_comment", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_comment", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPREdit(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -380,7 +380,7 @@ func (m *Manager) workflowPREdit(ctx context.Context, project, resolvedDir, plat
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("gh pr_edit #%d failed (exit %d): %s", req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "pr_edit", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_edit", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -437,7 +437,7 @@ func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolv
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s pr_merge #%d failed (exit %d): %s", cli, req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "pr_merge", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_merge", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPRChecks(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -461,7 +461,7 @@ func (m *Manager) workflowPRChecks(ctx context.Context, project, resolvedDir, pl
 	if res.ExitCode != 0 && res.ExitCode != 1 && res.ExitCode != 8 {
 		return nil, fmt.Errorf("gh pr_checks #%d failed (exit %d): %s", req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{Action: "pr_checks", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_checks", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) fetchPRMetadata(ctx context.Context, project, resolvedDir, platform string, prNumber int) (string, string, string, error) {

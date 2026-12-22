@@ -224,14 +224,14 @@ type StartBGInput struct {
 
 // BGTaskInput is the input schema for bg_task.
 type BGTaskInput struct {
-	Action         string `json:"action" jsonschema:"Background task action: list (list all tracked tasks), wait (wait for completion or poll incremental output; set wait_timeout_sec=0 for immediate non-blocking poll), read_log (read or regex-search a tracked bg-* task log or spilled cli-*/sync-* log by ID), or kill (terminate a running task and its process group)"`
+	Action         string `json:"action" jsonschema:"Background task action: list (list all tracked tasks), wait (wait for completion or poll incremental output; set wait_timeout_sec=0 for immediate non-blocking poll), read_log (read or regex-search a tracked bg-* task log or spilled cli-*/sync-*/clone-* log by ID), or kill (terminate a running task and its process group)"`
 	ID             string `json:"id,omitempty" jsonschema:"Task or log ID returned by start_bg, git_workflow(action=clone|fetch|pull|push, background=true), devcontainer_control(background=true), review_code, dispatch_subagent, or log_id from truncated sync/forge_workflow results (required for action=wait, action=read_log, and action=kill)"`
 	Offset         int64  `json:"offset,omitempty" jsonschema:"Byte offset to read incremental output from (for action=wait and action=read_log)"`
-	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768, for action=wait and action=read_log)"`
+	MaxBytes       int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes to return (default 32768, capped at 262144 for action=read_log; used by action=wait and action=read_log)"`
 	TailBytes      int    `json:"tail_bytes,omitempty" jsonschema:"Read the last N bytes from the end of the task/log output instead of forward pagination from offset (for action=wait and action=read_log; mutually exclusive with offset > 0)"`
 	Pattern        string `json:"pattern,omitempty" jsonschema:"Go RE2 regular expression to search within the log (for action=read_log; mutually exclusive with offset > 0 and tail_bytes > 0)"`
 	ContextLines   *int   `json:"context_lines,omitempty" jsonschema:"Lines of context before and after each regex match (for action=read_log with pattern; default 3, max 20)"`
-	MaxMatches     *int   `json:"max_matches,omitempty" jsonschema:"Maximum regex matches to return (for action=read_log with pattern; default 50, max 200)"`
+	MaxMatches     *int   `json:"max_matches,omitempty" jsonschema:"Maximum regex matches to return (for action=read_log with pattern; 0 or omitted defaults to 50, max 200)"`
 	OutputMode     string `json:"output_mode,omitempty" jsonschema:"Output formatting mode for action=wait: default (incremental or tail output) or summary/rendered (compact rendered summary for review and subagent tasks stripping thinking_delta JSONL noise)"`
 	WaitTimeoutSec *int   `json:"wait_timeout_sec,omitempty" jsonschema:"Seconds to wait for completion (for action=wait): 0 for immediate non-blocking poll, omitted uses server default (default 25s), clamped to server/per-client max_bg_wait_timeout (default 60s)"`
 	RawOutput      bool   `json:"raw_output,omitempty" jsonschema:"If true, return raw bytes without stripping ANSI sequences or collapsing carriage-return progress bars (default false, for action=wait and action=read_log; set true for offset-consistent streaming when ANSI/CR sequences may span chunk boundaries)"`

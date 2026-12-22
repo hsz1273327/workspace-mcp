@@ -149,6 +149,16 @@ type ForgeWorkflowResult struct {
 	Issues           *[]ForgeIssueItem     `json:"issues,omitempty"`
 }
 
+func applySyncLogFields(dst *ForgeWorkflowResult, res *SyncResult) *ForgeWorkflowResult {
+	if dst == nil || res == nil {
+		return dst
+	}
+	dst.Truncated = res.Truncated
+	dst.LogPath = res.LogPath
+	dst.LogID = res.LogID
+	return dst
+}
+
 // WorkflowCheckpointState represents a parsed checkpoint line from an Issue body.
 type WorkflowCheckpointState struct {
 	Index          int    `json:"index"`
@@ -397,12 +407,12 @@ func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolved
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s create_milestone failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{
+	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:    "create_milestone",
 		Platform:  platform,
 		Project:   project,
 		CLIOutput: strings.TrimSpace(res.Output),
-	}, nil
+	}, res), nil
 }
 
 func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -478,13 +488,13 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s create_issue failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{
+	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:       "create_issue",
 		Platform:     platform,
 		Project:      project,
 		RenderedBody: body,
 		CLIOutput:    strings.TrimSpace(res.Output),
-	}, nil
+	}, res), nil
 }
 
 func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
@@ -555,13 +565,13 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	if res.ExitCode != 0 {
 		return nil, fmt.Errorf("%s create_release failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return &ForgeWorkflowResult{
+	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:       "create_release",
 		Platform:     platform,
 		Project:      project,
 		RenderedBody: notes,
 		CLIOutput:    strings.TrimSpace(res.Output),
-	}, nil
+	}, res), nil
 }
 
 func (m *Manager) fetchIssueBody(ctx context.Context, project, resolvedDir, platform string, issueNumber int) (string, error) {

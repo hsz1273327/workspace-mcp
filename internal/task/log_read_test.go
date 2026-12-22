@@ -233,3 +233,120 @@ func TestReadLogGCAndConcurrentAccess(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestReadLogSearchContextBudgetAndTruncMarker(t *testing.T) {
+	logDir := t.TempDir()
+	out := security.NewOutputProcessor(logDir, 64, nil)
+	mgr := NewManager(nil, nil, out, Limits{})
+
+	// 1. Match on line 1 with context_lines=3 must yield exactly 4 lines (line 1 + 3 after).
+	var sb strings.Builder
+	sb.WriteString("MATCH line 1\n")
+	for i := 2; i <= 10; i++ {
+		fmt.Fprintf(&sb, "after %d\n", i)
+	}
+	p1 := filepath.Join(logDir, "cli-ctx.log")
+	if err := os.WriteFile(p1, []byte(sb.String()), 0o600); err != nil {
+		t.Fatalf("write cli-ctx.log: %v", err)
+	}
+	mgr.registerSpilledLog("cli-ctx", "github.com/example/repo", p1)
+	ctxLines := 3
+	res, err := mgr.ReadLog("cli-ctx", ReadLogOptions{Pattern: "MATCH", ContextLines: &ctxLines})
+	if err != nil {
+		t.Fatalf("ReadLog cli-ctx: %v", err)
+	}
+	if len(res.Matches) != 1 || len(res.Matches[0].Context) != 4 {
+		t.Fatalf("expected 1 match with exactly 4 context lines, got %+v", res.Matches)
+	}
+
+	// 2. First match exceeding max_bytes must be truncated within max_bytes.
+	p2 := filepath.Join(logDir, "cli-big.log")
+	bigLine := "HEAD-" + strings.Repeat("x", 4096) + "\n"
+	if err := os.WriteFile(p2, []byte(bigLine), 0o600); err != nil {
+		t.Fatalf("write cli-big.log: %v", err)
+	}
+	mgr.registerSpilledLog("cli-big", "github.com/example/repo", p2)
+	bigRes, err := mgr.ReadLog("cli-big", ReadLogOptions{Pattern: "HEAD-", MaxBytes: 128})
+	if err != nil {
+		t.Fatalf("ReadLog cli-big: %v", err)
+	}
+	if len(bigRes.Matches) != 1 || !bigRes.Truncated {
+		t.Fatalf("expected 1 truncated match, got %+v", bigRes)
+	}
+	if len(bigRes.Matches[0].Snippet) > 128 {
+		t.Fatalf("expected first match snippet <= 128 bytes, got %d", len(bigRes.Matches[0].Snippet))
+	}
+
+	// 3. Synthetic " ... [line truncated]" suffix must not spuriously match regex "truncated".
+	p3 := filepath.Join(logDir, "cli-trunc.log")
+	overlong := strings.Repeat("a", maxReadLogLineBytes+128) + "\n"
+	if err := os.WriteFile(p3, []byte(overlong), 0o600); err != nil {
+		t.Fatalf("write cli-trunc.log: %v", err)
+	}
+	mgr.registerSpilledLog("cli-trunc", "github.com/example/repo", p3)
+	truncRes, err := mgr.ReadLog("cli-trunc", ReadLogOptions{Pattern: "truncated"})
+	if err != nil {
+		t.Fatalf("ReadLog cli-trunc: %v", err)
+	}
+	if len(truncRes.Matches) != 0 {
+		t.Fatalf("expected synthetic truncation marker not to match regex, got %+v", truncRes.Matches)
+	}
+}
+
+func TestReadLogMemBufBaseOffsetAndRuntimeGCPrune(t *testing.T) {
+	logDir := t.TempDir()
+	out := security.NewOutputProcessor(logDir, 64, nil)
+	mgr := NewManager(nil, nil, out, Limits{TaskLogRetention: 10 * time.Minute})
+
+	// memBuf with ring buffer wrap must report full TotalBytes and Truncated=true.
+	bt := &bgTask{
+		info: BGTaskInfo{
+			ID:      "bg-wrap-1",
+			Kind:    BGTaskKindShell,
+			Project: "github.com/example/repo",
+			Status:  BGStatusCompleted,
+		},
+		buf:    newLockedBuffer(64, nil),
+		doneCh: make(chan struct{}),
+	}
+	close(bt.doneCh)
+	payload := strings.Repeat("0123456789abcdef", 10) // 160 bytes > 64-byte ring buffer
+	_, _ = bt.buf.Write([]byte(payload))
+	mgr.mu.Lock()
+	mgr.tasks[bt.info.ID] = bt
+	mgr.mu.Unlock()
+
+	res, err := mgr.ReadLog("bg-wrap-1", ReadLogOptions{Offset: 0, MaxBytes: 32})
+	if err != nil {
+		t.Fatalf("ReadLog bg-wrap-1: %v", err)
+	}
+	if res.TotalBytes != int64(len(payload)) || !res.Truncated {
+		t.Fatalf("expected TotalBytes=%d Truncated=true, got %+v", len(payload), res)
+	}
+
+	// runtime_ops gcExpiredLogs must prune spilledLogs metadata for removed files.
+	expPath := filepath.Join(logDir, "cli-gc-exp.log")
+	if err := os.WriteFile(expPath, []byte("expired\n"), 0o600); err != nil {
+		t.Fatalf("write expired log: %v", err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(expPath, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	mgr.registerSpilledLog("cli-gc-exp", "github.com/example/repo", expPath)
+	gcRes := &RuntimeGCResult{}
+	mgr.gcExpiredLogs("expired_logs", false, nil, gcRes)
+	if _, err := mgr.ReadLog("cli-gc-exp", ReadLogOptions{}); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("expected ErrTaskNotFound after gcExpiredLogs prune, got %v", err)
+	}
+
+	// applySyncLogFields helper propagates Truncated/LogPath/LogID.
+	fw := applySyncLogFields(&ForgeWorkflowResult{Action: "issue_comment"}, &SyncResult{
+		Truncated: true,
+		LogPath:   "/tmp/cli-7.log",
+		LogID:     "cli-7",
+	})
+	if !fw.Truncated || fw.LogPath != "/tmp/cli-7.log" || fw.LogID != "cli-7" {
+		t.Fatalf("unexpected ForgeWorkflowResult log fields: %+v", fw)
+	}
+}

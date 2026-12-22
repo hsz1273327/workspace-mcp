@@ -444,7 +444,7 @@ func (m *Manager) workflowCheckItem(ctx context.Context, project, repoRoot, reso
 	}
 
 	gate := m.evaluateWorkflowGate(project, req.IssueNumber, updatedBody, m.controlPolicy.forgeWorkflow.RequireVerifiedEvidence)
-	return &ForgeWorkflowResult{
+	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:           "check_item",
 		Platform:         platform,
 		Project:          project,
@@ -453,7 +453,7 @@ func (m *Manager) workflowCheckItem(ctx context.Context, project, repoRoot, reso
 		EvidenceSource:   resolvedSource,
 		Gate:             gate,
 		CLIOutput:        strings.TrimSpace(res.Output),
-	}, nil
+	}, res), nil
 }
 
 func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoot, resolvedDir, kind, evidenceID, note, evidenceSource string) (string, string, error) {

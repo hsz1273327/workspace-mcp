@@ -173,8 +173,7 @@ func (m *Manager) ReadLog(id string, opts ReadLogOptions) (*ReadLogResult, error
 	}
 
 	if target.memBuf != nil {
-		raw := target.memBuf.Bytes()
-		return readLogFromReader(bytes.NewReader(raw), int64(len(raw)), cfg, res)
+		return readLogFromMemBuf(target.memBuf, cfg, res)
 	}
 	return nil, fmt.Errorf("%w: %q has no readable log", ErrTaskNotFound, id)
 }
@@ -346,40 +345,36 @@ func readLogFromFile(f *os.File, size int64, cfg logReadConfig, res *ReadLogResu
 	}
 }
 
-func readLogFromReader(r *bytes.Reader, size int64, cfg logReadConfig, res *ReadLogResult) (*ReadLogResult, error) {
-	res.TotalBytes = size
+func readLogFromMemBuf(memBuf *lockedBuffer, cfg logReadConfig, res *ReadLogResult) (*ReadLogResult, error) {
 	switch cfg.mode {
 	case "tail":
 		limit := cfg.tailBytes
 		if limit > maxReadLogOutputBytes {
 			limit = maxReadLogOutputBytes
 		}
-		start := size - int64(limit)
-		if start < 0 {
-			start = 0
-		}
-		buf := make([]byte, size-start)
-		n, _ := r.ReadAt(buf, start)
-		res.Output = finalizeReadLogChunk(buf[:n], cfg.rawOutput)
-		res.NextOffset = size
-		res.Truncated = start > 0
+		data, total, trunc := memBuf.TailWithTotal(limit)
+		res.TotalBytes = total
+		res.Output = finalizeReadLogChunk(data, cfg.rawOutput)
+		res.NextOffset = total
+		res.Truncated = trunc
 		return res, nil
 	case "search":
-		return searchLogReader(r, cfg, res)
+		raw := memBuf.Bytes()
+		res.TotalBytes = memBuf.TotalLen()
+		result, err := searchLogReader(bytes.NewReader(raw), cfg, res)
+		if err != nil {
+			return nil, err
+		}
+		if memBuf.Truncated() {
+			result.Truncated = true
+		}
+		return result, nil
 	default:
-		if cfg.offset >= size {
-			res.NextOffset = size
-			return res, nil
-		}
-		toRead := int64(cfg.maxBytes)
-		if cfg.offset+toRead > size {
-			toRead = size - cfg.offset
-		}
-		buf := make([]byte, toRead)
-		n, _ := r.ReadAt(buf, cfg.offset)
-		res.Output = finalizeReadLogChunk(buf[:n], cfg.rawOutput)
-		res.NextOffset = cfg.offset + int64(n)
-		res.Truncated = res.NextOffset < size
+		data, nextOff, total, trunc := memBuf.SliceWithTotal(cfg.offset, cfg.maxBytes)
+		res.TotalBytes = total
+		res.Output = finalizeReadLogChunk(data, cfg.rawOutput)
+		res.NextOffset = nextOff
+		res.Truncated = trunc
 		return res, nil
 	}
 }
@@ -394,11 +389,26 @@ func finalizeReadLogChunk(data []byte, rawOutput bool) string {
 	return security.CleanTerminalOutput(string(data))
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 func searchLogReader(r io.Reader, cfg logReadConfig, res *ReadLogResult) (*ReadLogResult, error) {
 	res.Pattern = cfg.pattern
-	br := bufio.NewReaderSize(r, 64*1024)
+	//Why: Cap regex scanning to maxSummaryScanBytes (+1 sentinel byte to detect overflow)
+	// so a multi-GB retained log cannot pin CPU/disk I/O on a non-matching pattern.
+	lr := &io.LimitedReader{R: r, N: maxSummaryScanBytes + 1}
+	br := bufio.NewReaderSize(lr, 64*1024)
 	beforeBuf := make([]string, 0, cfg.contextLines)
 	pendingAfter := -1
+	pendingAfterLeft := 0
 	usedBytes := 0
 	lineNum := 0
 	truncated := false
@@ -411,16 +421,23 @@ func searchLogReader(r io.Reader, cfg logReadConfig, res *ReadLogResult) (*ReadL
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("scan log %q: %w", res.ID, err)
 		}
+		if lr.N <= 0 {
+			truncated = true
+			break
+		}
 		lineNum++
 		line := strings.TrimRight(string(lineBytes), "\r\n")
 		if !cfg.rawOutput {
 			line = security.CleanTerminalOutput(line)
 		}
+		//Why: Match regex before appending the display truncation marker so patterns
+		// like "truncated" do not spuriously match synthetic suffixes.
+		matched := cfg.re.MatchString(line)
 		if lineTrunc {
 			line += " ... [line truncated]"
 		}
+		displayLine := truncateUTF8Bytes(line, cfg.maxBytes)
 
-		matched := cfg.re.MatchString(line)
 		if matched {
 			if len(res.Matches) >= cfg.maxMatches {
 				truncated = true
@@ -428,40 +445,72 @@ func searchLogReader(r io.Reader, cfg logReadConfig, res *ReadLogResult) (*ReadL
 			}
 			ctxLines := make([]string, 0, len(beforeBuf)+1)
 			ctxLines = append(ctxLines, beforeBuf...)
-			ctxLines = append(ctxLines, fmt.Sprintf("> %d: %s", lineNum, line))
-			cost := len(line)
+			matchEntry := fmt.Sprintf("> %d: %s", lineNum, displayLine)
+			ctxLines = append(ctxLines, matchEntry)
+			cost := len(displayLine)
 			for _, cl := range ctxLines {
 				cost += len(cl) + 1
 			}
-			if usedBytes+cost > cfg.maxBytes && len(res.Matches) > 0 {
+			if usedBytes+cost > cfg.maxBytes {
+				if len(res.Matches) > 0 {
+					truncated = true
+					break
+				}
+				//Why: Keep the first match strictly within cfg.maxBytes by trimming snippet
+				// and keeping only as many preceding context lines as fit.
+				snippetBudget := cfg.maxBytes / 2
+				if snippetBudget < 1 {
+					snippetBudget = cfg.maxBytes
+				}
+				displayLine = truncateUTF8Bytes(line, snippetBudget)
+				matchEntry = fmt.Sprintf("> %d: %s", lineNum, displayLine)
+				cost = len(displayLine) + len(matchEntry) + 1
+				keptBefore := make([]string, 0, len(beforeBuf))
+				for i := len(beforeBuf) - 1; i >= 0; i-- {
+					if cost+len(beforeBuf[i])+1 > cfg.maxBytes {
+						break
+					}
+					cost += len(beforeBuf[i]) + 1
+					keptBefore = append(keptBefore, beforeBuf[i])
+				}
+				for i, j := 0, len(keptBefore)-1; i < j; i, j = i+1, j-1 {
+					keptBefore[i], keptBefore[j] = keptBefore[j], keptBefore[i]
+				}
+				ctxLines = append(keptBefore, matchEntry)
 				truncated = true
-				break
 			}
 			usedBytes += cost
 			res.Matches = append(res.Matches, LogSearchMatch{
 				Line:    lineNum,
-				Snippet: line,
+				Snippet: displayLine,
 				Context: ctxLines,
 			})
-			pendingAfter = len(res.Matches) - 1
-		} else if pendingAfter >= 0 {
+			if truncated {
+				pendingAfter = -1
+				pendingAfterLeft = 0
+			} else {
+				pendingAfter = len(res.Matches) - 1
+				pendingAfterLeft = cfg.contextLines
+			}
+		} else if pendingAfter >= 0 && pendingAfterLeft > 0 {
 			m := &res.Matches[pendingAfter]
-			if len(m.Context)-len(beforeBuf)-1 < cfg.contextLines {
-				entry := fmt.Sprintf("  %d: %s", lineNum, line)
-				if usedBytes+len(entry) <= cfg.maxBytes {
-					m.Context = append(m.Context, entry)
-					usedBytes += len(entry) + 1
-				} else {
-					truncated = true
+			entry := fmt.Sprintf("  %d: %s", lineNum, displayLine)
+			if usedBytes+len(entry)+1 <= cfg.maxBytes {
+				m.Context = append(m.Context, entry)
+				usedBytes += len(entry) + 1
+				pendingAfterLeft--
+				if pendingAfterLeft == 0 {
 					pendingAfter = -1
 				}
 			} else {
+				truncated = true
 				pendingAfter = -1
+				pendingAfterLeft = 0
 			}
 		}
 
 		if cfg.contextLines > 0 {
-			formatted := fmt.Sprintf("  %d: %s", lineNum, line)
+			formatted := fmt.Sprintf("  %d: %s", lineNum, displayLine)
 			if len(beforeBuf) >= cfg.contextLines {
 				copy(beforeBuf, beforeBuf[1:])
 				beforeBuf[len(beforeBuf)-1] = formatted
