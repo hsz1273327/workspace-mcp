@@ -240,15 +240,6 @@ func (e *Engine) redactParsedOutput(p ParsedOutput) ParsedOutput {
 	return p
 }
 
-// maxJSONEscapeDecodeDepth bounds iterative JSON escape decoding for nested
-// JSON-in-JSON payloads (e.g. \\u005f, \\\\u005f) while preventing unbounded
-// CPU/memory work on adversarial backslash chains.
-//Why: Tool output, stderr, and RawOutput can contain multi-layer JSON-escaped
-// secrets (2+ layers of escaping); decoding iteratively up to 8 layers and
-// composing edit-table back-mappings catches arbitrary practical nesting in a
-// single replacement pass over the original bytes.
-const maxJSONEscapeDecodeDepth = 8
-
 type escapeEdit struct {
 	decStart int
 	decEnd   int
@@ -394,7 +385,10 @@ func mapRangeThroughLayers(editLayers [][]escapeEdit, depth, dStart, dEnd int) (
 //Why: Single-pass replacement over original raw preserves the placeholder non-rescan
 // invariant (secrets like "RED" never corrupt "[REDACTED]") and avoids json.Unmarshal
 // overhead/precision loss on truncated 4 MiB lines, stderr, and streaming buffers.
-// Tracking only escape edits (rather than per-byte index slices) keeps peak memory small.
+// Iterating until no edits remain naturally terminates in O(log len(raw)) layers
+// because every productive JSON escape strictly shrinks the byte length and halves
+// backslash runs; scanning each decoded layer immediately and discarding it keeps
+// peak memory O(len(raw)) instead of retaining all intermediate copies.
 func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 	if len(raw) == 0 || len(secrets) == 0 {
 		return raw
@@ -403,22 +397,8 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 		return security.RedactValues(raw, secrets)
 	}
 
-	var decodedLayers [][]byte
-	var editLayers [][]escapeEdit
-	curr := raw
-	for depth := 0; depth < maxJSONEscapeDecodeDepth; depth++ {
-		next, edits := decodeJSONEscapeLayer(curr)
-		if len(edits) == 0 {
-			break
-		}
-		decodedLayers = append(decodedLayers, next)
-		editLayers = append(editLayers, edits)
-		curr = next
-		if bytes.IndexByte(curr, '\\') < 0 {
-			break
-		}
-	}
-	if len(decodedLayers) == 0 {
+	curr, edits := decodeJSONEscapeLayer(raw)
+	if len(edits) == 0 {
 		// No valid JSON escapes present; avoid extra allocation and use literal redaction.
 		return security.RedactValues(raw, secrets)
 	}
@@ -428,13 +408,19 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 		end   int
 	}
 	pSpans := security.FindRedactedPlaceholderSpans(raw)
-	var spans []byteSpan
+	needles := make([][]byte, 0, len(secrets))
 	for _, secret := range secrets {
-		if secret == "" {
-			continue
+		if secret != "" {
+			needles = append(needles, []byte(secret))
 		}
-		needle := []byte(secret)
-		// Collect literal matches directly in raw.
+	}
+	if len(needles) == 0 {
+		return raw
+	}
+
+	var spans []byteSpan
+	// Collect literal matches directly in raw.
+	for _, needle := range needles {
 		for pos := 0; pos <= len(raw)-len(needle); {
 			idx := bytes.Index(raw[pos:], needle)
 			if idx < 0 {
@@ -447,11 +433,17 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 			}
 			pos = rEnd
 		}
-		// Collect JSON-escaped matches across every decoded layer and compose
-		// back-mappings to exact raw byte ranges.
-		for depth, decoded := range decodedLayers {
-			for pos := 0; pos <= len(decoded)-len(needle); {
-				idx := bytes.Index(decoded[pos:], needle)
+	}
+
+	// Iteratively scan each decoded layer immediately and discard its buffer so
+	// only edit tables are retained for back-mapping to raw byte ranges.
+	var editLayers [][]escapeEdit
+	for {
+		editLayers = append(editLayers, edits)
+		depth := len(editLayers) - 1
+		for _, needle := range needles {
+			for pos := 0; pos <= len(curr)-len(needle); {
+				idx := bytes.Index(curr[pos:], needle)
 				if idx < 0 {
 					break
 				}
@@ -464,6 +456,14 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 				pos = dEnd
 			}
 		}
+		if bytes.IndexByte(curr, '\\') < 0 {
+			break
+		}
+		next, nextEdits := decodeJSONEscapeLayer(curr)
+		if len(nextEdits) == 0 || len(next) >= len(curr) {
+			break
+		}
+		curr, edits = next, nextEdits
 	}
 	if len(spans) == 0 {
 		return raw

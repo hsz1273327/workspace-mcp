@@ -112,6 +112,15 @@ func (p *OutputProcessor) AddRedactValues(values ...string) {
 
 var redactedPlaceholder = []byte("[REDACTED]")
 
+// JSONEscapeStreamOverlapFactor is the per-byte expansion multiplier used by
+// streaming redactors to size their cross-chunk overlap buffer for multi-layer
+// JSON-escaped secrets.
+//Why: Escaping every ASCII byte k layers deep expands each byte to 2^(k-1)+5
+// bytes (1 layer \u00XX = 6, 2 layers \\u00XX = 7, 3 layers \\\\u00XX = 9,
+// 4 layers \\\\\\\\u00XX = 13). Retaining 13x secret length prevents chunk-split
+// multi-layer escaped secrets from leaking across streamRedactor write boundaries.
+const JSONEscapeStreamOverlapFactor = 13
+
 // FindRedactedPlaceholderSpans returns non-overlapping [start, end) byte intervals
 // of existing literal "[REDACTED]" markers in raw (nil when absent).
 func FindRedactedPlaceholderSpans(raw []byte) [][2]int {
@@ -135,7 +144,9 @@ func FindRedactedPlaceholderSpans(raw []byte) [][2]int {
 
 // SpanInsidePlaceholder reports whether [start, end) is strictly contained within
 // an existing "[REDACTED]" marker so repeated redaction passes stay idempotent.
-//Why: FindRedactedPlaceholderSpans returns sorted non-overlapping intervals, so
+// Precondition: pSpans must be sorted in ascending order and non-overlapping
+// (as returned by FindRedactedPlaceholderSpans); unsorted input is undefined.
+//Why: Relying on the sorted non-overlapping precondition from FindRedactedPlaceholderSpans,
 // binary search keeps lookup O(log P) and prevents quadratic CPU amplification on
 // large buffers containing many "[REDACTED]" markers with short secrets like "RED".
 func SpanInsidePlaceholder(start, end int, pSpans [][2]int) bool {

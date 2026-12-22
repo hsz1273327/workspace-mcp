@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 const (
@@ -25,8 +26,8 @@ const (
 	// BridgeTokenHexLen is the hex-encoded length of the ephemeral DevContainer bridge bearer token.
 	BridgeTokenHexLen = bridgeTokenBytes * 2
 	// BridgeTokenMaxEscapedLen is the worst-case byte length of a BridgeTokenHexLen token
-	// when every ASCII byte is JSON-escaped as \u00XX (6 bytes per byte = 384 bytes).
-	BridgeTokenMaxEscapedLen = BridgeTokenHexLen * 6
+	// across multi-layer JSON escaping (JSONEscapeStreamOverlapFactor bytes per hex char = 832 bytes).
+	BridgeTokenMaxEscapedLen = BridgeTokenHexLen * security.JSONEscapeStreamOverlapFactor
 
 	maxBridgeRequestBytes = 1024 * 1024 // 1 MiB
 	dcExecHelperScript    = `#!/bin/sh

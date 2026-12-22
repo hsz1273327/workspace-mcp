@@ -244,10 +244,11 @@ func (e *Engine) RedactMaxLen() int {
 	if e == nil || len(e.secrets) == 0 {
 		return 0
 	}
-	//Why: A JSON-escaped secret can expand up to 6 bytes per UTF-8 byte (\uXXXX);
-	// streamRedactor must retain at least 6*longest-1 bytes so chunk-split escaped
-	// secrets cannot bypass streaming redaction into task logs.
-	return len(e.secrets[0]) * 6
+	//Why: Multi-layer JSON-escaped secrets expand up to 13 bytes per ASCII byte
+	// at 4 full-character layers (\\u00XX = 7, \\\\u00XX = 9, \\\\\\\\u00XX = 13);
+	// streamRedactor must retain JSONEscapeStreamOverlapFactor*longest-1 bytes so
+	// chunk-split multi-layer escaped secrets cannot bypass streaming redaction.
+	return len(e.secrets[0]) * security.JSONEscapeStreamOverlapFactor
 }
 
 // RedactSecrets scrubs all resolved LLM API keys (both literal and JSON-escaped

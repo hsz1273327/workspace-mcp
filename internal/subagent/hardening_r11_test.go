@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 func TestEngineRedactMaxLen(t *testing.T) {
@@ -20,7 +21,7 @@ func TestEngineRedactMaxLen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
-	if want := len(longKey) * 6; eng.RedactMaxLen() != want {
+	if want := len(longKey) * security.JSONEscapeStreamOverlapFactor; eng.RedactMaxLen() != want {
 		t.Fatalf("RedactMaxLen() = %d, want %d", eng.RedactMaxLen(), want)
 	}
 

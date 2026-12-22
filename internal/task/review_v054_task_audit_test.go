@@ -409,8 +409,9 @@ func TestStreamRedactor_ScrubsFullyJSONEscapedBridgeTokenAt383Boundary(t *testin
 		fmt.Fprintf(&escaped, "\\u%04x", bridgeToken[i])
 	}
 	escToken := escaped.String()
-	if len(escToken) != BridgeTokenMaxEscapedLen {
-		t.Fatalf("expected %d-byte fully escaped bridge token, got %d", BridgeTokenMaxEscapedLen, len(escToken))
+	singleLayerLen := BridgeTokenHexLen * 6
+	if len(escToken) != singleLayerLen {
+		t.Fatalf("expected %d-byte single-layer escaped bridge token, got %d", singleLayerLen, len(escToken))
 	}
 
 	var nilEng *subagent.Engine
@@ -419,7 +420,7 @@ func TestStreamRedactor_ScrubsFullyJSONEscapedBridgeTokenAt383Boundary(t *testin
 	}
 	prefix := "prefix="
 	payload := prefix + escToken + "=suffix"
-	splitAt := len(prefix) + BridgeTokenMaxEscapedLen - 1 // exact 383/1 boundary of the 384-byte escaped token
+	splitAt := len(prefix) + singleLayerLen - 1 // exact 383/1 boundary of the 384-byte escaped token
 
 	logPath := filepath.Join(t.TempDir(), "bridge-383.log")
 	logFile, err := os.Create(logPath)
@@ -447,6 +448,70 @@ func TestStreamRedactor_ScrubsFullyJSONEscapedBridgeTokenAt383Boundary(t *testin
 	}
 	if strings.Contains(string(logBytes), bridgeToken) || strings.Contains(string(logBytes), `\u0061`) {
 		t.Fatalf("persisted log leaked 383/1 split escaped bridge token: %q", string(logBytes))
+	}
+}
+
+func TestStreamRedactor_ScrubsChunkSplitDoubleAndTripleEscapedSecret(t *testing.T) {
+	secret := "sk-stream_multi_6276"
+	t.Setenv("TEST_REV6276_STREAM_KEY", secret)
+	eng, err := subagent.NewEngine(config.SubagentConfig{
+		Enabled:       true,
+		ReviewEnabled: true,
+		Backend:       "pi",
+		Runtime:       "direct",
+		APIKeyEnvs:    []string{"TEST_REV6276_STREAM_KEY"},
+	}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	encodeAll := func(s string, backslashes string) string {
+		var b strings.Builder
+		for i := 0; i < len(s); i++ {
+			fmt.Fprintf(&b, "%su%04x", backslashes, s[i])
+		}
+		return b.String()
+	}
+	cases := []struct {
+		name    string
+		escaped string
+	}{
+		{"double_layer_full", encodeAll(secret, `\\`)},
+		{"triple_layer_full", encodeAll(secret, `\\\\`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := "prefix="
+			payload := prefix + tc.escaped + "=suffix"
+			logPath := filepath.Join(t.TempDir(), tc.name+".log")
+			logFile, err := os.Create(logPath)
+			if err != nil {
+				t.Fatalf("create log file: %v", err)
+			}
+			buf := newLockedBufferWithRedactor(64*1024, logFile, eng.RedactSecrets, eng.RedactMaxLen())
+			// Split right at len(escaped)-1 to stress the exact overlap boundary.
+			splitAt := len(prefix) + len(tc.escaped) - 1
+			if _, err := buf.Write([]byte(payload[:splitAt])); err != nil {
+				t.Fatalf("buf.Write part1: %v", err)
+			}
+			if _, err := buf.Write([]byte(payload[splitAt:])); err != nil {
+				t.Fatalf("buf.Write part2: %v", err)
+			}
+			if err := buf.Close(); err != nil {
+				t.Fatalf("buf.Close: %v", err)
+			}
+			got := string(buf.Bytes())
+			if strings.Contains(got, secret) || strings.Contains(got, "u0073") || !strings.Contains(got, "prefix=[REDACTED]=suffix") {
+				t.Fatalf("lockedBuffer leaked chunk-split %s secret: %q", tc.name, got)
+			}
+			logBytes, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatalf("read log file: %v", err)
+			}
+			if strings.Contains(string(logBytes), secret) || strings.Contains(string(logBytes), "u0073") {
+				t.Fatalf("persisted log leaked chunk-split %s secret: %q", tc.name, string(logBytes))
+			}
+		})
 	}
 }
 

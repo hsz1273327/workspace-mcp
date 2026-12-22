@@ -420,6 +420,13 @@ func TestRedactSecretsWithJSONEscapes_UnpairedSurrogateAndNoPlaceholderRescan(t 
 			want:      `{"a":"[REDACTED]","b":"\\"}`,
 			forbidden: `[[REDACTED]`,
 		},
+		{
+			name:      "deep_10_layer_json_escaped_secret_redacted_without_depth_cap",
+			secret:    "sk-deep_layer-6276",
+			input:     `{"text":"sk-deep` + strings.Repeat(`\`, 512) + `u005flayer-6276"}`,
+			want:      `{"text":"[REDACTED]"}`,
+			forbidden: `u005f`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
