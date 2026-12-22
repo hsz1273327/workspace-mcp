@@ -511,12 +511,30 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			writeReviewError(w, deps, http.StatusInternalServerError, "review execution failed", err)
 			return
 		}
-		if res != nil && strings.EqualFold(strings.TrimSpace(res.StopReason), "error") {
-			//Why: Subagent CLIs can exit 0 after a transient network/API failure with StopReason "error";
+		if res == nil {
+			writeReviewError(w, deps, http.StatusBadGateway, "review execution failed", errors.New("subagent returned empty review result"))
+			return
+		}
+		if res.TimedOut {
+			//Why: Engine.Run surfaces timeouts via TimedOut=true with err==nil; return 504 so
+			// HTTP/CI callers never mistake a timed-out review for a clean pass.
+			detail := strings.TrimSpace(res.ErrorMessage)
+			if detail == "" {
+				detail = "subagent review timed out"
+			}
+			writeReviewError(w, deps, http.StatusGatewayTimeout, "review execution timed out", errors.New(detail))
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(res.StopReason), "error") || res.ExitCode != 0 {
+			//Why: Subagent CLIs can exit 0 with StopReason "error" or exit non-zero with err==nil;
 			// return 502 so HTTP/CI callers never mistake an aborted run for a clean pass.
 			detail := strings.TrimSpace(res.ErrorMessage)
 			if detail == "" {
-				detail = "subagent stopped with reason: error"
+				if res.ExitCode != 0 {
+					detail = fmt.Sprintf("subagent exited with code %d", res.ExitCode)
+				} else {
+					detail = "subagent stopped with reason: error"
+				}
 			}
 			writeReviewError(w, deps, http.StatusBadGateway, "review execution aborted", errors.New(detail))
 			return

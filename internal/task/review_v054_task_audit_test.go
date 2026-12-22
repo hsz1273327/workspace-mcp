@@ -285,15 +285,52 @@ func TestSummaryHasErrorStopReason(t *testing.T) {
 	}
 }
 
-func TestGitHasHeadStrict_FailsClosedOnCancelledContext(t *testing.T) {
+func TestGitHasHeadStrict_Contract(t *testing.T) {
 	_, repo := initAuditGitRepo(t)
+
+	// 1. Unborn HEAD (exit code 1) -> (false, nil).
+	hasHead, err := gitHasHeadStrict(context.Background(), repo, repo, os.Environ())
+	if err != nil || hasHead {
+		t.Fatalf("unborn repo: got (%v, %v), want (false, nil)", hasHead, err)
+	}
+
+	// 2. Repo with a commit -> (true, nil).
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+	hasHead, err = gitHasHeadStrict(context.Background(), repo, repo, os.Environ())
+	if err != nil || !hasHead {
+		t.Fatalf("committed repo: got (%v, %v), want (true, nil)", hasHead, err)
+	}
+
+	// 3. Non-repository directory (exit code 128) -> (false, error).
+	nonRepo := t.TempDir()
+	hasHead, err = gitHasHeadStrict(context.Background(), nonRepo, nonRepo, os.Environ())
+	if err == nil || hasHead {
+		t.Fatalf("non-repo dir: got (%v, %v), want (false, non-nil err)", hasHead, err)
+	}
+
+	// 4. Cancelled context -> (false, error).
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	hasHead, err := gitHasHeadStrict(ctx, repo, repo, os.Environ())
-	if err == nil {
-		t.Fatalf("expected error on cancelled context, got hasHead=%v, err=nil", hasHead)
-	}
-	if hasHead {
-		t.Fatal("expected hasHead=false on cancelled context")
+	hasHead, err = gitHasHeadStrict(ctx, repo, repo, os.Environ())
+	if err == nil || hasHead {
+		t.Fatalf("cancelled ctx: got (%v, %v), want (false, non-nil err)", hasHead, err)
 	}
 }

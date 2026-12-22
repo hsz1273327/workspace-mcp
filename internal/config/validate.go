@@ -123,7 +123,7 @@ func validateAuthConfig(auth AuthConfig, listenHost, workspaceRoot string) error
 			return fmt.Errorf("invalid auth.cloudflare_access.team_domain when cloudflare_access auth is enabled: %w", err)
 		}
 		parsedDomain, _ := url.Parse(domain)
-		if parsedDomain == nil || parsedDomain.User != nil || parsedDomain.ForceQuery || parsedDomain.RawQuery != "" || parsedDomain.Fragment != "" || (parsedDomain.Path != "" && parsedDomain.Path != "/") {
+		if parsedDomain == nil || parsedDomain.User != nil || parsedDomain.ForceQuery || parsedDomain.RawQuery != "" || parsedDomain.Fragment != "" || strings.ContainsAny(domain, "?#") || (parsedDomain.Path != "" && parsedDomain.Path != "/") {
 			return errors.New("auth.cloudflare_access.team_domain must be a bare https:// origin without userinfo, path, query, or fragment")
 		}
 		if aud == "" {

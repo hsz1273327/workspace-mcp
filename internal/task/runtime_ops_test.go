@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -194,5 +195,59 @@ func TestRuntimeGCDryRunRealCleanupAndActiveLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(activeWT); !os.IsNotExist(err) {
 		t.Fatal("expected released review worktree to be reclaimed by GC")
+	}
+}
+
+func TestRuntimeGCOrphanReviewWorktreePruneFailurePreservesReclaimedBytes(t *testing.T) {
+	root := t.TempDir()
+	logDir := t.TempDir()
+	guard, err := security.NewPathGuard(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	outProc := security.NewOutputProcessor(logDir, 16384, nil)
+	mgr := NewManager(guard, router, outProc, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     20 * time.Second,
+		MaxBGTasks:         2,
+		DefaultBGTimeout:   30 * time.Second,
+		MaxBGTimeout:       time.Minute,
+	})
+
+	// Create a fake main repo with a valid .git/config (passes ValidateRepoGitConfig)
+	// but without a valid HEAD/objects so `git worktree prune` exits non-zero.
+	mainRepo := filepath.Join(root, "github.com", "org", "broken-repo")
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".git", "worktrees", "rev-orphan-prune"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, ".git", "config"), []byte("[core]\n\trepositoryformatversion = 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	orphanDir := filepath.Join(root, security.ReviewWorktreeDirName, "rev-orphan-prune")
+	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitPtr := "gitdir: " + filepath.Join(mainRepo, ".git", "worktrees", "rev-orphan-prune") + "\n"
+	if err := os.WriteFile(filepath.Join(orphanDir, ".git"), []byte(gitPtr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanDir, "payload.txt"), []byte("reclaimable bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := mgr.RunRuntimeGC(context.Background(), []string{GCScopeOrphanReviewWorktrees}, false, time.Hour)
+	if err != nil {
+		t.Fatalf("RunRuntimeGC: %v", err)
+	}
+	if _, statErr := os.Stat(orphanDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected orphan worktree to be removed, statErr=%v", statErr)
+	}
+	if res.ReclaimedBytes <= 0 {
+		t.Fatalf("expected ReclaimedBytes > 0 despite prune failure, got %+v", res)
+	}
+	if len(res.Items) != 1 || res.Items[0].Action != "removed" || !strings.Contains(res.Items[0].Detail, "git worktree prune failed") {
+		t.Fatalf("expected Action=removed with prune warning Detail, got %+v", res.Items)
 	}
 }

@@ -619,3 +619,79 @@ func TestFormatBackgroundReviewLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewHTTPHandler_FailsClosedOnAbortedRuns(t *testing.T) {
+	cases := []struct {
+		name       string
+		script     string
+		timeoutSec int
+		wantStatus int
+	}{
+		{
+			name: "exit 0 with stopReason error returns 502",
+			script: `#!/bin/sh
+cat >/dev/null
+printf '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"socket reset"}}\n'
+exit 0
+`,
+			wantStatus: http.StatusBadGateway,
+		},
+		{
+			name: "non-zero exit without stopReason error returns 502",
+			script: `#!/bin/sh
+cat >/dev/null
+echo "driver crashed" >&2
+exit 2
+`,
+			wantStatus: http.StatusBadGateway,
+		},
+		{
+			name: "timed out run returns 504",
+			script: `#!/bin/sh
+cat >/dev/null
+sleep 5
+`,
+			timeoutSec: 1,
+			wantStatus: http.StatusGatewayTimeout,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			deps, _ := setupReviewTestDeps(t, true)
+			mockPi := filepath.Join(t.TempDir(), "mock-pi-abort.sh")
+			if err := os.WriteFile(mockPi, []byte(tc.script), 0o700); err != nil {
+				t.Fatalf("write mock pi: %v", err)
+			}
+			deps.Config.Subagent.Binary = mockPi
+			outProc := security.NewOutputProcessor(t.TempDir(), 32768, []string{"TOKEN", "SECRET", "KEY"})
+			eng, err := subagent.NewEngine(deps.Config.Subagent, deps.Config.Workspace.Root, outProc)
+			if err != nil {
+				t.Fatalf("NewEngine: %v", err)
+			}
+			deps.Subagent = eng
+
+			h, err := NewReviewHTTPHandler(deps)
+			if err != nil {
+				t.Fatalf("NewReviewHTTPHandler: %v", err)
+			}
+			payload := map[string]any{
+				"project":  "github.com/acme/demo",
+				"mode":     "diff",
+				"base_ref": "master",
+				"head_ref": "feature/review-me",
+			}
+			if tc.timeoutSec > 0 {
+				payload["timeout_sec"] = tc.timeoutSec
+			}
+			bodyBytes, _ := json.Marshal(payload)
+			req := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", bytes.NewReader(bodyBytes))
+			req.Header.Set("Authorization", "Bearer ci-secret-token-85")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("expected HTTP %d, got %d (body=%s)", tc.wantStatus, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}

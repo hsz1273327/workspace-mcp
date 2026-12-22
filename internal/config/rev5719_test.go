@@ -103,6 +103,7 @@ func TestValidateAuthConfig_CloudflareAccessStrictValidation(t *testing.T) {
 		"https://team.cloudflareaccess.com/extra",
 		"https://team.cloudflareaccess.com?foo=bar",
 		"https://team.cloudflareaccess.com?",
+		"https://team.cloudflareaccess.com/#",
 		"https://user:pass@team.cloudflareaccess.com",
 		"http://team.cloudflareaccess.com",
 	}
