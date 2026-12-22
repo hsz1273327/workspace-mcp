@@ -206,13 +206,20 @@ func buildGitInspectArgs(action, resolvedDir string, req GitWorkflowRequest) ([]
 		if req.NameOnly {
 			args = append(args, "--name-only")
 		}
-		if strings.TrimSpace(req.BaseRef) != "" || strings.TrimSpace(req.HeadRef) != "" {
+		baseSet := strings.TrimSpace(req.BaseRef) != ""
+		headSet := strings.TrimSpace(req.HeadRef) != ""
+		if headSet && !baseSet {
+			//Why: Reject head_ref-only diff requests with an explicit contract error instead of
+			// falling through to validateGitRefExpr("", "base_ref").
+			return nil, errors.New("git_workflow diff: head_ref requires base_ref (or pass ref for a single-ref diff)")
+		}
+		if baseSet {
 			baseRef, bErr := validateGitRefExpr(req.BaseRef, "base_ref")
 			if bErr != nil {
 				return nil, bErr
 			}
 			args = append(args, baseRef)
-			if strings.TrimSpace(req.HeadRef) != "" {
+			if headSet {
 				headRef, hErr := validateGitRefExpr(req.HeadRef, "head_ref")
 				if hErr != nil {
 					return nil, hErr

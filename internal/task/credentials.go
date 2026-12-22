@@ -1,7 +1,6 @@
 package task
 
 import (
-	"bytes"
 	"fmt"
 	"net/url"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 type gitHTTPSCred struct {
@@ -425,15 +425,7 @@ func (c *ControlCredentials) RedactSecrets(raw []byte) []byte {
 	if c == nil || len(c.secrets) == 0 || len(raw) == 0 {
 		return raw
 	}
-	out := raw
-	placeholder := []byte("[REDACTED]")
-	for _, secret := range c.secrets {
-		needle := []byte(secret)
-		if bytes.Contains(out, needle) {
-			out = bytes.ReplaceAll(out, needle, placeholder)
-		}
-	}
-	return out
+	return security.RedactValues(raw, c.secrets)
 }
 
 // SecretValues returns a copy of all resolved secret values for registration with

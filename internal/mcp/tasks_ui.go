@@ -536,8 +536,10 @@ func (h *tasksUIHandler) handleAPITaskOutput(w http.ResponseWriter, r *http.Requ
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"task":       pollRes.Task,
-		"output":     pollRes.Output,
+		"task": pollRes.Task,
+		//Why: Strip ANSI CSI/OSC escapes and stray C0/DEL control bytes consistently with
+		// handleBGTaskWait so web dashboard and API consumers receive clean plain text.
+		"output":     security.CleanTerminalOutput(pollRes.Output),
 		"session_id": pollRes.Task.SessionID,
 		"truncated":  pollRes.Truncated,
 	})

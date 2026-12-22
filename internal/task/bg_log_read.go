@@ -227,6 +227,7 @@ type piJSONLContentBlock struct {
 type liveSummaryState struct {
 	logPath      string
 	logOffset    int64
+	skipUntilNL  bool
 	lastFileSize int64
 	lastBufTotal int64
 	lastRunning  bool
@@ -415,9 +416,14 @@ func advanceLiveSummaryFromFile(bt *bgTask, f *os.File, logPath string, running 
 		_, skipped, _, hasNL, _ := readBoundedLine(br, maxJSONLLineBytes)
 		if hasNL {
 			st.logOffset = tailStart + skipped
+			st.skipUntilNL = false
 			st.consumeBuffered(br, running)
 		} else {
-			st.logOffset = tailStart
+			//Why: Advance past the scanned newline-free tail window and mark skipUntilNL so
+			// subsequent polls make monotonic progress instead of re-reading up to 32 MiB on
+			// every growth tick, while discarding the remainder of this oversized line.
+			st.logOffset = tailStart + skipped
+			st.skipUntilNL = true
 		}
 	} else {
 		if _, seekErr := f.Seek(st.logOffset, io.SeekStart); seekErr != nil {
@@ -446,6 +452,18 @@ func (st *liveSummaryState) consumeReader(r io.Reader, running bool) {
 func (st *liveSummaryState) consumeBuffered(br *bufio.Reader, running bool) {
 	for {
 		line, rawBytes, oversized, hasNL, eof := readBoundedLine(br, maxJSONLLineBytes)
+		if st.skipUntilNL {
+			if rawBytes > 0 {
+				st.logOffset += rawBytes
+			}
+			if hasNL {
+				st.skipUntilNL = false
+			}
+			if eof {
+				break
+			}
+			continue
+		}
 		if hasNL {
 			st.logOffset += rawBytes
 			if !oversized {

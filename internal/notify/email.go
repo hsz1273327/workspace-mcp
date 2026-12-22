@@ -58,6 +58,18 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 	if !cfg.Enabled {
 		return nil, errors.New("email notifications are disabled")
 	}
+	//Why: Reject CR/LF and control characters before TrimSpace so trailing control bytes
+	// are not silently masked.
+	for i := 0; i < len(cfg.SMTPHost); i++ {
+		if cfg.SMTPHost[i] < 0x20 || cfg.SMTPHost[i] == 0x7f {
+			return nil, errors.New("smtp_host contains invalid control or whitespace characters")
+		}
+	}
+	for i := 0; i < len(cfg.Username); i++ {
+		if cfg.Username[i] < 0x20 || cfg.Username[i] == 0x7f {
+			return nil, errors.New("smtp username contains invalid control characters")
+		}
+	}
 	cfg.SMTPHost = strings.TrimSpace(cfg.SMTPHost)
 	cfg.From = strings.TrimSpace(sanitizeHeader(cfg.From))
 	cfg.To = sanitizeRecipients(cfg.To)
@@ -66,6 +78,18 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 
 	if cfg.SMTPHost == "" || cfg.From == "" || len(cfg.To) == 0 {
 		return nil, errors.New("smtp_host, from, and at least one valid recipient in to are required for email notifications")
+	}
+	for i := 0; i < len(cfg.SMTPHost); i++ {
+		if cfg.SMTPHost[i] <= 0x20 || cfg.SMTPHost[i] == 0x7f {
+			return nil, errors.New("smtp_host contains invalid control or whitespace characters")
+		}
+	}
+	//Why: Reject embedded ":port" in smtp_host (while allowing bare IPv6 literals) so
+	// net.JoinHostPort(smtp_host, smtp_port) fails fast at construction instead of at dial time.
+	if net.ParseIP(cfg.SMTPHost) == nil {
+		if _, _, err := net.SplitHostPort(cfg.SMTPHost); err == nil {
+			return nil, errors.New("smtp_host must not include an embedded port; configure smtp_port separately")
+		}
 	}
 	if cfg.Username != "" {
 		if cfg.PasswordEnv == "" {

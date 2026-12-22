@@ -1,7 +1,6 @@
 package subagent
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -253,15 +252,7 @@ func (e *Engine) RedactSecrets(raw []byte) []byte {
 	if e == nil || len(e.secrets) == 0 || len(raw) == 0 {
 		return raw
 	}
-	out := raw
-	placeholder := []byte("[REDACTED]")
-	for _, secret := range e.secrets {
-		needle := []byte(secret)
-		if bytes.Contains(out, needle) {
-			out = bytes.ReplaceAll(out, needle, placeholder)
-		}
-	}
-	return out
+	return security.RedactValues(raw, e.secrets)
 }
 
 // RedactString scrubs all resolved LLM API keys from s.

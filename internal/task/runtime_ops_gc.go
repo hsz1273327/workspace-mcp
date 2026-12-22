@@ -196,10 +196,16 @@ func (m *Manager) gcIdleDevContainers(ctx context.Context, scope string, dryRun 
 	}
 	if m.router != nil {
 		reaped := m.router.ReclaimIdleDevContainers(ctx, idleTTL, m.ActiveRepoRoots())
+		action := "removed"
+		if len(reaped) == 0 {
+			//Why: Report "noop" rather than "removed" when zero idle containers were reaped so
+			// runtime_ops(action="gc") diagnostics accurately reflect whether anything changed.
+			action = "noop"
+		}
 		res.Items = append(res.Items, GCItemSummary{
 			Scope:  scope,
 			Target: "idle_managed_devcontainers",
-			Action: "removed",
+			Action: action,
 			Detail: fmt.Sprintf("reaped %d idle managed DevContainer(s)", len(reaped)),
 		})
 	}

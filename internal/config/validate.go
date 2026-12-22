@@ -304,12 +304,42 @@ func validateNotificationFilter(n NotificationsConfig) error {
 	return nil
 }
 
+func validateSMTPHost(raw, fieldName string) error {
+	//Why: Check raw input before TrimSpace so trailing CR/LF or control bytes are rejected
+	// instead of silently stripped.
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return fmt.Errorf("%s contains invalid control characters", fieldName)
+		}
+	}
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return fmt.Errorf("%s is required when email notifications are enabled", fieldName)
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] <= 0x20 || host[i] == 0x7f {
+			return fmt.Errorf("%s contains invalid control or whitespace characters", fieldName)
+		}
+	}
+	//Why: smtp_port is configured separately and combined via net.JoinHostPort; rejecting an
+	// embedded ":port" here (while allowing bare IPv6 literals) prevents confusing dial errors.
+	if net.ParseIP(host) == nil {
+		if _, _, err := net.SplitHostPort(host); err == nil {
+			return fmt.Errorf("%s must not include an embedded port; configure smtp_port separately", fieldName)
+		}
+	}
+	return nil
+}
+
 func validateEmailNotification(e EmailNotificationConfig) error {
 	if !e.Enabled {
 		return nil
 	}
-	if strings.TrimSpace(e.SMTPHost) == "" {
-		return errors.New("notifications.email.smtp_host is required when email notifications are enabled")
+	if err := validateSMTPHost(e.SMTPHost, "notifications.email.smtp_host"); err != nil {
+		return err
+	}
+	if containsCRLF(e.Username) {
+		return errors.New("notifications.email.username cannot contain CR or LF characters")
 	}
 	if e.SMTPPort <= 0 || e.SMTPPort > 65535 {
 		return fmt.Errorf("invalid notifications.email.smtp_port %d", e.SMTPPort)
