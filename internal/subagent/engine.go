@@ -448,7 +448,9 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	cleanStdout := e.RedactSecrets(stdoutBuf.Bytes())
 	cleanStderr := e.RedactSecrets(stderrBuf.Bytes())
-	parsed := e.activeDriver().ParseOutput(cleanStdout)
+	//Why: Re-redact decoded fields after ParseOutput so JSON unicode-escaped secrets
+	// (e.g. sk-test\u005fsecret) cannot exfiltrate via FinalText or /v1/review.
+	parsed := e.redactParsedOutput(e.activeDriver().ParseOutput(cleanStdout))
 
 	errMsg := parsed.ErrorMessage
 	if errMsg == "" && exitCode != 0 && len(cleanStderr) > 0 {

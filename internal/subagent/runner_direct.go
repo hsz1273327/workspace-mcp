@@ -53,7 +53,9 @@ func (e *Engine) dispatchSessionDir(workDir string) string {
 
 func shortRepoHash(repoRoot string) string {
 	sum := sha256.Sum256([]byte(filepath.Clean(repoRoot)))
-	return hex.EncodeToString(sum[:4])
+	//Why: Use 128 bits (32 hex chars) instead of 32 bits to prevent cross-repo
+	// session-directory or managed Docker container name collisions.
+	return hex.EncodeToString(sum[:16])
 }
 
 // sanitizeDirectSubagentEnv filters host environment variables for direct-runtime

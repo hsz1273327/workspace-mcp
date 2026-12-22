@@ -153,6 +153,7 @@ func ValidateReviewPaths(paths []string) ([]string, error) {
 		return nil, nil
 	}
 	out := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
 	for _, raw := range paths {
 		p := strings.TrimSpace(raw)
 		if p == "" {
@@ -161,7 +162,8 @@ func ValidateReviewPaths(paths []string) ([]string, error) {
 		//Why: Reject leading ':' because git still interprets pathspec magic
 		// (e.g. ":/", ":(top,...)", ":(glob)**") after "--", which would let callers
 		// broaden or reinterpret the requested repository-relative review scope.
-		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || filepath.IsAbs(p) || strings.ContainsAny(p, "\r\n\x00") {
+		// Use hasControlRune to match ValidateReviewExcludePaths across all C0/DEL runes.
+		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || filepath.IsAbs(p) || hasControlRune(p) {
 			return nil, fmt.Errorf("invalid review path %q", raw)
 		}
 		cleaned := filepath.ToSlash(filepath.Clean(p))
@@ -172,6 +174,10 @@ func ValidateReviewPaths(paths []string) ([]string, error) {
 		if security.HasGitMetadataSegment(cleaned) {
 			return nil, fmt.Errorf("invalid review path %q: must not target .git metadata", raw)
 		}
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
 		out = append(out, cleaned)
 	}
 	return out, nil

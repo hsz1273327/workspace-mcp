@@ -31,6 +31,19 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 	defer func() { _ = safeRoot.Close() }()
 
 	tr := newRollbackTracker(root, writableGlobs, deniedGlobs, true)
+	if snap.rootMode != 0 {
+		if rf, rErr := root.Open("."); rErr == nil {
+			if st, sErr := rf.Stat(); sErr == nil && normalizeSnapshotMode(st.Mode()) != snap.rootMode {
+				tr.recordViolation(".")
+				if chErr := rf.Chmod(snap.rootMode); chErr == nil {
+					tr.recordRollback(".")
+				}
+			}
+			_ = rf.Close()
+		} else {
+			tr.recordViolation(".")
+		}
+	}
 	tr.recoverBaselineDirs(snap)
 	tr.recoverBaselineFiles(snap, safeRoot)
 	tr.recoverBaselineSymlinks(snap)

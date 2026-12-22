@@ -131,6 +131,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	tr.rollbackSymlinksAndNonRegular(snap, after)
 	tr.rollbackRegularFiles(snap, after)
 	tr.rollbackNewSkippedDirs(snap, after)
+	tr.checkRootDirMode(snap, after)
 	tr.rollbackDirectories(snap, after)
 	tr.restoreDeletedSymlinks(snap, after)
 	unrestoredSkipped := tr.checkExistingSkippedDirs(snap, after)
@@ -282,6 +283,22 @@ func (t *rollbackTracker) rollbackNewSkippedDirs(snap, after *WorkspaceSnapshot)
 		} else if rmErr := removeDirTreeInRoot(t.root, rel); rmErr == nil {
 			t.recordRollback(rel)
 		}
+	}
+}
+
+func (t *rollbackTracker) checkRootDirMode(snap, after *WorkspaceSnapshot) {
+	if snap.rootMode == 0 || after.rootMode == snap.rootMode {
+		return
+	}
+	t.recordViolation(".")
+	f, err := t.root.Open(".")
+	if err != nil {
+		return
+	}
+	chErr := f.Chmod(snap.rootMode)
+	_ = f.Close()
+	if chErr == nil {
+		t.recordRollback(".")
 	}
 }
 
