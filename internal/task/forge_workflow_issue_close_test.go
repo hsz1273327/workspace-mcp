@@ -165,3 +165,53 @@ func TestForgeWorkflowIssueCloseDuplicate(t *testing.T) {
 		t.Fatalf("expected gh issue close --reason not planned --comment, got:\n%s", loggedBytes)
 	}
 }
+
+func TestForgeWorkflowIssueCloseTruncatedCommentLogID(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("shell stub test is Unix-only")
+	}
+	wsRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsRoot, "github.com/owner/repo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	// Close output is tiny; comment output exceeds OutputProcessor cap (64 bytes).
+	fakeGH := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"comment\" ]; then\n" +
+		"  printf 'COMMENT_START '; head -c 256 /dev/zero | tr '\\0' 'c'; printf ' COMMENT_END\\n'\n" +
+		"else\n" +
+		"  echo '{\"state\":\"closed\",\"state_reason\":\"duplicate\"}'\n" +
+		"fi\n"
+	if err := os.WriteFile(filepath.Join(binDir, "gh"), []byte(fakeGH), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/owner/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(guard, nil, security.NewOutputProcessor(t.TempDir(), 64, nil), Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+	})
+	defer mgr.Shutdown()
+
+	res, err := mgr.RunForgeWorkflow(context.Background(), ForgeWorkflowRequest{
+		Action:      "issue_close",
+		WorkDir:     "github.com/owner/repo",
+		IssueNumber: 190,
+		Reason:      "duplicate",
+		DuplicateOf: 215,
+	})
+	if err != nil {
+		t.Fatalf("issue_close with truncated comment failed: %v", err)
+	}
+	if !res.Truncated || res.LogID == "" || res.LogPath == "" {
+		t.Fatalf("expected truncated comment log metadata on issue_close result, got %+v", res)
+	}
+	logRes, err := mgr.ReadLog(res.LogID, ReadLogOptions{Pattern: "COMMENT_END"})
+	if err != nil || logRes.MatchCount != 1 {
+		t.Fatalf("expected ReadLog(%q) to find COMMENT_END, err=%v res=%+v", res.LogID, err, logRes)
+	}
+}

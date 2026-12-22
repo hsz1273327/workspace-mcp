@@ -479,6 +479,11 @@ func searchLogReaderWithScanLimit(r io.Reader, cfg logReadConfig, res *ReadLogRe
 				}
 				displayLine = truncateUTF8Bytes(line, snippetBudget)
 				matchEntry = prefix + displayLine
+				if len(matchEntry)+1 > cfg.maxBytes {
+					//Why: For tiny max_bytes (1..len(prefix)), truncate the synthetic "> N: "
+					// prefix itself so first-match cost never exceeds cfg.maxBytes.
+					matchEntry = truncateUTF8Bytes(matchEntry, cfg.maxBytes-1)
+				}
 				cost = len(displayLine) + len(matchEntry) + 1
 				keptBefore := make([]string, 0, len(beforeBuf))
 				for i := len(beforeBuf) - 1; i >= 0; i-- {
@@ -501,8 +506,8 @@ func searchLogReaderWithScanLimit(r io.Reader, cfg logReadConfig, res *ReadLogRe
 				Context: ctxLines,
 			})
 			if truncated {
-				pendingAfter = -1
-				pendingAfterLeft = 0
+				//Why: Output budget is already exhausted on this match; stop scanning trailing bytes.
+				break
 			} else {
 				pendingAfter = len(res.Matches) - 1
 				pendingAfterLeft = cfg.contextLines

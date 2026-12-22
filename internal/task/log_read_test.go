@@ -284,6 +284,22 @@ func TestReadLogSearchContextBudgetAndTruncMarker(t *testing.T) {
 		t.Fatalf("expected first match total Snippet+Context cost <= 128 bytes, got %d (snippet=%d ctx=%+v)", totalCost, len(bigRes.Matches[0].Snippet), bigRes.Matches[0].Context)
 	}
 
+	// 2b. Tiny max_bytes (e.g. 3) must truncate even the "> N: " prefix to stay within budget.
+	tinyRes, err := mgr.ReadLog("cli-big", ReadLogOptions{Pattern: "HEAD-", MaxBytes: 3})
+	if err != nil {
+		t.Fatalf("ReadLog cli-big tiny: %v", err)
+	}
+	if len(tinyRes.Matches) != 1 || !tinyRes.Truncated {
+		t.Fatalf("expected 1 truncated match for MaxBytes=3, got %+v", tinyRes)
+	}
+	tinyCost := len(tinyRes.Matches[0].Snippet)
+	for _, cl := range tinyRes.Matches[0].Context {
+		tinyCost += len(cl) + 1
+	}
+	if tinyCost > 3 {
+		t.Fatalf("expected tiny first match cost <= 3 bytes, got %d (%+v)", tinyCost, tinyRes.Matches[0])
+	}
+
 	// 3. Synthetic " ... [line truncated]" suffix must not spuriously match regex "truncated".
 	p3 := filepath.Join(logDir, "cli-trunc.log")
 	overlong := strings.Repeat("a", maxReadLogLineBytes+128) + "\n"

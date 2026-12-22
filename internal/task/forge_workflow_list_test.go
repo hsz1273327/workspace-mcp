@@ -313,3 +313,44 @@ exit 1
 		t.Fatalf("unexpected tea args: %s", teaArgs)
 	}
 }
+
+func TestForgeWorkflowListTruncatedParseIncludesLogID(t *testing.T) {
+	wsRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsRoot, "github.com", "owner", "repo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	// Emit valid prefix of JSON array exceeding 64-byte cap so output truncates and fails JSON parse.
+	ghScript := "#!/bin/sh\n" +
+		"printf '[{\"title\":\"'\n" +
+		"head -c 256 /dev/zero | tr '\\0' 'x'\n" +
+		"printf '\"}]\\n'\n"
+	if err := os.WriteFile(filepath.Join(binDir, "gh"), []byte(ghScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/owner/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(guard, runtime.NewRouter(runtime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 64, nil), Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     10 * time.Second,
+		ControlCLI:         DefaultControlCLIPolicy(),
+	})
+	defer mgr.Shutdown()
+
+	for _, action := range []string{"list_milestones", "list_issues"} {
+		_, err := mgr.RunForgeWorkflow(context.Background(), ForgeWorkflowRequest{
+			Action:  action,
+			WorkDir: "github.com/owner/repo",
+		})
+		if err == nil {
+			t.Fatalf("%s: expected truncated JSON parse error", action)
+		}
+		if !strings.Contains(err.Error(), "output truncated; log_id=") {
+			t.Fatalf("%s: expected error to include log_id, got %v", action, err)
+		}
+	}
+}
