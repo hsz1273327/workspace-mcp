@@ -79,6 +79,9 @@ func TestEngineRedactParsedOutput_ClosesJSONEscapeBypass(t *testing.T) {
 	if strings.Contains(res.FinalText, secret) {
 		t.Fatalf("Engine.Run FinalText leaked JSON-escaped secret: %q", res.FinalText)
 	}
+	if strings.Contains(res.RawOutput, secret) || strings.Contains(res.RawOutput, escaped) {
+		t.Fatalf("Engine.Run RawOutput leaked secret or escaped form: %q", res.RawOutput)
+	}
 }
 
 func TestEnforceWritePolicy_DetectsNestedGitDirChmod(t *testing.T) {
@@ -158,5 +161,92 @@ func TestShortRepoHash_Length128Bits(t *testing.T) {
 	h := shortRepoHash("/workspaces/github.com/hsz1273327/workspace-mcp")
 	if len(h) != 32 {
 		t.Fatalf("expected 32 hex chars (128 bits), got %d (%q)", len(h), h)
+	}
+}
+
+func TestEnforceWritePolicy_ReadOnlyRootModeAllowsRootEntryRollback(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping DAC permission test when running as root")
+	}
+	repo := t.TempDir()
+	if err := os.Chmod(repo, 0o755); err != nil {
+		t.Fatalf("chmod repo 0755: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(repo, 0o755) })
+	if err := os.WriteFile(filepath.Join(repo, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write keep.txt: %v", err)
+	}
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	// Simulate rogue subagent planting an unauthorized root-level file then chmodding root to 0500.
+	rogue := filepath.Join(repo, "rogue.txt")
+	if err := os.WriteFile(rogue, []byte("bad"), 0o644); err != nil {
+		t.Fatalf("write rogue.txt: %v", err)
+	}
+	if err := os.Chmod(repo, 0o500); err != nil {
+		t.Fatalf("chmod repo 0500: %v", err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err != nil {
+		t.Fatalf("EnforceWritePolicy should cleanly roll back root-level file and restore 0755: %v (audit=%+v)", err, audit)
+	}
+	if !audit.PolicyViolation {
+		t.Fatalf("expected PolicyViolation=true")
+	}
+	if _, statErr := os.Stat(rogue); !os.IsNotExist(statErr) {
+		t.Fatalf("expected rogue.txt to be removed, statErr=%v", statErr)
+	}
+	st, err := os.Stat(repo)
+	if err != nil {
+		t.Fatalf("stat repo: %v", err)
+	}
+	if got := st.Mode().Perm(); got != 0o755 {
+		t.Fatalf("expected repo root mode restored to 0755, got %o", got)
+	}
+}
+
+func TestEnforceWritePolicy_NoReadRootModeRecoversViaParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping DAC permission test when running as root")
+	}
+	repo := t.TempDir()
+	if err := os.Chmod(repo, 0o755); err != nil {
+		t.Fatalf("chmod repo 0755: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(repo, 0o755) })
+	if err := os.WriteFile(filepath.Join(repo, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write keep.txt: %v", err)
+	}
+	snap, err := CaptureWorkspaceSnapshot(repo)
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceSnapshot: %v", err)
+	}
+	rogue := filepath.Join(repo, "rogue.txt")
+	if err := os.WriteFile(rogue, []byte("bad"), 0o644); err != nil {
+		t.Fatalf("write rogue.txt: %v", err)
+	}
+	if err := os.Chmod(repo, 0o000); err != nil {
+		t.Fatalf("chmod repo 0000: %v", err)
+	}
+
+	audit, err := EnforceWritePolicy(snap, repo, []string{"docs/**"}, nil)
+	if err == nil {
+		t.Fatalf("expected post-run snapshot error for chmod 0000 root, got nil")
+	}
+	if !audit.PolicyViolation {
+		t.Fatalf("expected PolicyViolation=true")
+	}
+	st, statErr := os.Stat(repo)
+	if statErr != nil {
+		t.Fatalf("expected repo root to be accessible after recovery: %v", statErr)
+	}
+	if got := st.Mode().Perm(); got != 0o755 {
+		t.Fatalf("expected repo root mode restored to 0755, got %o", got)
+	}
+	if _, rErr := os.Stat(rogue); !os.IsNotExist(rErr) {
+		t.Fatalf("expected rogue.txt to be swept during emergency recovery, rErr=%v", rErr)
 	}
 }

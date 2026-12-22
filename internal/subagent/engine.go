@@ -446,7 +446,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	timedOut := canceled && errors.Is(execCtx.Err(), context.DeadlineExceeded) &&
 		waitErr != nil && (!errors.Is(waitErr, exec.ErrWaitDelay) || exitCode != 0)
 
-	cleanStdout := e.RedactSecrets(stdoutBuf.Bytes())
+	cleanStdout := e.redactJSONLines(e.RedactSecrets(stdoutBuf.Bytes()))
 	cleanStderr := e.RedactSecrets(stderrBuf.Bytes())
 	//Why: Re-redact decoded fields after ParseOutput so JSON unicode-escaped secrets
 	// (e.g. sk-test\u005fsecret) cannot exfiltrate via FinalText or /v1/review.

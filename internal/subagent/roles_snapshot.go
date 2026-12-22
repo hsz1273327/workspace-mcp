@@ -60,6 +60,8 @@ type snapshotEntry struct {
 type WorkspaceSnapshot struct {
 	repoRoot    string
 	rootMode    fs.FileMode
+	rootModeSet bool
+	rootInfo    fs.FileInfo
 	files       map[string]snapshotEntry
 	symlinks    map[string]string
 	dirs        map[string]fs.FileMode
@@ -124,6 +126,8 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 	return &WorkspaceSnapshot{
 		repoRoot:    repoRoot,
 		rootMode:    rootMode,
+		rootModeSet: true,
+		rootInfo:    rootStat,
 		files:       files,
 		symlinks:    symlinks,
 		dirs:        dirs,

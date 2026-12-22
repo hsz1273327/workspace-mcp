@@ -128,13 +128,17 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	defer func() { _ = root.Close() }()
 
 	tr := newRollbackTracker(root, writableGlobs, deniedGlobs, false)
+	//Why: Two-phase root-mode rollback ensures owner rwx is temporarily present
+	// before removing/restoring root-level entries (preventing EACCES if a run
+	// chmodded repoRoot to 0500/0555), then restores exact snap.rootMode last.
+	rootChanged, rootNeedsRestore := tr.prepareRootDirForRollback(snap, after)
 	tr.rollbackSymlinksAndNonRegular(snap, after)
 	tr.rollbackRegularFiles(snap, after)
 	tr.rollbackNewSkippedDirs(snap, after)
-	tr.checkRootDirMode(snap, after)
 	tr.rollbackDirectories(snap, after)
 	tr.restoreDeletedSymlinks(snap, after)
 	unrestoredSkipped := tr.checkExistingSkippedDirs(snap, after)
+	tr.restoreRootDirMode(snap, rootChanged, rootNeedsRestore)
 	tr.finalizeUnrestored(unrestoredSkipped)
 
 	if len(tr.audit.UnrestoredPaths) > 0 {
@@ -286,18 +290,55 @@ func (t *rollbackTracker) rollbackNewSkippedDirs(snap, after *WorkspaceSnapshot)
 	}
 }
 
-func (t *rollbackTracker) checkRootDirMode(snap, after *WorkspaceSnapshot) {
-	if snap.rootMode == 0 || after.rootMode == snap.rootMode {
+func (t *rollbackTracker) prepareRootDirForRollback(snap, after *WorkspaceSnapshot) (rootChanged, needsRestore bool) {
+	if snap == nil || !snap.rootModeSet {
+		return false, false
+	}
+	var curMode fs.FileMode
+	if after != nil && after.rootModeSet {
+		curMode = after.rootMode
+	} else {
+		f, err := t.root.Open(".")
+		if err != nil {
+			t.recordViolation(".")
+			return true, true
+		}
+		st, sErr := f.Stat()
+		_ = f.Close()
+		if sErr != nil {
+			t.recordViolation(".")
+			return true, true
+		}
+		curMode = normalizeSnapshotMode(st.Mode())
+	}
+	if curMode != snap.rootMode {
+		t.recordViolation(".")
+		rootChanged = true
+		needsRestore = true
+	}
+	if curMode&0o700 != 0o700 {
+		// Temporarily grant owner rwx so root-level rollback operations do not fail EACCES.
+		if f, err := t.root.Open("."); err == nil {
+			if chErr := f.Chmod(curMode | 0o700); chErr == nil {
+				needsRestore = true
+			}
+			_ = f.Close()
+		}
+	}
+	return rootChanged, needsRestore
+}
+
+func (t *rollbackTracker) restoreRootDirMode(snap *WorkspaceSnapshot, rootChanged, needsRestore bool) {
+	if snap == nil || !snap.rootModeSet || !needsRestore {
 		return
 	}
-	t.recordViolation(".")
 	f, err := t.root.Open(".")
 	if err != nil {
 		return
 	}
 	chErr := f.Chmod(snap.rootMode)
 	_ = f.Close()
-	if chErr == nil {
+	if chErr == nil && rootChanged {
 		t.recordRollback(".")
 	}
 }

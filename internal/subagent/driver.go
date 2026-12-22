@@ -2,6 +2,7 @@ package subagent
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -233,6 +234,80 @@ func (e *Engine) redactParsedOutput(p ParsedOutput) ParsedOutput {
 		p.ToolCalls = calls
 	}
 	return p
+}
+
+// redactJSONLines scrubs resolved LLM API keys from decoded string values inside
+// JSON/JSONL lines so unicode-escaped secrets (e.g. \u005f) cannot survive in RawOutput.
+func (e *Engine) redactJSONLines(raw []byte) []byte {
+	if e == nil || len(raw) == 0 {
+		return raw
+	}
+	lines := bytes.Split(raw, []byte("\n"))
+	modified := false
+	for i, line := range lines {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+			continue
+		}
+		var v any
+		if err := json.Unmarshal(trimmed, &v); err != nil {
+			continue
+		}
+		redacted, changed := e.redactJSONValue(v)
+		if !changed {
+			continue
+		}
+		if marshaled, err := json.Marshal(redacted); err == nil {
+			lines[i] = marshaled
+			modified = true
+		}
+	}
+	if !modified {
+		return raw
+	}
+	return e.RedactSecrets(bytes.Join(lines, []byte("\n")))
+}
+
+func (e *Engine) redactJSONValue(v any) (any, bool) {
+	switch val := v.(type) {
+	case string:
+		redacted := e.RedactString(val)
+		return redacted, redacted != val
+	case []any:
+		changed := false
+		for i, elem := range val {
+			nv, c := e.redactJSONValue(elem)
+			if c {
+				val[i] = nv
+				changed = true
+			}
+		}
+		return val, changed
+	case map[string]any:
+		changed := false
+		var keyUpdates map[string]string
+		for k, elem := range val {
+			nv, c := e.redactJSONValue(elem)
+			if c {
+				val[k] = nv
+				changed = true
+			}
+			if rk := e.RedactString(k); rk != k {
+				if keyUpdates == nil {
+					keyUpdates = make(map[string]string)
+				}
+				keyUpdates[k] = rk
+				changed = true
+			}
+		}
+		for oldK, newK := range keyUpdates {
+			val[newK] = val[oldK]
+			delete(val, oldK)
+		}
+		return val, changed
+	default:
+		return v, false
+	}
 }
 
 // FormatSummary parses raw subagent output through the engine's active AgentDriver
