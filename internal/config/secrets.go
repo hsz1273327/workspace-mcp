@@ -113,6 +113,9 @@ func validateCredentialsConfig(c CredentialsConfig, workspaceRoot string) error 
 				if !filepath.IsAbs(p) {
 					return fmt.Errorf("%s.ssh_key_path %q must be an absolute path", prefix, hc.SSHKeyPath)
 				}
+				if pathsOverlap(p, workspaceRoot) {
+					return fmt.Errorf("%s.ssh_key_path %q must not overlap workspace.root %q", prefix, hc.SSHKeyPath, workspaceRoot)
+				}
 			}
 			if err := validateSingleLineNoNull(hc.SSHKnownHostsPath, prefix+".ssh_known_hosts_path"); err != nil {
 				return err
@@ -120,6 +123,9 @@ func validateCredentialsConfig(c CredentialsConfig, workspaceRoot string) error 
 			if p := strings.TrimSpace(hc.SSHKnownHostsPath); p != "" {
 				if !filepath.IsAbs(p) {
 					return fmt.Errorf("%s.ssh_known_hosts_path %q must be an absolute path", prefix, hc.SSHKnownHostsPath)
+				}
+				if pathsOverlap(p, workspaceRoot) {
+					return fmt.Errorf("%s.ssh_known_hosts_path %q must not overlap workspace.root %q", prefix, hc.SSHKnownHostsPath, workspaceRoot)
 				}
 			}
 			switch strings.ToLower(strings.TrimSpace(hc.SSHStrictHostKeyChecking)) {

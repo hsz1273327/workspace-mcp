@@ -466,7 +466,7 @@ func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessi
 // subagent summary (before "\n\nFinal Output:\n") so prose quoting "Stop Reason: error"
 // inside a successful review's final output cannot trigger a false failure.
 func summaryHasErrorStopReason(summary string) bool {
-	if strings.TrimSpace(summary) == "" {
+	if strings.TrimSpace(summary) == "" || strings.HasPrefix(summary, "Final Output:\n") {
 		return false
 	}
 	header := summary

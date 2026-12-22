@@ -64,6 +64,29 @@ func TestValidateCredentialsConfig_RejectsWorkspaceOverlap(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "per-host ssh_key_path inside workspace",
+			cfg: CredentialsConfig{
+				Git: GitCredentialsConfig{
+					Hosts: map[string]GitHostCredentialsConfig{
+						"git.example.com": {SSHKeyPath: "/workspaces/.ssh/id_ed25519"},
+					},
+				},
+			},
+		},
+		{
+			name: "per-host ssh_known_hosts_path inside workspace",
+			cfg: CredentialsConfig{
+				Git: GitCredentialsConfig{
+					Hosts: map[string]GitHostCredentialsConfig{
+						"git.example.com": {
+							SSHKeyPath:        "/home/workspace/.ssh/id_ed25519",
+							SSHKnownHostsPath: "/workspaces/.ssh/known_hosts",
+						},
+					},
+				},
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -79,6 +102,7 @@ func TestValidateAuthConfig_CloudflareAccessStrictValidation(t *testing.T) {
 		"https://",
 		"https://team.cloudflareaccess.com/extra",
 		"https://team.cloudflareaccess.com?foo=bar",
+		"https://team.cloudflareaccess.com?",
 		"https://user:pass@team.cloudflareaccess.com",
 		"http://team.cloudflareaccess.com",
 	}

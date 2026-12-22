@@ -85,12 +85,26 @@ func (m *Manager) gcOrphanReviewWorktrees(ctx context.Context, scope string, dry
 			continue
 		}
 		if rmErr := m.removeOrphanReviewWorktree(ctx, fullPath); rmErr != nil {
-			res.Items = append(res.Items, GCItemSummary{
-				Scope:  scope,
-				Target: name,
-				Action: "error",
-				Detail: rmErr.Error(),
-			})
+			var pruneWarn *worktreePruneWarningError
+			if errors.As(rmErr, &pruneWarn) {
+				//Why: The directory was already deleted from disk, so record reclaimed bytes
+				// and surface the prune warning in Detail instead of misreporting a deletion error.
+				res.ReclaimedBytes += size
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:          scope,
+					Target:         name,
+					EstimatedBytes: size,
+					Action:         "removed",
+					Detail:         pruneWarn.Error(),
+				})
+			} else {
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: name,
+					Action: "error",
+					Detail: rmErr.Error(),
+				})
+			}
 		} else {
 			res.ReclaimedBytes += size
 			res.Items = append(res.Items, GCItemSummary{
@@ -609,8 +623,21 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 		cmd := exec.CommandContext(pruneCtx, "git", pruneArgs...)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 		if pruneErr := cmd.Run(); pruneErr != nil {
-			return fmt.Errorf("removed review worktree %q but git worktree prune failed: %w", rel, pruneErr)
+			return &worktreePruneWarningError{rel: rel, err: pruneErr}
 		}
 	}
 	return nil
+}
+
+type worktreePruneWarningError struct {
+	rel string
+	err error
+}
+
+func (e *worktreePruneWarningError) Error() string {
+	return fmt.Sprintf("removed review worktree %q but git worktree prune failed: %v", e.rel, e.err)
+}
+
+func (e *worktreePruneWarningError) Unwrap() error {
+	return e.err
 }

@@ -435,8 +435,8 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 	if mode == "cloudflare_access" || mode == "both" {
 		cfVerifier, err = security.NewCFJWTVerifier(security.AuthOptions{
 			LocalDevBypass:      false,
-			TeamDomain:          cfg.Auth.CloudflareAccess.TeamDomain,
-			Audience:            cfg.Auth.CloudflareAccess.Audience,
+			TeamDomain:          strings.TrimSpace(cfg.Auth.CloudflareAccess.TeamDomain),
+			Audience:            strings.TrimSpace(cfg.Auth.CloudflareAccess.Audience),
 			ClockSkew:           cfg.Auth.CloudflareAccess.ClockSkew.Duration,
 			JWKSRefreshInterval: cfg.Auth.CloudflareAccess.JWKSRefreshInterval.Duration,
 		})

@@ -270,6 +270,11 @@ func TestSummaryHasErrorStopReason(t *testing.T) {
 			summary: "Session ID: sess-3\nStop Reason: stop\n\nFinal Output:\nFixed handling of Stop Reason: error.",
 			want:    false,
 		},
+		{
+			name:    "leading final output with no metadata header",
+			summary: "Final Output:\nStop Reason: error",
+			want:    false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -277,5 +282,18 @@ func TestSummaryHasErrorStopReason(t *testing.T) {
 				t.Fatalf("summaryHasErrorStopReason() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestGitHasHeadStrict_FailsClosedOnCancelledContext(t *testing.T) {
+	_, repo := initAuditGitRepo(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	hasHead, err := gitHasHeadStrict(ctx, repo, repo, os.Environ())
+	if err == nil {
+		t.Fatalf("expected error on cancelled context, got hasHead=%v, err=nil", hasHead)
+	}
+	if hasHead {
+		t.Fatal("expected hasHead=false on cancelled context")
 	}
 }

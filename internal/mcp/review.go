@@ -511,6 +511,16 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			writeReviewError(w, deps, http.StatusInternalServerError, "review execution failed", err)
 			return
 		}
+		if res != nil && strings.EqualFold(strings.TrimSpace(res.StopReason), "error") {
+			//Why: Subagent CLIs can exit 0 after a transient network/API failure with StopReason "error";
+			// return 502 so HTTP/CI callers never mistake an aborted run for a clean pass.
+			detail := strings.TrimSpace(res.ErrorMessage)
+			if detail == "" {
+				detail = "subagent stopped with reason: error"
+			}
+			writeReviewError(w, deps, http.StatusBadGateway, "review execution aborted", errors.New(detail))
+			return
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)

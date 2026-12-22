@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -279,6 +280,34 @@ func validateSafeSingleLineArg(val, field string) error {
 
 // sanitizeEvidenceID validates a structured evidence_id (such as rev-... or bg-...)
 // strictly so it cannot contain control bytes or parentheses.
+// gitHasHeadStrict probes whether HEAD exists using safe.directory and managed
+// process-group execution. Only exit status 1 with a live context is treated as
+// an unborn HEAD; ownership/config errors and cancellations fail closed.
+func gitHasHeadStrict(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) (bool, error) {
+	args := make([]string, 0, 20)
+	args = append(args, security.SafeGitArgs(true)...)
+	args = append(args, "-c", "safe.directory="+repoRoot)
+	if resolvedDir != "" && resolvedDir != repoRoot {
+		args = append(args, "-c", "safe.directory="+resolvedDir)
+	}
+	args = append(args, "rev-parse", "--verify", "-q", "HEAD")
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = repoRoot
+	cmd.Env = cmdEnv
+	_, err := procutil.OutputWithContext(ctx, cmd)
+	if err == nil {
+		return true, nil
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
 func sanitizeEvidenceID(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -602,11 +631,11 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		//Why: Always inspect HEAD when it exists (independent of staged/worktree layers)
 		// so an untracked scratch file or unrelated non-public edit cannot bypass
 		// HEAD's Docs-Reviewed trailer and doc-glob checks.
-		headCheckArgs := append(append([]string{}, security.SafeGitArgs(false)...), "rev-parse", "--verify", "--quiet", "HEAD")
-		headCheck := exec.CommandContext(ctx, "git", headCheckArgs...)
-		headCheck.Dir = resolvedDir
-		headCheck.Env = cmdEnv
-		if headCheck.Run() == nil {
+		hasHead, headCheckErr := gitHasHeadStrict(ctx, repoRoot, resolvedDir, cmdEnv)
+		if headCheckErr != nil {
+			return "", "", fmt.Errorf("probe HEAD for docs check: %w", headCheckErr)
+		}
+		if hasHead {
 			//Why: Pass --root and -m to diff-tree so root commits and merge commits
 			// still enumerate their changed files instead of returning an empty list.
 			headFilesRaw, headErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff-tree", "--root", "-m", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"})
