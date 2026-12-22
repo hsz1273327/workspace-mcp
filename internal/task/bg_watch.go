@@ -214,6 +214,80 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		bt.mu.Unlock()
 		pin.Close()
 	}()
+
+	waitDone := startBGProcessWaiter(bt, safePostReapKill)
+	waitErr, timedOut := m.quiesceBGProcess(taskCtx, bt, waitDone)
+
+	now := time.Now()
+	exitCode := procutil.ExtractExitCode(bt.cmd, waitErr)
+
+	bt.mu.Lock()
+	wasKilled := bt.killRequested
+	logPath := bt.info.LogPath
+	bt.mu.Unlock()
+
+	finalStatus := classifyBGTerminalStatus(waitErr, exitCode, wasKilled, timedOut)
+	outputTail, trustedSessionID, renderedSummary := finalizeBGTaskSummary(bt, logPath)
+
+	// Run completion hooks (e.g. clone cleanup, review lock release, write-policy
+	// rollback) BEFORE publishing terminal status and closing doneCh so callers
+	// observing terminal status via WaitBG/KillBG/ListBG never race with cleanup.
+	if bt.onComplete != nil {
+		bt.onComplete(finalStatus)
+	}
+	closeResources()
+	if logErr := bt.buf.LogWriteErr(); logErr != nil {
+		slog.Warn("background task log persistence failed",
+			"task_id", bt.info.ID,
+			"log_path", logPath,
+			"error", logErr,
+		)
+	}
+
+	bt.mu.Lock()
+	bt.info.ExitCode = exitCode
+	bt.info.FinishedAt = &now
+	bt.info.Status = finalStatus
+	if trustedSessionID != "" {
+		bt.info.SessionID = trustedSessionID
+	}
+	if renderedSummary != "" {
+		bt.renderedSummary = renderedSummary
+	}
+	snap := bt.info
+	bt.mu.Unlock()
+
+	// Prune finished tasks before closing doneCh so callers waking from WaitBG
+	// always observe the retention limit deterministically.
+	m.mu.Lock()
+	m.pruneFinishedLocked()
+	m.mu.Unlock()
+
+	duration := now.Sub(snap.StartedAt)
+	//Why: Evaluate policy and enqueue dispatchNotification (which increments m.notifyWG)
+	// BEFORE closing bt.doneCh so WaitBG/Drain callers observing task completion never
+	// race m.notifyWG.Wait() against a concurrent m.notifyWG.Add(1).
+	m.notifyBGTaskCompletion(snap, bt, now, duration, outputTail)
+
+	close(bt.doneCh)
+	if m.router != nil {
+		m.router.TouchDevContainerIfTracked(bt.repoRoot)
+	}
+
+	slog.Debug("background task finished",
+		"task_id", snap.ID,
+		"project", snap.Project,
+		"runtime_mode", snap.RuntimeMode,
+		"repo_root", bt.repoRoot,
+		"work_dir", snap.WorkDir,
+		"status", snap.Status,
+		"exit_code", snap.ExitCode,
+		"timed_out", timedOut,
+		"duration_ms", duration.Milliseconds(),
+	)
+}
+
+func startBGProcessWaiter(bt *bgTask, safePostReapKill bool) <-chan error {
 	var onReapedOnce sync.Once
 	fireOnReaped := func() {
 		bt.mu.Lock()
@@ -269,9 +343,10 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		fireOnReaped()
 		waitDone <- err
 	}()
+	return waitDone
+}
 
-	var waitErr error
-	timedOut := false
+func (m *Manager) quiesceBGProcess(taskCtx context.Context, bt *bgTask, waitDone <-chan error) (waitErr error, timedOut bool) {
 	cleanedUp := false
 	select {
 	case waitErr = <-waitDone:
@@ -319,107 +394,68 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 		// background tasks on cancel, timeout, or normal exit.
 		procutil.KillTaggedProcesses(taskRunIDEnv, bt.execID, syscall.SIGKILL)
 	}
+	return waitErr, timedOut
+}
 
-	now := time.Now()
-	exitCode := procutil.ExtractExitCode(bt.cmd, waitErr)
-
-	bt.mu.Lock()
-	wasKilled := bt.killRequested
-	logPath := bt.info.LogPath
-	bt.mu.Unlock()
-
-	var finalStatus BGStatus
+func classifyBGTerminalStatus(waitErr error, exitCode int, wasKilled, timedOut bool) BGStatus {
 	switch {
 	case waitErr == nil || (errors.Is(waitErr, exec.ErrWaitDelay) && exitCode == 0):
-		finalStatus = BGStatusCompleted
+		return BGStatusCompleted
 	case wasKilled:
-		finalStatus = BGStatusKilled
+		return BGStatusKilled
 	case timedOut:
-		finalStatus = BGStatusTimedOut
+		return BGStatusTimedOut
 	default:
-		finalStatus = BGStatusFailed
+		return BGStatusFailed
 	}
+}
 
+func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessionID, renderedSummary string) {
 	if bt.flushFn != nil {
 		bt.flushFn()
 		bt.flushFn = nil
 	}
 	bt.buf.Flush()
 
-	outputTail := string(bt.buf.Tail(notifyTailBytes))
-	var trustedSessionID string
-	var renderedSummary string
-	if bt.formatSummary != nil {
-		rawOut := bt.buf.Bytes()
-		if bt.buf.Truncated() && logPath != "" {
-			if head := readLogHeader(logPath, 4096); len(head) > 0 {
-				combined := make([]byte, 0, len(head)+1+len(rawOut))
-				combined = append(combined, head...)
-				combined = append(combined, '\n')
-				combined = append(combined, rawOut...)
-				rawOut = combined
-			}
-		}
-		summary := strings.TrimSpace(bt.formatSummary(rawOut))
-		//Why: formatSummary parses structured JSONL (which can unescape \u0026, \", \\)
-		// and reconstruct secrets that bypassed raw-stream redaction; re-apply the composed
-		// redactor before caching, appending to bt.buf/logFile, or emitting notifications.
-		if summary != "" && bt.redactFn != nil {
-			summary = strings.TrimSpace(bt.redactFn(summary))
-		}
-		if summary != "" {
-			trustedSessionID = extractTrustedSummarySessionID(summary)
-			//Why: When formatSummary only wrapped non-JSONL crash output as raw fallback
-			// text, skip caching renderedSummary and avoid appending a duplicate synthetic
-			// wrapper into bt.buf/logFile so total_bytes and tail_bytes reflect clean task output.
-			if !isRawFallbackSummary(summary, rawOut) {
-				renderedSummary = summary
-				// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
-				_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
-				bt.buf.Flush()
-			}
-			outputTail = truncateUTF8(summary, notifyTailBytes)
+	outputTail = string(bt.buf.Tail(notifyTailBytes))
+	if bt.formatSummary == nil {
+		return outputTail, "", ""
+	}
+
+	rawOut := bt.buf.Bytes()
+	if bt.buf.Truncated() && logPath != "" {
+		if head := readLogHeader(logPath, 4096); len(head) > 0 {
+			combined := make([]byte, 0, len(head)+1+len(rawOut))
+			combined = append(combined, head...)
+			combined = append(combined, '\n')
+			combined = append(combined, rawOut...)
+			rawOut = combined
 		}
 	}
-
-	// Run completion hooks (e.g. clone cleanup, review lock release, write-policy
-	// rollback) BEFORE publishing terminal status and closing doneCh so callers
-	// observing terminal status via WaitBG/KillBG/ListBG never race with cleanup.
-	if bt.onComplete != nil {
-		bt.onComplete(finalStatus)
+	summary := strings.TrimSpace(bt.formatSummary(rawOut))
+	//Why: formatSummary parses structured JSONL (which can unescape \u0026, \", \\)
+	// and reconstruct secrets that bypassed raw-stream redaction; re-apply the composed
+	// redactor before caching, appending to bt.buf/logFile, or emitting notifications.
+	if summary != "" && bt.redactFn != nil {
+		summary = strings.TrimSpace(bt.redactFn(summary))
 	}
-	closeResources()
-	if logErr := bt.buf.LogWriteErr(); logErr != nil {
-		slog.Warn("background task log persistence failed",
-			"task_id", bt.info.ID,
-			"log_path", logPath,
-			"error", logErr,
-		)
+	if summary != "" {
+		trustedSessionID = extractTrustedSummarySessionID(summary)
+		//Why: When formatSummary only wrapped non-JSONL crash output as raw fallback
+		// text, skip caching renderedSummary and avoid appending a duplicate synthetic
+		// wrapper into bt.buf/logFile so total_bytes and tail_bytes reflect clean task output.
+		if !isRawFallbackSummary(summary, rawOut) {
+			renderedSummary = summary
+			// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
+			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
+			bt.buf.Flush()
+		}
+		outputTail = truncateUTF8(summary, notifyTailBytes)
 	}
+	return outputTail, trustedSessionID, renderedSummary
+}
 
-	bt.mu.Lock()
-	bt.info.ExitCode = exitCode
-	bt.info.FinishedAt = &now
-	bt.info.Status = finalStatus
-	if trustedSessionID != "" {
-		bt.info.SessionID = trustedSessionID
-	}
-	if renderedSummary != "" {
-		bt.renderedSummary = renderedSummary
-	}
-	snap := bt.info
-	bt.mu.Unlock()
-
-	// Prune finished tasks before closing doneCh so callers waking from WaitBG
-	// always observe the retention limit deterministically.
-	m.mu.Lock()
-	m.pruneFinishedLocked()
-	m.mu.Unlock()
-
-	duration := now.Sub(snap.StartedAt)
-	//Why: Evaluate policy and enqueue dispatchNotification (which increments m.notifyWG)
-	// BEFORE closing bt.doneCh so WaitBG/Drain callers observing task completion never
-	// race m.notifyWG.Wait() against a concurrent m.notifyWG.Add(1).
+func (m *Manager) notifyBGTaskCompletion(snap BGTaskInfo, bt *bgTask, now time.Time, duration time.Duration, outputTail string) {
 	if m.notifyPolicy.shouldNotify(snap.Kind, duration, bt.notifyOverride) {
 		m.dispatchNotification(notify.TaskCompletionEvent{
 			TaskID:     snap.ID,
@@ -434,28 +470,11 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 			LogPath:    snap.LogPath,
 			OutputTail: outputTail,
 		})
-	} else {
-		slog.Debug("suppressed background task notification by policy",
-			"task_id", snap.ID,
-			"kind", snap.Kind,
-			"duration_ms", duration.Milliseconds(),
-		)
+		return
 	}
-
-	close(bt.doneCh)
-	if m.router != nil {
-		m.router.TouchDevContainerIfTracked(bt.repoRoot)
-	}
-
-	slog.Debug("background task finished",
+	slog.Debug("suppressed background task notification by policy",
 		"task_id", snap.ID,
-		"project", snap.Project,
-		"runtime_mode", snap.RuntimeMode,
-		"repo_root", bt.repoRoot,
-		"work_dir", snap.WorkDir,
-		"status", snap.Status,
-		"exit_code", snap.ExitCode,
-		"timed_out", timedOut,
+		"kind", snap.Kind,
 		"duration_ms", duration.Milliseconds(),
 	)
 }

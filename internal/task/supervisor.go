@@ -92,29 +92,13 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	execID := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
 	repoRoot := strings.TrimSpace(spec.RepoRoot)
 
-	var (
-		commitBG  func(id string, bt *bgTask) error
-		releaseBG func()
-		err       error
-	)
-	if spec.Reserve != nil {
-		commitBG, releaseBG, err = spec.Reserve(id)
-	} else {
-		commitBG, releaseBG, err = m.reserveBGSlot(id, repoRoot, spec.ReadOnly, spec.ExtraCheckLocked)
-	}
+	commitBG, releaseBG, err := m.reserveBGSlotForSpec(spec, id, repoRoot)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseBG()
 
-	defTimeout := spec.DefaultTimeout
-	if defTimeout <= 0 {
-		defTimeout = m.limits.DefaultBGTimeout
-	}
-	if defTimeout <= 0 {
-		defTimeout = 30 * time.Minute
-	}
-	effTimeout := clampTimeout(spec.Timeout, defTimeout, m.limits.MaxBGTimeout)
+	effTimeout := m.resolveBGTimeout(spec.Timeout, spec.DefaultTimeout)
 	taskCtx, cancel := context.WithTimeout(m.baseContext(), effTimeout)
 	taskCtx = context.WithValue(taskCtx, externalBGTaskIDContextKey{}, id)
 
@@ -125,47 +109,12 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	}
 	if prep == nil || prep.Cmd == nil {
 		cancel()
-		if prep != nil {
-			if prep.CustomCancel != nil {
-				prep.CustomCancel()
-			}
-			if prep.TempDir != "" {
-				_ = os.RemoveAll(prep.TempDir)
-			}
-			if prep.CleanupPreStart != nil {
-				prep.CleanupPreStart()
-			}
-			if prep.OnComplete != nil {
-				prep.OnComplete(BGStatusFailed)
-			}
-		}
+		cleanupNilPreparedCmd(prep)
 		return nil, errors.New("background task prepare returned nil command")
 	}
 
 	cmd := prep.Cmd
-	customCancel := prep.CustomCancel
-	if customCancel != nil {
-		//Why: Wrap customCancel in sync.Once so cancellation, kill, cleanupOnFailure,
-		// abortUnregisteredBGTask, and post-exit quiesce paths can never invoke a caller's
-		// cancel callback more than once even if it is not self-idempotent.
-		rawCancel := customCancel
-		var cancelOnce sync.Once
-		customCancel = func() { cancelOnce.Do(rawCancel) }
-	}
-	cleanupPreStart := prep.CleanupPreStart
-	if cleanupPreStart != nil {
-		rawCleanup := cleanupPreStart
-		var cleanupOnce sync.Once
-		cleanupPreStart = func() { cleanupOnce.Do(rawCleanup) }
-	}
-	onComplete := prep.OnComplete
-	if onComplete != nil {
-		//Why: Wrap OnComplete in sync.Once so pre-Start failure, commitBG abort, and
-		// watchBGTask completion can never invoke caller completion hooks twice.
-		rawOnComplete := onComplete
-		var completeOnce sync.Once
-		onComplete = func(status BGStatus) { completeOnce.Do(func() { rawOnComplete(status) }) }
-	}
+	customCancel, cleanupPreStart, onComplete := wrapBGPreparedHooks(prep)
 
 	var (
 		logFile   *os.File
@@ -213,6 +162,130 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		logPath = lp
 	}
 
+	buf, redacting, redactFn := m.configureBGCommandIO(cmd, prep, customCancel, logFile)
+
+	if preStatus, preErr := m.checkBGPreStartGate(taskCtx); preErr != nil {
+		cleanupOnFailure(preStatus)
+		return nil, preErr
+	}
+
+	rtMode := prep.RuntimeMode
+	if rtMode == "" {
+		rtMode = runtime.ModeDirect
+	}
+	if rtMode == runtime.ModeDirect {
+		attachDirectTaskRunTag(cmd, execID)
+	}
+
+	if err := cmd.Start(); err != nil {
+		cleanupOnFailure(m.classifyPreStartFailureStatus(taskCtx))
+		if prep.OnStartError != nil {
+			return nil, prep.OnStartError(cmd, err)
+		}
+		return nil, fmt.Errorf("start background command: %w", err)
+	}
+
+	bt := buildLaunchedBGTask(spec, prep, bgTaskLaunchArtifacts{
+		id:              id,
+		execID:          execID,
+		repoRoot:        repoRoot,
+		logPath:         logPath,
+		rtMode:          rtMode,
+		cmd:             cmd,
+		cancel:          cancel,
+		customCancel:    customCancel,
+		cleanupPreStart: cleanupPreStart,
+		onComplete:      onComplete,
+		buf:             buf,
+		logFile:         logFile,
+		redacting:       redacting,
+		redactFn:        redactFn,
+	})
+
+	handedOff = true
+	if err := commitBG(id, bt); err != nil {
+		return nil, err
+	}
+
+	snap := bt.snapshot()
+	if spec.OnStarted != nil {
+		spec.OnStarted(snap)
+	} else {
+		slog.Debug("started background task",
+			"task_id", id,
+			"kind", spec.Kind,
+			"project", spec.Project,
+			"runtime_mode", rtMode,
+			"work_dir", spec.WorkDir,
+		)
+	}
+
+	go m.watchBGTask(taskCtx, bt)
+
+	return &snap, nil
+}
+
+func (m *Manager) reserveBGSlotForSpec(spec bgLaunchSpec, id, repoRoot string) (commit func(id string, bt *bgTask) error, release func(), err error) {
+	if spec.Reserve != nil {
+		return spec.Reserve(id)
+	}
+	return m.reserveBGSlot(id, repoRoot, spec.ReadOnly, spec.ExtraCheckLocked)
+}
+
+func (m *Manager) resolveBGTimeout(timeout, defaultOverride time.Duration) time.Duration {
+	defTimeout := defaultOverride
+	if defTimeout <= 0 {
+		defTimeout = m.limits.DefaultBGTimeout
+	}
+	if defTimeout <= 0 {
+		defTimeout = 30 * time.Minute
+	}
+	return clampTimeout(timeout, defTimeout, m.limits.MaxBGTimeout)
+}
+
+func cleanupNilPreparedCmd(prep *bgPreparedCmd) {
+	if prep == nil {
+		return
+	}
+	if prep.CustomCancel != nil {
+		prep.CustomCancel()
+	}
+	if prep.TempDir != "" {
+		_ = os.RemoveAll(prep.TempDir)
+	}
+	if prep.CleanupPreStart != nil {
+		prep.CleanupPreStart()
+	}
+	if prep.OnComplete != nil {
+		prep.OnComplete(BGStatusFailed)
+	}
+}
+
+func wrapBGPreparedHooks(prep *bgPreparedCmd) (customCancel func(), cleanupPreStart func(), onComplete func(BGStatus)) {
+	if prep.CustomCancel != nil {
+		//Why: Wrap customCancel in sync.Once so cancellation, kill, cleanupOnFailure,
+		// abortUnregisteredBGTask, and post-exit quiesce paths can never invoke a caller's
+		// cancel callback more than once even if it is not self-idempotent.
+		rawCancel := prep.CustomCancel
+		var cancelOnce sync.Once
+		customCancel = func() { cancelOnce.Do(rawCancel) }
+	}
+	if prep.CleanupPreStart != nil {
+		rawCleanup := prep.CleanupPreStart
+		var cleanupOnce sync.Once
+		cleanupPreStart = func() { cleanupOnce.Do(rawCleanup) }
+	}
+	if prep.OnComplete != nil {
+		//Why: Wrap OnComplete in sync.Once so pre-Start failure, commitBG abort, and
+		// watchBGTask completion can never invoke caller completion hooks twice.
+		rawOnComplete := prep.OnComplete
+		var completeOnce sync.Once
+		onComplete = func(status BGStatus) { completeOnce.Do(func() { rawOnComplete(status) }) }
+	}
+	return customCancel, cleanupPreStart, onComplete
+}
+
+func (m *Manager) configureBGCommandIO(cmd *exec.Cmd, prep *bgPreparedCmd, customCancel func(), logFile *os.File) (*lockedBuffer, *redactingWriter, func([]byte) []byte) {
 	hadCancel := cmd.Cancel != nil
 	procutil.ConfigureManagedProcessGroup(cmd)
 	//Why: ConfigureManagedProcessGroup clears cmd.Cancel so Go's default leader-only
@@ -247,51 +320,53 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		cmd.Stdout = buf
 		cmd.Stderr = buf
 	}
+	return buf, redacting, redactFn
+}
 
-	//Why: Re-check both shuttingDown and taskCtx.Err() immediately before cmd.Start() so
-	// shutdown races or pre-Start cancellations never launch a new child process across
-	// any of the five background launchers.
-	// Snapshot both states before cleanupOnFailure invokes cancel() so a pre-Start timeout
-	// is accurately reported as BGStatusTimedOut rather than BGStatusKilled.
-	wasShuttingDown := m.isShuttingDown()
-	ctxErr := taskCtx.Err()
-	if wasShuttingDown {
-		cleanupOnFailure(BGStatusKilled)
-		return nil, errors.New("task manager is shutting down")
+// checkBGPreStartGate re-checks both shuttingDown and taskCtx.Err() immediately before
+// cmd.Start() so shutdown races or pre-Start cancellations never launch a new child process.
+// Snapshot both states before cleanupOnFailure invokes cancel() so a pre-Start timeout
+// is accurately reported as BGStatusTimedOut rather than BGStatusKilled.
+func (m *Manager) checkBGPreStartGate(taskCtx context.Context) (BGStatus, error) {
+	if m.isShuttingDown() {
+		return BGStatusKilled, errors.New("task manager is shutting down")
 	}
-	if ctxErr != nil {
+	if ctxErr := taskCtx.Err(); ctxErr != nil {
 		status := BGStatusKilled
 		if errors.Is(ctxErr, context.DeadlineExceeded) {
 			status = BGStatusTimedOut
 		}
-		cleanupOnFailure(status)
-		return nil, ctxErr
+		return status, ctxErr
 	}
+	return "", nil
+}
 
-	rtMode := prep.RuntimeMode
-	if rtMode == "" {
-		rtMode = runtime.ModeDirect
-	}
-	if rtMode == runtime.ModeDirect {
-		attachDirectTaskRunTag(cmd, execID)
-	}
+type bgTaskLaunchArtifacts struct {
+	id              string
+	execID          string
+	repoRoot        string
+	logPath         string
+	rtMode          runtime.Mode
+	cmd             *exec.Cmd
+	cancel          context.CancelFunc
+	customCancel    func()
+	cleanupPreStart func()
+	onComplete      func(BGStatus)
+	buf             *lockedBuffer
+	logFile         *os.File
+	redacting       *redactingWriter
+	redactFn        func([]byte) []byte
+}
 
-	if err := cmd.Start(); err != nil {
-		cleanupOnFailure(m.classifyPreStartFailureStatus(taskCtx))
-		if prep.OnStartError != nil {
-			return nil, prep.OnStartError(cmd, err)
-		}
-		return nil, fmt.Errorf("start background command: %w", err)
-	}
-
+func buildLaunchedBGTask(spec bgLaunchSpec, prep *bgPreparedCmd, a bgTaskLaunchArtifacts) *bgTask {
 	//Why: Run CleanupPreStart (such as DevContainer override temp config cleanup) BEFORE
 	// prevOnComplete (which releases activeLifecycle / repo locks), so concurrent same-repo
 	// operations can never observe leftover temp artifacts after lock release.
-	finalOnComplete := onComplete
-	if cleanupPreStart != nil {
+	finalOnComplete := a.onComplete
+	if a.cleanupPreStart != nil {
 		prevOnComplete := finalOnComplete
 		finalOnComplete = func(status BGStatus) {
-			cleanupPreStart()
+			a.cleanupPreStart()
 			if prevOnComplete != nil {
 				prevOnComplete(status)
 			}
@@ -299,33 +374,33 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	}
 
 	var summaryRedactFn func(string) string
-	if redactFn != nil {
+	if a.redactFn != nil {
 		summaryRedactFn = func(s string) string {
-			return string(redactFn([]byte(s)))
+			return string(a.redactFn([]byte(s)))
 		}
 	}
 	bt := &bgTask{
 		info: BGTaskInfo{
-			ID:          id,
+			ID:          a.id,
 			Kind:        spec.Kind,
 			Project:     spec.Project,
 			WorkDir:     spec.WorkDir,
 			Command:     spec.CommandLabel,
 			Status:      BGStatusRunning,
 			StartedAt:   time.Now(),
-			LogPath:     logPath,
-			RuntimeMode: rtMode,
+			LogPath:     a.logPath,
+			RuntimeMode: a.rtMode,
 		},
-		repoRoot:       repoRoot,
-		execID:         execID,
-		cmd:            cmd,
+		repoRoot:       a.repoRoot,
+		execID:         a.execID,
+		cmd:            a.cmd,
 		readOnly:       spec.ReadOnly,
-		cancel:         cancel,
-		customCancel:   customCancel,
+		cancel:         a.cancel,
+		customCancel:   a.customCancel,
 		formatSummary:  prep.FormatSummary,
 		redactFn:       summaryRedactFn,
-		buf:            buf,
-		logFile:        logFile,
+		buf:            a.buf,
+		logFile:        a.logFile,
 		tempDir:        prep.TempDir,
 		doneCh:         make(chan struct{}),
 		beforeReap:     prep.BeforeReap,
@@ -333,31 +408,10 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		onComplete:     finalOnComplete,
 		notifyOverride: cloneBoolPtr(spec.NotifyOverride),
 	}
-	if redacting != nil {
-		bt.flushFn = func() { _ = redacting.Flush() }
+	if a.redacting != nil {
+		bt.flushFn = func() { _ = a.redacting.Flush() }
 	}
-
-	handedOff = true
-	if err := commitBG(id, bt); err != nil {
-		return nil, err
-	}
-
-	snap := bt.snapshot()
-	if spec.OnStarted != nil {
-		spec.OnStarted(snap)
-	} else {
-		slog.Debug("started background task",
-			"task_id", id,
-			"kind", spec.Kind,
-			"project", spec.Project,
-			"runtime_mode", rtMode,
-			"work_dir", spec.WorkDir,
-		)
-	}
-
-	go m.watchBGTask(taskCtx, bt)
-
-	return &snap, nil
+	return bt
 }
 
 // classifyPreStartFailureStatus maps a post-Prepare / pre-Start failure (such as log

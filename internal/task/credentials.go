@@ -79,89 +79,8 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 		allowedHosts: newCloneHostSet(false),
 	}
 
-	globalSSHKey := strings.TrimSpace(cfg.Git.SSHKeyPath)
-	globalKnownHosts := strings.TrimSpace(cfg.Git.SSHKnownHostsPath)
-	globalStrictMode := strings.ToLower(strings.TrimSpace(cfg.Git.SSHStrictHostKeyChecking))
-	if globalSSHKey != "" {
-		if err := verifyReadableFile(globalSSHKey, "credentials.git.ssh_key_path"); err != nil {
-			return nil, err
-		}
-		if globalKnownHosts != "" {
-			if err := verifyReadableFile(globalKnownHosts, "credentials.git.ssh_known_hosts_path"); err != nil {
-				return nil, err
-			}
-		}
-		cc.gitSSHCmd = buildGitSSHCmd(globalSSHKey, globalKnownHosts, globalStrictMode)
-	}
-	if cc.gitUserName != "" || cc.gitUserEmail != "" || cc.gitSSHCmd != "" {
-		cc.isolateGit = true
-	}
-
-	if len(cfg.Git.Hosts) > 0 {
-		rawHosts := make([]string, 0, len(cfg.Git.Hosts))
-		for h := range cfg.Git.Hosts {
-			rawHosts = append(rawHosts, h)
-		}
-		sort.Strings(rawHosts)
-
-		cc.gitHostProfiles = make(map[string]resolvedGitProfile, len(rawHosts))
-		for _, rawHost := range rawHosts {
-			normHost := strings.ToLower(strings.TrimSpace(rawHost))
-			if normHost == "" {
-				return nil, fmt.Errorf("credentials.git.hosts contains empty host key")
-			}
-			if _, dup := cc.gitHostProfiles[normHost]; dup {
-				return nil, fmt.Errorf("duplicate credentials.git.hosts key %q after case-insensitive normalization", rawHost)
-			}
-			hc := cfg.Git.Hosts[rawHost]
-			uName := firstNonEmptyStr(hc.UserName, cc.gitUserName)
-			uEmail := firstNonEmptyStr(hc.UserEmail, cc.gitUserEmail)
-			keyPath := firstNonEmptyStr(hc.SSHKeyPath, globalSSHKey)
-			knownHosts := firstNonEmptyStr(hc.SSHKnownHostsPath, globalKnownHosts)
-			strictMode := strings.ToLower(firstNonEmptyStr(hc.SSHStrictHostKeyChecking, globalStrictMode))
-
-			if keyPath != "" {
-				if strings.TrimSpace(hc.SSHKeyPath) != "" {
-					if err := verifyReadableFile(keyPath, fmt.Sprintf("credentials.git.hosts[%q].ssh_key_path", rawHost)); err != nil {
-						return nil, err
-					}
-				}
-				if strings.TrimSpace(hc.SSHKnownHostsPath) != "" {
-					if err := verifyReadableFile(knownHosts, fmt.Sprintf("credentials.git.hosts[%q].ssh_known_hosts_path", rawHost)); err != nil {
-						return nil, err
-					}
-				}
-			}
-			sshCmd := buildGitSSHCmd(keyPath, knownHosts, strictMode)
-			cc.gitHostProfiles[normHost] = resolvedGitProfile{
-				userName:   uName,
-				userEmail:  uEmail,
-				sshCmd:     sshCmd,
-				isolateGit: uName != "" || uEmail != "" || sshCmd != "",
-			}
-		}
-	}
-
-	for hostKey := range cfg.Git.Hosts {
-		cc.addAllowedHost(hostKey)
-	}
-	for _, rawInsecure := range cfg.Git.InsecureURLs {
-		trimmed := strings.TrimSpace(rawInsecure)
-		if trimmed == "" {
-			continue
-		}
-		normalizedURL := trimmed
-		if !strings.Contains(normalizedURL, "://") {
-			normalizedURL = "https://" + normalizedURL
-		}
-		if parsed, err := url.Parse(normalizedURL); err == nil && parsed.Host != "" {
-			host := strings.ToLower(parsed.Host)
-			cc.insecureGitURLs = append(cc.insecureGitURLs, strings.TrimRight(normalizedURL, "/"))
-			if !containsString(cc.insecureHosts, host) {
-				cc.insecureHosts = append(cc.insecureHosts, host)
-			}
-			cc.addAllowedHost(host)
-		}
+	if err := cc.configureGitCredentials(cfg.Git); err != nil {
+		return nil, err
 	}
 
 	secretSet := map[string]struct{}{}
@@ -177,101 +96,11 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 
 	httpsByHost := map[string]gitHTTPSCred{}
 
-	// GitHub credentials
-	if tokenEnv := strings.TrimSpace(cfg.GitHub.TokenEnv); tokenEnv != "" {
-		tok := strings.TrimSpace(os.Getenv(tokenEnv))
-		if tok == "" {
-			return nil, fmt.Errorf("credentials.github.token_env %q is not set or empty", tokenEnv)
-		}
-		ghHost := strings.ToLower(strings.TrimSpace(cfg.GitHub.Host))
-		if ghHost == "" {
-			ghHost = "github.com"
-		}
-		cc.ghConfigured = true
-		cc.ghHost = ghHost
-		cc.ghToken = tok
-		cc.addAllowedHost(ghHost)
-		addSecret(tok)
-		httpsByHost[ghHost] = gitHTTPSCred{
-			host:  ghHost,
-			user:  "x-access-token",
-			token: tok,
-		}
+	if err := cc.configureGitHubCredentials(cfg.GitHub, addSecret, httpsByHost); err != nil {
+		return nil, err
 	}
-
-	// Gitea credentials (sorted by login name for determinism)
-	var giteaLogins []resolvedGiteaLogin
-	if len(cfg.Gitea) > 0 {
-		names := make([]string, 0, len(cfg.Gitea))
-		for rawName := range cfg.Gitea {
-			names = append(names, rawName)
-		}
-		sort.Strings(names)
-
-		hasDefault := false
-		for _, rawName := range names {
-			entry := cfg.Gitea[rawName]
-			name := strings.TrimSpace(rawName)
-			tokenEnv := strings.TrimSpace(entry.TokenEnv)
-			tok := strings.TrimSpace(os.Getenv(tokenEnv))
-			if tok == "" {
-				return nil, fmt.Errorf("credentials.gitea[%q].token_env %q is not set or empty", name, tokenEnv)
-			}
-			parsedURL, err := url.Parse(strings.TrimSpace(entry.URL))
-			if err != nil || strings.TrimSpace(parsedURL.Host) == "" {
-				return nil, fmt.Errorf("credentials.gitea[%q].url %q is invalid", name, entry.URL)
-			}
-			normHost := normalizeHTTPSHost(parsedURL)
-			sshHost := strings.ToLower(parsedURL.Hostname())
-			user := strings.TrimSpace(entry.User)
-			if entry.Default {
-				hasDefault = true
-			}
-			giteaLogins = append(giteaLogins, resolvedGiteaLogin{
-				name:     name,
-				rawURL:   strings.TrimRight(strings.TrimSpace(entry.URL), "/"),
-				host:     normHost,
-				sshHost:  sshHost,
-				user:     user,
-				token:    tok,
-				isDef:    entry.Default,
-				insecure: entry.Insecure,
-			})
-			addSecret(tok)
-		}
-		if !hasDefault && len(giteaLogins) > 0 {
-			giteaLogins[0].isDef = true
-		}
-		seenInsecure := map[string]struct{}{}
-		for _, login := range giteaLogins {
-			credUser := login.user
-			if credUser == "" {
-				credUser = "oauth2"
-			}
-			if _, exists := httpsByHost[login.host]; !exists || login.isDef {
-				httpsByHost[login.host] = gitHTTPSCred{
-					host:  login.host,
-					user:  credUser,
-					token: login.token,
-				}
-			}
-			cc.addAllowedHost(login.host)
-			cc.addAllowedHost(login.sshHost)
-			if login.insecure {
-				if _, seen := seenInsecure[login.rawURL]; !seen {
-					seenInsecure[login.rawURL] = struct{}{}
-					cc.insecureGitURLs = append(cc.insecureGitURLs, login.rawURL)
-				}
-				if login.host != "" && !containsString(cc.insecureHosts, login.host) {
-					cc.insecureHosts = append(cc.insecureHosts, login.host)
-				}
-				if login.sshHost != "" && !containsString(cc.insecureHosts, login.sshHost) {
-					cc.insecureHosts = append(cc.insecureHosts, login.sshHost)
-				}
-			}
-		}
-		cc.teaConfigured = true
-		cc.giteaLogins = giteaLogins
+	if err := cc.configureGiteaCredentials(cfg.Gitea, addSecret, httpsByHost); err != nil {
+		return nil, err
 	}
 
 	if len(httpsByHost) > 0 {
@@ -301,53 +130,254 @@ func NewControlCredentials(cfg config.CredentialsConfig) (*ControlCredentials, e
 		return cc.secrets[i] < cc.secrets[j]
 	})
 
-	// Materialize private runtime directory only when gh, tea, or git HTTPS askpass needs disk files.
-	if cc.ghConfigured || cc.teaConfigured || len(cc.httpsCreds) > 0 {
-		rtDir, err := os.MkdirTemp("", "workspace-mcp-cred-*")
-		if err != nil {
-			return nil, fmt.Errorf("create runtime credentials dir: %w", err)
-		}
-		if err := os.Chmod(rtDir, 0o700); err != nil {
-			_ = os.RemoveAll(rtDir)
-			return nil, fmt.Errorf("chmod runtime credentials dir: %w", err)
-		}
-		cc.runtimeDir = rtDir
-
-		if cc.ghConfigured {
-			ghDir := filepath.Join(rtDir, "gh")
-			if err := os.MkdirAll(ghDir, 0o700); err != nil {
-				cc.Close()
-				return nil, fmt.Errorf("create isolated gh config dir: %w", err)
-			}
-			cc.ghConfigDir = ghDir
-		}
-
-		if cc.teaConfigured {
-			xdgDir := filepath.Join(rtDir, "xdg")
-			teaDir := filepath.Join(xdgDir, "tea")
-			if err := os.MkdirAll(teaDir, 0o700); err != nil {
-				cc.Close()
-				return nil, fmt.Errorf("create isolated tea config dir: %w", err)
-			}
-			teaCfgPath := filepath.Join(teaDir, "config.yml")
-			if err := os.WriteFile(teaCfgPath, []byte(renderTeaConfigYAML(giteaLogins)), 0o600); err != nil {
-				cc.Close()
-				return nil, fmt.Errorf("write isolated tea config: %w", err)
-			}
-			cc.teaXDGDir = xdgDir
-		}
-
-		if len(cc.httpsCreds) > 0 {
-			askpassPath := filepath.Join(rtDir, "git-askpass.sh")
-			if err := os.WriteFile(askpassPath, []byte(gitAskpassScript), 0o700); err != nil {
-				cc.Close()
-				return nil, fmt.Errorf("write git askpass helper: %w", err)
-			}
-			cc.askpassPath = askpassPath
-		}
+	if err := cc.materializeRuntimeFiles(); err != nil {
+		return nil, err
 	}
 
 	return cc, nil
+}
+
+func (c *ControlCredentials) configureGitCredentials(cfg config.GitCredentialsConfig) error {
+	globalSSHKey := strings.TrimSpace(cfg.SSHKeyPath)
+	globalKnownHosts := strings.TrimSpace(cfg.SSHKnownHostsPath)
+	globalStrictMode := strings.ToLower(strings.TrimSpace(cfg.SSHStrictHostKeyChecking))
+	if globalSSHKey != "" {
+		if err := verifyReadableFile(globalSSHKey, "credentials.git.ssh_key_path"); err != nil {
+			return err
+		}
+		if globalKnownHosts != "" {
+			if err := verifyReadableFile(globalKnownHosts, "credentials.git.ssh_known_hosts_path"); err != nil {
+				return err
+			}
+		}
+		c.gitSSHCmd = buildGitSSHCmd(globalSSHKey, globalKnownHosts, globalStrictMode)
+	}
+	if c.gitUserName != "" || c.gitUserEmail != "" || c.gitSSHCmd != "" {
+		c.isolateGit = true
+	}
+
+	if len(cfg.Hosts) > 0 {
+		rawHosts := make([]string, 0, len(cfg.Hosts))
+		for h := range cfg.Hosts {
+			rawHosts = append(rawHosts, h)
+		}
+		sort.Strings(rawHosts)
+
+		c.gitHostProfiles = make(map[string]resolvedGitProfile, len(rawHosts))
+		for _, rawHost := range rawHosts {
+			normHost := strings.ToLower(strings.TrimSpace(rawHost))
+			if normHost == "" {
+				return fmt.Errorf("credentials.git.hosts contains empty host key")
+			}
+			if _, dup := c.gitHostProfiles[normHost]; dup {
+				return fmt.Errorf("duplicate credentials.git.hosts key %q after case-insensitive normalization", rawHost)
+			}
+			hc := cfg.Hosts[rawHost]
+			uName := firstNonEmptyStr(hc.UserName, c.gitUserName)
+			uEmail := firstNonEmptyStr(hc.UserEmail, c.gitUserEmail)
+			keyPath := firstNonEmptyStr(hc.SSHKeyPath, globalSSHKey)
+			knownHosts := firstNonEmptyStr(hc.SSHKnownHostsPath, globalKnownHosts)
+			strictMode := strings.ToLower(firstNonEmptyStr(hc.SSHStrictHostKeyChecking, globalStrictMode))
+
+			if keyPath != "" {
+				if strings.TrimSpace(hc.SSHKeyPath) != "" {
+					if err := verifyReadableFile(keyPath, fmt.Sprintf("credentials.git.hosts[%q].ssh_key_path", rawHost)); err != nil {
+						return err
+					}
+				}
+				if strings.TrimSpace(hc.SSHKnownHostsPath) != "" {
+					if err := verifyReadableFile(knownHosts, fmt.Sprintf("credentials.git.hosts[%q].ssh_known_hosts_path", rawHost)); err != nil {
+						return err
+					}
+				}
+			}
+			sshCmd := buildGitSSHCmd(keyPath, knownHosts, strictMode)
+			c.gitHostProfiles[normHost] = resolvedGitProfile{
+				userName:   uName,
+				userEmail:  uEmail,
+				sshCmd:     sshCmd,
+				isolateGit: uName != "" || uEmail != "" || sshCmd != "",
+			}
+		}
+	}
+
+	for hostKey := range cfg.Hosts {
+		c.addAllowedHost(hostKey)
+	}
+	for _, rawInsecure := range cfg.InsecureURLs {
+		trimmed := strings.TrimSpace(rawInsecure)
+		if trimmed == "" {
+			continue
+		}
+		normalizedURL := trimmed
+		if !strings.Contains(normalizedURL, "://") {
+			normalizedURL = "https://" + normalizedURL
+		}
+		if parsed, err := url.Parse(normalizedURL); err == nil && parsed.Host != "" {
+			host := strings.ToLower(parsed.Host)
+			c.insecureGitURLs = append(c.insecureGitURLs, strings.TrimRight(normalizedURL, "/"))
+			if !containsString(c.insecureHosts, host) {
+				c.insecureHosts = append(c.insecureHosts, host)
+			}
+			c.addAllowedHost(host)
+		}
+	}
+	return nil
+}
+
+func (c *ControlCredentials) configureGitHubCredentials(cfg config.GitHubCredentialsConfig, addSecret func(string), httpsByHost map[string]gitHTTPSCred) error {
+	tokenEnv := strings.TrimSpace(cfg.TokenEnv)
+	if tokenEnv == "" {
+		return nil
+	}
+	tok := strings.TrimSpace(os.Getenv(tokenEnv))
+	if tok == "" {
+		return fmt.Errorf("credentials.github.token_env %q is not set or empty", tokenEnv)
+	}
+	ghHost := strings.ToLower(strings.TrimSpace(cfg.Host))
+	if ghHost == "" {
+		ghHost = "github.com"
+	}
+	c.ghConfigured = true
+	c.ghHost = ghHost
+	c.ghToken = tok
+	c.addAllowedHost(ghHost)
+	addSecret(tok)
+	httpsByHost[ghHost] = gitHTTPSCred{
+		host:  ghHost,
+		user:  "x-access-token",
+		token: tok,
+	}
+	return nil
+}
+
+func (c *ControlCredentials) configureGiteaCredentials(giteaCfg map[string]config.GiteaCredentialsConfig, addSecret func(string), httpsByHost map[string]gitHTTPSCred) error {
+	if len(giteaCfg) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(giteaCfg))
+	for rawName := range giteaCfg {
+		names = append(names, rawName)
+	}
+	sort.Strings(names)
+
+	var giteaLogins []resolvedGiteaLogin
+	hasDefault := false
+	for _, rawName := range names {
+		entry := giteaCfg[rawName]
+		name := strings.TrimSpace(rawName)
+		tokenEnv := strings.TrimSpace(entry.TokenEnv)
+		tok := strings.TrimSpace(os.Getenv(tokenEnv))
+		if tok == "" {
+			return fmt.Errorf("credentials.gitea[%q].token_env %q is not set or empty", name, tokenEnv)
+		}
+		parsedURL, err := url.Parse(strings.TrimSpace(entry.URL))
+		if err != nil || strings.TrimSpace(parsedURL.Host) == "" {
+			return fmt.Errorf("credentials.gitea[%q].url %q is invalid", name, entry.URL)
+		}
+		normHost := normalizeHTTPSHost(parsedURL)
+		sshHost := strings.ToLower(parsedURL.Hostname())
+		user := strings.TrimSpace(entry.User)
+		if entry.Default {
+			hasDefault = true
+		}
+		giteaLogins = append(giteaLogins, resolvedGiteaLogin{
+			name:     name,
+			rawURL:   strings.TrimRight(strings.TrimSpace(entry.URL), "/"),
+			host:     normHost,
+			sshHost:  sshHost,
+			user:     user,
+			token:    tok,
+			isDef:    entry.Default,
+			insecure: entry.Insecure,
+		})
+		addSecret(tok)
+	}
+	if !hasDefault && len(giteaLogins) > 0 {
+		giteaLogins[0].isDef = true
+	}
+	seenInsecure := map[string]struct{}{}
+	for _, login := range giteaLogins {
+		credUser := login.user
+		if credUser == "" {
+			credUser = "oauth2"
+		}
+		if _, exists := httpsByHost[login.host]; !exists || login.isDef {
+			httpsByHost[login.host] = gitHTTPSCred{
+				host:  login.host,
+				user:  credUser,
+				token: login.token,
+			}
+		}
+		c.addAllowedHost(login.host)
+		c.addAllowedHost(login.sshHost)
+		if login.insecure {
+			if _, seen := seenInsecure[login.rawURL]; !seen {
+				seenInsecure[login.rawURL] = struct{}{}
+				c.insecureGitURLs = append(c.insecureGitURLs, login.rawURL)
+			}
+			if login.host != "" && !containsString(c.insecureHosts, login.host) {
+				c.insecureHosts = append(c.insecureHosts, login.host)
+			}
+			if login.sshHost != "" && !containsString(c.insecureHosts, login.sshHost) {
+				c.insecureHosts = append(c.insecureHosts, login.sshHost)
+			}
+		}
+	}
+	c.teaConfigured = true
+	c.giteaLogins = giteaLogins
+	return nil
+}
+
+// materializeRuntimeFiles creates the private runtime directory only when gh, tea,
+// or git HTTPS askpass needs disk files.
+func (c *ControlCredentials) materializeRuntimeFiles() error {
+	if !c.ghConfigured && !c.teaConfigured && len(c.httpsCreds) == 0 {
+		return nil
+	}
+	rtDir, err := os.MkdirTemp("", "workspace-mcp-cred-*")
+	if err != nil {
+		return fmt.Errorf("create runtime credentials dir: %w", err)
+	}
+	if err := os.Chmod(rtDir, 0o700); err != nil {
+		_ = os.RemoveAll(rtDir)
+		return fmt.Errorf("chmod runtime credentials dir: %w", err)
+	}
+	c.runtimeDir = rtDir
+
+	if c.ghConfigured {
+		ghDir := filepath.Join(rtDir, "gh")
+		if err := os.MkdirAll(ghDir, 0o700); err != nil {
+			c.Close()
+			return fmt.Errorf("create isolated gh config dir: %w", err)
+		}
+		c.ghConfigDir = ghDir
+	}
+
+	if c.teaConfigured {
+		xdgDir := filepath.Join(rtDir, "xdg")
+		teaDir := filepath.Join(xdgDir, "tea")
+		if err := os.MkdirAll(teaDir, 0o700); err != nil {
+			c.Close()
+			return fmt.Errorf("create isolated tea config dir: %w", err)
+		}
+		teaCfgPath := filepath.Join(teaDir, "config.yml")
+		if err := os.WriteFile(teaCfgPath, []byte(renderTeaConfigYAML(c.giteaLogins)), 0o600); err != nil {
+			c.Close()
+			return fmt.Errorf("write isolated tea config: %w", err)
+		}
+		c.teaXDGDir = xdgDir
+	}
+
+	if len(c.httpsCreds) > 0 {
+		askpassPath := filepath.Join(rtDir, "git-askpass.sh")
+		if err := os.WriteFile(askpassPath, []byte(gitAskpassScript), 0o700); err != nil {
+			c.Close()
+			return fmt.Errorf("write git askpass helper: %w", err)
+		}
+		c.askpassPath = askpassPath
+	}
+	return nil
 }
 
 // Close removes the ephemeral runtime credentials directory (idempotent).
