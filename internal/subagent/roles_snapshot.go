@@ -562,7 +562,8 @@ func walkRootFiles(root *os.Root, safeRoot *security.SafeRoot, repoRoot, relDir 
 				dirs[rel] = 0o755
 			}
 			if _, skip := snapshotSkipDirs[strings.ToLower(name)]; skip {
-				if strings.EqualFold(rel, ".git") {
+				//Why: captureGitMetadataSnapshot only captures exact root ".git"; case variants (e.g. ".GIT") must be hashed in skippedDirs.
+				if rel == ".git" {
 					continue
 				}
 				digest, digestErr := hashSkippedDirTreeWithNestedGit(root, repoRoot, rel, skippedBudget, skippedDirs)

@@ -574,8 +574,17 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 				fromHead = true
 			}
 			if len(files) > 0 {
-				if err := checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project); err != nil {
-					return "", "", err
+				var docsErr error
+				if fromHead {
+					//Why: When verifying docs evidence against HEAD, read blobs and sibling existence
+					// from the HEAD tree rather than the working tree so untracked siblings cannot
+					// mask missing bilingual pairs or broken links in the committed tree.
+					docsErr = checkBilingualDocsOnRef(ctx, repoRoot, resolvedDir, cmdEnv, "HEAD", files, tmpPolicy, project)
+				} else {
+					docsErr = checkBilingualDocsOnFiles(repoRoot, files, tmpPolicy, project)
+				}
+				if docsErr != nil {
+					return "", "", docsErr
 				}
 				//Why: Enforce public-surface doc-alignment on unstaged and HEAD file sets
 				// identically to the staged path so callers cannot bypass docs_reviewed_trailer

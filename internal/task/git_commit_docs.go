@@ -98,9 +98,17 @@ type gitIndexDocSource struct {
 	ctx               context.Context
 	repoRoot          string
 	resolvedDir       string
+	refPrefix         string // "" for staged index (:<path>), or commit/tree ref such as "HEAD" (<ref>:<path>)
 	cmdEnv            []string
 	root              *security.SafeRoot
 	worktreeOverrides map[string]struct{}
+}
+
+func (s *gitIndexDocSource) objectSpec(relPath string) string {
+	if s.refPrefix != "" {
+		return s.refPrefix + ":" + relPath
+	}
+	return ":" + relPath
 }
 
 func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
@@ -118,7 +126,7 @@ func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).Exists(relPath)
 	}
-	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", ":"+relPath)...)
+	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", s.objectSpec(relPath))...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
 	_, err := procutil.OutputWithContext(s.ctx, cmd)
@@ -154,7 +162,7 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 	}
 	readCtx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	cmd := exec.CommandContext(readCtx, "git", s.gitBaseArgs("cat-file", "blob", ":"+relPath)...)
+	cmd := exec.CommandContext(readCtx, "git", s.gitBaseArgs("cat-file", "blob", s.objectSpec(relPath))...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
 	//Why: Route stdout through a capped io.Writer with RunWithContext instead of
@@ -441,6 +449,25 @@ func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommit
 		fileSet[f] = struct{}{}
 	}
 	return checkBilingualDocsWithSource(&rootDocSource{root: root}, files, fileSet, eff)
+}
+
+func checkBilingualDocsOnRef(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string, files []string, policy GitCommitPolicy, project string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	eff := resolveEffectiveGitCommitPolicy(policy, project)
+	fileSet := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		fileSet[f] = struct{}{}
+	}
+	src := &gitIndexDocSource{
+		ctx:         ctx,
+		repoRoot:    repoRoot,
+		resolvedDir: resolvedDir,
+		refPrefix:   ref,
+		cmdEnv:      cmdEnv,
+	}
+	return checkBilingualDocsWithSource(src, files, fileSet, eff)
 }
 
 func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {

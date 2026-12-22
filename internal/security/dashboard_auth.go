@@ -223,7 +223,9 @@ func (s *BuiltinOAuthServer) parseDashboardSessionCookie(r *http.Request) (dashb
 	if strings.TrimSpace(claims.JTI) == "" {
 		return dashboardSessionClaims{}, false
 	}
-	if s.nowFunc().Unix() > claims.Exp {
+	//Why: Match standard JWT exp exclusivity (expired at now >= exp) and stay aligned
+	// with pruneRevokedDashboardJTIsLocked (exp <= now) so revoked sessions cannot slip through at exp == now.
+	if s.nowFunc().Unix() >= claims.Exp {
 		return dashboardSessionClaims{}, false
 	}
 	if s.findClient(claims.ClientID) == nil {

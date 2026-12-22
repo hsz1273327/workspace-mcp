@@ -186,6 +186,11 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if cleanedDest == "" || cleanedDest == "." || cleanedDest == ".." {
 		return nil, errors.New("destination path cannot be empty")
 	}
+	//Why: Reject traversal (".."), hidden segments, and invalid destination segments up front
+	// before path.Dir/path.Base splitting so non-canonical paths cannot silently redirect across repos.
+	if err := validateAssetRelPath(cleanedDest, true); err != nil {
+		return nil, fmt.Errorf("invalid destination path %q: %w", dest, err)
+	}
 	parentRel := path.Dir(cleanedDest)
 	baseName := path.Base(cleanedDest)
 	if err := validateAssetRelPath(baseName, true); err != nil {
