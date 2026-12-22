@@ -172,9 +172,14 @@ func (c *ControlCredentials) prepareGit(targetHost string, baseEnv []string, arg
 	if prof.sshCmd != "" {
 		env = append(env, "GIT_SSH_COMMAND="+prof.sshCmd)
 	}
+	if len(c.httpsCreds) > 0 {
+		//Why: Always restore GIT_TERMINAL_PROMPT=0 after dropping caller env keys even when
+		// host-scoped activeHTTPSCreds is empty, so non-interactive git commands fail fast
+		// instead of hanging on a terminal prompt regardless of caller env ordering.
+		env = append(env, "GIT_TERMINAL_PROMPT=0")
+	}
 	if len(activeHTTPSCreds) > 0 && c.askpassPath != "" {
 		env = append(env,
-			"GIT_TERMINAL_PROMPT=0",
 			"GIT_ASKPASS="+c.askpassPath,
 			"WORKSPACE_MCP_GIT_CRED_COUNT="+strconv.Itoa(len(activeHTTPSCreds)),
 		)

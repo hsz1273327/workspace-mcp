@@ -178,8 +178,10 @@ func isHostAllowed(rawHost string, allowed map[string]struct{}) bool {
 		return false
 	}
 	hostname := trimmed
+	hasPort := false
 	if h, _, err := net.SplitHostPort(trimmed); err == nil {
 		hostname = strings.ToLower(strings.TrimSpace(h))
+		hasPort = true
 	} else {
 		hostname = strings.Trim(hostname, "[]")
 	}
@@ -190,6 +192,19 @@ func isHostAllowed(rawHost string, allowed map[string]struct{}) bool {
 	if _, ok := allowed[trimmed]; ok {
 		return true
 	}
-	_, ok := allowed[hostname]
-	return ok
+	if _, ok := allowed[hostname]; ok {
+		return true
+	}
+	//Why: Allow standard HTTP/HTTPS requests whose Host header omits default ports (:80/:443)
+	// when server.allowed_hosts explicitly includes that default port, without loosening explicit
+	// non-default port pinning.
+	if !hasPort {
+		if _, ok := allowed[net.JoinHostPort(hostname, "443")]; ok {
+			return true
+		}
+		if _, ok := allowed[net.JoinHostPort(hostname, "80")]; ok {
+			return true
+		}
+	}
+	return false
 }

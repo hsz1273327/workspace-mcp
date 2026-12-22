@@ -534,6 +534,12 @@ func walkRootFiles(root *os.Root, safeRoot *security.SafeRoot, repoRoot, relDir 
 	if err != nil {
 		return err
 	}
+	//Why: os.File.ReadDir returns unsorted filesystem directory order (unlike os.ReadDir).
+	// Sorting by entry name ensures deterministic snapshot traversal and hash-budget accounting
+	// across filesystems (e.g. ext4/overlayfs on Linux CI runners vs local hosts).
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
 
 	for _, entry := range entries {
 		name := entry.Name()
