@@ -76,6 +76,8 @@ func TestValidateReviewExcludePaths(t *testing.T) {
 		{"bad\npath"},
 		{"bad\tpath"},
 		{"bad\x1bpath"},
+		{"bad\x7fpath"},
+		{"bad\x00path"},
 		{"docs\\..\\secret"},
 		{strings.Repeat("a", maxReviewExcludePathLen+1)},
 		tooMany,

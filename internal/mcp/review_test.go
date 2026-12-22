@@ -588,3 +588,34 @@ func TestReviewHTTPRateLimiterEvictsOldestWhenSaturated(t *testing.T) {
 		t.Fatalf("expected limiter map to remain capped at %d, got %d", maxReviewHTTPRateTrackedIPs, len(rl.entries))
 	}
 }
+
+func TestFormatBackgroundReviewLabel(t *testing.T) {
+	cases := []struct {
+		name  string
+		prep  subagent.PreparedReview
+		title string
+		want  string
+	}{
+		{
+			name: "full mode preserves head_ref and suppresses base_ref",
+			prep: subagent.PreparedReview{Mode: subagent.ReviewModeFull, Project: "github.com/acme/demo", BaseRef: "master", HeadRef: "feature/x"},
+			want: "review_code[full] (github.com/acme/demo head=feature/x)",
+		},
+		{
+			name: "diff mode includes base and head range",
+			prep: subagent.PreparedReview{Mode: subagent.ReviewModeDiff, Project: "github.com/acme/demo", BaseRef: "master", HeadRef: "feature/x"},
+			want: "review_code[diff] (github.com/acme/demo master...feature/x)",
+		},
+		{
+			name:  "explicit title takes precedence",
+			prep:  subagent.PreparedReview{Mode: subagent.ReviewModeSecurity, Project: "github.com/acme/demo", HeadRef: "feature/x"},
+			title: "PR #219 security check",
+			want:  "review_code[security]: PR #219 security check (github.com/acme/demo)",
+		},
+	}
+	for _, tc := range cases {
+		if got := formatBackgroundReviewLabel(&tc.prep, tc.title); got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

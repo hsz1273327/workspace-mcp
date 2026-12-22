@@ -271,22 +271,31 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 	})
 }
 
+func formatBackgroundReviewLabel(prepReview *subagent.PreparedReview, title string) string {
+	if title != "" {
+		return fmt.Sprintf("review_code[%s]: %s (%s)", prepReview.Mode, title, prepReview.Project)
+	}
+	//Why: full mode ignores base_ref (no diff range) but still isolates head_ref in a detached
+	// worktree, so keep head_ref in the task label to distinguish concurrent full audits.
+	baseRef := prepReview.BaseRef
+	if prepReview.Mode == subagent.ReviewModeFull {
+		baseRef = ""
+	}
+	switch {
+	case baseRef != "" && prepReview.HeadRef != "":
+		return fmt.Sprintf("review_code[%s] (%s %s...%s)", prepReview.Mode, prepReview.Project, baseRef, prepReview.HeadRef)
+	case baseRef != "":
+		return fmt.Sprintf("review_code[%s] (%s base=%s)", prepReview.Mode, prepReview.Project, baseRef)
+	case prepReview.HeadRef != "":
+		return fmt.Sprintf("review_code[%s] (%s head=%s)", prepReview.Mode, prepReview.Project, prepReview.HeadRef)
+	default:
+		return fmt.Sprintf("review_code[%s] (%s)", prepReview.Mode, prepReview.Project)
+	}
+}
+
 func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, onRelease func(), title, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
 	var prepCmd *subagent.PreparedCommand
-	label := fmt.Sprintf("review_code[%s] (%s)", prepReview.Mode, prepReview.Project)
-	if prepReview.Mode != subagent.ReviewModeFull {
-		switch {
-		case prepReview.BaseRef != "" && prepReview.HeadRef != "":
-			label = fmt.Sprintf("review_code[%s] (%s %s...%s)", prepReview.Mode, prepReview.Project, prepReview.BaseRef, prepReview.HeadRef)
-		case prepReview.BaseRef != "":
-			label = fmt.Sprintf("review_code[%s] (%s base=%s)", prepReview.Mode, prepReview.Project, prepReview.BaseRef)
-		case prepReview.HeadRef != "":
-			label = fmt.Sprintf("review_code[%s] (%s head=%s)", prepReview.Mode, prepReview.Project, prepReview.HeadRef)
-		}
-	}
-	if title != "" {
-		label = fmt.Sprintf("review_code[%s]: %s (%s)", prepReview.Mode, title, prepReview.Project)
-	}
+	label := formatBackgroundReviewLabel(prepReview, title)
 
 	return deps.Tasks.StartExternalBG(task.ExternalBGOptions{
 		IDPrefix:             "rev",
