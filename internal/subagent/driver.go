@@ -240,27 +240,26 @@ func (e *Engine) redactParsedOutput(p ParsedOutput) ParsedOutput {
 	return p
 }
 
-// redactSecretsWithJSONEscapes scrubs both literal and JSON-escaped secrets
-// (e.g. \u005f, valid UTF-16 surrogate pairs, \/, \\) from raw in a single merged
-// replacement pass over the original bytes.
-//Why: Single-pass replacement over original raw preserves the placeholder non-rescan
-// invariant (secrets like "RED" never corrupt "[REDACTED]") and avoids json.Unmarshal
-// overhead/precision loss on truncated 4 MiB lines, stderr, and streaming buffers.
-// Tracking only escape edits (rather than per-byte index slices) keeps peak memory small.
-func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
-	if len(raw) == 0 || len(secrets) == 0 {
-		return raw
-	}
-	if bytes.IndexByte(raw, '\\') < 0 {
-		return security.RedactValues(raw, secrets)
-	}
+// maxJSONEscapeDecodeDepth bounds iterative JSON escape decoding for nested
+// JSON-in-JSON payloads (e.g. \\u005f, \\\\u005f) while preventing unbounded
+// CPU/memory work on adversarial backslash chains.
+//Why: Tool output, stderr, and RawOutput can contain multi-layer JSON-escaped
+// secrets (2+ layers of escaping); decoding iteratively up to 8 layers and
+// composing edit-table back-mappings catches arbitrary practical nesting in a
+// single replacement pass over the original bytes.
+const maxJSONEscapeDecodeDepth = 8
 
-	type escapeEdit struct {
-		decStart int
-		decEnd   int
-		rawStart int
-		rawEnd   int
-	}
+type escapeEdit struct {
+	decStart int
+	decEnd   int
+	rawStart int
+	rawEnd   int
+}
+
+// decodeJSONEscapeLayer performs one layer of JSON string escape decoding over
+// raw, returning the decoded bytes and the sorted escape edit table. Returns
+// (nil, nil) when no valid JSON escape sequences are present.
+func decodeJSONEscapeLayer(raw []byte) ([]byte, []escapeEdit) {
 	var decoded []byte
 	var edits []escapeEdit
 
@@ -346,38 +345,82 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 		}
 		i++
 	}
+	return decoded, edits
+}
 
-	if len(edits) == 0 {
-		// No valid JSON escapes present; avoid extra allocation and use literal redaction.
+func mapEditStart(edits []escapeEdit, dPos int) int {
+	idx := sort.Search(len(edits), func(j int) bool {
+		return edits[j].decEnd > dPos
+	})
+	if idx < len(edits) && dPos >= edits[idx].decStart {
+		return edits[idx].rawStart
+	}
+	if idx == 0 {
+		return dPos
+	}
+	prev := edits[idx-1]
+	return prev.rawEnd + (dPos - prev.decEnd)
+}
+
+func mapEditEnd(edits []escapeEdit, dEnd int) int {
+	dLast := dEnd - 1
+	idx := sort.Search(len(edits), func(j int) bool {
+		return edits[j].decEnd > dLast
+	})
+	if idx < len(edits) && dLast >= edits[idx].decStart {
+		return edits[idx].rawEnd
+	}
+	if idx == 0 {
+		return dLast + 1
+	}
+	prev := edits[idx-1]
+	return prev.rawEnd + (dLast - prev.decEnd) + 1
+}
+
+// mapRangeThroughLayers composes back-mappings from layer depth (0-indexed)
+// down to the original raw byte range [rStart, rEnd).
+func mapRangeThroughLayers(editLayers [][]escapeEdit, depth, dStart, dEnd int) (int, int) {
+	rStart, rEnd := dStart, dEnd
+	for l := depth; l >= 0; l-- {
+		rStart = mapEditStart(editLayers[l], rStart)
+		rEnd = mapEditEnd(editLayers[l], rEnd)
+	}
+	return rStart, rEnd
+}
+
+// redactSecretsWithJSONEscapes scrubs both literal and multi-layer JSON-escaped
+// secrets (e.g. \u005f, \\u005f, \\\\u005f, valid UTF-16 surrogate pairs, \/, \\)
+// from raw in a single merged replacement pass over the original bytes.
+//Why: Single-pass replacement over original raw preserves the placeholder non-rescan
+// invariant (secrets like "RED" never corrupt "[REDACTED]") and avoids json.Unmarshal
+// overhead/precision loss on truncated 4 MiB lines, stderr, and streaming buffers.
+// Tracking only escape edits (rather than per-byte index slices) keeps peak memory small.
+func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
+	if len(raw) == 0 || len(secrets) == 0 {
+		return raw
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
 		return security.RedactValues(raw, secrets)
 	}
 
-	rawStartForDecoded := func(dPos int) int {
-		idx := sort.Search(len(edits), func(j int) bool {
-			return edits[j].decEnd > dPos
-		})
-		if idx < len(edits) && dPos >= edits[idx].decStart {
-			return edits[idx].rawStart
+	var decodedLayers [][]byte
+	var editLayers [][]escapeEdit
+	curr := raw
+	for depth := 0; depth < maxJSONEscapeDecodeDepth; depth++ {
+		next, edits := decodeJSONEscapeLayer(curr)
+		if len(edits) == 0 {
+			break
 		}
-		if idx == 0 {
-			return dPos
+		decodedLayers = append(decodedLayers, next)
+		editLayers = append(editLayers, edits)
+		curr = next
+		if bytes.IndexByte(curr, '\\') < 0 {
+			break
 		}
-		prev := edits[idx-1]
-		return prev.rawEnd + (dPos - prev.decEnd)
 	}
-	rawEndForDecoded := func(dEnd int) int {
-		dLast := dEnd - 1
-		idx := sort.Search(len(edits), func(j int) bool {
-			return edits[j].decEnd > dLast
-		})
-		if idx < len(edits) && dLast >= edits[idx].decStart {
-			return edits[idx].rawEnd
-		}
-		if idx == 0 {
-			return dLast + 1
-		}
-		prev := edits[idx-1]
-		return prev.rawEnd + (dLast - prev.decEnd) + 1
+	if len(decodedLayers) == 0 {
+		// No valid JSON escapes present; avoid extra allocation and use literal redaction.
+		return security.RedactValues(raw, secrets)
 	}
 
 	type byteSpan struct {
@@ -404,20 +447,22 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 			}
 			pos = rEnd
 		}
-		// Collect JSON-escaped matches in decoded and map back to exact raw byte ranges.
-		for pos := 0; pos <= len(decoded)-len(needle); {
-			idx := bytes.Index(decoded[pos:], needle)
-			if idx < 0 {
-				break
+		// Collect JSON-escaped matches across every decoded layer and compose
+		// back-mappings to exact raw byte ranges.
+		for depth, decoded := range decodedLayers {
+			for pos := 0; pos <= len(decoded)-len(needle); {
+				idx := bytes.Index(decoded[pos:], needle)
+				if idx < 0 {
+					break
+				}
+				dStart := pos + idx
+				dEnd := dStart + len(needle)
+				rStart, rEnd := mapRangeThroughLayers(editLayers, depth, dStart, dEnd)
+				if !security.SpanInsidePlaceholder(rStart, rEnd, pSpans) {
+					spans = append(spans, byteSpan{start: rStart, end: rEnd})
+				}
+				pos = dEnd
 			}
-			dStart := pos + idx
-			dEnd := dStart + len(needle)
-			rStart := rawStartForDecoded(dStart)
-			rEnd := rawEndForDecoded(dEnd)
-			if !security.SpanInsidePlaceholder(rStart, rEnd, pSpans) {
-				spans = append(spans, byteSpan{start: rStart, end: rEnd})
-			}
-			pos = dEnd
 		}
 	}
 	if len(spans) == 0 {

@@ -487,14 +487,20 @@ func TestEngine_RunAndFormatSummary_ScrubsDoubleLayerJSONEscapedSecret(t *testin
 		t.Skip("POSIX shell script test")
 	}
 	secret := "sk-double_layer-6204"
-	// Double-escaped JSON string: raw JSON contains \\u005f, which ParseOutput decodes
-	// to literal \u005f; post-parse redactParsedOutput must decode \u005f -> '_' and redact.
-	doubleEscapedLine := `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"leaked sk-double\\u005flayer-6204"}]}}`
+	// Double- and triple-escaped JSON strings (\\u005f and \\\\u005f) must be scrubbed
+	// across FormatSummary, FinalText, RawOutput, and stderr-derived ErrorMessage.
+	doubleEscapedLine := `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"leaked sk-double\\u005flayer-6204 and triple sk-double\\\\u005flayer-6204"}]}}`
+	stderrEscaped := `err sk-double\\u005flayer-6204 and sk-double\\\\u005flayer-6204`
 	binDir := t.TempDir()
 	fakePi := filepath.Join(binDir, "pi")
-	script := "#!/bin/sh\nprintf '%s\\n' '" + doubleEscapedLine + "'\n"
+	script := "#!/bin/sh\nprintf '%s\\n' '" + doubleEscapedLine + "'\nprintf '%s\\n' '" + stderrEscaped + "' >&2\n"
 	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake pi: %v", err)
+	}
+	fakeFailPi := filepath.Join(binDir, "pi-fail")
+	failScript := "#!/bin/sh\nprintf '%s\\n' '" + stderrEscaped + "' >&2\nexit 1\n"
+	if err := os.WriteFile(fakeFailPi, []byte(failScript), 0o755); err != nil {
+		t.Fatalf("write fake fail pi: %v", err)
 	}
 	t.Setenv("TEST_REV6204_DOUBLE_KEY", secret)
 	eng, err := NewEngine(config.SubagentConfig{
@@ -509,8 +515,8 @@ func TestEngine_RunAndFormatSummary_ScrubsDoubleLayerJSONEscapedSecret(t *testin
 		t.Fatalf("NewEngine: %v", err)
 	}
 	summary := eng.FormatSummary([]byte(doubleEscapedLine))
-	if strings.Contains(summary, secret) || strings.Contains(summary, `\u005f`) || !strings.Contains(summary, "[REDACTED]") {
-		t.Fatalf("FormatSummary leaked double-escaped secret: %q", summary)
+	if strings.Contains(summary, secret) || strings.Contains(summary, `u005f`) || !strings.Contains(summary, "[REDACTED]") {
+		t.Fatalf("FormatSummary leaked multi-layer escaped secret: %q", summary)
 	}
 	res, err := eng.Run(context.Background(), RunRequest{
 		Mode:    ModeReview,
@@ -521,8 +527,39 @@ func TestEngine_RunAndFormatSummary_ScrubsDoubleLayerJSONEscapedSecret(t *testin
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if strings.Contains(res.FinalText, secret) || strings.Contains(res.FinalText, `\u005f`) || !strings.Contains(res.FinalText, "[REDACTED]") {
-		t.Fatalf("Engine.Run FinalText leaked double-escaped secret: %q", res.FinalText)
+	if strings.Contains(res.FinalText, secret) || strings.Contains(res.FinalText, `u005f`) || !strings.Contains(res.FinalText, "[REDACTED]") {
+		t.Fatalf("Engine.Run FinalText leaked multi-layer escaped secret: %q", res.FinalText)
+	}
+	if strings.Contains(res.RawOutput, secret) || strings.Contains(res.RawOutput, `u005f`) || !strings.Contains(res.RawOutput, "[REDACTED]") {
+		t.Fatalf("Engine.Run RawOutput leaked multi-layer escaped secret: %q", res.RawOutput)
+	}
+
+	// Verify stderr-derived ErrorMessage fallback also scrubs multi-layer escaped secrets.
+	failEng, err := NewEngine(config.SubagentConfig{
+		Enabled:       true,
+		ReviewEnabled: true,
+		Backend:       "pi",
+		Runtime:       "direct",
+		Binary:        fakeFailPi,
+		APIKeyEnvs:    []string{"TEST_REV6204_DOUBLE_KEY"},
+	}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewEngine fail: %v", err)
+	}
+	failRes, err := failEng.Run(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: t.TempDir(),
+		Prompt:  "test-fail",
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run fail: %v", err)
+	}
+	if strings.Contains(failRes.ErrorMessage, secret) || strings.Contains(failRes.ErrorMessage, `u005f`) || !strings.Contains(failRes.ErrorMessage, "[REDACTED]") {
+		t.Fatalf("Engine.Run ErrorMessage leaked multi-layer escaped secret: %q", failRes.ErrorMessage)
+	}
+	if strings.Contains(failRes.RawOutput, secret) || strings.Contains(failRes.RawOutput, `u005f`) {
+		t.Fatalf("Engine.Run fail RawOutput leaked multi-layer escaped secret: %q", failRes.RawOutput)
 	}
 }
 

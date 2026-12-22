@@ -135,13 +135,17 @@ func FindRedactedPlaceholderSpans(raw []byte) [][2]int {
 
 // SpanInsidePlaceholder reports whether [start, end) is strictly contained within
 // an existing "[REDACTED]" marker so repeated redaction passes stay idempotent.
+//Why: FindRedactedPlaceholderSpans returns sorted non-overlapping intervals, so
+// binary search keeps lookup O(log P) and prevents quadratic CPU amplification on
+// large buffers containing many "[REDACTED]" markers with short secrets like "RED".
 func SpanInsidePlaceholder(start, end int, pSpans [][2]int) bool {
-	for _, ps := range pSpans {
-		if ps[0] <= start && end <= ps[1] {
-			return true
-		}
+	if len(pSpans) == 0 {
+		return false
 	}
-	return false
+	idx := sort.Search(len(pSpans), func(i int) bool {
+		return pSpans[i][1] > start
+	})
+	return idx < len(pSpans) && pSpans[idx][0] <= start && end <= pSpans[idx][1]
 }
 
 // RedactValues replaces all occurrences of non-empty secret values in raw with [REDACTED]
