@@ -76,18 +76,6 @@ func resolveReviewPromptTemplate(inline, filePath, fallback, fileField string) (
 	return fallback, nil
 }
 
-// NormalizeReviewMode validates and normalizes a review mode string (defaults to "diff").
-func NormalizeReviewMode(raw string) (ReviewMode, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", string(ReviewModeDiff):
-		return ReviewModeDiff, nil
-	case string(ReviewModeFull):
-		return ReviewModeFull, nil
-	default:
-		return "", fmt.Errorf("invalid review mode %q (must be \"diff\" or \"full\")", raw)
-	}
-}
-
 // GitCommandHelper optionally injects control-plane git credentials and redacts secrets.
 // Implemented by task.Manager (or nil when no extra git credentials are needed).
 type GitCommandHelper interface {
@@ -97,16 +85,19 @@ type GitCommandHelper interface {
 
 // ReviewPrepareOptions describes which repository and ref range to prepare for code review.
 type ReviewPrepareOptions struct {
-	Mode             string // "diff" (default) or "full"
-	Project          string
-	RepoRoot         string
-	BaseRef          string
-	HeadRef          string
-	Paths            []string
-	Focus            string
-	Fetch            bool
-	Git              GitCommandHelper
-	RegisterWorktree func(dir string) func()
+	Mode              string // "diff" (default), "full", "security", or "arch"
+	Project           string
+	RepoRoot          string
+	BaseRef           string
+	HeadRef           string
+	Paths             []string
+	ExcludePaths      []string
+	ExcludeCategories []string
+	MinSeverity       string
+	Focus             string
+	Fetch             bool
+	Git               GitCommandHelper
+	RegisterWorktree  func(dir string) func()
 }
 
 // PreparedReview holds the isolated review working directory (or current repo working tree),
@@ -218,6 +209,18 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	if err != nil {
 		return nil, err
 	}
+	excludePaths, err := ValidateReviewExcludePaths(opts.ExcludePaths)
+	if err != nil {
+		return nil, err
+	}
+	excludeCategories, err := ValidateReviewExcludeCategories(opts.ExcludeCategories)
+	if err != nil {
+		return nil, err
+	}
+	minSeverity, err := NormalizeReviewMinSeverity(opts.MinSeverity)
+	if err != nil {
+		return nil, err
+	}
 
 	prepCtx, cancel := context.WithTimeout(ctx, gitPrepTimeout)
 	defer cancel()
@@ -244,9 +247,10 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		return nil, err
 	}
 
+	useDiffScope := usesDiffReviewScope(mode, baseRef)
 	var summary string
 	var diffPatch string
-	if mode == ReviewModeFull {
+	if !useDiffScope {
 		summary, err = e.collectFullRepoInventory(prepCtx, reviewWorkDir, opts.Git, cleanPaths)
 	} else {
 		summary, err = e.collectChangeSummary(prepCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, cleanPaths)
@@ -255,27 +259,27 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		cleanup()
 		return nil, err
 	}
-	if mode != ReviewModeFull {
+	if useDiffScope {
 		diffCtx, diffCancel := context.WithTimeout(ctx, diffPatchTimeout)
 		diffPatch = e.collectDiffPatchBestEffort(diffCtx, reviewWorkDir, opts.Git, resolvedBase, resolvedHead, isolated, cleanPaths, e.reviewMaxDiffBytes())
 		diffCancel()
 	}
 
-	template := e.diffReviewPrompt
-	if mode == ReviewModeFull {
-		template = e.fullReviewPrompt
-	}
+	template := reviewPromptTemplateForMode(mode, e.diffReviewPrompt, e.fullReviewPrompt)
 	prompt := BuildReviewPrompt(ReviewPromptInput{
-		Mode:          mode,
-		Template:      template,
-		Project:       strings.TrimSpace(opts.Project),
-		BaseRef:       baseRef,
-		HeadRef:       headRef,
-		Isolated:      isolated,
-		Paths:         cleanPaths,
-		Focus:         strings.TrimSpace(opts.Focus),
-		ChangeSummary: summary,
-		DiffPatch:     diffPatch,
+		Mode:              mode,
+		Template:          template,
+		Project:           strings.TrimSpace(opts.Project),
+		BaseRef:           baseRef,
+		HeadRef:           headRef,
+		Isolated:          isolated,
+		Paths:             cleanPaths,
+		ExcludePaths:      excludePaths,
+		ExcludeCategories: excludeCategories,
+		MinSeverity:       minSeverity,
+		Focus:             strings.TrimSpace(opts.Focus),
+		ChangeSummary:     summary,
+		DiffPatch:         diffPatch,
 	})
 
 	return &PreparedReview{
@@ -343,16 +347,19 @@ func ensureSafeReviewWorktreeBase(baseRootDir, dirName string) (string, error) {
 
 // ReviewPromptInput holds structured metadata for assembling workspace-mcp's built-in review prompt.
 type ReviewPromptInput struct {
-	Mode          ReviewMode
-	Template      string
-	Project       string
-	BaseRef       string
-	HeadRef       string
-	Isolated      bool
-	Paths         []string
-	Focus         string
-	ChangeSummary string
-	DiffPatch     string
+	Mode              ReviewMode
+	Template          string
+	Project           string
+	BaseRef           string
+	HeadRef           string
+	Isolated          bool
+	Paths             []string
+	ExcludePaths      []string
+	ExcludeCategories []string
+	MinSeverity       string
+	Focus             string
+	ChangeSummary     string
+	DiffPatch         string
 }
 
 // BuildReviewPrompt constructs workspace-mcp's built-in adversarial code review instructions.
@@ -365,12 +372,9 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 	}
 	template := strings.TrimSpace(in.Template)
 	if template == "" {
-		if mode == ReviewModeFull {
-			template = DefaultFullReviewPrompt
-		} else {
-			template = DefaultDiffReviewPrompt
-		}
+		template = reviewPromptTemplateForMode(mode, "", "")
 	}
+	useDiffScope := usesDiffReviewScope(mode, in.BaseRef)
 	var b strings.Builder
 	b.WriteString(template)
 	b.WriteString("\n\n## Review Target\n")
@@ -378,9 +382,9 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 	if in.Project != "" {
 		fmt.Fprintf(&b, "- Repository: %s\n", in.Project)
 	}
-	if mode == ReviewModeFull {
+	if !useDiffScope {
 		if in.HeadRef != "" {
-			fmt.Fprintf(&b, "- Target Ref: %s (full repository audit)\n", in.HeadRef)
+			fmt.Fprintf(&b, "- Target Ref: %s (repository audit)\n", in.HeadRef)
 		} else {
 			b.WriteString("- Scope: Full repository (current checkout)\n")
 		}
@@ -401,10 +405,11 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 	if in.Focus != "" {
 		fmt.Fprintf(&b, "- Review Focus: %s\n", in.Focus)
 	}
+	appendReviewFilterDirectives(&b, in.ExcludePaths, in.ExcludeCategories, in.MinSeverity)
 
 	if summary := strings.TrimSpace(in.ChangeSummary); summary != "" {
 		fence := markdownCodeFence(summary)
-		if mode == ReviewModeFull {
+		if !useDiffScope {
 			b.WriteString("\n## Repository Tracked Files Inventory\n")
 		} else {
 			b.WriteString("\n## Changed Files Summary (git)\n")
@@ -416,7 +421,7 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 		b.WriteString(fence)
 		b.WriteString("\n")
 	}
-	if mode != ReviewModeFull && strings.TrimSpace(in.DiffPatch) != "" {
+	if useDiffScope && strings.TrimSpace(in.DiffPatch) != "" {
 		patch := strings.TrimSpace(in.DiffPatch)
 		fence := markdownCodeFence(patch)
 		b.WriteString("\n## Diff Patch (git)\n")

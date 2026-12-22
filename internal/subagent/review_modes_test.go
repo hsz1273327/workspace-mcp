@@ -1,0 +1,255 @@
+package subagent
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
+)
+
+func TestNormalizeReviewMode(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    ReviewMode
+		wantErr bool
+	}{
+		{"", ReviewModeDiff, false},
+		{"diff", ReviewModeDiff, false},
+		{" DIFF ", ReviewModeDiff, false},
+		{"full", ReviewModeFull, false},
+		{"security", ReviewModeSecurity, false},
+		{" Security ", ReviewModeSecurity, false},
+		{"arch", ReviewModeArch, false},
+		{"ARCH", ReviewModeArch, false},
+		{"style", "", true},
+		{"unknown", "", true},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeReviewMode(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("NormalizeReviewMode(%q): expected error, got %q", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("NormalizeReviewMode(%q): unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("NormalizeReviewMode(%q): got %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestValidateReviewExcludePaths(t *testing.T) {
+	valid, err := ValidateReviewExcludePaths([]string{
+		"docs/",
+		"internal/vendor/*.go",
+		"docs", // duplicate after filepath.Clean
+		"   ",
+	})
+	if err != nil {
+		t.Fatalf("ValidateReviewExcludePaths valid: unexpected error: %v", err)
+	}
+	if len(valid) != 2 || valid[0] != "docs" || valid[1] != "internal/vendor/*.go" {
+		t.Fatalf("ValidateReviewExcludePaths valid: got %v", valid)
+	}
+
+	tooMany := make([]string, maxReviewExcludePaths+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("pkg/f%d.go", i)
+	}
+	invalidCases := [][]string{
+		{"../secret"},
+		{"internal/../../secret"},
+		{"."},
+		{"/etc/passwd"},
+		{"-flag"},
+		{":(glob)**"},
+		{".git/config"},
+		{"sub/.GIT/HEAD"},
+		{"bad\npath"},
+		{strings.Repeat("a", maxReviewExcludePathLen+1)},
+		tooMany,
+	}
+	for _, tc := range invalidCases {
+		if _, err := ValidateReviewExcludePaths(tc); err == nil {
+			t.Fatalf("ValidateReviewExcludePaths(%q): expected error", tc)
+		}
+	}
+}
+
+func TestValidateReviewExcludeCategoriesAndSeverity(t *testing.T) {
+	cats, err := ValidateReviewExcludeCategories([]string{"Style", "docs.nit", "style", "naming_1", ""})
+	if err != nil {
+		t.Fatalf("ValidateReviewExcludeCategories valid: unexpected error: %v", err)
+	}
+	if len(cats) != 3 || cats[0] != "style" || cats[1] != "docs.nit" || cats[2] != "naming_1" {
+		t.Fatalf("ValidateReviewExcludeCategories valid: got %v", cats)
+	}
+
+	for _, bad := range []string{"bad category", "a/b", "style!", strings.Repeat("x", maxReviewExcludeCatLen+1)} {
+		if _, err := ValidateReviewExcludeCategories([]string{bad}); err == nil {
+			t.Fatalf("ValidateReviewExcludeCategories(%q): expected error", bad)
+		}
+	}
+
+	for _, tc := range []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"", "", false},
+		{"nit", "nit", false},
+		{" Medium ", "medium", false},
+		{"BLOCKER", "blocker", false},
+		{"critical", "", true},
+	} {
+		got, err := NormalizeReviewMinSeverity(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("NormalizeReviewMinSeverity(%q): expected error", tc.in)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeReviewMinSeverity(%q): got (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+}
+
+func TestBuildReviewPromptModesAndFilters(t *testing.T) {
+	secPrompt := BuildReviewPrompt(ReviewPromptInput{
+		Mode:              ReviewModeSecurity,
+		Project:           "github.com/example/repo",
+		ExcludePaths:      []string{"docs", "testdata/*.txt"},
+		ExcludeCategories: []string{"style", "naming"},
+		MinSeverity:       "medium",
+		ChangeSummary:     "main.go",
+	})
+	for _, want := range []string{
+		"application security reviewer",
+		"Explicitly suppress pure style",
+		"- Review Mode: security",
+		"- Excluded Paths: docs, testdata/*.txt",
+		"- Excluded Categories: style, naming",
+		"- Minimum Severity: medium",
+		"## Suppression Filters",
+		"## Repository Tracked Files Inventory",
+	} {
+		if !strings.Contains(secPrompt, want) {
+			t.Fatalf("security prompt missing %q:\n%s", want, secPrompt)
+		}
+	}
+
+	archPrompt := BuildReviewPrompt(ReviewPromptInput{
+		Mode:          ReviewModeArch,
+		Project:       "github.com/example/repo",
+		BaseRef:       "master",
+		ChangeSummary: "M main.go",
+		DiffPatch:     "+func x() {}",
+	})
+	for _, want := range []string{
+		"principal software architect",
+		"- Review Mode: arch",
+		"## Changed Files Summary (git)",
+		"## Diff Patch (git)",
+	} {
+		if !strings.Contains(archPrompt, want) {
+			t.Fatalf("arch diff prompt missing %q:\n%s", want, archPrompt)
+		}
+	}
+
+	// Backward compatibility: empty mode defaults to diff without Suppression Filters section.
+	diffPrompt := BuildReviewPrompt(ReviewPromptInput{
+		Project:       "github.com/example/repo",
+		ChangeSummary: "M main.go",
+	})
+	if !strings.Contains(diffPrompt, "- Review Mode: diff") || strings.Contains(diffPrompt, "## Suppression Filters") {
+		t.Fatalf("unexpected default diff prompt:\n%s", diffPrompt)
+	}
+}
+
+func TestPrepareReviewSecurityAndArch(t *testing.T) {
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "master")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "main.go")
+	runGit("commit", "-m", "init")
+
+	eng := &Engine{workspaceRoot: root, output: security.NewOutputProcessor("", 0, nil)}
+	ctx := context.Background()
+
+	// Invalid exclude path rejected before git operations.
+	if _, err := eng.PrepareReview(ctx, ReviewPrepareOptions{
+		Mode:         "security",
+		RepoRoot:     repoDir,
+		ExcludePaths: []string{"../escape"},
+	}); err == nil {
+		t.Fatal("expected error for invalid exclude_paths")
+	}
+
+	// Security mode without base_ref runs repository inventory scope.
+	secPrep, err := eng.PrepareReview(ctx, ReviewPrepareOptions{
+		Mode:              "security",
+		Project:           "github.com/example/repo",
+		RepoRoot:          repoDir,
+		ExcludeCategories: []string{"Style"},
+		MinSeverity:       "medium",
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview security failed: %v", err)
+	}
+	defer secPrep.Cleanup()
+	if secPrep.Mode != ReviewModeSecurity {
+		t.Fatalf("got mode %q, want security", secPrep.Mode)
+	}
+	if !strings.Contains(secPrep.Prompt, "Repository Tracked Files Inventory") || !strings.Contains(secPrep.Prompt, "Minimum Severity: medium") {
+		t.Fatalf("unexpected security prompt:\n%s", secPrep.Prompt)
+	}
+
+	// Modify a tracked file so diff summary and patch are populated for arch mode.
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc helper() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Arch mode with base_ref runs diff scope.
+	archPrep, err := eng.PrepareReview(ctx, ReviewPrepareOptions{
+		Mode:         "arch",
+		Project:      "github.com/example/repo",
+		RepoRoot:     repoDir,
+		BaseRef:      "master",
+		ExcludePaths: []string{"docs/"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview arch failed: %v", err)
+	}
+	defer archPrep.Cleanup()
+	if archPrep.Mode != ReviewModeArch {
+		t.Fatalf("got mode %q, want arch", archPrep.Mode)
+	}
+	if !strings.Contains(archPrep.Prompt, "Changed Files Summary (git)") || !strings.Contains(archPrep.Prompt, "Excluded Paths: docs") {
+		t.Fatalf("unexpected arch prompt:\n%s", archPrep.Prompt)
+	}
+}
