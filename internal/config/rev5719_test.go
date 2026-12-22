@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestValidateSubagentConfig_RejectsWorkspaceOverlap(t *testing.T) {
 	ws := "/workspaces"
@@ -137,5 +141,25 @@ func TestValidateSMTPHost_RejectsBracketedIPv6(t *testing.T) {
 	}
 	if err := validateSMTPHost("::1", "notifications.email.smtp_host"); err != nil {
 		t.Fatalf("expected bare IPv6 literal to pass, got %v", err)
+	}
+}
+
+func TestValidateCredentialsConfig_AllowsPerHostWhenWorkspaceRootEmpty(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := CredentialsConfig{
+		Git: GitCredentialsConfig{
+			Hosts: map[string]GitHostCredentialsConfig{
+				"git.example.com": {
+					SSHKeyPath:        filepath.Join(cwd, "id_ed25519"),
+					SSHKnownHostsPath: filepath.Join(cwd, "known_hosts"),
+				},
+			},
+		},
+	}
+	if err := validateCredentialsConfig(cfg, ""); err != nil {
+		t.Fatalf("expected nil error when workspaceRoot is empty, got %v", err)
 	}
 }
