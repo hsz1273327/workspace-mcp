@@ -100,7 +100,8 @@ type ForgeWorkflowRequest struct {
 	RemoveLabels []string
 	MergeMethod  string // "merge" | "squash" (rebase permanently unsupported)
 	DeleteBranch bool
-	Reason       string // issue_close reason: completed | not_planned
+	Reason       string // issue_close reason: completed | not_planned | duplicate
+	DuplicateOf  int    // issue_close canonical issue number (GitHub, reason=duplicate only)
 	Branch       string // run_list branch filter
 	Workflow     string // run_list workflow filter
 	RunID        int64  // run_view run ID
