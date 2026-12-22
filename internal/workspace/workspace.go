@@ -348,7 +348,10 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 			entryType = "symlink"
 		} else if d.IsDir() {
 			entryType = "dir"
-		} else if info, infoErr := d.Info(); infoErr == nil {
+		} else if info, infoErr := targetRoot.Lstat(filepath.FromSlash(relPath)); infoErr == nil {
+			//Why: Use handle-pinned targetRoot.Lstat instead of d.Info() because Go < 1.25.8
+			// os.Root.OpenRoot drops parent path prefixes (Go #73868 / CVE-2026-27139), causing
+			// d.Info() to run path-based lstat on truncated relative paths (ENOENT).
 			size = info.Size()
 		}
 
@@ -676,7 +679,10 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
-		info, infoErr := d.Info()
+		//Why: Use handle-pinned targetRoot.Lstat instead of d.Info() because Go < 1.25.8
+		// os.Root.OpenRoot drops parent path prefixes (Go #73868 / CVE-2026-27139), causing
+		// d.Info() to fail with ENOENT on subdirectory roots and skip every file.
+		info, infoErr := targetRoot.Lstat(filepath.FromSlash(relPath))
 		if infoErr != nil || info.Size() > maxSearchFileSz || !info.Mode().IsRegular() {
 			return nil
 		}
