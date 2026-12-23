@@ -296,9 +296,10 @@ func (e *DevContainerExecutor) EnsureUp(ctx context.Context, workspaceFolder str
 // when a minimal container image does not ship bash and automatic cd when spec.WorkDir
 // points to a subdirectory inside spec.RepoRoot.
 func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandSpec) (*exec.Cmd, error) {
-	folder := strings.TrimSpace(spec.RepoRoot)
+	//Why: Normalize once at entry so exec args, EnsureUp locks/tracking, and label filters agree.
+	folder := normalizeRepoKey(spec.RepoRoot)
 	if folder == "" {
-		folder = spec.WorkDir
+		folder = normalizeRepoKey(spec.WorkDir)
 	}
 	if err := e.EnsureUp(ctx, folder); err != nil {
 		return nil, err
@@ -321,7 +322,8 @@ func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandS
 // CleanupExecution terminates any orphaned in-container processes tagged with
 // WORKSPACE_MCP_EXEC_ID=<execID> inside the running Dev Container for workspaceFolder.
 func (e *DevContainerExecutor) CleanupExecution(ctx context.Context, workspaceFolder, execID string) error {
-	folder := strings.TrimSpace(workspaceFolder)
+	//Why: Normalize once at entry so docker label filters match EnsureUp/Stop tracking keys.
+	folder := normalizeRepoKey(workspaceFolder)
 	id := strings.TrimSpace(execID)
 	if folder == "" || id == "" || e.cleanupExecFn == nil {
 		return nil

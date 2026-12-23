@@ -246,12 +246,59 @@ func TestRouter_MarkDevContainerTrackedClearsKnownDirectRepo(t *testing.T) {
 
 func TestRebaseCommaMountSpec_PropagatesParseError(t *testing.T) {
 	ws := t.TempDir()
-	badSpec := `type=bind,source="unterminated,target=/mnt`
-	if _, _, err := rebaseCommaMountSpec(badSpec, ws); err == nil {
-		t.Fatalf("expected rebaseCommaMountSpec to propagate CSV parse error")
+	badSpecs := []string{
+		`type=bind,source="unterminated,target=/mnt`,
+		`ro=true, source="unterminated,target=/mnt`,
+		`consistency=cached, type=bind, source="unterminated`,
 	}
-	cfg := map[string]any{"mounts": []any{badSpec}}
-	if err := normalizeOverrideMountPaths(cfg, ws); err == nil {
-		t.Fatalf("expected normalizeOverrideMountPaths to reject malformed CSV mount spec")
+	for _, badSpec := range badSpecs {
+		if _, _, err := rebaseCommaMountSpec(badSpec, ws); err == nil {
+			t.Fatalf("expected rebaseCommaMountSpec to reject %q", badSpec)
+		}
+		if _, _, err := rebaseMountString(badSpec, ws); err == nil {
+			t.Fatalf("expected rebaseMountString to reject %q", badSpec)
+		}
+		cfg := map[string]any{"mounts": []any{badSpec}}
+		if err := normalizeOverrideMountPaths(cfg, ws); err == nil {
+			t.Fatalf("expected normalizeOverrideMountPaths to reject %q", badSpec)
+		}
+	}
+}
+
+func TestPrepareAndCleanupExecution_NormalizeRepoPath(t *testing.T) {
+	e := disableDevContainerValidation(NewDevContainerExecutor("devcontainer"))
+	e.isRunningFn = func(context.Context, string) (bool, error) { return true, nil }
+	var gotCleanupFolder string
+	e.cleanupExecFn = func(_ context.Context, folder, _ string) error {
+		gotCleanupFolder = folder
+		return nil
+	}
+	ws := t.TempDir()
+	aliased := ws + string(os.PathSeparator)
+
+	cmd, err := e.PrepareCommand(context.Background(), CommandSpec{
+		RepoRoot: aliased,
+		WorkDir:  aliased,
+		Command:  "true",
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand failed: %v", err)
+	}
+	var gotWorkspaceArg string
+	for i := 0; i+1 < len(cmd.Args); i++ {
+		if cmd.Args[i] == "--workspace-folder" {
+			gotWorkspaceArg = cmd.Args[i+1]
+			break
+		}
+	}
+	if gotWorkspaceArg != ws {
+		t.Fatalf("expected normalized --workspace-folder %q, got %q", ws, gotWorkspaceArg)
+	}
+
+	if err := e.CleanupExecution(context.Background(), aliased, "exec-1"); err != nil {
+		t.Fatalf("CleanupExecution failed: %v", err)
+	}
+	if gotCleanupFolder != ws {
+		t.Fatalf("expected normalized cleanup folder %q, got %q", ws, gotCleanupFolder)
 	}
 }
