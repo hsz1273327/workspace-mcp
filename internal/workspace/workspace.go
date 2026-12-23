@@ -314,12 +314,13 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 			return nil
 		}
 
-		//Why: Filter skipped repo names (notably .git) regardless of entry type so a .git
-		// pointer file (linked worktree/submodule) or symlink is not exposed when includeHidden=true.
-		if isSkippedRepoDirName(name) {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
+		//Why: Skip .git regardless of entry type so linked-worktree/submodule .git pointer files
+		// or symlinks are never exposed even when includeHidden=true, while leaving ordinary files
+		// named vendor/node_modules/.venv visible.
+		if d.IsDir() && isSkippedRepoDirName(name) {
+			return fs.SkipDir
+		}
+		if strings.EqualFold(security.NormalizePathSegment(name), ".git") {
 			return nil
 		}
 

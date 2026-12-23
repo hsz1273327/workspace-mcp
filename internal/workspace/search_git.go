@@ -288,7 +288,9 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	}
 	err = procutil.RunWithContext(cmdCtx, cmd)
 	//Why: Verify the pinned directory BEFORE returning any git error/stderr or parsing stdout
-	// so a swap during execution never leaks stderr or status output from an external repo.
+	// so persistent swaps during execution cannot leak stderr or status output from an external
+	// repo. (Defense-in-depth: a transient A -> outside -> A swap strictly inside git -C execution
+	// remains a known path-string limitation on platforms where git cannot take a dirfd directly.)
 	if verifyErr := s.verifyPinnedDirUnchanged(workDir, pinnedDir); verifyErr != nil {
 		return nil, verifyErr
 	}

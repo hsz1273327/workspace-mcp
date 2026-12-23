@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -185,12 +186,62 @@ func TestSyncInbox_RejectsOversizedResponse(t *testing.T) {
 		}),
 	}
 	_, err := SyncInbox(context.Background(), SyncInboxOptions{
-		URL:    "http://127.0.0.1:1/sync/copy",
+		URL:        "http://127.0.0.1:1/sync/copy",
 		StatusURL:  "http://127.0.0.1:1/job/status",
 		JobID:      1,
 		HTTPClient: client,
 	})
 	if err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("expected oversized response error, got: %v", err)
+	}
+}
+
+func TestTruncateUTF8Bytes_PreservesRuneBoundary(t *testing.T) {
+	// "ab" (2 bytes) + "中" (3 bytes) = 5 bytes; cutting at 4 must return "ab", not invalid UTF-8.
+	got := truncateUTF8Bytes([]byte("ab中"), 4)
+	if got != "ab" || !utf8.ValidString(got) {
+		t.Fatalf("expected valid truncated string %q, got %q", "ab", got)
+	}
+}
+
+func TestExportAsset_RejectsHiddenProjectSegment(t *testing.T) {
+	ws := t.TempDir()
+	outbox := t.TempDir()
+	hiddenRepo := filepath.Join(ws, "github.com", ".hidden", "repo")
+	if err := os.MkdirAll(hiddenRepo, 0o755); err != nil {
+		t.Fatalf("mkdir hidden repo: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(hiddenRepo, "secret.txt"), []byte("nope"), 0o644); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+	guard, err := security.NewPathGuard(ws, nil)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	svc := NewService(guard)
+	if _, err := svc.ExportAsset(outbox, "github.com/.hidden/repo/secret.txt", "leak.txt", 1024, true); err == nil {
+		t.Fatalf("expected ExportAsset to reject hidden owner segment")
+	}
+}
+
+func TestCommitStagedPatches_RollsBackOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	root, err := security.OpenSafeOSRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenSafeOSRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// First patch creates created.txt; second patch attempts to delete missing.txt and fails,
+	// triggering rollback which must remove created.txt cleanly.
+	staged := []stagedFilePatch{
+		{relPath: "created.txt", op: patchOpCreate, origMode: 0o644, newBytes: []byte("temp")},
+		{relPath: "missing.txt", op: patchOpDelete},
+	}
+	if err := commitStagedPatches(root, staged); err == nil {
+		t.Fatalf("expected commitStagedPatches to fail on missing delete target")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "created.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected created.txt to be rolled back, stat err=%v", err)
 	}
 }
