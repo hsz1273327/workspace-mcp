@@ -524,7 +524,10 @@ func (e *Engine) fetchReviewRefs(prepCtx context.Context, repoRoot string, opts 
 					usedFallback = true
 				}
 			}
-			if fetchErr != nil && !e.gitRefExists(prepCtx, repoRoot, opts.Git, rawRef, true) {
+			//Why: Never silently reuse a stale remote-tracking ref (origin/*) when Fetch=true
+			// failed; only allow fallback to an existing local ref for non-origin branch names.
+			isRemoteTracking := strings.HasPrefix(rawRef, "origin/") || strings.HasPrefix(rawRef, "refs/remotes/origin/")
+			if fetchErr != nil && (isRemoteTracking || !e.gitRefExists(prepCtx, repoRoot, opts.Git, rawRef, false)) {
 				return nil, fmt.Errorf("fetch git ref %q: %w", rawRef, fetchErr)
 			}
 		}

@@ -431,8 +431,11 @@ func startSerialShardedReview(
 					body = strings.TrimSpace(res.ErrorMessage)
 				}
 				if body != "" {
-					capturedSummary.Store(body)
-					if _, err := io.WriteString(out, body+"\n"); err != nil {
+					//Why: Bound retained single-shard fallback summary to DefaultMaxShardedReportBytes
+					// so retained BG task summaries stay within the same memory ceiling as multi-shard runs.
+					bounded := subagent.BoundShardFinalText(body, subagent.DefaultMaxShardedReportBytes)
+					capturedSummary.Store(bounded)
+					if _, err := io.WriteString(out, bounded+"\n"); err != nil {
 						return 1, err
 					}
 				}

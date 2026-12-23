@@ -937,3 +937,58 @@ func TestSanitizeModuleDisplay(t *testing.T) {
 		t.Fatalf("expected control characters stripped, got %q", got)
 	}
 }
+
+func TestPrepareReview_FetchFailureRejectsStaleOriginRef(t *testing.T) {
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "seed")
+	cloneDir := filepath.Join(tmp, "clone")
+	runGit := func(dir string, args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@e")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+		}
+	}
+	runGit(tmp, "init", "--bare", "-b", "main", originDir)
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(workDir, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workDir, "add", ".")
+	runGit(workDir, "commit", "-m", "v1")
+	runGit(workDir, "remote", "add", "origin", originDir)
+	runGit(workDir, "push", "-u", "origin", "main")
+	runGit(originDir, "update-server-info")
+
+	srv := httptest.NewServer(http.FileServer(http.Dir(originDir)))
+	runGit(tmp, "clone", srv.URL, cloneDir)
+	srv.Close() // Make origin unreachable so fetching origin/main must fail closed.
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         "pi",
+		DefaultTimeout: config.Duration{Duration: 10 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:  true,
+	}, tmp, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	_, err = eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "diff",
+		Project:  "github.com/acme/failclosed",
+		RepoRoot: cloneDir,
+		BaseRef:  "main",
+		HeadRef:  "origin/main",
+		Fetch:    true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "fetch git ref") {
+		t.Fatalf("expected fail-closed fetch error for stale origin/main, got: %v", err)
+	}
+}

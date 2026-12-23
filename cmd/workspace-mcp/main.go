@@ -504,7 +504,7 @@ func buildBuiltinOAuthServer(cfg *config.Config, logger *slog.Logger) (*security
 	}
 	var signingSecret []byte
 	if envName := strings.TrimSpace(bCfg.SigningSecretEnv); envName != "" {
-		raw := os.Getenv(envName)
+		raw := strings.TrimSpace(os.Getenv(envName))
 		if raw == "" {
 			//Why: Match buildPreviewService/client_secret_env fail-closed semantics so an unset
 			// configured signing_secret_env never silently downgrades to an ephemeral key.
