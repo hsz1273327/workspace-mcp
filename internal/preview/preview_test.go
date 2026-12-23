@@ -139,6 +139,26 @@ func (m *mockRESPServer) handleConn(conn net.Conn) {
 			_, _ = fmt.Fprintf(conn, "$%d\r\n", len(val))
 			_, _ = conn.Write(val)
 			_, _ = io.WriteString(conn, "\r\n")
+		case "DEL":
+			if !authed {
+				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
+				continue
+			}
+			if len(args) < 2 {
+				_, _ = io.WriteString(conn, "-ERR wrong number of arguments\r\n")
+				continue
+			}
+			m.mu.Lock()
+			key := string(args[1])
+			_, existed := m.store[key]
+			delete(m.store, key)
+			delete(m.ttls, key)
+			m.mu.Unlock()
+			if existed {
+				_, _ = io.WriteString(conn, ":1\r\n")
+			} else {
+				_, _ = io.WriteString(conn, ":0\r\n")
+			}
 		default:
 			_, _ = io.WriteString(conn, "-ERR unknown command\r\n")
 		}
@@ -373,5 +393,86 @@ func TestSanitizeFilenamePreservesValidUTF8(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, ".png") {
 		t.Fatalf("expected .png suffix preserved, got %q", got)
+	}
+}
+
+func TestRedisStoreDeleteSuccessAndIdempotent(t *testing.T) {
+	mock := startMockRESPServer(t, "")
+	store, err := NewRedisStore(RedisOptions{
+		URL:       "redis://" + mock.addr(),
+		KeyPrefix: "test:del:",
+	})
+	if err != nil {
+		t.Fatalf("NewRedisStore: %v", err)
+	}
+	ctx := context.Background()
+	art := Artifact{ID: "abc123", Filename: "a.txt", MIMEType: "text/plain", Size: 2, Data: []byte("hi")}
+	if err := store.Put(ctx, art, 1500*time.Millisecond); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	mock.mu.Lock()
+	gotTTL := mock.ttls["test:del:abc123"]
+	mock.mu.Unlock()
+	if gotTTL != 2 {
+		t.Fatalf("expected rounded-up EX=2 for 1.5s TTL, got %d", gotTTL)
+	}
+	if err := store.Delete(ctx, "abc123"); err != nil {
+		t.Fatalf("Delete existing: %v", err)
+	}
+	if _, found, err := store.Get(ctx, "abc123"); err != nil || found {
+		t.Fatalf("expected deleted artifact missing, got found=%v err=%v", found, err)
+	}
+	if err := store.Delete(ctx, "abc123"); err != nil {
+		t.Fatalf("idempotent Delete missing: %v", err)
+	}
+}
+
+func TestCeilTTLSeconds(t *testing.T) {
+	cases := []struct {
+		in   time.Duration
+		want int64
+	}{
+		{-time.Second, 1},
+		{0, 1},
+		{10 * time.Millisecond, 1},
+		{time.Second, 1},
+		{1001 * time.Millisecond, 2},
+		{2999 * time.Millisecond, 3},
+		{3 * time.Second, 3},
+	}
+	for _, tc := range cases {
+		if got := ceilTTLSeconds(tc.in); got != tc.want {
+			t.Fatalf("ceilTTLSeconds(%v) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestHTTPHandlerReturns503WhenReadSlotsSaturated(t *testing.T) {
+	store := &memGalleryStore{items: make(map[string]Artifact)}
+	svc, err := NewService(Options{
+		Store:              store,
+		PublicBaseURL:      "https://mcp.example.com",
+		SigningSecret:      []byte("0123456789abcdef0123456789abcdef"),
+		MaxConcurrentReads: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	res, err := svc.Create(context.Background(), "hello.txt", []byte("hello"), time.Minute, "c1", "test")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// Saturate the single read slot.
+	svc.readSlots <- struct{}{}
+	defer func() { <-svc.readSlots }()
+
+	req := httptest.NewRequest(http.MethodGet, res.URL, nil)
+	rec := httptest.NewRecorder()
+	svc.HTTPHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when saturated, got %d", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("expected Retry-After: 1, got %q", rec.Header().Get("Retry-After"))
 	}
 }
