@@ -238,6 +238,11 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	if err != nil || relSrc == "." || relSrc == ".." || strings.HasPrefix(relSrc, ".."+string(filepath.Separator)) {
 		return nil, fmt.Errorf("source %q is outside repository %q", source, project)
 	}
+	//Why: Check hidden dot-prefixed segments across the full root-relative path (not just relSrc)
+	// so hidden <host>/<owner>/<repo> segments cannot bypass the hidden-source guard.
+	if fullRelSrc, fullErr := filepath.Rel(s.guard.Root(), srcResolved); fullErr == nil && hasHiddenPathSegment(fullRelSrc) {
+		return nil, fmt.Errorf("source %q must not reference hidden dot-prefixed paths (such as .git or .env)", source)
+	}
 	for _, seg := range strings.Split(filepath.ToSlash(relSrc), "/") {
 		if strings.HasPrefix(seg, ".") {
 			return nil, fmt.Errorf("source %q must not reference hidden dot-prefixed paths (such as .git or .env)", source)

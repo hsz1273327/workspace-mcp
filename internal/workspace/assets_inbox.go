@@ -207,7 +207,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	if err != nil {
 		return nil, fmt.Errorf("initialize inbox guard: %w", err)
 	}
-	srcFile, srcResolved, err := inboxGuard.Open(trimmedSrc)
+	//Why: Use OpenWithinRoot so depth-3 assets inside inbox/outbox (e.g. a/b/c.txt) are not
+	// misinterpreted as a 3-segment <host>/<owner>/<repo> workspace root.
+	srcFile, srcResolved, err := inboxGuard.OpenWithinRoot(trimmedSrc)
 	if err != nil {
 		return nil, fmt.Errorf("open inbox source %q: %w", source, err)
 	}

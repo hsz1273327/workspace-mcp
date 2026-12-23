@@ -478,13 +478,37 @@ func (g *PathGuard) scanAliasesWithStats() (map[string]string, map[string]struct
 // workspace root otherwise. Using os.OpenRoot eliminates symlink-swap TOCTOU races
 // between path validation and file open.
 func (g *PathGuard) Open(target string) (*os.File, string, error) {
+	return g.openConfined(target, true)
+}
+
+// OpenWithinRoot opens target confined directly to g.root without inferring a 3-segment
+// <host>/<owner>/<repo> project root. Use for flat roots such as shared inbox/outbox where
+// valid asset paths may have 3 segments (e.g. a/b/c.txt).
+func (g *PathGuard) OpenWithinRoot(target string) (*os.File, string, error) {
+	return g.openConfined(target, false)
+}
+
+func (g *PathGuard) openConfined(target string, narrowToProject bool) (*os.File, string, error) {
 	resolved, err := g.Resolve(target)
 	if err != nil {
 		return nil, "", err
 	}
+	//Why: Reject .git metadata segments across the entire root-relative path BEFORE narrowing
+	// baseRoot to ProjectID(resolved); otherwise paths like github.com/org/.git/config hide
+	// the .git segment inside baseRoot and bypass both the segment check and isSameAsGitConfigFD.
+	relFromRoot, err := filepath.Rel(g.root, resolved)
+	if err != nil || relFromRoot == ".." || strings.HasPrefix(relFromRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relFromRoot) {
+		return nil, "", fmt.Errorf("path %q is outside confined root", target)
+	}
+	if HasGitMetadataSegment(relFromRoot) {
+		return nil, "", fmt.Errorf("path %q accesses protected .git metadata", target)
+	}
+
 	baseRoot := g.root
-	if proj := g.ProjectID(resolved); proj != "" {
-		baseRoot = filepath.Join(g.root, filepath.FromSlash(proj))
+	if narrowToProject {
+		if proj := g.ProjectID(resolved); proj != "" {
+			baseRoot = filepath.Join(g.root, filepath.FromSlash(proj))
+		}
 	}
 	rel, err := filepath.Rel(baseRoot, resolved)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
@@ -492,11 +516,6 @@ func (g *PathGuard) Open(target string) (*os.File, string, error) {
 	}
 	if rel == "." {
 		return nil, "", fmt.Errorf("path %q is a directory (not a regular file)", target)
-	}
-	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
-		if strings.EqualFold(seg, ".git") {
-			return nil, "", fmt.Errorf("path %q accesses protected .git metadata", target)
-		}
 	}
 	//Why: Walk from the trusted workspace root g.root segment-by-segment before deriving
 	// SafeRoot from the same pinned fd so an ancestor symlink swap on <root>/<host>/<owner>

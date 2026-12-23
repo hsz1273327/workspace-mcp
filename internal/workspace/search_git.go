@@ -281,10 +281,23 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	if beforeGitStatusExecHook != nil {
 		beforeGitStatusExecHook()
 	}
+	//Why: Re-verify the pinned directory immediately before invoking git -C so a swap before
+	// exec is rejected without executing git against an external repository.
+	if err := s.verifyPinnedDirUnchanged(workDir, pinnedDir); err != nil {
+		return nil, err
+	}
 	err = procutil.RunWithContext(cmdCtx, cmd)
+	//Why: Verify the pinned directory BEFORE returning any git error/stderr or parsing stdout
+	// so a swap during execution never leaks stderr or status output from an external repo.
+	if verifyErr := s.verifyPinnedDirUnchanged(workDir, pinnedDir); verifyErr != nil {
+		return nil, verifyErr
+	}
 	out := stdoutBuf.Bytes()
 	if err != nil {
 		detail := strings.TrimSpace(string(stderrBuf.Bytes()))
+		if stderrBuf.truncated {
+			detail += " (stderr truncated)"
+		}
 		if detail == "" {
 			detail = strings.TrimSpace(string(out))
 		}
@@ -294,11 +307,6 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	// status that could miss dirty files.
 	if stdoutBuf.truncated {
 		return nil, fmt.Errorf("git status output exceeded %d byte limit", maxGitStatusBytes)
-	}
-	//Why: Re-verify the directory handle after git completes so any concurrent symlink swap
-	// between pinning and git -C execution cannot leak status from an external repository.
-	if err := s.verifyPinnedDirUnchanged(workDir, pinnedDir); err != nil {
-		return nil, err
 	}
 
 	res := &GitStatusResult{

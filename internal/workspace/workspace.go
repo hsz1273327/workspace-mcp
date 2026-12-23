@@ -151,7 +151,15 @@ func (s *Service) ResolveWorkDir(target string) (string, string, string, error) 
 
 // ListWorkspaces discovers allowed repositories organized as <root>/<host>/<owner>/<repo>.
 func (s *Service) ListWorkspaces() ([]Info, error) {
-	hosts, err := os.ReadDir(s.guard.Root())
+	//Why: Walk from an fd-pinned *os.Root and open each host/owner/repo via openPinnedChildDir
+	// so concurrent symlink swaps cannot cause discovery to traverse outside the workspace root.
+	wsRoot, err := security.OpenSafeOSRoot(s.guard.Root())
+	if err != nil {
+		return nil, fmt.Errorf("read workspace root: %w", err)
+	}
+	defer func() { _ = wsRoot.Close() }()
+
+	hosts, err := fs.ReadDir(wsRoot.FS(), ".")
 	if err != nil {
 		return nil, fmt.Errorf("read workspace root: %w", err)
 	}
@@ -159,34 +167,49 @@ func (s *Service) ListWorkspaces() ([]Info, error) {
 	var result []Info
 	for _, hostEntry := range hosts {
 		host := hostEntry.Name()
-		if !hostEntry.IsDir() || strings.HasPrefix(host, ".") {
+		if !hostEntry.IsDir() || hostEntry.Type()&os.ModeSymlink != 0 || strings.HasPrefix(host, ".") {
 			continue
 		}
-		hostPath := filepath.Join(s.guard.Root(), host)
-		owners, ownerErr := os.ReadDir(hostPath)
+		hostRoot, hErr := openPinnedChildDir(wsRoot, host)
+		if hErr != nil {
+			continue
+		}
+		owners, ownerErr := fs.ReadDir(hostRoot.FS(), ".")
 		if ownerErr != nil {
+			_ = hostRoot.Close()
 			continue
 		}
 		for _, ownerEntry := range owners {
 			owner := ownerEntry.Name()
-			if !ownerEntry.IsDir() || strings.HasPrefix(owner, ".") {
+			if !ownerEntry.IsDir() || ownerEntry.Type()&os.ModeSymlink != 0 || strings.HasPrefix(owner, ".") {
 				continue
 			}
-			ownerPath := filepath.Join(hostPath, owner)
-			repos, repoErr := os.ReadDir(ownerPath)
+			ownerRoot, oErr := openPinnedChildDir(hostRoot, owner)
+			if oErr != nil {
+				continue
+			}
+			repos, repoErr := fs.ReadDir(ownerRoot.FS(), ".")
 			if repoErr != nil {
+				_ = ownerRoot.Close()
 				continue
 			}
 			for _, repoEntry := range repos {
 				repo := repoEntry.Name()
-				if !repoEntry.IsDir() || strings.HasPrefix(repo, ".") {
+				if !repoEntry.IsDir() || repoEntry.Type()&os.ModeSymlink != 0 || strings.HasPrefix(repo, ".") {
 					continue
 				}
 				name := host + "/" + owner + "/" + repo
 				if !s.guard.IsProjectAllowed(name) {
 					continue
 				}
-				fullPath := filepath.Join(ownerPath, repo)
+				repoRoot, rErr := openPinnedChildDir(ownerRoot, repo)
+				if rErr != nil {
+					continue
+				}
+				fullPath := filepath.Join(s.guard.Root(), host, owner, repo)
+				hasDC := rootFileExists(repoRoot, filepath.Join(".devcontainer", "devcontainer.json"))
+				_, gitErr := repoRoot.Lstat(".git")
+				_ = repoRoot.Close()
 				result = append(result, Info{
 					Alias:           security.WorkspaceAlias(name),
 					Name:            name,
@@ -194,11 +217,13 @@ func (s *Service) ListWorkspaces() ([]Info, error) {
 					Owner:           owner,
 					Repo:            repo,
 					Path:            fullPath,
-					HasDevContainer: fileExists(filepath.Join(fullPath, ".devcontainer", "devcontainer.json")),
-					IsGitRepo:       pathExists(filepath.Join(fullPath, ".git")),
+					HasDevContainer: hasDC,
+					IsGitRepo:       gitErr == nil,
 				})
 			}
+			_ = ownerRoot.Close()
 		}
+		_ = hostRoot.Close()
 	}
 
 	// If two repositories collide on the same workspace alias, fall back to the
@@ -289,8 +314,13 @@ func (s *Service) ListDir(dir string, maxDepth int, includeHidden bool, maxEntri
 			return nil
 		}
 
-		if d.IsDir() && isSkippedRepoDirName(name) {
-			return fs.SkipDir
+		//Why: Filter skipped repo names (notably .git) regardless of entry type so a .git
+		// pointer file (linked worktree/submodule) or symlink is not exposed when includeHidden=true.
+		if isSkippedRepoDirName(name) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 
 		if len(entries) >= maxEntries {
@@ -399,12 +429,27 @@ func (s *Service) buildListDirResult(resolved string, entries []DirEntry, trunca
 	}
 }
 
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
+func openPinnedChildDir(parent *os.Root, name string) (*os.Root, error) {
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("not a regular directory: %q", name)
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	openedInfo, err := child.Stat(".")
+	if err != nil || !os.SameFile(info, openedInfo) {
+		_ = child.Close()
+		return nil, fmt.Errorf("directory %q changed concurrently", name)
+	}
+	return child, nil
 }
 
-func pathExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
+func rootFileExists(root *os.Root, rel string) bool {
+	info, err := root.Lstat(rel)
+	return err == nil && info.Mode().IsRegular()
 }

@@ -80,32 +80,53 @@ func commitStagedPatches(root *os.Root, staged []stagedFilePatch) error {
 	applied := make([]stagedFilePatch, 0, len(staged))
 	var createdDirs []string
 
-	rollback := func() {
+	//Why: Surface every rollback error alongside the original apply failure so callers know
+	// if a failed patch could not be fully rolled back.
+	rollback := func() error {
+		var rbErrs []error
 		for i := len(applied) - 1; i >= 0; i-- {
 			st := applied[i]
 			switch st.op {
 			case patchOpCreate:
-				_ = removeRegularInParentRoot(root, st.relPath)
+				if err := removeRegularInParentRoot(root, st.relPath); err != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("rollback remove %q: %w", st.relPath, err))
+				}
 			case patchOpModify, patchOpDelete:
 				parentRoot, _, owned, err := openNoSymlinkParentRootTracked(root, path.Dir(st.relPath), true)
-				if err == nil {
-					_ = writeAtomicInParentRoot(parentRoot, path.Base(st.relPath), st.origBytes, st.origMode, false)
-					if owned {
-						_ = parentRoot.Close()
-					}
+				if err != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("rollback open parent %q: %w", st.relPath, err))
+					continue
+				}
+				if err := writeAtomicInParentRoot(parentRoot, path.Base(st.relPath), st.origBytes, st.origMode, false); err != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("rollback restore %q: %w", st.relPath, err))
+				}
+				if owned {
+					_ = parentRoot.Close()
 				}
 			}
 		}
 		for i := len(createdDirs) - 1; i >= 0; i-- {
 			dirRel := createdDirs[i]
 			parentRoot, _, owned, err := openNoSymlinkParentRootTracked(root, path.Dir(dirRel), false)
-			if err == nil {
-				_ = parentRoot.Remove(path.Base(dirRel))
-				if owned {
-					_ = parentRoot.Close()
-				}
+			if err != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback open created dir parent %q: %w", dirRel, err))
+				continue
+			}
+			if err := parentRoot.Remove(path.Base(dirRel)); err != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback remove dir %q: %w", dirRel, err))
+			}
+			if owned {
+				_ = parentRoot.Close()
 			}
 		}
+		return errors.Join(rbErrs...)
+	}
+
+	failWithRollback := func(cause error) error {
+		if rbErr := rollback(); rbErr != nil {
+			return errors.Join(cause, fmt.Errorf("patch rollback incomplete: %w", rbErr))
+		}
+		return cause
 	}
 
 	for _, st := range staged {
@@ -114,35 +135,30 @@ func commitStagedPatches(root *os.Root, staged []stagedFilePatch) error {
 			parentRoot, dirs, owned, err := openNoSymlinkParentRootTracked(root, path.Dir(st.relPath), true)
 			createdDirs = append(createdDirs, dirs...)
 			if err != nil {
-				rollback()
-				return fmt.Errorf("create parent directories for %q: %w", st.relPath, err)
+				return failWithRollback(fmt.Errorf("create parent directories for %q: %w", st.relPath, err))
 			}
 			writeErr := writeAtomicInParentRoot(parentRoot, path.Base(st.relPath), st.newBytes, st.origMode, true)
 			if owned {
 				_ = parentRoot.Close()
 			}
 			if writeErr != nil {
-				rollback()
-				return fmt.Errorf("write %q: %w", st.relPath, writeErr)
+				return failWithRollback(fmt.Errorf("write %q: %w", st.relPath, writeErr))
 			}
 		case patchOpModify:
 			parentRoot, _, owned, err := openNoSymlinkParentRootTracked(root, path.Dir(st.relPath), false)
 			if err != nil {
-				rollback()
-				return fmt.Errorf("open parent directory for %q: %w", st.relPath, err)
+				return failWithRollback(fmt.Errorf("open parent directory for %q: %w", st.relPath, err))
 			}
 			writeErr := writeAtomicInParentRoot(parentRoot, path.Base(st.relPath), st.newBytes, st.origMode, false)
 			if owned {
 				_ = parentRoot.Close()
 			}
 			if writeErr != nil {
-				rollback()
-				return fmt.Errorf("write %q: %w", st.relPath, writeErr)
+				return failWithRollback(fmt.Errorf("write %q: %w", st.relPath, writeErr))
 			}
 		case patchOpDelete:
 			if err := removeRegularInParentRoot(root, st.relPath); err != nil {
-				rollback()
-				return fmt.Errorf("delete %q: %w", st.relPath, err)
+				return failWithRollback(fmt.Errorf("delete %q: %w", st.relPath, err))
 			}
 		}
 		applied = append(applied, st)
