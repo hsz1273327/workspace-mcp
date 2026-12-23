@@ -103,6 +103,16 @@ func PlanReviewShardsWithLimit(files []string, maxShards int) []ReviewShard {
 		}
 		sort.Strings(merged)
 		catchAllName := fmt.Sprintf("other (%d modules)", len(overflowKeys))
+		//Why: Avoid colliding with an existing kept directory name like "other (2 modules)".
+		if _, exists := buckets[catchAllName]; exists {
+			for n := 2; ; n++ {
+				candidate := fmt.Sprintf("other (%d modules, #%d)", len(overflowKeys), n)
+				if _, taken := buckets[candidate]; !taken {
+					catchAllName = candidate
+					break
+				}
+			}
+		}
 		if keep == 0 {
 			keys = []string{catchAllName}
 		} else {
@@ -356,6 +366,11 @@ func (e *Engine) collectShardDiffPatch(ctx context.Context, workDir string, gitH
 		truncated bool
 	)
 	for idx, chunk := range chunks {
+		if err := ctx.Err(); err != nil {
+			truncated = true
+			parts = append(parts, fmt.Sprintf("(diff patch stopped at chunk %d/%d: %s; inspect changed files with read/grep)", idx+1, len(chunks), BoundShardErrorMessage(err.Error(), 256)))
+			break
+		}
 		remaining := maxBytes - usedBytes
 		if remaining <= 0 {
 			truncated = true
@@ -364,7 +379,15 @@ func (e *Engine) collectShardDiffPatch(ctx context.Context, workDir string, gitH
 		chunkOut, chunkTruncated, err := e.collectDiffPatch(ctx, workDir, gitHelper, resolvedBase, resolvedHead, isolated, chunk, remaining)
 		if err != nil {
 			slog.Warn("sharded review diff patch chunk degraded", "chunk", idx+1, "total_chunks", len(chunks), "err", err)
-			parts = append(parts, fmt.Sprintf("(diff patch chunk %d/%d unavailable: %v; inspect changed files with read/grep)", idx+1, len(chunks), err))
+			msg := fmt.Sprintf("(diff patch chunk %d/%d unavailable: %s; inspect changed files with read/grep)", idx+1, len(chunks), BoundShardErrorMessage(err.Error(), 256))
+			parts = append(parts, msg)
+			usedBytes += len(msg) + 1
+			//Why: Charge error markers against maxBytes and stop promptly on cancellation
+			// so failing chunks cannot grow patch output unboundedly or stall after cancel.
+			if ctx.Err() != nil || usedBytes >= maxBytes {
+				truncated = true
+				break
+			}
 			continue
 		}
 		if strings.TrimSpace(chunkOut) == "" {
@@ -669,6 +692,26 @@ func BoundShardFinalText(text string, maxBytes int) string {
 	return strings.TrimRight(truncateUTF8Bytes(trimmed, budget), "\n") + marker
 }
 
+// DefaultMaxShardErrorMessageBytes caps an individual shard's retained ErrorMessage.
+const DefaultMaxShardErrorMessageBytes = 4 * 1024
+
+// BoundShardErrorMessage trims an individual shard's ErrorMessage to maxBytes
+// (defaulting to DefaultMaxShardErrorMessageBytes) with an explicit truncation marker.
+func BoundShardErrorMessage(text string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxShardErrorMessageBytes
+	}
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	const marker = " ... [truncated]"
+	if budget := maxBytes - len(marker); budget > 0 {
+		return truncateUTF8Bytes(trimmed, budget) + marker
+	}
+	return truncateUTF8Bytes(trimmed, maxBytes)
+}
+
 // FormatShardedReviewReport formats all shard outcomes into one unified markdown report.
 func FormatShardedReviewReport(verdict string, outcomes []ReviewShardOutcome) string {
 	return FormatShardedReviewReportBounded(verdict, outcomes, defaultMaxShardedReportBytes)
@@ -707,7 +750,13 @@ func FormatShardedReviewReportBounded(verdict string, outcomes []ReviewShardOutc
 		fmt.Fprintf(&secHdr, "\n---\n\n### Shard %d/%d: `%s` (`%s`)\n\n",
 			o.Shard.Index, o.Shard.Total, safeMod, o.Verdict)
 		if o.ErrorMessage != "" {
-			fmt.Fprintf(&secHdr, "Error: %s\n\n", o.ErrorMessage)
+			errBudget := DefaultMaxShardErrorMessageBytes
+			if maxTotalBytes > 0 {
+				if maxErr := maxTotalBytes / 4; maxErr > 0 && maxErr < errBudget {
+					errBudget = maxErr
+				}
+			}
+			fmt.Fprintf(&secHdr, "Error: %s\n\n", BoundShardErrorMessage(o.ErrorMessage, errBudget))
 		}
 		headerStr := secHdr.String()
 		if maxTotalBytes > 0 {

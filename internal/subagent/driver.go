@@ -447,7 +447,9 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 			if !security.SpanInsidePlaceholder(rStart, rEnd, pSpans) {
 				spans = append(spans, byteSpan{start: rStart, end: rEnd})
 			}
-			pos = rEnd
+			//Why: Advance by 1 byte so overlapping/self-overlapping matches are
+			// collected and merged below instead of leaking trailing secret bytes.
+			pos = rStart + 1
 		}
 	}
 
@@ -469,7 +471,7 @@ func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
 				if !security.SpanInsidePlaceholder(rStart, rEnd, pSpans) {
 					spans = append(spans, byteSpan{start: rStart, end: rEnd})
 				}
-				pos = dEnd
+				pos = dStart + 1
 			}
 		}
 		if len(editLayers) >= security.MaxJSONEscapeDecodeDepth || bytes.IndexByte(curr, '\\') < 0 {

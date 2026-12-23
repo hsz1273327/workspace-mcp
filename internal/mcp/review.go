@@ -476,7 +476,7 @@ func startSerialShardedReview(
 						Status:       "cancelled",
 						Verdict:      "UNKNOWN",
 						ExitCode:     -1,
-						ErrorMessage: err.Error(),
+						ErrorMessage: subagent.BoundShardErrorMessage(err.Error(), subagent.DefaultMaxShardErrorMessageBytes),
 					})
 					continue
 				}
@@ -492,7 +492,14 @@ func startSerialShardedReview(
 				outcome := subagent.ReviewShardOutcome{Shard: shard, Verdict: "UNKNOWN"}
 				if runErr != nil {
 					outcome.ExitCode = -1
-					outcome.ErrorMessage = runErr.Error()
+					errBudget := subagent.DefaultMaxShardErrorMessageBytes
+					if remainingTextBudget < errBudget {
+						errBudget = remainingTextBudget
+					}
+					if errBudget > 0 {
+						outcome.ErrorMessage = subagent.BoundShardErrorMessage(runErr.Error(), errBudget)
+						remainingTextBudget -= len(outcome.ErrorMessage)
+					}
 					if errors.Is(runErr, context.DeadlineExceeded) {
 						//Why: Engine.Run can surface a pre-start or PrepareCommand deadline
 						// via runErr instead of res.TimedOut; classify it as timed_out so
@@ -506,7 +513,16 @@ func startSerialShardedReview(
 					outcome.ExitCode = res.ExitCode
 					outcome.DurationMs = res.DurationMs
 					outcome.TimedOut = res.TimedOut
-					outcome.ErrorMessage = res.ErrorMessage
+					if res.ErrorMessage != "" {
+						errBudget := subagent.DefaultMaxShardErrorMessageBytes
+						if remainingTextBudget < errBudget {
+							errBudget = remainingTextBudget
+						}
+						if errBudget > 0 {
+							outcome.ErrorMessage = subagent.BoundShardErrorMessage(res.ErrorMessage, errBudget)
+							remainingTextBudget -= len(outcome.ErrorMessage)
+						}
+					}
 					outcome.StopReason = res.StopReason
 					//Why: Parse the verdict from full shard text first, then bound
 					// retained FinalText both per-shard and across all shards so

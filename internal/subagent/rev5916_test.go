@@ -671,3 +671,39 @@ func TestRecoverBaselineOnSnapshotError_FailsClosedOnReopenedInodeMismatch(t *te
 		t.Fatalf("recovery should not write baseline files into swapped directory, statErr=%v", statErr)
 	}
 }
+
+func TestRedactSecretsWithJSONEscapes_OverlappingAndSelfOverlapping(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		secrets []string
+		want    string
+	}{
+		{
+			name:    "raw_cross_overlap",
+			input:   "abcde",
+			secrets: []string{"abc", "cde"},
+			want:    "[REDACTED]",
+		},
+		{
+			name:    "raw_self_overlap",
+			input:   "aaaaa",
+			secrets: []string{"aaa"},
+			want:    "[REDACTED]",
+		},
+		{
+			name:    "json_escaped_overlap",
+			input:   `{"k":"a\nb\nc\nd"}`,
+			secrets: []string{"a\nb\nc", "b\nc\nd"},
+			want:    `{"k":"[REDACTED]"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := string(redactSecretsWithJSONEscapes([]byte(tc.input), tc.secrets))
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

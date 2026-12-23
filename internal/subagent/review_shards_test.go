@@ -804,3 +804,60 @@ func TestPrepareShardReview_PopulatesResolvedRefsAndCleanPaths(t *testing.T) {
 		t.Fatalf("expected CleanPaths to match shard files, got %v", prep.CleanPaths)
 	}
 }
+
+func TestPlanReviewShards_CatchAllCollisionDeduplicated(t *testing.T) {
+	files := []string{
+		"alpha/a.go",
+		"other (2 modules)/keep.go",
+		"z1/b.go",
+		"z2/c.go",
+	}
+	shards := PlanReviewShardsWithLimit(files, 3)
+	if len(shards) != 3 {
+		t.Fatalf("expected 3 shards, got %d: %+v", len(shards), shards)
+	}
+	seen := make(map[string]bool)
+	totalFiles := 0
+	for _, s := range shards {
+		if seen[s.Module] {
+			t.Fatalf("duplicate shard module name %q", s.Module)
+		}
+		seen[s.Module] = true
+		totalFiles += len(s.Files)
+	}
+	if totalFiles != len(files) {
+		t.Fatalf("expected %d total files preserved across shards, got %d: %+v", len(files), totalFiles, shards)
+	}
+}
+
+func TestBoundShardErrorMessage(t *testing.T) {
+	longErr := strings.Repeat("e", DefaultMaxShardErrorMessageBytes+500)
+	got := BoundShardErrorMessage(longErr, 0)
+	if len(got) > DefaultMaxShardErrorMessageBytes {
+		t.Fatalf("expected length <= %d, got %d", DefaultMaxShardErrorMessageBytes, len(got))
+	}
+	if !strings.Contains(got, "[truncated]") {
+		t.Fatalf("expected truncation marker, got %q", got)
+	}
+	report := FormatShardedReviewReportBounded("REQUEST_CHANGES", []ReviewShardOutcome{
+		{
+			Shard:        ReviewShard{Index: 1, Total: 1, Module: "m", Files: []string{"m/a.go"}},
+			Status:       "failed",
+			Verdict:      "UNKNOWN",
+			ErrorMessage: longErr,
+		},
+	}, 1024)
+	if len(report) > 1024 {
+		t.Fatalf("expected bounded report <= 1024 bytes, got %d", len(report))
+	}
+}
+
+func TestCollectShardDiffPatch_StopsOnCancelledContext(t *testing.T) {
+	eng := &Engine{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	out := eng.collectShardDiffPatch(ctx, t.TempDir(), nil, "base", "head", true, []string{"a.go", "b.go"}, nil, 4096)
+	if !strings.Contains(out, "stopped at chunk 1/") {
+		t.Fatalf("expected cancelled marker at chunk 1, got %q", out)
+	}
+}
