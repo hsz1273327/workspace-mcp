@@ -27,6 +27,15 @@ func (e *Engine) reviewMaxDiffBytes() int {
 	return e.cfg.ReviewMaxDiffBytes
 }
 
+const defaultReviewGitMaxOutputBytes = 4 * 1024 * 1024
+
+func (e *Engine) maxReviewGitOutputBytes() int {
+	if e != nil && e.reviewGitMaxOutputBytes > 0 {
+		return e.reviewGitMaxOutputBytes
+	}
+	return defaultReviewGitMaxOutputBytes
+}
+
 func (e *Engine) runGitDiffRange(ctx context.Context, workDir string, gitHelper GitCommandHelper, rangeSpec string, extraFlags, paths []string) (string, error) {
 	buildArgs := func(r string) []string {
 		args := make([]string, 0, len(extraFlags)+len(paths)+3)
@@ -45,6 +54,34 @@ func (e *Engine) runGitDiffRange(ctx context.Context, workDir string, gitHelper 
 		out, err = e.runGit(ctx, workDir, gitHelper, buildArgs(strings.Replace(rangeSpec, "...", "..", 1))...)
 	}
 	return out, err
+}
+
+// Why: Sharded review file discovery must fail closed on output truncation rather
+// than silently dropping files from the shard inventory.
+func (e *Engine) runGitDiffRangeStrict(ctx context.Context, workDir string, gitHelper GitCommandHelper, rangeSpec string, extraFlags, paths []string) (string, error) {
+	buildArgs := func(r string) []string {
+		args := make([]string, 0, len(extraFlags)+len(paths)+3)
+		args = append(args, "diff")
+		args = append(args, extraFlags...)
+		args = append(args, r)
+		if len(paths) > 0 {
+			args = append(args, "--")
+			args = append(args, paths...)
+		}
+		return args
+	}
+	out, truncated, err := e.runGitOutput(ctx, workDir, gitHelper, buildArgs(rangeSpec)...)
+	if err != nil {
+		// Fallback to two-dot diff when there is no common merge-base (e.g. shallow clone).
+		out, truncated, err = e.runGitOutput(ctx, workDir, gitHelper, buildArgs(strings.Replace(rangeSpec, "...", "..", 1))...)
+	}
+	if err != nil {
+		return "", err
+	}
+	if truncated {
+		return "", fmt.Errorf("git diff %s output exceeded %d byte limit", rangeSpec, e.maxReviewGitOutputBytes())
+	}
+	return out, nil
 }
 
 func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string) (string, error) {
@@ -113,16 +150,16 @@ func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHe
 }
 
 func (e *Engine) collectDiffPatchBestEffort(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string, maxBytes int) string {
-	diffPatch, err := e.collectDiffPatch(ctx, workDir, gitHelper, resolvedBase, resolvedHead, isolated, paths, maxBytes)
+	diffPatch, _, err := e.collectDiffPatch(ctx, workDir, gitHelper, resolvedBase, resolvedHead, isolated, paths, maxBytes)
 	if err != nil {
 		return fmt.Sprintf("(diff patch unavailable: %v; inspect changed files with read/grep)", err)
 	}
 	return diffPatch
 }
 
-func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string, maxBytes int) (string, error) {
+func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string, maxBytes int) (string, bool, error) {
 	if maxBytes <= 0 {
-		return "", nil
+		return "", false, nil
 	}
 	var sections []string
 
@@ -133,7 +170,7 @@ func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper
 		}
 		out, err := e.runGitDiffRange(ctx, workDir, gitHelper, rangeSpec, []string{"--no-color", "--unified=3"}, paths)
 		if err != nil {
-			return "", fmt.Errorf("compute git diff patch: %w", err)
+			return "", false, fmt.Errorf("compute git diff patch: %w", err)
 		}
 		if s := strings.TrimSpace(out); s != "" {
 			sections = append(sections, s)
@@ -167,7 +204,9 @@ func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper
 	}
 
 	combined := strings.ToValidUTF8(strings.Join(sections, "\n\n"), "\uFFFD")
+	truncated := false
 	if len(combined) > maxBytes {
+		truncated = true
 		marker := "\n... [diff truncated at " + strconv.Itoa(maxBytes) + " bytes; inspect remaining changed files with read/grep]"
 		if budget := maxBytes - len(marker); budget > 0 {
 			combined = truncateUTF8Bytes(combined, budget) + marker
@@ -175,7 +214,7 @@ func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper
 			combined = truncateUTF8Bytes(combined, maxBytes)
 		}
 	}
-	return combined, nil
+	return combined, truncated, nil
 }
 
 func markdownCodeFence(content string) string {
@@ -199,7 +238,21 @@ func markdownCodeFence(content string) string {
 }
 
 func buildFetchRefspec(ref string) string {
-	if strings.HasPrefix(ref, "refs/") || strings.HasPrefix(ref, "origin/") || isHexSHA(ref) {
+	//Why: Translate origin/<branch> and refs/remotes/origin/<branch> into an explicit
+	// remote-tracking refspec because git fetch origin origin/<branch> fails against
+	// remotes that only expose refs/heads/<branch>, which would otherwise silently
+	// fall back to a stale local remote-tracking ref.
+	if strings.HasPrefix(ref, "origin/") {
+		if branch := strings.TrimPrefix(ref, "origin/"); branch != "" {
+			return "+refs/heads/" + branch + ":refs/remotes/origin/" + branch
+		}
+	}
+	if strings.HasPrefix(ref, "refs/remotes/origin/") {
+		if branch := strings.TrimPrefix(ref, "refs/remotes/origin/"); branch != "" {
+			return "+refs/heads/" + branch + ":refs/remotes/origin/" + branch
+		}
+	}
+	if strings.HasPrefix(ref, "refs/") || isHexSHA(ref) {
 		return ref
 	}
 	return "+refs/heads/" + ref + ":refs/remotes/origin/" + ref
@@ -297,8 +350,26 @@ func isRemoteGitSubcommand(args []string) bool {
 }
 
 func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHelper, args ...string) (string, error) {
-	if err := security.ValidateRepoGitConfig(dir); err != nil {
+	out, _, err := e.runGitOutput(ctx, dir, gitHelper, args...)
+	return out, err
+}
+
+// Why: File-inventory commands (e.g. ls-files -z, diff --name-only -z) feed shard
+// planning directly; silently truncating mid-list would yield an incomplete review.
+func (e *Engine) runGitStrict(ctx context.Context, dir string, gitHelper GitCommandHelper, args ...string) (string, error) {
+	out, truncated, err := e.runGitOutput(ctx, dir, gitHelper, args...)
+	if err != nil {
 		return "", err
+	}
+	if truncated {
+		return "", fmt.Errorf("git %s output exceeded %d byte limit", strings.Join(args, " "), e.maxReviewGitOutputBytes())
+	}
+	return out, nil
+}
+
+func (e *Engine) runGitOutput(ctx context.Context, dir string, gitHelper GitCommandHelper, args ...string) (string, bool, error) {
+	if err := security.ValidateRepoGitConfig(dir); err != nil {
+		return "", false, err
 	}
 	if gitHelper != nil && isRemoteGitSubcommand(args) {
 		if remoteValidator, ok := gitHelper.(interface {
@@ -310,7 +381,7 @@ func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHel
 			}
 			if project := e.canonicalProjectForDir(baseDir); project != "" {
 				if err := remoteValidator.ValidateGitRemotesForProject(baseDir, project); err != nil {
-					return "", err
+					return "", false, err
 				}
 			}
 		}
@@ -358,8 +429,7 @@ func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHel
 	// in their own process group with bounded WaitDelay so timeouts never hang on open pipes.
 	cmd.Env = security.MergeEnvPairs(cmdEnv, []string{"GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat"})
 
-	const maxReviewGitOutputBytes = 4 * 1024 * 1024
-	outBuf := &reviewBoundedBuffer{limit: maxReviewGitOutputBytes}
+	outBuf := &reviewBoundedBuffer{limit: e.maxReviewGitOutputBytes()}
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
 	err := procutil.RunWithContext(ctx, cmd)
@@ -370,9 +440,9 @@ func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHel
 	}
 	clean = e.RedactSecrets(clean)
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(clean)))
+		return "", outBuf.truncated, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(clean)))
 	}
-	return string(clean), nil
+	return string(clean), outBuf.truncated, nil
 }
 
 func (e *Engine) collectFullRepoInventory(ctx context.Context, workDir string, gitHelper GitCommandHelper, paths []string) (string, error) {

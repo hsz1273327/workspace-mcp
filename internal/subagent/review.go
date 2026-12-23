@@ -103,17 +103,25 @@ type ReviewPrepareOptions struct {
 // PreparedReview holds the isolated review working directory (or current repo working tree),
 // resolved git metadata, built-in review prompt, and an idempotent cleanup hook.
 type PreparedReview struct {
-	Mode          ReviewMode
-	Project       string
-	RepoRoot      string
-	ReviewWorkDir string
-	BaseRef       string
-	HeadRef       string
-	Isolated      bool
-	ChangeSummary string
-	DiffPatch     string
-	Prompt        string
-	Cleanup       func()
+	Mode              ReviewMode
+	Project           string
+	RepoRoot          string
+	ReviewWorkDir     string
+	BaseRef           string
+	HeadRef           string
+	ResolvedBase      string
+	ResolvedHead      string
+	CleanPaths        []string
+	ExcludePaths      []string
+	ExcludeCategories []string
+	MinSeverity       string
+	Focus             string
+	Template          string
+	Isolated          bool
+	ChangeSummary     string
+	DiffPatch         string
+	Prompt            string
+	Cleanup           func()
 }
 
 // ReviewResult extends RunResult with resolved review target metadata.
@@ -152,6 +160,9 @@ func ValidateReviewPaths(paths []string) ([]string, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
+	if len(paths) > maxReviewExcludePaths {
+		return nil, fmt.Errorf("too many review paths: got %d, max %d", len(paths), maxReviewExcludePaths)
+	}
 	out := make([]string, 0, len(paths))
 	seen := make(map[string]struct{}, len(paths))
 	for _, raw := range paths {
@@ -159,11 +170,14 @@ func ValidateReviewPaths(paths []string) ([]string, error) {
 		if p == "" {
 			continue
 		}
+		if len(p) > maxReviewExcludePathLen {
+			return nil, fmt.Errorf("invalid review path %q: exceeds %d characters", raw, maxReviewExcludePathLen)
+		}
 		//Why: Reject leading ':' because git still interprets pathspec magic
 		// (e.g. ":/", ":(top,...)", ":(glob)**") after "--", which would let callers
 		// broaden or reinterpret the requested repository-relative review scope.
-		// Use hasControlRune to match ValidateReviewExcludePaths across all C0/DEL runes.
-		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || filepath.IsAbs(p) || hasControlRune(p) {
+		// Match ValidateReviewExcludePaths on backslashes and C0/DEL control runes.
+		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || filepath.IsAbs(p) || strings.ContainsRune(p, '\\') || hasControlRune(p) {
 			return nil, fmt.Errorf("invalid review path %q", raw)
 		}
 		cleaned := filepath.ToSlash(filepath.Clean(p))
@@ -241,7 +255,10 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		if sha, ok := fetchedSHAs[baseRef]; ok {
 			resolvedBase = sha
 		} else {
-			resolvedBase, err = e.resolveGitRef(prepCtx, repoRoot, opts.Git, baseRef, opts.Fetch)
+			//Why: HEAD is never fetched into origin/HEAD by fetchReviewRefs; keep HEAD
+			// anchored to the local checkout rather than a potentially stale origin/HEAD.
+			preferOrigin := opts.Fetch && !strings.EqualFold(baseRef, "HEAD")
+			resolvedBase, err = e.resolveGitRef(prepCtx, repoRoot, opts.Git, baseRef, preferOrigin)
 			if err != nil {
 				return nil, fmt.Errorf("resolve base_ref %q: %w", baseRef, err)
 			}
@@ -290,17 +307,25 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	})
 
 	return &PreparedReview{
-		Mode:          mode,
-		Project:       strings.TrimSpace(opts.Project),
-		RepoRoot:      repoRoot,
-		ReviewWorkDir: reviewWorkDir,
-		BaseRef:       baseRef,
-		HeadRef:       headRef,
-		Isolated:      isolated,
-		ChangeSummary: summary,
-		DiffPatch:     diffPatch,
-		Prompt:        prompt,
-		Cleanup:       cleanup,
+		Mode:              mode,
+		Project:           strings.TrimSpace(opts.Project),
+		RepoRoot:          repoRoot,
+		ReviewWorkDir:     reviewWorkDir,
+		BaseRef:           baseRef,
+		HeadRef:           headRef,
+		ResolvedBase:      resolvedBase,
+		ResolvedHead:      resolvedHead,
+		CleanPaths:        cleanPaths,
+		ExcludePaths:      excludePaths,
+		ExcludeCategories: excludeCategories,
+		MinSeverity:       minSeverity,
+		Focus:             strings.TrimSpace(opts.Focus),
+		Template:          template,
+		Isolated:          isolated,
+		ChangeSummary:     summary,
+		DiffPatch:         diffPatch,
+		Prompt:            prompt,
+		Cleanup:           cleanup,
 	}, nil
 }
 
@@ -499,19 +524,35 @@ func (e *Engine) fetchReviewRefs(prepCtx context.Context, repoRoot string, opts 
 		}
 		refSpec := buildFetchRefspec(rawRef)
 		_, fetchErr := e.runGit(prepCtx, repoRoot, opts.Git, "fetch", "--no-tags", "origin", refSpec)
+		usedFallback := false
 		if fetchErr != nil {
-			// Fallback to plain ref fetch (e.g. tags or raw commit SHAs).
+			// Fallback to plain ref fetch (e.g. short tags or raw commit SHAs).
 			if refSpec != rawRef {
 				_, fetchErr = e.runGit(prepCtx, repoRoot, opts.Git, "fetch", "--no-tags", "origin", rawRef)
+				if fetchErr == nil {
+					usedFallback = true
+				}
 			}
-			if fetchErr != nil && !e.gitRefExists(prepCtx, repoRoot, opts.Git, rawRef, true) {
-				return nil, fmt.Errorf("fetch git ref %q: %w", rawRef, fetchErr)
+			//Why: Never silently reuse a stale remote-tracking ref (origin/*) when Fetch=true
+			// failed; only allow fallback to an existing local ref for non-origin branch names.
+			isRemoteTracking := strings.HasPrefix(rawRef, "origin/") || strings.HasPrefix(rawRef, "refs/remotes/origin/")
+			if fetchErr != nil {
+				if isRemoteTracking {
+					return nil, fmt.Errorf("fetch git ref %q: %w", rawRef, fetchErr)
+				}
+				localSHA, localErr := e.resolveGitRef(prepCtx, repoRoot, opts.Git, rawRef, false)
+				if localErr != nil || strings.TrimSpace(localSHA) == "" {
+					return nil, fmt.Errorf("fetch git ref %q: %w", rawRef, fetchErr)
+				}
+				//Why: Pin the local ref SHA so PrepareReview/setupReviewWorktree never fall
+				// back to a stale origin/<ref> via preferOrigin=true after fetch failed.
+				fetchedSHAs[rawRef] = strings.TrimSpace(localSHA)
 			}
 		}
-		// Full remote refs (e.g. refs/pull/123/head or non-local refs/heads/feature) fetched
-		// without a destination refspec only update FETCH_HEAD; capture the commit SHA before
-		// a subsequent fetch overwrites FETCH_HEAD.
-		if fetchErr == nil && strings.HasPrefix(rawRef, "refs/") {
+		//Why: Full remote refs (e.g. refs/pull/123/head) and fallback plain ref fetches
+		// (e.g. short tags like "v1.0" or raw SHAs) only update FETCH_HEAD without creating
+		// a local ref; capture FETCH_HEAD^{commit} before a subsequent fetch overwrites it.
+		if fetchErr == nil && (strings.HasPrefix(rawRef, "refs/") || usedFallback) {
 			if sha, revErr := e.runGit(prepCtx, repoRoot, opts.Git, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"); revErr == nil && strings.TrimSpace(sha) != "" {
 				fetchedSHAs[rawRef] = strings.TrimSpace(sha)
 			}

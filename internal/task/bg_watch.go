@@ -232,7 +232,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	// error (UND_ERR_SOCKET/ECONNRESET) and emit `Stop Reason: error` in the summary
 	// header. Downgrade BGStatusCompleted to BGStatusFailed so callers, email alerts,
 	// and checkpoint gates never mistake an aborted subagent run for a clean pass.
-	if finalStatus == BGStatusCompleted && summaryHasErrorStopReason(renderedSummary) {
+	if finalStatus == BGStatusCompleted && (summaryHasErrorStopReason(renderedSummary) || summaryHasWritePolicyFailure(renderedSummary)) {
 		finalStatus = BGStatusFailed
 	}
 
@@ -432,9 +432,16 @@ func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessi
 	rawOut := bt.buf.Bytes()
 	if bt.buf.Truncated() && logPath != "" {
 		if head := readLogHeader(logPath, 4096); len(head) > 0 {
-			combined := make([]byte, 0, len(head)+1+len(rawOut))
+			combined := make([]byte, 0, len(head)+96+len(rawOut))
 			combined = append(combined, head...)
-			combined = append(combined, '\n')
+			//Why: Subprocess tasks (*exec.Cmd) prepend the first 4 KiB to recover
+			// JSONL session headers; in-process tasks emit markdown/text, so splicing
+			// head+tail without an explicit marker would silently corrupt the report.
+			if bt.cmd == nil {
+				combined = append(combined, []byte("\n\n... [middle output truncated from in-memory buffer; inspect task log for full output] ...\n\n")...)
+			} else {
+				combined = append(combined, '\n')
+			}
 			combined = append(combined, rawOut...)
 			rawOut = combined
 		}
@@ -447,15 +454,25 @@ func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessi
 		summary = strings.TrimSpace(bt.redactFn(summary))
 	}
 	if summary != "" {
-		trustedSessionID = extractTrustedSummarySessionID(summary)
+		//Why: Only subprocess tasks (*exec.Cmd) emit structured JSONL summaries with a
+		// trusted header before "Final Output:". In-process tasks (e.g. sharded reviews)
+		// write raw markdown where shard text could spoof a "Session ID:" line.
+		if bt.cmd != nil && summary != strings.TrimSpace(string(rawOut)) {
+			trustedSessionID = extractTrustedSummarySessionID(summary)
+		}
 		//Why: When formatSummary only wrapped non-JSONL crash output as raw fallback
 		// text, skip caching renderedSummary and avoid appending a duplicate synthetic
 		// wrapper into bt.buf/logFile so total_bytes and tail_bytes reflect clean task output.
 		if !isRawFallbackSummary(summary, rawOut) {
 			renderedSummary = summary
-			// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
-			_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
-			bt.buf.Flush()
+			//Why: In-process tasks (such as serial sharded reviews) already write their
+			// final markdown report directly to bt.buf; re-appending a synthetic summary
+			// block would double the report in WaitBG output and logs.
+			if bt.cmd != nil && summary != strings.TrimSpace(string(rawOut)) {
+				// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
+				_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
+				bt.buf.Flush()
+			}
 		}
 		outputTail = truncateUTF8(summary, notifyTailBytes)
 	}
@@ -465,16 +482,59 @@ func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessi
 // summaryHasErrorStopReason inspects only the structured metadata header of a rendered
 // subagent summary (before "\n\nFinal Output:\n") so prose quoting "Stop Reason: error"
 // inside a successful review's final output cannot trigger a false failure.
+// Why: Only accept lines belonging to the contiguous structured metadata header block
+// at the top of a rendered summary so multiline or injected lines cannot forge
+// Stop Reason or Session ID metadata.
+func isTrustedSummaryHeaderLine(line string) bool {
+	lower := strings.ToLower(line)
+	return strings.HasPrefix(lower, "status: ") ||
+		strings.HasPrefix(lower, "session id: ") ||
+		strings.HasPrefix(lower, "stop reason: ") ||
+		strings.HasPrefix(lower, "tool calls: ") ||
+		strings.HasPrefix(lower, "error: ")
+}
+
 func summaryHasErrorStopReason(summary string) bool {
 	if strings.TrimSpace(summary) == "" || strings.HasPrefix(summary, "Final Output:\n") {
 		return false
 	}
-	header := summary
-	if idx := strings.Index(summary, "\n\nFinal Output:\n"); idx >= 0 {
-		header = summary[:idx]
+	for _, rawLine := range strings.Split(summary, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !isTrustedSummaryHeaderLine(line) {
+			break
+		}
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "stop reason: ") {
+			return strings.TrimSpace(strings.TrimPrefix(lower, "stop reason: ")) == "error"
+		}
 	}
-	for _, line := range strings.Split(header, "\n") {
-		if strings.EqualFold(strings.TrimSpace(line), "stop reason: error") {
+	return false
+}
+
+// summaryHasWritePolicyFailure detects server-appended write-policy enforcement or
+// violation footers at the end of a rendered subagent summary so a scoped dispatch
+// that violated its write boundary or failed rollback cannot report BGStatusCompleted.
+func summaryHasWritePolicyFailure(summary string) bool {
+	trimmed := strings.TrimSpace(summary)
+	if trimmed == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"=== WRITE POLICY ENFORCEMENT FAILED ===",
+		"=== POLICY VIOLATION (INCOMPLETE ROLLBACK) ===",
+		"=== POLICY VIOLATION (ROLLED BACK) ===",
+	} {
+		idx := strings.LastIndex(trimmed, marker)
+		if idx < 0 {
+			continue
+		}
+		//Why: Require the marker to start on its own line and carry the structured
+		// `policy_violation: true` field immediately after so prose quoting fails closed.
+		if idx > 0 && trimmed[idx-1] != '\n' {
+			continue
+		}
+		tail := trimmed[idx:]
+		if strings.HasPrefix(tail, marker+"\npolicy_violation: true") {
 			return true
 		}
 	}
@@ -607,7 +667,7 @@ func extractTrustedSummarySessionID(summary string) string {
 	const prefix = "Session ID: "
 	for _, rawLine := range strings.Split(summary, "\n") {
 		line := strings.TrimSpace(rawLine)
-		if line == "Final Output:" || strings.HasPrefix(line, "Final Output:") {
+		if !isTrustedSummaryHeaderLine(line) {
 			break
 		}
 		if strings.HasPrefix(line, prefix) {

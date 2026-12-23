@@ -323,9 +323,19 @@ func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownRe
 					logger.Error("http server shutdown error", "error", err)
 				}
 			case <-httpCtx.Done():
-				res.HTTPShutdownErr = httpCtx.Err()
-				res.HTTPDrained = false
-				logger.Warn("http server shutdown timed out", "error", httpCtx.Err())
+				//Why: Prefer an already-completed httpDone result if both channels are ready simultaneously.
+				select {
+				case err := <-httpDone:
+					if err != nil {
+						res.HTTPShutdownErr = err
+						res.HTTPDrained = false
+						logger.Error("http server shutdown error", "error", err)
+					}
+				default:
+					res.HTTPShutdownErr = httpCtx.Err()
+					res.HTTPDrained = false
+					logger.Warn("http server shutdown timed out", "error", httpCtx.Err())
+				}
 			}
 		}()
 	}

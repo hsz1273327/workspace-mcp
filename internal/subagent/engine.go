@@ -100,8 +100,10 @@ type Engine struct {
 	apiKeyVals  map[string]string // resolved at startup; never exposed to run_bash/run_python/DevContainer
 	secrets     []string          // sorted longest-first for redaction
 
-	diffReviewPrompt string
-	fullReviewPrompt string
+	diffReviewPrompt        string
+	fullReviewPrompt        string
+	reviewGitMaxOutputBytes int // optional per-engine override for tests; defaults to defaultReviewGitMaxOutputBytes
+	shardPathspecArgvBytes  int // optional per-engine override for tests; defaults to defaultShardPathspecArgvBytes
 
 	runSeq atomic.Uint64
 

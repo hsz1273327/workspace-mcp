@@ -113,3 +113,39 @@ func BenchmarkRedactValues_LargeRepeatedPlaceholders(b *testing.B) {
 		}
 	}
 }
+
+func TestRedactValues_OverlappingAndSelfOverlappingSecrets(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		secrets []string
+		want    string
+	}{
+		{
+			name:    "cross_secret_overlap",
+			input:   "prefix abcde suffix",
+			secrets: []string{"abc", "cde"},
+			want:    "prefix [REDACTED] suffix",
+		},
+		{
+			name:    "self_overlap_run",
+			input:   "aaaaa",
+			secrets: []string{"aaa"},
+			want:    "[REDACTED]",
+		},
+		{
+			name:    "chained_overlap",
+			input:   "abcdefg",
+			secrets: []string{"abc", "cde", "efg"},
+			want:    "[REDACTED]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := string(RedactValues([]byte(tc.input), tc.secrets))
+			if got != tc.want {
+				t.Fatalf("RedactValues(%q, %v) = %q, want %q", tc.input, tc.secrets, got, tc.want)
+			}
+		})
+	}
+}

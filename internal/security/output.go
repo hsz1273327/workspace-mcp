@@ -114,7 +114,7 @@ var redactedPlaceholder = []byte("[REDACTED]")
 
 // MaxJSONEscapeDecodeDepth is the hard upper bound on iterative JSON-escape
 // decoding passes used during secret redaction.
-//Why: Capping decode passes at a small constant prevents O(N^2) CPU/allocation
+// Why: Capping decode passes at a small constant prevents O(N^2) CPU/allocation
 // DoS from linear-size \u005c chains (where each pass shrinks length by only 5
 // bytes) while keeping the decoder coupled to JSONEscapeStreamOverlapFactor.
 const MaxJSONEscapeDecodeDepth = 4
@@ -122,7 +122,7 @@ const MaxJSONEscapeDecodeDepth = 4
 // JSONEscapeStreamOverlapFactor is the per-byte expansion multiplier used by
 // streaming redactors to size their cross-chunk overlap buffer for multi-layer
 // JSON-escaped secrets.
-//Why: An overlap window must cover the maximum expansion across the supported
+// Why: An overlap window must cover the maximum expansion across the supported
 // backslash-doubled and \u005c-chain families within MaxJSONEscapeDecodeDepth
 // (k=4). Backslash-doubled \uXXXX escaping expands each ASCII byte to 2^(k-1)+5
 // bytes (k=4: 13), while \u005c-chain escaping expands each byte to 5k+1 bytes
@@ -158,7 +158,7 @@ func FindRedactedPlaceholderSpans(raw []byte) [][2]int {
 // an existing "[REDACTED]" marker so repeated redaction passes stay idempotent.
 // Precondition: pSpans must be sorted in ascending order and non-overlapping
 // (as returned by FindRedactedPlaceholderSpans); unsorted input is undefined.
-//Why: Relying on the sorted non-overlapping precondition from FindRedactedPlaceholderSpans,
+// Why: Relying on the sorted non-overlapping precondition from FindRedactedPlaceholderSpans,
 // binary search keeps lookup O(log P) and prevents quadratic CPU amplification on
 // large buffers containing many "[REDACTED]" markers with short secrets like "RED".
 func SpanInsidePlaceholder(start, end int, pSpans [][2]int) bool {
@@ -245,9 +245,42 @@ func RedactValues(raw []byte, values []string) []byte {
 			out = append(out, raw[pos:]...)
 			return out
 		}
-		out = append(out, raw[pos:bestIdx]...)
+		//Why: Coalesce overlapping and self-overlapping secret matches (e.g.
+		// "abc"+"cde" in "abcde", or "aaa" in "aaaaa") so advancing past the
+		// first match never leaks trailing secret bytes.
+		spanStart := bestIdx
+		spanEnd := bestIdx + bestLen
+		for {
+			extended := false
+			for i := range matched {
+				nLen := len(matched[i].needle)
+				for matched[i].next >= 0 && matched[i].next < spanEnd {
+					if !SpanInsidePlaceholder(matched[i].next, matched[i].next+nLen, pSpans) && matched[i].next+nLen > spanEnd {
+						spanEnd = matched[i].next + nLen
+						extended = true
+					}
+					searchFrom := matched[i].next + 1
+					if minOverlap := spanEnd - nLen + 1; minOverlap > searchFrom {
+						searchFrom = minOverlap
+					}
+					if searchFrom > len(raw)-nLen {
+						matched[i].next = -1
+						break
+					}
+					if rel := bytes.Index(raw[searchFrom:], matched[i].needle); rel >= 0 {
+						matched[i].next = searchFrom + rel
+					} else {
+						matched[i].next = -1
+					}
+				}
+			}
+			if !extended {
+				break
+			}
+		}
+		out = append(out, raw[pos:spanStart]...)
 		out = append(out, redactedPlaceholder...)
-		pos = bestIdx + bestLen
+		pos = spanEnd
 	}
 }
 

@@ -186,6 +186,8 @@ type bgTask struct {
 	liveSummary      *liveSummaryState
 	notifyOverride   *bool
 	killRequested    bool
+	killRequestedAt  time.Time
+	runCompleted     bool
 	leaderExited     bool
 	reaped           bool
 	trackedInBGWG    bool
