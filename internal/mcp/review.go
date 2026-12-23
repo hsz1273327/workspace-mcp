@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"log/slog"
 	"net/http"
 	"os"
@@ -129,7 +130,7 @@ type ReviewCodeInput struct {
 	Model             string   `json:"model,omitempty" jsonschema:"Optional model override for this review run"`
 	Title             string   `json:"title,omitempty" jsonschema:"Optional short task label (e.g. 'PR #89 diff review') included in bg_task(action=list) and completion notifications for self-describing async wake-ups"`
 	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override for this review run"`
-	TimeoutSec        int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). Set higher (e.g. 2400-3600) for mode=full repo audits."`
+	TimeoutSec        int      `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (defaults to subagent.default_timeout, default 1800s; bounded by subagent.max_timeout, default 3600s). With serial_modules=true, applies per shard (total task deadline is timeout_sec * shard_count, bounded by execution.max_bg_timeout)."`
 }
 
 // ReviewHTTPRequest is the JSON request body accepted by optional POST /v1/review for CI integration.
@@ -373,6 +374,19 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 	})
 }
 
+//Why: serial_modules runs one isolated pi process per shard; treat timeout as the
+// per-shard budget and scale the outer in-process task deadline by shard count
+// (StartInProcessBG clamps the total to execution.max_bg_timeout, default 4h).
+func serialShardedTotalTimeout(perShard time.Duration, shardCount int) time.Duration {
+	if perShard <= 0 || shardCount <= 1 {
+		return perShard
+	}
+	if perShard > time.Duration(math.MaxInt64)/time.Duration(shardCount) {
+		return time.Duration(math.MaxInt64)
+	}
+	return perShard * time.Duration(shardCount)
+}
+
 func startSerialShardedReview(
 	deps Dependencies,
 	base *subagent.PreparedReview,
@@ -391,7 +405,7 @@ func startSerialShardedReview(
 		CommandLabel:         label,
 		ReadOnly:             base.Isolated,
 		AllowDuringRepoWrite: !base.Isolated,
-		Timeout:              timeout,
+		Timeout:              serialShardedTotalTimeout(timeout, len(shards)),
 		Redact:               deps.Subagent.RedactSecrets,
 		RedactMaxLen:         deps.Subagent.RedactMaxLen(),
 		FormatSummary: func(raw []byte) string {
@@ -414,7 +428,13 @@ func startSerialShardedReview(
 					continue
 				}
 				shardPrep := deps.Subagent.PrepareShardReview(taskCtx, base, shard, prepOpts)
-				res, runErr := deps.Subagent.RunReview(taskCtx, shardPrep, model, provider, timeout)
+				shardTimeout := timeout
+				if deadline, ok := taskCtx.Deadline(); ok {
+					if rem := time.Until(deadline); rem > 0 && (shardTimeout <= 0 || rem < shardTimeout) {
+						shardTimeout = rem
+					}
+				}
+				res, runErr := deps.Subagent.RunReview(taskCtx, shardPrep, model, provider, shardTimeout)
 				outcome := subagent.ReviewShardOutcome{Shard: shard, Verdict: "UNKNOWN"}
 				if runErr != nil {
 					outcome.Status = "failed"

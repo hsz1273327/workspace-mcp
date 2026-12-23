@@ -356,39 +356,46 @@ func formatBoundedShardFileList(files []string, maxBytes int) string {
 	if len(full) <= maxBytes {
 		return full
 	}
-	var b strings.Builder
-	included := 0
+	formatMarker := func(omitted int) string {
+		return fmt.Sprintf("... (%d more files omitted; use read-only tools to enumerate module contents)", omitted)
+	}
+	kept := make([]string, 0, len(files))
+	bodyLen := 0
 	for i, f := range files {
+		sepLen := 0
+		if len(kept) > 0 {
+			sepLen = 1
+		}
 		remaining := len(files) - (i + 1)
 		markerLen := 0
 		if remaining > 0 {
-			markerLen = len(fmt.Sprintf("\n... (%d more files omitted; use read-only tools to enumerate module contents)", remaining))
+			markerLen = 1 + len(formatMarker(remaining))
 		}
-		sepLen := 0
-		if included > 0 {
-			sepLen = 1
-		}
-		if b.Len()+sepLen+len(f)+markerLen > maxBytes {
+		if bodyLen+sepLen+len(f)+markerLen > maxBytes {
 			break
 		}
-		if included > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(f)
-		included++
+		kept = append(kept, f)
+		bodyLen += sepLen + len(f)
 	}
-	if omitted := len(files) - included; omitted > 0 {
-		marker := fmt.Sprintf("... (%d more files omitted; use read-only tools to enumerate module contents)", omitted)
-		if included > 0 {
-			b.WriteByte('\n')
-			b.WriteString(marker)
-		} else if len(marker) <= maxBytes {
-			b.WriteString(marker)
-		} else {
-			b.WriteString(marker[:maxBytes])
+	//Why: Breaking early can increase omitted across a decimal digit boundary (e.g. 9 -> 10),
+	// growing the final marker by 1+ bytes; pop kept entries until body + marker fits strictly.
+	for len(kept) > 0 {
+		marker := formatMarker(len(files) - len(kept))
+		if bodyLen+1+len(marker) <= maxBytes {
+			return strings.Join(kept, "\n") + "\n" + marker
+		}
+		last := kept[len(kept)-1]
+		kept = kept[:len(kept)-1]
+		bodyLen -= len(last)
+		if len(kept) > 0 {
+			bodyLen-- // preceding newline
 		}
 	}
-	return b.String()
+	marker := formatMarker(len(files))
+	if len(marker) <= maxBytes {
+		return marker
+	}
+	return marker[:maxBytes]
 }
 
 func isVerdictTokenByte(b byte) bool {

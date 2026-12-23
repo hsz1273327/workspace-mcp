@@ -852,6 +852,29 @@ func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
 			t.Fatalf("expected released=true and INCOMPLETE aggregated verdict, released=%v output=%s", released, res.Output)
 		}
 	})
+
+	t.Run("per_shard_timeout_budget_allows_multi_shard_completion", func(t *testing.T) {
+		script := "#!/bin/sh\ncat >/dev/null\nsleep 0.15\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"**Verdict**: `APPROVE`\"}],\"stopReason\":\"stop\"}}\\n'\n"
+		deps, _, base, shards, prepOpts := setupMultiModuleRepo(t, script)
+		var released bool
+		// Two shards sleeping 150ms each (~300ms total) exceed a single 250ms budget,
+		// verifying timeout is applied per shard while the outer task deadline scales by len(shards).
+		info, err := startSerialShardedReview(deps, base, prepOpts, shards, func() { released = true }, "serial per-shard budget", "", "", 250*time.Millisecond)
+		if err != nil {
+			base.Cleanup()
+			t.Fatalf("startSerialShardedReview: %v", err)
+		}
+		res, err := deps.Tasks.WaitBG(context.Background(), info.ID, 0, 16384, 15*time.Second)
+		if err != nil {
+			t.Fatalf("WaitBG: %v", err)
+		}
+		if res.Task.Status != task.BGStatusCompleted || res.Task.ExitCode != 0 {
+			t.Fatalf("expected completed/0 with per-shard timeout budget, got %+v\noutput=%s", res.Task, res.Output)
+		}
+		if !released || !strings.Contains(res.Output, "**Verdict**: `APPROVE`") {
+			t.Fatalf("expected released=true and APPROVE report, released=%v output=%s", released, res.Output)
+		}
+	})
 }
 
 func TestReviewCodeMCPTool_SerialModulesEndToEnd(t *testing.T) {

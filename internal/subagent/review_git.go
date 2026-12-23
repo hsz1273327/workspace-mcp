@@ -27,7 +27,14 @@ func (e *Engine) reviewMaxDiffBytes() int {
 	return e.cfg.ReviewMaxDiffBytes
 }
 
-var reviewGitMaxOutputBytes = 4 * 1024 * 1024
+const defaultReviewGitMaxOutputBytes = 4 * 1024 * 1024
+
+func (e *Engine) maxReviewGitOutputBytes() int {
+	if e != nil && e.reviewGitMaxOutputBytes > 0 {
+		return e.reviewGitMaxOutputBytes
+	}
+	return defaultReviewGitMaxOutputBytes
+}
 
 func (e *Engine) runGitDiffRange(ctx context.Context, workDir string, gitHelper GitCommandHelper, rangeSpec string, extraFlags, paths []string) (string, error) {
 	buildArgs := func(r string) []string {
@@ -72,7 +79,7 @@ func (e *Engine) runGitDiffRangeStrict(ctx context.Context, workDir string, gitH
 		return "", err
 	}
 	if truncated {
-		return "", fmt.Errorf("git diff %s output exceeded %d byte limit", rangeSpec, reviewGitMaxOutputBytes)
+		return "", fmt.Errorf("git diff %s output exceeded %d byte limit", rangeSpec, e.maxReviewGitOutputBytes())
 	}
 	return out, nil
 }
@@ -339,7 +346,7 @@ func (e *Engine) runGitStrict(ctx context.Context, dir string, gitHelper GitComm
 		return "", err
 	}
 	if truncated {
-		return "", fmt.Errorf("git %s output exceeded %d byte limit", strings.Join(args, " "), reviewGitMaxOutputBytes)
+		return "", fmt.Errorf("git %s output exceeded %d byte limit", strings.Join(args, " "), e.maxReviewGitOutputBytes())
 	}
 	return out, nil
 }
@@ -406,7 +413,7 @@ func (e *Engine) runGitOutput(ctx context.Context, dir string, gitHelper GitComm
 	// in their own process group with bounded WaitDelay so timeouts never hang on open pipes.
 	cmd.Env = security.MergeEnvPairs(cmdEnv, []string{"GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat"})
 
-	outBuf := &reviewBoundedBuffer{limit: reviewGitMaxOutputBytes}
+	outBuf := &reviewBoundedBuffer{limit: e.maxReviewGitOutputBytes()}
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
 	err := procutil.RunWithContext(ctx, cmd)

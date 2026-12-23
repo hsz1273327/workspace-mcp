@@ -268,9 +268,7 @@ func TestCollectReviewTargetFiles_TruncationFailsClosed(t *testing.T) {
 	}
 	defer prep.Cleanup()
 
-	origLimit := reviewGitMaxOutputBytes
-	reviewGitMaxOutputBytes = 32
-	t.Cleanup(func() { reviewGitMaxOutputBytes = origLimit })
+	eng.reviewGitMaxOutputBytes = 32
 
 	if _, err := eng.CollectReviewTargetFiles(context.Background(), prep, fullOpts); err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("expected truncation error from CollectReviewTargetFiles, got: %v", err)
@@ -451,5 +449,19 @@ func TestCollectReviewTargetFiles_SpecialNamesAndUntracked(t *testing.T) {
 	spEx := eng.PrepareShardReview(ctx, &prepWithExcludes, ReviewShard{Index: 1, Total: 1, Module: "pkg/glob", Files: []string{"pkg/glob/file[1].go"}}, diffOpts)
 	if !strings.Contains(spEx.DiffPatch, "pkg/glob/file[1].go") || strings.Contains(spEx.DiffPatch, "pkg/café/a.go") {
 		t.Fatalf("expected shard diff patch with exclude_paths scoped ONLY to pkg/glob/file[1].go, got:\n%s", spEx.DiffPatch)
+	}
+}
+
+func TestFormatBoundedShardFileList_StrictMaxBytesAcrossDigitBoundary(t *testing.T) {
+	// 11 files: exercise every small maxBytes across the 9 -> 10 omitted digit transition.
+	files := make([]string, 11)
+	for i := range files {
+		files[i] = fmt.Sprintf("pkg/mod/file_%02d.go", i)
+	}
+	for maxBytes := 1; maxBytes <= 260; maxBytes++ {
+		got := formatBoundedShardFileList(files, maxBytes)
+		if len(got) > maxBytes {
+			t.Fatalf("maxBytes=%d exceeded: len=%d got=%q", maxBytes, len(got), got)
+		}
 	}
 }

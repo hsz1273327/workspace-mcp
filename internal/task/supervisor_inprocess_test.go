@@ -265,3 +265,123 @@ func TestStartInProcessBG_IgnoresSpoofedSessionIDInMarkdown(t *testing.T) {
 		t.Fatalf("expected empty SessionID for in-process markdown report, got %q", res.Task.SessionID)
 	}
 }
+
+func TestStartInProcessBG_DrainCancelsAndWaitsForOnComplete(t *testing.T) {
+	mgr := NewManager(nil, nil, security.NewOutputProcessor("", 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+	started := make(chan struct{})
+	inOnComplete := make(chan struct{})
+	releaseOnComplete := make(chan struct{})
+	var gotStatus atomic.Value
+
+	info, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "rev",
+		Project:      "github.com/owner/repo",
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: drain test",
+		ReadOnly:     true,
+		Run: func(ctx context.Context, _ io.Writer) (int, error) {
+			close(started)
+			<-ctx.Done()
+			return 1, ctx.Err()
+		},
+		OnComplete: func(status BGStatus) {
+			gotStatus.Store(status)
+			close(inOnComplete)
+			<-releaseOnComplete
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG: %v", err)
+	}
+	<-started
+
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDrain()
+	drainDone := make(chan bool, 1)
+	go func() {
+		drainDone <- mgr.Drain(drainCtx)
+	}()
+
+	<-inOnComplete
+	select {
+	case ok := <-drainDone:
+		t.Fatalf("Drain returned before OnComplete finished (ok=%v)", ok)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseOnComplete)
+	if ok := <-drainDone; !ok {
+		t.Fatal("expected Drain to return true after OnComplete completed")
+	}
+	if st, _ := gotStatus.Load().(BGStatus); st != BGStatusKilled {
+		t.Fatalf("expected OnComplete status BGStatusKilled on Drain, got %q", st)
+	}
+	res, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	if res.Task.Status != BGStatusKilled {
+		t.Fatalf("expected task status BGStatusKilled after Drain, got %q", res.Task.Status)
+	}
+}
+
+func TestStartInProcessBG_ReservationGatingLeavesCleanState(t *testing.T) {
+	repoRoot := t.TempDir()
+	cases := []struct {
+		name    string
+		setup   func(m *Manager)
+		opts    InProcessBGOptions
+		wantSub string
+	}{
+		{
+			name:  "active_lifecycle",
+			setup: func(m *Manager) { m.activeLifecycle[repoRoot] = 1 },
+			opts: InProcessBGOptions{
+				IDPrefix: "rev", Project: "github.com/owner/repo", RepoRoot: repoRoot, WorkDir: repoRoot,
+				ReadOnly: true, Run: func(_ context.Context, _ io.Writer) (int, error) { return 0, nil },
+			},
+			wantSub: "Dev Container lifecycle",
+		},
+		{
+			name:  "active_scoped_dispatch",
+			setup: func(m *Manager) { m.activeScopedDispatch[repoRoot] = 1 },
+			opts: InProcessBGOptions{
+				IDPrefix: "rev", Project: "github.com/owner/repo", RepoRoot: repoRoot, WorkDir: repoRoot,
+				ReadOnly: true, Run: func(_ context.Context, _ io.Writer) (int, error) { return 0, nil },
+			},
+			wantSub: "role-scoped subagent dispatch",
+		},
+		{
+			name:  "active_repo_write",
+			setup: func(m *Manager) { m.activeSyncGitWrite[repoRoot] = 1 },
+			opts: InProcessBGOptions{
+				IDPrefix: "rev", Project: "github.com/owner/repo", RepoRoot: repoRoot, WorkDir: repoRoot,
+				ReadOnly: false, AllowDuringRepoWrite: false,
+				Run: func(_ context.Context, _ io.Writer) (int, error) { return 0, nil },
+			},
+			wantSub: "write operation",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := NewManager(nil, nil, security.NewOutputProcessor("", 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+			mgr.mu.Lock()
+			tc.setup(mgr)
+			mgr.mu.Unlock()
+
+			if _, err := mgr.StartInProcessBG(tc.opts); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantSub, err)
+			}
+			if tasks := mgr.ListBG(); len(tasks) != 0 {
+				t.Fatalf("expected 0 registered tasks after gate rejection, got %d", len(tasks))
+			}
+			mgr.mu.Lock()
+			pendingBG := mgr.pendingBG
+			pendingRO := len(mgr.pendingReadOnlyBGRoots)
+			mgr.mu.Unlock()
+			if pendingBG != 0 || pendingRO != 0 {
+				t.Fatalf("expected clean pending reservation counters, got pendingBG=%d pendingReadOnlyBGRoots=%d", pendingBG, pendingRO)
+			}
+		})
+	}
+}
