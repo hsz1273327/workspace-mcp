@@ -176,23 +176,35 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSyncInbox_RejectsOversizedResponse(t *testing.T) {
-	client := &http.Client{
-		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), maxSyncRespBytes+64))),
-				Header:     make(http.Header),
-			}, nil
-		}),
+	cases := []struct {
+		name       string
+		statusCode int
+		wantHTTP   string
+	}{
+		{name: "200 OK", statusCode: http.StatusOK, wantHTTP: "HTTP 200"},
+		{name: "500 Internal Server Error", statusCode: http.StatusInternalServerError, wantHTTP: "HTTP 500"},
 	}
-	_, err := SyncInbox(context.Background(), SyncInboxOptions{
-		URL:        "http://127.0.0.1:1/sync/copy",
-		StatusURL:  "http://127.0.0.1:1/job/status",
-		JobID:      1,
-		HTTPClient: client,
-	})
-	if err == nil || !strings.Contains(err.Error(), "exceeded") {
-		t.Fatalf("expected oversized response error, got: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.statusCode,
+						Body:       io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), maxSyncRespBytes+64))),
+						Header:     make(http.Header),
+					}, nil
+				}),
+			}
+			_, err := SyncInbox(context.Background(), SyncInboxOptions{
+				URL:        "http://127.0.0.1:1/sync/copy",
+				StatusURL:  "http://127.0.0.1:1/job/status",
+				JobID:      1,
+				HTTPClient: client,
+			})
+			if err == nil || !strings.Contains(err.Error(), "exceeded") || !strings.Contains(err.Error(), tc.wantHTTP) {
+				t.Fatalf("expected oversized response error with %q, got: %v", tc.wantHTTP, err)
+			}
+		})
 	}
 }
 
@@ -219,8 +231,8 @@ func TestExportAsset_RejectsHiddenProjectSegment(t *testing.T) {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
 	svc := NewService(guard)
-	if _, err := svc.ExportAsset(outbox, "github.com/.hidden/repo/secret.txt", "leak.txt", 1024, true); err == nil {
-		t.Fatalf("expected ExportAsset to reject hidden owner segment")
+	if _, err := svc.ExportAsset(outbox, "github.com/.hidden/repo/secret.txt", "leak.txt", 1024, true); err == nil || !strings.Contains(err.Error(), "hidden dot-prefixed") {
+		t.Fatalf("expected ExportAsset to reject hidden owner segment with 'hidden dot-prefixed', got: %v", err)
 	}
 }
 
@@ -243,5 +255,86 @@ func TestCommitStagedPatches_RollsBackOnFailure(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "created.txt")); !os.IsNotExist(err) {
 		t.Fatalf("expected created.txt to be rolled back, stat err=%v", err)
+	}
+}
+
+func TestListDirAndSearch_RegularFileNamedVendorVisibleWhileGitSymlinkSkipped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	ws := t.TempDir()
+	repo := filepath.Join(ws, "github.com", "org", "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "vendor"), []byte("NEEDLE-IN-VENDOR-FILE\n"), 0o644); err != nil {
+		t.Fatalf("write vendor file: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(ws, "nonexistent"), filepath.Join(repo, ".git")); err != nil {
+		t.Fatalf("symlink .git: %v", err)
+	}
+	guard, err := security.NewPathGuard(ws, nil)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	svc := NewService(guard)
+
+	res, err := svc.ListDir("github.com/org/repo", 2, true, 100)
+	if err != nil {
+		t.Fatalf("ListDir: %v", err)
+	}
+	var sawVendor bool
+	for _, e := range res.Entries {
+		if strings.EqualFold(e.Name, ".git") {
+			t.Fatalf("expected .git symlink to be skipped, got entry: %+v", e)
+		}
+		if e.Name == "vendor" && e.Type == "file" {
+			sawVendor = true
+		}
+	}
+	if !sawVendor {
+		t.Fatalf("expected regular file named vendor to remain visible in ListDir, got: %+v", res.Entries)
+	}
+
+	matches, err := svc.SearchCode("github.com/org/repo", "NEEDLE-IN-VENDOR-FILE", 10)
+	if err != nil {
+		t.Fatalf("SearchCode: %v", err)
+	}
+	if len(matches) != 1 || matches[0].File != "github.com/org/repo/vendor" {
+		t.Fatalf("expected regular file named vendor to be searchable, got: %+v", matches)
+	}
+}
+
+func TestCommitStagedPatches_RollsBackModifyAndDeleteOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	origMod := []byte("original-modify-content")
+	origDel := []byte("original-delete-content")
+	if err := os.WriteFile(filepath.Join(dir, "mod.txt"), origMod, 0o644); err != nil {
+		t.Fatalf("write mod.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "del.txt"), origDel, 0o644); err != nil {
+		t.Fatalf("write del.txt: %v", err)
+	}
+	root, err := security.OpenSafeOSRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenSafeOSRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	staged := []stagedFilePatch{
+		{relPath: "mod.txt", op: patchOpModify, origBytes: origMod, origMode: 0o644, newBytes: []byte("updated")},
+		{relPath: "del.txt", op: patchOpDelete, origBytes: origDel, origMode: 0o644},
+		{relPath: "missing.txt", op: patchOpDelete},
+	}
+	if err := commitStagedPatches(root, staged); err == nil {
+		t.Fatalf("expected commitStagedPatches to fail on missing delete target")
+	}
+	gotMod, err := os.ReadFile(filepath.Join(dir, "mod.txt"))
+	if err != nil || !bytes.Equal(gotMod, origMod) {
+		t.Fatalf("expected mod.txt restored to %q, got %q (err=%v)", origMod, gotMod, err)
+	}
+	gotDel, err := os.ReadFile(filepath.Join(dir, "del.txt"))
+	if err != nil || !bytes.Equal(gotDel, origDel) {
+		t.Fatalf("expected del.txt restored to %q, got %q (err=%v)", origDel, gotDel, err)
 	}
 }

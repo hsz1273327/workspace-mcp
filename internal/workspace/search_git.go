@@ -122,16 +122,23 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 			return nil
 		}
 		fullPath := filepath.Join(searchRoot, filepath.FromSlash(relPath))
-		if s.hasSkippedRepoSegment(fullPath) {
+		if s.guard.IsReservedPath(fullPath) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		}
+		//Why: Keep vendor/node_modules/.venv skips directory-only so regular files with those
+		// names stay searchable (matching ListDir), while skipping .git regardless of entry type.
 		if d.IsDir() {
-			if isSkippedRepoDirName(d.Name()) {
+			if s.hasSkippedRepoSegment(fullPath) || isSkippedRepoDirName(d.Name()) {
 				return fs.SkipDir
 			}
+			return nil
+		}
+		// Check parent directory segments so direct searchCodeBuiltin callers still block
+		// files under vendor/node_modules/.venv while keeping a regular file named vendor searchable.
+		if s.hasSkippedRepoSegment(filepath.Dir(fullPath)) || strings.EqualFold(security.NormalizePathSegment(d.Name()), ".git") {
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {

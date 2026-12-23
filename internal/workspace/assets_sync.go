@@ -102,7 +102,7 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 		return nil, fmt.Errorf("read inbox sync response: %w", readErr)
 	}
 	if len(bodyBytes) > maxSyncRespBytes {
-		return nil, fmt.Errorf("inbox sync failed (HTTP %d): response exceeded %d byte limit", resp.StatusCode, maxSyncRespBytes)
+		return nil, fmt.Errorf("inbox sync failed with HTTP %d: response exceeded %d byte limit", resp.StatusCode, maxSyncRespBytes)
 	}
 	preview := strings.TrimSpace(truncateUTF8Bytes(bodyBytes, maxSyncRespPreview))
 	durationMs := time.Since(start).Milliseconds()
