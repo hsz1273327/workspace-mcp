@@ -42,6 +42,18 @@ func (t *rollbackTracker) recordViolation(rel string) {
 		t.violatedSet[rel] = struct{}{}
 		t.audit.ViolatedPaths = append(t.audit.ViolatedPaths, rel)
 	}
+	//Why: Clear any prior intermediate rollback mark so a subsequent failure to
+	// restore the baseline entry at the same path cannot be silently suppressed.
+	if _, ok := t.rolledBackSet[rel]; ok {
+		delete(t.rolledBackSet, rel)
+		filtered := t.audit.RolledBackPaths[:0]
+		for _, p := range t.audit.RolledBackPaths {
+			if p != rel {
+				filtered = append(filtered, p)
+			}
+		}
+		t.audit.RolledBackPaths = filtered
+	}
 }
 
 func (t *rollbackTracker) recordRollback(rel string) {
@@ -132,6 +144,7 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	// before removing/restoring root-level entries (preventing EACCES if a run
 	// chmodded repoRoot to 0500/0555), then restores exact snap.rootMode last.
 	rootChanged, rootNeedsRestore := tr.prepareRootDirForRollback(snap, after)
+	tr.prepareDirsForRollback(snap, after)
 	tr.rollbackSymlinksAndNonRegular(snap, after)
 	tr.rollbackRegularFiles(snap, after)
 	tr.rollbackNewSkippedDirs(snap, after)
@@ -169,7 +182,14 @@ func (t *rollbackTracker) rollbackSymlinksAndNonRegular(snap, after *WorkspaceSn
 					t.recordRollback(rel)
 				}
 			} else {
-				t.recordRollback(rel)
+				//Why: If the baseline had a regular file or non-regular entry at rel,
+				// removing the planted symlink is only an intermediate step; rollback is
+				// complete only after the baseline entry itself is restored.
+				_, hadFile := snap.files[rel]
+				_, hadOther := snap.other[rel]
+				if !hadFile && !hadOther {
+					t.recordRollback(rel)
+				}
 			}
 		}
 	}
@@ -183,7 +203,11 @@ func (t *rollbackTracker) rollbackSymlinksAndNonRegular(snap, after *WorkspaceSn
 		if !existed {
 			t.recordViolation(rel)
 			if rmErr := t.root.Remove(rel); rmErr == nil {
-				t.recordRollback(rel)
+				_, hadFile := snap.files[rel]
+				_, hadSym := snap.symlinks[rel]
+				if !hadFile && !hadSym {
+					t.recordRollback(rel)
+				}
 			}
 			continue
 		}
@@ -349,6 +373,28 @@ func (t *rollbackTracker) restoreRootDirMode(snap *WorkspaceSnapshot, rootChange
 		t.recordRollback(".")
 	}
 	return true
+}
+
+// prepareDirsForRollback temporarily grants owner rwx on existing baseline
+// directories that were chmodded read-only during a run so file and skipped-dir
+// rollback does not fail with EACCES before rollbackDirectories restores exact modes.
+func (t *rollbackTracker) prepareDirsForRollback(snap, after *WorkspaceSnapshot) {
+	if snap == nil || after == nil {
+		return
+	}
+	var dirs []string
+	for rel := range snap.dirs {
+		curMode, ok := after.dirs[rel]
+		if ok && curMode&0o700 != 0o700 {
+			dirs = append(dirs, rel)
+		}
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		return strings.Count(dirs[i], "/") < strings.Count(dirs[j], "/")
+	})
+	for _, rel := range dirs {
+		_ = t.root.Chmod(rel, after.dirs[rel]|0o700)
+	}
 }
 
 func (t *rollbackTracker) rollbackDirectories(snap, after *WorkspaceSnapshot) {

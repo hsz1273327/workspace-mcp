@@ -226,6 +226,19 @@ func (e *Engine) CollectReviewTargetFiles(ctx context.Context, prep *PreparedRev
 				return nil, fmt.Errorf("list uncommitted changed files for sharded diff review: %w", err)
 			}
 			addNUL(out)
+		} else {
+			//Why: On an unborn HEAD, include staged files so sharded diff review
+			// does not silently omit staged changes when untracked files exist.
+			cachedArgs := []string{"diff", "--cached", "--name-only", "-z"}
+			if len(pathspecs) > 0 {
+				cachedArgs = append(cachedArgs, "--")
+				cachedArgs = append(cachedArgs, pathspecs...)
+			}
+			out, err := e.runGitStrict(ctx, prep.ReviewWorkDir, opts.Git, cachedArgs...)
+			if err != nil {
+				return nil, fmt.Errorf("list staged files for sharded diff review on unborn HEAD: %w", err)
+			}
+			addNUL(out)
 		}
 		//Why: collectChangeSummary includes untracked files via git status --short for
 		// non-isolated diff reviews, so shard planning must include them too.

@@ -439,7 +439,7 @@ func startSerialShardedReview(
 				if res.TimedOut {
 					return 1, context.DeadlineExceeded
 				}
-				if res.ExitCode != 0 || res.StopReason == "error" {
+				if res.ExitCode != 0 || strings.EqualFold(strings.TrimSpace(res.StopReason), "error") {
 					code := res.ExitCode
 					if code == 0 {
 						code = 1
@@ -544,7 +544,7 @@ func startSerialShardedReview(
 					switch {
 					case res.TimedOut:
 						outcome.Status = "timed_out"
-					case res.ExitCode != 0 || res.StopReason == "error":
+					case res.ExitCode != 0 || strings.EqualFold(strings.TrimSpace(res.StopReason), "error"):
 						outcome.Status = "failed"
 					default:
 						outcome.Status = "completed"
