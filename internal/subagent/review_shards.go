@@ -31,13 +31,25 @@ type ReviewShardOutcome struct {
 	StopReason   string      `json:"stop_reason,omitempty"`
 }
 
+const (
+	// DefaultMaxReviewShards bounds the maximum number of serial review shards
+	// created by PlanReviewShards so repositories with hundreds/thousands of
+	// directories cannot trigger unbounded sequential subagent runs.
+	DefaultMaxReviewShards = 32
+)
+
 // PlanReviewShards groups repo-relative file paths into deterministic, sorted
-// module-directory shards.
+// module-directory shards, capped at DefaultMaxReviewShards.
 // Why: Grouping by the first two directory segments (e.g. internal/subagent,
 // scripts/ui) keeps each pi review session within the 512 MiB memory ceiling.
 // When all files share a single bucket (e.g. a subtree-scoped review), we
 // automatically deepen by one segment so serial sharding still breaks up large modules.
 func PlanReviewShards(files []string) []ReviewShard {
+	return PlanReviewShardsWithLimit(files, DefaultMaxReviewShards)
+}
+
+// PlanReviewShardsWithLimit groups files into deterministic module shards capped at maxShards (<=0 disables cap).
+func PlanReviewShardsWithLimit(files []string, maxShards int) []ReviewShard {
 	seen := make(map[string]struct{}, len(files))
 	clean := make([]string, 0, len(files))
 	for _, raw := range files {
@@ -78,6 +90,26 @@ func PlanReviewShards(files []string) []ReviewShard {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+
+	if maxShards > 0 && len(keys) > maxShards {
+		//Why: Fold overflow module buckets into one deterministic catch-all shard
+		// so untrusted or huge repos with thousands of directories stay bounded.
+		keep := maxShards - 1
+		overflowKeys := keys[keep:]
+		var merged []string
+		for _, k := range overflowKeys {
+			merged = append(merged, buckets[k]...)
+			delete(buckets, k)
+		}
+		sort.Strings(merged)
+		catchAllName := fmt.Sprintf("other (%d modules)", len(overflowKeys))
+		if keep == 0 {
+			keys = []string{catchAllName}
+		} else {
+			keys = append(keys[:keep:keep], catchAllName)
+		}
+		buckets[catchAllName] = merged
+	}
 
 	shards := make([]ReviewShard, 0, len(keys))
 	total := len(keys)
@@ -329,7 +361,7 @@ func (e *Engine) collectShardDiffPatch(ctx context.Context, workDir string, gitH
 			truncated = true
 			break
 		}
-		chunkOut, err := e.collectDiffPatch(ctx, workDir, gitHelper, resolvedBase, resolvedHead, isolated, chunk, remaining)
+		chunkOut, chunkTruncated, err := e.collectDiffPatch(ctx, workDir, gitHelper, resolvedBase, resolvedHead, isolated, chunk, remaining)
 		if err != nil {
 			slog.Warn("sharded review diff patch chunk degraded", "chunk", idx+1, "total_chunks", len(chunks), "err", err)
 			parts = append(parts, fmt.Sprintf("(diff patch chunk %d/%d unavailable: %v; inspect changed files with read/grep)", idx+1, len(chunks), err))
@@ -337,6 +369,9 @@ func (e *Engine) collectShardDiffPatch(ctx context.Context, workDir string, gitH
 		}
 		if strings.TrimSpace(chunkOut) == "" {
 			continue
+		}
+		if chunkTruncated {
+			truncated = true
 		}
 		parts = append(parts, chunkOut)
 		usedBytes += len(chunkOut) + 1
@@ -414,6 +449,9 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 		ReviewWorkDir: base.ReviewWorkDir,
 		BaseRef:       base.BaseRef,
 		HeadRef:       base.HeadRef,
+		ResolvedBase:  base.ResolvedBase,
+		ResolvedHead:  base.ResolvedHead,
+		CleanPaths:    append([]string(nil), shard.Files...),
 		Isolated:      base.Isolated,
 		ChangeSummary: summary,
 		DiffPatch:     diffPatch,
@@ -600,13 +638,15 @@ func AggregateReviewVerdict(outcomes []ReviewShardOutcome) string {
 }
 
 const (
-	// defaultMaxShardedReportBytes keeps the aggregated markdown report well below
+	// DefaultMaxShardedReportBytes keeps the aggregated markdown report well below
 	// task.maxBGMemoryBytes (1 MiB) so cached output_mode="summary" never silently
 	// splices mid-table while preserving the full verdict summary and bounded shard text.
-	defaultMaxShardedReportBytes = 512 * 1024
-	// defaultMaxShardFinalTextBytes bounds each shard's retained FinalText in memory
+	DefaultMaxShardedReportBytes = 512 * 1024
+	// DefaultMaxShardFinalTextBytes bounds each shard's retained FinalText in memory
 	// so large multi-shard reviews cannot accumulate unbounded memory.
-	defaultMaxShardFinalTextBytes = 128 * 1024
+	DefaultMaxShardFinalTextBytes = 128 * 1024
+	defaultMaxShardedReportBytes  = DefaultMaxShardedReportBytes
+	defaultMaxShardFinalTextBytes = DefaultMaxShardFinalTextBytes
 )
 
 // BoundShardFinalText trims an individual shard's FinalText to maxBytes (defaulting

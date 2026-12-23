@@ -232,6 +232,9 @@ func (m *Manager) signalKillBGTask(bt *bgTask) {
 	alreadyDone := bt.info.Status != BGStatusRunning || bt.runCompleted
 	if !alreadyDone {
 		bt.killRequested = true
+		if bt.killRequestedAt.IsZero() {
+			bt.killRequestedAt = time.Now()
+		}
 	}
 	bt.mu.Unlock()
 

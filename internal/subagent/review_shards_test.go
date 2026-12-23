@@ -755,3 +755,52 @@ func TestPrepareReview_FetchShortTagRef(t *testing.T) {
 		t.Fatalf("expected diff against fetched short tag v1.0 to include a.go, got:\n%s", prep.ChangeSummary)
 	}
 }
+
+func TestPlanReviewShards_CapsOverflowModules(t *testing.T) {
+	files := make([]string, 0, 40)
+	for i := 0; i < 40; i++ {
+		files = append(files, fmt.Sprintf("pkg/mod%02d/file.go", i))
+	}
+	shards := PlanReviewShards(files)
+	if len(shards) != DefaultMaxReviewShards {
+		t.Fatalf("expected %d shards, got %d", DefaultMaxReviewShards, len(shards))
+	}
+	last := shards[len(shards)-1]
+	wantCatchAll := fmt.Sprintf("other (%d modules)", 40-(DefaultMaxReviewShards-1))
+	if last.Module != wantCatchAll {
+		t.Fatalf("expected catch-all module %q, got %q", wantCatchAll, last.Module)
+	}
+	totalFiles := 0
+	for i, s := range shards {
+		if s.Index != i+1 || s.Total != DefaultMaxReviewShards {
+			t.Fatalf("shard %d has invalid numbering %d/%d", i, s.Index, s.Total)
+		}
+		totalFiles += len(s.Files)
+	}
+	if totalFiles != 40 {
+		t.Fatalf("expected all 40 files preserved across capped shards, got %d", totalFiles)
+	}
+}
+
+func TestPrepareShardReview_PopulatesResolvedRefsAndCleanPaths(t *testing.T) {
+	eng := &Engine{}
+	base := &PreparedReview{
+		Mode:          ReviewModeFull,
+		Project:       "github.com/acme/demo",
+		RepoRoot:      "/tmp/repo",
+		ReviewWorkDir: "/tmp/repo",
+		BaseRef:       "master",
+		HeadRef:       "feature/x",
+		ResolvedBase:  "1111111111111111111111111111111111111111",
+		ResolvedHead:  "2222222222222222222222222222222222222222",
+		Isolated:      true,
+	}
+	shard := ReviewShard{Index: 1, Total: 2, Module: "internal/foo", Files: []string{"internal/foo/a.go"}}
+	prep := eng.PrepareShardReview(context.Background(), base, shard, ReviewPrepareOptions{})
+	if prep.ResolvedBase != base.ResolvedBase || prep.ResolvedHead != base.ResolvedHead {
+		t.Fatalf("expected ResolvedBase/ResolvedHead propagated, got %q / %q", prep.ResolvedBase, prep.ResolvedHead)
+	}
+	if len(prep.CleanPaths) != 1 || prep.CleanPaths[0] != "internal/foo/a.go" {
+		t.Fatalf("expected CleanPaths to match shard files, got %v", prep.CleanPaths)
+	}
+}

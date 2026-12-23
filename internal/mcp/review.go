@@ -468,6 +468,7 @@ func startSerialShardedReview(
 				defer cancelSerial()
 			}
 			outcomes := make([]subagent.ReviewShardOutcome, 0, len(shards))
+			remainingTextBudget := subagent.DefaultMaxShardedReportBytes
 			for _, shard := range shards {
 				if err := serialCtx.Err(); err != nil {
 					outcomes = append(outcomes, subagent.ReviewShardOutcome{
@@ -490,9 +491,17 @@ func startSerialShardedReview(
 				res, runErr := deps.Subagent.RunReview(serialCtx, shardPrep, model, provider, shardTimeout)
 				outcome := subagent.ReviewShardOutcome{Shard: shard, Verdict: "UNKNOWN"}
 				if runErr != nil {
-					outcome.Status = "failed"
 					outcome.ExitCode = -1
 					outcome.ErrorMessage = runErr.Error()
+					if errors.Is(runErr, context.DeadlineExceeded) {
+						//Why: Engine.Run can surface a pre-start or PrepareCommand deadline
+						// via runErr instead of res.TimedOut; classify it as timed_out so
+						// the shard table and terminal BG status accurately report timeout.
+						outcome.TimedOut = true
+						outcome.Status = "timed_out"
+					} else {
+						outcome.Status = "failed"
+					}
 				} else {
 					outcome.ExitCode = res.ExitCode
 					outcome.DurationMs = res.DurationMs
@@ -500,9 +509,22 @@ func startSerialShardedReview(
 					outcome.ErrorMessage = res.ErrorMessage
 					outcome.StopReason = res.StopReason
 					//Why: Parse the verdict from full shard text first, then bound
-					// retained FinalText so large multi-shard runs stay memory-bounded.
+					// retained FinalText both per-shard and across all shards so
+					// multi-shard runs stay strictly memory-bounded.
 					outcome.Verdict = subagent.ParseReviewVerdict(res.FinalText)
-					outcome.FinalText = subagent.BoundShardFinalText(res.FinalText, 0)
+					if remainingTextBudget > 0 {
+						shardBudget := subagent.DefaultMaxShardFinalTextBytes
+						if remainingTextBudget < shardBudget {
+							shardBudget = remainingTextBudget
+						}
+						outcome.FinalText = subagent.BoundShardFinalText(res.FinalText, shardBudget)
+						remainingTextBudget -= len(outcome.FinalText)
+						if remainingTextBudget < 0 {
+							remainingTextBudget = 0
+						}
+					} else if strings.TrimSpace(res.FinalText) != "" {
+						outcome.FinalText = "... [shard output omitted to stay within aggregated report budget]"
+					}
 					switch {
 					case res.TimedOut:
 						outcome.Status = "timed_out"
@@ -542,6 +564,9 @@ func startSerialShardedReview(
 		},
 	})
 }
+
+// reviewHTTPOnSlotAcquired is an optional test hook invoked right after a /v1/review request acquires a concurrency slot.
+var reviewHTTPOnSlotAcquired func()
 
 // NewReviewHTTPHandler constructs the optional standalone POST /v1/review HTTP handler
 // protected by an independent constant-time Bearer token from subagent.review_http.bearer_token_env.
@@ -608,6 +633,9 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		select {
 		case sem <- struct{}{}:
 			defer func() { <-sem }()
+			if fn := reviewHTTPOnSlotAcquired; fn != nil {
+				fn()
+			}
 		default:
 			w.Header().Set("Retry-After", "10")
 			writeJSONError(w, http.StatusServiceUnavailable, "maximum concurrent review requests reached; try again later")
@@ -706,6 +734,12 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		}
 		res, err := deps.Subagent.RunReview(r.Context(), prepReview, req.Model, req.Provider, timeout)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				//Why: Surface pre-start/prepare context deadlines as 504 Gateway Timeout
+				// consistently with res.TimedOut so CI callers never see a misleading 500.
+				writeReviewError(w, deps, http.StatusGatewayTimeout, "review execution timed out", err)
+				return
+			}
 			writeReviewError(w, deps, http.StatusInternalServerError, "review execution failed", err)
 			return
 		}

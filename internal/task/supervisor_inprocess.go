@@ -201,12 +201,13 @@ func (m *Manager) watchInProcessBGTask(taskCtx context.Context, bt *bgTask, out 
 	exitCode, runErr := runInProcessWithRecovery(taskCtx, out, run)
 	finishedAt := time.Now()
 	//Why: Snapshot runCompleted, killRequested, and deadline state immediately under
-	// bt.mu upon run() returning. Comparing finishedAt against taskCtx.Deadline()
-	// ensures a deadline that fires between run() returning and acquiring bt.mu
-	// cannot misclassify an already-completed callback as BGStatusTimedOut.
+	// bt.mu upon run() returning. Comparing monotonic finishedAt against killRequestedAt
+	// and taskCtx.Deadline() ensures a KillBG or deadline arriving in the narrow window
+	// between run() returning and acquiring bt.mu cannot flip a clean completion into
+	// BGStatusKilled or BGStatusTimedOut.
 	bt.mu.Lock()
 	bt.runCompleted = true
-	wasKilled := bt.killRequested
+	wasKilled := bt.killRequested && (runErr != nil || exitCode != 0 || bt.killRequestedAt.IsZero() || bt.killRequestedAt.Before(finishedAt))
 	deadline, hasDeadline := taskCtx.Deadline()
 	timedOut := errors.Is(runErr, context.DeadlineExceeded) ||
 		(hasDeadline && !finishedAt.Before(deadline) && errors.Is(taskCtx.Err(), context.DeadlineExceeded))

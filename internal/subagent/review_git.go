@@ -150,16 +150,16 @@ func (e *Engine) collectChangeSummary(ctx context.Context, workDir string, gitHe
 }
 
 func (e *Engine) collectDiffPatchBestEffort(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string, maxBytes int) string {
-	diffPatch, err := e.collectDiffPatch(ctx, workDir, gitHelper, resolvedBase, resolvedHead, isolated, paths, maxBytes)
+	diffPatch, _, err := e.collectDiffPatch(ctx, workDir, gitHelper, resolvedBase, resolvedHead, isolated, paths, maxBytes)
 	if err != nil {
 		return fmt.Sprintf("(diff patch unavailable: %v; inspect changed files with read/grep)", err)
 	}
 	return diffPatch
 }
 
-func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string, maxBytes int) (string, error) {
+func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, paths []string, maxBytes int) (string, bool, error) {
 	if maxBytes <= 0 {
-		return "", nil
+		return "", false, nil
 	}
 	var sections []string
 
@@ -170,7 +170,7 @@ func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper
 		}
 		out, err := e.runGitDiffRange(ctx, workDir, gitHelper, rangeSpec, []string{"--no-color", "--unified=3"}, paths)
 		if err != nil {
-			return "", fmt.Errorf("compute git diff patch: %w", err)
+			return "", false, fmt.Errorf("compute git diff patch: %w", err)
 		}
 		if s := strings.TrimSpace(out); s != "" {
 			sections = append(sections, s)
@@ -204,7 +204,9 @@ func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper
 	}
 
 	combined := strings.ToValidUTF8(strings.Join(sections, "\n\n"), "\uFFFD")
+	truncated := false
 	if len(combined) > maxBytes {
+		truncated = true
 		marker := "\n... [diff truncated at " + strconv.Itoa(maxBytes) + " bytes; inspect remaining changed files with read/grep]"
 		if budget := maxBytes - len(marker); budget > 0 {
 			combined = truncateUTF8Bytes(combined, budget) + marker
@@ -212,7 +214,7 @@ func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper
 			combined = truncateUTF8Bytes(combined, maxBytes)
 		}
 	}
-	return combined, nil
+	return combined, truncated, nil
 }
 
 func markdownCodeFence(content string) string {

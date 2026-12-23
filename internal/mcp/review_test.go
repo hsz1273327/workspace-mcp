@@ -482,9 +482,13 @@ func TestReviewHTTPEndpointConcurrencyCapReturns503(t *testing.T) {
 		t.Fatalf("NewReviewHTTPHandler: %v", err)
 	}
 
+	slotAcquired := make(chan struct{})
+	var once sync.Once
+	reviewHTTPOnSlotAcquired = func() { once.Do(func() { close(slotAcquired) }) }
+	t.Cleanup(func() { reviewHTTPOnSlotAcquired = nil })
+
 	var wg sync.WaitGroup
 	firstCode := 0
-	firstStarted := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -492,13 +496,17 @@ func TestReviewHTTPEndpointConcurrencyCapReturns503(t *testing.T) {
 		req.RemoteAddr = "198.51.100.30:1111"
 		req.Header.Set("Authorization", "Bearer ci-secret-token-85")
 		rec := httptest.NewRecorder()
-		close(firstStarted)
 		h.ServeHTTP(rec, req)
 		firstCode = rec.Code
 	}()
 
-	<-firstStarted
-	time.Sleep(80 * time.Millisecond)
+	//Why: Wait deterministically for the first request to acquire the concurrency
+	// semaphore rather than sleeping a fixed duration so slow CI runners never flake.
+	select {
+	case <-slotAcquired:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first review request to acquire concurrency slot")
+	}
 
 	req2 := httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{"mode":"full","project":"github.com/acme/demo","fetch":false}`))
 	req2.RemoteAddr = "198.51.100.31:2222"
