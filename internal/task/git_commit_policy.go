@@ -393,7 +393,8 @@ func ensureSameGitTopLevel(ctx context.Context, repoRoot, resolvedDir string, cm
 	args = append(args, security.SafeGitArgs(true)...)
 	args = append(args, "-c", "safe.directory="+repoRoot, "-c", "safe.directory="+resolvedDir)
 	args = append(args, "rev-parse", "--show-toplevel")
-	cmd := exec.CommandContext(ctx, "git", args...)
+	//Why: Construct with exec.Command so os/exec watchCtx does not bypass ReapGuard; OutputWithContext handles ctx cancellation.
+	cmd := exec.Command("git", args...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
 	out, err := procutil.OutputWithContext(ctx, cmd)
@@ -429,7 +430,8 @@ func gitNameOnlyListInDir(ctx context.Context, repoRoot, resolvedDir, cmdDir str
 		args = append(args, "-c", "safe.directory="+resolvedDir)
 	}
 	args = append(args, subArgs...)
-	cmd := exec.CommandContext(ctx, "git", args...)
+	//Why: Construct with exec.Command so os/exec watchCtx does not bypass ReapGuard; OutputWithContext handles ctx cancellation.
+	cmd := exec.Command("git", args...)
 	cmd.Dir = cmdDir
 	cmd.Env = cmdEnv
 	out, err := procutil.OutputWithContext(ctx, cmd)

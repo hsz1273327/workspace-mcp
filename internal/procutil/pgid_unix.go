@@ -10,10 +10,12 @@ import (
 	"syscall"
 )
 
-// ConfigureProcessGroup places cmd in its own process group, applies a bounded
-// default WaitDelay when unset, and replaces any non-nil cmd.Cancel hook with
-// full process-group SIGKILL teardown (mapping nil/ESRCH/ErrProcessDone to
-// os.ErrProcessDone so natural leader exit races are not clobbered by ctx.Err()).
+// ConfigureProcessGroup ensures cmd runs as its own process-group leader
+// (invariant: PGID == cmd.Process.Pid so KillProcessGroup signals -cmd.Process.Pid),
+// applies a bounded default WaitDelay when unset, and replaces any non-nil
+// cmd.Cancel hook with full process-group SIGKILL teardown (mapping
+// nil/ESRCH/ErrProcessDone to os.ErrProcessDone so natural leader exit races
+// are not clobbered by ctx.Err()).
 func ConfigureProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
@@ -21,7 +23,15 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
-	cmd.SysProcAttr.Setpgid = true
+	//Why: Setsid already creates a new session and process group with PGID == PID;
+	// combining Setsid and Setpgid fails with EPERM on Unix. Otherwise clear any
+	// caller-supplied Pgid/Foreground so the child cannot join a different group
+	// while KillProcessGroup signals -cmd.Process.Pid.
+	if !cmd.SysProcAttr.Setsid {
+		cmd.SysProcAttr.Pgid = 0
+		cmd.SysProcAttr.Foreground = false
+		cmd.SysProcAttr.Setpgid = true
+	}
 	//Why: os/exec blocks cmd.Wait until stdout/stderr pipe-copy goroutines hit EOF; setting
 	// a bounded default WaitDelay prevents descendants that escape PGID (setsid/setpgid)
 	// from hanging cancellation/timeout paths while preserving explicit non-zero values.

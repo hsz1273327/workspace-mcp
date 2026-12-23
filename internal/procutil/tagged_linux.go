@@ -67,7 +67,9 @@ func signalTaggedPIDs(needle []byte, selfPID int, sig syscall.Signal, signaled m
 		if readErr == nil && len(envBytes) > 0 && hasExactEnvironEntry(envBytes, needle) {
 			//Why: Only count and retry PIDs whose signal succeeded so permanent errors
 			// (e.g. EPERM on another user's process) cannot stall every cancel for 500ms.
-			if err := unix.PidfdSendSignal(pidfd, sig, nil, 0); err == nil {
+			//Why: Route through pidfdSendSignalFn so tests can simulate EPERM/ENOSYS
+			// and verify signal-dispatch behavior deterministically.
+			if err := pidfdSendSignalFn(pidfd, sig, nil, 0); err == nil {
 				found++
 				signaled[pid] = struct{}{}
 			}

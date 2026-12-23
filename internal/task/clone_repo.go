@@ -193,7 +193,8 @@ func (m *Manager) runCloneSync(ctx context.Context, projectID, alias, cloneURL, 
 		{"GIT_PAGER", "cat"},
 		{"GIT_EDITOR", "false"},
 	})
-	cmd := exec.CommandContext(execCtx, "git", finalArgs...)
+	//Why: Construct with exec.Command so os/exec watchCtx does not bypass ReapGuard; waitForCommandContext handles execCtx cancellation.
+	cmd := exec.Command("git", finalArgs...)
 	cmd.Dir = m.guard.Root()
 	cmd.Env = cmdEnv
 	execID := fmt.Sprintf("%s-%d", taskID, time.Now().UnixNano())
