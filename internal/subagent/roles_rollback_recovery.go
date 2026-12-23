@@ -2,7 +2,9 @@ package subagent
 
 import (
 	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -19,11 +21,42 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 		return &WritePolicyAudit{PolicyViolation: true}
 	}
 	//Why: Pin repoRoot via OpenSafeOSRoot (O_NOFOLLOW + inode verification) so symlink swaps cannot redirect emergency recovery.
+	// If a rogue subagent stripped owner read/exec bits on repoRoot (e.g. chmod 0000/0300),
+	// temporarily elevate via a parent-pinned os.Root and install a deferred restore so early
+	// errors never leave repoRoot with elevated permissions.
+	rootRecoveredViaParent := false
+	rootRestored := false
+	defer func() {
+		if rootRecoveredViaParent && !rootRestored {
+			_ = chmodVerifiedRepoRootViaParent(snap, repoRoot, snap.rootMode)
+		}
+	}()
+
 	root, err := security.OpenSafeOSRoot(repoRoot)
 	if err != nil {
-		return &WritePolicyAudit{PolicyViolation: true}
+		if recoverInaccessibleRootViaParent(snap, repoRoot) {
+			rootRecoveredViaParent = true
+			root, err = security.OpenSafeOSRoot(repoRoot)
+		}
+		if err != nil {
+			return &WritePolicyAudit{PolicyViolation: true}
+		}
 	}
 	defer func() { _ = root.Close() }()
+	//Why: Re-verify the opened root handle's inode against snap.rootInfo after parent-level
+	// recovery so a concurrent directory swap during the Lstat-to-Chmod window fails closed.
+	if snap.rootInfo != nil {
+		rf, rErr := root.Open(".")
+		if rErr != nil {
+			return &WritePolicyAudit{PolicyViolation: true}
+		}
+		st, sErr := rf.Stat()
+		_ = rf.Close()
+		if sErr != nil || !os.SameFile(snap.rootInfo, st) {
+			return &WritePolicyAudit{PolicyViolation: true}
+		}
+	}
+
 	safeRoot, err := security.OpenSafeRoot(repoRoot)
 	if err != nil {
 		return &WritePolicyAudit{PolicyViolation: true}
@@ -31,13 +64,61 @@ func recoverBaselineOnSnapshotError(snap *WorkspaceSnapshot, repoRoot string, wr
 	defer func() { _ = safeRoot.Close() }()
 
 	tr := newRollbackTracker(root, writableGlobs, deniedGlobs, true)
+	rootChanged, rootNeedsRestore := tr.prepareRootDirForRollback(snap, nil)
+	if rootRecoveredViaParent {
+		tr.recordViolation(".")
+		rootChanged = true
+		rootNeedsRestore = true
+	}
 	tr.recoverBaselineDirs(snap)
 	tr.recoverBaselineFiles(snap, safeRoot)
 	tr.recoverBaselineSymlinks(snap)
 	tr.sweepUnexpectedEntries(snap, "")
 	unrestoredSkipped := tr.verifyBaselineSkippedDirs(snap, repoRoot)
+	if tr.restoreRootDirMode(snap, rootChanged, rootNeedsRestore) {
+		rootRestored = true
+	}
 	tr.finalizeUnrestored(unrestoredSkipped)
 	return tr.audit
+}
+
+// recoverInaccessibleRootViaParent temporarily adds owner rwx (preserving baseline bits)
+// on repoRoot through a parent-pinned os.Root when a subagent stripped read/exec bits
+// (e.g. chmod 0000/0300) and blocked OpenSafeOSRoot(repoRoot).
+func recoverInaccessibleRootViaParent(snap *WorkspaceSnapshot, repoRoot string) bool {
+	if snap == nil || !snap.rootModeSet || snap.rootInfo == nil {
+		return false
+	}
+	return chmodVerifiedRepoRootViaParent(snap, repoRoot, snap.rootMode|0o700)
+}
+
+// chmodVerifiedRepoRootViaParent checks via a parent-pinned os.Root that baseName is a
+// non-symlink directory matching snap.rootInfo before issuing Chmod.
+//Why: A chmod-0000 directory cannot be opened with O_RDONLY for fchmod; parent-pinned
+// Lstat + SameFile narrows exposure and callers re-verify the reopened root handle's inode.
+func chmodVerifiedRepoRootViaParent(snap *WorkspaceSnapshot, repoRoot string, mode fs.FileMode) bool {
+	if snap == nil || !snap.rootModeSet || snap.rootInfo == nil {
+		return false
+	}
+	cleanRepo := filepath.Clean(repoRoot)
+	parentDir := filepath.Dir(cleanRepo)
+	baseName := filepath.Base(cleanRepo)
+	if parentDir == "" || parentDir == cleanRepo || baseName == "" || baseName == "." || baseName == ".." {
+		return false
+	}
+	parentRoot, err := security.OpenSafeOSRoot(parentDir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = parentRoot.Close() }()
+	info, err := parentRoot.Lstat(baseName)
+	if err != nil || !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+		return false
+	}
+	if !os.SameFile(snap.rootInfo, info) {
+		return false
+	}
+	return parentRoot.Chmod(baseName, mode) == nil
 }
 
 func (t *rollbackTracker) recoverBaselineDirs(snap *WorkspaceSnapshot) {

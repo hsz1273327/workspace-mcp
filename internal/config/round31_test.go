@@ -33,7 +33,7 @@ func TestValidateEnvVarName_RejectsControlAndEquals(t *testing.T) {
 		Git: GitCredentialsConfig{
 			SSHKeyPath: "/etc/keys/id_ed25519\n",
 		},
-	}); err == nil {
+	}, ""); err == nil {
 		t.Fatalf("expected credentials.git.ssh_key_path with trailing newline to fail")
 	}
 	if err := validateCredentialsConfig(CredentialsConfig{
@@ -41,7 +41,7 @@ func TestValidateEnvVarName_RejectsControlAndEquals(t *testing.T) {
 			SSHKeyPath:        "/etc/keys/id_ed25519",
 			SSHKnownHostsPath: "/etc/keys/known_hosts\r\n",
 		},
-	}); err == nil {
+	}, ""); err == nil {
 		t.Fatalf("expected credentials.git.ssh_known_hosts_path with trailing CRLF to fail")
 	}
 	if err := validateCredentialsConfig(CredentialsConfig{
@@ -50,7 +50,7 @@ func TestValidateEnvVarName_RejectsControlAndEquals(t *testing.T) {
 				"github.com": {SSHKeyPath: "/etc/keys/id_ed25519\n"},
 			},
 		},
-	}); err == nil {
+	}, ""); err == nil {
 		t.Fatalf("expected per-host ssh_key_path with trailing newline to fail")
 	}
 	if err := validateCredentialsConfig(CredentialsConfig{
@@ -59,14 +59,14 @@ func TestValidateEnvVarName_RejectsControlAndEquals(t *testing.T) {
 				"github.com": {SSHKnownHostsPath: "/etc/keys/known_hosts\r\n"},
 			},
 		},
-	}); err == nil {
+	}, ""); err == nil {
 		t.Fatalf("expected per-host ssh_known_hosts_path with trailing CRLF to fail")
 	}
 	if err := validateCredentialsConfig(CredentialsConfig{
 		Git: GitCredentialsConfig{
 			InsecureURLs: []string{"https://gitea.local\n"},
 		},
-	}); err == nil {
+	}, ""); err == nil {
 		t.Fatalf("expected credentials.git.insecure_urls with trailing newline to fail")
 	}
 }

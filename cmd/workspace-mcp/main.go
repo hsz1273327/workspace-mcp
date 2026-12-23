@@ -435,8 +435,8 @@ func buildAuthMiddleware(cfg *config.Config, logger *slog.Logger) (security.HTTP
 	if mode == "cloudflare_access" || mode == "both" {
 		cfVerifier, err = security.NewCFJWTVerifier(security.AuthOptions{
 			LocalDevBypass:      false,
-			TeamDomain:          cfg.Auth.CloudflareAccess.TeamDomain,
-			Audience:            cfg.Auth.CloudflareAccess.Audience,
+			TeamDomain:          strings.TrimSpace(cfg.Auth.CloudflareAccess.TeamDomain),
+			Audience:            strings.TrimSpace(cfg.Auth.CloudflareAccess.Audience),
 			ClockSkew:           cfg.Auth.CloudflareAccess.ClockSkew.Duration,
 			JWKSRefreshInterval: cfg.Auth.CloudflareAccess.JWKSRefreshInterval.Duration,
 		})
@@ -504,9 +504,13 @@ func buildBuiltinOAuthServer(cfg *config.Config, logger *slog.Logger) (*security
 	}
 	var signingSecret []byte
 	if envName := strings.TrimSpace(bCfg.SigningSecretEnv); envName != "" {
-		if raw := os.Getenv(envName); raw != "" {
-			signingSecret = []byte(raw)
+		raw := strings.TrimSpace(os.Getenv(envName))
+		if raw == "" {
+			//Why: Match buildPreviewService/client_secret_env fail-closed semantics so an unset
+			// configured signing_secret_env never silently downgrades to an ephemeral key.
+			return nil, fmt.Errorf("built-in OAuth signing_secret_env %q is configured but empty or unset (set it or clear signing_secret_env for ephemeral mode)", envName)
 		}
+		signingSecret = []byte(raw)
 	}
 
 	builtinOpts := security.BuiltinOAuthOptions{

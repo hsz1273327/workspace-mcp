@@ -412,19 +412,9 @@ func buildGitBranchWorktreeArgs(action, resolvedDir string, req GitWorkflowReque
 		return args, false, nil
 
 	case "reset":
-		if len(req.Paths) > 0 {
-			cleanPaths, pErr := validateGitWorkspacePaths(req.Paths, resolvedDir)
-			if pErr != nil {
-				return nil, false, pErr
-			}
-			return append([]string{"reset", "HEAD", "--"}, cleanPaths...), false, nil
-		}
 		mode := strings.ToLower(strings.TrimSpace(req.ResetMode))
 		if mode == "" {
 			mode = "mixed"
-		}
-		if mode != "soft" && mode != "mixed" {
-			return nil, false, fmt.Errorf("git_workflow reset mode %q is not supported (only soft or mixed; use restore for working-tree files)", req.ResetMode)
 		}
 		ref := strings.TrimSpace(req.Ref)
 		if ref == "" {
@@ -433,6 +423,21 @@ func buildGitBranchWorktreeArgs(action, resolvedDir string, req GitWorkflowReque
 		validRef, rErr := validateGitRefExpr(ref, "ref")
 		if rErr != nil {
 			return nil, false, rErr
+		}
+		if len(req.Paths) > 0 {
+			//Why: Validate reset_mode and ref before the pathspec branch so forbidden modes
+			// (e.g. hard) and caller-supplied refs are never silently ignored with paths.
+			if mode != "mixed" {
+				return nil, false, fmt.Errorf("git_workflow reset mode %q is not supported with paths (only mixed)", req.ResetMode)
+			}
+			cleanPaths, pErr := validateGitWorkspacePaths(req.Paths, resolvedDir)
+			if pErr != nil {
+				return nil, false, pErr
+			}
+			return append([]string{"reset", validRef, "--"}, cleanPaths...), false, nil
+		}
+		if mode != "soft" && mode != "mixed" {
+			return nil, false, fmt.Errorf("git_workflow reset mode %q is not supported (only soft or mixed; use restore for working-tree files)", req.ResetMode)
 		}
 		return []string{"reset", "--" + mode, validRef}, false, nil
 

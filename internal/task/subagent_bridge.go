@@ -18,9 +18,19 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 const (
+	bridgeTokenBytes = 32
+	// BridgeTokenHexLen is the hex-encoded length of the ephemeral DevContainer bridge bearer token.
+	BridgeTokenHexLen = bridgeTokenBytes * 2
+	// BridgeTokenMaxEscapedLen is the worst-case byte length of a BridgeTokenHexLen token
+	// across MaxJSONEscapeDecodeDepth (4) layers of backslash-doubled or \u005c-chain JSON
+	// escaping (JSONEscapeStreamOverlapFactor = 21 bytes per hex char = 1344 bytes; rare
+	// recursive \u00XX-of-escape-syntax 6^k encodings are excluded from streaming overlap).
+	BridgeTokenMaxEscapedLen = BridgeTokenHexLen * security.JSONEscapeStreamOverlapFactor
+
 	maxBridgeRequestBytes = 1024 * 1024 // 1 MiB
 	dcExecHelperScript    = `#!/bin/sh
 set -eu
@@ -117,7 +127,7 @@ func (m *Manager) StartSubagentDevContainerBridge(ctx context.Context, project, 
 		return nil, fmt.Errorf("devcontainer bridge rejected for %q: a DevContainer lifecycle operation is currently active", project)
 	}
 
-	var rnd [32]byte
+	var rnd [bridgeTokenBytes]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, fmt.Errorf("generate bridge token: %w", err)
 	}

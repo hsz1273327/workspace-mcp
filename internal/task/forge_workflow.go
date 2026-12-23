@@ -435,6 +435,11 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 			if err := validateSafeSingleLineArg(t, "label"); err != nil {
 				return nil, err
 			}
+			//Why: Reject Gitea comma-containing labels before dry_run returns so previews
+			// match real issue creation validation.
+			if platform != ForgePlatformGitHub && strings.Contains(t, ",") {
+				return nil, fmt.Errorf("create_issue label %q cannot contain ',' on Gitea", t)
+			}
 			cleanLabels = append(cleanLabels, t)
 		}
 	}
@@ -472,11 +477,6 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 			args = append(args, "--milestone", ms)
 		}
 		if len(cleanLabels) > 0 {
-			for _, lbl := range cleanLabels {
-				if strings.Contains(lbl, ",") {
-					return nil, fmt.Errorf("create_issue label %q cannot contain ',' on Gitea", lbl)
-				}
-			}
 			args = append(args, "--labels", strings.Join(cleanLabels, ","))
 		}
 	}

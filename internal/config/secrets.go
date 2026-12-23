@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-func validateCredentialsConfig(c CredentialsConfig) error {
+func validateCredentialsConfig(c CredentialsConfig, workspaceRoot string) error {
 	if err := validateSingleLineNoNull(c.Git.UserName, "credentials.git.user_name"); err != nil {
 		return err
 	}
@@ -25,6 +25,9 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 		if !filepath.IsAbs(p) {
 			return fmt.Errorf("credentials.git.ssh_key_path %q must be an absolute path", c.Git.SSHKeyPath)
 		}
+		if strings.TrimSpace(workspaceRoot) != "" && pathsOverlap(p, workspaceRoot) {
+			return fmt.Errorf("credentials.git.ssh_key_path %q must not overlap workspace.root %q", c.Git.SSHKeyPath, workspaceRoot)
+		}
 	}
 	if err := validateSingleLineNoNull(c.Git.SSHKnownHostsPath, "credentials.git.ssh_known_hosts_path"); err != nil {
 		return err
@@ -32,6 +35,9 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 	if p := strings.TrimSpace(c.Git.SSHKnownHostsPath); p != "" {
 		if !filepath.IsAbs(p) {
 			return fmt.Errorf("credentials.git.ssh_known_hosts_path %q must be an absolute path", c.Git.SSHKnownHostsPath)
+		}
+		if strings.TrimSpace(workspaceRoot) != "" && pathsOverlap(p, workspaceRoot) {
+			return fmt.Errorf("credentials.git.ssh_known_hosts_path %q must not overlap workspace.root %q", c.Git.SSHKnownHostsPath, workspaceRoot)
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Git.SSHStrictHostKeyChecking)) {
@@ -107,6 +113,9 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 				if !filepath.IsAbs(p) {
 					return fmt.Errorf("%s.ssh_key_path %q must be an absolute path", prefix, hc.SSHKeyPath)
 				}
+				if strings.TrimSpace(workspaceRoot) != "" && pathsOverlap(p, workspaceRoot) {
+					return fmt.Errorf("%s.ssh_key_path %q must not overlap workspace.root %q", prefix, hc.SSHKeyPath, workspaceRoot)
+				}
 			}
 			if err := validateSingleLineNoNull(hc.SSHKnownHostsPath, prefix+".ssh_known_hosts_path"); err != nil {
 				return err
@@ -114,6 +123,9 @@ func validateCredentialsConfig(c CredentialsConfig) error {
 			if p := strings.TrimSpace(hc.SSHKnownHostsPath); p != "" {
 				if !filepath.IsAbs(p) {
 					return fmt.Errorf("%s.ssh_known_hosts_path %q must be an absolute path", prefix, hc.SSHKnownHostsPath)
+				}
+				if strings.TrimSpace(workspaceRoot) != "" && pathsOverlap(p, workspaceRoot) {
+					return fmt.Errorf("%s.ssh_known_hosts_path %q must not overlap workspace.root %q", prefix, hc.SSHKnownHostsPath, workspaceRoot)
 				}
 			}
 			switch strings.ToLower(strings.TrimSpace(hc.SSHStrictHostKeyChecking)) {

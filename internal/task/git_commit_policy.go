@@ -254,7 +254,11 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 			//Why: Never synthesize file paths from raw pathspecs (a directory pathspec like "docs"
 			// matches docs/** via zero-segment ** and would bypass Docs-Reviewed under --include).
 			// Only fall back to tracked index expansion when HEAD is unborn; fail closed on real errors.
-			if gitHasHead(ctx, repoRoot, resolvedDir, cmdEnv) {
+			hasHead, headErr := gitHasHeadStrict(ctx, repoRoot, resolvedDir, cmdEnv)
+			if headErr != nil {
+				return fmt.Errorf("git commit policy gate: probe HEAD for commit pathspecs: %w", headErr)
+			}
+			if hasHead {
 				return fmt.Errorf("git commit policy gate: resolve commit pathspecs: %w", psErr)
 			}
 			lsArgs := append([]string{"ls-files", "--full-name", "-z", "--"}, pathspecs...)
@@ -441,21 +445,6 @@ func gitNameOnlyListInDir(ctx context.Context, repoRoot, resolvedDir, cmdDir str
 	}
 	sort.Strings(files)
 	return files, nil
-}
-
-func gitHasHead(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) bool {
-	args := make([]string, 0, 20)
-	args = append(args, security.SafeGitArgs(true)...)
-	args = append(args, "-c", "safe.directory="+repoRoot)
-	if resolvedDir != "" && resolvedDir != repoRoot {
-		args = append(args, "-c", "safe.directory="+resolvedDir)
-	}
-	args = append(args, "rev-parse", "--verify", "-q", "HEAD")
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = repoRoot
-	cmd.Env = cmdEnv
-	_, err := procutil.OutputWithContext(ctx, cmd)
-	return err == nil
 }
 
 func gitCurrentBranch(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) (string, error) {

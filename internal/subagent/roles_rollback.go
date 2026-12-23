@@ -42,6 +42,18 @@ func (t *rollbackTracker) recordViolation(rel string) {
 		t.violatedSet[rel] = struct{}{}
 		t.audit.ViolatedPaths = append(t.audit.ViolatedPaths, rel)
 	}
+	//Why: Clear any prior intermediate rollback mark so a subsequent failure to
+	// restore the baseline entry at the same path cannot be silently suppressed.
+	if _, ok := t.rolledBackSet[rel]; ok {
+		delete(t.rolledBackSet, rel)
+		filtered := t.audit.RolledBackPaths[:0]
+		for _, p := range t.audit.RolledBackPaths {
+			if p != rel {
+				filtered = append(filtered, p)
+			}
+		}
+		t.audit.RolledBackPaths = filtered
+	}
 }
 
 func (t *rollbackTracker) recordRollback(rel string) {
@@ -128,12 +140,19 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	defer func() { _ = root.Close() }()
 
 	tr := newRollbackTracker(root, writableGlobs, deniedGlobs, false)
+	//Why: Two-phase root-mode rollback ensures owner rwx is temporarily present
+	// before removing/restoring root-level entries (preventing EACCES if a run
+	// chmodded repoRoot to 0500/0555), then restores exact snap.rootMode last.
+	rootChanged, rootNeedsRestore := tr.prepareRootDirForRollback(snap, after)
+	elevatedDirs := tr.prepareDirsForRollback(snap, after)
 	tr.rollbackSymlinksAndNonRegular(snap, after)
 	tr.rollbackRegularFiles(snap, after)
 	tr.rollbackNewSkippedDirs(snap, after)
 	tr.rollbackDirectories(snap, after)
 	tr.restoreDeletedSymlinks(snap, after)
 	unrestoredSkipped := tr.checkExistingSkippedDirs(snap, after)
+	tr.restoreElevatedDirModes(snap, after, elevatedDirs)
+	tr.restoreRootDirMode(snap, rootChanged, rootNeedsRestore)
 	tr.finalizeUnrestored(unrestoredSkipped)
 
 	if len(tr.audit.UnrestoredPaths) > 0 {
@@ -164,7 +183,14 @@ func (t *rollbackTracker) rollbackSymlinksAndNonRegular(snap, after *WorkspaceSn
 					t.recordRollback(rel)
 				}
 			} else {
-				t.recordRollback(rel)
+				//Why: If the baseline had a regular file or non-regular entry at rel,
+				// removing the planted symlink is only an intermediate step; rollback is
+				// complete only after the baseline entry itself is restored.
+				_, hadFile := snap.files[rel]
+				_, hadOther := snap.other[rel]
+				if !hadFile && !hadOther {
+					t.recordRollback(rel)
+				}
 			}
 		}
 	}
@@ -178,7 +204,11 @@ func (t *rollbackTracker) rollbackSymlinksAndNonRegular(snap, after *WorkspaceSn
 		if !existed {
 			t.recordViolation(rel)
 			if rmErr := t.root.Remove(rel); rmErr == nil {
-				t.recordRollback(rel)
+				_, hadFile := snap.files[rel]
+				_, hadSym := snap.symlinks[rel]
+				if !hadFile && !hadSym {
+					t.recordRollback(rel)
+				}
 			}
 			continue
 		}
@@ -281,6 +311,122 @@ func (t *rollbackTracker) rollbackNewSkippedDirs(snap, after *WorkspaceSnapshot)
 			}
 		} else if rmErr := removeDirTreeInRoot(t.root, rel); rmErr == nil {
 			t.recordRollback(rel)
+		}
+	}
+}
+
+func (t *rollbackTracker) prepareRootDirForRollback(snap, after *WorkspaceSnapshot) (rootChanged, needsRestore bool) {
+	if snap == nil || !snap.rootModeSet {
+		return false, false
+	}
+	var curMode fs.FileMode
+	if after != nil && after.rootModeSet {
+		curMode = after.rootMode
+	} else {
+		f, err := t.root.Open(".")
+		if err != nil {
+			t.recordViolation(".")
+			return true, true
+		}
+		st, sErr := f.Stat()
+		_ = f.Close()
+		if sErr != nil {
+			t.recordViolation(".")
+			return true, true
+		}
+		curMode = normalizeSnapshotMode(st.Mode())
+	}
+	if curMode != snap.rootMode {
+		t.recordViolation(".")
+		rootChanged = true
+		needsRestore = true
+	}
+	if curMode&0o700 != 0o700 {
+		// Temporarily grant owner rwx so root-level rollback operations do not fail EACCES.
+		if f, err := t.root.Open("."); err == nil {
+			if chErr := f.Chmod(curMode | 0o700); chErr == nil {
+				needsRestore = true
+			}
+			_ = f.Close()
+		}
+	}
+	return rootChanged, needsRestore
+}
+
+func (t *rollbackTracker) restoreRootDirMode(snap *WorkspaceSnapshot, rootChanged, needsRestore bool) bool {
+	if snap == nil || !snap.rootModeSet || !needsRestore {
+		return true
+	}
+	f, err := t.root.Open(".")
+	if err != nil {
+		//Why: Fail closed even when baseline root was unchanged (e.g. 0500) and
+		// temporarily elevated to 0700; leaving repoRoot at 0700 must surface in UnrestoredPaths.
+		t.recordViolation(".")
+		return false
+	}
+	chErr := f.Chmod(snap.rootMode)
+	_ = f.Close()
+	if chErr != nil {
+		t.recordViolation(".")
+		return false
+	}
+	if rootChanged {
+		t.recordRollback(".")
+	}
+	return true
+}
+
+// prepareDirsForRollback temporarily grants owner rwx on existing baseline
+// directories lacking owner rwx so file, symlink, and skipped-dir rollback does
+// not fail with EACCES. Returns the shallowest-first list of directories actually
+// elevated so restoreElevatedDirModes can restore exact final modes deepest-first.
+func (t *rollbackTracker) prepareDirsForRollback(snap, after *WorkspaceSnapshot) []string {
+	if snap == nil || after == nil {
+		return nil
+	}
+	var dirs []string
+	for rel := range snap.dirs {
+		curMode, ok := after.dirs[rel]
+		if ok && curMode&0o700 != 0o700 {
+			dirs = append(dirs, rel)
+		}
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		return strings.Count(dirs[i], "/") < strings.Count(dirs[j], "/")
+	})
+	var elevated []string
+	for _, rel := range dirs {
+		if err := t.root.Chmod(rel, after.dirs[rel]|0o700); err == nil {
+			elevated = append(elevated, rel)
+		}
+	}
+	return elevated
+}
+
+// restoreElevatedDirModes restores the intended final mode deepest-first for every
+// directory temporarily elevated by prepareDirsForRollback, preserving unchanged
+// read-only baseline dirs and permitted post-run read-only mode changes.
+func (t *rollbackTracker) restoreElevatedDirModes(snap, after *WorkspaceSnapshot, elevated []string) {
+	if snap == nil || after == nil || len(elevated) == 0 {
+		return
+	}
+	//Why: Step 5b in rollbackDirectories skips unchanged read-only baseline dirs
+	// (curPerm == origPerm) and permitted mode changes, so restore elevated dirs
+	// explicitly deepest-first before restoring repoRoot mode.
+	for i := len(elevated) - 1; i >= 0; i-- {
+		rel := elevated[i]
+		origPerm, ok := snap.dirs[rel]
+		if !ok {
+			continue
+		}
+		target := origPerm
+		if curPerm, exists := after.dirs[rel]; exists && curPerm != origPerm && t.isPermitted(rel) {
+			target = curPerm
+		}
+		if err := t.root.Chmod(rel, target); err != nil {
+			//Why: Fail closed if restoring an elevated baseline directory mode fails so
+			// EnforceWritePolicy surfaces rel in UnrestoredPaths instead of reporting clean.
+			t.recordViolation(rel)
 		}
 	}
 }

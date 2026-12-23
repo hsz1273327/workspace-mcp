@@ -24,10 +24,14 @@
                + max_bg_tasks × 1 MiB              (活跃后台任务滑动内存窗口)
                + max_retained_bg_tasks × ≤1 MiB    (保留的已完成任务内存窗口)
                + max_sync_tasks × ≤4 MiB           (同步命令并发与内存上限，默认 16)
+               + 并发侧载子代理数 × ~100–130 MiB   (review_code / dispatch_subagent，如 pi Node.js 进程)
                + devcontainer CLI 短暂峰值 (~100 MiB，仅冷启动期间)
 ```
 
-- **默认配置（`max_sync_tasks: 16`、`max_bg_tasks: 8`、`max_retained_bg_tasks: 32`）**：日常控制面常驻内存约 **20 – 35 MiB**，建议 Compose 容器限制 `mem_limit: 512m` 为 Node.js `devcontainer` CLI 留足冷启动余量。
+- **默认配置（无并发子代理 / 仅 Go 控制面）**：日常控制面常驻内存约 **20 – 35 MiB**，若只跑控制面工具与偶尔的 `devcontainer` CLI 冷启动，`mem_limit: 512m` 勉强够用。
+- **启用 `review_code` / `dispatch_subagent` 侧载子代理（推荐）**：每个 `pi`（Node.js）子进程约占 **100 – 130 MiB**；线上实测 3 路并发即可将容器内存推至 **~429 MiB / 512 MiB（83.7%）**（接近 OOM 且会拖慢调度）。
+  - 单路串行：建议至少 `mem_limit: 1g`；
+  - 2–3 路及以上跨仓库并发审查：建议 `mem_limit: 2g` 起步，并配合后续版本或上层调度的全局并发上限避免内存打满。
 - **紧凑配置（适合 8 GB RAM NUC8 / NAS）**：设为 `max_sync_tasks: 8`、`max_bg_tasks: 4`、`max_retained_bg_tasks: 16`、`devcontainer_idle_ttl: "1h"`、`task_log_retention: "72h"`，既控制日志内存，也防止闲置 Dev Container 长期占内存。
 
 ## 2. 内置效率与资源优化机制
@@ -425,7 +429,7 @@ WantedBy=multi-user.target
   - 仅通过 `subagent.api_key_envs`（如 `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`）向子代理注入目标模型 API Key，并强制剥离 `GH_TOKEN`/`GITEA_TOKEN` 等控制面 Forge 凭据；所有 Prompt 经 `stdin` 传递，避免进程命令行泄漏。
   - 多客户端 RBAC 下 `review_code` 与 `dispatch_subagent` **默认拒绝**，需按客户端分别显式开启 `allow_subagent_review: true`（只读）与 `allow_subagent_dispatch: true`（写入型，计入单实例写者上限，不可与 `reviewer` 角色组合）。
 - **代码审查（MCP `review_code` 纯异步 + 可选 HTTP `POST /v1/review` 同步）**：
-  - 支持 `diff`（差异审查，默认）、`full`（全量/子树审计）、`security`（可利用安全漏洞专项审计，自动抑制非安全风格 Nit）与 `arch`（架构与权衡审查）四种模式（`security`/`arch` 传入 `base_ref` 时按 diff 审查，省略时按仓库/路径清单审计），并支持可选 `exclude_paths`（同时过滤 git 清单/diff 采集与 Prompt 抑制）、`exclude_categories` 与 `min_severity`（`nit`/`medium`/`blocker`）；自动在 `<workspace.root>/.workspace-mcp-review/` 下创建只读 detached git worktree（冷启动 CI 自动克隆白名单仓库），结束后自动清理。
+  - 支持 `diff`（差异审查，默认）、`full`（全量/子树审计）、`security`（可利用安全漏洞专项审计，自动抑制非安全风格 Nit）与 `arch`（架构与权衡审查）四种模式（`security`/`arch` 传入 `base_ref` 时按 diff 审查，省略时按仓库/路径清单审计），并支持可选 `exclude_paths`（同时过滤 git 清单/diff 采集与 Prompt 抑制）、`exclude_categories`、`min_severity`（`nit`/`medium`/`blocker`）与 `serial_modules`（面向 `full`/`diff`/`security`/`arch` 的模块目录串行分片，按分片应用 `timeout_sec` 并统一汇总报告与通知）；自动在 `<workspace.root>/.workspace-mcp-review/` 下创建只读 detached git worktree（冷启动 CI 自动克隆白名单仓库），结束后自动清理。
   - `config.example.yaml` 已预填 `review_prompt` 与 `full_review_prompt` 默认模板，用于自定义 `diff`/`full` 模式（可直接在 YAML 中微调或通过 `review_prompt_file` / `full_review_prompt_file` 外挂文件覆盖）；`security` 与 `arch` 模式使用内置专用 Prompt 模板（不受 `review_prompt`/`full_review_prompt` 覆盖）。
   - `diff` 模式默认自动注入 `--name-status`/`--stat` 摘要及有界 unified diff 补丁（`subagent.review_max_diff_bytes`，默认 `65536` = 64 KiB、`0` 使用默认值、上限 `524288` = 512 KiB，可通过 `WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES` 覆盖），超出时安全截断并提示模型按需 `read`/`grep`。
   - 如需在 GitHub/Gitea Actions 中调用，可显式开启 `subagent.review_http.enabled: true` 并配置独立环境变量 `subagent.review_http.bearer_token_env`（如 `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`），仅暴露 `POST /v1/review`（绝不暴露 HTTP 任务派发接口）。

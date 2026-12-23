@@ -110,9 +110,70 @@ func (p *OutputProcessor) AddRedactValues(values ...string) {
 	p.redactMu.Unlock()
 }
 
+var redactedPlaceholder = []byte("[REDACTED]")
+
+// MaxJSONEscapeDecodeDepth is the hard upper bound on iterative JSON-escape
+// decoding passes used during secret redaction.
+// Why: Capping decode passes at a small constant prevents O(N^2) CPU/allocation
+// DoS from linear-size \u005c chains (where each pass shrinks length by only 5
+// bytes) while keeping the decoder coupled to JSONEscapeStreamOverlapFactor.
+const MaxJSONEscapeDecodeDepth = 4
+
+// JSONEscapeStreamOverlapFactor is the per-byte expansion multiplier used by
+// streaming redactors to size their cross-chunk overlap buffer for multi-layer
+// JSON-escaped secrets.
+// Why: An overlap window must cover the maximum expansion across the supported
+// backslash-doubled and \u005c-chain families within MaxJSONEscapeDecodeDepth
+// (k=4). Backslash-doubled \uXXXX escaping expands each ASCII byte to 2^(k-1)+5
+// bytes (k=4: 13), while \u005c-chain escaping expands each byte to 5k+1 bytes
+// (k=3: 16, k=4: 21) and is fully decoded by the depth-4 cap. Retaining
+// max(2^(k-1)+5, 5k+1) (= 21 at k=4) protects both forms across chunk boundaries;
+// rare recursive \u00XX-of-escape-syntax encodings (theoretical
+// 6^k = 1296x at k=4) are intentionally excluded from the streaming-overlap
+// guarantee to avoid excessive streaming holdback.
+const JSONEscapeStreamOverlapFactor = max((1<<(MaxJSONEscapeDecodeDepth-1))+5, 5*MaxJSONEscapeDecodeDepth+1)
+
+// FindRedactedPlaceholderSpans returns non-overlapping [start, end) byte intervals
+// of existing literal "[REDACTED]" markers in raw (nil when absent).
+func FindRedactedPlaceholderSpans(raw []byte) [][2]int {
+	first := bytes.Index(raw, redactedPlaceholder)
+	if first < 0 {
+		return nil
+	}
+	var spans [][2]int
+	for pos := first; pos <= len(raw)-len(redactedPlaceholder); {
+		idx := bytes.Index(raw[pos:], redactedPlaceholder)
+		if idx < 0 {
+			break
+		}
+		start := pos + idx
+		end := start + len(redactedPlaceholder)
+		spans = append(spans, [2]int{start, end})
+		pos = end
+	}
+	return spans
+}
+
+// SpanInsidePlaceholder reports whether [start, end) is strictly contained within
+// an existing "[REDACTED]" marker so repeated redaction passes stay idempotent.
+// Precondition: pSpans must be sorted in ascending order and non-overlapping
+// (as returned by FindRedactedPlaceholderSpans); unsorted input is undefined.
+// Why: Relying on the sorted non-overlapping precondition from FindRedactedPlaceholderSpans,
+// binary search keeps lookup O(log P) and prevents quadratic CPU amplification on
+// large buffers containing many "[REDACTED]" markers with short secrets like "RED".
+func SpanInsidePlaceholder(start, end int, pSpans [][2]int) bool {
+	if len(pSpans) == 0 {
+		return false
+	}
+	idx := sort.Search(len(pSpans), func(i int) bool {
+		return pSpans[i][1] > start
+	})
+	return idx < len(pSpans) && pSpans[idx][0] <= start && end <= pSpans[idx][1]
+}
+
 // RedactValues replaces all occurrences of non-empty secret values in raw with [REDACTED]
 // in a single left-to-right pass over the original input, selecting the longest match at
-// each position and never rescanning emitted [REDACTED] placeholders.
+// each position and preserving existing [REDACTED] placeholders idempotently.
 func RedactValues(raw []byte, values []string) []byte {
 	if len(raw) == 0 || len(values) == 0 {
 		return raw
@@ -139,7 +200,7 @@ func RedactValues(raw []byte, values []string) []byte {
 		return raw
 	}
 
-	placeholder := []byte("[REDACTED]")
+	pSpans := FindRedactedPlaceholderSpans(raw)
 	out := make([]byte, 0, len(raw))
 	pos := 0
 	for {
@@ -149,13 +210,26 @@ func RedactValues(raw []byte, values []string) []byte {
 			if matched[i].next < 0 {
 				continue
 			}
-			if matched[i].next < pos {
-				if rel := bytes.Index(raw[pos:], matched[i].needle); rel >= 0 {
-					matched[i].next = pos + rel
+			//Why: Skip matches contained inside existing "[REDACTED]" markers so
+			// multi-stage redaction (streamRedactor -> FormatSummary -> bg_watch)
+			// stays idempotent even for placeholder-substring secrets like "RED".
+			for matched[i].next >= 0 && (matched[i].next < pos || SpanInsidePlaceholder(matched[i].next, matched[i].next+len(matched[i].needle), pSpans)) {
+				searchFrom := pos
+				if matched[i].next >= searchFrom {
+					searchFrom = matched[i].next + 1
+				}
+				if searchFrom > len(raw)-len(matched[i].needle) {
+					matched[i].next = -1
+					break
+				}
+				if rel := bytes.Index(raw[searchFrom:], matched[i].needle); rel >= 0 {
+					matched[i].next = searchFrom + rel
 				} else {
 					matched[i].next = -1
-					continue
 				}
+			}
+			if matched[i].next < 0 {
+				continue
 			}
 			idx := matched[i].next
 			nLen := len(matched[i].needle)
@@ -165,12 +239,48 @@ func RedactValues(raw []byte, values []string) []byte {
 			}
 		}
 		if bestIdx < 0 {
+			if pos == 0 {
+				return raw
+			}
 			out = append(out, raw[pos:]...)
 			return out
 		}
-		out = append(out, raw[pos:bestIdx]...)
-		out = append(out, placeholder...)
-		pos = bestIdx + bestLen
+		//Why: Coalesce overlapping and self-overlapping secret matches (e.g.
+		// "abc"+"cde" in "abcde", or "aaa" in "aaaaa") so advancing past the
+		// first match never leaks trailing secret bytes.
+		spanStart := bestIdx
+		spanEnd := bestIdx + bestLen
+		for {
+			extended := false
+			for i := range matched {
+				nLen := len(matched[i].needle)
+				for matched[i].next >= 0 && matched[i].next < spanEnd {
+					if !SpanInsidePlaceholder(matched[i].next, matched[i].next+nLen, pSpans) && matched[i].next+nLen > spanEnd {
+						spanEnd = matched[i].next + nLen
+						extended = true
+					}
+					searchFrom := matched[i].next + 1
+					if minOverlap := spanEnd - nLen + 1; minOverlap > searchFrom {
+						searchFrom = minOverlap
+					}
+					if searchFrom > len(raw)-nLen {
+						matched[i].next = -1
+						break
+					}
+					if rel := bytes.Index(raw[searchFrom:], matched[i].needle); rel >= 0 {
+						matched[i].next = searchFrom + rel
+					} else {
+						matched[i].next = -1
+					}
+				}
+			}
+			if !extended {
+				break
+			}
+		}
+		out = append(out, raw[pos:spanStart]...)
+		out = append(out, redactedPlaceholder...)
+		pos = spanEnd
 	}
 }
 

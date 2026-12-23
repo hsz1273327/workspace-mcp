@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -297,10 +296,13 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 		}
 
 		redactMaxLen := deps.Subagent.RedactMaxLen()
-		if params.execMode == "devcontainer" && redactMaxLen < 64 {
-			//Why: SubagentExecBridge generates a 64-hex-char ephemeral bearer token; ensure
-			// the stream redactor overlap window covers it across arbitrary chunk boundaries.
-			redactMaxLen = 64
+		if params.execMode == "devcontainer" && redactMaxLen < task.BridgeTokenMaxEscapedLen {
+			//Why: SubagentExecBridge generates a 64-hex-char ephemeral bearer token which
+			// expands across multi-layer backslash-doubled or \u005c-chain JSON escaping
+			// (BridgeTokenMaxEscapedLen = 1344 bytes at 21x; rare recursive 6^k encodings are
+			// excluded from streaming overlap); ensure the stream redactor overlap window
+			// covers it across chunk boundaries.
+			redactMaxLen = task.BridgeTokenMaxEscapedLen
 		}
 
 		bgInfo, err := deps.Tasks.StartExternalBG(task.ExternalBGOptions{
@@ -315,13 +317,13 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 				return state.prepareCommand(taskCtx, deps, params, input)
 			},
 			Redact: func(p []byte) []byte {
-				out := deps.Subagent.RedactSecrets(p)
-				//Why: Redact the ephemeral DevContainer bridge bearer token so printing env
-				// inside a subagent run cannot persist WORKSPACE_MCP_DC_BRIDGE_TOKEN to task logs.
+				//Why: Redact both configured LLM API keys and the ephemeral DevContainer
+				// bridge bearer token in a single JSON-escape-aware pass so printing env or
+				// emitting \u00XX-escaped token bytes cannot persist it to task logs.
 				if tp := state.bridgeToken.Load(); tp != nil && *tp != "" {
-					out = bytes.ReplaceAll(out, []byte(*tp), []byte("[REDACTED]"))
+					return deps.Subagent.RedactSecretsWithExtra(p, *tp)
 				}
-				return out
+				return deps.Subagent.RedactSecrets(p)
 			},
 			RedactMaxLen: redactMaxLen,
 			FormatSummary: func(raw []byte) string {

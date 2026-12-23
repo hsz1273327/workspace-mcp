@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"fmt"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // DriverBuildOptions passes Engine-resolved defaults and session settings into an AgentDriver.
@@ -43,37 +47,53 @@ type AgentDriver interface {
 // FormatParsedSummary renders a concise, human- and agent-readable summary
 // (session_id, stop_reason, tool_calls, error, final_text) suitable for async
 // completion notification emails and bg_task footers.
+// Why: Keep every structured metadata header field strictly single-line so multiline
+// provider/tool ErrorMessage or tool names cannot forge synthetic "Stop Reason:" or
+// "Session ID:" header lines parsed by task finalization.
+func sanitizeSummaryHeaderField(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
 func FormatParsedSummary(parsed ParsedOutput) string {
 	if parsed.SessionID == "" && parsed.StopReason == "" && len(parsed.ToolCalls) == 0 && parsed.ErrorMessage == "" && parsed.FinalText == "" {
 		return ""
 	}
 	var b strings.Builder
-	if parsed.SessionID != "" {
+	if sid := sanitizeSummaryHeaderField(parsed.SessionID); sid != "" {
 		b.WriteString("Session ID: ")
-		b.WriteString(parsed.SessionID)
+		b.WriteString(sid)
 		b.WriteString("\n")
 	}
-	if parsed.StopReason != "" {
+	if sr := sanitizeSummaryHeaderField(parsed.StopReason); sr != "" {
 		b.WriteString("Stop Reason: ")
-		b.WriteString(parsed.StopReason)
+		b.WriteString(sr)
 		b.WriteString("\n")
 	}
 	if len(parsed.ToolCalls) > 0 {
 		seen := make(map[string]struct{}, len(parsed.ToolCalls))
 		unique := make([]string, 0, len(parsed.ToolCalls))
 		for _, tc := range parsed.ToolCalls {
-			if _, ok := seen[tc]; !ok {
-				seen[tc] = struct{}{}
-				unique = append(unique, tc)
+			cleanTC := sanitizeSummaryHeaderField(tc)
+			if cleanTC == "" {
+				continue
+			}
+			if _, ok := seen[cleanTC]; !ok {
+				seen[cleanTC] = struct{}{}
+				unique = append(unique, cleanTC)
 			}
 		}
-		b.WriteString("Tool Calls: ")
-		b.WriteString(strings.Join(unique, ", "))
-		b.WriteString("\n")
+		if len(unique) > 0 {
+			b.WriteString("Tool Calls: ")
+			b.WriteString(strings.Join(unique, ", "))
+			b.WriteString("\n")
+		}
 	}
-	if parsed.ErrorMessage != "" {
+	if errMsg := sanitizeSummaryHeaderField(parsed.ErrorMessage); errMsg != "" {
 		b.WriteString("Error: ")
-		b.WriteString(parsed.ErrorMessage)
+		b.WriteString(errMsg)
 		b.WriteString("\n")
 	}
 	if parsed.FinalText != "" {
@@ -213,13 +233,316 @@ func (e *Engine) Driver() AgentDriver {
 	return e.activeDriver()
 }
 
+// redactParsedOutput scrubs resolved LLM API keys from every decoded driver output
+// field so single- or multi-layer JSON-escaped secrets (e.g. \u005f or \\u005f)
+// cannot survive post-parse unescaping.
+// Why: Parsing original raw bytes and then applying idempotent redaction once per
+// decoded field closes multi-layer escape bypasses without rescanning "[REDACTED]".
+func (e *Engine) redactParsedOutput(p ParsedOutput) ParsedOutput {
+	if e == nil {
+		return p
+	}
+	p.FinalText = e.RedactString(p.FinalText)
+	p.SessionID = e.RedactString(p.SessionID)
+	p.StopReason = e.RedactString(p.StopReason)
+	p.ErrorMessage = e.RedactString(p.ErrorMessage)
+	if len(p.ToolCalls) > 0 {
+		calls := make([]string, len(p.ToolCalls))
+		for i, tc := range p.ToolCalls {
+			calls[i] = e.RedactString(tc)
+		}
+		p.ToolCalls = calls
+	}
+	return p
+}
+
+type escapeEdit struct {
+	decStart int
+	decEnd   int
+	rawStart int
+	rawEnd   int
+}
+
+// decodeJSONEscapeLayer performs one layer of JSON string escape decoding over
+// raw, returning the decoded bytes and the sorted escape edit table. Returns
+// (nil, nil) when no valid JSON escape sequences are present.
+func decodeJSONEscapeLayer(raw []byte) ([]byte, []escapeEdit) {
+	var decoded []byte
+	var edits []escapeEdit
+
+	ensureDecoded := func(prefixEnd int) {
+		if decoded == nil {
+			decoded = make([]byte, 0, len(raw))
+			decoded = append(decoded, raw[:prefixEnd]...)
+		}
+	}
+
+	for i := 0; i < len(raw); {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			switch raw[i+1] {
+			case 'u':
+				if i+6 <= len(raw) {
+					if v1, ok := parseHex4(raw[i+2 : i+6]); ok {
+						r := rune(v1)
+						adv := 6
+						//Why: Match encoding/json strictly: only combine a high surrogate
+						// (0xD800-0xDBFF) with a following low surrogate (0xDC00-0xDFFF).
+						// Any unpaired surrogate emits U+FFFD and advances only 6 bytes so a
+						// following \uXXXX escape is decoded independently rather than swallowed.
+						if r >= 0xD800 && r <= 0xDBFF {
+							if i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+								if v2, ok2 := parseHex4(raw[i+8 : i+12]); ok2 && v2 >= 0xDC00 && v2 <= 0xDFFF {
+									r = utf16.DecodeRune(r, rune(v2))
+									adv = 12
+								} else {
+									r = utf8.RuneError
+								}
+							} else {
+								r = utf8.RuneError
+							}
+						} else if r >= 0xDC00 && r <= 0xDFFF {
+							r = utf8.RuneError
+						}
+						ensureDecoded(i)
+						decStart := len(decoded)
+						var buf [utf8.UTFMax]byte
+						n := utf8.EncodeRune(buf[:], r)
+						decoded = append(decoded, buf[:n]...)
+						edits = append(edits, escapeEdit{
+							decStart: decStart,
+							decEnd:   len(decoded),
+							rawStart: i,
+							rawEnd:   i + adv,
+						})
+						i += adv
+						continue
+					}
+				}
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				var b byte
+				switch raw[i+1] {
+				case '"', '\\', '/':
+					b = raw[i+1]
+				case 'b':
+					b = '\b'
+				case 'f':
+					b = '\f'
+				case 'n':
+					b = '\n'
+				case 'r':
+					b = '\r'
+				case 't':
+					b = '\t'
+				}
+				ensureDecoded(i)
+				decStart := len(decoded)
+				decoded = append(decoded, b)
+				edits = append(edits, escapeEdit{
+					decStart: decStart,
+					decEnd:   len(decoded),
+					rawStart: i,
+					rawEnd:   i + 2,
+				})
+				i += 2
+				continue
+			}
+		}
+		if decoded != nil {
+			decoded = append(decoded, raw[i])
+		}
+		i++
+	}
+	return decoded, edits
+}
+
+func mapEditStart(edits []escapeEdit, dPos int) int {
+	idx := sort.Search(len(edits), func(j int) bool {
+		return edits[j].decEnd > dPos
+	})
+	if idx < len(edits) && dPos >= edits[idx].decStart {
+		return edits[idx].rawStart
+	}
+	if idx == 0 {
+		return dPos
+	}
+	prev := edits[idx-1]
+	return prev.rawEnd + (dPos - prev.decEnd)
+}
+
+func mapEditEnd(edits []escapeEdit, dEnd int) int {
+	dLast := dEnd - 1
+	idx := sort.Search(len(edits), func(j int) bool {
+		return edits[j].decEnd > dLast
+	})
+	if idx < len(edits) && dLast >= edits[idx].decStart {
+		return edits[idx].rawEnd
+	}
+	if idx == 0 {
+		return dLast + 1
+	}
+	prev := edits[idx-1]
+	return prev.rawEnd + (dLast - prev.decEnd) + 1
+}
+
+// mapRangeThroughLayers composes back-mappings from layer depth (0-indexed)
+// down to the original raw byte range [rStart, rEnd).
+func mapRangeThroughLayers(editLayers [][]escapeEdit, depth, dStart, dEnd int) (int, int) {
+	rStart, rEnd := dStart, dEnd
+	for l := depth; l >= 0; l-- {
+		rStart = mapEditStart(editLayers[l], rStart)
+		rEnd = mapEditEnd(editLayers[l], rEnd)
+	}
+	return rStart, rEnd
+}
+
+// redactSecretsWithJSONEscapes scrubs both literal and multi-layer JSON-escaped
+// secrets (e.g. \u005f, \\u005f, \\\\u005f, valid UTF-16 surrogate pairs, \/, \\)
+// from raw in a single merged replacement pass over the original bytes.
+// Why: Single-pass replacement over original raw preserves the placeholder non-rescan
+// invariant (secrets like "RED" never corrupt "[REDACTED]") and avoids json.Unmarshal
+// overhead/precision loss on truncated 4 MiB lines, stderr, and streaming buffers.
+// Decoding is strictly bounded to security.MaxJSONEscapeDecodeDepth passes so
+// adversarial linear-size \u005c chains (which only shrink by 5 bytes per pass)
+// cannot trigger O(N^2) CPU/allocation DoS; scanning each decoded layer immediately
+// and discarding it keeps peak memory O(len(raw)).
+func redactSecretsWithJSONEscapes(raw []byte, secrets []string) []byte {
+	if len(raw) == 0 || len(secrets) == 0 {
+		return raw
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return security.RedactValues(raw, secrets)
+	}
+
+	curr, edits := decodeJSONEscapeLayer(raw)
+	if len(edits) == 0 {
+		// No valid JSON escapes present; avoid extra allocation and use literal redaction.
+		return security.RedactValues(raw, secrets)
+	}
+
+	type byteSpan struct {
+		start int
+		end   int
+	}
+	pSpans := security.FindRedactedPlaceholderSpans(raw)
+	needles := make([][]byte, 0, len(secrets))
+	for _, secret := range secrets {
+		if secret != "" {
+			needles = append(needles, []byte(secret))
+		}
+	}
+	if len(needles) == 0 {
+		return raw
+	}
+
+	var spans []byteSpan
+	// Collect literal matches directly in raw.
+	for _, needle := range needles {
+		for pos := 0; pos <= len(raw)-len(needle); {
+			idx := bytes.Index(raw[pos:], needle)
+			if idx < 0 {
+				break
+			}
+			rStart := pos + idx
+			rEnd := rStart + len(needle)
+			if !security.SpanInsidePlaceholder(rStart, rEnd, pSpans) {
+				spans = append(spans, byteSpan{start: rStart, end: rEnd})
+			}
+			//Why: Advance by 1 byte so overlapping/self-overlapping matches are
+			// collected and merged below instead of leaking trailing secret bytes.
+			pos = rStart + 1
+		}
+	}
+
+	// Iteratively scan each decoded layer immediately and discard its buffer so
+	// only edit tables are retained for back-mapping to raw byte ranges.
+	var editLayers [][]escapeEdit
+	for len(editLayers) < security.MaxJSONEscapeDecodeDepth {
+		editLayers = append(editLayers, edits)
+		depth := len(editLayers) - 1
+		for _, needle := range needles {
+			for pos := 0; pos <= len(curr)-len(needle); {
+				idx := bytes.Index(curr[pos:], needle)
+				if idx < 0 {
+					break
+				}
+				dStart := pos + idx
+				dEnd := dStart + len(needle)
+				rStart, rEnd := mapRangeThroughLayers(editLayers, depth, dStart, dEnd)
+				if !security.SpanInsidePlaceholder(rStart, rEnd, pSpans) {
+					spans = append(spans, byteSpan{start: rStart, end: rEnd})
+				}
+				pos = dStart + 1
+			}
+		}
+		if len(editLayers) >= security.MaxJSONEscapeDecodeDepth || bytes.IndexByte(curr, '\\') < 0 {
+			break
+		}
+		next, nextEdits := decodeJSONEscapeLayer(curr)
+		if len(nextEdits) == 0 || len(next) >= len(curr) {
+			break
+		}
+		curr, edits = next, nextEdits
+	}
+	if len(spans) == 0 {
+		return raw
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	merged := spans[:0]
+	for _, sp := range spans {
+		if len(merged) == 0 || sp.start > merged[len(merged)-1].end {
+			merged = append(merged, sp)
+		} else if sp.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = sp.end
+		}
+	}
+	out := make([]byte, 0, len(raw))
+	cursor := 0
+	for _, sp := range merged {
+		out = append(out, raw[cursor:sp.start]...)
+		out = append(out, "[REDACTED]"...)
+		cursor = sp.end
+	}
+	out = append(out, raw[cursor:]...)
+	return out
+}
+
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var val uint16
+	for _, c := range b {
+		val <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			val |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			val |= uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			val |= uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return val, true
+}
+
 // FormatSummary parses raw subagent output through the engine's active AgentDriver
 // and renders a concise human- and agent-readable summary.
 func (e *Engine) FormatSummary(raw []byte) string {
 	if e == nil {
 		return FormatSubagentSummary(raw)
 	}
-	return FormatParsedSummary(e.activeDriver().ParseOutput(raw))
+	//Why: Parse raw first so multi-layer JSON escapes (e.g. \\u005f) are decoded
+	// before redaction; redactParsedOutput uses idempotent redaction so existing
+	// "[REDACTED]" placeholders from streamRedactor are preserved intact.
+	parsed := e.redactParsedOutput(e.activeDriver().ParseOutput(raw))
+	return FormatParsedSummary(parsed)
 }
 
 func (e *Engine) driverBuildOptions(workDir string) DriverBuildOptions {

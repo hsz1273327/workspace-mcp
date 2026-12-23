@@ -59,6 +59,9 @@ type snapshotEntry struct {
 // and sensitive git metadata (.git/config, .git/hooks/*) under a repository root.
 type WorkspaceSnapshot struct {
 	repoRoot    string
+	rootMode    fs.FileMode
+	rootModeSet bool
+	rootInfo    fs.FileInfo
 	files       map[string]snapshotEntry
 	symlinks    map[string]string
 	dirs        map[string]fs.FileMode
@@ -107,8 +110,24 @@ func captureWorkspaceSnapshot(repoRoot string, captureData bool) (*WorkspaceSnap
 	if err := walkRootFiles(root, safeRoot, repoRoot, "", files, symlinks, dirs, other, skippedDirs, captureData, &capturedBytes, &hashedBytes, skippedBudget); err != nil {
 		return nil, err
 	}
+	//Why: Capture the repository root directory's own mode via the pinned os.Root
+	// handle so chmod mutations on repoRoot itself cannot bypass write-policy auditing.
+	var rootMode fs.FileMode
+	rootFile, rootOpenErr := root.Open(".")
+	if rootOpenErr != nil {
+		return nil, fmt.Errorf("open repo root dir for mode snapshot: %w", rootOpenErr)
+	}
+	rootStat, rootStatErr := rootFile.Stat()
+	_ = rootFile.Close()
+	if rootStatErr != nil {
+		return nil, fmt.Errorf("stat repo root dir for mode snapshot: %w", rootStatErr)
+	}
+	rootMode = normalizeSnapshotMode(rootStat.Mode())
 	return &WorkspaceSnapshot{
 		repoRoot:    repoRoot,
+		rootMode:    rootMode,
+		rootModeSet: true,
+		rootInfo:    rootStat,
 		files:       files,
 		symlinks:    symlinks,
 		dirs:        dirs,
@@ -420,11 +439,22 @@ func hashSkippedDirTreeWithNestedGit(root *os.Root, repoRoot, relDir string, bud
 					continue
 				}
 				if e.IsDir() {
+					info, statErr := e.Info()
+					if statErr != nil {
+						return fmt.Errorf("stat nested git dir %q: %w", child, statErr)
+					}
 					gitDigest, gitErr := hashSkippedDirTreeWithNestedGit(root, repoRoot, child, budget, nil)
 					if gitErr != nil {
 						return gitErr
 					}
-					nestedGit[child] = gitDigest
+					//Why: Include the nested .git directory's own type and normalized mode in its
+					// digest so chmod mutations on vendor/.git itself cannot bypass EnforceWritePolicy.
+					gitH := sha256.New()
+					_, _ = fmt.Fprintf(gitH, "%s\x00%s\x00D:%o\x00", child, e.Type().String(), normalizeSnapshotMode(info.Mode()))
+					gitH.Write(gitDigest[:])
+					var combined [32]byte
+					copy(combined[:], gitH.Sum(nil))
+					nestedGit[child] = combined
 					continue
 				}
 				gitH := sha256.New()

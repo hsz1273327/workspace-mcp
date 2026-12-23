@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
+func validateSubagentConfig(s SubagentConfig, srv ServerConfig, workspaceRoot string) error {
 	if s.DefaultTimeout.Duration <= 0 || s.MaxTimeout.Duration <= 0 {
 		return errors.New("subagent timeouts must be positive")
 	}
@@ -120,8 +120,13 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 			return err
 		}
 	}
-	if sd := strings.TrimSpace(s.SessionDir); sd != "" && !filepath.IsAbs(sd) {
-		return fmt.Errorf("subagent.session_dir %q must be an absolute path", s.SessionDir)
+	if sd := strings.TrimSpace(s.SessionDir); sd != "" {
+		if !filepath.IsAbs(sd) {
+			return fmt.Errorf("subagent.session_dir %q must be an absolute path", s.SessionDir)
+		}
+		if strings.TrimSpace(workspaceRoot) != "" && pathsOverlap(sd, workspaceRoot) {
+			return fmt.Errorf("subagent.session_dir %q must not overlap workspace.root %q", s.SessionDir, workspaceRoot)
+		}
 	}
 	if strings.ContainsRune(s.ReviewPrompt, '\x00') {
 		return errors.New("subagent.review_prompt contains NUL byte")
@@ -139,6 +144,9 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 		if !filepath.IsAbs(rpf) {
 			return fmt.Errorf("subagent.review_prompt_file %q must be an absolute path", s.ReviewPromptFile)
 		}
+		if strings.TrimSpace(workspaceRoot) != "" && pathsOverlap(rpf, workspaceRoot) {
+			return fmt.Errorf("subagent.review_prompt_file %q must not overlap workspace.root %q", s.ReviewPromptFile, workspaceRoot)
+		}
 		if strings.TrimSpace(s.ReviewPrompt) != "" {
 			return errors.New("subagent.review_prompt and subagent.review_prompt_file are mutually exclusive")
 		}
@@ -146,6 +154,9 @@ func validateSubagentConfig(s SubagentConfig, srv ServerConfig) error {
 	if frpf := strings.TrimSpace(s.FullReviewPromptFile); frpf != "" {
 		if !filepath.IsAbs(frpf) {
 			return fmt.Errorf("subagent.full_review_prompt_file %q must be an absolute path", s.FullReviewPromptFile)
+		}
+		if strings.TrimSpace(workspaceRoot) != "" && pathsOverlap(frpf, workspaceRoot) {
+			return fmt.Errorf("subagent.full_review_prompt_file %q must not overlap workspace.root %q", s.FullReviewPromptFile, workspaceRoot)
 		}
 		if strings.TrimSpace(s.FullReviewPrompt) != "" {
 			return errors.New("subagent.full_review_prompt and subagent.full_review_prompt_file are mutually exclusive")

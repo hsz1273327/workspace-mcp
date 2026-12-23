@@ -85,12 +85,26 @@ func (m *Manager) gcOrphanReviewWorktrees(ctx context.Context, scope string, dry
 			continue
 		}
 		if rmErr := m.removeOrphanReviewWorktree(ctx, fullPath); rmErr != nil {
-			res.Items = append(res.Items, GCItemSummary{
-				Scope:  scope,
-				Target: name,
-				Action: "error",
-				Detail: rmErr.Error(),
-			})
+			var pruneWarn *worktreePruneWarningError
+			if errors.As(rmErr, &pruneWarn) {
+				//Why: The directory was already deleted from disk, so record reclaimed bytes
+				// and surface the prune warning in Detail instead of misreporting a deletion error.
+				res.ReclaimedBytes += size
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:          scope,
+					Target:         name,
+					EstimatedBytes: size,
+					Action:         "removed",
+					Detail:         pruneWarn.Error(),
+				})
+			} else {
+				res.Items = append(res.Items, GCItemSummary{
+					Scope:  scope,
+					Target: name,
+					Action: "error",
+					Detail: rmErr.Error(),
+				})
+			}
 		} else {
 			res.ReclaimedBytes += size
 			res.Items = append(res.Items, GCItemSummary{
@@ -595,19 +609,9 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 	}
 	mainRepo := m.resolveMainRepoFromWorktree(fullPath)
 	canRunGit := mainRepo != "" && security.ValidateRepoGitConfig(mainRepo) == nil
-	if canRunGit {
-		rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		rmArgs := append([]string{}, security.SafeGitArgs(false)...)
-		rmArgs = append(rmArgs, "-c", "safe.directory="+mainRepo, "-C", mainRepo, "worktree", "remove", "--force", fullPath)
-		cmd := exec.CommandContext(rmCtx, "git", rmArgs...)
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
-		if err := cmd.Run(); err == nil {
-			if _, statErr := reviewRoot.Lstat(rel); errors.Is(statErr, fs.ErrNotExist) {
-				return nil
-			}
-		}
-	}
+	//Why: Delete strictly through the fd-pinned reviewRoot handle rather than passing
+	// a mutable path string to `git worktree remove`, closing the symlink-swap TOCTOU window,
+	// then prune stale worktree metadata from the main repository.
 	if rmErr := reviewRoot.RemoveAll(rel); rmErr != nil {
 		return rmErr
 	}
@@ -618,7 +622,22 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 		pruneArgs = append(pruneArgs, "-c", "safe.directory="+mainRepo, "-C", mainRepo, "worktree", "prune")
 		cmd := exec.CommandContext(pruneCtx, "git", pruneArgs...)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
-		_ = cmd.Run()
+		if pruneErr := cmd.Run(); pruneErr != nil {
+			return &worktreePruneWarningError{rel: rel, err: pruneErr}
+		}
 	}
 	return nil
+}
+
+type worktreePruneWarningError struct {
+	rel string
+	err error
+}
+
+func (e *worktreePruneWarningError) Error() string {
+	return fmt.Sprintf("removed review worktree %q but git worktree prune failed: %v", e.rel, e.err)
+}
+
+func (e *worktreePruneWarningError) Unwrap() error {
+	return e.err
 }

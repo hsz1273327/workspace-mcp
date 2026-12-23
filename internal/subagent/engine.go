@@ -100,8 +100,10 @@ type Engine struct {
 	apiKeyVals  map[string]string // resolved at startup; never exposed to run_bash/run_python/DevContainer
 	secrets     []string          // sorted longest-first for redaction
 
-	diffReviewPrompt string
-	fullReviewPrompt string
+	diffReviewPrompt        string
+	fullReviewPrompt        string
+	reviewGitMaxOutputBytes int // optional per-engine override for tests; defaults to defaultReviewGitMaxOutputBytes
+	shardPathspecArgvBytes  int // optional per-engine override for tests; defaults to defaultShardPathspecArgvBytes
 
 	runSeq atomic.Uint64
 
@@ -244,15 +246,60 @@ func (e *Engine) RedactMaxLen() int {
 	if e == nil || len(e.secrets) == 0 {
 		return 0
 	}
-	return len(e.secrets[0])
+	//Why: Backslash-doubled and \u005c-chain JSON-escaped secrets expand up to
+	// security.JSONEscapeStreamOverlapFactor (21) bytes per ASCII byte at
+	// security.MaxJSONEscapeDecodeDepth (4) layers; streamRedactor retains
+	// JSONEscapeStreamOverlapFactor*longest-1 bytes to guard chunk boundaries
+	// (recursive \u00XX-of-escape-syntax 6^k encodings are excluded by design).
+	return len(e.secrets[0]) * security.JSONEscapeStreamOverlapFactor
 }
 
-// RedactSecrets scrubs all resolved LLM API keys from raw bytes before output or log persistence.
+// RedactSecrets scrubs all resolved LLM API keys (both literal and JSON-escaped
+// forms such as \u005f) from raw bytes in a single pass before output or log persistence.
 func (e *Engine) RedactSecrets(raw []byte) []byte {
 	if e == nil || len(e.secrets) == 0 || len(raw) == 0 {
 		return raw
 	}
-	return security.RedactValues(raw, e.secrets)
+	return redactSecretsWithJSONEscapes(raw, e.secrets)
+}
+
+// RedactSecretsWithExtra scrubs all resolved LLM API keys plus any additional
+// caller-supplied ephemeral secrets (such as a DevContainer bridge bearer token)
+// in a single literal + JSON-escape-aware pass.
+func (e *Engine) RedactSecretsWithExtra(raw []byte, extra ...string) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	var base []string
+	if e != nil {
+		base = e.secrets
+	}
+	hasExtra := false
+	for _, s := range extra {
+		if s != "" {
+			hasExtra = true
+			break
+		}
+	}
+	if !hasExtra {
+		return e.RedactSecrets(raw)
+	}
+	merged := make([]string, 0, len(base)+len(extra))
+	merged = append(merged, base...)
+	for _, s := range extra {
+		if s != "" {
+			merged = append(merged, s)
+		}
+	}
+	//Why: Sort longest-first so literal fast-path security.RedactValues matches
+	// overlapping secrets deterministically, matching Engine.secrets ordering.
+	sort.Slice(merged, func(i, j int) bool {
+		if len(merged[i]) != len(merged[j]) {
+			return len(merged[i]) > len(merged[j])
+		}
+		return merged[i] < merged[j]
+	})
+	return redactSecretsWithJSONEscapes(raw, merged)
 }
 
 // RedactString scrubs all resolved LLM API keys from s.
@@ -448,7 +495,10 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 	cleanStdout := e.RedactSecrets(stdoutBuf.Bytes())
 	cleanStderr := e.RedactSecrets(stderrBuf.Bytes())
-	parsed := e.activeDriver().ParseOutput(cleanStdout)
+	//Why: Parse original raw stdout and redact decoded fields so multi-layer JSON
+	// escapes (e.g. \\u005f -> \u005f -> _) cannot bypass redaction into FinalText
+	// or /v1/review, while preserving "[REDACTED]" idempotently.
+	parsed := e.redactParsedOutput(e.activeDriver().ParseOutput(stdoutBuf.Bytes()))
 
 	errMsg := parsed.ErrorMessage
 	if errMsg == "" && exitCode != 0 && len(cleanStderr) > 0 {
