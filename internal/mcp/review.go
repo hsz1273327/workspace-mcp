@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -383,7 +384,10 @@ func startSerialShardedReview(
 	title, model, provider string,
 	timeout time.Duration,
 ) (*task.BGTaskInfo, error) {
-	const shardedReportDelimiter = "\n=== SHARDED REVIEW REPORT ===\n"
+	//Why: Capture the server-generated final report directly instead of scanning
+	// raw output for a delimiter, so model output inside a shard cannot spoof a
+	// delimiter and hijack the cached summary or notification tail.
+	var capturedSummary atomic.Value
 	label := fmt.Sprintf("%s [serial_modules]", formatBackgroundReviewLabel(base, title))
 	return deps.Tasks.StartInProcessBG(task.InProcessBGOptions{
 		IDPrefix:             "rev",
@@ -400,15 +404,10 @@ func startSerialShardedReview(
 		Redact:       deps.Subagent.RedactSecrets,
 		RedactMaxLen: deps.Subagent.RedactMaxLen(),
 		FormatSummary: func(raw []byte) string {
-			//Why: Serial sharded reviews emit concise progress lines followed by an
-			// already-formatted markdown report (not raw pi JSONL); extract the final
-			// report section when present so output_mode="summary" stays clean.
-			s := strings.TrimSpace(string(raw))
-			delim := strings.TrimSpace(shardedReportDelimiter)
-			if idx := strings.LastIndex(s, delim); idx >= 0 {
-				return strings.TrimSpace(s[idx+len(delim):])
+			if v, ok := capturedSummary.Load().(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
 			}
-			return s
+			return strings.TrimSpace(string(raw))
 		},
 		Run: func(taskCtx context.Context, out io.Writer) (int, error) {
 			collectCtx, cancelCollect := context.WithTimeout(taskCtx, 60*time.Second)
@@ -432,6 +431,7 @@ func startSerialShardedReview(
 					body = strings.TrimSpace(res.ErrorMessage)
 				}
 				if body != "" {
+					capturedSummary.Store(body)
 					if _, err := io.WriteString(out, body+"\n"); err != nil {
 						return 1, err
 					}
@@ -517,7 +517,8 @@ func startSerialShardedReview(
 			}
 			verdict := subagent.AggregateReviewVerdict(outcomes)
 			report := subagent.FormatShardedReviewReport(verdict, outcomes)
-			if _, err := io.WriteString(out, shardedReportDelimiter+report); err != nil {
+			capturedSummary.Store(report)
+			if _, err := io.WriteString(out, "\n"+report); err != nil {
 				return 1, err
 			}
 			if verdict == "INCOMPLETE" || subagent.HasIncompleteReviewShards(outcomes) {

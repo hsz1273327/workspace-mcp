@@ -624,3 +624,24 @@ func TestFormatShardedReviewReport_BoundsLargeMultiShardOutput(t *testing.T) {
 		t.Fatalf("expected explicit truncation marker in bounded report")
 	}
 }
+
+func TestFormatShardedReviewReportBounded_StrictCapWithManyShards(t *testing.T) {
+	outcomes := make([]ReviewShardOutcome, 0, 120)
+	for i := 1; i <= 120; i++ {
+		outcomes = append(outcomes, ReviewShardOutcome{
+			Shard:      ReviewShard{Index: i, Total: 120, Module: fmt.Sprintf("pkg/mod%03d", i), Files: []string{fmt.Sprintf("pkg/mod%03d/f.go", i)}},
+			Status:     "completed",
+			Verdict:    "APPROVE",
+			DurationMs: 100,
+			FinalText:  strings.Repeat("detail ", 100),
+		})
+	}
+	const limit = 2048
+	report := FormatShardedReviewReportBounded("APPROVE", outcomes, limit)
+	if len(report) > limit {
+		t.Fatalf("expected report length <= %d even with 120 shards, got %d", limit, len(report))
+	}
+	if !strings.Contains(report, "**Verdict**: `APPROVE`") {
+		t.Fatalf("expected verdict preserved at top of report")
+	}
+}

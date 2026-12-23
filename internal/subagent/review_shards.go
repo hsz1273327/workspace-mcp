@@ -635,8 +635,8 @@ func FormatShardedReviewReport(verdict string, outcomes []ReviewShardOutcome) st
 }
 
 // FormatShardedReviewReportBounded formats all shard outcomes into one unified markdown
-// report bounded to maxTotalBytes (<= 0 disables total bounding) so the verdict header
-// and summary table are always preserved intact and any clipped shard section is marked.
+// report strictly bounded to maxTotalBytes (<= 0 disables total bounding) so the verdict
+// header and summary table are preserved within budget and any clipped sections are marked.
 func FormatShardedReviewReportBounded(verdict string, outcomes []ReviewShardOutcome, maxTotalBytes int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Verdict**: `%s`\n\n", verdict)
@@ -648,27 +648,63 @@ func FormatShardedReviewReportBounded(verdict string, outcomes []ReviewShardOutc
 			o.Shard.Index, o.Shard.Total, o.Shard.Module, len(o.Shard.Files),
 			o.Status, o.Verdict, float64(o.DurationMs)/1000.0)
 	}
-	const shardTruncMarker = "\n... [shard section truncated to stay within aggregated report budget]"
+	const (
+		shardTruncMarker    = "\n... [shard section truncated to stay within aggregated report budget]"
+		reportOmittedFooter = "\n... [remaining shard sections omitted to stay within aggregated report budget]\n"
+	)
+	//Why: Enforce maxTotalBytes strictly across header, shard headers, and markers so
+	// high shard counts can never overflow the in-memory BG task summary buffer.
+	if maxTotalBytes > 0 && b.Len() >= maxTotalBytes {
+		if cut := maxTotalBytes - len(reportOmittedFooter); cut > 0 {
+			return strings.TrimRight(truncateUTF8Bytes(b.String(), cut), "\n") + reportOmittedFooter
+		}
+		return truncateUTF8Bytes(b.String(), maxTotalBytes)
+	}
 	for i, o := range outcomes {
-		fmt.Fprintf(&b, "\n---\n\n### Shard %d/%d: `%s` (`%s`)\n\n",
+		var secHdr strings.Builder
+		fmt.Fprintf(&secHdr, "\n---\n\n### Shard %d/%d: `%s` (`%s`)\n\n",
 			o.Shard.Index, o.Shard.Total, o.Shard.Module, o.Verdict)
 		if o.ErrorMessage != "" {
-			fmt.Fprintf(&b, "Error: %s\n\n", o.ErrorMessage)
+			fmt.Fprintf(&secHdr, "Error: %s\n\n", o.ErrorMessage)
 		}
+		headerStr := secHdr.String()
+		if maxTotalBytes > 0 {
+			// Reserve space for one bounded footer in case later shards must be omitted.
+			reserve := len(reportOmittedFooter)
+			if i == len(outcomes)-1 {
+				reserve = 0
+			}
+			if b.Len()+len(headerStr)+reserve >= maxTotalBytes {
+				rem := maxTotalBytes - b.Len()
+				if rem >= len(reportOmittedFooter) {
+					b.WriteString(reportOmittedFooter)
+				} else if rem > 0 {
+					b.WriteString(truncateUTF8Bytes(reportOmittedFooter, rem))
+				}
+				break
+			}
+		}
+		b.WriteString(headerStr)
 		if t := strings.TrimSpace(o.FinalText); t != "" {
 			if maxTotalBytes > 0 {
 				remainingShards := len(outcomes) - i
-				remainingBudget := maxTotalBytes - b.Len() - 1
-				if remainingBudget <= 0 {
-					b.WriteString("... [shard section omitted to stay within aggregated report budget]\n")
+				reserve := len(reportOmittedFooter)
+				if remainingShards == 1 {
+					reserve = 0
+				}
+				avail := maxTotalBytes - b.Len() - reserve - 1
+				if avail <= 0 {
 					continue
 				}
-				perShardBudget := remainingBudget / remainingShards
+				perShardBudget := avail / remainingShards
+				if perShardBudget <= 0 {
+					perShardBudget = avail
+				}
 				if len(t) > perShardBudget {
 					if cut := perShardBudget - len(shardTruncMarker); cut > 0 {
 						t = strings.TrimRight(truncateUTF8Bytes(t, cut), "\n") + shardTruncMarker
 					} else {
-						t = strings.TrimSpace(shardTruncMarker)
+						t = truncateUTF8Bytes(strings.TrimSpace(shardTruncMarker), perShardBudget)
 					}
 				}
 			}
