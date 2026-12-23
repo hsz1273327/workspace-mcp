@@ -10,21 +10,31 @@ import (
 // workspaceMount, and runArgs to canonical absolute paths anchored at workspaceFolder
 // so an --override-config file written to os.TempDir() cannot resolve relative sources
 // against /tmp or an unexpected process cwd.
-func normalizeOverrideMountPaths(cfg map[string]any, workspaceFolder string) {
+func normalizeOverrideMountPaths(cfg map[string]any, workspaceFolder string) error {
 	if list, ok := cfg["mounts"].([]any); ok {
 		for i, item := range list {
 			switch v := item.(type) {
 			case string:
-				if rebased, changed := rebaseMountString(v, workspaceFolder); changed {
+				rebased, changed, err := rebaseMountString(v, workspaceFolder)
+				if err != nil {
+					return err
+				}
+				if changed {
 					list[i] = rebased
 				}
 			case map[string]any:
-				rebaseMountMap(v, workspaceFolder)
+				if err := rebaseMountMap(v, workspaceFolder); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	if spec, ok := cfg["workspaceMount"].(string); ok {
-		if rebased, changed := rebaseMountString(spec, workspaceFolder); changed {
+		rebased, changed, err := rebaseMountString(spec, workspaceFolder)
+		if err != nil {
+			return err
+		}
+		if changed {
 			cfg["workspaceMount"] = rebased
 		}
 	}
@@ -41,12 +51,20 @@ func normalizeOverrideMountPaths(cfg map[string]any, workspaceFolder string) {
 			switch name {
 			case "-v", "--volume":
 				if hasValue {
-					if rebased, changed := rebaseVolumeSpec(value, workspaceFolder); changed {
+					rebased, changed, err := rebaseVolumeSpec(value, workspaceFolder)
+					if err != nil {
+						return err
+					}
+					if changed {
 						list[i] = replaceDockerFlagValue(arg, value, rebased)
 					}
 				} else if i+1 < len(list) {
 					if nextVal, ok := list[i+1].(string); ok {
-						if rebased, changed := rebaseVolumeSpec(nextVal, workspaceFolder); changed {
+						rebased, changed, err := rebaseVolumeSpec(nextVal, workspaceFolder)
+						if err != nil {
+							return err
+						}
+						if changed {
 							list[i+1] = rebased
 						}
 					}
@@ -54,12 +72,20 @@ func normalizeOverrideMountPaths(cfg map[string]any, workspaceFolder string) {
 				}
 			case "--mount":
 				if hasValue {
-					if rebased, changed := rebaseMountString(value, workspaceFolder); changed {
+					rebased, changed, err := rebaseMountString(value, workspaceFolder)
+					if err != nil {
+						return err
+					}
+					if changed {
 						list[i] = replaceDockerFlagValue(arg, value, rebased)
 					}
 				} else if i+1 < len(list) {
 					if nextVal, ok := list[i+1].(string); ok {
-						if rebased, changed := rebaseMountString(nextVal, workspaceFolder); changed {
+						rebased, changed, err := rebaseMountString(nextVal, workspaceFolder)
+						if err != nil {
+							return err
+						}
+						if changed {
 							list[i+1] = rebased
 						}
 					}
@@ -73,6 +99,7 @@ func normalizeOverrideMountPaths(cfg map[string]any, workspaceFolder string) {
 			}
 		}
 	}
+	return nil
 }
 
 func isRelativeMountHostSource(source string) bool {
@@ -89,7 +116,7 @@ func isRelativeMountHostSource(source string) bool {
 	return !strings.Contains(s, "$")
 }
 
-func rebaseMountMap(m map[string]any, workspaceFolder string) {
+func rebaseMountMap(m map[string]any, workspaceFolder string) error {
 	var mountType, sourceVal, srcVal string
 	var sourceKeys []string
 	for k, rawVal := range m {
@@ -117,21 +144,26 @@ func rebaseMountMap(m map[string]any, workspaceFolder string) {
 		effectiveSource = srcVal
 	}
 	if len(sourceKeys) == 0 || effectiveSource == "" || (mountType == "volume" && !isHostPathLike(effectiveSource)) {
-		return
+		return nil
 	}
 	if (mountType == "bind" || isHostPathLike(effectiveSource)) && isRelativeMountHostSource(effectiveSource) {
-		if resolved, err := resolveMountHostPath(effectiveSource, workspaceFolder); err == nil {
-			for _, k := range sourceKeys {
-				m[k] = resolved
-			}
+		//Why: Re-check workspace containment during normalization so a symlink swap between
+		// validation and override serialization cannot write an outside-workspace path.
+		resolved, err := resolveAndContainMountHostPath(effectiveSource, workspaceFolder, "mount")
+		if err != nil {
+			return err
+		}
+		for _, k := range sourceKeys {
+			m[k] = resolved
 		}
 	}
+	return nil
 }
 
-func rebaseMountString(spec, workspaceFolder string) (string, bool) {
+func rebaseMountString(spec, workspaceFolder string) (string, bool, error) {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" {
-		return spec, false
+		return spec, false, nil
 	}
 	if strings.Contains(trimmed, "=") {
 		if fields, _, err := parseCommaFields(spec); err == nil && hasRecognizedMountKey(fields) {
@@ -141,10 +173,10 @@ func rebaseMountString(spec, workspaceFolder string) (string, bool) {
 	return rebaseVolumeSpec(spec, workspaceFolder)
 }
 
-func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool) {
+func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool, error) {
 	fields, parts, err := parseCommaFields(spec)
 	if err != nil {
-		return spec, false
+		return spec, false, nil
 	}
 	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
 	source := strings.TrimSpace(fields["source"])
@@ -152,14 +184,14 @@ func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool) {
 		source = strings.TrimSpace(fields["src"])
 	}
 	if source == "" || (mountType == "volume" && !isHostPathLike(source)) {
-		return spec, false
+		return spec, false, nil
 	}
 	if (mountType != "bind" && !isHostPathLike(source)) || !isRelativeMountHostSource(source) {
-		return spec, false
+		return spec, false, nil
 	}
-	resolved, err := resolveMountHostPath(source, workspaceFolder)
+	resolved, err := resolveAndContainMountHostPath(source, workspaceFolder, "mount")
 	if err != nil {
-		return spec, false
+		return spec, false, err
 	}
 	changed := false
 	for i, part := range parts {
@@ -174,34 +206,34 @@ func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool) {
 		}
 	}
 	if !changed {
-		return spec, false
+		return spec, false, nil
 	}
 	var buf strings.Builder
 	w := csv.NewWriter(&buf)
 	if err := w.Write(parts); err != nil {
-		return spec, false
+		return spec, false, err
 	}
 	w.Flush()
 	if err := w.Error(); err != nil {
-		return spec, false
+		return spec, false, err
 	}
-	return strings.TrimSuffix(buf.String(), "\n"), true
+	return strings.TrimSuffix(buf.String(), "\n"), true, nil
 }
 
-func rebaseVolumeSpec(spec, workspaceFolder string) (string, bool) {
+func rebaseVolumeSpec(spec, workspaceFolder string) (string, bool, error) {
 	trimmed := strings.TrimSpace(spec)
 	source, colon, ok := splitVolumeSpec(trimmed)
 	if !ok || colon <= 0 {
-		return spec, false
+		return spec, false, nil
 	}
 	if !isHostPathLike(source) || !isRelativeMountHostSource(source) {
-		return spec, false
+		return spec, false, nil
 	}
-	resolved, err := resolveMountHostPath(source, workspaceFolder)
+	resolved, err := resolveAndContainMountHostPath(source, workspaceFolder, "runArgs volume")
 	if err != nil {
-		return spec, false
+		return spec, false, err
 	}
-	return resolved + trimmed[colon:], true
+	return resolved + trimmed[colon:], true, nil
 }
 
 func replaceDockerFlagValue(arg, oldVal, newVal string) string {

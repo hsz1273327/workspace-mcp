@@ -67,9 +67,8 @@ func TestDevContainerStatusRebuildAndStop(t *testing.T) {
 		t.Fatalf("read stub args: %v", err)
 	}
 	gotArgs := strings.Fields(string(rawArgs))
-	wantArgs := []string{"up", "--remove-existing-container", "--workspace-folder", repoWithDC}
-	if strings.Join(gotArgs, "\x00") != strings.Join(wantArgs, "\x00") {
-		t.Fatalf("unexpected rebuild CLI args: got %q, want %q", gotArgs, wantArgs)
+	if len(gotArgs) != 6 || gotArgs[0] != "up" || gotArgs[1] != "--remove-existing-container" || gotArgs[2] != "--override-config" || gotArgs[4] != "--workspace-folder" || gotArgs[5] != repoWithDC {
+		t.Fatalf("unexpected rebuild CLI args: got %q", gotArgs)
 	}
 
 	running = true
@@ -149,8 +148,9 @@ func TestDevContainerUpIdempotentAndTimeoutGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read up args: %v", err)
 	}
-	if got, want := strings.Join(strings.Fields(string(rawArgs)), " "), "up --workspace-folder "+repoWithDC; got != want {
-		t.Fatalf("unexpected up CLI args: got %q, want %q", got, want)
+	gotUpArgs := strings.Fields(string(rawArgs))
+	if len(gotUpArgs) != 5 || gotUpArgs[0] != "up" || gotUpArgs[1] != "--override-config" || gotUpArgs[3] != "--workspace-folder" || gotUpArgs[4] != repoWithDC {
+		t.Fatalf("unexpected up CLI args: got %q", gotUpArgs)
 	}
 	if _, ok := router.devContainer.LastUsed(repoWithDC); !ok {
 		t.Fatal("expected UpDevContainer to track repo in lastUsed")
@@ -192,15 +192,17 @@ func TestDevContainerUpIdempotentAndTimeoutGuidance(t *testing.T) {
 		t.Fatalf("PrepareDevContainerLifecycleCommandWithCleanup(up): %v", err)
 	}
 	defer upCleanup()
-	if got, want := strings.Join(upCmd.Args[1:], " "), "up --workspace-folder "+repoWithDC; got != want {
-		t.Fatalf("unexpected prepared up args: got %q, want %q", got, want)
+	gotPreparedUp := upCmd.Args[1:]
+	if len(gotPreparedUp) != 5 || gotPreparedUp[0] != "up" || gotPreparedUp[1] != "--override-config" || gotPreparedUp[3] != "--workspace-folder" || gotPreparedUp[4] != repoWithDC {
+		t.Fatalf("unexpected prepared up args: got %q", gotPreparedUp)
 	}
 	rebuildCmd, rebuildCleanup, err := router.PrepareDevContainerLifecycleCommandWithCleanup(context.Background(), repoWithDC, true)
 	if err != nil {
 		t.Fatalf("PrepareDevContainerLifecycleCommandWithCleanup(rebuild): %v", err)
 	}
 	defer rebuildCleanup()
-	if got, want := strings.Join(rebuildCmd.Args[1:], " "), "up --remove-existing-container --workspace-folder "+repoWithDC; got != want {
-		t.Fatalf("unexpected prepared rebuild args: got %q, want %q", got, want)
+	gotPreparedRebuild := rebuildCmd.Args[1:]
+	if len(gotPreparedRebuild) != 6 || gotPreparedRebuild[0] != "up" || gotPreparedRebuild[1] != "--remove-existing-container" || gotPreparedRebuild[2] != "--override-config" || gotPreparedRebuild[4] != "--workspace-folder" || gotPreparedRebuild[5] != repoWithDC {
+		t.Fatalf("unexpected prepared rebuild args: got %q", gotPreparedRebuild)
 	}
 }

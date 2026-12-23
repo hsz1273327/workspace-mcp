@@ -70,15 +70,19 @@ func (e *DevContainerExecutor) ReadFile(ctx context.Context, workspaceFolder, co
 		onExceed: cancel,
 	}
 	cmd.Stdout = stdoutBuf
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	const maxReadFileStderrBytes = 64 * 1024
+	stderrBuf := &boundedOutputBuffer{limit: maxReadFileStderrBytes}
+	cmd.Stderr = stderrBuf
 
 	waitErr := procutil.RunWithContext(readCtx, cmd)
 	if stdoutBuf.exceeded {
 		return nil, fmt.Errorf("container file %q exceeds maximum allowed size of %d bytes", cleanPath, maxBytes)
 	}
 	if waitErr != nil {
-		errMsg := strings.TrimSpace(stderr.String())
+		errMsg := strings.TrimSpace(stderrBuf.buf.String())
+		if stderrBuf.truncated {
+			errMsg += "... [stderr truncated]"
+		}
 		if errMsg != "" {
 			return nil, fmt.Errorf("read container file %q failed: %s", cleanPath, errMsg)
 		}
