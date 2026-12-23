@@ -410,6 +410,7 @@ func startSerialShardedReview(
 			return strings.TrimSpace(string(raw))
 		},
 		Run: func(taskCtx context.Context, out io.Writer) (int, error) {
+			runStart := time.Now()
 			collectCtx, cancelCollect := context.WithTimeout(taskCtx, 60*time.Second)
 			files, listErr := deps.Subagent.CollectReviewTargetFiles(collectCtx, base, prepOpts)
 			cancelCollect()
@@ -467,7 +468,13 @@ func startSerialShardedReview(
 			serialCtx := taskCtx
 			var cancelSerial context.CancelFunc
 			if totalBudget := serialShardedTotalTimeout(timeout, len(shards)); totalBudget > 0 {
-				serialCtx, cancelSerial = context.WithTimeout(taskCtx, totalBudget)
+				//Why: Account for target discovery elapsed time so total discovery + shard
+				// execution stays bounded by timeout_sec * shard_count.
+				remaining := totalBudget - time.Since(runStart)
+				if remaining <= 0 {
+					remaining = time.Nanosecond
+				}
+				serialCtx, cancelSerial = context.WithTimeout(taskCtx, remaining)
 				defer cancelSerial()
 			}
 			outcomes := make([]subagent.ReviewShardOutcome, 0, len(shards))

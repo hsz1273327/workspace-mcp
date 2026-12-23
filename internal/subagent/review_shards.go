@@ -463,6 +463,13 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 			focus += fmt.Sprintf(" (%d of %d shard files listed in Restricted Paths due to prompt budget)", len(promptPaths), len(shard.Files))
 		}
 	}
+	//Why: Sanitize control chars (CR/LF/ESC) in prompt metadata paths so tracked
+	// filenames cannot inject synthetic lines into `- Restricted Paths:`; raw
+	// shard.Files continue to feed git :(literal) pathspecs unchanged.
+	safePromptPaths := make([]string, len(promptPaths))
+	for i, p := range promptPaths {
+		safePromptPaths[i] = SanitizeModuleDisplay(p)
+	}
 	prompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:              base.Mode,
 		Template:          base.Template,
@@ -470,7 +477,7 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 		BaseRef:           base.BaseRef,
 		HeadRef:           base.HeadRef,
 		Isolated:          base.Isolated,
-		Paths:             promptPaths,
+		Paths:             safePromptPaths,
 		ExcludePaths:      base.ExcludePaths,
 		ExcludeCategories: base.ExcludeCategories,
 		MinSeverity:       base.MinSeverity,
@@ -521,6 +528,13 @@ func boundShardPromptPaths(files []string, maxBytes int) []string {
 // Why: Bound full-mode shard inventories strictly within maxBytes (accounting for the
 // first path and the omission marker) so large modules cannot inflate the prompt.
 func formatBoundedShardFileList(files []string, maxBytes int) string {
+	if len(files) > 0 {
+		safe := make([]string, len(files))
+		for i, f := range files {
+			safe[i] = SanitizeModuleDisplay(f)
+		}
+		files = safe
+	}
 	if maxBytes <= 0 || len(files) == 0 {
 		return strings.Join(files, "\n")
 	}

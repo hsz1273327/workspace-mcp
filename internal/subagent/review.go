@@ -249,7 +249,10 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		if sha, ok := fetchedSHAs[baseRef]; ok {
 			resolvedBase = sha
 		} else {
-			resolvedBase, err = e.resolveGitRef(prepCtx, repoRoot, opts.Git, baseRef, opts.Fetch)
+			//Why: HEAD is never fetched into origin/HEAD by fetchReviewRefs; keep HEAD
+			// anchored to the local checkout rather than a potentially stale origin/HEAD.
+			preferOrigin := opts.Fetch && !strings.EqualFold(baseRef, "HEAD")
+			resolvedBase, err = e.resolveGitRef(prepCtx, repoRoot, opts.Git, baseRef, preferOrigin)
 			if err != nil {
 				return nil, fmt.Errorf("resolve base_ref %q: %w", baseRef, err)
 			}
@@ -527,8 +530,17 @@ func (e *Engine) fetchReviewRefs(prepCtx context.Context, repoRoot string, opts 
 			//Why: Never silently reuse a stale remote-tracking ref (origin/*) when Fetch=true
 			// failed; only allow fallback to an existing local ref for non-origin branch names.
 			isRemoteTracking := strings.HasPrefix(rawRef, "origin/") || strings.HasPrefix(rawRef, "refs/remotes/origin/")
-			if fetchErr != nil && (isRemoteTracking || !e.gitRefExists(prepCtx, repoRoot, opts.Git, rawRef, false)) {
-				return nil, fmt.Errorf("fetch git ref %q: %w", rawRef, fetchErr)
+			if fetchErr != nil {
+				if isRemoteTracking {
+					return nil, fmt.Errorf("fetch git ref %q: %w", rawRef, fetchErr)
+				}
+				localSHA, localErr := e.resolveGitRef(prepCtx, repoRoot, opts.Git, rawRef, false)
+				if localErr != nil || strings.TrimSpace(localSHA) == "" {
+					return nil, fmt.Errorf("fetch git ref %q: %w", rawRef, fetchErr)
+				}
+				//Why: Pin the local ref SHA so PrepareReview/setupReviewWorktree never fall
+				// back to a stale origin/<ref> via preferOrigin=true after fetch failed.
+				fetchedSHAs[rawRef] = strings.TrimSpace(localSHA)
 			}
 		}
 		//Why: Full remote refs (e.g. refs/pull/123/head) and fallback plain ref fetches

@@ -232,7 +232,7 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	// error (UND_ERR_SOCKET/ECONNRESET) and emit `Stop Reason: error` in the summary
 	// header. Downgrade BGStatusCompleted to BGStatusFailed so callers, email alerts,
 	// and checkpoint gates never mistake an aborted subagent run for a clean pass.
-	if finalStatus == BGStatusCompleted && summaryHasErrorStopReason(renderedSummary) {
+	if finalStatus == BGStatusCompleted && (summaryHasErrorStopReason(renderedSummary) || summaryHasWritePolicyFailure(renderedSummary)) {
 		finalStatus = BGStatusFailed
 	}
 
@@ -506,6 +506,36 @@ func summaryHasErrorStopReason(summary string) bool {
 		lower := strings.ToLower(line)
 		if strings.HasPrefix(lower, "stop reason: ") {
 			return strings.TrimSpace(strings.TrimPrefix(lower, "stop reason: ")) == "error"
+		}
+	}
+	return false
+}
+
+// summaryHasWritePolicyFailure detects server-appended write-policy enforcement or
+// violation footers at the end of a rendered subagent summary so a scoped dispatch
+// that violated its write boundary or failed rollback cannot report BGStatusCompleted.
+func summaryHasWritePolicyFailure(summary string) bool {
+	trimmed := strings.TrimSpace(summary)
+	if trimmed == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"=== WRITE POLICY ENFORCEMENT FAILED ===",
+		"=== POLICY VIOLATION (INCOMPLETE ROLLBACK) ===",
+		"=== POLICY VIOLATION (ROLLED BACK) ===",
+	} {
+		idx := strings.LastIndex(trimmed, marker)
+		if idx < 0 {
+			continue
+		}
+		//Why: Require the marker to start on its own line and carry the structured
+		// `policy_violation: true` field immediately after so prose quoting fails closed.
+		if idx > 0 && trimmed[idx-1] != '\n' {
+			continue
+		}
+		tail := trimmed[idx:]
+		if strings.HasPrefix(tail, marker+"\npolicy_violation: true") {
+			return true
 		}
 	}
 	return false

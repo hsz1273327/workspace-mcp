@@ -423,7 +423,11 @@ func (t *rollbackTracker) restoreElevatedDirModes(snap, after *WorkspaceSnapshot
 		if curPerm, exists := after.dirs[rel]; exists && curPerm != origPerm && t.isPermitted(rel) {
 			target = curPerm
 		}
-		_ = t.root.Chmod(rel, target)
+		if err := t.root.Chmod(rel, target); err != nil {
+			//Why: Fail closed if restoring an elevated baseline directory mode fails so
+			// EnforceWritePolicy surfaces rel in UnrestoredPaths instead of reporting clean.
+			t.recordViolation(rel)
+		}
 	}
 }
 
