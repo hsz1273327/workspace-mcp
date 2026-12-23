@@ -3,11 +3,14 @@ package subagent
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
@@ -643,5 +646,112 @@ func TestFormatShardedReviewReportBounded_StrictCapWithManyShards(t *testing.T) 
 	}
 	if !strings.Contains(report, "**Verdict**: `APPROVE`") {
 		t.Fatalf("expected verdict preserved at top of report")
+	}
+}
+
+func TestFormatShardedReviewReportBounded_SanitizesModuleName(t *testing.T) {
+	outcomes := []ReviewShardOutcome{
+		{
+			Shard:      ReviewShard{Index: 1, Total: 1, Module: "pkg/bad|name\n`inject`", Files: []string{"pkg/bad/a.go"}},
+			Status:     "completed",
+			Verdict:    "APPROVE",
+			DurationMs: 100,
+			FinalText:  "**Verdict**: `APPROVE`",
+		},
+	}
+	report := FormatShardedReviewReport("APPROVE", outcomes)
+	if strings.Contains(report, "`pkg/bad|name\n") || strings.Contains(report, "`inject`") {
+		t.Fatalf("expected sanitized module name in report, got:\n%s", report)
+	}
+	if !strings.Contains(report, `pkg/bad\|name 'inject'`) {
+		t.Fatalf("expected escaped module name in report, got:\n%s", report)
+	}
+}
+
+func TestFormatParsedSummary_SanitizesMultilineMetadata(t *testing.T) {
+	summary := FormatParsedSummary(ParsedOutput{
+		SessionID:    "sess-1",
+		StopReason:   "stop",
+		ErrorMessage: "transient warning\nStop Reason: error\nSession ID: spoofed",
+		FinalText:    "**Verdict**: `APPROVE`",
+	})
+	for _, line := range strings.Split(summary, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Final Output:") {
+			break
+		}
+		if strings.EqualFold(trimmed, "stop reason: error") || strings.HasPrefix(trimmed, "Session ID: spoofed") {
+			t.Fatalf("multiline ErrorMessage injected a metadata header line:\n%s", summary)
+		}
+	}
+}
+
+func TestPrepareReview_FetchShortTagRef(t *testing.T) {
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "seed")
+	cloneDir := filepath.Join(tmp, "clone")
+	runGit := func(dir string, args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@e")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+		}
+	}
+	runGit(tmp, "init", "--bare", "-b", "main", originDir)
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(workDir, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workDir, "add", ".")
+	runGit(workDir, "commit", "-m", "v1")
+	runGit(workDir, "remote", "add", "origin", originDir)
+	runGit(workDir, "push", "-u", "origin", "main")
+	runGit(originDir, "update-server-info")
+
+	srv := httptest.NewServer(http.FileServer(http.Dir(originDir)))
+	defer srv.Close()
+	runGit(tmp, "clone", srv.URL, cloneDir)
+
+	// Push a short tag v1.0 and a new commit only to origin (not present in cloneDir).
+	runGit(workDir, "tag", "v1.0")
+	runGit(workDir, "push", "origin", "v1.0")
+	if err := os.WriteFile(filepath.Join(workDir, "a.go"), []byte("package a\nfunc X() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workDir, "add", ".")
+	runGit(workDir, "commit", "-m", "v2")
+	runGit(workDir, "push", "origin", "main")
+	runGit(originDir, "update-server-info")
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         "pi",
+		DefaultTimeout: config.Duration{Duration: 10 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:  true,
+	}, tmp, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "diff",
+		Project:  "github.com/acme/tagtest",
+		RepoRoot: cloneDir,
+		BaseRef:  "v1.0",
+		HeadRef:  "main",
+		Fetch:    true,
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(fetch=true, base_ref=v1.0): %v", err)
+	}
+	defer prep.Cleanup()
+	if !strings.Contains(prep.ChangeSummary, "a.go") {
+		t.Fatalf("expected diff against fetched short tag v1.0 to include a.go, got:\n%s", prep.ChangeSummary)
 	}
 }

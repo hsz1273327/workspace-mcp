@@ -644,8 +644,9 @@ func FormatShardedReviewReportBounded(verdict string, outcomes []ReviewShardOutc
 	b.WriteString("| # | Module | Files | Status | Verdict | Duration |\n")
 	b.WriteString("|---|--------|-------|--------|---------|----------|\n")
 	for _, o := range outcomes {
+		safeMod := sanitizeMarkdownModuleName(o.Shard.Module)
 		fmt.Fprintf(&b, "| %d/%d | `%s` | %d | %s | `%s` | %.1fs |\n",
-			o.Shard.Index, o.Shard.Total, o.Shard.Module, len(o.Shard.Files),
+			o.Shard.Index, o.Shard.Total, safeMod, len(o.Shard.Files),
 			o.Status, o.Verdict, float64(o.DurationMs)/1000.0)
 	}
 	const (
@@ -662,8 +663,9 @@ func FormatShardedReviewReportBounded(verdict string, outcomes []ReviewShardOutc
 	}
 	for i, o := range outcomes {
 		var secHdr strings.Builder
+		safeMod := sanitizeMarkdownModuleName(o.Shard.Module)
 		fmt.Fprintf(&secHdr, "\n---\n\n### Shard %d/%d: `%s` (`%s`)\n\n",
-			o.Shard.Index, o.Shard.Total, o.Shard.Module, o.Verdict)
+			o.Shard.Index, o.Shard.Total, safeMod, o.Verdict)
 		if o.ErrorMessage != "" {
 			fmt.Fprintf(&secHdr, "Error: %s\n\n", o.ErrorMessage)
 		}
@@ -713,4 +715,24 @@ func FormatShardedReviewReportBounded(verdict string, outcomes []ReviewShardOutc
 		}
 	}
 	return b.String()
+}
+
+// Why: Repository-controlled directory names may contain newlines, pipes, or backticks;
+// strip/escape them before interpolating into markdown tables and section headings.
+func sanitizeMarkdownModuleName(module string) string {
+	var b strings.Builder
+	b.Grow(len(module))
+	for _, r := range module {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || r < 0x20 || r == 0x7f:
+			b.WriteByte(' ')
+		case r == '|':
+			b.WriteString(`\|`)
+		case r == '`':
+			b.WriteByte('\'')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
 }

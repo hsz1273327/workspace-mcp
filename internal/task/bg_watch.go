@@ -482,17 +482,30 @@ func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessi
 // summaryHasErrorStopReason inspects only the structured metadata header of a rendered
 // subagent summary (before "\n\nFinal Output:\n") so prose quoting "Stop Reason: error"
 // inside a successful review's final output cannot trigger a false failure.
+// Why: Only accept lines belonging to the contiguous structured metadata header block
+// at the top of a rendered summary so multiline or injected lines cannot forge
+// Stop Reason or Session ID metadata.
+func isTrustedSummaryHeaderLine(line string) bool {
+	lower := strings.ToLower(line)
+	return strings.HasPrefix(lower, "status: ") ||
+		strings.HasPrefix(lower, "session id: ") ||
+		strings.HasPrefix(lower, "stop reason: ") ||
+		strings.HasPrefix(lower, "tool calls: ") ||
+		strings.HasPrefix(lower, "error: ")
+}
+
 func summaryHasErrorStopReason(summary string) bool {
 	if strings.TrimSpace(summary) == "" || strings.HasPrefix(summary, "Final Output:\n") {
 		return false
 	}
-	header := summary
-	if idx := strings.Index(summary, "\n\nFinal Output:\n"); idx >= 0 {
-		header = summary[:idx]
-	}
-	for _, line := range strings.Split(header, "\n") {
-		if strings.EqualFold(strings.TrimSpace(line), "stop reason: error") {
-			return true
+	for _, rawLine := range strings.Split(summary, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !isTrustedSummaryHeaderLine(line) {
+			break
+		}
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "stop reason: ") {
+			return strings.TrimSpace(strings.TrimPrefix(lower, "stop reason: ")) == "error"
 		}
 	}
 	return false
@@ -624,7 +637,7 @@ func extractTrustedSummarySessionID(summary string) string {
 	const prefix = "Session ID: "
 	for _, rawLine := range strings.Split(summary, "\n") {
 		line := strings.TrimSpace(rawLine)
-		if line == "Final Output:" || strings.HasPrefix(line, "Final Output:") {
+		if !isTrustedSummaryHeaderLine(line) {
 			break
 		}
 		if strings.HasPrefix(line, prefix) {

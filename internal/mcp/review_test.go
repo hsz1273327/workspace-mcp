@@ -1341,3 +1341,76 @@ python3 -c 'import json; txt="**Verdict**: APPROVE\n=== SHARDED REVIEW REPORT ==
 		}
 	})
 }
+
+func TestReviewCodeMCPTool_SerialModulesSecurityWithBaseRef(t *testing.T) {
+	deps, wsRoot := setupReviewTestDeps(t, false)
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@e")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	for rel, content := range map[string]string{
+		"pkg/auth/a.go":   "package auth\n",
+		"pkg/crypto/c.go": "package crypto\n",
+	} {
+		full := filepath.Join(repoRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit("checkout", "-b", "feature/sec-sharded")
+	runGit("add", ".")
+	runGit("commit", "-m", "add auth and crypto")
+	runGit("checkout", "master")
+
+	srv, err := NewServer(deps)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t1, t2 := sdkmcp.NewInMemoryTransports()
+	ctx := context.Background()
+	srvSess, err := srv.Connect(ctx, t1, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = srvSess.Close() }()
+	cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-sec-serial", Version: "1.0"}, nil)
+	cliSess, err := cli.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = cliSess.Close() }()
+
+	res, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: security.ToolReviewCode,
+		Arguments: map[string]any{
+			"project":        "github.com/acme/demo",
+			"mode":           "security",
+			"base_ref":       "master",
+			"head_ref":       "feature/sec-sharded",
+			"serial_modules": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(security serial_modules): %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(res.Content[0].(*sdkmcp.TextContent).Text), &payload); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	taskID, _ := payload["task_id"].(string)
+	waitRes, err := deps.Tasks.WaitBG(ctx, taskID, 0, 16384, 15*time.Second)
+	if err != nil || waitRes.Task.Status != task.BGStatusCompleted {
+		t.Fatalf("security serial_modules failed: err=%v status=%q output=%q", err, waitRes.Task.Status, waitRes.Output)
+	}
+	if !strings.Contains(waitRes.Output, "pkg/auth") || !strings.Contains(waitRes.Output, "pkg/crypto") {
+		t.Fatalf("expected pkg/auth and pkg/crypto shards, got:\n%s", waitRes.Output)
+	}
+}

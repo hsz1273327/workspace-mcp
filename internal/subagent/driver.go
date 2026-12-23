@@ -47,37 +47,53 @@ type AgentDriver interface {
 // FormatParsedSummary renders a concise, human- and agent-readable summary
 // (session_id, stop_reason, tool_calls, error, final_text) suitable for async
 // completion notification emails and bg_task footers.
+// Why: Keep every structured metadata header field strictly single-line so multiline
+// provider/tool ErrorMessage or tool names cannot forge synthetic "Stop Reason:" or
+// "Session ID:" header lines parsed by task finalization.
+func sanitizeSummaryHeaderField(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
 func FormatParsedSummary(parsed ParsedOutput) string {
 	if parsed.SessionID == "" && parsed.StopReason == "" && len(parsed.ToolCalls) == 0 && parsed.ErrorMessage == "" && parsed.FinalText == "" {
 		return ""
 	}
 	var b strings.Builder
-	if parsed.SessionID != "" {
+	if sid := sanitizeSummaryHeaderField(parsed.SessionID); sid != "" {
 		b.WriteString("Session ID: ")
-		b.WriteString(parsed.SessionID)
+		b.WriteString(sid)
 		b.WriteString("\n")
 	}
-	if parsed.StopReason != "" {
+	if sr := sanitizeSummaryHeaderField(parsed.StopReason); sr != "" {
 		b.WriteString("Stop Reason: ")
-		b.WriteString(parsed.StopReason)
+		b.WriteString(sr)
 		b.WriteString("\n")
 	}
 	if len(parsed.ToolCalls) > 0 {
 		seen := make(map[string]struct{}, len(parsed.ToolCalls))
 		unique := make([]string, 0, len(parsed.ToolCalls))
 		for _, tc := range parsed.ToolCalls {
-			if _, ok := seen[tc]; !ok {
-				seen[tc] = struct{}{}
-				unique = append(unique, tc)
+			cleanTC := sanitizeSummaryHeaderField(tc)
+			if cleanTC == "" {
+				continue
+			}
+			if _, ok := seen[cleanTC]; !ok {
+				seen[cleanTC] = struct{}{}
+				unique = append(unique, cleanTC)
 			}
 		}
-		b.WriteString("Tool Calls: ")
-		b.WriteString(strings.Join(unique, ", "))
-		b.WriteString("\n")
+		if len(unique) > 0 {
+			b.WriteString("Tool Calls: ")
+			b.WriteString(strings.Join(unique, ", "))
+			b.WriteString("\n")
+		}
 	}
-	if parsed.ErrorMessage != "" {
+	if errMsg := sanitizeSummaryHeaderField(parsed.ErrorMessage); errMsg != "" {
 		b.WriteString("Error: ")
-		b.WriteString(parsed.ErrorMessage)
+		b.WriteString(errMsg)
 		b.WriteString("\n")
 	}
 	if parsed.FinalText != "" {
@@ -220,7 +236,7 @@ func (e *Engine) Driver() AgentDriver {
 // redactParsedOutput scrubs resolved LLM API keys from every decoded driver output
 // field so single- or multi-layer JSON-escaped secrets (e.g. \u005f or \\u005f)
 // cannot survive post-parse unescaping.
-//Why: Parsing original raw bytes and then applying idempotent redaction once per
+// Why: Parsing original raw bytes and then applying idempotent redaction once per
 // decoded field closes multi-layer escape bypasses without rescanning "[REDACTED]".
 func (e *Engine) redactParsedOutput(p ParsedOutput) ParsedOutput {
 	if e == nil {
@@ -382,7 +398,7 @@ func mapRangeThroughLayers(editLayers [][]escapeEdit, depth, dStart, dEnd int) (
 // redactSecretsWithJSONEscapes scrubs both literal and multi-layer JSON-escaped
 // secrets (e.g. \u005f, \\u005f, \\\\u005f, valid UTF-16 surrogate pairs, \/, \\)
 // from raw in a single merged replacement pass over the original bytes.
-//Why: Single-pass replacement over original raw preserves the placeholder non-rescan
+// Why: Single-pass replacement over original raw preserves the placeholder non-rescan
 // invariant (secrets like "RED" never corrupt "[REDACTED]") and avoids json.Unmarshal
 // overhead/precision loss on truncated 4 MiB lines, stderr, and streaming buffers.
 // Decoding is strictly bounded to security.MaxJSONEscapeDecodeDepth passes so

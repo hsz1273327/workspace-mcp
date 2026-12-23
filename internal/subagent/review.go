@@ -515,19 +515,23 @@ func (e *Engine) fetchReviewRefs(prepCtx context.Context, repoRoot string, opts 
 		}
 		refSpec := buildFetchRefspec(rawRef)
 		_, fetchErr := e.runGit(prepCtx, repoRoot, opts.Git, "fetch", "--no-tags", "origin", refSpec)
+		usedFallback := false
 		if fetchErr != nil {
-			// Fallback to plain ref fetch (e.g. tags or raw commit SHAs).
+			// Fallback to plain ref fetch (e.g. short tags or raw commit SHAs).
 			if refSpec != rawRef {
 				_, fetchErr = e.runGit(prepCtx, repoRoot, opts.Git, "fetch", "--no-tags", "origin", rawRef)
+				if fetchErr == nil {
+					usedFallback = true
+				}
 			}
 			if fetchErr != nil && !e.gitRefExists(prepCtx, repoRoot, opts.Git, rawRef, true) {
 				return nil, fmt.Errorf("fetch git ref %q: %w", rawRef, fetchErr)
 			}
 		}
-		// Full remote refs (e.g. refs/pull/123/head or non-local refs/heads/feature) fetched
-		// without a destination refspec only update FETCH_HEAD; capture the commit SHA before
-		// a subsequent fetch overwrites FETCH_HEAD.
-		if fetchErr == nil && strings.HasPrefix(rawRef, "refs/") {
+		//Why: Full remote refs (e.g. refs/pull/123/head) and fallback plain ref fetches
+		// (e.g. short tags like "v1.0" or raw SHAs) only update FETCH_HEAD without creating
+		// a local ref; capture FETCH_HEAD^{commit} before a subsequent fetch overwrites it.
+		if fetchErr == nil && (strings.HasPrefix(rawRef, "refs/") || usedFallback) {
 			if sha, revErr := e.runGit(prepCtx, repoRoot, opts.Git, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"); revErr == nil && strings.TrimSpace(sha) != "" {
 				fetchedSHAs[rawRef] = strings.TrimSpace(sha)
 			}
