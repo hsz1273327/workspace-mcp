@@ -167,21 +167,22 @@ func rebaseMountString(spec, workspaceFolder string) (string, bool, error) {
 		return spec, false, nil
 	}
 	if strings.Contains(trimmed, "=") {
-		fields, _, err := parseCommaFields(spec)
+		fields, _, err := parseCommaFields(trimmed)
 		if err != nil {
 			//Why: Match validateMountString by rejecting any malformed CSV when '=' is present
 			// rather than falling back to volume shorthand on partial prefix heuristics.
 			return spec, false, fmt.Errorf("invalid mount specification %q: %w", spec, err)
 		}
 		if hasRecognizedMountKey(fields) {
-			return rebaseCommaMountSpec(spec, workspaceFolder)
+			return rebaseCommaMountSpec(trimmed, workspaceFolder)
 		}
 	}
 	return rebaseVolumeSpec(spec, workspaceFolder)
 }
 
 func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool, error) {
-	fields, parts, err := parseCommaFields(spec)
+	trimmed := strings.TrimSpace(spec)
+	fields, parts, err := parseCommaFields(trimmed)
 	if err != nil {
 		return spec, false, err
 	}
