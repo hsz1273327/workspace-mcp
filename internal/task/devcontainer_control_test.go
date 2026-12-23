@@ -304,8 +304,9 @@ func TestControlDevContainerUpAndRebuildBackgroundLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read rebuild args: %v", err)
 	}
-	if got, want := strings.Join(strings.Fields(string(rawArgs)), " "), "up --remove-existing-container --workspace-folder "+repo; got != want {
-		t.Fatalf("unexpected background rebuild CLI args: got %q, want %q", got, want)
+	gotArgs := strings.Fields(string(rawArgs))
+	if len(gotArgs) != 6 || gotArgs[0] != "up" || gotArgs[1] != "--remove-existing-container" || gotArgs[2] != "--override-config" || gotArgs[4] != "--workspace-folder" || gotArgs[5] != repo {
+		t.Fatalf("unexpected background rebuild CLI args: got %q", gotArgs)
 	}
 }
 
