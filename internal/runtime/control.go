@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"time"
 )
 
@@ -23,7 +22,8 @@ type DevContainerStatus struct {
 
 // Status inspects the Dev Container configuration and running state for workspaceFolder.
 func (e *DevContainerExecutor) Status(ctx context.Context, workspaceFolder string, configuredMode Mode) (*DevContainerStatus, error) {
-	folder := strings.TrimSpace(workspaceFolder)
+	//Why: Normalize once at entry so locks, tracking, docker label queries, and CLI args agree.
+	folder := normalizeRepoKey(workspaceFolder)
 	if folder == "" {
 		return nil, errors.New("workspace folder cannot be empty")
 	}
@@ -56,7 +56,8 @@ func (e *DevContainerExecutor) Status(ctx context.Context, workspaceFolder strin
 // It returns started=true when a new container startup was performed, or started=false
 // when the container was already running (idempotent).
 func (e *DevContainerExecutor) Up(ctx context.Context, workspaceFolder string) (bool, error) {
-	folder := strings.TrimSpace(workspaceFolder)
+	//Why: Normalize once at entry so locks, tracking, docker label queries, and CLI args agree.
+	folder := normalizeRepoKey(workspaceFolder)
 	if folder == "" {
 		return false, errors.New("workspace folder cannot be empty")
 	}
@@ -90,7 +91,8 @@ func (e *DevContainerExecutor) Up(ctx context.Context, workspaceFolder string) (
 // command completes or fails to start.
 func (e *DevContainerExecutor) PrepareLifecycleCommandWithCleanup(ctx context.Context, workspaceFolder string, rebuild bool) (*exec.Cmd, func(), error) {
 	noop := func() {}
-	folder := strings.TrimSpace(workspaceFolder)
+	//Why: Normalize once at entry so locks, tracking, docker label queries, and CLI args agree.
+	folder := normalizeRepoKey(workspaceFolder)
 	if folder == "" {
 		return nil, noop, errors.New("workspace folder cannot be empty")
 	}
@@ -116,7 +118,8 @@ func (e *DevContainerExecutor) PrepareLifecycleCommandWithCleanup(ctx context.Co
 // `devcontainer up --remove-existing-container --workspace-folder <folder>`,
 // serialized by the per-repository startup lock.
 func (e *DevContainerExecutor) Rebuild(ctx context.Context, workspaceFolder string) error {
-	folder := strings.TrimSpace(workspaceFolder)
+	//Why: Normalize once at entry so locks, tracking, docker label queries, and CLI args agree.
+	folder := normalizeRepoKey(workspaceFolder)
 	if folder == "" {
 		return errors.New("workspace folder cannot be empty")
 	}
@@ -163,7 +166,8 @@ func (e *DevContainerExecutor) runDevContainerRebuild(ctx context.Context, works
 // Stop stops any running Dev Container for workspaceFolder and evicts it from idle tracking.
 // It returns true if a running container was stopped, or false if none was running.
 func (e *DevContainerExecutor) Stop(ctx context.Context, workspaceFolder string) (bool, error) {
-	folder := strings.TrimSpace(workspaceFolder)
+	//Why: Normalize once at entry so locks, tracking, docker label queries, and CLI args agree.
+	folder := normalizeRepoKey(workspaceFolder)
 	if folder == "" {
 		return false, errors.New("workspace folder cannot be empty")
 	}

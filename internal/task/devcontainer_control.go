@@ -131,6 +131,9 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 			}
 			return nil, err
 		}
+		//Why: Clear knownDirectRepos on explicit sync up so subsequent ResolveChecked calls
+		// transition cleanly to ModeDevContainer instead of refusing a silent upgrade.
+		m.router.MarkDevContainerTracked(repoRoot)
 
 		st, err := m.router.DevContainerStatus(ctx, project, repoRoot)
 		if err != nil {
@@ -178,6 +181,9 @@ func (m *Manager) ControlDevContainerWithOptions(ctx context.Context, opts DevCo
 			}
 			return nil, err
 		}
+		//Why: Clear knownDirectRepos on explicit sync rebuild so subsequent ResolveChecked calls
+		// transition cleanly to ModeDevContainer instead of refusing a silent upgrade.
+		m.router.MarkDevContainerTracked(repoRoot)
 
 		st, err := m.router.DevContainerStatus(ctx, project, repoRoot)
 		if err != nil {

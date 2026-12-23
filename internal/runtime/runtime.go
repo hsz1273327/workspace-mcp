@@ -188,46 +188,46 @@ func (e *DevContainerExecutor) workspaceLock(folder string) *sync.Mutex {
 
 func (e *DevContainerExecutor) buildDevContainerUpArgs(workspaceFolder string, rebuild bool) ([]string, func(), error) {
 	noop := func() {}
+	folder := normalizeRepoKey(workspaceFolder)
+	if folder == "" {
+		return nil, noop, errors.New("workspace folder cannot be empty")
+	}
 	args := []string{"up"}
 	if rebuild {
 		args = append(args, "--remove-existing-container")
 	}
-	cleanup := noop
-	//Why: Perform a single load-to-snapshot via resolveDevContainerConfig instead of a
-	// separate preflight os.Stat so a config created mid-flight can never run unpinned.
-	// Always pass --override-config whenever a config is loaded.
+	//Why: Perform a single load-to-snapshot via resolveDevContainerConfig and fail closed
+	// on any error including os.ErrNotExist. Never fall back to a second unpinned
+	// validateConfig read, which would allow a config created mid-flight to run without
+	// --override-config.
 	lookupEnv := envSliceLookup(e.sanitizeEnv(os.Environ()))
-	cfg, _, err := resolveDevContainerConfig(workspaceFolder, lookupEnv)
+	cfg, _, err := resolveDevContainerConfig(folder, lookupEnv)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, noop, err
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, noop, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json: %w", folder, err)
 		}
-		if vErr := e.validateConfig(workspaceFolder); vErr != nil {
-			return nil, noop, vErr
-		}
-	} else {
-		data, err := json.Marshal(cfg)
-		if err != nil {
-			return nil, noop, fmt.Errorf("marshal resolved devcontainer config: %w", err)
-		}
-		f, err := os.CreateTemp("", "workspace-mcp-devcontainer-*.json")
-		if err != nil {
-			return nil, noop, fmt.Errorf("create devcontainer override config: %w", err)
-		}
-		overridePath := f.Name()
-		if _, err := f.Write(data); err != nil {
-			_ = f.Close()
-			_ = os.Remove(overridePath)
-			return nil, noop, fmt.Errorf("write devcontainer override config: %w", err)
-		}
-		if err := f.Close(); err != nil {
-			_ = os.Remove(overridePath)
-			return nil, noop, fmt.Errorf("close devcontainer override config: %w", err)
-		}
-		args = append(args, "--override-config", overridePath)
-		cleanup = func() { _ = os.Remove(overridePath) }
+		return nil, noop, err
 	}
-	args = append(args, "--workspace-folder", workspaceFolder)
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, noop, fmt.Errorf("marshal resolved devcontainer config: %w", err)
+	}
+	f, err := os.CreateTemp("", "workspace-mcp-devcontainer-*.json")
+	if err != nil {
+		return nil, noop, fmt.Errorf("create devcontainer override config: %w", err)
+	}
+	overridePath := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(overridePath)
+		return nil, noop, fmt.Errorf("write devcontainer override config: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(overridePath)
+		return nil, noop, fmt.Errorf("close devcontainer override config: %w", err)
+	}
+	cleanup := func() { _ = os.Remove(overridePath) }
+	args = append(args, "--override-config", overridePath, "--workspace-folder", folder)
 	return args, cleanup, nil
 }
 
@@ -263,7 +263,8 @@ func (e *DevContainerExecutor) validateConfig(workspaceFolder string) error {
 // EnsureUp starts or reuses the Dev Container for workspaceFolder on demand.
 // Concurrent calls for the same workspaceFolder are serialized to avoid duplicate startups.
 func (e *DevContainerExecutor) EnsureUp(ctx context.Context, workspaceFolder string) error {
-	folder := strings.TrimSpace(workspaceFolder)
+	//Why: Normalize once at entry so locks, tracking, docker label queries, and CLI args agree.
+	folder := normalizeRepoKey(workspaceFolder)
 	if folder == "" {
 		return errors.New("workspace folder cannot be empty")
 	}

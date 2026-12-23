@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -176,16 +177,50 @@ func TestStripJSONC_RejectsUnterminatedBlockCommentAndLeadingComma(t *testing.T)
 
 func TestStop_EvictsNormalizedTrailingSlashKey(t *testing.T) {
 	e := NewDevContainerExecutor("devcontainer")
-	e.isRunningFn = func(context.Context, string) (bool, error) { return true, nil }
-	e.stopFn = func(context.Context, string) error { return nil }
 	ws := t.TempDir()
+	var gotRunningArg, gotStopArg string
+	e.isRunningFn = func(_ context.Context, folder string) (bool, error) {
+		gotRunningArg = folder
+		return true, nil
+	}
+	e.stopFn = func(_ context.Context, folder string) error {
+		gotStopArg = folder
+		return nil
+	}
 	e.Touch(ws)
 	stopped, err := e.Stop(context.Background(), ws+string(os.PathSeparator))
 	if err != nil || !stopped {
 		t.Fatalf("Stop failed: stopped=%v err=%v", stopped, err)
 	}
+	if gotRunningArg != ws || gotStopArg != ws {
+		t.Fatalf("expected normalized folder %q passed to callbacks, got isRunning=%q stop=%q", ws, gotRunningArg, gotStopArg)
+	}
 	if e.IsTracked(ws) {
 		t.Fatalf("expected Stop with trailing slash to evict normalized key %q", ws)
+	}
+
+	// When status check fails, Stop must NOT evict tracking.
+	e.Touch(ws)
+	e.isRunningFn = func(_ context.Context, _ string) (bool, error) {
+		return false, os.ErrPermission
+	}
+	if stopped, err := e.Stop(context.Background(), ws+string(os.PathSeparator)); err == nil || stopped {
+		t.Fatalf("expected Stop error on status lookup failure, got stopped=%v err=%v", stopped, err)
+	}
+	if !e.IsTracked(ws) {
+		t.Fatalf("expected tracking retained when status lookup fails")
+	}
+}
+
+func TestBuildDevContainerUpArgs_FailsClosedOnMissingConfig(t *testing.T) {
+	e := NewDevContainerExecutor("devcontainer")
+	// Even with a permissive validateFn, buildDevContainerUpArgs must fail closed when
+	// resolveDevContainerConfig hits os.ErrNotExist instead of running unpinned.
+	e.validateFn = func(string) error { return nil }
+	ws := t.TempDir()
+	_, _, err := e.buildDevContainerUpArgs(ws, false)
+	if err == nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist error for missing devcontainer.json, got %v", err)
 	}
 }
 
@@ -210,7 +245,13 @@ func TestRouter_MarkDevContainerTrackedClearsKnownDirectRepo(t *testing.T) {
 }
 
 func TestRebaseCommaMountSpec_PropagatesParseError(t *testing.T) {
-	if _, _, err := rebaseCommaMountSpec(`type=bind,source="unterminated,target=/mnt`, t.TempDir()); err == nil {
+	ws := t.TempDir()
+	badSpec := `type=bind,source="unterminated,target=/mnt`
+	if _, _, err := rebaseCommaMountSpec(badSpec, ws); err == nil {
 		t.Fatalf("expected rebaseCommaMountSpec to propagate CSV parse error")
+	}
+	cfg := map[string]any{"mounts": []any{badSpec}}
+	if err := normalizeOverrideMountPaths(cfg, ws); err == nil {
+		t.Fatalf("expected normalizeOverrideMountPaths to reject malformed CSV mount spec")
 	}
 }
