@@ -201,8 +201,9 @@ func TestSyncInbox_RejectsOversizedResponse(t *testing.T) {
 				JobID:      1,
 				HTTPClient: client,
 			})
-			if err == nil || !strings.Contains(err.Error(), "exceeded") || !strings.Contains(err.Error(), tc.wantHTTP) {
-				t.Fatalf("expected oversized response error with %q, got: %v", tc.wantHTTP, err)
+			wantPrefix := "inbox sync failed with " + tc.wantHTTP + ": response exceeded"
+			if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) {
+				t.Fatalf("expected oversized response error starting with %q, got: %v", wantPrefix, err)
 			}
 		})
 	}
@@ -258,7 +259,67 @@ func TestCommitStagedPatches_RollsBackOnFailure(t *testing.T) {
 	}
 }
 
-func TestListDirAndSearch_RegularFileNamedVendorVisibleWhileGitSymlinkSkipped(t *testing.T) {
+func TestListDirAndSearch_RegularDepNamedFilesVisibleWhileGitFileSkipped(t *testing.T) {
+	ws := t.TempDir()
+	repo := filepath.Join(ws, "github.com", "org", "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	regularNames := []string{"vendor", "node_modules", ".venv"}
+	for _, name := range regularNames {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte("NEEDLE-DEP-FILE\n"), 0o644); err != nil {
+			t.Fatalf("write %s file: %v", name, err)
+		}
+	}
+	// Regular .git pointer file (linked worktree style) containing the search needle.
+	if err := os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: ../.git/worktrees/w1\nNEEDLE-DEP-FILE\n"), 0o644); err != nil {
+		t.Fatalf("write .git file: %v", err)
+	}
+	guard, err := security.NewPathGuard(ws, nil)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	svc := NewService(guard)
+
+	res, err := svc.ListDir("github.com/org/repo", 2, true, 100)
+	if err != nil {
+		t.Fatalf("ListDir: %v", err)
+	}
+	seenFiles := make(map[string]bool, len(res.Entries))
+	for _, e := range res.Entries {
+		if strings.EqualFold(e.Name, ".git") {
+			t.Fatalf("expected regular .git file to be skipped, got entry: %+v", e)
+		}
+		if e.Type == "file" {
+			seenFiles[e.Name] = true
+		}
+	}
+	for _, name := range regularNames {
+		if !seenFiles[name] {
+			t.Fatalf("expected regular file named %q to remain visible in ListDir, got: %+v", name, res.Entries)
+		}
+	}
+
+	matches, err := svc.SearchCode("github.com/org/repo", "NEEDLE-DEP-FILE", 10)
+	if err != nil {
+		t.Fatalf("SearchCode: %v", err)
+	}
+	matchedFiles := make(map[string]bool, len(matches))
+	for _, m := range matches {
+		if strings.EqualFold(filepath.Base(m.File), ".git") {
+			t.Fatalf("expected regular .git file to be omitted from SearchCode, got match: %+v", m)
+		}
+		matchedFiles[m.File] = true
+	}
+	for _, name := range regularNames {
+		wantFile := "github.com/org/repo/" + name
+		if !matchedFiles[wantFile] {
+			t.Fatalf("expected regular file %q to be searchable, got: %+v", wantFile, matches)
+		}
+	}
+}
+
+func TestListDirAndSearch_GitSymlinkSkipped(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires elevated privileges on Windows")
 	}
@@ -266,9 +327,6 @@ func TestListDirAndSearch_RegularFileNamedVendorVisibleWhileGitSymlinkSkipped(t 
 	repo := filepath.Join(ws, "github.com", "org", "repo")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(repo, "vendor"), []byte("NEEDLE-IN-VENDOR-FILE\n"), 0o644); err != nil {
-		t.Fatalf("write vendor file: %v", err)
 	}
 	if err := os.Symlink(filepath.Join(ws, "nonexistent"), filepath.Join(repo, ".git")); err != nil {
 		t.Fatalf("symlink .git: %v", err)
@@ -283,25 +341,10 @@ func TestListDirAndSearch_RegularFileNamedVendorVisibleWhileGitSymlinkSkipped(t 
 	if err != nil {
 		t.Fatalf("ListDir: %v", err)
 	}
-	var sawVendor bool
 	for _, e := range res.Entries {
 		if strings.EqualFold(e.Name, ".git") {
 			t.Fatalf("expected .git symlink to be skipped, got entry: %+v", e)
 		}
-		if e.Name == "vendor" && e.Type == "file" {
-			sawVendor = true
-		}
-	}
-	if !sawVendor {
-		t.Fatalf("expected regular file named vendor to remain visible in ListDir, got: %+v", res.Entries)
-	}
-
-	matches, err := svc.SearchCode("github.com/org/repo", "NEEDLE-IN-VENDOR-FILE", 10)
-	if err != nil {
-		t.Fatalf("SearchCode: %v", err)
-	}
-	if len(matches) != 1 || matches[0].File != "github.com/org/repo/vendor" {
-		t.Fatalf("expected regular file named vendor to be searchable, got: %+v", matches)
 	}
 }
 
