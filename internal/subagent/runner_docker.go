@@ -73,7 +73,10 @@ func (e *Engine) prepareDockerCommand(
 		runArgs = append(runArgs, "--entrypoint", driverBin, strings.TrimSpace(e.cfg.DockerImage))
 		runArgs = append(runArgs, driverArgs...)
 
-		cmd := exec.Command(e.dockerBinary, runArgs...)
+		//Why: Keep CommandContext because Engine.PrepareCommand installs a custom pc.Cmd.Cancel
+		// returning os.ErrProcessDone so os/exec watchCtx triggers full container teardown.
+		// ConfigureManagedProcessGroup clears default leader-only Cancel/WaitDelay before that.
+		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
 		procutil.ConfigureManagedProcessGroup(cmd)
@@ -128,7 +131,10 @@ func (e *Engine) prepareDockerCommand(
 		runArgs = append(runArgs, "--entrypoint", driverBin, strings.TrimSpace(e.cfg.DockerImage))
 		runArgs = append(runArgs, driverArgs...)
 
-		cmd := exec.Command(e.dockerBinary, runArgs...)
+		//Why: Keep CommandContext because Engine.PrepareCommand installs a custom pc.Cmd.Cancel
+		// returning os.ErrProcessDone so os/exec watchCtx triggers full container teardown.
+		// ConfigureManagedProcessGroup clears default leader-only Cancel/WaitDelay before that.
+		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
 		procutil.ConfigureManagedProcessGroup(cmd)
@@ -196,7 +202,10 @@ func (e *Engine) prepareDockerCommand(
 	)
 	execArgs = append(execArgs, driverArgs...)
 
-	cmd := exec.Command(e.dockerBinary, execArgs...)
+	//Why: Keep CommandContext because Engine.PrepareCommand installs a custom pc.Cmd.Cancel
+	// returning os.ErrProcessDone so os/exec watchCtx triggers full container teardown.
+	// ConfigureManagedProcessGroup clears default leader-only Cancel/WaitDelay before that.
+	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
 	cmd.Stdin = strings.NewReader(req.Prompt)
 	cmd.Env = execEnv
 	procutil.ConfigureManagedProcessGroup(cmd)
@@ -309,7 +318,7 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 
 	inspectCmd := exec.Command(e.dockerBinary, "inspect", "-f", "{{.State.Running}}", containerName)
 	inspectCmd.Env = baseEnv
-	if out, err := inspectCmd.Output(); err == nil && strings.TrimSpace(string(out)) == "true" {
+	if out, err := procutil.OutputWithContext(ctx, inspectCmd); err == nil && strings.TrimSpace(string(out)) == "true" {
 		e.mu.Lock()
 		if mc := e.containers[containerName]; mc != nil {
 			mc.running = true
