@@ -432,9 +432,16 @@ func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessi
 	rawOut := bt.buf.Bytes()
 	if bt.buf.Truncated() && logPath != "" {
 		if head := readLogHeader(logPath, 4096); len(head) > 0 {
-			combined := make([]byte, 0, len(head)+1+len(rawOut))
+			combined := make([]byte, 0, len(head)+96+len(rawOut))
 			combined = append(combined, head...)
-			combined = append(combined, '\n')
+			//Why: Subprocess tasks (*exec.Cmd) prepend the first 4 KiB to recover
+			// JSONL session headers; in-process tasks emit markdown/text, so splicing
+			// head+tail without an explicit marker would silently corrupt the report.
+			if bt.cmd == nil {
+				combined = append(combined, []byte("\n\n... [middle output truncated from in-memory buffer; inspect task log for full output] ...\n\n")...)
+			} else {
+				combined = append(combined, '\n')
+			}
 			combined = append(combined, rawOut...)
 			rawOut = combined
 		}
@@ -459,9 +466,9 @@ func finalizeBGTaskSummary(bt *bgTask, logPath string) (outputTail, trustedSessi
 		if !isRawFallbackSummary(summary, rawOut) {
 			renderedSummary = summary
 			//Why: In-process tasks (such as serial sharded reviews) already write their
-			// final markdown report directly to bt.buf; re-appending the identical text
-			// under a synthetic header would double the report in WaitBG output and logs.
-			if summary != strings.TrimSpace(string(rawOut)) {
+			// final markdown report directly to bt.buf; re-appending a synthetic summary
+			// block would double the report in WaitBG output and logs.
+			if bt.cmd != nil && summary != strings.TrimSpace(string(rawOut)) {
 				// bt.buf.Write tees to bt.logFile automatically when a log file is attached.
 				_, _ = bt.buf.Write([]byte("\n\n=== SUBAGENT SUMMARY ===\n" + summary + "\n"))
 				bt.buf.Flush()

@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -383,5 +384,105 @@ func TestStartInProcessBG_ReservationGatingLeavesCleanState(t *testing.T) {
 				t.Fatalf("expected clean pending reservation counters, got pendingBG=%d pendingReadOnlyBGRoots=%d", pendingBG, pendingRO)
 			}
 		})
+	}
+}
+
+func TestStartInProcessBG_PanicRecoveryRunsOnComplete(t *testing.T) {
+	mgr := NewManager(nil, nil, security.NewOutputProcessor("", 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+	var gotStatus atomic.Value
+	var completed atomic.Int32
+	info, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "rev",
+		Project:      "github.com/owner/repo",
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[full]: panic recovery test",
+		ReadOnly:     true,
+		Run: func(_ context.Context, _ io.Writer) (int, error) {
+			panic("boom-in-process")
+		},
+		OnComplete: func(status BGStatus) {
+			gotStatus.Store(status)
+			completed.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG: %v", err)
+	}
+	res, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	if res.Task.Status != BGStatusFailed || res.Task.ExitCode != 1 {
+		t.Fatalf("expected failed/exit=1 after panic, got %+v", res.Task)
+	}
+	if completed.Load() != 1 {
+		t.Fatalf("expected OnComplete called once after panic, got %d", completed.Load())
+	}
+	if st, _ := gotStatus.Load().(BGStatus); st != BGStatusFailed {
+		t.Fatalf("expected OnComplete(BGStatusFailed), got %q", st)
+	}
+	if !strings.Contains(res.Output, "boom-in-process") {
+		t.Fatalf("expected panic message in output, got %q", res.Output)
+	}
+}
+
+func TestStartInProcessBG_WrappedDeadlineExceededReportsTimedOut(t *testing.T) {
+	mgr := NewManager(nil, nil, security.NewOutputProcessor("", 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+	info, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "rev",
+		Project:      "github.com/owner/repo",
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[full]: child deadline test",
+		ReadOnly:     true,
+		Timeout:      10 * time.Second,
+		Run: func(_ context.Context, _ io.Writer) (int, error) {
+			return 1, fmt.Errorf("sharded review timed out: %w", context.DeadlineExceeded)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG: %v", err)
+	}
+	res, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitBG: %v", err)
+	}
+	if res.Task.Status != BGStatusTimedOut {
+		t.Fatalf("expected BGStatusTimedOut for wrapped DeadlineExceeded, got %q", res.Task.Status)
+	}
+}
+
+func TestStartInProcessBG_LargeOutputMarksTruncationInSummary(t *testing.T) {
+	logDir := t.TempDir()
+	mgr := NewManager(nil, nil, security.NewOutputProcessor(logDir, 0, nil), Limits{DefaultBGTimeout: 10 * time.Second, MaxBGTimeout: 30 * time.Second})
+	info, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:      "rev",
+		Project:       "github.com/owner/repo",
+		WorkDir:       t.TempDir(),
+		CommandLabel:  "review_code[full]: large summary test",
+		ReadOnly:      true,
+		FormatSummary: func(raw []byte) string { return strings.TrimSpace(string(raw)) },
+		Run: func(_ context.Context, w io.Writer) (int, error) {
+			_, _ = io.WriteString(w, "**Verdict**: `APPROVE`\n")
+			chunk := strings.Repeat("a", 64*1024) + "\n"
+			for i := 0; i < 20; i++ {
+				if _, err := io.WriteString(w, chunk); err != nil {
+					return 1, err
+				}
+			}
+			return 0, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG: %v", err)
+	}
+	res, err := mgr.WaitBGWithOptions(context.Background(), info.ID, 0, 65536, WaitBGOptions{
+		WaitTimeout: 5 * time.Second,
+		OutputMode:  BGOutputMode("summary"),
+	})
+	if err != nil {
+		t.Fatalf("WaitBGWithOptions(summary): %v", err)
+	}
+	if !strings.Contains(res.Output, "**Verdict**: `APPROVE`") || !strings.Contains(res.Output, "middle output truncated from in-memory buffer") {
+		t.Fatalf("expected explicit truncation marker in >1 MiB in-process summary, got head=%q", res.Output[:min(len(res.Output), 300)])
 	}
 }

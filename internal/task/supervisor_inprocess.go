@@ -17,7 +17,7 @@ import (
 
 // InProcessBGOptions configures a tracked background task driven by a Go function
 // (such as serial multi-shard review_code orchestration) instead of a single *exec.Cmd.
-//Why: Serial shard execution spawns and reaps multiple child subprocesses sequentially
+// Why: Serial shard execution spawns and reaps multiple child subprocesses sequentially
 // while presenting one unified task_id, one persisted log file, one kill handle, and
 // one completion notification email to callers.
 type InProcessBGOptions struct {
@@ -198,7 +198,7 @@ func (m *Manager) watchInProcessBGTask(taskCtx context.Context, bt *bgTask, out 
 	}
 	defer closeLog()
 
-	exitCode, runErr := run(taskCtx, out)
+	exitCode, runErr := runInProcessWithRecovery(taskCtx, out, run)
 	//Why: Snapshot runCompleted, killRequested, and deadline state immediately under
 	// bt.mu upon run() returning so a late KillBG or post-run deadline expiration
 	// during flushing/finalization cannot mislabel a clean completion.
@@ -253,7 +253,24 @@ func (m *Manager) watchInProcessBGTask(taskCtx context.Context, bt *bgTask, out 
 	}
 }
 
-//Why: Unlike *exec.Cmd tasks where Wait() always returns a non-nil error for non-zero
+// Why: In-process Run callbacks execute inside the MCP server process; recovering
+// panics converts them into normal task failures so OnComplete (worktree cleanup,
+// repo lock release), log closing, and doneCh signaling always execute.
+func runInProcessWithRecovery(ctx context.Context, out io.Writer, run func(context.Context, io.Writer) (int, error)) (exitCode int, runErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("in-process background task panicked", "panic", r)
+			if out != nil {
+				_, _ = fmt.Fprintf(out, "\nin-process task panicked: %v\n", r)
+			}
+			exitCode = 1
+			runErr = fmt.Errorf("in-process task panicked: %v", r)
+		}
+	}()
+	return run(ctx, out)
+}
+
+// Why: Unlike *exec.Cmd tasks where Wait() always returns a non-nil error for non-zero
 // exit codes, in-process Run callbacks may return (nonZero, nil) for logical failures
 // (e.g. incomplete sharded reviews) or swallow ctx.Err(). Checking wasKilled/timedOut
 // before exitCode/runErr ensures cancellation, timeout, and failure statuses are never
@@ -262,7 +279,7 @@ func classifyInProcessBGTerminalStatus(runErr error, exitCode int, wasKilled, ti
 	switch {
 	case wasKilled:
 		return BGStatusKilled
-	case timedOut:
+	case timedOut || errors.Is(runErr, context.DeadlineExceeded):
 		return BGStatusTimedOut
 	case runErr != nil || exitCode != 0:
 		return BGStatusFailed

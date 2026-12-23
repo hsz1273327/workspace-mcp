@@ -599,8 +599,45 @@ func AggregateReviewVerdict(outcomes []ReviewShardOutcome) string {
 	return "APPROVE"
 }
 
+const (
+	// defaultMaxShardedReportBytes keeps the aggregated markdown report well below
+	// task.maxBGMemoryBytes (1 MiB) so cached output_mode="summary" never silently
+	// splices mid-table while preserving the full verdict summary and bounded shard text.
+	defaultMaxShardedReportBytes = 512 * 1024
+	// defaultMaxShardFinalTextBytes bounds each shard's retained FinalText in memory
+	// so large multi-shard reviews cannot accumulate unbounded memory.
+	defaultMaxShardFinalTextBytes = 128 * 1024
+)
+
+// BoundShardFinalText trims an individual shard's FinalText to maxBytes (defaulting
+// to defaultMaxShardFinalTextBytes) with an explicit truncation marker.
+// Why: Bounds per-shard memory retention after verdict parsing while keeping the
+// most relevant leading findings intact.
+func BoundShardFinalText(text string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxShardFinalTextBytes
+	}
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	const marker = "\n... [shard output truncated to stay within summary budget]"
+	budget := maxBytes - len(marker)
+	if budget <= 0 {
+		return truncateUTF8Bytes(trimmed, maxBytes)
+	}
+	return strings.TrimRight(truncateUTF8Bytes(trimmed, budget), "\n") + marker
+}
+
 // FormatShardedReviewReport formats all shard outcomes into one unified markdown report.
 func FormatShardedReviewReport(verdict string, outcomes []ReviewShardOutcome) string {
+	return FormatShardedReviewReportBounded(verdict, outcomes, defaultMaxShardedReportBytes)
+}
+
+// FormatShardedReviewReportBounded formats all shard outcomes into one unified markdown
+// report bounded to maxTotalBytes (<= 0 disables total bounding) so the verdict header
+// and summary table are always preserved intact and any clipped shard section is marked.
+func FormatShardedReviewReportBounded(verdict string, outcomes []ReviewShardOutcome, maxTotalBytes int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Verdict**: `%s`\n\n", verdict)
 	fmt.Fprintf(&b, "**Sharded Review Summary** (%d shards, executed serially)\n\n", len(outcomes))
@@ -611,13 +648,30 @@ func FormatShardedReviewReport(verdict string, outcomes []ReviewShardOutcome) st
 			o.Shard.Index, o.Shard.Total, o.Shard.Module, len(o.Shard.Files),
 			o.Status, o.Verdict, float64(o.DurationMs)/1000.0)
 	}
-	for _, o := range outcomes {
+	const shardTruncMarker = "\n... [shard section truncated to stay within aggregated report budget]"
+	for i, o := range outcomes {
 		fmt.Fprintf(&b, "\n---\n\n### Shard %d/%d: `%s` (`%s`)\n\n",
 			o.Shard.Index, o.Shard.Total, o.Shard.Module, o.Verdict)
 		if o.ErrorMessage != "" {
 			fmt.Fprintf(&b, "Error: %s\n\n", o.ErrorMessage)
 		}
 		if t := strings.TrimSpace(o.FinalText); t != "" {
+			if maxTotalBytes > 0 {
+				remainingShards := len(outcomes) - i
+				remainingBudget := maxTotalBytes - b.Len() - 1
+				if remainingBudget <= 0 {
+					b.WriteString("... [shard section omitted to stay within aggregated report budget]\n")
+					continue
+				}
+				perShardBudget := remainingBudget / remainingShards
+				if len(t) > perShardBudget {
+					if cut := perShardBudget - len(shardTruncMarker); cut > 0 {
+						t = strings.TrimRight(truncateUTF8Bytes(t, cut), "\n") + shardTruncMarker
+					} else {
+						t = strings.TrimSpace(shardTruncMarker)
+					}
+				}
+			}
 			b.WriteString(t)
 			b.WriteString("\n")
 		}

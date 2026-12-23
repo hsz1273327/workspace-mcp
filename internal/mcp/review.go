@@ -124,7 +124,7 @@ type ReviewCodeInput struct {
 	ExcludePaths      []string `json:"exclude_paths,omitempty" jsonschema:"Optional repository-relative path or glob exclusions (no traversal, absolute paths, or .git metadata)"`
 	ExcludeCategories []string `json:"exclude_categories,omitempty" jsonschema:"Optional finding category tokens to suppress (e.g. style, naming, docs)"`
 	MinSeverity       string   `json:"min_severity,omitempty" jsonschema:"Optional minimum finding severity to report: \"nit\", \"medium\", or \"blocker\""`
-	SerialModules     bool     `json:"serial_modules,omitempty" jsonschema:"When true, partition full or diff review target files into deterministic module-directory shards executed serially (one isolated pi process per shard) and return one aggregated report and notification."`
+	SerialModules     bool     `json:"serial_modules,omitempty" jsonschema:"When true, partition review target files (diff, full, security, or arch) into deterministic module-directory shards executed serially (one isolated pi process per shard) and return one aggregated report and notification."`
 	Focus             string   `json:"focus,omitempty" jsonschema:"Optional short review focus hint (e.g. concurrency, auth, migrations); the full review prompt is built into workspace-mcp"`
 	Fetch             bool     `json:"fetch,omitempty" jsonschema:"Fetch base_ref/head_ref from origin before creating the isolated review worktree (default false)"`
 	Model             string   `json:"model,omitempty" jsonschema:"Optional model override for this review run"`
@@ -158,7 +158,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        security.ToolReviewCode,
-		Description: "Run an independent, strict read-only code review asynchronously using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's review prompts (configurable diff/full prompts and built-in security/arch prompts, plus optional exclude_paths/exclude_categories/min_severity filters). Always returns immediately with a task_id (never blocks the caller session); monitor via bg_task(action=wait|list|kill) or rely on the completion notification (which includes the parsed review summary).",
+		Description: "Run an independent, strict read-only code review asynchronously using the sideloaded subagent (pi --tools read,grep,find,ls) with workspace-mcp's review prompts (configurable diff/full prompts and built-in security/arch prompts, plus optional exclude_paths/exclude_categories/min_severity filters and serial_modules deterministic module-directory serial sharding). Always returns immediately with a task_id (never blocks the caller session); monitor via bg_task(action=wait|list|kill) or rely on the completion notification (which includes the parsed review summary).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input ReviewCodeInput) (*sdkmcp.CallToolResult, any, error) {
 		target := strings.TrimSpace(input.WorkDir)
 		if target == "" {
@@ -383,6 +383,7 @@ func startSerialShardedReview(
 	title, model, provider string,
 	timeout time.Duration,
 ) (*task.BGTaskInfo, error) {
+	const shardedReportDelimiter = "\n=== SHARDED REVIEW REPORT ===\n"
 	label := fmt.Sprintf("%s [serial_modules]", formatBackgroundReviewLabel(base, title))
 	return deps.Tasks.StartInProcessBG(task.InProcessBGOptions{
 		IDPrefix:             "rev",
@@ -399,10 +400,15 @@ func startSerialShardedReview(
 		Redact:       deps.Subagent.RedactSecrets,
 		RedactMaxLen: deps.Subagent.RedactMaxLen(),
 		FormatSummary: func(raw []byte) string {
-			//Why: Serial sharded reviews write an already-formatted markdown report
-			// (not raw pi JSONL); return the redacted report directly instead of
-			// running single-shot pi JSONL parsing over it.
-			return strings.TrimSpace(string(raw))
+			//Why: Serial sharded reviews emit concise progress lines followed by an
+			// already-formatted markdown report (not raw pi JSONL); extract the final
+			// report section when present so output_mode="summary" stays clean.
+			s := strings.TrimSpace(string(raw))
+			delim := strings.TrimSpace(shardedReportDelimiter)
+			if idx := strings.LastIndex(s, delim); idx >= 0 {
+				return strings.TrimSpace(s[idx+len(delim):])
+			}
+			return s
 		},
 		Run: func(taskCtx context.Context, out io.Writer) (int, error) {
 			collectCtx, cancelCollect := context.WithTimeout(taskCtx, 60*time.Second)
@@ -444,6 +450,14 @@ func startSerialShardedReview(
 					}
 					return code, errors.New(msg)
 				}
+				//Why: Match multi-shard verdict semantics so a single-shard fallback
+				// returning INCOMPLETE or an unparseable/empty verdict does not silently
+				// report BGStatusCompleted.
+				switch verdict := subagent.ParseReviewVerdict(res.FinalText); verdict {
+				case "APPROVE", "COMMENT", "REQUEST_CHANGES":
+				default:
+					return 1, fmt.Errorf("review returned incomplete verdict %q", verdict)
+				}
 				return 0, nil
 			}
 
@@ -466,6 +480,7 @@ func startSerialShardedReview(
 					continue
 				}
 				shardPrep := deps.Subagent.PrepareShardReview(serialCtx, base, shard, prepOpts)
+				_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d starting: %s (%d files)\n", shard.Index, shard.Total, shard.Module, len(shard.Files))
 				shardTimeout := timeout
 				if deadline, ok := serialCtx.Deadline(); ok {
 					if rem := time.Until(deadline); rem > 0 && (shardTimeout <= 0 || rem < shardTimeout) {
@@ -483,9 +498,11 @@ func startSerialShardedReview(
 					outcome.DurationMs = res.DurationMs
 					outcome.TimedOut = res.TimedOut
 					outcome.ErrorMessage = res.ErrorMessage
-					outcome.FinalText = res.FinalText
 					outcome.StopReason = res.StopReason
+					//Why: Parse the verdict from full shard text first, then bound
+					// retained FinalText so large multi-shard runs stay memory-bounded.
 					outcome.Verdict = subagent.ParseReviewVerdict(res.FinalText)
+					outcome.FinalText = subagent.BoundShardFinalText(res.FinalText, 0)
 					switch {
 					case res.TimedOut:
 						outcome.Status = "timed_out"
@@ -495,16 +512,22 @@ func startSerialShardedReview(
 						outcome.Status = "completed"
 					}
 				}
+				_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d finished: %s status=%s verdict=%s (%.1fs)\n", shard.Index, shard.Total, shard.Module, outcome.Status, outcome.Verdict, float64(outcome.DurationMs)/1000.0)
 				outcomes = append(outcomes, outcome)
 			}
 			verdict := subagent.AggregateReviewVerdict(outcomes)
 			report := subagent.FormatShardedReviewReport(verdict, outcomes)
-			if _, err := io.WriteString(out, report); err != nil {
+			if _, err := io.WriteString(out, shardedReportDelimiter+report); err != nil {
 				return 1, err
 			}
 			if verdict == "INCOMPLETE" || subagent.HasIncompleteReviewShards(outcomes) {
 				if err := serialCtx.Err(); err != nil {
 					return 1, err
+				}
+				for _, o := range outcomes {
+					if o.TimedOut {
+						return 1, fmt.Errorf("sharded review timed out: %w", context.DeadlineExceeded)
+					}
 				}
 				return 1, errors.New("sharded review incomplete")
 			}

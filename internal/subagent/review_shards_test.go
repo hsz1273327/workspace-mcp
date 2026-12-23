@@ -589,3 +589,38 @@ func TestCollectReviewTargetFiles_ExcludePaths(t *testing.T) {
 		t.Fatalf("expected 2 non-excluded shards (pkg/alpha, pkg/beta), got %+v", shards)
 	}
 }
+
+func TestFormatShardedReviewReport_BoundsLargeMultiShardOutput(t *testing.T) {
+	huge := "**Verdict**: `COMMENT`\n" + strings.Repeat("finding detail line\n", 40000) // ~800 KiB each
+	if len(huge) <= 700*1024 {
+		t.Fatalf("expected huge shard text >700 KiB, got %d", len(huge))
+	}
+	outcomes := []ReviewShardOutcome{
+		{
+			Shard:      ReviewShard{Index: 1, Total: 2, Module: "pkg/alpha", Files: []string{"pkg/alpha/a.go"}},
+			Status:     "completed",
+			Verdict:    "COMMENT",
+			DurationMs: 1200,
+			FinalText:  BoundShardFinalText(huge, 0),
+		},
+		{
+			Shard:      ReviewShard{Index: 2, Total: 2, Module: "pkg/beta", Files: []string{"pkg/beta/b.go"}},
+			Status:     "completed",
+			Verdict:    "APPROVE",
+			DurationMs: 900,
+			FinalText:  BoundShardFinalText(huge, 0),
+		},
+	}
+	report := FormatShardedReviewReport("COMMENT", outcomes)
+	if len(report) > defaultMaxShardedReportBytes+2048 {
+		t.Fatalf("expected bounded report <= ~%d bytes, got %d", defaultMaxShardedReportBytes, len(report))
+	}
+	if !strings.Contains(report, "**Verdict**: `COMMENT`") ||
+		!strings.Contains(report, "| 1/2 | `pkg/alpha` |") ||
+		!strings.Contains(report, "| 2/2 | `pkg/beta` |") {
+		t.Fatalf("expected intact verdict header and summary table, got prefix:\n%s", report[:min(len(report), 400)])
+	}
+	if !strings.Contains(report, "truncated to stay within") {
+		t.Fatalf("expected explicit truncation marker in bounded report")
+	}
+}
