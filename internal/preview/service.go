@@ -23,9 +23,11 @@ const (
 	// URLPathPrefix is the HTTP route prefix mounted for ephemeral preview links.
 	URLPathPrefix = "/preview/"
 
-	defaultTTL                = 30 * time.Minute
-	defaultMaxTTL             = 2 * time.Hour
-	defaultMaxFileBytes       = 50 * 1024 * 1024
+	defaultTTL          = 30 * time.Minute
+	defaultMaxTTL       = 2 * time.Hour
+	defaultMaxFileBytes = 50 * 1024 * 1024
+	//Why: Intentionally fixed default (8) in v0.5.4 release gate to bound peak read memory
+	// without expanding PreviewConfig schema during final audit.
 	defaultMaxConcurrentReads = 8
 )
 

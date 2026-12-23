@@ -462,17 +462,38 @@ func TestHTTPHandlerReturns503WhenReadSlotsSaturated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	// Saturate the single read slot.
+	gal, err := svc.CreateGallery(context.Background(), "g", []GalleryItemInput{
+		{Filename: "a.txt", Data: []byte("a")},
+	}, time.Minute, "c1")
+	if err != nil {
+		t.Fatalf("CreateGallery: %v", err)
+	}
+
+	handler := svc.HTTPHandler()
+	// Sequential requests exceeding MaxConcurrentReads (1) must succeed, proving slot release.
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, res.URL, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("sequential request %d expected 200 OK, got %d", i+1, rec.Code)
+		}
+	}
+
+	// Saturate the single read slot: both single artifact and gallery reads must fail fast with 503.
 	svc.readSlots <- struct{}{}
 	defer func() { <-svc.readSlots }()
 
-	req := httptest.NewRequest(http.MethodGet, res.URL, nil)
-	rec := httptest.NewRecorder()
-	svc.HTTPHandler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 when saturated, got %d", rec.Code)
-	}
-	if rec.Header().Get("Retry-After") != "1" {
-		t.Fatalf("expected Retry-After: 1, got %q", rec.Header().Get("Retry-After"))
+	for name, targetURL := range map[string]string{
+		"artifact": res.URL,
+		"gallery":  gal.URL,
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, targetURL, nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s expected 503 when saturated, got %d", name, rec.Code)
+		}
+		if rec.Header().Get("Retry-After") != "1" {
+			t.Fatalf("%s expected Retry-After: 1, got %q", name, rec.Header().Get("Retry-After"))
+		}
 	}
 }
