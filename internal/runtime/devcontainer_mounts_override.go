@@ -176,7 +176,7 @@ func rebaseMountString(spec, workspaceFolder string) (string, bool, error) {
 func rebaseCommaMountSpec(spec, workspaceFolder string) (string, bool, error) {
 	fields, parts, err := parseCommaFields(spec)
 	if err != nil {
-		return spec, false, nil
+		return spec, false, err
 	}
 	mountType := strings.ToLower(strings.TrimSpace(fields["type"]))
 	source := strings.TrimSpace(fields["source"])

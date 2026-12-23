@@ -191,8 +191,12 @@ func (e *DevContainerExecutor) Stop(ctx context.Context, workspaceFolder string)
 }
 
 func (e *DevContainerExecutor) evictTracked(workspaceFolder string) {
+	key := normalizeRepoKey(workspaceFolder)
+	if key == "" {
+		return
+	}
 	e.mu.Lock()
-	delete(e.lastUsed, workspaceFolder)
+	delete(e.lastUsed, key)
 	e.mu.Unlock()
 }
 

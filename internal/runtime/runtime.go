@@ -172,15 +172,16 @@ func (e *DevContainerExecutor) Mode() Mode {
 }
 
 func (e *DevContainerExecutor) workspaceLock(folder string) *sync.Mutex {
+	key := normalizeRepoKey(folder)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.wsLocks == nil {
 		e.wsLocks = make(map[string]*sync.Mutex)
 	}
-	lk, ok := e.wsLocks[folder]
+	lk, ok := e.wsLocks[key]
 	if !ok {
 		lk = &sync.Mutex{}
-		e.wsLocks[folder] = lk
+		e.wsLocks[key] = lk
 	}
 	return lk
 }
@@ -192,16 +193,19 @@ func (e *DevContainerExecutor) buildDevContainerUpArgs(workspaceFolder string, r
 		args = append(args, "--remove-existing-container")
 	}
 	cleanup := noop
-	if hasDevContainerConfig(workspaceFolder) {
-		//Why: Always serialize the single validated config snapshot into a private temp file
-		// and pass --override-config (even when no ${localEnv:...} expansion occurred) so
-		// repo code in a running container cannot rewrite .devcontainer/devcontainer.json
-		// between validation and `devcontainer up`/`rebuild`.
-		lookupEnv := envSliceLookup(e.sanitizeEnv(os.Environ()))
-		cfg, _, err := resolveDevContainerConfig(workspaceFolder, lookupEnv)
-		if err != nil {
+	//Why: Perform a single load-to-snapshot via resolveDevContainerConfig instead of a
+	// separate preflight os.Stat so a config created mid-flight can never run unpinned.
+	// Always pass --override-config whenever a config is loaded.
+	lookupEnv := envSliceLookup(e.sanitizeEnv(os.Environ()))
+	cfg, _, err := resolveDevContainerConfig(workspaceFolder, lookupEnv)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
 			return nil, noop, err
 		}
+		if vErr := e.validateConfig(workspaceFolder); vErr != nil {
+			return nil, noop, vErr
+		}
+	} else {
 		data, err := json.Marshal(cfg)
 		if err != nil {
 			return nil, noop, fmt.Errorf("marshal resolved devcontainer config: %w", err)
@@ -222,8 +226,6 @@ func (e *DevContainerExecutor) buildDevContainerUpArgs(workspaceFolder string, r
 		}
 		args = append(args, "--override-config", overridePath)
 		cleanup = func() { _ = os.Remove(overridePath) }
-	} else if err := e.validateConfig(workspaceFolder); err != nil {
-		return nil, noop, err
 	}
 	args = append(args, "--workspace-folder", workspaceFolder)
 	return args, cleanup, nil
@@ -643,6 +645,9 @@ func (r *Router) rememberDevContainerRepo(repoRoot string) {
 		return
 	}
 	r.mu.Lock()
+	//Why: Remove any prior direct-mode entry when a DevContainer is explicitly tracked/started
+	// so subsequent ResolveChecked calls do not reject it as a silent upgrade.
+	delete(r.knownDirectRepos, key)
 	r.knownDevContainerRepos[key] = struct{}{}
 	r.mu.Unlock()
 }

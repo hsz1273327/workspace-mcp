@@ -173,3 +173,44 @@ func TestStripJSONC_RejectsUnterminatedBlockCommentAndLeadingComma(t *testing.T)
 		}
 	}
 }
+
+func TestStop_EvictsNormalizedTrailingSlashKey(t *testing.T) {
+	e := NewDevContainerExecutor("devcontainer")
+	e.isRunningFn = func(context.Context, string) (bool, error) { return true, nil }
+	e.stopFn = func(context.Context, string) error { return nil }
+	ws := t.TempDir()
+	e.Touch(ws)
+	stopped, err := e.Stop(context.Background(), ws+string(os.PathSeparator))
+	if err != nil || !stopped {
+		t.Fatalf("Stop failed: stopped=%v err=%v", stopped, err)
+	}
+	if e.IsTracked(ws) {
+		t.Fatalf("expected Stop with trailing slash to evict normalized key %q", ws)
+	}
+}
+
+func TestRouter_MarkDevContainerTrackedClearsKnownDirectRepo(t *testing.T) {
+	ws := t.TempDir()
+	r := NewRouter(ModeAuto, nil, "devcontainer")
+	if exec, err := r.ResolveChecked("github.com/org/repo", ws); err != nil || exec.Mode() != ModeDirect {
+		t.Fatalf("expected initial direct resolve, got exec=%v err=%v", exec, err)
+	}
+	dcDir := filepath.Join(ws, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{"image":"debian:bookworm-slim"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.MarkDevContainerTracked(ws)
+	exec, err := r.ResolveChecked("github.com/org/repo", ws)
+	if err != nil || exec.Mode() != ModeDevContainer {
+		t.Fatalf("expected explicit MarkDevContainerTracked to allow DevContainer resolve, got exec=%v err=%v", exec, err)
+	}
+}
+
+func TestRebaseCommaMountSpec_PropagatesParseError(t *testing.T) {
+	if _, _, err := rebaseCommaMountSpec(`type=bind,source="unterminated,target=/mnt`, t.TempDir()); err == nil {
+		t.Fatalf("expected rebaseCommaMountSpec to propagate CSV parse error")
+	}
+}
