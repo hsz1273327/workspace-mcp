@@ -80,6 +80,31 @@ func OpenSafeOSRoot(dir string) (*os.Root, error) {
 	return root, nil
 }
 
+// SafeRootFromOSRoot derives a SafeRoot pinned to the exact same directory inode as
+// an already-opened *os.Root without reopening by path string.
+//
+// Why: Reopening a path string for a second handle (e.g. ApplyPatch needing both *os.Root
+// and *SafeRoot) introduces an ancestor/leaf symlink-swap TOCTOU window between opens.
+func SafeRootFromOSRoot(root *os.Root, label string) (*SafeRoot, error) {
+	if root == nil {
+		return nil, fmt.Errorf("safefs: nil os.Root")
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, fmt.Errorf("safefs: open pinned root %q: %w", label, err)
+	}
+	defer func() { _ = dirFile.Close() }()
+
+	dupFD, err := unix.FcntlInt(dirFile.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("safefs: dup pinned root fd for %q: %w", label, err)
+	}
+	return &SafeRoot{
+		dirfd:    dupFD,
+		rootPath: filepath.Clean(label),
+	}, nil
+}
+
 // Close releases the pinned directory file descriptor. Safe to call multiple times.
 func (r *SafeRoot) Close() error {
 	if r == nil {

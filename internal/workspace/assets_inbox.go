@@ -255,8 +255,9 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 	relParentDir := filepath.Dir(relDestCheck)
 	destBaseName := filepath.Base(relDestCheck)
 
-	//Why: Pin repoRoot via OpenSafeOSRoot (O_NOFOLLOW + inode verification) to close symlink-swap TOCTOU.
-	destRoot, err := security.OpenSafeOSRoot(repoRoot)
+	//Why: Pin repoRoot by descending from the trusted workspace root segment-by-segment
+	// so an ancestor symlink swap on <root>/<host>/<owner> cannot escape workspace confinement.
+	destRoot, err := security.OpenSafeOSRootUnderBase(s.guard.Root(), repoRoot)
 	if err != nil {
 		return nil, fmt.Errorf("open repository root for %q: %w", dest, err)
 	}

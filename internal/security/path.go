@@ -498,12 +498,18 @@ func (g *PathGuard) Open(target string) (*os.File, string, error) {
 			return nil, "", fmt.Errorf("path %q accesses protected .git metadata", target)
 		}
 	}
-	//Why: Delegate to SafeRoot/OpenReadOnlyInRoot (O_NONBLOCK + fd-pinned openat2/stepwise
-	// O_NOFOLLOW on Unix, NtCreateFile FILE_OPEN_REPARSE_POINT on Windows) so ReadFileContext
-	// and ReadFileBytes cannot hang on a concurrently swapped FIFO or traverse a swapped symlink.
-	safeRoot, err := OpenSafeRoot(baseRoot)
+	//Why: Walk from the trusted workspace root g.root segment-by-segment before deriving
+	// SafeRoot from the same pinned fd so an ancestor symlink swap on <root>/<host>/<owner>
+	// cannot escape workspace confinement.
+	pinnedBase, err := OpenSafeOSRootUnderBase(g.root, baseRoot)
 	if err != nil {
 		return nil, "", fmt.Errorf("open confined root for %q: %w", target, err)
+	}
+	defer func() { _ = pinnedBase.Close() }()
+
+	safeRoot, err := SafeRootFromOSRoot(pinnedBase, baseRoot)
+	if err != nil {
+		return nil, "", fmt.Errorf("derive safe root for %q: %w", target, err)
 	}
 	defer func() { _ = safeRoot.Close() }()
 

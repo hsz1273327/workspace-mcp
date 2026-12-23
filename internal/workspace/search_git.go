@@ -264,22 +264,36 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	gitArgs = append(gitArgs, "-C", workDir, "status", "--porcelain=v2", "--branch")
 
 	const maxGitStatusBytes = 4 * 1024 * 1024
-	var outBuf boundedBuffer
-	outBuf.limit = maxGitStatusBytes
+	const maxGitStderrBytes = 64 * 1024
+	var stdoutBuf boundedBuffer
+	stdoutBuf.limit = maxGitStatusBytes
+	var stderrBuf boundedBuffer
+	stderrBuf.limit = maxGitStderrBytes
 
 	cmd := exec.CommandContext(cmdCtx, "git", gitArgs...)
 	//Why: Use a minimal allowlisted environment plus SafeGitEnvPairs so read-only git status
 	// never exposes ambient control-plane secret environment variables to git subprocesses.
 	cmd.Env = safeGitStatusEnv()
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	//Why: Keep stdout and stderr separate so git warnings on stderr never corrupt porcelain v2
+	// entry parsing or flip Clean to false.
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
 	if beforeGitStatusExecHook != nil {
 		beforeGitStatusExecHook()
 	}
 	err = procutil.RunWithContext(cmdCtx, cmd)
-	out := outBuf.Bytes()
+	out := stdoutBuf.Bytes()
 	if err != nil {
-		return nil, fmt.Errorf("git status failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		detail := strings.TrimSpace(string(stderrBuf.Bytes()))
+		if detail == "" {
+			detail = strings.TrimSpace(string(out))
+		}
+		return nil, fmt.Errorf("git status failed: %w (%s)", err, detail)
+	}
+	//Why: Fail loudly on truncated stdout rather than returning a silently cut-off porcelain
+	// status that could miss dirty files.
+	if stdoutBuf.truncated {
+		return nil, fmt.Errorf("git status output exceeded %d byte limit", maxGitStatusBytes)
 	}
 	//Why: Re-verify the directory handle after git completes so any concurrent symlink swap
 	// between pinning and git -C execution cannot leak status from an external repository.

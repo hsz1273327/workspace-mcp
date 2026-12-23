@@ -349,6 +349,19 @@ func (s *Service) shouldSkipListDirRoot(resolved string, includeHidden bool) boo
 	if s.guard.IsReservedPath(resolved) {
 		return true
 	}
+	//Why: Always reject .git metadata segments at any depth relative to the workspace root,
+	// including when ProjectID(resolved) == "" (e.g. <workspace>/.git or <workspace>/<host>/.git).
+	if relFromRoot, relErr := filepath.Rel(s.guard.Root(), resolved); relErr == nil && relFromRoot != "." && relFromRoot != "" {
+		project := s.guard.ProjectID(resolved)
+		for _, seg := range strings.Split(filepath.ToSlash(relFromRoot), "/") {
+			if strings.EqualFold(security.NormalizePathSegment(seg), ".git") {
+				return true
+			}
+			if project == "" && (isSkippedRepoDirName(seg) || (!includeHidden && strings.HasPrefix(seg, "."))) {
+				return true
+			}
+		}
+	}
 	project := s.guard.ProjectID(resolved)
 	if project == "" {
 		return false

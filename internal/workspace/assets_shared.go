@@ -282,8 +282,9 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	if mkErr := os.MkdirAll(outboxGuard.Root(), 0o755); mkErr != nil {
 		return nil, fmt.Errorf("ensure outbox root directory: %w", mkErr)
 	}
-	//Why: Pin outbox root via OpenSafeOSRoot (O_NOFOLLOW + inode verification) to close symlink-swap TOCTOU.
-	destRoot, err := security.OpenSafeOSRoot(outboxGuard.Root())
+	//Why: Pin outbox root by descending from the filesystem/volume root segment-by-segment
+	// so an ancestor symlink swap above outboxDir cannot escape outbox confinement.
+	destRoot, err := security.OpenSafeOSRootUnderFSRoot(outboxGuard.Root())
 	if err != nil {
 		return nil, fmt.Errorf("open outbox root for %q: %w", dest, err)
 	}
