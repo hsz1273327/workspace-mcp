@@ -697,7 +697,7 @@ sleep 5
 }
 
 func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
-	setupMultiModuleRepo := func(t *testing.T, script string) (Dependencies, string, *subagent.PreparedReview, []subagent.ReviewShard, subagent.ReviewPrepareOptions) {
+	setupMultiModuleRepo := func(t *testing.T, script string) (Dependencies, string, *subagent.PreparedReview, subagent.ReviewPrepareOptions) {
 		t.Helper()
 		deps, _ := setupReviewTestDeps(t, false)
 		repoRoot := filepath.Join(deps.Config.Workspace.Root, "github.com", "acme", "demo")
@@ -750,24 +750,14 @@ func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PrepareReview: %v", err)
 		}
-		files, err := deps.Subagent.CollectReviewTargetFiles(context.Background(), base, prepOpts)
-		if err != nil {
-			base.Cleanup()
-			t.Fatalf("CollectReviewTargetFiles: %v", err)
-		}
-		shards := subagent.PlanReviewShards(files)
-		if len(shards) < 2 {
-			base.Cleanup()
-			t.Fatalf("expected >=2 shards, got %+v", shards)
-		}
-		return deps, repoRoot, base, shards, prepOpts
+		return deps, repoRoot, base, prepOpts
 	}
 
 	t.Run("all_shards_approve_and_release", func(t *testing.T) {
 		script := "#!/bin/sh\ncat >/dev/null\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"**Verdict**: `APPROVE`\"}],\"stopReason\":\"stop\"}}\\n'\n"
-		deps, _, base, shards, prepOpts := setupMultiModuleRepo(t, script)
+		deps, _, base, prepOpts := setupMultiModuleRepo(t, script)
 		var released bool
-		info, err := startSerialShardedReview(deps, base, prepOpts, shards, func() { released = true }, "serial approve", "", "", 10*time.Second)
+		info, err := startSerialShardedReview(deps, base, prepOpts, func() { released = true }, "serial approve", "", "", 10*time.Second)
 		if err != nil {
 			base.Cleanup()
 			t.Fatalf("startSerialShardedReview: %v", err)
@@ -792,9 +782,9 @@ func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
 
 	t.Run("shard_failure_marks_incomplete_task_failed", func(t *testing.T) {
 		script := "#!/bin/sh\ncat >/dev/null\necho 'boom' >&2\nexit 2\n"
-		deps, _, base, shards, prepOpts := setupMultiModuleRepo(t, script)
+		deps, _, base, prepOpts := setupMultiModuleRepo(t, script)
 		var released bool
-		info, err := startSerialShardedReview(deps, base, prepOpts, shards, func() { released = true }, "serial fail", "", "", 10*time.Second)
+		info, err := startSerialShardedReview(deps, base, prepOpts, func() { released = true }, "serial fail", "", "", 10*time.Second)
 		if err != nil {
 			base.Cleanup()
 			t.Fatalf("startSerialShardedReview: %v", err)
@@ -813,9 +803,9 @@ func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
 
 	t.Run("mixed_request_changes_and_failed_shard_still_fails_task", func(t *testing.T) {
 		script := "#!/bin/sh\npayload=$(cat)\nif printf '%s' \"$payload\" | grep -q 'module=pkg/alpha'; then\n  printf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"**Verdict**: `REQUEST_CHANGES`\"}],\"stopReason\":\"stop\"}}\\n'\n  exit 0\nfi\necho 'boom' >&2\nexit 2\n"
-		deps, _, base, shards, prepOpts := setupMultiModuleRepo(t, script)
+		deps, _, base, prepOpts := setupMultiModuleRepo(t, script)
 		var released bool
-		info, err := startSerialShardedReview(deps, base, prepOpts, shards, func() { released = true }, "serial mixed", "", "", 10*time.Second)
+		info, err := startSerialShardedReview(deps, base, prepOpts, func() { released = true }, "serial mixed", "", "", 10*time.Second)
 		if err != nil {
 			base.Cleanup()
 			t.Fatalf("startSerialShardedReview: %v", err)
@@ -834,9 +824,9 @@ func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
 
 	t.Run("explicit_incomplete_verdict_exits_0_still_fails_task", func(t *testing.T) {
 		script := "#!/bin/sh\npayload=$(cat)\nif printf '%s' \"$payload\" | grep -q 'module=pkg/alpha'; then\n  printf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"**Verdict**: `APPROVE`\"}],\"stopReason\":\"stop\"}}\\n'\nelse\n  printf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"**Verdict**: `INCOMPLETE` — cannot approve\"}],\"stopReason\":\"stop\"}}\\n'\nfi\n"
-		deps, _, base, shards, prepOpts := setupMultiModuleRepo(t, script)
+		deps, _, base, prepOpts := setupMultiModuleRepo(t, script)
 		var released bool
-		info, err := startSerialShardedReview(deps, base, prepOpts, shards, func() { released = true }, "serial explicit incomplete", "", "", 10*time.Second)
+		info, err := startSerialShardedReview(deps, base, prepOpts, func() { released = true }, "serial explicit incomplete", "", "", 10*time.Second)
 		if err != nil {
 			base.Cleanup()
 			t.Fatalf("startSerialShardedReview: %v", err)
@@ -855,11 +845,11 @@ func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
 
 	t.Run("per_shard_timeout_budget_allows_multi_shard_completion", func(t *testing.T) {
 		script := "#!/bin/sh\ncat >/dev/null\nsleep 0.15\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"**Verdict**: `APPROVE`\"}],\"stopReason\":\"stop\"}}\\n'\n"
-		deps, _, base, shards, prepOpts := setupMultiModuleRepo(t, script)
+		deps, _, base, prepOpts := setupMultiModuleRepo(t, script)
 		var released bool
 		// Two shards sleeping 150ms each (~300ms total) exceed a single 250ms budget,
 		// verifying timeout is applied per shard while the outer task deadline scales by len(shards).
-		info, err := startSerialShardedReview(deps, base, prepOpts, shards, func() { released = true }, "serial per-shard budget", "", "", 250*time.Millisecond)
+		info, err := startSerialShardedReview(deps, base, prepOpts, func() { released = true }, "serial per-shard budget", "", "", 250*time.Millisecond)
 		if err != nil {
 			base.Cleanup()
 			t.Fatalf("startSerialShardedReview: %v", err)
@@ -928,13 +918,13 @@ func TestReviewCodeMCPTool_SerialModulesEndToEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(singleRes.Content[0].(*sdkmcp.TextContent).Text), &singlePayload); err != nil {
 		t.Fatalf("unmarshal single payload: %v", err)
 	}
-	if sc, _ := singlePayload["shard_count"].(float64); sc != 1 {
-		t.Fatalf("expected single-shard fallback shard_count=1, got %+v", singlePayload)
+	if sm, _ := singlePayload["serial_modules"].(bool); !sm {
+		t.Fatalf("expected serial_modules=true, got %+v", singlePayload)
 	}
 	singleTaskID, _ := singlePayload["task_id"].(string)
 	waitSingle, err := deps.Tasks.WaitBG(ctx, singleTaskID, 0, 16384, 15*time.Second)
-	if err != nil || waitSingle.Task.Status != task.BGStatusCompleted || strings.Contains(waitSingle.Task.Command, "[serial ") {
-		t.Fatalf("expected single-shard fallback to standard background review, err=%v res=%+v", err, waitSingle)
+	if err != nil || waitSingle.Task.Status != task.BGStatusCompleted || strings.Contains(waitSingle.Output, "Shard 1/") {
+		t.Fatalf("expected single-shard fallback to run single review without multi-shard report, err=%v res=%+v", err, waitSingle)
 	}
 
 	// Add two distinct modules so serial_modules=true fans out into >=2 shards.
@@ -971,9 +961,7 @@ func TestReviewCodeMCPTool_SerialModulesEndToEnd(t *testing.T) {
 	if sm, _ := multiPayload["serial_modules"].(bool); !sm {
 		t.Fatalf("expected serial_modules=true, got %+v", multiPayload)
 	}
-	if sc, _ := multiPayload["shard_count"].(float64); sc < 2 {
-		t.Fatalf("expected shard_count>=2, got %+v", multiPayload)
-	}
+
 	multiTaskID, _ := multiPayload["task_id"].(string)
 	waitRes, err := deps.Tasks.WaitBG(ctx, multiTaskID, 0, 16384, 15*time.Second)
 	if err != nil || waitRes.Task.Status != task.BGStatusCompleted || waitRes.Task.ExitCode != 0 {
@@ -981,5 +969,101 @@ func TestReviewCodeMCPTool_SerialModulesEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(waitRes.Output, "**Verdict**: `APPROVE`") || !strings.Contains(waitRes.Output, "Shard 1/") {
 		t.Fatalf("expected aggregated APPROVE report, got:\n%s", waitRes.Output)
+	}
+}
+
+func TestReviewCodeMCPTool_SerialModulesDiffIsolatedWorktreeAndExcludePaths(t *testing.T) {
+	deps, wsRoot := setupReviewTestDeps(t, false)
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	write := func(rel, content string) {
+		full := filepath.Join(repoRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runGit("branch", "-M", "main")
+	runGit("checkout", "-b", "feature/sharded-diff")
+	write("pkg/alpha/a.go", "package alpha\nfunc A() int { return 1 }\n")
+	write("pkg/beta/b.go", "package beta\nfunc B() int { return 2 }\n")
+	write("vendor/skip/skip.go", "package skip\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "add alpha beta and vendor")
+	runGit("checkout", "main")
+
+	srv, err := NewServer(deps)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t1, t2 := sdkmcp.NewInMemoryTransports()
+	ctx := context.Background()
+	srvSess, err := srv.Connect(ctx, t1, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = srvSess.Close() }()
+	cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-serial-diff", Version: "1.0"}, nil)
+	cliSess, err := cli.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = cliSess.Close() }()
+
+	res, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: security.ToolReviewCode,
+		Arguments: map[string]any{
+			"project":        "github.com/acme/demo",
+			"mode":           "diff",
+			"base_ref":       "main",
+			"head_ref":       "feature/sharded-diff",
+			"exclude_paths":  []string{"vendor/"},
+			"serial_modules": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(diff isolated serial_modules): %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(res.Content[0].(*sdkmcp.TextContent).Text), &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if sm, _ := payload["serial_modules"].(bool); !sm {
+		t.Fatalf("expected serial_modules=true, got %+v", payload)
+	}
+	if iso, _ := payload["isolated"].(bool); !iso {
+		t.Fatalf("expected isolated=true when head_ref is set, got %+v", payload)
+	}
+	taskID, _ := payload["task_id"].(string)
+	waitRes, err := deps.Tasks.WaitBG(ctx, taskID, 0, 16384, 15*time.Second)
+	if err != nil || waitRes.Task.Status != task.BGStatusCompleted || waitRes.Task.ExitCode != 0 {
+		t.Fatalf("isolated diff sharded review failed: err=%v res=%+v", err, waitRes)
+	}
+	if !strings.Contains(waitRes.Output, "pkg/alpha") || !strings.Contains(waitRes.Output, "pkg/beta") {
+		t.Fatalf("expected pkg/alpha and pkg/beta shards in report, got:\n%s", waitRes.Output)
+	}
+	if strings.Contains(waitRes.Output, "vendor/skip") {
+		t.Fatalf("expected vendor/ excluded from sharded diff report, got:\n%s", waitRes.Output)
+	}
+	// Verify isolated worktree was cleaned up on completion.
+	if waitRes.Task.WorkDir != "" && waitRes.Task.WorkDir != repoRoot {
+		if _, statErr := os.Stat(waitRes.Task.WorkDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected isolated review worktree %q to be removed after completion, statErr=%v", waitRes.Task.WorkDir, statErr)
+		}
 	}
 }

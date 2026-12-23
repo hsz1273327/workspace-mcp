@@ -8,8 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -246,25 +246,14 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			downgradeToRead()
 		}
 		var (
-			bgInfo     *task.BGTaskInfo
-			bgErr      error
-			shardCount int
+			bgInfo *task.BGTaskInfo
+			bgErr  error
 		)
 		if input.SerialModules {
-			collectCtx, cancelCollect := context.WithTimeout(ctx, 60*time.Second)
-			files, listErr := deps.Subagent.CollectReviewTargetFiles(collectCtx, prepReview, prepOpts)
-			cancelCollect()
-			if listErr != nil {
-				prepReview.Cleanup()
-				return nil, nil, listErr
-			}
-			shards := subagent.PlanReviewShards(files)
-			shardCount = len(shards)
-			if shardCount > 1 {
-				bgInfo, bgErr = startSerialShardedReview(deps, prepReview, prepOpts, shards, releaseAll, title, input.Model, input.Provider, timeout)
-			} else {
-				bgInfo, bgErr = startBackgroundReview(deps, prepReview, releaseAll, title, input.Model, input.Provider, timeout)
-			}
+			//Why: Run target-file discovery and shard planning inside the async in-process
+			// background task so review_code always returns task_id immediately without
+			// blocking the MCP request on git inventory calls.
+			bgInfo, bgErr = startSerialShardedReview(deps, prepReview, prepOpts, releaseAll, title, input.Model, input.Provider, timeout)
 		} else {
 			bgInfo, bgErr = startBackgroundReview(deps, prepReview, releaseAll, title, input.Model, input.Provider, timeout)
 		}
@@ -291,7 +280,6 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}
 		if input.SerialModules {
 			resp["serial_modules"] = true
-			resp["shard_count"] = shardCount
 		}
 		if title != "" {
 			resp["title"] = title
@@ -374,7 +362,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 	})
 }
 
-//Why: serial_modules runs one isolated pi process per shard; treat timeout as the
+// Why: serial_modules runs one isolated pi process per shard; treat timeout as the
 // per-shard budget and scale the outer in-process task deadline by shard count
 // (StartInProcessBG clamps the total to execution.max_bg_timeout, default 4h).
 func serialShardedTotalTimeout(perShard time.Duration, shardCount int) time.Duration {
@@ -391,12 +379,11 @@ func startSerialShardedReview(
 	deps Dependencies,
 	base *subagent.PreparedReview,
 	prepOpts subagent.ReviewPrepareOptions,
-	shards []subagent.ReviewShard,
 	onRelease func(),
 	title, model, provider string,
 	timeout time.Duration,
 ) (*task.BGTaskInfo, error) {
-	label := fmt.Sprintf("%s [serial %d shards]", formatBackgroundReviewLabel(base, title), len(shards))
+	label := fmt.Sprintf("%s [serial_modules]", formatBackgroundReviewLabel(base, title))
 	return deps.Tasks.StartInProcessBG(task.InProcessBGOptions{
 		IDPrefix:             "rev",
 		Project:              base.Project,
@@ -405,9 +392,12 @@ func startSerialShardedReview(
 		CommandLabel:         label,
 		ReadOnly:             base.Isolated,
 		AllowDuringRepoWrite: !base.Isolated,
-		Timeout:              serialShardedTotalTimeout(timeout, len(shards)),
-		Redact:               deps.Subagent.RedactSecrets,
-		RedactMaxLen:         deps.Subagent.RedactMaxLen(),
+		//Why: Shard count is discovered asynchronously inside Run; clamp outer task
+		// lifetime to execution.max_bg_timeout here and enforce per-shard and scaled
+		// serial deadlines inside Run once shards are known.
+		Timeout:      time.Duration(math.MaxInt64),
+		Redact:       deps.Subagent.RedactSecrets,
+		RedactMaxLen: deps.Subagent.RedactMaxLen(),
 		FormatSummary: func(raw []byte) string {
 			//Why: Serial sharded reviews write an already-formatted markdown report
 			// (not raw pi JSONL); return the redacted report directly instead of
@@ -415,9 +405,57 @@ func startSerialShardedReview(
 			return strings.TrimSpace(string(raw))
 		},
 		Run: func(taskCtx context.Context, out io.Writer) (int, error) {
+			collectCtx, cancelCollect := context.WithTimeout(taskCtx, 60*time.Second)
+			files, listErr := deps.Subagent.CollectReviewTargetFiles(collectCtx, base, prepOpts)
+			cancelCollect()
+			if listErr != nil {
+				_, _ = fmt.Fprintf(out, "Sharded review failed during target file discovery: %v\n", listErr)
+				return 1, listErr
+			}
+			shards := subagent.PlanReviewShards(files)
+			if len(shards) <= 1 {
+				//Why: Single-module or empty shard plans run once with the prepared review
+				// directly under the single-review timeout budget.
+				res, runErr := deps.Subagent.RunReview(taskCtx, base, model, provider, timeout)
+				if runErr != nil {
+					_, _ = fmt.Fprintf(out, "Review failed: %v\n", runErr)
+					return 1, runErr
+				}
+				body := strings.TrimSpace(res.FinalText)
+				if body == "" && strings.TrimSpace(res.ErrorMessage) != "" {
+					body = strings.TrimSpace(res.ErrorMessage)
+				}
+				if body != "" {
+					if _, err := io.WriteString(out, body+"\n"); err != nil {
+						return 1, err
+					}
+				}
+				if res.TimedOut {
+					return 1, context.DeadlineExceeded
+				}
+				if res.ExitCode != 0 || res.StopReason == "error" {
+					code := res.ExitCode
+					if code == 0 {
+						code = 1
+					}
+					msg := strings.TrimSpace(res.ErrorMessage)
+					if msg == "" {
+						msg = "review failed"
+					}
+					return code, errors.New(msg)
+				}
+				return 0, nil
+			}
+
+			serialCtx := taskCtx
+			var cancelSerial context.CancelFunc
+			if totalBudget := serialShardedTotalTimeout(timeout, len(shards)); totalBudget > 0 {
+				serialCtx, cancelSerial = context.WithTimeout(taskCtx, totalBudget)
+				defer cancelSerial()
+			}
 			outcomes := make([]subagent.ReviewShardOutcome, 0, len(shards))
 			for _, shard := range shards {
-				if err := taskCtx.Err(); err != nil {
+				if err := serialCtx.Err(); err != nil {
 					outcomes = append(outcomes, subagent.ReviewShardOutcome{
 						Shard:        shard,
 						Status:       "cancelled",
@@ -427,14 +465,14 @@ func startSerialShardedReview(
 					})
 					continue
 				}
-				shardPrep := deps.Subagent.PrepareShardReview(taskCtx, base, shard, prepOpts)
+				shardPrep := deps.Subagent.PrepareShardReview(serialCtx, base, shard, prepOpts)
 				shardTimeout := timeout
-				if deadline, ok := taskCtx.Deadline(); ok {
+				if deadline, ok := serialCtx.Deadline(); ok {
 					if rem := time.Until(deadline); rem > 0 && (shardTimeout <= 0 || rem < shardTimeout) {
 						shardTimeout = rem
 					}
 				}
-				res, runErr := deps.Subagent.RunReview(taskCtx, shardPrep, model, provider, shardTimeout)
+				res, runErr := deps.Subagent.RunReview(serialCtx, shardPrep, model, provider, shardTimeout)
 				outcome := subagent.ReviewShardOutcome{Shard: shard, Verdict: "UNKNOWN"}
 				if runErr != nil {
 					outcome.Status = "failed"
@@ -465,7 +503,7 @@ func startSerialShardedReview(
 				return 1, err
 			}
 			if verdict == "INCOMPLETE" || subagent.HasIncompleteReviewShards(outcomes) {
-				if err := taskCtx.Err(); err != nil {
+				if err := serialCtx.Err(); err != nil {
 					return 1, err
 				}
 				return 1, errors.New("sharded review incomplete")

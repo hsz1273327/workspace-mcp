@@ -103,6 +103,7 @@ type Engine struct {
 	diffReviewPrompt        string
 	fullReviewPrompt        string
 	reviewGitMaxOutputBytes int // optional per-engine override for tests; defaults to defaultReviewGitMaxOutputBytes
+	shardPathspecArgvBytes  int // optional per-engine override for tests; defaults to defaultShardPathspecArgvBytes
 
 	runSeq atomic.Uint64
 

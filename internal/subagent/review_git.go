@@ -56,7 +56,7 @@ func (e *Engine) runGitDiffRange(ctx context.Context, workDir string, gitHelper 
 	return out, err
 }
 
-//Why: Sharded review file discovery must fail closed on output truncation rather
+// Why: Sharded review file discovery must fail closed on output truncation rather
 // than silently dropping files from the shard inventory.
 func (e *Engine) runGitDiffRangeStrict(ctx context.Context, workDir string, gitHelper GitCommandHelper, rangeSpec string, extraFlags, paths []string) (string, error) {
 	buildArgs := func(r string) []string {
@@ -338,7 +338,7 @@ func (e *Engine) runGit(ctx context.Context, dir string, gitHelper GitCommandHel
 	return out, err
 }
 
-//Why: File-inventory commands (e.g. ls-files -z, diff --name-only -z) feed shard
+// Why: File-inventory commands (e.g. ls-files -z, diff --name-only -z) feed shard
 // planning directly; silently truncating mid-list would yield an incomplete review.
 func (e *Engine) runGitStrict(ctx context.Context, dir string, gitHelper GitCommandHelper, args ...string) (string, error) {
 	out, truncated, err := e.runGitOutput(ctx, dir, gitHelper, args...)

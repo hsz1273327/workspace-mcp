@@ -465,3 +465,127 @@ func TestFormatBoundedShardFileList_StrictMaxBytesAcrossDigitBoundary(t *testing
 		}
 	}
 }
+
+func initReviewShardTestRepo(t *testing.T, files map[string]string) (string, *Engine) {
+	t.Helper()
+	wsRoot := t.TempDir()
+	repo := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	run("init", "-b", "main")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test")
+	for rel, content := range files {
+		full := filepath.Join(repo, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("add", ".")
+	run("commit", "-m", "init")
+	eng, err := NewEngine(config.SubagentConfig{Enabled: true, ReviewEnabled: true, Runtime: "direct"}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	return repo, eng
+}
+
+func TestChunkLiteralShardPathspecs_AndMultiChunkDiffPatch(t *testing.T) {
+	files := []string{"pkg/mod/a.go", "pkg/mod/b.go", "pkg/mod/c.go"}
+	chunks := chunkLiteralShardPathspecs(files, []string{"vendor/"}, 45)
+	if len(chunks) < 2 {
+		t.Fatalf("expected multiple argv-bounded chunks, got %v", chunks)
+	}
+	seen := make(map[string]bool)
+	for _, ch := range chunks {
+		hasExclude := false
+		for _, s := range ch {
+			if s == ":(exclude)vendor/" {
+				hasExclude = true
+			} else if strings.HasPrefix(s, ":(literal)") {
+				seen[strings.TrimPrefix(s, ":(literal)")] = true
+			}
+		}
+		if !hasExclude {
+			t.Fatalf("expected every chunk to preserve :(exclude)vendor/, got %v", ch)
+		}
+	}
+	for _, f := range files {
+		if !seen[f] {
+			t.Fatalf("missing file %q across chunks %v", f, chunks)
+		}
+	}
+
+	repoDir, eng := initReviewShardTestRepo(t, map[string]string{
+		"pkg/mod/a.go": "package mod\nfunc A() {}\n",
+		"pkg/mod/b.go": "package mod\nfunc B() {}\n",
+		"pkg/mod/c.go": "package mod\nfunc C() {}\n",
+	})
+	eng.shardPathspecArgvBytes = 40
+	for _, rel := range files {
+		full := filepath.Join(repoDir, rel)
+		if err := os.WriteFile(full, []byte("package mod\n// updated "+rel+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	diffOpts := ReviewPrepareOptions{Mode: string(ReviewModeDiff), Project: "github.com/acme/demo", RepoRoot: repoDir}
+	prep, err := eng.PrepareReview(ctx, diffOpts)
+	if err != nil {
+		t.Fatalf("PrepareReview: %v", err)
+	}
+	defer prep.Cleanup()
+
+	sp := eng.PrepareShardReview(ctx, prep, ReviewShard{Index: 1, Total: 1, Module: "pkg/mod", Files: files}, diffOpts)
+	for _, f := range files {
+		if !strings.Contains(sp.DiffPatch, f) {
+			t.Fatalf("expected chunked shard diff patch to include %q, got:\n%s", f, sp.DiffPatch)
+		}
+	}
+}
+
+func TestCollectReviewTargetFiles_ExcludePaths(t *testing.T) {
+	repoDir, eng := initReviewShardTestRepo(t, map[string]string{
+		"pkg/alpha/a.go":    "package alpha\n",
+		"pkg/beta/b.go":     "package beta\n",
+		"vendor/dep/dep.go": "package dep\n",
+	})
+	ctx := context.Background()
+	fullOpts := ReviewPrepareOptions{
+		Mode:         string(ReviewModeFull),
+		Project:      "github.com/acme/demo",
+		RepoRoot:     repoDir,
+		ExcludePaths: []string{"vendor/"},
+	}
+	prep, err := eng.PrepareReview(ctx, fullOpts)
+	if err != nil {
+		t.Fatalf("PrepareReview(full): %v", err)
+	}
+	defer prep.Cleanup()
+
+	files, err := eng.CollectReviewTargetFiles(ctx, prep, fullOpts)
+	if err != nil {
+		t.Fatalf("CollectReviewTargetFiles: %v", err)
+	}
+	for _, f := range files {
+		if strings.HasPrefix(f, "vendor/") {
+			t.Fatalf("expected vendor/ excluded from target files, got %v", files)
+		}
+	}
+	shards := PlanReviewShards(files)
+	if len(shards) != 2 {
+		t.Fatalf("expected 2 non-excluded shards (pkg/alpha, pkg/beta), got %+v", shards)
+	}
+}

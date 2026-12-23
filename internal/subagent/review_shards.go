@@ -3,6 +3,7 @@ package subagent
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"path"
 	"sort"
 	"strings"
@@ -32,7 +33,7 @@ type ReviewShardOutcome struct {
 
 // PlanReviewShards groups repo-relative file paths into deterministic, sorted
 // module-directory shards.
-//Why: Grouping by the first two directory segments (e.g. internal/subagent,
+// Why: Grouping by the first two directory segments (e.g. internal/subagent,
 // scripts/ui) keeps each pi review session within the 512 MiB memory ceiling.
 // When all files share a single bucket (e.g. a subtree-scoped review), we
 // automatically deepen by one segment so serial sharding still breaks up large modules.
@@ -231,12 +232,23 @@ func splitNULNonEmpty(raw string) []string {
 	return out
 }
 
-//Why: Discovered shard file names are literal repository paths; prefixing each with
+// Why: Discovered shard file names are literal repository paths; prefixing each with
 // :(literal) prevents git from interpreting glob chars (*?[) or leading :(...) magic
 // in filenames as pathspec expressions.
 // Do NOT delegate to buildGitReviewPathspecs(nil, excludePaths) because that helper
 // injects "." as a positive pathspec, and git OR-combines positive pathspecs (which
 // would match the entire repository minus exclusions instead of only this shard).
+// Why: Keep per-invocation git diff pathspec argv well under OS command-line limits
+// (notably Windows' ~32 KiB CreateProcess cap) so large shards never fail argv exec.
+const defaultShardPathspecArgvBytes = 16 * 1024
+
+func (e *Engine) maxShardPathspecArgvBytes() int {
+	if e != nil && e.shardPathspecArgvBytes > 0 {
+		return e.shardPathspecArgvBytes
+	}
+	return defaultShardPathspecArgvBytes
+}
+
 func buildLiteralShardPathspecs(files, excludePaths []string) []string {
 	specs := make([]string, 0, len(files)+len(excludePaths)+1)
 	for _, f := range files {
@@ -255,13 +267,98 @@ func buildLiteralShardPathspecs(files, excludePaths []string) []string {
 	return specs
 }
 
+// Why: Partition large shard file lists into argv-bounded pathspec batches so git diff
+// never exceeds OS argv limits while preserving :(literal) safety and :(exclude) rules.
+func chunkLiteralShardPathspecs(files, excludePaths []string, maxArgvBytes int) [][]string {
+	if maxArgvBytes <= 0 {
+		maxArgvBytes = defaultShardPathspecArgvBytes
+	}
+	cleanFiles := make([]string, 0, len(files))
+	for _, f := range files {
+		if f != "" {
+			cleanFiles = append(cleanFiles, f)
+		}
+	}
+	if len(cleanFiles) == 0 {
+		if len(excludePaths) == 0 {
+			return nil
+		}
+		return [][]string{buildLiteralShardPathspecs(nil, excludePaths)}
+	}
+	excludeBytes := 0
+	for _, ex := range excludePaths {
+		if ex != "" {
+			excludeBytes += len(":(exclude)") + len(ex) + 1
+		}
+	}
+	var chunks [][]string
+	batch := make([]string, 0, len(cleanFiles))
+	batchBytes := excludeBytes
+	for _, f := range cleanFiles {
+		entryBytes := len(":(literal)") + len(f) + 1
+		if len(batch) > 0 && batchBytes+entryBytes > maxArgvBytes {
+			chunks = append(chunks, buildLiteralShardPathspecs(batch, excludePaths))
+			batch = batch[:0]
+			batchBytes = excludeBytes
+		}
+		batch = append(batch, f)
+		batchBytes += entryBytes
+	}
+	if len(batch) > 0 {
+		chunks = append(chunks, buildLiteralShardPathspecs(batch, excludePaths))
+	}
+	return chunks
+}
+
+func (e *Engine) collectShardDiffPatch(ctx context.Context, workDir string, gitHelper GitCommandHelper, resolvedBase, resolvedHead string, isolated bool, files, excludePaths []string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	chunks := chunkLiteralShardPathspecs(files, excludePaths, e.maxShardPathspecArgvBytes())
+	if len(chunks) == 0 {
+		return ""
+	}
+	var (
+		parts     []string
+		usedBytes int
+		truncated bool
+	)
+	for idx, chunk := range chunks {
+		remaining := maxBytes - usedBytes
+		if remaining <= 0 {
+			truncated = true
+			break
+		}
+		chunkOut, err := e.collectDiffPatch(ctx, workDir, gitHelper, resolvedBase, resolvedHead, isolated, chunk, remaining)
+		if err != nil {
+			slog.Warn("sharded review diff patch chunk degraded", "chunk", idx+1, "total_chunks", len(chunks), "err", err)
+			parts = append(parts, fmt.Sprintf("(diff patch chunk %d/%d unavailable: %v; inspect changed files with read/grep)", idx+1, len(chunks), err))
+			continue
+		}
+		if strings.TrimSpace(chunkOut) == "" {
+			continue
+		}
+		parts = append(parts, chunkOut)
+		usedBytes += len(chunkOut) + 1
+	}
+	combined := strings.Join(parts, "\n")
+	if truncated || len(combined) > maxBytes {
+		marker := "\n... [diff patch truncated; use read/grep to inspect remaining hunks]"
+		if budget := maxBytes - len(marker); budget > 0 {
+			combined = truncateUTF8Bytes(combined, budget) + marker
+		} else {
+			combined = truncateUTF8Bytes(combined, maxBytes)
+		}
+	}
+	return combined
+}
+
 // PrepareShardReview builds a shard-scoped PreparedReview sharing base's checkout.
-//Why: In diff mode we keep the global compact --stat summary so moved/refactored
+// Why: In diff mode we keep the global compact --stat summary so moved/refactored
 // symbols in large-file splits are not misreported as missing, while scoping the
 // unified diff patch strictly to the shard's files.
 func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, shard ReviewShard, opts ReviewPrepareOptions) *PreparedReview {
 	useDiffScope := usesDiffReviewScope(base.Mode, base.BaseRef)
-	shardPathspecs := buildLiteralShardPathspecs(shard.Files, base.ExcludePaths)
 
 	var summary, diffPatch string
 	if !useDiffScope {
@@ -270,7 +367,7 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 	} else if len(shard.Files) > 0 {
 		summary = base.ChangeSummary
 		diffCtx, cancel := context.WithTimeout(ctx, diffPatchTimeout)
-		diffPatch = e.collectDiffPatchBestEffort(diffCtx, base.ReviewWorkDir, opts.Git, base.ResolvedBase, base.ResolvedHead, base.Isolated, shardPathspecs, e.reviewMaxDiffBytes())
+		diffPatch = e.collectShardDiffPatch(diffCtx, base.ReviewWorkDir, opts.Git, base.ResolvedBase, base.ResolvedHead, base.Isolated, shard.Files, base.ExcludePaths, e.reviewMaxDiffBytes())
 		cancel()
 	} else {
 		summary = base.ChangeSummary
@@ -325,7 +422,7 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 	}
 }
 
-//Why: Bound root-shard Restricted Paths to maxBytes without ever degrading to ".".
+// Why: Bound root-shard Restricted Paths to maxBytes without ever degrading to ".".
 func boundShardPromptPaths(files []string, maxBytes int) []string {
 	if maxBytes <= 0 || len(files) == 0 {
 		return files
@@ -346,7 +443,7 @@ func boundShardPromptPaths(files []string, maxBytes int) []string {
 	return out
 }
 
-//Why: Bound full-mode shard inventories strictly within maxBytes (accounting for the
+// Why: Bound full-mode shard inventories strictly within maxBytes (accounting for the
 // first path and the omission marker) so large modules cannot inflate the prompt.
 func formatBoundedShardFileList(files []string, maxBytes int) string {
 	if maxBytes <= 0 || len(files) == 0 {
@@ -403,7 +500,7 @@ func isVerdictTokenByte(b byte) bool {
 }
 
 // ParseReviewVerdict extracts APPROVE, REQUEST_CHANGES, COMMENT, or INCOMPLETE from review output.
-//Why: Require a line-start verdict label (after optional markdown heading/list/bold
+// Why: Require a line-start verdict label (after optional markdown heading/list/bold
 // markers) followed by a label separator (:, -, —, – or =) and anchor strictly to
 // the immediate verdict token so prose mentioning "verdict" mid-sentence or trailing
 // commentary (e.g. "**Verdict**: `APPROVE` — left a comment") cannot flip the verdict.
@@ -447,7 +544,7 @@ func ParseReviewVerdict(text string) string {
 	return "UNKNOWN"
 }
 
-//Why: A shard that exits 0 without emitting a recognized verdict (UNKNOWN, empty, or
+// Why: A shard that exits 0 without emitting a recognized verdict (UNKNOWN, empty, or
 // malformed) must not silently degrade to a passing COMMENT; treat any non-terminal
 // verdict alongside execution errors/timeouts as incomplete so the parent task fails.
 func isShardIncomplete(o ReviewShardOutcome) bool {
@@ -464,7 +561,7 @@ func isShardIncomplete(o ReviewShardOutcome) bool {
 
 // HasIncompleteReviewShards reports whether any shard failed, timed out, exited non-zero,
 // or reported an INCOMPLETE / missing / unparseable verdict.
-//Why: AggregateReviewVerdict intentionally displays REQUEST_CHANGES ahead of INCOMPLETE,
+// Why: AggregateReviewVerdict intentionally displays REQUEST_CHANGES ahead of INCOMPLETE,
 // and any incomplete shard must still fail the parent task.
 func HasIncompleteReviewShards(outcomes []ReviewShardOutcome) bool {
 	for _, o := range outcomes {
