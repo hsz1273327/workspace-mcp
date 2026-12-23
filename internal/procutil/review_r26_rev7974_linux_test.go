@@ -4,6 +4,7 @@ package procutil
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"sync/atomic"
@@ -103,5 +104,78 @@ func TestSignalTaggedPIDsUsesHookAndSkipsSelfAndInit(t *testing.T) {
 	}
 	if _, ok := signaled[1]; ok {
 		t.Fatal("signalTaggedPIDs must never signal init PID 1")
+	}
+}
+
+func TestProcessGroupPinSignalEdgeCases(t *testing.T) {
+	var nilPin *ProcessGroupPin
+	if err := nilPin.Signal(syscall.SIGKILL); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("nilPin.Signal = %v, want os.ErrProcessDone", err)
+	}
+
+	cmd := exec.Command("sleep", "5")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	pin := PinProcessGroup(cmd)
+	if !pin.Pinned() {
+		t.Skip("pidfd_open unavailable in this environment")
+	}
+	if err := pin.Signal(0); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("pin.Signal(0) = %v, want os.ErrProcessDone", err)
+	}
+	if err := pin.Signal(-1); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("pin.Signal(-1) = %v, want os.ErrProcessDone", err)
+	}
+	pin.Close()
+	if err := pin.Signal(syscall.SIGKILL); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("closed pin.Signal = %v, want os.ErrProcessDone", err)
+	}
+}
+
+func TestReapGuardDoublePinDetachesPreviousPin(t *testing.T) {
+	origHandle := processHasKernelHandleFn
+	origSafe := osProcessKillSafeAfterReapFn
+	defer func() {
+		processHasKernelHandleFn = origHandle
+		osProcessKillSafeAfterReapFn = origSafe
+	}()
+
+	var probeCalls atomic.Int32
+	osProcessKillSafeAfterReapFn = func() bool { return true }
+	processHasKernelHandleFn = func(_ *exec.Cmd) bool {
+		probeCalls.Add(1)
+		return false
+	}
+
+	cmd := exec.Command("sleep", "5")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	guard := &ReapGuard{}
+	if !guard.Pin(cmd) {
+		t.Skip("pidfd_open unavailable in this environment")
+	}
+	defer guard.ClosePin()
+	if !guard.Pin(cmd) {
+		t.Fatal("expected second guard.Pin(cmd) to succeed")
+	}
+	if guard.SafePostReapKill() {
+		t.Fatal("expected SafePostReapKill=false after double Pin when processHasKernelHandleFn=false")
+	}
+	if probeCalls.Load() != 2 {
+		t.Fatalf("probeCalls = %d, want 2", probeCalls.Load())
 	}
 }

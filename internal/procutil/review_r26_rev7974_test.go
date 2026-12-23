@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func TestConfigureManagedProcessGroupClearsWaitDelayForCommandContext(t *testing.T) {
+func TestConfigureManagedProcessGroupPreservesWaitDelayForCommandContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sleep", "5")
@@ -22,8 +22,8 @@ func TestConfigureManagedProcessGroupClearsWaitDelayForCommandContext(t *testing
 	if cmd.Cancel != nil {
 		t.Fatal("expected cmd.Cancel to be nil after ConfigureManagedProcessGroup")
 	}
-	if cmd.WaitDelay != 0 {
-		t.Fatalf("cmd.WaitDelay = %v, want 0 when constructed with exec.CommandContext", cmd.WaitDelay)
+	if cmd.WaitDelay != 200*time.Millisecond {
+		t.Fatalf("cmd.WaitDelay = %v, want 200ms preserved for bounded pipe draining", cmd.WaitDelay)
 	}
 
 	// Plain exec.Command keeps the bounded default WaitDelay.
@@ -31,6 +31,48 @@ func TestConfigureManagedProcessGroupClearsWaitDelayForCommandContext(t *testing
 	ConfigureManagedProcessGroup(plain)
 	if plain.WaitDelay != defaultCmdWaitDelay {
 		t.Fatalf("plain cmd.WaitDelay = %v, want %v", plain.WaitDelay, defaultCmdWaitDelay)
+	}
+}
+
+func TestWaitWithContextBoundsWaitWhenFallbackKillFails(t *testing.T) {
+	origPin := pinProcessGroupInWaitFn
+	origWait := waitBeforeReapInWaitFn
+	origSafe := osProcessKillSafeAfterReapFn
+	origHandle := processHasKernelHandleFn
+	origFallback := processKillFallbackFn
+	defer func() {
+		pinProcessGroupInWaitFn = origPin
+		waitBeforeReapInWaitFn = origWait
+		osProcessKillSafeAfterReapFn = origSafe
+		processHasKernelHandleFn = origHandle
+		processKillFallbackFn = origFallback
+	}()
+
+	// Leave pinProcessGroupInWaitFn as real PinProcessGroup so Linux enables safePostReapKill.
+	waitBeforeReapInWaitFn = func(_ *exec.Cmd) bool { return false }
+	osProcessKillSafeAfterReapFn = func() bool { return true }
+	processHasKernelHandleFn = func(_ *exec.Cmd) bool { return true }
+	fallbackErr := errors.New("simulated EPERM")
+	processKillFallbackFn = func(_ *exec.Cmd) error { return fallbackErr }
+
+	cmd := exec.Command("sleep", "30")
+	cmd.WaitDelay = 120 * time.Millisecond
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	waitErr, timedOut := WaitWithContext(ctx, cmd, nil, nil)
+	elapsed := time.Since(start)
+	if !timedOut || !errors.Is(waitErr, fallbackErr) {
+		t.Fatalf("WaitWithContext = (err=%v, timedOut=%v), want wrapped fallbackErr and timedOut=true", waitErr, timedOut)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("WaitWithContext hung for %v instead of bounding wait on fallback kill error", elapsed)
 	}
 }
 

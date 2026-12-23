@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -189,24 +190,21 @@ func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
 // immediate cancel callback on ctx cancellation ahead of WaitWithContext or manual
 // ReapGuard-protected KillProcessGroupOrProcess.
 //
-// Callers MUST construct cmd with exec.Command (not exec.CommandContext) so os/exec
-// never starts its internal watchCtx goroutine. If a non-nil cmd.Cancel is detected
-// (e.g. from exec.CommandContext), WaitDelay is also cleared so watchCtx cannot
-// call c.Process.Kill() behind ReapGuard after WaitDelay elapses.
+// Callers should construct cmd with exec.Command (not exec.CommandContext) so
+// os/exec never starts its internal watchCtx goroutine with WaitDelay. WaitDelay
+// remains set as a bounded I/O drain safeguard so descendants that escape the
+// process group (setsid/setpgid) and hold stdout/stderr open cannot hang cmd.Wait()
+// indefinitely.
 func ConfigureManagedProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
 	}
-	hadCancel := cmd.Cancel != nil
 	ConfigureProcessGroup(cmd)
-	//Why: Clearing cmd.Cancel alone does not disable os/exec's watchCtx timer when
-	// cmd was created with exec.CommandContext and WaitDelay != 0; watchCtx still
-	// calls c.Process.Kill() directly after WaitDelay, bypassing ReapGuard. Clear
-	// WaitDelay as well when hadCancel is true so managed teardown stays exclusive.
+	//Why: Clearing cmd.Cancel before cmd.Start prevents os/exec's immediate ctx-cancel
+	// callback from racing ahead of WaitWithContext/watchBGTask's full process-group
+	// teardown (-pid) under ReapGuard, while keeping WaitDelay for bounded I/O draining
+	// against escaped descendants holding stdio pipes open.
 	cmd.Cancel = nil
-	if hadCancel {
-		cmd.WaitDelay = 0
-	}
 }
 
 // WaitWithContext waits for a started cmd while honoring ctx cancellation by killing
@@ -309,14 +307,18 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 					if !reaped.DoIfNotReaped(func() {
 						if err := KillProcessGroup(cmd, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.EINVAL) {
 							if safePostReapKill && cmd.Process != nil {
-								_ = processKillFallbackFn(cmd)
+								if ferr := processKillFallbackFn(cmd); ferr != nil && !errors.Is(ferr, os.ErrProcessDone) {
+									unsafeKillErr = errors.Join(err, ferr)
+								}
 							} else if pinErr := reaped.pin.Signal(syscall.SIGKILL); pinErr != nil {
-								unsafeKillErr = err
+								unsafeKillErr = errors.Join(err, pinErr)
 							}
 						}
 					}) && !leaderExited.Load() && cmd.Process != nil {
 						if safePostReapKill {
-							_ = processKillFallbackFn(cmd)
+							if ferr := processKillFallbackFn(cmd); ferr != nil && !errors.Is(ferr, os.ErrProcessDone) {
+								unsafeKillErr = ferr
+							}
 						} else {
 							reaped.mu.Lock()
 							pinErr := reaped.pin.Signal(syscall.SIGKILL)
