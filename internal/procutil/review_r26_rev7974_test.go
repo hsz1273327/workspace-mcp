@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -35,20 +37,17 @@ func TestConfigureManagedProcessGroupPreservesWaitDelayForCommandContext(t *test
 }
 
 func TestWaitWithContextBoundsWaitWhenFallbackKillFails(t *testing.T) {
-	origPin := pinProcessGroupInWaitFn
 	origWait := waitBeforeReapInWaitFn
 	origSafe := osProcessKillSafeAfterReapFn
 	origHandle := processHasKernelHandleFn
 	origFallback := processKillFallbackFn
 	defer func() {
-		pinProcessGroupInWaitFn = origPin
 		waitBeforeReapInWaitFn = origWait
 		osProcessKillSafeAfterReapFn = origSafe
 		processHasKernelHandleFn = origHandle
 		processKillFallbackFn = origFallback
 	}()
 
-	// Leave pinProcessGroupInWaitFn as real PinProcessGroup so Linux enables safePostReapKill.
 	waitBeforeReapInWaitFn = func(_ *exec.Cmd) bool { return false }
 	osProcessKillSafeAfterReapFn = func() bool { return true }
 	processHasKernelHandleFn = func(_ *exec.Cmd) bool { return true }
@@ -60,19 +59,91 @@ func TestWaitWithContextBoundsWaitWhenFallbackKillFails(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	guard := &ReapGuard{}
+	if runtime.GOOS == "linux" && !guard.Pin(cmd) {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Skip("pidfd_open unavailable in this environment")
+	} else if runtime.GOOS != "linux" {
+		guard.Pin(cmd)
+	}
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	// Give WaitWithContext's goroutine generous headroom to mark reaped before deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
 	start := time.Now()
-	waitErr, timedOut := WaitWithContext(ctx, cmd, nil, nil)
+	waitErr, timedOut := WaitWithContext(ctx, cmd, guard, nil)
 	elapsed := time.Since(start)
 	if !timedOut || !errors.Is(waitErr, fallbackErr) {
 		t.Fatalf("WaitWithContext = (err=%v, timedOut=%v), want wrapped fallbackErr and timedOut=true", waitErr, timedOut)
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("WaitWithContext hung for %v instead of bounding wait on fallback kill error", elapsed)
+	}
+}
+
+func TestWaitWithContextJoinsGroupAndFallbackKillErrors(t *testing.T) {
+	origWait := waitBeforeReapInWaitFn
+	origSafe := osProcessKillSafeAfterReapFn
+	origHandle := processHasKernelHandleFn
+	origFallback := processKillFallbackFn
+	defer func() {
+		waitBeforeReapInWaitFn = origWait
+		osProcessKillSafeAfterReapFn = origSafe
+		processHasKernelHandleFn = origHandle
+		processKillFallbackFn = origFallback
+	}()
+
+	releaseWait := make(chan struct{})
+	var released bool
+	releaseOnce := func() {
+		if !released {
+			released = true
+			close(releaseWait)
+		}
+	}
+	waitBeforeReapInWaitFn = func(_ *exec.Cmd) bool {
+		<-releaseWait
+		return false
+	}
+	osProcessKillSafeAfterReapFn = func() bool { return true }
+	processHasKernelHandleFn = func(_ *exec.Cmd) bool { return true }
+	fallbackErr := errors.New("simulated joined fallback EPERM")
+	processKillFallbackFn = func(_ *exec.Cmd) error { return fallbackErr }
+
+	// Deliberately omit ConfigureManagedProcessGroup so Kill(-pid) fails with ESRCH (os.ErrProcessDone).
+	cmd := exec.Command("sleep", "30")
+	cmd.WaitDelay = 120 * time.Millisecond
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	guard := &ReapGuard{}
+	if runtime.GOOS == "linux" && !guard.Pin(cmd) {
+		releaseOnce()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Skip("pidfd_open unavailable in this environment")
+	} else if runtime.GOOS != "linux" {
+		guard.Pin(cmd)
+	}
+	t.Cleanup(func() {
+		releaseOnce()
+		_ = cmd.Process.Kill()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	waitErr, timedOut := WaitWithContext(ctx, cmd, guard, nil)
+	elapsed := time.Since(start)
+	if !timedOut || !errors.Is(waitErr, os.ErrProcessDone) || !errors.Is(waitErr, fallbackErr) {
+		t.Fatalf("WaitWithContext = (err=%v, timedOut=%v), want joined ErrProcessDone+fallbackErr and timedOut=true", waitErr, timedOut)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("WaitWithContext hung for %v instead of bounding wait on joined kill error", elapsed)
 	}
 }
 

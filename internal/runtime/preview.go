@@ -60,7 +60,7 @@ func (e *DevContainerExecutor) ReadFile(ctx context.Context, workspaceFolder, co
 	readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(readCtx, e.cli, "exec", "--workspace-folder", folder, "sh", "-c", devContainerReadFileScript, "_", cleanPath)
+	cmd := exec.Command(e.cli, "exec", "--workspace-folder", folder, "sh", "-c", devContainerReadFileScript, "_", cleanPath)
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	//Why: Route stdout through a capped io.Writer with RunWithContext + WaitDelay instead of
 	// io.ReadAll(StdoutPipe) before cmd.Wait so an escaped descendant holding stdout open

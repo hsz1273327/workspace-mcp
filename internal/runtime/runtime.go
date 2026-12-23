@@ -491,7 +491,7 @@ func (e *DevContainerExecutor) isDevContainerRunning(ctx context.Context, worksp
 	defer cancel()
 
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
-	psCmd := exec.CommandContext(checkCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
+	psCmd := exec.Command(dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := procutil.OutputWithContext(checkCtx, psCmd)
 	if err != nil {
@@ -509,7 +509,7 @@ func (e *DevContainerExecutor) cleanupDevContainerExecByID(ctx context.Context, 
 	defer cancel()
 
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
-	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
+	psCmd := exec.Command(dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := procutil.OutputWithContext(listCtx, psCmd)
 	if err != nil {
@@ -523,7 +523,7 @@ func (e *DevContainerExecutor) cleanupDevContainerExecByID(ctx context.Context, 
 	var firstErr error
 	for _, cid := range ids {
 		killCtx, killCancel := context.WithTimeout(ctx, 10*time.Second)
-		cmd := exec.CommandContext(killCtx, dockerPath, "exec", cid, "sh", "-c", devContainerCleanupExecScript, "_", execID)
+		cmd := exec.Command(dockerPath, "exec", cid, "sh", "-c", devContainerCleanupExecScript, "_", execID)
 		cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 		runErr := procutil.RunWithContext(killCtx, cmd)
 		killCancel()
@@ -543,7 +543,7 @@ func (e *DevContainerExecutor) stopDevContainerByFolder(ctx context.Context, wor
 	defer cancel()
 
 	filter := "label=devcontainer.local_folder=" + workDir
-	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter)
+	psCmd := exec.Command(dockerPath, "ps", "-q", "--filter", filter)
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := procutil.OutputWithContext(listCtx, psCmd)
 	if err != nil {
@@ -557,7 +557,7 @@ func (e *DevContainerExecutor) stopDevContainerByFolder(ctx context.Context, wor
 	stopCtx, stopCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer stopCancel()
 	args := append([]string{"stop"}, ids...)
-	stopCmd := exec.CommandContext(stopCtx, dockerPath, args...)
+	stopCmd := exec.Command(dockerPath, args...)
 	stopCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	return procutil.RunWithContext(stopCtx, stopCmd)
 }

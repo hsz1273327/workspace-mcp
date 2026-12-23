@@ -73,7 +73,7 @@ func (e *Engine) prepareDockerCommand(
 		runArgs = append(runArgs, "--entrypoint", driverBin, strings.TrimSpace(e.cfg.DockerImage))
 		runArgs = append(runArgs, driverArgs...)
 
-		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
+		cmd := exec.Command(e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
 		procutil.ConfigureManagedProcessGroup(cmd)
@@ -128,7 +128,7 @@ func (e *Engine) prepareDockerCommand(
 		runArgs = append(runArgs, "--entrypoint", driverBin, strings.TrimSpace(e.cfg.DockerImage))
 		runArgs = append(runArgs, driverArgs...)
 
-		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
+		cmd := exec.Command(e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
 		procutil.ConfigureManagedProcessGroup(cmd)
@@ -196,7 +196,7 @@ func (e *Engine) prepareDockerCommand(
 	)
 	execArgs = append(execArgs, driverArgs...)
 
-	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
+	cmd := exec.Command(e.dockerBinary, execArgs...)
 	cmd.Stdin = strings.NewReader(req.Prompt)
 	cmd.Env = execEnv
 	procutil.ConfigureManagedProcessGroup(cmd)
@@ -307,7 +307,7 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 	}
 	defer unlock()
 
-	inspectCmd := exec.CommandContext(ctx, e.dockerBinary, "inspect", "-f", "{{.State.Running}}", containerName)
+	inspectCmd := exec.Command(e.dockerBinary, "inspect", "-f", "{{.State.Running}}", containerName)
 	inspectCmd.Env = baseEnv
 	if out, err := inspectCmd.Output(); err == nil && strings.TrimSpace(string(out)) == "true" {
 		e.mu.Lock()

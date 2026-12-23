@@ -277,7 +277,7 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	var stderrBuf boundedBuffer
 	stderrBuf.limit = maxGitStderrBytes
 
-	cmd := exec.CommandContext(cmdCtx, "git", gitArgs...)
+	cmd := exec.Command("git", gitArgs...)
 	//Why: Use a minimal allowlisted environment plus SafeGitEnvPairs so read-only git status
 	// never exposes ambient control-plane secret environment variables to git subprocesses.
 	cmd.Env = safeGitStatusEnv()

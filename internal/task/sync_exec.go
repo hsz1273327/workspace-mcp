@@ -160,7 +160,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		)
 		cmdEnv = security.SetEnvPairs(cmdEnv, ghEnv)
 	}
-	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
+	cmd := exec.Command(trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
 
