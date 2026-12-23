@@ -319,7 +319,7 @@ func TestListDirAndSearch_RegularDepNamedFilesVisibleWhileGitFileSkipped(t *test
 	}
 }
 
-func TestListDirAndSearch_GitSymlinkSkipped(t *testing.T) {
+func TestListDir_GitSymlinkSkipped(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires elevated privileges on Windows")
 	}
