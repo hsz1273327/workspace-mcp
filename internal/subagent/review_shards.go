@@ -594,8 +594,35 @@ func isVerdictTokenByte(b byte) bool {
 // the immediate verdict token so prose mentioning "verdict" mid-sentence or trailing
 // commentary (e.g. "**Verdict**: `APPROVE` — left a comment") cannot flip the verdict.
 func ParseReviewVerdict(text string) string {
+	var (
+		inFence   bool
+		fenceChar byte
+		fenceLen  int
+		found     string
+	)
 	for _, line := range strings.Split(text, "\n") {
-		upper := strings.ToUpper(strings.TrimSpace(line))
+		trimmedRaw := strings.TrimSpace(line)
+		//Why: Ignore lines inside fenced code blocks so quoted review snippets or
+		// test fixtures cannot spoof or conflict with the reviewer's actual verdict.
+		if len(trimmedRaw) >= 3 && (trimmedRaw[0] == '`' || trimmedRaw[0] == '~') {
+			ch := trimmedRaw[0]
+			n := 0
+			for n < len(trimmedRaw) && trimmedRaw[n] == ch {
+				n++
+			}
+			if !inFence && n >= 3 {
+				inFence, fenceChar, fenceLen = true, ch, n
+				continue
+			}
+			if inFence && ch == fenceChar && n >= fenceLen && strings.TrimSpace(trimmedRaw[n:]) == "" {
+				inFence = false
+				continue
+			}
+		}
+		if inFence {
+			continue
+		}
+		upper := strings.ToUpper(trimmedRaw)
 		trimmed := strings.TrimLeft(upper, "#-*+>_` \t")
 		if !strings.HasPrefix(trimmed, "VERDICT") {
 			continue
@@ -606,6 +633,12 @@ func ParseReviewVerdict(text string) string {
 		}
 		after = strings.TrimLeft(after, "*_` \t")
 		if after == "" || (!strings.HasPrefix(after, ":") && !strings.HasPrefix(after, "-") && !strings.HasPrefix(after, "=") && !strings.HasPrefix(after, "—") && !strings.HasPrefix(after, "–")) {
+			continue
+		}
+		//Why: Skip echoed prompt-template lines listing multiple verdict options
+		// (e.g. "- **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`") while
+		// still accepting trailing commentary like "`COMMENT` — will approve after fix".
+		if countVerdictTokens(after) >= 3 || (countVerdictTokens(after) >= 2 && strings.Contains(after, " OR ")) {
 			continue
 		}
 		start := 0
@@ -619,18 +652,41 @@ func ParseReviewVerdict(text string) string {
 		for end < len(after) && isVerdictTokenByte(after[end]) {
 			end++
 		}
-		switch after[start:end] {
-		case "REQUEST_CHANGES":
-			return "REQUEST_CHANGES"
-		case "INCOMPLETE":
-			return "INCOMPLETE"
-		case "COMMENT":
-			return "COMMENT"
-		case "APPROVE":
-			return "APPROVE"
+		tok := after[start:end]
+		switch tok {
+		case "REQUEST_CHANGES", "INCOMPLETE", "COMMENT", "APPROVE":
+			//Why: Fail closed if conflicting verdicts appear outside fenced blocks so
+			// an earlier quote or ambiguous output never silently reports APPROVE.
+			if found != "" && found != tok {
+				return "INCOMPLETE"
+			}
+			found = tok
 		}
 	}
+	if found != "" {
+		return found
+	}
 	return "UNKNOWN"
+}
+
+func countVerdictTokens(s string) int {
+	seen := make(map[string]struct{}, 4)
+	for i := 0; i < len(s); {
+		if !isVerdictTokenByte(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && isVerdictTokenByte(s[j]) {
+			j++
+		}
+		switch s[i:j] {
+		case "REQUEST_CHANGES", "INCOMPLETE", "COMMENT", "APPROVE":
+			seen[s[i:j]] = struct{}{}
+		}
+		i = j
+	}
+	return len(seen)
 }
 
 // Why: A shard that exits 0 without emitting a recognized verdict (UNKNOWN, empty, or

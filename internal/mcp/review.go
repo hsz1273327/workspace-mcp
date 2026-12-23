@@ -508,8 +508,10 @@ func startSerialShardedReview(
 						shardTimeout = rem
 					}
 				}
+				shardStart := time.Now()
 				res, runErr := deps.Subagent.RunReview(serialCtx, shardPrep, model, provider, shardTimeout)
-				outcome := subagent.ReviewShardOutcome{Shard: shard, Verdict: "UNKNOWN"}
+				shardElapsedMs := time.Since(shardStart).Milliseconds()
+				outcome := subagent.ReviewShardOutcome{Shard: shard, Verdict: "UNKNOWN", DurationMs: shardElapsedMs}
 				if runErr != nil {
 					outcome.ExitCode = -1
 					errBudget := subagent.DefaultMaxShardErrorMessageBytes
@@ -531,7 +533,9 @@ func startSerialShardedReview(
 					}
 				} else {
 					outcome.ExitCode = res.ExitCode
-					outcome.DurationMs = res.DurationMs
+					if res.DurationMs > 0 {
+						outcome.DurationMs = res.DurationMs
+					}
 					outcome.TimedOut = res.TimedOut
 					if res.ErrorMessage != "" {
 						errBudget := subagent.DefaultMaxShardErrorMessageBytes

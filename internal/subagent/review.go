@@ -160,6 +160,9 @@ func ValidateReviewPaths(paths []string) ([]string, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
+	if len(paths) > maxReviewExcludePaths {
+		return nil, fmt.Errorf("too many review paths: got %d, max %d", len(paths), maxReviewExcludePaths)
+	}
 	out := make([]string, 0, len(paths))
 	seen := make(map[string]struct{}, len(paths))
 	for _, raw := range paths {
@@ -167,11 +170,14 @@ func ValidateReviewPaths(paths []string) ([]string, error) {
 		if p == "" {
 			continue
 		}
+		if len(p) > maxReviewExcludePathLen {
+			return nil, fmt.Errorf("invalid review path %q: exceeds %d characters", raw, maxReviewExcludePathLen)
+		}
 		//Why: Reject leading ':' because git still interprets pathspec magic
 		// (e.g. ":/", ":(top,...)", ":(glob)**") after "--", which would let callers
 		// broaden or reinterpret the requested repository-relative review scope.
-		// Use hasControlRune to match ValidateReviewExcludePaths across all C0/DEL runes.
-		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || filepath.IsAbs(p) || hasControlRune(p) {
+		// Match ValidateReviewExcludePaths on backslashes and C0/DEL control runes.
+		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || filepath.IsAbs(p) || strings.ContainsRune(p, '\\') || hasControlRune(p) {
 			return nil, fmt.Errorf("invalid review path %q", raw)
 		}
 		cleaned := filepath.ToSlash(filepath.Clean(p))
