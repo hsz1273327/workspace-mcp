@@ -471,17 +471,27 @@ func startSerialShardedReview(
 			remainingTextBudget := subagent.DefaultMaxShardedReportBytes
 			for _, shard := range shards {
 				if err := serialCtx.Err(); err != nil {
+					var cancelMsg string
+					errBudget := subagent.DefaultMaxShardErrorMessageBytes
+					if remainingTextBudget < errBudget {
+						errBudget = remainingTextBudget
+					}
+					if errBudget > 0 {
+						cancelMsg = subagent.BoundShardErrorMessage(err.Error(), errBudget)
+						remainingTextBudget -= len(cancelMsg)
+					}
 					outcomes = append(outcomes, subagent.ReviewShardOutcome{
 						Shard:        shard,
 						Status:       "cancelled",
 						Verdict:      "UNKNOWN",
 						ExitCode:     -1,
-						ErrorMessage: subagent.BoundShardErrorMessage(err.Error(), subagent.DefaultMaxShardErrorMessageBytes),
+						ErrorMessage: cancelMsg,
 					})
 					continue
 				}
 				shardPrep := deps.Subagent.PrepareShardReview(serialCtx, base, shard, prepOpts)
-				_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d starting: %s (%d files)\n", shard.Index, shard.Total, shard.Module, len(shard.Files))
+				safeMod := subagent.SanitizeModuleDisplay(shard.Module)
+				_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d starting: %s (%d files)\n", shard.Index, shard.Total, safeMod, len(shard.Files))
 				shardTimeout := timeout
 				if deadline, ok := serialCtx.Deadline(); ok {
 					if rem := time.Until(deadline); rem > 0 && (shardTimeout <= 0 || rem < shardTimeout) {
@@ -550,7 +560,7 @@ func startSerialShardedReview(
 						outcome.Status = "completed"
 					}
 				}
-				_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d finished: %s status=%s verdict=%s (%.1fs)\n", shard.Index, shard.Total, shard.Module, outcome.Status, outcome.Verdict, float64(outcome.DurationMs)/1000.0)
+				_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d finished: %s status=%s verdict=%s (%.1fs)\n", shard.Index, shard.Total, safeMod, outcome.Status, outcome.Verdict, float64(outcome.DurationMs)/1000.0)
 				outcomes = append(outcomes, outcome)
 			}
 			verdict := subagent.AggregateReviewVerdict(outcomes)

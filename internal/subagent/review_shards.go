@@ -431,10 +431,11 @@ func (e *Engine) collectShardDiffPatch(ctx context.Context, workDir string, gitH
 func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, shard ReviewShard, opts ReviewPrepareOptions) *PreparedReview {
 	useDiffScope := usesDiffReviewScope(base.Mode, base.BaseRef)
 
+	safeMod := SanitizeModuleDisplay(shard.Module)
 	var summary, diffPatch string
 	if !useDiffScope {
 		summary = fmt.Sprintf("Shard %d/%d module %q (%d files):\n%s",
-			shard.Index, shard.Total, shard.Module, len(shard.Files), formatBoundedShardFileList(shard.Files, maxChangeSummaryBytes))
+			shard.Index, shard.Total, safeMod, len(shard.Files), formatBoundedShardFileList(shard.Files, maxChangeSummaryBytes))
 	} else if len(shard.Files) > 0 {
 		summary = base.ChangeSummary
 		diffCtx, cancel := context.WithTimeout(ctx, diffPatchTimeout)
@@ -448,7 +449,7 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 	if shard.Module == "." {
 		scopeHint = "Review only the root-level files listed in this shard (do not descend into subdirectories covered by other module shards); use the global summary/read-only tools strictly for cross-module contract verification."
 	}
-	focus := fmt.Sprintf("[Shard %d/%d: module=%s] %s", shard.Index, shard.Total, shard.Module, scopeHint)
+	focus := fmt.Sprintf("[Shard %d/%d: module=%s] %s", shard.Index, shard.Total, safeMod, scopeHint)
 	if base.Focus != "" {
 		focus = base.Focus + " | " + focus
 	}
@@ -817,6 +818,22 @@ func FormatShardedReviewReportBounded(verdict string, outcomes []ReviewShardOutc
 		}
 	}
 	return b.String()
+}
+
+// SanitizeModuleDisplay strips/replaces control characters (including newlines)
+// from repository-controlled module names before rendering them into progress logs
+// or review prompt metadata.
+func SanitizeModuleDisplay(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // Why: Repository-controlled directory names may contain newlines, pipes, or backticks;

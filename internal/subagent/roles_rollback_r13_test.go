@@ -84,3 +84,55 @@ func TestEnforceWritePolicy_RestoresFileInsideReadOnlyDir(t *testing.T) {
 		t.Fatalf("expected restored dir mode 0755, got %04o", info.Mode().Perm())
 	}
 }
+
+func TestEnforceWritePolicy_PreservesUnchangedReadOnlySubdirAndPermittedReadOnlyDir(t *testing.T) {
+	dir := t.TempDir()
+	roDir := filepath.Join(dir, "readonly")
+	if err := os.Mkdir(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roDir, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+
+	allowedDir := filepath.Join(dir, "allowed")
+	if err := os.Mkdir(allowedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(allowedDir, 0o755) })
+
+	snap, err := captureWorkspaceSnapshot(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Intentionally chmod permitted directory to read-only during run.
+	if err := os.Chmod(allowedDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	audit, enforceErr := EnforceWritePolicy(snap, dir, []string{"allowed", "allowed/**"}, nil)
+	if enforceErr != nil {
+		t.Fatalf("expected clean enforce, got err=%v audit=%+v", enforceErr, audit)
+	}
+	if audit.PolicyViolation {
+		t.Fatalf("expected no policy violation, got %+v", audit)
+	}
+	roInfo, err := os.Stat(roDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roInfo.Mode().Perm() != 0o555 {
+		t.Fatalf("expected unchanged read-only dir mode 0555 preserved, got %04o", roInfo.Mode().Perm())
+	}
+	allowedInfo, err := os.Stat(allowedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allowedInfo.Mode().Perm() != 0o555 {
+		t.Fatalf("expected permitted dir mode 0555 preserved, got %04o", allowedInfo.Mode().Perm())
+	}
+}

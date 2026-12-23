@@ -144,13 +144,14 @@ func EnforceWritePolicy(snap *WorkspaceSnapshot, repoRoot string, writableGlobs,
 	// before removing/restoring root-level entries (preventing EACCES if a run
 	// chmodded repoRoot to 0500/0555), then restores exact snap.rootMode last.
 	rootChanged, rootNeedsRestore := tr.prepareRootDirForRollback(snap, after)
-	tr.prepareDirsForRollback(snap, after)
+	elevatedDirs := tr.prepareDirsForRollback(snap, after)
 	tr.rollbackSymlinksAndNonRegular(snap, after)
 	tr.rollbackRegularFiles(snap, after)
 	tr.rollbackNewSkippedDirs(snap, after)
 	tr.rollbackDirectories(snap, after)
 	tr.restoreDeletedSymlinks(snap, after)
 	unrestoredSkipped := tr.checkExistingSkippedDirs(snap, after)
+	tr.restoreElevatedDirModes(snap, after, elevatedDirs)
 	tr.restoreRootDirMode(snap, rootChanged, rootNeedsRestore)
 	tr.finalizeUnrestored(unrestoredSkipped)
 
@@ -376,11 +377,12 @@ func (t *rollbackTracker) restoreRootDirMode(snap *WorkspaceSnapshot, rootChange
 }
 
 // prepareDirsForRollback temporarily grants owner rwx on existing baseline
-// directories that were chmodded read-only during a run so file and skipped-dir
-// rollback does not fail with EACCES before rollbackDirectories restores exact modes.
-func (t *rollbackTracker) prepareDirsForRollback(snap, after *WorkspaceSnapshot) {
+// directories lacking owner rwx so file, symlink, and skipped-dir rollback does
+// not fail with EACCES. Returns the shallowest-first list of directories actually
+// elevated so restoreElevatedDirModes can restore exact final modes deepest-first.
+func (t *rollbackTracker) prepareDirsForRollback(snap, after *WorkspaceSnapshot) []string {
 	if snap == nil || after == nil {
-		return
+		return nil
 	}
 	var dirs []string
 	for rel := range snap.dirs {
@@ -392,8 +394,36 @@ func (t *rollbackTracker) prepareDirsForRollback(snap, after *WorkspaceSnapshot)
 	sort.Slice(dirs, func(i, j int) bool {
 		return strings.Count(dirs[i], "/") < strings.Count(dirs[j], "/")
 	})
+	var elevated []string
 	for _, rel := range dirs {
-		_ = t.root.Chmod(rel, after.dirs[rel]|0o700)
+		if err := t.root.Chmod(rel, after.dirs[rel]|0o700); err == nil {
+			elevated = append(elevated, rel)
+		}
+	}
+	return elevated
+}
+
+// restoreElevatedDirModes restores the intended final mode deepest-first for every
+// directory temporarily elevated by prepareDirsForRollback, preserving unchanged
+// read-only baseline dirs and permitted post-run read-only mode changes.
+func (t *rollbackTracker) restoreElevatedDirModes(snap, after *WorkspaceSnapshot, elevated []string) {
+	if snap == nil || after == nil || len(elevated) == 0 {
+		return
+	}
+	//Why: Step 5b in rollbackDirectories skips unchanged read-only baseline dirs
+	// (curPerm == origPerm) and permitted mode changes, so restore elevated dirs
+	// explicitly deepest-first before restoring repoRoot mode.
+	for i := len(elevated) - 1; i >= 0; i-- {
+		rel := elevated[i]
+		origPerm, ok := snap.dirs[rel]
+		if !ok {
+			continue
+		}
+		target := origPerm
+		if curPerm, exists := after.dirs[rel]; exists && curPerm != origPerm && t.isPermitted(rel) {
+			target = curPerm
+		}
+		_ = t.root.Chmod(rel, target)
 	}
 }
 

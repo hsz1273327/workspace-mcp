@@ -861,3 +861,79 @@ func TestCollectShardDiffPatch_StopsOnCancelledContext(t *testing.T) {
 		t.Fatalf("expected cancelled marker at chunk 1, got %q", out)
 	}
 }
+
+func TestPrepareReview_FetchOriginPrefixedBranchRef(t *testing.T) {
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "seed")
+	cloneDir := filepath.Join(tmp, "clone")
+	runGit := func(dir string, args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@e")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+		}
+	}
+	runGit(tmp, "init", "--bare", "-b", "main", originDir)
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(workDir, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workDir, "add", ".")
+	runGit(workDir, "commit", "-m", "v1")
+	runGit(workDir, "tag", "v1-base")
+	runGit(workDir, "remote", "add", "origin", originDir)
+	runGit(workDir, "push", "-u", "origin", "main", "v1-base")
+	runGit(originDir, "update-server-info")
+
+	srv := httptest.NewServer(http.FileServer(http.Dir(originDir)))
+	defer srv.Close()
+	runGit(tmp, "clone", srv.URL, cloneDir)
+
+	// Advance origin/main with a new commit not yet fetched in cloneDir.
+	if err := os.WriteFile(filepath.Join(workDir, "b.go"), []byte("package a\nfunc B() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workDir, "add", ".")
+	runGit(workDir, "commit", "-m", "v2")
+	runGit(workDir, "push", "origin", "main")
+	runGit(originDir, "update-server-info")
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         "pi",
+		DefaultTimeout: config.Duration{Duration: 10 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+		ReviewEnabled:  true,
+	}, tmp, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "diff",
+		Project:  "github.com/acme/origintest",
+		RepoRoot: cloneDir,
+		BaseRef:  "v1-base",
+		HeadRef:  "origin/main",
+		Fetch:    true,
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(fetch=true, head_ref=origin/main): %v", err)
+	}
+	defer prep.Cleanup()
+	if !strings.Contains(prep.ChangeSummary, "b.go") {
+		t.Fatalf("expected fetched origin/main to include b.go, got:\n%s", prep.ChangeSummary)
+	}
+}
+
+func TestSanitizeModuleDisplay(t *testing.T) {
+	got := SanitizeModuleDisplay("pkg/bad\nline\r\t\x1bname")
+	if strings.ContainsAny(got, "\n\r\t\x1b") {
+		t.Fatalf("expected control characters stripped, got %q", got)
+	}
+}

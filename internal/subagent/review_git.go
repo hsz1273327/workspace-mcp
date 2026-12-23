@@ -238,7 +238,21 @@ func markdownCodeFence(content string) string {
 }
 
 func buildFetchRefspec(ref string) string {
-	if strings.HasPrefix(ref, "refs/") || strings.HasPrefix(ref, "origin/") || isHexSHA(ref) {
+	//Why: Translate origin/<branch> and refs/remotes/origin/<branch> into an explicit
+	// remote-tracking refspec because git fetch origin origin/<branch> fails against
+	// remotes that only expose refs/heads/<branch>, which would otherwise silently
+	// fall back to a stale local remote-tracking ref.
+	if strings.HasPrefix(ref, "origin/") {
+		if branch := strings.TrimPrefix(ref, "origin/"); branch != "" {
+			return "+refs/heads/" + branch + ":refs/remotes/origin/" + branch
+		}
+	}
+	if strings.HasPrefix(ref, "refs/remotes/origin/") {
+		if branch := strings.TrimPrefix(ref, "refs/remotes/origin/"); branch != "" {
+			return "+refs/heads/" + branch + ":refs/remotes/origin/" + branch
+		}
+	}
+	if strings.HasPrefix(ref, "refs/") || isHexSHA(ref) {
 		return ref
 	}
 	return "+refs/heads/" + ref + ":refs/remotes/origin/" + ref
