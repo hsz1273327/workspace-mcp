@@ -199,8 +199,14 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 		return nil
 	}
 
-	errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxWebhookErrBodyBytes))
+	//Why: Read enough bytes to cover the snippet plus the longest redaction pattern so a
+	// query secret straddling the 256-byte boundary is redacted before truncation.
+	readLimit := int64(maxWebhookErrBodyBytes + len(n.targetURL))
+	errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, readLimit))
 	snippet := redactWebhookSnippet(strings.TrimSpace(string(errSnippet)), n.targetURL)
+	if len(snippet) > maxWebhookErrBodyBytes {
+		snippet = truncateWebhookUTF8(snippet, maxWebhookErrBodyBytes)
+	}
 	if snippet != "" {
 		return fmt.Errorf("webhook returned HTTP %d: %s", resp.StatusCode, snippet)
 	}
@@ -243,8 +249,17 @@ func redactWebhookSnippet(snippet, targetURL string) string {
 	snippet = strings.ReplaceAll(snippet, targetURL, "[REDACTED]")
 	if u.RawQuery != "" {
 		snippet = strings.ReplaceAll(snippet, u.RawQuery, "[REDACTED]")
-		for _, vals := range u.Query() {
+		for k, vals := range u.Query() {
 			for _, v := range vals {
+				if v == "" {
+					continue
+				}
+				//Why: Redact short values in k=v form to avoid mangling unrelated short tokens
+				// (e.g. digits) in error bodies, while scrubbing longer values unconditionally.
+				snippet = strings.ReplaceAll(snippet, k+"="+v, k+"=[REDACTED]")
+				if esc := url.QueryEscape(v); esc != v {
+					snippet = strings.ReplaceAll(snippet, k+"="+esc, k+"=[REDACTED]")
+				}
 				if len(v) >= 6 {
 					snippet = strings.ReplaceAll(snippet, v, "[REDACTED]")
 					if esc := url.QueryEscape(v); esc != v {

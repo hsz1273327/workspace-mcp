@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -245,32 +246,95 @@ func TestWebhookNotifierContextCanceledRedactsSecret(t *testing.T) {
 }
 
 func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
-	const querySecret = "echoed-secret-token-456"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte("upstream failed for " + r.URL.RequestURI()))
-	}))
-	defer srv.Close()
-
-	notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
-		Enabled: true,
-		URL:     srv.URL + "/hooks/tasks?token=" + querySecret,
-		Timeout: config.Duration{Duration: 5 * time.Second},
-	})
-	if err != nil {
-		t.Fatalf("NewWebhookNotifier: %v", err)
+	cases := []struct {
+		name      string
+		rawSecret string
+		bodyFn    func(r *http.Request, rawSecret string) string
+	}{
+		{
+			name:      "request_uri_echo",
+			rawSecret: "echoed-secret-token-456",
+			bodyFn:    func(r *http.Request, _ string) string { return "upstream failed for " + r.URL.RequestURI() },
+		},
+		{
+			name:      "standalone_value_echo",
+			rawSecret: "standalone-secret-789",
+			bodyFn:    func(_ *http.Request, raw string) string { return "bad token: " + raw },
+		},
+		{
+			name:      "percent_encoded_value_echo",
+			rawSecret: "a+b/c=d",
+			bodyFn:    func(_ *http.Request, raw string) string { return "rejected " + url.QueryEscape(raw) },
+		},
+		{
+			name:      "short_kv_echo",
+			rawSecret: "abc12",
+			bodyFn:    func(_ *http.Request, raw string) string { return "invalid param token=" + raw },
+		},
+		{
+			name:      "straddles_256_byte_boundary",
+			rawSecret: "boundary-secret-token-xyz",
+			bodyFn:    func(_ *http.Request, raw string) string { return strings.Repeat("x", 248) + raw },
+		},
 	}
 
-	err = notifier.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{
-		TaskID: "bg-echo-1", Status: "failed", StartedAt: time.Now(), FinishedAt: time.Now(),
-	})
-	if err == nil {
-		t.Fatal("expected HTTP 502 error")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(tc.bodyFn(r, tc.rawSecret)))
+			}))
+			defer srv.Close()
+
+			notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
+				Enabled: true,
+				URL:     srv.URL + "/hooks/tasks?token=" + url.QueryEscape(tc.rawSecret),
+				Timeout: config.Duration{Duration: 5 * time.Second},
+			})
+			if err != nil {
+				t.Fatalf("NewWebhookNotifier: %v", err)
+			}
+
+			err = notifier.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{
+				TaskID: "bg-echo-1", Status: "failed", StartedAt: time.Now(), FinishedAt: time.Now(),
+			})
+			if err == nil || !strings.Contains(err.Error(), "HTTP 502") {
+				t.Fatalf("expected HTTP 502 error, got %v", err)
+			}
+			if strings.Contains(err.Error(), tc.rawSecret) || strings.Contains(err.Error(), url.QueryEscape(tc.rawSecret)) {
+				t.Fatalf("webhook non-2xx error leaked secret: %v", err)
+			}
+			if tc.name == "straddles_256_byte_boundary" && strings.Contains(err.Error(), "boundary-") {
+				t.Fatalf("webhook non-2xx error leaked secret prefix across boundary: %v", err)
+			}
+		})
 	}
-	if !strings.Contains(err.Error(), "HTTP 502") {
-		t.Fatalf("expected HTTP 502 in error, got %v", err)
+}
+
+func TestRedactWebhookURLErrorNestedAndNil(t *testing.T) {
+	const secret = "secret-in-url"
+	const target = "https://hooks.example.com/notify"
+
+	nested := &url.Error{
+		Op:  "Post",
+		URL: target + "?token=" + secret,
+		Err: &url.Error{
+			Op:  "Dial",
+			URL: target + "?token=" + secret,
+			Err: context.Canceled,
+		},
 	}
-	if strings.Contains(err.Error(), querySecret) {
-		t.Fatalf("webhook non-2xx error leaked echoed query secret: %v", err)
+	got := redactWebhookURLError("webhook POST failed", target, nested)
+	if !errors.Is(got, context.Canceled) {
+		t.Fatalf("expected errors.Is(context.Canceled), got %v", got)
+	}
+	if strings.Contains(got.Error(), secret) || !strings.Contains(got.Error(), target) {
+		t.Fatalf("unexpected redacted nested error: %v", got)
+	}
+
+	nilLeaf := &url.Error{Op: "Post", URL: target + "?token=" + secret, Err: nil}
+	gotNil := redactWebhookURLError("webhook POST failed", target, nilLeaf)
+	if strings.Contains(gotNil.Error(), secret) || !strings.Contains(gotNil.Error(), "request error") {
+		t.Fatalf("unexpected redacted nil-leaf error: %v", gotNil)
 	}
 }
