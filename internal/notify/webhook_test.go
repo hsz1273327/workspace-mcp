@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
@@ -307,6 +308,25 @@ func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
 				return strings.Repeat(" ", 100) + strings.Repeat("x", pad) + raw
 			},
 		},
+		{
+			name:      "expanding_redaction_in_tail_window",
+			rawSecret: "LEAKME" + strings.Repeat("x=y", 10),
+			extraQP:   "&x=y",
+			forbid:    []string{"LEAKME"},
+			bodyFn: func(_ *http.Request, raw string) string {
+				return strings.Repeat(" ", 100) + strings.Repeat("a", 175) + raw
+			},
+		},
+		{
+			name:      "utf8_multibyte_cut_boundary",
+			rawSecret: "utf8-boundary-secret-token-99",
+			forbid:    []string{"utf8-boundary"},
+			bodyFn: func(_ *http.Request, raw string) string {
+				// 85 * 3 = 255 bytes + 1st byte of 86th '中' straddles the 256-byte raw cutoff;
+				// append filler + secret beyond 256 bytes so LimitReader hits readLimit.
+				return strings.Repeat("中", 86) + strings.Repeat("z", 200) + raw
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -335,6 +355,9 @@ func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
 			})
 			if err == nil || !strings.Contains(err.Error(), "HTTP 502") {
 				t.Fatalf("expected HTTP 502 error, got %v", err)
+			}
+			if !utf8.ValidString(err.Error()) {
+				t.Fatalf("webhook non-2xx error is not valid UTF-8: %q", err.Error())
 			}
 			if strings.Contains(err.Error(), tc.rawSecret) || strings.Contains(err.Error(), url.QueryEscape(tc.rawSecret)) {
 				t.Fatalf("webhook non-2xx error leaked secret: %v", err)
