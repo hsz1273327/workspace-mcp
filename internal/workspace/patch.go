@@ -137,17 +137,16 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 		return nil, fmt.Errorf("patch modifies %d files, exceeding maximum of %d files", len(parsed), MaxPatchFiles)
 	}
 
-	//Why: Pin the workspace root via OpenSafeOSRoot (O_NOFOLLOW + inode verification) so a
-	// concurrent symlink swap on work_dir between PathGuard.Resolve and open cannot escape workspace.root.
-	root, err := security.OpenSafeOSRoot(resolvedDir)
+	//Why: Walk from the trusted workspace root segment-by-segment before deriving SafeRoot
+	// from the exact same pinned fd so neither an ancestor symlink swap nor a swap between
+	// two path opens can redirect ApplyPatch outside workspace.root.
+	root, err := security.OpenSafeOSRootUnderBase(s.guard.Root(), resolvedDir)
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root %q: %w", workDir, err)
 	}
 	defer func() { _ = root.Close() }()
 
-	//Why: Pin a second O_NOFOLLOW-capable SafeRoot for symlink-proof reads during staging
-	// so a concurrent symlink swap between Lstat and Open cannot redirect reads inside workDir.
-	safeRoot, err := security.OpenSafeRoot(resolvedDir)
+	safeRoot, err := security.SafeRootFromOSRoot(root, resolvedDir)
 	if err != nil {
 		return nil, fmt.Errorf("open safe workspace root %q: %w", workDir, err)
 	}

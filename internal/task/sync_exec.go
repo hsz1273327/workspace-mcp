@@ -160,7 +160,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		)
 		cmdEnv = security.SetEnvPairs(cmdEnv, ghEnv)
 	}
-	cmd := exec.CommandContext(execCtx, trimmedCLI, finalArgs...)
+	cmd := exec.Command(trimmedCLI, finalArgs...)
 	cmd.Dir = resolvedDir
 	cmd.Env = cmdEnv
 
@@ -359,6 +359,12 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		return nil, err
 	}
 
+	//Why: Invoke the test hook before process-group, run-tag, and stdio setup so any
+	// replacement *exec.Cmd flows through the exact same configuration path.
+	if m.prepareSyncCmdHook != nil {
+		cmd = m.prepareSyncCmdHook(cmd)
+	}
+
 	procutil.ConfigureManagedProcessGroup(cmd)
 	if executor.Mode() == runtime.ModeDirect {
 		attachDirectTaskRunTag(cmd, execID)
@@ -367,6 +373,11 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
+	//Why: DevContainerExecutor.PrepareCommand returns a context-less exec.Command to avoid
+	// watchCtx + WaitDelay bypass; fail closed before Start() if execCtx was already canceled.
+	if err := execCtx.Err(); err != nil {
+		return nil, err
+	}
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {

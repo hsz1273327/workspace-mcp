@@ -423,7 +423,7 @@ func (e *Engine) runGitOutput(ctx context.Context, dir string, gitHelper GitComm
 	}
 	withSafe = append(withSafe, finalArgs...)
 
-	cmd := exec.CommandContext(ctx, "git", withSafe...)
+	cmd := exec.Command("git", withSafe...)
 	cmd.Dir = dir
 	//Why: Prevent interactive credential prompts and isolate git + remote-helper children
 	// in their own process group with bounded WaitDelay so timeouts never hang on open pipes.

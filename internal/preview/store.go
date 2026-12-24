@@ -178,12 +178,10 @@ func (s *RedisStore) Put(ctx context.Context, art Artifact, ttl time.Duration) e
 	if strings.TrimSpace(art.ID) == "" {
 		return errors.New("artifact id is required")
 	}
-	ttlSec := int64(ttl.Seconds())
-	if ttlSec <= 0 {
-		ttlSec = 1
-	}
+	//Why: Round TTL up to avoid truncating fractional seconds below the signed exp timestamp.
+	ttlSec := ceilTTLSeconds(ttl)
 
-	payload, err := encodeArtifact(art)
+	header, err := encodeArtifactHeader(art)
 	if err != nil {
 		return err
 	}
@@ -197,12 +195,14 @@ func (s *RedisStore) Put(ctx context.Context, art Artifact, ttl time.Duration) e
 		_ = conn.Close()
 	}()
 
-	_, _, err = s.execCommandBytes(conn, r,
-		[]byte("SET"),
-		[]byte(s.keyPrefix+art.ID),
-		payload,
-		[]byte("EX"),
-		[]byte(strconv.FormatInt(ttlSec, 10)),
+	//Why: Stream the framed header and raw data directly into the RESP writer to avoid
+	// allocating a second full-size copy of the artifact payload in memory.
+	_, _, err = s.execCommandParts(conn, r,
+		[][]byte{[]byte("SET")},
+		[][]byte{[]byte(s.keyPrefix + art.ID)},
+		[][]byte{header, art.Data},
+		[][]byte{[]byte("EX")},
+		[][]byte{[]byte(strconv.FormatInt(ttlSec, 10))},
 	)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -344,23 +344,40 @@ func (s *RedisStore) execCommand(conn net.Conn, r *bufio.Reader, args ...string)
 }
 
 func (s *RedisStore) execCommandBytes(conn net.Conn, r *bufio.Reader, args ...[]byte) ([]byte, bool, error) {
-	if err := writeRESPCommand(conn, args...); err != nil {
+	parts := make([][][]byte, len(args))
+	for i, a := range args {
+		parts[i] = [][]byte{a}
+	}
+	return s.execCommandParts(conn, r, parts...)
+}
+
+func (s *RedisStore) execCommandParts(conn net.Conn, r *bufio.Reader, args ...[][]byte) ([]byte, bool, error) {
+	if err := writeRESPCommandParts(conn, args...); err != nil {
 		return nil, false, err
 	}
 	return readRESPReplyWithCap(r, s.maxBulkBytes)
 }
 
-func writeRESPCommand(w io.Writer, args ...[]byte) error {
+func writeRESPCommandParts(w io.Writer, args ...[][]byte) error {
 	bw := bufio.NewWriterSize(w, 32*1024)
 	if _, err := fmt.Fprintf(bw, "*%d\r\n", len(args)); err != nil {
 		return err
 	}
-	for _, arg := range args {
-		if _, err := fmt.Fprintf(bw, "$%d\r\n", len(arg)); err != nil {
+	for _, argParts := range args {
+		totalLen := 0
+		for _, p := range argParts {
+			totalLen += len(p)
+		}
+		if _, err := fmt.Fprintf(bw, "$%d\r\n", totalLen); err != nil {
 			return err
 		}
-		if _, err := bw.Write(arg); err != nil {
-			return err
+		for _, p := range argParts {
+			if len(p) == 0 {
+				continue
+			}
+			if _, err := bw.Write(p); err != nil {
+				return err
+			}
 		}
 		if _, err := bw.WriteString("\r\n"); err != nil {
 			return err
@@ -438,9 +455,23 @@ func readRESPLine(r *bufio.Reader) (string, error) {
 	return line[:len(line)-2], nil
 }
 
+func ceilTTLSeconds(d time.Duration) int64 {
+	if d <= 0 {
+		return 1
+	}
+	sec := d / time.Second
+	if d%time.Second != 0 {
+		sec++
+	}
+	if sec <= 0 {
+		return 1
+	}
+	return int64(sec)
+}
+
 // Binary framing for atomic single-key storage:
 // [4-byte big-endian uint32 metaJSON length][metaJSON bytes][raw file bytes]
-func encodeArtifact(art Artifact) ([]byte, error) {
+func encodeArtifactHeader(art Artifact) ([]byte, error) {
 	metaBytes, err := json.Marshal(art)
 	if err != nil {
 		return nil, fmt.Errorf("marshal artifact metadata: %w", err)
@@ -448,11 +479,10 @@ func encodeArtifact(art Artifact) ([]byte, error) {
 	if len(metaBytes) > maxMetaHeaderBytes {
 		return nil, errors.New("artifact metadata exceeds maximum header size")
 	}
-	buf := make([]byte, 4+len(metaBytes)+len(art.Data))
-	binary.BigEndian.PutUint32(buf[:4], uint32(len(metaBytes)))
-	copy(buf[4:4+len(metaBytes)], metaBytes)
-	copy(buf[4+len(metaBytes):], art.Data)
-	return buf, nil
+	header := make([]byte, 4+len(metaBytes))
+	binary.BigEndian.PutUint32(header[:4], uint32(len(metaBytes)))
+	copy(header[4:], metaBytes)
+	return header, nil
 }
 
 func decodeArtifact(raw []byte) (Artifact, error) {

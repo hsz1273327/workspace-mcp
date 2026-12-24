@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
@@ -117,7 +118,9 @@ func NewWebhookNotifier(cfg config.WebhookNotificationConfig) (*WebhookNotifier,
 	}, nil
 }
 
-// RedactedTarget returns a log-safe representation of the webhook target (scheme + host + path, no query).
+// RedactedTarget returns a query-redacted representation of the webhook target
+// (scheme + host + path, no query string). Path segments are retained for endpoint
+// identification, so avoid placing secrets in webhook URL paths.
 func (n *WebhookNotifier) RedactedTarget() string {
 	u, err := url.Parse(n.targetURL)
 	if err != nil {
@@ -171,7 +174,7 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, n.targetURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build webhook request: %w", err)
+		return redactWebhookURLError("build webhook request", n.RedactedTarget(), err)
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", "workspace-mcp-webhook")
@@ -188,7 +191,7 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 
 	resp, err := n.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("webhook POST failed: %w", err)
+		return redactWebhookURLError("webhook POST failed", n.RedactedTarget(), err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -197,12 +200,200 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 		return nil
 	}
 
-	errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxWebhookErrBodyBytes))
-	snippet := strings.TrimSpace(string(errSnippet))
+	//Why: Read enough bytes to cover the snippet plus the longest redaction pattern so a
+	// query secret straddling the 256-byte boundary is redacted before truncation.
+	maxPatternLen := maxWebhookRedactionPatternLen(n.targetURL)
+	readLimit := int64(maxWebhookErrBodyBytes + maxPatternLen)
+	errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, readLimit))
+	safePrefixBytes := len(errSnippet)
+	if int64(len(errSnippet)) == readLimit {
+		//Why: When LimitReader hits readLimit, a secret starting in the trailing
+		// maxPatternLen window may be truncated before matching. Bound redaction output
+		// by raw byte offset maxWebhookErrBodyBytes so neither trimming nor expanding
+		// [REDACTED] substitutions can pull a partial tail secret into the snippet.
+		safePrefixBytes = maxWebhookErrBodyBytes
+	}
+	snippet := strings.TrimSpace(redactWebhookSnippetPrefix(string(errSnippet), n.targetURL, safePrefixBytes))
+	if len(snippet) > maxWebhookErrBodyBytes {
+		snippet = truncateWebhookUTF8(snippet, maxWebhookErrBodyBytes)
+	}
 	if snippet != "" {
 		return fmt.Errorf("webhook returned HTTP %d: %s", resp.StatusCode, snippet)
 	}
 	return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+}
+
+// Why: http.Client.Do and URL request builders return *url.Error containing the full
+// request URL (including query-string credentials such as ?token=...). Unwrap *url.Error
+// and emit only the query-redacted target plus the underlying cause.
+func redactWebhookURLError(prefix, target string, err error) error {
+	unwrapped := err
+	for {
+		var ue *url.Error
+		if !errors.As(unwrapped, &ue) {
+			break
+		}
+		if ue.Err == nil {
+			unwrapped = errors.New("request error")
+			break
+		}
+		unwrapped = ue.Err
+	}
+	if target != "" {
+		return fmt.Errorf("%s (%s): %w", prefix, target, unwrapped)
+	}
+	return fmt.Errorf("%s: %w", prefix, unwrapped)
+}
+
+// Why: Proxies or webhook endpoints sometimes echo the request URI/query string in 4xx/5xx
+// response bodies. Scrub the configured URL, raw query, and query secret values using raw
+// input byte offsets so the safePrefixBytes cutoff is invariant to length changes from
+// [REDACTED] expansions/contractions or later trimming.
+func redactWebhookSnippetPrefix(raw, targetURL string, safePrefixBytes int) string {
+	if raw == "" || safePrefixBytes <= 0 {
+		return ""
+	}
+	cut := safePrefixBytes
+	if cut > len(raw) {
+		cut = len(raw)
+	}
+	masked := make([]bool, len(raw))
+	if targetURL != "" {
+		markPatternBytes(masked, raw, targetURL, 0)
+		if u, err := url.Parse(targetURL); err == nil && u.RawQuery != "" {
+			markPatternBytes(masked, raw, u.RawQuery, 0)
+			for k, vals := range u.Query() {
+				for _, v := range vals {
+					if v == "" {
+						continue
+					}
+					variants := webhookQueryValueVariants(v)
+					//Why: Redact short values in k=v form to avoid mangling unrelated short tokens
+					// (e.g. digits) in error bodies, while scrubbing longer values unconditionally.
+					for _, variant := range variants {
+						markPatternBytes(masked, raw, k+"="+variant, len(k)+1)
+					}
+					if len(v) >= 6 {
+						for _, variant := range variants {
+							markPatternBytes(masked, raw, variant, 0)
+						}
+					}
+				}
+			}
+		}
+	}
+	if cut < len(raw) && !masked[cut] {
+		//Why: Never split an unmasked multi-byte UTF-8 rune at the raw cutoff boundary.
+		for cut > 0 && !masked[cut-1] && !utf8.RuneStart(raw[cut]) {
+			cut--
+		}
+	}
+	var b strings.Builder
+	b.Grow(cut)
+	for i := 0; i < cut; {
+		if masked[i] {
+			b.WriteString("[REDACTED]")
+			for i < len(raw) && masked[i] {
+				i++
+			}
+			continue
+		}
+		start := i
+		for i < cut && !masked[i] {
+			i++
+		}
+		b.WriteString(raw[start:i])
+	}
+	return b.String()
+}
+
+func markPatternBytes(masked []bool, raw, pattern string, prefixSkip int) {
+	if pattern == "" || len(pattern) > len(raw) {
+		return
+	}
+	for start := 0; start <= len(raw)-len(pattern); {
+		idx := strings.Index(raw[start:], pattern)
+		if idx < 0 {
+			return
+		}
+		abs := start + idx
+		for i := abs + prefixSkip; i < abs+len(pattern); i++ {
+			masked[i] = true
+		}
+		start = abs + 1
+	}
+}
+
+// Why: url.QueryEscape can expand unescaped query characters (e.g. '/', ':', non-ASCII)
+// up to 3x raw length, so compute the exact maximum replacement pattern length rather
+// than assuming len(targetURL) is an upper bound.
+func maxWebhookRedactionPatternLen(targetURL string) int {
+	maxLen := len(targetURL)
+	u, err := url.Parse(targetURL)
+	if err != nil || u.RawQuery == "" {
+		return maxLen
+	}
+	if len(u.RawQuery) > maxLen {
+		maxLen = len(u.RawQuery)
+	}
+	for k, vals := range u.Query() {
+		for _, v := range vals {
+			if v == "" {
+				continue
+			}
+			for _, variant := range webhookQueryValueVariants(v) {
+				if l := len(k) + 1 + len(variant); l > maxLen {
+					maxLen = l
+				}
+			}
+		}
+	}
+	return maxLen
+}
+
+func webhookQueryValueVariants(v string) []string {
+	variants := []string{v}
+	add := func(s string) {
+		for _, existing := range variants {
+			if existing == s {
+				return
+			}
+		}
+		variants = append(variants, s)
+	}
+	esc := url.QueryEscape(v)
+	add(esc)
+	if strings.ContainsRune(esc, '+') {
+		pct20 := strings.ReplaceAll(esc, "+", "%20")
+		add(pct20)
+		add(lowerPercentHex(pct20))
+	}
+	add(lowerPercentHex(esc))
+	return variants
+}
+
+func lowerPercentHex(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	buf := []byte(s)
+	changed := false
+	for i := 0; i+2 < len(buf); i++ {
+		if buf[i] != '%' {
+			continue
+		}
+		for j := i + 1; j <= i+2; j++ {
+			if buf[j] >= 'A' && buf[j] <= 'F' {
+				buf[j] += 'a' - 'A'
+				changed = true
+			}
+		}
+		i += 2
+	}
+	if !changed {
+		return s
+	}
+	return string(buf)
 }
 
 func truncateWebhookUTF8(s string, maxBytes int) string {

@@ -70,7 +70,10 @@ func loadAndValidateDevContainerConfigWithContext(workspaceFolder string) (map[s
 		return nil, "", "", "", fmt.Errorf("read devcontainer config %q: %w", configPath, err)
 	}
 
-	cleaned := stripJSONC(raw)
+	cleaned, err := stripJSONC(raw)
+	if err != nil {
+		return nil, "", "", "", fmt.Errorf("invalid devcontainer config %q: %w", configPath, err)
+	}
 	var cfg map[string]any
 	if err := json.Unmarshal(cleaned, &cfg); err != nil {
 		return nil, "", "", "", fmt.Errorf("invalid devcontainer config %q: %w", configPath, err)

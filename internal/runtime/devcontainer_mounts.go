@@ -345,16 +345,21 @@ func isValidDockerVolumeName(s string) bool {
 	return true
 }
 
-func ensureMountSourceInsideWorkspace(source, workspaceFolder, label string) error {
+func resolveAndContainMountHostPath(source, workspaceFolder, label string) (string, error) {
 	resolved, err := resolveMountHostPath(source, workspaceFolder)
 	if err != nil {
-		return fmt.Errorf("%s source %q is not a safe host path: %w", label, source, err)
+		return "", fmt.Errorf("%s source %q is not a safe host path: %w", label, source, err)
 	}
 	rel, err := filepath.Rel(workspaceFolder, resolved)
 	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("%s source %q is outside the workspace root %q", label, source, workspaceFolder)
+		return "", fmt.Errorf("%s source %q is outside the workspace root %q", label, source, workspaceFolder)
 	}
-	return nil
+	return resolved, nil
+}
+
+func ensureMountSourceInsideWorkspace(source, workspaceFolder, label string) error {
+	_, err := resolveAndContainMountHostPath(source, workspaceFolder, label)
+	return err
 }
 
 func resolveMountHostPath(source, workspaceFolder string) (string, error) {

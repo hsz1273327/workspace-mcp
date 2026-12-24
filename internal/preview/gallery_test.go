@@ -12,7 +12,7 @@ import (
 )
 
 type memGalleryStore struct {
-	items map[string]Artifact
+	items     map[string]Artifact
 	failPutAt int
 	putCount  int
 }
@@ -157,6 +157,22 @@ func TestCreateGalleryCleansUpOrphansOnFailure(t *testing.T) {
 		}
 	})
 
+	t.Run("second item store put failure", func(t *testing.T) {
+		// Item 1 succeeds (put 1), item 2 fails (put 2) -> item 1 must be deleted.
+		store := &memGalleryStore{items: make(map[string]Artifact), failPutAt: 2}
+		svc := newSvc(store)
+		_, err := svc.CreateGallery(context.Background(), "item-fail", []GalleryItemInput{
+			{Filename: "a.txt", Data: []byte("a")},
+			{Filename: "b.txt", Data: []byte("b")},
+		}, 5*time.Minute, "dev-1")
+		if err == nil {
+			t.Fatal("expected error when second item Put fails")
+		}
+		if len(store.items) != 0 {
+			t.Fatalf("expected item 1 orphan to be deleted on item 2 failure, remaining: %d", len(store.items))
+		}
+	})
+
 	t.Run("manifest store put failure", func(t *testing.T) {
 		// 2 items succeed (puts 1 & 2), manifest Put (put 3) fails.
 		store := &memGalleryStore{items: make(map[string]Artifact), failPutAt: 3}
@@ -172,4 +188,33 @@ func TestCreateGalleryCleansUpOrphansOnFailure(t *testing.T) {
 			t.Fatalf("expected orphaned item artifacts to be deleted on manifest failure, remaining: %d", len(store.items))
 		}
 	})
+}
+
+func TestRenderGalleryHTMLPrefixesIconsWithBasePath(t *testing.T) {
+	manifest := galleryManifest{
+		Title:     "Prefixed",
+		ExpiresAt: "2026-12-23T17:00:00Z",
+		Items: []GalleryItemResult{
+			{
+				Label:       "Shot",
+				Filename:    "a.png",
+				MIMEType:    "image/png",
+				Kind:        "image",
+				Size:        10,
+				URL:         "https://example.com/mcp/preview/0123456789abcdef0123456789abcdef?exp=1&sig=a",
+				DownloadURL: "https://example.com/mcp/preview/0123456789abcdef0123456789abcdef?exp=1&sig=a&download=1",
+			},
+		},
+	}
+	got := renderGalleryHTML(manifest, "https://example.com/mcp")
+	for _, want := range []string{
+		`href="/mcp/icon.svg"`,
+		`href="/mcp/icon.png"`,
+		`href="/mcp/favicon.ico"`,
+		`href="/mcp/apple-touch-icon.png"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected prefixed icon href %s in HTML:\n%s", want, got)
+		}
+	}
 }

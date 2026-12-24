@@ -362,7 +362,7 @@ func resolveGitCommentPrefix(ctx context.Context, repoRoot, resolvedDir string, 
 			args = append(args, "-c", "safe.directory="+resolvedDir)
 		}
 		args = append(args, "config", "--get", key)
-		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd := exec.Command("git", args...)
 		cmd.Dir = repoRoot
 		cmd.Env = cmdEnv
 		out, err := procutil.OutputWithContext(ctx, cmd)
@@ -403,7 +403,7 @@ func readReusedCommitMessage(ctx context.Context, repoRoot, resolvedDir string, 
 		args = append(args, "-c", "safe.directory="+resolvedDir)
 	}
 	args = append(args, "log", "-1", "--format=%B", trimmed, "--")
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.Command("git", args...)
 	cmd.Dir = repoRoot
 	cmd.Env = cmdEnv
 	out, err := procutil.OutputWithContext(ctx, cmd)

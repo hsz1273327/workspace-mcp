@@ -201,7 +201,7 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		"client_id", clientID,
 		"item_count", len(storedItems),
 		"total_bytes", totalBytes,
-		"ttl_seconds", int64(effectiveTTL.Seconds()),
+		"ttl_seconds", ceilTTLSeconds(effectiveTTL),
 	)
 
 	return GalleryCreateResult{
@@ -212,7 +212,7 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		TotalBytes: totalBytes,
 		Items:      storedItems,
 		ExpiresAt:  expiresAt.Format(time.RFC3339),
-		TTLSeconds: int64(effectiveTTL.Seconds()),
+		TTLSeconds: ceilTTLSeconds(effectiveTTL),
 	}, nil
 }
 
@@ -236,13 +236,25 @@ func (s *Service) serveGalleryHTML(w http.ResponseWriter, r *http.Request, art A
 }
 
 func renderGalleryHTML(m galleryManifest, publicBaseURL string) string {
+	baseTrim := strings.TrimRight(publicBaseURL, "/")
+	var originPrefix, basePath string
+	if parsedBase, err := url.Parse(baseTrim); err == nil {
+		if parsedBase.Scheme != "" && parsedBase.Host != "" {
+			originPrefix = parsedBase.Scheme + "://" + parsedBase.Host
+		}
+		basePath = strings.TrimRight(parsedBase.Path, "/")
+	}
+	iconHref := func(name string) string {
+		return html.EscapeString(basePath + name)
+	}
+
 	var b strings.Builder
 	b.WriteString("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
 	b.WriteString("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
-	b.WriteString("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/icon.svg\">")
-	b.WriteString("<link rel=\"icon\" type=\"image/png\" sizes=\"128x128\" href=\"/icon.png\">")
-	b.WriteString("<link rel=\"shortcut icon\" href=\"/favicon.ico\">")
-	b.WriteString("<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">")
+	fmt.Fprintf(&b, "<link rel=\"icon\" type=\"image/svg+xml\" href=\"%s\">", iconHref("/icon.svg"))
+	fmt.Fprintf(&b, "<link rel=\"icon\" type=\"image/png\" sizes=\"128x128\" href=\"%s\">", iconHref("/icon.png"))
+	fmt.Fprintf(&b, "<link rel=\"shortcut icon\" href=\"%s\">", iconHref("/favicon.ico"))
+	fmt.Fprintf(&b, "<link rel=\"apple-touch-icon\" href=\"%s\">", iconHref("/apple-touch-icon.png"))
 	b.WriteString("<title>")
 	b.WriteString(html.EscapeString(m.Title))
 	b.WriteString("</title><style>")
@@ -262,11 +274,6 @@ func renderGalleryHTML(m galleryManifest, publicBaseURL string) string {
 	fmt.Fprintf(&b, "%d items &middot; expires %s", len(m.Items), html.EscapeString(m.ExpiresAt))
 	b.WriteString("</div></header><main class=\"grid\">")
 
-	baseTrim := strings.TrimRight(publicBaseURL, "/")
-	var originPrefix string
-	if parsedBase, err := url.Parse(baseTrim); err == nil && parsedBase.Scheme != "" && parsedBase.Host != "" {
-		originPrefix = parsedBase.Scheme + "://" + parsedBase.Host
-	}
 	toSameOrigin := func(u string) string {
 		if originPrefix != "" && baseTrim != "" && strings.HasPrefix(u, baseTrim+"/") {
 			return strings.TrimPrefix(u, originPrefix)

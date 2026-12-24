@@ -451,10 +451,14 @@ func resolveDevContainerConfig(workspaceFolder string, lookupEnv func(string) (s
 		if err := validateParsedDevContainerConfig(cfg, configPath, dcDirResolved, resolvedFolder); err != nil {
 			return nil, false, err
 		}
-		if err := normalizeOverrideBuildPaths(cfg, dcDirResolved, resolvedFolder); err != nil {
-			return nil, false, err
-		}
-		normalizeOverrideMountPaths(cfg, resolvedFolder)
+	}
+	//Why: Always normalize build and mount paths because callers always pass the validated
+	// snapshot via --override-config to eliminate the config TOCTOU window.
+	if err := normalizeOverrideBuildPaths(cfg, dcDirResolved, resolvedFolder); err != nil {
+		return nil, false, err
+	}
+	if err := normalizeOverrideMountPaths(cfg, resolvedFolder); err != nil {
+		return nil, false, err
 	}
 	return cfg, changed, nil
 }

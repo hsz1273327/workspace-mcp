@@ -31,13 +31,25 @@ func WaitBeforeReap(cmd *exec.Cmd) bool {
 	changes := []unix.Kevent_t{ev}
 	events := make([]unix.Kevent_t, 1)
 	for {
-		_, err := unix.Kevent(kq, changes, events, nil)
-		if err == nil || errors.Is(err, unix.ESRCH) {
-			return true
-		}
+		n, err := unix.Kevent(kq, changes, events, nil)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
-		return false
+		//Why: Treat ESRCH and any non-EINTR error as failure rather than success
+		// because ESRCH can indicate the leader was already reaped, breaking the
+		// un-reaped zombie guarantee.
+		if err != nil {
+			return false
+		}
+		//Why: Kevent can report registration failures via EV_ERROR in events[0]
+		// with err == nil; require a single EVFILT_PROC NOTE_EXIT event without EV_ERROR.
+		return isBSDExitEvent(n, events[0])
 	}
+}
+
+func isBSDExitEvent(n int, ev unix.Kevent_t) bool {
+	return n == 1 &&
+		ev.Filter == unix.EVFILT_PROC &&
+		ev.Flags&unix.EV_ERROR == 0 &&
+		ev.Fflags&unix.NOTE_EXIT != 0
 }

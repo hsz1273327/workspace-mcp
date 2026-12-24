@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -128,6 +129,16 @@ func PinProcessGroup(cmd *exec.Cmd) *ProcessGroupPin {
 // (for lifecycle tracking only; it does not authorize post-reap numeric signaling).
 func (p *ProcessGroupPin) Pinned() bool {
 	return p != nil && !p.closed.Load()
+}
+
+// Signal sends sig directly to the pinned leader via pidfd_send_signal.
+// Why: Unlike kill(pid, sig), pidfd_send_signal targets the kernel struct pid
+// and cannot signal an unrelated recycled process after reap.
+func (p *ProcessGroupPin) Signal(sig syscall.Signal) error {
+	if p == nil || p.closed.Load() || sig <= 0 {
+		return os.ErrProcessDone
+	}
+	return pidfdSendSignalFn(p.fd, sig, nil, 0)
 }
 
 // Close releases the pinned pidfd idempotently.

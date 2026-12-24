@@ -361,6 +361,41 @@ func TestWaitBGAndCompletionNotification(t *testing.T) {
 	}
 }
 
+func TestDispatchNotificationRedactsCommandSecrets(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+
+	const secret = "sk-notify-redact-secret-999"
+	mgr.output.AddRedactValues(secret)
+	mn := &mockNotifier{ch: make(chan notify.TaskCompletionEvent, 1)}
+	mgr.SetNotifier(mn)
+
+	mgr.dispatchNotification(notify.TaskCompletionEvent{
+		TaskID:     "bg-redact-1",
+		Project:    proj + "/" + secret,
+		WorkDir:    proj + "/dir-" + secret,
+		Command:    "curl -H 'Authorization: Bearer " + secret + "' https://example.com",
+		OutputTail: "leaked=" + secret,
+		Status:     string(BGStatusCompleted),
+	})
+
+	select {
+	case ev := <-mn.ch:
+		for field, val := range map[string]string{
+			"Command":    ev.Command,
+			"WorkDir":    ev.WorkDir,
+			"Project":    ev.Project,
+			"OutputTail": ev.OutputTail,
+		} {
+			if strings.Contains(val, secret) {
+				t.Fatalf("expected secret in %s to be redacted, got %q", field, val)
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for redacted notification")
+	}
+}
+
 func TestPruneFinishedAndCleanExpiredLogs(t *testing.T) {
 	mgr, proj := newTestManager(t, 4)
 	defer mgr.Shutdown()

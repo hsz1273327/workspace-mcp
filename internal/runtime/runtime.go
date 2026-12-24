@@ -74,7 +74,8 @@ func (e *DirectExecutor) Mode() Mode {
 
 // PrepareCommand builds a direct host exec.Cmd rooted at spec.WorkDir.
 func (e *DirectExecutor) PrepareCommand(ctx context.Context, spec CommandSpec) (*exec.Cmd, error) {
-	cmd := exec.CommandContext(ctx, spec.Command, spec.Args...)
+	//Why: Keep cmd.ctx nil to stay consistent with DevContainerExecutor.PrepareCommand and avoid watchCtx + WaitDelay bypass.
+	cmd := exec.Command(spec.Command, spec.Args...)
 	cmd.Dir = spec.WorkDir
 	if len(spec.Env) > 0 {
 		cmd.Env = spec.Env
@@ -172,59 +173,62 @@ func (e *DevContainerExecutor) Mode() Mode {
 }
 
 func (e *DevContainerExecutor) workspaceLock(folder string) *sync.Mutex {
+	key := normalizeRepoKey(folder)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.wsLocks == nil {
 		e.wsLocks = make(map[string]*sync.Mutex)
 	}
-	lk, ok := e.wsLocks[folder]
+	lk, ok := e.wsLocks[key]
 	if !ok {
 		lk = &sync.Mutex{}
-		e.wsLocks[folder] = lk
+		e.wsLocks[key] = lk
 	}
 	return lk
 }
 
 func (e *DevContainerExecutor) buildDevContainerUpArgs(workspaceFolder string, rebuild bool) ([]string, func(), error) {
 	noop := func() {}
-	if err := e.validateConfig(workspaceFolder); err != nil {
-		return nil, noop, err
+	folder := normalizeRepoKey(workspaceFolder)
+	if folder == "" {
+		return nil, noop, errors.New("workspace folder cannot be empty")
 	}
 	args := []string{"up"}
 	if rebuild {
 		args = append(args, "--remove-existing-container")
 	}
-	cleanup := noop
-	if hasDevContainerConfig(workspaceFolder) {
-		lookupEnv := envSliceLookup(e.sanitizeEnv(os.Environ()))
-		cfg, changed, err := resolveDevContainerConfig(workspaceFolder, lookupEnv)
-		if err != nil {
-			return nil, noop, err
+	//Why: Perform a single load-to-snapshot via resolveDevContainerConfig and fail closed
+	// on any error including os.ErrNotExist. Never fall back to a second unpinned
+	// validateConfig read, which would allow a config created mid-flight to run without
+	// --override-config.
+	lookupEnv := envSliceLookup(e.sanitizeEnv(os.Environ()))
+	cfg, _, err := resolveDevContainerConfig(folder, lookupEnv)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, noop, fmt.Errorf("repository %q has no .devcontainer/devcontainer.json: %w", folder, err)
 		}
-		if changed {
-			data, err := json.Marshal(cfg)
-			if err != nil {
-				return nil, noop, fmt.Errorf("marshal resolved devcontainer config: %w", err)
-			}
-			f, err := os.CreateTemp("", "workspace-mcp-devcontainer-*.json")
-			if err != nil {
-				return nil, noop, fmt.Errorf("create devcontainer override config: %w", err)
-			}
-			overridePath := f.Name()
-			if _, err := f.Write(data); err != nil {
-				_ = f.Close()
-				_ = os.Remove(overridePath)
-				return nil, noop, fmt.Errorf("write devcontainer override config: %w", err)
-			}
-			if err := f.Close(); err != nil {
-				_ = os.Remove(overridePath)
-				return nil, noop, fmt.Errorf("close devcontainer override config: %w", err)
-			}
-			args = append(args, "--override-config", overridePath)
-			cleanup = func() { _ = os.Remove(overridePath) }
-		}
+		return nil, noop, err
 	}
-	args = append(args, "--workspace-folder", workspaceFolder)
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, noop, fmt.Errorf("marshal resolved devcontainer config: %w", err)
+	}
+	f, err := os.CreateTemp("", "workspace-mcp-devcontainer-*.json")
+	if err != nil {
+		return nil, noop, fmt.Errorf("create devcontainer override config: %w", err)
+	}
+	overridePath := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(overridePath)
+		return nil, noop, fmt.Errorf("write devcontainer override config: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(overridePath)
+		return nil, noop, fmt.Errorf("close devcontainer override config: %w", err)
+	}
+	cleanup := func() { _ = os.Remove(overridePath) }
+	args = append(args, "--override-config", overridePath, "--workspace-folder", folder)
 	return args, cleanup, nil
 }
 
@@ -237,7 +241,8 @@ func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceF
 	if _, err := exec.LookPath(e.cli); err != nil {
 		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
-	cmd := exec.CommandContext(ctx, e.cli, args...)
+	//Why: Keep cmd.ctx nil so procutil.RunWithContext owns cancellation without Go's watchCtx + WaitDelay bypass.
+	cmd := exec.Command(e.cli, args...)
 	cmd.Dir = workspaceFolder
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := runBoundedCombinedOutput(ctx, cmd, maxDevContainerLifecycleOutputBytes)
@@ -260,7 +265,8 @@ func (e *DevContainerExecutor) validateConfig(workspaceFolder string) error {
 // EnsureUp starts or reuses the Dev Container for workspaceFolder on demand.
 // Concurrent calls for the same workspaceFolder are serialized to avoid duplicate startups.
 func (e *DevContainerExecutor) EnsureUp(ctx context.Context, workspaceFolder string) error {
-	folder := strings.TrimSpace(workspaceFolder)
+	//Why: Normalize once at entry so locks, tracking, docker label queries, and CLI args agree.
+	folder := normalizeRepoKey(workspaceFolder)
 	if folder == "" {
 		return errors.New("workspace folder cannot be empty")
 	}
@@ -292,9 +298,10 @@ func (e *DevContainerExecutor) EnsureUp(ctx context.Context, workspaceFolder str
 // when a minimal container image does not ship bash and automatic cd when spec.WorkDir
 // points to a subdirectory inside spec.RepoRoot.
 func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandSpec) (*exec.Cmd, error) {
-	folder := strings.TrimSpace(spec.RepoRoot)
+	//Why: Normalize once at entry so exec args, EnsureUp locks/tracking, and label filters agree.
+	folder := normalizeRepoKey(spec.RepoRoot)
 	if folder == "" {
-		folder = spec.WorkDir
+		folder = normalizeRepoKey(spec.WorkDir)
 	}
 	if err := e.EnsureUp(ctx, folder); err != nil {
 		return nil, err
@@ -303,7 +310,8 @@ func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandS
 	relSubDir := computeRelativeSubdir(folder, spec.WorkDir)
 	args := buildDevContainerExecArgs(folder, relSubDir, spec.ExecID, spec.Command, spec.Args)
 
-	cmd := exec.CommandContext(ctx, e.cli, args...)
+	//Why: Keep cmd.ctx nil so callers using ConfigureManagedProcessGroup/WaitWithContext do not spawn Go's watchCtx.
+	cmd := exec.Command(e.cli, args...)
 	cmd.Dir = spec.WorkDir
 	if len(spec.Env) > 0 {
 		cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(spec.Env))
@@ -317,7 +325,8 @@ func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandS
 // CleanupExecution terminates any orphaned in-container processes tagged with
 // WORKSPACE_MCP_EXEC_ID=<execID> inside the running Dev Container for workspaceFolder.
 func (e *DevContainerExecutor) CleanupExecution(ctx context.Context, workspaceFolder, execID string) error {
-	folder := strings.TrimSpace(workspaceFolder)
+	//Why: Normalize once at entry so docker label filters match EnsureUp/Stop tracking keys.
+	folder := normalizeRepoKey(workspaceFolder)
 	id := strings.TrimSpace(execID)
 	if folder == "" || id == "" || e.cleanupExecFn == nil {
 		return nil
@@ -370,29 +379,41 @@ func buildDevContainerExecArgs(workspaceFolder, relSubDir, execID, command strin
 
 // Touch records the latest activity timestamp for workspaceFolder to support idle container tracking.
 func (e *DevContainerExecutor) Touch(workspaceFolder string) {
+	key := normalizeRepoKey(workspaceFolder)
+	if key == "" {
+		return
+	}
 	e.mu.Lock()
-	e.lastUsed[workspaceFolder] = e.nowFn()
+	if e.lastUsed == nil {
+		e.lastUsed = make(map[string]time.Time)
+	}
+	e.lastUsed[key] = e.nowFn()
 	e.mu.Unlock()
 }
 
 // TouchIfTracked refreshes the activity timestamp for workspaceFolder only if it is
 // already tracked as an active Dev Container, avoiding spurious tracking of direct-mode repos.
 func (e *DevContainerExecutor) TouchIfTracked(workspaceFolder string) {
-	if workspaceFolder == "" {
+	key := normalizeRepoKey(workspaceFolder)
+	if key == "" {
 		return
 	}
 	e.mu.Lock()
-	if _, ok := e.lastUsed[workspaceFolder]; ok {
-		e.lastUsed[workspaceFolder] = e.nowFn()
+	if _, ok := e.lastUsed[key]; ok {
+		e.lastUsed[key] = e.nowFn()
 	}
 	e.mu.Unlock()
 }
 
 // LastUsed returns the most recent usage timestamp for workspaceFolder, if tracked.
 func (e *DevContainerExecutor) LastUsed(workspaceFolder string) (time.Time, bool) {
+	key := normalizeRepoKey(workspaceFolder)
+	if key == "" {
+		return time.Time{}, false
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	t, ok := e.lastUsed[workspaceFolder]
+	t, ok := e.lastUsed[key]
 	return t, ok
 }
 
@@ -414,8 +435,14 @@ func (e *DevContainerExecutor) ReclaimIdle(ctx context.Context, idleTTL time.Dur
 	e.mu.Unlock()
 
 	var reclaimed []string
+	normActive := make(map[string]struct{}, len(activeFolders))
+	for k := range activeFolders {
+		if nk := normalizeRepoKey(k); nk != "" {
+			normActive[nk] = struct{}{}
+		}
+	}
 	for _, dir := range stale {
-		if _, active := activeFolders[dir]; active {
+		if _, active := normActive[normalizeRepoKey(dir)]; active {
 			slog.Debug("skipping idle devcontainer reclaim due to active task", "repo_root", dir)
 			e.TouchIfTracked(dir)
 			continue
@@ -442,20 +469,17 @@ func (e *DevContainerExecutor) ReclaimIdle(ctx context.Context, idleTTL time.Dur
 				return
 			}
 
+			//Why: Evict unconditionally after stopFn succeeds so a concurrent TouchIfTracked
+			// cannot leave a stopped container tracked and cause task-layer lifecycle guards to
+			// skip implicit `devcontainer up` checks.
 			e.mu.Lock()
-			evicted := false
-			if curTS, exists := e.lastUsed[dir]; exists && curTS.Equal(ts) {
-				delete(e.lastUsed, dir)
-				evicted = true
-			}
+			delete(e.lastUsed, dir)
 			e.mu.Unlock()
-			if evicted {
-				slog.Info("reclaimed idle devcontainer",
-					"repo_root", dir,
-					"idle_for", idleFor.Round(time.Second).String(),
-				)
-				reclaimed = append(reclaimed, dir)
-			}
+			slog.Info("reclaimed idle devcontainer",
+				"repo_root", dir,
+				"idle_for", idleFor.Round(time.Second).String(),
+			)
+			reclaimed = append(reclaimed, dir)
 		}()
 	}
 	return reclaimed
@@ -470,7 +494,7 @@ func (e *DevContainerExecutor) isDevContainerRunning(ctx context.Context, worksp
 	defer cancel()
 
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
-	psCmd := exec.CommandContext(checkCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
+	psCmd := exec.Command(dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := procutil.OutputWithContext(checkCtx, psCmd)
 	if err != nil {
@@ -488,7 +512,7 @@ func (e *DevContainerExecutor) cleanupDevContainerExecByID(ctx context.Context, 
 	defer cancel()
 
 	filter := "label=devcontainer.local_folder=" + workspaceFolder
-	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
+	psCmd := exec.Command(dockerPath, "ps", "-q", "--filter", filter, "--filter", "status=running")
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := procutil.OutputWithContext(listCtx, psCmd)
 	if err != nil {
@@ -502,7 +526,7 @@ func (e *DevContainerExecutor) cleanupDevContainerExecByID(ctx context.Context, 
 	var firstErr error
 	for _, cid := range ids {
 		killCtx, killCancel := context.WithTimeout(ctx, 10*time.Second)
-		cmd := exec.CommandContext(killCtx, dockerPath, "exec", cid, "sh", "-c", devContainerCleanupExecScript, "_", execID)
+		cmd := exec.Command(dockerPath, "exec", cid, "sh", "-c", devContainerCleanupExecScript, "_", execID)
 		cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 		runErr := procutil.RunWithContext(killCtx, cmd)
 		killCancel()
@@ -522,7 +546,7 @@ func (e *DevContainerExecutor) stopDevContainerByFolder(ctx context.Context, wor
 	defer cancel()
 
 	filter := "label=devcontainer.local_folder=" + workDir
-	psCmd := exec.CommandContext(listCtx, dockerPath, "ps", "-q", "--filter", filter)
+	psCmd := exec.Command(dockerPath, "ps", "-q", "--filter", filter)
 	psCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := procutil.OutputWithContext(listCtx, psCmd)
 	if err != nil {
@@ -536,24 +560,20 @@ func (e *DevContainerExecutor) stopDevContainerByFolder(ctx context.Context, wor
 	stopCtx, stopCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer stopCancel()
 	args := append([]string{"stop"}, ids...)
-	stopCmd := exec.CommandContext(stopCtx, dockerPath, args...)
+	stopCmd := exec.Command(dockerPath, args...)
 	stopCmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	return procutil.RunWithContext(stopCtx, stopCmd)
 }
 
 // IsTracked reports whether folder currently has a tracked Dev Container entry.
 func (e *DevContainerExecutor) IsTracked(folder string) bool {
-	trimmed := strings.TrimSpace(folder)
-	if trimmed == "" {
+	key := normalizeRepoKey(folder)
+	if key == "" {
 		return false
 	}
-	cleaned := normalizeRepoKey(trimmed)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, ok := e.lastUsed[trimmed]; ok {
-		return true
-	}
-	_, ok := e.lastUsed[cleaned]
+	_, ok := e.lastUsed[key]
 	return ok
 }
 
@@ -631,40 +651,11 @@ func (r *Router) rememberDevContainerRepo(repoRoot string) {
 		return
 	}
 	r.mu.Lock()
+	//Why: Remove any prior direct-mode entry when a DevContainer is explicitly tracked/started
+	// so subsequent ResolveChecked calls do not reject it as a silent upgrade.
+	delete(r.knownDirectRepos, key)
 	r.knownDevContainerRepos[key] = struct{}{}
 	r.mu.Unlock()
-}
-
-func (r *Router) isKnownDevContainerRepo(repoRoot string) bool {
-	key := normalizeRepoKey(repoRoot)
-	if key == "" {
-		return false
-	}
-	r.mu.Lock()
-	_, ok := r.knownDevContainerRepos[key]
-	r.mu.Unlock()
-	return ok
-}
-
-func (r *Router) rememberDirectRepo(repoRoot string) {
-	key := normalizeRepoKey(repoRoot)
-	if key == "" {
-		return
-	}
-	r.mu.Lock()
-	r.knownDirectRepos[key] = struct{}{}
-	r.mu.Unlock()
-}
-
-func (r *Router) isKnownDirectRepo(repoRoot string) bool {
-	key := normalizeRepoKey(repoRoot)
-	if key == "" {
-		return false
-	}
-	r.mu.Lock()
-	_, ok := r.knownDirectRepos[key]
-	r.mu.Unlock()
-	return ok
 }
 
 // ResolveChecked selects the appropriate Executor for projectName and repoRoot, returning an
@@ -685,27 +676,43 @@ func (r *Router) ResolveChecked(projectName, repoRoot string) (Executor, error) 
 	case ModeDevContainer:
 		return r.devContainer, nil
 	default:
-		if hasDevContainerConfig(repoRoot) {
-			if mode == ModeAuto && r.isKnownDirectRepo(repoRoot) {
-				slog.Warn("refusing silent upgrade from direct control-plane execution to DevContainer",
-					"project", projectName,
-					"repo_root", repoRoot,
-				)
-				return nil, fmt.Errorf("refusing silent upgrade from control-plane direct execution to DevContainer for %q: .devcontainer/devcontainer.json appeared mid-session after this repository was already resolved to direct execution; restart workspace-mcp or explicitly set runtime.overrides[%q]: devcontainer", projectName, projectName)
+		//Why: Hold r.mu across the single config observation, anti-upgrade/anti-downgrade
+		// checks, and repo-set update so concurrent resolves during a config transition
+		// cannot add the same repository to both knownDirectRepos and knownDevContainerRepos.
+		key := normalizeRepoKey(repoRoot)
+		r.mu.Lock()
+		hasCfg := hasDevContainerConfig(repoRoot)
+		if hasCfg {
+			if mode == ModeAuto {
+				if _, isDirect := r.knownDirectRepos[key]; key != "" && isDirect {
+					r.mu.Unlock()
+					slog.Warn("refusing silent upgrade from direct control-plane execution to DevContainer",
+						"project", projectName,
+						"repo_root", repoRoot,
+					)
+					return nil, fmt.Errorf("refusing silent upgrade from control-plane direct execution to DevContainer for %q: .devcontainer/devcontainer.json appeared mid-session after this repository was already resolved to direct execution; restart workspace-mcp or explicitly set runtime.overrides[%q]: devcontainer", projectName, projectName)
+				}
 			}
-			r.rememberDevContainerRepo(repoRoot)
+			if key != "" {
+				r.knownDevContainerRepos[key] = struct{}{}
+			}
+			r.mu.Unlock()
 			return r.devContainer, nil
 		}
-		if r.isKnownDevContainerRepo(repoRoot) || r.devContainer.IsTracked(repoRoot) {
+		_, isDev := r.knownDevContainerRepos[key]
+		tracked := r.devContainer.IsTracked(repoRoot)
+		if (key != "" && isDev) || tracked {
+			r.mu.Unlock()
 			slog.Warn("refusing silent downgrade from DevContainer to direct control-plane execution",
 				"project", projectName,
 				"repo_root", repoRoot,
 			)
 			return nil, fmt.Errorf("refusing silent downgrade from DevContainer to control-plane direct execution for %q: .devcontainer/devcontainer.json was previously present or a Dev Container is tracked, but the config file is now missing; restore .devcontainer/devcontainer.json or explicitly set runtime.overrides[%q]: direct", projectName, projectName)
 		}
-		if mode == ModeAuto {
-			r.rememberDirectRepo(repoRoot)
+		if mode == ModeAuto && key != "" {
+			r.knownDirectRepos[key] = struct{}{}
 		}
+		r.mu.Unlock()
 		return r.direct, nil
 	}
 }

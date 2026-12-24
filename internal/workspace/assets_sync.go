@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // SyncInbox triggers an administrator-configured internal HTTP POST endpoint (such as rclone rcd)
@@ -94,15 +95,16 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSyncRespBytes))
+	//Why: Read limit+1 bytes so oversized job-status responses fail loudly instead of silently
+	// failing JSON unmarshal and stalling polling forever on finished=false.
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSyncRespBytes+1))
 	if readErr != nil {
 		return nil, fmt.Errorf("read inbox sync response: %w", readErr)
 	}
-	previewBytes := bodyBytes
-	if len(previewBytes) > maxSyncRespPreview {
-		previewBytes = previewBytes[:maxSyncRespPreview]
+	if len(bodyBytes) > maxSyncRespBytes {
+		return nil, fmt.Errorf("inbox sync failed with HTTP %d: response exceeded %d byte limit", resp.StatusCode, maxSyncRespBytes)
 	}
-	preview := strings.TrimSpace(string(previewBytes))
+	preview := strings.TrimSpace(truncateUTF8Bytes(bodyBytes, maxSyncRespPreview))
 	durationMs := time.Since(start).Milliseconds()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -320,6 +322,17 @@ func extractAsyncJobID(body []byte) (any, bool) {
 	default:
 		return v, true
 	}
+}
+
+func truncateUTF8Bytes(b []byte, maxBytes int) string {
+	if len(b) <= maxBytes {
+		return string(b)
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return string(b[:cut])
 }
 
 func extractJSONErrorMessage(body []byte) string {

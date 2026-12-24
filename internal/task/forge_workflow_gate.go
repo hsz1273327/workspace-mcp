@@ -291,7 +291,7 @@ func gitHasHeadStrict(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 		args = append(args, "-c", "safe.directory="+resolvedDir)
 	}
 	args = append(args, "rev-parse", "--verify", "-q", "HEAD")
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.Command("git", args...)
 	cmd.Dir = repoRoot
 	cmd.Env = cmdEnv
 	_, err := procutil.OutputWithContext(ctx, cmd)

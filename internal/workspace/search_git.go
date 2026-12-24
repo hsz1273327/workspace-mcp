@@ -122,16 +122,23 @@ func (s *Service) searchCodeBuiltin(ctx context.Context, searchRoot string, re *
 			return nil
 		}
 		fullPath := filepath.Join(searchRoot, filepath.FromSlash(relPath))
-		if s.hasSkippedRepoSegment(fullPath) {
+		if s.guard.IsReservedPath(fullPath) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		}
+		//Why: Keep vendor/node_modules/.venv skips directory-only so regular files with those
+		// names stay searchable (matching ListDir), while skipping .git regardless of entry type.
 		if d.IsDir() {
-			if isSkippedRepoDirName(d.Name()) {
+			if s.hasSkippedRepoSegment(fullPath) || isSkippedRepoDirName(d.Name()) {
 				return fs.SkipDir
 			}
+			return nil
+		}
+		// Check parent directory segments so direct searchCodeBuiltin callers still block
+		// files under vendor/node_modules/.venv while keeping a regular file named vendor searchable.
+		if s.hasSkippedRepoSegment(filepath.Dir(fullPath)) || strings.EqualFold(security.NormalizePathSegment(d.Name()), ".git") {
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
@@ -264,27 +271,51 @@ func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, 
 	gitArgs = append(gitArgs, "-C", workDir, "status", "--porcelain=v2", "--branch")
 
 	const maxGitStatusBytes = 4 * 1024 * 1024
-	var outBuf boundedBuffer
-	outBuf.limit = maxGitStatusBytes
+	const maxGitStderrBytes = 64 * 1024
+	var stdoutBuf boundedBuffer
+	stdoutBuf.limit = maxGitStatusBytes
+	var stderrBuf boundedBuffer
+	stderrBuf.limit = maxGitStderrBytes
 
-	cmd := exec.CommandContext(cmdCtx, "git", gitArgs...)
+	cmd := exec.Command("git", gitArgs...)
 	//Why: Use a minimal allowlisted environment plus SafeGitEnvPairs so read-only git status
 	// never exposes ambient control-plane secret environment variables to git subprocesses.
 	cmd.Env = safeGitStatusEnv()
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	//Why: Keep stdout and stderr separate so git warnings on stderr never corrupt porcelain v2
+	// entry parsing or flip Clean to false.
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
 	if beforeGitStatusExecHook != nil {
 		beforeGitStatusExecHook()
 	}
-	err = procutil.RunWithContext(cmdCtx, cmd)
-	out := outBuf.Bytes()
-	if err != nil {
-		return nil, fmt.Errorf("git status failed: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	//Why: Re-verify the directory handle after git completes so any concurrent symlink swap
-	// between pinning and git -C execution cannot leak status from an external repository.
+	//Why: Re-verify the pinned directory immediately before invoking git -C so a swap before
+	// exec is rejected without executing git against an external repository.
 	if err := s.verifyPinnedDirUnchanged(workDir, pinnedDir); err != nil {
 		return nil, err
+	}
+	err = procutil.RunWithContext(cmdCtx, cmd)
+	//Why: Verify the pinned directory BEFORE returning any git error/stderr or parsing stdout
+	// so persistent swaps during execution cannot leak stderr or status output from an external
+	// repo. (Defense-in-depth: a transient A -> outside -> A swap strictly inside git -C execution
+	// remains a known path-string limitation on platforms where git cannot take a dirfd directly.)
+	if verifyErr := s.verifyPinnedDirUnchanged(workDir, pinnedDir); verifyErr != nil {
+		return nil, verifyErr
+	}
+	out := stdoutBuf.Bytes()
+	if err != nil {
+		detail := strings.TrimSpace(string(stderrBuf.Bytes()))
+		if stderrBuf.truncated {
+			detail += " (stderr truncated)"
+		}
+		if detail == "" {
+			detail = strings.TrimSpace(string(out))
+		}
+		return nil, fmt.Errorf("git status failed: %w (%s)", err, detail)
+	}
+	//Why: Fail loudly on truncated stdout rather than returning a silently cut-off porcelain
+	// status that could miss dirty files.
+	if stdoutBuf.truncated {
+		return nil, fmt.Errorf("git status output exceeded %d byte limit", maxGitStatusBytes)
 	}
 
 	res := &GitStatusResult{

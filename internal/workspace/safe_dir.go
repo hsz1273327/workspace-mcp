@@ -3,8 +3,6 @@ package workspace
 import (
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -34,58 +32,7 @@ func (s *Service) openPinnedDir(resolvedDir string) (*os.Root, error) {
 // openPinnedDirUnderRoot pins resolvedDir beneath rootAbs as an *os.Root by descending
 // one path segment at a time while rejecting symlinks and non-directories.
 func openPinnedDirUnderRoot(rootAbs, resolvedDir string) (*os.Root, error) {
-	rel, err := filepath.Rel(rootAbs, resolvedDir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return nil, fmt.Errorf("directory %q escapes workspace root", resolvedDir)
-	}
-
-	cur, err := security.OpenSafeOSRoot(rootAbs)
-	if err != nil {
-		return nil, fmt.Errorf("open workspace root: %w", err)
-	}
-	if rel == "." || rel == "" {
-		return cur, nil
-	}
-
-	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
-		if seg == "" || seg == "." {
-			continue
-		}
-		if seg == ".." {
-			_ = cur.Close()
-			return nil, fmt.Errorf("directory %q contains parent traversal", resolvedDir)
-		}
-		info, statErr := cur.Lstat(seg)
-		if statErr != nil {
-			_ = cur.Close()
-			return nil, fmt.Errorf("stat directory segment %q: %w", seg, statErr)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			_ = cur.Close()
-			return nil, fmt.Errorf("directory %q contains symlink component %q", resolvedDir, seg)
-		}
-		if !info.IsDir() {
-			_ = cur.Close()
-			return nil, fmt.Errorf("path component %q is not a directory", seg)
-		}
-		next, openErr := cur.OpenRoot(seg)
-		_ = cur.Close()
-		if openErr != nil {
-			return nil, fmt.Errorf("open directory segment %q: %w", seg, openErr)
-		}
-		//Why: Confirm the opened directory inode matches the Lstat'd directory to
-		// close the TOCTOU window if seg was swapped between Lstat and OpenRoot.
-		openedInfo, openedStatErr := next.Stat(".")
-		if openedStatErr != nil || !os.SameFile(info, openedInfo) {
-			_ = next.Close()
-			if openedStatErr != nil {
-				return nil, fmt.Errorf("stat opened directory segment %q: %w", seg, openedStatErr)
-			}
-			return nil, fmt.Errorf("directory %q component %q changed concurrently", resolvedDir, seg)
-		}
-		cur = next
-	}
-	return cur, nil
+	return security.OpenSafeOSRootUnderBase(rootAbs, resolvedDir)
 }
 
 // verifyPinnedDirUnchanged re-walks resolvedDir from the workspace root without following

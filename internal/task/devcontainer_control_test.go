@@ -304,8 +304,9 @@ func TestControlDevContainerUpAndRebuildBackgroundLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read rebuild args: %v", err)
 	}
-	if got, want := strings.Join(strings.Fields(string(rawArgs)), " "), "up --remove-existing-container --workspace-folder "+repo; got != want {
-		t.Fatalf("unexpected background rebuild CLI args: got %q, want %q", got, want)
+	gotArgs := strings.Fields(string(rawArgs))
+	if len(gotArgs) != 6 || gotArgs[0] != "up" || gotArgs[1] != "--remove-existing-container" || gotArgs[2] != "--override-config" || !filepath.IsAbs(gotArgs[3]) || strings.HasPrefix(gotArgs[3], "-") || !strings.HasPrefix(filepath.Base(gotArgs[3]), "workspace-mcp-devcontainer-") || gotArgs[4] != "--workspace-folder" || gotArgs[5] != repo {
+		t.Fatalf("unexpected background rebuild CLI args: got %q", gotArgs)
 	}
 }
 
@@ -802,5 +803,49 @@ func TestControlDevContainerBG_CleansUpOverrideConfigOnStartFailure(t *testing.T
 	}
 	if len(leftover) != 0 {
 		t.Fatalf("expected temporary override config to be cleaned up on cmd.Start failure, found leftover: %v", leftover)
+	}
+}
+
+func TestControlDevContainerSyncUpAndRebuildClearKnownDirectRepo(t *testing.T) {
+	for _, action := range []string{"up", "rebuild"} {
+		t.Run(action, func(t *testing.T) {
+			mgr, proj := newTestManager(t, 4)
+			defer mgr.Shutdown()
+
+			repo := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+			stubCLI := filepath.Join(t.TempDir(), "fake-devcontainer")
+			if err := os.WriteFile(stubCLI, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			mgr.router = runtime.NewRouter(runtime.ModeAuto, nil, stubCLI)
+
+			// 1. Initial resolve without .devcontainer records repo in knownDirectRepos.
+			if ex, err := mgr.router.ResolveChecked(proj, repo); err != nil || ex.Mode() != runtime.ModeDirect {
+				t.Fatalf("expected initial ModeDirect, got ex=%v err=%v", ex, err)
+			}
+
+			// 2. Add .devcontainer/devcontainer.json and run explicit sync up/rebuild.
+			dcDir := filepath.Join(repo, ".devcontainer")
+			if err := os.MkdirAll(dcDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{"image":"debian:bookworm-slim"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := mgr.ControlDevContainerWithOptions(context.Background(), DevContainerControlOptions{
+				Project: proj,
+				WorkDir: proj,
+				Action:  action,
+			}); err != nil {
+				t.Fatalf("sync %s failed: %v", action, err)
+			}
+
+			// 3. Subsequent ResolveChecked must succeed with ModeDevContainer.
+			ex, err := mgr.router.ResolveChecked(proj, repo)
+			if err != nil || ex.Mode() != runtime.ModeDevContainer {
+				t.Fatalf("expected ModeDevContainer after sync %s, got ex=%v err=%v", action, ex, err)
+			}
+		})
 	}
 }

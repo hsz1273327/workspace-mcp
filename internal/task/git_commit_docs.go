@@ -126,7 +126,7 @@ func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).Exists(relPath)
 	}
-	cmd := exec.CommandContext(s.ctx, "git", s.gitBaseArgs("cat-file", "-e", s.objectSpec(relPath))...)
+	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "-e", s.objectSpec(relPath))...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
 	_, err := procutil.OutputWithContext(s.ctx, cmd)
@@ -162,7 +162,7 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 	}
 	readCtx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	cmd := exec.CommandContext(readCtx, "git", s.gitBaseArgs("cat-file", "blob", s.objectSpec(relPath))...)
+	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "blob", s.objectSpec(relPath))...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.cmdEnv
 	//Why: Route stdout through a capped io.Writer with RunWithContext instead of

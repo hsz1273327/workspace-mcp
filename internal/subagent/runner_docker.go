@@ -73,6 +73,10 @@ func (e *Engine) prepareDockerCommand(
 		runArgs = append(runArgs, "--entrypoint", driverBin, strings.TrimSpace(e.cfg.DockerImage))
 		runArgs = append(runArgs, driverArgs...)
 
+		//Why: Keep CommandContext because Engine.PrepareCommand installs a custom pc.Cmd.Cancel
+		// returning os.ErrProcessDone so os/exec watchCtx triggers full container teardown.
+		// ConfigureManagedProcessGroup clears default leader-only Cancel while preserving non-zero
+		// WaitDelay (residual watchCtx remains active until the pc.Cmd.Cancel watcher refactor).
 		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
@@ -128,6 +132,10 @@ func (e *Engine) prepareDockerCommand(
 		runArgs = append(runArgs, "--entrypoint", driverBin, strings.TrimSpace(e.cfg.DockerImage))
 		runArgs = append(runArgs, driverArgs...)
 
+		//Why: Keep CommandContext because Engine.PrepareCommand installs a custom pc.Cmd.Cancel
+		// returning os.ErrProcessDone so os/exec watchCtx triggers full container teardown.
+		// ConfigureManagedProcessGroup clears default leader-only Cancel while preserving non-zero
+		// WaitDelay (residual watchCtx remains active until the pc.Cmd.Cancel watcher refactor).
 		cmd := exec.CommandContext(ctx, e.dockerBinary, runArgs...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = runEnv
@@ -196,6 +204,10 @@ func (e *Engine) prepareDockerCommand(
 	)
 	execArgs = append(execArgs, driverArgs...)
 
+	//Why: Keep CommandContext because Engine.PrepareCommand installs a custom pc.Cmd.Cancel
+	// returning os.ErrProcessDone so os/exec watchCtx triggers full container teardown.
+	// ConfigureManagedProcessGroup clears default leader-only Cancel while preserving non-zero
+	// WaitDelay (residual watchCtx remains active until the pc.Cmd.Cancel watcher refactor).
 	cmd := exec.CommandContext(ctx, e.dockerBinary, execArgs...)
 	cmd.Stdin = strings.NewReader(req.Prompt)
 	cmd.Env = execEnv
@@ -307,9 +319,10 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 	}
 	defer unlock()
 
-	inspectCmd := exec.CommandContext(ctx, e.dockerBinary, "inspect", "-f", "{{.State.Running}}", containerName)
+	inspectCmd := exec.Command(e.dockerBinary, "inspect", "-f", "{{.State.Running}}", containerName)
 	inspectCmd.Env = baseEnv
-	if out, err := inspectCmd.Output(); err == nil && strings.TrimSpace(string(out)) == "true" {
+	out, inspectErr := procutil.OutputWithContext(ctx, inspectCmd)
+	if inspectErr == nil && strings.TrimSpace(string(out)) == "true" {
 		e.mu.Lock()
 		if mc := e.containers[containerName]; mc != nil {
 			mc.running = true
@@ -317,6 +330,11 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 		}
 		e.mu.Unlock()
 		return nil
+	}
+	//Why: A canceled inspect exits via group SIGKILL (*exec.ExitError, not context.Canceled);
+	// falling through would issue `docker rm -f` against a live shared per-repo container.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Remove any stopped/stale container with the same name before launching cleanly.
@@ -355,6 +373,12 @@ func (e *Engine) ensureDispatchDockerContainer(ctx context.Context, containerNam
 		strings.TrimSpace(e.cfg.DockerImage),
 		"-c", "while true; do sleep 3600; done",
 	)
+
+	//Why: Bail out before attempting docker run/cleanup if ctx was canceled after rmCmd,
+	// so a pre-canceled run never reaches the destructive rm -f cleanup fallback.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	//Why: procutil.RunWithContext tears down the full process group and bounds pipe draining via WaitDelay.
 	runCmd := exec.Command(e.dockerBinary, runArgs...)

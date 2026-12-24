@@ -107,6 +107,29 @@ func OpenSafeOSRoot(dir string) (*os.Root, error) {
 	return root, nil
 }
 
+// SafeRootFromOSRoot derives a SafeRoot pinned to the exact same directory handle as
+// an already-opened *os.Root without reopening by path string.
+func SafeRootFromOSRoot(root *os.Root, label string) (*SafeRoot, error) {
+	if root == nil {
+		return nil, fmt.Errorf("safefs: nil os.Root")
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, fmt.Errorf("safefs: open pinned root %q: %w", label, err)
+	}
+	defer func() { _ = dirFile.Close() }()
+
+	var dup windows.Handle
+	proc := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(proc, windows.Handle(dirFile.Fd()), proc, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return nil, fmt.Errorf("safefs: duplicate pinned root handle for %q: %w", label, err)
+	}
+	return &SafeRoot{
+		dirHandle: dup,
+		rootPath:  filepath.Clean(label),
+	}, nil
+}
+
 // Close releases the underlying root handles. Safe to call multiple times.
 func (r *SafeRoot) Close() error {
 	if r == nil {

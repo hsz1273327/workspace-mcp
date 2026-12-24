@@ -384,7 +384,7 @@ func TestPrepareLifecycleCommandWithCleanup_OverrideConfig(t *testing.T) {
 		t.Fatalf("expected cleanup to remove %q, stat err=%v", overridePath, err)
 	}
 
-	// Without localEnv placeholders, no --override-config should be passed.
+	// Even without localEnv placeholders, --override-config pins the validated snapshot to prevent TOCTOU.
 	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{"image":"debian:bookworm-slim"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -393,8 +393,8 @@ func TestPrepareLifecycleCommandWithCleanup_OverrideConfig(t *testing.T) {
 		t.Fatalf("PrepareLifecycleCommandWithCleanup (no localEnv): %v", err)
 	}
 	defer cleanup2()
-	if strings.Contains(strings.Join(cmd2.Args, " "), "--override-config") {
-		t.Fatalf("did not expect --override-config when no localEnv is present, got %v", cmd2.Args)
+	if !strings.Contains(strings.Join(cmd2.Args, " "), "--override-config") {
+		t.Fatalf("expected pinned --override-config even when no localEnv is present, got %v", cmd2.Args)
 	}
 }
 

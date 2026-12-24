@@ -26,17 +26,21 @@ const (
 	defaultTTL          = 30 * time.Minute
 	defaultMaxTTL       = 2 * time.Hour
 	defaultMaxFileBytes = 50 * 1024 * 1024
+	//Why: Intentionally fixed default (8) in v0.5.4 release gate to bound peak read memory
+	// without expanding PreviewConfig schema during final audit.
+	defaultMaxConcurrentReads = 8
 )
 
 // Options configures the ephemeral preview Service.
 type Options struct {
-	Store         Store
-	PublicBaseURL string
-	SigningSecret []byte
-	DefaultTTL    time.Duration
-	MaxTTL        time.Duration
-	MaxFileBytes  int64
-	Now           func() time.Time
+	Store              Store
+	PublicBaseURL      string
+	SigningSecret      []byte
+	DefaultTTL         time.Duration
+	MaxTTL             time.Duration
+	MaxFileBytes       int64
+	MaxConcurrentReads int
+	Now                func() time.Time
 }
 
 // CreateResult describes a newly created signed ephemeral preview link.
@@ -60,6 +64,7 @@ type Service struct {
 	defaultTTL    time.Duration
 	maxTTL        time.Duration
 	maxFileBytes  int64
+	readSlots     chan struct{}
 	nowFn         func() time.Time
 }
 
@@ -100,6 +105,10 @@ func NewService(opts Options) (*Service, error) {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxFileBytes
 	}
+	maxReads := opts.MaxConcurrentReads
+	if maxReads <= 0 {
+		maxReads = defaultMaxConcurrentReads
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -112,6 +121,7 @@ func NewService(opts Options) (*Service, error) {
 		defaultTTL:    defTTL,
 		maxTTL:        maxTTL,
 		maxFileBytes:  maxBytes,
+		readSlots:     make(chan struct{}, maxReads),
 		nowFn:         nowFn,
 	}, nil
 }
@@ -193,7 +203,7 @@ func (s *Service) createWithDeadline(ctx context.Context, filename string, data 
 		"mime_type", mimeType,
 		"size_bytes", len(data),
 		"inline", inline,
-		"ttl_seconds", int64(effectiveTTL.Seconds()),
+		"ttl_seconds", ceilTTLSeconds(effectiveTTL),
 	)
 
 	return CreateResult{
@@ -204,7 +214,7 @@ func (s *Service) createWithDeadline(ctx context.Context, filename string, data 
 		Size:       int64(len(data)),
 		Inline:     inline,
 		ExpiresAt:  expiresAt.Format(time.RFC3339),
-		TTLSeconds: int64(effectiveTTL.Seconds()),
+		TTLSeconds: ceilTTLSeconds(effectiveTTL),
 	}, nil
 }
 
@@ -239,6 +249,19 @@ func (s *Service) HTTPHandler() http.Handler {
 		if s.nowFn().UTC().Unix() >= expUnix {
 			http.Error(w, "preview link expired", http.StatusGone)
 			return
+		}
+
+		//Why: Bound concurrent full-artifact reads in memory so unauthenticated signed URLs
+		// or Range scrubs cannot exhaust the server's memory budget under burst traffic.
+		if s.readSlots != nil {
+			select {
+			case s.readSlots <- struct{}{}:
+				defer func() { <-s.readSlots }()
+			default:
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "preview service busy, retry shortly", http.StatusServiceUnavailable)
+				return
+			}
 		}
 
 		art, found, err := s.store.Get(r.Context(), id)

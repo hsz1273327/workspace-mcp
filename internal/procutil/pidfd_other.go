@@ -3,8 +3,10 @@
 package procutil
 
 import (
+	"os"
 	"os/exec"
 	"runtime"
+	"syscall"
 )
 
 // linuxPidfdUsable always returns false on non-Linux platforms.
@@ -25,6 +27,9 @@ func PinProcessGroup(_ *exec.Cmd) *ProcessGroupPin { return nil }
 
 // Pinned always returns false on non-Linux platforms.
 func (p *ProcessGroupPin) Pinned() bool { return false }
+
+// Signal always returns os.ErrProcessDone on non-Linux platforms.
+func (p *ProcessGroupPin) Signal(_ syscall.Signal) error { return os.ErrProcessDone }
 
 // Close is a no-op on non-Linux platforms.
 func (p *ProcessGroupPin) Close() {}

@@ -10,10 +10,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
@@ -182,5 +184,247 @@ func TestMultiNotifierFanOutAndIsolation(t *testing.T) {
 	}
 	if n1.calls != 1 || n2.calls != 1 {
 		t.Fatalf("expected both notifiers called independently, got n1=%d n2=%d", n1.calls, n2.calls)
+	}
+}
+
+func TestWebhookNotifierErrorRedactsQuerySecret(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	closedURL := srv.URL
+	srv.Close()
+
+	const querySecret = "super-secret-query-token-xyz"
+	notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
+		Enabled: true,
+		URL:     closedURL + "/hooks/tasks?token=" + querySecret,
+		Timeout: config.Duration{Duration: 2 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	err = notifier.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{
+		TaskID: "bg-err-1", Status: "failed", StartedAt: time.Now(), FinishedAt: time.Now(),
+	})
+	if err == nil {
+		t.Fatal("expected error posting to closed webhook server")
+	}
+	if strings.Contains(err.Error(), querySecret) {
+		t.Fatalf("webhook error leaked query secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), notifier.RedactedTarget()) {
+		t.Fatalf("expected error to include redacted target %q, got %v", notifier.RedactedTarget(), err)
+	}
+}
+
+func TestWebhookNotifierContextCanceledRedactsSecret(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	const querySecret = "cancel-secret-token-abc"
+	notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
+		Enabled: true,
+		URL:     srv.URL + "/hooks/tasks?key=" + querySecret,
+		Timeout: config.Duration{Duration: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = notifier.NotifyTaskCompleted(ctx, TaskCompletionEvent{
+		TaskID: "bg-cancel-1", Status: "completed", StartedAt: time.Now(), FinishedAt: time.Now(),
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if strings.Contains(err.Error(), querySecret) {
+		t.Fatalf("canceled webhook error leaked query secret: %v", err)
+	}
+}
+
+func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
+	cases := []struct {
+		name        string
+		rawSecret   string
+		rawQuery    bool
+		extraQP     string
+		forbid      []string
+		wantContain string
+		bodyFn      func(r *http.Request, rawSecret string) string
+	}{
+		{
+			name:      "request_uri_echo",
+			rawSecret: "echoed-secret-token-456",
+			bodyFn:    func(r *http.Request, _ string) string { return "upstream failed for " + r.URL.RequestURI() },
+		},
+		{
+			name:      "standalone_value_echo",
+			rawSecret: "standalone-secret-789",
+			bodyFn:    func(_ *http.Request, raw string) string { return "bad token: " + raw },
+		},
+		{
+			name:      "percent_encoded_value_echo",
+			rawSecret: "a+b/c=d",
+			bodyFn:    func(_ *http.Request, raw string) string { return "rejected " + url.QueryEscape(raw) },
+		},
+		{
+			name:      "short_kv_echo",
+			rawSecret: "abc12",
+			extraQP:   "&mode=1",
+			bodyFn:    func(_ *http.Request, raw string) string { return "invalid param token=" + raw },
+		},
+		{
+			name:      "alternate_encoding_echo",
+			rawSecret: "a b/c",
+			extraQP:   "&mode=1",
+			forbid:    []string{"a%20b%2fc"},
+			bodyFn:    func(_ *http.Request, _ string) string { return "invalid param token=a%20b%2fc" },
+		},
+		{
+			name:      "straddles_256_byte_boundary",
+			rawSecret: "boundary-secret-token-xyz",
+			forbid:    []string{"boundary"},
+			bodyFn:    func(_ *http.Request, raw string) string { return strings.Repeat("x", 240) + raw },
+		},
+		{
+			name:      "escaped_expansion_boundary",
+			rawSecret: strings.Repeat("/", 40),
+			rawQuery:  true,
+			forbid:    []string{"%2F%2F%2F"},
+			bodyFn: func(_ *http.Request, raw string) string {
+				return strings.Repeat("x", 248) + url.QueryEscape(raw)
+			},
+		},
+		{
+			name:        "leading_whitespace_limit_cut",
+			rawSecret:   "partial-limit-secret-token-0123",
+			forbid:      []string{"partial-limit"},
+			wantContain: strings.Repeat("x", 156),
+			bodyFn: func(r *http.Request, raw string) string {
+				target := "http://" + r.Host + "/hooks/tasks?token=" + url.QueryEscape(raw)
+				readLimit := maxWebhookErrBodyBytes + maxWebhookRedactionPatternLen(target)
+				pad := readLimit - 100 - (len(raw) - 1)
+				return strings.Repeat(" ", 100) + strings.Repeat("x", pad) + raw
+			},
+		},
+		{
+			name:        "expanding_redaction_in_tail_window",
+			rawSecret:   "LEAKME" + strings.Repeat("x=y", 10),
+			extraQP:     "&x=y",
+			forbid:      []string{"LEAKME"},
+			wantContain: strings.Repeat("a", 156),
+			bodyFn: func(r *http.Request, raw string) string {
+				target := "http://" + r.Host + "/hooks/tasks?token=" + url.QueryEscape(raw) + "&x=y"
+				readLimit := maxWebhookErrBodyBytes + maxWebhookRedactionPatternLen(target)
+				pad := readLimit - 100 - (len(raw) - 1)
+				return strings.Repeat(" ", 100) + strings.Repeat("a", pad) + raw
+			},
+		},
+		{
+			name:        "utf8_multibyte_cut_boundary",
+			rawSecret:   "utf8-boundary-secret-token-99",
+			forbid:      []string{"utf8-boundary"},
+			wantContain: strings.Repeat("中", 85),
+			bodyFn: func(_ *http.Request, raw string) string {
+				// 85 * 3 = 255 bytes + 1st byte of 86th '中' straddles the 256-byte raw cutoff;
+				// append filler + secret beyond 256 bytes so LimitReader hits readLimit.
+				return strings.Repeat("中", 86) + strings.Repeat("z", 200) + raw
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(tc.bodyFn(r, tc.rawSecret)))
+			}))
+			defer srv.Close()
+
+			qp := url.QueryEscape(tc.rawSecret)
+			if tc.rawQuery {
+				qp = tc.rawSecret
+			}
+			notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
+				Enabled: true,
+				URL:     srv.URL + "/hooks/tasks?token=" + qp + tc.extraQP,
+				Timeout: config.Duration{Duration: 5 * time.Second},
+			})
+			if err != nil {
+				t.Fatalf("NewWebhookNotifier: %v", err)
+			}
+
+			err = notifier.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{
+				TaskID: "bg-echo-1", Status: "failed", StartedAt: time.Now(), FinishedAt: time.Now(),
+			})
+			if err == nil || !strings.Contains(err.Error(), "HTTP 502") {
+				t.Fatalf("expected HTTP 502 error, got %v", err)
+			}
+			if !utf8.ValidString(err.Error()) {
+				t.Fatalf("webhook non-2xx error is not valid UTF-8: %q", err.Error())
+			}
+			if strings.Contains(err.Error(), tc.rawSecret) || strings.Contains(err.Error(), url.QueryEscape(tc.rawSecret)) {
+				t.Fatalf("webhook non-2xx error leaked secret: %v", err)
+			}
+			for _, forbidden := range tc.forbid {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Fatalf("webhook non-2xx error leaked %q: %v", forbidden, err)
+				}
+			}
+			if tc.wantContain != "" && !strings.Contains(err.Error(), tc.wantContain) {
+				t.Fatalf("webhook non-2xx error missing expected benign prefix %q: %v", tc.wantContain, err)
+			}
+		})
+	}
+}
+
+func TestRedactWebhookURLErrorNestedAndNil(t *testing.T) {
+	const secret = "secret-in-url"
+	const target = "https://hooks.example.com/notify"
+
+	nested := &url.Error{
+		Op:  "Post",
+		URL: target + "?token=" + secret,
+		Err: &url.Error{
+			Op:  "Dial",
+			URL: target + "?token=" + secret,
+			Err: context.Canceled,
+		},
+	}
+	got := redactWebhookURLError("webhook POST failed", target, nested)
+	if !errors.Is(got, context.Canceled) {
+		t.Fatalf("expected errors.Is(context.Canceled), got %v", got)
+	}
+	if strings.Contains(got.Error(), secret) || !strings.Contains(got.Error(), target) {
+		t.Fatalf("unexpected redacted nested error: %v", got)
+	}
+
+	nilLeaf := &url.Error{Op: "Post", URL: target + "?token=" + secret, Err: nil}
+	gotNil := redactWebhookURLError("webhook POST failed", target, nilLeaf)
+	if strings.Contains(gotNil.Error(), secret) || !strings.Contains(gotNil.Error(), "request error") {
+		t.Fatalf("unexpected redacted nil-leaf error: %v", gotNil)
+	}
+}
+
+func TestWebhookRedactionHelpers(t *testing.T) {
+	if got := lowerPercentHex("a%2Fb%3Ac%20d%ZZ"); got != "a%2fb%3ac%20d%ZZ" {
+		t.Fatalf("lowerPercentHex mismatch: got %q", got)
+	}
+	if got := lowerPercentHex("plain"); got != "plain" {
+		t.Fatalf("lowerPercentHex altered plain string: got %q", got)
+	}
+	// Raw '/' expands to '%2F' (3x), so k=variant exceeds len(targetURL).
+	raw := strings.Repeat("/", 40)
+	target := "https://hooks.example.com/h?token=" + raw
+	wantMin := len("token=") + len(url.QueryEscape(raw))
+	if got := maxWebhookRedactionPatternLen(target); got < wantMin {
+		t.Fatalf("maxWebhookRedactionPatternLen(%q) = %d, want >= %d", target, got, wantMin)
+	}
+	if got := maxWebhookRedactionPatternLen("://bad-url"); got != len("://bad-url") {
+		t.Fatalf("maxWebhookRedactionPatternLen invalid URL mismatch: got %d", got)
 	}
 }
