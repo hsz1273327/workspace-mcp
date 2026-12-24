@@ -243,3 +243,34 @@ func TestWebhookNotifierContextCanceledRedactsSecret(t *testing.T) {
 		t.Fatalf("canceled webhook error leaked query secret: %v", err)
 	}
 }
+
+func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
+	const querySecret = "echoed-secret-token-456"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("upstream failed for " + r.URL.RequestURI()))
+	}))
+	defer srv.Close()
+
+	notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
+		Enabled: true,
+		URL:     srv.URL + "/hooks/tasks?token=" + querySecret,
+		Timeout: config.Duration{Duration: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	err = notifier.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{
+		TaskID: "bg-echo-1", Status: "failed", StartedAt: time.Now(), FinishedAt: time.Now(),
+	})
+	if err == nil {
+		t.Fatal("expected HTTP 502 error")
+	}
+	if !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("expected HTTP 502 in error, got %v", err)
+	}
+	if strings.Contains(err.Error(), querySecret) {
+		t.Fatalf("webhook non-2xx error leaked echoed query secret: %v", err)
+	}
+}

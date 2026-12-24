@@ -1,9 +1,11 @@
 package notify
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -33,9 +35,12 @@ func TestSendSMTPMessage_AbortsInFlightOnContextCancel_R20(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	go func() {
-		<-accepted
-		time.Sleep(40 * time.Millisecond)
-		cancel()
+		select {
+		case <-accepted:
+			time.Sleep(40 * time.Millisecond)
+			cancel()
+		case <-done:
+		}
 	}()
 
 	start := time.Now()
@@ -56,7 +61,7 @@ func TestSendSMTPMessage_EHLOCancelSurfacesContextError(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 
-	bannerSent := make(chan struct{})
+	ehloSeen := make(chan struct{})
 	done := make(chan struct{})
 	defer close(done)
 
@@ -67,21 +72,30 @@ func TestSendSMTPMessage_EHLOCancelSurfacesContextError(t *testing.T) {
 		}
 		defer func() { _ = conn.Close() }()
 		_, _ = conn.Write([]byte("220 localhost ESMTP\r\n"))
-		close(bannerSent)
-		// Stall during EHLO exchange.
+		reader := bufio.NewReader(conn)
+		line, readErr := reader.ReadString('\n')
+		if readErr == nil && strings.HasPrefix(strings.ToUpper(line), "EHLO") {
+			close(ehloSeen)
+		}
+		// Stall after receiving EHLO without replying.
 		<-done
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	go func() {
-		<-bannerSent
-		time.Sleep(40 * time.Millisecond)
-		cancel()
+		select {
+		case <-ehloSeen:
+			cancel()
+		case <-done:
+		}
 	}()
 
 	err = sendSMTPMessage(ctx, ln.Addr().String(), "127.0.0.1", nil, "bot@example.com", []string{"ops@example.com"}, []byte("Subject: test\r\n\r\nhi"), false)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled during EHLO, got err=%v", err)
+	}
+	if !strings.Contains(err.Error(), "smtp EHLO") {
+		t.Fatalf("expected error to be attributed to smtp EHLO, got %v", err)
 	}
 }

@@ -200,7 +200,7 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 	}
 
 	errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxWebhookErrBodyBytes))
-	snippet := strings.TrimSpace(string(errSnippet))
+	snippet := redactWebhookSnippet(strings.TrimSpace(string(errSnippet)), n.targetURL)
 	if snippet != "" {
 		return fmt.Errorf("webhook returned HTTP %d: %s", resp.StatusCode, snippet)
 	}
@@ -211,14 +211,50 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 // request URL (including query-string credentials such as ?token=...). Unwrap *url.Error
 // and emit only the query-redacted target plus the underlying cause.
 func redactWebhookURLError(prefix, target string, err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) && ue.Err != nil {
-		err = ue.Err
+	unwrapped := err
+	for {
+		var ue *url.Error
+		if !errors.As(unwrapped, &ue) {
+			break
+		}
+		if ue.Err == nil {
+			unwrapped = errors.New("request error")
+			break
+		}
+		unwrapped = ue.Err
 	}
 	if target != "" {
-		return fmt.Errorf("%s (%s): %w", prefix, target, err)
+		return fmt.Errorf("%s (%s): %w", prefix, target, unwrapped)
 	}
-	return fmt.Errorf("%s: %w", prefix, err)
+	return fmt.Errorf("%s: %w", prefix, unwrapped)
+}
+
+// Why: Proxies or webhook endpoints sometimes echo the request URI/query string in 4xx/5xx
+// response bodies. Scrub the configured URL, raw query, and query secret values before
+// logging the snippet via slog.Warn.
+func redactWebhookSnippet(snippet, targetURL string) string {
+	if snippet == "" || targetURL == "" {
+		return snippet
+	}
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return strings.ReplaceAll(snippet, targetURL, "[REDACTED]")
+	}
+	snippet = strings.ReplaceAll(snippet, targetURL, "[REDACTED]")
+	if u.RawQuery != "" {
+		snippet = strings.ReplaceAll(snippet, u.RawQuery, "[REDACTED]")
+		for _, vals := range u.Query() {
+			for _, v := range vals {
+				if len(v) >= 6 {
+					snippet = strings.ReplaceAll(snippet, v, "[REDACTED]")
+					if esc := url.QueryEscape(v); esc != v {
+						snippet = strings.ReplaceAll(snippet, esc, "[REDACTED]")
+					}
+				}
+			}
+		}
+	}
+	return snippet
 }
 
 func truncateWebhookUTF8(s string, maxBytes int) string {
