@@ -74,7 +74,8 @@ func (e *DirectExecutor) Mode() Mode {
 
 // PrepareCommand builds a direct host exec.Cmd rooted at spec.WorkDir.
 func (e *DirectExecutor) PrepareCommand(ctx context.Context, spec CommandSpec) (*exec.Cmd, error) {
-	cmd := exec.CommandContext(ctx, spec.Command, spec.Args...)
+	//Why: Keep cmd.ctx nil to stay consistent with DevContainerExecutor.PrepareCommand and avoid watchCtx + WaitDelay bypass.
+	cmd := exec.Command(spec.Command, spec.Args...)
 	cmd.Dir = spec.WorkDir
 	if len(spec.Env) > 0 {
 		cmd.Env = spec.Env

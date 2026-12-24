@@ -367,6 +367,11 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 
+	//Why: DevContainerExecutor.PrepareCommand returns a context-less exec.Command to avoid
+	// watchCtx + WaitDelay bypass; fail closed before Start() if execCtx was already canceled.
+	if err := execCtx.Err(); err != nil {
+		return nil, err
+	}
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {

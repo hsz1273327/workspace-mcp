@@ -2,6 +2,7 @@ package subagent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -898,5 +899,60 @@ func TestEngineDrainDetailedCtxExpiryRechecksActiveCount(t *testing.T) {
 	runsDrained, containersCleaned = eng2.DrainDetailed(ctx)
 	if !runsDrained || !containersCleaned {
 		t.Fatalf("expected drain to report (true, true) when active run completes before ctx expires, got (%v, %v)", runsDrained, containersCleaned)
+	}
+}
+
+func TestEnsureDispatchDockerContainerCanceledInspectDoesNotRemoveSharedContainer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	tmpDir := t.TempDir()
+	rmMarker := filepath.Join(tmpDir, "rm-called")
+	runMarker := filepath.Join(tmpDir, "run-called")
+	fakeDocker := filepath.Join(tmpDir, "fake-docker")
+	script := `#!/bin/sh
+if [ "$1" = "inspect" ]; then
+  sleep 30
+fi
+if [ "$1" = "rm" ]; then
+  echo rm > "` + rmMarker + `"
+  exit 0
+fi
+if [ "$1" = "run" ]; then
+  echo run > "` + runMarker + `"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-docker: %v", err)
+	}
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:      true,
+		Runtime:      "docker",
+		DockerBinary: fakeDocker,
+		DockerImage:  "example/subagent:test",
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	err = eng.ensureDispatchDockerContainer(ctx, "ws-subagent-shared", repoDir, os.Environ())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from canceled inspect, got %v", err)
+	}
+	if _, statErr := os.Stat(rmMarker); statErr == nil {
+		t.Fatalf("canceled docker inspect must not fall through to docker rm -f on shared container")
+	}
+	if _, statErr := os.Stat(runMarker); statErr == nil {
+		t.Fatalf("canceled docker inspect must not fall through to docker run")
 	}
 }

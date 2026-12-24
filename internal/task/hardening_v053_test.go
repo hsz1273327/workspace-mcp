@@ -447,3 +447,34 @@ func TestConcurrentScopedDispatchWriteActivitySyncAndExternalBGRace(t *testing.T
 		t.Fatalf("expected all coordination maps empty after concurrent race, got scoped=%v sync=%v lifecycle=%v pending=%v pendingIDs=%v", mgr.activeScopedDispatch, mgr.activeSync, mgr.activeLifecycle, mgr.pendingBGRoots, mgr.pendingBGTaskRoots)
 	}
 }
+
+func TestRunSyncWithOptionsSkipsStartWhenContextAlreadyCanceled(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	mgr := NewManager(guard, router, nil, Limits{
+		DefaultSyncTimeout: 10 * time.Second,
+		MaxSyncTimeout:     30 * time.Second,
+		MaxBGTasks:         4,
+		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
+	})
+
+	marker := filepath.Join(t.TempDir(), "started")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = mgr.runSyncWithOptions(ctx, "github.com/acme/demo", "github.com/acme/demo", "bash", []string{"-c", "echo ran > " + marker}, 5*time.Second, false, false, false, "")
+	if err == nil {
+		t.Fatalf("expected error for already-canceled context, got nil")
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatalf("command must not start when context is already canceled")
+	}
+}
