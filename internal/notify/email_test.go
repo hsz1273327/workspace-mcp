@@ -161,3 +161,58 @@ func TestEmailUTF8TruncationPreservesValidUTF8(t *testing.T) {
 		t.Fatalf("truncateUTF8Suffix produced invalid UTF-8: %q", suffix)
 	}
 }
+
+func TestEmailNotifierDisplayNameEnvelopeAndValidation(t *testing.T) {
+	if _, err := NewEmailNotifier(config.EmailNotificationConfig{
+		Enabled:  true,
+		SMTPHost: "smtp.example.com",
+		From:     "not-an-email",
+		To:       []string{"ops@example.com"},
+	}); err == nil {
+		t.Fatal("expected invalid From address to fail construction")
+	}
+	if _, err := NewEmailNotifier(config.EmailNotificationConfig{
+		Enabled:  true,
+		SMTPHost: "smtp.example.com",
+		From:     "bot@example.com",
+		To:       []string{"bad-recipient"},
+	}); err == nil {
+		t.Fatal("expected invalid recipient address to fail construction")
+	}
+
+	notifier, err := NewEmailNotifier(config.EmailNotificationConfig{
+		Enabled:  true,
+		SMTPHost: "smtp.example.com",
+		From:     `"Workspace Bot" <bot@example.com>`,
+		To:       []string{`"Ops Team" <ops@example.com>`},
+	})
+	if err != nil {
+		t.Fatalf("NewEmailNotifier with display names: %v", err)
+	}
+
+	var gotFrom string
+	var gotTo []string
+	var gotMsg string
+	notifier.sendFn = func(_ context.Context, _, _ string, _ smtp.Auth, from string, to []string, msg []byte, _ bool) error {
+		gotFrom = from
+		gotTo = append([]string(nil), to...)
+		gotMsg = string(msg)
+		return nil
+	}
+
+	now := time.Now().UTC()
+	if err := notifier.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{
+		TaskID: "bg-dn-1", Status: "completed", StartedAt: now, FinishedAt: now.Add(-5 * time.Second),
+	}); err != nil {
+		t.Fatalf("NotifyTaskCompleted: %v", err)
+	}
+	if gotFrom != "bot@example.com" || len(gotTo) != 1 || gotTo[0] != "ops@example.com" {
+		t.Fatalf("expected bare SMTP envelope addresses, got from=%q to=%v", gotFrom, gotTo)
+	}
+	if !strings.Contains(gotMsg, `From: "Workspace Bot" <bot@example.com>`) {
+		t.Fatalf("expected display-name From header preserved, got:\n%s", gotMsg)
+	}
+	if !strings.Contains(gotMsg, "Duration:  0s\n") {
+		t.Fatalf("expected negative duration clamped to 0s, got:\n%s", gotMsg)
+	}
+}

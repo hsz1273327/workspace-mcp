@@ -348,6 +348,15 @@ func (m *Manager) dispatchNotification(event notify.TaskCompletionEvent) {
 	m.notifyWG.Add(1)
 	m.mu.Unlock()
 
+	//Why: Redact registered secret values across command and metadata fields before
+	// dispatching to external email/webhook channels (not only stream OutputTail).
+	if m.output != nil {
+		event.Command = string(m.output.RedactSecrets([]byte(event.Command)))
+		event.WorkDir = string(m.output.RedactSecrets([]byte(event.WorkDir)))
+		event.Project = string(m.output.RedactSecrets([]byte(event.Project)))
+		event.OutputTail = string(m.output.RedactSecrets([]byte(event.OutputTail)))
+	}
+
 	go func() {
 		defer m.notifyWG.Done()
 		if err := notifier.NotifyTaskCompleted(context.Background(), event); err != nil {

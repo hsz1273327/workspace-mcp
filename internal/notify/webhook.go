@@ -117,7 +117,9 @@ func NewWebhookNotifier(cfg config.WebhookNotificationConfig) (*WebhookNotifier,
 	}, nil
 }
 
-// RedactedTarget returns a log-safe representation of the webhook target (scheme + host + path, no query).
+// RedactedTarget returns a query-redacted representation of the webhook target
+// (scheme + host + path, no query string). Path segments are retained for endpoint
+// identification, so avoid placing secrets in webhook URL paths.
 func (n *WebhookNotifier) RedactedTarget() string {
 	u, err := url.Parse(n.targetURL)
 	if err != nil {
@@ -171,7 +173,7 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, n.targetURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build webhook request: %w", err)
+		return redactWebhookURLError("build webhook request", n.RedactedTarget(), err)
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", "workspace-mcp-webhook")
@@ -188,7 +190,7 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 
 	resp, err := n.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("webhook POST failed: %w", err)
+		return redactWebhookURLError("webhook POST failed", n.RedactedTarget(), err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -203,6 +205,20 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 		return fmt.Errorf("webhook returned HTTP %d: %s", resp.StatusCode, snippet)
 	}
 	return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+}
+
+// Why: http.Client.Do and URL request builders return *url.Error containing the full
+// request URL (including query-string credentials such as ?token=...). Unwrap *url.Error
+// and emit only the query-redacted target plus the underlying cause.
+func redactWebhookURLError(prefix, target string, err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		err = ue.Err
+	}
+	if target != "" {
+		return fmt.Errorf("%s (%s): %w", prefix, target, err)
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
 }
 
 func truncateWebhookUTF8(s string, maxBytes int) string {

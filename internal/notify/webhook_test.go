@@ -184,3 +184,62 @@ func TestMultiNotifierFanOutAndIsolation(t *testing.T) {
 		t.Fatalf("expected both notifiers called independently, got n1=%d n2=%d", n1.calls, n2.calls)
 	}
 }
+
+func TestWebhookNotifierErrorRedactsQuerySecret(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	closedURL := srv.URL
+	srv.Close()
+
+	const querySecret = "super-secret-query-token-xyz"
+	notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
+		Enabled: true,
+		URL:     closedURL + "/hooks/tasks?token=" + querySecret,
+		Timeout: config.Duration{Duration: 2 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	err = notifier.NotifyTaskCompleted(context.Background(), TaskCompletionEvent{
+		TaskID: "bg-err-1", Status: "failed", StartedAt: time.Now(), FinishedAt: time.Now(),
+	})
+	if err == nil {
+		t.Fatal("expected error posting to closed webhook server")
+	}
+	if strings.Contains(err.Error(), querySecret) {
+		t.Fatalf("webhook error leaked query secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), notifier.RedactedTarget()) {
+		t.Fatalf("expected error to include redacted target %q, got %v", notifier.RedactedTarget(), err)
+	}
+}
+
+func TestWebhookNotifierContextCanceledRedactsSecret(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	const querySecret = "cancel-secret-token-abc"
+	notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
+		Enabled: true,
+		URL:     srv.URL + "/hooks/tasks?key=" + querySecret,
+		Timeout: config.Duration{Duration: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = notifier.NotifyTaskCompleted(ctx, TaskCompletionEvent{
+		TaskID: "bg-cancel-1", Status: "completed", StartedAt: time.Now(), FinishedAt: time.Now(),
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if strings.Contains(err.Error(), querySecret) {
+		t.Fatalf("canceled webhook error leaked query secret: %v", err)
+	}
+}

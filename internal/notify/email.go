@@ -49,6 +49,8 @@ type smtpSendFunc func(ctx context.Context, addr string, host string, auth smtp.
 // EmailNotifier sends plain-text task completion summaries via SMTP.
 type EmailNotifier struct {
 	cfg      config.EmailNotificationConfig
+	fromAddr string
+	toAddrs  []string
 	statuses map[string]struct{}
 	sendFn   smtpSendFunc
 }
@@ -78,6 +80,21 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 
 	if cfg.SMTPHost == "" || cfg.From == "" || len(cfg.To) == 0 {
 		return nil, errors.New("smtp_host, from, and at least one valid recipient in to are required for email notifications")
+	}
+	//Why: Validate RFC 5322 addresses at construction and extract bare envelope addresses
+	// so display-name headers (e.g. "Bot <bot@example.com>") work without producing invalid
+	// MAIL FROM / RCPT TO commands at runtime.
+	parsedFrom, err := mail.ParseAddress(cfg.From)
+	if err != nil {
+		return nil, fmt.Errorf("invalid email from address %q: %w", cfg.From, err)
+	}
+	toAddrs := make([]string, 0, len(cfg.To))
+	for _, rcpt := range cfg.To {
+		parsedRcpt, err := mail.ParseAddress(rcpt)
+		if err != nil {
+			return nil, fmt.Errorf("invalid email recipient address %q: %w", rcpt, err)
+		}
+		toAddrs = append(toAddrs, parsedRcpt.Address)
 	}
 	for i := 0; i < len(cfg.SMTPHost); i++ {
 		if cfg.SMTPHost[i] <= 0x20 || cfg.SMTPHost[i] == 0x7f {
@@ -125,6 +142,8 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 
 	return &EmailNotifier{
 		cfg:      cfg,
+		fromAddr: parsedFrom.Address,
+		toAddrs:  toAddrs,
 		statuses: statuses,
 		sendFn:   sendSMTPMessage,
 	}, nil
@@ -155,7 +174,7 @@ func (n *EmailNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCompl
 	defer cancel()
 
 	addr := net.JoinHostPort(n.cfg.SMTPHost, strconv.Itoa(n.cfg.SMTPPort))
-	return n.sendFn(sendCtx, addr, n.cfg.SMTPHost, auth, n.cfg.From, n.cfg.To, rawMsg, n.cfg.UseImplicitTLS)
+	return n.sendFn(sendCtx, addr, n.cfg.SMTPHost, auth, n.fromAddr, n.toAddrs, rawMsg, n.cfg.UseImplicitTLS)
 }
 
 func (n *EmailNotifier) formatSubject(event TaskCompletionEvent) string {
@@ -174,6 +193,9 @@ func (n *EmailNotifier) formatSubject(event TaskCompletionEvent) string {
 
 func formatBody(event TaskCompletionEvent) string {
 	duration := event.FinishedAt.Sub(event.StartedAt).Round(time.Millisecond)
+	if duration < 0 {
+		duration = 0
+	}
 	cmdPreview := truncateUTF8Prefix(strings.TrimSpace(event.Command), maxCommandPreviewChars)
 	tail := truncateUTF8Suffix(event.OutputTail, maxEmailOutputTailBytes)
 
@@ -308,6 +330,11 @@ func sendSMTPMessage(ctx context.Context, addr, host string, auth smtp.Auth, fro
 	if !implicitTLS {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("smtp starttls: %w", err)
+		}
+		//Why: Surface EHLO failures (including context cancellation/timeout) before calling
+		// Extension("STARTTLS"), which otherwise discards helloErr and misreports them as missing STARTTLS.
+		if err := client.Hello("localhost"); err != nil {
+			return wrapErr("smtp EHLO", err)
 		}
 		ok, _ := client.Extension("STARTTLS")
 		if !ok {
