@@ -248,12 +248,13 @@ func TestWebhookNotifierContextCanceledRedactsSecret(t *testing.T) {
 
 func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
 	cases := []struct {
-		name      string
-		rawSecret string
-		rawQuery  bool
-		extraQP   string
-		forbid    []string
-		bodyFn    func(r *http.Request, rawSecret string) string
+		name        string
+		rawSecret   string
+		rawQuery    bool
+		extraQP     string
+		forbid      []string
+		wantContain string
+		bodyFn      func(r *http.Request, rawSecret string) string
 	}{
 		{
 			name:      "request_uri_echo",
@@ -299,28 +300,35 @@ func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
 			},
 		},
 		{
-			name:      "leading_whitespace_limit_cut",
-			rawSecret: "partial-limit-secret-token-0123",
-			forbid:    []string{"partial-limit"},
+			name:        "leading_whitespace_limit_cut",
+			rawSecret:   "partial-limit-secret-token-0123",
+			forbid:      []string{"partial-limit"},
+			wantContain: strings.Repeat("x", 156),
 			bodyFn: func(r *http.Request, raw string) string {
 				target := "http://" + r.Host + "/hooks/tasks?token=" + url.QueryEscape(raw)
-				pad := maxWebhookErrBodyBytes + len(target) - 100 - (len(raw) - 1)
+				readLimit := maxWebhookErrBodyBytes + maxWebhookRedactionPatternLen(target)
+				pad := readLimit - 100 - (len(raw) - 1)
 				return strings.Repeat(" ", 100) + strings.Repeat("x", pad) + raw
 			},
 		},
 		{
-			name:      "expanding_redaction_in_tail_window",
-			rawSecret: "LEAKME" + strings.Repeat("x=y", 10),
-			extraQP:   "&x=y",
-			forbid:    []string{"LEAKME"},
-			bodyFn: func(_ *http.Request, raw string) string {
-				return strings.Repeat(" ", 100) + strings.Repeat("a", 175) + raw
+			name:        "expanding_redaction_in_tail_window",
+			rawSecret:   "LEAKME" + strings.Repeat("x=y", 10),
+			extraQP:     "&x=y",
+			forbid:      []string{"LEAKME"},
+			wantContain: strings.Repeat("a", 156),
+			bodyFn: func(r *http.Request, raw string) string {
+				target := "http://" + r.Host + "/hooks/tasks?token=" + url.QueryEscape(raw) + "&x=y"
+				readLimit := maxWebhookErrBodyBytes + maxWebhookRedactionPatternLen(target)
+				pad := readLimit - 100 - (len(raw) - 1)
+				return strings.Repeat(" ", 100) + strings.Repeat("a", pad) + raw
 			},
 		},
 		{
-			name:      "utf8_multibyte_cut_boundary",
-			rawSecret: "utf8-boundary-secret-token-99",
-			forbid:    []string{"utf8-boundary"},
+			name:        "utf8_multibyte_cut_boundary",
+			rawSecret:   "utf8-boundary-secret-token-99",
+			forbid:      []string{"utf8-boundary"},
+			wantContain: strings.Repeat("中", 85),
 			bodyFn: func(_ *http.Request, raw string) string {
 				// 85 * 3 = 255 bytes + 1st byte of 86th '中' straddles the 256-byte raw cutoff;
 				// append filler + secret beyond 256 bytes so LimitReader hits readLimit.
@@ -366,6 +374,9 @@ func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
 				if strings.Contains(err.Error(), forbidden) {
 					t.Fatalf("webhook non-2xx error leaked %q: %v", forbidden, err)
 				}
+			}
+			if tc.wantContain != "" && !strings.Contains(err.Error(), tc.wantContain) {
+				t.Fatalf("webhook non-2xx error missing expected benign prefix %q: %v", tc.wantContain, err)
 			}
 		})
 	}
