@@ -249,6 +249,9 @@ func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
 	cases := []struct {
 		name      string
 		rawSecret string
+		rawQuery  bool
+		extraQP   string
+		forbid    []string
 		bodyFn    func(r *http.Request, rawSecret string) string
 	}{
 		{
@@ -269,12 +272,30 @@ func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
 		{
 			name:      "short_kv_echo",
 			rawSecret: "abc12",
+			extraQP:   "&mode=1",
 			bodyFn:    func(_ *http.Request, raw string) string { return "invalid param token=" + raw },
+		},
+		{
+			name:      "alternate_encoding_echo",
+			rawSecret: "a b/c",
+			extraQP:   "&mode=1",
+			forbid:    []string{"a%20b%2fc"},
+			bodyFn:    func(_ *http.Request, _ string) string { return "invalid param token=a%20b%2fc" },
 		},
 		{
 			name:      "straddles_256_byte_boundary",
 			rawSecret: "boundary-secret-token-xyz",
-			bodyFn:    func(_ *http.Request, raw string) string { return strings.Repeat("x", 248) + raw },
+			forbid:    []string{"boundary"},
+			bodyFn:    func(_ *http.Request, raw string) string { return strings.Repeat("x", 240) + raw },
+		},
+		{
+			name:      "escaped_expansion_boundary",
+			rawSecret: strings.Repeat("/", 40),
+			rawQuery:  true,
+			forbid:    []string{"%2F%2F%2F"},
+			bodyFn: func(_ *http.Request, raw string) string {
+				return strings.Repeat("x", 248) + url.QueryEscape(raw)
+			},
 		},
 	}
 
@@ -286,9 +307,13 @@ func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
 			}))
 			defer srv.Close()
 
+			qp := url.QueryEscape(tc.rawSecret)
+			if tc.rawQuery {
+				qp = tc.rawSecret
+			}
 			notifier, err := NewWebhookNotifier(config.WebhookNotificationConfig{
 				Enabled: true,
-				URL:     srv.URL + "/hooks/tasks?token=" + url.QueryEscape(tc.rawSecret),
+				URL:     srv.URL + "/hooks/tasks?token=" + qp + tc.extraQP,
 				Timeout: config.Duration{Duration: 5 * time.Second},
 			})
 			if err != nil {
@@ -304,8 +329,10 @@ func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
 			if strings.Contains(err.Error(), tc.rawSecret) || strings.Contains(err.Error(), url.QueryEscape(tc.rawSecret)) {
 				t.Fatalf("webhook non-2xx error leaked secret: %v", err)
 			}
-			if tc.name == "straddles_256_byte_boundary" && strings.Contains(err.Error(), "boundary-") {
-				t.Fatalf("webhook non-2xx error leaked secret prefix across boundary: %v", err)
+			for _, forbidden := range tc.forbid {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Fatalf("webhook non-2xx error leaked %q: %v", forbidden, err)
+				}
 			}
 		})
 	}

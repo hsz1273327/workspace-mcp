@@ -201,7 +201,7 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 
 	//Why: Read enough bytes to cover the snippet plus the longest redaction pattern so a
 	// query secret straddling the 256-byte boundary is redacted before truncation.
-	readLimit := int64(maxWebhookErrBodyBytes + len(n.targetURL))
+	readLimit := int64(maxWebhookErrBodyBytes + maxWebhookRedactionPatternLen(n.targetURL))
 	errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, readLimit))
 	snippet := redactWebhookSnippet(strings.TrimSpace(string(errSnippet)), n.targetURL)
 	if len(snippet) > maxWebhookErrBodyBytes {
@@ -254,22 +254,93 @@ func redactWebhookSnippet(snippet, targetURL string) string {
 				if v == "" {
 					continue
 				}
+				variants := webhookQueryValueVariants(v)
 				//Why: Redact short values in k=v form to avoid mangling unrelated short tokens
 				// (e.g. digits) in error bodies, while scrubbing longer values unconditionally.
-				snippet = strings.ReplaceAll(snippet, k+"="+v, k+"=[REDACTED]")
-				if esc := url.QueryEscape(v); esc != v {
-					snippet = strings.ReplaceAll(snippet, k+"="+esc, k+"=[REDACTED]")
+				for _, variant := range variants {
+					snippet = strings.ReplaceAll(snippet, k+"="+variant, k+"=[REDACTED]")
 				}
 				if len(v) >= 6 {
-					snippet = strings.ReplaceAll(snippet, v, "[REDACTED]")
-					if esc := url.QueryEscape(v); esc != v {
-						snippet = strings.ReplaceAll(snippet, esc, "[REDACTED]")
+					for _, variant := range variants {
+						snippet = strings.ReplaceAll(snippet, variant, "[REDACTED]")
 					}
 				}
 			}
 		}
 	}
 	return snippet
+}
+
+// Why: url.QueryEscape can expand unescaped query characters (e.g. '/', ':', non-ASCII)
+// up to 3x raw length, so compute the exact maximum replacement pattern length rather
+// than assuming len(targetURL) is an upper bound.
+func maxWebhookRedactionPatternLen(targetURL string) int {
+	maxLen := len(targetURL)
+	u, err := url.Parse(targetURL)
+	if err != nil || u.RawQuery == "" {
+		return maxLen
+	}
+	if len(u.RawQuery) > maxLen {
+		maxLen = len(u.RawQuery)
+	}
+	for k, vals := range u.Query() {
+		for _, v := range vals {
+			if v == "" {
+				continue
+			}
+			for _, variant := range webhookQueryValueVariants(v) {
+				if l := len(k) + 1 + len(variant); l > maxLen {
+					maxLen = l
+				}
+			}
+		}
+	}
+	return maxLen
+}
+
+func webhookQueryValueVariants(v string) []string {
+	variants := []string{v}
+	add := func(s string) {
+		for _, existing := range variants {
+			if existing == s {
+				return
+			}
+		}
+		variants = append(variants, s)
+	}
+	esc := url.QueryEscape(v)
+	add(esc)
+	if strings.ContainsRune(esc, '+') {
+		pct20 := strings.ReplaceAll(esc, "+", "%20")
+		add(pct20)
+		add(lowerPercentHex(pct20))
+	}
+	add(lowerPercentHex(esc))
+	return variants
+}
+
+func lowerPercentHex(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	buf := []byte(s)
+	changed := false
+	for i := 0; i+2 < len(buf); i++ {
+		if buf[i] != '%' {
+			continue
+		}
+		for j := i + 1; j <= i+2; j++ {
+			if buf[j] >= 'A' && buf[j] <= 'F' {
+				buf[j] += 'a' - 'A'
+				changed = true
+			}
+		}
+		i += 2
+	}
+	if !changed {
+		return s
+	}
+	return string(buf)
 }
 
 func truncateWebhookUTF8(s string, maxBytes int) string {
