@@ -201,9 +201,29 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 
 	//Why: Read enough bytes to cover the snippet plus the longest redaction pattern so a
 	// query secret straddling the 256-byte boundary is redacted before truncation.
-	readLimit := int64(maxWebhookErrBodyBytes + maxWebhookRedactionPatternLen(n.targetURL))
+	maxPatternLen := maxWebhookRedactionPatternLen(n.targetURL)
+	readLimit := int64(maxWebhookErrBodyBytes + maxPatternLen)
 	errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, readLimit))
-	snippet := redactWebhookSnippet(strings.TrimSpace(string(errSnippet)), n.targetURL)
+	snippet := redactWebhookSnippet(string(errSnippet), n.targetURL)
+	if int64(len(errSnippet)) == readLimit && maxPatternLen > 0 {
+		//Why: Drop the trailing redaction window before trimming or truncation so a
+		// secret cut off by LimitReader cannot shift left into the returned snippet
+		// after leading whitespace removal or shorter [REDACTED] substitutions.
+		cutLimit := len(snippet) - maxPatternLen
+		if cutLimit <= 0 {
+			snippet = ""
+		} else {
+			cut := 0
+			for i := range snippet {
+				if i > cutLimit {
+					break
+				}
+				cut = i
+			}
+			snippet = snippet[:cut]
+		}
+	}
+	snippet = strings.TrimSpace(snippet)
 	if len(snippet) > maxWebhookErrBodyBytes {
 		snippet = truncateWebhookUTF8(snippet, maxWebhookErrBodyBytes)
 	}

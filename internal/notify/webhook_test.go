@@ -297,6 +297,16 @@ func TestWebhookNotifierNon2xxRedactsEchoedQuerySecret(t *testing.T) {
 				return strings.Repeat("x", 248) + url.QueryEscape(raw)
 			},
 		},
+		{
+			name:      "leading_whitespace_limit_cut",
+			rawSecret: "partial-limit-secret-token-0123",
+			forbid:    []string{"partial-limit"},
+			bodyFn: func(r *http.Request, raw string) string {
+				target := "http://" + r.Host + "/hooks/tasks?token=" + url.QueryEscape(raw)
+				pad := maxWebhookErrBodyBytes + len(target) - 100 - (len(raw) - 1)
+				return strings.Repeat(" ", 100) + strings.Repeat("x", pad) + raw
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -363,5 +373,24 @@ func TestRedactWebhookURLErrorNestedAndNil(t *testing.T) {
 	gotNil := redactWebhookURLError("webhook POST failed", target, nilLeaf)
 	if strings.Contains(gotNil.Error(), secret) || !strings.Contains(gotNil.Error(), "request error") {
 		t.Fatalf("unexpected redacted nil-leaf error: %v", gotNil)
+	}
+}
+
+func TestWebhookRedactionHelpers(t *testing.T) {
+	if got := lowerPercentHex("a%2Fb%3Ac%20d%ZZ"); got != "a%2fb%3ac%20d%ZZ" {
+		t.Fatalf("lowerPercentHex mismatch: got %q", got)
+	}
+	if got := lowerPercentHex("plain"); got != "plain" {
+		t.Fatalf("lowerPercentHex altered plain string: got %q", got)
+	}
+	// Raw '/' expands to '%2F' (3x), so k=variant exceeds len(targetURL).
+	raw := strings.Repeat("/", 40)
+	target := "https://hooks.example.com/h?token=" + raw
+	wantMin := len("token=") + len(url.QueryEscape(raw))
+	if got := maxWebhookRedactionPatternLen(target); got < wantMin {
+		t.Fatalf("maxWebhookRedactionPatternLen(%q) = %d, want >= %d", target, got, wantMin)
+	}
+	if got := maxWebhookRedactionPatternLen("://bad-url"); got != len("://bad-url") {
+		t.Fatalf("maxWebhookRedactionPatternLen invalid URL mismatch: got %d", got)
 	}
 }
