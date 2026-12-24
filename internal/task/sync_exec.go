@@ -359,6 +359,12 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		return nil, err
 	}
 
+	//Why: Invoke the test hook before process-group, run-tag, and stdio setup so any
+	// replacement *exec.Cmd flows through the exact same configuration path.
+	if m.prepareSyncCmdHook != nil {
+		cmd = m.prepareSyncCmdHook(cmd)
+	}
+
 	procutil.ConfigureManagedProcessGroup(cmd)
 	if executor.Mode() == runtime.ModeDirect {
 		attachDirectTaskRunTag(cmd, execID)
@@ -366,10 +372,6 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	buf := m.newSyncOutputBuffer(taskID, nil)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
-
-	if m.prepareSyncCmdHook != nil {
-		cmd = m.prepareSyncCmdHook(cmd)
-	}
 
 	//Why: DevContainerExecutor.PrepareCommand returns a context-less exec.Command to avoid
 	// watchCtx + WaitDelay bypass; fail closed before Start() if execCtx was already canceled.
