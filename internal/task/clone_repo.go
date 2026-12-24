@@ -413,7 +413,8 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 				{"GIT_PAGER", "cat"},
 				{"GIT_EDITOR", "false"},
 			})
-			cmd := exec.CommandContext(taskCtx, "git", finalArgs...)
+			//Why: Keep cmd.ctx nil so configureBGCommandIO/watchBGTask owns cancellation without Go's watchCtx + WaitDelay bypass.
+			cmd := exec.Command("git", finalArgs...)
 			cmd.Dir = m.guard.Root()
 			cmd.Env = cmdEnv
 

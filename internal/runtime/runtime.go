@@ -240,7 +240,8 @@ func (e *DevContainerExecutor) runDevContainerUp(ctx context.Context, workspaceF
 	if _, err := exec.LookPath(e.cli); err != nil {
 		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
-	cmd := exec.CommandContext(ctx, e.cli, args...)
+	//Why: Keep cmd.ctx nil so procutil.RunWithContext owns cancellation without Go's watchCtx + WaitDelay bypass.
+	cmd := exec.Command(e.cli, args...)
 	cmd.Dir = workspaceFolder
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := runBoundedCombinedOutput(ctx, cmd, maxDevContainerLifecycleOutputBytes)
@@ -308,7 +309,8 @@ func (e *DevContainerExecutor) PrepareCommand(ctx context.Context, spec CommandS
 	relSubDir := computeRelativeSubdir(folder, spec.WorkDir)
 	args := buildDevContainerExecArgs(folder, relSubDir, spec.ExecID, spec.Command, spec.Args)
 
-	cmd := exec.CommandContext(ctx, e.cli, args...)
+	//Why: Keep cmd.ctx nil so callers using ConfigureManagedProcessGroup/WaitWithContext do not spawn Go's watchCtx.
+	cmd := exec.Command(e.cli, args...)
 	cmd.Dir = spec.WorkDir
 	if len(spec.Env) > 0 {
 		cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(spec.Env))

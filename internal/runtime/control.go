@@ -108,7 +108,8 @@ func (e *DevContainerExecutor) PrepareLifecycleCommandWithCleanup(ctx context.Co
 		return nil, noop, fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
 
-	cmd := exec.CommandContext(ctx, e.cli, args...)
+	//Why: Keep cmd.ctx nil so the BG supervisor owns cancellation and teardown without Go's watchCtx + WaitDelay bypass.
+	cmd := exec.Command(e.cli, args...)
 	cmd.Dir = folder
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	return cmd, cleanup, nil
@@ -150,7 +151,8 @@ func (e *DevContainerExecutor) runDevContainerRebuild(ctx context.Context, works
 	if _, err := exec.LookPath(e.cli); err != nil {
 		return fmt.Errorf("required tool %q not found in PATH; install @devcontainers/cli on the host or use the workspace-mcp Docker image: %w", e.cli, err)
 	}
-	cmd := exec.CommandContext(ctx, e.cli, args...)
+	//Why: Keep cmd.ctx nil so procutil.RunWithContext owns cancellation without Go's watchCtx + WaitDelay bypass.
+	cmd := exec.Command(e.cli, args...)
 	cmd.Dir = workspaceFolder
 	cmd.Env = sanitizeDevContainerExecEnv(e.sanitizeEnv(os.Environ()))
 	out, err := runBoundedCombinedOutput(ctx, cmd, maxDevContainerLifecycleOutputBytes)

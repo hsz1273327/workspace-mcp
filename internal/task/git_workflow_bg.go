@@ -427,7 +427,8 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 			if pErr != nil {
 				return nil, pErr
 			}
-			cmd := exec.CommandContext(taskCtx, "git", finalArgs...)
+			//Why: Keep cmd.ctx nil so configureBGCommandIO/watchBGTask owns cancellation without Go's watchCtx + WaitDelay bypass.
+			cmd := exec.Command("git", finalArgs...)
 			cmd.Dir = resolvedDir
 			cmd.Env = cmdEnv
 
