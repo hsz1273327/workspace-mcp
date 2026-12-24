@@ -479,3 +479,33 @@ func TestDevContainerReclaimIdleSerializesWithEnsureUp(t *testing.T) {
 		t.Fatalf("expected stopFn not to be called when EnsureUp refreshed lastUsed, got %d", got)
 	}
 }
+
+func TestDirectExecutorPrepareCommandIsContextLess(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	execDirect := &DirectExecutor{}
+	cmd, err := execDirect.PrepareCommand(ctx, CommandSpec{
+		ProjectName: "plain",
+		WorkDir:     dir,
+		Command:     "true",
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand failed: %v", err)
+	}
+	if cmd.Cancel != nil {
+		t.Fatalf("expected nil cmd.Cancel for context-less DirectExecutor command")
+	}
+	if cmd.WaitDelay != 0 {
+		t.Fatalf("expected zero cmd.WaitDelay, got %v", cmd.WaitDelay)
+	}
+	//Why: exec.Command does not embed ctx, so Start() must not fail with context.Canceled
+	// when started independently; callers enforce cancellation via procutil.WaitWithContext.
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("expected context-less cmd.Start() to succeed with canceled ctx, got %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("cmd.Wait() failed: %v", err)
+	}
+}

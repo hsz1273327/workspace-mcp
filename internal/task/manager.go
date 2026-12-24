@@ -158,6 +158,7 @@ type Manager struct {
 	notifyWG               drainCounter
 	seq                    atomic.Uint64
 	cleanupExecHook        func(repoRoot, execID string)
+	prepareSyncCmdHook     func(cmd *exec.Cmd) *exec.Cmd
 }
 
 type bgTask struct {
