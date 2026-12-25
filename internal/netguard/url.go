@@ -2,10 +2,10 @@ package netguard
 
 import (
 	"fmt"
-	"net"
 	"net/netip"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 )
 
@@ -19,9 +19,6 @@ func ValidateSideloadBaseURL(raw string, allowPrivateDNS bool) (*url.URL, error)
 		return nil, err
 	}
 	host := u.Hostname()
-	if isNonCanonicalNumericIPv4Host(host) {
-		return nil, fmt.Errorf("netguard: non-canonical numeric IPv4 host %q is not permitted", host)
-	}
 	//Why: Strip a single trailing dot before IP literal detection so hosts like
 	// "169.254.169.254." cannot bypass blocked/private IP classification as hostnames.
 	if addr, ipErr := netip.ParseAddr(strings.TrimSuffix(host, ".")); ipErr == nil {
@@ -170,6 +167,9 @@ func ValidateUnescapedPath(rawPath string) (string, error) {
 func validateDecodedPathLayer(cur string) error {
 	if hasControlOrSpace(strings.ReplaceAll(cur, " ", "")) {
 		return fmt.Errorf("netguard: path decodes to forbidden control characters")
+	}
+	if strings.ContainsAny(cur, "?#") {
+		return fmt.Errorf("netguard: path decodes to forbidden query or fragment delimiter")
 	}
 	return validatePathNoTraversal(cur)
 }
@@ -325,9 +325,12 @@ func parseStrictBaseURL(raw string) (*url.URL, error) {
 			return nil, fmt.Errorf("netguard: non-ASCII host %q is not permitted", host)
 		}
 	}
+	if isNonCanonicalNumericIPv4Host(host) {
+		return nil, fmt.Errorf("netguard: non-canonical numeric IPv4 host %q is not permitted", host)
+	}
 	if port := u.Port(); port != "" {
-		if _, err := net.LookupPort("tcp", port); err != nil {
-			return nil, fmt.Errorf("netguard: invalid port %q", port)
+		if _, err := parseCanonicalPort(port); err != nil {
+			return nil, err
 		}
 	}
 	return u, nil
@@ -375,36 +378,26 @@ func expandPathParams(tmpl string, params map[string]string) (string, error) {
 // endpoint path (allowing literal spaces from %20 template/param segments) and
 // rejects control chars, query/fragment delimiters, backslashes, empty/dot
 // segments, and forbidden percent sequences at every layer.
-const maxPercentDecodeDepth = 4
-
 func validateExpandedPath(expanded string) error {
+	//Why: Use unescapeValidPercentOnly so legitimate literal '%' (from %25 in
+	// templates or raw path params like "100%") is preserved while still
+	// rejecting composed forbidden %XX sequences at every decoded layer.
 	cur := expanded
-	for depth := 0; depth <= maxPercentDecodeDepth; depth++ {
-		if err := validatePathNoTraversal(cur); err != nil {
+	if err := validateDecodedPathLayer(cur); err != nil {
+		return err
+	}
+	for depth := 0; depth < maxPathUnescapeDepth; depth++ {
+		next, changed := unescapeValidPercentOnly(cur)
+		if !changed {
+			return nil
+		}
+		if err := validateDecodedPathLayer(next); err != nil {
 			return err
 		}
-		for _, r := range cur {
-			if r < 0x20 || r == 0x7f {
-				return fmt.Errorf("netguard: expanded endpoint path contains control characters")
-			}
-		}
-		if strings.ContainsAny(cur, "?#") {
-			return fmt.Errorf("netguard: expanded endpoint path must not contain query or fragment delimiters")
-		}
-		if !strings.ContainsRune(cur, '%') {
-			return nil
-		}
-		if depth == maxPercentDecodeDepth {
-			return fmt.Errorf("netguard: expanded endpoint path exceeds maximum percent-encoding depth")
-		}
-		decoded, err := url.PathUnescape(cur)
-		if err != nil {
-			return fmt.Errorf("netguard: invalid percent-encoding in expanded endpoint path: %w", err)
-		}
-		if decoded == cur {
-			return nil
-		}
-		cur = decoded
+		cur = next
+	}
+	if _, stillEncoded := unescapeValidPercentOnly(cur); stillEncoded {
+		return fmt.Errorf("netguard: expanded endpoint path exceeds maximum percent-encoding depth")
 	}
 	return nil
 }
@@ -435,7 +428,9 @@ func hasForbiddenPercentSequence(s string) bool {
 	return strings.Contains(lower, "%2f") ||
 		strings.Contains(lower, "%5c") ||
 		strings.Contains(lower, "%2e") ||
-		strings.Contains(lower, "%00")
+		strings.Contains(lower, "%00") ||
+		strings.Contains(lower, "%3f") ||
+		strings.Contains(lower, "%23")
 }
 
 func hasControlOrSpace(s string) bool {
@@ -455,14 +450,39 @@ func normalizeBasePath(p string) string {
 	return cleaned
 }
 
+func parseCanonicalPort(port string) (int, error) {
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return 0, fmt.Errorf("netguard: invalid numeric port %q", port)
+		}
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return 0, fmt.Errorf("netguard: invalid port %q", port)
+	}
+	return n, nil
+}
+
 func formatOrigin(u *url.URL) string {
-	host := strings.ToLower(u.Hostname())
-	if strings.Contains(host, ":") {
+	//Why: Canonicalize trailing dots, IPv4/IPv6 literals (unmapped, compressed,
+	// zone-stripped), and leading-zero/default ports so StrictOrigin and ViewerBase
+	// produce allowlist-consistent origins matching httpx.canonicalOriginHost.
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap().WithZone("")
+		host = addr.String()
+		if addr.Is6() {
+			host = "[" + host + "]"
+		}
+	} else if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
 	if port := u.Port(); port != "" {
-		if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
-			return u.Scheme + "://" + host
+		if n, err := parseCanonicalPort(port); err == nil {
+			if (u.Scheme == "http" && n == 80) || (u.Scheme == "https" && n == 443) {
+				return u.Scheme + "://" + host
+			}
+			return u.Scheme + "://" + host + ":" + strconv.Itoa(n)
 		}
 		return u.Scheme + "://" + host + ":" + port
 	}

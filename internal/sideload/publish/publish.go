@@ -59,11 +59,6 @@ type publishedRecord struct {
 	fileInfo   os.FileInfo
 }
 
-type createdDirRecord struct {
-	rel  string
-	info os.FileInfo
-}
-
 // StagedBatch holds pre-staged temporary files and fd-pinned directory roots
 // prepared outside WithPublishGate so PublishStaged can execute only metadata
 // conflict checks and atomic renames inside the short publish critical section.
@@ -262,10 +257,7 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		}
 		records[i] = publishedRecord{relPath: item.spec.RelPath, parentInfo: parentInfo, fileInfo: item.stagedInfo}
 	}
-	createdRecs := make([]createdDirRecord, len(batch.createdDirs))
-	for i, cd := range batch.createdDirs {
-		createdRecs[i] = createdDirRecord{rel: cd.Rel, info: cd.Info}
-	}
+	createdRecs := append([]safefs.CreatedDir(nil), batch.createdDirs...)
 
 	// Close pinned handles after successful publish; rollback re-pins without EvalSymlinks.
 	batch.closed = true
@@ -411,7 +403,7 @@ func removeMoved(moved []movedItem) error {
 	return nil
 }
 
-func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo, records []publishedRecord, createdDirs []createdDirRecord) error {
+func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo, records []publishedRecord, createdDirs []safefs.CreatedDir) error {
 	allRels := make([]string, len(records))
 	for i, rec := range records {
 		allRels[i] = rec.relPath
@@ -453,9 +445,8 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 		}
 		dirRoot, openErr := safefs.OpenPinnedSubdirNoCreate(baseRoot, parentRel)
 		if openErr != nil {
-			if errors.Is(openErr, os.ErrNotExist) {
-				continue
-			}
+			//Why: A missing parent directory may have been renamed away after publish,
+			// leaving the artifact intact at the moved path; treat as unverified residual.
 			recordErr(rec.relPath, openErr)
 			continue
 		}
@@ -485,25 +476,11 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 			recordErr(rec.relPath, remErr)
 		}
 	}
-	removeCreatedDirsVerified(baseRoot, createdDirs)
+	safefs.RemoveEmptyDirsVerifiedInRoot(baseRoot, createdDirs)
 	if firstErr != nil {
 		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
 	}
 	return nil
-}
-
-func removeCreatedDirsVerified(baseRoot *os.Root, createdDirs []createdDirRecord) {
-	for _, rec := range createdDirs {
-		if rec.info == nil {
-			continue
-		}
-		relOS := filepath.FromSlash(rec.rel)
-		curInfo, err := baseRoot.Lstat(relOS)
-		if err != nil || !os.SameFile(rec.info, curInfo) {
-			continue
-		}
-		_ = baseRoot.Remove(relOS)
-	}
 }
 
 // verifyStagedHandles re-opens canonicalRoot and each item's parent directory

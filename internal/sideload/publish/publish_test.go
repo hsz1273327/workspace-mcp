@@ -449,3 +449,54 @@ func TestRemoveMovedRefusesToDeleteSwappedFile(t *testing.T) {
 		t.Fatalf("replacement file must remain intact after rollback refusal, got=%q err=%v", string(got), readErr)
 	}
 }
+
+func TestRollbackNestedDirsAndRenamedParentResidual(t *testing.T) {
+	limits := Limits{MaxArtifacts: 4, MaxArtifactBytes: 1024, MaxTotalBytes: 4096}
+	srcDir := t.TempDir()
+	srcA := filepath.Join(srcDir, "a.txt")
+	if err := os.WriteFile(srcA, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Nested newly created directories should all be pruned deepest-first on rollback.
+	root1 := t.TempDir()
+	batch1, err := Stage(root1, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcA,
+		RelPath:    "newdir/sub/a.txt",
+	}}, limits)
+	if err != nil {
+		t.Fatalf("Stage nested error = %v", err)
+	}
+	_, rb1, err := PublishStaged(batch1)
+	if err != nil {
+		t.Fatalf("PublishStaged nested error = %v", err)
+	}
+	if err := rb1(); err != nil {
+		t.Fatalf("rollback nested error = %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(root1, "newdir")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected outer newly created dir newdir to be removed on rollback, statErr = %v", statErr)
+	}
+
+	// 2. Renaming a published parent directory before rollback must report an unverified residual.
+	root2 := t.TempDir()
+	batch2, err := Stage(root2, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcA,
+		RelPath:    "dir/sub/b.txt",
+	}}, limits)
+	if err != nil {
+		t.Fatalf("Stage rename error = %v", err)
+	}
+	_, rb2, err := PublishStaged(batch2)
+	if err != nil {
+		t.Fatalf("PublishStaged rename error = %v", err)
+	}
+	if err := os.Rename(filepath.Join(root2, "dir"), filepath.Join(root2, "dir_moved")); err != nil {
+		t.Fatalf("Rename error = %v", err)
+	}
+	if err := rb2(); err == nil {
+		t.Fatalf("expected rollback to report residual when parent directory was renamed")
+	}
+}

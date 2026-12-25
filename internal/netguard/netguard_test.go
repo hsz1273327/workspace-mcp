@@ -418,3 +418,43 @@ func TestJoinEndpointPathBlocksComposedPercentSequence(t *testing.T) {
 		t.Fatalf("expected placeholder+literal percent-sequence %%3f to be rejected")
 	}
 }
+
+func TestR16LiteralPercentEncodedDelimitersAndOriginCanonicalization(t *testing.T) {
+	base, err := url.Parse("https://api.example.com/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Encoded literal '%' in template and literal '%' in path param must remain valid.
+	if _, err := JoinEndpointPath(base, "/prefix%25v1/{p}", map[string]string{"p": "100%"}); err != nil {
+		t.Fatalf("expected literal %% in template/param to succeed, got %v", err)
+	}
+	// Percent-encoded query/fragment delimiters must be rejected everywhere.
+	for _, bad := range []string{"/items%3fid=1", "/items%23frag", "/items%253fid=1"} {
+		if err := ValidateEndpointPath(bad); err == nil && ValidateResolvedPath("/v1", "/v1"+bad) == nil {
+			t.Fatalf("expected %q to be rejected", bad)
+		}
+	}
+	if _, err := ViewerBase("https://mcp.example.com/sub%3fdir"); err == nil {
+		t.Fatalf("expected ViewerBase to reject %%3f")
+	}
+	if err := ValidateResolvedPath("/api", "/api/sub%23frag"); err == nil {
+		t.Fatalf("expected ValidateResolvedPath to reject %%23")
+	}
+	// Origin canonicalization and non-canonical numeric IPv4 rejection.
+	for _, badOrigin := range []string{"http://2130706433", "http://0177.0.0.1", "https://0x7f000001"} {
+		if _, err := StrictOrigin(badOrigin); err == nil {
+			t.Fatalf("expected StrictOrigin to reject non-canonical numeric IPv4 %q", badOrigin)
+		}
+		if _, err := ViewerBase(badOrigin); err == nil {
+			t.Fatalf("expected ViewerBase to reject non-canonical numeric IPv4 %q", badOrigin)
+		}
+	}
+	gotIPv6, err := StrictOrigin("http://[0:0:0:0:0:0:0:1]:0080")
+	if err != nil || gotIPv6 != "http://[::1]" {
+		t.Fatalf("StrictOrigin expanded IPv6 + leading-zero default port = %q, %v; want http://[::1]", gotIPv6, err)
+	}
+	gotDot, err := ViewerBase("https://MCP.Example.COM.:0443/ui/")
+	if err != nil || gotDot != "https://mcp.example.com/ui" {
+		t.Fatalf("ViewerBase trailing dot + default port = %q, %v; want https://mcp.example.com/ui", gotDot, err)
+	}
+}
