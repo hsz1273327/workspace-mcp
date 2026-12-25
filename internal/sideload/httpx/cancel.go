@@ -52,11 +52,13 @@ func MergeCancelContext(reqCtx, moduleCtx context.Context) (context.Context, con
 		cancel()
 	}
 	sourceFn := func() CancelSource {
-		if cur := CancelSource(src.Load()); cur != CancelNone {
-			return cur
-		}
+		//Why: Always check moduleCtx shutdown before returning CancelClient so a
+		// concurrent reqCtx cancellation can never mask a server shutdown.
 		if moduleCtx != nil && moduleCtx.Err() != nil {
 			return CancelShutdown
+		}
+		if cur := CancelSource(src.Load()); cur != CancelNone {
+			return cur
 		}
 		if reqCtx.Err() != nil {
 			return CancelClient

@@ -194,9 +194,12 @@ func (c *Client) Do(reqCtx, moduleCtx context.Context, req Request) (*Response, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := readBoundedResponse(resp.Body, resp.Header.Get("Content-Encoding"), c.maxResponseBytes)
-	if err != nil {
-		return nil, c.classifyBodyError(err, reqCtx, callCtx, cancelSource, redactor)
+	var body []byte
+	if !isNoBodyResponse(method, resp) {
+		body, err = readBoundedResponse(resp.Body, resp.Header.Get("Content-Encoding"), c.maxResponseBytes)
+		if err != nil {
+			return nil, c.classifyBodyError(err, reqCtx, callCtx, cancelSource, redactor)
+		}
 	}
 	return &Response{
 		StatusCode:  resp.StatusCode,
@@ -394,4 +397,15 @@ func isTimeoutErr(err error, callCtx context.Context) bool {
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func isNoBodyResponse(method string, resp *http.Response) bool {
+	if resp == nil || resp.Body == nil || resp.Body == http.NoBody {
+		return true
+	}
+	if method == http.MethodHead {
+		return true
+	}
+	code := resp.StatusCode
+	return code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200)
 }

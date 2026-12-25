@@ -1,7 +1,7 @@
 package httpx
 
 import (
-	"bytes"
+	"bufio"
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
@@ -42,26 +42,38 @@ func readBoundedResponse(body io.Reader, contentEncoding string, maxBytes int64)
 	}
 }
 
-// readDeflateBounded handles RFC 9110 zlib-wrapped deflate (RFC 1950) first and
-// falls back to raw deflate (RFC 1951) for legacy servers.
+// readDeflateBounded handles RFC 9110 zlib-wrapped deflate (RFC 1950) and
+// raw deflate (RFC 1951) without losing buffered stream bytes.
 func readDeflateBounded(body io.Reader, maxBytes int64) ([]byte, error) {
 	wireCap := maxCompressedWireBytes(maxBytes)
 	cb := &cappedReader{r: body, remaining: wireCap}
-	//Why: Peeking 2 bytes lets us attempt RFC 1950 zlib first without consuming
-	// the stream if a legacy server sent raw RFC 1951 deflate.
-	hdr := make([]byte, 2)
-	n, err := io.ReadFull(cb, hdr)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+	//Why: Wrapping cb once in bufio.Reader lets Peek inspect the 2-byte RFC 1950
+	// zlib header without advancing the stream; bufio.Reader also implements
+	// flate.Reader so neither zlib nor flate wraps it in a second buffer.
+	br := bufio.NewReader(cb)
+	hdr, err := br.Peek(2)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF && err != bufio.ErrBufferFull {
 		return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "failed reading deflate header", err)
 	}
-	prefix := hdr[:n]
-	if zr, zerr := zlib.NewReader(io.MultiReader(bytes.NewReader(prefix), cb)); zerr == nil {
+	if len(hdr) == 2 && isValidZlibHeader(hdr[0], hdr[1]) {
+		zr, zerr := zlib.NewReader(br)
+		if zerr != nil {
+			if cb.exceeded {
+				return nil, errcode.Newf(errcode.ResponseTooLarge, "compressed upstream response exceeds limit")
+			}
+			return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "invalid zlib deflate stream", zerr)
+		}
 		defer func() { _ = zr.Close() }()
 		return readDecompressedUpTo(zr, cb, maxBytes)
 	}
-	fl := flate.NewReader(io.MultiReader(bytes.NewReader(prefix), cb))
+	fl := flate.NewReader(br)
 	defer func() { _ = fl.Close() }()
 	return readDecompressedUpTo(fl, cb, maxBytes)
+}
+
+func isValidZlibHeader(cmf, flg byte) bool {
+	// RFC 1950 §2.2: CM == 8 (deflate), CINFO <= 7 (32K window), (CMF*256+FLG)%31 == 0.
+	return (cmf&0x0f) == 8 && (cmf>>4) <= 7 && (uint16(cmf)<<8|uint16(flg))%31 == 0
 }
 
 func maxCompressedWireBytes(maxBytes int64) int64 {

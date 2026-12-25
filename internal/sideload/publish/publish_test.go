@@ -89,3 +89,18 @@ func TestPublishRejectsSymlinkSourceAndSetsReadableMode(t *testing.T) {
 		t.Fatalf("published file mode = %o, want 0644", got)
 	}
 }
+
+func TestPublishEnforcesTotalBudgetBeforeCopy(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	big := filepath.Join(srcDir, "big.bin")
+	if err := os.WriteFile(big, make([]byte, 200), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := StageAndPublish(dstDir, []ArtifactSpec{
+		{SourcePath: big, RelPath: "out/big.bin", MIME: "application/octet-stream"},
+	}, Limits{MaxArtifacts: 4, MaxArtifactBytes: 1024, MaxTotalBytes: 100})
+	if code, _ := errcode.CodeOf(err); code != errcode.InvalidArtifact {
+		t.Fatalf("expected invalid_artifact when single artifact exceeds MaxTotalBytes, got %v", err)
+	}
+}

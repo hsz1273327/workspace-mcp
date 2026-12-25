@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
 	"context"
@@ -233,5 +234,55 @@ func TestDeflateZlibAndGzipBoundaryAndBodyReadCancel(t *testing.T) {
 	// net.Error timeout classification
 	if !isTimeoutErr(&net.DNSError{IsTimeout: true}, nil) {
 		t.Fatalf("expected net.Error timeout to be classified as timeout")
+	}
+}
+
+func TestRawDeflateHeadGzipAndSimultaneousCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/raw-deflate":
+			w.Header().Set("Content-Encoding", "deflate")
+			fw, _ := flate.NewWriter(w, flate.DefaultCompression)
+			_, _ = fw.Write(bytes.Repeat([]byte("raw-deflate-payload-"), 200))
+			_ = fw.Close()
+		case "/api/head-gzip":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ClientConfig{
+		BaseURL:          srv.URL + "/api",
+		Timeout:          2 * time.Second,
+		MaxResponseBytes: 8192,
+	})
+	if err != nil {
+		t.Fatalf("NewClient error = %v", err)
+	}
+
+	resp, err := c.Do(context.Background(), context.Background(), Request{Method: "GET", EndpointPath: "/raw-deflate"})
+	if err != nil {
+		t.Fatalf("raw deflate error = %v", err)
+	}
+	want := bytes.Repeat([]byte("raw-deflate-payload-"), 200)
+	if !bytes.Equal(resp.Body, want) {
+		t.Fatalf("raw deflate body mismatch: got %d bytes, want %d bytes", len(resp.Body), len(want))
+	}
+
+	headResp, err := c.Do(context.Background(), context.Background(), Request{Method: "HEAD", EndpointPath: "/head-gzip"})
+	if err != nil || headResp.StatusCode != 200 || len(headResp.Body) != 0 {
+		t.Fatalf("HEAD+gzip = (%+v, %v)", headResp, err)
+	}
+
+	// Simultaneous reqCtx + moduleCtx cancellation must still attribute CancelShutdown
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	modCtx, modCancel := context.WithCancel(context.Background())
+	_, cleanup, src := MergeCancelContext(reqCtx, modCtx)
+	defer cleanup()
+	reqCancel()
+	modCancel()
+	if got := src(); got != CancelShutdown {
+		t.Fatalf("simultaneous cancel got %v, want CancelShutdown", got)
 	}
 }

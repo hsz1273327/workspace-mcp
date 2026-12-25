@@ -164,19 +164,27 @@ func stageAll(canonicalRoot string, items []ArtifactSpec, limits Limits) ([]stag
 			return nil, errcode.Wrap(errcode.InvalidArtifact, "failed preparing target directory", err)
 		}
 
-		stagedName, n, err := copyToStagedInRoot(item.SourcePath, dirRoot, limits.MaxArtifactBytes)
+		//Why: Bound each copy by the remaining MaxTotalBytes budget before writing
+		// to disk so a single artifact cannot transiently exceed the total cap.
+		copyLimit := limits.MaxArtifactBytes
+		if limits.MaxTotalBytes > 0 {
+			remaining := limits.MaxTotalBytes - totalBytes
+			if remaining <= 0 {
+				_ = dirRoot.Close()
+				cleanup()
+				return nil, errcode.Newf(errcode.InvalidArtifact, "total artifact size exceeds limit %d", limits.MaxTotalBytes)
+			}
+			if copyLimit <= 0 || remaining < copyLimit {
+				copyLimit = remaining
+			}
+		}
+		stagedName, n, err := copyToStagedInRoot(item.SourcePath, dirRoot, copyLimit)
 		if err != nil {
 			_ = dirRoot.Close()
 			cleanup()
 			return nil, err
 		}
 		totalBytes += n
-		if limits.MaxTotalBytes > 0 && totalBytes > limits.MaxTotalBytes {
-			_ = dirRoot.Remove(stagedName)
-			_ = dirRoot.Close()
-			cleanup()
-			return nil, errcode.Newf(errcode.InvalidArtifact, "total artifact size %d exceeds limit %d", totalBytes, limits.MaxTotalBytes)
-		}
 		staged = append(staged, stagedItem{
 			spec:       ArtifactSpec{SourcePath: item.SourcePath, RelPath: cleanRel, MIME: item.MIME},
 			dirRoot:    dirRoot,
