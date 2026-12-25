@@ -212,6 +212,38 @@ func OpenPinnedSubdirTracked(baseRoot *os.Root, relDir string) (*os.Root, []stri
 	return cur, created, nil
 }
 
+// OpenPinnedSubdirNoCreate traverses an existing relDir inside an already
+// pinned baseRoot using inode-verified handles without creating missing
+// directories or closing baseRoot.
+// Why: Rollback and cleanup paths must never recreate missing directories if a
+// destination subtree was altered or removed concurrently.
+func OpenPinnedSubdirNoCreate(baseRoot *os.Root, relDir string) (*os.Root, error) {
+	if baseRoot == nil {
+		return nil, fmt.Errorf("safefs: pinned base root must not be nil")
+	}
+	cur, err := baseRoot.OpenRoot(".")
+	if err != nil {
+		return nil, fmt.Errorf("safefs: clone pinned base root: %w", err)
+	}
+	if relDir == "" || relDir == "." {
+		return cur, nil
+	}
+	segs, err := ParseSafeRelSegments(relDir, true)
+	if err != nil {
+		_ = cur.Close()
+		return nil, err
+	}
+	for _, seg := range segs {
+		next, stepErr := descendPinnedDir(cur, seg)
+		_ = cur.Close()
+		if stepErr != nil {
+			return nil, stepErr
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
 // RemoveEmptyDirsInRoot removes empty relative directories inside an already
 // pinned baseRoot in deepest-first order without reopening baseRoot by path.
 func RemoveEmptyDirsInRoot(baseRoot *os.Root, createdDirs []string) {

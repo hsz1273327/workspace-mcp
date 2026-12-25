@@ -57,6 +57,7 @@ type movedItem struct {
 type StagedBatch struct {
 	canonicalRoot string
 	destRoot      *os.Root
+	rootInfo      os.FileInfo
 	items         []stagedItem
 	createdDirs   []string
 	closed        bool
@@ -87,6 +88,11 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 	if err != nil {
 		return nil, errcode.Wrap(errcode.InvalidParams, "invalid publish destination root", err)
 	}
+	rootInfo, err := pinnedRoot.Stat(".")
+	if err != nil {
+		_ = pinnedRoot.Close()
+		return nil, errcode.Wrap(errcode.InvalidParams, "failed stating publish destination root", err)
+	}
 	if len(items) == 0 {
 		_ = pinnedRoot.Close()
 		return nil, errcode.New(errcode.InvalidArtifact, "no artifacts to publish")
@@ -99,6 +105,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 	batch := &StagedBatch{
 		canonicalRoot: canonicalRoot,
 		destRoot:      pinnedRoot,
+		rootInfo:      rootInfo,
 		items:         make([]stagedItem, 0, len(items)),
 	}
 	seenRel := make(map[string]struct{}, len(items))
@@ -229,9 +236,10 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		publishedRels[i] = a.Path
 	}
 	canonicalRoot := batch.canonicalRoot
+	rootInfo := batch.rootInfo
 	createdDirs := append([]string(nil), batch.createdDirs...)
 	rollback := func() error {
-		return rollbackByRelPaths(canonicalRoot, publishedRels, createdDirs)
+		return rollbackByRelPaths(canonicalRoot, rootInfo, publishedRels, createdDirs)
 	}
 	return out, rollback, nil
 }
@@ -337,14 +345,22 @@ func removeMoved(moved []movedItem) error {
 	return nil
 }
 
-func rollbackByRelPaths(canonicalRoot string, relPaths []string, createdDirs []string) error {
-	//Why: OpenPinnedDir rejects symlinks in canonicalRoot instead of re-resolving them,
-	// preventing a post-publish symlink swap of destRoot from redirecting rollback deletions.
+func rollbackByRelPaths(canonicalRoot string, expectedRootInfo os.FileInfo, relPaths []string, createdDirs []string) error {
+	//Why: OpenPinnedDir rejects symlinks in canonicalRoot, and verifying os.SameFile
+	// against the staged root inode rejects a post-publish real-directory swap as well.
 	baseRoot, _, err := safefs.OpenPinnedDir(canonicalRoot, "")
 	if err != nil {
 		return fmt.Errorf("residual paths %v: %w", relPaths, err)
 	}
 	defer func() { _ = baseRoot.Close() }()
+
+	openedInfo, statErr := baseRoot.Stat(".")
+	if statErr != nil || expectedRootInfo == nil || !os.SameFile(expectedRootInfo, openedInfo) {
+		if statErr != nil {
+			return fmt.Errorf("residual paths %v: stat destination root: %w", relPaths, statErr)
+		}
+		return fmt.Errorf("residual paths %v: destination root inode changed since publish", relPaths)
+	}
 
 	var residual []string
 	var firstErr error
@@ -361,8 +377,11 @@ func rollbackByRelPaths(canonicalRoot string, relPaths []string, createdDirs []s
 		if len(segs) > 1 {
 			parentRel = filepath.Join(segs[:len(segs)-1]...)
 		}
-		dirRoot, _, openErr := safefs.OpenPinnedSubdirTracked(baseRoot, parentRel)
+		dirRoot, openErr := safefs.OpenPinnedSubdirNoCreate(baseRoot, parentRel)
 		if openErr != nil {
+			if errors.Is(openErr, os.ErrNotExist) {
+				continue
+			}
 			residual = append(residual, relPaths[i])
 			if firstErr == nil {
 				firstErr = openErr

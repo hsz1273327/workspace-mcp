@@ -223,3 +223,62 @@ func TestTwoPhaseStageAndPublishStagedWithSymlinkSwapProtection(t *testing.T) {
 		t.Fatalf("decoy file was deleted through swapped symlink: %v", statErr)
 	}
 }
+
+func TestRollbackRejectsRealDirectorySwapAndNeverCreatesDirs(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	dstDir := filepath.Join(tmp, "dst")
+	for _, d := range []string{srcDir, dstDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := filepath.Join(srcDir, "img.png")
+	if err := os.WriteFile(src, []byte("png-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(dstDir, []ArtifactSpec{
+		{SourceRoot: srcDir, SourcePath: src, RelPath: "nested/img.png", MIME: "image/png"},
+	}, Limits{MaxArtifacts: 4, MaxArtifactBytes: 1024, MaxTotalBytes: 4096})
+	if err != nil {
+		t.Fatalf("Stage error = %v", err)
+	}
+	_, rollback, err := PublishStaged(batch)
+	if err != nil {
+		t.Fatalf("PublishStaged error = %v", err)
+	}
+
+	// Case 1: Swap dstDir to a brand-new real directory containing a decoy nested/img.png.
+	movedDst := filepath.Join(tmp, "dst-old")
+	if err := os.Rename(dstDir, movedDst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dstDir, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	decoyFile := filepath.Join(dstDir, "nested", "img.png")
+	if err := os.WriteFile(decoyFile, []byte("precious-real-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rbErr := rollback(); rbErr == nil {
+		t.Fatalf("expected rollback to fail when destRoot was swapped to a different real directory")
+	}
+	if _, statErr := os.Stat(decoyFile); statErr != nil {
+		t.Fatalf("decoy file inside swapped real directory was deleted: %v", statErr)
+	}
+
+	// Case 2: Swap dstDir to an empty real directory; rollback must fail and never recreate nested/.
+	if err := os.RemoveAll(dstDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rbErr := rollback(); rbErr == nil {
+		t.Fatalf("expected rollback to fail on empty swapped real directory")
+	}
+	if _, statErr := os.Stat(filepath.Join(dstDir, "nested")); !os.IsNotExist(statErr) {
+		t.Fatalf("rollback unexpectedly recreated nested directory inside swapped root")
+	}
+}
