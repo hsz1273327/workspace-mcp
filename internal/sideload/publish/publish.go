@@ -73,19 +73,53 @@ type StagedBatch struct {
 
 // Cleanup removes any unpublished staged temp files, prunes newly created empty
 // directories through the pinned destRoot, and closes all open root handles.
-func (b *StagedBatch) Cleanup() {
+// Returns a non-nil error listing residual paths if any removal fails.
+func (b *StagedBatch) Cleanup() error {
 	if b == nil || b.closed {
-		return
+		return nil
 	}
 	b.closed = true
+	var residual []string
+	var firstErr error
 	for _, item := range b.items {
-		_ = item.dirRoot.Remove(item.stagedName)
+		if rmErr := item.dirRoot.Remove(item.stagedName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			stagedRel := item.stagedName
+			if parent := filepath.Dir(filepath.FromSlash(item.spec.RelPath)); parent != "." && parent != "" {
+				stagedRel = filepath.ToSlash(filepath.Join(parent, item.stagedName))
+			}
+			residual = append(residual, stagedRel)
+			if firstErr == nil {
+				firstErr = rmErr
+			}
+		}
 		_ = item.dirRoot.Close()
 	}
-	safefs.RemoveEmptyDirsVerifiedInRoot(b.destRoot, b.createdDirs)
+	dirErr := safefs.RemoveEmptyDirsVerifiedInRoot(b.destRoot, b.createdDirs)
 	if b.destRoot != nil {
 		_ = b.destRoot.Close()
 	}
+	if firstErr != nil && dirErr != nil {
+		return fmt.Errorf("residual staged files %v (%v); %w", residual, firstErr, dirErr)
+	}
+	if firstErr != nil {
+		return fmt.Errorf("residual staged files %v: %w", residual, firstErr)
+	}
+	return dirErr
+}
+
+func attachCleanupErr(baseErr, cleanupErr error) error {
+	if cleanupErr == nil {
+		return baseErr
+	}
+	var ce *errcode.Error
+	if errors.As(baseErr, &ce) && ce != nil && ce.Code != "" {
+		msg := fmt.Sprintf("%s (cleanup failed: %v)", ce.Message, cleanupErr)
+		if ce.Cause != nil {
+			return errcode.Wrap(ce.Code, msg, ce.Cause)
+		}
+		return errcode.New(ce.Code, msg)
+	}
+	return fmt.Errorf("%w (cleanup failed: %v)", baseErr, cleanupErr)
 }
 
 // Stage copies and fsyncs items onto the destination filesystem under a single
@@ -122,13 +156,11 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 	for _, item := range items {
 		segs, segErr := safefs.ParseSafeRelSegments(item.RelPath, true)
 		if segErr != nil {
-			batch.Cleanup()
-			return nil, errcode.Wrap(errcode.InvalidArtifact, "invalid artifact relative path", segErr)
+			return nil, attachCleanupErr(errcode.Wrap(errcode.InvalidArtifact, "invalid artifact relative path", segErr), batch.Cleanup())
 		}
 		cleanRel := filepath.ToSlash(filepath.Join(segs...))
 		if _, dup := seenRel[cleanRel]; dup {
-			batch.Cleanup()
-			return nil, errcode.Newf(errcode.PublishConflict, "duplicate artifact path %q in batch", cleanRel)
+			return nil, attachCleanupErr(errcode.Newf(errcode.PublishConflict, "duplicate artifact path %q in batch", cleanRel), batch.Cleanup())
 		}
 		seenRel[cleanRel] = struct{}{}
 
@@ -139,11 +171,11 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 		dirRoot, created, dirErr := safefs.OpenPinnedSubdirTrackedInfo(pinnedRoot, parentRel)
 		batch.createdDirs = append(batch.createdDirs, created...)
 		if dirErr != nil {
-			batch.Cleanup()
+			cErr := batch.Cleanup()
 			if errors.Is(dirErr, safefs.ErrDestinationCollision) {
-				return nil, errcode.Wrap(errcode.PublishConflict, "destination directory collides with existing file or symlink", dirErr)
+				return nil, attachCleanupErr(errcode.Wrap(errcode.PublishConflict, "destination directory collides with existing file or symlink", dirErr), cErr)
 			}
-			return nil, errcode.Wrap(errcode.ExecFailed, "failed preparing target directory", dirErr)
+			return nil, attachCleanupErr(errcode.Wrap(errcode.ExecFailed, "failed preparing target directory", dirErr), cErr)
 		}
 
 		//Why: Bound each copy by the remaining MaxTotalBytes budget before writing
@@ -153,18 +185,16 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 			remaining := limits.MaxTotalBytes - totalBytes
 			if remaining <= 0 {
 				_ = dirRoot.Close()
-				batch.Cleanup()
-				return nil, errcode.Newf(errcode.InvalidArtifact, "total artifact size exceeds limit %d", limits.MaxTotalBytes)
+				return nil, attachCleanupErr(errcode.Newf(errcode.InvalidArtifact, "total artifact size exceeds limit %d", limits.MaxTotalBytes), batch.Cleanup())
 			}
 			if copyLimit <= 0 || remaining < copyLimit {
 				copyLimit = remaining
 			}
 		}
-		stagedName, n, stagedInfo, copyErr := copyToStagedInRoot(item.SourceRoot, item.SourcePath, dirRoot, copyLimit)
+		stagedName, n, stagedInfo, copyErr := copyToStagedInRoot(item.SourceRoot, item.SourcePath, dirRoot, parentRel, copyLimit)
 		if copyErr != nil {
 			_ = dirRoot.Close()
-			batch.Cleanup()
-			return nil, copyErr
+			return nil, attachCleanupErr(copyErr, batch.Cleanup())
 		}
 		totalBytes += n
 		batch.items = append(batch.items, stagedItem{
@@ -186,18 +216,15 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		return nil, nil, errcode.New(errcode.InvalidArtifact, "no staged artifacts to publish")
 	}
 	if err := verifyStagedHandles(batch); err != nil {
-		batch.Cleanup()
-		return nil, nil, err
+		return nil, nil, attachCleanupErr(err, batch.Cleanup())
 	}
 
 	// Pre-publish metadata conflict check inside pinned roots before any rename.
 	for _, item := range batch.items {
 		if _, statErr := item.dirRoot.Lstat(item.finalName); statErr == nil {
-			batch.Cleanup()
-			return nil, nil, errcode.Newf(errcode.PublishConflict, "destination artifact %q already exists", item.spec.RelPath)
+			return nil, nil, attachCleanupErr(errcode.Newf(errcode.PublishConflict, "destination artifact %q already exists", item.spec.RelPath), batch.Cleanup())
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			batch.Cleanup()
-			return nil, nil, errcode.Wrap(errcode.ExecFailed, "failed checking destination path", statErr)
+			return nil, nil, attachCleanupErr(errcode.Wrap(errcode.ExecFailed, "failed checking destination path", statErr), batch.Cleanup())
 		}
 	}
 
@@ -205,8 +232,7 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 	out := make([]PublishedArtifact, 0, len(batch.items))
 	for _, item := range batch.items {
 		if err := safefs.RenameNoOverwriteInRoot(item.dirRoot, item.stagedName, item.finalName); err != nil {
-			rollbackErr := removeMoved(moved)
-			batch.Cleanup()
+			rollbackErr := errors.Join(removeMoved(moved), batch.Cleanup())
 			if errors.Is(err, safefs.ErrAlreadyExists) {
 				if rollbackErr != nil {
 					return nil, nil, errcode.Wrap(errcode.PublishConflict, fmt.Sprintf("destination %q already exists (rollback failed: %v)", item.spec.RelPath, rollbackErr), err)
@@ -228,8 +254,7 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		// (same inode, non-symlink) so a TOCTOU swap of stagedName before Link fails closed.
 		finalInfo, fErr := item.dirRoot.Lstat(item.finalName)
 		if fErr != nil || !finalInfo.Mode().IsRegular() || item.stagedInfo == nil || !os.SameFile(item.stagedInfo, finalInfo) {
-			rollbackErr := removeMoved(moved)
-			batch.Cleanup()
+			rollbackErr := errors.Join(removeMoved(moved), batch.Cleanup())
 			//Why: The rename already succeeded, so item.finalName is a residual if
 			// identity mismatch prevents safe deletion; always report it explicitly.
 			msg := fmt.Sprintf("published artifact %q failed identity verification (residual path %q)", item.spec.RelPath, item.spec.RelPath)
@@ -248,8 +273,7 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 	for i, item := range batch.items {
 		parentInfo, pErr := item.dirRoot.Stat(".")
 		if pErr != nil {
-			rollbackErr := removeMoved(moved)
-			batch.Cleanup()
+			rollbackErr := errors.Join(removeMoved(moved), batch.Cleanup())
 			if rollbackErr != nil {
 				return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("failed stating published parent directory (rollback failed: %v)", rollbackErr), pErr)
 			}
@@ -284,7 +308,7 @@ func StageAndPublish(destRoot string, items []ArtifactSpec, limits Limits) ([]Pu
 	return PublishStaged(batch)
 }
 
-func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, maxBytes int64) (string, int64, os.FileInfo, error) {
+func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, parentRel string, maxBytes int64) (string, int64, os.FileInfo, error) {
 	var (
 		src *os.File
 		err error
@@ -313,7 +337,11 @@ func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, maxBytes int6
 	}
 	cleanupTmp := func(baseErr error) error {
 		if rmErr := dirRoot.Remove(tmpName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return fmt.Errorf("%w (residual staged file %q cleanup failed: %v)", baseErr, tmpName, rmErr)
+			stagedRel := tmpName
+			if parentRel != "" && parentRel != "." {
+				stagedRel = filepath.ToSlash(filepath.Join(parentRel, tmpName))
+			}
+			return fmt.Errorf("%w (residual staged file %q cleanup failed: %v)", baseErr, stagedRel, rmErr)
 		}
 		return baseErr
 	}
@@ -477,11 +505,14 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 			recordErr(rec.relPath, remErr)
 		}
 	}
-	safefs.RemoveEmptyDirsVerifiedInRoot(baseRoot, createdDirs)
+	dirErr := safefs.RemoveEmptyDirsVerifiedInRoot(baseRoot, createdDirs)
+	if firstErr != nil && dirErr != nil {
+		return fmt.Errorf("residual paths %v (%v); %w", residual, firstErr, dirErr)
+	}
 	if firstErr != nil {
 		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
 	}
-	return nil
+	return dirErr
 }
 
 // verifyStagedHandles re-opens canonicalRoot and each item's parent directory

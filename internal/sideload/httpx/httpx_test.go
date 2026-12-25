@@ -560,3 +560,22 @@ func TestNilClientDoReturnsInvalidParams(t *testing.T) {
 		t.Fatalf("expected invalid_params on nil Client.Do, got %v", err)
 	}
 }
+
+func TestSameOriginLeadingZeroAndTrailingColonPorts(t *testing.T) {
+	mustURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	if !sameOrigin(mustURL("https://api.example.com:0443/api"), mustURL("https://api.example.com/api/next")) {
+		t.Fatalf("expected :0443 and implicit https :443 to be same-origin")
+	}
+	if !sameOrigin(mustURL("https://api.example.com:443/api"), mustURL("https://api.example.com:0443/api/next")) {
+		t.Fatalf("expected :443 and :0443 to be same-origin")
+	}
+	if sameOrigin(mustURL("https://api.example.com/api"), mustURL("https://api.example.com:/api/next")) {
+		t.Fatalf("expected trailing-colon empty port redirect host to be rejected")
+	}
+}

@@ -200,8 +200,10 @@ func applyMergedSpans(s string, hits []redactSpan, marker string) string {
 		return hits[i].end > hits[j].end
 	})
 	merged := hits[:0]
+	//Why: Use >= so adjacent non-overlapping secrets stay distinct placeholders,
+	// while strictly overlapping spans still merge without leaving fragments.
 	for _, h := range hits {
-		if len(merged) == 0 || h.start > merged[len(merged)-1].end {
+		if len(merged) == 0 || h.start >= merged[len(merged)-1].end {
 			merged = append(merged, h)
 		} else if h.end > merged[len(merged)-1].end {
 			merged[len(merged)-1].end = h.end

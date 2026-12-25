@@ -110,3 +110,12 @@ func TestRedactorLowercasePercentEncodingAndOverlappingSpans(t *testing.T) {
 		t.Fatalf("lowercase percent-encoded secret leaked: %q", got)
 	}
 }
+
+func TestRedactorAdjacentNonOverlappingSecretsStayDistinct(t *testing.T) {
+	r := New("secret1", "secret2")
+	got := r.ScrubString("secret1secret2")
+	want := Placeholder + Placeholder
+	if got != want {
+		t.Fatalf("adjacent secrets merged unexpectedly: got %q, want %q", got, want)
+	}
+}

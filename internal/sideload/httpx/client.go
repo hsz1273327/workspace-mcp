@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -434,18 +435,28 @@ func sameOrigin(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
 	}
+	if strings.HasSuffix(a.Host, ":") || strings.HasSuffix(b.Host, ":") {
+		return false
+	}
 	if !strings.EqualFold(a.Scheme, b.Scheme) {
 		return false
 	}
-	if effectivePort(a) != effectivePort(b) {
+	pa, pb := effectivePort(a), effectivePort(b)
+	if pa == "" || pa != pb {
 		return false
 	}
 	return canonicalOriginHost(a.Hostname()) == canonicalOriginHost(b.Hostname())
 }
 
 func effectivePort(u *url.URL) string {
+	//Why: Normalize numeric ports (e.g. :0443 -> "443") so leading-zero or explicit
+	// default ports match implicit scheme defaults consistently with netguard.
 	if p := u.Port(); p != "" {
-		return p
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return ""
+		}
+		return strconv.Itoa(n)
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http":

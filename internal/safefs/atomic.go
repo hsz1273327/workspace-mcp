@@ -285,13 +285,12 @@ func OpenPinnedSubdirNoCreate(baseRoot *os.Root, relDir string) (*os.Root, error
 	return cur, nil
 }
 
-// RemoveEmptyDirsInRoot removes empty relative directories inside an already
-// pinned baseRoot in deepest-first order without reopening baseRoot by path.
 // RemoveEmptyDirsVerifiedInRoot removes empty directories in deepest-first order
-// only when each entry is still a non-symlink directory matching its creation-time inode.
-func RemoveEmptyDirsVerifiedInRoot(baseRoot *os.Root, createdDirs []CreatedDir) {
+// only when each entry is still a non-symlink directory matching its creation-time
+// inode. Returns an error listing any residual directories that could not be removed.
+func RemoveEmptyDirsVerifiedInRoot(baseRoot *os.Root, createdDirs []CreatedDir) error {
 	if baseRoot == nil || len(createdDirs) == 0 {
-		return
+		return nil
 	}
 	seen := make(map[string]struct{}, len(createdDirs))
 	unique := make([]CreatedDir, 0, len(createdDirs))
@@ -308,15 +307,39 @@ func RemoveEmptyDirsVerifiedInRoot(baseRoot *os.Root, createdDirs []CreatedDir) 
 		}
 		return unique[i].Rel > unique[j].Rel
 	})
+	var residual []string
+	var firstErr error
+	recordErr := func(rel string, err error) {
+		residual = append(residual, rel)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 	for _, d := range unique {
 		p := filepath.FromSlash(d.Rel)
 		fi, err := baseRoot.Lstat(p)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || !os.SameFile(d.Info, fi) {
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				recordErr(d.Rel, err)
+			}
 			continue
 		}
-		_ = baseRoot.Remove(p)
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || !os.SameFile(d.Info, fi) {
+			recordErr(d.Rel, fmt.Errorf("created directory %q inode changed before cleanup", d.Rel))
+			continue
+		}
+		if rmErr := baseRoot.Remove(p); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			recordErr(d.Rel, rmErr)
+		}
 	}
+	if firstErr != nil {
+		return fmt.Errorf("residual directories %v: %w", residual, firstErr)
+	}
+	return nil
 }
+
+// RemoveEmptyDirsInRoot removes empty relative directories inside an already
+// pinned baseRoot in deepest-first order without reopening baseRoot by path.
 
 func RemoveEmptyDirsInRoot(baseRoot *os.Root, createdDirs []string) {
 	if baseRoot == nil || len(createdDirs) == 0 {

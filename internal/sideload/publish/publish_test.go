@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
@@ -189,7 +190,7 @@ func TestTwoPhaseStageAndPublishStagedWithSymlinkSwapProtection(t *testing.T) {
 	}
 	// Destination file must not exist yet before PublishStaged.
 	if _, statErr := os.Stat(filepath.Join(dstDir, "nested", "img.png")); !os.IsNotExist(statErr) {
-		batch.Cleanup()
+		_ = batch.Cleanup()
 		t.Fatalf("expected destination file not to exist before PublishStaged")
 	}
 	out, rollback, err := PublishStaged(batch)
@@ -498,5 +499,39 @@ func TestRollbackNestedDirsAndRenamedParentResidual(t *testing.T) {
 	}
 	if err := rb2(); err == nil {
 		t.Fatalf("expected rollback to report residual when parent directory was renamed")
+	}
+}
+
+func TestCleanupAndRollbackReportResidualDirectoryErrors(t *testing.T) {
+	srcDir := t.TempDir()
+	destDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "a.txt")
+	if err := os.WriteFile(srcFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(destDir, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcFile, RelPath: "nested/a.txt"}}, Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inject an extra file into the newly created directory so pruning fails with non-empty residual error.
+	if err := os.WriteFile(filepath.Join(destDir, "nested", "extra.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cleanupErr := batch.Cleanup(); cleanupErr == nil || !strings.Contains(cleanupErr.Error(), "nested") {
+		t.Fatalf("expected Cleanup to report residual directory 'nested', got %v", cleanupErr)
+	}
+
+	// Same check for post-publish rollback when created dir cannot be removed.
+	destDir2 := t.TempDir()
+	_, rollback, err := StageAndPublish(destDir2, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcFile, RelPath: "sub/a.txt"}}, Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(destDir2, "sub", "extra.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rbErr := rollback(); rbErr == nil || !strings.Contains(rbErr.Error(), "sub") {
+		t.Fatalf("expected rollback to report residual directory 'sub', got %v", rbErr)
 	}
 }
