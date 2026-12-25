@@ -79,7 +79,11 @@ func (s *rootDirState) pinDir(parentRel string) {
 	}
 }
 
-func (s *rootDirState) releasePublishedDirs(parentRels []string) {
+// releasePublishedDirs decrements activeDir pins for a successfully published
+// batch and transfers any deferred empty-dir records on those ancestors to the
+// caller so a subsequent post-publish rollback still prunes shared dirs.
+func (s *rootDirState) releasePublishedDirs(parentRels []string) []safefs.CreatedDir {
+	var adopted []safefs.CreatedDir
 	for _, rel := range parentRels {
 		for _, anc := range dirAncestors(rel) {
 			if n := s.activeDirs[anc]; n <= 1 {
@@ -87,11 +91,17 @@ func (s *rootDirState) releasePublishedDirs(parentRels []string) {
 			} else {
 				s.activeDirs[anc] = n - 1
 			}
-			//Why: A real artifact was published into this directory, so any
-			// earlier failed batch's deferred prune request must be canceled.
-			delete(s.deferredDirs, anc)
+			//Why: Transfer ownership of any deferred ancestor dir to the publishing
+			// batch's rollback closure rather than discarding it, so rolling back
+			// the published batch does not leak empty dirs created by an earlier
+			// failed batch.
+			if d, ok := s.deferredDirs[anc]; ok {
+				delete(s.deferredDirs, anc)
+				adopted = append(adopted, d)
+			}
 		}
 	}
+	return adopted
 }
 
 // releaseAndSelectPruneDirs decrements activeDir pins for a failed/aborted

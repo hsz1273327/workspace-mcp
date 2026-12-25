@@ -442,3 +442,14 @@ func TestIPv6CloudMetadataAndReservedRanges(t *testing.T) {
 		t.Fatalf("expected non-metadata ULA %s to be private and unblocked", ula)
 	}
 }
+
+func TestValidatePathParamAllowsDoubleDotInFilename(t *testing.T) {
+	if err := ValidatePathParam("a..b.png"); err != nil {
+		t.Fatalf("expected valid identifier a..b.png to be allowed, got: %v", err)
+	}
+	for _, bad := range []string{".", ".."} {
+		if err := ValidatePathParam(bad); err == nil {
+			t.Fatalf("expected %q to be rejected", bad)
+		}
+	}
+}

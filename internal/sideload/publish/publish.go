@@ -316,8 +316,9 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		_ = item.dirRoot.Close()
 	}
 	st, unlock := lockRootDir(batch.canonicalRoot)
-	st.releasePublishedDirs(parentRels)
+	adoptedDirs := st.releasePublishedDirs(parentRels)
 	unlock()
+	createdRecs = append(createdRecs, adoptedDirs...)
 	if batch.destRoot != nil {
 		_ = batch.destRoot.Close()
 	}

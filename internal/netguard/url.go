@@ -66,8 +66,8 @@ func ValidatePathParam(val string) error {
 	if strings.ContainsAny(val, "%/\\?#") {
 		return fmt.Errorf("netguard: path parameter must not contain percent, path separators, query, or fragment")
 	}
-	if val == "." || val == ".." || strings.Contains(val, "..") {
-		return fmt.Errorf("netguard: path parameter must not contain dot traversal")
+	if val == "." || val == ".." {
+		return fmt.Errorf("netguard: path parameter must not be dot traversal segment")
 	}
 	return nil
 }

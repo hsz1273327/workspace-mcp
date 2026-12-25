@@ -661,3 +661,29 @@ func TestCheckRedirectMaxHopsBoundary(t *testing.T) {
 		t.Fatalf("expected %d redirects to be rejected", maxRedirectHops+1)
 	}
 }
+
+func TestBuildHTTPClientIgnoresDefaultTransportDialTLS(t *testing.T) {
+	orig := http.DefaultTransport
+	custom := &http.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return nil, errors.New("custom DialTLSContext must never be inherited")
+		},
+	}
+	http.DefaultTransport = custom
+	defer func() { http.DefaultTransport = orig }()
+
+	cli, err := NewClient(ClientConfig{BaseURL: "https://example.com"})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	tr, ok := cli.httpClient.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport")
+	}
+	if tr.DialTLSContext != nil || tr.Proxy != nil {
+		t.Fatalf("expected fresh hardened transport with nil DialTLSContext/DialTLS/Proxy")
+	}
+	if tr.DialContext == nil {
+		t.Fatalf("expected safe DialContext to be installed")
+	}
+}

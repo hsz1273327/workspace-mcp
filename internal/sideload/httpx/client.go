@@ -272,26 +272,21 @@ func (c *Client) prepareHeaders(req Request) (http.Header, *redact.Redactor, err
 }
 
 func (c *Client) buildHTTPClient() *http.Client {
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-		tr = base.Clone()
-	} else {
-		//Why: Guard against callers or tests replacing http.DefaultTransport with
-		// a custom RoundTripper so buildHTTPClient never panics on type assertion.
-		tr = &http.Transport{
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		}
-	}
-	//Why: Proxy must be nil so corporate/env proxies cannot bypass per-hop SSRF IP locks.
-	tr.Proxy = nil
-	tr.DisableCompression = true
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return c.safeDialContext(ctx, dialer, network, addr)
+	//Why: Construct a fresh hardened Transport instead of cloning http.DefaultTransport
+	// so custom DialTLSContext/DialTLS/Proxy hooks installed globally by callers or
+	// tests cannot bypass safeDialContext's per-hop SSRF/DNS-rebinding IP locks.
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return c.safeDialContext(ctx, dialer, network, addr)
+		},
 	}
 	return &http.Client{
 		Transport:     tr,
