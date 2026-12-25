@@ -231,31 +231,32 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 			}
 			return nil, nil, errcode.Wrap(errcode.ExecFailed, "failed atomic artifact publish", err)
 		}
-		moved = append(moved, movedItem{
-			dirRoot:   item.dirRoot,
-			finalName: item.finalName,
-			relPath:   item.spec.RelPath,
-			fileInfo:  item.stagedInfo,
-		})
-		out = append(out, PublishedArtifact{
-			Path:      item.spec.RelPath,
-			MIME:      item.spec.MIME,
-			SizeBytes: item.sizeBytes,
-		})
+		//Why: Verify the linked destination is still the exact regular staged file
+		// (same inode, non-symlink) so a TOCTOU swap of stagedName before Link fails closed.
+		finalInfo, fErr := item.dirRoot.Lstat(item.finalName)
+		if fErr != nil || !finalInfo.Mode().IsRegular() || item.stagedInfo == nil || !os.SameFile(item.stagedInfo, finalInfo) {
+			rollbackErr := removeMoved(moved)
+			batch.Cleanup()
+			if rollbackErr != nil {
+				return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("published artifact %q failed identity verification (rollback failed: %v)", item.spec.RelPath, rollbackErr), fErr)
+			}
+			return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("published artifact %q failed identity verification", item.spec.RelPath), fErr)
+		}
+		moved = append(moved, movedItem{dirRoot: item.dirRoot, finalName: item.finalName, relPath: item.spec.RelPath, fileInfo: item.stagedInfo})
+		out = append(out, PublishedArtifact{Path: item.spec.RelPath, MIME: item.spec.MIME, SizeBytes: item.sizeBytes})
 	}
 
-	//Why: Capture inode identities for every published parent directory, file,
-	// and newly created directory while the pinned handles are still open so
-	// post-publish rollback refuses to delete unrelated files/dirs after a swap.
+	//Why: Capture inode identities using the verified stagedInfo and checked parent
+	// handle so post-publish rollback never binds to a concurrently swapped inode.
 	records := make([]publishedRecord, len(batch.items))
 	for i, item := range batch.items {
-		parentInfo, _ := item.dirRoot.Stat(".")
-		fileInfo, _ := item.dirRoot.Lstat(item.finalName)
-		records[i] = publishedRecord{
-			relPath:    item.spec.RelPath,
-			parentInfo: parentInfo,
-			fileInfo:   fileInfo,
+		parentInfo, pErr := item.dirRoot.Stat(".")
+		if pErr != nil {
+			_ = removeMoved(moved)
+			batch.Cleanup()
+			return nil, nil, errcode.Wrap(errcode.ExecFailed, "failed stating published parent directory", pErr)
 		}
+		records[i] = publishedRecord{relPath: item.spec.RelPath, parentInfo: parentInfo, fileInfo: item.stagedInfo}
 	}
 	createdRecs := captureCreatedDirRecords(batch.destRoot, batch.createdDirs)
 

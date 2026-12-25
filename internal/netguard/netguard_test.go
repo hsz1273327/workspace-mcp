@@ -390,3 +390,17 @@ func TestLegacyNumericIPv4HostClassificationAndRejection(t *testing.T) {
 		}
 	}
 }
+
+func TestNonASCIIHostRejectedFailClosed(t *testing.T) {
+	for _, rawURL := range []string{
+		"https://ｌｏｃａｌｈｏｓｔ/api",
+		"https://１２７。０。０。１/api",
+	} {
+		if IsPublicHTTPSBaseURL(rawURL) {
+			t.Errorf("IsPublicHTTPSBaseURL(%q) = true, want false", rawURL)
+		}
+		if _, err := ValidateSideloadBaseURL(rawURL, false); err == nil {
+			t.Errorf("ValidateSideloadBaseURL(%q, false) succeeded, want error", rawURL)
+		}
+	}
+}

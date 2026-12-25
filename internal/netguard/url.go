@@ -314,6 +314,14 @@ func parseStrictBaseURL(raw string) (*url.URL, error) {
 	if strings.ContainsRune(host, '*') {
 		return nil, fmt.Errorf("netguard: URL host must not contain wildcard")
 	}
+	//Why: Reject non-ASCII hostnames fail-closed so net/http IDNA normalization cannot
+	// reinterpret fullwidth/Unicode homoglyphs (e.g. ｌｏｃａｌｈｏｓｔ, １２７。０。０。１)
+	// into loopback or private targets after URL classification.
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return nil, fmt.Errorf("netguard: non-ASCII host %q is not permitted", host)
+		}
+	}
 	if port := u.Port(); port != "" {
 		if _, err := net.LookupPort("tcp", port); err != nil {
 			return nil, fmt.Errorf("netguard: invalid port %q", port)

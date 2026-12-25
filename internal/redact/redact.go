@@ -31,7 +31,6 @@ type Redactor struct {
 	mu       sync.RWMutex
 	variants []string
 	marker   string
-	replacer *strings.Replacer
 }
 
 // New creates an empty Redactor.
@@ -85,15 +84,8 @@ func (r *Redactor) AddValues(values ...string) {
 			return next[i] < next[j]
 		})
 		marker := selectSafePlaceholder(next)
-		oldnew := make([]string, 0, len(next)*2)
-		for _, v := range next {
-			oldnew = append(oldnew, v, marker)
-		}
 		r.variants = next
 		r.marker = marker
-		//Why: Single-pass strings.NewReplacer never re-scans replacement markers,
-		// preventing cascading rewrites or secret leakage through Placeholder.
-		r.replacer = strings.NewReplacer(oldnew...)
 	}
 }
 
@@ -158,18 +150,150 @@ func (r *Redactor) ScrubString(s string) string {
 		return s
 	}
 	r.mu.RLock()
-	repl := r.replacer
 	variants := r.variants
 	marker := r.marker
 	r.mu.RUnlock()
-	if repl == nil {
+	if len(variants) == 0 {
 		return s
 	}
-	out := repl.Replace(s)
+	//Why: Collect overlapping/self-overlapping match spans across raw text,
+	// JSON escapes, and case-insensitive multi-layer percent encodings so
+	// partial/overlapping matches never leave trailing secret fragments.
+	out := scrubRawSpans(s, variants, marker)
 	if strings.ContainsRune(out, '\\') {
 		out = scrubJSONEscapedSpans(out, variants, marker)
 	}
+	if strings.ContainsRune(out, '%') {
+		out = scrubPercentEncodedSpans(out, variants, marker)
+	}
 	return out
+}
+
+type redactSpan struct{ start, end int }
+
+func applyMergedSpans(s string, hits []redactSpan, marker string) string {
+	if len(hits) == 0 {
+		return s
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].start != hits[j].start {
+			return hits[i].start < hits[j].start
+		}
+		return hits[i].end > hits[j].end
+	})
+	merged := hits[:0]
+	for _, h := range hits {
+		if len(merged) == 0 || h.start > merged[len(merged)-1].end {
+			merged = append(merged, h)
+		} else if h.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = h.end
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	cursor := 0
+	for _, h := range merged {
+		b.WriteString(s[cursor:h.start])
+		b.WriteString(marker)
+		cursor = h.end
+	}
+	b.WriteString(s[cursor:])
+	return b.String()
+}
+
+func scrubRawSpans(s string, variants []string, marker string) string {
+	var hits []redactSpan
+	for pos := 0; pos < len(s); pos++ {
+		for _, v := range variants {
+			if v != "" && len(v) <= len(s)-pos && strings.HasPrefix(s[pos:], v) {
+				hits = append(hits, redactSpan{start: pos, end: pos + len(v)})
+				break
+			}
+		}
+	}
+	return applyMergedSpans(s, hits, marker)
+}
+
+func scrubPercentEncodedSpans(s string, variants []string, marker string) string {
+	var hits []redactSpan
+	cur := s
+	curStart := make([]int, len(s))
+	curEnd := make([]int, len(s))
+	for i := 0; i < len(s); i++ {
+		curStart[i] = i
+		curEnd[i] = i + 1
+	}
+	for depth := 0; depth < maxJSONEscapeDecodeDepth; depth++ {
+		if !strings.ContainsRune(cur, '%') {
+			break
+		}
+		decoded, stepStart, stepEnd, changed := decodePercentWithSpans(cur)
+		if !changed || len(decoded) == 0 {
+			break
+		}
+		nextStart := make([]int, len(decoded))
+		nextEnd := make([]int, len(decoded))
+		for k := range decoded {
+			nextStart[k] = curStart[stepStart[k]]
+			nextEnd[k] = curEnd[stepEnd[k]-1]
+		}
+		decodedStr := string(decoded)
+		for pos := 0; pos < len(decodedStr); pos++ {
+			for _, v := range variants {
+				if v != "" && len(v) <= len(decodedStr)-pos && strings.HasPrefix(decodedStr[pos:], v) {
+					start := nextStart[pos]
+					end := nextEnd[pos+len(v)-1]
+					if start >= 0 && end > start && end <= len(s) {
+						hits = append(hits, redactSpan{start: start, end: end})
+					}
+					break
+				}
+			}
+		}
+		cur = decodedStr
+		curStart = nextStart
+		curEnd = nextEnd
+	}
+	return applyMergedSpans(s, hits, marker)
+}
+
+func decodePercentWithSpans(s string) ([]byte, []int, []int, bool) {
+	decoded := make([]byte, 0, len(s))
+	origStart := make([]int, 0, len(s))
+	origEnd := make([]int, 0, len(s))
+	changed := false
+	for i := 0; i < len(s); {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := hexNib(s[i+1])
+			lo, ok2 := hexNib(s[i+2])
+			if ok1 && ok2 {
+				decoded = append(decoded, hi<<4|lo)
+				origStart = append(origStart, i)
+				origEnd = append(origEnd, i+3)
+				i += 3
+				changed = true
+				continue
+			}
+		}
+		decoded = append(decoded, s[i])
+		origStart = append(origStart, i)
+		origEnd = append(origEnd, i+1)
+		i++
+	}
+	return decoded, origStart, origEnd, changed
+}
+
+func hexNib(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 // ScrubBytes replaces all registered secret variants in b in a single pass,
@@ -279,8 +403,7 @@ func isRFC3986Unreserved(c byte) bool {
 const maxJSONEscapeDecodeDepth = 4
 
 func scrubJSONEscapedSpans(s string, variants []string, marker string) string {
-	type span struct{ start, end int }
-	var hits []span
+	var hits []redactSpan
 
 	cur := s
 	curStart := make([]int, len(s))
@@ -307,58 +430,23 @@ func scrubJSONEscapedSpans(s string, variants []string, marker string) string {
 			nextEnd[k] = curEnd[stepEnd[k]-1]
 		}
 		decodedStr := string(decoded)
-		for pos := 0; pos < len(decodedStr); {
-			matchedLen := 0
+		for pos := 0; pos < len(decodedStr); pos++ {
 			for _, v := range variants {
 				if v != "" && len(v) <= len(decodedStr)-pos && strings.HasPrefix(decodedStr[pos:], v) {
-					matchedLen = len(v)
+					start := nextStart[pos]
+					end := nextEnd[pos+len(v)-1]
+					if start >= 0 && end > start && end <= len(s) {
+						hits = append(hits, redactSpan{start: start, end: end})
+					}
 					break
 				}
-			}
-			if matchedLen > 0 {
-				start := nextStart[pos]
-				end := nextEnd[pos+matchedLen-1]
-				if start >= 0 && end > start && end <= len(s) {
-					hits = append(hits, span{start: start, end: end})
-				}
-				pos += matchedLen
-			} else {
-				pos++
 			}
 		}
 		cur = decodedStr
 		curStart = nextStart
 		curEnd = nextEnd
 	}
-	if len(hits) == 0 {
-		return s
-	}
-	//Why: Sort and merge overlapping spans discovered across different decode
-	// depths so replacement remains single-pass and deterministic on the input.
-	sort.Slice(hits, func(i, j int) bool {
-		if hits[i].start != hits[j].start {
-			return hits[i].start < hits[j].start
-		}
-		return hits[i].end > hits[j].end
-	})
-	merged := hits[:0]
-	for _, h := range hits {
-		if len(merged) == 0 || h.start > merged[len(merged)-1].end {
-			merged = append(merged, h)
-		} else if h.end > merged[len(merged)-1].end {
-			merged[len(merged)-1].end = h.end
-		}
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	cursor := 0
-	for _, h := range merged {
-		b.WriteString(s[cursor:h.start])
-		b.WriteString(marker)
-		cursor = h.end
-	}
-	b.WriteString(s[cursor:])
-	return b.String()
+	return applyMergedSpans(s, hits, marker)
 }
 
 func decodeJSONEscapesWithSpans(s string) ([]byte, []int, []int, bool) {

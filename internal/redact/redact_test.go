@@ -187,3 +187,23 @@ func TestRedactorMixedEscapedAndLiteralMultibyteEnding(t *testing.T) {
 		t.Fatalf("ScrubBytes mismatch: %q != %q", gotB, got)
 	}
 }
+
+func TestRedactorOverlappingAndPercentVariants(t *testing.T) {
+	r := New("abc", "cde", "aaa", "sk/live+secret")
+	if got := r.ScrubString("abcde"); got != Placeholder {
+		t.Fatalf("overlapping secrets left fragments: got %q, want %q", got, Placeholder)
+	}
+	if got := r.ScrubString("aaaaa"); got != Placeholder {
+		t.Fatalf("self-overlapping secret left fragments: got %q, want %q", got, Placeholder)
+	}
+	for _, encoded := range []string{
+		"sk%2Flive%2bsecret",
+		"sk%2flive%2Bsecret",
+		"sk%252Flive%252Bsecret",
+		"sk%252flive%252bsecret",
+	} {
+		if got := r.ScrubString("err=" + encoded); strings.Contains(got, "live") || got != "err="+Placeholder {
+			t.Fatalf("percent-encoded secret leaked: in=%q got=%q", encoded, got)
+		}
+	}
+}
