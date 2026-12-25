@@ -363,3 +363,21 @@ func TestCheckRedirectRejectsOversizedQuery(t *testing.T) {
 		t.Fatalf("expected redirect_blocked for oversized redirect query, got %v", err)
 	}
 }
+
+func TestRawDeflateStartingWithValidZlibHeaderBytes(t *testing.T) {
+	payload := []byte("raw-deflate-looks-like-zlib!!") // 29 bytes (0x1d)
+	// First two bytes 0x08, 0x1d satisfy RFC 1950 zlib header check ((0x08<<8|0x1d)%31 == 0)
+	// while forming a valid RFC 1951 raw deflate stored block of length 29.
+	var stream []byte
+	stream = append(stream, 0x08, 0x1d, 0x00, 0xe2, 0xff)
+	stream = append(stream, payload...)
+	stream = append(stream, 0x01, 0x00, 0x00, 0xff, 0xff)
+
+	got, err := readBoundedResponse(bytes.NewReader(stream), "deflate", 1024)
+	if err != nil {
+		t.Fatalf("readBoundedResponse(raw deflate with zlib-like prefix) error = %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("got %q, want %q", string(got), string(payload))
+	}
+}

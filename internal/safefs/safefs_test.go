@@ -96,8 +96,24 @@ func TestOpenRegularNoFollowRejectsSymlinkedParent(t *testing.T) {
 	if err := os.Symlink(outside, linkDir); err != nil {
 		t.Fatal(err)
 	}
-	if f, _, err := OpenRegularNoFollow(filepath.Join(linkDir, "secret.png")); err == nil {
+	if f, _, err := OpenRegularNoFollowUnderBase(outbox, filepath.Join(linkDir, "secret.png")); err == nil {
 		_ = f.Close()
-		t.Fatalf("expected OpenRegularNoFollow to reject file under symlinked parent directory")
+		t.Fatalf("expected OpenRegularNoFollowUnderBase to reject file under symlinked subdirectory")
+	}
+	// Standalone OpenRegularNoFollow must allow legitimate symlinked ancestor dirs
+	// (e.g. macOS /var -> /private/var) while still rejecting leaf symlinks.
+	f, _, err := OpenRegularNoFollow(filepath.Join(linkDir, "secret.png"))
+	if err != nil {
+		t.Fatalf("expected standalone OpenRegularNoFollow with symlinked ancestor to succeed, got %v", err)
+	}
+	_ = f.Close()
+
+	leafLink := filepath.Join(outbox, "leaf-link.png")
+	if err := os.Symlink(secret, leafLink); err != nil {
+		t.Fatal(err)
+	}
+	if lf, _, err := OpenRegularNoFollow(leafLink); err == nil {
+		_ = lf.Close()
+		t.Fatalf("expected OpenRegularNoFollow to reject leaf symlink")
 	}
 }

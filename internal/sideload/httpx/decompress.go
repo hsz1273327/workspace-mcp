@@ -1,7 +1,7 @@
 package httpx
 
 import (
-	"bufio"
+	"bytes"
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
@@ -43,37 +43,38 @@ func readBoundedResponse(body io.Reader, contentEncoding string, maxBytes int64)
 }
 
 // readDeflateBounded handles RFC 9110 zlib-wrapped deflate (RFC 1950) and
-// raw deflate (RFC 1951) without losing buffered stream bytes.
+// raw deflate (RFC 1951), including raw deflate streams whose first two bytes
+// incidentally satisfy the RFC 1950 zlib header checksum.
 func readDeflateBounded(body io.Reader, maxBytes int64) ([]byte, error) {
 	wireCap := maxCompressedWireBytes(maxBytes)
-	cb := &cappedReader{r: body, remaining: wireCap}
-	//Why: Wrapping cb once in bufio.Reader lets Peek inspect the 2-byte RFC 1950
-	// zlib header without advancing the stream; bufio.Reader also implements
-	// flate.Reader so neither zlib nor flate wraps it in a second buffer.
-	br := bufio.NewReader(cb)
-	hdr, err := br.Peek(2)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF && err != bufio.ErrBufferFull {
-		return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "failed reading deflate header", err)
+	//Why: Buffering the bounded compressed wire payload lets us attempt full RFC 1950
+	// zlib decoding (including Adler-32 verification) and cleanly retry raw RFC 1951
+	// deflate from byte 0 if zlib fails—handling raw streams whose leading bytes
+	// accidentally look like a valid zlib header without losing stream bytes.
+	compressed, err := readUpTo(body, wireCap, errcode.UpstreamUnreachable)
+	if err != nil {
+		return nil, err
 	}
-	if len(hdr) == 2 && isValidZlibHeader(hdr[0], hdr[1]) {
-		zr, zerr := zlib.NewReader(br)
-		if zerr != nil {
-			if cb.exceeded {
-				return nil, errcode.Newf(errcode.ResponseTooLarge, "compressed upstream response exceeds limit")
-			}
-			return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "invalid zlib deflate stream", zerr)
+	if zr, zerr := zlib.NewReader(bytes.NewReader(compressed)); zerr == nil {
+		out, derr := readDecompressedUpTo(zr, nil, maxBytes)
+		closeErr := zr.Close()
+		if derr == nil && closeErr == nil {
+			return out, nil
 		}
-		defer func() { _ = zr.Close() }()
-		return readDecompressedUpTo(zr, cb, maxBytes)
+		if code, ok := errcode.CodeOf(derr); ok && code == errcode.ResponseTooLarge {
+			return nil, derr
+		}
 	}
-	fl := flate.NewReader(br)
-	defer func() { _ = fl.Close() }()
-	return readDecompressedUpTo(fl, cb, maxBytes)
-}
-
-func isValidZlibHeader(cmf, flg byte) bool {
-	// RFC 1950 §2.2: CM == 8 (deflate), CINFO <= 7 (32K window), (CMF*256+FLG)%31 == 0.
-	return (cmf&0x0f) == 8 && (cmf>>4) <= 7 && (uint16(cmf)<<8|uint16(flg))%31 == 0
+	fl := flate.NewReader(bytes.NewReader(compressed))
+	out, ferr := readDecompressedUpTo(fl, nil, maxBytes)
+	closeErr := fl.Close()
+	if ferr != nil {
+		return nil, ferr
+	}
+	if closeErr != nil {
+		return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "failed closing raw deflate stream", closeErr)
+	}
+	return out, nil
 }
 
 func maxCompressedWireBytes(maxBytes int64) int64 {
@@ -118,11 +119,17 @@ func (c *cappedReader) Read(p []byte) (int, error) {
 }
 
 func readDecompressedUpTo(r io.Reader, cb *cappedReader, maxBytes int64) ([]byte, error) {
-	data, err := readUpTo(r, maxBytes, errcode.UpstreamDecompressionFailed)
-	if err != nil && cb != nil && cb.exceeded {
-		return nil, errcode.Newf(errcode.ResponseTooLarge, "compressed upstream response exceeds limit")
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		if cb != nil && cb.exceeded {
+			return nil, errcode.Newf(errcode.ResponseTooLarge, "compressed upstream response exceeds limit")
+		}
+		return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "failed decompressing upstream response", err)
 	}
-	return data, err
+	if int64(len(data)) > maxBytes {
+		return nil, errcode.Newf(errcode.ResponseTooLarge, "upstream response exceeds max_response_bytes limit of %d bytes", maxBytes)
+	}
+	return data, nil
 }
 
 func readUpTo(r io.Reader, maxBytes int64, readErrCode errcode.Code) ([]byte, error) {
@@ -131,7 +138,7 @@ func readUpTo(r io.Reader, maxBytes int64, readErrCode errcode.Code) ([]byte, er
 		return nil, errcode.Wrap(readErrCode, "failed reading upstream response body", err)
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, errcode.Newf(errcode.ResponseTooLarge, "upstream response exceeds limit of %d bytes", maxBytes)
+		return nil, errcode.Newf(errcode.ResponseTooLarge, "upstream response exceeds max_response_bytes limit of %d bytes", maxBytes)
 	}
 	return data, nil
 }

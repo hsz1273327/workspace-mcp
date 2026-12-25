@@ -23,8 +23,13 @@ var (
 		netip.MustParsePrefix("fe80::/10"),         // IPv6 link-local
 		netip.MustParsePrefix("ff00::/8"),          // IPv6 multicast
 		netip.MustParsePrefix("fd00:ec2::254/128"), // AWS IPv6 IMDS
+		netip.MustParsePrefix("64:ff9b:1::/48"),    // RFC 8215 local-use NAT64
 	}
-	privatePrefixes = []netip.Prefix{
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	ipv4TranslatedPrefix = netip.MustParsePrefix("::ffff:0:0:0/96")
+	ipv4CompatiblePrefix = netip.MustParsePrefix("::/96")
+	sixToFourPrefix      = netip.MustParsePrefix("2002::/16")
+	privatePrefixes      = []netip.Prefix{
 		netip.MustParsePrefix("127.0.0.0/8"),
 		netip.MustParsePrefix("10.0.0.0/8"),
 		netip.MustParsePrefix("172.16.0.0/12"),
@@ -52,6 +57,9 @@ func IsBlockedIP(addr netip.Addr) bool {
 			return true
 		}
 	}
+	if embedded, ok := extractEmbeddedIPv4(addr); ok {
+		return IsBlockedIP(embedded)
+	}
 	return false
 }
 
@@ -67,7 +75,35 @@ func IsPrivateOrLoopbackIP(addr netip.Addr) bool {
 			return true
 		}
 	}
+	if embedded, ok := extractEmbeddedIPv4(addr); ok {
+		return IsPrivateOrLoopbackIP(embedded)
+	}
 	return false
+}
+
+// extractEmbeddedIPv4 extracts the embedded IPv4 address from IPv6 transition
+// prefixes (NAT64 64:ff9b::/96, IPv4-translated ::ffff:0:0:0/96, deprecated
+// IPv4-compatible ::/96 excluding :: and ::1, and 6to4 2002::/16).
+// Why: On NAT64/dual-stack networks, transition addresses can route to IPv4
+// metadata or RFC1918 targets unless classified with the same IPv4 rules.
+func extractEmbeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return netip.Addr{}, false
+	}
+	a16 := addr.As16()
+	switch {
+	case nat64WellKnownPrefix.Contains(addr), ipv4TranslatedPrefix.Contains(addr):
+		return netip.AddrFrom4([4]byte{a16[12], a16[13], a16[14], a16[15]}), true
+	case ipv4CompatiblePrefix.Contains(addr):
+		if addr.IsUnspecified() || addr.IsLoopback() {
+			return netip.Addr{}, false
+		}
+		return netip.AddrFrom4([4]byte{a16[12], a16[13], a16[14], a16[15]}), true
+	case sixToFourPrefix.Contains(addr):
+		return netip.AddrFrom4([4]byte{a16[2], a16[3], a16[4], a16[5]}), true
+	default:
+		return netip.Addr{}, false
+	}
 }
 
 // IsLoopbackHost reports whether host is a literal loopback IP or localhost name.

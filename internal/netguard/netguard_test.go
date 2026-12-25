@@ -218,3 +218,40 @@ func TestZonedIPv6AndTrailingDotIPLiterals(t *testing.T) {
 		t.Fatalf("expected trailing-dot loopback http:// to be permitted, got %v", err)
 	}
 }
+
+func TestIPv6TransitionPrefixes(t *testing.T) {
+	blocked := []string{
+		"64:ff9b::a9fe:a9fe", // NAT64 well-known -> 169.254.169.254
+		"64:ff9b::6464:64c8", // NAT64 well-known -> 100.100.100.200
+		"64:ff9b:1::1",       // RFC 8215 local-use NAT64
+		"::ffff:0:a9fe:a9fe", // IPv4-translated -> 169.254.169.254
+		"::169.254.169.254",  // IPv4-compatible -> 169.254.169.254
+		"2002:a9fe:a9fe::1",  // 6to4 -> 169.254.169.254
+	}
+	for _, raw := range blocked {
+		ip := netip.MustParseAddr(raw)
+		if !IsBlockedIP(ip) {
+			t.Errorf("IsBlockedIP(%s) = false, want true", raw)
+		}
+		if IsPrivateOrLoopbackIP(ip) {
+			t.Errorf("IsPrivateOrLoopbackIP(%s) = true, want false", raw)
+		}
+	}
+	privateTransition := []string{
+		"64:ff9b::0a00:0001", // NAT64 -> 10.0.0.1
+		"64:ff9b::c0a8:0101", // NAT64 -> 192.168.1.1
+		"::1",                // Loopback must remain permitted private/loopback
+	}
+	for _, raw := range privateTransition {
+		ip := netip.MustParseAddr(raw)
+		if IsBlockedIP(ip) {
+			t.Errorf("IsBlockedIP(%s) = true, want false", raw)
+		}
+		if !IsPrivateOrLoopbackIP(ip) {
+			t.Errorf("IsPrivateOrLoopbackIP(%s) = false, want true", raw)
+		}
+	}
+	if _, err := ValidateSideloadBaseURL("https://[64:ff9b::a9fe:a9fe]/api", false); err == nil {
+		t.Fatalf("expected NAT64 metadata base URL to be rejected")
+	}
+}

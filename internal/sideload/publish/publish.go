@@ -23,7 +23,9 @@ type Limits struct {
 }
 
 // ArtifactSpec describes one staged source file to publish at RelPath under destRoot.
+// When SourceRoot is non-empty, intermediate symlinks beneath SourceRoot are also rejected.
 type ArtifactSpec struct {
+	SourceRoot string
 	SourcePath string
 	RelPath    string
 	MIME       string
@@ -102,6 +104,12 @@ func StageAndPublish(destRoot string, items []ArtifactSpec, limits Limits) ([]Pu
 					return nil, nil, errcode.Wrap(errcode.PublishConflict, fmt.Sprintf("destination %q already exists (rollback failed: %v)", item.spec.RelPath, rollbackErr), err)
 				}
 				return nil, nil, errcode.Newf(errcode.PublishConflict, "destination artifact %q already exists", item.spec.RelPath)
+			}
+			if errors.Is(err, safefs.ErrResidualDestination) {
+				if rollbackErr != nil {
+					return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("failed atomic artifact publish with residual %q (rollback failed: %v)", item.spec.RelPath, rollbackErr), err)
+				}
+				return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("failed atomic artifact publish with residual %q", item.spec.RelPath), err)
 			}
 			if rollbackErr != nil {
 				return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("failed atomic artifact publish (rollback failed: %v)", rollbackErr), err)
@@ -186,7 +194,7 @@ func stageAll(canonicalRoot string, items []ArtifactSpec, limits Limits) ([]stag
 				copyLimit = remaining
 			}
 		}
-		stagedName, n, err := copyToStagedInRoot(item.SourcePath, dirRoot, copyLimit)
+		stagedName, n, err := copyToStagedInRoot(item.SourceRoot, item.SourcePath, dirRoot, copyLimit)
 		if err != nil {
 			_ = dirRoot.Close()
 			cleanup()
@@ -204,8 +212,16 @@ func stageAll(canonicalRoot string, items []ArtifactSpec, limits Limits) ([]stag
 	return staged, createdDirs, nil
 }
 
-func copyToStagedInRoot(srcPath string, dirRoot *os.Root, maxBytes int64) (string, int64, error) {
-	src, _, err := safefs.OpenRegularNoFollow(srcPath)
+func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, maxBytes int64) (string, int64, error) {
+	var (
+		src *os.File
+		err error
+	)
+	if srcRoot != "" {
+		src, _, err = safefs.OpenRegularNoFollowUnderBase(srcRoot, srcPath)
+	} else {
+		src, _, err = safefs.OpenRegularNoFollow(srcPath)
+	}
 	if err != nil {
 		return "", 0, errcode.Wrap(errcode.InvalidArtifact, "source artifact must be a regular non-symlink file", err)
 	}
