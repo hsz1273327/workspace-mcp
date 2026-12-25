@@ -147,3 +147,28 @@ func TestRedactorJSONUnicodeAndSlashEscapes(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactorMultiLayerJSONEscapes(t *testing.T) {
+	r := New("sk/live-key", "秘密token")
+	cases := []struct {
+		name      string
+		input     string
+		forbidden string
+	}{
+		{"double_escaped_unicode", `{"msg":"\\u0073\\u006b/live-key"}`, "live-key"},
+		{"double_escaped_slash", `{"msg":"sk\\/live-key"}`, "live-key"},
+		{"triple_escaped_unicode", `{"msg":"\\\\u0073\\\\u006b\\\\/live-key"}`, "live-key"},
+		{"quad_escaped_non_ascii", `{"msg":"\\\\\\\\u79d8\\\\\\\\u5bc6token"}`, "token"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := r.ScrubString(tc.input)
+			if strings.Contains(got, tc.forbidden) {
+				t.Fatalf("multi-layer JSON-escaped secret leaked in %q", got)
+			}
+			if !strings.Contains(got, Placeholder) {
+				t.Fatalf("expected placeholder in %q", got)
+			}
+		})
+	}
+}

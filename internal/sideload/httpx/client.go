@@ -353,7 +353,7 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if !sameOrigin(c.baseURL, next) {
 		return fmt.Errorf("%w: cross-origin redirect to %s://%s forbidden", errRedirectBlocked, next.Scheme, next.Host)
 	}
-	if err := netguard.ValidateEndpointPath(next.EscapedPath()); err != nil {
+	if err := netguard.ValidateResolvedPath(c.baseURL.Path, next.EscapedPath()); err != nil {
 		return fmt.Errorf("%w: %v", errRedirectBlocked, err)
 	}
 	if !netguard.WithinBasePath(c.baseURL.Path, next.Path) {

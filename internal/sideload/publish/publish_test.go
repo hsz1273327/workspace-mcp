@@ -282,3 +282,49 @@ func TestRollbackRejectsRealDirectorySwapAndNeverCreatesDirs(t *testing.T) {
 		t.Fatalf("rollback unexpectedly recreated nested directory inside swapped root")
 	}
 }
+
+func TestRollbackRejectsNestedSubdirSwapAndPreservesDecoy(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	dstDir := filepath.Join(tmp, "dst")
+	for _, d := range []string{srcDir, dstDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := filepath.Join(srcDir, "img.png")
+	if err := os.WriteFile(src, []byte("png-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(dstDir, []ArtifactSpec{
+		{SourceRoot: srcDir, SourcePath: src, RelPath: "nested/img.png", MIME: "image/png"},
+	}, Limits{MaxArtifacts: 4, MaxArtifactBytes: 1024, MaxTotalBytes: 4096})
+	if err != nil {
+		t.Fatalf("Stage error = %v", err)
+	}
+	_, rollback, err := PublishStaged(batch)
+	if err != nil {
+		t.Fatalf("PublishStaged error = %v", err)
+	}
+
+	// Keep dstDir intact, but replace dstDir/nested with a new real directory + decoy file.
+	nestedDir := filepath.Join(dstDir, "nested")
+	if err := os.Rename(nestedDir, filepath.Join(tmp, "nested-old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	decoyFile := filepath.Join(nestedDir, "img.png")
+	if err := os.WriteFile(decoyFile, []byte("unrelated-user-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if rbErr := rollback(); rbErr == nil {
+		t.Fatalf("expected rollback to fail when intermediate directory was swapped")
+	}
+	if data, readErr := os.ReadFile(decoyFile); readErr != nil || string(data) != "unrelated-user-file" {
+		t.Fatalf("decoy file inside swapped nested directory was altered or deleted: data=%q err=%v", string(data), readErr)
+	}
+}

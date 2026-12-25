@@ -274,42 +274,82 @@ func isRFC3986Unreserved(c byte) bool {
 // Why: Upstreams and loggers using Python ensure_ascii=True, JS \uXXXX, or
 // escaped slashes (\/) produce combinatorial JSON escapes that static
 // json.Marshal variants cannot enumerate.
+// maxJSONEscapeDecodeDepth matches security.MaxJSONEscapeDecodeDepth so
+// multi-layer JSON-serialized logs/responses (e.g. \\u0073k) are scrubbed.
+const maxJSONEscapeDecodeDepth = 4
+
 func scrubJSONEscapedSpans(s string, variants []string, marker string) string {
-	decoded, origStart, origEnd, changed := decodeJSONEscapesWithSpans(s)
-	if !changed || len(decoded) == 0 {
-		return s
-	}
-	decodedStr := string(decoded)
 	type span struct{ start, end int }
 	var hits []span
-	for pos := 0; pos < len(decodedStr); {
-		matchedLen := 0
-		for _, v := range variants {
-			if v != "" && len(v) <= len(decodedStr)-pos && strings.HasPrefix(decodedStr[pos:], v) {
-				matchedLen = len(v)
-				break
+
+	cur := s
+	curStart := make([]int, len(s))
+	curEnd := make([]int, len(s))
+	for i := range s {
+		curStart[i] = i
+		curEnd[i] = i + 1
+	}
+
+	for depth := 0; depth < maxJSONEscapeDecodeDepth; depth++ {
+		if !strings.ContainsRune(cur, '\\') {
+			break
+		}
+		decoded, stepStart, stepEnd, changed := decodeJSONEscapesWithSpans(cur)
+		if !changed || len(decoded) == 0 {
+			break
+		}
+		nextStart := make([]int, len(decoded))
+		nextEnd := make([]int, len(decoded))
+		for k := range decoded {
+			nextStart[k] = curStart[stepStart[k]]
+			nextEnd[k] = curEnd[stepEnd[k]-1]
+		}
+		decodedStr := string(decoded)
+		for pos := 0; pos < len(decodedStr); {
+			matchedLen := 0
+			for _, v := range variants {
+				if v != "" && len(v) <= len(decodedStr)-pos && strings.HasPrefix(decodedStr[pos:], v) {
+					matchedLen = len(v)
+					break
+				}
+			}
+			if matchedLen > 0 {
+				hits = append(hits, span{
+					start: nextStart[pos],
+					end:   nextEnd[pos+matchedLen-1],
+				})
+				pos += matchedLen
+			} else {
+				pos++
 			}
 		}
-		if matchedLen > 0 {
-			hits = append(hits, span{
-				start: origStart[pos],
-				end:   origEnd[pos+matchedLen-1],
-			})
-			pos += matchedLen
-		} else {
-			pos++
-		}
+		cur = decodedStr
+		curStart = nextStart
+		curEnd = nextEnd
 	}
 	if len(hits) == 0 {
 		return s
 	}
+	//Why: Sort and merge overlapping spans discovered across different decode
+	// depths so replacement remains single-pass and deterministic on the input.
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].start != hits[j].start {
+			return hits[i].start < hits[j].start
+		}
+		return hits[i].end > hits[j].end
+	})
+	merged := hits[:0]
+	for _, h := range hits {
+		if len(merged) == 0 || h.start > merged[len(merged)-1].end {
+			merged = append(merged, h)
+		} else if h.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = h.end
+		}
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	cursor := 0
-	for _, h := range hits {
-		if h.start < cursor {
-			continue
-		}
+	for _, h := range merged {
 		b.WriteString(s[cursor:h.start])
 		b.WriteString(marker)
 		cursor = h.end

@@ -497,3 +497,34 @@ func TestDeflateRejectsCorruptZlibAdler32WithoutRawFallback(t *testing.T) {
 		t.Fatalf("expected upstream_decompression_failed for bad zlib Adler-32, got %v", err)
 	}
 }
+
+func TestCheckRedirectBlocksDoubleEncodedTraversalAndControls(t *testing.T) {
+	for _, loc := range []string{
+		"/api/%252e%252e/admin",
+		"/api/items/%252fsecret",
+		"/api/items/bad%0aline",
+		"/api/items/bad%00null",
+	} {
+		loc := loc
+		t.Run(loc, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", loc)
+				w.WriteHeader(http.StatusFound)
+			}))
+			defer srv.Close()
+
+			client, err := NewClient(ClientConfig{
+				BaseURL:        srv.URL + "/api",
+				AllowRedirects: true,
+				Timeout:        5 * time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Do(context.Background(), context.Background(), Request{Method: http.MethodGet})
+			if code, ok := errcode.CodeOf(err); !ok || code != errcode.RedirectBlocked {
+				t.Fatalf("expected redirect_blocked for Location %q, got %v", loc, err)
+			}
+		})
+	}
+}

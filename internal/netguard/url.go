@@ -95,23 +95,66 @@ func ValidatePathParam(val string) error {
 
 // JoinEndpointPath substitutes pathParams into endpointPath and joins it onto
 // base while enforcing a canonicalized segment-boundary basePath fence.
+// maxPathUnescapeDepth bounds iterative percent-decoding to catch double- or
+// triple-encoded traversal/control smuggling (e.g. %252e%252e, %250a).
+const maxPathUnescapeDepth = 3
+
+// ValidateUnescapedPath validates rawPath against ValidateEndpointPath and
+// iteratively percent-decodes up to maxPathUnescapeDepth layers, rejecting
+// decoded control characters, traversal, or forbidden percent sequences at
+// every layer. Returns the single-unescaped path for URL assignment.
+func ValidateUnescapedPath(rawPath string) (string, error) {
+	if err := ValidateEndpointPath(rawPath); err != nil {
+		return "", err
+	}
+	//Why: Unescape valid percent-encoded literals (e.g. %20) once for URL.Path
+	// assignment while checking subsequent decode layers so double-encoded
+	// traversal (%252e%252e) and encoded controls (%0a, %250a) are rejected.
+	firstUnescaped, err := url.PathUnescape(rawPath)
+	if err != nil {
+		return "", fmt.Errorf("netguard: invalid percent-encoding in path: %w", err)
+	}
+	cur := firstUnescaped
+	for depth := 0; depth < maxPathUnescapeDepth; depth++ {
+		if hasControlOrSpace(strings.ReplaceAll(cur, " ", "")) {
+			return "", fmt.Errorf("netguard: path decodes to forbidden control characters")
+		}
+		if err := validatePathNoTraversal(cur); err != nil {
+			return "", err
+		}
+		next, uerr := url.PathUnescape(cur)
+		if uerr != nil {
+			return "", fmt.Errorf("netguard: invalid nested percent-encoding in path: %w", uerr)
+		}
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return firstUnescaped, nil
+}
+
+// ValidateResolvedPath validates an absolute resolved/redirect path (its
+// EscapedPath) with full bounded unescaping, control/traversal checks, and
+// segment-boundary WithinBasePath fencing against basePath.
+func ValidateResolvedPath(basePath, escapedPath string) error {
+	unescaped, err := ValidateUnescapedPath(escapedPath)
+	if err != nil {
+		return err
+	}
+	cleaned := path.Clean("/" + strings.TrimPrefix(unescaped, "/"))
+	if !WithinBasePath(basePath, cleaned) {
+		return fmt.Errorf("netguard: resolved path %q escapes base path %q", cleaned, basePath)
+	}
+	return nil
+}
+
 func JoinEndpointPath(base *url.URL, endpointPath string, pathParams map[string]string) (*url.URL, error) {
 	if base == nil {
 		return nil, fmt.Errorf("netguard: base URL must not be nil")
 	}
-	if err := ValidateEndpointPath(endpointPath); err != nil {
-		return nil, err
-	}
-	//Why: Unescape valid percent-encoded literals (e.g. %20) in the template once
-	// before assigning url.URL.Path so URL.String() does not double-encode them (%2520).
-	unescapedTemplate, err := url.PathUnescape(endpointPath)
+	unescapedTemplate, err := ValidateUnescapedPath(endpointPath)
 	if err != nil {
-		return nil, fmt.Errorf("netguard: invalid percent-encoding in endpoint path: %w", err)
-	}
-	if hasControlOrSpace(strings.ReplaceAll(unescapedTemplate, " ", "")) {
-		return nil, fmt.Errorf("netguard: endpoint path decodes to forbidden control characters")
-	}
-	if err := validatePathNoTraversal(unescapedTemplate); err != nil {
 		return nil, err
 	}
 	expanded, err := expandPathParams(unescapedTemplate, pathParams)

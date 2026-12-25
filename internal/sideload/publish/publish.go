@@ -9,6 +9,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/safefs"
@@ -49,6 +51,17 @@ type movedItem struct {
 	dirRoot   *os.Root
 	finalName string
 	relPath   string
+}
+
+type publishedRecord struct {
+	relPath    string
+	parentInfo os.FileInfo
+	fileInfo   os.FileInfo
+}
+
+type createdDirRecord struct {
+	rel  string
+	info os.FileInfo
 }
 
 // StagedBatch holds pre-staged temporary files and fd-pinned directory roots
@@ -223,6 +236,21 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		})
 	}
 
+	//Why: Capture inode identities for every published parent directory, file,
+	// and newly created directory while the pinned handles are still open so
+	// post-publish rollback refuses to delete unrelated files/dirs after a swap.
+	records := make([]publishedRecord, len(batch.items))
+	for i, item := range batch.items {
+		parentInfo, _ := item.dirRoot.Stat(".")
+		fileInfo, _ := item.dirRoot.Lstat(item.finalName)
+		records[i] = publishedRecord{
+			relPath:    item.spec.RelPath,
+			parentInfo: parentInfo,
+			fileInfo:   fileInfo,
+		}
+	}
+	createdRecs := captureCreatedDirRecords(batch.destRoot, batch.createdDirs)
+
 	// Close pinned handles after successful publish; rollback re-pins without EvalSymlinks.
 	batch.closed = true
 	for _, item := range batch.items {
@@ -231,15 +259,10 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 	if batch.destRoot != nil {
 		_ = batch.destRoot.Close()
 	}
-	publishedRels := make([]string, len(out))
-	for i, a := range out {
-		publishedRels[i] = a.Path
-	}
 	canonicalRoot := batch.canonicalRoot
 	rootInfo := batch.rootInfo
-	createdDirs := append([]string(nil), batch.createdDirs...)
 	rollback := func() error {
-		return rollbackByRelPaths(canonicalRoot, rootInfo, publishedRels, createdDirs)
+		return rollbackPublishedRecords(canonicalRoot, rootInfo, records, createdRecs)
 	}
 	return out, rollback, nil
 }
@@ -345,32 +368,67 @@ func removeMoved(moved []movedItem) error {
 	return nil
 }
 
-func rollbackByRelPaths(canonicalRoot string, expectedRootInfo os.FileInfo, relPaths []string, createdDirs []string) error {
+func captureCreatedDirRecords(baseRoot *os.Root, createdDirs []string) []createdDirRecord {
+	if baseRoot == nil || len(createdDirs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(createdDirs))
+	unique := make([]string, 0, len(createdDirs))
+	for _, d := range createdDirs {
+		if _, ok := seen[d]; !ok && d != "" && d != "." {
+			seen[d] = struct{}{}
+			unique = append(unique, d)
+		}
+	}
+	sort.Slice(unique, func(i, j int) bool {
+		di, dj := strings.Count(unique[i], "/"), strings.Count(unique[j], "/")
+		if di != dj {
+			return di > dj
+		}
+		return unique[i] > unique[j]
+	})
+	recs := make([]createdDirRecord, 0, len(unique))
+	for _, rel := range unique {
+		info, _ := baseRoot.Lstat(filepath.FromSlash(rel))
+		recs = append(recs, createdDirRecord{rel: rel, info: info})
+	}
+	return recs
+}
+
+func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo, records []publishedRecord, createdDirs []createdDirRecord) error {
+	allRels := make([]string, len(records))
+	for i, rec := range records {
+		allRels[i] = rec.relPath
+	}
 	//Why: OpenPinnedDir rejects symlinks in canonicalRoot, and verifying os.SameFile
 	// against the staged root inode rejects a post-publish real-directory swap as well.
 	baseRoot, _, err := safefs.OpenPinnedDir(canonicalRoot, "")
 	if err != nil {
-		return fmt.Errorf("residual paths %v: %w", relPaths, err)
+		return fmt.Errorf("residual paths %v: %w", allRels, err)
 	}
 	defer func() { _ = baseRoot.Close() }()
 
 	openedInfo, statErr := baseRoot.Stat(".")
 	if statErr != nil || expectedRootInfo == nil || !os.SameFile(expectedRootInfo, openedInfo) {
 		if statErr != nil {
-			return fmt.Errorf("residual paths %v: stat destination root: %w", relPaths, statErr)
+			return fmt.Errorf("residual paths %v: stat destination root: %w", allRels, statErr)
 		}
-		return fmt.Errorf("residual paths %v: destination root inode changed since publish", relPaths)
+		return fmt.Errorf("residual paths %v: destination root inode changed since publish", allRels)
 	}
 
 	var residual []string
 	var firstErr error
-	for i := len(relPaths) - 1; i >= 0; i-- {
-		segs, segErr := safefs.ParseSafeRelSegments(relPaths[i], true)
+	recordErr := func(rel string, e error) {
+		residual = append(residual, rel)
+		if firstErr == nil {
+			firstErr = e
+		}
+	}
+	for i := len(records) - 1; i >= 0; i-- {
+		rec := records[i]
+		segs, segErr := safefs.ParseSafeRelSegments(rec.relPath, true)
 		if segErr != nil {
-			residual = append(residual, relPaths[i])
-			if firstErr == nil {
-				firstErr = segErr
-			}
+			recordErr(rec.relPath, segErr)
 			continue
 		}
 		parentRel := ""
@@ -382,24 +440,52 @@ func rollbackByRelPaths(canonicalRoot string, expectedRootInfo os.FileInfo, relP
 			if errors.Is(openErr, os.ErrNotExist) {
 				continue
 			}
-			residual = append(residual, relPaths[i])
-			if firstErr == nil {
-				firstErr = openErr
+			recordErr(rec.relPath, openErr)
+			continue
+		}
+		parentOpened, pErr := dirRoot.Stat(".")
+		if pErr != nil || rec.parentInfo == nil || !os.SameFile(rec.parentInfo, parentOpened) {
+			_ = dirRoot.Close()
+			recordErr(rec.relPath, fmt.Errorf("parent directory inode changed since publish"))
+			continue
+		}
+		finalName := segs[len(segs)-1]
+		curFileInfo, fErr := dirRoot.Lstat(finalName)
+		if fErr != nil {
+			_ = dirRoot.Close()
+			if !errors.Is(fErr, os.ErrNotExist) {
+				recordErr(rec.relPath, fErr)
 			}
 			continue
 		}
-		remErr := dirRoot.Remove(segs[len(segs)-1])
+		if rec.fileInfo == nil || !os.SameFile(rec.fileInfo, curFileInfo) {
+			_ = dirRoot.Close()
+			recordErr(rec.relPath, fmt.Errorf("published file inode changed since publish"))
+			continue
+		}
+		remErr := dirRoot.Remove(finalName)
 		_ = dirRoot.Close()
 		if remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
-			residual = append(residual, relPaths[i])
-			if firstErr == nil {
-				firstErr = remErr
-			}
+			recordErr(rec.relPath, remErr)
 		}
 	}
-	safefs.RemoveEmptyDirsInRoot(baseRoot, createdDirs)
+	removeCreatedDirsVerified(baseRoot, createdDirs)
 	if firstErr != nil {
 		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
 	}
 	return nil
+}
+
+func removeCreatedDirsVerified(baseRoot *os.Root, createdDirs []createdDirRecord) {
+	for _, rec := range createdDirs {
+		if rec.info == nil {
+			continue
+		}
+		relOS := filepath.FromSlash(rec.rel)
+		curInfo, err := baseRoot.Lstat(relOS)
+		if err != nil || !os.SameFile(rec.info, curInfo) {
+			continue
+		}
+		_ = baseRoot.Remove(relOS)
+	}
 }
