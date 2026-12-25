@@ -19,7 +19,9 @@ func ValidateSideloadBaseURL(raw string, allowPrivateDNS bool) (*url.URL, error)
 		return nil, err
 	}
 	host := u.Hostname()
-	if addr, ipErr := netip.ParseAddr(host); ipErr == nil {
+	//Why: Strip a single trailing dot before IP literal detection so hosts like
+	// "169.254.169.254." cannot bypass blocked/private IP classification as hostnames.
+	if addr, ipErr := netip.ParseAddr(strings.TrimSuffix(host, ".")); ipErr == nil {
 		if IsBlockedIP(addr) {
 			return nil, fmt.Errorf("netguard: target IP %q is blocked", host)
 		}

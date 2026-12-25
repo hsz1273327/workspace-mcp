@@ -5,21 +5,14 @@ package safefs
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 // OpenRegularNoFollow opens a regular file inside a pinned parent os.Root while
 // rejecting symlinks and non-regular files.
 func OpenRegularNoFollow(filePath string) (*os.File, os.FileInfo, error) {
-	clean := filepath.Clean(filePath)
-	dir := filepath.Dir(clean)
-	base := filepath.Base(clean)
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		return nil, nil, fmt.Errorf("safefs: invalid file path %q", filePath)
-	}
-	root, err := os.OpenRoot(dir)
+	root, base, err := openParentPinnedNoSymlink(filePath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("safefs: open parent dir %q: %w", dir, err)
+		return nil, nil, err
 	}
 	defer func() { _ = root.Close() }()
 

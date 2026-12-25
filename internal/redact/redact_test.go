@@ -61,3 +61,25 @@ func TestRedactorConcurrentAddAndScrub(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRedactorPlaceholderCollisionAndSinglePass(t *testing.T) {
+	for _, secret := range []string{"REDACTED", "RED", "A", "D]"} {
+		r := New(secret)
+		got := r.ScrubString("token=" + secret + " ok")
+		if strings.Contains(got, secret) {
+			t.Fatalf("secret %q leaked in scrubbed output %q", secret, got)
+		}
+		gotBytes := string(r.ScrubBytes([]byte("token=" + secret + " ok")))
+		if strings.Contains(gotBytes, secret) {
+			t.Fatalf("secret %q leaked in scrubbed bytes %q", secret, gotBytes)
+		}
+	}
+	// Multiple overlapping secrets including substrings of [REDACTED] must not cascade-rewrite.
+	r := New("REDACTED", "E", "sk-super-secret")
+	got := r.ScrubString("a=sk-super-secret b=REDACTED c=E")
+	for _, forbidden := range []string{"sk-super-secret", "REDACTED", "E"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("forbidden secret %q leaked in %q", forbidden, got)
+		}
+	}
+}

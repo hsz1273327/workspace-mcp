@@ -36,12 +36,14 @@ var (
 
 // IsBlockedIP reports whether addr is unconditionally forbidden for outbound
 // connections (cloud metadata, link-local, multicast, unspecified, reserved).
-// Why: Unmapping IPv4-in-IPv6 first prevents ::ffff:169.254.169.254 bypasses.
+// Why: Unmapping IPv4-in-IPv6 and stripping IPv6 zones first prevents
+// ::ffff:169.254.169.254 and zoned IPv6 (e.g. fd00:ec2::254%eth0) bypasses,
+// because netip.Prefix.Contains returns false for zoned addresses.
 func IsBlockedIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
 		return true
 	}
@@ -59,7 +61,7 @@ func IsPrivateOrLoopbackIP(addr netip.Addr) bool {
 	if IsBlockedIP(addr) {
 		return false
 	}
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	for _, p := range privatePrefixes {
 		if p.Contains(addr) {
 			return true
@@ -75,7 +77,7 @@ func IsLoopbackHost(host string) bool {
 		return true
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
-		return addr.Unmap().IsLoopback()
+		return addr.Unmap().WithZone("").IsLoopback()
 	}
 	return false
 }

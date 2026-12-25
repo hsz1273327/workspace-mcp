@@ -250,16 +250,19 @@ func (c *Client) prepareHeaders(req Request) (http.Header, *redact.Redactor, err
 		hdrs.Set("Content-Type", req.ContentType)
 		totalBytes += len("Content-Type") + len(req.ContentType)
 	}
+	//Why: Explicitly request identity/gzip/deflate and disable Go's transparent gzip
+	// so readBoundedResponse enforces strict byte caps on compressed and uncompressed payloads.
+	// Set before header count/size checks so the outbound default is accounted in the limits.
+	if hdrs.Get("Accept-Encoding") == "" {
+		const defaultEnc = "gzip, deflate"
+		hdrs.Set("Accept-Encoding", defaultEnc)
+		totalBytes += len("Accept-Encoding") + len(defaultEnc)
+	}
 	if len(hdrs) > MaxHeaderCount {
 		return nil, nil, errcode.Newf(errcode.InvalidParams, "outbound header count %d exceeds limit %d", len(hdrs), MaxHeaderCount)
 	}
 	if totalBytes > MaxTotalHeaderSize {
 		return nil, nil, errcode.Newf(errcode.InvalidParams, "outbound headers size %d exceeds limit %d", totalBytes, MaxTotalHeaderSize)
-	}
-	//Why: Explicitly request identity/gzip/deflate and disable Go's transparent gzip
-	// so readBoundedResponse enforces strict byte caps on compressed and uncompressed payloads.
-	if hdrs.Get("Accept-Encoding") == "" {
-		hdrs.Set("Accept-Encoding", "gzip, deflate")
 	}
 	return hdrs, redactor, nil
 }
@@ -319,7 +322,7 @@ func (c *Client) safeDialContext(ctx context.Context, dialer *net.Dialer, networ
 }
 
 func (c *Client) lookupIPs(ctx context.Context, host string) ([]netip.Addr, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
+	if ip, err := netip.ParseAddr(strings.TrimSuffix(host, ".")); err == nil {
 		return []netip.Addr{ip}, nil
 	}
 	if c.resolveIPs != nil {
@@ -356,6 +359,12 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if !netguard.WithinBasePath(c.baseURL.Path, next.Path) {
 		return fmt.Errorf("%w: redirect path %q escapes base path %q", errRedirectBlocked, next.Path, c.baseURL.Path)
 	}
+	if len(next.RawQuery) > MaxQueryBytes {
+		return fmt.Errorf("%w: redirect query length %d exceeds limit %d", errRedirectBlocked, len(next.RawQuery), MaxQueryBytes)
+	}
+	if len(next.String()) > MaxFullURLBytes {
+		return fmt.Errorf("%w: redirect URL length %d exceeds limit %d", errRedirectBlocked, len(next.String()), MaxFullURLBytes)
+	}
 	return nil
 }
 
@@ -385,8 +394,14 @@ func (c *Client) classifyBodyError(err error, reqCtx, callCtx context.Context, c
 	if isTimeoutErr(err, callCtx) {
 		return errcode.New(errcode.UpstreamTimeout, "upstream response read timed out")
 	}
-	if code, ok := errcode.CodeOf(err); ok {
-		return errcode.New(code, redactor.ScrubString(err.Error()))
+	var ce *errcode.Error
+	if errors.As(err, &ce) && ce != nil && ce.Code != "" {
+		//Why: Scrub ce.Message directly instead of ce.Error() so the error code prefix is not duplicated.
+		msg := redactor.ScrubString(ce.Message)
+		if ce.Cause != nil {
+			return errcode.Wrap(ce.Code, msg, ce.Cause)
+		}
+		return errcode.New(ce.Code, msg)
 	}
 	return errcode.New(errcode.UpstreamUnreachable, redactor.ScrubString(err.Error()))
 }

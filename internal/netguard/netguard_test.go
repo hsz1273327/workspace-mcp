@@ -181,3 +181,40 @@ func containsDoublePercent(s string) bool {
 	}
 	return false
 }
+
+func TestZonedIPv6AndTrailingDotIPLiterals(t *testing.T) {
+	if !IsBlockedIP(netip.MustParseAddr("fd00:ec2::254%eth0")) {
+		t.Fatalf("expected zoned AWS IPv6 IMDS to be blocked")
+	}
+	if !IsBlockedIP(netip.MustParseAddr("fe80::1%eth0")) {
+		t.Fatalf("expected zoned link-local IPv6 to be blocked")
+	}
+	if !IsPrivateOrLoopbackIP(netip.MustParseAddr("fd00::1%eth0")) {
+		t.Fatalf("expected zoned ULA IPv6 to be classified as private")
+	}
+	if IsPrivateOrLoopbackIP(netip.MustParseAddr("fd00:ec2::254%eth0")) {
+		t.Fatalf("expected zoned blocked IPv6 not to be classified as permitted private IP")
+	}
+	if _, err := ValidateSideloadBaseURL("https://[fd00:ec2::254%25eth0]/api", false); err == nil {
+		t.Fatalf("expected zoned blocked IPv6 base URL to be rejected")
+	}
+
+	// Trailing-dot IP literals must not bypass IP classification.
+	for _, raw := range []string{
+		"https://169.254.169.254./api",
+		"http://169.254.169.254./api",
+	} {
+		if _, err := ValidateSideloadBaseURL(raw, true); err == nil {
+			t.Fatalf("expected trailing-dot blocked IP %q to be rejected", raw)
+		}
+		if IsPublicHTTPSBaseURL(raw) {
+			t.Fatalf("expected IsPublicHTTPSBaseURL(%q) = false", raw)
+		}
+	}
+	if IsPublicHTTPSBaseURL("https://127.0.0.1./api") {
+		t.Fatalf("expected trailing-dot loopback IP not to be public HTTPS")
+	}
+	if _, err := ValidateSideloadBaseURL("http://127.0.0.1./api", false); err != nil {
+		t.Fatalf("expected trailing-dot loopback http:// to be permitted, got %v", err)
+	}
+}

@@ -1,7 +1,6 @@
 package redact
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
@@ -10,16 +9,26 @@ import (
 	"sync"
 )
 
-// Placeholder replaces scrubbed secret occurrences.
+// Placeholder replaces scrubbed secret occurrences when it does not collide
+// with any registered secret variant.
 const Placeholder = "[REDACTED]"
 
-var placeholderBytes = []byte(Placeholder)
+var fallbackPlaceholders = []string{
+	Placeholder,
+	"[***]",
+	"[---]",
+	"[...]",
+	"***",
+	"###",
+	"\u2588\u2588\u2588",
+}
 
 // Redactor scrubs registered secret values across raw, URL-encoded, Base64,
 // and JSON-escaped representations. It is safe for concurrent use.
 type Redactor struct {
 	mu       sync.RWMutex
 	variants []string
+	replacer *strings.Replacer
 }
 
 // New creates an empty Redactor.
@@ -43,8 +52,8 @@ func (r *Redactor) AddValues(values ...string) {
 	for _, v := range r.variants {
 		seen[v] = struct{}{}
 	}
-	//Why: Copy-on-write publishes an immutable snapshot slice so concurrent Scrub*
-	// readers never race with AddValues sorting or appending to the backing array.
+	//Why: Copy-on-write publishes an immutable snapshot slice and replacer so concurrent
+	// Scrub* readers never race with AddValues sorting or appending to the backing array.
 	next := make([]string, len(r.variants), len(r.variants)+len(values)*4)
 	copy(next, r.variants)
 	added := false
@@ -72,8 +81,35 @@ func (r *Redactor) AddValues(values ...string) {
 			}
 			return next[i] < next[j]
 		})
+		marker := selectSafePlaceholder(next)
+		oldnew := make([]string, 0, len(next)*2)
+		for _, v := range next {
+			oldnew = append(oldnew, v, marker)
+		}
 		r.variants = next
+		//Why: Single-pass strings.NewReplacer never re-scans replacement markers,
+		// preventing cascading rewrites or secret leakage through Placeholder.
+		r.replacer = strings.NewReplacer(oldnew...)
 	}
+}
+
+func selectSafePlaceholder(variants []string) string {
+	for _, cand := range fallbackPlaceholders {
+		if !containsAnyVariant(cand, variants) {
+			return cand
+		}
+	}
+	//Why: Empty string is guaranteed to contain no non-empty registered variant.
+	return ""
+}
+
+func containsAnyVariant(s string, variants []string) bool {
+	for _, v := range variants {
+		if v != "" && strings.Contains(s, v) {
+			return true
+		}
+	}
+	return false
 }
 
 func expandVariants(secret string) []string {
@@ -101,42 +137,35 @@ func expandVariants(secret string) []string {
 	return out
 }
 
-// ScrubString replaces all registered secret variants in s with Placeholder.
+// ScrubString replaces all registered secret variants in s in a single pass.
 func (r *Redactor) ScrubString(s string) string {
 	if r == nil || s == "" {
 		return s
 	}
 	r.mu.RLock()
-	variants := r.variants
+	repl := r.replacer
 	r.mu.RUnlock()
-	if len(variants) == 0 {
+	if repl == nil {
 		return s
 	}
-	for _, v := range variants {
-		if strings.Contains(s, v) {
-			s = strings.ReplaceAll(s, v, Placeholder)
-		}
-	}
-	return s
+	return repl.Replace(s)
 }
 
-// ScrubBytes replaces all registered secret variants in b with Placeholder.
+// ScrubBytes replaces all registered secret variants in b in a single pass.
 func (r *Redactor) ScrubBytes(b []byte) []byte {
 	if r == nil || len(b) == 0 {
 		return b
 	}
 	r.mu.RLock()
-	variants := r.variants
+	repl := r.replacer
 	r.mu.RUnlock()
-	if len(variants) == 0 {
+	if repl == nil {
 		return b
 	}
-	out := b
-	for _, v := range variants {
-		vb := []byte(v)
-		if bytes.Contains(out, vb) {
-			out = bytes.ReplaceAll(out, vb, placeholderBytes)
-		}
+	in := string(b)
+	out := repl.Replace(in)
+	if out == in {
+		return b
 	}
-	return out
+	return []byte(out)
 }

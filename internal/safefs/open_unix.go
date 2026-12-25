@@ -5,7 +5,6 @@ package safefs
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"syscall"
 )
 
@@ -15,15 +14,9 @@ import (
 // Why: O_NOFOLLOW|O_NONBLOCK prevents symlink exfiltration and FIFO hangs during
 // artifact staging.
 func OpenRegularNoFollow(filePath string) (*os.File, os.FileInfo, error) {
-	clean := filepath.Clean(filePath)
-	dir := filepath.Dir(clean)
-	base := filepath.Base(clean)
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		return nil, nil, fmt.Errorf("safefs: invalid file path %q", filePath)
-	}
-	root, err := os.OpenRoot(dir)
+	root, base, err := openParentPinnedNoSymlink(filePath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("safefs: open parent dir %q: %w", dir, err)
+		return nil, nil, err
 	}
 	defer func() { _ = root.Close() }()
 

@@ -7,6 +7,7 @@ import (
 	"compress/zlib"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -284,5 +285,81 @@ func TestRawDeflateHeadGzipAndSimultaneousCancel(t *testing.T) {
 	modCancel()
 	if got := src(); got != CancelShutdown {
 		t.Fatalf("simultaneous cancel got %v, want CancelShutdown", got)
+	}
+}
+
+func TestClassifyBodyErrorDoesNotDuplicateCodePrefix(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bytes.Repeat([]byte("a"), 256))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		BaseURL:          srv.URL,
+		Timeout:          5 * time.Second,
+		MaxResponseBytes: 32,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Do(context.Background(), context.Background(), Request{
+		Method: http.MethodGet,
+	})
+	var ce *errcode.Error
+	if !errors.As(err, &ce) {
+		t.Fatalf("expected *errcode.Error, got %T (%v)", err, err)
+	}
+	if ce.Code != errcode.ResponseTooLarge {
+		t.Fatalf("expected %s, got %s", errcode.ResponseTooLarge, ce.Code)
+	}
+	if strings.HasPrefix(ce.Message, string(ce.Code)+":") {
+		t.Fatalf("error message duplicated code prefix: %q", ce.Message)
+	}
+}
+
+func TestPrepareHeadersAccountsDefaultAcceptEncodingAtLimit(t *testing.T) {
+	client, err := NewClient(ClientConfig{
+		BaseURL:   "http://127.0.0.1:8080",
+		Timeout:   5 * time.Second,
+		EnvLookup: func(string) (string, bool) { return "v", true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdrsEnv := make(map[string]string, MaxHeaderCount)
+	for i := 0; i < MaxHeaderCount; i++ {
+		hdrsEnv[fmt.Sprintf("X-Custom-%d", i)] = fmt.Sprintf("ENV_%d", i)
+	}
+	// 32 user headers without Accept-Encoding would become 33 after adding default Accept-Encoding.
+	if _, _, err := client.prepareHeaders(Request{HeadersEnv: hdrsEnv}); err == nil {
+		t.Fatalf("expected error when 32 user headers + default Accept-Encoding exceeds MaxHeaderCount")
+	}
+	// 31 user headers + default Accept-Encoding equals exactly MaxHeaderCount and succeeds.
+	delete(hdrsEnv, "X-Custom-0")
+	if got, _, err := client.prepareHeaders(Request{HeadersEnv: hdrsEnv}); err != nil {
+		t.Fatalf("expected %d user headers + default Accept-Encoding to pass, got %v", MaxHeaderCount-1, err)
+	} else if len(got) != MaxHeaderCount {
+		t.Fatalf("expected %d headers, got %d", MaxHeaderCount, len(got))
+	}
+}
+
+func TestCheckRedirectRejectsOversizedQuery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bigQuery := strings.Repeat("a", MaxQueryBytes+10)
+		http.Redirect(w, r, "/api/next?q="+bigQuery, http.StatusFound)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		BaseURL:        srv.URL + "/api",
+		AllowRedirects: true,
+		Timeout:        5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Do(context.Background(), context.Background(), Request{Method: http.MethodGet})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.RedirectBlocked {
+		t.Fatalf("expected redirect_blocked for oversized redirect query, got %v", err)
 	}
 }

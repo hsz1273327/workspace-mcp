@@ -104,3 +104,32 @@ func TestPublishEnforcesTotalBudgetBeforeCopy(t *testing.T) {
 		t.Fatalf("expected invalid_artifact when single artifact exceeds MaxTotalBytes, got %v", err)
 	}
 }
+
+func TestFailedPublishLeavesDestRootUnchanged(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+
+	src1 := filepath.Join(srcDir, "a.png")
+	src2 := filepath.Join(srcDir, "b.png")
+	if err := os.WriteFile(src1, []byte("img-a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src2, []byte("img-b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create a conflicting file for the second item while the first item creates nested dirs.
+	if err := os.WriteFile(filepath.Join(dstDir, "existing.png"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := StageAndPublish(dstDir, []ArtifactSpec{
+		{SourcePath: src1, RelPath: "newdir/sub/a.png", MIME: "image/png"},
+		{SourcePath: src2, RelPath: "existing.png", MIME: "image/png"},
+	}, Limits{MaxArtifacts: 4, MaxArtifactBytes: 1024, MaxTotalBytes: 4096})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.PublishConflict {
+		t.Fatalf("expected publish_conflict, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dstDir, "newdir")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected newly created directory newdir to be cleaned up on failed publish, stat err = %v", statErr)
+	}
+}

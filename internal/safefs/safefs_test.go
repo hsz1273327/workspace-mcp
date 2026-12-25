@@ -77,3 +77,27 @@ func TestEnsureDirNoSymlink(t *testing.T) {
 		t.Fatalf("expected symlink rejection")
 	}
 }
+
+func TestOpenRegularNoFollowRejectsSymlinkedParent(t *testing.T) {
+	tmp := t.TempDir()
+	outside := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(outside, "secret.png")
+	if err := os.WriteFile(secret, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outbox := filepath.Join(tmp, "outbox")
+	if err := os.MkdirAll(outbox, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(outbox, "linkdir")
+	if err := os.Symlink(outside, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, err := OpenRegularNoFollow(filepath.Join(linkDir, "secret.png")); err == nil {
+		_ = f.Close()
+		t.Fatalf("expected OpenRegularNoFollow to reject file under symlinked parent directory")
+	}
+}
