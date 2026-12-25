@@ -302,3 +302,25 @@ func TestGCPMetadataViewerBaseWildcardAndEndpointPercentEncoding(t *testing.T) {
 		t.Fatalf("JoinEndpointPath double-encoded: got %q, want %q", got, want)
 	}
 }
+
+func TestIPv6SiteLocalAndTeredoBlocked(t *testing.T) {
+	for _, raw := range []string{"fec0::1", "fec0::1%eth0", "2001:0000:4136:e378:8000:63bf:3fff:fdd2"} {
+		ip := netip.MustParseAddr(raw)
+		if !IsBlockedIP(ip) {
+			t.Errorf("IsBlockedIP(%s) = false, want true", raw)
+		}
+		if IsPrivateOrLoopbackIP(ip) {
+			t.Errorf("IsPrivateOrLoopbackIP(%s) = true, want false", raw)
+		}
+	}
+	for _, rawURL := range []string{
+		"https://[fec0::1]/api",
+		"https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/api",
+	} {
+		for _, allowPriv := range []bool{false, true} {
+			if _, err := ValidateSideloadBaseURL(rawURL, allowPriv); err == nil {
+				t.Errorf("ValidateSideloadBaseURL(%q, allowPrivateDNS=%v) succeeded, want error", rawURL, allowPriv)
+			}
+		}
+	}
+}

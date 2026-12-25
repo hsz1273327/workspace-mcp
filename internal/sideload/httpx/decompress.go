@@ -25,22 +25,40 @@ func readBoundedResponse(body io.Reader, contentEncoding string, maxBytes int64)
 	case "", "identity":
 		return readUpTo(body, maxBytes, errcode.UpstreamUnreachable)
 	case "gzip":
-		wireCap := maxCompressedWireBytes(maxBytes)
-		cb := &cappedReader{r: body, remaining: wireCap}
-		gz, err := gzip.NewReader(cb)
-		if err != nil {
-			if cb.exceeded {
-				return nil, errcode.Newf(errcode.ResponseTooLarge, "compressed upstream response exceeds limit")
-			}
-			return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "invalid gzip response stream", err)
-		}
-		defer func() { _ = gz.Close() }()
-		return readDecompressedUpTo(gz, cb, maxBytes)
+		return readGzipBounded(body, maxBytes)
 	case "deflate":
 		return readDeflateBounded(body, maxBytes)
 	default:
 		return nil, errcode.Newf(errcode.UnsupportedContentEncoding, "unsupported Content-Encoding %q", contentEncoding)
 	}
+}
+
+// readGzipBounded buffers the bounded compressed wire payload before decoding
+// gzip so transport failures remain upstream_unreachable instead of being
+// misclassified as upstream_decompression_failed.
+func readGzipBounded(body io.Reader, maxBytes int64) ([]byte, error) {
+	wireCap := maxCompressedWireBytes(maxBytes)
+	//Why: Separating bounded wire reads from gzip decoding ensures mid-stream
+	// transport errors (connection reset, truncated HTTP stream) return
+	// upstream_unreachable, while corrupt gzip framing or checksum mismatches
+	// return upstream_decompression_failed.
+	compressed, err := readUpTo(body, wireCap, errcode.UpstreamUnreachable)
+	if err != nil {
+		return nil, err
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "invalid gzip response stream", err)
+	}
+	out, derr := readDecompressedUpTo(gz, maxBytes)
+	closeErr := gz.Close()
+	if derr != nil {
+		return nil, derr
+	}
+	if closeErr != nil {
+		return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "failed closing gzip response stream", closeErr)
+	}
+	return out, nil
 }
 
 // readDeflateBounded handles RFC 9110 zlib-wrapped deflate (RFC 1950) and
@@ -57,7 +75,7 @@ func readDeflateBounded(body io.Reader, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	if zr, zerr := zlib.NewReader(bytes.NewReader(compressed)); zerr == nil {
-		out, derr := readDecompressedUpTo(zr, nil, maxBytes)
+		out, derr := readDecompressedUpTo(zr, maxBytes)
 		closeErr := zr.Close()
 		if derr == nil && closeErr == nil {
 			return out, nil
@@ -67,7 +85,7 @@ func readDeflateBounded(body io.Reader, maxBytes int64) ([]byte, error) {
 		}
 	}
 	fl := flate.NewReader(bytes.NewReader(compressed))
-	out, ferr := readDecompressedUpTo(fl, nil, maxBytes)
+	out, ferr := readDecompressedUpTo(fl, maxBytes)
 	closeErr := fl.Close()
 	if ferr != nil {
 		return nil, ferr
@@ -92,33 +110,6 @@ func maxCompressedWireBytes(maxBytes int64) int64 {
 	return doubled
 }
 
-type cappedReader struct {
-	r         io.Reader
-	remaining int64
-	exceeded  bool
-}
-
-func (c *cappedReader) Read(p []byte) (int, error) {
-	if c.remaining <= 0 {
-		var probe [1]byte
-		n, err := c.r.Read(probe[:])
-		if n > 0 {
-			c.exceeded = true
-			return 0, io.ErrUnexpectedEOF
-		}
-		if err != nil {
-			return 0, err
-		}
-		return 0, io.EOF
-	}
-	if int64(len(p)) > c.remaining {
-		p = p[:c.remaining]
-	}
-	n, err := c.r.Read(p)
-	c.remaining -= int64(n)
-	return n, err
-}
-
 func saturatingLimitPlusOne(maxBytes int64) int64 {
 	//Why: Guard against int64 overflow when maxBytes == math.MaxInt64, which
 	// would otherwise pass a negative limit to io.LimitReader and yield empty EOF.
@@ -128,12 +119,9 @@ func saturatingLimitPlusOne(maxBytes int64) int64 {
 	return maxBytes + 1
 }
 
-func readDecompressedUpTo(r io.Reader, cb *cappedReader, maxBytes int64) ([]byte, error) {
+func readDecompressedUpTo(r io.Reader, maxBytes int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, saturatingLimitPlusOne(maxBytes)))
 	if err != nil {
-		if cb != nil && cb.exceeded {
-			return nil, errcode.Newf(errcode.ResponseTooLarge, "compressed upstream response exceeds limit")
-		}
 		return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "failed decompressing upstream response", err)
 	}
 	if int64(len(data)) > maxBytes {

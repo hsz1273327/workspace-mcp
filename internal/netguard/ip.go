@@ -21,7 +21,9 @@ var (
 		netip.MustParsePrefix("::/128"),            // Unspecified IPv6
 		netip.MustParsePrefix("100::/64"),          // Discard-Only
 		netip.MustParsePrefix("2001:db8::/32"),     // Documentation
+		netip.MustParsePrefix("2001::/32"),         // Teredo IPv6 tunneling (embeds IPv4)
 		netip.MustParsePrefix("fe80::/10"),         // IPv6 link-local
+		netip.MustParsePrefix("fec0::/10"),         // Deprecated IPv6 site-local
 		netip.MustParsePrefix("ff00::/8"),          // IPv6 multicast
 		netip.MustParsePrefix("fd00:ec2::254/128"), // AWS IPv6 IMDS
 		netip.MustParsePrefix("fd20:ce::254/128"),  // GCP IPv6 metadata

@@ -93,3 +93,28 @@ func TestRedactorLowercasePercentEncoding(t *testing.T) {
 		t.Fatalf("lowercase percent-encoded secret leaked: %q", got)
 	}
 }
+
+func TestRedactorRFC3986AndEncodeURIComponent(t *testing.T) {
+	secret := "Bearer tok+/x=y&z:@!"
+	r := New(secret)
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"rfc3986_upper", "echo=Bearer%20tok%2B%2Fx%3Dy%26z%3A%40%21"},
+		{"rfc3986_lower", "echo=Bearer%20tok%2b%2fx%3dy%26z%3a%40%21"},
+		{"encodeURIComponent_upper", "echo=Bearer%20tok%2B%2Fx%3Dy%26z%3A%40!"},
+		{"encodeURIComponent_lower", "echo=Bearer%20tok%2b%2fx%3dy%26z%3a%40!"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := r.ScrubString(tc.input)
+			if strings.Contains(got, "Bearer") || strings.Contains(got, "tok") {
+				t.Fatalf("encoded secret leaked in %q", got)
+			}
+			if !strings.Contains(got, Placeholder) {
+				t.Fatalf("expected placeholder in %q", got)
+			}
+		})
+	}
+}

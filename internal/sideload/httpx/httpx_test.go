@@ -412,3 +412,73 @@ func TestSameOriginNormalizedPortAndIPv6(t *testing.T) {
 		t.Fatalf("expected different port to be rejected as cross-origin")
 	}
 }
+
+func TestGzipMidStreamTransportTruncationReturnsUpstreamUnreachable(t *testing.T) {
+	var validBuf bytes.Buffer
+	gw := gzip.NewWriter(&validBuf)
+	_, _ = gw.Write([]byte(strings.Repeat("compressible-payload-", 40)))
+	_ = gw.Close()
+	fullGzip := validBuf.Bytes()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/corrupt" {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(fullGzip[:len(fullGzip)/2])
+			return
+		}
+		// Truncate mid-stream over raw TCP so resp.Body.Read returns io.ErrUnexpectedEOF.
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("ResponseWriter does not support Hijacker")
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = fmt.Fprintf(rw, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(fullGzip))
+		_, _ = rw.Write(fullGzip[:12])
+		_ = rw.Flush()
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		BaseURL: srv.URL,
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = client.Do(context.Background(), context.Background(), Request{Method: http.MethodGet, EndpointPath: "/truncated"})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.UpstreamUnreachable {
+		t.Fatalf("expected upstream_unreachable for mid-stream truncated gzip body, got %v", err)
+	}
+
+	_, err = client.Do(context.Background(), context.Background(), Request{Method: http.MethodGet, EndpointPath: "/corrupt"})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.UpstreamDecompressionFailed {
+		t.Fatalf("expected upstream_decompression_failed for corrupt complete gzip payload, got %v", err)
+	}
+}
+
+func TestDialerRejectsDNSResolvedSiteLocalAndTeredo(t *testing.T) {
+	for _, rawIP := range []string{"fec0::1", "2001:0000:4136:e378:8000:63bf:3fff:fdd2"} {
+		addr := netip.MustParseAddr(rawIP)
+		client, err := NewClient(ClientConfig{
+			BaseURL: "https://api.example.com",
+			Timeout: 5 * time.Second,
+			ResolveIPs: func(context.Context, string) ([]netip.Addr, error) {
+				return []netip.Addr{addr}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient error = %v", err)
+		}
+		_, err = client.Do(context.Background(), context.Background(), Request{Method: http.MethodGet})
+		if code, ok := errcode.CodeOf(err); !ok || code != errcode.UpstreamUnreachable || !strings.Contains(err.Error(), "blocked") {
+			t.Fatalf("expected upstream_unreachable (blocked) for DNS-resolved %s, got %v", rawIP, err)
+		}
+	}
+}

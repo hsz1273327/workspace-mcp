@@ -115,12 +115,18 @@ func containsAnyVariant(s string, variants []string) bool {
 func expandVariants(secret string) []string {
 	qe := url.QueryEscape(secret)
 	pe := url.PathEscape(secret)
+	rfc := percentEncodeRFC3986(secret)
+	uriComp := percentEncodeURIComponent(secret)
 	out := []string{
 		secret,
 		qe,
 		lowercasePercentHex(qe),
 		pe,
 		lowercasePercentHex(pe),
+		rfc,
+		lowercasePercentHex(rfc),
+		uriComp,
+		lowercasePercentHex(uriComp),
 	}
 	//Why: Only generate Base64 variants for secrets >= 4 bytes to avoid scrubbing
 	// short common ASCII substrings when tiny test tokens are registered.
@@ -205,4 +211,52 @@ func lowercasePercentHex(s string) string {
 
 func isHexDigit(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// percentEncodeRFC3986 percent-encodes every byte outside RFC 3986 unreserved
+// characters (A-Za-z0-9-._~) using uppercase hex digits.
+// Why: Go's url.QueryEscape uses '+' for spaces and url.PathEscape leaves
+// sub-delims like '+', '=', '&', ':', '@' literal; upstream proxies using
+// strict RFC 3986 percent-encoding would otherwise bypass both variants.
+func percentEncodeRFC3986(s string) string {
+	const hexUpper = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isRFC3986Unreserved(c) {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hexUpper[c>>4])
+		b.WriteByte(hexUpper[c&0x0f])
+	}
+	return b.String()
+}
+
+// percentEncodeURIComponent matches JavaScript encodeURIComponent semantics
+// (leaving A-Za-z0-9-_.!~*'() literal and percent-encoding all other bytes).
+func percentEncodeURIComponent(s string) string {
+	const hexUpper = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isRFC3986Unreserved(c) || c == '!' || c == '*' || c == '\'' || c == '(' || c == ')' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hexUpper[c>>4])
+		b.WriteByte(hexUpper[c&0x0f])
+	}
+	return b.String()
+}
+
+func isRFC3986Unreserved(c byte) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == '-' || c == '.' || c == '_' || c == '~'
 }
