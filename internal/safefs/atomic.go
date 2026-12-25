@@ -23,52 +23,96 @@ func RenameNoOverwrite(src, dst string) error {
 		return fmt.Errorf("safefs: link %q -> %q: %w", src, dst, err)
 	}
 	if err := os.Remove(src); err != nil {
-		//Why: Best-effort rollback of dst if removing staging src fails so we do not
-		// leave duplicate entries behind.
 		_ = os.Remove(dst)
 		return fmt.Errorf("safefs: remove staged %q: %w", src, err)
 	}
 	return nil
 }
 
-// EnsureDirNoSymlink creates relDir under canonicalRoot component by component,
-// rejecting any symlink encountered along the path.
-func EnsureDirNoSymlink(canonicalRoot, relDir string) (string, error) {
-	root, err := CanonicalDirRoot(canonicalRoot)
+// RenameNoOverwriteInRoot atomically links srcName -> dstName and removes
+// srcName inside an fd-pinned os.Root, eliminating directory symlink-swap TOCTOU.
+func RenameNoOverwriteInRoot(dir *os.Root, srcName, dstName string) error {
+	if dir == nil {
+		return fmt.Errorf("safefs: pinned root must not be nil")
+	}
+	if err := dir.Link(srcName, dstName); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%w: %s", ErrAlreadyExists, dstName)
+		}
+		return fmt.Errorf("safefs: link %q -> %q: %w", srcName, dstName, err)
+	}
+	if err := dir.Remove(srcName); err != nil {
+		_ = dir.Remove(dstName)
+		return fmt.Errorf("safefs: remove staged %q: %w", srcName, err)
+	}
+	return nil
+}
+
+// OpenPinnedDir traverses or creates relDir under canonicalRoot component by
+// component using fd-pinned os.Root handles, rejecting any symlink encountered
+// along the path without path-based TOCTOU windows.
+func OpenPinnedDir(canonicalRoot, relDir string) (*os.Root, string, error) {
+	rootPath, err := CanonicalDirRoot(canonicalRoot)
 	if err != nil {
-		return "", err
+		return nil, "", err
+	}
+	cur, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("safefs: open root %q: %w", rootPath, err)
 	}
 	if relDir == "" || relDir == "." {
-		return root, nil
+		return cur, rootPath, nil
 	}
 	segs, err := ParseSafeRelSegments(relDir, true)
 	if err != nil {
-		return "", err
+		_ = cur.Close()
+		return nil, "", err
 	}
-	cur := root
+	fullPath := rootPath
 	for _, seg := range segs {
-		next := filepath.Join(cur, seg)
-		fi, statErr := os.Lstat(next)
+		fi, statErr := cur.Lstat(seg)
 		if statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
-				if mkErr := os.Mkdir(next, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-					return "", fmt.Errorf("safefs: mkdir %q: %w", next, mkErr)
+				if mkErr := cur.Mkdir(seg, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+					_ = cur.Close()
+					return nil, "", fmt.Errorf("safefs: mkdir %q: %w", seg, mkErr)
 				}
-				fi, statErr = os.Lstat(next)
+				fi, statErr = cur.Lstat(seg)
 				if statErr != nil {
-					return "", fmt.Errorf("safefs: lstat %q: %w", next, statErr)
+					_ = cur.Close()
+					return nil, "", fmt.Errorf("safefs: lstat %q: %w", seg, statErr)
 				}
 			} else {
-				return "", fmt.Errorf("safefs: lstat %q: %w", next, statErr)
+				_ = cur.Close()
+				return nil, "", fmt.Errorf("safefs: lstat %q: %w", seg, statErr)
 			}
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("safefs: symlink not allowed in path %q", next)
+			_ = cur.Close()
+			return nil, "", fmt.Errorf("safefs: symlink not allowed in path segment %q", seg)
 		}
 		if !fi.IsDir() {
-			return "", fmt.Errorf("safefs: path component %q is not a directory", next)
+			_ = cur.Close()
+			return nil, "", fmt.Errorf("safefs: path component %q is not a directory", seg)
+		}
+		next, openErr := cur.OpenRoot(seg)
+		_ = cur.Close()
+		if openErr != nil {
+			return nil, "", fmt.Errorf("safefs: open pinned subdir %q: %w", seg, openErr)
 		}
 		cur = next
+		fullPath = filepath.Join(fullPath, seg)
 	}
-	return cur, nil
+	return cur, fullPath, nil
+}
+
+// EnsureDirNoSymlink creates relDir under canonicalRoot using fd-pinned traversal
+// and returns the resolved directory path.
+func EnsureDirNoSymlink(canonicalRoot, relDir string) (string, error) {
+	pinned, fullPath, err := OpenPinnedDir(canonicalRoot, relDir)
+	if err != nil {
+		return "", err
+	}
+	_ = pinned.Close()
+	return fullPath, nil
 }

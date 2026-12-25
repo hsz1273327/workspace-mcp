@@ -56,3 +56,36 @@ func TestStageAndPublishAtomicAndConflictRollback(t *testing.T) {
 		t.Fatalf("expected a.png removed after rollback")
 	}
 }
+
+func TestPublishRejectsSymlinkSourceAndSetsReadableMode(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+
+	realFile := filepath.Join(srcDir, "real.png")
+	if err := os.WriteFile(realFile, []byte("png-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symFile := filepath.Join(srcDir, "link.png")
+	if err := os.Symlink(realFile, symFile); err == nil {
+		_, _, err := StageAndPublish(dstDir, []ArtifactSpec{
+			{SourcePath: symFile, RelPath: "out/link.png", MIME: "image/png"},
+		}, Limits{MaxArtifacts: 4, MaxArtifactBytes: 1024, MaxTotalBytes: 2048})
+		if code, _ := errcode.CodeOf(err); code != errcode.InvalidArtifact {
+			t.Fatalf("expected invalid_artifact for symlink source, got %v", err)
+		}
+	}
+
+	_, _, err := StageAndPublish(dstDir, []ArtifactSpec{
+		{SourcePath: realFile, RelPath: "out/real.png", MIME: "image/png"},
+	}, Limits{MaxArtifacts: 4, MaxArtifactBytes: 1024, MaxTotalBytes: 2048})
+	if err != nil {
+		t.Fatalf("StageAndPublish error = %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(dstDir, "out/real.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o644 {
+		t.Fatalf("published file mode = %o, want 0644", got)
+	}
+}

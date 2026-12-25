@@ -196,7 +196,7 @@ func (c *Client) Do(reqCtx, moduleCtx context.Context, req Request) (*Response, 
 
 	body, err := readBoundedResponse(resp.Body, resp.Header.Get("Content-Encoding"), c.maxResponseBytes)
 	if err != nil {
-		return nil, err
+		return nil, c.classifyBodyError(err, reqCtx, callCtx, cancelSource, redactor)
 	}
 	return &Response{
 		StatusCode:  resp.StatusCode,
@@ -338,6 +338,9 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	}
 	prev := via[len(via)-1].URL
 	next := req.URL
+	if next.User != nil || next.Opaque != "" {
+		return fmt.Errorf("%w: redirect URL must not contain userinfo or opaque form", errRedirectBlocked)
+	}
 	if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
 		return fmt.Errorf("%w: HTTPS to HTTP downgrade forbidden", errRedirectBlocked)
 	}
@@ -363,8 +366,32 @@ func (c *Client) classifyDoError(err error, reqCtx, callCtx context.Context, can
 	if cancelSource() == CancelClient && reqCtx != nil && reqCtx.Err() != nil {
 		return reqCtx.Err()
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+	if isTimeoutErr(err, callCtx) {
 		return errcode.New(errcode.UpstreamTimeout, "upstream request timed out")
 	}
 	return errcode.New(errcode.UpstreamUnreachable, redactor.ScrubString(err.Error()))
+}
+
+func (c *Client) classifyBodyError(err error, reqCtx, callCtx context.Context, cancelSource func() CancelSource, redactor *redact.Redactor) error {
+	if cancelSource() == CancelShutdown {
+		return errcode.New(errcode.ServerShuttingDown, "server is shutting down")
+	}
+	if cancelSource() == CancelClient && reqCtx != nil && reqCtx.Err() != nil {
+		return reqCtx.Err()
+	}
+	if isTimeoutErr(err, callCtx) {
+		return errcode.New(errcode.UpstreamTimeout, "upstream response read timed out")
+	}
+	if code, ok := errcode.CodeOf(err); ok {
+		return errcode.New(code, redactor.ScrubString(err.Error()))
+	}
+	return errcode.New(errcode.UpstreamUnreachable, redactor.ScrubString(err.Error()))
+}
+
+func isTimeoutErr(err error, callCtx context.Context) bool {
+	if errors.Is(err, context.DeadlineExceeded) || (callCtx != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded)) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }

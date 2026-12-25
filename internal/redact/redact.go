@@ -43,6 +43,10 @@ func (r *Redactor) AddValues(values ...string) {
 	for _, v := range r.variants {
 		seen[v] = struct{}{}
 	}
+	//Why: Copy-on-write publishes an immutable snapshot slice so concurrent Scrub*
+	// readers never race with AddValues sorting or appending to the backing array.
+	next := make([]string, len(r.variants), len(r.variants)+len(values)*4)
+	copy(next, r.variants)
 	added := false
 	for _, raw := range values {
 		if raw == "" {
@@ -56,18 +60,19 @@ func (r *Redactor) AddValues(values ...string) {
 				continue
 			}
 			seen[variant] = struct{}{}
-			r.variants = append(r.variants, variant)
+			next = append(next, variant)
 			added = true
 		}
 	}
 	if added {
 		//Why: Longest-first ordering avoids partial matches leaving secret fragments behind.
-		sort.Slice(r.variants, func(i, j int) bool {
-			if len(r.variants[i]) != len(r.variants[j]) {
-				return len(r.variants[i]) > len(r.variants[j])
+		sort.Slice(next, func(i, j int) bool {
+			if len(next[i]) != len(next[j]) {
+				return len(next[i]) > len(next[j])
 			}
-			return r.variants[i] < r.variants[j]
+			return next[i] < next[j]
 		})
+		r.variants = next
 	}
 }
 

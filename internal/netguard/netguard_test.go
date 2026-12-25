@@ -137,3 +137,47 @@ func TestHeadersAndOrigins(t *testing.T) {
 		t.Fatalf("ViewerBase() = (%q, %v)", got, err)
 	}
 }
+
+func TestJoinEndpointPathSingleEncodingAndViewerBaseEscaping(t *testing.T) {
+	base, err := ValidateSideloadBaseURL("https://api.example.com/api/v1", false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Unicode & reserved characters must be single-encoded (never %25E4...)
+	got, err := JoinEndpointPath(base, "/items/{name}", map[string]string{"name": "模型!('a,b)[1]"})
+	if err != nil {
+		t.Fatalf("JoinEndpointPath unicode error = %v", err)
+	}
+	if got.Path != "/api/v1/items/模型!('a,b)[1]" {
+		t.Fatalf("unexpected decoded Path: %q", got.Path)
+	}
+	if got.String() == "" || containsDoublePercent(got.String()) {
+		t.Fatalf("double-encoded URL detected: %q", got.String())
+	}
+
+	// ViewerBase rejects percent-encoded newline/space and preserves escaped form
+	for _, bad := range []string{
+		"https://mcp.example.com/sub%0a",
+		"https://mcp.example.com/sub%20dir",
+	} {
+		if _, err := ViewerBase(bad); err == nil {
+			t.Errorf("expected ViewerBase(%q) to reject encoded control/space", bad)
+		}
+	}
+	vb, err := ViewerBase("https://mcp.example.com/prefix%25v1/")
+	if err != nil {
+		t.Fatalf("ViewerBase(%%25) error = %v", err)
+	}
+	if vb != "https://mcp.example.com/prefix%25v1" {
+		t.Fatalf("ViewerBase(%%25) = %q, want escaped form", vb)
+	}
+}
+
+func containsDoublePercent(s string) bool {
+	for i := 0; i+2 < len(s); i++ {
+		if s[i] == '%' && s[i+1] == '2' && s[i+2] == '5' {
+			return true
+		}
+	}
+	return false
+}

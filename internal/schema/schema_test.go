@@ -62,3 +62,27 @@ func TestCompileHintOnly(t *testing.T) {
 		t.Fatalf("hint-only Validate should be no-op, got %v", err)
 	}
 }
+
+func TestDraft202012ExtendedKeywords(t *testing.T) {
+	raw := json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"payload": {"type": "string", "contentEncoding": "base64", "contentMediaType": "application/json", "contentSchema": {"type": "object"}},
+			"flag": {"type": "boolean"}
+		},
+		"dependentSchemas": {
+			"flag": {"properties": {"detail": {"type": "string"}}, "required": ["detail"]}
+		},
+		"unevaluatedProperties": false
+	}`)
+	cs, err := Compile(raw)
+	if err != nil {
+		t.Fatalf("Compile extended Draft 2020-12 schema failed: %v", err)
+	}
+	if err := cs.Validate(map[string]any{"flag": true, "detail": "ok"}); err != nil {
+		t.Fatalf("expected valid dependentSchemas object to pass, got %v", err)
+	}
+	if err := cs.Validate(map[string]any{"flag": true}); err == nil {
+		t.Fatalf("expected missing dependentSchemas required field to fail")
+	}
+}

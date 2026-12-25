@@ -2,8 +2,10 @@ package redact
 
 import (
 	"encoding/base64"
+	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -36,4 +38,26 @@ func TestRedactorVariants(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRedactorConcurrentAddAndScrub(t *testing.T) {
+	r := New("initial-secret-token")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				r.AddValues(fmt.Sprintf("secret-%d-%d", id, j))
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 40; j++ {
+				_ = r.ScrubString("token=initial-secret-token other=secret-1-1")
+				_ = r.ScrubBytes([]byte("token=initial-secret-token"))
+			}
+		}()
+	}
+	wg.Wait()
 }

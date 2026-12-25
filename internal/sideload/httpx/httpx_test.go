@@ -3,8 +3,10 @@ package httpx
 import (
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -151,5 +153,85 @@ func TestDNSRebindingAndSecretRedaction(t *testing.T) {
 	_, err = c.Do(reqCtx, context.Background(), Request{Method: "GET", EndpointPath: "/status"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestDeflateZlibAndGzipBoundaryAndBodyReadCancel(t *testing.T) {
+	stallCh := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/deflate":
+			w.Header().Set("Content-Encoding", "deflate")
+			zw := zlib.NewWriter(w)
+			_, _ = zw.Write([]byte("zlib-ok"))
+			_ = zw.Close()
+		case "/api/gzip-exact":
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			// 32-byte random-ish payload with gzip framing overhead > 32 bytes
+			_, _ = gz.Write([]byte("0123456789abcdef0123456789abcdef"))
+			_ = gz.Close()
+		case "/api/redirect-userinfo":
+			w.Header().Set("Location", "http://user:pass@"+r.Host+"/api/ok")
+			w.WriteHeader(http.StatusFound)
+		case "/api/stall-body":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("head"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-stallCh
+		default:
+			_, _ = w.Write([]byte("ok"))
+		}
+	}))
+	defer func() {
+		close(stallCh)
+		srv.Close()
+	}()
+
+	c, err := NewClient(ClientConfig{
+		BaseURL:          srv.URL + "/api",
+		Timeout:          2 * time.Second,
+		MaxResponseBytes: 32,
+		AllowRedirects:   true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient error = %v", err)
+	}
+
+	// RFC 9110 zlib deflate succeeds
+	resp, err := c.Do(context.Background(), context.Background(), Request{Method: "GET", EndpointPath: "/deflate"})
+	if err != nil || string(resp.Body) != "zlib-ok" {
+		t.Fatalf("deflate zlib = (%q, %v)", string(resp.Body), err)
+	}
+
+	// Exact maxBytes decompressed payload succeeds even though compressed framing exceeds 32 bytes
+	resp, err = c.Do(context.Background(), context.Background(), Request{Method: "GET", EndpointPath: "/gzip-exact"})
+	if err != nil || len(resp.Body) != 32 {
+		t.Fatalf("gzip exact boundary = (%d bytes, %v)", len(resp.Body), err)
+	}
+
+	// Redirect with userinfo must be rejected
+	if _, err := c.Do(context.Background(), context.Background(), Request{Method: "GET", EndpointPath: "/redirect-userinfo"}); err == nil {
+		t.Fatalf("expected userinfo redirect blocked")
+	} else if code, _ := errcode.CodeOf(err); code != errcode.RedirectBlocked {
+		t.Fatalf("got code %q, want %q", code, errcode.RedirectBlocked)
+	}
+
+	// Shutdown cancellation during body read must return server_shutting_down
+	modCtx, modCancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		modCancel()
+	}()
+	_, err = c.Do(context.Background(), modCtx, Request{Method: "GET", EndpointPath: "/stall-body"})
+	if code, _ := errcode.CodeOf(err); code != errcode.ServerShuttingDown {
+		t.Fatalf("body-read shutdown got code %q (err=%v), want %q", code, err, errcode.ServerShuttingDown)
+	}
+
+	// net.Error timeout classification
+	if !isTimeoutErr(&net.DNSError{IsTimeout: true}, nil) {
+		t.Fatalf("expected net.Error timeout to be classified as timeout")
 	}
 }

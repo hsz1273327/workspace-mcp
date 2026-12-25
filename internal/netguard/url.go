@@ -167,11 +167,14 @@ func ViewerBase(raw string) (string, error) {
 	if u.Scheme == "http" && !IsLoopbackHost(u.Hostname()) {
 		return "", fmt.Errorf("netguard: http viewer base is only permitted for loopback hosts, got %q", u.Hostname())
 	}
+	if hasControlOrSpace(u.Path) {
+		return "", fmt.Errorf("netguard: viewer base path contains forbidden control character or whitespace")
+	}
 	if err := validatePathNoTraversal(u.EscapedPath()); err != nil {
 		return "", fmt.Errorf("netguard: invalid viewer base path: %w", err)
 	}
 	origin := formatOrigin(u)
-	cleanPath := strings.TrimRight(u.Path, "/")
+	cleanPath := strings.TrimRight(u.EscapedPath(), "/")
 	if cleanPath == "" || cleanPath == "/" {
 		return origin, nil
 	}
@@ -247,7 +250,9 @@ func expandPathParams(tmpl string, params map[string]string) (string, error) {
 		if err := ValidatePathParam(val); err != nil {
 			return "", fmt.Errorf("netguard: invalid path parameter %q: %w", key, err)
 		}
-		b.WriteString(url.PathEscape(val))
+		//Why: Insert decoded val directly so url.URL.String()/EscapedPath() escapes
+		// exactly once instead of double-encoding '%' into '%25'.
+		b.WriteString(val)
 		i += end + 2
 	}
 	return b.String(), nil

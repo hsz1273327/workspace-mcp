@@ -1,6 +1,8 @@
 package publish
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -34,15 +36,22 @@ type PublishedArtifact struct {
 
 type stagedItem struct {
 	spec       ArtifactSpec
-	stagedPath string
-	finalPath  string
+	dirRoot    *os.Root
+	stagedName string
+	finalName  string
 	sizeBytes  int64
 }
 
-// StageAndPublish copies items onto the destination filesystem (handling
-// cross-device staging), checks metadata conflicts before moving, atomically
-// publishes without overwrite via safefs.RenameNoOverwrite, and rolls back
-// already-moved files on mid-batch failure.
+type movedItem struct {
+	dirRoot   *os.Root
+	finalName string
+	relPath   string
+}
+
+// StageAndPublish copies items onto the destination filesystem using fd-pinned
+// os.Root directories (eliminating symlink-swap TOCTOU), rejects symlink/non-regular
+// sources, checks conflicts before moving, atomically publishes without overwrite,
+// and rolls back already-moved files on mid-batch failure.
 func StageAndPublish(destRoot string, items []ArtifactSpec, limits Limits) ([]PublishedArtifact, func() error, error) {
 	canonicalRoot, err := safefs.CanonicalDirRoot(destRoot)
 	if err != nil {
@@ -59,46 +68,64 @@ func StageAndPublish(destRoot string, items []ArtifactSpec, limits Limits) ([]Pu
 	if err != nil {
 		return nil, nil, err
 	}
-	cleanupStaged := func() {
+	cleanupStagedAndRoots := func(closeRoots bool) {
 		for _, item := range staged {
-			_ = os.Remove(item.stagedPath)
+			_ = item.dirRoot.Remove(item.stagedName)
+			if closeRoots {
+				_ = item.dirRoot.Close()
+			}
 		}
 	}
 
-	// Pre-publish metadata conflict check before moving any file to its final name.
+	// Pre-publish metadata conflict check inside pinned roots before any rename.
 	for _, item := range staged {
-		if _, statErr := os.Lstat(item.finalPath); statErr == nil {
-			cleanupStaged()
+		if _, statErr := item.dirRoot.Lstat(item.finalName); statErr == nil {
+			cleanupStagedAndRoots(true)
 			return nil, nil, errcode.Newf(errcode.PublishConflict, "destination artifact %q already exists", item.spec.RelPath)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			cleanupStaged()
+			cleanupStagedAndRoots(true)
 			return nil, nil, errcode.Wrap(errcode.ExecFailed, "failed checking destination path", statErr)
 		}
 	}
 
-	moved := make([]string, 0, len(staged))
+	moved := make([]movedItem, 0, len(staged))
 	out := make([]PublishedArtifact, 0, len(staged))
 	for _, item := range staged {
-		if err := safefs.RenameNoOverwrite(item.stagedPath, item.finalPath); err != nil {
-			rollbackErr := removePaths(moved)
-			cleanupStaged()
+		if err := safefs.RenameNoOverwriteInRoot(item.dirRoot, item.stagedName, item.finalName); err != nil {
+			rollbackErr := removeMoved(moved)
+			cleanupStagedAndRoots(true)
 			if errors.Is(err, safefs.ErrAlreadyExists) {
 				if rollbackErr != nil {
-					return nil, nil, errcode.Wrap(errcode.PublishConflict, fmt.Sprintf("destination %q already exists (rollback warning: %v)", item.spec.RelPath, rollbackErr), err)
+					return nil, nil, errcode.Wrap(errcode.PublishConflict, fmt.Sprintf("destination %q already exists (rollback failed: %v)", item.spec.RelPath, rollbackErr), err)
 				}
 				return nil, nil, errcode.Newf(errcode.PublishConflict, "destination artifact %q already exists", item.spec.RelPath)
 			}
+			if rollbackErr != nil {
+				return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("failed atomic artifact publish (rollback failed: %v)", rollbackErr), err)
+			}
 			return nil, nil, errcode.Wrap(errcode.ExecFailed, "failed atomic artifact publish", err)
 		}
-		moved = append(moved, item.finalPath)
+		moved = append(moved, movedItem{
+			dirRoot:   item.dirRoot,
+			finalName: item.finalName,
+			relPath:   item.spec.RelPath,
+		})
 		out = append(out, PublishedArtifact{
 			Path:      item.spec.RelPath,
 			MIME:      item.spec.MIME,
 			SizeBytes: item.sizeBytes,
 		})
 	}
+	// Close pinned roots after successful publish; rollback re-opens via canonicalRoot.
+	for _, item := range staged {
+		_ = item.dirRoot.Close()
+	}
+	publishedRels := make([]string, len(out))
+	for i, a := range out {
+		publishedRels[i] = a.Path
+	}
 	rollback := func() error {
-		return removePaths(moved)
+		return rollbackByRelPaths(canonicalRoot, publishedRels)
 	}
 	return out, rollback, nil
 }
@@ -109,7 +136,8 @@ func stageAll(canonicalRoot string, items []ArtifactSpec, limits Limits) ([]stag
 	var totalBytes int64
 	cleanup := func() {
 		for _, s := range staged {
-			_ = os.Remove(s.stagedPath)
+			_ = s.dirRoot.Remove(s.stagedName)
+			_ = s.dirRoot.Close()
 		}
 	}
 
@@ -130,45 +158,47 @@ func stageAll(canonicalRoot string, items []ArtifactSpec, limits Limits) ([]stag
 		if len(segs) > 1 {
 			parentRel = filepath.Join(segs[:len(segs)-1]...)
 		}
-		targetDir, err := safefs.EnsureDirNoSymlink(canonicalRoot, parentRel)
+		dirRoot, _, err := safefs.OpenPinnedDir(canonicalRoot, parentRel)
 		if err != nil {
 			cleanup()
 			return nil, errcode.Wrap(errcode.InvalidArtifact, "failed preparing target directory", err)
 		}
 
-		stagedPath, n, err := copyToStagedTemp(item.SourcePath, targetDir, limits.MaxArtifactBytes)
+		stagedName, n, err := copyToStagedInRoot(item.SourcePath, dirRoot, limits.MaxArtifactBytes)
 		if err != nil {
+			_ = dirRoot.Close()
 			cleanup()
 			return nil, err
 		}
 		totalBytes += n
 		if limits.MaxTotalBytes > 0 && totalBytes > limits.MaxTotalBytes {
-			_ = os.Remove(stagedPath)
+			_ = dirRoot.Remove(stagedName)
+			_ = dirRoot.Close()
 			cleanup()
 			return nil, errcode.Newf(errcode.InvalidArtifact, "total artifact size %d exceeds limit %d", totalBytes, limits.MaxTotalBytes)
 		}
 		staged = append(staged, stagedItem{
 			spec:       ArtifactSpec{SourcePath: item.SourcePath, RelPath: cleanRel, MIME: item.MIME},
-			stagedPath: stagedPath,
-			finalPath:  filepath.Join(targetDir, segs[len(segs)-1]),
+			dirRoot:    dirRoot,
+			stagedName: stagedName,
+			finalName:  segs[len(segs)-1],
 			sizeBytes:  n,
 		})
 	}
 	return staged, nil
 }
 
-func copyToStagedTemp(srcPath, targetDir string, maxBytes int64) (string, int64, error) {
-	src, err := os.Open(srcPath)
+func copyToStagedInRoot(srcPath string, dirRoot *os.Root, maxBytes int64) (string, int64, error) {
+	src, _, err := safefs.OpenRegularNoFollow(srcPath)
 	if err != nil {
-		return "", 0, errcode.Wrap(errcode.InvalidArtifact, "failed opening source artifact", err)
+		return "", 0, errcode.Wrap(errcode.InvalidArtifact, "source artifact must be a regular non-symlink file", err)
 	}
 	defer func() { _ = src.Close() }()
 
-	tmp, err := os.CreateTemp(targetDir, ".workspace-mcp-stage-*")
+	tmpName, tmp, err := createStagedFileInRoot(dirRoot)
 	if err != nil {
 		return "", 0, errcode.Wrap(errcode.ExecFailed, "failed creating staging file", err)
 	}
-	tmpPath := tmp.Name()
 	var r io.Reader = src
 	if maxBytes > 0 {
 		r = io.LimitReader(src, maxBytes+1)
@@ -176,32 +206,103 @@ func copyToStagedTemp(srcPath, targetDir string, maxBytes int64) (string, int64,
 	n, copyErr := io.Copy(tmp, r)
 	if copyErr != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+		_ = dirRoot.Remove(tmpName)
 		return "", 0, errcode.Wrap(errcode.ExecFailed, "failed staging artifact", copyErr)
 	}
 	if maxBytes > 0 && n > maxBytes {
 		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+		_ = dirRoot.Remove(tmpName)
 		return "", 0, errcode.Newf(errcode.InvalidArtifact, "artifact size exceeds limit of %d bytes", maxBytes)
+	}
+	//Why: Match workspace outbox export permissions (0644) via fd-based Chmod so
+	// external OS consumers can read published artifacts without TOCTOU races.
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = dirRoot.Remove(tmpName)
+		return "", 0, errcode.Wrap(errcode.ExecFailed, "failed setting staged artifact mode", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+		_ = dirRoot.Remove(tmpName)
 		return "", 0, errcode.Wrap(errcode.ExecFailed, "failed syncing staged artifact", err)
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+		_ = dirRoot.Remove(tmpName)
 		return "", 0, errcode.Wrap(errcode.ExecFailed, "failed closing staged artifact", err)
 	}
-	return tmpPath, n, nil
+	return tmpName, n, nil
 }
 
-func removePaths(paths []string) error {
-	var firstErr error
-	for i := len(paths) - 1; i >= 0; i-- {
-		if err := os.Remove(paths[i]); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-			firstErr = err
+func createStagedFileInRoot(dirRoot *os.Root) (string, *os.File, error) {
+	var rnd [8]byte
+	for attempt := 0; attempt < 8; attempt++ {
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", nil, err
+		}
+		name := ".workspace-mcp-stage-" + hex.EncodeToString(rnd[:])
+		f, err := dirRoot.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			return name, f, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", nil, err
 		}
 	}
-	return firstErr
+	return "", nil, fmt.Errorf("exhausted staging filename attempts")
+}
+
+func removeMoved(moved []movedItem) error {
+	var residual []string
+	var firstErr error
+	for i := len(moved) - 1; i >= 0; i-- {
+		if err := moved[i].dirRoot.Remove(moved[i].finalName); err != nil && !errors.Is(err, os.ErrNotExist) {
+			residual = append(residual, moved[i].relPath)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if firstErr != nil {
+		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
+	}
+	return nil
+}
+
+func rollbackByRelPaths(canonicalRoot string, relPaths []string) error {
+	var residual []string
+	var firstErr error
+	for i := len(relPaths) - 1; i >= 0; i-- {
+		segs, err := safefs.ParseSafeRelSegments(relPaths[i], true)
+		if err != nil {
+			residual = append(residual, relPaths[i])
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		parentRel := ""
+		if len(segs) > 1 {
+			parentRel = filepath.Join(segs[:len(segs)-1]...)
+		}
+		dirRoot, _, err := safefs.OpenPinnedDir(canonicalRoot, parentRel)
+		if err != nil {
+			residual = append(residual, relPaths[i])
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		remErr := dirRoot.Remove(segs[len(segs)-1])
+		_ = dirRoot.Close()
+		if remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+			residual = append(residual, relPaths[i])
+			if firstErr == nil {
+				firstErr = remErr
+			}
+		}
+	}
+	if firstErr != nil {
+		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
+	}
+	return nil
 }
