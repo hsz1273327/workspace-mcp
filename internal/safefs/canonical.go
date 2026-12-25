@@ -101,8 +101,13 @@ func ParseSafeRelSegmentsForOS(rel string, denyGit bool, goos string) ([]string,
 		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
 			return nil, fmt.Errorf("safefs: ambiguous trailing dot or space in segment %q", seg)
 		}
-		if goos == "windows" && strings.ContainsRune(seg, ':') {
-			return nil, fmt.Errorf("safefs: colon is not permitted in Windows path segment %q", seg)
+		if goos == "windows" {
+			if strings.ContainsRune(seg, ':') {
+				return nil, fmt.Errorf("safefs: colon is not permitted in Windows path segment %q", seg)
+			}
+			if isWindowsReservedDeviceName(seg) {
+				return nil, fmt.Errorf("safefs: reserved Windows device name in path segment %q", seg)
+			}
 		}
 	}
 	return segs, nil
@@ -110,4 +115,23 @@ func ParseSafeRelSegmentsForOS(rel string, denyGit bool, goos string) ([]string,
 
 func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// isWindowsReservedDeviceName reports whether seg's stem before the first '.'
+// (ignoring trailing spaces/dots) matches a reserved Windows DOS device name
+// (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9).
+func isWindowsReservedDeviceName(seg string) bool {
+	base := seg
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	base = strings.ToUpper(strings.TrimRight(base, ". "))
+	switch base {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }

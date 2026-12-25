@@ -118,3 +118,32 @@ func TestRedactorRFC3986AndEncodeURIComponent(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactorJSONUnicodeAndSlashEscapes(t *testing.T) {
+	r := New("sk/live-key", "秘密token")
+	cases := []struct {
+		name      string
+		input     string
+		forbidden string
+	}{
+		{"ascii_unicode_lower", `{"k":"\u0073\u006b/live-key"}`, "live-key"},
+		{"ascii_unicode_upper", `{"k":"\u0073\u006B\u002Flive-key"}`, "live-key"},
+		{"escaped_slash", `{"k":"sk\/live-key"}`, "live-key"},
+		{"non_ascii_ensure_ascii", `{"k":"\u79d8\u5bc6token"}`, "token"},
+		{"non_ascii_upper_hex", `{"k":"\u79D8\u5BC6token"}`, "token"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := r.ScrubString(tc.input)
+			if strings.Contains(got, tc.forbidden) {
+				t.Fatalf("JSON-escaped secret leaked in %q", got)
+			}
+			if !strings.Contains(got, Placeholder) {
+				t.Fatalf("expected placeholder in %q", got)
+			}
+			if gotB := string(r.ScrubBytes([]byte(tc.input))); gotB != got {
+				t.Fatalf("ScrubBytes mismatch: %q != %q", gotB, got)
+			}
+		})
+	}
+}

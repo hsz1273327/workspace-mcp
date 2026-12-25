@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Placeholder replaces scrubbed secret occurrences when it does not collide
@@ -28,6 +30,7 @@ var fallbackPlaceholders = []string{
 type Redactor struct {
 	mu       sync.RWMutex
 	variants []string
+	marker   string
 	replacer *strings.Replacer
 }
 
@@ -87,6 +90,7 @@ func (r *Redactor) AddValues(values ...string) {
 			oldnew = append(oldnew, v, marker)
 		}
 		r.variants = next
+		r.marker = marker
 		//Why: Single-pass strings.NewReplacer never re-scans replacement markers,
 		// preventing cascading rewrites or secret leakage through Placeholder.
 		r.replacer = strings.NewReplacer(oldnew...)
@@ -147,33 +151,35 @@ func expandVariants(secret string) []string {
 	return out
 }
 
-// ScrubString replaces all registered secret variants in s in a single pass.
+// ScrubString replaces all registered secret variants in s in a single pass,
+// plus a bounded JSON-escape decode-and-span-replace pass when backslashes exist.
 func (r *Redactor) ScrubString(s string) string {
 	if r == nil || s == "" {
 		return s
 	}
 	r.mu.RLock()
 	repl := r.replacer
+	variants := r.variants
+	marker := r.marker
 	r.mu.RUnlock()
 	if repl == nil {
 		return s
 	}
-	return repl.Replace(s)
+	out := repl.Replace(s)
+	if strings.ContainsRune(out, '\\') {
+		out = scrubJSONEscapedSpans(out, variants, marker)
+	}
+	return out
 }
 
-// ScrubBytes replaces all registered secret variants in b in a single pass.
+// ScrubBytes replaces all registered secret variants in b in a single pass,
+// including JSON-escaped forms (\uXXXX, surrogate pairs, \/).
 func (r *Redactor) ScrubBytes(b []byte) []byte {
 	if r == nil || len(b) == 0 {
 		return b
 	}
-	r.mu.RLock()
-	repl := r.replacer
-	r.mu.RUnlock()
-	if repl == nil {
-		return b
-	}
 	in := string(b)
-	out := repl.Replace(in)
+	out := r.ScrubString(in)
 	if out == in {
 		return b
 	}
@@ -259,4 +265,150 @@ func isRFC3986Unreserved(c byte) bool {
 		(c >= 'a' && c <= 'z') ||
 		(c >= '0' && c <= '9') ||
 		c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+// scrubJSONEscapedSpans decodes JSON string escapes (\uXXXX including UTF-16
+// surrogate pairs, \/, \", \\, \b/\f/\n/\r/\t) while tracking each decoded
+// byte's original [start, end) span in s, matches registered variants against
+// the decoded view, and replaces only the corresponding original spans in s.
+// Why: Upstreams and loggers using Python ensure_ascii=True, JS \uXXXX, or
+// escaped slashes (\/) produce combinatorial JSON escapes that static
+// json.Marshal variants cannot enumerate.
+func scrubJSONEscapedSpans(s string, variants []string, marker string) string {
+	decoded, origStart, origEnd, changed := decodeJSONEscapesWithSpans(s)
+	if !changed || len(decoded) == 0 {
+		return s
+	}
+	decodedStr := string(decoded)
+	type span struct{ start, end int }
+	var hits []span
+	for pos := 0; pos < len(decodedStr); {
+		matchedLen := 0
+		for _, v := range variants {
+			if v != "" && len(v) <= len(decodedStr)-pos && strings.HasPrefix(decodedStr[pos:], v) {
+				matchedLen = len(v)
+				break
+			}
+		}
+		if matchedLen > 0 {
+			hits = append(hits, span{
+				start: origStart[pos],
+				end:   origEnd[pos+matchedLen-1],
+			})
+			pos += matchedLen
+		} else {
+			pos++
+		}
+	}
+	if len(hits) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	cursor := 0
+	for _, h := range hits {
+		if h.start < cursor {
+			continue
+		}
+		b.WriteString(s[cursor:h.start])
+		b.WriteString(marker)
+		cursor = h.end
+	}
+	b.WriteString(s[cursor:])
+	return b.String()
+}
+
+func decodeJSONEscapesWithSpans(s string) ([]byte, []int, []int, bool) {
+	decoded := make([]byte, 0, len(s))
+	origStart := make([]int, 0, len(s))
+	origEnd := make([]int, 0, len(s))
+	changed := false
+	var rbuf [utf8.UTFMax]byte
+
+	appendSpan := func(p []byte, start, end int) {
+		for _, bt := range p {
+			decoded = append(decoded, bt)
+			origStart = append(origStart, start)
+			origEnd = append(origEnd, end)
+		}
+	}
+
+	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case '/', '"', '\\':
+				appendSpan([]byte{s[i+1]}, i, i+2)
+				i += 2
+				changed = true
+				continue
+			case 'b':
+				appendSpan([]byte{'\b'}, i, i+2)
+				i += 2
+				changed = true
+				continue
+			case 'f':
+				appendSpan([]byte{'\f'}, i, i+2)
+				i += 2
+				changed = true
+				continue
+			case 'n':
+				appendSpan([]byte{'\n'}, i, i+2)
+				i += 2
+				changed = true
+				continue
+			case 'r':
+				appendSpan([]byte{'\r'}, i, i+2)
+				i += 2
+				changed = true
+				continue
+			case 't':
+				appendSpan([]byte{'\t'}, i, i+2)
+				i += 2
+				changed = true
+				continue
+			case 'u':
+				if u1, ok := parseHex4(s, i+2); ok {
+					end := i + 6
+					r := rune(u1)
+					if utf16.IsSurrogate(r) && u1 >= 0xD800 && u1 <= 0xDBFF && i+12 <= len(s) && s[i+6] == '\\' && s[i+7] == 'u' {
+						if u2, ok2 := parseHex4(s, i+8); ok2 && u2 >= 0xDC00 && u2 <= 0xDFFF {
+							r = utf16.DecodeRune(rune(u1), rune(u2))
+							end = i + 12
+						}
+					}
+					n := utf8.EncodeRune(rbuf[:], r)
+					appendSpan(rbuf[:n], i, end)
+					i = end
+					changed = true
+					continue
+				}
+			}
+		}
+		appendSpan([]byte{s[i]}, i, i+1)
+		i++
+	}
+	return decoded, origStart, origEnd, changed
+}
+
+func parseHex4(s string, start int) (uint16, bool) {
+	if start+4 > len(s) {
+		return 0, false
+	}
+	var val uint16
+	for i := 0; i < 4; i++ {
+		c := s[start+i]
+		var nib uint16
+		switch {
+		case c >= '0' && c <= '9':
+			nib = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			nib = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			nib = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		val = (val << 4) | nib
+	}
+	return val, true
 }

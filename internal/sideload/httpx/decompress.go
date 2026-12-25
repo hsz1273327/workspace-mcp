@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"errors"
 	"io"
 	"math"
 	"strings"
@@ -83,6 +84,19 @@ func readDeflateBounded(body io.Reader, maxBytes int64) ([]byte, error) {
 		if code, ok := errcode.CodeOf(derr); ok && code == errcode.ResponseTooLarge {
 			return nil, derr
 		}
+		//Why: A zlib checksum or dictionary failure proves the stream carried a
+		// zlib wrapper with corrupted payload/trailer; falling back to raw DEFLATE
+		// could misparse corrupted bytes as a valid raw stream instead of failing closed.
+		if errors.Is(derr, zlib.ErrChecksum) || errors.Is(derr, zlib.ErrDictionary) ||
+			errors.Is(closeErr, zlib.ErrChecksum) || errors.Is(closeErr, zlib.ErrDictionary) {
+			failErr := derr
+			if failErr == nil {
+				failErr = closeErr
+			}
+			return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "invalid zlib response stream", failErr)
+		}
+	} else if errors.Is(zerr, zlib.ErrDictionary) {
+		return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "unsupported preset zlib dictionary", zerr)
 	}
 	fl := flate.NewReader(bytes.NewReader(compressed))
 	out, ferr := readDecompressedUpTo(fl, maxBytes)

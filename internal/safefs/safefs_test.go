@@ -133,3 +133,32 @@ func TestOpenPinnedDirRejectsSymlinkCanonicalRoot(t *testing.T) {
 		t.Fatalf("expected OpenPinnedDirTracked to reject symlinked canonicalRoot")
 	}
 }
+
+func TestParseSafeRelSegmentsForOSWindowsReservedDeviceNames(t *testing.T) {
+	rejected := []string{
+		"CON",
+		"prn",
+		"Aux.txt",
+		"nul.png",
+		"com1",
+		"COM9.tar.gz",
+		"lpt1.log",
+		"LPT9",
+		"nested/CON.txt",
+		"CON .txt",
+	}
+	for _, rel := range rejected {
+		if _, err := ParseSafeRelSegmentsForOS(rel, true, "windows"); err == nil {
+			t.Errorf("ParseSafeRelSegmentsForOS(%q, windows) succeeded, want error", rel)
+		}
+	}
+	for _, okRel := range []string{"CONSOLE.txt", "COM10.bin", "LPT0.txt", "nested/normal.png"} {
+		if _, err := ParseSafeRelSegmentsForOS(okRel, true, "windows"); err != nil {
+			t.Errorf("ParseSafeRelSegmentsForOS(%q, windows) unexpected error: %v", okRel, err)
+		}
+	}
+	// POSIX platforms do not reserve DOS device basenames.
+	if _, err := ParseSafeRelSegmentsForOS("CON.txt", true, "linux"); err != nil {
+		t.Errorf("ParseSafeRelSegmentsForOS(CON.txt, linux) unexpected error: %v", err)
+	}
+}

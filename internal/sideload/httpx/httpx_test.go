@@ -482,3 +482,18 @@ func TestDialerRejectsDNSResolvedSiteLocalAndTeredo(t *testing.T) {
 		}
 	}
 }
+
+func TestDeflateRejectsCorruptZlibAdler32WithoutRawFallback(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	_, _ = zw.Write([]byte("integrity-protected-zlib-payload"))
+	_ = zw.Close()
+	corrupt := append([]byte(nil), buf.Bytes()...)
+	// Flip the last byte of the 4-byte Adler-32 trailer.
+	corrupt[len(corrupt)-1] ^= 0xff
+
+	_, err := readBoundedResponse(bytes.NewReader(corrupt), "deflate", 1024)
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.UpstreamDecompressionFailed {
+		t.Fatalf("expected upstream_decompression_failed for bad zlib Adler-32, got %v", err)
+	}
+}
