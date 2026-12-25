@@ -201,11 +201,16 @@ func OpenPinnedSubdirTrackedInfo(baseRoot *os.Root, relDir string) (*os.Root, []
 				fi, statErr = cur.Lstat(seg)
 				if statErr != nil {
 					//Why: If post-mkdir Lstat fails before we have an os.FileInfo to track,
-					// attempt best-effort removal of the empty directory we just created.
+					// attempt best-effort removal of the empty directory we just created
+					// and surface any removal failure so callers know a residual dir remains.
+					var rmErr error
 					if made {
-						_ = cur.Remove(seg)
+						rmErr = cur.Remove(seg)
 					}
 					_ = cur.Close()
+					if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						return nil, created, fmt.Errorf("safefs: lstat %q: %w (residual created dir cleanup failed: %v)", seg, statErr, rmErr)
+					}
 					return nil, created, fmt.Errorf("safefs: lstat %q: %w", seg, statErr)
 				}
 			} else {

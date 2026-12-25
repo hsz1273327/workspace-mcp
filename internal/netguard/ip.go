@@ -8,27 +8,32 @@ import (
 
 var (
 	blockedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),         // "This" network / unspecified
-		netip.MustParsePrefix("100.64.0.0/10"),     // Shared address space / CGNAT (includes Alibaba 100.100.100.200)
-		netip.MustParsePrefix("168.63.129.16/32"),  // Azure WireServer / host-service endpoint
-		netip.MustParsePrefix("169.254.0.0/16"),    // IPv4 link-local & AWS/GCP/Azure metadata
-		netip.MustParsePrefix("192.0.0.0/24"),      // IETF protocol assignments
-		netip.MustParsePrefix("192.0.2.0/24"),      // TEST-NET-1
-		netip.MustParsePrefix("198.18.0.0/15"),     // Benchmarking
-		netip.MustParsePrefix("198.51.100.0/24"),   // TEST-NET-2
-		netip.MustParsePrefix("203.0.113.0/24"),    // TEST-NET-3
-		netip.MustParsePrefix("224.0.0.0/4"),       // Multicast
-		netip.MustParsePrefix("240.0.0.0/4"),       // Reserved / broadcast
-		netip.MustParsePrefix("::/128"),            // Unspecified IPv6
-		netip.MustParsePrefix("100::/64"),          // Discard-Only
-		netip.MustParsePrefix("2001:db8::/32"),     // Documentation
-		netip.MustParsePrefix("2001::/32"),         // Teredo IPv6 tunneling (embeds IPv4)
-		netip.MustParsePrefix("fe80::/10"),         // IPv6 link-local
-		netip.MustParsePrefix("fec0::/10"),         // Deprecated IPv6 site-local
-		netip.MustParsePrefix("ff00::/8"),          // IPv6 multicast
-		netip.MustParsePrefix("fd00:ec2::254/128"), // AWS IPv6 IMDS
-		netip.MustParsePrefix("fd20:ce::254/128"),  // GCP IPv6 metadata
-		netip.MustParsePrefix("64:ff9b:1::/48"),    // RFC 8215 local-use NAT64
+		netip.MustParsePrefix("0.0.0.0/8"),        // "This" network / unspecified
+		netip.MustParsePrefix("100.64.0.0/10"),    // Shared address space / CGNAT (includes Alibaba 100.100.100.200)
+		netip.MustParsePrefix("168.63.129.16/32"), // Azure WireServer / host-service endpoint
+		netip.MustParsePrefix("169.254.0.0/16"),   // IPv4 link-local & AWS/GCP/Azure metadata
+		netip.MustParsePrefix("192.0.0.0/24"),     // IETF protocol assignments
+		netip.MustParsePrefix("192.0.2.0/24"),     // TEST-NET-1
+		netip.MustParsePrefix("198.18.0.0/15"),    // Benchmarking
+		netip.MustParsePrefix("198.51.100.0/24"),  // TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),   // TEST-NET-3
+		netip.MustParsePrefix("224.0.0.0/4"),      // Multicast
+		netip.MustParsePrefix("240.0.0.0/4"),      // Reserved / broadcast
+		netip.MustParsePrefix("::/128"),           // Unspecified IPv6
+		netip.MustParsePrefix("100::/64"),         // Discard-Only
+		netip.MustParsePrefix("2001:2::/48"),      // IPv6 Benchmarking (RFC 5180)
+		netip.MustParsePrefix("2001:10::/28"),     // ORCHID (RFC 4843, deprecated)
+		netip.MustParsePrefix("2001:20::/28"),     // ORCHIDv2 (RFC 7343)
+		netip.MustParsePrefix("2001:db8::/32"),    // Documentation
+		netip.MustParsePrefix("2001::/32"),        // Teredo IPv6 tunneling (embeds IPv4)
+		netip.MustParsePrefix("3fff::/20"),        // IPv6 Documentation (RFC 9637)
+		netip.MustParsePrefix("5f00::/16"),        // SRv6 SIDs (RFC 9602)
+		netip.MustParsePrefix("fe80::/10"),        // IPv6 link-local
+		netip.MustParsePrefix("fec0::/10"),        // Deprecated IPv6 site-local
+		netip.MustParsePrefix("ff00::/8"),         // IPv6 multicast
+		netip.MustParsePrefix("fd00:ec2::/64"),    // AWS IPv6 IMDS & ECS task metadata (e.g. fd00:ec2::254, fd00:ec2::23)
+		netip.MustParsePrefix("fd20:ce::/64"),     // GCP IPv6 metadata range
+		netip.MustParsePrefix("64:ff9b:1::/48"),   // RFC 8215 local-use NAT64
 	}
 	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
 	ipv4TranslatedPrefix = netip.MustParsePrefix("::ffff:0:0:0/96")

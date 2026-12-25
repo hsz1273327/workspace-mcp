@@ -535,3 +535,57 @@ func TestCleanupAndRollbackReportResidualDirectoryErrors(t *testing.T) {
 		t.Fatalf("expected rollback to report residual directory 'sub', got %v", rbErr)
 	}
 }
+
+func TestConcurrentStageAndCleanupSharedSubdir(t *testing.T) {
+	dest := t.TempDir()
+	srcDir := t.TempDir()
+	srcA := filepath.Join(srcDir, "a.bin")
+	srcB := filepath.Join(srcDir, "b.bin")
+	if err := os.WriteFile(srcA, []byte("payload-a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcB, []byte("payload-b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subcase 1: Batch A creates shared/sub, Batch B stages into shared/sub,
+	// Batch A cleans up (must succeed without unlinking or false ENOTEMPTY),
+	// then Batch B publishes cleanly.
+	batchA, err := Stage(dest, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcA, RelPath: "shared/sub/a.bin", MIME: "application/octet-stream"}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage A: %v", err)
+	}
+	batchB, err := Stage(dest, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcB, RelPath: "shared/sub/b.bin", MIME: "application/octet-stream"}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage B: %v", err)
+	}
+	if err := batchA.Cleanup(); err != nil {
+		t.Fatalf("Cleanup A should defer shared dir without error, got: %v", err)
+	}
+	published, _, err := PublishStaged(batchB)
+	if err != nil {
+		t.Fatalf("PublishStaged B after A cleanup: %v", err)
+	}
+	if len(published) != 1 || published[0].Path != "shared/sub/b.bin" {
+		t.Fatalf("unexpected published: %+v", published)
+	}
+
+	// Subcase 2: Both batches fail; deferred dir created by A is pruned when B cleans up.
+	batchC, err := Stage(dest, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcA, RelPath: "orphan/deep/c.bin", MIME: "application/octet-stream"}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage C: %v", err)
+	}
+	batchD, err := Stage(dest, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcB, RelPath: "orphan/deep/d.bin", MIME: "application/octet-stream"}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage D: %v", err)
+	}
+	if err := batchC.Cleanup(); err != nil {
+		t.Fatalf("Cleanup C: %v", err)
+	}
+	if err := batchD.Cleanup(); err != nil {
+		t.Fatalf("Cleanup D: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "orphan")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected deferred orphan dir to be pruned after last batch cleanup, statErr=%v", statErr)
+	}
+}

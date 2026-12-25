@@ -272,7 +272,20 @@ func (c *Client) prepareHeaders(req Request) (http.Header, *redact.Redactor, err
 }
 
 func (c *Client) buildHTTPClient() *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		//Why: Guard against callers or tests replacing http.DefaultTransport with
+		// a custom RoundTripper so buildHTTPClient never panics on type assertion.
+		tr = &http.Transport{
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
 	//Why: Proxy must be nil so corporate/env proxies cannot bypass per-hop SSRF IP locks.
 	tr.Proxy = nil
 	tr.DisableCompression = true
@@ -343,7 +356,7 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if !c.allowRedirects {
 		return errRedirectBlocked
 	}
-	if len(via) >= maxRedirectHops {
+	if len(via) > maxRedirectHops {
 		return fmt.Errorf("%w: exceeded maximum %d redirects", errRedirectBlocked, maxRedirectHops)
 	}
 	prev := via[len(via)-1].URL

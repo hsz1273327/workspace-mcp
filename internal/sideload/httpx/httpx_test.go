@@ -579,3 +579,85 @@ func TestSameOriginLeadingZeroAndTrailingColonPorts(t *testing.T) {
 		t.Fatalf("expected trailing-colon empty port redirect host to be rejected")
 	}
 }
+
+type testRoundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRawDeflateStartingWithFDICTStyleZlibHeaderBytes(t *testing.T) {
+	// Build a valid raw RFC 1951 deflate stream whose first two bytes are 0x78 0xbb:
+	// - 0x78: BFINAL=0, BTYPE=00 (stored block; upper 5 bits ignored by flate)
+	// - 0xbb, 0x00: LEN = 187 (little-endian), NLEN = 0xff44 (^187)
+	// - (0x78*256 + 0xbb) % 31 == 0 with FDICT bit (0x20) set -> zlib.NewReader returns zlib.ErrDictionary
+	payload := bytes.Repeat([]byte("A"), 187)
+	var raw bytes.Buffer
+	raw.Write([]byte{0x78, 0xbb, 0x00, 0x44, 0xff})
+	raw.Write(payload)
+	raw.Write([]byte{0x01, 0x00, 0x00, 0xff, 0xff}) // final empty stored block
+
+	got, err := readDeflateBounded(bytes.NewReader(raw.Bytes()), 1024)
+	if err != nil {
+		t.Fatalf("expected raw deflate with FDICT-like prefix to decode, got: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("decoded payload mismatch: got %d bytes", len(got))
+	}
+
+	// Genuine preset-dictionary zlib stream (not valid raw deflate) still fails closed.
+	_, err = readDeflateBounded(bytes.NewReader([]byte{0x78, 0xbb, 0x01, 0x02, 0x03, 0x04}), 1024)
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.UpstreamDecompressionFailed {
+		t.Fatalf("expected UpstreamDecompressionFailed for preset dict zlib, got: %v", err)
+	}
+}
+
+func TestBuildHTTPClientNonTransportDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	http.DefaultTransport = testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("unused")
+	})
+	defer func() { http.DefaultTransport = orig }()
+
+	cli, err := NewClient(ClientConfig{BaseURL: "https://example.com"})
+	if err != nil {
+		t.Fatalf("NewClient with custom http.DefaultTransport failed: %v", err)
+	}
+	if cli.httpClient == nil || cli.httpClient.Transport == nil {
+		t.Fatalf("expected non-nil httpClient and Transport")
+	}
+}
+
+func TestCheckRedirectMaxHopsBoundary(t *testing.T) {
+	var hops int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var step int
+		_, _ = fmt.Sscanf(r.URL.Path, "/hop/%d", &step)
+		if step < hops {
+			http.Redirect(w, r, fmt.Sprintf("/hop/%d", step+1), http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	cli, err := NewClient(ClientConfig{BaseURL: srv.URL, AllowRedirects: true})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Exactly maxRedirectHops (5) redirects must succeed.
+	hops = maxRedirectHops
+	resp, err := cli.Do(context.Background(), context.Background(), Request{Method: http.MethodGet, EndpointPath: "/hop/0"})
+	if err != nil {
+		t.Fatalf("expected %d redirects to succeed, got: %v", maxRedirectHops, err)
+	}
+	if string(resp.Body) != "ok" {
+		t.Fatalf("unexpected body: %q", string(resp.Body))
+	}
+
+	// maxRedirectHops + 1 (6) redirects must fail.
+	hops = maxRedirectHops + 1
+	if _, err := cli.Do(context.Background(), context.Background(), Request{Method: http.MethodGet, EndpointPath: "/hop/0"}); err == nil {
+		t.Fatalf("expected %d redirects to be rejected", maxRedirectHops+1)
+	}
+}

@@ -402,3 +402,43 @@ func TestTrailingColonEmptyPortRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestIPv6CloudMetadataAndReservedRanges(t *testing.T) {
+	blocked := []string{
+		"fd00:ec2::23",  // AWS ECS IPv6 task metadata
+		"fd00:ec2::254", // AWS IPv6 IMDS
+		"fd00:ec2::1",
+		"fd20:ce::254", // GCP IPv6 metadata
+		"fd20:ce::1",
+		"2001:2::1",  // RFC 5180 Benchmarking
+		"2001:10::1", // RFC 4843 ORCHID
+		"2001:20::1", // RFC 7343 ORCHIDv2
+		"3fff::1",    // RFC 9637 Documentation
+		"5f00::1",    // RFC 9602 SRv6 SIDs
+	}
+	for _, raw := range blocked {
+		ip := netip.MustParseAddr(raw)
+		if !IsBlockedIP(ip) {
+			t.Fatalf("expected IsBlockedIP(%s)=true", raw)
+		}
+		if IsPrivateOrLoopbackIP(ip) {
+			t.Fatalf("expected IsPrivateOrLoopbackIP(%s)=false", raw)
+		}
+	}
+	for _, rawURL := range []string{
+		"http://[fd00:ec2::23]/v4",
+		"https://[fd00:ec2::23]/v4",
+		"http://[fd20:ce::1]/computeMetadata/v1/",
+		"https://[3fff::1]/api",
+		"https://[5f00::1]/api",
+	} {
+		if _, err := ValidateSideloadBaseURL(rawURL, true); err == nil {
+			t.Fatalf("expected ValidateBaseURL(%q) to fail", rawURL)
+		}
+	}
+	// Non-metadata ULA remains allowed as private IP.
+	ula := netip.MustParseAddr("fd00:1234::1")
+	if IsBlockedIP(ula) || !IsPrivateOrLoopbackIP(ula) {
+		t.Fatalf("expected non-metadata ULA %s to be private and unblocked", ula)
+	}
+}

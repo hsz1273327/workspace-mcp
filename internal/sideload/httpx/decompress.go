@@ -75,7 +75,8 @@ func readDeflateBounded(body io.Reader, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if zr, zerr := zlib.NewReader(bytes.NewReader(compressed)); zerr == nil {
+	zr, zerr := zlib.NewReader(bytes.NewReader(compressed))
+	if zerr == nil {
 		out, derr := readDecompressedUpTo(zr, maxBytes)
 		closeErr := zr.Close()
 		if derr == nil && closeErr == nil {
@@ -95,13 +96,17 @@ func readDeflateBounded(body io.Reader, maxBytes int64) ([]byte, error) {
 			}
 			return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "invalid zlib response stream", failErr)
 		}
-	} else if errors.Is(zerr, zlib.ErrDictionary) {
-		return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "unsupported preset zlib dictionary", zerr)
 	}
+	//Why: Raw RFC 1951 deflate streams can start with two bytes that satisfy
+	// the RFC 1950 header checksum with FDICT set (producing zlib.ErrDictionary);
+	// always try raw flate fallback before failing on header-stage zlib errors.
 	fl := flate.NewReader(bytes.NewReader(compressed))
 	out, ferr := readDecompressedUpTo(fl, maxBytes)
 	closeErr := fl.Close()
 	if ferr != nil {
+		if code, ok := errcode.CodeOf(ferr); (!ok || code != errcode.ResponseTooLarge) && errors.Is(zerr, zlib.ErrDictionary) {
+			return nil, errcode.Wrap(errcode.UpstreamDecompressionFailed, "unsupported preset zlib dictionary", zerr)
+		}
 		return nil, ferr
 	}
 	if closeErr != nil {
