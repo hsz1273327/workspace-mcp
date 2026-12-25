@@ -145,15 +145,15 @@ func descendPinnedDir(cur *os.Root, seg string) (*os.Root, error) {
 	return next, nil
 }
 
-// OpenPinnedSubdirTracked traverses or creates relDir directly inside an already
-// pinned baseRoot using inode-verified handles, returning the pinned subdirectory
 // CreatedDir records a directory created by OpenPinnedSubdirTrackedInfo along
-// with its creation-time FileInfo identity for TOCTOU-safe cleanup/rollback.
+// with its creation-time FileInfo identity for inode-verified cleanup/rollback.
 type CreatedDir struct {
 	Rel  string
 	Info os.FileInfo
 }
 
+// OpenPinnedSubdirTracked traverses or creates relDir directly inside an already
+// pinned baseRoot using inode-verified handles, returning the pinned subdirectory
 // handle (never closing baseRoot) and newly created slash-separated relative dirs.
 func OpenPinnedSubdirTracked(baseRoot *os.Root, relDir string) (*os.Root, []string, error) {
 	cur, created, err := OpenPinnedSubdirTrackedInfo(baseRoot, relDir)
@@ -200,6 +200,11 @@ func OpenPinnedSubdirTrackedInfo(baseRoot *os.Root, relDir string) (*os.Root, []
 				}
 				fi, statErr = cur.Lstat(seg)
 				if statErr != nil {
+					//Why: If post-mkdir Lstat fails before we have an os.FileInfo to track,
+					// attempt best-effort removal of the empty directory we just created.
+					if made {
+						_ = cur.Remove(seg)
+					}
 					_ = cur.Close()
 					return nil, created, fmt.Errorf("safefs: lstat %q: %w", seg, statErr)
 				}

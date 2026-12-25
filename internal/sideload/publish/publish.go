@@ -311,40 +311,40 @@ func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, maxBytes int6
 		}
 		r = io.LimitReader(src, limit)
 	}
+	cleanupTmp := func(baseErr error) error {
+		if rmErr := dirRoot.Remove(tmpName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("%w (residual staged file %q cleanup failed: %v)", baseErr, tmpName, rmErr)
+		}
+		return baseErr
+	}
 	n, copyErr := io.Copy(tmp, r)
 	if copyErr != nil {
 		_ = tmp.Close()
-		_ = dirRoot.Remove(tmpName)
-		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed staging artifact", copyErr)
+		return "", 0, nil, cleanupTmp(errcode.Wrap(errcode.ExecFailed, "failed staging artifact", copyErr))
 	}
 	if maxBytes > 0 && n > maxBytes {
 		_ = tmp.Close()
-		_ = dirRoot.Remove(tmpName)
-		return "", 0, nil, errcode.Newf(errcode.InvalidArtifact, "artifact size exceeds limit of %d bytes", maxBytes)
+		return "", 0, nil, cleanupTmp(errcode.Newf(errcode.InvalidArtifact, "artifact size exceeds limit of %d bytes", maxBytes))
 	}
 	//Why: Match workspace outbox export permissions (0644) via fd-based Chmod so
 	// external OS consumers can read published artifacts without TOCTOU races.
 	if err := tmp.Chmod(0o644); err != nil {
 		_ = tmp.Close()
-		_ = dirRoot.Remove(tmpName)
-		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed setting staged artifact mode", err)
+		return "", 0, nil, cleanupTmp(errcode.Wrap(errcode.ExecFailed, "failed setting staged artifact mode", err))
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		_ = dirRoot.Remove(tmpName)
-		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed syncing staged artifact", err)
+		return "", 0, nil, cleanupTmp(errcode.Wrap(errcode.ExecFailed, "failed syncing staged artifact", err))
 	}
 	//Why: Capture the staged temp file's fd-backed FileInfo before close so
 	// verifyStagedHandles and removeMoved can verify inode/type/size before rename or rollback.
 	stagedInfo, statErr := tmp.Stat()
 	if statErr != nil {
 		_ = tmp.Close()
-		_ = dirRoot.Remove(tmpName)
-		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed stating staged artifact", statErr)
+		return "", 0, nil, cleanupTmp(errcode.Wrap(errcode.ExecFailed, "failed stating staged artifact", statErr))
 	}
 	if err := tmp.Close(); err != nil {
-		_ = dirRoot.Remove(tmpName)
-		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed closing staged artifact", err)
+		return "", 0, nil, cleanupTmp(errcode.Wrap(errcode.ExecFailed, "failed closing staged artifact", err))
 	}
 	return tmpName, n, stagedInfo, nil
 }
@@ -381,8 +381,9 @@ func removeMoved(moved []movedItem) error {
 			}
 			continue
 		}
-		//Why: Verify file identity before rollback deletion so a concurrent swap
-		// of an already-published item cannot cause rollback to delete an unrelated file.
+		//Why: Publish and rollback are serialized under task.Manager.WithPublishGate;
+		// POSIX has no atomic unlink-by-inode syscall, so Lstat+SameFile before
+		// dirRoot.Remove is best-effort defense-in-depth against external replacement.
 		if moved[i].fileInfo == nil || !os.SameFile(moved[i].fileInfo, curInfo) {
 			residual = append(residual, moved[i].relPath)
 			if firstErr == nil {
