@@ -117,3 +117,19 @@ func TestOpenRegularNoFollowRejectsSymlinkedParent(t *testing.T) {
 		t.Fatalf("expected OpenRegularNoFollow to reject leaf symlink")
 	}
 }
+
+func TestOpenPinnedDirRejectsSymlinkCanonicalRoot(t *testing.T) {
+	tmp := t.TempDir()
+	realDir := filepath.Join(tmp, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := filepath.Join(tmp, "linkroot")
+	if err := os.Symlink(realDir, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+	if root, _, _, err := OpenPinnedDirTracked(linkRoot, "sub"); err == nil {
+		_ = root.Close()
+		t.Fatalf("expected OpenPinnedDirTracked to reject symlinked canonicalRoot")
+	}
+}

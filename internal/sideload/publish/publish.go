@@ -9,8 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/safefs"
@@ -53,53 +51,142 @@ type movedItem struct {
 	relPath   string
 }
 
-// StageAndPublish copies items onto the destination filesystem using fd-pinned
-// os.Root directories (eliminating symlink-swap TOCTOU), rejects symlink/non-regular
-// sources, checks conflicts before moving, atomically publishes without overwrite,
-// and rolls back already-moved files on mid-batch failure.
-func StageAndPublish(destRoot string, items []ArtifactSpec, limits Limits) ([]PublishedArtifact, func() error, error) {
-	canonicalRoot, err := safefs.CanonicalDirRoot(destRoot)
+// StagedBatch holds pre-staged temporary files and fd-pinned directory roots
+// prepared outside WithPublishGate so PublishStaged can execute only metadata
+// conflict checks and atomic renames inside the short publish critical section.
+type StagedBatch struct {
+	canonicalRoot string
+	destRoot      *os.Root
+	items         []stagedItem
+	createdDirs   []string
+	closed        bool
+}
+
+// Cleanup removes any unpublished staged temp files, prunes newly created empty
+// directories through the pinned destRoot, and closes all open root handles.
+func (b *StagedBatch) Cleanup() {
+	if b == nil || b.closed {
+		return
+	}
+	b.closed = true
+	for _, item := range b.items {
+		_ = item.dirRoot.Remove(item.stagedName)
+		_ = item.dirRoot.Close()
+	}
+	safefs.RemoveEmptyDirsInRoot(b.destRoot, b.createdDirs)
+	if b.destRoot != nil {
+		_ = b.destRoot.Close()
+	}
+}
+
+// Stage copies and fsyncs items onto the destination filesystem under a single
+// fd-pinned destRoot. Callers can run Stage outside WithPublishGate, then invoke
+// PublishStaged inside the lock (or call batch.Cleanup() if aborted before publish).
+func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, error) {
+	pinnedRoot, canonicalRoot, err := safefs.OpenPinnedRoot(destRoot)
 	if err != nil {
-		return nil, nil, errcode.Wrap(errcode.InvalidParams, "invalid publish destination root", err)
+		return nil, errcode.Wrap(errcode.InvalidParams, "invalid publish destination root", err)
 	}
 	if len(items) == 0 {
-		return nil, nil, errcode.New(errcode.InvalidArtifact, "no artifacts to publish")
+		_ = pinnedRoot.Close()
+		return nil, errcode.New(errcode.InvalidArtifact, "no artifacts to publish")
 	}
 	if limits.MaxArtifacts > 0 && len(items) > limits.MaxArtifacts {
-		return nil, nil, errcode.Newf(errcode.InvalidArtifact, "artifact count %d exceeds limit %d", len(items), limits.MaxArtifacts)
+		_ = pinnedRoot.Close()
+		return nil, errcode.Newf(errcode.InvalidArtifact, "artifact count %d exceeds limit %d", len(items), limits.MaxArtifacts)
 	}
 
-	staged, createdDirs, err := stageAll(canonicalRoot, items, limits)
-	if err != nil {
-		return nil, nil, err
+	batch := &StagedBatch{
+		canonicalRoot: canonicalRoot,
+		destRoot:      pinnedRoot,
+		items:         make([]stagedItem, 0, len(items)),
 	}
-	cleanupStagedAndRoots := func(closeRoots bool) {
-		for _, item := range staged {
-			_ = item.dirRoot.Remove(item.stagedName)
-			if closeRoots {
-				_ = item.dirRoot.Close()
+	seenRel := make(map[string]struct{}, len(items))
+	var totalBytes int64
+
+	for _, item := range items {
+		segs, segErr := safefs.ParseSafeRelSegments(item.RelPath, true)
+		if segErr != nil {
+			batch.Cleanup()
+			return nil, errcode.Wrap(errcode.InvalidArtifact, "invalid artifact relative path", segErr)
+		}
+		cleanRel := filepath.ToSlash(filepath.Join(segs...))
+		if _, dup := seenRel[cleanRel]; dup {
+			batch.Cleanup()
+			return nil, errcode.Newf(errcode.PublishConflict, "duplicate artifact path %q in batch", cleanRel)
+		}
+		seenRel[cleanRel] = struct{}{}
+
+		parentRel := ""
+		if len(segs) > 1 {
+			parentRel = filepath.Join(segs[:len(segs)-1]...)
+		}
+		dirRoot, created, dirErr := safefs.OpenPinnedSubdirTracked(pinnedRoot, parentRel)
+		batch.createdDirs = append(batch.createdDirs, created...)
+		if dirErr != nil {
+			batch.Cleanup()
+			if errors.Is(dirErr, safefs.ErrDestinationCollision) {
+				return nil, errcode.Wrap(errcode.PublishConflict, "destination directory collides with existing file or symlink", dirErr)
+			}
+			return nil, errcode.Wrap(errcode.ExecFailed, "failed preparing target directory", dirErr)
+		}
+
+		//Why: Bound each copy by the remaining MaxTotalBytes budget before writing
+		// to disk so a single artifact cannot transiently exceed the total cap.
+		copyLimit := limits.MaxArtifactBytes
+		if limits.MaxTotalBytes > 0 {
+			remaining := limits.MaxTotalBytes - totalBytes
+			if remaining <= 0 {
+				_ = dirRoot.Close()
+				batch.Cleanup()
+				return nil, errcode.Newf(errcode.InvalidArtifact, "total artifact size exceeds limit %d", limits.MaxTotalBytes)
+			}
+			if copyLimit <= 0 || remaining < copyLimit {
+				copyLimit = remaining
 			}
 		}
-		removeEmptyDirsDepthFirst(canonicalRoot, createdDirs)
+		stagedName, n, copyErr := copyToStagedInRoot(item.SourceRoot, item.SourcePath, dirRoot, copyLimit)
+		if copyErr != nil {
+			_ = dirRoot.Close()
+			batch.Cleanup()
+			return nil, copyErr
+		}
+		totalBytes += n
+		batch.items = append(batch.items, stagedItem{
+			spec:       ArtifactSpec{SourceRoot: item.SourceRoot, SourcePath: item.SourcePath, RelPath: cleanRel, MIME: item.MIME},
+			dirRoot:    dirRoot,
+			stagedName: stagedName,
+			finalName:  segs[len(segs)-1],
+			sizeBytes:  n,
+		})
+	}
+	return batch, nil
+}
+
+// PublishStaged executes the short critical-section phase (metadata conflict check
+// + atomic no-overwrite link/remove + rollback on failure) for a pre-staged batch.
+func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error) {
+	if batch == nil || batch.closed || len(batch.items) == 0 {
+		return nil, nil, errcode.New(errcode.InvalidArtifact, "no staged artifacts to publish")
 	}
 
 	// Pre-publish metadata conflict check inside pinned roots before any rename.
-	for _, item := range staged {
+	for _, item := range batch.items {
 		if _, statErr := item.dirRoot.Lstat(item.finalName); statErr == nil {
-			cleanupStagedAndRoots(true)
+			batch.Cleanup()
 			return nil, nil, errcode.Newf(errcode.PublishConflict, "destination artifact %q already exists", item.spec.RelPath)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			cleanupStagedAndRoots(true)
+			batch.Cleanup()
 			return nil, nil, errcode.Wrap(errcode.ExecFailed, "failed checking destination path", statErr)
 		}
 	}
 
-	moved := make([]movedItem, 0, len(staged))
-	out := make([]PublishedArtifact, 0, len(staged))
-	for _, item := range staged {
+	moved := make([]movedItem, 0, len(batch.items))
+	out := make([]PublishedArtifact, 0, len(batch.items))
+	for _, item := range batch.items {
 		if err := safefs.RenameNoOverwriteInRoot(item.dirRoot, item.stagedName, item.finalName); err != nil {
 			rollbackErr := removeMoved(moved)
-			cleanupStagedAndRoots(true)
+			batch.Cleanup()
 			if errors.Is(err, safefs.ErrAlreadyExists) {
 				if rollbackErr != nil {
 					return nil, nil, errcode.Wrap(errcode.PublishConflict, fmt.Sprintf("destination %q already exists (rollback failed: %v)", item.spec.RelPath, rollbackErr), err)
@@ -128,92 +215,34 @@ func StageAndPublish(destRoot string, items []ArtifactSpec, limits Limits) ([]Pu
 			SizeBytes: item.sizeBytes,
 		})
 	}
-	// Close pinned roots after successful publish; rollback re-opens via canonicalRoot.
-	for _, item := range staged {
+
+	// Close pinned handles after successful publish; rollback re-pins without EvalSymlinks.
+	batch.closed = true
+	for _, item := range batch.items {
 		_ = item.dirRoot.Close()
+	}
+	if batch.destRoot != nil {
+		_ = batch.destRoot.Close()
 	}
 	publishedRels := make([]string, len(out))
 	for i, a := range out {
 		publishedRels[i] = a.Path
 	}
+	canonicalRoot := batch.canonicalRoot
+	createdDirs := append([]string(nil), batch.createdDirs...)
 	rollback := func() error {
-		err := rollbackByRelPaths(canonicalRoot, publishedRels)
-		removeEmptyDirsDepthFirst(canonicalRoot, createdDirs)
-		return err
+		return rollbackByRelPaths(canonicalRoot, publishedRels, createdDirs)
 	}
 	return out, rollback, nil
 }
 
-func stageAll(canonicalRoot string, items []ArtifactSpec, limits Limits) ([]stagedItem, []string, error) {
-	staged := make([]stagedItem, 0, len(items))
-	seenRel := make(map[string]struct{}, len(items))
-	var createdDirs []string
-	var totalBytes int64
-	cleanup := func() {
-		for _, s := range staged {
-			_ = s.dirRoot.Remove(s.stagedName)
-			_ = s.dirRoot.Close()
-		}
-		removeEmptyDirsDepthFirst(canonicalRoot, createdDirs)
+// StageAndPublish is a convenience wrapper that runs Stage followed by PublishStaged.
+func StageAndPublish(destRoot string, items []ArtifactSpec, limits Limits) ([]PublishedArtifact, func() error, error) {
+	batch, err := Stage(destRoot, items, limits)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	for _, item := range items {
-		segs, err := safefs.ParseSafeRelSegments(item.RelPath, true)
-		if err != nil {
-			cleanup()
-			return nil, nil, errcode.Wrap(errcode.InvalidArtifact, "invalid artifact relative path", err)
-		}
-		cleanRel := filepath.ToSlash(filepath.Join(segs...))
-		if _, dup := seenRel[cleanRel]; dup {
-			cleanup()
-			return nil, nil, errcode.Newf(errcode.PublishConflict, "duplicate artifact path %q in batch", cleanRel)
-		}
-		seenRel[cleanRel] = struct{}{}
-
-		parentRel := ""
-		if len(segs) > 1 {
-			parentRel = filepath.Join(segs[:len(segs)-1]...)
-		}
-		dirRoot, _, created, err := safefs.OpenPinnedDirTracked(canonicalRoot, parentRel)
-		createdDirs = append(createdDirs, created...)
-		if err != nil {
-			cleanup()
-			if errors.Is(err, safefs.ErrDestinationCollision) {
-				return nil, nil, errcode.Wrap(errcode.PublishConflict, "destination directory collides with existing file or symlink", err)
-			}
-			return nil, nil, errcode.Wrap(errcode.ExecFailed, "failed preparing target directory", err)
-		}
-
-		//Why: Bound each copy by the remaining MaxTotalBytes budget before writing
-		// to disk so a single artifact cannot transiently exceed the total cap.
-		copyLimit := limits.MaxArtifactBytes
-		if limits.MaxTotalBytes > 0 {
-			remaining := limits.MaxTotalBytes - totalBytes
-			if remaining <= 0 {
-				_ = dirRoot.Close()
-				cleanup()
-				return nil, nil, errcode.Newf(errcode.InvalidArtifact, "total artifact size exceeds limit %d", limits.MaxTotalBytes)
-			}
-			if copyLimit <= 0 || remaining < copyLimit {
-				copyLimit = remaining
-			}
-		}
-		stagedName, n, err := copyToStagedInRoot(item.SourceRoot, item.SourcePath, dirRoot, copyLimit)
-		if err != nil {
-			_ = dirRoot.Close()
-			cleanup()
-			return nil, nil, err
-		}
-		totalBytes += n
-		staged = append(staged, stagedItem{
-			spec:       ArtifactSpec{SourcePath: item.SourcePath, RelPath: cleanRel, MIME: item.MIME},
-			dirRoot:    dirRoot,
-			stagedName: stagedName,
-			finalName:  segs[len(segs)-1],
-			sizeBytes:  n,
-		})
-	}
-	return staged, createdDirs, nil
+	return PublishStaged(batch)
 }
 
 func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, maxBytes int64) (string, int64, error) {
@@ -308,15 +337,23 @@ func removeMoved(moved []movedItem) error {
 	return nil
 }
 
-func rollbackByRelPaths(canonicalRoot string, relPaths []string) error {
+func rollbackByRelPaths(canonicalRoot string, relPaths []string, createdDirs []string) error {
+	//Why: OpenPinnedDir rejects symlinks in canonicalRoot instead of re-resolving them,
+	// preventing a post-publish symlink swap of destRoot from redirecting rollback deletions.
+	baseRoot, _, err := safefs.OpenPinnedDir(canonicalRoot, "")
+	if err != nil {
+		return fmt.Errorf("residual paths %v: %w", relPaths, err)
+	}
+	defer func() { _ = baseRoot.Close() }()
+
 	var residual []string
 	var firstErr error
 	for i := len(relPaths) - 1; i >= 0; i-- {
-		segs, err := safefs.ParseSafeRelSegments(relPaths[i], true)
-		if err != nil {
+		segs, segErr := safefs.ParseSafeRelSegments(relPaths[i], true)
+		if segErr != nil {
 			residual = append(residual, relPaths[i])
 			if firstErr == nil {
-				firstErr = err
+				firstErr = segErr
 			}
 			continue
 		}
@@ -324,11 +361,11 @@ func rollbackByRelPaths(canonicalRoot string, relPaths []string) error {
 		if len(segs) > 1 {
 			parentRel = filepath.Join(segs[:len(segs)-1]...)
 		}
-		dirRoot, _, err := safefs.OpenPinnedDir(canonicalRoot, parentRel)
-		if err != nil {
+		dirRoot, _, openErr := safefs.OpenPinnedSubdirTracked(baseRoot, parentRel)
+		if openErr != nil {
 			residual = append(residual, relPaths[i])
 			if firstErr == nil {
-				firstErr = err
+				firstErr = openErr
 			}
 			continue
 		}
@@ -341,40 +378,9 @@ func rollbackByRelPaths(canonicalRoot string, relPaths []string) error {
 			}
 		}
 	}
+	safefs.RemoveEmptyDirsInRoot(baseRoot, createdDirs)
 	if firstErr != nil {
 		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
 	}
 	return nil
-}
-
-// removeEmptyDirsDepthFirst removes only directories newly created during staging
-// in deepest-first order, leaving pre-existing or non-empty directories untouched.
-func removeEmptyDirsDepthFirst(canonicalRoot string, createdDirs []string) {
-	if len(createdDirs) == 0 {
-		return
-	}
-	root, err := os.OpenRoot(canonicalRoot)
-	if err != nil {
-		return
-	}
-	defer func() { _ = root.Close() }()
-
-	seen := make(map[string]struct{}, len(createdDirs))
-	unique := make([]string, 0, len(createdDirs))
-	for _, d := range createdDirs {
-		if _, ok := seen[d]; !ok && d != "" && d != "." {
-			seen[d] = struct{}{}
-			unique = append(unique, d)
-		}
-	}
-	sort.Slice(unique, func(i, j int) bool {
-		di, dj := strings.Count(unique[i], "/"), strings.Count(unique[j], "/")
-		if di != dj {
-			return di > dj
-		}
-		return unique[i] > unique[j]
-	})
-	for _, rel := range unique {
-		_ = root.Remove(filepath.FromSlash(rel))
-	}
 }

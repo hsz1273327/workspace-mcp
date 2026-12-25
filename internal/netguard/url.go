@@ -102,7 +102,19 @@ func JoinEndpointPath(base *url.URL, endpointPath string, pathParams map[string]
 	if err := ValidateEndpointPath(endpointPath); err != nil {
 		return nil, err
 	}
-	expanded, err := expandPathParams(endpointPath, pathParams)
+	//Why: Unescape valid percent-encoded literals (e.g. %20) in the template once
+	// before assigning url.URL.Path so URL.String() does not double-encode them (%2520).
+	unescapedTemplate, err := url.PathUnescape(endpointPath)
+	if err != nil {
+		return nil, fmt.Errorf("netguard: invalid percent-encoding in endpoint path: %w", err)
+	}
+	if hasControlOrSpace(strings.ReplaceAll(unescapedTemplate, " ", "")) {
+		return nil, fmt.Errorf("netguard: endpoint path decodes to forbidden control characters")
+	}
+	if err := validatePathNoTraversal(unescapedTemplate); err != nil {
+		return nil, err
+	}
+	expanded, err := expandPathParams(unescapedTemplate, pathParams)
 	if err != nil {
 		return nil, err
 	}
@@ -174,6 +186,9 @@ func ViewerBase(raw string) (string, error) {
 	}
 	if err := validatePathNoTraversal(u.EscapedPath()); err != nil {
 		return "", fmt.Errorf("netguard: invalid viewer base path: %w", err)
+	}
+	if err := validateCSPSafePath(u.Path, u.EscapedPath()); err != nil {
+		return "", err
 	}
 	origin := formatOrigin(u)
 	cleanPath := strings.TrimRight(u.EscapedPath(), "/")
@@ -318,4 +333,16 @@ func formatOrigin(u *url.URL) string {
 		return u.Scheme + "://" + host + ":" + port
 	}
 	return u.Scheme + "://" + host
+}
+
+// validateCSPSafePath rejects wildcards (*, %2a) and CSP delimiter/quote characters
+// in both decoded and escaped viewer base paths.
+func validateCSPSafePath(decodedPath, escapedPath string) error {
+	if strings.ContainsAny(decodedPath, "*;,'\"`<>") || strings.ContainsAny(escapedPath, "*;,'\"`<>") {
+		return fmt.Errorf("netguard: viewer base path contains forbidden CSP wildcard or delimiter character")
+	}
+	if strings.Contains(strings.ToLower(escapedPath), "%2a") {
+		return fmt.Errorf("netguard: viewer base path must not contain percent-encoded wildcard (%%2a)")
+	}
+	return nil
 }

@@ -24,6 +24,7 @@ var (
 		netip.MustParsePrefix("fe80::/10"),         // IPv6 link-local
 		netip.MustParsePrefix("ff00::/8"),          // IPv6 multicast
 		netip.MustParsePrefix("fd00:ec2::254/128"), // AWS IPv6 IMDS
+		netip.MustParsePrefix("fd20:ce::254/128"),  // GCP IPv6 metadata
 		netip.MustParsePrefix("64:ff9b:1::/48"),    // RFC 8215 local-use NAT64
 	}
 	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")

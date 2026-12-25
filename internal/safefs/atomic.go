@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -62,6 +63,20 @@ func RenameNoOverwriteInRoot(dir *os.Root, srcName, dstName string) error {
 	return nil
 }
 
+// OpenPinnedRoot resolves destRoot once via CanonicalDirRoot and pins the
+// resulting canonical directory with segment-by-segment inode verification.
+func OpenPinnedRoot(destRoot string) (*os.Root, string, error) {
+	canonicalPath, err := CanonicalDirRoot(destRoot)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := openPinnedCanonicalDir(canonicalPath)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, canonicalPath, nil
+}
+
 // openPinnedCanonicalDir pins an already-canonicalized absolute directory by
 // walking from the filesystem/volume root segment-by-segment, rejecting any
 // symlink and confirming each opened directory's inode via os.SameFile.
@@ -108,10 +123,10 @@ func descendPinnedDir(cur *os.Root, seg string) (*os.Root, error) {
 		return nil, fmt.Errorf("safefs: lstat %q: %w", seg, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("safefs: symlink not allowed in path segment %q", seg)
+		return nil, fmt.Errorf("%w: symlink in path segment %q", ErrDestinationCollision, seg)
 	}
 	if !fi.IsDir() {
-		return nil, fmt.Errorf("safefs: path component %q is not a directory", seg)
+		return nil, fmt.Errorf("%w: path component %q is not a directory", ErrDestinationCollision, seg)
 	}
 	next, err := cur.OpenRoot(seg)
 	if err != nil {
@@ -130,35 +145,25 @@ func descendPinnedDir(cur *os.Root, seg string) (*os.Root, error) {
 	return next, nil
 }
 
-// OpenPinnedDir traverses or creates relDir under canonicalRoot component by
-// component using fd-pinned os.Root handles with inode verification, rejecting
-// any symlink encountered along the path without path-based TOCTOU windows.
-func OpenPinnedDir(canonicalRoot, relDir string) (*os.Root, string, error) {
-	cur, fullPath, _, err := OpenPinnedDirTracked(canonicalRoot, relDir)
-	return cur, fullPath, err
-}
-
-// OpenPinnedDirTracked behaves like OpenPinnedDir and additionally returns the
-// slash-separated relative paths of directories newly created by this call so
-// callers can remove empty created directories during rollback/cleanup.
-func OpenPinnedDirTracked(canonicalRoot, relDir string) (*os.Root, string, []string, error) {
-	rootPath, err := CanonicalDirRoot(canonicalRoot)
-	if err != nil {
-		return nil, "", nil, err
+// OpenPinnedSubdirTracked traverses or creates relDir directly inside an already
+// pinned baseRoot using inode-verified handles, returning the pinned subdirectory
+// handle (never closing baseRoot) and newly created slash-separated relative dirs.
+func OpenPinnedSubdirTracked(baseRoot *os.Root, relDir string) (*os.Root, []string, error) {
+	if baseRoot == nil {
+		return nil, nil, fmt.Errorf("safefs: pinned base root must not be nil")
 	}
-	cur, err := openPinnedCanonicalDir(rootPath)
+	cur, err := baseRoot.OpenRoot(".")
 	if err != nil {
-		return nil, "", nil, err
+		return nil, nil, fmt.Errorf("safefs: clone pinned base root: %w", err)
 	}
 	if relDir == "" || relDir == "." {
-		return cur, rootPath, nil, nil
+		return cur, nil, nil
 	}
 	segs, err := ParseSafeRelSegments(relDir, true)
 	if err != nil {
 		_ = cur.Close()
-		return nil, "", nil, err
+		return nil, nil, err
 	}
-	fullPath := rootPath
 	var created []string
 	for i, seg := range segs {
 		fi, statErr := cur.Lstat(seg)
@@ -169,43 +174,103 @@ func OpenPinnedDirTracked(canonicalRoot, relDir string) (*os.Root, string, []str
 					created = append(created, filepath.ToSlash(filepath.Join(segs[:i+1]...)))
 				} else if !errors.Is(mkErr, os.ErrExist) {
 					_ = cur.Close()
-					return nil, "", created, fmt.Errorf("safefs: mkdir %q: %w", seg, mkErr)
+					return nil, created, fmt.Errorf("safefs: mkdir %q: %w", seg, mkErr)
 				}
 				fi, statErr = cur.Lstat(seg)
 				if statErr != nil {
 					_ = cur.Close()
-					return nil, "", created, fmt.Errorf("safefs: lstat %q: %w", seg, statErr)
+					return nil, created, fmt.Errorf("safefs: lstat %q: %w", seg, statErr)
 				}
 			} else {
 				_ = cur.Close()
-				return nil, "", created, fmt.Errorf("safefs: lstat %q: %w", seg, statErr)
+				return nil, created, fmt.Errorf("safefs: lstat %q: %w", seg, statErr)
 			}
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			_ = cur.Close()
-			return nil, "", created, fmt.Errorf("%w: symlink in path segment %q", ErrDestinationCollision, seg)
+			return nil, created, fmt.Errorf("%w: symlink in path segment %q", ErrDestinationCollision, seg)
 		}
 		if !fi.IsDir() {
 			_ = cur.Close()
-			return nil, "", created, fmt.Errorf("%w: path component %q is not a directory", ErrDestinationCollision, seg)
+			return nil, created, fmt.Errorf("%w: path component %q is not a directory", ErrDestinationCollision, seg)
 		}
 		next, openErr := cur.OpenRoot(seg)
 		_ = cur.Close()
 		if openErr != nil {
-			return nil, "", created, fmt.Errorf("safefs: open pinned subdir %q: %w", seg, openErr)
+			return nil, created, fmt.Errorf("safefs: open pinned subdir %q: %w", seg, openErr)
 		}
 		openedInfo, openedStatErr := next.Stat(".")
 		if openedStatErr != nil || !os.SameFile(fi, openedInfo) {
 			_ = next.Close()
 			if openedStatErr != nil {
-				return nil, "", created, fmt.Errorf("safefs: stat opened subdir %q: %w", seg, openedStatErr)
+				return nil, created, fmt.Errorf("safefs: stat opened subdir %q: %w", seg, openedStatErr)
 			}
-			return nil, "", created, fmt.Errorf("safefs: directory segment %q changed concurrently", seg)
+			return nil, created, fmt.Errorf("safefs: directory segment %q changed concurrently", seg)
 		}
 		cur = next
-		fullPath = filepath.Join(fullPath, seg)
 	}
-	return cur, fullPath, created, nil
+	return cur, created, nil
+}
+
+// RemoveEmptyDirsInRoot removes empty relative directories inside an already
+// pinned baseRoot in deepest-first order without reopening baseRoot by path.
+func RemoveEmptyDirsInRoot(baseRoot *os.Root, createdDirs []string) {
+	if baseRoot == nil || len(createdDirs) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(createdDirs))
+	unique := make([]string, 0, len(createdDirs))
+	for _, d := range createdDirs {
+		if _, ok := seen[d]; !ok && d != "" && d != "." {
+			seen[d] = struct{}{}
+			unique = append(unique, d)
+		}
+	}
+	sort.Slice(unique, func(i, j int) bool {
+		di, dj := strings.Count(unique[i], "/"), strings.Count(unique[j], "/")
+		if di != dj {
+			return di > dj
+		}
+		return unique[i] > unique[j]
+	})
+	for _, rel := range unique {
+		_ = baseRoot.Remove(filepath.FromSlash(rel))
+	}
+}
+
+// OpenPinnedDir traverses or creates relDir under an already-canonicalized
+// canonicalRoot without re-resolving symlinks (rejecting any symlink swap).
+func OpenPinnedDir(canonicalRoot, relDir string) (*os.Root, string, error) {
+	cur, fullPath, _, err := OpenPinnedDirTracked(canonicalRoot, relDir)
+	return cur, fullPath, err
+}
+
+// OpenPinnedDirTracked pins an already-canonicalized canonicalRoot directly via
+// openPinnedCanonicalDir (rejecting symlinks rather than resolving them) and
+// traverses or creates relDir beneath it.
+func OpenPinnedDirTracked(canonicalRoot, relDir string) (*os.Root, string, []string, error) {
+	clean := filepath.Clean(canonicalRoot)
+	if !filepath.IsAbs(clean) || clean != canonicalRoot {
+		return nil, "", nil, fmt.Errorf("safefs: canonical root %q must be clean and absolute", canonicalRoot)
+	}
+	//Why: Do not re-run filepath.EvalSymlinks on canonicalRoot; if the root path
+	// was swapped to a symlink after initial canonicalization, openPinnedCanonicalDir
+	// rejects it instead of silently following the swapped target.
+	baseRoot, err := openPinnedCanonicalDir(clean)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	defer func() { _ = baseRoot.Close() }()
+	sub, created, err := OpenPinnedSubdirTracked(baseRoot, relDir)
+	if err != nil {
+		return nil, "", created, err
+	}
+	fullPath := clean
+	if relDir != "" && relDir != "." {
+		segs, _ := ParseSafeRelSegments(relDir, true)
+		fullPath = filepath.Join(append([]string{clean}, segs...)...)
+	}
+	return sub, fullPath, created, nil
 }
 
 // openParentPinnedForStandalone resolves legitimate OS ancestor symlinks (such as

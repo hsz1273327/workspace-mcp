@@ -265,3 +265,40 @@ func TestAzureWireServerBlocked(t *testing.T) {
 		t.Fatalf("expected Azure WireServer URL to be rejected")
 	}
 }
+
+func TestGCPMetadataViewerBaseWildcardAndEndpointPercentEncoding(t *testing.T) {
+	// GCP IPv6 metadata fd20:ce::254 must be blocked.
+	if !IsBlockedIP(netip.MustParseAddr("fd20:ce::254")) {
+		t.Fatalf("expected GCP IPv6 metadata fd20:ce::254 to be blocked")
+	}
+	if _, err := ValidateSideloadBaseURL("https://[fd20:ce::254]/computeMetadata/v1/", false); err == nil {
+		t.Fatalf("expected GCP IPv6 metadata URL to be rejected")
+	}
+
+	// ViewerBase must reject literal and percent-encoded wildcards and CSP delimiters in path.
+	for _, bad := range []string{
+		"https://mcp.example.com/sub*dir",
+		"https://mcp.example.com/sub%2Adir",
+		"https://mcp.example.com/sub%2adir",
+		"https://mcp.example.com/a;b",
+		"https://mcp.example.com/a'b",
+	} {
+		if _, err := ViewerBase(bad); err == nil {
+			t.Fatalf("expected ViewerBase(%q) to fail", bad)
+		}
+	}
+
+	// JoinEndpointPath must not double-encode valid percent-encoded segments like %20.
+	base, err := ValidateSideloadBaseURL("https://api.example.com/v1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined, err := JoinEndpointPath(base, "/files/foo%20bar", nil)
+	if err != nil {
+		t.Fatalf("JoinEndpointPath(/files/foo%%20bar) error = %v", err)
+	}
+	want := "https://api.example.com/v1/files/foo%20bar"
+	if got := joined.String(); got != want {
+		t.Fatalf("JoinEndpointPath double-encoded: got %q, want %q", got, want)
+	}
+}

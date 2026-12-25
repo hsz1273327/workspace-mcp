@@ -165,3 +165,61 @@ func TestPublishMaxInt64AndParentCollisionClassification(t *testing.T) {
 		t.Fatalf("expected publish_conflict for non-dir destination parent collision, got %v", err)
 	}
 }
+
+func TestTwoPhaseStageAndPublishStagedWithSymlinkSwapProtection(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	dstDir := filepath.Join(tmp, "dst")
+	decoyDir := filepath.Join(tmp, "decoy")
+	for _, d := range []string{srcDir, dstDir, decoyDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := filepath.Join(srcDir, "img.png")
+	if err := os.WriteFile(src, []byte("png-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(dstDir, []ArtifactSpec{
+		{SourceRoot: srcDir, SourcePath: src, RelPath: "nested/img.png", MIME: "image/png"},
+	}, Limits{MaxArtifacts: 4, MaxArtifactBytes: 1024, MaxTotalBytes: 4096})
+	if err != nil {
+		t.Fatalf("Stage error = %v", err)
+	}
+	// Destination file must not exist yet before PublishStaged.
+	if _, statErr := os.Stat(filepath.Join(dstDir, "nested", "img.png")); !os.IsNotExist(statErr) {
+		batch.Cleanup()
+		t.Fatalf("expected destination file not to exist before PublishStaged")
+	}
+	out, rollback, err := PublishStaged(batch)
+	if err != nil {
+		t.Fatalf("PublishStaged error = %v", err)
+	}
+	if len(out) != 1 || out[0].Path != "nested/img.png" {
+		t.Fatalf("unexpected PublishStaged result: %+v", out)
+	}
+
+	// Swap dstDir to a symlink pointing at decoyDir with a same-named file:
+	// rollback must refuse to follow the swapped symlink and leave decoyDir untouched.
+	if err := os.MkdirAll(filepath.Join(decoyDir, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	decoyFile := filepath.Join(decoyDir, "nested", "img.png")
+	if err := os.WriteFile(decoyFile, []byte("precious"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	movedDst := filepath.Join(tmp, "dst-old")
+	if err := os.Rename(dstDir, movedDst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoyDir, dstDir); err != nil {
+		t.Fatal(err)
+	}
+	if rbErr := rollback(); rbErr == nil {
+		t.Fatalf("expected rollback to fail when destRoot was swapped to a symlink")
+	}
+	if _, statErr := os.Stat(decoyFile); statErr != nil {
+		t.Fatalf("decoy file was deleted through swapped symlink: %v", statErr)
+	}
+}
