@@ -196,7 +196,7 @@ func (c *Client) Do(reqCtx, moduleCtx context.Context, req Request) (*Response, 
 
 	var body []byte
 	if !isNoBodyResponse(method, resp) {
-		body, err = readBoundedResponse(resp.Body, resp.Header.Get("Content-Encoding"), c.maxResponseBytes)
+		body, err = readBoundedResponse(resp.Body, strings.Join(resp.Header.Values("Content-Encoding"), ","), c.maxResponseBytes)
 		if err != nil {
 			return nil, c.classifyBodyError(err, reqCtx, callCtx, cancelSource, redactor)
 		}

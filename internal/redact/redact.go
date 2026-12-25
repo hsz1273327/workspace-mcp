@@ -160,11 +160,8 @@ func (r *Redactor) ScrubString(s string) string {
 	// JSON escapes, and case-insensitive multi-layer percent encodings so
 	// partial/overlapping matches never leave trailing secret fragments.
 	out := scrubRawSpans(s, variants, marker)
-	if strings.ContainsRune(out, '\\') {
-		out = scrubJSONEscapedSpans(out, variants, marker)
-	}
-	if strings.ContainsRune(out, '%') {
-		out = scrubPercentEncodedSpans(out, variants, marker)
+	if strings.ContainsRune(out, '\\') || strings.ContainsRune(out, '%') {
+		out = scrubComposedEscapedSpans(out, variants, marker)
 	}
 	return out
 }
@@ -214,7 +211,11 @@ func scrubRawSpans(s string, variants []string, marker string) string {
 	return applyMergedSpans(s, hits, marker)
 }
 
-func scrubPercentEncodedSpans(s string, variants []string, marker string) string {
+// scrubComposedEscapedSpans alternates JSON-escape and case-insensitive
+// percent-decoding up to maxJSONEscapeDecodeDepth rounds, composing byte spans
+// back to s at each round so mixed payloads (e.g. %5Cu0073k%2Flive-key or
+// sk\u002Flive%2Dkey) are scrubbed without leaving fragments.
+func scrubComposedEscapedSpans(s string, variants []string, marker string) string {
 	var hits []redactSpan
 	cur := s
 	curStart := make([]int, len(s))
@@ -223,26 +224,12 @@ func scrubPercentEncodedSpans(s string, variants []string, marker string) string
 		curStart[i] = i
 		curEnd[i] = i + 1
 	}
-	for depth := 0; depth < maxJSONEscapeDecodeDepth; depth++ {
-		if !strings.ContainsRune(cur, '%') {
-			break
-		}
-		decoded, stepStart, stepEnd, changed := decodePercentWithSpans(cur)
-		if !changed || len(decoded) == 0 {
-			break
-		}
-		nextStart := make([]int, len(decoded))
-		nextEnd := make([]int, len(decoded))
-		for k := range decoded {
-			nextStart[k] = curStart[stepStart[k]]
-			nextEnd[k] = curEnd[stepEnd[k]-1]
-		}
-		decodedStr := string(decoded)
-		for pos := 0; pos < len(decodedStr); pos++ {
+	collectHits := func(view string, starts, ends []int) {
+		for pos := 0; pos < len(view); pos++ {
 			for _, v := range variants {
-				if v != "" && len(v) <= len(decodedStr)-pos && strings.HasPrefix(decodedStr[pos:], v) {
-					start := nextStart[pos]
-					end := nextEnd[pos+len(v)-1]
+				if v != "" && len(v) <= len(view)-pos && strings.HasPrefix(view[pos:], v) {
+					start := starts[pos]
+					end := ends[pos+len(v)-1]
 					if start >= 0 && end > start && end <= len(s) {
 						hits = append(hits, redactSpan{start: start, end: end})
 					}
@@ -250,9 +237,35 @@ func scrubPercentEncodedSpans(s string, variants []string, marker string) string
 				}
 			}
 		}
-		cur = decodedStr
-		curStart = nextStart
-		curEnd = nextEnd
+	}
+	compose := func(decoded []byte, stepStart, stepEnd []int) (string, []int, []int) {
+		nextStart := make([]int, len(decoded))
+		nextEnd := make([]int, len(decoded))
+		for k := range decoded {
+			nextStart[k] = curStart[stepStart[k]]
+			nextEnd[k] = curEnd[stepEnd[k]-1]
+		}
+		return string(decoded), nextStart, nextEnd
+	}
+	for depth := 0; depth < maxJSONEscapeDecodeDepth; depth++ {
+		roundChanged := false
+		if strings.ContainsRune(cur, '%') {
+			if decoded, ss, se, changed := decodePercentWithSpans(cur); changed && len(decoded) > 0 {
+				cur, curStart, curEnd = compose(decoded, ss, se)
+				collectHits(cur, curStart, curEnd)
+				roundChanged = true
+			}
+		}
+		if strings.ContainsRune(cur, '\\') {
+			if decoded, ss, se, changed := decodeJSONEscapesWithSpans(cur); changed && len(decoded) > 0 {
+				cur, curStart, curEnd = compose(decoded, ss, se)
+				collectHits(cur, curStart, curEnd)
+				roundChanged = true
+			}
+		}
+		if !roundChanged {
+			break
+		}
 	}
 	return applyMergedSpans(s, hits, marker)
 }
@@ -401,53 +414,6 @@ func isRFC3986Unreserved(c byte) bool {
 // maxJSONEscapeDecodeDepth matches security.MaxJSONEscapeDecodeDepth so
 // multi-layer JSON-serialized logs/responses (e.g. \\u0073k) are scrubbed.
 const maxJSONEscapeDecodeDepth = 4
-
-func scrubJSONEscapedSpans(s string, variants []string, marker string) string {
-	var hits []redactSpan
-
-	cur := s
-	curStart := make([]int, len(s))
-	curEnd := make([]int, len(s))
-	//Why: Iterate by byte index (not range s, which yields only rune starts)
-	// so every UTF-8 continuation byte has valid [i, i+1) coordinates.
-	for i := 0; i < len(s); i++ {
-		curStart[i] = i
-		curEnd[i] = i + 1
-	}
-
-	for depth := 0; depth < maxJSONEscapeDecodeDepth; depth++ {
-		if !strings.ContainsRune(cur, '\\') {
-			break
-		}
-		decoded, stepStart, stepEnd, changed := decodeJSONEscapesWithSpans(cur)
-		if !changed || len(decoded) == 0 {
-			break
-		}
-		nextStart := make([]int, len(decoded))
-		nextEnd := make([]int, len(decoded))
-		for k := range decoded {
-			nextStart[k] = curStart[stepStart[k]]
-			nextEnd[k] = curEnd[stepEnd[k]-1]
-		}
-		decodedStr := string(decoded)
-		for pos := 0; pos < len(decodedStr); pos++ {
-			for _, v := range variants {
-				if v != "" && len(v) <= len(decodedStr)-pos && strings.HasPrefix(decodedStr[pos:], v) {
-					start := nextStart[pos]
-					end := nextEnd[pos+len(v)-1]
-					if start >= 0 && end > start && end <= len(s) {
-						hits = append(hits, redactSpan{start: start, end: end})
-					}
-					break
-				}
-			}
-		}
-		cur = decodedStr
-		curStart = nextStart
-		curEnd = nextEnd
-	}
-	return applyMergedSpans(s, hits, marker)
-}
 
 func decodeJSONEscapesWithSpans(s string) ([]byte, []int, []int, bool) {
 	decoded := make([]byte, 0, len(s))

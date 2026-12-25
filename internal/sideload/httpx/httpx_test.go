@@ -528,3 +528,26 @@ func TestCheckRedirectBlocksDoubleEncodedTraversalAndControls(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectsDuplicateContentEncodingHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Content-Encoding", "gzip")
+		w.Header().Add("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("not-actually-single-gzip"))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		BaseURL:          srv.URL,
+		AllowPrivateDNS:  true,
+		MaxResponseBytes: 1024,
+		Timeout:          5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient error = %v", err)
+	}
+	if _, err := client.Do(context.Background(), context.Background(), Request{Method: http.MethodGet}); err == nil {
+		t.Fatalf("expected duplicate Content-Encoding headers to be rejected fail-closed")
+	}
+}

@@ -207,3 +207,17 @@ func TestRedactorOverlappingAndPercentVariants(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactorComposedPercentAndJSONEscapes(t *testing.T) {
+	r := New("sk/live-key")
+	for _, payload := range []string{
+		"%5Cu0073k%2Flive-key",
+		`sk\u002Flive%2Dkey`,
+		`%255Cu0073k%252Flive%252Dkey`,
+	} {
+		got := r.ScrubString("err=" + payload)
+		if strings.Contains(got, "live") || got != "err="+Placeholder {
+			t.Fatalf("composed escaped secret leaked: in=%q got=%q", payload, got)
+		}
+	}
+}

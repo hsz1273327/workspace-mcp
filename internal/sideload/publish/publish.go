@@ -237,10 +237,13 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		if fErr != nil || !finalInfo.Mode().IsRegular() || item.stagedInfo == nil || !os.SameFile(item.stagedInfo, finalInfo) {
 			rollbackErr := removeMoved(moved)
 			batch.Cleanup()
+			//Why: The rename already succeeded, so item.finalName is a residual if
+			// identity mismatch prevents safe deletion; always report it explicitly.
+			msg := fmt.Sprintf("published artifact %q failed identity verification (residual path %q)", item.spec.RelPath, item.spec.RelPath)
 			if rollbackErr != nil {
-				return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("published artifact %q failed identity verification (rollback failed: %v)", item.spec.RelPath, rollbackErr), fErr)
+				msg = fmt.Sprintf("%s (rollback failed: %v)", msg, rollbackErr)
 			}
-			return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("published artifact %q failed identity verification", item.spec.RelPath), fErr)
+			return nil, nil, errcode.Wrap(errcode.ExecFailed, msg, fErr)
 		}
 		moved = append(moved, movedItem{dirRoot: item.dirRoot, finalName: item.finalName, relPath: item.spec.RelPath, fileInfo: item.stagedInfo})
 		out = append(out, PublishedArtifact{Path: item.spec.RelPath, MIME: item.spec.MIME, SizeBytes: item.sizeBytes})
@@ -252,8 +255,11 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 	for i, item := range batch.items {
 		parentInfo, pErr := item.dirRoot.Stat(".")
 		if pErr != nil {
-			_ = removeMoved(moved)
+			rollbackErr := removeMoved(moved)
 			batch.Cleanup()
+			if rollbackErr != nil {
+				return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("failed stating published parent directory (rollback failed: %v)", rollbackErr), pErr)
+			}
 			return nil, nil, errcode.Wrap(errcode.ExecFailed, "failed stating published parent directory", pErr)
 		}
 		records[i] = publishedRecord{relPath: item.spec.RelPath, parentInfo: parentInfo, fileInfo: item.stagedInfo}
