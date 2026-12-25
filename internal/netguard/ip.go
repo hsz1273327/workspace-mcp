@@ -1,8 +1,8 @@
 package netguard
 
 import (
+	"fmt"
 	"net/netip"
-	"strconv"
 	"strings"
 )
 
@@ -111,147 +111,112 @@ func extractEmbeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	}
 }
 
-// IsLoopbackHost reports whether host is a literal loopback IP (including
-// legacy numeric/octal/hex IPv4 shorthand) or localhost name.
-func IsLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
+// parseStrictHost validates and canonicalizes a host using a strict allowlist
+// grammar: either a canonical IP literal accepted by netip.ParseAddr or a
+// pure-ASCII RFC 1123 DNS name with no empty labels and a non-numeric final
+// label (WHATWG URL / RFC 3986 rule).
+// Why: Enforcing a strict host grammar in one place eliminates all legacy
+// numeric/octal/hex IPv4 shorthand (e.g. 2130706433, 0177.0.0.1, 127.1),
+// >4-label numeric hosts (e.g. 169.254.169.254.5), double-trailing-dot hosts
+// (e.g. 169.254.169.254..), and non-ASCII IDNA homoglyphs fail-closed.
+func parseStrictHost(raw string) (canonical string, addr netip.Addr, isIP bool, err error) {
+	if raw == "" {
+		return "", netip.Addr{}, false, fmt.Errorf("netguard: URL host must not be empty")
 	}
-	if addr, ok := parseHostIPOrLegacyIPv4(h); ok {
-		return addr.Unmap().WithZone("").IsLoopback()
-	}
-	return false
-}
-
-// IsPrivateOrLocalHost reports whether host is localhost, host.docker.internal,
-// or a literal private/loopback IP address (including legacy IPv4 shorthand).
-func IsPrivateOrLocalHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
-	if h == "" {
-		return false
-	}
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "host.docker.internal" {
-		return true
-	}
-	if addr, ok := parseHostIPOrLegacyIPv4(h); ok {
-		return IsPrivateOrLoopbackIP(addr)
-	}
-	return false
-}
-
-// parseHostIPOrLegacyIPv4 parses canonical IP literals and legacy inet_aton
-// IPv4 shorthand forms (e.g. 127.1, 2130706433, 0x7f.0.0.1, 0177.0.0.1).
-func parseHostIPOrLegacyIPv4(h string) (netip.Addr, bool) {
-	if addr, err := netip.ParseAddr(h); err == nil {
-		return addr, true
-	}
-	return parseLegacyIPv4(h)
-}
-
-// isNonCanonicalNumericIPv4Host reports whether host is a non-canonical
-// numeric/octal/hex IPv4-like literal (including invalid overflows like 0999)
-// that OS resolvers or browsers may interpret as an IPv4 address.
-// Why: Rejecting non-canonical numeric hosts fail-closed prevents bypasses such
-// as https://2130706433/ or https://0177.0.0.1/ being treated as public DNS names.
-func isNonCanonicalNumericIPv4Host(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
-	if h == "" {
-		return false
-	}
-	if _, err := netip.ParseAddr(h); err == nil {
-		return false
-	}
-	if _, ok := parseLegacyIPv4(h); ok {
-		return true
-	}
-	parts := strings.Split(h, ".")
-	if len(parts) < 1 || len(parts) > 4 {
-		return false
-	}
-	for _, p := range parts {
-		if !isNumericIPv4Part(p) {
-			return false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] >= 0x7f {
+			return "", netip.Addr{}, false, fmt.Errorf("netguard: host %q contains non-ASCII or control characters", raw)
 		}
 	}
-	return true
+	if strings.HasSuffix(raw, "..") {
+		return "", netip.Addr{}, false, fmt.Errorf("netguard: host %q has empty trailing label", raw)
+	}
+	h := strings.ToLower(strings.TrimSuffix(raw, "."))
+	if h == "" {
+		return "", netip.Addr{}, false, fmt.Errorf("netguard: URL host must not be empty")
+	}
+	if parsed, parseErr := netip.ParseAddr(h); parseErr == nil {
+		unmapped := parsed.Unmap().WithZone("")
+		return unmapped.String(), parsed, true, nil
+	}
+	if err := validateRFC1123Hostname(h); err != nil {
+		return "", netip.Addr{}, false, fmt.Errorf("netguard: invalid host %q: %w", raw, err)
+	}
+	return h, netip.Addr{}, false, nil
 }
 
-func isNumericIPv4Part(p string) bool {
-	if p == "" {
+func validateRFC1123Hostname(h string) error {
+	if len(h) > 253 {
+		return fmt.Errorf("hostname exceeds 253 bytes")
+	}
+	labels := strings.Split(h, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("invalid DNS label length")
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("DNS label %q must not start or end with '-'", label)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return fmt.Errorf("DNS label %q contains forbidden character %q", label, c)
+			}
+		}
+	}
+	//Why: Per WHATWG URL and IANA/RFC 3986 rules, a DNS hostname's final label
+	// cannot be numeric (all-digits or 0x-hex); rejecting it fail-closed blocks
+	// arbitrary-length numeric IPv4 disguises regardless of label count.
+	last := labels[len(labels)-1]
+	if isNumericLabel(last) {
+		return fmt.Errorf("final DNS label %q must not be numeric", last)
+	}
+	return nil
+}
+
+func isNumericLabel(label string) bool {
+	if label == "" {
 		return false
 	}
-	if strings.HasPrefix(p, "0x") {
-		if len(p) == 2 {
-			return false
-		}
-		for i := 2; i < len(p); i++ {
-			c := p[i]
+	if strings.HasPrefix(label, "0x") && len(label) > 2 {
+		for i := 2; i < len(label); i++ {
+			c := label[i]
 			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 				return false
 			}
 		}
 		return true
 	}
-	for i := 0; i < len(p); i++ {
-		if p[i] < '0' || p[i] > '9' {
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
 			return false
 		}
 	}
 	return true
 }
 
-func parseLegacyIPv4(h string) (netip.Addr, bool) {
-	if h == "" {
-		return netip.Addr{}, false
+// IsLoopbackHost reports whether host is a valid canonical loopback IP literal
+// or localhost name. Invalid/malformed hosts return false fail-closed.
+func IsLoopbackHost(host string) bool {
+	canonical, addr, isIP, err := parseStrictHost(strings.TrimSpace(host))
+	if err != nil {
+		return false
 	}
-	parts := strings.Split(h, ".")
-	if len(parts) < 1 || len(parts) > 4 {
-		return netip.Addr{}, false
+	if isIP {
+		return addr.Unmap().WithZone("").IsLoopback()
 	}
-	vals := make([]uint64, len(parts))
-	for i, p := range parts {
-		if p == "" || p[0] == '+' || p[0] == '-' {
-			return netip.Addr{}, false
-		}
-		base := 10
-		digits := p
-		switch {
-		case strings.HasPrefix(p, "0x"):
-			base = 16
-			digits = p[2:]
-		case len(p) > 1 && p[0] == '0':
-			base = 8
-			digits = p[1:]
-		}
-		if digits == "" {
-			return netip.Addr{}, false
-		}
-		v, err := strconv.ParseUint(digits, base, 32)
-		if err != nil {
-			return netip.Addr{}, false
-		}
-		vals[i] = v
+	return canonical == "localhost" || strings.HasSuffix(canonical, ".localhost")
+}
+
+// IsPrivateOrLocalHost reports whether host is localhost, host.docker.internal,
+// or a valid canonical private/loopback IP literal. Invalid hosts return false.
+func IsPrivateOrLocalHost(host string) bool {
+	canonical, addr, isIP, err := parseStrictHost(strings.TrimSpace(host))
+	if err != nil {
+		return false
 	}
-	var ip uint32
-	switch len(vals) {
-	case 1:
-		ip = uint32(vals[0])
-	case 2:
-		if vals[0] > 0xff || vals[1] > 0xffffff {
-			return netip.Addr{}, false
-		}
-		ip = uint32(vals[0]<<24 | vals[1])
-	case 3:
-		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
-			return netip.Addr{}, false
-		}
-		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2])
-	case 4:
-		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
-			return netip.Addr{}, false
-		}
-		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3])
+	if isIP {
+		return IsPrivateOrLoopbackIP(addr)
 	}
-	return netip.AddrFrom4([4]byte{byte(ip >> 24), byte(ip >> 16), byte(ip >> 8), byte(ip)}), true
+	return canonical == "localhost" || strings.HasSuffix(canonical, ".localhost") || canonical == "host.docker.internal"
 }

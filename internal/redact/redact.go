@@ -7,8 +7,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"unicode/utf16"
-	"unicode/utf8"
 )
 
 // Placeholder replaces scrubbed secret occurrences when it does not collide
@@ -25,24 +23,34 @@ var fallbackPlaceholders = []string{
 	"\u2588\u2588\u2588",
 }
 
-// Redactor scrubs registered secret values across raw, URL-encoded, Base64,
-// and JSON-escaped representations. It is safe for concurrent use.
+// Redactor scrubs registered secret values as a defense-in-depth layer.
+//
+// Contract boundary:
+//   - Primary defense is at the source: callers must not interpolate secret
+//     headers or raw upstream responses into error messages or logs.
+//   - Redactor covers common single-layer representations: raw literal,
+//     standard url.QueryEscape / url.PathEscape (upper and lowercase hex),
+//     standard Base64 (for secrets >= 4 bytes), and standard json.Marshal
+//     string escaping.
+//   - Arbitrary multi-layer or nested mixed encodings (e.g. double/triple
+//     JSON-in-URL-in-JSON) are explicitly outside this contract.
+//
+// Redactor is safe for concurrent use.
 type Redactor struct {
 	mu       sync.RWMutex
 	variants []string
 	marker   string
 }
 
-// New creates an empty Redactor.
+// New creates a Redactor initialized with the provided secret values.
 func New(values ...string) *Redactor {
 	r := &Redactor{}
 	r.AddValues(values...)
 	return r
 }
 
-// AddValues registers non-empty secret values and precomputes encoding variants.
-// Why: Sideload HTTP errors and upstream responses can echo credentials in URL-encoded,
-// Base64 (e.g. Basic auth), or JSON-escaped forms; scrubbing all variants prevents leaks.
+// AddValues registers non-empty secret values and precomputes single-layer
+// encoding variants (raw, URL query/path escape, Base64, JSON escape).
 func (r *Redactor) AddValues(values ...string) {
 	if r == nil || len(values) == 0 {
 		return
@@ -54,8 +62,8 @@ func (r *Redactor) AddValues(values ...string) {
 	for _, v := range r.variants {
 		seen[v] = struct{}{}
 	}
-	//Why: Copy-on-write publishes an immutable snapshot slice and replacer so concurrent
-	// Scrub* readers never race with AddValues sorting or appending to the backing array.
+	//Why: Copy-on-write publishes an immutable snapshot slice so concurrent
+	// Scrub* readers never race with AddValues sorting or appending.
 	next := make([]string, len(r.variants), len(r.variants)+len(values)*4)
 	copy(next, r.variants)
 	added := false
@@ -111,18 +119,12 @@ func containsAnyVariant(s string, variants []string) bool {
 func expandVariants(secret string) []string {
 	qe := url.QueryEscape(secret)
 	pe := url.PathEscape(secret)
-	rfc := percentEncodeRFC3986(secret)
-	uriComp := percentEncodeURIComponent(secret)
 	out := []string{
 		secret,
 		qe,
 		lowercasePercentHex(qe),
 		pe,
 		lowercasePercentHex(pe),
-		rfc,
-		lowercasePercentHex(rfc),
-		uriComp,
-		lowercasePercentHex(uriComp),
 	}
 	//Why: Only generate Base64 variants for secrets >= 4 bytes to avoid scrubbing
 	// short common ASCII substrings when tiny test tokens are registered.
@@ -143,8 +145,8 @@ func expandVariants(secret string) []string {
 	return out
 }
 
-// ScrubString replaces all registered secret variants in s in a single pass,
-// plus a bounded JSON-escape decode-and-span-replace pass when backslashes exist.
+// ScrubString replaces all registered single-layer secret variants in s in a
+// single pass, merging overlapping matches so no secret fragments remain.
 func (r *Redactor) ScrubString(s string) string {
 	if r == nil || s == "" {
 		return s
@@ -156,17 +158,36 @@ func (r *Redactor) ScrubString(s string) string {
 	if len(variants) == 0 {
 		return s
 	}
-	//Why: Collect overlapping/self-overlapping match spans across raw text,
-	// JSON escapes, and case-insensitive multi-layer percent encodings so
-	// partial/overlapping matches never leave trailing secret fragments.
-	out := scrubRawSpans(s, variants, marker)
-	if strings.ContainsRune(out, '\\') || strings.ContainsRune(out, '%') {
-		out = scrubComposedEscapedSpans(out, variants, marker)
+	return scrubRawSpans(s, variants, marker)
+}
+
+// ScrubBytes replaces all registered single-layer secret variants in b.
+func (r *Redactor) ScrubBytes(b []byte) []byte {
+	if r == nil || len(b) == 0 {
+		return b
 	}
-	return out
+	in := string(b)
+	out := r.ScrubString(in)
+	if out == in {
+		return b
+	}
+	return []byte(out)
 }
 
 type redactSpan struct{ start, end int }
+
+func scrubRawSpans(s string, variants []string, marker string) string {
+	var hits []redactSpan
+	for pos := 0; pos < len(s); pos++ {
+		for _, v := range variants {
+			if v != "" && len(v) <= len(s)-pos && strings.HasPrefix(s[pos:], v) {
+				hits = append(hits, redactSpan{start: pos, end: pos + len(v)})
+				break
+			}
+		}
+	}
+	return applyMergedSpans(s, hits, marker)
+}
 
 func applyMergedSpans(s string, hits []redactSpan, marker string) string {
 	if len(hits) == 0 {
@@ -196,152 +217,6 @@ func applyMergedSpans(s string, hits []redactSpan, marker string) string {
 	}
 	b.WriteString(s[cursor:])
 	return b.String()
-}
-
-func plusToSpace(s string) string {
-	if !strings.ContainsRune(s, '+') {
-		return s
-	}
-	return strings.ReplaceAll(s, "+", " ")
-}
-
-func scrubRawSpans(s string, variants []string, marker string) string {
-	var hits []redactSpan
-	scan := func(view string) {
-		for pos := 0; pos < len(view); pos++ {
-			for _, v := range variants {
-				if v != "" && len(v) <= len(view)-pos && strings.HasPrefix(view[pos:], v) {
-					hits = append(hits, redactSpan{start: pos, end: pos + len(v)})
-					break
-				}
-			}
-		}
-	}
-	scan(s)
-	if alt := plusToSpace(s); alt != s {
-		scan(alt)
-	}
-	return applyMergedSpans(s, hits, marker)
-}
-
-// scrubComposedEscapedSpans alternates JSON-escape and case-insensitive
-// percent-decoding up to maxJSONEscapeDecodeDepth rounds, composing byte spans
-// back to s at each round so mixed payloads (e.g. %5Cu0073k%2Flive-key or
-// sk\u002Flive%2Dkey) are scrubbed without leaving fragments.
-func scrubComposedEscapedSpans(s string, variants []string, marker string) string {
-	var hits []redactSpan
-	collectHits := func(view string, starts, ends []int) {
-		for pos := 0; pos < len(view); pos++ {
-			for _, v := range variants {
-				if v != "" && len(v) <= len(view)-pos && strings.HasPrefix(view[pos:], v) {
-					start := starts[pos]
-					end := ends[pos+len(v)-1]
-					if start >= 0 && end > start && end <= len(s) {
-						hits = append(hits, redactSpan{start: start, end: end})
-					}
-					break
-				}
-			}
-		}
-	}
-	runView := func(initial string) {
-		cur := initial
-		curStart := make([]int, len(initial))
-		curEnd := make([]int, len(initial))
-		for i := 0; i < len(initial); i++ {
-			curStart[i] = i
-			curEnd[i] = i + 1
-		}
-		compose := func(decoded []byte, stepStart, stepEnd []int) (string, []int, []int) {
-			nextStart := make([]int, len(decoded))
-			nextEnd := make([]int, len(decoded))
-			for k := range decoded {
-				nextStart[k] = curStart[stepStart[k]]
-				nextEnd[k] = curEnd[stepEnd[k]-1]
-			}
-			return string(decoded), nextStart, nextEnd
-		}
-		for depth := 0; depth < maxJSONEscapeDecodeDepth; depth++ {
-			roundChanged := false
-			if strings.ContainsRune(cur, '%') {
-				if decoded, ss, se, changed := decodePercentWithSpans(cur); changed && len(decoded) > 0 {
-					cur, curStart, curEnd = compose(decoded, ss, se)
-					collectHits(cur, curStart, curEnd)
-					roundChanged = true
-				}
-			}
-			if strings.ContainsRune(cur, '\\') {
-				if decoded, ss, se, changed := decodeJSONEscapesWithSpans(cur); changed && len(decoded) > 0 {
-					cur, curStart, curEnd = compose(decoded, ss, se)
-					collectHits(cur, curStart, curEnd)
-					roundChanged = true
-				}
-			}
-			if !roundChanged {
-				break
-			}
-		}
-	}
-	runView(s)
-	//Why: Run composed decoding on a 1:1 plus-to-space copy BEFORE percent decoding
-	// so query-encoded spaces ('+') become ' ' while '%2B' decodes to literal '+'.
-	if alt := plusToSpace(s); alt != s {
-		runView(alt)
-	}
-	return applyMergedSpans(s, hits, marker)
-}
-
-func decodePercentWithSpans(s string) ([]byte, []int, []int, bool) {
-	decoded := make([]byte, 0, len(s))
-	origStart := make([]int, 0, len(s))
-	origEnd := make([]int, 0, len(s))
-	changed := false
-	for i := 0; i < len(s); {
-		if s[i] == '%' && i+2 < len(s) {
-			hi, ok1 := hexNib(s[i+1])
-			lo, ok2 := hexNib(s[i+2])
-			if ok1 && ok2 {
-				decoded = append(decoded, hi<<4|lo)
-				origStart = append(origStart, i)
-				origEnd = append(origEnd, i+3)
-				i += 3
-				changed = true
-				continue
-			}
-		}
-		decoded = append(decoded, s[i])
-		origStart = append(origStart, i)
-		origEnd = append(origEnd, i+1)
-		i++
-	}
-	return decoded, origStart, origEnd, changed
-}
-
-func hexNib(c byte) (byte, bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', true
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true
-	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10, true
-	default:
-		return 0, false
-	}
-}
-
-// ScrubBytes replaces all registered secret variants in b in a single pass,
-// including JSON-escaped forms (\uXXXX, surrogate pairs, \/).
-func (r *Redactor) ScrubBytes(b []byte) []byte {
-	if r == nil || len(b) == 0 {
-		return b
-	}
-	in := string(b)
-	out := r.ScrubString(in)
-	if out == in {
-		return b
-	}
-	return []byte(out)
 }
 
 // lowercasePercentHex converts only the two hex digits following '%' to lowercase
@@ -375,158 +250,4 @@ func lowercasePercentHex(s string) string {
 
 func isHexDigit(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
-// percentEncodeRFC3986 percent-encodes every byte outside RFC 3986 unreserved
-// characters (A-Za-z0-9-._~) using uppercase hex digits.
-// Why: Go's url.QueryEscape uses '+' for spaces and url.PathEscape leaves
-// sub-delims like '+', '=', '&', ':', '@' literal; upstream proxies using
-// strict RFC 3986 percent-encoding would otherwise bypass both variants.
-func percentEncodeRFC3986(s string) string {
-	const hexUpper = "0123456789ABCDEF"
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if isRFC3986Unreserved(c) {
-			b.WriteByte(c)
-			continue
-		}
-		b.WriteByte('%')
-		b.WriteByte(hexUpper[c>>4])
-		b.WriteByte(hexUpper[c&0x0f])
-	}
-	return b.String()
-}
-
-// percentEncodeURIComponent matches JavaScript encodeURIComponent semantics
-// (leaving A-Za-z0-9-_.!~*'() literal and percent-encoding all other bytes).
-func percentEncodeURIComponent(s string) string {
-	const hexUpper = "0123456789ABCDEF"
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if isRFC3986Unreserved(c) || c == '!' || c == '*' || c == '\'' || c == '(' || c == ')' {
-			b.WriteByte(c)
-			continue
-		}
-		b.WriteByte('%')
-		b.WriteByte(hexUpper[c>>4])
-		b.WriteByte(hexUpper[c&0x0f])
-	}
-	return b.String()
-}
-
-func isRFC3986Unreserved(c byte) bool {
-	return (c >= 'A' && c <= 'Z') ||
-		(c >= 'a' && c <= 'z') ||
-		(c >= '0' && c <= '9') ||
-		c == '-' || c == '.' || c == '_' || c == '~'
-}
-
-// scrubJSONEscapedSpans decodes JSON string escapes (\uXXXX including UTF-16
-// surrogate pairs, \/, \", \\, \b/\f/\n/\r/\t) while tracking each decoded
-// byte's original [start, end) span in s, matches registered variants against
-// the decoded view, and replaces only the corresponding original spans in s.
-// Why: Upstreams and loggers using Python ensure_ascii=True, JS \uXXXX, or
-// escaped slashes (\/) produce combinatorial JSON escapes that static
-// json.Marshal variants cannot enumerate.
-// maxJSONEscapeDecodeDepth matches security.MaxJSONEscapeDecodeDepth so
-// multi-layer JSON-serialized logs/responses (e.g. \\u0073k) are scrubbed.
-const maxJSONEscapeDecodeDepth = 4
-
-func decodeJSONEscapesWithSpans(s string) ([]byte, []int, []int, bool) {
-	decoded := make([]byte, 0, len(s))
-	origStart := make([]int, 0, len(s))
-	origEnd := make([]int, 0, len(s))
-	changed := false
-	var rbuf [utf8.UTFMax]byte
-
-	appendSpan := func(p []byte, start, end int) {
-		for _, bt := range p {
-			decoded = append(decoded, bt)
-			origStart = append(origStart, start)
-			origEnd = append(origEnd, end)
-		}
-	}
-
-	for i := 0; i < len(s); {
-		if s[i] == '\\' && i+1 < len(s) {
-			switch s[i+1] {
-			case '/', '"', '\\':
-				appendSpan([]byte{s[i+1]}, i, i+2)
-				i += 2
-				changed = true
-				continue
-			case 'b':
-				appendSpan([]byte{'\b'}, i, i+2)
-				i += 2
-				changed = true
-				continue
-			case 'f':
-				appendSpan([]byte{'\f'}, i, i+2)
-				i += 2
-				changed = true
-				continue
-			case 'n':
-				appendSpan([]byte{'\n'}, i, i+2)
-				i += 2
-				changed = true
-				continue
-			case 'r':
-				appendSpan([]byte{'\r'}, i, i+2)
-				i += 2
-				changed = true
-				continue
-			case 't':
-				appendSpan([]byte{'\t'}, i, i+2)
-				i += 2
-				changed = true
-				continue
-			case 'u':
-				if u1, ok := parseHex4(s, i+2); ok {
-					end := i + 6
-					r := rune(u1)
-					if utf16.IsSurrogate(r) && u1 >= 0xD800 && u1 <= 0xDBFF && i+12 <= len(s) && s[i+6] == '\\' && s[i+7] == 'u' {
-						if u2, ok2 := parseHex4(s, i+8); ok2 && u2 >= 0xDC00 && u2 <= 0xDFFF {
-							r = utf16.DecodeRune(rune(u1), rune(u2))
-							end = i + 12
-						}
-					}
-					n := utf8.EncodeRune(rbuf[:], r)
-					appendSpan(rbuf[:n], i, end)
-					i = end
-					changed = true
-					continue
-				}
-			}
-		}
-		appendSpan([]byte{s[i]}, i, i+1)
-		i++
-	}
-	return decoded, origStart, origEnd, changed
-}
-
-func parseHex4(s string, start int) (uint16, bool) {
-	if start+4 > len(s) {
-		return 0, false
-	}
-	var val uint16
-	for i := 0; i < 4; i++ {
-		c := s[start+i]
-		var nib uint16
-		switch {
-		case c >= '0' && c <= '9':
-			nib = uint16(c - '0')
-		case c >= 'a' && c <= 'f':
-			nib = uint16(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			nib = uint16(c-'A') + 10
-		default:
-			return 0, false
-		}
-		val = (val << 4) | nib
-	}
-	return val, true
 }
