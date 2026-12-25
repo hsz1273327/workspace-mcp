@@ -17,6 +17,10 @@ var ErrAlreadyExists = errors.New("destination path already exists")
 // failed—leaving a residual destination path that callers must report.
 var ErrResidualDestination = errors.New("residual destination path remains after failed publish")
 
+// ErrDestinationCollision is wrapped when a destination path component collides
+// with an existing non-directory file or symlink.
+var ErrDestinationCollision = errors.New("destination path collides with existing non-directory or symlink")
+
 // RenameNoOverwrite atomically publishes src to dst without overwriting an
 // existing destination file. src and dst must reside on the same filesystem.
 // Why: os.Rename on POSIX silently overwrites existing files; os.Link + os.Remove
@@ -179,11 +183,11 @@ func OpenPinnedDirTracked(canonicalRoot, relDir string) (*os.Root, string, []str
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			_ = cur.Close()
-			return nil, "", created, fmt.Errorf("safefs: symlink not allowed in path segment %q", seg)
+			return nil, "", created, fmt.Errorf("%w: symlink in path segment %q", ErrDestinationCollision, seg)
 		}
 		if !fi.IsDir() {
 			_ = cur.Close()
-			return nil, "", created, fmt.Errorf("safefs: path component %q is not a directory", seg)
+			return nil, "", created, fmt.Errorf("%w: path component %q is not a directory", ErrDestinationCollision, seg)
 		}
 		next, openErr := cur.OpenRoot(seg)
 		_ = cur.Close()

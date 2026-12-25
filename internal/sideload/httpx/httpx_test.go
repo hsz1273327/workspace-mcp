@@ -8,10 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -379,5 +381,34 @@ func TestRawDeflateStartingWithValidZlibHeaderBytes(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("got %q, want %q", string(got), string(payload))
+	}
+}
+
+func TestReadUpToMaxInt64DoesNotOverflow(t *testing.T) {
+	got, err := readBoundedResponse(strings.NewReader("hello-maxint64"), "", math.MaxInt64)
+	if err != nil {
+		t.Fatalf("readBoundedResponse(math.MaxInt64) error = %v", err)
+	}
+	if string(got) != "hello-maxint64" {
+		t.Fatalf("got %q, want %q", string(got), "hello-maxint64")
+	}
+}
+
+func TestSameOriginNormalizedPortAndIPv6(t *testing.T) {
+	mustURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	if !sameOrigin(mustURL("https://api.example.com/v1"), mustURL("https://API.EXAMPLE.COM:443/v1/next")) {
+		t.Fatalf("expected explicit :443 to match implicit https default port")
+	}
+	if !sameOrigin(mustURL("http://[0:0:0:0:0:0:0:1]:80/api"), mustURL("http://[::1]/api/next")) {
+		t.Fatalf("expected alternate IPv6 textual form and explicit :80 to match")
+	}
+	if sameOrigin(mustURL("https://api.example.com/v1"), mustURL("https://api.example.com:8443/v1")) {
+		t.Fatalf("expected different port to be rejected as cross-origin")
 	}
 }

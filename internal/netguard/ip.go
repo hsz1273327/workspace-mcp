@@ -9,6 +9,7 @@ var (
 	blockedPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),         // "This" network / unspecified
 		netip.MustParsePrefix("100.64.0.0/10"),     // Shared address space / CGNAT (includes Alibaba 100.100.100.200)
+		netip.MustParsePrefix("168.63.129.16/32"),  // Azure WireServer / host-service endpoint
 		netip.MustParsePrefix("169.254.0.0/16"),    // IPv4 link-local & AWS/GCP/Azure metadata
 		netip.MustParsePrefix("192.0.0.0/24"),      // IETF protocol assignments
 		netip.MustParsePrefix("192.0.2.0/24"),      // TEST-NET-1

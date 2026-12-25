@@ -255,3 +255,13 @@ func TestIPv6TransitionPrefixes(t *testing.T) {
 		t.Fatalf("expected NAT64 metadata base URL to be rejected")
 	}
 }
+
+func TestAzureWireServerBlocked(t *testing.T) {
+	ip := netip.MustParseAddr("168.63.129.16")
+	if !IsBlockedIP(ip) {
+		t.Fatalf("expected Azure WireServer 168.63.129.16 to be blocked")
+	}
+	if _, err := ValidateSideloadBaseURL("https://168.63.129.16/machine", false); err == nil {
+		t.Fatalf("expected Azure WireServer URL to be rejected")
+	}
+}

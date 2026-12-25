@@ -113,10 +113,14 @@ func containsAnyVariant(s string, variants []string) bool {
 }
 
 func expandVariants(secret string) []string {
+	qe := url.QueryEscape(secret)
+	pe := url.PathEscape(secret)
 	out := []string{
 		secret,
-		url.QueryEscape(secret),
-		url.PathEscape(secret),
+		qe,
+		lowercasePercentHex(qe),
+		pe,
+		lowercasePercentHex(pe),
 	}
 	//Why: Only generate Base64 variants for secrets >= 4 bytes to avoid scrubbing
 	// short common ASCII substrings when tiny test tokens are registered.
@@ -168,4 +172,37 @@ func (r *Redactor) ScrubBytes(b []byte) []byte {
 		return b
 	}
 	return []byte(out)
+}
+
+// lowercasePercentHex converts only the two hex digits following '%' to lowercase
+// while preserving literal secret characters verbatim.
+// Why: RFC 3986 percent-encoding hex digits are case-insensitive; proxies may
+// echo %2f instead of Go's uppercase %2F.
+func lowercasePercentHex(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	b := []byte(s)
+	changed := false
+	for i := 0; i+2 < len(b); i++ {
+		if b[i] == '%' && isHexDigit(b[i+1]) && isHexDigit(b[i+2]) {
+			if b[i+1] >= 'A' && b[i+1] <= 'F' {
+				b[i+1] += 'a' - 'A'
+				changed = true
+			}
+			if b[i+2] >= 'A' && b[i+2] <= 'F' {
+				b[i+2] += 'a' - 'A'
+				changed = true
+			}
+			i += 2
+		}
+	}
+	if !changed {
+		return s
+	}
+	return string(b)
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }

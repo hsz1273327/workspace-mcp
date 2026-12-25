@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"io"
+	"math"
 	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
@@ -118,8 +119,17 @@ func (c *cappedReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func saturatingLimitPlusOne(maxBytes int64) int64 {
+	//Why: Guard against int64 overflow when maxBytes == math.MaxInt64, which
+	// would otherwise pass a negative limit to io.LimitReader and yield empty EOF.
+	if maxBytes == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return maxBytes + 1
+}
+
 func readDecompressedUpTo(r io.Reader, cb *cappedReader, maxBytes int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(r, saturatingLimitPlusOne(maxBytes)))
 	if err != nil {
 		if cb != nil && cb.exceeded {
 			return nil, errcode.Newf(errcode.ResponseTooLarge, "compressed upstream response exceeds limit")
@@ -133,7 +143,7 @@ func readDecompressedUpTo(r io.Reader, cb *cappedReader, maxBytes int64) ([]byte
 }
 
 func readUpTo(r io.Reader, maxBytes int64, readErrCode errcode.Code) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(r, saturatingLimitPlusOne(maxBytes)))
 	if err != nil {
 		return nil, errcode.Wrap(readErrCode, "failed reading upstream response body", err)
 	}

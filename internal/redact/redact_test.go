@@ -83,3 +83,13 @@ func TestRedactorPlaceholderCollisionAndSinglePass(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactorLowercasePercentEncoding(t *testing.T) {
+	r := New("sk/Live+Secret")
+	// Lowercase %2f / %2b with preserved literal case 'Live' / 'Secret'.
+	in := "url=https://api.example.com?k=sk%2fLive%2bSecret"
+	got := r.ScrubString(in)
+	if strings.Contains(got, "sk%2fLive%2bSecret") || strings.Contains(got, "Secret") {
+		t.Fatalf("lowercase percent-encoded secret leaked: %q", got)
+	}
+}

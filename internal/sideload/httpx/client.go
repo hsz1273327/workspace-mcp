@@ -350,7 +350,7 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
 		return fmt.Errorf("%w: HTTPS to HTTP downgrade forbidden", errRedirectBlocked)
 	}
-	if !strings.EqualFold(next.Scheme, c.baseURL.Scheme) || !strings.EqualFold(next.Host, c.baseURL.Host) {
+	if !sameOrigin(c.baseURL, next) {
 		return fmt.Errorf("%w: cross-origin redirect to %s://%s forbidden", errRedirectBlocked, next.Scheme, next.Host)
 	}
 	if err := netguard.ValidateEndpointPath(next.EscapedPath()); err != nil {
@@ -423,4 +423,41 @@ func isNoBodyResponse(method string, resp *http.Response) bool {
 	}
 	code := resp.StatusCode
 	return code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200)
+}
+
+// sameOrigin compares two URLs by normalized scheme, canonical hostname
+// (normalizing IPv6 textual forms and trailing dots), and effective port.
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if effectivePort(a) != effectivePort(b) {
+		return false
+	}
+	return canonicalOriginHost(a.Hostname()) == canonicalOriginHost(b.Hostname())
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func canonicalOriginHost(host string) string {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().WithZone("").String()
+	}
+	return h
 }

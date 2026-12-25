@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -131,5 +132,36 @@ func TestFailedPublishLeavesDestRootUnchanged(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(dstDir, "newdir")); !os.IsNotExist(statErr) {
 		t.Fatalf("expected newly created directory newdir to be cleaned up on failed publish, stat err = %v", statErr)
+	}
+}
+
+func TestPublishMaxInt64AndParentCollisionClassification(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+
+	src := filepath.Join(srcDir, "ok.png")
+	if err := os.WriteFile(src, []byte("payload-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// math.MaxInt64 must not overflow to a negative LimitReader cap.
+	out, _, err := StageAndPublish(dstDir, []ArtifactSpec{
+		{SourcePath: src, RelPath: "ok.png", MIME: "image/png"},
+	}, Limits{MaxArtifacts: 4, MaxArtifactBytes: math.MaxInt64, MaxTotalBytes: math.MaxInt64})
+	if err != nil {
+		t.Fatalf("StageAndPublish(math.MaxInt64) error = %v", err)
+	}
+	if len(out) != 1 || out[0].SizeBytes != int64(len("payload-bytes")) {
+		t.Fatalf("unexpected published artifact with math.MaxInt64: %+v", out)
+	}
+
+	// Destination parent path colliding with an existing regular file must map to PublishConflict.
+	if err := os.WriteFile(filepath.Join(dstDir, "blocker"), []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = StageAndPublish(dstDir, []ArtifactSpec{
+		{SourcePath: src, RelPath: "blocker/child.png", MIME: "image/png"},
+	}, Limits{MaxArtifacts: 4, MaxArtifactBytes: 1024, MaxTotalBytes: 4096})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.PublishConflict {
+		t.Fatalf("expected publish_conflict for non-dir destination parent collision, got %v", err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -177,7 +178,10 @@ func stageAll(canonicalRoot string, items []ArtifactSpec, limits Limits) ([]stag
 		createdDirs = append(createdDirs, created...)
 		if err != nil {
 			cleanup()
-			return nil, nil, errcode.Wrap(errcode.InvalidArtifact, "failed preparing target directory", err)
+			if errors.Is(err, safefs.ErrDestinationCollision) {
+				return nil, nil, errcode.Wrap(errcode.PublishConflict, "destination directory collides with existing file or symlink", err)
+			}
+			return nil, nil, errcode.Wrap(errcode.ExecFailed, "failed preparing target directory", err)
 		}
 
 		//Why: Bound each copy by the remaining MaxTotalBytes budget before writing
@@ -233,7 +237,11 @@ func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, maxBytes int6
 	}
 	var r io.Reader = src
 	if maxBytes > 0 {
-		r = io.LimitReader(src, maxBytes+1)
+		limit := maxBytes
+		if limit < math.MaxInt64 {
+			limit++
+		}
+		r = io.LimitReader(src, limit)
 	}
 	n, copyErr := io.Copy(tmp, r)
 	if copyErr != nil {
