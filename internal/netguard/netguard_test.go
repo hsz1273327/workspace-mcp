@@ -326,18 +326,48 @@ func TestIPv6SiteLocalAndTeredoBlocked(t *testing.T) {
 }
 
 func TestPathParamAndViewerBaseRejectMultiLayerPercentSmuggling(t *testing.T) {
-	for _, bad := range []string{"%0a", "%250a", "%252e%252e", "%252f", "a%0ab"} {
+	for _, bad := range []string{
+		"%0a", "%250a", "%2525250a",
+		"%3f", "%2525253f",
+		"%23", "%25252523",
+		"%252e%252e", "%252f", "a%0ab",
+	} {
 		if err := ValidatePathParam(bad); err == nil {
 			t.Errorf("ValidatePathParam(%q) succeeded, want error", bad)
 		}
 	}
+	for _, badPath := range []string{
+		"/v1/%2525250a",
+		"/v1/%2525250d",
+		"/v1/%2525252e%2525252e",
+	} {
+		if _, err := ValidateUnescapedPath(badPath); err == nil {
+			t.Errorf("ValidateUnescapedPath(%q) succeeded, want error", badPath)
+		}
+	}
 	for _, badURL := range []string{
 		"https://mcp.example.com/sub%250a",
+		"https://mcp.example.com/sub%2525250a",
 		"https://mcp.example.com/a%252e%252e/b",
 		"https://mcp.example.com/a%252fb",
+		"https://mcp.example.com/%252a",
+		"https://mcp.example.com/%253b",
+		"https://mcp.example.com/%2527",
 	} {
 		if _, err := ViewerBase(badURL); err == nil {
 			t.Errorf("ViewerBase(%q) succeeded, want error", badURL)
+		}
+	}
+	for _, badBase := range []string{
+		"https://api.example.com/v1%0a",
+		"https://api.example.com/v1%0d",
+		"https://api.example.com/v1%09",
+		"https://api.example.com/v1/%252f",
+		"https://api.example.com/v1/%252e%252e",
+		"https://api.example.com/v1/%2525250a",
+	} {
+		if _, err := ValidateSideloadBaseURL(badBase, false); err == nil {
+			t.Errorf("ValidateSideloadBaseURL(%q) succeeded, want error", badBase)
 		}
 	}
 }

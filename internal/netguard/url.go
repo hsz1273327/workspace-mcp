@@ -34,8 +34,10 @@ func ValidateSideloadBaseURL(raw string, allowPrivateDNS bool) (*url.URL, error)
 	} else if u.Scheme == "http" && !IsPrivateOrLocalHost(host) && !allowPrivateDNS {
 		return nil, fmt.Errorf("netguard: public target %q must use https:// (or set allow_private_dns for internal DNS)", host)
 	}
-	if err := validatePathNoTraversal(u.EscapedPath()); err != nil {
-		return nil, fmt.Errorf("netguard: invalid base URL path: %w", err)
+	if ep := u.EscapedPath(); ep != "" {
+		if _, err := ValidateUnescapedPath(ep); err != nil {
+			return nil, fmt.Errorf("netguard: invalid base URL path: %w", err)
+		}
 	}
 	return u, nil
 }
@@ -84,25 +86,40 @@ func ValidatePathParam(val string) error {
 	//Why: Iteratively unescape up to maxPathUnescapeDepth layers so double- or
 	// single-encoded controls (%0a, %250a) and traversal (%252e%252e, %252f)
 	// cannot pass path-param validation and be decoded by proxies/upstreams.
+	// Every decoded layer is validated, and remaining %XX beyond the depth cap
+	// fail closed so 4+ layer smuggling (e.g. %2525250a, %2525253f) is rejected.
 	cur := val
-	for depth := 0; depth <= maxPathUnescapeDepth; depth++ {
-		if hasControlOrSpace(cur) {
-			return fmt.Errorf("netguard: path parameter contains control characters or whitespace")
-		}
-		if strings.ContainsAny(cur, "/\\?#") {
-			return fmt.Errorf("netguard: path parameter must not contain path separators, query, or fragment")
-		}
-		if cur == "." || cur == ".." || strings.Contains(cur, "..") {
-			return fmt.Errorf("netguard: path parameter must not contain dot traversal")
-		}
-		if hasForbiddenPercentSequence(cur) {
-			return fmt.Errorf("netguard: path parameter contains forbidden percent-encoded sequence")
-		}
+	if err := validatePathParamLayer(cur); err != nil {
+		return err
+	}
+	for depth := 0; depth < maxPathUnescapeDepth; depth++ {
 		next, changed := unescapeValidPercentOnly(cur)
 		if !changed {
-			break
+			return nil
+		}
+		if err := validatePathParamLayer(next); err != nil {
+			return err
 		}
 		cur = next
+	}
+	if _, stillEncoded := unescapeValidPercentOnly(cur); stillEncoded {
+		return fmt.Errorf("netguard: path parameter exceeds maximum percent-encoding nesting depth")
+	}
+	return nil
+}
+
+func validatePathParamLayer(cur string) error {
+	if hasControlOrSpace(cur) {
+		return fmt.Errorf("netguard: path parameter contains control characters or whitespace")
+	}
+	if strings.ContainsAny(cur, "/\\?#") {
+		return fmt.Errorf("netguard: path parameter must not contain path separators, query, or fragment")
+	}
+	if cur == "." || cur == ".." || strings.Contains(cur, "..") {
+		return fmt.Errorf("netguard: path parameter must not contain dot traversal")
+	}
+	if hasForbiddenPercentSequence(cur) {
+		return fmt.Errorf("netguard: path parameter contains forbidden percent-encoded sequence")
 	}
 	return nil
 }
@@ -128,21 +145,33 @@ func ValidateUnescapedPath(rawPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("netguard: invalid percent-encoding in path: %w", err)
 	}
+	//Why: Validate every decoded layer and fail closed if valid %XX sequences
+	// remain after maxPathUnescapeDepth decodes so 4+ layer smuggling cannot bypass.
 	cur := firstUnescaped
-	for depth := 0; depth < maxPathUnescapeDepth; depth++ {
-		if hasControlOrSpace(strings.ReplaceAll(cur, " ", "")) {
-			return "", fmt.Errorf("netguard: path decodes to forbidden control characters")
-		}
-		if err := validatePathNoTraversal(cur); err != nil {
-			return "", err
-		}
+	if err := validateDecodedPathLayer(cur); err != nil {
+		return "", err
+	}
+	for depth := 1; depth < maxPathUnescapeDepth; depth++ {
 		next, changed := unescapeValidPercentOnly(cur)
 		if !changed {
-			break
+			return firstUnescaped, nil
+		}
+		if err := validateDecodedPathLayer(next); err != nil {
+			return "", err
 		}
 		cur = next
 	}
+	if _, stillEncoded := unescapeValidPercentOnly(cur); stillEncoded {
+		return "", fmt.Errorf("netguard: path exceeds maximum percent-encoding nesting depth")
+	}
 	return firstUnescaped, nil
+}
+
+func validateDecodedPathLayer(cur string) error {
+	if hasControlOrSpace(strings.ReplaceAll(cur, " ", "")) {
+		return fmt.Errorf("netguard: path decodes to forbidden control characters")
+	}
+	return validatePathNoTraversal(cur)
 }
 
 // ValidateResolvedPath validates an absolute resolved/redirect path (its
@@ -243,7 +272,7 @@ func ViewerBase(raw string) (string, error) {
 			return "", fmt.Errorf("netguard: invalid viewer base path: %w", err)
 		}
 	}
-	if err := validateCSPSafePath(u.Path, u.EscapedPath()); err != nil {
+	if err := validateCSPSafePath(u.EscapedPath()); err != nil {
 		return "", err
 	}
 	origin := formatOrigin(u)
@@ -391,13 +420,40 @@ func formatOrigin(u *url.URL) string {
 	return u.Scheme + "://" + host
 }
 
-// validateCSPSafePath rejects wildcards (*, %2a) and CSP delimiter/quote characters
-// in both decoded and escaped viewer base paths.
-func validateCSPSafePath(decodedPath, escapedPath string) error {
-	if strings.ContainsAny(decodedPath, "*;,'\"`<>") || strings.ContainsAny(escapedPath, "*;,'\"`<>") {
+// validateCSPSafePath rejects wildcards (*, %2a), CSP delimiter/quote characters,
+// and control characters at every iteratively decoded layer of a viewer base path.
+func validateCSPSafePath(escapedPath string) error {
+	//Why: Check CSP-forbidden delimiters, wildcards, and control characters at
+	// every iteratively decoded layer so multi-encoded payloads (%252a, %253b,
+	// %2527) cannot bypass the CSP source-expression fence.
+	cur := escapedPath
+	if err := checkCSPSafeLayer(cur); err != nil {
+		return err
+	}
+	for depth := 0; depth < maxPathUnescapeDepth; depth++ {
+		next, changed := unescapeValidPercentOnly(cur)
+		if !changed {
+			return nil
+		}
+		if err := checkCSPSafeLayer(next); err != nil {
+			return err
+		}
+		cur = next
+	}
+	if _, stillEncoded := unescapeValidPercentOnly(cur); stillEncoded {
+		return fmt.Errorf("netguard: viewer base path exceeds maximum percent-encoding nesting depth")
+	}
+	return nil
+}
+
+func checkCSPSafeLayer(cur string) error {
+	if hasControlOrSpace(cur) {
+		return fmt.Errorf("netguard: viewer base path contains forbidden control character or whitespace")
+	}
+	if strings.ContainsAny(cur, "*;,'\"`<>") {
 		return fmt.Errorf("netguard: viewer base path contains forbidden CSP wildcard or delimiter character")
 	}
-	if strings.Contains(strings.ToLower(escapedPath), "%2a") {
+	if strings.Contains(strings.ToLower(cur), "%2a") {
 		return fmt.Errorf("netguard: viewer base path must not contain percent-encoded wildcard (%%2a)")
 	}
 	return nil

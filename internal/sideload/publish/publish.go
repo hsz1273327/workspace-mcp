@@ -45,12 +45,14 @@ type stagedItem struct {
 	stagedName string
 	finalName  string
 	sizeBytes  int64
+	stagedInfo os.FileInfo
 }
 
 type movedItem struct {
 	dirRoot   *os.Root
 	finalName string
 	relPath   string
+	fileInfo  os.FileInfo
 }
 
 type publishedRecord struct {
@@ -165,7 +167,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 				copyLimit = remaining
 			}
 		}
-		stagedName, n, copyErr := copyToStagedInRoot(item.SourceRoot, item.SourcePath, dirRoot, copyLimit)
+		stagedName, n, stagedInfo, copyErr := copyToStagedInRoot(item.SourceRoot, item.SourcePath, dirRoot, copyLimit)
 		if copyErr != nil {
 			_ = dirRoot.Close()
 			batch.Cleanup()
@@ -178,6 +180,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 			stagedName: stagedName,
 			finalName:  segs[len(segs)-1],
 			sizeBytes:  n,
+			stagedInfo: stagedInfo,
 		})
 	}
 	return batch, nil
@@ -232,6 +235,7 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 			dirRoot:   item.dirRoot,
 			finalName: item.finalName,
 			relPath:   item.spec.RelPath,
+			fileInfo:  item.stagedInfo,
 		})
 		out = append(out, PublishedArtifact{
 			Path:      item.spec.RelPath,
@@ -280,7 +284,7 @@ func StageAndPublish(destRoot string, items []ArtifactSpec, limits Limits) ([]Pu
 	return PublishStaged(batch)
 }
 
-func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, maxBytes int64) (string, int64, error) {
+func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, maxBytes int64) (string, int64, os.FileInfo, error) {
 	var (
 		src *os.File
 		err error
@@ -291,13 +295,13 @@ func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, maxBytes int6
 		src, _, err = safefs.OpenRegularNoFollow(srcPath)
 	}
 	if err != nil {
-		return "", 0, errcode.Wrap(errcode.InvalidArtifact, "source artifact must be a regular non-symlink file", err)
+		return "", 0, nil, errcode.Wrap(errcode.InvalidArtifact, "source artifact must be a regular non-symlink file", err)
 	}
 	defer func() { _ = src.Close() }()
 
 	tmpName, tmp, err := createStagedFileInRoot(dirRoot)
 	if err != nil {
-		return "", 0, errcode.Wrap(errcode.ExecFailed, "failed creating staging file", err)
+		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed creating staging file", err)
 	}
 	var r io.Reader = src
 	if maxBytes > 0 {
@@ -311,30 +315,38 @@ func copyToStagedInRoot(srcRoot, srcPath string, dirRoot *os.Root, maxBytes int6
 	if copyErr != nil {
 		_ = tmp.Close()
 		_ = dirRoot.Remove(tmpName)
-		return "", 0, errcode.Wrap(errcode.ExecFailed, "failed staging artifact", copyErr)
+		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed staging artifact", copyErr)
 	}
 	if maxBytes > 0 && n > maxBytes {
 		_ = tmp.Close()
 		_ = dirRoot.Remove(tmpName)
-		return "", 0, errcode.Newf(errcode.InvalidArtifact, "artifact size exceeds limit of %d bytes", maxBytes)
+		return "", 0, nil, errcode.Newf(errcode.InvalidArtifact, "artifact size exceeds limit of %d bytes", maxBytes)
 	}
 	//Why: Match workspace outbox export permissions (0644) via fd-based Chmod so
 	// external OS consumers can read published artifacts without TOCTOU races.
 	if err := tmp.Chmod(0o644); err != nil {
 		_ = tmp.Close()
 		_ = dirRoot.Remove(tmpName)
-		return "", 0, errcode.Wrap(errcode.ExecFailed, "failed setting staged artifact mode", err)
+		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed setting staged artifact mode", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		_ = dirRoot.Remove(tmpName)
-		return "", 0, errcode.Wrap(errcode.ExecFailed, "failed syncing staged artifact", err)
+		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed syncing staged artifact", err)
+	}
+	//Why: Capture the staged temp file's fd-backed FileInfo before close so
+	// verifyStagedHandles and removeMoved can verify inode/type/size before rename or rollback.
+	stagedInfo, statErr := tmp.Stat()
+	if statErr != nil {
+		_ = tmp.Close()
+		_ = dirRoot.Remove(tmpName)
+		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed stating staged artifact", statErr)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = dirRoot.Remove(tmpName)
-		return "", 0, errcode.Wrap(errcode.ExecFailed, "failed closing staged artifact", err)
+		return "", 0, nil, errcode.Wrap(errcode.ExecFailed, "failed closing staged artifact", err)
 	}
-	return tmpName, n, nil
+	return tmpName, n, stagedInfo, nil
 }
 
 func createStagedFileInRoot(dirRoot *os.Root) (string, *os.File, error) {
@@ -359,6 +371,25 @@ func removeMoved(moved []movedItem) error {
 	var residual []string
 	var firstErr error
 	for i := len(moved) - 1; i >= 0; i-- {
+		curInfo, statErr := moved[i].dirRoot.Lstat(moved[i].finalName)
+		if statErr != nil {
+			if !errors.Is(statErr, os.ErrNotExist) {
+				residual = append(residual, moved[i].relPath)
+				if firstErr == nil {
+					firstErr = statErr
+				}
+			}
+			continue
+		}
+		//Why: Verify file identity before rollback deletion so a concurrent swap
+		// of an already-published item cannot cause rollback to delete an unrelated file.
+		if moved[i].fileInfo == nil || !os.SameFile(moved[i].fileInfo, curInfo) {
+			residual = append(residual, moved[i].relPath)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("published file %q inode changed before rollback", moved[i].relPath)
+			}
+			continue
+		}
 		if err := moved[i].dirRoot.Remove(moved[i].finalName); err != nil && !errors.Is(err, os.ErrNotExist) {
 			residual = append(residual, moved[i].relPath)
 			if firstErr == nil {
@@ -535,6 +566,16 @@ func verifyStagedHandles(batch *StagedBatch) error {
 		stagedParentInfo, spErr := item.dirRoot.Stat(".")
 		if pErr != nil || spErr != nil || !os.SameFile(stagedParentInfo, liveParentInfo) {
 			return errcode.Newf(errcode.ExecFailed, "staged parent directory for %q changed between stage and publish", item.spec.RelPath)
+		}
+		//Why: Re-verify the staged temp file's type, inode, and size right before
+		// rename so a symlink or file replacement of .workspace-mcp-stage-* after
+		// Stage fails closed instead of publishing attacker-controlled content.
+		curStagedInfo, stErr := item.dirRoot.Lstat(item.stagedName)
+		if stErr != nil {
+			return errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("staged temp file for %q unavailable before publish", item.spec.RelPath), stErr)
+		}
+		if !curStagedInfo.Mode().IsRegular() || item.stagedInfo == nil || !os.SameFile(item.stagedInfo, curStagedInfo) || curStagedInfo.Size() != item.sizeBytes {
+			return errcode.Newf(errcode.ExecFailed, "staged temp file for %q changed between stage and publish", item.spec.RelPath)
 		}
 	}
 	return nil

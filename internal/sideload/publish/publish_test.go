@@ -370,3 +370,82 @@ func TestPublishStagedFailsIfNestedSubdirSwappedAfterStage(t *testing.T) {
 		t.Fatalf("artifact must not be published into replacement directory, statErr=%v", statErr)
 	}
 }
+
+func TestPublishStagedRejectsSwappedStagedTempSymlink(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	dstDir := filepath.Join(tmp, "dst")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcFile := filepath.Join(srcDir, "a.txt")
+	if err := os.WriteFile(srcFile, []byte("legit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(tmp, "outside.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(dstDir, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcFile, RelPath: "a.txt", MIME: "text/plain"}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage error = %v", err)
+	}
+	stagedPath := filepath.Join(dstDir, batch.items[0].stagedName)
+	if err := os.Remove(stagedPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, stagedPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := PublishStaged(batch); err == nil {
+		t.Fatalf("expected PublishStaged to reject staged temp file replaced with symlink")
+	}
+	if _, statErr := os.Lstat(filepath.Join(dstDir, "a.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("final artifact must not exist after staged temp swap, statErr=%v", statErr)
+	}
+}
+
+func TestRemoveMovedRefusesToDeleteSwappedFile(t *testing.T) {
+	tmp := t.TempDir()
+	dstDir := filepath.Join(tmp, "dst")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirRoot, err := os.OpenRoot(dstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dirRoot.Close() }()
+
+	origPath := filepath.Join(dstDir, "a.txt")
+	if err := os.WriteFile(origPath, []byte("orig"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := dirRoot.Lstat("a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Atomically replace a.txt with an unrelated file (guaranteed new inode) before rollback runs.
+	replPath := filepath.Join(dstDir, "replacement.txt")
+	if err := os.WriteFile(replPath, []byte("replacement"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replPath, origPath); err != nil {
+		t.Fatal(err)
+	}
+
+	err = removeMoved([]movedItem{{dirRoot: dirRoot, finalName: "a.txt", relPath: "a.txt", fileInfo: origInfo}})
+	if err == nil {
+		t.Fatalf("expected removeMoved to report residual when file inode changed")
+	}
+	got, readErr := os.ReadFile(origPath)
+	if readErr != nil || string(got) != "replacement" {
+		t.Fatalf("replacement file must remain intact after rollback refusal, got=%q err=%v", string(got), readErr)
+	}
+}
