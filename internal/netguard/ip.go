@@ -2,6 +2,7 @@ package netguard
 
 import (
 	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -110,20 +111,21 @@ func extractEmbeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	}
 }
 
-// IsLoopbackHost reports whether host is a literal loopback IP or localhost name.
+// IsLoopbackHost reports whether host is a literal loopback IP (including
+// legacy numeric/octal/hex IPv4 shorthand) or localhost name.
 func IsLoopbackHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
-	if addr, err := netip.ParseAddr(h); err == nil {
+	if addr, ok := parseHostIPOrLegacyIPv4(h); ok {
 		return addr.Unmap().WithZone("").IsLoopback()
 	}
 	return false
 }
 
 // IsPrivateOrLocalHost reports whether host is localhost, host.docker.internal,
-// or a literal private/loopback IP address.
+// or a literal private/loopback IP address (including legacy IPv4 shorthand).
 func IsPrivateOrLocalHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
 	if h == "" {
@@ -132,8 +134,124 @@ func IsPrivateOrLocalHost(host string) bool {
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "host.docker.internal" {
 		return true
 	}
-	if addr, err := netip.ParseAddr(h); err == nil {
+	if addr, ok := parseHostIPOrLegacyIPv4(h); ok {
 		return IsPrivateOrLoopbackIP(addr)
 	}
 	return false
+}
+
+// parseHostIPOrLegacyIPv4 parses canonical IP literals and legacy inet_aton
+// IPv4 shorthand forms (e.g. 127.1, 2130706433, 0x7f.0.0.1, 0177.0.0.1).
+func parseHostIPOrLegacyIPv4(h string) (netip.Addr, bool) {
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr, true
+	}
+	return parseLegacyIPv4(h)
+}
+
+// isNonCanonicalNumericIPv4Host reports whether host is a non-canonical
+// numeric/octal/hex IPv4-like literal (including invalid overflows like 0999)
+// that OS resolvers or browsers may interpret as an IPv4 address.
+// Why: Rejecting non-canonical numeric hosts fail-closed prevents bypasses such
+// as https://2130706433/ or https://0177.0.0.1/ being treated as public DNS names.
+func isNonCanonicalNumericIPv4Host(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+	if h == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return false
+	}
+	if _, ok := parseLegacyIPv4(h); ok {
+		return true
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if !isNumericIPv4Part(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericIPv4Part(p string) bool {
+	if p == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "0x") {
+		if len(p) == 2 {
+			return false
+		}
+		for i := 2; i < len(p); i++ {
+			c := p[i]
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseLegacyIPv4(h string) (netip.Addr, bool) {
+	if h == "" {
+		return netip.Addr{}, false
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, p := range parts {
+		if p == "" || p[0] == '+' || p[0] == '-' {
+			return netip.Addr{}, false
+		}
+		base := 10
+		digits := p
+		switch {
+		case strings.HasPrefix(p, "0x"):
+			base = 16
+			digits = p[2:]
+		case len(p) > 1 && p[0] == '0':
+			base = 8
+			digits = p[1:]
+		}
+		if digits == "" {
+			return netip.Addr{}, false
+		}
+		v, err := strconv.ParseUint(digits, base, 32)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip uint32
+	switch len(vals) {
+	case 1:
+		ip = uint32(vals[0])
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1])
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2])
+	case 4:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3])
+	}
+	return netip.AddrFrom4([4]byte{byte(ip >> 24), byte(ip >> 16), byte(ip >> 8), byte(ip)}), true
 }

@@ -189,6 +189,10 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 	if batch == nil || batch.closed || len(batch.items) == 0 {
 		return nil, nil, errcode.New(errcode.InvalidArtifact, "no staged artifacts to publish")
 	}
+	if err := verifyStagedHandles(batch); err != nil {
+		batch.Cleanup()
+		return nil, nil, err
+	}
 
 	// Pre-publish metadata conflict check inside pinned roots before any rename.
 	for _, item := range batch.items {
@@ -488,4 +492,50 @@ func removeCreatedDirsVerified(baseRoot *os.Root, createdDirs []createdDirRecord
 		}
 		_ = baseRoot.Remove(relOS)
 	}
+}
+
+// verifyStagedHandles re-opens canonicalRoot and each item's parent directory
+// under the live path and verifies os.SameFile against the handles pinned during
+// Stage.
+// Why: Stage runs outside the publish critical section; if the destination root
+// or an intermediate directory is renamed/replaced before PublishStaged, cached
+// dirRoot handles would otherwise publish into the moved directory.
+func verifyStagedHandles(batch *StagedBatch) error {
+	liveRoot, _, err := safefs.OpenPinnedDir(batch.canonicalRoot, "")
+	if err != nil {
+		return errcode.Wrap(errcode.ExecFailed, "destination root unavailable before publish", err)
+	}
+	defer func() { _ = liveRoot.Close() }()
+
+	liveRootInfo, err := liveRoot.Stat(".")
+	if err != nil || batch.rootInfo == nil || !os.SameFile(batch.rootInfo, liveRootInfo) {
+		return errcode.New(errcode.ExecFailed, "destination root inode changed between stage and publish")
+	}
+	if batch.destRoot != nil {
+		stagedRootInfo, sErr := batch.destRoot.Stat(".")
+		if sErr != nil || !os.SameFile(stagedRootInfo, liveRootInfo) {
+			return errcode.New(errcode.ExecFailed, "staged destination root handle no longer matches live root")
+		}
+	}
+	for _, item := range batch.items {
+		segs, segErr := safefs.ParseSafeRelSegments(item.spec.RelPath, true)
+		if segErr != nil {
+			return errcode.Wrap(errcode.InvalidArtifact, "invalid staged destination path", segErr)
+		}
+		parentRel := ""
+		if len(segs) > 1 {
+			parentRel = filepath.Join(segs[:len(segs)-1]...)
+		}
+		liveParent, openErr := safefs.OpenPinnedSubdirNoCreate(liveRoot, parentRel)
+		if openErr != nil {
+			return errcode.Wrap(errcode.ExecFailed, "staged destination parent directory changed before publish", openErr)
+		}
+		liveParentInfo, pErr := liveParent.Stat(".")
+		_ = liveParent.Close()
+		stagedParentInfo, spErr := item.dirRoot.Stat(".")
+		if pErr != nil || spErr != nil || !os.SameFile(stagedParentInfo, liveParentInfo) {
+			return errcode.Newf(errcode.ExecFailed, "staged parent directory for %q changed between stage and publish", item.spec.RelPath)
+		}
+	}
+	return nil
 }

@@ -285,7 +285,9 @@ func scrubJSONEscapedSpans(s string, variants []string, marker string) string {
 	cur := s
 	curStart := make([]int, len(s))
 	curEnd := make([]int, len(s))
-	for i := range s {
+	//Why: Iterate by byte index (not range s, which yields only rune starts)
+	// so every UTF-8 continuation byte has valid [i, i+1) coordinates.
+	for i := 0; i < len(s); i++ {
 		curStart[i] = i
 		curEnd[i] = i + 1
 	}
@@ -314,10 +316,11 @@ func scrubJSONEscapedSpans(s string, variants []string, marker string) string {
 				}
 			}
 			if matchedLen > 0 {
-				hits = append(hits, span{
-					start: nextStart[pos],
-					end:   nextEnd[pos+matchedLen-1],
-				})
+				start := nextStart[pos]
+				end := nextEnd[pos+matchedLen-1]
+				if start >= 0 && end > start && end <= len(s) {
+					hits = append(hits, span{start: start, end: end})
+				}
 				pos += matchedLen
 			} else {
 				pos++

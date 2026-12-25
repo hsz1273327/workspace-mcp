@@ -19,6 +19,9 @@ func ValidateSideloadBaseURL(raw string, allowPrivateDNS bool) (*url.URL, error)
 		return nil, err
 	}
 	host := u.Hostname()
+	if isNonCanonicalNumericIPv4Host(host) {
+		return nil, fmt.Errorf("netguard: non-canonical numeric IPv4 host %q is not permitted", host)
+	}
 	//Why: Strip a single trailing dot before IP literal detection so hosts like
 	// "169.254.169.254." cannot bypass blocked/private IP classification as hostnames.
 	if addr, ipErr := netip.ParseAddr(strings.TrimSuffix(host, ".")); ipErr == nil {
@@ -78,17 +81,28 @@ func ValidatePathParam(val string) error {
 	if val == "" {
 		return fmt.Errorf("netguard: path parameter must not be empty")
 	}
-	if hasControlOrSpace(val) {
-		return fmt.Errorf("netguard: path parameter contains control characters or whitespace")
-	}
-	if strings.ContainsAny(val, "/\\?#") {
-		return fmt.Errorf("netguard: path parameter must not contain path separators, query, or fragment")
-	}
-	if val == "." || val == ".." || strings.Contains(val, "..") {
-		return fmt.Errorf("netguard: path parameter must not contain dot traversal")
-	}
-	if hasForbiddenPercentSequence(val) {
-		return fmt.Errorf("netguard: path parameter contains forbidden percent-encoded sequence")
+	//Why: Iteratively unescape up to maxPathUnescapeDepth layers so double- or
+	// single-encoded controls (%0a, %250a) and traversal (%252e%252e, %252f)
+	// cannot pass path-param validation and be decoded by proxies/upstreams.
+	cur := val
+	for depth := 0; depth <= maxPathUnescapeDepth; depth++ {
+		if hasControlOrSpace(cur) {
+			return fmt.Errorf("netguard: path parameter contains control characters or whitespace")
+		}
+		if strings.ContainsAny(cur, "/\\?#") {
+			return fmt.Errorf("netguard: path parameter must not contain path separators, query, or fragment")
+		}
+		if cur == "." || cur == ".." || strings.Contains(cur, "..") {
+			return fmt.Errorf("netguard: path parameter must not contain dot traversal")
+		}
+		if hasForbiddenPercentSequence(cur) {
+			return fmt.Errorf("netguard: path parameter contains forbidden percent-encoded sequence")
+		}
+		next, changed := unescapeValidPercentOnly(cur)
+		if !changed {
+			break
+		}
+		cur = next
 	}
 	return nil
 }
@@ -122,11 +136,8 @@ func ValidateUnescapedPath(rawPath string) (string, error) {
 		if err := validatePathNoTraversal(cur); err != nil {
 			return "", err
 		}
-		next, uerr := url.PathUnescape(cur)
-		if uerr != nil {
-			return "", fmt.Errorf("netguard: invalid nested percent-encoding in path: %w", uerr)
-		}
-		if next == cur {
+		next, changed := unescapeValidPercentOnly(cur)
+		if !changed {
 			break
 		}
 		cur = next
@@ -227,8 +238,10 @@ func ViewerBase(raw string) (string, error) {
 	if hasControlOrSpace(u.Path) {
 		return "", fmt.Errorf("netguard: viewer base path contains forbidden control character or whitespace")
 	}
-	if err := validatePathNoTraversal(u.EscapedPath()); err != nil {
-		return "", fmt.Errorf("netguard: invalid viewer base path: %w", err)
+	if u.EscapedPath() != "" {
+		if _, err := ValidateUnescapedPath(u.EscapedPath()); err != nil {
+			return "", fmt.Errorf("netguard: invalid viewer base path: %w", err)
+		}
 	}
 	if err := validateCSPSafePath(u.Path, u.EscapedPath()); err != nil {
 		return "", err
@@ -388,4 +401,50 @@ func validateCSPSafePath(decodedPath, escapedPath string) error {
 		return fmt.Errorf("netguard: viewer base path must not contain percent-encoded wildcard (%%2a)")
 	}
 	return nil
+}
+
+// unescapeValidPercentOnly decodes valid %XX hex sequences in s while leaving
+// literal '%' characters followed by non-hex bytes intact.
+// Why: Paths containing a literal percent sign (encoded as %25, e.g. /%25v1)
+// decode to %v1 on layer 1; url.PathUnescape would error on %v1, whereas
+// decoding only valid %XX sequences preserves literal % while still catching
+// nested smuggling such as /%25v1/%252e%252e.
+func unescapeValidPercentOnly(s string) (string, bool) {
+	if !strings.ContainsRune(s, '%') {
+		return s, false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := fromHexDigit(s[i+1])
+			lo, ok2 := fromHexDigit(s[i+2])
+			if ok1 && ok2 {
+				b.WriteByte(hi<<4 | lo)
+				i += 3
+				changed = true
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
+}
+
+func fromHexDigit(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }

@@ -324,3 +324,39 @@ func TestIPv6SiteLocalAndTeredoBlocked(t *testing.T) {
 		}
 	}
 }
+
+func TestPathParamAndViewerBaseRejectMultiLayerPercentSmuggling(t *testing.T) {
+	for _, bad := range []string{"%0a", "%250a", "%252e%252e", "%252f", "a%0ab"} {
+		if err := ValidatePathParam(bad); err == nil {
+			t.Errorf("ValidatePathParam(%q) succeeded, want error", bad)
+		}
+	}
+	for _, badURL := range []string{
+		"https://mcp.example.com/sub%250a",
+		"https://mcp.example.com/a%252e%252e/b",
+		"https://mcp.example.com/a%252fb",
+	} {
+		if _, err := ViewerBase(badURL); err == nil {
+			t.Errorf("ViewerBase(%q) succeeded, want error", badURL)
+		}
+	}
+}
+
+func TestLegacyNumericIPv4HostClassificationAndRejection(t *testing.T) {
+	legacyLoopbacks := []string{"127.1", "127.0.1", "2130706433", "0x7f.0.0.1", "0x7f000001", "0177.0.0.1"}
+	for _, h := range legacyLoopbacks {
+		if !IsLoopbackHost(h) {
+			t.Errorf("IsLoopbackHost(%q) = false, want true", h)
+		}
+		if !IsPrivateOrLocalHost(h) {
+			t.Errorf("IsPrivateOrLocalHost(%q) = false, want true", h)
+		}
+		rawURL := "https://" + h + "/api"
+		if IsPublicHTTPSBaseURL(rawURL) {
+			t.Errorf("IsPublicHTTPSBaseURL(%q) = true, want false", rawURL)
+		}
+		if _, err := ValidateSideloadBaseURL(rawURL, false); err == nil {
+			t.Errorf("ValidateSideloadBaseURL(%q, false) succeeded, want error", rawURL)
+		}
+	}
+}

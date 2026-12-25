@@ -172,3 +172,18 @@ func TestRedactorMultiLayerJSONEscapes(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactorMixedEscapedAndLiteralMultibyteEnding(t *testing.T) {
+	r := New("秘密")
+	in := `{"k":"\u79d8密"}`
+	got := r.ScrubString(in)
+	if strings.Contains(got, "密") || strings.Contains(got, `秘`) {
+		t.Fatalf("mixed escaped+literal multibyte secret leaked: %q", got)
+	}
+	if got != `{"k":"`+Placeholder+`"}` {
+		t.Fatalf("unexpected scrubbed output: %q", got)
+	}
+	if gotB := string(r.ScrubBytes([]byte(in))); gotB != got {
+		t.Fatalf("ScrubBytes mismatch: %q != %q", gotB, got)
+	}
+}
