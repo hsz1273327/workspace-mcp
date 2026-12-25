@@ -147,8 +147,26 @@ func descendPinnedDir(cur *os.Root, seg string) (*os.Root, error) {
 
 // OpenPinnedSubdirTracked traverses or creates relDir directly inside an already
 // pinned baseRoot using inode-verified handles, returning the pinned subdirectory
+// CreatedDir records a directory created by OpenPinnedSubdirTrackedInfo along
+// with its creation-time FileInfo identity for TOCTOU-safe cleanup/rollback.
+type CreatedDir struct {
+	Rel  string
+	Info os.FileInfo
+}
+
 // handle (never closing baseRoot) and newly created slash-separated relative dirs.
 func OpenPinnedSubdirTracked(baseRoot *os.Root, relDir string) (*os.Root, []string, error) {
+	cur, created, err := OpenPinnedSubdirTrackedInfo(baseRoot, relDir)
+	names := make([]string, len(created))
+	for i, c := range created {
+		names[i] = c.Rel
+	}
+	return cur, names, err
+}
+
+// OpenPinnedSubdirTrackedInfo creates/traverses relDir inside baseRoot while
+// recording each newly created directory's Lstat identity at creation time.
+func OpenPinnedSubdirTrackedInfo(baseRoot *os.Root, relDir string) (*os.Root, []CreatedDir, error) {
 	if baseRoot == nil {
 		return nil, nil, fmt.Errorf("safefs: pinned base root must not be nil")
 	}
@@ -164,14 +182,15 @@ func OpenPinnedSubdirTracked(baseRoot *os.Root, relDir string) (*os.Root, []stri
 		_ = cur.Close()
 		return nil, nil, err
 	}
-	var created []string
+	var created []CreatedDir
 	for i, seg := range segs {
+		made := false
 		fi, statErr := cur.Lstat(seg)
 		if statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
 				mkErr := cur.Mkdir(seg, 0o755)
 				if mkErr == nil {
-					created = append(created, filepath.ToSlash(filepath.Join(segs[:i+1]...)))
+					made = true
 				} else if !errors.Is(mkErr, os.ErrExist) {
 					_ = cur.Close()
 					return nil, created, fmt.Errorf("safefs: mkdir %q: %w", seg, mkErr)
@@ -206,6 +225,9 @@ func OpenPinnedSubdirTracked(baseRoot *os.Root, relDir string) (*os.Root, []stri
 				return nil, created, fmt.Errorf("safefs: stat opened subdir %q: %w", seg, openedStatErr)
 			}
 			return nil, created, fmt.Errorf("safefs: directory segment %q changed concurrently", seg)
+		}
+		if made {
+			created = append(created, CreatedDir{Rel: filepath.ToSlash(filepath.Join(segs[:i+1]...)), Info: openedInfo})
 		}
 		cur = next
 	}
@@ -246,6 +268,37 @@ func OpenPinnedSubdirNoCreate(baseRoot *os.Root, relDir string) (*os.Root, error
 
 // RemoveEmptyDirsInRoot removes empty relative directories inside an already
 // pinned baseRoot in deepest-first order without reopening baseRoot by path.
+// RemoveEmptyDirsVerifiedInRoot removes empty directories in deepest-first order
+// only when each entry is still a non-symlink directory matching its creation-time inode.
+func RemoveEmptyDirsVerifiedInRoot(baseRoot *os.Root, createdDirs []CreatedDir) {
+	if baseRoot == nil || len(createdDirs) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(createdDirs))
+	unique := make([]CreatedDir, 0, len(createdDirs))
+	for _, d := range createdDirs {
+		if _, ok := seen[d.Rel]; !ok && d.Rel != "" && d.Rel != "." && d.Info != nil {
+			seen[d.Rel] = struct{}{}
+			unique = append(unique, d)
+		}
+	}
+	sort.Slice(unique, func(i, j int) bool {
+		di, dj := strings.Count(unique[i].Rel, "/"), strings.Count(unique[j].Rel, "/")
+		if di != dj {
+			return di > dj
+		}
+		return unique[i].Rel > unique[j].Rel
+	})
+	for _, d := range unique {
+		p := filepath.FromSlash(d.Rel)
+		fi, err := baseRoot.Lstat(p)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || !os.SameFile(d.Info, fi) {
+			continue
+		}
+		_ = baseRoot.Remove(p)
+	}
+}
+
 func RemoveEmptyDirsInRoot(baseRoot *os.Root, createdDirs []string) {
 	if baseRoot == nil || len(createdDirs) == 0 {
 		return

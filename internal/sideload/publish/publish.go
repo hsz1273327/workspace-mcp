@@ -9,8 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/safefs"
@@ -74,7 +72,7 @@ type StagedBatch struct {
 	destRoot      *os.Root
 	rootInfo      os.FileInfo
 	items         []stagedItem
-	createdDirs   []string
+	createdDirs   []safefs.CreatedDir
 	closed        bool
 }
 
@@ -89,7 +87,7 @@ func (b *StagedBatch) Cleanup() {
 		_ = item.dirRoot.Remove(item.stagedName)
 		_ = item.dirRoot.Close()
 	}
-	safefs.RemoveEmptyDirsInRoot(b.destRoot, b.createdDirs)
+	safefs.RemoveEmptyDirsVerifiedInRoot(b.destRoot, b.createdDirs)
 	if b.destRoot != nil {
 		_ = b.destRoot.Close()
 	}
@@ -143,7 +141,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 		if len(segs) > 1 {
 			parentRel = filepath.Join(segs[:len(segs)-1]...)
 		}
-		dirRoot, created, dirErr := safefs.OpenPinnedSubdirTracked(pinnedRoot, parentRel)
+		dirRoot, created, dirErr := safefs.OpenPinnedSubdirTrackedInfo(pinnedRoot, parentRel)
 		batch.createdDirs = append(batch.createdDirs, created...)
 		if dirErr != nil {
 			batch.Cleanup()
@@ -264,7 +262,10 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		}
 		records[i] = publishedRecord{relPath: item.spec.RelPath, parentInfo: parentInfo, fileInfo: item.stagedInfo}
 	}
-	createdRecs := captureCreatedDirRecords(batch.destRoot, batch.createdDirs)
+	createdRecs := make([]createdDirRecord, len(batch.createdDirs))
+	for i, cd := range batch.createdDirs {
+		createdRecs[i] = createdDirRecord{rel: cd.Rel, info: cd.Info}
+	}
 
 	// Close pinned handles after successful publish; rollback re-pins without EvalSymlinks.
 	batch.closed = true
@@ -408,33 +409,6 @@ func removeMoved(moved []movedItem) error {
 		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
 	}
 	return nil
-}
-
-func captureCreatedDirRecords(baseRoot *os.Root, createdDirs []string) []createdDirRecord {
-	if baseRoot == nil || len(createdDirs) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(createdDirs))
-	unique := make([]string, 0, len(createdDirs))
-	for _, d := range createdDirs {
-		if _, ok := seen[d]; !ok && d != "" && d != "." {
-			seen[d] = struct{}{}
-			unique = append(unique, d)
-		}
-	}
-	sort.Slice(unique, func(i, j int) bool {
-		di, dj := strings.Count(unique[i], "/"), strings.Count(unique[j], "/")
-		if di != dj {
-			return di > dj
-		}
-		return unique[i] > unique[j]
-	})
-	recs := make([]createdDirRecord, 0, len(unique))
-	for _, rel := range unique {
-		info, _ := baseRoot.Lstat(filepath.FromSlash(rel))
-		recs = append(recs, createdDirRecord{rel: rel, info: info})
-	}
-	return recs
 }
 
 func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo, records []publishedRecord, createdDirs []createdDirRecord) error {

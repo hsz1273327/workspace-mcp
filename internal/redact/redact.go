@@ -198,15 +198,28 @@ func applyMergedSpans(s string, hits []redactSpan, marker string) string {
 	return b.String()
 }
 
+func plusToSpace(s string) string {
+	if !strings.ContainsRune(s, '+') {
+		return s
+	}
+	return strings.ReplaceAll(s, "+", " ")
+}
+
 func scrubRawSpans(s string, variants []string, marker string) string {
 	var hits []redactSpan
-	for pos := 0; pos < len(s); pos++ {
-		for _, v := range variants {
-			if v != "" && len(v) <= len(s)-pos && strings.HasPrefix(s[pos:], v) {
-				hits = append(hits, redactSpan{start: pos, end: pos + len(v)})
-				break
+	scan := func(view string) {
+		for pos := 0; pos < len(view); pos++ {
+			for _, v := range variants {
+				if v != "" && len(v) <= len(view)-pos && strings.HasPrefix(view[pos:], v) {
+					hits = append(hits, redactSpan{start: pos, end: pos + len(v)})
+					break
+				}
 			}
 		}
+	}
+	scan(s)
+	if alt := plusToSpace(s); alt != s {
+		scan(alt)
 	}
 	return applyMergedSpans(s, hits, marker)
 }
@@ -217,13 +230,6 @@ func scrubRawSpans(s string, variants []string, marker string) string {
 // sk\u002Flive%2Dkey) are scrubbed without leaving fragments.
 func scrubComposedEscapedSpans(s string, variants []string, marker string) string {
 	var hits []redactSpan
-	cur := s
-	curStart := make([]int, len(s))
-	curEnd := make([]int, len(s))
-	for i := 0; i < len(s); i++ {
-		curStart[i] = i
-		curEnd[i] = i + 1
-	}
 	collectHits := func(view string, starts, ends []int) {
 		for pos := 0; pos < len(view); pos++ {
 			for _, v := range variants {
@@ -238,34 +244,49 @@ func scrubComposedEscapedSpans(s string, variants []string, marker string) strin
 			}
 		}
 	}
-	compose := func(decoded []byte, stepStart, stepEnd []int) (string, []int, []int) {
-		nextStart := make([]int, len(decoded))
-		nextEnd := make([]int, len(decoded))
-		for k := range decoded {
-			nextStart[k] = curStart[stepStart[k]]
-			nextEnd[k] = curEnd[stepEnd[k]-1]
+	runView := func(initial string) {
+		cur := initial
+		curStart := make([]int, len(initial))
+		curEnd := make([]int, len(initial))
+		for i := 0; i < len(initial); i++ {
+			curStart[i] = i
+			curEnd[i] = i + 1
 		}
-		return string(decoded), nextStart, nextEnd
+		compose := func(decoded []byte, stepStart, stepEnd []int) (string, []int, []int) {
+			nextStart := make([]int, len(decoded))
+			nextEnd := make([]int, len(decoded))
+			for k := range decoded {
+				nextStart[k] = curStart[stepStart[k]]
+				nextEnd[k] = curEnd[stepEnd[k]-1]
+			}
+			return string(decoded), nextStart, nextEnd
+		}
+		for depth := 0; depth < maxJSONEscapeDecodeDepth; depth++ {
+			roundChanged := false
+			if strings.ContainsRune(cur, '%') {
+				if decoded, ss, se, changed := decodePercentWithSpans(cur); changed && len(decoded) > 0 {
+					cur, curStart, curEnd = compose(decoded, ss, se)
+					collectHits(cur, curStart, curEnd)
+					roundChanged = true
+				}
+			}
+			if strings.ContainsRune(cur, '\\') {
+				if decoded, ss, se, changed := decodeJSONEscapesWithSpans(cur); changed && len(decoded) > 0 {
+					cur, curStart, curEnd = compose(decoded, ss, se)
+					collectHits(cur, curStart, curEnd)
+					roundChanged = true
+				}
+			}
+			if !roundChanged {
+				break
+			}
+		}
 	}
-	for depth := 0; depth < maxJSONEscapeDecodeDepth; depth++ {
-		roundChanged := false
-		if strings.ContainsRune(cur, '%') {
-			if decoded, ss, se, changed := decodePercentWithSpans(cur); changed && len(decoded) > 0 {
-				cur, curStart, curEnd = compose(decoded, ss, se)
-				collectHits(cur, curStart, curEnd)
-				roundChanged = true
-			}
-		}
-		if strings.ContainsRune(cur, '\\') {
-			if decoded, ss, se, changed := decodeJSONEscapesWithSpans(cur); changed && len(decoded) > 0 {
-				cur, curStart, curEnd = compose(decoded, ss, se)
-				collectHits(cur, curStart, curEnd)
-				roundChanged = true
-			}
-		}
-		if !roundChanged {
-			break
-		}
+	runView(s)
+	//Why: Run composed decoding on a 1:1 plus-to-space copy BEFORE percent decoding
+	// so query-encoded spaces ('+') become ' ' while '%2B' decodes to literal '+'.
+	if alt := plusToSpace(s); alt != s {
+		runView(alt)
 	}
 	return applyMergedSpans(s, hits, marker)
 }

@@ -2,6 +2,7 @@ package netguard
 
 import (
 	"net/netip"
+	"net/url"
 	"testing"
 )
 
@@ -402,5 +403,18 @@ func TestNonASCIIHostRejectedFailClosed(t *testing.T) {
 		if _, err := ValidateSideloadBaseURL(rawURL, false); err == nil {
 			t.Errorf("ValidateSideloadBaseURL(%q, false) succeeded, want error", rawURL)
 		}
+	}
+}
+
+func TestJoinEndpointPathBlocksComposedPercentSequence(t *testing.T) {
+	base, err := url.Parse("https://api.example.com/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := JoinEndpointPath(base, "/{a}{b}", map[string]string{"a": "%", "b": "0a"}); err == nil {
+		t.Fatalf("expected adjacent placeholder percent-sequence %%0a to be rejected")
+	}
+	if _, err := JoinEndpointPath(base, "/{a}3f", map[string]string{"a": "%"}); err == nil {
+		t.Fatalf("expected placeholder+literal percent-sequence %%3f to be rejected")
 	}
 }

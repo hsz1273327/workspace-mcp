@@ -201,7 +201,10 @@ func JoinEndpointPath(base *url.URL, endpointPath string, pathParams map[string]
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePathNoTraversal(expanded); err != nil {
+	//Why: Adjacent placeholders or placeholder+literal suffixes can combine safe
+	// segments into forbidden encoded sequences (e.g. "%" + "0a" -> "%0a"); re-run
+	// full iterative percent-decode validation over the concatenated path.
+	if err := validateExpandedPath(expanded); err != nil {
 		return nil, err
 	}
 
@@ -366,6 +369,44 @@ func expandPathParams(tmpl string, params map[string]string) (string, error) {
 		i += end + 2
 	}
 	return b.String(), nil
+}
+
+// validateExpandedPath runs bounded iterative percent-decoding over an expanded
+// endpoint path (allowing literal spaces from %20 template/param segments) and
+// rejects control chars, query/fragment delimiters, backslashes, empty/dot
+// segments, and forbidden percent sequences at every layer.
+const maxPercentDecodeDepth = 4
+
+func validateExpandedPath(expanded string) error {
+	cur := expanded
+	for depth := 0; depth <= maxPercentDecodeDepth; depth++ {
+		if err := validatePathNoTraversal(cur); err != nil {
+			return err
+		}
+		for _, r := range cur {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("netguard: expanded endpoint path contains control characters")
+			}
+		}
+		if strings.ContainsAny(cur, "?#") {
+			return fmt.Errorf("netguard: expanded endpoint path must not contain query or fragment delimiters")
+		}
+		if !strings.ContainsRune(cur, '%') {
+			return nil
+		}
+		if depth == maxPercentDecodeDepth {
+			return fmt.Errorf("netguard: expanded endpoint path exceeds maximum percent-encoding depth")
+		}
+		decoded, err := url.PathUnescape(cur)
+		if err != nil {
+			return fmt.Errorf("netguard: invalid percent-encoding in expanded endpoint path: %w", err)
+		}
+		if decoded == cur {
+			return nil
+		}
+		cur = decoded
+	}
+	return nil
 }
 
 func validatePathNoTraversal(p string) error {

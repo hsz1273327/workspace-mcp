@@ -221,3 +221,17 @@ func TestRedactorComposedPercentAndJSONEscapes(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactorQueryPlusSpaceAndMixedPercent(t *testing.T) {
+	r := New("Bearer tok+/x")
+	for _, payload := range []string{
+		"Bearer+to%6b%2B%2Fx",
+		"Bearer+tok%2b%2Fx",
+		"Bearer+tok%2B/x",
+	} {
+		got := r.ScrubString("auth=" + payload)
+		if strings.Contains(got, "tok") || got != "auth="+Placeholder {
+			t.Fatalf("plus-encoded space secret leaked: in=%q got=%q", payload, got)
+		}
+	}
+}
