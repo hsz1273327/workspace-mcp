@@ -162,3 +162,31 @@ func TestParseSafeRelSegmentsForOSWindowsReservedDeviceNames(t *testing.T) {
 		t.Errorf("ParseSafeRelSegmentsForOS(CON.txt, linux) unexpected error: %v", err)
 	}
 }
+
+func TestOpenPinnedSubdirTrackedInfoRecordsCreatedDirOnPostMkdirFailure(t *testing.T) {
+	baseDir := t.TempDir()
+	baseRoot, err := os.OpenRoot(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = baseRoot.Close() }()
+
+	prevHook := openPinnedSubdirAfterLstatHook
+	t.Cleanup(func() { openPinnedSubdirAfterLstatHook = prevHook })
+	openPinnedSubdirAfterLstatHook = func(cur *os.Root, seg string) {
+		if seg == "fresh" {
+			// Rename fresh away (keeping its inode allocated) and recreate fresh so SameFile fails deterministically.
+			_ = os.Rename(filepath.Join(baseDir, seg), filepath.Join(baseDir, seg+"_moved"))
+			_ = cur.Mkdir(seg, 0o755)
+		}
+	}
+
+	sub, created, err := OpenPinnedSubdirTrackedInfo(baseRoot, "fresh")
+	if err == nil {
+		_ = sub.Close()
+		t.Fatalf("expected concurrent directory replacement error")
+	}
+	if len(created) != 1 || created[0].Rel != "fresh" || created[0].Info == nil {
+		t.Fatalf("expected created slice to record newly created dir 'fresh' with FileInfo, got %+v", created)
+	}
+}

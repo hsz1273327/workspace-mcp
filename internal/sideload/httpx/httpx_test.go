@@ -551,3 +551,12 @@ func TestRejectsDuplicateContentEncodingHeaders(t *testing.T) {
 		t.Fatalf("expected duplicate Content-Encoding headers to be rejected fail-closed")
 	}
 }
+
+func TestNilClientDoReturnsInvalidParams(t *testing.T) {
+	var c *Client
+	if _, err := c.Do(context.Background(), context.Background(), Request{Method: http.MethodGet}); err == nil {
+		t.Fatalf("expected error on nil Client.Do")
+	} else if code, ok := errcode.CodeOf(err); !ok || code != errcode.InvalidParams {
+		t.Fatalf("expected invalid_params on nil Client.Do, got %v", err)
+	}
+}

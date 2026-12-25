@@ -83,6 +83,11 @@ func ValidateResolvedPath(basePath, escapedPath string) error {
 	if err := validateRawSegments(escapedPath); err != nil {
 		return err
 	}
+	//Why: Reject percent-encoded forward slashes (%2f/%2F) before unescaping so
+	// remote redirects cannot introduce client/upstream path-segment ambiguity.
+	if strings.Contains(strings.ToLower(escapedPath), "%2f") {
+		return fmt.Errorf("netguard: resolved path must not contain percent-encoded slash")
+	}
 	//Why: Remote servers may legitimately return single-layer percent-encoded
 	// Location paths (e.g. /api/v1/files/foo%20bar or UTF-8). Allow exactly one
 	// decode and fail closed if any '%' remains to block multi-layer smuggling.
@@ -221,6 +226,9 @@ func parseStrictBaseURL(raw string) (*url.URL, string, netip.Addr, bool, error) 
 	canonicalHost, addr, isIP, err := parseStrictHost(u.Hostname())
 	if err != nil {
 		return nil, "", netip.Addr{}, false, err
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, "", netip.Addr{}, false, fmt.Errorf("netguard: URL host %q must not end with empty port separator ':'", u.Host)
 	}
 	if port := u.Port(); port != "" {
 		if _, err := parseCanonicalPort(port); err != nil {

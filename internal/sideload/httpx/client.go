@@ -144,6 +144,9 @@ func (c *Client) BuildURL(endpointPath string, pathParams map[string]string, que
 // Do executes req against the configured sideload target with cancellation
 // attribution, per-hop SSRF IP locking, bounded decompression, and redaction.
 func (c *Client) Do(reqCtx, moduleCtx context.Context, req Request) (*Response, error) {
+	if c == nil || c.baseURL == nil {
+		return nil, errcode.New(errcode.InvalidParams, "uninitialized httpx client")
+	}
 	mergedCtx, cancelMerge, cancelSource := MergeCancelContext(reqCtx, moduleCtx)
 	defer cancelMerge()
 	if cancelSource() == CancelShutdown {

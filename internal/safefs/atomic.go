@@ -164,6 +164,9 @@ func OpenPinnedSubdirTracked(baseRoot *os.Root, relDir string) (*os.Root, []stri
 	return cur, names, err
 }
 
+// openPinnedSubdirAfterLstatHook is a test-only seam invoked between Lstat and OpenRoot.
+var openPinnedSubdirAfterLstatHook func(cur *os.Root, seg string)
+
 // OpenPinnedSubdirTrackedInfo creates/traverses relDir inside baseRoot while
 // recording each newly created directory's Lstat identity at creation time.
 func OpenPinnedSubdirTrackedInfo(baseRoot *os.Root, relDir string) (*os.Root, []CreatedDir, error) {
@@ -213,6 +216,17 @@ func OpenPinnedSubdirTrackedInfo(baseRoot *os.Root, relDir string) (*os.Root, []
 			_ = cur.Close()
 			return nil, created, fmt.Errorf("%w: path component %q is not a directory", ErrDestinationCollision, seg)
 		}
+		//Why: Record the newly created directory's Lstat identity before OpenRoot/Stat
+		// so that if any subsequent step fails, callers still receive the inode-pinned
+		// CreatedDir entry and can cleanly roll back the empty directory without leaking it.
+		createdIdx := -1
+		if made {
+			createdIdx = len(created)
+			created = append(created, CreatedDir{Rel: filepath.ToSlash(filepath.Join(segs[:i+1]...)), Info: fi})
+		}
+		if openPinnedSubdirAfterLstatHook != nil {
+			openPinnedSubdirAfterLstatHook(cur, seg)
+		}
 		next, openErr := cur.OpenRoot(seg)
 		_ = cur.Close()
 		if openErr != nil {
@@ -226,8 +240,8 @@ func OpenPinnedSubdirTrackedInfo(baseRoot *os.Root, relDir string) (*os.Root, []
 			}
 			return nil, created, fmt.Errorf("safefs: directory segment %q changed concurrently", seg)
 		}
-		if made {
-			created = append(created, CreatedDir{Rel: filepath.ToSlash(filepath.Join(segs[:i+1]...)), Info: openedInfo})
+		if createdIdx >= 0 {
+			created[createdIdx].Info = openedInfo
 		}
 		cur = next
 	}

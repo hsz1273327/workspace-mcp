@@ -362,6 +362,8 @@ func TestValidateResolvedPathSingleLayerOnly(t *testing.T) {
 		"/api/v1/sub%3fid=1",
 		"/api/v1/sub%23frag",
 		"/api/v1/a%5cb",
+		"/api/v1/foo%2fbar",
+		"/api/v1/foo%2Fbar",
 		"/api/v2/other",
 	} {
 		if err := ValidateResolvedPath("/api/v1", bad); err == nil {
@@ -380,5 +382,23 @@ func TestJoinEndpointPathBlocksComposedPercentSequence(t *testing.T) {
 	}
 	if _, err := JoinEndpointPath(base, "/{a}3f", map[string]string{"a": "%"}); err == nil {
 		t.Fatalf("expected placeholder+literal percent-sequence %%3f to be rejected")
+	}
+}
+
+func TestTrailingColonEmptyPortRejected(t *testing.T) {
+	for _, raw := range []string{
+		"https://example.com:/api",
+		"http://127.0.0.1:/api",
+		"https://[::1]:/api",
+	} {
+		if _, err := ValidateSideloadBaseURL(raw, false); err == nil {
+			t.Errorf("ValidateSideloadBaseURL(%q) succeeded, want error", raw)
+		}
+		if _, err := StrictOrigin(raw); err == nil {
+			t.Errorf("StrictOrigin(%q) succeeded, want error", raw)
+		}
+		if _, err := ViewerBase(raw); err == nil {
+			t.Errorf("ViewerBase(%q) succeeded, want error", raw)
+		}
 	}
 }
