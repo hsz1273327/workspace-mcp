@@ -1,0 +1,79 @@
+package safefs
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestCanonicalDirRoot(t *testing.T) {
+	tmp := t.TempDir()
+	got, err := CanonicalDirRoot(tmp)
+	if err != nil {
+		t.Fatalf("CanonicalDirRoot(%q) error = %v", tmp, err)
+	}
+	if !filepath.IsAbs(got) {
+		t.Fatalf("expected absolute path, got %q", got)
+	}
+
+	if _, err := CanonicalDirRoot(""); err == nil {
+		t.Fatalf("expected error for empty path")
+	}
+	if _, err := CanonicalDirRoot("relative/path"); err == nil {
+		t.Fatalf("expected error for relative path")
+	}
+	if _, err := CanonicalDirRoot(tmp + "/../" + filepath.Base(tmp)); err == nil {
+		t.Fatalf("expected error for unclean path")
+	}
+	f := filepath.Join(tmp, "file.txt")
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CanonicalDirRoot(f); err == nil {
+		t.Fatalf("expected error for non-directory file")
+	}
+}
+
+func TestRenameNoOverwrite(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "staged.tmp")
+	dst := filepath.Join(tmp, "final.png")
+	if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameNoOverwrite(src, dst); err != nil {
+		t.Fatalf("RenameNoOverwrite error = %v", err)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf("expected src removed after rename")
+	}
+
+	src2 := filepath.Join(tmp, "staged2.tmp")
+	if err := os.WriteFile(src2, []byte("other"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameNoOverwrite(src2, dst); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("expected ErrAlreadyExists, got %v", err)
+	}
+}
+
+func TestEnsureDirNoSymlink(t *testing.T) {
+	tmp := t.TempDir()
+	sub, err := EnsureDirNoSymlink(tmp, "renders/shot01")
+	if err != nil {
+		t.Fatalf("EnsureDirNoSymlink error = %v", err)
+	}
+	if info, err := os.Stat(sub); err != nil || !info.IsDir() {
+		t.Fatalf("expected created dir, got err=%v", err)
+	}
+
+	outside := t.TempDir()
+	link := filepath.Join(tmp, "escape")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	if _, err := EnsureDirNoSymlink(tmp, "escape/sub"); err == nil {
+		t.Fatalf("expected symlink rejection")
+	}
+}

@@ -1,0 +1,90 @@
+package errcode
+
+import (
+	"errors"
+	"fmt"
+)
+
+// Code is a stable machine-readable error code exposed in MCP tool errors and
+// background task terminal records.
+type Code string
+
+const (
+	// Outbound / network errors.
+	UpstreamUnreachable         Code = "upstream_unreachable"
+	UpstreamTimeout             Code = "upstream_timeout"
+	ResponseTooLarge            Code = "response_too_large"
+	RedirectBlocked             Code = "redirect_blocked"
+	MissingSecretEnv            Code = "missing_secret_env"
+	UnsupportedContentEncoding  Code = "unsupported_content_encoding"
+	UpstreamDecompressionFailed Code = "upstream_decompression_failed"
+
+	// Queue / lifecycle errors.
+	ServerShuttingDown Code = "server_shutting_down"
+	RepoBusy           Code = "repo_busy"
+	QueueFull          Code = "queue_full"
+	QueueTimeout       Code = "queue_timeout"
+	ExecTimeout        Code = "exec_timeout"
+	TaskKilled         Code = "task_killed"
+
+	// Parameter / execution / publishing errors.
+	InvalidParams        Code = "invalid_params"
+	ExecFailed           Code = "exec_failed"
+	IsolationUnavailable Code = "isolation_unavailable"
+	InvalidArtifact      Code = "invalid_artifact"
+	PublishConflict      Code = "publish_conflict"
+)
+
+// Error pairs a stable Code with a sanitized user-facing message and optional
+// underlying cause for Go errors.Is / errors.As inspection.
+type Error struct {
+	Code    Code
+	Message string
+	Cause   error
+}
+
+// New constructs an Error with the given stable code and message.
+func New(code Code, message string) *Error {
+	return &Error{Code: code, Message: message}
+}
+
+// Newf constructs an Error with a formatted message.
+func Newf(code Code, format string, args ...any) *Error {
+	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+// Wrap constructs an Error carrying an underlying cause.
+func Wrap(code Code, message string, cause error) *Error {
+	return &Error{Code: code, Message: message, Cause: cause}
+}
+
+// Error implements the error interface.
+func (e *Error) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("%s: %s", e.Code, e.Message)
+	}
+	if e.Cause != nil {
+		return fmt.Sprintf("%s: %v", e.Code, e.Cause)
+	}
+	return string(e.Code)
+}
+
+// Unwrap returns the wrapped cause for errors.Is / errors.As.
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+// CodeOf extracts the stable Code from err if it wraps an *Error.
+func CodeOf(err error) (Code, bool) {
+	var target *Error
+	if errors.As(err, &target) && target != nil && target.Code != "" {
+		return target.Code, true
+	}
+	return "", false
+}

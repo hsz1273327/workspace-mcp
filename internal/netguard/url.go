@@ -1,0 +1,314 @@
+package netguard
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"path"
+	"strings"
+)
+
+// ValidateSideloadBaseURL validates an outbound sideload base URL.
+// Public targets require https://; http:// is permitted only for private/local
+// targets or when allowPrivateDNS is true (runtime dialer still locks http://
+// to resolved private/loopback IPs).
+func ValidateSideloadBaseURL(raw string, allowPrivateDNS bool) (*url.URL, error) {
+	u, err := parseStrictBaseURL(raw)
+	if err != nil {
+		return nil, err
+	}
+	host := u.Hostname()
+	if addr, ipErr := netip.ParseAddr(host); ipErr == nil {
+		if IsBlockedIP(addr) {
+			return nil, fmt.Errorf("netguard: target IP %q is blocked", host)
+		}
+		if u.Scheme == "http" && !IsPrivateOrLoopbackIP(addr) {
+			return nil, fmt.Errorf("netguard: http:// is only permitted for private or loopback IPs, got %q", host)
+		}
+	} else if u.Scheme == "http" && !IsPrivateOrLocalHost(host) && !allowPrivateDNS {
+		return nil, fmt.Errorf("netguard: public target %q must use https:// (or set allow_private_dns for internal DNS)", host)
+	}
+	if err := validatePathNoTraversal(u.EscapedPath()); err != nil {
+		return nil, fmt.Errorf("netguard: invalid base URL path: %w", err)
+	}
+	return u, nil
+}
+
+// IsPublicHTTPSBaseURL reports whether raw is a valid public https:// base URL
+// (neither localhost/host.docker.internal nor a private/loopback literal IP).
+func IsPublicHTTPSBaseURL(raw string) bool {
+	u, err := ValidateSideloadBaseURL(raw, false)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "https" && !IsPrivateOrLocalHost(u.Hostname())
+}
+
+// ValidateEndpointPath checks an endpoint template path (e.g. "/v1/items/{id}")
+// for traversal, encoded separators, backslashes, or query/fragment smuggling.
+func ValidateEndpointPath(endpointPath string) error {
+	if endpointPath == "" {
+		return nil
+	}
+	if hasControlOrSpace(endpointPath) {
+		return fmt.Errorf("netguard: endpoint path contains control characters or whitespace")
+	}
+	if strings.ContainsAny(endpointPath, "?#\\") {
+		return fmt.Errorf("netguard: endpoint path must not contain query, fragment, or backslash")
+	}
+	if strings.Contains(endpointPath, "//") {
+		return fmt.Errorf("netguard: endpoint path must not contain empty segments (//)")
+	}
+	if hasForbiddenPercentSequence(endpointPath) {
+		return fmt.Errorf("netguard: endpoint path contains forbidden percent-encoded separator or dot")
+	}
+	for _, seg := range strings.Split(endpointPath, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("netguard: endpoint path must not contain dot segments")
+		}
+	}
+	return nil
+}
+
+// ValidatePathParam validates a single path parameter value before substitution.
+func ValidatePathParam(val string) error {
+	if val == "" {
+		return fmt.Errorf("netguard: path parameter must not be empty")
+	}
+	if hasControlOrSpace(val) {
+		return fmt.Errorf("netguard: path parameter contains control characters or whitespace")
+	}
+	if strings.ContainsAny(val, "/\\?#") {
+		return fmt.Errorf("netguard: path parameter must not contain path separators, query, or fragment")
+	}
+	if val == "." || val == ".." || strings.Contains(val, "..") {
+		return fmt.Errorf("netguard: path parameter must not contain dot traversal")
+	}
+	if hasForbiddenPercentSequence(val) {
+		return fmt.Errorf("netguard: path parameter contains forbidden percent-encoded sequence")
+	}
+	return nil
+}
+
+// JoinEndpointPath substitutes pathParams into endpointPath and joins it onto
+// base while enforcing a canonicalized segment-boundary basePath fence.
+func JoinEndpointPath(base *url.URL, endpointPath string, pathParams map[string]string) (*url.URL, error) {
+	if base == nil {
+		return nil, fmt.Errorf("netguard: base URL must not be nil")
+	}
+	if err := ValidateEndpointPath(endpointPath); err != nil {
+		return nil, err
+	}
+	expanded, err := expandPathParams(endpointPath, pathParams)
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePathNoTraversal(expanded); err != nil {
+		return nil, err
+	}
+
+	basePath := normalizeBasePath(base.Path)
+	rel := strings.TrimPrefix(expanded, "/")
+	var joined string
+	if rel == "" {
+		joined = basePath
+	} else if basePath == "/" {
+		joined = "/" + rel
+	} else {
+		joined = basePath + "/" + rel
+	}
+	cleaned := path.Clean(joined)
+	if !WithinBasePath(basePath, cleaned) {
+		return nil, fmt.Errorf("netguard: resolved path %q escapes base path %q", cleaned, basePath)
+	}
+	out := *base
+	out.Path = cleaned
+	out.RawPath = ""
+	out.RawQuery = ""
+	out.Fragment = ""
+	return &out, nil
+}
+
+// WithinBasePath reports whether targetPath stays within basePath at a segment
+// boundary (e.g. "/api" allows "/api" and "/api/v1", but rejects "/apiv2").
+func WithinBasePath(basePath, targetPath string) bool {
+	bp := normalizeBasePath(basePath)
+	tp := path.Clean("/" + strings.TrimPrefix(targetPath, "/"))
+	if bp == "/" {
+		return strings.HasPrefix(tp, "/")
+	}
+	return tp == bp || strings.HasPrefix(tp, bp+"/")
+}
+
+// StrictOrigin validates and normalizes an origin (<scheme>://<host>[:<port>])
+// with no path, userinfo, query, fragment, wildcard, or non-loopback http.
+func StrictOrigin(raw string) (string, error) {
+	u, err := parseStrictBaseURL(raw)
+	if err != nil {
+		return "", err
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", fmt.Errorf("netguard: origin %q must not include a path", raw)
+	}
+	if u.Scheme == "http" && !IsLoopbackHost(u.Hostname()) {
+		return "", fmt.Errorf("netguard: http origin is only permitted for loopback hosts, got %q", u.Hostname())
+	}
+	return formatOrigin(u), nil
+}
+
+// ViewerBase validates and normalizes a CSP-safe public base URL with optional
+// clean path prefix (no trailing slash, no traversal/query/fragment/wildcards).
+func ViewerBase(raw string) (string, error) {
+	u, err := parseStrictBaseURL(raw)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme == "http" && !IsLoopbackHost(u.Hostname()) {
+		return "", fmt.Errorf("netguard: http viewer base is only permitted for loopback hosts, got %q", u.Hostname())
+	}
+	if err := validatePathNoTraversal(u.EscapedPath()); err != nil {
+		return "", fmt.Errorf("netguard: invalid viewer base path: %w", err)
+	}
+	origin := formatOrigin(u)
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if cleanPath == "" || cleanPath == "/" {
+		return origin, nil
+	}
+	return origin + cleanPath, nil
+}
+
+func parseStrictBaseURL(raw string) (*url.URL, error) {
+	if raw == "" {
+		return nil, fmt.Errorf("netguard: URL must not be empty")
+	}
+	if hasControlOrSpace(raw) {
+		return nil, fmt.Errorf("netguard: URL contains control characters or whitespace")
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return nil, fmt.Errorf("netguard: URL must not contain backslash")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("netguard: invalid URL %q: %w", raw, err)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("netguard: unsupported URL scheme %q", u.Scheme)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("netguard: URL must not contain userinfo")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(raw, "?#") {
+		return nil, fmt.Errorf("netguard: URL must not contain query or fragment")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("netguard: URL host must not be empty")
+	}
+	if strings.ContainsRune(host, '*') {
+		return nil, fmt.Errorf("netguard: URL host must not contain wildcard")
+	}
+	if port := u.Port(); port != "" {
+		if _, err := net.LookupPort("tcp", port); err != nil {
+			return nil, fmt.Errorf("netguard: invalid port %q", port)
+		}
+	}
+	return u, nil
+}
+
+func expandPathParams(tmpl string, params map[string]string) (string, error) {
+	if !strings.ContainsAny(tmpl, "{}") {
+		return tmpl, nil
+	}
+	var b strings.Builder
+	i := 0
+	for i < len(tmpl) {
+		if tmpl[i] == '}' {
+			return "", fmt.Errorf("netguard: unmatched '}' in endpoint path %q", tmpl)
+		}
+		if tmpl[i] != '{' {
+			b.WriteByte(tmpl[i])
+			i++
+			continue
+		}
+		end := strings.IndexByte(tmpl[i+1:], '}')
+		if end < 0 {
+			return "", fmt.Errorf("netguard: unmatched '{' in endpoint path %q", tmpl)
+		}
+		key := tmpl[i+1 : i+1+end]
+		if key == "" {
+			return "", fmt.Errorf("netguard: empty path placeholder in %q", tmpl)
+		}
+		val, ok := params[key]
+		if !ok {
+			return "", fmt.Errorf("netguard: missing required path parameter %q", key)
+		}
+		if err := ValidatePathParam(val); err != nil {
+			return "", fmt.Errorf("netguard: invalid path parameter %q: %w", key, err)
+		}
+		b.WriteString(url.PathEscape(val))
+		i += end + 2
+	}
+	return b.String(), nil
+}
+
+func validatePathNoTraversal(p string) error {
+	if p == "" || p == "/" {
+		return nil
+	}
+	if strings.ContainsRune(p, '\\') {
+		return fmt.Errorf("netguard: path must not contain backslash")
+	}
+	if strings.Contains(p, "//") {
+		return fmt.Errorf("netguard: path must not contain empty segments (//)")
+	}
+	if hasForbiddenPercentSequence(p) {
+		return fmt.Errorf("netguard: path contains forbidden percent-encoded sequence")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("netguard: path must not contain dot traversal segment %q", seg)
+		}
+	}
+	return nil
+}
+
+func hasForbiddenPercentSequence(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "%2f") ||
+		strings.Contains(lower, "%5c") ||
+		strings.Contains(lower, "%2e") ||
+		strings.Contains(lower, "%00")
+}
+
+func hasControlOrSpace(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeBasePath(p string) string {
+	if p == "" || p == "/" {
+		return "/"
+	}
+	cleaned := path.Clean("/" + strings.TrimPrefix(p, "/"))
+	return cleaned
+}
+
+func formatOrigin(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" {
+		if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+			return u.Scheme + "://" + host
+		}
+		return u.Scheme + "://" + host + ":" + port
+	}
+	return u.Scheme + "://" + host
+}
