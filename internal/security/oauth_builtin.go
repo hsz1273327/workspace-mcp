@@ -389,9 +389,13 @@ func (s *BuiltinOAuthServer) AuthorizationServerMetadataHandler() http.Handler {
 // and propagates the authenticated client_id via request context for telemetry and future RBAC.
 func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := extractBearerToken(r)
-		if token == "" {
+		token, present, valid := ParseBearerAuthorization(r)
+		if !present {
 			writeUnauthorized(w, s.resourceMetaURL, "missing Bearer access token")
+			return
+		}
+		if !valid {
+			writeUnauthorized(w, s.resourceMetaURL, "invalid Authorization header")
 			return
 		}
 		claims, err := s.verifyAndParseToken(token)
@@ -408,7 +412,7 @@ func (s *BuiltinOAuthServer) Middleware(next http.Handler) http.Handler {
 			"method", r.Method,
 			"path", r.URL.Path,
 		)
-		next.ServeHTTP(w, r.WithContext(WithBearerAuthenticated(WithOAuthClientID(r.Context(), claims.ClientID))))
+		next.ServeHTTP(w, r.WithContext(WithProvenance(WithBearerAuthenticated(WithOAuthClientID(r.Context(), claims.ClientID)), ProvenanceBearer)))
 	})
 }
 

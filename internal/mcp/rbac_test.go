@@ -154,6 +154,7 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 			"password":              {"owner-pass"},
 		}
 		postReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
+		postReq.Header.Set("Sec-Fetch-Site", "same-origin")
 		postReq.Host = "mcp.example.com"
 		postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		postReq.AddCookie(csrfCookie)

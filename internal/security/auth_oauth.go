@@ -204,12 +204,16 @@ func (v *OAuthVerifier) resolveClientIP(r *http.Request) string {
 func (v *OAuthVerifier) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if v.opts.LocalDevBypass {
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(WithProvenance(r.Context(), ProvenanceLocalDevBypass)))
 			return
 		}
-		token := extractBearerToken(r)
-		if token == "" {
+		token, present, valid := ParseBearerAuthorization(r)
+		if !present {
 			writeUnauthorized(w, v.resourceMetaURL, "missing Bearer access token")
+			return
+		}
+		if !valid {
+			writeUnauthorized(w, v.resourceMetaURL, "invalid Authorization header")
 			return
 		}
 		verifyCtx := withAuthClientIP(r.Context(), v.resolveClientIP(r))
@@ -225,7 +229,7 @@ func (v *OAuthVerifier) Middleware(next http.Handler) http.Handler {
 			writeUnauthorized(w, v.resourceMetaURL, "invalid Bearer access token")
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(WithBearerAuthenticated(r.Context())))
+		next.ServeHTTP(w, r.WithContext(WithProvenance(WithBearerAuthenticated(r.Context()), ProvenanceBearer)))
 	})
 }
 

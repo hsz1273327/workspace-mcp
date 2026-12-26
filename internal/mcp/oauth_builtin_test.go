@@ -154,6 +154,8 @@ func TestBuiltinOAuthEndToEndMCPToolCall(t *testing.T) {
 		"decision":              {"approve"},
 	}
 	postAuthReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(postForm.Encode()))
+	postAuthReq.Header.Set("Origin", "https://mcp.example.com")
+	postAuthReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	postAuthReq.Host = "mcp.example.com"
 	postAuthReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	postAuthReq.AddCookie(csrfCookie)

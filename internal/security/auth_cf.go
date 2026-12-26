@@ -12,27 +12,31 @@ import (
 
 // AuthOptions configures the Cloudflare Access JWT middleware.
 type AuthOptions struct {
-	LocalDevBypass      bool
-	TeamDomain          string
-	Audience            string
-	ClockSkew           time.Duration
-	JWKSRefreshInterval time.Duration
-	HTTPClient          *http.Client
-	Now                 func() time.Time
+	LocalDevBypass              bool
+	TeamDomain                  string
+	Audience                    string
+	ClockSkew                   time.Duration
+	JWKSRefreshInterval         time.Duration
+	AllowServiceTokenCSRFBypass bool
+	AllowedServiceTokenIDs      []string
+	HTTPClient                  *http.Client
+	Now                         func() time.Time
 }
 
 // CFJWTVerifier verifies Cloudflare Access RS256 JWTs against the team JWKS endpoint.
 type CFJWTVerifier struct {
-	opts               AuthOptions
-	certsURL           string
-	issuer             string
-	nowFunc            func() time.Time
-	client             *http.Client
-	mu                 sync.RWMutex
-	keys               map[string]any
-	fetchedAt          time.Time
-	refreshMu          sync.Mutex
-	lastRefreshAttempt time.Time
+	opts                        AuthOptions
+	certsURL                    string
+	issuer                      string
+	allowServiceTokenCSRFBypass bool
+	allowedServiceTokenIDs      map[string]struct{}
+	nowFunc                     func() time.Time
+	client                      *http.Client
+	mu                          sync.RWMutex
+	keys                        map[string]any
+	fetchedAt                   time.Time
+	refreshMu                   sync.Mutex
+	lastRefreshAttempt          time.Time
 }
 
 // NewCFJWTVerifier constructs a Cloudflare Access JWT verifier.
@@ -49,6 +53,16 @@ func NewCFJWTVerifier(opts AuthOptions) (*CFJWTVerifier, error) {
 		nowFunc = time.Now
 	}
 
+	allowedIDs := make(map[string]struct{}, len(opts.AllowedServiceTokenIDs))
+	for _, raw := range opts.AllowedServiceTokenIDs {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			allowedIDs[trimmed] = struct{}{}
+		}
+	}
+	if opts.AllowServiceTokenCSRFBypass && len(allowedIDs) == 0 {
+		return nil, errors.New("allow_service_token_csrf_bypass requires non-empty allowed_service_token_ids")
+	}
+
 	issuer := strings.TrimRight(strings.TrimSpace(opts.TeamDomain), "/")
 	if !opts.LocalDevBypass {
 		if issuer == "" || strings.TrimSpace(opts.Audience) == "" {
@@ -57,12 +71,14 @@ func NewCFJWTVerifier(opts AuthOptions) (*CFJWTVerifier, error) {
 	}
 
 	return &CFJWTVerifier{
-		opts:     opts,
-		certsURL: issuer + "/cdn-cgi/access/certs",
-		issuer:   issuer,
-		nowFunc:  nowFunc,
-		client:   client,
-		keys:     make(map[string]any),
+		opts:                        opts,
+		certsURL:                    issuer + "/cdn-cgi/access/certs",
+		issuer:                      issuer,
+		allowServiceTokenCSRFBypass: opts.AllowServiceTokenCSRFBypass,
+		allowedServiceTokenIDs:      allowedIDs,
+		nowFunc:                     nowFunc,
+		client:                      client,
+		keys:                        make(map[string]any),
 	}, nil
 }
 
@@ -70,25 +86,75 @@ func NewCFJWTVerifier(opts AuthOptions) (*CFJWTVerifier, error) {
 func (v *CFJWTVerifier) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if v.opts.LocalDevBypass {
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(WithProvenance(r.Context(), ProvenanceLocalDevBypass)))
 			return
 		}
-		token := extractCFToken(r)
-		if token == "" {
-			writeUnauthorized(w, "", "missing Cloudflare Access JWT")
+		//Why: Enforce Branch 2 of the 4-branch auth matrix even in pure CF mode:
+		// any Authorization header (malformed, duplicate, or unsupported Bearer) must
+		// fail with 401 and never silently fall back to a CF cookie.
+		if _, authPresent, _ := ParseBearerAuthorization(r); authPresent {
+			writeUnauthorized(w, "", "Authorization header is not accepted in cloudflare_access mode")
 			return
 		}
-		if err := v.VerifyToken(r.Context(), token); err != nil {
+		prov, err := v.VerifyRequest(r)
+		if err != nil {
 			writeUnauthorized(w, "", "invalid Cloudflare Access JWT")
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(WithProvenance(r.Context(), prov)))
 	})
+}
+
+// VerifyRequest validates a Cloudflare Access JWT from r and classifies its Provenance.
+// Cookie presence (CF_Authorization or dashboard session cookie) unconditionally yields
+// ProvenanceBrowserSession so browser requests can never bypass CSRF via a co-present
+// Cf-Access-Jwt-Assertion header.
+func (v *CFJWTVerifier) VerifyRequest(r *http.Request) (Provenance, error) {
+	if r == nil {
+		return ProvenanceUnknown, errors.New("missing HTTP request")
+	}
+	headerVals := r.Header.Values(cfAccessHeader)
+	if len(headerVals) > 1 {
+		return ProvenanceUnknown, errors.New("duplicate Cf-Access-Jwt-Assertion header")
+	}
+	headerToken := ""
+	if len(headerVals) == 1 {
+		headerToken = strings.TrimSpace(headerVals[0])
+	}
+	cookieToken := ""
+	if c, err := r.Cookie(cfAccessCookie); err == nil {
+		cookieToken = strings.TrimSpace(c.Value)
+	}
+	token := headerToken
+	if token == "" {
+		token = cookieToken
+	}
+	if token == "" {
+		return ProvenanceUnknown, errors.New("missing Cloudflare Access JWT")
+	}
+	claims, err := v.verifyTokenClaims(r.Context(), token)
+	if err != nil {
+		return ProvenanceUnknown, err
+	}
+	hasSessionCookie := hasAnyCookie(r, cfAccessCookie) || hasAnyCookie(r, dashboardSessionCookieName)
+	if !hasSessionCookie && headerToken != "" && v.allowServiceTokenCSRFBypass && len(v.allowedServiceTokenIDs) > 0 {
+		if cn := strings.TrimSpace(claims.CommonName); cn != "" {
+			if _, allowed := v.allowedServiceTokenIDs[cn]; allowed {
+				return ProvenanceEdgeServiceToken, nil
+			}
+		}
+	}
+	return ProvenanceBrowserSession, nil
 }
 
 // VerifyToken validates Cloudflare Access JWT structure, RS256 signature via JWKS, iss, aud, exp, and nbf.
 func (v *CFJWTVerifier) VerifyToken(ctx context.Context, rawToken string) error {
-	_, err := verifyJWTWithCache(
+	_, err := v.verifyTokenClaims(ctx, rawToken)
+	return err
+}
+
+func (v *CFJWTVerifier) verifyTokenClaims(ctx context.Context, rawToken string) (*jwtClaims, error) {
+	return verifyJWTWithCache(
 		ctx,
 		rawToken,
 		v.issuer,
@@ -99,7 +165,6 @@ func (v *CFJWTVerifier) VerifyToken(ctx context.Context, rawToken string) error 
 			return v.getKey(ctx, kid)
 		},
 	)
-	return err
 }
 
 func (v *CFJWTVerifier) getKey(ctx context.Context, kid string) (any, error) {

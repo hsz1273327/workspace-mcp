@@ -292,6 +292,21 @@ auth:
     audience: "<your-cf-access-aud-tag>"
 ```
 
+#### Unified Auth Provenance, Fail-Closed CSRF Boundaries, and Cloudflare Tunnel Prerequisite
+
+- **Public Origin Baseline (`auth.public_origin`)**: Every non-`local_dev_bypass` deployment (including pure `cloudflare_access`, `both`, and `oauth`) must resolve a valid public origin at startup—either via pathless `auth.public_origin` (`WORKSPACE_MCP_AUTH_PUBLIC_ORIGIN`) or by falling back to the origin of `auth.oauth.public_url` (startup fails fast if both are set and conflict). When `local_dev_bypass: true` omits an explicit origin, the server derives the same-port loopback set `{http://localhost:<port>, http://127.0.0.1:<port>, http://[::1]:<port>}`.
+- **Centralized Fail-Closed CSRF Guard**: All HTTP routes mount through a single `registerRoute` pipeline enforcing `auth -> CSRF -> handler` on protected routes (`/mcp`, `<tasks-path>`, `<tasks-path>/api/...`, `POST <tasks-path>/logout`, `POST <tasks-path>/login`, and `POST /oauth/authorize`):
+  - `TRACE` always returns `405`; safe methods (`GET`/`HEAD`/`OPTIONS`) pass.
+  - Valid `Authorization: Bearer` requests and allowlisted CF Edge Service Tokens are exempt from CSRF. Invalid, malformed, or duplicate `Authorization` headers immediately fail with `401` and never fall back to cookies.
+  - In `auth.mode: "both"`, built-in dashboard session cookies take strict precedence over Cloudflare Access; an invalid or expired built-in session cookie returns `401` without falling back to CF.
+  - Browser sessions and built-in login/consent forms (`POST <tasks-path>/login`, `POST /oauth/authorize`) enforce strict `Origin` (exact match) and `Sec-Fetch-Site: same-origin` validation (rejecting duplicate headers or both-missing headers with `403`, and requiring both to pass when both are present; legacy scripts relying on `X-Requested-With` must migrate to same-origin headers or Bearer tokens).
+  - `local_dev_bypass: true` exempts local CLI/script calls only when both `Origin` and `Sec-Fetch-Site` are absent; browser requests carrying either header still undergo strict same-port loopback origin validation.
+  - Non-browser protocol and public/signed endpoints (`POST /oauth/token`, `/.well-known/*`, `/healthz`, icon routes, `sideload.subagent.review_http.path`, and signed/public preview routes) are explicitly exempt from `Origin`/`Sec-Fetch-Site` checks.
+- **Cloudflare Access Service Token CSRF Bypass & Direct-Access Prerequisite**:
+  - By default `auth.cloudflare_access.allow_service_token_csrf_bypass: false` (all CF-authenticated requests are treated as browser sessions and require CSRF checks).
+  - To allow headless CLI/CI CF Service Tokens to call `POST /mcp` without CSRF headers, explicitly enable `allow_service_token_csrf_bypass: true` (`WORKSPACE_MCP_AUTH_CF_ALLOW_SERVICE_TOKEN_CSRF_BYPASS`) **and** populate a non-empty `allowed_service_token_ids` allowlist (`WORKSPACE_MCP_AUTH_CF_ALLOWED_SERVICE_TOKEN_IDS`, exact-matching the verified JWT `common_name` claim; empty allowlists fail fast at startup). If any `CF_Authorization` or built-in session cookie is present on the request, CSRF enforcement remains unconditional.
+  - **Deployment Prerequisite Invariant**: When running in Cloudflare Access mode, **never expose the `workspace-mcp` listening port directly on a public IP bypassing Cloudflare Tunnel / edge firewall** (bind to loopback `127.0.0.1:8080` or a private interface behind `cloudflared` and configure `server.allowed_hosts`) so every external request is mediated by Cloudflare Access edge authentication and JWKS verification.
+
 ### 4.6 Routine Operations and Troubleshooting
 
 - **Upgrade `workspace-mcp` without restarting `dind` or running DevContainers**:

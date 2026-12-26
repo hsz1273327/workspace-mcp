@@ -31,6 +31,24 @@ const (
 	defaultMaxConcurrentReads = 8
 )
 
+// RouteExposure declares the authentication and CSRF exposure tier for a preview HTTP route.
+// Zero value (RouteExposureUnknown) is rejected fail-closed by the HTTP route registrar.
+type RouteExposure int
+
+const (
+	RouteExposureUnknown       RouteExposure = 0
+	RouteExposureSignedPublic  RouteExposure = 1
+	RouteExposurePublicAsset   RouteExposure = 2
+	RouteExposureAuthenticated RouteExposure = 3
+)
+
+// RouteSpec describes a single HTTP route owned by preview.Service.
+type RouteSpec struct {
+	Pattern  string
+	Exposure RouteExposure
+	Handler  http.Handler
+}
+
 // Options configures the ephemeral preview Service.
 type Options struct {
 	Store              Store
@@ -134,6 +152,25 @@ func (s *Service) MaxFileBytes() int64 {
 // Ping checks connectivity to the backing preview Store.
 func (s *Service) Ping(ctx context.Context) error {
 	return s.store.Ping(ctx)
+}
+
+// RegisterRoutes invokes register for each HTTP route owned by this preview Service.
+//
+// Why: Exposing RouteExposure/RouteSpec keeps internal/preview free of internal/security
+// imports while allowing internal/mcp to mount all preview routes through its single
+// centralized registerRoute auth/CSRF pipeline.
+func (s *Service) RegisterRoutes(register func(RouteSpec) error) error {
+	if s == nil {
+		return nil
+	}
+	if register == nil {
+		return errors.New("preview route registrar is required")
+	}
+	return register(RouteSpec{
+		Pattern:  URLPathPrefix,
+		Exposure: RouteExposureSignedPublic,
+		Handler:  s.HTTPHandler(),
+	})
 }
 
 // Create stores data in the backing Store with a bounded TTL and returns a signed preview URL.

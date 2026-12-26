@@ -126,6 +126,7 @@ func TestTasksLogin_MultiTabPreservesCSRFCookie(t *testing.T) {
 	}
 	recPost := httptest.NewRecorder()
 	reqPost := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(form.Encode()))
+	reqPost.Header.Set("Sec-Fetch-Site", "same-origin")
 	reqPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	reqPost.AddCookie(csrfCookie)
 	handler.ServeHTTP(recPost, reqPost)
