@@ -70,6 +70,7 @@ type StagedBatch struct {
 	items         []stagedItem
 	createdDirs   []safefs.CreatedDir
 	closed        bool
+	handle        *publishHandle
 }
 
 // Cleanup removes any unpublished staged temp files, prunes newly created empty
@@ -330,22 +331,45 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 	if batch.destRoot != nil {
 		_ = batch.destRoot.Close()
 	}
-	canonicalRoot := batch.canonicalRoot
-	rootInfo := batch.rootInfo
-	var pubReleased bool
-	rollback := func() error {
-		return rollbackPublishedRecords(canonicalRoot, rootInfo, records, promotedDirs, &pubReleased)
+	handle := newPublishHandle(batch.canonicalRoot, batch.rootInfo, records, promotedDirs)
+	batch.handle = handle
+	return out, handle.rollback, nil
+}
+
+// Commit finalizes a published batch by deterministically releasing its
+// in-memory directory publication references without removing any published
+// files or directories. Safe to call multiple times or concurrently with rollback.
+func (b *StagedBatch) Commit() {
+	if b == nil || b.handle == nil {
+		return
 	}
-	return out, rollback, nil
+	b.handle.commit()
 }
 
 // StageAndPublish is a convenience wrapper that runs Stage followed by PublishStaged.
+// Callers that keep the published artifacts should invoke rollback only on failure;
+// if rollback is dropped without calling it, a Go runtime cleanup reclaims pubRefs.
 func StageAndPublish(destRoot string, items []ArtifactSpec, limits Limits) ([]PublishedArtifact, func() error, error) {
 	batch, err := Stage(destRoot, items, limits)
 	if err != nil {
 		return nil, nil, err
 	}
 	return PublishStaged(batch)
+}
+
+// StageAndCommit stages, publishes, and immediately commits a batch,
+// deterministically releasing in-memory directory publication references.
+func StageAndCommit(destRoot string, items []ArtifactSpec, limits Limits) ([]PublishedArtifact, error) {
+	batch, err := Stage(destRoot, items, limits)
+	if err != nil {
+		return nil, err
+	}
+	out, _, err := PublishStaged(batch)
+	if err != nil {
+		return nil, err
+	}
+	batch.Commit()
+	return out, nil
 }
 
 func openSourceNoFollow(srcRoot, srcPath string) (*os.File, error) {

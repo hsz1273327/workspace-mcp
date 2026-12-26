@@ -5,9 +5,75 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/hsz1273327/workspace-mcp/internal/safefs"
 )
+
+type pubCleanupToken struct {
+	canonical string
+	promoted  []string
+	dropped   *atomic.Bool
+}
+
+// publishHandle synchronizes Commit and rollback for a published StagedBatch
+// so concurrent or repeated calls never double-decrement pubRefs or race.
+type publishHandle struct {
+	mu         sync.Mutex
+	canonical  string
+	rootInfo   os.FileInfo
+	records    []publishedRecord
+	promoted   []string
+	dropped    *atomic.Bool
+	rolledBack bool
+}
+
+func newPublishHandle(canonical string, rootInfo os.FileInfo, records []publishedRecord, promoted []string) *publishHandle {
+	dropped := &atomic.Bool{}
+	h := &publishHandle{
+		canonical: canonical,
+		rootInfo:  rootInfo,
+		records:   records,
+		promoted:  promoted,
+		dropped:   dropped,
+	}
+	if len(promoted) > 0 {
+		//Why: Backstop callers that drop the rollback closure after a committed
+		// publish without calling batch.Commit() so pubRefs cannot leak forever.
+		runtime.AddCleanup(h, func(tok pubCleanupToken) {
+			if tok.dropped.CompareAndSwap(false, true) {
+				releasePromotedRefsOnly(tok.canonical, tok.promoted)
+			}
+		}, pubCleanupToken{canonical: canonical, promoted: promoted, dropped: dropped})
+	}
+	return h
+}
+
+func (h *publishHandle) commit() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.dropped.CompareAndSwap(false, true) {
+		releasePromotedRefsOnly(h.canonical, h.promoted)
+	}
+}
+
+func (h *publishHandle) rollback() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.rolledBack {
+		return nil
+	}
+	err := rollbackPublishedRecords(h.canonical, h.rootInfo, h.records, h.promoted, h.dropped)
+	if err == nil {
+		//Why: Only mark rolledBack after a clean rollback so failed attempts
+		// remain observable on retry, while h.dropped (atomic.Bool) guarantees
+		// pubRefs are released at most once across all calls.
+		h.rolledBack = true
+	}
+	return err
+}
 
 func removeMoved(moved []movedItem) error {
 	var residual []string
@@ -46,7 +112,7 @@ func removeMoved(moved []movedItem) error {
 	return nil
 }
 
-func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo, records []publishedRecord, promotedDirs []string, pubReleased *bool) error {
+func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo, records []publishedRecord, promotedDirs []string, pubDropped *atomic.Bool) error {
 	allRels := make([]string, len(records))
 	for i, rec := range records {
 		allRels[i] = rec.relPath
@@ -55,7 +121,9 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 	// against the staged root inode rejects a post-publish real-directory swap as well.
 	baseRoot, _, err := safefs.OpenPinnedDir(canonicalRoot, "")
 	if err != nil {
-		releasePromotedRefsOnly(canonicalRoot, promotedDirs, pubReleased)
+		if pubDropped == nil || pubDropped.CompareAndSwap(false, true) {
+			releasePromotedRefsOnly(canonicalRoot, promotedDirs)
+		}
 		return fmt.Errorf("residual paths %v: %w", allRels, err)
 	}
 	defer func() { _ = baseRoot.Close() }()
@@ -64,7 +132,9 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 	if statErr != nil || expectedRootInfo == nil || !os.SameFile(expectedRootInfo, openedInfo) {
 		//Why: Release in-memory pubRefs without touching the mismatched
 		// filesystem so rootStates does not leak or poison a recreated root.
-		releasePromotedRefsOnly(canonicalRoot, promotedDirs, pubReleased)
+		if pubDropped == nil || pubDropped.CompareAndSwap(false, true) {
+			releasePromotedRefsOnly(canonicalRoot, promotedDirs)
+		}
 		if statErr != nil {
 			return fmt.Errorf("residual paths %v: stat destination root: %w", allRels, statErr)
 		}
@@ -125,10 +195,7 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 	}
 	st, unlock := lockRootDir(canonicalRoot)
 	var toPrune []safefs.CreatedDir
-	if pubReleased == nil || !*pubReleased {
-		if pubReleased != nil {
-			*pubReleased = true
-		}
+	if pubDropped == nil || pubDropped.CompareAndSwap(false, true) {
 		toPrune = st.releasePublishedDirs(promotedDirs)
 	}
 	dirErr := safefs.RemoveEmptyDirsVerifiedInRoot(baseRoot, toPrune)
@@ -142,13 +209,8 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 	return dirErr
 }
 
-func releasePromotedRefsOnly(canonicalRoot string, promotedDirs []string, pubReleased *bool) {
+func releasePromotedRefsOnly(canonicalRoot string, promotedDirs []string) {
 	st, unlock := lockRootDir(canonicalRoot)
-	if pubReleased == nil || !*pubReleased {
-		if pubReleased != nil {
-			*pubReleased = true
-		}
-		_ = st.releasePublishedDirs(promotedDirs)
-	}
+	_ = st.releasePublishedDirs(promotedDirs)
 	unlock()
 }

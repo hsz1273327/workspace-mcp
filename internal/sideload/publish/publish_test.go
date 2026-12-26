@@ -876,3 +876,142 @@ func TestRollbackRootMismatchReleasesTrackedState(t *testing.T) {
 		t.Fatalf("expected shared/ on recreated root to be pruned, statErr=%v", statErr)
 	}
 }
+
+func TestStageAndCommitReclaimsTrackedState(t *testing.T) {
+	dest := t.TempDir()
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "img.bin")
+	if err := os.WriteFile(srcFile, []byte("committed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	arts, err := StageAndCommit(dest, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcFile,
+		RelPath:    "nested/deep/img.bin",
+		MIME:       "application/octet-stream",
+	}}, Limits{})
+	if err != nil || len(arts) != 1 {
+		t.Fatalf("StageAndCommit = (%v, %v)", arts, err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "nested", "deep", "img.bin")); err != nil {
+		t.Fatalf("expected published file to exist: %v", err)
+	}
+	rootStatesMu.Lock()
+	_, stillPresent := rootStates[canonicalDest]
+	rootStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected rootStates[%q] to be reclaimed after StageAndCommit", canonicalDest)
+	}
+}
+
+func TestPublishStagedCommitReclaimsTrackedState(t *testing.T) {
+	dest := t.TempDir()
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "img.bin")
+	if err := os.WriteFile(srcFile, []byte("committed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(dest, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcFile,
+		RelPath:    "sub/img.bin",
+		MIME:       "application/octet-stream",
+	}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if _, _, err := PublishStaged(batch); err != nil {
+		t.Fatalf("PublishStaged: %v", err)
+	}
+	batch.Commit()
+	batch.Commit() // idempotent second call
+	rootStatesMu.Lock()
+	_, stillPresent := rootStates[canonicalDest]
+	rootStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected rootStates[%q] to be reclaimed after batch.Commit()", canonicalDest)
+	}
+}
+
+func TestConcurrentDoubleRollbackWithSharedPublishedAncestor(t *testing.T) {
+	dest := t.TempDir()
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	srcDir := t.TempDir()
+	srcA := filepath.Join(srcDir, "a.bin")
+	srcB := filepath.Join(srcDir, "b.bin")
+	if err := os.WriteFile(srcA, []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcB, []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batchA, err := Stage(dest, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcA, RelPath: "shared/sub/a.bin", MIME: "application/octet-stream"}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage A: %v", err)
+	}
+	batchB, err := Stage(dest, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcB, RelPath: "shared/other/b.bin", MIME: "application/octet-stream"}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage B: %v", err)
+	}
+	_, rollbackA, err := PublishStaged(batchA)
+	if err != nil {
+		t.Fatalf("PublishStaged A: %v", err)
+	}
+	_, rollbackB, err := PublishStaged(batchB)
+	if err != nil {
+		t.Fatalf("PublishStaged B: %v", err)
+	}
+
+	// Invoke rollbackA concurrently from 8 goroutines; pubRefs must only decrement once.
+	const callers = 8
+	start := make(chan struct{})
+	errCh := make(chan error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- rollbackA()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		if e != nil {
+			t.Fatalf("concurrent rollbackA returned error: %v", e)
+		}
+	}
+
+	// Batch B's artifact must remain intact, and rolling back B must prune shared/ and reclaim state.
+	if _, err := os.Stat(filepath.Join(dest, "shared", "other", "b.bin")); err != nil {
+		t.Fatalf("expected B artifact intact after concurrent rollbackA: %v", err)
+	}
+	if err := rollbackB(); err != nil {
+		t.Fatalf("rollbackB failed: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "shared")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected shared/ pruned after rollbackB, statErr=%v", statErr)
+	}
+	rootStatesMu.Lock()
+	_, stillPresent := rootStates[canonicalDest]
+	rootStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected rootStates[%q] reclaimed after both rollbacks", canonicalDest)
+	}
+}
