@@ -6,7 +6,6 @@ package model3d
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -29,10 +28,6 @@ const (
 	MaxViewerTriangles  = 500_000
 	MaxViewerNodeDepth  = 64
 	MaxViewerNodeVisits = 4096
-
-	glbMagic     = 0x46546C67 // "glTF" little-endian
-	glbChunkJSON = 0x4E4F534A // "JSON" little-endian
-	glbHeaderLen = 12
 )
 
 // DetectMIME returns the standard MIME type for supported 3D model extensions.
@@ -68,7 +63,7 @@ func IsViewerSupported(filename string) bool {
 // viewer-cap contract for 3D viewer artifacts:
 //   - .glb / .gltf: glTF 2.x only, no external buffer/image URIs (standalone .gltf
 //     requires data: URIs on every buffer; GLB allows omitted URI only on buffer[0]),
-//     no WASM compression extensions (Draco / Meshopt), and bounded accessors/nodes.
+//     no WASM compression extensions (Draco / Meshopt), and bounded buffers/accessors/nodes.
 //   - .obj: rejects mtllib directives (including Unicode-whitespace prefixes) and
 //     enforces viewer line/vertex/triangle limits.
 //   - .stl: requires valid non-empty ASCII or binary STL payload with 1..MaxViewerTriangles.
@@ -82,7 +77,7 @@ func ValidateSelfContained(filename string, data []byte) error {
 	case ".glb":
 		return validateGLB(data)
 	case ".gltf":
-		return validateGLTFJSON(data, false)
+		return validateGLTFJSON(data, false, false, 0)
 	case ".obj":
 		return validateOBJ(data)
 	case ".stl":
@@ -92,232 +87,6 @@ func ValidateSelfContained(filename string, data []byte) error {
 	default:
 		return fmt.Errorf("unsupported 3D viewer extension %q", ext)
 	}
-}
-
-func validateGLB(data []byte) error {
-	if len(data) < glbHeaderLen+8 {
-		return errors.New("invalid GLB: truncated header")
-	}
-	magic := binary.LittleEndian.Uint32(data[0:4])
-	version := binary.LittleEndian.Uint32(data[4:8])
-	totalLen := binary.LittleEndian.Uint32(data[8:12])
-	if magic != glbMagic {
-		return errors.New("invalid GLB: bad magic header")
-	}
-	if version != 2 {
-		return fmt.Errorf("unsupported GLB version %d (only glTF 2.x is supported)", version)
-	}
-	if int(totalLen) > len(data) || totalLen < glbHeaderLen+8 {
-		return errors.New("invalid GLB: declared length out of bounds")
-	}
-	chunkLen := binary.LittleEndian.Uint32(data[12:16])
-	chunkType := binary.LittleEndian.Uint32(data[16:20])
-	if chunkType != glbChunkJSON {
-		return errors.New("invalid GLB: first chunk must be JSON")
-	}
-	if uint64(glbHeaderLen+8)+uint64(chunkLen) > uint64(totalLen) {
-		return errors.New("invalid GLB: JSON chunk exceeds container length")
-	}
-	return validateGLTFJSON(data[20:20+chunkLen], true)
-}
-
-type gltfDocument struct {
-	Asset struct {
-		Version string `json:"version"`
-	} `json:"asset"`
-	ExtensionsUsed     []string `json:"extensionsUsed"`
-	ExtensionsRequired []string `json:"extensionsRequired"`
-	Buffers            []struct {
-		URI        string `json:"uri"`
-		ByteLength int    `json:"byteLength"`
-	} `json:"buffers"`
-	BufferViews []struct {
-		Buffer     int `json:"buffer"`
-		ByteOffset int `json:"byteOffset"`
-		ByteLength int `json:"byteLength"`
-		ByteStride int `json:"byteStride"`
-	} `json:"bufferViews"`
-	Images []struct {
-		URI string `json:"uri"`
-	} `json:"images"`
-	Accessors []struct {
-		BufferView    *int   `json:"bufferView"`
-		ByteOffset    int    `json:"byteOffset"`
-		ComponentType int    `json:"componentType"`
-		Type          string `json:"type"`
-		Count         int    `json:"count"`
-	} `json:"accessors"`
-	Meshes []struct {
-		Primitives []struct {
-			Mode       *int           `json:"mode"`
-			Indices    *int           `json:"indices"`
-			Attributes map[string]int `json:"attributes"`
-		} `json:"primitives"`
-	} `json:"meshes"`
-	Nodes []struct {
-		Mesh     *int  `json:"mesh"`
-		Children []int `json:"children"`
-	} `json:"nodes"`
-	Scene  int `json:"scene"`
-	Scenes []struct {
-		Nodes []int `json:"nodes"`
-	} `json:"scenes"`
-}
-
-func validateGLTFJSON(raw []byte, isGLB bool) error {
-	var doc gltfDocument
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return fmt.Errorf("invalid glTF JSON: %w", err)
-	}
-	ver := trimECMASpaceString(doc.Asset.Version)
-	if !strings.HasPrefix(ver, "2.") {
-		return fmt.Errorf("unsupported glTF asset.version %q (only 2.x is supported)", ver)
-	}
-	for _, extName := range doc.ExtensionsUsed {
-		if isUnsupportedWASMExtension(extName) {
-			return fmt.Errorf("unsupported WASM compression extension %q", extName)
-		}
-	}
-	for _, extName := range doc.ExtensionsRequired {
-		if isUnsupportedWASMExtension(extName) {
-			return fmt.Errorf("unsupported WASM compression extension %q", extName)
-		}
-	}
-	for i, buf := range doc.Buffers {
-		//Why: Only GLB buffer[0] may omit uri (referencing the embedded BIN chunk);
-		// standalone .gltf and secondary GLB buffers require inline data: URIs to match the JS parser.
-		allowEmpty := isGLB && i == 0
-		if err := validateSelfContainedURI("buffer", i, buf.URI, allowEmpty); err != nil {
-			return err
-		}
-	}
-	for i, img := range doc.Images {
-		if err := validateSelfContainedURI("image", i, img.URI, true); err != nil {
-			return err
-		}
-	}
-	return validateGLTFViewerCaps(&doc)
-}
-
-func validateGLTFViewerCaps(doc *gltfDocument) error {
-	for i, acc := range doc.Accessors {
-		if acc.Count < 0 || acc.Count > MaxViewerVertices {
-			return fmt.Errorf("glTF accessor[%d] count %d exceeds viewer limit %d", i, acc.Count, MaxViewerVertices)
-		}
-	}
-	totalTris := 0
-	countMeshTris := func(meshIdx int) error {
-		if meshIdx < 0 || meshIdx >= len(doc.Meshes) {
-			return nil
-		}
-		for _, prim := range doc.Meshes[meshIdx].Primitives {
-			if prim.Mode != nil && *prim.Mode != 4 {
-				continue
-			}
-			posIdx, hasPos := prim.Attributes["POSITION"]
-			if !hasPos {
-				continue
-			}
-			posLen, ok, err := gltfAccessorReadableLen(doc, posIdx)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				continue
-			}
-			//Why: Mirror viewer3d_parsers.js emitMesh: vCount = pData.length / 3 and indices
-			// accessors without a bufferView fall back to non-indexed vCount, while broken
-			// bufferView/bounds references fail just like readAccessor throws in JS.
-			vCount := posLen / 3
-			elemCount := vCount
-			if prim.Indices != nil {
-				idxLen, idxOK, idxErr := gltfAccessorReadableLen(doc, *prim.Indices)
-				if idxErr != nil {
-					return idxErr
-				}
-				if idxOK {
-					elemCount = idxLen
-				}
-			}
-			totalTris += elemCount / 3
-			if totalTris > MaxViewerTriangles {
-				return fmt.Errorf("glTF exceeds viewer triangle limit %d", MaxViewerTriangles)
-			}
-		}
-		return nil
-	}
-	totalVisits := 0
-	visiting := make(map[int]bool)
-	var walk func(nodeIdx, depth int) error
-	walk = func(nodeIdx, depth int) error {
-		if depth > MaxViewerNodeDepth {
-			return fmt.Errorf("glTF node hierarchy exceeds viewer max depth %d", MaxViewerNodeDepth)
-		}
-		totalVisits++
-		if totalVisits > MaxViewerNodeVisits {
-			return fmt.Errorf("glTF node traversal exceeds viewer visit limit %d", MaxViewerNodeVisits)
-		}
-		if visiting[nodeIdx] {
-			return errors.New("glTF node hierarchy contains a cycle")
-		}
-		if nodeIdx < 0 || nodeIdx >= len(doc.Nodes) {
-			return nil
-		}
-		visiting[nodeIdx] = true
-		node := doc.Nodes[nodeIdx]
-		if node.Mesh != nil {
-			if err := countMeshTris(*node.Mesh); err != nil {
-				return err
-			}
-		}
-		for _, child := range node.Children {
-			if err := walk(child, depth+1); err != nil {
-				return err
-			}
-		}
-		delete(visiting, nodeIdx)
-		return nil
-	}
-	if doc.Scene >= 0 && doc.Scene < len(doc.Scenes) && len(doc.Scenes[doc.Scene].Nodes) > 0 {
-		for _, n := range doc.Scenes[doc.Scene].Nodes {
-			if err := walk(n, 0); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for i := range doc.Meshes {
-		if err := countMeshTris(i); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func isUnsupportedWASMExtension(extName string) bool {
-	lower := strings.ToLower(trimECMASpaceString(extName))
-	//Why: Zero-WASM sandbox CSP forbids WebAssembly decoders (Draco / Meshopt).
-	return strings.Contains(lower, "draco") || strings.Contains(lower, "meshopt")
-}
-
-func validateSelfContainedURI(kind string, idx int, rawURI string, allowEmpty bool) error {
-	uri := trimECMASpaceString(rawURI)
-	if uri == "" {
-		if allowEmpty {
-			return nil
-		}
-		return fmt.Errorf("glTF %s[%d] missing required embedded data: URI", kind, idx)
-	}
-	//Why: Only inline data: URIs are self-contained; relative paths and remote URLs
-	// would trigger external fetches blocked by the zero-CDN viewer CSP.
-	if !hasASCIIPrefixFold(uri, "data:") {
-		return fmt.Errorf("glTF %s[%d] references external URI %q", kind, idx, uri)
-	}
-	return nil
-}
-
-func hasASCIIPrefixFold(s, prefix string) bool {
-	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 func validateOBJ(data []byte) error {
@@ -447,69 +216,6 @@ func validateASCIISTL(data []byte) error {
 		return errors.New("invalid STL: ASCII STL contains no triangles")
 	}
 	return nil
-}
-
-func gltfAccessorReadableLen(doc *gltfDocument, idx int) (int, bool, error) {
-	if idx < 0 || idx >= len(doc.Accessors) {
-		return 0, false, nil
-	}
-	acc := doc.Accessors[idx]
-	if acc.BufferView == nil {
-		return 0, false, nil
-	}
-	bvIdx := *acc.BufferView
-	if bvIdx < 0 || bvIdx >= len(doc.BufferViews) {
-		return 0, false, fmt.Errorf("glTF accessor[%d] references missing bufferView %d", idx, bvIdx)
-	}
-	bv := doc.BufferViews[bvIdx]
-	if bv.Buffer < 0 || bv.Buffer >= len(doc.Buffers) {
-		return 0, false, fmt.Errorf("glTF bufferView[%d] references missing buffer %d", bvIdx, bv.Buffer)
-	}
-	if bv.ByteOffset < 0 || acc.ByteOffset < 0 || bv.ByteStride < 0 {
-		return 0, false, fmt.Errorf("glTF accessor[%d] has negative byte offset or stride", idx)
-	}
-	var compSize int
-	switch acc.ComponentType {
-	case 5120, 5121:
-		compSize = 1
-	case 5122, 5123:
-		compSize = 2
-	case 5125, 5126:
-		compSize = 4
-	default:
-		return 0, false, nil
-	}
-	var numComp int
-	switch acc.Type {
-	case "SCALAR":
-		numComp = 1
-	case "VEC2":
-		numComp = 2
-	case "VEC3":
-		numComp = 3
-	case "VEC4":
-		numComp = 4
-	default:
-		return 0, false, nil
-	}
-	elemBytes := numComp * compSize
-	stride := bv.ByteStride
-	if stride == 0 {
-		stride = elemBytes
-	} else if stride < elemBytes {
-		return 0, false, fmt.Errorf("glTF bufferView[%d] byteStride %d smaller than element size %d", bvIdx, stride, elemBytes)
-	}
-	if acc.Count > 0 {
-		reqBytes := int64(acc.Count-1)*int64(stride) + int64(elemBytes)
-		if bv.ByteLength > 0 && int64(acc.ByteOffset)+reqBytes > int64(bv.ByteLength) {
-			return 0, false, fmt.Errorf("glTF accessor[%d] exceeds bufferView[%d] byteLength", idx, bvIdx)
-		}
-		bufLen := doc.Buffers[bv.Buffer].ByteLength
-		if bufLen > 0 && int64(bv.ByteOffset)+int64(acc.ByteOffset)+reqBytes > int64(bufLen) {
-			return 0, false, fmt.Errorf("glTF accessor[%d] exceeds buffer[%d] byteLength", idx, bv.Buffer)
-		}
-	}
-	return acc.Count * numComp, true, nil
 }
 
 func trimECMASpaceString(s string) string {

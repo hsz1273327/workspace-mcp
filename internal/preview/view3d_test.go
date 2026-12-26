@@ -62,7 +62,7 @@ func TestView3DMIMEDetectionAndViewerURLGating(t *testing.T) {
 		wantViewerURL bool
 	}{
 		{"glb", "mesh.glb", makeValidGLB(), model3d.MIMEGLB, true},
-		{"gltf_embedded", "mesh.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAA"}]}`), model3d.MIMEGLTF, true},
+		{"gltf_embedded", "mesh.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAA","byteLength":3}]}`), model3d.MIMEGLTF, true},
 		{"stl_ascii", "part.stl", makeValidASCIISTL(), model3d.MIMESTL, true},
 		{"obj_clean", "cube.obj", []byte("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"), model3d.MIMEOBJ, true},
 		{"blend_download_only", "scene.blend", []byte("BLENDER-v305"), model3d.MIMEBlend, false},
