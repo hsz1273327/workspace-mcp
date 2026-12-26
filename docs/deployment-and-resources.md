@@ -436,6 +436,13 @@ WantedBy=multi-user.target
   1. 在 `config.yaml` 中配置 `preview.redis_url: "redis://valkey-preview:6379/0"`（如需密码，配合 `preview.redis_password_env: "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD"`，禁止将密码写进 URL）；`preview.public_url` 留空时会自动复用 `auth.oauth.public_url`；`preview.signing_secret_env` 留空时会自动生成进程级临时随机密钥（重启后旧链接失效，不再复用 OAuth 密钥；若显式配置该环境变量名但值为空，服务会 fail-closed 拒绝启动）。
   2. 使用 `docker compose -f docker-compose.example.yml --profile preview up -d` 启动纯内存 `valkey/valkey:8-alpine` Sidecar（默认 `--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`，自动限容与 LRU 淘汰，零磁盘持久化）。
 - **DevContainer `/tmp` 无侵入提取**：Agent 可在容器内把调试产物直接写到 `/tmp/demo.mp3`，无需修改 `.devcontainer/devcontainer.json` 或新增任何挂载点；需要给用户试听/评审时调用 `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` 即可按需拉取并签发短期 HTTPS 预览链接。
+- **零 CDN 嵌入式 3D 模型预览（`.glb`/`.gltf`/`.stl`/`.obj`）**：
+  - **支持格式与限制**：`.glb`（`model/gltf-binary`）、`.gltf`（`model/gltf+json`，仅 2.x 且所有 buffer/image 须内嵌 `data:` URI）、`.stl`（`model/stl`，支持二进制与 ASCII）与 `.obj`（`model/obj`，禁止 `mtllib` 外联材质）会在存储成功后额外返回 `viewer_url`（指向零外链 `//go:embed` 纯 JS WebGL 查看器）；`.blend`（`application/x-blender`）以及含外联 URI、WASM 压缩扩展（如 Draco/Meshopt）或 `mtllib` 的模型仅提供原始下载链接 `url`（不生成 `viewer_url`）。
+  - **安全隔离边界**：既有 `/preview/<id>` 与零脚本对比画廊 `GalleryCSP` 保持完全不变（且不返回 `Access-Control-Allow-Origin`）。3D 查看器路由 `/preview/view3d/<id>`（HTML 页面）与 `/preview/view3d/<id>/model`（原始模型流，支持 HTTP `Range` 分片读取）采用域分离 HMAC 签名（`view3d:<id>:<exp>`，与 `/preview/<id>` 不可互换），查看器页面强制执行沙箱不透明源 CSP（`sandbox allow-scripts allow-downloads`、零内联脚本/样式、零 WASM/Worker、`script-src`/`style-src` 仅限 `<viewer-base>/preview/assets/`、`connect-src` 仅限 `<viewer-base>/preview/view3d/`），仅 `/preview/view3d/*` 与 `/preview/assets/*` 返回 `Access-Control-Allow-Origin: *`（绝不返回 `Access-Control-Allow-Credentials`）。
+  - **Cloudflare Access Bypass 规则示例**：若经 Cloudflare Access 暴露服务，请按实际 `<viewer-base>`（`preview.public_url`）放行 3D 查看器与内嵌静态资源路径：
+    - 无反代路径前缀：`https://mcp.example.com/preview/view3d/*`、`https://mcp.example.com/preview/assets/*`（以及已有 `https://mcp.example.com/preview/*`）
+    - 带反代路径前缀（如 `/mcp-prefix`）：`https://proxy.example.com/mcp-prefix/preview/view3d/*`、`https://proxy.example.com/mcp-prefix/preview/assets/*`（以及 `https://proxy.example.com/mcp-prefix/preview/*`）
+
 ### 可插拔外挂子代理（`pi`：`review_code`、`dispatch_subagent` 与可选 `POST /v1/review`）
 
 `workspace-mcp` 支持在不污染基础镜像的前提下外挂 [`pi`](https://github.com/earendil-works/pi) 编码/审查子代理（默认关闭，`sideload.subagent.enabled: false` 时不注册相关工具且零额外开销）：

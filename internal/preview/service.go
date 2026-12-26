@@ -17,6 +17,9 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/hsz1273327/workspace-mcp/internal/model3d"
+	"github.com/hsz1273327/workspace-mcp/internal/netguard"
 )
 
 const (
@@ -65,6 +68,7 @@ type Options struct {
 type CreateResult struct {
 	ID         string `json:"id"`
 	URL        string `json:"url"`
+	ViewerURL  string `json:"viewer_url,omitempty"`
 	Filename   string `json:"filename"`
 	MIMEType   string `json:"mime_type"`
 	Size       int64  `json:"size"`
@@ -91,9 +95,15 @@ func NewService(opts Options) (*Service, error) {
 	if opts.Store == nil {
 		return nil, errors.New("preview store is required")
 	}
-	publicBase := strings.TrimRight(strings.TrimSpace(opts.PublicBaseURL), "/")
-	if publicBase == "" {
+	rawBase := strings.TrimSpace(opts.PublicBaseURL)
+	if rawBase == "" {
 		return nil, errors.New("preview public_base_url is required")
+	}
+	//Why: Validate and normalize publicBaseURL via netguard.ViewerBase so it is guaranteed
+	// CSP-safe (no whitespace, delimiters, query/fragment, or non-loopback http) before embedding in CSP headers.
+	publicBase, err := netguard.ViewerBase(rawBase)
+	if err != nil {
+		return nil, fmt.Errorf("invalid preview public_base_url: %w", err)
 	}
 	const minSigningSecretBytes = 32
 	secret := make([]byte, len(opts.SigningSecret))
@@ -166,11 +176,29 @@ func (s *Service) RegisterRoutes(register func(RouteSpec) error) error {
 	if s == nil {
 		return nil
 	}
-	return register(RouteSpec{
-		Pattern:  URLPathPrefix,
-		Exposure: RouteExposureSignedPublic,
-		Handler:  s.HTTPHandler(),
-	})
+	routes := []RouteSpec{
+		{
+			Pattern:  URLPathPrefix,
+			Exposure: RouteExposureSignedPublic,
+			Handler:  s.HTTPHandler(),
+		},
+		{
+			Pattern:  View3DPathPrefix,
+			Exposure: RouteExposureSignedPublic,
+			Handler:  s.View3DHandler(),
+		},
+		{
+			Pattern:  AssetsPathPrefix,
+			Exposure: RouteExposurePublicAsset,
+			Handler:  s.AssetsHandler(),
+		},
+	}
+	for _, spec := range routes {
+		if err := register(spec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Create stores data in the backing Store with a bounded TTL and returns a signed preview URL.
@@ -231,6 +259,12 @@ func (s *Service) createWithDeadline(ctx context.Context, filename string, data 
 	expUnix := expiresAt.Unix()
 	sig := s.sign(id, expUnix)
 	previewURL := fmt.Sprintf("%s%s%s?exp=%d&sig=%s", s.publicBaseURL, URLPathPrefix, id, expUnix, sig)
+	var viewerURL string
+	//Why: Populate viewer_url only after backing storage succeeds and only for self-contained
+	// 3D formats supported by the zero-CDN embedded viewer (rejecting external URIs/WASM/mtllib/.blend).
+	if model3d.IsViewerSupported(safeName) && model3d.ValidateSelfContained(safeName, data) == nil {
+		viewerURL = s.buildView3DURL(id, expUnix)
+	}
 
 	slog.Info("created ephemeral preview link",
 		"id", id,
@@ -246,6 +280,7 @@ func (s *Service) createWithDeadline(ctx context.Context, filename string, data 
 	return CreateResult{
 		ID:         id,
 		URL:        previewURL,
+		ViewerURL:  viewerURL,
 		Filename:   safeName,
 		MIMEType:   mimeType,
 		Size:       int64(len(data)),
@@ -409,6 +444,9 @@ func sanitizeFilename(raw string) string {
 }
 
 func detectSafeMIME(filename string, data []byte) string {
+	if m, ok := model3d.DetectMIME(filename); ok {
+		return m
+	}
 	ext := strings.ToLower(filepath.Ext(filename))
 	switch ext {
 	case ".mid", ".midi":

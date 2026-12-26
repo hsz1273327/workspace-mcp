@@ -44,11 +44,21 @@ func TestServiceRegisterRoutes(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RegisterRoutes: %v", err)
 	}
-	if len(specs) != 1 {
-		t.Fatalf("expected 1 RouteSpec, got %d", len(specs))
+	want := []struct {
+		pattern  string
+		exposure RouteExposure
+	}{
+		{URLPathPrefix, RouteExposureSignedPublic},
+		{View3DPathPrefix, RouteExposureSignedPublic},
+		{AssetsPathPrefix, RouteExposurePublicAsset},
 	}
-	if specs[0].Pattern != URLPathPrefix || specs[0].Exposure != RouteExposureSignedPublic || specs[0].Handler == nil {
-		t.Fatalf("unexpected RouteSpec: %+v", specs[0])
+	if len(specs) != len(want) {
+		t.Fatalf("expected %d RouteSpecs, got %d", len(want), len(specs))
+	}
+	for i, w := range want {
+		if specs[i].Pattern != w.pattern || specs[i].Exposure != w.exposure || specs[i].Handler == nil {
+			t.Fatalf("spec[%d] = %+v, want pattern=%q exposure=%d non-nil handler", i, specs[i], w.pattern, w.exposure)
+		}
 	}
 
 	// Registrar error is propagated directly.
