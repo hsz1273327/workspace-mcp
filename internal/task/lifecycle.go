@@ -143,7 +143,7 @@ func (m *Manager) CancelActiveRuns() {
 		cancelFn()
 	}
 	for _, bt := range queuedTasks {
-		terminalizeQueuedBGTask(bt, BGStatusKilled, -1, "", true)
+		m.terminalizeQueuedBGTask(bt, BGStatusKilled, -1, "", true)
 	}
 }
 
@@ -184,7 +184,8 @@ func (m *Manager) Drain(ctx context.Context) bool {
 
 	drained := m.syncWG.WaitContext(ctx) &&
 		m.pendingBGWG.WaitContext(ctx) &&
-		m.bgWG.WaitContext(ctx)
+		m.bgWG.WaitContext(ctx) &&
+		m.queuedFinalizeWG.WaitContext(ctx)
 	if drained {
 		for _, bt := range runningTasks {
 			select {

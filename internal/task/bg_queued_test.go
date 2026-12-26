@@ -195,3 +195,74 @@ func TestQueuedBG_ShutdownTerminalizesQueuedTasksImmediately(t *testing.T) {
 		t.Fatal("expected StartQueuedBGTask to fail after shutdown")
 	}
 }
+
+func TestQueuedBG_StartRespectsRepoWriteAdmission(t *testing.T) {
+	m := NewManager(nil, nil, nil, Limits{MaxBGTasks: 2})
+	info, err := m.EnqueueBGTask(QueuedBGSpec{
+		IDPrefix: "blender",
+		Kind:     BGTaskKindBlender,
+		RepoRoot: "/tmp/repo-a",
+	})
+	if err != nil {
+		t.Fatalf("EnqueueBGTask failed: %v", err)
+	}
+	m.mu.Lock()
+	m.activeSyncGitWrite["/tmp/repo-a"] = 1
+	m.mu.Unlock()
+
+	if _, err := m.StartQueuedBGTask(info.ID, func() {}, nil); err == nil {
+		t.Fatal("expected StartQueuedBGTask to reject while repo write is active")
+	}
+
+	m.mu.Lock()
+	delete(m.activeSyncGitWrite, "/tmp/repo-a")
+	m.mu.Unlock()
+
+	started, err := m.StartQueuedBGTask(info.ID, func() {}, nil)
+	if err != nil || started.Status != BGStatusRunning {
+		t.Fatalf("expected StartQueuedBGTask to succeed after repo write release, err=%v info=%+v", err, started)
+	}
+}
+
+func TestQueuedBG_DrainWaitsForInFlightQueuedFinalization(t *testing.T) {
+	m := NewManager(nil, nil, nil, Limits{MaxBGTasks: 2})
+	cleanupStarted := make(chan struct{})
+	releaseCleanup := make(chan struct{})
+	var cleanupFinished atomic.Bool
+
+	info, err := m.EnqueueBGTask(QueuedBGSpec{
+		IDPrefix: "comfyui",
+		Kind:     BGTaskKindComfyUI,
+		OnCancel: func() {
+			close(cleanupStarted)
+			<-releaseCleanup
+			cleanupFinished.Store(true)
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnqueueBGTask failed: %v", err)
+	}
+
+	go func() {
+		_, _ = m.KillBG(info.ID)
+	}()
+	<-cleanupStarted
+
+	drainDone := make(chan bool, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		drainDone <- m.Drain(ctx)
+	}()
+
+	select {
+	case <-drainDone:
+		t.Fatal("Drain returned before in-flight queued OnCancel cleanup finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseCleanup)
+	if !<-drainDone || !cleanupFinished.Load() {
+		t.Fatal("expected Drain to wait until in-flight queued cleanup finished")
+	}
+}

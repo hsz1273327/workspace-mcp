@@ -40,6 +40,11 @@ func taskVisibleToClientInfo(ctx context.Context, authz *security.ClientAuthoriz
 }
 
 func authorizeBGTaskInfo(ctx context.Context, authz *security.ClientAuthorizer, info task.BGTaskInfo) error {
+	//Why: Preserve audit project attribution for both bg_task and spilled sync logs
+	// on allow and deny paths (replacing the setAuditProject side effect of authorizeProjectID).
+	if proj := strings.TrimSpace(info.Project); isCanonicalProjectID(proj) {
+		setAuditProject(ctx, proj)
+	}
 	if taskVisibleToClientInfo(ctx, authz, info) {
 		return nil
 	}

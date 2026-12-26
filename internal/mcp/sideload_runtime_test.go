@@ -131,3 +131,42 @@ func TestTaskVisibleToClientInfo_MultiClientOwnerIsolation(t *testing.T) {
 		t.Fatal("expected restricted client to be denied another client's empty-project task")
 	}
 }
+
+func TestServerRuntime_ConcurrentCloseFollowerHonorsOwnDeadline(t *testing.T) {
+	var events []string
+	blockCh := make(chan struct{})
+	mod := &blockingCloseModule{name: "slow", blockCh: blockCh, events: &events}
+	rt := newServerRuntime(http.NewServeMux(), nil, []SideloadModule{mod})
+
+	leaderDone := make(chan error, 1)
+	go func() {
+		leaderDone <- rt.Close(context.Background())
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := rt.Close(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected follower Close to return DeadlineExceeded, got %v", err)
+	}
+
+	close(blockCh)
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("expected leader Close to succeed, got %v", err)
+	}
+}
+
+type blockingCloseModule struct {
+	name    string
+	blockCh chan struct{}
+	events  *[]string
+}
+
+func (b *blockingCloseModule) Name() string                                   { return b.name }
+func (b *blockingCloseModule) Start(_ *sdkmcp.Server, _ *http.ServeMux) error { return nil }
+func (b *blockingCloseModule) StopAccepting()                                 {}
+func (b *blockingCloseModule) CancelActive()                                  {}
+func (b *blockingCloseModule) Close(_ context.Context) error {
+	<-b.blockCh
+	return nil
+}

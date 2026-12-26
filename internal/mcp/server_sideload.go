@@ -32,7 +32,6 @@ type ServerRuntime struct {
 	mu        sync.Mutex
 	modules   []SideloadModule
 	closing   bool
-	closeOnce sync.Once
 	closeDone chan struct{}
 	closeErr  error
 }
@@ -118,7 +117,8 @@ func (rt *ServerRuntime) CancelActive() {
 }
 
 // Close tears down all registered sideload modules in reverse (LIFO) order (Phase 4).
-// Concurrent callers block until teardown finishes and observe the identical error result.
+// The first caller leads teardown; concurrent callers wait on closeDone bounded by their
+// own ctx deadline and observe the shared teardown result if teardown completes first.
 func (rt *ServerRuntime) Close(ctx context.Context) error {
 	if rt == nil {
 		return nil
@@ -126,13 +126,21 @@ func (rt *ServerRuntime) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rt.closeOnce.Do(func() {
-		defer close(rt.closeDone)
-		rt.mu.Lock()
-		rt.closing = true
-		mods := append([]SideloadModule(nil), rt.modules...)
-		rt.mu.Unlock()
 
+	//Why: Use a mutex-guarded leader election instead of sync.Once.Do so concurrent
+	// callers can honor their own ctx deadlines on closeDone instead of blocking
+	// uncancellably inside sync.Once.Do while the leader tears down.
+	rt.mu.Lock()
+	isLeader := !rt.closing
+	var mods []SideloadModule
+	if isLeader {
+		rt.closing = true
+		mods = append([]SideloadModule(nil), rt.modules...)
+	}
+	closeDone := rt.closeDone
+	rt.mu.Unlock()
+
+	if isLeader {
 		var errs []error
 		for i := len(mods) - 1; i >= 0; i-- {
 			if err := mods[i].Close(ctx); err != nil {
@@ -140,11 +148,26 @@ func (rt *ServerRuntime) Close(ctx context.Context) error {
 			}
 		}
 		rt.closeErr = errors.Join(errs...)
-	})
+		close(closeDone)
+		return rt.closeErr
+	}
+
+	//Why: Prefer an already-completed closeDone before checking ctx.Done() so a
+	// completed teardown result is never masked by an expired follower context.
 	select {
-	case <-rt.closeDone:
+	case <-closeDone:
+		return rt.closeErr
+	default:
+	}
+	select {
+	case <-closeDone:
 		return rt.closeErr
 	case <-ctx.Done():
-		return ctx.Err()
+		select {
+		case <-closeDone:
+			return rt.closeErr
+		default:
+			return ctx.Err()
+		}
 	}
 }

@@ -46,7 +46,7 @@ func closeDoneOnce(bt *bgTask) {
 // OnCancel cleanup outside bt.mu, and only then publishes the terminal status, FinishedAt,
 // and closes doneCh. This upholds the cleanup-before-publish invariant so WaitBG/KillBG
 // waiters never observe a terminal task before queue/resource cleanup has completed.
-func terminalizeQueuedBGTask(bt *bgTask, status BGStatus, exitCode int, summary string, markKill bool) bool {
+func (m *Manager) terminalizeQueuedBGTask(bt *bgTask, status BGStatus, exitCode int, summary string, markKill bool) bool {
 	if bt == nil {
 		return false
 	}
@@ -68,8 +68,17 @@ func terminalizeQueuedBGTask(bt *bgTask, status BGStatus, exitCode int, summary 
 	}
 	customCancel = bt.customCancel
 	bt.customCancel = nil
+	//Why: Track claimed queued finalizations in queuedFinalizeWG so Drain waits for
+	// any concurrent KillBG/Cancel/Fail OnCancel cleanup even if CancelActiveRuns
+	// did not win the claim on this task.
+	if m != nil {
+		m.queuedFinalizeWG.Add(1)
+	}
 	bt.mu.Unlock()
 
+	if m != nil {
+		defer m.queuedFinalizeWG.Done()
+	}
 	if customCancel != nil {
 		customCancel()
 	}
@@ -190,6 +199,29 @@ func (m *Manager) StartQueuedBGTask(id string, cancel context.CancelFunc, custom
 		m.mu.Unlock()
 		return nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
 	}
+	//Why: Re-validate per-repo mutual exclusion atomically under m.mu before upgrading
+	// BGStatusQueued -> BGStatusRunning so queued tasks never violate active lifecycle,
+	// scoped-dispatch, or repo-write locks. Once BGStatusRunning is published under m.mu,
+	// all repo gates observe this running task symmetrically.
+	if bt.repoRoot != "" {
+		if m.activeLifecycle[bt.repoRoot] > 0 {
+			bt.mu.Unlock()
+			m.mu.Unlock()
+			return nil, fmt.Errorf("cannot start queued task while Dev Container lifecycle operation is active for %q", bt.repoRoot)
+		}
+		if m.activeScopedDispatch[bt.repoRoot] > 0 {
+			bt.mu.Unlock()
+			m.mu.Unlock()
+			return nil, fmt.Errorf("cannot start queued task while a role-scoped subagent dispatch is active for %q", bt.repoRoot)
+		}
+		if !bt.readOnly {
+			if m.activeGitWrite[bt.repoRoot] != "" || m.activeSyncGitWrite[bt.repoRoot] > 0 {
+				bt.mu.Unlock()
+				m.mu.Unlock()
+				return nil, fmt.Errorf("cannot start queued task while a repository write operation is active for %q", bt.repoRoot)
+			}
+		}
+	}
 	bt.info.Status = BGStatusRunning
 	bt.info.StartedAt = time.Now()
 	bt.cancel = cancel
@@ -213,7 +245,7 @@ func (m *Manager) FailQueuedBGTask(id string, status BGStatus, exitCode int, sum
 	if !ok {
 		return nil, false
 	}
-	if !terminalizeQueuedBGTask(bt, status, exitCode, summary, false) {
+	if !m.terminalizeQueuedBGTask(bt, status, exitCode, summary, false) {
 		return nil, false
 	}
 	snap := bt.snapshot()
@@ -232,7 +264,7 @@ func (m *Manager) CancelQueuedBGTask(id string) (*BGTaskInfo, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTaskNotFound, id)
 	}
-	if !terminalizeQueuedBGTask(bt, BGStatusKilled, -1, "", true) {
+	if !m.terminalizeQueuedBGTask(bt, BGStatusKilled, -1, "", true) {
 		snap := bt.snapshot()
 		return nil, fmt.Errorf("%w: %q has status %s", ErrTaskNotQueued, id, snap.Status)
 	}

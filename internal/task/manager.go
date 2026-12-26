@@ -178,6 +178,7 @@ type Manager struct {
 	syncWG                 drainCounter
 	pendingBGWG            drainCounter
 	bgWG                   drainCounter
+	queuedFinalizeWG       drainCounter
 	notifyWG               drainCounter
 	seq                    atomic.Uint64
 	cleanupExecHook        func(repoRoot, execID string)

@@ -251,7 +251,7 @@ func resolveBGTaskAuthorizer(authorizeInfo func(info BGTaskInfo) error, authoriz
 func (m *Manager) signalKillBGTask(bt *bgTask) {
 	//Why: Queued tasks run their OnCancel cleanup BEFORE publishing BGStatusKilled and
 	// closing doneCh so WaitBG/KillBG waiters never race with queue/resource release.
-	if terminalizeQueuedBGTask(bt, BGStatusKilled, -1, "", true) {
+	if m.terminalizeQueuedBGTask(bt, BGStatusKilled, -1, "", true) {
 		return
 	}
 
