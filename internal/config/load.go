@@ -518,9 +518,13 @@ func isUserKeyedMapPath(path []string) bool {
 	joined := strings.ToLower(strings.Join(path, "."))
 	switch joined {
 	case "auth.oauth.builtin.clients",
+		"workspace.host_aliases",
+		"runtime.project_overrides",
+		"execution.control_cli.git_commit_policy.projects",
 		"credentials.gitea",
+		"credentials.git.hosts",
 		"sideload.subagent.roles",
-		"sideload.custom_api_tools":
+		"sideload.comfyui.headers_env":
 		return true
 	}
 	if len(path) == 6 &&

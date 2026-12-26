@@ -163,3 +163,27 @@ func TestPathGuard_StringAllowlistDenyAll(t *testing.T) {
 		t.Fatal("expected Resolve(\"\") to fail closed under DenyAllAllowlist")
 	}
 }
+
+func TestTaskScope_SubmitRequiresBGTaskParity(t *testing.T) {
+	wsRoot := t.TempDir()
+	authz := mustResolveAuthz(t, func(cfg *config.Config) {
+		cfg.Workspace.Root = wsRoot
+		cfg.Sideload.Subagent.Enabled = true
+		cfg.Sideload.Subagent.ReviewEnabled = true
+		cfg.Sideload.Subagent.DockerImage = "pi:latest"
+
+		noBG := config.DefaultClientConfig()
+		noBG.AllowSubagentReview = true
+		noBG.AllowedTools = config.AllowlistFromSlice([]string{ToolReviewCode})
+		cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
+			"rev-no-bg": noBG,
+		}
+	})
+	ctx := WithOAuthClientID(context.Background(), "rev-no-bg")
+	if _, err := authz.AuthorizeTaskSubmit(ctx, TaskScope{
+		Kind:    TaskScopeProject,
+		Project: "github.com/org/repo-a",
+	}, ToolReviewCode); err == nil {
+		t.Fatal("expected AuthorizeTaskSubmit to fail when caller lacks bg_task permission")
+	}
+}

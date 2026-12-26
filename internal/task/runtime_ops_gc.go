@@ -528,6 +528,32 @@ func (m *Manager) findOrphanReviewWorktrees() ([]string, int) {
 			continue
 		}
 		name := entry.Name()
+		//Why: Per-project review worktrees live under .workspace-mcp-review/<ws_project_key>/rev-...;
+		// descend into ws_* bucket directories rather than treating the bucket itself as an orphan worktree,
+		// while still handling legacy flat .workspace-mcp-review/rev-... directories.
+		if strings.HasPrefix(name, "ws_") {
+			subFile, subErr := reviewRoot.Open(name)
+			if subErr != nil {
+				continue
+			}
+			subEntries, rdErr := subFile.ReadDir(-1)
+			_ = subFile.Close()
+			if rdErr != nil {
+				continue
+			}
+			for _, sub := range subEntries {
+				if sub.Type()&fs.ModeSymlink != 0 || !sub.IsDir() {
+					continue
+				}
+				fullPath := filepath.Join(reviewBase, name, sub.Name())
+				if m.isReviewWorktreeActive(fullPath) {
+					skippedActive++
+					continue
+				}
+				orphans = append(orphans, fullPath)
+			}
+			continue
+		}
 		fullPath := filepath.Join(reviewBase, name)
 		if m.isReviewWorktreeActive(fullPath) {
 			skippedActive++
@@ -589,7 +615,23 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 	}
 	defer func() { _ = reviewRoot.Close() }()
 	rel, relErr := filepath.Rel(filepath.Clean(reviewBase), filepath.Clean(fullPath))
-	if relErr != nil || rel == "." || rel == ".." || strings.ContainsAny(rel, "/\\") {
+	if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("refusing to remove review worktree path %q outside %q", fullPath, reviewBase)
+	}
+	relParts := strings.Split(filepath.ToSlash(rel), "/")
+	switch len(relParts) {
+	case 1:
+		// Legacy flat layout: .workspace-mcp-review/rev-*
+	case 2:
+		// Per-project layout: .workspace-mcp-review/ws_<key>/rev-*
+		if !strings.HasPrefix(relParts[0], "ws_") || relParts[1] == "" || relParts[1] == "." || relParts[1] == ".." {
+			return fmt.Errorf("refusing to remove review worktree path %q outside %q", fullPath, reviewBase)
+		}
+		bucketInfo, bErr := reviewRoot.Lstat(relParts[0])
+		if bErr != nil || bucketInfo.Mode()&fs.ModeSymlink != 0 || !bucketInfo.IsDir() {
+			return fmt.Errorf("refusing to traverse non-directory or symlink project bucket %q", relParts[0])
+		}
+	default:
 		return fmt.Errorf("refusing to remove review worktree path %q outside %q", fullPath, reviewBase)
 	}
 	info, lerr := reviewRoot.Lstat(rel)

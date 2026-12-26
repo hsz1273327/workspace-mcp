@@ -586,6 +586,15 @@ func (e *Engine) setupReviewWorktree(prepCtx context.Context, repoRoot string, o
 	if err != nil {
 		return "", "", false, nil, fmt.Errorf("create review worktree base dir: %w", err)
 	}
+	//Why: Nest review worktrees under a deterministic per-project subdirectory
+	// (<workspace.root>/.workspace-mcp-review/<project-key>/rev-...) to match
+	// security.validateDerivedWorkDir project-key binding and prevent cross-project misbinding.
+	if proj := strings.TrimSpace(opts.Project); proj != "" {
+		wtBase, err = ensureSafeReviewWorktreeBase(wtBase, security.WorkspaceAlias(proj))
+		if err != nil {
+			return "", "", false, nil, fmt.Errorf("create project review worktree dir: %w", err)
+		}
+	}
 	wtDir := filepath.Join(wtBase, fmt.Sprintf("rev-%d-%d", e.runSeq.Add(1), time.Now().UnixNano()))
 	var unregWT func()
 	if opts.RegisterWorktree != nil {

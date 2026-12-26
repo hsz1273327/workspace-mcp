@@ -205,6 +205,13 @@ func (a *ClientAuthorizer) AuthorizeTaskSubmit(ctx context.Context, scope TaskSc
 		normalized.OwnerClientID = strings.TrimSpace(OAuthClientIDFromContext(ctx))
 	}
 
+	//Why: Enforce AllowTaskScope as the single authoritative scope predicate across
+	// submission, visibility, log reading, and killing so a client denied bg_task
+	// cannot mint tasks it can never inspect or manage.
+	if !a.AllowTaskScope(ctx, normalized) {
+		return ValidatedTaskScope{}, errors.New("authorization denied: caller is not permitted to access this task scope (bg_task permission required)")
+	}
+
 	return ValidatedTaskScope{
 		valid:      true,
 		scope:      normalized,

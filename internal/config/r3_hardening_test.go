@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -79,5 +80,50 @@ sideload:
 	}
 	if plan == nil || plan.Config() == nil {
 		t.Fatal("expected non-nil plan and plan.Config()")
+	}
+}
+
+func TestLoadBytes_UserKeyedMapsPreserveCaseDistinctKeys(t *testing.T) {
+	root := t.TempDir()
+	yamlDoc := []byte(`
+workspace:
+  root: ` + root + `
+  host_aliases:
+    GitHub: "github.com"
+    github: "github.com"
+auth:
+  local_dev_bypass: true
+runtime:
+  project_overrides:
+    github.com/Org/RepoA:
+      mode: direct
+    github.com/Org/repoa:
+      mode: direct
+credentials:
+  git:
+    hosts:
+      GitHostA.Example:
+        user_name: "u1"
+      githostb.example:
+        user_name: "u2"
+`)
+	plan, err := LoadBytes(yamlDoc, "yaml")
+	if err != nil {
+		t.Fatalf("expected case-distinct keys in user-keyed maps to succeed, got: %v", err)
+	}
+	if len(plan.Runtime().ProjectOverrides) != 2 {
+		t.Fatalf("expected 2 project_overrides entries, got %d", len(plan.Runtime().ProjectOverrides))
+	}
+	if len(plan.Workspace().HostAliases) != 2 {
+		t.Fatalf("expected 2 host_aliases entries, got %d", len(plan.Workspace().HostAliases))
+	}
+	if len(plan.Credentials().Git.Hosts) != 2 {
+		t.Fatalf("expected 2 credentials.git.hosts entries, got %d", len(plan.Credentials().Git.Hosts))
+	}
+	// credentials.git.hosts with case-variant hostnames should pass the loader and hit Stage A's
+	// domain-specific host-normalization check rather than a generic loader duplicate-key error.
+	dupHostYAML := []byte("workspace:\n  root: " + root + "\nauth:\n  local_dev_bypass: true\ncredentials:\n  git:\n    hosts:\n      GitHost.Example:\n        user_name: u1\n      githost.example:\n        user_name: u2\n")
+	if _, err := LoadBytes(dupHostYAML, "yaml"); err == nil || !strings.Contains(err.Error(), "case-insensitive normalization") {
+		t.Fatalf("expected Stage A host-normalization error, got: %v", err)
 	}
 }

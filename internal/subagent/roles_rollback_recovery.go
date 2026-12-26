@@ -94,7 +94,7 @@ func recoverInaccessibleRootViaParent(snap *WorkspaceSnapshot, repoRoot string) 
 
 // chmodVerifiedRepoRootViaParent checks via a parent-pinned os.Root that baseName is a
 // non-symlink directory matching snap.rootInfo before issuing Chmod.
-//Why: A chmod-0000 directory cannot be opened with O_RDONLY for fchmod; parent-pinned
+// Why: A chmod-0000 directory cannot be opened with O_RDONLY for fchmod; parent-pinned
 // Lstat + SameFile narrows exposure and callers re-verify the reopened root handle's inode.
 func chmodVerifiedRepoRootViaParent(snap *WorkspaceSnapshot, repoRoot string, mode fs.FileMode) bool {
 	if snap == nil || !snap.rootModeSet || snap.rootInfo == nil {
