@@ -84,6 +84,7 @@ type jwtClaims struct {
 	Iss           string          `json:"iss"`
 	Sub           string          `json:"sub"`
 	Email         string          `json:"email"`
+	CommonName    string          `json:"common_name"`
 	EmailVerified *flexBool       `json:"email_verified"`
 	Aud           json.RawMessage `json:"aud"`
 	Exp           int64           `json:"exp"`

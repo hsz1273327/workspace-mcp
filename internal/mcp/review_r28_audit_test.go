@@ -26,7 +26,7 @@ func TestTasksUIAPIOutputStripsTerminalEscapes(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api/bg-r28", nil)
 	rec := httptest.NewRecorder()
-	h.handleAPITaskOutput(rec, req, "", "bg-r28")
+	h.handleAPITaskOutput(rec, req, "bg-r28")
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())

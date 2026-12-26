@@ -490,7 +490,7 @@ func TestOAuthVerifierOpaqueTokenSupportAndCaching(t *testing.T) {
 	})
 	mux.HandleFunc("/tokeninfo", func(w http.ResponseWriter, r *http.Request) {
 		tokenInfoCalls.Add(1)
-		tok := extractBearerToken(r)
+		tok, _, _ := ParseBearerAuthorization(r)
 		switch tok {
 		case "ya29.valid-owner":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -522,7 +522,7 @@ func TestOAuthVerifierOpaqueTokenSupportAndCaching(t *testing.T) {
 	})
 	mux.HandleFunc("/v1/userinfo", func(w http.ResponseWriter, r *http.Request) {
 		userInfoCalls.Add(1)
-		tok := extractBearerToken(r)
+		tok, _, _ := ParseBearerAuthorization(r)
 		switch tok {
 		case "ya29.valid-owner":
 			_ = json.NewEncoder(w).Encode(map[string]any{

@@ -10,6 +10,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 const (
@@ -75,11 +76,23 @@ func serverIcons(cfg *config.Config) []sdkmcp.Icon {
 	}
 }
 
-func registerIconRoutes(mux *http.ServeMux) {
-	mux.Handle(faviconICOPath, staticIconHandler("image/x-icon", embeddedFaviconICO, ""))
-	mux.Handle(iconSVGPath, staticIconHandler("image/svg+xml; charset=utf-8", embeddedIconSVG, svgContentSecurityPolicy))
-	mux.Handle(iconPNGPath, staticIconHandler("image/png", embeddedIconPNG, ""))
-	mux.Handle(appleTouchIconPath, staticIconHandler("image/png", embeddedIconPNG, ""))
+func registerIconRoutes(reg routeRegistrar) error {
+	publicCfg := security.RouteAuthConfig{Mode: security.AuthModeNone}
+	routes := []struct {
+		path    string
+		handler http.Handler
+	}{
+		{faviconICOPath, staticIconHandler("image/x-icon", embeddedFaviconICO, "")},
+		{iconSVGPath, staticIconHandler("image/svg+xml; charset=utf-8", embeddedIconSVG, svgContentSecurityPolicy)},
+		{iconPNGPath, staticIconHandler("image/png", embeddedIconPNG, "")},
+		{appleTouchIconPath, staticIconHandler("image/png", embeddedIconPNG, "")},
+	}
+	for _, rt := range routes {
+		if err := reg(rt.path, publicCfg, false, rt.handler); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func staticIconHandler(contentType string, data []byte, csp string) http.Handler {

@@ -14,7 +14,7 @@ type r23BearerStubMiddleware struct{}
 
 func (s *r23BearerStubMiddleware) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := security.WithBearerAuthenticated(security.WithOAuthClientID(r.Context(), "bearer-client"))
+		ctx := security.WithProvenance(security.WithBearerAuthenticated(security.WithOAuthClientID(r.Context(), "bearer-client")), security.ProvenanceBearer)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -46,22 +46,30 @@ func TestTasksUIWithAuth_CFHTMLBranchPropagatesBearerStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBuiltinOAuthServer: %v", err)
 	}
-	deps.OAuthServer = builtinOAuth
-	deps.Auth = &r23BearerStubMiddleware{}
-
-	h := &tasksUIHandler{
-		deps:            deps,
-		basePath:        "/tasks",
-		useBuiltinLogin: true,
-		allowCFAuth:     true,
+	pipeline, err := security.NewRouteAuthPipeline(security.RouteAuthPipelineConfig{
+		LocalDevBypass:  false,
+		Auth:            &r23BearerStubMiddleware{},
+		OAuthServer:     builtinOAuth,
+		AllowCFInBoth:   true,
+		ExpectedOrigins: []string{"https://mcp.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("NewRouteAuthPipeline: %v", err)
 	}
+
 	var gotClientID string
 	var gotBearer bool
-	wrapped := h.withAuth(true, func(w http.ResponseWriter, _ *http.Request, clientID string, isBearerAuth bool) {
-		gotClientID = clientID
-		gotBearer = isBearerAuth
+	wrapped, err := pipeline.Wrap(security.RouteAuthConfig{
+		Mode:             security.AuthModeDashboard,
+		UnauthRedirectTo: "/tasks/login",
+	}, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotClientID = security.OAuthClientIDFromContext(r.Context())
+		gotBearer = security.IsBearerAuthenticated(r.Context())
 		w.WriteHeader(http.StatusOK)
-	})
+	}))
+	if err != nil {
+		t.Fatalf("Wrap: %v", err)
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/tasks", nil)
 	req.AddCookie(&http.Cookie{Name: "CF_Authorization", Value: "stale.cf.jwt"})

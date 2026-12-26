@@ -6,12 +6,17 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/netguard"
 	"github.com/hsz1273327/workspace-mcp/internal/preview"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+type routeRegistrar func(pattern string, authCfg security.RouteAuthConfig, csrfProtected bool, handler http.Handler) error
 
 // NewHTTPHandler mounts the stateless Streamable HTTP MCP handler behind the configured
 // authentication middleware, along with OAuth 2.0 metadata/endpoints and an unauthenticated
@@ -29,10 +34,9 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	return rt.Handler, nil
 }
 
-// NewHTTPRuntime constructs the MCP HTTP mux, starts optional sideload modules with
-// reverse-order rollback on partial startup failure, and returns the ServerRuntime
-// owning lifecycle hooks and the authoritative protected route list derived directly
-// from registered mux routes.
+// NewHTTPRuntime constructs the MCP HTTP mux through a single centralized registerRoute
+// auth/CSRF pipeline, starts optional sideload modules with reverse-order rollback on
+// partial startup failure, and returns the ServerRuntime owning lifecycle hooks.
 func NewHTTPRuntime(deps Dependencies) (*ServerRuntime, error) {
 	if deps.Auth == nil {
 		return nil, errors.New("auth verifier is required")
@@ -47,12 +51,109 @@ func NewHTTPRuntime(deps Dependencies) (*ServerRuntime, error) {
 	if deps.Config == nil {
 		return nil, errors.New("sealed RuntimePlan config is unavailable")
 	}
+	expectedOrigins, err := resolveExpectedCSRFOrigins(deps.Config)
+	if err != nil {
+		return nil, err
+	}
+	authMode := strings.ToLower(strings.TrimSpace(deps.Config.Auth.Mode))
+	if authMode == "" {
+		authMode = "oauth"
+	}
+	pipeline, err := security.NewRouteAuthPipeline(security.RouteAuthPipelineConfig{
+		LocalDevBypass:  deps.Config.Auth.LocalDevBypass,
+		Auth:            deps.Auth,
+		OAuthServer:     deps.OAuthServer,
+		AllowCFInBoth:   authMode == "both",
+		ExpectedOrigins: expectedOrigins,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize route auth pipeline: %w", err)
+	}
+
 	srv, err := NewServer(deps)
 	if err != nil {
 		return nil, err
 	}
 
-	allowedHosts := deps.Config.Server.AllowedHosts
+	mux := http.NewServeMux()
+	protectedRoutes := make([]string, 0, 10)
+	//Why: Every HTTP route in the server MUST be registered through registerRoute so
+	// no endpoint can accidentally bypass Layer 1 auth provenance or fail-closed CSRF.
+	registerRoute := func(pattern string, authCfg security.RouteAuthConfig, csrfProtected bool, handler http.Handler) error {
+		if strings.TrimSpace(pattern) == "" {
+			return errors.New("route pattern is required")
+		}
+		wrapped, wrapErr := pipeline.Wrap(authCfg, csrfProtected, handler)
+		if wrapErr != nil {
+			return fmt.Errorf("register route %q: %w", pattern, wrapErr)
+		}
+		mux.Handle(pattern, wrapped)
+		if authCfg.Mode != security.AuthModeNone || csrfProtected {
+			protectedRoutes = append(protectedRoutes, pattern)
+		}
+		return nil
+	}
+
+	if err := mountCoreHTTPRoutes(registerRoute, deps, authz, srv, authMode); err != nil {
+		return nil, err
+	}
+
+	startedMods, modErr := startSideloadModules(srv, mux, deps.SideloadModules)
+	if modErr != nil {
+		return nil, modErr
+	}
+
+	healthPath := normalizeHealthPath(deps.Config.Server.HealthPath)
+	return newServerRuntime(hostAllowlistMiddleware(deps.Config.Server.AllowedHosts, healthPath, mux), protectedRoutes, startedMods), nil
+}
+
+func mountCoreHTTPRoutes(registerRoute routeRegistrar, deps Dependencies, authz *security.ClientAuthorizer, srv *sdkmcp.Server, authMode string) error {
+	mcpPath := normalizeMCPPath(deps.Config.Server.MCPPath)
+	healthPath := normalizeHealthPath(deps.Config.Server.HealthPath)
+	ver := deps.Version
+	if ver == "" {
+		ver = "dev"
+	}
+
+	if err := registerIconRoutes(registerRoute); err != nil {
+		return err
+	}
+	if err := registerRoute(healthPath, security.RouteAuthConfig{Mode: security.AuthModeNone}, false, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"status":  "ok",
+			"version": ver,
+		})
+	})); err != nil {
+		return err
+	}
+
+	if err := mountOAuthRoutes(registerRoute, deps, mcpPath, authMode); err != nil {
+		return err
+	}
+	if err := mountPreviewRoutes(registerRoute, deps.Preview); err != nil {
+		return err
+	}
+
+	if deps.Subagent != nil && deps.Config.Sideload.Subagent.ReviewHTTP.Enabled {
+		reviewHandler, revErr := NewReviewHTTPHandler(deps)
+		if revErr != nil {
+			return revErr
+		}
+		reviewPath := strings.TrimSpace(deps.Config.Sideload.Subagent.ReviewHTTP.Path)
+		if reviewPath == "" {
+			reviewPath = "/v1/review"
+		}
+		if err := registerRoute(reviewPath, security.RouteAuthConfig{Mode: security.AuthModeReviewToken}, false, reviewHandler); err != nil {
+			return err
+		}
+	}
+
+	if err := registerTasksUIRoutes(registerRoute, deps, authz); err != nil {
+		return err
+	}
+
 	mcpHandler := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server {
 		return srv
 	}, &sdkmcp.StreamableHTTPOptions{
@@ -62,90 +163,109 @@ func NewHTTPRuntime(deps Dependencies) (*ServerRuntime, error) {
 		// by hostAllowlistMiddleware below.
 		DisableLocalhostProtection: true,
 	})
+	return registerRoute(mcpPath, security.RouteAuthConfig{Mode: security.AuthModeGlobal}, true, mcpHandler)
+}
 
-	mcpPath := deps.Config.Server.MCPPath
-	if mcpPath == "" {
-		mcpPath = "/mcp"
+func mountOAuthRoutes(registerRoute routeRegistrar, deps Dependencies, mcpPath, authMode string) error {
+	if deps.Config.Auth.LocalDevBypass || (authMode != "oauth" && authMode != "both") {
+		return nil
 	}
-	if !strings.HasPrefix(mcpPath, "/") {
-		mcpPath = "/" + mcpPath
+	mcpNorm := strings.TrimRight(mcpPath, "/")
+	if mcpNorm == "" {
+		mcpNorm = "/"
 	}
-	healthPath := deps.Config.Server.HealthPath
-	if healthPath == "" {
-		healthPath = "/healthz"
+	publicCfg := security.RouteAuthConfig{Mode: security.AuthModeNone}
+	prHandler := oauthProtectedResourceHandler(deps.Config.Auth.OAuth, mcpPath)
+	if err := registerRoute("/.well-known/oauth-protected-resource", publicCfg, false, prHandler); err != nil {
+		return err
 	}
-	ver := deps.Version
-	if ver == "" {
-		ver = "dev"
+	//Why: Match validateServerEndpointPaths normalization so trailing slashes on mcp_path cannot diverge from reserved-route checks.
+	if mcpNorm != "/" {
+		if err := registerRoute("/.well-known/oauth-protected-resource"+mcpNorm, publicCfg, false, prHandler); err != nil {
+			return err
+		}
 	}
+	if deps.OAuthServer != nil {
+		if err := registerRoute("/.well-known/oauth-authorization-server", publicCfg, false, deps.OAuthServer.AuthorizationServerMetadataHandler()); err != nil {
+			return err
+		}
+		//Why: GET /oauth/authorize is safe (exempt in EvaluateCSRF), while POST /oauth/authorize
+		// is a browser form submission that requires fail-closed Origin/Sec-Fetch-Site validation.
+		if err := registerRoute("/oauth/authorize", publicCfg, true, deps.OAuthServer.AuthorizeHandler()); err != nil {
+			return err
+		}
+		if err := registerRoute("/oauth/token", publicCfg, false, deps.OAuthServer.TokenHandler()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	mux := http.NewServeMux()
-	registerIconRoutes(mux)
-	mux.HandleFunc(healthPath, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"status":  "ok",
-			"version": ver,
-		})
+func mountPreviewRoutes(registerRoute routeRegistrar, svc *preview.Service) error {
+	if svc == nil {
+		return nil
+	}
+	return svc.RegisterRoutes(func(spec preview.RouteSpec) error {
+		switch spec.Exposure {
+		case preview.RouteExposureSignedPublic, preview.RouteExposurePublicAsset:
+			return registerRoute(spec.Pattern, security.RouteAuthConfig{Mode: security.AuthModeNone}, false, spec.Handler)
+		case preview.RouteExposureAuthenticated:
+			return registerRoute(spec.Pattern, security.RouteAuthConfig{Mode: security.AuthModeGlobal}, true, spec.Handler)
+		default:
+			return fmt.Errorf("preview route %q has unsupported exposure tier %d", spec.Pattern, spec.Exposure)
+		}
 	})
+}
 
-	authMode := strings.ToLower(strings.TrimSpace(deps.Config.Auth.Mode))
-	if authMode == "" {
-		authMode = "oauth"
+func resolveExpectedCSRFOrigins(cfg *config.Config) ([]string, error) {
+	if cfg == nil {
+		return nil, errors.New("config is required to resolve expected CSRF origins")
 	}
-	if !deps.Config.Auth.LocalDevBypass && (authMode == "oauth" || authMode == "both") {
-		mcpNorm := strings.TrimRight(mcpPath, "/")
-		if mcpNorm == "" {
-			mcpNorm = "/"
+	if raw := strings.TrimSpace(cfg.Auth.PublicOrigin); raw != "" {
+		origin, err := netguard.StrictOrigin(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid auth.public_origin: %w", err)
 		}
-		prHandler := oauthProtectedResourceHandler(deps.Config.Auth.OAuth, mcpPath)
-		mux.Handle("/.well-known/oauth-protected-resource", prHandler)
-		//Why: Match validateServerEndpointPaths normalization so trailing slashes on mcp_path cannot diverge from reserved-route checks.
-		if mcpNorm != "/" {
-			mux.Handle("/.well-known/oauth-protected-resource"+mcpNorm, prHandler)
+		return []string{origin}, nil
+	}
+	if raw := strings.TrimSpace(cfg.Auth.OAuth.PublicURL); raw != "" {
+		normBase, err := netguard.ViewerBase(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid auth.oauth.public_url: %w", err)
 		}
-		if deps.OAuthServer != nil {
-			mux.Handle("/.well-known/oauth-authorization-server", deps.OAuthServer.AuthorizationServerMetadataHandler())
-			mux.Handle("/oauth/authorize", deps.OAuthServer.AuthorizeHandler())
-			mux.Handle("/oauth/token", deps.OAuthServer.TokenHandler())
+		u, err := url.Parse(normBase)
+		if err != nil {
+			return nil, fmt.Errorf("parse auth.oauth.public_url: %w", err)
 		}
-	}
-
-	if deps.Preview != nil {
-		mux.Handle(preview.URLPathPrefix, deps.Preview.HTTPHandler())
-	}
-
-	protectedRoutes := make([]string, 0, 8)
-	registerProtected := func(pattern string, handler http.Handler) {
-		mux.Handle(pattern, handler)
-		protectedRoutes = append(protectedRoutes, pattern)
-	}
-
-	if deps.Subagent != nil && deps.Config.Sideload.Subagent.ReviewHTTP.Enabled {
-		reviewHandler, revErr := NewReviewHTTPHandler(deps)
-		if revErr != nil {
-			return nil, revErr
+		origin, err := netguard.StrictOrigin(u.Scheme + "://" + u.Host)
+		if err != nil {
+			return nil, fmt.Errorf("invalid auth.oauth.public_url origin: %w", err)
 		}
-		reviewPath := strings.TrimSpace(deps.Config.Sideload.Subagent.ReviewHTTP.Path)
-		if reviewPath == "" {
-			reviewPath = "/v1/review"
-		}
-		//Why: Derive the authoritative protected route set directly from registered mux routes
-		// so downstream Stage 2a-1 CSRF/auth guards never drift from Layer 0 config.
-		registerProtected(reviewPath, reviewHandler)
+		return []string{origin}, nil
 	}
-
-	protectedRoutes = append(protectedRoutes, registerTasksUIRoutes(mux, deps, authz)...)
-
-	registerProtected(mcpPath, deps.Auth.Middleware(mcpHandler))
-
-	startedMods, modErr := startSideloadModules(srv, mux, deps.SideloadModules)
-	if modErr != nil {
-		return nil, modErr
+	if cfg.Auth.LocalDevBypass {
+		return security.LoopbackExpectedOrigins(cfg.Server.ListenAddr), nil
 	}
+	return nil, errors.New("auth.public_origin or auth.oauth.public_url is required for CSRF protection when auth.local_dev_bypass is false")
+}
 
-	return newServerRuntime(hostAllowlistMiddleware(allowedHosts, healthPath, mux), protectedRoutes, startedMods), nil
+func normalizeMCPPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "/mcp"
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "/" + p
+	}
+	return p
+}
+
+func normalizeHealthPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "/healthz"
+	}
+	return p
 }
 
 type oauthProtectedResourceMetadata struct {

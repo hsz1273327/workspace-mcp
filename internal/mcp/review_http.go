@@ -156,20 +156,20 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			return
 		}
 
-		// Constant-time Bearer authentication
-		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-		const bearerPrefix = "Bearer "
-		if len(authHeader) <= len(bearerPrefix) || !strings.EqualFold(authHeader[:len(bearerPrefix)], bearerPrefix) {
+		// Constant-time Bearer authentication via shared single Authorization parser
+		providedToken, authPresent, authValid := security.ParseBearerAuthorization(r)
+		if !authPresent || !authValid {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="workspace-mcp-review"`)
 			writeJSONError(w, http.StatusUnauthorized, "missing or invalid Authorization Bearer token")
 			return
 		}
-		providedHash := sha256.Sum256([]byte(strings.TrimSpace(authHeader[len(bearerPrefix):])))
+		providedHash := sha256.Sum256([]byte(providedToken))
 		if subtle.ConstantTimeCompare(providedHash[:], expectedHash[:]) != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="workspace-mcp-review"`)
 			writeJSONError(w, http.StatusUnauthorized, "invalid Bearer token")
 			return
 		}
+		r = r.WithContext(security.WithProvenance(r.Context(), security.ProvenanceBearer))
 
 		select {
 		case sem <- struct{}{}:

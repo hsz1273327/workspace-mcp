@@ -144,6 +144,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	// 3. Invalid client_id or password fails with 401.
 	badForm := url.Values{"csrf_token": {csrfTok}, "client_id": {"unknown-client"}, "password": {"super-secret-admin-pass"}}
 	badReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(badForm.Encode()))
+	badReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range csrfCookies {
 		badReq.AddCookie(c)
@@ -162,6 +163,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	// 4. Valid login as rev-client (client_id + admin password) issues session cookie.
 	okForm := url.Values{"csrf_token": {csrfTok}, "client_id": {"rev-client"}, "password": {"super-secret-admin-pass"}}
 	okReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(okForm.Encode()))
+	okReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range csrfCookies {
 		okReq.AddCookie(c)
@@ -235,7 +237,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	}
 
 	killReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/api/"+infoA.ID+"/kill", nil)
-	killReq.Header.Set("X-Requested-With", "workspace-mcp-ui")
+	killReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	for _, c := range sessCookies {
 		killReq.AddCookie(c)
 	}
@@ -247,7 +249,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 
 	// Method and RBAC checks must execute before task existence lookup (no 404 oracle).
 	killNonExistent := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/api/bg-does-not-exist/kill", nil)
-	killNonExistent.Header.Set("X-Requested-With", "workspace-mcp-ui")
+	killNonExistent.Header.Set("Sec-Fetch-Site", "same-origin")
 	for _, c := range sessCookies {
 		killNonExistent.AddCookie(c)
 	}
@@ -258,6 +260,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	}
 
 	wrongMethodReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/api/bg-does-not-exist", nil)
+	wrongMethodReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	for _, c := range sessCookies {
 		wrongMethodReq.AddCookie(c)
 	}
@@ -376,6 +379,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	// 2. Oversized POST /tasks/login (> 16 KiB) rejected with 413
 	bigBody := "client_id=dev-client&password=" + strings.Repeat("a", maxTasksLoginBodyBytes+1024)
 	bigReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(bigBody))
+	bigReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	bigReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	recBig := httptest.NewRecorder()
 	handler.ServeHTTP(recBig, bigReq)
@@ -388,6 +392,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	loginCSRF := csrfRe.FindStringSubmatch(rec2.Body.String())[1]
 	loginForm := url.Values{"csrf_token": {loginCSRF}, "client_id": {"dev-client"}, "password": {"super-secret-admin-pass"}}
 	loginReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(loginForm.Encode()))
+	loginReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range rec2.Result().Cookies() {
 		loginReq.AddCookie(c)
@@ -438,9 +443,13 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 		t.Fatalf("expected dashboard logout CSRF cookie MaxAge=%d, got %d", want, pageCSRFMaxAge)
 	}
 
-	// GET /tasks/logout -> 405
+	// GET /tasks/logout -> 405 (authenticated session reaches method check)
 	recLogoutGet := httptest.NewRecorder()
-	handler.ServeHTTP(recLogoutGet, httptest.NewRequest(http.MethodGet, "http://localhost/tasks/logout", nil))
+	logoutGetReq := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/logout", nil)
+	for _, c := range sessCookies {
+		logoutGetReq.AddCookie(c)
+	}
+	handler.ServeHTTP(recLogoutGet, logoutGetReq)
 	if recLogoutGet.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /tasks/logout expected 405, got %d", recLogoutGet.Code)
 	}
@@ -460,6 +469,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	// POST /tasks/logout with valid CSRF token + cookie -> 303
 	logoutCSRF := csrfRe.FindStringSubmatch(recPage.Body.String())[1]
 	okLogoutReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/logout", strings.NewReader(url.Values{"csrf_token": {logoutCSRF}}.Encode()))
+	okLogoutReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	okLogoutReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range sessCookies {
 		okLogoutReq.AddCookie(c)
@@ -569,6 +579,7 @@ func TestTasksAPIToolLevelRBAC(t *testing.T) {
 		"password":   {"super-secret-admin-pass-1234"},
 	}
 	loginReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(form.Encode()))
+	loginReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range recLoginGet.Result().Cookies() {
 		loginReq.AddCookie(c)
@@ -767,6 +778,7 @@ func TestTasksAPIKillHidesOutOfScopeTaskExistence(t *testing.T) {
 		"password":   {"super-secret-admin-pass-1234"},
 	}
 	loginReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(form.Encode()))
+	loginReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range recLoginGet.Result().Cookies() {
 		loginReq.AddCookie(c)
@@ -780,7 +792,7 @@ func TestTasksAPIKillHidesOutOfScopeTaskExistence(t *testing.T) {
 
 	doKill := func(id string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/api/"+id+"/kill", nil)
-		req.Header.Set("X-Requested-With", "workspace-mcp-ui")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
 		for _, c := range sessCookies {
 			req.AddCookie(c)
 		}

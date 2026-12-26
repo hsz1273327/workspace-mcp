@@ -65,16 +65,16 @@ func TestTasksUIKill_CookieAuthCannotSkipCSRFWithForgedBearerHeader(t *testing.T
 		t.Fatal("expected dashboard session cookie")
 	}
 
-	// POST /tasks/api/bg-1/kill authenticated by cookie with a forged Authorization: bearer header
-	// and NO X-Requested-With header MUST still be rejected with 403.
+	// POST /tasks/api/bg-1/kill with a forged Authorization: Bearer header and valid cookie
+	// MUST fail with 401 immediately (Branch 2: invalid Authorization never falls back to cookie).
 	req := httptest.NewRequest(http.MethodPost, "/tasks/api/bg-1/kill", nil)
 	req.Host = "mcp.example.com"
 	req.AddCookie(cookies[0])
 	req.Header.Set("Authorization", "Bearer forged-token")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for cookie-auth kill without X-Requested-With even with forged Authorization header, got %d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for forged Authorization header even with valid session cookie, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
 

@@ -128,7 +128,9 @@ type fixedClientIDMiddleware struct {
 
 func (m fixedClientIDMiddleware) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r.WithContext(security.WithOAuthClientID(r.Context(), m.clientID)))
+		ctx := security.WithOAuthClientID(r.Context(), m.clientID)
+		ctx = security.WithProvenance(ctx, security.ProvenanceBearer)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

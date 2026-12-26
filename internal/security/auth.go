@@ -46,8 +46,11 @@ func WithBearerAuthenticated(ctx context.Context) context.Context {
 
 // IsBearerAuthenticated reports whether ctx was authenticated via an HTTP Authorization Bearer token.
 func IsBearerAuthenticated(ctx context.Context) bool {
-	ok, _ := ctx.Value(bearerAuthContextKey{}).(bool)
-	return ok
+	if ok, _ := ctx.Value(bearerAuthContextKey{}).(bool); ok {
+		return true
+	}
+	prov, present := ProvenanceFromContext(ctx)
+	return present && prov == ProvenanceBearer
 }
 
 func withAuthClientIP(ctx context.Context, ip string) context.Context {
@@ -118,88 +121,77 @@ func NewMultiAuthVerifier(cf *CFJWTVerifier, oauth BearerVerifier) (*MultiAuthVe
 	}, nil
 }
 
-// Middleware accepts either a valid Cloudflare Access JWT or a valid OAuth 2.0 Bearer token.
+// Middleware enforces the 4-branch authentication priority matrix:
+//  1. Single valid Authorization Bearer -> ProvenanceBearer
+//  2. Invalid, malformed, or duplicate Authorization -> 401 (no Cookie/CF fallback)
+//  3. Valid Cloudflare Access JWT -> ProvenanceBrowserSession (or ProvenanceEdgeServiceToken
+//     only when allow_service_token_csrf_bypass + allowlist match and no session/CF cookies exist)
+//  4. Missing/invalid credentials -> 401
 func (m *MultiAuthVerifier) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cfToken := extractCFToken(r)
-		if cfToken != "" {
-			if err := m.cf.VerifyToken(r.Context(), cfToken); err == nil {
-				next.ServeHTTP(w, r)
+		bearerToken, authPresent, authValid := ParseBearerAuthorization(r)
+		if authPresent {
+			if !authValid {
+				writeUnauthorized(w, m.resourceMetaURL, "invalid Authorization header")
 				return
 			}
-			// In auth.mode=both an invalid/stale CF cookie or header must not block a
-			// valid OAuth Bearer token carried on the same request; fall through below.
-		}
-		if bearerToken := extractBearerToken(r); bearerToken != "" {
-			if cv, ok := m.oauth.(ClientIDBearerVerifier); ok {
-				clientID, err := cv.VerifyTokenWithClientID(r.Context(), bearerToken)
-				if err != nil {
-					if errors.Is(err, errIdentityForbidden) {
-						writeForbidden(w, err.Error())
-						return
-					}
-					writeUnauthorized(w, m.resourceMetaURL, "invalid Bearer access token")
-					return
-				}
-				ctx := WithBearerAuthenticated(r.Context())
-				if clientID != "" {
-					slog.Info("built-in oauth request authenticated",
-						"client_id", clientID,
-						"method", r.Method,
-						"path", r.URL.Path,
-					)
-					ctx = WithOAuthClientID(ctx, clientID)
-				}
-				next.ServeHTTP(w, r.WithContext(ctx))
-				return
-			}
-			clientIP := requestRemoteIP(r)
-			if ipr, ok := m.oauth.(interface{ resolveClientIP(*http.Request) string }); ok {
-				clientIP = ipr.resolveClientIP(r)
-			}
-			verifyCtx := withAuthClientIP(r.Context(), clientIP)
-			if err := m.oauth.VerifyToken(verifyCtx, bearerToken); err != nil {
-				if errors.Is(err, errOpaqueRateLimited) {
-					writeTooManyRequests(w, err.Error())
-					return
-				}
-				if errors.Is(err, errIdentityForbidden) {
-					writeForbidden(w, err.Error())
-					return
-				}
-				writeUnauthorized(w, m.resourceMetaURL, "invalid Bearer access token")
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(WithBearerAuthenticated(r.Context())))
+			m.serveBearerAuth(w, r, bearerToken, next)
 			return
 		}
-		if cfToken != "" {
+		if !hasCFCredential(r) {
+			writeUnauthorized(w, m.resourceMetaURL, "missing authentication credentials")
+			return
+		}
+		prov, err := m.cf.VerifyRequest(r)
+		if err != nil {
 			writeUnauthorized(w, m.resourceMetaURL, "invalid Cloudflare Access JWT")
 			return
 		}
-		writeUnauthorized(w, m.resourceMetaURL, "missing authentication credentials")
+		next.ServeHTTP(w, r.WithContext(WithProvenance(r.Context(), prov)))
 	})
 }
 
-func extractCFToken(r *http.Request) string {
-	if h := strings.TrimSpace(r.Header.Get(cfAccessHeader)); h != "" {
-		return h
+func (m *MultiAuthVerifier) serveBearerAuth(w http.ResponseWriter, r *http.Request, bearerToken string, next http.Handler) {
+	if cv, ok := m.oauth.(ClientIDBearerVerifier); ok {
+		clientID, err := cv.VerifyTokenWithClientID(r.Context(), bearerToken)
+		if err != nil {
+			if errors.Is(err, errIdentityForbidden) {
+				writeForbidden(w, err.Error())
+				return
+			}
+			writeUnauthorized(w, m.resourceMetaURL, "invalid Bearer access token")
+			return
+		}
+		ctx := WithProvenance(WithBearerAuthenticated(r.Context()), ProvenanceBearer)
+		if clientID != "" {
+			slog.Info("built-in oauth request authenticated",
+				"client_id", clientID,
+				"method", r.Method,
+				"path", r.URL.Path,
+			)
+			ctx = WithOAuthClientID(ctx, clientID)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+		return
 	}
-	if c, err := r.Cookie(cfAccessCookie); err == nil {
-		return strings.TrimSpace(c.Value)
+	clientIP := requestRemoteIP(r)
+	if ipr, ok := m.oauth.(interface{ resolveClientIP(*http.Request) string }); ok {
+		clientIP = ipr.resolveClientIP(r)
 	}
-	return ""
-}
-
-func extractBearerToken(r *http.Request) string {
-	authz := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(authz) <= len(bearerPrefix) {
-		return ""
+	verifyCtx := withAuthClientIP(r.Context(), clientIP)
+	if err := m.oauth.VerifyToken(verifyCtx, bearerToken); err != nil {
+		if errors.Is(err, errOpaqueRateLimited) {
+			writeTooManyRequests(w, err.Error())
+			return
+		}
+		if errors.Is(err, errIdentityForbidden) {
+			writeForbidden(w, err.Error())
+			return
+		}
+		writeUnauthorized(w, m.resourceMetaURL, "invalid Bearer access token")
+		return
 	}
-	if !strings.EqualFold(authz[:len(bearerPrefix)], bearerPrefix) {
-		return ""
-	}
-	return strings.TrimSpace(authz[len(bearerPrefix):])
+	next.ServeHTTP(w, r.WithContext(WithProvenance(WithBearerAuthenticated(r.Context()), ProvenanceBearer)))
 }
 
 func writeUnauthorized(w http.ResponseWriter, resourceMetaURL, msg string) {
