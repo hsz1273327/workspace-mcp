@@ -127,3 +127,47 @@ credentials:
 		t.Fatalf("expected Stage A host-normalization error, got: %v", err)
 	}
 }
+
+func TestR5_YAMLMarshalDefaultConfigAndClientOmitsUnrestrictedAllowlists(t *testing.T) {
+	cfg := Default()
+	rawCfg, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(Default()) failed: %v", err)
+	}
+	if strings.Contains(string(rawCfg), "allowed_projects:") {
+		t.Fatalf("expected unrestricted workspace.allowed_projects to be omitted in YAML, got:\n%s", string(rawCfg))
+	}
+
+	client := DefaultClientConfig()
+	rawClient, err := yaml.Marshal(client)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(DefaultClientConfig()) failed: %v", err)
+	}
+	for _, key := range []string{"allowed_tools:", "sideload_allowed_tools:", "allowed_projects:"} {
+		if strings.Contains(string(rawClient), key) {
+			t.Fatalf("expected unrestricted %s to be omitted in YAML, got:\n%s", key, string(rawClient))
+		}
+	}
+
+	client.AllowedTools = DenyAllAllowlist()
+	client.AllowedProjects = AllowlistFromSlice([]string{"github.com/org/repo"})
+	rawRestricted, err := yaml.Marshal(client)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(restricted client) failed: %v", err)
+	}
+	if !strings.Contains(string(rawRestricted), "allowed_tools: []") || !strings.Contains(string(rawRestricted), "allowed_projects:") {
+		t.Fatalf("expected explicit/deny-all YAML keys in marshaled client, got:\n%s", string(rawRestricted))
+	}
+}
+
+func TestR5_UnmarshalJSONRejectsNullClientAndCustomAPITool(t *testing.T) {
+	var clients map[string]BuiltinOAuthClientConfig
+	if err := json.Unmarshal([]byte(`{"c": null}`), &clients); err == nil {
+		t.Fatal("expected json.Unmarshal to reject null BuiltinOAuthClientConfig entry")
+	}
+
+	var tools []CustomAPIToolConfig
+	if err := json.Unmarshal([]byte(`[null]`), &tools); err == nil {
+		t.Fatal("expected json.Unmarshal to reject null CustomAPIToolConfig entry")
+	}
+}

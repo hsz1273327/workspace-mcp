@@ -1,7 +1,9 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -116,6 +118,11 @@ func (t CustomAPIToolConfig) IsEnabled() bool {
 // UnmarshalJSON seeds default allowlist presence states before decoding a client entry
 // so omitted keys in auth.oauth.builtin.clients map entries stay AllowlistUnrestricted.
 func (c *BuiltinOAuthClientConfig) UnmarshalJSON(data []byte) error {
+	//Why: Reject explicit JSON null so {"clients": {"c": null}} cannot silently fall back
+	// to the seeded AllowlistUnrestricted defaults instead of failing closed.
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return fmt.Errorf("builtin OAuth client config cannot be null")
+	}
 	type clientAlias BuiltinOAuthClientConfig
 	aux := clientAlias(DefaultClientConfig())
 	if err := decodeStrictJSON(data, &aux); err != nil {
@@ -128,6 +135,10 @@ func (c *BuiltinOAuthClientConfig) UnmarshalJSON(data []byte) error {
 // UnmarshalJSON seeds documented defaults before decoding a CustomAPIToolConfig entry
 // so omitted numeric/duration fields get defaults while explicit <= 0 values fail validation.
 func (t *CustomAPIToolConfig) UnmarshalJSON(data []byte) error {
+	//Why: Reject explicit JSON null entries in custom_api_tools instead of silently adopting seeded defaults.
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return fmt.Errorf("custom API tool config cannot be null")
+	}
 	type toolAlias CustomAPIToolConfig
 	aux := toolAlias(DefaultCustomAPITool())
 	if err := decodeStrictJSON(data, &aux); err != nil {

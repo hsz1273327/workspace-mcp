@@ -149,10 +149,10 @@ type BuiltinOAuthClientConfig struct {
 	AllowedRedirectURIs        []string        `json:"allowed_redirect_uris"`
 	AllowedRedirectURIPrefixes []string        `json:"allowed_redirect_uri_prefixes"`
 	Role                       string          `json:"role"`
-	AllowedTools               StringAllowlist `json:"allowed_tools,omitzero"`
-	SideloadAllowedTools       StringAllowlist `json:"sideload_allowed_tools,omitzero"`
+	AllowedTools               StringAllowlist `json:"allowed_tools,omitzero" yaml:"allowed_tools,omitempty"`
+	SideloadAllowedTools       StringAllowlist `json:"sideload_allowed_tools,omitzero" yaml:"sideload_allowed_tools,omitempty"`
 	DeniedTools                []string        `json:"denied_tools"`
-	AllowedProjects            StringAllowlist `json:"allowed_projects,omitzero"`
+	AllowedProjects            StringAllowlist `json:"allowed_projects,omitzero" yaml:"allowed_projects,omitempty"`
 	AllowSharedSpaceWrite      bool            `json:"allow_shared_space_write"`
 	AllowSubagentReview        bool            `json:"allow_subagent_review"`
 	AllowSubagentDispatch      bool            `json:"allow_subagent_dispatch"`
@@ -191,7 +191,7 @@ type CloudflareAccessConfig struct {
 // and optional dot-free host aliases for URL-free clone_repo calls.
 type WorkspaceConfig struct {
 	Root              string            `json:"root"`
-	AllowedProjects   StringAllowlist   `json:"allowed_projects,omitzero"`
+	AllowedProjects   StringAllowlist   `json:"allowed_projects,omitzero" yaml:"allowed_projects,omitempty"`
 	AllowedCloneHosts []string          `json:"allowed_clone_hosts"`
 	HostAliases       map[string]string `json:"host_aliases"`
 }
