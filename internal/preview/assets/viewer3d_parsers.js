@@ -2,6 +2,12 @@
 (function () {
   "use strict";
 
+  const MAX_LINES = 2000000;
+  const MAX_VERTICES = 1500000;
+  const MAX_TRIANGLES = 500000;
+  const MAX_NODE_DEPTH = 64;
+  const MAX_NODE_VISITS = 4096;
+
   function mat4Identity() {
     return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
   }
@@ -87,11 +93,29 @@
     return len > 1e-8 ? [nx / len, ny / len, nz / len] : [0, 1, 0];
   }
 
+  // Why: Incremental indexOf line scanning avoids allocating a multi-million-element
+  // array via text.split(/\r?\n/) on newline-heavy untrusted STL/OBJ payloads.
+  function forEachLine(text, cb) {
+    let start = 0;
+    let lines = 0;
+    const n = text.length;
+    while (start <= n) {
+      if (++lines > MAX_LINES) throw new Error("3D model exceeds maximum line limit");
+      const end = text.indexOf("\n", start);
+      const slice = end < 0 ? text.slice(start) : text.slice(start, end);
+      cb(slice);
+      if (end < 0) break;
+      start = end + 1;
+    }
+  }
+
   function parseSTL(buffer) {
     if (buffer.byteLength >= 84) {
       const view = new DataView(buffer);
       const triCount = view.getUint32(80, true);
-      if (triCount > 0 && 84 + triCount * 50 === buffer.byteLength) {
+      if (84 + triCount * 50 === buffer.byteLength) {
+        if (triCount === 0) throw new Error("Binary STL contains zero triangles");
+        if (triCount > MAX_TRIANGLES) throw new Error("Binary STL exceeds triangle limit");
         const positions = new Float32Array(triCount * 9);
         const normals = new Float32Array(triCount * 9);
         let offset = 84;
@@ -125,13 +149,15 @@
 
   function parseASCIISTL(text) {
     const pos = [], nrm = [], verts = [];
-    for (const raw of text.split(/\r?\n/)) {
+    let triangles = 0;
+    forEachLine(text, (raw) => {
       const line = raw.trim();
-      if (!line.startsWith("vertex")) continue;
+      if (line.length < 7 || line.slice(0, 6).toLowerCase() !== "vertex") return;
       const parts = line.split(/\s+/);
-      if (parts.length < 4) continue;
+      if (parts.length < 4 || parts[0].toLowerCase() !== "vertex") return;
       verts.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
       if (verts.length === 9) {
+        if (++triangles > MAX_TRIANGLES) throw new Error("ASCII STL exceeds triangle limit");
         const n = computeFaceNormal(
           verts[0], verts[1], verts[2],
           verts[3], verts[4], verts[5],
@@ -141,25 +167,28 @@
         nrm.push(n[0], n[1], n[2], n[0], n[1], n[2], n[0], n[1], n[2]);
         verts.length = 0;
       }
-    }
+    });
     if (pos.length === 0) throw new Error("STL contains no triangles");
     return { positions: new Float32Array(pos), normals: new Float32Array(nrm) };
   }
 
   function parseOBJ(text) {
     const verts = [], vnorms = [], pos = [], nrm = [];
+    let triangles = 0;
     const resolve = (raw, total) => {
       const idx = parseInt(raw, 10);
       if (Number.isNaN(idx) || idx === 0) return -1;
       return idx > 0 ? idx - 1 : total + idx;
     };
-    for (const raw of text.split(/\r?\n/)) {
+    forEachLine(text, (raw) => {
       const line = raw.trim();
-      if (!line || line.startsWith("#")) continue;
+      if (!line || line[0] === "#") return;
       const parts = line.split(/\s+/);
       if (parts[0] === "v" && parts.length >= 4) {
+        if (verts.length / 3 >= MAX_VERTICES) throw new Error("OBJ exceeds vertex limit");
         verts.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
       } else if (parts[0] === "vn" && parts.length >= 4) {
+        if (vnorms.length / 3 >= MAX_VERTICES) throw new Error("OBJ exceeds normal limit");
         vnorms.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
       } else if (parts[0] === "f" && parts.length >= 4) {
         const vCount = verts.length / 3, nCount = vnorms.length / 3;
@@ -171,6 +200,7 @@
           if (vi >= 0 && vi < vCount) face.push([vi, ni]);
         }
         for (let t = 1; t + 1 < face.length; t++) {
+          if (++triangles > MAX_TRIANGLES) throw new Error("OBJ exceeds triangle limit");
           const tri = [face[0], face[t], face[t + 1]];
           const p0 = tri[0][0] * 3, p1 = tri[1][0] * 3, p2 = tri[2][0] * 3;
           const fn = computeFaceNormal(
@@ -188,15 +218,19 @@
           }
         }
       }
-    }
+    });
     if (pos.length === 0) throw new Error("OBJ contains no renderable faces");
     return { positions: new Float32Array(pos), normals: new Float32Array(nrm) };
   }
 
-  function decodeDataURI(uri) {
+  function decodeDataURI(rawURI) {
+    const uri = String(rawURI || "").trim();
+    if (!uri.toLowerCase().startsWith("data:")) {
+      throw new Error("External glTF buffer URIs are blocked by zero-CDN policy");
+    }
     const comma = uri.indexOf(",");
     if (comma < 0) throw new Error("Malformed data URI in glTF buffer");
-    const meta = uri.slice(5, comma);
+    const meta = uri.slice(5, comma).toLowerCase();
     const payload = uri.slice(comma + 1);
     if (meta.includes(";base64")) {
       const bin = atob(payload);
@@ -210,16 +244,32 @@
   function readAccessor(gltf, buffers, accIndex) {
     const acc = gltf.accessors && gltf.accessors[accIndex];
     if (!acc || acc.bufferView === undefined) return null;
-    const bv = gltf.bufferViews[acc.bufferView];
+    if (!Number.isInteger(acc.count) || acc.count < 0 || acc.count > MAX_VERTICES) {
+      throw new Error("glTF accessor count out of safe bounds");
+    }
+    const bv = gltf.bufferViews && gltf.bufferViews[acc.bufferView];
+    if (!bv) throw new Error("glTF accessor references missing bufferView");
     const buf = buffers[bv.buffer || 0];
-    if (!buf) return null;
+    if (!buf) throw new Error("glTF bufferView references missing buffer");
     const compSizes = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
     const typeCounts = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
     const compSize = compSizes[acc.componentType];
     const numComp = typeCounts[acc.type];
     if (!compSize || !numComp) return null;
-    const start = (bv.byteOffset || 0) + (acc.byteOffset || 0);
-    const stride = bv.byteStride || compSize * numComp;
+    const elemBytes = compSize * numComp;
+    const bvOffset = bv.byteOffset || 0;
+    const accOffset = acc.byteOffset || 0;
+    const stride = bv.byteStride || elemBytes;
+    if (bvOffset < 0 || accOffset < 0 || stride < elemBytes) {
+      throw new Error("glTF accessor offset/stride invalid");
+    }
+    const start = bvOffset + accOffset;
+    // Why: Validate exact buffer bounds before allocating Float32Array so untrusted glTF
+    // metadata cannot trigger giant allocations or DataView out-of-bounds crashes.
+    const requiredEnd = acc.count === 0 ? start : start + (acc.count - 1) * stride + elemBytes;
+    if (requiredEnd > buf.byteLength) {
+      throw new Error("glTF accessor exceeds buffer bounds");
+    }
     const dv = new DataView(buf);
     const out = new Float32Array(acc.count * numComp);
     for (let i = 0; i < acc.count; i++) {
@@ -239,16 +289,15 @@
 
   function parseGLTFObject(gltf, glbBin) {
     const buffers = (gltf.buffers || []).map((b, idx) => {
-      if (!b.uri) {
+      const uri = b && typeof b.uri === "string" ? b.uri.trim() : "";
+      if (!uri) {
         if (idx === 0 && glbBin) return glbBin;
-        throw new Error("glTF buffer missing embedded data");
+        throw new Error("glTF buffer missing embedded data URI");
       }
-      if (!b.uri.startsWith("data:")) {
-        throw new Error("External glTF buffer URIs are blocked by zero-CDN policy");
-      }
-      return decodeDataURI(b.uri);
+      return decodeDataURI(uri);
     });
     const pos = [], nrm = [];
+    let triangles = 0;
     const emitMesh = (meshIndex, worldMat) => {
       const mesh = gltf.meshes && gltf.meshes[meshIndex];
       if (!mesh || !mesh.primitives) return;
@@ -257,34 +306,48 @@
         if (!prim.attributes || prim.attributes.POSITION === undefined) continue;
         const pData = readAccessor(gltf, buffers, prim.attributes.POSITION);
         if (!pData) continue;
+        const vCount = pData.length / 3;
         const idxData = prim.indices !== undefined ? readAccessor(gltf, buffers, prim.indices) : null;
-        const count = idxData ? idxData.length : pData.length / 3;
+        const count = idxData ? idxData.length : vCount;
         for (let i = 0; i + 2 < count; i += 3) {
-          const i0 = (idxData ? idxData[i] : i) * 3;
-          const i1 = (idxData ? idxData[i + 1] : i + 1) * 3;
-          const i2 = (idxData ? idxData[i + 2] : i + 2) * 3;
-          const a = transformPoint(worldMat, pData[i0], pData[i0 + 1], pData[i0 + 2]);
-          const b = transformPoint(worldMat, pData[i1], pData[i1 + 1], pData[i1 + 2]);
-          const c = transformPoint(worldMat, pData[i2], pData[i2 + 1], pData[i2 + 2]);
+          if (++triangles > MAX_TRIANGLES) throw new Error("glTF/GLB exceeds triangle limit");
+          const vi0 = idxData ? idxData[i] : i;
+          const vi1 = idxData ? idxData[i + 1] : i + 1;
+          const vi2 = idxData ? idxData[i + 2] : i + 2;
+          if (vi0 < 0 || vi1 < 0 || vi2 < 0 || vi0 >= vCount || vi1 >= vCount || vi2 >= vCount) {
+            throw new Error("glTF primitive vertex index out of bounds");
+          }
+          const a = transformPoint(worldMat, pData[vi0 * 3], pData[vi0 * 3 + 1], pData[vi0 * 3 + 2]);
+          const b = transformPoint(worldMat, pData[vi1 * 3], pData[vi1 * 3 + 1], pData[vi1 * 3 + 2]);
+          const c = transformPoint(worldMat, pData[vi2 * 3], pData[vi2 * 3 + 1], pData[vi2 * 3 + 2]);
           const fn = computeFaceNormal(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
           pos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
           nrm.push(fn[0], fn[1], fn[2], fn[0], fn[1], fn[2], fn[0], fn[1], fn[2]);
         }
       }
     };
-    const walkNode = (nodeIdx, parentMat) => {
+    // Why: Track active path (cycle detection), recursion depth, and total visits to block
+    // cyclic or DAG-bomb node hierarchies from freezing or OOMing the browser tab.
+    let totalVisits = 0;
+    const visiting = new Set();
+    const walkNode = (nodeIdx, parentMat, depth) => {
+      if (depth > MAX_NODE_DEPTH) throw new Error("glTF node hierarchy exceeds max depth");
+      if (++totalVisits > MAX_NODE_VISITS) throw new Error("glTF node traversal exceeds visit limit");
+      if (visiting.has(nodeIdx)) throw new Error("glTF node hierarchy contains a cycle");
       const node = gltf.nodes && gltf.nodes[nodeIdx];
       if (!node) return;
+      visiting.add(nodeIdx);
       const local = node.matrix && node.matrix.length === 16
         ? new Float32Array(node.matrix)
         : mat4FromTRS(node.translation || [0, 0, 0], node.rotation || [0, 0, 0, 1], node.scale || [1, 1, 1]);
       const world = mat4Multiply(parentMat, local);
       if (node.mesh !== undefined) emitMesh(node.mesh, world);
-      if (node.children) for (const child of node.children) walkNode(child, world);
+      if (node.children) for (const child of node.children) walkNode(child, world, depth + 1);
+      visiting.delete(nodeIdx);
     };
     const scene = gltf.scenes && gltf.scenes[gltf.scene || 0];
     if (scene && scene.nodes && scene.nodes.length > 0) {
-      for (const n of scene.nodes) walkNode(n, mat4Identity());
+      for (const n of scene.nodes) walkNode(n, mat4Identity(), 0);
     } else if (gltf.meshes) {
       for (let m = 0; m < gltf.meshes.length; m++) emitMesh(m, mat4Identity());
     }

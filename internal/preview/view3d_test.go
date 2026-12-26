@@ -68,6 +68,8 @@ func TestView3DMIMEDetectionAndViewerURLGating(t *testing.T) {
 		{"blend_download_only", "scene.blend", []byte("BLENDER-v305"), model3d.MIMEBlend, false},
 		{"gltf_external_uri", "ext.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"https://cdn.example.com/a.bin"}]}`), model3d.MIMEGLTF, false},
 		{"gltf_draco_wasm", "draco.gltf", []byte(`{"asset":{"version":"2.0"},"extensionsRequired":["KHR_draco_mesh_compression"]}`), model3d.MIMEGLTF, false},
+		{"gltf_missing_buf_uri", "nobuf.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}]}`), model3d.MIMEGLTF, false},
+		{"stl_zero_tri", "empty.stl", make([]byte, 84), model3d.MIMESTL, false},
 		{"obj_mtllib", "mat.obj", []byte("mtllib mat.mtl\nv 0 0 0\n"), model3d.MIMEOBJ, false},
 		{"png_non_3d", "img.png", []byte("\x89PNG\r\n\x1a\nxxxx"), "image/png", false},
 	}
@@ -298,5 +300,39 @@ func TestNewServiceRejectsCSPUnsafePublicBaseURL(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("expected NewService to reject %q", bad)
 		}
+	}
+}
+
+func TestView3DReadSlotSaturationReturns503(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	svc, err := NewService(Options{
+		Store:              &memGalleryStore{items: make(map[string]Artifact)},
+		PublicBaseURL:      "https://mcp.example.com",
+		SigningSecret:      []byte("0123456789abcdef0123456789abcdef"),
+		DefaultTTL:         10 * time.Minute,
+		MaxTTL:             time.Hour,
+		MaxFileBytes:       1024 * 1024,
+		MaxConcurrentReads: 1,
+		Now:                func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	res, err := svc.Create(context.Background(), "part.stl", makeValidASCIISTL(), 5*time.Minute, "c1", "test")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// Hold the single read slot to simulate saturation.
+	svc.readSlots <- struct{}{}
+	defer func() { <-svc.readSlots }()
+
+	vu, _ := url.Parse(res.ViewerURL)
+	rec := httptest.NewRecorder()
+	svc.View3DHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, vu.Path+"?"+vu.RawQuery, nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated View3DHandler status = %d, want 503", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After = %q, want 1", rec.Header().Get("Retry-After"))
 	}
 }

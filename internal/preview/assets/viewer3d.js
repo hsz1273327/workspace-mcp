@@ -56,6 +56,26 @@
     return prog;
   }
 
+  // Why: Expand triangle list into explicit edge pairs (a-b, b-c, c-a) so wireframe
+  // mode renders true triangle edges rather than cross-triangle vertex pairs.
+  function buildWireframeEdges(positions) {
+    const triCount = Math.floor(positions.length / 9);
+    const out = new Float32Array(triCount * 18);
+    for (let t = 0; t < triCount; t++) {
+      const s = t * 9, d = t * 18;
+      // edge 0-1
+      out[d] = positions[s]; out[d + 1] = positions[s + 1]; out[d + 2] = positions[s + 2];
+      out[d + 3] = positions[s + 3]; out[d + 4] = positions[s + 4]; out[d + 5] = positions[s + 5];
+      // edge 1-2
+      out[d + 6] = positions[s + 3]; out[d + 7] = positions[s + 4]; out[d + 8] = positions[s + 5];
+      out[d + 9] = positions[s + 6]; out[d + 10] = positions[s + 7]; out[d + 11] = positions[s + 8];
+      // edge 2-0
+      out[d + 12] = positions[s + 6]; out[d + 13] = positions[s + 7]; out[d + 14] = positions[s + 8];
+      out[d + 15] = positions[s]; out[d + 16] = positions[s + 1]; out[d + 17] = positions[s + 2];
+    }
+    return out;
+  }
+
   function bindControls(cam, state) {
     let dragging = false, panMode = false, lastX = 0, lastY = 0;
     const resetCamera = () => {
@@ -113,16 +133,27 @@
       return;
     }
     const prog = buildProgram(gl);
-    const upload = (data, name) => {
-      const buf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-      const loc = gl.getAttribLocation(prog, name);
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+    const aPos = gl.getAttribLocation(prog, "aPos");
+    const aNrm = gl.getAttribLocation(prog, "aNrm");
+
+    const posBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, mesh.positions, gl.STATIC_DRAW);
+
+    const nrmBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, nrmBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, mesh.normals, gl.STATIC_DRAW);
+
+    let wireBuf = null;
+    let wireVertCount = 0;
+    const ensureWireBuf = () => {
+      if (wireBuf) return;
+      const edges = buildWireframeEdges(mesh.positions);
+      wireVertCount = edges.length / 3;
+      wireBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, wireBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, edges, gl.STATIC_DRAW);
     };
-    upload(mesh.positions, "aPos");
-    upload(mesh.normals, "aNrm");
 
     const uMVP = gl.getUniformLocation(prog, "uMVP");
     const uWire = gl.getUniformLocation(prog, "uWire");
@@ -151,8 +182,25 @@
       const proj = P.mat4Perspective(Math.PI / 4, w / h, 0.05, 100.0);
       const view = P.mat4LookAt([ex, ey, ez], [cam.panX, cam.panY, 0], [0, 1, 0]);
       gl.uniformMatrix4fv(uMVP, false, P.mat4Multiply(proj, view));
-      gl.uniform1i(uWire, state.wireframe ? 1 : 0);
-      gl.drawArrays(state.wireframe ? gl.LINES : gl.TRIANGLES, 0, vertCount);
+
+      if (state.wireframe) {
+        ensureWireBuf();
+        gl.uniform1i(uWire, 1);
+        gl.disableVertexAttribArray(aNrm);
+        gl.bindBuffer(gl.ARRAY_BUFFER, wireBuf);
+        gl.enableVertexAttribArray(aPos);
+        gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.LINES, 0, wireVertCount);
+      } else {
+        gl.uniform1i(uWire, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+        gl.enableVertexAttribArray(aPos);
+        gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, nrmBuf);
+        gl.enableVertexAttribArray(aNrm);
+        gl.vertexAttribPointer(aNrm, 3, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, vertCount);
+      }
       window.requestAnimationFrame(frame);
     }
     window.requestAnimationFrame(frame);
