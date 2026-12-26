@@ -55,8 +55,16 @@ func validateBlenderConfig(b BlenderConfig, exec ExecutionConfig, workspaceRoot 
 	if err := validateEnvVarName(b.AuthTokenEnv, "sideload.blender.auth_token_env", false); err != nil {
 		return err
 	}
-	if hdr := strings.TrimSpace(b.AuthHeader); hdr != "" {
-		if err := netguard.ValidateSecretHeaderName(hdr); err != nil {
+	if b.AuthHeader != "" {
+		//Why: Validate raw untrimmed auth_header so leading/trailing whitespace or CR/LF
+		// cannot bypass netguard.ValidateSecretHeaderName and enter the sealed plan.
+		if err := validateSingleLineNoNull(b.AuthHeader, "sideload.blender.auth_header"); err != nil {
+			return err
+		}
+		if strings.TrimSpace(b.AuthHeader) != b.AuthHeader {
+			return fmt.Errorf("invalid sideload.blender.auth_header %q: leading/trailing whitespace is forbidden", b.AuthHeader)
+		}
+		if err := netguard.ValidateSecretHeaderName(b.AuthHeader); err != nil {
 			return fmt.Errorf("invalid sideload.blender.auth_header %q: %w", b.AuthHeader, err)
 		}
 		if strings.TrimSpace(b.AuthTokenEnv) == "" {
@@ -69,7 +77,17 @@ func validateBlenderConfig(b BlenderConfig, exec ExecutionConfig, workspaceRoot 
 		}
 	}
 
-	endpoint := strings.TrimSpace(b.Endpoint)
+	if b.Endpoint != "" {
+		//Why: Validate raw untrimmed endpoint before checking emptiness so whitespace-only
+		// or CR/LF-padded values fail closed instead of leaking into the sealed plan.
+		if err := validateSingleLineNoNull(b.Endpoint, "sideload.blender.endpoint"); err != nil {
+			return err
+		}
+		if strings.TrimSpace(b.Endpoint) != b.Endpoint {
+			return fmt.Errorf("invalid sideload.blender.endpoint %q: leading/trailing whitespace is forbidden", b.Endpoint)
+		}
+	}
+	endpoint := b.Endpoint
 	binary := strings.TrimSpace(b.Binary)
 	if endpoint != "" && binary != "" {
 		return errors.New("sideload.blender.endpoint and sideload.blender.binary are mutually exclusive")
@@ -115,7 +133,7 @@ func validateBlenderAllowedEnv(raw string) error {
 	upper := strings.ToUpper(raw)
 	for _, exact := range []string{
 		"HOME", "TMPDIR", "TEMP", "TMP", "PATH", "SHELL", "IFS", "ENV", "BASH_ENV",
-		"GCONV_PATH", "LOCPATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"GCONV_PATH", "LOCPATH", "HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY", "NO_PROXY",
 	} {
 		if upper == exact {
 			return fmt.Errorf("sideload.blender.allowed_env forbids %q", raw)
@@ -176,11 +194,17 @@ func validateComfyUIConfig(c ComfyUIConfig, exec ExecutionConfig, workspaceRoot 
 			return err
 		}
 	}
-	rawURL := strings.TrimSpace(c.URL)
-	if rawURL == "" {
+	if c.URL == "" {
 		return nil
 	}
-	if _, err := netguard.ValidateSideloadBaseURL(rawURL, c.AllowPrivateDNS); err != nil {
+	//Why: Validate raw untrimmed comfyui.url so whitespace/CR/LF cannot bypass netguard checks.
+	if err := validateSingleLineNoNull(c.URL, "sideload.comfyui.url"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.URL) != c.URL {
+		return fmt.Errorf("invalid sideload.comfyui.url %q: leading/trailing whitespace is forbidden", c.URL)
+	}
+	if _, err := netguard.ValidateSideloadBaseURL(c.URL, c.AllowPrivateDNS); err != nil {
 		return fmt.Errorf("invalid sideload.comfyui.url: %w", err)
 	}
 	if wfDir == "" {
@@ -221,7 +245,9 @@ func validateCustomAPITools(tools []CustomAPIToolConfig, srv ServerConfig) ([]to
 		if t.Timeout.Duration <= 0 || t.Timeout.Duration > maxCustomAPITimeout {
 			return nil, nil, fmt.Errorf("%s.timeout must be in (0, %s]", prefix, maxCustomAPITimeout)
 		}
-		if t.IsEnabled() && srv.WriteTimeout.Duration > 0 && t.Timeout.Duration+time.Second > srv.WriteTimeout.Duration {
+		//Why: Enforce timeout + 1s <= server.write_timeout for all declared custom_api_tools
+		// (including disabled entries) so Stage A fails closed on invalid timeout contracts.
+		if srv.WriteTimeout.Duration > 0 && t.Timeout.Duration+time.Second > srv.WriteTimeout.Duration {
 			return nil, nil, fmt.Errorf("%s.timeout + 1s (%s) exceeds server.write_timeout (%s)",
 				prefix, t.Timeout.Duration+time.Second, srv.WriteTimeout.Duration)
 		}

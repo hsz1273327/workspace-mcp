@@ -24,6 +24,11 @@ func validateCloudflareAccessConfig(cf CloudflareAccessConfig) error {
 		}
 		return errors.New("auth.cloudflare_access.team_domain must be a bare https:// origin without userinfo, path, query, or fragment")
 	}
+	//Why: NewCFJWTVerifier compares JWT iss verbatim against TeamDomain, so reject
+	// non-canonical forms (uppercase host, explicit :443, trailing dot/whitespace) at startup.
+	if cf.TeamDomain != normOrigin {
+		return fmt.Errorf("auth.cloudflare_access.team_domain %q must be canonical bare https:// origin %q", cf.TeamDomain, normOrigin)
+	}
 	if aud == "" {
 		return errors.New("auth.cloudflare_access.audience is required when cloudflare_access auth is enabled")
 	}
