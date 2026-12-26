@@ -106,7 +106,7 @@ func (b *StagedBatch) cleanupLocked(st *rootDirState) error {
 		}
 		_ = item.dirRoot.Close()
 	}
-	toPrune := st.releaseAndSelectPruneDirs(parentRels, b.createdDirs)
+	toPrune := st.releaseStagedDirs(parentRels, b.createdDirs)
 	dirErr := safefs.RemoveEmptyDirsVerifiedInRoot(b.destRoot, toPrune)
 	if b.destRoot != nil {
 		_ = b.destRoot.Close()
@@ -325,15 +325,16 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		_ = item.dirRoot.Close()
 	}
 	st, unlock := lockRootDir(batch.canonicalRoot)
-	createdRecs := st.claimPublishedDirs(parentRels)
+	promotedDirs := st.promotePublishedDirs(parentRels)
 	unlock()
 	if batch.destRoot != nil {
 		_ = batch.destRoot.Close()
 	}
 	canonicalRoot := batch.canonicalRoot
 	rootInfo := batch.rootInfo
+	var pubReleased bool
 	rollback := func() error {
-		return rollbackPublishedRecords(canonicalRoot, rootInfo, records, createdRecs)
+		return rollbackPublishedRecords(canonicalRoot, rootInfo, records, promotedDirs, &pubReleased)
 	}
 	return out, rollback, nil
 }

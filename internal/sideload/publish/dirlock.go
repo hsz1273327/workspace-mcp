@@ -7,16 +7,25 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/safefs"
 )
 
-// rootDirState serializes directory creation, publish ownership transfer, and
-// empty-directory pruning for a single canonical destination root so concurrent
-// Stage/PublishStaged/Cleanup/rollback calls never unlink a directory pinned by
-// another batch or report false ENOTEMPTY residuals on directories claimed by a
-// concurrent publish.
+// trackedDir records non-exclusive reference counts for a directory newly
+// created by Stage under a canonical destination root. A tracked directory is
+// pruned only when both activeRefs (in-flight staged items) and pubRefs
+// (published batches holding artifacts beneath it) drop to zero.
+type trackedDir struct {
+	dir        safefs.CreatedDir
+	activeRefs int
+	pubRefs    int
+}
+
+// rootDirState serializes directory creation, publish promotion, and empty-dir
+// pruning for a single canonical destination root so concurrent Stage,
+// PublishStaged, Cleanup, and rollback calls never unlink an in-use directory,
+// never report false ENOTEMPTY residuals, and never leak empty directories
+// regardless of rollback order.
 type rootDirState struct {
-	mu             sync.Mutex
-	refs           int
-	activeDirs     map[string]int
-	pendingCreated map[string]safefs.CreatedDir
+	mu      sync.Mutex
+	refs    int
+	tracked map[string]*trackedDir
 }
 
 var (
@@ -26,14 +35,13 @@ var (
 
 // lockRootDir acquires the per-canonicalRoot directory-lifecycle lock and
 // returns the locked state plus a release callback that garbage-collects idle
-// entries once no goroutine or active/pending directory references remain.
+// entries once no goroutine or tracked directories remain.
 func lockRootDir(canonicalRoot string) (*rootDirState, func()) {
 	rootStatesMu.Lock()
 	st := rootStates[canonicalRoot]
 	if st == nil {
 		st = &rootDirState{
-			activeDirs:     make(map[string]int),
-			pendingCreated: make(map[string]safefs.CreatedDir),
+			tracked: make(map[string]*trackedDir),
 		}
 		rootStates[canonicalRoot] = st
 	}
@@ -44,7 +52,7 @@ func lockRootDir(canonicalRoot string) (*rootDirState, func()) {
 	return st, func() {
 		//Why: Compute emptiness while holding st.mu, then check st.refs == 0 under
 		// rootStatesMu so idle map entries are reclaimed without data races.
-		empty := len(st.activeDirs) == 0 && len(st.pendingCreated) == 0
+		empty := len(st.tracked) == 0
 		st.mu.Unlock()
 		rootStatesMu.Lock()
 		st.refs--
@@ -79,55 +87,58 @@ func (s *rootDirState) recordCreated(created []safefs.CreatedDir) {
 		if d.Rel == "" || d.Rel == "." || d.Info == nil {
 			continue
 		}
-		if _, exists := s.pendingCreated[d.Rel]; !exists {
-			s.pendingCreated[d.Rel] = d
+		if _, exists := s.tracked[d.Rel]; !exists {
+			s.tracked[d.Rel] = &trackedDir{dir: d}
 		}
 	}
 }
 
 func (s *rootDirState) pinDir(parentRel string) {
 	for _, anc := range dirAncestors(parentRel) {
-		s.activeDirs[anc]++
+		if td, ok := s.tracked[anc]; ok {
+			td.activeRefs++
+		}
 	}
 }
 
-// claimPublishedDirs decrements activeDir pins for a successfully published
-// batch and transfers ownership of any newly created ancestor directories from
-// pendingCreated into the caller's rollback closure.
-func (s *rootDirState) claimPublishedDirs(parentRels []string) []safefs.CreatedDir {
-	var claimed []safefs.CreatedDir
+// promotePublishedDirs decrements activeRefs for each staged item in a
+// published batch and increments pubRefs once per unique tracked ancestor,
+// returning the tracked ancestor paths whose pubRef belongs to this batch's
+// rollback closure.
+func (s *rootDirState) promotePublishedDirs(parentRels []string) []string {
+	uniqueTracked := make(map[string]struct{})
 	for _, rel := range parentRels {
 		for _, anc := range dirAncestors(rel) {
-			if n := s.activeDirs[anc]; n <= 1 {
-				delete(s.activeDirs, anc)
-			} else {
-				s.activeDirs[anc] = n - 1
-			}
-			//Why: Removing anc from pendingCreated ensures any concurrent batch
-			// that originally created anc and later fails will not try to rmdir
-			// it and hit ENOTEMPTY, while transferring ownership to this batch's
-			// rollback closure so a subsequent rollback still prunes empty dirs.
-			if d, ok := s.pendingCreated[anc]; ok {
-				delete(s.pendingCreated, anc)
-				claimed = append(claimed, d)
+			if td, ok := s.tracked[anc]; ok {
+				if td.activeRefs > 0 {
+					td.activeRefs--
+				}
+				uniqueTracked[anc] = struct{}{}
 			}
 		}
 	}
-	return claimed
+	//Why: Non-exclusive pubRefs let multiple batches publish under the same
+	// newly created ancestor and later roll back in any order without false
+	// ENOTEMPTY errors or leaked empty directories.
+	promoted := make([]string, 0, len(uniqueTracked))
+	for anc := range uniqueTracked {
+		s.tracked[anc].pubRefs++
+		promoted = append(promoted, anc)
+	}
+	return promoted
 }
 
-// releaseAndSelectPruneDirs decrements activeDir pins for a failed/aborted
-// batch and pops any still-unclaimed newly created directories whose active
-// count has reached zero.
-func (s *rootDirState) releaseAndSelectPruneDirs(parentRels []string, createdDirs []safefs.CreatedDir) []safefs.CreatedDir {
+// releaseStagedDirs decrements activeRefs for a failed/aborted batch and pops
+// any tracked directories whose activeRefs and pubRefs are both zero.
+func (s *rootDirState) releaseStagedDirs(parentRels []string, createdDirs []safefs.CreatedDir) []safefs.CreatedDir {
 	candidates := make(map[string]struct{}, len(createdDirs))
 	for _, rel := range parentRels {
 		for _, anc := range dirAncestors(rel) {
-			if n := s.activeDirs[anc]; n <= 1 {
-				delete(s.activeDirs, anc)
+			if td, ok := s.tracked[anc]; ok {
+				if td.activeRefs > 0 {
+					td.activeRefs--
+				}
 				candidates[anc] = struct{}{}
-			} else {
-				s.activeDirs[anc] = n - 1
 			}
 		}
 	}
@@ -136,45 +147,33 @@ func (s *rootDirState) releaseAndSelectPruneDirs(parentRels []string, createdDir
 			candidates[d.Rel] = struct{}{}
 		}
 	}
-
-	var toPrune []safefs.CreatedDir
-	for rel := range candidates {
-		if s.activeDirs[rel] > 0 {
-			continue
-		}
-		//Why: Only prune directories still present in pendingCreated; dirs
-		// already claimed by a concurrent PublishStaged now hold published
-		// artifacts and are owned by that publish's rollback closure.
-		if d, ok := s.pendingCreated[rel]; ok {
-			delete(s.pendingCreated, rel)
-			toPrune = append(toPrune, d)
-		}
-	}
-	return toPrune
+	return s.popIdleTracked(candidates)
 }
 
-// selectRollbackPruneDirs evaluates directories owned by a published batch's
-// rollback closure: any directory currently pinned by another in-flight Stage
-// batch is handed back to pendingCreated, while idle ones are pruned now.
-func (s *rootDirState) selectRollbackPruneDirs(claimed []safefs.CreatedDir) []safefs.CreatedDir {
-	seen := make(map[string]struct{}, len(claimed))
-	var toPrune []safefs.CreatedDir
-	for _, d := range claimed {
-		if d.Rel == "" || d.Rel == "." || d.Info == nil {
-			continue
-		}
-		if _, dup := seen[d.Rel]; dup {
-			continue
-		}
-		seen[d.Rel] = struct{}{}
-		if s.activeDirs[d.Rel] > 0 {
-			if _, exists := s.pendingCreated[d.Rel]; !exists {
-				s.pendingCreated[d.Rel] = d
+// releasePublishedDirs decrements pubRefs for a rolling-back published batch
+// and pops any tracked directories whose activeRefs and pubRefs are both zero.
+func (s *rootDirState) releasePublishedDirs(promotedRels []string) []safefs.CreatedDir {
+	candidates := make(map[string]struct{}, len(promotedRels))
+	for _, rel := range promotedRels {
+		if td, ok := s.tracked[rel]; ok {
+			if td.pubRefs > 0 {
+				td.pubRefs--
 			}
+			candidates[rel] = struct{}{}
+		}
+	}
+	return s.popIdleTracked(candidates)
+}
+
+func (s *rootDirState) popIdleTracked(candidates map[string]struct{}) []safefs.CreatedDir {
+	var toPrune []safefs.CreatedDir
+	for rel := range candidates {
+		td, ok := s.tracked[rel]
+		if !ok || td.activeRefs > 0 || td.pubRefs > 0 {
 			continue
 		}
-		delete(s.pendingCreated, d.Rel)
-		toPrune = append(toPrune, d)
+		delete(s.tracked, rel)
+		toPrune = append(toPrune, td.dir)
 	}
 	return toPrune
 }

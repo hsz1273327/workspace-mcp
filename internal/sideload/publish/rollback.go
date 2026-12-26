@@ -46,7 +46,7 @@ func removeMoved(moved []movedItem) error {
 	return nil
 }
 
-func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo, records []publishedRecord, createdDirs []safefs.CreatedDir) error {
+func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo, records []publishedRecord, promotedDirs []string, pubReleased *bool) error {
 	allRels := make([]string, len(records))
 	for i, rec := range records {
 		allRels[i] = rec.relPath
@@ -120,7 +120,13 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 		}
 	}
 	st, unlock := lockRootDir(canonicalRoot)
-	toPrune := st.selectRollbackPruneDirs(createdDirs)
+	var toPrune []safefs.CreatedDir
+	if pubReleased == nil || !*pubReleased {
+		if pubReleased != nil {
+			*pubReleased = true
+		}
+		toPrune = st.releasePublishedDirs(promotedDirs)
+	}
 	dirErr := safefs.RemoveEmptyDirsVerifiedInRoot(baseRoot, toPrune)
 	unlock()
 	if firstErr != nil && dirErr != nil {

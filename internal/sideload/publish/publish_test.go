@@ -669,3 +669,69 @@ func TestConcurrentPublishBeforeCreatorCleanupNoFalseResidual(t *testing.T) {
 		t.Fatalf("expected shared/ to be pruned after rollback B, statErr=%v", statErr)
 	}
 }
+
+func TestSharedAncestorPublishRollbackBothOrders(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rollbackAB bool
+	}{
+		{name: "rollback_A_then_B", rollbackAB: true},
+		{name: "rollback_B_then_A", rollbackAB: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := t.TempDir()
+			srcDir := t.TempDir()
+			srcA := filepath.Join(srcDir, "a.bin")
+			srcB := filepath.Join(srcDir, "b.bin")
+			if err := os.WriteFile(srcA, []byte("a"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(srcB, []byte("b"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			// Batch A creates shared/ and shared/sub/; Batch B reuses shared/ and creates shared/other/.
+			batchA, err := Stage(dest, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcA, RelPath: "shared/sub/a.bin", MIME: "application/octet-stream"}}, Limits{})
+			if err != nil {
+				t.Fatalf("Stage A: %v", err)
+			}
+			batchB, err := Stage(dest, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcB, RelPath: "shared/other/b.bin", MIME: "application/octet-stream"}}, Limits{})
+			if err != nil {
+				t.Fatalf("Stage B: %v", err)
+			}
+			_, rollbackA, err := PublishStaged(batchA)
+			if err != nil {
+				t.Fatalf("PublishStaged A: %v", err)
+			}
+			_, rollbackB, err := PublishStaged(batchB)
+			if err != nil {
+				t.Fatalf("PublishStaged B: %v", err)
+			}
+
+			if tc.rollbackAB {
+				if err := rollbackA(); err != nil {
+					t.Fatalf("rollback A first should not hit ENOTEMPTY on shared/: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(dest, "shared", "other", "b.bin")); err != nil {
+					t.Fatalf("expected B artifact intact after A rollback: %v", err)
+				}
+				if err := rollbackB(); err != nil {
+					t.Fatalf("rollback B second: %v", err)
+				}
+			} else {
+				if err := rollbackB(); err != nil {
+					t.Fatalf("rollback B first should not hit ENOTEMPTY on shared/: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(dest, "shared", "sub", "a.bin")); err != nil {
+					t.Fatalf("expected A artifact intact after B rollback: %v", err)
+				}
+				if err := rollbackA(); err != nil {
+					t.Fatalf("rollback A second: %v", err)
+				}
+			}
+			if _, statErr := os.Stat(filepath.Join(dest, "shared")); !os.IsNotExist(statErr) {
+				t.Fatalf("expected shared/ to be pruned after both rollbacks, statErr=%v", statErr)
+			}
+		})
+	}
+}
