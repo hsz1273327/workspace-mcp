@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/hsz1273327/workspace-mcp/internal/safefs"
 )
@@ -18,17 +19,26 @@ type pubCleanupToken struct {
 	dropped   *atomic.Bool
 }
 
+type publishState uint8
+
+const (
+	pubStatePublished publishState = iota
+	pubStateCommitted
+	pubStateRollingBack
+	pubStateRolledBack
+)
+
 // publishHandle synchronizes Commit and rollback for a published StagedBatch
-// so concurrent or repeated calls never double-decrement pubRefs or race.
+// using an explicit lifecycle state machine so concurrent or repeated calls
+// never race, never double-decrement pubRefs, and never commit after rollback begins.
 type publishHandle struct {
-	mu         sync.Mutex
-	canonical  string
-	rootInfo   os.FileInfo
-	records    []publishedRecord
-	promoted   []string
-	dropped    *atomic.Bool
-	committed  bool
-	rolledBack bool
+	mu        sync.Mutex
+	canonical string
+	rootInfo  os.FileInfo
+	records   []publishedRecord
+	promoted  []string
+	dropped   *atomic.Bool
+	state     publishState
 }
 
 func newPublishHandle(canonical string, rootInfo os.FileInfo, records []publishedRecord, promoted []string) *publishHandle {
@@ -55,33 +65,32 @@ func newPublishHandle(canonical string, rootInfo os.FileInfo, records []publishe
 func (h *publishHandle) commit() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.committed || h.rolledBack {
+	//Why: Only a published batch that has never begun rolling back may
+	// transition to committed; once rollback starts mutating files, commit()
+	// must remain a no-op so failed rollbacks stay retryable and honest.
+	if h.state != pubStatePublished {
 		return
 	}
-	//Why: Mark committed under h.mu so a subsequent or concurrent rollback()
-	// becomes a safe no-op and never deletes committed artifacts.
-	h.committed = true
+	h.state = pubStateCommitted
 	if h.dropped.CompareAndSwap(false, true) {
 		//Why: Committed artifacts remain on disk permanently; remove their
 		// ancestors from s.tracked so sibling Cleanup/rollback never rmdirs them.
 		untrackCommittedDirsOnly(h.canonical, h.promoted)
-	} else {
-		dropIdleTrackedOnly(h.canonical, h.promoted)
 	}
 }
 
 func (h *publishHandle) rollback() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.committed || h.rolledBack {
+	if h.state == pubStateCommitted || h.state == pubStateRolledBack {
 		return nil
 	}
+	h.state = pubStateRollingBack
 	err := rollbackPublishedRecords(h.canonical, h.rootInfo, h.records, h.promoted, h.dropped)
 	if err == nil {
-		//Why: Only mark rolledBack after a clean rollback so failed attempts
-		// remain observable and retryable, while h.dropped (atomic.Bool)
-		// guarantees pubRefs are released at most once across all calls.
-		h.rolledBack = true
+		//Why: Only transition to pubStateRolledBack after a clean rollback so
+		// failed attempts remain observable and retryable.
+		h.state = pubStateRolledBack
 	}
 	return err
 }
@@ -114,6 +123,13 @@ func removeMoved(moved []movedItem) error {
 			residual = append(residual, moved[i].relPath)
 			if firstErr == nil {
 				firstErr = err
+			}
+			continue
+		}
+		if sErr := syncDirRoot(moved[i].dirRoot); sErr != nil {
+			residual = append(residual, moved[i].relPath)
+			if firstErr == nil {
+				firstErr = sErr
 			}
 		}
 	}
@@ -199,10 +215,23 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 			continue
 		}
 		remErr := dirRoot.Remove(finalName)
-		_ = dirRoot.Close()
 		if remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+			_ = dirRoot.Close()
 			recordErr(rec.relPath, remErr)
+			continue
 		}
+		if remErr == nil {
+			if sErr := syncDirRoot(dirRoot); sErr != nil {
+				recordErr(rec.relPath, sErr)
+			}
+		}
+		_ = dirRoot.Close()
+	}
+	if firstErr != nil {
+		//Why: Retain pubRefs and s.tracked entries while file removals have
+		// residual errors (e.g. parent renamed away) so restoring the parent
+		// and retrying rollback still prunes newly created empty directories.
+		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
 	}
 	st, unlock := lockRootDir(canonicalRoot)
 	if pubDropped == nil || pubDropped.CompareAndSwap(false, true) {
@@ -214,13 +243,31 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 	}
 	dirErr := st.pruneIdleTrackedInRoot(baseRoot, candidates)
 	unlock()
-	if firstErr != nil && dirErr != nil {
-		return fmt.Errorf("residual paths %v (%v); %w", residual, firstErr, dirErr)
-	}
-	if firstErr != nil {
-		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
+	if dirErr == nil && len(promotedDirs) > 0 {
+		dirErr = syncDirRoot(baseRoot)
 	}
 	return dirErr
+}
+
+// syncDirRoot fsyncs a pinned directory handle to persist link/unlink/rmdir
+// metadata entries across power loss, ignoring unsupported-fsync errnos.
+func syncDirRoot(dirRoot *os.Root) error {
+	if dirRoot == nil {
+		return nil
+	}
+	df, err := dirRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	syncErr := df.Sync()
+	closeErr := df.Close()
+	if syncErr != nil {
+		if errors.Is(syncErr, syscall.EINVAL) || errors.Is(syncErr, syscall.ENOSYS) || errors.Is(syncErr, syscall.ENOTSUP) {
+			return closeErr
+		}
+		return syncErr
+	}
+	return closeErr
 }
 
 func releasePromotedRefsOnly(canonicalRoot string, promotedDirs []string) {
@@ -236,12 +283,23 @@ func untrackCommittedDirsOnly(canonicalRoot string, promotedDirs []string) {
 	unlock()
 }
 
-func dropIdleTrackedOnly(canonicalRoot string, promotedDirs []string) {
-	st, unlock := lockRootDir(canonicalRoot)
-	candidates := make(map[string]struct{}, len(promotedDirs))
-	for _, rel := range promotedDirs {
-		candidates[rel] = struct{}{}
+// syncPublishedDirs fsyncs each unique parent directory in batch (and destRoot
+// when new subdirectories were created) so published entries survive power loss.
+func syncPublishedDirs(batch *StagedBatch) error {
+	syncedParents := make(map[string]struct{}, len(batch.items))
+	for _, item := range batch.items {
+		if _, done := syncedParents[item.parentRel]; done {
+			continue
+		}
+		if err := syncDirRoot(item.dirRoot); err != nil {
+			return err
+		}
+		syncedParents[item.parentRel] = struct{}{}
 	}
-	st.dropIdleTracked(candidates)
-	unlock()
+	if len(batch.createdDirs) > 0 {
+		if err := syncDirRoot(batch.destRoot); err != nil {
+			return err
+		}
+	}
+	return nil
 }

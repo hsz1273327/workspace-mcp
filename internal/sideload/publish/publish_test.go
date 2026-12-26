@@ -840,8 +840,9 @@ func TestRollbackRootMismatchReleasesTrackedState(t *testing.T) {
 		t.Fatalf("PublishStaged: %v", err)
 	}
 
-	// Replace dest with a brand new directory (different inode).
-	if err := os.RemoveAll(dest); err != nil {
+	// Replace dest with a brand new directory (rename old away first so Linux
+	// cannot recycle the freed inode number on immediate Mkdir).
+	if err := os.Rename(dest, filepath.Join(parent, "dest-old")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(dest, 0o755); err != nil {
@@ -849,8 +850,8 @@ func TestRollbackRootMismatchReleasesTrackedState(t *testing.T) {
 	}
 
 	// Rollback must refuse due to inode mismatch AND release tracked state.
-	if err := rb(); err == nil {
-		t.Fatalf("expected rollback to fail on replaced destination root")
+	if err := rb(); err == nil || !strings.Contains(err.Error(), "destination root inode changed") {
+		t.Fatalf("expected rollback to fail on replaced destination root inode, got: %v", err)
 	}
 	rootStatesMu.Lock()
 	_, stillPresent := rootStates[canonicalDest]
@@ -1420,5 +1421,123 @@ func TestStageFailureWithCleanupBlockerReleasesHandlesAndState(t *testing.T) {
 	rootStatesMu.Unlock()
 	if stillPresent {
 		t.Fatalf("expected rootStates[%q] reclaimed after Stage discardCleanup", canonicalDest)
+	}
+}
+
+func TestCommitAfterFailedRollbackIsNoOpAndAllowsRetry(t *testing.T) {
+	dest := t.TempDir()
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "a.bin")
+	if err := os.WriteFile(srcFile, []byte("published"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(dest, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcFile,
+		RelPath:    "nested/sub/a.bin",
+		MIME:       "application/octet-stream",
+	}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	_, rb, err := PublishStaged(batch)
+	if err != nil {
+		t.Fatalf("PublishStaged: %v", err)
+	}
+
+	blocker := filepath.Join(dest, "nested", "sub", "blocker.txt")
+	if err := os.WriteFile(blocker, []byte("hold"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First rollback removes a.bin and fails pruning nested/sub due to blocker.
+	if err := rb(); err == nil {
+		t.Fatalf("expected rollback to fail due to blocker")
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "nested", "sub", "a.bin")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected a.bin already removed, statErr=%v", statErr)
+	}
+
+	// Calling Commit after rollback began mutating must be a no-op and must not
+	// silence subsequent rollback retries or drop tracked state.
+	batch.Commit()
+	if err := rb(); err == nil {
+		t.Fatalf("expected rollback retry after Commit to still report ENOTEMPTY while blocker exists")
+	}
+
+	// Removing blocker allows retry to prune nested/ and reclaim rootStates.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := rb(); err != nil {
+		t.Fatalf("expected rollback retry after removing blocker to succeed: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "nested")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected nested/ pruned after retry, statErr=%v", statErr)
+	}
+	rootStatesMu.Lock()
+	_, stillPresent := rootStates[canonicalDest]
+	rootStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected rootStates[%q] reclaimed", canonicalDest)
+	}
+}
+
+func TestRollbackRetryAfterParentRenamedAwayAndRestored(t *testing.T) {
+	dest := t.TempDir()
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "a.bin")
+	if err := os.WriteFile(srcFile, []byte("published"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(dest, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcFile,
+		RelPath:    "nested/sub/a.bin",
+		MIME:       "application/octet-stream",
+	}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	_, rb, err := PublishStaged(batch)
+	if err != nil {
+		t.Fatalf("PublishStaged: %v", err)
+	}
+
+	origParent := filepath.Join(dest, "nested")
+	movedParent := filepath.Join(dest, "nested_moved")
+	if err := os.Rename(origParent, movedParent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rollback fails because nested/ is missing; tracked dirs must stay intact.
+	if err := rb(); err == nil {
+		t.Fatalf("expected rollback to fail while parent directory is renamed away")
+	}
+	// Restore parent directory and retry rollback: file AND created dirs must be removed.
+	if err := os.Rename(movedParent, origParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := rb(); err != nil {
+		t.Fatalf("expected rollback retry after restoring parent to succeed: %v", err)
+	}
+	if _, statErr := os.Stat(origParent); !os.IsNotExist(statErr) {
+		t.Fatalf("expected nested/ to be pruned after restored rollback retry, statErr=%v", statErr)
+	}
+	rootStatesMu.Lock()
+	_, stillPresent := rootStates[canonicalDest]
+	rootStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected rootStates[%q] reclaimed after restored rollback retry", canonicalDest)
 	}
 }

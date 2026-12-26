@@ -385,6 +385,13 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		}
 		records[i] = publishedRecord{relPath: item.spec.RelPath, parentInfo: parentInfo, fileInfo: item.stagedInfo}
 	}
+	if sErr := syncPublishedDirs(batch); sErr != nil {
+		rollbackErr := errors.Join(removeMoved(moved), batch.Cleanup())
+		if rollbackErr != nil {
+			return nil, nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("failed syncing published directories (rollback failed: %v)", rollbackErr), sErr)
+		}
+		return nil, nil, errcode.Wrap(errcode.ExecFailed, "failed syncing published directories", sErr)
+	}
 	// Close pinned handles after successful publish; rollback re-pins without EvalSymlinks.
 	batch.closed = true
 	parentRels := make([]string, 0, len(batch.items))
