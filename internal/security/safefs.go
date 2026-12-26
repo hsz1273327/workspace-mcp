@@ -6,8 +6,8 @@ import (
 	"io"
 	"math"
 	"path/filepath"
-	"runtime"
-	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/safefs"
 )
 
 // ErrFileTooLarge is returned by ReadFileInRoot when a file exceeds SafeOpenOptions.MaxBytes.
@@ -39,21 +39,14 @@ type SafeOpenOptions struct {
 // Why: Windows silently strips trailing dots and spaces from path components, allowing
 // names like ".git." or ".workspace-mcp-review " to alias ".git" or ".workspace-mcp-review".
 func NormalizePathSegment(seg string) string {
-	return strings.TrimRight(seg, ". ")
+	return safefs.NormalizePathSegment(seg)
 }
 
 // HasGitMetadataSegment reports whether rel contains a .git path segment when split
 // across both '/' and '\', matched case-insensitively and stripping trailing Windows
 // dot/space ambiguities (such as ".GIT", ".git.", or ".git ").
 func HasGitMetadataSegment(rel string) bool {
-	for _, seg := range strings.FieldsFunc(rel, func(r rune) bool {
-		return r == '/' || r == '\\'
-	}) {
-		if strings.EqualFold(NormalizePathSegment(seg), ".git") {
-			return true
-		}
-	}
-	return false
+	return safefs.HasGitMetadataSegment(rel)
 }
 
 // ReadFileInRoot safely opens rel under root with opts and reads its contents.
@@ -118,55 +111,13 @@ func ReadRegularFileBounded(filePath string, maxBytes int64) ([]byte, error) {
 // traversal segments, trailing Windows dot/space ambiguities, Windows ADS colons,
 // backslashes on Unix, and (when denyGit is true) any .git metadata segment.
 func ParseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
-	return parseSafeRelSegmentsForOS(rel, denyGit, runtime.GOOS)
+	return safefs.ParseSafeRelSegments(rel, denyGit)
 }
 
 func parseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
-	return parseSafeRelSegmentsForOS(rel, denyGit, runtime.GOOS)
+	return safefs.ParseSafeRelSegments(rel, denyGit)
 }
 
 func parseSafeRelSegmentsForOS(rel string, denyGit bool, goos string) ([]string, error) {
-	if rel == "" {
-		return nil, fmt.Errorf("safefs: path must not be empty")
-	}
-	for _, r := range rel {
-		if r < 0x20 || r == 0x7f {
-			return nil, fmt.Errorf("safefs: path contains control character")
-		}
-	}
-	if denyGit && HasGitMetadataSegment(rel) {
-		return nil, fmt.Errorf("safefs: access to .git metadata is denied")
-	}
-	//Why: Never rewrite '\' to '/' on Unix because '\' is a valid filename byte on POSIX;
-	// rejecting it outright prevents cross-platform path confusion and bypass attempts.
-	if goos != "windows" && strings.ContainsRune(rel, '\\') {
-		return nil, fmt.Errorf("safefs: backslash is not permitted in relative path %q", rel)
-	}
-	if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") {
-		return nil, fmt.Errorf("safefs: path %q must be relative", rel)
-	}
-	if len(rel) >= 2 && isASCIIAlpha(rel[0]) && rel[1] == ':' {
-		return nil, fmt.Errorf("safefs: path %q must not include drive prefix", rel)
-	}
-	var segs []string
-	if goos == "windows" {
-		segs = strings.Split(strings.ReplaceAll(rel, "\\", "/"), "/")
-	} else {
-		segs = strings.Split(rel, "/")
-	}
-	for _, seg := range segs {
-		if seg == "" || seg == "." || seg == ".." {
-			return nil, fmt.Errorf("safefs: invalid path segment %q in %q", seg, rel)
-		}
-		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
-			return nil, fmt.Errorf("safefs: ambiguous trailing dot or space in segment %q", seg)
-		}
-		//Why: On Windows, NTFS interprets ':' inside a path segment as an Alternate Data
-		// Stream (ADS) specifier (e.g. ".git:stream", "file.txt:stream"), bypassing
-		// segment-name checks such as DenyGitMetadata and regular-file semantics.
-		if goos == "windows" && strings.ContainsRune(seg, ':') {
-			return nil, fmt.Errorf("safefs: colon is not permitted in Windows path segment %q", seg)
-		}
-	}
-	return segs, nil
+	return safefs.ParseSafeRelSegmentsForOS(rel, denyGit, goos)
 }
