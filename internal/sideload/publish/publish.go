@@ -79,9 +79,16 @@ func (b *StagedBatch) Cleanup() error {
 	if b == nil || b.closed {
 		return nil
 	}
-	b.closed = true
 	st, unlock := lockRootDir(b.canonicalRoot)
 	defer unlock()
+	return b.cleanupLocked(st)
+}
+
+func (b *StagedBatch) cleanupLocked(st *rootDirState) error {
+	if b == nil || b.closed {
+		return nil
+	}
+	b.closed = true
 	var residual []string
 	var firstErr error
 	parentRels := make([]string, 0, len(b.items))
@@ -196,11 +203,14 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 		// OpenPinnedSubdirTrackedInfo and createStagedFileInRoot, while keeping io.Copy unlocked.
 		st, unlock := lockRootDir(canonicalRoot)
 		dirRoot, created, dirErr := safefs.OpenPinnedSubdirTrackedInfo(pinnedRoot, parentRel)
+		st.recordCreated(created)
 		batch.createdDirs = append(batch.createdDirs, created...)
 		if dirErr != nil {
+			//Why: Clean up while still holding st.mu so newly created partial
+			// directories cannot race with another batch before cleanup runs.
+			cErr := batch.cleanupLocked(st)
 			unlock()
 			_ = src.Close()
-			cErr := batch.Cleanup()
 			if errors.Is(dirErr, safefs.ErrDestinationCollision) {
 				return nil, attachCleanupErr(errcode.Wrap(errcode.PublishConflict, "destination directory collides with existing file or symlink", dirErr), cErr)
 			}
@@ -208,10 +218,11 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 		}
 		stagedName, tmp, tmpErr := createStagedFileInRoot(dirRoot)
 		if tmpErr != nil {
-			unlock()
 			_ = dirRoot.Close()
+			cErr := batch.cleanupLocked(st)
+			unlock()
 			_ = src.Close()
-			return nil, attachCleanupErr(errcode.Wrap(errcode.ExecFailed, "failed creating staging file", tmpErr), batch.Cleanup())
+			return nil, attachCleanupErr(errcode.Wrap(errcode.ExecFailed, "failed creating staging file", tmpErr), cErr)
 		}
 		st.pinDir(parentRel)
 		batch.items = append(batch.items, stagedItem{
@@ -306,8 +317,6 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		}
 		records[i] = publishedRecord{relPath: item.spec.RelPath, parentInfo: parentInfo, fileInfo: item.stagedInfo}
 	}
-	createdRecs := append([]safefs.CreatedDir(nil), batch.createdDirs...)
-
 	// Close pinned handles after successful publish; rollback re-pins without EvalSymlinks.
 	batch.closed = true
 	parentRels := make([]string, 0, len(batch.items))
@@ -316,9 +325,8 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error
 		_ = item.dirRoot.Close()
 	}
 	st, unlock := lockRootDir(batch.canonicalRoot)
-	adoptedDirs := st.releasePublishedDirs(parentRels)
+	createdRecs := st.claimPublishedDirs(parentRels)
 	unlock()
-	createdRecs = append(createdRecs, adoptedDirs...)
 	if batch.destRoot != nil {
 		_ = batch.destRoot.Close()
 	}
@@ -413,129 +421,6 @@ func createStagedFileInRoot(dirRoot *os.Root) (string, *os.File, error) {
 		}
 	}
 	return "", nil, fmt.Errorf("exhausted staging filename attempts")
-}
-
-func removeMoved(moved []movedItem) error {
-	var residual []string
-	var firstErr error
-	for i := len(moved) - 1; i >= 0; i-- {
-		curInfo, statErr := moved[i].dirRoot.Lstat(moved[i].finalName)
-		if statErr != nil {
-			if !errors.Is(statErr, os.ErrNotExist) {
-				residual = append(residual, moved[i].relPath)
-				if firstErr == nil {
-					firstErr = statErr
-				}
-			}
-			continue
-		}
-		//Why: Publish and rollback are serialized under task.Manager.WithPublishGate;
-		// POSIX has no atomic unlink-by-inode syscall, so Lstat+SameFile before
-		// dirRoot.Remove is best-effort defense-in-depth against external replacement.
-		if moved[i].fileInfo == nil || !os.SameFile(moved[i].fileInfo, curInfo) {
-			residual = append(residual, moved[i].relPath)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("published file %q inode changed before rollback", moved[i].relPath)
-			}
-			continue
-		}
-		if err := moved[i].dirRoot.Remove(moved[i].finalName); err != nil && !errors.Is(err, os.ErrNotExist) {
-			residual = append(residual, moved[i].relPath)
-			if firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
-	if firstErr != nil {
-		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
-	}
-	return nil
-}
-
-func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo, records []publishedRecord, createdDirs []safefs.CreatedDir) error {
-	allRels := make([]string, len(records))
-	for i, rec := range records {
-		allRels[i] = rec.relPath
-	}
-	//Why: OpenPinnedDir rejects symlinks in canonicalRoot, and verifying os.SameFile
-	// against the staged root inode rejects a post-publish real-directory swap as well.
-	baseRoot, _, err := safefs.OpenPinnedDir(canonicalRoot, "")
-	if err != nil {
-		return fmt.Errorf("residual paths %v: %w", allRels, err)
-	}
-	defer func() { _ = baseRoot.Close() }()
-
-	openedInfo, statErr := baseRoot.Stat(".")
-	if statErr != nil || expectedRootInfo == nil || !os.SameFile(expectedRootInfo, openedInfo) {
-		if statErr != nil {
-			return fmt.Errorf("residual paths %v: stat destination root: %w", allRels, statErr)
-		}
-		return fmt.Errorf("residual paths %v: destination root inode changed since publish", allRels)
-	}
-
-	var residual []string
-	var firstErr error
-	recordErr := func(rel string, e error) {
-		residual = append(residual, rel)
-		if firstErr == nil {
-			firstErr = e
-		}
-	}
-	for i := len(records) - 1; i >= 0; i-- {
-		rec := records[i]
-		segs, segErr := safefs.ParseSafeRelSegments(rec.relPath, true)
-		if segErr != nil {
-			recordErr(rec.relPath, segErr)
-			continue
-		}
-		parentRel := ""
-		if len(segs) > 1 {
-			parentRel = filepath.Join(segs[:len(segs)-1]...)
-		}
-		dirRoot, openErr := safefs.OpenPinnedSubdirNoCreate(baseRoot, parentRel)
-		if openErr != nil {
-			//Why: A missing parent directory may have been renamed away after publish,
-			// leaving the artifact intact at the moved path; treat as unverified residual.
-			recordErr(rec.relPath, openErr)
-			continue
-		}
-		parentOpened, pErr := dirRoot.Stat(".")
-		if pErr != nil || rec.parentInfo == nil || !os.SameFile(rec.parentInfo, parentOpened) {
-			_ = dirRoot.Close()
-			recordErr(rec.relPath, fmt.Errorf("parent directory inode changed since publish"))
-			continue
-		}
-		finalName := segs[len(segs)-1]
-		curFileInfo, fErr := dirRoot.Lstat(finalName)
-		if fErr != nil {
-			_ = dirRoot.Close()
-			if !errors.Is(fErr, os.ErrNotExist) {
-				recordErr(rec.relPath, fErr)
-			}
-			continue
-		}
-		if rec.fileInfo == nil || !os.SameFile(rec.fileInfo, curFileInfo) {
-			_ = dirRoot.Close()
-			recordErr(rec.relPath, fmt.Errorf("published file inode changed since publish"))
-			continue
-		}
-		remErr := dirRoot.Remove(finalName)
-		_ = dirRoot.Close()
-		if remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
-			recordErr(rec.relPath, remErr)
-		}
-	}
-	st, unlock := lockRootDir(canonicalRoot)
-	toPrune := st.releaseAndSelectPruneDirs(nil, createdDirs)
-	dirErr := safefs.RemoveEmptyDirsVerifiedInRoot(baseRoot, toPrune)
-	unlock()
-	if firstErr != nil && dirErr != nil {
-		return fmt.Errorf("residual paths %v (%v); %w", residual, firstErr, dirErr)
-	}
-	if firstErr != nil {
-		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
-	}
-	return dirErr
 }
 
 // verifyStagedHandles re-opens canonicalRoot and each item's parent directory

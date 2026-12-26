@@ -50,6 +50,12 @@ func IsPublicHTTPSBaseURL(raw string) bool {
 // against the strict ASCII static-path allowlist (no '%', no traversal, no empty
 // segments, and only [A-Za-z0-9_-]+ placeholders).
 func ValidateEndpointPath(endpointPath string) error {
+	//Why: JoinEndpointPath normalizes with path.Clean, which strips trailing
+	// slashes; rejecting non-root trailing slashes at validation time prevents
+	// silent route mutation between config and runtime requests.
+	if len(endpointPath) > 1 && strings.HasSuffix(endpointPath, "/") {
+		return fmt.Errorf("netguard: endpoint_path must not have a trailing slash")
+	}
 	return validateStaticPath(endpointPath, true)
 }
 

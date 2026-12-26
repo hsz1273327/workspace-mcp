@@ -453,3 +453,24 @@ func TestValidatePathParamAllowsDoubleDotInFilename(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateEndpointPathTrailingSlashAndBaseURL(t *testing.T) {
+	base, err := ValidateSideloadBaseURL("https://example.com/api/", false)
+	if err != nil {
+		t.Fatalf("ValidateSideloadBaseURL trailing slash: %v", err)
+	}
+	if err := ValidateEndpointPath("/items/"); err == nil {
+		t.Fatalf("expected ValidateEndpointPath(/items/) to reject trailing slash")
+	}
+	if _, err := JoinEndpointPath(base, "/items/", nil); err == nil {
+		t.Fatalf("expected JoinEndpointPath(/items/) to reject trailing slash")
+	}
+	got, err := JoinEndpointPath(base, "/items", nil)
+	if err != nil || got.Path != "/api/items" {
+		t.Fatalf("JoinEndpointPath(/items) = (%v, %v), want /api/items", got, err)
+	}
+	gotRoot, err := JoinEndpointPath(base, "/", nil)
+	if err != nil || gotRoot.Path != "/api" {
+		t.Fatalf("JoinEndpointPath(/) = (%v, %v), want /api", gotRoot, err)
+	}
+}

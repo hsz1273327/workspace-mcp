@@ -1,0 +1,133 @@
+package publish
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/hsz1273327/workspace-mcp/internal/safefs"
+)
+
+func removeMoved(moved []movedItem) error {
+	var residual []string
+	var firstErr error
+	for i := len(moved) - 1; i >= 0; i-- {
+		curInfo, statErr := moved[i].dirRoot.Lstat(moved[i].finalName)
+		if statErr != nil {
+			if !errors.Is(statErr, os.ErrNotExist) {
+				residual = append(residual, moved[i].relPath)
+				if firstErr == nil {
+					firstErr = statErr
+				}
+			}
+			continue
+		}
+		//Why: Publish and rollback are serialized under task.Manager.WithPublishGate;
+		// POSIX has no atomic unlink-by-inode syscall, so Lstat+SameFile before
+		// dirRoot.Remove is best-effort defense-in-depth against external replacement.
+		if moved[i].fileInfo == nil || !os.SameFile(moved[i].fileInfo, curInfo) {
+			residual = append(residual, moved[i].relPath)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("published file %q inode changed before rollback", moved[i].relPath)
+			}
+			continue
+		}
+		if err := moved[i].dirRoot.Remove(moved[i].finalName); err != nil && !errors.Is(err, os.ErrNotExist) {
+			residual = append(residual, moved[i].relPath)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if firstErr != nil {
+		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
+	}
+	return nil
+}
+
+func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo, records []publishedRecord, createdDirs []safefs.CreatedDir) error {
+	allRels := make([]string, len(records))
+	for i, rec := range records {
+		allRels[i] = rec.relPath
+	}
+	//Why: OpenPinnedDir rejects symlinks in canonicalRoot, and verifying os.SameFile
+	// against the staged root inode rejects a post-publish real-directory swap as well.
+	baseRoot, _, err := safefs.OpenPinnedDir(canonicalRoot, "")
+	if err != nil {
+		return fmt.Errorf("residual paths %v: %w", allRels, err)
+	}
+	defer func() { _ = baseRoot.Close() }()
+
+	openedInfo, statErr := baseRoot.Stat(".")
+	if statErr != nil || expectedRootInfo == nil || !os.SameFile(expectedRootInfo, openedInfo) {
+		if statErr != nil {
+			return fmt.Errorf("residual paths %v: stat destination root: %w", allRels, statErr)
+		}
+		return fmt.Errorf("residual paths %v: destination root inode changed since publish", allRels)
+	}
+
+	var residual []string
+	var firstErr error
+	recordErr := func(rel string, e error) {
+		residual = append(residual, rel)
+		if firstErr == nil {
+			firstErr = e
+		}
+	}
+	for i := len(records) - 1; i >= 0; i-- {
+		rec := records[i]
+		segs, segErr := safefs.ParseSafeRelSegments(rec.relPath, true)
+		if segErr != nil {
+			recordErr(rec.relPath, segErr)
+			continue
+		}
+		parentRel := ""
+		if len(segs) > 1 {
+			parentRel = filepath.Join(segs[:len(segs)-1]...)
+		}
+		dirRoot, openErr := safefs.OpenPinnedSubdirNoCreate(baseRoot, parentRel)
+		if openErr != nil {
+			//Why: A missing parent directory may have been renamed away after publish,
+			// leaving the artifact intact at the moved path; treat as unverified residual.
+			recordErr(rec.relPath, openErr)
+			continue
+		}
+		parentOpened, pErr := dirRoot.Stat(".")
+		if pErr != nil || rec.parentInfo == nil || !os.SameFile(rec.parentInfo, parentOpened) {
+			_ = dirRoot.Close()
+			recordErr(rec.relPath, fmt.Errorf("parent directory inode changed since publish"))
+			continue
+		}
+		finalName := segs[len(segs)-1]
+		curFileInfo, fErr := dirRoot.Lstat(finalName)
+		if fErr != nil {
+			_ = dirRoot.Close()
+			if !errors.Is(fErr, os.ErrNotExist) {
+				recordErr(rec.relPath, fErr)
+			}
+			continue
+		}
+		if rec.fileInfo == nil || !os.SameFile(rec.fileInfo, curFileInfo) {
+			_ = dirRoot.Close()
+			recordErr(rec.relPath, fmt.Errorf("published file inode changed since publish"))
+			continue
+		}
+		remErr := dirRoot.Remove(finalName)
+		_ = dirRoot.Close()
+		if remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+			recordErr(rec.relPath, remErr)
+		}
+	}
+	st, unlock := lockRootDir(canonicalRoot)
+	toPrune := st.selectRollbackPruneDirs(createdDirs)
+	dirErr := safefs.RemoveEmptyDirsVerifiedInRoot(baseRoot, toPrune)
+	unlock()
+	if firstErr != nil && dirErr != nil {
+		return fmt.Errorf("residual paths %v (%v); %w", residual, firstErr, dirErr)
+	}
+	if firstErr != nil {
+		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
+	}
+	return dirErr
+}

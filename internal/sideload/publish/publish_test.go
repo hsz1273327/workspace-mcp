@@ -627,3 +627,45 @@ func TestRollbackPrunesAdoptedDeferredSharedDirs(t *testing.T) {
 		t.Fatalf("expected adopted shared/ dir to be pruned after rollback B, statErr=%v", statErr)
 	}
 }
+
+func TestConcurrentPublishBeforeCreatorCleanupNoFalseResidual(t *testing.T) {
+	dest := t.TempDir()
+	srcDir := t.TempDir()
+	srcA := filepath.Join(srcDir, "a.bin")
+	srcB := filepath.Join(srcDir, "b.bin")
+	if err := os.WriteFile(srcA, []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcB, []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Batch A creates shared/, Batch B stages into shared/sub/b.bin.
+	batchA, err := Stage(dest, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcA, RelPath: "shared/a.bin", MIME: "application/octet-stream"}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage A: %v", err)
+	}
+	batchB, err := Stage(dest, []ArtifactSpec{{SourceRoot: srcDir, SourcePath: srcB, RelPath: "shared/sub/b.bin", MIME: "application/octet-stream"}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage B: %v", err)
+	}
+	// Batch B publishes FIRST (claiming ownership of shared/ and shared/sub/).
+	_, rollbackB, err := PublishStaged(batchB)
+	if err != nil {
+		t.Fatalf("PublishStaged B: %v", err)
+	}
+	// Batch A then fails and runs Cleanup: must NOT attempt to rmdir shared/ or report ENOTEMPTY.
+	if err := batchA.Cleanup(); err != nil {
+		t.Fatalf("Cleanup A after B published should succeed with nil, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "shared", "sub", "b.bin")); err != nil {
+		t.Fatalf("expected published artifact b.bin to remain intact, err=%v", err)
+	}
+	// Rolling back B must still prune both shared/sub/ and shared/.
+	if err := rollbackB(); err != nil {
+		t.Fatalf("rollback B: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "shared")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected shared/ to be pruned after rollback B, statErr=%v", statErr)
+	}
+}
