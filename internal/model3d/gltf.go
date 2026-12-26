@@ -73,8 +73,10 @@ func validateGLB(data []byte) error {
 	if version != 2 {
 		return fmt.Errorf("unsupported GLB version %d (only glTF 2.x is supported)", version)
 	}
-	if int(totalLen) > len(data) || totalLen < glbHeaderLen+8 {
-		return errors.New("invalid GLB: declared length out of bounds")
+	//Why: Require exact totalLen == len(data) (using uint64 to stay 32-bit safe) so trailing bytes
+	// encoding malformed chunks cannot pass server validation and crash viewer3d_parsers.js.
+	if uint64(totalLen) != uint64(len(data)) || totalLen < glbHeaderLen+8 {
+		return errors.New("invalid GLB: declared length mismatch")
 	}
 	chunkLen := binary.LittleEndian.Uint32(data[12:16])
 	chunkType := binary.LittleEndian.Uint32(data[16:20])
@@ -102,6 +104,9 @@ func validateGLB(data []byte) error {
 			binLen = int64(cLen)
 		}
 		offset += cLen
+	}
+	if offset != uint64(totalLen) {
+		return errors.New("invalid GLB: trailing bytes after chunks")
 	}
 	return validateGLTFJSON(data[20:jsonEnd], true, hasBin, binLen)
 }
@@ -214,21 +219,24 @@ func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64) error {
 			if !ok {
 				continue
 			}
-			//Why: Mirror viewer3d_parsers.js emitMesh: vCount = pData.length / 3 and indices
-			// accessors without a bufferView fall back to non-indexed vCount, while broken
-			// bufferView/bounds references fail just like readAccessor throws in JS.
-			vCount := posLen / 3
-			elemCount := vCount
+			//Why: Mirror viewer3d_parsers.js emitMesh exactly: JS uses floating-point
+			// count = pData.length / 3 in `for (i = 0; i + 2 < count; i += 3)`, which executes
+			// (posLen + 2) / 9 times (handling posLen % 9 == 7 or 8), while indexed draws use idxLen / 3.
+			var primTris int
 			if prim.Indices != nil {
 				idxLen, idxOK, idxErr := gltfAccessorReadableLen(doc, actualBufLens, *prim.Indices)
 				if idxErr != nil {
 					return idxErr
 				}
 				if idxOK {
-					elemCount = idxLen
+					primTris = idxLen / 3
+				} else {
+					primTris = (posLen + 2) / 9
 				}
+			} else {
+				primTris = (posLen + 2) / 9
 			}
-			totalTris += elemCount / 3
+			totalTris += primTris
 			if totalTris > MaxViewerTriangles {
 				return fmt.Errorf("glTF exceeds viewer triangle limit %d", MaxViewerTriangles)
 			}

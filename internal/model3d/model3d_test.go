@@ -229,3 +229,159 @@ func TestValidateOBJSingleFaceOverCapAndFEFFSeparators(t *testing.T) {
 		t.Fatalf("expected FEFF-separated over-cap OBJ face to be rejected")
 	}
 }
+
+func TestDataURIDecodedLenEdgeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		uri     string
+		want    int64
+		wantErr bool
+	}{
+		{"missing_comma", "data:application/octet-stream;base64", 0, true},
+		{"b64_empty", "data:application/octet-stream;base64,", 0, false},
+		{"b64_whitespace_ignored", "data:application/octet-stream;base64, A A\t=\r\n=\f ", 1, false},
+		{"b64_pad_1", "data:application/octet-stream;base64,AAA=", 2, false},
+		{"b64_pad_2", "data:application/octet-stream;base64,AA==", 1, false},
+		{"b64_unpadded_mod0", "data:application/octet-stream;base64,AAAA", 3, false},
+		{"b64_unpadded_mod2", "data:application/octet-stream;base64,AA", 1, false},
+		{"b64_unpadded_mod3", "data:application/octet-stream;base64,AAA", 2, false},
+		{"b64_unpadded_mod1_invalid", "data:application/octet-stream;base64,A", 0, true},
+		{"b64_padded_non_mult4_invalid", "data:application/octet-stream;base64,AA=", 0, true},
+		{"b64_pad_gt_2_invalid", "data:application/octet-stream;base64,A===", 0, true},
+		{"b64_char_after_pad_invalid", "data:application/octet-stream;base64,AA=A", 0, true},
+		{"b64_invalid_alphabet", "data:application/octet-stream;base64,AA!A", 0, true},
+		{"percent_valid_utf8", "data:text/plain,A%20%E2%9C%93", 5, false},
+		{"percent_invalid_escape", "data:text/plain,A%ZZ", 0, true},
+		{"percent_invalid_utf8", "data:text/plain,%FF%FE", 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := dataURIDecodedLen(tc.uri)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("dataURIDecodedLen(%q): err=%v, wantErr=%v", tc.uri, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Fatalf("dataURIDecodedLen(%q) = %d, want %d", tc.uri, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateGLBContainerAndTrailingChunkGuards(t *testing.T) {
+	valid := buildTestGLB([]byte(`{"asset":{"version":"2.0"}}`))
+	// Append 8 trailing bytes encoding an oversized chunk length (matches viewer crash vector).
+	withTrailingChunk := append(append([]byte(nil), valid...), 0xFF, 0xFF, 0xFF, 0x7F, 0x42, 0x49, 0x4E, 0x00)
+
+	// Valid header totalLen matching file length, but 4 stray trailing bytes after JSON chunk.
+	strayBytes := append(append([]byte(nil), valid...), 0x00, 0x00, 0x00, 0x00)
+	binary.LittleEndian.PutUint32(strayBytes[8:12], uint32(len(strayBytes)))
+
+	// Second chunk (BIN) declared length exceeds container totalLen.
+	binOverflow := append(append([]byte(nil), valid...), 0xFF, 0x00, 0x00, 0x00, 0x42, 0x49, 0x4E, 0x00)
+	binary.LittleEndian.PutUint32(binOverflow[8:12], uint32(len(binOverflow)))
+
+	// First chunk is not JSON.
+	badChunkType := append([]byte(nil), valid...)
+	binary.LittleEndian.PutUint32(badChunkType[16:20], glbChunkBIN)
+
+	// JSON chunk length exceeds container totalLen.
+	jsonOverflow := append([]byte(nil), valid...)
+	binary.LittleEndian.PutUint32(jsonOverflow[12:16], uint32(len(jsonOverflow)+8))
+
+	// Bad magic header.
+	badMagic := append([]byte(nil), valid...)
+	binary.LittleEndian.PutUint32(badMagic[0:4], 0x12345678)
+
+	// Declared totalLen exceeds actual buffer length (truncated file).
+	truncatedTotal := append([]byte(nil), valid...)
+	binary.LittleEndian.PutUint32(truncatedTotal[8:12], uint32(len(truncatedTotal)+16))
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"truncated_header", []byte("glTF\x02\x00\x00\x00")},
+		{"bad_magic", badMagic},
+		{"truncated_total_len", truncatedTotal},
+		{"trailing_oversized_chunk", withTrailingChunk},
+		{"stray_trailing_bytes", strayBytes},
+		{"bad_first_chunk_type", badChunkType},
+		{"json_chunk_overflow", jsonOverflow},
+		{"bin_chunk_overflow", binOverflow},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateSelfContained("bad.glb", tc.data); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidateGLTFNonIndexedResidueAndOverflowGuards(t *testing.T) {
+	// Residue 8 (VEC4 count=2 => posLen=8 => JS counts 1 tri per prim) on no-scene mesh fallback path.
+	buildResidueMeshGLB := func(posType string, posCount, binLen, primCount int) []byte {
+		prims := make([]string, primCount)
+		for i := range prims {
+			prims[i] = `{"attributes":{"POSITION":0}}`
+		}
+		// No scenes/nodes -> exercises the direct doc.Meshes fallback loop.
+		jsonDoc := fmt.Sprintf(
+			`{"asset":{"version":"2.0"},"buffers":[{"byteLength":%d}],"bufferViews":[{"buffer":0,"byteLength":%d}],"accessors":[{"bufferView":0,"componentType":5126,"type":%q,"count":%d}],"meshes":[{"primitives":[%s]}]}`,
+			binLen, binLen, posType, posCount, strings.Join(prims, ","),
+		)
+		return buildTestGLBWithBin([]byte(jsonDoc), binLen)
+	}
+
+	// Build a compact 500,001-triangle case using 500 nodes x 1001 primitives (or 251 primitives x 1993 nodes):
+	// Use 500 nodes referencing 1 mesh with 1001 primitives of VEC4 count=2 (posLen=8 -> 1 tri/prim) = 500,500 tris > 500,000.
+	buildResidueSceneGLB := func(posType string, posCount, binLen, primCount, nodeCount int) []byte {
+		prims := make([]string, primCount)
+		for i := range prims {
+			prims[i] = `{"attributes":{"POSITION":0}}`
+		}
+		nodes := make([]string, nodeCount)
+		sceneNodes := make([]string, nodeCount)
+		for i := range nodes {
+			nodes[i] = `{"mesh":0}`
+			sceneNodes[i] = fmt.Sprintf("%d", i)
+		}
+		jsonDoc := fmt.Sprintf(
+			`{"asset":{"version":"2.0"},"buffers":[{"byteLength":%d}],"bufferViews":[{"buffer":0,"byteLength":%d}],"accessors":[{"bufferView":0,"componentType":5126,"type":%q,"count":%d}],"meshes":[{"primitives":[%s]}],"nodes":[%s],"scene":0,"scenes":[{"nodes":[%s]}]}`,
+			binLen, binLen, posType, posCount, strings.Join(prims, ","), strings.Join(nodes, ","), strings.Join(sceneNodes, ","),
+		)
+		return buildTestGLBWithBin([]byte(jsonDoc), binLen)
+	}
+
+	// Residue 8 (VEC4 count=2, 32 bytes): 1 tri/prim * 1001 prims * 500 nodes = 500,500 > MaxViewerTriangles -> reject!
+	if err := ValidateSelfContained("res8.glb", buildResidueSceneGLB("VEC4", 2, 32, 1001, 500)); err == nil {
+		t.Fatalf("expected posLen%%9==8 over-cap GLB to be rejected")
+	}
+	// Residue 7 (SCALAR count=7, 28 bytes): 1 tri/prim * 1001 prims * 500 nodes = 500,500 > MaxViewerTriangles -> reject!
+	if err := ValidateSelfContained("res7.glb", buildResidueSceneGLB("SCALAR", 7, 28, 1001, 500)); err == nil {
+		t.Fatalf("expected posLen%%9==7 over-cap GLB to be rejected")
+	}
+	// Residue 6 (SCALAR count=6, 24 bytes): 0 tris/prim -> passes even with many prims on no-scene fallback!
+	if err := ValidateSelfContained("res6_noscene.glb", buildResidueMeshGLB("SCALAR", 6, 24, 100)); err != nil {
+		t.Fatalf("expected posLen%%9==6 no-scene GLB to pass, got %v", err)
+	}
+
+	// Overflow guards: huge byteStride, huge bv.byteOffset, huge acc.byteOffset, count=0 OOB offset.
+	uri36 := zeroDataURI(36)
+	overflowCases := []struct {
+		name string
+		json string
+	}{
+		{"huge_byte_stride", fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36,"byteStride":9223372036854775807}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`, uri36)},
+		{"huge_bv_byte_offset", fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":9223372036854775800,"byteLength":16}]}`, uri36)},
+		{"huge_acc_byte_offset", fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"byteOffset":9223372036854775800,"componentType":5126,"type":"VEC3","count":1}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`, uri36)},
+		{"count_zero_acc_offset_oob", fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"byteOffset":40,"componentType":5126,"type":"VEC3","count":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`, uri36)},
+	}
+	for _, tc := range overflowCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateSelfContained("overflow.gltf", []byte(tc.json)); err == nil {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+}
