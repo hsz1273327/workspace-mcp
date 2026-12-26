@@ -79,18 +79,18 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 	cfg := config.Default()
 	cfg.Auth.LocalDevBypass = true
 	cfg.Workspace.Root = wsRoot
-	cfg.Workspace.AllowedProjects = []string{"github.com/acme/demo"}
-	cfg.Subagent.Enabled = true
-	cfg.Subagent.Runtime = "direct"
-	cfg.Subagent.Binary = mockPi
-	cfg.Subagent.ReviewEnabled = true
-	cfg.Subagent.DefaultTimeout = config.Duration{Duration: 15 * time.Second}
-	cfg.Subagent.MaxTimeout = config.Duration{Duration: 30 * time.Second}
+	cfg.Workspace.AllowedProjects = config.AllowlistFromSlice([]string{"github.com/acme/demo"})
+	cfg.Sideload.Subagent.Enabled = true
+	cfg.Sideload.Subagent.Runtime = "direct"
+	cfg.Sideload.Subagent.Binary = mockPi
+	cfg.Sideload.Subagent.ReviewEnabled = true
+	cfg.Sideload.Subagent.DefaultTimeout = config.Duration{Duration: 15 * time.Second}
+	cfg.Sideload.Subagent.MaxTimeout = config.Duration{Duration: 30 * time.Second}
 	if reviewHTTP {
 		t.Setenv("TEST_REVIEW_HTTP_TOKEN_85", "ci-secret-token-85")
-		cfg.Subagent.ReviewHTTP.Enabled = true
-		cfg.Subagent.ReviewHTTP.Path = "/v1/review"
-		cfg.Subagent.ReviewHTTP.BearerTokenEnv = "TEST_REVIEW_HTTP_TOKEN_85"
+		cfg.Sideload.Subagent.ReviewHTTP.Enabled = true
+		cfg.Sideload.Subagent.ReviewHTTP.Path = "/v1/review"
+		cfg.Sideload.Subagent.ReviewHTTP.BearerTokenEnv = "TEST_REVIEW_HTTP_TOKEN_85"
 	}
 
 	guard, err := security.NewPathGuard(wsRoot, cfg.Workspace.AllowedProjects)
@@ -110,7 +110,7 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 	})
 	t.Cleanup(taskMgr.Shutdown)
 
-	subEng, err := subagent.NewEngine(cfg.Subagent, wsRoot, outProc)
+	subEng, err := subagent.NewEngine(cfg.Sideload.Subagent, wsRoot, outProc)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -134,13 +134,10 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 
 func TestReviewCodeMCPToolRBACAndBackground(t *testing.T) {
 	deps, _ := setupReviewTestDeps(t, false)
-	authz, err := security.NewClientAuthorizer(map[string]security.ClientPolicy{
+	authz := newTestAuthorizer(t, deps.Config, map[string]testClientPolicy{
 		"dev-no-review": {Role: security.RoleDeveloper},
 		"rev-allowed":   {Role: security.RoleReviewer, AllowSubagentReview: true, AllowedProjects: []string{"github.com/acme/demo"}},
 	})
-	if err != nil {
-		t.Fatalf("NewClientAuthorizer: %v", err)
-	}
 	deps.Authorizer = authz
 
 	srv, err := NewServer(deps)
@@ -314,7 +311,7 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 
 	// 2. Enabled -> auth, method, project allowlist, and happy path
 	deps, _ := setupReviewTestDeps(t, true)
-	deps.Config.Subagent.ReviewHTTP.RateLimitPerMin = 50
+	deps.Config.Sideload.Subagent.ReviewHTTP.RateLimitPerMin = 50
 	h, err := NewHTTPHandler(deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler(on): %v", err)
@@ -420,8 +417,8 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 
 func TestReviewHTTPEndpointRateLimitAndConcurrencyCap(t *testing.T) {
 	deps, _ := setupReviewTestDeps(t, true)
-	deps.Config.Subagent.ReviewHTTP.RateLimitPerMin = 2
-	deps.Config.Subagent.ReviewHTTP.MaxConcurrent = 1
+	deps.Config.Sideload.Subagent.ReviewHTTP.RateLimitPerMin = 2
+	deps.Config.Sideload.Subagent.ReviewHTTP.MaxConcurrent = 1
 
 	h, err := NewReviewHTTPHandler(deps)
 	if err != nil {
@@ -468,10 +465,10 @@ func TestReviewHTTPEndpointConcurrencyCapReturns503(t *testing.T) {
 	if err := os.WriteFile(slowPi, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	deps.Config.Subagent.Binary = slowPi
-	deps.Config.Subagent.ReviewHTTP.MaxConcurrent = 1
-	deps.Config.Subagent.ReviewHTTP.RateLimitPerMin = 10
-	eng, err := subagent.NewEngine(deps.Config.Subagent, deps.Config.Workspace.Root, nil)
+	deps.Config.Sideload.Subagent.Binary = slowPi
+	deps.Config.Sideload.Subagent.ReviewHTTP.MaxConcurrent = 1
+	deps.Config.Sideload.Subagent.ReviewHTTP.RateLimitPerMin = 10
+	eng, err := subagent.NewEngine(deps.Config.Sideload.Subagent, deps.Config.Workspace.Root, nil)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -525,8 +522,8 @@ func TestReviewHTTPEndpointConcurrencyCapReturns503(t *testing.T) {
 
 func TestReviewHTTPEndpointPreAuthRateLimitBlocksBruteForce(t *testing.T) {
 	deps, _ := setupReviewTestDeps(t, true)
-	deps.Config.Subagent.ReviewHTTP.RateLimitPerMin = 2
-	deps.Config.Subagent.ReviewHTTP.MaxConcurrent = 1
+	deps.Config.Sideload.Subagent.ReviewHTTP.RateLimitPerMin = 2
+	deps.Config.Sideload.Subagent.ReviewHTTP.MaxConcurrent = 1
 
 	h, err := NewReviewHTTPHandler(deps)
 	if err != nil {
@@ -670,9 +667,9 @@ sleep 5
 			if err := os.WriteFile(mockPi, []byte(tc.script), 0o700); err != nil {
 				t.Fatalf("write mock pi: %v", err)
 			}
-			deps.Config.Subagent.Binary = mockPi
+			deps.Config.Sideload.Subagent.Binary = mockPi
 			outProc := security.NewOutputProcessor(t.TempDir(), 32768, []string{"TOKEN", "SECRET", "KEY"})
-			eng, err := subagent.NewEngine(deps.Config.Subagent, deps.Config.Workspace.Root, outProc)
+			eng, err := subagent.NewEngine(deps.Config.Sideload.Subagent, deps.Config.Workspace.Root, outProc)
 			if err != nil {
 				t.Fatalf("NewEngine: %v", err)
 			}
@@ -740,9 +737,9 @@ func TestStartSerialShardedReview_OrchestrationAndCleanup(t *testing.T) {
 		if err := os.WriteFile(mockPi, []byte(script), 0o700); err != nil {
 			t.Fatalf("write mock pi: %v", err)
 		}
-		deps.Config.Subagent.Binary = mockPi
+		deps.Config.Sideload.Subagent.Binary = mockPi
 		outProc := security.NewOutputProcessor(t.TempDir(), 32768, []string{"TOKEN", "SECRET", "KEY"})
-		eng, err := subagent.NewEngine(deps.Config.Subagent, deps.Config.Workspace.Root, outProc)
+		eng, err := subagent.NewEngine(deps.Config.Sideload.Subagent, deps.Config.Workspace.Root, outProc)
 		if err != nil {
 			t.Fatalf("NewEngine: %v", err)
 		}

@@ -89,12 +89,12 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		mux.Handle(preview.URLPathPrefix, deps.Preview.HTTPHandler())
 	}
 
-	if deps.Subagent != nil && deps.Config.Subagent.ReviewHTTP.Enabled {
+	if deps.Subagent != nil && deps.Config.Sideload.Subagent.ReviewHTTP.Enabled {
 		reviewHandler, revErr := NewReviewHTTPHandler(deps)
 		if revErr != nil {
 			return nil, revErr
 		}
-		reviewPath := strings.TrimSpace(deps.Config.Subagent.ReviewHTTP.Path)
+		reviewPath := strings.TrimSpace(deps.Config.Sideload.Subagent.ReviewHTTP.Path)
 		if reviewPath == "" {
 			reviewPath = "/v1/review"
 		}

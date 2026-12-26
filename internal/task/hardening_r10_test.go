@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -19,7 +20,7 @@ func TestActiveLifecycleBlocksConcurrentSyncAndBG(t *testing.T) {
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(root, []string{"github.com/org/repo"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org/repo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +67,7 @@ func TestShutdownCancelsInFlightSyncCommand(t *testing.T) {
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(root, []string{"github.com/org/repo"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org/repo"}))
 	if err != nil {
 		t.Fatal(err)
 	}

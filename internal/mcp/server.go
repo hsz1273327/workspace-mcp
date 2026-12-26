@@ -36,7 +36,7 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	readOnlyAnn := &sdkmcp.ToolAnnotations{ReadOnlyHint: true}
 	var assetsCfg config.AssetsConfig
 	if deps.Config != nil {
-		assetsCfg = deps.Config.Assets
+		assetsCfg = deps.Config.Sideload.Assets
 	}
 
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{
@@ -45,14 +45,10 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 		Version: ver,
 		Icons:   serverIcons(deps.Config),
 	}, nil)
-	if authz.Enabled() {
-		srv.AddReceivingMiddleware(
-			auditReceivingMiddleware(deps.Logger, deps.Workspace, deps.Tasks, deps.Config),
-			rbacReceivingMiddleware(authz),
-		)
-	} else {
-		srv.AddReceivingMiddleware(auditReceivingMiddleware(deps.Logger, deps.Workspace, deps.Tasks, deps.Config))
-	}
+	srv.AddReceivingMiddleware(
+		auditReceivingMiddleware(deps.Logger, deps.Workspace, deps.Tasks, deps.Config),
+		rbacReceivingMiddleware(authz),
+	)
 
 	registerWorkspaceTools(srv, deps, authz, readOnlyAnn, assetsCfg)
 	registerExecutionTools(srv, deps, authz, assetsCfg)
@@ -84,10 +80,10 @@ func registerListWorkspacesTool(srv *sdkmcp.Server, deps Dependencies, authz *se
 		if err != nil {
 			return nil, nil, err
 		}
-		if clientID := security.OAuthClientIDFromContext(ctx); clientID != "" && authz.Enabled() {
+		if authz.HasProjectRestriction(ctx) {
 			filtered := make([]workspace.Info, 0, len(list))
 			for _, item := range list {
-				if authz.AllowProject(clientID, item.Name) {
+				if authz.AuthorizeProject(ctx, item.Name) {
 					filtered = append(filtered, item)
 				}
 			}

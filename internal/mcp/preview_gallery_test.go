@@ -17,6 +17,8 @@ import (
 
 func TestCreatePreviewLinkGalleryModeAndPathGuard(t *testing.T) {
 	deps := newTestDeps(t, true)
+	deps.Config.Preview.RedisURL = "redis://127.0.0.1:6379/0"
+	deps.Config.Preview.PublicURL = "https://mcp.example.com"
 	previewSvc, err := preview.NewService(preview.Options{
 		Store:         newMemPreviewStore(),
 		PublicBaseURL: "https://mcp.example.com",

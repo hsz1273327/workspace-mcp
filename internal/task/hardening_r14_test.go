@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -48,7 +49,7 @@ func TestShellGuard_EnvSplitStringAndShellOptions_R14(t *testing.T) {
 func TestSyncOutputBuffer_SpillsFullRedactedLogWithoutDroppingHead_R14(t *testing.T) {
 	wsRoot := t.TempDir()
 	logDir := t.TempDir()
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

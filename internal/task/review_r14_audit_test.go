@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/subagent"
 )
@@ -32,7 +33,7 @@ func TestR14_FindAndRemoveOrphanReviewWorktreesRejectsSymlinks(t *testing.T) {
 			t.Fatalf("symlink review base: %v", err)
 		}
 
-		guard, err := security.NewPathGuard(wsRoot, nil)
+		guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 		if err != nil {
 			t.Fatalf("NewPathGuard: %v", err)
 		}
@@ -66,7 +67,7 @@ func TestR14_FindAndRemoveOrphanReviewWorktreesRejectsSymlinks(t *testing.T) {
 			t.Fatalf("symlink childLink: %v", err)
 		}
 
-		guard, err := security.NewPathGuard(wsRoot, nil)
+		guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 		if err != nil {
 			t.Fatalf("NewPathGuard: %v", err)
 		}

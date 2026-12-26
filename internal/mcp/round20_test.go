@@ -43,9 +43,14 @@ func TestTasksUIKill_BothModeInvalidCFCookieWithValidBearerPassesCSRF(t *testing
 	deps.Config.Server.TasksPath = "/tasks"
 	deps.Config.Auth.LocalDevBypass = false
 	deps.Config.Auth.Mode = "both"
+	deps.Config.Auth.CloudflareAccess.TeamDomain = "https://example.cloudflareaccess.com"
+	deps.Config.Auth.CloudflareAccess.Audience = "aud-test"
 	deps.Config.Auth.OAuth = config.OAuthConfig{
-		Provider:  "external",
-		PublicURL: "https://mcp.example.com",
+		Provider:      "external",
+		Issuer:        "https://idp.example.com",
+		Audience:      "mcp-aud",
+		PublicURL:     "https://mcp.example.com",
+		AllowedEmails: []string{"owner@example.com"},
 	}
 
 	cf, err := security.NewCFJWTVerifier(security.AuthOptions{
@@ -98,12 +103,13 @@ func TestRegisterReviewCodeTool_HoldsRepoWriteActivityUntilBackgroundReviewCompl
 		t.Fatal(err)
 	}
 
-	subCfg := deps.Config.Subagent
+	subCfg := deps.Config.Sideload.Subagent
 	subCfg.Enabled = true
 	subCfg.Runtime = "direct"
 	subCfg.Binary = fakePi
 	subCfg.DefaultTimeout = config.Duration{Duration: 15 * time.Second}
 	subCfg.MaxTimeout = config.Duration{Duration: 30 * time.Second}
+	deps.Config.Sideload.Subagent = subCfg
 	outProc := security.NewOutputProcessor(t.TempDir(), 4096, nil)
 	eng, err := subagent.NewEngine(subCfg, t.TempDir(), outProc)
 	if err != nil {

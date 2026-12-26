@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -29,7 +30,7 @@ func TestListDirHonorsSkipAndHiddenRulesOnTargetDir(t *testing.T) {
 		}
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

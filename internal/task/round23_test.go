@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -27,7 +28,7 @@ func TestForgeWorkflowListMilestones_SucceedsWhenPRGateEnabled(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +65,7 @@ func TestReadContainerFile_RefusesUntrackedDevContainerWhileOtherSyncActive(t *t
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

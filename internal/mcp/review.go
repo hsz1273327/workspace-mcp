@@ -153,7 +153,7 @@ type ReviewHTTPRequest struct {
 }
 
 func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	if deps.Subagent == nil || deps.Config == nil || !deps.Config.Subagent.ReviewEnabled {
+	if deps.Subagent == nil || deps.Config == nil || !deps.Config.Sideload.Subagent.ReviewEnabled {
 		return
 	}
 
@@ -617,7 +617,7 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	if deps.Config == nil || deps.Subagent == nil || deps.Workspace == nil || deps.Tasks == nil {
 		return nil, errors.New("config, subagent engine, workspace service, and task manager are required for review HTTP API")
 	}
-	tokenEnv := strings.TrimSpace(deps.Config.Subagent.ReviewHTTP.BearerTokenEnv)
+	tokenEnv := strings.TrimSpace(deps.Config.Sideload.Subagent.ReviewHTTP.BearerTokenEnv)
 	expectedToken := strings.TrimSpace(os.Getenv(tokenEnv))
 	if expectedToken == "" {
 		return nil, fmt.Errorf("subagent.review_http.bearer_token_env %q is not set or empty", tokenEnv)
@@ -628,11 +628,11 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("review HTTP client IP resolver: %w", err)
 	}
-	maxConcurrent := deps.Config.Subagent.ReviewHTTP.MaxConcurrent
+	maxConcurrent := deps.Config.Sideload.Subagent.ReviewHTTP.MaxConcurrent
 	if maxConcurrent <= 0 {
 		maxConcurrent = defaultReviewHTTPMaxConcurrent
 	}
-	rateLimit := deps.Config.Subagent.ReviewHTTP.RateLimitPerMin
+	rateLimit := deps.Config.Sideload.Subagent.ReviewHTTP.RateLimitPerMin
 	if rateLimit <= 0 {
 		rateLimit = defaultReviewHTTPRateLimitPerMin
 	}
@@ -764,9 +764,9 @@ func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		}
 		effDeadline := timeout
 		if effDeadline <= 0 {
-			effDeadline = deps.Config.Subagent.DefaultTimeout.Duration
+			effDeadline = deps.Config.Sideload.Subagent.DefaultTimeout.Duration
 		}
-		if maxT := deps.Config.Subagent.MaxTimeout.Duration; maxT > 0 && effDeadline > maxT {
+		if maxT := deps.Config.Sideload.Subagent.MaxTimeout.Duration; maxT > 0 && effDeadline > maxT {
 			effDeadline = maxT
 		}
 		if effDeadline > 0 {

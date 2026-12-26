@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	wruntime "github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -28,7 +29,7 @@ func TestR12ExternalBGRedactsOutputProcessorAndCallerSecrets(t *testing.T) {
 	callerSecret := "r12-subagent-caller-secret-value-0123456789"
 	outProc.AddRedactValues(globalSecret)
 
-	guard, err := security.NewPathGuard(wsRoot, []string{project})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{project}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

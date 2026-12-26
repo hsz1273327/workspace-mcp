@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -52,7 +53,7 @@ func TestTrailingDotSpaceSkippedAndGitMetadataSegmentsR7(t *testing.T) {
 		}
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, []string{proj})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{proj}))
 	if err != nil {
 		t.Fatal(err)
 	}

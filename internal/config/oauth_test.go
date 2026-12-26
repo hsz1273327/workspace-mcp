@@ -103,7 +103,7 @@ func TestBuiltinOAuthConfigValidationAndEnvOverrides(t *testing.T) {
 		t.Setenv("WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL", "168h")
 		t.Setenv("WORKSPACE_MCP_OAUTH_STATE_FILE", "/var/lib/workspace-mcp/oauth-state.json")
 
-		cfg, err := Load("")
+		cfg, err := loadConfigForTest("")
 		if err != nil {
 			t.Fatalf("Load builtin oauth from env failed: %v", err)
 		}
@@ -157,7 +157,7 @@ func TestBuiltinOAuthConfigValidationAndEnvOverrides(t *testing.T) {
 		t.Setenv("WORKSPACE_MCP_OAUTH_PUBLIC_URL", "https://mcp.example.com")
 		t.Setenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES", "https://oauth-redirect.googleusercontent.com/r/, https://chatgpt.com/oauth/")
 
-		cfg, err := Load("")
+		cfg, err := loadConfigForTest("")
 		if err != nil {
 			t.Fatalf("Load builtin oauth with prefixes from env failed: %v", err)
 		}
@@ -198,7 +198,7 @@ auth:
 		if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
 			t.Fatalf("write temp yaml: %v", err)
 		}
-		cfg, err := Load(cfgPath)
+		cfg, err := loadConfigForTest(cfgPath)
 		if err != nil {
 			t.Fatalf("Load multi-client yaml failed: %v", err)
 		}

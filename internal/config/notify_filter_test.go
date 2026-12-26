@@ -41,7 +41,7 @@ notifications:
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := Load(cfgPath)
+	cfg, err := loadConfigForTest(cfgPath)
 	if err != nil {
 		t.Fatalf("Load legacy config: %v", err)
 	}
@@ -70,7 +70,7 @@ notifications:
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := Load(cfgPath)
+	cfg, err := loadConfigForTest(cfgPath)
 	if err != nil {
 		t.Fatalf("Load explicit override config: %v", err)
 	}
@@ -157,14 +157,14 @@ workspace:
 
 	t.Run("invalid kind via env fails Load", func(t *testing.T) {
 		t.Setenv("WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS", "review,bogus")
-		if _, err := Load(cfgPath); err == nil || !strings.Contains(err.Error(), "always_notify_kinds") {
+		if _, err := loadConfigForTest(cfgPath); err == nil || !strings.Contains(err.Error(), "always_notify_kinds") {
 			t.Fatalf("expected Load to reject invalid WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS, got %v", err)
 		}
 	})
 
 	t.Run("negative duration via env fails Load", func(t *testing.T) {
 		t.Setenv("WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION", "-5s")
-		if _, err := Load(cfgPath); err == nil || !strings.Contains(err.Error(), "min_bg_duration") {
+		if _, err := loadConfigForTest(cfgPath); err == nil || !strings.Contains(err.Error(), "min_bg_duration") {
 			t.Fatalf("expected Load to reject negative WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION, got %v", err)
 		}
 	})

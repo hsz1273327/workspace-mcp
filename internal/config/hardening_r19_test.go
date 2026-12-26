@@ -16,7 +16,7 @@ func TestValidateRejectsInvalidWorkspaceAllowedProjectsR19(t *testing.T) {
 		cfg := Default()
 		cfg.Auth.LocalDevBypass = true
 		cfg.Workspace.Root = "/tmp/workspace"
-		cfg.Workspace.AllowedProjects = []string{entry}
+		cfg.Workspace.AllowedProjects = AllowlistFromSlice([]string{entry})
 		err := cfg.Validate()
 		if err == nil {
 			t.Fatalf("expected Config.Validate to reject workspace.allowed_projects entry %q", entry)

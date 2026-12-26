@@ -19,23 +19,25 @@ func TestReviewHTTPHandler_HashedConstantTimeTokenRejectsDifferentLengths(t *tes
 	t.Setenv(tokenEnv, "very-secret-review-bearer-token-32bytes")
 
 	wsRoot := t.TempDir()
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
 	cfg := &config.Config{
-		Subagent: config.SubagentConfig{
-			Enabled: true,
-			Runtime: "direct",
-			ReviewHTTP: config.SubagentReviewHTTPConfig{
-				Enabled:         true,
-				BearerTokenEnv:  tokenEnv,
-				MaxConcurrent:   2,
-				RateLimitPerMin: 60,
+		Sideload: config.SideloadConfig{
+			Subagent: config.SubagentConfig{
+				Enabled: true,
+				Runtime: "direct",
+				ReviewHTTP: config.SubagentReviewHTTPConfig{
+					Enabled:         true,
+					BearerTokenEnv:  tokenEnv,
+					MaxConcurrent:   2,
+					RateLimitPerMin: 60,
+				},
 			},
 		},
 	}
-	eng, err := subagent.NewEngine(cfg.Subagent, wsRoot, nil)
+	eng, err := subagent.NewEngine(cfg.Sideload.Subagent, wsRoot, nil)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}

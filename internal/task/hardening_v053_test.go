@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -20,7 +21,7 @@ func TestBeginScopedDispatchBlocksConcurrentMutations(t *testing.T) {
 	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/demo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +78,7 @@ func TestScopedDispatchExternalBGIntegrationAndRunningBGRejection(t *testing.T) 
 	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/demo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +163,7 @@ func TestBeginRepoWriteActivityAndScopedDispatchMutualExclusion(t *testing.T) {
 	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/demo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +225,7 @@ func TestAcquireImplicitLifecycleExemptsOwningExternalBGTask(t *testing.T) {
 	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/demo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +295,7 @@ func TestWatchBGTaskCleansUpDevContainerExecOnNormalExit(t *testing.T) {
 	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/demo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +350,7 @@ func TestAcquireImplicitLifecycleExemptsPendingOwnBGTask(t *testing.T) {
 	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/demo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +388,7 @@ func TestConcurrentScopedDispatchWriteActivitySyncAndExternalBGRace(t *testing.T
 	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/demo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +455,7 @@ func TestRunSyncWithOptionsSkipsStartWhenContextAlreadyCanceled(t *testing.T) {
 	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/demo"}))
 	if err != nil {
 		t.Fatal(err)
 	}

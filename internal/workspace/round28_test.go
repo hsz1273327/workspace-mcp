@@ -4,13 +4,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 func TestRound28ListSharedAssetsOutboxNotConfigured(t *testing.T) {
 	root := t.TempDir()
 	inboxDir := t.TempDir()
-	guard, err := security.NewPathGuard(root, []string{"*"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"*"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

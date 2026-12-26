@@ -6,56 +6,119 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/netguard"
+	"github.com/hsz1273327/workspace-mcp/internal/toolmeta"
 )
 
-// Validate enforces configuration completeness and security invariants.
+// Validate enforces Stage A configuration completeness and structural invariants.
 func (c *Config) Validate() error {
+	_, err := Resolve(c)
+	return err
+}
+
+func validateStageA(c *Config) (*toolmeta.Catalog, toolmeta.FeatureFlags, toolmeta.EnabledSet, map[string]SideloadToolFacts, error) {
 	host, err := validateServerConfig(c.Server)
 	if err != nil {
-		return err
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
-	if err := validateAuthConfig(c.Auth, host, c.Workspace.Root); err != nil {
-		return err
+	authOrigin, err := validateAuthConfig(c.Auth, host, c.Workspace.Root)
+	if err != nil {
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
 	if err := validateWorkspaceConfig(c.Workspace); err != nil {
-		return err
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
-	if err := validateAssetsConfig(c.Assets, c.Workspace.Root); err != nil {
-		return err
+	if err := validateAssetsConfig(c.Sideload.Assets, c.Workspace.Root); err != nil {
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
-	if err := validatePreviewConfig(c.Preview, c.Auth.OAuth.PublicURL, c.Auth.LocalDevBypass); err != nil {
-		return err
+	if err := validatePreviewConfig(c.Preview, c.Auth.OAuth.PublicURL, c.Auth.PublicOrigin, authOrigin, c.Auth.LocalDevBypass); err != nil {
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
 	if err := validateRuntimeConfig(c.Runtime); err != nil {
-		return err
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
 	if err := validateExecutionConfig(c.Execution, c.Server); err != nil {
-		return err
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
 	if err := validateCredentialsConfig(c.Credentials, c.Workspace.Root); err != nil {
-		return err
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
-	if err := validateSubagentConfig(c.Subagent, c.Server, c.Workspace.Root); err != nil {
-		return err
+	if err := validateSubagentConfig(c.Sideload.Subagent, c.Server, c.Workspace.Root); err != nil {
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
+	}
+	if err := validateBlenderConfig(c.Sideload.Blender, c.Execution, c.Workspace.Root, c.Sideload.Assets); err != nil {
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
+	}
+	if err := validateComfyUIConfig(c.Sideload.ComfyUI, c.Execution, c.Workspace.Root, c.Sideload.Assets); err != nil {
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
+	}
+	customSpecs, facts, err := validateCustomAPITools(c.Sideload.CustomAPITools, c.Server)
+	if err != nil {
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
 	if err := validateLoggingConfig(c.Logging, c.Workspace.Root); err != nil {
-		return err
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
 	if err := validateNotificationFilter(c.Notifications); err != nil {
-		return err
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
 	if err := validateEmailNotification(c.Notifications.Email); err != nil {
-		return err
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
 	if err := validateWebhookNotification(c.Notifications.Webhook); err != nil {
-		return err
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
-	return nil
+
+	allSpecs := make([]toolmeta.ToolSpec, 0, len(toolmeta.BuiltInSpecs())+len(toolmeta.FixedSideloadSpecs())+len(customSpecs))
+	allSpecs = append(allSpecs, toolmeta.BuiltInSpecs()...)
+	allSpecs = append(allSpecs, toolmeta.FixedSideloadSpecs()...)
+	allSpecs = append(allSpecs, customSpecs...)
+	cat, err := toolmeta.BuildCatalog(allSpecs)
+	if err != nil {
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
+	}
+
+	flags := deriveFeatureFlags(c)
+	enabled := deriveConfiguredEnabled(cat, flags, c.Sideload.CustomAPITools)
+	return cat, flags, enabled, facts, nil
+}
+
+func deriveFeatureFlags(c *Config) toolmeta.FeatureFlags {
+	return toolmeta.FeatureFlags{
+		SharedAssets:     strings.TrimSpace(c.Sideload.Assets.InboxDir) != "" || strings.TrimSpace(c.Sideload.Assets.OutboxDir) != "",
+		Preview:          strings.TrimSpace(c.Preview.RedisURL) != "",
+		SubagentReview:   c.Sideload.Subagent.Enabled && c.Sideload.Subagent.ReviewEnabled,
+		SubagentDispatch: c.Sideload.Subagent.Enabled && c.Sideload.Subagent.DispatchEnabled,
+		Blender:          strings.TrimSpace(c.Sideload.Blender.Endpoint) != "" || strings.TrimSpace(c.Sideload.Blender.Binary) != "",
+		ComfyUI:          strings.TrimSpace(c.Sideload.ComfyUI.URL) != "",
+	}
+}
+
+func deriveConfiguredEnabled(cat *toolmeta.Catalog, flags toolmeta.FeatureFlags, customTools []CustomAPIToolConfig) toolmeta.EnabledSet {
+	customEnabled := make(map[string]bool, len(customTools))
+	for _, ct := range customTools {
+		if ct.IsEnabled() {
+			customEnabled[strings.TrimSpace(ct.ToolName)] = true
+		}
+	}
+	var names []string
+	for _, sp := range cat.All() {
+		if sp.Gate == toolmeta.GateCustomAPI {
+			if customEnabled[sp.Name] {
+				names = append(names, sp.Name)
+			}
+			continue
+		}
+		if toolmeta.BuiltinEnabled(sp, flags) {
+			names = append(names, sp.Name)
+		}
+	}
+	return toolmeta.NewEnabledSet(names...)
 }
 
 func validateServerConfig(srv ServerConfig) (string, error) {
@@ -88,7 +151,7 @@ func validateServerConfig(srv ServerConfig) (string, error) {
 	return host, nil
 }
 
-func validateAuthConfig(auth AuthConfig, listenHost, workspaceRoot string) error {
+func validateAuthConfig(auth AuthConfig, listenHost, workspaceRoot string) (string, error) {
 	authMode := strings.ToLower(strings.TrimSpace(auth.Mode))
 	if authMode == "" {
 		authMode = "oauth"
@@ -96,61 +159,112 @@ func validateAuthConfig(auth AuthConfig, listenHost, workspaceRoot string) error
 	switch authMode {
 	case "cloudflare_access", "oauth", "both":
 	default:
-		return fmt.Errorf("invalid auth.mode %q (must be oauth, cloudflare_access, or both)", auth.Mode)
+		return "", fmt.Errorf("invalid auth.mode %q (must be oauth, cloudflare_access, or both)", auth.Mode)
+	}
+
+	//Why: Reject local_dev_bypass + non-empty clients regardless of auth.mode so multi-client
+	// RBAC policies can never be silently bypassed when local_dev_bypass is toggled on.
+	if auth.LocalDevBypass && len(auth.OAuth.Builtin.Clients) > 0 {
+		return "", errors.New("auth.local_dev_bypass=true is mutually exclusive with non-empty auth.oauth.builtin.clients")
+	}
+
+	// Validate auth.public_origin if explicitly provided.
+	var explicitOrigin string
+	if rawOrigin := strings.TrimSpace(auth.PublicOrigin); rawOrigin != "" {
+		norm, err := netguard.StrictOrigin(rawOrigin)
+		if err != nil {
+			return "", fmt.Errorf("invalid auth.public_origin: %w", err)
+		}
+		if !auth.LocalDevBypass && strings.HasPrefix(norm, "http://") {
+			return "", errors.New("auth.public_origin must use https:// (http:// loopback is only permitted with auth.local_dev_bypass=true)")
+		}
+		explicitOrigin = norm
 	}
 
 	if auth.LocalDevBypass {
 		if !isLoopbackHost(listenHost) {
-			return fmt.Errorf("auth.local_dev_bypass=true is only permitted on loopback listen_addr, got host %q", listenHost)
+			return "", fmt.Errorf("auth.local_dev_bypass=true is only permitted on loopback listen_addr, got host %q", listenHost)
 		}
-		return nil
+		return explicitOrigin, nil
 	}
+
 	// Per-client RBAC policies under auth.oauth.builtin.clients are keyed by the
-	// built-in OAuth client_id, which only the builtin provider propagates. Cloudflare
-	// Access JWTs and external OAuth tokens have no built-in client_id, so RBAC would
-	// silently fail open; reject that ambiguous configuration outright.
+	// built-in OAuth client_id, which only the builtin provider propagates.
 	oauthProvider := strings.ToLower(strings.TrimSpace(auth.OAuth.Provider))
 	if oauthProvider == "" {
 		oauthProvider = "builtin"
 	}
 	if len(auth.OAuth.Builtin.Clients) > 0 && (authMode != "oauth" || oauthProvider != "builtin") {
-		return fmt.Errorf("auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q); per-client RBAC is keyed by built-in client_id and cannot be enforced for Cloudflare Access or external OAuth tokens", authMode, oauthProvider)
+		return "", fmt.Errorf("auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q); per-client RBAC is keyed by built-in client_id and cannot be enforced for Cloudflare Access or external OAuth tokens", authMode, oauthProvider)
+	}
+
+	if err := validateCloudflareServiceTokenConfig(auth.CloudflareAccess); err != nil {
+		return "", err
 	}
 	if authMode == "cloudflare_access" || authMode == "both" {
-		domain := strings.TrimSpace(auth.CloudflareAccess.TeamDomain)
-		aud := strings.TrimSpace(auth.CloudflareAccess.Audience)
-		if err := validateHTTPSURL(domain, "auth.cloudflare_access.team_domain"); err != nil {
-			return fmt.Errorf("invalid auth.cloudflare_access.team_domain when cloudflare_access auth is enabled: %w", err)
-		}
-		parsedDomain, _ := url.Parse(domain)
-		if parsedDomain == nil || parsedDomain.User != nil || parsedDomain.ForceQuery || parsedDomain.RawQuery != "" || parsedDomain.Fragment != "" || strings.ContainsAny(domain, "?#") || (parsedDomain.Path != "" && parsedDomain.Path != "/") {
-			return errors.New("auth.cloudflare_access.team_domain must be a bare https:// origin without userinfo, path, query, or fragment")
-		}
-		if aud == "" {
-			return errors.New("auth.cloudflare_access.audience is required when cloudflare_access auth is enabled")
-		}
-		if err := validateSingleLineNoNull(auth.CloudflareAccess.Audience, "auth.cloudflare_access.audience"); err != nil {
-			return err
-		}
-		for i := 0; i < len(aud); i++ {
-			if aud[i] < 0x20 || aud[i] == 0x7f {
-				return errors.New("auth.cloudflare_access.audience contains invalid control characters")
-			}
+		if err := validateCloudflareAccessConfig(auth.CloudflareAccess); err != nil {
+			return "", err
 		}
 	}
+
+	var oauthOrigin string
 	if authMode == "oauth" || authMode == "both" {
 		if err := validateOAuthConfig(auth.OAuth, workspaceRoot); err != nil {
-			return err
+			return "", err
+		}
+		normBase, err := netguard.ViewerBase(strings.TrimSpace(auth.OAuth.PublicURL))
+		if err != nil {
+			return "", fmt.Errorf("invalid auth.oauth.public_url: %w", err)
+		}
+		oauthOrigin, err = extractOriginFromBase(normBase)
+		if err != nil {
+			return "", fmt.Errorf("invalid auth.oauth.public_url origin: %w", err)
+		}
+	} else if rawOAuthURL := strings.TrimSpace(auth.OAuth.PublicURL); rawOAuthURL != "" {
+		normBase, err := netguard.ViewerBase(rawOAuthURL)
+		if err != nil {
+			return "", fmt.Errorf("invalid auth.oauth.public_url: %w", err)
+		}
+		if strings.HasPrefix(normBase, "http://") {
+			return "", errors.New("auth.oauth.public_url must use https://")
+		}
+		oauthOrigin, err = extractOriginFromBase(normBase)
+		if err != nil {
+			return "", fmt.Errorf("invalid auth.oauth.public_url origin: %w", err)
 		}
 	}
-	return nil
+
+	if explicitOrigin != "" && oauthOrigin != "" && explicitOrigin != oauthOrigin {
+		return "", fmt.Errorf("auth.public_origin (%q) conflicts with auth.oauth.public_url origin (%q)", explicitOrigin, oauthOrigin)
+	}
+	effectiveOrigin := explicitOrigin
+	if effectiveOrigin == "" {
+		effectiveOrigin = oauthOrigin
+	}
+	//Why: Every non-bypass deployment supports Cookie authentication (Cloudflare Access or
+	// built-in Dashboard session) and must have a concrete CSRF origin at startup.
+	if effectiveOrigin == "" {
+		return "", errors.New("auth.public_origin (or auth.oauth.public_url) is required when auth.local_dev_bypass is false")
+	}
+	return effectiveOrigin, nil
+}
+
+func extractOriginFromBase(normBase string) (string, error) {
+	u, err := url.Parse(normBase)
+	if err != nil {
+		return "", err
+	}
+	return netguard.StrictOrigin(u.Scheme + "://" + u.Host)
 }
 
 func validateWorkspaceConfig(ws WorkspaceConfig) error {
 	if strings.TrimSpace(ws.Root) == "" {
 		return errors.New("workspace.root is required")
 	}
-	for _, rawProj := range ws.AllowedProjects {
+	if err := ws.AllowedProjects.Validate(); err != nil {
+		return fmt.Errorf("invalid workspace.allowed_projects: %w", err)
+	}
+	for _, rawProj := range ws.AllowedProjects.Items() {
 		if err := validateAllowedProjectEntry(rawProj); err != nil {
 			return fmt.Errorf("invalid workspace.allowed_projects entry %q: %w", rawProj, err)
 		}
@@ -294,7 +408,6 @@ func validateAllowedHost(raw string) error {
 		return nil
 	}
 	if strings.Contains(trimmed, ":") {
-		// Reject unbracketed IPv6 or malformed colons
 		if ip := net.ParseIP(trimmed); ip == nil {
 			return errors.New("invalid host:port syntax")
 		}
@@ -317,8 +430,6 @@ func validateNotificationFilter(n NotificationsConfig) error {
 }
 
 func validateSMTPHost(raw, fieldName string) error {
-	//Why: Check raw input before TrimSpace so trailing CR/LF or control bytes are rejected
-	// instead of silently stripped.
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < 0x20 || raw[i] == 0x7f {
 			return fmt.Errorf("%s contains invalid control characters", fieldName)
@@ -333,13 +444,9 @@ func validateSMTPHost(raw, fieldName string) error {
 			return fmt.Errorf("%s contains invalid control or whitespace characters", fieldName)
 		}
 	}
-	//Why: Reject bracketed IPv6 literals (e.g. "[::1]") because net.JoinHostPort wraps IPv6
-	// addresses itself and would otherwise produce invalid dial targets like "[[::1]]:587".
 	if strings.HasPrefix(host, "[") || strings.HasSuffix(host, "]") {
 		return fmt.Errorf("%s must use a bare IPv6 literal without brackets", fieldName)
 	}
-	//Why: smtp_port is configured separately and combined via net.JoinHostPort; rejecting an
-	// embedded ":port" here (while allowing bare IPv6 literals) prevents confusing dial errors.
 	if net.ParseIP(host) == nil {
 		if _, _, err := net.SplitHostPort(host); err == nil {
 			return fmt.Errorf("%s must not include an embedded port; configure smtp_port separately", fieldName)
@@ -430,140 +537,6 @@ func validateWebhookNotification(w WebhookNotificationConfig) error {
 		case "completed", "failed", "killed", "timed_out":
 		default:
 			return fmt.Errorf("invalid notifications.webhook.on_statuses entry %q", st)
-		}
-	}
-	return nil
-}
-
-func containsCRLF(s string) bool {
-	return strings.ContainsAny(s, "\r\n")
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func isValidRuntimeMode(mode string) bool {
-	switch mode {
-	case "auto", "direct", "devcontainer":
-		return true
-	default:
-		return false
-	}
-}
-
-func validateHTTPTargetURL(rawURL, fieldName string) error {
-	for i := 0; i < len(rawURL); i++ {
-		c := rawURL[i]
-		if c <= 0x20 || c == 0x7f {
-			return fmt.Errorf("%s contains invalid control or whitespace characters", fieldName)
-		}
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || strings.TrimSpace(u.Host) == "" {
-		return fmt.Errorf("%s must be a valid http:// or https:// URL", fieldName)
-	}
-	if u.User != nil {
-		return fmt.Errorf("%s must not contain embedded credentials; use sync_basic_auth_* or sync_bearer_token_env instead", fieldName)
-	}
-	return nil
-}
-
-// isCleanEndpointPath reports whether p is a canonical absolute HTTP route path with no
-// query/fragment/wildcard syntax, no ".."/"." or empty ("//") segments, and no trailing slash
-// on non-root paths.
-// Why: Go 1.22+ ServeMux treats unclean patterns (e.g. "/../admin", "//mcp") as unmatchable
-// literals and trailing slashes as subtree redirects, silently breaking configured routes.
-func isCleanEndpointPath(p string, allowRoot bool) bool {
-	if !strings.HasPrefix(p, "/") || containsCRLF(p) || strings.ContainsAny(p, " \t?#{}\\") {
-		return false
-	}
-	if !allowRoot && p == "/" {
-		return false
-	}
-	return path.Clean(p) == p
-}
-
-func validateServerEndpointPaths(srv ServerConfig) error {
-	mcpPath := strings.TrimSpace(srv.MCPPath)
-	if mcpPath == "" {
-		mcpPath = "/mcp"
-	}
-	if !isCleanEndpointPath(mcpPath, true) {
-		return fmt.Errorf("invalid server.mcp_path %q: must be a clean path starting with '/'", srv.MCPPath)
-	}
-	mcpNorm := strings.TrimRight(mcpPath, "/")
-	if mcpNorm == "" {
-		mcpNorm = "/"
-	}
-
-	healthPath := strings.TrimSpace(srv.HealthPath)
-	if healthPath == "" {
-		healthPath = "/healthz"
-	}
-	if !isCleanEndpointPath(healthPath, false) {
-		return fmt.Errorf("invalid server.health_path %q: must be a clean non-root path starting with '/'", srv.HealthPath)
-	}
-	healthNorm := strings.TrimRight(healthPath, "/")
-
-	if mcpNorm == healthNorm {
-		return fmt.Errorf("server.mcp_path %q and server.health_path %q must not collide", mcpPath, healthPath)
-	}
-
-	reservedFixed := []string{
-		"/favicon.ico",
-		"/icon.svg",
-		"/icon.png",
-		"/apple-touch-icon.png",
-		"/.well-known/oauth-protected-resource",
-		"/.well-known/oauth-authorization-server",
-		"/oauth/authorize",
-		"/oauth/token",
-	}
-	//Why: internal/mcp/server.go mounts an additional RFC 9728 protected-resource metadata
-	// route at "/.well-known/oauth-protected-resource" + mcpPath when mcpPath != "/".
-	if mcpNorm != "/" {
-		reservedFixed = append(reservedFixed, "/.well-known/oauth-protected-resource"+mcpNorm)
-	}
-	checkReserved := func(fieldName, rawVal, norm string) error {
-		for _, r := range reservedFixed {
-			if norm == r {
-				return fmt.Errorf("%s %q conflicts with reserved server endpoint %q", fieldName, rawVal, r)
-			}
-		}
-		if norm == "/preview" || strings.HasPrefix(norm, "/preview/") {
-			return fmt.Errorf("%s %q conflicts with reserved /preview/ route prefix", fieldName, rawVal)
-		}
-		return nil
-	}
-	if err := checkReserved("server.mcp_path", srv.MCPPath, mcpNorm); err != nil {
-		return err
-	}
-	if err := checkReserved("server.health_path", srv.HealthPath, healthNorm); err != nil {
-		return err
-	}
-
-	if srv.TasksUIEnabled {
-		tp := strings.TrimSpace(srv.TasksPath)
-		if tp == "" {
-			tp = "/tasks"
-		}
-		if !isCleanEndpointPath(tp, false) {
-			return fmt.Errorf("invalid server.tasks_path %q: must be a clean non-root path starting with '/'", srv.TasksPath)
-		}
-		cleanTP := strings.TrimRight(tp, "/")
-		if err := checkReserved("server.tasks_path", srv.TasksPath, cleanTP); err != nil {
-			return err
-		}
-		if cleanTP == mcpNorm || strings.HasPrefix(mcpNorm, cleanTP+"/") {
-			return fmt.Errorf("server.tasks_path %q must not collide with mcp_path %q", srv.TasksPath, mcpPath)
-		}
-		if cleanTP == healthNorm || strings.HasPrefix(healthNorm, cleanTP+"/") {
-			return fmt.Errorf("server.tasks_path %q must not collide with health_path %q", srv.TasksPath, healthPath)
 		}
 	}
 	return nil

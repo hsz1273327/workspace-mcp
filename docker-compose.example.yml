@@ -87,9 +87,9 @@ services:
       - workspace_mcp_logs:/var/log/workspace-mcp/tasks
       - workspace_mcp_state:/var/lib/workspace-mcp
       - dind_certs_client:/certs/client:ro
-      # Optional: shared read-only assets inbox (enable with assets.inbox_dir: "/assets-inbox" in config.yaml)
+      # Optional: shared read-only assets inbox (enable with sideload.assets.inbox_dir: "/assets-inbox" in config.yaml)
       # - workspace_mcp_inbox:/assets-inbox:ro
-      # Optional: shared writable assets outbox (enable with assets.outbox_dir: "/assets-outbox" + per-client RBAC allow_shared_space_write)
+      # Optional: shared writable assets outbox (enable with sideload.assets.outbox_dir: "/assets-outbox" + per-client RBAC allow_shared_space_write)
       # - workspace_mcp_outbox:/assets-outbox:rw
       # Optional (local single-user dev fallback only — prefer startup `credentials:` in config.yaml + .env for production isolation):
       # Mount host Git / SSH / gh / tea configs read-only when corresponding credentials.* sections are left empty:
@@ -203,7 +203,7 @@ volumes:
   workspace_mcp_logs:
   workspace_mcp_state:
   # Default named volume populated by --profile assets-sync (rclone-sync).
-  # For NAS NFS/SMB (no sidecar needed; leave assets.sync_url empty so shared_assets sync is disabled),
+  # For NAS NFS/SMB (no sidecar needed; leave sideload.assets.sync_url empty so shared_assets sync is disabled),
   # replace this empty declaration with a Docker local nfs/cifs driver_opts block:
   #   workspace_mcp_inbox:
   workspace_mcp_outbox:

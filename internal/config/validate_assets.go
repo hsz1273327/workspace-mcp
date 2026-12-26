@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/netguard"
 )
 
 func evalSymlinksBestEffort(p string) string {
@@ -57,22 +59,22 @@ func pathsOverlap(a, b string) bool {
 
 func validateAssetsConfig(a AssetsConfig, workspaceRoot string) error {
 	if a.MaxImportBytes <= 0 {
-		return errors.New("assets.max_import_bytes must be positive")
+		return errors.New("sideload.assets.max_import_bytes must be positive")
 	}
 	if a.MaxExportBytes <= 0 {
-		return errors.New("assets.max_export_bytes must be positive")
+		return errors.New("sideload.assets.max_export_bytes must be positive")
 	}
 	inbox := strings.TrimSpace(a.InboxDir)
 	outbox := strings.TrimSpace(a.OutboxDir)
 	if inbox != "" && outbox != "" && pathsOverlap(inbox, outbox) {
-		return errors.New("assets.outbox_dir must be distinct from and non-overlapping with assets.inbox_dir to preserve read-only inbox isolation")
+		return errors.New("sideload.assets.outbox_dir must be distinct from and non-overlapping with sideload.assets.inbox_dir to preserve read-only inbox isolation")
 	}
 	if wsRoot := strings.TrimSpace(workspaceRoot); wsRoot != "" {
 		if inbox != "" && pathsOverlap(inbox, wsRoot) {
-			return errors.New("assets.inbox_dir must not overlap workspace.root to preserve project isolation")
+			return errors.New("sideload.assets.inbox_dir must not overlap workspace.root to preserve project isolation")
 		}
 		if outbox != "" && pathsOverlap(outbox, wsRoot) {
-			return errors.New("assets.outbox_dir must not overlap workspace.root to preserve project isolation")
+			return errors.New("sideload.assets.outbox_dir must not overlap workspace.root to preserve project isolation")
 		}
 	}
 
@@ -80,38 +82,38 @@ func validateAssetsConfig(a AssetsConfig, workspaceRoot string) error {
 	syncStatusURL := strings.TrimSpace(a.SyncStatusURL)
 	if syncURL == "" {
 		if syncStatusURL != "" {
-			return errors.New("assets.sync_url is required when assets.sync_status_url is configured")
+			return errors.New("sideload.assets.sync_url is required when sideload.assets.sync_status_url is configured")
 		}
 	} else {
 		if inbox == "" {
-			return errors.New("assets.inbox_dir is required when assets.sync_url is configured")
+			return errors.New("sideload.assets.inbox_dir is required when sideload.assets.sync_url is configured")
 		}
-		if err := validateHTTPTargetURL(syncURL, "assets.sync_url"); err != nil {
+		if err := validateHTTPTargetURL(syncURL, "sideload.assets.sync_url"); err != nil {
 			return err
 		}
 		if syncStatusURL != "" {
-			if err := validateHTTPTargetURL(syncStatusURL, "assets.sync_status_url"); err != nil {
+			if err := validateHTTPTargetURL(syncStatusURL, "sideload.assets.sync_status_url"); err != nil {
 				return err
 			}
 		}
 		if a.SyncTimeout.Duration <= 0 || a.SyncTimeout.Duration > 2*time.Minute {
-			return errors.New("assets.sync_timeout must be between 1ns and 2m")
+			return errors.New("sideload.assets.sync_timeout must be between 1ns and 2m")
 		}
 		if payload := strings.TrimSpace(a.SyncPayload); payload != "" && !json.Valid([]byte(payload)) {
-			return errors.New("assets.sync_payload must be valid JSON")
+			return errors.New("sideload.assets.sync_payload must be valid JSON")
 		}
 		hasBasic := strings.TrimSpace(a.SyncBasicAuthUser) != ""
 		hasBearer := strings.TrimSpace(a.SyncBearerTokenEnv) != ""
 		if hasBasic && hasBearer {
-			return errors.New("assets.sync_basic_auth_user and assets.sync_bearer_token_env cannot both be set")
+			return errors.New("sideload.assets.sync_basic_auth_user and sideload.assets.sync_bearer_token_env cannot both be set")
 		}
-		if err := validateEnvVarName(a.SyncBasicAuthPassEnv, "assets.sync_basic_auth_password_env", hasBasic); err != nil {
+		if err := validateEnvVarName(a.SyncBasicAuthPassEnv, "sideload.assets.sync_basic_auth_password_env", hasBasic); err != nil {
 			if hasBasic && strings.TrimSpace(a.SyncBasicAuthPassEnv) == "" {
-				return errors.New("assets.sync_basic_auth_password_env is required when assets.sync_basic_auth_user is set")
+				return errors.New("sideload.assets.sync_basic_auth_password_env is required when sideload.assets.sync_basic_auth_user is set")
 			}
 			return err
 		}
-		if err := validateEnvVarName(a.SyncBearerTokenEnv, "assets.sync_bearer_token_env", false); err != nil {
+		if err := validateEnvVarName(a.SyncBearerTokenEnv, "sideload.assets.sync_bearer_token_env", false); err != nil {
 			return err
 		}
 	}
@@ -120,38 +122,38 @@ func validateAssetsConfig(a AssetsConfig, workspaceRoot string) error {
 	outboxSyncStatusURL := strings.TrimSpace(a.OutboxSyncStatusURL)
 	if outboxSyncURL == "" {
 		if outboxSyncStatusURL != "" {
-			return errors.New("assets.outbox_sync_url is required when assets.outbox_sync_status_url is configured")
+			return errors.New("sideload.assets.outbox_sync_url is required when sideload.assets.outbox_sync_status_url is configured")
 		}
 	} else {
 		if outbox == "" {
-			return errors.New("assets.outbox_dir is required when assets.outbox_sync_url is configured")
+			return errors.New("sideload.assets.outbox_dir is required when sideload.assets.outbox_sync_url is configured")
 		}
-		if err := validateHTTPTargetURL(outboxSyncURL, "assets.outbox_sync_url"); err != nil {
+		if err := validateHTTPTargetURL(outboxSyncURL, "sideload.assets.outbox_sync_url"); err != nil {
 			return err
 		}
 		if outboxSyncStatusURL != "" {
-			if err := validateHTTPTargetURL(outboxSyncStatusURL, "assets.outbox_sync_status_url"); err != nil {
+			if err := validateHTTPTargetURL(outboxSyncStatusURL, "sideload.assets.outbox_sync_status_url"); err != nil {
 				return err
 			}
 		}
 		if a.OutboxSyncTimeout.Duration <= 0 || a.OutboxSyncTimeout.Duration > 2*time.Minute {
-			return errors.New("assets.outbox_sync_timeout must be between 1ns and 2m")
+			return errors.New("sideload.assets.outbox_sync_timeout must be between 1ns and 2m")
 		}
 		if payload := strings.TrimSpace(a.OutboxSyncPayload); payload != "" && !json.Valid([]byte(payload)) {
-			return errors.New("assets.outbox_sync_payload must be valid JSON")
+			return errors.New("sideload.assets.outbox_sync_payload must be valid JSON")
 		}
 		hasBasic := strings.TrimSpace(a.OutboxSyncBasicAuthUser) != ""
 		hasBearer := strings.TrimSpace(a.OutboxSyncBearerTokenEnv) != ""
 		if hasBasic && hasBearer {
-			return errors.New("assets.outbox_sync_basic_auth_user and assets.outbox_sync_bearer_token_env cannot both be set")
+			return errors.New("sideload.assets.outbox_sync_basic_auth_user and sideload.assets.outbox_sync_bearer_token_env cannot both be set")
 		}
-		if err := validateEnvVarName(a.OutboxSyncBasicAuthPassEnv, "assets.outbox_sync_basic_auth_password_env", hasBasic); err != nil {
+		if err := validateEnvVarName(a.OutboxSyncBasicAuthPassEnv, "sideload.assets.outbox_sync_basic_auth_password_env", hasBasic); err != nil {
 			if hasBasic && strings.TrimSpace(a.OutboxSyncBasicAuthPassEnv) == "" {
-				return errors.New("assets.outbox_sync_basic_auth_password_env is required when assets.outbox_sync_basic_auth_user is set")
+				return errors.New("sideload.assets.outbox_sync_basic_auth_password_env is required when sideload.assets.outbox_sync_basic_auth_user is set")
 			}
 			return err
 		}
-		if err := validateEnvVarName(a.OutboxSyncBearerTokenEnv, "assets.outbox_sync_bearer_token_env", false); err != nil {
+		if err := validateEnvVarName(a.OutboxSyncBearerTokenEnv, "sideload.assets.outbox_sync_bearer_token_env", false); err != nil {
 			return err
 		}
 	}
@@ -162,7 +164,7 @@ func validateAssetsConfig(a AssetsConfig, workspaceRoot string) error {
 // limit (proto-max-bulk-len) with headroom for JSON envelope metadata.
 const MaxPreviewFileBytes = 256*1024*1024 - 128*1024
 
-func validatePreviewConfig(p PreviewConfig, oauthPublicURL string, localDevBypass bool) error {
+func validatePreviewConfig(p PreviewConfig, oauthPublicURL, authPublicOrigin, effectiveAuthOrigin string, localDevBypass bool) error {
 	if p.MaxFileBytes <= 0 {
 		return errors.New("preview.max_file_bytes must be positive")
 	}
@@ -187,6 +189,25 @@ func validatePreviewConfig(p PreviewConfig, oauthPublicURL string, localDevBypas
 	}
 	if err := validateEnvVarName(p.SigningSecretEnv, "preview.signing_secret_env", false); err != nil {
 		return err
+	}
+
+	if rawPub := strings.TrimSpace(p.PublicURL); rawPub != "" {
+		normBase, err := netguard.ViewerBase(rawPub)
+		if err != nil {
+			return fmt.Errorf("invalid preview.public_url: %w", err)
+		}
+		if !localDevBypass && strings.HasPrefix(normBase, "http://") {
+			return errors.New("preview.public_url must use https:// (http:// is only permitted on loopback with auth.local_dev_bypass=true)")
+		}
+		if effectiveAuthOrigin != "" {
+			pubOrigin, err := extractOriginFromBase(normBase)
+			if err != nil {
+				return fmt.Errorf("invalid preview.public_url origin: %w", err)
+			}
+			if pubOrigin != effectiveAuthOrigin {
+				return fmt.Errorf("preview.public_url origin (%q) conflicts with auth origin (%q)", pubOrigin, effectiveAuthOrigin)
+			}
+		}
 	}
 
 	redisURL := strings.TrimSpace(p.RedisURL)
@@ -214,24 +235,23 @@ func validatePreviewConfig(p PreviewConfig, oauthPublicURL string, localDevBypas
 		}
 	}
 
+	// Fallback order: preview.public_url -> auth.oauth.public_url -> auth.public_origin.
 	effectivePublicURL := strings.TrimSpace(p.PublicURL)
 	if effectivePublicURL == "" {
 		effectivePublicURL = strings.TrimSpace(oauthPublicURL)
 	}
 	if effectivePublicURL == "" {
-		return errors.New("preview.public_url (or auth.oauth.public_url) is required when preview.redis_url is configured")
+		effectivePublicURL = strings.TrimSpace(authPublicOrigin)
 	}
-	pub, err := url.Parse(effectivePublicURL)
-	if err != nil || strings.TrimSpace(pub.Host) == "" {
-		return errors.New("preview.public_url must be a valid URL")
+	if effectivePublicURL == "" {
+		return errors.New("preview.public_url (or auth.oauth.public_url / auth.public_origin) is required when preview.redis_url is configured")
 	}
-	if pub.User != nil || pub.RawQuery != "" || pub.Fragment != "" {
-		return errors.New("preview.public_url must not contain userinfo, query parameters, or fragments")
+	normBase, err := netguard.ViewerBase(effectivePublicURL)
+	if err != nil {
+		return fmt.Errorf("invalid preview.public_url: %w", err)
 	}
-	if !strings.EqualFold(pub.Scheme, "https") {
-		if !localDevBypass || !strings.EqualFold(pub.Scheme, "http") || !isLoopbackHost(pub.Hostname()) {
-			return errors.New("preview.public_url must use https:// (http:// is only permitted on loopback with auth.local_dev_bypass=true)")
-		}
+	if !localDevBypass && strings.HasPrefix(normBase, "http://") {
+		return errors.New("preview.public_url must use https:// (http:// is only permitted on loopback with auth.local_dev_bypass=true)")
 	}
 	return nil
 }

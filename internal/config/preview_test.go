@@ -107,7 +107,7 @@ preview:
 	}
 
 	t.Setenv("WORKSPACE_MCP_PREVIEW_KEY_PREFIX", "env:preview:")
-	cfg, err := Load(cfgPath)
+	cfg, err := loadConfigForTest(cfgPath)
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}

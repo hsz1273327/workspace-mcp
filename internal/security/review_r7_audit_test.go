@@ -3,6 +3,8 @@ package security
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
 func TestNormalizePathSegmentAndReservedReviewVariantsR7(t *testing.T) {
@@ -25,7 +27,7 @@ func TestNormalizePathSegmentAndReservedReviewVariantsR7(t *testing.T) {
 	}
 
 	root := t.TempDir()
-	guard, err := NewPathGuard(root, nil)
+	guard, err := NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

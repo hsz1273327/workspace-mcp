@@ -49,7 +49,7 @@ func TestValidatePreviewConfig_RejectsUserinfoQueryFragment(t *testing.T) {
 			MaxFileBytes: 1024,
 			DialTimeout:  Duration{Duration: 2 * time.Second},
 			IOTimeout:    Duration{Duration: 2 * time.Second},
-		}, "", false)
+		}, "", "", "", false)
 		if err == nil {
 			t.Errorf("expected error for preview.public_url %q", bad)
 		}

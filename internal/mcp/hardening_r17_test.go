@@ -13,7 +13,7 @@ import (
 
 func TestTasksUIKill_EnforcesCSRFHeaderOutsideBuiltinLogin_R17(t *testing.T) {
 	wsRoot := t.TempDir()
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestTasksUIKill_EnforcesCSRFHeaderOutsideBuiltinLogin_R17(t *testing.T) {
 	registerTasksUIRoutes(mux, Dependencies{
 		Config: cfg,
 		Tasks:  mgr,
-	}, nil)
+	}, newTestAuthorizer(t, cfg, nil))
 
 	// 1. POST /kill without X-Requested-With and without Bearer token must be rejected (403).
 	reqNoHeader := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/api/bg-123/kill", nil)

@@ -1,363 +1,370 @@
 package security
 
 import (
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
+	"context"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
-func TestClientAuthorizerRolesAndOverrides(t *testing.T) {
-	// Unique developer + multiple reviewers + read-only custom allowed_tools client
-	authz, err := NewClientAuthorizer(map[string]ClientPolicy{
-		"reviewer-a": {
-			Role:            RoleReviewer,
-			AllowedProjects: []string{"github.com/org/repo-a"},
-		},
-		"reviewer-b": {
-			Role: RoleReviewer,
-		},
-		"dev": {
-			Role:            RoleDeveloper,
-			DeniedTools:     []string{"devcontainer_control", "run_python"},
-			AllowedProjects: []string{"github.com/org"},
-		},
-		"custom-ro": {
-			AllowedTools: []string{"list_workspaces", "read_file", "run_bash"},
-			DeniedTools:  []string{"run_bash"}, // effective tool set is read-only
-		},
-	})
+func mustResolveAuthz(t *testing.T, mutate func(cfg *config.Config)) *ClientAuthorizer {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Auth.LocalDevBypass = false
+	cfg.Auth.Mode = "oauth"
+	cfg.Auth.OAuth.Provider = "builtin"
+	cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/cb"}
+	if mutate != nil {
+		mutate(cfg)
+	}
+	plan, err := config.Resolve(cfg)
 	if err != nil {
-		t.Fatalf("NewClientAuthorizer failed: %v", err)
+		t.Fatalf("config.Resolve failed: %v", err)
 	}
-
-	// Empty client_id (non-builtin OAuth / Cloudflare Access / local bypass) passes through
-	if !authz.AllowTool("", "git_workflow") {
-		t.Error("expected empty client_id to be allowed")
-	}
-	if !authz.AllowProject("", "github.com/any/repo") {
-		t.Error("expected empty client_id project check to be allowed")
-	}
-
-	// Unknown non-empty client_id fails closed
-	if authz.AllowTool("unknown-client", "list_workspaces") {
-		t.Error("expected unknown client_id to fail closed on AllowTool")
-	}
-	if authz.AllowProject("unknown-client", "github.com/org/repo-a") {
-		t.Error("expected unknown client_id to fail closed on AllowProject")
-	}
-	if !authz.HasProjectRestriction("unknown-client") {
-		t.Error("expected unknown client_id to report project restriction")
-	}
-
-	// reviewer role
-	for _, allowed := range []string{"list_workspaces", "list_dir", "read_file", "read_media", "search_code", "git_workflow", "forge_workflow", "shared_assets", "bg_task", "create_preview_link"} {
-		if !authz.AllowTool("reviewer-a", allowed) {
-			t.Errorf("expected reviewer client to allow %q", allowed)
-		}
-	}
-	for _, denied := range []string{"apply_patch", "run_bash", "run_python", "start_bg", "devcontainer_control"} {
-		if authz.AllowTool("reviewer-a", denied) {
-			t.Errorf("expected reviewer client to deny %q", denied)
-		}
-	}
-	if authz.AllowWrite("reviewer-a") {
-		t.Error("expected reviewer client to have AllowWrite=false")
-	}
-	if authz.AllowSharedSpaceWrite("reviewer-a") {
-		t.Error("expected reviewer client to have AllowSharedSpaceWrite=false")
-	}
-	if !authz.AllowProject("reviewer-a", "github.com/org/repo-a") {
-		t.Error("expected reviewer-a to access github.com/org/repo-a")
-	}
-	if authz.AllowProject("reviewer-a", "github.com/org/repo-b") {
-		t.Error("expected reviewer-a to be denied github.com/org/repo-b")
-	}
-
-	// developer role includes control-plane CLI and workspace dev tools; denied_tools still wins
-	if !authz.AllowTool("dev", "run_bash") || !authz.AllowTool("dev", "create_preview_link") || !authz.AllowTool("dev", "git_workflow") {
-		t.Error("expected developer to allow run_bash, create_preview_link, and git_workflow")
-	}
-	if authz.AllowTool("dev", "devcontainer_control") || authz.AllowTool("dev", "run_python") {
-		t.Error("expected denied_tools to override developer role for devcontainer_control and run_python")
-	}
-	if !authz.AllowProject("dev", "github.com/org/repo-b") || authz.AllowProject("dev", "github.com/other/repo") {
-		t.Error("expected developer project prefix github.com/org to match org repos only")
-	}
-
-	// custom allowed_tools + denied_tools (deny wins)
-	if !authz.AllowTool("custom-ro", "read_file") {
-		t.Error("expected custom-ro client to allow read_file")
-	}
-	if authz.AllowTool("custom-ro", "run_bash") {
-		t.Error("expected denied_tools to win over allowed_tools for run_bash")
-	}
-	if authz.AllowTool("custom-ro", "list_dir") {
-		t.Error("expected custom-ro client to deny tools not in allowed_tools")
-	}
-
-	// Single legacy-open client (no RBAC fields specified) retains full non-outbox access
-	legacyAuthz, err := NewClientAuthorizer(map[string]ClientPolicy{"legacy-open": {}})
+	authz, err := NewAuthorizerFromPlan(plan)
 	if err != nil {
-		t.Fatalf("legacy single-client NewClientAuthorizer failed: %v", err)
+		t.Fatalf("NewAuthorizerFromPlan failed: %v", err)
 	}
-	if !legacyAuthz.AllowTool("legacy-open", "git_workflow") || !legacyAuthz.AllowProject("legacy-open", "github.com/any/repo") {
-		t.Error("expected single legacy client without RBAC restrictions to retain full access")
+	return authz
+}
+
+func resolveAuthzErr(t *testing.T, mutate func(cfg *config.Config)) error {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Auth.LocalDevBypass = false
+	cfg.Auth.Mode = "oauth"
+	cfg.Auth.OAuth.Provider = "builtin"
+	cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/cb"}
+	if mutate != nil {
+		mutate(cfg)
 	}
-	if legacyAuthz.HasProjectRestriction("legacy-open") {
-		t.Error("expected client without allowed_projects not to report project restriction")
+	plan, err := config.Resolve(cfg)
+	if err != nil {
+		t.Fatalf("unexpected Stage A error: %v", err)
+	}
+	_, err = NewAuthorizerFromPlan(plan)
+	return err
+}
+
+func TestClientAuthorizer_NilAndZeroFailClosed(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		a    *ClientAuthorizer
+	}{
+		{name: "nil", a: nil},
+		{name: "zero", a: &ClientAuthorizer{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.a.TrustMode() != TrustModeUnknown {
+				t.Fatalf("expected TrustModeUnknown, got %v", tc.a.TrustMode())
+			}
+			if tc.a.AuthorizeTool(ctx, "read_file") {
+				t.Fatal("expected AuthorizeTool=false")
+			}
+			if tc.a.AuthorizeProject(ctx, "github.com/org/repo") {
+				t.Fatal("expected AuthorizeProject=false")
+			}
+			if !tc.a.HasProjectRestriction(ctx) {
+				t.Fatal("expected HasProjectRestriction=true")
+			}
+			if tc.a.MaxBGWaitTimeout(ctx) != 0 {
+				t.Fatal("expected MaxBGWaitTimeout=0")
+			}
+			if tc.a.AuthorizeSharedSpaceWrite(ctx) || tc.a.AuthorizeBuiltinWrite(ctx) || tc.a.AuthorizeSideloadWrite(ctx, "blender_run") {
+				t.Fatal("expected all write checks false")
+			}
+			if _, err := tc.a.AuthorizeTaskSubmit(ctx, TaskScope{Kind: TaskScopeProject, Project: "github.com/org/repo"}, "start_bg"); err == nil {
+				t.Fatal("expected AuthorizeTaskSubmit error")
+			}
+			if tc.a.AllowTaskScope(ctx, TaskScope{Kind: TaskScopeProject, Project: "github.com/org/repo"}) {
+				t.Fatal("expected AllowTaskScope=false")
+			}
+			if tc.a.CanKillTask(ctx, TaskScope{Kind: TaskScopeProject, Project: "github.com/org/repo"}, "start_bg") {
+				t.Fatal("expected CanKillTask=false")
+			}
+		})
 	}
 
-	// Zero write clients (all reviewers) is permitted
-	if _, err := NewClientAuthorizer(map[string]ClientPolicy{
-		"rev-1": {Role: RoleReviewer},
-		"rev-2": {Role: RoleReviewer},
-	}); err != nil {
-		t.Fatalf("expected all-reviewer configuration to succeed, got: %v", err)
+	if _, err := NewAuthorizerFromPolicyView(config.PolicyView{}); err == nil {
+		t.Fatal("expected error for zero PolicyView{}")
+	}
+	if _, err := NewAuthorizerFromPlan(nil); err == nil {
+		t.Fatal("expected error for nil RuntimePlan")
 	}
 }
 
-func TestNewClientAuthorizerValidationErrors(t *testing.T) {
+func TestClientAuthorizer_TrustModesAndDomainSplit(t *testing.T) {
+	// DeploymentWide (local_dev_bypass)
+	wide := mustResolveAuthz(t, func(cfg *config.Config) {
+		cfg.Auth.LocalDevBypass = true
+		cfg.Auth.OAuth.Builtin.Clients = nil
+	})
+	if wide.TrustMode() != TrustDeploymentWide {
+		t.Fatalf("expected TrustDeploymentWide, got %v", wide.TrustMode())
+	}
+	if !wide.AuthorizeTool(context.Background(), "run_bash") || !wide.AuthorizeBuiltinWrite(context.Background()) {
+		t.Fatal("expected TrustDeploymentWide to allow enabled built-in tools")
+	}
+
+	// MultiClient with developer + reviewer + public GET custom API + private/secret custom API
+	authz := mustResolveAuthz(t, func(cfg *config.Config) {
+		cfg.Sideload.Assets.InboxDir = t.TempDir()
+		cfg.Sideload.Assets.OutboxDir = t.TempDir()
+		cfg.Sideload.Subagent.Enabled = true
+		cfg.Sideload.Subagent.ReviewEnabled = true
+		cfg.Sideload.Subagent.DispatchEnabled = true
+		cfg.Sideload.Subagent.DockerImage = "pi:latest"
+		cfg.Sideload.Blender.Endpoint = "https://blender.example.com"
+		cfg.Sideload.CustomAPITools = []config.CustomAPIToolConfig{
+			{
+				ToolName:         "public_docs",
+				URL:              "https://docs.example.com/api",
+				Description:      "Public read-only docs",
+				Timeout:          config.Duration{Duration: 10 * time.Second},
+				MaxRequestBytes:  1024,
+				MaxResponseBytes: 4096,
+				MaxConcurrent:    2,
+				Endpoints: []config.CustomAPIEndpointConfig{{
+					Name:   "get_doc",
+					Path:   "/doc",
+					Method: "GET",
+				}},
+			},
+			{
+				ToolName:         "secret_api",
+				URL:              "https://api.example.com",
+				Description:      "Secret-bearing read-only API",
+				Timeout:          config.Duration{Duration: 10 * time.Second},
+				MaxRequestBytes:  1024,
+				MaxResponseBytes: 4096,
+				MaxConcurrent:    2,
+				Endpoints: []config.CustomAPIEndpointConfig{{
+					Name:       "get_secret",
+					Path:       "/secret",
+					Method:     "GET",
+					HeadersEnv: map[string]string{"Authorization": "SECRET_API_TOKEN"},
+				}},
+			},
+		}
+
+		dev := config.DefaultClientConfig()
+		dev.Role = RoleDeveloper
+		dev.AllowSharedSpaceWrite = true
+		dev.AllowSubagentReview = true
+		dev.AllowSubagentDispatch = true
+		dev.MaxBGWaitTimeout = config.Duration{Duration: 15 * time.Second}
+
+		rev := config.DefaultClientConfig()
+		rev.Role = RoleReviewer
+		rev.AllowSubagentReview = true
+		rev.AllowedProjects = config.AllowlistFromSlice([]string{"github.com/org/repo-a"})
+
+		mixedOnly := config.DefaultClientConfig()
+		mixedOnly.AllowedTools = config.AllowlistFromSlice([]string{"git_workflow", "forge_workflow", "bg_task"})
+
+		cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
+			"dev":        dev,
+			"rev":        rev,
+			"mixed-only": mixedOnly,
+		}
+	})
+
+	if authz.TrustMode() != TrustMultiClient {
+		t.Fatalf("expected TrustMultiClient, got %v", authz.TrustMode())
+	}
+
+	// Missing/unknown client in ctx must fail closed.
+	if authz.AuthorizeTool(context.Background(), "read_file") {
+		t.Fatal("expected missing client_id to fail closed")
+	}
+	unknownCtx := WithOAuthClientID(context.Background(), "unknown")
+	if authz.AuthorizeTool(unknownCtx, "read_file") {
+		t.Fatal("expected unknown client_id to fail closed")
+	}
+
+	devCtx := WithOAuthClientID(context.Background(), "dev")
+	revCtx := WithOAuthClientID(context.Background(), "rev")
+	mixedCtx := WithOAuthClientID(context.Background(), "mixed-only")
+
+	// Implicit sideload inheritance: dev gets public_docs, NOT secret_api, NOT blender_run.
+	if !authz.AuthorizeTool(devCtx, "public_docs") {
+		t.Fatal("expected dev to implicitly inherit public_docs")
+	}
+	if authz.AuthorizeTool(devCtx, "secret_api") {
+		t.Fatal("expected dev NOT to implicitly inherit secret_api")
+	}
+	if authz.AuthorizeTool(devCtx, "blender_run") {
+		t.Fatal("expected dev NOT to implicitly inherit blender_run")
+	}
+	if !authz.AuthorizeBuiltinWrite(devCtx) || !authz.AuthorizeSharedSpaceWrite(devCtx) {
+		t.Fatal("expected dev to have builtin write and shared space write")
+	}
+	if authz.MaxBGWaitTimeout(devCtx) != 15*time.Second {
+		t.Fatalf("expected dev MaxBGWaitTimeout=15s, got %v", authz.MaxBGWaitTimeout(devCtx))
+	}
+
+	// Reviewer gets read_file + review_code, NOT run_bash, NOT public_docs (no implicit inheritance).
+	if !authz.AuthorizeTool(revCtx, "read_file") || !authz.AuthorizeTool(revCtx, "review_code") {
+		t.Fatal("expected rev to access read_file and review_code")
+	}
+	if authz.AuthorizeTool(revCtx, "run_bash") || authz.AuthorizeTool(revCtx, "public_docs") {
+		t.Fatal("expected rev NOT to access run_bash or implicitly inherit public_docs")
+	}
+	if authz.AuthorizeBuiltinWrite(revCtx) || authz.AuthorizeSharedSpaceWrite(revCtx) {
+		t.Fatal("expected rev to have zero write capabilities")
+	}
+	if !authz.AuthorizeProject(revCtx, "github.com/org/repo-a") || authz.AuthorizeProject(revCtx, "github.com/org/repo-b") {
+		t.Fatal("expected rev project allowlist enforcement")
+	}
+
+	// AccessMixed-only client must NOT receive hasBuiltinWrite=true and must NOT implicitly inherit public_docs.
+	if !authz.AuthorizeTool(mixedCtx, "git_workflow") {
+		t.Fatal("expected mixed-only to access git_workflow")
+	}
+	if authz.AuthorizeBuiltinWrite(mixedCtx) {
+		t.Fatal("expected AccessMixed-only client to have AuthorizeBuiltinWrite=false")
+	}
+	if authz.AuthorizeTool(mixedCtx, "public_docs") {
+		t.Fatal("expected explicit allowed_tools client NOT to implicitly inherit public_docs")
+	}
+}
+
+func TestStageB_ValidationErrors(t *testing.T) {
 	cases := []struct {
-		name     string
-		policies map[string]ClientPolicy
+		name    string
+		mutate  func(cfg *config.Config)
+		wantErr string
 	}{
 		{
-			name:     "empty client_id",
-			policies: map[string]ClientPolicy{"  ": {Role: RoleReviewer}},
-		},
-		{
-			name:     "invalid role",
-			policies: map[string]ClientPolicy{"c1": {Role: "superuser"}},
-		},
-		{
-			name:     "both role and allowed_tools",
-			policies: map[string]ClientPolicy{"c1": {Role: RoleReviewer, AllowedTools: []string{"read_file"}}},
-		},
-		{
-			name:     "unknown allowed_tools",
-			policies: map[string]ClientPolicy{"c1": {AllowedTools: []string{"not_a_tool"}}},
-		},
-		{
-			name:     "unknown denied_tools",
-			policies: map[string]ClientPolicy{"c1": {DeniedTools: []string{"not_a_tool"}}},
-		},
-		{
-			name:     "invalid allowed_projects",
-			policies: map[string]ClientPolicy{"c1": {AllowedProjects: []string{"github.com/org/repo/extra"}}},
-		},
-		{
-			name:     "removed role admin rejected",
-			policies: map[string]ClientPolicy{"c1": {Role: "admin"}},
-		},
-		{
-			name:     "removed role readonly rejected",
-			policies: map[string]ClientPolicy{"c1": {Role: "readonly"}},
-		},
-		{
-			name: "two developers rejected",
-			policies: map[string]ClientPolicy{
-				"dev-1": {Role: RoleDeveloper},
-				"dev-2": {Role: RoleDeveloper},
+			name: "invalid role",
+			mutate: func(cfg *config.Config) {
+				c := config.DefaultClientConfig()
+				c.Role = "superadmin"
+				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c}
 			},
+			wantErr: "role",
 		},
 		{
-			name: "developer plus write-capable allowed_tools rejected",
-			policies: map[string]ClientPolicy{
-				"dev-1":  {Role: RoleDeveloper},
-				"custom": {AllowedTools: []string{"read_file", "run_bash"}},
+			name: "role plus explicit empty allowed_tools rejected",
+			mutate: func(cfg *config.Config) {
+				c := config.DefaultClientConfig()
+				c.Role = RoleReviewer
+				c.AllowedTools = config.DenyAllAllowlist()
+				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c}
 			},
+			wantErr: "cannot set both role",
 		},
 		{
-			name: "two legacy omitted-role clients rejected",
-			policies: map[string]ClientPolicy{
-				"c1": {},
-				"c2": {},
+			name: "sideload tool in allowed_tools rejected",
+			mutate: func(cfg *config.Config) {
+				c := config.DefaultClientConfig()
+				c.AllowedTools = config.AllowlistFromSlice([]string{"blender_run"})
+				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c}
 			},
+			wantErr: "sideload domain",
+		},
+		{
+			name: "builtin tool in sideload_allowed_tools rejected",
+			mutate: func(cfg *config.Config) {
+				c := config.DefaultClientConfig()
+				c.SideloadAllowedTools = config.AllowlistFromSlice([]string{"read_file"})
+				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c}
+			},
+			wantErr: "built-in domain",
+		},
+		{
+			name: "reviewer with write sideload tool rejected",
+			mutate: func(cfg *config.Config) {
+				c := config.DefaultClientConfig()
+				c.Role = RoleReviewer
+				c.SideloadAllowedTools = config.AllowlistFromSlice([]string{"blender_run"})
+				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c}
+			},
+			wantErr: "non-read-only sideload",
+		},
+		{
+			name: "requires bg_task without bg_task rejected",
+			mutate: func(cfg *config.Config) {
+				c := config.DefaultClientConfig()
+				c.AllowedTools = config.AllowlistFromSlice([]string{"read_file"})
+				c.SideloadAllowedTools = config.AllowlistFromSlice([]string{"blender_run"})
+				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c}
+			},
+			wantErr: "bg_task",
+		},
+		{
+			name: "two write-capable clients rejected",
+			mutate: func(cfg *config.Config) {
+				c1 := config.DefaultClientConfig()
+				c1.Role = RoleDeveloper
+				c2 := config.DefaultClientConfig()
+				c2.AllowedTools = config.AllowlistFromSlice([]string{"read_file", "bg_task"})
+				c2.SideloadAllowedTools = config.AllowlistFromSlice([]string{"blender_run"})
+				cfg.Sideload.Blender.Endpoint = "https://blender.example.com"
+				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c1, "c2": c2}
+			},
+			wantErr: "at most one write-capable client",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := NewClientAuthorizer(tc.policies); err == nil {
-				t.Fatalf("expected error for %s, got nil", tc.name)
+			err := resolveAuthzErr(t, tc.mutate)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})
 	}
 }
 
-func TestMultiAuthVerifierPropagatesBuiltinOAuthClientID(t *testing.T) {
-	cfVerifier, err := NewCFJWTVerifier(AuthOptions{
-		TeamDomain: "https://team.cloudflareaccess.com",
-		Audience:   "cf-aud",
-	})
-	if err != nil {
-		t.Fatalf("NewCFJWTVerifier: %v", err)
-	}
-
-	builtinSrv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
+func TestMultiAuthVerifier_PropagatesBuiltinOAuthClientID(t *testing.T) {
+	srv, err := NewBuiltinOAuthServer(BuiltinOAuthOptions{
 		PublicURL:     "https://mcp.example.com",
-		MCPPath:       "/mcp",
-		AdminPassword: "owner-password",
+		AdminPassword: "owner-pass",
 		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
-		Clients: []BuiltinOAuthClient{
-			{
-				ClientID:            "chatgpt-readonly",
-				ClientSecret:        "secret-ro",
-				AllowedRedirectURIs: []string{"https://chatgpt.com/connector_platform_oauth_redirect"},
-			},
-		},
+		Clients: []BuiltinOAuthClient{{
+			ClientID:            "chatgpt-readonly",
+			AllowedRedirectURIs: []string{"https://chatgpt.com/cb"},
+		}},
 		AccessTokenTTL:  time.Hour,
 		RefreshTokenTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("NewBuiltinOAuthServer: %v", err)
 	}
+	tok, err := srv.signAccessToken("chatgpt-readonly", "mcp", time.Now())
+	if err != nil {
+		t.Fatalf("issueAccessToken: %v", err)
+	}
 
-	multi, err := NewMultiAuthVerifier(cfVerifier, builtinSrv)
+	var seenClientID string
+	multi, err := NewMultiAuthVerifier(&CFJWTVerifier{}, srv)
 	if err != nil {
 		t.Fatalf("NewMultiAuthVerifier: %v", err)
 	}
-
-	codeVerifier := "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	tokenResp := mintTestBuiltinOAuthToken(t, builtinSrv, "chatgpt-readonly", "secret-ro", "https://chatgpt.com/connector_platform_oauth_redirect", codeVerifier)
-
-	var seenClientID string
-	protected := multi.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mw := multi.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenClientID = OAuthClientIDFromContext(r.Context())
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("{}"))
-	req.Header.Set("Authorization", "Bearer "+tokenResp)
+	req := httptest.NewRequest(http.MethodGet, "https://mcp.example.com/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	rec := httptest.NewRecorder()
-	protected.ServeHTTP(rec, req)
+	mw.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 from MultiAuthVerifier, got %d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 200, got %d", rec.Code)
 	}
 	if seenClientID != "chatgpt-readonly" {
-		t.Fatalf("expected OAuthClientIDFromContext=%q through MultiAuthVerifier, got %q", "chatgpt-readonly", seenClientID)
-	}
-}
-
-func mintTestBuiltinOAuthToken(t *testing.T, srv *BuiltinOAuthServer, clientID, clientSecret, redirectURI, verifier string) string {
-	t.Helper()
-	sum := sha256.Sum256([]byte(verifier))
-	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
-	q := url.Values{
-		"client_id":             {clientID},
-		"redirect_uri":          {redirectURI},
-		"response_type":         {"code"},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-		"state":                 {"st-multi"},
-	}
-	getReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
-	getRec := httptest.NewRecorder()
-	srv.AuthorizeHandler().ServeHTTP(getRec, getReq)
-	if getRec.Code != http.StatusOK {
-		t.Fatalf("GET /oauth/authorize failed: %d", getRec.Code)
-	}
-	var csrfCookie *http.Cookie
-	for _, c := range getRec.Result().Cookies() {
-		if c.Name == builtinCSRFCookieName {
-			csrfCookie = c
-			break
-		}
-	}
-	if csrfCookie == nil {
-		t.Fatal("missing CSRF cookie")
-	}
-
-	form := url.Values{
-		"client_id":             {clientID},
-		"redirect_uri":          {redirectURI},
-		"response_type":         {"code"},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-		"state":                 {"st-multi"},
-		"csrf_token":            {csrfCookie.Value},
-		"decision":              {"approve"},
-		"password":              {"owner-password"},
-	}
-	postReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
-	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	postReq.AddCookie(csrfCookie)
-	postRec := httptest.NewRecorder()
-	srv.AuthorizeHandler().ServeHTTP(postRec, postReq)
-	if postRec.Code != http.StatusFound {
-		t.Fatalf("POST /oauth/authorize failed: %d body=%s", postRec.Code, postRec.Body.String())
-	}
-	loc, err := url.Parse(postRec.Header().Get("Location"))
-	if err != nil {
-		t.Fatalf("parse redirect: %v", err)
-	}
-	code := loc.Query().Get("code")
-	if code == "" {
-		t.Fatalf("missing code in redirect %q", loc.String())
-	}
-
-	tokenForm := url.Values{
-		"grant_type":    {"authorization_code"},
-		"code":          {code},
-		"redirect_uri":  {redirectURI},
-		"client_id":     {clientID},
-		"client_secret": {clientSecret},
-		"code_verifier": {verifier},
-	}
-	tokReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokenForm.Encode()))
-	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	tokRec := httptest.NewRecorder()
-	srv.TokenHandler().ServeHTTP(tokRec, tokReq)
-	if tokRec.Code != http.StatusOK {
-		t.Fatalf("POST /oauth/token failed: %d body=%s", tokRec.Code, tokRec.Body.String())
-	}
-	var resp map[string]any
-	if err := json.Unmarshal(tokRec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode token json: %v", err)
-	}
-	tok, _ := resp["access_token"].(string)
-	if tok == "" {
-		t.Fatalf("missing access_token in response: %+v", resp)
-	}
-	return tok
-}
-
-func TestClientAuthorizerMaxBGWaitTimeout(t *testing.T) {
-	var nilAuthz *ClientAuthorizer
-	if got := nilAuthz.MaxBGWaitTimeout("client-a"); got != 0 {
-		t.Fatalf("nil authorizer MaxBGWaitTimeout = %v, want 0", got)
-	}
-
-	authz, err := NewClientAuthorizer(map[string]ClientPolicy{
-		"gemini-web": {
-			Role:             RoleDeveloper,
-			MaxBGWaitTimeout: 15 * time.Second,
-		},
-		"reviewer": {
-			Role: RoleReviewer,
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewClientAuthorizer failed: %v", err)
-	}
-
-	if got := authz.MaxBGWaitTimeout("gemini-web"); got != 15*time.Second {
-		t.Fatalf("gemini-web MaxBGWaitTimeout = %v, want 15s", got)
-	}
-	if got := authz.MaxBGWaitTimeout("reviewer"); got != 0 {
-		t.Fatalf("reviewer MaxBGWaitTimeout = %v, want 0", got)
-	}
-	if got := authz.MaxBGWaitTimeout(""); got != 0 {
-		t.Fatalf("empty client_id MaxBGWaitTimeout = %v, want 0", got)
-	}
-	if got := authz.MaxBGWaitTimeout("unknown-client"); got != 0 {
-		t.Fatalf("unknown client MaxBGWaitTimeout = %v, want 0", got)
+		t.Fatalf("expected OAuthClientIDFromContext=%q, got %q", "chatgpt-readonly", seenClientID)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -25,7 +26,7 @@ func TestPathGuardOpenAndExportRejectGitInProjectSlot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte("[core]\n"), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -57,7 +58,7 @@ func TestAssetsDepthThreeInboxAndOutboxRoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(inbox, "a", "b", "c.txt"), []byte("from-inbox"), 0o644); err != nil {
 		t.Fatalf("write inbox file: %v", err)
 	}
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -93,7 +94,7 @@ func TestGitStatus_RejectsSwapBeforeReturningStderr(t *testing.T) {
 	origPath := os.Getenv("PATH")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+origPath)
 
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -127,7 +128,7 @@ func TestListDir_SkipsGitRegularFileEvenWithHidden(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "visible.txt"), []byte("ok"), 0o644); err != nil {
 		t.Fatalf("write visible: %v", err)
 	}
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -156,7 +157,7 @@ func TestListWorkspaces_IgnoresSymlinkedHostOrOwner(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(ws, "github.com")); err != nil {
 		t.Fatalf("symlink host: %v", err)
 	}
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -227,7 +228,7 @@ func TestExportAsset_RejectsHiddenProjectSegment(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(hiddenRepo, "secret.txt"), []byte("nope"), 0o644); err != nil {
 		t.Fatalf("write secret: %v", err)
 	}
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -275,7 +276,7 @@ func TestListDirAndSearch_RegularDepNamedFilesVisibleWhileGitFileSkipped(t *test
 	if err := os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: ../.git/worktrees/w1\nNEEDLE-DEP-FILE\n"), 0o644); err != nil {
 		t.Fatalf("write .git file: %v", err)
 	}
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -331,7 +332,7 @@ func TestListDir_GitSymlinkSkipped(t *testing.T) {
 	if err := os.Symlink(filepath.Join(ws, "nonexistent"), filepath.Join(repo, ".git")); err != nil {
 		t.Fatalf("symlink .git: %v", err)
 	}
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

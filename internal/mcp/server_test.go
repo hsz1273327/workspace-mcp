@@ -43,12 +43,13 @@ func newTestDeps(t *testing.T, localDevBypass bool) Dependencies {
 	cfg.Workspace.Root = root
 	cfg.Auth.LocalDevBypass = localDevBypass
 	if !localDevBypass {
+		cfg.Auth.PublicOrigin = "https://mcp.example.com"
 		cfg.Auth.Mode = "cloudflare_access"
 		cfg.Auth.CloudflareAccess.TeamDomain = "https://example.cloudflareaccess.com"
 		cfg.Auth.CloudflareAccess.Audience = "test-aud"
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

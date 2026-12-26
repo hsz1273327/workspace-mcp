@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
 const (
@@ -40,7 +42,7 @@ type aliasCacheEntry struct {
 // organized under the canonical <host>/<owner>/<repo> directory layout.
 type PathGuard struct {
 	root            string
-	allowedProjects []string
+	allowedProjects config.StringAllowlist
 	aliasMu         sync.RWMutex
 	aliasCache      *aliasCacheEntry
 }
@@ -48,7 +50,7 @@ type PathGuard struct {
 // NewPathGuard constructs a PathGuard rooted at root, optionally restricted to allowedProjects.
 // Entries in allowedProjects may be full canonical repository IDs ("github.com/org/repo")
 // or host/group prefixes ("github.com/org", "gitea.example.com").
-func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
+func NewPathGuard(root string, allowedProjects config.StringAllowlist) (*PathGuard, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, errors.New("workspace root cannot be empty")
 	}
@@ -61,25 +63,14 @@ func NewPathGuard(root string, allowedProjects []string) (*PathGuard, error) {
 		return nil, fmt.Errorf("canonicalize root: %w", err)
 	}
 
-	var allowed []string
-	seen := make(map[string]struct{}, len(allowedProjects))
-	for _, p := range allowedProjects {
-		norm, err := NormalizeAllowedProjectEntry(p)
-		if err != nil {
-			return nil, fmt.Errorf("invalid allowed_projects entry %q: %w", p, err)
-		}
-		if norm == "" {
-			continue
-		}
-		if _, dup := seen[norm]; !dup {
-			seen[norm] = struct{}{}
-			allowed = append(allowed, norm)
-		}
+	normalized, err := normalizeAllowlistProjects(allowedProjects, "workspace.allowed_projects")
+	if err != nil {
+		return nil, err
 	}
 
 	return &PathGuard{
 		root:            resolvedRoot,
-		allowedProjects: allowed,
+		allowedProjects: normalized,
 	}, nil
 }
 
@@ -176,16 +167,20 @@ func (g *PathGuard) ProjectID(resolvedPath string) string {
 }
 
 // MatchAllowedProject reports whether a canonical "<host>/<owner>/<repo>" project ID
-// matches any normalized entry in allowed (returning true when allowed is empty).
-func MatchAllowedProject(projectID string, allowed []string) bool {
-	if len(allowed) == 0 {
-		return true
-	}
+// matches the three-state allowlist: Unrestricted permits all valid 3-segment project IDs,
+// DenyAll denies all, and Explicit permits entries matching exact or prefix segments.
+func MatchAllowedProject(projectID string, allowed config.StringAllowlist) bool {
 	norm := strings.Trim(filepath.ToSlash(strings.TrimSpace(projectID)), "/")
 	if len(strings.Split(norm, "/")) < 3 {
 		return false
 	}
-	for _, entry := range allowed {
+	if allowed.IsUnrestricted() {
+		return true
+	}
+	if !allowed.IsExplicit() {
+		return false
+	}
+	for _, entry := range allowed.Items() {
 		if norm == entry || strings.HasPrefix(norm, entry+"/") {
 			return true
 		}
@@ -235,7 +230,7 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 	}
 	trimmed := strings.TrimSpace(target)
 	if trimmed == "" || trimmed == "." {
-		if len(g.allowedProjects) > 0 {
+		if !g.allowedProjects.IsUnrestricted() {
 			return "", errors.New("path must specify an allowed <host>/<owner>/<repo> project when allowed_projects is configured")
 		}
 		return g.root, nil
@@ -268,7 +263,7 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 		return "", fmt.Errorf("path %q is inside the reserved review worktree directory", target)
 	}
 
-	if len(g.allowedProjects) > 0 {
+	if !g.allowedProjects.IsUnrestricted() {
 		if resolved == g.root {
 			return "", errors.New("workspace root cannot be targeted directly when allowed_projects is configured")
 		}

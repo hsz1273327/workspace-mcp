@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -155,7 +156,7 @@ func TestCloneRepoValidationAndAllowlist(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(root, []string{"github.com/org"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +206,7 @@ func TestCloneRepoValidationAndAllowlist(t *testing.T) {
 
 func TestCloneRepoBackgroundEnforcesAllowedProjectsBeforeStartingTask(t *testing.T) {
 	root := t.TempDir()
-	guard, err := security.NewPathGuard(root, []string{"github.com/allowed/repo"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/allowed/repo"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -279,7 +280,7 @@ func TestCloneRepoStaleLockSelfHealing(t *testing.T) {
 
 	// 2. End-to-end CloneRepoWithOptions: stale .clone.lock older than MaxBGTimeout is cleaned up
 	// so the clone proceeds past lock acquisition (reaching the existing-repo check) and cleans up the lock.
-	guard, err := security.NewPathGuard(root, []string{"github.com/org"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org"}))
 	if err != nil {
 		t.Fatal(err)
 	}

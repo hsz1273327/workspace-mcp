@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"time"
 )
 
@@ -40,11 +42,11 @@ func TestPathGuardTraversalAndCanonicalAllowlist(t *testing.T) {
 		t.Skipf("symlink creation not supported: %v", err)
 	}
 
-	if _, err := NewPathGuard(root, []string{"github.com/org/alpha/extra"}); err == nil {
+	if _, err := NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org/alpha/extra"})); err == nil {
 		t.Fatal("expected allowed_projects entry with >3 segments to be rejected")
 	}
 
-	guard, err := NewPathGuard(root, []string{"github.com/org/alpha", "gitea.example.com/team"})
+	guard, err := NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org/alpha", "gitea.example.com/team"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -481,7 +483,7 @@ func TestPathGuardWorkspaceAliasResolution(t *testing.T) {
 		t.Fatal("expected deterministic alias")
 	}
 
-	guard, err := NewPathGuard(root, []string{"github.com/hsz1273327"})
+	guard, err := NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/hsz1273327"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -714,7 +716,7 @@ func TestPathGuardRejectsReservedReviewWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := NewPathGuard(root, nil)
+	guard, err := NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

@@ -38,17 +38,18 @@ func TestApplyPatchMCPEndToEndAndRBAC(t *testing.T) {
 		Provider:  "builtin",
 		PublicURL: "https://mcp.example.com",
 		Builtin: config.BuiltinOAuthConfig{
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"reviewer-1": {
+				"reviewer-1": makeTestClientCfg(testClientPolicy{
 					Role: "reviewer",
-				},
-				"developer-a": {
+				}),
+				"developer-a": makeTestClientCfg(testClientPolicy{
 					Role:            "developer",
 					AllowedProjects: []string{"github.com/acme/repo-a"},
-				},
+				}),
 			},
 		},
 	}

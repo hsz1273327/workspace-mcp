@@ -44,9 +44,9 @@ credentials:
 		t.Fatalf("write config: %v", err)
 	}
 
-	cfg, err := Load(cfgPath)
+	cfg, err := loadConfigForTest(cfgPath)
 	if err != nil {
-		t.Fatalf("Load() failed: %v", err)
+		t.Fatalf("loadConfigForTest() failed: %v", err)
 	}
 	if cfg.Credentials.Git.UserName != "Bot User" || cfg.Credentials.Git.UserEmail != "bot@example.com" {
 		t.Fatalf("unexpected git identity: %+v", cfg.Credentials.Git)
@@ -69,9 +69,9 @@ credentials:
 	t.Setenv("WORKSPACE_MCP_GIT_USER_NAME", "Env User")
 	t.Setenv("WORKSPACE_MCP_GIT_USER_EMAIL", "env@example.com")
 	t.Setenv("WORKSPACE_MCP_GITHUB_HOST", "github.com")
-	cfg2, err := Load(cfgPath)
+	cfg2, err := loadConfigForTest(cfgPath)
 	if err != nil {
-		t.Fatalf("Load() with env overrides failed: %v", err)
+		t.Fatalf("loadConfigForTest() with env overrides failed: %v", err)
 	}
 	if cfg2.Credentials.Git.UserName != "Env User" || cfg2.Credentials.Git.UserEmail != "env@example.com" || cfg2.Credentials.GitHub.Host != "github.com" {
 		t.Fatalf("env overrides did not apply: %+v", cfg2.Credentials)

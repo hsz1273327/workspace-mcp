@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -35,7 +36,7 @@ func TestWorkspaceListReadSearchAndGitStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +170,7 @@ func TestSearchCodeIncludesHiddenAndGitignoredExcludesSkippedDirs(t *testing.T) 
 		}
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/org/search-parity"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/org/search-parity"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

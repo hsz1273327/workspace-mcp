@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	wsruntime "github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -20,7 +21,7 @@ func newR9ForgeTestManager(t *testing.T, proj string) (*Manager, string) {
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, []string{proj})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{proj}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

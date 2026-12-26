@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -22,7 +23,7 @@ func TestReadFile_PreservesLeadingBlankLinesAndStopsAtByteCap_R18(t *testing.T) 
 	if err := os.WriteFile(blankFile, []byte("\n\nhello\n\nworld\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +82,7 @@ func TestSearchCodeContext_RespectsCanceledContext_R18(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package demo\n// FINDME\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

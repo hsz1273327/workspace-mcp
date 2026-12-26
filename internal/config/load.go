@@ -6,39 +6,85 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
+// MaxConfigBytes is the hard size cap (2 MiB) enforced for both YAML and JSON config payloads.
+const MaxConfigBytes = 2 * 1024 * 1024
+
+type configLoadMeta struct {
+	explicitMaxBGWaitTimeout     bool
+	explicitDefaultBGWaitTimeout bool
+}
+
 // Load reads configuration from a YAML or JSON file (if path is non-empty),
-// applies environment variable overrides, and validates all security invariants.
-func Load(path string) (*Config, error) {
+// applies environment variable overrides, clamps omitted bg_wait defaults,
+// runs Stage A validation, and seals an immutable RuntimePlan.
+func Load(path string) (*RuntimePlan, error) {
+	if strings.TrimSpace(path) == "" {
+		return LoadBytes(nil, "yaml")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config file %q: %w", path, err)
+	}
+	if info.Size() > MaxConfigBytes {
+		return nil, fmt.Errorf("config file %q exceeds maximum size of %d bytes", path, MaxConfigBytes)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config file %q: %w", path, err)
+	}
+	format := "yaml"
+	if strings.EqualFold(filepath.Ext(path), ".json") {
+		format = "json"
+	}
+	plan, err := LoadBytes(raw, format)
+	if err != nil {
+		return nil, fmt.Errorf("parse config file %q: %w", path, err)
+	}
+	return plan, nil
+}
+
+// LoadBytes parses raw YAML or JSON configuration bytes, applies environment overrides,
+// clamps omitted bg_wait defaults, runs Stage A validation, and seals a RuntimePlan.
+func LoadBytes(raw []byte, format string) (*RuntimePlan, error) {
+	if len(raw) > MaxConfigBytes {
+		return nil, fmt.Errorf("config payload exceeds maximum size of %d bytes", MaxConfigBytes)
+	}
 	cfg := Default()
 	var meta configLoadMeta
-	if strings.TrimSpace(path) != "" {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read config file %q: %w", path, err)
+
+	if len(bytes.TrimSpace(raw)) > 0 {
+		var canonical []byte
+		var err error
+		switch strings.ToLower(strings.TrimSpace(format)) {
+		case "json":
+			canonical, meta, err = strictJSONToCanonical(raw)
+		case "", "yaml", "yml":
+			canonical, meta, err = strictYAMLToCanonical(raw)
+		default:
+			return nil, fmt.Errorf("unsupported config format %q (expected yaml or json)", format)
 		}
-		loadedMeta, err := unmarshalConfigWithMeta(path, raw, cfg)
 		if err != nil {
-			return nil, fmt.Errorf("parse config file %q: %w", path, err)
+			return nil, err
 		}
-		meta = loadedMeta
+		if err := decodeStrictJSON(canonical, cfg); err != nil {
+			return nil, err
+		}
 	}
 
-	if err := applyEnvOverrides(cfg); err != nil {
+	if err := ApplyEnv(cfg, os.LookupEnv); err != nil {
 		return nil, err
 	}
-
 	clampDerivedBGWaitDefaults(cfg, meta)
-
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-	return cfg, nil
+	return Resolve(cfg)
 }
 
 func decodeStrictJSON(raw []byte, dst any) error {
@@ -53,302 +99,389 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	return nil
 }
 
-type configLoadMeta struct {
-	explicitMaxBGWaitTimeout     bool
-	explicitDefaultBGWaitTimeout bool
-}
-
-func extractBGWaitMeta(root map[string]any) configLoadMeta {
-	var meta configLoadMeta
-	execRaw, ok := root["execution"]
-	if !ok {
-		return meta
-	}
-	execMap, ok := execRaw.(map[string]any)
-	if !ok {
-		return meta
-	}
-	_, meta.explicitMaxBGWaitTimeout = execMap["max_bg_wait_timeout"]
-	_, meta.explicitDefaultBGWaitTimeout = execMap["default_bg_wait_timeout"]
-	return meta
-}
-
-func unmarshalConfigWithMeta(path string, raw []byte, cfg *Config) (configLoadMeta, error) {
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext == ".json" {
-		if err := decodeStrictJSON(raw, cfg); err != nil {
-			return configLoadMeta{}, err
-		}
-		var rawMap map[string]any
-		if err := json.Unmarshal(raw, &rawMap); err == nil {
-			return extractBGWaitMeta(rawMap), nil
-		}
-		return configLoadMeta{}, nil
-	}
-	// Support the structured YAML subset used by config.example.yaml without external deps.
-	parsed, err := parseSimpleYAML(string(raw))
-	if err != nil {
-		return configLoadMeta{}, err
-	}
-	meta := extractBGWaitMeta(parsed)
-	jsonBytes, err := json.Marshal(parsed)
-	if err != nil {
-		return configLoadMeta{}, err
-	}
-	return meta, decodeStrictJSON(jsonBytes, cfg)
-}
-
-// parseSimpleYAML parses the indented YAML mapping/list subset used by workspace-mcp config files.
-func parseSimpleYAML(input string) (map[string]any, error) {
-	lines := strings.Split(strings.ReplaceAll(input, "\r\n", "\n"), "\n")
-	root := map[string]any{}
-
-	type frame struct {
-		indent int
-		m      map[string]any
-		list   *[]any
-		key    string
-		parent map[string]any
-	}
-	stack := []frame{{indent: -1, m: root}}
-
-	for lineNo := 0; lineNo < len(lines); lineNo++ {
-		rawLine := lines[lineNo]
-		line := stripYAMLComment(rawLine)
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if hasLeadingTab(line) {
-			return nil, fmt.Errorf("line %d: tab indentation is not supported in YAML config (use spaces)", lineNo+1)
-		}
-		indent := countLeadingSpaces(line)
-		trimmed := strings.TrimSpace(line)
-
-		isListItem := strings.HasPrefix(trimmed, "- ") || trimmed == "-"
-		for len(stack) > 1 {
-			cur := stack[len(stack)-1]
-			if indent < cur.indent {
-				stack = stack[:len(stack)-1]
-				continue
-			}
-			if indent == cur.indent {
-				// YAML allows block sequences at the same indentation level as their
-				// parent mapping key (e.g. items: followed by - a).
-				if isListItem && (cur.list != nil || (cur.parent != nil && len(cur.m) == 0)) {
-					break
-				}
-				stack = stack[:len(stack)-1]
-				continue
-			}
-			break
-		}
-		top := &stack[len(stack)-1]
-
-		if isListItem {
-			valStr := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
-			val := parseYAMLScalar(valStr)
-			if top.list == nil {
-				// Convert previously created empty placeholder map on parent into a slice.
-				if top.parent == nil || top.key == "" {
-					return nil, fmt.Errorf("line %d: unexpected list item", lineNo+1)
-				}
-				s := []any{val}
-				top.parent[top.key] = s
-				top.list = &s
-				top.m = nil
-			} else {
-				*top.list = append(*top.list, val)
-				top.parent[top.key] = *top.list
-			}
-			continue
-		}
-
-		key, valPart, ok := splitYAMLKeyValue(trimmed)
-		if !ok || key == "" {
-			return nil, fmt.Errorf("line %d: expected key: value", lineNo+1)
-		}
-
-		if top.m == nil {
-			return nil, fmt.Errorf("line %d: cannot add key %q inside list", lineNo+1, key)
-		}
-
-		switch valPart {
-		case "|", "|-":
-			blockVal, nextIdx := parseYAMLLiteralBlock(lines, lineNo+1, indent, valPart == "|")
-			top.m[key] = blockVal
-			lineNo = nextIdx - 1
-		case "":
-			child := map[string]any{}
-			top.m[key] = child
-			stack = append(stack, frame{indent: indent, m: child, key: key, parent: top.m})
-		default:
-			top.m[key] = parseYAMLScalar(valPart)
-		}
-	}
-
-	return root, nil
-}
-
-func splitYAMLKeyValue(trimmed string) (string, string, bool) {
-	if len(trimmed) == 0 {
-		return "", "", false
-	}
-	if trimmed[0] == '"' || trimmed[0] == '\'' {
-		quote := trimmed[0]
-		end := -1
-		for i := 1; i < len(trimmed); i++ {
-			if quote == '"' && trimmed[i] == '\\' && i+1 < len(trimmed) {
-				i++
-				continue
-			}
-			if trimmed[i] == quote {
-				end = i
-				break
-			}
-		}
-		if end <= 0 {
-			return "", "", false
-		}
-		rest := strings.TrimSpace(trimmed[end+1:])
-		if !strings.HasPrefix(rest, ":") {
-			return "", "", false
-		}
-		rawKey := trimmed[:end+1]
-		key := trimmed[1:end]
-		if quote == '"' {
-			if unq, err := strconv.Unquote(rawKey); err == nil {
-				key = unq
-			}
-		}
-		return strings.TrimSpace(key), strings.TrimSpace(rest[1:]), true
-	}
-	// Prefer ':' at end of line or followed by whitespace (supports unquoted host:port: keys).
-	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] == ':' && (i+1 == len(trimmed) || trimmed[i+1] == ' ' || trimmed[i+1] == '\t') {
-			return strings.TrimSpace(trimmed[:i]), strings.TrimSpace(trimmed[i+1:]), i > 0
-		}
-	}
-	colonIdx := strings.IndexByte(trimmed, ':')
-	if colonIdx <= 0 {
-		return "", "", false
-	}
-	return strings.TrimSpace(trimmed[:colonIdx]), strings.TrimSpace(trimmed[colonIdx+1:]), true
-}
-
-func parseYAMLLiteralBlock(lines []string, startIdx, parentIndent int, keepTrailingNewline bool) (string, int) {
-	blockIndent := -1
-	var collected []string
-	i := startIdx
-	for ; i < len(lines); i++ {
-		raw := strings.TrimSuffix(lines[i], "\r")
-		if strings.TrimSpace(raw) == "" {
-			collected = append(collected, "")
-			continue
-		}
-		ind := countLeadingSpaces(raw)
-		if ind <= parentIndent {
-			break
-		}
-		if blockIndent < 0 {
-			blockIndent = ind
-		}
-		strip := blockIndent
-		if ind < strip {
-			strip = ind
-		}
-		collected = append(collected, raw[strip:])
-	}
-	for len(collected) > 0 && collected[len(collected)-1] == "" {
-		collected = collected[:len(collected)-1]
-	}
-	if len(collected) == 0 {
-		return "", i
-	}
-	out := strings.Join(collected, "\n")
-	if keepTrailingNewline {
-		out += "\n"
-	}
-	return out, i
-}
-
-func stripYAMLComment(line string) string {
-	inSingle := false
-	inDouble := false
-	for i := 0; i < len(line); i++ {
-		if inDouble && line[i] == '\\' && i+1 < len(line) {
-			i++
-			continue
-		}
-		switch line[i] {
-		case '\'':
-			if !inDouble {
-				if inSingle && i+1 < len(line) && line[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingle = !inSingle
-			}
-		case '"':
-			if !inSingle {
-				inDouble = !inDouble
-			}
-		case '#':
-			//Why: Per YAML 1.2 §6.6, '#' starts a comment only at line start or when
-			// preceded by whitespace; '#' inside an unquoted scalar (e.g. URL fragment) is literal.
-			if !inSingle && !inDouble && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
-				return line[:i]
-			}
-		}
-	}
-	return line
-}
-
-func hasLeadingTab(s string) bool {
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case ' ':
-			continue
-		case '\t':
-			return true
-		default:
-			return false
-		}
-	}
-	return false
-}
-
-func countLeadingSpaces(s string) int {
-	n := 0
-	for n < len(s) && s[n] == ' ' {
-		n++
-	}
-	return n
-}
-
-func parseYAMLScalar(s string) any {
-	switch s {
-	case "[]":
-		return []any{}
-	case "{}":
-		return map[string]any{}
-	case "true":
-		return true
-	case "false":
+// isSchemaSubtreePath reports whether path points at one of the four JSON Schema
+// subtrees exempted from ASCII-only key and non-null value restrictions:
+// sideload.custom_api_tools[].endpoints[].{path_schema,query_schema,body_schema,response_schema}.
+func isSchemaSubtreePath(path []string) bool {
+	if len(path) < 6 {
 		return false
-	case "null", "~":
+	}
+	if path[0] != "sideload" || path[1] != "custom_api_tools" || path[2] != "[]" ||
+		path[3] != "endpoints" || path[4] != "[]" {
+		return false
+	}
+	switch path[5] {
+	case "path_schema", "query_schema", "body_schema", "response_schema":
+		return true
+	default:
+		return false
+	}
+}
+
+func checkRootLegacyKey(key string) error {
+	switch strings.ToLower(key) {
+	case "assets":
+		return errors.New(`top-level "assets" has moved to "sideload.assets" in v0.6.0; migrate your config file (WORKSPACE_MCP_ASSETS_* environment variables remain supported)`)
+	case "subagent":
+		return errors.New(`top-level "subagent" has moved to "sideload.subagent" in v0.6.0; migrate your config file (WORKSPACE_MCP_SUBAGENT_* environment variables remain supported)`)
+	default:
 		return nil
 	}
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		if unq, err := strconv.Unquote(s); err == nil {
-			return unq
+}
+
+func validateStructuredKeyASCII(key string) error {
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c < 0x20 || c >= 0x7f {
+			return fmt.Errorf("config key %q must contain only printable ASCII characters", key)
 		}
-		return s[1 : len(s)-1]
 	}
-	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
-		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
+	return nil
+}
+
+func strictYAMLToCanonical(raw []byte) ([]byte, configLoadMeta, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return []byte("{}"), configLoadMeta{}, nil
+		}
+		return nil, configLoadMeta{}, err
 	}
-	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return iv
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, configLoadMeta{}, errors.New("multi-document YAML or trailing content is not supported")
 	}
-	return s
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return []byte("{}"), configLoadMeta{}, nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil, configLoadMeta{}, errors.New("config root must be a YAML mapping")
+	}
+	var meta configLoadMeta
+	var buf bytes.Buffer
+	if err := emitYAMLNodeJSON(&buf, root, nil, false, &meta); err != nil {
+		return nil, configLoadMeta{}, err
+	}
+	return buf.Bytes(), meta, nil
+}
+
+func emitYAMLNodeJSON(buf *bytes.Buffer, node *yaml.Node, path []string, inSchema bool, meta *configLoadMeta) error {
+	if node == nil {
+		return errors.New("unexpected nil YAML node")
+	}
+	if node.Anchor != "" {
+		return fmt.Errorf("YAML anchor %q is not permitted in config", node.Anchor)
+	}
+	if node.Kind == yaml.AliasNode {
+		return errors.New("YAML aliases are not permitted in config")
+	}
+	if !isAllowedYAMLTag(node.Tag) {
+		return fmt.Errorf("YAML tag %q is not permitted in config", node.Tag)
+	}
+
+	switch node.Kind {
+	case yaml.MappingNode:
+		return emitYAMLMappingJSON(buf, node, path, inSchema, meta)
+	case yaml.SequenceNode:
+		return emitYAMLSequenceJSON(buf, node, path, inSchema, meta)
+	case yaml.ScalarNode:
+		return emitYAMLScalarJSON(buf, node, inSchema)
+	default:
+		return fmt.Errorf("unsupported YAML node kind %d", node.Kind)
+	}
+}
+
+func isAllowedYAMLTag(tag string) bool {
+	switch tag {
+	case "", "!!map", "!!seq", "!!str", "!!int", "!!float", "!!bool", "!!null":
+		return true
+	default:
+		return false
+	}
+}
+
+func emitYAMLMappingJSON(buf *bytes.Buffer, node *yaml.Node, path []string, inSchema bool, meta *configLoadMeta) error {
+	if len(node.Content)%2 != 0 {
+		return errors.New("malformed YAML mapping")
+	}
+	seen := make(map[string]struct{}, len(node.Content)/2)
+	buf.WriteByte('{')
+	for i := 0; i < len(node.Content); i += 2 {
+		kNode := node.Content[i]
+		vNode := node.Content[i+1]
+		if kNode.Anchor != "" || kNode.Kind == yaml.AliasNode {
+			return errors.New("YAML anchors and aliases are not permitted in mapping keys")
+		}
+		if kNode.Tag == "!!merge" || (kNode.Value == "<<" && kNode.Tag != "!!str") {
+			return errors.New("YAML merge keys (<<) are not permitted in config")
+		}
+		if kNode.Kind != yaml.ScalarNode || kNode.Tag != "!!str" {
+			return fmt.Errorf("non-string mapping key %q (tag %q) is not permitted", kNode.Value, kNode.Tag)
+		}
+		key := kNode.Value
+		if len(path) == 0 {
+			if err := checkRootLegacyKey(key); err != nil {
+				return err
+			}
+		}
+		if !inSchema {
+			if err := validateStructuredKeyASCII(key); err != nil {
+				return err
+			}
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate key %q in config", key)
+		}
+		seen[key] = struct{}{}
+
+		childPath := append(path, key)
+		if len(childPath) == 2 && childPath[0] == "execution" {
+			switch key {
+			case "max_bg_wait_timeout":
+				meta.explicitMaxBGWaitTimeout = true
+			case "default_bg_wait_timeout":
+				meta.explicitDefaultBGWaitTimeout = true
+			}
+		}
+		childInSchema := inSchema || isSchemaSubtreePath(childPath)
+
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		kb, err := json.Marshal(key)
+		if err != nil {
+			return err
+		}
+		buf.Write(kb)
+		buf.WriteByte(':')
+		if err := emitYAMLNodeJSON(buf, vNode, childPath, childInSchema, meta); err != nil {
+			return err
+		}
+	}
+	buf.WriteByte('}')
+	return nil
+}
+
+func emitYAMLSequenceJSON(buf *bytes.Buffer, node *yaml.Node, path []string, inSchema bool, meta *configLoadMeta) error {
+	buf.WriteByte('[')
+	childPath := append(path, "[]")
+	for i, elem := range node.Content {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		if err := emitYAMLNodeJSON(buf, elem, childPath, inSchema, meta); err != nil {
+			return err
+		}
+	}
+	buf.WriteByte(']')
+	return nil
+}
+
+func emitYAMLScalarJSON(buf *bytes.Buffer, node *yaml.Node, inSchema bool) error {
+	switch node.Tag {
+	case "!!null":
+		if !inSchema {
+			return errors.New("explicit null values are not permitted outside JSON Schema fields")
+		}
+		buf.WriteString("null")
+		return nil
+	case "!!bool":
+		switch strings.ToLower(node.Value) {
+		case "true":
+			buf.WriteString("true")
+		case "false":
+			buf.WriteString("false")
+		default:
+			return fmt.Errorf("invalid boolean scalar %q", node.Value)
+		}
+		return nil
+	case "!!int":
+		//Why: Parse with big.Int rather than float64 so large 64-bit/arbitrary-precision
+		// integers in JSON Schema subtrees preserve exact digits without precision loss.
+		cleaned := strings.ReplaceAll(node.Value, "_", "")
+		var bi big.Int
+		if _, ok := bi.SetString(cleaned, 0); !ok {
+			return fmt.Errorf("invalid integer scalar %q", node.Value)
+		}
+		buf.WriteString(bi.String())
+		return nil
+	case "!!float":
+		cleaned := strings.ReplaceAll(node.Value, "_", "")
+		low := strings.ToLower(cleaned)
+		if strings.Contains(low, "inf") || strings.Contains(low, "nan") {
+			return fmt.Errorf("non-finite float scalar %q is not permitted", node.Value)
+		}
+		if _, err := strconv.ParseFloat(cleaned, 64); err != nil {
+			return fmt.Errorf("invalid float scalar %q", node.Value)
+		}
+		// Strip leading '+' which is valid YAML but invalid JSON.
+		cleaned = strings.TrimPrefix(cleaned, "+")
+		if strings.HasPrefix(cleaned, ".") {
+			cleaned = "0" + cleaned
+		} else if strings.HasPrefix(cleaned, "-.") {
+			cleaned = "-0" + cleaned[1:]
+		}
+		buf.WriteString(cleaned)
+		return nil
+	case "!!str", "":
+		sb, err := json.Marshal(node.Value)
+		if err != nil {
+			return err
+		}
+		buf.Write(sb)
+		return nil
+	default:
+		return fmt.Errorf("unsupported scalar tag %q", node.Tag)
+	}
+}
+
+func strictJSONToCanonical(raw []byte) ([]byte, configLoadMeta, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, configLoadMeta{}, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, configLoadMeta{}, errors.New("config root must be a JSON object")
+	}
+	var meta configLoadMeta
+	var buf bytes.Buffer
+	if err := emitJSONObject(&buf, dec, nil, false, &meta); err != nil {
+		return nil, configLoadMeta{}, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, configLoadMeta{}, errors.New("unexpected trailing data in JSON config")
+	}
+	return buf.Bytes(), meta, nil
+}
+
+func emitJSONObject(buf *bytes.Buffer, dec *json.Decoder, path []string, inSchema bool, meta *configLoadMeta) error {
+	buf.WriteByte('{')
+	seen := make(map[string]struct{})
+	first := true
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return fmt.Errorf("expected string key in JSON object, got %T", tok)
+		}
+		if len(path) == 0 {
+			if err := checkRootLegacyKey(key); err != nil {
+				return err
+			}
+		}
+		if !inSchema {
+			if err := validateStructuredKeyASCII(key); err != nil {
+				return err
+			}
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate key %q in JSON config", key)
+		}
+		seen[key] = struct{}{}
+
+		childPath := append(path, key)
+		if len(childPath) == 2 && childPath[0] == "execution" {
+			switch key {
+			case "max_bg_wait_timeout":
+				meta.explicitMaxBGWaitTimeout = true
+			case "default_bg_wait_timeout":
+				meta.explicitDefaultBGWaitTimeout = true
+			}
+		}
+		childInSchema := inSchema || isSchemaSubtreePath(childPath)
+
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		kb, err := json.Marshal(key)
+		if err != nil {
+			return err
+		}
+		buf.Write(kb)
+		buf.WriteByte(':')
+		if err := emitJSONValue(buf, dec, childPath, childInSchema, meta); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return errors.New("expected '}' closing JSON object")
+	}
+	buf.WriteByte('}')
+	return nil
+}
+
+func emitJSONValue(buf *bytes.Buffer, dec *json.Decoder, path []string, inSchema bool, meta *configLoadMeta) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch v := tok.(type) {
+	case json.Delim:
+		switch v {
+		case '{':
+			return emitJSONObject(buf, dec, path, inSchema, meta)
+		case '[':
+			buf.WriteByte('[')
+			childPath := append(path, "[]")
+			first := true
+			for dec.More() {
+				if !first {
+					buf.WriteByte(',')
+				}
+				first = false
+				if err := emitJSONValue(buf, dec, childPath, inSchema, meta); err != nil {
+					return err
+				}
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if d, ok := endTok.(json.Delim); !ok || d != ']' {
+				return errors.New("expected ']' closing JSON array")
+			}
+			buf.WriteByte(']')
+			return nil
+		default:
+			return fmt.Errorf("unexpected JSON delimiter %q", v)
+		}
+	case nil:
+		if !inSchema {
+			return errors.New("explicit null values are not permitted outside JSON Schema fields")
+		}
+		buf.WriteString("null")
+		return nil
+	case json.Number:
+		buf.WriteString(v.String())
+		return nil
+	case bool:
+		if v {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return nil
+	case string:
+		sb, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		buf.Write(sb)
+		return nil
+	default:
+		return fmt.Errorf("unsupported JSON token %T", tok)
+	}
 }

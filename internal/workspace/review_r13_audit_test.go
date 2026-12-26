@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -18,7 +19,7 @@ func TestReadFileContext_StartLineBeyondEOFClampsEndLineToZero(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("a\nb\nc\nd\ne\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(root, []string{"github.com/o/r"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/o/r"}))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -73,14 +73,15 @@ func TestToolAuditLoggingStatusesAndRedaction(t *testing.T) {
 		Provider:  "builtin",
 		PublicURL: "https://mcp.example.com",
 		Builtin: config.BuiltinOAuthConfig{
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"reader-a": {
+				"reader-a": makeTestClientCfg(testClientPolicy{
 					Role:            "reviewer",
 					AllowedProjects: []string{"github.com/org/repo-a"},
-				},
+				}),
 			},
 		},
 	}

@@ -101,7 +101,7 @@ func TestValidateGitRemotesForProjectRejectsTamperedRemote(t *testing.T) {
 	run("init")
 	run("remote", "add", "origin", "https://github.com/org/other-private-repo.git")
 
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestWorkflowPRCreateEnforcesGateOnExplicitHead(t *testing.T) {
 	run("add", "README.md")
 	run("commit", "-m", "docs: init")
 
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

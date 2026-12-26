@@ -237,7 +237,7 @@ func TestControlCredentialsNotLeakedToRunBashOrRunPython(t *testing.T) {
 		t.Fatalf("NewControlCredentials failed: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -449,7 +449,7 @@ func TestCloneRepoHostPolicyFromCredentials(t *testing.T) {
 	}
 	defer cc.Close()
 
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

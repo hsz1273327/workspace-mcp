@@ -274,7 +274,7 @@ func (st *dispatchRunState) prepareCommand(taskCtx context.Context, deps Depende
 }
 
 func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	if deps.Subagent == nil || deps.Config == nil || !deps.Config.Subagent.DispatchEnabled {
+	if deps.Subagent == nil || deps.Config == nil || !deps.Config.Sideload.Subagent.DispatchEnabled {
 		return
 	}
 

@@ -137,9 +137,9 @@ cp config.example.yaml config.yaml
 
 4. **可选：为工作区全部仓库侧载共享只读空间（4 种标准接入范式）**：
    - **MCP 工具按协议能力自动启用（统一通过 `shared_assets` 暴露）**：
-     - 未配置 `assets.inbox_dir` 与 `assets.outbox_dir`：不暴露 `shared_assets`（零上下文负担）。
-     - 仅配置 `assets.inbox_dir`、**留空 `assets.sync_url`**（适用于 NFS/SMB 原生卷、Syncthing/本地直挂等实时或直通挂载）：注册 `shared_assets` 并仅启用 `list` 与 `import` 动作，**不启用 `sync`**。
-     - 同时配置 `assets.inbox_dir` 与 `assets.sync_url`（适用于 `rclone-sync` 侧载的网盘 / S3 / WebDAV 等需要按需触发同步的协议）：`shared_assets` 启用 `list`、`import` 与 `sync`（`target="inbox"`）。
+     - 未配置 `sideload.assets.inbox_dir` 与 `sideload.assets.outbox_dir`：不暴露 `shared_assets`（零上下文负担）。
+     - 仅配置 `sideload.assets.inbox_dir`、**留空 `sideload.assets.sync_url`**（适用于 NFS/SMB 原生卷、Syncthing/本地直挂等实时或直通挂载）：注册 `shared_assets` 并仅启用 `list` 与 `import` 动作，**不启用 `sync`**。
+     - 同时配置 `sideload.assets.inbox_dir` 与 `sideload.assets.sync_url`（适用于 `rclone-sync` 侧载的网盘 / S3 / WebDAV 等需要按需触发同步的协议）：`shared_assets` 启用 `list`、`import` 与 `sync`（`target="inbox"`）。
    - **统一挂载边界**：无论底层接什么存储，`workspace-mcp` 始终只挂载只读共享卷（取消注释 `- workspace_mcp_inbox:/assets-inbox:ro`，或直接 `:ro` bind mount 宿主机同步目录），不持有任何外部云盘/S3 凭据。
    - **四大主流接入范式速查**：
 
@@ -157,21 +157,22 @@ cp config.example.yaml config.yaml
         - *WebDAV / Nextcloud / 坚果云 / OpenList·Alist（免 `rclone.conf`）*：在 `.env` 与 `docker-compose.example.yml` 的 `rclone-sync.environment` 中取消注释 `RCLONE_CONFIG_WEBDAVINBOX_*` 变量（`TYPE=webdav`、`URL`、`VENDOR`、`USER`、`PASS`；注意 `rclone` 要求 `PASS` 使用 `rclone obscure <明文密码>` 混淆）。
      2. 在 `.env` 中设置强密码 `WORKSPACE_MCP_ASSETS_SYNC_PASSWORD`（启用 `--profile assets-sync` 时必填，未设置则 Sidecar 启动即 fail-fast 退出）。
      3. 在 `docker-compose.example.yml` 的 `workspace-mcp.volumes` 中取消注释 `- workspace_mcp_inbox:/assets-inbox:ro`。
-     4. 在 `config.yaml` 中启用 `assets` 段（按所用范式替换 `sync_payload` 中的 `srcFs`）：
+     4. 在 `config.yaml` 中启用 `sideload.assets` 段（按所用范式替换 `sync_payload` 中的 `srcFs`）：
         ```yaml
-        assets:
-          inbox_dir: "/assets-inbox"
-          sync_url: "http://rclone-sync:5572/sync/copy"
-          # 可选：显式指定状态查询地址；留空时若 sync_url 以 /sync/copy 或 /sync/sync 结尾会自动推导 /job/status
-          sync_status_url: ""
-          # 推荐启用 "_async": true 避免同步大图/音视频等大文件时触发 MCP RPC 超时：
-          # OAuth 网盘示例: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox","_async":true}'
-          # S3/MinIO 示例: '{"srcFs":"s3inbox:my-bucket/inbox","dstFs":"/assets-inbox","_async":true}'
-          # WebDAV 示例:   '{"srcFs":"webdavinbox:/inbox","dstFs":"/assets-inbox","_async":true}'
-          sync_payload: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox","_async":true}'
-          sync_basic_auth_user: "syncbot"
-          sync_basic_auth_password_env: "WORKSPACE_MCP_ASSETS_SYNC_PASSWORD"
-          sync_timeout: "30s"
+        sideload:
+          assets:
+            inbox_dir: "/assets-inbox"
+            sync_url: "http://rclone-sync:5572/sync/copy"
+            # 可选：显式指定状态查询地址；留空时若 sync_url 以 /sync/copy 或 /sync/sync 结尾会自动推导 /job/status
+            sync_status_url: ""
+            # 推荐启用 "_async": true 避免同步大图/音视频等大文件时触发 MCP RPC 超时：
+            # OAuth 网盘示例: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox","_async":true}'
+            # S3/MinIO 示例: '{"srcFs":"s3inbox:my-bucket/inbox","dstFs":"/assets-inbox","_async":true}'
+            # WebDAV 示例:   '{"srcFs":"webdavinbox:/inbox","dstFs":"/assets-inbox","_async":true}'
+            sync_payload: '{"srcFs":"gdrive:workspace-mcp-inbox","dstFs":"/assets-inbox","_async":true}'
+            sync_basic_auth_user: "syncbot"
+            sync_basic_auth_password_env: "WORKSPACE_MCP_ASSETS_SYNC_PASSWORD"
+            sync_timeout: "30s"
         # 大资源异步同步标准调用顺序：
         # shared_assets(action="sync") -> 拿到 job_id -> shared_assets(action="sync", job_id=...) 确认 finished: true (且无 error) -> shared_assets(action="list") -> shared_assets(action="import")
         ```
@@ -180,13 +181,14 @@ cp config.example.yaml config.yaml
      1. 无需 `--profile assets-sync`：在 `docker-compose.example.yml` 底部将 `workspace_mcp_inbox` 声明为 Docker 原生 `driver: local` 的 `nfs` 或 `cifs` 卷（参见文件内注释），或直接将宿主机 Syncthing/共享目录以 `- /srv/shared-inbox:/assets-inbox:ro` 挂载给 `workspace-mcp`。
      2. 在 `config.yaml` 中仅配置 `inbox_dir` 并保持 `sync_url: ""`（`shared_assets` 将自动仅启用 `list` 与 `import`，不启用 `sync`）：
         ```yaml
-        assets:
-          inbox_dir: "/assets-inbox"
-          sync_url: ""
+        sideload:
+          assets:
+            inbox_dir: "/assets-inbox"
+            sync_url: ""
         ```
    - **可选：启用受控共享发件箱（`outbox_dir`，跨仓库产物中转 + 可选云端回传）**：
-     - **物理隔离 + 统一读视图**：`assets.inbox_dir` 继续保持只读挂载（`:ro`）防止 LLM 误改人类素材，另行挂载独立可写卷 `workspace_mcp_outbox:/assets-outbox:rw` 供 `shared_assets(action="export")` 原子写入。开启 `assets.outbox_dir` 后，`shared_assets(action="list")` 会自动合并展示只读收件箱与虚拟前缀 `outbox/<path>`，`shared_assets(action="import")` 亦直接识别 `outbox/<path>`——仓库 A 导出后仓库 B 可本地零往返直接拉取，无需等待云端同步。
-     - **单容器复用 `rclone-sync`（防双向冲突）**：同一个 `rclone-sync` 容器将 `workspace_mcp_inbox:/assets-inbox`（云端 → 本地拉取）与 `workspace_mcp_outbox:/assets-outbox:ro`（本地 → 云端推送）分目录挂载。仅当同时配置 `assets.outbox_dir` 与 `assets.outbox_sync_url` 时才启用 `shared_assets(action="sync", target="outbox")`（认证与 `status_url` 留空时自动复用 `sync_*` 配置）。
+     - **物理隔离 + 统一读视图**：`sideload.assets.inbox_dir` 继续保持只读挂载（`:ro`）防止 LLM 误改人类素材，另行挂载独立可写卷 `workspace_mcp_outbox:/assets-outbox:rw` 供 `shared_assets(action="export")` 原子写入。开启 `sideload.assets.outbox_dir` 后，`shared_assets(action="list")` 会自动合并展示只读收件箱与虚拟前缀 `outbox/<path>`，`shared_assets(action="import")` 亦直接识别 `outbox/<path>`——仓库 A 导出后仓库 B 可本地零往返直接拉取，无需等待云端同步。
+     - **单容器复用 `rclone-sync`（防双向冲突）**：同一个 `rclone-sync` 容器将 `workspace_mcp_inbox:/assets-inbox`（云端 → 本地拉取）与 `workspace_mcp_outbox:/assets-outbox:ro`（本地 → 云端推送）分目录挂载。仅当同时配置 `sideload.assets.outbox_dir` 与 `sideload.assets.outbox_sync_url` 时才启用 `shared_assets(action="sync", target="outbox")`（认证与 `status_url` 留空时自动复用 `sync_*` 配置）。
      - **按客户端 RBAC 默认拒绝**：在 `auth.oauth.builtin.clients` 多客户端模式下，`shared_assets(action="export")` 与 `shared_assets(action="sync", target="outbox")` 对所有客户端（含 `developer` 角色）**默认拒绝**；必须为指定客户端显式开启 `allow_shared_space_write: true`（不可与 `role: "reviewer"` 组合，且 `denied_tools` 优先级最高）。
 
 ### 4.3 启动服务
@@ -273,7 +275,7 @@ auth:
       #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
       #     role: "reviewer"               # 只读审阅（可多端并存）；tools/list 动态隐藏写工具，tools/call 强制 fail-closed 拦截
       #     denied_tools: ["shared_assets"]   # 显式黑名单始终优先
-      #     allowed_projects:              # 与全局 workspace.allowed_projects 取交集
+      #     allowed_projects:              # 与全局 workspace.allowed_projects 取交集（省略表示不限；显式 [] 表示全拒绝）
       #       - "github.com/your-org/public-repo"
       access_token_ttl: "1h"
       refresh_token_ttl: "720h"
@@ -420,19 +422,19 @@ WantedBy=multi-user.target
 - **DevContainer `/tmp` 无侵入提取**：Agent 可在容器内把调试产物直接写到 `/tmp/demo.mp3`，无需修改 `.devcontainer/devcontainer.json` 或新增任何挂载点；需要给用户试听/评审时调用 `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` 即可按需拉取并签发短期 HTTPS 预览链接。
 ### 可插拔外挂子代理（`pi`：`review_code`、`dispatch_subagent` 与可选 `POST /v1/review`）
 
-`workspace-mcp` 支持在不污染基础镜像的前提下外挂 [`pi`](https://github.com/earendil-works/pi) 编码/审查子代理（默认关闭，`subagent.enabled: false` 时不注册相关工具且零额外开销）：
+`workspace-mcp` 支持在不污染基础镜像的前提下外挂 [`pi`](https://github.com/earendil-works/pi) 编码/审查子代理（默认关闭，`sideload.subagent.enabled: false` 时不注册相关工具且零额外开销）：
 
-- **两种运行模式（`subagent.runtime`）**：
-  - `runtime: "docker"`（容器化推荐）：由 `workspace-mcp` 按需在现有 `dind` Sidecar 中拉起加固容器（`review` 使用一次性 `--read-only` 单仓只读容器，`dispatch` 按仓库隔离容器并以 `subagent.container.name_prefix` 命名），关闭或空闲时自动清理。
+- **两种运行模式（`sideload.subagent.runtime`）**：
+  - `runtime: "docker"`（容器化推荐）：由 `workspace-mcp` 按需在现有 `dind` Sidecar 中拉起加固容器（`review` 使用一次性 `--read-only` 单仓只读容器，`dispatch` 按仓库隔离容器并以 `sideload.subagent.container.name_prefix` 命名），关闭或空闲时自动清理。
   - `runtime: "direct"`（宿主机原生部署）：直接调用宿主机已安装的 `pi` 可执行文件（`binary: "pi"`）。在 Linux 宿主机上会强制套用 fail-closed 的 Linux Landlock 文件系统沙箱（`review` 为目标仓只读，`dispatch` 仅放行目标仓或角色白名单路径，并隔离临时 `HOME`）；但在非 Linux 宿主机上无内核级 Landlock 约束，且进程环境仍持有已配置的 LLM API Key，生产或多客户端部署仍推荐使用 `runtime: "docker"`。
 - **凭据与隔离边界**：
-  - 仅通过 `subagent.api_key_envs`（如 `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`）向子代理注入目标模型 API Key，并强制剥离 `GH_TOKEN`/`GITEA_TOKEN` 等控制面 Forge 凭据；所有 Prompt 经 `stdin` 传递，避免进程命令行泄漏。
+  - 仅通过 `sideload.subagent.api_key_envs`（如 `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`）向子代理注入目标模型 API Key，并强制剥离 `GH_TOKEN`/`GITEA_TOKEN` 等控制面 Forge 凭据；所有 Prompt 经 `stdin` 传递，避免进程命令行泄漏。
   - 多客户端 RBAC 下 `review_code` 与 `dispatch_subagent` **默认拒绝**，需按客户端分别显式开启 `allow_subagent_review: true`（只读）与 `allow_subagent_dispatch: true`（写入型，计入单实例写者上限，不可与 `reviewer` 角色组合）。
 - **代码审查（MCP `review_code` 纯异步 + 可选 HTTP `POST /v1/review` 同步）**：
   - 支持 `diff`（差异审查，默认）、`full`（全量/子树审计）、`security`（可利用安全漏洞专项审计，自动抑制非安全风格 Nit）与 `arch`（架构与权衡审查）四种模式（`security`/`arch` 传入 `base_ref` 时按 diff 审查，省略时按仓库/路径清单审计），并支持可选 `exclude_paths`（同时过滤 git 清单/diff 采集与 Prompt 抑制）、`exclude_categories`、`min_severity`（`nit`/`medium`/`blocker`）与 `serial_modules`（面向 `full`/`diff`/`security`/`arch` 的模块目录串行分片，按分片应用 `timeout_sec` 并统一汇总报告与通知）；自动在 `<workspace.root>/.workspace-mcp-review/` 下创建只读 detached git worktree（冷启动 CI 自动克隆白名单仓库），结束后自动清理。
   - `config.example.yaml` 已预填 `review_prompt` 与 `full_review_prompt` 默认模板，用于自定义 `diff`/`full` 模式（可直接在 YAML 中微调或通过 `review_prompt_file` / `full_review_prompt_file` 外挂文件覆盖）；`security` 与 `arch` 模式使用内置专用 Prompt 模板（不受 `review_prompt`/`full_review_prompt` 覆盖）。
-  - `diff` 模式默认自动注入 `--name-status`/`--stat` 摘要及有界 unified diff 补丁（`subagent.review_max_diff_bytes`，默认 `65536` = 64 KiB、`0` 使用默认值、上限 `524288` = 512 KiB，可通过 `WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES` 覆盖），超出时安全截断并提示模型按需 `read`/`grep`。
-  - 如需在 GitHub/Gitea Actions 中调用，可显式开启 `subagent.review_http.enabled: true` 并配置独立环境变量 `subagent.review_http.bearer_token_env`（如 `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`），仅暴露 `POST /v1/review`（绝不暴露 HTTP 任务派发接口）。
+  - `diff` 模式默认自动注入 `--name-status`/`--stat` 摘要及有界 unified diff 补丁（`sideload.subagent.review_max_diff_bytes`，默认 `65536` = 64 KiB、`0` 使用默认值、上限 `524288` = 512 KiB，可通过 `WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES` 覆盖），超出时安全截断并提示模型按需 `read`/`grep`。
+  - 如需在 GitHub/Gitea Actions 中调用，可显式开启 `sideload.subagent.review_http.enabled: true` 并配置独立环境变量 `sideload.subagent.review_http.bearer_token_env`（如 `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`），仅暴露 `POST /v1/review`（绝不暴露 HTTP 任务派发接口）。
 - **纯异步任务派发（`dispatch_subagent`）**：
   - 始终以异步后台任务方式运行并立即返回 `task_id`，不阻塞远端 Agent 会话；支持 `title`（人类可读任务标题）与 `session_id`（续跑已有会话）。
   - 任务结束时自动解析 `pi --mode json` 输出，将结构化摘要（`Session ID`、`Stop Reason`、`Tool Calls`、`Final Output`、`Error`）追加到 `bg_task(action="wait")` 输出，并同时推送给已启用的完成通知渠道：SMTP 邮件（配合 Gemini 邮件触发器自动唤醒会话）、可选 HTTP Webhook（`notifications.webhook`，支持 Bearer 令牌与 HMAC-SHA256 `X-Workspace-MCP-Signature-256` 签名，适合 IM/手机推送或下游自动化），支持通过 `notifications.always_notify_kinds`（默认 `["review", "subagent", "clone", "git", "devcontainer"]`）、`notifications.min_bg_duration`（默认 `30s` 过滤短命 `bg`/`shell` 告警）与 `start_bg(notify=true|false)` 按任务类型和耗时精细控制告警），以及内置 `/tasks` 异步任务状态看板（默认开启 `server.tasks_ui_enabled: true`，使用 `client_id` + 管理员密码登录，支持浏览器桌面提醒与可配 `execution.bg_task_retention` 默认 `48h` 保留）。
@@ -481,7 +483,7 @@ docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(
    - 建议取消注释并按宿主机规格为 `dind` 服务配置 `mem_limit`、`cpus` 与 `pids_limit`（如 `4g` / `4.0` / `1024`），防止失控编译或 fork 炸弹拖垮宿主机。
 3. **鉴权与接口默认加固**：
    - 显式配置 `auth.oauth.builtin.signing_secret_env` 时长度不得少于 **32 字节**（256 bit），否则启动直接报错退出；管理员密码若短于 12 字符或命中常见占位符（如 `changeme`），启动会输出告警日志。
-   - 可选 `POST /v1/review` 接口在 Bearer 令牌校验**之前**即执行单 IP 滑动窗口限流 `subagent.review_http.rate_limit_per_min`（默认 `10/min`，超限返回 `429`，直接拦截未认证暴力探测），并内置可配并发上限 `subagent.review_http.max_concurrent`（默认 `2`，超限返回 `503`）。
+   - 可选 `POST /v1/review` 接口在 Bearer 令牌校验**之前**即执行单 IP 滑动窗口限流 `sideload.subagent.review_http.rate_limit_per_min`（默认 `10/min`，超限返回 `429`，直接拦截未认证暴力探测），并内置可配并发上限 `sideload.subagent.review_http.max_concurrent`（默认 `2`，超限返回 `503`）。
 4. **Landlock 信号/网络隔离与宿主机 `yama.ptrace_scope`**：
    - 在 Linux >= 6.12（Landlock ABI >= 6）上，控制面 `DirectExecutor` 沙箱会自动启用 `LANDLOCK_SCOPE_SIGNAL` 与 `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`，阻断沙箱子进程向 PID 1（`workspace-mcp`）发送信号或连接抽象 Unix Socket。
    - 如控制面直跑命令无需访问外部网络，可在 Linux >= 6.7（Landlock ABI >= 4）上开启 `execution.sandbox.block_tcp: true`（或环境变量 `WORKSPACE_MCP_SANDBOX_BLOCK_TCP=true`），在内核层拦截沙箱进程发起的一切出站 TCP 连接（防止对 `rclone`/`valkey`/`dind` 等内网 Sidecar 的 SSRF）。

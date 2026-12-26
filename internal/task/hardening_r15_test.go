@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -57,7 +58,7 @@ func TestImplicitDevContainerStartup_RejectsConcurrentActiveDirectTask_R15(t *te
 		t.Fatalf("write devcontainer.json: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, []string{proj})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{proj}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

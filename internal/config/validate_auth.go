@@ -5,10 +5,58 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
+
+func validateCloudflareAccessConfig(cf CloudflareAccessConfig) error {
+	domain := strings.TrimSpace(cf.TeamDomain)
+	aud := strings.TrimSpace(cf.Audience)
+	if err := validateHTTPSURL(domain, "auth.cloudflare_access.team_domain"); err != nil {
+		return fmt.Errorf("invalid auth.cloudflare_access.team_domain when cloudflare_access auth is enabled: %w", err)
+	}
+	parsedDomain, _ := url.Parse(domain)
+	if parsedDomain == nil || parsedDomain.User != nil || parsedDomain.ForceQuery || parsedDomain.RawQuery != "" || parsedDomain.Fragment != "" || strings.ContainsAny(domain, "?#") || (parsedDomain.Path != "" && parsedDomain.Path != "/") {
+		return errors.New("auth.cloudflare_access.team_domain must be a bare https:// origin without userinfo, path, query, or fragment")
+	}
+	if aud == "" {
+		return errors.New("auth.cloudflare_access.audience is required when cloudflare_access auth is enabled")
+	}
+	if err := validateSingleLineNoNull(cf.Audience, "auth.cloudflare_access.audience"); err != nil {
+		return err
+	}
+	for i := 0; i < len(aud); i++ {
+		if aud[i] < 0x20 || aud[i] == 0x7f {
+			return errors.New("auth.cloudflare_access.audience contains invalid control characters")
+		}
+	}
+	return nil
+}
+
+func validateCloudflareServiceTokenConfig(cf CloudflareAccessConfig) error {
+	validCount := 0
+	for _, rawID := range cf.AllowedServiceTokenIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			return errors.New("auth.cloudflare_access.allowed_service_token_ids entries cannot be empty")
+		}
+		if err := validateSingleLineNoNull(rawID, "auth.cloudflare_access.allowed_service_token_ids"); err != nil {
+			return err
+		}
+		for i := 0; i < len(rawID); i++ {
+			if rawID[i] <= 0x20 || rawID[i] == 0x7f {
+				return fmt.Errorf("auth.cloudflare_access.allowed_service_token_ids entry %q contains invalid whitespace or control characters", rawID)
+			}
+		}
+		validCount++
+	}
+	//Why: Service-token CSRF bypass must never fail open with an implicit wildcard; require
+	// an explicit non-empty allowlist of service token common_names when enabled.
+	if cf.AllowServiceTokenCSRFBypass && validCount == 0 {
+		return errors.New("auth.cloudflare_access.allowed_service_token_ids must be non-empty when allow_service_token_csrf_bypass is true")
+	}
+	return nil
+}
 
 func validateOAuthConfig(o OAuthConfig, workspaceRoot string) error {
 	if err := validateHTTPSURL(o.PublicURL, "auth.oauth.public_url"); err != nil {
@@ -72,12 +120,9 @@ func validateBuiltinOAuthConfig(b BuiltinOAuthConfig, workspaceRoot string) erro
 			if clientRedirects == 0 && globalRedirects == 0 {
 				return fmt.Errorf("%s requires at least one redirect URI or prefix (either on the client or at auth.oauth.builtin level)", fieldPrefix)
 			}
-			if err := validateClientRBACConfig(c, fieldPrefix); err != nil {
+			if err := validateClientStructuralConfig(c, fieldPrefix); err != nil {
 				return err
 			}
-		}
-		if err := validateSingleWriteClient(b.Clients); err != nil {
-			return err
 		}
 	} else {
 		clientID := strings.TrimSpace(b.ClientID)
@@ -100,6 +145,31 @@ func validateBuiltinOAuthConfig(b BuiltinOAuthConfig, workspaceRoot string) erro
 	}
 	if b.RefreshTokenTTL.Duration < b.AccessTokenTTL.Duration {
 		return errors.New("auth.oauth.builtin.refresh_token_ttl cannot be shorter than access_token_ttl")
+	}
+	return nil
+}
+
+// validateClientStructuralConfig enforces Stage A structural invariants only.
+// RBAC semantic checks (role, allowed_tools, sideload_allowed_tools, denied_tools,
+// and the single-write-client invariant) are owned exclusively by Stage B
+// (internal/security.NewAuthorizerFromPolicyView).
+func validateClientStructuralConfig(c BuiltinOAuthClientConfig, fieldPrefix string) error {
+	if c.MaxBGWaitTimeout.Duration < 0 {
+		return fmt.Errorf("%s.max_bg_wait_timeout cannot be negative", fieldPrefix)
+	}
+	if err := c.AllowedTools.Validate(); err != nil {
+		return fmt.Errorf("invalid %s.allowed_tools: %w", fieldPrefix, err)
+	}
+	if err := c.SideloadAllowedTools.Validate(); err != nil {
+		return fmt.Errorf("invalid %s.sideload_allowed_tools: %w", fieldPrefix, err)
+	}
+	if err := c.AllowedProjects.Validate(); err != nil {
+		return fmt.Errorf("invalid %s.allowed_projects: %w", fieldPrefix, err)
+	}
+	for _, rawProj := range c.AllowedProjects.Items() {
+		if err := validateAllowedProjectEntry(rawProj); err != nil {
+			return fmt.Errorf("invalid %s.allowed_projects entry %q: %w", fieldPrefix, rawProj, err)
+		}
 	}
 	return nil
 }
@@ -189,8 +259,6 @@ func validateEnvVarName(raw, field string, required bool) error {
 	}
 	//Why: Reject '=' and all ASCII control/whitespace bytes (including NUL) so YAML/JSON
 	// configs cannot smuggle non-printable bytes into environment variable lookups.
-	// Scan raw (not trimmed) so leading/trailing spaces, whitespace-only optional values,
-	// or CR/LF are all rejected consistently; only literal "" is unset for optional fields.
 	for i := 0; i < len(raw); i++ {
 		if c := raw[i]; c <= 0x20 || c == 0x7f || c == '=' {
 			return fmt.Errorf("%s must be a valid environment variable name (do not put raw secrets in config)", field)
@@ -226,7 +294,6 @@ func validateRedirectURI(raw string) error {
 	if strings.EqualFold(u.Scheme, "https") {
 		return nil
 	}
-	// Permit plain http:// only for loopback callbacks (RFC 8252 native/local dev clients).
 	if strings.EqualFold(u.Scheme, "http") && isLoopbackHost(u.Hostname()) {
 		return nil
 	}
@@ -274,177 +341,6 @@ func validateHTTPSURL(raw, field string) error {
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("%s must not contain query parameters or fragments", field)
-	}
-	return nil
-}
-
-var validRBACToolNames = map[string]struct{}{
-	"list_workspaces":      {},
-	"devcontainer_control": {},
-	"list_dir":             {},
-	"read_file":            {},
-	"apply_patch":          {},
-	"read_media":           {},
-	"shared_assets":        {},
-	"create_preview_link":  {},
-	"search_code":          {},
-	"git_workflow":         {},
-	"run_bash":             {},
-	"run_python":           {},
-	"forge_workflow":       {},
-	"start_bg":             {},
-	"bg_task":              {},
-	"runtime_ops":          {},
-	"review_code":          {},
-	"dispatch_subagent":    {},
-}
-
-var readOnlyRBACToolNames = map[string]struct{}{
-	"list_workspaces":     {},
-	"list_dir":            {},
-	"read_file":           {},
-	"read_media":          {},
-	"create_preview_link": {},
-	"search_code":         {},
-	"git_workflow":        {},
-	"forge_workflow":      {},
-	"shared_assets":       {},
-	"bg_task":             {},
-	"runtime_ops":         {},
-	"review_code":         {},
-}
-
-func clientHasWriteCapability(c BuiltinOAuthClientConfig) bool {
-	denied := make(map[string]struct{}, len(c.DeniedTools))
-	for _, raw := range c.DeniedTools {
-		if t := strings.TrimSpace(raw); t != "" {
-			denied[t] = struct{}{}
-		}
-	}
-
-	var allowed []string
-	for _, raw := range c.AllowedTools {
-		if t := strings.TrimSpace(raw); t != "" {
-			allowed = append(allowed, t)
-		}
-	}
-
-	role := strings.ToLower(strings.TrimSpace(c.Role))
-	if len(allowed) > 0 {
-		for _, t := range allowed {
-			if _, isDenied := denied[t]; isDenied {
-				continue
-			}
-			if _, isRO := readOnlyRBACToolNames[t]; !isRO {
-				return true
-			}
-		}
-		if c.AllowSharedSpaceWrite {
-			if _, isDenied := denied["shared_assets"]; !isDenied {
-				return true
-			}
-		}
-		if c.AllowSubagentDispatch {
-			if _, isDenied := denied["dispatch_subagent"]; !isDenied {
-				return true
-			}
-		}
-		return false
-	}
-
-	if role == "reviewer" {
-		return false
-	}
-
-	// developer or omitted role: permits standard workspace/control-plane tools plus opted-in gated tools, minus denied.
-	if c.AllowSharedSpaceWrite {
-		if _, isDenied := denied["shared_assets"]; !isDenied {
-			return true
-		}
-	}
-	for t := range validRBACToolNames {
-		if _, isDenied := denied[t]; isDenied {
-			continue
-		}
-		if t == "review_code" && !c.AllowSubagentReview {
-			continue
-		}
-		if t == "dispatch_subagent" && !c.AllowSubagentDispatch {
-			continue
-		}
-		if _, isRO := readOnlyRBACToolNames[t]; !isRO {
-			return true
-		}
-	}
-	return false
-}
-
-func validateSingleWriteClient(clients map[string]BuiltinOAuthClientConfig) error {
-	var writers []string
-	for rawID, c := range clients {
-		if clientHasWriteCapability(c) {
-			writers = append(writers, strings.TrimSpace(rawID))
-		}
-	}
-	if len(writers) > 1 {
-		sort.Strings(writers)
-		return fmt.Errorf("auth.oauth.builtin.clients permits at most one write-capable client per workspace-mcp instance (found %d: %s); assign role \"reviewer\" or read-only allowed_tools to additional clients", len(writers), strings.Join(writers, ", "))
-	}
-	return nil
-}
-
-func validateClientRBACConfig(c BuiltinOAuthClientConfig, fieldPrefix string) error {
-	role := strings.ToLower(strings.TrimSpace(c.Role))
-	switch role {
-	case "", "reviewer", "developer":
-	default:
-		return fmt.Errorf("invalid %s.role %q (must be reviewer or developer)", fieldPrefix, c.Role)
-	}
-	if role == "reviewer" && c.AllowSharedSpaceWrite {
-		return fmt.Errorf("%s cannot set allow_shared_space_write=true with role \"reviewer\"", fieldPrefix)
-	}
-	if role == "reviewer" && c.AllowSubagentDispatch {
-		return fmt.Errorf("%s cannot set allow_subagent_dispatch=true with role \"reviewer\"", fieldPrefix)
-	}
-	if c.MaxBGWaitTimeout.Duration < 0 {
-		return fmt.Errorf("%s.max_bg_wait_timeout cannot be negative", fieldPrefix)
-	}
-
-	allowedCount := 0
-	for _, rawTool := range c.AllowedTools {
-		t := strings.TrimSpace(rawTool)
-		if t == "" {
-			continue
-		}
-		if _, ok := validRBACToolNames[t]; !ok {
-			return fmt.Errorf("unknown %s.allowed_tools entry %q", fieldPrefix, rawTool)
-		}
-		if t == "review_code" && !c.AllowSubagentReview {
-			return fmt.Errorf("%s.allowed_tools entry %q requires allow_subagent_review=true", fieldPrefix, t)
-		}
-		if t == "dispatch_subagent" && !c.AllowSubagentDispatch {
-			return fmt.Errorf("%s.allowed_tools entry %q requires allow_subagent_dispatch=true", fieldPrefix, t)
-		}
-		allowedCount++
-	}
-	if role != "" && allowedCount > 0 {
-		return fmt.Errorf("%s cannot set both role (%q) and allowed_tools; use role with optional denied_tools, or allowed_tools alone", fieldPrefix, role)
-	}
-
-	for _, rawTool := range c.DeniedTools {
-		t := strings.TrimSpace(rawTool)
-		if t == "" {
-			continue
-		}
-		if _, ok := validRBACToolNames[t]; !ok {
-			return fmt.Errorf("unknown %s.denied_tools entry %q", fieldPrefix, rawTool)
-		}
-	}
-
-	for _, rawProj := range c.AllowedProjects {
-		if err := validateAllowedProjectEntry(rawProj); err != nil {
-			return fmt.Errorf("invalid %s.allowed_projects entry %q: %w", fieldPrefix, rawProj, err)
-		}
 	}
 	return nil
 }

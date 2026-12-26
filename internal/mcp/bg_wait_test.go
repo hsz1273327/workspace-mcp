@@ -31,7 +31,7 @@ func TestBGTaskWaitProgressNotificationAndPerClientTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,19 +49,16 @@ func TestBGTaskWaitProgressNotificationAndPerClientTimeout(t *testing.T) {
 	})
 	t.Cleanup(tasks.Shutdown)
 
-	authz, err := security.NewClientAuthorizer(map[string]security.ClientPolicy{
+	cfg := config.Default()
+	cfg.Workspace.Root = root
+	cfg.Auth.LocalDevBypass = true
+
+	authz := newTestAuthorizer(t, cfg, map[string]testClientPolicy{
 		"short-wait-client": {
 			Role:             security.RoleDeveloper,
 			MaxBGWaitTimeout: 400 * time.Millisecond,
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewClientAuthorizer: %v", err)
-	}
-
-	cfg := config.Default()
-	cfg.Workspace.Root = root
-	cfg.Auth.LocalDevBypass = true
 
 	srv, err := NewServer(Dependencies{
 		Version:    "test",
@@ -184,7 +181,7 @@ func TestBGTaskWaitStreamableHTTPEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,14 +209,15 @@ func TestBGTaskWaitStreamableHTTPEndToEnd(t *testing.T) {
 		PublicURL:       "https://mcp.example.com",
 		ScopesSupported: []string{"mcp"},
 		Builtin: config.BuiltinOAuthConfig{
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"http-short-client": {
+				"http-short-client": makeTestClientCfg(testClientPolicy{
 					Role:             "developer",
-					MaxBGWaitTimeout: config.Duration{Duration: 450 * time.Millisecond},
-				},
+					MaxBGWaitTimeout: 450 * time.Millisecond,
+				}),
 			},
 		},
 	}

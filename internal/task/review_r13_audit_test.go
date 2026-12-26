@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -91,7 +92,7 @@ func TestForgeWorkflowListActions_RejectNegativeLimit(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(proj)), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(root, []string{proj})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{proj}))
 	if err != nil {
 		t.Fatal(err)
 	}

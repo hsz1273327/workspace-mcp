@@ -38,6 +38,8 @@ func TestCreatePreviewLink_HugeTTLMinutesClampsToMax_R21(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	deps.Config.Preview.RedisURL = "redis://127.0.0.1:6379/0"
+	deps.Config.Preview.PublicURL = "https://mcp.example.com"
 	deps.Preview = previewSvc
 
 	handler, err := NewHTTPHandler(deps)

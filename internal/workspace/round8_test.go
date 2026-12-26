@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
-	"regexp"
 	"path/filepath"
+	"regexp"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -23,7 +24,7 @@ func TestSearchCode_FilenameWithColon(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(root, []string{"github.com/org/demo"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org/demo"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -46,7 +47,7 @@ func TestSearchCodeBuiltin_HonorsContextCancellation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("needle\n"), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	guard, err := security.NewPathGuard(root, []string{"github.com/org/demo"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org/demo"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

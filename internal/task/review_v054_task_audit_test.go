@@ -43,16 +43,16 @@ func initAuditGitRepo(t *testing.T) (string, string) {
 
 func newAuditManager(t *testing.T, ws string) *Manager {
 	t.Helper()
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := NewManager(guard, nil, security.NewOutputProcessor(t.TempDir(), 4096, nil), Limits{})
 	m.controlPolicy.gitCommitPolicy = GitCommitPolicy{
-			Enabled:             true,
-			PublicSurfaceGlobs:  []string{"internal/mcp/**"},
-			DocGlobs:            []string{"README.md", "README.zh-CN.md"},
-			DocsReviewedTrailer: "Docs-Reviewed: verified",
+		Enabled:             true,
+		PublicSurfaceGlobs:  []string{"internal/mcp/**"},
+		DocGlobs:            []string{"README.md", "README.zh-CN.md"},
+		DocsReviewedTrailer: "Docs-Reviewed: verified",
 	}
 	return m
 }

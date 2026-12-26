@@ -43,17 +43,17 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	cfg.Auth.OAuth.Builtin.SigningSecretEnv = "TEST_TASKS_SIGNING_92"
 	cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{"https://oauth-redirect.googleusercontent.com/r/"}
 	cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
-		"dev-client": {
+		"dev-client": makeTestClientCfg(testClientPolicy{
 			Role:            security.RoleDeveloper,
 			AllowedProjects: []string{"github.com/acme/repo-a"},
-		},
-		"rev-client": {
+		}),
+		"rev-client": makeTestClientCfg(testClientPolicy{
 			Role:            security.RoleReviewer,
 			AllowedProjects: []string{"github.com/acme/repo-a"},
-		},
+		}),
 	}
 	cfg.Workspace.Root = wsRoot
-	cfg.Workspace.AllowedProjects = []string{"github.com/acme/repo-a", "github.com/acme/repo-b"}
+	cfg.Workspace.AllowedProjects = config.AllowlistFromSlice([]string{"github.com/acme/repo-a", "github.com/acme/repo-b"})
 	cfg.Server.TasksUIEnabled = true
 	cfg.Server.TasksPath = "/tasks"
 	cfg.Execution.BGTaskRetention = config.Duration{Duration: 48 * time.Hour}
@@ -326,7 +326,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBuiltinOAuthServer: %v", err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -494,12 +494,12 @@ func TestTasksAPIToolLevelRBAC(t *testing.T) {
 	cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{"https://client.example.com/cb/"}
 	cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
 		"limited-client": {
-			AllowedProjects: []string{"github.com/acme/repo-a"},
-			AllowedTools:    []string{"read_file"},
+			AllowedProjects: config.AllowlistFromSlice([]string{"github.com/acme/repo-a"}),
+			AllowedTools:    config.AllowlistFromSlice([]string{"read_file"}),
 		},
 	}
 	cfg.Workspace.Root = root
-	cfg.Workspace.AllowedProjects = []string{"github.com/acme/repo-a"}
+	cfg.Workspace.AllowedProjects = config.AllowlistFromSlice([]string{"github.com/acme/repo-a"})
 	cfg.Server.TasksUIEnabled = true
 	cfg.Server.TasksPath = "/tasks"
 
@@ -609,7 +609,7 @@ func TestTasksDashboardRedesignedElementsAndCSP(t *testing.T) {
 	cfg.Server.TasksUIEnabled = true
 	cfg.Server.TasksPath = "/tasks"
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -692,12 +692,12 @@ func TestTasksAPIKillHidesOutOfScopeTaskExistence(t *testing.T) {
 	cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{"https://client.example.com/cb/"}
 	cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
 		"repo-a-writer": {
-			AllowedProjects: []string{"github.com/acme/repo-a"},
-			AllowedTools:    []string{"bg_task", "start_bg"},
+			AllowedProjects: config.AllowlistFromSlice([]string{"github.com/acme/repo-a"}),
+			AllowedTools:    config.AllowlistFromSlice([]string{"bg_task", "start_bg"}),
 		},
 	}
 	cfg.Workspace.Root = root
-	cfg.Workspace.AllowedProjects = []string{"github.com/acme/repo-a", "github.com/acme/repo-b"}
+	cfg.Workspace.AllowedProjects = config.AllowlistFromSlice([]string{"github.com/acme/repo-a", "github.com/acme/repo-b"})
 	cfg.Server.TasksUIEnabled = true
 	cfg.Server.TasksPath = "/tasks"
 

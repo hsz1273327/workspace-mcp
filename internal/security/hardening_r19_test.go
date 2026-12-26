@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
 func TestOutputProcessorFilterEnvStripsDockerAuthConfigByDefaultR19(t *testing.T) {
@@ -32,7 +34,7 @@ func TestPathGuardRejectsDanglingSymlinkOutsideRootR19(t *testing.T) {
 	wsRoot := t.TempDir()
 	outsideDir := t.TempDir()
 
-	guard, err := NewPathGuard(wsRoot, nil)
+	guard, err := NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

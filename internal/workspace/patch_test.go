@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -17,7 +18,11 @@ func setupPatchTestRepo(t *testing.T, allowedProjects []string) (*Service, strin
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
 	}
-	guard, err := security.NewPathGuard(root, allowedProjects)
+	allowlist := config.UnrestrictedAllowlist()
+	if len(allowedProjects) > 0 {
+		allowlist = config.AllowlistFromSlice(allowedProjects)
+	}
+	guard, err := security.NewPathGuard(root, allowlist)
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

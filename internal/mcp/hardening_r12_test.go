@@ -17,7 +17,7 @@ import (
 
 func TestEmptyAllowedHostsEnforcesLoopbackAcrossAllRoutes(t *testing.T) {
 	root := t.TempDir()
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -39,7 +39,8 @@ func TestEmptyAllowedHostsEnforcesLoopbackAcrossAllRoutes(t *testing.T) {
 	cfg.Auth.LocalDevBypass = false
 	cfg.Auth.Mode = "oauth"
 	cfg.Auth.OAuth.Provider = "builtin"
-	cfg.Auth.OAuth.PublicURL = "http://localhost:8080"
+	cfg.Auth.OAuth.PublicURL = "https://localhost:8080"
+	cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example/cb"}
 
 	oauthSrv, err := security.NewBuiltinOAuthServer(security.BuiltinOAuthOptions{
 		PublicURL:           "http://localhost:8080",

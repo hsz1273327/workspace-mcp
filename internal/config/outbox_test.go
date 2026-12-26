@@ -24,24 +24,24 @@ func TestAssetsOutboxDefaultsAndEnvOverrides(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", filepath.Join(dir, "workspaces"))
 	t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
 
-	cfg, err := Load("")
+	cfg, err := loadConfigForTest("")
 	if err != nil {
-		t.Fatalf("Load() failed: %v", err)
+		t.Fatalf("loadConfigForTest() failed: %v", err)
 	}
-	if cfg.Assets.OutboxDir != outboxDir {
-		t.Fatalf("OutboxDir = %q, want %q", cfg.Assets.OutboxDir, outboxDir)
+	if cfg.Sideload.Assets.OutboxDir != outboxDir {
+		t.Fatalf("OutboxDir = %q, want %q", cfg.Sideload.Assets.OutboxDir, outboxDir)
 	}
-	if cfg.Assets.MaxExportBytes != 12345678 {
-		t.Fatalf("MaxExportBytes = %d, want 12345678", cfg.Assets.MaxExportBytes)
+	if cfg.Sideload.Assets.MaxExportBytes != 12345678 {
+		t.Fatalf("MaxExportBytes = %d, want 12345678", cfg.Sideload.Assets.MaxExportBytes)
 	}
-	if cfg.Assets.OutboxSyncURL != "http://rclone-sync:5572/sync/copy" {
-		t.Fatalf("OutboxSyncURL = %q", cfg.Assets.OutboxSyncURL)
+	if cfg.Sideload.Assets.OutboxSyncURL != "http://rclone-sync:5572/sync/copy" {
+		t.Fatalf("OutboxSyncURL = %q", cfg.Sideload.Assets.OutboxSyncURL)
 	}
-	if cfg.Assets.OutboxSyncStatusURL != "http://rclone-sync:5572/job/status" {
-		t.Fatalf("OutboxSyncStatusURL = %q", cfg.Assets.OutboxSyncStatusURL)
+	if cfg.Sideload.Assets.OutboxSyncStatusURL != "http://rclone-sync:5572/job/status" {
+		t.Fatalf("OutboxSyncStatusURL = %q", cfg.Sideload.Assets.OutboxSyncStatusURL)
 	}
-	if cfg.Assets.OutboxSyncTimeout.Duration != 45*time.Second {
-		t.Fatalf("OutboxSyncTimeout = %v, want 45s", cfg.Assets.OutboxSyncTimeout.Duration)
+	if cfg.Sideload.Assets.OutboxSyncTimeout.Duration != 45*time.Second {
+		t.Fatalf("OutboxSyncTimeout = %v, want 45s", cfg.Sideload.Assets.OutboxSyncTimeout.Duration)
 	}
 }
 
@@ -53,7 +53,7 @@ func TestAssetsMaxExportBytesNonPositiveEnvRejected(t *testing.T) {
 			t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
 			t.Setenv("WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES", raw)
 
-			if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "assets.max_export_bytes") {
+			if _, err := loadConfigForTest(""); err == nil || !strings.Contains(err.Error(), "assets.max_export_bytes") {
 				t.Fatalf("expected validation error for WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES=%q, got %v", raw, err)
 			}
 		})
@@ -71,8 +71,8 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 	t.Run("same inbox and outbox dir rejected", func(t *testing.T) {
 		c := baseCfg()
 		shared := filepath.Join(t.TempDir(), "shared")
-		c.Assets.InboxDir = shared
-		c.Assets.OutboxDir = shared
+		c.Sideload.Assets.InboxDir = shared
+		c.Sideload.Assets.OutboxDir = shared
 		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "must be distinct") {
 			t.Fatalf("expected distinct dir error, got %v", err)
 		}
@@ -80,7 +80,7 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 
 	t.Run("outbox_sync_url without outbox_dir rejected", func(t *testing.T) {
 		c := baseCfg()
-		c.Assets.OutboxSyncURL = "http://rclone-sync:5572/sync/copy"
+		c.Sideload.Assets.OutboxSyncURL = "http://rclone-sync:5572/sync/copy"
 		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "assets.outbox_dir") {
 			t.Fatalf("expected outbox_dir required error, got %v", err)
 		}
@@ -88,8 +88,8 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 
 	t.Run("outbox_sync_url with embedded creds rejected", func(t *testing.T) {
 		c := baseCfg()
-		c.Assets.OutboxDir = filepath.Join(t.TempDir(), "outbox")
-		c.Assets.OutboxSyncURL = "http://user:pass@rclone-sync:5572/sync/copy"
+		c.Sideload.Assets.OutboxDir = filepath.Join(t.TempDir(), "outbox")
+		c.Sideload.Assets.OutboxSyncURL = "http://user:pass@rclone-sync:5572/sync/copy"
 		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "embedded credentials") {
 			t.Fatalf("expected embedded credentials error, got %v", err)
 		}
@@ -97,9 +97,9 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 
 	t.Run("invalid outbox_sync_payload JSON rejected", func(t *testing.T) {
 		c := baseCfg()
-		c.Assets.OutboxDir = filepath.Join(t.TempDir(), "outbox")
-		c.Assets.OutboxSyncURL = "http://rclone-sync:5572/sync/copy"
-		c.Assets.OutboxSyncPayload = "{not-json"
+		c.Sideload.Assets.OutboxDir = filepath.Join(t.TempDir(), "outbox")
+		c.Sideload.Assets.OutboxSyncURL = "http://rclone-sync:5572/sync/copy"
+		c.Sideload.Assets.OutboxSyncPayload = "{not-json"
 		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "valid JSON") {
 			t.Fatalf("expected valid JSON error, got %v", err)
 		}
@@ -107,32 +107,13 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 
 	t.Run("outbox auth mutual exclusion rejected", func(t *testing.T) {
 		c := baseCfg()
-		c.Assets.OutboxDir = filepath.Join(t.TempDir(), "outbox")
-		c.Assets.OutboxSyncURL = "http://rclone-sync:5572/sync/copy"
-		c.Assets.OutboxSyncBasicAuthUser = "u"
-		c.Assets.OutboxSyncBasicAuthPassEnv = "P"
-		c.Assets.OutboxSyncBearerTokenEnv = "T"
+		c.Sideload.Assets.OutboxDir = filepath.Join(t.TempDir(), "outbox")
+		c.Sideload.Assets.OutboxSyncURL = "http://rclone-sync:5572/sync/copy"
+		c.Sideload.Assets.OutboxSyncBasicAuthUser = "u"
+		c.Sideload.Assets.OutboxSyncBasicAuthPassEnv = "P"
+		c.Sideload.Assets.OutboxSyncBearerTokenEnv = "T"
 		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "cannot both be set") {
 			t.Fatalf("expected mutually exclusive auth error, got %v", err)
-		}
-	})
-
-	t.Run("reviewer client with allow_shared_space_write rejected", func(t *testing.T) {
-		c := baseCfg()
-		c.Auth.LocalDevBypass = false
-		c.Auth.Mode = "oauth"
-		c.Auth.OAuth.Provider = "builtin"
-		c.Auth.OAuth.PublicURL = "https://mcp.example.com"
-		c.Auth.OAuth.Builtin.AdminPasswordEnv = "ADMIN_PASS"
-		c.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/cb"}
-		c.Auth.OAuth.Builtin.Clients = map[string]BuiltinOAuthClientConfig{
-			"ro-bot": {
-				Role:                  "reviewer",
-				AllowSharedSpaceWrite: true,
-			},
-		}
-		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "allow_shared_space_write") {
-			t.Fatalf("expected readonly+allow_shared_space_write error, got %v", err)
 		}
 	})
 
@@ -160,16 +141,17 @@ func TestAssetsOutboxValidationErrors(t *testing.T) {
 			"            - devcontainer_control",
 			"workspace:",
 			"  root: " + filepath.Join(dir, "workspaces"),
-			"assets:",
-			"  inbox_dir: " + filepath.Join(dir, "inbox"),
-			"  outbox_dir: " + filepath.Join(dir, "outbox"),
+			"sideload:",
+			"  assets:",
+			"    inbox_dir: " + filepath.Join(dir, "inbox"),
+			"    outbox_dir: " + filepath.Join(dir, "outbox"),
 		}, "\n")
 		if err := os.WriteFile(cfgFile, []byte(yamlBody), 0o644); err != nil {
 			t.Fatalf("write config: %v", err)
 		}
-		loaded, err := Load(cfgFile)
+		loaded, err := loadConfigForTest(cfgFile)
 		if err != nil {
-			t.Fatalf("Load() unexpected error: %v", err)
+			t.Fatalf("loadConfigForTest() unexpected error: %v", err)
 		}
 		if !loaded.Auth.OAuth.Builtin.Clients["writer-bot"].AllowSharedSpaceWrite {
 			t.Fatal("expected AllowSharedSpaceWrite=true")

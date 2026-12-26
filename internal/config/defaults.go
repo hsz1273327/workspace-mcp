@@ -6,6 +6,8 @@ import (
 
 // Default returns a secure-by-default baseline configuration with built-in self-hosted
 // OAuth 2.0 enabled (zero third-party dependencies, local_dev_bypass=false).
+// Workspace.AllowedProjects is initialized to UnrestrictedAllowlist() so Default()+Resolve()
+// matches omitted-key semantics.
 func Default() *Config {
 	return &Config{
 		Server: ServerConfig{
@@ -43,14 +45,9 @@ func Default() *Config {
 			},
 		},
 		Workspace: WorkspaceConfig{
+			AllowedProjects:   UnrestrictedAllowlist(),
 			AllowedCloneHosts: []string{},
 			HostAliases:       map[string]string{},
-		},
-		Assets: AssetsConfig{
-			MaxImportBytes:    50 * 1024 * 1024,
-			SyncTimeout:       Duration{Duration: 30 * time.Second},
-			MaxExportBytes:    50 * 1024 * 1024,
-			OutboxSyncTimeout: Duration{Duration: 30 * time.Second},
 		},
 		Preview: PreviewConfig{
 			KeyPrefix:    "workspace-mcp:preview:",
@@ -100,33 +97,6 @@ func Default() *Config {
 		Credentials: CredentialsConfig{
 			Gitea: map[string]GiteaCredentialsConfig{},
 		},
-		Subagent: SubagentConfig{
-			Enabled:      false,
-			Backend:      "pi",
-			Runtime:      "docker",
-			DockerBinary: "docker",
-			Container: SubagentContainerConfig{
-				NamePrefix: "workspace-mcp-subagent-pi",
-				PidsLimit:  256,
-				Memory:     "2g",
-				CPUs:       "2.0",
-			},
-			Binary:                 "pi",
-			APIKeyEnvs:             []string{},
-			DefaultTimeout:         Duration{Duration: 30 * time.Minute},
-			MaxTimeout:             Duration{Duration: time.Hour},
-			IdleTTL:                Duration{Duration: time.Hour},
-			ReviewEnabled:          true,
-			DispatchEnabled:        true,
-			DispatchExecModePrefer: "subagent",
-			ReviewMaxDiffBytes:     DefaultReviewMaxDiffBytes,
-			ReviewHTTP: SubagentReviewHTTPConfig{
-				Enabled:         false,
-				Path:            "/v1/review",
-				MaxConcurrent:   2,
-				RateLimitPerMin: 10,
-			},
-		},
 		Logging: LoggingConfig{
 			Level:            "info",
 			TaskLogRetention: Duration{Duration: 168 * time.Hour},
@@ -149,6 +119,58 @@ func Default() *Config {
 				Enabled:    false,
 				OnStatuses: []string{"completed", "failed", "timed_out"},
 				Timeout:    Duration{Duration: 10 * time.Second},
+			},
+		},
+		Sideload: SideloadConfig{
+			Assets: AssetsConfig{
+				MaxImportBytes:    50 * 1024 * 1024,
+				SyncTimeout:       Duration{Duration: 30 * time.Second},
+				MaxExportBytes:    50 * 1024 * 1024,
+				OutboxSyncTimeout: Duration{Duration: 30 * time.Second},
+			},
+			Subagent: SubagentConfig{
+				Enabled:      false,
+				Backend:      "pi",
+				Runtime:      "docker",
+				DockerBinary: "docker",
+				Container: SubagentContainerConfig{
+					NamePrefix: "workspace-mcp-subagent-pi",
+					PidsLimit:  256,
+					Memory:     "2g",
+					CPUs:       "2.0",
+				},
+				Binary:                 "pi",
+				APIKeyEnvs:             []string{},
+				DefaultTimeout:         Duration{Duration: 30 * time.Minute},
+				MaxTimeout:             Duration{Duration: time.Hour},
+				IdleTTL:                Duration{Duration: time.Hour},
+				ReviewEnabled:          true,
+				DispatchEnabled:        true,
+				DispatchExecModePrefer: "subagent",
+				ReviewMaxDiffBytes:     DefaultReviewMaxDiffBytes,
+				ReviewHTTP: SubagentReviewHTTPConfig{
+					Enabled:         false,
+					Path:            "/v1/review",
+					MaxConcurrent:   2,
+					RateLimitPerMin: 10,
+				},
+			},
+			Blender: BlenderConfig{
+				Timeout:             Duration{Duration: 10 * time.Minute},
+				QueueWaitTimeout:    Duration{Duration: 30 * time.Minute},
+				MaxQueueDepth:       4,
+				MaxInputBytes:       500 * 1024 * 1024,
+				MaxOutputBytes:      100 * 1024 * 1024,
+				MaxArtifacts:        16,
+				MaxTotalOutputBytes: 200 * 1024 * 1024,
+			},
+			ComfyUI: ComfyUIConfig{
+				Timeout:               Duration{Duration: 10 * time.Minute},
+				PollInterval:          Duration{Duration: 2 * time.Second},
+				MaxConcurrent:         2,
+				MaxArtifactBytes:      50 * 1024 * 1024,
+				MaxArtifacts:          16,
+				MaxTotalArtifactBytes: 200 * 1024 * 1024,
 			},
 		},
 	}

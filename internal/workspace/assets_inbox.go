@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -20,7 +21,7 @@ func (s *Service) ListInbox(inboxDir, subDir string, maxDepth, maxEntries int) (
 	if strings.TrimSpace(inboxDir) == "" {
 		return nil, errors.New("assets inbox is not configured")
 	}
-	inboxGuard, err := security.NewPathGuard(inboxDir, nil)
+	inboxGuard, err := security.NewPathGuard(inboxDir, config.UnrestrictedAllowlist())
 	if err != nil {
 		return nil, fmt.Errorf("initialize inbox guard: %w", err)
 	}
@@ -203,7 +204,7 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		maxBytes = defaultMaxImportBytes
 	}
 
-	inboxGuard, err := security.NewPathGuard(inboxDir, nil)
+	inboxGuard, err := security.NewPathGuard(inboxDir, config.UnrestrictedAllowlist())
 	if err != nil {
 		return nil, fmt.Errorf("initialize inbox guard: %w", err)
 	}
