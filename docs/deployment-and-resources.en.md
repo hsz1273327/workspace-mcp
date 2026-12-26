@@ -280,12 +280,13 @@ auth:
 
 #### Mode 3 (Optional Third-Party Service): Cloudflare Access (`auth.mode: "cloudflare_access"` or `"both"`)
 
-Validates `Cf-Access-Jwt-Assertion` for CLI/IDE clients sending service token headers (`CF-Access-Client-Id` / `CF-Access-Client-Secret`), or supports both OAuth and Cloudflare Access when `mode: "both"`.
+Validates `Cf-Access-Jwt-Assertion` for CLI/IDE clients sending service token headers (`CF-Access-Client-Id` / `CF-Access-Client-Secret`), or supports both OAuth and Cloudflare Access when `mode: "both"` (which also requires configuring `auth.oauth`).
 
 ```yaml
 auth:
   local_dev_bypass: false
   mode: "cloudflare_access"
+  public_origin: "https://mcp.example.com"
   cloudflare_access:
     team_domain: "https://<your-team>.cloudflareaccess.com"
     audience: "<your-cf-access-aud-tag>"

@@ -496,7 +496,7 @@ sideload:
     review_model: ""
     review_llm_provider: ""
     # 允许透传给 subagent 的 LLM API Key 环境变量名列表（仅注入给 pi，绝不暴露给 run_bash/run_python，输出自动脱敏；
-    # subagent.enabled=true 时列出的每个环境变量都必须在进程环境中非空存在，否则启动报错）
+    # sideload.subagent.enabled=true 时列出的每个环境变量都必须在进程环境中非空存在，否则启动报错）
     # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS（逗号分隔）
     api_key_envs: []
     # 可选：dispatch_subagent 会话持久化目录绝对路径（支持 session_id 断点续跑）
@@ -514,7 +514,7 @@ sideload:
     #                   零 LLM API Key / OAuth / Forge 凭据泄漏，DevContainer 不可用或校验失败时 fail-closed 不降级
     # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER
     dispatch_exec_mode_prefer: "subagent"
-    # 可选：手术团队多角色配置（subagent.roles.<name>，如 assistant / clerk）
+    # 可选：手术团队多角色配置（sideload.subagent.roles.<name>，如 assistant / clerk）
     # 每个角色可独立绑定 model / llm_provider / extra_args / exec_mode / writable_paths / denied_paths / allow_write_override / system_prompt / timeout；
     # 启用后 dispatch_subagent 须显式传入 role，并启用三层硬防越权（策略校验 + direct 模式 Landlock + 事后基线快照 Diff 自动回滚越界改动并上报 policy_violation: true）。
     roles: {}
@@ -565,7 +565,7 @@ sideload:
          - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
          - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
     review_http:
-      # 可选：在 workspace-mcp 上暴露独立 POST /v1/review HTTP 接口供 GitHub Actions / Gitea Actions CI 直接调用（默认关闭；需先开启 subagent.enabled: true 才会生效）
+      # 可选：在 workspace-mcp 上暴露独立 POST /v1/review HTTP 接口供 GitHub Actions / Gitea Actions CI 直接调用（默认关闭；需先开启 sideload.subagent.enabled: true 才会生效）
       # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED
       enabled: false
       # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH
@@ -592,13 +592,16 @@ sideload:
     # 环境变量覆盖: WORKSPACE_MCP_BLENDER_AUTH_HEADER / WORKSPACE_MCP_BLENDER_AUTH_TOKEN_ENV
     auth_header: ""
     auth_token_env: ""
-    timeout: "15m"
+    # 环境变量覆盖: WORKSPACE_MCP_BLENDER_TIMEOUT / WORKSPACE_MCP_BLENDER_QUEUE_WAIT_TIMEOUT / WORKSPACE_MCP_BLENDER_MAX_QUEUE_DEPTH /
+    #   WORKSPACE_MCP_BLENDER_MAX_INPUT_BYTES / WORKSPACE_MCP_BLENDER_MAX_OUTPUT_BYTES / WORKSPACE_MCP_BLENDER_MAX_ARTIFACTS /
+    #   WORKSPACE_MCP_BLENDER_MAX_TOTAL_OUTPUT_BYTES / WORKSPACE_MCP_BLENDER_ALLOW_REDIRECTS / WORKSPACE_MCP_BLENDER_ALLOW_PRIVATE_DNS / WORKSPACE_MCP_BLENDER_ALLOWED_ENV
+    timeout: "10m"
     queue_wait_timeout: "30m"
     max_queue_depth: 4
-    max_input_bytes: 536870912
+    max_input_bytes: 524288000
     max_output_bytes: 104857600
     max_artifacts: 16
-    max_total_output_bytes: 268435456
+    max_total_output_bytes: 209715200
     allow_redirects: false
     allow_private_dns: false
     allowed_env: []
@@ -613,12 +616,15 @@ sideload:
     workflows_dir: ""
     # 可选：密钥鉴权头（key 为头名，value 为环境变量名）
     headers_env: {}
-    timeout: "15m"
+    # 环境变量覆盖: WORKSPACE_MCP_COMFYUI_TIMEOUT / WORKSPACE_MCP_COMFYUI_POLL_INTERVAL / WORKSPACE_MCP_COMFYUI_MAX_CONCURRENT /
+    #   WORKSPACE_MCP_COMFYUI_MAX_ARTIFACT_BYTES / WORKSPACE_MCP_COMFYUI_MAX_ARTIFACTS / WORKSPACE_MCP_COMFYUI_MAX_TOTAL_ARTIFACT_BYTES /
+    #   WORKSPACE_MCP_COMFYUI_ALLOW_REDIRECTS / WORKSPACE_MCP_COMFYUI_ALLOW_PRIVATE_DNS
+    timeout: "10m"
     poll_interval: "2s"
     max_concurrent: 2
     max_artifact_bytes: 52428800
     max_artifacts: 16
-    max_total_artifact_bytes: 268435456
+    max_total_artifact_bytes: 209715200
     allow_redirects: false
     allow_private_dns: false
 

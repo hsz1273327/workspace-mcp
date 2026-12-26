@@ -60,10 +60,13 @@ func (c AccessClass) ReadOnlyHint() bool {
 
 // FeatureGate identifies the deployment-level toggle controlling whether a built-in
 // or fixed sideload tool is registered on the server.
+// GateCustomAPI is resolved from per-tool config rather than BuiltinEnabled.
 type FeatureGate uint8
 
 const (
-	GateAlways FeatureGate = iota
+	//Why: Keep zero value as GateUnknown so omitted/uninitialized specs fail closed in BuildCatalog.
+	GateUnknown FeatureGate = iota
+	GateAlways
 	GateSharedAssets
 	GatePreview
 	GateSubagentReview
@@ -148,6 +151,7 @@ func FixedSideloadSpecs() []ToolSpec {
 
 // BuiltinEnabled reports whether a static built-in or fixed sideload tool is enabled
 // under the given deployment-level FeatureFlags.
+// GateUnknown and GateCustomAPI always return false (custom API tools are enabled via per-tool config).
 func BuiltinEnabled(spec ToolSpec, flags FeatureFlags) bool {
 	switch spec.Gate {
 	case GateAlways:
@@ -189,6 +193,9 @@ func BuildCatalog(specs []ToolSpec) (*Catalog, error) {
 		}
 		if sp.Access != AccessReadOnly && sp.Access != AccessMixed && sp.Access != AccessWrite {
 			return nil, fmt.Errorf("tool %q has invalid access class %d", sp.Name, sp.Access)
+		}
+		if sp.Gate == GateUnknown || sp.Gate > GateCustomAPI {
+			return nil, fmt.Errorf("tool %q has invalid feature gate %d", sp.Name, sp.Gate)
 		}
 		if _, dup := byName[sp.Name]; dup {
 			return nil, fmt.Errorf("duplicate tool name %q in catalog", sp.Name)

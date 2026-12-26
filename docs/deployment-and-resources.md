@@ -335,12 +335,13 @@ auth:
 
 #### 模式三（可选第三方服务）：Cloudflare Access（`auth.mode: "cloudflare_access"` 或 `"both"`）
 
-适合支持自定义请求头的 CLI / IDE MCP 客户端（通过 Cloudflare Access Service Token 注入 `Cf-Access-Jwt-Assertion`）。若同时需要支持 Gemini 网页版（OAuth）与 CLI Service Token，可将 `auth.mode` 设为 `"both"`（同时兼容 `builtin` 与 `external` OAuth）：
+适合支持自定义请求头的 CLI / IDE MCP 客户端（通过 Cloudflare Access Service Token 注入 `Cf-Access-Jwt-Assertion`）。若同时需要支持 Gemini 网页版（OAuth）与 CLI Service Token，可将 `auth.mode` 设为 `"both"`（同时兼容 `builtin` 与 `external` OAuth，此时需一并配置 `auth.oauth`）：
 
 ```yaml
 auth:
   local_dev_bypass: false
   mode: "cloudflare_access" # 或 "both"
+  public_origin: "https://mcp.example.com"
   cloudflare_access:
     team_domain: "https://<your-team>.cloudflareaccess.com"
     audience: "<your-cf-access-aud-tag>"

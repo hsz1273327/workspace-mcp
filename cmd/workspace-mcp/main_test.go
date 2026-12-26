@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -32,15 +33,17 @@ auth:
   local_dev_bypass: true
 credentials:
   gitea:
-    url: "https://gitea.example.test"
-    token_env: %q
-subagent:
-  enabled: true
-  runtime: "direct"
-  review_http:
+    testgitea:
+      url: "https://gitea.example.test"
+      token_env: %q
+sideload:
+  subagent:
     enabled: true
-    path: "/v1/review"
-    bearer_token_env: %q
+    runtime: "direct"
+    review_http:
+      enabled: true
+      path: "/v1/review"
+      bearer_token_env: %q
 `, wsRoot, logDir, giteaTokEnv, missingReviewTokEnv)
 
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
@@ -57,6 +60,10 @@ subagent:
 	err := runServer(cfgPath)
 	if err == nil {
 		t.Fatal("expected runServer to fail when review_http bearer token env is unset")
+	}
+	//Why: Ensure failure came from missing review_http bearer token after config load, not legacy schema rejection.
+	if !strings.Contains(err.Error(), missingReviewTokEnv) {
+		t.Fatalf("expected error mentioning %s, got: %v", missingReviewTokEnv, err)
 	}
 
 	after, _ := filepath.Glob(pattern)
