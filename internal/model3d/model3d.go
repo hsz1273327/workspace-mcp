@@ -128,13 +128,21 @@ type gltfDocument struct {
 	ExtensionsUsed     []string `json:"extensionsUsed"`
 	ExtensionsRequired []string `json:"extensionsRequired"`
 	Buffers            []struct {
-		URI string `json:"uri"`
+		URI        string `json:"uri"`
+		ByteLength int    `json:"byteLength"`
 	} `json:"buffers"`
+	BufferViews []struct {
+		Buffer     int `json:"buffer"`
+		ByteOffset int `json:"byteOffset"`
+		ByteLength int `json:"byteLength"`
+		ByteStride int `json:"byteStride"`
+	} `json:"bufferViews"`
 	Images []struct {
 		URI string `json:"uri"`
 	} `json:"images"`
 	Accessors []struct {
 		BufferView    *int   `json:"bufferView"`
+		ByteOffset    int    `json:"byteOffset"`
 		ComponentType int    `json:"componentType"`
 		Type          string `json:"type"`
 		Count         int    `json:"count"`
@@ -161,7 +169,7 @@ func validateGLTFJSON(raw []byte, isGLB bool) error {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("invalid glTF JSON: %w", err)
 	}
-	ver := strings.TrimSpace(doc.Asset.Version)
+	ver := trimECMASpaceString(doc.Asset.Version)
 	if !strings.HasPrefix(ver, "2.") {
 		return fmt.Errorf("unsupported glTF asset.version %q (only 2.x is supported)", ver)
 	}
@@ -210,16 +218,24 @@ func validateGLTFViewerCaps(doc *gltfDocument) error {
 			if !hasPos {
 				continue
 			}
-			posLen, ok := gltfAccessorReadableLen(doc, posIdx)
+			posLen, ok, err := gltfAccessorReadableLen(doc, posIdx)
+			if err != nil {
+				return err
+			}
 			if !ok {
 				continue
 			}
 			//Why: Mirror viewer3d_parsers.js emitMesh: vCount = pData.length / 3 and indices
-			// accessors without a readable bufferView fall back to non-indexed vCount.
+			// accessors without a bufferView fall back to non-indexed vCount, while broken
+			// bufferView/bounds references fail just like readAccessor throws in JS.
 			vCount := posLen / 3
 			elemCount := vCount
 			if prim.Indices != nil {
-				if idxLen, idxOK := gltfAccessorReadableLen(doc, *prim.Indices); idxOK {
+				idxLen, idxOK, idxErr := gltfAccessorReadableLen(doc, *prim.Indices)
+				if idxErr != nil {
+					return idxErr
+				}
+				if idxOK {
 					elemCount = idxLen
 				}
 			}
@@ -279,13 +295,13 @@ func validateGLTFViewerCaps(doc *gltfDocument) error {
 }
 
 func isUnsupportedWASMExtension(extName string) bool {
-	lower := strings.ToLower(strings.TrimSpace(extName))
+	lower := strings.ToLower(trimECMASpaceString(extName))
 	//Why: Zero-WASM sandbox CSP forbids WebAssembly decoders (Draco / Meshopt).
 	return strings.Contains(lower, "draco") || strings.Contains(lower, "meshopt")
 }
 
 func validateSelfContainedURI(kind string, idx int, rawURI string, allowEmpty bool) error {
-	uri := strings.TrimSpace(rawURI)
+	uri := trimECMASpaceString(rawURI)
 	if uri == "" {
 		if allowEmpty {
 			return nil
@@ -433,18 +449,35 @@ func validateASCIISTL(data []byte) error {
 	return nil
 }
 
-func gltfAccessorReadableLen(doc *gltfDocument, idx int) (int, bool) {
+func gltfAccessorReadableLen(doc *gltfDocument, idx int) (int, bool, error) {
 	if idx < 0 || idx >= len(doc.Accessors) {
-		return 0, false
+		return 0, false, nil
 	}
 	acc := doc.Accessors[idx]
 	if acc.BufferView == nil {
-		return 0, false
+		return 0, false, nil
 	}
+	bvIdx := *acc.BufferView
+	if bvIdx < 0 || bvIdx >= len(doc.BufferViews) {
+		return 0, false, fmt.Errorf("glTF accessor[%d] references missing bufferView %d", idx, bvIdx)
+	}
+	bv := doc.BufferViews[bvIdx]
+	if bv.Buffer < 0 || bv.Buffer >= len(doc.Buffers) {
+		return 0, false, fmt.Errorf("glTF bufferView[%d] references missing buffer %d", bvIdx, bv.Buffer)
+	}
+	if bv.ByteOffset < 0 || acc.ByteOffset < 0 || bv.ByteStride < 0 {
+		return 0, false, fmt.Errorf("glTF accessor[%d] has negative byte offset or stride", idx)
+	}
+	var compSize int
 	switch acc.ComponentType {
-	case 5120, 5121, 5122, 5123, 5125, 5126:
+	case 5120, 5121:
+		compSize = 1
+	case 5122, 5123:
+		compSize = 2
+	case 5125, 5126:
+		compSize = 4
 	default:
-		return 0, false
+		return 0, false, nil
 	}
 	var numComp int
 	switch acc.Type {
@@ -457,9 +490,30 @@ func gltfAccessorReadableLen(doc *gltfDocument, idx int) (int, bool) {
 	case "VEC4":
 		numComp = 4
 	default:
-		return 0, false
+		return 0, false, nil
 	}
-	return acc.Count * numComp, true
+	elemBytes := numComp * compSize
+	stride := bv.ByteStride
+	if stride == 0 {
+		stride = elemBytes
+	} else if stride < elemBytes {
+		return 0, false, fmt.Errorf("glTF bufferView[%d] byteStride %d smaller than element size %d", bvIdx, stride, elemBytes)
+	}
+	if acc.Count > 0 {
+		reqBytes := int64(acc.Count-1)*int64(stride) + int64(elemBytes)
+		if bv.ByteLength > 0 && int64(acc.ByteOffset)+reqBytes > int64(bv.ByteLength) {
+			return 0, false, fmt.Errorf("glTF accessor[%d] exceeds bufferView[%d] byteLength", idx, bvIdx)
+		}
+		bufLen := doc.Buffers[bv.Buffer].ByteLength
+		if bufLen > 0 && int64(bv.ByteOffset)+int64(acc.ByteOffset)+reqBytes > int64(bufLen) {
+			return 0, false, fmt.Errorf("glTF accessor[%d] exceeds buffer[%d] byteLength", idx, bv.Buffer)
+		}
+	}
+	return acc.Count * numComp, true, nil
+}
+
+func trimECMASpaceString(s string) string {
+	return strings.TrimFunc(s, isECMASpace)
 }
 
 // Why: Match ECMAScript String.prototype.trim() / \s+ (which treats U+FEFF BOM as
