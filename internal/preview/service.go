@@ -160,11 +160,11 @@ func (s *Service) Ping(ctx context.Context) error {
 // imports while allowing internal/mcp to mount all preview routes through its single
 // centralized registerRoute auth/CSRF pipeline.
 func (s *Service) RegisterRoutes(register func(RouteSpec) error) error {
-	if s == nil {
-		return nil
-	}
 	if register == nil {
 		return errors.New("preview route registrar is required")
+	}
+	if s == nil {
+		return nil
 	}
 	return register(RouteSpec{
 		Pattern:  URLPathPrefix,

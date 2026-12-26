@@ -366,16 +366,16 @@ auth:
 #### 统一鉴权来源、Fail-Closed CSRF 边界与 Cloudflare Tunnel 前置不变量
 
 - **公网 Origin 基准（`auth.public_origin`）**：所有非 `local_dev_bypass` 部署（含纯 `cloudflare_access`、`both` 与 `oauth`）启动时必须解析出有效的公网 `Origin`（优先读取无路径的 `auth.public_origin` / `WORKSPACE_MCP_AUTH_PUBLIC_ORIGIN`，未配置时回退至 `auth.oauth.public_url` 的 origin，两者同时配置且不一致时启动 fail-fast 报错）。`local_dev_bypass: true` 未显式配置 origin 时，自动按监听端口派生同端口回环集合 `{http://localhost:<port>, http://127.0.0.1:<port>, http://[::1]:<port>}`。
-- **集中式 Fail-Closed CSRF 边界**：全部 HTTP 路由统一经 `registerRoute` 挂载并在受保护路由（`/mcp`、`<tasks-path>`、`<tasks-path>/api/...`、`POST <tasks-path>/logout`、`POST <tasks-path>/login`、`POST /oauth/authorize`）执行 `auth -> CSRF -> handler`：
-  - `TRACE` 一律返回 `405`；`GET`/`HEAD`/`OPTIONS` 放行；
-  - 合法 `Authorization: Bearer` 与显式白名单放行的 CF Edge Service Token 豁免 CSRF；无效、畸形或重复的 `Authorization` 头直接返回 `401`，绝不回退至 Cookie；
-  - `auth.mode: "both"` 下内置 Dashboard 会话 Cookie 优先级严格高于 Cloudflare Access，内置会话无效或过期时直接返回 `401`（不静默回退 CF）；
+- **集中式 Fail-Closed CSRF 边界**：全部核心 HTTP 路由（含 `/mcp`、OAuth 端点、Tasks 面板、图标路由、`/healthz`、`review_http` 与 `preview.Service.RegisterRoutes`）统一经 `registerRoute` 挂载，并在受保护路由（`/mcp`、`<tasks-path>`、`<tasks-path>/api/...`、`POST <tasks-path>/logout`、`POST <tasks-path>/login`、`POST /oauth/authorize`）按 `auth -> CSRF -> handler` 顺序执行校验（独立侧载模块按 `SideloadModule` 生命周期合约接入）：
+  - 进入 CSRF 守卫后的受保护路由对 `TRACE` 返回 `405`（未鉴权请求先由外层鉴权返回 `401`/跳转），对 `GET`/`HEAD`/`OPTIONS` 放行；
+  - 在 `oauth` / `both` 模式的鉴权路由（`/mcp` 与 Dashboard 路由）上，合法 `Authorization: Bearer` 与显式白名单放行的 CF Edge Service Token 豁免 CSRF，无效、畸形或重复的 `Authorization` 头直接返回 `401`（绝不回退 Cookie）；纯 `cloudflare_access` 模式拒绝一切 `Authorization` 头（返回 `401`）；无鉴权表单路由（`POST <tasks-path>/login`、`POST /oauth/authorize`）不消费 `Authorization`，始终强制同源 CSRF 头校验；
+  - `auth.mode: "both"` 下，Dashboard 路由（`<tasks-path>`、`<tasks-path>/api/...`、`POST <tasks-path>/logout`）中内置 Dashboard 会话 Cookie 优先级严格高于 Cloudflare Access，内置会话无效或过期时直接返回 `401`（不静默回退 CF）；`/mcp` 则由 `MultiAuthVerifier` 执行 `Bearer > CF` 校验，内置会话 Cookie 仅作为浏览器来源标记用于强制 CSRF（不作为 `/mcp` 鉴权凭证）；
   - 浏览器会话与内置登录/授权表单（`POST <tasks-path>/login`、`POST /oauth/authorize`）强制校验 `Origin`（精确匹配预期 origin）与 `Sec-Fetch-Site: same-origin`（拒绝重复头或双头同时缺失，双头并存须同时满足；旧版依赖 `X-Requested-With` 的调用脚本须迁移至同源头或 Bearer Token）；
-  - `local_dev_bypass: true` 仅对同时省略 `Origin` 与 `Sec-Fetch-Site` 的本地 CLI/脚本请求免 CSRF，一旦携带任一浏览器头仍强制执行同端口回环同源校验；
+  - `local_dev_bypass: true` 仅对同时省略 `Origin` 与 `Sec-Fetch-Site` 的本地 CLI/脚本请求免 CSRF；一旦携带任一头即触发对应头的严格校验（存在 `Origin` 时须匹配显式配置的 origin，未显式配置时匹配同端口回环集合；存在 `Sec-Fetch-Site` 时须为 `same-origin`）；
   - 非浏览器协议与公开/签名端点（`POST /oauth/token`、`/.well-known/*`、`/healthz`、图标路由、`sideload.subagent.review_http.path` 及签名公开预览路由）显式豁免 `Origin`/`Sec-Fetch-Site` 校验。
 - **Cloudflare Access Service Token CSRF 豁免与直连防护前置不变量**：
   - 默认 `auth.cloudflare_access.allow_service_token_csrf_bypass: false`（即便通过 `Cf-Access-Jwt-Assertion` 鉴权也视为浏览器会话并强制 CSRF）。
-  - 若无头 CLI/CI 需通过 CF Service Token 免 CSRF 访问 `POST /mcp`，须同时显式开启 `allow_service_token_csrf_bypass: true`（`WORKSPACE_MCP_AUTH_CF_ALLOW_SERVICE_TOKEN_CSRF_BYPASS`）并配置非空白名单 `allowed_service_token_ids`（`WORKSPACE_MCP_AUTH_CF_ALLOWED_SERVICE_TOKEN_IDS`，精确匹配 JWT `common_name` 声明，空列表启动 fail-fast 拒绝）；且请求一旦携带任意 `CF_Authorization` 或内置会话 Cookie，仍无条件强制 CSRF。
+  - 若无头 CLI/CI 需通过 CF Service Token 免 CSRF 访问 `POST /mcp`，须同时显式开启 `allow_service_token_csrf_bypass: true`（`WORKSPACE_MCP_AUTH_CF_ALLOW_SERVICE_TOKEN_CSRF_BYPASS`）并配置非空白名单 `allowed_service_token_ids`（`WORKSPACE_MCP_AUTH_CF_ALLOWED_SERVICE_TOKEN_IDS`，精确匹配 JWT `common_name` 声明，空列表启动 fail-fast 拒绝）；当走 CF Service Token 鉴权（未携带 `Authorization` 头）时，请求一旦附带任意 `CF_Authorization` 或内置会话 Cookie，仍无条件强制 CSRF。
   - **前置部署不变量**：使用 Cloudflare Access 模式时，**严禁将 `workspace-mcp` 监听端口直接暴露在公网 IP 上绕过 Cloudflare Tunnel / 边缘防火墙**（建议仅监听回环 `127.0.0.1:8080` 或受控内网并由 `cloudflared` 转发，同时配置 `server.allowed_hosts`），以确保所有外部流量均经过 Cloudflare Access 边缘鉴权与 JWKS 校验。
 
 ### 4.6 日常运维与常见问题
