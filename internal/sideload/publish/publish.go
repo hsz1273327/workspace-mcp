@@ -64,20 +64,22 @@ type publishedRecord struct {
 // prepared outside WithPublishGate so PublishStaged can execute only metadata
 // conflict checks and atomic renames inside the short publish critical section.
 type StagedBatch struct {
-	canonicalRoot string
-	destRoot      *os.Root
-	rootInfo      os.FileInfo
-	items         []stagedItem
-	createdDirs   []safefs.CreatedDir
-	closed        bool
-	handle        *publishHandle
+	canonicalRoot  string
+	destRoot       *os.Root
+	rootInfo       os.FileInfo
+	items          []stagedItem
+	createdDirs    []safefs.CreatedDir
+	pendingPrune   map[string]struct{}
+	cleanupStarted bool
+	closed         bool
+	handle         *publishHandle
 }
 
 // Cleanup removes any unpublished staged temp files, prunes newly created empty
 // directories through the pinned destRoot, and closes all open root handles.
 // Returns a non-nil error listing residual paths if any removal fails.
 func (b *StagedBatch) Cleanup() error {
-	if b == nil || b.closed {
+	if b == nil {
 		return nil
 	}
 	st, unlock := lockRootDir(b.canonicalRoot)
@@ -89,12 +91,12 @@ func (b *StagedBatch) cleanupLocked(st *rootDirState) error {
 	if b == nil || b.closed {
 		return nil
 	}
-	b.closed = true
+	b.cleanupStarted = true
 	var residual []string
 	var firstErr error
-	parentRels := make([]string, 0, len(b.items))
+	releasedParentRels := make([]string, 0, len(b.items))
+	remaining := make([]stagedItem, 0)
 	for _, item := range b.items {
-		parentRels = append(parentRels, item.parentRel)
 		if rmErr := item.dirRoot.Remove(item.stagedName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			stagedRel := item.stagedName
 			if item.parentRel != "." && item.parentRel != "" {
@@ -104,13 +106,35 @@ func (b *StagedBatch) cleanupLocked(st *rootDirState) error {
 			if firstErr == nil {
 				firstErr = rmErr
 			}
+			//Why: Keep failed items open and tracked so a subsequent Cleanup()
+			// retry can re-attempt removal instead of reporting false success.
+			remaining = append(remaining, item)
+			continue
 		}
+		releasedParentRels = append(releasedParentRels, item.parentRel)
 		_ = item.dirRoot.Close()
 	}
-	toPrune := st.releaseStagedDirs(parentRels, b.createdDirs)
-	dirErr := safefs.RemoveEmptyDirsVerifiedInRoot(b.destRoot, toPrune)
-	if b.destRoot != nil {
-		_ = b.destRoot.Close()
+	b.items = remaining
+	newCandidates := st.decrementStagedRefs(releasedParentRels, b.createdDirs)
+	b.createdDirs = nil
+	if len(newCandidates) > 0 {
+		if b.pendingPrune == nil {
+			b.pendingPrune = make(map[string]struct{}, len(newCandidates))
+		}
+		for rel := range newCandidates {
+			b.pendingPrune[rel] = struct{}{}
+		}
+	}
+	dirErr := st.pruneIdleTrackedInRoot(b.destRoot, b.pendingPrune)
+	if firstErr == nil && dirErr == nil {
+		//Why: Only mark closed and close destRoot once all staged files and
+		// empty directories are cleanly removed so residual failures stay retryable.
+		b.pendingPrune = nil
+		b.closed = true
+		if b.destRoot != nil {
+			_ = b.destRoot.Close()
+			b.destRoot = nil
+		}
 	}
 	if firstErr != nil && dirErr != nil {
 		return fmt.Errorf("residual staged files %v (%v); %w", residual, firstErr, dirErr)
@@ -249,7 +273,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 // PublishStaged executes the short critical-section phase (metadata conflict check
 // + atomic no-overwrite link/remove + rollback on failure) for a pre-staged batch.
 func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, func() error, error) {
-	if batch == nil || batch.closed || len(batch.items) == 0 {
+	if batch == nil || batch.closed || batch.cleanupStarted || len(batch.items) == 0 {
 		return nil, nil, errcode.New(errcode.InvalidArtifact, "no staged artifacts to publish")
 	}
 	if err := verifyStagedHandles(batch); err != nil {

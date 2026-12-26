@@ -27,6 +27,7 @@ type publishHandle struct {
 	records    []publishedRecord
 	promoted   []string
 	dropped    *atomic.Bool
+	committed  bool
 	rolledBack bool
 }
 
@@ -54,22 +55,30 @@ func newPublishHandle(canonical string, rootInfo os.FileInfo, records []publishe
 func (h *publishHandle) commit() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.committed || h.rolledBack {
+		return
+	}
+	//Why: Mark committed under h.mu so a subsequent or concurrent rollback()
+	// becomes a safe no-op and never deletes committed artifacts.
+	h.committed = true
 	if h.dropped.CompareAndSwap(false, true) {
 		releasePromotedRefsOnly(h.canonical, h.promoted)
+	} else {
+		dropIdleTrackedOnly(h.canonical, h.promoted)
 	}
 }
 
 func (h *publishHandle) rollback() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.rolledBack {
+	if h.committed || h.rolledBack {
 		return nil
 	}
 	err := rollbackPublishedRecords(h.canonical, h.rootInfo, h.records, h.promoted, h.dropped)
 	if err == nil {
 		//Why: Only mark rolledBack after a clean rollback so failed attempts
-		// remain observable on retry, while h.dropped (atomic.Bool) guarantees
-		// pubRefs are released at most once across all calls.
+		// remain observable and retryable, while h.dropped (atomic.Bool)
+		// guarantees pubRefs are released at most once across all calls.
 		h.rolledBack = true
 	}
 	return err
@@ -194,11 +203,14 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 		}
 	}
 	st, unlock := lockRootDir(canonicalRoot)
-	var toPrune []safefs.CreatedDir
 	if pubDropped == nil || pubDropped.CompareAndSwap(false, true) {
-		toPrune = st.releasePublishedDirs(promotedDirs)
+		_ = st.decrementPublishedRefs(promotedDirs)
 	}
-	dirErr := safefs.RemoveEmptyDirsVerifiedInRoot(baseRoot, toPrune)
+	candidates := make(map[string]struct{}, len(promotedDirs))
+	for _, rel := range promotedDirs {
+		candidates[rel] = struct{}{}
+	}
+	dirErr := st.pruneIdleTrackedInRoot(baseRoot, candidates)
 	unlock()
 	if firstErr != nil && dirErr != nil {
 		return fmt.Errorf("residual paths %v (%v); %w", residual, firstErr, dirErr)
@@ -211,6 +223,17 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 
 func releasePromotedRefsOnly(canonicalRoot string, promotedDirs []string) {
 	st, unlock := lockRootDir(canonicalRoot)
-	_ = st.releasePublishedDirs(promotedDirs)
+	candidates := st.decrementPublishedRefs(promotedDirs)
+	st.dropIdleTracked(candidates)
+	unlock()
+}
+
+func dropIdleTrackedOnly(canonicalRoot string, promotedDirs []string) {
+	st, unlock := lockRootDir(canonicalRoot)
+	candidates := make(map[string]struct{}, len(promotedDirs))
+	for _, rel := range promotedDirs {
+		candidates[rel] = struct{}{}
+	}
+	st.dropIdleTracked(candidates)
 	unlock()
 }

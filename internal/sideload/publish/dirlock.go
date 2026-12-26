@@ -1,8 +1,11 @@
 package publish
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/hsz1273327/workspace-mcp/internal/safefs"
@@ -138,10 +141,10 @@ func (s *rootDirState) promotePublishedDirs(parentRels []string) []string {
 	return promoted
 }
 
-// releaseStagedDirs decrements activeRefs for a failed/aborted batch and pops
-// any tracked directories whose activeRefs and pubRefs are both zero.
-func (s *rootDirState) releaseStagedDirs(parentRels []string, createdDirs []safefs.CreatedDir) []safefs.CreatedDir {
-	candidates := make(map[string]struct{}, len(createdDirs))
+// decrementStagedRefs decrements activeRefs for removed staged items and
+// returns the candidate tracked directory paths to consider for pruning.
+func (s *rootDirState) decrementStagedRefs(parentRels []string, createdDirs []safefs.CreatedDir) map[string]struct{} {
+	candidates := make(map[string]struct{}, len(createdDirs)+len(parentRels))
 	for _, rel := range parentRels {
 		for _, anc := range dirAncestors(rel) {
 			if td, ok := s.tracked[anc]; ok {
@@ -157,12 +160,12 @@ func (s *rootDirState) releaseStagedDirs(parentRels []string, createdDirs []safe
 			candidates[d.Rel] = struct{}{}
 		}
 	}
-	return s.popIdleTracked(candidates)
+	return candidates
 }
 
-// releasePublishedDirs decrements pubRefs for a rolling-back published batch
-// and pops any tracked directories whose activeRefs and pubRefs are both zero.
-func (s *rootDirState) releasePublishedDirs(promotedRels []string) []safefs.CreatedDir {
+// decrementPublishedRefs decrements pubRefs for a published batch and returns
+// the candidate tracked directory paths.
+func (s *rootDirState) decrementPublishedRefs(promotedRels []string) map[string]struct{} {
 	candidates := make(map[string]struct{}, len(promotedRels))
 	for _, rel := range promotedRels {
 		if td, ok := s.tracked[rel]; ok {
@@ -172,18 +175,60 @@ func (s *rootDirState) releasePublishedDirs(promotedRels []string) []safefs.Crea
 			candidates[rel] = struct{}{}
 		}
 	}
-	return s.popIdleTracked(candidates)
+	return candidates
 }
 
-func (s *rootDirState) popIdleTracked(candidates map[string]struct{}) []safefs.CreatedDir {
-	var toPrune []safefs.CreatedDir
+// dropIdleTracked removes idle tracked entries from memory without touching
+// the filesystem (used by Commit, GC backstop, and root-mismatch aborts).
+func (s *rootDirState) dropIdleTracked(candidates map[string]struct{}) {
 	for rel := range candidates {
 		td, ok := s.tracked[rel]
 		if !ok || td.activeRefs > 0 || td.pubRefs > 0 {
 			continue
 		}
 		delete(s.tracked, rel)
-		toPrune = append(toPrune, td.dir)
 	}
-	return toPrune
+}
+
+// pruneIdleTrackedInRoot removes idle tracked directories in deepest-first
+// order via inode-verified root removal, deleting each entry from s.tracked
+// only once removal succeeds so transient blockers (e.g. ENOTEMPTY) remain
+// observable and retryable on subsequent Cleanup/rollback calls.
+func (s *rootDirState) pruneIdleTrackedInRoot(baseRoot *os.Root, candidates map[string]struct{}) error {
+	if baseRoot == nil || len(candidates) == 0 {
+		return nil
+	}
+	idle := make([]string, 0, len(candidates))
+	for rel := range candidates {
+		td, ok := s.tracked[rel]
+		if !ok || td.activeRefs > 0 || td.pubRefs > 0 {
+			continue
+		}
+		idle = append(idle, rel)
+	}
+	if len(idle) == 0 {
+		return nil
+	}
+	sort.Slice(idle, func(i, j int) bool {
+		di, dj := strings.Count(idle[i], "/"), strings.Count(idle[j], "/")
+		if di != dj {
+			return di > dj
+		}
+		return idle[i] > idle[j]
+	})
+	var errs []error
+	for _, rel := range idle {
+		td, ok := s.tracked[rel]
+		if !ok || td.activeRefs > 0 || td.pubRefs > 0 {
+			continue
+		}
+		if err := safefs.RemoveEmptyDirsVerifiedInRoot(baseRoot, []safefs.CreatedDir{td.dir}); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		//Why: Only delete from s.tracked after verified removal succeeds so
+		// retryable failures (e.g. ENOTEMPTY) stay tracked until pruned.
+		delete(s.tracked, rel)
+	}
+	return errors.Join(errs...)
 }

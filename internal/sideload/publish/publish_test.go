@@ -1015,3 +1015,242 @@ func TestConcurrentDoubleRollbackWithSharedPublishedAncestor(t *testing.T) {
 		t.Fatalf("expected rootStates[%q] reclaimed after both rollbacks", canonicalDest)
 	}
 }
+
+func TestCommitThenRollbackIsNoOpAndConcurrentCommitRollback(t *testing.T) {
+	t.Run("commit_then_rollback_preserves_artifact", func(t *testing.T) {
+		dest := t.TempDir()
+		canonicalDest, err := filepath.EvalSymlinks(dest)
+		if err != nil {
+			t.Fatalf("EvalSymlinks: %v", err)
+		}
+		srcDir := t.TempDir()
+		srcFile := filepath.Join(srcDir, "a.bin")
+		if err := os.WriteFile(srcFile, []byte("keep-me"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		batch, err := Stage(dest, []ArtifactSpec{{
+			SourceRoot: srcDir,
+			SourcePath: srcFile,
+			RelPath:    "committed/sub/a.bin",
+			MIME:       "application/octet-stream",
+		}}, Limits{})
+		if err != nil {
+			t.Fatalf("Stage: %v", err)
+		}
+		_, rb, err := PublishStaged(batch)
+		if err != nil {
+			t.Fatalf("PublishStaged: %v", err)
+		}
+
+		batch.Commit()
+		if err := rb(); err != nil {
+			t.Fatalf("rollback after Commit returned error: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(dest, "committed", "sub", "a.bin"))
+		if err != nil {
+			t.Fatalf("expected committed artifact to remain intact after rollback: %v", err)
+		}
+		if string(got) != "keep-me" {
+			t.Fatalf("unexpected committed content %q", string(got))
+		}
+		rootStatesMu.Lock()
+		_, stillPresent := rootStates[canonicalDest]
+		rootStatesMu.Unlock()
+		if stillPresent {
+			t.Fatalf("expected rootStates[%q] reclaimed after Commit+rollback", canonicalDest)
+		}
+	})
+
+	t.Run("concurrent_commit_and_rollback", func(t *testing.T) {
+		for round := 0; round < 6; round++ {
+			dest := t.TempDir()
+			canonicalDest, err := filepath.EvalSymlinks(dest)
+			if err != nil {
+				t.Fatalf("EvalSymlinks: %v", err)
+			}
+			srcDir := t.TempDir()
+			srcFile := filepath.Join(srcDir, "a.bin")
+			if err := os.WriteFile(srcFile, []byte("race-data"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			batch, err := Stage(dest, []ArtifactSpec{{
+				SourceRoot: srcDir,
+				SourcePath: srcFile,
+				RelPath:    "race/sub/a.bin",
+				MIME:       "application/octet-stream",
+			}}, Limits{})
+			if err != nil {
+				t.Fatalf("Stage: %v", err)
+			}
+			_, rb, err := PublishStaged(batch)
+			if err != nil {
+				t.Fatalf("PublishStaged: %v", err)
+			}
+
+			start := make(chan struct{})
+			errCh := make(chan error, 4)
+			var wg sync.WaitGroup
+			for i := 0; i < 4; i++ {
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					<-start
+					batch.Commit()
+				}()
+				go func() {
+					defer wg.Done()
+					<-start
+					errCh <- rb()
+				}()
+			}
+			close(start)
+			wg.Wait()
+			close(errCh)
+			for e := range errCh {
+				if e != nil {
+					t.Fatalf("round %d concurrent rollback error: %v", round, e)
+				}
+			}
+
+			// Either Commit won (file exists) or rollback won (dir cleanly pruned).
+			_, fileErr := os.Stat(filepath.Join(dest, "race", "sub", "a.bin"))
+			_, dirErr := os.Stat(filepath.Join(dest, "race"))
+			if fileErr != nil && (!os.IsNotExist(fileErr) || !os.IsNotExist(dirErr)) {
+				t.Fatalf("round %d inconsistent post-race state: fileErr=%v dirErr=%v", round, fileErr, dirErr)
+			}
+			rootStatesMu.Lock()
+			_, stillPresent := rootStates[canonicalDest]
+			rootStatesMu.Unlock()
+			if stillPresent {
+				t.Fatalf("round %d expected rootStates[%q] reclaimed", round, canonicalDest)
+			}
+		}
+	})
+}
+
+func TestCleanupRetryAfterResidualFailure(t *testing.T) {
+	dest := t.TempDir()
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "a.bin")
+	if err := os.WriteFile(srcFile, []byte("staged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(dest, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcFile,
+		RelPath:    "nested/sub/a.bin",
+		MIME:       "application/octet-stream",
+	}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+
+	blocker := filepath.Join(dest, "nested", "sub", "blocker.txt")
+	if err := os.WriteFile(blocker, []byte("hold"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First Cleanup removes staged temp file but fails pruning non-empty dirs.
+	if err := batch.Cleanup(); err == nil {
+		t.Fatalf("expected Cleanup to fail while blocker exists")
+	}
+	// PublishStaged must refuse a batch whose Cleanup already started.
+	if _, _, err := PublishStaged(batch); err == nil {
+		t.Fatalf("expected PublishStaged to reject partially cleaned batch")
+	}
+	// Retry while blocker still exists must keep returning residual error (not nil).
+	if err := batch.Cleanup(); err == nil {
+		t.Fatalf("expected second Cleanup retry to still fail while blocker exists")
+	}
+
+	// Removing blocker allows retry to prune nested/ and reclaim rootStates.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Cleanup(); err != nil {
+		t.Fatalf("expected Cleanup retry after removing blocker to succeed: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "nested")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected nested/ to be pruned after Cleanup retry, statErr=%v", statErr)
+	}
+	if err := batch.Cleanup(); err != nil {
+		t.Fatalf("expected idempotent Cleanup after success to return nil: %v", err)
+	}
+	rootStatesMu.Lock()
+	_, stillPresent := rootStates[canonicalDest]
+	rootStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected rootStates[%q] reclaimed after Cleanup retry", canonicalDest)
+	}
+}
+
+func TestRollbackRetryAfterENOTEMPTYBlocker(t *testing.T) {
+	dest := t.TempDir()
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "a.bin")
+	if err := os.WriteFile(srcFile, []byte("published"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(dest, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcFile,
+		RelPath:    "nested/sub/a.bin",
+		MIME:       "application/octet-stream",
+	}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	_, rb, err := PublishStaged(batch)
+	if err != nil {
+		t.Fatalf("PublishStaged: %v", err)
+	}
+
+	blocker := filepath.Join(dest, "nested", "sub", "blocker.txt")
+	if err := os.WriteFile(blocker, []byte("hold"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First rollback removes a.bin but fails pruning nested/sub due to blocker.
+	if err := rb(); err == nil {
+		t.Fatalf("expected rollback to fail while blocker exists")
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "nested", "sub", "a.bin")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected published a.bin to be removed on first rollback, statErr=%v", statErr)
+	}
+	// Retry while blocker still exists must continue returning residual error.
+	if err := rb(); err == nil {
+		t.Fatalf("expected second rollback retry to still fail while blocker exists")
+	}
+
+	// Removing blocker allows retry to prune nested/ and reclaim rootStates.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := rb(); err != nil {
+		t.Fatalf("expected rollback retry after removing blocker to succeed: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "nested")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected nested/ to be pruned after rollback retry, statErr=%v", statErr)
+	}
+	if err := rb(); err != nil {
+		t.Fatalf("expected idempotent rollback after success to return nil: %v", err)
+	}
+	rootStatesMu.Lock()
+	_, stillPresent := rootStates[canonicalDest]
+	rootStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected rootStates[%q] reclaimed after rollback retry", canonicalDest)
+	}
+}
