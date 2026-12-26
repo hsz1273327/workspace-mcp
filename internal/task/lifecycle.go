@@ -116,10 +116,27 @@ func (m *Manager) CancelActiveRuns() {
 	m.shuttingDown = true
 	//Why: Mark running background tasks as killRequested before canceling shutdownCtx so
 	// watchBGTask classifies shutdown-driven termination as BGStatusKilled rather than BGStatusFailed.
+	var queuedCancels []func()
+	now := time.Now()
 	for _, bt := range m.tasks {
 		bt.mu.Lock()
-		if bt.info.Status == BGStatusRunning {
+		switch bt.info.Status {
+		case BGStatusRunning:
 			bt.killRequested = true
+		case BGStatusQueued:
+			//Why: Queued tasks have no running child process; immediately terminalize them
+			// to BGStatusKilled and close doneCh so shutdown never stalls waiting on a worker.
+			bt.killRequested = true
+			bt.killRequestedAt = now
+			bt.info.Status = BGStatusKilled
+			bt.info.ExitCode = -1
+			fin := now
+			bt.info.FinishedAt = &fin
+			if bt.customCancel != nil {
+				queuedCancels = append(queuedCancels, bt.customCancel)
+				bt.customCancel = nil
+			}
+			closeDoneOnce(bt)
 		}
 		bt.mu.Unlock()
 	}
@@ -134,6 +151,9 @@ func (m *Manager) CancelActiveRuns() {
 		shutdownCancel()
 	}
 	for _, cancelFn := range syncCancels {
+		cancelFn()
+	}
+	for _, cancelFn := range queuedCancels {
 		cancelFn()
 	}
 }

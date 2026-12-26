@@ -458,7 +458,7 @@ func (m *Manager) reserveBGSlot(taskID, repoRoot string, readOnly bool, extraChe
 	active := 0
 	for _, t := range m.tasks {
 		t.mu.Lock()
-		if t.info.Status == BGStatusRunning {
+		if isActiveBGStatus(t.info.Status) {
 			active++
 		}
 		t.mu.Unlock()

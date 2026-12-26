@@ -94,7 +94,7 @@ func TestTasksUITail_DistinguishesNotFoundFromInternalError(t *testing.T) {
 	t.Cleanup(func() { tailBGAuthorizedFn = origTail })
 
 	// 1. Missing task maps to 404.
-	tailBGAuthorizedFn = func(*task.Manager, string, int, func(string) error) (*task.PollResult, error) {
+	tailBGAuthorizedFn = func(*task.Manager, string, int, func(task.BGTaskInfo) error) (*task.PollResult, error) {
 		return nil, fmt.Errorf("%w: %q", task.ErrTaskNotFound, "bg-missing")
 	}
 	req := httptest.NewRequest(http.MethodGet, "/tasks/api/bg-missing", nil)
@@ -106,7 +106,7 @@ func TestTasksUITail_DistinguishesNotFoundFromInternalError(t *testing.T) {
 	}
 
 	// 2. Unexpected internal error maps to 500 with generic message, not 404.
-	tailBGAuthorizedFn = func(*task.Manager, string, int, func(string) error) (*task.PollResult, error) {
+	tailBGAuthorizedFn = func(*task.Manager, string, int, func(task.BGTaskInfo) error) (*task.PollResult, error) {
 		return nil, errors.New("unexpected backend read failure")
 	}
 	req = httptest.NewRequest(http.MethodGet, "/tasks/api/bg-1", nil)

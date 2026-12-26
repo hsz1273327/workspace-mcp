@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/base64"
@@ -28,8 +27,8 @@ const (
 
 var (
 	errTasksUIAccessDenied = errors.New("access denied for task project")
-	tailBGAuthorizedFn     = func(m *task.Manager, id string, maxBytes int, authorize func(project string) error) (*task.PollResult, error) {
-		return m.TailBGAuthorized(id, maxBytes, authorize)
+	tailBGAuthorizedFn     = func(m *task.Manager, id string, maxBytes int, authorize func(info task.BGTaskInfo) error) (*task.PollResult, error) {
+		return m.TailBGAuthorizedInfo(id, maxBytes, authorize)
 	}
 )
 
@@ -411,15 +410,15 @@ func (h *tasksUIHandler) handleAPIList(w http.ResponseWriter, r *http.Request, c
 	all := h.deps.Tasks.ListBG()
 	visible := make([]task.BGTaskInfo, 0, len(all))
 	for _, info := range all {
-		if !taskVisibleToClient(r.Context(), h.authz, info.Project) {
+		if !taskVisibleToClientInfo(r.Context(), h.authz, info) {
 			continue
 		}
 		visible = append(visible, info)
 	}
-	// Sort: running first (newest started first), then finished (newest finished first).
+	// Sort: active (running/queued) first (newest started first), then finished (newest finished first).
 	sort.Slice(visible, func(i, j int) bool {
-		iRun := visible[i].Status == task.BGStatusRunning
-		jRun := visible[j].Status == task.BGStatusRunning
+		iRun := task.IsActiveBGStatus(visible[i].Status)
+		jRun := task.IsActiveBGStatus(visible[j].Status)
 		if iRun != jRun {
 			return iRun
 		}
@@ -486,8 +485,8 @@ func (h *tasksUIHandler) handleAPITaskKill(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
 		return
 	}
-	killed, killErr := h.deps.Tasks.KillBGAuthorized(taskID, func(project string) error {
-		if !taskVisibleToClient(r.Context(), h.authz, project) {
+	killed, killErr := h.deps.Tasks.KillBGAuthorizedInfo(taskID, func(info task.BGTaskInfo) error {
+		if !taskVisibleToClientInfo(r.Context(), h.authz, info) {
 			return errTasksUIAccessDenied
 		}
 		return nil
@@ -521,8 +520,8 @@ func (h *tasksUIHandler) handleAPITaskOutput(w http.ResponseWriter, r *http.Requ
 	//Why: Authorize owning project BEFORE reading/copying task output and return a
 	// uniform 404 for both nonexistent and out-of-scope tasks so project-restricted
 	// clients cannot probe whether an arbitrary task ID exists.
-	pollRes, err := tailBGAuthorizedFn(h.deps.Tasks, taskID, tasksOutputMaxBytes, func(project string) error {
-		if !taskVisibleToClient(r.Context(), h.authz, project) {
+	pollRes, err := tailBGAuthorizedFn(h.deps.Tasks, taskID, tasksOutputMaxBytes, func(info task.BGTaskInfo) error {
+		if !taskVisibleToClientInfo(r.Context(), h.authz, info) {
 			return errTasksUIAccessDenied
 		}
 		return nil
@@ -547,16 +546,6 @@ func (h *tasksUIHandler) handleAPITaskOutput(w http.ResponseWriter, r *http.Requ
 		"session_id": pollRes.Task.SessionID,
 		"truncated":  pollRes.Truncated,
 	})
-}
-
-func taskVisibleToClient(ctx context.Context, authz *security.ClientAuthorizer, projectID string) bool {
-	if !authz.HasProjectRestriction(ctx) {
-		return true
-	}
-	if strings.TrimSpace(projectID) == "" {
-		return false
-	}
-	return authz.AuthorizeProject(ctx, projectID)
 }
 
 func renderTasksLogin(w http.ResponseWriter, status int, data tasksLoginTemplateData) {

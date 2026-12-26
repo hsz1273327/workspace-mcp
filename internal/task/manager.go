@@ -69,12 +69,31 @@ type SyncResult struct {
 type BGStatus string
 
 const (
+	BGStatusQueued    BGStatus = "queued"
 	BGStatusRunning   BGStatus = "running"
 	BGStatusCompleted BGStatus = "completed"
 	BGStatusFailed    BGStatus = "failed"
 	BGStatusKilled    BGStatus = "killed"
 	BGStatusTimedOut  BGStatus = "timed_out"
 )
+
+// IsActiveBGStatus reports whether s represents an in-flight (queued or running) task.
+func IsActiveBGStatus(s BGStatus) bool {
+	return s == BGStatusQueued || s == BGStatusRunning
+}
+
+// IsTerminalBGStatus reports whether s represents a completed terminal task state.
+func IsTerminalBGStatus(s BGStatus) bool {
+	return s == BGStatusCompleted || s == BGStatusFailed || s == BGStatusKilled || s == BGStatusTimedOut
+}
+
+func isActiveBGStatus(s BGStatus) bool {
+	return IsActiveBGStatus(s)
+}
+
+func isTerminalBGStatus(s BGStatus) bool {
+	return IsTerminalBGStatus(s)
+}
 
 // BGTaskKind categorizes the origin of a background task so workflow evidence
 // checks can distinguish real shell/test runs from clone/lifecycle/subagent jobs.
@@ -88,23 +107,27 @@ const (
 	BGTaskKindReview       BGTaskKind = "review"
 	BGTaskKindSubagent     BGTaskKind = "subagent"
 	BGTaskKindExternal     BGTaskKind = "external"
+	BGTaskKindBlender      BGTaskKind = "blender_run"
+	BGTaskKindComfyUI      BGTaskKind = "comfyui_run"
 )
 
 // BGTaskInfo is an immutable snapshot of a background task's metadata.
 type BGTaskInfo struct {
-	ID          string       `json:"id"`
-	Kind        BGTaskKind   `json:"kind,omitempty"`
-	Project     string       `json:"project,omitempty"`
-	WorkDir     string       `json:"work_dir"`
-	Command     string       `json:"command"`
-	Status      BGStatus     `json:"status"`
-	ExitCode    int          `json:"exit_code"`
-	StartedAt   time.Time    `json:"started_at"`
-	FinishedAt  *time.Time   `json:"finished_at,omitempty"`
-	LogPath     string       `json:"log_path,omitempty"`
-	SessionID   string       `json:"session_id,omitempty"`
-	RuntimeMode runtime.Mode `json:"runtime_mode"`
-	TotalBytes  int64        `json:"total_bytes,omitempty"`
+	ID            string       `json:"id"`
+	Kind          BGTaskKind   `json:"kind,omitempty"`
+	Project       string       `json:"project,omitempty"`
+	OwnerClientID string       `json:"owner_client_id,omitempty"`
+	SharedOutput  bool         `json:"shared_output,omitempty"`
+	WorkDir       string       `json:"work_dir"`
+	Command       string       `json:"command"`
+	Status        BGStatus     `json:"status"`
+	ExitCode      int          `json:"exit_code"`
+	StartedAt     time.Time    `json:"started_at"`
+	FinishedAt    *time.Time   `json:"finished_at,omitempty"`
+	LogPath       string       `json:"log_path,omitempty"`
+	SessionID     string       `json:"session_id,omitempty"`
+	RuntimeMode   runtime.Mode `json:"runtime_mode"`
+	TotalBytes    int64        `json:"total_bytes,omitempty"`
 }
 
 // PollResult returns incremental output and updated state for a background task.

@@ -116,7 +116,7 @@ func runServer(configPath string) error {
 		return err
 	}
 
-	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
+	httpRT, err := mcp.NewHTTPRuntime(mcp.Dependencies{
 		Version:     version,
 		Plan:        plan,
 		Config:      cfg,
@@ -130,11 +130,24 @@ func runServer(configPath string) error {
 		Subagent:    subagentEng,
 	})
 	if err != nil {
-		logger.Error("failed to build MCP HTTP handler", "error", err)
+		logger.Error("failed to build MCP HTTP runtime", "error", err)
 		return err
 	}
+	shutdownOrch.RegisterStopAccepting(httpRT.StopAccepting)
+	shutdownOrch.RegisterCancelActive(httpRT.CancelActive)
+	shutdownOrch.RegisterResource(SharedResource{
+		Name:           "mcp_sideload_runtime",
+		RequireDrained: true,
+		Close: func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), defaultTaskDrainTimeout)
+			defer cancel()
+			if cErr := httpRT.Close(closeCtx); cErr != nil {
+				logger.Warn("failed to close MCP sideload runtime", "error", cErr)
+			}
+		},
+	})
 
-	return serveAndDrain(cfg, logger, guard, handler, taskMgr, router, subagentEng, shutdownOrch)
+	return serveAndDrain(cfg, logger, guard, httpRT.Handler, taskMgr, router, subagentEng, shutdownOrch)
 }
 
 func initRuntimeAndSandbox(cfg *config.Config, logger *slog.Logger) (*runtime.Router, *security.OutputProcessor, security.SandboxMode, error) {

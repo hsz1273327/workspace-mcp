@@ -351,7 +351,7 @@ func (m *Manager) hasActiveDockerWorkload() (bool, string) {
 	runningBG := m.pendingBG
 	for _, bt := range m.tasks {
 		bt.mu.Lock()
-		isRunning := bt.info.Status == BGStatusRunning
+		isRunning := isActiveBGStatus(bt.info.Status)
 		bt.mu.Unlock()
 		if isRunning {
 			runningBG++

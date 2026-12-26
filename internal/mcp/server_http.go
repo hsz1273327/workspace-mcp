@@ -17,6 +17,18 @@ import (
 // authentication middleware, along with OAuth 2.0 metadata/endpoints and an unauthenticated
 // health check endpoint.
 func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
+	rt, err := NewHTTPRuntime(deps)
+	if err != nil {
+		return nil, err
+	}
+	return rt.Handler, nil
+}
+
+// NewHTTPRuntime constructs the MCP HTTP mux, starts optional sideload modules with
+// reverse-order rollback on partial startup failure, and returns the ServerRuntime
+// owning lifecycle hooks and the authoritative protected route list derived directly
+// from registered mux routes.
+func NewHTTPRuntime(deps Dependencies) (*ServerRuntime, error) {
 	if deps.Auth == nil {
 		return nil, errors.New("auth verifier is required")
 	}
@@ -99,6 +111,12 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		mux.Handle(preview.URLPathPrefix, deps.Preview.HTTPHandler())
 	}
 
+	protectedRoutes := []string{mcpPath}
+	if deps.Config.Server.TasksUIEnabled {
+		tasksPath := normalizeTasksPath(deps.Config.Server.TasksPath)
+		protectedRoutes = append(protectedRoutes, tasksPath, tasksPath+"/api/")
+	}
+
 	if deps.Subagent != nil && deps.Config.Sideload.Subagent.ReviewHTTP.Enabled {
 		reviewHandler, revErr := NewReviewHTTPHandler(deps)
 		if revErr != nil {
@@ -109,13 +127,21 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 			reviewPath = "/v1/review"
 		}
 		mux.Handle(reviewPath, reviewHandler)
+		//Why: Derive the authoritative protected route set directly from registered mux routes
+		// so downstream Stage 2a-1 CSRF/auth guards never drift from Layer 0 config.
+		protectedRoutes = append(protectedRoutes, reviewPath)
 	}
 
 	registerTasksUIRoutes(mux, deps, authz)
 
 	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))
 
-	return hostAllowlistMiddleware(allowedHosts, healthPath, mux), nil
+	startedMods, modErr := startSideloadModules(srv, mux, deps.SideloadModules)
+	if modErr != nil {
+		return nil, modErr
+	}
+
+	return newServerRuntime(hostAllowlistMiddleware(allowedHosts, healthPath, mux), protectedRoutes, startedMods), nil
 }
 
 type oauthProtectedResourceMetadata struct {

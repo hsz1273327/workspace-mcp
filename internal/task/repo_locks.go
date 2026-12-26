@@ -47,7 +47,7 @@ func (m *Manager) ActiveRepoRoots() map[string]struct{} {
 	}
 	for _, bt := range m.tasks {
 		bt.mu.Lock()
-		if bt.info.Status == BGStatusRunning && bt.repoRoot != "" {
+		if isActiveBGStatus(bt.info.Status) && bt.repoRoot != "" {
 			active[bt.repoRoot] = struct{}{}
 		}
 		bt.mu.Unlock()
@@ -79,7 +79,7 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 		}
 		for _, bt := range m.tasks {
 			bt.mu.Lock()
-			running := bt.info.Status == BGStatusRunning && bt.repoRoot == key
+			running := isActiveBGStatus(bt.info.Status) && bt.repoRoot == key
 			bt.mu.Unlock()
 			if running {
 				m.mu.Unlock()
@@ -296,7 +296,7 @@ func (m *Manager) BeginScopedDispatch(repoRoot string) (func(), error) {
 			status := bt.info.Status
 			repo := bt.repoRoot
 			bt.mu.Unlock()
-			if status == BGStatusRunning && repo == repoRoot {
+			if isActiveBGStatus(status) && repo == repoRoot {
 				m.mu.Unlock()
 				return nil, fmt.Errorf("cannot start role-scoped dispatch while background tasks are actively running in %q", repoRoot)
 			}
@@ -479,7 +479,7 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 		status := bt.info.Status
 		repo := bt.repoRoot
 		bt.mu.Unlock()
-		if status == BGStatusRunning && repo == repoRoot {
+		if isActiveBGStatus(status) && repo == repoRoot {
 			m.mu.Unlock()
 			return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while background tasks are running on the repository", repoRoot)
 		}
