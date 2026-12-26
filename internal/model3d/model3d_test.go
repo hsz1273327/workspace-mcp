@@ -79,6 +79,10 @@ func TestValidateSelfContained(t *testing.T) {
 		{"gltf_v1", "a.gltf", []byte(`{"asset":{"version":"1.0"}}`), true},
 		{"obj_valid", "a.obj", []byte("# comment\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"), false},
 		{"obj_mtllib", "a.obj", []byte("  MTLLIB mat.mtl\nv 0 0 0\n"), true},
+		{"obj_unicode_nbsp_mtllib", "a.obj", []byte("\u00a0mtllib evil.mtl\nv 0 0 0\n"), true},
+		{"obj_unicode_emsp_mtllib", "a.obj", []byte("\u2003mtllib evil.mtl\nv 0 0 0\n"), true},
+		{"gltf_oversized_accessor", "a.gltf", []byte(`{"asset":{"version":"2.0"},"accessors":[{"count":1500001}]}`), true},
+		{"gltf_node_cycle", "a.gltf", []byte(`{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"children":[0]}]}`), true},
 		{"stl_ascii_valid", "a.stl", validASCIISTL, false},
 		{"stl_ascii_empty", "a.stl", []byte("solid empty\nendsolid empty\n"), true},
 		{"stl_binary_valid", "a.stl", buildBinarySTL(1), false},
@@ -111,5 +115,14 @@ func TestValidateOBJNewlineHeavyZeroAlloc(t *testing.T) {
 	})
 	if allocs > 0 {
 		t.Fatalf("validateOBJ allocated %.0f times on newline-heavy OBJ, want 0", allocs)
+	}
+}
+
+func TestValidateBinarySTLTriangleCapBoundary(t *testing.T) {
+	if err := ValidateSelfContained("ok.stl", buildBinarySTL(MaxViewerTriangles)); err != nil {
+		t.Fatalf("expected %d triangles to pass, got %v", MaxViewerTriangles, err)
+	}
+	if err := ValidateSelfContained("too_big.stl", buildBinarySTL(MaxViewerTriangles+1)); err == nil {
+		t.Fatalf("expected %d triangles to be rejected", MaxViewerTriangles+1)
 	}
 }

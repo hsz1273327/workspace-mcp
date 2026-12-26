@@ -71,6 +71,7 @@ func TestView3DMIMEDetectionAndViewerURLGating(t *testing.T) {
 		{"gltf_missing_buf_uri", "nobuf.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}]}`), model3d.MIMEGLTF, false},
 		{"stl_zero_tri", "empty.stl", make([]byte, 84), model3d.MIMESTL, false},
 		{"obj_mtllib", "mat.obj", []byte("mtllib mat.mtl\nv 0 0 0\n"), model3d.MIMEOBJ, false},
+		{"obj_unicode_mtllib", "mat_nb.obj", []byte("\u00a0mtllib evil.mtl\nv 0 0 0\n"), model3d.MIMEOBJ, false},
 		{"png_non_3d", "img.png", []byte("\x89PNG\r\n\x1a\nxxxx"), "image/png", false},
 	}
 
@@ -334,5 +335,30 @@ func TestView3DReadSlotSaturationReturns503(t *testing.T) {
 	}
 	if rec.Header().Get("Retry-After") != "1" {
 		t.Fatalf("Retry-After = %q, want 1", rec.Header().Get("Retry-After"))
+	}
+}
+
+func TestView3DOverCapBinarySTLOmitsViewerURL(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	svc, err := NewService(Options{
+		Store:         &memGalleryStore{items: make(map[string]Artifact)},
+		PublicBaseURL: "https://mcp.example.com",
+		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
+		DefaultTTL:    10 * time.Minute,
+		MaxTTL:        time.Hour,
+		MaxFileBytes:  30 * 1024 * 1024,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	overCap := make([]byte, 84+(model3d.MaxViewerTriangles+1)*50)
+	binary.LittleEndian.PutUint32(overCap[80:84], model3d.MaxViewerTriangles+1)
+	res, err := svc.Create(context.Background(), "huge.stl", overCap, 5*time.Minute, "c1", "test")
+	if err != nil {
+		t.Fatalf("Create over-cap STL: %v", err)
+	}
+	if res.ViewerURL != "" {
+		t.Fatalf("expected empty ViewerURL for %d-triangle STL, got %q", model3d.MaxViewerTriangles+1, res.ViewerURL)
 	}
 }

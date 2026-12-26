@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -19,6 +21,14 @@ const (
 	MIMESTL   = "model/stl"
 	MIMEOBJ   = "model/obj"
 	MIMEBlend = "application/x-blender"
+
+	//Why: Mirror the embedded zero-CDN JS viewer's safety caps on the server so
+	// viewer_url is never issued for a model the browser parser will refuse to render.
+	MaxViewerLines      = 2_000_000
+	MaxViewerVertices   = 1_500_000
+	MaxViewerTriangles  = 500_000
+	MaxViewerNodeDepth  = 64
+	MaxViewerNodeVisits = 4096
 
 	glbMagic     = 0x46546C67 // "glTF" little-endian
 	glbChunkJSON = 0x4E4F534A // "JSON" little-endian
@@ -54,13 +64,14 @@ func IsViewerSupported(filename string) bool {
 	}
 }
 
-// ValidateSelfContained enforces the zero-external-network and zero-WASM
-// contract for 3D viewer artifacts:
+// ValidateSelfContained enforces the zero-external-network, zero-WASM, and
+// viewer-cap contract for 3D viewer artifacts:
 //   - .glb / .gltf: glTF 2.x only, no external buffer/image URIs (standalone .gltf
 //     requires data: URIs on every buffer; GLB allows omitted URI only on buffer[0]),
-//     no WASM-dependent mesh compression extensions (Draco / Meshopt).
-//   - .obj: rejects mtllib directives that reference external material/texture files.
-//   - .stl: requires valid non-empty ASCII or binary STL payload with >= 1 triangle.
+//     no WASM compression extensions (Draco / Meshopt), and bounded accessors/nodes.
+//   - .obj: rejects mtllib directives (including Unicode-whitespace prefixes) and
+//     enforces viewer line/vertex/triangle limits.
+//   - .stl: requires valid non-empty ASCII or binary STL payload with 1..MaxViewerTriangles.
 //   - .blend: rejected for browser viewer (download-only).
 func ValidateSelfContained(filename string, data []byte) error {
 	if len(data) == 0 {
@@ -122,6 +133,24 @@ type gltfDocument struct {
 	Images []struct {
 		URI string `json:"uri"`
 	} `json:"images"`
+	Accessors []struct {
+		Count int `json:"count"`
+	} `json:"accessors"`
+	Meshes []struct {
+		Primitives []struct {
+			Mode       *int           `json:"mode"`
+			Indices    *int           `json:"indices"`
+			Attributes map[string]int `json:"attributes"`
+		} `json:"primitives"`
+	} `json:"meshes"`
+	Nodes []struct {
+		Mesh     *int  `json:"mesh"`
+		Children []int `json:"children"`
+	} `json:"nodes"`
+	Scene  int `json:"scene"`
+	Scenes []struct {
+		Nodes []int `json:"nodes"`
+	} `json:"scenes"`
 }
 
 func validateGLTFJSON(raw []byte, isGLB bool) error {
@@ -156,6 +185,82 @@ func validateGLTFJSON(raw []byte, isGLB bool) error {
 			return err
 		}
 	}
+	return validateGLTFViewerCaps(&doc)
+}
+
+func validateGLTFViewerCaps(doc *gltfDocument) error {
+	for i, acc := range doc.Accessors {
+		if acc.Count < 0 || acc.Count > MaxViewerVertices {
+			return fmt.Errorf("glTF accessor[%d] count %d exceeds viewer limit %d", i, acc.Count, MaxViewerVertices)
+		}
+	}
+	totalTris := 0
+	countMeshTris := func(meshIdx int) error {
+		if meshIdx < 0 || meshIdx >= len(doc.Meshes) {
+			return nil
+		}
+		for _, prim := range doc.Meshes[meshIdx].Primitives {
+			if prim.Mode != nil && *prim.Mode != 4 {
+				continue
+			}
+			var elemCount int
+			if prim.Indices != nil && *prim.Indices >= 0 && *prim.Indices < len(doc.Accessors) {
+				elemCount = doc.Accessors[*prim.Indices].Count
+			} else if posIdx, ok := prim.Attributes["POSITION"]; ok && posIdx >= 0 && posIdx < len(doc.Accessors) {
+				elemCount = doc.Accessors[posIdx].Count
+			}
+			totalTris += elemCount / 3
+			if totalTris > MaxViewerTriangles {
+				return fmt.Errorf("glTF exceeds viewer triangle limit %d", MaxViewerTriangles)
+			}
+		}
+		return nil
+	}
+	totalVisits := 0
+	visiting := make(map[int]bool)
+	var walk func(nodeIdx, depth int) error
+	walk = func(nodeIdx, depth int) error {
+		if depth > MaxViewerNodeDepth {
+			return fmt.Errorf("glTF node hierarchy exceeds viewer max depth %d", MaxViewerNodeDepth)
+		}
+		totalVisits++
+		if totalVisits > MaxViewerNodeVisits {
+			return fmt.Errorf("glTF node traversal exceeds viewer visit limit %d", MaxViewerNodeVisits)
+		}
+		if visiting[nodeIdx] {
+			return errors.New("glTF node hierarchy contains a cycle")
+		}
+		if nodeIdx < 0 || nodeIdx >= len(doc.Nodes) {
+			return nil
+		}
+		visiting[nodeIdx] = true
+		node := doc.Nodes[nodeIdx]
+		if node.Mesh != nil {
+			if err := countMeshTris(*node.Mesh); err != nil {
+				return err
+			}
+		}
+		for _, child := range node.Children {
+			if err := walk(child, depth+1); err != nil {
+				return err
+			}
+		}
+		delete(visiting, nodeIdx)
+		return nil
+	}
+	if doc.Scene >= 0 && doc.Scene < len(doc.Scenes) && len(doc.Scenes[doc.Scene].Nodes) > 0 {
+		for _, n := range doc.Scenes[doc.Scene].Nodes {
+			if err := walk(n, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i := range doc.Meshes {
+		if err := countMeshTris(i); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -186,12 +291,18 @@ func hasASCIIPrefixFold(s, prefix string) bool {
 }
 
 func validateOBJ(data []byte) error {
-	//Why: Stream lines in-place via bytes.IndexByte with zero slice/string allocations
-	// so newline-heavy 50-256 MiB OBJ files cannot amplify memory under concurrent requests.
+	//Why: Stream lines in-place via bytes.IndexByte + Unicode-aware zero-alloc trimming
+	// so newline-heavy OBJs cannot amplify memory and Unicode-whitespace mtllib cannot bypass.
 	rem := data
 	lineNum := 0
+	verts := 0
+	normals := 0
+	triangles := 0
 	for len(rem) > 0 {
 		lineNum++
+		if lineNum > MaxViewerLines {
+			return fmt.Errorf("OBJ exceeds viewer line limit %d", MaxViewerLines)
+		}
 		var line []byte
 		if idx := bytes.IndexByte(rem, '\n'); idx >= 0 {
 			line = rem[:idx]
@@ -200,21 +311,45 @@ func validateOBJ(data []byte) error {
 			line = rem
 			rem = nil
 		}
-		trimmed := trimASCIIBytes(line)
+		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
-		tok := firstASCIIToken(trimmed)
+		tok := firstSpaceToken(trimmed)
 		if bytes.EqualFold(tok, []byte("mtllib")) {
 			//Why: Reject external material library references to preserve zero-external-fetch invariant.
 			return fmt.Errorf("OBJ line %d references external mtllib", lineNum)
+		}
+		switch {
+		case len(tok) == 1 && tok[0] == 'v':
+			if countSpaceTokensUpTo(trimmed, 4) >= 4 {
+				verts++
+				if verts > MaxViewerVertices {
+					return fmt.Errorf("OBJ exceeds viewer vertex limit %d", MaxViewerVertices)
+				}
+			}
+		case len(tok) == 2 && tok[0] == 'v' && tok[1] == 'n':
+			if countSpaceTokensUpTo(trimmed, 4) >= 4 {
+				normals++
+				if normals > MaxViewerVertices {
+					return fmt.Errorf("OBJ exceeds viewer normal limit %d", MaxViewerVertices)
+				}
+			}
+		case len(tok) == 1 && tok[0] == 'f':
+			nTokens := countSpaceTokensUpTo(trimmed, MaxViewerTriangles+3)
+			if nTokens >= 4 {
+				triangles += nTokens - 3
+				if triangles > MaxViewerTriangles {
+					return fmt.Errorf("OBJ exceeds viewer triangle limit %d", MaxViewerTriangles)
+				}
+			}
 		}
 	}
 	return nil
 }
 
 func validateSTL(data []byte) error {
-	if len(trimASCIIBytes(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return errors.New("STL payload is empty")
 	}
 	// Binary STL has an 80-byte header + 4-byte uint32 triangle count + 50 bytes per triangle.
@@ -224,6 +359,9 @@ func validateSTL(data []byte) error {
 		if expectedLen == uint64(len(data)) {
 			if triCount == 0 {
 				return errors.New("invalid STL: binary STL contains zero triangles")
+			}
+			if triCount > MaxViewerTriangles {
+				return fmt.Errorf("binary STL exceeds viewer triangle limit %d", MaxViewerTriangles)
 			}
 			return nil
 		}
@@ -238,9 +376,14 @@ func validateASCIISTL(data []byte) error {
 		return errors.New("invalid STL: neither valid binary STL length nor ASCII STL")
 	}
 	rem := data
+	lines := 0
 	sawSolid := false
 	vertexLines := 0
 	for len(rem) > 0 {
+		lines++
+		if lines > MaxViewerLines {
+			return fmt.Errorf("ASCII STL exceeds viewer line limit %d", MaxViewerLines)
+		}
 		var line []byte
 		if idx := bytes.IndexByte(rem, '\n'); idx >= 0 {
 			line = rem[:idx]
@@ -249,11 +392,11 @@ func validateASCIISTL(data []byte) error {
 			line = rem
 			rem = nil
 		}
-		trimmed := trimASCIIBytes(line)
+		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) == 0 {
 			continue
 		}
-		tok := firstASCIIToken(trimmed)
+		tok := firstSpaceToken(trimmed)
 		if !sawSolid {
 			if !bytes.EqualFold(tok, []byte("solid")) {
 				return errors.New("invalid STL: neither valid binary STL length nor ASCII solid header")
@@ -261,8 +404,11 @@ func validateASCIISTL(data []byte) error {
 			sawSolid = true
 			continue
 		}
-		if bytes.EqualFold(tok, []byte("vertex")) && countASCIITokensUpTo(trimmed, 4) >= 4 {
+		if bytes.EqualFold(tok, []byte("vertex")) && countSpaceTokensUpTo(trimmed, 4) >= 4 {
 			vertexLines++
+			if vertexLines/3 > MaxViewerTriangles {
+				return fmt.Errorf("ASCII STL exceeds viewer triangle limit %d", MaxViewerTriangles)
+			}
 		}
 	}
 	//Why: Require at least one complete triangle (3 vertex lines) to align with the browser
@@ -273,43 +419,30 @@ func validateASCIISTL(data []byte) error {
 	return nil
 }
 
-func isASCIIWhitespace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f' || b == '\v'
+func firstSpaceToken(trimmed []byte) []byte {
+	idx := bytes.IndexFunc(trimmed, unicode.IsSpace)
+	if idx < 0 {
+		return trimmed
+	}
+	return trimmed[:idx]
 }
 
-func trimASCIIBytes(b []byte) []byte {
-	start := 0
-	for start < len(b) && isASCIIWhitespace(b[start]) {
-		start++
-	}
-	end := len(b)
-	for end > start && isASCIIWhitespace(b[end-1]) {
-		end--
-	}
-	return b[start:end]
-}
-
-func firstASCIIToken(trimmed []byte) []byte {
-	i := 0
-	for i < len(trimmed) && !isASCIIWhitespace(trimmed[i]) {
-		i++
-	}
-	return trimmed[:i]
-}
-
-func countASCIITokensUpTo(trimmed []byte, limit int) int {
+func countSpaceTokensUpTo(trimmed []byte, limit int) int {
 	count := 0
-	i := 0
-	for i < len(trimmed) && count < limit {
-		for i < len(trimmed) && isASCIIWhitespace(trimmed[i]) {
-			i++
-		}
-		if i >= len(trimmed) {
-			break
+	rem := trimmed
+	for len(rem) > 0 && count < limit {
+		r, sz := utf8.DecodeRune(rem)
+		if unicode.IsSpace(r) {
+			rem = rem[sz:]
+			continue
 		}
 		count++
-		for i < len(trimmed) && !isASCIIWhitespace(trimmed[i]) {
-			i++
+		for len(rem) > 0 {
+			r, sz = utf8.DecodeRune(rem)
+			if unicode.IsSpace(r) {
+				break
+			}
+			rem = rem[sz:]
 		}
 	}
 	return count
