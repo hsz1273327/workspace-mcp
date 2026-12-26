@@ -1254,3 +1254,171 @@ func TestRollbackRetryAfterENOTEMPTYBlocker(t *testing.T) {
 		t.Fatalf("expected rootStates[%q] reclaimed after rollback retry", canonicalDest)
 	}
 }
+
+func TestCommittedAncestorNotPrunedBySiblingCleanupOrRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		publishSibling bool
+	}{
+		{name: "sibling_cleanup_after_commit", publishSibling: false},
+		{name: "sibling_rollback_after_commit", publishSibling: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := t.TempDir()
+			canonicalDest, err := filepath.EvalSymlinks(dest)
+			if err != nil {
+				t.Fatalf("EvalSymlinks: %v", err)
+			}
+			srcDir := t.TempDir()
+			srcA := filepath.Join(srcDir, "a.bin")
+			srcB := filepath.Join(srcDir, "b.bin")
+			if err := os.WriteFile(srcA, []byte("committed-a"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(srcB, []byte("sibling-b"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			batchA, err := Stage(dest, []ArtifactSpec{{
+				SourceRoot: srcDir,
+				SourcePath: srcA,
+				RelPath:    "shared/a.bin",
+				MIME:       "application/octet-stream",
+			}}, Limits{})
+			if err != nil {
+				t.Fatalf("Stage A: %v", err)
+			}
+			batchB, err := Stage(dest, []ArtifactSpec{{
+				SourceRoot: srcDir,
+				SourcePath: srcB,
+				RelPath:    "shared/sub/b.bin",
+				MIME:       "application/octet-stream",
+			}}, Limits{})
+			if err != nil {
+				t.Fatalf("Stage B: %v", err)
+			}
+
+			if _, _, err := PublishStaged(batchA); err != nil {
+				t.Fatalf("PublishStaged A: %v", err)
+			}
+			if tc.publishSibling {
+				_, rbB, err := PublishStaged(batchB)
+				if err != nil {
+					t.Fatalf("PublishStaged B: %v", err)
+				}
+				batchA.Commit()
+				if err := rbB(); err != nil {
+					t.Fatalf("sibling rollback after A commit must not hit ENOTEMPTY: %v", err)
+				}
+			} else {
+				batchA.Commit()
+				if err := batchB.Cleanup(); err != nil {
+					t.Fatalf("sibling Cleanup after A commit must not hit ENOTEMPTY: %v", err)
+				}
+				if !batchB.closed || batchB.destRoot != nil {
+					t.Fatalf("expected batchB closed and destRoot nil after Cleanup")
+				}
+			}
+
+			// Deeper child dir created for B must be pruned, while committed A remains intact.
+			if _, statErr := os.Stat(filepath.Join(dest, "shared", "sub")); !os.IsNotExist(statErr) {
+				t.Fatalf("expected shared/sub to be pruned, statErr=%v", statErr)
+			}
+			got, err := os.ReadFile(filepath.Join(dest, "shared", "a.bin"))
+			if err != nil || string(got) != "committed-a" {
+				t.Fatalf("expected committed shared/a.bin intact, got=(%q, %v)", string(got), err)
+			}
+			rootStatesMu.Lock()
+			_, stillPresent := rootStates[canonicalDest]
+			rootStatesMu.Unlock()
+			if stillPresent {
+				t.Fatalf("expected rootStates[%q] reclaimed", canonicalDest)
+			}
+		})
+	}
+}
+
+func TestStageFailureWithCleanupBlockerReleasesHandlesAndState(t *testing.T) {
+	dest := t.TempDir()
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	srcDir := t.TempDir()
+	srcA := filepath.Join(srcDir, "a.bin")
+	if err := os.WriteFile(srcA, []byte("staged-a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a tracked directory with an external blocker so Stage's internal
+	// discardCleanup() encounters ENOTEMPTY when rolling back item 1 after item 2 fails.
+	seed, err := Stage(dest, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcA,
+		RelPath:    "nested/sub/seed.bin",
+		MIME:       "application/octet-stream",
+	}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage seed: %v", err)
+	}
+	blocker := filepath.Join(dest, "nested", "sub", "blocker.txt")
+	if err := os.WriteFile(blocker, []byte("hold"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Cleanup(); err == nil {
+		t.Fatalf("expected seed.Cleanup to fail due to blocker")
+	}
+	// Close seed's handles via discardCleanup on the second Stage failure path.
+	if err := seed.discardCleanup(); err == nil {
+		t.Fatalf("expected seed.discardCleanup to still report residual ENOTEMPTY")
+	}
+	if !seed.closed || seed.destRoot != nil || len(seed.items) != 0 {
+		t.Fatalf("expected discardCleanup to close handles and clear items")
+	}
+
+	// Now force an end-to-end Stage error after item 1 creates a new subdir with a
+	// second tracked dir still blocked: verify Stage returns cleanup error AND
+	// leaves zero leaked rootStates entries.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(dest, "nested")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage item 1 into a fresh subdir, then fail item 2 with invalid path while
+	// holding a pre-seeded tracked dir blocked by an external file.
+	pre, err := Stage(dest, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcA,
+		RelPath:    "blocked/a.bin",
+		MIME:       "application/octet-stream",
+	}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage pre: %v", err)
+	}
+	blocker2 := filepath.Join(dest, "blocked", "keep.txt")
+	if err := os.WriteFile(blocker2, []byte("hold"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Release pre's staged temp file so blocked/ stays tracked with activeRefs=0.
+	if err := pre.Cleanup(); err == nil {
+		t.Fatalf("expected pre.Cleanup to fail on blocker2")
+	}
+	// Force Stage to stage item 1 inside blocked/ and fail on item 2.
+	_, stageErr := Stage(dest, []ArtifactSpec{
+		{SourceRoot: srcDir, SourcePath: srcA, RelPath: "blocked/item1.bin", MIME: "application/octet-stream"},
+		{SourceRoot: srcDir, SourcePath: srcA, RelPath: "../escape.bin", MIME: "application/octet-stream"},
+	}, Limits{})
+	if stageErr == nil || !strings.Contains(stageErr.Error(), "cleanup failed") {
+		t.Fatalf("expected Stage error with cleanup failure details, got: %v", stageErr)
+	}
+	// Close pre's destRoot so no test-local handle remains.
+	_ = pre.discardCleanup()
+	rootStatesMu.Lock()
+	_, stillPresent := rootStates[canonicalDest]
+	rootStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected rootStates[%q] reclaimed after Stage discardCleanup", canonicalDest)
+	}
+}

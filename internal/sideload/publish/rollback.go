@@ -45,7 +45,7 @@ func newPublishHandle(canonical string, rootInfo os.FileInfo, records []publishe
 		// publish without calling batch.Commit() so pubRefs cannot leak forever.
 		runtime.AddCleanup(h, func(tok pubCleanupToken) {
 			if tok.dropped.CompareAndSwap(false, true) {
-				releasePromotedRefsOnly(tok.canonical, tok.promoted)
+				untrackCommittedDirsOnly(tok.canonical, tok.promoted)
 			}
 		}, pubCleanupToken{canonical: canonical, promoted: promoted, dropped: dropped})
 	}
@@ -62,7 +62,9 @@ func (h *publishHandle) commit() {
 	// becomes a safe no-op and never deletes committed artifacts.
 	h.committed = true
 	if h.dropped.CompareAndSwap(false, true) {
-		releasePromotedRefsOnly(h.canonical, h.promoted)
+		//Why: Committed artifacts remain on disk permanently; remove their
+		// ancestors from s.tracked so sibling Cleanup/rollback never rmdirs them.
+		untrackCommittedDirsOnly(h.canonical, h.promoted)
 	} else {
 		dropIdleTrackedOnly(h.canonical, h.promoted)
 	}
@@ -225,6 +227,12 @@ func releasePromotedRefsOnly(canonicalRoot string, promotedDirs []string) {
 	st, unlock := lockRootDir(canonicalRoot)
 	candidates := st.decrementPublishedRefs(promotedDirs)
 	st.dropIdleTracked(candidates)
+	unlock()
+}
+
+func untrackCommittedDirsOnly(canonicalRoot string, promotedDirs []string) {
+	st, unlock := lockRootDir(canonicalRoot)
+	st.untrackCommittedDirs(promotedDirs)
 	unlock()
 }
 

@@ -178,8 +178,17 @@ func (s *rootDirState) decrementPublishedRefs(promotedRels []string) map[string]
 	return candidates
 }
 
+// untrackCommittedDirs permanently removes committed ancestor directories from
+// s.tracked so sibling batches cleaning up or rolling back deeper subdirs
+// never attempt to rmdir an ancestor that holds committed artifacts.
+func (s *rootDirState) untrackCommittedDirs(promotedRels []string) {
+	for _, rel := range promotedRels {
+		delete(s.tracked, rel)
+	}
+}
+
 // dropIdleTracked removes idle tracked entries from memory without touching
-// the filesystem (used by Commit, GC backstop, and root-mismatch aborts).
+// the filesystem (used by root-mismatch aborts and discarded Stage cleanup).
 func (s *rootDirState) dropIdleTracked(candidates map[string]struct{}) {
 	for rel := range candidates {
 		td, ok := s.tracked[rel]

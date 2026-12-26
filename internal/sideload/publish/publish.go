@@ -145,6 +145,49 @@ func (b *StagedBatch) cleanupLocked(st *rootDirState) error {
 	return dirErr
 }
 
+// discardCleanup runs Cleanup for a batch that will never be returned to the
+// caller (e.g. Stage error paths). If Cleanup returns a residual error, it
+// force-closes all remaining open handles and releases in-memory directory
+// refs so neither file descriptors nor rootStates entries leak.
+func (b *StagedBatch) discardCleanup() error {
+	if b == nil {
+		return nil
+	}
+	st, unlock := lockRootDir(b.canonicalRoot)
+	defer unlock()
+	return b.discardCleanupLocked(st)
+}
+
+func (b *StagedBatch) discardCleanupLocked(st *rootDirState) error {
+	err := b.cleanupLocked(st)
+	if err != nil && !b.closed {
+		//Why: Discarded batches cannot be retried by callers; force-close any
+		// remaining handles and drop idle tracked entries while preserving err.
+		remainingRels := make([]string, 0, len(b.items))
+		for _, item := range b.items {
+			remainingRels = append(remainingRels, item.parentRel)
+			_ = item.dirRoot.Close()
+		}
+		b.items = nil
+		moreCandidates := st.decrementStagedRefs(remainingRels, b.createdDirs)
+		b.createdDirs = nil
+		for rel := range moreCandidates {
+			if b.pendingPrune == nil {
+				b.pendingPrune = make(map[string]struct{}, len(moreCandidates))
+			}
+			b.pendingPrune[rel] = struct{}{}
+		}
+		st.dropIdleTracked(b.pendingPrune)
+		b.pendingPrune = nil
+		b.closed = true
+		if b.destRoot != nil {
+			_ = b.destRoot.Close()
+			b.destRoot = nil
+		}
+	}
+	return err
+}
+
 func attachCleanupErr(baseErr, cleanupErr error) error {
 	if cleanupErr == nil {
 		return baseErr
@@ -194,11 +237,11 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 	for _, item := range items {
 		segs, segErr := safefs.ParseSafeRelSegments(item.RelPath, true)
 		if segErr != nil {
-			return nil, attachCleanupErr(errcode.Wrap(errcode.InvalidArtifact, "invalid artifact relative path", segErr), batch.Cleanup())
+			return nil, attachCleanupErr(errcode.Wrap(errcode.InvalidArtifact, "invalid artifact relative path", segErr), batch.discardCleanup())
 		}
 		cleanRel := filepath.ToSlash(filepath.Join(segs...))
 		if _, dup := seenRel[cleanRel]; dup {
-			return nil, attachCleanupErr(errcode.Newf(errcode.PublishConflict, "duplicate artifact path %q in batch", cleanRel), batch.Cleanup())
+			return nil, attachCleanupErr(errcode.Newf(errcode.PublishConflict, "duplicate artifact path %q in batch", cleanRel), batch.discardCleanup())
 		}
 		seenRel[cleanRel] = struct{}{}
 
@@ -208,7 +251,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 		if limits.MaxTotalBytes > 0 {
 			remaining := limits.MaxTotalBytes - totalBytes
 			if remaining <= 0 {
-				return nil, attachCleanupErr(errcode.Newf(errcode.InvalidArtifact, "total artifact size exceeds limit %d", limits.MaxTotalBytes), batch.Cleanup())
+				return nil, attachCleanupErr(errcode.Newf(errcode.InvalidArtifact, "total artifact size exceeds limit %d", limits.MaxTotalBytes), batch.discardCleanup())
 			}
 			if copyLimit <= 0 || remaining < copyLimit {
 				copyLimit = remaining
@@ -216,7 +259,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 		}
 		src, srcErr := openSourceNoFollow(item.SourceRoot, item.SourcePath)
 		if srcErr != nil {
-			return nil, attachCleanupErr(srcErr, batch.Cleanup())
+			return nil, attachCleanupErr(srcErr, batch.discardCleanup())
 		}
 
 		parentRel := ""
@@ -233,7 +276,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 		if dirErr != nil {
 			//Why: Clean up while still holding st.mu so newly created partial
 			// directories cannot race with another batch before cleanup runs.
-			cErr := batch.cleanupLocked(st)
+			cErr := batch.discardCleanupLocked(st)
 			unlock()
 			_ = src.Close()
 			if errors.Is(dirErr, safefs.ErrDestinationCollision) {
@@ -244,7 +287,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 		stagedName, tmp, tmpErr := createStagedFileInRoot(dirRoot)
 		if tmpErr != nil {
 			_ = dirRoot.Close()
-			cErr := batch.cleanupLocked(st)
+			cErr := batch.discardCleanupLocked(st)
 			unlock()
 			_ = src.Close()
 			return nil, attachCleanupErr(errcode.Wrap(errcode.ExecFailed, "failed creating staging file", tmpErr), cErr)
@@ -261,7 +304,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 
 		n, stagedInfo, copyErr := copyToOpenStagedFile(src, tmp, copyLimit)
 		if copyErr != nil {
-			return nil, attachCleanupErr(copyErr, batch.Cleanup())
+			return nil, attachCleanupErr(copyErr, batch.discardCleanup())
 		}
 		totalBytes += n
 		batch.items[len(batch.items)-1].sizeBytes = n
@@ -378,7 +421,12 @@ func StageAndPublish(destRoot string, items []ArtifactSpec, limits Limits) ([]Pu
 	if err != nil {
 		return nil, nil, err
 	}
-	return PublishStaged(batch)
+	out, rb, err := PublishStaged(batch)
+	if err != nil {
+		_ = batch.discardCleanup()
+		return nil, nil, err
+	}
+	return out, rb, nil
 }
 
 // StageAndCommit stages, publishes, and immediately commits a batch,
@@ -390,6 +438,7 @@ func StageAndCommit(destRoot string, items []ArtifactSpec, limits Limits) ([]Pub
 	}
 	out, _, err := PublishStaged(batch)
 	if err != nil {
+		_ = batch.discardCleanup()
 		return nil, err
 	}
 	batch.Commit()
