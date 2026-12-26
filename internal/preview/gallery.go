@@ -38,10 +38,11 @@ type GalleryItemResult struct {
 	Label       string `json:"label"`
 	Filename    string `json:"filename"`
 	MIMEType    string `json:"mime_type"`
-	Kind        string `json:"kind"` // "image", "audio", "video", or "other"
+	Kind        string `json:"kind"` // "image", "audio", "video", "model3d", or "other"
 	Size        int64  `json:"size"`
 	URL         string `json:"url"`
 	DownloadURL string `json:"download_url"`
+	ViewerURL   string `json:"viewer_url,omitempty"`
 }
 
 // GalleryCreateResult describes a newly created signed multi-artifact comparison gallery.
@@ -138,7 +139,7 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 		if label == "" {
 			label = created.Filename
 		}
-		kind := classifyGalleryKind(created.MIMEType, created.Inline)
+		kind := classifyGalleryKind(created.MIMEType, created.Inline, created.ViewerURL)
 		// Build relative same-origin URLs for the HTML page, and keep full public URLs in JSON response.
 		dlURL := created.URL + "&download=1"
 		storedItems = append(storedItems, GalleryItemResult{
@@ -150,6 +151,7 @@ func (s *Service) CreateGallery(ctx context.Context, title string, items []Galle
 			Size:        created.Size,
 			URL:         created.URL,
 			DownloadURL: dlURL,
+			ViewerURL:   created.ViewerURL,
 		})
 	}
 
@@ -301,6 +303,13 @@ func renderGalleryHTML(m galleryManifest, publicBaseURL string) string {
 			fmt.Fprintf(&b, `<audio controls preload="metadata" src="%s"></audio>`, itemHref)
 		case "video":
 			fmt.Fprintf(&b, `<video controls preload="metadata" src="%s"></video>`, itemHref)
+		case "model3d":
+			if it.ViewerURL != "" {
+				viewerHref := html.EscapeString(toSameOrigin(it.ViewerURL))
+				fmt.Fprintf(&b, `<div class="meta">%s &middot; <a href="%s" target="_blank" rel="noopener noreferrer">Open 3D Viewer</a></div>`, fileEsc, viewerHref)
+			} else {
+				fmt.Fprintf(&b, `<div class="meta">%s</div>`, fileEsc)
+			}
 		default:
 			fmt.Fprintf(&b, `<div class="meta">%s</div>`, fileEsc)
 		}
@@ -308,6 +317,10 @@ func renderGalleryHTML(m galleryManifest, publicBaseURL string) string {
 		b.WriteString("</div><div class=\"actions\">")
 		fmt.Fprintf(&b, `<a href="%s" target="_blank" rel="noopener noreferrer">Open</a>`, itemHref)
 		fmt.Fprintf(&b, `<a href="%s" download="%s">Download</a>`, dlHref, fileEsc)
+		if it.ViewerURL != "" {
+			viewerHref := html.EscapeString(toSameOrigin(it.ViewerURL))
+			fmt.Fprintf(&b, `<a href="%s" target="_blank" rel="noopener noreferrer">3D Viewer</a>`, viewerHref)
+		}
 		b.WriteString("</div></article>")
 	}
 
@@ -315,7 +328,10 @@ func renderGalleryHTML(m galleryManifest, publicBaseURL string) string {
 	return b.String()
 }
 
-func classifyGalleryKind(mimeType string, inline bool) string {
+func classifyGalleryKind(mimeType string, inline bool, viewerURL string) string {
+	if viewerURL != "" {
+		return "model3d"
+	}
 	if !inline {
 		return "other"
 	}
