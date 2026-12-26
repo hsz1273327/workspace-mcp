@@ -134,7 +134,10 @@ type gltfDocument struct {
 		URI string `json:"uri"`
 	} `json:"images"`
 	Accessors []struct {
-		Count int `json:"count"`
+		BufferView    *int   `json:"bufferView"`
+		ComponentType int    `json:"componentType"`
+		Type          string `json:"type"`
+		Count         int    `json:"count"`
 	} `json:"accessors"`
 	Meshes []struct {
 		Primitives []struct {
@@ -203,11 +206,22 @@ func validateGLTFViewerCaps(doc *gltfDocument) error {
 			if prim.Mode != nil && *prim.Mode != 4 {
 				continue
 			}
-			var elemCount int
-			if prim.Indices != nil && *prim.Indices >= 0 && *prim.Indices < len(doc.Accessors) {
-				elemCount = doc.Accessors[*prim.Indices].Count
-			} else if posIdx, ok := prim.Attributes["POSITION"]; ok && posIdx >= 0 && posIdx < len(doc.Accessors) {
-				elemCount = doc.Accessors[posIdx].Count
+			posIdx, hasPos := prim.Attributes["POSITION"]
+			if !hasPos {
+				continue
+			}
+			posLen, ok := gltfAccessorReadableLen(doc, posIdx)
+			if !ok {
+				continue
+			}
+			//Why: Mirror viewer3d_parsers.js emitMesh: vCount = pData.length / 3 and indices
+			// accessors without a readable bufferView fall back to non-indexed vCount.
+			vCount := posLen / 3
+			elemCount := vCount
+			if prim.Indices != nil {
+				if idxLen, idxOK := gltfAccessorReadableLen(doc, *prim.Indices); idxOK {
+					elemCount = idxLen
+				}
 			}
 			totalTris += elemCount / 3
 			if totalTris > MaxViewerTriangles {
@@ -311,7 +325,7 @@ func validateOBJ(data []byte) error {
 			line = rem
 			rem = nil
 		}
-		trimmed := bytes.TrimSpace(line)
+		trimmed := trimECMASpace(line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
@@ -336,7 +350,7 @@ func validateOBJ(data []byte) error {
 				}
 			}
 		case len(tok) == 1 && tok[0] == 'f':
-			nTokens := countSpaceTokensUpTo(trimmed, MaxViewerTriangles+3)
+			nTokens := countSpaceTokensUpTo(trimmed, MaxViewerTriangles+4)
 			if nTokens >= 4 {
 				triangles += nTokens - 3
 				if triangles > MaxViewerTriangles {
@@ -349,7 +363,7 @@ func validateOBJ(data []byte) error {
 }
 
 func validateSTL(data []byte) error {
-	if len(bytes.TrimSpace(data)) == 0 {
+	if len(trimECMASpace(data)) == 0 {
 		return errors.New("STL payload is empty")
 	}
 	// Binary STL has an 80-byte header + 4-byte uint32 triangle count + 50 bytes per triangle.
@@ -392,7 +406,7 @@ func validateASCIISTL(data []byte) error {
 			line = rem
 			rem = nil
 		}
-		trimmed := bytes.TrimSpace(line)
+		trimmed := trimECMASpace(line)
 		if len(trimmed) == 0 {
 			continue
 		}
@@ -419,8 +433,52 @@ func validateASCIISTL(data []byte) error {
 	return nil
 }
 
+func gltfAccessorReadableLen(doc *gltfDocument, idx int) (int, bool) {
+	if idx < 0 || idx >= len(doc.Accessors) {
+		return 0, false
+	}
+	acc := doc.Accessors[idx]
+	if acc.BufferView == nil {
+		return 0, false
+	}
+	switch acc.ComponentType {
+	case 5120, 5121, 5122, 5123, 5125, 5126:
+	default:
+		return 0, false
+	}
+	var numComp int
+	switch acc.Type {
+	case "SCALAR":
+		numComp = 1
+	case "VEC2":
+		numComp = 2
+	case "VEC3":
+		numComp = 3
+	case "VEC4":
+		numComp = 4
+	default:
+		return 0, false
+	}
+	return acc.Count * numComp, true
+}
+
+// Why: Match ECMAScript String.prototype.trim() / \s+ (which treats U+FEFF BOM as
+// whitespace and does not treat U+0085 NEL as whitespace) with zero heap allocations.
+func isECMASpace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', ' ', 0x00A0, 0xFEFF, 0x2028, 0x2029:
+		return true
+	default:
+		return r > 0x7F && unicode.Is(unicode.Zs, r)
+	}
+}
+
+func trimECMASpace(b []byte) []byte {
+	return bytes.TrimFunc(b, isECMASpace)
+}
+
 func firstSpaceToken(trimmed []byte) []byte {
-	idx := bytes.IndexFunc(trimmed, unicode.IsSpace)
+	idx := bytes.IndexFunc(trimmed, isECMASpace)
 	if idx < 0 {
 		return trimmed
 	}
@@ -432,14 +490,14 @@ func countSpaceTokensUpTo(trimmed []byte, limit int) int {
 	rem := trimmed
 	for len(rem) > 0 && count < limit {
 		r, sz := utf8.DecodeRune(rem)
-		if unicode.IsSpace(r) {
+		if isECMASpace(r) {
 			rem = rem[sz:]
 			continue
 		}
 		count++
 		for len(rem) > 0 {
 			r, sz = utf8.DecodeRune(rem)
-			if unicode.IsSpace(r) {
+			if isECMASpace(r) {
 				break
 			}
 			rem = rem[sz:]

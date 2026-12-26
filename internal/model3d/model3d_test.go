@@ -81,6 +81,9 @@ func TestValidateSelfContained(t *testing.T) {
 		{"obj_mtllib", "a.obj", []byte("  MTLLIB mat.mtl\nv 0 0 0\n"), true},
 		{"obj_unicode_nbsp_mtllib", "a.obj", []byte("\u00a0mtllib evil.mtl\nv 0 0 0\n"), true},
 		{"obj_unicode_emsp_mtllib", "a.obj", []byte("\u2003mtllib evil.mtl\nv 0 0 0\n"), true},
+		{"obj_feff_bom_mtllib", "a.obj", []byte("\ufeffmtllib evil.mtl\nv 0 0 0\n"), true},
+		{"gltf_vec4_pos_over_cap", "a.gltf", []byte(`{"asset":{"version":"2.0"},"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC4","count":1500000}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`), true},
+		{"gltf_null_indices_bv_fallback_over_cap", "a.gltf", []byte(`{"asset":{"version":"2.0"},"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":1000000},{"componentType":5123,"type":"SCALAR","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1},{"attributes":{"POSITION":0},"indices":1}]}]}`), true},
 		{"gltf_oversized_accessor", "a.gltf", []byte(`{"asset":{"version":"2.0"},"accessors":[{"count":1500001}]}`), true},
 		{"gltf_node_cycle", "a.gltf", []byte(`{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"children":[0]}]}`), true},
 		{"stl_ascii_valid", "a.stl", validASCIISTL, false},
@@ -124,5 +127,29 @@ func TestValidateBinarySTLTriangleCapBoundary(t *testing.T) {
 	}
 	if err := ValidateSelfContained("too_big.stl", buildBinarySTL(MaxViewerTriangles+1)); err == nil {
 		t.Fatalf("expected %d triangles to be rejected", MaxViewerTriangles+1)
+	}
+}
+
+func TestValidateOBJSingleFaceOverCapAndFEFFSeparators(t *testing.T) {
+	// Single face with MaxViewerTriangles+4 tokens yields MaxViewerTriangles+1 fan triangles -> must reject.
+	var bigFace bytes.Buffer
+	bigFace.WriteString("f")
+	for i := 0; i < MaxViewerTriangles+3; i++ {
+		bigFace.WriteString(" 1")
+	}
+	bigFace.WriteByte('\n')
+	if err := ValidateSelfContained("bigface.obj", bigFace.Bytes()); err == nil {
+		t.Fatalf("expected single face with %d tokens to exceed triangle cap", MaxViewerTriangles+4)
+	}
+
+	// U+FEFF-separated tokens in OBJ must be counted toward the triangle cap.
+	var feffFace bytes.Buffer
+	feffFace.WriteString("f")
+	for i := 0; i < MaxViewerTriangles+3; i++ {
+		feffFace.WriteString("\ufeff1")
+	}
+	feffFace.WriteByte('\n')
+	if err := ValidateSelfContained("feff_face.obj", feffFace.Bytes()); err == nil {
+		t.Fatalf("expected FEFF-separated over-cap OBJ face to be rejected")
 	}
 }
