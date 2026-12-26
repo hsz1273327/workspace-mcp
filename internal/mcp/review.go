@@ -614,6 +614,9 @@ var reviewHTTPOnSlotAcquired func()
 // base_ref/head_ref (never raw diffs); workspace-mcp clones/fetches as needed, creates an isolated
 // worktree, and runs read-only pi with its built-in review prompt.
 func NewReviewHTTPHandler(deps Dependencies) (http.Handler, error) {
+	if deps.Plan != nil {
+		deps.Config = deps.Plan.Config()
+	}
 	if deps.Config == nil || deps.Subagent == nil || deps.Workspace == nil || deps.Tasks == nil {
 		return nil, errors.New("config, subagent engine, workspace service, and task manager are required for review HTTP API")
 	}

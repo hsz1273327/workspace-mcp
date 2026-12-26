@@ -67,7 +67,7 @@ func TestTasksUIKill_BothModeInvalidCFCookieWithValidBearerPassesCSRF(t *testing
 	deps.Auth = multi
 	deps.OAuthServer = nil
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestRegisterReviewCodeTool_HoldsRepoWriteActivityUntilBackgroundReviewCompl
 	}
 	deps.Subagent = eng
 
-	srv, err := NewServer(deps)
+	srv, err := mustNewTestServer(t, deps)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

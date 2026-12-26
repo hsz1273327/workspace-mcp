@@ -32,7 +32,7 @@ func makeTinyTestPNG(t *testing.T) []byte {
 
 func connectTestSession(t *testing.T, deps Dependencies) (*sdkmcp.ClientSession, func()) {
 	t.Helper()
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

@@ -117,6 +117,20 @@ func (p *RuntimePlan) PolicyView() PolicyView {
 	return p.policyView
 }
 
+// Config returns a mutation-isolated deep clone of the sealed Config.
+// Why: Startup wiring should extract the sealed snapshot atomically from RuntimePlan
+// rather than enumerating fields manually or reading an unverified mutable *Config.
+func (p *RuntimePlan) Config() *Config {
+	if p == nil || p.cfg == nil {
+		return nil
+	}
+	cloned, err := deepCloneConfig(p.cfg)
+	if err != nil {
+		return nil
+	}
+	return cloned
+}
+
 // Server returns a mutation-isolated copy of ServerConfig.
 func (p *RuntimePlan) Server() ServerConfig {
 	var out ServerConfig
@@ -136,12 +150,15 @@ func (p *RuntimePlan) Auth() AuthConfig {
 }
 
 // Workspace returns a mutation-isolated copy of WorkspaceConfig.
+// Why: A nil/uninitialized RuntimePlan must fail closed (AllowlistDenyAll) just like every
+// other accessor and zero-value PolicyView, never returning an unrestricted allowlist.
 func (p *RuntimePlan) Workspace() WorkspaceConfig {
-	out := WorkspaceConfig{AllowedProjects: UnrestrictedAllowlist()}
-	if p != nil && p.cfg != nil {
-		mustCloneSection(p.cfg.Workspace, &out)
-		out.AllowedProjects = p.cfg.Workspace.AllowedProjects.Clone()
+	if p == nil || p.cfg == nil {
+		return WorkspaceConfig{}
 	}
+	out := WorkspaceConfig{AllowedProjects: UnrestrictedAllowlist()}
+	mustCloneSection(p.cfg.Workspace, &out)
+	out.AllowedProjects = p.cfg.Workspace.AllowedProjects.Clone()
 	return out
 }
 

@@ -52,7 +52,7 @@ func TestR6NonIsolatedReviewCodeRetainsWriteLockUntilCompletion(t *testing.T) {
 	})
 	deps.Authorizer = authz
 
-	srv, err := NewServer(deps)
+	srv, err := mustNewTestServer(t, deps)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

@@ -74,9 +74,13 @@ func (v ValidatedTaskScope) DerivedWorkDir() string {
 	return v.scope.DerivedWorkDir
 }
 
-func validateDerivedWorkDir(workspaceRoot, derivedWorkDir string) (string, error) {
+func validateDerivedWorkDir(workspaceRoot, project, derivedWorkDir string) (string, error) {
 	if strings.TrimSpace(workspaceRoot) == "" {
 		return "", errors.New("workspace root is unavailable for derived_work_dir verification")
+	}
+	proj := strings.TrimSpace(project)
+	if proj == "" {
+		return "", errors.New("project is required for derived_work_dir verification")
 	}
 	raw := strings.TrimSpace(derivedWorkDir)
 	if raw == "" {
@@ -96,16 +100,18 @@ func validateDerivedWorkDir(workspaceRoot, derivedWorkDir string) (string, error
 	if err != nil {
 		return "", fmt.Errorf("canonicalize workspace root: %w", err)
 	}
-	reviewBase := filepath.Join(resolvedRoot, ReviewWorktreeDirName)
+	//Why: Bind derived review worktrees under a deterministic per-project subdirectory
+	// (<workspace.root>/.workspace-mcp-review/<project-key>/) so a review_code task for
+	// project A cannot be misbound to another project's worktree under the shared base.
+	projectKey := WorkspaceAlias(proj)
+	projectReviewBase := filepath.Join(resolvedRoot, ReviewWorktreeDirName, projectKey)
 
 	resolvedDir, err := resolveWithMissingSuffix(filepath.Clean(raw))
 	if err != nil {
 		return "", fmt.Errorf("canonicalize derived_work_dir: %w", err)
 	}
-	//Why: review_code worktrees must live strictly beneath <workspace.root>/.workspace-mcp-review/
-	// (never the base dir itself and never escaping via symlink/traversal).
-	if resolvedDir == reviewBase || !isWithinRoot(reviewBase, resolvedDir) {
-		return "", fmt.Errorf("derived_work_dir %q must be strictly under %q", derivedWorkDir, reviewBase)
+	if resolvedDir == projectReviewBase || !isWithinRoot(projectReviewBase, resolvedDir) {
+		return "", fmt.Errorf("derived_work_dir %q must be strictly under %q", derivedWorkDir, projectReviewBase)
 	}
 	return resolvedDir, nil
 }
@@ -123,8 +129,22 @@ func (a *ClientAuthorizer) AuthorizeTaskSubmit(ctx context.Context, scope TaskSc
 	if !ok {
 		return ValidatedTaskScope{}, fmt.Errorf("authorization denied: unknown origin tool %q", originTool)
 	}
-	if spec.Domain == toolmeta.DomainSideload && spec.Access == toolmeta.AccessWrite && !a.AuthorizeSideloadWrite(ctx, tool) {
-		return ValidatedTaskScope{}, fmt.Errorf("authorization denied: sideload write tool %q is not permitted", originTool)
+	//Why: Non-read-only tools (both AccessWrite and AccessMixed built-ins such as git_workflow,
+	// forge_workflow, bg_task, shared_assets, runtime_ops) can mutate state; read-only roles
+	// such as reviewer may only mint ValidatedTaskScope for AccessReadOnly origin tools (e.g. review_code).
+	if spec.Access != toolmeta.AccessReadOnly {
+		switch spec.Domain {
+		case toolmeta.DomainBuiltin:
+			if !a.AuthorizeBuiltinWrite(ctx) {
+				return ValidatedTaskScope{}, fmt.Errorf("authorization denied: built-in write permission is required for tool %q", originTool)
+			}
+		case toolmeta.DomainSideload:
+			if !a.AuthorizeSideloadWrite(ctx, tool) {
+				return ValidatedTaskScope{}, fmt.Errorf("authorization denied: sideload write tool %q is not permitted", originTool)
+			}
+		default:
+			return ValidatedTaskScope{}, fmt.Errorf("authorization denied: unsupported tool domain for %q", originTool)
+		}
 	}
 
 	normalized := TaskScope{
@@ -152,12 +172,9 @@ func (a *ClientAuthorizer) AuthorizeTaskSubmit(ctx context.Context, scope TaskSc
 			return ValidatedTaskScope{}, errors.New("authorization denied: shared-space write permission is required")
 		}
 	case TaskScopeGlobalSystem:
-		if normalized.Project != "" {
-			return ValidatedTaskScope{}, errors.New("authorization denied: global_system scope must not specify a project")
-		}
-		if !a.AuthorizeBuiltinWrite(ctx) {
-			return ValidatedTaskScope{}, errors.New("authorization denied: built-in write permission is required for global system tasks")
-		}
+		//Why: System tasks must only be created via internal system-task paths, never via
+		// user-facing AuthorizeTaskSubmit; AllowTaskScope/CanKillTask still support inspecting/killing them.
+		return ValidatedTaskScope{}, errors.New("authorization denied: global_system tasks cannot be submitted via user task scope")
 	default:
 		return ValidatedTaskScope{}, fmt.Errorf("authorization denied: invalid task scope kind %d", scope.Kind)
 	}
@@ -166,7 +183,7 @@ func (a *ClientAuthorizer) AuthorizeTaskSubmit(ctx context.Context, scope TaskSc
 		if tool != ToolReviewCode || normalized.Kind != TaskScopeProject {
 			return ValidatedTaskScope{}, errors.New("authorization denied: derived_work_dir is only permitted for review_code project tasks")
 		}
-		cleanDir, err := validateDerivedWorkDir(a.workspaceRoot, scope.DerivedWorkDir)
+		cleanDir, err := validateDerivedWorkDir(a.workspaceRoot, normalized.Project, scope.DerivedWorkDir)
 		if err != nil {
 			return ValidatedTaskScope{}, fmt.Errorf("authorization denied: %w", err)
 		}
@@ -177,6 +194,11 @@ func (a *ClientAuthorizer) AuthorizeTaskSubmit(ctx context.Context, scope TaskSc
 		clientID, _, ok := a.lookupClient(ctx)
 		if !ok {
 			return ValidatedTaskScope{}, errors.New("authorization denied: unknown OAuth client")
+		}
+		//Why: Fail closed if caller supplies a mismatched OwnerClientID instead of silently overwriting it.
+		suppliedOwner := strings.TrimSpace(scope.OwnerClientID)
+		if suppliedOwner != "" && suppliedOwner != clientID {
+			return ValidatedTaskScope{}, fmt.Errorf("authorization denied: owner_client_id %q does not match authenticated client %q", suppliedOwner, clientID)
 		}
 		normalized.OwnerClientID = clientID
 	} else {
@@ -192,7 +214,9 @@ func (a *ClientAuthorizer) AuthorizeTaskSubmit(ctx context.Context, scope TaskSc
 
 // AllowTaskScope reports whether the caller in ctx may inspect/wait/read logs for a task in scope.
 func (a *ClientAuthorizer) AllowTaskScope(ctx context.Context, scope TaskScope) bool {
-	if !a.isReady() {
+	//Why: Require effective bg_task permission so task visibility/read/list/log authorization stays
+	// strictly aligned with MCP and Tasks UI tool-level RBAC.
+	if !a.isReady() || !a.AuthorizeTool(ctx, ToolBGTask) {
 		return false
 	}
 	clientID := strings.TrimSpace(OAuthClientIDFromContext(ctx))
@@ -234,33 +258,36 @@ func (a *ClientAuthorizer) CanKillTask(ctx context.Context, scope TaskScope, ori
 	if !a.isReady() || !a.AuthorizeTool(ctx, ToolBGTask) || !a.AllowTaskScope(ctx, scope) {
 		return false
 	}
+	//Why: Validate originTool write capability first across all scopes so unknown origin tools
+	// or unpermitted sideload tools cannot bypass checks via AuthorizeBuiltinWrite short-circuiting,
+	// and read-only reviewers can never terminate tasks (including their own review_code runs).
 	tool := strings.TrimSpace(originTool)
-	spec, hasSpec := a.catalog.Lookup(tool)
+	var canKillOrigin bool
+	if tool == "" {
+		canKillOrigin = a.AuthorizeBuiltinWrite(ctx)
+	} else {
+		spec, hasSpec := a.catalog.Lookup(tool)
+		if !hasSpec {
+			return false
+		}
+		switch spec.Domain {
+		case toolmeta.DomainBuiltin:
+			canKillOrigin = a.AuthorizeBuiltinWrite(ctx)
+		case toolmeta.DomainSideload:
+			canKillOrigin = a.AuthorizeSideloadWrite(ctx, tool)
+		default:
+			return false
+		}
+	}
+	if !canKillOrigin {
+		return false
+	}
 
 	switch scope.Kind {
 	case TaskScopeProject:
-		if a.AuthorizeBuiltinWrite(ctx) {
-			return true
-		}
-		if tool == ToolReviewCode {
-			if a.trustMode == TrustMultiClient {
-				clientID := strings.TrimSpace(OAuthClientIDFromContext(ctx))
-				return scope.OwnerClientID != "" && scope.OwnerClientID == clientID && a.AuthorizeTool(ctx, ToolReviewCode)
-			}
-			return a.AuthorizeTool(ctx, ToolReviewCode)
-		}
-		if hasSpec && spec.Domain == toolmeta.DomainSideload && spec.Access == toolmeta.AccessWrite {
-			return a.AuthorizeSideloadWrite(ctx, tool)
-		}
-		return false
-	case TaskScopeProjectAndSharedOutbox, TaskScopeSharedOutbox:
-		if !a.AuthorizeSharedSpaceWrite(ctx) {
-			return false
-		}
-		if hasSpec && spec.Domain == toolmeta.DomainSideload && spec.Access == toolmeta.AccessWrite {
-			return a.AuthorizeSideloadWrite(ctx, tool)
-		}
 		return true
+	case TaskScopeProjectAndSharedOutbox, TaskScopeSharedOutbox:
+		return a.AuthorizeSharedSpaceWrite(ctx)
 	case TaskScopeGlobalSystem:
 		return a.AuthorizeBuiltinWrite(ctx)
 	default:

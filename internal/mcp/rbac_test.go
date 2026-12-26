@@ -103,7 +103,7 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 	deps.Auth = multiAuth
 	deps.OAuthServer = builtinSrv
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -394,6 +394,7 @@ func TestResolveAuthorizerAllowedToolsSharedSpaceWriteGating(t *testing.T) {
 			AllowSharedSpaceWrite: true,
 		}),
 	}
+	deps = wireTestPlan(t, deps)
 	authz, err := resolveAuthorizer(deps)
 	if err != nil {
 		t.Fatalf("resolveAuthorizer: %v", err)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -207,6 +208,8 @@ func emitYAMLMappingJSON(buf *bytes.Buffer, node *yaml.Node, path []string, inSc
 		return errors.New("malformed YAML mapping")
 	}
 	seen := make(map[string]struct{}, len(node.Content)/2)
+	seenLower := make(map[string]string, len(node.Content)/2)
+	userMap := isUserKeyedMapPath(path)
 	buf.WriteByte('{')
 	for i := 0; i < len(node.Content); i += 2 {
 		kNode := node.Content[i]
@@ -222,7 +225,7 @@ func emitYAMLMappingJSON(buf *bytes.Buffer, node *yaml.Node, path []string, inSc
 		}
 		key := kNode.Value
 		if len(path) == 0 {
-			if err := checkRootLegacyKey(key); err != nil {
+			if err := checkRootLegacyKey(strings.ToLower(key)); err != nil {
 				return err
 			}
 		}
@@ -235,16 +238,18 @@ func emitYAMLMappingJSON(buf *bytes.Buffer, node *yaml.Node, path []string, inSc
 			return fmt.Errorf("duplicate key %q in config", key)
 		}
 		seen[key] = struct{}{}
+		//Why: encoding/json matches struct tags case-insensitively; reject case-variant
+		// duplicate struct keys (e.g. execution + Execution) outside user-keyed maps and JSON Schemas.
+		if !inSchema && !userMap {
+			lower := strings.ToLower(key)
+			if prev, dup := seenLower[lower]; dup {
+				return fmt.Errorf("duplicate key %q (conflicts with %q) in config", key, prev)
+			}
+			seenLower[lower] = key
+		}
 
 		childPath := append(path, key)
-		if len(childPath) == 2 && childPath[0] == "execution" {
-			switch key {
-			case "max_bg_wait_timeout":
-				meta.explicitMaxBGWaitTimeout = true
-			case "default_bg_wait_timeout":
-				meta.explicitDefaultBGWaitTimeout = true
-			}
-		}
+		recordConfigLoadMeta(childPath, meta)
 		childInSchema := inSchema || isSchemaSubtreePath(childPath)
 
 		if i > 0 {
@@ -313,15 +318,20 @@ func emitYAMLScalarJSON(buf *bytes.Buffer, node *yaml.Node, inSchema bool) error
 		if strings.Contains(low, "inf") || strings.Contains(low, "nan") {
 			return fmt.Errorf("non-finite float scalar %q is not permitted", node.Value)
 		}
-		if _, err := strconv.ParseFloat(cleaned, 64); err != nil {
+		f, err := strconv.ParseFloat(cleaned, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			return fmt.Errorf("invalid float scalar %q", node.Value)
 		}
-		// Strip leading '+' which is valid YAML but invalid JSON.
+		// Strip leading '+' which is valid YAML but invalid JSON, and ensure the emitted
+		// token is valid JSON number syntax (handling YAML forms like 1., 1.e2, or hex floats).
 		cleaned = strings.TrimPrefix(cleaned, "+")
 		if strings.HasPrefix(cleaned, ".") {
 			cleaned = "0" + cleaned
 		} else if strings.HasPrefix(cleaned, "-.") {
 			cleaned = "-0" + cleaned[1:]
+		}
+		if !json.Valid([]byte(cleaned)) {
+			cleaned = strconv.FormatFloat(f, 'g', -1, 64)
 		}
 		buf.WriteString(cleaned)
 		return nil
@@ -362,6 +372,8 @@ func strictJSONToCanonical(raw []byte) ([]byte, configLoadMeta, error) {
 func emitJSONObject(buf *bytes.Buffer, dec *json.Decoder, path []string, inSchema bool, meta *configLoadMeta) error {
 	buf.WriteByte('{')
 	seen := make(map[string]struct{})
+	seenLower := make(map[string]string)
+	userMap := isUserKeyedMapPath(path)
 	first := true
 	for dec.More() {
 		tok, err := dec.Token()
@@ -373,7 +385,7 @@ func emitJSONObject(buf *bytes.Buffer, dec *json.Decoder, path []string, inSchem
 			return fmt.Errorf("expected string key in JSON object, got %T", tok)
 		}
 		if len(path) == 0 {
-			if err := checkRootLegacyKey(key); err != nil {
+			if err := checkRootLegacyKey(strings.ToLower(key)); err != nil {
 				return err
 			}
 		}
@@ -386,16 +398,16 @@ func emitJSONObject(buf *bytes.Buffer, dec *json.Decoder, path []string, inSchem
 			return fmt.Errorf("duplicate key %q in JSON config", key)
 		}
 		seen[key] = struct{}{}
+		if !inSchema && !userMap {
+			lower := strings.ToLower(key)
+			if prev, dup := seenLower[lower]; dup {
+				return fmt.Errorf("duplicate key %q (conflicts with %q) in JSON config", key, prev)
+			}
+			seenLower[lower] = key
+		}
 
 		childPath := append(path, key)
-		if len(childPath) == 2 && childPath[0] == "execution" {
-			switch key {
-			case "max_bg_wait_timeout":
-				meta.explicitMaxBGWaitTimeout = true
-			case "default_bg_wait_timeout":
-				meta.explicitDefaultBGWaitTimeout = true
-			}
-		}
+		recordConfigLoadMeta(childPath, meta)
 		childInSchema := inSchema || isSchemaSubtreePath(childPath)
 
 		if !first {
@@ -484,4 +496,39 @@ func emitJSONValue(buf *bytes.Buffer, dec *json.Decoder, path []string, inSchema
 	default:
 		return fmt.Errorf("unsupported JSON token %T", tok)
 	}
+}
+
+func recordConfigLoadMeta(childPath []string, meta *configLoadMeta) {
+	if len(childPath) == 2 && strings.EqualFold(childPath[0], "execution") {
+		switch strings.ToLower(childPath[1]) {
+		case "max_bg_wait_timeout":
+			meta.explicitMaxBGWaitTimeout = true
+		case "default_bg_wait_timeout":
+			meta.explicitDefaultBGWaitTimeout = true
+		}
+	}
+}
+
+// isUserKeyedMapPath reports whether path points to a user-keyed map (whose keys are arbitrary
+// client/host/role/tool/header names rather than Go struct field names).
+func isUserKeyedMapPath(path []string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	joined := strings.ToLower(strings.Join(path, "."))
+	switch joined {
+	case "auth.oauth.builtin.clients",
+		"credentials.gitea",
+		"sideload.subagent.roles",
+		"sideload.custom_api_tools":
+		return true
+	}
+	if len(path) == 6 &&
+		strings.EqualFold(path[0], "sideload") &&
+		strings.EqualFold(path[1], "custom_api_tools") &&
+		strings.EqualFold(path[3], "endpoints") &&
+		(strings.EqualFold(path[5], "headers") || strings.EqualFold(path[5], "headers_env")) {
+		return true
+	}
+	return false
 }

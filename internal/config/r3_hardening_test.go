@@ -1,0 +1,83 @@
+package config
+
+import (
+	"encoding/json"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+func TestStringAllowlist_StandaloneUnrestrictedMarshalFailsClosed(t *testing.T) {
+	u := UnrestrictedAllowlist()
+	if _, err := json.Marshal(u); err == nil {
+		t.Fatal("expected standalone json.Marshal(UnrestrictedAllowlist) to return error")
+	}
+	if _, err := yaml.Marshal(u); err == nil {
+		t.Fatal("expected standalone yaml.Marshal(UnrestrictedAllowlist) to return error")
+	}
+
+	type holder struct {
+		Allowed StringAllowlist `yaml:"allowed,omitempty" json:"allowed,omitzero"`
+	}
+	b, err := json.Marshal(holder{Allowed: u})
+	if err != nil {
+		t.Fatalf("json.Marshal(holder with omitzero): %v", err)
+	}
+	if string(b) != "{}" {
+		t.Fatalf("expected omitted key {}, got %s", string(b))
+	}
+}
+
+func TestNilRuntimePlanWorkspaceFailsClosed(t *testing.T) {
+	var nilPlan *RuntimePlan
+	ws := nilPlan.Workspace()
+	if !ws.AllowedProjects.IsDenyAll() {
+		t.Fatalf("expected nil RuntimePlan.Workspace().AllowedProjects to be DenyAll, got %v", ws.AllowedProjects.Mode())
+	}
+}
+
+func TestLoadBytes_CaseVariantDuplicateAndBGWaitMeta(t *testing.T) {
+	root := t.TempDir()
+	dupYAML := []byte("workspace:\n  root: " + root + "\nauth:\n  local_dev_bypass: true\nexecution:\n  max_bg_wait_timeout: 30s\nExecution:\n  default_bg_wait_timeout: 10s\n")
+	if _, err := LoadBytes(dupYAML, "yaml"); err == nil {
+		t.Fatal("expected case-variant duplicate section execution/Execution to be rejected")
+	}
+
+	overYAML := []byte("workspace:\n  root: " + root + "\nauth:\n  local_dev_bypass: true\nExecution:\n  max_bg_timeout: 10s\n  Max_BG_Wait_Timeout: 30s\n")
+	if _, err := LoadBytes(overYAML, "yaml"); err == nil {
+		t.Fatal("expected over-limit Execution.Max_BG_Wait_Timeout to fail validation instead of clamping")
+	}
+}
+
+func TestLoadBytes_YAMLFloatNormalization(t *testing.T) {
+	root := t.TempDir()
+	yamlDoc := []byte(`
+workspace:
+  root: ` + root + `
+auth:
+  local_dev_bypass: true
+sideload:
+  custom_api_tools:
+    - tool_name: "demo_api"
+      description: "demo tool"
+      url: "https://api.example.com"
+      endpoints:
+        - name: "run"
+          path: "/v1/run"
+          method: "POST"
+          body_schema:
+            type: object
+            properties:
+              weight:
+                type: number
+                minimum: 1.
+                maximum: 1.e2
+`)
+	plan, err := LoadBytes(yamlDoc, "yaml")
+	if err != nil {
+		t.Fatalf("expected valid YAML float forms (1., 1.e2) to parse cleanly, got: %v", err)
+	}
+	if plan == nil || plan.Config() == nil {
+		t.Fatal("expected non-nil plan and plan.Config()")
+	}
+}

@@ -17,8 +17,18 @@ import (
 // authentication middleware, along with OAuth 2.0 metadata/endpoints and an unauthenticated
 // health check endpoint.
 func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
-	if deps.Config == nil || deps.Auth == nil {
-		return nil, errors.New("config and auth verifier are required")
+	if deps.Auth == nil {
+		return nil, errors.New("auth verifier is required")
+	}
+	authz, authzErr := resolveAuthorizer(deps)
+	if authzErr != nil {
+		return nil, fmt.Errorf("initialize client authorizer: %w", authzErr)
+	}
+	//Why: Derive all HTTP/auth/sideload wiring from the sealed RuntimePlan rather than
+	// trusting a potentially mutated or divergent deps.Config.
+	deps.Config = deps.Plan.Config()
+	if deps.Config == nil {
+		return nil, errors.New("sealed RuntimePlan config is unavailable")
 	}
 	srv, err := NewServer(deps)
 	if err != nil {
@@ -101,10 +111,6 @@ func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 		mux.Handle(reviewPath, reviewHandler)
 	}
 
-	authz, authzErr := resolveAuthorizer(deps)
-	if authzErr != nil {
-		return nil, authzErr
-	}
 	registerTasksUIRoutes(mux, deps, authz)
 
 	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))

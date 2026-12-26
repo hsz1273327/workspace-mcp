@@ -92,7 +92,6 @@ func TestSafeRootWindowsRejectsJunctionAndSymlink(t *testing.T) {
 	}
 }
 
-
 func TestOpenSafeRootRejectsJunctionRootWindows(t *testing.T) {
 	parent := t.TempDir()
 	realDir := filepath.Join(parent, "real")

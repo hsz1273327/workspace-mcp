@@ -10,12 +10,12 @@ import (
 	"unicode"
 )
 
-//Why: Windows and default macOS filesystems are case-insensitive; case-fold glob
+// Why: Windows and default macOS filesystems are case-insensitive; case-fold glob
 // matching and overlap checks on those platforms so casing variants (e.g. "Secrets/**")
 // cannot bypass denied_paths rules (e.g. "secrets/**").
 var globCaseInsensitive = runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 
-//Why: Normalize backslashes in glob patterns only (matching internal/config) so
+// Why: Normalize backslashes in glob patterns only (matching internal/config) so
 // Windows-style separators in denied_paths/writable_paths are not treated as
 // path.Match escape characters on Unix, while target paths keep literal backslashes
 // on Unix so filenames like "docs\evil.go" cannot masquerade as "docs/evil.go".

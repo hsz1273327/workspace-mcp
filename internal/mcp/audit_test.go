@@ -104,7 +104,7 @@ func TestToolAuditLoggingStatusesAndRedaction(t *testing.T) {
 	deps.Auth = builtinSrv
 	deps.OAuthServer = builtinSrv
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -262,7 +262,7 @@ func TestToolAuditLoggingWithoutRBAC(t *testing.T) {
 	var logBuf bytes.Buffer
 	deps.Logger = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

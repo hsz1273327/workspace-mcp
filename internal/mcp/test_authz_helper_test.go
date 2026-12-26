@@ -71,5 +71,6 @@ func newTestAuthorizer(t *testing.T, baseCfg *config.Config, policies map[string
 	if err != nil {
 		t.Fatalf("newTestAuthorizer NewAuthorizerFromPlan: %v", err)
 	}
+	registerTestAuthorizerPlan(t, authz, plan)
 	return authz
 }

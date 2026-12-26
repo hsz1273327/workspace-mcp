@@ -6,51 +6,22 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func resolveAuthorizer(deps Dependencies) (*security.ClientAuthorizer, error) {
-	if deps.Plan != nil && deps.Authorizer != nil {
-		if deps.Authorizer.PlanFingerprint() != deps.Plan.Fingerprint() {
-			return nil, errors.New("authorizer plan fingerprint does not match RuntimePlan")
-		}
-		return deps.Authorizer, nil
+	//Why: Fail closed on every startup path. Production callers must supply both a sealed
+	// RuntimePlan and an Authorizer compiled from that exact plan (verified via SHA-256 fingerprint),
+	// never falling back to a default LocalDevBypass authorizer or unverified mutable Config.
+	if deps.Plan == nil || deps.Authorizer == nil {
+		return nil, errors.New("RuntimePlan and ClientAuthorizer are required")
 	}
-	if deps.Authorizer != nil {
-		return deps.Authorizer, nil
+	if deps.Authorizer.PlanFingerprint() != deps.Plan.Fingerprint() {
+		return nil, errors.New("authorizer plan fingerprint does not match RuntimePlan")
 	}
-	if deps.Plan != nil {
-		return security.NewAuthorizerFromPlan(deps.Plan)
-	}
-	if deps.Config != nil {
-		cfgCopy := *deps.Config
-		if strings.TrimSpace(cfgCopy.Workspace.Root) == "" {
-			cfgCopy.Workspace.Root = "/tmp/workspace-mcp-test"
-		}
-		if cfgCopy.Workspace.AllowedProjects.IsDenyAll() && !deps.Config.Workspace.AllowedProjects.IsDenyAll() {
-			cfgCopy.Workspace.AllowedProjects = config.UnrestrictedAllowlist()
-		}
-		plan, err := config.Resolve(&cfgCopy)
-		if err != nil {
-			return nil, err
-		}
-		return security.NewAuthorizerFromPlan(plan)
-	}
-	// Minimal unit-test fallback when only Workspace and Tasks are provided without Config/Plan.
-	cfg := config.Default()
-	cfg.Auth.LocalDevBypass = true
-	cfg.Workspace.Root = "/tmp/workspace-mcp-test"
-	if strings.TrimSpace(cfg.Workspace.Root) == "" {
-		cfg.Workspace.Root = "/tmp/workspace-mcp-test"
-	}
-	plan, err := config.Resolve(cfg)
-	if err != nil {
-		return nil, err
-	}
-	return security.NewAuthorizerFromPlan(plan)
+	return deps.Authorizer, nil
 }
 
 func rbacReceivingMiddleware(authz *security.ClientAuthorizer) sdkmcp.Middleware {

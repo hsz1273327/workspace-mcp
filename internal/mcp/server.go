@@ -32,12 +32,15 @@ func NewServer(deps Dependencies) (*sdkmcp.Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("initialize client authorizer: %w", err)
 	}
+	//Why: Derive runtime config snapshot exclusively from the sealed RuntimePlan so tool
+	// registration, auth behavior, and middleware cannot diverge from the compiled Authorizer.
+	deps.Config = deps.Plan.Config()
+	if deps.Config == nil {
+		return nil, errors.New("sealed RuntimePlan config is unavailable")
+	}
 
 	readOnlyAnn := &sdkmcp.ToolAnnotations{ReadOnlyHint: true}
-	var assetsCfg config.AssetsConfig
-	if deps.Config != nil {
-		assetsCfg = deps.Config.Sideload.Assets
-	}
+	assetsCfg := deps.Config.Sideload.Assets
 
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{
 		Name:    "workspace-mcp",

@@ -54,18 +54,7 @@ func runServer(configPath string) error {
 		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
 		return err
 	}
-	cfg := &config.Config{
-		Server:        plan.Server(),
-		Auth:          plan.Auth(),
-		Workspace:     plan.Workspace(),
-		Preview:       plan.Preview(),
-		Runtime:       plan.Runtime(),
-		Execution:     plan.Execution(),
-		Credentials:   plan.Credentials(),
-		Logging:       plan.Logging(),
-		Notifications: plan.Notifications(),
-		Sideload:      plan.Sideload(),
-	}
+	cfg := plan.Config()
 
 	logger := newLogger(cfg.Logging.Level)
 	slog.SetDefault(logger)

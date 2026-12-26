@@ -134,8 +134,9 @@ func (a StringAllowlist) MarshalJSON() ([]byte, error) {
 	case AllowlistDenyAll:
 		return []byte("[]"), nil
 	default:
-		// Fallback when marshaled standalone without omitzero; struct fields use omitzero.
-		return []byte("null"), nil
+		//Why: Never emit null or [] for AllowlistUnrestricted (which would be lossy or decode back
+		// as DenyAll); struct fields with json:",omitzero" omit the key via IsZero() before reaching here.
+		return nil, fmt.Errorf("cannot marshal AllowlistUnrestricted standalone; omit the field via omitzero")
 	}
 }
 
@@ -155,14 +156,20 @@ func (a *StringAllowlist) UnmarshalJSON(data []byte) error {
 }
 
 // MarshalYAML encodes DenyAll as [] and Explicit as a string sequence.
+// AllowlistUnrestricted must be omitted via yaml:",omitempty" (IsZero) and fails closed if marshaled directly.
 func (a StringAllowlist) MarshalYAML() (any, error) {
 	if err := a.Validate(); err != nil {
 		return nil, err
 	}
-	if a.mode == AllowlistExplicit {
+	switch a.mode {
+	case AllowlistExplicit:
 		return a.Items(), nil
+	case AllowlistDenyAll:
+		return []string{}, nil
+	default:
+		//Why: Never emit [] for AllowlistUnrestricted in YAML (which would round-trip back as DenyAll).
+		return nil, fmt.Errorf("cannot marshal AllowlistUnrestricted in YAML; omit the field via omitempty")
 	}
-	return []string{}, nil
 }
 
 // UnmarshalYAML decodes a YAML string sequence into DenyAll or Explicit.

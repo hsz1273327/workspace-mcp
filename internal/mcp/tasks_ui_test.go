@@ -103,7 +103,7 @@ func TestTasksUIBuiltinLoginRBACAndAPI(t *testing.T) {
 	_, _ = taskMgr.WaitBG(context.Background(), infoA.ID, 0, 4096, 5*time.Second)
 	_, _ = taskMgr.WaitBG(context.Background(), infoB.ID, 0, 4096, 5*time.Second)
 
-	handler, err := NewHTTPHandler(Dependencies{
+	handler, err := mustNewTestHTTPHandler(t, Dependencies{
 		Version:     "test",
 		Config:      cfg,
 		Auth:        oauthSrv,
@@ -341,7 +341,7 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	})
 	t.Cleanup(taskMgr.Shutdown)
 
-	handler, err := NewHTTPHandler(Dependencies{
+	handler, err := mustNewTestHTTPHandler(t, Dependencies{
 		Version:     "test",
 		Config:      cfg,
 		Auth:        oauthSrv,
@@ -540,7 +540,7 @@ func TestTasksAPIToolLevelRBAC(t *testing.T) {
 	}
 	_, _ = mgr.WaitBG(context.Background(), infoA.ID, 0, 4096, 5*time.Second)
 
-	handler, err := NewHTTPHandler(Dependencies{
+	handler, err := mustNewTestHTTPHandler(t, Dependencies{
 		Version:     "test",
 		Config:      cfg,
 		Auth:        oauthSrv,
@@ -629,7 +629,7 @@ func TestTasksDashboardRedesignedElementsAndCSP(t *testing.T) {
 		t.Fatalf("NewCFJWTVerifier: %v", err)
 	}
 
-	handler, err := NewHTTPHandler(Dependencies{
+	handler, err := mustNewTestHTTPHandler(t, Dependencies{
 		Version:   "v0.5.0-test",
 		Config:    cfg,
 		Auth:      verifier,
@@ -741,7 +741,7 @@ func TestTasksAPIKillHidesOutOfScopeTaskExistence(t *testing.T) {
 		_, _ = mgr.WaitBG(context.Background(), infoB.ID, 0, 1024, 5*time.Second)
 	})
 
-	handler, err := NewHTTPHandler(Dependencies{
+	handler, err := mustNewTestHTTPHandler(t, Dependencies{
 		Version:     "test",
 		Config:      cfg,
 		Auth:        oauthSrv,

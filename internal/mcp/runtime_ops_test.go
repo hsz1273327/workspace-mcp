@@ -51,7 +51,7 @@ func TestRuntimeOpsMCPDiagnosticsAndRBACGating(t *testing.T) {
 	deps.Auth = builtinOAuth
 	deps.OAuthServer = builtinOAuth
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestRuntimeOpsGCDeniedForProjectScopedDeveloper(t *testing.T) {
 	deps.Auth = builtinOAuth
 	deps.OAuthServer = builtinOAuth
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

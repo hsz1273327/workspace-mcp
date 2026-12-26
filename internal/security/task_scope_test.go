@@ -58,8 +58,17 @@ func TestTaskScope_SubmitAllowAndKillMatrix(t *testing.T) {
 		t.Fatal("expected dev to kill start_bg task")
 	}
 
-	// 2. review_code with valid DerivedWorkDir under .workspace-mcp-review/
-	wtDir := filepath.Join(wsRoot, ReviewWorktreeDirName, "rev-42")
+	// 1b. Reviewer must NOT mint ValidatedTaskScope for AccessMixed built-in tools (e.g. git_workflow).
+	if _, err := authz.AuthorizeTaskSubmit(revCtx, TaskScope{
+		Kind:    TaskScopeProject,
+		Project: "github.com/org/repo-a",
+	}, "git_workflow"); err == nil {
+		t.Fatal("expected reviewer to be denied AuthorizeTaskSubmit for AccessMixed tool git_workflow")
+	}
+
+	// 2. review_code with valid DerivedWorkDir under .workspace-mcp-review/<project-key>/
+	projKeyA := WorkspaceAlias("github.com/org/repo-a")
+	wtDir := filepath.Join(wsRoot, ReviewWorktreeDirName, projKeyA, "rev-42")
 	vRev, err := authz.AuthorizeTaskSubmit(revCtx, TaskScope{
 		Kind:           TaskScopeProject,
 		Project:        "github.com/org/repo-a",
@@ -68,8 +77,16 @@ func TestTaskScope_SubmitAllowAndKillMatrix(t *testing.T) {
 	if err != nil || !vRev.IsValid() || vRev.DerivedWorkDir() == "" {
 		t.Fatalf("AuthorizeTaskSubmit(review_code): err=%v v=%+v", err, vRev)
 	}
-	if !authz.CanKillTask(revCtx, vRev.Scope(), ToolReviewCode) {
-		t.Fatal("expected rev to kill its own review_code task")
+	if authz.CanKillTask(revCtx, vRev.Scope(), ToolReviewCode) {
+		t.Fatal("expected read-only rev NOT to kill its own review_code task")
+	}
+	projKeyB := WorkspaceAlias("github.com/org/repo-b")
+	if _, err := authz.AuthorizeTaskSubmit(revCtx, TaskScope{
+		Kind:           TaskScopeProject,
+		Project:        "github.com/org/repo-a",
+		DerivedWorkDir: filepath.Join(wsRoot, ReviewWorktreeDirName, projKeyB, "rev-99"),
+	}, ToolReviewCode); err == nil {
+		t.Fatal("expected cross-project DerivedWorkDir to be rejected")
 	}
 
 	// 3. DerivedWorkDir rejected for non-review_code tool or outside .workspace-mcp-review/
@@ -88,6 +105,15 @@ func TestTaskScope_SubmitAllowAndKillMatrix(t *testing.T) {
 		t.Fatal("expected DerivedWorkDir outside .workspace-mcp-review rejected")
 	}
 
+	// 3b. Mismatched OwnerClientID must fail closed in TrustMultiClient.
+	if _, err := authz.AuthorizeTaskSubmit(devCtx, TaskScope{
+		Kind:          TaskScopeProject,
+		Project:       "github.com/org/repo-a",
+		OwnerClientID: "rev",
+	}, "start_bg"); err == nil {
+		t.Fatal("expected mismatched OwnerClientID to be rejected")
+	}
+
 	// 4. SharedOutbox scope isolated by OwnerClientID and requires shared space write.
 	vOut, err := authz.AuthorizeTaskSubmit(devCtx, TaskScope{
 		Kind: TaskScopeSharedOutbox,
@@ -102,18 +128,25 @@ func TestTaskScope_SubmitAllowAndKillMatrix(t *testing.T) {
 		t.Fatal("expected rev NOT to see dev's shared_outbox task")
 	}
 
-	// 5. GlobalSystem scope requires hasBuiltinWrite.
-	vSys, err := authz.AuthorizeTaskSubmit(devCtx, TaskScope{
+	// 5. GlobalSystem scope is unconditionally rejected by AuthorizeTaskSubmit,
+	// while AllowTaskScope/CanKillTask remain available for existing internal system tasks.
+	if _, err := authz.AuthorizeTaskSubmit(devCtx, TaskScope{
 		Kind: TaskScopeGlobalSystem,
-	}, "runtime_ops")
-	if err != nil || !vSys.IsValid() {
-		t.Fatalf("AuthorizeTaskSubmit(global_system): err=%v", err)
+	}, "runtime_ops"); err == nil {
+		t.Fatal("expected AuthorizeTaskSubmit(global_system) to be unconditionally rejected")
 	}
-	if authz.AllowTaskScope(revCtx, vSys.Scope()) {
+	sysScope := TaskScope{Kind: TaskScopeGlobalSystem}
+	if authz.AllowTaskScope(revCtx, sysScope) {
 		t.Fatal("expected rev NOT to see global_system task")
 	}
-	if !authz.AllowTaskScope(devCtx, vSys.Scope()) {
+	if !authz.AllowTaskScope(devCtx, sysScope) {
 		t.Fatal("expected dev to see global_system task")
+	}
+	if !authz.CanKillTask(devCtx, sysScope, "") {
+		t.Fatal("expected dev to kill existing global_system task with empty origin")
+	}
+	if authz.CanKillTask(devCtx, vProj.Scope(), "unknown_tool_xyz") {
+		t.Fatal("expected unknown non-empty originTool to be denied by CanKillTask")
 	}
 }
 

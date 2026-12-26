@@ -140,7 +140,7 @@ func TestReviewCodeMCPToolRBACAndBackground(t *testing.T) {
 	})
 	deps.Authorizer = authz
 
-	srv, err := NewServer(deps)
+	srv, err := mustNewTestServer(t, deps)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -299,9 +299,9 @@ func TestReviewCodeMCPToolRBACAndBackground(t *testing.T) {
 func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 	// 1. Disabled by default -> 404
 	depsOff, _ := setupReviewTestDeps(t, false)
-	hOff, err := NewHTTPHandler(depsOff)
+	hOff, err := mustNewTestHTTPHandler(t, depsOff)
 	if err != nil {
-		t.Fatalf("NewHTTPHandler(off): %v", err)
+		t.Fatalf("mustNewTestHTTPHandler(t, off): %v", err)
 	}
 	rec := httptest.NewRecorder()
 	hOff.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://localhost/v1/review", strings.NewReader(`{}`)))
@@ -312,9 +312,9 @@ func TestReviewHTTPEndpointAuthValidationAndExecution(t *testing.T) {
 	// 2. Enabled -> auth, method, project allowlist, and happy path
 	deps, _ := setupReviewTestDeps(t, true)
 	deps.Config.Sideload.Subagent.ReviewHTTP.RateLimitPerMin = 50
-	h, err := NewHTTPHandler(deps)
+	h, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
-		t.Fatalf("NewHTTPHandler(on): %v", err)
+		t.Fatalf("mustNewTestHTTPHandler(t, on): %v", err)
 	}
 
 	// Wrong method -> 405
@@ -889,7 +889,7 @@ func TestReviewCodeMCPTool_SerialModulesEndToEnd(t *testing.T) {
 		}
 	}
 
-	srv, err := NewServer(deps)
+	srv, err := mustNewTestServer(t, deps)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -1012,7 +1012,7 @@ func TestReviewCodeMCPTool_SerialModulesDiffIsolatedWorktreeAndExcludePaths(t *t
 	runGit("commit", "-m", "add alpha beta and vendor")
 	runGit("checkout", "main")
 
-	srv, err := NewServer(deps)
+	srv, err := mustNewTestServer(t, deps)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -1375,7 +1375,7 @@ func TestReviewCodeMCPTool_SerialModulesSecurityWithBaseRef(t *testing.T) {
 	runGit("commit", "-m", "add auth and crypto")
 	runGit("checkout", "master")
 
-	srv, err := NewServer(deps)
+	srv, err := mustNewTestServer(t, deps)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

@@ -57,7 +57,7 @@ func TestEmptyAllowedHostsEnforcesLoopbackAcrossAllRoutes(t *testing.T) {
 		t.Fatalf("NewBuiltinOAuthServer: %v", err)
 	}
 
-	handler, err := NewHTTPHandler(Dependencies{
+	handler, err := mustNewTestHTTPHandler(t, Dependencies{
 		Version:     "test-r12",
 		Config:      cfg,
 		Auth:        oauthSrv,

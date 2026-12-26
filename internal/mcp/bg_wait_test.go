@@ -60,7 +60,7 @@ func TestBGTaskWaitProgressNotificationAndPerClientTimeout(t *testing.T) {
 		},
 	})
 
-	srv, err := NewServer(Dependencies{
+	srv, err := mustNewTestServer(t, Dependencies{
 		Version:    "test",
 		Config:     cfg,
 		Workspace:  workspace.NewService(guard),
@@ -237,7 +237,7 @@ func TestBGTaskWaitStreamableHTTPEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBuiltinOAuthServer: %v", err)
 	}
-	handler, err := NewHTTPHandler(Dependencies{
+	handler, err := mustNewTestHTTPHandler(t, Dependencies{
 		Version:     "test",
 		Config:      cfg,
 		Workspace:   workspace.NewService(guard),

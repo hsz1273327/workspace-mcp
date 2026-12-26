@@ -118,7 +118,7 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 	if err != nil {
 		t.Fatalf("NewCFJWTVerifier: %v", err)
 	}
-	srv, err := NewServer(Dependencies{
+	srv, err := mustNewTestServer(t, Dependencies{
 		Version:    "test",
 		Config:     cfg,
 		Auth:       verifier,
@@ -294,7 +294,7 @@ func TestDispatchSubagentRoleExecModeCannotBeOverridden(t *testing.T) {
 	cfg.Workspace.Root = wsRoot
 	cfg.Sideload.Subagent = subCfg
 	cfg.Sideload.Subagent.Runtime = "direct"
-	srv, err := NewServer(Dependencies{
+	srv, err := mustNewTestServer(t, Dependencies{
 		Workspace: workspace.NewService(guard),
 		Tasks:     mgr,
 		Subagent:  eng,

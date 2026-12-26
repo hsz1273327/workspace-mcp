@@ -59,7 +59,7 @@ func TestTasksUI_BothModeBuiltinOAuthAcceptsCloudflareAccessCookie(t *testing.T)
 	deps.OAuthServer = builtinOAuth
 	deps.Auth = &round24CFStubMiddleware{acceptCookie: "valid-cf-jwt"}
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

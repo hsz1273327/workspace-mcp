@@ -94,7 +94,7 @@ func TestDispatchSubagentEnforceWritePolicyErrorSurfaced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCFJWTVerifier: %v", err)
 	}
-	srv, err := NewServer(Dependencies{
+	srv, err := mustNewTestServer(t, Dependencies{
 		Version:    "test",
 		Config:     cfg,
 		Auth:       verifier,
@@ -249,7 +249,7 @@ func TestScopedDispatchBlocksSharedAssetsImportAndReviewHTTP(t *testing.T) {
 	}
 
 	// 2. shared_assets(action=import) MUST be rejected during scoped dispatch.
-	srv, err := NewServer(deps)
+	srv, err := mustNewTestServer(t, deps)
 	if err != nil {
 		t.Fatal(err)
 	}

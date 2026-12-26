@@ -69,7 +69,7 @@ func TestTasksLogin_MultiTabPreservesCSRFCookie(t *testing.T) {
 	taskMgr := task.NewManager(guard, router, outProc, task.Limits{})
 	t.Cleanup(taskMgr.Shutdown)
 
-	handler, err := NewHTTPHandler(Dependencies{
+	handler, err := mustNewTestHTTPHandler(t, Dependencies{
 		Version:     "test",
 		Config:      cfg,
 		Auth:        oauthSrv,

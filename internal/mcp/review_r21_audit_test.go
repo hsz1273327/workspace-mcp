@@ -42,7 +42,7 @@ func TestCreatePreviewLink_HugeTTLMinutesClampsToMax_R21(t *testing.T) {
 	deps.Config.Preview.PublicURL = "https://mcp.example.com"
 	deps.Preview = previewSvc
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
