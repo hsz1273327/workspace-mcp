@@ -23,12 +23,13 @@ func TestRuntimeOpsMCPDiagnosticsAndRBACGating(t *testing.T) {
 		Provider:  "builtin",
 		PublicURL: "https://mcp.example.com",
 		Builtin: config.BuiltinOAuthConfig{
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"reviewer-ops":  {Role: "reviewer"},
-				"developer-ops": {Role: "developer"},
+				"reviewer-ops":  makeTestClientCfg(testClientPolicy{Role: "reviewer"}),
+				"developer-ops": makeTestClientCfg(testClientPolicy{Role: "developer"}),
 			},
 		},
 	}
@@ -50,7 +51,7 @@ func TestRuntimeOpsMCPDiagnosticsAndRBACGating(t *testing.T) {
 	deps.Auth = builtinOAuth
 	deps.OAuthServer = builtinOAuth
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -115,14 +116,15 @@ func TestRuntimeOpsGCDeniedForProjectScopedDeveloper(t *testing.T) {
 		Provider:  "builtin",
 		PublicURL: "https://mcp.example.com",
 		Builtin: config.BuiltinOAuthConfig{
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"scoped-dev": {
+				"scoped-dev": makeTestClientCfg(testClientPolicy{
 					Role:            "developer",
 					AllowedProjects: []string{"github.com/acme/demo"},
-				},
+				}),
 			},
 		},
 	}
@@ -143,7 +145,7 @@ func TestRuntimeOpsGCDeniedForProjectScopedDeveloper(t *testing.T) {
 	deps.Auth = builtinOAuth
 	deps.OAuthServer = builtinOAuth
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

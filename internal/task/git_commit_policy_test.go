@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -66,7 +67,7 @@ func initPolicyTestRepo(t *testing.T, policy GitCommitPolicy) (*Manager, string,
 	runGit("add", "-A")
 	runGit("commit", "-m", "initial commit")
 
-	guard, err := security.NewPathGuard(root, []string{proj})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{proj}))
 	if err != nil {
 		t.Fatal(err)
 	}

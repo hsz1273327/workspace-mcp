@@ -17,7 +17,7 @@ import (
 
 func TestIconRoutesUnauthenticatedAndHeaders(t *testing.T) {
 	deps := newTestDeps(t, false)
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestIconRoutesHostAllowlistEnforcement(t *testing.T) {
 	deps := newTestDeps(t, false)
 	deps.Config.Server.AllowedHosts = []string{"mcp.example.com"}
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestIconRoutesHostAllowlistEnforcement(t *testing.T) {
 func TestServerInfoIcons(t *testing.T) {
 	connectAndReadServerInfo := func(t *testing.T, deps Dependencies) *sdkmcp.Implementation {
 		t.Helper()
-		handler, err := NewHTTPHandler(deps)
+		handler, err := mustNewTestHTTPHandler(t, deps)
 		if err != nil {
 			t.Fatalf("NewHTTPHandler: %v", err)
 		}
@@ -207,7 +207,7 @@ func TestServerInfoIcons(t *testing.T) {
 	t.Run("uses auth.oauth.public_url when configured", func(t *testing.T) {
 		deps := newTestDeps(t, true)
 		deps.Config.Auth.OAuth.PublicURL = "https://mcp.example.com/"
-		deps.Config.Preview.PublicURL = "https://preview.example.com"
+		deps.Config.Preview.PublicURL = "https://mcp.example.com/preview"
 
 		info := connectAndReadServerInfo(t, deps)
 		if info.Name != "workspace-mcp" || info.Title != "Workspace MCP" {

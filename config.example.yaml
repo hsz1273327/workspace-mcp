@@ -44,6 +44,10 @@ auth:
   # 鉴权模式: "oauth"（默认，零第三方依赖内置 OAuth 2.0）| "cloudflare_access" | "both"
   # 环境变量覆盖: WORKSPACE_MCP_AUTH_MODE
   mode: "oauth"
+  # 对外公网 Origin（不含路径，用于全鉴权模式下的严格 CSRF Origin 校验；未配置时自动回退 auth.oauth.public_url 的 origin）
+  # 纯 cloudflare_access 模式等不配置 auth.oauth.public_url 的 Cookie 鉴权部署必须显式配置本项
+  # 环境变量覆盖: WORKSPACE_MCP_AUTH_PUBLIC_ORIGIN
+  public_origin: ""
   # 标准 MCP OAuth 2.0 配置（默认 provider: "builtin"，完全自部署无需任何第三方 IdP）
   oauth:
     # "builtin"（默认，内置单用户授权服务器，零第三方依赖）| "external"（外接第三方 OIDC/OAuth IdP）
@@ -80,7 +84,8 @@ auth:
       # 未在单个客户端下配置回调白名单时，自动继承上方 allowed_redirect_uris / allowed_redirect_uri_prefixes。
       # 每个客户端可选配 RBAC 字段（留空时完全向后兼容，保持全量工具与全局 allowed_projects 访问权限）：
       #   role: "developer" | "reviewer"（单实例启动时强制校验至多 1 个可写客户端；不可与 allowed_tools 同时设置）
-      #   allowed_tools: [...]   # 显式工具白名单（fail-closed）
+      #   allowed_tools: [...]          # 显式内置工具白名单（仅内置域；[] 为全拒绝，省略按角色默认）
+      #   sideload_allowed_tools: [...] # 显式外挂工具白名单（仅外挂域；[] 为全拒绝，省略按角色默认）
       #   denied_tools: [...]    # 显式工具黑名单（优先级高于 role 与 allowed_tools）
       #   allowed_projects: [...]# 客户端级仓库白名单（与全局 workspace.allowed_projects 取交集）
       #   allow_shared_space_write: false  # 显式授予 shared_assets(action="export"|"sync", target="outbox") 权限（默认拒绝，即使是 developer 角色也需显式开启；不可与 reviewer 组合）
@@ -150,6 +155,12 @@ auth:
     clock_skew: "1m"
     # JWKS 公钥缓存刷新周期（默认 "1h"，拉取失败时最多宽限 2x 后 fail-closed）
     jwks_refresh_interval: "1h"
+    # 可选：是否允许命中白名单的 Cloudflare Access Service Token（无 Cookie 且 common_name 命中）绕过 CSRF（默认 false）
+    # 环境变量覆盖: WORKSPACE_MCP_AUTH_CF_ALLOW_SERVICE_TOKEN_CSRF_BYPASS
+    allow_service_token_csrf_bypass: false
+    # 显式允许绕过 CSRF 的 Service Token common_name 白名单（开启上方开关时必须非空）
+    # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_AUTH_CF_ALLOWED_SERVICE_TOKEN_IDS
+    allowed_service_token_ids: []
 
 workspace:
   # 挂载的工作区父目录；所有仓库按 <host>/<owner>/<repo> 规范存放
@@ -157,8 +168,9 @@ workspace:
   # 环境变量覆盖: WORKSPACE_MCP_WORKSPACE_ROOT
   root: "/workspaces"
   # 可选：白名单支持三段式仓库标识（github.com/example-org/demo）或域名/组前缀（gitea.example.com/team）
-  # 为空（[]）时默认允许 root 下所有符合 <host>/<owner>/<repo> 结构的仓库
-  allowed_projects: []
+  # 省略该键时默认允许 root 下所有符合 <host>/<owner>/<repo> 结构的仓库；显式设为 [] 表示全拒绝（Fail-Closed）
+  # allowed_projects:
+  #   - "github.com/example-org/demo"
   # 可选：git_workflow(action=clone) 允许访问的外部 Git 主机白名单（除内置 github.com/gitlab.com/bitbucket.org/codeberg.org/gitea.com、
   # workspace.host_aliases 目标主机、credentials.gitea 与 credentials.git.hosts 已配置主机及回环地址外，
   # 额外显式允许的主机；留空时仍只允许上述内置/已配置主机）
@@ -168,68 +180,6 @@ workspace:
   # 环境变量覆盖: WORKSPACE_MCP_HOST_ALIASES="mygitea=gitea.example.com:3000"
   # 内置别名已包含 github/gh、gitlab/gl、bitbucket/bb、codeberg
   host_aliases: {}
-
-assets:
-  # 可选：全局共享只读素材收件箱目录（当 inbox_dir 与 outbox_dir 均留空时 MCP 不会注册 shared_assets 工具）
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_INBOX_DIR
-  inbox_dir: ""
-  # shared_assets(action="import") 单文件导入字节上限（默认 52428800 即 50 MiB）
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES
-  max_import_bytes: 52428800
-  # 可选：内网即时同步触发地址（如 Docker Compose 内的 rclone rcd Sidecar: "http://rclone-sync:5572/sync/copy"）
-  # 仅当 inbox_dir 与 sync_url 均非空时 shared_assets(action="sync", target="inbox") 可用；
-  # 若采用 NFS/SMB 原生卷或 Syncthing/本地直挂等无手动同步接口的方式，请保持留空。
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_URL
-  sync_url: ""
-  # 可选：异步同步任务状态查询地址（如 rclone rcd 的 "http://rclone-sync:5572/job/status"）；
-  # 留空时若 sync_url 以 /sync/copy 或 /sync/sync 结尾会自动推导同源 /job/status。
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_STATUS_URL
-  sync_status_url: ""
-  # 可选：发往 sync_url 的 JSON 请求体（大文件/网盘推荐附带 "_async": true 避免 MCP 单次调用超时，
-  # 拿到 job_id 后再调用 shared_assets(action="sync", job_id=...) 轮询状态：
-  # OAuth 网盘如 '{"srcFs":"gdrive:inbox","dstFs":"/assets-inbox","_async":true}'，
-  # S3 如 '{"srcFs":"s3inbox:my-bucket/inbox","dstFs":"/assets-inbox","_async":true}'，
-  # WebDAV 如 '{"srcFs":"webdavinbox:/inbox","dstFs":"/assets-inbox","_async":true}'）
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD
-  sync_payload: ""
-  # 可选：sync_url 的 Basic Auth 用户名与密码环境变量名（二选一，勿与 sync_bearer_token_env 同时配置）
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_USER / WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_PASSWORD_ENV
-  sync_basic_auth_user: ""
-  sync_basic_auth_password_env: ""
-  # 可选：sync_url 的 Bearer Token 环境变量名
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_BEARER_TOKEN_ENV
-  sync_bearer_token_env: ""
-  # shared_assets(action="sync", target="inbox") 单次同步超时上限（默认 "30s"，最大 "2m"）
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT
-  sync_timeout: "30s"
-  # --- 可选：共享产物发件箱（与只读 inbox_dir 物理隔离；跨仓库产物中转与受控回传云端） ---
-  # 留空时 shared_assets 的 export / outbox 能力关闭；配置后 shared_assets(action="list"|"import") 自动合并
-  # 暴露虚拟命名空间 outbox/<path>，跨仓库可零往返直接互取产物。
-  # 注意：shared_assets(action="export") 与 shared_assets(action="sync", target="outbox") 在多客户端 RBAC 下默认拒绝，须为客户端显式开启 allow_shared_space_write: true。
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_DIR
-  outbox_dir: ""
-  # shared_assets(action="export") 单文件导出字节上限（默认 52428800 即 50 MiB）
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES
-  max_export_bytes: 52428800
-  # 可选：将 outbox_dir 反向推送至远端存储的内网触发地址（复用同一个 rclone-sync Sidecar: "http://rclone-sync:5572/sync/copy"）
-  # 仅当 outbox_dir 与 outbox_sync_url 均非空时 shared_assets(action="sync", target="outbox") 可用（若使用 NFS/SMB 或仅需本地跨仓库中转，保持留空即可）。
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_URL
-  outbox_sync_url: ""
-  # 可选：异步推送任务状态查询地址（留空时回退至 sync_status_url 或自动推导同源 /job/status）
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_STATUS_URL
-  outbox_sync_status_url: ""
-  # 可选：发往 outbox_sync_url 的 JSON 请求体（例如 '{"srcFs":"/assets-outbox","dstFs":"gdrive:outbox","_async":true}'）
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_PAYLOAD
-  outbox_sync_payload: ""
-  # 可选：outbox_sync_url 独立认证配置；全部留空时自动复用上方 sync_basic_auth_* / sync_bearer_token_env
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_USER / WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_PASSWORD_ENV
-  outbox_sync_basic_auth_user: ""
-  outbox_sync_basic_auth_password_env: ""
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BEARER_TOKEN_ENV
-  outbox_sync_bearer_token_env: ""
-  # shared_assets(action="sync", target="outbox") 单次推送超时上限（默认 "30s"，最大 "2m"）
-  # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT
-  outbox_sync_timeout: "30s"
 
 preview:
   # 可选：过程产物短期签名预览链接（create_preview_link），采用可插拔 Redis/Valkey Sidecar 模式。
@@ -444,125 +394,252 @@ credentials:
   #     default: true
   #     insecure: false
 
-subagent:
-  # 可选：侧载编程代理（当前支持 backend: "pi"），所有接口、RBAC 鉴权与编排均由 workspace-mcp 宿主控制
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_ENABLED
-  enabled: false
-  # 侧载代理后端引擎（默认 "pi"）
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_BACKEND
-  backend: "pi"
-  # 运行方式: "docker"（在已有 DinD 守护进程中按需拉起隔离容器，默认）| "direct"（宿主机直接执行 pi）
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_RUNTIME
-  runtime: "docker"
-  # runtime="docker" 时必填，例如构建好 pi 的镜像（如 "ghcr.io/example/pi-agent:latest"）
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DOCKER_IMAGE
-  docker_image: ""
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DOCKER_BINARY
-  docker_binary: "docker"
-  # 子代理 Docker 容器命名、安全与资源限额（所有容器强制启用 --cap-drop=ALL 与 no-new-privileges；
-  # review 模式使用一次性 --read-only 容器且仅只读挂载目标单仓，dispatch 模式按目标单仓独立隔离挂载）
-  container:
-    # 容器名前缀（review 生成 <prefix>-review-<runID>，dispatch 按仓库生成 <prefix>-dispatch-<hash>）
-    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_NAME_PREFIX
-    name_prefix: "workspace-mcp-subagent-pi"
-    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT
-    pids_limit: 256
-    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY
-    memory: "2g"
-    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS
-    cpus: "2.0"
-  binary: "pi"
-  # 默认模型 / LLM 供应商与独立代码审查模型 / LLM 供应商（留空则使用 pi 自身默认配置）
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_MODEL / WORKSPACE_MCP_SUBAGENT_LLM_PROVIDER
-  model: ""
-  llm_provider: ""
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL / WORKSPACE_MCP_SUBAGENT_REVIEW_LLM_PROVIDER
-  review_model: ""
-  review_llm_provider: ""
-  # 允许透传给 subagent 的 LLM API Key 环境变量名列表（仅注入给 pi，绝不暴露给 run_bash/run_python，输出自动脱敏；
-  # subagent.enabled=true 时列出的每个环境变量都必须在进程环境中非空存在，否则启动报错）
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS（逗号分隔）
-  api_key_envs: []
-  # 可选：dispatch_subagent 会话持久化目录绝对路径（支持 session_id 断点续跑）
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_SESSION_DIR
-  session_dir: ""
-  default_timeout: "30m"
-  max_timeout: "1h"
-  idle_ttl: "1h"
-  # 控制面工具开关（仍需在 auth.oauth.builtin.clients.<id> 中单独授予 allow_subagent_review / allow_subagent_dispatch）
-  review_enabled: true
-  dispatch_enabled: true
-  # dispatch_subagent 命令执行模式偏好（显式二选一，无 auto）:
-  #   "subagent"（默认）：在子代理自身运行环境中执行命令
-  #   "devcontainer"：通过控制面隔离桥接（Unix Socket + 一次性 Bearer 令牌）将编译/测试命令路由至目标仓库的 DevContainer 执行，
-  #                   零 LLM API Key / OAuth / Forge 凭据泄漏，DevContainer 不可用或校验失败时 fail-closed 不降级
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER
-  dispatch_exec_mode_prefer: "subagent"
-  # 可选：手术团队多角色配置（subagent.roles.<name>，如 assistant / clerk）
-  # 每个角色可独立绑定 model / llm_provider / extra_args / exec_mode / writable_paths / denied_paths / allow_write_override / system_prompt / timeout；
-  # 启用后 dispatch_subagent 须显式传入 role，并启用三层硬防越权（策略校验 + direct 模式 Landlock + 事后基线快照 Diff 自动回滚越界改动并上报 policy_violation: true）。
-  roles: {}
-  #   assistant:
-  #     model: ""
-  #     llm_provider: ""
-  #     exec_mode: "devcontainer"
-  #     writable_paths: ["**/*_test.go", "tests/**"]
-  #     denied_paths: [".github/workflows/**", "Dockerfile"]
-  #     allow_write_override: true
-  #   clerk:
-  #     model: ""
-  #     llm_provider: ""
-  #     exec_mode: "direct"
-  #     writable_paths: ["docs/**", "README*.md", ".notes/**"]
-  #     denied_paths: [".github/workflows/**", "Dockerfile"]
-  #     allow_write_override: false
-  # diff 模式代码审查注入 unified diff 的最大字节上限（默认 65536 = 64 KiB，0 使用默认值，最大 524288 = 512 KiB；
-  # 超出上限时按 UTF-8 安全截断并提示模型通过 read/grep 查阅剩余变更文件）
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES
-  review_max_diff_bytes: 65536
-  # 自定义 diff / full 模式代码审查 Prompt 基础模板（以下为 workspace-mcp 内置默认值，可直接在此基础上微调；
-  # 系统会自动在其后追加目标仓库、分支范围、关注点、可选 exclude_paths/exclude_categories/min_severity 抑制过滤、变更统计及有界 unified diff 补丁）。
-  # 注意：mode="security" 与 mode="arch" 使用内置专用 Prompt 模板，不受以下两项配置覆盖。
-  # 如需从外部文件加载，可改用 review_prompt_file / full_review_prompt_file（绝对路径，与内联字段互斥）。
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT / WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT_FILE
-  review_prompt: |
-    You are an independent, read-only senior code reviewer running inside the target repository.
-    Start from the provided changed-files summary and unified diff patch below, then use your read-only tools (read, grep, find, ls) selectively to inspect surrounding context, callers, types, error paths, concurrency, security boundaries, and tests.
+# =============================================================================
+# Sideloaded External Capabilities (v0.6.0+ 统一挂载命名空间)
+# =============================================================================
+sideload:
+  assets:
+    # 可选：全局共享只读素材收件箱目录（当 inbox_dir 与 outbox_dir 均留空时 MCP 不会注册 shared_assets 工具）
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_INBOX_DIR
+    inbox_dir: ""
+    # shared_assets(action="import") 单文件导入字节上限（默认 52428800 即 50 MiB）
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES
+    max_import_bytes: 52428800
+    # 可选：内网即时同步触发地址（如 Docker Compose 内的 rclone rcd Sidecar: "http://rclone-sync:5572/sync/copy"）
+    # 仅当 inbox_dir 与 sync_url 均非空时 shared_assets(action="sync", target="inbox") 可用；
+    # 若采用 NFS/SMB 原生卷或 Syncthing/本地直挂等无手动同步接口的方式，请保持留空。
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_URL
+    sync_url: ""
+    # 可选：异步同步任务状态查询地址（如 rclone rcd 的 "http://rclone-sync:5572/job/status"）；
+    # 留空时若 sync_url 以 /sync/copy 或 /sync/sync 结尾会自动推导同源 /job/status。
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_STATUS_URL
+    sync_status_url: ""
+    # 可选：发往 sync_url 的 JSON 请求体（大文件/网盘推荐附带 "_async": true 避免 MCP 单次调用超时，
+    # 拿到 job_id 后再调用 shared_assets(action="sync", job_id=...) 轮询状态：
+    # OAuth 网盘如 '{"srcFs":"gdrive:inbox","dstFs":"/assets-inbox","_async":true}'，
+    # S3 如 '{"srcFs":"s3inbox:my-bucket/inbox","dstFs":"/assets-inbox","_async":true}'，
+    # WebDAV 如 '{"srcFs":"webdavinbox:/inbox","dstFs":"/assets-inbox","_async":true}'）
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD
+    sync_payload: ""
+    # 可选：sync_url 的 Basic Auth 用户名与密码环境变量名（二选一，勿与 sync_bearer_token_env 同时配置）
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_USER / WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_PASSWORD_ENV
+    sync_basic_auth_user: ""
+    sync_basic_auth_password_env: ""
+    # 可选：sync_url 的 Bearer Token 环境变量名
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_BEARER_TOKEN_ENV
+    sync_bearer_token_env: ""
+    # shared_assets(action="sync", target="inbox") 单次同步超时上限（默认 "30s"，最大 "2m"）
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT
+    sync_timeout: "30s"
+    # --- 可选：共享产物发件箱（与只读 inbox_dir 物理隔离；跨仓库产物中转与受控回传云端） ---
+    # 留空时 shared_assets 的 export / outbox 能力关闭；配置后 shared_assets(action="list"|"import") 自动合并
+    # 暴露虚拟命名空间 outbox/<path>，跨仓库可零往返直接互取产物。
+    # 注意：shared_assets(action="export") 与 shared_assets(action="sync", target="outbox") 在多客户端 RBAC 下默认拒绝，须为客户端显式开启 allow_shared_space_write: true。
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_DIR
+    outbox_dir: ""
+    # shared_assets(action="export") 单文件导出字节上限（默认 52428800 即 50 MiB）
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES
+    max_export_bytes: 52428800
+    # 可选：将 outbox_dir 反向推送至远端存储的内网触发地址（复用同一个 rclone-sync Sidecar: "http://rclone-sync:5572/sync/copy"）
+    # 仅当 outbox_dir 与 outbox_sync_url 均非空时 shared_assets(action="sync", target="outbox") 可用（若使用 NFS/SMB 或仅需本地跨仓库中转，保持留空即可）。
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_URL
+    outbox_sync_url: ""
+    # 可选：异步推送任务状态查询地址（留空时回退至 sync_status_url 或自动推导同源 /job/status）
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_STATUS_URL
+    outbox_sync_status_url: ""
+    # 可选：发往 outbox_sync_url 的 JSON 请求体（例如 '{"srcFs":"/assets-outbox","dstFs":"gdrive:outbox","_async":true}'）
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_PAYLOAD
+    outbox_sync_payload: ""
+    # 可选：outbox_sync_url 独立认证配置；全部留空时自动复用上方 sync_basic_auth_* / sync_bearer_token_env
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_USER / WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_PASSWORD_ENV
+    outbox_sync_basic_auth_user: ""
+    outbox_sync_basic_auth_password_env: ""
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BEARER_TOKEN_ENV
+    outbox_sync_bearer_token_env: ""
+    # shared_assets(action="sync", target="outbox") 单次推送超时上限（默认 "30s"，最大 "2m"）
+    # 环境变量覆盖: WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT
+    outbox_sync_timeout: "30s"
 
-    Review checklist & output format:
-    1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
-    2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-    3. Respond concisely using this exact structure:
-       - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
-       - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
-       - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
-  # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT / WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT_FILE
-  full_review_prompt: |
-    You are an independent, read-only senior code reviewer running inside the target repository.
-    Perform a comprehensive, read-only full-codebase audit using your read-only tools (read, grep, find, ls). Systematically inspect architecture boundaries, security/authz controls, concurrency/lifecycle safety, error handling, resource leaks, and test coverage across the repository.
-
-    Review checklist & output format:
-    1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
-    2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-    3. Respond concisely using this exact structure:
-       - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
-       - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
-       - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
-  review_http:
-    # 可选：在 workspace-mcp 上暴露独立 POST /v1/review HTTP 接口供 GitHub Actions / Gitea Actions CI 直接调用（默认关闭；需先开启 subagent.enabled: true 才会生效）
-    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED
+  subagent:
+    # 可选：侧载编程代理（当前支持 backend: "pi"），所有接口、RBAC 鉴权与编排均由 workspace-mcp 宿主控制
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_ENABLED
     enabled: false
-    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH
-    path: "/v1/review"
-    # 同步 POST /v1/review 最大并发数（默认 2，超限时返回 503 Service Unavailable）
-    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT
+    # 侧载代理后端引擎（默认 "pi"）
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_BACKEND
+    backend: "pi"
+    # 运行方式: "docker"（在已有 DinD 守护进程中按需拉起隔离容器，默认）| "direct"（宿主机直接执行 pi）
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_RUNTIME
+    runtime: "docker"
+    # runtime="docker" 时必填，例如构建好 pi 的镜像（如 "ghcr.io/example/pi-agent:latest"）
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DOCKER_IMAGE
+    docker_image: ""
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DOCKER_BINARY
+    docker_binary: "docker"
+    # 子代理 Docker 容器命名、安全与资源限额（所有容器强制启用 --cap-drop=ALL 与 no-new-privileges；
+    # review 模式使用一次性 --read-only 容器且仅只读挂载目标单仓，dispatch 模式按目标单仓独立隔离挂载）
+    container:
+      # 容器名前缀（review 生成 <prefix>-review-<runID>，dispatch 按仓库生成 <prefix>-dispatch-<hash>）
+      # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_NAME_PREFIX
+      name_prefix: "workspace-mcp-subagent-pi"
+      # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT
+      pids_limit: 256
+      # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY
+      memory: "2g"
+      # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS
+      cpus: "2.0"
+    binary: "pi"
+    # 默认模型 / LLM 供应商与独立代码审查模型 / LLM 供应商（留空则使用 pi 自身默认配置）
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_MODEL / WORKSPACE_MCP_SUBAGENT_LLM_PROVIDER
+    model: ""
+    llm_provider: ""
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL / WORKSPACE_MCP_SUBAGENT_REVIEW_LLM_PROVIDER
+    review_model: ""
+    review_llm_provider: ""
+    # 允许透传给 subagent 的 LLM API Key 环境变量名列表（仅注入给 pi，绝不暴露给 run_bash/run_python，输出自动脱敏；
+    # sideload.subagent.enabled=true 时列出的每个环境变量都必须在进程环境中非空存在，否则启动报错）
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS（逗号分隔）
+    api_key_envs: []
+    # 可选：dispatch_subagent 会话持久化目录绝对路径（支持 session_id 断点续跑）
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_SESSION_DIR
+    session_dir: ""
+    default_timeout: "30m"
+    max_timeout: "1h"
+    idle_ttl: "1h"
+    # 控制面工具开关（仍需在 auth.oauth.builtin.clients.<id> 中单独授予 allow_subagent_review / allow_subagent_dispatch）
+    review_enabled: true
+    dispatch_enabled: true
+    # dispatch_subagent 命令执行模式偏好（显式二选一，无 auto）:
+    #   "subagent"（默认）：在子代理自身运行环境中执行命令
+    #   "devcontainer"：通过控制面隔离桥接（Unix Socket + 一次性 Bearer 令牌）将编译/测试命令路由至目标仓库的 DevContainer 执行，
+    #                   零 LLM API Key / OAuth / Forge 凭据泄漏，DevContainer 不可用或校验失败时 fail-closed 不降级
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER
+    dispatch_exec_mode_prefer: "subagent"
+    # 可选：手术团队多角色配置（sideload.subagent.roles.<name>，如 assistant / clerk）
+    # 每个角色可独立绑定 model / llm_provider / extra_args / exec_mode / writable_paths / denied_paths / allow_write_override / system_prompt / timeout；
+    # 启用后 dispatch_subagent 须显式传入 role，并启用三层硬防越权（策略校验 + direct 模式 Landlock + 事后基线快照 Diff 自动回滚越界改动并上报 policy_violation: true）。
+    roles: {}
+    #   assistant:
+    #     model: ""
+    #     llm_provider: ""
+    #     exec_mode: "devcontainer"
+    #     writable_paths: ["**/*_test.go", "tests/**"]
+    #     denied_paths: [".github/workflows/**", "Dockerfile"]
+    #     allow_write_override: true
+    #   clerk:
+    #     model: ""
+    #     llm_provider: ""
+    #     exec_mode: "direct"
+    #     writable_paths: ["docs/**", "README*.md", ".notes/**"]
+    #     denied_paths: [".github/workflows/**", "Dockerfile"]
+    #     allow_write_override: false
+    # diff 模式代码审查注入 unified diff 的最大字节上限（默认 65536 = 64 KiB，0 使用默认值，最大 524288 = 512 KiB；
+    # 超出上限时按 UTF-8 安全截断并提示模型通过 read/grep 查阅剩余变更文件）
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES
+    review_max_diff_bytes: 65536
+    # 自定义 diff / full 模式代码审查 Prompt 基础模板（以下为 workspace-mcp 内置默认值，可直接在此基础上微调；
+    # 系统会自动在其后追加目标仓库、分支范围、关注点、可选 exclude_paths/exclude_categories/min_severity 抑制过滤、变更统计及有界 unified diff 补丁）。
+    # 注意：mode="security" 与 mode="arch" 使用内置专用 Prompt 模板，不受以下两项配置覆盖。
+    # 如需从外部文件加载，可改用 review_prompt_file / full_review_prompt_file（绝对路径，与内联字段互斥）。
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT / WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT_FILE
+    review_prompt: |
+      You are an independent, read-only senior code reviewer running inside the target repository.
+      Start from the provided changed-files summary and unified diff patch below, then use your read-only tools (read, grep, find, ls) selectively to inspect surrounding context, callers, types, error paths, concurrency, security boundaries, and tests.
+
+      Review checklist & output format:
+      1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
+      2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+      3. Respond concisely using this exact structure:
+         - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
+         - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
+         - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
+    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT / WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT_FILE
+    full_review_prompt: |
+      You are an independent, read-only senior code reviewer running inside the target repository.
+      Perform a comprehensive, read-only full-codebase audit using your read-only tools (read, grep, find, ls). Systematically inspect architecture boundaries, security/authz controls, concurrency/lifecycle safety, error handling, resource leaks, and test coverage across the repository.
+
+      Review checklist & output format:
+      1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
+      2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+      3. Respond concisely using this exact structure:
+         - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
+         - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
+         - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
+    review_http:
+      # 可选：在 workspace-mcp 上暴露独立 POST /v1/review HTTP 接口供 GitHub Actions / Gitea Actions CI 直接调用（默认关闭；需先开启 sideload.subagent.enabled: true 才会生效）
+      # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED
+      enabled: false
+      # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH
+      path: "/v1/review"
+      # 同步 POST /v1/review 最大并发数（默认 2，超限时返回 503 Service Unavailable）
+      # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT
+      max_concurrent: 2
+      # 同步 POST /v1/review 单 IP 每分钟请求上限（默认 10，超限时返回 429 Too Many Requests）
+      # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN
+      rate_limit_per_min: 10
+      # 独立 Bearer Token 环境变量名（enabled=true 时必填，与 MCP OAuth 隔离）
+      # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV
+      bearer_token_env: ""
+
+  # --- 可选：外挂 Blender 渲染/导出 Runner（endpoint 与 binary 均留空时 blender_run 保持关闭） ---
+  blender:
+    # 远程 HTTP Sidecar 基地址（与 binary 互斥；须为 https:// 或回环/允许内网的 http://）
+    # 环境变量覆盖: WORKSPACE_MCP_BLENDER_ENDPOINT
+    endpoint: ""
+    # 本地 Blender 可执行文件路径或命令名（与 endpoint 互斥）
+    # 环境变量覆盖: WORKSPACE_MCP_BLENDER_BINARY
+    binary: ""
+    # 远程 HTTP Sidecar 鉴权请求头名称与密钥环境变量名
+    # 环境变量覆盖: WORKSPACE_MCP_BLENDER_AUTH_HEADER / WORKSPACE_MCP_BLENDER_AUTH_TOKEN_ENV
+    auth_header: ""
+    auth_token_env: ""
+    # 环境变量覆盖: WORKSPACE_MCP_BLENDER_TIMEOUT / WORKSPACE_MCP_BLENDER_QUEUE_WAIT_TIMEOUT / WORKSPACE_MCP_BLENDER_MAX_QUEUE_DEPTH /
+    #   WORKSPACE_MCP_BLENDER_MAX_INPUT_BYTES / WORKSPACE_MCP_BLENDER_MAX_OUTPUT_BYTES / WORKSPACE_MCP_BLENDER_MAX_ARTIFACTS /
+    #   WORKSPACE_MCP_BLENDER_MAX_TOTAL_OUTPUT_BYTES / WORKSPACE_MCP_BLENDER_ALLOW_REDIRECTS / WORKSPACE_MCP_BLENDER_ALLOW_PRIVATE_DNS / WORKSPACE_MCP_BLENDER_ALLOWED_ENV
+    timeout: "10m"
+    queue_wait_timeout: "30m"
+    max_queue_depth: 4
+    max_input_bytes: 524288000
+    max_output_bytes: 104857600
+    max_artifacts: 16
+    max_total_output_bytes: 209715200
+    allow_redirects: false
+    allow_private_dns: false
+    allowed_env: []
+
+  # --- 可选：外挂 ComfyUI 工作流 Runner（url 留空时 comfyui_run 保持关闭） ---
+  comfyui:
+    # ComfyUI HTTP 基地址（配置后须同时提供与 workspace.root 不重叠的 workflows_dir）
+    # 环境变量覆盖: WORKSPACE_MCP_COMFYUI_URL
+    url: ""
+    # 宿主机静态只读工作流 JSON 目录（绝对路径，禁止与 workspace.root 或 assets 目录重叠）
+    # 环境变量覆盖: WORKSPACE_MCP_COMFYUI_WORKFLOWS_DIR
+    workflows_dir: ""
+    # 可选：密钥鉴权头（key 为头名，value 为环境变量名）
+    headers_env: {}
+    # 环境变量覆盖: WORKSPACE_MCP_COMFYUI_TIMEOUT / WORKSPACE_MCP_COMFYUI_POLL_INTERVAL / WORKSPACE_MCP_COMFYUI_MAX_CONCURRENT /
+    #   WORKSPACE_MCP_COMFYUI_MAX_ARTIFACT_BYTES / WORKSPACE_MCP_COMFYUI_MAX_ARTIFACTS / WORKSPACE_MCP_COMFYUI_MAX_TOTAL_ARTIFACT_BYTES /
+    #   WORKSPACE_MCP_COMFYUI_ALLOW_REDIRECTS / WORKSPACE_MCP_COMFYUI_ALLOW_PRIVATE_DNS
+    timeout: "10m"
+    poll_interval: "2s"
     max_concurrent: 2
-    # 同步 POST /v1/review 单 IP 每分钟请求上限（默认 10，超限时返回 429 Too Many Requests）
-    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN
-    rate_limit_per_min: 10
-    # 独立 Bearer Token 环境变量名（enabled=true 时必填，与 MCP OAuth 隔离）
-    # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV
-    bearer_token_env: ""
+    max_artifact_bytes: 52428800
+    max_artifacts: 16
+    max_total_artifact_bytes: 209715200
+    allow_redirects: false
+    allow_private_dns: false
+
+  # --- 可选：声明式自定义 HTTP API 工具列表 ---
+  custom_api_tools: []
+  # - tool_name: "my_internal_api"
+  #   url: "https://api.example.com/v1"
+  #   description: "Query internal asset metadata API"
+  #   timeout: "30s"
+  #   endpoints:
+  #     - name: "get_item"
+  #       path: "/items/{id}"
+  #       method: "GET"
+  #       headers_env:
+  #         Authorization: "MY_API_AUTH_HEADER"
 
 logging:
   # 日志级别: "debug" | "info" | "warn" | "error"（默认 "info"；设为 "debug" 可输出命令路由与耗时日志）

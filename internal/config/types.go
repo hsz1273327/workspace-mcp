@@ -45,14 +45,13 @@ type Config struct {
 	Server        ServerConfig        `json:"server"`
 	Auth          AuthConfig          `json:"auth"`
 	Workspace     WorkspaceConfig     `json:"workspace"`
-	Assets        AssetsConfig        `json:"assets"`
 	Preview       PreviewConfig       `json:"preview"`
 	Runtime       RuntimeConfig       `json:"runtime"`
 	Execution     ExecutionConfig     `json:"execution"`
 	Credentials   CredentialsConfig   `json:"credentials"`
-	Subagent      SubagentConfig      `json:"subagent"`
 	Logging       LoggingConfig       `json:"logging"`
 	Notifications NotificationsConfig `json:"notifications"`
+	Sideload      SideloadConfig      `json:"sideload"`
 }
 
 // AssetsConfig configures an optional shared read-only asset inbox directory
@@ -115,6 +114,7 @@ type ServerConfig struct {
 type AuthConfig struct {
 	LocalDevBypass   bool                   `json:"local_dev_bypass"`
 	Mode             string                 `json:"mode"`
+	PublicOrigin     string                 `json:"public_origin"`
 	CloudflareAccess CloudflareAccessConfig `json:"cloudflare_access"`
 	OAuth            OAuthConfig            `json:"oauth"`
 }
@@ -145,17 +145,18 @@ type OAuthConfig struct {
 // auth.oauth.builtin.clients (keyed by client_id). When redirect allowlists are omitted on a
 // client entry, it inherits the top-level auth.oauth.builtin redirect allowlists.
 type BuiltinOAuthClientConfig struct {
-	ClientSecretEnv            string   `json:"client_secret_env"`
-	AllowedRedirectURIs        []string `json:"allowed_redirect_uris"`
-	AllowedRedirectURIPrefixes []string `json:"allowed_redirect_uri_prefixes"`
-	Role                       string   `json:"role"`
-	AllowedTools               []string `json:"allowed_tools"`
-	DeniedTools                []string `json:"denied_tools"`
-	AllowedProjects            []string `json:"allowed_projects"`
-	AllowSharedSpaceWrite      bool     `json:"allow_shared_space_write"`
-	AllowSubagentReview        bool     `json:"allow_subagent_review"`
-	AllowSubagentDispatch      bool     `json:"allow_subagent_dispatch"`
-	MaxBGWaitTimeout           Duration `json:"max_bg_wait_timeout,omitempty"`
+	ClientSecretEnv            string          `json:"client_secret_env"`
+	AllowedRedirectURIs        []string        `json:"allowed_redirect_uris"`
+	AllowedRedirectURIPrefixes []string        `json:"allowed_redirect_uri_prefixes"`
+	Role                       string          `json:"role"`
+	AllowedTools               StringAllowlist `json:"allowed_tools,omitzero" yaml:"allowed_tools,omitempty"`
+	SideloadAllowedTools       StringAllowlist `json:"sideload_allowed_tools,omitzero" yaml:"sideload_allowed_tools,omitempty"`
+	DeniedTools                []string        `json:"denied_tools"`
+	AllowedProjects            StringAllowlist `json:"allowed_projects,omitzero" yaml:"allowed_projects,omitempty"`
+	AllowSharedSpaceWrite      bool            `json:"allow_shared_space_write"`
+	AllowSubagentReview        bool            `json:"allow_subagent_review"`
+	AllowSubagentDispatch      bool            `json:"allow_subagent_dispatch"`
+	MaxBGWaitTimeout           Duration        `json:"max_bg_wait_timeout,omitempty"`
 }
 
 // BuiltinOAuthConfig configures the built-in single-user OAuth 2.0 Authorization Server
@@ -178,17 +179,19 @@ type BuiltinOAuthConfig struct {
 
 // CloudflareAccessConfig holds Cloudflare Access JWT validation parameters.
 type CloudflareAccessConfig struct {
-	TeamDomain          string   `json:"team_domain"`
-	Audience            string   `json:"audience"`
-	ClockSkew           Duration `json:"clock_skew"`
-	JWKSRefreshInterval Duration `json:"jwks_refresh_interval"`
+	TeamDomain                  string   `json:"team_domain"`
+	Audience                    string   `json:"audience"`
+	ClockSkew                   Duration `json:"clock_skew"`
+	JWKSRefreshInterval         Duration `json:"jwks_refresh_interval"`
+	AllowServiceTokenCSRFBypass bool     `json:"allow_service_token_csrf_bypass"`
+	AllowedServiceTokenIDs      []string `json:"allowed_service_token_ids"`
 }
 
 // WorkspaceConfig defines the allowed workspace root, optional project allowlist,
 // and optional dot-free host aliases for URL-free clone_repo calls.
 type WorkspaceConfig struct {
 	Root              string            `json:"root"`
-	AllowedProjects   []string          `json:"allowed_projects"`
+	AllowedProjects   StringAllowlist   `json:"allowed_projects,omitzero" yaml:"allowed_projects,omitempty"`
 	AllowedCloneHosts []string          `json:"allowed_clone_hosts"`
 	HostAliases       map[string]string `json:"host_aliases"`
 }

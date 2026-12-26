@@ -30,6 +30,9 @@ func repoRootForWorkDir(workspaceRoot, workDir string) string {
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	if len(parts) >= 2 && parts[0] == ReviewWorktreeDirName {
+		if len(parts) >= 3 && strings.HasPrefix(parts[1], "ws_") {
+			return filepath.Join(cleanWS, parts[0], parts[1], parts[2])
+		}
 		return filepath.Join(cleanWS, parts[0], parts[1])
 	}
 	if len(parts) >= 3 {

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -31,7 +32,7 @@ func TestSearchCodeBlocksGitAndDependencySubdirs(t *testing.T) {
 		}
 	}
 
-	guard, err := security.NewPathGuard(root, []string{"github.com/org/alpha"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org/alpha"}))
 	if err != nil {
 		t.Fatal(err)
 	}

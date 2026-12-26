@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
 func TestPathGuardOpenRejectsGitMetadata(t *testing.T) {
@@ -25,7 +27,7 @@ func TestPathGuardOpenRejectsGitMetadata(t *testing.T) {
 		}
 	}
 
-	guard, err := NewPathGuard(root, []string{"github.com/org/repo"})
+	guard, err := NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org/repo"}))
 	if err != nil {
 		t.Fatal(err)
 	}

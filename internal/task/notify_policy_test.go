@@ -84,7 +84,7 @@ func newTestManagerWithNotifyPolicy(t *testing.T, policy NotificationPolicy) (*M
 		t.Fatalf("mkdir repo: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

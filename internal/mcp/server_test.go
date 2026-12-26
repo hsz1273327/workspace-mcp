@@ -43,12 +43,13 @@ func newTestDeps(t *testing.T, localDevBypass bool) Dependencies {
 	cfg.Workspace.Root = root
 	cfg.Auth.LocalDevBypass = localDevBypass
 	if !localDevBypass {
+		cfg.Auth.PublicOrigin = "https://mcp.example.com"
 		cfg.Auth.Mode = "cloudflare_access"
 		cfg.Auth.CloudflareAccess.TeamDomain = "https://example.cloudflareaccess.com"
 		cfg.Auth.CloudflareAccess.Audience = "test-aud"
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +83,7 @@ func newTestDeps(t *testing.T, localDevBypass bool) Dependencies {
 
 func TestHTTPHandlerHealthAndAuthEnforcement(t *testing.T) {
 	deps := newTestDeps(t, false)
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -110,7 +111,7 @@ func TestHTTPHandlerHealthAndAuthEnforcement(t *testing.T) {
 
 func TestStreamableHTTPEndToEndTools(t *testing.T) {
 	deps := newTestDeps(t, true)
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -273,7 +274,7 @@ func TestAllowedHostsTunnelHostHeaderAndOAuthProtectedResourceMetadata(t *testin
 	}
 	deps.Auth = oauthVerifier
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -337,7 +338,7 @@ func TestAllowedHostsTunnelHostHeaderAndOAuthProtectedResourceMetadata(t *testin
 
 func TestGitWorkflowStatusRejectsBackground(t *testing.T) {
 	deps := newTestDeps(t, true)
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -401,7 +402,7 @@ func TestGitWorkflowBackgroundFetchForwarding(t *testing.T) {
 	}
 	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -478,7 +479,7 @@ func TestGitWorkflowBackgroundPushForwarding(t *testing.T) {
 	}
 	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

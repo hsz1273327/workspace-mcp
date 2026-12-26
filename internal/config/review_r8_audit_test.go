@@ -46,11 +46,11 @@ func TestR8RejectsUncleanEndpointPaths(t *testing.T) {
 		})
 		t.Run("review_http_path_"+bad, func(t *testing.T) {
 			c := validR8TestConfig(t)
-			c.Subagent.Enabled = true
-			c.Subagent.Runtime = "direct"
-			c.Subagent.ReviewHTTP.Enabled = true
-			c.Subagent.ReviewHTTP.BearerTokenEnv = "WORKSPACE_MCP_REVIEW_TOKEN"
-			c.Subagent.ReviewHTTP.Path = bad
+			c.Sideload.Subagent.Enabled = true
+			c.Sideload.Subagent.Runtime = "direct"
+			c.Sideload.Subagent.ReviewHTTP.Enabled = true
+			c.Sideload.Subagent.ReviewHTTP.BearerTokenEnv = "WORKSPACE_MCP_REVIEW_TOKEN"
+			c.Sideload.Subagent.ReviewHTTP.Path = bad
 			if err := c.Validate(); err == nil {
 				t.Fatalf("expected unclean subagent.review_http.path %q to fail validation", bad)
 			}
@@ -63,11 +63,11 @@ func TestR8RejectsUncleanEndpointPaths(t *testing.T) {
 	c.Server.HealthPath = "/healthz"
 	c.Server.TasksUIEnabled = true
 	c.Server.TasksPath = "/ops/tasks"
-	c.Subagent.Enabled = true
-	c.Subagent.Runtime = "direct"
-	c.Subagent.ReviewHTTP.Enabled = true
-	c.Subagent.ReviewHTTP.BearerTokenEnv = "WORKSPACE_MCP_REVIEW_TOKEN"
-	c.Subagent.ReviewHTTP.Path = "/v1/review"
+	c.Sideload.Subagent.Enabled = true
+	c.Sideload.Subagent.Runtime = "direct"
+	c.Sideload.Subagent.ReviewHTTP.Enabled = true
+	c.Sideload.Subagent.ReviewHTTP.BearerTokenEnv = "WORKSPACE_MCP_REVIEW_TOKEN"
+	c.Sideload.Subagent.ReviewHTTP.Path = "/v1/review"
 	if err := c.Validate(); err != nil {
 		t.Fatalf("expected clean endpoint paths to pass validation, got: %v", err)
 	}

@@ -139,7 +139,7 @@ execution:
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := Load(cfgPath)
+	cfg, err := loadConfigForTest(cfgPath)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -176,7 +176,7 @@ auth:
 	if err := os.WriteFile(p45, []byte(raw45), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg45, err := Load(p45)
+	cfg45, err := loadConfigForTest(p45)
 	if err != nil {
 		t.Fatalf("expected legacy 45s write_timeout config to load, got: %v", err)
 	}
@@ -190,7 +190,7 @@ auth:
 	if err := os.WriteFile(p15, []byte(raw15), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg15, err := Load(p15)
+	cfg15, err := loadConfigForTest(p15)
 	if err != nil {
 		t.Fatalf("expected legacy 15s write_timeout config to load, got: %v", err)
 	}
@@ -213,7 +213,7 @@ execution:
 	if err := os.WriteFile(pExplicit, []byte(rawExplicit), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(pExplicit); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {
+	if _, err := loadConfigForTest(pExplicit); err == nil || !strings.Contains(err.Error(), "server.write_timeout") {
 		t.Fatalf("expected explicit max_bg_wait_timeout >= write_timeout to fail closed, got: %v", err)
 	}
 }

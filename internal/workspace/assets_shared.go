@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -255,7 +256,7 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 		return nil, fmt.Errorf("workspace source %q (%d bytes) exceeds max_export_bytes (%d)", source, srcStat.Size(), maxBytes)
 	}
 
-	outboxGuard, err := security.NewPathGuard(outboxDir, nil)
+	outboxGuard, err := security.NewPathGuard(outboxDir, config.UnrestrictedAllowlist())
 	if err != nil {
 		return nil, fmt.Errorf("initialize outbox guard: %w", err)
 	}

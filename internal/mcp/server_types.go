@@ -14,6 +14,7 @@ import (
 // Dependencies bundles all services required to wire the MCP HTTP server.
 type Dependencies struct {
 	Version     string
+	Plan        *config.RuntimePlan
 	Config      *config.Config
 	Logger      *slog.Logger
 	Auth        security.HTTPMiddleware

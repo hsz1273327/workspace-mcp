@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -32,7 +33,7 @@ func TestRunPythonConfinedToControlPlaneOutsideDevContainer(t *testing.T) {
 	}
 	t.Setenv("PATH", stubBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +198,7 @@ func TestControlDevContainerUpAndRebuildBackgroundLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +388,7 @@ func TestSyncRebuildClampsTimeoutToMaxSyncTimeout(t *testing.T) {
 	}
 	t.Setenv("PATH", stubBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +445,7 @@ func TestControlDevContainerWithOptions_BackgroundRespectsRouterEnvFilter(t *tes
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
 	t.Setenv("LANG", "C.UTF-8")
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +543,7 @@ exit 0
 	}
 	t.Setenv("PATH", stubBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +648,7 @@ func TestControlDevContainerWithOptions_BackgroundUpRejectsInvalidConfigEvenWhen
 	}
 	t.Setenv("PATH", stubBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -687,7 +688,7 @@ func TestStartSubagentDevContainerBridge_RespectsRouterEnvFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -773,7 +774,7 @@ func TestControlDevContainerBG_CleansUpOverrideConfigOnStartFailure(t *testing.T
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

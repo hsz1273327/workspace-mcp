@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -114,7 +115,7 @@ func TestR14_ApplyPatchConcurrentSymlinkSwapNeverWritesOutsideRepo(t *testing.T)
 		t.Fatalf("write target.txt: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

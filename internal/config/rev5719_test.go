@@ -34,7 +34,7 @@ func TestValidateSubagentConfig_RejectsWorkspaceOverlap(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := Default().Subagent
+			s := Default().Sideload.Subagent
 			s.Enabled = true
 			s.ReviewEnabled = true
 			s.Runtime = "direct"
@@ -119,7 +119,7 @@ func TestValidateAuthConfig_CloudflareAccessStrictValidation(t *testing.T) {
 				Audience:   "aud-tag",
 			},
 		}
-		if err := validateAuthConfig(auth, "127.0.0.1", "/workspaces"); err == nil {
+		if _, err := validateAuthConfig(auth, "127.0.0.1", "/workspaces"); err == nil {
 			t.Fatalf("expected error for malformed team_domain %q", d)
 		}
 	}
@@ -130,7 +130,7 @@ func TestValidateAuthConfig_CloudflareAccessStrictValidation(t *testing.T) {
 			Audience:   "aud-tag\nnext",
 		},
 	}
-	if err := validateAuthConfig(badAud, "127.0.0.1", "/workspaces"); err == nil {
+	if _, err := validateAuthConfig(badAud, "127.0.0.1", "/workspaces"); err == nil {
 		t.Fatal("expected error for audience with newline control char")
 	}
 }

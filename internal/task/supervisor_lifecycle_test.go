@@ -23,7 +23,7 @@ func newLifecycleTestManager(t *testing.T) (*Manager, string) {
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(root, []string{"github.com/org/repo"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org/repo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestStartExternalBGUsesManagerDefaultBGTimeout(t *testing.T) {
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(root, []string{"github.com/org/repo"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/org/repo"}))
 	if err != nil {
 		t.Fatal(err)
 	}

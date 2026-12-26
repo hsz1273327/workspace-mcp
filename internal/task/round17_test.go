@@ -35,7 +35,7 @@ func TestCloneHostPolicy_DerivedCredentialHostsPreserveDefaultLoopback(t *testin
 	// Verify CloneRepoWithOptions passes host policy for loopback when no explicit allowlist is set
 	// (it should proceed past URL host validation to the allowed_projects check).
 	wsRoot := t.TempDir()
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/only/this"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/only/this"}))
 	if err != nil {
 		t.Fatal(err)
 	}

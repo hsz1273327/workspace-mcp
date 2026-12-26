@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
 func TestPathGuardOpen_ConfinedToRepoRoot(t *testing.T) {
@@ -36,7 +38,7 @@ func TestPathGuardOpen_ConfinedToRepoRoot(t *testing.T) {
 		t.Fatalf("symlink sibling: %v", err)
 	}
 
-	guard, err := NewPathGuard(wsRoot, []string{"github.com/org/repo-a"})
+	guard, err := NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/org/repo-a"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

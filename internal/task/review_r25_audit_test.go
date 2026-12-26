@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -45,7 +46,7 @@ func TestPrepareControlGitExec_StripsAmbientGitDirAndWorkTree_R25(t *testing.T) 
 	t.Setenv("GIT_WORK_TREE", t.TempDir())
 	t.Setenv("GIT_INDEX_FILE", filepath.Join(t.TempDir(), "outside.index"))
 
-	guard, err := security.NewPathGuard(root, []string{repoRel})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{repoRel}))
 	if err != nil {
 		t.Fatal(err)
 	}

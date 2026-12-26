@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -205,7 +206,7 @@ func TestForgeWorkflowEvidenceCheckAndPRGateGitHubAndGitea(t *testing.T) {
 		}
 	}
 
-	guard, err := security.NewPathGuard(root, []string{ghProj, giteaProj})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{ghProj, giteaProj}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +628,7 @@ func TestForgeWorkflowTieredExternalEvidenceAndStrictGate(t *testing.T) {
 	}
 	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	guard, err := security.NewPathGuard(root, []string{ghProj})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{ghProj}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,7 +741,7 @@ func TestForgeWorkflowSecurityHardeningRegressions(t *testing.T) {
 		}
 	}
 
-	guard, err := security.NewPathGuard(root, []string{ghProj, giteaProj})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{ghProj, giteaProj}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -887,7 +888,7 @@ func TestForgeWorkflowHostScopingAndPRMergeLocalBranchExemption(t *testing.T) {
 			t.Fatalf("git %v: %v (%s)", gitArgs, err, string(out))
 		}
 	}
-	guard, err := security.NewPathGuard(root, []string{ghProj})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{ghProj}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -971,7 +972,7 @@ func TestForgeWorkflowHostScopingAndPRMergeLocalBranchExemption(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(teaRoot, filepath.FromSlash(labProj)), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	teaGuard, err := security.NewPathGuard(teaRoot, []string{labProj})
+	teaGuard, err := security.NewPathGuard(teaRoot, config.AllowlistFromSlice([]string{labProj}))
 	if err != nil {
 		t.Fatal(err)
 	}

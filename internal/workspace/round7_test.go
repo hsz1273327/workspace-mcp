@@ -7,6 +7,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -24,7 +25,7 @@ func TestReadFileTruncatesOversizedUTF8LineAtRuneBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +56,7 @@ func TestImportAssetRejectsHiddenAndGitDestinations(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

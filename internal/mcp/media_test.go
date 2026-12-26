@@ -134,13 +134,11 @@ func (m fixedClientIDMiddleware) Middleware(next http.Handler) http.Handler {
 
 func TestReviewerReadImageWorkspaceAllowedButContainerPathRequiresRunBash(t *testing.T) {
 	deps := newTestDeps(t, true)
+	deps.Config.Preview.RedisURL = "redis://127.0.0.1:6379/0"
 	deps.Auth = fixedClientIDMiddleware{clientID: "reviewer-1"}
-	authorizer, err := security.NewClientAuthorizer(map[string]security.ClientPolicy{
+	authorizer := newTestAuthorizer(t, deps.Config, map[string]testClientPolicy{
 		"reviewer-1": {Role: security.RoleReviewer},
 	})
-	if err != nil {
-		t.Fatalf("NewClientAuthorizer: %v", err)
-	}
 	deps.Authorizer = authorizer
 
 	// Reviewer preset allows create_preview_link for workspace paths; its container_path

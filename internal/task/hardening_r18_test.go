@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -18,7 +19,7 @@ func TestReadContainerFile_RejectsDuringActiveDevContainerLifecycle_R18(t *testi
 	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(wsRoot, []string{proj})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{proj}))
 	if err != nil {
 		t.Fatal(err)
 	}

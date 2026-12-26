@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -36,7 +37,7 @@ func TestExportAsset_RejectsSymlinkedParentResolvingToHiddenOrGit(t *testing.T) 
 			if err := os.Symlink(filepath.Join(outboxDir, tc.targetDir), filepath.Join(outboxDir, tc.symlinkDir)); err != nil {
 				t.Skipf("symlink creation unsupported: %v", err)
 			}
-			guard, err := security.NewPathGuard(root, []string{proj})
+			guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{proj}))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
 func TestValidateRepoGitConfigBlocksUploadPackHookAndLocalRemotes(t *testing.T) {
@@ -148,7 +150,7 @@ func TestPathGuardAliasCollisionAfterInitFailClosed(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(wsRoot, filepath.FromSlash(idA)), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := NewPathGuard(wsRoot, nil)
+	guard, err := NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

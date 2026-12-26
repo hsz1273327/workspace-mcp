@@ -44,15 +44,15 @@ func TestDispatchSubagentEnforceWritePolicyErrorSurfaced(t *testing.T) {
 	cfg := config.Default()
 	cfg.Auth.LocalDevBypass = true
 	cfg.Workspace.Root = wsRoot
-	cfg.Workspace.AllowedProjects = []string{"github.com/acme/demo"}
-	cfg.Subagent.Enabled = true
-	cfg.Subagent.Runtime = "direct"
-	cfg.Subagent.Binary = mockPi
-	cfg.Subagent.SessionDir = filepath.Join(wsRoot, ".pi-sessions")
-	cfg.Subagent.DispatchEnabled = true
-	cfg.Subagent.DefaultTimeout = config.Duration{Duration: 15 * time.Second}
-	cfg.Subagent.MaxTimeout = config.Duration{Duration: 30 * time.Second}
-	cfg.Subagent.Roles = map[string]config.SubagentRoleConfig{
+	cfg.Workspace.AllowedProjects = config.AllowlistFromSlice([]string{"github.com/acme/demo"})
+	cfg.Sideload.Subagent.Enabled = true
+	cfg.Sideload.Subagent.Runtime = "direct"
+	cfg.Sideload.Subagent.Binary = mockPi
+	cfg.Sideload.Subagent.SessionDir = t.TempDir()
+	cfg.Sideload.Subagent.DispatchEnabled = true
+	cfg.Sideload.Subagent.DefaultTimeout = config.Duration{Duration: 15 * time.Second}
+	cfg.Sideload.Subagent.MaxTimeout = config.Duration{Duration: 30 * time.Second}
+	cfg.Sideload.Subagent.Roles = map[string]config.SubagentRoleConfig{
 		"docs-writer": {
 			WritablePaths: []string{"docs/**"},
 		},
@@ -79,25 +79,22 @@ func TestDispatchSubagentEnforceWritePolicyErrorSurfaced(t *testing.T) {
 	notifier := newCaptureNotifier()
 	taskMgr.SetNotifier(notifier)
 
-	subEng, err := subagent.NewEngine(cfg.Subagent, wsRoot, outProc)
+	subEng, err := subagent.NewEngine(cfg.Sideload.Subagent, wsRoot, outProc)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
-	authz, err := security.NewClientAuthorizer(map[string]security.ClientPolicy{
+	authz := newTestAuthorizer(t, cfg, map[string]testClientPolicy{
 		"dev-writer": {
 			Role:                  security.RoleDeveloper,
 			AllowSubagentDispatch: true,
 			AllowedProjects:       []string{"github.com/acme/demo"},
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewClientAuthorizer: %v", err)
-	}
 	verifier, err := security.NewCFJWTVerifier(security.AuthOptions{LocalDevBypass: true})
 	if err != nil {
 		t.Fatalf("NewCFJWTVerifier: %v", err)
 	}
-	srv, err := NewServer(Dependencies{
+	srv, err := mustNewTestServer(t, Dependencies{
 		Version:    "test",
 		Config:     cfg,
 		Auth:       verifier,
@@ -191,11 +188,12 @@ func TestScopedDispatchBlocksSharedAssetsImportAndReviewHTTP(t *testing.T) {
 	cfg := config.Default()
 	cfg.Auth.LocalDevBypass = true
 	cfg.Workspace.Root = wsRoot
-	cfg.Workspace.AllowedProjects = []string{"github.com/acme/demo"}
-	cfg.Assets.InboxDir = inboxDir
-	cfg.Subagent.Enabled = true
-	cfg.Subagent.ReviewEnabled = true
-	cfg.Subagent.ReviewHTTP.BearerTokenEnv = "TEST_REVIEW_HTTP_TOKEN_V053"
+	cfg.Workspace.AllowedProjects = config.AllowlistFromSlice([]string{"github.com/acme/demo"})
+	cfg.Sideload.Assets.InboxDir = inboxDir
+	cfg.Sideload.Subagent.Enabled = true
+	cfg.Sideload.Subagent.Runtime = "direct"
+	cfg.Sideload.Subagent.ReviewEnabled = true
+	cfg.Sideload.Subagent.ReviewHTTP.BearerTokenEnv = "TEST_REVIEW_HTTP_TOKEN_V053"
 	t.Setenv("TEST_REVIEW_HTTP_TOKEN_V053", "review-secret-token-v053")
 
 	guard, err := security.NewPathGuard(wsRoot, cfg.Workspace.AllowedProjects)
@@ -213,7 +211,7 @@ func TestScopedDispatchBlocksSharedAssetsImportAndReviewHTTP(t *testing.T) {
 	})
 	t.Cleanup(taskMgr.Shutdown)
 
-	subEng, err := subagent.NewEngine(cfg.Subagent, wsRoot, outProc)
+	subEng, err := subagent.NewEngine(cfg.Sideload.Subagent, wsRoot, outProc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +249,7 @@ func TestScopedDispatchBlocksSharedAssetsImportAndReviewHTTP(t *testing.T) {
 	}
 
 	// 2. shared_assets(action=import) MUST be rejected during scoped dispatch.
-	srv, err := NewServer(deps)
+	srv, err := mustNewTestServer(t, deps)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -134,7 +134,7 @@ func TestConditionalOutboxToolRegistration(t *testing.T) {
 	}
 
 	deps2 := newTestDeps(t, true)
-	deps2.Config.Assets.OutboxDir = t.TempDir()
+	deps2.Config.Sideload.Assets.OutboxDir = t.TempDir()
 	sess2, cleanup2 := connectTestSession(t, deps2)
 	names2 := toolNamesSet(t, sess2)
 	if !names2["shared_assets"] {
@@ -151,8 +151,8 @@ func TestConditionalOutboxToolRegistration(t *testing.T) {
 	}
 
 	deps3 := newTestDeps(t, true)
-	deps3.Config.Assets.OutboxDir = t.TempDir()
-	deps3.Config.Assets.OutboxSyncURL = "http://127.0.0.1:5572/sync/copy"
+	deps3.Config.Sideload.Assets.OutboxDir = t.TempDir()
+	deps3.Config.Sideload.Assets.OutboxSyncURL = "http://127.0.0.1:5572/sync/copy"
 	sess3, cleanup3 := connectTestSession(t, deps3)
 	names3 := toolNamesSet(t, sess3)
 	cleanup3()
@@ -220,26 +220,27 @@ func TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd(t *testing.T) {
 		Provider:  "builtin",
 		PublicURL: "https://mcp.example.com",
 		Builtin: config.BuiltinOAuthConfig{
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"reviewer-a": {
+				"reviewer-a": makeTestClientCfg(testClientPolicy{
 					Role: "reviewer",
-				},
-				"writer-bot": {
+				}),
+				"writer-bot": makeTestClientCfg(testClientPolicy{
 					Role:                  "developer",
 					AllowSharedSpaceWrite: true,
 					AllowedProjects:       []string{"github.com/acme/repo-a"},
-				},
-				"reviewer-b": {
+				}),
+				"reviewer-b": makeTestClientCfg(testClientPolicy{
 					Role:            "reviewer",
 					AllowedProjects: []string{"github.com/acme/repo-b"},
-				},
+				}),
 			},
 		},
 	}
-	deps.Config.Assets = config.AssetsConfig{
+	deps.Config.Sideload.Assets = config.AssetsConfig{
 		InboxDir:             inboxDir,
 		MaxImportBytes:       1024 * 1024,
 		SyncURL:              mockRclone.URL + "/sync/copy",
@@ -271,7 +272,7 @@ func TestOutboxRBACCrossRepoAndAsyncSyncEndToEnd(t *testing.T) {
 	deps.Auth = builtinOAuth
 	deps.OAuthServer = builtinOAuth
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

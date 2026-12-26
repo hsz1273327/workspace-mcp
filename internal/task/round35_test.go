@@ -3,11 +3,12 @@ package task
 import (
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 func TestRound35_BeginRepoWriteActivityFailsClosedOnInvalidPath(t *testing.T) {
-	guard, err := security.NewPathGuard(t.TempDir(), nil)
+	guard, err := security.NewPathGuard(t.TempDir(), config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

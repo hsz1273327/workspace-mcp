@@ -49,4 +49,3 @@ func TestDashboardSessionLogoutPersistsAcrossRestart_R21(t *testing.T) {
 		t.Fatal("expected revoked dashboard session cookie to remain rejected after server restart")
 	}
 }
-

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 func runGitTest(t *testing.T, dir string, args ...string) string {
@@ -531,5 +532,74 @@ func TestPrepareReviewRegistersWorktreeBeforeCreation(t *testing.T) {
 	prep.Cleanup()
 	if !unregistered {
 		t.Fatalf("expected unregister callback to run during Cleanup")
+	}
+}
+
+func TestPrepareReview_DerivedWorkDirMatchesAuthorizeTaskSubmit(t *testing.T) {
+	wsRoot := t.TempDir()
+	project := "github.com/org/sample"
+	repoDir := filepath.Join(wsRoot, "github.com", "org", "sample")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoDir, "init")
+	runGitTest(t, repoDir, "config", "user.email", "test@example.com")
+	runGitTest(t, repoDir, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoDir, "add", ".")
+	runGitTest(t, repoDir, "commit", "-m", "init")
+	headSHA := strings.TrimSpace(runGitTest(t, repoDir, "rev-parse", "HEAD"))
+
+	eng, err := NewEngine(config.SubagentConfig{
+		Enabled:       true,
+		ReviewEnabled: true,
+		Runtime:       "direct",
+	}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Project: project,
+		RepoRoot: repoDir,
+		Mode:    string(ReviewModeFull),
+		HeadRef: headSHA,
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview: %v", err)
+	}
+	defer prep.Cleanup()
+
+	cfg := config.Default()
+	cfg.Workspace.Root = wsRoot
+	cfg.Auth.LocalDevBypass = true
+	cfg.Sideload.Subagent.Enabled = true
+	cfg.Sideload.Subagent.ReviewEnabled = true
+	cfg.Sideload.Subagent.Runtime = "direct"
+	plan, err := config.Resolve(cfg)
+	if err != nil {
+		t.Fatalf("config.Resolve: %v", err)
+	}
+	authz, err := security.NewAuthorizerFromPlan(plan)
+	if err != nil {
+		t.Fatalf("NewAuthorizerFromPlan: %v", err)
+	}
+
+	v, err := authz.AuthorizeTaskSubmit(context.Background(), security.TaskScope{
+		Kind:           security.TaskScopeProject,
+		Project:        project,
+		DerivedWorkDir: prep.ReviewWorkDir,
+	}, security.ToolReviewCode)
+	if err != nil || !v.IsValid() {
+		t.Fatalf("expected PrepareReview worktree %q to pass AuthorizeTaskSubmit, got err=%v", prep.ReviewWorkDir, err)
+	}
+	// Same worktree must be rejected if submitted under a different project.
+	if _, err := authz.AuthorizeTaskSubmit(context.Background(), security.TaskScope{
+		Kind:           security.TaskScopeProject,
+		Project:        "github.com/org/other",
+		DerivedWorkDir: prep.ReviewWorkDir,
+	}, security.ToolReviewCode); err == nil {
+		t.Fatal("expected PrepareReview worktree to be rejected for a different project")
 	}
 }

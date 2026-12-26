@@ -309,10 +309,10 @@ func registerBGTaskTool(srv *sdkmcp.Server, deps Dependencies, authz *security.C
 		switch strings.ToLower(strings.TrimSpace(in.Action)) {
 		case "list":
 			tasks := deps.Tasks.ListBG()
-			if clientID := security.OAuthClientIDFromContext(ctx); clientID != "" && authz.Enabled() {
+			if authz.HasProjectRestriction(ctx) {
 				filtered := make([]task.BGTaskInfo, 0, len(tasks))
 				for _, item := range tasks {
-					if authz.AllowProject(clientID, item.Project) {
+					if authz.AuthorizeProject(ctx, item.Project) {
 						filtered = append(filtered, item)
 					}
 				}
@@ -367,7 +367,7 @@ func handleBGTaskWait(ctx context.Context, req *sdkmcp.CallToolRequest, deps Dep
 	} else {
 		opts := task.WaitBGOptions{
 			WaitTimeout:     waitDur,
-			MaxWaitOverride: authz.MaxBGWaitTimeout(security.OAuthClientIDFromContext(ctx)),
+			MaxWaitOverride: authz.MaxBGWaitTimeout(ctx),
 			Authorize:       authFn,
 			TailBytes:       in.TailBytes,
 			OutputMode:      outputMode,
@@ -435,12 +435,10 @@ func registerRuntimeOpsTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RuntimeOpsInput) (*sdkmcp.CallToolResult, any, error) {
 		switch strings.ToLower(strings.TrimSpace(in.Action)) {
 		case "diagnostics":
-			if authz != nil && authz.Enabled() {
+			if authz.TrustMode() == security.TrustMultiClient && authz.HasProjectRestriction(ctx) {
 				clientID := security.OAuthClientIDFromContext(ctx)
-				if clientID != "" && authz.HasProjectRestriction(clientID) {
-					markAuditDenied(ctx)
-					return nil, nil, fmt.Errorf("%w: client %q has allowed_projects restrictions and cannot run global runtime_ops(action=diagnostics)", errAccessDenied, clientID)
-				}
+				markAuditDenied(ctx)
+				return nil, nil, fmt.Errorf("%w: client %q has allowed_projects restrictions and cannot run global runtime_ops(action=diagnostics)", errAccessDenied, clientID)
 			}
 			opts := task.DiagnosticsOptions{
 				HasRcloneSync: strings.TrimSpace(assetsCfg.SyncURL) != "" || strings.TrimSpace(assetsCfg.OutboxSyncURL) != "",
@@ -454,12 +452,10 @@ func registerRuntimeOpsTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			if err := authorizeWriteAction(ctx, authz, "runtime_ops(action=gc)"); err != nil {
 				return nil, nil, err
 			}
-			if authz != nil && authz.Enabled() {
+			if authz.TrustMode() == security.TrustMultiClient && authz.HasProjectRestriction(ctx) {
 				clientID := security.OAuthClientIDFromContext(ctx)
-				if clientID != "" && authz.HasProjectRestriction(clientID) {
-					markAuditDenied(ctx)
-					return nil, nil, fmt.Errorf("%w: client %q has allowed_projects restrictions and cannot run global runtime_ops(action=gc)", errAccessDenied, clientID)
-				}
+				markAuditDenied(ctx)
+				return nil, nil, fmt.Errorf("%w: client %q has allowed_projects restrictions and cannot run global runtime_ops(action=gc)", errAccessDenied, clientID)
 			}
 			dryRun := true
 			if in.DryRun != nil {

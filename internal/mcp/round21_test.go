@@ -10,7 +10,7 @@ func TestHostAllowlist_RejectsLoopbackWhenExplicitAllowedHostsConfiguredExceptHe
 	deps := newTestDeps(t, true)
 	deps.Config.Server.AllowedHosts = []string{"mcp.example.com"}
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

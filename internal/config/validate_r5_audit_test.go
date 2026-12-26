@@ -9,9 +9,9 @@ import (
 func TestValidate_RejectsTaskLogDirOverlappingWorkspaceRoot(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS", "https://gemini.google.com/callback")
 	examplePath := filepath.Join("..", "..", "config.example.yaml")
-	baseCfg, err := Load(examplePath)
+	baseCfg, err := loadConfigForTest(examplePath)
 	if err != nil {
-		t.Fatalf("Load(config.example.yaml) failed: %v", err)
+		t.Fatalf("loadConfigForTest(config.example.yaml) failed: %v", err)
 	}
 
 	wsRoot := filepath.Join(t.TempDir(), "workspaces")

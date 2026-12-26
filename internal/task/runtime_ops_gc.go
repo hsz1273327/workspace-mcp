@@ -528,6 +528,32 @@ func (m *Manager) findOrphanReviewWorktrees() ([]string, int) {
 			continue
 		}
 		name := entry.Name()
+		//Why: Per-project review worktrees live under .workspace-mcp-review/<ws_project_key>/rev-...;
+		// descend into ws_* bucket directories rather than treating the bucket itself as an orphan worktree,
+		// while still handling legacy flat .workspace-mcp-review/rev-... directories.
+		if strings.HasPrefix(name, "ws_") {
+			subFile, subErr := reviewRoot.Open(name)
+			if subErr != nil {
+				continue
+			}
+			subEntries, rdErr := subFile.ReadDir(-1)
+			_ = subFile.Close()
+			if rdErr != nil {
+				continue
+			}
+			for _, sub := range subEntries {
+				if sub.Type()&fs.ModeSymlink != 0 || !sub.IsDir() {
+					continue
+				}
+				fullPath := filepath.Join(reviewBase, name, sub.Name())
+				if m.isReviewWorktreeActive(fullPath) {
+					skippedActive++
+					continue
+				}
+				orphans = append(orphans, fullPath)
+			}
+			continue
+		}
 		fullPath := filepath.Join(reviewBase, name)
 		if m.isReviewWorktreeActive(fullPath) {
 			skippedActive++
@@ -589,10 +615,46 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 	}
 	defer func() { _ = reviewRoot.Close() }()
 	rel, relErr := filepath.Rel(filepath.Clean(reviewBase), filepath.Clean(fullPath))
-	if relErr != nil || rel == "." || rel == ".." || strings.ContainsAny(rel, "/\\") {
+	if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("refusing to remove review worktree path %q outside %q", fullPath, reviewBase)
 	}
-	info, lerr := reviewRoot.Lstat(rel)
+	relParts := strings.Split(filepath.ToSlash(rel), "/")
+	deleteRoot := reviewRoot
+	deleteName := relParts[0]
+	switch len(relParts) {
+	case 1:
+		//Why: Never allow a single-segment call targeting a per-project ws_* bucket
+		// (which would delete every active and orphan worktree inside that project);
+		// legacy flat worktrees always carry the rev- prefix.
+		if !strings.HasPrefix(relParts[0], "rev-") {
+			return fmt.Errorf("refusing to remove non-worktree entry %q inside %q", relParts[0], reviewBase)
+		}
+	case 2:
+		// Per-project layout: .workspace-mcp-review/ws_<key>/rev-*
+		if !strings.HasPrefix(relParts[0], "ws_") || !strings.HasPrefix(relParts[1], "rev-") || relParts[1] == "." || relParts[1] == ".." {
+			return fmt.Errorf("refusing to remove review worktree path %q outside %q", fullPath, reviewBase)
+		}
+		bucketInfo, bErr := reviewRoot.Lstat(relParts[0])
+		if bErr != nil || bucketInfo.Mode()&fs.ModeSymlink != 0 || !bucketInfo.IsDir() {
+			return fmt.Errorf("refusing to traverse non-directory or symlink project bucket %q", relParts[0])
+		}
+		//Why: Pin the per-project bucket via reviewRoot.OpenRoot and verify SameFile so
+		// RemoveAll executes through the pinned bucket fd instead of traversing relParts[0]
+		// by path (closing the symlink-swap TOCTOU window).
+		bucketRoot, openErr := reviewRoot.OpenRoot(relParts[0])
+		if openErr != nil {
+			return fmt.Errorf("open project review bucket %q: %w", relParts[0], openErr)
+		}
+		defer func() { _ = bucketRoot.Close() }()
+		if openedInfo, statErr := bucketRoot.Stat("."); statErr != nil || !os.SameFile(bucketInfo, openedInfo) {
+			return fmt.Errorf("project review bucket %q changed concurrently (possible symlink swap)", relParts[0])
+		}
+		deleteRoot = bucketRoot
+		deleteName = relParts[1]
+	default:
+		return fmt.Errorf("refusing to remove review worktree path %q outside %q", fullPath, reviewBase)
+	}
+	info, lerr := deleteRoot.Lstat(deleteName)
 	if lerr != nil {
 		if errors.Is(lerr, fs.ErrNotExist) {
 			return nil
@@ -609,10 +671,10 @@ func (m *Manager) removeOrphanReviewWorktree(ctx context.Context, fullPath strin
 	}
 	mainRepo := m.resolveMainRepoFromWorktree(fullPath)
 	canRunGit := mainRepo != "" && security.ValidateRepoGitConfig(mainRepo) == nil
-	//Why: Delete strictly through the fd-pinned reviewRoot handle rather than passing
+	//Why: Delete strictly through the fd-pinned deleteRoot handle rather than passing
 	// a mutable path string to `git worktree remove`, closing the symlink-swap TOCTOU window,
 	// then prune stale worktree metadata from the main repository.
-	if rmErr := reviewRoot.RemoveAll(rel); rmErr != nil {
+	if rmErr := deleteRoot.RemoveAll(deleteName); rmErr != nil {
 		return rmErr
 	}
 	if canRunGit {

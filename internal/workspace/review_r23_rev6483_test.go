@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -104,7 +105,7 @@ func TestListDir_SkipsGitAtNonRepoDepth(t *testing.T) {
 			t.Fatalf("write config %s: %v", dir, err)
 		}
 	}
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -134,7 +135,7 @@ func TestGitStatus_SeparatesStderrAndRejectsTruncatedStdout(t *testing.T) {
 	origPath := os.Getenv("PATH")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+origPath)
 
-	guard, err := security.NewPathGuard(ws, nil)
+	guard, err := security.NewPathGuard(ws, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

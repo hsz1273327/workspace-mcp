@@ -3,11 +3,13 @@ package security
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 )
 
 func TestRound35_ReservedReviewWorktreeCaseInsensitive(t *testing.T) {
 	root := t.TempDir()
-	guard, err := NewPathGuard(root, nil)
+	guard, err := NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

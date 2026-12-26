@@ -377,6 +377,76 @@ func ensureSafeReviewWorktreeBase(baseRootDir, dirName string) (string, error) {
 	return wtBase, nil
 }
 
+// removeSafeReviewWorktree deletes a single review worktree directory through fd-pinned
+// os.Root handles for both .workspace-mcp-review and (when present) the per-project bucket,
+// closing symlink-swap TOCTOU windows on both worktree-add failure and cleanup fallback paths.
+func removeSafeReviewWorktree(baseRootDir, projectBucket, wtName string) error {
+	if wtName == "" || wtName == "." || wtName == ".." || strings.ContainsAny(wtName, `/\`) {
+		return fmt.Errorf("invalid review worktree name %q", wtName)
+	}
+	wsRoot, err := security.OpenSafeOSRoot(baseRootDir)
+	if err != nil {
+		return fmt.Errorf("open workspace root: %w", err)
+	}
+	defer func() { _ = wsRoot.Close() }()
+
+	reviewInfo, err := wsRoot.Lstat(ReviewWorktreeDirName)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if reviewInfo.Mode()&fs.ModeSymlink != 0 || !reviewInfo.IsDir() {
+		return fmt.Errorf("refusing to traverse non-directory or symlink review base %q", ReviewWorktreeDirName)
+	}
+	reviewRoot, err := wsRoot.OpenRoot(ReviewWorktreeDirName)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = reviewRoot.Close() }()
+	if openedInfo, statErr := reviewRoot.Stat("."); statErr != nil || !os.SameFile(reviewInfo, openedInfo) {
+		return fmt.Errorf("review base %q changed concurrently (possible symlink swap)", ReviewWorktreeDirName)
+	}
+
+	//Why: Pin the per-project bucket via reviewRoot.OpenRoot and verify SameFile before
+	// removing wtName so a swapped bucket symlink cannot redirect RemoveAll outside the tree.
+	parentRoot := reviewRoot
+	if projectBucket != "" {
+		bucketInfo, bErr := reviewRoot.Lstat(projectBucket)
+		if bErr != nil {
+			if errors.Is(bErr, fs.ErrNotExist) {
+				return nil
+			}
+			return bErr
+		}
+		if bucketInfo.Mode()&fs.ModeSymlink != 0 || !bucketInfo.IsDir() {
+			return fmt.Errorf("refusing to traverse non-directory or symlink project bucket %q", projectBucket)
+		}
+		bucketRoot, oErr := reviewRoot.OpenRoot(projectBucket)
+		if oErr != nil {
+			return oErr
+		}
+		defer func() { _ = bucketRoot.Close() }()
+		if openedBucket, statErr := bucketRoot.Stat("."); statErr != nil || !os.SameFile(bucketInfo, openedBucket) {
+			return fmt.Errorf("project review bucket %q changed concurrently (possible symlink swap)", projectBucket)
+		}
+		parentRoot = bucketRoot
+	}
+
+	wtInfo, lErr := parentRoot.Lstat(wtName)
+	if lErr != nil {
+		if errors.Is(lErr, fs.ErrNotExist) {
+			return nil
+		}
+		return lErr
+	}
+	if wtInfo.Mode()&fs.ModeSymlink != 0 || !wtInfo.IsDir() {
+		return fmt.Errorf("refusing to remove non-directory or symlink review worktree %q", wtName)
+	}
+	return parentRoot.RemoveAll(wtName)
+}
+
 // ReviewPromptInput holds structured metadata for assembling workspace-mcp's built-in review prompt.
 type ReviewPromptInput struct {
 	Mode              ReviewMode
@@ -586,13 +656,25 @@ func (e *Engine) setupReviewWorktree(prepCtx context.Context, repoRoot string, o
 	if err != nil {
 		return "", "", false, nil, fmt.Errorf("create review worktree base dir: %w", err)
 	}
-	wtDir := filepath.Join(wtBase, fmt.Sprintf("rev-%d-%d", e.runSeq.Add(1), time.Now().UnixNano()))
+	//Why: Nest review worktrees under a deterministic per-project subdirectory
+	// (<workspace.root>/.workspace-mcp-review/<project-key>/rev-...) to match
+	// security.validateDerivedWorkDir project-key binding and prevent cross-project misbinding.
+	projectBucket := ""
+	if proj := strings.TrimSpace(opts.Project); proj != "" {
+		projectBucket = security.WorkspaceAlias(proj)
+		wtBase, err = ensureSafeReviewWorktreeBase(wtBase, projectBucket)
+		if err != nil {
+			return "", "", false, nil, fmt.Errorf("create project review worktree dir: %w", err)
+		}
+	}
+	wtName := fmt.Sprintf("rev-%d-%d", e.runSeq.Add(1), time.Now().UnixNano())
+	wtDir := filepath.Join(wtBase, wtName)
 	var unregWT func()
 	if opts.RegisterWorktree != nil {
 		unregWT = opts.RegisterWorktree(wtDir)
 	}
 	if _, err := e.runGit(prepCtx, repoRoot, opts.Git, "worktree", "add", "--detach", wtDir, resolvedHead); err != nil {
-		_ = os.RemoveAll(wtDir)
+		_ = removeSafeReviewWorktree(baseRootDir, projectBucket, wtName)
 		if unregWT != nil {
 			unregWT()
 		}
@@ -605,9 +687,7 @@ func (e *Engine) setupReviewWorktree(prepCtx context.Context, repoRoot string, o
 			rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer rmCancel()
 			if _, rmErr := e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "remove", "--force", wtDir); rmErr != nil {
-				if _, verifyErr := ensureSafeReviewWorktreeBase(baseRootDir, ReviewWorktreeDirName); verifyErr == nil {
-					_ = os.RemoveAll(wtDir)
-				}
+				_ = removeSafeReviewWorktree(baseRootDir, projectBucket, wtName)
 				_, _ = e.runGit(rmCtx, repoRoot, opts.Git, "worktree", "prune")
 			}
 			if unregWT != nil {

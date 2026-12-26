@@ -216,10 +216,10 @@ func (c *Config) SecretEnvNames() []string {
 		}
 	}
 
-	add(c.Assets.SyncBasicAuthPassEnv)
-	add(c.Assets.SyncBearerTokenEnv)
-	add(c.Assets.OutboxSyncBasicAuthPassEnv)
-	add(c.Assets.OutboxSyncBearerTokenEnv)
+	add(c.Sideload.Assets.SyncBasicAuthPassEnv)
+	add(c.Sideload.Assets.SyncBearerTokenEnv)
+	add(c.Sideload.Assets.OutboxSyncBasicAuthPassEnv)
+	add(c.Sideload.Assets.OutboxSyncBearerTokenEnv)
 
 	add(c.Preview.RedisPasswordEnv)
 	add(c.Preview.SigningSecretEnv)
@@ -236,10 +236,22 @@ func (c *Config) SecretEnvNames() []string {
 		add(g.TokenEnv)
 	}
 
-	for _, envName := range c.Subagent.APIKeyEnvs {
+	for _, envName := range c.Sideload.Subagent.APIKeyEnvs {
 		add(envName)
 	}
-	add(c.Subagent.ReviewHTTP.BearerTokenEnv)
+	add(c.Sideload.Subagent.ReviewHTTP.BearerTokenEnv)
+
+	add(c.Sideload.Blender.AuthTokenEnv)
+	for _, envName := range c.Sideload.ComfyUI.HeadersEnv {
+		add(envName)
+	}
+	for _, ct := range c.Sideload.CustomAPITools {
+		for _, ep := range ct.Endpoints {
+			for _, envName := range ep.HeadersEnv {
+				add(envName)
+			}
+		}
+	}
 
 	add(c.Notifications.Email.PasswordEnv)
 	add(c.Notifications.Webhook.BearerTokenEnv)

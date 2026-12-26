@@ -98,3 +98,47 @@ func TestR14_BuildScopedDockerRepoMountsOverlaysNestedProtectedDirs(t *testing.T
 		t.Fatalf("scoped: expected :ro overlay for nested %q under writable vendor, got args: %s", nestedVendorGit, strings.Join(argsScoped, " "))
 	}
 }
+
+func TestR14_RemoveSafeReviewWorktreeRejectsSymlinkBucket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	wsRoot := t.TempDir()
+	extDir := t.TempDir()
+	extVictim := filepath.Join(extDir, "rev-victim")
+	if err := os.MkdirAll(extVictim, 0o755); err != nil {
+		t.Fatalf("mkdir extVictim: %v", err)
+	}
+	sentinel := filepath.Join(extVictim, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+
+	reviewBase := filepath.Join(wsRoot, ReviewWorktreeDirName)
+	if err := os.MkdirAll(reviewBase, 0o755); err != nil {
+		t.Fatalf("mkdir reviewBase: %v", err)
+	}
+	// Symlinked project bucket must be rejected without touching extVictim.
+	linkBucket := filepath.Join(reviewBase, "ws_symlink_123456")
+	if err := os.Symlink(extDir, linkBucket); err != nil {
+		t.Fatalf("symlink bucket: %v", err)
+	}
+	if err := removeSafeReviewWorktree(wsRoot, "ws_symlink_123456", "rev-victim"); err == nil {
+		t.Fatal("expected removeSafeReviewWorktree to reject symlinked project bucket")
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("external sentinel file was removed through symlink bucket: %v", err)
+	}
+
+	// Real nested project bucket + worktree dir must be removed cleanly.
+	realWT := filepath.Join(reviewBase, "ws_real_123456", "rev-42")
+	if err := os.MkdirAll(realWT, 0o755); err != nil {
+		t.Fatalf("mkdir realWT: %v", err)
+	}
+	if err := removeSafeReviewWorktree(wsRoot, "ws_real_123456", "rev-42"); err != nil {
+		t.Fatalf("removeSafeReviewWorktree real nested dir: %v", err)
+	}
+	if _, err := os.Stat(realWT); !os.IsNotExist(err) {
+		t.Fatalf("expected realWT to be removed, stat err=%v", err)
+	}
+}

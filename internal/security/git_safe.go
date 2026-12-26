@@ -409,14 +409,22 @@ func resolveReviewWorktreeAllowedRoot(curResolved, gitDirResolved string) string
 
 func reviewWorktreeWorkspaceRoot(worktreeDir string) (wsRoot, wtName string, ok bool) {
 	parent := filepath.Dir(worktreeDir)
-	if filepath.Base(parent) != ReviewWorktreeDirName {
-		return "", "", false
+	if filepath.Base(parent) == ReviewWorktreeDirName {
+		wsRoot = filepath.Dir(parent)
+		if wsRoot == "" || wsRoot == parent {
+			return "", "", false
+		}
+		return wsRoot, filepath.Base(worktreeDir), true
 	}
-	wsRoot = filepath.Dir(parent)
-	if wsRoot == "" || wsRoot == parent {
-		return "", "", false
+	grandparent := filepath.Dir(parent)
+	if filepath.Base(grandparent) == ReviewWorktreeDirName && strings.HasPrefix(filepath.Base(parent), "ws_") {
+		wsRoot = filepath.Dir(grandparent)
+		if wsRoot == "" || wsRoot == grandparent {
+			return "", "", false
+		}
+		return wsRoot, filepath.Base(worktreeDir), true
 	}
-	return wsRoot, filepath.Base(worktreeDir), true
+	return "", "", false
 }
 
 func isPathStrictlyInside(root, target string) bool {

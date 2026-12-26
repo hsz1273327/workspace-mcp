@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	wruntime "github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -40,7 +41,7 @@ exit 1
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/owner/repo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/owner/repo"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -81,7 +82,7 @@ exit 1
 
 func TestR11ManagerDrainNoGoroutineLeakOnTimeout(t *testing.T) {
 	wsRoot := t.TempDir()
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

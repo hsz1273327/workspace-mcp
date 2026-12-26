@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	rt "github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -25,7 +26,7 @@ func TestExternalBG_RedactsUnescapedSecretsInFormatSummary_R21(t *testing.T) {
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
 	}
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -86,7 +87,7 @@ func TestExternalBG_RedactsUnescapedSecretsInFormatSummary_R21(t *testing.T) {
 
 func TestReserveSyncSlot_EnforcesMaxSyncTasks_R21(t *testing.T) {
 	root := t.TempDir()
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

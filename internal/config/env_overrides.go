@@ -8,38 +8,58 @@ import (
 	"time"
 )
 
-func applyEnvOverrides(cfg *Config) error {
-	steps := []func(*Config) error{
+// EnvLookup resolves an environment variable by key (compatible with os.LookupEnv).
+type EnvLookup func(string) (string, bool)
+
+// ApplyEnv applies supported WORKSPACE_MCP_* environment variable overrides onto cfg.
+// When lookup is nil, os.LookupEnv is used.
+func ApplyEnv(cfg *Config, lookup EnvLookup) error {
+	if cfg == nil {
+		return fmt.Errorf("config cannot be nil")
+	}
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	steps := []func(*Config, EnvLookup) error{
 		applyServerWorkspaceEnvOverrides,
 		applyAssetsPreviewEnvOverrides,
 		applyAuthEnvOverrides,
 		applyRuntimeExecCredentialsEnvOverrides,
 		applySubagentEnvOverrides,
+		applyBlenderComfyUIEnvOverrides,
 		applyLoggingNotifyEnvOverrides,
 	}
 	for _, step := range steps {
-		if err := step(cfg); err != nil {
+		if err := step(cfg, lookup); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func applyServerWorkspaceEnvOverrides(cfg *Config) error {
-	overrideString("WORKSPACE_MCP_LISTEN_ADDR", &cfg.Server.ListenAddr)
-	if err := overrideBool("WORKSPACE_MCP_TASKS_UI_ENABLED", &cfg.Server.TasksUIEnabled); err != nil {
+func envTrimmed(lookup EnvLookup, key string) string {
+	v, ok := lookup(key)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+func applyServerWorkspaceEnvOverrides(cfg *Config, lookup EnvLookup) error {
+	overrideString(lookup, "WORKSPACE_MCP_LISTEN_ADDR", &cfg.Server.ListenAddr)
+	if err := overrideBool(lookup, "WORKSPACE_MCP_TASKS_UI_ENABLED", &cfg.Server.TasksUIEnabled); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_TASKS_PATH", &cfg.Server.TasksPath)
-	if err := overrideDuration("WORKSPACE_MCP_BG_TASK_RETENTION", &cfg.Execution.BGTaskRetention); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_TASKS_PATH", &cfg.Server.TasksPath)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_BG_TASK_RETENTION", &cfg.Execution.BGTaskRetention); err != nil {
 		return err
 	}
-	overrideCSV("WORKSPACE_MCP_ALLOWED_HOSTS", &cfg.Server.AllowedHosts)
-	overrideCSV("WORKSPACE_MCP_TRUSTED_PROXIES", &cfg.Server.TrustedProxies)
-	overrideString("WORKSPACE_MCP_CLIENT_IP_HEADER", &cfg.Server.ClientIPHeader)
-	overrideString("WORKSPACE_MCP_WORKSPACE_ROOT", &cfg.Workspace.Root)
-	overrideCSV("WORKSPACE_MCP_ALLOWED_CLONE_HOSTS", &cfg.Workspace.AllowedCloneHosts)
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_HOST_ALIASES")); v != "" {
+	overrideCSV(lookup, "WORKSPACE_MCP_ALLOWED_HOSTS", &cfg.Server.AllowedHosts)
+	overrideCSV(lookup, "WORKSPACE_MCP_TRUSTED_PROXIES", &cfg.Server.TrustedProxies)
+	overrideString(lookup, "WORKSPACE_MCP_CLIENT_IP_HEADER", &cfg.Server.ClientIPHeader)
+	overrideString(lookup, "WORKSPACE_MCP_WORKSPACE_ROOT", &cfg.Workspace.Root)
+	overrideCSV(lookup, "WORKSPACE_MCP_ALLOWED_CLONE_HOSTS", &cfg.Workspace.AllowedCloneHosts)
+	if v := envTrimmed(lookup, "WORKSPACE_MCP_HOST_ALIASES"); v != "" {
 		if cfg.Workspace.HostAliases == nil {
 			cfg.Workspace.HostAliases = map[string]string{}
 		}
@@ -57,184 +77,252 @@ func applyServerWorkspaceEnvOverrides(cfg *Config) error {
 	return nil
 }
 
-func applyAssetsPreviewEnvOverrides(cfg *Config) error {
-	overrideString("WORKSPACE_MCP_ASSETS_INBOX_DIR", &cfg.Assets.InboxDir)
-	if err := overrideInt64("WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES", &cfg.Assets.MaxImportBytes); err != nil {
+func applyAssetsPreviewEnvOverrides(cfg *Config, lookup EnvLookup) error {
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_INBOX_DIR", &cfg.Sideload.Assets.InboxDir)
+	if err := overrideInt64(lookup, "WORKSPACE_MCP_ASSETS_MAX_IMPORT_BYTES", &cfg.Sideload.Assets.MaxImportBytes); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_ASSETS_SYNC_URL", &cfg.Assets.SyncURL)
-	overrideString("WORKSPACE_MCP_ASSETS_SYNC_STATUS_URL", &cfg.Assets.SyncStatusURL)
-	overrideString("WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD", &cfg.Assets.SyncPayload)
-	overrideString("WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_USER", &cfg.Assets.SyncBasicAuthUser)
-	overrideString("WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_PASSWORD_ENV", &cfg.Assets.SyncBasicAuthPassEnv)
-	overrideString("WORKSPACE_MCP_ASSETS_SYNC_BEARER_TOKEN_ENV", &cfg.Assets.SyncBearerTokenEnv)
-	if err := overrideDuration("WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT", &cfg.Assets.SyncTimeout); err != nil {
-		return err
-	}
-
-	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_DIR", &cfg.Assets.OutboxDir)
-	if err := overrideInt64("WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES", &cfg.Assets.MaxExportBytes); err != nil {
-		return err
-	}
-	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_URL", &cfg.Assets.OutboxSyncURL)
-	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_STATUS_URL", &cfg.Assets.OutboxSyncStatusURL)
-	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_PAYLOAD", &cfg.Assets.OutboxSyncPayload)
-	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_USER", &cfg.Assets.OutboxSyncBasicAuthUser)
-	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_PASSWORD_ENV", &cfg.Assets.OutboxSyncBasicAuthPassEnv)
-	overrideString("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BEARER_TOKEN_ENV", &cfg.Assets.OutboxSyncBearerTokenEnv)
-	if err := overrideDuration("WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT", &cfg.Assets.OutboxSyncTimeout); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_SYNC_URL", &cfg.Sideload.Assets.SyncURL)
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_SYNC_STATUS_URL", &cfg.Sideload.Assets.SyncStatusURL)
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_SYNC_PAYLOAD", &cfg.Sideload.Assets.SyncPayload)
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_USER", &cfg.Sideload.Assets.SyncBasicAuthUser)
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_SYNC_BASIC_AUTH_PASSWORD_ENV", &cfg.Sideload.Assets.SyncBasicAuthPassEnv)
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_SYNC_BEARER_TOKEN_ENV", &cfg.Sideload.Assets.SyncBearerTokenEnv)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_ASSETS_SYNC_TIMEOUT", &cfg.Sideload.Assets.SyncTimeout); err != nil {
 		return err
 	}
 
-	overrideString("WORKSPACE_MCP_PREVIEW_REDIS_URL", &cfg.Preview.RedisURL)
-	overrideString("WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD_ENV", &cfg.Preview.RedisPasswordEnv)
-	overrideString("WORKSPACE_MCP_PREVIEW_KEY_PREFIX", &cfg.Preview.KeyPrefix)
-	overrideString("WORKSPACE_MCP_PREVIEW_PUBLIC_URL", &cfg.Preview.PublicURL)
-	overrideString("WORKSPACE_MCP_PREVIEW_SIGNING_SECRET_ENV", &cfg.Preview.SigningSecretEnv)
-	if err := overrideDuration("WORKSPACE_MCP_PREVIEW_DEFAULT_TTL", &cfg.Preview.DefaultTTL); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_OUTBOX_DIR", &cfg.Sideload.Assets.OutboxDir)
+	if err := overrideInt64(lookup, "WORKSPACE_MCP_ASSETS_MAX_EXPORT_BYTES", &cfg.Sideload.Assets.MaxExportBytes); err != nil {
 		return err
 	}
-	if err := overrideDuration("WORKSPACE_MCP_PREVIEW_MAX_TTL", &cfg.Preview.MaxTTL); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_URL", &cfg.Sideload.Assets.OutboxSyncURL)
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_STATUS_URL", &cfg.Sideload.Assets.OutboxSyncStatusURL)
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_PAYLOAD", &cfg.Sideload.Assets.OutboxSyncPayload)
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_USER", &cfg.Sideload.Assets.OutboxSyncBasicAuthUser)
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BASIC_AUTH_PASSWORD_ENV", &cfg.Sideload.Assets.OutboxSyncBasicAuthPassEnv)
+	overrideString(lookup, "WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_BEARER_TOKEN_ENV", &cfg.Sideload.Assets.OutboxSyncBearerTokenEnv)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_ASSETS_OUTBOX_SYNC_TIMEOUT", &cfg.Sideload.Assets.OutboxSyncTimeout); err != nil {
 		return err
 	}
-	if err := overrideInt64("WORKSPACE_MCP_PREVIEW_MAX_FILE_BYTES", &cfg.Preview.MaxFileBytes); err != nil {
+
+	overrideString(lookup, "WORKSPACE_MCP_PREVIEW_REDIS_URL", &cfg.Preview.RedisURL)
+	overrideString(lookup, "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD_ENV", &cfg.Preview.RedisPasswordEnv)
+	overrideString(lookup, "WORKSPACE_MCP_PREVIEW_KEY_PREFIX", &cfg.Preview.KeyPrefix)
+	overrideString(lookup, "WORKSPACE_MCP_PREVIEW_PUBLIC_URL", &cfg.Preview.PublicURL)
+	overrideString(lookup, "WORKSPACE_MCP_PREVIEW_SIGNING_SECRET_ENV", &cfg.Preview.SigningSecretEnv)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_PREVIEW_DEFAULT_TTL", &cfg.Preview.DefaultTTL); err != nil {
 		return err
 	}
-	if err := overrideDuration("WORKSPACE_MCP_PREVIEW_DIAL_TIMEOUT", &cfg.Preview.DialTimeout); err != nil {
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_PREVIEW_MAX_TTL", &cfg.Preview.MaxTTL); err != nil {
 		return err
 	}
-	return overrideDuration("WORKSPACE_MCP_PREVIEW_IO_TIMEOUT", &cfg.Preview.IOTimeout)
+	if err := overrideInt64(lookup, "WORKSPACE_MCP_PREVIEW_MAX_FILE_BYTES", &cfg.Preview.MaxFileBytes); err != nil {
+		return err
+	}
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_PREVIEW_DIAL_TIMEOUT", &cfg.Preview.DialTimeout); err != nil {
+		return err
+	}
+	return overrideDuration(lookup, "WORKSPACE_MCP_PREVIEW_IO_TIMEOUT", &cfg.Preview.IOTimeout)
 }
 
-func applyAuthEnvOverrides(cfg *Config) error {
-	if err := overrideBool("WORKSPACE_MCP_LOCAL_DEV_BYPASS", &cfg.Auth.LocalDevBypass); err != nil {
+func applyAuthEnvOverrides(cfg *Config, lookup EnvLookup) error {
+	if err := overrideBool(lookup, "WORKSPACE_MCP_LOCAL_DEV_BYPASS", &cfg.Auth.LocalDevBypass); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_CF_TEAM_DOMAIN", &cfg.Auth.CloudflareAccess.TeamDomain)
-	overrideString("WORKSPACE_MCP_CF_AUDIENCE", &cfg.Auth.CloudflareAccess.Audience)
-	overrideString("WORKSPACE_MCP_AUTH_MODE", &cfg.Auth.Mode)
-	overrideString("WORKSPACE_MCP_OAUTH_PROVIDER", &cfg.Auth.OAuth.Provider)
-	overrideString("WORKSPACE_MCP_OAUTH_PUBLIC_URL", &cfg.Auth.OAuth.PublicURL)
-	overrideString("WORKSPACE_MCP_OAUTH_ISSUER", &cfg.Auth.OAuth.Issuer)
-	overrideString("WORKSPACE_MCP_OAUTH_JWKS_URL", &cfg.Auth.OAuth.JWKSURL)
-	overrideString("WORKSPACE_MCP_OAUTH_USERINFO_URL", &cfg.Auth.OAuth.UserInfoURL)
-	overrideString("WORKSPACE_MCP_OAUTH_TOKENINFO_URL", &cfg.Auth.OAuth.TokenInfoURL)
-	overrideString("WORKSPACE_MCP_OAUTH_OPAQUE_TOKEN_MODE", &cfg.Auth.OAuth.OpaqueTokenMode)
-	if err := overrideDuration("WORKSPACE_MCP_OAUTH_OPAQUE_CACHE_TTL", &cfg.Auth.OAuth.OpaqueCacheTTL); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_AUTH_PUBLIC_ORIGIN", &cfg.Auth.PublicOrigin)
+	overrideString(lookup, "WORKSPACE_MCP_CF_TEAM_DOMAIN", &cfg.Auth.CloudflareAccess.TeamDomain)
+	overrideString(lookup, "WORKSPACE_MCP_CF_AUDIENCE", &cfg.Auth.CloudflareAccess.Audience)
+	if err := overrideBool(lookup, "WORKSPACE_MCP_AUTH_CF_ALLOW_SERVICE_TOKEN_CSRF_BYPASS", &cfg.Auth.CloudflareAccess.AllowServiceTokenCSRFBypass); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_OAUTH_AUDIENCE", &cfg.Auth.OAuth.Audience)
-	overrideCSV("WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS", &cfg.Auth.OAuth.AllowedSubjects)
-	overrideCSV("WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS", &cfg.Auth.OAuth.AllowedEmails)
-	overrideCSV("WORKSPACE_MCP_OAUTH_SCOPES_SUPPORTED", &cfg.Auth.OAuth.ScopesSupported)
-	overrideString("WORKSPACE_MCP_OAUTH_CLIENT_ID", &cfg.Auth.OAuth.Builtin.ClientID)
-	overrideString("WORKSPACE_MCP_OAUTH_CLIENT_SECRET_ENV", &cfg.Auth.OAuth.Builtin.ClientSecretEnv)
-	overrideString("WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD_ENV", &cfg.Auth.OAuth.Builtin.AdminPasswordEnv)
-	overrideString("WORKSPACE_MCP_OAUTH_SIGNING_SECRET_ENV", &cfg.Auth.OAuth.Builtin.SigningSecretEnv)
-	overrideCSV("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS", &cfg.Auth.OAuth.Builtin.AllowedRedirectURIs)
-	overrideCSV("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES", &cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes)
-	if err := overrideDuration("WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL", &cfg.Auth.OAuth.Builtin.AccessTokenTTL); err != nil {
+	overrideCSV(lookup, "WORKSPACE_MCP_AUTH_CF_ALLOWED_SERVICE_TOKEN_IDS", &cfg.Auth.CloudflareAccess.AllowedServiceTokenIDs)
+	overrideString(lookup, "WORKSPACE_MCP_AUTH_MODE", &cfg.Auth.Mode)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_PROVIDER", &cfg.Auth.OAuth.Provider)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_PUBLIC_URL", &cfg.Auth.OAuth.PublicURL)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_ISSUER", &cfg.Auth.OAuth.Issuer)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_JWKS_URL", &cfg.Auth.OAuth.JWKSURL)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_USERINFO_URL", &cfg.Auth.OAuth.UserInfoURL)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_TOKENINFO_URL", &cfg.Auth.OAuth.TokenInfoURL)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_OPAQUE_TOKEN_MODE", &cfg.Auth.OAuth.OpaqueTokenMode)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_OAUTH_OPAQUE_CACHE_TTL", &cfg.Auth.OAuth.OpaqueCacheTTL); err != nil {
 		return err
 	}
-	if err := overrideDuration("WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL", &cfg.Auth.OAuth.Builtin.RefreshTokenTTL); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_AUDIENCE", &cfg.Auth.OAuth.Audience)
+	overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS", &cfg.Auth.OAuth.AllowedSubjects)
+	overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS", &cfg.Auth.OAuth.AllowedEmails)
+	overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_SCOPES_SUPPORTED", &cfg.Auth.OAuth.ScopesSupported)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_CLIENT_ID", &cfg.Auth.OAuth.Builtin.ClientID)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_CLIENT_SECRET_ENV", &cfg.Auth.OAuth.Builtin.ClientSecretEnv)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD_ENV", &cfg.Auth.OAuth.Builtin.AdminPasswordEnv)
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_SIGNING_SECRET_ENV", &cfg.Auth.OAuth.Builtin.SigningSecretEnv)
+	overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS", &cfg.Auth.OAuth.Builtin.AllowedRedirectURIs)
+	overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES", &cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL", &cfg.Auth.OAuth.Builtin.AccessTokenTTL); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_OAUTH_STATE_FILE", &cfg.Auth.OAuth.Builtin.StateFile)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_OAUTH_REFRESH_TOKEN_TTL", &cfg.Auth.OAuth.Builtin.RefreshTokenTTL); err != nil {
+		return err
+	}
+	overrideString(lookup, "WORKSPACE_MCP_OAUTH_STATE_FILE", &cfg.Auth.OAuth.Builtin.StateFile)
 	return nil
 }
 
-func applyRuntimeExecCredentialsEnvOverrides(cfg *Config) error {
-	overrideString("WORKSPACE_MCP_DEFAULT_RUNTIME_MODE", &cfg.Runtime.DefaultMode)
-	if err := overrideDuration("WORKSPACE_MCP_DEVCONTAINER_IDLE_TTL", &cfg.Runtime.DevContainerIdleTTL); err != nil {
+func applyRuntimeExecCredentialsEnvOverrides(cfg *Config, lookup EnvLookup) error {
+	overrideString(lookup, "WORKSPACE_MCP_DEFAULT_RUNTIME_MODE", &cfg.Runtime.DefaultMode)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_DEVCONTAINER_IDLE_TTL", &cfg.Runtime.DevContainerIdleTTL); err != nil {
 		return err
 	}
-	if err := overrideInt("WORKSPACE_MCP_MAX_RETAINED_BG_TASKS", &cfg.Execution.MaxRetainedBGTasks); err != nil {
+	if err := overrideInt(lookup, "WORKSPACE_MCP_MAX_RETAINED_BG_TASKS", &cfg.Execution.MaxRetainedBGTasks); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_CONTROL_CLI_POLICY_MODE", &cfg.Execution.ControlCLI.PolicyMode)
-	overrideNonEmptyCSV("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_CLIS", &cfg.Execution.ControlCLI.AllowedCLIs)
-	overrideCSV("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GIT_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedGitSubcommands)
-	overrideCSV("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GH_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedGHSubcommands)
-	overrideCSV("WORKSPACE_MCP_CONTROL_CLI_ALLOWED_TEA_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedTeaSubcommands)
-	overrideCSV("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS", &cfg.Execution.ControlCLI.ExtraDeniedGitFlags)
-	overrideCSV("WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS", &cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands)
-	overrideString("WORKSPACE_MCP_SANDBOX_MODE", &cfg.Execution.Sandbox.Mode)
-	overrideCSV("WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS", &cfg.Execution.Sandbox.ExtraROPaths)
-	overrideCSV("WORKSPACE_MCP_SANDBOX_EXTRA_RW_PATHS", &cfg.Execution.Sandbox.ExtraRWPaths)
-	if err := overrideBool("WORKSPACE_MCP_SANDBOX_BLOCK_TCP", &cfg.Execution.Sandbox.BlockTCP); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_CONTROL_CLI_POLICY_MODE", &cfg.Execution.ControlCLI.PolicyMode)
+	overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_CLIS", &cfg.Execution.ControlCLI.AllowedCLIs)
+	overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GIT_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedGitSubcommands)
+	overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GH_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedGHSubcommands)
+	overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_TEA_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedTeaSubcommands)
+	overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS", &cfg.Execution.ControlCLI.ExtraDeniedGitFlags)
+	overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS", &cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands)
+	overrideString(lookup, "WORKSPACE_MCP_SANDBOX_MODE", &cfg.Execution.Sandbox.Mode)
+	overrideCSV(lookup, "WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS", &cfg.Execution.Sandbox.ExtraROPaths)
+	overrideCSV(lookup, "WORKSPACE_MCP_SANDBOX_EXTRA_RW_PATHS", &cfg.Execution.Sandbox.ExtraRWPaths)
+	if err := overrideBool(lookup, "WORKSPACE_MCP_SANDBOX_BLOCK_TCP", &cfg.Execution.Sandbox.BlockTCP); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_GIT_USER_NAME", &cfg.Credentials.Git.UserName)
-	overrideString("WORKSPACE_MCP_GIT_USER_EMAIL", &cfg.Credentials.Git.UserEmail)
-	overrideString("WORKSPACE_MCP_GIT_SSH_KEY_PATH", &cfg.Credentials.Git.SSHKeyPath)
-	overrideString("WORKSPACE_MCP_GIT_SSH_KNOWN_HOSTS_PATH", &cfg.Credentials.Git.SSHKnownHostsPath)
-	overrideString("WORKSPACE_MCP_GIT_SSH_STRICT_HOST_KEY_CHECKING", &cfg.Credentials.Git.SSHStrictHostKeyChecking)
-	overrideString("WORKSPACE_MCP_GITHUB_TOKEN_ENV", &cfg.Credentials.GitHub.TokenEnv)
-	overrideString("WORKSPACE_MCP_GITHUB_HOST", &cfg.Credentials.GitHub.Host)
+	overrideString(lookup, "WORKSPACE_MCP_GIT_USER_NAME", &cfg.Credentials.Git.UserName)
+	overrideString(lookup, "WORKSPACE_MCP_GIT_USER_EMAIL", &cfg.Credentials.Git.UserEmail)
+	overrideString(lookup, "WORKSPACE_MCP_GIT_SSH_KEY_PATH", &cfg.Credentials.Git.SSHKeyPath)
+	overrideString(lookup, "WORKSPACE_MCP_GIT_SSH_KNOWN_HOSTS_PATH", &cfg.Credentials.Git.SSHKnownHostsPath)
+	overrideString(lookup, "WORKSPACE_MCP_GIT_SSH_STRICT_HOST_KEY_CHECKING", &cfg.Credentials.Git.SSHStrictHostKeyChecking)
+	overrideString(lookup, "WORKSPACE_MCP_GITHUB_TOKEN_ENV", &cfg.Credentials.GitHub.TokenEnv)
+	overrideString(lookup, "WORKSPACE_MCP_GITHUB_HOST", &cfg.Credentials.GitHub.Host)
 	return nil
 }
 
-func applySubagentEnvOverrides(cfg *Config) error {
-	if err := overrideBool("WORKSPACE_MCP_SUBAGENT_ENABLED", &cfg.Subagent.Enabled); err != nil {
+func applySubagentEnvOverrides(cfg *Config, lookup EnvLookup) error {
+	s := &cfg.Sideload.Subagent
+	if err := overrideBool(lookup, "WORKSPACE_MCP_SUBAGENT_ENABLED", &s.Enabled); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_SUBAGENT_BACKEND", &cfg.Subagent.Backend)
-	overrideString("WORKSPACE_MCP_SUBAGENT_RUNTIME", &cfg.Subagent.Runtime)
-	overrideString("WORKSPACE_MCP_SUBAGENT_DOCKER_IMAGE", &cfg.Subagent.DockerImage)
-	overrideString("WORKSPACE_MCP_SUBAGENT_DOCKER_BINARY", &cfg.Subagent.DockerBinary)
-	overrideString("WORKSPACE_MCP_SUBAGENT_CONTAINER_NAME_PREFIX", &cfg.Subagent.Container.NamePrefix)
-	if err := overrideInt("WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT", &cfg.Subagent.Container.PidsLimit); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_BACKEND", &s.Backend)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_RUNTIME", &s.Runtime)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_DOCKER_IMAGE", &s.DockerImage)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_DOCKER_BINARY", &s.DockerBinary)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_CONTAINER_NAME_PREFIX", &s.Container.NamePrefix)
+	if err := overrideInt(lookup, "WORKSPACE_MCP_SUBAGENT_CONTAINER_PIDS_LIMIT", &s.Container.PidsLimit); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY", &cfg.Subagent.Container.Memory)
-	overrideString("WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS", &cfg.Subagent.Container.CPUs)
-	overrideString("WORKSPACE_MCP_SUBAGENT_BINARY", &cfg.Subagent.Binary)
-	overrideString("WORKSPACE_MCP_SUBAGENT_MODEL", &cfg.Subagent.Model)
-	overrideString("WORKSPACE_MCP_SUBAGENT_LLM_PROVIDER", &cfg.Subagent.LLMProvider)
-	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL", &cfg.Subagent.ReviewModel)
-	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_LLM_PROVIDER", &cfg.Subagent.ReviewLLMProvider)
-	overrideCSV("WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS", &cfg.Subagent.APIKeyEnvs)
-	overrideString("WORKSPACE_MCP_SUBAGENT_SESSION_DIR", &cfg.Subagent.SessionDir)
-	if err := overrideDuration("WORKSPACE_MCP_SUBAGENT_DEFAULT_TIMEOUT", &cfg.Subagent.DefaultTimeout); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_CONTAINER_MEMORY", &s.Container.Memory)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_CONTAINER_CPUS", &s.Container.CPUs)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_BINARY", &s.Binary)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_MODEL", &s.Model)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_LLM_PROVIDER", &s.LLMProvider)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL", &s.ReviewModel)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_LLM_PROVIDER", &s.ReviewLLMProvider)
+	overrideCSV(lookup, "WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS", &s.APIKeyEnvs)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_SESSION_DIR", &s.SessionDir)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_SUBAGENT_DEFAULT_TIMEOUT", &s.DefaultTimeout); err != nil {
 		return err
 	}
-	if err := overrideDuration("WORKSPACE_MCP_SUBAGENT_MAX_TIMEOUT", &cfg.Subagent.MaxTimeout); err != nil {
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_SUBAGENT_MAX_TIMEOUT", &s.MaxTimeout); err != nil {
 		return err
 	}
-	if err := overrideDuration("WORKSPACE_MCP_SUBAGENT_IDLE_TTL", &cfg.Subagent.IdleTTL); err != nil {
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_SUBAGENT_IDLE_TTL", &s.IdleTTL); err != nil {
 		return err
 	}
-	if err := overrideBool("WORKSPACE_MCP_SUBAGENT_REVIEW_ENABLED", &cfg.Subagent.ReviewEnabled); err != nil {
+	if err := overrideBool(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_ENABLED", &s.ReviewEnabled); err != nil {
 		return err
 	}
-	if err := overrideBool("WORKSPACE_MCP_SUBAGENT_DISPATCH_ENABLED", &cfg.Subagent.DispatchEnabled); err != nil {
+	if err := overrideBool(lookup, "WORKSPACE_MCP_SUBAGENT_DISPATCH_ENABLED", &s.DispatchEnabled); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER", &cfg.Subagent.DispatchExecModePrefer)
-	if err := overrideInt("WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES", &cfg.Subagent.ReviewMaxDiffBytes); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_DISPATCH_EXEC_MODE_PREFER", &s.DispatchExecModePrefer)
+	if err := overrideInt(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES", &s.ReviewMaxDiffBytes); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT", &cfg.Subagent.ReviewPrompt)
-	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT_FILE", &cfg.Subagent.ReviewPromptFile)
-	overrideString("WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT", &cfg.Subagent.FullReviewPrompt)
-	overrideString("WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT_FILE", &cfg.Subagent.FullReviewPromptFile)
-	if err := overrideBool("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED", &cfg.Subagent.ReviewHTTP.Enabled); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT", &s.ReviewPrompt)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_PROMPT_FILE", &s.ReviewPromptFile)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT", &s.FullReviewPrompt)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT_FILE", &s.FullReviewPromptFile)
+	if err := overrideBool(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_ENABLED", &s.ReviewHTTP.Enabled); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH", &cfg.Subagent.ReviewHTTP.Path)
-	overrideString("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV", &cfg.Subagent.ReviewHTTP.BearerTokenEnv)
-	if err := overrideInt("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT", &cfg.Subagent.ReviewHTTP.MaxConcurrent); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_PATH", &s.ReviewHTTP.Path)
+	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV", &s.ReviewHTTP.BearerTokenEnv)
+	if err := overrideInt(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT", &s.ReviewHTTP.MaxConcurrent); err != nil {
 		return err
 	}
-	return overrideInt("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN", &cfg.Subagent.ReviewHTTP.RateLimitPerMin)
+	return overrideInt(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN", &s.ReviewHTTP.RateLimitPerMin)
 }
 
-func applyLoggingNotifyEnvOverrides(cfg *Config) error {
-	overrideString("WORKSPACE_MCP_TASK_LOG_DIR", &cfg.Logging.TaskLogDir)
-	if err := overrideDuration("WORKSPACE_MCP_TASK_LOG_RETENTION", &cfg.Logging.TaskLogRetention); err != nil {
+func applyBlenderComfyUIEnvOverrides(cfg *Config, lookup EnvLookup) error {
+	b := &cfg.Sideload.Blender
+	overrideString(lookup, "WORKSPACE_MCP_BLENDER_ENDPOINT", &b.Endpoint)
+	overrideString(lookup, "WORKSPACE_MCP_BLENDER_BINARY", &b.Binary)
+	overrideString(lookup, "WORKSPACE_MCP_BLENDER_AUTH_HEADER", &b.AuthHeader)
+	overrideString(lookup, "WORKSPACE_MCP_BLENDER_AUTH_TOKEN_ENV", &b.AuthTokenEnv)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_BLENDER_TIMEOUT", &b.Timeout); err != nil {
 		return err
 	}
-	if v := strings.TrimSpace(os.Getenv("WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS")); v != "" {
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_BLENDER_QUEUE_WAIT_TIMEOUT", &b.QueueWaitTimeout); err != nil {
+		return err
+	}
+	if err := overrideInt(lookup, "WORKSPACE_MCP_BLENDER_MAX_QUEUE_DEPTH", &b.MaxQueueDepth); err != nil {
+		return err
+	}
+	if err := overrideInt64(lookup, "WORKSPACE_MCP_BLENDER_MAX_INPUT_BYTES", &b.MaxInputBytes); err != nil {
+		return err
+	}
+	if err := overrideInt64(lookup, "WORKSPACE_MCP_BLENDER_MAX_OUTPUT_BYTES", &b.MaxOutputBytes); err != nil {
+		return err
+	}
+	if err := overrideInt(lookup, "WORKSPACE_MCP_BLENDER_MAX_ARTIFACTS", &b.MaxArtifacts); err != nil {
+		return err
+	}
+	if err := overrideInt64(lookup, "WORKSPACE_MCP_BLENDER_MAX_TOTAL_OUTPUT_BYTES", &b.MaxTotalOutputBytes); err != nil {
+		return err
+	}
+	if err := overrideBool(lookup, "WORKSPACE_MCP_BLENDER_ALLOW_REDIRECTS", &b.AllowRedirects); err != nil {
+		return err
+	}
+	if err := overrideBool(lookup, "WORKSPACE_MCP_BLENDER_ALLOW_PRIVATE_DNS", &b.AllowPrivateDNS); err != nil {
+		return err
+	}
+	overrideCSV(lookup, "WORKSPACE_MCP_BLENDER_ALLOWED_ENV", &b.AllowedEnv)
+
+	c := &cfg.Sideload.ComfyUI
+	overrideString(lookup, "WORKSPACE_MCP_COMFYUI_URL", &c.URL)
+	overrideString(lookup, "WORKSPACE_MCP_COMFYUI_WORKFLOWS_DIR", &c.WorkflowsDir)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_COMFYUI_TIMEOUT", &c.Timeout); err != nil {
+		return err
+	}
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_COMFYUI_POLL_INTERVAL", &c.PollInterval); err != nil {
+		return err
+	}
+	if err := overrideInt(lookup, "WORKSPACE_MCP_COMFYUI_MAX_CONCURRENT", &c.MaxConcurrent); err != nil {
+		return err
+	}
+	if err := overrideInt64(lookup, "WORKSPACE_MCP_COMFYUI_MAX_ARTIFACT_BYTES", &c.MaxArtifactBytes); err != nil {
+		return err
+	}
+	if err := overrideInt(lookup, "WORKSPACE_MCP_COMFYUI_MAX_ARTIFACTS", &c.MaxArtifacts); err != nil {
+		return err
+	}
+	if err := overrideInt64(lookup, "WORKSPACE_MCP_COMFYUI_MAX_TOTAL_ARTIFACT_BYTES", &c.MaxTotalArtifactBytes); err != nil {
+		return err
+	}
+	if err := overrideBool(lookup, "WORKSPACE_MCP_COMFYUI_ALLOW_REDIRECTS", &c.AllowRedirects); err != nil {
+		return err
+	}
+	return overrideBool(lookup, "WORKSPACE_MCP_COMFYUI_ALLOW_PRIVATE_DNS", &c.AllowPrivateDNS)
+}
+
+func applyLoggingNotifyEnvOverrides(cfg *Config, lookup EnvLookup) error {
+	overrideString(lookup, "WORKSPACE_MCP_TASK_LOG_DIR", &cfg.Logging.TaskLogDir)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_TASK_LOG_RETENTION", &cfg.Logging.TaskLogRetention); err != nil {
+		return err
+	}
+	if v := envTrimmed(lookup, "WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS"); v != "" {
 		//Why: Allow explicit "none" sentinel so env-only deployments can clear default always_notify_kinds.
 		if strings.EqualFold(v, "none") {
 			cfg.Notifications.AlwaysNotifyKinds = []string{}
@@ -242,60 +330,60 @@ func applyLoggingNotifyEnvOverrides(cfg *Config) error {
 			cfg.Notifications.AlwaysNotifyKinds = kinds
 		}
 	}
-	if err := overrideDuration("WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION", &cfg.Notifications.MinBGDuration); err != nil {
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION", &cfg.Notifications.MinBGDuration); err != nil {
 		return err
 	}
-	if err := overrideBool("WORKSPACE_MCP_EMAIL_ENABLED", &cfg.Notifications.Email.Enabled); err != nil {
+	if err := overrideBool(lookup, "WORKSPACE_MCP_EMAIL_ENABLED", &cfg.Notifications.Email.Enabled); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_SMTP_HOST", &cfg.Notifications.Email.SMTPHost)
-	if err := overrideInt("WORKSPACE_MCP_SMTP_PORT", &cfg.Notifications.Email.SMTPPort); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_SMTP_HOST", &cfg.Notifications.Email.SMTPHost)
+	if err := overrideInt(lookup, "WORKSPACE_MCP_SMTP_PORT", &cfg.Notifications.Email.SMTPPort); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_SMTP_USERNAME", &cfg.Notifications.Email.Username)
-	overrideString("WORKSPACE_MCP_SMTP_PASSWORD_ENV", &cfg.Notifications.Email.PasswordEnv)
-	if err := overrideBool("WORKSPACE_MCP_SMTP_USE_IMPLICIT_TLS", &cfg.Notifications.Email.UseImplicitTLS); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_SMTP_USERNAME", &cfg.Notifications.Email.Username)
+	overrideString(lookup, "WORKSPACE_MCP_SMTP_PASSWORD_ENV", &cfg.Notifications.Email.PasswordEnv)
+	if err := overrideBool(lookup, "WORKSPACE_MCP_SMTP_USE_IMPLICIT_TLS", &cfg.Notifications.Email.UseImplicitTLS); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_EMAIL_FROM", &cfg.Notifications.Email.From)
-	overrideNonEmptyCSV("WORKSPACE_MCP_EMAIL_TO", &cfg.Notifications.Email.To)
-	overrideString("WORKSPACE_MCP_EMAIL_SUBJECT_PREFIX", &cfg.Notifications.Email.SubjectPrefix)
-	overrideNonEmptyCSV("WORKSPACE_MCP_EMAIL_ON_STATUSES", &cfg.Notifications.Email.OnStatuses)
-	if err := overrideDuration("WORKSPACE_MCP_EMAIL_SEND_TIMEOUT", &cfg.Notifications.Email.SendTimeout); err != nil {
+	overrideString(lookup, "WORKSPACE_MCP_EMAIL_FROM", &cfg.Notifications.Email.From)
+	overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_EMAIL_TO", &cfg.Notifications.Email.To)
+	overrideString(lookup, "WORKSPACE_MCP_EMAIL_SUBJECT_PREFIX", &cfg.Notifications.Email.SubjectPrefix)
+	overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_EMAIL_ON_STATUSES", &cfg.Notifications.Email.OnStatuses)
+	if err := overrideDuration(lookup, "WORKSPACE_MCP_EMAIL_SEND_TIMEOUT", &cfg.Notifications.Email.SendTimeout); err != nil {
 		return err
 	}
-	if err := overrideBool("WORKSPACE_MCP_WEBHOOK_ENABLED", &cfg.Notifications.Webhook.Enabled); err != nil {
+	if err := overrideBool(lookup, "WORKSPACE_MCP_WEBHOOK_ENABLED", &cfg.Notifications.Webhook.Enabled); err != nil {
 		return err
 	}
-	overrideString("WORKSPACE_MCP_WEBHOOK_URL", &cfg.Notifications.Webhook.URL)
-	overrideString("WORKSPACE_MCP_WEBHOOK_BEARER_TOKEN_ENV", &cfg.Notifications.Webhook.BearerTokenEnv)
-	overrideString("WORKSPACE_MCP_WEBHOOK_SECRET_ENV", &cfg.Notifications.Webhook.SecretEnv)
-	overrideNonEmptyCSV("WORKSPACE_MCP_WEBHOOK_ON_STATUSES", &cfg.Notifications.Webhook.OnStatuses)
-	return overrideDuration("WORKSPACE_MCP_WEBHOOK_TIMEOUT", &cfg.Notifications.Webhook.Timeout)
+	overrideString(lookup, "WORKSPACE_MCP_WEBHOOK_URL", &cfg.Notifications.Webhook.URL)
+	overrideString(lookup, "WORKSPACE_MCP_WEBHOOK_BEARER_TOKEN_ENV", &cfg.Notifications.Webhook.BearerTokenEnv)
+	overrideString(lookup, "WORKSPACE_MCP_WEBHOOK_SECRET_ENV", &cfg.Notifications.Webhook.SecretEnv)
+	overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_WEBHOOK_ON_STATUSES", &cfg.Notifications.Webhook.OnStatuses)
+	return overrideDuration(lookup, "WORKSPACE_MCP_WEBHOOK_TIMEOUT", &cfg.Notifications.Webhook.Timeout)
 }
 
-func overrideString(envKey string, dst *string) {
-	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+func overrideString(lookup EnvLookup, envKey string, dst *string) {
+	if v := envTrimmed(lookup, envKey); v != "" {
 		*dst = v
 	}
 }
 
-func overrideCSV(envKey string, dst *[]string) {
-	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+func overrideCSV(lookup EnvLookup, envKey string, dst *[]string) {
+	if v := envTrimmed(lookup, envKey); v != "" {
 		*dst = splitCSV(v)
 	}
 }
 
-func overrideNonEmptyCSV(envKey string, dst *[]string) {
-	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+func overrideNonEmptyCSV(lookup EnvLookup, envKey string, dst *[]string) {
+	if v := envTrimmed(lookup, envKey); v != "" {
 		if items := splitCSV(v); len(items) > 0 {
 			*dst = items
 		}
 	}
 }
 
-func overrideBool(envKey string, dst *bool) error {
-	v := strings.TrimSpace(os.Getenv(envKey))
+func overrideBool(lookup EnvLookup, envKey string, dst *bool) error {
+	v := envTrimmed(lookup, envKey)
 	if v == "" {
 		return nil
 	}
@@ -307,8 +395,8 @@ func overrideBool(envKey string, dst *bool) error {
 	return nil
 }
 
-func overrideInt(envKey string, dst *int) error {
-	v := strings.TrimSpace(os.Getenv(envKey))
+func overrideInt(lookup EnvLookup, envKey string, dst *int) error {
+	v := envTrimmed(lookup, envKey)
 	if v == "" {
 		return nil
 	}
@@ -320,8 +408,8 @@ func overrideInt(envKey string, dst *int) error {
 	return nil
 }
 
-func overrideInt64(envKey string, dst *int64) error {
-	v := strings.TrimSpace(os.Getenv(envKey))
+func overrideInt64(lookup EnvLookup, envKey string, dst *int64) error {
+	v := envTrimmed(lookup, envKey)
 	if v == "" {
 		return nil
 	}
@@ -333,8 +421,8 @@ func overrideInt64(envKey string, dst *int64) error {
 	return nil
 }
 
-func overrideDuration(envKey string, dst *Duration) error {
-	v := strings.TrimSpace(os.Getenv(envKey))
+func overrideDuration(lookup EnvLookup, envKey string, dst *Duration) error {
+	v := envTrimmed(lookup, envKey)
 	if v == "" {
 		return nil
 	}

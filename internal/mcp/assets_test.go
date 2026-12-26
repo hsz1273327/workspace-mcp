@@ -32,7 +32,7 @@ func makeTinyTestPNG(t *testing.T) []byte {
 
 func connectTestSession(t *testing.T, deps Dependencies) (*sdkmcp.ClientSession, func()) {
 	t.Helper()
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestConditionalInboxToolRegistration(t *testing.T) {
 
 	// 2. With inbox_dir only: shared_assets registered, action=sync rejected when sync_url is empty
 	deps2 := newTestDeps(t, true)
-	deps2.Config.Assets.InboxDir = t.TempDir()
+	deps2.Config.Sideload.Assets.InboxDir = t.TempDir()
 	session2, cleanup2 := connectTestSession(t, deps2)
 	names2 := toolNamesSet(t, session2)
 
@@ -136,8 +136,8 @@ func TestSyncInboxImportAssetAndReadImageEndToEnd(t *testing.T) {
 	}))
 	defer syncSrv.Close()
 
-	deps.Config.Assets.InboxDir = inboxDir
-	deps.Config.Assets.SyncURL = syncSrv.URL + "/sync/copy"
+	deps.Config.Sideload.Assets.InboxDir = inboxDir
+	deps.Config.Sideload.Assets.SyncURL = syncSrv.URL + "/sync/copy"
 
 	session, cleanup := connectTestSession(t, deps)
 	defer cleanup()
@@ -242,9 +242,9 @@ func TestSyncInboxAsyncJobIDOverMCP(t *testing.T) {
 	}))
 	defer syncSrv.Close()
 
-	deps.Config.Assets.InboxDir = inboxDir
-	deps.Config.Assets.SyncURL = syncSrv.URL + "/sync/copy"
-	deps.Config.Assets.SyncPayload = `{"srcFs":"gdrive:share","dstFs":"/assets-inbox","_async":true}`
+	deps.Config.Sideload.Assets.InboxDir = inboxDir
+	deps.Config.Sideload.Assets.SyncURL = syncSrv.URL + "/sync/copy"
+	deps.Config.Sideload.Assets.SyncPayload = `{"srcFs":"gdrive:share","dstFs":"/assets-inbox","_async":true}`
 
 	session, cleanup := connectTestSession(t, deps)
 	defer cleanup()

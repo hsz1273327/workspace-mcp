@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -28,7 +29,7 @@ func TestExportAssetAndUnifiedCrossRepoTransfer(t *testing.T) {
 		t.Fatalf("write repo-a artifact: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -122,7 +123,7 @@ func TestExportAssetSecurityChecks(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -169,7 +170,7 @@ func TestExportAssetRejectsHiddenSourcePaths(t *testing.T) {
 		t.Fatalf("write .git/config: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(root, []string{"github.com/acme/repo-a"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/acme/repo-a"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

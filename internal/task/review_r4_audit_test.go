@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -129,7 +130,7 @@ func TestWorkflowIssueEdit_BlocksCheckpointForgery(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(ghProj)), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(root, []string{ghProj})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{ghProj}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +195,7 @@ func TestSyncConcurrencyCap_MaxSyncTasksEnforced(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(proj)), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := security.NewPathGuard(root, []string{proj})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{proj}))
 	if err != nil {
 		t.Fatal(err)
 	}

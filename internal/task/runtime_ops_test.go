@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -87,7 +88,7 @@ func TestCountZombieProcessesAndGracefulFallback(t *testing.T) {
 func TestRuntimeGCDryRunRealCleanupAndActiveLifecycle(t *testing.T) {
 	root := t.TempDir()
 	logDir := t.TempDir()
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +202,7 @@ func TestRuntimeGCDryRunRealCleanupAndActiveLifecycle(t *testing.T) {
 func TestRuntimeGCOrphanReviewWorktreePruneFailurePreservesReclaimedBytes(t *testing.T) {
 	root := t.TempDir()
 	logDir := t.TempDir()
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

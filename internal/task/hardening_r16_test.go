@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -50,7 +51,7 @@ func TestAcquireImplicitLifecycle_NoDataRaceWithRunningBGTask_R16(t *testing.T) 
 		t.Fatalf("write devcontainer.json: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, []string{proj})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{proj}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

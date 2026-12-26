@@ -24,11 +24,12 @@ func TestTasksUIKill_CookieAuthCannotSkipCSRFWithForgedBearerHeader(t *testing.T
 		Provider:  "builtin",
 		PublicURL: "https://mcp.example.com",
 		Builtin: config.BuiltinOAuthConfig{
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"dev-1": {Role: "developer"},
+				"dev-1": makeTestClientCfg(testClientPolicy{Role: "developer"}),
 			},
 		},
 	}
@@ -49,7 +50,7 @@ func TestTasksUIKill_CookieAuthCannotSkipCSRFWithForgedBearerHeader(t *testing.T
 	deps.Auth = builtinOAuth
 	deps.OAuthServer = builtinOAuth
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -84,7 +85,7 @@ func TestTasksUITail_DistinguishesNotFoundFromInternalError(t *testing.T) {
 	deps.Config.Server.TasksPath = "/tasks"
 	deps.Config.Auth.LocalDevBypass = true
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

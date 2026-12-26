@@ -5,13 +5,14 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
 
 func TestResolveOrCloneReviewRepoRejectsForbiddenProjectEvenWithRepoURL(t *testing.T) {
 	wsRoot := t.TempDir()
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/allowed"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/allowed"}))
 	if err != nil {
 		t.Fatal(err)
 	}

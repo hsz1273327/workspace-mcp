@@ -31,10 +31,14 @@ func TestTasksUI_BothModeBuiltinOAuthAcceptsCloudflareAccessCookie(t *testing.T)
 	deps.Config.Server.TasksPath = "/tasks"
 	deps.Config.Auth.LocalDevBypass = false
 	deps.Config.Auth.Mode = "both"
+	deps.Config.Auth.CloudflareAccess.TeamDomain = "https://example.cloudflareaccess.com"
+	deps.Config.Auth.CloudflareAccess.Audience = "aud-test"
 	deps.Config.Auth.OAuth = config.OAuthConfig{
 		Provider:  "builtin",
 		PublicURL: "https://mcp.example.com",
 		Builtin: config.BuiltinOAuthConfig{
+			ClientID:            "default-client",
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
@@ -55,7 +59,7 @@ func TestTasksUI_BothModeBuiltinOAuthAcceptsCloudflareAccessCookie(t *testing.T)
 	deps.OAuthServer = builtinOAuth
 	deps.Auth = &round24CFStubMiddleware{acceptCookie: "valid-cf-jwt"}
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

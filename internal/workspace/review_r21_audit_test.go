@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -29,7 +30,7 @@ func setupWorkspaceSwapFixture(t *testing.T) (*Service, string, string, string) 
 	if err := os.WriteFile(filepath.Join(subDir, "ok.txt"), []byte("safe content\n"), 0o644); err != nil {
 		t.Fatalf("write ok.txt: %v", err)
 	}
-	guard, err := security.NewPathGuard(root, nil)
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -111,7 +112,7 @@ func TestGitStatus_RejectsSymlinkSwapTOCTOU_R21(t *testing.T) {
 		repoDir := filepath.Join(root, "github.com", "org", "repo")
 		initGitRepoForTest(t, repoDir, "inside.txt")
 
-		guard, err := security.NewPathGuard(root, nil)
+		guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 		if err != nil {
 			t.Fatalf("NewPathGuard: %v", err)
 		}
@@ -132,7 +133,7 @@ func TestGitStatus_RejectsSymlinkSwapTOCTOU_R21(t *testing.T) {
 		repoDir := filepath.Join(root, "github.com", "org", "repo")
 		initGitRepoForTest(t, repoDir, "inside.txt")
 
-		guard, err := security.NewPathGuard(root, nil)
+		guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
 		if err != nil {
 			t.Fatalf("NewPathGuard: %v", err)
 		}

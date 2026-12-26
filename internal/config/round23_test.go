@@ -17,10 +17,10 @@ func TestValidateServerEndpointPaths_RejectsServeMuxWildcardBraces(t *testing.T)
 			c.Server.TasksPath = "/tasks/{id}"
 		}},
 		{"review_http_path_wildcard", func(c *Config) {
-			c.Subagent.Enabled = true
-			c.Subagent.ReviewHTTP.Enabled = true
-			c.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_HTTP_TOKEN"
-			c.Subagent.ReviewHTTP.Path = "/v1/{review}"
+			c.Sideload.Subagent.Enabled = true
+			c.Sideload.Subagent.ReviewHTTP.Enabled = true
+			c.Sideload.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_HTTP_TOKEN"
+			c.Sideload.Subagent.ReviewHTTP.Path = "/v1/{review}"
 		}},
 	}
 	for _, tc := range cases {

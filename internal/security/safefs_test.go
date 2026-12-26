@@ -10,6 +10,8 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"time"
 )
 
@@ -319,14 +321,13 @@ func TestSafeRootConcurrentCloseAndOpenRace(t *testing.T) {
 	}
 }
 
-
 func TestPathGuardOpenFIFONonBlocking(t *testing.T) {
 	dir := t.TempDir()
 	fifoPath := filepath.Join(dir, "guard.fifo")
 	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatalf("mkfifo: %v", err)
 	}
-	guard, err := NewPathGuard(dir, nil)
+	guard, err := NewPathGuard(dir, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

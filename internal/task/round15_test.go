@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -25,7 +26,7 @@ func TestSubagentBridgeCloseUnblocksStalledPartialBody(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/demo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +83,7 @@ func TestSubagentBridgeCloseUnblocksStalledPartialBody(t *testing.T) {
 
 func TestStartExternalBGInvokesCustomCancelOnPostPrepareError(t *testing.T) {
 	wsRoot := t.TempDir()
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatal(err)
 	}

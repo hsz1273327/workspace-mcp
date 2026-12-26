@@ -45,6 +45,7 @@ func TestBuiltinOAuthEndToEndMCPToolCall(t *testing.T) {
 		PublicURL:       "https://mcp.example.com",
 		ScopesSupported: []string{"mcp"},
 		Builtin: config.BuiltinOAuthConfig{
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			ClientID:            "gemini-web",
 			AllowedRedirectURIs: []string{"https://gemini.google.com/callback"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
@@ -70,7 +71,7 @@ func TestBuiltinOAuthEndToEndMCPToolCall(t *testing.T) {
 	deps.Auth = builtinSrv
 	deps.OAuthServer = builtinSrv
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

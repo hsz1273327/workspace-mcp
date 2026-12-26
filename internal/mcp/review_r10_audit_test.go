@@ -39,8 +39,9 @@ func TestTasksLogin_MultiTabPreservesCSRFCookie(t *testing.T) {
 	cfg.Auth.Mode = "oauth"
 	cfg.Auth.OAuth.Provider = "builtin"
 	cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes = []string{"https://oauth-redirect.googleusercontent.com/r/"}
 	cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
-		"dev-client": {Role: security.RoleDeveloper},
+		"dev-client": makeTestClientCfg(testClientPolicy{Role: security.RoleDeveloper}),
 	}
 	cfg.Workspace.Root = wsRoot
 	cfg.Server.TasksUIEnabled = true
@@ -58,7 +59,7 @@ func TestTasksLogin_MultiTabPreservesCSRFCookie(t *testing.T) {
 		t.Fatalf("NewBuiltinOAuthServer: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, nil)
+	guard, err := security.NewPathGuard(wsRoot, config.UnrestrictedAllowlist())
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -68,7 +69,7 @@ func TestTasksLogin_MultiTabPreservesCSRFCookie(t *testing.T) {
 	taskMgr := task.NewManager(guard, router, outProc, task.Limits{})
 	t.Cleanup(taskMgr.Shutdown)
 
-	handler, err := NewHTTPHandler(Dependencies{
+	handler, err := mustNewTestHTTPHandler(t, Dependencies{
 		Version:     "test",
 		Config:      cfg,
 		Auth:        oauthSrv,

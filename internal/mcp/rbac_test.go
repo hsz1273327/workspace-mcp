@@ -50,22 +50,23 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 		PublicURL:       "https://mcp.example.com",
 		ScopesSupported: []string{"mcp"},
 		Builtin: config.BuiltinOAuthConfig{
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"reader-a": {
+				"reader-a": makeTestClientCfg(testClientPolicy{
 					Role:            "reviewer",
 					AllowedProjects: []string{"github.com/org/repo-a"},
-				},
-				"dev-b": {
+				}),
+				"dev-b": makeTestClientCfg(testClientPolicy{
 					Role:            "developer",
 					DeniedTools:     []string{"devcontainer_control"},
 					AllowedProjects: []string{"github.com/org/repo-b"},
-				},
-				"reviewer-open": {
+				}),
+				"reviewer-open": makeTestClientCfg(testClientPolicy{
 					Role: "reviewer",
-				},
+				}),
 			},
 		},
 	}
@@ -102,7 +103,7 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 	deps.Auth = multiAuth
 	deps.OAuthServer = builtinSrv
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -381,26 +382,32 @@ func TestResolveAuthorizerAllowedToolsSharedSpaceWriteGating(t *testing.T) {
 	deps.Config.Auth.LocalDevBypass = false
 	deps.Config.Auth.Mode = "oauth"
 	deps.Config.Auth.OAuth.Provider = "builtin"
+	deps.Config.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	deps.Config.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/cb"}
+	deps.Config.Sideload.Assets.InboxDir = t.TempDir()
 	deps.Config.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{
-		"explicit-without-flag": {
+		"explicit-without-flag": makeTestClientCfg(testClientPolicy{
 			AllowedTools: []string{"shared_assets"},
-		},
-		"explicit-with-flag": {
+		}),
+		"explicit-with-flag": makeTestClientCfg(testClientPolicy{
 			AllowedTools:          []string{"shared_assets"},
 			AllowSharedSpaceWrite: true,
-		},
+		}),
 	}
+	deps = wireTestPlan(t, deps)
 	authz, err := resolveAuthorizer(deps)
 	if err != nil {
 		t.Fatalf("resolveAuthorizer: %v", err)
 	}
-	if authz.AllowSharedSpaceWrite("explicit-without-flag") {
+	ctxWithout := security.WithOAuthClientID(context.Background(), "explicit-without-flag")
+	ctxWith := security.WithOAuthClientID(context.Background(), "explicit-with-flag")
+	if authz.AuthorizeSharedSpaceWrite(ctxWithout) {
 		t.Fatal("expected shared-space write denied without allow_shared_space_write")
 	}
-	if !authz.AllowTool("explicit-without-flag", "shared_assets") {
+	if !authz.AuthorizeTool(ctxWithout, "shared_assets") {
 		t.Fatal("expected ordinary shared_assets entry to remain allowed for action=list")
 	}
-	if !authz.AllowSharedSpaceWrite("explicit-with-flag") {
+	if !authz.AuthorizeSharedSpaceWrite(ctxWith) {
 		t.Fatal("expected shared-space write allowed with allow_shared_space_write=true")
 	}
 }

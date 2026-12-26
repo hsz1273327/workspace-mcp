@@ -73,14 +73,15 @@ func TestToolAuditLoggingStatusesAndRedaction(t *testing.T) {
 		Provider:  "builtin",
 		PublicURL: "https://mcp.example.com",
 		Builtin: config.BuiltinOAuthConfig{
+			AdminPasswordEnv:    "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD",
 			AllowedRedirectURIs: []string{"https://client.example.com/cb"},
 			AccessTokenTTL:      config.Duration{Duration: time.Hour},
 			RefreshTokenTTL:     config.Duration{Duration: 24 * time.Hour},
 			Clients: map[string]config.BuiltinOAuthClientConfig{
-				"reader-a": {
+				"reader-a": makeTestClientCfg(testClientPolicy{
 					Role:            "reviewer",
 					AllowedProjects: []string{"github.com/org/repo-a"},
-				},
+				}),
 			},
 		},
 	}
@@ -103,7 +104,7 @@ func TestToolAuditLoggingStatusesAndRedaction(t *testing.T) {
 	deps.Auth = builtinSrv
 	deps.OAuthServer = builtinSrv
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -261,7 +262,7 @@ func TestToolAuditLoggingWithoutRBAC(t *testing.T) {
 	var logBuf bytes.Buffer
 	deps.Logger = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	handler, err := NewHTTPHandler(deps)
+	handler, err := mustNewTestHTTPHandler(t, deps)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}

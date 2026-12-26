@@ -42,8 +42,8 @@ func TestValidate_RejectsAssetsOverlapWithWorkspaceRoot(t *testing.T) {
 			cfg := Default()
 			cfg.Auth.LocalDevBypass = true
 			cfg.Workspace.Root = wsRoot
-			cfg.Assets.InboxDir = tc.inbox
-			cfg.Assets.OutboxDir = tc.outbox
+			cfg.Sideload.Assets.InboxDir = tc.inbox
+			cfg.Sideload.Assets.OutboxDir = tc.outbox
 			err := cfg.Validate()
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
@@ -54,8 +54,8 @@ func TestValidate_RejectsAssetsOverlapWithWorkspaceRoot(t *testing.T) {
 	cfg := Default()
 	cfg.Auth.LocalDevBypass = true
 	cfg.Workspace.Root = wsRoot
-	cfg.Assets.InboxDir = filepath.Join(base, "inbox")
-	cfg.Assets.OutboxDir = filepath.Join(base, "outbox")
+	cfg.Sideload.Assets.InboxDir = filepath.Join(base, "inbox")
+	cfg.Sideload.Assets.OutboxDir = filepath.Join(base, "outbox")
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("expected non-overlapping sibling asset dirs to pass, got: %v", err)
 	}

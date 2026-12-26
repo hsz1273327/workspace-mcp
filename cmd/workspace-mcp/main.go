@@ -49,11 +49,12 @@ func main() {
 }
 
 func runServer(configPath string) error {
-	cfg, err := config.Load(configPath)
+	plan, err := config.Load(configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
 		return err
 	}
+	cfg := plan.Config()
 
 	logger := newLogger(cfg.Logging.Level)
 	slog.SetDefault(logger)
@@ -91,7 +92,7 @@ func runServer(configPath string) error {
 		return err
 	}
 
-	subagentEng, subErr := subagent.NewEngine(cfg.Subagent, guard.Root(), outputProc)
+	subagentEng, subErr := subagent.NewEngine(cfg.Sideload.Subagent, guard.Root(), outputProc)
 	if subErr != nil {
 		logger.Error("failed to initialize subagent engine", "error", subErr)
 		return subErr
@@ -109,7 +110,7 @@ func runServer(configPath string) error {
 		return err
 	}
 
-	authorizer, err := security.NewClientAuthorizerFromConfig(cfg)
+	authorizer, err := security.NewAuthorizerFromPlan(plan)
 	if err != nil {
 		logger.Error("failed to initialize client RBAC authorizer", "error", err)
 		return err
@@ -117,6 +118,7 @@ func runServer(configPath string) error {
 
 	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
 		Version:     version,
+		Plan:        plan,
 		Config:      cfg,
 		Logger:      logger,
 		Auth:        verifier,
@@ -627,9 +629,15 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 		return nil, fmt.Errorf("connect to preview redis/valkey sidecar: %w", err)
 	}
 
+	//Why: Match Stage A validatePreviewConfig fallback order (preview.public_url ->
+	// auth.oauth.public_url -> auth.public_origin) so auth.public_origin-only deployments
+	// do not pass config validation and then fail preview.NewService at startup.
 	publicBase := strings.TrimSpace(cfg.Preview.PublicURL)
 	if publicBase == "" {
 		publicBase = strings.TrimSpace(cfg.Auth.OAuth.PublicURL)
+	}
+	if publicBase == "" {
+		publicBase = strings.TrimSpace(cfg.Auth.PublicOrigin)
 	}
 
 	svc, err := preview.NewService(preview.Options{

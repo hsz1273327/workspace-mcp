@@ -9,7 +9,7 @@ import (
 )
 
 func TestBuildPiArgs_RejectsSessionIDWithoutSessionDir(t *testing.T) {
-	cfg := config.Default().Subagent
+	cfg := config.Default().Sideload.Subagent
 	cfg.Enabled = true
 	cfg.SessionDir = ""
 	outProc := security.NewOutputProcessor(t.TempDir(), 4096, nil)

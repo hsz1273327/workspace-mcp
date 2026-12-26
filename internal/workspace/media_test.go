@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -71,7 +72,7 @@ func TestReadAudioValidationAndAlias(t *testing.T) {
 		t.Fatalf("truncate oversized: %v", err)
 	}
 
-	guard, err := security.NewPathGuard(root, []string{"github.com/example/demo"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/example/demo"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -124,7 +125,7 @@ func TestValidateMediaBytesAndReadMedia(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "sfx.wav"), wavMagic, 0o600); err != nil {
 		t.Fatalf("write wav: %v", err)
 	}
-	guard, err := security.NewPathGuard(root, []string{"github.com/example/demo"})
+	guard, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/example/demo"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

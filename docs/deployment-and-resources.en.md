@@ -137,9 +137,9 @@ cp config.example.yaml config.yaml
 
 4. **Optional: Attach a Shared Read-Only Assets Inbox (Four Standard Patterns)**:
    - **Conditional tool exposure**:
-     - Without `assets.inbox_dir`: no inbox tools are registered.
-     - With `assets.inbox_dir` set and `assets.sync_url` empty (for NFS/SMB mounts, Syncthing, or local bind mounts): registers `shared_assets` with `list` and `import` actions enabled (`sync` disabled).
-     - With both `assets.inbox_dir` and `assets.sync_url` set (for `rclone-sync` sidecar remotes): registers `shared_assets` with `list`, `import`, and `sync` (`target="inbox"`) enabled.
+     - Without `sideload.assets.inbox_dir` or `sideload.assets.outbox_dir`: no shared assets tools are registered.
+     - With `sideload.assets.inbox_dir` set and `sideload.assets.sync_url` empty (for NFS/SMB mounts, Syncthing, or local bind mounts): registers `shared_assets` with `list` and `import` actions enabled (`sync` disabled).
+     - With both `sideload.assets.inbox_dir` and `sideload.assets.sync_url` set (for `rclone-sync` sidecar remotes): registers `shared_assets` with `list`, `import`, and `sync` (`target="inbox"`) enabled.
    - **Read-only boundary**: `workspace-mcp` mounts the inbox read-only (`:ro`) and never holds cloud OAuth/S3 credentials directly.
    - **Four patterns at a glance**:
 
@@ -154,14 +154,14 @@ cp config.example.yaml config.yaml
      1. Prepare credentials via one of three options: `rclone.conf` in `WORKSPACE_MCP_RCLONE_CONFIG_DIR`, `RCLONE_CONFIG_S3INBOX_*` env vars, or `RCLONE_CONFIG_WEBDAVINBOX_*` env vars (with `PASS` obscured via `rclone obscure <password>`).
      2. Set a strong `WORKSPACE_MCP_ASSETS_SYNC_PASSWORD` in `.env` (required when `--profile assets-sync` is enabled).
      3. Uncomment `- workspace_mcp_inbox:/assets-inbox:ro` under `workspace-mcp.volumes` in `docker-compose.example.yml`.
-     4. Enable the `assets` block in `config.yaml` (with `"_async": true` recommended in `sync_payload` for large media files, polling via `shared_assets(action="sync", job_id=...)` until `finished: true` before `shared_assets(action="list")` and `shared_assets(action="import")`).
+     4. Enable the `sideload.assets` block in `config.yaml` (with `"_async": true` recommended in `sync_payload` for large media files, polling via `shared_assets(action="sync", job_id=...)` until `finished: true` before `shared_assets(action="list")` and `shared_assets(action="import")`).
      5. Start with `docker compose -f docker-compose.example.yml --profile assets-sync up -d`.
    - **Pattern 4 (NFS / SMB volume or Syncthing mount, no sidecar)**:
      1. Configure an `nfs`/`cifs` volume or `:ro` bind mount for `/assets-inbox` in `docker-compose.example.yml`.
-     2. Set `assets.inbox_dir: "/assets-inbox"` and `assets.sync_url: ""` in `config.yaml`.
+     2. Set `sideload.assets.inbox_dir: "/assets-inbox"` and `sideload.assets.sync_url: ""` in `config.yaml`.
    - **Optional: Controlled Shared Outbox (`outbox_dir`, cross-repo artifact handoff + optional cloud push)**:
-     - **Physical separation + unified read view**: Keep `assets.inbox_dir` mounted read-only (`:ro`) and mount a separate writable volume `workspace_mcp_outbox:/assets-outbox:rw` for `shared_assets(action="export")`. When `assets.outbox_dir` is configured, `shared_assets(action="list")` merges the inbox with the virtual `outbox/<path>` namespace and `shared_assets(action="import")` reads `outbox/<path>` directly, enabling zero-round-trip local cross-repo transfers.
-     - **Single `rclone-sync` sidecar (no bidirectional conflicts)**: Mount `workspace_mcp_outbox:/assets-outbox:ro` on the same `rclone-sync` container for reverse uploads. `shared_assets(action="sync", target="outbox")` is only enabled when both `assets.outbox_dir` and `assets.outbox_sync_url` are set (automatically inheriting `sync_*` auth and `status_url` when omitted).
+     - **Physical separation + unified read view**: Keep `sideload.assets.inbox_dir` mounted read-only (`:ro`) and mount a separate writable volume `workspace_mcp_outbox:/assets-outbox:rw` for `shared_assets(action="export")`. When `sideload.assets.outbox_dir` is configured, `shared_assets(action="list")` merges the inbox with the virtual `outbox/<path>` namespace and `shared_assets(action="import")` reads `outbox/<path>` directly, enabling zero-round-trip local cross-repo transfers.
+     - **Single `rclone-sync` sidecar (no bidirectional conflicts)**: Mount `workspace_mcp_outbox:/assets-outbox:ro` on the same `rclone-sync` container for reverse uploads. `shared_assets(action="sync", target="outbox")` is only enabled when both `sideload.assets.outbox_dir` and `sideload.assets.outbox_sync_url` are set (automatically inheriting `sync_*` auth and `status_url` when omitted).
      - **Default-deny per-client RBAC**: Under `auth.oauth.builtin.clients`, `shared_assets(action="export")` and `shared_assets(action="sync", target="outbox")` are **denied by default** for all clients (including `role: "developer"`) unless `allow_shared_space_write: true` is configured; `role: "reviewer"` + `allow_shared_space_write: true` is rejected at startup and `denied_tools` always wins.
 
 ### 4.3 Start the Service
@@ -246,7 +246,7 @@ auth:
       #       - "https://chatgpt.com/connector_platform_oauth_redirect/"
       #     role: "reviewer"               # Read-only reviewer (multiple allowed); filtered in tools/list and enforced fail-closed in tools/call
       #     denied_tools: ["shared_assets"]   # Explicit deny always takes precedence
-      #     allowed_projects:              # Intersected with global workspace.allowed_projects
+      #     allowed_projects:              # Intersected with global workspace.allowed_projects (omitted = unrestricted; explicit [] = deny all)
       #       - "github.com/your-org/public-repo"
       access_token_ttl: "1h"
       refresh_token_ttl: "720h"
@@ -280,12 +280,13 @@ auth:
 
 #### Mode 3 (Optional Third-Party Service): Cloudflare Access (`auth.mode: "cloudflare_access"` or `"both"`)
 
-Validates `Cf-Access-Jwt-Assertion` for CLI/IDE clients sending service token headers (`CF-Access-Client-Id` / `CF-Access-Client-Secret`), or supports both OAuth and Cloudflare Access when `mode: "both"`.
+Validates `Cf-Access-Jwt-Assertion` for CLI/IDE clients sending service token headers (`CF-Access-Client-Id` / `CF-Access-Client-Secret`), or supports both OAuth and Cloudflare Access when `mode: "both"` (which also requires configuring `auth.oauth`).
 
 ```yaml
 auth:
   local_dev_bypass: false
   mode: "cloudflare_access"
+  public_origin: "https://mcp.example.com"
   cloudflare_access:
     team_domain: "https://<your-team>.cloudflareaccess.com"
     audience: "<your-cf-access-aud-tag>"
@@ -342,19 +343,19 @@ When `preview.redis_url` is empty, `create_preview_link` is not registered. To e
 3. Call `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` to pull artifacts from a workspace or DevContainer `/tmp` path without modifying `.devcontainer/devcontainer.json`.
 ### Pluggable Sideloaded Subagent (`pi`: `review_code`, `dispatch_subagent`, and Optional `POST /v1/review`)
 
-`workspace-mcp` can sideload the [`pi`](https://github.com/earendil-works/pi) coding/review agent without bundling it into the default image (disabled by default; when `subagent.enabled: false`, neither tool is registered and no extra resources are used):
+`workspace-mcp` can sideload the [`pi`](https://github.com/earendil-works/pi) coding/review agent without bundling it into the default image (disabled by default; when `sideload.subagent.enabled: false`, neither tool is registered and no extra resources are used):
 
-- **Execution modes (`subagent.runtime`)**:
-  - `runtime: "docker"` (recommended for Compose): `workspace-mcp` lazily launches hardened containers inside the existing `dind` sidecar (ephemeral `--read-only` single-repo containers for `review`, per-repo isolated containers for `dispatch` named via `subagent.container.name_prefix`).
+- **Execution modes (`sideload.subagent.runtime`)**:
+  - `runtime: "docker"` (recommended for Compose): `workspace-mcp` lazily launches hardened containers inside the existing `dind` sidecar (ephemeral `--read-only` single-repo containers for `review`, per-repo isolated containers for `dispatch` named via `sideload.subagent.container.name_prefix`).
   - `runtime: "direct"` (native host): invokes a host-installed `pi` binary (`binary: "pi"`). On Linux hosts, both direct `review` and `dispatch` enforce fail-closed Linux Landlock confinement (read-only repo for `review`, repo or role-scoped writable paths for `dispatch`, plus an isolated temporary `HOME`). On non-Linux hosts Landlock is unavailable and the process still holds configured LLM API keys, so `runtime: "docker"` remains recommended for production or multi-client deployments.
 - **Credentials & RBAC boundaries**:
-  - Only the configured LLM API keys (`subagent.api_key_envs`, e.g. `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`) are injected into the subagent, while control-plane forge tokens (`GH_TOKEN`/`GITEA_TOKEN`) are stripped; prompts are delivered over `stdin` rather than argv.
+  - Only the configured LLM API keys (`sideload.subagent.api_key_envs`, e.g. `["WORKSPACE_MCP_SUBAGENT_API_KEY"]`) are injected into the subagent, while control-plane forge tokens (`GH_TOKEN`/`GITEA_TOKEN`) are stripped; prompts are delivered over `stdin` rather than argv.
   - Under multi-client RBAC, both `review_code` and `dispatch_subagent` are **default-deny**: opt in per client via `allow_subagent_review: true` (read-only) and `allow_subagent_dispatch: true` (write-capable; counts toward the single-writer limit and rejected on `reviewer`).
 - **Code review (pure-async MCP `review_code` & synchronous optional HTTP `POST /v1/review`)**:
   - Supports `mode: "diff"` (default), `mode: "full"` (full-repo or `paths` subtree audit), `mode: "security"` (exploitable security audit suppressing non-security style Nits), and `mode: "arch"` (architecture and trade-off review; `security`/`arch` use diff scope when `base_ref` is set and repo/paths inventory otherwise), plus optional `exclude_paths` (applied to both git inventory/diff collection and prompt suppression), `exclude_categories`, `min_severity` (`nit`/`medium`/`blocker`), and `serial_modules` (deterministic module-directory serial sharding for `full`/`diff`/`security`/`arch` with per-shard `timeout_sec` and one aggregated report/notification), inside isolated detached git worktrees under `<workspace.root>/.workspace-mcp-review/` (auto-cloning allowlisted repos for cold CI runs and cleaning up afterward).
   - `config.example.yaml` includes pre-filled `review_prompt` and `full_review_prompt` defaults for customizing `diff`/`full` modes (inline or via `review_prompt_file` / `full_review_prompt_file`); `security` and `arch` modes use dedicated built-in prompt templates and are not overridden by `review_prompt`/`full_review_prompt`.
-  - `diff` mode injects `--name-status`/`--stat` summaries plus a bounded unified diff patch (`subagent.review_max_diff_bytes`, default `65536` = 64 KiB, `0` uses the default, max `524288` = 512 KiB; overridable via `WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES`), truncating cleanly while directing the reviewer to `read`/`grep` remaining files.
-  - For GitHub/Gitea Actions CI, optionally enable `subagent.review_http.enabled: true` with an independent `subagent.review_http.bearer_token_env` (e.g. `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`) to expose **only** `POST /v1/review` (task dispatch is never exposed over HTTP).
+  - `diff` mode injects `--name-status`/`--stat` summaries plus a bounded unified diff patch (`sideload.subagent.review_max_diff_bytes`, default `65536` = 64 KiB, `0` uses the default, max `524288` = 512 KiB; overridable via `WORKSPACE_MCP_SUBAGENT_REVIEW_MAX_DIFF_BYTES`), truncating cleanly while directing the reviewer to `read`/`grep` remaining files.
+  - For GitHub/Gitea Actions CI, optionally enable `sideload.subagent.review_http.enabled: true` with an independent `sideload.subagent.review_http.bearer_token_env` (e.g. `WORKSPACE_MCP_REVIEW_HTTP_TOKEN`) to expose **only** `POST /v1/review` (task dispatch is never exposed over HTTP).
 - **Pure-async task dispatch (`dispatch_subagent`)**:
   - Always runs asynchronously and returns `task_id` immediately without blocking the caller session; supports optional `title` and `session_id` resume.
   - On completion, `workspace-mcp` parses `pi --mode json` into a structured summary (`Session ID`, `Stop Reason`, `Tool Calls`, `Final Output`, `Error`) appended to `bg_task(action="wait")` and delivered to all enabled notification channels via `MultiNotifier`: SMTP email (for automatic Gemini email-trigger wake-up), optional HTTP Webhook (`notifications.webhook`, with optional Bearer auth and HMAC-SHA256 `X-Workspace-MCP-Signature-256` signature for IM/mobile push or downstream automation), with configurable kind/duration filtering (`notifications.always_notify_kinds` defaulting to `["review", "subagent", "clone", "git", "devcontainer"]`, `notifications.min_bg_duration` defaulting to `30s` for short-lived `bg`/`shell` tasks, and per-task `start_bg(notify=true|false)` overrides), and the built-in `/tasks` async status dashboard (`server.tasks_ui_enabled: true`, `client_id` + admin password login, browser desktop alerts, and configurable `execution.bg_task_retention` defaulting to `48h`).
@@ -403,7 +404,7 @@ For production or multi-project self-hosted deployments, you can further tighten
    - Uncomment and size `mem_limit`, `cpus`, and `pids_limit` on the `dind` service (for example `4g` / `4.0` / `1024`) to cap total memory and process counts across all nested Dev Containers and subagent runs.
 3. **Auth & Endpoint Hardening Defaults**:
    - `auth.oauth.builtin.signing_secret_env`, when set, must be at least **32 bytes** (256 bits) or startup fails fast; weak/short (`< 12` chars) or placeholder admin passwords emit a startup warning log.
-   - Optional `POST /v1/review` enforces per-IP `subagent.review_http.rate_limit_per_min` (default `10`, returning `429 Too Many Requests`) **before** Bearer token authentication to throttle unauthenticated brute-force probes, alongside configurable `subagent.review_http.max_concurrent` (default `2`, returning `503 Service Unavailable`).
+   - Optional `POST /v1/review` enforces per-IP `sideload.subagent.review_http.rate_limit_per_min` (default `10`, returning `429 Too Many Requests`) **before** Bearer token authentication to throttle unauthenticated brute-force probes, alongside configurable `sideload.subagent.review_http.max_concurrent` (default `2`, returning `503 Service Unavailable`).
 4. **Landlock Signal/Network Isolation & Bare-Metal `yama.ptrace_scope`**:
    - On Linux >= 6.12 (Landlock ABI >= 6), the control-plane `DirectExecutor` sandbox automatically enables `LANDLOCK_SCOPE_SIGNAL` and `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` to prevent sandboxed child processes from signaling PID 1 (`workspace-mcp`) or connecting to abstract Unix sockets.
    - If control-plane direct commands do not require outbound network access, set `execution.sandbox.block_tcp: true` (or `WORKSPACE_MCP_SANDBOX_BLOCK_TCP=true`) on Linux >= 6.7 (Landlock ABI >= 4) to block all outbound TCP `connect()` calls from sandboxed processes and prevent SSRF against internal sidecars (`rclone`, `valkey`, `dind`).

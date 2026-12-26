@@ -21,6 +21,7 @@ func TestTasksUIAPIOutputStripsTerminalEscapes(t *testing.T) {
 	}
 
 	h := &tasksUIHandler{
+		authz:    newTestAuthorizer(t, nil, nil),
 		basePath: "/tasks",
 	}
 	req := httptest.NewRequest(http.MethodGet, "http://localhost/tasks/api/bg-r28", nil)

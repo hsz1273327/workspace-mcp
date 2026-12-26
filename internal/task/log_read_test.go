@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	taskrt "github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -512,7 +513,7 @@ func TestRunBashTruncatedLogIDE2EReadLog(t *testing.T) {
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
 	}
-	pv, err := security.NewPathGuard(root, []string{"github.com/example/repo"})
+	pv, err := security.NewPathGuard(root, config.AllowlistFromSlice([]string{"github.com/example/repo"}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

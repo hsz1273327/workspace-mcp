@@ -45,17 +45,14 @@ func waitForActiveRepo(t *testing.T, check func() bool, timeout time.Duration) {
 func TestR6NonIsolatedReviewCodeRetainsWriteLockUntilCompletion(t *testing.T) {
 	deps, wsRoot := setupReviewTestDeps(t, false)
 	releaseFile := filepath.Join(wsRoot, "github.com", "acme", "demo", ".review_release")
-	writeBlockingMockPi(t, deps.Config.Subagent.Binary, releaseFile)
+	writeBlockingMockPi(t, deps.Config.Sideload.Subagent.Binary, releaseFile)
 
-	authz, err := security.NewClientAuthorizer(map[string]security.ClientPolicy{
+	authz := newTestAuthorizer(t, deps.Config, map[string]testClientPolicy{
 		"rev-allowed": {Role: security.RoleReviewer, AllowSubagentReview: true, AllowedProjects: []string{"github.com/acme/demo"}},
 	})
-	if err != nil {
-		t.Fatalf("NewClientAuthorizer: %v", err)
-	}
 	deps.Authorizer = authz
 
-	srv, err := NewServer(deps)
+	srv, err := mustNewTestServer(t, deps)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -131,7 +128,7 @@ func TestR6NonIsolatedReviewCodeRetainsWriteLockUntilCompletion(t *testing.T) {
 func TestR6NonIsolatedReviewHTTPRetainsWriteLock(t *testing.T) {
 	deps, wsRoot := setupReviewTestDeps(t, true)
 	releaseFile := filepath.Join(wsRoot, "github.com", "acme", "demo", ".http_review_release")
-	writeBlockingMockPi(t, deps.Config.Subagent.Binary, releaseFile)
+	writeBlockingMockPi(t, deps.Config.Sideload.Subagent.Binary, releaseFile)
 
 	h, err := NewReviewHTTPHandler(deps)
 	if err != nil {

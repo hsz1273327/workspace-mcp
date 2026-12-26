@@ -208,7 +208,6 @@ func TestEngineRunTimeoutKillsEnvScrubbedSamePGIDChild(t *testing.T) {
 	t.Fatalf("env-scrubbed same-PGID child %d survived Engine.Run timeout", childPID)
 }
 
-
 func TestEngineRunLeaderExitKillsEnvScrubbedSamePGIDChild(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix process group test")

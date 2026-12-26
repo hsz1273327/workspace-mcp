@@ -12,9 +12,9 @@ func TestLoadExampleYAMLWithEnvOverrides(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS", "https://gemini.google.com/callback")
 
 	examplePath := filepath.Join("..", "..", "config.example.yaml")
-	cfg, err := Load(examplePath)
+	cfg, err := loadConfigForTest(examplePath)
 	if err != nil {
-		t.Fatalf("Load(config.example.yaml) failed: %v", err)
+		t.Fatalf("loadConfigForTest(config.example.yaml) failed: %v", err)
 	}
 
 	if cfg.Server.ListenAddr != "127.0.0.1:8080" {
@@ -176,14 +176,14 @@ func TestLoadJSONConfig(t *testing.T) {
 		t.Fatalf("write json config: %v", err)
 	}
 
-	cfg, err := Load(path)
+	cfg, err := loadConfigForTest(path)
 	if err != nil {
-		t.Fatalf("Load(json) failed: %v", err)
+		t.Fatalf("loadConfigForTest(json) failed: %v", err)
 	}
 	if cfg.Server.ListenAddr != "localhost:8081" {
 		t.Errorf("unexpected listen_addr: %q", cfg.Server.ListenAddr)
 	}
-	if len(cfg.Workspace.AllowedProjects) != 2 {
+	if len(cfg.Workspace.AllowedProjects.Items()) != 2 {
 		t.Errorf("expected 2 allowed projects, got %v", cfg.Workspace.AllowedProjects)
 	}
 }
@@ -269,7 +269,7 @@ func TestAllowedHostsAndOAuthConfigValidation(t *testing.T) {
 		t.Setenv("WORKSPACE_MCP_OAUTH_AUDIENCE", "aud-123")
 		t.Setenv("WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS", "me@example.com")
 
-		cfg, err := Load("")
+		cfg, err := loadConfigForTest("")
 		if err != nil {
 			t.Fatalf("expected env-configured oauth config to load, got: %v", err)
 		}
@@ -313,7 +313,7 @@ func TestHostAliasesAndSyncTimeoutDefault(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
 	t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
 	t.Setenv("WORKSPACE_MCP_HOST_ALIASES", "corp=git.corp.example.com,gitea=gitea.local:3000")
-	loaded, err := Load("")
+	loaded, err := loadConfigForTest("")
 	if err != nil {
 		t.Fatalf("Load with WORKSPACE_MCP_HOST_ALIASES failed: %v", err)
 	}
@@ -340,7 +340,7 @@ func TestAllowedCloneHostsConfigValidationAndEnvOverride(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_WORKSPACE_ROOT", "/workspaces")
 	t.Setenv("WORKSPACE_MCP_LOCAL_DEV_BYPASS", "true")
 	t.Setenv("WORKSPACE_MCP_ALLOWED_CLONE_HOSTS", "git.corp.example.com,gitea.internal:3000")
-	loaded, err := Load("")
+	loaded, err := loadConfigForTest("")
 	if err != nil {
 		t.Fatalf("Load with WORKSPACE_MCP_ALLOWED_CLONE_HOSTS failed: %v", err)
 	}
@@ -431,7 +431,7 @@ credentials:
 	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	cfg, err := Load(cfgPath)
+	cfg, err := loadConfigForTest(cfgPath)
 	if err != nil {
 		t.Fatalf("Load valid per-host git credentials failed: %v", err)
 	}
@@ -573,9 +573,9 @@ execution:
 	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
 		t.Fatalf("write yaml: %v", err)
 	}
-	cfg, err := Load(cfgPath)
+	cfg, err := loadConfigForTest(cfgPath)
 	if err != nil {
-		t.Fatalf("Load() failed: %v", err)
+		t.Fatalf("loadConfigForTest() failed: %v", err)
 	}
 	if cfg.Execution.Sandbox.Mode != "auto" {
 		t.Fatalf("expected execution.sandbox.mode=auto, got %q", cfg.Execution.Sandbox.Mode)
@@ -593,8 +593,8 @@ execution:
 
 func TestTrustedProxiesAndSubagentContainerConfig(t *testing.T) {
 	cfg := Default()
-	if cfg.Subagent.Container.PidsLimit != 256 || cfg.Subagent.Container.Memory != "2g" || cfg.Subagent.Container.CPUs != "2.0" {
-		t.Fatalf("unexpected default subagent.container limits: %+v", cfg.Subagent.Container)
+	if cfg.Sideload.Subagent.Container.PidsLimit != 256 || cfg.Sideload.Subagent.Container.Memory != "2g" || cfg.Sideload.Subagent.Container.CPUs != "2.0" {
+		t.Fatalf("unexpected default subagent.container limits: %+v", cfg.Sideload.Subagent.Container)
 	}
 
 	t.Setenv("WORKSPACE_MCP_TRUSTED_PROXIES", "127.0.0.1,172.16.0.0/12")
@@ -621,26 +621,26 @@ func TestTrustedProxiesAndSubagentContainerConfig(t *testing.T) {
 
 func TestSubagentReviewHTTPLimitsConfig(t *testing.T) {
 	cfg := Default()
-	if cfg.Subagent.ReviewHTTP.MaxConcurrent != 2 || cfg.Subagent.ReviewHTTP.RateLimitPerMin != 10 {
-		t.Fatalf("unexpected default review_http limits: %+v", cfg.Subagent.ReviewHTTP)
+	if cfg.Sideload.Subagent.ReviewHTTP.MaxConcurrent != 2 || cfg.Sideload.Subagent.ReviewHTTP.RateLimitPerMin != 10 {
+		t.Fatalf("unexpected default review_http limits: %+v", cfg.Sideload.Subagent.ReviewHTTP)
 	}
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_MAX_CONCURRENT", "4")
 	t.Setenv("WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_RATE_LIMIT_PER_MIN", "20")
 	if err := applyEnvOverrides(cfg); err != nil {
 		t.Fatalf("applyEnvOverrides: %v", err)
 	}
-	if cfg.Subagent.ReviewHTTP.MaxConcurrent != 4 || cfg.Subagent.ReviewHTTP.RateLimitPerMin != 20 {
-		t.Fatalf("unexpected env-overridden review_http limits: %+v", cfg.Subagent.ReviewHTTP)
+	if cfg.Sideload.Subagent.ReviewHTTP.MaxConcurrent != 4 || cfg.Sideload.Subagent.ReviewHTTP.RateLimitPerMin != 20 {
+		t.Fatalf("unexpected env-overridden review_http limits: %+v", cfg.Sideload.Subagent.ReviewHTTP)
 	}
 
 	cfg.Workspace.Root = t.TempDir()
 	cfg.Auth.LocalDevBypass = true
 	cfg.Server.ListenAddr = "127.0.0.1:8080"
-	cfg.Subagent.Enabled = true
-	cfg.Subagent.Runtime = "direct"
-	cfg.Subagent.ReviewHTTP.Enabled = true
-	cfg.Subagent.ReviewHTTP.BearerTokenEnv = "TEST_REVIEW_TOKEN"
-	cfg.Subagent.ReviewHTTP.MaxConcurrent = -1
+	cfg.Sideload.Subagent.Enabled = true
+	cfg.Sideload.Subagent.Runtime = "direct"
+	cfg.Sideload.Subagent.ReviewHTTP.Enabled = true
+	cfg.Sideload.Subagent.ReviewHTTP.BearerTokenEnv = "TEST_REVIEW_TOKEN"
+	cfg.Sideload.Subagent.ReviewHTTP.MaxConcurrent = -1
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected negative review_http.max_concurrent to fail validation")
 	}
@@ -775,9 +775,9 @@ func TestConfigSecretEnvNames(t *testing.T) {
 	}
 	cfg.Notifications.Email.PasswordEnv = "SMTP_PASS"
 	cfg.Notifications.Webhook.SecretEnv = "WEBHOOK_HMAC"
-	cfg.Subagent.APIKeyEnvs = []string{"MY_LLM_AUTH", "GITEA_PAT"}
-	cfg.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_CI_BEARER"
-	cfg.Assets.SyncBasicAuthPassEnv = "RCLONE_PASS"
+	cfg.Sideload.Subagent.APIKeyEnvs = []string{"MY_LLM_AUTH", "GITEA_PAT"}
+	cfg.Sideload.Subagent.ReviewHTTP.BearerTokenEnv = "REVIEW_CI_BEARER"
+	cfg.Sideload.Assets.SyncBasicAuthPassEnv = "RCLONE_PASS"
 
 	names := cfg.SecretEnvNames()
 	want := []string{"GH_PAT_CUSTOM", "GITEA_PAT", "SMTP_PASS", "WEBHOOK_HMAC", "MY_LLM_AUTH", "REVIEW_CI_BEARER", "RCLONE_PASS"}
@@ -799,7 +799,7 @@ func TestLoadRejectsUnknownFieldsAndTabIndent(t *testing.T) {
 	if err := os.WriteFile(yamlTypo, []byte("workspace:\n  allowed_project:\n    - github.com/acme/repo\n"), 0o600); err != nil {
 		t.Fatalf("write typo.yaml: %v", err)
 	}
-	if _, err := Load(yamlTypo); err == nil {
+	if _, err := loadConfigForTest(yamlTypo); err == nil {
 		t.Fatalf("expected Load to reject unknown YAML field allowed_project")
 	}
 
@@ -807,7 +807,7 @@ func TestLoadRejectsUnknownFieldsAndTabIndent(t *testing.T) {
 	if err := os.WriteFile(jsonTypo, []byte(`{"workspace":{"allowed_project":["github.com/acme/repo"]}}`), 0o600); err != nil {
 		t.Fatalf("write typo.json: %v", err)
 	}
-	if _, err := Load(jsonTypo); err == nil {
+	if _, err := loadConfigForTest(jsonTypo); err == nil {
 		t.Fatalf("expected Load to reject unknown JSON field allowed_project")
 	}
 
@@ -815,7 +815,7 @@ func TestLoadRejectsUnknownFieldsAndTabIndent(t *testing.T) {
 	if err := os.WriteFile(yamlTab, []byte("workspace:\n\tallowed_projects:\n\t  - github.com/acme/repo\n"), 0o600); err != nil {
 		t.Fatalf("write tab.yaml: %v", err)
 	}
-	if _, err := Load(yamlTab); err == nil {
+	if _, err := loadConfigForTest(yamlTab); err == nil {
 		t.Fatalf("expected Load to reject tab-indented YAML")
 	}
 }
@@ -880,9 +880,9 @@ func TestSubagentDirectBinaryRejectsRelativePath(t *testing.T) {
 		cfg := Default()
 		cfg.Workspace.Root = "/workspaces"
 		cfg.Auth.LocalDevBypass = true
-		cfg.Subagent.Enabled = true
-		cfg.Subagent.Runtime = "direct"
-		cfg.Subagent.Binary = bad
+		cfg.Sideload.Subagent.Enabled = true
+		cfg.Sideload.Subagent.Runtime = "direct"
+		cfg.Sideload.Subagent.Binary = bad
 		err := cfg.Validate()
 		if err == nil || !strings.Contains(err.Error(), "must be an absolute path or a bare command name") {
 			t.Fatalf("expected relative subagent.binary %q to fail validation, got: %v", bad, err)
@@ -892,9 +892,9 @@ func TestSubagentDirectBinaryRejectsRelativePath(t *testing.T) {
 		cfg := Default()
 		cfg.Workspace.Root = "/workspaces"
 		cfg.Auth.LocalDevBypass = true
-		cfg.Subagent.Enabled = true
-		cfg.Subagent.Runtime = "direct"
-		cfg.Subagent.Binary = good
+		cfg.Sideload.Subagent.Enabled = true
+		cfg.Sideload.Subagent.Runtime = "direct"
+		cfg.Sideload.Subagent.Binary = good
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("expected subagent.binary %q to pass validation, got: %v", good, err)
 		}

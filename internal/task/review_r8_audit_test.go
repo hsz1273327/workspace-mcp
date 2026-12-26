@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	wsruntime "github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -20,7 +21,7 @@ func TestR8LaunchBGTaskRejectsPrePlantedSymlinkAndPreservesDir(t *testing.T) {
 	logDir := t.TempDir()
 
 	proj := "github.com/org/repo"
-	guard, err := security.NewPathGuard(wsRoot, []string{proj})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{proj}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

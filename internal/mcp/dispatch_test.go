@@ -66,16 +66,16 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 	cfg := config.Default()
 	cfg.Auth.LocalDevBypass = true
 	cfg.Workspace.Root = wsRoot
-	cfg.Workspace.AllowedProjects = []string{"github.com/acme/demo"}
-	cfg.Subagent.Enabled = true
-	cfg.Subagent.Runtime = "direct"
-	cfg.Subagent.Binary = mockPi
-	cfg.Subagent.APIKeyEnvs = []string{"TEST_DISP_API_KEY_86"}
-	cfg.Subagent.SessionDir = filepath.Join(wsRoot, ".pi-sessions")
-	cfg.Subagent.ReviewEnabled = true
-	cfg.Subagent.DispatchEnabled = true
-	cfg.Subagent.DefaultTimeout = config.Duration{Duration: 15 * time.Second}
-	cfg.Subagent.MaxTimeout = config.Duration{Duration: 30 * time.Second}
+	cfg.Workspace.AllowedProjects = config.AllowlistFromSlice([]string{"github.com/acme/demo"})
+	cfg.Sideload.Subagent.Enabled = true
+	cfg.Sideload.Subagent.Runtime = "direct"
+	cfg.Sideload.Subagent.Binary = mockPi
+	cfg.Sideload.Subagent.APIKeyEnvs = []string{"TEST_DISP_API_KEY_86"}
+	cfg.Sideload.Subagent.SessionDir = t.TempDir()
+	cfg.Sideload.Subagent.ReviewEnabled = true
+	cfg.Sideload.Subagent.DispatchEnabled = true
+	cfg.Sideload.Subagent.DefaultTimeout = config.Duration{Duration: 15 * time.Second}
+	cfg.Sideload.Subagent.MaxTimeout = config.Duration{Duration: 30 * time.Second}
 
 	guard, err := security.NewPathGuard(wsRoot, cfg.Workspace.AllowedProjects)
 	if err != nil {
@@ -97,12 +97,12 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 	notifier := newCaptureNotifier()
 	taskMgr.SetNotifier(notifier)
 
-	subEng, err := subagent.NewEngine(cfg.Subagent, wsRoot, outProc)
+	subEng, err := subagent.NewEngine(cfg.Sideload.Subagent, wsRoot, outProc)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
 
-	authz, err := security.NewClientAuthorizer(map[string]security.ClientPolicy{
+	authz := newTestAuthorizer(t, cfg, map[string]testClientPolicy{
 		"dev-writer": {
 			Role:                  security.RoleDeveloper,
 			AllowSubagentDispatch: true,
@@ -113,15 +113,12 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
 			AllowSubagentReview: true,
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewClientAuthorizer: %v", err)
-	}
 
 	verifier, err := security.NewCFJWTVerifier(security.AuthOptions{LocalDevBypass: true})
 	if err != nil {
 		t.Fatalf("NewCFJWTVerifier: %v", err)
 	}
-	srv, err := NewServer(Dependencies{
+	srv, err := mustNewTestServer(t, Dependencies{
 		Version:    "test",
 		Config:     cfg,
 		Auth:       verifier,
@@ -261,7 +258,7 @@ func TestDispatchSubagentRoleExecModeCannotBeOverridden(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard, err := security.NewPathGuard(wsRoot, []string{"github.com/acme/demo"})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{"github.com/acme/demo"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,8 +289,12 @@ func TestDispatchSubagentRoleExecModeCannotBeOverridden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{Subagent: subCfg}
-	srv, err := NewServer(Dependencies{
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Workspace.Root = wsRoot
+	cfg.Sideload.Subagent = subCfg
+	cfg.Sideload.Subagent.Runtime = "direct"
+	srv, err := mustNewTestServer(t, Dependencies{
 		Workspace: workspace.NewService(guard),
 		Tasks:     mgr,
 		Subagent:  eng,

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/base64"
@@ -53,6 +54,11 @@ func tasksDashboardPublicURL(cfg *config.Config) string {
 		return ""
 	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.Auth.OAuth.PublicURL), "/")
+	if base == "" {
+		//Why: Align /tasks dashboard URL derivation with auth.public_origin for non-OAuth
+		// (e.g. Cloudflare Access) deployments that set auth.public_origin instead of oauth.public_url.
+		base = strings.TrimRight(strings.TrimSpace(cfg.Auth.PublicOrigin), "/")
+	}
 	if base == "" {
 		return ""
 	}
@@ -187,6 +193,7 @@ func (h *tasksUIHandler) withAuth(isHTML bool, next func(http.ResponseWriter, *h
 		}
 		if h.useBuiltinLogin {
 			if cid, ok := h.deps.OAuthServer.VerifyDashboardSessionCookie(r); ok {
+				r = r.WithContext(security.WithOAuthClientID(r.Context(), cid))
 				next(w, r, cid, false)
 				return
 			}
@@ -396,7 +403,7 @@ func (h *tasksUIHandler) handleAPIList(w http.ResponseWriter, r *http.Request, c
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if h.authz.Enabled() && clientID != "" && !h.authz.AllowTool(clientID, "bg_task") {
+	if !h.authz.AuthorizeTool(r.Context(), "bg_task") {
 		writeJSONError(w, http.StatusForbidden, "client is not permitted to list background tasks")
 		return
 	}
@@ -404,7 +411,7 @@ func (h *tasksUIHandler) handleAPIList(w http.ResponseWriter, r *http.Request, c
 	all := h.deps.Tasks.ListBG()
 	visible := make([]task.BGTaskInfo, 0, len(all))
 	for _, info := range all {
-		if !taskVisibleToClient(h.authz, clientID, info.Project) {
+		if !taskVisibleToClient(r.Context(), h.authz, info.Project) {
 			continue
 		}
 		visible = append(visible, info)
@@ -427,10 +434,7 @@ func (h *tasksUIHandler) handleAPIList(w http.ResponseWriter, r *http.Request, c
 		return ti.After(tj)
 	})
 
-	canKill := true
-	if h.authz.Enabled() && clientID != "" {
-		canKill = h.authz.AllowTool(clientID, "bg_task") && h.authz.AllowWrite(clientID)
-	}
+	canKill := h.authz.AuthorizeTool(r.Context(), "bg_task") && h.authz.AuthorizeBuiltinWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"tasks":         visible,
@@ -478,12 +482,12 @@ func (h *tasksUIHandler) handleAPITaskKill(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusForbidden, "missing X-Requested-With header")
 		return
 	}
-	if h.authz.Enabled() && clientID != "" && (!h.authz.AllowTool(clientID, "bg_task") || !h.authz.AllowWrite(clientID)) {
+	if !h.authz.AuthorizeTool(r.Context(), "bg_task") || !h.authz.AuthorizeBuiltinWrite(r.Context()) {
 		writeJSONError(w, http.StatusForbidden, "client is not permitted to kill background tasks")
 		return
 	}
 	killed, killErr := h.deps.Tasks.KillBGAuthorized(taskID, func(project string) error {
-		if !taskVisibleToClient(h.authz, clientID, project) {
+		if !taskVisibleToClient(r.Context(), h.authz, project) {
 			return errTasksUIAccessDenied
 		}
 		return nil
@@ -510,7 +514,7 @@ func (h *tasksUIHandler) handleAPITaskOutput(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if h.authz.Enabled() && clientID != "" && !h.authz.AllowTool(clientID, "bg_task") {
+	if !h.authz.AuthorizeTool(r.Context(), "bg_task") {
 		writeJSONError(w, http.StatusForbidden, "client is not permitted to inspect background task output")
 		return
 	}
@@ -518,7 +522,7 @@ func (h *tasksUIHandler) handleAPITaskOutput(w http.ResponseWriter, r *http.Requ
 	// uniform 404 for both nonexistent and out-of-scope tasks so project-restricted
 	// clients cannot probe whether an arbitrary task ID exists.
 	pollRes, err := tailBGAuthorizedFn(h.deps.Tasks, taskID, tasksOutputMaxBytes, func(project string) error {
-		if !taskVisibleToClient(h.authz, clientID, project) {
+		if !taskVisibleToClient(r.Context(), h.authz, project) {
 			return errTasksUIAccessDenied
 		}
 		return nil
@@ -545,17 +549,14 @@ func (h *tasksUIHandler) handleAPITaskOutput(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func taskVisibleToClient(authz *security.ClientAuthorizer, clientID, projectID string) bool {
-	if !authz.Enabled() || clientID == "" {
-		return true
-	}
-	if !authz.HasProjectRestriction(clientID) {
+func taskVisibleToClient(ctx context.Context, authz *security.ClientAuthorizer, projectID string) bool {
+	if !authz.HasProjectRestriction(ctx) {
 		return true
 	}
 	if strings.TrimSpace(projectID) == "" {
 		return false
 	}
-	return authz.AllowProject(clientID, projectID)
+	return authz.AuthorizeProject(ctx, projectID)
 }
 
 func renderTasksLogin(w http.ResponseWriter, status int, data tasksLoginTemplateData) {

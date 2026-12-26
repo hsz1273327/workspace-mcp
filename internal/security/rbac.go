@@ -2,12 +2,15 @@ package security
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/netguard"
+	"github.com/hsz1273327/workspace-mcp/internal/toolmeta"
 )
 
 const (
@@ -15,458 +18,526 @@ const (
 	// Multiple reviewer clients may coexist in a single workspace-mcp instance.
 	RoleReviewer = "reviewer"
 	// RoleDeveloper permits full workspace and control-plane development tools (excluding
-	// shared-space write actions shared_assets(action="export"|"sync", target="outbox")
-	// unless allow_shared_space_write=true).
+	// shared-space write actions unless allow_shared_space_write=true).
 	// At most one write-capable client is permitted per workspace-mcp instance.
 	RoleDeveloper = "developer"
-)
 
-var reviewerPresetTools = []string{
-	"list_workspaces",
-	"list_dir",
-	"read_file",
-	"read_media",
-	"search_code",
-	// git_workflow is read-only for status/diff/log/show/branch_list/tag_list/rev_parse;
-	// all mutating actions (clone, commit, push, etc.) require write capability inside the handler.
-	"git_workflow",
-	// forge_workflow is read-only for list/view/checks/verify_gate/auth_status actions;
-	// all mutating actions require write capability inside the tool handler.
-	"forge_workflow",
-	// shared_assets is read-only for action="list"; write actions ("import", "sync" inbox)
-	// require write capability, and shared-space write actions ("export", "sync" outbox)
-	// require explicit allow_shared_space_write=true inside the tool handler.
-	"shared_assets",
-	// bg_task is read-only for action="list"|"wait"; action="kill" requires write capability
-	// inside the tool handler.
-	"bg_task",
-	// create_preview_link is read-only for workspace paths; the container_path branch is
-	// separately gated on run_bash capability inside the tool handler.
-	"create_preview_link",
-	// runtime_ops is read-only for action="diagnostics"; action="gc" requires write capability
-	// inside the tool handler.
-	"runtime_ops",
-}
-
-var developerExtraTools = []string{
-	"apply_patch",
-	"run_bash",
-	"run_python",
-	"start_bg",
-	"devcontainer_control",
-}
-
-const (
 	ToolSharedAssets     = "shared_assets"
 	ToolReviewCode       = "review_code"
 	ToolDispatchSubagent = "dispatch_subagent"
+	ToolBGTask           = "bg_task"
 )
 
-var reviewerPresetToolSet = buildToolSet(reviewerPresetTools)
+// TrustMode classifies the authorization trust model derived exclusively by Stage B
+// from a sealed config.PolicyView. Zero value is TrustModeUnknown (Fail-Closed).
+type TrustMode uint8
 
-var knownToolsSet = buildKnownToolsSet()
+const (
+	TrustModeUnknown    TrustMode = 0
+	TrustMultiClient    TrustMode = 1
+	TrustDeploymentWide TrustMode = 2
+)
 
-func buildToolSet(names []string) map[string]struct{} {
-	m := make(map[string]struct{}, len(names))
-	for _, n := range names {
-		m[n] = struct{}{}
+// String returns the canonical string representation of m.
+func (m TrustMode) String() string {
+	switch m {
+	case TrustMultiClient:
+		return "multi_client"
+	case TrustDeploymentWide:
+		return "deployment_wide"
+	default:
+		return "unknown"
 	}
-	return m
-}
-
-func buildKnownToolsSet() map[string]struct{} {
-	m := make(map[string]struct{}, len(reviewerPresetTools)+len(developerExtraTools)+2)
-	for _, t := range reviewerPresetTools {
-		m[t] = struct{}{}
-	}
-	for _, t := range developerExtraTools {
-		m[t] = struct{}{}
-	}
-	m[ToolReviewCode] = struct{}{}
-	m[ToolDispatchSubagent] = struct{}{}
-	return m
-}
-
-// IsReadOnlyTool reports whether name is a read-only inspection or code-review tool.
-func IsReadOnlyTool(name string) bool {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == ToolReviewCode {
-		return true
-	}
-	_, ok := reviewerPresetToolSet[trimmed]
-	return ok
-}
-
-// IsWriteTool reports whether name is a recognized non-read-only tool.
-func IsWriteTool(name string) bool {
-	trimmed := strings.TrimSpace(name)
-	return IsKnownToolName(trimmed) && !IsReadOnlyTool(trimmed)
-}
-
-// IsSharedSpaceWriteTool reports whether name is a tool that can perform
-// shared-space write/push operations gated by allow_shared_space_write=true.
-func IsSharedSpaceWriteTool(name string) bool {
-	return strings.TrimSpace(name) == ToolSharedAssets
-}
-
-// IsKnownToolName reports whether name is a recognized workspace-mcp tool name.
-func IsKnownToolName(name string) bool {
-	_, ok := knownToolsSet[strings.TrimSpace(name)]
-	return ok
-}
-
-// ClientPolicy configures per-client tool and project authorization rules
-// keyed by built-in OAuth client_id.
-type ClientPolicy struct {
-	Role                  string
-	AllowedTools          []string
-	DeniedTools           []string
-	AllowedProjects       []string
-	AllowSharedSpaceWrite bool
-	AllowSubagentReview   bool
-	AllowSubagentDispatch bool
-	MaxBGWaitTimeout      time.Duration
 }
 
 type compiledClientPolicy struct {
-	hasToolAllowlist      bool
-	allowedTools          map[string]struct{}
-	deniedTools           map[string]struct{}
-	allowedProjects       []string
-	allowSharedSpaceWrite bool
-	allowSubagentReview   bool
-	allowSubagentDispatch bool
-	maxBGWaitTimeout      time.Duration
+	effectiveTools               map[string]bool
+	allowedProjects              config.StringAllowlist
+	maxBGWaitTimeout             time.Duration
+	hasBuiltinWrite              bool
+	hasSideloadWrite             bool
+	hasEffectiveSharedSpaceWrite bool
+	hasEffectiveWriteCapability  bool
 }
 
-func (p compiledClientPolicy) allowsTool(trimmedTool string) bool {
-	if _, denied := p.deniedTools[trimmedTool]; denied {
+// ClientAuthorizer is the Stage-B-validated, ctx-bound, Fail-Closed RBAC authorizer.
+// Zero value or nil *ClientAuthorizer denies every authorization check.
+type ClientAuthorizer struct {
+	initialized              bool
+	planFingerprint          [32]byte
+	trustMode                TrustMode
+	catalog                  *toolmeta.Catalog
+	configuredEnabled        toolmeta.EnabledSet
+	workspaceRoot            string
+	workspaceAllowedProjects config.StringAllowlist
+	policies                 map[string]compiledClientPolicy
+}
+
+// NewAuthorizerFromPlan validates Stage B RBAC semantics from a sealed RuntimePlan.
+func NewAuthorizerFromPlan(plan *config.RuntimePlan) (*ClientAuthorizer, error) {
+	if plan == nil {
+		return nil, errors.New("security: runtime plan cannot be nil")
+	}
+	return NewAuthorizerFromPolicyView(plan.PolicyView())
+}
+
+// NewAuthorizerFromPolicyView is the sole Stage B RBAC compiler and validator.
+// It rejects zero/invalid PolicyView{}, validates domain-split tool lists and roles,
+// derives TrustMode, and enforces the single-write-client invariant in TrustMultiClient.
+func NewAuthorizerFromPolicyView(view config.PolicyView) (*ClientAuthorizer, error) {
+	if !view.IsValid() || view.Catalog() == nil {
+		return nil, errors.New("security: invalid or uninitialized PolicyView")
+	}
+
+	trustMode, err := deriveTrustMode(view)
+	if err != nil {
+		return nil, err
+	}
+
+	wsAllowed, err := normalizeAllowlistProjects(view.WorkspaceAllowedProjects(), "workspace.allowed_projects")
+	if err != nil {
+		return nil, err
+	}
+
+	authz := &ClientAuthorizer{
+		initialized:              true,
+		planFingerprint:          view.PlanFingerprint(),
+		trustMode:                trustMode,
+		catalog:                  view.Catalog(),
+		configuredEnabled:        view.ConfiguredEnabled(),
+		workspaceRoot:            view.WorkspaceRoot(),
+		workspaceAllowedProjects: wsAllowed,
+		policies:                 make(map[string]compiledClientPolicy),
+	}
+
+	if trustMode == TrustMultiClient {
+		var writers []string
+		for _, clientID := range view.ClientIDs() {
+			cv, ok := view.ClientConfig(clientID)
+			if !ok {
+				return nil, fmt.Errorf("security: missing policy view for client %q", clientID)
+			}
+			compiled, err := compileClientPolicy(clientID, cv, view)
+			if err != nil {
+				return nil, err
+			}
+			authz.policies[clientID] = compiled
+			if compiled.hasEffectiveWriteCapability {
+				writers = append(writers, clientID)
+			}
+		}
+		if len(writers) > 1 {
+			sort.Strings(writers)
+			return nil, fmt.Errorf("auth.oauth.builtin.clients permits at most one write-capable client per workspace-mcp instance (found %d: %s); assign role \"reviewer\" or read-only allowed_tools to additional clients", len(writers), strings.Join(writers, ", "))
+		}
+	}
+
+	return authz, nil
+}
+
+func deriveTrustMode(view config.PolicyView) (TrustMode, error) {
+	authMode := strings.ToLower(strings.TrimSpace(view.AuthMode()))
+	if authMode == "" {
+		authMode = "oauth"
+	}
+	switch authMode {
+	case "oauth", "cloudflare_access", "both":
+	default:
+		return TrustModeUnknown, fmt.Errorf("security: unrecognized auth.mode %q", view.AuthMode())
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(view.OAuthProvider()))
+	if provider == "" {
+		provider = "builtin"
+	}
+	if authMode == "oauth" || authMode == "both" {
+		switch provider {
+		case "builtin", "external":
+		default:
+			return TrustModeUnknown, fmt.Errorf("security: unrecognized auth.oauth.provider %q", view.OAuthProvider())
+		}
+	}
+
+	clientCount := len(view.ClientIDs())
+	if view.LocalDevBypass() {
+		if clientCount > 0 {
+			return TrustModeUnknown, errors.New("security: auth.local_dev_bypass=true cannot be combined with auth.oauth.builtin.clients")
+		}
+		return TrustDeploymentWide, nil
+	}
+
+	if clientCount > 0 {
+		if authMode != "oauth" || provider != "builtin" {
+			return TrustModeUnknown, fmt.Errorf("security: auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q)", authMode, provider)
+		}
+		return TrustMultiClient, nil
+	}
+	return TrustDeploymentWide, nil
+}
+
+func normalizeAllowlistProjects(raw config.StringAllowlist, field string) (config.StringAllowlist, error) {
+	if err := raw.Validate(); err != nil {
+		return config.DenyAllAllowlist(), fmt.Errorf("%s: %w", field, err)
+	}
+	if !raw.IsExplicit() {
+		return raw.Clone(), nil
+	}
+	items := raw.Items()
+	out := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, entry := range items {
+		norm, err := NormalizeAllowedProjectEntry(entry)
+		if err != nil {
+			return config.DenyAllAllowlist(), fmt.Errorf("invalid %s entry %q: %w", field, entry, err)
+		}
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	if len(out) == 0 {
+		return config.DenyAllAllowlist(), nil
+	}
+	return config.AllowlistFromSlice(out), nil
+}
+
+func compileClientPolicy(clientID string, cv config.ClientPolicyView, view config.PolicyView) (compiledClientPolicy, error) {
+	prefix := fmt.Sprintf("auth.oauth.builtin.clients[%q]", clientID)
+	cat := view.Catalog()
+	enabled := view.ConfiguredEnabled()
+
+	role := strings.ToLower(strings.TrimSpace(cv.Role()))
+	switch role {
+	case "", RoleReviewer, RoleDeveloper:
+	default:
+		return compiledClientPolicy{}, fmt.Errorf("invalid %s.role %q (must be reviewer or developer)", prefix, cv.Role())
+	}
+
+	if role == RoleReviewer && cv.AllowSharedSpaceWrite() {
+		return compiledClientPolicy{}, fmt.Errorf("%s cannot set allow_shared_space_write=true with role \"reviewer\"", prefix)
+	}
+	if role == RoleReviewer && cv.AllowSubagentDispatch() {
+		return compiledClientPolicy{}, fmt.Errorf("%s cannot set allow_subagent_dispatch=true with role \"reviewer\"", prefix)
+	}
+
+	allowedBuiltins := cv.AllowedTools()
+	if err := allowedBuiltins.Validate(); err != nil {
+		return compiledClientPolicy{}, fmt.Errorf("%s.allowed_tools: %w", prefix, err)
+	}
+	//Why: Both explicit [] (AllowlistDenyAll) and non-empty [...] conflict with role;
+	// only an omitted allowed_tools (AllowlistUnrestricted) defers to role defaults.
+	if role != "" && !allowedBuiltins.IsUnrestricted() {
+		return compiledClientPolicy{}, fmt.Errorf("%s cannot set both role (%q) and allowed_tools; use role with optional denied_tools, or allowed_tools alone", prefix, role)
+	}
+
+	allowedSideloads := cv.SideloadAllowedTools()
+	if err := allowedSideloads.Validate(); err != nil {
+		return compiledClientPolicy{}, fmt.Errorf("%s.sideload_allowed_tools: %w", prefix, err)
+	}
+
+	denied := make(map[string]bool)
+	for _, rawTool := range cv.DeniedTools() {
+		t := strings.TrimSpace(rawTool)
+		if t == "" {
+			continue
+		}
+		if !cat.Contains(t) {
+			return compiledClientPolicy{}, fmt.Errorf("unknown %s.denied_tools entry %q", prefix, rawTool)
+		}
+		denied[t] = true
+	}
+
+	effective := make(map[string]bool)
+	var explicitRequiresBG []string
+
+	// 1. Built-in domain resolution.
+	if !allowedBuiltins.IsUnrestricted() {
+		for _, rawTool := range allowedBuiltins.Items() {
+			t := strings.TrimSpace(rawTool)
+			if t == "" {
+				continue
+			}
+			spec, ok := cat.Lookup(t)
+			if !ok {
+				return compiledClientPolicy{}, fmt.Errorf("unknown %s.allowed_tools entry %q", prefix, rawTool)
+			}
+			if spec.Domain != toolmeta.DomainBuiltin {
+				return compiledClientPolicy{}, fmt.Errorf("%s.allowed_tools entry %q belongs to the sideload domain; configure it under sideload_allowed_tools instead", prefix, t)
+			}
+			if t == ToolReviewCode && !cv.AllowSubagentReview() {
+				return compiledClientPolicy{}, fmt.Errorf("%s.allowed_tools entry %q requires allow_subagent_review=true", prefix, t)
+			}
+			if t == ToolDispatchSubagent && !cv.AllowSubagentDispatch() {
+				return compiledClientPolicy{}, fmt.Errorf("%s.allowed_tools entry %q requires allow_subagent_dispatch=true", prefix, t)
+			}
+			if !denied[t] {
+				effective[t] = true
+				if spec.RequiresBGTask {
+					explicitRequiresBG = append(explicitRequiresBG, t)
+				}
+			}
+		}
+	} else {
+		for _, spec := range cat.ByDomain(toolmeta.DomainBuiltin) {
+			if role == RoleReviewer && spec.Access == toolmeta.AccessWrite {
+				continue
+			}
+			if spec.Name == ToolReviewCode && !cv.AllowSubagentReview() {
+				continue
+			}
+			if spec.Name == ToolDispatchSubagent && !cv.AllowSubagentDispatch() {
+				continue
+			}
+			if !denied[spec.Name] {
+				effective[spec.Name] = true
+			}
+		}
+	}
+
+	// 2. Sideload domain resolution.
+	if !allowedSideloads.IsUnrestricted() {
+		for _, rawTool := range allowedSideloads.Items() {
+			t := strings.TrimSpace(rawTool)
+			if t == "" {
+				continue
+			}
+			spec, ok := cat.Lookup(t)
+			if !ok {
+				return compiledClientPolicy{}, fmt.Errorf("unknown %s.sideload_allowed_tools entry %q", prefix, rawTool)
+			}
+			if spec.Domain != toolmeta.DomainSideload {
+				return compiledClientPolicy{}, fmt.Errorf("%s.sideload_allowed_tools entry %q belongs to the built-in domain; configure it under allowed_tools instead", prefix, t)
+			}
+			if role == RoleReviewer && spec.Access != toolmeta.AccessReadOnly {
+				return compiledClientPolicy{}, fmt.Errorf("%s with role \"reviewer\" cannot allow non-read-only sideload tool %q", prefix, t)
+			}
+			if !denied[t] {
+				effective[t] = true
+				if spec.RequiresBGTask {
+					explicitRequiresBG = append(explicitRequiresBG, t)
+				}
+			}
+		}
+	} else if role == RoleDeveloper || (role == "" && allowedBuiltins.IsUnrestricted()) {
+		//Why: Implicit sideload inheritance is strictly scoped to unauthenticated, public HTTPS
+		// GET/HEAD read-only custom API tools for developer/unrestricted clients so private
+		// network or secret-bearing tools can never be exposed without explicit opt-in.
+		for _, spec := range cat.ByDomain(toolmeta.DomainSideload) {
+			if denied[spec.Name] || spec.Access != toolmeta.AccessReadOnly {
+				continue
+			}
+			facts, ok := view.SideloadFacts(spec.Name)
+			if !ok || !isImplicitlyInheritableCustomAPI(facts) {
+				continue
+			}
+			effective[spec.Name] = true
+		}
+	}
+
+	// 3. Verify explicit RequiresBGTask tools have effective bg_task permission.
+	if len(explicitRequiresBG) > 0 && !effective[ToolBGTask] {
+		sort.Strings(explicitRequiresBG)
+		return compiledClientPolicy{}, fmt.Errorf("%s explicitly allows background-task tool(s) %s without effective %q permission", prefix, strings.Join(explicitRequiresBG, ", "), ToolBGTask)
+	}
+
+	// 4. Normalize per-client allowed_projects.
+	projects, err := normalizeAllowlistProjects(cv.AllowedProjects(), prefix+".allowed_projects")
+	if err != nil {
+		return compiledClientPolicy{}, err
+	}
+
+	// 5. Derive effective write capabilities (intersected with deployment ConfiguredEnabled).
+	//Why: AccessMixed-only clients (e.g. git_workflow/forge_workflow/bg_task without any
+	// AccessWrite built-in tool) must NOT receive hasBuiltinWrite=true, preventing reviewers
+	// or narrow read-only clients from invoking mutating actions on mixed tools.
+	hasBuiltinWrite := false
+	hasSideloadWrite := false
+	for toolName := range effective {
+		if !enabled.Contains(toolName) {
+			continue
+		}
+		spec, ok := cat.Lookup(toolName)
+		if !ok || spec.Access != toolmeta.AccessWrite {
+			continue
+		}
+		switch spec.Domain {
+		case toolmeta.DomainBuiltin:
+			hasBuiltinWrite = true
+		case toolmeta.DomainSideload:
+			hasSideloadWrite = true
+		}
+	}
+	hasSharedWrite := cv.AllowSharedSpaceWrite() && enabled.Contains(ToolSharedAssets) && effective[ToolSharedAssets]
+
+	return compiledClientPolicy{
+		effectiveTools:               effective,
+		allowedProjects:              projects,
+		maxBGWaitTimeout:             cv.MaxBGWaitTimeout(),
+		hasBuiltinWrite:              hasBuiltinWrite,
+		hasSideloadWrite:             hasSideloadWrite,
+		hasEffectiveSharedSpaceWrite: hasSharedWrite,
+		hasEffectiveWriteCapability:  hasBuiltinWrite || hasSideloadWrite || hasSharedWrite,
+	}, nil
+}
+
+func isImplicitlyInheritableCustomAPI(f config.SideloadToolFacts) bool {
+	if !f.IsCustomAPI || f.HasSecretHeaders || f.AllowPrivateDNS || len(f.Methods) == 0 {
 		return false
 	}
-	if trimmedTool == ToolReviewCode && !p.allowSubagentReview {
+	if !netguard.IsPublicHTTPSBaseURL(f.BaseURL) {
 		return false
 	}
-	if trimmedTool == ToolDispatchSubagent && !p.allowSubagentDispatch {
-		return false
-	}
-	if p.hasToolAllowlist {
-		_, allowed := p.allowedTools[trimmedTool]
-		return allowed
+	for _, m := range f.Methods {
+		upper := strings.ToUpper(strings.TrimSpace(m))
+		if upper != "GET" && upper != "HEAD" {
+			return false
+		}
 	}
 	return true
 }
 
-func (p compiledClientPolicy) allowsSharedSpaceWrite() bool {
-	return p.allowSharedSpaceWrite && p.allowsTool(ToolSharedAssets)
+func (a *ClientAuthorizer) isReady() bool {
+	return a != nil && a.initialized && a.trustMode != TrustModeUnknown && a.catalog != nil
 }
 
-func (p compiledClientPolicy) hasWriteCapability() bool {
-	if p.allowsSharedSpaceWrite() {
-		return true
+func (a *ClientAuthorizer) lookupClient(ctx context.Context) (string, compiledClientPolicy, bool) {
+	if !a.isReady() || a.trustMode != TrustMultiClient {
+		return "", compiledClientPolicy{}, false
 	}
-	for tool := range knownToolsSet {
-		if IsWriteTool(tool) && p.allowsTool(tool) {
-			return true
-		}
+	clientID := strings.TrimSpace(OAuthClientIDFromContext(ctx))
+	if clientID == "" {
+		return "", compiledClientPolicy{}, false
 	}
-	return false
+	pol, ok := a.policies[clientID]
+	return clientID, pol, ok
 }
 
-// ClientAuthorizer evaluates per-client RBAC policies for MCP tools and projects.
-// When nil or initialized with zero policies, all checks are permitted for backwards compatibility.
-// When initialized with policies, any non-empty client_id not present in the policy map
-// is denied (fail-closed), while an empty client_id is permitted because it can only occur
-// when per-client identity is intentionally absent (local_dev_bypass returns a nil authorizer).
-// Config.Validate and resolveAuthorizer reject auth.oauth.builtin.clients combined with
-// Cloudflare Access or external OAuth modes, so an empty client_id can never silently bypass
-// configured per-client policies.
-type ClientAuthorizer struct {
-	policies map[string]compiledClientPolicy
+// PlanFingerprint returns the SHA-256 fingerprint of the sealed RuntimePlan.
+func (a *ClientAuthorizer) PlanFingerprint() [32]byte {
+	if !a.isReady() {
+		return [32]byte{}
+	}
+	return a.planFingerprint
 }
 
-// NewClientAuthorizerFromConfig builds a ClientAuthorizer from built-in OAuth per-client
-// RBAC configuration. It returns nil when no per-client policies are configured or when
-// authentication is disabled via local_dev_bypass.
-func NewClientAuthorizerFromConfig(cfg *config.Config) (*ClientAuthorizer, error) {
-	if cfg == nil || len(cfg.Auth.OAuth.Builtin.Clients) == 0 {
-		return nil, nil
+// TrustMode returns the derived TrustMode (TrustModeUnknown on nil/uninitialized authorizer).
+func (a *ClientAuthorizer) TrustMode() TrustMode {
+	if !a.isReady() {
+		return TrustModeUnknown
 	}
-	if cfg.Auth.LocalDevBypass {
-		return nil, nil
-	}
-	authMode := strings.ToLower(strings.TrimSpace(cfg.Auth.Mode))
-	if authMode == "" {
-		authMode = "oauth"
-	}
-	provider := strings.ToLower(strings.TrimSpace(cfg.Auth.OAuth.Provider))
-	if provider == "" {
-		provider = "builtin"
-	}
-	if authMode != "oauth" || provider != "builtin" {
-		return nil, fmt.Errorf("per-client RBAC under auth.oauth.builtin.clients requires auth.mode=oauth and auth.oauth.provider=builtin (got mode=%q provider=%q)", authMode, provider)
-	}
-	policies := make(map[string]ClientPolicy, len(cfg.Auth.OAuth.Builtin.Clients))
-	for rawID, c := range cfg.Auth.OAuth.Builtin.Clients {
-		policies[strings.TrimSpace(rawID)] = ClientPolicy{
-			Role:                  c.Role,
-			AllowedTools:          c.AllowedTools,
-			DeniedTools:           c.DeniedTools,
-			AllowedProjects:       c.AllowedProjects,
-			AllowSharedSpaceWrite: c.AllowSharedSpaceWrite,
-			AllowSubagentReview:   c.AllowSubagentReview,
-			AllowSubagentDispatch: c.AllowSubagentDispatch,
-			MaxBGWaitTimeout:      c.MaxBGWaitTimeout.Duration,
-		}
-	}
-	return NewClientAuthorizer(policies)
+	return a.trustMode
 }
 
-// NewClientAuthorizer validates and compiles per-client authorization policies,
-// enforcing at most one write-capable client per workspace-mcp instance.
-func NewClientAuthorizer(policies map[string]ClientPolicy) (*ClientAuthorizer, error) {
-	if len(policies) == 0 {
-		return &ClientAuthorizer{}, nil
-	}
-
-	compiled := make(map[string]compiledClientPolicy, len(policies))
-	var writeClients []string
-
-	for rawID, p := range policies {
-		clientID := strings.TrimSpace(rawID)
-		if clientID == "" {
-			return nil, fmt.Errorf("rbac client_id cannot be empty")
-		}
-		role := strings.ToLower(strings.TrimSpace(p.Role))
-		switch role {
-		case "", RoleReviewer, RoleDeveloper:
-		default:
-			return nil, fmt.Errorf("client %q has invalid role %q (must be reviewer or developer)", clientID, p.Role)
-		}
-		if role == RoleReviewer && p.AllowSharedSpaceWrite {
-			return nil, fmt.Errorf("client %q cannot set allow_shared_space_write=true with role %q", clientID, role)
-		}
-		if role == RoleReviewer && p.AllowSubagentDispatch {
-			return nil, fmt.Errorf("client %q cannot set allow_subagent_dispatch=true with role %q", clientID, role)
-		}
-		if p.MaxBGWaitTimeout < 0 {
-			return nil, fmt.Errorf("client %q max_bg_wait_timeout cannot be negative", clientID)
-		}
-
-		allowedList := make([]string, 0, len(p.AllowedTools))
-		for _, rawTool := range p.AllowedTools {
-			t := strings.TrimSpace(rawTool)
-			if t == "" {
-				continue
-			}
-			if !IsKnownToolName(t) {
-				return nil, fmt.Errorf("client %q has unknown allowed_tools entry %q", clientID, rawTool)
-			}
-			allowedList = append(allowedList, t)
-		}
-		if role != "" && len(allowedList) > 0 {
-			return nil, fmt.Errorf("client %q cannot specify both role %q and allowed_tools", clientID, role)
-		}
-
-		denied := make(map[string]struct{}, len(p.DeniedTools))
-		for _, rawTool := range p.DeniedTools {
-			t := strings.TrimSpace(rawTool)
-			if t == "" {
-				continue
-			}
-			if !IsKnownToolName(t) {
-				return nil, fmt.Errorf("client %q has unknown denied_tools entry %q", clientID, rawTool)
-			}
-			denied[t] = struct{}{}
-		}
-
-		var projects []string
-		seenProj := make(map[string]struct{}, len(p.AllowedProjects))
-		for _, rawProj := range p.AllowedProjects {
-			norm, err := NormalizeAllowedProjectEntry(rawProj)
-			if err != nil {
-				return nil, fmt.Errorf("client %q has invalid allowed_projects entry %q: %w", clientID, rawProj, err)
-			}
-			if norm == "" {
-				continue
-			}
-			if _, dup := seenProj[norm]; !dup {
-				seenProj[norm] = struct{}{}
-				projects = append(projects, norm)
-			}
-		}
-
-		cp := compiledClientPolicy{
-			deniedTools:           denied,
-			allowedProjects:       projects,
-			allowSharedSpaceWrite: p.AllowSharedSpaceWrite,
-			allowSubagentReview:   p.AllowSubagentReview,
-			allowSubagentDispatch: p.AllowSubagentDispatch,
-			maxBGWaitTimeout:      p.MaxBGWaitTimeout,
-		}
-		switch {
-		case len(allowedList) > 0:
-			cp.hasToolAllowlist = true
-			cp.allowedTools = make(map[string]struct{}, len(allowedList)+3)
-			for _, t := range allowedList {
-				cp.allowedTools[t] = struct{}{}
-			}
-			if p.AllowSharedSpaceWrite {
-				cp.allowedTools[ToolSharedAssets] = struct{}{}
-			}
-			if p.AllowSubagentReview {
-				cp.allowedTools[ToolReviewCode] = struct{}{}
-			}
-			if p.AllowSubagentDispatch {
-				cp.allowedTools[ToolDispatchSubagent] = struct{}{}
-			}
-		case role == RoleReviewer:
-			cp.hasToolAllowlist = true
-			cp.allowedTools = make(map[string]struct{}, len(reviewerPresetTools)+1)
-			for _, t := range reviewerPresetTools {
-				cp.allowedTools[t] = struct{}{}
-			}
-			if p.AllowSubagentReview {
-				cp.allowedTools[ToolReviewCode] = struct{}{}
-			}
-		case role == RoleDeveloper:
-			// Developer permits all standard workspace & control-plane tools;
-			// shared-space write tools remain default-deny unless AllowSharedSpaceWrite is true.
-			cp.hasToolAllowlist = false
-		}
-
-		if cp.hasWriteCapability() {
-			writeClients = append(writeClients, clientID)
-		}
-		compiled[clientID] = cp
-	}
-
-	if len(writeClients) > 1 {
-		sort.Strings(writeClients)
-		return nil, fmt.Errorf("at most one write-capable client is permitted per workspace-mcp instance (found %d: %s); assign role \"reviewer\" or read-only allowed_tools to additional clients", len(writeClients), strings.Join(writeClients, ", "))
-	}
-
-	return &ClientAuthorizer{policies: compiled}, nil
-}
-
-// Enabled reports whether any per-client RBAC policies are configured.
-func (a *ClientAuthorizer) Enabled() bool {
-	return a != nil && len(a.policies) > 0
-}
-
-// AllowTool reports whether clientID is permitted to see and invoke toolName.
-func (a *ClientAuthorizer) AllowTool(clientID, toolName string) bool {
-	if !a.Enabled() || strings.TrimSpace(clientID) == "" {
-		return true
-	}
-	trimmedTool := strings.TrimSpace(toolName)
-	if trimmedTool == "" {
-		return false
-	}
-	p, ok := a.policies[clientID]
-	if !ok {
-		return false
-	}
-	return p.allowsTool(trimmedTool)
-}
-
-// AuthorizeTool reports whether the authenticated client attached to ctx may invoke toolName.
-// When RBAC is disabled or no authenticated client_id is present, it returns true.
+// AuthorizeTool reports whether the caller in ctx is permitted to invoke toolName.
 func (a *ClientAuthorizer) AuthorizeTool(ctx context.Context, toolName string) bool {
-	if !a.Enabled() {
+	if !a.isReady() {
+		return false
+	}
+	t := strings.TrimSpace(toolName)
+	if t == "" || !a.configuredEnabled.Contains(t) {
+		return false
+	}
+	if a.trustMode == TrustDeploymentWide {
 		return true
 	}
-	clientID := OAuthClientIDFromContext(ctx)
-	if strings.TrimSpace(clientID) == "" {
-		return true
-	}
-	return a.AllowTool(clientID, toolName)
-}
-
-// AllowWrite reports whether clientID holds write capability (i.e. is not a read-only client).
-func (a *ClientAuthorizer) AllowWrite(clientID string) bool {
-	if !a.Enabled() || strings.TrimSpace(clientID) == "" {
-		return true
-	}
-	p, ok := a.policies[clientID]
+	_, pol, ok := a.lookupClient(ctx)
 	if !ok {
 		return false
 	}
-	return p.hasWriteCapability()
+	return pol.effectiveTools[t]
 }
 
-// AuthorizeWrite reports whether the authenticated client attached to ctx holds write capability.
-func (a *ClientAuthorizer) AuthorizeWrite(ctx context.Context) bool {
-	if !a.Enabled() {
+// AuthorizeProject reports whether the caller in ctx is permitted to access projectID.
+func (a *ClientAuthorizer) AuthorizeProject(ctx context.Context, projectID string) bool {
+	if !a.isReady() {
+		return false
+	}
+	if !MatchAllowedProject(projectID, a.workspaceAllowedProjects) {
+		return false
+	}
+	if a.trustMode == TrustDeploymentWide {
 		return true
 	}
-	clientID := OAuthClientIDFromContext(ctx)
-	if strings.TrimSpace(clientID) == "" {
-		return true
-	}
-	return a.AllowWrite(clientID)
-}
-
-// AllowSharedSpaceWrite reports whether clientID is permitted to perform shared-space write
-// operations (shared_assets action="export" or action="sync" with target="outbox").
-func (a *ClientAuthorizer) AllowSharedSpaceWrite(clientID string) bool {
-	if !a.Enabled() || strings.TrimSpace(clientID) == "" {
-		return true
-	}
-	p, ok := a.policies[clientID]
+	_, pol, ok := a.lookupClient(ctx)
 	if !ok {
 		return false
 	}
-	return p.allowsSharedSpaceWrite()
+	return MatchAllowedProject(projectID, pol.allowedProjects)
 }
 
-// AuthorizeSharedSpaceWrite reports whether the authenticated client attached to ctx may
-// perform shared-space write operations.
+// HasProjectRestriction reports whether the caller in ctx has any project allowlist restriction.
+// Returns true (Fail-Closed) on nil/uninitialized authorizer or unknown client.
+func (a *ClientAuthorizer) HasProjectRestriction(ctx context.Context) bool {
+	if !a.isReady() {
+		return true
+	}
+	if !a.workspaceAllowedProjects.IsUnrestricted() {
+		return true
+	}
+	if a.trustMode == TrustDeploymentWide {
+		return false
+	}
+	_, pol, ok := a.lookupClient(ctx)
+	if !ok {
+		return true
+	}
+	return !pol.allowedProjects.IsUnrestricted()
+}
+
+// MaxBGWaitTimeout returns the per-client bg_task wait timeout cap (0 if unset or fail-closed).
+func (a *ClientAuthorizer) MaxBGWaitTimeout(ctx context.Context) time.Duration {
+	if !a.isReady() || a.trustMode != TrustMultiClient {
+		return 0
+	}
+	_, pol, ok := a.lookupClient(ctx)
+	if !ok {
+		return 0
+	}
+	return pol.maxBGWaitTimeout
+}
+
+// AuthorizeSharedSpaceWrite reports whether the caller in ctx can write to shared_assets outbox.
 func (a *ClientAuthorizer) AuthorizeSharedSpaceWrite(ctx context.Context) bool {
-	if !a.Enabled() {
-		return true
-	}
-	clientID := OAuthClientIDFromContext(ctx)
-	if strings.TrimSpace(clientID) == "" {
-		return true
-	}
-	return a.AllowSharedSpaceWrite(clientID)
-}
-
-// HasProjectRestriction reports whether clientID has a per-client allowed_projects restriction
-// (or is an unknown client_id when RBAC policies are active).
-func (a *ClientAuthorizer) HasProjectRestriction(clientID string) bool {
-	if !a.Enabled() || strings.TrimSpace(clientID) == "" {
+	if !a.isReady() {
 		return false
 	}
-	p, ok := a.policies[clientID]
-	if !ok {
-		return true
+	if a.trustMode == TrustDeploymentWide {
+		return a.configuredEnabled.Contains(ToolSharedAssets)
 	}
-	return len(p.allowedProjects) > 0
-}
-
-// AllowProject reports whether clientID is permitted to access the canonical
-// "<host>/<owner>/<repo>" projectID.
-func (a *ClientAuthorizer) AllowProject(clientID, projectID string) bool {
-	if !a.Enabled() || strings.TrimSpace(clientID) == "" {
-		return true
-	}
-	p, ok := a.policies[clientID]
+	_, pol, ok := a.lookupClient(ctx)
 	if !ok {
 		return false
 	}
-	return MatchAllowedProject(projectID, p.allowedProjects)
+	return pol.hasEffectiveSharedSpaceWrite
 }
 
-// MaxBGWaitTimeout returns the optional per-client soft cap for bg_task(action="wait"),
-// or 0 when no per-client override is configured.
-func (a *ClientAuthorizer) MaxBGWaitTimeout(clientID string) time.Duration {
-	if !a.Enabled() || strings.TrimSpace(clientID) == "" {
-		return 0
+// AuthorizeBuiltinWrite reports whether the caller in ctx holds built-in write capability.
+func (a *ClientAuthorizer) AuthorizeBuiltinWrite(ctx context.Context) bool {
+	if !a.isReady() {
+		return false
 	}
-	p, ok := a.policies[strings.TrimSpace(clientID)]
+	if a.trustMode == TrustDeploymentWide {
+		return true
+	}
+	_, pol, ok := a.lookupClient(ctx)
 	if !ok {
-		return 0
+		return false
 	}
-	return p.maxBGWaitTimeout
+	return pol.hasBuiltinWrite
+}
+
+// AuthorizeSideloadWrite reports whether the caller in ctx can invoke the given write-capable sideload tool.
+func (a *ClientAuthorizer) AuthorizeSideloadWrite(ctx context.Context, toolName string) bool {
+	if !a.isReady() {
+		return false
+	}
+	t := strings.TrimSpace(toolName)
+	spec, ok := a.catalog.Lookup(t)
+	if !ok || spec.Domain != toolmeta.DomainSideload || spec.Access != toolmeta.AccessWrite {
+		return false
+	}
+	return a.AuthorizeTool(ctx, t)
 }

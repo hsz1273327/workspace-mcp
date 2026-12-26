@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -120,7 +121,7 @@ func TestR16_DocsCheckpointEnforcesPublicSurfaceOnUnstagedAndHead(t *testing.T) 
 	runGit("add", "-A")
 	runGit("commit", "-q", "-m", "chore: init")
 
-	guard, err := security.NewPathGuard(wsRoot, []string{proj})
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{proj}))
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
