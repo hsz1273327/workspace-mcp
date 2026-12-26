@@ -458,6 +458,7 @@ func (m *Manager) reserveBGSlot(taskID, repoRoot string, readOnly bool, extraChe
 	active := 0
 	for _, t := range m.tasks {
 		t.mu.Lock()
+		//Why: Queued tasks do not hold running execution slots; only BGStatusRunning consumes max_bg_tasks.
 		if t.info.Status == BGStatusRunning {
 			active++
 		}

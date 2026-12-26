@@ -13,17 +13,18 @@ import (
 
 // Dependencies bundles all services required to wire the MCP HTTP server.
 type Dependencies struct {
-	Version     string
-	Plan        *config.RuntimePlan
-	Config      *config.Config
-	Logger      *slog.Logger
-	Auth        security.HTTPMiddleware
-	OAuthServer *security.BuiltinOAuthServer
-	Authorizer  *security.ClientAuthorizer
-	Workspace   *workspace.Service
-	Tasks       *task.Manager
-	Preview     *preview.Service
-	Subagent    *subagent.Engine
+	Version         string
+	Plan            *config.RuntimePlan
+	Config          *config.Config
+	Logger          *slog.Logger
+	Auth            security.HTTPMiddleware
+	OAuthServer     *security.BuiltinOAuthServer
+	Authorizer      *security.ClientAuthorizer
+	Workspace       *workspace.Service
+	Tasks           *task.Manager
+	Preview         *preview.Service
+	Subagent        *subagent.Engine
+	SideloadModules []SideloadModule
 }
 
 // ListWorkspacesInput is the input schema for list_workspaces.

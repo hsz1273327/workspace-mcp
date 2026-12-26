@@ -13,7 +13,7 @@ import (
 func TestTasksUIAPIOutputStripsTerminalEscapes(t *testing.T) {
 	orig := tailBGAuthorizedFn
 	t.Cleanup(func() { tailBGAuthorizedFn = orig })
-	tailBGAuthorizedFn = func(_ *task.Manager, id string, _ int, _ func(string) error) (*task.PollResult, error) {
+	tailBGAuthorizedFn = func(_ *task.Manager, id string, _ int, _ func(task.BGTaskInfo) error) (*task.PollResult, error) {
 		return &task.PollResult{
 			Task:   task.BGTaskInfo{ID: id, Status: task.BGStatusCompleted},
 			Output: "\x1b[32mhello\x1b[0m\r\nprogress 50%\rprogress 100%\n",

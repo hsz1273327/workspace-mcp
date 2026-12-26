@@ -116,10 +116,16 @@ func (m *Manager) CancelActiveRuns() {
 	m.shuttingDown = true
 	//Why: Mark running background tasks as killRequested before canceling shutdownCtx so
 	// watchBGTask classifies shutdown-driven termination as BGStatusKilled rather than BGStatusFailed.
+	var queuedTasks []*bgTask
 	for _, bt := range m.tasks {
 		bt.mu.Lock()
-		if bt.info.Status == BGStatusRunning {
+		switch bt.info.Status {
+		case BGStatusRunning:
 			bt.killRequested = true
+		case BGStatusQueued:
+			//Why: Collect queued tasks under m.mu, then terminalize outside m.mu so OnCancel
+			// cleanup completes BEFORE BGStatusKilled and doneCh closure are published.
+			queuedTasks = append(queuedTasks, bt)
 		}
 		bt.mu.Unlock()
 	}
@@ -135,6 +141,9 @@ func (m *Manager) CancelActiveRuns() {
 	}
 	for _, cancelFn := range syncCancels {
 		cancelFn()
+	}
+	for _, bt := range queuedTasks {
+		m.terminalizeQueuedBGTask(bt, BGStatusKilled, -1, "", true)
 	}
 }
 
@@ -175,7 +184,8 @@ func (m *Manager) Drain(ctx context.Context) bool {
 
 	drained := m.syncWG.WaitContext(ctx) &&
 		m.pendingBGWG.WaitContext(ctx) &&
-		m.bgWG.WaitContext(ctx)
+		m.bgWG.WaitContext(ctx) &&
+		m.queuedFinalizeWG.WaitContext(ctx)
 	if drained {
 		for _, bt := range runningTasks {
 			select {

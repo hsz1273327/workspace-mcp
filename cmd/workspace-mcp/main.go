@@ -116,7 +116,7 @@ func runServer(configPath string) error {
 		return err
 	}
 
-	handler, err := mcp.NewHTTPHandler(mcp.Dependencies{
+	httpRT, err := mcp.NewHTTPRuntime(mcp.Dependencies{
 		Version:     version,
 		Plan:        plan,
 		Config:      cfg,
@@ -130,11 +130,18 @@ func runServer(configPath string) error {
 		Subagent:    subagentEng,
 	})
 	if err != nil {
-		logger.Error("failed to build MCP HTTP handler", "error", err)
+		logger.Error("failed to build MCP HTTP runtime", "error", err)
 		return err
 	}
+	shutdownOrch.RegisterStopAccepting(httpRT.StopAccepting)
+	shutdownOrch.RegisterCancelActive(httpRT.CancelActive)
+	shutdownOrch.RegisterResource(SharedResource{
+		Name:           "mcp_sideload_runtime",
+		RequireDrained: true,
+		CloseErr:       httpRT.Close,
+	})
 
-	return serveAndDrain(cfg, logger, guard, handler, taskMgr, router, subagentEng, shutdownOrch)
+	return serveAndDrain(cfg, logger, guard, httpRT.Handler, taskMgr, router, subagentEng, shutdownOrch)
 }
 
 func initRuntimeAndSandbox(cfg *config.Config, logger *slog.Logger) (*runtime.Router, *security.OutputProcessor, security.SandboxMode, error) {
@@ -339,7 +346,7 @@ func serveAndDrain(cfg *config.Config, logger *slog.Logger, guard *security.Path
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining HTTP server and background tasks")
 		res := shutdownOrch.Shutdown()
-		if res.HTTPShutdownErr == nil && res.AllProcessesDrained && len(res.RetainedResources) == 0 {
+		if res.HTTPShutdownErr == nil && res.AllProcessesDrained && len(res.RetainedResources) == 0 && len(res.FailedResources) == 0 {
 			logger.Info("workspace-mcp stopped cleanly")
 		} else {
 			logger.Warn("workspace-mcp stopped with incomplete drain",
@@ -348,6 +355,7 @@ func serveAndDrain(cfg *config.Config, logger *slog.Logger, guard *security.Path
 				"tasks_drained", res.TasksDrained,
 				"subagent_runs_drained", res.SubagentRunsDrained,
 				"retained_resources", res.RetainedResources,
+				"failed_resources", res.FailedResources,
 			)
 		}
 	}

@@ -102,7 +102,7 @@ main{max-width:1240px;margin:20px auto;padding:0 20px 56px}
 
 .task-list{display:flex;flex-direction:column;gap:8px}
 .task{background:var(--surface);border:1px solid var(--border);border-left:3px solid var(--border-strong);border-radius:11px;overflow:hidden;box-shadow:var(--shadow);transition:border-color .15s}
-.task.accent-running{border-left-color:var(--run)}
+.task.accent-running,.task.accent-queued{border-left-color:var(--run)}
 .task.accent-completed{border-left-color:var(--ok)}
 .task.accent-failed,.task.accent-killed{border-left-color:var(--bad)}
 .task.accent-timed_out{border-left-color:var(--warn)}
@@ -124,7 +124,7 @@ main{max-width:1240px;margin:20px auto;padding:0 20px 56px}
 .task.open .chevron{transform:rotate(90deg)}
 
 .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:.75rem;font-weight:600;border:1px solid var(--border);white-space:nowrap}
-.st-running{color:var(--run);background:var(--run-bg);border-color:var(--run-border)}
+.st-running,.st-queued{color:var(--run);background:var(--run-bg);border-color:var(--run-border)}
 .st-completed{color:var(--ok);background:var(--ok-bg);border-color:var(--ok-border)}
 .st-failed,.st-killed{color:var(--bad);background:var(--bad-bg);border-color:var(--bad-border)}
 .st-timed_out{color:var(--warn);background:var(--warn-bg);border-color:var(--warn-border)}
@@ -432,7 +432,7 @@ main{max-width:1240px;margin:20px auto;padding:0 20px 56px}
   }
 
   function matchesFilter(t) {
-    if (statusFilter === 'running' && t.status !== 'running') return false;
+    if (statusFilter === 'running' && t.status !== 'running' && t.status !== 'queued') return false;
     if (statusFilter === 'completed' && t.status !== 'completed') return false;
     if (statusFilter === 'failed' && t.status !== 'failed' && t.status !== 'killed') return false;
     if (statusFilter === 'timed_out' && t.status !== 'timed_out') return false;
@@ -471,6 +471,8 @@ main{max-width:1240px;margin:20px auto;padding:0 20px 56px}
     for (const t of filtered) {
       const kind = detectKind(t);
       const isRunning = t.status === 'running';
+      const isQueued = t.status === 'queued';
+      const isActive = isRunning || isQueued;
       const isOpen = openIds.has(t.id);
       const card = document.createElement('article');
       card.className = 'task accent-' + esc(t.status) + (isOpen ? ' open' : '');
@@ -479,7 +481,7 @@ main{max-width:1240px;margin:20px auto;padding:0 20px 56px}
       head.className = 'task-head';
       const statusLabel = isRunning
         ? '<span class="dot dot-pulse"></span>running'
-        : esc(t.status) + ' · exit ' + esc(t.exit_code);
+        : (isQueued ? '<span class="dot"></span>queued' : esc(t.status) + ' · exit ' + esc(t.exit_code));
 
       head.innerHTML = '<div class="task-main">'
         + '<div class="task-title-row">'
@@ -506,7 +508,7 @@ main{max-width:1240px;margin:20px auto;padding:0 20px 56px}
         + '<button type="button" class="btn-sm btn-copy-cmd">Copy Command</button>'
         + '<button type="button" class="btn-sm btn-copy-id">Copy ID</button>'
         + '<button type="button" class="btn-sm btn-copy-sess hidden"></button>'
-        + ((canKill && isRunning) ? '<button type="button" class="btn-sm danger btn-kill">Kill Task</button>' : '')
+        + ((canKill && isActive) ? '<button type="button" class="btn-sm danger btn-kill">Kill Task</button>' : '')
         + '</div></div>'
         + '<pre class="cmd-pre">' + esc(t.command || t.id) + '</pre>'
         + '<div class="section-bar">'
@@ -572,13 +574,13 @@ main{max-width:1240px;margin:20px auto;padding:0 20px 56px}
     const projects = new Set();
     for (const t of tasks) {
       if (t.project) projects.add(t.project);
-      if (t.status === 'running') running++;
+      if (t.status === 'running' || t.status === 'queued') running++;
       else if (t.status === 'completed') completed++;
       else if (t.status === 'timed_out') timedOut++;
       else failed++;
 
       const prev = prevStatus.get(t.id);
-      if (alertsEnabled && Notification.permission === 'granted' && prev === 'running' && t.status !== 'running') {
+      if (alertsEnabled && Notification.permission === 'granted' && (prev === 'running' || prev === 'queued') && t.status !== 'running' && t.status !== 'queued') {
         new Notification('workspace-mcp task ' + t.status, {
           body: deriveTitle(t) + (t.project ? ' [' + shortProject(t.project) + ']' : '')
         });

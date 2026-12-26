@@ -110,7 +110,7 @@ func (m *Manager) CollectRuntimeDiagnostics(ctx context.Context, opts Diagnostic
 	allTasks := m.ListBG()
 	runningCount := 0
 	for _, t := range allTasks {
-		if t.Status == BGStatusRunning {
+		if isActiveBGStatus(t.Status) {
 			runningCount++
 		}
 	}

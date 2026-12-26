@@ -15,7 +15,7 @@ import (
 // ErrTaskNotFound is returned when a background task ID does not exist or has been evicted.
 var ErrTaskNotFound = errors.New("background task not found")
 
-func (m *Manager) lookupBGTask(id string, authorize func(project string) error) (*bgTask, error) {
+func (m *Manager) lookupBGTaskInfo(id string, authorize func(info BGTaskInfo) error) (*bgTask, error) {
 	m.mu.Lock()
 	bt, ok := m.tasks[id]
 	m.mu.Unlock()
@@ -23,7 +23,7 @@ func (m *Manager) lookupBGTask(id string, authorize func(project string) error) 
 		return nil, fmt.Errorf("%w: %q (call bg_task with action=\"list\" to inspect active/retained task IDs; completed tasks may have been evicted or expired)", ErrTaskNotFound, id)
 	}
 	if authorize != nil {
-		if err := authorize(bt.snapshot().Project); err != nil {
+		if err := authorize(bt.snapshot()); err != nil {
 			return nil, err
 		}
 	}
@@ -92,10 +92,13 @@ type WaitBGOptions struct {
 	OnProgress func(context.Context, WaitProgressEvent)
 	// Authorize, when non-nil, is invoked with the resolved task's canonical project ID
 	// before blocking or returning output, preventing ID-lookup TOCTOU races.
-	Authorize  func(project string) error
-	TailBytes  int          // optional: read last N bytes instead of forward offset pagination
-	OutputMode BGOutputMode // optional: ""/"default" or "summary"/"rendered"
-	RawOutput  bool         // optional: preserve raw tail bytes without UTF-8 boundary trimming
+	Authorize func(project string) error
+	// AuthorizeInfo, when non-nil, supersedes Authorize and receives the full BGTaskInfo
+	// snapshot (including OwnerClientID and SharedOutput) before blocking or returning output.
+	AuthorizeInfo func(info BGTaskInfo) error
+	TailBytes     int          // optional: read last N bytes instead of forward offset pagination
+	OutputMode    BGOutputMode // optional: ""/"default" or "summary"/"rendered"
+	RawOutput     bool         // optional: preserve raw tail bytes without UTF-8 boundary trimming
 }
 
 // WaitBG blocks until the background task finishes, waitTimeout elapses, or ctx is cancelled,
@@ -114,7 +117,7 @@ func (m *Manager) WaitBGWithOptions(ctx context.Context, id string, offset int64
 		return nil, err
 	}
 	opts.OutputMode = mode
-	bt, err := m.lookupBGTask(id, opts.Authorize)
+	bt, err := m.lookupBGTaskInfo(id, resolveBGTaskAuthorizer(opts.AuthorizeInfo, opts.Authorize))
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +213,17 @@ func (m *Manager) KillBG(id string) (*BGTaskInfo, error) {
 // KillBGAuthorized atomically resolves task id, authorizes its owning project via authorize
 // on that exact task reference, and terminates the task and its process group.
 func (m *Manager) KillBGAuthorized(id string, authorize func(project string) error) (*BGTaskInfo, error) {
-	bt, err := m.lookupBGTask(id, authorize)
+	var authInfo func(info BGTaskInfo) error
+	if authorize != nil {
+		authInfo = func(info BGTaskInfo) error { return authorize(info.Project) }
+	}
+	return m.KillBGAuthorizedInfo(id, authInfo)
+}
+
+// KillBGAuthorizedInfo atomically resolves task id, authorizes via authorize on the full
+// BGTaskInfo snapshot, and terminates the task (immediately if still queued).
+func (m *Manager) KillBGAuthorizedInfo(id string, authorize func(info BGTaskInfo) error) (*BGTaskInfo, error) {
+	bt, err := m.lookupBGTaskInfo(id, authorize)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +238,27 @@ func (m *Manager) KillBGAuthorized(id string, authorize func(project string) err
 	return &snap, nil
 }
 
+func resolveBGTaskAuthorizer(authorizeInfo func(info BGTaskInfo) error, authorize func(project string) error) func(info BGTaskInfo) error {
+	if authorizeInfo != nil {
+		return authorizeInfo
+	}
+	if authorize != nil {
+		return func(info BGTaskInfo) error { return authorize(info.Project) }
+	}
+	return nil
+}
+
 func (m *Manager) signalKillBGTask(bt *bgTask) {
+	//Why: Queued tasks run their OnCancel cleanup BEFORE publishing BGStatusKilled and
+	// closing doneCh so WaitBG/KillBG waiters never race with queue/resource release.
+	if m.terminalizeQueuedBGTask(bt, BGStatusKilled, -1, "", true) {
+		return
+	}
+
+	var customCancel func()
+	var runCancel context.CancelFunc
+	var killRunning bool
+
 	bt.mu.Lock()
 	//Why: Once an in-process Run callback has already returned (runCompleted), a late
 	// KillBG must not flip its clean completion into BGStatusKilled while finalizing.
@@ -235,16 +268,21 @@ func (m *Manager) signalKillBGTask(bt *bgTask) {
 		if bt.killRequestedAt.IsZero() {
 			bt.killRequestedAt = time.Now()
 		}
+		runCancel = bt.cancel
+		customCancel = bt.customCancel
+		killRunning = true
 	}
 	bt.mu.Unlock()
 
-	if !alreadyDone {
-		bt.cancel()
+	if killRunning {
+		if runCancel != nil {
+			runCancel()
+		}
 		//Why: Background tasks use ConfigureManagedProcessGroup (cmd.Cancel = nil);
 		// kill the entire process group (-pid) under bt.mu strictly while !bt.reaped.
 		bt.signalKill()
-		if bt.customCancel != nil {
-			bt.customCancel()
+		if customCancel != nil {
+			customCancel()
 		}
 	}
 }
@@ -303,6 +341,16 @@ func (m *Manager) TailBG(id string, maxBytes int) (*PollResult, error) {
 // Why: Checking visibility after TailBG copies task output wastes work and creates a
 // task-existence oracle for project-restricted dashboard clients.
 func (m *Manager) TailBGAuthorized(id string, maxBytes int, authorize func(project string) error) (*PollResult, error) {
+	var authInfo func(info BGTaskInfo) error
+	if authorize != nil {
+		authInfo = func(info BGTaskInfo) error { return authorize(info.Project) }
+	}
+	return m.TailBGAuthorizedInfo(id, maxBytes, authInfo)
+}
+
+// TailBGAuthorizedInfo atomically resolves task id and authorizes via authorize on the
+// full BGTaskInfo snapshot BEFORE reading or copying any task output.
+func (m *Manager) TailBGAuthorizedInfo(id string, maxBytes int, authorize func(info BGTaskInfo) error) (*PollResult, error) {
 	if maxBytes <= 0 {
 		maxBytes = 32768
 	}
@@ -313,10 +361,7 @@ func (m *Manager) TailBGAuthorized(id string, maxBytes int, authorize func(proje
 		return nil, fmt.Errorf("%w: %q", ErrTaskNotFound, id)
 	}
 	if authorize != nil {
-		bt.mu.Lock()
-		project := bt.info.Project
-		bt.mu.Unlock()
-		if err := authorize(project); err != nil {
+		if err := authorize(bt.snapshot()); err != nil {
 			return nil, err
 		}
 	}

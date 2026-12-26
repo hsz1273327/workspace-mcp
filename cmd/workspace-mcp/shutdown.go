@@ -24,6 +24,7 @@ type SharedResource struct {
 	Name           string
 	RequireDrained bool
 	Close          func()
+	CloseErr       func(ctx context.Context) error
 }
 
 // ShutdownResult summarizes the outcome of a 4-phase orchestrated shutdown.
@@ -35,6 +36,7 @@ type ShutdownResult struct {
 	ContainersCleaned   bool
 	AllProcessesDrained bool
 	ClosedResources     []string
+	FailedResources     []string
 	RetainedResources   []string
 }
 
@@ -195,7 +197,7 @@ func (o *ShutdownOrchestrator) SetSubagentDrainer(fn func(ctx context.Context) (
 
 // RegisterResource appends a shared resource to be closed in reverse (LIFO) order during Phase 4.
 func (o *ShutdownOrchestrator) RegisterResource(res SharedResource) {
-	if o == nil || res.Close == nil {
+	if o == nil || (res.Close == nil && res.CloseErr == nil) {
 		return
 	}
 	o.mu.Lock()
@@ -379,7 +381,18 @@ func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownRe
 			)
 			continue
 		}
-		r.Close()
+		if r.CloseErr != nil {
+			closeCtx, closeCancel := context.WithTimeout(parentCtx, taskTimeout)
+			err := r.CloseErr(closeCtx)
+			closeCancel()
+			if err != nil {
+				res.FailedResources = append(res.FailedResources, r.Name)
+				logger.Warn("failed to close shared resource during shutdown", "resource", r.Name, "error", err)
+				continue
+			}
+		} else {
+			r.Close()
+		}
 		res.ClosedResources = append(res.ClosedResources, r.Name)
 	}
 
