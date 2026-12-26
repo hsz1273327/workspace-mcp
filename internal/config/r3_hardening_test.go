@@ -171,3 +171,27 @@ func TestR5_UnmarshalJSONRejectsNullClientAndCustomAPITool(t *testing.T) {
 		t.Fatal("expected json.Unmarshal to reject null CustomAPIToolConfig entry")
 	}
 }
+
+func TestR6_LocalDevBypassRejectsConflictingPublicOriginAndOAuthPublicURL(t *testing.T) {
+	cfg := Default()
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Auth.PublicOrigin = "https://origin-a.example.com"
+	cfg.Auth.OAuth.PublicURL = "https://origin-b.example.com"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "conflicts with auth.oauth.public_url origin") {
+		t.Fatalf("expected conflict error in local_dev_bypass mode, got: %v", err)
+	}
+}
+
+func TestR6_PreviewRedisWithOnlyAuthPublicOriginValidates(t *testing.T) {
+	t.Setenv("TEST_PREVIEW_SIGNING_SECRET", "0123456789abcdef0123456789abcdef")
+	cfg := Default()
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Auth.PublicOrigin = "https://preview-only.example.com"
+	cfg.Preview.RedisURL = "redis://127.0.0.1:6379/0"
+	cfg.Preview.SigningSecretEnv = "TEST_PREVIEW_SIGNING_SECRET"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected preview.redis_url with auth.public_origin only to validate, got: %v", err)
+	}
+}

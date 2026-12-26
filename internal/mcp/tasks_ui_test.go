@@ -800,3 +800,17 @@ func TestTasksAPIKillHidesOutOfScopeTaskExistence(t *testing.T) {
 			recOutOfScope.Body.String(), recMissing.Body.String())
 	}
 }
+
+func TestTasksDashboardAndIconPublicBaseFallbackToAuthPublicOrigin(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.TasksUIEnabled = true
+	cfg.Server.TasksPath = "/tasks"
+	cfg.Auth.PublicOrigin = "https://cf-only.example.com"
+
+	if got := tasksDashboardPublicURL(cfg); got != "https://cf-only.example.com/tasks" {
+		t.Fatalf("tasksDashboardPublicURL fallback: got %q, want %q", got, "https://cf-only.example.com/tasks")
+	}
+	if got := resolvePublicBaseURL(cfg); got != "https://cf-only.example.com" {
+		t.Fatalf("resolvePublicBaseURL fallback: got %q, want %q", got, "https://cf-only.example.com")
+	}
+}

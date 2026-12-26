@@ -629,9 +629,15 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 		return nil, fmt.Errorf("connect to preview redis/valkey sidecar: %w", err)
 	}
 
+	//Why: Match Stage A validatePreviewConfig fallback order (preview.public_url ->
+	// auth.oauth.public_url -> auth.public_origin) so auth.public_origin-only deployments
+	// do not pass config validation and then fail preview.NewService at startup.
 	publicBase := strings.TrimSpace(cfg.Preview.PublicURL)
 	if publicBase == "" {
 		publicBase = strings.TrimSpace(cfg.Auth.OAuth.PublicURL)
+	}
+	if publicBase == "" {
+		publicBase = strings.TrimSpace(cfg.Auth.PublicOrigin)
 	}
 
 	svc, err := preview.NewService(preview.Options{

@@ -37,6 +37,9 @@ func resolvePublicBaseURL(cfg *config.Config) string {
 	if base := strings.TrimRight(strings.TrimSpace(cfg.Auth.OAuth.PublicURL), "/"); base != "" {
 		return base
 	}
+	if base := strings.TrimRight(strings.TrimSpace(cfg.Auth.PublicOrigin), "/"); base != "" {
+		return base
+	}
 	return strings.TrimRight(strings.TrimSpace(cfg.Preview.PublicURL), "/")
 }
 

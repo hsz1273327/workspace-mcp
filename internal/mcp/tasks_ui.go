@@ -55,6 +55,11 @@ func tasksDashboardPublicURL(cfg *config.Config) string {
 	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.Auth.OAuth.PublicURL), "/")
 	if base == "" {
+		//Why: Align /tasks dashboard URL derivation with auth.public_origin for non-OAuth
+		// (e.g. Cloudflare Access) deployments that set auth.public_origin instead of oauth.public_url.
+		base = strings.TrimRight(strings.TrimSpace(cfg.Auth.PublicOrigin), "/")
+	}
+	if base == "" {
 		return ""
 	}
 	p := normalizeTasksPath(cfg.Server.TasksPath)

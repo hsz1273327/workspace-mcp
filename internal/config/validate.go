@@ -185,6 +185,22 @@ func validateAuthConfig(auth AuthConfig, listenHost, workspaceRoot string) (stri
 		if !isLoopbackHost(listenHost) {
 			return "", fmt.Errorf("auth.local_dev_bypass=true is only permitted on loopback listen_addr, got host %q", listenHost)
 		}
+		//Why: Enforce auth.public_origin vs auth.oauth.public_url conflict checks even in
+		// local_dev_bypass mode so preview fallback cannot silently bind to a conflicting origin.
+		var bypassOAuthOrigin string
+		if rawOAuthURL := strings.TrimSpace(auth.OAuth.PublicURL); rawOAuthURL != "" {
+			normBase, err := netguard.ViewerBase(rawOAuthURL)
+			if err != nil {
+				return "", fmt.Errorf("invalid auth.oauth.public_url: %w", err)
+			}
+			bypassOAuthOrigin, err = extractOriginFromBase(normBase)
+			if err != nil {
+				return "", fmt.Errorf("invalid auth.oauth.public_url origin: %w", err)
+			}
+		}
+		if explicitOrigin != "" && bypassOAuthOrigin != "" && explicitOrigin != bypassOAuthOrigin {
+			return "", fmt.Errorf("auth.public_origin (%q) conflicts with auth.oauth.public_url origin (%q)", explicitOrigin, bypassOAuthOrigin)
+		}
 		return explicitOrigin, nil
 	}
 
