@@ -55,12 +55,16 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 	// against the staged root inode rejects a post-publish real-directory swap as well.
 	baseRoot, _, err := safefs.OpenPinnedDir(canonicalRoot, "")
 	if err != nil {
+		releasePromotedRefsOnly(canonicalRoot, promotedDirs, pubReleased)
 		return fmt.Errorf("residual paths %v: %w", allRels, err)
 	}
 	defer func() { _ = baseRoot.Close() }()
 
 	openedInfo, statErr := baseRoot.Stat(".")
 	if statErr != nil || expectedRootInfo == nil || !os.SameFile(expectedRootInfo, openedInfo) {
+		//Why: Release in-memory pubRefs without touching the mismatched
+		// filesystem so rootStates does not leak or poison a recreated root.
+		releasePromotedRefsOnly(canonicalRoot, promotedDirs, pubReleased)
 		if statErr != nil {
 			return fmt.Errorf("residual paths %v: stat destination root: %w", allRels, statErr)
 		}
@@ -136,4 +140,15 @@ func rollbackPublishedRecords(canonicalRoot string, expectedRootInfo os.FileInfo
 		return fmt.Errorf("residual paths %v: %w", residual, firstErr)
 	}
 	return dirErr
+}
+
+func releasePromotedRefsOnly(canonicalRoot string, promotedDirs []string, pubReleased *bool) {
+	st, unlock := lockRootDir(canonicalRoot)
+	if pubReleased == nil || !*pubReleased {
+		if pubReleased != nil {
+			*pubReleased = true
+		}
+		_ = st.releasePublishedDirs(promotedDirs)
+	}
+	unlock()
 }

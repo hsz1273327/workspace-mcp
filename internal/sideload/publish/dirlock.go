@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"os"
 	"path/filepath"
 	"sync"
 
@@ -50,14 +51,19 @@ func lockRootDir(canonicalRoot string) (*rootDirState, func()) {
 
 	st.mu.Lock()
 	return st, func() {
-		//Why: Compute emptiness while holding st.mu, then check st.refs == 0 under
-		// rootStatesMu so idle map entries are reclaimed without data races.
-		empty := len(st.tracked) == 0
 		st.mu.Unlock()
 		rootStatesMu.Lock()
 		st.refs--
-		if st.refs == 0 && empty {
-			delete(rootStates, canonicalRoot)
+		if st.refs == 0 {
+			//Why: Re-acquire st.mu under rootStatesMu (consistent lock order
+			// rootStatesMu -> st.mu, while refs == 0 blocks new acquisitions)
+			// so emptiness is verified atomically with map deletion.
+			st.mu.Lock()
+			empty := len(st.tracked) == 0
+			st.mu.Unlock()
+			if empty && rootStates[canonicalRoot] == st {
+				delete(rootStates, canonicalRoot)
+			}
 		}
 		rootStatesMu.Unlock()
 	}
@@ -87,8 +93,12 @@ func (s *rootDirState) recordCreated(created []safefs.CreatedDir) {
 		if d.Rel == "" || d.Rel == "." || d.Info == nil {
 			continue
 		}
-		if _, exists := s.tracked[d.Rel]; !exists {
+		if existing, exists := s.tracked[d.Rel]; !exists {
 			s.tracked[d.Rel] = &trackedDir{dir: d}
+		} else if !os.SameFile(existing.dir.Info, d.Info) {
+			//Why: Refresh metadata if a root or directory was recreated with a
+			// new inode so subsequent pruning verifies against the live directory.
+			existing.dir = d
 		}
 	}
 }

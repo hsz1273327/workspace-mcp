@@ -1,10 +1,12 @@
 package publish
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
@@ -733,5 +735,144 @@ func TestSharedAncestorPublishRollbackBothOrders(t *testing.T) {
 				t.Fatalf("expected shared/ to be pruned after both rollbacks, statErr=%v", statErr)
 			}
 		})
+	}
+}
+
+func TestParallelStagePublishRollbackRaceAndReclamation(t *testing.T) {
+	dest := t.TempDir()
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "payload.bin")
+	if err := os.WriteFile(srcFile, []byte("parallel-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 8
+	const rounds = 4
+	start := make(chan struct{})
+	errCh := make(chan error, workers*rounds)
+	var wg sync.WaitGroup
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for r := 0; r < rounds; r++ {
+				rel := filepath.ToSlash(filepath.Join("shared", fmt.Sprintf("w%d", id), fmt.Sprintf("r%d.bin", r)))
+				batch, sErr := Stage(dest, []ArtifactSpec{{
+					SourceRoot: srcDir,
+					SourcePath: srcFile,
+					RelPath:    rel,
+					MIME:       "application/octet-stream",
+				}}, Limits{})
+				if sErr != nil {
+					errCh <- fmt.Errorf("w%d r%d Stage: %w", id, r, sErr)
+					return
+				}
+				if (id+r)%2 == 0 {
+					if cErr := batch.Cleanup(); cErr != nil {
+						errCh <- fmt.Errorf("w%d r%d Cleanup: %w", id, r, cErr)
+						return
+					}
+				} else {
+					_, rb, pErr := PublishStaged(batch)
+					if pErr != nil {
+						errCh <- fmt.Errorf("w%d r%d PublishStaged: %w", id, r, pErr)
+						return
+					}
+					if rErr := rb(); rErr != nil {
+						errCh <- fmt.Errorf("w%d r%d rollback: %w", id, r, rErr)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for e := range errCh {
+		t.Fatalf("parallel worker failed: %v", e)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "shared")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected shared/ to be fully pruned after parallel workers finish, statErr=%v", statErr)
+	}
+	rootStatesMu.Lock()
+	_, stillPresent := rootStates[canonicalDest]
+	rootStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected rootStates[%q] to be reclaimed when idle", canonicalDest)
+	}
+}
+
+func TestRollbackRootMismatchReleasesTrackedState(t *testing.T) {
+	parent := t.TempDir()
+	dest := filepath.Join(parent, "dest")
+	if err := os.Mkdir(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "a.bin")
+	if err := os.WriteFile(srcFile, []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := Stage(dest, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcFile,
+		RelPath:    "shared/a.bin",
+		MIME:       "application/octet-stream",
+	}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	_, rb, err := PublishStaged(batch)
+	if err != nil {
+		t.Fatalf("PublishStaged: %v", err)
+	}
+
+	// Replace dest with a brand new directory (different inode).
+	if err := os.RemoveAll(dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rollback must refuse due to inode mismatch AND release tracked state.
+	if err := rb(); err == nil {
+		t.Fatalf("expected rollback to fail on replaced destination root")
+	}
+	rootStatesMu.Lock()
+	_, stillPresent := rootStates[canonicalDest]
+	rootStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected rootStates[%q] to be reclaimed after root-mismatch rollback", canonicalDest)
+	}
+
+	// Subsequent Stage+Cleanup on recreated root must cleanly prune newly created shared/.
+	batch2, err := Stage(dest, []ArtifactSpec{{
+		SourceRoot: srcDir,
+		SourcePath: srcFile,
+		RelPath:    "shared/b.bin",
+		MIME:       "application/octet-stream",
+	}}, Limits{})
+	if err != nil {
+		t.Fatalf("Stage2 on recreated root: %v", err)
+	}
+	if err := batch2.Cleanup(); err != nil {
+		t.Fatalf("Cleanup2 on recreated root: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "shared")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected shared/ on recreated root to be pruned, statErr=%v", statErr)
 	}
 }
