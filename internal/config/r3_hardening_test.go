@@ -195,3 +195,32 @@ func TestR6_PreviewRedisWithOnlyAuthPublicOriginValidates(t *testing.T) {
 		t.Fatalf("expected preview.redis_url with auth.public_origin only to validate, got: %v", err)
 	}
 }
+
+func TestR7_LocalDevBypassRejectsConflictingOAuthAndPreviewOrigin(t *testing.T) {
+	cfg := Default()
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Auth.OAuth.PublicURL = "https://oauth-a.example.com"
+	cfg.Preview.PublicURL = "https://preview-b.example.com"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "conflicts with auth origin") {
+		t.Fatalf("expected preview/auth origin conflict in local_dev_bypass mode, got: %v", err)
+	}
+}
+
+func TestR7_CloudflareTeamDomainUsesStrictHTTPSOrigin(t *testing.T) {
+	badDomains := []string{
+		"http://team.cloudflareaccess.com",
+		"https://:443",
+		"https://team.cloudflareaccess.com:",
+		"https://team.cloudflareaccess.com:70000",
+		"https://*.cloudflareaccess.com",
+		"https://team%3f.cloudflareaccess.com",
+		"https://team.cloudflareaccess.com/path",
+	}
+	for _, d := range badDomains {
+		cf := CloudflareAccessConfig{TeamDomain: d, Audience: "aud-123"}
+		if err := validateCloudflareAccessConfig(cf); err == nil {
+			t.Errorf("expected validateCloudflareAccessConfig to reject %q", d)
+		}
+	}
+}

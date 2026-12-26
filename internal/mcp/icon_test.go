@@ -207,7 +207,7 @@ func TestServerInfoIcons(t *testing.T) {
 	t.Run("uses auth.oauth.public_url when configured", func(t *testing.T) {
 		deps := newTestDeps(t, true)
 		deps.Config.Auth.OAuth.PublicURL = "https://mcp.example.com/"
-		deps.Config.Preview.PublicURL = "https://preview.example.com"
+		deps.Config.Preview.PublicURL = "https://mcp.example.com/preview"
 
 		info := connectAndReadServerInfo(t, deps)
 		if info.Name != "workspace-mcp" || info.Title != "Workspace MCP" {

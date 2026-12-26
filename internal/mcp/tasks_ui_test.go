@@ -814,3 +814,12 @@ func TestTasksDashboardAndIconPublicBaseFallbackToAuthPublicOrigin(t *testing.T)
 		t.Fatalf("resolvePublicBaseURL fallback: got %q, want %q", got, "https://cf-only.example.com")
 	}
 }
+
+func TestResolvePublicBaseURLPrefersPreviewPathPrefixOverAuthPublicOrigin(t *testing.T) {
+	cfg := config.Default()
+	cfg.Auth.PublicOrigin = "https://proxy.example.com"
+	cfg.Preview.PublicURL = "https://proxy.example.com/mcp-prefix/"
+	if got := resolvePublicBaseURL(cfg); got != "https://proxy.example.com/mcp-prefix" {
+		t.Fatalf("resolvePublicBaseURL precedence: got %q, want %q", got, "https://proxy.example.com/mcp-prefix")
+	}
+}

@@ -34,13 +34,15 @@ func resolvePublicBaseURL(cfg *config.Config) string {
 	if cfg == nil {
 		return ""
 	}
+	//Why: Keep path-capable public URLs (oauth.public_url, preview.public_url) ahead of
+	// pathless auth.public_origin so reverse-proxy path prefixes are preserved on icon URLs.
 	if base := strings.TrimRight(strings.TrimSpace(cfg.Auth.OAuth.PublicURL), "/"); base != "" {
 		return base
 	}
-	if base := strings.TrimRight(strings.TrimSpace(cfg.Auth.PublicOrigin), "/"); base != "" {
+	if base := strings.TrimRight(strings.TrimSpace(cfg.Preview.PublicURL), "/"); base != "" {
 		return base
 	}
-	return strings.TrimRight(strings.TrimSpace(cfg.Preview.PublicURL), "/")
+	return strings.TrimRight(strings.TrimSpace(cfg.Auth.PublicOrigin), "/")
 }
 
 func serverIcons(cfg *config.Config) []sdkmcp.Icon {

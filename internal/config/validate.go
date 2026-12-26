@@ -201,7 +201,12 @@ func validateAuthConfig(auth AuthConfig, listenHost, workspaceRoot string) (stri
 		if explicitOrigin != "" && bypassOAuthOrigin != "" && explicitOrigin != bypassOAuthOrigin {
 			return "", fmt.Errorf("auth.public_origin (%q) conflicts with auth.oauth.public_url origin (%q)", explicitOrigin, bypassOAuthOrigin)
 		}
-		return explicitOrigin, nil
+		//Why: Propagate bypassOAuthOrigin when explicit auth.public_origin is omitted so
+		// validatePreviewConfig enforces preview/auth origin parity consistently with non-bypass mode.
+		if explicitOrigin != "" {
+			return explicitOrigin, nil
+		}
+		return bypassOAuthOrigin, nil
 	}
 
 	// Per-client RBAC policies under auth.oauth.builtin.clients are keyed by the

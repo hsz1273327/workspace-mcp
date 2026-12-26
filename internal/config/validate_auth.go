@@ -7,16 +7,21 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/netguard"
 )
 
 func validateCloudflareAccessConfig(cf CloudflareAccessConfig) error {
 	domain := strings.TrimSpace(cf.TeamDomain)
 	aud := strings.TrimSpace(cf.Audience)
-	if err := validateHTTPSURL(domain, "auth.cloudflare_access.team_domain"); err != nil {
-		return fmt.Errorf("invalid auth.cloudflare_access.team_domain when cloudflare_access auth is enabled: %w", err)
-	}
-	parsedDomain, _ := url.Parse(domain)
-	if parsedDomain == nil || parsedDomain.User != nil || parsedDomain.ForceQuery || parsedDomain.RawQuery != "" || parsedDomain.Fragment != "" || strings.ContainsAny(domain, "?#") || (parsedDomain.Path != "" && parsedDomain.Path != "/") {
+	//Why: Use netguard.StrictOrigin so malformed trust-anchor origins (hostless :443,
+	// empty/out-of-range ports, wildcards, or percent-encoded host delimiters) fail closed
+	// at startup instead of reaching JWT issuer / JWKS URL construction.
+	normOrigin, err := netguard.StrictOrigin(domain)
+	if err != nil || !strings.HasPrefix(normOrigin, "https://") {
+		if err != nil {
+			return fmt.Errorf("invalid auth.cloudflare_access.team_domain when cloudflare_access auth is enabled: %w", err)
+		}
 		return errors.New("auth.cloudflare_access.team_domain must be a bare https:// origin without userinfo, path, query, or fragment")
 	}
 	if aud == "" {
