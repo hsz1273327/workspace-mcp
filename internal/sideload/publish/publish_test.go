@@ -61,8 +61,9 @@ func TestStageDoesNotCreateTargetSubdirsAndPublishesCleanly(t *testing.T) {
 	if err != nil || string(got) != "png-data" {
 		t.Fatalf("unexpected published content: %q, err=%v", string(got), err)
 	}
-	if _, statErr := os.Stat(filepath.Join(destDir, stageDirName)); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected staging wrapper dir to be pruned after publish, got %v", statErr)
+	entries, readErr := os.ReadDir(filepath.Join(destDir, stageDirName))
+	if readErr != nil || len(entries) != 0 {
+		t.Fatalf("expected staging wrapper to contain 0 batch dirs after publish, got entries=%d err=%v", len(entries), readErr)
 	}
 }
 
@@ -96,8 +97,9 @@ func TestStageCleanupRemovesOnlyOwnPrivateBatchDir(t *testing.T) {
 	if len(out) != 1 || out[0].Path != "shared/b.txt" {
 		t.Fatalf("unexpected b2 output: %+v", out)
 	}
-	if _, statErr := os.Stat(filepath.Join(destDir, stageDirName)); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected staging dir pruned after last batch, got %v", statErr)
+	entries, readErr := os.ReadDir(filepath.Join(destDir, stageDirName))
+	if readErr != nil || len(entries) != 0 {
+		t.Fatalf("expected staging wrapper to contain 0 batch dirs after cleanup/publish, got entries=%d err=%v", len(entries), readErr)
 	}
 }
 
@@ -162,6 +164,9 @@ func TestValidationAndLimits(t *testing.T) {
 	}
 	if _, err := Stage(destDir, []ArtifactSpec{{SourcePath: f1, RelPath: stageDirName + "/x.txt"}}, Limits{}); !isCode(err, errcode.InvalidArtifact) {
 		t.Fatalf("expected InvalidArtifact for reserved stage prefix, got %v", err)
+	}
+	if _, err := Stage(destDir, []ArtifactSpec{{SourcePath: f1, RelPath: ".WORKSPACE-MCP-STAGE/x.txt"}}, Limits{}); !isCode(err, errcode.InvalidArtifact) {
+		t.Fatalf("expected InvalidArtifact for mixed-case reserved stage prefix, got %v", err)
 	}
 	if _, err := Stage(destDir, []ArtifactSpec{{SourcePath: f1, RelPath: "../escape.txt"}}, Limits{}); !isCode(err, errcode.InvalidArtifact) {
 		t.Fatalf("expected InvalidArtifact for traversal, got %v", err)
@@ -342,5 +347,85 @@ func TestConcurrentStageSerializedPublish(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(destDir, rel)); err != nil {
 			t.Fatalf("expected %s to exist: %v", rel, err)
 		}
+	}
+}
+
+func TestIdentityVerificationFailureRollsBackCurrentItemAndDirs(t *testing.T) {
+	srcDir := t.TempDir()
+	destDir := t.TempDir()
+	f1 := writeTempFile(t, srcDir, "1.txt", "first")
+	f2 := writeTempFile(t, srcDir, "2.txt", "second")
+
+	origVerify := verifyPublishedFileFn
+	t.Cleanup(func() { verifyPublishedFileFn = origVerify })
+
+	calls := 0
+	verifyPublishedFileFn = func(destRoot *os.Root, targetRel string, stagedInfo os.FileInfo) error {
+		calls++
+		if calls == 2 {
+			return errors.New("injected identity mismatch")
+		}
+		return origVerify(destRoot, targetRel, stagedInfo)
+	}
+
+	_, err := StageAndPublish(destDir, []ArtifactSpec{
+		{SourcePath: f1, RelPath: "d1/sub/1.txt"},
+		{SourcePath: f2, RelPath: "d2/sub/2.txt"},
+	}, Limits{})
+	if !isCode(err, errcode.ExecFailed) {
+		t.Fatalf("expected ExecFailed on identity verification failure, got %v", err)
+	}
+	for _, rel := range []string{"d1/sub/1.txt", "d2/sub/2.txt", "d1", "d2"} {
+		if _, statErr := os.Stat(filepath.Join(destDir, rel)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected %q rolled back completely, got %v", rel, statErr)
+		}
+	}
+}
+
+func TestConcurrentStageAndCleanupNoRace(t *testing.T) {
+	srcDir := t.TempDir()
+	destDir := t.TempDir()
+	f := writeTempFile(t, srcDir, "item.txt", "payload")
+
+	var wg sync.WaitGroup
+	var pubMu sync.Mutex
+	errs := make(chan error, 80)
+
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				rel := filepath.ToSlash(filepath.Join("out", string(rune('a'+id)), string(rune('0'+i))+".txt"))
+				batch, err := Stage(destDir, []ArtifactSpec{{SourcePath: f, RelPath: rel}}, Limits{})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if i%2 == 0 {
+					if cErr := batch.Cleanup(); cErr != nil {
+						errs <- cErr
+						return
+					}
+					continue
+				}
+				pubMu.Lock()
+				_, pErr := PublishStaged(batch)
+				pubMu.Unlock()
+				if pErr != nil {
+					errs <- pErr
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Stage/Cleanup/Publish failed: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(destDir, stageDirName))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("expected 0 residual batch dirs, got %d (err=%v)", len(entries), err)
 	}
 }

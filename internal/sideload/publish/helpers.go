@@ -48,7 +48,9 @@ func validateSpecs(items []ArtifactSpec, limits Limits) ([]validatedSpec, error)
 		if err != nil {
 			return nil, errcode.Wrap(errcode.InvalidArtifact, "invalid artifact relative path", err)
 		}
-		if segs[0] == stageDirName {
+		//Why: Reject case-variants of the reserved staging prefix so case-insensitive
+		// filesystems (Windows, default macOS) cannot alias .workspace-mcp-stage.
+		if strings.EqualFold(segs[0], stageDirName) {
 			return nil, errcode.Newf(errcode.InvalidArtifact, "artifact path %q uses reserved staging prefix", item.RelPath)
 		}
 		cleanRel := filepath.ToSlash(filepath.Join(segs...))
@@ -80,6 +82,17 @@ func remainingBudget(limits Limits, totalBytes int64) (int64, error) {
 		}
 	}
 	return copyLimit, nil
+}
+
+func verifyPublishedFile(destRoot *os.Root, targetRel string, stagedInfo os.FileInfo) error {
+	finalInfo, err := destRoot.Lstat(targetRel)
+	if err != nil {
+		return err
+	}
+	if !finalInfo.Mode().IsRegular() || stagedInfo == nil || !os.SameFile(stagedInfo, finalInfo) {
+		return fmt.Errorf("published file %q inode or type mismatch", targetRel)
+	}
+	return nil
 }
 
 func mapPublishLinkError(relPath string, linkErr, rbErr error) error {

@@ -14,6 +14,9 @@ import (
 
 const stageDirName = ".workspace-mcp-stage"
 
+// verifyPublishedFileFn is overridden only in unit tests to simulate post-link verification failures.
+var verifyPublishedFileFn = verifyPublishedFile
+
 // syncDirFn is overridden only in unit tests to simulate directory fsync failures.
 var syncDirFn = syncDirRoot
 
@@ -107,9 +110,9 @@ func (b *StagedBatch) Cleanup() error {
 		b.stageParent = nil
 	}
 	if b.destRoot != nil {
-		//Why: Best-effort prune of the shared .workspace-mcp-stage wrapper;
-		// non-empty errors simply mean another concurrent batch is still staging.
-		_ = b.destRoot.Remove(stageDirName)
+		//Why: Never unlink the shared .workspace-mcp-stage wrapper from per-batch
+		// Cleanup; removing it without cross-batch locking would detach a concurrent
+		// Stage that already opened stageParent before creating its batchID subdir.
 		_ = b.destRoot.Close()
 		b.destRoot = nil
 	}
@@ -243,16 +246,19 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, error) {
 			rbErr := errors.Join(rollbackInLock(batch.destRoot, moved, createdDirs), batch.Cleanup())
 			return nil, mapPublishLinkError(item.spec.RelPath, linkErr, rbErr)
 		}
-		finalInfo, fErr := batch.destRoot.Lstat(targetRel)
-		if fErr != nil || !finalInfo.Mode().IsRegular() || item.stagedInfo == nil || !os.SameFile(item.stagedInfo, finalInfo) {
+		//Why: Track the linked item in moved before post-link verification so a
+		// verification failure still rolls back the newly linked file (guarded by
+		// os.SameFile inside rollbackInLock) and allows newly created parent dirs
+		// to be pruned cleanly.
+		moved = append(moved, movedItem{relPath: item.spec.RelPath, fileInfo: item.stagedInfo})
+		if fErr := verifyPublishedFileFn(batch.destRoot, targetRel, item.stagedInfo); fErr != nil {
 			rbErr := errors.Join(rollbackInLock(batch.destRoot, moved, createdDirs), batch.Cleanup())
-			msg := fmt.Sprintf("published artifact %q failed identity verification (residual path %q)", item.spec.RelPath, item.spec.RelPath)
+			msg := fmt.Sprintf("published artifact %q failed identity verification", item.spec.RelPath)
 			if rbErr != nil {
 				msg = fmt.Sprintf("%s (rollback failed: %v)", msg, rbErr)
 			}
 			return nil, errcode.Wrap(errcode.ExecFailed, msg, fErr)
 		}
-		moved = append(moved, movedItem{relPath: item.spec.RelPath, fileInfo: item.stagedInfo})
 		out = append(out, PublishedArtifact{Path: item.spec.RelPath, MIME: item.spec.MIME, SizeBytes: item.sizeBytes})
 	}
 
