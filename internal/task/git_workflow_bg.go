@@ -112,7 +112,7 @@ func (m *Manager) hasActiveRepoCommandOrBGTaskLocked(repoRoot string) bool {
 		//Why: Only tasks explicitly opted in via ReadOnly (e.g. isolated worktree reviews
 		// backed by a downgraded read slot) are non-blocking for repo writes; never infer
 		// read-only exemption from IDPrefix or Kind alone.
-		busy := isActiveBGStatus(t.info.Status) && t.repoRoot == repoRoot && !t.readOnly
+		busy := t.info.Status == BGStatusRunning && t.repoRoot == repoRoot && !t.readOnly
 		t.mu.Unlock()
 		if busy {
 			return true
@@ -297,7 +297,7 @@ func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action str
 	active := 0
 	for _, t := range m.tasks {
 		t.mu.Lock()
-		if isActiveBGStatus(t.info.Status) {
+		if t.info.Status == BGStatusRunning {
 			active++
 		}
 		t.mu.Unlock()

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
@@ -11,22 +12,40 @@ import (
 // taskVisibleToClientInfo enforces both project RBAC scope and per-task owner isolation
 // for non-shared tasks (OwnerClientID set && !SharedOutput).
 //
-// Why: Centralized visibility check ensures list, output tail, and kill endpoints apply
-// identical Fail-Closed rules so restricted clients cannot probe or cancel another
-// client's private sideload task.
+// Why: Owner isolation must be keyed on TrustMultiClient (not HasProjectRestriction),
+// because an unrestricted multi-client deployment still isolates private per-client tasks.
+// Conversely, a project-restricted client can still inspect its own empty-project task
+// (e.g., shared-outbox sideload job) when OwnerClientID matches the authenticated caller.
 func taskVisibleToClientInfo(ctx context.Context, authz *security.ClientAuthorizer, info task.BGTaskInfo) bool {
-	if !taskVisibleToClient(ctx, authz, info.Project) {
-		return false
-	}
 	owner := strings.TrimSpace(info.OwnerClientID)
-	if owner == "" || info.SharedOutput {
-		return true
+	caller := strings.TrimSpace(security.OAuthClientIDFromContext(ctx))
+	multiClient := authz.TrustMode() == security.TrustMultiClient
+
+	if multiClient && owner != "" && !info.SharedOutput {
+		if caller == "" || caller != owner {
+			return false
+		}
+	}
+
+	projectID := strings.TrimSpace(info.Project)
+	if projectID != "" {
+		return taskVisibleToClient(ctx, authz, projectID)
 	}
 	if !authz.HasProjectRestriction(ctx) {
 		return true
 	}
-	caller := strings.TrimSpace(security.OAuthClientIDFromContext(ctx))
-	return caller != "" && caller == owner
+	// Empty-project task viewed by a project-restricted client: allow only if explicitly
+	// owned by this authenticated caller.
+	return owner != "" && caller != "" && caller == owner
+}
+
+func authorizeBGTaskInfo(ctx context.Context, authz *security.ClientAuthorizer, info task.BGTaskInfo) error {
+	if taskVisibleToClientInfo(ctx, authz, info) {
+		return nil
+	}
+	clientID := strings.TrimSpace(security.OAuthClientIDFromContext(ctx))
+	markAuditDenied(ctx)
+	return fmt.Errorf("%w: client %q is not permitted to access background task %q", errAccessDenied, clientID, info.ID)
 }
 
 func taskVisibleToClient(ctx context.Context, authz *security.ClientAuthorizer, projectID string) bool {

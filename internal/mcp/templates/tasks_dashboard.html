@@ -580,7 +580,7 @@ main{max-width:1240px;margin:20px auto;padding:0 20px 56px}
       else failed++;
 
       const prev = prevStatus.get(t.id);
-      if (alertsEnabled && Notification.permission === 'granted' && prev === 'running' && t.status !== 'running') {
+      if (alertsEnabled && Notification.permission === 'granted' && (prev === 'running' || prev === 'queued') && t.status !== 'running' && t.status !== 'queued') {
         new Notification('workspace-mcp task ' + t.status, {
           body: deriveTitle(t) + (t.project ? ' [' + shortProject(t.project) + ']' : '')
         });

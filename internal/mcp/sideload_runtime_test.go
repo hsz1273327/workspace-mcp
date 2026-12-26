@@ -5,17 +5,22 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
 )
 
 type fakeSideloadModule struct {
-	name     string
-	startErr error
-	events   *[]string
+	name       string
+	startErr   error
+	closeErr   error
+	closeDelay time.Duration
+	events     *[]string
 }
 
 func (f *fakeSideloadModule) Name() string { return f.name }
@@ -26,20 +31,27 @@ func (f *fakeSideloadModule) Start(_ *sdkmcp.Server, _ *http.ServeMux) error {
 func (f *fakeSideloadModule) StopAccepting() { *f.events = append(*f.events, "stop:"+f.name) }
 func (f *fakeSideloadModule) CancelActive()  { *f.events = append(*f.events, "cancel:"+f.name) }
 func (f *fakeSideloadModule) Close(_ context.Context) error {
+	if f.closeDelay > 0 {
+		time.Sleep(f.closeDelay)
+	}
 	*f.events = append(*f.events, "close:"+f.name)
-	return nil
+	return f.closeErr
 }
 
-func TestStartSideloadModules_PartialFailureRollsBackLIFO(t *testing.T) {
+func TestStartSideloadModules_PartialFailureRollsBackLIFOAndJoinsErrors(t *testing.T) {
 	var events []string
+	closeBoom := errors.New("close boom")
 	mods := []SideloadModule{
-		&fakeSideloadModule{name: "alpha", events: &events},
+		&fakeSideloadModule{name: "alpha", closeErr: closeBoom, events: &events},
 		&fakeSideloadModule{name: "beta", events: &events},
-		&fakeSideloadModule{name: "gamma", startErr: errors.New("boom"), events: &events},
+		&fakeSideloadModule{name: "gamma", startErr: errors.New("start boom"), events: &events},
 	}
 	_, err := startSideloadModules(nil, http.NewServeMux(), mods)
 	if err == nil {
 		t.Fatal("expected partial startup error")
+	}
+	if !errors.Is(err, closeBoom) {
+		t.Fatalf("expected rollback close error to be joined into startup error, got %v", err)
 	}
 	want := []string{
 		"start:alpha", "start:beta", "start:gamma",
@@ -51,16 +63,71 @@ func TestStartSideloadModules_PartialFailureRollsBackLIFO(t *testing.T) {
 	}
 }
 
-func TestTaskVisibleToClientInfo_OwnerIsolation(t *testing.T) {
-	authz := newTestAuthorizer(t, nil, nil)
-	// Unrestricted context sees all tasks.
-	priv := task.BGTaskInfo{Project: "github.com/a/b", OwnerClientID: "owner-a", SharedOutput: false}
-	if !taskVisibleToClientInfo(context.Background(), authz, priv) {
-		t.Fatal("expected unrestricted context to see private task")
+func TestServerRuntime_ConcurrentCloseSharesResult(t *testing.T) {
+	var events []string
+	wantErr := errors.New("teardown failed")
+	rt := newServerRuntime(http.NewServeMux(), nil, []SideloadModule{
+		&fakeSideloadModule{name: "alpha", closeDelay: 25 * time.Millisecond, closeErr: wantErr, events: &events},
+	})
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = rt.Close(context.Background())
+		}(i)
 	}
-	// Shared output is visible across owners when project check passes.
-	shared := task.BGTaskInfo{Project: "github.com/a/b", OwnerClientID: "owner-a", SharedOutput: true}
-	if !taskVisibleToClientInfo(context.Background(), authz, shared) {
-		t.Fatal("expected shared task to be visible")
+	wg.Wait()
+	for i, err := range errs {
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("caller %d expected shared close error %v, got %v", i, wantErr, err)
+		}
+	}
+}
+
+func TestNewHTTPHandler_RejectsSideloadModules(t *testing.T) {
+	var events []string
+	_, err := NewHTTPHandler(Dependencies{
+		SideloadModules: []SideloadModule{&fakeSideloadModule{name: "alpha", events: &events}},
+	})
+	if err == nil {
+		t.Fatal("expected NewHTTPHandler to reject non-empty SideloadModules")
+	}
+}
+
+func TestTaskVisibleToClientInfo_MultiClientOwnerIsolation(t *testing.T) {
+	// Multi-client with unrestricted allowed_projects must still isolate private tasks.
+	authz := newTestAuthorizer(t, nil, map[string]testClientPolicy{
+		"alice": {AllowedTools: []string{"bg_task"}},
+		"bob":   {AllowedTools: []string{"bg_task"}},
+		"restricted": {
+			AllowedTools:    []string{"bg_task"},
+			AllowedProjects: []string{"github.com/a/b"},
+		},
+	})
+	priv := task.BGTaskInfo{Project: "github.com/a/b", OwnerClientID: "alice", SharedOutput: false}
+	aliceCtx := security.WithOAuthClientID(context.Background(), "alice")
+	bobCtx := security.WithOAuthClientID(context.Background(), "bob")
+	restrictedCtx := security.WithOAuthClientID(context.Background(), "restricted")
+
+	if !taskVisibleToClientInfo(aliceCtx, authz, priv) {
+		t.Fatal("expected owner alice to see her private task")
+	}
+	if taskVisibleToClientInfo(bobCtx, authz, priv) {
+		t.Fatal("expected bob to be denied alice's private task even when allowed_projects is unrestricted")
+	}
+	if taskVisibleToClientInfo(context.Background(), authz, priv) {
+		t.Fatal("expected anonymous context in TrustMultiClient to be denied private task")
+	}
+
+	// Restricted client can still see its own empty-project task (e.g. shared-outbox sideload job).
+	ownEmptyProj := task.BGTaskInfo{Project: "", OwnerClientID: "restricted", SharedOutput: false}
+	if !taskVisibleToClientInfo(restrictedCtx, authz, ownEmptyProj) {
+		t.Fatal("expected restricted client to see its own empty-project task")
+	}
+	otherEmptyProj := task.BGTaskInfo{Project: "", OwnerClientID: "alice", SharedOutput: true}
+	if taskVisibleToClientInfo(restrictedCtx, authz, otherEmptyProj) {
+		t.Fatal("expected restricted client to be denied another client's empty-project task")
 	}
 }

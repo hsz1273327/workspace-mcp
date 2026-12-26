@@ -76,7 +76,7 @@ func (m *Manager) PollBGWithOptions(id string, offset int64, maxBytes int, opts 
 		return nil, err
 	}
 	opts.OutputMode = mode
-	bt, err := m.lookupBGTask(id, opts.Authorize)
+	bt, err := m.lookupBGTaskInfo(id, resolveBGTaskAuthorizer(opts.AuthorizeInfo, opts.Authorize))
 	if err != nil {
 		return nil, err
 	}

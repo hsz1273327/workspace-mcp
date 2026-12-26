@@ -211,6 +211,7 @@ type bgTask struct {
 	notifyOverride   *bool
 	killRequested    bool
 	killRequestedAt  time.Time
+	queuedFinalizing bool
 	runCompleted     bool
 	leaderExited     bool
 	reaped           bool

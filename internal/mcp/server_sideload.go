@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+const sideloadRollbackTimeout = 10 * time.Second
 
 // SideloadModule defines lifecycle hooks for an optional sideloaded capability
 // (e.g. custom_api_tools, comfyui, blender) registered inside ServerRuntime.
@@ -26,9 +29,12 @@ type ServerRuntime struct {
 	Handler         http.Handler
 	ProtectedRoutes []string
 
-	mu      sync.Mutex
-	modules []SideloadModule
-	closed  bool
+	mu        sync.Mutex
+	modules   []SideloadModule
+	closing   bool
+	closeOnce sync.Once
+	closeDone chan struct{}
+	closeErr  error
 }
 
 func newServerRuntime(handler http.Handler, protectedRoutes []string, modules []SideloadModule) *ServerRuntime {
@@ -36,6 +42,7 @@ func newServerRuntime(handler http.Handler, protectedRoutes []string, modules []
 		Handler:         handler,
 		ProtectedRoutes: append([]string(nil), protectedRoutes...),
 		modules:         append([]SideloadModule(nil), modules...),
+		closeDone:       make(chan struct{}),
 	}
 }
 
@@ -48,23 +55,32 @@ func startSideloadModules(srv *sdkmcp.Server, mux *http.ServeMux, modules []Side
 			continue
 		}
 		if err := mod.Start(srv, mux); err != nil {
-			//Why: Roll back already-started sideload modules in LIFO order so partial startup
-			// failures never leak goroutines, sockets, or background sidecar workers.
-			rollbackSideloadModules(started)
-			return nil, fmt.Errorf("start sideload module %q: %w", mod.Name(), err)
+			//Why: Roll back already-started sideload modules in LIFO order with a bounded
+			// context and join rollback errors so startup failures neither hang nor hide leaks.
+			rollbackErr := rollbackSideloadModules(started)
+			return nil, errors.Join(fmt.Errorf("start sideload module %q: %w", mod.Name(), err), rollbackErr)
 		}
 		started = append(started, mod)
 	}
 	return started, nil
 }
 
-func rollbackSideloadModules(started []SideloadModule) {
+func rollbackSideloadModules(started []SideloadModule) error {
+	if len(started) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sideloadRollbackTimeout)
+	defer cancel()
+	var errs []error
 	for i := len(started) - 1; i >= 0; i-- {
 		m := started[i]
 		m.StopAccepting()
 		m.CancelActive()
-		_ = m.Close(context.Background())
+		if err := m.Close(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("rollback close sideload module %q: %w", m.Name(), err))
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // StopAccepting seals all registered sideload modules against new requests (Phase 1).
@@ -73,6 +89,10 @@ func (rt *ServerRuntime) StopAccepting() {
 		return
 	}
 	rt.mu.Lock()
+	if rt.closing {
+		rt.mu.Unlock()
+		return
+	}
 	mods := append([]SideloadModule(nil), rt.modules...)
 	rt.mu.Unlock()
 	for _, m := range mods {
@@ -86,6 +106,10 @@ func (rt *ServerRuntime) CancelActive() {
 		return
 	}
 	rt.mu.Lock()
+	if rt.closing {
+		rt.mu.Unlock()
+		return
+	}
 	mods := append([]SideloadModule(nil), rt.modules...)
 	rt.mu.Unlock()
 	for _, m := range mods {
@@ -94,24 +118,33 @@ func (rt *ServerRuntime) CancelActive() {
 }
 
 // Close tears down all registered sideload modules in reverse (LIFO) order (Phase 4).
+// Concurrent callers block until teardown finishes and observe the identical error result.
 func (rt *ServerRuntime) Close(ctx context.Context) error {
 	if rt == nil {
 		return nil
 	}
-	rt.mu.Lock()
-	if rt.closed {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rt.closeOnce.Do(func() {
+		defer close(rt.closeDone)
+		rt.mu.Lock()
+		rt.closing = true
+		mods := append([]SideloadModule(nil), rt.modules...)
 		rt.mu.Unlock()
-		return nil
-	}
-	rt.closed = true
-	mods := append([]SideloadModule(nil), rt.modules...)
-	rt.mu.Unlock()
 
-	var errs []error
-	for i := len(mods) - 1; i >= 0; i-- {
-		if err := mods[i].Close(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("close sideload module %q: %w", mods[i].Name(), err))
+		var errs []error
+		for i := len(mods) - 1; i >= 0; i-- {
+			if err := mods[i].Close(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("close sideload module %q: %w", mods[i].Name(), err))
+			}
 		}
+		rt.closeErr = errors.Join(errs...)
+	})
+	select {
+	case <-rt.closeDone:
+		return rt.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return errors.Join(errs...)
 }

@@ -31,7 +31,7 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 		}
 		for _, t := range m.tasks {
 			t.mu.Lock()
-			busy := isActiveBGStatus(t.info.Status) && t.repoRoot == trimmedRoot
+			busy := t.info.Status == BGStatusRunning && t.repoRoot == trimmedRoot
 			t.mu.Unlock()
 			if busy {
 				m.mu.Unlock()
@@ -42,7 +42,7 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 	active := 0
 	for _, t := range m.tasks {
 		t.mu.Lock()
-		if isActiveBGStatus(t.info.Status) {
+		if t.info.Status == BGStatusRunning {
 			active++
 		}
 		t.mu.Unlock()

@@ -39,14 +39,15 @@ type spilledLogEntry struct {
 
 // ReadLogOptions configures bg_task(action="read_log").
 type ReadLogOptions struct {
-	Offset       int64
-	MaxBytes     int
-	TailBytes    int
-	Pattern      string
-	ContextLines *int
-	MaxMatches   *int
-	RawOutput    bool
-	Authorize    func(project string) error
+	Offset        int64
+	MaxBytes      int
+	TailBytes     int
+	Pattern       string
+	ContextLines  *int
+	MaxMatches    *int
+	RawOutput     bool
+	Authorize     func(project string) error
+	AuthorizeInfo func(info BGTaskInfo) error
 }
 
 // LogSearchMatch captures one regex hit with surrounding context lines.
@@ -145,7 +146,7 @@ func (m *Manager) ReadLog(id string, opts ReadLogOptions) (*ReadLogResult, error
 		return nil, err
 	}
 
-	target, err := m.resolveLogTarget(id, opts.Authorize)
+	target, err := m.resolveLogTarget(id, opts.Authorize, opts.AuthorizeInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -197,27 +198,25 @@ type logTarget struct {
 	memBuf  *lockedBuffer
 }
 
-func (m *Manager) resolveLogTarget(id string, authorize func(project string) error) (logTarget, error) {
+func (m *Manager) resolveLogTarget(id string, authorize func(project string) error, authorizeInfo func(info BGTaskInfo) error) (logTarget, error) {
 	m.mu.Lock()
 	bt, isBG := m.tasks[id]
 	spilled, isSpilled := m.spilledLogs[id]
 	m.mu.Unlock()
 
+	authInfo := resolveBGTaskAuthorizer(authorizeInfo, authorize)
 	if isBG {
-		bt.mu.Lock()
-		proj := bt.info.Project
-		logPath := bt.info.LogPath
-		bt.mu.Unlock()
-		if authorize != nil {
-			if err := authorize(proj); err != nil {
+		snap := bt.snapshot()
+		if authInfo != nil {
+			if err := authInfo(snap); err != nil {
 				return logTarget{}, err
 			}
 		}
-		return logTarget{project: proj, source: "bg_task", logPath: logPath, memBuf: bt.buf}, nil
+		return logTarget{project: snap.Project, source: "bg_task", logPath: snap.LogPath, memBuf: bt.buf}, nil
 	}
 	if isSpilled {
-		if authorize != nil {
-			if err := authorize(spilled.Project); err != nil {
+		if authInfo != nil {
+			if err := authInfo(BGTaskInfo{ID: spilled.ID, Project: spilled.Project, LogPath: spilled.LogPath}); err != nil {
 				return logTarget{}, err
 			}
 		}

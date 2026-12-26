@@ -138,13 +138,7 @@ func runServer(configPath string) error {
 	shutdownOrch.RegisterResource(SharedResource{
 		Name:           "mcp_sideload_runtime",
 		RequireDrained: true,
-		Close: func() {
-			closeCtx, cancel := context.WithTimeout(context.Background(), defaultTaskDrainTimeout)
-			defer cancel()
-			if cErr := httpRT.Close(closeCtx); cErr != nil {
-				logger.Warn("failed to close MCP sideload runtime", "error", cErr)
-			}
-		},
+		CloseErr:       httpRT.Close,
 	})
 
 	return serveAndDrain(cfg, logger, guard, httpRT.Handler, taskMgr, router, subagentEng, shutdownOrch)

@@ -15,14 +15,6 @@ import (
 // ErrTaskNotFound is returned when a background task ID does not exist or has been evicted.
 var ErrTaskNotFound = errors.New("background task not found")
 
-func (m *Manager) lookupBGTask(id string, authorize func(project string) error) (*bgTask, error) {
-	var authInfo func(info BGTaskInfo) error
-	if authorize != nil {
-		authInfo = func(info BGTaskInfo) error { return authorize(info.Project) }
-	}
-	return m.lookupBGTaskInfo(id, authInfo)
-}
-
 func (m *Manager) lookupBGTaskInfo(id string, authorize func(info BGTaskInfo) error) (*bgTask, error) {
 	m.mu.Lock()
 	bt, ok := m.tasks[id]
@@ -125,11 +117,7 @@ func (m *Manager) WaitBGWithOptions(ctx context.Context, id string, offset int64
 		return nil, err
 	}
 	opts.OutputMode = mode
-	authInfo := opts.AuthorizeInfo
-	if authInfo == nil && opts.Authorize != nil {
-		authInfo = func(info BGTaskInfo) error { return opts.Authorize(info.Project) }
-	}
-	bt, err := m.lookupBGTaskInfo(id, authInfo)
+	bt, err := m.lookupBGTaskInfo(id, resolveBGTaskAuthorizer(opts.AuthorizeInfo, opts.Authorize))
 	if err != nil {
 		return nil, err
 	}
@@ -250,31 +238,28 @@ func (m *Manager) KillBGAuthorizedInfo(id string, authorize func(info BGTaskInfo
 	return &snap, nil
 }
 
+func resolveBGTaskAuthorizer(authorizeInfo func(info BGTaskInfo) error, authorize func(project string) error) func(info BGTaskInfo) error {
+	if authorizeInfo != nil {
+		return authorizeInfo
+	}
+	if authorize != nil {
+		return func(info BGTaskInfo) error { return authorize(info.Project) }
+	}
+	return nil
+}
+
 func (m *Manager) signalKillBGTask(bt *bgTask) {
+	//Why: Queued tasks run their OnCancel cleanup BEFORE publishing BGStatusKilled and
+	// closing doneCh so WaitBG/KillBG waiters never race with queue/resource release.
+	if terminalizeQueuedBGTask(bt, BGStatusKilled, -1, "", true) {
+		return
+	}
+
 	var customCancel func()
 	var runCancel context.CancelFunc
 	var killRunning bool
 
 	bt.mu.Lock()
-	if bt.info.Status == BGStatusQueued {
-		now := time.Now()
-		bt.killRequested = true
-		if bt.killRequestedAt.IsZero() {
-			bt.killRequestedAt = now
-		}
-		bt.info.Status = BGStatusKilled
-		bt.info.ExitCode = -1
-		fin := now
-		bt.info.FinishedAt = &fin
-		customCancel = bt.customCancel
-		bt.customCancel = nil
-		closeDoneOnce(bt)
-		bt.mu.Unlock()
-		if customCancel != nil {
-			customCancel()
-		}
-		return
-	}
 	//Why: Once an in-process Run callback has already returned (runCompleted), a late
 	// KillBG must not flip its clean completion into BGStatusKilled while finalizing.
 	alreadyDone := bt.info.Status != BGStatusRunning || bt.runCompleted

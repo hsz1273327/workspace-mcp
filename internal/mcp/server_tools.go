@@ -309,16 +309,13 @@ func registerBGTaskTool(srv *sdkmcp.Server, deps Dependencies, authz *security.C
 		switch strings.ToLower(strings.TrimSpace(in.Action)) {
 		case "list":
 			tasks := deps.Tasks.ListBG()
-			if authz.HasProjectRestriction(ctx) {
-				filtered := make([]task.BGTaskInfo, 0, len(tasks))
-				for _, item := range tasks {
-					if authz.AuthorizeProject(ctx, item.Project) {
-						filtered = append(filtered, item)
-					}
+			filtered := make([]task.BGTaskInfo, 0, len(tasks))
+			for _, item := range tasks {
+				if taskVisibleToClientInfo(ctx, authz, item) {
+					filtered = append(filtered, item)
 				}
-				tasks = filtered
 			}
-			return jsonToolResult(map[string]any{"tasks": tasks})
+			return jsonToolResult(map[string]any{"tasks": filtered})
 		case "wait":
 			return handleBGTaskWait(ctx, req, deps, authz, in)
 		case "read_log":
@@ -327,10 +324,10 @@ func registerBGTaskTool(srv *sdkmcp.Server, deps Dependencies, authz *security.C
 			if err := authorizeWriteAction(ctx, authz, "bg_task(action=kill)"); err != nil {
 				return nil, nil, err
 			}
-			authFn := func(project string) error {
-				return authorizeProjectID(ctx, authz, project)
+			authFn := func(info task.BGTaskInfo) error {
+				return authorizeBGTaskInfo(ctx, authz, info)
 			}
-			res, err := deps.Tasks.KillBGAuthorized(in.ID, authFn)
+			res, err := deps.Tasks.KillBGAuthorizedInfo(in.ID, authFn)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -342,8 +339,8 @@ func registerBGTaskTool(srv *sdkmcp.Server, deps Dependencies, authz *security.C
 }
 
 func handleBGTaskWait(ctx context.Context, req *sdkmcp.CallToolRequest, deps Dependencies, authz *security.ClientAuthorizer, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
-	authFn := func(project string) error {
-		return authorizeProjectID(ctx, authz, project)
+	authFn := func(info task.BGTaskInfo) error {
+		return authorizeBGTaskInfo(ctx, authz, info)
 	}
 	var (
 		res     *task.PollResult
@@ -359,16 +356,16 @@ func handleBGTaskWait(ctx context.Context, req *sdkmcp.CallToolRequest, deps Dep
 	outputMode := task.BGOutputMode(in.OutputMode)
 	if in.WaitTimeoutSec != nil && *in.WaitTimeoutSec == 0 {
 		res, err = deps.Tasks.PollBGWithOptions(in.ID, in.Offset, in.MaxBytes, task.WaitBGOptions{
-			Authorize:  authFn,
-			TailBytes:  in.TailBytes,
-			OutputMode: outputMode,
-			RawOutput:  in.RawOutput,
+			AuthorizeInfo: authFn,
+			TailBytes:     in.TailBytes,
+			OutputMode:    outputMode,
+			RawOutput:     in.RawOutput,
 		})
 	} else {
 		opts := task.WaitBGOptions{
 			WaitTimeout:     waitDur,
 			MaxWaitOverride: authz.MaxBGWaitTimeout(ctx),
-			Authorize:       authFn,
+			AuthorizeInfo:   authFn,
 			TailBytes:       in.TailBytes,
 			OutputMode:      outputMode,
 			RawOutput:       in.RawOutput,
@@ -409,18 +406,18 @@ func handleBGTaskWait(ctx context.Context, req *sdkmcp.CallToolRequest, deps Dep
 }
 
 func handleBGTaskReadLog(ctx context.Context, deps Dependencies, authz *security.ClientAuthorizer, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
-	authFn := func(project string) error {
-		return authorizeProjectID(ctx, authz, project)
+	authFn := func(info task.BGTaskInfo) error {
+		return authorizeBGTaskInfo(ctx, authz, info)
 	}
 	res, err := deps.Tasks.ReadLog(in.ID, task.ReadLogOptions{
-		Offset:       in.Offset,
-		MaxBytes:     in.MaxBytes,
-		TailBytes:    in.TailBytes,
-		Pattern:      in.Pattern,
-		ContextLines: in.ContextLines,
-		MaxMatches:   in.MaxMatches,
-		RawOutput:    in.RawOutput,
-		Authorize:    authFn,
+		Offset:        in.Offset,
+		MaxBytes:      in.MaxBytes,
+		TailBytes:     in.TailBytes,
+		Pattern:       in.Pattern,
+		ContextLines:  in.ContextLines,
+		MaxMatches:    in.MaxMatches,
+		RawOutput:     in.RawOutput,
+		AuthorizeInfo: authFn,
 	})
 	if err != nil {
 		return nil, nil, err

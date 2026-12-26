@@ -149,9 +149,9 @@ type tasksUIHandler struct {
 	allowCFAuth     bool
 }
 
-func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *security.ClientAuthorizer) {
+func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *security.ClientAuthorizer) []string {
 	if deps.Config == nil || !deps.Config.Server.TasksUIEnabled || deps.Tasks == nil {
-		return
+		return nil
 	}
 	basePath := normalizeTasksPath(deps.Config.Server.TasksPath)
 	ver := deps.Version
@@ -171,15 +171,20 @@ func registerTasksUIRoutes(mux *http.ServeMux, deps Dependencies, authz *securit
 		useBuiltinLogin: deps.OAuthServer != nil && !deps.Config.Auth.LocalDevBypass,
 		allowCFAuth:     strings.EqualFold(strings.TrimSpace(deps.Config.Auth.Mode), "both"),
 	}
+	protected := make([]string, 0, 5)
 	if h.useBuiltinLogin {
 		mux.HandleFunc(basePath+"/login", h.handleLogin)
-		mux.HandleFunc(basePath+"/logout", h.handleLogout)
+		logoutPath := basePath + "/logout"
+		mux.HandleFunc(logoutPath, h.handleLogout)
+		protected = append(protected, logoutPath)
 	}
 	pageHandler := h.withAuth(true, h.handleDashboardPage)
 	mux.Handle(basePath, pageHandler)
 	mux.Handle(basePath+"/", pageHandler)
 	mux.Handle(basePath+"/api", h.withAuth(false, h.handleAPIList))
 	mux.Handle(basePath+"/api/", h.withAuth(false, h.handleAPITask))
+	protected = append(protected, basePath, basePath+"/", basePath+"/api", basePath+"/api/")
+	return protected
 }
 
 // withAuth authenticates dashboard routes and passes (clientID, isBearerAuth) to next.

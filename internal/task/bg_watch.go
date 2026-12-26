@@ -586,7 +586,8 @@ func (m *Manager) cleanExpiredBGTasksLocked(now time.Time) int {
 	removed := 0
 	for id, bt := range m.tasks {
 		bt.mu.Lock()
-		finished := bt.info.Status != BGStatusRunning
+		//Why: Only terminal tasks (not queued or running) are eligible for retention expiry.
+		finished := isTerminalBGStatus(bt.info.Status)
 		ts := bt.info.StartedAt
 		if bt.info.FinishedAt != nil {
 			ts = *bt.info.FinishedAt
@@ -614,7 +615,8 @@ func (m *Manager) pruneFinishedLocked() {
 	var finished []finishedEntry
 	for id, bt := range m.tasks {
 		bt.mu.Lock()
-		if bt.info.Status != BGStatusRunning {
+		//Why: Exclude BGStatusQueued as well as BGStatusRunning so live queued tasks are never evicted.
+		if isTerminalBGStatus(bt.info.Status) {
 			ts := bt.info.StartedAt
 			if bt.info.FinishedAt != nil {
 				ts = *bt.info.FinishedAt

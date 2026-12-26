@@ -17,6 +17,11 @@ import (
 // authentication middleware, along with OAuth 2.0 metadata/endpoints and an unauthenticated
 // health check endpoint.
 func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
+	//Why: NewHTTPHandler discards *ServerRuntime, so starting SideloadModules here would
+	// leak background workers/sockets with no way to StopAccepting/CancelActive/Close them.
+	if len(deps.SideloadModules) > 0 {
+		return nil, errors.New("NewHTTPHandler does not support SideloadModules; use NewHTTPRuntime to own module lifecycle")
+	}
 	rt, err := NewHTTPRuntime(deps)
 	if err != nil {
 		return nil, err
@@ -111,10 +116,10 @@ func NewHTTPRuntime(deps Dependencies) (*ServerRuntime, error) {
 		mux.Handle(preview.URLPathPrefix, deps.Preview.HTTPHandler())
 	}
 
-	protectedRoutes := []string{mcpPath}
-	if deps.Config.Server.TasksUIEnabled {
-		tasksPath := normalizeTasksPath(deps.Config.Server.TasksPath)
-		protectedRoutes = append(protectedRoutes, tasksPath, tasksPath+"/api/")
+	protectedRoutes := make([]string, 0, 8)
+	registerProtected := func(pattern string, handler http.Handler) {
+		mux.Handle(pattern, handler)
+		protectedRoutes = append(protectedRoutes, pattern)
 	}
 
 	if deps.Subagent != nil && deps.Config.Sideload.Subagent.ReviewHTTP.Enabled {
@@ -126,15 +131,14 @@ func NewHTTPRuntime(deps Dependencies) (*ServerRuntime, error) {
 		if reviewPath == "" {
 			reviewPath = "/v1/review"
 		}
-		mux.Handle(reviewPath, reviewHandler)
 		//Why: Derive the authoritative protected route set directly from registered mux routes
 		// so downstream Stage 2a-1 CSRF/auth guards never drift from Layer 0 config.
-		protectedRoutes = append(protectedRoutes, reviewPath)
+		registerProtected(reviewPath, reviewHandler)
 	}
 
-	registerTasksUIRoutes(mux, deps, authz)
+	protectedRoutes = append(protectedRoutes, registerTasksUIRoutes(mux, deps, authz)...)
 
-	mux.Handle(mcpPath, deps.Auth.Middleware(mcpHandler))
+	registerProtected(mcpPath, deps.Auth.Middleware(mcpHandler))
 
 	startedMods, modErr := startSideloadModules(srv, mux, deps.SideloadModules)
 	if modErr != nil {

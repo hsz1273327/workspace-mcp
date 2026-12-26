@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const defaultMaxQueuedBGTasks = 32
+
 // ErrTaskNotQueued is returned when an operation requires a task to be in BGStatusQueued.
 var ErrTaskNotQueued = errors.New("background task is not queued")
 
@@ -22,6 +24,7 @@ type QueuedBGSpec struct {
 	OwnerClientID  string
 	SharedOutput   bool
 	ReadOnly       bool
+	MaxQueueDepth  int // optional queue-depth cap; <= 0 uses defaultMaxQueuedBGTasks
 	NotifyOverride *bool
 	OnCancel       func()
 }
@@ -39,9 +42,55 @@ func closeDoneOnce(bt *bgTask) {
 	}
 }
 
-// EnqueueBGTask atomically reserves a max_bg_tasks slot and inserts a task in BGStatusQueued
-// without spawning a child process. If the caller later hits a downstream queue_full error,
-// it must call FailQueuedBGTask or CancelQueuedBGTask to release the slot cleanly.
+// terminalizeQueuedBGTask atomically claims a queued task for finalization, runs its
+// OnCancel cleanup outside bt.mu, and only then publishes the terminal status, FinishedAt,
+// and closes doneCh. This upholds the cleanup-before-publish invariant so WaitBG/KillBG
+// waiters never observe a terminal task before queue/resource cleanup has completed.
+func terminalizeQueuedBGTask(bt *bgTask, status BGStatus, exitCode int, summary string, markKill bool) bool {
+	if bt == nil {
+		return false
+	}
+	if !isTerminalBGStatus(status) {
+		status = BGStatusFailed
+	}
+	var customCancel func()
+	bt.mu.Lock()
+	if bt.info.Status != BGStatusQueued || bt.queuedFinalizing {
+		bt.mu.Unlock()
+		return false
+	}
+	bt.queuedFinalizing = true
+	if markKill {
+		bt.killRequested = true
+		if bt.killRequestedAt.IsZero() {
+			bt.killRequestedAt = time.Now()
+		}
+	}
+	customCancel = bt.customCancel
+	bt.customCancel = nil
+	bt.mu.Unlock()
+
+	if customCancel != nil {
+		customCancel()
+	}
+
+	now := time.Now()
+	bt.mu.Lock()
+	if summary != "" && bt.buf != nil {
+		_, _ = bt.buf.Write([]byte(summary))
+	}
+	bt.info.Status = status
+	bt.info.ExitCode = exitCode
+	bt.info.FinishedAt = &now
+	closeDoneOnce(bt)
+	bt.mu.Unlock()
+	return true
+}
+
+// EnqueueBGTask atomically checks the queue-depth limit and inserts a task in BGStatusQueued
+// without consuming a running max_bg_tasks slot or holding repo locks while waiting.
+// If the caller later hits a downstream queue_full error, it must call FailQueuedBGTask or
+// CancelQueuedBGTask to release the queued entry cleanly.
 func (m *Manager) EnqueueBGTask(spec QueuedBGSpec) (*BGTaskInfo, error) {
 	if m == nil {
 		return nil, errors.New("task manager is nil")
@@ -49,6 +98,10 @@ func (m *Manager) EnqueueBGTask(spec QueuedBGSpec) (*BGTaskInfo, error) {
 	prefix := strings.TrimSpace(spec.IDPrefix)
 	if prefix == "" {
 		prefix = "bg"
+	}
+	maxQueue := spec.MaxQueueDepth
+	if maxQueue <= 0 {
+		maxQueue = defaultMaxQueuedBGTasks
 	}
 	id := fmt.Sprintf("%s-%d", prefix, m.seq.Add(1))
 	now := time.Now()
@@ -58,17 +111,17 @@ func (m *Manager) EnqueueBGTask(spec QueuedBGSpec) (*BGTaskInfo, error) {
 		m.mu.Unlock()
 		return nil, errors.New("task manager is shutting down")
 	}
-	active := 0
+	queued := 0
 	for _, t := range m.tasks {
 		t.mu.Lock()
-		if isActiveBGStatus(t.info.Status) {
-			active++
+		if t.info.Status == BGStatusQueued && !t.queuedFinalizing {
+			queued++
 		}
 		t.mu.Unlock()
 	}
-	if m.limits.MaxBGTasks > 0 && active+m.pendingBG >= m.limits.MaxBGTasks {
+	if queued >= maxQueue {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+		return nil, fmt.Errorf("maximum queued background tasks (%d) reached", maxQueue)
 	}
 	bt := &bgTask{
 		info: BGTaskInfo{
@@ -96,9 +149,10 @@ func (m *Manager) EnqueueBGTask(spec QueuedBGSpec) (*BGTaskInfo, error) {
 	return &snap, nil
 }
 
-// StartQueuedBGTask atomically transitions a queued task into BGStatusRunning.
-// If the task was already canceled/killed or the manager is shutting down, an error is
-// returned and the caller must abort without spawning a child process.
+// StartQueuedBGTask atomically acquires a running max_bg_tasks slot and transitions a
+// queued task into BGStatusRunning. If the task was already canceled/killed, finalizing,
+// the manager is shutting down, or running capacity is full, an error is returned and the
+// caller must abort without spawning a child process.
 func (m *Manager) StartQueuedBGTask(id string, cancel context.CancelFunc, customCancel func()) (*BGTaskInfo, error) {
 	if m == nil {
 		return nil, errors.New("task manager is nil")
@@ -113,12 +167,28 @@ func (m *Manager) StartQueuedBGTask(id string, cancel context.CancelFunc, custom
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: %q", ErrTaskNotFound, id)
 	}
+	running := 0
+	for _, t := range m.tasks {
+		if t == bt {
+			continue
+		}
+		t.mu.Lock()
+		if t.info.Status == BGStatusRunning {
+			running++
+		}
+		t.mu.Unlock()
+	}
 	bt.mu.Lock()
-	if bt.info.Status != BGStatusQueued || bt.killRequested {
+	if bt.info.Status != BGStatusQueued || bt.killRequested || bt.queuedFinalizing {
 		status := bt.info.Status
 		bt.mu.Unlock()
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: %q has status %s", ErrTaskNotQueued, id, status)
+	}
+	if m.limits.MaxBGTasks > 0 && running+m.pendingBG >= m.limits.MaxBGTasks {
+		bt.mu.Unlock()
+		m.mu.Unlock()
+		return nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
 	}
 	bt.info.Status = BGStatusRunning
 	bt.info.StartedAt = time.Now()
@@ -132,13 +202,10 @@ func (m *Manager) StartQueuedBGTask(id string, cancel context.CancelFunc, custom
 }
 
 // FailQueuedBGTask atomically terminalizes a queued task (e.g. on queue_full rollback
-// before execution starts), releasing its concurrency slot immediately.
+// before execution starts), running OnCancel before publishing terminal state.
 func (m *Manager) FailQueuedBGTask(id string, status BGStatus, exitCode int, summary string) (*BGTaskInfo, bool) {
 	if m == nil {
 		return nil, false
-	}
-	if !isTerminalBGStatus(status) {
-		status = BGStatusFailed
 	}
 	m.mu.Lock()
 	bt, ok := m.tasks[id]
@@ -146,33 +213,15 @@ func (m *Manager) FailQueuedBGTask(id string, status BGStatus, exitCode int, sum
 	if !ok {
 		return nil, false
 	}
-	var customCancel func()
-	bt.mu.Lock()
-	if bt.info.Status != BGStatusQueued {
-		bt.mu.Unlock()
+	if !terminalizeQueuedBGTask(bt, status, exitCode, summary, false) {
 		return nil, false
-	}
-	now := time.Now()
-	bt.info.Status = status
-	bt.info.ExitCode = exitCode
-	bt.info.FinishedAt = &now
-	customCancel = bt.customCancel
-	bt.customCancel = nil
-	if summary != "" && bt.buf != nil {
-		_, _ = bt.buf.Write([]byte(summary))
-	}
-	closeDoneOnce(bt)
-	bt.mu.Unlock()
-
-	if customCancel != nil {
-		customCancel()
 	}
 	snap := bt.snapshot()
 	return &snap, true
 }
 
-// CancelQueuedBGTask atomically cancels a task still in BGStatusQueued, transitioning it
-// directly to BGStatusKilled without spawning any process.
+// CancelQueuedBGTask atomically cancels a task still in BGStatusQueued, running OnCancel
+// before transitioning it directly to BGStatusKilled without spawning any process.
 func (m *Manager) CancelQueuedBGTask(id string) (*BGTaskInfo, error) {
 	if m == nil {
 		return nil, errors.New("task manager is nil")
@@ -183,26 +232,9 @@ func (m *Manager) CancelQueuedBGTask(id string) (*BGTaskInfo, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTaskNotFound, id)
 	}
-	var customCancel func()
-	bt.mu.Lock()
-	if bt.info.Status != BGStatusQueued {
-		status := bt.info.Status
-		bt.mu.Unlock()
-		return nil, fmt.Errorf("%w: %q has status %s", ErrTaskNotQueued, id, status)
-	}
-	now := time.Now()
-	bt.killRequested = true
-	bt.killRequestedAt = now
-	bt.info.Status = BGStatusKilled
-	bt.info.ExitCode = -1
-	bt.info.FinishedAt = &now
-	customCancel = bt.customCancel
-	bt.customCancel = nil
-	closeDoneOnce(bt)
-	bt.mu.Unlock()
-
-	if customCancel != nil {
-		customCancel()
+	if !terminalizeQueuedBGTask(bt, BGStatusKilled, -1, "", true) {
+		snap := bt.snapshot()
+		return nil, fmt.Errorf("%w: %q has status %s", ErrTaskNotQueued, id, snap.Status)
 	}
 	snap := bt.snapshot()
 	return &snap, nil
