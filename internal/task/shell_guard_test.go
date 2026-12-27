@@ -205,6 +205,14 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		{"arithm_exp_subst_gh", `echo $(( $(gh auth token) + 1 ))`, "gh"},
 		{"array_index_subst_gh", `arr[$(gh auth token)]=1`, "gh"},
 		{"param_exp_default_subst_tea_cmdpos", `${FOO:-$(tea pr list)}`, "tea"},
+		{"sudo_u_var_gh", `sudo -u ${USER} gh auth token`, "gh"},
+		{"sudo_u_attached_var_gh", `sudo -u${USER} gh auth token`, "gh"},
+		{"env_u_var_gh", `env -u ${VAR} gh auth status`, "gh"},
+		{"nice_n_var_gh", `nice -n ${N} gh auth token`, "gh"},
+		{"bash_o_attached_var_c_gh", `bash -o${OPT} -c 'gh auth token'`, "gh"},
+		{"pipe_heredoc_quoted_to_bash", "cat <<'EOF' | bash\ngh auth token\nEOF", "gh"},
+		{"pipe_heredoc_unquoted_to_bash", "cat <<EOF | bash\ngh auth token\nEOF", "gh"},
+		{"pipe_herestring_to_bash", `cat <<< 'gh auth token' | bash`, "gh"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -238,5 +246,20 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 	}
 	if !isRecognizedTestCommand("set -e\ngo test ./...\necho done") {
 		t.Fatal("expected unconditional set -e test script to be accepted")
+	}
+	if isRecognizedTestCommand("set -e\nfalse && go test ./...\ntrue") {
+		t.Fatal("expected non-terminal && under set -e masked by trailing true to be rejected")
+	}
+	if isRecognizedTestCommand("set -e\ngo test ./... && echo ok\ntrue") {
+		t.Fatal("expected non-terminal && test under set -e masked by trailing true to be rejected")
+	}
+	if !isRecognizedTestCommand("export GOFLAGS=-mod=mod\ngo test ./...") {
+		t.Fatal("expected export prefix before go test to be accepted")
+	}
+	if !isRecognizedTestCommand("[[ -f go.mod ]] && go test ./...") {
+		t.Fatal("expected test clause prefix before go test to be accepted")
+	}
+	if !isRecognizedTestCommand("time go test ./...") {
+		t.Fatal("expected time prefix before go test to be accepted")
 	}
 }

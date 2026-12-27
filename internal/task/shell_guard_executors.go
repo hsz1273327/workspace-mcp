@@ -3,6 +3,8 @@ package task
 import (
 	"path"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // executorScanState tracks argument-level command execution patterns inside a
@@ -197,12 +199,16 @@ func (s *executorScanState) flushFindExec(depth int) (string, bool) {
 	if len(s.findExecArgs) == 0 {
 		return "", false
 	}
-	//Why: Single-quote each find -exec/-execdir/-ok/-okdir token before recursing
+	//Why: Quote each find -exec/-execdir/-ok/-okdir token with syntax.Quote before recursing
 	// into detectForbiddenShellCLIDepth so nested `sh -c '...'` payloads retain their
-	// argument boundaries and cannot bypass the forge CLI guard.
+	// argument boundaries and unquotable inputs fail closed.
 	quoted := make([]string, 0, len(s.findExecArgs))
 	for _, arg := range s.findExecArgs {
-		quoted = append(quoted, "'"+strings.ReplaceAll(arg, "'", `'\''`)+"'")
+		q, err := syntax.Quote(arg, syntax.LangBash)
+		if err != nil {
+			return "parse-error", true
+		}
+		quoted = append(quoted, q)
 	}
 	return detectForbiddenShellCLIDepth(strings.Join(quoted, " "), depth+1)
 }
@@ -293,7 +299,7 @@ func extractCodeStringLiterals(code string) []string {
 func matchShellCommandPrefix(tok string) (string, bool) {
 	base := path.Base(tok)
 	switch base {
-	case "if", "then", "else", "elif", "do", "while", "until", "!", "time", "env", "command", "exec", "nohup", "builtin", "sudo", "xargs", "timeout", "nice", "busybox", "toybox":
+	case "time", "env", "command", "exec", "nohup", "builtin", "sudo", "xargs", "timeout", "nice", "busybox", "toybox":
 		return base, true
 	default:
 		return "", false
@@ -397,21 +403,7 @@ func wrapperOptionTakesArg(wrapper, opt string) bool {
 
 func isShellEnvAssignment(tok string) bool {
 	eq := strings.IndexByte(tok, '=')
-	if eq <= 0 {
-		return false
-	}
-	for i := 0; i < eq; i++ {
-		c := tok[i]
-		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isLetter {
-			return false
-		}
-		if i > 0 && !isLetter && !isDigit {
-			return false
-		}
-	}
-	return true
+	return eq > 0 && syntax.ValidName(tok[:eq])
 }
 
 func matchForbiddenForgeCLI(tok string) (string, bool) {

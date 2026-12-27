@@ -63,13 +63,15 @@ func inspectShellStmt(stmt *syntax.Stmt, pipedInputs []string, depth int) (strin
 	if stmt == nil {
 		return "", false
 	}
-	if stmt.Cmd == nil {
-		// Standalone redirections (no command) still need substitution checks.
-		for _, r := range stmt.Redirs {
-			if fb, blocked := scanRedirectSubsts(r, depth); blocked {
-				return fb, true
-			}
+	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok {
+		return inspectCallExpr(call, stmt.Redirs, pipedInputs, depth)
+	}
+	for _, r := range stmt.Redirs {
+		if fb, blocked := scanRedirectSubsts(r, depth); blocked {
+			return fb, true
 		}
+	}
+	if stmt.Cmd == nil {
 		return "", false
 	}
 
@@ -79,7 +81,7 @@ func inspectShellStmt(stmt *syntax.Stmt, pipedInputs []string, depth int) (strin
 			if fb, blocked := inspectShellStmt(cmd.X, pipedInputs, depth); blocked {
 				return fb, true
 			}
-			nextPipe := extractCallNonFlagArgs(cmd.X)
+			nextPipe := extractPipedInputs(cmd.X)
 			return inspectShellStmt(cmd.Y, nextPipe, depth)
 		}
 		if fb, blocked := inspectShellStmt(cmd.X, pipedInputs, depth); blocked {
@@ -87,23 +89,10 @@ func inspectShellStmt(stmt *syntax.Stmt, pipedInputs []string, depth int) (strin
 		}
 		return inspectShellStmt(cmd.Y, nil, depth)
 
-	case *syntax.CallExpr:
-		return inspectCallExpr(cmd, stmt.Redirs, pipedInputs, depth)
-
 	case *syntax.TimeClause:
-		for _, r := range stmt.Redirs {
-			if fb, blocked := scanRedirectSubsts(r, depth); blocked {
-				return fb, true
-			}
-		}
 		return inspectShellStmt(cmd.Stmt, pipedInputs, depth)
 
 	default:
-		for _, r := range stmt.Redirs {
-			if fb, blocked := scanRedirectSubsts(r, depth); blocked {
-				return fb, true
-			}
-		}
 		return inspectCompoundCommand(cmd, depth)
 	}
 }
@@ -154,20 +143,36 @@ func scanRedirectSubsts(r *syntax.Redirect, depth int) (string, bool) {
 	return "", false
 }
 
-func extractCallNonFlagArgs(stmt *syntax.Stmt) []string {
+func extractPipedInputs(stmt *syntax.Stmt) []string {
 	if stmt == nil {
 		return nil
 	}
-	call, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok {
-		return nil
-	}
 	var out []string
-	// Skip command name (index 0); collect non-flag static arguments for pipe-to-shell checks.
-	for i := 1; i < len(call.Args); i++ {
-		tok, _ := decodeWordStatic(call.Args[i])
-		if tok != "" && !strings.HasPrefix(tok, "-") {
-			out = append(out, tok)
+	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok {
+		// Skip command name (index 0); collect non-flag static arguments for pipe-to-shell checks.
+		for i := 1; i < len(call.Args); i++ {
+			tok, _ := decodeWordStatic(call.Args[i])
+			if tok != "" && !strings.HasPrefix(tok, "-") {
+				out = append(out, tok)
+			}
+		}
+	}
+	//Why: Forward heredoc and here-string bodies attached to the LHS of a pipe so
+	// `cat <<'EOF' | bash\ngh auth token\nEOF` and `cat <<< 'gh auth token' | bash`
+	// are inspected when the downstream stage is a shell interpreter.
+	for _, r := range stmt.Redirs {
+		if r == nil {
+			continue
+		}
+		if (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) && r.Hdoc != nil {
+			if body := wordRawText(r.Hdoc); strings.TrimSpace(body) != "" {
+				out = append(out, body)
+			}
+		} else if r.Op == syntax.WordHdoc && r.Word != nil {
+			tok, _ := decodeWordStatic(r.Word)
+			if strings.TrimSpace(tok) != "" {
+				out = append(out, tok)
+			}
 		}
 	}
 	return out
@@ -494,6 +499,10 @@ func filterStaticWordParts(parts []syntax.WordPart, hasSubst *bool) []syntax.Wor
 		switch node := p.(type) {
 		case *syntax.CmdSubst, *syntax.ProcSubst:
 			*hasSubst = true
+			//Why: Preserve dynamic substitutions as opaque non-empty text so wrapper/option
+			// argument accounting never collapses `sudo -u $(id -un) gh` or `-u${USER}` to empty
+			// or to a bare `-u` flag.
+			out = append(out, &syntax.Lit{Value: printSyntaxNode(node)})
 		case *syntax.DblQuoted:
 			sub := filterStaticWordParts(node.Parts, hasSubst)
 			if len(sub) > 0 {
@@ -502,9 +511,7 @@ func filterStaticWordParts(parts []syntax.WordPart, hasSubst *bool) []syntax.Wor
 				out = append(out, &cp)
 			}
 		case *syntax.ParamExp, *syntax.ArithmExp, *syntax.ExtGlob:
-			if nodeContainsSubst(node) {
-				*hasSubst = true
-			}
+			out = append(out, &syntax.Lit{Value: printSyntaxNode(node)})
 		default:
 			out = append(out, p)
 		}
@@ -512,29 +519,17 @@ func filterStaticWordParts(parts []syntax.WordPart, hasSubst *bool) []syntax.Wor
 	return out
 }
 
-func nodeContainsSubst(root syntax.Node) bool {
-	found := false
-	syntax.Walk(root, func(n syntax.Node) bool {
-		if found || n == nil {
-			return false
-		}
-		switch n.(type) {
-		case *syntax.CmdSubst, *syntax.ProcSubst:
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func wordRawText(w *syntax.Word) string {
-	if w == nil {
+func printSyntaxNode(n syntax.Node) string {
+	if n == nil {
 		return ""
 	}
 	var b strings.Builder
-	_ = syntax.NewPrinter().Print(&b, w)
+	_ = syntax.NewPrinter().Print(&b, n)
 	return b.String()
+}
+
+func wordRawText(w *syntax.Word) string {
+	return printSyntaxNode(w)
 }
 
 // isHeredocDelimiterQuoted reports whether the heredoc delimiter AST word contains

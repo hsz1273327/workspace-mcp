@@ -29,7 +29,7 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 	matched := false
 	for idx, stmt := range file.Stmts {
 		isTerminal := idx == len(file.Stmts)-1
-		stmtMatched, nextErrexit, unsafe := evalTopLevelTestStmt(stmt, isTerminal, errexit, depth)
+		stmtMatched, nextErrexit, unsafe := evalTopLevelTestStmt(stmt, isTerminal, errexit, errexit, depth)
 		if unsafe {
 			return false
 		}
@@ -299,7 +299,7 @@ func containsAnyToken(s string, needles ...string) bool {
 // top-level statement/chain or when an unconditional top-level `set -e`/`set -o errexit`
 // is active. Changes to errexit inside a conditional `&&` chain are intentionally not
 // propagated out so `false && set -e\ngo test\ntrue` stays fail-closed.
-func evalTopLevelTestStmt(stmt *syntax.Stmt, isTerminal, errexit bool, depth int) (matched, nextErrexit, unsafe bool) {
+func evalTopLevelTestStmt(stmt *syntax.Stmt, isTerminal, errexit, errexitApplies bool, depth int) (matched, nextErrexit, unsafe bool) {
 	if stmt == nil {
 		return false, errexit, false
 	}
@@ -309,16 +309,25 @@ func evalTopLevelTestStmt(stmt *syntax.Stmt, isTerminal, errexit bool, depth int
 	switch cmd := stmt.Cmd.(type) {
 	case nil:
 		return false, errexit, false
+	case *syntax.DeclClause, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
+		// Benign declarative/test/arithmetic statements (e.g. `export GOFLAGS=...`, `[[ -f go.mod ]]`)
+		// do not mask test failures.
+		return false, errexit, false
+	case *syntax.TimeClause:
+		return evalTopLevelTestStmt(cmd.Stmt, isTerminal, errexit, errexitApplies, depth)
 	case *syntax.BinaryCmd:
 		if cmd.Op != syntax.AndStmt {
 			// Reject `||`, `|`, and `|&` fail-closed.
 			return false, errexit, true
 		}
-		lhsMatched, _, lhsUnsafe := evalTopLevelTestStmt(cmd.X, isTerminal, errexit, depth)
+		//Why: In Bash, `set -e` does not abort on non-final commands in an `&&` list,
+		// and a failing LHS short-circuits the RHS before it runs. Only a terminal `&&`
+		// chain propagates failure to script exit.
+		lhsMatched, _, lhsUnsafe := evalTopLevelTestStmt(cmd.X, isTerminal, errexit, false, depth)
 		if lhsUnsafe {
 			return false, errexit, true
 		}
-		rhsMatched, _, rhsUnsafe := evalTopLevelTestStmt(cmd.Y, isTerminal, errexit, depth)
+		rhsMatched, _, rhsUnsafe := evalTopLevelTestStmt(cmd.Y, isTerminal, errexit, false, depth)
 		if rhsUnsafe {
 			return false, errexit, true
 		}
@@ -347,7 +356,7 @@ func evalTopLevelTestStmt(stmt *syntax.Stmt, isTerminal, errexit bool, depth int
 			return false, next, false
 		}
 		if matchRecognizedTestArgv(argv, depth) {
-			return isTerminal || errexit, errexit, false
+			return isTerminal || errexitApplies, errexit, false
 		}
 		return false, errexit, false
 	default:
