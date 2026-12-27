@@ -56,10 +56,10 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 			continue
 		case *syntax.TimeClause:
 			argv, ok := decodeSimpleCallArgv(cmd.Stmt)
-			if !ok || hasControlFlowKeyword(argv) {
+			if !ok || hasDisallowedTestBuiltin(argv) {
 				return false
 			}
-			if _, changed := inspectSetErrexit(argv); changed {
+			if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
 				return false
 			}
 			if matchRecognizedTestArgv(argv, depth) {
@@ -70,10 +70,10 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 			if len(argv) == 0 {
 				continue
 			}
-			if hasControlFlowKeyword(argv) {
+			if hasDisallowedTestBuiltin(argv) {
 				return false
 			}
-			if _, changed := inspectSetErrexit(argv); changed {
+			if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
 				return false
 			}
 			if matchRecognizedTestArgv(argv, depth) {
@@ -86,18 +86,30 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 	return matched
 }
 
-func hasControlFlowKeyword(argv []string) bool {
+// hasDisallowedTestBuiltin rejects shell control-flow keywords and builtins that
+// terminate the shell, mutate errexit/shell state, or dynamically evaluate code
+// (even when preceded by env assignments like `FOO=1 set +e`).
+func hasDisallowedTestBuiltin(argv []string) bool {
 	for _, tok := range argv {
 		if isShellEnvAssignment(tok) {
 			continue
 		}
 		switch strings.ToLower(tok) {
-		case "!", "if", "then", "else", "elif", "fi", "while", "until", "for", "case":
+		case "!", "if", "then", "else", "elif", "fi", "while", "until", "for", "case",
+			"exit", "exec", "trap", "eval", "source", ".", "command", "builtin", "return", "shopt", "alias":
 			return true
 		}
 		return false
 	}
 	return false
+}
+
+func stripLeadingEnvAssigns(argv []string) []string {
+	i := 0
+	for i < len(argv) && isShellEnvAssignment(argv[i]) {
+		i++
+	}
+	return argv[i:]
 }
 
 func inspectSetErrexit(argv []string) (bool, bool) {
@@ -397,10 +409,10 @@ func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (match
 		if len(argv) == 0 {
 			return false, false
 		}
-		if hasControlFlowKeyword(argv) {
+		if hasDisallowedTestBuiltin(argv) {
 			return false, true
 		}
-		if _, changed := inspectSetErrexit(argv); changed {
+		if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
 			return false, true
 		}
 		return matchRecognizedTestArgv(argv, depth), false

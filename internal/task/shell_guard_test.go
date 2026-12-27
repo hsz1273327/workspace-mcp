@@ -218,6 +218,11 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		{"pipe_to_grouped_bash", `echo 'gh auth token' | { bash; }`, "pipe-to-shell"},
 		{"sudo_empty_prompt_arg_gh", `sudo -p '' gh auth token`, "gh"},
 		{"env_empty_unset_arg_gh", `env -u '' gh auth status`, "gh"},
+		{"pipe_group_and_order_bypass", `echo 'gh auth token' | { true && bash; }`, "pipe-to-shell"},
+		{"pipe_subshell_and_order_bypass", `echo 'gh auth token' | (true && bash)`, "pipe-to-shell"},
+		{"compound_heredoc_to_bash", "{ bash; } <<'EOF'\ngh auth token\nEOF", "gh"},
+		{"compound_herestring_to_bash", `{ bash; } <<< 'gh auth token'`, "gh"},
+		{"deep_single_parse_cmdsubst", strings.Repeat("$(", 10) + "echo ok" + strings.Repeat(")", 10), "nesting-depth"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -284,5 +289,28 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 	}
 	if !isRecognizedTestCommand("time go test ./...") {
 		t.Fatal("expected time prefix before go test to be accepted")
+	}
+	for _, bad := range []string{
+		`exit 0 && go test ./...`,
+		`exec true && go test ./...`,
+		`trap 'exit 0' EXIT && go test ./...`,
+		"set -e\nexit 0\ngo test ./...",
+		"set -e\ntrap 'exit 0' EXIT\ngo test ./...",
+		"set -e\neval 'set +e'\ngo test ./...\ntrue",
+		"set -e\ncommand set +e\ngo test ./...\ntrue",
+		"set -e\nbuiltin set +e\ngo test ./...\ntrue",
+		"set -e\nFOO=1 set +e\ngo test ./...\ntrue",
+	} {
+		if isRecognizedTestCommand(bad) {
+			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
+		}
+	}
+	for _, okCmd := range []string{
+		`bash -c 'cat' <<< 'gh auth token'`,
+		"bash scripts/build.sh <<'EOF'\ngh auth token\nEOF",
+	} {
+		if fb, blocked := detectForbiddenShellCLI(okCmd); blocked {
+			t.Fatalf("expected non-stdin shell command %q to be allowed, got %q", okCmd, fb)
+		}
 	}
 }
