@@ -28,8 +28,16 @@ func formatForbiddenShellCLIError(toolName, forbidden string) error {
 
 // detectForbiddenShellCLI parses a shell script using mvdan.cc/sh/v3/syntax (Bash variant)
 // and reports whether it invokes a forge CLI ("gh" or "tea", including absolute/relative paths
-// to them) or uses command substitution ($(...) / `...`) directly as a command name in a shell
-// command position. Fails closed on unparseable/unsupported shell syntax.
+// to them), pipes input into a shell interpreter, or uses command substitution ($(...) / `...`)
+// directly as a command name in a shell command position. Fails closed on unparseable syntax.
+//
+// Why: run_bash / start_bg must allow arbitrary open-ended build and test commands, so this
+// guard is strictly a best-effort control-plane guardrail against obvious/accidental misuse —
+// NOT the primary security boundary. The real enforcement boundary is runtime isolation (no
+// forge CLIs or forge credentials exposed inside DevContainer). Trying to statically simulate
+// all of Bash (arbitrary data-flow, indirect execution via Python/Node/Make/aliases/functions,
+// dynamically constructed argv, or obfuscated scripts) is an unbounded haystack and is
+// intentionally out of scope here.
 func detectForbiddenShellCLI(script string) (string, bool) {
 	return detectForbiddenShellCLIDepth(script, 0)
 }
