@@ -74,8 +74,6 @@ type diffHunk struct {
 }
 
 type filePatch struct {
-	oldPath string
-	newPath string
 	op      patchOp
 	relPath string
 	hunks   []diffHunk

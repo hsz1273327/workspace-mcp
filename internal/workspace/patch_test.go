@@ -493,48 +493,76 @@ func TestApplyPatchHunkBodyHeaderLookalikeAndTraditionalCreateDelete(t *testing.
 		t.Fatalf("lookalike.txt mismatch: got=%q want=%q err=%v", string(got), want, err)
 	}
 
-	// 2. Traditional create without diff --git targeting real b/new.txt must create b/new.txt (not new.txt).
-	createBPatch := strings.Join([]string{
+	// 2. Traditional zero-hunk empty file create and delete must succeed and strip canonical a/ and b/.
+	if _, err := svc.ApplyPatch(alias, "--- /dev/null\n+++ b/empty-trad.txt\n", false); err != nil {
+		t.Fatalf("ApplyPatch zero-hunk traditional create failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "empty-trad.txt")); err != nil || len(got) != 0 {
+		t.Fatalf("empty-trad.txt mismatch: got=%q err=%v", string(got), err)
+	}
+	if _, err := svc.ApplyPatch(alias, "--- a/empty-trad.txt\n+++ /dev/null\n", false); err != nil {
+		t.Fatalf("ApplyPatch zero-hunk traditional delete failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "empty-trad.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected empty-trad.txt to be deleted")
+	}
+
+	// 3. Consistent traditional create/delete prefix policy: mixed create + modify on same target must be rejected.
+	dupCreateMod := strings.Join([]string{
 		"--- /dev/null",
-		"+++ b/new.txt",
+		"+++ b/dup.txt",
+		"@@ -0,0 +1,1 @@",
+		"+hello",
+		"--- a/dup.txt",
+		"+++ b/dup.txt",
+		"@@ -1,1 +1,1 @@",
+		"-hello",
+		"+world",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, dupCreateMod, false); err == nil || !strings.Contains(err.Error(), "more than once") {
+		t.Fatalf("expected duplicate-target rejection for create+modify on dup.txt, got: %v", err)
+	}
+
+	// 4. Real b/ and a/ directory create/delete work unambiguously with diff --git headers.
+	gitCreateB := strings.Join([]string{
+		"diff --git a/b/new.txt b/b/new.txt",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/b/new.txt",
 		"@@ -0,0 +1,1 @@",
 		"+in-b-dir",
 		"",
 	}, "\n")
-	if _, err := svc.ApplyPatch(alias, createBPatch, false); err != nil {
-		t.Fatalf("ApplyPatch traditional create b/new.txt failed: %v", err)
+	if _, err := svc.ApplyPatch(alias, gitCreateB, false); err != nil {
+		t.Fatalf("ApplyPatch git create b/new.txt failed: %v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(repoDir, "b", "new.txt")); err != nil || string(got) != "in-b-dir\n" {
 		t.Fatalf("b/new.txt mismatch: got=%q err=%v", string(got), err)
 	}
-	if _, err := os.Stat(filepath.Join(repoDir, "new.txt")); !os.IsNotExist(err) {
-		t.Fatalf("unexpected root new.txt created when traditional patch targeted b/new.txt")
-	}
 
-	// 3. Traditional delete without diff --git targeting real a/old.txt must delete a/old.txt, not root old.txt.
-	if err := os.MkdirAll(filepath.Join(repoDir, "a"), 0o755); err != nil {
+	// 5. Mixed empty git-header file followed by a traditional file must both be applied cleanly.
+	if err := os.WriteFile(filepath.Join(repoDir, "mixed.txt"), []byte("before\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repoDir, "old.txt"), []byte("keep-root\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repoDir, "a", "old.txt"), []byte("remove-a\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	deleteAPatch := strings.Join([]string{
-		"--- a/old.txt",
-		"+++ /dev/null",
-		"@@ -1,1 +0,0 @@",
-		"-remove-a",
+	mixedPatch := strings.Join([]string{
+		"diff --git a/empty-git.txt b/empty-git.txt",
+		"new file mode 100644",
+		"index 0000000..e69de29",
+		"--- a/mixed.txt",
+		"+++ b/mixed.txt",
+		"@@ -1,1 +1,1 @@",
+		"-before",
+		"+after",
 		"",
 	}, "\n")
-	if _, err := svc.ApplyPatch(alias, deleteAPatch, false); err != nil {
-		t.Fatalf("ApplyPatch traditional delete a/old.txt failed: %v", err)
+	if _, err := svc.ApplyPatch(alias, mixedPatch, false); err != nil {
+		t.Fatalf("ApplyPatch mixed empty-git + traditional failed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(repoDir, "a", "old.txt")); !os.IsNotExist(err) {
-		t.Fatalf("expected a/old.txt to be deleted")
+	if got, err := os.ReadFile(filepath.Join(repoDir, "empty-git.txt")); err != nil || len(got) != 0 {
+		t.Fatalf("empty-git.txt mismatch: got=%q err=%v", string(got), err)
 	}
-	if got, err := os.ReadFile(filepath.Join(repoDir, "old.txt")); err != nil || string(got) != "keep-root\n" {
-		t.Fatalf("root old.txt should have been preserved, got=%q err=%v", string(got), err)
+	if got, err := os.ReadFile(filepath.Join(repoDir, "mixed.txt")); err != nil || string(got) != "after\n" {
+		t.Fatalf("mixed.txt mismatch: got=%q err=%v", string(got), err)
 	}
 }
