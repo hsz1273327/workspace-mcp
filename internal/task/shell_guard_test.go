@@ -322,9 +322,42 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		"$X 0 && go test ./...",
 		"set -e\nX=--version\ntimeout \"$X\" go test ./...",
 		`timeout "$X" go test ./...`,
+		// Dynamic runner targets/subcommands must fail closed instead of matching expansion source text.
+		`mvn "$TEST"`,
+		`mvn $(echo test >/dev/null; echo compile)`,
+		`make "$TEST"`,
+		`npm run "$TEST"`,
+		`go "$TEST"`,
+		`cargo "$TEST"`,
+		`python3 -m "$TEST"`,
+		`godot --headless "$TEST"`,
+		// Non-executing or dynamic shell -c flags must be rejected.
+		`bash -c -o "$(echo noexec)" 'go test ./...'`,
+		`bash -n -c 'go test ./...'`,
+		`bash -o noexec -c 'go test ./...'`,
+		`bash -D -c 'go test ./...'`,
+		`bash --dump-strings -c 'go test ./...'`,
+		`bash --dump-po-strings -c 'go test ./...'`,
+		// Non-executing wrapper flags must be rejected by wrapper option allowlist.
+		`env --version go test ./...`,
+		`env --help go test ./...`,
+		`nice --help go test ./...`,
+		`timeout --version go test ./...`,
+		`sudo --version go test ./...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
+		}
+	}
+	for _, goodTest := range []string{
+		`env -u FOO BAR=1 go test ./...`,
+		`timeout -k 5s 30s go test ./...`,
+		`nice -n 5 go test ./...`,
+		`bash -eo pipefail -c 'go test ./...'`,
+		`bash --login -c 'go test ./...'`,
+	} {
+		if !isRecognizedTestCommand(goodTest) {
+			t.Fatalf("expected allowlisted test command %q to be accepted", goodTest)
 		}
 	}
 	for _, okCmd := range []string{

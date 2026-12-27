@@ -150,6 +150,10 @@ func inspectSetErrexit(argv []string) (bool, bool) {
 	return enabled, changed
 }
 
+func isDynAt(dyn []bool, idx int) bool {
+	return idx >= 0 && idx < len(dyn) && dyn[idx]
+}
+
 func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 	argv, dyn, ok := stripCommandPrefixesForTestCheck(rawArgv, rawDyn)
 	if !ok || len(argv) == 0 {
@@ -158,7 +162,10 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 	cmdRaw := argv[0]
 	cmd := strings.ToLower(path.Base(cmdRaw))
 	args := argv[1:]
-	argDyn := dyn[1:]
+	var argDyn []bool
+	if len(dyn) > 1 {
+		argDyn = dyn[1:]
+	}
 
 	switch cmd {
 	case "bash", "sh", "zsh", "dash", "ksh":
@@ -172,20 +179,26 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 		"ctest", "rspec", "phpunit":
 		return true
 	case "go":
-		sub := firstNonFlagArg(args)
-		return sub == "test" || sub == "vet"
+		sub, ok := firstNonFlagArg(args, argDyn)
+		return ok && (sub == "test" || sub == "vet")
 	case "npm", "pnpm", "yarn", "bun":
-		sub := firstNonFlagArg(args)
+		sub, ok := firstNonFlagArg(args, argDyn)
+		if !ok {
+			return false
+		}
 		switch sub {
 		case "test", "check", "lint", "typecheck", "verify":
 			return true
 		case "run":
-			script := nthNonFlagArg(args, 2)
-			return containsAnyToken(script, "test", "check", "lint", "typecheck", "verify")
+			script, ok := nthNonFlagArg(args, argDyn, 2)
+			return ok && containsAnyToken(script, "test", "check", "lint", "typecheck", "verify")
 		}
 		return false
 	case "cargo":
-		for _, a := range args {
+		for i, a := range args {
+			if isDynAt(argDyn, i) {
+				return false
+			}
 			if strings.HasPrefix(a, "+") || strings.HasPrefix(a, "-") {
 				continue
 			}
@@ -194,8 +207,8 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 		}
 		return false
 	case "mvn", "mvnw", "gradle", "gradlew":
-		for _, a := range args {
-			if strings.HasPrefix(a, "-") {
+		for i, a := range args {
+			if isDynAt(argDyn, i) || strings.HasPrefix(a, "-") {
 				continue
 			}
 			if containsAnyToken(a, "test", "check", "verify") {
@@ -211,8 +224,8 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 				return false
 			}
 		}
-		for _, a := range args {
-			if strings.HasPrefix(a, "-") || isShellEnvAssignment(a) {
+		for i, a := range args {
+			if isDynAt(argDyn, i) || strings.HasPrefix(a, "-") || isShellEnvAssignment(a) {
 				continue
 			}
 			if containsAnyToken(a, "test", "check", "lint", "verify") {
@@ -221,12 +234,19 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 		}
 		return false
 	case "mix", "dart", "flutter", "swift", "dotnet":
-		return firstNonFlagArg(args) == "test"
+		sub, ok := firstNonFlagArg(args, argDyn)
+		return ok && sub == "test"
 	}
 
 	if classifyScriptInterpreter(cmd) == "python" {
 		for i := 0; i < len(args); i++ {
+			if isDynAt(argDyn, i) {
+				return false
+			}
 			if args[i] == "-m" && i+1 < len(args) {
+				if isDynAt(argDyn, i+1) {
+					return false
+				}
 				mod := strings.ToLower(args[i+1])
 				switch mod {
 				case "pytest", "unittest", "tox", "nox", "ruff", "mypy", "flake8", "pylint":
@@ -238,7 +258,10 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 		return false
 	}
 	if strings.HasPrefix(cmd, "godot") {
-		for _, a := range args {
+		for i, a := range args {
+			if isDynAt(argDyn, i) {
+				continue
+			}
 			if containsAnyToken(a, "--test", "gut", "gdunit") {
 				return true
 			}
@@ -251,10 +274,52 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 	return false
 }
 
-func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bool, bool) {
-	isDyn := func(idx int) bool {
-		return idx < len(dyn) && dyn[idx]
+// allowedTestWrapperOption allowlists wrapper flags that always proceed to execute
+// the wrapped command, rejecting early-exit options like `--version`, `--help`, or `-h`.
+func allowedTestWrapperOption(wrapper, opt string) (takesArg, ok bool) {
+	switch wrapper {
+	case "env":
+		switch opt {
+		case "-i", "--ignore-environment":
+			return false, true
+		case "-u", "--unset", "-C", "--chdir":
+			return true, true
+		}
+		if strings.HasPrefix(opt, "--unset=") || strings.HasPrefix(opt, "--chdir=") {
+			return false, true
+		}
+	case "timeout":
+		switch opt {
+		case "--preserve-status", "--foreground", "-v", "--verbose":
+			return false, true
+		case "-s", "--signal", "-k", "--kill-after":
+			return true, true
+		}
+		if strings.HasPrefix(opt, "--signal=") || strings.HasPrefix(opt, "--kill-after=") {
+			return false, true
+		}
+	case "nice":
+		if opt == "-n" || opt == "--adjustment" {
+			return true, true
+		}
+		if strings.HasPrefix(opt, "--adjustment=") {
+			return false, true
+		}
+	case "sudo":
+		switch opt {
+		case "-E", "--preserve-env", "-n", "--non-interactive", "-H", "--set-home":
+			return false, true
+		case "-u", "--user", "-g", "--group":
+			return true, true
+		}
+		if strings.HasPrefix(opt, "--user=") || strings.HasPrefix(opt, "--group=") {
+			return false, true
+		}
 	}
+	return false, false
+}
+
+func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bool, bool) {
 	i := 0
 	for i < len(argv) {
 		tok := argv[i]
@@ -262,7 +327,7 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 			i++
 			continue
 		}
-		if isDyn(i) {
+		if isDynAt(dyn, i) {
 			return nil, nil, false
 		}
 		base := strings.ToLower(path.Base(tok))
@@ -273,9 +338,10 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 		case "env", "sudo", "nice", "timeout":
 			i++
 			for i < len(argv) {
-				//Why: Reject dynamic wrapper options/durations (e.g. `X=--version; timeout "$X" go test`)
-				// so runtime flag injection cannot exit 0 without running the test runner.
-				if isDyn(i) {
+				//Why: Reject dynamic wrapper options/durations and non-allowlisted flags
+				// (e.g. `env --version`, `nice --help`, `timeout "$X"`) so wrapper
+				// early-exit flags cannot forge `[test]` evidence with exit code 0.
+				if isDynAt(dyn, i) {
 					return nil, nil, false
 				}
 				if argv[i] == "--" {
@@ -283,8 +349,12 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 					break
 				}
 				if strings.HasPrefix(argv[i], "-") {
-					if wrapperOptionTakesArg(base, argv[i]) && i+1 < len(argv) {
-						if isDyn(i + 1) {
+					takesArg, allowed := allowedTestWrapperOption(base, argv[i])
+					if !allowed {
+						return nil, nil, false
+					}
+					if takesArg {
+						if i+1 >= len(argv) || isDynAt(dyn, i+1) {
 							return nil, nil, false
 						}
 						i += 2
@@ -306,7 +376,7 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 		}
 		break
 	}
-	if i < len(argv) && isDyn(i) {
+	if i < len(argv) && isDynAt(dyn, i) {
 		return nil, nil, false
 	}
 	var tailDyn []bool
@@ -316,13 +386,50 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 	return argv[i:], tailDyn, true
 }
 
+// isAllowedTestShellOptionName allowlists `sh`/`bash -o <opt>` names that preserve
+// command execution, rejecting non-executing options like `noexec`.
+func isAllowedTestShellOptionName(opt string) bool {
+	switch strings.ToLower(opt) {
+	case "pipefail", "errexit", "nounset", "xtrace", "posix", "allexport", "noclobber", "noglob", "verbose":
+		return true
+	}
+	return false
+}
+
+// parseAllowedTestShellFlag allowlists shell interpreter flags before `-c` command_string,
+// rejecting non-executing flags like `-n`, `-D`, `--dump-strings`, `--version`, or `--help`.
+func parseAllowedTestShellFlag(tok string) (hasCmd, takesOptArg, ok bool) {
+	if tok == "--login" {
+		return false, false, true
+	}
+	if !strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "--") || len(tok) < 2 {
+		return false, false, false
+	}
+	for _, r := range tok[1:] {
+		switch r {
+		case 'c':
+			hasCmd = true
+		case 'o':
+			takesOptArg = true
+		case 'e', 'u', 'x', 'l', 'a', 'f', 'v':
+			// safe executable shell flags
+		default:
+			return false, false, false
+		}
+	}
+	return hasCmd, takesOptArg, true
+}
+
 func extractShellDashCScript(args []string, dyn []bool) (string, bool) {
-	skipNext := false
+	expectOptArg := false
 	hasCmdFlag := false
 	flagsDone := false
 	for i, tok := range args {
-		if skipNext {
-			skipNext = false
+		if expectOptArg {
+			if isDynAt(dyn, i) || !isAllowedTestShellOptionName(tok) {
+				return "", false
+			}
+			expectOptArg = false
 			continue
 		}
 		if !flagsDone && tok == "--" {
@@ -330,20 +437,23 @@ func extractShellDashCScript(args []string, dyn []bool) (string, bool) {
 			continue
 		}
 		if !flagsDone && (strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+")) {
-			if i < len(dyn) && dyn[i] {
+			if isDynAt(dyn, i) {
 				return "", false
 			}
-			hasCmd, takesArg := parseShellInterpShortFlag(tok)
+			hasCmd, takesOptArg, allowed := parseAllowedTestShellFlag(tok)
+			if !allowed {
+				return "", false
+			}
 			if hasCmd {
 				hasCmdFlag = true
 			}
-			if takesArg {
-				skipNext = true
+			if takesOptArg {
+				expectOptArg = true
 			}
 			continue
 		}
 		if hasCmdFlag {
-			if i < len(dyn) && dyn[i] {
+			if isDynAt(dyn, i) {
 				return "", false
 			}
 			return tok, true
@@ -353,22 +463,27 @@ func extractShellDashCScript(args []string, dyn []bool) (string, bool) {
 	return "", false
 }
 
-func firstNonFlagArg(args []string) string {
-	return nthNonFlagArg(args, 1)
+func firstNonFlagArg(args []string, dyn []bool) (string, bool) {
+	return nthNonFlagArg(args, dyn, 1)
 }
 
-func nthNonFlagArg(args []string, n int) string {
+func nthNonFlagArg(args []string, dyn []bool, n int) (string, bool) {
 	count := 0
-	for _, a := range args {
+	for i, a := range args {
+		//Why: Fail closed if any dynamic word appears before or at the classified
+		// subcommand/script position so runtime expansion cannot spoof test targets.
+		if isDynAt(dyn, i) {
+			return "", false
+		}
 		if strings.HasPrefix(a, "-") {
 			continue
 		}
 		count++
 		if count == n {
-			return strings.ToLower(a)
+			return strings.ToLower(a), true
 		}
 	}
-	return ""
+	return "", false
 }
 
 func containsAnyToken(s string, needles ...string) bool {
