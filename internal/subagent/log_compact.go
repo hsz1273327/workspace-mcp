@@ -46,22 +46,9 @@ type LogCompactingDriver interface {
 	CompactLogLine(line []byte) ([]byte, bool)
 }
 
-// LogPrefixDropper is optionally implemented alongside LogCompactingDriver to
-// classify droppable streaming lines (such as `message_update` / `*_delta`) from
-// a bounded line prefix so StreamLogCompactor can discard the rest of the line
-// without buffering or JSON-unmarshaling it.
-type LogPrefixDropper interface {
-	ShouldDropLogLinePrefix(prefix []byte) bool
-}
-
 // CompactLogLine implements LogCompactingDriver for PiDriver.
 func (d *PiDriver) CompactLogLine(line []byte) ([]byte, bool) {
 	return CompactPiJSONLLine(line)
-}
-
-// ShouldDropLogLinePrefix implements LogPrefixDropper for PiDriver.
-func (d *PiDriver) ShouldDropLogLinePrefix(prefix []byte) bool {
-	return ShouldDropPiJSONLPrefix(prefix)
 }
 
 // NewLogCompactor returns a streaming line compactor backed by the engine's active
@@ -76,11 +63,7 @@ func (e *Engine) NewLogCompactor(dst io.Writer, preserveRaw bool) *StreamLogComp
 	if !ok {
 		return nil
 	}
-	var dropPrefix func([]byte) bool
-	if pd, ok := drv.(LogPrefixDropper); ok {
-		dropPrefix = pd.ShouldDropLogLinePrefix
-	}
-	return newStreamLogCompactor(dst, cd.CompactLogLine, dropPrefix, defaultMaxCompactLineBytes)
+	return newStreamLogCompactor(dst, cd.CompactLogLine, defaultMaxCompactLineBytes)
 }
 
 // StreamLogCompactor frames arbitrary streaming Write chunks into bounded LF-delimited
@@ -93,12 +76,9 @@ type StreamLogCompactor struct {
 	mu           sync.Mutex
 	dst          io.Writer
 	compactLine  func([]byte) ([]byte, bool)
-	dropPrefix   func([]byte) bool
 	maxLineBytes int
 
 	buf            []byte
-	dropping       bool
-	prefixChecked  bool
 	overflowing    bool
 	overflowBytes  int
 	overflowJSON   bool
@@ -108,22 +88,21 @@ type StreamLogCompactor struct {
 
 // NewStreamLogCompactor constructs a bounded-memory streaming line compactor.
 func NewStreamLogCompactor(dst io.Writer, compactLine func([]byte) ([]byte, bool)) *StreamLogCompactor {
-	return newStreamLogCompactor(dst, compactLine, nil, defaultMaxCompactLineBytes)
+	return newStreamLogCompactor(dst, compactLine, defaultMaxCompactLineBytes)
 }
 
 // NewPiLogCompactor constructs a streaming compactor for `pi --mode json` JSONL streams.
 func NewPiLogCompactor(dst io.Writer) *StreamLogCompactor {
-	return newStreamLogCompactor(dst, CompactPiJSONLLine, ShouldDropPiJSONLPrefix, defaultMaxCompactLineBytes)
+	return newStreamLogCompactor(dst, CompactPiJSONLLine, defaultMaxCompactLineBytes)
 }
 
 func newStreamLogCompactorWithLimit(dst io.Writer, compactLine func([]byte) ([]byte, bool), maxLineBytes int) *StreamLogCompactor {
-	return newStreamLogCompactor(dst, compactLine, ShouldDropPiJSONLPrefix, maxLineBytes)
+	return newStreamLogCompactor(dst, compactLine, maxLineBytes)
 }
 
 func newStreamLogCompactor(
 	dst io.Writer,
 	compactLine func([]byte) ([]byte, bool),
-	dropPrefix func([]byte) bool,
 	maxLineBytes int,
 ) *StreamLogCompactor {
 	if maxLineBytes <= 0 {
@@ -132,7 +111,6 @@ func newStreamLogCompactor(
 	return &StreamLogCompactor{
 		dst:          dst,
 		compactLine:  compactLine,
-		dropPrefix:   dropPrefix,
 		maxLineBytes: maxLineBytes,
 	}
 }
@@ -168,10 +146,6 @@ func (c *StreamLogCompactor) Flush() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer c.releaseBuffersLocked()
-	if c.dropping {
-		c.resetLineStateLocked()
-		return nil
-	}
 	if !c.overflowing && len(c.buf) == 0 {
 		return nil
 	}
@@ -184,66 +158,21 @@ func (c *StreamLogCompactor) releaseBuffersLocked() {
 }
 
 func (c *StreamLogCompactor) appendFragmentLocked(frag []byte) {
-	if len(frag) == 0 || c.dropping {
+	if len(frag) == 0 {
 		return
 	}
 	if c.overflowing {
 		c.overflowBytes += len(frag)
 		return
 	}
-
-	//Why: Classify high-frequency droppable events (e.g. message_update / thinking_delta)
-	// from the first 512 bytes BEFORE copying into c.buf or running json.Unmarshal so
-	// streaming deltas incur zero line buffering and zero JSON decode overhead.
-	if !c.prefixChecked && c.dropPrefix != nil {
-		if c.tryEarlyDropLocked(frag) {
-			return
-		}
-	}
-
+	//Why: Buffer complete lines up to maxLineBytes before deciding whether to drop,
+	// so an incomplete streaming JSON fragment interleaved with non-JSON stderr on a
+	// merged stdout/stderr stream never silently discards stderr diagnostics.
 	if len(c.buf)+len(frag) <= c.maxLineBytes {
 		c.buf = append(c.buf, frag...)
 		return
 	}
 	c.enterOverflowLocked(frag)
-}
-
-func (c *StreamLogCompactor) tryEarlyDropLocked(frag []byte) bool {
-	if len(c.buf) == 0 {
-		probe := frag
-		if len(probe) > overflowTypeProbeBytes {
-			probe = probe[:overflowTypeProbeBytes]
-		}
-		if c.dropPrefix(probe) {
-			c.dropping = true
-			c.prefixChecked = true
-			return true
-		}
-		if len(frag) >= overflowTypeProbeBytes {
-			c.prefixChecked = true
-		}
-		return false
-	}
-
-	need := overflowTypeProbeBytes - len(c.buf)
-	if need > 0 {
-		if need > len(frag) {
-			need = len(frag)
-		}
-		var scratch [overflowTypeProbeBytes]byte
-		n := copy(scratch[:], c.buf)
-		n += copy(scratch[n:], frag[:need])
-		if c.dropPrefix(scratch[:n]) {
-			c.dropping = true
-			c.prefixChecked = true
-			c.buf = c.buf[:0]
-			return true
-		}
-		if n >= overflowTypeProbeBytes {
-			c.prefixChecked = true
-		}
-	}
-	return false
 }
 
 func (c *StreamLogCompactor) enterOverflowLocked(frag []byte) {
@@ -282,8 +211,6 @@ func (c *StreamLogCompactor) resetLineStateLocked() {
 	} else {
 		c.buf = c.buf[:0]
 	}
-	c.dropping = false
-	c.prefixChecked = false
 	c.overflowing = false
 	c.overflowBytes = 0
 	c.overflowJSON = false
@@ -292,10 +219,6 @@ func (c *StreamLogCompactor) resetLineStateLocked() {
 }
 
 func (c *StreamLogCompactor) finishLineLocked() error {
-	if c.dropping {
-		c.resetLineStateLocked()
-		return nil
-	}
 	if c.overflowing {
 		origBytes := c.overflowBytes
 		isJSON := c.overflowJSON
@@ -306,9 +229,6 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 		if isJSON {
 			if isDroppablePiEventType(evType) {
 				return nil
-			}
-			if evType == "" {
-				evType = "unknown"
 			}
 			//Why: Lines exceeding the 8 MiB single-line ceiling trip the OOM circuit
 			// breaker directly with a minimal stub instead of fragile partial-JSON
@@ -332,13 +252,12 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 		} else {
 			c.buf = c.buf[:0]
 		}
-		c.prefixChecked = false
 	}()
 	if c.compactLine == nil {
 		if len(line) == 0 {
 			return nil
 		}
-		return c.emitBoundedLineLocked(line, "unknown", origBytes)
+		return c.emitBoundedLineLocked(line, probeJSONEventType(line), origBytes)
 	}
 	out, keep := c.compactLine(line)
 	if !keep || len(out) == 0 {
@@ -356,9 +275,6 @@ func (c *StreamLogCompactor) emitBoundedLineLocked(out []byte, evType string, or
 	}
 	trimmed := bytes.TrimLeft(out, " \t\r")
 	if len(trimmed) > 0 && trimmed[0] == '{' {
-		if evType == "" {
-			evType = "unknown"
-		}
 		stub, err := marshalCompactedStub(evType, origBytes)
 		if err != nil {
 			return nil
@@ -395,16 +311,19 @@ func marshalCompactJSON(v any) ([]byte, error) {
 
 func marshalCompactedStub(evType string, origBytes int) ([]byte, error) {
 	evType = strings.TrimSpace(evType)
-	if evType == "" {
-		evType = "unknown"
+	var rawType json.RawMessage
+	if evType != "" {
+		rawType = marshalBoundedJSONString(evType, maxCompactMetaStringBytes)
 	}
+	//Why: Omit "type" when empty instead of synthesizing "unknown" so untyped
+	// JSON lines keep EventCount==0 and preserve ParsePiJSONL raw-fallback parity.
 	return marshalCompactJSON(struct {
-		Type          json.RawMessage `json:"type"`
+		Type          json.RawMessage `json:"type,omitempty"`
 		Compacted     bool            `json:"compacted"`
 		Truncated     bool            `json:"truncated"`
 		OriginalBytes int             `json:"original_bytes"`
 	}{
-		Type:          marshalBoundedJSONString(evType, maxCompactMetaStringBytes),
+		Type:          rawType,
 		Compacted:     true,
 		Truncated:     true,
 		OriginalBytes: origBytes,

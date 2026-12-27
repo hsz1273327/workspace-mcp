@@ -133,9 +133,10 @@ func CompactPiJSONLLine(line []byte) ([]byte, bool) {
 	if trimmed[0] != '{' {
 		return line, true
 	}
-	//Why: Short-circuit droppable streaming events before full json.Unmarshal so
-	// even direct callers avoid allocating/decoding high-frequency delta payloads.
-	if isDroppablePiEventType(probeJSONEventType(trimmed)) {
+	//Why: Short-circuit droppable streaming events before full json.Unmarshal only
+	// when the complete line is valid JSON, so an incomplete message_update fragment
+	// interleaved with non-JSON stderr diagnostics is preserved verbatim instead of dropped.
+	if isDroppablePiEventType(probeJSONEventType(trimmed)) && json.Valid(trimmed) {
 		return nil, false
 	}
 
@@ -147,7 +148,9 @@ func CompactPiJSONLLine(line []byte) ([]byte, bool) {
 		if len(trimmed) <= maxCompactUnknownEventBytes {
 			return trimmed, true
 		}
-		if stub, err := marshalCompactedStub("unknown", len(trimmed)); err == nil {
+		//Why: Pass empty type so the stub omits "type" and preserves ParsePiJSONL
+		// raw-fallback parity (EventCount == 0) for oversized untyped JSON lines.
+		if stub, err := marshalCompactedStub("", len(trimmed)); err == nil {
 			return stub, true
 		}
 		return trimmed, true

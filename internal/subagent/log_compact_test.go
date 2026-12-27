@@ -274,16 +274,11 @@ func TestEngineNewLogCompactor_PreserveRawSwitch(t *testing.T) {
 	}
 }
 
-func TestStreamLogCompactor_EarlyDropsWithoutBufferingOrUnmarshaling(t *testing.T) {
+func TestStreamLogCompactor_PreservesInterleavedStderrAndDropsValidStreamingEvents(t *testing.T) {
 	var out bytes.Buffer
-	compactCalls := 0
-	c := newStreamLogCompactor(&out, func(line []byte) ([]byte, bool) {
-		compactCalls++
-		return CompactPiJSONLLine(line)
-	}, ShouldDropPiJSONLPrefix, 1024)
+	c := newStreamLogCompactor(&out, CompactPiJSONLLine, 64*1024)
 
-	// Feed a large message_update across multiple small chunks; early-drop should
-	// discard every fragment without buffering into c.buf or calling compactLine.
+	// Complete message_update split across small chunks must be dropped cleanly.
 	hugeUpdate := `{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"` + strings.Repeat("A", 8192) + `"}}` + "\n"
 	for i := 0; i < len(hugeUpdate); i += 17 {
 		end := i + 17
@@ -294,6 +289,14 @@ func TestStreamLogCompactor_EarlyDropsWithoutBufferingOrUnmarshaling(t *testing.
 			t.Fatalf("Write: %v", err)
 		}
 	}
+	// An incomplete message_update fragment interleaved with non-JSON stderr on a
+	// merged stdout/stderr stream must NOT be silently dropped.
+	if _, err := c.Write([]byte(`{"type":"message_update","delta":"partial`)); err != nil {
+		t.Fatalf("Write partial update: %v", err)
+	}
+	if _, err := c.Write([]byte("ERROR: fatal stderr diagnostic\n")); err != nil {
+		t.Fatalf("Write stderr: %v", err)
+	}
 	// Nested "type":"message_update" inside an agent_end must NOT trigger a false drop.
 	nestedAgentEnd := `{"nested":{"type":"message_update"},"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"Verdict: APPROVE"}],"stopReason":"stop"}]}` + "\n"
 	if _, err := c.Write([]byte(nestedAgentEnd)); err != nil {
@@ -302,8 +305,8 @@ func TestStreamLogCompactor_EarlyDropsWithoutBufferingOrUnmarshaling(t *testing.
 	if err := c.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	if compactCalls != 1 {
-		t.Fatalf("expected compactLine called exactly once (only for agent_end), got %d", compactCalls)
+	if !bytes.Contains(out.Bytes(), []byte("ERROR: fatal stderr diagnostic")) {
+		t.Fatalf("expected interleaved stderr diagnostic preserved, got %q", out.String())
 	}
 	parsed := ParsePiJSONL(out.Bytes())
 	if !strings.Contains(parsed.FinalText, "Verdict: APPROVE") {
@@ -823,6 +826,33 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 		parsed := ParsePiJSONL(out.Bytes())
 		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" {
 			t.Fatalf("expected agent_end assistant verdict preserved with 1.5M null messages")
+		}
+	})
+
+	t.Run("oversized untyped JSON preserves ParsePiJSONL raw-fallback parity", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+		rawLine := `{"error":"boom","payload":"` + strings.Repeat("Z", 8192) + `"}` + "\n"
+		if _, err := c.Write([]byte(rawLine)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if bytes.Contains(out.Bytes(), []byte(`"type":`)) {
+			t.Fatalf("expected untyped JSON stub to omit synthetic type field, got %q", out.String())
+		}
+		rawParsed := ParsePiJSONL([]byte(rawLine))
+		compactParsed := ParsePiJSONL(out.Bytes())
+		if rawParsed.EventCount != 0 || compactParsed.EventCount != 0 {
+			t.Fatalf("expected EventCount==0 parity for untyped JSON, got raw=%d compact=%d",
+				rawParsed.EventCount, compactParsed.EventCount)
+		}
+		if compactParsed.FinalText == "" {
+			t.Fatalf("expected non-empty raw-fallback FinalText for compacted untyped JSON")
+		}
+		if out.Len() > 256 {
+			t.Fatalf("expected compact untyped JSON stub under 256 B, got %d B", out.Len())
 		}
 	})
 
