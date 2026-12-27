@@ -13,6 +13,11 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
+
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -287,150 +292,22 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 	return broken, nil
 }
 
-// extractMarkdownLinkTargets parses CommonMark inline link destinations on a single line,
-// supporting angle-bracket destinations (`[label](<target.md>)`), optional link titles
-// (`[label](target.md "title")`), and backslash-escaped parentheses.
-// Why: A naive regex `\[[^\]]+\]\(([^)\s]+)\)` skips valid CommonMark links containing
-// `<...>` or optional titles, allowing broken bilingual switcher links to bypass the gate.
+// extractMarkdownLinkTargets extracts CommonMark inline link destinations on a
+// single line using github.com/yuin/goldmark's AST parser instead of hand-rolled
+// backtick/angle-bracket/escape scanning.
 func extractMarkdownLinkTargets(line string) []string {
+	doc := goldmark.DefaultParser().Parse(text.NewReader([]byte(line)))
 	var targets []string
-	n := len(line)
-	for i := 0; i < n; i++ {
-		if line[i] == '`' {
-			ticks := 1
-			for i+ticks < n && line[i+ticks] == '`' {
-				ticks++
-			}
-			i += ticks
-			for i < n {
-				if line[i] == '`' {
-					closeTicks := 1
-					for i+closeTicks < n && line[i+closeTicks] == '`' {
-						closeTicks++
-					}
-					if closeTicks == ticks {
-						i += closeTicks - 1
-						break
-					}
-					i += closeTicks
-					continue
-				}
-				i++
-			}
-			continue
-		}
-		if line[i] != '[' || (i > 0 && line[i-1] == '\\') {
-			continue
-		}
-		closeBracket := -1
-		for j := i + 1; j < n; j++ {
-			if line[j] == '\\' && j+1 < n {
-				j++
-				continue
-			}
-			if line[j] == ']' {
-				closeBracket = j
-				break
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if entering && n.Kind() == ast.KindLink {
+			link := n.(*ast.Link)
+			if len(link.Destination) > 0 {
+				targets = append(targets, string(util.UnescapePunctuations(link.Destination)))
 			}
 		}
-		if closeBracket < 0 || closeBracket+1 >= n || line[closeBracket+1] != '(' {
-			continue
-		}
-		dest, endParen, ok := parseCommonMarkLinkDestination(line, closeBracket+2)
-		if !ok {
-			continue
-		}
-		if dest != "" {
-			targets = append(targets, dest)
-		}
-		i = endParen
-	}
+		return ast.WalkContinue, nil
+	})
 	return targets
-}
-
-func parseCommonMarkLinkDestination(line string, start int) (string, int, bool) {
-	n := len(line)
-	k := start
-	for k < n && (line[k] == ' ' || line[k] == '\t') {
-		k++
-	}
-	if k >= n {
-		return "", 0, false
-	}
-	var buf strings.Builder
-	if line[k] == '<' {
-		k++
-		closedAngle := false
-		for k < n {
-			if line[k] == '\\' && k+1 < n {
-				buf.WriteByte(line[k+1])
-				k += 2
-				continue
-			}
-			if line[k] == '>' {
-				closedAngle = true
-				k++
-				break
-			}
-			buf.WriteByte(line[k])
-			k++
-		}
-		if !closedAngle {
-			return "", 0, false
-		}
-	} else {
-		parenDepth := 0
-		for k < n {
-			ch := line[k]
-			if ch == '\\' && k+1 < n {
-				buf.WriteByte(line[k+1])
-				k += 2
-				continue
-			}
-			if ch == ' ' || ch == '\t' {
-				break
-			}
-			if ch == '(' {
-				parenDepth++
-			} else if ch == ')' {
-				if parenDepth == 0 {
-					break
-				}
-				parenDepth--
-			}
-			buf.WriteByte(ch)
-			k++
-		}
-	}
-	for k < n && (line[k] == ' ' || line[k] == '\t') {
-		k++
-	}
-	if k < n && (line[k] == '"' || line[k] == '\'' || line[k] == '(') {
-		openQuote := line[k]
-		closeQuote := openQuote
-		if openQuote == '(' {
-			closeQuote = ')'
-		}
-		k++
-		for k < n {
-			if line[k] == '\\' && k+1 < n {
-				k += 2
-				continue
-			}
-			if line[k] == closeQuote {
-				k++
-				break
-			}
-			k++
-		}
-		for k < n && (line[k] == ' ' || line[k] == '\t') {
-			k++
-		}
-	}
-	if k >= n || line[k] != ')' {
-		return "", 0, false
-	}
-	return buf.String(), k, true
 }
 
 func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommitPolicy, project string) error {

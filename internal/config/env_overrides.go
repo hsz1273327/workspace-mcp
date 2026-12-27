@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/csv"
 	"fmt"
 	"os"
 	"strconv"
@@ -435,10 +436,19 @@ func overrideDuration(lookup EnvLookup, envKey string, dst *Duration) error {
 }
 
 func splitCSV(v string) []string {
-	parts := strings.Split(v, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	r := csv.NewReader(strings.NewReader(v))
+	r.TrimLeadingSpace = true
+	fields, err := r.Read()
+	if err != nil {
+		// Fall back to empty on malformed CSV quotes rather than panicking env overrides.
+		return nil
+	}
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if trimmed := strings.TrimSpace(f); trimmed != "" {
 			out = append(out, trimmed)
 		}
 	}
