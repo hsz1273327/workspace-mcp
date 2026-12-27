@@ -3,6 +3,7 @@ package workspace
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -21,6 +22,8 @@ var (
 	// ErrPatchInvalidInput indicates invalid apply_patch parameters or exceeded size/file limits.
 	ErrPatchInvalidInput = errors.New("patch invalid input")
 )
+
+var patchQuotedLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'`)
 
 type patchError struct {
 	sentinel error
@@ -69,7 +72,10 @@ func newPatchInvalidInputErrorf(format string, args ...any) error {
 // path-policy denials and input-validation failures with typed sentinels.
 func wrapPatchWorkDirResolveError(workDir string, err error) error {
 	msg := fmt.Sprintf("resolve work_dir %q: %v", workDir, err)
-	lower := strings.ToLower(err.Error())
+	//Why: Strip quoted path arguments before keyword scanning so caller-controlled
+	// paths like "github.com/symlink" cannot spoof policy_blocked on invalid input.
+	scrubbed := patchQuotedLiteralRe.ReplaceAllString(err.Error(), "")
+	lower := strings.ToLower(scrubbed)
 	for _, needle := range []string{
 		"escapes workspace root",
 		"not in allowed_projects",

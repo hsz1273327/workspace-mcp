@@ -166,7 +166,7 @@ func classifyAuditError(toolName, status string, code errcode.Code, err error, s
 		return auditErrorPolicyBlocked, "blocked by git commit policy"
 	case containsAny(lower, "git rebase is permanently unsupported", "git push --force is permanently unsupported", "blocked by policy", "disallowed", "not allowed", "redirect_blocked", "forbidden"):
 		return auditErrorPolicyBlocked, "blocked by security policy"
-	case containsAny(lower, "invalid ", "invalid_params", "missing ", "is required", "are required", "requires ", "must be", "must specify", "must target", "must point inside", "is only supported for", "cannot contain", "contains null byte", "ambiguous workspace alias", "cannot be empty", "exceeds maximum", "exceeding maximum", "is not a directory", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
+	case containsAny(lower, "invalid ", "invalid_params", "missing ", "is required", "are required", "requires ", "must be", "must specify", "must target", "must point inside", "is only supported for", "provide exactly one of", "preview file is empty", "cannot contain", "contains null byte", "ambiguous workspace alias", "cannot be empty", "exceeds maximum", "exceeding maximum", "is not a directory", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
 		return auditErrorInvalidInput, "invalid tool parameters"
 	case containsAny(lower, "deadline exceeded", "timed out", "timeout exceeded", "request timeout", "i/o timeout"):
 		return auditErrorTimeout, "operation timed out"

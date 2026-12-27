@@ -76,6 +76,23 @@ func recordAuditError(ctx context.Context, err error) {
 	}
 }
 
+// addAuditedTool registers an MCP tool whose handler errors are recorded into
+// the audit context before go-sdk converts them into CallToolResult{IsError: true}.
+//
+// Why: go-sdk catches tool handler errors and returns (CallToolResult{IsError: true}, nil)
+// to receiving middleware, erasing typed errcode.Code and sentinel errors (os.ErrNotExist,
+// context.DeadlineExceeded, exec.ErrNotFound, workspace.ErrPatch*). Recording them here
+// ensures every built-in tool gets exact typed error_kind classification.
+func addAuditedTool[In, Out any](srv *sdkmcp.Server, tool *sdkmcp.Tool, handler sdkmcp.ToolHandlerFor[In, Out]) {
+	sdkmcp.AddTool(srv, tool, func(ctx context.Context, req *sdkmcp.CallToolRequest, in In) (*sdkmcp.CallToolResult, Out, error) {
+		res, out, err := handler(ctx, req, in)
+		if err != nil {
+			recordAuditError(ctx, err)
+		}
+		return res, out, err
+	})
+}
+
 func (s *toolAuditState) snapshot() (project string, denied bool, err error) {
 	if s == nil {
 		return "", false, nil

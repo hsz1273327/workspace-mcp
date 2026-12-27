@@ -278,7 +278,7 @@ func registerDispatchSubagentTool(srv *sdkmcp.Server, deps Dependencies, authz *
 		return
 	}
 
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        security.ToolDispatchSubagent,
 		Description: "Dispatch a general-purpose, write-capable coding task asynchronously to the sideloaded subagent (pi). Always returns immediately with a task_id (never blocks the caller session); monitor via bg_task(action=wait|list|kill) or rely on the completion notification (which includes parsed session_id and final output). Supports session_id resume.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input DispatchSubagentInput) (*sdkmcp.CallToolResult, any, error) {

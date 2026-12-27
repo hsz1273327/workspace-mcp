@@ -18,6 +18,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/preview"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
@@ -84,6 +85,22 @@ func TestApplyPatchEndToEndAuditErrorLogging(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "github.com", "acme", "not-a-dir"), []byte("plain file"), 0o644); err != nil {
 		t.Fatalf("write not-a-dir: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(repoDir, "empty.txt"), nil, 0o644); err != nil {
+		t.Fatalf("write empty.txt: %v", err)
+	}
+
+	previewSvc, err := preview.NewService(preview.Options{
+		Store:         newMemPreviewStore(),
+		PublicBaseURL: "https://mcp.example.com",
+		SigningSecret: []byte("mcp-audit-e2e-preview-secret-32b"),
+		MaxFileBytes:  1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("preview.NewService: %v", err)
+	}
+	deps.Config.Preview.RedisURL = "redis://127.0.0.1:6379/0"
+	deps.Config.Preview.PublicURL = "https://mcp.example.com"
+	deps.Preview = previewSvc
 
 	deps.Config.Server.AllowedHosts = []string{"mcp.example.com"}
 	deps.Config.Auth.LocalDevBypass = false
@@ -215,6 +232,70 @@ func TestApplyPatchEndToEndAuditErrorLogging(t *testing.T) {
 			}
 			if tc.forbidSub != "" && strings.Contains(raw, tc.forbidSub) {
 				t.Fatalf("forbidden payload %q leaked in audit logs:\n%s", tc.forbidSub, raw)
+			}
+		})
+	}
+
+	nonPatchTests := []struct {
+		name        string
+		tool        string
+		args        map[string]any
+		wantKind    string
+		wantSummary string
+	}{
+		{
+			name:        "read_media_missing_source_args",
+			tool:        "read_media",
+			args:        map[string]any{},
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "create_preview_link_missing_source_args",
+			tool:        "create_preview_link",
+			args:        map[string]any{},
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "create_preview_link_empty_file",
+			tool:        "create_preview_link",
+			args:        map[string]any{"path": alias + "/empty.txt"},
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "read_file_missing_file_preserves_os_err_not_exist",
+			tool:        "read_file",
+			args:        map[string]any{"path": alias + "/does-not-exist.txt"},
+			wantKind:    auditErrorNotFound,
+			wantSummary: "target file or directory not found",
+		},
+	}
+
+	for _, tc := range nonPatchTests {
+		t.Run(tc.name, func(t *testing.T) {
+			logBuf.Reset()
+			res, err := sess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+				Name:      tc.tool,
+				Arguments: tc.args,
+			})
+			if err == nil && (res == nil || !res.IsError) {
+				t.Fatalf("expected %s failure, got res=%+v err=%v", tc.tool, res, err)
+			}
+			raw := logBuf.String()
+			rec := lastToolCallAuditRecord(t, raw)
+			if rec["tool_name"] != tc.tool {
+				t.Fatalf("tool_name = %v, want %q", rec["tool_name"], tc.tool)
+			}
+			if rec["status"] != auditStatusError {
+				t.Fatalf("status = %v, want %q", rec["status"], auditStatusError)
+			}
+			if rec["error_kind"] != tc.wantKind {
+				t.Fatalf("error_kind = %v, want %q (raw=%s)", rec["error_kind"], tc.wantKind, raw)
+			}
+			if rec["error_summary"] != tc.wantSummary {
+				t.Fatalf("error_summary = %v, want %q", rec["error_summary"], tc.wantSummary)
 			}
 		})
 	}

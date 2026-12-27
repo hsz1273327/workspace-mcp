@@ -117,3 +117,21 @@ func TestApplyPatchTypedSentinels(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyPatchWorkDirPolicyKeywordInPathNotSpoofed(t *testing.T) {
+	svc, _, _ := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+	validPatch := "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+
+	// "github.com/symlink" is not a 3-segment <host>/<owner>/<repo> path; the
+	// "symlink" segment inside the quoted path must not spoof ErrPatchPolicyBlocked.
+	_, err := svc.ApplyPatch("github.com/symlink", validPatch, true)
+	if err == nil {
+		t.Fatal("expected error for non-repo work_dir containing policy keyword, got nil")
+	}
+	if !errors.Is(err, ErrPatchInvalidInput) {
+		t.Fatalf("errors.Is(%v, ErrPatchInvalidInput) = false", err)
+	}
+	if errors.Is(err, ErrPatchPolicyBlocked) {
+		t.Fatalf("errors.Is(%v, ErrPatchPolicyBlocked) = true, want false", err)
+	}
+}

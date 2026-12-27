@@ -56,7 +56,7 @@ func resolveAndAuthorizeProjectWorkDir(ctx context.Context, deps Dependencies, a
 }
 
 func registerGitWorkflowTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "git_workflow",
 		Description: "Strongly-typed control-plane Git workflow tool (reusing control-plane credentials and safe.directory). Read-only actions: status, diff, log, show, branch_list, tag_list, rev_parse. Write-gated actions: clone (URL-free provider+owner+repo, optional background=true), switch, branch_create, branch_delete, add, commit (with git_commit_policy), restore, reset (soft/mixed only), stash, merge, cherry_pick, revert, tag_create, rm, mv, fetch (optional background=true), pull (--no-rebase/--ff-only, optional background=true), push (origin only, no --force, optional background=true). Permanently bans git rebase.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in GitWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
@@ -171,7 +171,7 @@ func handleGitWorkflowRepoAction(ctx context.Context, deps Dependencies, authz *
 }
 
 func registerRunBashTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "run_bash",
 		Description: "Run a short bash script synchronously inside a repository (accepts dot-free workspace alias ws_...; routed into DevContainer when configured). Default timeout is 30s (hard cap default 45s to stay within MCP host RPC limits); for commands expected to take >15-20s (clones, installs, builds, long tests), use start_bg instead. Direct invocation of gh or tea is forbidden here; use forge_workflow.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
@@ -192,7 +192,7 @@ func registerRunBashTool(srv *sdkmcp.Server, deps Dependencies, authz *security.
 }
 
 func registerRunPythonTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "run_python",
 		Description: "Run a short Python 3 script synchronously on the control plane (always outside DevContainer; accepts dot-free workspace alias ws_...). Default timeout is 30s (hard cap default 45s); use start_bg for operations expected to take >15-20s.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RunCommandInput) (*sdkmcp.CallToolResult, any, error) {
@@ -213,7 +213,7 @@ func registerRunPythonTool(srv *sdkmcp.Server, deps Dependencies, authz *securit
 }
 
 func registerForgeWorkflowTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "forge_workflow",
 		Description: "Unified strongly-typed GitHub (gh) / Gitea (tea) workflow tool (repo-locked, zero raw CLI args). Read-only actions: list_milestones, list_issues, verify_gate, pr_list, pr_view (platform-native JSON cli_output; sets truncated/log_path if inline cap exceeded), pr_checks, issue_view (platform-native JSON cli_output; sets truncated/log_path if inline cap exceeded), run_list, run_view, release_list, release_view, auth_status. Write-gated actions: create_milestone, create_issue (with structured checkpoints), check_item (tiered evidence verification), create_release (bilingual zh+en release notes), pr_create (with linked-issue PR gate), pr_comment, pr_edit, pr_merge (merge/squash only, no rebase, with full checkpoint PR gate), issue_comment, issue_edit, issue_close.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ForgeWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
@@ -279,7 +279,7 @@ func registerForgeWorkflowTool(srv *sdkmcp.Server, deps Dependencies, authz *sec
 }
 
 func registerStartBGTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "start_bg",
 		Description: "Start a long-running shell command in the background inside a repository (accepts dot-free workspace alias ws_...) with its own process group and persistent log file. Use for operations expected to take >15-20s. Completion alerts for shell/bg tasks default to notifications.min_bg_duration (30s); pass notify=true to force alerts for shorter tasks or notify=false to suppress them. Direct invocation of gh or tea is forbidden here; use forge_workflow.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in StartBGInput) (*sdkmcp.CallToolResult, any, error) {
@@ -302,7 +302,7 @@ func registerStartBGTool(srv *sdkmcp.Server, deps Dependencies, authz *security.
 }
 
 func registerBGTaskTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "bg_task",
 		Description: "Inspect, wait/poll, read/search logs, or terminate background tasks. Use action=list to list tracked tasks (with total_bytes); action=wait to wait up to wait_timeout_sec (defaults to server execution.default_bg_wait_timeout [25s], smoothly clamped to execution.max_bg_wait_timeout [60s] and optional per-client max_bg_wait_timeout; set wait_timeout_sec=0 for immediate non-blocking poll; emits MCP notifications/progress heartbeats when a progressToken is supplied) and read incremental output (offset/max_bytes), tail output (tail_bytes), or compact review/subagent summaries (output_mode=summary|rendered stripping thinking_delta JSONL noise), returning total_bytes and next_offset (strips ANSI/CR by default unless raw_output=true); action=read_log to read (offset/max_bytes or tail_bytes) or regex-search (pattern, context_lines, max_matches) a tracked bg-* task log or spilled cli-*/sync-*/clone-* log by ID/log_id (respects project RBAC and refuses symlinks); action=kill to terminate a running task and its process group (requires write capability).",
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in BGTaskInput) (*sdkmcp.CallToolResult, any, error) {
@@ -426,7 +426,7 @@ func handleBGTaskReadLog(ctx context.Context, deps Dependencies, authz *security
 }
 
 func registerRuntimeOpsTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer, assetsCfg config.AssetsConfig) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "runtime_ops",
 		Description: "Remote control-plane self-observability and safe whitelisted garbage collection. Use action=diagnostics (read-only) to inspect cgroup v2/v1 PIDs/CPU/memory watermarks, goroutines, zombies, task logs, orphan review worktrees, and sidecar health. Use action=gc (write-gated, dry_run defaults to true) to preview or reclaim idle_devcontainers, orphan_review_worktrees, expired_logs, or docker_dangling.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in RuntimeOpsInput) (*sdkmcp.CallToolResult, any, error) {
