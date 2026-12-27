@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/model3d"
 	"github.com/hsz1273327/workspace-mcp/internal/netguard"
 )
@@ -221,7 +222,7 @@ func (s *Service) Create(ctx context.Context, filename string, data []byte, ttl 
 
 func (s *Service) createWithDeadline(ctx context.Context, filename string, data []byte, createdAt, expiresAt time.Time, clientID, source string) (CreateResult, error) {
 	if len(data) == 0 {
-		return CreateResult{}, errors.New("preview file is empty")
+		return CreateResult{}, errcode.New(errcode.InvalidParams, "preview file is empty")
 	}
 	if int64(len(data)) > s.maxFileBytes {
 		return CreateResult{}, fmt.Errorf("preview file size %d exceeds maximum allowed %d bytes", len(data), s.maxFileBytes)

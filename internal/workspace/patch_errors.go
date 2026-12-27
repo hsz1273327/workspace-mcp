@@ -3,18 +3,15 @@ package workspace
 import (
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"regexp"
-	"sort"
-	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 // Exported sentinel errors for apply_patch failure categories.
 //
 // Why: Returning typed sentinels lets audit and observability layers classify
-// apply_patch failures via errors.Is without scraping raw error text, preventing
-// adversarial filenames or diff payloads from spoofing error_kind.
+// apply_patch failures via errors.Is on a strict allowlist without scraping raw
+// error text, preventing adversarial filenames or diff payloads from spoofing error_kind.
 var (
 	// ErrPatchParse indicates a syntactically malformed or unsupported unified diff.
 	ErrPatchParse = errors.New("patch parse error")
@@ -25,8 +22,6 @@ var (
 	// ErrPatchInvalidInput indicates invalid apply_patch parameters or exceeded size/file limits.
 	ErrPatchInvalidInput = errors.New("patch invalid input")
 )
-
-var patchQuotedLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'`)
 
 type patchError struct {
 	sentinel error
@@ -71,81 +66,17 @@ func newPatchInvalidInputErrorf(format string, args ...any) error {
 	return &patchError{sentinel: ErrPatchInvalidInput, msg: fmt.Sprintf(format, args...)}
 }
 
-// wrapPatchWorkDirResolveError preserves the exact resolve error text while tagging
-// path-policy denials and input-validation failures with typed sentinels.
+// wrapPatchWorkDirResolveError maps structured PathGuard sentinels to
+// apply_patch sentinels without scanning free-form error text.
 func wrapPatchWorkDirResolveError(workDir string, err error) error {
 	msg := fmt.Sprintf("resolve work_dir %q: %v", workDir, err)
-	//Why: Strip structural *fs.PathError/*os.LinkError path fields and quoted path
-	// arguments before keyword scanning so caller-controlled paths like
-	// "github.com/symlink" or unquoted "/.../symlink/child" cannot spoof policy_blocked.
-	scrubbed := scrubPatchResolveErrorText(err)
-	lower := strings.ToLower(scrubbed)
-	for _, needle := range []string{
-		"escapes workspace root",
-		"not in allowed_projects",
-		"reserved review worktree",
-		"cannot be targeted directly",
-		"symlink",
-		"path traversal",
-		"outside workspace",
-		".git metadata",
-		"hidden dot-prefixed",
-	} {
-		if strings.Contains(lower, needle) {
-			return &patchError{sentinel: ErrPatchPolicyBlocked, msg: msg, cause: err}
-		}
+	//Why: Strict sentinel allowlist—never inspect err.Error() text, so caller-controlled
+	// path segments or unquoted PathError values cannot spoof ErrPatchPolicyBlocked.
+	if errors.Is(err, security.ErrPathPolicyBlocked) {
+		return &patchError{sentinel: ErrPatchPolicyBlocked, msg: msg, cause: err}
 	}
-	for _, needle := range []string{
-		"must specify",
-		"must target",
-		"must point inside",
-		"ambiguous workspace alias",
-		"unknown workspace alias",
-		"contains null byte",
-	} {
-		if strings.Contains(lower, needle) {
-			return &patchError{sentinel: ErrPatchInvalidInput, msg: msg, cause: err}
-		}
+	if errors.Is(err, security.ErrPathInvalidInput) {
+		return &patchError{sentinel: ErrPatchInvalidInput, msg: msg, cause: err}
 	}
 	return fmt.Errorf("resolve work_dir %q: %w", workDir, err)
-}
-
-func scrubPatchResolveErrorText(err error) string {
-	if err == nil {
-		return ""
-	}
-	s := err.Error()
-	var paths []string
-	collectOSPathValues(err, &paths)
-	sort.Slice(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
-	for _, p := range paths {
-		s = strings.ReplaceAll(s, p, "")
-	}
-	return patchQuotedLiteralRe.ReplaceAllString(s, "")
-}
-
-func collectOSPathValues(err error, out *[]string) {
-	if err == nil {
-		return
-	}
-	switch e := err.(type) {
-	case *fs.PathError:
-		if e.Path != "" {
-			*out = append(*out, e.Path)
-		}
-	case *os.LinkError:
-		if e.Old != "" {
-			*out = append(*out, e.Old)
-		}
-		if e.New != "" {
-			*out = append(*out, e.New)
-		}
-	}
-	if u, ok := err.(interface{ Unwrap() error }); ok {
-		collectOSPathValues(u.Unwrap(), out)
-	} else if u, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, child := range u.Unwrap() {
-			collectOSPathValues(child, out)
-		}
-	}
 }

@@ -202,19 +202,19 @@ func (g *PathGuard) ResolveProject(project string) (string, error) {
 		return "", nil
 	}
 	if strings.ContainsRune(trimmed, 0) {
-		return "", errors.New("project contains null byte")
+		return "", pathInvalidError("project contains null byte")
 	}
 	norm := strings.Trim(filepath.ToSlash(trimmed), "/")
 	if strings.HasPrefix(norm, workspaceAliasPrefix) && !strings.Contains(norm, "/") {
 		canonical, ambiguous, ok := g.lookupAlias(norm)
 		if ambiguous {
-			return "", fmt.Errorf("ambiguous workspace alias %q matches multiple repositories; use canonical <host>/<owner>/<repo> path", norm)
+			return "", pathInvalidErrorf("ambiguous workspace alias %q matches multiple repositories; use canonical <host>/<owner>/<repo> path", norm)
 		}
 		if !ok {
-			return "", fmt.Errorf("unknown workspace alias %q", norm)
+			return "", pathInvalidErrorf("unknown workspace alias %q", norm)
 		}
 		if !g.IsProjectAllowed(canonical) {
-			return "", fmt.Errorf("project %q is not in allowed_projects", canonical)
+			return "", pathPolicyErrorf("project %q is not in allowed_projects", canonical)
 		}
 		return canonical, nil
 	}
@@ -226,12 +226,12 @@ func (g *PathGuard) ResolveProject(project string) (string, error) {
 // are transparently expanded to their canonical "<host>/<owner>/<repo>" path before validation.
 func (g *PathGuard) Resolve(target string) (string, error) {
 	if strings.ContainsRune(target, 0) {
-		return "", errors.New("path contains null byte")
+		return "", pathInvalidError("path contains null byte")
 	}
 	trimmed := strings.TrimSpace(target)
 	if trimmed == "" || trimmed == "." {
 		if !g.allowedProjects.IsUnrestricted() {
-			return "", errors.New("path must specify an allowed <host>/<owner>/<repo> project when allowed_projects is configured")
+			return "", pathInvalidError("path must specify an allowed <host>/<owner>/<repo> project when allowed_projects is configured")
 		}
 		return g.root, nil
 	}
@@ -257,22 +257,22 @@ func (g *PathGuard) Resolve(target string) (string, error) {
 	}
 
 	if !isWithinRoot(g.root, resolved) {
-		return "", fmt.Errorf("path %q escapes workspace root", target)
+		return "", pathPolicyErrorf("path %q escapes workspace root", target)
 	}
 	if isReviewWorktreePath(g.root, resolved) {
-		return "", fmt.Errorf("path %q is inside the reserved review worktree directory", target)
+		return "", pathPolicyErrorf("path %q is inside the reserved review worktree directory", target)
 	}
 
 	if !g.allowedProjects.IsUnrestricted() {
 		if resolved == g.root {
-			return "", errors.New("workspace root cannot be targeted directly when allowed_projects is configured")
+			return "", pathPolicyError("workspace root cannot be targeted directly when allowed_projects is configured")
 		}
 		projID := g.ProjectID(resolved)
 		if projID == "" {
-			return "", fmt.Errorf("path %q must target a <host>/<owner>/<repo> repository when allowed_projects is configured", target)
+			return "", pathInvalidErrorf("path %q must target a <host>/<owner>/<repo> repository when allowed_projects is configured", target)
 		}
 		if !g.IsProjectAllowed(projID) {
-			return "", fmt.Errorf("project %q is not in allowed_projects", projID)
+			return "", pathPolicyErrorf("project %q is not in allowed_projects", projID)
 		}
 	}
 
@@ -292,14 +292,14 @@ func (g *PathGuard) expandAliasPrefix(rel string) (string, error) {
 	}
 	canonical, ambiguous, ok := g.lookupAlias(seg0)
 	if ambiguous {
-		return "", fmt.Errorf("ambiguous workspace alias %q matches multiple repositories; use canonical <host>/<owner>/<repo> path", seg0)
+		return "", pathInvalidErrorf("ambiguous workspace alias %q matches multiple repositories; use canonical <host>/<owner>/<repo> path", seg0)
 	}
 	if !ok {
 		// Fall back to literal path only if a top-level directory with that exact name exists.
 		if _, err := os.Stat(filepath.Join(g.root, seg0)); err == nil {
 			return rel, nil
 		}
-		return "", fmt.Errorf("unknown workspace alias %q", seg0)
+		return "", pathInvalidErrorf("unknown workspace alias %q", seg0)
 	}
 	if rest == "" {
 		return filepath.FromSlash(canonical), nil
@@ -493,10 +493,10 @@ func (g *PathGuard) openConfined(target string, narrowToProject bool) (*os.File,
 	// the .git segment inside baseRoot and bypass both the segment check and isSameAsGitConfigFD.
 	relFromRoot, err := filepath.Rel(g.root, resolved)
 	if err != nil || relFromRoot == ".." || strings.HasPrefix(relFromRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relFromRoot) {
-		return nil, "", fmt.Errorf("path %q is outside confined root", target)
+		return nil, "", pathPolicyErrorf("path %q is outside confined root", target)
 	}
 	if HasGitMetadataSegment(relFromRoot) {
-		return nil, "", fmt.Errorf("path %q accesses protected .git metadata", target)
+		return nil, "", pathPolicyErrorf("path %q accesses protected .git metadata", target)
 	}
 
 	baseRoot := g.root
@@ -507,10 +507,10 @@ func (g *PathGuard) openConfined(target string, narrowToProject bool) (*os.File,
 	}
 	rel, err := filepath.Rel(baseRoot, resolved)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return nil, "", fmt.Errorf("path %q is outside confined root", target)
+		return nil, "", pathPolicyErrorf("path %q is outside confined root", target)
 	}
 	if rel == "." {
-		return nil, "", fmt.Errorf("path %q is a directory (not a regular file)", target)
+		return nil, "", pathInvalidErrorf("path %q is a directory (not a regular file)", target)
 	}
 	//Why: Walk from the trusted workspace root g.root segment-by-segment before deriving
 	// SafeRoot from the same pinned fd so an ancestor symlink swap on <root>/<host>/<owner>
@@ -549,7 +549,7 @@ func (g *PathGuard) ResolveDir(target string) (string, error) {
 		return "", fmt.Errorf("stat directory %q: %w", target, err)
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("path %q is not a directory", target)
+		return "", pathInvalidErrorf("path %q is not a directory", target)
 	}
 	return resolved, nil
 }
@@ -598,7 +598,7 @@ func resolveWithMissingSuffixDepth(path string, depth int) (string, error) {
 	for {
 		if info, lstatErr := os.Lstat(cur); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
 			if depth >= maxMissingSuffixSymlinkHops {
-				return "", errors.New("too many symlink levels")
+				return "", pathPolicyError("too many symlink levels")
 			}
 			target, err := os.Readlink(cur)
 			if err != nil {

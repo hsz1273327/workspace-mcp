@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/preview"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
@@ -202,7 +203,7 @@ func registerReadMediaTool(srv *sdkmcp.Server, deps Dependencies, authz *securit
 		wsPath := strings.TrimSpace(in.Path)
 		containerPath := strings.TrimSpace(in.ContainerPath)
 		if (wsPath == "" && containerPath == "") || (wsPath != "" && containerPath != "") {
-			return nil, nil, errors.New("provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
+			return nil, nil, errcode.New(errcode.InvalidParams, "provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
 		}
 
 		var (
@@ -427,7 +428,7 @@ func readPreviewArtifact(ctx context.Context, deps Dependencies, authz *security
 	wsPath := strings.TrimSpace(rawPath)
 	containerPath := strings.TrimSpace(rawContainerPath)
 	if (wsPath == "" && containerPath == "") || (wsPath != "" && containerPath != "") {
-		return "", nil, "", errors.New("provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
+		return "", nil, "", errcode.New(errcode.InvalidParams, "provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
 	}
 	var (
 		filename string
