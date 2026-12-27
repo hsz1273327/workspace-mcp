@@ -97,11 +97,17 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 	if err != nil {
 		return nil, fmt.Errorf("invalid email from address %q: %w", cfg.From, err)
 	}
+	if len(parsedFrom.Address) > 320 {
+		return nil, fmt.Errorf("email from address %q exceeds RFC 5321 320-octet limit", parsedFrom.Address)
+	}
 	toAddrs := make([]string, 0, len(cfg.To))
 	for _, rcpt := range cfg.To {
 		parsedRcpt, err := mail.ParseAddress(rcpt)
 		if err != nil {
 			return nil, fmt.Errorf("invalid email recipient address %q: %w", rcpt, err)
+		}
+		if len(parsedRcpt.Address) > 320 {
+			return nil, fmt.Errorf("email recipient address %q exceeds RFC 5321 320-octet limit", parsedRcpt.Address)
 		}
 		toAddrs = append(toAddrs, parsedRcpt.Address)
 	}
@@ -233,7 +239,7 @@ func formatBody(event TaskCompletionEvent) string {
 
 func buildRFC822Message(from string, to []string, subject, body string) []byte {
 	var b strings.Builder
-	fmt.Fprintf(&b, "From: %s\r\n", sanitizeHeader(from))
+	fmt.Fprintf(&b, "From: %s\r\n", formatAndFoldAddress(from))
 	fmt.Fprintf(&b, "To: %s\r\n", foldHeaderAddresses(sanitizeRecipients(to)))
 	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z))
 	fmt.Fprintf(&b, "Message-ID: <%s@%s>\r\n", randomMessageIDLocal(), extractEmailDomain(from))
@@ -256,14 +262,25 @@ func buildRFC822Message(from string, to []string, subject, body string) []byte {
 }
 
 func foldHeaderAddresses(recipients []string) string {
-	if len(recipients) <= 1 {
-		return strings.Join(recipients, ", ")
+	if len(recipients) == 0 {
+		return ""
+	}
+	formatted := make([]string, len(recipients))
+	for i, rcpt := range recipients {
+		formatted[i] = formatAndFoldAddress(rcpt)
+	}
+	if len(formatted) == 1 {
+		return formatted[0]
 	}
 	var b strings.Builder
 	lineLen := len("To: ")
-	for i, rcpt := range recipients {
+	for i, rcpt := range formatted {
+		firstSegLen := len(rcpt)
+		if idx := strings.Index(rcpt, "\r\n"); idx >= 0 {
+			firstSegLen = idx
+		}
 		if i > 0 {
-			if lineLen+2+len(rcpt) > maxSMTPHeaderLineOctets {
+			if lineLen+2+firstSegLen > maxSMTPHeaderLineOctets {
 				b.WriteString(",\r\n ")
 				lineLen = 1
 			} else {
@@ -272,9 +289,40 @@ func foldHeaderAddresses(recipients []string) string {
 			}
 		}
 		b.WriteString(rcpt)
-		lineLen += len(rcpt)
+		if lastNL := strings.LastIndex(rcpt, "\r\n"); lastNL >= 0 {
+			lineLen = len(rcpt) - (lastNL + 2)
+		} else {
+			lineLen += len(rcpt)
+		}
 	}
 	return b.String()
+}
+
+func formatAndFoldAddress(raw string) string {
+	cleaned := strings.TrimSpace(sanitizeHeader(raw))
+	if cleaned == "" {
+		return ""
+	}
+	addr, err := mail.ParseAddress(cleaned)
+	if err != nil || addr.Name == "" {
+		return cleaned
+	}
+	//Why: Keep short printable-ASCII display names verbatim (e.g. "Workspace Bot" <bot@example.com>),
+	// while encoding and folding long or non-ASCII display names into RFC 2047 words so From/To
+	// header lines never exceed RFC 5321's 998-octet physical line limit.
+	if len(cleaned) <= maxSMTPHeaderLineOctets && isPrintableASCII(cleaned) {
+		return cleaned
+	}
+	return encodeOversizedTokenRFC2047(addr.Name) + "\r\n <" + addr.Address + ">"
+}
+
+func isPrintableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 func encodeAndFoldSubject(subject string) string {
@@ -318,7 +366,7 @@ func encodeOversizedTokenRFC2047(token string) string {
 	var parts []string
 	for len(token) > 0 {
 		n := maxEncodedWordRawChunkBytes
-		if n > len(token) {
+		if n >= len(token) {
 			n = len(token)
 		} else {
 			for n > 0 && !utf8.RuneStart(token[n]) {

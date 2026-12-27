@@ -312,6 +312,14 @@ func TestBuildRFC822MessageSubjectAndToFolding(t *testing.T) {
 			name:    "long_uninterrupted_ascii_token_subject",
 			subject: "[workspace-mcp] " + strings.Repeat("x", 1200),
 		},
+		{
+			name:    "exact_multiple_of_45_bytes_945",
+			subject: strings.Repeat("x", 945),
+		},
+		{
+			name:    "exact_multiple_of_45_bytes_990",
+			subject: strings.Repeat("x", 990),
+		},
 	}
 
 	recipients := make([]string, 0, 40)
@@ -346,5 +354,67 @@ func TestBuildRFC822MessageSubjectAndToFolding(t *testing.T) {
 				t.Fatalf("expected %d recipients, got %d", len(recipients), len(parsedTo))
 			}
 		})
+	}
+
+	// Regression: exact 45-byte chunk boundary must not panic.
+	exact45 := strings.Repeat("a", maxEncodedWordRawChunkBytes)
+	decoded45, err := dec.DecodeHeader(encodeOversizedTokenRFC2047(exact45))
+	if err != nil {
+		t.Fatalf("DecodeHeader(exact45): %v", err)
+	}
+	if decoded45 != exact45 {
+		t.Fatalf("exact45 mismatch: got %q want %q", decoded45, exact45)
+	}
+}
+
+func TestBuildRFC822MessageLongDisplayNamesAndAddressLimits(t *testing.T) {
+	longFromName := "Workspace Bot " + strings.Repeat("LongDisplayName", 80)
+	longToName := "运维团队通知组 " + strings.Repeat("超长中文收件人显示名", 60)
+	fromHeader := `"` + longFromName + `" <bot@example.com>`
+	toHeader := `"` + longToName + `" <ops@example.com>`
+
+	raw := string(buildRFC822Message(fromHeader, []string{toHeader}, "[workspace-mcp] [completed] demo (rev-2)", "ok\n"))
+	for idx, line := range strings.Split(raw, "\r\n") {
+		if len(line) > 998 {
+			t.Fatalf("physical line %d exceeds 998 octets: len=%d", idx, len(line))
+		}
+	}
+
+	msg, err := mail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage: %v", err)
+	}
+	parsedFrom, err := mail.ParseAddress(msg.Header.Get("From"))
+	if err != nil {
+		t.Fatalf("mail.ParseAddress(From): %v", err)
+	}
+	if parsedFrom.Address != "bot@example.com" || parsedFrom.Name != longFromName {
+		t.Fatalf("From round-trip mismatch: got Name=%q Addr=%q", parsedFrom.Name, parsedFrom.Address)
+	}
+	parsedTo, err := mail.ParseAddressList(msg.Header.Get("To"))
+	if err != nil {
+		t.Fatalf("mail.ParseAddressList(To): %v", err)
+	}
+	if len(parsedTo) != 1 || parsedTo[0].Address != "ops@example.com" || parsedTo[0].Name != longToName {
+		t.Fatalf("To round-trip mismatch: got %+v", parsedTo)
+	}
+
+	// Bare email addresses exceeding RFC 5321's 320-octet limit must be rejected at construction.
+	oversizedAddr := strings.Repeat("a", 310) + "@example.com"
+	if _, err := NewEmailNotifier(config.EmailNotificationConfig{
+		Enabled:  true,
+		SMTPHost: "smtp.example.com",
+		From:     oversizedAddr,
+		To:       []string{"ops@example.com"},
+	}); err == nil {
+		t.Fatal("expected oversized From address to fail construction")
+	}
+	if _, err := NewEmailNotifier(config.EmailNotificationConfig{
+		Enabled:  true,
+		SMTPHost: "smtp.example.com",
+		From:     "bot@example.com",
+		To:       []string{oversizedAddr},
+	}); err == nil {
+		t.Fatal("expected oversized To address to fail construction")
 	}
 }
