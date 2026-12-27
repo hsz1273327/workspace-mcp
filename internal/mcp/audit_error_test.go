@@ -171,6 +171,33 @@ func TestClassifyAuditErrorKind(t *testing.T) {
 			wantKind: auditErrorAuthzDenied,
 		},
 		{
+			name:     "patch_source_payload_with_forbidden_does_not_spoof_authz",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `internal/forbidden.go: hunk 1 context mismatch at line 9: expected "forbidden permission denied", found "ok"`}},
+			},
+			wantKind: auditErrorPatchContextMismatch,
+		},
+		{
+			name:     "patch_parse_payload_with_forbidden_does_not_spoof_authz",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `unexpected line 4 in unified diff: "forbidden token"`}},
+			},
+			wantKind: auditErrorPatchParse,
+		},
+		{
+			name:     "os_permission_error_is_not_rbac_authz_denied",
+			toolName: "read_file",
+			status:   auditStatusError,
+			err:      os.ErrPermission,
+			wantKind: auditErrorInternal,
+		},
+		{
 			name:     "pr_gate_blocked",
 			toolName: "forge_workflow",
 			status:   auditStatusError,
@@ -322,6 +349,10 @@ func TestSanitizeAuditErrorSummaryRedactionAndBounds(t *testing.T) {
 		{"shared_assets", `inbox sync failed with HTTP 502: {"detail":"internal-upstream-body-leak"}`, "internal-upstream-body-leak"},
 		{"forge_workflow", `gh pr_list failed (exit 1): fatal: private stderr token-abc`, "private stderr"},
 		{"read_file", `open file "/workspaces/private/secret-path.env": permission denied`, "secret-path.env"},
+		{"forge_workflow", `issue #42 closed as duplicate, but posting comment failed (exit 1; do not retry close; re-run issue_comment if needed): private gh comment stderr`, "private gh comment stderr"},
+		{"devcontainer_control", `devcontainer up failed: exit status 1 (npm ERR! secret-build-output-123)`, "secret-build-output-123"},
+		{"devcontainer_control", `devcontainer rebuild failed: exit status 1 (docker build private-layer-456)`, "private-layer-456"},
+		{"devcontainer_control", `devcontainer up timed out (image pull or container build may still be needed); call devcontainer_control with action="up" and background=true, then wait with wait_bg/poll_bg before running commands: context deadline exceeded (raw-container-log-789)`, "raw-container-log-789"},
 	} {
 		got := sanitizeAuditErrorSummary(tc.tool, tc.raw, redactor)
 		if strings.Contains(got, tc.leaked) {

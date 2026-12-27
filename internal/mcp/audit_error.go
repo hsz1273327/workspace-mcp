@@ -43,7 +43,8 @@ var (
 	auditURLUserinfoRe         = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 	auditDoubleQuotedLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
 	auditHTTPBodyTailRe        = regexp.MustCompile(`(?i)(HTTP\s+\d{3}\s*:\s*).+$`)
-	auditCLIExitTailRe         = regexp.MustCompile(`(?i)(\(exit\s+-?\d+\)\s*:\s*).+$`)
+	auditCLIExitTailRe         = regexp.MustCompile(`(?i)(\(exit=?\s*-?\d+[^)]*\)\s*:\s*).+$`)
+	auditDevContainerOutputRe  = regexp.MustCompile(`(?i)(devcontainer\s+(?:up|rebuild)\s+(?:failed|timed\s+out)\b[^:]*:\s*[^()]+)\(.+$`)
 )
 
 func buildAuditRedactor(cfg *config.Config) *redact.Redactor {
@@ -71,8 +72,11 @@ func buildAuditRedactor(cfg *config.Config) *redact.Redactor {
 
 func classifyAndSanitizeAuditError(toolName, status string, res sdkmcp.Result, err error, redactor *redact.Redactor) (string, string) {
 	code, rawText := extractAuditErrorDetails(res, err)
-	kind := classifyAuditErrorKind(toolName, status, code, err, rawText)
-	summary := sanitizeAuditErrorSummary(toolName, rawText, redactor)
+	//Why: Strip quoted payloads, paths, patch source lines, and CLI/HTTP output tails
+	// before classification so user-controlled text cannot spoof error_kind.
+	scrubbed := scrubAuditErrorPayloads(toolName, rawText)
+	kind := classifyAuditErrorKind(toolName, status, code, err, scrubbed)
+	summary := redactAndBoundAuditSummary(scrubbed, redactor)
 	return kind, summary
 }
 
@@ -115,8 +119,10 @@ func extractAuditErrorDetails(res sdkmcp.Result, err error) (errcode.Code, strin
 	return "", ""
 }
 
-func classifyAuditErrorKind(toolName, status string, code errcode.Code, err error, rawText string) string {
-	if status == auditStatusDenied || errors.Is(err, errAccessDenied) || errors.Is(err, os.ErrPermission) {
+func classifyAuditErrorKind(toolName, status string, code errcode.Code, err error, scrubbedText string) string {
+	//Why: Restrict authz_denied to RBAC/access denials rather than OS-level file permissions
+	// (os.ErrPermission) so chmod-000 read_file failures are not misreported as RBAC denials.
+	if status == auditStatusDenied || errors.Is(err, errAccessDenied) {
 		return auditErrorAuthzDenied
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -129,14 +135,14 @@ func classifyAuditErrorKind(toolName, status string, code errcode.Code, err erro
 		return kind
 	}
 
-	lower := strings.ToLower(rawText)
+	lower := strings.ToLower(scrubbedText)
 	switch {
-	case containsAny(lower, "access denied", "not permitted", "permission denied", "unauthorized", "forbidden"):
-		return auditErrorAuthzDenied
 	case toolName == "apply_patch" && containsAny(lower, "context mismatch", "delete mismatch", "does not match", "reached eof", "beyond eof", "overlaps previous hunk", "does not remove all file contents"):
 		return auditErrorPatchContextMismatch
 	case toolName == "apply_patch" && containsAny(lower, "patch cannot be empty", "patch contains no file operations", "patch contains file header without", "binary patches are not supported", "git rename patches are not supported", "unsupported patch operation", "contains no hunks", "more than once", "unexpected line", "unterminated hunk", "malformed hunk", "invalid old range", "invalid new range", "invalid start", "invalid count", "line count mismatch", "expected +++ header", "mismatched paths", "patch cannot have both", "invalid hunk", "truncated hunk", "invalid patch", "empty patch", "no file patches", "missing ---", "missing +++"):
 		return auditErrorPatchParse
+	case containsAny(lower, "access denied", "not permitted", "unauthorized", "forbidden"):
+		return auditErrorAuthzDenied
 	case containsAny(lower, "pr gate blocked", "forge workflow pr gate", "git commit policy", "permanently unsupported", "blocked by policy", "symlink", "path traversal", "outside workspace", "disallowed", "not allowed", "redirect_blocked", ".git metadata"):
 		return auditErrorPolicyBlocked
 	case containsAny(lower, "deadline exceeded", "timed out", "timeout"):
@@ -180,6 +186,10 @@ func classifyErrCode(code errcode.Code) (string, bool) {
 }
 
 func sanitizeAuditErrorSummary(toolName, raw string, redactor *redact.Redactor) string {
+	return redactAndBoundAuditSummary(scrubAuditErrorPayloads(toolName, raw), redactor)
+}
+
+func scrubAuditErrorPayloads(toolName, raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
@@ -206,11 +216,19 @@ func sanitizeAuditErrorSummary(toolName, raw string, redactor *redact.Redactor) 
 		}
 	}
 	//Why: Uniformly scrub double-quoted literals (Go %q paths, patch lines, quoted JSON values),
-	// upstream HTTP response bodies, and CLI exit output tails across all tools so arbitrary
-	// user/remote payloads cannot leak into stdout audit logs.
+	// upstream HTTP response bodies, CLI exit output tails, and DevContainer combined output
+	// across all tools so arbitrary user/remote payloads cannot leak into stdout audit logs.
 	s = auditDoubleQuotedLiteralRe.ReplaceAllString(s, "[OMITTED]")
 	s = auditHTTPBodyTailRe.ReplaceAllString(s, "${1}[OMITTED]")
 	s = auditCLIExitTailRe.ReplaceAllString(s, "${1}[OMITTED]")
+	s = auditDevContainerOutputRe.ReplaceAllString(s, "${1}([OMITTED])")
+	return s
+}
+
+func redactAndBoundAuditSummary(s string, redactor *redact.Redactor) string {
+	if s == "" {
+		return ""
+	}
 	if redactor != nil {
 		s = redactor.ScrubString(s)
 	}
