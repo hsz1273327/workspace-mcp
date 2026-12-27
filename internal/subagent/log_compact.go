@@ -227,12 +227,9 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 		c.resetLineStateLocked()
 
 		if isJSON {
-			if isDroppablePiEventType(evType) {
-				return nil
-			}
-			//Why: Lines exceeding the 8 MiB single-line ceiling trip the OOM circuit
-			// breaker directly with a minimal stub instead of fragile partial-JSON
-			// salvage; pi already emits preceding message_end events before agent_end.
+			//Why: Never silently drop an >8 MiB overflow line based solely on an
+			// unvalidated 512-byte prefix probe (merged stderr diagnostics may trail it).
+			// Always emit a tiny bounded stub (<100 B) recording the truncation.
 			stub, err := marshalCompactedStub(evType, origBytes)
 			if err != nil {
 				return nil

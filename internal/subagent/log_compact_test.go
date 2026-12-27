@@ -246,8 +246,8 @@ func TestStreamLogCompactor_BoundedOverflowProtection(t *testing.T) {
 	}
 
 	got := out.String()
-	if strings.Contains(got, "message_update") {
-		t.Fatalf("oversized message_update should be dropped:\n%s", got)
+	if !strings.Contains(got, `"type":"message_update"`) || !strings.Contains(got, `"truncated":true`) {
+		t.Fatalf("expected truncated message_update stub (never silently drop unvalidated overflow):\n%s", got)
 	}
 	if !strings.Contains(got, `"type":"agent_end"`) || !strings.Contains(got, `"truncated":true`) {
 		t.Fatalf("expected truncated agent_end stub:\n%s", got)
@@ -894,6 +894,39 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 		parsed := ParsePiJSONL(out.Bytes())
 		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" {
 			t.Fatalf("expected earlier valid assistant verdict preserved, got %+v", parsed)
+		}
+	})
+
+	t.Run("duplicate type key uses last-key-wins semantics like encoding/json", func(t *testing.T) {
+		line := []byte(`{"type":"message_update","type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"kept verdict"}],"stopReason":"stop"}}`)
+		got, keep := CompactPiJSONLLine(line)
+		if !keep || len(got) == 0 {
+			t.Fatalf("expected duplicate type ending in message_end to be retained, got keep=%v", keep)
+		}
+		parsed := ParsePiJSONL(got)
+		if parsed.FinalText != "kept verdict" {
+			t.Fatalf("expected FinalText=%q, got %+v", "kept verdict", parsed)
+		}
+	})
+
+	t.Run("overflow line with droppable prefix emits bounded stub instead of silent drop", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+		payload := `{"type":"message_update","delta":"` + strings.Repeat("x", defaultMaxCompactLineBytes+128) + `"} stderr panic` + "\n"
+		if _, err := c.Write([]byte(payload)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if out.Len() == 0 {
+			t.Fatalf("expected bounded truncation stub for unvalidated overflow line, got empty output")
+		}
+		if out.Len() > 256 {
+			t.Fatalf("expected tiny stub (<256 B), got %d B: %s", out.Len(), out.String())
+		}
+		if !bytes.Contains(out.Bytes(), []byte(`"truncated":true`)) {
+			t.Fatalf("expected truncated:true stub, got %s", out.String())
 		}
 	})
 

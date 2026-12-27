@@ -133,13 +133,9 @@ func CompactPiJSONLLine(line []byte) ([]byte, bool) {
 	if trimmed[0] != '{' {
 		return line, true
 	}
-	//Why: Short-circuit droppable streaming events before full json.Unmarshal only
-	// when the complete line is valid JSON, so an incomplete message_update fragment
-	// interleaved with non-JSON stderr diagnostics is preserved verbatim instead of dropped.
-	if isDroppablePiEventType(probeJSONEventType(trimmed)) && json.Valid(trimmed) {
-		return nil, false
-	}
-
+	//Why: Parse directly with json.Unmarshal instead of dropping via probeJSONEventType
+	// so duplicate "type" keys (last-key-wins) and exact un-trimmed values always match
+	// ParsePiJSONL semantics. All heavy envelope fields are json.RawMessage.
 	var env piCompactEnvelope
 	if err := json.Unmarshal(trimmed, &env); err != nil {
 		return line, true
