@@ -141,7 +141,7 @@ func TestSanitizeAuditErrorSummaryRedactionAndBounds(t *testing.T) {
 
 	// 1. Patch context mismatch strips quoted source lines completely.
 	patchErr := `internal/auth.go: hunk 2 context mismatch at line 42: expected "apiKey := \"top-secret\"", found "apiKey := \"other\""`
-	gotPatch := sanitizeAuditErrorSummary(patchErr, redactor)
+	gotPatch := sanitizeAuditErrorSummary("apply_patch", patchErr, redactor)
 	if strings.Contains(gotPatch, "top-secret") || strings.Contains(gotPatch, "expected") {
 		t.Fatalf("patch source snippet leaked into summary: %q", gotPatch)
 	}
@@ -149,24 +149,28 @@ func TestSanitizeAuditErrorSummaryRedactionAndBounds(t *testing.T) {
 		t.Fatalf("unexpected patch summary: %q", gotPatch)
 	}
 
-	// 1b. Patch parse errors strip raw quoted patch payload lines while preserving path/line diagnostics.
+	// 1b. All apply_patch parse errors scrub quoted patch payloads while preserving path/line diagnostics.
 	for _, tc := range []struct {
-		raw  string
-		want string
+		raw    string
+		secret string
 	}{
-		{`internal/auth.go: unexpected line 5: "privateBusinessLogic(42)"`, "internal/auth.go: unexpected line 5"},
-		{`internal/auth.go: invalid hunk line 10: "+internalSecret := \"xyz\""`, "internal/auth.go: invalid hunk line 10"},
-		{`internal/auth.go: invalid hunk header "@@ bad private header @@"`, "internal/auth.go: invalid hunk header"},
+		{`unexpected line 5 in unified diff: "privateBusinessLogic(42)"`, "privateBusinessLogic"},
+		{`internal/auth.go: invalid hunk line 10: "+internalSecret := \"xyz\""`, "internalSecret"},
+		{`internal/auth.go: invalid hunk header "@@ bad private header @@"`, "bad private header"},
+		{`unterminated hunk header "@@ secretFn()"`, "secretFn"},
+		{`malformed hunk range "@@ privateRange @@"`, "privateRange"},
+		{`invalid old range in "@@ -badSecret +1 @@": strconv.Atoi: parsing "badSecret": invalid syntax`, "badSecret"},
+		{`invalid new range in "@@ -1 +badSecret2 @@": strconv.Atoi: parsing "badSecret2": invalid syntax`, "badSecret2"},
 	} {
-		got := sanitizeAuditErrorSummary(tc.raw, redactor)
-		if got != tc.want {
-			t.Fatalf("sanitizeAuditErrorSummary(%q) = %q, want %q", tc.raw, got, tc.want)
+		got := sanitizeAuditErrorSummary("apply_patch", tc.raw, redactor)
+		if strings.Contains(got, tc.secret) {
+			t.Fatalf("patch payload %q leaked into summary: %q", tc.secret, got)
 		}
 	}
 
 	// 2. Scrubs configured env secret, Bearer token, query secret, URL userinfo, KV secret, and token prefixes.
 	secretErr := "failed https://alice:my-pass@api.example.com/v1?api_key=querySecret123 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload token=kvSecret99 ghp_1234567890abcdef123456 env-secret-value-998877\nsecond line body"
-	gotSecret := sanitizeAuditErrorSummary(secretErr, redactor)
+	gotSecret := sanitizeAuditErrorSummary("run_bash", secretErr, redactor)
 	for _, leaked := range []string{"my-pass", "querySecret123", "eyJhbGciOiJIUzI1NiJ9", "kvSecret99", "ghp_1234567890", "env-secret-value-998877", "second line"} {
 		if strings.Contains(gotSecret, leaked) {
 			t.Fatalf("secret or second line %q leaked into summary: %q", leaked, gotSecret)
@@ -175,7 +179,7 @@ func TestSanitizeAuditErrorSummaryRedactionAndBounds(t *testing.T) {
 
 	// 3. UTF-8 safe truncation to <= maxAuditErrorSummaryBytes (160).
 	longUTF8 := "错误详情：" + strings.Repeat("中文日志内容测试", 30)
-	gotLong := sanitizeAuditErrorSummary(longUTF8, redactor)
+	gotLong := sanitizeAuditErrorSummary("run_bash", longUTF8, redactor)
 	if len(gotLong) > maxAuditErrorSummaryBytes {
 		t.Fatalf("summary exceeded %d bytes: len=%d", maxAuditErrorSummaryBytes, len(gotLong))
 	}
@@ -211,5 +215,100 @@ func TestAuditMiddlewareOmitsErrorFieldsOnOK(t *testing.T) {
 	}
 	if _, exists := record["error_summary"]; exists {
 		t.Fatalf("expected no error_summary on ok call, got %v", record["error_summary"])
+	}
+}
+
+func TestAuditMiddlewareErrorAndDeniedPaths(t *testing.T) {
+	t.Setenv("TEST_AUDIT_MW_TOKEN", "mw-super-secret-token-778899")
+	cfg := config.Default()
+	cfg.Credentials.GitHub.TokenEnv = "TEST_AUDIT_MW_TOKEN"
+
+	cases := []struct {
+		name              string
+		toolName          string
+		handler           sdkmcp.MethodHandler
+		wantStatus        string
+		wantKind          string
+		wantSummarySubstr string
+		forbidSummary     string
+	}{
+		{
+			name:     "rbac_denied",
+			toolName: "run_bash",
+			handler: func(_ context.Context, _ string, _ sdkmcp.Request) (sdkmcp.Result, error) {
+				return nil, errAccessDenied
+			},
+			wantStatus:        auditStatusDenied,
+			wantKind:          auditErrorAuthzDenied,
+			wantSummarySubstr: "access denied",
+		},
+		{
+			name:     "custom_api_json_envelope",
+			toolName: "custom_lookup",
+			handler: func(_ context.Context, _ string, _ sdkmcp.Request) (sdkmcp.Result, error) {
+				return &sdkmcp.CallToolResult{
+					IsError: true,
+					Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `{"error_code":"upstream_timeout","message":"upstream timed out after 10s"}`}},
+				}, nil
+			},
+			wantStatus:        auditStatusError,
+			wantKind:          auditErrorTimeout,
+			wantSummarySubstr: "upstream timed out after 10s",
+		},
+		{
+			name:     "configured_secret_env_redacted",
+			toolName: "forge_workflow",
+			handler: func(_ context.Context, _ string, _ sdkmcp.Request) (sdkmcp.Result, error) {
+				return nil, errors.New("gh api failed with token mw-super-secret-token-778899")
+			},
+			wantStatus:        auditStatusError,
+			wantKind:          auditErrorInternal,
+			wantSummarySubstr: "[REDACTED]",
+			forbidSummary:     "mw-super-secret-token-778899",
+		},
+		{
+			name:     "apply_patch_parse_error_omits_source_line",
+			toolName: "apply_patch",
+			handler: func(_ context.Context, _ string, _ sdkmcp.Request) (sdkmcp.Result, error) {
+				return &sdkmcp.CallToolResult{
+					IsError: true,
+					Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `unexpected line 5 in unified diff: "privateCustomerKey()"`}},
+				}, nil
+			},
+			wantStatus:        auditStatusError,
+			wantKind:          auditErrorPatchParse,
+			wantSummarySubstr: "unexpected line 5 in unified diff",
+			forbidSummary:     "privateCustomerKey",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+			mw := auditReceivingMiddleware(logger, nil, nil, cfg)
+			req := &sdkmcp.ServerRequest[*sdkmcp.CallToolParamsRaw]{
+				Params: &sdkmcp.CallToolParamsRaw{Name: tc.toolName},
+			}
+			_, _ = mw(tc.handler)(context.Background(), "tools/call", req)
+
+			var record map[string]any
+			if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &record); err != nil {
+				t.Fatalf("unmarshal audit log: %v", err)
+			}
+			if record["status"] != tc.wantStatus {
+				t.Fatalf("status=%v, want %q", record["status"], tc.wantStatus)
+			}
+			if record["error_kind"] != tc.wantKind {
+				t.Fatalf("error_kind=%v, want %q", record["error_kind"], tc.wantKind)
+			}
+			summary, _ := record["error_summary"].(string)
+			if tc.wantSummarySubstr != "" && !strings.Contains(summary, tc.wantSummarySubstr) {
+				t.Fatalf("error_summary=%q does not contain %q", summary, tc.wantSummarySubstr)
+			}
+			if tc.forbidSummary != "" && strings.Contains(summary, tc.forbidSummary) {
+				t.Fatalf("error_summary=%q leaked forbidden %q", summary, tc.forbidSummary)
+			}
+		})
 	}
 }

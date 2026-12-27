@@ -35,13 +35,13 @@ const (
 )
 
 var (
-	auditAuthHeaderRe      = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+`)
-	auditBearerTokenRe     = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	auditQuerySecretRe     = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|token|api[_-]?key|apikey|key|secret|password|passwd|pwd|auth|signature|sig|credential|client_secret)=)[^&\s"'<>]+`)
-	auditKVSecretRe        = regexp.MustCompile(`(?i)(\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|client_secret|access_token|refresh_token|private_key|authorization)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
-	auditTokenPrefixRe     = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|pk|xoxb|xoxp|AIza)[A-Za-z0-9_-]{12,}\b`)
-	auditURLUserinfoRe     = regexp.MustCompile(`(https?://)[^/\s@]+@`)
-	auditPatchQuotedLineRe = regexp.MustCompile(`((?:unexpected line \d+|invalid hunk line \d+)):\s*".*`)
+	auditAuthHeaderRe          = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+`)
+	auditBearerTokenRe         = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	auditQuerySecretRe         = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|token|api[_-]?key|apikey|key|secret|password|passwd|pwd|auth|signature|sig|credential|client_secret)=)[^&\s"'<>]+`)
+	auditKVSecretRe            = regexp.MustCompile(`(?i)(\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|client_secret|access_token|refresh_token|private_key|authorization)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
+	auditTokenPrefixRe         = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|pk|xoxb|xoxp|AIza)[A-Za-z0-9_-]{12,}\b`)
+	auditURLUserinfoRe         = regexp.MustCompile(`(https?://)[^/\s@]+@`)
+	auditDoubleQuotedLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
 )
 
 func buildAuditRedactor(cfg *config.Config) *redact.Redactor {
@@ -70,7 +70,7 @@ func buildAuditRedactor(cfg *config.Config) *redact.Redactor {
 func classifyAndSanitizeAuditError(toolName, status string, res sdkmcp.Result, err error, redactor *redact.Redactor) (string, string) {
 	code, rawText := extractAuditErrorDetails(res, err)
 	kind := classifyAuditErrorKind(toolName, status, code, err, rawText)
-	summary := sanitizeAuditErrorSummary(rawText, redactor)
+	summary := sanitizeAuditErrorSummary(toolName, rawText, redactor)
 	return kind, summary
 }
 
@@ -135,6 +135,8 @@ func classifyAuditErrorKind(toolName, status string, code errcode.Code, err erro
 		return auditErrorPatchContextMismatch
 	case containsAny(lower, "context mismatch"):
 		return auditErrorPatchContextMismatch
+	case toolName == "apply_patch" && containsAny(lower, "unexpected line", "unterminated hunk", "malformed hunk", "invalid old range", "invalid new range"):
+		return auditErrorPatchParse
 	case containsAny(lower, "invalid hunk", "truncated hunk", "invalid patch", "empty patch", "no file patches", "missing ---", "missing +++"):
 		return auditErrorPatchParse
 	case containsAny(lower, "pr gate blocked", "forge workflow pr gate", "git commit policy", "permanently unsupported", "blocked by policy", "symlink", "path traversal", "outside workspace", "disallowed", "not allowed", "redirect_blocked"):
@@ -173,7 +175,7 @@ func classifyErrCode(code errcode.Code) (string, bool) {
 	}
 }
 
-func sanitizeAuditErrorSummary(raw string, redactor *redact.Redactor) string {
+func sanitizeAuditErrorSummary(toolName, raw string, redactor *redact.Redactor) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
@@ -189,13 +191,12 @@ func sanitizeAuditErrorSummary(raw string, redactor *redact.Redactor) string {
 	if idx := strings.Index(s, `: expected "`); idx >= 0 {
 		s = s[:idx]
 	}
-	//Why: Patch parse diagnostics (unexpected line N: %q, invalid hunk line N: %q,
-	// invalid hunk header %q) embed raw patch lines; strip the quoted payload while
-	// keeping file path, hunk, and line-number diagnostics intact.
-	if idx := strings.Index(s, `invalid hunk header "`); idx >= 0 {
-		s = s[:idx+len("invalid hunk header")]
+	//Why: All apply_patch parser/matcher diagnostics that embed raw diff lines, hunk
+	// headers, or source lines format them as Go %q double-quoted literals; scrubbing
+	// every quoted literal structurally prevents patch payload leakage across all formats.
+	if toolName == "apply_patch" {
+		s = auditDoubleQuotedLiteralRe.ReplaceAllString(s, "[OMITTED]")
 	}
-	s = auditPatchQuotedLineRe.ReplaceAllString(s, "$1")
 	if redactor != nil {
 		s = redactor.ScrubString(s)
 	}
