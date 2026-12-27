@@ -44,12 +44,62 @@ func TestClassifyAuditErrorKind(t *testing.T) {
 			wantKind: auditErrorPatchContextMismatch,
 		},
 		{
+			name:     "patch_delete_mismatch",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `internal/foo.go: hunk 1 delete mismatch at line 12: expected "old", found "cur"`}},
+			},
+			wantKind: auditErrorPatchContextMismatch,
+		},
+		{
 			name:     "patch_parse_error_truncated_hunk",
 			toolName: "apply_patch",
 			status:   auditStatusError,
 			res: &sdkmcp.CallToolResult{
 				IsError: true,
 				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "internal/foo.go: truncated hunk starting at line 10 (expected -5 +7, got -5 +6)"}},
+			},
+			wantKind: auditErrorPatchParse,
+		},
+		{
+			name:     "patch_parse_error_line_count_mismatch",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "internal/foo.go: hunk 1 line count mismatch"}},
+			},
+			wantKind: auditErrorPatchParse,
+		},
+		{
+			name:     "patch_parse_error_expected_plus_header",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "expected +++ header after --- a/secret.go"}},
+			},
+			wantKind: auditErrorPatchParse,
+		},
+		{
+			name:     "patch_parse_error_mismatched_paths",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "mismatched paths in unified diff"}},
+			},
+			wantKind: auditErrorPatchParse,
+		},
+		{
+			name:     "patch_parse_error_both_dev_null",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "patch cannot have both /dev/null old and new paths"}},
 			},
 			wantKind: auditErrorPatchParse,
 		},
@@ -161,6 +211,7 @@ func TestSanitizeAuditErrorSummaryRedactionAndBounds(t *testing.T) {
 		{`malformed hunk range "@@ privateRange @@"`, "privateRange"},
 		{`invalid old range in "@@ -badSecret +1 @@": strconv.Atoi: parsing "badSecret": invalid syntax`, "badSecret"},
 		{`invalid new range in "@@ -1 +badSecret2 @@": strconv.Atoi: parsing "badSecret2": invalid syntax`, "badSecret2"},
+		{`expected +++ header after --- a/private_secret_file.go`, "private_secret_file"},
 	} {
 		got := sanitizeAuditErrorSummary("apply_patch", tc.raw, redactor)
 		if strings.Contains(got, tc.secret) {
@@ -174,6 +225,22 @@ func TestSanitizeAuditErrorSummaryRedactionAndBounds(t *testing.T) {
 	for _, leaked := range []string{"my-pass", "querySecret123", "eyJhbGciOiJIUzI1NiJ9", "kvSecret99", "ghp_1234567890", "env-secret-value-998877", "second line"} {
 		if strings.Contains(gotSecret, leaked) {
 			t.Fatalf("secret or second line %q leaked into summary: %q", leaked, gotSecret)
+		}
+	}
+
+	// 2b. Scrubs non-HTTP and uppercase scheme URL userinfo plus quoted JSON/single-quoted KV secrets.
+	for _, tc := range []struct {
+		raw    string
+		leaked string
+	}{
+		{`remote url ssh://git:sshPass99@git.example.com/org/repo.git disallowed`, "sshPass99"},
+		{`upstream HTTPS://Bob:UpperPass88@api.example.com/v1 failed`, "UpperPass88"},
+		{`upstream returned {"access_token":"jsonSecret11","status":"err"}`, "jsonSecret11"},
+		{`config error {'password':'singleQuoteSecret22'}`, "singleQuoteSecret22"},
+	} {
+		got := sanitizeAuditErrorSummary("git_workflow", tc.raw, redactor)
+		if strings.Contains(got, tc.leaked) {
+			t.Fatalf("secret %q leaked into summary: %q", tc.leaked, got)
 		}
 	}
 

@@ -38,9 +38,9 @@ var (
 	auditAuthHeaderRe          = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+`)
 	auditBearerTokenRe         = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	auditQuerySecretRe         = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|token|api[_-]?key|apikey|key|secret|password|passwd|pwd|auth|signature|sig|credential|client_secret)=)[^&\s"'<>]+`)
-	auditKVSecretRe            = regexp.MustCompile(`(?i)(\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|client_secret|access_token|refresh_token|private_key|authorization)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
+	auditKVSecretRe            = regexp.MustCompile(`(?i)(["']?\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|client_secret|access_token|refresh_token|private_key|authorization)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}]+)`)
 	auditTokenPrefixRe         = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|pk|xoxb|xoxp|AIza)[A-Za-z0-9_-]{12,}\b`)
-	auditURLUserinfoRe         = regexp.MustCompile(`(https?://)[^/\s@]+@`)
+	auditURLUserinfoRe         = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 	auditDoubleQuotedLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
 )
 
@@ -131,11 +131,11 @@ func classifyAuditErrorKind(toolName, status string, code errcode.Code, err erro
 	switch {
 	case containsAny(lower, "access denied", "not permitted", "permission denied", "unauthorized", "forbidden"):
 		return auditErrorAuthzDenied
-	case toolName == "apply_patch" && containsAny(lower, "context mismatch", "does not match", "reached eof"):
+	case toolName == "apply_patch" && containsAny(lower, "context mismatch", "delete mismatch", "does not match", "reached eof"):
 		return auditErrorPatchContextMismatch
 	case containsAny(lower, "context mismatch"):
 		return auditErrorPatchContextMismatch
-	case toolName == "apply_patch" && containsAny(lower, "unexpected line", "unterminated hunk", "malformed hunk", "invalid old range", "invalid new range"):
+	case toolName == "apply_patch" && containsAny(lower, "unexpected line", "unterminated hunk", "malformed hunk", "invalid old range", "invalid new range", "line count mismatch", "expected +++ header", "mismatched paths", "patch cannot have both"):
 		return auditErrorPatchParse
 	case containsAny(lower, "invalid hunk", "truncated hunk", "invalid patch", "empty patch", "no file patches", "missing ---", "missing +++"):
 		return auditErrorPatchParse
@@ -195,6 +195,11 @@ func sanitizeAuditErrorSummary(toolName, raw string, redactor *redact.Redactor) 
 	// headers, or source lines format them as Go %q double-quoted literals; scrubbing
 	// every quoted literal structurally prevents patch payload leakage across all formats.
 	if toolName == "apply_patch" {
+		//Why: parseUnifiedDiff emits unquoted oldHeader text in "expected +++ header after --- %s",
+		// so strip everything after "after --- " in addition to scrubbing Go %q quoted literals.
+		if idx := strings.Index(s, "after --- "); idx >= 0 {
+			s = s[:idx+len("after --- ")] + "[OMITTED]"
+		}
 		s = auditDoubleQuotedLiteralRe.ReplaceAllString(s, "[OMITTED]")
 	}
 	if redactor != nil {
