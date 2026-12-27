@@ -12,13 +12,12 @@ import (
 
 const (
 	// defaultMaxCompactLineBytes caps the per-line buffer inside StreamLogCompactor.
-	// Why: 16 MiB comfortably covers real multi-MiB pi JSONL lines (large file writes,
-	// long tool_execution_end outputs, full agent_end snapshots) through the single
-	// structured CompactPiJSONLLine path without partial-JSON salvage heuristics;
-	// lines above maxRetainedCompactBufCap (64 KiB) release c.buf immediately after
-	// processing so steady-state memory stays near zero, while >16 MiB lines trip a
-	// simple OOM circuit breaker emitting a minimal stub.
-	defaultMaxCompactLineBytes = 16 * 1024 * 1024
+	// Why: 8 MiB is >12x larger than observed production pi lines (662 KiB max) while
+	// bounding worst-case transient json.Unmarshal heap amplification well inside a
+	// 512 MiB container budget (3 concurrent workers). Lines above maxRetainedCompactBufCap
+	// (64 KiB) release c.buf immediately after processing so steady-state memory stays
+	// near zero, while >8 MiB lines trip a simple OOM circuit breaker emitting a minimal stub.
+	defaultMaxCompactLineBytes = 8 * 1024 * 1024
 	// maxCompactedOutputLineBytes enforces a strict upper bound on every compacted
 	// JSONL line written to disk, staying strictly below internal/task's
 	// maxJSONLLineBytes (2 MiB) so live summary streaming never skips a compacted line.
@@ -30,6 +29,7 @@ const (
 	maxCompactThinkingBytes        = 512
 	maxCompactOtherBlockBytes      = 1024
 	maxCompactUsageBytes           = 512
+	maxCompactErrorBytes           = 64 * 1024
 	maxCompactUnknownEventBytes    = 4096
 	maxCompactNonJSONOverflowBytes = 4096
 	overflowTypeProbeBytes         = 512
@@ -307,7 +307,7 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 			if evType == "" {
 				evType = "unknown"
 			}
-			//Why: Lines exceeding the 16 MiB single-line ceiling trip the OOM circuit
+			//Why: Lines exceeding the 8 MiB single-line ceiling trip the OOM circuit
 			// breaker directly with a minimal stub instead of fragile partial-JSON
 			// salvage; pi already emits preceding message_end events before agent_end.
 			stub, err := marshalCompactedStub(evType, origBytes)

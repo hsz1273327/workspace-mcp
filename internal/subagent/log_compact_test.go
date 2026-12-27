@@ -425,15 +425,15 @@ func TestStreamLogCompactor_OutputSizeBoundedAndNoHTMLEscapeBloat(t *testing.T) 
 		c := NewPiLogCompactor(&out)
 
 		bigSession := `{"type":"session","id":"sess-big","meta":"` + strings.Repeat("M", 20*1024) + `"}` + "\n"
-		bigError := `{"type":"error","errorMessage":"rate limit","trace":"` + strings.Repeat("T", 20*1024) + `"}` + "\n"
+		bigError := `{"type":"error","errorMessage":"rate limit","trace":"` + strings.Repeat("T", 80*1024) + `"}` + "\n"
 		if _, err := c.Write([]byte(bigSession + bigError)); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
 		if err := c.Flush(); err != nil {
 			t.Fatalf("Flush: %v", err)
 		}
-		if out.Len() > 1024 {
-			t.Fatalf("expected big session+error compacted under 1 KiB, got %d B", out.Len())
+		if out.Len() > 2048 {
+			t.Fatalf("expected oversized session+error compacted under 2 KiB, got %d B", out.Len())
 		}
 		parsed := ParsePiJSONL(out.Bytes())
 		if parsed.SessionID != "sess-big" || parsed.ErrorMessage != "rate limit" {
@@ -513,6 +513,49 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 		parsed := ParsePiJSONL(out.Bytes())
 		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" || parsed.StopReason != "stop" {
 			t.Fatalf("expected Verdict=APPROVE and StopReason=stop, got %+v", parsed)
+		}
+	})
+
+	t.Run("10 KiB error event preserved verbatim with stack and requestId; >64 KiB error bounded", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+
+		mediumErr := `{"type":"error","errorMessage":"upstream 502","requestId":"req-42","stack":"` + strings.Repeat("S", 10*1024) + `"}` + "\n"
+		if _, err := c.Write([]byte(mediumErr)); err != nil {
+			t.Fatalf("Write mediumErr: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, `"requestId":"req-42"`) || !strings.Contains(got, `"stack":"SSSS`) {
+			t.Fatalf("expected <=64 KiB error event preserved verbatim, got len=%d", len(got))
+		}
+
+		// Oversized >maxLineBytes error line trips OOM stub cleanly without panic or invalid JSON.
+		var stubOut bytes.Buffer
+		sc := newStreamLogCompactorWithLimit(&stubOut, CompactPiJSONLLine, 512)
+		hugeErr := `{"type":"error","errorMessage":"` + strings.Repeat("E", 2048) + `"}` + "\n"
+		if _, err := sc.Write([]byte(hugeErr)); err != nil {
+			t.Fatalf("Write hugeErr: %v", err)
+		}
+		if err := sc.Flush(); err != nil {
+			t.Fatalf("Flush hugeErr: %v", err)
+		}
+		if !strings.Contains(stubOut.String(), `"type":"error"`) || !strings.Contains(stubOut.String(), `"truncated":true`) {
+			t.Fatalf("expected OOM error stub, got: %s", stubOut.String())
+		}
+	})
+
+	t.Run("compactRawJSONValue slices bytes before string conversion on multi-MiB payload", func(t *testing.T) {
+		payload := append([]byte(`{"blob":"`), bytes.Repeat([]byte("X"), 4*1024*1024)...)
+		payload = append(payload, []byte(`"}`)...)
+		compacted := compactRawJSONValue(json.RawMessage(payload), maxCompactToolResultBytes)
+		if len(compacted) == 0 || len(compacted) > 4096 {
+			t.Fatalf("expected bounded preview under 4 KiB, got %d B", len(compacted))
+		}
+		if !bytes.Contains(compacted, []byte(`"original_bytes":`)) {
+			t.Fatalf("expected original_bytes in compacted preview: %s", string(compacted))
 		}
 	})
 }

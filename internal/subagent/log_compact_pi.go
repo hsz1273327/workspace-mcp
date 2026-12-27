@@ -37,7 +37,60 @@ type piCompactEnvelope struct {
 	IsError      bool              `json:"isError"`
 	Message      json.RawMessage   `json:"message"`
 	Messages     []json.RawMessage `json:"messages"`
-	ToolResults  []json.RawMessage `json:"toolResults"`
+	ToolResults  jsonArrayCount    `json:"toolResults"`
+}
+
+// jsonArrayCount counts elements of a JSON array without allocating/copying element payloads.
+// Why: turn_end.toolResults can carry multi-MiB tool outputs that are never emitted;
+// counting via streaming tokens avoids duplicating those payloads on the heap.
+type jsonArrayCount int
+
+func (c *jsonArrayCount) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		*c = 0
+		return nil
+	}
+	n := 0
+	for dec.More() {
+		if err := skipJSONValue(dec); err != nil {
+			return err
+		}
+		n++
+	}
+	*c = jsonArrayCount(n)
+	return nil
+}
+
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok || (d != '{' && d != '[') {
+		return nil
+	}
+	depth := 1
+	for depth > 0 {
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if dd, ok := t.(json.Delim); ok {
+			switch dd {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
 }
 
 // CompactPiJSONLLine filters high-frequency `pi --mode json` streaming deltas and
@@ -117,7 +170,7 @@ func compactPiSession(env piCompactEnvelope, trimmed []byte) []byte {
 }
 
 func compactPiError(env piCompactEnvelope, trimmed []byte) []byte {
-	if len(trimmed) <= maxCompactUnknownEventBytes {
+	if len(trimmed) <= maxCompactErrorBytes {
 		return trimmed
 	}
 	b, err := marshalCompactJSON(struct {
@@ -129,8 +182,8 @@ func compactPiError(env piCompactEnvelope, trimmed []byte) []byte {
 		OriginalBytes int    `json:"original_bytes"`
 	}{
 		Type:          "error",
-		ErrorMessage:  truncateUTF8String(strings.TrimSpace(env.ErrorMessage), maxCompactUnknownEventBytes),
-		Error:         truncateUTF8String(strings.TrimSpace(env.Error), maxCompactUnknownEventBytes),
+		ErrorMessage:  truncateUTF8String(strings.TrimSpace(env.ErrorMessage), maxCompactErrorBytes),
+		Error:         truncateUTF8String(strings.TrimSpace(env.Error), maxCompactErrorBytes),
 		Compacted:     true,
 		Truncated:     true,
 		OriginalBytes: len(trimmed),
@@ -212,7 +265,7 @@ func compactPiTurnEnd(env piCompactEnvelope, fallback []byte) ([]byte, bool) {
 	}{
 		Type:             env.Type,
 		Message:          compactedMsg,
-		ToolResultsCount: len(env.ToolResults),
+		ToolResultsCount: int(env.ToolResults),
 	})
 	if err != nil {
 		return fallback, true
@@ -267,8 +320,8 @@ func compactPiAssistantMessage(raw json.RawMessage) (json.RawMessage, bool) {
 		return nil, false
 	}
 	msg.Content = compactAssistantContent(msg.Content)
-	if len(msg.ErrorMessage) > maxCompactUnknownEventBytes {
-		msg.ErrorMessage = truncateUTF8String(msg.ErrorMessage, maxCompactUnknownEventBytes)
+	if len(msg.ErrorMessage) > maxCompactErrorBytes {
+		msg.ErrorMessage = truncateUTF8String(msg.ErrorMessage, maxCompactErrorBytes)
 	}
 	if len(bytes.TrimSpace(msg.Usage)) > maxCompactUsageBytes {
 		msg.Usage = nil
@@ -454,7 +507,9 @@ func compactRawJSONValue(raw json.RawMessage, maxBytes int) json.RawMessage {
 		Compacted:     true,
 		Truncated:     true,
 		OriginalBytes: len(trimmed),
-		Preview:       truncateUTF8String(string(trimmed), maxBytes),
+		//Why: Slice trimmed before converting to string so multi-MiB tool payloads
+		// do not allocate a full-size string copy just to emit a 2 KiB preview.
+		Preview: compactTruncateUTF8Bytes(trimmed, maxBytes),
 	}
 	b, err := marshalCompactJSON(stub)
 	if err != nil {
