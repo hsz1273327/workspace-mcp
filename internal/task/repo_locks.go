@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 )
 
 // ActiveRepoRoots returns the set of canonical repository root paths that currently have
@@ -123,6 +125,43 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 		})
 	}
 	return release, false, nil
+}
+
+// TryAcquireSyncSlot atomically acquires a global synchronous execution slot under
+// execution.max_sync_tasks and registers it with syncWG so Shutdown Phase 3 Drain
+// waits for in-flight sideload HTTP calls (e.g. custom_api_tools) to finish.
+func (m *Manager) TryAcquireSyncSlot() (release func(), err error) {
+	if m == nil {
+		return func() {}, nil
+	}
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errcode.New(errcode.ServerShuttingDown, "server is shutting down")
+	}
+	//Why: Share the global execution.max_sync_tasks budget with built-in sync operations
+	// so sideload HTTP tools cannot starve control-plane concurrency limits.
+	if m.limits.MaxSyncTasks > 0 && m.activeSyncTotal >= m.limits.MaxSyncTasks {
+		active := m.activeSyncTotal
+		limit := m.limits.MaxSyncTasks
+		m.mu.Unlock()
+		return nil, errcode.Newf(errcode.QueueFull, "too many concurrent sync tasks (%d/%d)", active, limit)
+	}
+	m.activeSyncTotal++
+	m.syncWG.Add(1)
+	m.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			defer m.syncWG.Done()
+			m.mu.Lock()
+			if m.activeSyncTotal > 0 {
+				m.activeSyncTotal--
+			}
+			m.mu.Unlock()
+		})
+	}, nil
 }
 
 func (m *Manager) beginSyncActivity(repoRoot string) (func(), error) {

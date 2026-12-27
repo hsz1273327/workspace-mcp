@@ -628,18 +628,46 @@ sideload:
     allow_redirects: false
     allow_private_dns: false
 
-  # --- 可选：声明式自定义 HTTP API 工具列表 ---
+  # --- 可选：声明式自定义 HTTP API 侧载工具列表 ---
+  # 安全说明：
+  # - 公网目标强制使用 https://；http:// 仅允许回环、host.docker.internal、RFC1918/非元数据 ULA 或显式 allow_private_dns: true
+  # - 运行期每跳禁代理并执行 IP 过滤（永远拒绝云元数据 169.254.169.254、链路本地、保留/多播/未指定地址）
+  # - 静态 headers 仅允许非密钥白名单头（Accept/Accept-Language/User-Agent/X-Request-Id）；鉴权头必须通过 headers_env 引用环境变量（缺失/为空 fail-closed 返回 missing_secret_env）
+  # - 同步调用共享全局 execution.max_sync_tasks 预算与每工具 max_concurrent，且 timeout + 1s <= server.write_timeout
+  # - All-or-Nothing 读写分级：仅当工具下全部端点只读（GET/HEAD 或显式 read_only: true）时为只读工具，否则需通过 sideload_allowed_tools + developer 角色授权
   custom_api_tools: []
   # - tool_name: "my_internal_api"
+  #   enabled: true
   #   url: "https://api.example.com/v1"
   #   description: "Query internal asset metadata API"
   #   timeout: "30s"
+  #   max_request_bytes: 1048576     # 默认 1 MiB，上限 5 MiB
+  #   max_response_bytes: 2097152    # 默认 2 MiB，上限 10 MiB（超限返回 response_too_large，不静默截断）
+  #   max_concurrent: 4              # 默认 4，范围 [1, 32]
+  #   allow_redirects: false         # 默认 false（遇到 3xx 返回 redirect_blocked）
+  #   allow_private_dns: false       # 默认 false（仅私网 DNS 名解析 RFC1918/ULA 时按需开启）
   #   endpoints:
   #     - name: "get_item"
   #       path: "/items/{id}"
   #       method: "GET"
+  #       headers:
+  #         Accept: "application/json"
   #       headers_env:
   #         Authorization: "MY_API_AUTH_HEADER"
+  #       path_schema:
+  #         type: "object"
+  #         properties:
+  #           id:
+  #             type: "string"
+  #             pattern: "^[0-9]+$"
+  #         required: ["id"]
+  #         additionalProperties: false
+  #       query_schema:
+  #         type: "object"
+  #         properties:
+  #           include_meta:
+  #             type: "boolean"
+  #         additionalProperties: false
 
 logging:
   # 日志级别: "debug" | "info" | "warn" | "error"（默认 "info"；设为 "debug" 可输出命令路由与耗时日志）
