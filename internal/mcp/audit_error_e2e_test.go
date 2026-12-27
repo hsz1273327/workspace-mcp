@@ -157,7 +157,7 @@ func TestApplyPatchEndToEndAuditErrorLogging(t *testing.T) {
 
 	var tooManyFiles strings.Builder
 	for i := 0; i < workspace.MaxPatchFiles+1; i++ {
-		fmt.Fprintf(&tooManyFiles, "--- /dev/null\n+++ b/f%03d.txt\n@@ -0,0 +1,1 @@\n+x\n", i)
+		fmt.Fprintf(&tooManyFiles, "diff --git a/f%03d.txt b/f%03d.txt\nnew file mode 100644\n--- /dev/null\n+++ b/f%03d.txt\n@@ -0,0 +1,1 @@\n+x\n", i, i, i)
 	}
 
 	tests := []struct {
@@ -171,7 +171,7 @@ func TestApplyPatchEndToEndAuditErrorLogging(t *testing.T) {
 		{
 			name:        "crafted_git_metadata_path",
 			workDir:     alias,
-			patch:       "--- /dev/null\n+++ b/spoof-context-mismatch/.git/config\n@@ -0,0 +1,1 @@\n+secret_payload=1\n",
+			patch:       "diff --git a/spoof-context-mismatch/.git/config b/spoof-context-mismatch/.git/config\nnew file mode 100644\n--- /dev/null\n+++ b/spoof-context-mismatch/.git/config\n@@ -0,0 +1,1 @@\n+secret_payload=1\n",
 			wantKind:    auditErrorPolicyBlocked,
 			wantSummary: "blocked by workspace path policy",
 			forbidSub:   "secret_payload",
@@ -186,14 +186,14 @@ func TestApplyPatchEndToEndAuditErrorLogging(t *testing.T) {
 		{
 			name:        "non_directory_work_dir",
 			workDir:     "github.com/acme/not-a-dir",
-			patch:       "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n hello\n-world\n+ok\n",
+			patch:       "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n hello\n-world\n+ok\n",
 			wantKind:    auditErrorInvalidInput,
 			wantSummary: "invalid tool parameters",
 		},
 		{
 			name:        "context_mismatch",
 			workDir:     alias,
-			patch:       "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n SECRET_STALE_LINE\n-world\n+ok\n",
+			patch:       "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n SECRET_STALE_LINE\n-world\n+ok\n",
 			wantKind:    auditErrorPatchContextMismatch,
 			wantSummary: "apply_patch: hunk context mismatch",
 			forbidSub:   "SECRET_STALE_LINE",

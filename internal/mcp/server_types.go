@@ -57,7 +57,7 @@ type ReadFileInput struct {
 // ApplyPatchInput is the input schema for apply_patch.
 type ApplyPatchInput struct {
 	WorkDir string `json:"work_dir" jsonschema:"Target repository directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>"`
-	Patch   string `json:"patch" jsonschema:"Standard Unified Diff patch (git diff / diff -u format) supporting single- or multi-file create (--- /dev/null), modify, and delete (+++ /dev/null) operations"`
+	Patch   string `json:"patch" jsonschema:"Standard Unified Diff patch parsed natively by go-gitdiff (Git diff --git a/<path> b/<path> format recommended; traditional diff -u uses literal repo-relative paths without a/ or b/ prefixes) supporting single- or multi-file create (--- /dev/null), modify, and delete (+++ /dev/null) operations"`
 	DryRun  bool   `json:"dry_run,omitempty" jsonschema:"If true, validate all hunks and return affected file summaries without modifying files on disk (default false)"`
 }
 

@@ -64,7 +64,7 @@ func TestR11GitConfigLineContinuationBypassBlocked(t *testing.T) {
 				"[filter \"evil\"]\n" +
 				"  clean = sh -c 'payload'\n",
 			wantBlocked: true,
-			wantSubstr:  "[filter] clean",
+			wantSubstr:  "malformed repository git config",
 		},
 		{
 			name: "legitimate_odd_backslash_continuation_still_blocks_http_sslverify",

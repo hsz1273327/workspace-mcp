@@ -28,6 +28,31 @@ func setupGitRepoWithOrigin(t *testing.T, repoDir, originURL string) {
 	}
 }
 
+// installFakeGitStub installs a fake `git` executable in PATH that forwards
+// `git config` invocations to the real git binary so ValidateGitRepoConfig can
+// inspect `.git/config` while the test controls all other git subcommands.
+func installFakeGitStub(t *testing.T, body string) (string, string) {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("real git not found in PATH: %v", err)
+	}
+	fakeBin := t.TempDir()
+	fakeGit := filepath.Join(fakeBin, "git")
+	writeFakeGitStub(t, fakeGit, realGit, body)
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return fakeBin, fakeGit
+}
+
+func writeFakeGitStub(t *testing.T, fakeGit, realGit, body string) {
+	t.Helper()
+	body = strings.TrimPrefix(body, "#!/bin/sh\n")
+	script := "#!/bin/sh\nif [ \"$1\" = \"config\" ]; then\n  exec \"" + realGit + "\" \"$@\"\nfi\n" + body
+	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGitWorkflowBackgroundRejectsUnsupportedActions(t *testing.T) {
 	mgr, proj := newTestManager(t, 4)
 	defer mgr.Shutdown()
@@ -88,13 +113,11 @@ func TestGitWorkflowBackgroundFetchPullAndSecretRedaction(t *testing.T) {
 	mgr.SetCredentials(creds)
 
 	// Install a fake git binary in PATH to inspect SafeGitArgs, --no-rebase, and log redaction.
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
-	script := "#!/bin/sh\necho \"ARGS:$*\"\necho \"LEAK:" + secret + "\"\nexit 0\n"
-	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("real git not found: %v", err)
 	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fakeBin, fakeGit := installFakeGitStub(t, "echo \"ARGS:$*\"\necho \"LEAK:"+secret+"\"\nexit 0\n")
 
 	// 1. Background fetch with prune + tags + branch.
 	fetchRes, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
@@ -165,10 +188,7 @@ func TestGitWorkflowBackgroundFetchPullAndSecretRedaction(t *testing.T) {
 	if err := os.WriteFile(bigPayload, []byte(strings.Repeat("0123456789abcdef0123456789abcdef\n", 200)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	bigOutputScript := "#!/bin/sh\ncat \"" + bigPayload + "\"\nexit 0\n"
-	if err := os.WriteFile(fakeGit, []byte(bigOutputScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFakeGitStub(t, fakeGit, realGit, "cat \""+bigPayload+"\"\nexit 0\n")
 	syncRes, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Action:  "rev_parse",
 		Project: proj,
@@ -197,12 +217,9 @@ func TestGitWorkflowBackgroundMutualExclusionAndCancelCleanup(t *testing.T) {
 	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
 	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
 
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
 	// For fetch/pull sleep so we can test concurrent rejection and kill cleanup;
 	// for read-only rev-parse exit immediately to prove read-only ops are not blocked.
-	script := `#!/bin/sh
-for a in "$@"; do
+	installFakeGitStub(t, `for a in "$@"; do
   if [ "$a" = "rev-parse" ]; then
     echo "deadbeef"
     exit 0
@@ -210,11 +227,7 @@ for a in "$@"; do
 done
 echo "STARTED"
 sleep 30
-`
-	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+`)
 
 	first, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Action:     "fetch",
@@ -319,13 +332,8 @@ func TestGitWorkflowBackgroundLockReleaseOnStartErrorAndTimeout(t *testing.T) {
 	release()
 
 	// 2. Timeout of a background fetch must also release the per-repo write lock.
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
-	script := "#!/bin/sh\necho \"SLOW_FETCH\"\nsleep 30\n"
-	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+origPath)
+	t.Setenv("PATH", origPath)
+	installFakeGitStub(t, "echo \"SLOW_FETCH\"\nsleep 30\n")
 
 	res, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Action:     "fetch",
@@ -393,12 +401,7 @@ func TestGitWorkflowBackgroundIndependentPerRepoLocks(t *testing.T) {
 	}
 	setupGitRepoWithOrigin(t, repoDir2, "https://"+proj2+".git")
 
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
-	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\necho \"STARTED\"\nsleep 15\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeGitStub(t, "echo \"STARTED\"\nsleep 15\n")
 
 	res1, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Action:     "fetch",
@@ -439,12 +442,7 @@ func TestGitWorkflowBackgroundShutdownReleasesLock(t *testing.T) {
 	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
 	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
 
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
-	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\necho \"STARTED\"\nsleep 15\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeGitStub(t, "echo \"STARTED\"\nsleep 15\n")
 
 	res, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Action:     "fetch",
@@ -547,12 +545,7 @@ func TestGitWorkflowBackgroundBlocksShellAndPythonCommands(t *testing.T) {
 	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
 	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
 
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
-	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\necho \"STARTED\"\nsleep 15\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeGitStub(t, "echo \"STARTED\"\nsleep 15\n")
 
 	res, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Action:     "fetch",
@@ -648,12 +641,7 @@ func TestGitWorkflowBackgroundAndRunBashConcurrentMutualExclusion(t *testing.T) 
 	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
 	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
 
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
-	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\nsleep 0.25\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeGitStub(t, "sleep 0.25\n")
 
 	for round := 0; round < 6; round++ {
 		start := make(chan struct{})
@@ -706,12 +694,7 @@ func TestGitWorkflowBackgroundBlocksExternalBGAndCoordinationPredicates(t *testi
 	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
 	setupGitRepoWithOrigin(t, repoDir, "https://"+proj+".git")
 
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
-	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\nsleep 15\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeGitStub(t, "sleep 15\n")
 
 	res, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Action:     "fetch",
@@ -763,13 +746,7 @@ func TestGitWorkflowSyncWriteBlocksShellAndBGTasks(t *testing.T) {
 
 	started := filepath.Join(repoDir, ".sync_git_started")
 	release := filepath.Join(repoDir, ".sync_git_release")
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
-	script := "#!/bin/sh\ntouch \"" + started + "\"\nwhile [ ! -f \"" + release + "\" ]; do sleep 0.05; done\n"
-	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeGitStub(t, "touch \""+started+"\"\nwhile [ ! -f \""+release+"\" ]; do sleep 0.05; done\n")
 
 	gitDone := make(chan error, 1)
 	go func() {

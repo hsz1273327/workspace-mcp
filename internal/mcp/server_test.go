@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -383,7 +384,8 @@ func TestGitWorkflowStatusRejectsBackground(t *testing.T) {
 }
 
 func TestGitWorkflowBackgroundFetchForwarding(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
 		t.Skip("git not available in PATH")
 	}
 	deps := newTestDeps(t, true)
@@ -397,7 +399,8 @@ func TestGitWorkflowBackgroundFetchForwarding(t *testing.T) {
 
 	fakeBin := t.TempDir()
 	fakeGit := filepath.Join(fakeBin, "git")
-	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\necho \"MCP_BG_FETCH:$*\"\nexit 0\n"), 0o755); err != nil {
+	fakeFetchScript := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"config\" ]; then exec %q \"$@\"; fi\necho \"MCP_BG_FETCH:$*\"\nexit 0\n", realGit)
+	if err := os.WriteFile(fakeGit, []byte(fakeFetchScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -460,7 +463,8 @@ func TestGitWorkflowBackgroundFetchForwarding(t *testing.T) {
 }
 
 func TestGitWorkflowBackgroundPushForwarding(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
 		t.Skip("git not available in PATH")
 	}
 	deps := newTestDeps(t, true)
@@ -474,7 +478,8 @@ func TestGitWorkflowBackgroundPushForwarding(t *testing.T) {
 
 	fakeBin := t.TempDir()
 	fakeGit := filepath.Join(fakeBin, "git")
-	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\necho \"MCP_BG_PUSH:$*\"\nexit 0\n"), 0o755); err != nil {
+	fakePushScript := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"config\" ]; then exec %q \"$@\"; fi\necho \"MCP_BG_PUSH:$*\"\nexit 0\n", realGit)
+	if err := os.WriteFile(fakeGit, []byte(fakePushScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))

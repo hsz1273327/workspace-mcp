@@ -1,7 +1,9 @@
 package config
 
 import (
+	"encoding/csv"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -54,16 +56,26 @@ func applyServerWorkspaceEnvOverrides(cfg *Config, lookup EnvLookup) error {
 	if err := overrideDuration(lookup, "WORKSPACE_MCP_BG_TASK_RETENTION", &cfg.Execution.BGTaskRetention); err != nil {
 		return err
 	}
-	overrideCSV(lookup, "WORKSPACE_MCP_ALLOWED_HOSTS", &cfg.Server.AllowedHosts)
-	overrideCSV(lookup, "WORKSPACE_MCP_TRUSTED_PROXIES", &cfg.Server.TrustedProxies)
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_ALLOWED_HOSTS", &cfg.Server.AllowedHosts); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_TRUSTED_PROXIES", &cfg.Server.TrustedProxies); err != nil {
+		return err
+	}
 	overrideString(lookup, "WORKSPACE_MCP_CLIENT_IP_HEADER", &cfg.Server.ClientIPHeader)
 	overrideString(lookup, "WORKSPACE_MCP_WORKSPACE_ROOT", &cfg.Workspace.Root)
-	overrideCSV(lookup, "WORKSPACE_MCP_ALLOWED_CLONE_HOSTS", &cfg.Workspace.AllowedCloneHosts)
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_ALLOWED_CLONE_HOSTS", &cfg.Workspace.AllowedCloneHosts); err != nil {
+		return err
+	}
 	if v := envTrimmed(lookup, "WORKSPACE_MCP_HOST_ALIASES"); v != "" {
 		if cfg.Workspace.HostAliases == nil {
 			cfg.Workspace.HostAliases = map[string]string{}
 		}
-		for _, pair := range splitCSV(v) {
+		pairs, err := splitCSV(v)
+		if err != nil {
+			return fmt.Errorf("invalid WORKSPACE_MCP_HOST_ALIASES=%q: %w", v, err)
+		}
+		for _, pair := range pairs {
 			k, hostVal, ok := strings.Cut(pair, "=")
 			if ok {
 				k = strings.TrimSpace(k)
@@ -136,7 +148,9 @@ func applyAuthEnvOverrides(cfg *Config, lookup EnvLookup) error {
 	if err := overrideBool(lookup, "WORKSPACE_MCP_AUTH_CF_ALLOW_SERVICE_TOKEN_CSRF_BYPASS", &cfg.Auth.CloudflareAccess.AllowServiceTokenCSRFBypass); err != nil {
 		return err
 	}
-	overrideCSV(lookup, "WORKSPACE_MCP_AUTH_CF_ALLOWED_SERVICE_TOKEN_IDS", &cfg.Auth.CloudflareAccess.AllowedServiceTokenIDs)
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_AUTH_CF_ALLOWED_SERVICE_TOKEN_IDS", &cfg.Auth.CloudflareAccess.AllowedServiceTokenIDs); err != nil {
+		return err
+	}
 	overrideString(lookup, "WORKSPACE_MCP_AUTH_MODE", &cfg.Auth.Mode)
 	overrideString(lookup, "WORKSPACE_MCP_OAUTH_PROVIDER", &cfg.Auth.OAuth.Provider)
 	overrideString(lookup, "WORKSPACE_MCP_OAUTH_PUBLIC_URL", &cfg.Auth.OAuth.PublicURL)
@@ -149,15 +163,25 @@ func applyAuthEnvOverrides(cfg *Config, lookup EnvLookup) error {
 		return err
 	}
 	overrideString(lookup, "WORKSPACE_MCP_OAUTH_AUDIENCE", &cfg.Auth.OAuth.Audience)
-	overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS", &cfg.Auth.OAuth.AllowedSubjects)
-	overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS", &cfg.Auth.OAuth.AllowedEmails)
-	overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_SCOPES_SUPPORTED", &cfg.Auth.OAuth.ScopesSupported)
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS", &cfg.Auth.OAuth.AllowedSubjects); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_EMAILS", &cfg.Auth.OAuth.AllowedEmails); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_SCOPES_SUPPORTED", &cfg.Auth.OAuth.ScopesSupported); err != nil {
+		return err
+	}
 	overrideString(lookup, "WORKSPACE_MCP_OAUTH_CLIENT_ID", &cfg.Auth.OAuth.Builtin.ClientID)
 	overrideString(lookup, "WORKSPACE_MCP_OAUTH_CLIENT_SECRET_ENV", &cfg.Auth.OAuth.Builtin.ClientSecretEnv)
 	overrideString(lookup, "WORKSPACE_MCP_OAUTH_ADMIN_PASSWORD_ENV", &cfg.Auth.OAuth.Builtin.AdminPasswordEnv)
 	overrideString(lookup, "WORKSPACE_MCP_OAUTH_SIGNING_SECRET_ENV", &cfg.Auth.OAuth.Builtin.SigningSecretEnv)
-	overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS", &cfg.Auth.OAuth.Builtin.AllowedRedirectURIs)
-	overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES", &cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes)
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URIS", &cfg.Auth.OAuth.Builtin.AllowedRedirectURIs); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_OAUTH_ALLOWED_REDIRECT_URI_PREFIXES", &cfg.Auth.OAuth.Builtin.AllowedRedirectURIPrefixes); err != nil {
+		return err
+	}
 	if err := overrideDuration(lookup, "WORKSPACE_MCP_OAUTH_ACCESS_TOKEN_TTL", &cfg.Auth.OAuth.Builtin.AccessTokenTTL); err != nil {
 		return err
 	}
@@ -177,15 +201,31 @@ func applyRuntimeExecCredentialsEnvOverrides(cfg *Config, lookup EnvLookup) erro
 		return err
 	}
 	overrideString(lookup, "WORKSPACE_MCP_CONTROL_CLI_POLICY_MODE", &cfg.Execution.ControlCLI.PolicyMode)
-	overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_CLIS", &cfg.Execution.ControlCLI.AllowedCLIs)
-	overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GIT_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedGitSubcommands)
-	overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GH_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedGHSubcommands)
-	overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_TEA_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedTeaSubcommands)
-	overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS", &cfg.Execution.ControlCLI.ExtraDeniedGitFlags)
-	overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS", &cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands)
+	if err := overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_CLIS", &cfg.Execution.ControlCLI.AllowedCLIs); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GIT_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedGitSubcommands); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_GH_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedGHSubcommands); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_ALLOWED_TEA_SUBCOMMANDS", &cfg.Execution.ControlCLI.AllowedTeaSubcommands); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_FLAGS", &cfg.Execution.ControlCLI.ExtraDeniedGitFlags); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_CONTROL_CLI_EXTRA_DENIED_GIT_SUBCOMMANDS", &cfg.Execution.ControlCLI.ExtraDeniedGitSubcommands); err != nil {
+		return err
+	}
 	overrideString(lookup, "WORKSPACE_MCP_SANDBOX_MODE", &cfg.Execution.Sandbox.Mode)
-	overrideCSV(lookup, "WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS", &cfg.Execution.Sandbox.ExtraROPaths)
-	overrideCSV(lookup, "WORKSPACE_MCP_SANDBOX_EXTRA_RW_PATHS", &cfg.Execution.Sandbox.ExtraRWPaths)
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS", &cfg.Execution.Sandbox.ExtraROPaths); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_SANDBOX_EXTRA_RW_PATHS", &cfg.Execution.Sandbox.ExtraRWPaths); err != nil {
+		return err
+	}
 	if err := overrideBool(lookup, "WORKSPACE_MCP_SANDBOX_BLOCK_TCP", &cfg.Execution.Sandbox.BlockTCP); err != nil {
 		return err
 	}
@@ -219,7 +259,9 @@ func applySubagentEnvOverrides(cfg *Config, lookup EnvLookup) error {
 	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_LLM_PROVIDER", &s.LLMProvider)
 	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_MODEL", &s.ReviewModel)
 	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_REVIEW_LLM_PROVIDER", &s.ReviewLLMProvider)
-	overrideCSV(lookup, "WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS", &s.APIKeyEnvs)
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_SUBAGENT_API_KEY_ENVS", &s.APIKeyEnvs); err != nil {
+		return err
+	}
 	overrideString(lookup, "WORKSPACE_MCP_SUBAGENT_SESSION_DIR", &s.SessionDir)
 	if err := overrideDuration(lookup, "WORKSPACE_MCP_SUBAGENT_DEFAULT_TIMEOUT", &s.DefaultTimeout); err != nil {
 		return err
@@ -288,7 +330,9 @@ func applyBlenderComfyUIEnvOverrides(cfg *Config, lookup EnvLookup) error {
 	if err := overrideBool(lookup, "WORKSPACE_MCP_BLENDER_ALLOW_PRIVATE_DNS", &b.AllowPrivateDNS); err != nil {
 		return err
 	}
-	overrideCSV(lookup, "WORKSPACE_MCP_BLENDER_ALLOWED_ENV", &b.AllowedEnv)
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_BLENDER_ALLOWED_ENV", &b.AllowedEnv); err != nil {
+		return err
+	}
 
 	c := &cfg.Sideload.ComfyUI
 	overrideString(lookup, "WORKSPACE_MCP_COMFYUI_URL", &c.URL)
@@ -326,8 +370,14 @@ func applyLoggingNotifyEnvOverrides(cfg *Config, lookup EnvLookup) error {
 		//Why: Allow explicit "none" sentinel so env-only deployments can clear default always_notify_kinds.
 		if strings.EqualFold(v, "none") {
 			cfg.Notifications.AlwaysNotifyKinds = []string{}
-		} else if kinds := splitCSV(v); len(kinds) > 0 {
-			cfg.Notifications.AlwaysNotifyKinds = kinds
+		} else {
+			kinds, err := splitCSV(v)
+			if err != nil {
+				return fmt.Errorf("invalid WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS=%q: %w", v, err)
+			}
+			if len(kinds) > 0 {
+				cfg.Notifications.AlwaysNotifyKinds = kinds
+			}
 		}
 	}
 	if err := overrideDuration(lookup, "WORKSPACE_MCP_NOTIFY_MIN_BG_DURATION", &cfg.Notifications.MinBGDuration); err != nil {
@@ -346,9 +396,13 @@ func applyLoggingNotifyEnvOverrides(cfg *Config, lookup EnvLookup) error {
 		return err
 	}
 	overrideString(lookup, "WORKSPACE_MCP_EMAIL_FROM", &cfg.Notifications.Email.From)
-	overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_EMAIL_TO", &cfg.Notifications.Email.To)
+	if err := overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_EMAIL_TO", &cfg.Notifications.Email.To); err != nil {
+		return err
+	}
 	overrideString(lookup, "WORKSPACE_MCP_EMAIL_SUBJECT_PREFIX", &cfg.Notifications.Email.SubjectPrefix)
-	overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_EMAIL_ON_STATUSES", &cfg.Notifications.Email.OnStatuses)
+	if err := overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_EMAIL_ON_STATUSES", &cfg.Notifications.Email.OnStatuses); err != nil {
+		return err
+	}
 	if err := overrideDuration(lookup, "WORKSPACE_MCP_EMAIL_SEND_TIMEOUT", &cfg.Notifications.Email.SendTimeout); err != nil {
 		return err
 	}
@@ -358,7 +412,9 @@ func applyLoggingNotifyEnvOverrides(cfg *Config, lookup EnvLookup) error {
 	overrideString(lookup, "WORKSPACE_MCP_WEBHOOK_URL", &cfg.Notifications.Webhook.URL)
 	overrideString(lookup, "WORKSPACE_MCP_WEBHOOK_BEARER_TOKEN_ENV", &cfg.Notifications.Webhook.BearerTokenEnv)
 	overrideString(lookup, "WORKSPACE_MCP_WEBHOOK_SECRET_ENV", &cfg.Notifications.Webhook.SecretEnv)
-	overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_WEBHOOK_ON_STATUSES", &cfg.Notifications.Webhook.OnStatuses)
+	if err := overrideNonEmptyCSV(lookup, "WORKSPACE_MCP_WEBHOOK_ON_STATUSES", &cfg.Notifications.Webhook.OnStatuses); err != nil {
+		return err
+	}
 	return overrideDuration(lookup, "WORKSPACE_MCP_WEBHOOK_TIMEOUT", &cfg.Notifications.Webhook.Timeout)
 }
 
@@ -368,18 +424,32 @@ func overrideString(lookup EnvLookup, envKey string, dst *string) {
 	}
 }
 
-func overrideCSV(lookup EnvLookup, envKey string, dst *[]string) {
-	if v := envTrimmed(lookup, envKey); v != "" {
-		*dst = splitCSV(v)
+func overrideCSV(lookup EnvLookup, envKey string, dst *[]string) error {
+	v := envTrimmed(lookup, envKey)
+	if v == "" {
+		return nil
 	}
+	items, err := splitCSV(v)
+	if err != nil {
+		return fmt.Errorf("invalid %s=%q: %w", envKey, v, err)
+	}
+	*dst = items
+	return nil
 }
 
-func overrideNonEmptyCSV(lookup EnvLookup, envKey string, dst *[]string) {
-	if v := envTrimmed(lookup, envKey); v != "" {
-		if items := splitCSV(v); len(items) > 0 {
-			*dst = items
-		}
+func overrideNonEmptyCSV(lookup EnvLookup, envKey string, dst *[]string) error {
+	v := envTrimmed(lookup, envKey)
+	if v == "" {
+		return nil
 	}
+	items, err := splitCSV(v)
+	if err != nil {
+		return fmt.Errorf("invalid %s=%q: %w", envKey, v, err)
+	}
+	if len(items) > 0 {
+		*dst = items
+	}
+	return nil
 }
 
 func overrideBool(lookup EnvLookup, envKey string, dst *bool) error {
@@ -434,13 +504,34 @@ func overrideDuration(lookup EnvLookup, envKey string, dst *Duration) error {
 	return nil
 }
 
-func splitCSV(v string) []string {
-	parts := strings.Split(v, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
+func splitCSV(v string) ([]string, error) {
+	if strings.TrimSpace(v) == "" {
+		return nil, nil
+	}
+	if strings.ContainsAny(v, "\r\n") {
+		//Why: Reject any CR/LF (including inside quoted CSV fields) so single-line env lists
+		// fail closed and never propagate embedded newlines into allowlists or paths.
+		return nil, fmt.Errorf("multi-line CSV values are not allowed")
+	}
+	r := csv.NewReader(strings.NewReader(v))
+	r.TrimLeadingSpace = true
+	fields, err := r.Read()
+	if err != nil {
+		//Why: Fail closed on malformed CSV quotes instead of silently clearing security allowlists.
+		return nil, err
+	}
+	if extra, extraErr := r.Read(); extraErr != io.EOF {
+		if extraErr != nil {
+			return nil, extraErr
+		}
+		//Why: Reject multi-line CSV values so trailing records are never silently dropped.
+		return nil, fmt.Errorf("unexpected multi-line CSV value (%d extra fields)", len(extra))
+	}
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if trimmed := strings.TrimSpace(f); trimmed != "" {
 			out = append(out, trimmed)
 		}
 	}
-	return out
+	return out, nil
 }

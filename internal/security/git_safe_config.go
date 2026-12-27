@@ -1,13 +1,18 @@
 package security
 
 import (
-	"bufio"
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"strings"
+	"time"
 )
+
+const gitConfigParseTimeout = 5 * time.Second
 
 func scanGitConfigFile(cfgPath string, onRemote func(GitRemoteEntry)) error {
 	//Why: Open and read repository git config via ReadRegularFileBounded (pinned parent dirfd,
@@ -30,231 +35,119 @@ func scanGitConfigFile(cfgPath string, onRemote func(GitRemoteEntry)) error {
 		)
 		return fmt.Errorf("refusing control-plane git execution: repository config %q: %w", cfgPath, err)
 	}
-	scanner := bufio.NewScanner(strings.NewReader(string(rawBytes)))
-	scanner.Buffer(make([]byte, 0, 64*1024), maxGitConfigScanBytes+1)
 
-	currentSection := ""
-	currentSubsection := ""
-	firstLine := true
-	var pending strings.Builder
-	pendingInQuotes := false
-	processLine := func(rawLine string) error {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			return nil
-		}
-		if strings.HasPrefix(line, "[") {
-			end := findSectionHeaderEnd(line)
-			if end < 0 {
-				//Why: Fail closed on unterminated [section headers in both ValidateRepoGitConfig
-				// and ExtractRepoRemoteURLs so malformed .git/config files cannot silently parse
-				// subsequent entries under a stale section or diverge between callers.
-				return fmt.Errorf("refusing control-plane git execution: malformed section header in repository git config %q", cfgPath)
-			}
-			header := strings.TrimSpace(line[1:end])
-			currentSection, currentSubsection = parseGitSectionHeader(header)
-			if currentSection == "include" || currentSection == "includeif" {
-				slog.Warn("blocked control-plane git execution due to unsafe repository .git/config section",
-					"config_path", cfgPath,
-					"section", currentSection,
-				)
-				return fmt.Errorf("refusing control-plane git execution: unsafe [%s] section in repository git config %q", currentSection, cfgPath)
-			}
-			// Git config permits a key=value assignment on the same line immediately after `]`.
-			line = strings.TrimSpace(line[end+1:])
-			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-				return nil
-			}
-		}
+	//Why: Delegate config syntax parsing (BOM, quoting, escapes, line continuations,
+	// inline comments, legacy dot subsections, and malformed header detection) to Git's
+	// own parser via --no-includes --file - --list -z over the already-validated bytes
+	// on stdin, rather than maintaining a hand-rolled parser that can drift from Git.
+	parsedOut, err := parseGitConfigWithGit(rawBytes)
+	if err != nil {
+		slog.Warn("blocked control-plane git execution: malformed repository git config",
+			"config_path", cfgPath,
+			"error", err,
+		)
+		return fmt.Errorf("refusing control-plane git execution: malformed repository git config %q: %w", cfgPath, err)
+	}
 
-		if currentSection == "" {
-			return nil
+	for _, rec := range bytes.Split(parsedOut, []byte{0}) {
+		if len(rec) == 0 {
+			continue
 		}
-		key := line
-		val := ""
-		if eq := strings.IndexByte(line, '='); eq >= 0 {
-			key = line[:eq]
-			val = strings.TrimSpace(line[eq+1:])
+		fullKey, val := splitGitConfigRecord(rec)
+		section, subsection, key, ok := splitGitConfigKey(fullKey)
+		if !ok {
+			return fmt.Errorf("refusing control-plane git execution: malformed config key %q in repository git config %q", fullKey, cfgPath)
 		}
-		key = strings.ToLower(strings.TrimSpace(key))
-		if key == "" {
-			return nil
+		if section == "include" || section == "includeif" {
+			slog.Warn("blocked control-plane git execution due to unsafe repository .git/config section",
+				"config_path", cfgPath,
+				"section", section,
+			)
+			return fmt.Errorf("refusing control-plane git execution: unsafe [%s] section in repository git config %q", section, cfgPath)
 		}
-
-		if reason, blocked := isUnsafeGitConfigEntry(currentSection, key, val); blocked {
+		if reason, blocked := isUnsafeGitConfigEntry(section, key, val); blocked {
 			slog.Warn("blocked control-plane git execution due to unsafe repository .git/config entry",
 				"config_path", cfgPath,
-				"section", currentSection,
+				"section", section,
 				"key", key,
 				"reason", reason,
 			)
-			return fmt.Errorf("refusing control-plane git execution: unsafe [%s] %s in repository git config (%s)", currentSection, key, reason)
+			return fmt.Errorf("refusing control-plane git execution: unsafe [%s] %s in repository git config (%s)", section, key, reason)
 		}
-		if onRemote != nil && currentSection == "remote" && (key == "url" || key == "pushurl") {
+		if onRemote != nil && section == "remote" && (key == "url" || key == "pushurl") {
 			onRemote(GitRemoteEntry{
-				RemoteName: strings.ToLower(strings.TrimSpace(currentSubsection)),
+				RemoteName: strings.ToLower(strings.TrimSpace(subsection)),
 				Key:        key,
-				Value:      stripGitConfigValue(val),
+				Value:      strings.TrimSpace(val),
 			})
 		}
-		return nil
-	}
-
-	for scanner.Scan() {
-		chunk := scanner.Text()
-		if firstLine {
-			chunk = strings.TrimPrefix(chunk, "\uFEFF")
-			firstLine = false
-		}
-		//Why: Match Git's escape-aware line-continuation rules so even-count trailing
-		// backslashes (`\\`), `#`/`;` comment lines ending in `\`, and inline comments
-		// ending in `\` cannot merge a subsequent `[filter]`/`[credential]` header into
-		// a benign section and bypass config validation.
-		continued, nextInQuotes := gitConfigLineHasContinuation(chunk, pending.Len() > 0, pendingInQuotes)
-		if continued {
-			pending.WriteString(chunk[:len(chunk)-1])
-			pendingInQuotes = nextInQuotes
-			continue
-		}
-		pendingInQuotes = false
-		if pending.Len() > 0 {
-			pending.WriteString(chunk)
-			chunk = pending.String()
-			pending.Reset()
-		}
-		if err := processLine(chunk); err != nil {
-			return err
-		}
-	}
-	if pending.Len() > 0 {
-		if err := processLine(pending.String()); err != nil {
-			return err
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("scan repository git config %q: %w", cfgPath, err)
 	}
 	return nil
 }
 
-// gitConfigLineHasContinuation reports whether a physical .git/config line continues onto
-// the next physical line per Git's config parser rules:
-//   - Comment lines (`#` or `;`) and inline comments outside double quotes end at the
-//     physical newline regardless of any trailing `\`.
-//   - Line continuation applies only to value lines (after `=`) or already-continuing values.
-//   - Backslashes are escape-aware: `\\` is an escaped literal backslash (not a continuation),
-//     whereas a single unescaped trailing `\` (odd trailing count outside comments) continues.
-func gitConfigLineHasContinuation(chunk string, continuing bool, inQuotes bool) (bool, bool) {
-	scanStr := chunk
-	if !continuing {
-		trimmed := strings.TrimLeft(chunk, " \t")
-		if trimmed == "" || trimmed[0] == '#' || trimmed[0] == ';' {
-			return false, false
+func parseGitConfigWithGit(rawBytes []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), gitConfigParseTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", "config", "--no-includes", "--file", "-", "--list", "-z")
+	cmd.Stdin = bytes.NewReader(rawBytes)
+	cmd.Env = isolatedGitConfigParseEnv()
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
 		}
-		if trimmed[0] == '[' {
-			end := findSectionHeaderEnd(trimmed)
-			if end < 0 {
-				return false, false
-			}
-			rest := strings.TrimLeft(trimmed[end+1:], " \t")
-			if rest == "" || rest[0] == '#' || rest[0] == ';' {
-				return false, false
-			}
-			eq := strings.IndexByte(rest, '=')
-			if eq < 0 {
-				return false, false
-			}
-			scanStr = rest[eq+1:]
-		} else {
-			eq := strings.IndexByte(trimmed, '=')
-			if eq < 0 {
-				return false, false
-			}
-			scanStr = trimmed[eq+1:]
-		}
-		inQuotes = false
+		return nil, err
 	}
-	for i := 0; i < len(scanStr); i++ {
-		ch := scanStr[i]
-		if ch == '\\' {
-			if i+1 < len(scanStr) {
-				i++
-				continue
-			}
-			return true, inQuotes
-		}
-		if ch == '"' {
-			inQuotes = !inQuotes
-			continue
-		}
-		if !inQuotes && (ch == '#' || ch == ';') {
-			return false, false
-		}
-	}
-	return false, false
+	return stdout.Bytes(), nil
 }
 
-// parseGitSectionHeader parses both `[section "subsection"]` and legacy `[section.subsection]`
-// headers, returning the lowercased section name and unquoted subsection name.
-func parseGitSectionHeader(header string) (section, subsection string) {
-	sep := strings.IndexAny(header, " \t\".")
-	if sep < 0 {
-		return strings.ToLower(strings.TrimSpace(header)), ""
-	}
-	section = strings.ToLower(strings.TrimSpace(header[:sep]))
-	rest := strings.TrimSpace(header[sep:])
-	if strings.HasPrefix(rest, ".") {
-		return section, strings.TrimSpace(rest[1:])
-	}
-	if strings.HasPrefix(rest, "\"") && len(rest) >= 2 {
-		var b strings.Builder
-		escaped := false
-		for i := 1; i < len(rest); i++ {
-			ch := rest[i]
-			if escaped {
-				b.WriteByte(ch)
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				break
-			}
-			b.WriteByte(ch)
+func isolatedGitConfigParseEnv() []string {
+	//Why: Strip inherited GIT_* variables and point global/system config at os.DevNull
+	// so `git config --file - --list -z` parses strictly the stdin buffer with zero
+	// interference from host or caller environment variables.
+	base := os.Environ()
+	env := make([]string, 0, len(base)+5)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "GIT_") {
+			continue
 		}
-		return section, b.String()
+		env = append(env, kv)
 	}
-	return section, rest
+	return append(env,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_CONFIG_SYSTEM="+os.DevNull,
+		"GIT_CONFIG_COUNT=0",
+		"GIT_TERMINAL_PROMPT=0",
+	)
 }
 
-func stripGitConfigValue(raw string) string {
-	var b strings.Builder
-	inQuotes := false
-	escaped := false
-	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if escaped {
-			b.WriteByte(ch)
-			escaped = false
-			continue
-		}
-		if ch == '\\' && inQuotes {
-			escaped = true
-			continue
-		}
-		if ch == '"' {
-			inQuotes = !inQuotes
-			continue
-		}
-		if !inQuotes && (ch == '#' || ch == ';') {
-			break
-		}
-		b.WriteByte(ch)
+func splitGitConfigRecord(rec []byte) (fullKey, val string) {
+	if nl := bytes.IndexByte(rec, '\n'); nl >= 0 {
+		return string(rec[:nl]), string(rec[nl+1:])
 	}
-	return strings.TrimSpace(b.String())
+	//Why: In `git config --list -z`, a record without a newline represents a bare key
+	// (no `=`), which Git evaluates as boolean true.
+	return string(rec), "true"
+}
+
+func splitGitConfigKey(fullKey string) (section, subsection, key string, ok bool) {
+	firstDot := strings.IndexByte(fullKey, '.')
+	lastDot := strings.LastIndexByte(fullKey, '.')
+	if firstDot <= 0 || lastDot >= len(fullKey)-1 {
+		return "", "", "", false
+	}
+	section = strings.ToLower(fullKey[:firstDot])
+	key = strings.ToLower(fullKey[lastDot+1:])
+	if lastDot > firstDot {
+		subsection = fullKey[firstDot+1 : lastDot]
+	}
+	return section, subsection, key, true
 }
 
 func isUnsafeGitConfigEntry(section, key, val string) (string, bool) {
@@ -410,35 +303,4 @@ func isUnsafeRemoteURL(raw string) (string, bool) {
 		}
 	}
 	return "repo-local remote url uses a disallowed or local transport", true
-}
-
-// findSectionHeaderEnd finds the closing ']' of a Git config section header,
-// ignoring ']' characters inside double-quoted subsection names (and escaped quotes).
-func findSectionHeaderEnd(line string) int {
-	inQuotes := false
-	escaped := false
-	for i := 1; i < len(line); i++ {
-		ch := line[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inQuotes {
-			switch ch {
-			case '\\':
-				escaped = true
-			case '"':
-				inQuotes = false
-			}
-			continue
-		}
-		if ch == '"' {
-			inQuotes = true
-			continue
-		}
-		if ch == ']' {
-			return i
-		}
-	}
-	return -1
 }

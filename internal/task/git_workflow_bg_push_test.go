@@ -29,13 +29,7 @@ func TestGitWorkflowBackgroundPushSuccessAndSecretRedaction(t *testing.T) {
 	defer creds.Close()
 	mgr.SetCredentials(creds)
 
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
-	script := "#!/bin/sh\necho \"ARGS:$*\"\necho \"LEAK:" + secret + "\"\nexit 0\n"
-	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeGitStub(t, "echo \"ARGS:$*\"\necho \"LEAK:"+secret+"\"\nexit 0\n")
 
 	pushRes, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Action:      "push",
@@ -166,21 +160,15 @@ func TestGitWorkflowBackgroundPushWriteLockExclusionAndFailureRelease(t *testing
 	startedFile := filepath.Join(markerDir, "started")
 	releaseFile := filepath.Join(markerDir, "release")
 
-	fakeBin := t.TempDir()
-	fakeGit := filepath.Join(fakeBin, "git")
-	script := "#!/bin/sh\n" +
-		"touch \"" + startedFile + "\"\n" +
-		"i=0\n" +
-		"while [ ! -f \"" + releaseFile + "\" ] && [ $i -lt 100 ]; do\n" +
-		"  sleep 0.05\n" +
-		"  i=$((i + 1))\n" +
-		"done\n" +
-		"echo \"push failed: remote rejected\"\n" +
-		"exit 1\n"
-	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeGitStub(t,
+		"touch \""+startedFile+"\"\n"+
+			"i=0\n"+
+			"while [ ! -f \""+releaseFile+"\" ] && [ $i -lt 100 ]; do\n"+
+			"  sleep 0.05\n"+
+			"  i=$((i + 1))\n"+
+			"done\n"+
+			"echo \"push failed: remote rejected\"\n"+
+			"exit 1\n")
 
 	pushRes, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Action:     "push",

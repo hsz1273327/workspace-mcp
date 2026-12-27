@@ -55,12 +55,14 @@ func TestApplyPatchCreateModifyDeleteAndDryRun(t *testing.T) {
 		"+line7b",
 		" line8",
 		"diff --git a/newdir/created.txt b/newdir/created.txt",
+		"new file mode 100644",
 		"--- /dev/null",
 		"+++ b/newdir/created.txt",
 		"@@ -0,0 +1,2 @@",
 		"+hello",
 		"+world",
 		"diff --git a/obsolete.txt b/obsolete.txt",
+		"deleted file mode 100644",
 		"--- a/obsolete.txt",
 		"+++ /dev/null",
 		"@@ -1,2 +0,0 @@",
@@ -119,12 +121,14 @@ func TestApplyPatchContextMismatchAndMultiFileAtomicity(t *testing.T) {
 
 	// First file hunk is valid, second file hunk has mismatched context.
 	patch := strings.Join([]string{
+		"diff --git a/first.txt b/first.txt",
 		"--- a/first.txt",
 		"+++ b/first.txt",
 		"@@ -1,2 +1,2 @@",
 		" alpha",
 		"-beta",
 		"+BETA",
+		"diff --git a/second.txt b/second.txt",
 		"--- a/second.txt",
 		"+++ b/second.txt",
 		"@@ -1,2 +1,2 @@",
@@ -151,6 +155,7 @@ func TestApplyPatchNoNewlineAtEOF(t *testing.T) {
 		t.Fatal(err)
 	}
 	patch := strings.Join([]string{
+		"diff --git a/noeol.txt b/noeol.txt",
 		"--- a/noeol.txt",
 		"+++ b/noeol.txt",
 		"@@ -1 +1 @@",
@@ -202,35 +207,35 @@ func TestApplyPatchSecurityBoundaries(t *testing.T) {
 	}{
 		{
 			name:  "dotdot traversal",
-			patch: "--- /dev/null\n+++ b/../evil.txt\n@@ -0,0 +1 @@\n+pwn\n",
+			patch: "diff --git a/../evil.txt b/../evil.txt\nnew file mode 100644\n--- /dev/null\n+++ b/../evil.txt\n@@ -0,0 +1 @@\n+pwn\n",
 		},
 		{
 			name:  "absolute path",
-			patch: "--- /dev/null\n+++ /tmp/evil.txt\n@@ -0,0 +1 @@\n+pwn\n",
+			patch: "diff --git a/evil.txt b/evil.txt\nnew file mode 100644\n--- /dev/null\n+++ /tmp/evil.txt\n@@ -0,0 +1 @@\n+pwn\n",
 		},
 		{
 			name:  "dotgit config modify",
-			patch: "--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-[core]\n+[alias]\n",
+			patch: "diff --git a/.git/config b/.git/config\n--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-[core]\n+[alias]\n",
 		},
 		{
 			name:  "dotgit hook create",
-			patch: "--- /dev/null\n+++ b/.git/hooks/pre-commit\n@@ -0,0 +1 @@\n+#!/bin/sh\n",
+			patch: "diff --git a/.git/hooks/pre-commit b/.git/hooks/pre-commit\nnew file mode 100644\n--- /dev/null\n+++ b/.git/hooks/pre-commit\n@@ -0,0 +1 @@\n+#!/bin/sh\n",
 		},
 		{
 			name:  "uppercase dotgit",
-			patch: "--- /dev/null\n+++ b/.GIT/evil\n@@ -0,0 +1 @@\n+pwn\n",
+			patch: "diff --git a/.GIT/evil b/.GIT/evil\nnew file mode 100644\n--- /dev/null\n+++ b/.GIT/evil\n@@ -0,0 +1 @@\n+pwn\n",
 		},
 		{
 			name:  "symlink modify",
-			patch: "--- a/escape-link.txt\n+++ b/escape-link.txt\n@@ -1 +1 @@\n-secret\n+pwned\n",
+			patch: "diff --git a/escape-link.txt b/escape-link.txt\n--- a/escape-link.txt\n+++ b/escape-link.txt\n@@ -1 +1 @@\n-secret\n+pwned\n",
 		},
 		{
 			name:  "dangling symlink create",
-			patch: "--- /dev/null\n+++ b/dangling-link.txt\n@@ -0,0 +1 @@\n+pwned\n",
+			patch: "diff --git a/dangling-link.txt b/dangling-link.txt\nnew file mode 100644\n--- /dev/null\n+++ b/dangling-link.txt\n@@ -0,0 +1 @@\n+pwned\n",
 		},
 		{
 			name:  "symlink parent dir create",
-			patch: "--- /dev/null\n+++ b/escape-dir/injected.txt\n@@ -0,0 +1 @@\n+pwned\n",
+			patch: "diff --git a/escape-dir/injected.txt b/escape-dir/injected.txt\nnew file mode 100644\n--- /dev/null\n+++ b/escape-dir/injected.txt\n@@ -0,0 +1 @@\n+pwned\n",
 		},
 	}
 
@@ -266,7 +271,7 @@ func TestApplyPatchLimits(t *testing.T) {
 	// Too many files
 	var many strings.Builder
 	for i := 0; i <= MaxPatchFiles; i++ {
-		fmt.Fprintf(&many, "--- /dev/null\n+++ b/f%d.txt\n@@ -0,0 +1 @@\n+x\n", i)
+		fmt.Fprintf(&many, "diff --git a/f%d.txt b/f%d.txt\nnew file mode 100644\n--- /dev/null\n+++ b/f%d.txt\n@@ -0,0 +1 @@\n+x\n", i, i, i)
 	}
 	if _, err := svc.ApplyPatch(alias, many.String(), false); err == nil || !strings.Contains(err.Error(), "exceeding maximum") {
 		t.Fatalf("expected max files rejection, got: %v", err)
@@ -279,7 +284,7 @@ func TestApplyPatchRejectsGitMetadataWorkDir(t *testing.T) {
 	if err := os.MkdirAll(gitHooksDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	patch := "--- /dev/null\n+++ b/pre-commit\n@@ -0,0 +1 @@\n+#!/bin/sh\n"
+	patch := "diff --git a/pre-commit b/pre-commit\nnew file mode 100644\n--- /dev/null\n+++ b/pre-commit\n@@ -0,0 +1 @@\n+#!/bin/sh\n"
 	for _, wd := range []string{"github.com/org/demo/.git", "github.com/org/demo/.git/hooks"} {
 		if _, err := svc.ApplyPatch(wd, patch, false); err == nil || !strings.Contains(err.Error(), ".git") {
 			t.Fatalf("expected apply_patch to reject work_dir %q, got: %v", wd, err)
@@ -294,12 +299,171 @@ func TestApplyPatchRejectsGitAliasesControlCharsAndBackslash(t *testing.T) {
 		".git /config",
 		"sub/.GIT./hooks/pre-commit",
 		"foo\x01bar.txt",
-		"sub\\file.txt",
+		`sub\file.txt`,
 	}
 	for _, target := range badPaths {
-		patch := fmt.Sprintf("--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+x\n", target)
+		patch := fmt.Sprintf("diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+x\n", target, target, target)
 		if _, err := svc.ApplyPatch(alias, patch, false); err == nil {
 			t.Fatalf("expected apply_patch to reject unsafe target path %q, got nil", target)
 		}
+	}
+}
+
+func TestApplyPatchGitDiffSpecBoundaries(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+
+	// 1. Binary patches and git rename patches must be rejected.
+	binPatch := "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n"
+	if _, err := svc.ApplyPatch(alias, binPatch, true); err == nil || !strings.Contains(err.Error(), "binary patches") {
+		t.Fatalf("expected binary patch rejection, got: %v", err)
+	}
+	renamePatch := "diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n"
+	if _, err := svc.ApplyPatch(alias, renamePatch, true); err == nil || !strings.Contains(err.Error(), "rename") {
+		t.Fatalf("expected rename patch rejection, got: %v", err)
+	}
+
+	// 2. Quoted path with spaces and tab-separated timestamp in header.
+	quotedPatch := strings.Join([]string{
+		`diff --git "a/dir with space/note.txt" "b/dir with space/note.txt"`,
+		"new file mode 100644",
+		"--- /dev/null\t1970-01-01 00:00:00 +0000",
+		`+++ "b/dir with space/note.txt"` + "\t2026-12-27 00:00:00 +0000",
+		"@@ -0,0 +1,2 @@",
+		"+hello",
+		"+spaces",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, quotedPatch, false); err != nil {
+		t.Fatalf("ApplyPatch quoted path failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "dir with space", "note.txt")); err != nil || string(got) != "hello\nspaces\n" {
+		t.Fatalf("quoted path content mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 3. Git diff targeting real "b/" and "a/" directories must not double-strip prefixes.
+	bDirPatch := strings.Join([]string{
+		"diff --git a/b/nested.txt b/b/nested.txt",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/b/nested.txt",
+		"@@ -0,0 +1,1 @@",
+		"+inside-b",
+		"diff --git a/a/thing.txt b/a/thing.txt",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/a/thing.txt",
+		"@@ -0,0 +1,1 @@",
+		"+inside-a",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, bDirPatch, false); err != nil {
+		t.Fatalf("ApplyPatch real a/ and b/ dirs failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "b", "nested.txt")); err != nil || string(got) != "inside-b\n" {
+		t.Fatalf("b/nested.txt mismatch: got=%q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "a", "thing.txt")); err != nil || string(got) != "inside-a\n" {
+		t.Fatalf("a/thing.txt mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 4. CRLF file modified by a normal LF-terminated git diff must preserve CR bytes.
+	crlfOrig := "line1\r\nold\r\nline3\r\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "win.txt"), []byte(crlfOrig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	crlfPatch := "diff --git a/win.txt b/win.txt\n--- a/win.txt\n+++ b/win.txt\n@@ -1,3 +1,3 @@\n line1\r\n-old\r\n+new\r\n line3\r\n"
+	if _, err := svc.ApplyPatch(alias, crlfPatch, false); err != nil {
+		t.Fatalf("ApplyPatch CRLF file failed: %v", err)
+	}
+	wantCRLF := "line1\r\nnew\r\nline3\r\n"
+	if got, err := os.ReadFile(filepath.Join(repoDir, "win.txt")); err != nil || string(got) != wantCRLF {
+		t.Fatalf("win.txt CRLF mismatch: got=%q want=%q err=%v", string(got), wantCRLF, err)
+	}
+
+	// 5. Duplicate target file in the same patch must be rejected.
+	dupPatch := strings.Join([]string{
+		"diff --git a/dup.txt b/dup.txt",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/dup.txt",
+		"@@ -0,0 +1,1 @@",
+		"+hello",
+		"diff --git a/dup.txt b/dup.txt",
+		"--- a/dup.txt",
+		"+++ b/dup.txt",
+		"@@ -1,1 +1,1 @@",
+		"-hello",
+		"+world",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, dupPatch, false); err == nil || !strings.Contains(err.Error(), "more than once") {
+		t.Fatalf("expected duplicate-target rejection, got: %v", err)
+	}
+}
+
+func TestApplyPatchGoGitDiffNativeContractAndEmptyFileLifecycle(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+
+	// 1. Traditional diff -u with literal repo-relative paths works natively via go-gitdiff,
+	// while headerless patches with a/ and b/ prefixes do not strip prefixes and leave trad.txt untouched.
+	if err := os.WriteFile(filepath.Join(repoDir, "trad.txt"), []byte("before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hybrid := "--- a/trad.txt\n+++ b/trad.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n"
+	if _, err := svc.ApplyPatch(alias, hybrid, false); err == nil {
+		t.Fatal("expected rejection for headerless a/b patch against trad.txt")
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "trad.txt")); string(got) != "before\n" {
+		t.Fatalf("trad.txt must remain intact: got=%q", string(got))
+	}
+	literalTrad := "--- trad.txt\n+++ trad.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n"
+	if _, err := svc.ApplyPatch(alias, literalTrad, false); err != nil {
+		t.Fatalf("native go-gitdiff traditional diff -u failed: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "trad.txt")); string(got) != "after\n" {
+		t.Fatalf("trad.txt mismatch after traditional diff -u: got=%q", string(got))
+	}
+
+	// 2. Non-empty preamble before diff header must fail closed.
+	badPreamble := "garbage preamble\ndiff --git a/ok.txt b/ok.txt\nnew file mode 100644\n--- /dev/null\n+++ b/ok.txt\n@@ -0,0 +1,1 @@\n+hi\n"
+	if _, err := svc.ApplyPatch(alias, badPreamble, false); err == nil {
+		t.Fatal("expected rejection for non-empty preamble before diff header")
+	}
+
+	// 3. Truncated header-only git delete on a non-empty file must fail closed.
+	truncatedGitDelete := "diff --git a/trad.txt b/trad.txt\ndeleted file mode 100644\nindex 1234567..0000000\n"
+	if _, err := svc.ApplyPatch(alias, truncatedGitDelete, false); err == nil || !strings.Contains(err.Error(), "requires hunks") {
+		t.Fatalf("expected non-empty zero-hunk git delete rejection, got: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "trad.txt")); string(got) != "after\n" {
+		t.Fatalf("trad.txt must remain intact after rejected zero-hunk delete: got=%q", string(got))
+	}
+
+	// 4. Standard git empty-file create and delete succeed.
+	emptyCreate := "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n"
+	if _, err := svc.ApplyPatch(alias, emptyCreate, false); err != nil {
+		t.Fatalf("empty git create failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "empty.txt")); err != nil || len(got) != 0 {
+		t.Fatalf("empty.txt mismatch: got=%q err=%v", string(got), err)
+	}
+	emptyDelete := "diff --git a/empty.txt b/empty.txt\ndeleted file mode 100644\nindex e69de29..0000000\n"
+	if _, err := svc.ApplyPatch(alias, emptyDelete, false); err != nil {
+		t.Fatalf("empty git delete failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "empty.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected empty.txt to be deleted")
+	}
+
+	// 5. Bare empty context line in a standard git diff hunk succeeds.
+	if err := os.WriteFile(filepath.Join(repoDir, "blank.txt"), []byte("a\n\nb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bareEmptyCtx := "diff --git a/blank.txt b/blank.txt\n--- a/blank.txt\n+++ b/blank.txt\n@@ -1,3 +1,3 @@\n a\n\n-b\n+B\n"
+	if _, err := svc.ApplyPatch(alias, bareEmptyCtx, false); err != nil {
+		t.Fatalf("ApplyPatch bare empty context failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "blank.txt")); err != nil || string(got) != "a\n\nB\n" {
+		t.Fatalf("blank.txt mismatch: got=%q err=%v", string(got), err)
 	}
 }
