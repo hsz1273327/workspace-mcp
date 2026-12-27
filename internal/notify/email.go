@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"mime"
+	"mime/quotedprintable"
 	"net"
 	"net/mail"
 	"net/smtp"
@@ -22,6 +25,12 @@ import (
 const (
 	maxEmailOutputTailBytes = 4096
 	maxCommandPreviewChars  = 240
+	//Why: RFC 5321 §4.5.3.1.6 caps physical SMTP lines at 998 octets (excluding CRLF).
+	// Folding headers at RFC 5322's 78-octet target and chunking oversized uninterrupted
+	// tokens keeps every header line strictly below 998 octets.
+	maxSMTPHeaderLineOctets     = 78
+	maxSMTPHeaderTokenOctets    = 900
+	maxEncodedWordRawChunkBytes = 45
 )
 
 // TaskCompletionEvent carries structured metadata for a finished background task.
@@ -88,11 +97,17 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 	if err != nil {
 		return nil, fmt.Errorf("invalid email from address %q: %w", cfg.From, err)
 	}
+	if len(parsedFrom.Address) > 320 {
+		return nil, fmt.Errorf("email from address %q exceeds RFC 5321 320-octet limit", parsedFrom.Address)
+	}
 	toAddrs := make([]string, 0, len(cfg.To))
 	for _, rcpt := range cfg.To {
 		parsedRcpt, err := mail.ParseAddress(rcpt)
 		if err != nil {
 			return nil, fmt.Errorf("invalid email recipient address %q: %w", rcpt, err)
+		}
+		if len(parsedRcpt.Address) > 320 {
+			return nil, fmt.Errorf("email recipient address %q exceeds RFC 5321 320-octet limit", parsedRcpt.Address)
 		}
 		toAddrs = append(toAddrs, parsedRcpt.Address)
 	}
@@ -224,16 +239,148 @@ func formatBody(event TaskCompletionEvent) string {
 
 func buildRFC822Message(from string, to []string, subject, body string) []byte {
 	var b strings.Builder
-	fmt.Fprintf(&b, "From: %s\r\n", sanitizeHeader(from))
-	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(sanitizeRecipients(to), ", "))
+	fmt.Fprintf(&b, "From: %s\r\n", formatAndFoldAddress(from))
+	fmt.Fprintf(&b, "To: %s\r\n", foldHeaderAddresses(sanitizeRecipients(to)))
 	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z))
 	fmt.Fprintf(&b, "Message-ID: <%s@%s>\r\n", randomMessageIDLocal(), extractEmailDomain(from))
-	fmt.Fprintf(&b, "Subject: %s\r\n", sanitizeHeader(subject))
+	fmt.Fprintf(&b, "Subject: %s\r\n", encodeAndFoldSubject(subject))
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
+	b.WriteString("Content-Transfer-Encoding: quoted-printable\r\n")
 	b.WriteString("\r\n")
-	b.WriteString(body)
+
+	//Why: RFC 5321 §4.5.3.1.6 forbids SMTP lines longer than 998 octets; raw background
+	// task output (such as minified JSON/JSONL logs) routinely exceeds this limit and fails
+	// with 500 "Line too long". Encoding with stdlib mime/quotedprintable enforces <=76-octet
+	// soft-wrapped lines and canonical CRLF endings while preserving exact content on decode.
+	var encodedBody strings.Builder
+	qpw := quotedprintable.NewWriter(&encodedBody)
+	_, _ = qpw.Write([]byte(body))
+	_ = qpw.Close()
+	b.WriteString(encodedBody.String())
 	return []byte(b.String())
+}
+
+func foldHeaderAddresses(recipients []string) string {
+	if len(recipients) == 0 {
+		return ""
+	}
+	formatted := make([]string, len(recipients))
+	for i, rcpt := range recipients {
+		formatted[i] = formatAndFoldAddress(rcpt)
+	}
+	if len(formatted) == 1 {
+		return formatted[0]
+	}
+	var b strings.Builder
+	lineLen := len("To: ")
+	for i, rcpt := range formatted {
+		firstSegLen := len(rcpt)
+		if idx := strings.Index(rcpt, "\r\n"); idx >= 0 {
+			firstSegLen = idx
+		}
+		if i > 0 {
+			if lineLen+2+firstSegLen > maxSMTPHeaderLineOctets {
+				b.WriteString(",\r\n ")
+				lineLen = 1
+			} else {
+				b.WriteString(", ")
+				lineLen += 2
+			}
+		}
+		b.WriteString(rcpt)
+		if lastNL := strings.LastIndex(rcpt, "\r\n"); lastNL >= 0 {
+			lineLen = len(rcpt) - (lastNL + 2)
+		} else {
+			lineLen += len(rcpt)
+		}
+	}
+	return b.String()
+}
+
+func formatAndFoldAddress(raw string) string {
+	cleaned := strings.TrimSpace(sanitizeHeader(raw))
+	if cleaned == "" {
+		return ""
+	}
+	addr, err := mail.ParseAddress(cleaned)
+	if err != nil || addr.Name == "" {
+		return cleaned
+	}
+	//Why: Keep short printable-ASCII display names verbatim (e.g. "Workspace Bot" <bot@example.com>),
+	// while encoding and folding long or non-ASCII display names into RFC 2047 words so From/To
+	// header lines never exceed RFC 5321's 998-octet physical line limit.
+	if len(cleaned) <= maxSMTPHeaderLineOctets && isPrintableASCII(cleaned) {
+		return cleaned
+	}
+	return encodeOversizedTokenRFC2047(addr.Name) + "\r\n <" + addr.Address + ">"
+}
+
+func isPrintableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeAndFoldSubject(subject string) string {
+	clean := sanitizeHeader(subject)
+	if clean == "" {
+		return ""
+	}
+	encoded := mime.QEncoding.Encode("UTF-8", clean)
+	if len("Subject: ")+len(encoded) <= maxSMTPHeaderLineOctets {
+		return encoded
+	}
+	words := strings.Split(encoded, " ")
+	for _, word := range words {
+		if len(word) > maxSMTPHeaderTokenOctets {
+			//Why: A whitespace-free ASCII token exceeding 900 octets cannot be folded with raw
+			// FWS without injecting spaces into the decoded value, and encoding only isolated
+			// tokens would lose separating whitespace between adjacent encoded-words (RFC 2047 §6.2).
+			// Encoding the whole subject as chunked UTF-8 Base64 encoded-words preserves spaces verbatim.
+			return encodeOversizedTokenRFC2047(clean)
+		}
+	}
+	var b strings.Builder
+	lineLen := len("Subject: ")
+	for i, word := range words {
+		if i > 0 {
+			if lineLen+1+len(word) > maxSMTPHeaderLineOctets {
+				b.WriteString("\r\n ")
+				lineLen = 1
+			} else {
+				b.WriteByte(' ')
+				lineLen++
+			}
+		}
+		b.WriteString(word)
+		lineLen += len(word)
+	}
+	return b.String()
+}
+
+func encodeOversizedTokenRFC2047(token string) string {
+	var parts []string
+	for len(token) > 0 {
+		n := maxEncodedWordRawChunkBytes
+		if n >= len(token) {
+			n = len(token)
+		} else {
+			for n > 0 && !utf8.RuneStart(token[n]) {
+				n--
+			}
+			if n == 0 {
+				_, size := utf8.DecodeRuneInString(token)
+				n = size
+			}
+		}
+		parts = append(parts, "=?UTF-8?b?"+base64.StdEncoding.EncodeToString([]byte(token[:n]))+"?=")
+		token = token[n:]
+	}
+	return strings.Join(parts, "\r\n ")
 }
 
 func randomMessageIDLocal() string {
