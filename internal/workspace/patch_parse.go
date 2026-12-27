@@ -258,52 +258,45 @@ func splitUnifiedDiffSections(patchText string) ([]diffSection, error) {
 }
 
 func isGitSectionHeaderPairCompatible(diffGitLine, rawOld, rawNew string, sawNewMode, sawDelMode, sawModeOnly bool) bool {
+	//Why: Always resolve and match the diff --git target unconditionally; fail closed on
+	// unparseable or contradictory headers so a "---"/"+++" pair for another file can never
+	// be attached to the wrong git section.
+	target, ok := parseDiffGitLineTarget(diffGitLine)
+	if !ok {
+		return false
+	}
 	if sawNewMode && rawOld != "/dev/null" {
 		return false
 	}
 	if sawDelMode && rawNew != "/dev/null" {
 		return false
 	}
-	if sawModeOnly && !sawNewMode && !sawDelMode {
-		// Compare against the target path parsed from the "diff --git" line so a
-		// mode-only git entry followed by a different traditional file is never merged.
-		if f, ok := parseDiffGitLineTarget(diffGitLine); ok {
-			oldNorm := strings.TrimPrefix(rawOld, "a/")
-			newNorm := strings.TrimPrefix(rawNew, "b/")
-			if oldNorm != f && newNorm != f {
-				return false
-			}
-		}
+	if sawModeOnly && (rawOld == "/dev/null" || rawNew == "/dev/null") {
+		return false
 	}
-	if sawNewMode && rawOld == "/dev/null" {
-		if f, ok := parseDiffGitLineTarget(diffGitLine); ok {
-			if strings.TrimPrefix(rawNew, "b/") != f {
-				return false
-			}
-		}
+	if rawOld == "/dev/null" && rawNew == "/dev/null" {
+		return false
 	}
-	if sawDelMode && rawNew == "/dev/null" {
-		if f, ok := parseDiffGitLineTarget(diffGitLine); ok {
-			if strings.TrimPrefix(rawOld, "a/") != f {
-				return false
-			}
-		}
+	if rawOld == "/dev/null" {
+		return strings.TrimPrefix(rawNew, "b/") == target
 	}
-	return true
+	if rawNew == "/dev/null" {
+		return strings.TrimPrefix(rawOld, "a/") == target
+	}
+	return strings.TrimPrefix(rawOld, "a/") == target && strings.TrimPrefix(rawNew, "b/") == target
 }
 
 func parseDiffGitLineTarget(diffGitLine string) (string, bool) {
-	files, _, err := gitdiff.Parse(strings.NewReader(diffGitLine + "\nnew file mode 100644\n"))
+	//Why: Supply old/new mode lines so go-gitdiff parses both sides of the "diff --git"
+	// header; reject unparseable or mismatched (rename) headers at the compatibility check.
+	files, _, err := gitdiff.Parse(strings.NewReader(diffGitLine + "\nold mode 100644\nnew mode 100755\n"))
 	if err != nil || len(files) != 1 {
 		return "", false
 	}
-	if files[0].NewName != "" {
-		return files[0].NewName, true
+	if files[0].OldName == "" || files[0].NewName == "" || files[0].OldName != files[0].NewName {
+		return "", false
 	}
-	if files[0].OldName != "" {
-		return files[0].OldName, true
-	}
-	return "", false
+	return files[0].NewName, true
 }
 
 func parseHunkHeaderCounts(line string) (int, int, bool) {

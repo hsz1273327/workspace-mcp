@@ -729,4 +729,48 @@ func TestApplyPatchHeaderOnlyGitDeleteAndWhitespaceSeparators(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repoDir, "trad-created.txt")); !os.IsNotExist(err) {
 		t.Fatalf("expected trad-created.txt to be deleted")
 	}
+
+	// 6. No-flags diff --git header followed by conflicting ---/+++ paths must fail closed.
+	if err := os.WriteFile(filepath.Join(repoDir, "foo.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "bar.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	conflictingGitHeader := strings.Join([]string{
+		"diff --git a/foo.txt b/foo.txt",
+		"index 1111111..2222222 100644",
+		"--- a/bar.txt",
+		"+++ b/bar.txt",
+		"@@ -1,1 +1,1 @@",
+		"-a",
+		"+b",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, conflictingGitHeader, false); err == nil {
+		t.Fatal("expected rejection for diff --git section with conflicting ---/+++ paths")
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "foo.txt")); string(got) != "a\n" {
+		t.Fatalf("foo.txt must remain intact after rejected conflicting patch: got=%q", string(got))
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "bar.txt")); string(got) != "a\n" {
+		t.Fatalf("bar.txt must remain intact after rejected conflicting patch: got=%q", string(got))
+	}
+
+	// 7. Unparseable diff --git line combined with a following ---/+++ pair must fail closed.
+	malformedGitHeader := strings.Join([]string{
+		"diff --git not-a-valid-header",
+		"--- a/bar.txt",
+		"+++ b/bar.txt",
+		"@@ -1,1 +1,1 @@",
+		"-a",
+		"+b",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, malformedGitHeader, false); err == nil {
+		t.Fatal("expected rejection for unparseable diff --git header")
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "bar.txt")); string(got) != "a\n" {
+		t.Fatalf("bar.txt must remain intact after rejected malformed diff --git: got=%q", string(got))
+	}
 }
