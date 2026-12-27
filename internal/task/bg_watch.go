@@ -242,6 +242,14 @@ func (m *Manager) watchBGTask(taskCtx context.Context, bt *bgTask) {
 	if bt.onComplete != nil {
 		bt.onComplete(finalStatus)
 	}
+	//Why: Release Stdout/Stderr writer chains (redactingWriter -> StreamLogCompactor)
+	// and flush closures once cmd.Wait and final flush have finished so retained
+	// completed tasks do not pin multi-MiB compactor buffers in memory.
+	if bt.cmd != nil {
+		bt.cmd.Stdout = nil
+		bt.cmd.Stderr = nil
+	}
+	bt.flushFn = nil
 	closeResources()
 	if logErr := bt.buf.LogWriteErr(); logErr != nil {
 		slog.Warn("background task log persistence failed",

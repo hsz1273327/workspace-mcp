@@ -28,6 +28,7 @@ const (
 	maxOverflowRecoveredTextBytes  = 32 * 1024
 	maxOverflowTailPreviewBytes    = 2048
 	overflowTypeProbeBytes         = 512
+	maxRetainedCompactBufCap       = 64 * 1024
 )
 
 // LogCompactingDriver is optionally implemented by an AgentDriver that emits
@@ -153,10 +154,13 @@ func (c *StreamLogCompactor) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Flush compacts and emits any trailing line fragment without a terminating newline.
+// Flush compacts and emits any trailing line fragment without a terminating newline,
+// then releases internal buffer capacities so retained completed tasks do not pin
+// multi-MiB backing arrays in memory.
 func (c *StreamLogCompactor) Flush() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.releaseBuffersLocked()
 	if c.dropping {
 		c.resetLineStateLocked()
 		return nil
@@ -165,6 +169,12 @@ func (c *StreamLogCompactor) Flush() error {
 		return nil
 	}
 	return c.finishLineLocked()
+}
+
+func (c *StreamLogCompactor) releaseBuffersLocked() {
+	c.buf = nil
+	c.overflowPrefix = nil
+	c.overflowTail = nil
 }
 
 func (c *StreamLogCompactor) appendFragmentLocked(frag []byte) {
@@ -291,15 +301,19 @@ func (c *StreamLogCompactor) appendOverflowTailLocked(chunk []byte) {
 }
 
 func (c *StreamLogCompactor) resetLineStateLocked() {
-	c.buf = c.buf[:0]
+	if cap(c.buf) > maxRetainedCompactBufCap {
+		c.buf = nil
+	} else {
+		c.buf = c.buf[:0]
+	}
 	c.dropping = false
 	c.prefixChecked = false
 	c.overflowing = false
 	c.overflowBytes = 0
 	c.overflowJSON = false
 	c.overflowType = ""
-	c.overflowPrefix = c.overflowPrefix[:0]
-	c.overflowTail = c.overflowTail[:0]
+	c.overflowPrefix = nil
+	c.overflowTail = nil
 }
 
 func (c *StreamLogCompactor) finishLineLocked() error {
@@ -340,8 +354,14 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 	}
 
 	line := bytes.TrimSuffix(c.buf, []byte{'\r'})
-	c.buf = c.buf[:0]
-	c.prefixChecked = false
+	defer func() {
+		if cap(c.buf) > maxRetainedCompactBufCap {
+			c.buf = nil
+		} else {
+			c.buf = c.buf[:0]
+		}
+		c.prefixChecked = false
+	}()
 	if c.compactLine == nil {
 		if len(line) == 0 {
 			return nil

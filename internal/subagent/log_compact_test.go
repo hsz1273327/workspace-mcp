@@ -392,3 +392,70 @@ func TestStreamLogCompactor_CRLFEmptyAssistantAndConcurrentWrites(t *testing.T) 
 		t.Fatalf("final Flush: %v", err)
 	}
 }
+
+func TestStreamLogCompactor_OverflowDoesNotMisattributeToolResultsOrNonAssistant(t *testing.T) {
+	var out bytes.Buffer
+	c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
+
+	// 1. Overflowed turn_end where assistant has only thinking, followed by toolResults with "text".
+	overflowTurnEndNoText := `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"` +
+		strings.Repeat("T", 1024) +
+		`"}]},"toolResults":[{"role":"toolResult","content":[{"type":"text","text":"TOOL_OUTPUT_MUST_NOT_BECOME_FINAL_TEXT"}]}]}` + "\n"
+
+	// 2. Overflowed non-assistant message_end (role: toolResult).
+	overflowToolMsgEnd := `{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"` +
+		strings.Repeat("F", 1024) + ` TOOL_RESULT_END"}]}}` + "\n"
+
+	// 3. Overflowed turn_end where assistant DOES have text AND trailing toolResults also has text.
+	overflowTurnEndWithText := `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"` +
+		strings.Repeat("K", 1024) +
+		`"},{"type":"text","text":"ASSISTANT_REAL_TEXT"}],"stopReason":"toolUse"},"toolResults":[{"role":"toolResult","content":[{"type":"text","text":"TRAILING_TOOL_TEXT"}]}]}` + "\n"
+
+	for _, line := range []string{overflowTurnEndNoText, overflowToolMsgEnd} {
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	parsedNoText := ParsePiJSONL(out.Bytes())
+	if parsedNoText.FinalText != "" {
+		t.Fatalf("expected empty FinalText for toolResult-only overflowed events, got %q\nraw:\n%s", parsedNoText.FinalText, out.String())
+	}
+
+	var out2 bytes.Buffer
+	c2 := newStreamLogCompactorWithLimit(&out2, CompactPiJSONLLine, 512)
+	if _, err := c2.Write([]byte(overflowTurnEndWithText)); err != nil {
+		t.Fatalf("Write overflowTurnEndWithText: %v", err)
+	}
+	if err := c2.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	parsedWithText := ParsePiJSONL(out2.Bytes())
+	if parsedWithText.FinalText != "ASSISTANT_REAL_TEXT" {
+		t.Fatalf("expected ASSISTANT_REAL_TEXT (not trailing toolResults), got %q\nraw:\n%s", parsedWithText.FinalText, out2.String())
+	}
+}
+
+func TestStreamLogCompactor_ReleasesBufferCapacityOnFlush(t *testing.T) {
+	var out bytes.Buffer
+	c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 128*1024)
+
+	// Force c.buf to grow past maxRetainedCompactBufCap (64 KiB), plus an overflowed line.
+	largeLine := `{"type":"session","id":"s-cap","pad":"` + strings.Repeat("P", 80*1024) + `"}` + "\n"
+	overflowLine := `{"type":"agent_end","messages":[{"role":"user","content":"` + strings.Repeat("Q", 140*1024) + `"}]}` + "\n"
+	if _, err := c.Write([]byte(largeLine)); err != nil {
+		t.Fatalf("Write largeLine: %v", err)
+	}
+	if _, err := c.Write([]byte(overflowLine)); err != nil {
+		t.Fatalf("Write overflowLine: %v", err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if cap(c.buf) != 0 || cap(c.overflowTail) != 0 || cap(c.overflowPrefix) != 0 {
+		t.Fatalf("expected buffer capacities released after Flush, got buf=%d tail=%d prefix=%d",
+			cap(c.buf), cap(c.overflowTail), cap(c.overflowPrefix))
+	}
+}
