@@ -856,6 +856,47 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 		}
 	})
 
+	t.Run("oversized final assistant text block preserves trailing verdict", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+		line := `{"type":"message_end","message":{"role":"assistant","content":[` +
+			`{"type":"text","text":"` + strings.Repeat("B", 700*1024) + `\n- **Verdict**: ` + "`APPROVE`" + `"}` +
+			`],"stopReason":"stop"}}` + "\n"
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if out.Len() > maxCompactedOutputLineBytes+1 {
+			t.Fatalf("compacted line exceeded 1 MiB: %d B", out.Len())
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" {
+			t.Fatalf("expected trailing Verdict=APPROVE preserved after head+tail truncation, got tail=%q",
+				parsed.FinalText[max(0, len(parsed.FinalText)-80):])
+		}
+	})
+
+	t.Run("agent_end skips malformed trailing assistant and keeps earlier valid one", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+		line := `{"type":"agent_end","messages":[` +
+			`{"role":"assistant","content":[{"type":"text","text":"- **Verdict**: ` + "`APPROVE`" + `"}],"stopReason":"stop"},` +
+			`{"role":"assistant","content":"bad","stopReason":12345}` +
+			`]}` + "\n"
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" {
+			t.Fatalf("expected earlier valid assistant verdict preserved, got %+v", parsed)
+		}
+	})
+
 	t.Run("oversized unknown type and whitespace-only type emit bounded stubs", func(t *testing.T) {
 		var out bytes.Buffer
 		c := NewPiLogCompactor(&out)

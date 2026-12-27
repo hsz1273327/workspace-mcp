@@ -123,7 +123,7 @@ func compactAssistantContent(raw json.RawMessage) json.RawMessage {
 	if trimmed[0] == '"' {
 		var s string
 		if err := json.Unmarshal(trimmed, &s); err == nil {
-			return marshalBoundedJSONString(s, maxCompactAssistantTextBytes)
+			return marshalBoundedJSONStringHeadTail(s, maxCompactAssistantTextBytes)
 		}
 		return trimmed
 	}
@@ -181,7 +181,12 @@ func compactAssistantContent(raw json.RawMessage) json.RawMessage {
 			if blockBudget <= 64 {
 				continue
 			}
-			b := marshalBoundedTextBlock(hdr.Text, blockBudget)
+			var b json.RawMessage
+			if idx == lastTextIdx {
+				b = marshalBoundedTextBlockHeadTail(hdr.Text, blockBudget)
+			} else {
+				b = marshalBoundedTextBlock(hdr.Text, blockBudget)
+			}
 			if len(b) > 0 {
 				remainingTextEncoded -= len(b) + 1
 				out = append(out, b)

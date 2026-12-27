@@ -422,15 +422,59 @@ func truncateUTF8String(s string, maxBytes int) string {
 	return s[:cut]
 }
 
-func marshalBoundedJSONString(s string, maxEncodedBytes int) json.RawMessage {
-	if b, err := marshalCompactJSON(s); err == nil && len(b) <= maxEncodedBytes {
-		return b
+// truncateUTF8HeadTail retains both a head prefix and a tail suffix (bounded to
+// maxBytes total) on valid UTF-8 rune boundaries so oversized review outputs never
+// lose bottom-placed Verdict lines.
+func truncateUTF8HeadTail(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
 	}
-	lo, hi := 0, len(s)
+	const sep = "\n... [truncated] ...\n"
+	if maxBytes <= len(sep)+16 {
+		return truncateUTF8String(s, maxBytes)
+	}
+	avail := maxBytes - len(sep)
+	// Reserve up to 4 KiB (or half when avail is small) for the tail.
+	tailBudget := min(avail/2, 4096)
+	if tailBudget < 256 && avail >= 512 {
+		tailBudget = avail / 2
+	}
+	headBudget := avail - tailBudget
+	head := truncateUTF8String(s, headBudget)
+	tailStart := len(s) - tailBudget
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	return head + sep + s[tailStart:]
+}
+
+func marshalBoundedJSONString(s string, maxEncodedBytes int) json.RawMessage {
+	return marshalBoundedJSONStringMode(s, maxEncodedBytes, false)
+}
+
+func marshalBoundedJSONStringHeadTail(s string, maxEncodedBytes int) json.RawMessage {
+	return marshalBoundedJSONStringMode(s, maxEncodedBytes, true)
+}
+
+func marshalBoundedJSONStringMode(s string, maxEncodedBytes int, keepTail bool) json.RawMessage {
+	//Why: JSON-encoded string length is always >= len(s)+2, so skip the eager
+	// full marshal and cap binary-search hi at maxEncodedBytes to avoid multi-MiB
+	// transient allocations on oversized inputs.
+	if len(s)+2 <= maxEncodedBytes {
+		if b, err := marshalCompactJSON(s); err == nil && len(b) <= maxEncodedBytes {
+			return b
+		}
+	}
+	lo, hi := 0, min(len(s), maxEncodedBytes)
 	best := json.RawMessage(`""`)
 	for lo <= hi {
 		mid := lo + (hi-lo)/2
-		cand := truncateUTF8String(s, mid)
+		var cand string
+		if keepTail {
+			cand = truncateUTF8HeadTail(s, mid)
+		} else {
+			cand = truncateUTF8String(s, mid)
+		}
 		b, err := marshalCompactJSON(cand)
 		if err == nil && len(b) <= maxEncodedBytes {
 			best = b
@@ -443,17 +487,34 @@ func marshalBoundedJSONString(s string, maxEncodedBytes int) json.RawMessage {
 }
 
 func marshalBoundedTextBlock(text string, maxEncodedBytes int) json.RawMessage {
-	if b, err := marshalCompactJSON(struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}{Type: "text", Text: text}); err == nil && len(b) <= maxEncodedBytes {
-		return b
+	return marshalBoundedTextBlockMode(text, maxEncodedBytes, false)
+}
+
+func marshalBoundedTextBlockHeadTail(text string, maxEncodedBytes int) json.RawMessage {
+	return marshalBoundedTextBlockMode(text, maxEncodedBytes, true)
+}
+
+func marshalBoundedTextBlockMode(text string, maxEncodedBytes int, keepTail bool) json.RawMessage {
+	//Why: Skip eager full encode when len(text) already exceeds the budget so an
+	// 8 MiB text block never allocates a multi-MiB temporary encoding buffer.
+	if len(text) <= maxEncodedBytes {
+		if b, err := marshalCompactJSON(struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}{Type: "text", Text: text}); err == nil && len(b) <= maxEncodedBytes {
+			return b
+		}
 	}
-	lo, hi := 0, len(text)
+	lo, hi := 0, min(len(text), maxEncodedBytes)
 	var best json.RawMessage
 	for lo <= hi {
 		mid := lo + (hi-lo)/2
-		cand := truncateUTF8String(text, mid)
+		var cand string
+		if keepTail {
+			cand = truncateUTF8HeadTail(text, mid)
+		} else {
+			cand = truncateUTF8String(text, mid)
+		}
 		b, err := marshalCompactJSON(struct {
 			Type          string `json:"type"`
 			Text          string `json:"text"`

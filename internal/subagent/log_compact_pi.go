@@ -376,8 +376,15 @@ func compactPiAgentEnd(env piCompactEnvelope, fallback []byte) []byte {
 		if !containsASCIIFold(elem, "assistant") && !bytes.Contains(elem, []byte(`\u`)) {
 			return
 		}
+		//Why: Match compactPiAssistantMessage/piMessage field types during candidate
+		// selection so a malformed trailing assistant entry (e.g. non-string stopReason)
+		// falls back to the preceding valid assistant message, preserving ParsePiJSONL parity.
 		var hdr struct {
-			Role string `json:"role"`
+			Role         string          `json:"role"`
+			Content      json.RawMessage `json:"content"`
+			StopReason   string          `json:"stopReason,omitempty"`
+			ErrorMessage string          `json:"errorMessage,omitempty"`
+			Usage        json.RawMessage `json:"usage,omitempty"`
 		}
 		if json.Unmarshal(elem, &hdr) == nil && strings.EqualFold(strings.TrimSpace(hdr.Role), "assistant") {
 			lastAssistantRaw = elem
@@ -439,9 +446,14 @@ func compactPiAssistantMessage(raw json.RawMessage) (json.RawMessage, bool) {
 	errTruncated := false
 	errOrigBytes := 0
 	if msg.ErrorMessage != "" {
-		if encoded, err := marshalCompactJSON(msg.ErrorMessage); err == nil && len(encoded) <= maxCompactErrorBytes {
-			rawErrMsg = encoded
-		} else {
+		//Why: Skip eager full encode when len(msg.ErrorMessage) already exceeds the
+		// budget to avoid allocating a duplicate multi-MiB buffer before truncation.
+		if len(msg.ErrorMessage)+2 <= maxCompactErrorBytes {
+			if encoded, err := marshalCompactJSON(msg.ErrorMessage); err == nil && len(encoded) <= maxCompactErrorBytes {
+				rawErrMsg = encoded
+			}
+		}
+		if rawErrMsg == nil {
 			rawErrMsg = marshalBoundedJSONString(msg.ErrorMessage, maxCompactErrorBytes)
 			errTruncated = true
 			errOrigBytes = len(msg.ErrorMessage)
