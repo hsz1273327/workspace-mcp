@@ -508,6 +508,11 @@ func splitCSV(v string) ([]string, error) {
 	if strings.TrimSpace(v) == "" {
 		return nil, nil
 	}
+	if strings.ContainsAny(v, "\r\n") {
+		//Why: Reject any CR/LF (including inside quoted CSV fields) so single-line env lists
+		// fail closed and never propagate embedded newlines into allowlists or paths.
+		return nil, fmt.Errorf("multi-line CSV values are not allowed")
+	}
 	r := csv.NewReader(strings.NewReader(v))
 	r.TrimLeadingSpace = true
 	fields, err := r.Read()

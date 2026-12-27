@@ -226,11 +226,11 @@ func TestApplyPatchSecurityBoundaries(t *testing.T) {
 		},
 		{
 			name:  "dangling symlink create",
-			patch: "--- /dev/null\n+++ b/dangling-link.txt\n@@ -0,0 +1 @@\n+pwned\n",
+			patch: "diff --git a/dangling-link.txt b/dangling-link.txt\n--- /dev/null\n+++ b/dangling-link.txt\n@@ -0,0 +1 @@\n+pwned\n",
 		},
 		{
 			name:  "symlink parent dir create",
-			patch: "--- /dev/null\n+++ b/escape-dir/injected.txt\n@@ -0,0 +1 @@\n+pwned\n",
+			patch: "diff --git a/escape-dir/injected.txt b/escape-dir/injected.txt\n--- /dev/null\n+++ b/escape-dir/injected.txt\n@@ -0,0 +1 @@\n+pwned\n",
 		},
 	}
 
@@ -462,5 +462,79 @@ func TestApplyPatchTraditionalPrefixAndMixedHeaders(t *testing.T) {
 	}, "\n")
 	if _, err := svc.ApplyPatch(alias, mismatchPatch, true); err == nil || !strings.Contains(err.Error(), "mismatched paths") {
 		t.Fatalf("expected mismatched traditional diff rejection, got: %v", err)
+	}
+}
+
+func TestApplyPatchHunkBodyHeaderLookalikeAndTraditionalCreateDelete(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+
+	// 1. Two-hunk diff where hunk 1 deletes "-- old" and adds "++ new" right before hunk 2
+	// ("--- old" / "+++ new" / "@@ -5,1 +5,1 @@") must not be misclassified as a new file header.
+	orig := "l1\n-- old\nl3\nl4\nl5\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "lookalike.txt"), []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lookalikePatch := strings.Join([]string{
+		"--- a/lookalike.txt",
+		"+++ b/lookalike.txt",
+		"@@ -2,1 +2,1 @@",
+		"--- old",
+		"+++ new",
+		"@@ -5,1 +5,1 @@",
+		"-l5",
+		"+l5-updated",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, lookalikePatch, false); err != nil {
+		t.Fatalf("ApplyPatch lookalike hunk body failed: %v", err)
+	}
+	want := "l1\n++ new\nl3\nl4\nl5-updated\n"
+	if got, err := os.ReadFile(filepath.Join(repoDir, "lookalike.txt")); err != nil || string(got) != want {
+		t.Fatalf("lookalike.txt mismatch: got=%q want=%q err=%v", string(got), want, err)
+	}
+
+	// 2. Traditional create without diff --git targeting real b/new.txt must create b/new.txt (not new.txt).
+	createBPatch := strings.Join([]string{
+		"--- /dev/null",
+		"+++ b/new.txt",
+		"@@ -0,0 +1,1 @@",
+		"+in-b-dir",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, createBPatch, false); err != nil {
+		t.Fatalf("ApplyPatch traditional create b/new.txt failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "b", "new.txt")); err != nil || string(got) != "in-b-dir\n" {
+		t.Fatalf("b/new.txt mismatch: got=%q err=%v", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected root new.txt created when traditional patch targeted b/new.txt")
+	}
+
+	// 3. Traditional delete without diff --git targeting real a/old.txt must delete a/old.txt, not root old.txt.
+	if err := os.MkdirAll(filepath.Join(repoDir, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "old.txt"), []byte("keep-root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "a", "old.txt"), []byte("remove-a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deleteAPatch := strings.Join([]string{
+		"--- a/old.txt",
+		"+++ /dev/null",
+		"@@ -1,1 +0,0 @@",
+		"-remove-a",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, deleteAPatch, false); err != nil {
+		t.Fatalf("ApplyPatch traditional delete a/old.txt failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "a", "old.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected a/old.txt to be deleted")
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "old.txt")); err != nil || string(got) != "keep-root\n" {
+		t.Fatalf("root old.txt should have been preserved, got=%q err=%v", string(got), err)
 	}
 }

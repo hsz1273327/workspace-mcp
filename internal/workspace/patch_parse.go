@@ -24,7 +24,7 @@ func parseUnifiedDiff(patchText string) ([]filePatch, error) {
 	//Why: go-gitdiff collapses traditional ---/+++ modify headers into a single name and
 	// omits per-file git-header provenance, so extract per-file header metadata to handle
 	// mixed git/traditional patches and real a/ or b/ paths accurately.
-	headers, err := extractDiffFileHeaderMeta(patchText)
+	headers, err := extractDiffFileHeaderMeta(patchText, parsedFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -99,18 +99,65 @@ type diffFileHeaderMeta struct {
 	rawNew       string
 }
 
-func extractDiffFileHeaderMeta(patchText string) ([]diffFileHeaderMeta, error) {
+func extractDiffFileHeaderMeta(patchText string, parsedFiles []*gitdiff.File) ([]diffFileHeaderMeta, error) {
+	//Why: Consume exact hunk body line counts from gitdiff's validated TextFragments so
+	// deleted/added hunk lines resembling "--- "/"+++ " right before a subsequent hunk
+	// are never misclassified as a new traditional file header.
+	var allFrags []*gitdiff.TextFragment
+	for _, f := range parsedFiles {
+		for _, frag := range f.TextFragments {
+			if err := frag.Validate(); err != nil {
+				return nil, newPatchParseErrorf("invalid diff hunk: %v", err)
+			}
+			allFrags = append(allFrags, frag)
+		}
+	}
+
 	lines := strings.Split(patchText, "\n")
 	var out []diffFileHeaderMeta
 	inGitHeader := false
+	oldRem, newRem, fragIdx := 0, 0, 0
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimSuffix(lines[i], "\r")
+		if oldRem > 0 || newRem > 0 {
+			switch {
+			case strings.HasPrefix(line, `\ `):
+				// "\ No newline at end of file" marker does not consume old/new line counts.
+			case strings.HasPrefix(line, "-"):
+				if oldRem > 0 {
+					oldRem--
+				}
+			case strings.HasPrefix(line, "+"):
+				if newRem > 0 {
+					newRem--
+				}
+			default:
+				if oldRem > 0 {
+					oldRem--
+				}
+				if newRem > 0 {
+					newRem--
+				}
+			}
+			continue
+		}
+
 		if strings.HasPrefix(line, "diff --git ") {
 			out = append(out, diffFileHeaderMeta{hasGitHeader: true})
 			inGitHeader = true
 			continue
 		}
-		if inGitHeader && (strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "@@ -")) {
+		if strings.HasPrefix(line, "@@ -") {
+			inGitHeader = false
+			if fragIdx >= len(allFrags) {
+				return nil, newPatchParseError("unexpected diff hunk header beyond parsed fragments")
+			}
+			oldRem = int(allFrags[fragIdx].OldLines)
+			newRem = int(allFrags[fragIdx].NewLines)
+			fragIdx++
+			continue
+		}
+		if inGitHeader && strings.HasPrefix(line, "+++ ") {
 			inGitHeader = false
 			continue
 		}
@@ -128,6 +175,9 @@ func extractDiffFileHeaderMeta(patchText string) ([]diffFileHeaderMeta, error) {
 			out = append(out, diffFileHeaderMeta{rawOld: rawOld, rawNew: rawNew})
 			i++
 		}
+	}
+	if fragIdx != len(allFrags) {
+		return nil, newPatchParseErrorf("diff hunk count mismatch (parsed %d fragments, matched %d)", len(allFrags), fragIdx)
 	}
 	return out, nil
 }
@@ -157,10 +207,9 @@ func classifyGitDiffFile(f *gitdiff.File, meta diffFileHeaderMeta) (patchOp, str
 	if isOldNull && isNewNull {
 		return "", "", newPatchParseError("patch cannot have both --- /dev/null and +++ /dev/null")
 	}
+	//Why: Without a "diff --git" header (or paired a/+b/ modify paths), preserve create/delete
+	// paths verbatim so traditional diffs targeting real a/ or b/ directories are not misrouted.
 	if isOldNull {
-		if !meta.hasGitHeader {
-			newName = strings.TrimPrefix(newName, "b/")
-		}
 		rel, err := sanitizePatchRelPath(newName)
 		if err != nil {
 			return "", "", err
@@ -168,9 +217,6 @@ func classifyGitDiffFile(f *gitdiff.File, meta diffFileHeaderMeta) (patchOp, str
 		return patchOpCreate, rel, nil
 	}
 	if isNewNull {
-		if !meta.hasGitHeader {
-			oldName = strings.TrimPrefix(oldName, "a/")
-		}
 		rel, err := sanitizePatchRelPath(oldName)
 		if err != nil {
 			return "", "", err

@@ -27,6 +27,8 @@ func TestSplitCSVSpecBoundaries(t *testing.T) {
 		{name: "unterminated_quote", input: `"github.com,gitlab.com`},
 		{name: "bare_quote_mid_field", input: `github.com,git"lab.com`},
 		{name: "multi_line_records", input: "github.com,gitlab.com\ncodeberg.org"},
+		{name: "quoted_multiline_lf", input: "\"a\nb\""},
+		{name: "quoted_multiline_crlf", input: "\"a\r\nb\""},
 	}
 	for _, tc := range badInputs {
 		t.Run(tc.name, func(t *testing.T) {
@@ -49,6 +51,7 @@ func TestApplyEnvCSVFailsClosedWithoutClearingAllowlists(t *testing.T) {
 		{name: "host_aliases_malformed_quote", envKey: "WORKSPACE_MCP_HOST_ALIASES", val: `"corp=git.example.com`},
 		{name: "always_notify_kinds_multiline", envKey: "WORKSPACE_MCP_NOTIFY_ALWAYS_KINDS", val: "review\ngit"},
 		{name: "email_to_malformed_quote", envKey: "WORKSPACE_MCP_EMAIL_TO", val: `"ops@example.com`},
+		{name: "oauth_allowed_subjects_quoted_multiline", envKey: "WORKSPACE_MCP_OAUTH_ALLOWED_SUBJECTS", val: "\"alice\nbob\""},
 	}
 
 	for _, tc := range cases {
