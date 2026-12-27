@@ -74,6 +74,7 @@ func (s *toolAuditState) snapshot() (project string, denied bool) {
 // invocation carrying client_id, tool_name, resolved project (when applicable),
 // status (ok/denied/error), and duration_ms—without ever logging secrets, tokens, or payloads.
 func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks *task.Manager, cfg *config.Config) sdkmcp.Middleware {
+	redactor := buildAuditRedactor(cfg)
 	return func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
 		return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
 			if method != "tools/call" {
@@ -115,7 +116,7 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 			if log == nil {
 				log = slog.Default()
 			}
-			attrs := make([]any, 0, 10)
+			attrs := make([]any, 0, 14)
 			attrs = append(attrs,
 				"client_id", security.OAuthClientIDFromContext(ctx),
 				"tool_name", toolName,
@@ -127,6 +128,13 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 				"status", status,
 				"duration_ms", time.Since(start).Milliseconds(),
 			)
+			if status != auditStatusOK {
+				errKind, errSummary := classifyAndSanitizeAuditError(toolName, status, res, err, redactor)
+				attrs = append(attrs, "error_kind", errKind)
+				if errSummary != "" {
+					attrs = append(attrs, "error_summary", errSummary)
+				}
+			}
 			log.Info("mcp tool call", attrs...)
 
 			return res, err

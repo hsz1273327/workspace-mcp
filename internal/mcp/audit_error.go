@@ -1,0 +1,227 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
+	"github.com/hsz1273327/workspace-mcp/internal/redact"
+)
+
+const (
+	// Low-cardinality error_kind enum emitted on failed/denied "mcp tool call" audit logs
+	// and aligned with future SQLite tool-call observability tables (#179).
+	auditErrorAuthzDenied          = "authz_denied"
+	auditErrorInvalidInput         = "invalid_input"
+	auditErrorNotFound             = "not_found"
+	auditErrorPatchParse           = "patch_parse_error"
+	auditErrorPatchContextMismatch = "patch_context_mismatch"
+	auditErrorPolicyBlocked        = "policy_blocked"
+	auditErrorConflictBusy         = "conflict_busy"
+	auditErrorTimeout              = "timeout"
+	auditErrorUpstream             = "upstream_error"
+	auditErrorInternal             = "internal_error"
+
+	maxAuditErrorSummaryBytes = 160
+	minAuditSecretValueBytes  = 4
+)
+
+var (
+	auditAuthHeaderRe  = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+`)
+	auditBearerTokenRe = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	auditQuerySecretRe = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|token|api[_-]?key|apikey|key|secret|password|passwd|pwd|auth|signature|sig|credential|client_secret)=)[^&\s"'<>]+`)
+	auditKVSecretRe    = regexp.MustCompile(`(?i)(\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|client_secret|access_token|refresh_token|private_key|authorization)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
+	auditTokenPrefixRe = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|pk|xoxb|xoxp|AIza)[A-Za-z0-9_-]{12,}\b`)
+	auditURLUserinfoRe = regexp.MustCompile(`(https?://)[^/\s@]+@`)
+)
+
+func buildAuditRedactor(cfg *config.Config) *redact.Redactor {
+	if cfg == nil {
+		return nil
+	}
+	names := cfg.SecretEnvNames()
+	if len(names) == 0 {
+		return nil
+	}
+	vals := make([]string, 0, len(names))
+	for _, name := range names {
+		val := os.Getenv(name)
+		//Why: Skip very short values (<4 bytes) so tiny test placeholders like "a" or "1"
+		// do not corrupt ordinary diagnostic error messages.
+		if len(val) >= minAuditSecretValueBytes {
+			vals = append(vals, val)
+		}
+	}
+	if len(vals) == 0 {
+		return nil
+	}
+	return redact.New(vals...)
+}
+
+func classifyAndSanitizeAuditError(toolName, status string, res sdkmcp.Result, err error, redactor *redact.Redactor) (string, string) {
+	code, rawText := extractAuditErrorDetails(res, err)
+	kind := classifyAuditErrorKind(toolName, status, code, err, rawText)
+	summary := sanitizeAuditErrorSummary(rawText, redactor)
+	return kind, summary
+}
+
+func extractAuditErrorDetails(res sdkmcp.Result, err error) (errcode.Code, string) {
+	if err != nil {
+		code, _ := errcode.CodeOf(err)
+		return code, err.Error()
+	}
+	callRes, ok := res.(*sdkmcp.CallToolResult)
+	if !ok || callRes == nil || !callRes.IsError {
+		return "", ""
+	}
+	for _, item := range callRes.Content {
+		tc, ok := item.(*sdkmcp.TextContent)
+		if !ok || tc == nil || strings.TrimSpace(tc.Text) == "" {
+			continue
+		}
+		text := strings.TrimSpace(tc.Text)
+		//Why: Custom HTTP sideload tools return a structured JSON error envelope
+		// ({"error_code":"...","error":"..."}); unpacking it yields exact errcode
+		// classification and a clean summary instead of raw JSON punctuation.
+		if strings.HasPrefix(text, "{") {
+			var env struct {
+				ErrorCode string `json:"error_code"`
+				Error     string `json:"error"`
+			}
+			if json.Unmarshal([]byte(text), &env) == nil && (env.ErrorCode != "" || env.Error != "") {
+				if env.Error != "" {
+					return errcode.Code(env.ErrorCode), env.Error
+				}
+				return errcode.Code(env.ErrorCode), env.ErrorCode
+			}
+		}
+		return "", text
+	}
+	return "", ""
+}
+
+func classifyAuditErrorKind(toolName, status string, code errcode.Code, err error, rawText string) string {
+	if status == auditStatusDenied || errors.Is(err, errAccessDenied) || errors.Is(err, os.ErrPermission) {
+		return auditErrorAuthzDenied
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return auditErrorTimeout
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return auditErrorNotFound
+	}
+	if kind, ok := classifyErrCode(code); ok {
+		return kind
+	}
+
+	lower := strings.ToLower(rawText)
+	switch {
+	case containsAny(lower, "access denied", "not permitted", "permission denied", "unauthorized", "forbidden"):
+		return auditErrorAuthzDenied
+	case toolName == "apply_patch" && containsAny(lower, "context mismatch", "does not match", "reached eof"):
+		return auditErrorPatchContextMismatch
+	case containsAny(lower, "context mismatch"):
+		return auditErrorPatchContextMismatch
+	case containsAny(lower, "invalid hunk", "truncated hunk", "invalid patch", "empty patch", "no file patches", "missing ---", "missing +++"):
+		return auditErrorPatchParse
+	case containsAny(lower, "pr gate blocked", "forge workflow pr gate", "git commit policy", "permanently unsupported", "blocked by policy", "symlink", "path traversal", "outside workspace", "disallowed", "not allowed", "redirect_blocked"):
+		return auditErrorPolicyBlocked
+	case containsAny(lower, "deadline exceeded", "timed out", "timeout"):
+		return auditErrorTimeout
+	case containsAny(lower, "another command or background task is active", "repo_busy", "queue_full", "already exists", "conflict"):
+		return auditErrorConflictBusy
+	case containsAny(lower, "no such file or directory", "not found", "does not exist", "unknown task", "unknown project", "unknown workspace"):
+		return auditErrorNotFound
+	case containsAny(lower, "invalid ", "invalid_params", "missing ", "required", "must be", "cannot be empty", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
+		return auditErrorInvalidInput
+	case containsAny(lower, "connection refused", "no such host", "upstream", "dial tcp"):
+		return auditErrorUpstream
+	default:
+		return auditErrorInternal
+	}
+}
+
+func classifyErrCode(code errcode.Code) (string, bool) {
+	switch code {
+	case "":
+		return "", false
+	case errcode.InvalidParams, errcode.InvalidArtifact:
+		return auditErrorInvalidInput, true
+	case errcode.UpstreamTimeout, errcode.QueueTimeout, errcode.ExecTimeout:
+		return auditErrorTimeout, true
+	case errcode.RepoBusy, errcode.QueueFull, errcode.PublishConflict, errcode.ServerShuttingDown:
+		return auditErrorConflictBusy, true
+	case errcode.RedirectBlocked:
+		return auditErrorPolicyBlocked, true
+	case errcode.UpstreamUnreachable, errcode.ResponseTooLarge, errcode.UnsupportedContentEncoding, errcode.UpstreamDecompressionFailed:
+		return auditErrorUpstream, true
+	default:
+		return auditErrorInternal, true
+	}
+}
+
+func sanitizeAuditErrorSummary(raw string, redactor *redact.Redactor) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	//Why: Keep only the first logical line so multi-line patch bodies, stack traces,
+	// or command output tails never spill into structured audit logs.
+	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
+		s = s[:idx]
+	}
+	//Why: Strip quoted source lines from apply_patch context mismatch errors
+	// (": expected ..., found ...") so private code or literal secrets in patched files
+	// cannot leak into stdout audit logs while preserving path/hunk/line diagnostics.
+	if idx := strings.Index(s, `: expected "`); idx >= 0 {
+		s = s[:idx]
+	}
+	if redactor != nil {
+		s = redactor.ScrubString(s)
+	}
+	s = auditAuthHeaderRe.ReplaceAllString(s, "${1}"+redact.Placeholder)
+	s = auditBearerTokenRe.ReplaceAllString(s, "${1} "+redact.Placeholder)
+	s = auditQuerySecretRe.ReplaceAllString(s, "${1}"+redact.Placeholder)
+	s = auditKVSecretRe.ReplaceAllString(s, "${1}"+redact.Placeholder)
+	s = auditTokenPrefixRe.ReplaceAllString(s, redact.Placeholder)
+	s = auditURLUserinfoRe.ReplaceAllString(s, "${1}"+redact.Placeholder+"@")
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	return truncateAuditUTF8(s, maxAuditErrorSummaryBytes)
+}
+
+func truncateAuditUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		return s[:maxBytes]
+	}
+	limit := maxBytes - 3
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + "..."
+}
+
+func containsAny(s string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}

@@ -474,6 +474,8 @@ WantedBy=multi-user.target
 | `project` | string | 解析后的规范仓库 ID（`<host>/<owner>/<repo>`，仅在适用时出现，例如 `list_workspaces` 等全局工具不输出此字段） |
 | `status` | string | 调用结果：`ok`（成功）、`denied`（被 RBAC 拒绝）或 `error`（执行/参数报错） |
 | `duration_ms` | integer | 本次工具调用耗时（毫秒） |
+| `error_kind` | string | 仅在 `status` 为 `denied` 或 `error` 时输出；低基数错误分类枚举（`authz_denied`、`invalid_input`、`not_found`、`patch_parse_error`、`patch_context_mismatch`、`policy_blocked`、`conflict_busy`、`timeout`、`upstream_error`、`internal_error`） |
+| `error_summary` | string | 仅在 `status` 为 `denied` 或 `error` 时输出；单行脱敏诊断摘要，长度上限 160 字节（自动剥离凭据与 `apply_patch` 源码片段） |
 
 常用 `jq` 聚合查询示例（基于 `docker compose logs --no-log-prefix workspace-mcp`）：
 
@@ -487,7 +489,7 @@ docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
 ") | map(fromjson? | select(.msg == "mcp tool call")) | group_by([.client_id, .tool_name]) | map({client_id: .[0].client_id, tool: .[0].tool_name, calls: length, avg_ms: ((map(.duration_ms) | add) / length | round)})'
 
 # 3. 排查被 RBAC 拒绝（denied）或执行报错（error）的调用
-docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(.msg == "mcp tool call" and (.status == "denied" or .status == "error")) | {time, client_id, tool_name, project, status, duration_ms}'
+docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(.msg == "mcp tool call" and (.status == "denied" or .status == "error")) | {time, client_id, tool_name, project, status, error_kind, error_summary, duration_ms}'
 ```
 
 

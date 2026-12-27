@@ -394,6 +394,8 @@ Every MCP `tools/call` invocation emits a structured JSON `slog.Info` record wit
 | `project` | string | Resolved canonical repository ID (`<host>/<owner>/<repo>`) when applicable (omitted for non-project tools such as `list_workspaces`) |
 | `status` | string | Outcome: `ok`, `denied` (rejected by RBAC), or `error` (tool/validation failure) |
 | `duration_ms` | integer | End-to-end tool call duration in milliseconds |
+| `error_kind` | string | Emitted only when `status` is `denied` or `error`; low-cardinality classification enum (`authz_denied`, `invalid_input`, `not_found`, `patch_parse_error`, `patch_context_mismatch`, `policy_blocked`, `conflict_busy`, `timeout`, `upstream_error`, `internal_error`) |
+| `error_summary` | string | Emitted only when `status` is `denied` or `error`; single-line, secret-redacted diagnostic summary capped at 160 bytes (strips source snippets from patch mismatch errors) |
 
 Example `jq` aggregation queries against `docker compose logs --no-log-prefix workspace-mcp`:
 
@@ -407,7 +409,7 @@ docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
 ") | map(fromjson? | select(.msg == "mcp tool call")) | group_by([.client_id, .tool_name]) | map({client_id: .[0].client_id, tool: .[0].tool_name, calls: length, avg_ms: ((map(.duration_ms) | add) / length | round)})'
 
 # 3. Inspect RBAC denials (denied) and tool errors (error)
-docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(.msg == "mcp tool call" and (.status == "denied" or .status == "error")) | {time, client_id, tool_name, project, status, duration_ms}'
+docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(.msg == "mcp tool call" and (.status == "denied" or .status == "error")) | {time, client_id, tool_name, project, status, error_kind, error_summary, duration_ms}'
 ```
 
 
