@@ -12,6 +12,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
+	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
 
 // Low-cardinality error_kind taxonomy for failed MCP tool calls.
@@ -38,7 +39,7 @@ var (
 	auditCLIExitTailRe              = regexp.MustCompile(`(?i)(\(exit=?\s*-?\d+[^)]*\)\s*:\s*).+$`)
 	auditExitColonTailRe            = regexp.MustCompile(`(?i)(\bexit\s+status\s+-?\d+\s*:\s*).+$`)
 	auditParenOutputTailRe          = regexp.MustCompile(`(?i)(\b(?:exit\s+status\s+-?\d+|context\s+deadline\s+exceeded)\s*)\(.+$`)
-	auditApplyPatchExpectedTailRe   = regexp.MustCompile(`(\b(?:context|delete)\s+mismatch\s+at\s+line\s+\d+):\s+expected\s+".*$`)
+	auditApplyPatchExpectedTailRe   = regexp.MustCompile(`(\b(?:context|delete)\s+mismatch\s+at\s+line\s+\d+):\s+expected\s+"(?:\\.|[^"\\])*",\s+found\s+"(?:\\.|[^"\\])*"$`)
 	auditApplyPatchQuotedLineTailRe = regexp.MustCompile(`(\b(?:unexpected line|invalid hunk line)\s+\d+(?:\s+in\s+unified\s+diff)?):\s+".*$`)
 	auditApplyPatchRelPathPrefixRe  = regexp.MustCompile(`^.+:\s+((?:hunk \d+|unexpected line \d+|invalid hunk|truncated hunk|unterminated hunk|malformed hunk|invalid old range|invalid new range|invalid start|invalid count)\b.*)$`)
 )
@@ -112,6 +113,17 @@ func classifyAuditError(toolName, status string, code errcode.Code, err error, s
 	if kind, summary, ok := classifyErrCode(code); ok {
 		return kind, summary
 	}
+	//Why: Classify apply_patch via typed workspace sentinels before any text
+	// heuristics so crafted filenames or diff payloads cannot spoof error_kind.
+	if errors.Is(err, workspace.ErrPatchPolicyBlocked) {
+		return auditErrorPolicyBlocked, "blocked by workspace path policy"
+	}
+	if errors.Is(err, workspace.ErrPatchContextMismatch) {
+		return auditErrorPatchContextMismatch, "apply_patch: hunk context mismatch"
+	}
+	if errors.Is(err, workspace.ErrPatchParse) {
+		return auditErrorPatchParse, "apply_patch: malformed unified diff"
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return auditErrorTimeout, "operation timed out (deadline exceeded)"
 	}
@@ -128,6 +140,12 @@ func classifyAuditError(toolName, status string, code errcode.Code, err error, s
 	}
 
 	lower := strings.ToLower(scrubbedText)
+	//Why: Evaluate workspace path-policy rejections before apply_patch text
+	// heuristics so crafted paths targeting .git metadata or escaping workspace
+	// root can never be misclassified as patch parse or context errors.
+	if containsAny(lower, "symlink", "path traversal", "outside workspace", "escapes workspace root", "not in allowed_projects", "outside repository", "reserved review worktree", "cannot be targeted directly", "hidden dot-prefixed", ".git metadata") {
+		return auditErrorPolicyBlocked, "blocked by workspace path policy"
+	}
 	if toolName == "apply_patch" {
 		if kind, summary, ok := classifyApplyPatchError(lower); ok {
 			return kind, summary
@@ -143,8 +161,6 @@ func classifyAuditError(toolName, status string, code errcode.Code, err error, s
 		return auditErrorPolicyBlocked, "forge workflow PR gate blocked"
 	case containsAny(lower, "git commit policy"):
 		return auditErrorPolicyBlocked, "blocked by git commit policy"
-	case containsAny(lower, "symlink", "path traversal", "outside workspace", "escapes workspace root", "not in allowed_projects", "outside repository", "reserved review worktree", "cannot be targeted directly", "hidden dot-prefixed", ".git metadata"):
-		return auditErrorPolicyBlocked, "blocked by workspace path policy"
 	case containsAny(lower, "git rebase is permanently unsupported", "git push --force is permanently unsupported", "blocked by policy", "disallowed", "not allowed", "redirect_blocked", "forbidden"):
 		return auditErrorPolicyBlocked, "blocked by security policy"
 	case containsAny(lower, "invalid ", "invalid_params", "missing ", "is required", "are required", "requires ", "must be", "must specify", "must target", "must point inside", "is only supported for", "cannot contain", "contains null byte", "ambiguous workspace alias", "cannot be empty", "exceeds maximum", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
@@ -203,8 +219,6 @@ func classifyErrCode(code errcode.Code) (string, string, bool) {
 	switch code {
 	case "":
 		return "", "", false
-	case errcode.MissingSecretEnv:
-		return auditErrorAuthzDenied, "errcode:" + string(code), true
 	case errcode.InvalidParams, errcode.InvalidArtifact:
 		return auditErrorInvalidInput, "errcode:" + string(code), true
 	case errcode.UpstreamTimeout, errcode.QueueTimeout, errcode.ExecTimeout:
@@ -215,7 +229,9 @@ func classifyErrCode(code errcode.Code) (string, string, bool) {
 		return auditErrorPolicyBlocked, "errcode:" + string(code), true
 	case errcode.UpstreamUnreachable, errcode.ResponseTooLarge, errcode.UnsupportedContentEncoding, errcode.UpstreamDecompressionFailed:
 		return auditErrorUpstream, "errcode:" + string(code), true
-	case errcode.ExecFailed:
+	case errcode.ExecFailed, errcode.MissingSecretEnv:
+		//Why: missing_secret_env is a server-side credential/env configuration failure,
+		// not an RBAC caller denial, so it must not pollute authz_denied metrics.
 		return auditErrorInternal, "errcode:" + string(code), true
 	default:
 		//Why: Let unmapped future error codes fall through to text heuristics
@@ -241,7 +257,9 @@ func scrubAuditTextForClassification(toolName, raw string) string {
 		// adversarial filenames (e.g. "delete mismatch.txt") can spoof error_kind.
 		s = auditApplyPatchExpectedTailRe.ReplaceAllString(s, "${1}")
 		s = auditApplyPatchQuotedLineTailRe.ReplaceAllString(s, "${1}")
-		s = auditApplyPatchRelPathPrefixRe.ReplaceAllString(s, "${1}")
+		if !strings.HasPrefix(s, "patch target path ") {
+			s = auditApplyPatchRelPathPrefixRe.ReplaceAllString(s, "${1}")
+		}
 	}
 	s = auditDoubleQuotedLiteralRe.ReplaceAllString(s, "")
 	s = auditSingleQuotedLiteralRe.ReplaceAllString(s, "")

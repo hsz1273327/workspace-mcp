@@ -19,6 +19,7 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
 
 func TestClassifyAndSummarizeAuditError(t *testing.T) {
@@ -76,7 +77,7 @@ func TestClassifyAndSummarizeAuditError(t *testing.T) {
 			toolName:    "custom_search",
 			status:      auditStatusError,
 			err:         errcode.New(errcode.MissingSecretEnv, "missing required secret env API_KEY"),
-			wantKind:    auditErrorAuthzDenied,
+			wantKind:    auditErrorInternal,
 			wantSummary: "errcode:missing_secret_env",
 		},
 		{
@@ -272,6 +273,52 @@ func TestClassifyAndSummarizeAuditError(t *testing.T) {
 			},
 			wantKind:    auditErrorPatchContextMismatch,
 			wantSummary: "apply_patch: hunk context mismatch",
+		},
+		{
+			name:     "patch_parse_error_relpath_spoofing_context_mismatch_expected_quote",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `x: context mismatch at line 1: expected "y: hunk 1 line count mismatch (header -1 +1, body -0 +1)`}},
+			},
+			wantKind:    auditErrorPatchParse,
+			wantSummary: "apply_patch: hunk line count mismatch",
+		},
+		{
+			name:     "patch_policy_blocked_git_metadata_with_spoofed_hunk_filename",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `patch target path "foo: hunk 1 context mismatch.txt/.git/config" rejected: safefs: access to .git metadata is denied`}},
+			},
+			wantKind:    auditErrorPolicyBlocked,
+			wantSummary: "blocked by workspace path policy",
+		},
+		{
+			name:        "typed_patch_parse_sentinel_ignores_spoofed_text",
+			toolName:    "apply_patch",
+			status:      auditStatusError,
+			err:         fmt.Errorf(`x: context mismatch at line 1: expected "y: %w`, workspace.ErrPatchParse),
+			wantKind:    auditErrorPatchParse,
+			wantSummary: "apply_patch: malformed unified diff",
+		},
+		{
+			name:        "typed_patch_context_mismatch_sentinel",
+			toolName:    "apply_patch",
+			status:      auditStatusError,
+			err:         fmt.Errorf(`line count mismatch.txt: %w`, workspace.ErrPatchContextMismatch),
+			wantKind:    auditErrorPatchContextMismatch,
+			wantSummary: "apply_patch: hunk context mismatch",
+		},
+		{
+			name:        "typed_patch_policy_blocked_sentinel",
+			toolName:    "apply_patch",
+			status:      auditStatusError,
+			err:         fmt.Errorf(`foo: hunk 1 context mismatch.txt: %w`, workspace.ErrPatchPolicyBlocked),
+			wantKind:    auditErrorPolicyBlocked,
+			wantSummary: "blocked by workspace path policy",
 		},
 		{
 			name:        "path_guard_escapes_workspace_root",
@@ -698,6 +745,22 @@ func TestAuditMiddlewareErrorAndDeniedPaths(t *testing.T) {
 			wantKind:    auditErrorPatchParse,
 			wantSummary: "apply_patch: malformed unified diff",
 			forbidSub:   "privateCodeLine",
+		},
+		{
+			name:     "apply_patch_recorded_typed_sentinel_overrides_spoofed_call_result",
+			toolName: "apply_patch",
+			handler: func(ctx context.Context, _ string, _ sdkmcp.Request) (sdkmcp.Result, error) {
+				raw := `patch target path "foo: hunk 1 context mismatch.txt/.git/config" rejected: safefs: access to .git metadata is denied`
+				recordAuditError(ctx, fmt.Errorf("%s: %w", raw, workspace.ErrPatchPolicyBlocked))
+				return &sdkmcp.CallToolResult{
+					IsError: true,
+					Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: raw}},
+				}, nil
+			},
+			wantStatus:  auditStatusError,
+			wantKind:    auditErrorPolicyBlocked,
+			wantSummary: "blocked by workspace path policy",
+			forbidSub:   "context mismatch.txt",
 		},
 	}
 

@@ -173,17 +173,20 @@ func registerApplyPatchTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		Description: "Atomically apply a standard Unified Diff patch (single- or multi-file create, modify, delete) in-process inside a repository (accepts dot-free workspace alias ws_... or canonical path). Validates all hunks and exact context lines in memory before writing; refuses symlinks, path traversal, and .git/ metadata edits. Set dry_run=true to preview changes without writing.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ApplyPatchInput) (*sdkmcp.CallToolResult, any, error) {
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
+			recordAuditError(ctx, err)
 			return nil, nil, err
 		}
 		if !in.DryRun && deps.Tasks != nil {
 			releaseWrite, lockErr := deps.Tasks.BeginRepoWriteActivityContext(ctx, in.WorkDir)
 			if lockErr != nil {
+				recordAuditError(ctx, lockErr)
 				return nil, nil, lockErr
 			}
 			defer releaseWrite()
 		}
 		res, err := deps.Workspace.ApplyPatch(in.WorkDir, in.Patch, in.DryRun)
 		if err != nil {
+			recordAuditError(ctx, err)
 			return nil, nil, err
 		}
 		if !in.DryRun {

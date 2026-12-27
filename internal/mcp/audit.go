@@ -31,6 +31,7 @@ type toolAuditState struct {
 	mu      sync.Mutex
 	project string
 	denied  bool
+	err     error
 }
 
 func withToolAuditState(ctx context.Context) (context.Context, *toolAuditState) {
@@ -61,13 +62,27 @@ func markAuditDenied(ctx context.Context) {
 	}
 }
 
-func (s *toolAuditState) snapshot() (project string, denied bool) {
+// recordAuditError attaches the original typed Go error to the audit context so
+// auditReceivingMiddleware can classify via errors.Is even after go-sdk converts
+// handler errors into CallToolResult{IsError: true}.
+func recordAuditError(ctx context.Context, err error) {
+	if ctx == nil || err == nil {
+		return
+	}
+	if state, ok := ctx.Value(toolAuditContextKey{}).(*toolAuditState); ok && state != nil {
+		state.mu.Lock()
+		state.err = err
+		state.mu.Unlock()
+	}
+}
+
+func (s *toolAuditState) snapshot() (project string, denied bool, err error) {
 	if s == nil {
-		return "", false
+		return "", false, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.project, s.denied
+	return s.project, s.denied, s.err
 }
 
 // auditReceivingMiddleware emits a structured slog.Info record for every MCP tools/call
@@ -94,7 +109,7 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 
 			res, err := next(auditCtx, method, req)
 
-			project, denied := state.snapshot()
+			project, denied, recordedErr := state.snapshot()
 			if project == "" && len(rawArgs) > 0 {
 				project = resolveAuditProjectFromRawArgs(toolName, rawArgs, ws, tasks, cfg)
 			}
@@ -128,7 +143,11 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 				"duration_ms", time.Since(start).Milliseconds(),
 			)
 			if status != auditStatusOK {
-				errKind, errSummary := classifyAndSummarizeAuditError(toolName, status, res, err)
+				auditErr := err
+				if auditErr == nil {
+					auditErr = recordedErr
+				}
+				errKind, errSummary := classifyAndSummarizeAuditError(toolName, status, res, auditErr)
 				attrs = append(attrs, "error_kind", errKind)
 				if errSummary != "" {
 					attrs = append(attrs, "error_summary", errSummary)
