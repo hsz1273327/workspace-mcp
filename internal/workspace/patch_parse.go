@@ -352,7 +352,10 @@ func parseTraditionalHeaderPath(rest string) (string, error) {
 		if err != nil {
 			return "", newPatchParseErrorf("invalid quoted patch path %q: %v", rest, err)
 		}
-		return unquoted, nil
+		rest = unquoted
+	}
+	if rest == "" {
+		return "", newPatchParseError("empty patch header path")
 	}
 	return rest, nil
 }
@@ -363,8 +366,9 @@ func classifyGitDiffFile(f *gitdiff.File, sec diffSection) (patchOp, string, err
 	}
 	oldName := f.OldName
 	newName := f.NewName
-	isOldNull := f.IsNew || oldName == "" || oldName == "/dev/null"
-	isNewNull := f.IsDelete || newName == "" || newName == "/dev/null"
+	//Why: Only explicit git new/delete flags or the exact "/dev/null" sentinel signify creation/deletion; empty paths must fail closed.
+	isOldNull := f.IsNew || oldName == "/dev/null"
+	isNewNull := f.IsDelete || newName == "/dev/null"
 
 	if isOldNull && isNewNull {
 		return "", "", newPatchParseError("patch cannot have both --- /dev/null and +++ /dev/null")
@@ -405,8 +409,12 @@ func classifyGitDiffFile(f *gitdiff.File, sec diffSection) (patchOp, string, err
 //     same target; otherwise preserve literal paths when old == new (supporting real
 //     a/ or b/ directories).
 func classifyTraditionalPaths(oldName, newName string) (patchOp, string, error) {
-	isOldNull := oldName == "" || oldName == "/dev/null"
-	isNewNull := newName == "" || newName == "/dev/null"
+	//Why: Only the exact "/dev/null" sentinel signifies creation/deletion; empty header paths must fail closed.
+	if oldName == "" || newName == "" {
+		return "", "", newPatchParseError("empty patch header path")
+	}
+	isOldNull := oldName == "/dev/null"
+	isNewNull := newName == "/dev/null"
 
 	if isOldNull && isNewNull {
 		return "", "", newPatchParseError("patch cannot have both --- /dev/null and +++ /dev/null")

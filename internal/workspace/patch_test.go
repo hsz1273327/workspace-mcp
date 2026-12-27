@@ -607,6 +607,20 @@ func TestApplyPatchCRLFPreservationAndFailClosedMalformedSections(t *testing.T) 
 	if _, err := svc.ApplyPatch(alias, truncatedHeader, false); err == nil {
 		t.Fatal("expected rejection for stray --- header without matching +++ line")
 	}
+	// 4. Empty "--- " or "+++ " header paths must fail closed (never treated as /dev/null).
+	if _, err := svc.ApplyPatch(alias, "--- a/win.txt\n+++ \n", false); err == nil {
+		t.Fatal("expected rejection for empty +++ header path (must not delete file)")
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "win.txt")); err != nil {
+		t.Fatalf("win.txt must still exist after rejected empty +++ patch: %v", err)
+	}
+	if _, err := svc.ApplyPatch(alias, "--- \n+++ b/empty-created.txt\n", false); err == nil {
+		t.Fatal("expected rejection for empty --- header path (must not create file)")
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "empty-created.txt")); !os.IsNotExist(err) {
+		t.Fatal("empty-created.txt must not be created by rejected empty --- patch")
+	}
+
 	if _, err := os.Stat(filepath.Join(repoDir, "real.txt")); !os.IsNotExist(err) {
 		t.Fatalf("real.txt should not have been created by malformed patch")
 	}
