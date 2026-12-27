@@ -55,11 +55,11 @@ func TestSafeRootWindowsBasicAndHardlinkGuards(t *testing.T) {
 		t.Fatalf("MaxBytes exceeded err = %v, want ErrFileTooLarge", err)
 	}
 
-	if _, err := OpenReadOnlyInRoot(root, ".GIT/config", SafeOpenOptions{DenyGitMetadata: true, RegularOnly: true}); err == nil {
-		t.Fatalf("expected .GIT/config to be rejected")
+	if _, err := OpenReadOnlyInRoot(root, ".GIT/config", SafeOpenOptions{DenyGitMetadata: true, RegularOnly: true}); !errors.Is(err, ErrPathPolicyBlocked) {
+		t.Fatalf("expected .GIT/config to be rejected with ErrPathPolicyBlocked, got %v", err)
 	}
-	if _, err := OpenReadOnlyInRoot(root, "alias.txt", SafeOpenOptions{DenyGitMetadata: true, RegularOnly: true}); err == nil {
-		t.Fatalf("expected hardlink to .git/config to be rejected")
+	if _, err := OpenReadOnlyInRoot(root, "alias.txt", SafeOpenOptions{DenyGitMetadata: true, RegularOnly: true}); !errors.Is(err, ErrPathPolicyBlocked) {
+		t.Fatalf("expected hardlink to .git/config to be rejected with ErrPathPolicyBlocked, got %v", err)
 	}
 }
 
@@ -87,8 +87,8 @@ func TestSafeRootWindowsRejectsJunctionAndSymlink(t *testing.T) {
 		RejectSymlinks:  true,
 		DenyGitMetadata: true,
 		RegularOnly:     true,
-	}); err == nil {
-		t.Fatalf("expected junction traversal sub/config -> .git/config to be rejected")
+	}); !errors.Is(err, ErrPathPolicyBlocked) {
+		t.Fatalf("expected junction traversal sub/config -> .git/config to be rejected with ErrPathPolicyBlocked, got %v", err)
 	}
 }
 

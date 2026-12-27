@@ -144,6 +144,9 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	// malicious FIFO planted in the repository cannot block the control plane indefinitely.
 	fd, err := openInDirFD(root.dirfd, rel, segments, rejectSymlinks)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, unix.EXDEV) {
+			return nil, pathPolicyErrorf("safefs: %q traverses symlink or escapes root: %v", rel, err)
+		}
 		return nil, err
 	}
 	f := os.NewFile(uintptr(fd), filepath.Join(root.rootPath, rel))
