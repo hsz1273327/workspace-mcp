@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -35,6 +36,8 @@ const (
 var (
 	auditDoubleQuotedLiteralRe      = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
 	auditSingleQuotedLiteralRe      = regexp.MustCompile(`'(?:\\.|[^'\\])*'`)
+	auditBacktickLiteralRe          = regexp.MustCompile("`[^`]*`")
+	auditRegexpErrorTailRe          = regexp.MustCompile(`(?i)(error\s+parsing\s+regexp\s*:).+$`)
 	auditHTTPBodyTailRe             = regexp.MustCompile(`(?i)(HTTP\s+\d{3}\s*:\s*).+$`)
 	auditCLIExitTailRe              = regexp.MustCompile(`(?i)(\(exit=?\s*-?\d+[^)]*\)\s*:\s*).+$`)
 	auditExitColonTailRe            = regexp.MustCompile(`(?i)(\bexit\s+status\s+-?\d+\s*:\s*).+$`)
@@ -127,6 +130,13 @@ func classifyAuditError(toolName, status string, code errcode.Code, err error, s
 	if errors.Is(err, workspace.ErrPatchInvalidInput) {
 		return auditErrorInvalidInput, "invalid tool parameters"
 	}
+	//Why: Go's regexp.Compile returns *syntax.Error embedding raw caller patterns
+	// in backticks; classify structurally so any regex-accepting tool (search_code,
+	// bg_task, etc.) always maps to invalid_input before text heuristics run.
+	var synErr *syntax.Error
+	if errors.As(err, &synErr) {
+		return auditErrorInvalidInput, "invalid regular expression"
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return auditErrorTimeout, "operation timed out (deadline exceeded)"
 	}
@@ -166,7 +176,7 @@ func classifyAuditError(toolName, status string, code errcode.Code, err error, s
 		return auditErrorPolicyBlocked, "blocked by git commit policy"
 	case containsAny(lower, "git rebase is permanently unsupported", "git push --force is permanently unsupported", "blocked by policy", "disallowed", "not allowed", "redirect_blocked", "forbidden"):
 		return auditErrorPolicyBlocked, "blocked by security policy"
-	case containsAny(lower, "invalid ", "invalid_params", "missing ", "is required", "are required", "requires ", "must be", "must specify", "must target", "must point inside", "is only supported for", "provide exactly one of", "preview file is empty", "cannot contain", "contains null byte", "ambiguous workspace alias", "cannot be empty", "exceeds maximum", "exceeding maximum", "is not a directory", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
+	case containsAny(lower, "invalid ", "invalid_params", "error parsing regexp", "missing ", "is required", "are required", "requires ", "must be", "must specify", "must target", "must point inside", "is only supported for", "provide exactly one of", "preview file is empty", "cannot contain", "contains null byte", "ambiguous workspace alias", "cannot be empty", "exceeds maximum", "exceeding maximum", "is not a directory", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
 		return auditErrorInvalidInput, "invalid tool parameters"
 	case containsAny(lower, "deadline exceeded", "timed out", "timeout exceeded", "request timeout", "i/o timeout"):
 		return auditErrorTimeout, "operation timed out"
@@ -264,8 +274,12 @@ func scrubAuditTextForClassification(toolName, raw string) string {
 			s = auditApplyPatchRelPathPrefixRe.ReplaceAllString(s, "${1}")
 		}
 	}
+	//Why: Strip regexp/syntax tails (which may include raw unescaped backticks from
+	// caller patterns) and backtick-quoted literals before heuristic keyword scans.
+	s = auditRegexpErrorTailRe.ReplaceAllString(s, "${1}")
 	s = auditDoubleQuotedLiteralRe.ReplaceAllString(s, "")
 	s = auditSingleQuotedLiteralRe.ReplaceAllString(s, "")
+	s = auditBacktickLiteralRe.ReplaceAllString(s, "")
 	s = auditHTTPBodyTailRe.ReplaceAllString(s, "${1}")
 	s = auditCLIExitTailRe.ReplaceAllString(s, "${1}")
 	s = auditExitColonTailRe.ReplaceAllString(s, "${1}")

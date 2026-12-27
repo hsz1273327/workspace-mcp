@@ -271,6 +271,38 @@ func TestApplyPatchEndToEndAuditErrorLogging(t *testing.T) {
 			wantKind:    auditErrorNotFound,
 			wantSummary: "target file or directory not found",
 		},
+		{
+			name:        "search_code_invalid_regex_spoof_access_denied",
+			tool:        "search_code",
+			args:        map[string]any{"dir": alias, "pattern": "access denied("},
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "errcode:invalid_params",
+		},
+		{
+			name:        "search_code_invalid_regex_spoof_symlink",
+			tool:        "search_code",
+			args:        map[string]any{"dir": alias, "pattern": "symlink("},
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "errcode:invalid_params",
+		},
+		{
+			name:        "search_code_invalid_regex_spoof_embedded_backtick",
+			tool:        "search_code",
+			args:        map[string]any{"dir": alias, "pattern": "access ` denied("},
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "errcode:invalid_params",
+		},
+		{
+			name: "bg_task_invalid_regex_spoof_access_denied",
+			tool: "bg_task",
+			args: map[string]any{
+				"action":  "read_log",
+				"id":      "bg-nonexistent",
+				"pattern": "access denied(",
+			},
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid regular expression",
+		},
 	}
 
 	for _, tc := range nonPatchTests {

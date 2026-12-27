@@ -762,6 +762,47 @@ func TestAuditMiddlewareErrorAndDeniedPaths(t *testing.T) {
 			wantSummary: "blocked by workspace path policy",
 			forbidSub:   "context mismatch.txt",
 		},
+		{
+			name:     "fallback_text_regexp_error_with_backtick_access_denied_not_spoofed",
+			toolName: "search_code",
+			handler: func(_ context.Context, _ string, _ sdkmcp.Request) (sdkmcp.Result, error) {
+				return &sdkmcp.CallToolResult{
+					IsError: true,
+					Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "invalid regex \"access denied(\": error parsing regexp: missing closing ): `access denied(`"}},
+				}, nil
+			},
+			wantStatus:  auditStatusError,
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+			forbidSub:   "access denied(",
+		},
+		{
+			name:     "fallback_text_regexp_error_with_embedded_backtick_symlink_not_spoofed",
+			toolName: "search_code",
+			handler: func(_ context.Context, _ string, _ sdkmcp.Request) (sdkmcp.Result, error) {
+				return &sdkmcp.CallToolResult{
+					IsError: true,
+					Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "error parsing regexp: missing closing ): `symlink ` access denied(`"}},
+				}, nil
+			},
+			wantStatus:  auditStatusError,
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+			forbidSub:   "symlink",
+		},
+		{
+			name:     "fallback_text_backtick_literal_does_not_spoof_policy_blocked",
+			toolName: "custom_tool",
+			handler: func(_ context.Context, _ string, _ sdkmcp.Request) (sdkmcp.Result, error) {
+				return &sdkmcp.CallToolResult{
+					IsError: true,
+					Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "invalid parameter `symlink access denied`"}},
+				}, nil
+			},
+			wantStatus:  auditStatusError,
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
 	}
 
 	for _, tc := range tests {
