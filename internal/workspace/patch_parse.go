@@ -245,10 +245,13 @@ func splitUnifiedDiffSections(patchText string) ([]diffSection, error) {
 			return nil, newPatchParseErrorf("unexpected line before file header: %q", line)
 		}
 
-		if err := classifySectionNonHunkLine(line, cur, &gitHeaderPhase, &gitSawNewMode, &gitSawDelMode, &gitSawModeOnly, &gitInBinaryPayload); err != nil {
+		keep, err := classifySectionNonHunkLine(line, cur, &gitHeaderPhase, &gitSawNewMode, &gitSawDelMode, &gitSawModeOnly, &gitInBinaryPayload)
+		if err != nil {
 			return nil, err
 		}
-		buf = append(buf, line)
+		if keep {
+			buf = append(buf, line)
+		}
 	}
 	flush()
 	return sections, nil
@@ -507,9 +510,16 @@ func validateZeroHunkTraditionalSection(secText string) error {
 	return nil
 }
 
-func classifySectionNonHunkLine(line string, cur *diffSection, gitHeaderPhase, sawNew, sawDel, sawModeOnly, inBinary *bool) error {
-	if line == "" || strings.HasPrefix(line, `\ `) {
-		return nil
+func classifySectionNonHunkLine(line string, cur *diffSection, gitHeaderPhase, sawNew, sawDel, sawModeOnly, inBinary *bool) (bool, error) {
+	if *inBinary {
+		return true, nil
+	}
+	if strings.TrimSpace(line) == "" {
+		//Why: Skip blank/whitespace-only separator lines between hunks or sections so gitdiff.Parse does not terminate the active file early.
+		return false, nil
+	}
+	if strings.HasPrefix(line, `\ `) {
+		return true, nil
 	}
 	if strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, "GIT binary patch") {
 		if cur.hasGitHeader {
@@ -517,30 +527,27 @@ func classifySectionNonHunkLine(line string, cur *diffSection, gitHeaderPhase, s
 			if strings.HasPrefix(line, "GIT binary patch") {
 				*inBinary = true
 			}
-			return nil
+			return true, nil
 		}
-		return newPatchParseError("binary patches are not supported")
-	}
-	if *inBinary {
-		return nil
+		return false, newPatchParseError("binary patches are not supported")
 	}
 	if cur.hasGitHeader && *gitHeaderPhase {
 		switch {
 		case strings.HasPrefix(line, "new file mode "):
 			*sawNew = true
-			return nil
+			return true, nil
 		case strings.HasPrefix(line, "deleted file mode "):
 			*sawDel = true
-			return nil
+			return true, nil
 		case strings.HasPrefix(line, "old mode "), strings.HasPrefix(line, "new mode "):
 			*sawModeOnly = true
-			return nil
+			return true, nil
 		case strings.HasPrefix(line, "index "),
 			strings.HasPrefix(line, "copy from "), strings.HasPrefix(line, "copy to "),
 			strings.HasPrefix(line, "rename from "), strings.HasPrefix(line, "rename to "),
 			strings.HasPrefix(line, "similarity index "), strings.HasPrefix(line, "dissimilarity index "):
-			return nil
+			return true, nil
 		}
 	}
-	return newPatchParseErrorf("unexpected line in patch: %q", line)
+	return false, newPatchParseErrorf("unexpected line in patch: %q", line)
 }

@@ -625,3 +625,108 @@ func TestApplyPatchCRLFPreservationAndFailClosedMalformedSections(t *testing.T) 
 		t.Fatalf("real.txt should not have been created by malformed patch")
 	}
 }
+
+func TestApplyPatchHeaderOnlyGitDeleteAndWhitespaceSeparators(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+
+	// 1. Truncated header-only git delete on a non-empty file must fail closed.
+	if err := os.WriteFile(filepath.Join(repoDir, "victim.txt"), []byte("important\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	truncatedGitDelete := strings.Join([]string{
+		"diff --git a/victim.txt b/victim.txt",
+		"deleted file mode 100644",
+		"index 1234567..0000000",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, truncatedGitDelete, false); err == nil || !strings.Contains(err.Error(), "requires hunks") {
+		t.Fatalf("expected non-empty zero-hunk git delete rejection, got: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "victim.txt")); err != nil || string(got) != "important\n" {
+		t.Fatalf("victim.txt must remain intact after rejected delete: got=%q err=%v", string(got), err)
+	}
+
+	// 2. Mixed header-only git delete on non-empty file + traditional modify must fail atomically.
+	if err := os.WriteFile(filepath.Join(repoDir, "other.txt"), []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mixedGitDelTrad := strings.Join([]string{
+		"diff --git a/victim.txt b/victim.txt",
+		"deleted file mode 100644",
+		"--- a/other.txt",
+		"+++ b/other.txt",
+		"@@ -1,1 +1,1 @@",
+		"-keep",
+		"+changed",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, mixedGitDelTrad, false); err == nil || !strings.Contains(err.Error(), "requires hunks") {
+		t.Fatalf("expected mixed non-empty git delete rejection, got: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "other.txt")); string(got) != "keep\n" {
+		t.Fatalf("other.txt must remain intact after atomic rejection: got=%q", string(got))
+	}
+
+	// 3. Header-only git delete on an actually empty file succeeds.
+	if err := os.WriteFile(filepath.Join(repoDir, "empty.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyGitDelete := "diff --git a/empty.txt b/empty.txt\ndeleted file mode 100644\nindex e69de29..0000000\n"
+	if _, err := svc.ApplyPatch(alias, emptyGitDelete, false); err != nil {
+		t.Fatalf("empty git delete failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "empty.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected empty.txt to be deleted")
+	}
+
+	// 4. Whitespace-only separator lines between hunks and sections + bare empty context lines must work.
+	if err := os.WriteFile(filepath.Join(repoDir, "sep.txt"), []byte("a\n\nb\nc\nd\ne\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sepPatch := strings.Join([]string{
+		"--- a/sep.txt",
+		"+++ b/sep.txt",
+		"@@ -1,3 +1,3 @@",
+		" a",
+		"",
+		"-b",
+		"+B",
+		"   ",
+		"@@ -5,2 +5,2 @@",
+		" d",
+		"-e",
+		"+E",
+		"\t",
+		"--- /dev/null",
+		"+++ b/trad-created.txt",
+		"@@ -0,0 +1,2 @@",
+		"+line1",
+		"+line2",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, sepPatch, false); err != nil {
+		t.Fatalf("ApplyPatch with whitespace separators and bare empty context failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "sep.txt")); err != nil || string(got) != "a\n\nB\nc\nd\nE\n" {
+		t.Fatalf("sep.txt mismatch: got=%q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "trad-created.txt")); err != nil || string(got) != "line1\nline2\n" {
+		t.Fatalf("trad-created.txt mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 5. Traditional delete patch with hunks succeeds and removes the file.
+	tradDelWithHunks := strings.Join([]string{
+		"--- a/trad-created.txt",
+		"+++ /dev/null",
+		"@@ -1,2 +0,0 @@",
+		"-line1",
+		"-line2",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, tradDelWithHunks, false); err != nil {
+		t.Fatalf("ApplyPatch traditional delete with hunks failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "trad-created.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected trad-created.txt to be deleted")
+	}
+}

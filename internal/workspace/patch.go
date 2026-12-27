@@ -251,9 +251,12 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 				return stagedFilePatch{}, newPatchContextMismatchErrorf("delete patch for %q does not remove all file contents", fp.relPath)
 			}
 			removed = rem
-		} else {
-			origLines, _ := splitLines(origBytes)
-			removed = len(origLines)
+		} else if len(origBytes) != 0 {
+			//Why: Zero-hunk delete patches (header-only git "deleted file mode" or
+			// traditional "--- a/file\n+++ /dev/null") only represent empty-file deletions;
+			// fail closed on non-empty files so truncated or malformed diffs cannot cause
+			// unverified data loss.
+			return stagedFilePatch{}, newPatchContextMismatchErrorf("delete patch for non-empty file %q requires hunks", fp.relPath)
 		}
 		return stagedFilePatch{
 			relPath:      fp.relPath,
