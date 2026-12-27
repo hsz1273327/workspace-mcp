@@ -458,4 +458,16 @@ func TestApplyPatchStrictGitContractAndEmptyFileLifecycle(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(repoDir, "blank.txt")); err != nil || string(got) != "a\n\nB\n" {
 		t.Fatalf("blank.txt mismatch: got=%q err=%v", string(got), err)
 	}
+
+	// 6. Valid git diff section followed by a headerless traditional diff -u section must fail closed.
+	mixed := "diff --git a/blank.txt b/blank.txt\n--- a/blank.txt\n+++ b/blank.txt\n@@ -1,3 +1,3 @@\n a\n\n-B\n+b\n--- a/trad.txt\n+++ b/trad.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n"
+	if _, err := svc.ApplyPatch(alias, mixed, false); err == nil || !strings.Contains(err.Error(), "diff --git") {
+		t.Fatalf("expected strict per-file diff --git rejection for mixed patch, got: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "blank.txt")); string(got) != "a\n\nB\n" {
+		t.Fatalf("blank.txt must remain intact after rejected mixed patch: got=%q", string(got))
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "trad.txt")); string(got) != "before\n" {
+		t.Fatalf("trad.txt must remain intact after rejected mixed patch: got=%q", string(got))
+	}
 }

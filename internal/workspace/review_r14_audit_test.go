@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -120,7 +121,7 @@ func TestR14_ApplyPatchConcurrentSymlinkSwapNeverWritesOutsideRepo(t *testing.T)
 		t.Fatalf("NewPathGuard: %v", err)
 	}
 	svc := NewService(guard)
-	patchText := "--- a/sub/target.txt\n+++ b/sub/target.txt\n@@ -1,1 +1,1 @@\n-line1\n+line2\n"
+	patchText := "diff --git a/sub/target.txt b/sub/target.txt\n--- a/sub/target.txt\n+++ b/sub/target.txt\n@@ -1,1 +1,1 @@\n-line1\n+line2\n"
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -141,7 +142,11 @@ func TestR14_ApplyPatchConcurrentSymlinkSwapNeverWritesOutsideRepo(t *testing.T)
 	}()
 
 	for i := 0; i < 40; i++ {
-		_, _ = svc.ApplyPatch("github.com/acme/demo", patchText, false)
+		if _, err := svc.ApplyPatch("github.com/acme/demo", patchText, false); errors.Is(err, ErrPatchParse) {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("patch failed to parse (race test would be vacuous): %v", err)
+		}
 		raw, err := os.ReadFile(extFile)
 		if err != nil {
 			close(stop)
