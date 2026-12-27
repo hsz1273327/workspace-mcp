@@ -309,7 +309,10 @@ func (m *Manager) configureBGCommandIO(cmd *exec.Cmd, prep *bgPreparedCmd, custo
 		outputWrapper WriteFlusher
 	)
 	redactFn, redactMaxLen := m.composeBGRedactor(prep.Redact, prep.RedactMaxLen)
-	if prep.UseRedactingWriter {
+	//Why: Route through the explicit redactingWriter -> WrapOutput -> lockedBuffer
+	// pipeline whenever either UseRedactingWriter or WrapOutput is configured so
+	// WrapOutput is never silently ignored and always runs downstream of redaction.
+	if prep.UseRedactingWriter || prep.WrapOutput != nil {
 		buf = newLockedBuffer(maxBGMemoryBytes, logFile)
 		var writer io.Writer = buf
 		//Why: Attach WrapOutput (e.g. JSONL log compactor) strictly DOWNSTREAM of

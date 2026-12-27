@@ -2,7 +2,6 @@ package subagent
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -14,6 +13,9 @@ const (
 	// defaultMaxCompactLineBytes caps the per-line buffer inside StreamLogCompactor
 	// to match Engine.Run's 4 MiB capture ceiling while still decoding real multi-hundred-KB
 	// agent_end snapshots so the last assistant message can be preserved cleanly.
+	// Why: Kept at 4 MiB even though task's parsePiJSONLStream uses a 2 MiB line cap because
+	// raw pi agent_end snapshots can exceed 2 MiB before compaction, whereas compacted output
+	// is bounded well below 2 MiB (tool args/results <= 2 KiB, thinking <= 512 B).
 	defaultMaxCompactLineBytes     = 4 * 1024 * 1024
 	maxCompactToolArgsBytes        = 2048
 	maxCompactToolResultBytes      = 2048
@@ -22,6 +24,9 @@ const (
 	maxCompactUsageBytes           = 512
 	maxCompactUnknownEventBytes    = 4096
 	maxCompactNonJSONOverflowBytes = 4096
+	maxOverflowTailBytes           = 64 * 1024
+	maxOverflowRecoveredTextBytes  = 32 * 1024
+	maxOverflowTailPreviewBytes    = 2048
 	overflowTypeProbeBytes         = 512
 )
 
@@ -32,9 +37,22 @@ type LogCompactingDriver interface {
 	CompactLogLine(line []byte) ([]byte, bool)
 }
 
+// LogPrefixDropper is optionally implemented alongside LogCompactingDriver to
+// classify droppable streaming lines (such as `message_update` / `*_delta`) from
+// a bounded line prefix so StreamLogCompactor can discard the rest of the line
+// without buffering or JSON-unmarshaling it.
+type LogPrefixDropper interface {
+	ShouldDropLogLinePrefix(prefix []byte) bool
+}
+
 // CompactLogLine implements LogCompactingDriver for PiDriver.
 func (d *PiDriver) CompactLogLine(line []byte) ([]byte, bool) {
 	return CompactPiJSONLLine(line)
+}
+
+// ShouldDropLogLinePrefix implements LogPrefixDropper for PiDriver.
+func (d *PiDriver) ShouldDropLogLinePrefix(prefix []byte) bool {
+	return ShouldDropPiJSONLPrefix(prefix)
 }
 
 // NewLogCompactor returns a streaming line compactor backed by the engine's active
@@ -44,15 +62,21 @@ func (e *Engine) NewLogCompactor(dst io.Writer, preserveRaw bool) *StreamLogComp
 	if preserveRaw || e == nil || dst == nil {
 		return nil
 	}
-	cd, ok := e.activeDriver().(LogCompactingDriver)
+	drv := e.activeDriver()
+	cd, ok := drv.(LogCompactingDriver)
 	if !ok {
 		return nil
 	}
-	return NewStreamLogCompactor(dst, cd.CompactLogLine)
+	var dropPrefix func([]byte) bool
+	if pd, ok := drv.(LogPrefixDropper); ok {
+		dropPrefix = pd.ShouldDropLogLinePrefix
+	}
+	return newStreamLogCompactor(dst, cd.CompactLogLine, dropPrefix, defaultMaxCompactLineBytes)
 }
 
 // StreamLogCompactor frames arbitrary streaming Write chunks into bounded LF-delimited
-// lines, compacts each line via compactLine, and forwards retained lines to dst.
+// lines, discards known-droppable streaming events without buffering/parsing, compacts
+// retained lines via compactLine, and forwards retained lines to dst.
 // Why: Sitting strictly downstream of task.redactingWriter ensures every secret
 // (including multi-layer JSON-escaped secrets across chunk boundaries) is already
 // scrubbed before any line filtering or truncation occurs.
@@ -60,33 +84,47 @@ type StreamLogCompactor struct {
 	mu           sync.Mutex
 	dst          io.Writer
 	compactLine  func([]byte) ([]byte, bool)
+	dropPrefix   func([]byte) bool
 	maxLineBytes int
 
 	buf            []byte
+	dropping       bool
+	prefixChecked  bool
 	overflowing    bool
 	overflowBytes  int
 	overflowJSON   bool
 	overflowType   string
 	overflowPrefix []byte
+	overflowTail   []byte
 }
 
 // NewStreamLogCompactor constructs a bounded-memory streaming line compactor.
 func NewStreamLogCompactor(dst io.Writer, compactLine func([]byte) ([]byte, bool)) *StreamLogCompactor {
-	return newStreamLogCompactorWithLimit(dst, compactLine, defaultMaxCompactLineBytes)
+	return newStreamLogCompactor(dst, compactLine, nil, defaultMaxCompactLineBytes)
 }
 
 // NewPiLogCompactor constructs a streaming compactor for `pi --mode json` JSONL streams.
 func NewPiLogCompactor(dst io.Writer) *StreamLogCompactor {
-	return NewStreamLogCompactor(dst, CompactPiJSONLLine)
+	return newStreamLogCompactor(dst, CompactPiJSONLLine, ShouldDropPiJSONLPrefix, defaultMaxCompactLineBytes)
 }
 
 func newStreamLogCompactorWithLimit(dst io.Writer, compactLine func([]byte) ([]byte, bool), maxLineBytes int) *StreamLogCompactor {
+	return newStreamLogCompactor(dst, compactLine, ShouldDropPiJSONLPrefix, maxLineBytes)
+}
+
+func newStreamLogCompactor(
+	dst io.Writer,
+	compactLine func([]byte) ([]byte, bool),
+	dropPrefix func([]byte) bool,
+	maxLineBytes int,
+) *StreamLogCompactor {
 	if maxLineBytes <= 0 {
 		maxLineBytes = defaultMaxCompactLineBytes
 	}
 	return &StreamLogCompactor{
 		dst:          dst,
 		compactLine:  compactLine,
+		dropPrefix:   dropPrefix,
 		maxLineBytes: maxLineBytes,
 	}
 }
@@ -119,6 +157,10 @@ func (c *StreamLogCompactor) Write(p []byte) (int, error) {
 func (c *StreamLogCompactor) Flush() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.dropping {
+		c.resetLineStateLocked()
+		return nil
+	}
 	if !c.overflowing && len(c.buf) == 0 {
 		return nil
 	}
@@ -126,20 +168,82 @@ func (c *StreamLogCompactor) Flush() error {
 }
 
 func (c *StreamLogCompactor) appendFragmentLocked(frag []byte) {
-	if len(frag) == 0 {
+	if len(frag) == 0 || c.dropping {
 		return
 	}
 	if c.overflowing {
 		c.overflowBytes += len(frag)
+		if c.overflowJSON && !isDroppablePiEventType(c.overflowType) {
+			c.appendOverflowTailLocked(frag)
+		}
 		return
 	}
+
+	//Why: Classify high-frequency droppable events (e.g. message_update / thinking_delta)
+	// from the first 512 bytes BEFORE copying into c.buf or running json.Unmarshal so
+	// streaming deltas incur zero line buffering and zero JSON decode overhead.
+	if !c.prefixChecked && c.dropPrefix != nil {
+		if c.tryEarlyDropLocked(frag) {
+			return
+		}
+	}
+
 	if len(c.buf)+len(frag) <= c.maxLineBytes {
 		c.buf = append(c.buf, frag...)
 		return
 	}
+	c.enterOverflowLocked(frag)
+}
+
+func (c *StreamLogCompactor) tryEarlyDropLocked(frag []byte) bool {
+	if len(c.buf) == 0 {
+		probe := frag
+		if len(probe) > overflowTypeProbeBytes {
+			probe = probe[:overflowTypeProbeBytes]
+		}
+		if c.dropPrefix(probe) {
+			c.dropping = true
+			c.prefixChecked = true
+			return true
+		}
+		if len(frag) >= overflowTypeProbeBytes {
+			c.prefixChecked = true
+		}
+		return false
+	}
+
+	// Combine existing prefix with just enough of frag to reach overflowTypeProbeBytes.
+	need := overflowTypeProbeBytes - len(c.buf)
+	if need > 0 {
+		if need > len(frag) {
+			need = len(frag)
+		}
+		var scratch [overflowTypeProbeBytes]byte
+		n := copy(scratch[:], c.buf)
+		n += copy(scratch[n:], frag[:need])
+		if c.dropPrefix(scratch[:n]) {
+			c.dropping = true
+			c.prefixChecked = true
+			c.buf = c.buf[:0]
+			return true
+		}
+		if n >= overflowTypeProbeBytes {
+			c.prefixChecked = true
+		}
+	}
+	return false
+}
+
+func (c *StreamLogCompactor) enterOverflowLocked(frag []byte) {
 	//Why: Enter bounded overflow drain mode instead of growing c.buf unboundedly
 	// so a malformed or adversarial multi-100-MiB line without '\n' cannot OOM the server.
 	origLen := len(c.buf) + len(frag)
+	bufTailStart := 0
+	if len(c.buf) > maxOverflowTailBytes {
+		bufTailStart = len(c.buf) - maxOverflowTailBytes
+	}
+	savedTail := append([]byte(nil), c.buf[bufTailStart:]...)
+
 	if len(c.buf) < maxCompactNonJSONOverflowBytes {
 		need := maxCompactNonJSONOverflowBytes - len(c.buf)
 		if need > len(frag) {
@@ -153,6 +257,11 @@ func (c *StreamLogCompactor) appendFragmentLocked(frag []byte) {
 	c.overflowJSON = len(trimmedLeft) > 0 && trimmedLeft[0] == '{'
 	if c.overflowJSON {
 		c.overflowType = probeJSONEventType(trimmedLeft)
+		if !isDroppablePiEventType(c.overflowType) {
+			c.overflowTail = c.overflowTail[:0]
+			c.appendOverflowTailLocked(savedTail)
+			c.appendOverflowTailLocked(frag)
+		}
 	} else {
 		prefix := c.buf
 		if len(prefix) > maxCompactNonJSONOverflowBytes {
@@ -163,17 +272,48 @@ func (c *StreamLogCompactor) appendFragmentLocked(frag []byte) {
 	c.buf = c.buf[:0]
 }
 
+func (c *StreamLogCompactor) appendOverflowTailLocked(chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	if len(chunk) >= maxOverflowTailBytes {
+		c.overflowTail = append(c.overflowTail[:0], chunk[len(chunk)-maxOverflowTailBytes:]...)
+		return
+	}
+	total := len(c.overflowTail) + len(chunk)
+	if total <= maxOverflowTailBytes {
+		c.overflowTail = append(c.overflowTail, chunk...)
+		return
+	}
+	drop := total - maxOverflowTailBytes
+	copy(c.overflowTail, c.overflowTail[drop:])
+	c.overflowTail = append(c.overflowTail[:len(c.overflowTail)-drop], chunk...)
+}
+
+func (c *StreamLogCompactor) resetLineStateLocked() {
+	c.buf = c.buf[:0]
+	c.dropping = false
+	c.prefixChecked = false
+	c.overflowing = false
+	c.overflowBytes = 0
+	c.overflowJSON = false
+	c.overflowType = ""
+	c.overflowPrefix = c.overflowPrefix[:0]
+	c.overflowTail = c.overflowTail[:0]
+}
+
 func (c *StreamLogCompactor) finishLineLocked() error {
+	if c.dropping {
+		c.resetLineStateLocked()
+		return nil
+	}
 	if c.overflowing {
 		origBytes := c.overflowBytes
 		isJSON := c.overflowJSON
 		evType := c.overflowType
-		prefix := c.overflowPrefix
-		c.overflowing = false
-		c.overflowBytes = 0
-		c.overflowJSON = false
-		c.overflowType = ""
-		c.overflowPrefix = c.overflowPrefix[:0]
+		prefix := append([]byte(nil), c.overflowPrefix...)
+		tail := append([]byte(nil), c.overflowTail...)
+		c.resetLineStateLocked()
 
 		if isJSON {
 			if isDroppablePiEventType(evType) {
@@ -182,7 +322,13 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 			if evType == "" {
 				evType = "unknown"
 			}
-			stub, err := marshalCompactedStub(evType, origBytes)
+			//Why: Recover the final assistant text/errorMessage/stopReason from the
+			// bounded 64 KiB tail window on overflowed agent_end/message_end/turn_end
+			// lines so final review verdicts and errors survive even >4 MiB snapshots.
+			if recovered, ok := recoverOverflowPiEvent(evType, tail, origBytes); ok {
+				return c.emitLineLocked(recovered)
+			}
+			stub, err := marshalCompactedStubWithPreview(evType, origBytes, tail)
 			if err != nil {
 				return nil
 			}
@@ -195,6 +341,7 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 
 	line := bytes.TrimSuffix(c.buf, []byte{'\r'})
 	c.buf = c.buf[:0]
+	c.prefixChecked = false
 	if c.compactLine == nil {
 		if len(line) == 0 {
 			return nil
@@ -217,347 +364,6 @@ func (c *StreamLogCompactor) emitLineLocked(line []byte) error {
 	out[len(line)] = '\n'
 	_, err := c.dst.Write(out)
 	return err
-}
-
-func isDroppablePiEventType(evType string) bool {
-	switch evType {
-	case "message_update", "tool_execution_update", "message_start", "turn_start", "agent_start":
-		return true
-	default:
-		return false
-	}
-}
-
-type piCompactEnvelope struct {
-	Type        string            `json:"type"`
-	ToolCallID  string            `json:"toolCallId"`
-	ToolName    string            `json:"toolName"`
-	Args        json.RawMessage   `json:"args"`
-	Result      json.RawMessage   `json:"result"`
-	IsError     bool              `json:"isError"`
-	Message     json.RawMessage   `json:"message"`
-	Messages    []json.RawMessage `json:"messages"`
-	ToolResults []json.RawMessage `json:"toolResults"`
-}
-
-// CompactPiJSONLLine filters high-frequency `pi --mode json` streaming deltas and
-// compacts duplicated conversation/tool-result snapshots while preserving 100%
-// compatibility with ParsePiJSONL, FormatSummary, and ParseReviewVerdict.
-func CompactPiJSONLLine(line []byte) ([]byte, bool) {
-	trimmed := bytes.TrimSpace(line)
-	if len(trimmed) == 0 {
-		return nil, false
-	}
-	//Why: Preserve non-JSON lines (stderr, crash stack traces, plain fallback text)
-	// verbatim so diagnostics are never lost.
-	if trimmed[0] != '{' {
-		return line, true
-	}
-
-	var env piCompactEnvelope
-	if err := json.Unmarshal(trimmed, &env); err != nil || strings.TrimSpace(env.Type) == "" {
-		return line, true
-	}
-
-	switch env.Type {
-	case "session", "error":
-		return trimmed, true
-	case "message_update", "tool_execution_update", "message_start", "turn_start", "agent_start":
-		return nil, false
-	case "tool_execution_start":
-		return compactPiToolStart(env, trimmed), true
-	case "tool_execution_end":
-		return compactPiToolEnd(env, trimmed), true
-	case "message_end":
-		return compactPiMessageEnd(env, trimmed)
-	case "turn_end":
-		return compactPiTurnEnd(env, trimmed)
-	case "agent_end":
-		return compactPiAgentEnd(env, trimmed), true
-	default:
-		if len(trimmed) <= maxCompactUnknownEventBytes {
-			return trimmed, true
-		}
-		stub, err := marshalCompactedStub(env.Type, len(trimmed))
-		if err != nil {
-			return trimmed, true
-		}
-		return stub, true
-	}
-}
-
-func compactPiToolStart(env piCompactEnvelope, fallback []byte) []byte {
-	b, err := json.Marshal(struct {
-		Type       string          `json:"type"`
-		ToolCallID string          `json:"toolCallId,omitempty"`
-		ToolName   string          `json:"toolName,omitempty"`
-		Args       json.RawMessage `json:"args,omitempty"`
-	}{
-		Type:       env.Type,
-		ToolCallID: env.ToolCallID,
-		ToolName:   env.ToolName,
-		Args:       compactRawJSONValue(env.Args, maxCompactToolArgsBytes),
-	})
-	if err != nil {
-		return fallback
-	}
-	return b
-}
-
-func compactPiToolEnd(env piCompactEnvelope, fallback []byte) []byte {
-	b, err := json.Marshal(struct {
-		Type       string          `json:"type"`
-		ToolCallID string          `json:"toolCallId,omitempty"`
-		ToolName   string          `json:"toolName,omitempty"`
-		IsError    bool            `json:"isError,omitempty"`
-		Result     json.RawMessage `json:"result,omitempty"`
-	}{
-		Type:       env.Type,
-		ToolCallID: env.ToolCallID,
-		ToolName:   env.ToolName,
-		IsError:    env.IsError,
-		Result:     compactRawJSONValue(env.Result, maxCompactToolResultBytes),
-	})
-	if err != nil {
-		return fallback
-	}
-	return b
-}
-
-func compactPiMessageEnd(env piCompactEnvelope, fallback []byte) ([]byte, bool) {
-	compactedMsg, ok := compactPiAssistantMessage(env.Message)
-	if !ok {
-		//Why: Drop user prompt echoes and full-file toolResult message_end copies;
-		// ParsePiJSONL only reads assistant messages and tool_execution_end already
-		// records bounded tool outcomes.
-		return nil, false
-	}
-	b, err := json.Marshal(struct {
-		Type    string          `json:"type"`
-		Message json.RawMessage `json:"message"`
-	}{
-		Type:    env.Type,
-		Message: compactedMsg,
-	})
-	if err != nil {
-		return fallback, true
-	}
-	return b, true
-}
-
-func compactPiTurnEnd(env piCompactEnvelope, fallback []byte) ([]byte, bool) {
-	compactedMsg, ok := compactPiAssistantMessage(env.Message)
-	if !ok {
-		return nil, false
-	}
-	b, err := json.Marshal(struct {
-		Type             string          `json:"type"`
-		Message          json.RawMessage `json:"message"`
-		ToolResultsCount int             `json:"toolResultsCount,omitempty"`
-	}{
-		Type:             env.Type,
-		Message:          compactedMsg,
-		ToolResultsCount: len(env.ToolResults),
-	})
-	if err != nil {
-		return fallback, true
-	}
-	return b, true
-}
-
-func compactPiAgentEnd(env piCompactEnvelope, fallback []byte) []byte {
-	//Why: pi's agent_end re-serializes the entire conversation history (often >600 KB).
-	// ParsePiJSONL scans backwards solely for the last assistant message, so keeping
-	// only that compacted assistant message preserves 100% parser parity at <1% size.
-	kept := []json.RawMessage{}
-	for i := len(env.Messages) - 1; i >= 0; i-- {
-		if compactedMsg, ok := compactPiAssistantMessage(env.Messages[i]); ok {
-			kept = []json.RawMessage{compactedMsg}
-			break
-		}
-	}
-	b, err := json.Marshal(struct {
-		Type                 string            `json:"type"`
-		Messages             []json.RawMessage `json:"messages"`
-		Compacted            bool              `json:"compacted"`
-		OriginalMessageCount int               `json:"original_message_count"`
-	}{
-		Type:                 env.Type,
-		Messages:             kept,
-		Compacted:            true,
-		OriginalMessageCount: len(env.Messages),
-	})
-	if err != nil {
-		return fallback
-	}
-	return b
-}
-
-func compactPiAssistantMessage(raw json.RawMessage) (json.RawMessage, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, false
-	}
-	var msg struct {
-		Role         string          `json:"role"`
-		Content      json.RawMessage `json:"content"`
-		StopReason   string          `json:"stopReason,omitempty"`
-		ErrorMessage string          `json:"errorMessage,omitempty"`
-		Usage        json.RawMessage `json:"usage,omitempty"`
-	}
-	if err := json.Unmarshal(trimmed, &msg); err != nil {
-		return nil, false
-	}
-	if !strings.EqualFold(strings.TrimSpace(msg.Role), "assistant") {
-		return nil, false
-	}
-	msg.Content = compactAssistantContent(msg.Content)
-	if len(bytes.TrimSpace(msg.Usage)) > maxCompactUsageBytes {
-		msg.Usage = nil
-	}
-	b, err := json.Marshal(msg)
-	if err != nil {
-		return trimmed, true
-	}
-	return b, true
-}
-
-func compactAssistantContent(raw json.RawMessage) json.RawMessage {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return raw
-	}
-	var rawBlocks []json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawBlocks); err != nil {
-		return raw
-	}
-	out := make([]json.RawMessage, 0, len(rawBlocks))
-	for _, rb := range rawBlocks {
-		var hdr struct {
-			Type      string          `json:"type"`
-			Thinking  string          `json:"thinking,omitempty"`
-			ID        string          `json:"id,omitempty"`
-			Name      string          `json:"name,omitempty"`
-			Arguments json.RawMessage `json:"arguments,omitempty"`
-		}
-		if err := json.Unmarshal(rb, &hdr); err != nil {
-			out = append(out, compactRawJSONValue(rb, maxCompactOtherBlockBytes))
-			continue
-		}
-		switch hdr.Type {
-		case "text":
-			//Why: Never truncate assistant text blocks; they carry the final review
-			// Verdict, Findings, and Summary consumed by ParsePiJSONL and ParseReviewVerdict.
-			out = append(out, bytes.TrimSpace(rb))
-		case "thinking":
-			//Why: Strip verbose thinking signatures and bound thinking text to 512 B
-			// so multi-KB chain-of-thought dumps do not bloat persisted review logs.
-			truncated := len(hdr.Thinking) > maxCompactThinkingBytes
-			stub := struct {
-				Type          string `json:"type"`
-				Thinking      string `json:"thinking,omitempty"`
-				Truncated     bool   `json:"truncated,omitempty"`
-				OriginalBytes int    `json:"original_bytes,omitempty"`
-			}{
-				Type:      "thinking",
-				Thinking:  truncateUTF8String(hdr.Thinking, maxCompactThinkingBytes),
-				Truncated: truncated,
-			}
-			if truncated {
-				stub.OriginalBytes = len(hdr.Thinking)
-			}
-			if b, err := json.Marshal(stub); err == nil {
-				out = append(out, b)
-			}
-		case "toolCall":
-			stub := struct {
-				Type      string          `json:"type"`
-				ID        string          `json:"id,omitempty"`
-				Name      string          `json:"name,omitempty"`
-				Arguments json.RawMessage `json:"arguments,omitempty"`
-			}{
-				Type:      "toolCall",
-				ID:        hdr.ID,
-				Name:      hdr.Name,
-				Arguments: compactRawJSONValue(hdr.Arguments, maxCompactToolArgsBytes),
-			}
-			if b, err := json.Marshal(stub); err == nil {
-				out = append(out, b)
-			}
-		default:
-			out = append(out, compactRawJSONValue(rb, maxCompactOtherBlockBytes))
-		}
-	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		return raw
-	}
-	return b
-}
-
-func compactRawJSONValue(raw json.RawMessage, maxBytes int) json.RawMessage {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil
-	}
-	if maxBytes <= 0 || len(trimmed) <= maxBytes {
-		return trimmed
-	}
-	stub := struct {
-		Compacted     bool   `json:"compacted"`
-		Truncated     bool   `json:"truncated"`
-		OriginalBytes int    `json:"original_bytes"`
-		Preview       string `json:"preview"`
-	}{
-		Compacted:     true,
-		Truncated:     true,
-		OriginalBytes: len(trimmed),
-		Preview:       truncateUTF8String(string(trimmed), maxBytes),
-	}
-	b, err := json.Marshal(stub)
-	if err != nil {
-		return nil
-	}
-	return b
-}
-
-func marshalCompactedStub(evType string, origBytes int) ([]byte, error) {
-	return json.Marshal(struct {
-		Type          string `json:"type"`
-		Compacted     bool   `json:"compacted"`
-		Truncated     bool   `json:"truncated"`
-		OriginalBytes int    `json:"original_bytes"`
-	}{
-		Type:          evType,
-		Compacted:     true,
-		Truncated:     true,
-		OriginalBytes: origBytes,
-	})
-}
-
-func probeJSONEventType(prefix []byte) string {
-	if len(prefix) > overflowTypeProbeBytes {
-		prefix = prefix[:overflowTypeProbeBytes]
-	}
-	key := []byte(`"type"`)
-	idx := bytes.Index(prefix, key)
-	if idx < 0 {
-		return ""
-	}
-	rest := bytes.TrimSpace(prefix[idx+len(key):])
-	if len(rest) == 0 || rest[0] != ':' {
-		return ""
-	}
-	rest = bytes.TrimSpace(rest[1:])
-	if len(rest) == 0 || rest[0] != '"' {
-		return ""
-	}
-	dec := json.NewDecoder(bytes.NewReader(rest))
-	var evType string
-	if err := dec.Decode(&evType); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(evType)
 }
 
 // compactTruncateUTF8Bytes returns a valid UTF-8 string prefix of raw bounded to

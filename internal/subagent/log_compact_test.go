@@ -272,3 +272,123 @@ func TestEngineNewLogCompactor_PreserveRawSwitch(t *testing.T) {
 		t.Fatalf("expected non-nil compactor when preserveRaw=false")
 	}
 }
+
+func TestStreamLogCompactor_EarlyDropsWithoutBufferingOrUnmarshaling(t *testing.T) {
+	var out bytes.Buffer
+	compactCalls := 0
+	c := newStreamLogCompactor(&out, func(line []byte) ([]byte, bool) {
+		compactCalls++
+		return CompactPiJSONLLine(line)
+	}, ShouldDropPiJSONLPrefix, 1024)
+
+	// Feed a large message_update across multiple small chunks; early-drop should
+	// discard every fragment without buffering into c.buf or calling compactLine.
+	hugeUpdate := `{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"` + strings.Repeat("A", 8192) + `"}}` + "\n"
+	for i := 0; i < len(hugeUpdate); i += 17 {
+		end := i + 17
+		if end > len(hugeUpdate) {
+			end = len(hugeUpdate)
+		}
+		if _, err := c.Write([]byte(hugeUpdate[i:end])); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	// Nested "type":"message_update" inside an agent_end must NOT trigger a false drop.
+	nestedAgentEnd := `{"nested":{"type":"message_update"},"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"Verdict: APPROVE"}],"stopReason":"stop"}]}` + "\n"
+	if _, err := c.Write([]byte(nestedAgentEnd)); err != nil {
+		t.Fatalf("Write nestedAgentEnd: %v", err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if compactCalls != 1 {
+		t.Fatalf("expected compactLine called exactly once (only for agent_end), got %d", compactCalls)
+	}
+	parsed := ParsePiJSONL(out.Bytes())
+	if !strings.Contains(parsed.FinalText, "Verdict: APPROVE") {
+		t.Fatalf("expected nested agent_end verdict preserved, got %+v", parsed)
+	}
+}
+
+func TestStreamLogCompactor_OverflowRecoversFinalVerdictAndError(t *testing.T) {
+	var out bytes.Buffer
+	c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
+
+	// Oversized agent_end (>512 B limit) with final assistant Verdict at the tail.
+	oversizedAgentEnd := `{"type":"agent_end","messages":[{"role":"user","content":"` +
+		strings.Repeat("U", 2048) +
+		`"},{"role":"assistant","content":[{"type":"thinking","thinking":"` +
+		strings.Repeat("T", 2048) +
+		`"},{"type":"text","text":"- **Verdict**: ` + "`APPROVE`" + `\n\n- **Findings**\n\n  **Blocker**\n  - None"}],"stopReason":"stop"}]}` + "\n"
+
+	// Oversized message_end carrying an errorMessage at the tail.
+	oversizedErrMsg := `{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"` +
+		strings.Repeat("E", 2048) +
+		`"}],"stopReason":"error","errorMessage":"context window exceeded"}}` + "\n"
+
+	if _, err := c.Write([]byte(oversizedAgentEnd)); err != nil {
+		t.Fatalf("Write oversizedAgentEnd: %v", err)
+	}
+	if _, err := c.Write([]byte(oversizedErrMsg)); err != nil {
+		t.Fatalf("Write oversizedErrMsg: %v", err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	parsed := ParsePiJSONL(out.Bytes())
+	if !strings.Contains(parsed.FinalText, "**Verdict**: `APPROVE`") {
+		t.Fatalf("expected recovered Verdict from overflowed agent_end, got FinalText=%q\nraw:\n%s", parsed.FinalText, out.String())
+	}
+	if parsed.ErrorMessage != "context window exceeded" {
+		t.Fatalf("expected recovered errorMessage from overflowed message_end, got %q", parsed.ErrorMessage)
+	}
+	if verdict := ParseReviewVerdict(parsed.FinalText); verdict != "APPROVE" {
+		t.Fatalf("ParseReviewVerdict(%q) = %q, want APPROVE", parsed.FinalText, verdict)
+	}
+}
+
+func TestStreamLogCompactor_CRLFEmptyAssistantAndConcurrentWrites(t *testing.T) {
+	var out bytes.Buffer
+	c := NewPiLogCompactor(&out)
+
+	// CRLF-terminated lines + user-only message_end + agent_end with no assistant message.
+	input := "{\"type\":\"session\",\"id\":\"sess-crlf\"}\r\n" +
+		"{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\r\n" +
+		"{\"type\":\"agent_end\",\"messages\":[{\"role\":\"user\",\"content\":\"only user\"}]}\r\n"
+	if _, err := c.Write([]byte(input)); err != nil {
+		t.Fatalf("Write CRLF: %v", err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	got := out.String()
+	if strings.Contains(got, `"role":"user"`) {
+		t.Fatalf("expected user-only message_end and agent_end user copies removed:\n%s", got)
+	}
+	if !strings.Contains(got, `"messages":[]`) {
+		t.Fatalf("expected empty compacted messages array for assistant-free agent_end:\n%s", got)
+	}
+	if parsed := ParsePiJSONL(out.Bytes()); parsed.SessionID != "sess-crlf" {
+		t.Fatalf("expected session id sess-crlf, got %q", parsed.SessionID)
+	}
+
+	// Concurrent Write + Flush safety under -race.
+	var raceOut bytes.Buffer
+	rc := NewPiLogCompactor(&raceOut)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			_, _ = rc.Write([]byte(`{"type":"message_update","delta":"x"}` + "\n"))
+			_, _ = rc.Write([]byte(`{"type":"tool_execution_start","toolName":"read"}` + "\n"))
+		}
+	}()
+	for i := 0; i < 25; i++ {
+		_ = rc.Flush()
+	}
+	<-done
+	if err := rc.Flush(); err != nil {
+		t.Fatalf("final Flush: %v", err)
+	}
+}
