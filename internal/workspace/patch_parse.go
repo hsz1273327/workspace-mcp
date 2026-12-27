@@ -144,6 +144,11 @@ func convertGitDiffFragments(f *gitdiff.File, relPath string, op patchOp) ([]dif
 // start a spurious file section.
 func splitUnifiedDiffSections(patchText string) ([]diffSection, error) {
 	rawLines := strings.Split(patchText, "\n")
+	//Why: strings.Split leaves a synthetic trailing "" when patchText ends with "\n";
+	// trim it so a truncated final hunk never consumes it as a bare empty context line.
+	if len(rawLines) > 0 && rawLines[len(rawLines)-1] == "" {
+		rawLines = rawLines[:len(rawLines)-1]
+	}
 	var sections []diffSection
 	var cur *diffSection
 	var buf []string

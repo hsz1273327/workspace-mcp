@@ -773,4 +773,26 @@ func TestApplyPatchHeaderOnlyGitDeleteAndWhitespaceSeparators(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(repoDir, "bar.txt")); string(got) != "a\n" {
 		t.Fatalf("bar.txt must remain intact after rejected malformed diff --git: got=%q", string(got))
 	}
+
+	// 8. Truncated final hunk must not consume the synthetic trailing "" from strings.Split as an empty context line.
+	if err := os.WriteFile(filepath.Join(repoDir, "blank.txt"), []byte("\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ApplyPatch(alias, "--- a/blank.txt\n+++ b/blank.txt\n@@ -1 +1 @@\n", false); err == nil {
+		t.Fatal("expected rejection for header-only truncated final hunk")
+	}
+	if _, err := svc.ApplyPatch(alias, "--- a/blank.txt\n+++ b/blank.txt\n@@ -1 +1,2 @@\n+y\n", false); err == nil {
+		t.Fatal("expected rejection for truncated final hunk missing trailing empty context line")
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "blank.txt")); string(got) != "\n" {
+		t.Fatalf("blank.txt must remain intact after rejected truncated hunks: got=%q", string(got))
+	}
+
+	// 9. Legitimate bare-empty final context line (encoded with trailing "\n\n") succeeds.
+	if _, err := svc.ApplyPatch(alias, "--- a/blank.txt\n+++ b/blank.txt\n@@ -1 +1,2 @@\n+y\n\n", false); err != nil {
+		t.Fatalf("ApplyPatch with legitimate bare-empty final context line failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "blank.txt")); err != nil || string(got) != "y\n\n" {
+		t.Fatalf("blank.txt mismatch: got=%q err=%v", string(got), err)
+	}
 }
