@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"regexp"
 	"regexp/syntax"
+	"sort"
 	"strings"
+	"syscall"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -58,7 +61,7 @@ func classifyAndSummarizeAuditError(toolName, status string, res sdkmcp.Result, 
 	code, rawText := extractAuditErrorDetails(res, err)
 	//Why: Strip quoted payloads and subprocess/HTTP output tails before heuristic
 	// classification so user-controlled text cannot spoof error_kind.
-	scrubbed := scrubAuditTextForClassification(toolName, rawText)
+	scrubbed := scrubAuditTextForClassification(toolName, rawText, err)
 	return classifyAuditError(toolName, status, code, err, scrubbed)
 }
 
@@ -142,6 +145,9 @@ func classifyAuditError(toolName, status string, code errcode.Code, err error, s
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return auditErrorNotFound, "target file or directory not found"
+	}
+	if errors.Is(err, syscall.ENOTDIR) {
+		return auditErrorInvalidInput, "invalid tool parameters"
 	}
 	if errors.Is(err, os.ErrPermission) {
 		return auditErrorInternal, "os permission denied"
@@ -253,13 +259,22 @@ func classifyErrCode(code errcode.Code) (string, string, bool) {
 	}
 }
 
-func scrubAuditTextForClassification(toolName, raw string) string {
+func scrubAuditTextForClassification(toolName, raw string, err error) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
 	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
 		s = s[:idx]
+	}
+	//Why: Strip unquoted Path/Old/New values carried by *fs.PathError/*os.LinkError
+	// before keyword scanning so path segments like "symlink" or "access denied"
+	// cannot spoof policy_blocked or authz_denied.
+	var errPaths []string
+	collectAuditErrorPaths(err, &errPaths)
+	sort.Slice(errPaths, func(i, j int) bool { return len(errPaths[i]) > len(errPaths[j]) })
+	for _, p := range errPaths {
+		s = strings.ReplaceAll(s, p, "")
 	}
 	if toolName == "apply_patch" {
 		if idx := strings.Index(s, "after --- "); idx >= 0 {
@@ -294,4 +309,30 @@ func containsAny(s string, needles ...string) bool {
 		}
 	}
 	return false
+}
+
+func collectAuditErrorPaths(err error, out *[]string) {
+	if err == nil {
+		return
+	}
+	switch e := err.(type) {
+	case *fs.PathError:
+		if e.Path != "" {
+			*out = append(*out, e.Path)
+		}
+	case *os.LinkError:
+		if e.Old != "" {
+			*out = append(*out, e.Old)
+		}
+		if e.New != "" {
+			*out = append(*out, e.New)
+		}
+	}
+	if u, ok := err.(interface{ Unwrap() error }); ok {
+		collectAuditErrorPaths(u.Unwrap(), out)
+	} else if u, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range u.Unwrap() {
+			collectAuditErrorPaths(child, out)
+		}
+	}
 }

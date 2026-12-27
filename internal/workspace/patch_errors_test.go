@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -133,5 +134,28 @@ func TestApplyPatchWorkDirPolicyKeywordInPathNotSpoofed(t *testing.T) {
 	}
 	if errors.Is(err, ErrPatchPolicyBlocked) {
 		t.Fatalf("errors.Is(%v, ErrPatchPolicyBlocked) = true, want false", err)
+	}
+}
+
+func TestApplyPatchWorkDirUnknownAliasAndUnquotedPathError(t *testing.T) {
+	svc, _, _ := setupPatchTestRepo(t, nil)
+	validPatch := "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+
+	_, err := svc.ApplyPatch("ws_unknown_deadbeef", validPatch, true)
+	if err == nil {
+		t.Fatal("expected error for unknown workspace alias, got nil")
+	}
+	if !errors.Is(err, ErrPatchInvalidInput) {
+		t.Fatalf("errors.Is(%v, ErrPatchInvalidInput) = false, want true", err)
+	}
+
+	pathErr := &os.PathError{
+		Op:   "stat",
+		Path: "/workspaces/github.com/org/demo/symlink/child",
+		Err:  syscall.ENOTDIR,
+	}
+	wrapped := wrapPatchWorkDirResolveError("github.com/org/demo", fmt.Errorf("stat directory: %w", pathErr))
+	if errors.Is(wrapped, ErrPatchPolicyBlocked) {
+		t.Fatalf("unquoted PathError path containing keyword spoofed ErrPatchPolicyBlocked: %v", wrapped)
 	}
 }

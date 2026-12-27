@@ -88,6 +88,12 @@ func TestApplyPatchEndToEndAuditErrorLogging(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "empty.txt"), nil, 0o644); err != nil {
 		t.Fatalf("write empty.txt: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(repoDir, "symlink"), []byte("plain file"), 0o644); err != nil {
+		t.Fatalf("write symlink file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "access denied"), []byte("plain file"), 0o644); err != nil {
+		t.Fatalf("write access denied file: %v", err)
+	}
 
 	previewSvc, err := preview.NewService(preview.Options{
 		Store:         newMemPreviewStore(),
@@ -302,6 +308,20 @@ func TestApplyPatchEndToEndAuditErrorLogging(t *testing.T) {
 			},
 			wantKind:    auditErrorInvalidInput,
 			wantSummary: "invalid regular expression",
+		},
+		{
+			name:        "list_dir_enotdir_path_segment_symlink_not_spoofed",
+			tool:        "list_dir",
+			args:        map[string]any{"dir": alias + "/symlink/child"},
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "list_dir_enotdir_path_segment_access_denied_not_spoofed",
+			tool:        "list_dir",
+			args:        map[string]any{"dir": alias + "/access denied/child"},
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
 		},
 	}
 

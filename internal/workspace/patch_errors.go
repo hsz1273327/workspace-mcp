@@ -3,7 +3,10 @@ package workspace
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -72,9 +75,10 @@ func newPatchInvalidInputErrorf(format string, args ...any) error {
 // path-policy denials and input-validation failures with typed sentinels.
 func wrapPatchWorkDirResolveError(workDir string, err error) error {
 	msg := fmt.Sprintf("resolve work_dir %q: %v", workDir, err)
-	//Why: Strip quoted path arguments before keyword scanning so caller-controlled
-	// paths like "github.com/symlink" cannot spoof policy_blocked on invalid input.
-	scrubbed := patchQuotedLiteralRe.ReplaceAllString(err.Error(), "")
+	//Why: Strip structural *fs.PathError/*os.LinkError path fields and quoted path
+	// arguments before keyword scanning so caller-controlled paths like
+	// "github.com/symlink" or unquoted "/.../symlink/child" cannot spoof policy_blocked.
+	scrubbed := scrubPatchResolveErrorText(err)
 	lower := strings.ToLower(scrubbed)
 	for _, needle := range []string{
 		"escapes workspace root",
@@ -96,6 +100,7 @@ func wrapPatchWorkDirResolveError(workDir string, err error) error {
 		"must target",
 		"must point inside",
 		"ambiguous workspace alias",
+		"unknown workspace alias",
 		"contains null byte",
 	} {
 		if strings.Contains(lower, needle) {
@@ -103,4 +108,44 @@ func wrapPatchWorkDirResolveError(workDir string, err error) error {
 		}
 	}
 	return fmt.Errorf("resolve work_dir %q: %w", workDir, err)
+}
+
+func scrubPatchResolveErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	var paths []string
+	collectOSPathValues(err, &paths)
+	sort.Slice(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
+	for _, p := range paths {
+		s = strings.ReplaceAll(s, p, "")
+	}
+	return patchQuotedLiteralRe.ReplaceAllString(s, "")
+}
+
+func collectOSPathValues(err error, out *[]string) {
+	if err == nil {
+		return
+	}
+	switch e := err.(type) {
+	case *fs.PathError:
+		if e.Path != "" {
+			*out = append(*out, e.Path)
+		}
+	case *os.LinkError:
+		if e.Old != "" {
+			*out = append(*out, e.Old)
+		}
+		if e.New != "" {
+			*out = append(*out, e.New)
+		}
+	}
+	if u, ok := err.(interface{ Unwrap() error }); ok {
+		collectOSPathValues(u.Unwrap(), out)
+	} else if u, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range u.Unwrap() {
+			collectOSPathValues(child, out)
+		}
+	}
 }
