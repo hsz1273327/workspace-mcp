@@ -31,6 +31,7 @@ type toolAuditState struct {
 	mu      sync.Mutex
 	project string
 	denied  bool
+	err     error
 }
 
 func withToolAuditState(ctx context.Context) (context.Context, *toolAuditState) {
@@ -61,13 +62,44 @@ func markAuditDenied(ctx context.Context) {
 	}
 }
 
-func (s *toolAuditState) snapshot() (project string, denied bool) {
+// recordAuditError attaches the original typed Go error to the audit context so
+// auditReceivingMiddleware can classify via errors.Is even after go-sdk converts
+// handler errors into CallToolResult{IsError: true}.
+func recordAuditError(ctx context.Context, err error) {
+	if ctx == nil || err == nil {
+		return
+	}
+	if state, ok := ctx.Value(toolAuditContextKey{}).(*toolAuditState); ok && state != nil {
+		state.mu.Lock()
+		state.err = err
+		state.mu.Unlock()
+	}
+}
+
+// addAuditedTool registers an MCP tool whose handler errors are recorded into
+// the audit context before go-sdk converts them into CallToolResult{IsError: true}.
+//
+// Why: go-sdk catches tool handler errors and returns (CallToolResult{IsError: true}, nil)
+// to receiving middleware, erasing typed errcode.Code and sentinel errors (os.ErrNotExist,
+// context.DeadlineExceeded, exec.ErrNotFound, workspace.ErrPatch*). Recording them here
+// ensures every built-in tool gets exact typed error_kind classification.
+func addAuditedTool[In, Out any](srv *sdkmcp.Server, tool *sdkmcp.Tool, handler sdkmcp.ToolHandlerFor[In, Out]) {
+	sdkmcp.AddTool(srv, tool, func(ctx context.Context, req *sdkmcp.CallToolRequest, in In) (*sdkmcp.CallToolResult, Out, error) {
+		res, out, err := handler(ctx, req, in)
+		if err != nil {
+			recordAuditError(ctx, err)
+		}
+		return res, out, err
+	})
+}
+
+func (s *toolAuditState) snapshot() (project string, denied bool, err error) {
 	if s == nil {
-		return "", false
+		return "", false, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.project, s.denied
+	return s.project, s.denied, s.err
 }
 
 // auditReceivingMiddleware emits a structured slog.Info record for every MCP tools/call
@@ -94,7 +126,7 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 
 			res, err := next(auditCtx, method, req)
 
-			project, denied := state.snapshot()
+			project, denied, recordedErr := state.snapshot()
 			if project == "" && len(rawArgs) > 0 {
 				project = resolveAuditProjectFromRawArgs(toolName, rawArgs, ws, tasks, cfg)
 			}
@@ -115,7 +147,7 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 			if log == nil {
 				log = slog.Default()
 			}
-			attrs := make([]any, 0, 10)
+			attrs := make([]any, 0, 14)
 			attrs = append(attrs,
 				"client_id", security.OAuthClientIDFromContext(ctx),
 				"tool_name", toolName,
@@ -127,6 +159,17 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 				"status", status,
 				"duration_ms", time.Since(start).Milliseconds(),
 			)
+			if status != auditStatusOK {
+				auditErr := err
+				if auditErr == nil {
+					auditErr = recordedErr
+				}
+				errKind, errSummary := classifyAndSummarizeAuditError(toolName, status, res, auditErr)
+				attrs = append(attrs, "error_kind", errKind)
+				if errSummary != "" {
+					attrs = append(attrs, "error_summary", errSummary)
+				}
+			}
 			log.Info("mcp tool call", attrs...)
 
 			return res, err

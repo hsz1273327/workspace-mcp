@@ -90,7 +90,7 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 		info, statErr := f.Stat()
 		if statErr != nil || !info.Mode().IsRegular() {
 			_ = f.Close()
-			return nil, fmt.Errorf("safefs: %q is not a regular file", rel)
+			return nil, pathInvalidErrorf("safefs: %q is not a regular file", rel)
 		}
 	}
 	return f, nil

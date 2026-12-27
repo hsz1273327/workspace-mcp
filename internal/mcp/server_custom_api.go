@@ -133,20 +133,27 @@ func (m *customAPISideloadModule) makeToolHandler(meta customapi.ToolMeta) sdkmc
 		}
 		in, decErr := decodeCustomAPIInput(rawArgs)
 		if decErr != nil {
-			return errcodeToolResult(errcode.Wrap(errcode.InvalidParams, "invalid custom API tool arguments", decErr))
+			ec := errcode.Wrap(errcode.InvalidParams, "invalid custom API tool arguments", decErr)
+			recordAuditError(ctx, ec)
+			return errcodeToolResult(ec)
 		}
 
 		out, err := m.mod.Invoke(ctx, meta.Name, in)
 		if err != nil {
 			var ec *errcode.Error
 			if errors.As(err, &ec) {
+				recordAuditError(ctx, ec)
 				return errcodeToolResult(ec)
 			}
 			//Why: Preserve standard context cancellation errors when the MCP client cancels
 			// reqCtx instead of wrapping them as errcode or misclassifying as shutdown.
+			recordAuditError(ctx, err)
 			return nil, err
 		}
 		res, _, marshalErr := jsonToolResult(out)
+		if marshalErr != nil {
+			recordAuditError(ctx, marshalErr)
+		}
 		return res, marshalErr
 	}
 }

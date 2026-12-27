@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -55,11 +56,15 @@ func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, ma
 		ctx = context.Background()
 	}
 	if strings.TrimSpace(pattern) == "" {
-		return nil, errors.New("search pattern cannot be empty")
+		return nil, errcode.New(errcode.InvalidParams, "search pattern cannot be empty")
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		return nil, fmt.Errorf("invalid regex %q: %w", pattern, err)
+		//Why: Attach errcode.InvalidParams structurally so audit classification
+		// never falls back to scanning regexp/syntax error text (which embeds raw
+		// caller patterns in backticks and could otherwise spoof authz_denied or
+		// policy_blocked).
+		return nil, errcode.Wrap(errcode.InvalidParams, fmt.Sprintf("invalid regex %q", pattern), err)
 	}
 
 	searchRoot, err := s.guard.ResolveDir(dir)

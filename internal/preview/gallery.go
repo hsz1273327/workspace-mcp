@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 )
 
 const (
@@ -78,24 +80,24 @@ func (s *Service) MaxGalleryTotalBytes() int64 {
 // returning a single short-lived HMAC-signed HTTPS URL rendering a zero-CDN comparison gallery.
 func (s *Service) CreateGallery(ctx context.Context, title string, items []GalleryItemInput, ttl time.Duration, clientID string) (GalleryCreateResult, error) {
 	if len(items) == 0 {
-		return GalleryCreateResult{}, errors.New("gallery requires at least one artifact")
+		return GalleryCreateResult{}, errcode.New(errcode.InvalidParams, "gallery requires at least one artifact")
 	}
 	if len(items) > MaxGalleryItems {
-		return GalleryCreateResult{}, fmt.Errorf("gallery has %d items, exceeding maximum of %d", len(items), MaxGalleryItems)
+		return GalleryCreateResult{}, errcode.New(errcode.InvalidParams, fmt.Sprintf("gallery has %d items, exceeding maximum of %d", len(items), MaxGalleryItems))
 	}
 
 	maxTotal := s.MaxGalleryTotalBytes()
 	var totalBytes int64
 	for i, it := range items {
 		if len(it.Data) == 0 {
-			return GalleryCreateResult{}, fmt.Errorf("gallery item %d (%q) is empty", i+1, it.Filename)
+			return GalleryCreateResult{}, errcode.New(errcode.InvalidParams, fmt.Sprintf("gallery item %d (%q) is empty", i+1, it.Filename))
 		}
 		if int64(len(it.Data)) > s.maxFileBytes {
-			return GalleryCreateResult{}, fmt.Errorf("gallery item %d (%q) size %d exceeds maximum allowed %d bytes", i+1, it.Filename, len(it.Data), s.maxFileBytes)
+			return GalleryCreateResult{}, errcode.New(errcode.InvalidParams, fmt.Sprintf("gallery item %d (%q) size %d exceeds maximum allowed %d bytes", i+1, it.Filename, len(it.Data), s.maxFileBytes))
 		}
 		totalBytes += int64(len(it.Data))
 		if totalBytes > maxTotal {
-			return GalleryCreateResult{}, fmt.Errorf("gallery total size %d exceeds maximum allowed %d bytes", totalBytes, maxTotal)
+			return GalleryCreateResult{}, errcode.New(errcode.InvalidParams, fmt.Sprintf("gallery total size %d exceeds maximum allowed %d bytes", totalBytes, maxTotal))
 		}
 	}
 

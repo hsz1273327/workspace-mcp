@@ -1,17 +1,18 @@
 package workspace
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
+
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 )
 
 // ReadFileBytes reads a bounded regular file from a validated workspace path (alias or canonical)
 // and returns its base filename and raw bytes.
 func (s *Service) ReadFileBytes(target string, maxBytes int64) (string, []byte, error) {
 	if maxBytes <= 0 {
-		return "", nil, errors.New("maxBytes must be positive")
+		return "", nil, errcode.New(errcode.InvalidParams, "maxBytes must be positive")
 	}
 	f, fullPath, err := s.guard.Open(target)
 	if err != nil {
@@ -24,10 +25,10 @@ func (s *Service) ReadFileBytes(target string, maxBytes int64) (string, []byte, 
 		return "", nil, fmt.Errorf("stat file: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return "", nil, errors.New("path must refer to a regular file")
+		return "", nil, errcode.New(errcode.InvalidParams, "path must refer to a regular file")
 	}
 	if info.Size() > maxBytes {
-		return "", nil, fmt.Errorf("file size %d exceeds maximum allowed %d bytes", info.Size(), maxBytes)
+		return "", nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("file size %d exceeds maximum allowed %d bytes", info.Size(), maxBytes))
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
@@ -35,7 +36,7 @@ func (s *Service) ReadFileBytes(target string, maxBytes int64) (string, []byte, 
 		return "", nil, fmt.Errorf("read file: %w", err)
 	}
 	if int64(len(data)) > maxBytes {
-		return "", nil, fmt.Errorf("file size exceeds maximum allowed %d bytes", maxBytes)
+		return "", nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("file size exceeds maximum allowed %d bytes", maxBytes))
 	}
 	return filepath.Base(fullPath), data, nil
 }

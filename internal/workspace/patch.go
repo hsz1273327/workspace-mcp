@@ -98,32 +98,32 @@ type stagedFilePatch struct {
 // changes (or returns a preview summary when dryRun is true).
 func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatchResult, error) {
 	if strings.TrimSpace(workDir) == "" {
-		return nil, errors.New("work_dir is required")
+		return nil, newPatchInvalidInputError("work_dir is required")
 	}
 	if len(patchText) == 0 {
-		return nil, errors.New("patch cannot be empty")
+		return nil, newPatchParseError("patch cannot be empty")
 	}
 	if len(patchText) > MaxPatchBytes {
-		return nil, fmt.Errorf("patch size %d bytes exceeds maximum allowed %d bytes", len(patchText), MaxPatchBytes)
+		return nil, newPatchInvalidInputErrorf("patch size %d bytes exceeds maximum allowed %d bytes", len(patchText), MaxPatchBytes)
 	}
 
 	resolvedDir, err := s.guard.Resolve(workDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve work_dir %q: %w", workDir, err)
+		return nil, wrapPatchWorkDirResolveError(workDir, err)
 	}
 	proj := s.guard.ProjectID(resolvedDir)
 	if proj == "" {
-		return nil, fmt.Errorf("work_dir %q must target a <host>/<owner>/<repo> repository", workDir)
+		return nil, newPatchInvalidInputErrorf("work_dir %q must target a <host>/<owner>/<repo> repository", workDir)
 	}
 	if relFromRoot, relErr := filepath.Rel(s.guard.Root(), resolvedDir); relErr == nil && security.HasGitMetadataSegment(relFromRoot) {
-		return nil, fmt.Errorf("refusing to apply patch inside .git metadata directory %q", workDir)
+		return nil, newPatchPolicyError(fmt.Sprintf("refusing to apply patch inside .git metadata directory %q", workDir), nil)
 	}
 	dirInfo, err := os.Stat(resolvedDir)
 	if err != nil {
 		return nil, fmt.Errorf("stat work_dir %q: %w", workDir, err)
 	}
 	if !dirInfo.IsDir() {
-		return nil, fmt.Errorf("work_dir %q is not a directory", workDir)
+		return nil, newPatchInvalidInputErrorf("work_dir %q is not a directory", workDir)
 	}
 
 	parsed, err := parseUnifiedDiff(patchText)
@@ -131,10 +131,10 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 		return nil, err
 	}
 	if len(parsed) == 0 {
-		return nil, errors.New("patch contains no file operations")
+		return nil, newPatchParseError("patch contains no file operations")
 	}
 	if len(parsed) > MaxPatchFiles {
-		return nil, fmt.Errorf("patch modifies %d files, exceeding maximum of %d files", len(parsed), MaxPatchFiles)
+		return nil, newPatchInvalidInputErrorf("patch modifies %d files, exceeding maximum of %d files", len(parsed), MaxPatchFiles)
 	}
 
 	//Why: Walk from the trusted workspace root segment-by-segment before deriving SafeRoot
@@ -159,7 +159,7 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 		// cannot stage colliding targets such as Foo.go and foo.go in the same patch.
 		canonKey := strings.ToLower(path.Clean(filepath.ToSlash(fp.relPath)))
 		if _, dup := seenPaths[canonKey]; dup {
-			return nil, fmt.Errorf("patch targets %q more than once", fp.relPath)
+			return nil, newPatchParseErrorf("patch targets %q more than once", fp.relPath)
 		}
 		seenPaths[canonKey] = struct{}{}
 
@@ -216,7 +216,7 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 	switch fp.op {
 	case patchOpCreate:
 		if _, err := root.Lstat(fp.relPath); err == nil {
-			return stagedFilePatch{}, fmt.Errorf("cannot create %q: file already exists", fp.relPath)
+			return stagedFilePatch{}, newPatchInvalidInputErrorf("cannot create %q: file already exists", fp.relPath)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return stagedFilePatch{}, fmt.Errorf("lstat %q: %w", fp.relPath, err)
 		}
@@ -225,7 +225,7 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 			return stagedFilePatch{}, err
 		}
 		if len(newBytes) > MaxPatchFileBytes {
-			return stagedFilePatch{}, fmt.Errorf("created file %q size %d bytes exceeds maximum %d bytes", fp.relPath, len(newBytes), MaxPatchFileBytes)
+			return stagedFilePatch{}, newPatchInvalidInputErrorf("created file %q size %d bytes exceeds maximum %d bytes", fp.relPath, len(newBytes), MaxPatchFileBytes)
 		}
 		return stagedFilePatch{
 			relPath:      fp.relPath,
@@ -251,7 +251,7 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 				return stagedFilePatch{}, err
 			}
 			if added > 0 || len(newBytes) != 0 {
-				return stagedFilePatch{}, fmt.Errorf("delete patch for %q does not remove all file contents", fp.relPath)
+				return stagedFilePatch{}, newPatchContextMismatchErrorf("delete patch for %q does not remove all file contents", fp.relPath)
 			}
 			removed = rem
 		} else {
@@ -269,7 +269,7 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 
 	case patchOpModify:
 		if len(fp.hunks) == 0 {
-			return stagedFilePatch{}, fmt.Errorf("modify patch for %q contains no hunks", fp.relPath)
+			return stagedFilePatch{}, newPatchParseErrorf("modify patch for %q contains no hunks", fp.relPath)
 		}
 		origBytes, origMode, err := readRegularFileFromRoot(safeRoot, fp.relPath)
 		if err != nil {
@@ -280,7 +280,7 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 			return stagedFilePatch{}, err
 		}
 		if len(newBytes) > MaxPatchFileBytes {
-			return stagedFilePatch{}, fmt.Errorf("patched file %q size %d bytes exceeds maximum %d bytes", fp.relPath, len(newBytes), MaxPatchFileBytes)
+			return stagedFilePatch{}, newPatchInvalidInputErrorf("patched file %q size %d bytes exceeds maximum %d bytes", fp.relPath, len(newBytes), MaxPatchFileBytes)
 		}
 		return stagedFilePatch{
 			relPath:      fp.relPath,
@@ -294,7 +294,7 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 		}, nil
 
 	default:
-		return stagedFilePatch{}, fmt.Errorf("unsupported patch operation %q for %q", fp.op, fp.relPath)
+		return stagedFilePatch{}, newPatchParseErrorf("unsupported patch operation %q for %q", fp.op, fp.relPath)
 	}
 }
 
@@ -340,10 +340,10 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 			targetIdx = h.oldStart - 1
 		}
 		if targetIdx < origIdx {
-			return nil, 0, 0, fmt.Errorf("%s: hunk %d overlaps previous hunk (expected line >= %d, got %d)", relPath, hi+1, origIdx+1, h.oldStart)
+			return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d overlaps previous hunk (expected line >= %d, got %d)", relPath, hi+1, origIdx+1, h.oldStart)
 		}
 		if targetIdx > len(origLines) {
-			return nil, 0, 0, fmt.Errorf("%s: hunk %d starts at line %d beyond EOF (%d lines)", relPath, hi+1, h.oldStart, len(origLines))
+			return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d starts at line %d beyond EOF (%d lines)", relPath, hi+1, h.oldStart, len(origLines))
 		}
 
 		// Copy unchanged lines before this hunk.
@@ -356,10 +356,10 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 			switch dl.kind {
 			case diffContext:
 				if origIdx >= len(origLines) {
-					return nil, 0, 0, fmt.Errorf("%s: hunk %d context mismatch at line %d (reached EOF)", relPath, hi+1, origIdx+1)
+					return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d context mismatch at line %d (reached EOF)", relPath, hi+1, origIdx+1)
 				}
 				if origLines[origIdx] != dl.text {
-					return nil, 0, 0, fmt.Errorf("%s: hunk %d context mismatch at line %d: expected %q, found %q", relPath, hi+1, origIdx+1, dl.text, origLines[origIdx])
+					return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d context mismatch at line %d: expected %q, found %q", relPath, hi+1, origIdx+1, dl.text, origLines[origIdx])
 				}
 				out = append(out, origLines[origIdx])
 				origIdx++
@@ -367,10 +367,10 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 				newEmitted++
 			case diffDelete:
 				if origIdx >= len(origLines) {
-					return nil, 0, 0, fmt.Errorf("%s: hunk %d delete mismatch at line %d (reached EOF)", relPath, hi+1, origIdx+1)
+					return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d delete mismatch at line %d (reached EOF)", relPath, hi+1, origIdx+1)
 				}
 				if origLines[origIdx] != dl.text {
-					return nil, 0, 0, fmt.Errorf("%s: hunk %d delete mismatch at line %d: expected %q, found %q", relPath, hi+1, origIdx+1, dl.text, origLines[origIdx])
+					return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d delete mismatch at line %d: expected %q, found %q", relPath, hi+1, origIdx+1, dl.text, origLines[origIdx])
 				}
 				origIdx++
 				oldMatched++
@@ -383,7 +383,7 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 		}
 
 		if oldMatched != h.oldCount || newEmitted != h.newCount {
-			return nil, 0, 0, fmt.Errorf("%s: hunk %d line count mismatch (header -%d +%d, body -%d +%d)", relPath, hi+1, h.oldCount, h.newCount, oldMatched, newEmitted)
+			return nil, 0, 0, newPatchParseErrorf("%s: hunk %d line count mismatch (header -%d +%d, body -%d +%d)", relPath, hi+1, h.oldCount, h.newCount, oldMatched, newEmitted)
 		}
 
 		// Track trailing newline state when hunk reaches the end of the original file or creates a new file.
@@ -417,21 +417,21 @@ func parseUnifiedDiff(patchText string) ([]filePatch, error) {
 	for i < len(rawLines) {
 		line := rawLines[i]
 		if strings.HasPrefix(line, "GIT binary patch") || (strings.HasPrefix(line, "Binary files ") && strings.HasSuffix(line, " differ")) {
-			return nil, errors.New("binary patches are not supported by apply_patch")
+			return nil, newPatchParseError("binary patches are not supported by apply_patch")
 		}
 		if strings.HasPrefix(line, "diff --git ") {
 			i++
 			for i < len(rawLines) && !strings.HasPrefix(rawLines[i], "--- ") && !strings.HasPrefix(rawLines[i], "diff --git ") {
 				if strings.HasPrefix(rawLines[i], "GIT binary patch") || (strings.HasPrefix(rawLines[i], "Binary files ") && strings.HasSuffix(rawLines[i], " differ")) {
-					return nil, errors.New("binary patches are not supported by apply_patch")
+					return nil, newPatchParseError("binary patches are not supported by apply_patch")
 				}
 				if strings.HasPrefix(rawLines[i], "rename from ") || strings.HasPrefix(rawLines[i], "rename to ") {
-					return nil, errors.New("git rename patches are not supported; use delete + create hunks instead")
+					return nil, newPatchParseError("git rename patches are not supported; use delete + create hunks instead")
 				}
 				i++
 			}
 			if i >= len(rawLines) || strings.HasPrefix(rawLines[i], "diff --git ") {
-				return nil, errors.New("patch contains file header without ---/+++ lines")
+				return nil, newPatchParseError("patch contains file header without ---/+++ lines")
 			}
 			continue
 		}
@@ -440,13 +440,13 @@ func parseUnifiedDiff(patchText string) ([]filePatch, error) {
 				i++
 				continue
 			}
-			return nil, fmt.Errorf("unexpected line %d in unified diff: %q", i+1, line)
+			return nil, newPatchParseErrorf("unexpected line %d in unified diff: %q", i+1, line)
 		}
 
 		oldHeader := parseDiffHeaderPath(strings.TrimPrefix(line, "--- "))
 		i++
 		if i >= len(rawLines) || !strings.HasPrefix(rawLines[i], "+++ ") {
-			return nil, fmt.Errorf("expected +++ header after --- %s", oldHeader)
+			return nil, newPatchParseErrorf("expected +++ header after --- %s", oldHeader)
 		}
 		newHeader := parseDiffHeaderPath(strings.TrimPrefix(rawLines[i], "+++ "))
 		i++
@@ -481,7 +481,7 @@ func parseUnifiedDiff(patchText string) ([]filePatch, error) {
 				i++
 				continue
 			}
-			return nil, fmt.Errorf("%s: unexpected line %d: %q", relPath, i+1, cur)
+			return nil, newPatchParseErrorf("%s: unexpected line %d: %q", relPath, i+1, cur)
 		}
 
 		files = append(files, fp)
@@ -508,7 +508,7 @@ func classifyPatchPaths(oldHeader, newHeader string) (patchOp, string, error) {
 	isOldNull := oldHeader == "/dev/null"
 	isNewNull := newHeader == "/dev/null"
 	if isOldNull && isNewNull {
-		return "", "", errors.New("patch cannot have both --- /dev/null and +++ /dev/null")
+		return "", "", newPatchParseError("patch cannot have both --- /dev/null and +++ /dev/null")
 	}
 
 	stripPrefix := func(p, prefix string) string {
@@ -548,7 +548,7 @@ func classifyPatchPaths(oldHeader, newHeader string) (patchOp, string, error) {
 		return "", "", err
 	}
 	if oldRel != newRel {
-		return "", "", fmt.Errorf("mismatched paths in modify header (%q vs %q); use delete + create for renames", oldRel, newRel)
+		return "", "", newPatchParseErrorf("mismatched paths in modify header (%q vs %q); use delete + create for renames", oldRel, newRel)
 	}
 	return patchOpModify, newRel, nil
 }
@@ -559,7 +559,7 @@ func sanitizePatchRelPath(raw string) (string, error) {
 	// Windows ADS, and Unix-backslash invariants as SafeRoot/safefs.
 	segs, err := security.ParseSafeRelSegments(raw, true)
 	if err != nil {
-		return "", fmt.Errorf("patch target path %q rejected: %w", raw, err)
+		return "", newPatchPolicyError(fmt.Sprintf("patch target path %q rejected: %v", raw, err), err)
 	}
 	return strings.Join(segs, "/"), nil
 }
@@ -641,13 +641,13 @@ func parseHunk(lines []string, startIdx int) (diffHunk, int, error) {
 			newSeen++
 			lastKind = diffAdd
 		default:
-			return diffHunk{}, i, fmt.Errorf("invalid hunk line %d: %q", i+1, line)
+			return diffHunk{}, i, newPatchParseErrorf("invalid hunk line %d: %q", i+1, line)
 		}
 		i++
 	}
 
 	if oldSeen != oldCount || newSeen != newCount {
-		return diffHunk{}, i, fmt.Errorf("truncated hunk starting at line %d (expected -%d +%d, got -%d +%d)", startIdx+1, oldCount, newCount, oldSeen, newSeen)
+		return diffHunk{}, i, newPatchParseErrorf("truncated hunk starting at line %d (expected -%d +%d, got -%d +%d)", startIdx+1, oldCount, newCount, oldSeen, newSeen)
 	}
 	return h, i, nil
 }
@@ -655,17 +655,17 @@ func parseHunk(lines []string, startIdx int) (diffHunk, int, error) {
 func parseHunkHeader(header string) (int, int, int, int, error) {
 	// Format: @@ -oldStart[,oldCount] +newStart[,newCount] @@[ optional heading]
 	if !strings.HasPrefix(header, "@@ ") {
-		return 0, 0, 0, 0, fmt.Errorf("invalid hunk header %q", header)
+		return 0, 0, 0, 0, newPatchParseErrorf("invalid hunk header %q", header)
 	}
 	rest := strings.TrimPrefix(header, "@@ ")
 	endIdx := strings.Index(rest, " @@")
 	if endIdx < 0 {
-		return 0, 0, 0, 0, fmt.Errorf("unterminated hunk header %q", header)
+		return 0, 0, 0, 0, newPatchParseErrorf("unterminated hunk header %q", header)
 	}
 	spec := strings.TrimSpace(rest[:endIdx])
 	parts := strings.Fields(spec)
 	if len(parts) != 2 || !strings.HasPrefix(parts[0], "-") || !strings.HasPrefix(parts[1], "+") {
-		return 0, 0, 0, 0, fmt.Errorf("malformed hunk range %q", header)
+		return 0, 0, 0, 0, newPatchParseErrorf("malformed hunk range %q", header)
 	}
 	oldStart, oldCount, err := parseHunkRange(parts[0][1:])
 	if err != nil {
@@ -682,17 +682,17 @@ func parseHunkRange(r string) (int, int, error) {
 	if idx := strings.IndexByte(r, ','); idx >= 0 {
 		start, err := strconv.Atoi(r[:idx])
 		if err != nil || start < 0 {
-			return 0, 0, fmt.Errorf("invalid start %q", r[:idx])
+			return 0, 0, newPatchParseErrorf("invalid start %q", r[:idx])
 		}
 		count, err := strconv.Atoi(r[idx+1:])
 		if err != nil || count < 0 {
-			return 0, 0, fmt.Errorf("invalid count %q", r[idx+1:])
+			return 0, 0, newPatchParseErrorf("invalid count %q", r[idx+1:])
 		}
 		return start, count, nil
 	}
 	start, err := strconv.Atoi(r)
 	if err != nil || start < 0 {
-		return 0, 0, fmt.Errorf("invalid start %q", r)
+		return 0, 0, newPatchParseErrorf("invalid start %q", r)
 	}
 	return start, 1, nil
 }

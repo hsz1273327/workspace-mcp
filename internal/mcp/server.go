@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/preview"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
@@ -74,7 +75,7 @@ func registerWorkspaceTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 }
 
 func registerListWorkspacesTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer, readOnlyAnn *sdkmcp.ToolAnnotations) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "list_workspaces",
 		Description: "List allowed repositories along with their dot-free workspace alias (ws_...), canonical <host>/<owner>/<repo> name, and Git/DevContainer indicators. Prefer passing the dot-free alias to other tools to avoid MCP host URL filtering.",
 		Annotations: readOnlyAnn,
@@ -97,7 +98,7 @@ func registerListWorkspacesTool(srv *sdkmcp.Server, deps Dependencies, authz *se
 }
 
 func registerDevContainerControlTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "devcontainer_control",
 		Description: "Inspect status, start/warm up (up), rebuild (--remove-existing-container), or stop the Dev Container for a repository (accepts dot-free workspace alias ws_... or canonical path). Set background=true for up or rebuild when pulling/building large images, then track progress with bg_task(action=wait).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DevContainerControlInput) (*sdkmcp.CallToolResult, any, error) {
@@ -132,7 +133,7 @@ func registerDevContainerControlTool(srv *sdkmcp.Server, deps Dependencies, auth
 }
 
 func registerListDirTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer, readOnlyAnn *sdkmcp.ToolAnnotations) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "list_dir",
 		Description: "Read-only directory listing for a repository or subdirectory (accepts dot-free workspace alias ws_... or canonical path). Use this instead of run_bash(ls) to inspect directory structure.",
 		Annotations: readOnlyAnn,
@@ -150,7 +151,7 @@ func registerListDirTool(srv *sdkmcp.Server, deps Dependencies, authz *security.
 }
 
 func registerReadFileTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer, readOnlyAnn *sdkmcp.ToolAnnotations) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "read_file",
 		Description: "Read a bounded range of lines from a file inside a repository (accepts dot-free workspace alias ws_.../file or canonical path).",
 		Annotations: readOnlyAnn,
@@ -168,7 +169,7 @@ func registerReadFileTool(srv *sdkmcp.Server, deps Dependencies, authz *security
 }
 
 func registerApplyPatchTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "apply_patch",
 		Description: "Atomically apply a standard Unified Diff patch (single- or multi-file create, modify, delete) in-process inside a repository (accepts dot-free workspace alias ws_... or canonical path). Validates all hunks and exact context lines in memory before writing; refuses symlinks, path traversal, and .git/ metadata edits. Set dry_run=true to preview changes without writing.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ApplyPatchInput) (*sdkmcp.CallToolResult, any, error) {
@@ -194,7 +195,7 @@ func registerApplyPatchTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 }
 
 func registerReadMediaTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer, readOnlyAnn *sdkmcp.ToolAnnotations) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "read_media",
 		Description: "Read a raster image (PNG, JPEG, WebP, GIF) or audio file (WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM), up to 5 MiB, from either a workspace path ('path') or a DevContainer-internal path ('work_dir' + 'container_path', e.g. /tmp/shot.png). Automatically detects image vs audio from magic bytes and returns native MCP ImageContent or AudioContent.",
 		Annotations: readOnlyAnn,
@@ -202,7 +203,7 @@ func registerReadMediaTool(srv *sdkmcp.Server, deps Dependencies, authz *securit
 		wsPath := strings.TrimSpace(in.Path)
 		containerPath := strings.TrimSpace(in.ContainerPath)
 		if (wsPath == "" && containerPath == "") || (wsPath != "" && containerPath != "") {
-			return nil, nil, errors.New("provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
+			return nil, nil, errcode.New(errcode.InvalidParams, "provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
 		}
 
 		var (
@@ -223,7 +224,7 @@ func registerReadMediaTool(srv *sdkmcp.Server, deps Dependencies, authz *securit
 				return nil, nil, err
 			}
 			if strings.TrimSpace(in.WorkDir) == "" {
-				return nil, nil, errors.New("work_dir is required when container_path is provided")
+				return nil, nil, errcode.New(errcode.InvalidParams, "work_dir is required when container_path is provided")
 			}
 			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 				return nil, nil, err
@@ -327,7 +328,7 @@ func registerSharedAssetsTool(srv *sdkmcp.Server, deps Dependencies, authz *secu
 	}
 	assetsDesc := fmt.Sprintf("Manage the shared assets space (enabled actions: %s). Use action=list to browse the read-only inbox (and virtual outbox/ prefix when enabled), action=import to copy a file into a repository, action=export to copy a repo file into the shared outbox (requires allow_shared_space_write), and action=sync (target=inbox|outbox) to trigger or poll external sidecar synchronization.", strings.Join(enabledActions, ", "))
 
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "shared_assets",
 		Description: assetsDesc,
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in SharedAssetsInput) (*sdkmcp.CallToolResult, any, error) {
@@ -379,7 +380,7 @@ func registerSharedAssetsTool(srv *sdkmcp.Server, deps Dependencies, authz *secu
 		case "sync":
 			return handleSharedAssetsSync(ctx, authz, in, hasInboxSync, inboxSyncOpts, hasOutboxSync, outboxSyncOpts)
 		default:
-			return nil, nil, fmt.Errorf("invalid shared_assets action %q (must be list, import, export, or sync)", in.Action)
+			return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("invalid shared_assets action %q (must be list, import, export, or sync)", in.Action))
 		}
 	})
 }
@@ -419,7 +420,7 @@ func handleSharedAssetsSync(ctx context.Context, authz *security.ClientAuthorize
 		}
 		return jsonToolResult(res)
 	default:
-		return nil, nil, fmt.Errorf("invalid shared_assets sync target %q (must be inbox or outbox)", in.Target)
+		return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("invalid shared_assets sync target %q (must be inbox or outbox)", in.Target))
 	}
 }
 
@@ -427,7 +428,7 @@ func readPreviewArtifact(ctx context.Context, deps Dependencies, authz *security
 	wsPath := strings.TrimSpace(rawPath)
 	containerPath := strings.TrimSpace(rawContainerPath)
 	if (wsPath == "" && containerPath == "") || (wsPath != "" && containerPath != "") {
-		return "", nil, "", errors.New("provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
+		return "", nil, "", errcode.New(errcode.InvalidParams, "provide exactly one of 'path' (workspace file) or 'container_path' (DevContainer file with 'work_dir')")
 	}
 	var (
 		filename string
@@ -447,7 +448,7 @@ func readPreviewArtifact(ctx context.Context, deps Dependencies, authz *security
 		source = "workspace"
 	} else {
 		if strings.TrimSpace(rawWorkDir) == "" {
-			return "", nil, "", errors.New("work_dir is required when container_path is provided")
+			return "", nil, "", errcode.New(errcode.InvalidParams, "work_dir is required when container_path is provided")
 		}
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, rawWorkDir); err != nil {
 			return "", nil, "", err
@@ -473,7 +474,7 @@ func registerCreatePreviewLinkTool(srv *sdkmcp.Server, deps Dependencies, authz 
 		return
 	}
 	previewSvc := deps.Preview
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "create_preview_link",
 		Description: "Generate a short-lived HMAC-signed HTTPS preview/download URL for a single evaluation artifact ('path' or 'work_dir'+'container_path') or a zero-CDN side-by-side comparison gallery ('items', up to 20 images/audio/video/PDF/text artifacts) without polluting Git or the shared assets space.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CreatePreviewLinkInput) (*sdkmcp.CallToolResult, any, error) {
@@ -492,10 +493,10 @@ func registerCreatePreviewLinkTool(srv *sdkmcp.Server, deps Dependencies, authz 
 
 		if len(in.Items) > 0 {
 			if strings.TrimSpace(in.Path) != "" || strings.TrimSpace(in.ContainerPath) != "" {
-				return nil, nil, errors.New("items is mutually exclusive with top-level path and container_path")
+				return nil, nil, errcode.New(errcode.InvalidParams, "items is mutually exclusive with top-level path and container_path")
 			}
 			if len(in.Items) > preview.MaxGalleryItems {
-				return nil, nil, fmt.Errorf("items has %d entries, exceeding maximum of %d", len(in.Items), preview.MaxGalleryItems)
+				return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("items has %d entries, exceeding maximum of %d", len(in.Items), preview.MaxGalleryItems))
 			}
 			galleryInputs := make([]preview.GalleryItemInput, 0, len(in.Items))
 			maxTotalBytes := previewSvc.MaxGalleryTotalBytes()
@@ -507,7 +508,7 @@ func registerCreatePreviewLinkTool(srv *sdkmcp.Server, deps Dependencies, authz 
 				}
 				totalBytes += int64(len(data))
 				if totalBytes > maxTotalBytes {
-					return nil, nil, fmt.Errorf("gallery total size %d exceeds maximum allowed %d bytes", totalBytes, maxTotalBytes)
+					return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("gallery total size %d exceeds maximum allowed %d bytes", totalBytes, maxTotalBytes))
 				}
 				galleryInputs = append(galleryInputs, preview.GalleryItemInput{
 					Filename: fname,
@@ -536,7 +537,7 @@ func registerCreatePreviewLinkTool(srv *sdkmcp.Server, deps Dependencies, authz 
 }
 
 func registerSearchCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer, readOnlyAnn *sdkmcp.ToolAnnotations) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "search_code",
 		Description: "Search text files in a repository directory using a regular expression pattern (accepts dot-free workspace alias ws_... or canonical path).",
 		Annotations: readOnlyAnn,

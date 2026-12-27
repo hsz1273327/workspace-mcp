@@ -1,6 +1,7 @@
 package safefs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -61,6 +62,13 @@ func HasGitMetadataSegment(rel string) bool {
 	return false
 }
 
+var (
+	// ErrPathPolicyBlocked tags path rejections enforced by security policy (such as .git metadata access).
+	ErrPathPolicyBlocked = errors.New("path policy blocked")
+	// ErrPathInvalidInput tags malformed or unsupported relative path inputs.
+	ErrPathInvalidInput = errors.New("path invalid input")
+)
+
 // ParseSafeRelSegments validates a relative path and returns its normalized segments.
 func ParseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
 	return ParseSafeRelSegmentsForOS(rel, denyGit, runtime.GOOS)
@@ -69,24 +77,24 @@ func ParseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
 // ParseSafeRelSegmentsForOS validates a relative path using target OS rules.
 func ParseSafeRelSegmentsForOS(rel string, denyGit bool, goos string) ([]string, error) {
 	if rel == "" {
-		return nil, fmt.Errorf("safefs: path must not be empty")
+		return nil, fmt.Errorf("%w: safefs: path must not be empty", ErrPathInvalidInput)
 	}
 	for _, r := range rel {
 		if r < 0x20 || r == 0x7f {
-			return nil, fmt.Errorf("safefs: path contains control character")
+			return nil, fmt.Errorf("%w: safefs: path contains control character", ErrPathInvalidInput)
 		}
 	}
 	if denyGit && HasGitMetadataSegment(rel) {
-		return nil, fmt.Errorf("safefs: access to .git metadata is denied")
+		return nil, fmt.Errorf("%w: safefs: access to .git metadata is denied", ErrPathPolicyBlocked)
 	}
 	if goos != "windows" && strings.ContainsRune(rel, '\\') {
-		return nil, fmt.Errorf("safefs: backslash is not permitted in relative path %q", rel)
+		return nil, fmt.Errorf("%w: safefs: backslash is not permitted in relative path %q", ErrPathInvalidInput, rel)
 	}
 	if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") {
-		return nil, fmt.Errorf("safefs: path %q must be relative", rel)
+		return nil, fmt.Errorf("%w: safefs: path %q must be relative", ErrPathInvalidInput, rel)
 	}
 	if len(rel) >= 2 && isASCIIAlpha(rel[0]) && rel[1] == ':' {
-		return nil, fmt.Errorf("safefs: path %q must not include drive prefix", rel)
+		return nil, fmt.Errorf("%w: safefs: path %q must not include drive prefix", ErrPathInvalidInput, rel)
 	}
 	var segs []string
 	if goos == "windows" {
@@ -96,17 +104,17 @@ func ParseSafeRelSegmentsForOS(rel string, denyGit bool, goos string) ([]string,
 	}
 	for _, seg := range segs {
 		if seg == "" || seg == "." || seg == ".." {
-			return nil, fmt.Errorf("safefs: invalid path segment %q in %q", seg, rel)
+			return nil, fmt.Errorf("%w: safefs: invalid path segment %q in %q", ErrPathInvalidInput, seg, rel)
 		}
 		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
-			return nil, fmt.Errorf("safefs: ambiguous trailing dot or space in segment %q", seg)
+			return nil, fmt.Errorf("%w: safefs: ambiguous trailing dot or space in segment %q", ErrPathInvalidInput, seg)
 		}
 		if goos == "windows" {
 			if strings.ContainsRune(seg, ':') {
-				return nil, fmt.Errorf("safefs: colon is not permitted in Windows path segment %q", seg)
+				return nil, fmt.Errorf("%w: safefs: colon is not permitted in Windows path segment %q", ErrPathInvalidInput, seg)
 			}
 			if isWindowsReservedDeviceName(seg) {
-				return nil, fmt.Errorf("safefs: reserved Windows device name in path segment %q", seg)
+				return nil, fmt.Errorf("%w: safefs: reserved Windows device name in path segment %q", ErrPathInvalidInput, seg)
 			}
 		}
 	}

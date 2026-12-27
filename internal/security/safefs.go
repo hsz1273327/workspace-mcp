@@ -110,14 +110,30 @@ func ReadRegularFileBounded(filePath string, maxBytes int64) ([]byte, error) {
 // normalized path segments, rejecting control characters, absolute/drive paths,
 // traversal segments, trailing Windows dot/space ambiguities, Windows ADS colons,
 // backslashes on Unix, and (when denyGit is true) any .git metadata segment.
+func mapSafeFSError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, safefs.ErrPathPolicyBlocked) {
+		return fmt.Errorf("%w: %w", ErrPathPolicyBlocked, err)
+	}
+	if errors.Is(err, safefs.ErrPathInvalidInput) {
+		return fmt.Errorf("%w: %w", ErrPathInvalidInput, err)
+	}
+	return err
+}
+
 func ParseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
-	return safefs.ParseSafeRelSegments(rel, denyGit)
+	segs, err := safefs.ParseSafeRelSegments(rel, denyGit)
+	return segs, mapSafeFSError(err)
 }
 
 func parseSafeRelSegments(rel string, denyGit bool) ([]string, error) {
-	return safefs.ParseSafeRelSegments(rel, denyGit)
+	segs, err := safefs.ParseSafeRelSegments(rel, denyGit)
+	return segs, mapSafeFSError(err)
 }
 
 func parseSafeRelSegmentsForOS(rel string, denyGit bool, goos string) ([]string, error) {
-	return safefs.ParseSafeRelSegmentsForOS(rel, denyGit, goos)
+	segs, err := safefs.ParseSafeRelSegmentsForOS(rel, denyGit, goos)
+	return segs, mapSafeFSError(err)
 }
