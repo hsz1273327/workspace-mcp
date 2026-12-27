@@ -2,12 +2,10 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"regexp/syntax"
-	"strings"
 	"syscall"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -43,41 +41,12 @@ const (
 // CallToolResult text are NEVER parsed or substring-matched, mathematically
 // preventing both payload leakage and caller-controlled spoofing via quotes,
 // backticks, unquoted PathError paths, or subprocess/HTTP output.
-func classifyAndSummarizeAuditError(_, status string, res sdkmcp.Result, err error) (string, string) {
-	code := extractAuditErrorCode(res, err)
-	return classifyAuditError(status, code, err)
-}
-
-func extractAuditErrorCode(res sdkmcp.Result, err error) errcode.Code {
+func classifyAndSummarizeAuditError(_, status string, _ sdkmcp.Result, err error) (string, string) {
+	var code errcode.Code
 	if err != nil {
-		code, _ := errcode.CodeOf(err)
-		return code
+		code, _ = errcode.CodeOf(err)
 	}
-	callRes, ok := res.(*sdkmcp.CallToolResult)
-	if !ok || callRes == nil {
-		return ""
-	}
-	for _, c := range callRes.Content {
-		tc, ok := c.(*sdkmcp.TextContent)
-		if !ok || tc == nil {
-			continue
-		}
-		text := strings.TrimSpace(tc.Text)
-		if !strings.HasPrefix(text, "{") {
-			continue
-		}
-		//Why: Sideload/custom API errors return a JSON envelope with "error_code".
-		// Only the structured code field is read; raw "error"/"message" text is ignored.
-		var env struct {
-			ErrorCode string `json:"error_code"`
-		}
-		if json.Unmarshal([]byte(text), &env) == nil {
-			if code := errcode.Code(strings.TrimSpace(env.ErrorCode)); code != "" {
-				return code
-			}
-		}
-	}
-	return ""
+	return classifyAuditError(status, code, err)
 }
 
 func classifyAuditError(status string, code errcode.Code, err error) (string, string) {

@@ -224,7 +224,7 @@ func registerReadMediaTool(srv *sdkmcp.Server, deps Dependencies, authz *securit
 				return nil, nil, err
 			}
 			if strings.TrimSpace(in.WorkDir) == "" {
-				return nil, nil, errors.New("work_dir is required when container_path is provided")
+				return nil, nil, errcode.New(errcode.InvalidParams, "work_dir is required when container_path is provided")
 			}
 			if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 				return nil, nil, err
@@ -380,7 +380,7 @@ func registerSharedAssetsTool(srv *sdkmcp.Server, deps Dependencies, authz *secu
 		case "sync":
 			return handleSharedAssetsSync(ctx, authz, in, hasInboxSync, inboxSyncOpts, hasOutboxSync, outboxSyncOpts)
 		default:
-			return nil, nil, fmt.Errorf("invalid shared_assets action %q (must be list, import, export, or sync)", in.Action)
+			return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("invalid shared_assets action %q (must be list, import, export, or sync)", in.Action))
 		}
 	})
 }
@@ -420,7 +420,7 @@ func handleSharedAssetsSync(ctx context.Context, authz *security.ClientAuthorize
 		}
 		return jsonToolResult(res)
 	default:
-		return nil, nil, fmt.Errorf("invalid shared_assets sync target %q (must be inbox or outbox)", in.Target)
+		return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("invalid shared_assets sync target %q (must be inbox or outbox)", in.Target))
 	}
 }
 
@@ -448,7 +448,7 @@ func readPreviewArtifact(ctx context.Context, deps Dependencies, authz *security
 		source = "workspace"
 	} else {
 		if strings.TrimSpace(rawWorkDir) == "" {
-			return "", nil, "", errors.New("work_dir is required when container_path is provided")
+			return "", nil, "", errcode.New(errcode.InvalidParams, "work_dir is required when container_path is provided")
 		}
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, rawWorkDir); err != nil {
 			return "", nil, "", err
@@ -493,10 +493,10 @@ func registerCreatePreviewLinkTool(srv *sdkmcp.Server, deps Dependencies, authz 
 
 		if len(in.Items) > 0 {
 			if strings.TrimSpace(in.Path) != "" || strings.TrimSpace(in.ContainerPath) != "" {
-				return nil, nil, errors.New("items is mutually exclusive with top-level path and container_path")
+				return nil, nil, errcode.New(errcode.InvalidParams, "items is mutually exclusive with top-level path and container_path")
 			}
 			if len(in.Items) > preview.MaxGalleryItems {
-				return nil, nil, fmt.Errorf("items has %d entries, exceeding maximum of %d", len(in.Items), preview.MaxGalleryItems)
+				return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("items has %d entries, exceeding maximum of %d", len(in.Items), preview.MaxGalleryItems))
 			}
 			galleryInputs := make([]preview.GalleryItemInput, 0, len(in.Items))
 			maxTotalBytes := previewSvc.MaxGalleryTotalBytes()
@@ -508,7 +508,7 @@ func registerCreatePreviewLinkTool(srv *sdkmcp.Server, deps Dependencies, authz 
 				}
 				totalBytes += int64(len(data))
 				if totalBytes > maxTotalBytes {
-					return nil, nil, fmt.Errorf("gallery total size %d exceeds maximum allowed %d bytes", totalBytes, maxTotalBytes)
+					return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("gallery total size %d exceeds maximum allowed %d bytes", totalBytes, maxTotalBytes))
 				}
 				galleryInputs = append(galleryInputs, preview.GalleryItemInput{
 					Filename: fname,

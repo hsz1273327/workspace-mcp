@@ -20,6 +20,7 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/sideload/customapi"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
 
@@ -200,15 +201,15 @@ func TestClassifyAndSummarizeAuditError(t *testing.T) {
 			wantSummary: "invalid tool parameters",
 		},
 		{
-			name:     "custom_api_json_envelope_error_code_field",
+			name:     "unstructured_json_error_code_in_call_result_fails_closed",
 			toolName: "custom_search",
 			status:   auditStatusError,
 			res: &sdkmcp.CallToolResult{
 				IsError: true,
 				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `{"error_code":"upstream_unreachable","error":"dial tcp 10.0.0.1:443: connection refused"}`}},
 			},
-			wantKind:    auditErrorUpstream,
-			wantSummary: "errcode:upstream_unreachable",
+			wantKind:    auditErrorInternal,
+			wantSummary: "tool execution failed",
 		},
 		{
 			name:     "unstructured_json_message_without_error_code_fails_closed",
@@ -527,5 +528,72 @@ func TestAuditMiddlewareErrorAndDeniedPaths(t *testing.T) {
 				t.Fatalf("forbidden payload %q leaked in audit log: %s", tc.forbidSub, buf.String())
 			}
 		})
+	}
+}
+
+func TestCustomAPIToolHandlerRecordsTypedErrorDirectly(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	cfg := config.Default()
+	mw := auditReceivingMiddleware(logger, nil, nil, cfg)
+
+	mod := &customAPISideloadModule{}
+	meta := customapi.ToolMeta{
+		Name:        "inventory_api",
+		AllReadOnly: true,
+		Endpoints:   []customapi.EndpointMeta{{Name: "get_item", Method: "GET", Path: "/items/{id}"}},
+	}
+	toolHandler := mod.makeToolHandler(meta)
+	wrapped := mw(func(ctx context.Context, _ string, req sdkmcp.Request) (sdkmcp.Result, error) {
+		r, ok := req.(*sdkmcp.ServerRequest[*sdkmcp.CallToolParamsRaw])
+		if !ok {
+			return nil, errors.New("unexpected request type")
+		}
+		return toolHandler(ctx, &sdkmcp.CallToolRequest{
+			Params: &sdkmcp.CallToolParamsRaw{
+				Name:      r.Params.Name,
+				Arguments: r.Params.Arguments,
+			},
+		})
+	})
+
+	ctx := security.WithOAuthClientID(context.Background(), "client-custom-api")
+	req := &sdkmcp.ServerRequest[*sdkmcp.CallToolParamsRaw]{
+		Params: &sdkmcp.CallToolParamsRaw{
+			Name:      "inventory_api",
+			Arguments: json.RawMessage(`{"unknown_field": true}`),
+		},
+	}
+	_, _ = wrapped(ctx, "tools/call", req)
+
+	var rec map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+		t.Fatalf("unmarshal audit log: %v (raw=%q)", err, buf.String())
+	}
+	if rec["status"] != auditStatusError {
+		t.Fatalf("status = %v, want %q", rec["status"], auditStatusError)
+	}
+	if rec["error_kind"] != auditErrorInvalidInput {
+		t.Fatalf("error_kind = %v, want %q", rec["error_kind"], auditErrorInvalidInput)
+	}
+	if rec["error_summary"] != "errcode:invalid_params" {
+		t.Fatalf("error_summary = %v, want %q", rec["error_summary"], "errcode:invalid_params")
+	}
+	if strings.Contains(buf.String(), "unknown_field") {
+		t.Fatalf("caller field name leaked in audit log: %s", buf.String())
+	}
+}
+
+func TestProducerSideTaggingCoversValidationErrors(t *testing.T) {
+	if _, err := parseOptionalTimeoutSec("timeout_sec", -1); err == nil {
+		t.Fatal("expected negative timeout error")
+	} else if kind, summary := classifyAndSummarizeAuditError("run_bash", auditStatusError, nil, err); kind != auditErrorInvalidInput || summary != "errcode:invalid_params" {
+		t.Fatalf("parseOptionalTimeoutSec = (%q, %q), want (invalid_input, errcode:invalid_params)", kind, summary)
+	}
+
+	if _, _, err := workspace.ValidateMediaBytes("sample.txt", []byte("not-a-media-file")); err == nil {
+		t.Fatal("expected unsupported media error")
+	} else if kind, summary := classifyAndSummarizeAuditError("read_media", auditStatusError, nil, err); kind != auditErrorInvalidInput || summary != "errcode:invalid_params" {
+		t.Fatalf("ValidateMediaBytes = (%q, %q), want (invalid_input, errcode:invalid_params)", kind, summary)
 	}
 }

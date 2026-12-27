@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -143,7 +144,7 @@ func ValidateMediaBytes(label string, data []byte) (string, string, error) {
 		return "", "", fmt.Errorf("media file %q is empty", label)
 	}
 	if int64(len(data)) > MaxReadMediaBytes {
-		return "", "", fmt.Errorf("media file %q exceeds maximum readable size of %d bytes", label, MaxReadMediaBytes)
+		return "", "", errcode.New(errcode.InvalidParams, fmt.Sprintf("media file %q exceeds maximum readable size of %d bytes", label, MaxReadMediaBytes))
 	}
 	mimeType := http.DetectContentType(data)
 	switch mimeType {
@@ -153,7 +154,7 @@ func ValidateMediaBytes(label string, data []byte) (string, string, error) {
 	if audioMIME := detectAudioMIME(data); audioMIME != "" {
 		return "audio", audioMIME, nil
 	}
-	return "", "", fmt.Errorf("file %q has unsupported media type %q (supported images: PNG, JPEG, WebP, GIF; supported audio: WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM)", label, mimeType)
+	return "", "", errcode.New(errcode.InvalidParams, fmt.Sprintf("file %q has unsupported media type %q (supported images: PNG, JPEG, WebP, GIF; supported audio: WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM)", label, mimeType))
 }
 
 // ReadMedia reads a bounded raster image or audio file (up to 5 MiB) inside the
@@ -170,13 +171,13 @@ func (s *Service) ReadMedia(target string) (*ReadMediaResult, error) {
 		return nil, fmt.Errorf("stat media %q: %w", target, err)
 	}
 	if !stat.Mode().IsRegular() {
-		return nil, fmt.Errorf("path %q is not a regular file", target)
+		return nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("path %q is not a regular file", target))
 	}
 	if stat.Size() == 0 {
-		return nil, fmt.Errorf("media file %q is empty", target)
+		return nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("media file %q is empty", target))
 	}
 	if stat.Size() > MaxReadMediaBytes {
-		return nil, fmt.Errorf("media file %q exceeds maximum readable size of %d bytes", target, MaxReadMediaBytes)
+		return nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("media file %q exceeds maximum readable size of %d bytes", target, MaxReadMediaBytes))
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, MaxReadMediaBytes+1))
@@ -224,7 +225,7 @@ func (s *Service) ReadAudio(target string) (*ReadAudioResult, error) {
 		return nil, fmt.Errorf("stat audio %q: %w", target, err)
 	}
 	if !stat.Mode().IsRegular() {
-		return nil, fmt.Errorf("path %q is not a regular file", target)
+		return nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("path %q is not a regular file", target))
 	}
 	if stat.Size() == 0 {
 		return nil, fmt.Errorf("audio file %q is empty", target)

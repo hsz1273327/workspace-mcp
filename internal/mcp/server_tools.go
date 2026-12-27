@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -21,10 +22,10 @@ const maxMCPTimeoutSeconds = int64(math.MaxInt64 / time.Second)
 // to time.Duration, rejecting negative values and int64 nanosecond-overflow inputs.
 func parseOptionalTimeoutSec(field string, sec int) (time.Duration, error) {
 	if sec < 0 {
-		return 0, fmt.Errorf("%s must be >= 0 (got %d)", field, sec)
+		return 0, errcode.New(errcode.InvalidParams, fmt.Sprintf("%s must be >= 0 (got %d)", field, sec))
 	}
 	if int64(sec) > maxMCPTimeoutSeconds {
-		return 0, fmt.Errorf("%s exceeds maximum supported duration (%d seconds)", field, maxMCPTimeoutSeconds)
+		return 0, errcode.New(errcode.InvalidParams, fmt.Sprintf("%s exceeds maximum supported duration (%d seconds)", field, maxMCPTimeoutSeconds))
 	}
 	return time.Duration(sec) * time.Second, nil
 }
@@ -62,7 +63,7 @@ func registerGitWorkflowTool(srv *sdkmcp.Server, deps Dependencies, authz *secur
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in GitWorkflowInput) (*sdkmcp.CallToolResult, any, error) {
 		action := strings.ToLower(strings.TrimSpace(in.Action))
 		if action == "" {
-			return nil, nil, errors.New("git_workflow requires non-empty action")
+			return nil, nil, errcode.New(errcode.InvalidParams, "git_workflow requires non-empty action")
 		}
 		if !task.IsGitWorkflowReadOnlyAction(action) {
 			if err := authorizeWriteAction(ctx, authz, "git_workflow(action="+action+")"); err != nil {
@@ -72,7 +73,7 @@ func registerGitWorkflowTool(srv *sdkmcp.Server, deps Dependencies, authz *secur
 		//Why: Enforce fail-closed background validation across all git_workflow branches
 		// (including action=status, which bypasses RunGitWorkflow) so unsupported actions never silently run sync.
 		if in.Background && action != "clone" && action != "fetch" && action != "pull" && action != "push" {
-			return nil, nil, fmt.Errorf("git_workflow background=true is only supported for clone, fetch, pull, and push (got %q)", action)
+			return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("git_workflow background=true is only supported for clone, fetch, pull, and push (got %q)", action))
 		}
 		switch action {
 		case "status":
@@ -333,7 +334,7 @@ func registerBGTaskTool(srv *sdkmcp.Server, deps Dependencies, authz *security.C
 			}
 			return jsonToolResult(res)
 		default:
-			return nil, nil, fmt.Errorf("invalid bg_task action %q (must be list, wait, read_log, or kill)", in.Action)
+			return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("invalid bg_task action %q (must be list, wait, read_log, or kill)", in.Action))
 		}
 	})
 }
@@ -468,7 +469,7 @@ func registerRuntimeOpsTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			}
 			return jsonToolResult(res)
 		default:
-			return nil, nil, fmt.Errorf("invalid runtime_ops action %q (must be diagnostics or gc)", in.Action)
+			return nil, nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("invalid runtime_ops action %q (must be diagnostics or gc)", in.Action))
 		}
 	})
 }

@@ -225,7 +225,7 @@ func (s *Service) createWithDeadline(ctx context.Context, filename string, data 
 		return CreateResult{}, errcode.New(errcode.InvalidParams, "preview file is empty")
 	}
 	if int64(len(data)) > s.maxFileBytes {
-		return CreateResult{}, fmt.Errorf("preview file size %d exceeds maximum allowed %d bytes", len(data), s.maxFileBytes)
+		return CreateResult{}, errcode.New(errcode.InvalidParams, fmt.Sprintf("preview file size %d exceeds maximum allowed %d bytes", len(data), s.maxFileBytes))
 	}
 
 	remaining := expiresAt.Sub(s.nowFn().UTC())

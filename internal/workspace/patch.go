@@ -216,7 +216,7 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 	switch fp.op {
 	case patchOpCreate:
 		if _, err := root.Lstat(fp.relPath); err == nil {
-			return stagedFilePatch{}, fmt.Errorf("cannot create %q: file already exists", fp.relPath)
+			return stagedFilePatch{}, newPatchInvalidInputErrorf("cannot create %q: file already exists", fp.relPath)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return stagedFilePatch{}, fmt.Errorf("lstat %q: %w", fp.relPath, err)
 		}

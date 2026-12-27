@@ -154,18 +154,18 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	}
 	if opts.RegularOnly && !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, fmt.Errorf("safefs: %q is not a regular file", rel)
+		return nil, pathInvalidErrorf("safefs: %q is not a regular file", rel)
 	}
 	if denyHardlinks {
 		st, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || st.Nlink != 1 {
 			_ = f.Close()
-			return nil, fmt.Errorf("safefs: %q rejected due to hardlink link count", rel)
+			return nil, pathPolicyErrorf("safefs: %q rejected due to hardlink link count", rel)
 		}
 	}
 	if opts.DenyGitMetadata && isSameAsGitConfigFD(root.dirfd, info) {
 		_ = f.Close()
-		return nil, fmt.Errorf("safefs: %q resolves to .git/config metadata", rel)
+		return nil, pathPolicyErrorf("safefs: %q resolves to .git/config metadata", rel)
 	}
 	return f, nil
 }
