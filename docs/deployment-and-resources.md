@@ -41,7 +41,7 @@
 3. **按需拉起与空闲 Dev Container 回收**：首次调用带 `.devcontainer/devcontainer.json` 的仓库时按需执行 `devcontainer up`（同仓库单飞互斥防并发重复拉起）；默认 `runtime.devcontainer_idle_ttl` 为 `"2h"`（启用时最低允许 `"1h"`，设为 `"0s"` 可关闭）。存在运行中同步/后台任务的仓库自动豁免回收，命令结束与同仓库只读/轮询工具访问均会自动续期，彻底闲置超期后仅执行 `docker stop`（不删容器/缓存），下次调用秒级恢复。
 4. **容器内孤儿进程清理**：每次 `devcontainer exec` 自动注入 `WORKSPACE_MCP_EXEC_ID`，在超时或 `bg_task(action="kill")` 时自动清理容器内该次任务派生的残留子孙进程。
 5. **代码检索加速**：镜像与宿主机安装 `rg`（ripgrep）时，`search_code` 自动走流式 `rg` 加速路径并在达到 `max_results` 时提前结束进程；未安装时透明回退到内置 Go 遍历器。
-6. **子代理 / 审查 JSONL 日志精简落盘**：生产模式（`logging.level` 非 `"debug"`）下，`review_code` 与 `dispatch_subagent` 的后台任务日志在完成凭据脱敏后自动过滤高频流式增量碎片（`message_update` / `tool_execution_update` 等）并裁剪重复的历史全量快照（如 `agent_end`、`turn_end.toolResults` 与大体积工具输出），同时完整保留 `session_id`、最终审查结论与错误信息；如需排查原始事件流，将 `logging.level` 设为 `"debug"` 即可保留未过滤原始流。
+6. **子代理 / 审查 JSONL 日志精简落盘**：生产模式（`logging.level` 非 `"debug"`）下，`review_code` 与 `dispatch_subagent` 的后台任务日志在完成凭据脱敏后自动过滤高频流式增量碎片（`message_update` / `tool_execution_update` 等）并裁剪重复的历史全量快照（如 `agent_end`、`turn_end.toolResults` 与大体积工具输出），同时完整保留 `session_id`、最终审查结论与错误信息；单行缓冲上限为 `16 MiB`（大行处理完毕立即释放缓冲内存），极端超过 `16 MiB` 的异常单行触发 OOM 熔断并落盘极简截断存根；如需排查原始事件流，将 `logging.level` 设为 `"debug"` 即可保留未过滤原始流。
 
 ## 3. 部署模式选择
 

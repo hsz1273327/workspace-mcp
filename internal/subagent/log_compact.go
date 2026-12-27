@@ -11,10 +11,14 @@ import (
 )
 
 const (
-	// defaultMaxCompactLineBytes caps the per-line buffer inside StreamLogCompactor
-	// to match Engine.Run's 4 MiB capture ceiling while still decoding real multi-hundred-KB
-	// agent_end snapshots so the last assistant message can be preserved cleanly.
-	defaultMaxCompactLineBytes = 4 * 1024 * 1024
+	// defaultMaxCompactLineBytes caps the per-line buffer inside StreamLogCompactor.
+	// Why: 16 MiB comfortably covers real multi-MiB pi JSONL lines (large file writes,
+	// long tool_execution_end outputs, full agent_end snapshots) through the single
+	// structured CompactPiJSONLLine path without partial-JSON salvage heuristics;
+	// lines above maxRetainedCompactBufCap (64 KiB) release c.buf immediately after
+	// processing so steady-state memory stays near zero, while >16 MiB lines trip a
+	// simple OOM circuit breaker emitting a minimal stub.
+	defaultMaxCompactLineBytes = 16 * 1024 * 1024
 	// maxCompactedOutputLineBytes enforces a strict upper bound on every compacted
 	// JSONL line written to disk, staying strictly below internal/task's
 	// maxJSONLLineBytes (2 MiB) so live summary streaming never skips a compacted line.
@@ -28,8 +32,6 @@ const (
 	maxCompactUsageBytes           = 512
 	maxCompactUnknownEventBytes    = 4096
 	maxCompactNonJSONOverflowBytes = 4096
-	maxOverflowHeadBytes           = 64 * 1024
-	maxOverflowTailBytes           = 256 * 1024
 	overflowTypeProbeBytes         = 512
 	maxRetainedCompactBufCap       = 64 * 1024
 )
@@ -99,7 +101,6 @@ type StreamLogCompactor struct {
 	overflowJSON   bool
 	overflowType   string
 	overflowPrefix []byte
-	overflowTail   []byte
 }
 
 // NewStreamLogCompactor constructs a bounded-memory streaming line compactor.
@@ -177,7 +178,6 @@ func (c *StreamLogCompactor) Flush() error {
 func (c *StreamLogCompactor) releaseBuffersLocked() {
 	c.buf = nil
 	c.overflowPrefix = nil
-	c.overflowTail = nil
 }
 
 func (c *StreamLogCompactor) appendFragmentLocked(frag []byte) {
@@ -186,16 +186,6 @@ func (c *StreamLogCompactor) appendFragmentLocked(frag []byte) {
 	}
 	if c.overflowing {
 		c.overflowBytes += len(frag)
-		if c.overflowJSON && !isDroppablePiEventType(c.overflowType) {
-			if len(c.overflowPrefix) < maxOverflowHeadBytes {
-				need := maxOverflowHeadBytes - len(c.overflowPrefix)
-				if need > len(frag) {
-					need = len(frag)
-				}
-				c.overflowPrefix = append(c.overflowPrefix, frag[:need]...)
-			}
-			c.appendOverflowTailLocked(frag)
-		}
 		return
 	}
 
@@ -257,16 +247,10 @@ func (c *StreamLogCompactor) enterOverflowLocked(frag []byte) {
 	//Why: Enter bounded overflow drain mode instead of growing c.buf unboundedly
 	// so a malformed or adversarial multi-100-MiB line without '\n' cannot OOM the server.
 	origLen := len(c.buf) + len(frag)
-	bufTailStart := 0
-	if len(c.buf) > maxOverflowTailBytes {
-		bufTailStart = len(c.buf) - maxOverflowTailBytes
-	}
-	savedTail := append([]byte(nil), c.buf[bufTailStart:]...)
-
-	// Capture bounded head prefix (up to maxOverflowHeadBytes for JSON, 4 KiB for non-JSON).
-	headCap := maxOverflowHeadBytes
-	if len(c.buf) < headCap {
-		need := headCap - len(c.buf)
+	// Capture a small head prefix (up to 4 KiB) to classify JSON vs non-JSON,
+	// probe top-level "type", or preserve a bounded UTF-8 prefix for non-JSON stderr.
+	if len(c.buf) < maxCompactNonJSONOverflowBytes {
+		need := maxCompactNonJSONOverflowBytes - len(c.buf)
 		if need > len(frag) {
 			need = len(frag)
 		}
@@ -277,17 +261,8 @@ func (c *StreamLogCompactor) enterOverflowLocked(frag []byte) {
 	trimmedLeft := bytes.TrimLeft(c.buf, " \t\r")
 	c.overflowJSON = len(trimmedLeft) > 0 && trimmedLeft[0] == '{'
 	if c.overflowJSON {
-		headLen := len(c.buf)
-		if headLen > maxOverflowHeadBytes {
-			headLen = maxOverflowHeadBytes
-		}
-		c.overflowPrefix = append(c.overflowPrefix[:0], c.buf[:headLen]...)
 		c.overflowType = probeJSONEventType(trimmedLeft)
-		if !isDroppablePiEventType(c.overflowType) {
-			c.overflowTail = c.overflowTail[:0]
-			c.appendOverflowTailLocked(savedTail)
-			c.appendOverflowTailLocked(frag)
-		}
+		c.overflowPrefix = nil
 	} else {
 		prefix := c.buf
 		if len(prefix) > maxCompactNonJSONOverflowBytes {
@@ -296,24 +271,6 @@ func (c *StreamLogCompactor) enterOverflowLocked(frag []byte) {
 		c.overflowPrefix = append(c.overflowPrefix[:0], prefix...)
 	}
 	c.buf = nil
-}
-
-func (c *StreamLogCompactor) appendOverflowTailLocked(chunk []byte) {
-	if len(chunk) == 0 {
-		return
-	}
-	if len(chunk) >= maxOverflowTailBytes {
-		c.overflowTail = append(c.overflowTail[:0], chunk[len(chunk)-maxOverflowTailBytes:]...)
-		return
-	}
-	total := len(c.overflowTail) + len(chunk)
-	if total <= maxOverflowTailBytes {
-		c.overflowTail = append(c.overflowTail, chunk...)
-		return
-	}
-	drop := total - maxOverflowTailBytes
-	copy(c.overflowTail, c.overflowTail[drop:])
-	c.overflowTail = append(c.overflowTail[:len(c.overflowTail)-drop], chunk...)
 }
 
 func (c *StreamLogCompactor) resetLineStateLocked() {
@@ -329,7 +286,6 @@ func (c *StreamLogCompactor) resetLineStateLocked() {
 	c.overflowJSON = false
 	c.overflowType = ""
 	c.overflowPrefix = nil
-	c.overflowTail = nil
 }
 
 func (c *StreamLogCompactor) finishLineLocked() error {
@@ -342,7 +298,6 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 		isJSON := c.overflowJSON
 		evType := c.overflowType
 		head := c.overflowPrefix
-		tail := c.overflowTail
 		c.resetLineStateLocked()
 
 		if isJSON {
@@ -352,12 +307,9 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 			if evType == "" {
 				evType = "unknown"
 			}
-			//Why: Structurally recover top-level parser-visible fields from bounded
-			// head (64 KiB) or tail-array boundary (256 KiB) without heuristic substring
-			// scanning; fall back to a bounded stub when recovery is not unambiguous.
-			if recovered, ok := recoverOverflowPiEvent(evType, head, tail, origBytes); ok {
-				return c.emitBoundedLineLocked(recovered, evType, origBytes)
-			}
+			//Why: Lines exceeding the 16 MiB single-line ceiling trip the OOM circuit
+			// breaker directly with a minimal stub instead of fragile partial-JSON
+			// salvage; pi already emits preceding message_end events before agent_end.
 			stub, err := marshalCompactedStub(evType, origBytes)
 			if err != nil {
 				return nil
@@ -436,6 +388,83 @@ func marshalCompactJSON(v any) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+}
+
+func marshalCompactedStub(evType string, origBytes int) ([]byte, error) {
+	return marshalCompactJSON(struct {
+		Type          string `json:"type"`
+		Compacted     bool   `json:"compacted"`
+		Truncated     bool   `json:"truncated"`
+		OriginalBytes int    `json:"original_bytes"`
+	}{
+		Type:          evType,
+		Compacted:     true,
+		Truncated:     true,
+		OriginalBytes: origBytes,
+	})
+}
+
+// probeJSONEventType extracts the top-level `"type"` string field from a bounded
+// JSON object prefix while respecting brace depth and string literals.
+func probeJSONEventType(prefix []byte) string {
+	if len(prefix) > overflowTypeProbeBytes {
+		prefix = prefix[:overflowTypeProbeBytes]
+	}
+	trimmed := bytes.TrimLeft(prefix, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	depth := 0
+	for i := 0; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		case '"':
+			end := scanJSONStringEnd(trimmed, i)
+			if end < 0 {
+				return ""
+			}
+			if depth == 1 && bytes.Equal(trimmed[i:end+1], []byte(`"type"`)) {
+				rest := bytes.TrimLeft(trimmed[end+1:], " \t\r\n")
+				if len(rest) > 0 && rest[0] == ':' {
+					rest = bytes.TrimLeft(rest[1:], " \t\r\n")
+					if len(rest) > 0 && rest[0] == '"' {
+						valEnd := scanJSONStringEnd(rest, 0)
+						if valEnd < 0 {
+							return ""
+						}
+						var val string
+						if err := json.Unmarshal(rest[:valEnd+1], &val); err == nil {
+							return strings.TrimSpace(val)
+						}
+						return ""
+					}
+				}
+			}
+			i = end
+		}
+	}
+	return ""
+}
+
+func scanJSONStringEnd(b []byte, start int) int {
+	escaped := false
+	for i := start + 1; i < len(b); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if b[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if b[i] == '"' {
+			return i
+		}
+	}
+	return -1
 }
 
 // compactTruncateUTF8Bytes returns a valid UTF-8 string prefix of raw bounded to

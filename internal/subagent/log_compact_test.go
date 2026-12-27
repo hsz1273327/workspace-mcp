@@ -310,43 +310,6 @@ func TestStreamLogCompactor_EarlyDropsWithoutBufferingOrUnmarshaling(t *testing.
 	}
 }
 
-func TestStreamLogCompactor_OverflowRecoversFinalVerdictAndError(t *testing.T) {
-	var out bytes.Buffer
-	c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
-
-	// Oversized agent_end (>512 B limit) with final assistant Verdict at the tail.
-	oversizedAgentEnd := `{"type":"agent_end","messages":[{"role":"user","content":"` +
-		strings.Repeat("U", 2048) +
-		`"},{"role":"assistant","content":[{"type":"thinking","thinking":"` +
-		strings.Repeat("T", 2048) +
-		`"},{"type":"text","text":"- **Verdict**: ` + "`APPROVE`" + `\n\n- **Findings**\n\n  **Blocker**\n  - None"}],"stopReason":"stop"}]}` + "\n"
-
-	// Oversized message_end carrying an errorMessage at the tail.
-	oversizedErrMsg := `{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"` +
-		strings.Repeat("E", 2048) +
-		`"}],"stopReason":"error","errorMessage":"context window exceeded"}}` + "\n"
-
-	if _, err := c.Write([]byte(oversizedAgentEnd)); err != nil {
-		t.Fatalf("Write oversizedAgentEnd: %v", err)
-	}
-	if _, err := c.Write([]byte(oversizedErrMsg)); err != nil {
-		t.Fatalf("Write oversizedErrMsg: %v", err)
-	}
-	if err := c.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-
-	parsed := ParsePiJSONL(out.Bytes())
-	if !strings.Contains(parsed.FinalText, "**Verdict**: `APPROVE`") {
-		t.Fatalf("expected recovered Verdict from overflowed agent_end, got FinalText=%q\nraw:\n%s", parsed.FinalText, out.String())
-	}
-	if parsed.ErrorMessage != "context window exceeded" {
-		t.Fatalf("expected recovered errorMessage from overflowed message_end, got %q", parsed.ErrorMessage)
-	}
-	if verdict := ParseReviewVerdict(parsed.FinalText); verdict != "APPROVE" {
-		t.Fatalf("ParseReviewVerdict(%q) = %q, want APPROVE", parsed.FinalText, verdict)
-	}
-}
 
 func TestStreamLogCompactor_CRLFEmptyAssistantAndConcurrentWrites(t *testing.T) {
 	var out bytes.Buffer
@@ -393,50 +356,6 @@ func TestStreamLogCompactor_CRLFEmptyAssistantAndConcurrentWrites(t *testing.T) 
 	}
 }
 
-func TestStreamLogCompactor_OverflowDoesNotMisattributeToolResultsOrNonAssistant(t *testing.T) {
-	var out bytes.Buffer
-	c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
-
-	// 1. Overflowed turn_end where assistant has only thinking, followed by toolResults with "text".
-	overflowTurnEndNoText := `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"` +
-		strings.Repeat("T", 1024) +
-		`"}]},"toolResults":[{"role":"toolResult","content":[{"type":"text","text":"TOOL_OUTPUT_MUST_NOT_BECOME_FINAL_TEXT"}]}]}` + "\n"
-
-	// 2. Overflowed non-assistant message_end (role: toolResult).
-	overflowToolMsgEnd := `{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"` +
-		strings.Repeat("F", 1024) + ` TOOL_RESULT_END"}]}}` + "\n"
-
-	// 3. Overflowed turn_end where assistant DOES have text AND trailing toolResults also has text.
-	overflowTurnEndWithText := `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"` +
-		strings.Repeat("K", 1024) +
-		`"},{"type":"text","text":"ASSISTANT_REAL_TEXT"}],"stopReason":"toolUse"},"toolResults":[{"role":"toolResult","content":[{"type":"text","text":"TRAILING_TOOL_TEXT"}]}]}` + "\n"
-
-	for _, line := range []string{overflowTurnEndNoText, overflowToolMsgEnd} {
-		if _, err := c.Write([]byte(line)); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-	}
-	if err := c.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	parsedNoText := ParsePiJSONL(out.Bytes())
-	if parsedNoText.FinalText != "" {
-		t.Fatalf("expected empty FinalText for toolResult-only overflowed events, got %q\nraw:\n%s", parsedNoText.FinalText, out.String())
-	}
-
-	var out2 bytes.Buffer
-	c2 := newStreamLogCompactorWithLimit(&out2, CompactPiJSONLLine, 512)
-	if _, err := c2.Write([]byte(overflowTurnEndWithText)); err != nil {
-		t.Fatalf("Write overflowTurnEndWithText: %v", err)
-	}
-	if err := c2.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	parsedWithText := ParsePiJSONL(out2.Bytes())
-	if parsedWithText.FinalText != "ASSISTANT_REAL_TEXT" {
-		t.Fatalf("expected ASSISTANT_REAL_TEXT (not trailing toolResults), got %q\nraw:\n%s", parsedWithText.FinalText, out2.String())
-	}
-}
 
 func TestStreamLogCompactor_ReleasesBufferCapacityOnFlush(t *testing.T) {
 	var out bytes.Buffer
@@ -454,150 +373,13 @@ func TestStreamLogCompactor_ReleasesBufferCapacityOnFlush(t *testing.T) {
 	if err := c.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	if cap(c.buf) != 0 || cap(c.overflowTail) != 0 || cap(c.overflowPrefix) != 0 {
-		t.Fatalf("expected buffer capacities released after Flush, got buf=%d tail=%d prefix=%d",
-			cap(c.buf), cap(c.overflowTail), cap(c.overflowPrefix))
+	if cap(c.buf) != 0 || cap(c.overflowPrefix) != 0 {
+		t.Fatalf("expected buffer capacities released after Flush, got buf=%d prefix=%d",
+			cap(c.buf), cap(c.overflowPrefix))
 	}
 }
 
-func TestStreamLogCompactor_OverflowStructuralParity(t *testing.T) {
-	t.Run("multiple text blocks and nested toolCall arguments with text/role", func(t *testing.T) {
-		var out bytes.Buffer
-		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
 
-		line := `{"type":"agent_end","messages":[{"role":"user","content":"` +
-			strings.Repeat("U", 1024) +
-			`"},{"role":"assistant","content":[` +
-			`{"type":"text","text":"- **Verdict**: ` + "`APPROVE`" + `"},` +
-			`{"type":"toolCall","id":"c1","name":"grep","arguments":{"text":"SPOOFED_ARG_TEXT","role":"user","nested":{"role":"assistant","text":"SPOOFED_NESTED"}}},` +
-			`{"type":"text","text":"- **Summary**: Looks good."}` +
-			`],"stopReason":"stop"}]}` + "\n"
-
-		if _, err := c.Write([]byte(line)); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-		if err := c.Flush(); err != nil {
-			t.Fatalf("Flush: %v", err)
-		}
-		parsed := ParsePiJSONL(out.Bytes())
-		if !strings.Contains(parsed.FinalText, "**Verdict**: `APPROVE`") || !strings.Contains(parsed.FinalText, "Looks good.") {
-			t.Fatalf("expected both text blocks joined in order, got %q", parsed.FinalText)
-		}
-		if strings.Contains(parsed.FinalText, "SPOOFED") {
-			t.Fatalf("nested toolCall arguments leaked into FinalText: %q", parsed.FinalText)
-		}
-	})
-
-	t.Run("plain string content in overflowed message_end", func(t *testing.T) {
-		var out bytes.Buffer
-		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
-
-		line := `{"type":"agent_end","messages":[{"role":"user","content":"` +
-			strings.Repeat("P", 1024) +
-			`"},{"role":"assistant","content":"Plain string verdict: APPROVE","stopReason":"stop"}]}` + "\n"
-
-		if _, err := c.Write([]byte(line)); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-		if err := c.Flush(); err != nil {
-			t.Fatalf("Flush: %v", err)
-		}
-		parsed := ParsePiJSONL(out.Bytes())
-		if parsed.FinalText != "Plain string verdict: APPROVE" {
-			t.Fatalf("expected plain string content preserved, got %q", parsed.FinalText)
-		}
-	})
-
-	t.Run("stopReason-only error assistant message preserves stopReason", func(t *testing.T) {
-		var out bytes.Buffer
-		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
-
-		line := `{"type":"agent_end","messages":[{"role":"user","content":"` +
-			strings.Repeat("S", 1024) +
-			`"},{"role":"assistant","content":[],"stopReason":"error"}]}` + "\n"
-
-		if _, err := c.Write([]byte(line)); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-		if err := c.Flush(); err != nil {
-			t.Fatalf("Flush: %v", err)
-		}
-		parsed := ParsePiJSONL(out.Bytes())
-		if parsed.StopReason != "error" {
-			t.Fatalf("expected StopReason=error preserved on stopReason-only overflow, got %q (raw: %s)", parsed.StopReason, out.String())
-		}
-	})
-
-	t.Run("overflowed error, tool_execution_start, and session preserve parser fields", func(t *testing.T) {
-		var out bytes.Buffer
-		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
-
-		sessionLine := `{"type":"session","id":"sess-overflow-1","pad":"` + strings.Repeat("A", 1024) + `"}` + "\n"
-		toolLine := `{"type":"tool_execution_start","toolCallId":"tc-1","toolName":"grep","args":{"big":"` + strings.Repeat("B", 1024) + `"}}` + "\n"
-		errLine := `{"type":"error","errorMessage":"upstream socket reset","detail":"` + strings.Repeat("C", 1024) + `"}` + "\n"
-
-		for _, l := range []string{sessionLine, toolLine, errLine} {
-			if _, err := c.Write([]byte(l)); err != nil {
-				t.Fatalf("Write: %v", err)
-			}
-		}
-		if err := c.Flush(); err != nil {
-			t.Fatalf("Flush: %v", err)
-		}
-		parsed := ParsePiJSONL(out.Bytes())
-		if parsed.SessionID != "sess-overflow-1" {
-			t.Fatalf("expected SessionID=sess-overflow-1, got %q", parsed.SessionID)
-		}
-		if len(parsed.ToolCalls) != 1 || parsed.ToolCalls[0] != "grep" {
-			t.Fatalf("expected ToolCalls=[grep], got %v", parsed.ToolCalls)
-		}
-		if parsed.ErrorMessage != "upstream socket reset" {
-			t.Fatalf("expected ErrorMessage='upstream socket reset', got %q", parsed.ErrorMessage)
-		}
-	})
-}
-
-func TestStreamLogCompactor_OverflowHeadTurnEndAndPartialTailAntiSpoof(t *testing.T) {
-	t.Run("turn_end with small assistant message in head and >256 KiB toolResults in tail", func(t *testing.T) {
-		var out bytes.Buffer
-		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 1024)
-
-		line := `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"HEAD_ASSISTANT_VERDICT"}],"stopReason":"toolUse"},"toolResults":[{"role":"toolResult","content":[{"type":"text","text":"` +
-			strings.Repeat("R", 300*1024) + ` TAIL_TOOL_TEXT"}]}]}` + "\n"
-		if _, err := c.Write([]byte(line)); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-		if err := c.Flush(); err != nil {
-			t.Fatalf("Flush: %v", err)
-		}
-		parsed := ParsePiJSONL(out.Bytes())
-		if parsed.FinalText != "HEAD_ASSISTANT_VERDICT" {
-			t.Fatalf("expected HEAD_ASSISTANT_VERDICT from head message, got %q (raw: %s)", parsed.FinalText, out.String())
-		}
-	})
-
-	t.Run(">256 KiB partial tail with spoofed nested role/text/stopReason in toolCall arguments", func(t *testing.T) {
-		var out bytes.Buffer
-		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 4096)
-
-		// Construct an agent_end whose final assistant message exceeds 256 KiB so its
-		// opening '{' falls BEFORE the 256 KiB tail window, while nested toolCall.arguments
-		// inside the tail contains spoofed role/text/stopReason/errorMessage keys.
-		line := `{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"` +
-			strings.Repeat("H", 300*1024) +
-			`"},{"type":"toolCall","id":"c1","name":"grep","arguments":{"role":"assistant","text":"SPOOFED_VERDICT","stopReason":"error","errorMessage":"SPOOFED_ERR"}}],"stopReason":"stop"}]}` + "\n"
-		if _, err := c.Write([]byte(line)); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-		if err := c.Flush(); err != nil {
-			t.Fatalf("Flush: %v", err)
-		}
-		parsed := ParsePiJSONL(out.Bytes())
-		if strings.Contains(parsed.FinalText, "SPOOFED") || parsed.StopReason == "error" || strings.Contains(parsed.ErrorMessage, "SPOOFED") {
-			t.Fatalf("spoofed nested keys leaked from >256 KiB partial tail: %+v\nraw:\n%s", parsed, out.String())
-		}
-	})
-}
 
 func TestStreamLogCompactor_OutputSizeBoundedAndNoHTMLEscapeBloat(t *testing.T) {
 	t.Run("3 MiB assistant text block stays under 1 MiB compacted output ceiling", func(t *testing.T) {
@@ -660,7 +442,7 @@ func TestStreamLogCompactor_OutputSizeBoundedAndNoHTMLEscapeBloat(t *testing.T) 
 	})
 }
 
-func TestStreamLogCompactor_EncodedBudgetToolEndAndTrailingToolResultAgentEnd(t *testing.T) {
+func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *testing.T) {
 	t.Run("escape-heavy text and many toolCall blocks preserve FinalText and StopReason under 1 MiB", func(t *testing.T) {
 		var out bytes.Buffer
 		c := NewPiLogCompactor(&out)
@@ -709,55 +491,28 @@ func TestStreamLogCompactor_EncodedBudgetToolEndAndTrailingToolResultAgentEnd(t 
 		}
 	})
 
-	t.Run("overflowed tool_execution_end preserves toolName, toolCallId, isError, and preview", func(t *testing.T) {
+	t.Run("5 MiB message_end with large toolCall arguments compacts cleanly and releases buffer", func(t *testing.T) {
 		var out bytes.Buffer
-		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 1024)
+		c := NewPiLogCompactor(&out)
 
-		line := `{"type":"tool_execution_end","toolCallId":"call-99","toolName":"grep","isError":true,"result":{"content":[{"type":"text","text":"MATCH_PREFIX ` +
-			strings.Repeat("X", 80*1024) + `"}]}}` + "\n"
+		line := `{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc-big","name":"write","arguments":{"content":"` +
+			strings.Repeat("W", 5*1024*1024) +
+			`"}},{"type":"text","text":"- **Verdict**: ` + "`APPROVE`" + `"}],"stopReason":"stop"}}` + "\n"
 		if _, err := c.Write([]byte(line)); err != nil {
 			t.Fatalf("Write: %v", err)
+		}
+		if cap(c.buf) != 0 {
+			t.Fatalf("expected large line buffer released immediately, got cap=%d", cap(c.buf))
 		}
 		if err := c.Flush(); err != nil {
 			t.Fatalf("Flush: %v", err)
 		}
-		var got struct {
-			Type       string          `json:"type"`
-			ToolCallID string          `json:"toolCallId"`
-			ToolName   string          `json:"toolName"`
-			IsError    bool            `json:"isError"`
-			Result     json.RawMessage `json:"result"`
-		}
-		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &got); err != nil {
-			t.Fatalf("Unmarshal: %v (raw: %s)", err, out.String())
-		}
-		if got.Type != "tool_execution_end" || got.ToolCallID != "call-99" || got.ToolName != "grep" || !got.IsError {
-			t.Fatalf("unexpected tool_execution_end metadata: %+v", got)
-		}
-		if !strings.Contains(string(got.Result), "MATCH_PREFIX") {
-			t.Fatalf("expected bounded result preview containing MATCH_PREFIX, got %s", string(got.Result))
-		}
-	})
-
-	t.Run("overflowed agent_end with trailing toolResult recovers preceding assistant message", func(t *testing.T) {
-		var out bytes.Buffer
-		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 1024)
-
-		line := `{"type":"agent_end","messages":[{"role":"user","content":"` +
-			strings.Repeat("U", 2048) +
-			`"},{"role":"assistant","content":[{"type":"text","text":"PRECEDING_ASSISTANT_VERDICT"}],"stopReason":"stop"},{"role":"toolResult","content":[{"type":"text","text":"TRAILING_TOOL_RESULT"}]}]}` + "\n"
-		if _, err := c.Write([]byte(line)); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-		if err := c.Flush(); err != nil {
-			t.Fatalf("Flush: %v", err)
+		if out.Len() > 16*1024 {
+			t.Fatalf("expected compacted 5 MiB message_end under 16 KiB, got %d B", out.Len())
 		}
 		parsed := ParsePiJSONL(out.Bytes())
-		if parsed.FinalText != "PRECEDING_ASSISTANT_VERDICT" {
-			t.Fatalf("expected PRECEDING_ASSISTANT_VERDICT, got %q (raw: %s)", parsed.FinalText, out.String())
-		}
-		if parsed.StopReason != "stop" {
-			t.Fatalf("expected StopReason=stop, got %q", parsed.StopReason)
+		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" || parsed.StopReason != "stop" {
+			t.Fatalf("expected Verdict=APPROVE and StopReason=stop, got %+v", parsed)
 		}
 	})
 }
