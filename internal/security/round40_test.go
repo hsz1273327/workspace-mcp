@@ -25,7 +25,7 @@ func TestValidateRepoGitConfigFailsClosedOnMalformedSectionHeader(t *testing.T) 
 	if err == nil {
 		t.Fatal("expected ValidateRepoGitConfig to fail closed on unterminated section header")
 	}
-	if !strings.Contains(err.Error(), "malformed section header") {
+	if !strings.Contains(err.Error(), "malformed repository git config") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }

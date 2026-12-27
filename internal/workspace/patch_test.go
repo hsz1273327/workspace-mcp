@@ -303,3 +303,71 @@ func TestApplyPatchRejectsGitAliasesControlCharsAndBackslash(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyPatchGitDiffSpecBoundaries(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+
+	// 1. Binary patches and git rename patches must be rejected.
+	binPatch := "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n"
+	if _, err := svc.ApplyPatch(alias, binPatch, true); err == nil || !strings.Contains(err.Error(), "binary patches") {
+		t.Fatalf("expected binary patch rejection, got: %v", err)
+	}
+	renamePatch := "diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n"
+	if _, err := svc.ApplyPatch(alias, renamePatch, true); err == nil || !strings.Contains(err.Error(), "rename") {
+		t.Fatalf("expected rename patch rejection, got: %v", err)
+	}
+
+	// 2. Quoted path with spaces and tab-separated timestamp in header.
+	quotedPatch := strings.Join([]string{
+		`diff --git "a/dir with space/note.txt" "b/dir with space/note.txt"`,
+		"--- /dev/null\t1970-01-01 00:00:00 +0000",
+		`+++ "b/dir with space/note.txt"` + "\t2026-12-27 00:00:00 +0000",
+		"@@ -0,0 +1,2 @@",
+		"+hello",
+		"+spaces",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, quotedPatch, false); err != nil {
+		t.Fatalf("ApplyPatch quoted path failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "dir with space", "note.txt")); err != nil || string(got) != "hello\nspaces\n" {
+		t.Fatalf("quoted path content mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 3. Git diff targeting a real "b/" directory must not double-strip "b/".
+	bDirPatch := strings.Join([]string{
+		"diff --git a/b/nested.txt b/b/nested.txt",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/b/nested.txt",
+		"@@ -0,0 +1,1 @@",
+		"+inside-b",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, bDirPatch, false); err != nil {
+		t.Fatalf("ApplyPatch real b/ dir failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "b", "nested.txt")); err != nil || string(got) != "inside-b\n" {
+		t.Fatalf("b/nested.txt mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 4. Traditional unified diff (no diff --git header) whose hunk body adds a line
+	// starting with "+diff --git " must still strip the b/ prefix properly.
+	if err := os.WriteFile(filepath.Join(repoDir, "doc.txt"), []byte("header\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tradPatch := strings.Join([]string{
+		"--- a/doc.txt",
+		"+++ b/doc.txt",
+		"@@ -1,1 +1,2 @@",
+		" header",
+		"+diff --git a/x b/x",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, tradPatch, false); err != nil {
+		t.Fatalf("ApplyPatch traditional diff with diff --git in body failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "doc.txt")); err != nil || string(got) != "header\ndiff --git a/x b/x\n" {
+		t.Fatalf("doc.txt mismatch: got=%q err=%v", string(got), err)
+	}
+}

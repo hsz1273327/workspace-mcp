@@ -3,6 +3,7 @@ module github.com/hsz1273327/workspace-mcp
 go 1.25.0
 
 require (
+	github.com/bluekeyes/go-gitdiff v0.9.0
 	github.com/google/jsonschema-go v0.4.3
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/tailscale/hujson v0.0.0-20250605163823-992244df8c5a

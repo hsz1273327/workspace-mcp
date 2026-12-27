@@ -496,3 +496,48 @@ func TestValidateRepoGitConfigCoreAndHTTPHardening(t *testing.T) {
 		t.Fatalf("expected safe git config with bare=false and sslVerify=true to pass, got: %v", err)
 	}
 }
+
+func TestValidateAndExtractRepoGitConfigSpecBoundaries(t *testing.T) {
+	// 1. Bare boolean keys (no '=') evaluate to true in Git and must be blocked.
+	for _, tc := range []struct {
+		name   string
+		config string
+	}{
+		{name: "bare core.bare", config: "[core]\n\tbare\n"},
+		{name: "bare commit.gpgSign", config: "[commit]\n\tgpgSign\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			dotGit := filepath.Join(repo, ".git")
+			if err := os.MkdirAll(dotGit, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte(tc.config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateRepoGitConfig(repo); err == nil {
+				t.Fatalf("expected %s to be blocked", tc.name)
+			}
+		})
+	}
+
+	// 2. Dotted subsection names, quoted values with '#' inside quotes, and inline comments.
+	repo := t.TempDir()
+	dotGit := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(dotGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `[remote "origin.mirror"]
+	url = "https://github.com/org/repo#frag.git" # trailing comment
+`
+	if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	remotes, err := ExtractRepoRemoteURLs(repo)
+	if err != nil {
+		t.Fatalf("ExtractRepoRemoteURLs failed: %v", err)
+	}
+	if len(remotes) != 1 || remotes[0].RemoteName != "origin.mirror" || remotes[0].Value != "https://github.com/org/repo#frag.git" {
+		t.Fatalf("unexpected remotes: %+v", remotes)
+	}
+}

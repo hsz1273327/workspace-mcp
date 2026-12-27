@@ -7,8 +7,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
+
+	"github.com/bluekeyes/go-gitdiff/gitdiff"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -406,82 +407,76 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 }
 
 func parseUnifiedDiff(patchText string) ([]filePatch, error) {
-	// Normalize CRLF line endings in the diff wrapper only if needed; preserve line content cleanly.
-	rawLines := strings.Split(patchText, "\n")
-	if len(rawLines) > 0 && rawLines[len(rawLines)-1] == "" {
-		rawLines = rawLines[:len(rawLines)-1]
+	//Why: Delegate unified/git diff parsing to github.com/bluekeyes/go-gitdiff/gitdiff
+	// instead of maintaining a hand-rolled header/hunk/quoting parser.
+	parsedFiles, preamble, err := gitdiff.Parse(strings.NewReader(patchText))
+	if err != nil {
+		return nil, newPatchParseErrorf("parse unified diff: %v", err)
+	}
+	if trimmed := strings.TrimSpace(preamble); trimmed != "" {
+		return nil, newPatchParseErrorf("unexpected content before diff header: %q", trimmed)
 	}
 
-	var files []filePatch
-	i := 0
-	for i < len(rawLines) {
-		line := rawLines[i]
-		if strings.HasPrefix(line, "GIT binary patch") || (strings.HasPrefix(line, "Binary files ") && strings.HasSuffix(line, " differ")) {
+	//Why: go-gitdiff strips git's a/ and b/ prefixes automatically when a "diff --git"
+	// header is present, but preserves raw ---/+++ paths for traditional unified diffs
+	// that omit "diff --git". Only strip a/ or b/ prefixes in the non-git-header case
+	// so real directories named "a/" or "b/" in git diffs are not double-stripped.
+	hasGitHeader := strings.HasPrefix(patchText, "diff --git ") || strings.Contains(patchText, "\ndiff --git ")
+
+	files := make([]filePatch, 0, len(parsedFiles))
+	for _, f := range parsedFiles {
+		if f.IsBinary {
 			return nil, newPatchParseError("binary patches are not supported by apply_patch")
 		}
-		if strings.HasPrefix(line, "diff --git ") {
-			i++
-			for i < len(rawLines) && !strings.HasPrefix(rawLines[i], "--- ") && !strings.HasPrefix(rawLines[i], "diff --git ") {
-				if strings.HasPrefix(rawLines[i], "GIT binary patch") || (strings.HasPrefix(rawLines[i], "Binary files ") && strings.HasSuffix(rawLines[i], " differ")) {
-					return nil, newPatchParseError("binary patches are not supported by apply_patch")
-				}
-				if strings.HasPrefix(rawLines[i], "rename from ") || strings.HasPrefix(rawLines[i], "rename to ") {
-					return nil, newPatchParseError("git rename patches are not supported; use delete + create hunks instead")
-				}
-				i++
-			}
-			if i >= len(rawLines) || strings.HasPrefix(rawLines[i], "diff --git ") {
-				return nil, newPatchParseError("patch contains file header without ---/+++ lines")
-			}
-			continue
-		}
-		if !strings.HasPrefix(line, "--- ") {
-			if strings.TrimSpace(line) == "" {
-				i++
-				continue
-			}
-			return nil, newPatchParseErrorf("unexpected line %d in unified diff: %q", i+1, line)
+		if f.IsRename || f.IsCopy {
+			return nil, newPatchParseError("git rename patches are not supported; use delete + create hunks instead")
 		}
 
-		oldHeader := parseDiffHeaderPath(strings.TrimPrefix(line, "--- "))
-		i++
-		if i >= len(rawLines) || !strings.HasPrefix(rawLines[i], "+++ ") {
-			return nil, newPatchParseErrorf("expected +++ header after --- %s", oldHeader)
-		}
-		newHeader := parseDiffHeaderPath(strings.TrimPrefix(rawLines[i], "+++ "))
-		i++
-
-		op, relPath, err := classifyPatchPaths(oldHeader, newHeader)
+		op, relPath, err := classifyGitDiffFile(f, hasGitHeader)
 		if err != nil {
 			return nil, err
 		}
 
 		fp := filePatch{
-			oldPath: oldHeader,
-			newPath: newHeader,
+			oldPath: f.OldName,
+			newPath: f.NewName,
 			op:      op,
 			relPath: relPath,
+			hunks:   make([]diffHunk, 0, len(f.TextFragments)),
 		}
-
-		for i < len(rawLines) {
-			cur := rawLines[i]
-			if strings.HasPrefix(cur, "diff --git ") || strings.HasPrefix(cur, "--- ") {
-				break
+		for _, frag := range f.TextFragments {
+			if err := frag.Validate(); err != nil {
+				return nil, newPatchParseErrorf("%s: %v", relPath, err)
 			}
-			if strings.HasPrefix(cur, "@@ ") {
-				hunk, nextIdx, err := parseHunk(rawLines, i)
-				if err != nil {
-					return nil, fmt.Errorf("%s: %w", relPath, err)
+			h := diffHunk{
+				oldStart: int(frag.OldPosition),
+				oldCount: int(frag.OldLines),
+				newStart: int(frag.NewPosition),
+				newCount: int(frag.NewLines),
+				lines:    make([]diffLine, 0, len(frag.Lines)),
+			}
+			for _, l := range frag.Lines {
+				text := strings.TrimSuffix(l.Line, "\n")
+				switch l.Op {
+				case gitdiff.OpContext:
+					h.lines = append(h.lines, diffLine{kind: diffContext, text: text})
+					if l.NoEOL() {
+						h.oldNoNewlineEOF = true
+						h.newNoNewlineEOF = true
+					}
+				case gitdiff.OpDelete:
+					h.lines = append(h.lines, diffLine{kind: diffDelete, text: text})
+					if l.NoEOL() {
+						h.oldNoNewlineEOF = true
+					}
+				case gitdiff.OpAdd:
+					h.lines = append(h.lines, diffLine{kind: diffAdd, text: text})
+					if l.NoEOL() {
+						h.newNoNewlineEOF = true
+					}
 				}
-				fp.hunks = append(fp.hunks, hunk)
-				i = nextIdx
-				continue
 			}
-			if strings.TrimSpace(cur) == "" {
-				i++
-				continue
-			}
-			return nil, newPatchParseErrorf("%s: unexpected line %d: %q", relPath, i+1, cur)
+			fp.hunks = append(fp.hunks, h)
 		}
 
 		files = append(files, fp)
@@ -489,56 +484,44 @@ func parseUnifiedDiff(patchText string) ([]filePatch, error) {
 	return files, nil
 }
 
-func parseDiffHeaderPath(raw string) string {
-	// Strip optional tab-separated timestamp (e.g. "a/foo.go\t2026-01-01 ...")
-	if idx := strings.IndexByte(raw, '\t'); idx >= 0 {
-		raw = raw[:idx]
-	}
-	raw = strings.TrimSpace(raw)
-	// Strip surrounding quotes if present
-	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-		if unq, err := strconv.Unquote(raw); err == nil {
-			raw = unq
-		}
-	}
-	return raw
-}
-
-func classifyPatchPaths(oldHeader, newHeader string) (patchOp, string, error) {
-	isOldNull := oldHeader == "/dev/null"
-	isNewNull := newHeader == "/dev/null"
+func classifyGitDiffFile(f *gitdiff.File, hasGitHeader bool) (patchOp, string, error) {
+	isOldNull := f.IsNew || f.OldName == "" || f.OldName == "/dev/null"
+	isNewNull := f.IsDelete || f.NewName == "" || f.NewName == "/dev/null"
 	if isOldNull && isNewNull {
 		return "", "", newPatchParseError("patch cannot have both --- /dev/null and +++ /dev/null")
 	}
 
 	stripPrefix := func(p, prefix string) string {
-		if strings.HasPrefix(p, prefix) {
+		if !hasGitHeader && strings.HasPrefix(p, prefix) {
 			return strings.TrimPrefix(p, prefix)
 		}
 		return p
 	}
 
 	if isOldNull {
-		rel, err := sanitizePatchRelPath(stripPrefix(newHeader, "b/"))
+		rel, err := sanitizePatchRelPath(stripPrefix(f.NewName, "b/"))
 		if err != nil {
 			return "", "", err
 		}
 		return patchOpCreate, rel, nil
 	}
 	if isNewNull {
-		rel, err := sanitizePatchRelPath(stripPrefix(oldHeader, "a/"))
+		rel, err := sanitizePatchRelPath(stripPrefix(f.OldName, "a/"))
 		if err != nil {
 			return "", "", err
 		}
 		return patchOpDelete, rel, nil
 	}
 
-	oldTrimmed := oldHeader
-	newTrimmed := newHeader
-	if strings.HasPrefix(oldTrimmed, "a/") && strings.HasPrefix(newTrimmed, "b/") {
-		oldTrimmed = strings.TrimPrefix(oldTrimmed, "a/")
-		newTrimmed = strings.TrimPrefix(newTrimmed, "b/")
+	oldTrimmed := f.OldName
+	if !hasGitHeader {
+		if strings.HasPrefix(oldTrimmed, "a/") {
+			oldTrimmed = strings.TrimPrefix(oldTrimmed, "a/")
+		} else if strings.HasPrefix(oldTrimmed, "b/") {
+			oldTrimmed = strings.TrimPrefix(oldTrimmed, "b/")
+		}
 	}
+	newTrimmed := stripPrefix(f.NewName, "b/")
 	oldRel, err := sanitizePatchRelPath(oldTrimmed)
 	if err != nil {
 		return "", "", err
@@ -562,137 +545,4 @@ func sanitizePatchRelPath(raw string) (string, error) {
 		return "", newPatchPolicyError(fmt.Sprintf("patch target path %q rejected: %v", raw, err), err)
 	}
 	return strings.Join(segs, "/"), nil
-}
-
-func parseHunk(lines []string, startIdx int) (diffHunk, int, error) {
-	header := lines[startIdx]
-	oldStart, oldCount, newStart, newCount, err := parseHunkHeader(header)
-	if err != nil {
-		return diffHunk{}, startIdx, err
-	}
-	h := diffHunk{
-		oldStart: oldStart,
-		oldCount: oldCount,
-		newStart: newStart,
-		newCount: newCount,
-	}
-
-	i := startIdx + 1
-	oldSeen := 0
-	newSeen := 0
-	var lastKind diffLineKind
-
-	for i < len(lines) {
-		if oldSeen == oldCount && newSeen == newCount {
-			// Consume optional "\ No newline at end of file" right after the last line.
-			if strings.HasPrefix(lines[i], `\ `) {
-				switch lastKind {
-				case diffDelete:
-					h.oldNoNewlineEOF = true
-				case diffAdd:
-					h.newNoNewlineEOF = true
-				case diffContext:
-					h.oldNoNewlineEOF = true
-					h.newNoNewlineEOF = true
-				}
-				i++
-				continue
-			}
-			break
-		}
-
-		line := lines[i]
-		if strings.HasPrefix(line, `\ `) {
-			switch lastKind {
-			case diffDelete:
-				h.oldNoNewlineEOF = true
-			case diffAdd:
-				h.newNoNewlineEOF = true
-			case diffContext:
-				h.oldNoNewlineEOF = true
-				h.newNoNewlineEOF = true
-			}
-			i++
-			continue
-		}
-
-		if line == "" {
-			// Some diff generators emit an empty line for an empty context line.
-			h.lines = append(h.lines, diffLine{kind: diffContext, text: ""})
-			oldSeen++
-			newSeen++
-			lastKind = diffContext
-			i++
-			continue
-		}
-
-		switch line[0] {
-		case ' ':
-			h.lines = append(h.lines, diffLine{kind: diffContext, text: line[1:]})
-			oldSeen++
-			newSeen++
-			lastKind = diffContext
-		case '-':
-			h.lines = append(h.lines, diffLine{kind: diffDelete, text: line[1:]})
-			oldSeen++
-			lastKind = diffDelete
-		case '+':
-			h.lines = append(h.lines, diffLine{kind: diffAdd, text: line[1:]})
-			newSeen++
-			lastKind = diffAdd
-		default:
-			return diffHunk{}, i, newPatchParseErrorf("invalid hunk line %d: %q", i+1, line)
-		}
-		i++
-	}
-
-	if oldSeen != oldCount || newSeen != newCount {
-		return diffHunk{}, i, newPatchParseErrorf("truncated hunk starting at line %d (expected -%d +%d, got -%d +%d)", startIdx+1, oldCount, newCount, oldSeen, newSeen)
-	}
-	return h, i, nil
-}
-
-func parseHunkHeader(header string) (int, int, int, int, error) {
-	// Format: @@ -oldStart[,oldCount] +newStart[,newCount] @@[ optional heading]
-	if !strings.HasPrefix(header, "@@ ") {
-		return 0, 0, 0, 0, newPatchParseErrorf("invalid hunk header %q", header)
-	}
-	rest := strings.TrimPrefix(header, "@@ ")
-	endIdx := strings.Index(rest, " @@")
-	if endIdx < 0 {
-		return 0, 0, 0, 0, newPatchParseErrorf("unterminated hunk header %q", header)
-	}
-	spec := strings.TrimSpace(rest[:endIdx])
-	parts := strings.Fields(spec)
-	if len(parts) != 2 || !strings.HasPrefix(parts[0], "-") || !strings.HasPrefix(parts[1], "+") {
-		return 0, 0, 0, 0, newPatchParseErrorf("malformed hunk range %q", header)
-	}
-	oldStart, oldCount, err := parseHunkRange(parts[0][1:])
-	if err != nil {
-		return 0, 0, 0, 0, fmt.Errorf("invalid old range in %q: %w", header, err)
-	}
-	newStart, newCount, err := parseHunkRange(parts[1][1:])
-	if err != nil {
-		return 0, 0, 0, 0, fmt.Errorf("invalid new range in %q: %w", header, err)
-	}
-	return oldStart, oldCount, newStart, newCount, nil
-}
-
-func parseHunkRange(r string) (int, int, error) {
-	if idx := strings.IndexByte(r, ','); idx >= 0 {
-		start, err := strconv.Atoi(r[:idx])
-		if err != nil || start < 0 {
-			return 0, 0, newPatchParseErrorf("invalid start %q", r[:idx])
-		}
-		count, err := strconv.Atoi(r[idx+1:])
-		if err != nil || count < 0 {
-			return 0, 0, newPatchParseErrorf("invalid count %q", r[idx+1:])
-		}
-		return start, count, nil
-	}
-	start, err := strconv.Atoi(r)
-	if err != nil || start < 0 {
-		return 0, 0, newPatchParseErrorf("invalid start %q", r)
-	}
-	return start, 1, nil
 }
