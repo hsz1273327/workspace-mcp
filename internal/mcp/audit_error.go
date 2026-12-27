@@ -35,12 +35,13 @@ const (
 )
 
 var (
-	auditAuthHeaderRe  = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+`)
-	auditBearerTokenRe = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	auditQuerySecretRe = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|token|api[_-]?key|apikey|key|secret|password|passwd|pwd|auth|signature|sig|credential|client_secret)=)[^&\s"'<>]+`)
-	auditKVSecretRe    = regexp.MustCompile(`(?i)(\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|client_secret|access_token|refresh_token|private_key|authorization)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
-	auditTokenPrefixRe = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|pk|xoxb|xoxp|AIza)[A-Za-z0-9_-]{12,}\b`)
-	auditURLUserinfoRe = regexp.MustCompile(`(https?://)[^/\s@]+@`)
+	auditAuthHeaderRe      = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+`)
+	auditBearerTokenRe     = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	auditQuerySecretRe     = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|token|api[_-]?key|apikey|key|secret|password|passwd|pwd|auth|signature|sig|credential|client_secret)=)[^&\s"'<>]+`)
+	auditKVSecretRe        = regexp.MustCompile(`(?i)(\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|client_secret|access_token|refresh_token|private_key|authorization)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
+	auditTokenPrefixRe     = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|pk|xoxb|xoxp|AIza)[A-Za-z0-9_-]{12,}\b`)
+	auditURLUserinfoRe     = regexp.MustCompile(`(https?://)[^/\s@]+@`)
+	auditPatchQuotedLineRe = regexp.MustCompile(`((?:unexpected line \d+|invalid hunk line \d+)):\s*".*`)
 )
 
 func buildAuditRedactor(cfg *config.Config) *redact.Redactor {
@@ -89,14 +90,18 @@ func extractAuditErrorDetails(res sdkmcp.Result, err error) (errcode.Code, strin
 		}
 		text := strings.TrimSpace(tc.Text)
 		//Why: Custom HTTP sideload tools return a structured JSON error envelope
-		// ({"error_code":"...","error":"..."}); unpacking it yields exact errcode
+		// ({"error_code":"...","message":"..."}); unpacking it yields exact errcode
 		// classification and a clean summary instead of raw JSON punctuation.
 		if strings.HasPrefix(text, "{") {
 			var env struct {
 				ErrorCode string `json:"error_code"`
+				Message   string `json:"message"`
 				Error     string `json:"error"`
 			}
-			if json.Unmarshal([]byte(text), &env) == nil && (env.ErrorCode != "" || env.Error != "") {
+			if json.Unmarshal([]byte(text), &env) == nil && (env.ErrorCode != "" || env.Message != "" || env.Error != "") {
+				if env.Message != "" {
+					return errcode.Code(env.ErrorCode), env.Message
+				}
 				if env.Error != "" {
 					return errcode.Code(env.ErrorCode), env.Error
 				}
@@ -184,6 +189,13 @@ func sanitizeAuditErrorSummary(raw string, redactor *redact.Redactor) string {
 	if idx := strings.Index(s, `: expected "`); idx >= 0 {
 		s = s[:idx]
 	}
+	//Why: Patch parse diagnostics (unexpected line N: %q, invalid hunk line N: %q,
+	// invalid hunk header %q) embed raw patch lines; strip the quoted payload while
+	// keeping file path, hunk, and line-number diagnostics intact.
+	if idx := strings.Index(s, `invalid hunk header "`); idx >= 0 {
+		s = s[:idx+len("invalid hunk header")]
+	}
+	s = auditPatchQuotedLineRe.ReplaceAllString(s, "$1")
 	if redactor != nil {
 		s = redactor.ScrubString(s)
 	}

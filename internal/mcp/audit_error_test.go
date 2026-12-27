@@ -93,7 +93,7 @@ func TestClassifyAuditErrorKind(t *testing.T) {
 			status:   auditStatusError,
 			res: &sdkmcp.CallToolResult{
 				IsError: true,
-				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `{"error_code":"upstream_timeout","error":"upstream timed out after 10s"}`}},
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `{"error_code":"upstream_timeout","message":"upstream timed out after 10s"}`}},
 			},
 			wantKind: auditErrorTimeout,
 		},
@@ -122,9 +122,12 @@ func TestClassifyAuditErrorKind(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			kind, _ := classifyAndSanitizeAuditError(tc.toolName, tc.status, tc.res, tc.err, nil)
+			kind, summary := classifyAndSanitizeAuditError(tc.toolName, tc.status, tc.res, tc.err, nil)
 			if kind != tc.wantKind {
 				t.Fatalf("classifyAndSanitizeAuditError() kind = %q, want %q", kind, tc.wantKind)
+			}
+			if tc.name == "custom_api_json_error_envelope_upstream_timeout" && summary != "upstream timed out after 10s" {
+				t.Fatalf("custom API envelope summary = %q, want %q", summary, "upstream timed out after 10s")
 			}
 		})
 	}
@@ -144,6 +147,21 @@ func TestSanitizeAuditErrorSummaryRedactionAndBounds(t *testing.T) {
 	}
 	if gotPatch != "internal/auth.go: hunk 2 context mismatch at line 42" {
 		t.Fatalf("unexpected patch summary: %q", gotPatch)
+	}
+
+	// 1b. Patch parse errors strip raw quoted patch payload lines while preserving path/line diagnostics.
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{`internal/auth.go: unexpected line 5: "privateBusinessLogic(42)"`, "internal/auth.go: unexpected line 5"},
+		{`internal/auth.go: invalid hunk line 10: "+internalSecret := \"xyz\""`, "internal/auth.go: invalid hunk line 10"},
+		{`internal/auth.go: invalid hunk header "@@ bad private header @@"`, "internal/auth.go: invalid hunk header"},
+	} {
+		got := sanitizeAuditErrorSummary(tc.raw, redactor)
+		if got != tc.want {
+			t.Fatalf("sanitizeAuditErrorSummary(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 
 	// 2. Scrubs configured env secret, Bearer token, query secret, URL userinfo, KV secret, and token prefixes.
