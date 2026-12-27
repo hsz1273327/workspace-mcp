@@ -785,6 +785,47 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 		}
 	})
 
+	t.Run("agent_end with 1.5M null messages avoids slice allocation amplification", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+		// ~7.5 MiB of null elements in top-level messages right below the 8 MiB cap.
+		nulls := strings.Repeat("null,", 1500000)
+		line := `{"type":"agent_end","messages":[` + nulls +
+			`{"role":"user","content":"ignored"},` +
+			`{"role":"assistant","content":[{"type":"text","text":"- **Verdict**: ` + "`APPROVE`" + `"}],"stopReason":"stop"}` +
+			`]}` + "\n"
+		lineBytes := []byte(line)
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		if _, err := c.Write(lineBytes); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		runtime.ReadMemStats(&after)
+		if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 48*1024*1024 {
+			t.Fatalf("excessive allocation for 7.5 MiB null-heavy agent_end.messages: %d bytes", allocDelta)
+		}
+		if out.Len() > maxCompactedOutputLineBytes+1 {
+			t.Fatalf("compacted line exceeded 1 MiB: %d B", out.Len())
+		}
+		var got struct {
+			OriginalMessageCount int `json:"original_message_count"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &got); err != nil {
+			t.Fatalf("invalid compacted agent_end JSON: %v", err)
+		}
+		if got.OriginalMessageCount != 1500002 {
+			t.Fatalf("expected original_message_count=1500002, got %d", got.OriginalMessageCount)
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" {
+			t.Fatalf("expected agent_end assistant verdict preserved with 1.5M null messages")
+		}
+	})
+
 	t.Run("oversized unknown type and whitespace-only type emit bounded stubs", func(t *testing.T) {
 		var out bytes.Buffer
 		c := NewPiLogCompactor(&out)

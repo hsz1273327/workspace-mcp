@@ -26,18 +26,20 @@ func ShouldDropPiJSONLPrefix(prefix []byte) bool {
 }
 
 type piCompactEnvelope struct {
-	Type         string            `json:"type"`
-	ID           string            `json:"id"`
-	Error        string            `json:"error"`
-	ErrorMessage string            `json:"errorMessage"`
-	ToolCallID   string            `json:"toolCallId"`
-	ToolName     string            `json:"toolName"`
-	Args         json.RawMessage   `json:"args"`
-	Result       json.RawMessage   `json:"result"`
-	IsError      bool              `json:"isError"`
-	Message      json.RawMessage   `json:"message"`
-	Messages     []json.RawMessage `json:"messages"`
-	ToolResults  jsonArrayCount    `json:"toolResults"`
+	Type         string          `json:"type"`
+	ID           string          `json:"id"`
+	Error        string          `json:"error"`
+	ErrorMessage string          `json:"errorMessage"`
+	ToolCallID   string          `json:"toolCallId"`
+	ToolName     string          `json:"toolName"`
+	Args         json.RawMessage `json:"args"`
+	Result       json.RawMessage `json:"result"`
+	IsError      bool            `json:"isError"`
+	Message      json.RawMessage `json:"message"`
+	//Why: Keep messages as raw JSON bytes so null-heavy or large arrays never
+	// amplify into []json.RawMessage allocations during envelope unmarshal.
+	Messages    json.RawMessage `json:"messages"`
+	ToolResults jsonArrayCount  `json:"toolResults"`
 }
 
 // jsonArrayCount counts top-level elements of a JSON array with zero heap allocations.
@@ -334,15 +336,57 @@ func compactPiTurnEnd(env piCompactEnvelope, fallback []byte) ([]byte, bool) {
 	return b, true
 }
 
+func containsASCIIFold(b []byte, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 || len(b) < n {
+		return false
+	}
+	for i := 0; i <= len(b)-n; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			c := b[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 func compactPiAgentEnd(env piCompactEnvelope, fallback []byte) []byte {
 	//Why: pi's agent_end re-serializes the entire conversation history (often >600 KB).
 	// ParsePiJSONL scans backwards solely for the last assistant message, so keeping
 	// only that compacted assistant message preserves 100% parser parity at <1% size.
+	// Scan env.Messages zero-copy so sparse/null-heavy arrays never allocate []json.RawMessage.
+	var lastAssistantRaw []byte
+	origCount := scanJSONArrayElements(bytes.TrimSpace(env.Messages), func(elem []byte) {
+		if len(elem) == 0 || elem[0] != '{' {
+			return
+		}
+		if !containsASCIIFold(elem, "assistant") && !bytes.Contains(elem, []byte(`\u`)) {
+			return
+		}
+		var hdr struct {
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(elem, &hdr) == nil && strings.EqualFold(strings.TrimSpace(hdr.Role), "assistant") {
+			lastAssistantRaw = elem
+		}
+	})
+	if origCount < 0 {
+		origCount = 0
+	}
 	kept := []json.RawMessage{}
-	for i := len(env.Messages) - 1; i >= 0; i-- {
-		if compactedMsg, ok := compactPiAssistantMessage(env.Messages[i]); ok {
+	if len(lastAssistantRaw) > 0 {
+		if compactedMsg, ok := compactPiAssistantMessage(lastAssistantRaw); ok {
 			kept = []json.RawMessage{compactedMsg}
-			break
 		}
 	}
 	b, err := marshalCompactJSON(struct {
@@ -354,7 +398,7 @@ func compactPiAgentEnd(env piCompactEnvelope, fallback []byte) []byte {
 		Type:                 env.Type,
 		Messages:             kept,
 		Compacted:            true,
-		OriginalMessageCount: len(env.Messages),
+		OriginalMessageCount: origCount,
 	})
 	if err != nil {
 		return fallback
