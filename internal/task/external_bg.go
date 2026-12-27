@@ -26,6 +26,13 @@ func ExternalBGTaskIDFromContext(ctx context.Context) string {
 	return id
 }
 
+// WriteFlusher is an io.Writer that buffers transformed output (such as streaming
+// JSONL log compaction) and must be flushed before summary parsing and log close.
+type WriteFlusher interface {
+	io.Writer
+	Flush() error
+}
+
 // ExternalBGOptions registers an externally prepared *exec.Cmd (such as an async subagent
 // review_code or dispatch_subagent run) with Manager's background task tracker so callers
 // can inspect it via poll_bg/wait_bg/kill_bg/list_bg and receive completion notifications.
@@ -53,9 +60,12 @@ type ExternalBGOptions struct {
 	// child-context cancellation bridged to customCancel via os/exec's cmd.Cancel,
 	// Prepare must return cmd with a non-nil cmd.Cancel (default from CommandContext,
 	// or re-installed if Prepare itself calls ConfigureManagedProcessGroup).
-	Prepare       func(taskCtx context.Context) (*exec.Cmd, func(), error)
-	Redact        func([]byte) []byte
-	RedactMaxLen  int
+	Prepare      func(taskCtx context.Context) (*exec.Cmd, func(), error)
+	Redact       func([]byte) []byte
+	RedactMaxLen int
+	// WrapOutput optionally wraps the post-redaction output sink (for example to
+	// compact streaming JSONL logs). It always sits downstream of Redact.
+	WrapOutput    func(dst io.Writer) WriteFlusher
 	FormatSummary func([]byte) string
 	BeforeReap    func() // optional: invoked before cmd.Wait() prior to kernel reap
 	OnReaped      func()
@@ -246,6 +256,7 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 				Redact:             opts.Redact,
 				RedactMaxLen:       opts.RedactMaxLen,
 				UseRedactingWriter: true,
+				WrapOutput:         opts.WrapOutput,
 				FormatSummary:      opts.FormatSummary,
 				BeforeReap:         opts.BeforeReap,
 				OnReaped:           opts.OnReaped,
