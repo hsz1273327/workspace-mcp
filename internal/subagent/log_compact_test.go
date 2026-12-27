@@ -516,7 +516,7 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 		}
 	})
 
-	t.Run("10 KiB error event preserved verbatim with stack and requestId; >64 KiB error bounded", func(t *testing.T) {
+	t.Run("10 KiB error preserved verbatim; >64 KiB escape-heavy error and assistant errorMessage bounded under caps", func(t *testing.T) {
 		var out bytes.Buffer
 		c := NewPiLogCompactor(&out)
 
@@ -532,6 +532,67 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 			t.Fatalf("expected <=64 KiB error event preserved verbatim, got len=%d", len(got))
 		}
 
+		// >64 KiB error event with BOTH escape-heavy errorMessage and error stays <=64 KiB total.
+		var bigErrOut bytes.Buffer
+		bc := NewPiLogCompactor(&bigErrOut)
+		bigErrEv, err := json.Marshal(map[string]any{
+			"type":         "error",
+			"errorMessage": "ERR_HEAD " + strings.Repeat("\"\\\n", 40*1024),
+			"error":        "DETAIL " + strings.Repeat("\"\\\n", 40*1024),
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal bigErrEv: %v", err)
+		}
+		if _, err := bc.Write(append(bigErrEv, '\n')); err != nil {
+			t.Fatalf("Write bigErrEv: %v", err)
+		}
+		if err := bc.Flush(); err != nil {
+			t.Fatalf("Flush bigErrEv: %v", err)
+		}
+		if bigErrOut.Len() > maxCompactErrorBytes+1 {
+			t.Fatalf("expected compacted error event <= %d B, got %d B", maxCompactErrorBytes, bigErrOut.Len())
+		}
+		if !strings.Contains(bigErrOut.String(), `"truncated":true`) || !strings.Contains(bigErrOut.String(), `"original_bytes":`) {
+			t.Fatalf("expected truncated/original_bytes metadata on >64 KiB error event")
+		}
+		if parsedErr := ParsePiJSONL(bigErrOut.Bytes()); !strings.HasPrefix(parsedErr.ErrorMessage, "ERR_HEAD ") {
+			t.Fatalf("expected ErrorMessage prefix preserved, got len=%d", len(parsedErr.ErrorMessage))
+		}
+
+		// Assistant message_end with 512 KiB text + >64 KiB escape-heavy errorMessage stays <1 MiB
+		// and preserves FinalText, StopReason, ErrorMessage prefix, and original_bytes.
+		var assistOut bytes.Buffer
+		ac := NewPiLogCompactor(&assistOut)
+		assistEv, err := json.Marshal(map[string]any{
+			"type": "message_end",
+			"message": map[string]any{
+				"role":         "assistant",
+				"content":      []any{map[string]any{"type": "text", "text": "VERDICT_KEEP " + strings.Repeat("\"\\\n", 200*1024)}},
+				"stopReason":   "error",
+				"errorMessage": "ASSIST_ERR " + strings.Repeat("\"\\\n", 40*1024),
+			},
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal assistEv: %v", err)
+		}
+		if _, err := ac.Write(append(assistEv, '\n')); err != nil {
+			t.Fatalf("Write assistEv: %v", err)
+		}
+		if err := ac.Flush(); err != nil {
+			t.Fatalf("Flush assistEv: %v", err)
+		}
+		if assistOut.Len() > maxCompactedOutputLineBytes+1 {
+			t.Fatalf("expected compacted assistant message <= 1 MiB, got %d B", assistOut.Len())
+		}
+		if !strings.Contains(assistOut.String(), `"truncated":true`) || !strings.Contains(assistOut.String(), `"original_bytes":`) {
+			t.Fatalf("expected truncated/original_bytes on truncated assistant errorMessage")
+		}
+		parsedAssist := ParsePiJSONL(assistOut.Bytes())
+		if !strings.HasPrefix(parsedAssist.FinalText, "VERDICT_KEEP ") || parsedAssist.StopReason != "error" || !strings.HasPrefix(parsedAssist.ErrorMessage, "ASSIST_ERR ") {
+			t.Fatalf("unexpected parsed assistant error event: FinalTextLen=%d StopReason=%q ErrPrefix=%q",
+				len(parsedAssist.FinalText), parsedAssist.StopReason, parsedAssist.ErrorMessage[:min(20, len(parsedAssist.ErrorMessage))])
+		}
+
 		// Oversized >maxLineBytes error line trips OOM stub cleanly without panic or invalid JSON.
 		var stubOut bytes.Buffer
 		sc := newStreamLogCompactorWithLimit(&stubOut, CompactPiJSONLLine, 512)
@@ -544,6 +605,42 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 		}
 		if !strings.Contains(stubOut.String(), `"type":"error"`) || !strings.Contains(stubOut.String(), `"truncated":true`) {
 			t.Fatalf("expected OOM error stub, got: %s", stubOut.String())
+		}
+	})
+
+	t.Run("jsonArrayCount counts nested/large toolResults with zero heap allocations", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+		turnEnd := `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"DONE"}],"stopReason":"toolUse"},"toolResults":[{"a":[1,2,{"k":"v,[]\"{}"}]},{"big":"` +
+			strings.Repeat("R", 2*1024*1024) + `"},["nested",true,null]]}` + "\n"
+		if _, err := c.Write([]byte(turnEnd)); err != nil {
+			t.Fatalf("Write turnEnd: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush turnEnd: %v", err)
+		}
+		var got struct {
+			ToolResultsCount int `json:"toolResultsCount"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &got); err != nil {
+			t.Fatalf("Unmarshal turn_end: %v", err)
+		}
+		if got.ToolResultsCount != 3 {
+			t.Fatalf("ToolResultsCount = %d, want 3", got.ToolResultsCount)
+		}
+
+		sample := []byte(`[{"a":"x,y,[]"},{"b":"` + strings.Repeat("Z", 1024*1024) + `"},3]`)
+		var cnt jsonArrayCount
+		allocs := testing.AllocsPerRun(5, func() {
+			if err := cnt.UnmarshalJSON(sample); err != nil {
+				t.Fatalf("UnmarshalJSON: %v", err)
+			}
+		})
+		if cnt != 3 {
+			t.Fatalf("cnt = %d, want 3", cnt)
+		}
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs in jsonArrayCount.UnmarshalJSON, got %.1f", allocs)
 		}
 	})
 

@@ -40,56 +40,64 @@ type piCompactEnvelope struct {
 	ToolResults  jsonArrayCount    `json:"toolResults"`
 }
 
-// jsonArrayCount counts elements of a JSON array without allocating/copying element payloads.
+// jsonArrayCount counts top-level elements of a JSON array with zero heap allocations.
 // Why: turn_end.toolResults can carry multi-MiB tool outputs that are never emitted;
-// counting via streaming tokens avoids duplicating those payloads on the heap.
+// scanning raw validated JSON bytes directly avoids Decoder.Token string allocations.
 type jsonArrayCount int
 
 func (c *jsonArrayCount) UnmarshalJSON(data []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	if d, ok := tok.(json.Delim); !ok || d != '[' {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) < 2 || trimmed[0] != '[' {
 		*c = 0
 		return nil
 	}
 	n := 0
-	for dec.More() {
-		if err := skipJSONValue(dec); err != nil {
-			return err
+	depth := 0
+	inElem := false
+	for i := 1; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if ch == '"' {
+			if depth == 0 {
+				inElem = true
+			}
+			end := scanJSONStringEnd(trimmed, i)
+			if end < 0 {
+				break
+			}
+			i = end
+			continue
 		}
-		n++
+		if depth == 0 {
+			switch ch {
+			case ' ', '\t', '\r', '\n':
+				continue
+			case ']':
+				if inElem {
+					n++
+				}
+				*c = jsonArrayCount(n)
+				return nil
+			case ',':
+				if inElem {
+					n++
+					inElem = false
+				}
+			case '{', '[':
+				inElem = true
+				depth++
+			default:
+				inElem = true
+			}
+			continue
+		}
+		switch ch {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		}
 	}
 	*c = jsonArrayCount(n)
-	return nil
-}
-
-func skipJSONValue(dec *json.Decoder) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	d, ok := tok.(json.Delim)
-	if !ok || (d != '{' && d != '[') {
-		return nil
-	}
-	depth := 1
-	for depth > 0 {
-		t, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		if dd, ok := t.(json.Delim); ok {
-			switch dd {
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-			}
-		}
-	}
 	return nil
 }
 
@@ -173,17 +181,37 @@ func compactPiError(env piCompactEnvelope, trimmed []byte) []byte {
 	if len(trimmed) <= maxCompactErrorBytes {
 		return trimmed
 	}
+	//Why: Enforce one combined encoded-byte budget so the entire compacted error
+	// JSON line never exceeds maxCompactErrorBytes (64 KiB), even when both
+	// errorMessage and error are populated with escape-heavy content.
+	const envelopeOverhead = 256
+	budget := maxCompactErrorBytes - envelopeOverhead
+	errMsg := strings.TrimSpace(env.ErrorMessage)
+	errStr := strings.TrimSpace(env.Error)
+	var rawMsg, rawErr json.RawMessage
+	switch {
+	case errMsg != "" && errStr != "":
+		rawMsg = marshalBoundedJSONString(errMsg, budget/2)
+		rem := budget - len(rawMsg)
+		if rem > 0 {
+			rawErr = marshalBoundedJSONString(errStr, rem)
+		}
+	case errMsg != "":
+		rawMsg = marshalBoundedJSONString(errMsg, budget)
+	case errStr != "":
+		rawErr = marshalBoundedJSONString(errStr, budget)
+	}
 	b, err := marshalCompactJSON(struct {
-		Type          string `json:"type"`
-		ErrorMessage  string `json:"errorMessage,omitempty"`
-		Error         string `json:"error,omitempty"`
-		Compacted     bool   `json:"compacted"`
-		Truncated     bool   `json:"truncated"`
-		OriginalBytes int    `json:"original_bytes"`
+		Type          string          `json:"type"`
+		ErrorMessage  json.RawMessage `json:"errorMessage,omitempty"`
+		Error         json.RawMessage `json:"error,omitempty"`
+		Compacted     bool            `json:"compacted"`
+		Truncated     bool            `json:"truncated"`
+		OriginalBytes int             `json:"original_bytes"`
 	}{
 		Type:          "error",
-		ErrorMessage:  truncateUTF8String(strings.TrimSpace(env.ErrorMessage), maxCompactErrorBytes),
-		Error:         truncateUTF8String(strings.TrimSpace(env.Error), maxCompactErrorBytes),
+		ErrorMessage:  rawMsg,
+		Error:         rawErr,
 		Compacted:     true,
 		Truncated:     true,
 		OriginalBytes: len(trimmed),
@@ -319,14 +347,43 @@ func compactPiAssistantMessage(raw json.RawMessage) (json.RawMessage, bool) {
 	if !strings.EqualFold(strings.TrimSpace(msg.Role), "assistant") {
 		return nil, false
 	}
-	msg.Content = compactAssistantContent(msg.Content)
-	if len(msg.ErrorMessage) > maxCompactErrorBytes {
-		msg.ErrorMessage = truncateUTF8String(msg.ErrorMessage, maxCompactErrorBytes)
+	content := compactAssistantContent(msg.Content)
+	usage := msg.Usage
+	if len(bytes.TrimSpace(usage)) > maxCompactUsageBytes {
+		usage = nil
 	}
-	if len(bytes.TrimSpace(msg.Usage)) > maxCompactUsageBytes {
-		msg.Usage = nil
+	//Why: Bound errorMessage by its JSON-encoded length (<=64 KiB) so total
+	// assistant message size (512 KiB text + 128 KiB non-text + 64 KiB error)
+	// always stays strictly below maxCompactedOutputLineBytes (1 MiB).
+	var rawErrMsg json.RawMessage
+	errTruncated := false
+	errOrigBytes := 0
+	if msg.ErrorMessage != "" {
+		if encoded, err := marshalCompactJSON(msg.ErrorMessage); err == nil && len(encoded) <= maxCompactErrorBytes {
+			rawErrMsg = encoded
+		} else {
+			rawErrMsg = marshalBoundedJSONString(msg.ErrorMessage, maxCompactErrorBytes)
+			errTruncated = true
+			errOrigBytes = len(msg.ErrorMessage)
+		}
 	}
-	b, err := marshalCompactJSON(msg)
+	b, err := marshalCompactJSON(struct {
+		Role          string          `json:"role"`
+		Content       json.RawMessage `json:"content"`
+		StopReason    string          `json:"stopReason,omitempty"`
+		ErrorMessage  json.RawMessage `json:"errorMessage,omitempty"`
+		Truncated     bool            `json:"truncated,omitempty"`
+		OriginalBytes int             `json:"original_bytes,omitempty"`
+		Usage         json.RawMessage `json:"usage,omitempty"`
+	}{
+		Role:          msg.Role,
+		Content:       content,
+		StopReason:    msg.StopReason,
+		ErrorMessage:  rawErrMsg,
+		Truncated:     errTruncated,
+		OriginalBytes: errOrigBytes,
+		Usage:         usage,
+	})
 	if err != nil {
 		return trimmed, true
 	}
