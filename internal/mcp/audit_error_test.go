@@ -104,6 +104,73 @@ func TestClassifyAuditErrorKind(t *testing.T) {
 			wantKind: auditErrorPatchParse,
 		},
 		{
+			name:     "patch_parse_error_empty_patch",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "patch cannot be empty"}},
+			},
+			wantKind: auditErrorPatchParse,
+		},
+		{
+			name:     "patch_parse_error_no_file_operations",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "patch contains no file operations"}},
+			},
+			wantKind: auditErrorPatchParse,
+		},
+		{
+			name:     "patch_parse_error_header_without_markers",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "patch contains file header without ---/+++ lines"}},
+			},
+			wantKind: auditErrorPatchParse,
+		},
+		{
+			name:     "patch_parse_error_binary_patch",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "binary patches are not supported by apply_patch"}},
+			},
+			wantKind: auditErrorPatchParse,
+		},
+		{
+			name:     "patch_parse_error_git_rename",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "git rename patches are not supported; use delete + create hunks instead"}},
+			},
+			wantKind: auditErrorPatchParse,
+		},
+		{
+			name:     "non_patch_tool_not_labeled_as_patch_error",
+			toolName: "run_bash",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "context mismatch while validating template"}},
+			},
+			wantKind: auditErrorInternal,
+		},
+		{
+			name:     "errcode_missing_secret_env",
+			toolName: "custom_search",
+			status:   auditStatusError,
+			err:      errcode.New(errcode.MissingSecretEnv, "missing required secret env API_KEY"),
+			wantKind: auditErrorAuthzDenied,
+		},
+		{
 			name:     "pr_gate_blocked",
 			toolName: "forge_workflow",
 			status:   auditStatusError,
@@ -242,6 +309,34 @@ func TestSanitizeAuditErrorSummaryRedactionAndBounds(t *testing.T) {
 		if strings.Contains(got, tc.leaked) {
 			t.Fatalf("secret %q leaked into summary: %q", tc.leaked, got)
 		}
+	}
+
+	// 2c. Scrubs non-apply_patch payloads: arbitrary URL query params, quoted file paths,
+	// upstream HTTP response bodies, and CLI exit output tails.
+	for _, tc := range []struct {
+		tool   string
+		raw    string
+		leaked string
+	}{
+		{"custom_search", `upstream request failed for https://api.example.com/search?custom_param=privateQuery99&foo=bar`, "privateQuery99"},
+		{"shared_assets", `inbox sync failed with HTTP 502: {"detail":"internal-upstream-body-leak"}`, "internal-upstream-body-leak"},
+		{"forge_workflow", `gh pr_list failed (exit 1): fatal: private stderr token-abc`, "private stderr"},
+		{"read_file", `open file "/workspaces/private/secret-path.env": permission denied`, "secret-path.env"},
+	} {
+		got := sanitizeAuditErrorSummary(tc.tool, tc.raw, redactor)
+		if strings.Contains(got, tc.leaked) {
+			t.Fatalf("non-apply_patch payload %q leaked into summary: %q", tc.leaked, got)
+		}
+	}
+
+	// 2d. Placeholder-collision secret (e.g. "REDACTED" / "REDA") must not reappear via regex placeholder.
+	t.Setenv("TEST_AUDIT_COLLIDE_SECRET", "REDACTED")
+	collideCfg := config.Default()
+	collideCfg.Credentials.GitHub.TokenEnv = "TEST_AUDIT_COLLIDE_SECRET"
+	collideRedactor := buildAuditRedactor(collideCfg)
+	gotCollide := sanitizeAuditErrorSummary("run_bash", "failed Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload REDACTED", collideRedactor)
+	if strings.Contains(gotCollide, "REDACTED") {
+		t.Fatalf("placeholder-colliding secret leaked into summary: %q", gotCollide)
 	}
 
 	// 3. UTF-8 safe truncation to <= maxAuditErrorSummaryBytes (160).

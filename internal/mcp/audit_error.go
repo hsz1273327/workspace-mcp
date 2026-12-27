@@ -37,11 +37,13 @@ const (
 var (
 	auditAuthHeaderRe          = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+`)
 	auditBearerTokenRe         = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	auditQuerySecretRe         = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|token|api[_-]?key|apikey|key|secret|password|passwd|pwd|auth|signature|sig|credential|client_secret)=)[^&\s"'<>]+`)
+	auditURLQueryFragmentRe    = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s"'<>?#]+)[?#][^\s"'<>]+`)
 	auditKVSecretRe            = regexp.MustCompile(`(?i)(["']?\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|client_secret|access_token|refresh_token|private_key|authorization)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}]+)`)
 	auditTokenPrefixRe         = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|pk|xoxb|xoxp|AIza)[A-Za-z0-9_-]{12,}\b`)
 	auditURLUserinfoRe         = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 	auditDoubleQuotedLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
+	auditHTTPBodyTailRe        = regexp.MustCompile(`(?i)(HTTP\s+\d{3}\s*:\s*).+$`)
+	auditCLIExitTailRe         = regexp.MustCompile(`(?i)(\(exit\s+-?\d+\)\s*:\s*).+$`)
 )
 
 func buildAuditRedactor(cfg *config.Config) *redact.Redactor {
@@ -131,15 +133,11 @@ func classifyAuditErrorKind(toolName, status string, code errcode.Code, err erro
 	switch {
 	case containsAny(lower, "access denied", "not permitted", "permission denied", "unauthorized", "forbidden"):
 		return auditErrorAuthzDenied
-	case toolName == "apply_patch" && containsAny(lower, "context mismatch", "delete mismatch", "does not match", "reached eof"):
+	case toolName == "apply_patch" && containsAny(lower, "context mismatch", "delete mismatch", "does not match", "reached eof", "beyond eof", "overlaps previous hunk", "does not remove all file contents"):
 		return auditErrorPatchContextMismatch
-	case containsAny(lower, "context mismatch"):
-		return auditErrorPatchContextMismatch
-	case toolName == "apply_patch" && containsAny(lower, "unexpected line", "unterminated hunk", "malformed hunk", "invalid old range", "invalid new range", "line count mismatch", "expected +++ header", "mismatched paths", "patch cannot have both"):
+	case toolName == "apply_patch" && containsAny(lower, "patch cannot be empty", "patch contains no file operations", "patch contains file header without", "binary patches are not supported", "git rename patches are not supported", "unsupported patch operation", "contains no hunks", "more than once", "unexpected line", "unterminated hunk", "malformed hunk", "invalid old range", "invalid new range", "invalid start", "invalid count", "line count mismatch", "expected +++ header", "mismatched paths", "patch cannot have both", "invalid hunk", "truncated hunk", "invalid patch", "empty patch", "no file patches", "missing ---", "missing +++"):
 		return auditErrorPatchParse
-	case containsAny(lower, "invalid hunk", "truncated hunk", "invalid patch", "empty patch", "no file patches", "missing ---", "missing +++"):
-		return auditErrorPatchParse
-	case containsAny(lower, "pr gate blocked", "forge workflow pr gate", "git commit policy", "permanently unsupported", "blocked by policy", "symlink", "path traversal", "outside workspace", "disallowed", "not allowed", "redirect_blocked"):
+	case containsAny(lower, "pr gate blocked", "forge workflow pr gate", "git commit policy", "permanently unsupported", "blocked by policy", "symlink", "path traversal", "outside workspace", "disallowed", "not allowed", "redirect_blocked", ".git metadata"):
 		return auditErrorPolicyBlocked
 	case containsAny(lower, "deadline exceeded", "timed out", "timeout"):
 		return auditErrorTimeout
@@ -147,7 +145,7 @@ func classifyAuditErrorKind(toolName, status string, code errcode.Code, err erro
 		return auditErrorConflictBusy
 	case containsAny(lower, "no such file or directory", "not found", "does not exist", "unknown task", "unknown project", "unknown workspace"):
 		return auditErrorNotFound
-	case containsAny(lower, "invalid ", "invalid_params", "missing ", "required", "must be", "cannot be empty", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
+	case containsAny(lower, "invalid ", "invalid_params", "missing ", "required", "must be", "cannot be empty", "exceeds maximum", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
 		return auditErrorInvalidInput
 	case containsAny(lower, "connection refused", "no such host", "upstream", "dial tcp"):
 		return auditErrorUpstream
@@ -160,18 +158,24 @@ func classifyErrCode(code errcode.Code) (string, bool) {
 	switch code {
 	case "":
 		return "", false
+	case errcode.MissingSecretEnv:
+		return auditErrorAuthzDenied, true
 	case errcode.InvalidParams, errcode.InvalidArtifact:
 		return auditErrorInvalidInput, true
 	case errcode.UpstreamTimeout, errcode.QueueTimeout, errcode.ExecTimeout:
 		return auditErrorTimeout, true
-	case errcode.RepoBusy, errcode.QueueFull, errcode.PublishConflict, errcode.ServerShuttingDown:
+	case errcode.RepoBusy, errcode.QueueFull, errcode.PublishConflict, errcode.ServerShuttingDown, errcode.TaskKilled:
 		return auditErrorConflictBusy, true
-	case errcode.RedirectBlocked:
+	case errcode.RedirectBlocked, errcode.IsolationUnavailable:
 		return auditErrorPolicyBlocked, true
 	case errcode.UpstreamUnreachable, errcode.ResponseTooLarge, errcode.UnsupportedContentEncoding, errcode.UpstreamDecompressionFailed:
 		return auditErrorUpstream, true
-	default:
+	case errcode.ExecFailed:
 		return auditErrorInternal, true
+	default:
+		//Why: Let unmapped future error codes fall through to raw-text heuristics
+		// instead of eagerly collapsing them into internal_error.
+		return "", false
 	}
 }
 
@@ -200,17 +204,28 @@ func sanitizeAuditErrorSummary(toolName, raw string, redactor *redact.Redactor) 
 		if idx := strings.Index(s, "after --- "); idx >= 0 {
 			s = s[:idx+len("after --- ")] + "[OMITTED]"
 		}
-		s = auditDoubleQuotedLiteralRe.ReplaceAllString(s, "[OMITTED]")
 	}
+	//Why: Uniformly scrub double-quoted literals (Go %q paths, patch lines, quoted JSON values),
+	// upstream HTTP response bodies, and CLI exit output tails across all tools so arbitrary
+	// user/remote payloads cannot leak into stdout audit logs.
+	s = auditDoubleQuotedLiteralRe.ReplaceAllString(s, "[OMITTED]")
+	s = auditHTTPBodyTailRe.ReplaceAllString(s, "${1}[OMITTED]")
+	s = auditCLIExitTailRe.ReplaceAllString(s, "${1}[OMITTED]")
 	if redactor != nil {
 		s = redactor.ScrubString(s)
 	}
 	s = auditAuthHeaderRe.ReplaceAllString(s, "${1}"+redact.Placeholder)
 	s = auditBearerTokenRe.ReplaceAllString(s, "${1} "+redact.Placeholder)
-	s = auditQuerySecretRe.ReplaceAllString(s, "${1}"+redact.Placeholder)
+	s = auditURLUserinfoRe.ReplaceAllString(s, "${1}"+redact.Placeholder+"@")
+	s = auditURLQueryFragmentRe.ReplaceAllString(s, "${1}?"+redact.Placeholder)
 	s = auditKVSecretRe.ReplaceAllString(s, "${1}"+redact.Placeholder)
 	s = auditTokenPrefixRe.ReplaceAllString(s, redact.Placeholder)
-	s = auditURLUserinfoRe.ReplaceAllString(s, "${1}"+redact.Placeholder+"@")
+	//Why: Re-run configured secret redaction after regex placeholder insertion so a secret
+	// colliding with "[REDACTED]" or "[OMITTED]" (e.g. "REDACTED" / "REDA") is replaced by
+	// redactor's collision-safe fallback placeholder.
+	if redactor != nil {
+		s = redactor.ScrubString(s)
+	}
 	s = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
