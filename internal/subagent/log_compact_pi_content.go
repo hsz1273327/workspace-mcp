@@ -22,7 +22,7 @@ type assistantBlockHdr struct {
 // the 512 MiB container budget under 3 concurrent workers.
 func collectBoundedContentBlocks(trimmed []byte) (kept [][]byte, omittedBlocks int, ok bool) {
 	var lastOverflowText []byte
-	n := scanJSONArrayElements(trimmed, func(elem []byte) {
+	n := iterJSONArrayElements(trimmed, func(elem json.RawMessage) {
 		if len(elem) == 0 || bytes.Equal(elem, []byte("null")) {
 			return
 		}
@@ -30,7 +30,7 @@ func collectBoundedContentBlocks(trimmed []byte) (kept [][]byte, omittedBlocks i
 			if kept == nil {
 				kept = make([][]byte, 0, 16)
 			}
-			kept = append(kept, elem)
+			kept = append(kept, bytes.Clone(elem))
 			return
 		}
 		omittedBlocks++
@@ -39,7 +39,7 @@ func collectBoundedContentBlocks(trimmed []byte) (kept [][]byte, omittedBlocks i
 				Type string `json:"type"`
 			}
 			if json.Unmarshal(elem, &t) == nil && t.Type == "text" {
-				lastOverflowText = elem
+				lastOverflowText = bytes.Clone(elem)
 			}
 		}
 	})

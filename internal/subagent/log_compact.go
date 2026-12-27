@@ -193,7 +193,7 @@ func (c *StreamLogCompactor) enterOverflowLocked(frag []byte) {
 	trimmedLeft := bytes.TrimLeft(c.buf, " \t\r")
 	c.overflowJSON = len(trimmedLeft) > 0 && trimmedLeft[0] == '{'
 	if c.overflowJSON {
-		c.overflowType = probeJSONEventType(trimmedLeft)
+		c.overflowType = decodeJSONEventTypePrefix(trimmedLeft)
 		c.overflowPrefix = nil
 	} else {
 		prefix := c.buf
@@ -254,25 +254,29 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 		if len(line) == 0 {
 			return nil
 		}
-		return c.emitBoundedLineLocked(line, probeJSONEventType(line), origBytes)
+		return c.emitBoundedLineLocked(line, origBytes)
 	}
 	out, keep := c.compactLine(line)
 	if !keep || len(out) == 0 {
 		return nil
 	}
-	return c.emitBoundedLineLocked(out, probeJSONEventType(out), origBytes)
+	return c.emitBoundedLineLocked(out, origBytes)
 }
 
 // emitBoundedLineLocked enforces the hard maxCompactedOutputLineBytes ceiling
 // (1 MiB, strictly below task's 2 MiB maxJSONLLineBytes) so compacted output can
 // never silently exceed downstream line-reading limits.
-func (c *StreamLogCompactor) emitBoundedLineLocked(out []byte, evType string, origBytes int) error {
+func (c *StreamLogCompactor) emitBoundedLineLocked(out []byte, origBytes int) error {
 	if len(out) <= maxCompactedOutputLineBytes {
 		return c.emitLineLocked(out)
 	}
 	trimmed := bytes.TrimLeft(out, " \t\r")
 	if len(trimmed) > 0 && trimmed[0] == '{' {
-		stub, err := marshalCompactedStub(evType, origBytes)
+		var env struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(trimmed, &env)
+		stub, err := marshalCompactedStub(env.Type, origBytes)
 		if err != nil {
 			return nil
 		}
@@ -327,67 +331,44 @@ func marshalCompactedStub(evType string, origBytes int) ([]byte, error) {
 	})
 }
 
-// probeJSONEventType extracts the top-level `"type"` string field from a bounded
-// JSON object prefix while respecting brace depth and string literals.
-func probeJSONEventType(prefix []byte) string {
+// decodeJSONEventTypePrefix reads the top-level "type" string field from a
+// truncated JSON object prefix using stdlib encoding/json.NewDecoder so no
+// hand-rolled JSON string/brace/escape scanner is maintained.
+func decodeJSONEventTypePrefix(prefix []byte) string {
 	if len(prefix) > overflowTypeProbeBytes {
 		prefix = prefix[:overflowTypeProbeBytes]
 	}
-	trimmed := bytes.TrimLeft(prefix, " \t\r\n")
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	tok, err := dec.Token()
+	if err != nil {
 		return ""
 	}
-	depth := 0
-	for i := 0; i < len(trimmed); i++ {
-		switch trimmed[i] {
-		case '{', '[':
-			depth++
-		case '}', ']':
-			depth--
-		case '"':
-			end := scanJSONStringEnd(trimmed, i)
-			if end < 0 {
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return ""
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return ""
+		}
+		if key == "type" {
+			var val string
+			if err := dec.Decode(&val); err != nil {
 				return ""
 			}
-			if depth == 1 && bytes.Equal(trimmed[i:end+1], []byte(`"type"`)) {
-				rest := bytes.TrimLeft(trimmed[end+1:], " \t\r\n")
-				if len(rest) > 0 && rest[0] == ':' {
-					rest = bytes.TrimLeft(rest[1:], " \t\r\n")
-					if len(rest) > 0 && rest[0] == '"' {
-						valEnd := scanJSONStringEnd(rest, 0)
-						if valEnd < 0 {
-							return ""
-						}
-						var val string
-						if err := json.Unmarshal(rest[:valEnd+1], &val); err == nil {
-							return strings.TrimSpace(val)
-						}
-						return ""
-					}
-				}
-			}
-			i = end
+			return strings.TrimSpace(val)
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return ""
 		}
 	}
 	return ""
-}
-
-func scanJSONStringEnd(b []byte, start int) int {
-	escaped := false
-	for i := start + 1; i < len(b); i++ {
-		if escaped {
-			escaped = false
-			continue
-		}
-		if b[i] == '\\' {
-			escaped = true
-			continue
-		}
-		if b[i] == '"' {
-			return i
-		}
-	}
-	return -1
 }
 
 // compactTruncateUTF8Bytes returns a valid UTF-8 string prefix of raw bounded to

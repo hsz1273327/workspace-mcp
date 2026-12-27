@@ -6,25 +6,6 @@ import (
 	"strings"
 )
 
-func isDroppablePiEventType(evType string) bool {
-	switch evType {
-	case "message_update", "tool_execution_update", "message_start", "turn_start", "agent_start":
-		return true
-	default:
-		return false
-	}
-}
-
-// ShouldDropPiJSONLPrefix returns true when a bounded JSONL line prefix has a
-// top-level "type" field matching a droppable high-frequency pi streaming event.
-func ShouldDropPiJSONLPrefix(prefix []byte) bool {
-	trimmed := bytes.TrimLeft(prefix, " \t\r")
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return false
-	}
-	return isDroppablePiEventType(probeJSONEventType(trimmed))
-}
-
 type piCompactEnvelope struct {
 	Type         string          `json:"type"`
 	ID           string          `json:"id"`
@@ -42,14 +23,12 @@ type piCompactEnvelope struct {
 	ToolResults jsonArrayCount  `json:"toolResults"`
 }
 
-// jsonArrayCount counts top-level elements of a JSON array with zero heap allocations.
-// Why: turn_end.toolResults can carry multi-MiB tool outputs that are never emitted;
-// scanning raw validated JSON bytes directly avoids Decoder.Token string allocations.
+// jsonArrayCount counts top-level elements of a JSON array using streaming
+// encoding/json.NewDecoder so large arrays never allocate []json.RawMessage.
 type jsonArrayCount int
 
 func (c *jsonArrayCount) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	n := scanJSONArrayElements(trimmed, nil)
+	n := iterJSONArrayElements(data, nil)
 	if n < 0 {
 		*c = 0
 		return nil
@@ -58,66 +37,39 @@ func (c *jsonArrayCount) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// scanJSONArrayElements walks top-level elements of a validated JSON array with
-// zero heap allocations, invoking fn (when non-nil) with each trimmed element slice.
-func scanJSONArrayElements(trimmed []byte, fn func(elem []byte)) int {
-	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+// iterJSONArrayElements streams top-level elements of a JSON array using stdlib
+// encoding/json.NewDecoder, reusing a single buffer to avoid slice amplification.
+// Callers that retain elem past the callback must clone it.
+func iterJSONArrayElements(raw []byte, fn func(elem json.RawMessage)) int {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
 		return -1
 	}
-	n, depth, elemStart := 0, 0, -1
-	for i := 1; i < len(trimmed); i++ {
-		ch := trimmed[i]
-		if ch == '"' {
-			if depth == 0 && elemStart < 0 {
-				elemStart = i
-			}
-			end := scanJSONStringEnd(trimmed, i)
-			if end < 0 {
-				return -1
-			}
-			i = end
-			continue
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '[' {
+		return -1
+	}
+	var elem json.RawMessage
+	n := 0
+	for dec.More() {
+		elem = elem[:0]
+		if err := dec.Decode(&elem); err != nil {
+			return -1
 		}
-		if depth == 0 {
-			switch ch {
-			case ' ', '\t', '\r', '\n':
-				continue
-			case ']':
-				if elemStart >= 0 {
-					if fn != nil {
-						fn(bytes.TrimSpace(trimmed[elemStart:i]))
-					}
-					n++
-				}
-				return n
-			case ',':
-				if elemStart >= 0 {
-					if fn != nil {
-						fn(bytes.TrimSpace(trimmed[elemStart:i]))
-					}
-					n++
-					elemStart = -1
-				}
-			case '{', '[':
-				if elemStart < 0 {
-					elemStart = i
-				}
-				depth++
-			default:
-				if elemStart < 0 {
-					elemStart = i
-				}
-			}
-			continue
-		}
-		switch ch {
-		case '{', '[':
-			depth++
-		case '}', ']':
-			depth--
+		n++
+		if fn != nil {
+			fn(bytes.TrimSpace(elem))
 		}
 	}
-	return -1
+	endTok, err := dec.Token()
+	if err != nil {
+		return -1
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+		return -1
+	}
+	return n
 }
 
 // CompactPiJSONLLine filters high-frequency `pi --mode json` streaming deltas and
@@ -365,7 +317,7 @@ func compactPiAgentEnd(env piCompactEnvelope, fallback []byte) []byte {
 	// only that compacted assistant message preserves 100% parser parity at <1% size.
 	// Scan env.Messages zero-copy so sparse/null-heavy arrays never allocate []json.RawMessage.
 	var lastAssistantRaw []byte
-	origCount := scanJSONArrayElements(bytes.TrimSpace(env.Messages), func(elem []byte) {
+	origCount := iterJSONArrayElements(env.Messages, func(elem json.RawMessage) {
 		if len(elem) == 0 || elem[0] != '{' {
 			return
 		}
@@ -383,7 +335,7 @@ func compactPiAgentEnd(env piCompactEnvelope, fallback []byte) []byte {
 			Usage        json.RawMessage `json:"usage,omitempty"`
 		}
 		if json.Unmarshal(elem, &hdr) == nil && strings.EqualFold(strings.TrimSpace(hdr.Role), "assistant") {
-			lastAssistantRaw = elem
+			lastAssistantRaw = bytes.Clone(elem)
 		}
 	})
 	if origCount < 0 {
