@@ -42,9 +42,11 @@ var (
 	auditTokenPrefixRe         = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|pk|xoxb|xoxp|AIza)[A-Za-z0-9_-]{12,}\b`)
 	auditURLUserinfoRe         = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 	auditDoubleQuotedLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
+	auditSingleQuotedLiteralRe = regexp.MustCompile(`'(?:\\.|[^'\\])*'`)
 	auditHTTPBodyTailRe        = regexp.MustCompile(`(?i)(HTTP\s+\d{3}\s*:\s*).+$`)
 	auditCLIExitTailRe         = regexp.MustCompile(`(?i)(\(exit=?\s*-?\d+[^)]*\)\s*:\s*).+$`)
-	auditDevContainerOutputRe  = regexp.MustCompile(`(?i)(devcontainer\s+(?:up|rebuild)\s+(?:failed|timed\s+out)\b[^:]*:\s*[^()]+)\(.+$`)
+	auditParenOutputTailRe     = regexp.MustCompile(`(?i)(\b(?:exit\s+status\s+-?\d+|context\s+deadline\s+exceeded)\s*)\(.+$`)
+	auditAbsPathRe             = regexp.MustCompile(`(^|[\s(:=])(/[^\s"'<>(),;]+/[^\s"'<>(),;]+)`)
 )
 
 func buildAuditRedactor(cfg *config.Config) *redact.Redactor {
@@ -125,14 +127,16 @@ func classifyAuditErrorKind(toolName, status string, code errcode.Code, err erro
 	if status == auditStatusDenied || errors.Is(err, errAccessDenied) {
 		return auditErrorAuthzDenied
 	}
+	//Why: Honor explicit errcode.Code before wrapped OS/context sentinels so errors like
+	// errcode.Wrap(ExecFailed, ..., os.ErrNotExist) preserve their structured category.
+	if kind, ok := classifyErrCode(code); ok {
+		return kind
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return auditErrorTimeout
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return auditErrorNotFound
-	}
-	if kind, ok := classifyErrCode(code); ok {
-		return kind
 	}
 
 	lower := strings.ToLower(scrubbedText)
@@ -141,18 +145,18 @@ func classifyAuditErrorKind(toolName, status string, code errcode.Code, err erro
 		return auditErrorPatchContextMismatch
 	case toolName == "apply_patch" && containsAny(lower, "patch cannot be empty", "patch contains no file operations", "patch contains file header without", "binary patches are not supported", "git rename patches are not supported", "unsupported patch operation", "contains no hunks", "more than once", "unexpected line", "unterminated hunk", "malformed hunk", "invalid old range", "invalid new range", "invalid start", "invalid count", "line count mismatch", "expected +++ header", "mismatched paths", "patch cannot have both", "invalid hunk", "truncated hunk", "invalid patch", "empty patch", "no file patches", "missing ---", "missing +++"):
 		return auditErrorPatchParse
-	case containsAny(lower, "access denied", "not permitted", "unauthorized", "forbidden"):
+	case containsAny(lower, "access denied", "not permitted", "unauthorized"):
 		return auditErrorAuthzDenied
-	case containsAny(lower, "pr gate blocked", "forge workflow pr gate", "git commit policy", "permanently unsupported", "blocked by policy", "symlink", "path traversal", "outside workspace", "disallowed", "not allowed", "redirect_blocked", ".git metadata"):
+	case containsAny(lower, "pr gate blocked", "forge workflow pr gate", "git commit policy", "permanently unsupported", "blocked by policy", "symlink", "path traversal", "outside workspace", "disallowed", "not allowed", "redirect_blocked", ".git metadata", "forbidden"):
 		return auditErrorPolicyBlocked
-	case containsAny(lower, "deadline exceeded", "timed out", "timeout"):
+	case containsAny(lower, "invalid ", "invalid_params", "missing ", "required", "must be", "cannot be empty", "exceeds maximum", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
+		return auditErrorInvalidInput
+	case containsAny(lower, "deadline exceeded", "timed out", "timeout exceeded", "request timeout", "i/o timeout"):
 		return auditErrorTimeout
 	case containsAny(lower, "another command or background task is active", "repo_busy", "queue_full", "already exists", "conflict"):
 		return auditErrorConflictBusy
 	case containsAny(lower, "no such file or directory", "not found", "does not exist", "unknown task", "unknown project", "unknown workspace"):
 		return auditErrorNotFound
-	case containsAny(lower, "invalid ", "invalid_params", "missing ", "required", "must be", "cannot be empty", "exceeds maximum", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
-		return auditErrorInvalidInput
 	case containsAny(lower, "connection refused", "no such host", "upstream", "dial tcp"):
 		return auditErrorUpstream
 	default:
@@ -215,13 +219,15 @@ func scrubAuditErrorPayloads(toolName, raw string) string {
 			s = s[:idx+len("after --- ")] + "[OMITTED]"
 		}
 	}
-	//Why: Uniformly scrub double-quoted literals (Go %q paths, patch lines, quoted JSON values),
-	// upstream HTTP response bodies, CLI exit output tails, and DevContainer combined output
+	//Why: Uniformly scrub quoted literals (Go %q paths, single-quoted paths, patch lines, JSON),
+	// upstream HTTP response bodies, CLI/subprocess exit output tails, and absolute host paths
 	// across all tools so arbitrary user/remote payloads cannot leak into stdout audit logs.
 	s = auditDoubleQuotedLiteralRe.ReplaceAllString(s, "[OMITTED]")
+	s = auditSingleQuotedLiteralRe.ReplaceAllString(s, "[OMITTED]")
 	s = auditHTTPBodyTailRe.ReplaceAllString(s, "${1}[OMITTED]")
 	s = auditCLIExitTailRe.ReplaceAllString(s, "${1}[OMITTED]")
-	s = auditDevContainerOutputRe.ReplaceAllString(s, "${1}([OMITTED])")
+	s = auditParenOutputTailRe.ReplaceAllString(s, "${1}([OMITTED])")
+	s = auditAbsPathRe.ReplaceAllString(s, "${1}[PATH]")
 	return s
 }
 

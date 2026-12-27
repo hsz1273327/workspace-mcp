@@ -198,6 +198,41 @@ func TestClassifyAuditErrorKind(t *testing.T) {
 			wantKind: auditErrorInternal,
 		},
 		{
+			name:     "timeout_sec_negative_is_invalid_input",
+			toolName: "run_bash",
+			status:   auditStatusError,
+			err:      errors.New("timeout_sec must be >= 0 (got -5)"),
+			wantKind: auditErrorInvalidInput,
+		},
+		{
+			name:     "timeout_sec_exceeds_max_is_invalid_input",
+			toolName: "run_bash",
+			status:   auditStatusError,
+			err:      errors.New("timeout_sec exceeds maximum supported duration (3600s)"),
+			wantKind: auditErrorInvalidInput,
+		},
+		{
+			name:     "devcontainer_forbidden_hook_is_policy_blocked",
+			toolName: "devcontainer_control",
+			status:   auditStatusError,
+			err:      errors.New("devcontainer.json initializeCommand is forbidden under workspace-mcp security policy"),
+			wantKind: auditErrorPolicyBlocked,
+		},
+		{
+			name:     "netguard_forbidden_header_is_policy_blocked",
+			toolName: "custom_search",
+			status:   auditStatusError,
+			err:      errors.New("header value contains forbidden control character"),
+			wantKind: auditErrorPolicyBlocked,
+		},
+		{
+			name:     "errcode_takes_precedence_over_wrapped_os_not_exist",
+			toolName: "create_preview_link",
+			status:   auditStatusError,
+			err:      errcode.Wrap(errcode.ExecFailed, "publish failed", os.ErrNotExist),
+			wantKind: auditErrorInternal,
+		},
+		{
 			name:     "pr_gate_blocked",
 			toolName: "forge_workflow",
 			status:   auditStatusError,
@@ -353,6 +388,9 @@ func TestSanitizeAuditErrorSummaryRedactionAndBounds(t *testing.T) {
 		{"devcontainer_control", `devcontainer up failed: exit status 1 (npm ERR! secret-build-output-123)`, "secret-build-output-123"},
 		{"devcontainer_control", `devcontainer rebuild failed: exit status 1 (docker build private-layer-456)`, "private-layer-456"},
 		{"devcontainer_control", `devcontainer up timed out (image pull or container build may still be needed); call devcontainer_control with action="up" and background=true, then wait with wait_bg/poll_bg before running commands: context deadline exceeded (raw-container-log-789)`, "raw-container-log-789"},
+		{"git_workflow", `git status failed: exit status 128 (fatal: detected dubious ownership in repository at '/workspaces/private-org/secret-repo')`, "dubious ownership"},
+		{"git_workflow", `git status failed: exit status 128 (fatal: detected dubious ownership in repository at '/workspaces/private-org/secret-repo')`, "/workspaces/private-org"},
+		{"read_file", `stat /workspaces/private-org/secret.env: no such file or directory`, "/workspaces/private-org"},
 	} {
 		got := sanitizeAuditErrorSummary(tc.tool, tc.raw, redactor)
 		if strings.Contains(got, tc.leaked) {
