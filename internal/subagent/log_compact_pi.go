@@ -121,8 +121,17 @@ func CompactPiJSONLLine(line []byte) ([]byte, bool) {
 	}
 
 	var env piCompactEnvelope
-	if err := json.Unmarshal(trimmed, &env); err != nil || strings.TrimSpace(env.Type) == "" {
+	if err := json.Unmarshal(trimmed, &env); err != nil {
 		return line, true
+	}
+	if strings.TrimSpace(env.Type) == "" {
+		if len(trimmed) <= maxCompactUnknownEventBytes {
+			return trimmed, true
+		}
+		if stub, err := marshalCompactedStub("unknown", len(trimmed)); err == nil {
+			return stub, true
+		}
+		return trimmed, true
 	}
 
 	switch env.Type {
@@ -159,14 +168,14 @@ func compactPiSession(env piCompactEnvelope, trimmed []byte) []byte {
 		return trimmed
 	}
 	b, err := marshalCompactJSON(struct {
-		Type          string `json:"type"`
-		ID            string `json:"id,omitempty"`
-		Compacted     bool   `json:"compacted"`
-		Truncated     bool   `json:"truncated"`
-		OriginalBytes int    `json:"original_bytes"`
+		Type          string          `json:"type"`
+		ID            json.RawMessage `json:"id,omitempty"`
+		Compacted     bool            `json:"compacted"`
+		Truncated     bool            `json:"truncated"`
+		OriginalBytes int             `json:"original_bytes"`
 	}{
 		Type:          "session",
-		ID:            truncateUTF8String(strings.TrimSpace(env.ID), maxCompactUnknownEventBytes),
+		ID:            boundMetaJSONString(strings.TrimSpace(env.ID)),
 		Compacted:     true,
 		Truncated:     true,
 		OriginalBytes: len(trimmed),
@@ -416,11 +425,29 @@ func compactAssistantContent(raw json.RawMessage) json.RawMessage {
 	if err := json.Unmarshal(trimmed, &rawBlocks); err != nil {
 		return compactRawJSONValue(trimmed, maxCompactOtherBlockBytes)
 	}
+	type assistantBlockHdr struct {
+		Type      string          `json:"type"`
+		Text      string          `json:"text,omitempty"`
+		Thinking  string          `json:"thinking,omitempty"`
+		ID        string          `json:"id,omitempty"`
+		Name      string          `json:"name,omitempty"`
+		Arguments json.RawMessage `json:"arguments,omitempty"`
+	}
+	type parsedBlock struct {
+		hdr   assistantBlockHdr
+		valid bool
+	}
+	//Why: Decode block headers once up front so lastTextIdx and remainingTextBlocks
+	// always agree with the main loop even when "type" appears after byte 512.
+	parsed := make([]parsedBlock, len(rawBlocks))
 	lastTextIdx, remainingTextBlocks := -1, 0
 	for idx, rb := range rawBlocks {
-		if probeJSONEventType(rb) == "text" {
-			lastTextIdx = idx
-			remainingTextBlocks++
+		if err := json.Unmarshal(rb, &parsed[idx].hdr); err == nil {
+			parsed[idx].valid = true
+			if parsed[idx].hdr.Type == "text" {
+				lastTextIdx = idx
+				remainingTextBlocks++
+			}
 		}
 	}
 	out := make([]json.RawMessage, 0, len(rawBlocks))
@@ -431,22 +458,15 @@ func compactAssistantContent(raw json.RawMessage) json.RawMessage {
 	remainingNonTextEncoded := maxCompactNonTextBlocksBytes
 	omittedTextBytes := 0
 	for idx, rb := range rawBlocks {
-		var hdr struct {
-			Type      string          `json:"type"`
-			Text      string          `json:"text,omitempty"`
-			Thinking  string          `json:"thinking,omitempty"`
-			ID        string          `json:"id,omitempty"`
-			Name      string          `json:"name,omitempty"`
-			Arguments json.RawMessage `json:"arguments,omitempty"`
-		}
-		if err := json.Unmarshal(rb, &hdr); err != nil {
+		if !parsed[idx].valid {
 			compacted := compactRawJSONValue(rb, maxCompactOtherBlockBytes)
-			if len(compacted)+1 <= remainingNonTextEncoded {
+			if len(compacted) > 0 && len(compacted)+1 <= remainingNonTextEncoded {
 				remainingNonTextEncoded -= len(compacted) + 1
 				out = append(out, compacted)
 			}
 			continue
 		}
+		hdr := parsed[idx].hdr
 		switch hdr.Type {
 		case "text":
 			blockBudget := remainingTextEncoded
@@ -519,7 +539,7 @@ func compactAssistantContent(raw json.RawMessage) json.RawMessage {
 			}
 		default:
 			compacted := compactRawJSONValue(rb, maxCompactOtherBlockBytes)
-			if len(compacted)+1 <= remainingNonTextEncoded {
+			if len(compacted) > 0 && len(compacted)+1 <= remainingNonTextEncoded {
 				remainingNonTextEncoded -= len(compacted) + 1
 				out = append(out, compacted)
 			}

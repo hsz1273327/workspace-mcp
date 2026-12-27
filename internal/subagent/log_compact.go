@@ -393,13 +393,17 @@ func marshalCompactJSON(v any) ([]byte, error) {
 }
 
 func marshalCompactedStub(evType string, origBytes int) ([]byte, error) {
+	evType = strings.TrimSpace(evType)
+	if evType == "" {
+		evType = "unknown"
+	}
 	return marshalCompactJSON(struct {
-		Type          string `json:"type"`
-		Compacted     bool   `json:"compacted"`
-		Truncated     bool   `json:"truncated"`
-		OriginalBytes int    `json:"original_bytes"`
+		Type          json.RawMessage `json:"type"`
+		Compacted     bool            `json:"compacted"`
+		Truncated     bool            `json:"truncated"`
+		OriginalBytes int             `json:"original_bytes"`
 	}{
-		Type:          evType,
+		Type:          marshalBoundedJSONString(evType, maxCompactMetaStringBytes),
 		Compacted:     true,
 		Truncated:     true,
 		OriginalBytes: origBytes,

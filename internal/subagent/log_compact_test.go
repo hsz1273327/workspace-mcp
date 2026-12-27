@@ -710,4 +710,61 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 				parsed.FinalText[max(0, len(parsed.FinalText)-80):])
 		}
 	})
+
+	t.Run("final text block with type key after byte 512 preserves verdict", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+		line := `{"type":"message_end","message":{"role":"assistant","content":[` +
+			`{"type":"text","text":"` + strings.Repeat("A", 1200*1024) + `"},` +
+			`{"text":"` + strings.Repeat("R", 2048) + `\n- **Verdict**: ` + "`APPROVE`" + `","type":"text"}` +
+			`],"stopReason":"stop"}}` + "\n"
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" {
+			t.Fatalf("expected sorted-key final text block Verdict=APPROVE preserved")
+		}
+	})
+
+	t.Run("many null content blocks are skipped and do not overflow 1 MiB ceiling", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+		nulls := strings.Repeat("null,", 150000)
+		line := `{"type":"message_end","message":{"role":"assistant","content":[` + nulls +
+			`{"type":"text","text":"` + strings.Repeat("V", 500*1024) + `\n- **Verdict**: ` + "`APPROVE`" + `"}` +
+			`],"stopReason":"stop"}}` + "\n"
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if out.Len() > maxCompactedOutputLineBytes+1 {
+			t.Fatalf("compacted line exceeded 1 MiB: %d B", out.Len())
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" {
+			t.Fatalf("expected FinalText verdict preserved with 150k null blocks")
+		}
+	})
+
+	t.Run("oversized unknown type and whitespace-only type emit bounded stubs", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+		bigUnknownType := `{"type":"` + strings.Repeat("U", 500*1024) + `","payload":"x"}` + "\n"
+		whitespaceType := `{"type":"   ","payload":"` + strings.Repeat("W", 20*1024) + `"}` + "\n"
+		if _, err := c.Write([]byte(bigUnknownType + whitespaceType)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if out.Len() > 1024 {
+			t.Fatalf("expected bounded unknown/whitespace-type stubs under 1 KiB, got %d B", out.Len())
+		}
+	})
 }
