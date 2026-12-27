@@ -371,3 +371,96 @@ func TestApplyPatchGitDiffSpecBoundaries(t *testing.T) {
 		t.Fatalf("doc.txt mismatch: got=%q err=%v", string(got), err)
 	}
 }
+
+func TestApplyPatchTraditionalPrefixAndMixedHeaders(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+
+	// 1. Traditional diff targeting a real b/ path must not strip b/.
+	if err := os.MkdirAll(filepath.Join(repoDir, "b", "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "b", "pkg", "file.go"), []byte("package pkg\n// old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bPathPatch := strings.Join([]string{
+		"--- b/pkg/file.go",
+		"+++ b/pkg/file.go",
+		"@@ -1,2 +1,2 @@",
+		" package pkg",
+		"-// old",
+		"+// new",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, bPathPatch, false); err != nil {
+		t.Fatalf("ApplyPatch traditional b/ path failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "b", "pkg", "file.go")); err != nil || string(got) != "package pkg\n// new\n" {
+		t.Fatalf("b/pkg/file.go mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 2. Traditional diff targeting a real a/ path must not strip a/ from OldName only.
+	if err := os.MkdirAll(filepath.Join(repoDir, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "a", "thing.txt"), []byte("before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	aPathPatch := strings.Join([]string{
+		"--- a/thing.txt",
+		"+++ a/thing.txt",
+		"@@ -1,1 +1,1 @@",
+		"-before",
+		"+after",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, aPathPatch, false); err != nil {
+		t.Fatalf("ApplyPatch traditional a/ path failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "a", "thing.txt")); err != nil || string(got) != "after\n" {
+		t.Fatalf("a/thing.txt mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 3. Mixed patch (diff --git file followed by traditional a/ + b/ file).
+	if err := os.WriteFile(filepath.Join(repoDir, "git.txt"), []byte("g1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "trad.txt"), []byte("t1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mixedPatch := strings.Join([]string{
+		"diff --git a/git.txt b/git.txt",
+		"--- a/git.txt",
+		"+++ b/git.txt",
+		"@@ -1,1 +1,1 @@",
+		"-g1",
+		"+g2",
+		"--- a/trad.txt",
+		"+++ b/trad.txt",
+		"@@ -1,1 +1,1 @@",
+		"-t1",
+		"+t2",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, mixedPatch, false); err != nil {
+		t.Fatalf("ApplyPatch mixed patch failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "git.txt")); err != nil || string(got) != "g2\n" {
+		t.Fatalf("git.txt mismatch: got=%q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "trad.txt")); err != nil || string(got) != "t2\n" {
+		t.Fatalf("trad.txt mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 4. Traditional diff with mismatched paths must fail closed instead of silently collapsing.
+	mismatchPatch := strings.Join([]string{
+		"--- a/git.txt",
+		"+++ b/trad.txt",
+		"@@ -1,1 +1,1 @@",
+		"-g2",
+		"+oops",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, mismatchPatch, true); err == nil || !strings.Contains(err.Error(), "mismatched paths") {
+		t.Fatalf("expected mismatched traditional diff rejection, got: %v", err)
+	}
+}
