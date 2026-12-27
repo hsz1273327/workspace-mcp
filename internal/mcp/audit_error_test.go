@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -532,18 +533,32 @@ func TestAuditMiddlewareErrorAndDeniedPaths(t *testing.T) {
 }
 
 func TestCustomAPIToolHandlerRecordsTypedErrorDirectly(t *testing.T) {
+	realMod, err := customapi.NewModule(customapi.Options{
+		Tools: []config.CustomAPIToolConfig{
+			{
+				ToolName:         "inventory_api",
+				URL:              "https://api.example.com",
+				Timeout:          config.Duration{Duration: 5 * time.Second},
+				MaxRequestBytes:  1024,
+				MaxResponseBytes: 4096,
+				MaxConcurrent:    2,
+				Endpoints:        []config.CustomAPIEndpointConfig{{Name: "get_item", Path: "/items", Method: "GET"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("customapi.NewModule: %v", err)
+	}
+	defer func() { _ = realMod.Close(context.Background()) }()
+
+	mod := &customAPISideloadModule{mod: realMod}
+	meta := realMod.Tools()[0]
+	toolHandler := mod.makeToolHandler(meta)
+
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, nil))
 	cfg := config.Default()
 	mw := auditReceivingMiddleware(logger, nil, nil, cfg)
-
-	mod := &customAPISideloadModule{}
-	meta := customapi.ToolMeta{
-		Name:        "inventory_api",
-		AllReadOnly: true,
-		Endpoints:   []customapi.EndpointMeta{{Name: "get_item", Method: "GET", Path: "/items/{id}"}},
-	}
-	toolHandler := mod.makeToolHandler(meta)
 	wrapped := mw(func(ctx context.Context, _ string, req sdkmcp.Request) (sdkmcp.Result, error) {
 		r, ok := req.(*sdkmcp.ServerRequest[*sdkmcp.CallToolParamsRaw])
 		if !ok {
@@ -557,31 +572,96 @@ func TestCustomAPIToolHandlerRecordsTypedErrorDirectly(t *testing.T) {
 		})
 	})
 
-	ctx := security.WithOAuthClientID(context.Background(), "client-custom-api")
-	req := &sdkmcp.ServerRequest[*sdkmcp.CallToolParamsRaw]{
-		Params: &sdkmcp.CallToolParamsRaw{
-			Name:      "inventory_api",
-			Arguments: json.RawMessage(`{"unknown_field": true}`),
-		},
-	}
-	_, _ = wrapped(ctx, "tools/call", req)
+	// 1. Decode failure records errcode.InvalidParams without leaking unknown field name.
+	t.Run("decode_invalid_params", func(t *testing.T) {
+		buf.Reset()
+		ctx := security.WithOAuthClientID(context.Background(), "client-custom-api")
+		req := &sdkmcp.ServerRequest[*sdkmcp.CallToolParamsRaw]{
+			Params: &sdkmcp.CallToolParamsRaw{
+				Name:      "inventory_api",
+				Arguments: json.RawMessage(`{"unknown_field": true}`),
+			},
+		}
+		_, _ = wrapped(ctx, "tools/call", req)
+		var rec map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+			t.Fatalf("unmarshal audit log: %v (raw=%q)", err, buf.String())
+		}
+		if rec["status"] != auditStatusError || rec["error_kind"] != auditErrorInvalidInput || rec["error_summary"] != "errcode:invalid_params" {
+			t.Fatalf("unexpected audit record: %+v", rec)
+		}
+		if strings.Contains(buf.String(), "unknown_field") {
+			t.Fatalf("caller field name leaked in audit log: %s", buf.String())
+		}
+	})
 
-	var rec map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
-		t.Fatalf("unmarshal audit log: %v (raw=%q)", err, buf.String())
-	}
-	if rec["status"] != auditStatusError {
-		t.Fatalf("status = %v, want %q", rec["status"], auditStatusError)
-	}
-	if rec["error_kind"] != auditErrorInvalidInput {
-		t.Fatalf("error_kind = %v, want %q", rec["error_kind"], auditErrorInvalidInput)
-	}
-	if rec["error_summary"] != "errcode:invalid_params" {
-		t.Fatalf("error_summary = %v, want %q", rec["error_summary"], "errcode:invalid_params")
-	}
-	if strings.Contains(buf.String(), "unknown_field") {
-		t.Fatalf("caller field name leaked in audit log: %s", buf.String())
-	}
+	// 2. Invoke returning *errcode.Error (unknown endpoint -> invalid_params) records directly on ctx.
+	t.Run("invoke_errcode_invalid_endpoint", func(t *testing.T) {
+		buf.Reset()
+		ctx := security.WithOAuthClientID(context.Background(), "client-custom-api")
+		req := &sdkmcp.ServerRequest[*sdkmcp.CallToolParamsRaw]{
+			Params: &sdkmcp.CallToolParamsRaw{
+				Name:      "inventory_api",
+				Arguments: json.RawMessage(`{"endpoint":"no_such_secret_ep"}`),
+			},
+		}
+		_, _ = wrapped(ctx, "tools/call", req)
+		var rec map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+			t.Fatalf("unmarshal audit log: %v (raw=%q)", err, buf.String())
+		}
+		if rec["status"] != auditStatusError || rec["error_kind"] != auditErrorInvalidInput || rec["error_summary"] != "errcode:invalid_params" {
+			t.Fatalf("unexpected audit record: %+v", rec)
+		}
+		if strings.Contains(buf.String(), "no_such_secret_ep") {
+			t.Fatalf("caller endpoint leaked in audit log: %s", buf.String())
+		}
+	})
+
+	// 3. Invoke returning non-errcode error (canceled context) records on ctx and fails closed to internal_error.
+	t.Run("invoke_canceled_context_non_errcode", func(t *testing.T) {
+		buf.Reset()
+		ctx, cancel := context.WithCancel(security.WithOAuthClientID(context.Background(), "client-custom-api"))
+		cancel()
+		req := &sdkmcp.ServerRequest[*sdkmcp.CallToolParamsRaw]{
+			Params: &sdkmcp.CallToolParamsRaw{
+				Name:      "inventory_api",
+				Arguments: json.RawMessage(`{"endpoint":"get_item"}`),
+			},
+		}
+		_, callErr := wrapped(ctx, "tools/call", req)
+		if !errors.Is(callErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", callErr)
+		}
+		var rec map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+			t.Fatalf("unmarshal audit log: %v (raw=%q)", err, buf.String())
+		}
+		if rec["status"] != auditStatusError || rec["error_kind"] != auditErrorInternal || rec["error_summary"] != "tool execution failed" {
+			t.Fatalf("unexpected audit record: %+v", rec)
+		}
+	})
+
+	// 4. Invoke returning *errcode.Error after StopAccepting (server_shutting_down -> conflict_busy).
+	t.Run("invoke_errcode_server_shutting_down", func(t *testing.T) {
+		realMod.StopAccepting()
+		buf.Reset()
+		ctx := security.WithOAuthClientID(context.Background(), "client-custom-api")
+		req := &sdkmcp.ServerRequest[*sdkmcp.CallToolParamsRaw]{
+			Params: &sdkmcp.CallToolParamsRaw{
+				Name:      "inventory_api",
+				Arguments: json.RawMessage(`{"endpoint":"get_item"}`),
+			},
+		}
+		_, _ = wrapped(ctx, "tools/call", req)
+		var rec map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+			t.Fatalf("unmarshal audit log: %v (raw=%q)", err, buf.String())
+		}
+		if rec["status"] != auditStatusError || rec["error_kind"] != auditErrorConflictBusy || rec["error_summary"] != "errcode:server_shutting_down" {
+			t.Fatalf("unexpected audit record: %+v", rec)
+		}
+	})
 }
 
 func TestProducerSideTaggingCoversValidationErrors(t *testing.T) {
@@ -591,9 +671,39 @@ func TestProducerSideTaggingCoversValidationErrors(t *testing.T) {
 		t.Fatalf("parseOptionalTimeoutSec = (%q, %q), want (invalid_input, errcode:invalid_params)", kind, summary)
 	}
 
+	if _, _, err := workspace.ValidateMediaBytes("empty.png", nil); err == nil {
+		t.Fatal("expected empty media error")
+	} else if kind, summary := classifyAndSummarizeAuditError("read_media", auditStatusError, nil, err); kind != auditErrorInvalidInput || summary != "errcode:invalid_params" {
+		t.Fatalf("ValidateMediaBytes(empty) = (%q, %q), want (invalid_input, errcode:invalid_params)", kind, summary)
+	}
+
 	if _, _, err := workspace.ValidateMediaBytes("sample.txt", []byte("not-a-media-file")); err == nil {
 		t.Fatal("expected unsupported media error")
 	} else if kind, summary := classifyAndSummarizeAuditError("read_media", auditStatusError, nil, err); kind != auditErrorInvalidInput || summary != "errcode:invalid_params" {
-		t.Fatalf("ValidateMediaBytes = (%q, %q), want (invalid_input, errcode:invalid_params)", kind, summary)
+		t.Fatalf("ValidateMediaBytes(unsupported) = (%q, %q), want (invalid_input, errcode:invalid_params)", kind, summary)
+	}
+
+	if _, err := workspace.ValidateImageBytes("empty.png", nil); err == nil {
+		t.Fatal("expected empty image error")
+	} else if kind, summary := classifyAndSummarizeAuditError("read_media", auditStatusError, nil, err); kind != auditErrorInvalidInput || summary != "errcode:invalid_params" {
+		t.Fatalf("ValidateImageBytes(empty) = (%q, %q), want (invalid_input, errcode:invalid_params)", kind, summary)
+	}
+
+	if _, err := workspace.ValidateAudioBytes("empty.wav", nil); err == nil {
+		t.Fatal("expected empty audio error")
+	} else if kind, summary := classifyAndSummarizeAuditError("read_media", auditStatusError, nil, err); kind != auditErrorInvalidInput || summary != "errcode:invalid_params" {
+		t.Fatalf("ValidateAudioBytes(empty) = (%q, %q), want (invalid_input, errcode:invalid_params)", kind, summary)
+	}
+
+	if _, err := security.ParseSafeRelSegments(".git/config", true); err == nil {
+		t.Fatal("expected .git policy error")
+	} else if kind, summary := classifyAndSummarizeAuditError("read_file", auditStatusError, nil, err); kind != auditErrorPolicyBlocked || summary != "blocked by workspace path policy" {
+		t.Fatalf("ParseSafeRelSegments(.git/config) = (%q, %q), want (policy_blocked, blocked by workspace path policy)", kind, summary)
+	}
+
+	if _, err := security.ParseSafeRelSegments("../escape.txt", true); err == nil {
+		t.Fatal("expected invalid segment error")
+	} else if kind, summary := classifyAndSummarizeAuditError("read_file", auditStatusError, nil, err); kind != auditErrorInvalidInput || summary != "invalid tool parameters" {
+		t.Fatalf("ParseSafeRelSegments(../escape.txt) = (%q, %q), want (invalid_input, invalid tool parameters)", kind, summary)
 	}
 }

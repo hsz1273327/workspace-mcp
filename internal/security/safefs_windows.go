@@ -206,7 +206,7 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	}
 	if opts.RegularOnly && !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, fmt.Errorf("safefs: %q is not a regular file", rel)
+		return nil, pathInvalidErrorf("safefs: %q is not a regular file", rel)
 	}
 
 	var byHandle windows.ByHandleFileInformation
@@ -218,11 +218,11 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	}
 	if denyHardlinks && byHandle.NumberOfLinks != 1 {
 		_ = f.Close()
-		return nil, fmt.Errorf("safefs: %q rejected due to hardlink link count", rel)
+		return nil, pathPolicyErrorf("safefs: %q rejected due to hardlink link count", rel)
 	}
 	if opts.DenyGitMetadata && isSameAsGitConfigHandle(root.dirHandle, &byHandle) {
 		_ = f.Close()
-		return nil, fmt.Errorf("safefs: %q resolves to .git/config metadata", rel)
+		return nil, pathPolicyErrorf("safefs: %q resolves to .git/config metadata", rel)
 	}
 	return f, nil
 }
@@ -254,13 +254,13 @@ func openNoReparseStepwiseWindows(rootHandle windows.Handle, segments []string, 
 		}
 		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 			_ = windows.CloseHandle(next)
-			return 0, fmt.Errorf("safefs: %q traverses symlink or reparse point", origRel)
+			return 0, pathPolicyErrorf("safefs: %q traverses symlink or reparse point", origRel)
 		}
 		//Why: Reject any alternate NTFS name (e.g. 8.3 short name like GIT~1) whose
 		// volume+file ID matches the repository's .git directory.
 		if denyGitDirID != nil && sameWindowsFileID(&fi, denyGitDirID) {
 			_ = windows.CloseHandle(next)
-			return 0, fmt.Errorf("safefs: %q traverses protected .git metadata", origRel)
+			return 0, pathPolicyErrorf("safefs: %q traverses protected .git metadata", origRel)
 		}
 		cur = next
 		owned = true
@@ -285,11 +285,11 @@ func openNoReparseStepwiseWindows(rootHandle windows.Handle, segments []string, 
 	}
 	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		_ = windows.CloseHandle(leafHandle)
-		return 0, fmt.Errorf("safefs: %q traverses symlink or reparse point", origRel)
+		return 0, pathPolicyErrorf("safefs: %q traverses symlink or reparse point", origRel)
 	}
 	if denyGitDirID != nil && sameWindowsFileID(&fi, denyGitDirID) {
 		_ = windows.CloseHandle(leafHandle)
-		return 0, fmt.Errorf("safefs: %q resolves to protected .git metadata", origRel)
+		return 0, pathPolicyErrorf("safefs: %q resolves to protected .git metadata", origRel)
 	}
 	return leafHandle, nil
 }

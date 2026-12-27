@@ -48,17 +48,17 @@ type ReadAudioResult struct {
 // (strictly PNG, JPEG, WebP, or GIF; rejects SVG and non-raster files).
 func ValidateImageBytes(label string, data []byte) (string, error) {
 	if len(data) == 0 {
-		return "", fmt.Errorf("image file %q is empty", label)
+		return "", errcode.New(errcode.InvalidParams, fmt.Sprintf("image file %q is empty", label))
 	}
 	if int64(len(data)) > MaxReadImageBytes {
-		return "", fmt.Errorf("image file %q exceeds maximum readable size of %d bytes", label, MaxReadImageBytes)
+		return "", errcode.New(errcode.InvalidParams, fmt.Sprintf("image file %q exceeds maximum readable size of %d bytes", label, MaxReadImageBytes))
 	}
 	mimeType := http.DetectContentType(data)
 	switch mimeType {
 	case "image/png", "image/jpeg", "image/webp", "image/gif":
 		return mimeType, nil
 	default:
-		return "", fmt.Errorf("file %q has unsupported media type %q (only PNG, JPEG, WebP, and GIF are allowed)", label, mimeType)
+		return "", errcode.New(errcode.InvalidParams, fmt.Sprintf("file %q has unsupported media type %q (only PNG, JPEG, WebP, and GIF are allowed)", label, mimeType))
 	}
 }
 
@@ -66,18 +66,18 @@ func ValidateImageBytes(label string, data []byte) (string, error) {
 // (strictly WAV, MP3, OGG, FLAC, M4A/MP4 audio, AAC ADTS, or WebM audio).
 func ValidateAudioBytes(label string, data []byte) (string, error) {
 	if len(data) == 0 {
-		return "", fmt.Errorf("audio file %q is empty", label)
+		return "", errcode.New(errcode.InvalidParams, fmt.Sprintf("audio file %q is empty", label))
 	}
 	if int64(len(data)) > MaxReadAudioBytes {
-		return "", fmt.Errorf("audio file %q exceeds maximum readable size of %d bytes", label, MaxReadAudioBytes)
+		return "", errcode.New(errcode.InvalidParams, fmt.Sprintf("audio file %q exceeds maximum readable size of %d bytes", label, MaxReadAudioBytes))
 	}
 	switch strings.ToLower(filepath.Ext(strings.TrimSpace(label))) {
 	case ".m4v", ".mov", ".mkv", ".avi", ".wmv", ".flv":
-		return "", fmt.Errorf("file %q has unsupported video extension (read_media supports images and audio only)", label)
+		return "", errcode.New(errcode.InvalidParams, fmt.Sprintf("file %q has unsupported video extension (read_media supports images and audio only)", label))
 	}
 	mimeType := detectAudioMIME(data)
 	if mimeType == "" {
-		return "", fmt.Errorf("file %q has unsupported audio format (supported: WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM)", label)
+		return "", errcode.New(errcode.InvalidParams, fmt.Sprintf("file %q has unsupported audio format (supported: WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM)", label))
 	}
 	return mimeType, nil
 }
@@ -141,7 +141,7 @@ func detectAudioMIME(data []byte) string {
 // Returns mediaType ("image" or "audio") and detected MIME type.
 func ValidateMediaBytes(label string, data []byte) (string, string, error) {
 	if len(data) == 0 {
-		return "", "", fmt.Errorf("media file %q is empty", label)
+		return "", "", errcode.New(errcode.InvalidParams, fmt.Sprintf("media file %q is empty", label))
 	}
 	if int64(len(data)) > MaxReadMediaBytes {
 		return "", "", errcode.New(errcode.InvalidParams, fmt.Sprintf("media file %q exceeds maximum readable size of %d bytes", label, MaxReadMediaBytes))
@@ -228,10 +228,10 @@ func (s *Service) ReadAudio(target string) (*ReadAudioResult, error) {
 		return nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("path %q is not a regular file", target))
 	}
 	if stat.Size() == 0 {
-		return nil, fmt.Errorf("audio file %q is empty", target)
+		return nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("audio file %q is empty", target))
 	}
 	if stat.Size() > MaxReadAudioBytes {
-		return nil, fmt.Errorf("audio file %q exceeds maximum readable size of %d bytes", target, MaxReadAudioBytes)
+		return nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("audio file %q exceeds maximum readable size of %d bytes", target, MaxReadAudioBytes))
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, MaxReadAudioBytes+1))
