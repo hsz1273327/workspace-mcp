@@ -201,6 +201,10 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		{"mixed_quotes_gh", `"g"'h' auth token`, "gh"},
 		{"redirect_target_cmdsubst", `echo ok > $(tea pr list)`, "tea"},
 		{"process_subst_gh", `cat <(gh issue list)`, "gh"},
+		{"param_exp_default_subst_gh", `echo ${FOO:-$(gh auth token)}`, "gh"},
+		{"arithm_exp_subst_gh", `echo $(( $(gh auth token) + 1 ))`, "gh"},
+		{"array_index_subst_gh", `arr[$(gh auth token)]=1`, "gh"},
+		{"param_exp_default_subst_tea_cmdpos", `${FOO:-$(tea pr list)}`, "tea"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -222,5 +226,17 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 	}
 	if isRecognizedTestCommand(`coproc go test ./...`) {
 		t.Fatal("expected coprocess test command to fail closed")
+	}
+	if isRecognizedTestCommand("go test ./... && echo ok\ntrue") {
+		t.Fatal("expected non-terminal && test chain masked by trailing true to be rejected")
+	}
+	if isRecognizedTestCommand("false && set -e\ngo test ./...\ntrue") {
+		t.Fatal("expected conditional set -e not to unmask trailing true")
+	}
+	if !isRecognizedTestCommand("cd sub && go test ./... && echo ok") {
+		t.Fatal("expected terminal && test chain to be accepted")
+	}
+	if !isRecognizedTestCommand("set -e\ngo test ./...\necho done") {
+		t.Fatal("expected unconditional set -e test script to be accepted")
 	}
 }

@@ -175,19 +175,11 @@ func extractCallNonFlagArgs(stmt *syntax.Stmt) []string {
 
 func inspectCallExpr(call *syntax.CallExpr, redirs []*syntax.Redirect, pipedInputs []string, depth int) (string, bool) {
 	for _, a := range call.Assigns {
-		if a.Value != nil {
-			if _, _, fb, blocked := evalWordAndScanSubsts(a.Value, depth); blocked {
-				return fb, true
-			}
-		}
-		if a.Array != nil {
-			for _, elem := range a.Array.Elems {
-				if elem.Value != nil {
-					if _, _, fb, blocked := evalWordAndScanSubsts(elem.Value, depth); blocked {
-						return fb, true
-					}
-				}
-			}
+		//Why: Walk the entire assignment AST (including a.Index, a.Value, and array element
+		// indices/values) so nested command substitutions like arr[$(gh auth token)]=1 are
+		// always inspected.
+		if _, fb, blocked := scanNodeSubsts(a, depth); blocked {
+			return fb, true
 		}
 	}
 
@@ -431,40 +423,43 @@ func (s *callGuardState) handleShellInterpArg(tok string, hasSubst bool) (string
 	return "", false
 }
 
+// scanNodeSubsts walks any AST node via syntax.Walk and recursively inspects every
+// embedded *syntax.CmdSubst and *syntax.ProcSubst (including inside ParamExp, ArithmExp,
+// ExtGlob, DblQuoted, and assignment/array indices).
+func scanNodeSubsts(root syntax.Node, depth int) (hasSubst bool, forbidden string, blocked bool) {
+	if root == nil {
+		return false, "", false
+	}
+	syntax.Walk(root, func(n syntax.Node) bool {
+		if blocked || n == nil {
+			return false
+		}
+		switch node := n.(type) {
+		case *syntax.CmdSubst:
+			hasSubst = true
+			if fb, b := inspectShellStmts(node.Stmts, nil, depth+1); b {
+				forbidden, blocked = fb, true
+			}
+			return false
+		case *syntax.ProcSubst:
+			hasSubst = true
+			if fb, b := inspectShellStmts(node.Stmts, nil, depth+1); b {
+				forbidden, blocked = fb, true
+			}
+			return false
+		}
+		return true
+	})
+	return hasSubst, forbidden, blocked
+}
+
 // evalWordAndScanSubsts recursively inspects any command/process substitutions inside w
 // and decodes the remaining static word parts via mvdan.cc/sh/v3/expand.Literal.
 func evalWordAndScanSubsts(w *syntax.Word, depth int) (tok string, hasSubst bool, forbidden string, blocked bool) {
 	if w == nil {
 		return "", false, "", false
 	}
-	var walkParts func(parts []syntax.WordPart) (bool, string, bool)
-	walkParts = func(parts []syntax.WordPart) (bool, string, bool) {
-		subst := false
-		for _, p := range parts {
-			switch node := p.(type) {
-			case *syntax.CmdSubst:
-				subst = true
-				if fb, b := inspectShellStmts(node.Stmts, nil, depth+1); b {
-					return true, fb, true
-				}
-			case *syntax.ProcSubst:
-				subst = true
-				if fb, b := inspectShellStmts(node.Stmts, nil, depth+1); b {
-					return true, fb, true
-				}
-			case *syntax.DblQuoted:
-				sub, fb, b := walkParts(node.Parts)
-				if b {
-					return true, fb, true
-				}
-				if sub {
-					subst = true
-				}
-			}
-		}
-		return subst, "", false
-	}
-	subst, fb, blk := walkParts(w.Parts)
+	subst, fb, blk := scanNodeSubsts(w, depth)
 	if blk {
 		return "", true, fb, true
 	}
@@ -506,11 +501,31 @@ func filterStaticWordParts(parts []syntax.WordPart, hasSubst *bool) []syntax.Wor
 				cp.Parts = sub
 				out = append(out, &cp)
 			}
+		case *syntax.ParamExp, *syntax.ArithmExp, *syntax.ExtGlob:
+			if nodeContainsSubst(node) {
+				*hasSubst = true
+			}
 		default:
 			out = append(out, p)
 		}
 	}
 	return out
+}
+
+func nodeContainsSubst(root syntax.Node) bool {
+	found := false
+	syntax.Walk(root, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch n.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func wordRawText(w *syntax.Word) string {

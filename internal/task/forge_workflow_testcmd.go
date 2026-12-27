@@ -9,51 +9,36 @@ import (
 
 const maxTestCmdDepth = 4
 
-type shellSimpleCmd struct {
-	argv     []string
-	sepAfter string
-}
-
-// isRecognizedTestCommandDepth tokenizes a shell script into simple commands and
+// isRecognizedTestCommandDepth parses a shell script with mvdan.cc/sh/v3/syntax and
 // checks whether at least one executed command invokes a recognized test, lint, vet,
 // or verification runner whose non-zero exit status cannot be masked by shell control flow.
 func isRecognizedTestCommandDepth(command string, depth int) bool {
 	if depth > maxTestCmdDepth {
 		return false
 	}
-	//Why: Preserve shell control operators and fail closed on negation (!), OR-fallback (||),
-	// background (&), pipelines (|), or grouping constructs so `go test || true`,
-	// `true || go test`, `! go test`, `go test | cat`, and `go test; true` cannot forge
-	// verified `[test]` checkpoint evidence with exit code 0.
-	cmds, hasUnsafeOp := splitShellSimpleCommandsChecked(command)
-	if hasUnsafeOp || len(cmds) == 0 {
+	//Why: Walk the AST directly and fail closed on parse errors, negation (!), OR-fallback (||),
+	// background (&), coprocesses, pipelines (|), or grouping constructs so `go test || true`,
+	// `go test && echo ok\ntrue`, `false && set -e\ngo test\ntrue`, `! go test`, and
+	// `go test | cat` cannot forge verified `[test]` checkpoint evidence with exit code 0.
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	if err != nil || len(file.Stmts) == 0 {
 		return false
 	}
 
 	errexit := false
-	for idx, item := range cmds {
-		if len(item.argv) == 0 {
-			continue
-		}
-		if hasControlFlowKeyword(item.argv) {
+	matched := false
+	for idx, stmt := range file.Stmts {
+		isTerminal := idx == len(file.Stmts)-1
+		stmtMatched, nextErrexit, unsafe := evalTopLevelTestStmt(stmt, isTerminal, errexit, depth)
+		if unsafe {
 			return false
 		}
-		if nextErrexit, changed := inspectSetErrexit(item.argv); changed {
-			errexit = nextErrexit
-			continue
+		if stmtMatched {
+			matched = true
 		}
-		if matchRecognizedTestArgv(item.argv, depth) {
-			// A recognized test command is failure-preserving if:
-			// - it is the last command in the script, OR
-			// - it is chained with `&&` (failure short-circuits with non-zero exit), OR
-			// - `set -e` / `set -o errexit` is active before this command runs.
-			isLast := idx == len(cmds)-1
-			if isLast || item.sepAfter == "&&" || errexit {
-				return true
-			}
-		}
+		errexit = nextErrexit
 	}
-	return false
+	return matched
 }
 
 func hasControlFlowKeyword(argv []string) bool {
@@ -309,40 +294,35 @@ func containsAnyToken(s string, needles ...string) bool {
 	return false
 }
 
-// splitShellSimpleCommandsChecked parses a shell script with mvdan.cc/sh/v3/syntax
-// into simple commands along with the separator following each command, and fails closed
-// on parse errors, negation (!), OR-fallback (||), pipelines (|), background (&),
-// coprocesses, subshells, blocks, and compound control-flow constructs.
-func splitShellSimpleCommandsChecked(script string) ([]shellSimpleCmd, bool) {
-	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(script), "")
-	if err != nil {
-		return nil, true
-	}
-	var out []shellSimpleCmd
-	for _, stmt := range file.Stmts {
-		if unsafe := collectSimpleTestStmt(stmt, ";", &out); unsafe {
-			return nil, true
-		}
-	}
-	return out, false
-}
-
-func collectSimpleTestStmt(stmt *syntax.Stmt, sepAfter string, out *[]shellSimpleCmd) bool {
+// evalTopLevelTestStmt evaluates a single top-level statement (or top-level `&&` chain).
+// A recognized test command is failure-preserving only when it is part of the terminal
+// top-level statement/chain or when an unconditional top-level `set -e`/`set -o errexit`
+// is active. Changes to errexit inside a conditional `&&` chain are intentionally not
+// propagated out so `false && set -e\ngo test\ntrue` stays fail-closed.
+func evalTopLevelTestStmt(stmt *syntax.Stmt, isTerminal, errexit bool, depth int) (matched, nextErrexit, unsafe bool) {
 	if stmt == nil {
-		return false
+		return false, errexit, false
 	}
 	if stmt.Negated || stmt.Background || stmt.Coprocess {
-		return true
+		return false, errexit, true
 	}
 	switch cmd := stmt.Cmd.(type) {
 	case nil:
-		return false
+		return false, errexit, false
 	case *syntax.BinaryCmd:
 		if cmd.Op != syntax.AndStmt {
 			// Reject `||`, `|`, and `|&` fail-closed.
-			return true
+			return false, errexit, true
 		}
-		return collectSimpleTestStmt(cmd.X, "&&", out) || collectSimpleTestStmt(cmd.Y, sepAfter, out)
+		lhsMatched, _, lhsUnsafe := evalTopLevelTestStmt(cmd.X, isTerminal, errexit, depth)
+		if lhsUnsafe {
+			return false, errexit, true
+		}
+		rhsMatched, _, rhsUnsafe := evalTopLevelTestStmt(cmd.Y, isTerminal, errexit, depth)
+		if rhsUnsafe {
+			return false, errexit, true
+		}
+		return lhsMatched || rhsMatched, errexit, false
 	case *syntax.CallExpr:
 		argv := make([]string, 0, len(cmd.Assigns)+len(cmd.Args))
 		for _, a := range cmd.Assigns {
@@ -357,11 +337,20 @@ func collectSimpleTestStmt(stmt *syntax.Stmt, sepAfter string, out *[]shellSimpl
 				argv = append(argv, tok)
 			}
 		}
-		if len(argv) > 0 {
-			*out = append(*out, shellSimpleCmd{argv: argv, sepAfter: sepAfter})
+		if len(argv) == 0 {
+			return false, errexit, false
 		}
-		return false
+		if hasControlFlowKeyword(argv) {
+			return false, errexit, true
+		}
+		if next, changed := inspectSetErrexit(argv); changed {
+			return false, next, false
+		}
+		if matchRecognizedTestArgv(argv, depth) {
+			return isTerminal || errexit, errexit, false
+		}
+		return false, errexit, false
 	default:
-		return true
+		return false, errexit, true
 	}
 }
