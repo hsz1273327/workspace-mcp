@@ -3,6 +3,8 @@ package task
 import (
 	"path"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 const maxTestCmdDepth = 4
@@ -307,68 +309,59 @@ func containsAnyToken(s string, needles ...string) bool {
 	return false
 }
 
-// splitShellSimpleCommandsChecked splits a shell script into simple commands along with
-// the separator following each command, and flags unsafe control-flow operators (`||`, `|`,
-// single `&`, `(`, `)`, `{`, `}`) that can mask or skip test failures.
+// splitShellSimpleCommandsChecked parses a shell script with mvdan.cc/sh/v3/syntax
+// into simple commands along with the separator following each command, and fails closed
+// on parse errors, negation (!), OR-fallback (||), pipelines (|), background (&),
+// coprocesses, subshells, blocks, and compound control-flow constructs.
 func splitShellSimpleCommandsChecked(script string) ([]shellSimpleCmd, bool) {
-	var cmds []shellSimpleCmd
-	var cur []string
-	flush := func(sep string) {
-		if len(cur) > 0 {
-			cmds = append(cmds, shellSimpleCmd{argv: cur, sepAfter: sep})
-			cur = nil
-		}
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(script), "")
+	if err != nil {
+		return nil, true
 	}
-	i := 0
-	n := len(script)
-	for i < n {
-		c := script[i]
-		if c == ' ' || c == '\t' || c == '\r' {
-			i++
-			continue
-		}
-		if adv := lineContinuationLen(script, i); adv > 0 {
-			i += adv
-			continue
-		}
-		if c == '#' {
-			for i < n && script[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if nextIdx, isRedir, _, _, _, _, _ := skipShellRedirection(script, i, maxShellGuardDepth); isRedir {
-			i = nextIdx
-			continue
-		}
-		if c == '\n' || c == ';' {
-			flush(string(c))
-			i++
-			continue
-		}
-		if c == '&' {
-			if i+1 < n && script[i+1] == '&' {
-				flush("&&")
-				i += 2
-				continue
-			}
-			// Single `&` backgrounds a command and masks its exit status.
+	var out []shellSimpleCmd
+	for _, stmt := range file.Stmts {
+		if unsafe := collectSimpleTestStmt(stmt, ";", &out); unsafe {
 			return nil, true
 		}
-		if c == '|' || c == '(' || c == ')' || c == '{' || c == '}' {
-			// Reject `||`, pipelines `|`, and subshell/group constructs fail-closed.
-			return nil, true
-		}
-		tok, nextIdx, _, _, _ := readShellWord(script, i, maxShellGuardDepth)
-		if nextIdx <= i {
-			i++
-			continue
-		}
-		i = nextIdx
-		if tok != "" {
-			cur = append(cur, tok)
-		}
 	}
-	flush("")
-	return cmds, false
+	return out, false
+}
+
+func collectSimpleTestStmt(stmt *syntax.Stmt, sepAfter string, out *[]shellSimpleCmd) bool {
+	if stmt == nil {
+		return false
+	}
+	if stmt.Negated || stmt.Background || stmt.Coprocess {
+		return true
+	}
+	switch cmd := stmt.Cmd.(type) {
+	case nil:
+		return false
+	case *syntax.BinaryCmd:
+		if cmd.Op != syntax.AndStmt {
+			// Reject `||`, `|`, and `|&` fail-closed.
+			return true
+		}
+		return collectSimpleTestStmt(cmd.X, "&&", out) || collectSimpleTestStmt(cmd.Y, sepAfter, out)
+	case *syntax.CallExpr:
+		argv := make([]string, 0, len(cmd.Assigns)+len(cmd.Args))
+		for _, a := range cmd.Assigns {
+			if a.Name != nil {
+				val, _ := decodeWordStatic(a.Value)
+				argv = append(argv, a.Name.Value+"="+val)
+			}
+		}
+		for _, w := range cmd.Args {
+			tok, _ := decodeWordStatic(w)
+			if tok != "" {
+				argv = append(argv, tok)
+			}
+		}
+		if len(argv) > 0 {
+			*out = append(*out, shellSimpleCmd{argv: argv, sepAfter: sepAfter})
+		}
+		return false
+	default:
+		return true
+	}
 }

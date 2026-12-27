@@ -21,10 +21,6 @@ type executorScanState struct {
 	awkAfterDash      bool
 }
 
-func (s *executorScanState) reset() {
-	*s = executorScanState{}
-}
-
 func (s *executorScanState) enterCommand(baseCmd string) {
 	lower := strings.ToLower(baseCmd)
 	if lower == "find" {
@@ -397,4 +393,31 @@ func wrapperOptionTakesArg(wrapper, opt string) bool {
 		}
 	}
 	return false
+}
+
+func isShellEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if i > 0 && !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func matchForbiddenForgeCLI(tok string) (string, bool) {
+	base := path.Base(tok)
+	if base == "gh" || base == "tea" {
+		return base, true
+	}
+	return "", false
 }

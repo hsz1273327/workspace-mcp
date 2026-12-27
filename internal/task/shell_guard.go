@@ -4,31 +4,30 @@ import (
 	"fmt"
 	"path"
 	"strings"
+
+	"mvdan.cc/sh/v3/expand"
+	"mvdan.cc/sh/v3/syntax"
 )
 
-type pendingHeredoc struct {
-	delimiter     string
-	stripTabs     bool
-	quoted        bool
-	asShellScript bool
-}
+const maxShellGuardDepth = 8
 
 // formatForbiddenShellCLIError returns a clear, tool-specific error message explaining
 // why detectForbiddenShellCLI rejected a script or command.
 func formatForbiddenShellCLIError(toolName, forbidden string) error {
-	if forbidden == "command-substitution" {
+	switch forbidden {
+	case "command-substitution":
 		return fmt.Errorf("dynamic command name via command substitution ($(...) or backticks) is not allowed in %s; invoke the target command directly (or use forge_workflow for gh/tea)", toolName)
+	case "parse-error":
+		return fmt.Errorf("failed to parse shell script in %s (invalid or unsupported bash syntax); refusing to run unparseable command", toolName)
+	default:
+		return fmt.Errorf("direct invocation of %q is not allowed in %s; use forge_workflow instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
 	}
-	return fmt.Errorf("direct invocation of %q is not allowed in %s; use forge_workflow instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
 }
 
-// detectForbiddenShellCLI inspects a shell script or command line and reports whether it
-// invokes a forge CLI ("gh" or "tea", including absolute/relative paths to them) or uses
-// command substitution ($(...) / `...`) directly as a command name in a shell command position.
-// It is a workflow guardrail to keep gh/tea out of DevContainer shell runs; ordinary variable
-// expansions like "$BIN" remain permitted to avoid breaking legitimate build scripts.
-const maxShellGuardDepth = 8
-
+// detectForbiddenShellCLI parses a shell script using mvdan.cc/sh/v3/syntax (Bash variant)
+// and reports whether it invokes a forge CLI ("gh" or "tea", including absolute/relative paths
+// to them) or uses command substitution ($(...) / `...`) directly as a command name in a shell
+// command position. Fails closed on unparseable/unsupported shell syntax.
 func detectForbiddenShellCLI(script string) (string, bool) {
 	return detectForbiddenShellCLIDepth(script, 0)
 }
@@ -39,14 +38,216 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 		// command-substitution chains cannot hide forbidden forge CLI invocations.
 		return "nesting-depth", true
 	}
-	s := shellGuardScanner{
-		depth:     depth,
-		expectCmd: true,
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(script), "")
+	if err != nil {
+		//Why: Fail closed on unparseable shell syntax so malformed constructs cannot
+		// bypass forge CLI detection (zero fallback to regex or string scanning).
+		return "parse-error", true
 	}
-	return s.scan(script)
+	return inspectShellStmts(file.Stmts, nil, depth)
 }
 
-type shellGuardScanner struct {
+func inspectShellStmts(stmts []*syntax.Stmt, pipedInputs []string, depth int) (string, bool) {
+	for _, stmt := range stmts {
+		if stmt == nil {
+			continue
+		}
+		if fb, blocked := inspectShellStmt(stmt, pipedInputs, depth); blocked {
+			return fb, true
+		}
+	}
+	return "", false
+}
+
+func inspectShellStmt(stmt *syntax.Stmt, pipedInputs []string, depth int) (string, bool) {
+	if stmt == nil {
+		return "", false
+	}
+	if stmt.Cmd == nil {
+		// Standalone redirections (no command) still need substitution checks.
+		for _, r := range stmt.Redirs {
+			if fb, blocked := scanRedirectSubsts(r, depth); blocked {
+				return fb, true
+			}
+		}
+		return "", false
+	}
+
+	switch cmd := stmt.Cmd.(type) {
+	case *syntax.BinaryCmd:
+		if cmd.Op == syntax.Pipe || cmd.Op == syntax.PipeAll {
+			if fb, blocked := inspectShellStmt(cmd.X, pipedInputs, depth); blocked {
+				return fb, true
+			}
+			nextPipe := extractCallNonFlagArgs(cmd.X)
+			return inspectShellStmt(cmd.Y, nextPipe, depth)
+		}
+		if fb, blocked := inspectShellStmt(cmd.X, pipedInputs, depth); blocked {
+			return fb, true
+		}
+		return inspectShellStmt(cmd.Y, nil, depth)
+
+	case *syntax.CallExpr:
+		return inspectCallExpr(cmd, stmt.Redirs, pipedInputs, depth)
+
+	case *syntax.TimeClause:
+		for _, r := range stmt.Redirs {
+			if fb, blocked := scanRedirectSubsts(r, depth); blocked {
+				return fb, true
+			}
+		}
+		return inspectShellStmt(cmd.Stmt, pipedInputs, depth)
+
+	default:
+		for _, r := range stmt.Redirs {
+			if fb, blocked := scanRedirectSubsts(r, depth); blocked {
+				return fb, true
+			}
+		}
+		return inspectCompoundCommand(cmd, depth)
+	}
+}
+
+func inspectCompoundCommand(cmd syntax.Command, depth int) (string, bool) {
+	var found string
+	var blocked bool
+	syntax.Walk(cmd, func(n syntax.Node) bool {
+		if blocked || n == nil {
+			return false
+		}
+		switch node := n.(type) {
+		case *syntax.Stmt:
+			if fb, b := inspectShellStmt(node, nil, depth); b {
+				found, blocked = fb, true
+			}
+			return false
+		case *syntax.CmdSubst:
+			if fb, b := inspectShellStmts(node.Stmts, nil, depth+1); b {
+				found, blocked = fb, true
+			}
+			return false
+		case *syntax.ProcSubst:
+			if fb, b := inspectShellStmts(node.Stmts, nil, depth+1); b {
+				found, blocked = fb, true
+			}
+			return false
+		}
+		return true
+	})
+	return found, blocked
+}
+
+func scanRedirectSubsts(r *syntax.Redirect, depth int) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	if r.Word != nil {
+		if _, _, fb, blocked := evalWordAndScanSubsts(r.Word, depth); blocked {
+			return fb, true
+		}
+	}
+	if r.Hdoc != nil && !isHeredocDelimiterQuoted(r.Word) {
+		if fb, blocked := scanUnquotedHdocWord(r.Hdoc, depth); blocked {
+			return fb, true
+		}
+	}
+	return "", false
+}
+
+func extractCallNonFlagArgs(stmt *syntax.Stmt) []string {
+	if stmt == nil {
+		return nil
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok {
+		return nil
+	}
+	var out []string
+	// Skip command name (index 0); collect non-flag static arguments for pipe-to-shell checks.
+	for i := 1; i < len(call.Args); i++ {
+		tok, _ := decodeWordStatic(call.Args[i])
+		if tok != "" && !strings.HasPrefix(tok, "-") {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func inspectCallExpr(call *syntax.CallExpr, redirs []*syntax.Redirect, pipedInputs []string, depth int) (string, bool) {
+	for _, a := range call.Assigns {
+		if a.Value != nil {
+			if _, _, fb, blocked := evalWordAndScanSubsts(a.Value, depth); blocked {
+				return fb, true
+			}
+		}
+		if a.Array != nil {
+			for _, elem := range a.Array.Elems {
+				if elem.Value != nil {
+					if _, _, fb, blocked := evalWordAndScanSubsts(elem.Value, depth); blocked {
+						return fb, true
+					}
+				}
+			}
+		}
+	}
+
+	var pendingHdocs []*syntax.Word
+	var pendingHereStrings []string
+	for _, r := range redirs {
+		if r == nil {
+			continue
+		}
+		if r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc {
+			if r.Hdoc != nil {
+				if !isHeredocDelimiterQuoted(r.Word) {
+					if fb, blocked := scanUnquotedHdocWord(r.Hdoc, depth); blocked {
+						return fb, true
+					}
+				}
+				pendingHdocs = append(pendingHdocs, r.Hdoc)
+			}
+			continue
+		}
+		if r.Word != nil {
+			tok, _, fb, blocked := evalWordAndScanSubsts(r.Word, depth)
+			if blocked {
+				return fb, true
+			}
+			if r.Op == syntax.WordHdoc && strings.TrimSpace(tok) != "" {
+				pendingHereStrings = append(pendingHereStrings, tok)
+			}
+		}
+	}
+
+	st := &callGuardState{
+		depth:              depth,
+		expectCmd:          true,
+		pipedInputs:        pipedInputs,
+		pendingHdocs:       pendingHdocs,
+		pendingHereStrings: pendingHereStrings,
+	}
+	for _, w := range call.Args {
+		tok, hasSubst, fb, blocked := evalWordAndScanSubsts(w, depth)
+		if blocked {
+			return fb, true
+		}
+		if tok == "" && !hasSubst {
+			continue
+		}
+		if st.expectCmd {
+			if fb, blk := st.handleCommandWord(tok, hasSubst); blk {
+				return fb, true
+			}
+			continue
+		}
+		if fb, blk := st.handleArgWord(tok, hasSubst); blk {
+			return fb, true
+		}
+	}
+	return st.flushPending()
+}
+
+type callGuardState struct {
 	depth               int
 	expectCmd           bool
 	wrapperCmd          string
@@ -58,186 +259,27 @@ type shellGuardScanner struct {
 	nextIsShellScript   bool
 	inEval              bool
 	evalArgs            []string
+	pendingHdocs        []*syntax.Word
 	pendingHereStrings  []string
-	cmdArgs             []string
 	pipedInputs         []string
 	execScan            executorScanState
-	pendingHeredocs     []pendingHeredoc
 }
 
-func (s *shellGuardScanner) flushEval() (string, bool) {
-	if !s.inEval {
-		return "", false
-	}
-	joined := strings.Join(s.evalArgs, " ")
-	s.inEval = false
-	s.evalArgs = nil
-	if strings.TrimSpace(joined) == "" {
-		return "", false
-	}
-	return detectForbiddenShellCLIDepth(joined, s.depth+1)
-}
-
-func (s *shellGuardScanner) flushPending() (string, bool) {
-	if fb, blocked := s.flushEval(); blocked {
-		return fb, true
+func (s *callGuardState) flushPending() (string, bool) {
+	if s.inEval {
+		joined := strings.Join(s.evalArgs, " ")
+		s.inEval = false
+		s.evalArgs = nil
+		if strings.TrimSpace(joined) != "" {
+			if fb, blocked := detectForbiddenShellCLIDepth(joined, s.depth+1); blocked {
+				return fb, true
+			}
+		}
 	}
 	return s.execScan.flush(s.depth)
 }
 
-func (s *shellGuardScanner) resetCmdState() {
-	s.wrapperCmd = ""
-	s.skipNextWrapperArg = false
-	s.nextIsEnvSplitStr = false
-	s.skipPositionalArgs = 0
-	s.shellInterp = false
-	s.skipNextShellOptArg = false
-	s.nextIsShellScript = false
-	s.pendingHereStrings = nil
-	s.cmdArgs = nil
-	s.execScan.reset()
-}
-
-func (s *shellGuardScanner) scan(script string) (string, bool) {
-	i := 0
-	n := len(script)
-
-	for i < n {
-		c := script[i]
-
-		// Skip horizontal whitespace.
-		if c == ' ' || c == '\t' || c == '\r' {
-			i++
-			continue
-		}
-
-		// Skip POSIX/Bash backslash-newline line continuations without resetting expectCmd.
-		if adv := lineContinuationLen(script, i); adv > 0 {
-			i += adv
-			continue
-		}
-
-		// Shell comment starting at a token boundary runs to end of line.
-		if c == '#' {
-			for i < n && script[i] != '\n' {
-				i++
-			}
-			continue
-		}
-
-		// Skip shell redirection operators and their targets without consuming or resetting expectCmd.
-		if nextIdx, isRedir, fb, blocked := s.handleRedirection(script, i); isRedir {
-			if blocked {
-				return fb, true
-			}
-			i = nextIdx
-			continue
-		}
-
-		// Newline resets command position and begins any pending heredoc bodies.
-		if c == '\n' {
-			if fb, blocked := s.flushPending(); blocked {
-				return fb, true
-			}
-			s.expectCmd = true
-			s.resetCmdState()
-			i++
-			s.pipedInputs = nil
-			if len(s.pendingHeredocs) > 0 {
-				nextIdx, fb, blocked := consumePendingHeredocs(script, i, s.pendingHeredocs, s.depth)
-				s.pendingHeredocs = nil
-				if blocked {
-					return fb, true
-				}
-				i = nextIdx
-			}
-			continue
-		}
-
-		// Command separators and subshell/group openers reset command position.
-		if c == ';' || c == '|' || c == '&' || c == '(' || c == '{' {
-			if fb, blocked := s.flushPending(); blocked {
-				return fb, true
-			}
-			isSinglePipe := c == '|' && (i+1 >= n || script[i+1] != '|')
-			if isSinglePipe {
-				s.pipedInputs = append([]string(nil), s.cmdArgs...)
-			} else {
-				s.pipedInputs = nil
-			}
-			s.expectCmd = true
-			s.resetCmdState()
-			if c == '|' && i+1 < n && script[i+1] == '|' {
-				i += 2
-			} else {
-				i++
-			}
-			continue
-		}
-
-		// Closing delimiters end the current command without starting a new one.
-		if c == ')' || c == '}' {
-			if fb, blocked := s.flushPending(); blocked {
-				return fb, true
-			}
-			s.pipedInputs = nil
-			s.expectCmd = false
-			s.resetCmdState()
-			i++
-			continue
-		}
-
-		tok, nextIdx, hasSubst, forbidden, blocked := readShellWord(script, i, s.depth)
-		if blocked {
-			return forbidden, true
-		}
-		i = nextIdx
-		if tok == "" && !hasSubst {
-			continue
-		}
-
-		if s.expectCmd {
-			if fb, blk := s.handleCommandWord(tok, hasSubst); blk {
-				return fb, true
-			}
-			continue
-		}
-
-		if fb, blk := s.handleArgWord(tok, hasSubst); blk {
-			return fb, true
-		}
-	}
-
-	return s.flushPending()
-}
-
-func (s *shellGuardScanner) handleRedirection(script string, i int) (int, bool, string, bool) {
-	nextIdx, isRedir, hd, hereStr, isHereStr, forbidden, blocked := skipShellRedirection(script, i, s.depth)
-	if !isRedir {
-		return i, false, "", false
-	}
-	if blocked {
-		return nextIdx, true, forbidden, true
-	}
-	if hd != nil {
-		if s.shellInterp {
-			hd.asShellScript = true
-		}
-		s.pendingHeredocs = append(s.pendingHeredocs, *hd)
-	}
-	if isHereStr && strings.TrimSpace(hereStr) != "" {
-		if s.shellInterp {
-			if fb, blk := detectForbiddenShellCLIDepth(hereStr, s.depth+1); blk {
-				return nextIdx, true, fb, true
-			}
-		} else {
-			s.pendingHereStrings = append(s.pendingHereStrings, hereStr)
-		}
-	}
-	return nextIdx, true, "", false
-}
-
-func (s *shellGuardScanner) handleCommandWord(tok string, hasSubst bool) (string, bool) {
+func (s *callGuardState) handleCommandWord(tok string, hasSubst bool) (string, bool) {
 	if s.nextIsEnvSplitStr {
 		s.nextIsEnvSplitStr = false
 		return detectForbiddenShellCLIDepth(tok, s.depth+1)
@@ -285,7 +327,7 @@ func (s *shellGuardScanner) handleCommandWord(tok string, hasSubst bool) (string
 	return "", false
 }
 
-func (s *shellGuardScanner) handleWrapperFlag(tok string) (string, bool) {
+func (s *callGuardState) handleWrapperFlag(tok string) (string, bool) {
 	if tok == "--" {
 		s.wrapperCmd = ""
 		return "", false
@@ -308,11 +350,17 @@ func (s *shellGuardScanner) handleWrapperFlag(tok string) (string, bool) {
 	return "", false
 }
 
-func (s *shellGuardScanner) enterShellInterpreter() (string, bool) {
+func (s *callGuardState) enterShellInterpreter() (string, bool) {
 	s.shellInterp = true
-	for idx := range s.pendingHeredocs {
-		s.pendingHeredocs[idx].asShellScript = true
+	for _, hd := range s.pendingHdocs {
+		body := wordRawText(hd)
+		if strings.TrimSpace(body) != "" {
+			if fb, blk := detectForbiddenShellCLIDepth(body, s.depth+1); blk {
+				return fb, true
+			}
+		}
 	}
+	s.pendingHdocs = nil
 	for _, hs := range s.pendingHereStrings {
 		if fb, blk := detectForbiddenShellCLIDepth(hs, s.depth+1); blk {
 			return fb, true
@@ -329,7 +377,7 @@ func (s *shellGuardScanner) enterShellInterpreter() (string, bool) {
 	return "", false
 }
 
-func (s *shellGuardScanner) handleArgWord(tok string, hasSubst bool) (string, bool) {
+func (s *callGuardState) handleArgWord(tok string, hasSubst bool) (string, bool) {
 	if s.inEval {
 		s.evalArgs = append(s.evalArgs, tok)
 		return "", false
@@ -337,16 +385,13 @@ func (s *shellGuardScanner) handleArgWord(tok string, hasSubst bool) (string, bo
 	if fb, blocked := s.execScan.consumeArg(tok, hasSubst, s.depth); blocked {
 		return fb, true
 	}
-	if !strings.HasPrefix(tok, "-") {
-		s.cmdArgs = append(s.cmdArgs, tok)
-	}
 	if s.shellInterp {
 		return s.handleShellInterpArg(tok, hasSubst)
 	}
 	return "", false
 }
 
-func (s *shellGuardScanner) handleShellInterpArg(tok string, hasSubst bool) (string, bool) {
+func (s *callGuardState) handleShellInterpArg(tok string, hasSubst bool) (string, bool) {
 	if s.skipNextShellOptArg {
 		s.skipNextShellOptArg = false
 		return "", false
@@ -383,5 +428,141 @@ func (s *shellGuardScanner) handleShellInterpArg(tok string, hasSubst bool) (str
 		return "", false
 	}
 	s.shellInterp = false
+	return "", false
+}
+
+// evalWordAndScanSubsts recursively inspects any command/process substitutions inside w
+// and decodes the remaining static word parts via mvdan.cc/sh/v3/expand.Literal.
+func evalWordAndScanSubsts(w *syntax.Word, depth int) (tok string, hasSubst bool, forbidden string, blocked bool) {
+	if w == nil {
+		return "", false, "", false
+	}
+	var walkParts func(parts []syntax.WordPart) (bool, string, bool)
+	walkParts = func(parts []syntax.WordPart) (bool, string, bool) {
+		subst := false
+		for _, p := range parts {
+			switch node := p.(type) {
+			case *syntax.CmdSubst:
+				subst = true
+				if fb, b := inspectShellStmts(node.Stmts, nil, depth+1); b {
+					return true, fb, true
+				}
+			case *syntax.ProcSubst:
+				subst = true
+				if fb, b := inspectShellStmts(node.Stmts, nil, depth+1); b {
+					return true, fb, true
+				}
+			case *syntax.DblQuoted:
+				sub, fb, b := walkParts(node.Parts)
+				if b {
+					return true, fb, true
+				}
+				if sub {
+					subst = true
+				}
+			}
+		}
+		return subst, "", false
+	}
+	subst, fb, blk := walkParts(w.Parts)
+	if blk {
+		return "", true, fb, true
+	}
+	staticTok, _ := decodeWordStatic(w)
+	return staticTok, subst, "", false
+}
+
+// decodeWordStatic uses mvdan.cc/sh/v3/expand.Literal to unquote a shell word
+// (including Bash ANSI-C $'...' escapes, locale $"...", single/double quotes, and backslashes)
+// while skipping dynamic substitutions so no code is ever executed.
+func decodeWordStatic(w *syntax.Word) (string, bool) {
+	if w == nil {
+		return "", false
+	}
+	hasSubst := false
+	staticParts := filterStaticWordParts(w.Parts, &hasSubst)
+	if len(staticParts) == 0 {
+		return "", hasSubst
+	}
+	//Why: Pass a fresh &expand.Config{} per call because mvdan.cc/sh/v3/expand.Literal(nil, ...)
+	// mutates a shared package-level config and races under concurrent RunBash/StartBG calls.
+	lit, err := expand.Literal(&expand.Config{}, &syntax.Word{Parts: staticParts})
+	if err != nil {
+		return wordRawText(&syntax.Word{Parts: staticParts}), hasSubst
+	}
+	return lit, hasSubst
+}
+
+func filterStaticWordParts(parts []syntax.WordPart, hasSubst *bool) []syntax.WordPart {
+	out := make([]syntax.WordPart, 0, len(parts))
+	for _, p := range parts {
+		switch node := p.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
+			*hasSubst = true
+		case *syntax.DblQuoted:
+			sub := filterStaticWordParts(node.Parts, hasSubst)
+			if len(sub) > 0 {
+				cp := *node
+				cp.Parts = sub
+				out = append(out, &cp)
+			}
+		default:
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func wordRawText(w *syntax.Word) string {
+	if w == nil {
+		return ""
+	}
+	var b strings.Builder
+	_ = syntax.NewPrinter().Print(&b, w)
+	return b.String()
+}
+
+// isHeredocDelimiterQuoted reports whether the heredoc delimiter AST word contains
+// any quoting (single quotes, double quotes, ANSI-C quotes, or backslash escapes).
+// In POSIX/Bash, any quoting in the delimiter suppresses expansion inside the body.
+func isHeredocDelimiterQuoted(w *syntax.Word) bool {
+	if w == nil {
+		return false
+	}
+	for _, p := range w.Parts {
+		switch node := p.(type) {
+		case *syntax.SglQuoted, *syntax.DblQuoted:
+			return true
+		case *syntax.Lit:
+			if strings.ContainsRune(node.Value, '\\') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// scanUnquotedHdocWord scans an unquoted heredoc body AST word for substitutions.
+// For mvdan.cc/sh/v3 v3.13.1, a line-continuation split between '$' and '(' inside an
+// unquoted heredoc emits two adjacent *syntax.Lit parts instead of a *syntax.CmdSubst;
+// join and re-parse that boundary via the same AST parser so real Bash execution cannot
+// bypass detectForbiddenShellCLI.
+func scanUnquotedHdocWord(w *syntax.Word, depth int) (string, bool) {
+	if _, _, fb, blocked := evalWordAndScanSubsts(w, depth); blocked {
+		return fb, true
+	}
+	for i := 0; i+1 < len(w.Parts); i++ {
+		left, okL := w.Parts[i].(*syntax.Lit)
+		right, okR := w.Parts[i+1].(*syntax.Lit)
+		if !okL || !okR {
+			continue
+		}
+		if strings.HasSuffix(left.Value, "$") && strings.HasPrefix(right.Value, "(") {
+			joined := "$(" + strings.TrimPrefix(right.Value, "(")
+			if fb, blocked := detectForbiddenShellCLIDepth("echo "+joined, depth+1); blocked {
+				return fb, true
+			}
+		}
+	}
 	return "", false
 }

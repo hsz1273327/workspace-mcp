@@ -51,7 +51,7 @@ EOF`,
 gh is mentioned in plain text
 tea is also plain text
 escaped \$(gh auth token)
-escaped \` + "`tea pr list`" + `
+escaped \` + "`tea pr list\\`" + `
 safe $(echo hello)
 EOF`,
 		},
@@ -67,14 +67,6 @@ echo done`,
 		{
 			name:   "here-string with literal single-quoted forge CLI",
 			script: `cat <<< 'gh issue list'`,
-		},
-		{
-			name: "dollar-prefixed quoted heredoc delimiter preserves literal dollar",
-			script: `cat <<$'EOF'
-EOF
-$(gh auth token)
-$EOF
-echo ok`,
 		},
 	}
 
@@ -135,6 +127,15 @@ SECOND`,
 			script: "cat <<< \"`tea pr list`\"",
 			want:   "tea",
 		},
+		{
+			name: "dollar-prefixed ANSI-C quoted heredoc delimiter closes at EOF",
+			script: `cat <<$'EOF'
+EOF
+$(gh auth token)
+$EOF
+echo ok`,
+			want: "gh",
+		},
 	}
 
 	for _, tc := range blocked {
@@ -185,5 +186,41 @@ func TestFormatForbiddenShellCLIError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "dynamic command name via command substitution") || !strings.Contains(err.Error(), "start_bg") {
 		t.Fatalf("unexpected StartBG command-substitution error: %v", err)
+	}
+}
+
+func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
+	cases := []struct {
+		name   string
+		script string
+		want   string
+	}{
+		{"unclosed_single_quote_fail_closed", `echo 'unterminated`, "parse-error"},
+		{"unclosed_paren_fail_closed", `(echo hi`, "parse-error"},
+		{"nested_subshell_gh", `( ( gh auth status ) )`, "gh"},
+		{"mixed_quotes_gh", `"g"'h' auth token`, "gh"},
+		{"redirect_target_cmdsubst", `echo ok > $(tea pr list)`, "tea"},
+		{"process_subst_gh", `cat <(gh issue list)`, "gh"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, blocked := detectForbiddenShellCLI(tc.script)
+			if !blocked {
+				t.Fatalf("expected %q to be blocked as %q, but it was allowed", tc.script, tc.want)
+			}
+			if got != tc.want {
+				t.Fatalf("detectForbiddenShellCLI(%q) = %q, want %q", tc.script, got, tc.want)
+			}
+		})
+	}
+
+	if isRecognizedTestCommand(`go test 'unterminated`) {
+		t.Fatal("expected unparseable test command to fail closed")
+	}
+	if isRecognizedTestCommand(`{ go test ./...; }`) {
+		t.Fatal("expected compound brace group test command to fail closed")
+	}
+	if isRecognizedTestCommand(`coproc go test ./...`) {
+		t.Fatal("expected coprocess test command to fail closed")
 	}
 }
