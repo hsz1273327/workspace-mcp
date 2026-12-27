@@ -55,36 +55,28 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 		case nil, *syntax.DeclClause, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
 			continue
 		case *syntax.TimeClause:
-			if tc, ok := cmd.Stmt.Cmd.(*syntax.CallExpr); ok && len(tc.Args) > 0 && hasDynamicWordPart(tc.Args[0]) {
-				return false
-			}
-			argv, ok := decodeSimpleCallArgv(cmd.Stmt)
-			if !ok || hasDisallowedTestBuiltin(argv) {
+			argv, dyn, ok := decodeSimpleCallArgvDyn(cmd.Stmt)
+			if !ok || hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
 				return false
 			}
 			if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
 				return false
 			}
-			if matchRecognizedTestArgv(argv, depth) {
+			if matchRecognizedTestArgv(argv, dyn, depth) {
 				matched = true
 			}
 		case *syntax.CallExpr:
-			if len(cmd.Args) > 0 && hasDynamicWordPart(cmd.Args[0]) {
-				//Why: Fail closed on dynamic command words (e.g. `X=exit; $X 0`) so indirect
-				// builtins cannot mask test failures.
-				return false
-			}
-			argv := decodeCallExprArgv(cmd)
+			argv, dyn := decodeCallExprArgvDyn(cmd)
 			if len(argv) == 0 {
 				continue
 			}
-			if hasDisallowedTestBuiltin(argv) {
+			if hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
 				return false
 			}
 			if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
 				return false
 			}
-			if matchRecognizedTestArgv(argv, depth) {
+			if matchRecognizedTestArgv(argv, dyn, depth) {
 				matched = true
 			}
 		default:
@@ -158,18 +150,19 @@ func inspectSetErrexit(argv []string) (bool, bool) {
 	return enabled, changed
 }
 
-func matchRecognizedTestArgv(rawArgv []string, depth int) bool {
-	argv := stripCommandPrefixesForTestCheck(rawArgv)
-	if len(argv) == 0 {
+func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
+	argv, dyn, ok := stripCommandPrefixesForTestCheck(rawArgv, rawDyn)
+	if !ok || len(argv) == 0 {
 		return false
 	}
 	cmdRaw := argv[0]
 	cmd := strings.ToLower(path.Base(cmdRaw))
 	args := argv[1:]
+	argDyn := dyn[1:]
 
 	switch cmd {
 	case "bash", "sh", "zsh", "dash", "ksh":
-		if subcmd, ok := extractShellDashCScript(args); ok {
+		if subcmd, ok := extractShellDashCScript(args, argDyn); ok {
 			return isRecognizedTestCommandDepth(subcmd, depth+1)
 		}
 		return false
@@ -258,13 +251,19 @@ func matchRecognizedTestArgv(rawArgv []string, depth int) bool {
 	return false
 }
 
-func stripCommandPrefixesForTestCheck(argv []string) []string {
+func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bool, bool) {
+	isDyn := func(idx int) bool {
+		return idx < len(dyn) && dyn[idx]
+	}
 	i := 0
 	for i < len(argv) {
 		tok := argv[i]
 		if isShellEnvAssignment(tok) {
 			i++
 			continue
+		}
+		if isDyn(i) {
+			return nil, nil, false
 		}
 		base := strings.ToLower(path.Base(tok))
 		switch base {
@@ -274,12 +273,20 @@ func stripCommandPrefixesForTestCheck(argv []string) []string {
 		case "env", "sudo", "nice", "timeout":
 			i++
 			for i < len(argv) {
+				//Why: Reject dynamic wrapper options/durations (e.g. `X=--version; timeout "$X" go test`)
+				// so runtime flag injection cannot exit 0 without running the test runner.
+				if isDyn(i) {
+					return nil, nil, false
+				}
 				if argv[i] == "--" {
 					i++
 					break
 				}
 				if strings.HasPrefix(argv[i], "-") {
 					if wrapperOptionTakesArg(base, argv[i]) && i+1 < len(argv) {
+						if isDyn(i + 1) {
+							return nil, nil, false
+						}
 						i += 2
 						continue
 					}
@@ -299,32 +306,47 @@ func stripCommandPrefixesForTestCheck(argv []string) []string {
 		}
 		break
 	}
-	return argv[i:]
+	if i < len(argv) && isDyn(i) {
+		return nil, nil, false
+	}
+	var tailDyn []bool
+	if i < len(dyn) {
+		tailDyn = dyn[i:]
+	}
+	return argv[i:], tailDyn, true
 }
 
-func extractShellDashCScript(args []string) (string, bool) {
+func extractShellDashCScript(args []string, dyn []bool) (string, bool) {
 	skipNext := false
-	nextIsScript := false
-	for _, tok := range args {
+	hasCmdFlag := false
+	flagsDone := false
+	for i, tok := range args {
 		if skipNext {
 			skipNext = false
 			continue
 		}
-		if nextIsScript {
-			return tok, true
-		}
-		if tok == "--" {
+		if !flagsDone && tok == "--" {
+			flagsDone = true
 			continue
 		}
-		if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+") {
+		if !flagsDone && (strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+")) {
+			if i < len(dyn) && dyn[i] {
+				return "", false
+			}
 			hasCmd, takesArg := parseShellInterpShortFlag(tok)
 			if hasCmd {
-				nextIsScript = true
+				hasCmdFlag = true
 			}
 			if takesArg {
 				skipNext = true
 			}
 			continue
+		}
+		if hasCmdFlag {
+			if i < len(dyn) && dyn[i] {
+				return "", false
+			}
+			return tok, true
 		}
 		return "", false
 	}
@@ -378,12 +400,24 @@ func hasDynamicWordPart(w *syntax.Word) bool {
 	return dynamic
 }
 
-func decodeCallExprArgv(cmd *syntax.CallExpr) []string {
+func hasDynamicFirstWord(argv []string, dyn []bool) bool {
+	for i, tok := range argv {
+		if isShellEnvAssignment(tok) {
+			continue
+		}
+		return i < len(dyn) && dyn[i]
+	}
+	return false
+}
+
+func decodeCallExprArgvDyn(cmd *syntax.CallExpr) ([]string, []bool) {
 	argv := make([]string, 0, len(cmd.Assigns)+len(cmd.Args))
+	dyn := make([]bool, 0, len(cmd.Assigns)+len(cmd.Args))
 	for _, a := range cmd.Assigns {
 		if a.Name != nil {
 			val, _ := decodeWordStatic(a.Value)
 			argv = append(argv, a.Name.Value+"="+val)
+			dyn = append(dyn, false)
 		}
 	}
 	for _, w := range cmd.Args {
@@ -391,19 +425,26 @@ func decodeCallExprArgv(cmd *syntax.CallExpr) []string {
 		//Why: Preserve zero-length argv entries so `sh -c '' 'go test'` keeps argv
 		// positions intact instead of promoting `$0` into the `-c` script slot.
 		argv = append(argv, tok)
+		dyn = append(dyn, hasDynamicWordPart(w))
 	}
-	return argv
+	return argv, dyn
 }
 
 func decodeSimpleCallArgv(stmt *syntax.Stmt) ([]string, bool) {
+	argv, _, ok := decodeSimpleCallArgvDyn(stmt)
+	return argv, ok
+}
+
+func decodeSimpleCallArgvDyn(stmt *syntax.Stmt) ([]string, []bool, bool) {
 	if stmt == nil || stmt.Negated || stmt.Background || stmt.Coprocess {
-		return nil, false
+		return nil, nil, false
 	}
 	call, ok := stmt.Cmd.(*syntax.CallExpr)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
-	return decodeCallExprArgv(call), true
+	argv, dyn := decodeCallExprArgvDyn(call)
+	return argv, dyn, true
 }
 
 func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (matched, unsafe bool) {
@@ -432,20 +473,17 @@ func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (match
 		}
 		return lm || rm, false
 	case *syntax.CallExpr:
-		if len(cmd.Args) > 0 && hasDynamicWordPart(cmd.Args[0]) {
-			return false, true
-		}
-		argv := decodeCallExprArgv(cmd)
+		argv, dyn := decodeCallExprArgvDyn(cmd)
 		if len(argv) == 0 {
 			return false, false
 		}
-		if hasDisallowedTestBuiltin(argv) {
+		if hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
 			return false, true
 		}
 		if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
 			return false, true
 		}
-		return matchRecognizedTestArgv(argv, depth), false
+		return matchRecognizedTestArgv(argv, dyn, depth), false
 	default:
 		return false, true
 	}

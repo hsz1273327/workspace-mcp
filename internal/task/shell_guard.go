@@ -227,7 +227,7 @@ func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.
 			}
 			continue
 		}
-		if tok == "" && !hasSubst && !st.skipNextShellOptArg && !st.nextIsShellScript && !st.inEval {
+		if tok == "" && !hasSubst && !st.skipNextShellOptArg && !st.shellCmdFlag && !st.inEval && !st.inEnvSplit && !st.execScan.inFindExec {
 			continue
 		}
 		if fb, blk := st.handleArgWord(tok, hasSubst); blk {
@@ -249,9 +249,12 @@ type callGuardState struct {
 	shellForceStdin     bool
 	shellFlagsDone      bool
 	skipNextShellOptArg bool
-	nextIsShellScript   bool
+	shellCmdFlag        bool
 	inEval              bool
 	evalArgs            []string
+	inEnvSplit          bool
+	envSplitStr         string
+	envSplitTail        []string
 	pendingHdocs        []*syntax.Word
 	pendingHereStrings  []string
 	inPipe              bool
@@ -263,6 +266,27 @@ func (s *callGuardState) stdinCtx() shellStdinCtx {
 }
 
 func (s *callGuardState) flushPending() (string, bool) {
+	if s.inEnvSplit {
+		//Why: Reconstruct the full command produced by `env -S` / `--split-string` by
+		// appending all remaining argv tokens (shell-quoted) so splits like
+		// `env -S 'bash -c' 'gh auth token'` are inspected as one invocation.
+		var b strings.Builder
+		b.WriteString(s.envSplitStr)
+		for _, arg := range s.envSplitTail {
+			q, err := syntax.Quote(arg, syntax.LangBash)
+			if err != nil {
+				return "parse-error", true
+			}
+			b.WriteByte(' ')
+			b.WriteString(q)
+		}
+		s.inEnvSplit = false
+		s.envSplitStr = ""
+		s.envSplitTail = nil
+		if fb, blocked := detectForbiddenShellCLIDepthCtx(b.String(), s.stdinCtx(), s.depth+1); blocked {
+			return fb, true
+		}
+	}
 	if s.inEval {
 		joined := strings.Join(s.evalArgs, " ")
 		s.inEval = false
@@ -297,7 +321,13 @@ func (s *callGuardState) flushPending() (string, bool) {
 func (s *callGuardState) handleCommandWord(tok string, hasSubst bool) (string, bool) {
 	if s.nextIsEnvSplitStr {
 		s.nextIsEnvSplitStr = false
-		return detectForbiddenShellCLIDepthCtx(tok, s.stdinCtx(), s.depth+1)
+		if hasSubst {
+			return "command-substitution", true
+		}
+		s.inEnvSplit = true
+		s.envSplitStr = tok
+		s.expectCmd = false
+		return "", false
 	}
 	if s.skipNextWrapperArg {
 		s.skipNextWrapperArg = false
@@ -350,7 +380,10 @@ func (s *callGuardState) handleWrapperFlag(tok string) (string, bool) {
 	if s.wrapperCmd == "env" {
 		inlineSplit, expectSplitNext, expectOtherNext := parseEnvWrapperFlag(tok)
 		if inlineSplit != "" {
-			return detectForbiddenShellCLIDepthCtx(inlineSplit, s.stdinCtx(), s.depth+1)
+			s.inEnvSplit = true
+			s.envSplitStr = inlineSplit
+			s.expectCmd = false
+			return "", false
 		}
 		if expectSplitNext {
 			s.nextIsEnvSplitStr = true
@@ -377,6 +410,10 @@ func (s *callGuardState) enterShellInterpreter() (string, bool) {
 }
 
 func (s *callGuardState) handleArgWord(tok string, hasSubst bool) (string, bool) {
+	if s.inEnvSplit {
+		s.envSplitTail = append(s.envSplitTail, tok)
+		return "", false
+	}
 	if s.inEval {
 		s.evalArgs = append(s.evalArgs, tok)
 		return "", false
@@ -401,15 +438,6 @@ func (s *callGuardState) handleShellInterpArg(tok string, hasSubst bool) (string
 		// shellReadsStdin true until an actual script operand or -c payload is seen.
 		return "", false
 	}
-	if s.nextIsShellScript {
-		s.shellInterp = false
-		s.shellReadsStdin = false
-		s.nextIsShellScript = false
-		if hasSubst {
-			return "command-substitution", true
-		}
-		return detectForbiddenShellCLIDepthCtx(tok, s.stdinCtx(), s.depth+1)
-	}
 	if !s.shellFlagsDone {
 		if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--rc" || tok == "--init-file" {
 			s.skipNextShellOptArg = true
@@ -424,13 +452,25 @@ func (s *callGuardState) handleShellInterpArg(tok string, hasSubst bool) (string
 				s.shellForceStdin = true
 			}
 			if hasCmdFlag {
-				s.nextIsShellScript = true
+				s.shellCmdFlag = true
 			}
 			if takesOptArg {
 				s.skipNextShellOptArg = true
 			}
 			return "", false
 		}
+	}
+	if s.shellCmdFlag {
+		//Why: POSIX/Bash allow additional options between `-c` and command_string
+		// (e.g. `bash -c -e 'gh auth token'` or `bash -c -o pipefail 'gh auth token'`),
+		// so consume the first non-option operand as the `-c` script payload.
+		s.shellInterp = false
+		s.shellReadsStdin = false
+		s.shellCmdFlag = false
+		if hasSubst {
+			return "command-substitution", true
+		}
+		return detectForbiddenShellCLIDepthCtx(tok, s.stdinCtx(), s.depth+1)
 	}
 	if hasSubst {
 		//Why: Fail closed on dynamic script operands such as `bash <(echo 'gh auth token')`.

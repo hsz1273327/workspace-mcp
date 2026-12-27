@@ -234,6 +234,13 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		{"bash_dash_s_pos_heredoc", "bash -s foo <<'EOF'\ngh auth token\nEOF", "gh"},
 		{"bash_procsubst_arg", `bash <(echo 'gh auth token')`, "command-substitution"},
 		{"bash_procsubst_redir", `bash < <(echo 'gh auth token')`, "pipe-to-shell"},
+		{"bash_c_followed_by_short_flag", `bash -c -e 'gh auth token'`, "gh"},
+		{"bash_c_followed_by_o_option", `bash -c -o pipefail 'gh auth token'`, "gh"},
+		{"bash_c_followed_by_double_dash", `bash -c -- 'gh auth token'`, "gh"},
+		{"env_S_bash_c_split_tail", `env -S 'bash -c' 'gh auth token'`, "gh"},
+		{"env_split_string_inline_tail", `env --split-string='bash -c' 'gh auth token'`, "gh"},
+		{"env_S_bash_e_tail_c", `env -S 'bash -e' -c 'gh auth token'`, "gh"},
+		{"find_exec_sudo_empty_prompt_gh", `find . -exec sudo -p '' gh auth status \;`, "gh"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -313,6 +320,8 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		"set -e\nFOO=1 set +e\ngo test ./...\ntrue",
 		"set -e\nX=exit\n$X 0\ngo test ./...\ntrue",
 		"$X 0 && go test ./...",
+		"set -e\nX=--version\ntimeout \"$X\" go test ./...",
+		`timeout "$X" go test ./...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
