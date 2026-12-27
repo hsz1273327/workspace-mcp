@@ -26,6 +26,7 @@ const (
 	maxCompactNonTextBlocksBytes   = 128 * 1024
 	maxCompactToolArgsBytes        = 2048
 	maxCompactToolResultBytes      = 2048
+	maxCompactContentBlocks        = 256
 	maxCompactThinkingBytes        = 512
 	maxCompactOtherBlockBytes      = 1024
 	maxCompactUsageBytes           = 512

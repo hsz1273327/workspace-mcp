@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -310,7 +311,6 @@ func TestStreamLogCompactor_EarlyDropsWithoutBufferingOrUnmarshaling(t *testing.
 	}
 }
 
-
 func TestStreamLogCompactor_CRLFEmptyAssistantAndConcurrentWrites(t *testing.T) {
 	var out bytes.Buffer
 	c := NewPiLogCompactor(&out)
@@ -356,7 +356,6 @@ func TestStreamLogCompactor_CRLFEmptyAssistantAndConcurrentWrites(t *testing.T) 
 	}
 }
 
-
 func TestStreamLogCompactor_ReleasesBufferCapacityOnFlush(t *testing.T) {
 	var out bytes.Buffer
 	c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 128*1024)
@@ -378,8 +377,6 @@ func TestStreamLogCompactor_ReleasesBufferCapacityOnFlush(t *testing.T) {
 			cap(c.buf), cap(c.overflowPrefix))
 	}
 }
-
-
 
 func TestStreamLogCompactor_OutputSizeBoundedAndNoHTMLEscapeBloat(t *testing.T) {
 	t.Run("3 MiB assistant text block stays under 1 MiB compacted output ceiling", func(t *testing.T) {
@@ -733,9 +730,42 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 	t.Run("many null content blocks are skipped and do not overflow 1 MiB ceiling", func(t *testing.T) {
 		var out bytes.Buffer
 		c := NewPiLogCompactor(&out)
-		nulls := strings.Repeat("null,", 150000)
+		// ~7.5 MiB of null elements (1.5M blocks) right below the 8 MiB line cap.
+		nulls := strings.Repeat("null,", 1500000)
 		line := `{"type":"message_end","message":{"role":"assistant","content":[` + nulls +
-			`{"type":"text","text":"` + strings.Repeat("V", 500*1024) + `\n- **Verdict**: ` + "`APPROVE`" + `"}` +
+			`{"type":"text","text":"` + strings.Repeat("V", 256*1024) + `\n- **Verdict**: ` + "`APPROVE`" + `"}` +
+			`],"stopReason":"stop"}}` + "\n"
+		lineBytes := []byte(line)
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		if _, err := c.Write(lineBytes); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		runtime.ReadMemStats(&after)
+		// Ensure we stay far below the ~260-300 MB amplification of unmarshaling
+		// 1.5M raw blocks into []json.RawMessage + []parsedBlock.
+		if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 48*1024*1024 {
+			t.Fatalf("excessive allocation for 7.5 MiB null-heavy content array: %d bytes", allocDelta)
+		}
+		if out.Len() > maxCompactedOutputLineBytes+1 {
+			t.Fatalf("compacted line exceeded 1 MiB: %d B", out.Len())
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" {
+			t.Fatalf("expected FinalText verdict preserved with 1.5M null blocks")
+		}
+	})
+
+	t.Run("excessive non-null content blocks are capped while preserving final text block", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+		blocks := strings.Repeat(`{"type":"thinking","thinking":"x"},`, 5000)
+		line := `{"type":"message_end","message":{"role":"assistant","content":[` + blocks +
+			`{"type":"text","text":"- **Verdict**: ` + "`APPROVE`" + `"}` +
 			`],"stopReason":"stop"}}` + "\n"
 		if _, err := c.Write([]byte(line)); err != nil {
 			t.Fatalf("Write: %v", err)
@@ -746,9 +776,12 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 		if out.Len() > maxCompactedOutputLineBytes+1 {
 			t.Fatalf("compacted line exceeded 1 MiB: %d B", out.Len())
 		}
+		if !bytes.Contains(out.Bytes(), []byte(`"omitted_blocks":`)) {
+			t.Fatalf("expected omitted_blocks marker when content exceeds block cap")
+		}
 		parsed := ParsePiJSONL(out.Bytes())
 		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" {
-			t.Fatalf("expected FinalText verdict preserved with 150k null blocks")
+			t.Fatalf("expected final text verdict preserved after 5000 thinking blocks")
 		}
 	})
 

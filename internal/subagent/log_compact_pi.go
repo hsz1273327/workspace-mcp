@@ -47,22 +47,31 @@ type jsonArrayCount int
 
 func (c *jsonArrayCount) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) < 2 || trimmed[0] != '[' {
+	n := scanJSONArrayElements(trimmed, nil)
+	if n < 0 {
 		*c = 0
 		return nil
 	}
-	n := 0
-	depth := 0
-	inElem := false
+	*c = jsonArrayCount(n)
+	return nil
+}
+
+// scanJSONArrayElements walks top-level elements of a validated JSON array with
+// zero heap allocations, invoking fn (when non-nil) with each trimmed element slice.
+func scanJSONArrayElements(trimmed []byte, fn func(elem []byte)) int {
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+		return -1
+	}
+	n, depth, elemStart := 0, 0, -1
 	for i := 1; i < len(trimmed); i++ {
 		ch := trimmed[i]
 		if ch == '"' {
-			if depth == 0 {
-				inElem = true
+			if depth == 0 && elemStart < 0 {
+				elemStart = i
 			}
 			end := scanJSONStringEnd(trimmed, i)
 			if end < 0 {
-				break
+				return -1
 			}
 			i = end
 			continue
@@ -72,21 +81,30 @@ func (c *jsonArrayCount) UnmarshalJSON(data []byte) error {
 			case ' ', '\t', '\r', '\n':
 				continue
 			case ']':
-				if inElem {
+				if elemStart >= 0 {
+					if fn != nil {
+						fn(bytes.TrimSpace(trimmed[elemStart:i]))
+					}
 					n++
 				}
-				*c = jsonArrayCount(n)
-				return nil
+				return n
 			case ',':
-				if inElem {
+				if elemStart >= 0 {
+					if fn != nil {
+						fn(bytes.TrimSpace(trimmed[elemStart:i]))
+					}
 					n++
-					inElem = false
+					elemStart = -1
 				}
 			case '{', '[':
-				inElem = true
+				if elemStart < 0 {
+					elemStart = i
+				}
 				depth++
 			default:
-				inElem = true
+				if elemStart < 0 {
+					elemStart = i
+				}
 			}
 			continue
 		}
@@ -97,8 +115,7 @@ func (c *jsonArrayCount) UnmarshalJSON(data []byte) error {
 			depth--
 		}
 	}
-	*c = jsonArrayCount(n)
-	return nil
+	return -1
 }
 
 // CompactPiJSONLLine filters high-frequency `pi --mode json` streaming deltas and
@@ -405,150 +422,3 @@ func compactPiAssistantMessage(raw json.RawMessage) (json.RawMessage, bool) {
 	}
 	return b, true
 }
-
-func compactAssistantContent(raw json.RawMessage) json.RawMessage {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return raw
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err == nil {
-			return marshalBoundedJSONString(s, maxCompactAssistantTextBytes)
-		}
-		return trimmed
-	}
-	if trimmed[0] != '[' {
-		return compactRawJSONValue(trimmed, maxCompactOtherBlockBytes)
-	}
-	var rawBlocks []json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawBlocks); err != nil {
-		return compactRawJSONValue(trimmed, maxCompactOtherBlockBytes)
-	}
-	type assistantBlockHdr struct {
-		Type      string          `json:"type"`
-		Text      string          `json:"text,omitempty"`
-		Thinking  string          `json:"thinking,omitempty"`
-		ID        string          `json:"id,omitempty"`
-		Name      string          `json:"name,omitempty"`
-		Arguments json.RawMessage `json:"arguments,omitempty"`
-	}
-	type parsedBlock struct {
-		hdr   assistantBlockHdr
-		valid bool
-	}
-	//Why: Decode block headers once up front so lastTextIdx and remainingTextBlocks
-	// always agree with the main loop even when "type" appears after byte 512.
-	parsed := make([]parsedBlock, len(rawBlocks))
-	lastTextIdx, remainingTextBlocks := -1, 0
-	for idx, rb := range rawBlocks {
-		if err := json.Unmarshal(rb, &parsed[idx].hdr); err == nil {
-			parsed[idx].valid = true
-			if parsed[idx].hdr.Type == "text" {
-				lastTextIdx = idx
-				remainingTextBlocks++
-			}
-		}
-	}
-	out := make([]json.RawMessage, 0, len(rawBlocks))
-	//Why: Enforce separate encoded-byte budgets for text (512 KiB) and non-text
-	// blocks (128 KiB), and reserve minFinalTextBlockBytes (64 KiB) for the last
-	// text block so an oversized early block never drops the final review verdict.
-	remainingTextEncoded := maxCompactAssistantTextBytes
-	remainingNonTextEncoded := maxCompactNonTextBlocksBytes
-	omittedTextBytes := 0
-	for idx, rb := range rawBlocks {
-		if !parsed[idx].valid {
-			compacted := compactRawJSONValue(rb, maxCompactOtherBlockBytes)
-			if len(compacted) > 0 && len(compacted)+1 <= remainingNonTextEncoded {
-				remainingNonTextEncoded -= len(compacted) + 1
-				out = append(out, compacted)
-			}
-			continue
-		}
-		hdr := parsed[idx].hdr
-		switch hdr.Type {
-		case "text":
-			blockBudget := remainingTextEncoded
-			if idx < lastTextIdx {
-				earlierAvail := remainingTextEncoded - minFinalTextBlockBytes - 128
-				if earlierAvail < 128 {
-					omittedTextBytes += len(hdr.Text)
-					remainingTextBlocks--
-					continue
-				}
-				blockBudget = earlierAvail / max(1, remainingTextBlocks-1)
-				if blockBudget < 128 {
-					blockBudget = 128
-				}
-			} else if omittedTextBytes > 0 {
-				if m, err := marshalCompactJSON(struct {
-					Type          string `json:"type"`
-					Text          string `json:"text"`
-					Truncated     bool   `json:"truncated"`
-					OriginalBytes int    `json:"original_bytes"`
-				}{Type: "text", Text: "", Truncated: true, OriginalBytes: omittedTextBytes}); err == nil && len(m)+1 < remainingTextEncoded {
-					remainingTextEncoded -= len(m) + 1
-					out = append(out, m)
-					blockBudget = remainingTextEncoded
-				}
-			}
-			remainingTextBlocks--
-			if blockBudget <= 64 {
-				continue
-			}
-			b := marshalBoundedTextBlock(hdr.Text, blockBudget)
-			if len(b) > 0 {
-				remainingTextEncoded -= len(b) + 1
-				out = append(out, b)
-			}
-		case "thinking":
-			truncated := len(hdr.Thinking) > maxCompactThinkingBytes
-			stub := struct {
-				Type          string `json:"type"`
-				Thinking      string `json:"thinking,omitempty"`
-				Truncated     bool   `json:"truncated,omitempty"`
-				OriginalBytes int    `json:"original_bytes,omitempty"`
-			}{
-				Type:      "thinking",
-				Thinking:  truncateUTF8String(hdr.Thinking, maxCompactThinkingBytes),
-				Truncated: truncated,
-			}
-			if truncated {
-				stub.OriginalBytes = len(hdr.Thinking)
-			}
-			if b, err := marshalCompactJSON(stub); err == nil && len(b)+1 <= remainingNonTextEncoded {
-				remainingNonTextEncoded -= len(b) + 1
-				out = append(out, b)
-			}
-		case "toolCall":
-			stub := struct {
-				Type      string          `json:"type"`
-				ID        json.RawMessage `json:"id,omitempty"`
-				Name      json.RawMessage `json:"name,omitempty"`
-				Arguments json.RawMessage `json:"arguments,omitempty"`
-			}{
-				Type:      "toolCall",
-				ID:        boundMetaJSONString(hdr.ID),
-				Name:      boundMetaJSONString(hdr.Name),
-				Arguments: compactRawJSONValue(hdr.Arguments, maxCompactToolArgsBytes),
-			}
-			if b, err := marshalCompactJSON(stub); err == nil && len(b)+1 <= remainingNonTextEncoded {
-				remainingNonTextEncoded -= len(b) + 1
-				out = append(out, b)
-			}
-		default:
-			compacted := compactRawJSONValue(rb, maxCompactOtherBlockBytes)
-			if len(compacted) > 0 && len(compacted)+1 <= remainingNonTextEncoded {
-				remainingNonTextEncoded -= len(compacted) + 1
-				out = append(out, compacted)
-			}
-		}
-	}
-	b, err := marshalCompactJSON(out)
-	if err != nil {
-		return raw
-	}
-	return b
-}
-
