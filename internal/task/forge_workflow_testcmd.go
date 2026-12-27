@@ -55,6 +55,9 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 		case nil, *syntax.DeclClause, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
 			continue
 		case *syntax.TimeClause:
+			if tc, ok := cmd.Stmt.Cmd.(*syntax.CallExpr); ok && len(tc.Args) > 0 && hasDynamicWordPart(tc.Args[0]) {
+				return false
+			}
 			argv, ok := decodeSimpleCallArgv(cmd.Stmt)
 			if !ok || hasDisallowedTestBuiltin(argv) {
 				return false
@@ -66,6 +69,11 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 				matched = true
 			}
 		case *syntax.CallExpr:
+			if len(cmd.Args) > 0 && hasDynamicWordPart(cmd.Args[0]) {
+				//Why: Fail closed on dynamic command words (e.g. `X=exit; $X 0`) so indirect
+				// builtins cannot mask test failures.
+				return false
+			}
 			argv := decodeCallExprArgv(cmd)
 			if len(argv) == 0 {
 				continue
@@ -351,6 +359,25 @@ func containsAnyToken(s string, needles ...string) bool {
 	return false
 }
 
+func hasDynamicWordPart(w *syntax.Word) bool {
+	if w == nil {
+		return false
+	}
+	dynamic := false
+	syntax.Walk(w, func(n syntax.Node) bool {
+		if dynamic || n == nil {
+			return false
+		}
+		switch n.(type) {
+		case *syntax.ParamExp, *syntax.ArithmExp, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.ExtGlob:
+			dynamic = true
+			return false
+		}
+		return true
+	})
+	return dynamic
+}
+
 func decodeCallExprArgv(cmd *syntax.CallExpr) []string {
 	argv := make([]string, 0, len(cmd.Assigns)+len(cmd.Args))
 	for _, a := range cmd.Assigns {
@@ -405,6 +432,9 @@ func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (match
 		}
 		return lm || rm, false
 	case *syntax.CallExpr:
+		if len(cmd.Args) > 0 && hasDynamicWordPart(cmd.Args[0]) {
+			return false, true
+		}
 		argv := decodeCallExprArgv(cmd)
 		if len(argv) == 0 {
 			return false, false

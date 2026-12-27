@@ -42,7 +42,17 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 	return detectForbiddenShellCLIDepth(script, 0)
 }
 
+type shellStdinCtx struct {
+	inPipe      bool
+	hdocs       []*syntax.Word
+	hereStrings []string
+}
+
 func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
+	return detectForbiddenShellCLIDepthCtx(script, shellStdinCtx{}, depth)
+}
+
+func detectForbiddenShellCLIDepthCtx(script string, stdin shellStdinCtx, depth int) (string, bool) {
 	if depth > maxShellGuardDepth {
 		//Why: Fail closed past maxShellGuardDepth so deeply nested eval / bash -c /
 		// command-substitution chains cannot hide forbidden forge CLI invocations.
@@ -54,7 +64,7 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 		// bypass forge CLI detection (zero fallback to regex or string scanning).
 		return "parse-error", true
 	}
-	return inspectShellStmts(file.Stmts, false, nil, nil, depth)
+	return inspectShellStmts(file.Stmts, stdin.inPipe, stdin.hdocs, stdin.hereStrings, depth)
 }
 
 func inspectShellStmts(stmts []*syntax.Stmt, inPipe bool, inheritHdocs []*syntax.Word, inheritHereStrings []string, depth int) (string, bool) {
@@ -74,7 +84,7 @@ func inspectShellStmts(stmts []*syntax.Stmt, inPipe bool, inheritHdocs []*syntax
 	return "", false
 }
 
-func collectStmtStdinRedirs(redirs []*syntax.Redirect, depth int) (hdocs []*syntax.Word, hereStrings []string, forbidden string, blocked bool) {
+func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, depth int) (hdocs []*syntax.Word, hereStrings []string, dynamicStdin bool, forbidden string, blocked bool) {
 	for _, r := range redirs {
 		if r == nil {
 			continue
@@ -83,7 +93,7 @@ func collectStmtStdinRedirs(redirs []*syntax.Redirect, depth int) (hdocs []*synt
 			if r.Hdoc != nil {
 				if !isHeredocDelimiterQuoted(r.Word) {
 					if fb, blk := scanUnquotedHdocWord(r.Hdoc, depth); blk {
-						return nil, nil, fb, true
+						return nil, nil, false, fb, true
 					}
 				}
 				hdocs = append(hdocs, r.Hdoc)
@@ -91,26 +101,32 @@ func collectStmtStdinRedirs(redirs []*syntax.Redirect, depth int) (hdocs []*synt
 			continue
 		}
 		if r.Word != nil {
-			tok, _, fb, blk := evalWordAndScanSubsts(r.Word, depth)
+			tok, hasSubst, fb, blk := evalWordAndScanSubstsCtx(r.Word, stdin, depth)
 			if blk {
-				return nil, nil, fb, true
+				return nil, nil, false, fb, true
 			}
 			if r.Op == syntax.WordHdoc && strings.TrimSpace(tok) != "" {
 				hereStrings = append(hereStrings, tok)
+			} else if r.Op == syntax.RdrIn && hasSubst {
+				//Why: Treat dynamic stdin redirects (e.g. `bash < <(echo 'gh auth token')`)
+				// as piped stdin so shell interpreters fail closed structurally.
+				dynamicStdin = true
 			}
 		}
 	}
-	return hdocs, hereStrings, "", false
+	return hdocs, hereStrings, dynamicStdin, "", false
 }
 
 func inspectShellStmt(stmt *syntax.Stmt, inPipe bool, inheritHdocs []*syntax.Word, inheritHereStrings []string, depth int) (string, bool) {
 	if stmt == nil {
 		return "", false
 	}
-	localHdocs, localHS, fb, blocked := collectStmtStdinRedirs(stmt.Redirs, depth)
+	inheritCtx := shellStdinCtx{inPipe: inPipe, hdocs: inheritHdocs, hereStrings: inheritHereStrings}
+	localHdocs, localHS, dynamicStdin, fb, blocked := collectStmtStdinRedirs(stmt.Redirs, inheritCtx, depth)
 	if blocked {
 		return fb, true
 	}
+	inPipe = inPipe || dynamicStdin
 	hdocs := append(append([]*syntax.Word(nil), inheritHdocs...), localHdocs...)
 	hereStrings := append(append([]string(nil), inheritHereStrings...), localHS...)
 	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok {
@@ -160,12 +176,12 @@ func inspectCompoundCommand(cmd syntax.Command, inPipe bool, hdocs []*syntax.Wor
 			}
 			return false
 		case *syntax.CmdSubst:
-			if fb, b := inspectShellStmts(node.Stmts, false, nil, nil, depth+1); b {
+			if fb, b := inspectShellStmts(node.Stmts, inPipe, hdocs, hereStrings, depth+1); b {
 				found, blocked = fb, true
 			}
 			return false
 		case *syntax.ProcSubst:
-			if fb, b := inspectShellStmts(node.Stmts, false, nil, nil, depth+1); b {
+			if fb, b := inspectShellStmts(node.Stmts, inPipe, hdocs, hereStrings, depth+1); b {
 				found, blocked = fb, true
 			}
 			return false
@@ -176,11 +192,12 @@ func inspectCompoundCommand(cmd syntax.Command, inPipe bool, hdocs []*syntax.Wor
 }
 
 func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.Word, pendingHereStrings []string, depth int) (string, bool) {
+	stdin := shellStdinCtx{inPipe: inPipe, hdocs: pendingHdocs, hereStrings: pendingHereStrings}
 	for _, a := range call.Assigns {
 		//Why: Walk the entire assignment AST (including a.Index, a.Value, and array element
 		// indices/values) so nested command substitutions like arr[$(gh auth token)]=1 are
 		// always inspected.
-		if _, fb, blocked := scanNodeSubsts(a, depth); blocked {
+		if _, fb, blocked := scanNodeSubstsCtx(a, stdin, depth); blocked {
 			return fb, true
 		}
 	}
@@ -191,9 +208,10 @@ func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.
 		inPipe:             inPipe,
 		pendingHdocs:       pendingHdocs,
 		pendingHereStrings: pendingHereStrings,
+		execScan:           executorScanState{stdin: stdin},
 	}
 	for _, w := range call.Args {
-		tok, hasSubst, fb, blocked := evalWordAndScanSubsts(w, depth)
+		tok, hasSubst, fb, blocked := evalWordAndScanSubstsCtx(w, stdin, depth)
 		if blocked {
 			return fb, true
 		}
@@ -228,6 +246,8 @@ type callGuardState struct {
 	skipPositionalArgs  int
 	shellInterp         bool
 	shellReadsStdin     bool
+	shellForceStdin     bool
+	shellFlagsDone      bool
 	skipNextShellOptArg bool
 	nextIsShellScript   bool
 	inEval              bool
@@ -238,13 +258,17 @@ type callGuardState struct {
 	execScan            executorScanState
 }
 
+func (s *callGuardState) stdinCtx() shellStdinCtx {
+	return shellStdinCtx{inPipe: s.inPipe, hdocs: s.pendingHdocs, hereStrings: s.pendingHereStrings}
+}
+
 func (s *callGuardState) flushPending() (string, bool) {
 	if s.inEval {
 		joined := strings.Join(s.evalArgs, " ")
 		s.inEval = false
 		s.evalArgs = nil
 		if strings.TrimSpace(joined) != "" {
-			if fb, blocked := detectForbiddenShellCLIDepth(joined, s.depth+1); blocked {
+			if fb, blocked := detectForbiddenShellCLIDepthCtx(joined, s.stdinCtx(), s.depth+1); blocked {
 				return fb, true
 			}
 		}
@@ -273,7 +297,7 @@ func (s *callGuardState) flushPending() (string, bool) {
 func (s *callGuardState) handleCommandWord(tok string, hasSubst bool) (string, bool) {
 	if s.nextIsEnvSplitStr {
 		s.nextIsEnvSplitStr = false
-		return detectForbiddenShellCLIDepth(tok, s.depth+1)
+		return detectForbiddenShellCLIDepthCtx(tok, s.stdinCtx(), s.depth+1)
 	}
 	if s.skipNextWrapperArg {
 		s.skipNextWrapperArg = false
@@ -326,7 +350,7 @@ func (s *callGuardState) handleWrapperFlag(tok string) (string, bool) {
 	if s.wrapperCmd == "env" {
 		inlineSplit, expectSplitNext, expectOtherNext := parseEnvWrapperFlag(tok)
 		if inlineSplit != "" {
-			return detectForbiddenShellCLIDepth(inlineSplit, s.depth+1)
+			return detectForbiddenShellCLIDepthCtx(inlineSplit, s.stdinCtx(), s.depth+1)
 		}
 		if expectSplitNext {
 			s.nextIsEnvSplitStr = true
@@ -371,11 +395,10 @@ func (s *callGuardState) handleShellInterpArg(tok string, hasSubst bool) (string
 		s.skipNextShellOptArg = false
 		return "", false
 	}
-	if tok == "--" {
-		if !s.nextIsShellScript {
-			s.shellInterp = false
-			s.shellReadsStdin = false
-		}
+	if !s.shellFlagsDone && tok == "--" {
+		s.shellFlagsDone = true
+		//Why: `bash --` with no script operand still reads commands from stdin, so keep
+		// shellReadsStdin true until an actual script operand or -c payload is seen.
 		return "", false
 	}
 	if s.nextIsShellScript {
@@ -385,34 +408,42 @@ func (s *callGuardState) handleShellInterpArg(tok string, hasSubst bool) (string
 		if hasSubst {
 			return "command-substitution", true
 		}
-		return detectForbiddenShellCLIDepth(tok, s.depth+1)
+		return detectForbiddenShellCLIDepthCtx(tok, s.stdinCtx(), s.depth+1)
 	}
-	if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--rc" || tok == "--init-file" {
-		s.skipNextShellOptArg = true
-		return "", false
-	}
-	if strings.HasPrefix(tok, "--rcfile=") || strings.HasPrefix(tok, "--init-file=") {
-		return "", false
-	}
-	if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+") {
-		hasCmdFlag, takesOptArg := parseShellInterpShortFlag(tok)
-		if hasCmdFlag {
-			s.nextIsShellScript = true
-		}
-		if takesOptArg {
+	if !s.shellFlagsDone {
+		if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--rc" || tok == "--init-file" {
 			s.skipNextShellOptArg = true
+			return "", false
 		}
-		return "", false
+		if strings.HasPrefix(tok, "--rcfile=") || strings.HasPrefix(tok, "--init-file=") {
+			return "", false
+		}
+		if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+") {
+			hasCmdFlag, takesOptArg := parseShellInterpShortFlag(tok)
+			if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 's') {
+				s.shellForceStdin = true
+			}
+			if hasCmdFlag {
+				s.nextIsShellScript = true
+			}
+			if takesOptArg {
+				s.skipNextShellOptArg = true
+			}
+			return "", false
+		}
+	}
+	if hasSubst {
+		//Why: Fail closed on dynamic script operands such as `bash <(echo 'gh auth token')`.
+		return "command-substitution", true
 	}
 	s.shellInterp = false
-	s.shellReadsStdin = false
+	if !s.shellForceStdin {
+		s.shellReadsStdin = false
+	}
 	return "", false
 }
 
-// scanNodeSubsts walks any AST node via syntax.Walk and recursively inspects every
-// embedded *syntax.CmdSubst and *syntax.ProcSubst (including inside ParamExp, ArithmExp,
-// ExtGlob, DblQuoted, and assignment/array indices).
-func scanNodeSubsts(root syntax.Node, depth int) (hasSubst bool, forbidden string, blocked bool) {
+func scanNodeSubstsCtx(root syntax.Node, stdin shellStdinCtx, depth int) (hasSubst bool, forbidden string, blocked bool) {
 	if root == nil {
 		return false, "", false
 	}
@@ -423,13 +454,13 @@ func scanNodeSubsts(root syntax.Node, depth int) (hasSubst bool, forbidden strin
 		switch node := n.(type) {
 		case *syntax.CmdSubst:
 			hasSubst = true
-			if fb, b := inspectShellStmts(node.Stmts, false, nil, nil, depth+1); b {
+			if fb, b := inspectShellStmts(node.Stmts, stdin.inPipe, stdin.hdocs, stdin.hereStrings, depth+1); b {
 				forbidden, blocked = fb, true
 			}
 			return false
 		case *syntax.ProcSubst:
 			hasSubst = true
-			if fb, b := inspectShellStmts(node.Stmts, false, nil, nil, depth+1); b {
+			if fb, b := inspectShellStmts(node.Stmts, stdin.inPipe, stdin.hdocs, stdin.hereStrings, depth+1); b {
 				forbidden, blocked = fb, true
 			}
 			return false
@@ -442,10 +473,14 @@ func scanNodeSubsts(root syntax.Node, depth int) (hasSubst bool, forbidden strin
 // evalWordAndScanSubsts recursively inspects any command/process substitutions inside w
 // and decodes the remaining static word parts via mvdan.cc/sh/v3/expand.Literal.
 func evalWordAndScanSubsts(w *syntax.Word, depth int) (tok string, hasSubst bool, forbidden string, blocked bool) {
+	return evalWordAndScanSubstsCtx(w, shellStdinCtx{}, depth)
+}
+
+func evalWordAndScanSubstsCtx(w *syntax.Word, stdin shellStdinCtx, depth int) (tok string, hasSubst bool, forbidden string, blocked bool) {
 	if w == nil {
 		return "", false, "", false
 	}
-	subst, fb, blk := scanNodeSubsts(w, depth)
+	subst, fb, blk := scanNodeSubstsCtx(w, stdin, depth)
 	if blk {
 		return "", true, fb, true
 	}

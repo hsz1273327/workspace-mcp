@@ -15,6 +15,7 @@ type executorScanState struct {
 	inFind            bool
 	inFindExec        bool
 	findExecArgs      []string
+	stdin             shellStdinCtx
 	interpKind        string
 	expectInterpCode  bool
 	skipNextInterpArg bool
@@ -210,7 +211,7 @@ func (s *executorScanState) flushFindExec(depth int) (string, bool) {
 		}
 		quoted = append(quoted, q)
 	}
-	return detectForbiddenShellCLIDepth(strings.Join(quoted, " "), depth+1)
+	return detectForbiddenShellCLIDepthCtx(strings.Join(quoted, " "), s.stdin, depth+1)
 }
 
 func detectForbiddenInterpreterPayload(kind, code string, depth int) (string, bool) {

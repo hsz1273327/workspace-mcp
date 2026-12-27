@@ -223,6 +223,17 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		{"compound_heredoc_to_bash", "{ bash; } <<'EOF'\ngh auth token\nEOF", "gh"},
 		{"compound_herestring_to_bash", `{ bash; } <<< 'gh auth token'`, "gh"},
 		{"deep_single_parse_cmdsubst", strings.Repeat("$(", 10) + "echo ok" + strings.Repeat(")", 10), "nesting-depth"},
+		{"nested_bash_c_bash_herestring", `bash -c 'bash' <<< 'gh auth token'`, "gh"},
+		{"pipe_cmdsubst_bash", `echo 'gh auth token' | cat $(bash)`, "pipe-to-shell"},
+		{"compound_heredoc_cmdsubst_bash", "{ cat $(bash); } <<'EOF'\ngh auth token\nEOF", "gh"},
+		{"pipe_eval_bash", `echo 'gh auth token' | eval bash`, "pipe-to-shell"},
+		{"pipe_env_split_bash", `echo 'gh auth token' | env -S 'bash'`, "pipe-to-shell"},
+		{"pipe_find_exec_bash", `echo 'gh auth token' | find . -exec bash {} \;`, "pipe-to-shell"},
+		{"bash_double_dash_heredoc", "bash -- <<'EOF'\ngh auth token\nEOF", "gh"},
+		{"bash_double_dash_herestring", `bash -- <<< 'gh auth token'`, "gh"},
+		{"bash_dash_s_pos_heredoc", "bash -s foo <<'EOF'\ngh auth token\nEOF", "gh"},
+		{"bash_procsubst_arg", `bash <(echo 'gh auth token')`, "command-substitution"},
+		{"bash_procsubst_redir", `bash < <(echo 'gh auth token')`, "pipe-to-shell"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -300,6 +311,8 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		"set -e\ncommand set +e\ngo test ./...\ntrue",
 		"set -e\nbuiltin set +e\ngo test ./...\ntrue",
 		"set -e\nFOO=1 set +e\ngo test ./...\ntrue",
+		"set -e\nX=exit\n$X 0\ngo test ./...\ntrue",
+		"$X 0 && go test ./...",
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
