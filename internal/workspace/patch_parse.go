@@ -40,8 +40,12 @@ type diffSection struct {
 
 func parseDiffSection(sec diffSection) (filePatch, error) {
 	// Traditional zero-hunk create/delete (e.g. "--- /dev/null\n+++ b/empty.txt\n"):
-	// go-gitdiff ignores header-only traditional diffs without hunks, so handle them directly.
+	// go-gitdiff ignores header-only traditional diffs without hunks, so handle them directly
+	// after verifying no binary markers or unexpected trailing lines follow the header pair.
 	if !sec.hasGitHeader && !sec.hasHunk {
+		if err := validateZeroHunkTraditionalSection(sec.text); err != nil {
+			return filePatch{}, err
+		}
 		op, relPath, err := classifyTraditionalPaths(sec.rawOld, sec.rawNew)
 		if err != nil {
 			return filePatch{}, err
@@ -112,7 +116,8 @@ func convertGitDiffFragments(f *gitdiff.File, relPath string, op patchOp) ([]dif
 			default:
 				return nil, newPatchParseErrorf("unsupported diff line op %q in %q", l.Op, relPath)
 			}
-			text := strings.TrimSuffix(strings.TrimSuffix(l.Line, "\n"), "\r")
+			//Why: Strip only the LF line terminator so CRLF file content preserves its trailing CR.
+			text := strings.TrimSuffix(l.Line, "\n")
 			lines = append(lines, diffLine{
 				kind: kind,
 				text: text,
@@ -164,19 +169,23 @@ func splitUnifiedDiffSections(patchText string) ([]diffSection, error) {
 		gitSawModeOnly = false
 	}
 
+	gitInBinaryPayload := false
 	for i := 0; i < len(rawLines); i++ {
-		line := strings.TrimSuffix(rawLines[i], "\r")
+		rawLine := rawLines[i]
 		if oldRem > 0 || newRem > 0 {
-			buf = append(buf, line)
-			oldRem, newRem = consumeHunkBodyLine(line, oldRem, newRem)
+			//Why: Preserve raw CR bytes in hunk body lines so CRLF files match splitLines().
+			buf = append(buf, rawLine)
+			oldRem, newRem = consumeHunkBodyLine(rawLine, oldRem, newRem)
 			continue
 		}
 
+		line := strings.TrimSuffix(rawLine, "\r")
 		if strings.HasPrefix(line, "diff --git ") {
 			flush()
 			cur = &diffSection{hasGitHeader: true}
 			buf = append(buf, line)
 			gitHeaderPhase = true
+			gitInBinaryPayload = false
 			continue
 		}
 
@@ -186,13 +195,16 @@ func splitUnifiedDiffSections(patchText string) ([]diffSection, error) {
 			}
 			cur.hasHunk = true
 			gitHeaderPhase = false
+			gitInBinaryPayload = false
 			buf = append(buf, line)
 			oldRem, newRem = oc, nc
 			continue
 		}
 
-		if strings.HasPrefix(line, "--- ") && i+1 < len(rawLines) &&
-			strings.HasPrefix(strings.TrimSuffix(rawLines[i+1], "\r"), "+++ ") {
+		if strings.HasPrefix(line, "--- ") {
+			if i+1 >= len(rawLines) || !strings.HasPrefix(strings.TrimSuffix(rawLines[i+1], "\r"), "+++ ") {
+				return nil, newPatchParseErrorf("malformed file header %q: expected matching +++ line", line)
+			}
 			nextLine := strings.TrimSuffix(rawLines[i+1], "\r")
 			rawOld, err := parseTraditionalHeaderPath(line[4:])
 			if err != nil {
@@ -220,26 +232,23 @@ func splitUnifiedDiffSections(patchText string) ([]diffSection, error) {
 
 			flush()
 			cur = &diffSection{rawOld: rawOld, rawNew: rawNew}
+			gitInBinaryPayload = false
 			buf = append(buf, line, nextLine)
 			i++
 			continue
 		}
 
-		if cur != nil {
-			if gitHeaderPhase {
-				switch {
-				case strings.HasPrefix(line, "new file mode "):
-					gitSawNewMode = true
-				case strings.HasPrefix(line, "deleted file mode "):
-					gitSawDelMode = true
-				case strings.HasPrefix(line, "old mode "), strings.HasPrefix(line, "new mode "):
-					gitSawModeOnly = true
-				case line == "" || strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, "GIT binary patch"):
-					gitHeaderPhase = false
-				}
+		if cur == nil {
+			if strings.TrimSpace(line) == "" {
+				continue
 			}
-			buf = append(buf, line)
+			return nil, newPatchParseErrorf("unexpected line before file header: %q", line)
 		}
+
+		if err := classifySectionNonHunkLine(line, cur, &gitHeaderPhase, &gitSawNewMode, &gitSawDelMode, &gitSawModeOnly, &gitInBinaryPayload); err != nil {
+			return nil, err
+		}
+		buf = append(buf, line)
 	}
 	flush()
 	return sections, nil
@@ -473,4 +482,57 @@ func consumeHunkBodyLine(line string, oldRem, newRem int) (int, int) {
 		}
 	}
 	return oldRem, newRem
+}
+
+func validateZeroHunkTraditionalSection(secText string) error {
+	lines := strings.Split(strings.TrimSuffix(secText, "\n"), "\n")
+	for i := 2; i < len(lines); i++ {
+		line := strings.TrimSuffix(lines[i], "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, "GIT binary patch") {
+			return newPatchParseError("binary patches are not supported")
+		}
+		return newPatchParseErrorf("unexpected line in zero-hunk patch: %q", line)
+	}
+	return nil
+}
+
+func classifySectionNonHunkLine(line string, cur *diffSection, gitHeaderPhase, sawNew, sawDel, sawModeOnly, inBinary *bool) error {
+	if line == "" || strings.HasPrefix(line, `\ `) {
+		return nil
+	}
+	if strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, "GIT binary patch") {
+		if cur.hasGitHeader {
+			*gitHeaderPhase = false
+			if strings.HasPrefix(line, "GIT binary patch") {
+				*inBinary = true
+			}
+			return nil
+		}
+		return newPatchParseError("binary patches are not supported")
+	}
+	if *inBinary {
+		return nil
+	}
+	if cur.hasGitHeader && *gitHeaderPhase {
+		switch {
+		case strings.HasPrefix(line, "new file mode "):
+			*sawNew = true
+			return nil
+		case strings.HasPrefix(line, "deleted file mode "):
+			*sawDel = true
+			return nil
+		case strings.HasPrefix(line, "old mode "), strings.HasPrefix(line, "new mode "):
+			*sawModeOnly = true
+			return nil
+		case strings.HasPrefix(line, "index "),
+			strings.HasPrefix(line, "copy from "), strings.HasPrefix(line, "copy to "),
+			strings.HasPrefix(line, "rename from "), strings.HasPrefix(line, "rename to "),
+			strings.HasPrefix(line, "similarity index "), strings.HasPrefix(line, "dissimilarity index "):
+			return nil
+		}
+	}
+	return newPatchParseErrorf("unexpected line in patch: %q", line)
 }

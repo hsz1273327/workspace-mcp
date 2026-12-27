@@ -566,3 +566,48 @@ func TestApplyPatchHunkBodyHeaderLookalikeAndTraditionalCreateDelete(t *testing.
 		t.Fatalf("mixed.txt mismatch: got=%q err=%v", string(got), err)
 	}
 }
+
+func TestApplyPatchCRLFPreservationAndFailClosedMalformedSections(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+
+	// 1. CRLF file modified by a normal LF-terminated git diff must preserve CR bytes.
+	crlfOrig := "line1\r\nold\r\nline3\r\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "win.txt"), []byte(crlfOrig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	crlfPatch := "diff --git a/win.txt b/win.txt\n--- a/win.txt\n+++ b/win.txt\n@@ -1,3 +1,3 @@\n line1\r\n-old\r\n+new\r\n line3\r\n"
+	if _, err := svc.ApplyPatch(alias, crlfPatch, false); err != nil {
+		t.Fatalf("ApplyPatch CRLF file failed: %v", err)
+	}
+	wantCRLF := "line1\r\nnew\r\nline3\r\n"
+	if got, err := os.ReadFile(filepath.Join(repoDir, "win.txt")); err != nil || string(got) != wantCRLF {
+		t.Fatalf("win.txt CRLF mismatch: got=%q want=%q err=%v", string(got), wantCRLF, err)
+	}
+
+	// 2. Traditional binary create/delete and malformed zero-hunk trailing content must be rejected.
+	tradBinary := "--- /dev/null\n+++ b/img.png\nBinary files /dev/null and b/img.png differ\n"
+	if _, err := svc.ApplyPatch(alias, tradBinary, false); err == nil || !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("expected binary patch rejection, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "img.png")); !os.IsNotExist(err) {
+		t.Fatalf("img.png should not have been created by rejected binary patch")
+	}
+
+	corruptZeroHunk := "--- a/win.txt\n+++ /dev/null\nunexpected garbage line\n"
+	if _, err := svc.ApplyPatch(alias, corruptZeroHunk, false); err == nil {
+		t.Fatal("expected rejection for zero-hunk delete with trailing garbage")
+	}
+
+	// 3. Unrecognized preamble line and truncated "--- " without "+++ " must fail closed.
+	badPreamble := "garbage preamble line\n--- /dev/null\n+++ b/ok.txt\n@@ -0,0 +1,1 @@\n+hi\n"
+	if _, err := svc.ApplyPatch(alias, badPreamble, false); err == nil {
+		t.Fatal("expected rejection for unexpected preamble line")
+	}
+	truncatedHeader := "--- a/truncated.txt\n--- /dev/null\n+++ b/real.txt\n@@ -0,0 +1,1 @@\n+hi\n"
+	if _, err := svc.ApplyPatch(alias, truncatedHeader, false); err == nil {
+		t.Fatal("expected rejection for stray --- header without matching +++ line")
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "real.txt")); !os.IsNotExist(err) {
+		t.Fatalf("real.txt should not have been created by malformed patch")
+	}
+}
