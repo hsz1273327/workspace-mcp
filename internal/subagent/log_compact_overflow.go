@@ -37,6 +37,8 @@ func recoverOverflowPiEvent(evType string, head, tail []byte, origBytes int) ([]
 		return recoverOverflowErrorEvent(head, origBytes)
 	case "tool_execution_start":
 		return recoverOverflowToolStartEvent(head, origBytes)
+	case "tool_execution_end":
+		return recoverOverflowToolEndEvent(head, origBytes)
 	case "session":
 		return recoverOverflowSessionEvent(head, origBytes)
 	default:
@@ -73,40 +75,11 @@ func recoverOverflowHeadMessageEvent(evType string, head []byte, origBytes int) 
 	return b, err == nil
 }
 
-// recoverOverflowAgentEndEvent extracts the exact last array element `{...}`
-// preceding the closing `]}` of an overflowed agent_end line from the bounded
-// 256 KiB tail window and compacts it via compactPiAssistantMessage.
+// recoverOverflowAgentEndEvent walks backwards across complete top-level array
+// elements preceding the closing `]}` of an overflowed agent_end line inside
+// the bounded 256 KiB tail window, returning the last assistant message (skipping
+// trailing toolResult/user entries just like compactPiAgentEnd and ParsePiJSONL).
 func recoverOverflowAgentEndEvent(tail []byte, origBytes int) ([]byte, bool) {
-	rawLastElem, ok := extractLastArrayObjectElement(tail)
-	if !ok {
-		return nil, false
-	}
-	compactedMsg, ok := compactPiAssistantMessage(rawLastElem)
-	if !ok {
-		return nil, false
-	}
-	b, err := marshalCompactJSON(struct {
-		Type          string            `json:"type"`
-		Messages      []json.RawMessage `json:"messages"`
-		Compacted     bool              `json:"compacted"`
-		Truncated     bool              `json:"truncated"`
-		OriginalBytes int               `json:"original_bytes"`
-	}{
-		Type:          "agent_end",
-		Messages:      []json.RawMessage{compactedMsg},
-		Compacted:     true,
-		Truncated:     true,
-		OriginalBytes: origBytes,
-	})
-	return b, err == nil
-}
-
-// extractLastArrayObjectElement locates the final `}` of the trailing array
-// element right before `]}` at the end of an agent_end JSON line, walks backward
-// with string-aware brace matching to its exact opening `{`, and validates the
-// complete JSON object with encoding/json. If the element's opening `{` fell
-// before the tail window or the tail does not end with `]}`, it returns false.
-func extractLastArrayObjectElement(tail []byte) (json.RawMessage, bool) {
 	trimmed := bytes.TrimRight(tail, " \t\r\n")
 	if len(trimmed) < 4 || trimmed[len(trimmed)-1] != '}' {
 		return nil, false
@@ -115,11 +88,41 @@ func extractLastArrayObjectElement(tail []byte) (json.RawMessage, bool) {
 	if len(inner) < 2 || inner[len(inner)-1] != ']' {
 		return nil, false
 	}
-	elemEnd := bytes.TrimRight(inner[:len(inner)-1], " \t\r\n")
-	if len(elemEnd) < 2 || elemEnd[len(elemEnd)-1] != '}' {
-		return nil, false
+	cursor := bytes.TrimRight(inner[:len(inner)-1], " \t\r\n")
+	for len(cursor) >= 2 {
+		rawElem, nextCursor, ok := popTrailingArrayObjectElement(cursor)
+		if !ok {
+			return nil, false
+		}
+		if compactedMsg, ok := compactPiAssistantMessage(rawElem); ok {
+			b, err := marshalCompactJSON(struct {
+				Type          string            `json:"type"`
+				Messages      []json.RawMessage `json:"messages"`
+				Compacted     bool              `json:"compacted"`
+				Truncated     bool              `json:"truncated"`
+				OriginalBytes int               `json:"original_bytes"`
+			}{
+				Type:          "agent_end",
+				Messages:      []json.RawMessage{compactedMsg},
+				Compacted:     true,
+				Truncated:     true,
+				OriginalBytes: origBytes,
+			})
+			return b, err == nil
+		}
+		cursor = nextCursor
 	}
+	return nil, false
+}
 
+// popTrailingArrayObjectElement matches the final `{...}` element at the end of
+// cursor using string-aware reverse brace depth, validates it with encoding/json,
+// and returns the preceding slice before ',' (or empty slice at '[').
+func popTrailingArrayObjectElement(cursor []byte) (json.RawMessage, []byte, bool) {
+	elemEnd := bytes.TrimRight(cursor, " \t\r\n")
+	if len(elemEnd) < 2 || elemEnd[len(elemEnd)-1] != '}' {
+		return nil, nil, false
+	}
 	depth := 0
 	inStr := false
 	start := -1
@@ -143,7 +146,7 @@ func extractLastArrayObjectElement(tail []byte) (json.RawMessage, bool) {
 		case '[':
 			depth--
 			if depth <= 0 {
-				return nil, false
+				return nil, nil, false
 			}
 		}
 		if start >= 0 {
@@ -151,18 +154,104 @@ func extractLastArrayObjectElement(tail []byte) (json.RawMessage, bool) {
 		}
 	}
 	if start < 0 {
-		return nil, false
+		return nil, nil, false
 	}
-	// Verify the character immediately preceding '{' is '[' or ',' (array element boundary).
 	before := bytes.TrimRight(elemEnd[:start], " \t\r\n")
+	var nextCursor []byte
 	if len(before) > 0 {
 		prev := before[len(before)-1]
-		if prev != '[' && prev != ',' {
-			return nil, false
+		if prev == ',' {
+			nextCursor = bytes.TrimRight(before[:len(before)-1], " \t\r\n")
+		} else if prev != '[' {
+			return nil, nil, false
 		}
 	}
 	rawObj, _, ok := decodeSingleJSONObject(elemEnd[start:])
-	return rawObj, ok
+	if !ok {
+		return nil, nil, false
+	}
+	return rawObj, nextCursor, true
+}
+
+func recoverOverflowToolEndEvent(head []byte, origBytes int) ([]byte, bool) {
+	toolName := probeTopLevelJSONStringField(head, "toolName")
+	toolCallID := probeTopLevelJSONStringField(head, "toolCallId")
+	if toolName == "" && toolCallID == "" {
+		return nil, false
+	}
+	var isError bool
+	if rawErr, ok := decodeTopLevelJSONFieldRaw(head, "isError"); ok {
+		_ = json.Unmarshal(rawErr, &isError)
+	}
+	var resultPreview json.RawMessage
+	if rawRes, ok := decodeTopLevelJSONFieldRaw(head, "result"); ok {
+		resultPreview = compactRawJSONValue(rawRes, maxCompactToolResultBytes)
+	} else if preview := extractTopLevelFieldPreview(head, "result", maxCompactToolResultBytes); preview != "" {
+		if b, err := marshalCompactJSON(struct {
+			Compacted     bool   `json:"compacted"`
+			Truncated     bool   `json:"truncated"`
+			OriginalBytes int    `json:"original_bytes"`
+			Preview       string `json:"preview"`
+		}{
+			Compacted:     true,
+			Truncated:     true,
+			OriginalBytes: origBytes,
+			Preview:       preview,
+		}); err == nil {
+			resultPreview = b
+		}
+	}
+	b, err := marshalCompactJSON(struct {
+		Type          string          `json:"type"`
+		ToolCallID    string          `json:"toolCallId,omitempty"`
+		ToolName      string          `json:"toolName,omitempty"`
+		IsError       bool            `json:"isError,omitempty"`
+		Result        json.RawMessage `json:"result,omitempty"`
+		Compacted     bool            `json:"compacted"`
+		Truncated     bool            `json:"truncated"`
+		OriginalBytes int             `json:"original_bytes"`
+	}{
+		Type:          "tool_execution_end",
+		ToolCallID:    toolCallID,
+		ToolName:      toolName,
+		IsError:       isError,
+		Result:        resultPreview,
+		Compacted:     true,
+		Truncated:     true,
+		OriginalBytes: origBytes,
+	})
+	return b, err == nil
+}
+
+func extractTopLevelFieldPreview(prefix []byte, key string, maxBytes int) string {
+	trimmed := bytes.TrimLeft(prefix, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	quotedKey := []byte(`"` + key + `"`)
+	depth := 0
+	for i := 0; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		case '"':
+			end := scanJSONStringEnd(trimmed, i)
+			if end < 0 {
+				return ""
+			}
+			if depth == 1 && bytes.Equal(trimmed[i:end+1], quotedKey) {
+				rest := bytes.TrimLeft(trimmed[end+1:], " \t\r\n")
+				if len(rest) > 0 && rest[0] == ':' {
+					val := bytes.TrimLeft(rest[1:], " \t\r\n")
+					return compactTruncateUTF8Bytes(val, maxBytes)
+				}
+			}
+			i = end
+		}
+	}
+	return ""
 }
 
 func recoverOverflowErrorEvent(head []byte, origBytes int) ([]byte, bool) {

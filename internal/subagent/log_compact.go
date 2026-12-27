@@ -20,6 +20,7 @@ const (
 	// maxJSONLLineBytes (2 MiB) so live summary streaming never skips a compacted line.
 	maxCompactedOutputLineBytes    = 1 * 1024 * 1024
 	maxCompactAssistantTextBytes   = 512 * 1024
+	maxCompactNonTextBlocksBytes   = 128 * 1024
 	maxCompactToolArgsBytes        = 2048
 	maxCompactToolResultBytes      = 2048
 	maxCompactThinkingBytes        = 512

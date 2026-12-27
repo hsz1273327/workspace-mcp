@@ -659,3 +659,105 @@ func TestStreamLogCompactor_OutputSizeBoundedAndNoHTMLEscapeBloat(t *testing.T) 
 		}
 	})
 }
+
+func TestStreamLogCompactor_EncodedBudgetToolEndAndTrailingToolResultAgentEnd(t *testing.T) {
+	t.Run("escape-heavy text and many toolCall blocks preserve FinalText and StopReason under 1 MiB", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+
+		// 512 KiB of quotes/backslashes/newlines expands to >1 MiB when JSON-encoded,
+		// plus 300 toolCall blocks (~600 KiB). Both must stay under maxCompactedOutputLineBytes
+		// without dropping FinalText or StopReason.
+		escapeText := "VERDICT_HEAD " + strings.Repeat("\"\\\n", 200*1024)
+		var blocks []any
+		blocks = append(blocks, map[string]any{"type": "text", "text": escapeText, "extra_unknown_blob": strings.Repeat("Z", 100*1024)})
+		for i := 0; i < 300; i++ {
+			blocks = append(blocks, map[string]any{
+				"type":      "toolCall",
+				"id":        "tc",
+				"name":      "read",
+				"arguments": map[string]any{"path": strings.Repeat("a", 1500)},
+			})
+		}
+		ev := map[string]any{
+			"type": "message_end",
+			"message": map[string]any{
+				"role":       "assistant",
+				"content":    blocks,
+				"stopReason": "error",
+			},
+		}
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if _, err := c.Write(append(raw, '\n')); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if out.Len() > maxCompactedOutputLineBytes+1 {
+			t.Fatalf("compacted output exceeded 1 MiB ceiling: %d B", out.Len())
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if !strings.HasPrefix(parsed.FinalText, "VERDICT_HEAD") {
+			t.Fatalf("expected FinalText prefix preserved, got len=%d", len(parsed.FinalText))
+		}
+		if parsed.StopReason != "error" {
+			t.Fatalf("expected StopReason=error preserved, got %q", parsed.StopReason)
+		}
+	})
+
+	t.Run("overflowed tool_execution_end preserves toolName, toolCallId, isError, and preview", func(t *testing.T) {
+		var out bytes.Buffer
+		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 1024)
+
+		line := `{"type":"tool_execution_end","toolCallId":"call-99","toolName":"grep","isError":true,"result":{"content":[{"type":"text","text":"MATCH_PREFIX ` +
+			strings.Repeat("X", 80*1024) + `"}]}}` + "\n"
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		var got struct {
+			Type       string          `json:"type"`
+			ToolCallID string          `json:"toolCallId"`
+			ToolName   string          `json:"toolName"`
+			IsError    bool            `json:"isError"`
+			Result     json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &got); err != nil {
+			t.Fatalf("Unmarshal: %v (raw: %s)", err, out.String())
+		}
+		if got.Type != "tool_execution_end" || got.ToolCallID != "call-99" || got.ToolName != "grep" || !got.IsError {
+			t.Fatalf("unexpected tool_execution_end metadata: %+v", got)
+		}
+		if !strings.Contains(string(got.Result), "MATCH_PREFIX") {
+			t.Fatalf("expected bounded result preview containing MATCH_PREFIX, got %s", string(got.Result))
+		}
+	})
+
+	t.Run("overflowed agent_end with trailing toolResult recovers preceding assistant message", func(t *testing.T) {
+		var out bytes.Buffer
+		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 1024)
+
+		line := `{"type":"agent_end","messages":[{"role":"user","content":"` +
+			strings.Repeat("U", 2048) +
+			`"},{"role":"assistant","content":[{"type":"text","text":"PRECEDING_ASSISTANT_VERDICT"}],"stopReason":"stop"},{"role":"toolResult","content":[{"type":"text","text":"TRAILING_TOOL_RESULT"}]}]}` + "\n"
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if parsed.FinalText != "PRECEDING_ASSISTANT_VERDICT" {
+			t.Fatalf("expected PRECEDING_ASSISTANT_VERDICT, got %q (raw: %s)", parsed.FinalText, out.String())
+		}
+		if parsed.StopReason != "stop" {
+			t.Fatalf("expected StopReason=stop, got %q", parsed.StopReason)
+		}
+	})
+}
