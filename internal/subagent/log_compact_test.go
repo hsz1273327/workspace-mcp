@@ -459,3 +459,100 @@ func TestStreamLogCompactor_ReleasesBufferCapacityOnFlush(t *testing.T) {
 			cap(c.buf), cap(c.overflowTail), cap(c.overflowPrefix))
 	}
 }
+
+func TestStreamLogCompactor_OverflowStructuralParity(t *testing.T) {
+	t.Run("multiple text blocks and nested toolCall arguments with text/role", func(t *testing.T) {
+		var out bytes.Buffer
+		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
+
+		line := `{"type":"agent_end","messages":[{"role":"user","content":"` +
+			strings.Repeat("U", 1024) +
+			`"},{"role":"assistant","content":[` +
+			`{"type":"text","text":"- **Verdict**: ` + "`APPROVE`" + `"},` +
+			`{"type":"toolCall","id":"c1","name":"grep","arguments":{"text":"SPOOFED_ARG_TEXT","role":"user","nested":{"role":"assistant","text":"SPOOFED_NESTED"}}},` +
+			`{"type":"text","text":"- **Summary**: Looks good."}` +
+			`],"stopReason":"stop"}]}` + "\n"
+
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if !strings.Contains(parsed.FinalText, "**Verdict**: `APPROVE`") || !strings.Contains(parsed.FinalText, "Looks good.") {
+			t.Fatalf("expected both text blocks joined in order, got %q", parsed.FinalText)
+		}
+		if strings.Contains(parsed.FinalText, "SPOOFED") {
+			t.Fatalf("nested toolCall arguments leaked into FinalText: %q", parsed.FinalText)
+		}
+	})
+
+	t.Run("plain string content in overflowed message_end", func(t *testing.T) {
+		var out bytes.Buffer
+		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
+
+		line := `{"type":"agent_end","messages":[{"role":"user","content":"` +
+			strings.Repeat("P", 1024) +
+			`"},{"role":"assistant","content":"Plain string verdict: APPROVE","stopReason":"stop"}]}` + "\n"
+
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if parsed.FinalText != "Plain string verdict: APPROVE" {
+			t.Fatalf("expected plain string content preserved, got %q", parsed.FinalText)
+		}
+	})
+
+	t.Run("stopReason-only error assistant message preserves stopReason", func(t *testing.T) {
+		var out bytes.Buffer
+		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
+
+		line := `{"type":"agent_end","messages":[{"role":"user","content":"` +
+			strings.Repeat("S", 1024) +
+			`"},{"role":"assistant","content":[],"stopReason":"error"}]}` + "\n"
+
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if parsed.StopReason != "error" {
+			t.Fatalf("expected StopReason=error preserved on stopReason-only overflow, got %q (raw: %s)", parsed.StopReason, out.String())
+		}
+	})
+
+	t.Run("overflowed error, tool_execution_start, and session preserve parser fields", func(t *testing.T) {
+		var out bytes.Buffer
+		c := newStreamLogCompactorWithLimit(&out, CompactPiJSONLLine, 512)
+
+		sessionLine := `{"type":"session","id":"sess-overflow-1","pad":"` + strings.Repeat("A", 1024) + `"}` + "\n"
+		toolLine := `{"type":"tool_execution_start","toolCallId":"tc-1","toolName":"grep","args":{"big":"` + strings.Repeat("B", 1024) + `"}}` + "\n"
+		errLine := `{"type":"error","errorMessage":"upstream socket reset","detail":"` + strings.Repeat("C", 1024) + `"}` + "\n"
+
+		for _, l := range []string{sessionLine, toolLine, errLine} {
+			if _, err := c.Write([]byte(l)); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if parsed.SessionID != "sess-overflow-1" {
+			t.Fatalf("expected SessionID=sess-overflow-1, got %q", parsed.SessionID)
+		}
+		if len(parsed.ToolCalls) != 1 || parsed.ToolCalls[0] != "grep" {
+			t.Fatalf("expected ToolCalls=[grep], got %v", parsed.ToolCalls)
+		}
+		if parsed.ErrorMessage != "upstream socket reset" {
+			t.Fatalf("expected ErrorMessage='upstream socket reset', got %q", parsed.ErrorMessage)
+		}
+	})
+}

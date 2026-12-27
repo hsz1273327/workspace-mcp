@@ -24,7 +24,7 @@ const (
 	maxCompactUsageBytes           = 512
 	maxCompactUnknownEventBytes    = 4096
 	maxCompactNonJSONOverflowBytes = 4096
-	maxOverflowTailBytes           = 64 * 1024
+	maxOverflowTailBytes           = 256 * 1024
 	maxOverflowRecoveredTextBytes  = 32 * 1024
 	maxOverflowTailPreviewBytes    = 2048
 	overflowTypeProbeBytes         = 512
@@ -265,6 +265,11 @@ func (c *StreamLogCompactor) enterOverflowLocked(frag []byte) {
 	c.overflowBytes = origLen
 	trimmedLeft := bytes.TrimLeft(c.buf, " \t\r")
 	c.overflowJSON = len(trimmedLeft) > 0 && trimmedLeft[0] == '{'
+	prefix := c.buf
+	if len(prefix) > maxCompactNonJSONOverflowBytes {
+		prefix = prefix[:maxCompactNonJSONOverflowBytes]
+	}
+	c.overflowPrefix = append(c.overflowPrefix[:0], prefix...)
 	if c.overflowJSON {
 		c.overflowType = probeJSONEventType(trimmedLeft)
 		if !isDroppablePiEventType(c.overflowType) {
@@ -272,12 +277,6 @@ func (c *StreamLogCompactor) enterOverflowLocked(frag []byte) {
 			c.appendOverflowTailLocked(savedTail)
 			c.appendOverflowTailLocked(frag)
 		}
-	} else {
-		prefix := c.buf
-		if len(prefix) > maxCompactNonJSONOverflowBytes {
-			prefix = prefix[:maxCompactNonJSONOverflowBytes]
-		}
-		c.overflowPrefix = append(c.overflowPrefix[:0], prefix...)
 	}
 	c.buf = c.buf[:0]
 }
@@ -336,10 +335,10 @@ func (c *StreamLogCompactor) finishLineLocked() error {
 			if evType == "" {
 				evType = "unknown"
 			}
-			//Why: Recover the final assistant text/errorMessage/stopReason from the
-			// bounded 64 KiB tail window on overflowed agent_end/message_end/turn_end
-			// lines so final review verdicts and errors survive even >4 MiB snapshots.
-			if recovered, ok := recoverOverflowPiEvent(evType, tail, origBytes); ok {
+			//Why: Structurally recover parser-visible fields (assistant message,
+			// errorMessage, toolName, session id, stopReason) from the bounded head
+			// and 256 KiB tail windows so >4 MiB events preserve summary/status parity.
+			if recovered, ok := recoverOverflowPiEvent(evType, prefix, tail, origBytes); ok {
 				return c.emitLineLocked(recovered)
 			}
 			stub, err := marshalCompactedStubWithPreview(evType, origBytes, tail)
