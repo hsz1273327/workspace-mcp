@@ -2,6 +2,10 @@ package notify
 
 import (
 	"context"
+	"io"
+	"mime"
+	"mime/quotedprintable"
+	"net/mail"
 	"net/smtp"
 	"strings"
 	"testing"
@@ -212,7 +216,135 @@ func TestEmailNotifierDisplayNameEnvelopeAndValidation(t *testing.T) {
 	if !strings.Contains(gotMsg, `From: "Workspace Bot" <bot@example.com>`) {
 		t.Fatalf("expected display-name From header preserved, got:\n%s", gotMsg)
 	}
-	if !strings.Contains(gotMsg, "Duration:  0s\n") {
-		t.Fatalf("expected negative duration clamped to 0s, got:\n%s", gotMsg)
+	if !strings.Contains(gotMsg, "Content-Transfer-Encoding: quoted-printable\r\n") {
+		t.Fatalf("expected quoted-printable header, got:\n%s", gotMsg)
+	}
+	parsed, err := mail.ReadMessage(strings.NewReader(gotMsg))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage: %v", err)
+	}
+	decodedBody, err := io.ReadAll(quotedprintable.NewReader(parsed.Body))
+	if err != nil {
+		t.Fatalf("quotedprintable decode: %v", err)
+	}
+	if !strings.Contains(strings.ReplaceAll(string(decodedBody), "\r\n", "\n"), "Duration:  0s\n") {
+		t.Fatalf("expected negative duration clamped to 0s in decoded body, got:\n%s", string(decodedBody))
+	}
+}
+
+func TestBuildRFC822MessageQuotedPrintableAndLineLimits(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "long_ascii_line",
+			body: "header line\n" + strings.Repeat("a", 2500) + "\nfooter\n",
+		},
+		{
+			name: "long_utf8_chinese_line",
+			body: "任务完成摘要:\n" + strings.Repeat("代码审查发现关键问题并已修复=", 120) + "\n结束\n",
+		},
+		{
+			name: "long_minified_json_and_special_chars",
+			body: `{"type":"message_update","delta":"` + strings.Repeat(`escaped=\"val\" & 100%=ok `, 110) + `"}` + "\n.leading-dot-line\ntrailing-spaces   \n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := buildRFC822Message("bot@example.com", []string{"dev@example.com"}, "[workspace-mcp] [completed] demo (rev-1)", tc.body)
+			rawStr := string(raw)
+
+			// Verify every physical CRLF-delimited line in the entire RFC 822 message is <= 998 octets.
+			for idx, line := range strings.Split(rawStr, "\r\n") {
+				if len(line) > 998 {
+					t.Fatalf("physical line %d exceeds RFC 5321 998-octet limit: len=%d", idx, len(line))
+				}
+			}
+
+			parts := strings.SplitN(rawStr, "\r\n\r\n", 2)
+			if len(parts) != 2 {
+				t.Fatalf("expected RFC 822 header/body separator, got:\n%s", rawStr)
+			}
+			if !strings.Contains(parts[0], "Content-Transfer-Encoding: quoted-printable") {
+				t.Fatalf("missing Content-Transfer-Encoding: quoted-printable header:\n%s", parts[0])
+			}
+			// Verify every physical body line satisfies RFC 2045 §6.7 <= 76 octets.
+			for idx, line := range strings.Split(parts[1], "\r\n") {
+				if len(line) > 76 {
+					t.Fatalf("encoded body line %d exceeds 76-octet quoted-printable limit: len=%d line=%q", idx, len(line), line)
+				}
+			}
+
+			msg, err := mail.ReadMessage(strings.NewReader(rawStr))
+			if err != nil {
+				t.Fatalf("mail.ReadMessage failed: %v", err)
+			}
+			decoded, err := io.ReadAll(quotedprintable.NewReader(msg.Body))
+			if err != nil {
+				t.Fatalf("quotedprintable.NewReader failed: %v", err)
+			}
+			gotNorm := strings.ReplaceAll(string(decoded), "\r\n", "\n")
+			wantNorm := strings.ReplaceAll(tc.body, "\r\n", "\n")
+			if gotNorm != wantNorm {
+				t.Fatalf("round-trip decoded body mismatch:\ngot len=%d want len=%d", len(gotNorm), len(wantNorm))
+			}
+		})
+	}
+}
+
+func TestBuildRFC822MessageSubjectAndToFolding(t *testing.T) {
+	dec := new(mime.WordDecoder)
+	subjects := []struct {
+		name    string
+		subject string
+	}{
+		{
+			name:    "non_ascii_chinese_subject",
+			subject: "[workspace-mcp] [completed] 代码审查任务已完成，包含超长中文标题测试 " + strings.Repeat("审查通过", 40) + " (rev-99)",
+		},
+		{
+			name:    "long_ascii_subject_with_spaces",
+			subject: "[workspace-mcp] [completed] " + strings.Repeat("segment ", 160) + "(bg-99)",
+		},
+		{
+			name:    "long_uninterrupted_ascii_token_subject",
+			subject: "[workspace-mcp] " + strings.Repeat("x", 1200),
+		},
+	}
+
+	recipients := make([]string, 0, 40)
+	for i := 0; i < 40; i++ {
+		recipients = append(recipients, "recipient-"+strings.Repeat("a", 15)+"@example.com")
+	}
+
+	for _, tc := range subjects {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := string(buildRFC822Message("bot@example.com", recipients, tc.subject, "ok\n"))
+			for idx, line := range strings.Split(raw, "\r\n") {
+				if len(line) > 998 {
+					t.Fatalf("physical line %d exceeds 998 octets: len=%d", idx, len(line))
+				}
+			}
+			msg, err := mail.ReadMessage(strings.NewReader(raw))
+			if err != nil {
+				t.Fatalf("mail.ReadMessage: %v", err)
+			}
+			decodedSubj, err := dec.DecodeHeader(msg.Header.Get("Subject"))
+			if err != nil {
+				t.Fatalf("DecodeHeader(Subject): %v", err)
+			}
+			if decodedSubj != tc.subject {
+				t.Fatalf("Subject round-trip mismatch:\ngot:  %q\nwant: %q", decodedSubj, tc.subject)
+			}
+			parsedTo, err := mail.ParseAddressList(msg.Header.Get("To"))
+			if err != nil {
+				t.Fatalf("ParseAddressList(To): %v", err)
+			}
+			if len(parsedTo) != len(recipients) {
+				t.Fatalf("expected %d recipients, got %d", len(recipients), len(parsedTo))
+			}
+		})
 	}
 }
