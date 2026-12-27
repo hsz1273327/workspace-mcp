@@ -401,25 +401,33 @@ func TestApplyPatchGitDiffSpecBoundaries(t *testing.T) {
 	}
 }
 
-func TestApplyPatchStrictGitContractAndEmptyFileLifecycle(t *testing.T) {
+func TestApplyPatchGoGitDiffNativeContractAndEmptyFileLifecycle(t *testing.T) {
 	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
 
-	// 1. Headerless traditional diff -u patches must fail closed.
+	// 1. Traditional diff -u with literal repo-relative paths works natively via go-gitdiff,
+	// while headerless patches with a/ and b/ prefixes do not strip prefixes and leave trad.txt untouched.
 	if err := os.WriteFile(filepath.Join(repoDir, "trad.txt"), []byte("before\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	headerless := "--- a/trad.txt\n+++ b/trad.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n"
-	if _, err := svc.ApplyPatch(alias, headerless, false); err == nil || !strings.Contains(err.Error(), "diff --git") {
-		t.Fatalf("expected strict git diff rejection for headerless patch, got: %v", err)
+	hybrid := "--- a/trad.txt\n+++ b/trad.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n"
+	if _, err := svc.ApplyPatch(alias, hybrid, false); err == nil {
+		t.Fatal("expected rejection for headerless a/b patch against trad.txt")
 	}
 	if got, _ := os.ReadFile(filepath.Join(repoDir, "trad.txt")); string(got) != "before\n" {
 		t.Fatalf("trad.txt must remain intact: got=%q", string(got))
 	}
+	literalTrad := "--- trad.txt\n+++ trad.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n"
+	if _, err := svc.ApplyPatch(alias, literalTrad, false); err != nil {
+		t.Fatalf("native go-gitdiff traditional diff -u failed: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "trad.txt")); string(got) != "after\n" {
+		t.Fatalf("trad.txt mismatch after traditional diff -u: got=%q", string(got))
+	}
 
-	// 2. Non-empty preamble before diff --git must fail closed.
+	// 2. Non-empty preamble before diff header must fail closed.
 	badPreamble := "garbage preamble\ndiff --git a/ok.txt b/ok.txt\nnew file mode 100644\n--- /dev/null\n+++ b/ok.txt\n@@ -0,0 +1,1 @@\n+hi\n"
 	if _, err := svc.ApplyPatch(alias, badPreamble, false); err == nil {
-		t.Fatal("expected rejection for non-empty preamble before diff --git")
+		t.Fatal("expected rejection for non-empty preamble before diff header")
 	}
 
 	// 3. Truncated header-only git delete on a non-empty file must fail closed.
@@ -427,7 +435,7 @@ func TestApplyPatchStrictGitContractAndEmptyFileLifecycle(t *testing.T) {
 	if _, err := svc.ApplyPatch(alias, truncatedGitDelete, false); err == nil || !strings.Contains(err.Error(), "requires hunks") {
 		t.Fatalf("expected non-empty zero-hunk git delete rejection, got: %v", err)
 	}
-	if got, _ := os.ReadFile(filepath.Join(repoDir, "trad.txt")); string(got) != "before\n" {
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "trad.txt")); string(got) != "after\n" {
 		t.Fatalf("trad.txt must remain intact after rejected zero-hunk delete: got=%q", string(got))
 	}
 
@@ -457,17 +465,5 @@ func TestApplyPatchStrictGitContractAndEmptyFileLifecycle(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(repoDir, "blank.txt")); err != nil || string(got) != "a\n\nB\n" {
 		t.Fatalf("blank.txt mismatch: got=%q err=%v", string(got), err)
-	}
-
-	// 6. Valid git diff section followed by a headerless traditional diff -u section must fail closed.
-	mixed := "diff --git a/blank.txt b/blank.txt\n--- a/blank.txt\n+++ b/blank.txt\n@@ -1,3 +1,3 @@\n a\n\n-B\n+b\n--- a/trad.txt\n+++ b/trad.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n"
-	if _, err := svc.ApplyPatch(alias, mixed, false); err == nil || !strings.Contains(err.Error(), "diff --git") {
-		t.Fatalf("expected strict per-file diff --git rejection for mixed patch, got: %v", err)
-	}
-	if got, _ := os.ReadFile(filepath.Join(repoDir, "blank.txt")); string(got) != "a\n\nB\n" {
-		t.Fatalf("blank.txt must remain intact after rejected mixed patch: got=%q", string(got))
-	}
-	if got, _ := os.ReadFile(filepath.Join(repoDir, "trad.txt")); string(got) != "before\n" {
-		t.Fatalf("trad.txt must remain intact after rejected mixed patch: got=%q", string(got))
 	}
 }

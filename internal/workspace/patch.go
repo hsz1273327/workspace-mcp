@@ -90,7 +90,7 @@ type stagedFilePatch struct {
 	linesRemoved int
 }
 
-// ApplyPatch parses a standard Git Unified Diff ("diff --git"), validates all hunks and security boundaries
+// ApplyPatch parses a standard Unified Diff natively via go-gitdiff, validates all hunks and security boundaries
 // in memory inside an fd-pinned os.Root confined to workDir, and atomically applies the
 // changes (or returns a preview summary when dryRun is true).
 func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatchResult, error) {

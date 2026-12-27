@@ -7,21 +7,18 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
-// parseUnifiedDiff parses a strict Git Unified Diff ("diff --git a/<path> b/<path>")
-// via github.com/bluekeyes/go-gitdiff/gitdiff. Headerless traditional "diff -u" patches
-// and non-empty preambles are rejected fail-closed so path prefixes and file boundaries
-// remain unambiguous without custom pre-splitting heuristics.
+// parseUnifiedDiff delegates Unified Diff parsing directly to
+// github.com/bluekeyes/go-gitdiff/gitdiff with zero custom pre-splitting or prefix-stripping
+// heuristics. Supported diff syntax matches go-gitdiff natively (Git "diff --git" strips a/
+// and b/ prefixes natively; traditional "diff -u" uses literal repo-relative paths), while
+// non-empty preambles, binary patches, renames/copies, and unsafe paths fail closed.
 func parseUnifiedDiff(patchText string) ([]filePatch, error) {
-	if !startsWithGitDiffHeader(patchText) {
-		return nil, newPatchParseError(`patch must use standard git diff format starting with "diff --git "`)
-	}
-
 	parsedFiles, preamble, err := gitdiff.Parse(strings.NewReader(patchText))
 	if err != nil {
-		return nil, newPatchParseErrorf("invalid git diff: %v", err)
+		return nil, newPatchParseErrorf("invalid unified diff: %v", err)
 	}
 	if strings.TrimSpace(preamble) != "" {
-		return nil, newPatchParseError("unexpected content before first diff --git header")
+		return nil, newPatchParseError("unexpected content before first diff header")
 	}
 	if len(parsedFiles) == 0 {
 		return nil, newPatchParseError("patch contains no file operations")
@@ -49,40 +46,7 @@ func parseUnifiedDiff(patchText string) ([]filePatch, error) {
 			hunks:   hunks,
 		})
 	}
-	//Why: go-gitdiff still accepts headerless traditional diff -u sections after an initial
-	//diff --git header. Comparing parsed file count against top-level "diff --git " headers
-	//enforces the strict per-file contract fail-closed without hand-rolling a pre-splitter.
-	if countDiffGitHeaders(patchText) != len(parsedFiles) {
-		return nil, newPatchParseError(`every file section in patch must start with "diff --git "`)
-	}
 	return files, nil
-}
-
-// startsWithGitDiffHeader ensures the first non-blank line begins with "diff --git ".
-// Why: go-gitdiff also parses headerless traditional "diff -u" patches without stripping
-// a/ or b/ prefixes; rejecting non-git patches up front enforces a single unambiguous contract.
-func startsWithGitDiffHeader(patchText string) bool {
-	for _, rawLine := range strings.Split(patchText, "\n") {
-		line := strings.TrimSuffix(rawLine, "\r")
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		return strings.HasPrefix(line, "diff --git ")
-	}
-	return false
-}
-
-// countDiffGitHeaders counts column-0 "diff --git " lines.
-// Why: In non-binary unified diffs, hunk content lines are prefixed with ' ', '+', '-', or '\',
-// so column-0 "diff --git " lines correspond strictly to top-level file section headers.
-func countDiffGitHeaders(patchText string) int {
-	count := 0
-	for _, rawLine := range strings.Split(patchText, "\n") {
-		if strings.HasPrefix(rawLine, "diff --git ") {
-			count++
-		}
-	}
-	return count
 }
 
 func classifyGitDiffFile(f *gitdiff.File) (patchOp, string, error) {
