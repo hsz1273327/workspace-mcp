@@ -215,6 +215,26 @@ func formatBackgroundReviewLabel(prepReview *subagent.PreparedReview, title stri
 	}
 }
 
+func subagentLogCompactorWrapper(deps Dependencies) func(dst io.Writer) task.WriteFlusher {
+	if deps.Subagent == nil {
+		return nil
+	}
+	//Why: Preserve raw unfiltered JSONL streams only when logging.level is "debug";
+	// production modes compact streaming deltas and duplicated snapshots before disk persistence.
+	preserveRaw := deps.Config != nil && strings.EqualFold(strings.TrimSpace(deps.Config.Logging.Level), "debug")
+	if preserveRaw {
+		return nil
+	}
+	return func(dst io.Writer) task.WriteFlusher {
+		//Why: Explicitly convert nil *StreamLogCompactor to untyped nil interface
+		// so supervisor never invokes Flush() on a typed-nil WriteFlusher.
+		if c := deps.Subagent.NewLogCompactor(dst, false); c != nil {
+			return c
+		}
+		return nil
+	}
+}
+
 func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedReview, onRelease func(), title, model, provider string, timeout time.Duration) (*task.BGTaskInfo, error) {
 	var prepCmd *subagent.PreparedCommand
 	label := formatBackgroundReviewLabel(prepReview, title)
@@ -244,6 +264,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 		},
 		Redact:        deps.Subagent.RedactSecrets,
 		RedactMaxLen:  deps.Subagent.RedactMaxLen(),
+		WrapOutput:    subagentLogCompactorWrapper(deps),
 		FormatSummary: deps.Subagent.FormatSummary,
 		BeforeReap: func() {
 			if prepCmd != nil {

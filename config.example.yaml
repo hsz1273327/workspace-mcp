@@ -670,7 +670,7 @@ sideload:
   #         additionalProperties: false
 
 logging:
-  # 日志级别: "debug" | "info" | "warn" | "error"（默认 "info"；设为 "debug" 可输出命令路由与耗时日志）
+  # 日志级别: "debug" | "info" | "warn" | "error"（默认 "info"；设为 "debug" 可输出命令路由与耗时日志，并在子代理/代码审查任务日志中保留原始未压缩 JSONL 流）
   level: "info"
   # 超长命令输出与后台任务完整日志落盘目录（严禁与 workspace.root 重叠）
   # 环境变量覆盖: WORKSPACE_MCP_TASK_LOG_DIR

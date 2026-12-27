@@ -43,6 +43,7 @@ type bgPreparedCmd struct {
 	Redact             func([]byte) []byte
 	RedactMaxLen       int
 	UseRedactingWriter bool
+	WrapOutput         func(dst io.Writer) WriteFlusher
 	FormatSummary      func([]byte) string
 	BeforeReap         func()
 	OnReaped           func()
@@ -162,7 +163,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		logPath = lp
 	}
 
-	buf, redacting, redactFn := m.configureBGCommandIO(cmd, prep, customCancel, logFile)
+	buf, redacting, outputWrapper, redactFn := m.configureBGCommandIO(cmd, prep, customCancel, logFile)
 
 	if preStatus, preErr := m.checkBGPreStartGate(taskCtx); preErr != nil {
 		cleanupOnFailure(preStatus)
@@ -199,6 +200,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		buf:             buf,
 		logFile:         logFile,
 		redacting:       redacting,
+		outputWrapper:   outputWrapper,
 		redactFn:        redactFn,
 	})
 
@@ -285,7 +287,7 @@ func wrapBGPreparedHooks(prep *bgPreparedCmd) (customCancel func(), cleanupPreSt
 	return customCancel, cleanupPreStart, onComplete
 }
 
-func (m *Manager) configureBGCommandIO(cmd *exec.Cmd, prep *bgPreparedCmd, customCancel func(), logFile *os.File) (*lockedBuffer, *redactingWriter, func([]byte) []byte) {
+func (m *Manager) configureBGCommandIO(cmd *exec.Cmd, prep *bgPreparedCmd, customCancel func(), logFile *os.File) (*lockedBuffer, *redactingWriter, WriteFlusher, func([]byte) []byte) {
 	hadCancel := cmd.Cancel != nil
 	procutil.ConfigureManagedProcessGroup(cmd)
 	//Why: ConfigureManagedProcessGroup clears cmd.Cancel so Go's default leader-only
@@ -302,15 +304,25 @@ func (m *Manager) configureBGCommandIO(cmd *exec.Cmd, prep *bgPreparedCmd, custo
 	}
 
 	var (
-		buf       *lockedBuffer
-		redacting *redactingWriter
+		buf           *lockedBuffer
+		redacting     *redactingWriter
+		outputWrapper WriteFlusher
 	)
 	redactFn, redactMaxLen := m.composeBGRedactor(prep.Redact, prep.RedactMaxLen)
 	if prep.UseRedactingWriter {
 		buf = newLockedBuffer(maxBGMemoryBytes, logFile)
 		var writer io.Writer = buf
+		//Why: Attach WrapOutput (e.g. JSONL log compactor) strictly DOWNSTREAM of
+		// redactingWriter so every byte is scrubbed for literal and JSON-escaped
+		// secrets before any line filtering, re-serialization, or truncation runs.
+		if prep.WrapOutput != nil {
+			if wrapped := prep.WrapOutput(writer); wrapped != nil {
+				outputWrapper = wrapped
+				writer = wrapped
+			}
+		}
 		if redactFn != nil {
-			redacting = newRedactingWriter(buf, redactFn, redactMaxLen)
+			redacting = newRedactingWriter(writer, redactFn, redactMaxLen)
 			writer = redacting
 		}
 		cmd.Stdout = writer
@@ -320,7 +332,7 @@ func (m *Manager) configureBGCommandIO(cmd *exec.Cmd, prep *bgPreparedCmd, custo
 		cmd.Stdout = buf
 		cmd.Stderr = buf
 	}
-	return buf, redacting, redactFn
+	return buf, redacting, outputWrapper, redactFn
 }
 
 // checkBGPreStartGate re-checks both shuttingDown and taskCtx.Err() immediately before
@@ -355,6 +367,7 @@ type bgTaskLaunchArtifacts struct {
 	buf             *lockedBuffer
 	logFile         *os.File
 	redacting       *redactingWriter
+	outputWrapper   WriteFlusher
 	redactFn        func([]byte) []byte
 }
 
@@ -408,8 +421,17 @@ func buildLaunchedBGTask(spec bgLaunchSpec, prep *bgPreparedCmd, a bgTaskLaunchA
 		onComplete:     finalOnComplete,
 		notifyOverride: cloneBoolPtr(spec.NotifyOverride),
 	}
-	if a.redacting != nil {
-		bt.flushFn = func() { _ = a.redacting.Flush() }
+	if a.redacting != nil || a.outputWrapper != nil {
+		bt.flushFn = func() {
+			//Why: Flush redactingWriter first so its overlap tail passes through
+			// secret redaction into outputWrapper before outputWrapper flushes any final line.
+			if a.redacting != nil {
+				_ = a.redacting.Flush()
+			}
+			if a.outputWrapper != nil {
+				_ = a.outputWrapper.Flush()
+			}
+		}
 	}
 	return bt
 }

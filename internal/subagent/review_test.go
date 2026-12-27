@@ -561,10 +561,10 @@ func TestPrepareReview_DerivedWorkDirMatchesAuthorizeTaskSubmit(t *testing.T) {
 		t.Fatalf("NewEngine: %v", err)
 	}
 	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
-		Project: project,
+		Project:  project,
 		RepoRoot: repoDir,
-		Mode:    string(ReviewModeFull),
-		HeadRef: headSHA,
+		Mode:     string(ReviewModeFull),
+		HeadRef:  headSHA,
 	})
 	if err != nil {
 		t.Fatalf("PrepareReview: %v", err)
