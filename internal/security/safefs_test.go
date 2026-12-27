@@ -107,15 +107,15 @@ func TestSafeRootSymlinksGitMetadataBackslashAndMaxBytes(t *testing.T) {
 		t.Fatalf("MaxBytes exceeded err = %v, want ErrFileTooLarge", err)
 	}
 
-	// Root-internal symlink and escaping symlink rejected.
+	// Root-internal symlink and escaping symlink rejected with ErrPathPolicyBlocked.
 	for _, link := range []string{"inroot_link.txt", "escape_link.txt"} {
-		if _, err := OpenReadOnlyInRoot(root, link, SafeOpenOptions{RejectSymlinks: true, RegularOnly: true}); err == nil {
-			t.Fatalf("expected symlink %q to be rejected", link)
+		if _, err := OpenReadOnlyInRoot(root, link, SafeOpenOptions{RejectSymlinks: true, RegularOnly: true}); !errors.Is(err, ErrPathPolicyBlocked) {
+			t.Fatalf("expected symlink %q to be rejected with ErrPathPolicyBlocked, got %v", link, err)
 		}
 	}
-	// Escaping symlink must be rejected even when RejectSymlinks is false.
-	if _, err := OpenReadOnlyInRoot(root, "escape_link.txt", SafeOpenOptions{RejectSymlinks: false, RegularOnly: true}); err == nil {
-		t.Fatalf("expected escaping symlink to be rejected even when RejectSymlinks=false")
+	// Escaping symlink must be rejected with ErrPathPolicyBlocked (EXDEV/RESOLVE_BENEATH) even when RejectSymlinks is false.
+	if _, err := OpenReadOnlyInRoot(root, "escape_link.txt", SafeOpenOptions{RejectSymlinks: false, RegularOnly: true}); !errors.Is(err, ErrPathPolicyBlocked) {
+		t.Fatalf("expected escaping symlink to be rejected with ErrPathPolicyBlocked even when RejectSymlinks=false, got %v", err)
 	}
 
 	// .git / .GIT / backslash paths rejected.
