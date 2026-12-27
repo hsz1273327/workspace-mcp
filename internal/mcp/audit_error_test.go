@@ -219,6 +219,189 @@ func TestClassifyAndSummarizeAuditError(t *testing.T) {
 			wantSummary: "apply_patch: git rename patches unsupported",
 		},
 		{
+			name:     "patch_parse_error_relpath_spoofing_delete_mismatch",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `delete mismatch.txt: hunk 1 line count mismatch (header -1 +1, body -0 +1)`}},
+			},
+			wantKind:    auditErrorPatchParse,
+			wantSummary: "apply_patch: hunk line count mismatch",
+		},
+		{
+			name:     "patch_parse_error_relpath_spoofing_hunk_prefix",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `foo: hunk 1 context mismatch.txt: hunk 2 line count mismatch (header -2 +2, body -1 +2)`}},
+			},
+			wantKind:    auditErrorPatchParse,
+			wantSummary: "apply_patch: hunk line count mismatch",
+		},
+		{
+			name:     "patch_parse_error_relpath_spoofing_unexpected_line",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `context mismatch.txt: unexpected line 4: "delete mismatch"`}},
+			},
+			wantKind:    auditErrorPatchParse,
+			wantSummary: "apply_patch: malformed unified diff",
+		},
+		{
+			name:     "patch_parse_error_relpath_spoofing_expected_quote",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `foo: expected "x.txt: hunk 1 line count mismatch (header -1 +1, body -0 +1)`}},
+			},
+			wantKind:    auditErrorPatchParse,
+			wantSummary: "apply_patch: hunk line count mismatch",
+		},
+		{
+			name:     "patch_context_mismatch_expected_payload_with_hunk_text",
+			toolName: "apply_patch",
+			status:   auditStatusError,
+			res: &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `internal/auth.go: hunk 1 context mismatch at line 9: expected "a: hunk 2 line count mismatch", found "b"`}},
+			},
+			wantKind:    auditErrorPatchContextMismatch,
+			wantSummary: "apply_patch: hunk context mismatch",
+		},
+		{
+			name:        "path_guard_escapes_workspace_root",
+			toolName:    "read_file",
+			status:      auditStatusError,
+			err:         errors.New(`path "../../etc/passwd" escapes workspace root`),
+			wantKind:    auditErrorPolicyBlocked,
+			wantSummary: "blocked by workspace path policy",
+		},
+		{
+			name:        "path_guard_project_not_in_allowed_projects",
+			toolName:    "list_dir",
+			status:      auditStatusError,
+			err:         errors.New(`project "github.com/other/repo" is not in allowed_projects`),
+			wantKind:    auditErrorPolicyBlocked,
+			wantSummary: "blocked by workspace path policy",
+		},
+		{
+			name:        "assets_inbox_outside_repository",
+			toolName:    "shared_assets",
+			status:      auditStatusError,
+			err:         errors.New(`destination "ws_repo_1/../escape.png" is outside repository "github.com/org/repo"`),
+			wantKind:    auditErrorPolicyBlocked,
+			wantSummary: "blocked by workspace path policy",
+		},
+		{
+			name:        "path_guard_must_specify_project",
+			toolName:    "list_dir",
+			status:      auditStatusError,
+			err:         errors.New(`path must specify an allowed <host>/<owner>/<repo> project when allowed_projects is configured`),
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "path_guard_must_target_repository",
+			toolName:    "read_file",
+			status:      auditStatusError,
+			err:         errors.New(`path "github.com/org" must target a <host>/<owner>/<repo> repository when allowed_projects is configured`),
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "workspace_resolve_work_dir_must_point_inside",
+			toolName:    "run_bash",
+			status:      auditStatusError,
+			err:         errors.New(`path "github.com/org" must point inside a repository (<host>/<owner>/<repo>)`),
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "git_workflow_background_only_supported_for",
+			toolName:    "git_workflow",
+			status:      auditStatusError,
+			err:         errors.New(`git_workflow background=true is only supported for clone, fetch, pull, and push (got "status")`),
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "devcontainer_control_background_only_supported_for",
+			toolName:    "devcontainer_control",
+			status:      auditStatusError,
+			err:         errors.New(`background=true is only supported for action "up" or "rebuild" (got "status")`),
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "forge_workflow_pr_create_nul_bytes",
+			toolName:    "forge_workflow",
+			status:      auditStatusError,
+			err:         errors.New(`pr_create body cannot contain NUL bytes`),
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "forge_workflow_invalid_merge_method_is_invalid_input",
+			toolName:    "forge_workflow",
+			status:      auditStatusError,
+			err:         errors.New(`invalid merge_method "fast-forward" (only 'merge' or 'squash' are supported; rebase is permanently unsupported)`),
+			wantKind:    auditErrorInvalidInput,
+			wantSummary: "invalid tool parameters",
+		},
+		{
+			name:        "git_workflow_rebase_permanently_unsupported_is_policy_blocked",
+			toolName:    "git_workflow",
+			status:      auditStatusError,
+			err:         errors.New(`git rebase is permanently unsupported in git_workflow; use merge or pull instead`),
+			wantKind:    auditErrorPolicyBlocked,
+			wantSummary: "blocked by security policy",
+		},
+		{
+			name:        "repo_locks_devcontainer_lifecycle_in_progress",
+			toolName:    "run_bash",
+			status:      auditStatusError,
+			err:         errors.New(`cannot execute command while a Dev Container lifecycle operation is in progress for "/workspaces/github.com/org/repo"`),
+			wantKind:    auditErrorConflictBusy,
+			wantSummary: "resource conflict or workspace busy",
+		},
+		{
+			name:        "repo_locks_scoped_dispatch_active",
+			toolName:    "run_bash",
+			status:      auditStatusError,
+			err:         errors.New(`cannot execute command while a role-scoped subagent dispatch is active for "/workspaces/github.com/org/repo"`),
+			wantKind:    auditErrorConflictBusy,
+			wantSummary: "resource conflict or workspace busy",
+		},
+		{
+			name:        "repo_locks_active_requests",
+			toolName:    "git_workflow",
+			status:      auditStatusError,
+			err:         errors.New(`cannot start write operation while 2 read requests are active for "github.com/org/repo"`),
+			wantKind:    auditErrorConflictBusy,
+			wantSummary: "resource conflict or workspace busy",
+		},
+		{
+			name:        "git_workflow_bg_write_in_progress",
+			toolName:    "git_workflow",
+			status:      auditStatusError,
+			err:         errors.New(`another repository write operation is already in progress for "github.com/org/repo"`),
+			wantKind:    auditErrorConflictBusy,
+			wantSummary: "resource conflict or workspace busy",
+		},
+		{
+			name:        "bg_queued_max_queued_tasks",
+			toolName:    "start_bg",
+			status:      auditStatusError,
+			err:         errors.New(`maximum queued background tasks (32) reached`),
+			wantKind:    auditErrorConflictBusy,
+			wantSummary: "resource conflict or workspace busy",
+		},
+		{
 			name:     "non_patch_tool_not_labeled_as_patch_error",
 			toolName: "run_bash",
 			status:   auditStatusError,
@@ -325,67 +508,85 @@ func TestClassifyAndSummarizeAuditError(t *testing.T) {
 
 func TestAuditErrorSummaryNeverLeaksProducerPayloads(t *testing.T) {
 	cases := []struct {
-		name   string
-		tool   string
-		status string
-		raw    string
-		leaked []string
+		name        string
+		tool        string
+		status      string
+		raw         string
+		wantKind    string
+		wantSummary string
+		leaked      []string
 	}{
 		{
-			name:   "pr_gate_checkpoint_text",
-			tool:   "forge_workflow",
-			status: auditStatusError,
-			raw:    `forge workflow PR gate blocked "pr_merge" for issue #236: unchecked: #4 [test] private-issue-checkpoint-body`,
-			leaked: []string{"private-issue-checkpoint-body", "#236"},
+			name:        "pr_gate_checkpoint_text",
+			tool:        "forge_workflow",
+			status:      auditStatusError,
+			raw:         `forge workflow PR gate blocked "pr_merge" for issue #236: unchecked: #4 [test] private-issue-checkpoint-body`,
+			wantKind:    auditErrorPolicyBlocked,
+			wantSummary: "forge workflow PR gate blocked",
+			leaked:      []string{"private-issue-checkpoint-body", "#236"},
 		},
 		{
-			name:   "rbac_write_action_unquoted_payload",
-			tool:   "forge_workflow",
-			status: auditStatusDenied,
-			raw:    `access denied: read-only client cannot execute write action forge_workflow(action=injected-secret-payload)`,
-			leaked: []string{"injected-secret-payload"},
+			name:        "rbac_write_action_unquoted_payload",
+			tool:        "forge_workflow",
+			status:      auditStatusDenied,
+			raw:         `access denied: read-only client cannot execute write action forge_workflow(action=injected-secret-payload)`,
+			wantKind:    auditErrorAuthzDenied,
+			wantSummary: "access denied by RBAC policy",
+			leaked:      []string{"injected-secret-payload"},
 		},
 		{
-			name:   "review_git_colon_stderr",
-			tool:   "review_code",
-			status: auditStatusError,
-			raw:    `git diff failed: exit status 128: fatal: private-git-stderr-line`,
-			leaked: []string{"private-git-stderr-line"},
+			name:        "review_git_colon_stderr",
+			tool:        "review_code",
+			status:      auditStatusError,
+			raw:         `git diff failed: exit status 128: fatal: private-git-stderr-line`,
+			wantKind:    auditErrorInternal,
+			wantSummary: "tool execution failed",
+			leaked:      []string{"private-git-stderr-line"},
 		},
 		{
-			name:   "git_status_paren_stderr_and_single_quoted_path",
-			tool:   "git_workflow",
-			status: auditStatusError,
-			raw:    `git status failed: exit status 128 (fatal: detected dubious ownership in repository at '/workspaces/private-org/secret-repo')`,
-			leaked: []string{"dubious ownership", "/workspaces/private-org", "secret-repo"},
+			name:        "git_status_paren_stderr_and_single_quoted_path",
+			tool:        "git_workflow",
+			status:      auditStatusError,
+			raw:         `git status failed: exit status 128 (fatal: detected dubious ownership in repository at '/workspaces/private-org/secret-repo')`,
+			wantKind:    auditErrorInternal,
+			wantSummary: "tool execution failed",
+			leaked:      []string{"dubious ownership", "/workspaces/private-org", "secret-repo"},
 		},
 		{
-			name:   "windows_and_spaced_posix_paths",
-			tool:   "read_file",
-			status: auditStatusError,
-			raw:    `open file "/workspaces/org/My File (final).md": open C:\Users\alice\secret\token.env: no such file or directory`,
-			leaked: []string{"My File", "final", `C:\Users`, "token.env"},
+			name:        "windows_and_spaced_posix_paths",
+			tool:        "read_file",
+			status:      auditStatusError,
+			raw:         `open file "/workspaces/org/My File (final).md": open C:\Users\alice\secret\token.env: no such file or directory`,
+			wantKind:    auditErrorNotFound,
+			wantSummary: "target resource not found",
+			leaked:      []string{"My File", "final", `C:\Users`, "token.env"},
 		},
 		{
-			name:   "url_secrets_bearer_tokens_and_placeholder_collision",
-			tool:   "custom_search",
-			status: auditStatusError,
-			raw:    "upstream https://alice:my-pass@api.example.com/v1?custom_param=privateQuery99 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload REDACTED ghp_1234567890abcdef1234",
-			leaked: []string{"my-pass", "privateQuery99", "eyJhbGciOiJIUzI1NiJ9", "REDACTED", "ghp_1234567890"},
+			name:        "url_secrets_bearer_tokens_and_placeholder_collision",
+			tool:        "custom_search",
+			status:      auditStatusError,
+			raw:         "upstream https://alice:my-pass@api.example.com/v1?custom_param=privateQuery99 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload REDACTED ghp_1234567890abcdef1234",
+			wantKind:    auditErrorUpstream,
+			wantSummary: "upstream service error",
+			leaked:      []string{"my-pass", "privateQuery99", "eyJhbGciOiJIUzI1NiJ9", "REDACTED", "ghp_1234567890"},
 		},
 		{
-			name:   "devcontainer_combined_output",
-			tool:   "devcontainer_control",
-			status: auditStatusError,
-			raw:    `devcontainer up failed: exit status 1 (npm ERR! secret-build-output-123)`,
-			leaked: []string{"secret-build-output-123"},
+			name:        "devcontainer_combined_output",
+			tool:        "devcontainer_control",
+			status:      auditStatusError,
+			raw:         `devcontainer up failed: exit status 1 (npm ERR! secret-build-output-123)`,
+			wantKind:    auditErrorInternal,
+			wantSummary: "tool execution failed",
+			leaked:      []string{"secret-build-output-123"},
 		},
 		{
-			name:   "apply_patch_source_lines",
-			tool:   "apply_patch",
-			status: auditStatusError,
-			raw:    `internal/auth.go: hunk 2 context mismatch at line 42: expected "const apiKey = \"super-secret-value\"", found "const apiKey = \"other\""`,
-			leaked: []string{"super-secret-value", "internal/auth.go"},
+			name:        "apply_patch_source_lines",
+			tool:        "apply_patch",
+			status:      auditStatusError,
+			raw:         `internal/auth.go: hunk 2 context mismatch at line 42: expected "const apiKey = \"super-secret-value\"", found "const apiKey = \"other\""`,
+			wantKind:    auditErrorPatchContextMismatch,
+			wantSummary: "apply_patch: hunk context mismatch",
+			leaked:      []string{"super-secret-value", "internal/auth.go"},
 		},
 	}
 
@@ -395,9 +596,12 @@ func TestAuditErrorSummaryNeverLeaksProducerPayloads(t *testing.T) {
 				IsError: true,
 				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: tc.raw}},
 			}
-			_, summary := classifyAndSummarizeAuditError(tc.tool, tc.status, res, nil)
-			if summary == "" {
-				t.Fatalf("expected non-empty static error_summary")
+			gotKind, summary := classifyAndSummarizeAuditError(tc.tool, tc.status, res, nil)
+			if gotKind != tc.wantKind {
+				t.Fatalf("error_kind = %q, want %q", gotKind, tc.wantKind)
+			}
+			if summary != tc.wantSummary {
+				t.Fatalf("error_summary = %q, want %q", summary, tc.wantSummary)
 			}
 			for _, bad := range tc.leaked {
 				if strings.Contains(summary, bad) {

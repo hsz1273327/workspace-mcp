@@ -32,12 +32,15 @@ const (
 )
 
 var (
-	auditDoubleQuotedLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
-	auditSingleQuotedLiteralRe = regexp.MustCompile(`'(?:\\.|[^'\\])*'`)
-	auditHTTPBodyTailRe        = regexp.MustCompile(`(?i)(HTTP\s+\d{3}\s*:\s*).+$`)
-	auditCLIExitTailRe         = regexp.MustCompile(`(?i)(\(exit=?\s*-?\d+[^)]*\)\s*:\s*).+$`)
-	auditExitColonTailRe       = regexp.MustCompile(`(?i)(\bexit\s+status\s+-?\d+\s*:\s*).+$`)
-	auditParenOutputTailRe     = regexp.MustCompile(`(?i)(\b(?:exit\s+status\s+-?\d+|context\s+deadline\s+exceeded)\s*)\(.+$`)
+	auditDoubleQuotedLiteralRe      = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
+	auditSingleQuotedLiteralRe      = regexp.MustCompile(`'(?:\\.|[^'\\])*'`)
+	auditHTTPBodyTailRe             = regexp.MustCompile(`(?i)(HTTP\s+\d{3}\s*:\s*).+$`)
+	auditCLIExitTailRe              = regexp.MustCompile(`(?i)(\(exit=?\s*-?\d+[^)]*\)\s*:\s*).+$`)
+	auditExitColonTailRe            = regexp.MustCompile(`(?i)(\bexit\s+status\s+-?\d+\s*:\s*).+$`)
+	auditParenOutputTailRe          = regexp.MustCompile(`(?i)(\b(?:exit\s+status\s+-?\d+|context\s+deadline\s+exceeded)\s*)\(.+$`)
+	auditApplyPatchExpectedTailRe   = regexp.MustCompile(`(\b(?:context|delete)\s+mismatch\s+at\s+line\s+\d+):\s+expected\s+".*$`)
+	auditApplyPatchQuotedLineTailRe = regexp.MustCompile(`(\b(?:unexpected line|invalid hunk line)\s+\d+(?:\s+in\s+unified\s+diff)?):\s+".*$`)
+	auditApplyPatchRelPathPrefixRe  = regexp.MustCompile(`^.+:\s+((?:hunk \d+|unexpected line \d+|invalid hunk|truncated hunk|unterminated hunk|malformed hunk|invalid old range|invalid new range|invalid start|invalid count)\b.*)$`)
 )
 
 // classifyAndSummarizeAuditError maps a failed or denied MCP tool call to a
@@ -140,15 +143,15 @@ func classifyAuditError(toolName, status string, code errcode.Code, err error, s
 		return auditErrorPolicyBlocked, "forge workflow PR gate blocked"
 	case containsAny(lower, "git commit policy"):
 		return auditErrorPolicyBlocked, "blocked by git commit policy"
-	case containsAny(lower, "symlink", "path traversal", "outside workspace", ".git metadata"):
+	case containsAny(lower, "symlink", "path traversal", "outside workspace", "escapes workspace root", "not in allowed_projects", "outside repository", "reserved review worktree", "cannot be targeted directly", "hidden dot-prefixed", ".git metadata"):
 		return auditErrorPolicyBlocked, "blocked by workspace path policy"
-	case containsAny(lower, "permanently unsupported", "blocked by policy", "disallowed", "not allowed", "redirect_blocked", "forbidden"):
+	case containsAny(lower, "git rebase is permanently unsupported", "git push --force is permanently unsupported", "blocked by policy", "disallowed", "not allowed", "redirect_blocked", "forbidden"):
 		return auditErrorPolicyBlocked, "blocked by security policy"
-	case containsAny(lower, "invalid ", "invalid_params", "missing ", "is required", "are required", "requires ", "must be", "cannot be empty", "exceeds maximum", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
+	case containsAny(lower, "invalid ", "invalid_params", "missing ", "is required", "are required", "requires ", "must be", "must specify", "must target", "must point inside", "is only supported for", "cannot contain", "contains null byte", "ambiguous workspace alias", "cannot be empty", "exceeds maximum", "unmarshal", "unknown action", "unsupported action", "mutually exclusive", "bad request"):
 		return auditErrorInvalidInput, "invalid tool parameters"
 	case containsAny(lower, "deadline exceeded", "timed out", "timeout exceeded", "request timeout", "i/o timeout"):
 		return auditErrorTimeout, "operation timed out"
-	case containsAny(lower, "another command or background task is active", "repo_busy", "queue_full", "already exists", "conflict"):
+	case containsAny(lower, "another command or background task is active", "in progress", "dispatch is active", "requests are active", "maximum concurrent synchronous tasks", "maximum queued background tasks", "shutting down", "repo_busy", "queue_full", "already exists", "conflict"):
 		return auditErrorConflictBusy, "resource conflict or workspace busy"
 	case containsAny(lower, "no such file or directory", "not found", "does not exist", "unknown task", "unknown project", "unknown workspace"):
 		return auditErrorNotFound, "target resource not found"
@@ -229,13 +232,16 @@ func scrubAuditTextForClassification(toolName, raw string) string {
 	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
 		s = s[:idx]
 	}
-	if idx := strings.Index(s, `: expected "`); idx >= 0 {
-		s = s[:idx]
-	}
 	if toolName == "apply_patch" {
 		if idx := strings.Index(s, "after --- "); idx >= 0 {
 			s = s[:idx+len("after --- ")]
 		}
+		//Why: Strip quoted diff/source payloads before removing the unquoted leading
+		// "<relPath>: " prefix emitted by patch.go so neither source lines nor
+		// adversarial filenames (e.g. "delete mismatch.txt") can spoof error_kind.
+		s = auditApplyPatchExpectedTailRe.ReplaceAllString(s, "${1}")
+		s = auditApplyPatchQuotedLineTailRe.ReplaceAllString(s, "${1}")
+		s = auditApplyPatchRelPathPrefixRe.ReplaceAllString(s, "${1}")
 	}
 	s = auditDoubleQuotedLiteralRe.ReplaceAllString(s, "")
 	s = auditSingleQuotedLiteralRe.ReplaceAllString(s, "")
