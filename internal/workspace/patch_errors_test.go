@@ -24,6 +24,7 @@ func TestApplyPatchTypedSentinels(t *testing.T) {
 	}
 
 	validPatch := strings.Join([]string{
+		"diff --git a/hello.txt b/hello.txt",
 		"--- a/hello.txt",
 		"+++ b/hello.txt",
 		"@@ -1,2 +1,2 @@",
@@ -35,7 +36,7 @@ func TestApplyPatchTypedSentinels(t *testing.T) {
 
 	var tooManyFiles strings.Builder
 	for i := 0; i < MaxPatchFiles+1; i++ {
-		fmt.Fprintf(&tooManyFiles, "--- /dev/null\n+++ b/f%03d.txt\n@@ -0,0 +1,1 @@\n+x\n", i)
+		fmt.Fprintf(&tooManyFiles, "diff --git a/f%03d.txt b/f%03d.txt\nnew file mode 100644\n--- /dev/null\n+++ b/f%03d.txt\n@@ -0,0 +1,1 @@\n+x\n", i, i, i)
 	}
 
 	tests := []struct {
@@ -77,13 +78,13 @@ func TestApplyPatchTypedSentinels(t *testing.T) {
 		{
 			name:    "patch_targets_git_metadata",
 			workDir: alias,
-			patch:   "--- /dev/null\n+++ b/.git/config\n@@ -0,0 +1,1 @@\n+bad\n",
+			patch:   "diff --git a/.git/config b/.git/config\nnew file mode 100644\n--- /dev/null\n+++ b/.git/config\n@@ -0,0 +1,1 @@\n+bad\n",
 			wantErr: ErrPatchPolicyBlocked,
 		},
 		{
 			name:    "patch_targets_symlink",
 			workDir: alias,
-			patch:   "--- a/link.txt\n+++ b/link.txt\n@@ -1,2 +1,2 @@\n hello\n-world\n+bad\n",
+			patch:   "diff --git a/link.txt b/link.txt\n--- a/link.txt\n+++ b/link.txt\n@@ -1,2 +1,2 @@\n hello\n-world\n+bad\n",
 			wantErr: ErrPatchPolicyBlocked,
 		},
 		{
@@ -101,7 +102,7 @@ func TestApplyPatchTypedSentinels(t *testing.T) {
 		{
 			name:    "context_mismatch",
 			workDir: alias,
-			patch:   "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n stale-line\n-world\n+patched\n",
+			patch:   "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n stale-line\n-world\n+patched\n",
 			wantErr: ErrPatchContextMismatch,
 		},
 	}
@@ -121,7 +122,7 @@ func TestApplyPatchTypedSentinels(t *testing.T) {
 
 func TestApplyPatchWorkDirPolicyKeywordInPathNotSpoofed(t *testing.T) {
 	svc, _, _ := setupPatchTestRepo(t, []string{"github.com/org/demo"})
-	validPatch := "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+	validPatch := "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"
 
 	// "github.com/symlink" is not a 3-segment <host>/<owner>/<repo> path; the
 	// "symlink" segment inside the quoted path must not spoof ErrPatchPolicyBlocked.
@@ -139,7 +140,7 @@ func TestApplyPatchWorkDirPolicyKeywordInPathNotSpoofed(t *testing.T) {
 
 func TestApplyPatchWorkDirUnknownAliasAndUnquotedPathError(t *testing.T) {
 	svc, _, _ := setupPatchTestRepo(t, nil)
-	validPatch := "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+	validPatch := "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"
 
 	_, err := svc.ApplyPatch("ws_unknown_deadbeef", validPatch, true)
 	if err == nil {

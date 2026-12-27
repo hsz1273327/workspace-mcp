@@ -90,7 +90,7 @@ type stagedFilePatch struct {
 	linesRemoved int
 }
 
-// ApplyPatch parses a standard Unified Diff, validates all hunks and security boundaries
+// ApplyPatch parses a standard Git Unified Diff ("diff --git"), validates all hunks and security boundaries
 // in memory inside an fd-pinned os.Root confined to workDir, and atomically applies the
 // changes (or returns a preview summary when dryRun is true).
 func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatchResult, error) {
@@ -252,8 +252,8 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 			}
 			removed = rem
 		} else if len(origBytes) != 0 {
-			//Why: Zero-hunk delete patches (header-only git "deleted file mode" or
-			// traditional "--- a/file\n+++ /dev/null") only represent empty-file deletions;
+			//Why: Zero-hunk git delete patches ("deleted file mode" without hunks) only represent
+			// empty-file deletions;
 			// fail closed on non-empty files so truncated or malformed diffs cannot cause
 			// unverified data loss.
 			return stagedFilePatch{}, newPatchContextMismatchErrorf("delete patch for non-empty file %q requires hunks", fp.relPath)

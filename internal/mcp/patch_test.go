@@ -87,7 +87,7 @@ func TestApplyPatchMCPEndToEndAndRBAC(t *testing.T) {
 	if toolNamesSet(t, revSess)["apply_patch"] {
 		t.Fatal("expected reviewer-1 NOT to see apply_patch in tools/list")
 	}
-	patch := "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n hello\n-world\n+workspace-mcp\n"
+	patch := "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n hello\n-world\n+workspace-mcp\n"
 	aliasA := security.WorkspaceAlias("github.com/acme/repo-a")
 	aliasB := security.WorkspaceAlias("github.com/acme/repo-b")
 

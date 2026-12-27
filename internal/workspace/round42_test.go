@@ -23,10 +23,14 @@ func TestApplyPatchRejectsCaseInsensitiveDuplicatePaths(t *testing.T) {
 	svc := NewService(guard)
 
 	patch := strings.Join([]string{
+		"diff --git a/Foo.go b/Foo.go",
+		"new file mode 100644",
 		"--- /dev/null",
 		"+++ b/Foo.go",
 		"@@ -0,0 +1,1 @@",
 		"+package demo",
+		"diff --git a/foo.go b/foo.go",
+		"new file mode 100644",
 		"--- /dev/null",
 		"+++ b/foo.go",
 		"@@ -0,0 +1,1 @@",
