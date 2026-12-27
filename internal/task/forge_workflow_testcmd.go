@@ -323,15 +323,19 @@ func evalTopLevelTestStmt(stmt *syntax.Stmt, isTerminal, errexit, errexitApplies
 		//Why: In Bash, `set -e` does not abort on non-final commands in an `&&` list,
 		// and a failing LHS short-circuits the RHS before it runs. Only a terminal `&&`
 		// chain propagates failure to script exit.
-		lhsMatched, _, lhsUnsafe := evalTopLevelTestStmt(cmd.X, isTerminal, errexit, false, depth)
+		lhsMatched, lhsErrexit, lhsUnsafe := evalTopLevelTestStmt(cmd.X, isTerminal, errexit, false, depth)
 		if lhsUnsafe {
 			return false, errexit, true
 		}
-		rhsMatched, _, rhsUnsafe := evalTopLevelTestStmt(cmd.Y, isTerminal, errexit, false, depth)
+		rhsMatched, rhsErrexit, rhsUnsafe := evalTopLevelTestStmt(cmd.Y, isTerminal, errexit, false, depth)
 		if rhsUnsafe {
 			return false, errexit, true
 		}
-		return lhsMatched || rhsMatched, errexit, false
+		//Why: Never propagate conditional `set -e` enables out of an `&&` chain, but
+		// conservatively propagate `set +e` disables from either operand so
+		// `set -e; true && set +e; go test ./...; true` fails closed.
+		nextErrexit = errexit && lhsErrexit && rhsErrexit
+		return lhsMatched || rhsMatched, nextErrexit, false
 	case *syntax.CallExpr:
 		argv := make([]string, 0, len(cmd.Assigns)+len(cmd.Args))
 		for _, a := range cmd.Assigns {
@@ -342,9 +346,9 @@ func evalTopLevelTestStmt(stmt *syntax.Stmt, isTerminal, errexit, errexitApplies
 		}
 		for _, w := range cmd.Args {
 			tok, _ := decodeWordStatic(w)
-			if tok != "" {
-				argv = append(argv, tok)
-			}
+			//Why: Preserve zero-length argv entries so `sh -c '' 'go test'` keeps argv
+			// positions intact instead of promoting `$0` into the `-c` script slot.
+			argv = append(argv, tok)
 		}
 		if len(argv) == 0 {
 			return false, errexit, false

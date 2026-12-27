@@ -81,7 +81,9 @@ func inspectShellStmt(stmt *syntax.Stmt, pipedInputs []string, depth int) (strin
 			if fb, blocked := inspectShellStmt(cmd.X, pipedInputs, depth); blocked {
 				return fb, true
 			}
-			nextPipe := extractPipedInputs(cmd.X)
+			//Why: Preserve upstream pipedInputs across multi-stage pipelines such as
+			// `echo 'gh auth token' | cat | bash` so non-shell stages do not drop payloads.
+			nextPipe := append(append([]string(nil), pipedInputs...), extractPipedInputs(cmd.X)...)
 			return inspectShellStmt(cmd.Y, nextPipe, depth)
 		}
 		if fb, blocked := inspectShellStmt(cmd.X, pipedInputs, depth); blocked {
@@ -93,11 +95,11 @@ func inspectShellStmt(stmt *syntax.Stmt, pipedInputs []string, depth int) (strin
 		return inspectShellStmt(cmd.Stmt, pipedInputs, depth)
 
 	default:
-		return inspectCompoundCommand(cmd, depth)
+		return inspectCompoundCommand(cmd, pipedInputs, depth)
 	}
 }
 
-func inspectCompoundCommand(cmd syntax.Command, depth int) (string, bool) {
+func inspectCompoundCommand(cmd syntax.Command, pipedInputs []string, depth int) (string, bool) {
 	var found string
 	var blocked bool
 	syntax.Walk(cmd, func(n syntax.Node) bool {
@@ -106,7 +108,7 @@ func inspectCompoundCommand(cmd syntax.Command, depth int) (string, bool) {
 		}
 		switch node := n.(type) {
 		case *syntax.Stmt:
-			if fb, b := inspectShellStmt(node, nil, depth); b {
+			if fb, b := inspectShellStmt(node, pipedInputs, depth); b {
 				found, blocked = fb, true
 			}
 			return false
@@ -148,13 +150,29 @@ func extractPipedInputs(stmt *syntax.Stmt) []string {
 		return nil
 	}
 	var out []string
-	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok {
+	switch cmd := stmt.Cmd.(type) {
+	case *syntax.CallExpr:
 		// Skip command name (index 0); collect non-flag static arguments for pipe-to-shell checks.
-		for i := 1; i < len(call.Args); i++ {
-			tok, _ := decodeWordStatic(call.Args[i])
+		for i := 1; i < len(cmd.Args); i++ {
+			tok, _ := decodeWordStatic(cmd.Args[i])
 			if tok != "" && !strings.HasPrefix(tok, "-") {
 				out = append(out, tok)
 			}
+		}
+	case *syntax.BinaryCmd:
+		if cmd.Op == syntax.Pipe || cmd.Op == syntax.PipeAll {
+			out = append(out, extractPipedInputs(cmd.X)...)
+			out = append(out, extractPipedInputs(cmd.Y)...)
+		}
+	case *syntax.TimeClause:
+		out = append(out, extractPipedInputs(cmd.Stmt)...)
+	case *syntax.Block:
+		for _, s := range cmd.Stmts {
+			out = append(out, extractPipedInputs(s)...)
+		}
+	case *syntax.Subshell:
+		for _, s := range cmd.Stmts {
+			out = append(out, extractPipedInputs(s)...)
 		}
 	}
 	//Why: Forward heredoc and here-string bodies attached to the LHS of a pipe so
@@ -228,13 +246,19 @@ func inspectCallExpr(call *syntax.CallExpr, redirs []*syntax.Redirect, pipedInpu
 		if blocked {
 			return fb, true
 		}
-		if tok == "" && !hasSubst {
-			continue
-		}
 		if st.expectCmd {
+			//Why: Do not skip empty decoded words while wrapper option state expects an
+			// argument (e.g. `sudo -p '' gh auth token` or `env -u '' gh auth status`);
+			// otherwise the following command token is swallowed as the option value.
+			if tok == "" && !hasSubst && !st.skipNextWrapperArg && !st.nextIsEnvSplitStr && st.skipPositionalArgs == 0 {
+				continue
+			}
 			if fb, blk := st.handleCommandWord(tok, hasSubst); blk {
 				return fb, true
 			}
+			continue
+		}
+		if tok == "" && !hasSubst && !st.skipNextShellOptArg && !st.nextIsShellScript && !st.inEval {
 			continue
 		}
 		if fb, blk := st.handleArgWord(tok, hasSubst); blk {

@@ -213,6 +213,11 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		{"pipe_heredoc_quoted_to_bash", "cat <<'EOF' | bash\ngh auth token\nEOF", "gh"},
 		{"pipe_heredoc_unquoted_to_bash", "cat <<EOF | bash\ngh auth token\nEOF", "gh"},
 		{"pipe_herestring_to_bash", `cat <<< 'gh auth token' | bash`, "gh"},
+		{"pipe_multistage_cat_to_bash", `echo 'gh auth token' | cat | bash`, "gh"},
+		{"pipe_multistage_heredoc_tee_to_bash", "cat <<'EOF' | tee /dev/null | bash\ngh auth token\nEOF", "gh"},
+		{"pipe_to_grouped_bash", `echo 'gh auth token' | { bash; }`, "gh"},
+		{"sudo_empty_prompt_arg_gh", `sudo -p '' gh auth token`, "gh"},
+		{"env_empty_unset_arg_gh", `env -u '' gh auth status`, "gh"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,6 +257,18 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 	}
 	if isRecognizedTestCommand("set -e\ngo test ./... && echo ok\ntrue") {
 		t.Fatal("expected non-terminal && test under set -e masked by trailing true to be rejected")
+	}
+	if isRecognizedTestCommand("set -e\ntrue && set +e\ngo test ./...\ntrue") {
+		t.Fatal("expected conditional set +e (RHS) to disable errexit and reject trailing true")
+	}
+	if isRecognizedTestCommand("set -e\nset +e && true\ngo test ./...\ntrue") {
+		t.Fatal("expected conditional set +e (LHS) to disable errexit and reject trailing true")
+	}
+	if isRecognizedTestCommand(`sh -c '' 'go test'`) {
+		t.Fatal("expected sh -c '' 'go test' with empty script argument to be rejected")
+	}
+	if isRecognizedTestCommand(`bash -c "" "pytest"`) {
+		t.Fatal(`expected bash -c "" "pytest" with empty script argument to be rejected`)
 	}
 	if !isRecognizedTestCommand("export GOFLAGS=-mod=mod\ngo test ./...") {
 		t.Fatal("expected export prefix before go test to be accepted")
