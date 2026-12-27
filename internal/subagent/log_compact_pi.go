@@ -222,16 +222,23 @@ func compactPiError(env piCompactEnvelope, trimmed []byte) []byte {
 	return b
 }
 
+func boundMetaJSONString(s string) json.RawMessage {
+	if s == "" {
+		return nil
+	}
+	return marshalBoundedJSONString(s, maxCompactMetaStringBytes)
+}
+
 func compactPiToolStart(env piCompactEnvelope, fallback []byte) []byte {
 	b, err := marshalCompactJSON(struct {
 		Type       string          `json:"type"`
-		ToolCallID string          `json:"toolCallId,omitempty"`
-		ToolName   string          `json:"toolName,omitempty"`
+		ToolCallID json.RawMessage `json:"toolCallId,omitempty"`
+		ToolName   json.RawMessage `json:"toolName,omitempty"`
 		Args       json.RawMessage `json:"args,omitempty"`
 	}{
 		Type:       env.Type,
-		ToolCallID: env.ToolCallID,
-		ToolName:   env.ToolName,
+		ToolCallID: boundMetaJSONString(env.ToolCallID),
+		ToolName:   boundMetaJSONString(env.ToolName),
 		Args:       compactRawJSONValue(env.Args, maxCompactToolArgsBytes),
 	})
 	if err != nil {
@@ -243,14 +250,14 @@ func compactPiToolStart(env piCompactEnvelope, fallback []byte) []byte {
 func compactPiToolEnd(env piCompactEnvelope, fallback []byte) []byte {
 	b, err := marshalCompactJSON(struct {
 		Type       string          `json:"type"`
-		ToolCallID string          `json:"toolCallId,omitempty"`
-		ToolName   string          `json:"toolName,omitempty"`
+		ToolCallID json.RawMessage `json:"toolCallId,omitempty"`
+		ToolName   json.RawMessage `json:"toolName,omitempty"`
 		IsError    bool            `json:"isError,omitempty"`
 		Result     json.RawMessage `json:"result,omitempty"`
 	}{
 		Type:       env.Type,
-		ToolCallID: env.ToolCallID,
-		ToolName:   env.ToolName,
+		ToolCallID: boundMetaJSONString(env.ToolCallID),
+		ToolName:   boundMetaJSONString(env.ToolName),
 		IsError:    env.IsError,
 		Result:     compactRawJSONValue(env.Result, maxCompactToolResultBytes),
 	})
@@ -370,15 +377,15 @@ func compactPiAssistantMessage(raw json.RawMessage) (json.RawMessage, bool) {
 	b, err := marshalCompactJSON(struct {
 		Role          string          `json:"role"`
 		Content       json.RawMessage `json:"content"`
-		StopReason    string          `json:"stopReason,omitempty"`
+		StopReason    json.RawMessage `json:"stopReason,omitempty"`
 		ErrorMessage  json.RawMessage `json:"errorMessage,omitempty"`
 		Truncated     bool            `json:"truncated,omitempty"`
 		OriginalBytes int             `json:"original_bytes,omitempty"`
 		Usage         json.RawMessage `json:"usage,omitempty"`
 	}{
-		Role:          msg.Role,
+		Role:          "assistant",
 		Content:       content,
-		StopReason:    msg.StopReason,
+		StopReason:    boundMetaJSONString(strings.TrimSpace(msg.StopReason)),
 		ErrorMessage:  rawErrMsg,
 		Truncated:     errTruncated,
 		OriginalBytes: errOrigBytes,
@@ -403,19 +410,27 @@ func compactAssistantContent(raw json.RawMessage) json.RawMessage {
 		return trimmed
 	}
 	if trimmed[0] != '[' {
-		return raw
+		return compactRawJSONValue(trimmed, maxCompactOtherBlockBytes)
 	}
 	var rawBlocks []json.RawMessage
 	if err := json.Unmarshal(trimmed, &rawBlocks); err != nil {
-		return raw
+		return compactRawJSONValue(trimmed, maxCompactOtherBlockBytes)
+	}
+	lastTextIdx, remainingTextBlocks := -1, 0
+	for idx, rb := range rawBlocks {
+		if probeJSONEventType(rb) == "text" {
+			lastTextIdx = idx
+			remainingTextBlocks++
+		}
 	}
 	out := make([]json.RawMessage, 0, len(rawBlocks))
 	//Why: Enforce separate encoded-byte budgets for text (512 KiB) and non-text
-	// blocks (128 KiB) so escape-heavy text or hundreds of toolCall blocks can
-	// never push the compacted event over the 1 MiB ceiling and lose FinalText/StopReason.
+	// blocks (128 KiB), and reserve minFinalTextBlockBytes (64 KiB) for the last
+	// text block so an oversized early block never drops the final review verdict.
 	remainingTextEncoded := maxCompactAssistantTextBytes
 	remainingNonTextEncoded := maxCompactNonTextBlocksBytes
-	for _, rb := range rawBlocks {
+	omittedTextBytes := 0
+	for idx, rb := range rawBlocks {
 		var hdr struct {
 			Type      string          `json:"type"`
 			Text      string          `json:"text,omitempty"`
@@ -434,12 +449,35 @@ func compactAssistantContent(raw json.RawMessage) json.RawMessage {
 		}
 		switch hdr.Type {
 		case "text":
-			if remainingTextEncoded <= 64 {
+			blockBudget := remainingTextEncoded
+			if idx < lastTextIdx {
+				earlierAvail := remainingTextEncoded - minFinalTextBlockBytes - 128
+				if earlierAvail < 128 {
+					omittedTextBytes += len(hdr.Text)
+					remainingTextBlocks--
+					continue
+				}
+				blockBudget = earlierAvail / max(1, remainingTextBlocks-1)
+				if blockBudget < 128 {
+					blockBudget = 128
+				}
+			} else if omittedTextBytes > 0 {
+				if m, err := marshalCompactJSON(struct {
+					Type          string `json:"type"`
+					Text          string `json:"text"`
+					Truncated     bool   `json:"truncated"`
+					OriginalBytes int    `json:"original_bytes"`
+				}{Type: "text", Text: "", Truncated: true, OriginalBytes: omittedTextBytes}); err == nil && len(m)+1 < remainingTextEncoded {
+					remainingTextEncoded -= len(m) + 1
+					out = append(out, m)
+					blockBudget = remainingTextEncoded
+				}
+			}
+			remainingTextBlocks--
+			if blockBudget <= 64 {
 				continue
 			}
-			// Rebuild the text block with only type/text (dropping unknown fields)
-			// and bound its encoded JSON length to remainingTextEncoded.
-			b := marshalBoundedTextBlock(hdr.Text, remainingTextEncoded)
+			b := marshalBoundedTextBlock(hdr.Text, blockBudget)
 			if len(b) > 0 {
 				remainingTextEncoded -= len(b) + 1
 				out = append(out, b)
@@ -466,13 +504,13 @@ func compactAssistantContent(raw json.RawMessage) json.RawMessage {
 		case "toolCall":
 			stub := struct {
 				Type      string          `json:"type"`
-				ID        string          `json:"id,omitempty"`
-				Name      string          `json:"name,omitempty"`
+				ID        json.RawMessage `json:"id,omitempty"`
+				Name      json.RawMessage `json:"name,omitempty"`
 				Arguments json.RawMessage `json:"arguments,omitempty"`
 			}{
 				Type:      "toolCall",
-				ID:        hdr.ID,
-				Name:      hdr.Name,
+				ID:        boundMetaJSONString(hdr.ID),
+				Name:      boundMetaJSONString(hdr.Name),
 				Arguments: compactRawJSONValue(hdr.Arguments, maxCompactToolArgsBytes),
 			}
 			if b, err := marshalCompactJSON(stub); err == nil && len(b)+1 <= remainingNonTextEncoded {
@@ -494,83 +532,3 @@ func compactAssistantContent(raw json.RawMessage) json.RawMessage {
 	return b
 }
 
-func marshalBoundedJSONString(s string, maxEncodedBytes int) json.RawMessage {
-	if b, err := marshalCompactJSON(s); err == nil && len(b) <= maxEncodedBytes {
-		return b
-	}
-	lo, hi := 0, len(s)
-	best := json.RawMessage(`""`)
-	for lo <= hi {
-		mid := lo + (hi-lo)/2
-		cand := truncateUTF8String(s, mid)
-		b, err := marshalCompactJSON(cand)
-		if err == nil && len(b) <= maxEncodedBytes {
-			best = b
-			lo = mid + 1
-		} else {
-			hi = mid - 1
-		}
-	}
-	return best
-}
-
-func marshalBoundedTextBlock(text string, maxEncodedBytes int) json.RawMessage {
-	if b, err := marshalCompactJSON(struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}{Type: "text", Text: text}); err == nil && len(b) <= maxEncodedBytes {
-		return b
-	}
-	lo, hi := 0, len(text)
-	var best json.RawMessage
-	for lo <= hi {
-		mid := lo + (hi-lo)/2
-		cand := truncateUTF8String(text, mid)
-		b, err := marshalCompactJSON(struct {
-			Type          string `json:"type"`
-			Text          string `json:"text"`
-			Truncated     bool   `json:"truncated"`
-			OriginalBytes int    `json:"original_bytes"`
-		}{
-			Type:          "text",
-			Text:          cand,
-			Truncated:     true,
-			OriginalBytes: len(text),
-		})
-		if err == nil && len(b) <= maxEncodedBytes {
-			best = b
-			lo = mid + 1
-		} else {
-			hi = mid - 1
-		}
-	}
-	return best
-}
-
-func compactRawJSONValue(raw json.RawMessage, maxBytes int) json.RawMessage {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil
-	}
-	if maxBytes <= 0 || len(trimmed) <= maxBytes {
-		return trimmed
-	}
-	stub := struct {
-		Compacted     bool   `json:"compacted"`
-		Truncated     bool   `json:"truncated"`
-		OriginalBytes int    `json:"original_bytes"`
-		Preview       string `json:"preview"`
-	}{
-		Compacted:     true,
-		Truncated:     true,
-		OriginalBytes: len(trimmed),
-		//Why: Slice trimmed before converting to string so multi-MiB tool payloads
-		// do not allocate a full-size string copy just to emit a 2 KiB preview.
-		Preview: compactTruncateUTF8Bytes(trimmed, maxBytes),
-	}
-	b, err := marshalCompactJSON(stub)
-	if err != nil {
-		return nil
-	}
-	return b
-}

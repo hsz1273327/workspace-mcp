@@ -655,4 +655,59 @@ func TestStreamLogCompactor_EncodedBudgetAndMultiMiBStructuredCompaction(t *test
 			t.Fatalf("expected original_bytes in compacted preview: %s", string(compacted))
 		}
 	})
+
+	t.Run("oversized stopReason, role padding, toolName, and object content stay under 1 MiB", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+
+		bigTool := `{"type":"tool_execution_start","toolCallId":"` + strings.Repeat("I", 1500*1024) +
+			`","toolName":"` + strings.Repeat("N", 1500*1024) + `","args":{"ok":true}}` + "\n"
+		bigAssist := `{"type":"message_end","message":{"role":"` + strings.Repeat(" ", 1200*1024) +
+			`assistant","stopReason":"stop` + strings.Repeat("S", 1200*1024) +
+			`","content":[{"type":"text","text":"KEEP_THIS_VERDICT"}]}}` + "\n"
+		objContent := `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":{"blob":"` +
+			strings.Repeat("O", 1500*1024) + `"}}}` + "\n"
+
+		for _, l := range []string{bigTool, bigAssist, objContent} {
+			if _, err := c.Write([]byte(l)); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		for _, line := range bytes.Split(bytes.TrimSpace(out.Bytes()), []byte{'\n'}) {
+			if len(line) > maxCompactedOutputLineBytes {
+				t.Fatalf("compacted line exceeded 1 MiB: %d B", len(line))
+			}
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if parsed.FinalText != "KEEP_THIS_VERDICT" || !strings.HasPrefix(parsed.StopReason, "stop") {
+			t.Fatalf("expected FinalText and StopReason preserved, got %+v", parsed)
+		}
+	})
+
+	t.Run("multi-text-block assistant message reserves budget for final verdict block", func(t *testing.T) {
+		var out bytes.Buffer
+		c := NewPiLogCompactor(&out)
+
+		line := `{"type":"message_end","message":{"role":"assistant","content":[` +
+			`{"type":"text","text":"` + strings.Repeat("A", 1200*1024) + `"},` +
+			`{"type":"text","text":"- **Verdict**: ` + "`APPROVE`" + `"}` +
+			`],"stopReason":"stop"}}` + "\n"
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if out.Len() > maxCompactedOutputLineBytes+1 {
+			t.Fatalf("compacted line exceeded 1 MiB: %d B", out.Len())
+		}
+		parsed := ParsePiJSONL(out.Bytes())
+		if ParseReviewVerdict(parsed.FinalText) != "APPROVE" {
+			t.Fatalf("expected final text block Verdict=APPROVE preserved, got tail=%q",
+				parsed.FinalText[max(0, len(parsed.FinalText)-80):])
+		}
+	})
 }

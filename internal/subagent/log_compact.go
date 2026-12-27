@@ -29,6 +29,8 @@ const (
 	maxCompactThinkingBytes        = 512
 	maxCompactOtherBlockBytes      = 1024
 	maxCompactUsageBytes           = 512
+	maxCompactMetaStringBytes      = 256
+	minFinalTextBlockBytes         = 64 * 1024
 	maxCompactErrorBytes           = 64 * 1024
 	maxCompactUnknownEventBytes    = 4096
 	maxCompactNonJSONOverflowBytes = 4096
@@ -494,4 +496,85 @@ func truncateUTF8String(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+func marshalBoundedJSONString(s string, maxEncodedBytes int) json.RawMessage {
+	if b, err := marshalCompactJSON(s); err == nil && len(b) <= maxEncodedBytes {
+		return b
+	}
+	lo, hi := 0, len(s)
+	best := json.RawMessage(`""`)
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		cand := truncateUTF8String(s, mid)
+		b, err := marshalCompactJSON(cand)
+		if err == nil && len(b) <= maxEncodedBytes {
+			best = b
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
+func marshalBoundedTextBlock(text string, maxEncodedBytes int) json.RawMessage {
+	if b, err := marshalCompactJSON(struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}{Type: "text", Text: text}); err == nil && len(b) <= maxEncodedBytes {
+		return b
+	}
+	lo, hi := 0, len(text)
+	var best json.RawMessage
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		cand := truncateUTF8String(text, mid)
+		b, err := marshalCompactJSON(struct {
+			Type          string `json:"type"`
+			Text          string `json:"text"`
+			Truncated     bool   `json:"truncated"`
+			OriginalBytes int    `json:"original_bytes"`
+		}{
+			Type:          "text",
+			Text:          cand,
+			Truncated:     true,
+			OriginalBytes: len(text),
+		})
+		if err == nil && len(b) <= maxEncodedBytes {
+			best = b
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
+func compactRawJSONValue(raw json.RawMessage, maxBytes int) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if maxBytes <= 0 || len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	stub := struct {
+		Compacted     bool   `json:"compacted"`
+		Truncated     bool   `json:"truncated"`
+		OriginalBytes int    `json:"original_bytes"`
+		Preview       string `json:"preview"`
+	}{
+		Compacted:     true,
+		Truncated:     true,
+		OriginalBytes: len(trimmed),
+		//Why: Slice trimmed before converting to string so multi-MiB tool payloads
+		// do not allocate a full-size string copy just to emit a 2 KiB preview.
+		Preview: compactTruncateUTF8Bytes(trimmed, maxBytes),
+	}
+	b, err := marshalCompactJSON(stub)
+	if err != nil {
+		return nil
+	}
+	return b
 }
