@@ -25,18 +25,63 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 		return false
 	}
 
-	errexit := false
+	//Why: Strict allowlist contract (instead of simulating Bash control flow / errexit):
+	//   1) A single top-level statement: simple CallExpr, optional `time`, or terminal `&&`
+	//      chain (no `set` inside `&&`).
+	//   2) A multi-line script whose FIRST statement is an unconditional `set -e` /
+	//      `set -euo pipefail` / `set -o errexit`, followed exclusively by simple single
+	//      CallExpr (or benign declarative) statements with no `set +e` and no `&&`/`||`/`|`.
+	if len(file.Stmts) == 1 {
+		matched, unsafe := evalSingleTestStmt(file.Stmts[0], true, depth)
+		return matched && !unsafe
+	}
+	firstArgv, ok := decodeSimpleCallArgv(file.Stmts[0])
+	if !ok {
+		return false
+	}
+	enabled, changed := inspectSetErrexit(firstArgv)
+	if !changed || !enabled {
+		return false
+	}
 	matched := false
-	for idx, stmt := range file.Stmts {
-		isTerminal := idx == len(file.Stmts)-1
-		stmtMatched, nextErrexit, unsafe := evalTopLevelTestStmt(stmt, isTerminal, errexit, errexit, depth)
-		if unsafe {
+	for _, stmt := range file.Stmts[1:] {
+		if stmt == nil {
+			continue
+		}
+		if stmt.Negated || stmt.Background || stmt.Coprocess {
 			return false
 		}
-		if stmtMatched {
-			matched = true
+		switch cmd := stmt.Cmd.(type) {
+		case nil, *syntax.DeclClause, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
+			continue
+		case *syntax.TimeClause:
+			argv, ok := decodeSimpleCallArgv(cmd.Stmt)
+			if !ok || hasControlFlowKeyword(argv) {
+				return false
+			}
+			if _, changed := inspectSetErrexit(argv); changed {
+				return false
+			}
+			if matchRecognizedTestArgv(argv, depth) {
+				matched = true
+			}
+		case *syntax.CallExpr:
+			argv := decodeCallExprArgv(cmd)
+			if len(argv) == 0 {
+				continue
+			}
+			if hasControlFlowKeyword(argv) {
+				return false
+			}
+			if _, changed := inspectSetErrexit(argv); changed {
+				return false
+			}
+			if matchRecognizedTestArgv(argv, depth) {
+				matched = true
+			}
+		default:
+			return false
 		}
-		errexit = nextErrexit
 	}
 	return matched
 }
@@ -294,76 +339,72 @@ func containsAnyToken(s string, needles ...string) bool {
 	return false
 }
 
-// evalTopLevelTestStmt evaluates a single top-level statement (or top-level `&&` chain).
-// A recognized test command is failure-preserving only when it is part of the terminal
-// top-level statement/chain or when an unconditional top-level `set -e`/`set -o errexit`
-// is active. Changes to errexit inside a conditional `&&` chain are intentionally not
-// propagated out so `false && set -e\ngo test\ntrue` stays fail-closed.
-func evalTopLevelTestStmt(stmt *syntax.Stmt, isTerminal, errexit, errexitApplies bool, depth int) (matched, nextErrexit, unsafe bool) {
+func decodeCallExprArgv(cmd *syntax.CallExpr) []string {
+	argv := make([]string, 0, len(cmd.Assigns)+len(cmd.Args))
+	for _, a := range cmd.Assigns {
+		if a.Name != nil {
+			val, _ := decodeWordStatic(a.Value)
+			argv = append(argv, a.Name.Value+"="+val)
+		}
+	}
+	for _, w := range cmd.Args {
+		tok, _ := decodeWordStatic(w)
+		//Why: Preserve zero-length argv entries so `sh -c '' 'go test'` keeps argv
+		// positions intact instead of promoting `$0` into the `-c` script slot.
+		argv = append(argv, tok)
+	}
+	return argv
+}
+
+func decodeSimpleCallArgv(stmt *syntax.Stmt) ([]string, bool) {
+	if stmt == nil || stmt.Negated || stmt.Background || stmt.Coprocess {
+		return nil, false
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok {
+		return nil, false
+	}
+	return decodeCallExprArgv(call), true
+}
+
+func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (matched, unsafe bool) {
 	if stmt == nil {
-		return false, errexit, false
+		return false, false
 	}
 	if stmt.Negated || stmt.Background || stmt.Coprocess {
-		return false, errexit, true
+		return false, true
 	}
 	switch cmd := stmt.Cmd.(type) {
-	case nil:
-		return false, errexit, false
-	case *syntax.DeclClause, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
-		// Benign declarative/test/arithmetic statements (e.g. `export GOFLAGS=...`, `[[ -f go.mod ]]`)
-		// do not mask test failures.
-		return false, errexit, false
+	case nil, *syntax.DeclClause, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
+		return false, false
 	case *syntax.TimeClause:
-		return evalTopLevelTestStmt(cmd.Stmt, isTerminal, errexit, errexitApplies, depth)
+		return evalSingleTestStmt(cmd.Stmt, allowAndChain, depth)
 	case *syntax.BinaryCmd:
-		if cmd.Op != syntax.AndStmt {
-			// Reject `||`, `|`, and `|&` fail-closed.
-			return false, errexit, true
+		if !allowAndChain || cmd.Op != syntax.AndStmt {
+			return false, true
 		}
-		//Why: In Bash, `set -e` does not abort on non-final commands in an `&&` list,
-		// and a failing LHS short-circuits the RHS before it runs. Only a terminal `&&`
-		// chain propagates failure to script exit.
-		lhsMatched, lhsErrexit, lhsUnsafe := evalTopLevelTestStmt(cmd.X, isTerminal, errexit, false, depth)
-		if lhsUnsafe {
-			return false, errexit, true
+		lm, lu := evalSingleTestStmt(cmd.X, true, depth)
+		if lu {
+			return false, true
 		}
-		rhsMatched, rhsErrexit, rhsUnsafe := evalTopLevelTestStmt(cmd.Y, isTerminal, errexit, false, depth)
-		if rhsUnsafe {
-			return false, errexit, true
+		rm, ru := evalSingleTestStmt(cmd.Y, true, depth)
+		if ru {
+			return false, true
 		}
-		//Why: Never propagate conditional `set -e` enables out of an `&&` chain, but
-		// conservatively propagate `set +e` disables from either operand so
-		// `set -e; true && set +e; go test ./...; true` fails closed.
-		nextErrexit = errexit && lhsErrexit && rhsErrexit
-		return lhsMatched || rhsMatched, nextErrexit, false
+		return lm || rm, false
 	case *syntax.CallExpr:
-		argv := make([]string, 0, len(cmd.Assigns)+len(cmd.Args))
-		for _, a := range cmd.Assigns {
-			if a.Name != nil {
-				val, _ := decodeWordStatic(a.Value)
-				argv = append(argv, a.Name.Value+"="+val)
-			}
-		}
-		for _, w := range cmd.Args {
-			tok, _ := decodeWordStatic(w)
-			//Why: Preserve zero-length argv entries so `sh -c '' 'go test'` keeps argv
-			// positions intact instead of promoting `$0` into the `-c` script slot.
-			argv = append(argv, tok)
-		}
+		argv := decodeCallExprArgv(cmd)
 		if len(argv) == 0 {
-			return false, errexit, false
+			return false, false
 		}
 		if hasControlFlowKeyword(argv) {
-			return false, errexit, true
+			return false, true
 		}
-		if next, changed := inspectSetErrexit(argv); changed {
-			return false, next, false
+		if _, changed := inspectSetErrexit(argv); changed {
+			return false, true
 		}
-		if matchRecognizedTestArgv(argv, depth) {
-			return isTerminal || errexitApplies, errexit, false
-		}
-		return false, errexit, false
+		return matchRecognizedTestArgv(argv, depth), false
 	default:
-		return false, errexit, true
+		return false, true
 	}
 }

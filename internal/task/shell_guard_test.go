@@ -210,12 +210,12 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		{"env_u_var_gh", `env -u ${VAR} gh auth status`, "gh"},
 		{"nice_n_var_gh", `nice -n ${N} gh auth token`, "gh"},
 		{"bash_o_attached_var_c_gh", `bash -o${OPT} -c 'gh auth token'`, "gh"},
-		{"pipe_heredoc_quoted_to_bash", "cat <<'EOF' | bash\ngh auth token\nEOF", "gh"},
-		{"pipe_heredoc_unquoted_to_bash", "cat <<EOF | bash\ngh auth token\nEOF", "gh"},
-		{"pipe_herestring_to_bash", `cat <<< 'gh auth token' | bash`, "gh"},
-		{"pipe_multistage_cat_to_bash", `echo 'gh auth token' | cat | bash`, "gh"},
-		{"pipe_multistage_heredoc_tee_to_bash", "cat <<'EOF' | tee /dev/null | bash\ngh auth token\nEOF", "gh"},
-		{"pipe_to_grouped_bash", `echo 'gh auth token' | { bash; }`, "gh"},
+		{"pipe_heredoc_quoted_to_bash", "cat <<'EOF' | bash\ngh auth token\nEOF", "pipe-to-shell"},
+		{"pipe_heredoc_unquoted_to_bash", "cat <<EOF | bash\ngh auth token\nEOF", "pipe-to-shell"},
+		{"pipe_herestring_to_bash", `cat <<< 'gh auth token' | bash`, "pipe-to-shell"},
+		{"pipe_multistage_cat_to_bash", `echo 'gh auth token' | cat | bash`, "pipe-to-shell"},
+		{"pipe_multistage_heredoc_tee_to_bash", "cat <<'EOF' | tee /dev/null | bash\ngh auth token\nEOF", "pipe-to-shell"},
+		{"pipe_to_grouped_bash", `echo 'gh auth token' | { bash; }`, "pipe-to-shell"},
 		{"sudo_empty_prompt_arg_gh", `sudo -p '' gh auth token`, "gh"},
 		{"env_empty_unset_arg_gh", `env -u '' gh auth status`, "gh"},
 	}
@@ -270,8 +270,14 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 	if isRecognizedTestCommand(`bash -c "" "pytest"`) {
 		t.Fatal(`expected bash -c "" "pytest" with empty script argument to be rejected`)
 	}
-	if !isRecognizedTestCommand("export GOFLAGS=-mod=mod\ngo test ./...") {
-		t.Fatal("expected export prefix before go test to be accepted")
+	if isRecognizedTestCommand("export GOFLAGS=-mod=mod\ngo test ./...") {
+		t.Fatal("expected multi-line script without leading set -e to be rejected")
+	}
+	if !isRecognizedTestCommand("set -e\nexport GOFLAGS=-mod=mod\ngo test ./...") {
+		t.Fatal("expected export prefix under leading set -e before go test to be accepted")
+	}
+	if !isRecognizedTestCommand("GOFLAGS=-mod=mod go test ./...") {
+		t.Fatal("expected single-line env assignment before go test to be accepted")
 	}
 	if !isRecognizedTestCommand("[[ -f go.mod ]] && go test ./...") {
 		t.Fatal("expected test clause prefix before go test to be accepted")
