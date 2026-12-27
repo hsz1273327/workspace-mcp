@@ -32,10 +32,10 @@ func readRegularFileFromRoot(safeRoot *security.SafeRoot, relPath string) ([]byt
 		return nil, 0, fmt.Errorf("stat %q: %w", relPath, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, 0, fmt.Errorf("path %q is not a regular file", relPath)
+		return nil, 0, newPatchPolicyErrorf("path %q is not a regular file", relPath)
 	}
 	if info.Size() > MaxPatchFileBytes {
-		return nil, 0, fmt.Errorf("file %q size %d bytes exceeds maximum %d bytes", relPath, info.Size(), MaxPatchFileBytes)
+		return nil, 0, newPatchInvalidInputErrorf("file %q size %d bytes exceeds maximum %d bytes", relPath, info.Size(), MaxPatchFileBytes)
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, MaxPatchFileBytes+1))
@@ -43,7 +43,7 @@ func readRegularFileFromRoot(safeRoot *security.SafeRoot, relPath string) ([]byt
 		return nil, 0, fmt.Errorf("read %q: %w", relPath, err)
 	}
 	if len(data) > MaxPatchFileBytes {
-		return nil, 0, fmt.Errorf("file %q exceeds maximum %d bytes", relPath, MaxPatchFileBytes)
+		return nil, 0, newPatchInvalidInputErrorf("file %q exceeds maximum %d bytes", relPath, MaxPatchFileBytes)
 	}
 	return data, info.Mode().Perm(), nil
 }
@@ -67,10 +67,10 @@ func rejectSymlinksInChain(root *os.Root, relPath string) error {
 			return fmt.Errorf("lstat %q: %w", cur, err)
 		}
 		if info.Mode()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to traverse or modify symlink %q", cur)
+			return newPatchPolicyErrorf("refusing to traverse or modify symlink %q", cur)
 		}
 		if i < len(parts)-1 && !info.IsDir() {
-			return fmt.Errorf("parent path %q is not a directory", cur)
+			return newPatchPolicyErrorf("parent path %q is not a directory", cur)
 		}
 	}
 	return nil
@@ -189,7 +189,7 @@ func openNoSymlinkParentRootTracked(root *os.Root, dir string, createMissing boo
 		}
 		if security.HasGitMetadataSegment(seg) {
 			closeCur()
-			return nil, created, false, fmt.Errorf("refusing to traverse .git metadata segment %q", seg)
+			return nil, created, false, newPatchPolicyErrorf("refusing to traverse .git metadata segment %q", seg)
 		}
 		if curRel == "" {
 			curRel = seg
@@ -215,11 +215,11 @@ func openNoSymlinkParentRootTracked(root *os.Root, dir string, createMissing boo
 		}
 		if linfo.Mode()&fs.ModeSymlink != 0 {
 			closeCur()
-			return nil, created, false, fmt.Errorf("refusing to traverse symlink directory %q", curRel)
+			return nil, created, false, newPatchPolicyErrorf("refusing to traverse symlink directory %q", curRel)
 		}
 		if !linfo.IsDir() {
 			closeCur()
-			return nil, created, false, fmt.Errorf("path %q exists and is not a directory", curRel)
+			return nil, created, false, newPatchPolicyErrorf("path %q exists and is not a directory", curRel)
 		}
 		nextRoot, err := curRoot.OpenRoot(seg)
 		if err != nil {
@@ -233,7 +233,7 @@ func openNoSymlinkParentRootTracked(root *os.Root, dir string, createMissing boo
 			if err != nil {
 				return nil, created, false, err
 			}
-			return nil, created, false, fmt.Errorf("detected concurrent symlink swap on directory %q", curRel)
+			return nil, created, false, newPatchPolicyErrorf("detected concurrent symlink swap on directory %q", curRel)
 		}
 		closeCur()
 		curRoot = nextRoot
@@ -252,24 +252,24 @@ func removeRegularInParentRoot(root *os.Root, relPath string) error {
 	}
 	baseName := path.Base(relPath)
 	if security.HasGitMetadataSegment(baseName) {
-		return fmt.Errorf("refusing to delete .git metadata entry %q", relPath)
+		return newPatchPolicyErrorf("refusing to delete .git metadata entry %q", relPath)
 	}
 	info, err := parentRoot.Lstat(baseName)
 	if err != nil {
 		return err
 	}
 	if info.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to delete symlink %q", relPath)
+		return newPatchPolicyErrorf("refusing to delete symlink %q", relPath)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing to delete non-regular path %q", relPath)
+		return newPatchPolicyErrorf("refusing to delete non-regular path %q", relPath)
 	}
 	return parentRoot.Remove(baseName)
 }
 
 func writeAtomicInParentRoot(parentRoot *os.Root, baseName string, data []byte, perm fs.FileMode, createOnly bool) error {
 	if security.HasGitMetadataSegment(baseName) {
-		return fmt.Errorf("refusing to write .git metadata entry %q", baseName)
+		return newPatchPolicyErrorf("refusing to write .git metadata entry %q", baseName)
 	}
 	if perm == 0 {
 		perm = 0o644
@@ -320,10 +320,10 @@ func writeAtomicInParentRoot(parentRoot *os.Root, baseName string, data []byte, 
 	}
 	if info, err := parentRoot.Lstat(baseName); err == nil {
 		if info.Mode()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to overwrite symlink %q", baseName)
+			return newPatchPolicyErrorf("refusing to overwrite symlink %q", baseName)
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("refusing to overwrite non-regular path %q", baseName)
+			return newPatchPolicyErrorf("refusing to overwrite non-regular path %q", baseName)
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("lstat %q: %w", baseName, err)

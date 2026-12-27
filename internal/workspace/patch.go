@@ -98,22 +98,22 @@ type stagedFilePatch struct {
 // changes (or returns a preview summary when dryRun is true).
 func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatchResult, error) {
 	if strings.TrimSpace(workDir) == "" {
-		return nil, errors.New("work_dir is required")
+		return nil, newPatchInvalidInputError("work_dir is required")
 	}
 	if len(patchText) == 0 {
 		return nil, newPatchParseError("patch cannot be empty")
 	}
 	if len(patchText) > MaxPatchBytes {
-		return nil, fmt.Errorf("patch size %d bytes exceeds maximum allowed %d bytes", len(patchText), MaxPatchBytes)
+		return nil, newPatchInvalidInputErrorf("patch size %d bytes exceeds maximum allowed %d bytes", len(patchText), MaxPatchBytes)
 	}
 
 	resolvedDir, err := s.guard.Resolve(workDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve work_dir %q: %w", workDir, err)
+		return nil, wrapPatchWorkDirResolveError(workDir, err)
 	}
 	proj := s.guard.ProjectID(resolvedDir)
 	if proj == "" {
-		return nil, fmt.Errorf("work_dir %q must target a <host>/<owner>/<repo> repository", workDir)
+		return nil, newPatchInvalidInputErrorf("work_dir %q must target a <host>/<owner>/<repo> repository", workDir)
 	}
 	if relFromRoot, relErr := filepath.Rel(s.guard.Root(), resolvedDir); relErr == nil && security.HasGitMetadataSegment(relFromRoot) {
 		return nil, newPatchPolicyError(fmt.Sprintf("refusing to apply patch inside .git metadata directory %q", workDir), nil)
@@ -123,7 +123,7 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 		return nil, fmt.Errorf("stat work_dir %q: %w", workDir, err)
 	}
 	if !dirInfo.IsDir() {
-		return nil, fmt.Errorf("work_dir %q is not a directory", workDir)
+		return nil, newPatchInvalidInputErrorf("work_dir %q is not a directory", workDir)
 	}
 
 	parsed, err := parseUnifiedDiff(patchText)
@@ -134,7 +134,7 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 		return nil, newPatchParseError("patch contains no file operations")
 	}
 	if len(parsed) > MaxPatchFiles {
-		return nil, fmt.Errorf("patch modifies %d files, exceeding maximum of %d files", len(parsed), MaxPatchFiles)
+		return nil, newPatchInvalidInputErrorf("patch modifies %d files, exceeding maximum of %d files", len(parsed), MaxPatchFiles)
 	}
 
 	//Why: Walk from the trusted workspace root segment-by-segment before deriving SafeRoot
@@ -225,7 +225,7 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 			return stagedFilePatch{}, err
 		}
 		if len(newBytes) > MaxPatchFileBytes {
-			return stagedFilePatch{}, fmt.Errorf("created file %q size %d bytes exceeds maximum %d bytes", fp.relPath, len(newBytes), MaxPatchFileBytes)
+			return stagedFilePatch{}, newPatchInvalidInputErrorf("created file %q size %d bytes exceeds maximum %d bytes", fp.relPath, len(newBytes), MaxPatchFileBytes)
 		}
 		return stagedFilePatch{
 			relPath:      fp.relPath,
@@ -280,7 +280,7 @@ func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (s
 			return stagedFilePatch{}, err
 		}
 		if len(newBytes) > MaxPatchFileBytes {
-			return stagedFilePatch{}, fmt.Errorf("patched file %q size %d bytes exceeds maximum %d bytes", fp.relPath, len(newBytes), MaxPatchFileBytes)
+			return stagedFilePatch{}, newPatchInvalidInputErrorf("patched file %q size %d bytes exceeds maximum %d bytes", fp.relPath, len(newBytes), MaxPatchFileBytes)
 		}
 		return stagedFilePatch{
 			relPath:      fp.relPath,
