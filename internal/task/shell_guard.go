@@ -73,15 +73,59 @@ func inspectShellStmts(stmts []*syntax.Stmt, inPipe bool, inheritHdocs []*syntax
 		// (single-parse CmdSubst/ProcSubst as well as eval/bash -c recursion).
 		return "nesting-depth", true
 	}
+	curPipe := inPipe
+	curHdocs := inheritHdocs
+	curHS := inheritHereStrings
 	for _, stmt := range stmts {
 		if stmt == nil {
 			continue
 		}
-		if fb, blocked := inspectShellStmt(stmt, inPipe, inheritHdocs, inheritHereStrings, depth); blocked {
+		if fb, blocked := inspectShellStmt(stmt, curPipe, curHdocs, curHS, depth); blocked {
 			return fb, true
+		}
+		//Why: `exec <<'EOF' ...` / `exec <<< '...'` / `exec < file` with no command operand
+		// persistently redirects fd0 for all subsequent statements in the shell.
+		if isPersistentExecStdinRedir(stmt) {
+			localHdocs, localHS, dynStdin, fb, blk := collectStmtStdinRedirs(stmt.Redirs, shellStdinCtx{
+				inPipe:      curPipe,
+				hdocs:       curHdocs,
+				hereStrings: curHS,
+			}, depth)
+			if blk {
+				return fb, true
+			}
+			if dynStdin || hasFileStdinRedir(stmt.Redirs) {
+				curPipe = true
+			}
+			if len(localHdocs) > 0 {
+				curHdocs = append(append([]*syntax.Word(nil), curHdocs...), localHdocs...)
+			}
+			if len(localHS) > 0 {
+				curHS = append(append([]string(nil), curHS...), localHS...)
+			}
 		}
 	}
 	return "", false
+}
+
+func isPersistentExecStdinRedir(stmt *syntax.Stmt) bool {
+	if stmt == nil || len(stmt.Redirs) == 0 {
+		return false
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return false
+	}
+	return strings.ToLower(path.Base(call.Args[0].Lit())) == "exec"
+}
+
+func hasFileStdinRedir(redirs []*syntax.Redirect) bool {
+	for _, r := range redirs {
+		if r != nil && (r.Op == syntax.RdrIn || r.Op == syntax.RdrInOut) {
+			return true
+		}
+	}
+	return false
 }
 
 func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, depth int) (hdocs []*syntax.Word, hereStrings []string, dynamicStdin bool, forbidden string, blocked bool) {
@@ -417,10 +461,9 @@ func (s *callGuardState) handleSourceArg(tok string, hasSubst bool) (string, boo
 	}
 	switch path.Clean(tok) {
 	case "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0":
-		if s.inPipe {
-			return "pipe-to-shell", true
-		}
-		s.shellReadsStdin = true
+		//Why: Fail closed unconditionally on sourcing stdin paths so persistent fd0
+		// redirections (e.g. `exec <<'EOF'...; source /dev/stdin`) cannot bypass scanning.
+		return "source-stdin", true
 	}
 	return "", false
 }

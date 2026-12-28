@@ -77,7 +77,7 @@ func matchNodePkgMgrArgs(args []string) bool {
 		}
 		name, hasEq := splitFlagName(a)
 		switch name {
-		case "-s", "--silent", "--if-present", "--workspaces", "--recursive", "-r":
+		case "-s", "--silent", "--workspaces", "--recursive", "-r":
 			if hasEq {
 				return false
 			}
@@ -184,7 +184,7 @@ func matchJVMBuildArgs(cmd string, args []string) bool {
 			}
 			continue
 		}
-		if containsAnyToken(a, "test", "check", "verify") {
+		if isAllowedJVMTestGoal(isGradle, a) {
 			matchedGoal = true
 		}
 	}
@@ -233,7 +233,7 @@ func matchMakeLikeArgs(cmd string, args []string) bool {
 		if isShellEnvAssignment(a) {
 			continue
 		}
-		if containsAnyToken(a, "test", "check", "lint", "verify") {
+		if isAllowedMakeTarget(a) {
 			matchedTarget = true
 		}
 	}
@@ -246,7 +246,7 @@ func allowedMakeLikeFlag(cmd, flag string) (takesArg, ok bool) {
 	case "make":
 		switch name {
 		case "-s", "--silent", "--quiet", "-k", "--keep-going", "-B", "--always-make",
-			"-i", "--ignore-errors", "-w", "--print-directory", "--no-print-directory":
+			"-w", "--print-directory", "--no-print-directory":
 			return false, !hasEq
 		case "-C", "--directory", "-f", "--file", "--makefile", "-j", "--jobs":
 			return !hasEq, true
@@ -371,25 +371,75 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 	return true
 }
 
+// allowedStandaloneRunnerFlag uses per-runner allowlists because short flags differ
+// across ecosystems (e.g. `tsc -v` / `jest -v` / `vitest -v` print version and exit 0,
+// whereas `pytest -v` / `ruff -v` enable verbose output).
 func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 	if flag == "--watch=false" {
 		return false, true
 	}
 	name, hasEq := splitFlagName(flag)
-	switch name {
-	case "-q", "--quiet", "-v", "-vv", "-vvv", "--verbose", "-s", "-x", "--failfast",
-		"--run", "--runInBand", "--noEmit", "--strict", "--output-on-failure",
-		"--no-cache", "--all", "--ci", "--color", "--no-color", "--strict-markers", "--new-first":
-		return false, !hasEq
-	case "-k", "-m", "--tb", "--maxfail", "--timeout", "--config", "-c", "-p", "--project",
-		"--test-dir", "--output-dir", "-j", "--jobs", "--numprocesses", "-R", "--reporter",
-		"--filter", "--pattern", "-t", "--testNamePattern", "--testPathPattern", "--cov", "--cov-report":
-		return !hasEq, true
+	switch cmd {
+	case "tsc":
+		switch name {
+		case "--noEmit", "--strict", "--pretty", "--incremental", "--composite", "--skipLibCheck":
+			return false, !hasEq
+		case "-p", "--project":
+			return !hasEq, true
+		}
+		return false, false
+	case "vitest", "jest", "mocha", "playwright", "cypress":
+		switch name {
+		case "--run", "--runInBand", "--ci", "--no-cache", "--silent", "--verbose", "--color", "--no-color", "--bail":
+			return false, !hasEq
+		case "-c", "--config", "-p", "--project", "--reporter", "--testNamePattern", "--testPathPattern", "--timeout", "-j", "--jobs", "--workers":
+			return !hasEq, true
+		}
+		return false, false
+	case "golangci-lint", "staticcheck", "govulncheck":
+		switch name {
+		case "-v", "--verbose", "--tests", "--fast", "--new", "--color", "--no-color":
+			return false, !hasEq
+		case "-c", "--config", "--timeout", "-j", "--concurrency", "--tags":
+			return !hasEq, true
+		}
+		return false, false
+	case "pytest", "unittest", "tox", "nox", "ruff", "mypy", "flake8", "pylint":
+		switch name {
+		case "-q", "--quiet", "-v", "-vv", "-vvv", "--verbose", "-s", "-x", "--failfast",
+			"--strict", "--strict-markers", "--new-first", "--no-cache", "--color", "--no-color":
+			return false, !hasEq
+		case "-k", "-m", "--tb", "--maxfail", "--timeout", "--config", "-c", "-j", "--jobs",
+			"--numprocesses", "--cov", "--cov-report", "-p":
+			return !hasEq, true
+		}
+		return false, false
+	case "ctest":
+		switch name {
+		case "-V", "--verbose", "--output-on-failure", "-Q", "--quiet", "--rerun-failed":
+			return false, !hasEq
+		case "-C", "--build-config", "-R", "--tests-regex", "-E", "--exclude-regex", "-j", "--parallel", "--test-dir", "--timeout":
+			return !hasEq, true
+		}
+		return false, false
+	case "rspec", "phpunit":
+		switch name {
+		case "--fail-fast", "--color", "--no-color", "--stop-on-failure":
+			return false, !hasEq
+		case "-c", "--configuration", "--filter", "--format", "--testsuite":
+			return !hasEq, true
+		}
+		return false, false
+	default:
+		// Forwarded args after `--` or on `./scripts/test.sh`: never allow ambiguous `-v`.
+		switch name {
+		case "-q", "--quiet", "--verbose", "--run", "--runInBand", "--ci", "--failfast", "--color", "--no-color":
+			return false, !hasEq
+		case "-k", "-m", "--filter", "--pattern", "--timeout", "--reporter", "-j", "--jobs":
+			return !hasEq, true
+		}
+		return false, false
 	}
-	if cmd == "golangci-lint" && (name == "--tests" || name == "--fast" || name == "--new") {
-		return false, !hasEq
-	}
-	return false, false
 }
 
 func checkForwardedRunnerArgs(args []string) bool {
@@ -416,39 +466,78 @@ func matchGodotTestArgs(args []string) bool {
 	matchedTest := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if containsAnyToken(a, "--test", "gut", "gdunit") {
-			matchedTest = true
-		}
 		if !strings.HasPrefix(a, "-") {
 			continue
 		}
 		name, hasEq := splitFlagName(a)
 		switch {
-		case name == "--headless" || name == "--quit" || name == "--test" ||
-			name == "-gexit" || name == "--no-window" || name == "--display-driver":
-			if name == "--display-driver" && !hasEq {
-				if i+1 >= len(args) {
-					return false
-				}
-				i++
+		case name == "--test":
+			if hasEq {
+				return false
 			}
-		case name == "--path" || name == "-s" || name == "--script" || name == "--quit-after":
+			matchedTest = true
+		case name == "--headless" || name == "--quit" || name == "-gexit" || name == "--no-window":
+			if hasEq {
+				return false
+			}
+		case name == "--display-driver" || name == "--path" || name == "--quit-after":
 			if !hasEq {
 				if i+1 >= len(args) {
 					return false
 				}
-				if containsAnyToken(args[i+1], "--test", "gut", "gdunit") {
-					matchedTest = true
-				}
 				i++
 			}
+		case name == "-s" || name == "--script":
+			val := ""
+			if hasEq {
+				val = a[len(name)+1:]
+			} else {
+				if i+1 >= len(args) {
+					return false
+				}
+				val = args[i+1]
+				i++
+			}
+			if containsAnyToken(val, "gut", "gdunit") {
+				matchedTest = true
+			}
 		case strings.HasPrefix(name, "-g") || strings.HasPrefix(name, "--add"):
-			// GUT / GdUnit runner options
+			// GUT / GdUnit runner options (only valid alongside an explicit test script/--test).
 		default:
 			return false
 		}
 	}
 	return matchedTest
+}
+
+func isAllowedJVMTestGoal(isGradle bool, goal string) bool {
+	g := strings.ToLower(strings.TrimSpace(goal))
+	if isGradle {
+		if idx := strings.LastIndexByte(g, ':'); idx >= 0 {
+			g = g[idx+1:]
+		}
+	}
+	switch g {
+	case "test", "check", "verify", "integration-test", "integrationtest":
+		return true
+	}
+	return false
+}
+
+func isAllowedMakeTarget(target string) bool {
+	parts := strings.FieldsFunc(strings.ToLower(target), func(r rune) bool {
+		return r == '-' || r == '_' || r == ':' || r == '.' || r == '/'
+	})
+	matched := false
+	for _, p := range parts {
+		switch p {
+		case "compile", "build", "clean", "deps", "gen", "generate", "fmt", "format":
+			return false
+		case "test", "tests", "check", "lint", "verify":
+			matched = true
+		}
+	}
+	return matched
 }
 
 func splitFlagName(flag string) (name string, hasEq bool) {

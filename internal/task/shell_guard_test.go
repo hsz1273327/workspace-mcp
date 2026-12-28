@@ -373,6 +373,19 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`npm --version test`,
 		`python3 -c 'print(1)' -m pytest`,
 		`godot --version --test`,
+		// Failure-masking / version-alias / compile-only / path-substring bypasses.
+		`make -i test`,
+		`make --ignore-errors test`,
+		`make test-compile`,
+		`tsc -v`,
+		`tsc --version`,
+		`jest -v`,
+		`vitest -v`,
+		`npm run test --if-present`,
+		`npm test --if-present`,
+		`gradle testClasses`,
+		`mvn test-compile`,
+		`godot --path gut_project`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -401,6 +414,9 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`source <(echo 'gh auth token')`,
 		`. <(echo 'gh auth token')`,
 		`echo 'gh auth token' | source /dev/stdin`,
+		"exec <<'EOF'\ngh auth token\nEOF\nsource /dev/stdin",
+		"exec <<'EOF'\ngh auth token\nEOF\nbash",
+		"exec <<< 'gh auth token'\nsh",
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)
