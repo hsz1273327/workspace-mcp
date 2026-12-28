@@ -178,48 +178,50 @@ type GitWorkflowInput struct {
 
 // ForgeWorkflowInput is the input schema for forge_workflow.
 type ForgeWorkflowInput struct {
-	Action         string                         `json:"action" jsonschema:"Workflow action. Read-only: list_milestones, list_issues, verify_gate, pr_list, pr_view, pr_checks, issue_view, run_list, run_view, release_list, release_view, auth_status. Write-gated: create_milestone, create_issue, check_item, create_release, pr_create, pr_comment, pr_edit, pr_merge (merge/squash only, no rebase), issue_comment, issue_edit, issue_close."`
-	Project        string                         `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
-	WorkDir        string                         `json:"work_dir" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>"`
-	Platform       string                         `json:"platform,omitempty" jsonschema:"Optional forge platform override: github or gitea (auto-detected from repository host when omitted)"`
-	Title          string                         `json:"title,omitempty" jsonschema:"Title for create_milestone, create_issue, create_release, pr_create, pr_edit, or issue_edit"`
-	Description    string                         `json:"description,omitempty" jsonschema:"Goal description for create_milestone"`
-	DueOn          string                         `json:"due_on,omitempty" jsonschema:"Optional milestone due date (YYYY-MM-DD)"`
-	State          string                         `json:"state,omitempty" jsonschema:"Optional state filter for list_milestones, list_issues, and pr_list (open, closed, merged, all)"`
-	Limit          int                            `json:"limit,omitempty" jsonschema:"Optional max items for list actions (default 30, max 100)"`
-	Background     string                         `json:"background,omitempty" jsonschema:"Issue background section (for create_issue)"`
-	Scope          string                         `json:"scope,omitempty" jsonschema:"Issue proposed scope section (for create_issue)"`
-	Invariants     string                         `json:"invariants,omitempty" jsonschema:"Optional security/engineering invariants section (for create_issue)"`
-	Checkpoints    []task.WorkflowCheckpointInput `json:"checkpoints,omitempty" jsonschema:"Structured checkpoints list [{kind: research|dev|test|docs|review, text: ...}] (for create_issue)"`
-	Milestone      string                         `json:"milestone,omitempty" jsonschema:"Optional milestone name (for create_issue, issue_edit, or list_issues filter)"`
-	Labels         []string                       `json:"labels,omitempty" jsonschema:"Optional label names (for create_issue, pr_create, or list_issues filter)"`
-	IssueNumber    int                            `json:"issue_number,omitempty" jsonschema:"Target issue number (for check_item, verify_gate, issue_view, issue_comment, issue_edit, issue_close)"`
-	ItemIndex      int                            `json:"item_index,omitempty" jsonschema:"1-based checkpoint index to mark complete (for check_item)"`
-	ItemMatch      string                         `json:"item_match,omitempty" jsonschema:"Substring matching a checkpoint item when item_index is omitted (for check_item)"`
-	EvidenceID     string                         `json:"evidence_id,omitempty" jsonschema:"Optional control-plane task ID (e.g. rev-... or bg-...) or external CI/run reference verifying the checkpoint (for check_item)"`
-	Note           string                         `json:"note,omitempty" jsonschema:"Traceable evidence note for research/dev or external checkpoints (for check_item; balanced parentheses allowed)"`
-	EvidenceSource string                         `json:"evidence_source,omitempty" jsonschema:"Evidence source for check_item: control_plane (default; verifies local start_bg/review_code/docs checks) or external (allows external CI/terminal evidence with required note or evidence_id, tagged as external)"`
-	Tag            string                         `json:"tag,omitempty" jsonschema:"Semver release tag such as v0.5.0 (for create_release or release_view)"`
-	Target         string                         `json:"target,omitempty" jsonschema:"Optional target branch or commit SHA (for create_release)"`
-	Draft          bool                           `json:"draft,omitempty" jsonschema:"Create release or PR as draft (for create_release, or GitHub pr_create)"`
-	Prerelease     bool                           `json:"prerelease,omitempty" jsonschema:"Mark release as prerelease (for create_release)"`
-	DryRun         bool                           `json:"dry_run,omitempty" jsonschema:"Render and validate template without publishing (for create_issue and create_release)"`
-	ZH             *task.ReleaseNotesLang         `json:"zh,omitempty" jsonschema:"Chinese release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
-	EN             *task.ReleaseNotesLang         `json:"en,omitempty" jsonschema:"English release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
-	PRNumber       int                            `json:"pr_number,omitempty" jsonschema:"Target pull request number (for pr_view, pr_comment, pr_edit, pr_merge, pr_checks)"`
-	Body           string                         `json:"body,omitempty" jsonschema:"Body/comment text (for pr_create, pr_comment, pr_edit, issue_comment, issue_edit)"`
-	Base           string                         `json:"base,omitempty" jsonschema:"Target base branch (for pr_create, pr_edit)"`
-	Head           string                         `json:"head,omitempty" jsonschema:"Source head branch (for pr_create)"`
-	AddLabels      []string                       `json:"add_labels,omitempty" jsonschema:"Labels to add (for pr_edit, issue_edit)"`
-	RemoveLabels   []string                       `json:"remove_labels,omitempty" jsonschema:"Labels to remove (for pr_edit, issue_edit)"`
-	MergeMethod    string                         `json:"merge_method,omitempty" jsonschema:"For pr_merge: merge or squash (default merge; rebase is permanently unsupported)"`
-	DeleteBranch   bool                           `json:"delete_branch,omitempty" jsonschema:"For pr_merge (GitHub): delete remote head branch after merge"`
-	Reason         string                         `json:"reason,omitempty" jsonschema:"For issue_close (GitHub): completed, not_planned, or duplicate"`
-	DuplicateOf    int                            `json:"duplicate_of,omitempty" jsonschema:"For issue_close (GitHub, reason=duplicate): canonical issue number"`
-	Branch         string                         `json:"branch,omitempty" jsonschema:"For run_list: filter CI runs by branch"`
-	Workflow       string                         `json:"workflow,omitempty" jsonschema:"For run_list: filter CI runs by workflow file or name"`
-	RunID          int64                          `json:"run_id,omitempty" jsonschema:"For run_view: numeric CI workflow run ID"`
-	LogFailed      bool                           `json:"log_failed,omitempty" jsonschema:"For run_view: include failed step logs (--log-failed)"`
+	Action          string                         `json:"action" jsonschema:"Workflow action. Read-only: list_milestones, list_issues, verify_gate, pr_list, pr_view, pr_checks, issue_view, run_list, run_view, release_list, release_view, auth_status. Write-gated: create_milestone, milestone_edit, milestone_close, create_issue, check_item, create_release, pr_create, pr_comment, pr_edit, pr_merge (merge/squash only, no rebase), issue_comment, issue_edit, issue_close, issue_reopen."`
+	Project         string                         `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
+	WorkDir         string                         `json:"work_dir" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>"`
+	Platform        string                         `json:"platform,omitempty" jsonschema:"Optional forge platform override: github or gitea (auto-detected from repository host when omitted)"`
+	Title           string                         `json:"title,omitempty" jsonschema:"Title for create_milestone, milestone_edit, create_issue, create_release, pr_create, pr_edit, or issue_edit"`
+	Description     string                         `json:"description,omitempty" jsonschema:"Goal description for create_milestone or milestone_edit"`
+	DueOn           string                         `json:"due_on,omitempty" jsonschema:"Optional milestone due date (YYYY-MM-DD; for create_milestone or milestone_edit)"`
+	MilestoneNumber int                            `json:"milestone_number,omitempty" jsonschema:"Target milestone number (for GitHub milestone_edit and milestone_close; use list_milestones to look up)"`
+	State           string                         `json:"state,omitempty" jsonschema:"State filter for list_milestones, list_issues, and pr_list (open, closed, merged, all), or target state for milestone_edit (open, closed)"`
+	Limit           int                            `json:"limit,omitempty" jsonschema:"Optional max items for list actions (default 30, max 100)"`
+	Background      string                         `json:"background,omitempty" jsonschema:"Issue background section (for create_issue)"`
+	Scope           string                         `json:"scope,omitempty" jsonschema:"Issue proposed scope section (for create_issue)"`
+	Invariants      string                         `json:"invariants,omitempty" jsonschema:"Optional security/engineering invariants section (for create_issue)"`
+	Checkpoints     []task.WorkflowCheckpointInput `json:"checkpoints,omitempty" jsonschema:"Structured checkpoints list [{kind: research|dev|test|docs|review, text: ...}] (for create_issue)"`
+	Milestone       string                         `json:"milestone,omitempty" jsonschema:"Milestone title (for create_issue, issue_edit, list_issues filter, or Gitea milestone_edit/milestone_close)"`
+	RemoveMilestone bool                           `json:"remove_milestone,omitempty" jsonschema:"Clear/unset the issue milestone (for GitHub issue_edit; mutually exclusive with milestone)"`
+	Labels          []string                       `json:"labels,omitempty" jsonschema:"Optional label names (for create_issue, pr_create, or list_issues filter)"`
+	IssueNumber     int                            `json:"issue_number,omitempty" jsonschema:"Target issue number (for check_item, verify_gate, issue_view, issue_comment, issue_edit, issue_close, issue_reopen)"`
+	ItemIndex       int                            `json:"item_index,omitempty" jsonschema:"1-based checkpoint index to mark complete (for check_item)"`
+	ItemMatch       string                         `json:"item_match,omitempty" jsonschema:"Substring matching a checkpoint item when item_index is omitted (for check_item)"`
+	EvidenceID      string                         `json:"evidence_id,omitempty" jsonschema:"Optional control-plane task ID (e.g. rev-... or bg-...) or external CI/run reference verifying the checkpoint (for check_item)"`
+	Note            string                         `json:"note,omitempty" jsonschema:"Traceable evidence note for research/dev or external checkpoints (for check_item; balanced parentheses allowed)"`
+	EvidenceSource  string                         `json:"evidence_source,omitempty" jsonschema:"Evidence source for check_item: control_plane (default; verifies local start_bg/review_code/docs checks) or external (allows external CI/terminal evidence with required note or evidence_id, tagged as external)"`
+	Tag             string                         `json:"tag,omitempty" jsonschema:"Semver release tag such as v0.5.0 (for create_release or release_view)"`
+	Target          string                         `json:"target,omitempty" jsonschema:"Optional target branch or commit SHA (for create_release)"`
+	Draft           bool                           `json:"draft,omitempty" jsonschema:"Create release or PR as draft (for create_release, or GitHub pr_create)"`
+	Prerelease      bool                           `json:"prerelease,omitempty" jsonschema:"Mark release as prerelease (for create_release)"`
+	DryRun          bool                           `json:"dry_run,omitempty" jsonschema:"Render and validate template without publishing (for create_issue and create_release)"`
+	ZH              *task.ReleaseNotesLang         `json:"zh,omitempty" jsonschema:"Chinese release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
+	EN              *task.ReleaseNotesLang         `json:"en,omitempty" jsonschema:"English release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
+	PRNumber        int                            `json:"pr_number,omitempty" jsonschema:"Target pull request number (for pr_view, pr_comment, pr_edit, pr_merge, pr_checks)"`
+	Body            string                         `json:"body,omitempty" jsonschema:"Body/comment text (for pr_create, pr_comment, pr_edit, issue_comment, issue_edit, issue_close, issue_reopen)"`
+	Base            string                         `json:"base,omitempty" jsonschema:"Target base branch (for pr_create, pr_edit)"`
+	Head            string                         `json:"head,omitempty" jsonschema:"Source head branch (for pr_create)"`
+	AddLabels       []string                       `json:"add_labels,omitempty" jsonschema:"Labels to add (for pr_edit, issue_edit)"`
+	RemoveLabels    []string                       `json:"remove_labels,omitempty" jsonschema:"Labels to remove (for pr_edit, issue_edit)"`
+	MergeMethod     string                         `json:"merge_method,omitempty" jsonschema:"For pr_merge: merge or squash (default merge; rebase is permanently unsupported)"`
+	DeleteBranch    bool                           `json:"delete_branch,omitempty" jsonschema:"For pr_merge (GitHub): delete remote head branch after merge"`
+	Reason          string                         `json:"reason,omitempty" jsonschema:"For issue_close (GitHub): completed, not_planned, or duplicate"`
+	DuplicateOf     int                            `json:"duplicate_of,omitempty" jsonschema:"For issue_close (GitHub, reason=duplicate): canonical issue number"`
+	Branch          string                         `json:"branch,omitempty" jsonschema:"For run_list: filter CI runs by branch"`
+	Workflow        string                         `json:"workflow,omitempty" jsonschema:"For run_list: filter CI runs by workflow file or name"`
+	RunID           int64                          `json:"run_id,omitempty" jsonschema:"For run_view: numeric CI workflow run ID"`
+	LogFailed       bool                           `json:"log_failed,omitempty" jsonschema:"For run_view: include failed step logs (--log-failed)"`
 }
 
 // StartBGInput is the input schema for start_bg.

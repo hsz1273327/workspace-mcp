@@ -3,15 +3,12 @@ package task
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const (
@@ -57,10 +54,11 @@ type ForgeWorkflowRequest struct {
 	Project  string
 	Platform string // optional: "github" | "gitea" (auto-detected if empty)
 
-	// create_milestone / create_issue / create_release
-	Title       string
-	Description string
-	DueOn       string // YYYY-MM-DD (milestone)
+	// create_milestone / milestone_edit / milestone_close / create_issue / create_release
+	Title           string
+	Description     string
+	DueOn           string // YYYY-MM-DD (milestone)
+	MilestoneNumber int    // milestone_edit / milestone_close (GitHub numeric milestone number)
 
 	// list_milestones / list_issues
 	State string // optional: "open" | "closed" | "all" (default "open")
@@ -92,20 +90,21 @@ type ForgeWorkflowRequest struct {
 	EN         *ReleaseNotesLang
 
 	// PR / Issue / CI Run structured actions
-	PRNumber     int
-	Body         string
-	Base         string
-	Head         string
-	AddLabels    []string
-	RemoveLabels []string
-	MergeMethod  string // "merge" | "squash" (rebase permanently unsupported)
-	DeleteBranch bool
-	Reason       string // issue_close reason: completed | not_planned | duplicate
-	DuplicateOf  int    // issue_close canonical issue number (GitHub, reason=duplicate only)
-	Branch       string // run_list branch filter
-	Workflow     string // run_list workflow filter
-	RunID        int64  // run_view run ID
-	LogFailed    bool   // run_view --log-failed
+	PRNumber        int
+	Body            string
+	Base            string
+	Head            string
+	AddLabels       []string
+	RemoveLabels    []string
+	RemoveMilestone bool   // issue_edit (GitHub): clear/unset milestone
+	MergeMethod     string // "merge" | "squash" (rebase permanently unsupported)
+	DeleteBranch    bool
+	Reason          string // issue_close reason: completed | not_planned | duplicate
+	DuplicateOf     int    // issue_close canonical issue number (GitHub, reason=duplicate only)
+	Branch          string // run_list branch filter
+	Workflow        string // run_list workflow filter
+	RunID           int64  // run_view run ID
+	LogFailed       bool   // run_view --log-failed
 }
 
 // ForgeMilestoneItem is a normalized compact milestone summary returned by list_milestones.
@@ -142,6 +141,7 @@ type ForgeWorkflowResult struct {
 	LogID            string                `json:"log_id,omitempty"`
 	IssueNumber      int                   `json:"issue_number,omitempty"`
 	PRNumber         int                   `json:"pr_number,omitempty"`
+	MilestoneNumber  int                   `json:"milestone_number,omitempty"`
 	VerifiedEvidence string                `json:"verified_evidence,omitempty"`
 	EvidenceSource   string                `json:"evidence_source,omitempty"`
 	Gate             *WorkflowGateResult   `json:"gate,omitempty"`
@@ -218,6 +218,10 @@ func (m *Manager) RunForgeWorkflow(ctx context.Context, req ForgeWorkflowRequest
 		return m.workflowListIssues(ctx, project, resolvedDir, platform, req)
 	case "create_milestone":
 		return m.workflowCreateMilestone(ctx, project, resolvedDir, platform, req)
+	case "milestone_edit":
+		return m.workflowMilestoneEdit(ctx, project, resolvedDir, platform, req)
+	case "milestone_close":
+		return m.workflowMilestoneClose(ctx, project, resolvedDir, platform, req)
 	case "create_issue":
 		return m.workflowCreateIssue(ctx, project, repoRoot, resolvedDir, platform, req)
 	case "check_item":
@@ -248,6 +252,8 @@ func (m *Manager) RunForgeWorkflow(ctx context.Context, req ForgeWorkflowRequest
 		return m.workflowIssueEdit(ctx, project, resolvedDir, platform, req)
 	case "issue_close":
 		return m.workflowIssueClose(ctx, project, resolvedDir, platform, req)
+	case "issue_reopen":
+		return m.workflowIssueReopen(ctx, project, resolvedDir, platform, req)
 	case "run_list":
 		return m.workflowRunList(ctx, project, resolvedDir, platform, req)
 	case "run_view":
@@ -353,66 +359,6 @@ func splitOwnerRepo(project string) (string, string, error) {
 		return "", "", err
 	}
 	return owner, repo, nil
-}
-
-func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
-	title := strings.TrimSpace(req.Title)
-	desc := strings.TrimSpace(req.Description)
-	if title == "" {
-		return nil, errors.New("create_milestone requires non-empty title")
-	}
-	if err := validateSafeSingleLineArg(title, "title"); err != nil {
-		return nil, err
-	}
-	if desc == "" {
-		return nil, errors.New("create_milestone requires non-empty description")
-	}
-	dueOn := strings.TrimSpace(req.DueOn)
-	if dueOn != "" {
-		if _, err := time.Parse("2006-01-02", dueOn); err != nil {
-			return nil, fmt.Errorf("invalid due_on %q (expected YYYY-MM-DD)", dueOn)
-		}
-	}
-
-	var cli string
-	var args []string
-	if platform == ForgePlatformGitHub {
-		owner, repo, err := splitOwnerRepo(project)
-		if err != nil {
-			return nil, err
-		}
-		cli = "gh"
-		//Why: Escape owner and repo path segments so unusual workspace directory names
-		// containing URL metacharacters (?, #, %, &) cannot alter the gh api endpoint path.
-		args = []string{"api", fmt.Sprintf("repos/%s/%s/milestones", url.PathEscape(owner), url.PathEscape(repo)), "-X", "POST", "-f", "title=" + title, "-f", "description=" + desc}
-		if dueOn != "" {
-			args = append(args, "-f", "due_on="+dueOn+"T23:59:59Z")
-		}
-	} else {
-		slug, err := m.forgeRepoSlug(project)
-		if err != nil {
-			return nil, err
-		}
-		cli = "tea"
-		args = []string{"milestones", "create", "--repo", slug, "--title", title, "--description", desc}
-		if dueOn != "" {
-			args = append(args, "--deadline", dueOn)
-		}
-	}
-
-	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
-	if err != nil {
-		return nil, err
-	}
-	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s create_milestone failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
-	}
-	return applySyncLogFields(&ForgeWorkflowResult{
-		Action:    "create_milestone",
-		Platform:  platform,
-		Project:   project,
-		CLIOutput: strings.TrimSpace(res.Output),
-	}, res), nil
 }
 
 func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {

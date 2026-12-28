@@ -119,87 +119,178 @@ func (m *Manager) workflowIssueComment(ctx context.Context, project, resolvedDir
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_comment", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
+func (m *Manager) validateIssueEditBody(ctx context.Context, project, resolvedDir, platform string, issueNumber int, body string) error {
+	if strings.ContainsRune(body, 0) {
+		return errors.New("issue_edit body cannot contain NUL bytes")
+	}
+	//Why: Prevent issue_edit from forging, checking, unchecking, or removing standardized
+	// checkpoints outside the evidence-verified check_item workflow.
+	if hasStrayCheckpointLines(body) {
+		return errors.New("issue_edit body cannot contain checkpoint lines outside the bounded checkpoint section")
+	}
+	existingBody, fetchErr := m.fetchIssueBody(ctx, project, resolvedDir, platform, issueNumber)
+	if fetchErr != nil {
+		return fmt.Errorf("issue_edit failed to inspect existing issue #%d before body update: %w", issueNumber, fetchErr)
+	}
+	oldCPs := ParseIssueCheckpoints(existingBody)
+	newCPs := ParseIssueCheckpoints(body)
+	if !checkpointsEqual(oldCPs, newCPs) {
+		return errors.New("issue_edit cannot add, remove, or modify standardized checkpoints (use check_item with verified evidence instead)")
+	}
+	return nil
+}
+
+func normalizeIssueEditLabels(raw []string, field, platform string) ([]string, error) {
+	var out []string
+	for _, lbl := range raw {
+		l := strings.TrimSpace(lbl)
+		if l == "" {
+			continue
+		}
+		if err := validateSafeSingleLineArg(l, field); err != nil {
+			return nil, err
+		}
+		//Why: tea issues edit accepts comma-separated label lists; reject commas in individual
+		// label names so one value cannot split into unintended extra labels on Gitea.
+		if platform != ForgePlatformGitHub && strings.Contains(l, ",") {
+			return nil, fmt.Errorf("issue_edit %s %q cannot contain ',' on Gitea", field, l)
+		}
+		out = append(out, l)
+	}
+	return out, nil
+}
+
 func (m *Manager) workflowIssueEdit(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.IssueNumber <= 0 {
 		return nil, errors.New("issue_edit requires positive issue_number")
 	}
-	if platform != ForgePlatformGitHub {
-		return nil, errors.New("issue_edit is currently supported on GitHub repositories only")
+	title := strings.TrimSpace(req.Title)
+	if err := validateSafeSingleLineArg(title, "title"); err != nil {
+		return nil, err
+	}
+	ms := strings.TrimSpace(req.Milestone)
+	if ms != "" && req.RemoveMilestone {
+		return nil, errors.New("issue_edit cannot specify both milestone and remove_milestone")
+	}
+	if err := validateSafeSingleLineArg(ms, "milestone"); err != nil {
+		return nil, err
+	}
+	if req.RemoveMilestone && platform != ForgePlatformGitHub {
+		return nil, errors.New("issue_edit remove_milestone is not supported on Gitea repositories")
+	}
+	addLabels, err := normalizeIssueEditLabels(req.AddLabels, "add_label", platform)
+	if err != nil {
+		return nil, err
+	}
+	removeLabels, err := normalizeIssueEditLabels(req.RemoveLabels, "remove_label", platform)
+	if err != nil {
+		return nil, err
+	}
+	body := strings.TrimSpace(req.Body)
+	if body != "" {
+		if err := m.validateIssueEditBody(ctx, project, resolvedDir, platform, req.IssueNumber, body); err != nil {
+			return nil, err
+		}
+	}
+	if title == "" && body == "" && ms == "" && !req.RemoveMilestone && len(addLabels) == 0 && len(removeLabels) == 0 {
+		return nil, errors.New("issue_edit requires at least one field to update (title, body, milestone, remove_milestone, add_labels, or remove_labels)")
+	}
+
+	slug, err := m.forgeRepoSlug(project)
+	if err != nil {
+		return nil, err
+	}
+	num := strconv.Itoa(req.IssueNumber)
+	var cli string
+	var args []string
+	if platform == ForgePlatformGitHub {
+		cli = "gh"
+		args = []string{"issue", "edit", num, "--repo", slug}
+		if title != "" {
+			args = append(args, "--title", title)
+		}
+		if body != "" {
+			args = append(args, "--body", body)
+		}
+		if ms != "" {
+			args = append(args, "--milestone", ms)
+		}
+		if req.RemoveMilestone {
+			args = append(args, "--remove-milestone")
+		}
+		for _, l := range addLabels {
+			args = append(args, "--add-label", l)
+		}
+		for _, l := range removeLabels {
+			args = append(args, "--remove-label", l)
+		}
+	} else {
+		cli = "tea"
+		args = []string{"issues", "edit", num, "--repo", slug}
+		if title != "" {
+			args = append(args, "--title", title)
+		}
+		if body != "" {
+			args = append(args, "--description", body)
+		}
+		if ms != "" {
+			args = append(args, "--milestone", ms)
+		}
+		if len(addLabels) > 0 {
+			args = append(args, "--add-labels", strings.Join(addLabels, ","))
+		}
+		if len(removeLabels) > 0 {
+			args = append(args, "--remove-labels", strings.Join(removeLabels, ","))
+		}
+	}
+	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("%s issue_edit #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
+	}
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_edit", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
+}
+
+func (m *Manager) workflowIssueReopen(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
+	if req.IssueNumber <= 0 {
+		return nil, errors.New("issue_reopen requires positive issue_number")
+	}
+	comment := strings.TrimSpace(req.Body)
+	if strings.ContainsRune(comment, 0) {
+		return nil, errors.New("issue_reopen body cannot contain NUL bytes")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"issue", "edit", strconv.Itoa(req.IssueNumber), "--repo", slug}
-	changed := false
-	if title := strings.TrimSpace(req.Title); title != "" {
-		if err := validateSafeSingleLineArg(title, "title"); err != nil {
-			return nil, err
+	num := strconv.Itoa(req.IssueNumber)
+	var cli string
+	var args []string
+	if platform == ForgePlatformGitHub {
+		cli = "gh"
+		args = []string{"issue", "reopen", num, "--repo", slug}
+		if comment != "" {
+			args = append(args, "--comment", comment)
 		}
-		args = append(args, "--title", title)
-		changed = true
+	} else {
+		//Why: Fail closed instead of silently discarding comment on Gitea because
+		// tea issues reopen does not support a --comment flag.
+		if comment != "" {
+			return nil, errors.New("issue_reopen body comment is not supported on Gitea repositories")
+		}
+		cli = "tea"
+		args = []string{"issues", "reopen", num, "--repo", slug}
 	}
-	if body := strings.TrimSpace(req.Body); body != "" {
-		if strings.ContainsRune(body, 0) {
-			return nil, errors.New("issue_edit body cannot contain NUL bytes")
-		}
-		//Why: Prevent issue_edit from forging, checking, unchecking, or removing standardized
-		// checkpoints outside the evidence-verified check_item workflow.
-		if hasStrayCheckpointLines(body) {
-			return nil, errors.New("issue_edit body cannot contain checkpoint lines outside the bounded checkpoint section")
-		}
-		existingBody, fetchErr := m.fetchIssueBody(ctx, project, resolvedDir, platform, req.IssueNumber)
-		if fetchErr != nil {
-			return nil, fmt.Errorf("issue_edit failed to inspect existing issue #%d before body update: %w", req.IssueNumber, fetchErr)
-		}
-		oldCPs := ParseIssueCheckpoints(existingBody)
-		newCPs := ParseIssueCheckpoints(body)
-		if !checkpointsEqual(oldCPs, newCPs) {
-			return nil, errors.New("issue_edit cannot add, remove, or modify standardized checkpoints (use check_item with verified evidence instead)")
-		}
-		args = append(args, "--body", body)
-		changed = true
-	}
-	if ms := strings.TrimSpace(req.Milestone); ms != "" {
-		if err := validateSafeSingleLineArg(ms, "milestone"); err != nil {
-			return nil, err
-		}
-		args = append(args, "--milestone", ms)
-		changed = true
-	}
-	for _, lbl := range req.AddLabels {
-		l := strings.TrimSpace(lbl)
-		if l == "" {
-			continue
-		}
-		if err := validateSafeSingleLineArg(l, "add_label"); err != nil {
-			return nil, err
-		}
-		args = append(args, "--add-label", l)
-		changed = true
-	}
-	for _, lbl := range req.RemoveLabels {
-		l := strings.TrimSpace(lbl)
-		if l == "" {
-			continue
-		}
-		if err := validateSafeSingleLineArg(l, "remove_label"); err != nil {
-			return nil, err
-		}
-		args = append(args, "--remove-label", l)
-		changed = true
-	}
-	if !changed {
-		return nil, errors.New("issue_edit requires at least one field to update (title, body, milestone, add_labels, or remove_labels)")
-	}
-	res, err := m.execControlCLI(ctx, project, resolvedDir, "gh", args, 0, true, false)
+	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
 	if err != nil {
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("gh issue_edit #%d failed (exit %d): %s", req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, fmt.Errorf("%s issue_reopen #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
 	}
-	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_edit", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_reopen", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
