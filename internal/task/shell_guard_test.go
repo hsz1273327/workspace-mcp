@@ -357,6 +357,22 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`make --question test`,
 		`make --touch test`,
 		`just -n test`,
+		// Non-executing runner flags must fail closed via per-runner option allowlists.
+		`go test -c ./...`,
+		`go test -list . ./...`,
+		`go test -h`,
+		`cargo test --no-run`,
+		`cargo --version test`,
+		`pytest --collect-only`,
+		`pytest --version`,
+		`golangci-lint version`,
+		`golangci-lint --version`,
+		`mvn --version test`,
+		`mvn -DskipTests test`,
+		`gradle -x test test`,
+		`npm --version test`,
+		`python3 -c 'print(1)' -m pytest`,
+		`godot --version --test`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -368,6 +384,11 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`nice -n 5 go test ./...`,
 		`bash -eo pipefail -c 'go test ./...'`,
 		`bash --login -c 'go test ./...'`,
+		`make -j4 -s test`,
+		`golangci-lint run ./internal/task/...`,
+		`cargo test --workspace -- --nocapture`,
+		`python3 -u -m pytest -q`,
+		`godot --headless --path . -s addons/gut/gut_cmdln.gd -gexit`,
 	} {
 		if !isRecognizedTestCommand(goodTest) {
 			t.Fatalf("expected allowlisted test command %q to be accepted", goodTest)

@@ -150,28 +150,17 @@ func inspectSetErrexit(argv []string) (bool, bool) {
 	return enabled, changed
 }
 
-// isDisallowedMakeLikeFlag rejects non-executing modes for make/just/task, including
-// bundled short flags (e.g. `make -rn test`, `make -q test`, `make -t test`, `just -n test`).
-func isDisallowedMakeLikeFlag(cmd, arg string) bool {
-	if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
-		return false
-	}
-	if strings.HasPrefix(arg, "--") {
-		switch arg {
-		case "--dry-run", "--just-print", "--recon", "--question", "--touch", "--version", "--help", "--list", "--summary":
-			return true
-		}
-		return false
-	}
-	short := arg[1:]
-	if cmd == "make" {
-		return strings.ContainsAny(short, "nqtvh")
-	}
-	return strings.ContainsAny(short, "nvVhl")
-}
-
 func isDynAt(dyn []bool, idx int) bool {
 	return idx >= 0 && idx < len(dyn) && dyn[idx]
+}
+
+func hasAnyDynArg(dyn []bool, n int) bool {
+	for i := 0; i < n && i < len(dyn); i++ {
+		if dyn[i] {
+			return true
+		}
+	}
+	return false
 }
 
 func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
@@ -187,119 +176,48 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 		argDyn = dyn[1:]
 	}
 
+	//Why: Shell `-c` handles its own strict option allowlist and recursive script check;
+	// all other runners fail closed on any dynamic argument so runtime expansion cannot
+	// inject `--version`, `--help`, `-n`, `--no-run`, or `--collect-only`.
 	switch cmd {
 	case "bash", "sh", "zsh", "dash", "ksh":
 		if subcmd, ok := extractShellDashCScript(args, argDyn); ok {
 			return isRecognizedTestCommandDepth(subcmd, depth+1)
 		}
 		return false
+	}
+	if hasAnyDynArg(argDyn, len(args)) {
+		return false
+	}
+
+	switch cmd {
 	case "golangci-lint", "staticcheck", "govulncheck",
 		"vitest", "jest", "mocha", "playwright", "cypress", "tsc",
 		"pytest", "tox", "nox", "ruff", "mypy", "flake8", "pylint",
 		"ctest", "rspec", "phpunit":
-		return true
+		return matchStandaloneRunnerArgs(cmd, args)
 	case "go":
-		sub, ok := firstNonFlagArg(args, argDyn)
-		return ok && (sub == "test" || sub == "vet")
+		return matchGoTestArgs(args)
 	case "npm", "pnpm", "yarn", "bun":
-		sub, ok := firstNonFlagArg(args, argDyn)
-		if !ok {
-			return false
-		}
-		switch sub {
-		case "test", "check", "lint", "typecheck", "verify":
-			return true
-		case "run":
-			script, ok := nthNonFlagArg(args, argDyn, 2)
-			return ok && containsAnyToken(script, "test", "check", "lint", "typecheck", "verify")
-		}
-		return false
+		return matchNodePkgMgrArgs(args)
 	case "cargo":
-		for i, a := range args {
-			if isDynAt(argDyn, i) {
-				return false
-			}
-			if strings.HasPrefix(a, "+") || strings.HasPrefix(a, "-") {
-				continue
-			}
-			la := strings.ToLower(a)
-			return la == "test" || la == "check" || la == "clippy" || la == "nextest"
-		}
-		return false
+		return matchCargoArgs(args)
 	case "mvn", "mvnw", "gradle", "gradlew":
-		//Why: Fail closed on any dynamic argument (e.g. `X=--version mvn "$X" test`)
-		// so runtime flag injection cannot exit 0 without executing tests.
-		for i := range args {
-			if isDynAt(argDyn, i) {
-				return false
-			}
-		}
-		for _, a := range args {
-			if strings.HasPrefix(a, "-") {
-				continue
-			}
-			if containsAnyToken(a, "test", "check", "verify") {
-				return true
-			}
-		}
-		return false
+		return matchJVMBuildArgs(cmd, args)
 	case "make", "just", "task":
-		//Why: Fail closed on any dynamic argument (since options like `-n` are valid
-		// after goals, e.g. `make test "$X"`) and reject dry-run/non-executing flags
-		// including bundled short flags (`make -rn test`, `make -q test`, `make -t test`).
-		for i, a := range args {
-			if isDynAt(argDyn, i) || isDisallowedMakeLikeFlag(cmd, a) {
-				return false
-			}
-		}
-		for _, a := range args {
-			if strings.HasPrefix(a, "-") || isShellEnvAssignment(a) {
-				continue
-			}
-			if containsAnyToken(a, "test", "check", "lint", "verify") {
-				return true
-			}
-		}
-		return false
+		return matchMakeLikeArgs(cmd, args)
 	case "mix", "dart", "flutter", "swift", "dotnet":
-		sub, ok := firstNonFlagArg(args, argDyn)
-		return ok && sub == "test"
+		return matchSimpleSubcommandTestArgs(cmd, args)
 	}
 
 	if classifyScriptInterpreter(cmd) == "python" {
-		for i := 0; i < len(args); i++ {
-			if isDynAt(argDyn, i) {
-				return false
-			}
-			if args[i] == "-m" && i+1 < len(args) {
-				if isDynAt(argDyn, i+1) {
-					return false
-				}
-				mod := strings.ToLower(args[i+1])
-				switch mod {
-				case "pytest", "unittest", "tox", "nox", "ruff", "mypy", "flake8", "pylint":
-					return true
-				}
-				return false
-			}
-		}
-		return false
+		return matchPythonTestArgs(args)
 	}
 	if strings.HasPrefix(cmd, "godot") {
-		for i := range args {
-			if isDynAt(argDyn, i) {
-				return false
-			}
-		}
-		for _, a := range args {
-			if containsAnyToken(a, "--test", "gut", "gdunit") {
-				return true
-			}
-		}
-		return false
+		return matchGodotTestArgs(args)
 	}
 	if strings.HasPrefix(cmdRaw, "./") || strings.HasPrefix(cmdRaw, "/") {
-		return containsAnyToken(cmd, "test", "check", "verify")
+		return containsAnyToken(cmd, "test", "check", "verify") && checkForwardedRunnerArgs(args)
 	}
 	return false
 }
@@ -489,29 +407,6 @@ func extractShellDashCScript(args []string, dyn []bool) (string, bool) {
 			return tok, true
 		}
 		return "", false
-	}
-	return "", false
-}
-
-func firstNonFlagArg(args []string, dyn []bool) (string, bool) {
-	return nthNonFlagArg(args, dyn, 1)
-}
-
-func nthNonFlagArg(args []string, dyn []bool, n int) (string, bool) {
-	count := 0
-	for i, a := range args {
-		//Why: Fail closed if any dynamic word appears before or at the classified
-		// subcommand/script position so runtime expansion cannot spoof test targets.
-		if isDynAt(dyn, i) {
-			return "", false
-		}
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
-		count++
-		if count == n {
-			return strings.ToLower(a), true
-		}
 	}
 	return "", false
 }
