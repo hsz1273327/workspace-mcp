@@ -140,14 +140,14 @@ func TestCFJWTVerifierMiddleware(t *testing.T) {
 			return
 		}
 		eBytes := big.NewInt(int64(privKey.E)).Bytes()
-		resp := jwksResponse{
-			Keys: []jwkKey{
+		resp := map[string]any{
+			"keys": []map[string]string{
 				{
-					Kid: kid,
-					Kty: "RSA",
-					Alg: "RS256",
-					N:   base64.RawURLEncoding.EncodeToString(privKey.N.Bytes()),
-					E:   base64.RawURLEncoding.EncodeToString(eBytes),
+					"kid": kid,
+					"kty": "RSA",
+					"alg": "RS256",
+					"n":   base64.RawURLEncoding.EncodeToString(privKey.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString(eBytes),
 				},
 			},
 		}
@@ -281,22 +281,22 @@ func TestOAuthVerifierDiscoveryRS256ES256AndAllowlist(t *testing.T) {
 	})
 	mux.HandleFunc("/oauth/jwks", func(w http.ResponseWriter, _ *http.Request) {
 		eBytes := big.NewInt(int64(rsaKey.E)).Bytes()
-		resp := jwksResponse{
-			Keys: []jwkKey{
+		resp := map[string]any{
+			"keys": []map[string]string{
 				{
-					Kid: rsaKid,
-					Kty: "RSA",
-					Alg: "RS256",
-					N:   base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
-					E:   base64.RawURLEncoding.EncodeToString(eBytes),
+					"kid": rsaKid,
+					"kty": "RSA",
+					"alg": "RS256",
+					"n":   base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString(eBytes),
 				},
 				{
-					Kid: ecKid,
-					Kty: "EC",
-					Alg: "ES256",
-					Crv: "P-256",
-					X:   base64.RawURLEncoding.EncodeToString(ecKey.X.Bytes()),
-					Y:   base64.RawURLEncoding.EncodeToString(ecKey.Y.Bytes()),
+					"kid": ecKid,
+					"kty": "EC",
+					"alg": "ES256",
+					"crv": "P-256",
+					"x":   base64.RawURLEncoding.EncodeToString(ecKey.X.Bytes()),
+					"y":   base64.RawURLEncoding.EncodeToString(ecKey.Y.Bytes()),
 				},
 			},
 		}

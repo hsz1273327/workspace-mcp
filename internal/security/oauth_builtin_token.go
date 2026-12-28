@@ -2,7 +2,6 @@ package security
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -17,6 +16,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
 )
 
 // TokenHandler handles POST /oauth/token for grant_type=authorization_code and grant_type=refresh_token.
@@ -308,7 +310,12 @@ func (s *BuiltinOAuthServer) signAccessToken(clientID, scope string, now time.Ti
 	if err != nil {
 		return "", err
 	}
-	hdrJSON, err := json.Marshal(builtinJWTHeader{Alg: "HS256", Typ: "JWT"})
+	//Why: Use go-jose/v4 HS256 signer with explicit typ="JWT" header instead
+	// of hand-assembled base64url segments and raw HMAC signing.
+	signer, err := jose.NewSigner(
+		jose.SigningKey{Algorithm: jose.HS256, Key: s.signingSecret},
+		(&jose.SignerOptions{}).WithType("JWT"),
+	)
 	if err != nil {
 		return "", err
 	}
@@ -323,15 +330,7 @@ func (s *BuiltinOAuthServer) signAccessToken(clientID, scope string, now time.Ti
 		Exp:      now.Add(s.accessTokenTTL).Unix(),
 		Jti:      jti,
 	}
-	clmJSON, err := json.Marshal(claims)
-	if err != nil {
-		return "", err
-	}
-	signingInput := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(clmJSON)
-	mac := hmac.New(sha256.New, s.signingSecret)
-	mac.Write([]byte(signingInput))
-	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return signingInput + "." + sig, nil
+	return jwt.Signed(signer).Claims(claims).Serialize()
 }
 
 // VerifyToken validates an HS256 JWT access token minted by this BuiltinOAuthServer.
@@ -351,40 +350,23 @@ func (s *BuiltinOAuthServer) VerifyTokenWithClientID(_ context.Context, rawToken
 }
 
 func (s *BuiltinOAuthServer) verifyAndParseToken(rawToken string) (*builtinJWTClaims, error) {
-	parts := strings.Split(rawToken, ".")
-	if len(parts) != 3 {
-		return nil, errors.New("malformed jwt")
-	}
-	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	//Why: Enforce a strict single-algorithm HS256 allowlist via go-jose/v4
+	// ParseSigned so alg:none, RS256/ES256 confusion, and malformed compact
+	// JWS inputs fail closed before signature verification.
+	tok, err := jwt.ParseSigned(rawToken, []jose.SignatureAlgorithm{jose.HS256})
 	if err != nil {
-		return nil, fmt.Errorf("decode header: %w", err)
+		return nil, fmt.Errorf("parse jwt: %w", err)
 	}
-	var hdr builtinJWTHeader
-	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
-		return nil, fmt.Errorf("unmarshal header: %w", err)
+	if len(tok.Headers) != 1 {
+		return nil, errors.New("malformed jwt headers")
 	}
-	if hdr.Alg != "HS256" {
-		return nil, fmt.Errorf("unsupported jwt alg %q", hdr.Alg)
+	if _, hasCrit := tok.Headers[0].ExtraHeaders["crit"]; hasCrit {
+		return nil, errors.New("unsupported jwt crit header")
 	}
 
-	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return nil, fmt.Errorf("decode signature: %w", err)
-	}
-	signingInput := parts[0] + "." + parts[1]
-	mac := hmac.New(sha256.New, s.signingSecret)
-	mac.Write([]byte(signingInput))
-	if !hmac.Equal(sigBytes, mac.Sum(nil)) {
-		return nil, errors.New("invalid jwt signature")
-	}
-
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, fmt.Errorf("decode payload: %w", err)
-	}
 	var claims builtinJWTClaims
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return nil, fmt.Errorf("unmarshal claims: %w", err)
+	if err := tok.Claims(s.signingSecret, &claims); err != nil {
+		return nil, fmt.Errorf("invalid jwt signature: %w", err)
 	}
 	if strings.TrimRight(claims.Iss, "/") != s.publicURL {
 		return nil, fmt.Errorf("jwt issuer mismatch: got %q", claims.Iss)
