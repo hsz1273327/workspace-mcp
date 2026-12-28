@@ -767,3 +767,19 @@ func TestRev646Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestRev658Regressions(t *testing.T) {
+	for _, bad := range []string{
+		`godot --headless --path . -s addons/gut/GUT_CMDLN.GD -gexit`,
+		`godot --headless --path . -s Addons/Gut/gut_cmdln.gd -gexit`,
+		`godot --headless --path . -s addons/gdunit4/bin/gdunitcmdtool.gd -gexit`,
+		`godot --test`,
+		`godot --headless --path . --quit --test`,
+		`make internal/task/forge_workflow_test.go`,
+		`make foo_test.go`,
+	} {
+		if isRecognizedTestCommand(bad) {
+			t.Fatalf("expected %q to be rejected by isRecognizedTestCommand", bad)
+		}
+	}
+}

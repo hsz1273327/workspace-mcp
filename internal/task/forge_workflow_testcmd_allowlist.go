@@ -456,11 +456,6 @@ func matchGodotTestArgs(args []string) bool {
 		}
 		name, hasEq := splitFlagName(a)
 		switch name {
-		case "--test":
-			if hasEq {
-				return false
-			}
-			matchedTest = true
 		case "--headless", "--quit", "-gexit", "--no-window":
 			if hasEq {
 				return false
@@ -522,8 +517,13 @@ func isAllowedJVMTestGoal(isGradle bool, goal string) bool {
 }
 
 func isAllowedMakeTarget(target string) bool {
+	//Why: Reject path-like or file-extension targets (e.g. `make internal/task/foo_test.go`)
+	// because GNU Make treats existing files without recipes as up-to-date and exits 0.
+	if strings.ContainsAny(target, "/.~") {
+		return false
+	}
 	parts := strings.FieldsFunc(strings.ToLower(target), func(r rune) bool {
-		return r == '-' || r == '_' || r == ':' || r == '.' || r == '/'
+		return r == '-' || r == '_' || r == ':'
 	})
 	matched := false
 	for _, p := range parts {
@@ -540,12 +540,13 @@ func isAllowedMakeTarget(target string) bool {
 // isAllowedGodotTestScript restricts Godot `-s`/`--script` test evidence to known
 // GUT or GdUnit runner entrypoints instead of arbitrary substring matches like `notgut.gd`.
 func isAllowedGodotTestScript(val string) bool {
-	switch strings.ToLower(path.Clean(val)) {
+	//Why: Compare case-sensitively against exact canonical GUT/GdUnit paths so
+	// case variants (e.g. `addons/gut/GUT_CMDLN.GD`) cannot resolve to a distinct
+	// file on case-sensitive Linux filesystems.
+	switch path.Clean(val) {
 	case "addons/gut/gut_cmdln.gd",
-		"addons/gdunit3/bin/gdunitcmdtool.gd",
-		"addons/gdunit4/bin/gdunitcmdtool.gd",
-		"addons/gdunit3/gdunit3_console.gd",
-		"addons/gdunit4/gdunit4_console.gd":
+		"addons/gdUnit3/bin/GdUnitCmdTool.gd",
+		"addons/gdUnit4/bin/GdUnitCmdTool.gd":
 		return true
 	}
 	return false
