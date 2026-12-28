@@ -372,21 +372,19 @@ func parseEnvWrapperFlag(tok string) (inlineSplit string, expectSplitNext, expec
 		return strings.TrimPrefix(tok, "--split-string="), false, false, false
 	}
 	if strings.HasPrefix(tok, "--") {
-		if strings.Contains(tok, "=") {
-			return "", false, false, false
-		}
-		switch tok {
-		case "--unset", "--chdir", "--argv0":
-			return "", false, true, false
-		//Why: GNU env `--block-signal`, `--default-signal`, and `--ignore-signal`
-		// take OPTIONAL arguments via `=` only (already handled above); bare forms
-		// do NOT consume the next token, so `env --block-signal gh ...` runs `gh`.
-		case "--ignore-environment", "--null", "--debug", "--list-signal-handling",
-			"--block-signal", "--default-signal", "--ignore-signal", "--help", "--version":
+		name, hasEq := splitFlagName(tok)
+		//Why: Minimal fail-closed allowlist for `env` long options; exotic GNU flags
+		// (e.g. `--block-signal`, `--argv0`, unknown `--*=*`) fail closed instead of
+		// chasing GNU coreutils optional-argument semantics.
+		switch name {
+		case "--unset", "--chdir":
+			return "", false, !hasEq, false
+		case "--ignore-environment":
+			if hasEq {
+				return "", false, false, true
+			}
 			return "", false, false, false
 		default:
-			//Why: Fail closed on unknown `--` options for `env` so an omitted
-			// argument-taking long flag cannot misalign the wrapped command word.
 			return "", false, false, true
 		}
 	}
@@ -400,12 +398,12 @@ func parseEnvWrapperFlag(tok string) (inlineSplit string, expectSplitNext, expec
 				return "", true, false, false
 			}
 			return tok[i+1:], false, false, false
-		case 'u', 'C', 'a':
+		case 'u', 'C':
 			if i == len(tok)-1 {
 				return "", false, true, false
 			}
 			return "", false, false, false
-		case 'i', '0', 'v':
+		case 'i':
 			continue
 		default:
 			return "", false, false, true
@@ -414,23 +412,19 @@ func parseEnvWrapperFlag(tok string) (inlineSplit string, expectSplitNext, expec
 	return "", false, false, false
 }
 
-// parseWrapperFlag parses wrapper options getopt-style so clustered short options
-// (e.g. `sudo -iu root`, `timeout -vk 5s 30s`, `xargs -rP 2`) consume their option
-// argument accurately instead of mistaking the argument for the wrapped command.
+// parseWrapperFlag parses wrapper options getopt-style against a minimal
+// everyday allowlist and fails closed on any unrecognized short or long flag
+// (including unknown `--flag=val`) so rare GNU/POSIX options can never misalign
+// the wrapped command word.
 func parseWrapperFlag(wrapper, opt string) (takesNextArg, unknownCluster bool) {
 	if strings.HasPrefix(opt, "--") {
-		if strings.Contains(opt, "=") {
+		name, hasEq := splitFlagName(opt)
+		if wrapperLongOptionTakesArg(wrapper, name) {
+			return !hasEq, false
+		}
+		if !hasEq && wrapperLongOptionIsBool(wrapper, name) {
 			return false, false
 		}
-		if wrapperLongOptionTakesArg(wrapper, opt) {
-			return true, false
-		}
-		if wrapperLongOptionIsBool(wrapper, opt) {
-			return false, false
-		}
-		//Why: Fail closed on any unrecognized `--` option for ALL wrappers so
-		// omitted long flags (e.g. `xargs --process-slot-var P`, `xvfb-run --server-num 99`)
-		// cannot misalign the wrapped command word.
 		return false, true
 	}
 	if !strings.HasPrefix(opt, "-") || len(opt) < 2 {
@@ -442,20 +436,11 @@ func parseWrapperFlag(wrapper, opt string) (takesNextArg, unknownCluster bool) {
 	for j := 1; j < len(opt); j++ {
 		ch := opt[j]
 		if wrapperShortOptionTakesArg(wrapper, ch) {
-			//Why: In getopt short-option clusters, a value-taking flag consumes
-			// the remainder of the token when attached (e.g. `-vk5s`), or the
-			// next argv token when at the end of the cluster (e.g. `-vk 5s`).
 			return j == len(opt)-1, false
-		}
-		if wrapper == "xargs" && (ch == 'e' || ch == 'i' || ch == 'l') {
-			//Why: GNU xargs `-e`/`-i`/`-l` take optional ATTACHED arguments only;
-			// they consume any trailing chars in the same token and never the next token.
-			return false, false
 		}
 		if wrapperShortOptionIsBool(wrapper, ch) {
 			continue
 		}
-		//Why: Fail closed on any unrecognized short option across all wrappers.
 		return false, true
 	}
 	return false, false
@@ -464,29 +449,15 @@ func parseWrapperFlag(wrapper, opt string) (takesNextArg, unknownCluster bool) {
 func wrapperLongOptionTakesArg(wrapper, opt string) bool {
 	switch wrapper {
 	case "sudo":
-		switch opt {
-		case "--user", "--group", "--close-from", "--host", "--prompt",
-			"--role", "--type", "--other-user", "--command-timeout",
-			"--chdir", "--chroot":
-			return true
-		}
+		return opt == "--user"
 	case "timeout":
 		return opt == "--kill-after" || opt == "--signal"
 	case "nice":
 		return opt == "--adjustment"
-	case "time":
-		return opt == "--format" || opt == "--output"
 	case "xvfb-run":
-		switch opt {
-		case "--server-num", "--error-file", "--auth-file", "--server-args", "--wait":
-			return true
-		}
+		return opt == "--server-num" || opt == "--server-args"
 	case "xargs":
-		switch opt {
-		case "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars",
-			"--process-slot-var":
-			return true
-		}
+		return opt == "--max-args" || opt == "--max-procs"
 	}
 	return false
 }
@@ -495,34 +466,17 @@ func wrapperLongOptionIsBool(wrapper, opt string) bool {
 	switch wrapper {
 	case "sudo":
 		switch opt {
-		case "--askpass", "--background", "--bell", "--edit", "--help", "--list",
-			"--login", "--non-interactive", "--preserve-env", "--remove-timestamp",
-			"--reset-timestamp", "--set-home", "--shell", "--stdin", "--validate", "--version":
+		case "--login", "--non-interactive", "--preserve-env", "--set-home":
 			return true
 		}
 	case "timeout":
-		switch opt {
-		case "--foreground", "--preserve-status", "--verbose", "--help", "--version":
-			return true
-		}
-	case "nice", "nohup":
-		return opt == "--help" || opt == "--version"
+		return opt == "--foreground" || opt == "--preserve-status" || opt == "--verbose"
 	case "time":
-		switch opt {
-		case "--append", "--portability", "--quiet", "--verbose", "--version", "--help":
-			return true
-		}
+		return opt == "--portability"
 	case "xvfb-run":
-		switch opt {
-		case "--auto-servernum", "--listen-tcp", "--help":
-			return true
-		}
+		return opt == "--auto-servernum"
 	case "xargs":
-		switch opt {
-		case "--null", "--exit", "--interactive", "--no-run-if-empty", "--open-tty",
-			"--show-limits", "--verbose", "--help", "--version":
-			return true
-		}
+		return opt == "--null" || opt == "--no-run-if-empty" || opt == "--verbose"
 	}
 	return false
 }
@@ -530,28 +484,17 @@ func wrapperLongOptionIsBool(wrapper, opt string) bool {
 func wrapperShortOptionTakesArg(wrapper string, ch byte) bool {
 	switch wrapper {
 	case "sudo":
-		switch ch {
-		case 'u', 'g', 'C', 'h', 'p', 'r', 't', 'U', 'T', 'D', 'R':
-			return true
-		}
+		return ch == 'u'
 	case "exec":
 		return ch == 'a'
 	case "timeout":
 		return ch == 'k' || ch == 's'
 	case "nice":
 		return ch == 'n'
-	case "time":
-		return ch == 'f' || ch == 'o'
 	case "xvfb-run":
-		switch ch {
-		case 'n', 'e', 'f', 's', 'w':
-			return true
-		}
+		return ch == 'n' || ch == 's'
 	case "xargs":
-		switch ch {
-		case 'a', 'd', 'E', 'I', 'L', 'n', 'P', 's':
-			return true
-		}
+		return ch == 'n' || ch == 'P' || ch == 'I' || ch == 'L'
 	}
 	return false
 }
@@ -559,10 +502,7 @@ func wrapperShortOptionTakesArg(wrapper string, ch byte) bool {
 func wrapperShortOptionIsBool(wrapper string, ch byte) bool {
 	switch wrapper {
 	case "sudo":
-		switch ch {
-		case 'A', 'B', 'E', 'H', 'K', 'N', 'P', 'S', 'V', 'b', 'e', 'i', 'k', 'l', 'n', 's', 'v':
-			return true
-		}
+		return ch == 'E' || ch == 'H' || ch == 'i' || ch == 'n'
 	case "command":
 		return ch == 'p' || ch == 'v' || ch == 'V'
 	case "exec":
@@ -570,14 +510,11 @@ func wrapperShortOptionIsBool(wrapper string, ch byte) bool {
 	case "timeout":
 		return ch == 'v'
 	case "time":
-		return ch == 'a' || ch == 'p' || ch == 'q' || ch == 'v' || ch == 'V'
+		return ch == 'p'
 	case "xvfb-run":
-		return ch == 'a' || ch == 'l' || ch == 'h'
+		return ch == 'a'
 	case "xargs":
-		switch ch {
-		case '0', 'o', 'p', 'r', 't', 'x':
-			return true
-		}
+		return ch == '0' || ch == 'r' || ch == 't'
 	}
 	return false
 }

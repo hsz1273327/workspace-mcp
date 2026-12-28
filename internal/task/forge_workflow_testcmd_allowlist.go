@@ -4,31 +4,15 @@ import (
 	"strings"
 )
 
-// Why: Strict per-runner option allowlists replace blocklist dry-run/help/version
-// matching so non-executing flags (e.g. `make -rn/-q/-t`, `go test -c/-list`,
-// `cargo test --no-run`, `pytest --collect-only`, `mvn --version`, `env --help`)
-// fail closed by default instead of chasing an endless blocklist.
+// Why: Minimal per-runner option allowlists fail closed by default instead of
+// chasing tool-specific config overrides, directory redirections, or optional-arg
+// flags. Multi-directory repos can use `cd sub && <test-cmd>` directly.
 
 func matchGoTestArgs(args []string) bool {
-	i := 0
-	//Why: Accept Go's leading `-C <dir>` / `-C=<dir>` before `test`/`vet` (Go 1.20+).
-	for i < len(args) && strings.HasPrefix(args[i], "-") {
-		name, hasEq := splitFlagName(args[i])
-		if name != "-C" {
-			return false
-		}
-		if !hasEq {
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return false
-			}
-			i++
-		}
-		i++
-	}
-	if i >= len(args) || (args[i] != "test" && args[i] != "vet") {
+	if len(args) == 0 || (args[0] != "test" && args[0] != "vet") {
 		return false
 	}
-	for i = i + 1; i < len(args); i++ {
+	for i := 1; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
 			break
@@ -45,9 +29,7 @@ func matchGoTestArgs(args []string) bool {
 		if hasEq {
 			val = a[len(name)+1:]
 		} else if takesArg {
-			//Why: Reject `-`-prefixed values for option arguments (except `-gcflags`/`-ldflags`
-			// which legitimately accept flag strings like `"-s -w"`) so missing values cannot swallow flags.
-			if i+1 >= len(args) || (strings.HasPrefix(args[i+1], "-") && name != "-gcflags" && name != "-ldflags") {
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 				return false
 			}
 			val = args[i+1]
@@ -63,44 +45,33 @@ func matchGoTestArgs(args []string) bool {
 func allowedGoTestFlag(flag string) (takesArg, ok bool) {
 	name, hasEq := splitFlagName(flag)
 	switch name {
-	case "-v", "-race", "-short", "-failfast", "-json", "-cover", "-fullpath", "-benchmem", "-x", "-work":
+	case "-v", "-race", "-short", "-failfast", "-json", "-cover":
 		return false, !hasEq
 	//Why: Exclude test-name filtering flags (`-run`, `-skip`, `-fuzz`, `-fuzztime`)
-	// from `[test]` evidence recognition because a non-matching filter like
-	// `go test -run NoSuchTest ./...` exits 0 with zero tests executed.
-	case "-count", "-timeout", "-parallel", "-p", "-tags", "-mod",
-		"-coverprofile", "-covermode", "-coverpkg", "-bench", "-benchtime",
-		"-vet", "-gcflags", "-ldflags", "-cpu", "-C":
+	// because non-matching filters exit 0 with zero tests executed.
+	case "-count", "-timeout", "-parallel", "-p", "-tags", "-mod":
 		return !hasEq, true
 	}
 	return false, false
 }
 
-func allowedNodePkgMgrFlag(flag string) (takesArg, ok bool) {
+func allowedNodePkgMgrFlag(flag string) bool {
 	name, hasEq := splitFlagName(flag)
+	if hasEq {
+		return false
+	}
 	switch name {
 	case "-s", "--silent", "--workspaces", "--recursive", "-r":
-		return false, !hasEq
-	case "-w", "--workspace", "--prefix", "--cwd", "--dir", "-C":
-		return !hasEq, true
+		return true
 	}
-	return false, false
+	return false
 }
 
 func matchNodePkgMgrArgs(args []string) bool {
 	i := 0
-	//Why: Consume allowlisted global options before the subcommand (`npm --silent test`,
-	// `npm --prefix sub test`, `pnpm -C sub test`) while rejecting non-executing global flags.
 	for i < len(args) && strings.HasPrefix(args[i], "-") {
-		takesArg, ok := allowedNodePkgMgrFlag(args[i])
-		if !ok {
+		if !allowedNodePkgMgrFlag(args[i]) {
 			return false
-		}
-		if takesArg {
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return false
-			}
-			i++
 		}
 		i++
 	}
@@ -130,29 +101,23 @@ func matchNodePkgMgrArgs(args []string) bool {
 		if !strings.HasPrefix(a, "-") {
 			continue
 		}
-		takesArg, ok := allowedNodePkgMgrFlag(a)
-		if !ok {
+		if !allowedNodePkgMgrFlag(a) {
 			return false
-		}
-		if takesArg {
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return false
-			}
-			i++
 		}
 	}
 	return true
 }
 
-func allowedCargoGlobalFlag(flag string) (takesArg, ok bool) {
+func allowedCargoGlobalFlag(flag string) bool {
 	name, hasEq := splitFlagName(flag)
+	if hasEq {
+		return false
+	}
 	switch name {
 	case "-q", "--quiet", "-v", "-vv", "--verbose", "--locked", "--frozen", "--offline":
-		return false, !hasEq
-	case "--color", "-C":
-		return !hasEq, true
+		return true
 	}
-	return false, false
+	return false
 }
 
 func matchCargoArgs(args []string) bool {
@@ -160,19 +125,9 @@ func matchCargoArgs(args []string) bool {
 	if i < len(args) && strings.HasPrefix(args[i], "+") && len(args[i]) > 1 {
 		i++
 	}
-	//Why: Consume allowlisted global Cargo options before the subcommand
-	// (`cargo --locked test`, `cargo --offline check`, `cargo -q test`) while
-	// rejecting `--version`, `--list`, and `--help`.
 	for i < len(args) && strings.HasPrefix(args[i], "-") {
-		takesArg, ok := allowedCargoGlobalFlag(args[i])
-		if !ok {
+		if !allowedCargoGlobalFlag(args[i]) {
 			return false
-		}
-		if takesArg {
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return false
-			}
-			i++
 		}
 		i++
 	}
@@ -217,44 +172,7 @@ func matchCargoArgs(args []string) bool {
 			if hasEq {
 				return false
 			}
-		case "-p", "--package", "-F", "--features", "--target", "--manifest-path",
-			"-j", "--jobs", "--test", "--bin", "--profile", "--color":
-			val := ""
-			if hasEq {
-				val = a[len(name)+1:]
-			} else {
-				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-					return false
-				}
-				val = args[i+1]
-				i++
-			}
-			if name == "--manifest-path" && isForbiddenConfigPathArg(val) {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return !needNextestRun
-}
-
-func checkCargoHarnessArgs(args []string) bool {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if !strings.HasPrefix(a, "-") {
-			//Why: Reject positional libtest filters after `--` (e.g. `cargo test -- DoesNotExist`)
-			// because non-matching filters exit 0 with zero tests executed.
-			return false
-		}
-		name, hasEq := splitFlagName(a)
-		switch name {
-		//Why: Exclude `--exact` and `--ignored` because they can exit 0 with zero tests executed.
-		case "--nocapture", "--include-ignored", "--show-output", "--quiet", "-q":
-			if hasEq {
-				return false
-			}
-		case "--test-threads", "--color", "--format":
+		case "-p", "--package", "-F", "--features", "--target", "-j", "--jobs", "--profile":
 			if !hasEq {
 				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 					return false
@@ -265,32 +183,35 @@ func checkCargoHarnessArgs(args []string) bool {
 			return false
 		}
 	}
+	return !needNextestRun
+}
+
+func checkCargoHarnessArgs(args []string) bool {
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			//Why: Reject positional libtest filters after `--` (e.g. `cargo test -- DoesNotExist`).
+			return false
+		}
+		name, hasEq := splitFlagName(a)
+		if hasEq {
+			return false
+		}
+		//Why: Exclude `--exact` and `--ignored` because they can exit 0 with zero tests executed.
+		switch name {
+		case "--nocapture", "--include-ignored", "--show-output", "--quiet", "-q":
+		default:
+			return false
+		}
+	}
 	return true
 }
 
 func matchJVMBuildArgs(cmd string, args []string) bool {
 	isGradle := cmd == "gradle" || cmd == "gradlew"
 	matchedGoal := false
-	for i := 0; i < len(args); i++ {
-		a := args[i]
+	for _, a := range args {
 		if strings.HasPrefix(a, "-") {
-			takesArg, ok := allowedJVMFlag(isGradle, a)
-			if !ok {
-				return false
-			}
-			name, hasEq := splitFlagName(a)
-			val := ""
-			if hasEq {
-				val = a[len(name)+1:]
-			}
-			if takesArg {
-				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-					return false
-				}
-				val = args[i+1]
-				i++
-			}
-			if !isGradle && (name == "-f" || name == "--file") && isForbiddenConfigPathArg(val) {
+			if !allowedJVMFlag(isGradle, a) {
 				return false
 			}
 			continue
@@ -302,76 +223,32 @@ func matchJVMBuildArgs(cmd string, args []string) bool {
 	return matchedGoal
 }
 
-func allowedJVMFlag(isGradle bool, flag string) (takesArg, ok bool) {
+func allowedJVMFlag(isGradle bool, flag string) bool {
 	name, hasEq := splitFlagName(flag)
+	if hasEq {
+		return false
+	}
 	if isGradle {
 		switch name {
 		case "--no-daemon", "--info", "--debug", "--stacktrace", "--rerun-tasks",
-			"--continue", "--offline", "-q", "--quiet", "-i", "-s":
-			return false, !hasEq
-		case "-p", "--project-dir", "--max-workers":
-			return !hasEq, true
+			"--continue", "--offline", "-q", "--quiet":
+			return true
 		}
-		return false, false
+		return false
 	}
 	switch name {
 	case "-B", "--batch-mode", "-q", "--quiet", "-e", "--errors", "-X", "--debug",
-		"-o", "--offline", "-U", "--update-snapshots", "-am", "--also-make", "-amd", "--also-make-dependents":
-		return false, !hasEq
-	case "-pl", "--projects", "-P", "--activate-profiles", "-f", "--file", "-T", "--threads":
-		return !hasEq, true
+		"-o", "--offline", "-U", "--update-snapshots":
+		return true
 	}
-	return false, false
+	return false
 }
 
 func matchMakeLikeArgs(cmd string, args []string) bool {
 	matchedTarget := false
-	for i := 0; i < len(args); i++ {
-		a := args[i]
+	for _, a := range args {
 		if strings.HasPrefix(a, "-") {
-			if cmd == "make" {
-				//Why: GNU make `-j`/`--jobs` takes an OPTIONAL numeric argument, so
-				// `make -j -n test` leaves `-n` as dry-run. Never consume a following
-				// `-`-prefixed flag; only consume an explicit positive integer value.
-				if strings.HasPrefix(a, "-j") && len(a) > 2 {
-					if !isAllASCII(a[2:], isASCIIDigit) {
-						return false
-					}
-					continue
-				}
-				if strings.HasPrefix(a, "--jobs=") {
-					if !isAllASCII(a[len("--jobs="):], isASCIIDigit) {
-						return false
-					}
-					continue
-				}
-				if a == "-j" || a == "--jobs" {
-					if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && isAllASCII(args[i+1], isASCIIDigit) {
-						i++
-					}
-					continue
-				}
-			}
-			takesArg, ok := allowedMakeLikeFlag(cmd, a)
-			if !ok {
-				return false
-			}
-			name, hasEq := splitFlagName(a)
-			val := ""
-			if hasEq {
-				val = a[len(name)+1:]
-			}
-			if takesArg {
-				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-					return false
-				}
-				val = args[i+1]
-				i++
-			}
-			//Why: Reject stdin/fd-alias makefile/justfile/taskfile operands (`-f -`,
-			// `-f /dev/stdin`, `--makefile=/dev/fd/3`) so inline fake targets cannot
-			// be fed to make/just/task.
-			if isMakeLikeConfigFlag(cmd, name) && isForbiddenConfigPathArg(val) {
+			if !allowedMakeLikeFlag(cmd, a) {
 				return false
 			}
 			continue
@@ -392,33 +269,32 @@ func matchMakeLikeArgs(cmd string, args []string) bool {
 	return matchedTarget
 }
 
-func allowedMakeLikeFlag(cmd, flag string) (takesArg, ok bool) {
+func allowedMakeLikeFlag(cmd, flag string) bool {
 	name, hasEq := splitFlagName(flag)
+	if hasEq {
+		return false
+	}
+	//Why: Boolean-only flags for make/just/task; omit `-f`/`--makefile`, `-C`/`--directory`,
+	// and optional-arg `-j`/`--jobs` to eliminate config-file and flag-arity bypasses.
 	switch cmd {
 	case "make":
 		switch name {
 		case "-s", "--silent", "--quiet", "-k", "--keep-going", "-B", "--always-make",
 			"-w", "--print-directory", "--no-print-directory":
-			return false, !hasEq
-		case "-C", "--directory", "-f", "--file", "--makefile":
-			return !hasEq, true
+			return true
 		}
 	case "just":
 		switch name {
-		case "-q", "--quiet", "--verbose", "--unsorted":
-			return false, !hasEq
-		case "-f", "--justfile", "-d", "--working-directory":
-			return !hasEq, true
+		case "-q", "--quiet", "--verbose":
+			return true
 		}
 	case "task":
 		switch name {
-		case "-s", "--silent", "-f", "--force", "-p", "--parallel", "--yes":
-			return false, !hasEq
-		case "-t", "--taskfile", "-d", "--dir", "-C", "--concurrency":
-			return !hasEq, true
+		case "-s", "--silent", "-p", "--parallel", "--yes":
+			return true
 		}
 	}
-	return false, false
+	return false
 }
 
 func matchSimpleSubcommandTestArgs(cmd string, args []string) bool {
@@ -431,28 +307,13 @@ func matchSimpleSubcommandTestArgs(cmd string, args []string) bool {
 			continue
 		}
 		name, hasEq := splitFlagName(a)
+		if hasEq {
+			return false
+		}
 		switch name {
 		case "-v", "--verbose", "-q", "--quiet", "--no-build", "--no-restore", "--parallel", "--coverage":
-			if hasEq {
-				return false
-			}
-		//Why: Exclude `--filter`/`--name` selection flags because non-matching filters exit 0 with zero tests executed.
-		case "--configuration", "-c", "--verbosity", "--reporter", "-r", "--concurrency", "-j":
-			val := ""
-			if hasEq {
-				val = a[len(name)+1:]
-			} else {
-				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-					return false
-				}
-				val = args[i+1]
-				i++
-			}
-			if (name == "--configuration" || name == "-c") && isForbiddenConfigPathArg(val) {
-				return false
-			}
 		default:
-			if cmd == "mix" && name == "--trace" && !hasEq {
+			if cmd == "mix" && name == "--trace" {
 				continue
 			}
 			return false
@@ -510,9 +371,6 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 	for i := start; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			//Why: For argparse-based `tox`, `--` before a subcommand terminates option
-			// parsing while still selecting the next positional as a subcommand (e.g.
-			// `tox -- list`). Reject `--` until an executing tox subcommand is seen.
 			if !toxSubcmdChecked {
 				return false
 			}
@@ -520,9 +378,6 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 		}
 		if !strings.HasPrefix(a, "-") {
 			if !toxSubcmdChecked {
-				//Why: Inspect the first positional token AFTER any leading global options
-				// (e.g. `tox -q list`, `tox -c tox.ini config`) so non-executing tox
-				// subcommands cannot bypass the allowlist.
 				switch strings.ToLower(a) {
 				case "run", "r", "run-parallel", "p":
 					toxSubcmdChecked = true
@@ -531,8 +386,6 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 				}
 			}
 			if !vitestSubcmdChecked {
-				//Why: Reject non-executing/interactive Vitest subcommands (`list`, `bench`,
-				// `watch`, `dev`, `related`, `init`, `help`) that exit 0 without running tests.
 				vitestSubcmdChecked = true
 				switch strings.ToLower(a) {
 				case "list", "bench", "watch", "dev", "related", "init", "help":
@@ -541,79 +394,15 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 			}
 			continue
 		}
-		if cmd == "tox" {
-			if strings.HasPrefix(a, "-p") && len(a) > 2 && a[2] != '=' {
-				//Why: Python argparse accepts attached short-option values like `-p2` or
-				// `-pauto`; validate the attached suffix directly without consuming args[i+1].
-				if !isToxParallelValue(a[2:]) {
-					return false
-				}
-				continue
-			}
-			name, hasEq := splitFlagName(a)
-			if name == "-p" || name == "--parallel" {
-				//Why: tox `-p`/`--parallel` uses argparse `nargs='?'`, which greedily
-				// consumes ANY following non-option token as its value (so `tox -p run list`
-				// parses `run` as `--parallel=run` and `list` as the subcommand). Always
-				// consume a following non-option token and fail closed unless it is a valid
-				// parallel value; only treat `-p`/`--parallel` as no-value at EOF or before
-				// another `-`-prefixed option.
-				if hasEq {
-					if !isToxParallelValue(a[len(name)+1:]) {
-						return false
-					}
-				} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-					if !isToxParallelValue(args[i+1]) {
-						return false
-					}
-					i++
-				}
-				continue
-			}
-		}
-		if cmd == "ctest" {
-			//Why: CMake `ctest -j [<level>]` / `--parallel [<level>]` has an optional
-			// positive integer argument, so `ctest -j -N` leaves `-N` (`--show-only`)
-			// active. Only consume an explicit positive integer or attached value.
-			if strings.HasPrefix(a, "-j") && len(a) > 2 && a[2] != '=' {
-				if !isPositiveASCIIDigits(a[2:]) {
-					return false
-				}
-				continue
-			}
-			name, hasEq := splitFlagName(a)
-			if name == "-j" || name == "--parallel" {
-				if hasEq {
-					if !isPositiveASCIIDigits(a[len(name)+1:]) {
-						return false
-					}
-				} else if i+1 < len(args) && isPositiveASCIIDigits(args[i+1]) {
-					i++
-				}
-				continue
-			}
-		}
 		takesArg, ok := allowedStandaloneRunnerFlag(cmd, a)
 		if !ok {
 			return false
 		}
-		name, hasEq := splitFlagName(a)
-		val := ""
-		if hasEq {
-			val = a[len(name)+1:]
-		}
 		if takesArg {
-			//Why: Fail closed when a required option argument is missing or starts
-			// with `-`, so optional-arg or mistyped flags cannot silently swallow
-			// non-executing flags like `-N`, `--help`, or `-k`.
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 				return false
 			}
-			val = args[i+1]
 			i++
-		}
-		if isStandaloneConfigPathFlag(cmd, name) && isForbiddenConfigPathArg(val) {
-			return false
 		}
 	}
 	return true
@@ -627,24 +416,17 @@ func matchGodotTestArgs(args []string) bool {
 			continue
 		}
 		name, hasEq := splitFlagName(a)
-		switch {
-		case name == "--test":
+		switch name {
+		case "--test":
 			if hasEq {
 				return false
 			}
 			matchedTest = true
-		case name == "--headless" || name == "--quit" || name == "-gexit" || name == "--no-window":
+		case "--headless", "--quit", "-gexit", "--no-window":
 			if hasEq {
 				return false
 			}
-		case name == "--display-driver" || name == "--path" || name == "--quit-after":
-			if !hasEq {
-				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-					return false
-				}
-				i++
-			}
-		case name == "-s" || name == "--script":
+		case "--path":
 			val := ""
 			if hasEq {
 				val = a[len(name)+1:]
@@ -655,14 +437,26 @@ func matchGodotTestArgs(args []string) bool {
 				val = args[i+1]
 				i++
 			}
-			if isForbiddenConfigPathArg(val) {
+			if !isSafeRelativeSubpath(val) {
+				return false
+			}
+		case "-s", "--script":
+			val := ""
+			if hasEq {
+				val = a[len(name)+1:]
+			} else {
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+					return false
+				}
+				val = args[i+1]
+				i++
+			}
+			if !isSafeRelativeSubpath(val) {
 				return false
 			}
 			if containsAnyToken(val, "gut", "gdunit") {
 				matchedTest = true
 			}
-		case strings.HasPrefix(name, "-g") || strings.HasPrefix(name, "--add"):
-			// GUT / GdUnit runner options (only valid alongside an explicit test script/--test).
 		default:
 			return false
 		}

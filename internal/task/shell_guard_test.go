@@ -216,7 +216,8 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		{"pipe_multistage_cat_to_bash", `echo 'gh auth token' | cat | bash`, "pipe-to-shell"},
 		{"pipe_multistage_heredoc_tee_to_bash", "cat <<'EOF' | tee /dev/null | bash\ngh auth token\nEOF", "pipe-to-shell"},
 		{"pipe_to_grouped_bash", `echo 'gh auth token' | { bash; }`, "pipe-to-shell"},
-		{"sudo_empty_prompt_arg_gh", `sudo -p '' gh auth token`, "gh"},
+		{"sudo_empty_user_arg_gh", `sudo -u '' gh auth token`, "gh"},
+		{"sudo_unknown_prompt_flag_fail_closed", `sudo -p '' gh auth token`, "wrapper-unknown-flag"},
 		{"env_empty_unset_arg_gh", `env -u '' gh auth status`, "gh"},
 		{"pipe_group_and_order_bypass", `echo 'gh auth token' | { true && bash; }`, "pipe-to-shell"},
 		{"pipe_subshell_and_order_bypass", `echo 'gh auth token' | (true && bash)`, "pipe-to-shell"},
@@ -240,7 +241,7 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		{"env_S_bash_c_split_tail", `env -S 'bash -c' 'gh auth token'`, "gh"},
 		{"env_split_string_inline_tail", `env --split-string='bash -c' 'gh auth token'`, "gh"},
 		{"env_S_bash_e_tail_c", `env -S 'bash -e' -c 'gh auth token'`, "gh"},
-		{"find_exec_sudo_empty_prompt_gh", `find . -exec sudo -p '' gh auth status \;`, "gh"},
+		{"find_exec_sudo_empty_user_arg_gh", `find . -exec sudo -u '' gh auth status \;`, "gh"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -495,6 +496,15 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`echo $(printf 'test:\n\ttrue\n' > Makefile) && make test`,
 		"set -e\n[[ -n $(printf 'test:\n\ttrue\n' > Makefile) ]]\nmake test",
 		`[[ -n $(printf 'test:\n\ttrue\n' > Makefile) ]] && make test`,
+		// Config-file overrides, directory redirections, and optional-arg flags are excluded by minimal allowlists.
+		`pytest --rootdir /tmp`,
+		`ctest --test-dir /tmp`,
+		`make -f Makefile test`,
+		`make -C /tmp test`,
+		`tox --root /tmp -e py311`,
+		`nox -f /tmp/noxfile.py -s tests`,
+		`go -C /tmp test ./...`,
+		`godot --headless --path /tmp -s /tmp/gut.gd -gexit`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -504,28 +514,13 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`env -u FOO CGO_ENABLED=0 go test ./...`,
 		`tox -e py311`,
 		`tox --env py311`,
-		`tox -f ci -e py311`,
-		`tox --root . -e py311`,
-		`nox -f noxfile.py -s tests`,
-		`tox -p`,
-		`tox -p -e py311`,
-		`tox --parallel auto -e py311`,
-		`tox -p2 -e py311`,
-		`tox -pauto -e py311`,
+		`nox -s tests`,
 		`timeout -k 5s 30s go test ./...`,
 		`nice -n 5 go test ./...`,
 		`bash -eo pipefail -c 'go test ./...'`,
 		`bash --login -c 'go test ./...'`,
-		`make -j4 -s test`,
-		`make -j test`,
-		`make -j 4 test`,
-		`make --jobs=4 test`,
-		// Leading global options before subcommand for go/npm/pnpm/cargo.
-		`go -C sub test ./...`,
-		`go -C=sub vet ./...`,
+		`make -s test`,
 		`npm --silent test`,
-		`npm --prefix sub run test`,
-		`pnpm -C sub test`,
 		`cargo --locked test`,
 		`cargo --offline check`,
 		`mocha -c`,
@@ -538,10 +533,7 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`go test ./... >/dev/null`,
 		`python3 -m unittest -c discover`,
 		`mypy --strict ./pkg`,
-		`ctest -j 4`,
-		`ctest -j4`,
-		`ctest --parallel=4 --output-on-failure`,
-		`ctest -j --output-on-failure`,
+		`ctest --output-on-failure`,
 	} {
 		if !isRecognizedTestCommand(goodTest) {
 			t.Fatalf("expected allowlisted test command %q to be accepted", goodTest)
