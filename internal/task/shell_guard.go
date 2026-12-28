@@ -52,6 +52,11 @@ func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
 }
 
 func detectForbiddenShellCLIDepthCtx(script string, stdin shellStdinCtx, depth int) (string, bool) {
+	ctx := stdin
+	return detectForbiddenShellCLIDepthCtxMut(script, &ctx, depth)
+}
+
+func detectForbiddenShellCLIDepthCtxMut(script string, ctx *shellStdinCtx, depth int) (string, bool) {
 	if depth > maxShellGuardDepth {
 		//Why: Fail closed past maxShellGuardDepth so deeply nested eval / bash -c /
 		// command-substitution chains cannot hide forbidden forge CLI invocations.
@@ -63,7 +68,7 @@ func detectForbiddenShellCLIDepthCtx(script string, stdin shellStdinCtx, depth i
 		// bypass forge CLI detection (zero fallback to regex or string scanning).
 		return "parse-error", true
 	}
-	return inspectShellStmts(file.Stmts, stdin.inPipe, stdin.hdocs, stdin.hereStrings, depth)
+	return inspectShellStmtsCtx(file.Stmts, ctx, depth)
 }
 
 func inspectShellStmts(stmts []*syntax.Stmt, inPipe bool, inheritHdocs []*syntax.Word, inheritHereStrings []string, depth int) (string, bool) {
@@ -184,7 +189,7 @@ func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int)
 	hdocs := append(append([]*syntax.Word(nil), parentCtx.hdocs...), localHdocs...)
 	hereStrings := append(append([]string(nil), parentCtx.hereStrings...), localHS...)
 	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok {
-		if fb, blocked := inspectCallExpr(call, inPipe, hdocs, hereStrings, depth); blocked {
+		if fb, blocked := inspectCallExpr(call, inPipe, hdocs, hereStrings, parentCtx, depth); blocked {
 			return fb, true
 		}
 		//Why: Persistent `exec` fd0 redirects (`exec <<'EOF'`, `exec -- <<< '...'`,
@@ -363,7 +368,7 @@ func inspectCompoundCommand(cmd syntax.Command, inPipe bool, hdocs []*syntax.Wor
 	return found, blocked
 }
 
-func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.Word, pendingHereStrings []string, depth int) (string, bool) {
+func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.Word, pendingHereStrings []string, parentCtx *shellStdinCtx, depth int) (string, bool) {
 	stdin := shellStdinCtx{inPipe: inPipe, hdocs: pendingHdocs, hereStrings: pendingHereStrings}
 	for _, a := range call.Assigns {
 		//Why: Walk the entire assignment AST (including a.Index, a.Value, and array element
@@ -375,6 +380,7 @@ func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.
 	}
 
 	st := &callGuardState{
+		parentCtx:          parentCtx,
 		depth:              depth,
 		expectCmd:          true,
 		inPipe:             inPipe,
@@ -432,6 +438,7 @@ type callGuardState struct {
 	pendingHdocs        []*syntax.Word
 	pendingHereStrings  []string
 	inPipe              bool
+	parentCtx           *shellStdinCtx
 	execScan            executorScanState
 }
 
@@ -466,8 +473,23 @@ func (s *callGuardState) flushPending() (string, bool) {
 		s.inEval = false
 		s.evalArgs = nil
 		if strings.TrimSpace(joined) != "" {
-			if fb, blocked := detectForbiddenShellCLIDepthCtx(joined, s.stdinCtx(), s.depth+1); blocked {
+			//Why: `eval` executes in the current shell, so persistent `exec` fd0
+			// redirections inside the eval payload must propagate back to parentCtx.
+			before := s.stdinCtx()
+			evalCtx := before
+			if fb, blocked := detectForbiddenShellCLIDepthCtxMut(joined, &evalCtx, s.depth+1); blocked {
 				return fb, true
+			}
+			if s.parentCtx != nil {
+				if evalCtx.inPipe && !before.inPipe {
+					s.parentCtx.inPipe = true
+				}
+				if len(evalCtx.hdocs) > len(before.hdocs) {
+					s.parentCtx.hdocs = append(append([]*syntax.Word(nil), s.parentCtx.hdocs...), evalCtx.hdocs[len(before.hdocs):]...)
+				}
+				if len(evalCtx.hereStrings) > len(before.hereStrings) {
+					s.parentCtx.hereStrings = append(append([]string(nil), s.parentCtx.hereStrings...), evalCtx.hereStrings[len(before.hereStrings):]...)
+				}
 			}
 		}
 	}

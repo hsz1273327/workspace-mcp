@@ -1,6 +1,8 @@
 package task
 
 import (
+	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 	"unicode"
@@ -113,18 +115,31 @@ func matchCargoArgs(args []string) bool {
 	if i >= len(args) {
 		return false
 	}
-	switch strings.ToLower(args[i]) {
+	sub := strings.ToLower(args[i])
+	switch sub {
 	case "test", "check", "clippy", "nextest":
 		i++
 	default:
 		return false
 	}
+	needNextestRun := sub == "nextest"
 	for ; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
+			if needNextestRun {
+				return false
+			}
 			return checkCargoHarnessArgs(args[i+1:])
 		}
 		if !strings.HasPrefix(a, "-") {
+			if needNextestRun {
+				//Why: `cargo nextest list` / `show-config` exits 0 without executing tests;
+				// require the explicit `run` subcommand before accepting nextest.
+				if strings.ToLower(a) != "run" {
+					return false
+				}
+				needNextestRun = false
+			}
 			continue
 		}
 		name, hasEq := splitFlagName(a)
@@ -147,7 +162,7 @@ func matchCargoArgs(args []string) bool {
 			return false
 		}
 	}
-	return true
+	return !needNextestRun
 }
 
 func checkCargoHarnessArgs(args []string) bool {
@@ -240,8 +255,11 @@ func matchMakeLikeArgs(cmd string, args []string) bool {
 			}
 			continue
 		}
-		if isShellEnvAssignment(a) {
-			if !isAllowedTestEnvAssignment(a) {
+		if strings.Contains(a, "=") {
+			//Why: GNU Make accepts `:=`, `::=`, `+=`, `?=`, `!=` and whitespace around
+			// operators (e.g. `SHELL:=/bin/true`, `MAKEFLAGS+=-i`). Reject every token
+			// containing `=` unless it is a plain allowlisted `NAME=val` assignment.
+			if !isShellEnvAssignment(a) || !isAllowedTestEnvAssignment(a) {
 				return false
 			}
 			continue
@@ -361,6 +379,17 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 			return false
 		}
 		start = 1
+	case "tox":
+		//Why: Reject non-executing tox subcommands (`tox list`, `tox config`, `tox depends`)
+		// while allowing default `tox` (no subcommand) and explicit run subcommands.
+		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+			switch strings.ToLower(args[0]) {
+			case "run", "r", "run-parallel", "p":
+				start = 1
+			default:
+				return false
+			}
+		}
 	}
 	for i := start; i < len(args); i++ {
 		a := args[i]
@@ -581,18 +610,41 @@ func validateGoTestFlagValue(name, val string) bool {
 		n, err := strconv.Atoi(strings.TrimSpace(val))
 		return err == nil && n >= 1
 	case "-run":
-		//Why: Reject empty, flag-shaped (`-v` swallowed by space-separated `-run -v`),
-		// or non-alphanumeric (`^$`) `-run` patterns that match zero tests and exit 0.
+		//Why: Parse `-run` with stdlib regexp/syntax so escapes/classes (`^\d+$`, `^\W*$`,
+		// `^\d*$`), empty-matching regexes, and flag-shaped values (`-v`) cannot exit 0
+		// with zero tests executed.
 		v := strings.TrimSpace(val)
 		if v == "" || strings.HasPrefix(v, "-") {
 			return false
 		}
-		for _, r := range v {
+		parsed, err := syntax.Parse(v, syntax.Perl)
+		if err != nil || !regexHasLiteralAlnum(parsed) {
+			return false
+		}
+		re, err := regexp.Compile(v)
+		if err != nil || re.MatchString("") {
+			return false
+		}
+		return true
+	}
+	return true
+}
+
+func regexHasLiteralAlnum(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	if re.Op == syntax.OpLiteral {
+		for _, r := range re.Rune {
 			if unicode.IsLetter(r) || unicode.IsDigit(r) {
 				return true
 			}
 		}
-		return false
 	}
-	return true
+	for _, sub := range re.Sub {
+		if regexHasLiteralAlnum(sub) {
+			return true
+		}
+	}
+	return false
 }

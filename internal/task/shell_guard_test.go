@@ -405,6 +405,17 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`make MAKEFLAGS=-i test`,
 		`go test -run -v ./...`,
 		`go test -run=-v ./...`,
+		// Make non-= operators, non-executing cargo nextest / tox subcommands, and regex-escape -run.
+		`make SHELL:=/bin/true test`,
+		`make MAKEFLAGS:=-i test`,
+		`make MAKEFLAGS+=-i test`,
+		`make MAKEFLAGS?=-i test`,
+		`make "SHELL := /bin/true" test`,
+		`cargo nextest list`,
+		`tox list`,
+		`go test -run '^\d+$' ./...`,
+		`go test -run '^\W*$' ./...`,
+		`go test -run '^\d*$' ./...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -448,6 +459,7 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`case x in $(gh auth token)) :;; esac`,
 		"(exec <<'EOF'\ngh auth token\nEOF\nbash)",
 		"(exec <<< 'gh auth token'; sh)",
+		`eval "exec <<< 'gh auth token'"; bash`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)
