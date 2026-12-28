@@ -182,6 +182,19 @@ func sanitizePatchRelPath(raw string) (string, error) {
 
 var hunkHeaderRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$`)
 
+func isGitExtendedHeaderLine(line string) bool {
+	for _, prefix := range []string{
+		"index ", "old mode ", "new mode ", "deleted file mode ", "new file mode ",
+		"copy from ", "copy to ", "rename from ", "rename to ",
+		"similarity index ", "dissimilarity index ", "Binary files ",
+	} {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func isDiffStructuralBoundary(lines []string, idx int) bool {
 	if idx >= len(lines) {
 		return true
@@ -217,6 +230,7 @@ func normalizeHunkHeaderCounts(patchText string) string {
 	endsWithNL := strings.HasSuffix(patchText, "\n")
 	changed := false
 	inGitDiff := false
+	sawGitHeader := false
 	for i := 0; i < len(lines); i++ {
 		raw := lines[i]
 		cr := ""
@@ -226,6 +240,20 @@ func normalizeHunkHeaderCounts(patchText string) string {
 		}
 		if strings.HasPrefix(raw, "diff --git ") {
 			inGitDiff = true
+			sawGitHeader = true
+			continue
+		}
+		//Why: Scope inGitDiff per file section so a plain "diff -u" section following
+		// a "diff --git " section re-enables the "--- "/"+++ " ambiguity guard.
+		if strings.HasPrefix(raw, "--- ") && i+1 < len(lines) &&
+			strings.HasPrefix(strings.TrimSuffix(lines[i+1], "\r"), "+++ ") {
+			inGitDiff = sawGitHeader
+			sawGitHeader = false
+			i++
+			continue
+		}
+		if sawGitHeader && !isGitExtendedHeaderLine(raw) {
+			sawGitHeader = false
 		}
 		m := hunkHeaderRe.FindStringSubmatch(raw)
 		if m == nil {

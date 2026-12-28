@@ -391,6 +391,18 @@ func TestEditFileEdgeCasesBudgetsAndLineStats(t *testing.T) {
 	}, true); !errors.Is(err, ErrPatchInvalidInput) {
 		t.Fatalf("expected per-file edit count rejection, got: %v", err)
 	}
+
+	perFileOK := make([]TextEdit, 70)
+	for i := range perFileOK {
+		perFileOK[i] = TextEdit{Target: "a", Replacement: "a"}
+	}
+	if _, err := svc.EditFile(alias, []EditFileOperation{
+		{Path: "agg1.txt", Operation: "modify", Edits: perFileOK},
+		{Path: "agg2.txt", Operation: "modify", Edits: perFileOK},
+		{Path: "agg3.txt", Operation: "modify", Edits: perFileOK},
+	}, true); !errors.Is(err, ErrPatchInvalidInput) {
+		t.Fatalf("expected aggregate edit count rejection (> %d total edits), got: %v", MaxEditFileTotalEdits, err)
+	}
 }
 
 func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
@@ -663,5 +675,41 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 	}
 	if string(gotOther) != "mid\nold\n" {
 		t.Fatalf("other.txt was unexpectedly modified: %q", string(gotOther))
+	}
+
+	// 14. Mixed patch: git diff section followed by an ambiguous plain diff -u section resets inGitDiff and fails closed with ErrPatchParse.
+	if err := os.WriteFile(filepath.Join(repoDir, "mix_git.txt"), []byte("g1\ng2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mixedGitThenPlainPatch := strings.Join([]string{
+		"diff --git a/mix_git.txt b/mix_git.txt",
+		"--- a/mix_git.txt",
+		"+++ b/mix_git.txt",
+		"@@ -1,2 +1,2 @@",
+		" g1",
+		"-g2",
+		"+G2",
+		"non-diff-separator",
+		"--- a/plain_src.txt",
+		"+++ b/plain_src.txt",
+		"@@ -1,9 +1,9 @@",
+		" top",
+		"--- other.txt",
+		"+++ other.txt",
+		"@@ -1,2 +1,2 @@",
+		" mid",
+		"-old",
+		"+HIJACKED",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, mixedGitThenPlainPatch, false); !errors.Is(err, ErrPatchParse) {
+		t.Fatalf("expected ErrPatchParse for mixed git + ambiguous plain diff -u patch, got: %v", err)
+	}
+	gotOther2, err := os.ReadFile(filepath.Join(repoDir, "other.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotOther2) != "mid\nold\n" {
+		t.Fatalf("other.txt was unexpectedly modified by mixed patch: %q", string(gotOther2))
 	}
 }
