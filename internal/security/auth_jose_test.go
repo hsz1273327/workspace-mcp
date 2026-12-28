@@ -239,6 +239,55 @@ func TestFetchJWKSKeysRejectsMalformedAndUnsupportedEntries(t *testing.T) {
 	}
 }
 
+func TestParseJWKPublicKeyEnforcesKeyOps(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	baseRaw, err := json.Marshal(jose.JSONWebKey{
+		Key:       &rsaKey.PublicKey,
+		KeyID:     "ops-key",
+		Algorithm: string(jose.RS256),
+	})
+	if err != nil {
+		t.Fatalf("marshal base jwk: %v", err)
+	}
+	withKeyOps := func(ops any) json.RawMessage {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal(baseRaw, &m); err != nil {
+			t.Fatalf("unmarshal base jwk: %v", err)
+		}
+		m["key_ops"] = ops
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatalf("marshal jwk with key_ops: %v", err)
+		}
+		return b
+	}
+
+	if kid, _, err := parseJWKPublicKey(withKeyOps([]string{"verify"})); err != nil || kid != "ops-key" {
+		t.Fatalf("expected key_ops=[verify] to pass, got (%q, %v)", kid, err)
+	}
+	for _, tc := range []struct {
+		name string
+		ops  any
+	}{
+		{name: "encrypt_only", ops: []string{"encrypt"}},
+		{name: "decrypt_only", ops: []string{"decrypt"}},
+		{name: "sign_only", ops: []string{"sign"}},
+		{name: "verify_and_encrypt", ops: []string{"verify", "encrypt"}},
+		{name: "empty_array", ops: []string{}},
+		{name: "malformed_type", ops: "verify"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := parseJWKPublicKey(withKeyOps(tc.ops)); err == nil {
+				t.Fatalf("expected key_ops %v to be rejected", tc.ops)
+			}
+		})
+	}
+}
+
 func TestBuiltinOAuthGoJoseBoundaries(t *testing.T) {
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	secret := []byte("0123456789abcdef0123456789abcdef")

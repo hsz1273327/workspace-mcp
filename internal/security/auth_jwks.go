@@ -369,7 +369,8 @@ func fetchJWKSKeys(ctx context.Context, client *http.Client, jwksURL string) (ma
 }
 
 // parseJWKPublicKey decodes a single JWK entry via go-jose/v4 and enforces
-// workspace-mcp's public-signing-only key policy (RSA 2048..8192-bit or EC P-256).
+// workspace-mcp's public-signing-only key policy (RSA 2048..4096-bit per
+// jose.MaxRSAModulusBits, or EC P-256).
 func parseJWKPublicKey(raw json.RawMessage) (string, any, error) {
 	var jwk jose.JSONWebKey
 	if err := json.Unmarshal(raw, &jwk); err != nil {
@@ -385,6 +386,32 @@ func parseJWKPublicKey(raw json.RawMessage) (string, any, error) {
 	// cannot be accepted for JWT signature verification.
 	if jwk.Use != "" && jwk.Use != "sig" {
 		return "", nil, fmt.Errorf("unsupported jwk use %q", jwk.Use)
+	}
+	//Why: go-jose/v4 JSONWebKey does not expose RFC 7517 key_ops; decode it
+	// explicitly so keys restricted to encryption or non-verify operations
+	// cannot be registered for JWT signature verification.
+	var jwkMeta struct {
+		KeyOps *[]string `json:"key_ops"`
+	}
+	if err := json.Unmarshal(raw, &jwkMeta); err != nil {
+		return "", nil, err
+	}
+	if jwkMeta.KeyOps != nil {
+		hasVerify := false
+		for _, op := range *jwkMeta.KeyOps {
+			switch op {
+			case "verify":
+				hasVerify = true
+			case "sign":
+				// Allow public JWKs that list both sign and verify while still
+				// requiring explicit "verify" and rejecting encryption/key-wrap ops.
+			default:
+				return "", nil, fmt.Errorf("unsupported jwk key_ops entry %q", op)
+			}
+		}
+		if !hasVerify {
+			return "", nil, errors.New("jwk key_ops does not permit verify")
+		}
 	}
 	switch pub := jwk.Key.(type) {
 	case *rsa.PublicKey:
@@ -413,8 +440,10 @@ func parseJWKPublicKey(raw json.RawMessage) (string, any, error) {
 
 func validateRSAPublicKey(pub *rsa.PublicKey) error {
 	//Why: Bound RSA modulus and exponent sizes from untrusted JWKS payloads to
-	// reject weak keys (<2048 bits), oversized DoS keys (>jose.MaxRSAModulusBits),
-	// even moduli, and exponents outside crypto/rsa's 3 <= E <= math.MaxInt32 odd contract.
+	// reject weak keys (<2048 bits), oversized DoS keys (>jose.MaxRSAModulusBits,
+	// intentionally aligned with go-jose/v4's 4096-bit ceiling rather than mutating
+	// its package global or maintaining a hand-rolled JWK fallback), even moduli,
+	// and exponents outside crypto/rsa's 3 <= E <= math.MaxInt32 odd contract.
 	if pub == nil || pub.N == nil {
 		return errors.New("invalid RSA public key")
 	}
