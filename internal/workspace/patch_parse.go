@@ -3,6 +3,7 @@ package workspace
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/bluekeyes/go-gitdiff/gitdiff"
@@ -203,34 +204,57 @@ func isDiffStructuralBoundary(lines []string, idx int) bool {
 	return strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "diff --git ")
 }
 
-// isAmbiguousPlainDiffHeader reports whether lines[idx:idx+2] is a "--- "/"+++ " pair
-// inside a plain "diff -u" hunk body (without "diff --git " delimiters).
-//
-// Why: In plain "diff -u" patches without "diff --git " markers, any "--- "/"+++ " pair
-// inside a hunk body is lexically indistinguishable from deleting "-- ..." / adding "++ ..."
-// vs. starting a new file section (even when followed by "@@ "), so normalization aborts
-// fail-closed and lets strict go-gitdiff reject miscounted ambiguous patches.
-func isAmbiguousPlainDiffHeader(lines []string, idx int, inGitDiff bool) bool {
-	if inGitDiff || idx+1 >= len(lines) {
+func parseDeclaredHunkCount(raw string) int {
+	if raw == "" {
+		return 1
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return -1
+	}
+	return n
+}
+
+func isPlainFileHeaderPair(lines []string, idx int) bool {
+	if idx+1 >= len(lines) {
 		return false
 	}
 	return strings.HasPrefix(strings.TrimSuffix(lines[idx], "\r"), "--- ") &&
 		strings.HasPrefix(strings.TrimSuffix(lines[idx+1], "\r"), "+++ ")
 }
 
+func isGitFileHeaderPair(lines []string, idx int, newFileMode bool) bool {
+	if !isPlainFileHeaderPair(lines, idx) {
+		return false
+	}
+	minusLine := strings.TrimSuffix(lines[idx], "\r")
+	plusLine := strings.TrimSuffix(lines[idx+1], "\r")
+	if newFileMode && !strings.HasPrefix(minusLine, "--- /dev/null") {
+		return false
+	}
+	validMinus := strings.HasPrefix(minusLine, "--- a/") ||
+		strings.HasPrefix(minusLine, "--- \"a/") ||
+		strings.HasPrefix(minusLine, "--- /dev/null")
+	validPlus := strings.HasPrefix(plusLine, "+++ b/") ||
+		strings.HasPrefix(plusLine, "+++ \"b/") ||
+		strings.HasPrefix(plusLine, "+++ /dev/null")
+	return validMinus && validPlus
+}
+
 // normalizeHunkHeaderCounts recalculates old/new line counts in @@ hunk headers
-// from the actual hunk body up to the next structural boundary (next @@, diff --git,
-// next ---/+++ file header, or EOF) before delegating to go-gitdiff.
+// for standard Git "diff --git a/<path> b/<path>" patches before delegating to go-gitdiff.
 //
 // Why: LLMs frequently miscount hunk lengths by +/-1 line on longer patches,
 // causing go-gitdiff to reject otherwise valid diffs with truncated-hunk errors.
-// Malformed non-diff lines stop scanning immediately so go-gitdiff still fails closed.
+// Plain "diff -u" patches and mixed git+plain patches have no unambiguous file
+// delimiter, so normalization aborts fail-closed and leaves strict go-gitdiff in charge.
 func normalizeHunkHeaderCounts(patchText string) string {
 	lines := strings.Split(patchText, "\n")
 	endsWithNL := strings.HasSuffix(patchText, "\n")
 	changed := false
-	inGitDiff := false
-	sawGitHeader := false
+	inGitHeader := false
+	inGitFile := false
+	newFileMode := false
 	for i := 0; i < len(lines); i++ {
 		raw := lines[i]
 		cr := ""
@@ -239,47 +263,67 @@ func normalizeHunkHeaderCounts(patchText string) string {
 			raw = raw[:len(raw)-1]
 		}
 		if strings.HasPrefix(raw, "diff --git ") {
-			inGitDiff = true
-			sawGitHeader = true
+			inGitHeader = true
+			inGitFile = true
+			newFileMode = false
 			continue
 		}
-		//Why: Scope inGitDiff per file section so a plain "diff -u" section following
-		// a "diff --git " section re-enables the "--- "/"+++ " ambiguity guard.
-		if strings.HasPrefix(raw, "--- ") && i+1 < len(lines) &&
-			strings.HasPrefix(strings.TrimSuffix(lines[i+1], "\r"), "+++ ") {
-			inGitDiff = sawGitHeader
-			sawGitHeader = false
+		if isPlainFileHeaderPair(lines, i) {
+			//Why: Only accept ---/+++ file headers belonging to a preceding "diff --git"
+			// section (with standard a/, b/, or /dev/null prefixes); plain "diff -u" or
+			// mixed git+plain sections abort fail-closed so strict go-gitdiff handles them.
+			if !inGitHeader || !isGitFileHeaderPair(lines, i, newFileMode) {
+				return patchText
+			}
+			inGitHeader = false
+			newFileMode = false
 			i++
 			continue
 		}
-		if sawGitHeader && !isGitExtendedHeaderLine(raw) {
-			sawGitHeader = false
+		if inGitHeader {
+			if strings.HasPrefix(raw, "new file mode ") {
+				newFileMode = true
+				continue
+			}
+			if isGitExtendedHeaderLine(raw) {
+				continue
+			}
+			inGitHeader = false
+			newFileMode = false
+			if hunkHeaderRe.FindStringSubmatch(raw) == nil {
+				inGitFile = false
+			}
 		}
 		m := hunkHeaderRe.FindStringSubmatch(raw)
 		if m == nil {
 			continue
 		}
+		if !inGitFile {
+			return patchText
+		}
+		declaredOld := parseDeclaredHunkCount(m[2])
+		declaredNew := parseDeclaredHunkCount(m[4])
 		oldCount := 0
 		newCount := 0
 		j := i + 1
 		for ; j < len(lines); j++ {
 			bodyLine := strings.TrimSuffix(lines[j], "\r")
-			//Why: In plain "diff -u" patches (no "diff --git " markers), a "--- "/"+++ " pair
-			// without a following "@@ " hunk header is ambiguous between a truncated/header-only
-			// next file section and body lines, so abort normalization and let strict parsing fail closed.
-			if isAmbiguousPlainDiffHeader(lines, j, inGitDiff) {
+			//Why: If a complete diff --git hunk is immediately followed by a bare ---/+++
+			// file header without a "diff --git " delimiter, this is a mixed git+plain patch;
+			// abort fail-closed instead of absorbing the plain section into the previous file.
+			if oldCount == declaredOld && newCount == declaredNew && isPlainFileHeaderPair(lines, j) {
 				return patchText
 			}
 			if isDiffStructuralBoundary(lines, j) {
 				break
 			}
 			if bodyLine == "" {
-				//Why: go-gitdiff treats bare empty lines inside a hunk as empty context lines,
+				//Why: go-gitdiff treats bare empty lines inside a hunk as empty context lines.
 				k := j + 1
 				for k < len(lines) && strings.TrimSuffix(lines[k], "\r") == "" {
 					k++
 				}
-				if isAmbiguousPlainDiffHeader(lines, k, inGitDiff) {
+				if oldCount == declaredOld && newCount == declaredNew && isPlainFileHeaderPair(lines, k) {
 					return patchText
 				}
 				if k == len(lines) {
@@ -320,6 +364,7 @@ func normalizeHunkHeaderCounts(patchText string) string {
 				// "\ No newline at end of file" marker does not contribute to line counts.
 			default:
 				// Stop scanning on unexpected non-diff lines so go-gitdiff rejects them fail-closed.
+				inGitFile = false
 				goto doneScan
 			}
 		}

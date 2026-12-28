@@ -10,7 +10,7 @@ import (
 func registerApplyPatchTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
 	addAuditedTool(srv, &sdkmcp.Tool{
 		Name:        "apply_patch",
-		Description: "Atomically apply a standard Unified Diff patch (parsed natively by go-gitdiff; Git diff --git format recommended, supporting single- or multi-file create, modify, delete) in-process inside a repository (accepts dot-free workspace alias ws_... or canonical path). Validates all hunks and context lines in memory before writing (auto-recalculates hunk line counts and supports unique-context offset relocation); refuses symlinks, path traversal, and .git/ metadata edits. Set dry_run=true to preview changes without writing.",
+		Description: "Atomically apply a standard Git unified diff patch (diff --git a/<path> b/<path> format, parsed natively by go-gitdiff, supporting single- or multi-file create, modify, delete) in-process inside a repository (accepts dot-free workspace alias ws_... or canonical path). Validates all hunks and context lines in memory before writing (auto-recalculates @@ hunk line counts for diff --git patches and supports unique-context offset relocation); refuses symlinks, path traversal, and .git/ metadata edits. Set dry_run=true to preview changes without writing.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ApplyPatchInput) (*sdkmcp.CallToolResult, any, error) {
 		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
 			return nil, nil, err

@@ -712,4 +712,64 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 	if string(gotOther2) != "mid\nold\n" {
 		t.Fatalf("other.txt was unexpectedly modified by mixed patch: %q", string(gotOther2))
 	}
+
+	// 15. Mixed patch: complete diff --git hunk immediately followed (no separator) by a plain diff -u section aborts fail-closed.
+	mixedNoSepPatch := strings.Join([]string{
+		"diff --git a/mix_git.txt b/mix_git.txt",
+		"--- a/mix_git.txt",
+		"+++ b/mix_git.txt",
+		"@@ -1,2 +1,2 @@",
+		" g1",
+		"-g2",
+		"+G2",
+		"--- plain_src.txt",
+		"+++ plain_src.txt",
+		"@@ -1,9 +1,9 @@",
+		" top",
+		"--- other.txt",
+		"+++ other.txt",
+		"@@ -1,2 +1,2 @@",
+		" mid",
+		"-old",
+		"+HIJACKED",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, mixedNoSepPatch, false); !errors.Is(err, ErrPatchParse) {
+		t.Fatalf("expected ErrPatchParse for mixed git + plain diff -u without separator, got: %v", err)
+	}
+	gotOther3, err := os.ReadFile(filepath.Join(repoDir, "other.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotOther3) != "mid\nold\n" {
+		t.Fatalf("other.txt was unexpectedly modified by no-sep mixed patch: %q", string(gotOther3))
+	}
+
+	// 16. Mixed patch: metadata-only diff --git section followed by a plain diff -u section aborts fail-closed.
+	mixedMetaGitPatch := strings.Join([]string{
+		"diff --git a/empty_meta.txt b/empty_meta.txt",
+		"new file mode 100644",
+		"index 0000000..e69de29",
+		"--- a/plain_src.txt",
+		"+++ b/plain_src.txt",
+		"@@ -1,9 +1,9 @@",
+		" top",
+		"--- other.txt",
+		"+++ other.txt",
+		"@@ -1,2 +1,2 @@",
+		" mid",
+		"-old",
+		"+HIJACKED",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, mixedMetaGitPatch, false); !errors.Is(err, ErrPatchParse) {
+		t.Fatalf("expected ErrPatchParse for metadata-only git + plain diff -u patch, got: %v", err)
+	}
+	gotOther4, err := os.ReadFile(filepath.Join(repoDir, "other.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotOther4) != "mid\nold\n" {
+		t.Fatalf("other.txt was unexpectedly modified by metadata-only mixed patch: %q", string(gotOther4))
+	}
 }
