@@ -392,38 +392,113 @@ func parseEnvWrapperFlag(tok string) (inlineSplit string, expectSplitNext, expec
 	return "", false, false
 }
 
-func wrapperOptionTakesArg(wrapper, opt string) bool {
-	if strings.Contains(opt, "=") {
-		return false
+// parseWrapperFlag parses wrapper options getopt-style so clustered short options
+// (e.g. `sudo -iu root`, `timeout -vk 5s 30s`, `xargs -rP 2`) consume their option
+// argument accurately instead of mistaking the argument for the wrapped command.
+func parseWrapperFlag(wrapper, opt string) (takesNextArg, unknownCluster bool) {
+	if strings.HasPrefix(opt, "--") {
+		if strings.Contains(opt, "=") {
+			return false, false
+		}
+		return wrapperLongOptionTakesArg(wrapper, opt), false
 	}
+	if !strings.HasPrefix(opt, "-") || len(opt) < 2 {
+		return false, false
+	}
+	if wrapper == "nice" && isAllASCII(opt[1:], isASCIIDigit) {
+		return false, false
+	}
+	for j := 1; j < len(opt); j++ {
+		ch := opt[j]
+		if wrapperShortOptionTakesArg(wrapper, ch) {
+			//Why: In getopt short-option clusters, a value-taking flag consumes
+			// the remainder of the token when attached (e.g. `-vk5s`), or the
+			// next argv token when at the end of the cluster (e.g. `-vk 5s`).
+			return j == len(opt)-1, false
+		}
+		if wrapper == "xargs" && (ch == 'e' || ch == 'i' || ch == 'l') {
+			//Why: GNU xargs `-e`/`-i`/`-l` take optional ATTACHED arguments only;
+			// they consume any trailing chars in the same token and never the next token.
+			return false, false
+		}
+		if wrapperShortOptionIsBool(wrapper, ch) {
+			continue
+		}
+		if wrapperHasArgTakingShortFlags(wrapper) {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func wrapperLongOptionTakesArg(wrapper, opt string) bool {
 	switch wrapper {
 	case "sudo":
 		switch opt {
-		case "-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host",
-			"-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user",
-			"-T", "--command-timeout", "-D", "--chdir", "-R", "--chroot":
+		case "--user", "--group", "--close-from", "--host", "--prompt",
+			"--role", "--type", "--other-user", "--command-timeout",
+			"--chdir", "--chroot":
 			return true
 		}
 	case "env":
+		return opt == "--unset" || opt == "--chdir"
+	case "timeout":
+		return opt == "--kill-after" || opt == "--signal"
+	case "nice":
+		return opt == "--adjustment"
+	case "xargs":
 		switch opt {
-		case "-u", "--unset", "-C", "--chdir":
+		case "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars":
+			return true
+		}
+	}
+	return false
+}
+
+func wrapperHasArgTakingShortFlags(wrapper string) bool {
+	switch wrapper {
+	case "sudo", "exec", "timeout", "nice", "xargs":
+		return true
+	}
+	return false
+}
+
+func wrapperShortOptionTakesArg(wrapper string, ch byte) bool {
+	switch wrapper {
+	case "sudo":
+		switch ch {
+		case 'u', 'g', 'C', 'h', 'p', 'r', 't', 'U', 'T', 'D', 'R':
 			return true
 		}
 	case "exec":
-		return opt == "-a"
+		return ch == 'a'
 	case "timeout":
-		switch opt {
-		case "-k", "--kill-after", "-s", "--signal":
+		return ch == 'k' || ch == 's'
+	case "nice":
+		return ch == 'n'
+	case "xargs":
+		switch ch {
+		case 'a', 'd', 'E', 'I', 'L', 'n', 'P', 's':
 			return true
 		}
-	case "nice":
-		return opt == "-n" || opt == "--adjustment"
+	}
+	return false
+}
+
+func wrapperShortOptionIsBool(wrapper string, ch byte) bool {
+	switch wrapper {
+	case "sudo":
+		switch ch {
+		case 'A', 'B', 'E', 'H', 'K', 'N', 'P', 'S', 'V', 'b', 'e', 'i', 'k', 'l', 'n', 's', 'v':
+			return true
+		}
+	case "exec":
+		return ch == 'c' || ch == 'l'
+	case "timeout":
+		return ch == 'v'
 	case "xargs":
-		//Why: GNU xargs `-e` and `-l` take OPTIONAL attached arguments (unlike `-E`/`-L`),
-		// so bare `xargs -e sh -c '...'` does NOT consume `sh` as `-e`'s argument.
-		switch opt {
-		case "-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L",
-			"-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars":
+		switch ch {
+		case '0', 'o', 'p', 'r', 't', 'x':
 			return true
 		}
 	}

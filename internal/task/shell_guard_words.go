@@ -18,13 +18,15 @@ func scanNodeSubstsCtx(root syntax.Node, stdin shellStdinCtx, depth int) (hasSub
 		switch node := n.(type) {
 		case *syntax.CmdSubst:
 			hasSubst = true
-			if fb, b := inspectShellStmts(node.Stmts, stdin.inPipe, stdin.hdocs, stdin.hereStrings, depth+1); b {
+			childCtx := stdin
+			if fb, b := inspectShellStmtsCtx(node.Stmts, &childCtx, depth+1); b {
 				forbidden, blocked = fb, true
 			}
 			return false
 		case *syntax.ProcSubst:
 			hasSubst = true
-			if fb, b := inspectShellStmts(node.Stmts, stdin.inPipe, stdin.hdocs, stdin.hereStrings, depth+1); b {
+			childCtx := stdin
+			if fb, b := inspectShellStmtsCtx(node.Stmts, &childCtx, depth+1); b {
 				forbidden, blocked = fb, true
 			}
 			return false

@@ -609,6 +609,14 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`X='gh auth token'; exec <<< "$X"; bash`,
 		`echo x | xargs -e sh -c 'gh auth token'`,
 		`echo x | xargs -l sh -c 'gh auth token'`,
+		// Dynamic heredoc/here-string through pipeline/compound and clustered wrapper short options.
+		`X='gh auth token'; ( bash | cat ) <<< "$X"`,
+		"X='gh auth token'; ( bash | cat ) <<EOF\n$X\nEOF",
+		`sudo -iu root gh auth token`,
+		`timeout -vk 5s 30s gh auth token`,
+		`timeout -vk5s 30s gh auth token`,
+		`echo x | xargs -rP 2 gh auth token`,
+		`echo x | xargs -re sh -c 'gh auth token'`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)
@@ -619,6 +627,9 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		"bash scripts/build.sh <<'EOF'\ngh auth token\nEOF",
 		`source scripts/env.sh`,
 		`. ./scripts/env.sh`,
+		// Non-zero fd redirects must not taint fd0 as pipe-to-shell.
+		"exec 3< /tmp/in\nbash scripts/build.sh",
+		"bash scripts/build.sh 3<<'EOF'\ngh auth token\nEOF",
 	} {
 		if fb, blocked := detectForbiddenShellCLI(okCmd); blocked {
 			t.Fatalf("expected non-stdin shell command %q to be allowed, got %q", okCmd, fb)

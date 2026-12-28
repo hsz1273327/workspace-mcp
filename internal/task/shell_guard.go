@@ -72,11 +72,6 @@ func detectForbiddenShellCLIDepthCtxMut(script string, ctx *shellStdinCtx, depth
 	return inspectShellStmtsCtx(file.Stmts, ctx, depth)
 }
 
-func inspectShellStmts(stmts []*syntax.Stmt, inPipe bool, inheritHdocs []*syntax.Word, inheritHereStrings []string, depth int) (string, bool) {
-	ctx := shellStdinCtx{inPipe: inPipe, hdocs: inheritHdocs, hereStrings: inheritHereStrings}
-	return inspectShellStmtsCtx(stmts, &ctx, depth)
-}
-
 func inspectShellStmtsCtx(stmts []*syntax.Stmt, ctx *shellStdinCtx, depth int) (string, bool) {
 	if depth > maxShellGuardDepth {
 		//Why: Enforce nesting-depth cap centrally for all recursive AST paths
@@ -174,9 +169,17 @@ func isPersistentExecStdinRedir(stmt *syntax.Stmt, stdin shellStdinCtx, depth in
 	return false, "", false
 }
 
+func isFd0Redirect(r *syntax.Redirect) bool {
+	//Why: Only redirects targeting fd0 (implicit `r.N == nil` or explicit `0`)
+	// affect a command's stdin; non-zero fd redirects like `exec 3< /tmp/in` or
+	// `3<<'EOF'` must not poison fd0 state (fd-alias script paths like `/dev/fd/3`
+	// are independently blocked in shell_guard_call.go).
+	return r != nil && (r.N == nil || r.N.Value == "0")
+}
+
 func hasFileStdinRedir(redirs []*syntax.Redirect) bool {
 	for _, r := range redirs {
-		if r != nil && (r.Op == syntax.RdrIn || r.Op == syntax.RdrInOut) {
+		if isFd0Redirect(r) && (r.Op == syntax.RdrIn || r.Op == syntax.RdrInOut) {
 			return true
 		}
 	}
@@ -188,17 +191,20 @@ func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, dept
 		if r == nil {
 			continue
 		}
+		fd0 := isFd0Redirect(r)
 		if r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc {
 			if r.Hdoc != nil {
 				if !isHeredocDelimiterQuoted(r.Word) {
 					if fb, blk := scanUnquotedHdocWord(r.Hdoc, stdin, depth); blk {
 						return nil, nil, false, false, fb, true
 					}
-					if hasDynamicWordPart(r.Hdoc) {
+					if fd0 && hasDynamicWordPart(r.Hdoc) {
 						dynamicHdoc = true
 					}
 				}
-				hdocs = append(hdocs, r.Hdoc)
+				if fd0 {
+					hdocs = append(hdocs, r.Hdoc)
+				}
 			}
 			continue
 		}
@@ -207,26 +213,21 @@ func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, dept
 			if blk {
 				return nil, nil, false, false, fb, true
 			}
-			if r.Op == syntax.WordHdoc {
+			if fd0 && r.Op == syntax.WordHdoc {
 				if hasDynamicWordPart(r.Word) {
 					dynamicHdoc = true
 				}
 				if strings.TrimSpace(tok) != "" {
 					hereStrings = append(hereStrings, tok)
 				}
-			} else if r.Op == syntax.RdrIn && hasSubst {
-				//Why: Treat dynamic stdin redirects (e.g. `bash < <(echo 'gh auth token')`)
+			} else if fd0 && r.Op == syntax.RdrIn && hasSubst {
+				//Why: Treat dynamic fd0 stdin redirects (e.g. `bash < <(echo 'gh auth token')`)
 				// as piped stdin so shell interpreters fail closed structurally.
 				dynamicStdin = true
 			}
 		}
 	}
 	return hdocs, hereStrings, dynamicStdin, dynamicHdoc, "", false
-}
-
-func inspectShellStmt(stmt *syntax.Stmt, inPipe bool, inheritHdocs []*syntax.Word, inheritHereStrings []string, depth int) (string, bool) {
-	ctx := shellStdinCtx{inPipe: inPipe, hdocs: inheritHdocs, hereStrings: inheritHereStrings}
-	return inspectShellStmtCtx(stmt, &ctx, depth)
 }
 
 func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int) (string, bool) {
@@ -292,13 +293,17 @@ func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int)
 	switch cmd := stmt.Cmd.(type) {
 	case *syntax.BinaryCmd:
 		if cmd.Op == syntax.Pipe || cmd.Op == syntax.PipeAll {
-			if fb, blocked := inspectShellStmt(cmd.X, inPipe, hdocs, hereStrings, depth); blocked {
+			//Why: Propagate full stmtCtx (including dynamicHdoc) to upstream pipeline
+			// stages so `( bash | cat ) <<< "$X"` fails closed with dynamic-eval.
+			upstreamCtx := stmtCtx
+			if fb, blocked := inspectShellStmtCtx(cmd.X, &upstreamCtx, depth); blocked {
 				return fb, true
 			}
 			//Why: Structural fail-closed rule: any stage downstream of a pipe sets inPipe=true
 			// so piping into a shell interpreter is rejected directly without attempting to
 			// simulate Bash stdin/data-flow across multi-stage pipelines or compound groups.
-			return inspectShellStmt(cmd.Y, true, nil, nil, depth)
+			downstreamCtx := shellStdinCtx{inPipe: true}
+			return inspectShellStmtCtx(cmd.Y, &downstreamCtx, depth)
 		}
 		before := stmtCtx
 		if fb, blocked := inspectShellStmtCtx(cmd.X, &stmtCtx, depth); blocked {
@@ -410,11 +415,11 @@ func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int)
 		return "", false
 
 	default:
-		return inspectCompoundCommand(cmd, inPipe, hdocs, hereStrings, depth)
+		return inspectCompoundCommand(cmd, stmtCtx, depth)
 	}
 }
 
-func inspectCompoundCommand(cmd syntax.Command, inPipe bool, hdocs []*syntax.Word, hereStrings []string, depth int) (string, bool) {
+func inspectCompoundCommand(cmd syntax.Command, stdin shellStdinCtx, depth int) (string, bool) {
 	var found string
 	var blocked bool
 	syntax.Walk(cmd, func(n syntax.Node) bool {
@@ -423,17 +428,20 @@ func inspectCompoundCommand(cmd syntax.Command, inPipe bool, hdocs []*syntax.Wor
 		}
 		switch node := n.(type) {
 		case *syntax.Stmt:
-			if fb, b := inspectShellStmt(node, inPipe, hdocs, hereStrings, depth); b {
+			childCtx := stdin
+			if fb, b := inspectShellStmtCtx(node, &childCtx, depth); b {
 				found, blocked = fb, true
 			}
 			return false
 		case *syntax.CmdSubst:
-			if fb, b := inspectShellStmts(node.Stmts, inPipe, hdocs, hereStrings, depth+1); b {
+			childCtx := stdin
+			if fb, b := inspectShellStmtsCtx(node.Stmts, &childCtx, depth+1); b {
 				found, blocked = fb, true
 			}
 			return false
 		case *syntax.ProcSubst:
-			if fb, b := inspectShellStmts(node.Stmts, inPipe, hdocs, hereStrings, depth+1); b {
+			childCtx := stdin
+			if fb, b := inspectShellStmtsCtx(node.Stmts, &childCtx, depth+1); b {
 				found, blocked = fb, true
 			}
 			return false

@@ -261,7 +261,14 @@ func (s *callGuardState) handleWrapperFlag(tok string, hasDynamic bool) (string,
 		}
 		return "", false
 	}
-	if wrapperOptionTakesArg(s.wrapperCmd, tok) {
+	takesArg, unknownCluster := parseWrapperFlag(s.wrapperCmd, tok)
+	if unknownCluster {
+		//Why: Fail closed on unknown short-option clusters for wrappers with
+		// argument-taking flags so an unrecognized cluster cannot misalign the
+		// wrapped command position (e.g. `sudo -z foo gh auth token`).
+		return "wrapper-unknown-flag", true
+	}
+	if takesArg {
 		s.skipNextWrapperArg = true
 	}
 	return "", false
