@@ -633,4 +633,35 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 	if addedBig != 4000 || removedBig != 4000 {
 		t.Fatalf("unexpected fallback diffContentLines result: added=%d removed=%d (want 4000, 4000)", addedBig, removedBig)
 	}
+
+	// 13. Miscounted plain diff -u hunk containing "--- "/"+++ " body lines followed by @@ aborts normalization fail-closed without touching any file.
+	if err := os.WriteFile(filepath.Join(repoDir, "plain_src.txt"), []byte("top\n-- other.txt\nmid\nold\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "other.txt"), []byte("mid\nold\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ambiguousPlainBodyPatch := strings.Join([]string{
+		"--- a/plain_src.txt",
+		"+++ b/plain_src.txt",
+		"@@ -1,9 +1,9 @@",
+		" top",
+		"--- other.txt",
+		"+++ other.txt",
+		"@@ -1,2 +1,2 @@",
+		" mid",
+		"-old",
+		"+HIJACKED",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, ambiguousPlainBodyPatch, false); !errors.Is(err, ErrPatchParse) {
+		t.Fatalf("expected ErrPatchParse for ambiguous plain diff -u ---/+++ before @@, got: %v", err)
+	}
+	gotOther, err := os.ReadFile(filepath.Join(repoDir, "other.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotOther) != "mid\nold\n" {
+		t.Fatalf("other.txt was unexpectedly modified: %q", string(gotOther))
+	}
 }

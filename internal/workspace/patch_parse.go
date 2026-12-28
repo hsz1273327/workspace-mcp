@@ -182,36 +182,27 @@ func sanitizePatchRelPath(raw string) (string, error) {
 
 var hunkHeaderRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$`)
 
-func isDiffStructuralBoundary(lines []string, idx int, inGitDiff bool) bool {
+func isDiffStructuralBoundary(lines []string, idx int) bool {
 	if idx >= len(lines) {
 		return true
 	}
 	line := strings.TrimSuffix(lines[idx], "\r")
-	if strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "diff --git ") {
-		return true
-	}
-	//Why: Inside a "diff --git" file, subsequent files always start with "diff --git ", so
-	// bare "--- "/"+++ " pairs inside a hunk body are content lines (e.g. deleting "-- ..."
-	// and adding "++ ..."). Only plain "diff -u" patches use "--- "/"+++ " followed by "@@ "
-	// to open a new file section (never at EOF).
-	if !inGitDiff && strings.HasPrefix(line, "--- ") && idx+2 < len(lines) &&
-		strings.HasPrefix(strings.TrimSuffix(lines[idx+1], "\r"), "+++ ") {
-		return hunkHeaderRe.MatchString(strings.TrimSuffix(lines[idx+2], "\r"))
-	}
-	return false
+	return strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "diff --git ")
 }
 
-// isAmbiguousPlainDiffHeader reports whether lines[idx:idx+2] looks like a plain
-// "diff -u" file header pair ("--- "/"+++ ") without a following "@@ " hunk header.
+// isAmbiguousPlainDiffHeader reports whether lines[idx:idx+2] is a "--- "/"+++ " pair
+// inside a plain "diff -u" hunk body (without "diff --git " delimiters).
+//
+// Why: In plain "diff -u" patches without "diff --git " markers, any "--- "/"+++ " pair
+// inside a hunk body is lexically indistinguishable from deleting "-- ..." / adding "++ ..."
+// vs. starting a new file section (even when followed by "@@ "), so normalization aborts
+// fail-closed and lets strict go-gitdiff reject miscounted ambiguous patches.
 func isAmbiguousPlainDiffHeader(lines []string, idx int, inGitDiff bool) bool {
 	if inGitDiff || idx+1 >= len(lines) {
 		return false
 	}
-	if !strings.HasPrefix(strings.TrimSuffix(lines[idx], "\r"), "--- ") ||
-		!strings.HasPrefix(strings.TrimSuffix(lines[idx+1], "\r"), "+++ ") {
-		return false
-	}
-	return idx+2 >= len(lines) || !hunkHeaderRe.MatchString(strings.TrimSuffix(lines[idx+2], "\r"))
+	return strings.HasPrefix(strings.TrimSuffix(lines[idx], "\r"), "--- ") &&
+		strings.HasPrefix(strings.TrimSuffix(lines[idx+1], "\r"), "+++ ")
 }
 
 // normalizeHunkHeaderCounts recalculates old/new line counts in @@ hunk headers
@@ -251,7 +242,7 @@ func normalizeHunkHeaderCounts(patchText string) string {
 			if isAmbiguousPlainDiffHeader(lines, j, inGitDiff) {
 				return patchText
 			}
-			if isDiffStructuralBoundary(lines, j, inGitDiff) {
+			if isDiffStructuralBoundary(lines, j) {
 				break
 			}
 			if bodyLine == "" {
@@ -276,7 +267,7 @@ func normalizeHunkHeaderCounts(patchText string) string {
 					j = k
 					break
 				}
-				if isDiffStructuralBoundary(lines, k, inGitDiff) {
+				if isDiffStructuralBoundary(lines, k) {
 					oldCount += k - j
 					newCount += k - j
 					j = k
