@@ -89,6 +89,94 @@ func TestApplyPatchTolerantHunkCountsAndFuzzyOffset(t *testing.T) {
 	if after, _ := os.ReadFile(filepath.Join(repoDir, "dup.txt")); string(after) != dup {
 		t.Fatalf("dup.txt was modified despite ambiguous failure")
 	}
+
+	// 4. Under-counted modify hunk (@@ -1,1 +1,1 @@ with 3 old / 4 new body lines) recalculates and applies cleanly.
+	if err := os.WriteFile(filepath.Join(repoDir, "under_mod.txt"), []byte("a\nb\nc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	underModPatch := strings.Join([]string{
+		"diff --git a/under_mod.txt b/under_mod.txt",
+		"--- a/under_mod.txt",
+		"+++ b/under_mod.txt",
+		"@@ -1,1 +1,1 @@",
+		" a",
+		"-b",
+		"+B1",
+		"+B2",
+		" c",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, underModPatch, false); err != nil {
+		t.Fatalf("under-counted modify ApplyPatch failed: %v", err)
+	}
+	gotUnderMod, err := os.ReadFile(filepath.Join(repoDir, "under_mod.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotUnderMod) != "a\nB1\nB2\nc\n" {
+		t.Fatalf("unexpected under_mod.txt content: %q", string(gotUnderMod))
+	}
+
+	// 5. Omitted single-line count header (@@ -1 +1 @@) with multi-line body recalculates and applies cleanly.
+	if err := os.WriteFile(filepath.Join(repoDir, "omitted_count.txt"), []byte("x\ny\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	omittedCountPatch := strings.Join([]string{
+		"diff --git a/omitted_count.txt b/omitted_count.txt",
+		"--- a/omitted_count.txt",
+		"+++ b/omitted_count.txt",
+		"@@ -1 +1 @@",
+		" x",
+		"-y",
+		"+Y1",
+		"+Y2",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, omittedCountPatch, false); err != nil {
+		t.Fatalf("omitted-count ApplyPatch failed: %v", err)
+	}
+	gotOmitted, err := os.ReadFile(filepath.Join(repoDir, "omitted_count.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotOmitted) != "x\nY1\nY2\n" {
+		t.Fatalf("unexpected omitted_count.txt content: %q", string(gotOmitted))
+	}
+
+	// 6. Under-counted create hunk (@@ -0,0 +1 @@ with 2 added lines) and under-counted delete hunk (@@ -1,1 +0,1 @@ with 2 deleted lines).
+	if err := os.WriteFile(filepath.Join(repoDir, "deleted_under.txt"), []byte("d1\nd2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	createDeletePatch := strings.Join([]string{
+		"diff --git a/created_under.txt b/created_under.txt",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/created_under.txt",
+		"@@ -0,0 +1 @@",
+		"+c1",
+		"+c2",
+		"diff --git a/deleted_under.txt b/deleted_under.txt",
+		"deleted file mode 100644",
+		"--- a/deleted_under.txt",
+		"+++ /dev/null",
+		"@@ -1,1 +0,1 @@",
+		"-d1",
+		"-d2",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, createDeletePatch, false); err != nil {
+		t.Fatalf("under-counted create/delete ApplyPatch failed: %v", err)
+	}
+	gotCreated, err := os.ReadFile(filepath.Join(repoDir, "created_under.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotCreated) != "c1\nc2\n" {
+		t.Fatalf("unexpected created_under.txt content: %q", string(gotCreated))
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "deleted_under.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted_under.txt to be removed, stat err=%v", err)
+	}
 }
 
 func TestEditFileMultiFileAtomicCreateModifyDeleteAndDryRun(t *testing.T) {
@@ -428,6 +516,49 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 	}
 	if _, err := svc.ApplyPatch(alias, hunkSB.String(), true); !errors.Is(err, ErrPatchInvalidInput) {
 		t.Fatalf("expected MaxPatchHunksPerFile rejection, got: %v", err)
+	}
+
+	// 2b. MaxPatchTotalHunks rejects multi-file patches whose combined hunks exceed the aggregate cap
+	// (each file stays below MaxPatchHunksPerFile) and allows dry-run at exactly MaxPatchTotalHunks.
+	const hunksPerMultiFile = 25
+	fullFiles := MaxPatchTotalHunks / hunksPerMultiFile
+	remainder := MaxPatchTotalHunks % hunksPerMultiFile
+	var exactSB strings.Builder
+	for f := 0; f < fullFiles; f++ {
+		name := fmt.Sprintf("total_hunks_%02d.txt", f)
+		var content strings.Builder
+		fmt.Fprintf(&exactSB, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n", name, name, name, name)
+		for h := 0; h < hunksPerMultiFile; h++ {
+			lineNum := h + 1
+			fmt.Fprintf(&content, "old-%d-%d\n", f, h)
+			fmt.Fprintf(&exactSB, "@@ -%d,1 +%d,1 @@\n-old-%d-%d\n+new-%d-%d\n", lineNum, lineNum, f, h, f, h)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(content.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if remainder > 0 {
+		name := "total_hunks_rem.txt"
+		var content strings.Builder
+		fmt.Fprintf(&exactSB, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n", name, name, name, name)
+		for h := 0; h < remainder; h++ {
+			lineNum := h + 1
+			fmt.Fprintf(&content, "rem-old-%d\n", h)
+			fmt.Fprintf(&exactSB, "@@ -%d,1 +%d,1 @@\n-rem-old-%d\n+rem-new-%d\n", lineNum, lineNum, h, h)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(content.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := svc.ApplyPatch(alias, exactSB.String(), true); err != nil {
+		t.Fatalf("expected dry-run success at exact MaxPatchTotalHunks (%d), got: %v", MaxPatchTotalHunks, err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "total_hunks_extra.txt"), []byte("extra-old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exceedPatch := exactSB.String() + "diff --git a/total_hunks_extra.txt b/total_hunks_extra.txt\n--- a/total_hunks_extra.txt\n+++ b/total_hunks_extra.txt\n@@ -1,1 +1,1 @@\n-extra-old\n+extra-new\n"
+	if _, err := svc.ApplyPatch(alias, exceedPatch, true); !errors.Is(err, ErrPatchInvalidInput) {
+		t.Fatalf("expected MaxPatchTotalHunks rejection for %d hunks, got: %v", MaxPatchTotalHunks+1, err)
 	}
 
 	// 3. edit_file replace_all projected-size guard prevents memory amplification past MaxPatchFileBytes.
