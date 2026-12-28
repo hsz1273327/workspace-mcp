@@ -65,6 +65,7 @@ func TestIsRecognizedTestCommand_RejectsForgedNoOps(t *testing.T) {
 		`echo 'go test -race ./...' && true`,
 		`make -n test`,
 		`just --dry-run test`,
+		"set -euo pipefail\ngofmt -l .\ngo test -race ./...",
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected forged/non-executing command %q to be rejected", bad)
@@ -74,7 +75,6 @@ func TestIsRecognizedTestCommand_RejectsForgedNoOps(t *testing.T) {
 	for _, good := range []string{
 		`go test -race -count=1 ./...`,
 		`GOOS=linux go vet ./...`,
-		"set -euo pipefail\ngofmt -l .\ngo test -race ./...",
 		`npm run test:unit`,
 		`python3 -m unittest discover`,
 		`bash -c 'go test ./...'`,

@@ -9,220 +9,45 @@ import (
 
 const maxTestCmdDepth = 4
 
-// isRecognizedTestCommandDepth parses a shell script with mvdan.cc/sh/v3/syntax and
-// checks whether at least one executed command invokes a recognized test, lint, vet,
-// or verification runner whose non-zero exit status cannot be masked by shell control flow.
+// isRecognizedTestCommandDepth parses a shell command with mvdan.cc/sh/v3/syntax and
+// verifies that it is a single-step invocation of a recognized test, lint, vet, or
+// verification runner whose non-zero exit status cannot be masked by shell control flow.
 func isRecognizedTestCommandDepth(command string, depth int) bool {
 	if depth > maxTestCmdDepth {
 		return false
 	}
-	//Why: Walk the AST directly and fail closed on parse errors, negation (!), OR-fallback (||),
-	// background (&), coprocesses, pipelines (|), or grouping constructs so `go test || true`,
-	// `go test && echo ok\ntrue`, `false && set -e\ngo test\ntrue`, `! go test`, and
-	// `go test | cat` cannot forge verified `[test]` checkpoint evidence with exit code 0.
+	//Why: Enforce a strict single-step contract (one top-level simple CallExpr, optional
+	// `time` prefix, zero `&&`/`||`/`|` chaining, zero multi-line scripts, and zero
+	// helper commands like `cd`/`gofmt`/`set -e`) so control-flow masking, shell-state
+	// poisoning, directory-escape chains, and helper side effects are eliminated as a class.
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
-	if err != nil || len(file.Stmts) == 0 {
+	if err != nil || len(file.Stmts) != 1 {
 		return false
 	}
 	if hasTestCmdOrProcSubst(file) {
 		//Why: Reject command/process substitutions (`$(...)`, `<(...)`, `>(...)`) anywhere
-		// in a test-evidence command (including helper args like `: $(printf ... > Makefile)`
-		// and `[[ -n $(...) ]]`) so arbitrary staging/side-effect commands cannot hide inside helpers.
+		// in a test-evidence command so arbitrary staging/side-effect commands cannot hide inside args.
 		return false
 	}
-
-	//Why: Strict allowlist contract (instead of simulating Bash control flow / errexit):
-	//   1) A single top-level statement: simple CallExpr, optional `time`, or terminal `&&`
-	//      chain (no `set` inside `&&`).
-	//   2) A multi-line script whose FIRST statement is an unconditional `set -e` /
-	//      `set -euo pipefail` / `set -o errexit`, followed exclusively by simple single
-	//      CallExpr (or benign declarative) statements with no `set +e` and no `&&`/`||`/`|`.
-	if len(file.Stmts) == 1 {
-		matched, unsafe := evalSingleTestStmt(file.Stmts[0], true, depth)
-		return matched && !unsafe
+	stmt := file.Stmts[0]
+	if stmt == nil || stmt.Negated || stmt.Background || stmt.Coprocess || hasUnsafeTestStmtRedirs(stmt) {
+		return false
 	}
-	firstArgv, ok := decodeSimpleCallArgv(file.Stmts[0])
+	if tc, ok := stmt.Cmd.(*syntax.TimeClause); ok {
+		stmt = tc.Stmt
+		if stmt == nil || stmt.Negated || stmt.Background || stmt.Coprocess || hasUnsafeTestStmtRedirs(stmt) {
+			return false
+		}
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
 	if !ok {
 		return false
 	}
-	enabled, changed := inspectSetErrexit(firstArgv)
-	if !changed || !enabled {
+	argv, dyn := decodeCallExprArgvDyn(call)
+	if len(argv) == 0 || hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
 		return false
 	}
-	matched := false
-	for _, stmt := range file.Stmts[1:] {
-		if stmt == nil {
-			continue
-		}
-		if hasUnsafeTestStmtRedirs(stmt) {
-			return false
-		}
-		if stmt.Negated || stmt.Background || stmt.Coprocess {
-			return false
-		}
-		switch cmd := stmt.Cmd.(type) {
-		case nil, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
-			continue
-		case *syntax.DeclClause:
-			if !isAllowedTestDeclClause(cmd) {
-				return false
-			}
-			continue
-		case *syntax.TimeClause:
-			argv, dyn, ok := decodeSimpleCallArgvDyn(cmd.Stmt)
-			if !ok || hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
-				return false
-			}
-			rest, restDyn := stripLeadingEnvAssignsDyn(argv, dyn)
-			if _, changed := inspectSetErrexit(rest); changed {
-				return false
-			}
-			if matchRecognizedTestArgv(argv, dyn, depth) {
-				matched = true
-			} else if !isAllowedTestHelperCommand(rest, restDyn) {
-				return false
-			}
-		case *syntax.CallExpr:
-			argv, dyn := decodeCallExprArgvDyn(cmd)
-			if len(argv) == 0 {
-				continue
-			}
-			if hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
-				return false
-			}
-			rest, restDyn := stripLeadingEnvAssignsDyn(argv, dyn)
-			if _, changed := inspectSetErrexit(rest); changed {
-				return false
-			}
-			if matchRecognizedTestArgv(argv, dyn, depth) {
-				matched = true
-			} else if !isAllowedTestHelperCommand(rest, restDyn) {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return matched
-}
-
-// isAllowedTestHelperCommand strictly allowlists harmless setup/reporting commands
-// that may accompany a recognized test command in a `&&` chain or `set -e` script.
-//
-// Why: An allowlist eliminates shell-state poisoning (`hash -p /bin/true go`, `enable`,
-// `alias`, `read`, `unset PATH`) and staging commands (`mkdir`/`printf`) without playing
-// denylist whack-a-mole.
-func isAllowedTestHelperCommand(rest []string, restDyn []bool) bool {
-	if len(rest) == 0 {
-		return true
-	}
-	switch strings.ToLower(rest[0]) {
-	case "cd", "pushd":
-		//Why: Constrain `cd`/`pushd` in test commands to static relative paths within
-		// the repository working tree: reject dynamic expansions (`cd $PWD/..`,
-		// `cd $TEST_DIR`), bare `cd --` (which jumps to $HOME), and absolute/`..` paths.
-		if len(restDyn) > 1 && hasAnyDynArg(restDyn[1:], len(restDyn)-1) {
-			return false
-		}
-		args := rest[1:]
-		if len(args) > 0 && args[0] == "--" {
-			if len(args) != 2 {
-				return false
-			}
-			args = args[1:]
-		}
-		return len(args) == 1 && isSafeRelativeSubpath(args[0])
-	case "gofmt", "goimports":
-		//Why: Allow only read-only formatting checks (`-l`, `-d`, `-e`, `-s`) on safe
-		// relative paths so helpers cannot mutate files via `-w` or `-r` before tests run.
-		if len(restDyn) > 1 && hasAnyDynArg(restDyn[1:], len(restDyn)-1) {
-			return false
-		}
-		for _, a := range rest[1:] {
-			if strings.HasPrefix(a, "-") {
-				switch a {
-				case "-l", "-d", "-e", "-s":
-					continue
-				default:
-					return false
-				}
-			}
-			if !isSafeRelativeSubpath(a) {
-				return false
-			}
-		}
-		return true
-	case "popd", "pwd", "echo", "true", "test", "[", ":":
-		return true
-	}
-	return false
-}
-
-func stripLeadingEnvAssignsDyn(argv []string, dyn []bool) ([]string, []bool) {
-	i := 0
-	for i < len(argv) && isShellEnvAssignment(argv[i]) {
-		i++
-	}
-	var restDyn []bool
-	if i < len(dyn) {
-		restDyn = dyn[i:]
-	}
-	return argv[i:], restDyn
-}
-
-// inspectSetErrexit returns (errexitEnabled, isSetCmd). It strictly allowlists only
-// safe shell-strictness options (`-e`, `-u`, `-o errexit|pipefail|nounset`) so
-// state-mutating flags such as `-a` / `-o allexport` or `+e` are always rejected.
-func inspectSetErrexit(argv []string) (bool, bool) {
-	if len(argv) < 2 || argv[0] != "set" {
-		return false, false
-	}
-	enabled := false
-	for i := 1; i < len(argv); i++ {
-		tok := argv[i]
-		if tok == "-o" {
-			if i+1 >= len(argv) {
-				return false, true
-			}
-			switch argv[i+1] {
-			case "errexit":
-				enabled = true
-			case "pipefail", "nounset":
-				// safe strictness option
-			default:
-				return false, true
-			}
-			i++
-			continue
-		}
-		if strings.HasPrefix(tok, "-") && len(tok) > 1 && !strings.HasPrefix(tok, "--") {
-			for j := 1; j < len(tok); j++ {
-				switch tok[j] {
-				case 'e':
-					enabled = true
-				case 'u':
-					// safe strictness option
-				case 'o':
-					if j != len(tok)-1 || i+1 >= len(argv) {
-						return false, true
-					}
-					switch argv[i+1] {
-					case "errexit":
-						enabled = true
-					case "pipefail", "nounset":
-					default:
-						return false, true
-					}
-					i++
-				default:
-					return false, true
-				}
-			}
-			continue
-		}
-		return false, true
-	}
-	return enabled, true
+	return matchRecognizedTestArgv(argv, dyn, depth)
 }
 
 // hasDisallowedLeadingEnvAssigns enforces isAllowedTestEnvAssignment on EVERY
@@ -625,26 +450,6 @@ func decodeCallExprArgvDyn(cmd *syntax.CallExpr) ([]string, []bool) {
 	return argv, dyn
 }
 
-func decodeSimpleCallArgv(stmt *syntax.Stmt) ([]string, bool) {
-	argv, _, ok := decodeSimpleCallArgvDyn(stmt)
-	return argv, ok
-}
-
-func decodeSimpleCallArgvDyn(stmt *syntax.Stmt) ([]string, []bool, bool) {
-	if stmt == nil || stmt.Negated || stmt.Background || stmt.Coprocess {
-		return nil, nil, false
-	}
-	if hasUnsafeTestStmtRedirs(stmt) {
-		return nil, nil, false
-	}
-	call, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok {
-		return nil, nil, false
-	}
-	argv, dyn := decodeCallExprArgvDyn(call)
-	return argv, dyn, true
-}
-
 // hasUnsafeTestStmtRedirs rejects any redirection on a test-evidence statement
 // that could write a fake Makefile/config file (e.g. `echo 'test: ; true' > Makefile`)
 // or feed inline test definitions over stdin/heredocs (`make -f - test <<'EOF'`).
@@ -689,63 +494,6 @@ func isAllowedTestRedir(r *syntax.Redirect) bool {
 	}
 }
 
-func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (matched, unsafe bool) {
-	if stmt == nil {
-		return false, false
-	}
-	if hasUnsafeTestStmtRedirs(stmt) {
-		return false, true
-	}
-	if stmt.Negated || stmt.Background || stmt.Coprocess {
-		return false, true
-	}
-	switch cmd := stmt.Cmd.(type) {
-	case nil, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
-		return false, false
-	case *syntax.DeclClause:
-		if !isAllowedTestDeclClause(cmd) {
-			return false, true
-		}
-		return false, false
-	case *syntax.TimeClause:
-		return evalSingleTestStmt(cmd.Stmt, allowAndChain, depth)
-	case *syntax.BinaryCmd:
-		if !allowAndChain || cmd.Op != syntax.AndStmt {
-			return false, true
-		}
-		lm, lu := evalSingleTestStmt(cmd.X, true, depth)
-		if lu {
-			return false, true
-		}
-		rm, ru := evalSingleTestStmt(cmd.Y, true, depth)
-		if ru {
-			return false, true
-		}
-		return lm || rm, false
-	case *syntax.CallExpr:
-		argv, dyn := decodeCallExprArgvDyn(cmd)
-		if len(argv) == 0 {
-			return false, false
-		}
-		if hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
-			return false, true
-		}
-		rest, restDyn := stripLeadingEnvAssignsDyn(argv, dyn)
-		if _, changed := inspectSetErrexit(rest); changed {
-			return false, true
-		}
-		if matchRecognizedTestArgv(argv, dyn, depth) {
-			return true, false
-		}
-		if !isAllowedTestHelperCommand(rest, restDyn) {
-			return false, true
-		}
-		return false, false
-	default:
-		return false, true
-	}
-}
-
 // isAllowedTestEnvAssignment uses a strict allowlist so runner-affecting env vars
 // (e.g. MAKEFLAGS=-i, PYTEST_ADDOPTS=--version, npm_config_*) cannot bypass flag allowlists.
 func isAllowedTestEnvAssignment(tok string) bool {
@@ -774,26 +522,4 @@ func isAllowedTestEnvAssignment(tok string) bool {
 		return true
 	}
 	return strings.HasPrefix(key, "WORKSPACE_MCP_") || strings.HasPrefix(key, "TEST_") || strings.HasPrefix(key, "E2E_")
-}
-
-func isAllowedTestDeclClause(cmd *syntax.DeclClause) bool {
-	//Why: Validate exported/declared env vars with the same allowlist as inline
-	// assignments so `set -e; export MAKEFLAGS=-i; make test` cannot bypass flags.
-	for _, a := range cmd.Args {
-		if a == nil || a.Name == nil {
-			return false
-		}
-		val := ""
-		if a.Value != nil {
-			if hasDynamicWordPart(a.Value) {
-				return false
-			}
-			v, _ := decodeWordStatic(a.Value)
-			val = v
-		}
-		if !isAllowedTestEnvAssignment(a.Name.Value + "=" + val) {
-			return false
-		}
-	}
-	return true
 }

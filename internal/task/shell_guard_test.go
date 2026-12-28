@@ -270,11 +270,11 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 	if isRecognizedTestCommand("false && set -e\ngo test ./...\ntrue") {
 		t.Fatal("expected conditional set -e not to unmask trailing true")
 	}
-	if !isRecognizedTestCommand("cd sub && go test ./... && echo ok") {
-		t.Fatal("expected terminal && test chain to be accepted")
+	if isRecognizedTestCommand("cd sub && go test ./... && echo ok") {
+		t.Fatal("expected && chain to be rejected under single-step contract")
 	}
-	if !isRecognizedTestCommand("set -e\ngo test ./...\necho done") {
-		t.Fatal("expected unconditional set -e test script to be accepted")
+	if isRecognizedTestCommand("set -e\ngo test ./...\necho done") {
+		t.Fatal("expected multi-line set -e script to be rejected under single-step contract")
 	}
 	if isRecognizedTestCommand("set -e\nfalse && go test ./...\ntrue") {
 		t.Fatal("expected non-terminal && under set -e masked by trailing true to be rejected")
@@ -297,14 +297,14 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 	if isRecognizedTestCommand("export GOFLAGS=-mod=mod\ngo test ./...") {
 		t.Fatal("expected multi-line script without leading set -e to be rejected")
 	}
-	if !isRecognizedTestCommand("set -e\nexport GOFLAGS=-mod=mod\ngo test ./...") {
-		t.Fatal("expected export prefix under leading set -e before go test to be accepted")
+	if isRecognizedTestCommand("set -e\nexport GOFLAGS=-mod=mod\ngo test ./...") {
+		t.Fatal("expected multi-line set -e + export script to be rejected under single-step contract")
 	}
 	if !isRecognizedTestCommand("GOFLAGS=-mod=mod go test ./...") {
 		t.Fatal("expected single-line env assignment before go test to be accepted")
 	}
-	if !isRecognizedTestCommand("[[ -f go.mod ]] && go test ./...") {
-		t.Fatal("expected test clause prefix before go test to be accepted")
+	if isRecognizedTestCommand("[[ -f go.mod ]] && go test ./...") {
+		t.Fatal("expected [[ ... ]] && go test chain to be rejected under single-step contract")
 	}
 	if !isRecognizedTestCommand("time go test ./...") {
 		t.Fatal("expected time prefix before go test to be accepted")
