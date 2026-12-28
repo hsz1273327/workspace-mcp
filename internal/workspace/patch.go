@@ -408,14 +408,19 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 	return joinLines(out, newTrailingNL), totalAdded, totalRemoved, nil
 }
 
-func extractOldSequence(lines []diffLine) []string {
+func extractOldSequence(lines []diffLine) ([]string, bool) {
 	seq := make([]string, 0, len(lines))
+	hasContext := false
 	for _, dl := range lines {
-		if dl.kind == diffContext || dl.kind == diffDelete {
+		switch dl.kind {
+		case diffContext:
+			hasContext = true
+			seq = append(seq, dl.text)
+		case diffDelete:
 			seq = append(seq, dl.text)
 		}
 	}
-	return seq
+	return seq, hasContext
 }
 
 func matchLinesAt(origLines []string, start int, seq []string) bool {
@@ -482,8 +487,9 @@ func findHunkMatchesKMP(origLines []string, origIdx int, oldSeq []string, maxMat
 // resolveHunkTargetIdx tries the exact @@ oldStart position first, then falls back
 // to searching the remaining unpatched portion of the file for a unique exact match
 // of the hunk's old-line sequence (context + delete). Zero or >=2 matches fail closed.
+// Hunks without any context lines never fuzzy-relocate and must match at exact oldStart.
 func resolveHunkTargetIdx(relPath string, hi int, h diffHunk, origLines []string, origIdx int, fuzzyBudget *int) (int, error) {
-	oldSeq := extractOldSequence(h.lines)
+	oldSeq, hasContext := extractOldSequence(h.lines)
 	if len(oldSeq) == 0 {
 		targetIdx := h.oldStart
 		if targetIdx < origIdx {
@@ -498,6 +504,18 @@ func resolveHunkTargetIdx(relPath string, hi int, h diffHunk, origLines []string
 	exactIdx := h.oldStart - 1
 	if exactIdx >= origIdx && matchLinesAt(origLines, exactIdx, oldSeq) {
 		return exactIdx, nil
+	}
+	//Why: Require at least one context line before permitting fuzzy relocation so a
+	// stale zero-context hunk (delete-only) cannot silently rewrite an unrelated
+	// unique matching line elsewhere in the file.
+	if !hasContext {
+		if exactIdx < origIdx {
+			return 0, newPatchContextMismatchErrorf("%s: hunk %d overlaps previous hunk (expected line >= %d, got %d)", relPath, hi+1, origIdx+1, h.oldStart)
+		}
+		if exactIdx > len(origLines) {
+			return 0, newPatchContextMismatchErrorf("%s: hunk %d starts at line %d beyond EOF (%d lines)", relPath, hi+1, h.oldStart, len(origLines))
+		}
+		return 0, newPatchContextMismatchErrorf("%s: hunk %d has no context lines and does not match at line %d", relPath, hi+1, h.oldStart)
 	}
 
 	//Why: Use O(N+M) KMP with a hard per-file comparison budget so fuzzy relocation

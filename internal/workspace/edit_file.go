@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -254,8 +255,6 @@ func stageEditFileOp(root *os.Root, safeRoot *security.SafeRoot, relPath string,
 func applyTextEdits(relPath string, orig []byte, edits []TextEdit) ([]byte, int, int, int, error) {
 	cur := string(orig)
 	totalApplied := 0
-	totalAdded := 0
-	totalRemoved := 0
 
 	for i, ed := range edits {
 		if ed.Target == "" {
@@ -284,12 +283,11 @@ func applyTextEdits(relPath string, orig []byte, edits []TextEdit) ([]byte, int,
 			cur = strings.Replace(cur, ed.Target, ed.Replacement, 1)
 		}
 		totalApplied += appliedCount
-		added, removed := diffTextEditLines(ed.Target, ed.Replacement)
-		totalAdded += added * appliedCount
-		totalRemoved += removed * appliedCount
 	}
 
-	return []byte(cur), totalApplied, totalAdded, totalRemoved, nil
+	updated := []byte(cur)
+	totalAdded, totalRemoved := diffContentLines(orig, updated)
+	return updated, totalApplied, totalAdded, totalRemoved, nil
 }
 
 func validateEditFileBudgets(ops []EditFileOperation) error {
@@ -314,25 +312,59 @@ func validateEditFileBudgets(ops []EditFileOperation) error {
 	return nil
 }
 
-// diffTextEditLines computes the changed line counts for one literal edit by trimming
-// unchanged prefix and suffix lines between target and replacement.
-func diffTextEditLines(target, replacement string) (added, removed int) {
-	if target == replacement {
+// diffContentLines computes exact minimal added/removed line counts between old and new
+// file bytes using a bounded Myers O((n+m)*d) forward diff after trimming common prefix/suffix.
+func diffContentLines(oldBytes, newBytes []byte) (added, removed int) {
+	if bytes.Equal(oldBytes, newBytes) {
 		return 0, 0
 	}
-	oldLines := strings.Split(target, "\n")
-	newLines := strings.Split(replacement, "\n")
+	oldLines, _ := splitLines(oldBytes)
+	newLines, _ := splitLines(newBytes)
 	prefix := 0
 	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
 		prefix++
 	}
-	oldEnd := len(oldLines)
-	newEnd := len(newLines)
+	oldEnd, newEnd := len(oldLines), len(newLines)
 	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
 		oldEnd--
 		newEnd--
 	}
-	return newEnd - prefix, oldEnd - prefix
+	oldMid := oldLines[prefix:oldEnd]
+	newMid := newLines[prefix:newEnd]
+	n, m := len(oldMid), len(newMid)
+	if n == 0 || m == 0 {
+		return m, n
+	}
+	//Why: Compute true file-level line diff counts so replace_all with multiple matches on
+	// the same line (or across distant lines) reports exact diff statistics instead of
+	// multiplying a per-occurrence delta; cap d at maxD to stay bounded on huge rewrites.
+	const maxD = 1024
+	limit := n + m
+	if limit > maxD {
+		limit = maxD
+	}
+	v := make([]int, 2*limit+1)
+	offset := limit
+	for d := 0; d <= limit; d++ {
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
+				x = v[offset+k+1]
+			} else {
+				x = v[offset+k-1] + 1
+			}
+			y := x - k
+			for x < n && y < m && oldMid[x] == newMid[y] {
+				x++
+				y++
+			}
+			v[offset+k] = x
+			if x == n && y == m {
+				return (d + m - n) / 2, (d + n - m) / 2
+			}
+		}
+	}
+	return m, n
 }
 
 func countTextLines(b []byte) int {

@@ -201,6 +201,19 @@ func isDiffStructuralBoundary(lines []string, idx int, inGitDiff bool) bool {
 	return false
 }
 
+// isAmbiguousPlainDiffHeader reports whether lines[idx:idx+2] looks like a plain
+// "diff -u" file header pair ("--- "/"+++ ") without a following "@@ " hunk header.
+func isAmbiguousPlainDiffHeader(lines []string, idx int, inGitDiff bool) bool {
+	if inGitDiff || idx+1 >= len(lines) {
+		return false
+	}
+	if !strings.HasPrefix(strings.TrimSuffix(lines[idx], "\r"), "--- ") ||
+		!strings.HasPrefix(strings.TrimSuffix(lines[idx+1], "\r"), "+++ ") {
+		return false
+	}
+	return idx+2 >= len(lines) || !hunkHeaderRe.MatchString(strings.TrimSuffix(lines[idx+2], "\r"))
+}
+
 // normalizeHunkHeaderCounts recalculates old/new line counts in @@ hunk headers
 // from the actual hunk body up to the next structural boundary (next @@, diff --git,
 // next ---/+++ file header, or EOF) before delegating to go-gitdiff.
@@ -231,6 +244,12 @@ func normalizeHunkHeaderCounts(patchText string) string {
 		j := i + 1
 		for ; j < len(lines); j++ {
 			bodyLine := strings.TrimSuffix(lines[j], "\r")
+			//Why: In plain "diff -u" patches (no "diff --git " markers), a "--- "/"+++ " pair
+			// without a following "@@ " hunk header is ambiguous between a truncated/header-only
+			// next file section and body lines, so abort normalization and let strict parsing fail closed.
+			if isAmbiguousPlainDiffHeader(lines, j, inGitDiff) {
+				return patchText
+			}
 			if isDiffStructuralBoundary(lines, j, inGitDiff) {
 				break
 			}
@@ -241,6 +260,9 @@ func normalizeHunkHeaderCounts(patchText string) string {
 				k := j + 1
 				for k < len(lines) && strings.TrimSuffix(lines[k], "\r") == "" {
 					k++
+				}
+				if isAmbiguousPlainDiffHeader(lines, k, inGitDiff) {
+					return patchText
 				}
 				if isDiffStructuralBoundary(lines, k, inGitDiff) {
 					break

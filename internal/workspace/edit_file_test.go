@@ -502,4 +502,64 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 	if _, err := svc.ApplyPatch(alias, miscountDashPatch, false); err != nil {
 		t.Fatalf("ApplyPatch failed on miscounted end-of-hunk ---/+++: %v", err)
 	}
+
+	// 7. Zero-context stale hunk must fail closed instead of fuzzy-relocating to an unrelated unique line.
+	if err := os.WriteFile(filepath.Join(repoDir, "zero_ctx.txt"), []byte("line1\nfoo\nline3\nline4\nchanged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	zeroCtxStalePatch := strings.Join([]string{
+		"diff --git a/zero_ctx.txt b/zero_ctx.txt",
+		"--- a/zero_ctx.txt",
+		"+++ b/zero_ctx.txt",
+		"@@ -5,1 +5,1 @@",
+		"-foo",
+		"+bar",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, zeroCtxStalePatch, false); !errors.Is(err, ErrPatchContextMismatch) {
+		t.Fatalf("expected ErrPatchContextMismatch for zero-context stale hunk, got: %v", err)
+	}
+	gotZeroCtx, err := os.ReadFile(filepath.Join(repoDir, "zero_ctx.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotZeroCtx) != "line1\nfoo\nline3\nline4\nchanged\n" {
+		t.Fatalf("zero_ctx.txt was unexpectedly modified: %q", string(gotZeroCtx))
+	}
+
+	// 8. Miscounted plain diff -u hunk followed by a truncated/header-only second file section aborts normalization and fails with ErrPatchParse.
+	if err := os.WriteFile(filepath.Join(repoDir, "plain_a.txt"), []byte("one\ntwo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	truncatedPlainPatch := strings.Join([]string{
+		"--- a/plain_a.txt",
+		"+++ b/plain_a.txt",
+		"@@ -1,9 +1,9 @@",
+		" one",
+		"-two",
+		"+TWO",
+		"--- a/plain_b.txt",
+		"+++ b/plain_b.txt",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, truncatedPlainPatch, false); !errors.Is(err, ErrPatchParse) {
+		t.Fatalf("expected ErrPatchParse for truncated plain diff -u second file header, got: %v", err)
+	}
+
+	// 9. edit_file replace_all with multiple matches on the same line reports true line diff count (1 added / 1 removed).
+	if err := os.WriteFile(filepath.Join(repoDir, "same_line.txt"), []byte("keep\nfoo foo foo\nkeep2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.EditFile(alias, []EditFileOperation{{
+		Path:      "same_line.txt",
+		Operation: "modify",
+		Edits:     []TextEdit{{Target: "foo", Replacement: "bar", ReplaceAll: true}},
+	}}, false)
+	if err != nil {
+		t.Fatalf("EditFile same_line replace_all failed: %v", err)
+	}
+	if res.TotalEdits != 3 || res.TotalAdded != 1 || res.TotalRemoved != 1 {
+		t.Fatalf("unexpected same_line stats: applied=%d added=%d removed=%d (want 3, 1, 1)",
+			res.TotalEdits, res.TotalAdded, res.TotalRemoved)
+	}
 }
