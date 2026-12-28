@@ -153,7 +153,7 @@ func matchShellCommandPrefix(tok string) (string, bool) {
 
 func isShellInterpreter(base string) bool {
 	switch base {
-	case "bash", "sh", "zsh", "dash", "ksh":
+	case "bash", "sh", "zsh", "dash", "ksh", "ash", "mksh":
 		return true
 	default:
 		return false

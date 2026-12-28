@@ -68,7 +68,6 @@ func TestIsRecognizedTestCommand_RejectsForgedNoOps(t *testing.T) {
 		`go test -race -count=1 ./...`,
 		`GOOS=linux go vet ./...`,
 		`npm run test:unit`,
-		`python3 -m unittest discover`,
 		`make test`,
 	} {
 		if !isRecognizedTestCommand(good) {

@@ -104,16 +104,19 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 		}
 		return false, false
 	case "ctest":
-		//Why: Boolean-only core ctest flags; omit `--test-dir` and optional-arg `-j`/`--parallel`.
+		//Why: Require explicit `--no-tests=error` so ctest cannot exit 0 on empty suites.
+		if flag == "--no-tests=error" {
+			return false, true
+		}
 		switch name {
 		case "-V", "--verbose", "--output-on-failure", "-Q", "--quiet":
 			return false, !hasEq
 		}
 		return false, false
 	case "rspec":
-		//Why: In RSpec `-c` is a boolean `--color` flag.
+		//Why: In RSpec `-c` is `--color`; `--fail-if-no-examples` prevents 0-example passes.
 		switch name {
-		case "-c", "--fail-fast", "--color", "--no-color":
+		case "-c", "--fail-fast", "--color", "--no-color", "--fail-if-no-examples":
 			return false, !hasEq
 		}
 		return false, false

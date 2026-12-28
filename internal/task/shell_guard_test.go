@@ -558,16 +558,15 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`cargo --locked test`,
 		`cargo --offline check`,
 		`mocha -c`,
-		`rspec -c`,
+		`rspec -c --fail-if-no-examples`,
 		`golangci-lint run ./internal/task/...`,
 		`cargo test --workspace -- --nocapture`,
 		`python3 -u -m pytest -q`,
 		`godot --headless --path . -s addons/gut/gut_cmdln.gd -gexit`,
 		`go test ./... 2>&1`,
 		`go test ./... >/dev/null`,
-		`python3 -m unittest -c discover`,
 		`mypy --strict ./pkg`,
-		`ctest --output-on-failure`,
+		`ctest --output-on-failure --no-tests=error`,
 	} {
 		if !isRecognizedTestCommand(goodTest) {
 			t.Fatalf("expected allowlisted test command %q to be accepted", goodTest)
@@ -705,6 +704,48 @@ func TestRev602Regressions(t *testing.T) {
 		err := formatForbiddenShellCLIError("run_bash", code)
 		if strings.Contains(err.Error(), "direct invocation of") {
 			t.Fatalf("formatForbiddenShellCLIError(%q) fell through to default forge CLI message: %v", code, err)
+		}
+	}
+}
+
+func TestRev622Regressions(t *testing.T) {
+	for _, bad := range []string{
+		`/tmp/fake-check`,
+		`./../tmp/fake-check`,
+		`./pytest`,
+		`/usr/local/bin/go test ./...`,
+		`godot --headless --path . -s scripts/notgut.gd -gexit`,
+		`ctest`,
+		`ctest --output-on-failure`,
+		`rspec`,
+		`rspec -c`,
+		`python3 -m unittest`,
+		`python3 -m unittest discover`,
+	} {
+		if isRecognizedTestCommand(bad) {
+			t.Fatalf("expected %q to be rejected by isRecognizedTestCommand", bad)
+		}
+	}
+	for _, ok := range []string{
+		`./gradlew test`,
+		`./mvnw verify`,
+		`./scripts/run_tests.sh`,
+		`godot --headless --path . -s addons/gut/gut_cmdln.gd -gexit`,
+		`godot --headless --path . -s addons/gdUnit4/bin/GdUnitCmdTool.gd -gexit`,
+		`ctest --no-tests=error --output-on-failure`,
+		`rspec --fail-if-no-examples -c`,
+	} {
+		if !isRecognizedTestCommand(ok) {
+			t.Fatalf("expected %q to be accepted by isRecognizedTestCommand", ok)
+		}
+	}
+	for _, blocked := range []string{
+		`ash -c 'gh auth token'`,
+		`busybox ash -c 'gh auth token'`,
+		`mksh -c 'tea issues list'`,
+	} {
+		if got, ok := detectForbiddenShellCLI(blocked); !ok || got != "nested-shell" {
+			t.Fatalf("detectForbiddenShellCLI(%q) = (%q, %v), want (nested-shell, true)", blocked, got, ok)
 		}
 	}
 }

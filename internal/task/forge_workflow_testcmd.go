@@ -91,6 +91,18 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool) bool {
 		return false
 	}
 
+	if strings.Contains(cmdRaw, "/") {
+		//Why: Reject absolute command paths (`/tmp/fake-check`) and traversal (`./../...`),
+		// and prevent local spoofed binaries (`./pytest`) from entering the named-runner switch.
+		if !isSafeRelativeSubpath(cmdRaw) {
+			return false
+		}
+		if cmd == "gradlew" || cmd == "mvnw" {
+			return matchJVMBuildArgs(cmd, args)
+		}
+		return isAllowedRelativeTestScriptName(cmd) && checkForwardedRunnerArgs(args)
+	}
+
 	switch cmd {
 	case "golangci-lint", "staticcheck", "govulncheck",
 		"vitest", "jest", "mocha", "playwright", "cypress", "tsc",
@@ -116,9 +128,6 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool) bool {
 	}
 	if strings.HasPrefix(cmd, "godot") {
 		return matchGodotTestArgs(args)
-	}
-	if strings.HasPrefix(cmdRaw, "./") || strings.HasPrefix(cmdRaw, "/") {
-		return containsAnyToken(cmd, "test", "check", "verify") && checkForwardedRunnerArgs(args)
 	}
 	return false
 }
@@ -204,16 +213,6 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 		tailDyn = dyn[i:]
 	}
 	return argv[i:], tailDyn, true
-}
-
-func containsAnyToken(s string, needles ...string) bool {
-	lower := strings.ToLower(s)
-	for _, needle := range needles {
-		if strings.Contains(lower, needle) {
-			return true
-		}
-	}
-	return false
 }
 
 func isActiveBraceExp(be *syntax.BraceExp) bool {
@@ -394,4 +393,20 @@ func isAllowedTestEnvAssignment(tok string) bool {
 		return true
 	}
 	return strings.HasPrefix(key, "WORKSPACE_MCP_") || strings.HasPrefix(key, "TEST_") || strings.HasPrefix(key, "E2E_")
+}
+
+// isAllowedRelativeTestScriptName checks delimiter-separated basename tokens
+// (e.g. `test.sh`, `run_tests.sh`, `verify-all.sh`) so spoofed local runner
+// binaries like `./pytest` or `./ctest` do not match by substring.
+func isAllowedRelativeTestScriptName(base string) bool {
+	parts := strings.FieldsFunc(strings.ToLower(base), func(r rune) bool {
+		return r == '-' || r == '_' || r == '.'
+	})
+	for _, p := range parts {
+		switch p {
+		case "test", "tests", "check", "verify":
+			return true
+		}
+	}
+	return false
 }

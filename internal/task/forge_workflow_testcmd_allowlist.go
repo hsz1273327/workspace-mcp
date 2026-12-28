@@ -1,6 +1,7 @@
 package task
 
 import (
+	"path"
 	"strings"
 )
 
@@ -356,7 +357,8 @@ func matchPythonTestArgs(args []string) bool {
 			}
 			mod := strings.ToLower(args[i+1])
 			switch mod {
-			case "pytest", "unittest", "tox", "nox", "ruff", "mypy", "flake8", "pylint":
+			//Why: Omit stdlib `unittest` because it exits 0 on "Ran 0 tests" with no fail-on-empty flag.
+			case "pytest", "tox", "nox", "ruff", "mypy", "flake8", "pylint":
 				return matchStandaloneRunnerArgs(mod, args[i+2:])
 			}
 			return false
@@ -393,10 +395,12 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 	}
 	toxSubcmdChecked := cmd != "tox"
 	vitestSubcmdChecked := cmd != "vitest"
+	requireNoTestsFlag := cmd == "ctest" || cmd == "rspec"
+	seenNoTestsFlag := !requireNoTestsFlag
 	for i := start; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			if !toxSubcmdChecked {
+			if !toxSubcmdChecked || !seenNoTestsFlag {
 				return false
 			}
 			return checkForwardedRunnerArgs(args[i+1:])
@@ -426,6 +430,9 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 		if !ok {
 			return false
 		}
+		if (cmd == "ctest" && a == "--no-tests=error") || (cmd == "rspec" && a == "--fail-if-no-examples") {
+			seenNoTestsFlag = true
+		}
 		if takesArg {
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 				return false
@@ -433,7 +440,7 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 			i++
 		}
 	}
-	return true
+	return seenNoTestsFlag
 }
 
 func matchGodotTestArgs(args []string) bool {
@@ -485,7 +492,7 @@ func matchGodotTestArgs(args []string) bool {
 			if !isSafeRelativeSubpath(val) {
 				return false
 			}
-			if containsAnyToken(val, "gut", "gdunit") {
+			if isAllowedGodotTestScript(val) {
 				matchedTest = true
 			}
 		default:
@@ -523,4 +530,19 @@ func isAllowedMakeTarget(target string) bool {
 		}
 	}
 	return matched
+}
+
+// isAllowedGodotTestScript restricts Godot `-s`/`--script` test evidence to known
+// GUT or GdUnit runner entrypoints instead of arbitrary substring matches like `notgut.gd`.
+func isAllowedGodotTestScript(val string) bool {
+	cleaned := strings.ToLower(path.Clean(val))
+	base := path.Base(cleaned)
+	if strings.HasPrefix(cleaned, "addons/gut/") || strings.HasPrefix(cleaned, "addons/gdunit") {
+		return true
+	}
+	switch base {
+	case "gut_cmdln.gd", "gdunit4_console.gd", "gdunit3_console.gd":
+		return true
+	}
+	return false
 }
