@@ -551,8 +551,9 @@ sideload:
 
       Review checklist & output format:
       1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
-      2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-      3. Respond concisely using this exact structure:
+      2. Honor explicit, clearly reasoned inline scope-boundary comments (`//Why:`, `// Non-goal:`, `// Security boundary:`, allowing optional whitespace or language-appropriate comment prefixes such as `#` or `<!-- -->`) declaring intentional non-goals or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation.
+      3. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+      4. Respond concisely using this exact structure:
          - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
          - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
          - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
@@ -563,8 +564,9 @@ sideload:
 
       Review checklist & output format:
       1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
-      2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-      3. Respond concisely using this exact structure:
+      2. Honor explicit, clearly reasoned inline scope-boundary comments (`//Why:`, `// Non-goal:`, `// Security boundary:`, allowing optional whitespace or language-appropriate comment prefixes such as `#` or `<!-- -->`) declaring intentional non-goals or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation.
+      3. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+      4. Respond concisely using this exact structure:
          - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
          - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
          - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.

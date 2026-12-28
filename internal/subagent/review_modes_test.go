@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"gopkg.in/yaml.v3"
 )
 
 func TestNormalizeReviewMode(t *testing.T) {
@@ -392,17 +393,43 @@ func TestReviewPromptScopeBoundaryGuidance(t *testing.T) {
 		}
 	}
 
-	// Custom diff/full templates must remain intact without unexpected injection.
-	customDiff := BuildReviewPrompt(ReviewPromptInput{
-		Mode:          ReviewModeDiff,
-		Project:       "github.com/example/repo",
-		Template:      "CUSTOM_ONLY_TEMPLATE",
-		ChangeSummary: "M main.go",
-	})
-	if !strings.Contains(customDiff, "CUSTOM_ONLY_TEMPLATE") {
-		t.Fatalf("expected custom template to be preserved:\n%s", customDiff)
+	// Custom diff and full templates must remain intact without unexpected injection.
+	for _, mode := range []ReviewMode{ReviewModeDiff, ReviewModeFull} {
+		customPrompt := BuildReviewPrompt(ReviewPromptInput{
+			Mode:          mode,
+			Project:       "github.com/example/repo",
+			Template:      "CUSTOM_ONLY_TEMPLATE",
+			ChangeSummary: "M main.go",
+		})
+		if !strings.Contains(customPrompt, "CUSTOM_ONLY_TEMPLATE") {
+			t.Fatalf("mode %q expected custom template to be preserved:\n%s", mode, customPrompt)
+		}
+		if strings.Contains(customPrompt, "// Security boundary:") {
+			t.Fatalf("mode %q expected custom template not to be mutated with built-in scope-boundary rule:\n%s", mode, customPrompt)
+		}
 	}
-	if strings.Contains(customDiff, "// Security boundary:") {
-		t.Fatalf("expected custom template not to be mutated with built-in scope-boundary rule:\n%s", customDiff)
+}
+
+func TestConfigExampleReviewPromptsMatchDefaults(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config.example.yaml"))
+	if err != nil {
+		t.Fatalf("read config.example.yaml: %v", err)
+	}
+	var parsed struct {
+		Sideload struct {
+			Subagent struct {
+				ReviewPrompt     string `yaml:"review_prompt"`
+				FullReviewPrompt string `yaml:"full_review_prompt"`
+			} `yaml:"subagent"`
+		} `yaml:"sideload"`
+	}
+	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal config.example.yaml: %v", err)
+	}
+	if got := strings.TrimSpace(parsed.Sideload.Subagent.ReviewPrompt); got != DefaultDiffReviewPrompt {
+		t.Fatalf("config.example.yaml sideload.subagent.review_prompt drifted from DefaultDiffReviewPrompt:\ngot:\n%s\nwant:\n%s", got, DefaultDiffReviewPrompt)
+	}
+	if got := strings.TrimSpace(parsed.Sideload.Subagent.FullReviewPrompt); got != DefaultFullReviewPrompt {
+		t.Fatalf("config.example.yaml sideload.subagent.full_review_prompt drifted from DefaultFullReviewPrompt:\ngot:\n%s\nwant:\n%s", got, DefaultFullReviewPrompt)
 	}
 }
