@@ -252,6 +252,8 @@ type callGuardState struct {
 	shellCmdFlag        bool
 	inEval              bool
 	evalArgs            []string
+	inSource            bool
+	sourceConsumedArg   bool
 	inEnvSplit          bool
 	envSplitStr         string
 	envSplitTail        []string
@@ -361,6 +363,8 @@ func (s *callGuardState) handleCommandWord(tok string, hasSubst bool) (string, b
 	switch {
 	case baseCmd == "eval":
 		s.inEval = true
+	case baseCmd == "source" || baseCmd == ".":
+		s.inSource = true
 	case isShellInterpreter(baseCmd):
 		if fb, blk := s.enterShellInterpreter(); blk {
 			return fb, true
@@ -398,6 +402,29 @@ func (s *callGuardState) handleWrapperFlag(tok string) (string, bool) {
 	return "", false
 }
 
+func (s *callGuardState) handleSourceArg(tok string, hasSubst bool) (string, bool) {
+	if s.sourceConsumedArg {
+		return "", false
+	}
+	if tok == "--" {
+		return "", false
+	}
+	s.sourceConsumedArg = true
+	if hasSubst {
+		//Why: Fail closed on `source <(cmd)` / `. <(cmd)` process substitutions so
+		// dynamically generated scripts cannot bypass forbidden CLI detection.
+		return "command-substitution", true
+	}
+	switch path.Clean(tok) {
+	case "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0":
+		if s.inPipe {
+			return "pipe-to-shell", true
+		}
+		s.shellReadsStdin = true
+	}
+	return "", false
+}
+
 func (s *callGuardState) enterShellInterpreter() (string, bool) {
 	s.shellInterp = true
 	s.shellReadsStdin = true
@@ -417,6 +444,9 @@ func (s *callGuardState) handleArgWord(tok string, hasSubst bool) (string, bool)
 	if s.inEval {
 		s.evalArgs = append(s.evalArgs, tok)
 		return "", false
+	}
+	if s.inSource {
+		return s.handleSourceArg(tok, hasSubst)
 	}
 	if fb, blocked := s.execScan.consumeArg(tok, hasSubst, s.depth); blocked {
 		return fb, true

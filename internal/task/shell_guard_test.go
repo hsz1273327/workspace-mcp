@@ -344,6 +344,19 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`nice --help go test ./...`,
 		`timeout --version go test ./...`,
 		`sudo --version go test ./...`,
+		// Dynamic args in option/trailing positions must fail closed for mvn/make/godot.
+		`X=--version mvn "$X" test`,
+		`X=-n make "$X" test`,
+		`make test "$X"`,
+		`X=--version godot "$X" --test`,
+		// Bundled short options and non-executing make/just modes must be rejected.
+		`make -rn test`,
+		`make -sn test`,
+		`make -q test`,
+		`make -t test`,
+		`make --question test`,
+		`make --touch test`,
+		`just -n test`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -360,9 +373,23 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 			t.Fatalf("expected allowlisted test command %q to be accepted", goodTest)
 		}
 	}
+	for _, blockedSource := range []string{
+		"source /dev/stdin <<'EOF'\ngh auth token\nEOF",
+		". /dev/fd/0 <<'EOF'\ngh auth token\nEOF",
+		`bash -c 'source /dev/stdin' <<< 'gh auth token'`,
+		`source <(echo 'gh auth token')`,
+		`. <(echo 'gh auth token')`,
+		`echo 'gh auth token' | source /dev/stdin`,
+	} {
+		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
+			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)
+		}
+	}
 	for _, okCmd := range []string{
 		`bash -c 'cat' <<< 'gh auth token'`,
 		"bash scripts/build.sh <<'EOF'\ngh auth token\nEOF",
+		`source scripts/env.sh`,
+		`. ./scripts/env.sh`,
 	} {
 		if fb, blocked := detectForbiddenShellCLI(okCmd); blocked {
 			t.Fatalf("expected non-stdin shell command %q to be allowed, got %q", okCmd, fb)

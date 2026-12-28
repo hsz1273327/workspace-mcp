@@ -150,6 +150,26 @@ func inspectSetErrexit(argv []string) (bool, bool) {
 	return enabled, changed
 }
 
+// isDisallowedMakeLikeFlag rejects non-executing modes for make/just/task, including
+// bundled short flags (e.g. `make -rn test`, `make -q test`, `make -t test`, `just -n test`).
+func isDisallowedMakeLikeFlag(cmd, arg string) bool {
+	if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
+		return false
+	}
+	if strings.HasPrefix(arg, "--") {
+		switch arg {
+		case "--dry-run", "--just-print", "--recon", "--question", "--touch", "--version", "--help", "--list", "--summary":
+			return true
+		}
+		return false
+	}
+	short := arg[1:]
+	if cmd == "make" {
+		return strings.ContainsAny(short, "nqtvh")
+	}
+	return strings.ContainsAny(short, "nvVhl")
+}
+
 func isDynAt(dyn []bool, idx int) bool {
 	return idx >= 0 && idx < len(dyn) && dyn[idx]
 }
@@ -207,8 +227,15 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 		}
 		return false
 	case "mvn", "mvnw", "gradle", "gradlew":
-		for i, a := range args {
-			if isDynAt(argDyn, i) || strings.HasPrefix(a, "-") {
+		//Why: Fail closed on any dynamic argument (e.g. `X=--version mvn "$X" test`)
+		// so runtime flag injection cannot exit 0 without executing tests.
+		for i := range args {
+			if isDynAt(argDyn, i) {
+				return false
+			}
+		}
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
 				continue
 			}
 			if containsAnyToken(a, "test", "check", "verify") {
@@ -217,15 +244,16 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 		}
 		return false
 	case "make", "just", "task":
-		//Why: Reject dry-run invocations (`make -n test`, `just --dry-run test`) so
-		// non-executing previews cannot satisfy `[test]` checkpoint gates.
-		for _, a := range args {
-			if a == "-n" || a == "--dry-run" || a == "--just-print" || a == "--recon" {
+		//Why: Fail closed on any dynamic argument (since options like `-n` are valid
+		// after goals, e.g. `make test "$X"`) and reject dry-run/non-executing flags
+		// including bundled short flags (`make -rn test`, `make -q test`, `make -t test`).
+		for i, a := range args {
+			if isDynAt(argDyn, i) || isDisallowedMakeLikeFlag(cmd, a) {
 				return false
 			}
 		}
-		for i, a := range args {
-			if isDynAt(argDyn, i) || strings.HasPrefix(a, "-") || isShellEnvAssignment(a) {
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") || isShellEnvAssignment(a) {
 				continue
 			}
 			if containsAnyToken(a, "test", "check", "lint", "verify") {
@@ -258,10 +286,12 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 		return false
 	}
 	if strings.HasPrefix(cmd, "godot") {
-		for i, a := range args {
+		for i := range args {
 			if isDynAt(argDyn, i) {
-				continue
+				return false
 			}
+		}
+		for _, a := range args {
 			if containsAnyToken(a, "--test", "gut", "gdunit") {
 				return true
 			}
