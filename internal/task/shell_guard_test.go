@@ -474,6 +474,20 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		// Mocha/RSpec `-c` is boolean color, must not swallow `--grep` / `--example`.
 		`mocha -c --grep NoSuchTest`,
 		`rspec -c --example NoSuchTest`,
+		// File-staging output redirects, stdin/heredoc makefiles, mypy -c, unittest -c, and ctest -j -N.
+		`echo 'test: ; true' > Makefile && make test`,
+		"set -e\necho 'test: ; true' > Makefile\nmake test",
+		"make -f - test <<'EOF'\ntest: ; true\nEOF",
+		`make -f - test`,
+		`make -f /dev/stdin test`,
+		`make --makefile=/dev/fd/3 test`,
+		`mypy -c 'pass'`,
+		`mypy --command 'pass'`,
+		`python3 -m unittest -c --help`,
+		`python3 -m unittest -c -k NoSuchTest`,
+		`python3 -m unittest discover -p DoesNotMatch.py`,
+		`ctest -j -N`,
+		`ctest --parallel -N`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -513,6 +527,14 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`cargo test --workspace -- --nocapture`,
 		`python3 -u -m pytest -q`,
 		`godot --headless --path . -s addons/gut/gut_cmdln.gd -gexit`,
+		`go test ./... 2>&1`,
+		`go test ./... >/dev/null`,
+		`python3 -m unittest -c discover`,
+		`mypy --strict ./pkg`,
+		`ctest -j 4`,
+		`ctest -j4`,
+		`ctest --parallel=4 --output-on-failure`,
+		`ctest -j --output-on-failure`,
 	} {
 		if !isRecognizedTestCommand(goodTest) {
 			t.Fatalf("expected allowlisted test command %q to be accepted", goodTest)

@@ -48,6 +48,9 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 		if stmt == nil {
 			continue
 		}
+		if hasUnsafeTestStmtRedirs(stmt) {
+			return false
+		}
 		if stmt.Negated || stmt.Background || stmt.Coprocess {
 			return false
 		}
@@ -568,6 +571,9 @@ func decodeSimpleCallArgvDyn(stmt *syntax.Stmt) ([]string, []bool, bool) {
 	if stmt == nil || stmt.Negated || stmt.Background || stmt.Coprocess {
 		return nil, nil, false
 	}
+	if hasUnsafeTestStmtRedirs(stmt) {
+		return nil, nil, false
+	}
 	call, ok := stmt.Cmd.(*syntax.CallExpr)
 	if !ok {
 		return nil, nil, false
@@ -576,9 +582,56 @@ func decodeSimpleCallArgvDyn(stmt *syntax.Stmt) ([]string, []bool, bool) {
 	return argv, dyn, true
 }
 
+// hasUnsafeTestStmtRedirs rejects any redirection on a test-evidence statement
+// that could write a fake Makefile/config file (e.g. `echo 'test: ; true' > Makefile`)
+// or feed inline test definitions over stdin/heredocs (`make -f - test <<'EOF'`).
+func hasUnsafeTestStmtRedirs(stmt *syntax.Stmt) bool {
+	if stmt == nil {
+		return false
+	}
+	for _, r := range stmt.Redirs {
+		if !isAllowedTestRedir(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowedTestRedir strictly allowlists non-staging redirections (`2>&1`, `>/dev/null`,
+// `2>/dev/null`) while rejecting file writes, heredocs, here-strings, and input redirects.
+func isAllowedTestRedir(r *syntax.Redirect) bool {
+	if r == nil {
+		return true
+	}
+	switch r.Op {
+	case syntax.DplOut:
+		//Why: Allow stdout/stderr fd duplication such as `2>&1` or `1>&2` (static numeric fd or `-`).
+		if r.Word == nil || hasDynamicWordPart(r.Word) {
+			return false
+		}
+		w, _ := decodeWordStatic(r.Word)
+		return w == "-" || isAllASCII(w, isASCIIDigit)
+	case syntax.RdrOut, syntax.AppOut, syntax.RdrClob, syntax.RdrAll, syntax.AppAll:
+		//Why: Only allow discarding output to `/dev/null`; reject file-writing redirections
+		// that could stage a fake Makefile, config file, or test stub before running a test tool.
+		if r.Word == nil || hasDynamicWordPart(r.Word) {
+			return false
+		}
+		w, _ := decodeWordStatic(r.Word)
+		return path.Clean(w) == "/dev/null"
+	default:
+		//Why: Reject heredocs (`<<`, `<<-`, `<<<`), input redirections (`<`, `<>`, `<&`),
+		// and any other redirection operator on test-evidence statements.
+		return false
+	}
+}
+
 func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (matched, unsafe bool) {
 	if stmt == nil {
 		return false, false
+	}
+	if hasUnsafeTestStmtRedirs(stmt) {
+		return false, true
 	}
 	if stmt.Negated || stmt.Background || stmt.Coprocess {
 		return false, true
