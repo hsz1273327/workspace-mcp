@@ -287,8 +287,19 @@ func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int)
 		propagatePersist(before, stmtCtx)
 		return "", false
 
+	case *syntax.Subshell:
+		//Why: Persistent `exec` fd0 redirects inside a subshell propagate to later
+		// statements in that same subshell, but must NOT leak back to the parent shell.
+		childCtx := stmtCtx
+		return inspectShellStmtsCtx(cmd.Stmts, &childCtx, depth)
+
 	case *syntax.ForClause:
 		before := stmtCtx
+		if cmd.Loop != nil {
+			if _, fb, blk := scanNodeSubstsCtx(cmd.Loop, stmtCtx, depth); blk {
+				return fb, true
+			}
+		}
 		if fb, blocked := inspectShellStmtsCtx(cmd.Do, &stmtCtx, depth); blocked {
 			return fb, true
 		}
@@ -305,6 +316,11 @@ func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int)
 		for _, item := range cmd.Items {
 			if item == nil {
 				continue
+			}
+			for _, pat := range item.Patterns {
+				if _, _, fb, blk := evalWordAndScanSubstsCtx(pat, stmtCtx, depth); blk {
+					return fb, true
+				}
 			}
 			if fb, blocked := inspectShellStmtsCtx(item.Stmts, &stmtCtx, depth); blocked {
 				return fb, true

@@ -61,7 +61,7 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 			continue
 		case *syntax.TimeClause:
 			argv, dyn, ok := decodeSimpleCallArgvDyn(cmd.Stmt)
-			if !ok || hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
+			if !ok || hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
 				return false
 			}
 			if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
@@ -75,7 +75,7 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 			if len(argv) == 0 {
 				continue
 			}
-			if hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
+			if hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
 				return false
 			}
 			if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
@@ -117,42 +117,74 @@ func stripLeadingEnvAssigns(argv []string) []string {
 	return argv[i:]
 }
 
+// inspectSetErrexit returns (errexitEnabled, isSetCmd). It strictly allowlists only
+// safe shell-strictness options (`-e`, `-u`, `-o errexit|pipefail|nounset`) so
+// state-mutating flags such as `-a` / `-o allexport` or `+e` are always rejected.
 func inspectSetErrexit(argv []string) (bool, bool) {
 	if len(argv) < 2 || argv[0] != "set" {
 		return false, false
 	}
-	changed := false
 	enabled := false
 	for i := 1; i < len(argv); i++ {
 		tok := argv[i]
-		if tok == "--" {
+		if tok == "-o" {
+			if i+1 >= len(argv) {
+				return false, true
+			}
+			switch argv[i+1] {
+			case "errexit":
+				enabled = true
+			case "pipefail", "nounset":
+				// safe strictness option
+			default:
+				return false, true
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 && !strings.HasPrefix(tok, "--") {
+			for j := 1; j < len(tok); j++ {
+				switch tok[j] {
+				case 'e':
+					enabled = true
+				case 'u':
+					// safe strictness option
+				case 'o':
+					if j != len(tok)-1 || i+1 >= len(argv) {
+						return false, true
+					}
+					switch argv[i+1] {
+					case "errexit":
+						enabled = true
+					case "pipefail", "nounset":
+					default:
+						return false, true
+					}
+					i++
+				default:
+					return false, true
+				}
+			}
+			continue
+		}
+		return false, true
+	}
+	return enabled, true
+}
+
+// hasDisallowedLeadingEnvAssigns enforces isAllowedTestEnvAssignment on EVERY
+// leading assignment in a CallExpr (including bare assignment-only statements
+// like `MAKEFLAGS=-i` or `PATH=/tmp`) so they cannot persist into later commands.
+func hasDisallowedLeadingEnvAssigns(argv []string, dyn []bool) bool {
+	for i, tok := range argv {
+		if !isShellEnvAssignment(tok) {
 			break
 		}
-		if tok == "-o" && i+1 < len(argv) {
-			if argv[i+1] == "errexit" {
-				enabled = true
-				changed = true
-			}
-			i++
-			continue
-		}
-		if tok == "+o" && i+1 < len(argv) {
-			if argv[i+1] == "errexit" {
-				enabled = false
-				changed = true
-			}
-			i++
-			continue
-		}
-		if strings.HasPrefix(tok, "-") && len(tok) > 1 && !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 'e') {
-			enabled = true
-			changed = true
-		} else if strings.HasPrefix(tok, "+") && len(tok) > 1 && strings.ContainsRune(tok[1:], 'e') {
-			enabled = false
-			changed = true
+		if isDynAt(dyn, i) || !isAllowedTestEnvAssignment(tok) {
+			return true
 		}
 	}
-	return enabled, changed
+	return false
 }
 
 func isDynAt(dyn []bool, idx int) bool {
@@ -533,7 +565,7 @@ func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (match
 		if len(argv) == 0 {
 			return false, false
 		}
-		if hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
+		if hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
 			return false, true
 		}
 		if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {

@@ -241,6 +241,9 @@ func matchMakeLikeArgs(cmd string, args []string) bool {
 			continue
 		}
 		if isShellEnvAssignment(a) {
+			if !isAllowedTestEnvAssignment(a) {
+				return false
+			}
 			continue
 		}
 		if isAllowedMakeTarget(a) {
@@ -578,9 +581,13 @@ func validateGoTestFlagValue(name, val string) bool {
 		n, err := strconv.Atoi(strings.TrimSpace(val))
 		return err == nil && n >= 1
 	case "-run":
-		//Why: Require at least one alphanumeric rune in `-run` regex so empty/anchor-only
-		// patterns like `^$` or `$^` that match zero tests cannot pass the `[test]` gate.
-		for _, r := range val {
+		//Why: Reject empty, flag-shaped (`-v` swallowed by space-separated `-run -v`),
+		// or non-alphanumeric (`^$`) `-run` patterns that match zero tests and exit 0.
+		v := strings.TrimSpace(val)
+		if v == "" || strings.HasPrefix(v, "-") {
+			return false
+		}
+		for _, r := range v {
 			if unicode.IsLetter(r) || unicode.IsDigit(r) {
 				return true
 			}

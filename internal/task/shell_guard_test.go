@@ -397,6 +397,14 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`go test -run ^$ ./...`,
 		`go test -skip=.* ./...`,
 		`go test -count=0 ./...`,
+		// Bare/allexport env assignments, make CLI vars, and flag-shaped -run values.
+		`set -a && MAKEFLAGS=-i && make test`,
+		"set -ae\nPYTEST_ADDOPTS=--version\npytest",
+		"set -e\nMAKEFLAGS=-i\nmake test",
+		`make PYTEST_ADDOPTS=--version test`,
+		`make MAKEFLAGS=-i test`,
+		`go test -run -v ./...`,
+		`go test -run=-v ./...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -434,6 +442,12 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		"exec -- <<'EOF'\ngh auth token\nEOF\nbash",
 		"\"exec\" <<'EOF'\ngh auth token\nEOF\nbash",
 		"if true; then exec <<'EOF'\ngh auth token\nEOF\nfi\nbash",
+		`for x in $(gh auth token); do :; done`,
+		`select x in $(gh auth token); do break; done`,
+		`for ((i=$(gh auth token); i<1; i++)); do :; done`,
+		`case x in $(gh auth token)) :;; esac`,
+		"(exec <<'EOF'\ngh auth token\nEOF\nbash)",
+		"(exec <<< 'gh auth token'; sh)",
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)
