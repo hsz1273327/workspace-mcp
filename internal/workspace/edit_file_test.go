@@ -260,3 +260,134 @@ func TestEditFileUniquenessReplaceAllAtomicRollbackAndSecurity(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyPatchHunkBodyDashPlusAndZeroContextEOFDelete(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+
+	// 1. Deleting "-- old" immediately followed by adding "++ new" inside a hunk body
+	// must not be misread as a "--- "/"+++ " file-header boundary by normalizeHunkHeaderCounts.
+	if err := os.WriteFile(filepath.Join(repoDir, "sql.txt"), []byte("header\n-- old\nfooter\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dashPlusPatch := strings.Join([]string{
+		"diff --git a/sql.txt b/sql.txt",
+		"--- a/sql.txt",
+		"+++ b/sql.txt",
+		"@@ -1,9 +1,9 @@",
+		" header",
+		"--- old",
+		"+++ new",
+		" footer",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, dashPlusPatch, false); err != nil {
+		t.Fatalf("ApplyPatch failed on --- / +++ body lines: %v", err)
+	}
+	gotSQL, err := os.ReadFile(filepath.Join(repoDir, "sql.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotSQL) != "header\n++ new\nfooter\n" {
+		t.Fatalf("unexpected sql.txt content: %q", string(gotSQL))
+	}
+
+	// 2. Zero-context deletion of the last line on a file without trailing newline
+	// must preserve the surviving preceding line's trailing LF ("a\n", not "a").
+	if err := os.WriteFile(filepath.Join(repoDir, "noeol.txt"), []byte("a\nb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eofDeletePatch := strings.Join([]string{
+		"diff --git a/noeol.txt b/noeol.txt",
+		"--- a/noeol.txt",
+		"+++ b/noeol.txt",
+		"@@ -2,1 +2,0 @@",
+		"-b",
+		`\ No newline at end of file`,
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, eofDeletePatch, false); err != nil {
+		t.Fatalf("ApplyPatch zero-context EOF delete failed: %v", err)
+	}
+	gotNoEOL, err := os.ReadFile(filepath.Join(repoDir, "noeol.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotNoEOL) != "a\n" {
+		t.Fatalf("expected surviving line trailing LF %q, got %q", "a\n", string(gotNoEOL))
+	}
+}
+
+func TestEditFileEdgeCasesBudgetsAndLineStats(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+	if err := os.WriteFile(filepath.Join(repoDir, "existing.txt"), []byte("a\nb\nc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Line-count summary accuracy: replacing "a\nb" with "a" removes 1 line and adds 0.
+	res, err := svc.EditFile(alias, []EditFileOperation{
+		{
+			Path:      "existing.txt",
+			Operation: "modify",
+			Edits:     []TextEdit{{Target: "a\nb", Replacement: "a"}},
+		},
+	}, false)
+	if err != nil {
+		t.Fatalf("EditFile modify failed: %v", err)
+	}
+	if res.TotalAdded != 0 || res.TotalRemoved != 1 {
+		t.Fatalf("line stats mismatch: added=%d removed=%d, want added=0 removed=1", res.TotalAdded, res.TotalRemoved)
+	}
+
+	// 2. Input validation edge cases: empty path, invalid op, create-existing, delete-missing.
+	for _, tc := range []struct {
+		name string
+		ops  []EditFileOperation
+		want error
+	}{
+		{
+			name: "empty_path",
+			ops:  []EditFileOperation{{Path: "", Operation: "create", Content: "x"}},
+			want: ErrPatchInvalidInput,
+		},
+		{
+			name: "invalid_operation",
+			ops:  []EditFileOperation{{Path: "existing.txt", Operation: "rename"}},
+			want: ErrPatchInvalidInput,
+		},
+		{
+			name: "create_existing",
+			ops:  []EditFileOperation{{Path: "existing.txt", Operation: "create", Content: "x"}},
+			want: ErrPatchInvalidInput,
+		},
+		{
+			name: "delete_missing",
+			ops:  []EditFileOperation{{Path: "missing.txt", Operation: "delete"}},
+			want: os.ErrNotExist,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := svc.EditFile(alias, tc.ops, false); !errors.Is(err, tc.want) {
+				t.Fatalf("%s: got err=%v, want errors.Is(_, %v)", tc.name, err, tc.want)
+			}
+		})
+	}
+
+	// 3. Aggregate payload cap, per-file edit cap, and aggregate edit cap fail closed.
+	bigChunk := strings.Repeat("x", MaxEditFilePayloadBytes/2+1024)
+	if _, err := svc.EditFile(alias, []EditFileOperation{
+		{Path: "big1.txt", Operation: "create", Content: bigChunk},
+		{Path: "big2.txt", Operation: "create", Content: bigChunk},
+	}, true); !errors.Is(err, ErrPatchInvalidInput) {
+		t.Fatalf("expected aggregate payload rejection, got: %v", err)
+	}
+
+	tooManyEdits := make([]TextEdit, MaxEditFileEditsPerFile+1)
+	for i := range tooManyEdits {
+		tooManyEdits[i] = TextEdit{Target: "a", Replacement: "a"}
+	}
+	if _, err := svc.EditFile(alias, []EditFileOperation{
+		{Path: "existing.txt", Operation: "modify", Edits: tooManyEdits},
+	}, true); !errors.Is(err, ErrPatchInvalidInput) {
+		t.Fatalf("expected per-file edit count rejection, got: %v", err)
+	}
+}

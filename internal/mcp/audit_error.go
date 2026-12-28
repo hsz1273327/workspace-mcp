@@ -73,6 +73,9 @@ func classifyAuditError(toolName, status string, code errcode.Code, err error) (
 		return auditErrorPatchContextMismatch, "apply_patch: hunk context mismatch"
 	}
 	if errors.Is(err, workspace.ErrPatchParse) {
+		if toolName == "edit_file" {
+			return auditErrorInvalidInput, "edit_file: invalid path or input"
+		}
 		return auditErrorPatchParse, "apply_patch: malformed unified diff"
 	}
 	//Why: Go's regexp.Compile returns *syntax.Error embedding raw caller patterns

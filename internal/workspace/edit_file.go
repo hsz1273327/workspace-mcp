@@ -12,6 +12,17 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
+const (
+	// MaxEditFilePayloadBytes is the aggregate byte budget across all Content,
+	// Target, and Replacement fields in a single edit_file call (matches MaxPatchBytes).
+	MaxEditFilePayloadBytes = MaxPatchBytes
+	// MaxEditFileEditsPerFile bounds sequential search-and-replace edits per file
+	// to prevent O(edits * fileSize) CPU amplification.
+	MaxEditFileEditsPerFile = 100
+	// MaxEditFileTotalEdits bounds the aggregate number of edits across all files in one call.
+	MaxEditFileTotalEdits = 200
+)
+
 // TextEdit describes one literal search-and-replace operation within a file.
 type TextEdit struct {
 	Target      string `json:"target" jsonschema:"Exact literal text to find in the file (must be non-empty)"`
@@ -62,6 +73,9 @@ func (s *Service) EditFile(workDir string, ops []EditFileOperation, dryRun bool)
 	if len(ops) > MaxPatchFiles {
 		return nil, newPatchInvalidInputErrorf("edit_file targets %d files, exceeding maximum of %d files", len(ops), MaxPatchFiles)
 	}
+	if err := validateEditFileBudgets(ops); err != nil {
+		return nil, err
+	}
 
 	resolvedDir, err := s.guard.Resolve(workDir)
 	if err != nil {
@@ -100,6 +114,9 @@ func (s *Service) EditFile(workDir string, ops []EditFileOperation, dryRun bool)
 	seenPaths := make(map[string]struct{}, len(ops))
 	staged := make([]stagedFilePatch, 0, len(ops))
 	for _, op := range ops {
+		if strings.TrimSpace(op.Path) == "" {
+			return nil, newPatchInvalidInputError("edit_file path cannot be empty")
+		}
 		relPath, pathErr := sanitizePatchRelPath(op.Path)
 		if pathErr != nil {
 			return nil, pathErr
@@ -267,11 +284,55 @@ func applyTextEdits(relPath string, orig []byte, edits []TextEdit) ([]byte, int,
 			cur = strings.Replace(cur, ed.Target, ed.Replacement, 1)
 		}
 		totalApplied += appliedCount
-		totalRemoved += countTextLines([]byte(ed.Target)) * appliedCount
-		totalAdded += countTextLines([]byte(ed.Replacement)) * appliedCount
+		added, removed := diffTextEditLines(ed.Target, ed.Replacement)
+		totalAdded += added * appliedCount
+		totalRemoved += removed * appliedCount
 	}
 
 	return []byte(cur), totalApplied, totalAdded, totalRemoved, nil
+}
+
+func validateEditFileBudgets(ops []EditFileOperation) error {
+	var totalBytes int64
+	totalEdits := 0
+	for _, op := range ops {
+		if len(op.Edits) > MaxEditFileEditsPerFile {
+			return newPatchInvalidInputErrorf("edit_file specifies %d edits for %q, exceeding maximum of %d edits per file", len(op.Edits), op.Path, MaxEditFileEditsPerFile)
+		}
+		totalEdits += len(op.Edits)
+		if totalEdits > MaxEditFileTotalEdits {
+			return newPatchInvalidInputErrorf("edit_file specifies more than maximum %d total edits", MaxEditFileTotalEdits)
+		}
+		totalBytes += int64(len(op.Content))
+		for _, ed := range op.Edits {
+			totalBytes += int64(len(ed.Target)) + int64(len(ed.Replacement))
+		}
+		if totalBytes > MaxEditFilePayloadBytes {
+			return newPatchInvalidInputErrorf("edit_file aggregate payload exceeds maximum %d bytes", MaxEditFilePayloadBytes)
+		}
+	}
+	return nil
+}
+
+// diffTextEditLines computes the changed line counts for one literal edit by trimming
+// unchanged prefix and suffix lines between target and replacement.
+func diffTextEditLines(target, replacement string) (added, removed int) {
+	if target == replacement {
+		return 0, 0
+	}
+	oldLines := strings.Split(target, "\n")
+	newLines := strings.Split(replacement, "\n")
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	oldEnd := len(oldLines)
+	newEnd := len(newLines)
+	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+	return newEnd - prefix, oldEnd - prefix
 }
 
 func countTextLines(b []byte) int {

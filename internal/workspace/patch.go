@@ -383,7 +383,9 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 		if isCreate || origIdx == len(origLines) {
 			if h.newNoNewlineEOF {
 				newTrailingNL = false
-			} else if newEmitted > 0 {
+			} else if len(out) > 0 || newEmitted > 0 {
+				//Why: When a zero-context deletion removes a no-trailing-newline final line,
+				// newEmitted is 0, but any surviving earlier line in out still owned its trailing LF.
 				newTrailingNL = true
 			}
 		}

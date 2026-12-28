@@ -175,7 +175,17 @@ func isDiffStructuralBoundary(lines []string, idx int) bool {
 	}
 	if strings.HasPrefix(line, "--- ") && idx+1 < len(lines) &&
 		strings.HasPrefix(strings.TrimSuffix(lines[idx+1], "\r"), "+++ ") {
-		return true
+		//Why: A hunk body can legitimately delete a "-- ..." line ("--- ...") immediately
+		// followed by adding a "++ ..." line ("+++ ..."). Only treat "--- "/"+++ " as a
+		// file-header boundary when the following line starts a hunk, a new file header, or EOF.
+		if idx+2 >= len(lines) {
+			return true
+		}
+		next2 := strings.TrimSuffix(lines[idx+2], "\r")
+		if hunkHeaderRe.MatchString(next2) || strings.HasPrefix(next2, "diff --git ") {
+			return true
+		}
+		return false
 	}
 	return false
 }
