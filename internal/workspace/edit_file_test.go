@@ -817,4 +817,33 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 	if string(gotOther5) != "mid\nold\n" {
 		t.Fatalf("other.txt was unexpectedly modified by miscounted git+plain patch: %q", string(gotOther5))
 	}
+
+	// 19. Mixed patch: whitespace-only separator (" " / "\t") between plain ---/+++ headers and @@ aborts fail-closed without mutating any file.
+	whitespaceSepMixedPatch := strings.Join([]string{
+		"diff --git a/mix_git.txt b/mix_git.txt",
+		"--- a/mix_git.txt",
+		"+++ b/mix_git.txt",
+		"@@ -1,99 +1,99 @@",
+		" g1",
+		"-g2",
+		"+G2",
+		"--- a/other.txt",
+		"+++ b/other.txt",
+		" \t",
+		"@@ -1,2 +1,2 @@",
+		" mid",
+		"-old",
+		"+HIJACKED",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, whitespaceSepMixedPatch, false); !errors.Is(err, ErrPatchParse) {
+		t.Fatalf("expected ErrPatchParse for mixed git+plain patch with whitespace-only separator before @@, got: %v", err)
+	}
+	gotOther6, err := os.ReadFile(filepath.Join(repoDir, "other.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotOther6) != "mid\nold\n" {
+		t.Fatalf("other.txt was unexpectedly modified by whitespace-separator mixed patch: %q", string(gotOther6))
+	}
 }

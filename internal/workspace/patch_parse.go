@@ -266,7 +266,10 @@ func isPlainSectionBoundary(lines []string, idx int) bool {
 		return false
 	}
 	next := idx + 2
-	for next < len(lines) && strings.TrimSuffix(lines[next], "\r") == "" {
+	//Why: Treat whitespace-only lines (spaces/tabs/CR) as blank during boundary
+	// lookahead only so a whitespace-only separator between ---/+++ and @@ cannot
+	// bypass mixed-patch rejection (hunk body counting still treats " " as context).
+	for next < len(lines) && strings.TrimSpace(lines[next]) == "" {
 		next++
 	}
 	return next >= len(lines) || isDiffStructuralBoundary(lines, next)
