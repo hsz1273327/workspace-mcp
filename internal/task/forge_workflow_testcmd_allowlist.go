@@ -445,7 +445,33 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 			return !hasEq, true
 		}
 		return false, false
-	case "pytest", "unittest", "tox", "nox", "ruff", "mypy", "flake8", "pylint":
+	case "tox":
+		//Why: Give tox its own option table with explicit arity so legitimate runs
+		// (`tox -e py311`, `tox --root . -f ci -e py311`) pass while non-executing
+		// flags (`--notest`, `--listenvs`, `--showconfig`, `--version`) stay rejected.
+		switch name {
+		case "-q", "--quiet", "-v", "--verbose", "-r", "--recreate",
+			"--skip-missing-interpreters", "--develop":
+			return false, !hasEq
+		case "-e", "--env", "-f", "--factor", "-c", "--conf", "--root", "--workdir",
+			"-o", "--override", "--result-json", "--discover", "-p", "--parallel", "--colored":
+			return !hasEq, true
+		}
+		return false, false
+	case "nox":
+		//Why: Give nox its own option table so `nox -f noxfile.py -s tests` passes
+		// while listing/info flags (`-l`, `--list`, `--list-sessions`, `--version`) stay rejected.
+		switch name {
+		case "-v", "--verbose", "-r", "--reuse-existing-virtualenvs",
+			"--no-reuse-existing-virtualenvs", "--stop-on-first-error",
+			"--error-on-missing-interpreters", "--color", "--no-color":
+			return false, !hasEq
+		case "-f", "--noxfile", "-s", "--session", "--sessions", "-e", "-k", "--keywords",
+			"-t", "--tags", "-p", "--python", "--extra-python", "--force-python", "--envdir":
+			return !hasEq, true
+		}
+		return false, false
+	case "pytest", "unittest", "ruff", "mypy", "flake8", "pylint":
 		switch name {
 		case "-q", "--quiet", "-v", "-vv", "-vvv", "--verbose", "-s", "-x", "--failfast",
 			"--strict", "--strict-markers", "--new-first", "--no-cache", "--color", "--no-color":
