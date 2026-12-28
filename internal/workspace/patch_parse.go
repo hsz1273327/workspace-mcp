@@ -15,8 +15,17 @@ import (
 // and b/ prefixes natively; traditional "diff -u" uses literal repo-relative paths), while
 // non-empty preambles, binary patches, renames/copies, and unsafe paths fail closed.
 func parseUnifiedDiff(patchText string) ([]filePatch, error) {
-	normalized := normalizeHunkHeaderCounts(patchText)
-	parsedFiles, preamble, err := gitdiff.Parse(strings.NewReader(normalized))
+	//Why: Try strict go-gitdiff parsing first so valid unified diffs (including hunks ending
+	// with "--- "/"+++ " body lines before another hunk or EOF) are never altered by count
+	// normalization; only fall back to normalizing miscounted @@ headers on parse failure.
+	parsedFiles, preamble, err := gitdiff.Parse(strings.NewReader(patchText))
+	if err != nil {
+		if normalized := normalizeHunkHeaderCounts(patchText); normalized != patchText {
+			if normFiles, normPreamble, normErr := gitdiff.Parse(strings.NewReader(normalized)); normErr == nil {
+				parsedFiles, preamble, err = normFiles, normPreamble, nil
+			}
+		}
+	}
 	if err != nil {
 		return nil, newPatchParseErrorf("invalid unified diff: %v", err)
 	}
@@ -173,7 +182,7 @@ func sanitizePatchRelPath(raw string) (string, error) {
 
 var hunkHeaderRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$`)
 
-func isDiffStructuralBoundary(lines []string, idx int) bool {
+func isDiffStructuralBoundary(lines []string, idx int, inGitDiff bool) bool {
 	if idx >= len(lines) {
 		return true
 	}
@@ -181,19 +190,13 @@ func isDiffStructuralBoundary(lines []string, idx int) bool {
 	if strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "diff --git ") {
 		return true
 	}
-	if strings.HasPrefix(line, "--- ") && idx+1 < len(lines) &&
+	//Why: Inside a "diff --git" file, subsequent files always start with "diff --git ", so
+	// bare "--- "/"+++ " pairs inside a hunk body are content lines (e.g. deleting "-- ..."
+	// and adding "++ ..."). Only plain "diff -u" patches use "--- "/"+++ " followed by "@@ "
+	// to open a new file section (never at EOF).
+	if !inGitDiff && strings.HasPrefix(line, "--- ") && idx+2 < len(lines) &&
 		strings.HasPrefix(strings.TrimSuffix(lines[idx+1], "\r"), "+++ ") {
-		//Why: A hunk body can legitimately delete a "-- ..." line ("--- ...") immediately
-		// followed by adding a "++ ..." line ("+++ ..."). Only treat "--- "/"+++ " as a
-		// file-header boundary when the following line starts a hunk, a new file header, or EOF.
-		if idx+2 >= len(lines) {
-			return true
-		}
-		next2 := strings.TrimSuffix(lines[idx+2], "\r")
-		if hunkHeaderRe.MatchString(next2) || strings.HasPrefix(next2, "diff --git ") {
-			return true
-		}
-		return false
+		return hunkHeaderRe.MatchString(strings.TrimSuffix(lines[idx+2], "\r"))
 	}
 	return false
 }
@@ -208,12 +211,16 @@ func isDiffStructuralBoundary(lines []string, idx int) bool {
 func normalizeHunkHeaderCounts(patchText string) string {
 	lines := strings.Split(patchText, "\n")
 	changed := false
+	inGitDiff := false
 	for i := 0; i < len(lines); i++ {
 		raw := lines[i]
 		cr := ""
 		if strings.HasSuffix(raw, "\r") {
 			cr = "\r"
 			raw = raw[:len(raw)-1]
+		}
+		if strings.HasPrefix(raw, "diff --git ") {
+			inGitDiff = true
 		}
 		m := hunkHeaderRe.FindStringSubmatch(raw)
 		if m == nil {
@@ -224,7 +231,7 @@ func normalizeHunkHeaderCounts(patchText string) string {
 		j := i + 1
 		for ; j < len(lines); j++ {
 			bodyLine := strings.TrimSuffix(lines[j], "\r")
-			if isDiffStructuralBoundary(lines, j) {
+			if isDiffStructuralBoundary(lines, j, inGitDiff) {
 				break
 			}
 			if bodyLine == "" {
@@ -235,7 +242,7 @@ func normalizeHunkHeaderCounts(patchText string) string {
 				for k < len(lines) && strings.TrimSuffix(lines[k], "\r") == "" {
 					k++
 				}
-				if isDiffStructuralBoundary(lines, k) {
+				if isDiffStructuralBoundary(lines, k, inGitDiff) {
 					break
 				}
 				//Why: Advance across the entire contiguous run of bare empty lines in one step

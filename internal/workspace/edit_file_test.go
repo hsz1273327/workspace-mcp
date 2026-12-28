@@ -435,4 +435,71 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 	}, true); !errors.Is(err, ErrPatchInvalidInput) {
 		t.Fatalf("expected replace_all file-size amplification rejection, got: %v", err)
 	}
+
+	// 4. Periodic file with a long near-matching oldSeq must stay O(N+M) via KMP.
+	periodicOrig := strings.Repeat("a\nb\n", 20000)
+	if err := os.WriteFile(filepath.Join(repoDir, "periodic.txt"), []byte(periodicOrig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var periodicPatch strings.Builder
+	periodicPatch.WriteString("diff --git a/periodic.txt b/periodic.txt\n--- a/periodic.txt\n+++ b/periodic.txt\n@@ -10,5001 +10,5001 @@\n")
+	for i := 0; i < 2500; i++ {
+		periodicPatch.WriteString(" a\n b\n")
+	}
+	periodicPatch.WriteString("-never_matches\n+replacement\n")
+	if _, err := svc.ApplyPatch(alias, periodicPatch.String(), true); !errors.Is(err, ErrPatchContextMismatch) {
+		t.Fatalf("expected ErrPatchContextMismatch for periodic near-match, got: %v", err)
+	}
+
+	// 5. "--- "/"+++ " body lines at end-of-hunk before another @@ hunk and at EOF without trailing newline.
+	if err := os.WriteFile(filepath.Join(repoDir, "multi_dash.txt"), []byte("top\n-- old1\nmid\n-- old2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	multiDashPatch := strings.Join([]string{
+		"diff --git a/multi_dash.txt b/multi_dash.txt",
+		"--- a/multi_dash.txt",
+		"+++ b/multi_dash.txt",
+		"@@ -1,2 +1,2 @@",
+		" top",
+		"--- old1",
+		"+++ new1",
+		"@@ -3,2 +3,2 @@",
+		" mid",
+		"--- old2",
+		`\ No newline at end of file`,
+		"+++ new2",
+		`\ No newline at end of file`,
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, multiDashPatch, false); err != nil {
+		t.Fatalf("ApplyPatch failed on end-of-hunk ---/+++ before @@ and EOF: %v", err)
+	}
+	gotMulti, err := os.ReadFile(filepath.Join(repoDir, "multi_dash.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotMulti) != "top\n++ new1\nmid\n++ new2" {
+		t.Fatalf("unexpected multi_dash.txt content: %q", string(gotMulti))
+	}
+
+	// 6. Miscounted diff --git hunk ending in ---/+++ before another @@ hunk still normalizes cleanly.
+	if err := os.WriteFile(filepath.Join(repoDir, "miscount_dash.txt"), []byte("top\n-- old1\nmid\n-- old2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	miscountDashPatch := strings.Join([]string{
+		"diff --git a/miscount_dash.txt b/miscount_dash.txt",
+		"--- a/miscount_dash.txt",
+		"+++ b/miscount_dash.txt",
+		"@@ -1,9 +1,9 @@",
+		" top",
+		"--- old1",
+		"+++ new1",
+		"@@ -3,9 +3,9 @@",
+		" mid",
+		"--- old2",
+		"+++ new2",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, miscountDashPatch, false); err != nil {
+		t.Fatalf("ApplyPatch failed on miscounted end-of-hunk ---/+++: %v", err)
+	}
 }

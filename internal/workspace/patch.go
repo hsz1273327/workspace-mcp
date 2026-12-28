@@ -7,7 +7,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -25,6 +24,9 @@ const (
 	MaxPatchHunksPerFile = 200
 	// MaxPatchTotalHunks bounds aggregate hunks across all files in a single patch.
 	MaxPatchTotalHunks = 500
+	// maxFuzzyLineComparisons hard-caps total KMP line comparisons across all fuzzy hunk
+	// relocations in a single file so adversarial periodic files cannot amplify CPU.
+	maxFuzzyLineComparisons = 5_000_000
 )
 
 // ApplyPatchFileSummary describes the per-file outcome of apply_patch.
@@ -338,9 +340,9 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 		newTrailingNL = true
 	}
 
-	var lineIndex map[string][]int
+	fuzzyBudget := maxFuzzyLineComparisons
 	for hi, h := range hunks {
-		targetIdx, err := resolveHunkTargetIdx(relPath, hi, h, origLines, origIdx, &lineIndex)
+		targetIdx, err := resolveHunkTargetIdx(relPath, hi, h, origLines, origIdx, &fuzzyBudget)
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -428,18 +430,59 @@ func matchLinesAt(origLines []string, start int, seq []string) bool {
 	return true
 }
 
-func buildLineIndex(origLines []string) map[string][]int {
-	idx := make(map[string][]int, len(origLines))
-	for i, line := range origLines {
-		idx[line] = append(idx[line], i)
+// findHunkMatchesKMP locates up to maxMatches occurrences of oldSeq in origLines[origIdx:]
+// using Knuth-Morris-Pratt in strict O(len(origLines)-origIdx + len(oldSeq)) time while
+// deducting every comparison from *budget so adversarial periodic files cannot amplify CPU.
+func findHunkMatchesKMP(origLines []string, origIdx int, oldSeq []string, maxMatches int, budget *int) ([]int, bool) {
+	m := len(oldSeq)
+	if m == 0 || origIdx+m > len(origLines) {
+		return nil, false
 	}
-	return idx
+	lps := make([]int, m)
+	for i, j := 1, 0; i < m; {
+		*budget--
+		if *budget < 0 {
+			return nil, true
+		}
+		if oldSeq[i] == oldSeq[j] {
+			j++
+			lps[i] = j
+			i++
+		} else if j > 0 {
+			j = lps[j-1]
+		} else {
+			i++
+		}
+	}
+	var matches []int
+	for i, j := origIdx, 0; i < len(origLines); {
+		*budget--
+		if *budget < 0 {
+			return nil, true
+		}
+		if origLines[i] == oldSeq[j] {
+			i++
+			j++
+			if j == m {
+				matches = append(matches, i-m)
+				if len(matches) >= maxMatches {
+					return matches, false
+				}
+				j = lps[j-1]
+			}
+		} else if j > 0 {
+			j = lps[j-1]
+		} else {
+			i++
+		}
+	}
+	return matches, false
 }
 
 // resolveHunkTargetIdx tries the exact @@ oldStart position first, then falls back
 // to searching the remaining unpatched portion of the file for a unique exact match
 // of the hunk's old-line sequence (context + delete). Zero or >=2 matches fail closed.
-func resolveHunkTargetIdx(relPath string, hi int, h diffHunk, origLines []string, origIdx int, lineIndex *map[string][]int) (int, error) {
+func resolveHunkTargetIdx(relPath string, hi int, h diffHunk, origLines []string, origIdx int, fuzzyBudget *int) (int, error) {
 	oldSeq := extractOldSequence(h.lines)
 	if len(oldSeq) == 0 {
 		targetIdx := h.oldStart
@@ -457,38 +500,12 @@ func resolveHunkTargetIdx(relPath string, hi int, h diffHunk, origLines []string
 		return exactIdx, nil
 	}
 
-	//Why: Build a lazy per-file line index once on the first fuzzy miss and anchor on
-	// the rarest line in oldSeq (binary-searching from origIdx, stopping at 5 ambiguous
-	// hits) so relocation stays linear instead of O(hunks * fileLines * len(oldSeq)).
-	if *lineIndex == nil {
-		*lineIndex = buildLineIndex(origLines)
-	}
-	anchorOffset := 0
-	candidates := (*lineIndex)[oldSeq[0]]
-	for i := 1; i < len(oldSeq); i++ {
-		if c := (*lineIndex)[oldSeq[i]]; len(c) < len(candidates) {
-			candidates = c
-			anchorOffset = i
-			if len(candidates) == 0 {
-				break
-			}
-		}
-	}
-	maxPos := len(origLines) - len(oldSeq)
-	startIdx := sort.SearchInts(candidates, origIdx+anchorOffset)
+	//Why: Use O(N+M) KMP with a hard per-file comparison budget so fuzzy relocation
+	// cannot degrade to quadratic CPU on periodic files with long near-matching hunks.
 	const maxAmbiguousMatches = 5
-	var matches []int
-	for _, candLine := range candidates[startIdx:] {
-		pos := candLine - anchorOffset
-		if pos > maxPos {
-			break
-		}
-		if matchLinesAt(origLines, pos, oldSeq) {
-			matches = append(matches, pos)
-			if len(matches) >= maxAmbiguousMatches {
-				break
-			}
-		}
+	matches, budgetExceeded := findHunkMatchesKMP(origLines, origIdx, oldSeq, maxAmbiguousMatches, fuzzyBudget)
+	if budgetExceeded {
+		return 0, newPatchContextMismatchErrorf("%s: hunk %d context mismatch at line %d and fuzzy relocation exceeded comparison budget", relPath, hi+1, h.oldStart)
 	}
 	if len(matches) == 1 {
 		return matches[0], nil
