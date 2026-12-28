@@ -109,6 +109,12 @@ func runServer(configPath string) error {
 		logger.Error("failed to initialize preview service", "error", err)
 		return err
 	}
+	if previewSvc != nil {
+		shutdownOrch.RegisterResource(SharedResource{
+			Name:  "preview-redis-store",
+			Close: func() { _ = previewSvc.Close() },
+		})
+	}
 
 	authorizer, err := security.NewAuthorizerFromPlan(plan)
 	if err != nil {
@@ -636,6 +642,7 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 	pingCtx, cancel := context.WithTimeout(context.Background(), cfg.Preview.DialTimeout.Duration)
 	defer cancel()
 	if err := store.Ping(pingCtx); err != nil {
+		_ = store.Close()
 		return nil, fmt.Errorf("connect to preview redis/valkey sidecar: %w", err)
 	}
 
@@ -659,6 +666,7 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 		MaxFileBytes:  cfg.Preview.MaxFileBytes,
 	})
 	if err != nil {
+		_ = store.Close()
 		return nil, err
 	}
 

@@ -1,27 +1,29 @@
 package preview
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 const (
 	defaultKeyPrefix   = "workspace-mcp:preview:"
 	defaultDialTimeout = 5 * time.Second
 	defaultIOTimeout   = 30 * time.Second
+	defaultMaxConns    = 16
 	maxMetaHeaderBytes = 64 * 1024
-	maxRESPLineBytes   = 64 * 1024
 	maxBulkReplyBytes  = 256 * 1024 * 1024
 )
 
@@ -44,7 +46,7 @@ type Store interface {
 	Delete(ctx context.Context, id string) error
 }
 
-// RedisOptions configures a zero-dependency RESP2 Redis/Valkey store.
+// RedisOptions configures a go-redis/v9 backed Redis/Valkey preview store.
 type RedisOptions struct {
 	URL               string
 	Password          string
@@ -54,19 +56,37 @@ type RedisOptions struct {
 	MaxBulkReplyBytes int64
 }
 
-// RedisStore implements Store over raw TCP/TLS using the standard RESP2 protocol,
-// compatible with Redis, Valkey, Dragonfly, and KeyDB without external dependencies.
+// redisSlot pairs a single-connection go-redis/v9 client with a pointer to its
+// active boundedRedisConn so context cancellation can immediately deadline the
+// exact in-flight socket without affecting other concurrent requests.
+type redisSlot struct {
+	client *redis.Client
+	conn   atomic.Pointer[boundedRedisConn]
+}
+
+func (rs *redisSlot) abortActiveConn() {
+	if c := rs.conn.Load(); c != nil {
+		//Why: Close (rather than only SetDeadline) so both the in-flight syscall
+		// unblocks immediately and go-redis discards the potentially desynchronized
+		// socket instead of returning it to the pool.
+		_ = c.Close()
+	}
+}
+
+// RedisStore implements Store using github.com/redis/go-redis/v9 (RESP2 mode)
+// for compatibility with Redis, Valkey, Dragonfly, and KeyDB.
 type RedisStore struct {
-	addr         string
+	baseOpts     redis.Options
 	useTLS       bool
 	serverName   string
-	username     string
-	password     string
-	db           int
 	keyPrefix    string
-	dialTimeout  time.Duration
-	ioTimeout    time.Duration
 	maxBulkBytes int64
+
+	slotSem   chan struct{}
+	poolMu    sync.Mutex
+	idleSlots []*redisSlot
+	allSlots  []*redisSlot
+	closed    bool
 }
 
 // NewRedisStore parses opts.URL (redis:// or rediss://) and returns a ready-to-use RedisStore.
@@ -135,40 +155,201 @@ func NewRedisStore(opts RedisOptions) (*RedisStore, error) {
 		maxBulk = maxBulkReplyBytes
 	}
 
+	//Why: Build redis.Options explicitly instead of calling redis.ParseURL so
+	// unix:// schemes and arbitrary query parameters (e.g. skip_verify=true)
+	// remain rejected fail-closed. Protocol 2 and DisableIdentity preserve
+	// compatibility with RESP2-only Valkey/Dragonfly/KeyDB servers and proxies.
+	baseOpts := redis.Options{
+		Addr:                  net.JoinHostPort(host, port),
+		Username:              username,
+		Password:              password,
+		DB:                    db,
+		Protocol:              2,
+		DisableIdentity:       true,
+		DialTimeout:           dialTimeout,
+		ReadTimeout:           ioTimeout,
+		WriteTimeout:          ioTimeout,
+		ContextTimeoutEnabled: true,
+		PoolSize:              1,
+		MaxRetries:            -1,
+	}
+
 	return &RedisStore{
-		addr:         net.JoinHostPort(host, port),
+		baseOpts:     baseOpts,
 		useTLS:       useTLS,
 		serverName:   host,
-		username:     username,
-		password:     password,
-		db:           db,
 		keyPrefix:    prefix,
-		dialTimeout:  dialTimeout,
-		ioTimeout:    ioTimeout,
 		maxBulkBytes: maxBulk,
+		slotSem:      make(chan struct{}, defaultMaxConns),
 	}, nil
+}
+
+// Close releases all pooled Redis connections.
+func (s *RedisStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.poolMu.Lock()
+	if s.closed {
+		s.poolMu.Unlock()
+		return nil
+	}
+	s.closed = true
+	slots := append([]*redisSlot(nil), s.allSlots...)
+	s.idleSlots = nil
+	s.allSlots = nil
+	s.poolMu.Unlock()
+
+	var firstErr error
+	for _, slot := range slots {
+		slot.abortActiveConn()
+		if err := slot.client.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (s *RedisStore) newSlot() *redisSlot {
+	slot := &redisSlot{}
+	opts := s.baseOpts
+	dialer := &net.Dialer{Timeout: opts.DialTimeout}
+	//Why: Wrap each dialed net.Conn in boundedRedisConn so oversized RESP bulk
+	// length headers are rejected before go-redis allocates, and slot.conn allows
+	// context.AfterFunc to abort this exact socket immediately on ctx.Done().
+	opts.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var rawConn net.Conn
+		var err error
+		if s.useTLS {
+			tlsDialer := &tls.Dialer{
+				NetDialer: dialer,
+				Config: &tls.Config{
+					ServerName: s.serverName,
+					MinVersion: tls.VersionTLS12,
+				},
+			}
+			rawConn, err = tlsDialer.DialContext(ctx, network, addr)
+		} else {
+			rawConn, err = dialer.DialContext(ctx, network, addr)
+		}
+		if err != nil {
+			return nil, err
+		}
+		bc := newBoundedRedisConn(rawConn, s.maxBulkBytes, func(closed *boundedRedisConn) {
+			slot.conn.CompareAndSwap(closed, nil)
+		})
+		slot.conn.Store(bc)
+		if err := ctx.Err(); err != nil {
+			_ = bc.Close()
+			return nil, err
+		}
+		return bc, nil
+	}
+	slot.client = redis.NewClient(&opts)
+	return slot
+}
+
+func (s *RedisStore) acquireSlot(ctx context.Context) (*redisSlot, error) {
+	select {
+	case s.slotSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	s.poolMu.Lock()
+	if s.closed {
+		s.poolMu.Unlock()
+		<-s.slotSem
+		return nil, errors.New("redis store is closed")
+	}
+	if n := len(s.idleSlots); n > 0 {
+		slot := s.idleSlots[n-1]
+		s.idleSlots = s.idleSlots[:n-1]
+		s.poolMu.Unlock()
+		return slot, nil
+	}
+	slot := s.newSlot()
+	s.allSlots = append(s.allSlots, slot)
+	s.poolMu.Unlock()
+	return slot, nil
+}
+
+func (s *RedisStore) releaseSlot(slot *redisSlot, discard bool) {
+	s.poolMu.Lock()
+	closed := s.closed
+	if !closed && !discard {
+		s.idleSlots = append(s.idleSlots, slot)
+	} else if !closed && discard {
+		for i, candidate := range s.allSlots {
+			if candidate == slot {
+				last := len(s.allSlots) - 1
+				s.allSlots[i] = s.allSlots[last]
+				s.allSlots = s.allSlots[:last]
+				break
+			}
+		}
+	}
+	s.poolMu.Unlock()
+	<-s.slotSem
+	if closed || discard {
+		_ = slot.client.Close()
+	}
+}
+
+// withSlot executes fn synchronously against a dedicated pooled go-redis/v9 slot
+// while wiring context.AfterFunc to close the active socket immediately when
+// ctx.Done() fires (for both deadline and cancel-only contexts). Synchronizing
+// opMu ensures cancellation can never race with slot reuse or poison a healthy
+// pooled connection for subsequent callers.
+func (s *RedisStore) withSlot(ctx context.Context, fn func(*redis.Client) error) error {
+	slot, err := s.acquireSlot(ctx)
+	if err != nil {
+		return err
+	}
+
+	var opMu sync.Mutex
+	opActive := true
+	aborted := false
+	stopCancel := context.AfterFunc(ctx, func() {
+		opMu.Lock()
+		defer opMu.Unlock()
+		if !opActive {
+			return
+		}
+		aborted = true
+		if c := slot.conn.Load(); c != nil {
+			_ = c.Close()
+		}
+	})
+
+	err = fn(slot.client)
+	opMu.Lock()
+	opActive = false
+	didAbort := aborted
+	opMu.Unlock()
+	_ = stopCancel()
+	//Why: Discard the slot whenever cancellation fired so go-redis never hands a
+	// closed pooled socket to the next caller (MaxRetries is -1).
+	s.releaseSlot(slot, didAbort || ctx.Err() != nil)
+	return err
 }
 
 // Ping verifies connectivity and authentication against the configured Redis/Valkey server.
 func (s *RedisStore) Ping(ctx context.Context) error {
-	conn, r, stopCancel, err := s.openConn(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		stopCancel()
-		_ = conn.Close()
-	}()
-
-	val, _, err := s.execCommand(conn, r, "PING")
+	var val string
+	err := s.withSlot(ctx, func(client *redis.Client) error {
+		var pingErr error
+		val, pingErr = client.Ping(ctx).Result()
+		return pingErr
+	})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("redis PING failed: %w", ctxErr)
 		}
 		return fmt.Errorf("redis PING failed: %w", err)
 	}
-	if !strings.EqualFold(string(val), "PONG") {
-		return fmt.Errorf("unexpected redis PING reply %q", string(val))
+	if !strings.EqualFold(val, "PONG") {
+		return fmt.Errorf("unexpected redis PING reply %q", val)
 	}
 	return nil
 }
@@ -186,24 +367,20 @@ func (s *RedisStore) Put(ctx context.Context, art Artifact, ttl time.Duration) e
 		return err
 	}
 
-	conn, r, stopCancel, err := s.openConn(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		stopCancel()
-		_ = conn.Close()
-	}()
-
-	//Why: Stream the framed header and raw data directly into the RESP writer to avoid
-	// allocating a second full-size copy of the artifact payload in memory.
-	_, _, err = s.execCommandParts(conn, r,
-		[][]byte{[]byte("SET")},
-		[][]byte{[]byte(s.keyPrefix + art.ID)},
-		[][]byte{header, art.Data},
-		[][]byte{[]byte("EX")},
-		[][]byte{[]byte(strconv.FormatInt(ttlSec, 10))},
-	)
+	key := s.keyPrefix + art.ID
+	err = s.withSlot(ctx, func(client *redis.Client) error {
+		if len(art.Data) == 0 {
+			return client.Set(ctx, key, header, time.Duration(ttlSec)*time.Second).Err()
+		}
+		//Why: Write header and raw bytes atomically via MULTI/EXEC (SET + APPEND) so
+		// large preview payloads (up to 256 MiB) are not duplicated into a second
+		// contiguous buffer in Go heap while preserving the single-key binary format.
+		pipe := client.TxPipeline()
+		pipe.Do(ctx, "SET", key, header, "EX", ttlSec)
+		pipe.Do(ctx, "APPEND", key, art.Data)
+		_, execErr := pipe.Exec(ctx)
+		return execErr
+	})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("redis SET failed: %w", ctxErr)
@@ -219,24 +396,23 @@ func (s *RedisStore) Get(ctx context.Context, id string) (Artifact, bool, error)
 		return Artifact{}, false, nil
 	}
 
-	conn, r, stopCancel, err := s.openConn(ctx)
+	var raw []byte
+	err := s.withSlot(ctx, func(client *redis.Client) error {
+		var getErr error
+		raw, getErr = client.Get(ctx, s.keyPrefix+id).Bytes()
+		return getErr
+	})
 	if err != nil {
-		return Artifact{}, false, err
-	}
-	defer func() {
-		stopCancel()
-		_ = conn.Close()
-	}()
-
-	raw, found, err := s.execCommand(conn, r, "GET", s.keyPrefix+id)
-	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return Artifact{}, false, nil
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Artifact{}, false, fmt.Errorf("redis GET failed: %w", ctxErr)
 		}
 		return Artifact{}, false, fmt.Errorf("redis GET failed: %w", err)
 	}
-	if !found {
-		return Artifact{}, false, nil
+	if int64(len(raw)) > s.maxBulkBytes {
+		return Artifact{}, false, fmt.Errorf("redis GET reply length %d exceeds safety cap %d", len(raw), s.maxBulkBytes)
 	}
 
 	art, err := decodeArtifact(raw)
@@ -252,207 +428,16 @@ func (s *RedisStore) Delete(ctx context.Context, id string) error {
 		return nil
 	}
 
-	conn, r, stopCancel, err := s.openConn(ctx)
+	err := s.withSlot(ctx, func(client *redis.Client) error {
+		return client.Del(ctx, s.keyPrefix+id).Err()
+	})
 	if err != nil {
-		return err
-	}
-	defer func() {
-		stopCancel()
-		_ = conn.Close()
-	}()
-
-	if _, _, err := s.execCommand(conn, r, "DEL", s.keyPrefix+id); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("redis DEL failed: %w", ctxErr)
 		}
 		return fmt.Errorf("redis DEL failed: %w", err)
 	}
 	return nil
-}
-
-func (s *RedisStore) openConn(ctx context.Context) (net.Conn, *bufio.Reader, func(), error) {
-	dialer := &net.Dialer{Timeout: s.dialTimeout}
-	var conn net.Conn
-	var err error
-	if s.useTLS {
-		tlsDialer := &tls.Dialer{
-			NetDialer: dialer,
-			Config: &tls.Config{
-				ServerName: s.serverName,
-				MinVersion: tls.VersionTLS12,
-			},
-		}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", s.addr)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", s.addr)
-	}
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("dial redis %s: %w", s.addr, err)
-	}
-
-	deadline := time.Now().Add(s.ioTimeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-	_ = conn.SetDeadline(deadline)
-	//Why: Propagate ctx.Done() cancellation onto the active socket after dial so
-	// canceled requests or server shutdowns abort immediately instead of blocking
-	// up to preview.io_timeout.
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = conn.SetDeadline(time.Now())
-	})
-
-	r := bufio.NewReaderSize(conn, 32*1024)
-
-	if s.password != "" {
-		var authErr error
-		if s.username != "" {
-			_, _, authErr = s.execCommand(conn, r, "AUTH", s.username, s.password)
-		} else {
-			_, _, authErr = s.execCommand(conn, r, "AUTH", s.password)
-		}
-		if authErr != nil {
-			stopCancel()
-			_ = conn.Close()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, nil, nil, fmt.Errorf("redis AUTH failed: %w", ctxErr)
-			}
-			return nil, nil, nil, fmt.Errorf("redis AUTH failed: %w", authErr)
-		}
-	}
-
-	if s.db != 0 {
-		if _, _, selErr := s.execCommand(conn, r, "SELECT", strconv.Itoa(s.db)); selErr != nil {
-			stopCancel()
-			_ = conn.Close()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, nil, nil, fmt.Errorf("redis SELECT %d failed: %w", s.db, ctxErr)
-			}
-			return nil, nil, nil, fmt.Errorf("redis SELECT %d failed: %w", s.db, selErr)
-		}
-	}
-
-	return conn, r, func() { stopCancel() }, nil
-}
-
-func (s *RedisStore) execCommand(conn net.Conn, r *bufio.Reader, args ...string) ([]byte, bool, error) {
-	bargs := make([][]byte, len(args))
-	for i, a := range args {
-		bargs[i] = []byte(a)
-	}
-	return s.execCommandBytes(conn, r, bargs...)
-}
-
-func (s *RedisStore) execCommandBytes(conn net.Conn, r *bufio.Reader, args ...[]byte) ([]byte, bool, error) {
-	parts := make([][][]byte, len(args))
-	for i, a := range args {
-		parts[i] = [][]byte{a}
-	}
-	return s.execCommandParts(conn, r, parts...)
-}
-
-func (s *RedisStore) execCommandParts(conn net.Conn, r *bufio.Reader, args ...[][]byte) ([]byte, bool, error) {
-	if err := writeRESPCommandParts(conn, args...); err != nil {
-		return nil, false, err
-	}
-	return readRESPReplyWithCap(r, s.maxBulkBytes)
-}
-
-func writeRESPCommandParts(w io.Writer, args ...[][]byte) error {
-	bw := bufio.NewWriterSize(w, 32*1024)
-	if _, err := fmt.Fprintf(bw, "*%d\r\n", len(args)); err != nil {
-		return err
-	}
-	for _, argParts := range args {
-		totalLen := 0
-		for _, p := range argParts {
-			totalLen += len(p)
-		}
-		if _, err := fmt.Fprintf(bw, "$%d\r\n", totalLen); err != nil {
-			return err
-		}
-		for _, p := range argParts {
-			if len(p) == 0 {
-				continue
-			}
-			if _, err := bw.Write(p); err != nil {
-				return err
-			}
-		}
-		if _, err := bw.WriteString("\r\n"); err != nil {
-			return err
-		}
-	}
-	return bw.Flush()
-}
-
-func readRESPReplyWithCap(r *bufio.Reader, maxBulk int64) ([]byte, bool, error) {
-	if maxBulk <= 0 {
-		maxBulk = maxBulkReplyBytes
-	}
-
-	line, err := readRESPLine(r)
-	if err != nil {
-		return nil, false, err
-	}
-	if len(line) == 0 {
-		return nil, false, errors.New("empty RESP reply")
-	}
-
-	switch line[0] {
-	case '+':
-		return []byte(line[1:]), true, nil
-	case '-':
-		return nil, false, errors.New(strings.TrimSpace(line[1:]))
-	case ':':
-		return []byte(line[1:]), true, nil
-	case '$':
-		length, convErr := strconv.Atoi(line[1:])
-		if convErr != nil {
-			return nil, false, fmt.Errorf("invalid RESP bulk length %q: %w", line[1:], convErr)
-		}
-		if length < 0 {
-			return nil, false, nil
-		}
-		if int64(length) > maxBulk {
-			return nil, false, fmt.Errorf("RESP bulk reply length %d exceeds safety cap %d", length, maxBulk)
-		}
-		buf := make([]byte, length+2)
-		if _, err := io.ReadFull(r, buf); err != nil {
-			return nil, false, err
-		}
-		if buf[length] != '\r' || buf[length+1] != '\n' {
-			return nil, false, errors.New("malformed RESP bulk terminator")
-		}
-		return buf[:length], true, nil
-	default:
-		return nil, false, fmt.Errorf("unsupported RESP reply prefix %q", line[0])
-	}
-}
-
-// Why: bufio.Reader.ReadString('\n') allocates without bound on a newline-free stream;
-// bounding RESP header lines via ReadSlice prevents memory exhaustion from a corrupt peer.
-func readRESPLine(r *bufio.Reader) (string, error) {
-	var buf []byte
-	for {
-		frag, err := r.ReadSlice('\n')
-		if len(buf)+len(frag) > maxRESPLineBytes {
-			return "", fmt.Errorf("RESP line exceeds safety cap of %d bytes", maxRESPLineBytes)
-		}
-		buf = append(buf, frag...)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		return "", err
-	}
-	line := string(buf)
-	if !strings.HasSuffix(line, "\r\n") {
-		return "", errors.New("malformed RESP line ending")
-	}
-	return line[:len(line)-2], nil
 }
 
 func ceilTTLSeconds(d time.Duration) int64 {

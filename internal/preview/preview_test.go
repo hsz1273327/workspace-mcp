@@ -63,28 +63,21 @@ func (m *mockRESPServer) handleConn(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	r := bufio.NewReader(conn)
 	authed := m.password == ""
-	for {
-		args, err := readRESPArray(r)
-		if err != nil {
-			return
-		}
-		if len(args) == 0 {
-			continue
-		}
+	inMulti := false
+	var multiQueue [][][]byte
+	execOne := func(args [][]byte) string {
 		cmd := strings.ToUpper(string(args[0]))
 		switch cmd {
 		case "AUTH":
 			provided := string(args[len(args)-1])
 			if m.password != "" && provided != m.password {
-				_, _ = io.WriteString(conn, "-WRONGPASS invalid password\r\n")
-				continue
+				return "-WRONGPASS invalid password\r\n"
 			}
 			authed = true
-			_, _ = io.WriteString(conn, "+OK\r\n")
+			return "+OK\r\n"
 		case "SELECT":
 			if !authed {
-				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
-				continue
+				return "-NOAUTH Authentication required\r\n"
 			}
 			if len(args) >= 2 {
 				if idx, convErr := strconv.Atoi(string(args[1])); convErr == nil {
@@ -93,21 +86,18 @@ func (m *mockRESPServer) handleConn(conn net.Conn) {
 					m.mu.Unlock()
 				}
 			}
-			_, _ = io.WriteString(conn, "+OK\r\n")
+			return "+OK\r\n"
 		case "PING":
 			if !authed {
-				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
-				continue
+				return "-NOAUTH Authentication required\r\n"
 			}
-			_, _ = io.WriteString(conn, "+PONG\r\n")
+			return "+PONG\r\n"
 		case "SET":
 			if !authed {
-				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
-				continue
+				return "-NOAUTH Authentication required\r\n"
 			}
 			if len(args) < 3 {
-				_, _ = io.WriteString(conn, "-ERR wrong number of arguments\r\n")
-				continue
+				return "-ERR wrong number of arguments\r\n"
 			}
 			key := string(args[1])
 			val := append([]byte(nil), args[2]...)
@@ -119,34 +109,40 @@ func (m *mockRESPServer) handleConn(conn net.Conn) {
 			m.store[key] = val
 			m.ttls[key] = ttlSec
 			m.mu.Unlock()
-			_, _ = io.WriteString(conn, "+OK\r\n")
+			return "+OK\r\n"
+		case "APPEND":
+			if !authed {
+				return "-NOAUTH Authentication required\r\n"
+			}
+			if len(args) < 3 {
+				return "-ERR wrong number of arguments\r\n"
+			}
+			key := string(args[1])
+			m.mu.Lock()
+			m.store[key] = append(m.store[key], args[2]...)
+			newLen := len(m.store[key])
+			m.mu.Unlock()
+			return fmt.Sprintf(":%d\r\n", newLen)
 		case "GET":
 			if !authed {
-				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
-				continue
+				return "-NOAUTH Authentication required\r\n"
 			}
 			if len(args) < 2 {
-				_, _ = io.WriteString(conn, "-ERR wrong number of arguments\r\n")
-				continue
+				return "-ERR wrong number of arguments\r\n"
 			}
 			m.mu.Lock()
 			val, ok := m.store[string(args[1])]
 			m.mu.Unlock()
 			if !ok {
-				_, _ = io.WriteString(conn, "$-1\r\n")
-				continue
+				return "$-1\r\n"
 			}
-			_, _ = fmt.Fprintf(conn, "$%d\r\n", len(val))
-			_, _ = conn.Write(val)
-			_, _ = io.WriteString(conn, "\r\n")
+			return fmt.Sprintf("$%d\r\n%s\r\n", len(val), string(val))
 		case "DEL":
 			if !authed {
-				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
-				continue
+				return "-NOAUTH Authentication required\r\n"
 			}
 			if len(args) < 2 {
-				_, _ = io.WriteString(conn, "-ERR wrong number of arguments\r\n")
-				continue
+				return "-ERR wrong number of arguments\r\n"
 			}
 			m.mu.Lock()
 			key := string(args[1])
@@ -155,18 +151,65 @@ func (m *mockRESPServer) handleConn(conn net.Conn) {
 			delete(m.ttls, key)
 			m.mu.Unlock()
 			if existed {
-				_, _ = io.WriteString(conn, ":1\r\n")
-			} else {
-				_, _ = io.WriteString(conn, ":0\r\n")
+				return ":1\r\n"
 			}
+			return ":0\r\n"
 		default:
-			_, _ = io.WriteString(conn, "-ERR unknown command\r\n")
+			return "-ERR unknown command\r\n"
+		}
+	}
+	for {
+		args, err := readRESPArray(r)
+		if err != nil {
+			return
+		}
+		if len(args) == 0 {
+			continue
+		}
+		cmd := strings.ToUpper(string(args[0]))
+		switch cmd {
+		case "MULTI":
+			if !authed {
+				_, _ = io.WriteString(conn, "-NOAUTH Authentication required\r\n")
+				continue
+			}
+			inMulti = true
+			multiQueue = nil
+			_, _ = io.WriteString(conn, "+OK\r\n")
+		case "EXEC":
+			if !inMulti {
+				_, _ = io.WriteString(conn, "-ERR EXEC without MULTI\r\n")
+				continue
+			}
+			inMulti = false
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "*%d\r\n", len(multiQueue))
+			for _, queued := range multiQueue {
+				sb.WriteString(execOne(queued))
+			}
+			multiQueue = nil
+			_, _ = io.WriteString(conn, sb.String())
+		default:
+			if inMulti {
+				multiQueue = append(multiQueue, args)
+				_, _ = io.WriteString(conn, "+QUEUED\r\n")
+				continue
+			}
+			_, _ = io.WriteString(conn, execOne(args))
 		}
 	}
 }
 
+func readMockRESPLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(line, "\r\n"), nil
+}
+
 func readRESPArray(r *bufio.Reader) ([][]byte, error) {
-	line, err := readRESPLine(r)
+	line, err := readMockRESPLine(r)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +222,7 @@ func readRESPArray(r *bufio.Reader) ([][]byte, error) {
 	}
 	args := make([][]byte, count)
 	for i := 0; i < count; i++ {
-		hdr, err := readRESPLine(r)
+		hdr, err := readMockRESPLine(r)
 		if err != nil {
 			return nil, err
 		}
@@ -210,6 +253,7 @@ func TestRedisStorePingPutGetWithAuthAndDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRedisStore failed: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 
 	ctx := context.Background()
 	if err := store.Ping(ctx); err != nil {
@@ -275,6 +319,7 @@ func TestRedisStoreAuthFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRedisStore failed: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	if err := store.Ping(context.Background()); err == nil {
 		t.Fatal("expected auth failure, got nil")
 	}
@@ -286,6 +331,7 @@ func TestServiceCreateServeRangeAndSecurityHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRedisStore failed: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 
 	now := time.Date(2026, 12, 9, 5, 0, 0, 0, time.UTC)
 	svc, err := NewService(Options{
@@ -405,6 +451,7 @@ func TestRedisStoreDeleteSuccessAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRedisStore: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	ctx := context.Background()
 	art := Artifact{ID: "abc123", Filename: "a.txt", MIMEType: "text/plain", Size: 2, Data: []byte("hi")}
 	if err := store.Put(ctx, art, 1500*time.Millisecond); err != nil {
