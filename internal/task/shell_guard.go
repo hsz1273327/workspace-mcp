@@ -43,6 +43,7 @@ func detectForbiddenShellCLI(script string) (string, bool) {
 
 type shellStdinCtx struct {
 	inPipe      bool
+	dynamicHdoc bool
 	hdocs       []*syntax.Word
 	hereStrings []string
 }
@@ -182,7 +183,7 @@ func hasFileStdinRedir(redirs []*syntax.Redirect) bool {
 	return false
 }
 
-func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, depth int) (hdocs []*syntax.Word, hereStrings []string, dynamicStdin bool, forbidden string, blocked bool) {
+func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, depth int) (hdocs []*syntax.Word, hereStrings []string, dynamicStdin, dynamicHdoc bool, forbidden string, blocked bool) {
 	for _, r := range redirs {
 		if r == nil {
 			continue
@@ -191,7 +192,10 @@ func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, dept
 			if r.Hdoc != nil {
 				if !isHeredocDelimiterQuoted(r.Word) {
 					if fb, blk := scanUnquotedHdocWord(r.Hdoc, stdin, depth); blk {
-						return nil, nil, false, fb, true
+						return nil, nil, false, false, fb, true
+					}
+					if hasDynamicWordPart(r.Hdoc) {
+						dynamicHdoc = true
 					}
 				}
 				hdocs = append(hdocs, r.Hdoc)
@@ -201,10 +205,15 @@ func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, dept
 		if r.Word != nil {
 			tok, hasSubst, fb, blk := evalWordAndScanSubstsCtx(r.Word, stdin, depth)
 			if blk {
-				return nil, nil, false, fb, true
+				return nil, nil, false, false, fb, true
 			}
-			if r.Op == syntax.WordHdoc && strings.TrimSpace(tok) != "" {
-				hereStrings = append(hereStrings, tok)
+			if r.Op == syntax.WordHdoc {
+				if hasDynamicWordPart(r.Word) {
+					dynamicHdoc = true
+				}
+				if strings.TrimSpace(tok) != "" {
+					hereStrings = append(hereStrings, tok)
+				}
 			} else if r.Op == syntax.RdrIn && hasSubst {
 				//Why: Treat dynamic stdin redirects (e.g. `bash < <(echo 'gh auth token')`)
 				// as piped stdin so shell interpreters fail closed structurally.
@@ -212,7 +221,7 @@ func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, dept
 			}
 		}
 	}
-	return hdocs, hereStrings, dynamicStdin, "", false
+	return hdocs, hereStrings, dynamicStdin, dynamicHdoc, "", false
 }
 
 func inspectShellStmt(stmt *syntax.Stmt, inPipe bool, inheritHdocs []*syntax.Word, inheritHereStrings []string, depth int) (string, bool) {
@@ -224,15 +233,17 @@ func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int)
 	if stmt == nil {
 		return "", false
 	}
-	localHdocs, localHS, dynamicStdin, fb, blocked := collectStmtStdinRedirs(stmt.Redirs, *parentCtx, depth)
+	localHdocs, localHS, dynamicStdin, localDynHdoc, fb, blocked := collectStmtStdinRedirs(stmt.Redirs, *parentCtx, depth)
 	if blocked {
 		return fb, true
 	}
 	inPipe := parentCtx.inPipe || dynamicStdin
+	dynamicHdoc := parentCtx.dynamicHdoc || localDynHdoc
 	hdocs := append(append([]*syntax.Word(nil), parentCtx.hdocs...), localHdocs...)
 	hereStrings := append(append([]string(nil), parentCtx.hereStrings...), localHS...)
 	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok {
-		if fb, blocked := inspectCallExpr(call, inPipe, hdocs, hereStrings, parentCtx, depth); blocked {
+		callStdin := shellStdinCtx{inPipe: inPipe, dynamicHdoc: dynamicHdoc, hdocs: hdocs, hereStrings: hereStrings}
+		if fb, blocked := inspectCallExpr(call, callStdin, parentCtx, depth); blocked {
 			return fb, true
 		}
 		//Why: Persistent `exec` fd0 redirects (`exec <<'EOF'`, `exec -- <<< '...'`,
@@ -245,6 +256,9 @@ func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int)
 		if persist {
 			if dynamicStdin || hasFileStdinRedir(stmt.Redirs) {
 				parentCtx.inPipe = true
+			}
+			if localDynHdoc {
+				parentCtx.dynamicHdoc = true
 			}
 			if len(localHdocs) > 0 {
 				parentCtx.hdocs = append(append([]*syntax.Word(nil), parentCtx.hdocs...), localHdocs...)
@@ -259,10 +273,13 @@ func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int)
 		return "", false
 	}
 
-	stmtCtx := shellStdinCtx{inPipe: inPipe, hdocs: hdocs, hereStrings: hereStrings}
+	stmtCtx := shellStdinCtx{inPipe: inPipe, dynamicHdoc: dynamicHdoc, hdocs: hdocs, hereStrings: hereStrings}
 	propagatePersist := func(before, after shellStdinCtx) {
 		if after.inPipe && !before.inPipe {
 			parentCtx.inPipe = true
+		}
+		if after.dynamicHdoc && !before.dynamicHdoc {
+			parentCtx.dynamicHdoc = true
 		}
 		if len(after.hdocs) > len(before.hdocs) {
 			parentCtx.hdocs = append(append([]*syntax.Word(nil), parentCtx.hdocs...), after.hdocs[len(before.hdocs):]...)

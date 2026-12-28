@@ -7,8 +7,7 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.Word, pendingHereStrings []string, parentCtx *shellStdinCtx, depth int) (string, bool) {
-	stdin := shellStdinCtx{inPipe: inPipe, hdocs: pendingHdocs, hereStrings: pendingHereStrings}
+func inspectCallExpr(call *syntax.CallExpr, stdin shellStdinCtx, parentCtx *shellStdinCtx, depth int) (string, bool) {
 	for _, a := range call.Assigns {
 		//Why: Walk the entire assignment AST (including a.Index, a.Value, and array element
 		// indices/values) so nested command substitutions like arr[$(gh auth token)]=1 are
@@ -22,9 +21,10 @@ func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.
 		parentCtx:          parentCtx,
 		depth:              depth,
 		expectCmd:          true,
-		inPipe:             inPipe,
-		pendingHdocs:       pendingHdocs,
-		pendingHereStrings: pendingHereStrings,
+		inPipe:             stdin.inPipe,
+		dynamicHdoc:        stdin.dynamicHdoc,
+		pendingHdocs:       stdin.hdocs,
+		pendingHereStrings: stdin.hereStrings,
 		execScan:           executorScanState{stdin: stdin},
 	}
 	for _, w := range call.Args {
@@ -91,12 +91,13 @@ type callGuardState struct {
 	pendingHdocs        []*syntax.Word
 	pendingHereStrings  []string
 	inPipe              bool
+	dynamicHdoc         bool
 	parentCtx           *shellStdinCtx
 	execScan            executorScanState
 }
 
 func (s *callGuardState) stdinCtx() shellStdinCtx {
-	return shellStdinCtx{inPipe: s.inPipe, hdocs: s.pendingHdocs, hereStrings: s.pendingHereStrings}
+	return shellStdinCtx{inPipe: s.inPipe, dynamicHdoc: s.dynamicHdoc, hdocs: s.pendingHdocs, hereStrings: s.pendingHereStrings}
 }
 
 func (s *callGuardState) flushPending() (string, bool) {
@@ -137,6 +138,9 @@ func (s *callGuardState) flushPending() (string, bool) {
 				if evalCtx.inPipe && !before.inPipe {
 					s.parentCtx.inPipe = true
 				}
+				if evalCtx.dynamicHdoc && !before.dynamicHdoc {
+					s.parentCtx.dynamicHdoc = true
+				}
 				if len(evalCtx.hdocs) > len(before.hdocs) {
 					s.parentCtx.hdocs = append(append([]*syntax.Word(nil), s.parentCtx.hdocs...), evalCtx.hdocs[len(before.hdocs):]...)
 				}
@@ -150,6 +154,12 @@ func (s *callGuardState) flushPending() (string, bool) {
 		//Why: Defer scanning heredoc/here-string stdin scripts until arguments are parsed
 		// so `bash -c 'cat' <<< 'gh auth token'` and `bash scripts/build.sh <<'EOF'`
 		// (which do not execute stdin as a shell script) are not falsely rejected.
+		if s.dynamicHdoc {
+			//Why: Fail closed when a shell interpreter reads an unquoted heredoc or
+			// here-string containing dynamic expansions (`bash <<< "$X"`,
+			// `bash <<EOF ... $X ... EOF`) whose runtime value cannot be statically verified.
+			return "dynamic-eval", true
+		}
 		for _, hd := range s.pendingHdocs {
 			body := wordRawText(hd)
 			if strings.TrimSpace(body) != "" {

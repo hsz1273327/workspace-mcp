@@ -566,11 +566,21 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 			return !hasEq, true
 		}
 		return false, false
-	case "vitest", "jest", "mocha", "playwright", "cypress":
+	case "vitest", "jest", "playwright", "cypress":
 		switch name {
 		case "--run", "--runInBand", "--ci", "--no-cache", "--silent", "--verbose", "--color", "--no-color", "--bail":
 			return false, !hasEq
 		case "-c", "--config", "-p", "--project", "--reporter", "--timeout", "-j", "--jobs", "--workers":
+			return !hasEq, true
+		}
+		return false, false
+	case "mocha":
+		//Why: In Mocha `-c` is a boolean `--colors` flag, NOT `--config`; treating it
+		// as taking an argument would swallow a following `--grep` filter flag.
+		switch name {
+		case "-c", "--colors", "--color", "--no-color", "--bail", "--parallel", "--exit":
+			return false, !hasEq
+		case "--config", "--reporter", "--timeout", "-j", "--jobs":
 			return !hasEq, true
 		}
 		return false, false
@@ -626,11 +636,21 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 			return !hasEq, true
 		}
 		return false, false
-	case "rspec", "phpunit":
+	case "rspec":
+		//Why: In RSpec `-c` is a boolean `--color` flag; treating it as taking an
+		// argument would swallow a following `--example` filter flag.
 		switch name {
-		case "--fail-fast", "--color", "--no-color", "--stop-on-failure":
+		case "-c", "--fail-fast", "--color", "--no-color":
 			return false, !hasEq
-		case "-c", "--configuration", "--format", "--testsuite":
+		case "--format":
+			return !hasEq, true
+		}
+		return false, false
+	case "phpunit":
+		switch name {
+		case "--color", "--no-color", "--stop-on-failure":
+			return false, !hasEq
+		case "-c", "--configuration", "--testsuite":
 			return !hasEq, true
 		}
 		return false, false

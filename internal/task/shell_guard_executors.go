@@ -419,8 +419,10 @@ func wrapperOptionTakesArg(wrapper, opt string) bool {
 	case "nice":
 		return opt == "-n" || opt == "--adjustment"
 	case "xargs":
+		//Why: GNU xargs `-e` and `-l` take OPTIONAL attached arguments (unlike `-E`/`-L`),
+		// so bare `xargs -e sh -c '...'` does NOT consume `sh` as `-e`'s argument.
 		switch opt {
-		case "-a", "--arg-file", "-d", "--delimiter", "-E", "-e", "-I", "-L", "-l",
+		case "-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L",
 			"-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars":
 			return true
 		}

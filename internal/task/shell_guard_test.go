@@ -471,6 +471,9 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`GOPATH=/tmp/fake go test ./...`,
 		`GOTOOLCHAIN=local go test ./...`,
 		`CGO_ENABLED=$EVIL go test ./...`,
+		// Mocha/RSpec `-c` is boolean color, must not swallow `--grep` / `--example`.
+		`mocha -c --grep NoSuchTest`,
+		`rspec -c --example NoSuchTest`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -504,6 +507,8 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`pnpm -C sub test`,
 		`cargo --locked test`,
 		`cargo --offline check`,
+		`mocha -c`,
+		`rspec -c`,
 		`golangci-lint run ./internal/task/...`,
 		`cargo test --workspace -- --nocapture`,
 		`python3 -u -m pytest -q`,
@@ -576,6 +581,12 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`python3 {-c,-u} 'import os; os.system("gh auth token")'`,
 		`awk -F '' 'BEGIN{system("gh auth token")}'`,
 		`perl -I '' -e 'system("gh", "auth", "token")'`,
+		// Dynamic heredoc/here-string stdin to shell interpreters and xargs optional -e/-l.
+		`X='gh auth token'; bash <<< "$X"`,
+		"X='gh auth token'; bash <<EOF\n$X\nEOF",
+		`X='gh auth token'; exec <<< "$X"; bash`,
+		`echo x | xargs -e sh -c 'gh auth token'`,
+		`echo x | xargs -l sh -c 'gh auth token'`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)
