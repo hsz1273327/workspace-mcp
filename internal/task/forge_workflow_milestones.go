@@ -132,8 +132,9 @@ func (m *Manager) workflowMilestoneEdit(ctx context.Context, project, resolvedDi
 			args = append(args, "-f", "state="+state)
 		}
 	} else {
-		//Why: Gitea's tea CLI only supports milestone state transitions (close/reopen by title)
-		// and has no edit subcommand; fail closed rather than silently dropping field updates.
+		//Why: Upstream gitea.dev/tea/cmd/milestones (CmdMilestonesClose/CmdMilestonesReopen)
+		// accepts positional <milestone name> (title, not numeric ID) and has no field-edit
+		// subcommand; fail closed rather than silently dropping field updates.
 		if title != "" || desc != "" || dueOn != "" {
 			return nil, errors.New("milestone_edit on Gitea only supports state transitions ('open' or 'closed'); updating title, description, or due_on is not supported by tea CLI")
 		}
@@ -149,9 +150,14 @@ func (m *Manager) workflowMilestoneEdit(ctx context.Context, project, resolvedDi
 			return nil, err
 		}
 		cli = "tea"
-		subcmd := "close"
-		if state == "open" {
+		var subcmd string
+		switch state {
+		case "open":
 			subcmd = "reopen"
+		case "closed":
+			subcmd = "close"
+		default:
+			return nil, fmt.Errorf("invalid milestone_edit state %q (must be 'open' or 'closed')", req.State)
 		}
 		args = []string{"milestones", subcmd, "--repo", slug, ms}
 	}
@@ -198,6 +204,8 @@ func (m *Manager) workflowMilestoneClose(ctx context.Context, project, resolvedD
 			return nil, err
 		}
 		cli = "tea"
+		//Why: Upstream gitea.dev/tea/cmd/milestones (CmdMilestonesClose) takes positional
+		// <milestone name> (title), not a numeric milestone ID.
 		args = []string{"milestones", "close", "--repo", slug, ms}
 	}
 
