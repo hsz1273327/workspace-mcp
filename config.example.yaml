@@ -35,6 +35,31 @@ server:
   write_timeout: "120s"
   # HTTP 空闲连接超时（默认 "120s"）
   idle_timeout: "120s"
+  # 可选：隔离的内网/本机专用监听器（默认关闭；留空 listen_addr 时完全零行为变更）
+  # 仅暴露 MCP 端点与 /healthz（不挂载 OAuth/看板/预览/CI 路由），并强制拒绝反代转发头
+  # （CF-Connecting-IP / X-Forwarded-For / X-Forwarded-Host / Forwarded），主公网监听器始终不受影响。
+  internal_listener:
+    # 内网监听地址（默认 "" 关闭；仅允许回环地址、RFC1918/ULA 私有 IP 或 100.64.0.0/10，禁止与主监听端口冲突）
+    # 环境变量覆盖: WORKSPACE_MCP_INTERNAL_LISTEN_ADDR
+    listen_addr: ""
+    # 内网鉴权模式: "bearer"（默认，推荐静态常量时间 Bearer Token）| "bypass"（显式免鉴权，严禁暴露至反代或公网）
+    # 环境变量覆盖: WORKSPACE_MCP_INTERNAL_AUTH_MODE
+    auth_mode: "bearer"
+    # auth_mode: "bearer" 时读取静态 Token 的环境变量名（禁止明文写入配置文件）
+    # 环境变量覆盖: WORKSPACE_MCP_INTERNAL_BEARER_TOKEN_ENV
+    bearer_token_env: ""
+    # 多客户端 RBAC 启用时（auth.oauth.builtin.clients 非空）必填：映射至某个已配置 client_id 以沿用其项目/写权限策略
+    # 环境变量覆盖: WORKSPACE_MCP_INTERNAL_CLIENT_ID
+    client_id: ""
+    # 可选：内网监听器 Host 白名单（留空时回环监听放行 localhost/127.0.0.1/[::1]，私有 IP 监听严格锁定为该监听 IP:port）
+    # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_INTERNAL_ALLOWED_HOSTS
+    allowed_hosts: []
+    # 可选：内网监听器浏览器 CSRF Origin 白名单（留空时仅放行监听地址对应的同源 Origin）
+    # 环境变量覆盖（逗号分隔）: WORKSPACE_MCP_INTERNAL_ALLOWED_ORIGINS
+    allowed_origins: []
+    # 危险开关（默认 false）：仅在容器内必须绑定 0.0.0.0/:: 时显式设为 true（仍拒绝公网可路由 IP 与反代转发头）
+    # 环境变量覆盖: WORKSPACE_MCP_INTERNAL_ALLOW_WILDCARD_BIND
+    allow_wildcard_bind: false
 
 auth:
   # 默认 false（强制鉴权）；严禁在公网暴露时跳过校验。

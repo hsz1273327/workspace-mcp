@@ -98,6 +98,11 @@ func NewHTTPRuntime(deps Dependencies) (*ServerRuntime, error) {
 		return nil, err
 	}
 
+	internalHandler, err := buildInternalHTTPHandler(deps, srv)
+	if err != nil {
+		return nil, err
+	}
+
 	modules, modBuildErr := buildAutoSideloadModules(deps, authz)
 	if modBuildErr != nil {
 		return nil, modBuildErr
@@ -108,7 +113,9 @@ func NewHTTPRuntime(deps Dependencies) (*ServerRuntime, error) {
 	}
 
 	healthPath := normalizeHealthPath(deps.Config.Server.HealthPath)
-	return newServerRuntime(hostAllowlistMiddleware(deps.Config.Server.AllowedHosts, healthPath, mux), protectedRoutes, startedMods), nil
+	rt := newServerRuntime(hostAllowlistMiddleware(deps.Config.Server.AllowedHosts, healthPath, mux), protectedRoutes, startedMods)
+	rt.InternalHandler = internalHandler
+	return rt, nil
 }
 
 func mountCoreHTTPRoutes(registerRoute routeRegistrar, deps Dependencies, authz *security.ClientAuthorizer, srv *sdkmcp.Server, authMode string) error {

@@ -1,0 +1,147 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/netguard"
+)
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func validateInternalListenerConfig(srv ServerConfig, auth AuthConfig) error {
+	il := srv.InternalListener
+	listenAddr := strings.TrimSpace(il.ListenAddr)
+
+	rawMode := strings.ToLower(strings.TrimSpace(il.AuthMode))
+	if rawMode != "" && rawMode != "bearer" && rawMode != "bypass" {
+		return fmt.Errorf("invalid server.internal_listener.auth_mode %q (must be bearer or bypass)", il.AuthMode)
+	}
+
+	if listenAddr == "" {
+		return validateEnvVarName(il.BearerTokenEnv, "server.internal_listener.bearer_token_env", false)
+	}
+
+	internalHost, internalPort, err := parseInternalListenAddr(listenAddr)
+	if err != nil {
+		return err
+	}
+	if err := validateDistinctListenerPort(srv.ListenAddr, internalPort); err != nil {
+		return err
+	}
+
+	mode := rawMode
+	if mode == "" {
+		mode = "bearer"
+	}
+	if err := validateInternalBindHost(internalHost, mode, il.AllowWildcardBind); err != nil {
+		return err
+	}
+
+	if mode == "bearer" {
+		if err := validateEnvVarName(il.BearerTokenEnv, "server.internal_listener.bearer_token_env", true); err != nil {
+			return err
+		}
+	} else {
+		if err := validateEnvVarName(il.BearerTokenEnv, "server.internal_listener.bearer_token_env", false); err != nil {
+			return err
+		}
+	}
+
+	if err := validateInternalListenerClientID(il.ClientID, auth); err != nil {
+		return err
+	}
+	for _, allowedHost := range il.AllowedHosts {
+		if err := validateAllowedHost(allowedHost); err != nil {
+			return fmt.Errorf("invalid server.internal_listener.allowed_hosts entry %q: %w", allowedHost, err)
+		}
+	}
+	for _, rawOrigin := range il.AllowedOrigins {
+		trimmed := strings.TrimSpace(rawOrigin)
+		if trimmed == "" {
+			return errors.New("server.internal_listener.allowed_origins entries cannot be empty")
+		}
+		if _, err := netguard.StrictOrigin(trimmed); err != nil {
+			return fmt.Errorf("invalid server.internal_listener.allowed_origins entry %q: %w", rawOrigin, err)
+		}
+	}
+	return nil
+}
+
+func parseInternalListenAddr(listenAddr string) (string, string, error) {
+	host, portStr, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid server.internal_listener.listen_addr %q: %w", listenAddr, err)
+	}
+	host = strings.TrimSpace(host)
+	portStr = strings.TrimSpace(portStr)
+	if host == "" {
+		return "", "", fmt.Errorf("invalid server.internal_listener.listen_addr %q: explicit bind host is required (e.g. 127.0.0.1:8081)", listenAddr)
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum < 0 || portNum > 65535 {
+		return "", "", fmt.Errorf("invalid server.internal_listener.listen_addr %q: invalid port %q", listenAddr, portStr)
+	}
+	return host, portStr, nil
+}
+
+func validateDistinctListenerPort(primaryListenAddr, internalPort string) error {
+	_, primaryPort, err := net.SplitHostPort(strings.TrimSpace(primaryListenAddr))
+	if err != nil {
+		return nil
+	}
+	primaryPort = strings.TrimSpace(primaryPort)
+	//Why: Require a distinct port from the primary public listener so misconfigured
+	// port sharing or overlapping wildcard/loopback binds cannot blur trust boundaries.
+	if internalPort != "0" && primaryPort != "" && internalPort == primaryPort {
+		return fmt.Errorf("server.internal_listener.listen_addr port %q must be distinct from primary server.listen_addr (%q)", internalPort, primaryListenAddr)
+	}
+	return nil
+}
+
+func validateInternalBindHost(host, authMode string, allowWildcard bool) error {
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("server.internal_listener.listen_addr host %q must be localhost or a literal loopback/private IP address", host)
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() {
+		if !allowWildcard {
+			//Why: Fail closed on 0.0.0.0 / :: binds (especially with bypass auth) so an
+			// internal listener cannot accidentally expose unauthenticated access on public NICs.
+			return fmt.Errorf("server.internal_listener.listen_addr host %q is a wildcard bind (forbidden with auth_mode=%q unless server.internal_listener.allow_wildcard_bind=true)", host, authMode)
+		}
+		return nil
+	}
+	if addr.IsLoopback() || addr.IsPrivate() || cgnatPrefix.Contains(addr) {
+		return nil
+	}
+	return fmt.Errorf("server.internal_listener.listen_addr host %q must be a loopback (127.0.0.1, ::1) or private interface IP (RFC1918, ULA, or 100.64.0.0/10)", host)
+}
+
+func validateInternalListenerClientID(rawClientID string, auth AuthConfig) error {
+	clientID := strings.TrimSpace(rawClientID)
+	if len(auth.OAuth.Builtin.Clients) > 0 {
+		//Why: When multi-client RBAC is active, ClientAuthorizer requires an authenticated
+		// client_id in request context; require explicit mapping rather than silently failing
+		// every internal tool call or bypassing per-client RBAC.
+		if clientID == "" {
+			return errors.New("server.internal_listener.client_id is required when auth.oauth.builtin.clients is configured")
+		}
+		if _, ok := auth.OAuth.Builtin.Clients[clientID]; !ok {
+			return fmt.Errorf("server.internal_listener.client_id %q does not match any configured auth.oauth.builtin.clients entry", clientID)
+		}
+		return nil
+	}
+	if clientID != "" {
+		return fmt.Errorf("server.internal_listener.client_id %q requires auth.oauth.builtin.clients to be configured", clientID)
+	}
+	return nil
+}

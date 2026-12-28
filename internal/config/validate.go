@@ -30,6 +30,9 @@ func validateStageA(c *Config) (*toolmeta.Catalog, toolmeta.FeatureFlags, toolme
 	if err != nil {
 		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
+	if err := validateInternalListenerConfig(c.Server, c.Auth); err != nil {
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
+	}
 	if err := validateWorkspaceConfig(c.Workspace); err != nil {
 		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}

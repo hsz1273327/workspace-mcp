@@ -1,0 +1,144 @@
+package security
+
+import (
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/netguard"
+)
+
+var forbiddenInternalProxyHeaders = []string{
+	"CF-Connecting-IP",
+	"X-Forwarded-For",
+	"X-Forwarded-Host",
+	"Forwarded",
+}
+
+// StaticBearerVerifier validates requests against a single constant-time static Bearer token
+// for the isolated internal listener.
+type StaticBearerVerifier struct {
+	token    []byte
+	clientID string
+}
+
+// NewStaticBearerVerifier constructs a fail-closed static Bearer token verifier.
+func NewStaticBearerVerifier(token, clientID string) (*StaticBearerVerifier, error) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return nil, errors.New("static bearer token cannot be empty")
+	}
+	return &StaticBearerVerifier{
+		token:    []byte(trimmed),
+		clientID: strings.TrimSpace(clientID),
+	}, nil
+}
+
+// Middleware enforces a single valid Authorization: Bearer <token> header using
+// constant-time comparison and attaches ProvenanceBearer (and optional client_id).
+func (v *StaticBearerVerifier) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok, present, valid := ParseBearerAuthorization(r)
+		if !present || !valid {
+			writeUnauthorized(w, "", "missing or invalid Authorization header")
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(tok), v.token) != 1 {
+			writeUnauthorized(w, "", "invalid Bearer token")
+			return
+		}
+		ctx := WithProvenance(WithBearerAuthenticated(r.Context()), ProvenanceBearer)
+		if v.clientID != "" {
+			ctx = WithOAuthClientID(ctx, v.clientID)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// InternalBypassVerifier authenticates requests on an opt-in no-auth internal listener
+// with ProvenanceLocalDevBypass so browser Origin/Sec-Fetch-Site CSRF guards still run.
+type InternalBypassVerifier struct {
+	clientID string
+}
+
+// NewInternalBypassVerifier constructs an opt-in bypass verifier for the internal listener.
+func NewInternalBypassVerifier(clientID string) *InternalBypassVerifier {
+	return &InternalBypassVerifier{clientID: strings.TrimSpace(clientID)}
+}
+
+// Middleware attaches ProvenanceLocalDevBypass (and optional client_id) to the request context.
+func (v *InternalBypassVerifier) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := WithProvenance(r.Context(), ProvenanceLocalDevBypass)
+		if v.clientID != "" {
+			ctx = WithOAuthClientID(ctx, v.clientID)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// RejectProxyHeadersMiddleware fails closed with 403 Forbidden whenever a request carries
+// reverse-proxy forwarding headers on the internal listener.
+//
+// Why: If an operator accidentally points Cloudflare Tunnel, Nginx, or another reverse proxy
+// at the internal listener port, rejecting forwarding headers prevents unauthenticated or
+// relaxed-auth internet exposure.
+func RejectProxyHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, hdr := range forbiddenInternalProxyHeaders {
+			if len(r.Header.Values(hdr)) > 0 {
+				writeForbidden(w, fmt.Sprintf("proxied forwarding header %s is forbidden on the internal listener", hdr))
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// InternalExpectedOrigins resolves the strict browser CSRF Origin allowlist for the
+// internal listener from explicit allowed_origins or the listener bind address.
+func InternalExpectedOrigins(listenAddr string, explicitOrigins []string) ([]string, error) {
+	if len(explicitOrigins) > 0 {
+		seen := make(map[string]struct{}, len(explicitOrigins))
+		out := make([]string, 0, len(explicitOrigins))
+		for _, raw := range explicitOrigins {
+			norm, err := netguard.StrictOrigin(strings.TrimSpace(raw))
+			if err != nil {
+				return nil, fmt.Errorf("invalid internal listener allowed_origin %q: %w", raw, err)
+			}
+			if _, dup := seen[norm]; !dup {
+				seen[norm] = struct{}{}
+				out = append(out, norm)
+			}
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil {
+		return LoopbackExpectedOrigins(listenAddr), nil
+	}
+	host = strings.TrimSpace(host)
+	port = strings.TrimSpace(port)
+	if strings.EqualFold(host, "localhost") {
+		return LoopbackExpectedOrigins(listenAddr), nil
+	}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsUnspecified() {
+			return LoopbackExpectedOrigins(listenAddr), nil
+		}
+	}
+	if port == "80" {
+		if strings.Contains(host, ":") {
+			return []string{"http://[" + host + "]"}, nil
+		}
+		return []string{"http://" + host}, nil
+	}
+	return []string{"http://" + net.JoinHostPort(host, port)}, nil
+}
