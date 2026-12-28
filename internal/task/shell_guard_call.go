@@ -52,10 +52,13 @@ func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.
 			}
 			continue
 		}
-		if hasBrace && (st.shellInterp || st.inEval || st.inSource || st.inEnvSplit || st.execScan.inFindExec) {
+		if hasBrace && (st.shellInterp || st.inEval || st.inSource || st.inEnvSplit || st.execScan.inFindExec || st.execScan.interpKind != "") {
 			return "brace-expansion", true
 		}
-		if tok == "" && !hasSubst && !hasDyn && !st.skipNextShellOptArg && !st.shellCmdFlag && !st.inEval && !st.inEnvSplit && !st.execScan.inFindExec {
+		//Why: Preserve empty string arguments whenever an option parser expects a value
+		// (including interpreter `-F ''` / `-I ''`, `expectInterpCode`, and `source ''`)
+		// so the following code/flag token is never swallowed as the option value.
+		if tok == "" && !hasSubst && !hasDyn && !st.skipNextShellOptArg && !st.shellCmdFlag && !st.inEval && !st.inSource && !st.inEnvSplit && !st.execScan.inFindExec && !st.execScan.skipNextInterpArg && !st.execScan.expectInterpCode {
 			continue
 		}
 		if fb, blk := st.handleArgWord(tok, hasSubst, hasDyn); blk {
@@ -337,7 +340,7 @@ func (s *callGuardState) handleArgWord(tok string, hasSubst, hasDynamic bool) (s
 	if s.inSource {
 		return s.handleSourceArg(tok, hasSubst || hasDynamic)
 	}
-	if fb, blocked := s.execScan.consumeArg(tok, hasSubst, s.depth); blocked {
+	if fb, blocked := s.execScan.consumeArg(tok, hasSubst, hasDynamic, s.depth); blocked {
 		return fb, true
 	}
 	if s.shellInterp {

@@ -11,10 +11,25 @@ import (
 // fail closed by default instead of chasing an endless blocklist.
 
 func matchGoTestArgs(args []string) bool {
-	if len(args) == 0 || (args[0] != "test" && args[0] != "vet") {
+	i := 0
+	//Why: Accept Go's leading `-C <dir>` / `-C=<dir>` before `test`/`vet` (Go 1.20+).
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		name, hasEq := splitFlagName(args[i])
+		if name != "-C" {
+			return false
+		}
+		if !hasEq {
+			if i+1 >= len(args) {
+				return false
+			}
+			i++
+		}
+		i++
+	}
+	if i >= len(args) || (args[i] != "test" && args[i] != "vet") {
 		return false
 	}
-	for i := 1; i < len(args); i++ {
+	for i = i + 1; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
 			break
@@ -60,26 +75,53 @@ func allowedGoTestFlag(flag string) (takesArg, ok bool) {
 	return false, false
 }
 
+func allowedNodePkgMgrFlag(flag string) (takesArg, ok bool) {
+	name, hasEq := splitFlagName(flag)
+	switch name {
+	case "-s", "--silent", "--workspaces", "--recursive", "-r":
+		return false, !hasEq
+	case "-w", "--workspace", "--prefix", "--cwd", "--dir", "-C":
+		return !hasEq, true
+	}
+	return false, false
+}
+
 func matchNodePkgMgrArgs(args []string) bool {
-	if len(args) == 0 {
+	i := 0
+	//Why: Consume allowlisted global options before the subcommand (`npm --silent test`,
+	// `npm --prefix sub test`, `pnpm -C sub test`) while rejecting non-executing global flags.
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		takesArg, ok := allowedNodePkgMgrFlag(args[i])
+		if !ok {
+			return false
+		}
+		if takesArg {
+			if i+1 >= len(args) {
+				return false
+			}
+			i++
+		}
+		i++
+	}
+	if i >= len(args) {
 		return false
 	}
-	startIdx := 1
-	switch strings.ToLower(args[0]) {
+	switch strings.ToLower(args[i]) {
 	case "test", "check", "lint", "typecheck", "verify":
-		// valid direct script subcommand
+		i++
 	case "run":
-		if len(args) < 2 || strings.HasPrefix(args[1], "-") {
+		i++
+		if i >= len(args) || strings.HasPrefix(args[i], "-") {
 			return false
 		}
-		if !containsAnyToken(args[1], "test", "check", "lint", "typecheck", "verify") {
+		if !containsAnyToken(args[i], "test", "check", "lint", "typecheck", "verify") {
 			return false
 		}
-		startIdx = 2
+		i++
 	default:
 		return false
 	}
-	for i := startIdx; i < len(args); i++ {
+	for ; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
 			return checkForwardedRunnerArgs(args[i+1:])
@@ -87,29 +129,50 @@ func matchNodePkgMgrArgs(args []string) bool {
 		if !strings.HasPrefix(a, "-") {
 			continue
 		}
-		name, hasEq := splitFlagName(a)
-		switch name {
-		case "-s", "--silent", "--workspaces", "--recursive", "-r":
-			if hasEq {
+		takesArg, ok := allowedNodePkgMgrFlag(a)
+		if !ok {
+			return false
+		}
+		if takesArg {
+			if i+1 >= len(args) {
 				return false
 			}
-		case "-w", "--workspace", "--prefix", "--cwd", "--dir", "-C":
-			if !hasEq {
-				if i+1 >= len(args) {
-					return false
-				}
-				i++
-			}
-		default:
-			return false
+			i++
 		}
 	}
 	return true
 }
 
+func allowedCargoGlobalFlag(flag string) (takesArg, ok bool) {
+	name, hasEq := splitFlagName(flag)
+	switch name {
+	case "-q", "--quiet", "-v", "-vv", "--verbose", "--locked", "--frozen", "--offline":
+		return false, !hasEq
+	case "--color", "-C":
+		return !hasEq, true
+	}
+	return false, false
+}
+
 func matchCargoArgs(args []string) bool {
 	i := 0
 	if i < len(args) && strings.HasPrefix(args[i], "+") && len(args[i]) > 1 {
+		i++
+	}
+	//Why: Consume allowlisted global Cargo options before the subcommand
+	// (`cargo --locked test`, `cargo --offline check`, `cargo -q test`) while
+	// rejecting `--version`, `--list`, and `--help`.
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		takesArg, ok := allowedCargoGlobalFlag(args[i])
+		if !ok {
+			return false
+		}
+		if takesArg {
+			if i+1 >= len(args) {
+				return false
+			}
+			i++
+		}
 		i++
 	}
 	if i >= len(args) {

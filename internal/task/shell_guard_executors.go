@@ -50,7 +50,7 @@ func classifyScriptInterpreter(baseCmd string) string {
 	}
 }
 
-func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (string, bool) {
+func (s *executorScanState) consumeArg(tok string, hasSubst, hasDynamic bool, depth int) (string, bool) {
 	if s.inFind {
 		if !s.inFindExec {
 			switch tok {
@@ -66,8 +66,13 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 			s.findExecArgs = nil
 			return fb, blocked
 		}
-		if hasSubst && len(s.findExecArgs) == 0 {
-			return "command-substitution", true
+		if len(s.findExecArgs) == 0 {
+			if hasSubst {
+				return "command-substitution", true
+			}
+			if hasDynamic {
+				return "dynamic-eval", true
+			}
 		}
 		s.findExecArgs = append(s.findExecArgs, tok)
 		return "", false
@@ -82,6 +87,11 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 	}
 	if s.expectInterpCode {
 		s.expectInterpCode = false
+		if hasDynamic {
+			//Why: Fail closed on dynamic inline interpreter payloads (`python3 -c "$X"`,
+			// `node -e "$JS"`, `perl -e "$P"`) because static scanning cannot see runtime code.
+			return "dynamic-eval", true
+		}
 		return detectForbiddenInterpreterPayload(s.interpKind, tok, s.stdin, depth+1)
 	}
 
@@ -96,6 +106,9 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 			return "", false
 		}
 		if strings.HasPrefix(tok, "-c") && len(tok) > 2 {
+			if hasDynamic {
+				return "dynamic-eval", true
+			}
 			return detectForbiddenInterpreterPayload("python", tok[2:], s.stdin, depth+1)
 		}
 		if tok == "-m" || tok == "-W" || tok == "-X" {
@@ -106,6 +119,9 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 			if idx := strings.IndexByte(tok[1:], 'c'); idx >= 0 {
 				rest := tok[2+idx:]
 				if rest != "" {
+					if hasDynamic {
+						return "dynamic-eval", true
+					}
 					return detectForbiddenInterpreterPayload("python", rest, s.stdin, depth+1)
 				}
 				s.expectInterpCode = true
@@ -125,6 +141,9 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 			return "", false
 		}
 		if (strings.HasPrefix(tok, "-e") || (s.interpKind == "perl" && strings.HasPrefix(tok, "-E"))) && len(tok) > 2 {
+			if hasDynamic {
+				return "dynamic-eval", true
+			}
 			return detectForbiddenInterpreterPayload(s.interpKind, tok[2:], s.stdin, depth+1)
 		}
 		if tok == "-I" || tok == "-M" || tok == "-m" || tok == "-r" || tok == "-C" {
@@ -149,6 +168,9 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 		}
 		for _, prefix := range []string{"--eval=", "--print="} {
 			if strings.HasPrefix(tok, prefix) {
+				if hasDynamic {
+					return "dynamic-eval", true
+				}
 				return detectForbiddenInterpreterPayload("node", strings.TrimPrefix(tok, prefix), s.stdin, depth+1)
 			}
 		}
@@ -180,6 +202,9 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 		}
 		if !s.awkHasFile && !s.awkScannedProg {
 			s.awkScannedProg = true
+			if hasDynamic {
+				return "dynamic-eval", true
+			}
 			return detectForbiddenInterpreterPayload("awk", tok, s.stdin, depth+1)
 		}
 	}

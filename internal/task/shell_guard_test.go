@@ -496,6 +496,14 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`make -j test`,
 		`make -j 4 test`,
 		`make --jobs=4 test`,
+		// Leading global options before subcommand for go/npm/pnpm/cargo.
+		`go -C sub test ./...`,
+		`go -C=sub vet ./...`,
+		`npm --silent test`,
+		`npm --prefix sub run test`,
+		`pnpm -C sub test`,
+		`cargo --locked test`,
+		`cargo --offline check`,
 		`golangci-lint run ./internal/task/...`,
 		`cargo test --workspace -- --nocapture`,
 		`python3 -u -m pytest -q`,
@@ -560,6 +568,14 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`{g,t}{h,ea} auth token`,
 		`bash -{-c,e} 'gh auth token'`,
 		`f(){ exec <<< 'gh auth token'; }; f; bash`,
+		// Dynamic/brace-expanded interpreter payloads and empty option values before inline code.
+		`X='import os; os.system("gh auth token")'; python3 -c "$X"`,
+		`node -e "$JS"`,
+		`perl -e "$P"`,
+		`awk "$PROG"`,
+		`python3 {-c,-u} 'import os; os.system("gh auth token")'`,
+		`awk -F '' 'BEGIN{system("gh auth token")}'`,
+		`perl -I '' -e 'system("gh", "auth", "token")'`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)
