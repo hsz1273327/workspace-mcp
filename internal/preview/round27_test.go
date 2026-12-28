@@ -151,6 +151,20 @@ func TestRound27BoundedRedisConnValidatesArraysAndSplitHeaders(t *testing.T) {
 		}
 	})
 
+	t.Run("cumulative_declared_bulk_length_in_array", func(t *testing.T) {
+		// Use a cap larger than maxRESPLineBytes so two max-size bulks exceed maxTopLevelBytes.
+		const capBytes = 128 * 1024
+		bc := newBoundedRedisConn(nil, capBytes, nil)
+		var buf bytes.Buffer
+		buf.WriteString("*2\r\n$131072\r\n")
+		buf.Write(bytes.Repeat([]byte("a"), capBytes))
+		buf.WriteString("\r\n$131072\r\n")
+		err := bc.observeReplyBytes(buf.Bytes())
+		if err == nil || !strings.Contains(err.Error(), "cumulative reply length exceeds safety cap") {
+			t.Fatalf("expected cumulative declared bulk cap error, got %v", err)
+		}
+	})
+
 	t.Run("excessive_array_nesting_depth", func(t *testing.T) {
 		bc := newBoundedRedisConn(nil, 512, nil)
 		nested := strings.Repeat("*1\r\n", maxRESPArrayDepth+1)

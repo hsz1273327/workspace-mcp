@@ -127,6 +127,9 @@ func (c *boundedRedisConn) observeReplyBytes(chunk []byte) error {
 			if declared == -1 {
 				c.finishElement()
 			} else {
+				if declared+2 > maxTopLevelBytes-c.replyBytes {
+					return fmt.Errorf("RESP cumulative reply length exceeds safety cap %d", c.maxBulkBytes)
+				}
 				c.bulkRemaining = declared + 2
 				c.state = respStateBulkBody
 			}
