@@ -220,9 +220,16 @@ func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, dept
 				if strings.TrimSpace(tok) != "" {
 					hereStrings = append(hereStrings, tok)
 				}
-			} else if fd0 && r.Op == syntax.RdrIn && hasSubst {
-				//Why: Treat dynamic fd0 stdin redirects (e.g. `bash < <(echo 'gh auth token')`)
-				// as piped stdin so shell interpreters fail closed structurally.
+			} else if fd0 && r.Op == syntax.DplIn {
+				//Why: Duplicating another fd onto fd0 (e.g. `bash 3<<< 'gh auth token' <&3`)
+				// feeds opaque/non-fd0 data into stdin; fail closed unless closing (`-`) or `0`.
+				if hasDynamicWordPart(r.Word) || (tok != "-" && tok != "0") {
+					dynamicStdin = true
+				}
+			} else if fd0 && (r.Op == syntax.RdrIn || r.Op == syntax.RdrInOut) &&
+				(hasSubst || hasDynamicWordPart(r.Word) || isFdAliasPath(path.Clean(tok))) {
+				//Why: Treat dynamic fd0 redirects (`< <(echo ...)`, `< "$F"`) and fd-alias
+				// redirects (`< /dev/fd/3`, `< /proc/self/fd/3`) as opaque piped stdin.
 				dynamicStdin = true
 			}
 		}

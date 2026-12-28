@@ -66,13 +66,15 @@ func (s *executorScanState) consumeArg(tok string, hasSubst, hasDynamic bool, de
 			s.findExecArgs = nil
 			return fb, blocked
 		}
-		if len(s.findExecArgs) == 0 {
-			if hasSubst {
-				return "command-substitution", true
-			}
-			if hasDynamic {
-				return "dynamic-eval", true
-			}
+		//Why: Reject command substitutions and dynamic expansions on EVERY token
+		// inside `find -exec` (not just argv[0]) because syntax.Quote turns `$CMD`
+		// into a literal before re-parsing, which would hide `find . -exec sh -c "$CMD" \;`.
+		// Literal `{}` is unaffected because isActiveBraceExp ignores empty braces.
+		if hasSubst {
+			return "command-substitution", true
+		}
+		if hasDynamic {
+			return "dynamic-eval", true
 		}
 		s.findExecArgs = append(s.findExecArgs, tok)
 		return "", false
@@ -326,7 +328,7 @@ func extractCodeStringLiterals(code string) []string {
 func matchShellCommandPrefix(tok string) (string, bool) {
 	base := path.Base(tok)
 	switch base {
-	case "time", "env", "command", "exec", "nohup", "builtin", "sudo", "xargs", "timeout", "nice", "busybox", "toybox":
+	case "time", "env", "command", "exec", "nohup", "builtin", "sudo", "xargs", "timeout", "nice", "busybox", "toybox", "xvfb-run":
 		return base, true
 	default:
 		return "", false
@@ -374,9 +376,13 @@ func parseEnvWrapperFlag(tok string) (inlineSplit string, expectSplitNext, expec
 			return "", false, false, false
 		}
 		switch tok {
-		case "--unset", "--chdir", "--argv0", "--block-signal", "--default-signal", "--ignore-signal":
+		case "--unset", "--chdir", "--argv0":
 			return "", false, true, false
-		case "--ignore-environment", "--null", "--debug", "--list-signal-handling", "--help", "--version":
+		//Why: GNU env `--block-signal`, `--default-signal`, and `--ignore-signal`
+		// take OPTIONAL arguments via `=` only (already handled above); bare forms
+		// do NOT consume the next token, so `env --block-signal gh ...` runs `gh`.
+		case "--ignore-environment", "--null", "--debug", "--list-signal-handling",
+			"--block-signal", "--default-signal", "--ignore-signal", "--help", "--version":
 			return "", false, false, false
 		default:
 			//Why: Fail closed on unknown `--` options for `env` so an omitted
@@ -422,13 +428,10 @@ func parseWrapperFlag(wrapper, opt string) (takesNextArg, unknownCluster bool) {
 		if wrapperLongOptionIsBool(wrapper, opt) {
 			return false, false
 		}
-		if wrapperHasArgTakingShortFlags(wrapper) {
-			//Why: Fail closed on unknown `--` options for wrappers that accept
-			// argument-taking flags so omitted long options (e.g. `xargs --process-slot-var P`)
-			// cannot consume the next token as the wrapped command word.
-			return false, true
-		}
-		return false, false
+		//Why: Fail closed on any unrecognized `--` option for ALL wrappers so
+		// omitted long flags (e.g. `xargs --process-slot-var P`, `xvfb-run --server-num 99`)
+		// cannot misalign the wrapped command word.
+		return false, true
 	}
 	if !strings.HasPrefix(opt, "-") || len(opt) < 2 {
 		return false, false
@@ -452,9 +455,8 @@ func parseWrapperFlag(wrapper, opt string) (takesNextArg, unknownCluster bool) {
 		if wrapperShortOptionIsBool(wrapper, ch) {
 			continue
 		}
-		if wrapperHasArgTakingShortFlags(wrapper) {
-			return false, true
-		}
+		//Why: Fail closed on any unrecognized short option across all wrappers.
+		return false, true
 	}
 	return false, false
 }
@@ -468,12 +470,17 @@ func wrapperLongOptionTakesArg(wrapper, opt string) bool {
 			"--chdir", "--chroot":
 			return true
 		}
-	case "env":
-		return opt == "--unset" || opt == "--chdir"
 	case "timeout":
 		return opt == "--kill-after" || opt == "--signal"
 	case "nice":
 		return opt == "--adjustment"
+	case "time":
+		return opt == "--format" || opt == "--output"
+	case "xvfb-run":
+		switch opt {
+		case "--server-num", "--error-file", "--auth-file", "--server-args", "--wait":
+			return true
+		}
 	case "xargs":
 		switch opt {
 		case "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars",
@@ -498,22 +505,24 @@ func wrapperLongOptionIsBool(wrapper, opt string) bool {
 		case "--foreground", "--preserve-status", "--verbose", "--help", "--version":
 			return true
 		}
-	case "nice":
+	case "nice", "nohup":
 		return opt == "--help" || opt == "--version"
+	case "time":
+		switch opt {
+		case "--append", "--portability", "--quiet", "--verbose", "--version", "--help":
+			return true
+		}
+	case "xvfb-run":
+		switch opt {
+		case "--auto-servernum", "--listen-tcp", "--help":
+			return true
+		}
 	case "xargs":
 		switch opt {
 		case "--null", "--exit", "--interactive", "--no-run-if-empty", "--open-tty",
 			"--show-limits", "--verbose", "--help", "--version":
 			return true
 		}
-	}
-	return false
-}
-
-func wrapperHasArgTakingShortFlags(wrapper string) bool {
-	switch wrapper {
-	case "sudo", "exec", "timeout", "nice", "xargs":
-		return true
 	}
 	return false
 }
@@ -531,6 +540,13 @@ func wrapperShortOptionTakesArg(wrapper string, ch byte) bool {
 		return ch == 'k' || ch == 's'
 	case "nice":
 		return ch == 'n'
+	case "time":
+		return ch == 'f' || ch == 'o'
+	case "xvfb-run":
+		switch ch {
+		case 'n', 'e', 'f', 's', 'w':
+			return true
+		}
 	case "xargs":
 		switch ch {
 		case 'a', 'd', 'E', 'I', 'L', 'n', 'P', 's':
@@ -547,10 +563,16 @@ func wrapperShortOptionIsBool(wrapper string, ch byte) bool {
 		case 'A', 'B', 'E', 'H', 'K', 'N', 'P', 'S', 'V', 'b', 'e', 'i', 'k', 'l', 'n', 's', 'v':
 			return true
 		}
+	case "command":
+		return ch == 'p' || ch == 'v' || ch == 'V'
 	case "exec":
 		return ch == 'c' || ch == 'l'
 	case "timeout":
 		return ch == 'v'
+	case "time":
+		return ch == 'a' || ch == 'p' || ch == 'q' || ch == 'v' || ch == 'V'
+	case "xvfb-run":
+		return ch == 'a' || ch == 'l' || ch == 'h'
 	case "xargs":
 		switch ch {
 		case '0', 'o', 'p', 'r', 't', 'x':

@@ -486,6 +486,8 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`python3 -m unittest -c --help`,
 		`python3 -m unittest -c -k NoSuchTest`,
 		`python3 -m unittest discover -p DoesNotMatch.py`,
+		`python3 -m unittest discover -s /tmp`,
+		`python3 -m unittest discover -t /tmp`,
 		`ctest -j -N`,
 		`ctest --parallel -N`,
 		// Command/process substitutions inside helper args or test/arithm clauses must be rejected.
@@ -626,6 +628,15 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`echo x | xargs --process-slot-var P gh auth token`,
 		`env --argv0 fake gh auth token`,
 		`sudo --unknown-flag arg gh auth token`,
+		// GNU env optional-arg signal flags, find -exec dynamic non-first args, fd0 dup/alias, and time/xvfb-run wrappers.
+		`env --block-signal gh auth token`,
+		`env --default-signal gh auth token`,
+		`env --ignore-signal gh auth token`,
+		`CMD='gh auth token'; find . -maxdepth 0 -exec sh -c "$CMD" \;`,
+		`bash 3<<< 'gh auth token' <&3`,
+		"bash 3<<'EOF' < /dev/fd/3\ngh auth token\nEOF",
+		`xvfb-run -n 99 gh auth token`,
+		`/usr/bin/time -f x gh auth token`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)

@@ -92,13 +92,12 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 		return false, false
 	case "unittest":
 		//Why: In Python unittest `-c` is boolean `--catch`, NOT a config path;
-		// exclude `-k` and `-p`/`--pattern` which can exit 0 with zero tests run.
+		// exclude `-k`, `-p`/`--pattern`, and `-s`/`-t` (e.g. `discover -s /tmp`)
+		// which can exit 0 with zero tests executed.
 		switch name {
 		case "-q", "--quiet", "-v", "--verbose", "-f", "--failfast", "-c", "--catch",
 			"-b", "--buffer", "--locals":
 			return false, !hasEq
-		case "-s", "--start-directory", "-t", "--top-level-directory":
-			return !hasEq, true
 		}
 		return false, false
 	case "ruff":
