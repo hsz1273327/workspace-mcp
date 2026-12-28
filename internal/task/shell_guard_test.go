@@ -386,13 +386,24 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`gradle testClasses`,
 		`mvn test-compile`,
 		`godot --path gut_project`,
+		// Runner-affecting env vars & zero-test Go filter/count flags.
+		`MAKEFLAGS=-i make test`,
+		`MAKEFLAGS=-n make test`,
+		`env MAKEFLAGS=-i make test`,
+		`set -e; export MAKEFLAGS=-i; make test`,
+		`PYTEST_ADDOPTS=--version pytest`,
+		`npm_config_ignore_scripts=true npm test`,
+		`go test -run=^$ ./...`,
+		`go test -run ^$ ./...`,
+		`go test -skip=.* ./...`,
+		`go test -count=0 ./...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
 		}
 	}
 	for _, goodTest := range []string{
-		`env -u FOO BAR=1 go test ./...`,
+		`env -u FOO CGO_ENABLED=0 go test ./...`,
 		`timeout -k 5s 30s go test ./...`,
 		`nice -n 5 go test ./...`,
 		`bash -eo pipefail -c 'go test ./...'`,
@@ -417,6 +428,12 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		"exec <<'EOF'\ngh auth token\nEOF\nsource /dev/stdin",
 		"exec <<'EOF'\ngh auth token\nEOF\nbash",
 		"exec <<< 'gh auth token'\nsh",
+		"source /proc/$$/fd/0 <<< 'gh auth token'",
+		"source /proc/thread-self/fd/0 <<< 'gh auth token'",
+		`F=/dev/stdin; source "$F" <<< 'gh auth token'`,
+		"exec -- <<'EOF'\ngh auth token\nEOF\nbash",
+		"\"exec\" <<'EOF'\ngh auth token\nEOF\nbash",
+		"if true; then exec <<'EOF'\ngh auth token\nEOF\nfi\nbash",
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)

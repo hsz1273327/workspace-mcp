@@ -52,7 +52,12 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 			return false
 		}
 		switch cmd := stmt.Cmd.(type) {
-		case nil, *syntax.DeclClause, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
+		case nil, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
+			continue
+		case *syntax.DeclClause:
+			if !isAllowedTestDeclClause(cmd) {
+				return false
+			}
 			continue
 		case *syntax.TimeClause:
 			argv, dyn, ok := decodeSimpleCallArgvDyn(cmd.Stmt)
@@ -272,6 +277,9 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 	for i < len(argv) {
 		tok := argv[i]
 		if isShellEnvAssignment(tok) {
+			if isDynAt(dyn, i) || !isAllowedTestEnvAssignment(tok) {
+				return nil, nil, false
+			}
 			i++
 			continue
 		}
@@ -312,6 +320,9 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 					continue
 				}
 				if base == "env" && isShellEnvAssignment(argv[i]) {
+					if isDynAt(dyn, i) || !isAllowedTestEnvAssignment(argv[i]) {
+						return nil, nil, false
+					}
 					i++
 					continue
 				}
@@ -495,7 +506,12 @@ func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (match
 		return false, true
 	}
 	switch cmd := stmt.Cmd.(type) {
-	case nil, *syntax.DeclClause, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
+	case nil, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
+		return false, false
+	case *syntax.DeclClause:
+		if !isAllowedTestDeclClause(cmd) {
+			return false, true
+		}
 		return false, false
 	case *syntax.TimeClause:
 		return evalSingleTestStmt(cmd.Stmt, allowAndChain, depth)
@@ -527,4 +543,53 @@ func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (match
 	default:
 		return false, true
 	}
+}
+
+// isAllowedTestEnvAssignment uses a strict allowlist so runner-affecting env vars
+// (e.g. MAKEFLAGS=-i, PYTEST_ADDOPTS=--version, npm_config_*) cannot bypass flag allowlists.
+func isAllowedTestEnvAssignment(tok string) bool {
+	idx := strings.IndexByte(tok, '=')
+	if idx <= 0 {
+		return false
+	}
+	key := tok[:idx]
+	val := tok[idx+1:]
+	switch key {
+	case "GOFLAGS":
+		switch strings.TrimSpace(val) {
+		case "-mod=mod", "-mod=readonly", "-mod=vendor":
+			return true
+		}
+		return false
+	case "CGO_ENABLED", "GOOS", "GOARCH", "GOEXPERIMENT", "GOTOOLCHAIN", "GOWORK",
+		"GOMAXPROCS", "GOCACHE", "GOMODCACHE", "GOPATH", "GOROOT", "GOPROXY",
+		"GONOSUMDB", "GOPRIVATE", "CI", "TZ", "LANG", "LC_ALL", "NO_COLOR",
+		"FORCE_COLOR", "TERM", "COLOR", "RUST_BACKTRACE", "RUST_LOG",
+		"CARGO_TERM_COLOR", "NODE_ENV", "PYTHONPATH", "PYTHONUNBUFFERED",
+		"PYTHONDONTWRITEBYTECODE", "DEBUG", "LOG_LEVEL", "DISPLAY":
+		return true
+	}
+	return strings.HasPrefix(key, "WORKSPACE_MCP_") || strings.HasPrefix(key, "TEST_") || strings.HasPrefix(key, "E2E_")
+}
+
+func isAllowedTestDeclClause(cmd *syntax.DeclClause) bool {
+	//Why: Validate exported/declared env vars with the same allowlist as inline
+	// assignments so `set -e; export MAKEFLAGS=-i; make test` cannot bypass flags.
+	for _, a := range cmd.Args {
+		if a == nil || a.Name == nil {
+			return false
+		}
+		val := ""
+		if a.Value != nil {
+			if hasDynamicWordPart(a.Value) {
+				return false
+			}
+			v, _ := decodeWordStatic(a.Value)
+			val = v
+		}
+		if !isAllowedTestEnvAssignment(a.Name.Value + "=" + val) {
+			return false
+		}
+	}
+	return true
 }

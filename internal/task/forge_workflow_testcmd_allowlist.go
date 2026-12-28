@@ -1,7 +1,9 @@
 package task
 
 import (
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Why: Strict per-runner option allowlists replace blocklist dry-run/help/version
@@ -25,11 +27,19 @@ func matchGoTestArgs(args []string) bool {
 		if !ok {
 			return false
 		}
-		if takesArg {
+		name, hasEq := splitFlagName(a)
+		val := ""
+		if hasEq {
+			val = a[len(name)+1:]
+		} else if takesArg {
 			if i+1 >= len(args) {
 				return false
 			}
+			val = args[i+1]
 			i++
+		}
+		if !validateGoTestFlagValue(name, val) {
+			return false
 		}
 	}
 	return true
@@ -40,7 +50,7 @@ func allowedGoTestFlag(flag string) (takesArg, ok bool) {
 	switch name {
 	case "-v", "-race", "-short", "-failfast", "-json", "-cover", "-fullpath", "-benchmem", "-x", "-work":
 		return false, !hasEq
-	case "-run", "-skip", "-count", "-timeout", "-parallel", "-p", "-tags", "-mod",
+	case "-run", "-count", "-timeout", "-parallel", "-p", "-tags", "-mod",
 		"-coverprofile", "-covermode", "-coverpkg", "-bench", "-benchtime",
 		"-vet", "-gcflags", "-ldflags", "-cpu", "-fuzz", "-fuzztime", "-C":
 		return !hasEq, true
@@ -558,4 +568,24 @@ func isAllASCII(s string, pred func(byte) bool) bool {
 
 func isASCIIDigit(b byte) bool {
 	return b >= '0' && b <= '9'
+}
+
+// validateGoTestFlagValue prevents zero-test executions (e.g. `-run=^$`, `-count=0`)
+// from exiting 0 and forging verified `[test]` evidence.
+func validateGoTestFlagValue(name, val string) bool {
+	switch name {
+	case "-count":
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		return err == nil && n >= 1
+	case "-run":
+		//Why: Require at least one alphanumeric rune in `-run` regex so empty/anchor-only
+		// patterns like `^$` or `$^` that match zero tests cannot pass the `[test]` gate.
+		for _, r := range val {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }

@@ -5,7 +5,6 @@ import (
 	"path"
 	"strings"
 
-	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -68,55 +67,62 @@ func detectForbiddenShellCLIDepthCtx(script string, stdin shellStdinCtx, depth i
 }
 
 func inspectShellStmts(stmts []*syntax.Stmt, inPipe bool, inheritHdocs []*syntax.Word, inheritHereStrings []string, depth int) (string, bool) {
+	ctx := shellStdinCtx{inPipe: inPipe, hdocs: inheritHdocs, hereStrings: inheritHereStrings}
+	return inspectShellStmtsCtx(stmts, &ctx, depth)
+}
+
+func inspectShellStmtsCtx(stmts []*syntax.Stmt, ctx *shellStdinCtx, depth int) (string, bool) {
 	if depth > maxShellGuardDepth {
 		//Why: Enforce nesting-depth cap centrally for all recursive AST paths
 		// (single-parse CmdSubst/ProcSubst as well as eval/bash -c recursion).
 		return "nesting-depth", true
 	}
-	curPipe := inPipe
-	curHdocs := inheritHdocs
-	curHS := inheritHereStrings
 	for _, stmt := range stmts {
 		if stmt == nil {
 			continue
 		}
-		if fb, blocked := inspectShellStmt(stmt, curPipe, curHdocs, curHS, depth); blocked {
+		if fb, blocked := inspectShellStmtCtx(stmt, ctx, depth); blocked {
 			return fb, true
-		}
-		//Why: `exec <<'EOF' ...` / `exec <<< '...'` / `exec < file` with no command operand
-		// persistently redirects fd0 for all subsequent statements in the shell.
-		if isPersistentExecStdinRedir(stmt) {
-			localHdocs, localHS, dynStdin, fb, blk := collectStmtStdinRedirs(stmt.Redirs, shellStdinCtx{
-				inPipe:      curPipe,
-				hdocs:       curHdocs,
-				hereStrings: curHS,
-			}, depth)
-			if blk {
-				return fb, true
-			}
-			if dynStdin || hasFileStdinRedir(stmt.Redirs) {
-				curPipe = true
-			}
-			if len(localHdocs) > 0 {
-				curHdocs = append(append([]*syntax.Word(nil), curHdocs...), localHdocs...)
-			}
-			if len(localHS) > 0 {
-				curHS = append(append([]string(nil), curHS...), localHS...)
-			}
 		}
 	}
 	return "", false
 }
 
-func isPersistentExecStdinRedir(stmt *syntax.Stmt) bool {
+// isPersistentExecStdinRedir detects any no-command `exec` (including quoted `"exec"`,
+// `exec --`, `exec -c`, `exec -a name`) that redirects fd0 persistently for the shell.
+func isPersistentExecStdinRedir(stmt *syntax.Stmt, stdin shellStdinCtx, depth int) (bool, string, bool) {
 	if stmt == nil || len(stmt.Redirs) == 0 {
-		return false
+		return false, "", false
 	}
 	call, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok || len(call.Args) != 1 {
-		return false
+	if !ok || len(call.Args) == 0 {
+		return false, "", false
 	}
-	return strings.ToLower(path.Base(call.Args[0].Lit())) == "exec"
+	cmdTok, _, fb, blk := evalWordAndScanSubstsCtx(call.Args[0], stdin, depth)
+	if blk {
+		return false, fb, true
+	}
+	if strings.ToLower(path.Base(cmdTok)) != "exec" {
+		return false, "", false
+	}
+	for i := 1; i < len(call.Args); i++ {
+		tok, _, fb, blk := evalWordAndScanSubstsCtx(call.Args[i], stdin, depth)
+		if blk {
+			return false, fb, true
+		}
+		if tok == "--" {
+			return i+1 >= len(call.Args), "", false
+		}
+		if tok == "-a" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			continue
+		}
+		return false, "", false
+	}
+	return true, "", false
 }
 
 func hasFileStdinRedir(redirs []*syntax.Redirect) bool {
@@ -162,22 +168,60 @@ func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, dept
 }
 
 func inspectShellStmt(stmt *syntax.Stmt, inPipe bool, inheritHdocs []*syntax.Word, inheritHereStrings []string, depth int) (string, bool) {
+	ctx := shellStdinCtx{inPipe: inPipe, hdocs: inheritHdocs, hereStrings: inheritHereStrings}
+	return inspectShellStmtCtx(stmt, &ctx, depth)
+}
+
+func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int) (string, bool) {
 	if stmt == nil {
 		return "", false
 	}
-	inheritCtx := shellStdinCtx{inPipe: inPipe, hdocs: inheritHdocs, hereStrings: inheritHereStrings}
-	localHdocs, localHS, dynamicStdin, fb, blocked := collectStmtStdinRedirs(stmt.Redirs, inheritCtx, depth)
+	localHdocs, localHS, dynamicStdin, fb, blocked := collectStmtStdinRedirs(stmt.Redirs, *parentCtx, depth)
 	if blocked {
 		return fb, true
 	}
-	inPipe = inPipe || dynamicStdin
-	hdocs := append(append([]*syntax.Word(nil), inheritHdocs...), localHdocs...)
-	hereStrings := append(append([]string(nil), inheritHereStrings...), localHS...)
+	inPipe := parentCtx.inPipe || dynamicStdin
+	hdocs := append(append([]*syntax.Word(nil), parentCtx.hdocs...), localHdocs...)
+	hereStrings := append(append([]string(nil), parentCtx.hereStrings...), localHS...)
 	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok {
-		return inspectCallExpr(call, inPipe, hdocs, hereStrings, depth)
+		if fb, blocked := inspectCallExpr(call, inPipe, hdocs, hereStrings, depth); blocked {
+			return fb, true
+		}
+		//Why: Persistent `exec` fd0 redirects (`exec <<'EOF'`, `exec -- <<< '...'`,
+		// `"exec" < file`, including inside `if`/`{}`/loops) mutate fd0 for all
+		// subsequent statements in the same shell.
+		persist, fb, blk := isPersistentExecStdinRedir(stmt, *parentCtx, depth)
+		if blk {
+			return fb, true
+		}
+		if persist {
+			if dynamicStdin || hasFileStdinRedir(stmt.Redirs) {
+				parentCtx.inPipe = true
+			}
+			if len(localHdocs) > 0 {
+				parentCtx.hdocs = append(append([]*syntax.Word(nil), parentCtx.hdocs...), localHdocs...)
+			}
+			if len(localHS) > 0 {
+				parentCtx.hereStrings = append(append([]string(nil), parentCtx.hereStrings...), localHS...)
+			}
+		}
+		return "", false
 	}
 	if stmt.Cmd == nil {
 		return "", false
+	}
+
+	stmtCtx := shellStdinCtx{inPipe: inPipe, hdocs: hdocs, hereStrings: hereStrings}
+	propagatePersist := func(before, after shellStdinCtx) {
+		if after.inPipe && !before.inPipe {
+			parentCtx.inPipe = true
+		}
+		if len(after.hdocs) > len(before.hdocs) {
+			parentCtx.hdocs = append(append([]*syntax.Word(nil), parentCtx.hdocs...), after.hdocs[len(before.hdocs):]...)
+		}
+		if len(after.hereStrings) > len(before.hereStrings) {
+			parentCtx.hereStrings = append(append([]string(nil), parentCtx.hereStrings...), after.hereStrings[len(before.hereStrings):]...)
+		}
 	}
 
 	switch cmd := stmt.Cmd.(type) {
@@ -191,15 +235,83 @@ func inspectShellStmt(stmt *syntax.Stmt, inPipe bool, inheritHdocs []*syntax.Wor
 			// simulate Bash stdin/data-flow across multi-stage pipelines or compound groups.
 			return inspectShellStmt(cmd.Y, true, nil, nil, depth)
 		}
-		if fb, blocked := inspectShellStmt(cmd.X, inPipe, hdocs, hereStrings, depth); blocked {
+		before := stmtCtx
+		if fb, blocked := inspectShellStmtCtx(cmd.X, &stmtCtx, depth); blocked {
 			return fb, true
 		}
 		//Why: Preserve inherited inPipe and compound stdin redirects across non-pipe
 		// binary operands so `echo 'gh' | { true && bash; }` cannot bypass pipe-to-shell.
-		return inspectShellStmt(cmd.Y, inPipe, hdocs, hereStrings, depth)
+		if fb, blocked := inspectShellStmtCtx(cmd.Y, &stmtCtx, depth); blocked {
+			return fb, true
+		}
+		propagatePersist(before, stmtCtx)
+		return "", false
 
 	case *syntax.TimeClause:
-		return inspectShellStmt(cmd.Stmt, inPipe, hdocs, hereStrings, depth)
+		before := stmtCtx
+		if fb, blocked := inspectShellStmtCtx(cmd.Stmt, &stmtCtx, depth); blocked {
+			return fb, true
+		}
+		propagatePersist(before, stmtCtx)
+		return "", false
+
+	case *syntax.Block:
+		before := stmtCtx
+		if fb, blocked := inspectShellStmtsCtx(cmd.Stmts, &stmtCtx, depth); blocked {
+			return fb, true
+		}
+		propagatePersist(before, stmtCtx)
+		return "", false
+
+	case *syntax.IfClause:
+		before := stmtCtx
+		for cur := cmd; cur != nil; cur = cur.Else {
+			if fb, blocked := inspectShellStmtsCtx(cur.Cond, &stmtCtx, depth); blocked {
+				return fb, true
+			}
+			if fb, blocked := inspectShellStmtsCtx(cur.Then, &stmtCtx, depth); blocked {
+				return fb, true
+			}
+		}
+		propagatePersist(before, stmtCtx)
+		return "", false
+
+	case *syntax.WhileClause:
+		before := stmtCtx
+		if fb, blocked := inspectShellStmtsCtx(cmd.Cond, &stmtCtx, depth); blocked {
+			return fb, true
+		}
+		if fb, blocked := inspectShellStmtsCtx(cmd.Do, &stmtCtx, depth); blocked {
+			return fb, true
+		}
+		propagatePersist(before, stmtCtx)
+		return "", false
+
+	case *syntax.ForClause:
+		before := stmtCtx
+		if fb, blocked := inspectShellStmtsCtx(cmd.Do, &stmtCtx, depth); blocked {
+			return fb, true
+		}
+		propagatePersist(before, stmtCtx)
+		return "", false
+
+	case *syntax.CaseClause:
+		before := stmtCtx
+		if cmd.Word != nil {
+			if _, _, fb, blk := evalWordAndScanSubstsCtx(cmd.Word, stmtCtx, depth); blk {
+				return fb, true
+			}
+		}
+		for _, item := range cmd.Items {
+			if item == nil {
+				continue
+			}
+			if fb, blocked := inspectShellStmtsCtx(item.Stmts, &stmtCtx, depth); blocked {
+				return fb, true
+			}
+		}
+		propagatePersist(before, stmtCtx)
+		return "", false
 
 	default:
 		return inspectCompoundCommand(cmd, inPipe, hdocs, hereStrings, depth)
@@ -274,7 +386,7 @@ func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.
 		if tok == "" && !hasSubst && !st.skipNextShellOptArg && !st.shellCmdFlag && !st.inEval && !st.inEnvSplit && !st.execScan.inFindExec {
 			continue
 		}
-		if fb, blk := st.handleArgWord(tok, hasSubst); blk {
+		if fb, blk := st.handleArgWord(tok, hasSubst, hasDynamicWordPart(w)); blk {
 			return fb, true
 		}
 	}
@@ -446,7 +558,7 @@ func (s *callGuardState) handleWrapperFlag(tok string) (string, bool) {
 	return "", false
 }
 
-func (s *callGuardState) handleSourceArg(tok string, hasSubst bool) (string, bool) {
+func (s *callGuardState) handleSourceArg(tok string, hasDynamic bool) (string, bool) {
 	if s.sourceConsumedArg {
 		return "", false
 	}
@@ -454,18 +566,31 @@ func (s *callGuardState) handleSourceArg(tok string, hasSubst bool) (string, boo
 		return "", false
 	}
 	s.sourceConsumedArg = true
-	if hasSubst {
-		//Why: Fail closed on `source <(cmd)` / `. <(cmd)` process substitutions so
-		// dynamically generated scripts cannot bypass forbidden CLI detection.
-		return "command-substitution", true
+	if hasDynamic {
+		//Why: Fail closed on any dynamic `source`/`.` operand (`$F`, `$$`, `<(cmd)`,
+		// `$(cmd)`, `$((...))`) so runtime expansion cannot resolve to fd0 or a crafted script.
+		return "source-dynamic", true
 	}
-	switch path.Clean(tok) {
-	case "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0":
-		//Why: Fail closed unconditionally on sourcing stdin paths so persistent fd0
-		// redirections (e.g. `exec <<'EOF'...; source /dev/stdin`) cannot bypass scanning.
+	if isFd0AliasPath(path.Clean(tok)) {
+		//Why: Fail closed unconditionally on sourcing any fd0 alias path
+		// (`/dev/stdin`, `/dev/fd/0`, `/proc/*/fd/0`, `/proc/thread-self/fd/0`).
 		return "source-stdin", true
 	}
 	return "", false
+}
+
+func isFd0AliasPath(cleaned string) bool {
+	switch cleaned {
+	case "/dev/stdin", "/dev/fd/0":
+		return true
+	}
+	if strings.HasPrefix(cleaned, "/proc/") && strings.HasSuffix(cleaned, "/fd/0") {
+		mid := strings.TrimSuffix(strings.TrimPrefix(cleaned, "/proc/"), "/fd/0")
+		if mid != "" && !strings.Contains(mid, "/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *callGuardState) enterShellInterpreter() (string, bool) {
@@ -479,7 +604,7 @@ func (s *callGuardState) enterShellInterpreter() (string, bool) {
 	return "", false
 }
 
-func (s *callGuardState) handleArgWord(tok string, hasSubst bool) (string, bool) {
+func (s *callGuardState) handleArgWord(tok string, hasSubst, hasDynamic bool) (string, bool) {
 	if s.inEnvSplit {
 		s.envSplitTail = append(s.envSplitTail, tok)
 		return "", false
@@ -489,7 +614,7 @@ func (s *callGuardState) handleArgWord(tok string, hasSubst bool) (string, bool)
 		return "", false
 	}
 	if s.inSource {
-		return s.handleSourceArg(tok, hasSubst)
+		return s.handleSourceArg(tok, hasSubst || hasDynamic)
 	}
 	if fb, blocked := s.execScan.consumeArg(tok, hasSubst, s.depth); blocked {
 		return fb, true
@@ -552,156 +677,6 @@ func (s *callGuardState) handleShellInterpArg(tok string, hasSubst bool) (string
 	s.shellInterp = false
 	if !s.shellForceStdin {
 		s.shellReadsStdin = false
-	}
-	return "", false
-}
-
-func scanNodeSubstsCtx(root syntax.Node, stdin shellStdinCtx, depth int) (hasSubst bool, forbidden string, blocked bool) {
-	if root == nil {
-		return false, "", false
-	}
-	syntax.Walk(root, func(n syntax.Node) bool {
-		if blocked || n == nil {
-			return false
-		}
-		switch node := n.(type) {
-		case *syntax.CmdSubst:
-			hasSubst = true
-			if fb, b := inspectShellStmts(node.Stmts, stdin.inPipe, stdin.hdocs, stdin.hereStrings, depth+1); b {
-				forbidden, blocked = fb, true
-			}
-			return false
-		case *syntax.ProcSubst:
-			hasSubst = true
-			if fb, b := inspectShellStmts(node.Stmts, stdin.inPipe, stdin.hdocs, stdin.hereStrings, depth+1); b {
-				forbidden, blocked = fb, true
-			}
-			return false
-		}
-		return true
-	})
-	return hasSubst, forbidden, blocked
-}
-
-// evalWordAndScanSubsts recursively inspects any command/process substitutions inside w
-// and decodes the remaining static word parts via mvdan.cc/sh/v3/expand.Literal.
-func evalWordAndScanSubsts(w *syntax.Word, depth int) (tok string, hasSubst bool, forbidden string, blocked bool) {
-	return evalWordAndScanSubstsCtx(w, shellStdinCtx{}, depth)
-}
-
-func evalWordAndScanSubstsCtx(w *syntax.Word, stdin shellStdinCtx, depth int) (tok string, hasSubst bool, forbidden string, blocked bool) {
-	if w == nil {
-		return "", false, "", false
-	}
-	subst, fb, blk := scanNodeSubstsCtx(w, stdin, depth)
-	if blk {
-		return "", true, fb, true
-	}
-	staticTok, _ := decodeWordStatic(w)
-	return staticTok, subst, "", false
-}
-
-// decodeWordStatic uses mvdan.cc/sh/v3/expand.Literal to unquote a shell word
-// (including Bash ANSI-C $'...' escapes, locale $"...", single/double quotes, and backslashes)
-// while skipping dynamic substitutions so no code is ever executed.
-func decodeWordStatic(w *syntax.Word) (string, bool) {
-	if w == nil {
-		return "", false
-	}
-	hasSubst := false
-	staticParts := filterStaticWordParts(w.Parts, &hasSubst)
-	if len(staticParts) == 0 {
-		return "", hasSubst
-	}
-	//Why: Pass a fresh &expand.Config{} per call because mvdan.cc/sh/v3/expand.Literal(nil, ...)
-	// mutates a shared package-level config and races under concurrent RunBash/StartBG calls.
-	lit, err := expand.Literal(&expand.Config{}, &syntax.Word{Parts: staticParts})
-	if err != nil {
-		return wordRawText(&syntax.Word{Parts: staticParts}), hasSubst
-	}
-	return lit, hasSubst
-}
-
-func filterStaticWordParts(parts []syntax.WordPart, hasSubst *bool) []syntax.WordPart {
-	out := make([]syntax.WordPart, 0, len(parts))
-	for _, p := range parts {
-		switch node := p.(type) {
-		case *syntax.CmdSubst, *syntax.ProcSubst:
-			*hasSubst = true
-			//Why: Preserve dynamic substitutions as opaque non-empty text so wrapper/option
-			// argument accounting never collapses `sudo -u $(id -un) gh` or `-u${USER}` to empty
-			// or to a bare `-u` flag.
-			out = append(out, &syntax.Lit{Value: printSyntaxNode(node)})
-		case *syntax.DblQuoted:
-			sub := filterStaticWordParts(node.Parts, hasSubst)
-			if len(sub) > 0 {
-				cp := *node
-				cp.Parts = sub
-				out = append(out, &cp)
-			}
-		case *syntax.ParamExp, *syntax.ArithmExp, *syntax.ExtGlob:
-			out = append(out, &syntax.Lit{Value: printSyntaxNode(node)})
-		default:
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func printSyntaxNode(n syntax.Node) string {
-	if n == nil {
-		return ""
-	}
-	var b strings.Builder
-	_ = syntax.NewPrinter().Print(&b, n)
-	return b.String()
-}
-
-func wordRawText(w *syntax.Word) string {
-	return printSyntaxNode(w)
-}
-
-// isHeredocDelimiterQuoted reports whether the heredoc delimiter AST word contains
-// any quoting (single quotes, double quotes, ANSI-C quotes, or backslash escapes).
-// In POSIX/Bash, any quoting in the delimiter suppresses expansion inside the body.
-func isHeredocDelimiterQuoted(w *syntax.Word) bool {
-	if w == nil {
-		return false
-	}
-	for _, p := range w.Parts {
-		switch node := p.(type) {
-		case *syntax.SglQuoted, *syntax.DblQuoted:
-			return true
-		case *syntax.Lit:
-			if strings.ContainsRune(node.Value, '\\') {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// scanUnquotedHdocWord scans an unquoted heredoc body AST word for substitutions.
-// For mvdan.cc/sh/v3 v3.13.1, a line-continuation split between '$' and '(' inside an
-// unquoted heredoc emits two adjacent *syntax.Lit parts instead of a *syntax.CmdSubst;
-// join and re-parse that boundary via the same AST parser so real Bash execution cannot
-// bypass detectForbiddenShellCLI.
-func scanUnquotedHdocWord(w *syntax.Word, depth int) (string, bool) {
-	if _, _, fb, blocked := evalWordAndScanSubsts(w, depth); blocked {
-		return fb, true
-	}
-	for i := 0; i+1 < len(w.Parts); i++ {
-		left, okL := w.Parts[i].(*syntax.Lit)
-		right, okR := w.Parts[i+1].(*syntax.Lit)
-		if !okL || !okR {
-			continue
-		}
-		if strings.HasSuffix(left.Value, "$") && strings.HasPrefix(right.Value, "(") {
-			joined := "$(" + strings.TrimPrefix(right.Value, "(")
-			if fb, blocked := detectForbiddenShellCLIDepth("echo "+joined, depth+1); blocked {
-				return fb, true
-			}
-		}
 	}
 	return "", false
 }
