@@ -165,8 +165,16 @@ func (m *mockRESPServer) handleConn(conn net.Conn) {
 	}
 }
 
+func readMockRESPLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(line, "\r\n"), nil
+}
+
 func readRESPArray(r *bufio.Reader) ([][]byte, error) {
-	line, err := readRESPLine(r)
+	line, err := readMockRESPLine(r)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +187,7 @@ func readRESPArray(r *bufio.Reader) ([][]byte, error) {
 	}
 	args := make([][]byte, count)
 	for i := 0; i < count; i++ {
-		hdr, err := readRESPLine(r)
+		hdr, err := readMockRESPLine(r)
 		if err != nil {
 			return nil, err
 		}
