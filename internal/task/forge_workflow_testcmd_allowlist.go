@@ -405,16 +405,30 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 			continue
 		}
 		if cmd == "tox" {
+			if strings.HasPrefix(a, "-p") && len(a) > 2 && a[2] != '=' {
+				//Why: Python argparse accepts attached short-option values like `-p2` or
+				// `-pauto`; validate the attached suffix directly without consuming args[i+1].
+				if !isToxParallelValue(a[2:]) {
+					return false
+				}
+				continue
+			}
 			name, hasEq := splitFlagName(a)
 			if name == "-p" || name == "--parallel" {
-				//Why: tox `-p`/`--parallel` accepts an optional worker value (`auto`, `all`,
-				// or integer). Consume the next token only if it is a valid parallel value
-				// so `tox -p -e py311` passes while `tox -p list` still checks `list`.
+				//Why: tox `-p`/`--parallel` uses argparse `nargs='?'`, which greedily
+				// consumes ANY following non-option token as its value (so `tox -p run list`
+				// parses `run` as `--parallel=run` and `list` as the subcommand). Always
+				// consume a following non-option token and fail closed unless it is a valid
+				// parallel value; only treat `-p`/`--parallel` as no-value at EOF or before
+				// another `-`-prefixed option.
 				if hasEq {
 					if !isToxParallelValue(a[len(name)+1:]) {
 						return false
 					}
-				} else if i+1 < len(args) && isToxParallelValue(args[i+1]) {
+				} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					if !isToxParallelValue(args[i+1]) {
+						return false
+					}
 					i++
 				}
 				continue
