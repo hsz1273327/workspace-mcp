@@ -36,10 +36,6 @@ func scanNodeSubstsCtx(root syntax.Node, stdin shellStdinCtx, depth int) (hasSub
 
 // evalWordAndScanSubsts recursively inspects any command/process substitutions inside w
 // and decodes the remaining static word parts via mvdan.cc/sh/v3/expand.Literal.
-func evalWordAndScanSubsts(w *syntax.Word, depth int) (tok string, hasSubst bool, forbidden string, blocked bool) {
-	return evalWordAndScanSubstsCtx(w, shellStdinCtx{}, depth)
-}
-
 func evalWordAndScanSubstsCtx(w *syntax.Word, stdin shellStdinCtx, depth int) (tok string, hasSubst bool, forbidden string, blocked bool) {
 	if w == nil {
 		return "", false, "", false
@@ -137,8 +133,8 @@ func isHeredocDelimiterQuoted(w *syntax.Word) bool {
 // unquoted heredoc emits two adjacent *syntax.Lit parts instead of a *syntax.CmdSubst;
 // join and re-parse that boundary via the same AST parser so real Bash execution cannot
 // bypass detectForbiddenShellCLI.
-func scanUnquotedHdocWord(w *syntax.Word, depth int) (string, bool) {
-	if _, _, fb, blocked := evalWordAndScanSubsts(w, depth); blocked {
+func scanUnquotedHdocWord(w *syntax.Word, stdin shellStdinCtx, depth int) (string, bool) {
+	if _, _, fb, blocked := evalWordAndScanSubstsCtx(w, stdin, depth); blocked {
 		return fb, true
 	}
 	for i := 0; i+1 < len(w.Parts); i++ {
@@ -149,7 +145,7 @@ func scanUnquotedHdocWord(w *syntax.Word, depth int) (string, bool) {
 		}
 		if strings.HasSuffix(left.Value, "$") && strings.HasPrefix(right.Value, "(") {
 			joined := "$(" + strings.TrimPrefix(right.Value, "(")
-			if fb, blocked := detectForbiddenShellCLIDepth("echo "+joined, depth+1); blocked {
+			if fb, blocked := detectForbiddenShellCLIDepthCtx("echo "+joined, stdin, depth+1); blocked {
 				return fb, true
 			}
 		}

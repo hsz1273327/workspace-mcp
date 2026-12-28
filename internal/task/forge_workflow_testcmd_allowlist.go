@@ -93,7 +93,7 @@ func matchNodePkgMgrArgs(args []string) bool {
 			if hasEq {
 				return false
 			}
-		case "-w", "--workspace", "-F", "--filter", "--prefix", "--cwd", "--dir", "-C":
+		case "-w", "--workspace", "--prefix", "--cwd", "--dir", "-C":
 			if !hasEq {
 				if i+1 >= len(args) {
 					return false
@@ -229,7 +229,7 @@ func allowedJVMFlag(isGradle bool, flag string) (takesArg, ok bool) {
 		case "--no-daemon", "--info", "--debug", "--stacktrace", "--rerun-tasks",
 			"--continue", "--offline", "-q", "--quiet", "-i", "-s":
 			return false, !hasEq
-		case "-p", "--project-dir", "--tests", "--max-workers":
+		case "-p", "--project-dir", "--max-workers":
 			return !hasEq, true
 		}
 		return false, false
@@ -325,7 +325,8 @@ func matchSimpleSubcommandTestArgs(cmd string, args []string) bool {
 			if hasEq {
 				return false
 			}
-		case "--filter", "--configuration", "-c", "--verbosity", "--reporter", "-r", "--name", "--concurrency", "-j":
+		//Why: Exclude `--filter`/`--name` selection flags because non-matching filters exit 0 with zero tests executed.
+		case "--configuration", "-c", "--verbosity", "--reporter", "-r", "--concurrency", "-j":
 			if !hasEq {
 				if i+1 >= len(args) {
 					return false
@@ -477,7 +478,7 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 		switch name {
 		case "--run", "--runInBand", "--ci", "--no-cache", "--silent", "--verbose", "--color", "--no-color", "--bail":
 			return false, !hasEq
-		case "-c", "--config", "-p", "--project", "--reporter", "--testNamePattern", "--testPathPattern", "--timeout", "-j", "--jobs", "--workers":
+		case "-c", "--config", "-p", "--project", "--reporter", "--timeout", "-j", "--jobs", "--workers":
 			return !hasEq, true
 		}
 		return false, false
@@ -510,8 +511,8 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 			"--no-reuse-existing-virtualenvs", "--stop-on-first-error",
 			"--error-on-missing-interpreters", "--color", "--no-color":
 			return false, !hasEq
-		case "-f", "--noxfile", "-s", "--session", "--sessions", "-e", "-k", "--keywords",
-			"-t", "--tags", "-p", "--python", "--extra-python", "--force-python", "--envdir":
+		case "-f", "--noxfile", "-s", "--session", "--sessions", "-e",
+			"-p", "--python", "--extra-python", "--force-python", "--envdir":
 			return !hasEq, true
 		}
 		return false, false
@@ -520,16 +521,16 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 		case "-q", "--quiet", "-v", "-vv", "-vvv", "--verbose", "-s", "-x", "--failfast",
 			"--strict", "--strict-markers", "--new-first", "--no-cache", "--color", "--no-color":
 			return false, !hasEq
-		case "-k", "-m", "--tb", "--maxfail", "--timeout", "--config", "-c", "-j", "--jobs",
+		case "--tb", "--maxfail", "--timeout", "--config", "-c", "-j", "--jobs",
 			"--numprocesses", "--cov", "--cov-report", "-p":
 			return !hasEq, true
 		}
 		return false, false
 	case "ctest":
 		switch name {
-		case "-V", "--verbose", "--output-on-failure", "-Q", "--quiet", "--rerun-failed":
+		case "-V", "--verbose", "--output-on-failure", "-Q", "--quiet":
 			return false, !hasEq
-		case "-C", "--build-config", "-R", "--tests-regex", "-E", "--exclude-regex", "-j", "--parallel", "--test-dir", "--timeout":
+		case "-C", "--build-config", "-j", "--parallel", "--test-dir", "--timeout":
 			return !hasEq, true
 		}
 		return false, false
@@ -537,7 +538,7 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 		switch name {
 		case "--fail-fast", "--color", "--no-color", "--stop-on-failure":
 			return false, !hasEq
-		case "-c", "--configuration", "--filter", "--format", "--testsuite":
+		case "-c", "--configuration", "--format", "--testsuite":
 			return !hasEq, true
 		}
 		return false, false
@@ -546,7 +547,7 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 		switch name {
 		case "-q", "--quiet", "--verbose", "--run", "--runInBand", "--ci", "--failfast", "--color", "--no-color":
 			return false, !hasEq
-		case "-k", "-m", "--filter", "--pattern", "--timeout", "--reporter", "-j", "--jobs":
+		case "--timeout", "--reporter", "-j", "--jobs":
 			return !hasEq, true
 		}
 		return false, false

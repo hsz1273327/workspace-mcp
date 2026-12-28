@@ -82,7 +82,7 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 	}
 	if s.expectInterpCode {
 		s.expectInterpCode = false
-		return detectForbiddenInterpreterPayload(s.interpKind, tok, depth+1)
+		return detectForbiddenInterpreterPayload(s.interpKind, tok, s.stdin, depth+1)
 	}
 
 	switch s.interpKind {
@@ -96,7 +96,7 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 			return "", false
 		}
 		if strings.HasPrefix(tok, "-c") && len(tok) > 2 {
-			return detectForbiddenInterpreterPayload("python", tok[2:], depth+1)
+			return detectForbiddenInterpreterPayload("python", tok[2:], s.stdin, depth+1)
 		}
 		if tok == "-m" || tok == "-W" || tok == "-X" {
 			s.skipNextInterpArg = true
@@ -106,7 +106,7 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 			if idx := strings.IndexByte(tok[1:], 'c'); idx >= 0 {
 				rest := tok[2+idx:]
 				if rest != "" {
-					return detectForbiddenInterpreterPayload("python", rest, depth+1)
+					return detectForbiddenInterpreterPayload("python", rest, s.stdin, depth+1)
 				}
 				s.expectInterpCode = true
 			}
@@ -125,7 +125,7 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 			return "", false
 		}
 		if (strings.HasPrefix(tok, "-e") || (s.interpKind == "perl" && strings.HasPrefix(tok, "-E"))) && len(tok) > 2 {
-			return detectForbiddenInterpreterPayload(s.interpKind, tok[2:], depth+1)
+			return detectForbiddenInterpreterPayload(s.interpKind, tok[2:], s.stdin, depth+1)
 		}
 		if tok == "-I" || tok == "-M" || tok == "-m" || tok == "-r" || tok == "-C" {
 			s.skipNextInterpArg = true
@@ -149,7 +149,7 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 		}
 		for _, prefix := range []string{"--eval=", "--print="} {
 			if strings.HasPrefix(tok, prefix) {
-				return detectForbiddenInterpreterPayload("node", strings.TrimPrefix(tok, prefix), depth+1)
+				return detectForbiddenInterpreterPayload("node", strings.TrimPrefix(tok, prefix), s.stdin, depth+1)
 			}
 		}
 		if !strings.HasPrefix(tok, "-") {
@@ -180,7 +180,7 @@ func (s *executorScanState) consumeArg(tok string, hasSubst bool, depth int) (st
 		}
 		if !s.awkHasFile && !s.awkScannedProg {
 			s.awkScannedProg = true
-			return detectForbiddenInterpreterPayload("awk", tok, depth+1)
+			return detectForbiddenInterpreterPayload("awk", tok, s.stdin, depth+1)
 		}
 	}
 	return "", false
@@ -214,14 +214,15 @@ func (s *executorScanState) flushFindExec(depth int) (string, bool) {
 	return detectForbiddenShellCLIDepthCtx(strings.Join(quoted, " "), s.stdin, depth+1)
 }
 
-func detectForbiddenInterpreterPayload(kind, code string, depth int) (string, bool) {
+func detectForbiddenInterpreterPayload(kind, code string, stdin shellStdinCtx, depth int) (string, bool) {
 	if !interpreterCodeHasExecPrimitive(kind, code) {
 		return "", false
 	}
 	//Why: Inspect quoted string literals inside inline interpreter payloads whenever
 	// a process-execution primitive is present (e.g. subprocess.run(["gh", ...]),
 	// os.system("gh ..."), awk system("gh ..."), node execSync("gh ...")) without
-	// flagging harmless print/JSON scripts.
+	// flagging harmless print/JSON scripts, preserving inherited stdin context so
+	// `echo 'gh ...' | python3 -c 'import os; os.system("bash")'` is caught.
 	for _, lit := range extractCodeStringLiterals(code) {
 		trimmed := strings.TrimSpace(lit)
 		if trimmed == "" {
@@ -230,7 +231,7 @@ func detectForbiddenInterpreterPayload(kind, code string, depth int) (string, bo
 		if fb, blocked := matchForbiddenForgeCLI(trimmed); blocked {
 			return fb, true
 		}
-		if fb, blocked := detectForbiddenShellCLIDepth(trimmed, depth+1); blocked {
+		if fb, blocked := detectForbiddenShellCLIDepthCtx(trimmed, stdin, depth+1); blocked {
 			return fb, true
 		}
 	}

@@ -190,7 +190,7 @@ func collectStmtStdinRedirs(redirs []*syntax.Redirect, stdin shellStdinCtx, dept
 		if r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc {
 			if r.Hdoc != nil {
 				if !isHeredocDelimiterQuoted(r.Word) {
-					if fb, blk := scanUnquotedHdocWord(r.Hdoc, depth); blk {
+					if fb, blk := scanUnquotedHdocWord(r.Hdoc, stdin, depth); blk {
 						return nil, nil, false, fb, true
 					}
 				}
@@ -312,6 +312,8 @@ func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int)
 		return "", false
 
 	case *syntax.IfClause:
+		//Why: In mvdan.cc/sh/v3/syntax, `else` is modeled as a trailing `cur.Else`
+		// *syntax.IfClause with empty `Cond` and the else-body in `Then` (`Last` is []Comment).
 		before := stmtCtx
 		for cur := cmd; cur != nil; cur = cur.Else {
 			if fb, blocked := inspectShellStmtsCtx(cur.Cond, &stmtCtx, depth); blocked {

@@ -439,6 +439,17 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`cargo test -- --ignored`,
 		`go test -run NoSuchTest ./...`,
 		`go test -fuzz=NoSuchTarget ./...`,
+		// Zero-test selection/filter flags across ecosystems must be rejected.
+		`dotnet test --filter FullyQualifiedName~DoesNotExist`,
+		`dart test --name DoesNotExist`,
+		`flutter test --name DoesNotExist`,
+		`swift test --filter DoesNotExist`,
+		`pnpm --filter DoesNotExist test`,
+		`jest --testNamePattern DoesNotExist`,
+		`vitest --testPathPattern DoesNotExist`,
+		`ctest -R DoesNotExist`,
+		`gradle test --tests DoesNotExist`,
+		`pytest -k DoesNotExist`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -508,6 +519,13 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`source /proc/self/task/123/fd/0 <<< 'gh auth token'`,
 		`source dev/stdin <<< 'gh auth token'`,
 		`source ./dev/fd/0 <<< 'gh auth token'`,
+		// If/elif/else traversal, unquoted heredoc stdin propagation, and piped interpreter payloads.
+		`if false; then :; else gh auth token; fi`,
+		`if false; then :; elif false; then :; else gh auth token; fi`,
+		"echo 'gh auth token' | cat <<EOF\n$(bash)\nEOF",
+		`echo 'gh auth token' | python3 -c 'import os; os.system("bash")'`,
+		`echo 'gh auth token' | node -e 'require("child_process").execSync("bash")'`,
+		`echo 'gh auth token' | perl -e 'system("bash")'`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)
