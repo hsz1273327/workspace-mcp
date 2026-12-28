@@ -39,8 +39,9 @@ Start from the provided changed-files summary and unified diff patch below, then
 
 Review checklist & output format:
 1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
-2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-3. Respond concisely using this exact structure:
+2. ` + reviewScopeBoundaryRule + `
+3. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+4. Respond concisely using this exact structure:
    - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
    - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.`
@@ -52,8 +53,9 @@ Perform a comprehensive, read-only full-codebase audit using your read-only tool
 
 Review checklist & output format:
 1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
-2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-3. Respond concisely using this exact structure:
+2. ` + reviewScopeBoundaryRule + `
+3. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+4. Respond concisely using this exact structure:
    - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
    - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.`

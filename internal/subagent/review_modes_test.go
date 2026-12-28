@@ -366,3 +366,43 @@ func TestBuildGitReviewPathspecs(t *testing.T) {
 		t.Fatalf("got %v, want %v", gotBoth, wantBoth)
 	}
 }
+
+func TestReviewPromptScopeBoundaryGuidance(t *testing.T) {
+	requiredSnippets := []string{
+		"//Why:",
+		"// Non-goal:",
+		"// Security boundary:",
+		"omit those declared non-goals from `Blocker`/`Medium` findings",
+		"never suppress genuine bugs, data races, or violations of the stated boundary itself",
+		"note any newly added or narrowed boundary comments in `Summary`",
+	}
+
+	for _, mode := range []ReviewMode{ReviewModeDiff, ReviewModeFull, ReviewModeSecurity, ReviewModeArch} {
+		prompt := BuildReviewPrompt(ReviewPromptInput{
+			Mode:          mode,
+			Project:       "github.com/example/repo",
+			BaseRef:       "master",
+			ChangeSummary: "M internal/security/shell_guard.go",
+			DiffPatch:     "+// Non-goal: inline interpreter scanning",
+		})
+		for _, want := range requiredSnippets {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("mode %q built-in prompt missing scope-boundary guidance %q:\n%s", mode, want, prompt)
+			}
+		}
+	}
+
+	// Custom diff/full templates must remain intact without unexpected injection.
+	customDiff := BuildReviewPrompt(ReviewPromptInput{
+		Mode:          ReviewModeDiff,
+		Project:       "github.com/example/repo",
+		Template:      "CUSTOM_ONLY_TEMPLATE",
+		ChangeSummary: "M main.go",
+	})
+	if !strings.Contains(customDiff, "CUSTOM_ONLY_TEMPLATE") {
+		t.Fatalf("expected custom template to be preserved:\n%s", customDiff)
+	}
+	if strings.Contains(customDiff, "// Security boundary:") {
+		t.Fatalf("expected custom template not to be mutated with built-in scope-boundary rule:\n%s", customDiff)
+	}
+}
