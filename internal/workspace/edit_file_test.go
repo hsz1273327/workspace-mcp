@@ -540,8 +540,79 @@ func TestEditFileEdgeCasesBudgetsAndLineStats(t *testing.T) {
 	}, false); !errors.Is(err, ErrPatchInvalidInput) || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected MaxPatchFileBytes rejection on near-limit modify, got: %v", err)
 	}
-	if st, err := os.Stat(nearLimitPath); err != nil || st.Size() != int64(MaxPatchFileBytes) {
-		t.Fatalf("near_limit.txt unexpectedly mutated: size=%d err=%v", st.Size(), err)
+	st, err := os.Stat(nearLimitPath)
+	if err != nil {
+		t.Fatalf("stat near_limit.txt after rejected modify failed: %v", err)
+	}
+	if st.Size() != int64(MaxPatchFileBytes) {
+		t.Fatalf("near_limit.txt unexpectedly mutated: size=%d, want %d", st.Size(), MaxPatchFileBytes)
+	}
+
+	// 2c. Top-level work_dir authorization and batch-size guards in Service.EditFile.
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitCfg := filepath.Join(repoDir, ".git", "config")
+	if err := os.WriteFile(gitCfg, []byte("[core]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := t.TempDir()
+	outsideMarker := filepath.Join(outsideDir, "marker.txt")
+	if err := os.WriteFile(outsideMarker, []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(repoDir, "sym_dir")); err != nil {
+		t.Fatal(err)
+	}
+	tooManyOps := make([]EditFileOperation, MaxPatchFiles+1)
+	for i := range tooManyOps {
+		tooManyOps[i] = EditFileOperation{
+			Path:      fmt.Sprintf("batch_%03d.txt", i),
+			Operation: "create",
+			Content:   "x\n",
+		}
+	}
+	singleOp := []EditFileOperation{{
+		Path:      "existing.txt",
+		Operation: "modify",
+		Edits:     []TextEdit{{Target: "a", Replacement: "b"}},
+	}}
+	origExisting, err := os.ReadFile(filepath.Join(repoDir, "existing.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		workDir string
+		ops     []EditFileOperation
+		want    error
+	}{
+		{name: "empty_ops", workDir: alias, ops: nil, want: ErrPatchInvalidInput},
+		{name: "exceeds_max_patch_files", workDir: alias, ops: tooManyOps, want: ErrPatchInvalidInput},
+		{name: "empty_work_dir", workDir: "", ops: singleOp, want: ErrPatchInvalidInput},
+		{name: "non_repo_parent_work_dir", workDir: "github.com/org", ops: singleOp, want: ErrPatchInvalidInput},
+		{name: "unlisted_repo_work_dir", workDir: "github.com/org/unlisted", ops: singleOp, want: ErrPatchPolicyBlocked},
+		{name: "git_metadata_work_dir", workDir: alias + "/.git", ops: []EditFileOperation{{Path: "config", Operation: "modify", Edits: []TextEdit{{Target: "[core]", Replacement: "[evil]"}}}}, want: ErrPatchPolicyBlocked},
+		{name: "symlinked_work_dir", workDir: alias + "/sym_dir", ops: []EditFileOperation{{Path: "marker.txt", Operation: "modify", Edits: []TextEdit{{Target: "keep", Replacement: "pwned"}}}}, want: ErrPatchPolicyBlocked},
+		{name: "file_as_work_dir", workDir: alias + "/existing.txt", ops: singleOp, want: ErrPatchInvalidInput},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := svc.EditFile(tc.workDir, tc.ops, false); !errors.Is(err, tc.want) {
+				t.Fatalf("%s: got err=%v, want errors.Is(_, %v)", tc.name, err, tc.want)
+			}
+			if got, err := os.ReadFile(filepath.Join(repoDir, "existing.txt")); err != nil || string(got) != string(origExisting) {
+				t.Fatalf("%s: existing.txt unexpectedly mutated: got=%q err=%v", tc.name, string(got), err)
+			}
+			if got, err := os.ReadFile(gitCfg); err != nil || string(got) != "[core]\n" {
+				t.Fatalf("%s: .git/config unexpectedly mutated: got=%q err=%v", tc.name, string(got), err)
+			}
+			if got, err := os.ReadFile(outsideMarker); err != nil || string(got) != "keep\n" {
+				t.Fatalf("%s: outside symlink dir file unexpectedly mutated: got=%q err=%v", tc.name, string(got), err)
+			}
+			if _, err := os.Stat(filepath.Join(repoDir, "batch_000.txt")); !os.IsNotExist(err) {
+				t.Fatalf("%s: batch_000.txt unexpectedly created", tc.name)
+			}
+		})
 	}
 
 	// 3. Aggregate payload cap, per-file edit cap, and aggregate edit cap fail closed.
