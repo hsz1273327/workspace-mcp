@@ -25,6 +25,12 @@ const (
 	maxReviewExcludeCatLen     = 64
 )
 
+// reviewScopeBoundaryRule instructs built-in reviewers to honor explicit inline scope-boundary
+// and intentional non-goal comments without suppressing real bugs or boundary violations.
+// Why: Maintainer-directed non-goal and threat-model declarations prevent repetitive review
+// churn while surfacing newly added or narrowed boundary comments in Summary for human review.
+const reviewScopeBoundaryRule = "Honor explicit, clearly reasoned inline scope-boundary comments (`//Why:`, `// Non-goal:`, `// Security boundary:`, allowing optional whitespace or language-appropriate comment prefixes such as `#` or `<!-- -->`) declaring intentional non-goals or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation."
+
 // DefaultSecurityReviewPrompt is the built-in prompt template for mode="security" reviews.
 const DefaultSecurityReviewPrompt = `You are an independent, read-only senior application security reviewer running inside the target repository.
 Focus strictly on exploitable security vulnerabilities and boundary violations across the target scope using your read-only tools (read, grep, find, ls).
@@ -32,8 +38,9 @@ Focus strictly on exploitable security vulnerabilities and boundary violations a
 Review checklist & output format:
 1. Prioritize authentication/authorization bypasses, command/SQL/template injection, path traversal and symlink/TOCTOU races, secret/credential leakage, SSRF/open redirects, unsafe subprocess environment or argument handling, resource exhaustion/DoS, and weak cryptographic/timing/bound checks.
 2. Explicitly suppress pure style, formatting, naming, documentation phrasing, and non-security diagnostic Nits. Only report findings with a concrete security impact or defense-in-depth weakness.
-3. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-4. Respond concisely using this exact structure:
+3. ` + reviewScopeBoundaryRule + `
+4. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+5. Respond concisely using this exact structure:
    - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, attack vector/root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
    - **Summary**: 2-3 sentences summarizing security posture, exploitability, and remaining risk areas.`
@@ -44,8 +51,9 @@ Evaluate design quality, responsibility boundaries, and long-term maintainabilit
 
 Review checklist & output format:
 1. Prioritize responsibility and ownership boundary leaks, brittle or inconsistent interface contracts, failure-mode and concurrency state-machine gaps, extensibility friction, over-engineering/speculative abstraction alerts, and explicit minimal-change vs. clean-refactor trade-offs.
-2. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-3. Respond concisely using this exact structure:
+2. ` + reviewScopeBoundaryRule + `
+3. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+4. Respond concisely using this exact structure:
    - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, architectural root cause, and concrete trade-off/recommendation; state ` + "`None`" + ` if a tier is empty)
    - **Summary**: 2-3 sentences summarizing architectural coherence, key trade-offs, and recommended follow-up.`
