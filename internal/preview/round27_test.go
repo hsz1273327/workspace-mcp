@@ -105,3 +105,58 @@ func TestRound27RedisStoreRejectsOversizedDeclaredLengthBeforeAllocating(t *test
 		t.Fatalf("expected immediate rejection before reading body, took %v", time.Since(start))
 	}
 }
+
+func TestRound27BoundedRedisConnValidatesArraysAndSplitHeaders(t *testing.T) {
+	t.Run("oversized_array_count", func(t *testing.T) {
+		bc := newBoundedRedisConn(nil, 512, nil)
+		err := bc.observeReplyBytes([]byte("*999999999999\r\n"))
+		if err == nil || !strings.Contains(err.Error(), "RESP array count") {
+			t.Fatalf("expected oversized array count error, got %v", err)
+		}
+	})
+
+	t.Run("oversized_bulk_inside_txpipeline_exec", func(t *testing.T) {
+		bc := newBoundedRedisConn(nil, 512, nil)
+		stream := []byte("+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+OK\r\n$999999999999\r\n")
+		err := bc.observeReplyBytes(stream)
+		if err == nil || !strings.Contains(err.Error(), "exceeds safety cap 512") {
+			t.Fatalf("expected oversized bulk length error inside EXEC array, got %v", err)
+		}
+	})
+
+	t.Run("header_split_byte_by_byte", func(t *testing.T) {
+		bc := newBoundedRedisConn(nil, 512, nil)
+		chunks := []byte("+OK\r\n*2\r\n+OK\r\n$999999999999\r\n")
+		var gotErr error
+		for i := range chunks {
+			if err := bc.observeReplyBytes(chunks[i : i+1]); err != nil {
+				gotErr = err
+				break
+			}
+		}
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "exceeds safety cap 512") {
+			t.Fatalf("expected split-header safety cap error, got %v", gotErr)
+		}
+	})
+
+	t.Run("valid_txpipeline_and_next_bulk_reply", func(t *testing.T) {
+		bc := newBoundedRedisConn(nil, 512, nil)
+		tx := []byte("+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+OK\r\n:42\r\n")
+		if err := bc.observeReplyBytes(tx); err != nil {
+			t.Fatalf("unexpected error on valid TxPipeline reply: %v", err)
+		}
+		validBulk := []byte("$5\r\nhello\r\n")
+		if err := bc.observeReplyBytes(validBulk); err != nil {
+			t.Fatalf("unexpected error on valid bulk reply: %v", err)
+		}
+	})
+
+	t.Run("excessive_array_nesting_depth", func(t *testing.T) {
+		bc := newBoundedRedisConn(nil, 512, nil)
+		nested := strings.Repeat("*1\r\n", maxRESPArrayDepth+1)
+		err := bc.observeReplyBytes([]byte(nested))
+		if err == nil || !strings.Contains(err.Error(), "nesting depth") {
+			t.Fatalf("expected nesting depth error, got %v", err)
+		}
+	})
+}

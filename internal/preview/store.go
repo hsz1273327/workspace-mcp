@@ -25,7 +25,6 @@ const (
 	defaultMaxConns    = 16
 	maxMetaHeaderBytes = 64 * 1024
 	maxBulkReplyBytes  = 256 * 1024 * 1024
-	maxRESPLineBytes   = 64 * 1024
 )
 
 // Artifact holds the metadata and raw bytes of an ephemeral previewable file.
@@ -275,36 +274,64 @@ func (s *RedisStore) acquireSlot(ctx context.Context) (*redisSlot, error) {
 	return slot, nil
 }
 
-func (s *RedisStore) releaseSlot(slot *redisSlot) {
+func (s *RedisStore) releaseSlot(slot *redisSlot, discard bool) {
 	s.poolMu.Lock()
 	closed := s.closed
-	if !closed {
+	if !closed && !discard {
 		s.idleSlots = append(s.idleSlots, slot)
+	} else if !closed && discard {
+		for i, candidate := range s.allSlots {
+			if candidate == slot {
+				last := len(s.allSlots) - 1
+				s.allSlots[i] = s.allSlots[last]
+				s.allSlots = s.allSlots[:last]
+				break
+			}
+		}
 	}
 	s.poolMu.Unlock()
 	<-s.slotSem
-	if closed {
+	if closed || discard {
 		_ = slot.client.Close()
 	}
 }
 
 // withSlot executes fn synchronously against a dedicated pooled go-redis/v9 slot
-// while wiring context.AfterFunc to deadline the active socket immediately when
-// ctx.Done() fires (for both deadline and cancel-only contexts) without spawning
-// per-call goroutines.
+// while wiring context.AfterFunc to close the active socket immediately when
+// ctx.Done() fires (for both deadline and cancel-only contexts). Synchronizing
+// opMu ensures cancellation can never race with slot reuse or poison a healthy
+// pooled connection for subsequent callers.
 func (s *RedisStore) withSlot(ctx context.Context, fn func(*redis.Client) error) error {
 	slot, err := s.acquireSlot(ctx)
 	if err != nil {
 		return err
 	}
-	defer s.releaseSlot(slot)
 
+	var opMu sync.Mutex
+	opActive := true
+	aborted := false
 	stopCancel := context.AfterFunc(ctx, func() {
-		slot.abortActiveConn()
+		opMu.Lock()
+		defer opMu.Unlock()
+		if !opActive {
+			return
+		}
+		aborted = true
+		if c := slot.conn.Load(); c != nil {
+			_ = c.Close()
+		}
 	})
-	defer stopCancel()
 
-	return fn(slot.client)
+	err = fn(slot.client)
+	opMu.Lock()
+	opActive = false
+	didAbort := aborted
+	opMu.Unlock()
+	_ = stopCancel()
+	//Why: Discard the slot whenever cancellation fired so go-redis never hands a
+	// closed pooled socket to the next caller (MaxRetries is -1).
+	s.releaseSlot(slot, didAbort || ctx.Err() != nil)
+	return err
 }
 
 // Ping verifies connectivity and authentication against the configured Redis/Valkey server.
@@ -409,100 +436,6 @@ func (s *RedisStore) Delete(ctx context.Context, id string) error {
 			return fmt.Errorf("redis DEL failed: %w", ctxErr)
 		}
 		return fmt.Errorf("redis DEL failed: %w", err)
-	}
-	return nil
-}
-
-// boundedRedisConn wraps a net.Conn to enforce MaxBulkReplyBytes and header-line
-// bounds on incoming RESP2 replies BEFORE go-redis allocates the bulk buffer.
-type boundedRedisConn struct {
-	net.Conn
-	maxBulkBytes int64
-	onClose      func(*boundedRedisConn)
-	closeOnce    sync.Once
-
-	mu           sync.Mutex
-	readBytes    int64
-	atReplyStart bool
-	headerBuf    []byte
-}
-
-func newBoundedRedisConn(conn net.Conn, maxBulk int64, onClose func(*boundedRedisConn)) *boundedRedisConn {
-	return &boundedRedisConn{
-		Conn:         conn,
-		maxBulkBytes: maxBulk,
-		onClose:      onClose,
-		atReplyStart: true,
-	}
-}
-
-func (c *boundedRedisConn) Close() error {
-	err := c.Conn.Close()
-	c.closeOnce.Do(func() {
-		if c.onClose != nil {
-			c.onClose(c)
-		}
-	})
-	return err
-}
-
-func (c *boundedRedisConn) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	c.readBytes = 0
-	c.atReplyStart = true
-	c.headerBuf = c.headerBuf[:0]
-	c.mu.Unlock()
-	return c.Conn.Write(p)
-}
-
-func (c *boundedRedisConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if n > 0 {
-		if capErr := c.observeReplyBytes(p[:n]); capErr != nil {
-			_ = c.Close()
-			return 0, capErr
-		}
-	}
-	return n, err
-}
-
-func (c *boundedRedisConn) observeReplyBytes(chunk []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.readBytes += int64(len(chunk))
-	if c.readBytes > c.maxBulkBytes+128 {
-		return fmt.Errorf("RESP reply length exceeds safety cap %d", c.maxBulkBytes)
-	}
-	if !c.atReplyStart {
-		return nil
-	}
-
-	// Inspect the leading RESP header line up to \r\n so an oversized bulk length
-	// declaration (e.g. $999999999999\r\n) fails closed before go-redis allocates.
-	for _, b := range chunk {
-		c.headerBuf = append(c.headerBuf, b)
-		if len(c.headerBuf) > maxRESPLineBytes {
-			return fmt.Errorf("RESP header line exceeds safety cap of %d bytes", maxRESPLineBytes)
-		}
-		if b == '\n' {
-			c.atReplyStart = false
-			if len(c.headerBuf) >= 3 && c.headerBuf[0] == '$' && c.headerBuf[len(c.headerBuf)-2] == '\r' {
-				lenStr := string(c.headerBuf[1 : len(c.headerBuf)-2])
-				declared, convErr := strconv.ParseInt(lenStr, 10, 64)
-				if convErr != nil {
-					return fmt.Errorf("invalid RESP bulk length %q: %w", lenStr, convErr)
-				}
-				if declared > c.maxBulkBytes {
-					return fmt.Errorf("RESP bulk reply length %d exceeds safety cap %d", declared, c.maxBulkBytes)
-				}
-			}
-			break
-		}
-		// Guard against an attacker streaming endless digits after '$' without \n.
-		if c.headerBuf[0] == '$' && len(c.headerBuf) > 24 {
-			return fmt.Errorf("RESP bulk length header exceeds safety cap %d", c.maxBulkBytes)
-		}
 	}
 	return nil
 }
