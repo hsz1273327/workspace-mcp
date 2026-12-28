@@ -208,7 +208,15 @@ func TestEditFileMultiFileAtomicCreateModifyDeleteAndDryRun(t *testing.T) {
 		},
 	}
 
-	// Dry-run validates without mutating disk.
+	// Dry-run validates without mutating disk (create, modify, and delete must all be no-ops).
+	origMainBytes, err := os.ReadFile(filepath.Join(repoDir, "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origObsBytes, err := os.ReadFile(filepath.Join(repoDir, "obsolete.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	dryRes, err := svc.EditFile(alias, ops, true)
 	if err != nil {
 		t.Fatalf("EditFile dry_run failed: %v", err)
@@ -218,6 +226,12 @@ func TestEditFileMultiFileAtomicCreateModifyDeleteAndDryRun(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(repoDir, "nested", "created.txt")); !os.IsNotExist(err) {
 		t.Fatal("dry_run unexpectedly created nested/created.txt")
+	}
+	if gotMainDry, err := os.ReadFile(filepath.Join(repoDir, "main.go")); err != nil || string(gotMainDry) != string(origMainBytes) {
+		t.Fatalf("dry_run unexpectedly mutated main.go: got=%q err=%v", string(gotMainDry), err)
+	}
+	if gotObsDry, err := os.ReadFile(filepath.Join(repoDir, "obsolete.txt")); err != nil || string(gotObsDry) != string(origObsBytes) {
+		t.Fatalf("dry_run unexpectedly mutated or deleted obsolete.txt: got=%q err=%v", string(gotObsDry), err)
 	}
 
 	// Real commit applies all operations and preserves file mode.
@@ -298,18 +312,24 @@ func TestEditFileUniquenessReplaceAllAtomicRollbackAndSecurity(t *testing.T) {
 		t.Fatalf("unexpected dup.txt after replace_all: %q", string(got))
 	}
 
-	// 3. Symlink escape, .git/ metadata, traversal, duplicate path, and size cap all fail closed.
+	// 3. Symlink escape, .git/ metadata, sibling traversal, and duplicate path all fail closed without mutating protected targets.
 	outside := filepath.Join(root, "outside-secret.txt")
 	if err := os.WriteFile(outside, []byte("secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	siblingSecret := filepath.Join(filepath.Dir(repoDir), "outside-secret.txt")
+	if err := os.WriteFile(siblingSecret, []byte("sibling-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(siblingSecret) })
 	if err := os.Symlink(outside, filepath.Join(repoDir, "escape.txt")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[core]\n"), 0o644); err != nil {
+	gitConfigPath := filepath.Join(repoDir, ".git", "config")
+	if err := os.WriteFile(gitConfigPath, []byte("[core]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -345,6 +365,15 @@ func TestEditFileUniquenessReplaceAllAtomicRollbackAndSecurity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := svc.EditFile(alias, tc.ops, false); !errors.Is(err, tc.want) {
 				t.Fatalf("%s: got err=%v, want errors.Is(_, %v)", tc.name, err, tc.want)
+			}
+			if got, err := os.ReadFile(outside); err != nil || string(got) != "secret\n" {
+				t.Fatalf("%s: outside symlink target mutated: got=%q err=%v", tc.name, string(got), err)
+			}
+			if got, err := os.ReadFile(siblingSecret); err != nil || string(got) != "sibling-secret\n" {
+				t.Fatalf("%s: sibling traversal target mutated: got=%q err=%v", tc.name, string(got), err)
+			}
+			if got, err := os.ReadFile(gitConfigPath); err != nil || string(got) != "[core]\n" {
+				t.Fatalf("%s: .git/config mutated: got=%q err=%v", tc.name, string(got), err)
 			}
 		})
 	}
@@ -452,6 +481,41 @@ func TestEditFileEdgeCasesBudgetsAndLineStats(t *testing.T) {
 			name: "delete_missing",
 			ops:  []EditFileOperation{{Path: "missing.txt", Operation: "delete"}},
 			want: os.ErrNotExist,
+		},
+		{
+			name: "empty_edit_target",
+			ops:  []EditFileOperation{{Path: "existing.txt", Operation: "modify", Edits: []TextEdit{{Target: "", Replacement: "x"}}}},
+			want: ErrPatchInvalidInput,
+		},
+		{
+			name: "create_with_edits",
+			ops:  []EditFileOperation{{Path: "brand_new.txt", Operation: "create", Content: "hi", Edits: []TextEdit{{Target: "a", Replacement: "b"}}}},
+			want: ErrPatchInvalidInput,
+		},
+		{
+			name: "delete_with_edits",
+			ops:  []EditFileOperation{{Path: "existing.txt", Operation: "delete", Edits: []TextEdit{{Target: "a", Replacement: "b"}}}},
+			want: ErrPatchInvalidInput,
+		},
+		{
+			name: "delete_with_content",
+			ops:  []EditFileOperation{{Path: "existing.txt", Operation: "delete", Content: "nope"}},
+			want: ErrPatchInvalidInput,
+		},
+		{
+			name: "modify_with_content",
+			ops:  []EditFileOperation{{Path: "existing.txt", Operation: "modify", Content: "nope", Edits: []TextEdit{{Target: "a", Replacement: "b"}}}},
+			want: ErrPatchInvalidInput,
+		},
+		{
+			name: "modify_without_edits",
+			ops:  []EditFileOperation{{Path: "existing.txt", Operation: "modify"}},
+			want: ErrPatchInvalidInput,
+		},
+		{
+			name: "create_exceeds_max_file_bytes",
+			ops:  []EditFileOperation{{Path: "huge_new.txt", Operation: "create", Content: strings.Repeat("z", MaxPatchFileBytes+1)}},
+			want: ErrPatchInvalidInput,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -592,6 +656,23 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 	periodicPatch.WriteString("-never_matches\n+replacement\n")
 	if _, err := svc.ApplyPatch(alias, periodicPatch.String(), true); !errors.Is(err, ErrPatchContextMismatch) {
 		t.Fatalf("expected ErrPatchContextMismatch for periodic near-match, got: %v", err)
+	} else if strings.Contains(err.Error(), "budget") {
+		t.Fatalf("periodic KMP search unexpectedly hit comparison budget instead of completing linearly: %v", err)
+	}
+	// Direct findHunkMatchesKMP checks: linear completion on periodic input + genuine budget-exhaustion path.
+	periodicLines, _ := splitLines([]byte(periodicOrig))
+	periodicPattern := make([]string, 0, 5001)
+	for i := 0; i < 2500; i++ {
+		periodicPattern = append(periodicPattern, "a", "b")
+	}
+	periodicPattern = append(periodicPattern, "never_matches")
+	linearBudget := 200_000
+	if matches, exceeded := findHunkMatchesKMP(periodicLines, 0, periodicPattern, 2, &linearBudget); exceeded || len(matches) != 0 || linearBudget <= 0 {
+		t.Fatalf("expected linear KMP completion with remaining budget, got matches=%v exceeded=%v remaining=%d", matches, exceeded, linearBudget)
+	}
+	tinyBudget := 10
+	if _, exceeded := findHunkMatchesKMP(periodicLines, 0, periodicPattern, 2, &tinyBudget); !exceeded {
+		t.Fatalf("expected findHunkMatchesKMP to report budgetExceeded=true with tinyBudget=10")
 	}
 
 	// 5. "--- "/"+++ " body lines at end-of-hunk before another @@ hunk and at EOF without trailing newline.
@@ -765,16 +846,29 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 		})
 	}
 
-	// 12. diffContentLines honors its hard comparison budget on huge diffs without hanging.
+	// 12. diffContentLines returns exact counts on small diffs and takes the bounded fallback on huge diffs
+	// (half the lines are shared so exact Myers diff would be 2000/2000, whereas fallback returns 4000/4000).
+	oldSmall := []byte("c0\nold1\nc2\nold3\nc4\n")
+	newSmall := []byte("c0\nnew1\nc2\nnew3\nc4\n")
+	if addedSmall, removedSmall := diffContentLines(oldSmall, newSmall); addedSmall != 2 || removedSmall != 2 {
+		t.Fatalf("unexpected exact small diffContentLines result: added=%d removed=%d (want 2, 2)", addedSmall, removedSmall)
+	}
 	oldBig := make([]byte, 0, 200000)
 	newBig := make([]byte, 0, 200000)
 	for i := 0; i < 4000; i++ {
-		oldBig = append(oldBig, fmt.Sprintf("old-%d\n", i)...)
-		newBig = append(newBig, fmt.Sprintf("new-%d\n", i)...)
+		if i%2 == 0 {
+			line := fmt.Sprintf("common-%d\n", i)
+			oldBig = append(oldBig, line...)
+			newBig = append(newBig, line...)
+		} else {
+			oldBig = append(oldBig, fmt.Sprintf("old-%d\n", i)...)
+			newBig = append(newBig, fmt.Sprintf("new-%d\n", i)...)
+		}
 	}
+	// Strip shared first/last line only affects i=0; remaining oldMid/newMid are 3999 lines (exact diff=2000/2000, fallback=3999/3999).
 	addedBig, removedBig := diffContentLines(oldBig, newBig)
-	if addedBig != 4000 || removedBig != 4000 {
-		t.Fatalf("unexpected fallback diffContentLines result: added=%d removed=%d (want 4000, 4000)", addedBig, removedBig)
+	if addedBig != 3999 || removedBig != 3999 {
+		t.Fatalf("expected bounded fallback diffContentLines result (3999, 3999) rather than exact (2000, 2000); got added=%d removed=%d", addedBig, removedBig)
 	}
 
 	// 13. Miscounted plain diff -u hunk containing "--- "/"+++ " body lines followed by @@ aborts normalization fail-closed without touching any file.
