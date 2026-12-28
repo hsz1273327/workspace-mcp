@@ -18,6 +18,12 @@ func matchGoTestArgs(args []string) bool {
 			break
 		}
 		if !strings.HasPrefix(a, "-") {
+			//Why: Allow only repo-root package targets (`.` or `./...`) so
+			// non-matching patterns like `go test ./does-not-exist/...` cannot
+			// exit 0 with "matched no packages" and forge `[test]` evidence.
+			if a != "." && a != "./..." {
+				return false
+			}
 			continue
 		}
 		takesArg, ok := allowedGoTestFlag(a)

@@ -149,7 +149,7 @@ func checkForwardedRunnerArgs(args []string) bool {
 // the working tree and are not stdin/fd aliases (e.g. `.`, `addons/gut/gut_cmdln.gd`).
 func isSafeRelativeSubpath(val string) bool {
 	v := strings.TrimSpace(val)
-	if v == "" || v == "-" || strings.HasPrefix(v, "/") || strings.HasPrefix(v, "~") {
+	if v == "" || strings.HasPrefix(v, "-") || strings.HasPrefix(v, "/") || strings.HasPrefix(v, "~") || strings.ContainsAny(v, "*?[") {
 		return false
 	}
 	clean := path.Clean(v)

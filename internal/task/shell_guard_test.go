@@ -517,6 +517,15 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`cargo test --bins`,
 		`cargo test -p empty-crate`,
 		`cargo nextest run --lib`,
+		// Dynamic cd/pushd paths, `cd --` ($HOME escape), and non-root go package patterns must be rejected.
+		`cd -- && make test`,
+		`pushd -- && make test`,
+		`cd $PWD/.. && make test`,
+		`pushd $HOME && make test`,
+		"set -e\nTEST_DIR=/tmp/fake\ncd $TEST_DIR\nmake test",
+		`cd sub* && make test`,
+		`go test ./nonexistent/...`,
+		`go vet ./nonexistent/...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)

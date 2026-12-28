@@ -73,13 +73,13 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 			if !ok || hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
 				return false
 			}
-			rest := stripLeadingEnvAssigns(argv)
+			rest, restDyn := stripLeadingEnvAssignsDyn(argv, dyn)
 			if _, changed := inspectSetErrexit(rest); changed {
 				return false
 			}
 			if matchRecognizedTestArgv(argv, dyn, depth) {
 				matched = true
-			} else if !isAllowedTestHelperCommand(rest) {
+			} else if !isAllowedTestHelperCommand(rest, restDyn) {
 				return false
 			}
 		case *syntax.CallExpr:
@@ -90,13 +90,13 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 			if hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
 				return false
 			}
-			rest := stripLeadingEnvAssigns(argv)
+			rest, restDyn := stripLeadingEnvAssignsDyn(argv, dyn)
 			if _, changed := inspectSetErrexit(rest); changed {
 				return false
 			}
 			if matchRecognizedTestArgv(argv, dyn, depth) {
 				matched = true
-			} else if !isAllowedTestHelperCommand(rest) {
+			} else if !isAllowedTestHelperCommand(rest, restDyn) {
 				return false
 			}
 		default:
@@ -112,16 +112,23 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 // Why: An allowlist eliminates shell-state poisoning (`hash -p /bin/true go`, `enable`,
 // `alias`, `read`, `unset PATH`) and staging commands (`mkdir`/`printf`) without playing
 // denylist whack-a-mole.
-func isAllowedTestHelperCommand(rest []string) bool {
+func isAllowedTestHelperCommand(rest []string, restDyn []bool) bool {
 	if len(rest) == 0 {
 		return true
 	}
 	switch strings.ToLower(rest[0]) {
 	case "cd", "pushd":
-		//Why: Constrain `cd`/`pushd` in test commands to relative paths within the
-		// repository working tree so `cd /tmp/fake && make test` cannot forge `[test]` evidence.
+		//Why: Constrain `cd`/`pushd` in test commands to static relative paths within
+		// the repository working tree: reject dynamic expansions (`cd $PWD/..`,
+		// `cd $TEST_DIR`), bare `cd --` (which jumps to $HOME), and absolute/`..` paths.
+		if len(restDyn) > 1 && hasAnyDynArg(restDyn[1:], len(restDyn)-1) {
+			return false
+		}
 		args := rest[1:]
-		if len(args) == 2 && args[0] == "--" {
+		if len(args) > 0 && args[0] == "--" {
+			if len(args) != 2 {
+				return false
+			}
 			args = args[1:]
 		}
 		return len(args) == 1 && isSafeRelativeSubpath(args[0])
@@ -131,12 +138,16 @@ func isAllowedTestHelperCommand(rest []string) bool {
 	return false
 }
 
-func stripLeadingEnvAssigns(argv []string) []string {
+func stripLeadingEnvAssignsDyn(argv []string, dyn []bool) ([]string, []bool) {
 	i := 0
 	for i < len(argv) && isShellEnvAssignment(argv[i]) {
 		i++
 	}
-	return argv[i:]
+	var restDyn []bool
+	if i < len(dyn) {
+		restDyn = dyn[i:]
+	}
+	return argv[i:], restDyn
 }
 
 // inspectSetErrexit returns (errexitEnabled, isSetCmd). It strictly allowlists only
@@ -699,14 +710,14 @@ func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (match
 		if hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
 			return false, true
 		}
-		rest := stripLeadingEnvAssigns(argv)
+		rest, restDyn := stripLeadingEnvAssignsDyn(argv, dyn)
 		if _, changed := inspectSetErrexit(rest); changed {
 			return false, true
 		}
 		if matchRecognizedTestArgv(argv, dyn, depth) {
 			return true, false
 		}
-		if !isAllowedTestHelperCommand(rest) {
+		if !isAllowedTestHelperCommand(rest, restDyn) {
 			return false, true
 		}
 		return false, false
