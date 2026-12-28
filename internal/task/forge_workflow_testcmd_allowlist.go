@@ -382,6 +382,12 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 	for i := start; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
+			//Why: For argparse-based `tox`, `--` before a subcommand terminates option
+			// parsing while still selecting the next positional as a subcommand (e.g.
+			// `tox -- list`). Reject `--` until an executing tox subcommand is seen.
+			if !toxSubcmdChecked {
+				return false
+			}
 			return checkForwardedRunnerArgs(args[i+1:])
 		}
 		if !strings.HasPrefix(a, "-") {
@@ -397,6 +403,22 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 				}
 			}
 			continue
+		}
+		if cmd == "tox" {
+			name, hasEq := splitFlagName(a)
+			if name == "-p" || name == "--parallel" {
+				//Why: tox `-p`/`--parallel` accepts an optional worker value (`auto`, `all`,
+				// or integer). Consume the next token only if it is a valid parallel value
+				// so `tox -p -e py311` passes while `tox -p list` still checks `list`.
+				if hasEq {
+					if !isToxParallelValue(a[len(name)+1:]) {
+						return false
+					}
+				} else if i+1 < len(args) && isToxParallelValue(args[i+1]) {
+					i++
+				}
+				continue
+			}
 		}
 		takesArg, ok := allowedStandaloneRunnerFlag(cmd, a)
 		if !ok {
@@ -454,7 +476,7 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 			"--skip-missing-interpreters", "--develop":
 			return false, !hasEq
 		case "-e", "--env", "-f", "--factor", "-c", "--conf", "--root", "--workdir",
-			"-o", "--override", "--result-json", "--discover", "-p", "--parallel", "--colored":
+			"-o", "--override", "--result-json", "--discover", "--colored":
 			return !hasEq, true
 		}
 		return false, false
@@ -674,4 +696,13 @@ func isAllowedGoTestRunPattern(raw string) bool {
 		}
 	}
 	return true
+}
+
+func isToxParallelValue(v string) bool {
+	switch strings.ToLower(v) {
+	case "auto", "all":
+		return true
+	}
+	n, err := strconv.Atoi(v)
+	return err == nil && n >= 1
 }

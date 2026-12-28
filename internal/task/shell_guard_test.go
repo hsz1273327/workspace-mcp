@@ -423,6 +423,9 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`go test -run ' Test' ./...`,
 		`tox --notest -e py311`,
 		`nox -l`,
+		`tox -- list`,
+		`tox -q -- config`,
+		`tox -p list`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -435,6 +438,9 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`tox -f ci -e py311`,
 		`tox --root . -e py311`,
 		`nox -f noxfile.py -s tests`,
+		`tox -p`,
+		`tox -p -e py311`,
+		`tox --parallel auto -e py311`,
 		`timeout -k 5s 30s go test ./...`,
 		`nice -n 5 go test ./...`,
 		`bash -eo pipefail -c 'go test ./...'`,
