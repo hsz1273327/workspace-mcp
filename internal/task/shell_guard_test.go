@@ -416,6 +416,11 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`go test -run '^\d+$' ./...`,
 		`go test -run '^\W*$' ./...`,
 		`go test -run '^\d*$' ./...`,
+		// Leading-option tox subcommands and unsatisfiable/whitespace -run values.
+		`tox -q list`,
+		`tox -c tox.ini config`,
+		`go test -run 'a$b' ./...`,
+		`go test -run ' Test' ./...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)

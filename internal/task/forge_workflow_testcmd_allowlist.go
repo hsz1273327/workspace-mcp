@@ -1,8 +1,6 @@
 package task
 
 import (
-	"regexp"
-	"regexp/syntax"
 	"strconv"
 	"strings"
 	"unicode"
@@ -379,24 +377,25 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 			return false
 		}
 		start = 1
-	case "tox":
-		//Why: Reject non-executing tox subcommands (`tox list`, `tox config`, `tox depends`)
-		// while allowing default `tox` (no subcommand) and explicit run subcommands.
-		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-			switch strings.ToLower(args[0]) {
-			case "run", "r", "run-parallel", "p":
-				start = 1
-			default:
-				return false
-			}
-		}
 	}
+	toxSubcmdChecked := cmd != "tox"
 	for i := start; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
 			return checkForwardedRunnerArgs(args[i+1:])
 		}
 		if !strings.HasPrefix(a, "-") {
+			if !toxSubcmdChecked {
+				//Why: Inspect the first positional token AFTER any leading global options
+				// (e.g. `tox -q list`, `tox -c tox.ini config`) so non-executing tox
+				// subcommands cannot bypass the allowlist.
+				switch strings.ToLower(a) {
+				case "run", "r", "run-parallel", "p":
+					toxSubcmdChecked = true
+				default:
+					return false
+				}
+			}
 			continue
 		}
 		takesArg, ok := allowedStandaloneRunnerFlag(cmd, a)
@@ -610,41 +609,43 @@ func validateGoTestFlagValue(name, val string) bool {
 		n, err := strconv.Atoi(strings.TrimSpace(val))
 		return err == nil && n >= 1
 	case "-run":
-		//Why: Parse `-run` with stdlib regexp/syntax so escapes/classes (`^\d+$`, `^\W*$`,
-		// `^\d*$`), empty-matching regexes, and flag-shaped values (`-v`) cannot exit 0
-		// with zero tests executed.
-		v := strings.TrimSpace(val)
-		if v == "" || strings.HasPrefix(v, "-") {
-			return false
-		}
-		parsed, err := syntax.Parse(v, syntax.Perl)
-		if err != nil || !regexHasLiteralAlnum(parsed) {
-			return false
-		}
-		re, err := regexp.Compile(v)
-		if err != nil || re.MatchString("") {
-			return false
-		}
-		return true
+		//Why: Restrict `-run` to clean Go test-name selector shapes (raw, untrimmed;
+		// `|`-separated branches of `[A-Za-z0-9_/.]` with optional outer `^`/`$`) so
+		// unsatisfiable regexes (`a$b`), escapes (`^\d+$`), leading/trailing spaces
+		// (` Test`), and flag-shaped values (`-v`) cannot run zero tests and exit 0.
+		return isAllowedGoTestRunPattern(val)
 	}
 	return true
 }
 
-func regexHasLiteralAlnum(re *syntax.Regexp) bool {
-	if re == nil {
+func isAllowedGoTestRunPattern(raw string) bool {
+	if raw == "" || strings.TrimSpace(raw) != raw || strings.HasPrefix(raw, "-") {
 		return false
 	}
-	if re.Op == syntax.OpLiteral {
-		for _, r := range re.Rune {
+	branches := strings.Split(raw, "|")
+	for _, br := range branches {
+		if br == "" {
+			return false
+		}
+		body := strings.TrimPrefix(br, "^")
+		body = strings.TrimSuffix(body, "$")
+		if body == "" {
+			return false
+		}
+		hasAlnum := false
+		for _, r := range body {
 			if unicode.IsLetter(r) || unicode.IsDigit(r) {
-				return true
+				hasAlnum = true
+				continue
 			}
+			if r == '_' || r == '/' || r == '.' {
+				continue
+			}
+			return false
+		}
+		if !hasAlnum {
+			return false
 		}
 	}
-	for _, sub := range re.Sub {
-		if regexHasLiteralAlnum(sub) {
-			return true
-		}
-	}
-	return false
+	return true
 }
