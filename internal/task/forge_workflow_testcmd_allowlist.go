@@ -249,6 +249,29 @@ func matchMakeLikeArgs(cmd string, args []string) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if strings.HasPrefix(a, "-") {
+			if cmd == "make" {
+				//Why: GNU make `-j`/`--jobs` takes an OPTIONAL numeric argument, so
+				// `make -j -n test` leaves `-n` as dry-run. Never consume a following
+				// `-`-prefixed flag; only consume an explicit positive integer value.
+				if strings.HasPrefix(a, "-j") && len(a) > 2 {
+					if !isAllASCII(a[2:], isASCIIDigit) {
+						return false
+					}
+					continue
+				}
+				if strings.HasPrefix(a, "--jobs=") {
+					if !isAllASCII(a[len("--jobs="):], isASCIIDigit) {
+						return false
+					}
+					continue
+				}
+				if a == "-j" || a == "--jobs" {
+					if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && isAllASCII(args[i+1], isASCIIDigit) {
+						i++
+					}
+					continue
+				}
+			}
 			takesArg, ok := allowedMakeLikeFlag(cmd, a)
 			if !ok {
 				return false
@@ -285,12 +308,8 @@ func allowedMakeLikeFlag(cmd, flag string) (takesArg, ok bool) {
 		case "-s", "--silent", "--quiet", "-k", "--keep-going", "-B", "--always-make",
 			"-w", "--print-directory", "--no-print-directory":
 			return false, !hasEq
-		case "-C", "--directory", "-f", "--file", "--makefile", "-j", "--jobs":
+		case "-C", "--directory", "-f", "--file", "--makefile":
 			return !hasEq, true
-		}
-		// Allow attached numeric concurrency form `-j4` without opening arbitrary short bundles.
-		if strings.HasPrefix(flag, "-j") && len(flag) > 2 && isAllASCII(flag[2:], isASCIIDigit) {
-			return false, true
 		}
 	case "just":
 		switch name {

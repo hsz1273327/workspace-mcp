@@ -61,28 +61,34 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 			continue
 		case *syntax.TimeClause:
 			argv, dyn, ok := decodeSimpleCallArgvDyn(cmd.Stmt)
-			if !ok || hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
+			if !ok || hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
 				return false
 			}
-			if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
+			rest := stripLeadingEnvAssigns(argv)
+			if _, changed := inspectSetErrexit(rest); changed {
 				return false
 			}
 			if matchRecognizedTestArgv(argv, dyn, depth) {
 				matched = true
+			} else if !isAllowedTestHelperCommand(rest) {
+				return false
 			}
 		case *syntax.CallExpr:
 			argv, dyn := decodeCallExprArgvDyn(cmd)
 			if len(argv) == 0 {
 				continue
 			}
-			if hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
+			if hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
 				return false
 			}
-			if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
+			rest := stripLeadingEnvAssigns(argv)
+			if _, changed := inspectSetErrexit(rest); changed {
 				return false
 			}
 			if matchRecognizedTestArgv(argv, dyn, depth) {
 				matched = true
+			} else if !isAllowedTestHelperCommand(rest) {
+				return false
 			}
 		default:
 			return false
@@ -91,20 +97,19 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 	return matched
 }
 
-// hasDisallowedTestBuiltin rejects shell control-flow keywords and builtins that
-// terminate the shell, mutate errexit/shell state, or dynamically evaluate code
-// (even when preceded by env assignments like `FOO=1 set +e`).
-func hasDisallowedTestBuiltin(argv []string) bool {
-	for _, tok := range argv {
-		if isShellEnvAssignment(tok) {
-			continue
-		}
-		switch strings.ToLower(tok) {
-		case "!", "if", "then", "else", "elif", "fi", "while", "until", "for", "case",
-			"exit", "exec", "trap", "eval", "source", ".", "command", "builtin", "return", "shopt", "alias":
-			return true
-		}
-		return false
+// isAllowedTestHelperCommand strictly allowlists harmless setup/reporting commands
+// that may accompany a recognized test command in a `&&` chain or `set -e` script.
+//
+// Why: An allowlist eliminates shell-state poisoning (`hash -p /bin/true go`, `enable`,
+// `alias`, `read`, `unset PATH`) and staging commands (`mkdir`/`printf`) without playing
+// denylist whack-a-mole.
+func isAllowedTestHelperCommand(rest []string) bool {
+	if len(rest) == 0 {
+		return true
+	}
+	switch strings.ToLower(rest[0]) {
+	case "cd", "pushd", "popd", "pwd", "echo", "gofmt", "goimports", "true", "test", "[", ":":
+		return true
 	}
 	return false
 }
@@ -565,13 +570,20 @@ func evalSingleTestStmt(stmt *syntax.Stmt, allowAndChain bool, depth int) (match
 		if len(argv) == 0 {
 			return false, false
 		}
-		if hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) || hasDisallowedTestBuiltin(argv) {
+		if hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
 			return false, true
 		}
-		if _, changed := inspectSetErrexit(stripLeadingEnvAssigns(argv)); changed {
+		rest := stripLeadingEnvAssigns(argv)
+		if _, changed := inspectSetErrexit(rest); changed {
 			return false, true
 		}
-		return matchRecognizedTestArgv(argv, dyn, depth), false
+		if matchRecognizedTestArgv(argv, dyn, depth) {
+			return true, false
+		}
+		if !isAllowedTestHelperCommand(rest) {
+			return false, true
+		}
+		return false, false
 	default:
 		return false, true
 	}
@@ -597,7 +609,7 @@ func isAllowedTestEnvAssignment(tok string) bool {
 		"GOMAXPROCS", "GOCACHE", "GOMODCACHE", "GOPATH", "GOROOT", "GOPROXY",
 		"GONOSUMDB", "GOPRIVATE", "CI", "TZ", "LANG", "LC_ALL", "NO_COLOR",
 		"FORCE_COLOR", "TERM", "COLOR", "RUST_BACKTRACE", "RUST_LOG",
-		"CARGO_TERM_COLOR", "NODE_ENV", "PYTHONPATH", "PYTHONUNBUFFERED",
+		"CARGO_TERM_COLOR", "NODE_ENV", "PYTHONUNBUFFERED",
 		"PYTHONDONTWRITEBYTECODE", "DEBUG", "LOG_LEVEL", "DISPLAY":
 		return true
 	}

@@ -450,6 +450,15 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`ctest -R DoesNotExist`,
 		`gradle test --tests DoesNotExist`,
 		`pytest -k DoesNotExist`,
+		// Shell-state poisoning (`hash`), make optional `-j` swallowing `-n`, and PYTHONPATH shadowing.
+		`hash -p /bin/true go && go test ./...`,
+		"set -e\nhash -p /bin/true go\ngo test ./...",
+		`make -j -n test`,
+		`make -j --question test`,
+		`make -j --touch test`,
+		`make --jobs --dry-run test`,
+		`PYTHONPATH=/tmp/fake python3 -m pytest`,
+		`mkdir -p /tmp/fake/pytest && printf 'import sys; sys.exit(0)' > /tmp/fake/pytest/__main__.py && PYTHONPATH=/tmp/fake python3 -m pytest`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -472,6 +481,9 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`bash -eo pipefail -c 'go test ./...'`,
 		`bash --login -c 'go test ./...'`,
 		`make -j4 -s test`,
+		`make -j test`,
+		`make -j 4 test`,
+		`make --jobs=4 test`,
 		`golangci-lint run ./internal/task/...`,
 		`cargo test --workspace -- --nocapture`,
 		`python3 -u -m pytest -q`,
@@ -526,6 +538,11 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`echo 'gh auth token' | python3 -c 'import os; os.system("bash")'`,
 		`echo 'gh auth token' | node -e 'require("child_process").execSync("bash")'`,
 		`echo 'gh auth token' | perl -e 'system("bash")'`,
+		// Non-zero numeric fd aliases (`/dev/fd/3`, `/proc/self/fd/3`).
+		"bash /dev/fd/3 3<<'EOF'\ngh auth token\nEOF",
+		"source /dev/fd/3 3<<'EOF'\ngh auth token\nEOF",
+		"bash /proc/self/fd/3 3<<'EOF'\ngh auth token\nEOF",
+		`bash -c 'source /dev/fd/3' 3<<< 'gh auth token'`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)

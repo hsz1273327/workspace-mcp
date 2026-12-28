@@ -257,24 +257,35 @@ func (s *callGuardState) handleSourceArg(tok string, hasDynamic bool) (string, b
 		// `$(cmd)`, `$((...))`) so runtime expansion cannot resolve to fd0 or a crafted script.
 		return "source-dynamic", true
 	}
-	if isFd0AliasPath(path.Clean(tok)) {
-		//Why: Fail closed unconditionally on sourcing any fd0 alias path
-		// (`/dev/stdin`, `/dev/fd/0`, `/proc/*/fd/0`, `/proc/thread-self/fd/0`).
+	if isFdAliasPath(path.Clean(tok)) {
+		//Why: Fail closed unconditionally on sourcing any fd alias path
+		// (`/dev/stdin`, `/dev/fd/<n>`, `/proc/.../fd/<n>`).
 		return "source-stdin", true
 	}
 	return "", false
 }
 
-func isFd0AliasPath(cleaned string) bool {
-	//Why: Match absolute, relative (`dev/stdin`, `./dev/fd/0`), traversal (`../dev/stdin`),
-	// and multi-segment Linux procfs fd0 paths (`/proc/self/task/<tid>/fd/0`, `proc/self/fd/0`).
+func isFdAliasPath(cleaned string) bool {
+	//Why: Match absolute, relative (`dev/stdin`, `./dev/fd/3`), traversal (`../dev/stdin`),
+	// and multi-segment Linux procfs fd paths (`/proc/self/fd/3`, `/proc/self/task/<tid>/fd/0`)
+	// for ANY numeric file descriptor so `bash /dev/fd/3 3<<'EOF'` cannot bypass scanning.
 	rel := strings.TrimPrefix(cleaned, "/")
-	if rel == "dev/stdin" || rel == "dev/fd/0" ||
-		strings.HasSuffix(cleaned, "/dev/stdin") || strings.HasSuffix(cleaned, "/dev/fd/0") {
+	if rel == "dev/stdin" || strings.HasSuffix(cleaned, "/dev/stdin") {
 		return true
 	}
-	if (strings.HasPrefix(rel, "proc/") || strings.Contains(cleaned, "/proc/")) && strings.HasSuffix(cleaned, "/fd/0") {
-		return true
+	if idx := strings.LastIndex(rel, "dev/fd/"); idx >= 0 && (idx == 0 || rel[idx-1] == '/') {
+		fdPart := rel[idx+len("dev/fd/"):]
+		if isAllASCII(fdPart, isASCIIDigit) {
+			return true
+		}
+	}
+	if strings.HasPrefix(rel, "proc/") || strings.Contains(cleaned, "/proc/") {
+		if idx := strings.LastIndex(rel, "/fd/"); idx >= 0 {
+			fdPart := rel[idx+len("/fd/"):]
+			if isAllASCII(fdPart, isASCIIDigit) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -384,7 +395,7 @@ func (s *callGuardState) handleShellInterpArg(tok string, hasSubst, hasDynamic b
 		// cannot resolve to `/dev/stdin` or a crafted script path.
 		return "dynamic-eval", true
 	}
-	if isFd0AliasPath(path.Clean(tok)) {
+	if isFdAliasPath(path.Clean(tok)) {
 		//Why: `bash /dev/stdin <<< '...'` and `sh /dev/fd/0 <<'EOF'` execute stdin
 		// via a script operand path; fail closed instead of clearing shellReadsStdin.
 		return "shell-stdin", true
