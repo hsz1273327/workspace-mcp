@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/bluekeyes/go-gitdiff/gitdiff"
@@ -13,7 +15,8 @@ import (
 // and b/ prefixes natively; traditional "diff -u" uses literal repo-relative paths), while
 // non-empty preambles, binary patches, renames/copies, and unsafe paths fail closed.
 func parseUnifiedDiff(patchText string) ([]filePatch, error) {
-	parsedFiles, preamble, err := gitdiff.Parse(strings.NewReader(patchText))
+	normalized := normalizeHunkHeaderCounts(patchText)
+	parsedFiles, preamble, err := gitdiff.Parse(strings.NewReader(normalized))
 	if err != nil {
 		return nil, newPatchParseErrorf("invalid unified diff: %v", err)
 	}
@@ -158,4 +161,96 @@ func sanitizePatchRelPath(raw string) (string, error) {
 		return "", newPatchParseError("empty patch target path")
 	}
 	return strings.Join(segs, "/"), nil
+}
+
+var hunkHeaderRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$`)
+
+func isDiffStructuralBoundary(lines []string, idx int) bool {
+	if idx >= len(lines) {
+		return true
+	}
+	line := strings.TrimSuffix(lines[idx], "\r")
+	if strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "diff --git ") {
+		return true
+	}
+	if strings.HasPrefix(line, "--- ") && idx+1 < len(lines) &&
+		strings.HasPrefix(strings.TrimSuffix(lines[idx+1], "\r"), "+++ ") {
+		return true
+	}
+	return false
+}
+
+// normalizeHunkHeaderCounts recalculates old/new line counts in @@ hunk headers
+// from the actual hunk body up to the next structural boundary (next @@, diff --git,
+// next ---/+++ file header, or EOF) before delegating to go-gitdiff.
+//
+// Why: LLMs frequently miscount hunk lengths by +/-1 line on longer patches,
+// causing go-gitdiff to reject otherwise valid diffs with truncated-hunk errors.
+// Malformed non-diff lines stop scanning immediately so go-gitdiff still fails closed.
+func normalizeHunkHeaderCounts(patchText string) string {
+	lines := strings.Split(patchText, "\n")
+	changed := false
+	for i := 0; i < len(lines); i++ {
+		raw := lines[i]
+		cr := ""
+		if strings.HasSuffix(raw, "\r") {
+			cr = "\r"
+			raw = raw[:len(raw)-1]
+		}
+		m := hunkHeaderRe.FindStringSubmatch(raw)
+		if m == nil {
+			continue
+		}
+		oldCount := 0
+		newCount := 0
+		j := i + 1
+		for ; j < len(lines); j++ {
+			bodyLine := strings.TrimSuffix(lines[j], "\r")
+			if isDiffStructuralBoundary(lines, j) {
+				break
+			}
+			if bodyLine == "" {
+				//Why: go-gitdiff treats bare empty lines inside a hunk as empty context lines,
+				// whereas trailing empty lines immediately before EOF or the next diff boundary
+				// are outside the hunk.
+				k := j + 1
+				for k < len(lines) && strings.TrimSuffix(lines[k], "\r") == "" {
+					k++
+				}
+				if isDiffStructuralBoundary(lines, k) {
+					break
+				}
+				oldCount++
+				newCount++
+				continue
+			}
+			switch bodyLine[0] {
+			case ' ':
+				oldCount++
+				newCount++
+			case '-':
+				oldCount++
+			case '+':
+				newCount++
+			case '\\':
+				// "\ No newline at end of file" marker does not contribute to line counts.
+			default:
+				// Stop scanning on unexpected non-diff lines so go-gitdiff rejects them fail-closed.
+				goto doneScan
+			}
+		}
+	doneScan:
+		if oldCount > 0 || newCount > 0 {
+			rebuilt := fmt.Sprintf("@@ -%s,%d +%s,%d @@%s%s", m[1], oldCount, m[3], newCount, m[5], cr)
+			if rebuilt != lines[i] {
+				lines[i] = rebuilt
+				changed = true
+			}
+		}
+		i = j - 1
+	}
+	if !changed {
+		return patchText
+	}
+	return strings.Join(lines, "\n")
 }

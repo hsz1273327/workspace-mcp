@@ -64,6 +64,7 @@ func applyServerWorkspaceEnvOverrides(cfg *Config, lookup EnvLookup) error {
 	}
 	overrideString(lookup, "WORKSPACE_MCP_CLIENT_IP_HEADER", &cfg.Server.ClientIPHeader)
 	overrideString(lookup, "WORKSPACE_MCP_WORKSPACE_ROOT", &cfg.Workspace.Root)
+	overrideString(lookup, "WORKSPACE_MCP_EDIT_TOOL_MODE", &cfg.Workspace.EditToolMode)
 	if err := overrideCSV(lookup, "WORKSPACE_MCP_ALLOWED_CLONE_HOSTS", &cfg.Workspace.AllowedCloneHosts); err != nil {
 		return err
 	}

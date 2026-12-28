@@ -1,0 +1,262 @@
+package workspace
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestApplyPatchTolerantHunkCountsAndFuzzyOffset(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+	orig := strings.Join([]string{
+		"line 1",
+		"line 2",
+		"line 3",
+		"line 4",
+		"line 5",
+		"unique anchor start",
+		"target old",
+		"unique anchor end",
+		"line 9",
+		"line 10",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(repoDir, "app.txt"), []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Miscounted hunk header (-6,99 +6,99 instead of -6,3 +6,3) AND shifted line number (-2 instead of -6).
+	patch := strings.Join([]string{
+		"diff --git a/app.txt b/app.txt",
+		"--- a/app.txt",
+		"+++ b/app.txt",
+		"@@ -2,99 +2,99 @@",
+		" unique anchor start",
+		"-target old",
+		"+target new",
+		"+target extra",
+		" unique anchor end",
+		"",
+	}, "\n")
+	res, err := svc.ApplyPatch(alias, patch, false)
+	if err != nil {
+		t.Fatalf("tolerant ApplyPatch failed: %v", err)
+	}
+	if res.TotalAdded != 2 || res.TotalRemoved != 1 {
+		t.Fatalf("unexpected patch counts: %+v", res)
+	}
+	got, err := os.ReadFile(filepath.Join(repoDir, "app.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "unique anchor start\ntarget new\ntarget extra\nunique anchor end\n") {
+		t.Fatalf("unexpected patched content:\n%s", string(got))
+	}
+
+	// 2. Ambiguous fuzzy offset (>=2 identical context blocks) MUST fail closed.
+	dup := strings.Join([]string{
+		"header",
+		"block start",
+		"value = 1",
+		"block end",
+		"middle",
+		"block start",
+		"value = 1",
+		"block end",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(repoDir, "dup.txt"), []byte(dup), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ambiguousPatch := strings.Join([]string{
+		"diff --git a/dup.txt b/dup.txt",
+		"--- a/dup.txt",
+		"+++ b/dup.txt",
+		"@@ -1,3 +1,3 @@",
+		" block start",
+		"-value = 1",
+		"+value = 2",
+		" block end",
+		"",
+	}, "\n")
+	_, err = svc.ApplyPatch(alias, ambiguousPatch, false)
+	if !errors.Is(err, ErrPatchContextMismatch) {
+		t.Fatalf("expected ErrPatchContextMismatch on ambiguous fuzzy relocation, got: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(repoDir, "dup.txt")); string(after) != dup {
+		t.Fatalf("dup.txt was modified despite ambiguous failure")
+	}
+}
+
+func TestEditFileMultiFileAtomicCreateModifyDeleteAndDryRun(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n\nconst v = \"old\"\nconst tag = \"a\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "obsolete.txt"), []byte("bye\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ops := []EditFileOperation{
+		{
+			Path:      "main.go",
+			Operation: "modify",
+			Edits: []TextEdit{
+				{Target: `const v = "old"`, Replacement: `const v = "new"`},
+				{Target: `const tag = "a"`, Replacement: `const tag = "b"`},
+			},
+		},
+		{
+			Path:      "nested/created.txt",
+			Operation: "create",
+			Content:   "line1\nline2\n",
+		},
+		{
+			Path:      "obsolete.txt",
+			Operation: "delete",
+		},
+	}
+
+	// Dry-run validates without mutating disk.
+	dryRes, err := svc.EditFile(alias, ops, true)
+	if err != nil {
+		t.Fatalf("EditFile dry_run failed: %v", err)
+	}
+	if !dryRes.DryRun || len(dryRes.Files) != 3 || dryRes.TotalEdits != 2 {
+		t.Fatalf("unexpected dry_run result: %+v", dryRes)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "nested", "created.txt")); !os.IsNotExist(err) {
+		t.Fatal("dry_run unexpectedly created nested/created.txt")
+	}
+
+	// Real commit applies all operations and preserves file mode.
+	res, err := svc.EditFile(alias, ops, false)
+	if err != nil {
+		t.Fatalf("EditFile commit failed: %v", err)
+	}
+	if res.DryRun || len(res.Files) != 3 || res.TotalEdits != 2 {
+		t.Fatalf("unexpected commit result: %+v", res)
+	}
+	gotMain, err := os.ReadFile(filepath.Join(repoDir, "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotMain) != "package main\n\nconst v = \"new\"\nconst tag = \"b\"\n" {
+		t.Fatalf("unexpected main.go content: %q", string(gotMain))
+	}
+	st, err := os.Stat(filepath.Join(repoDir, "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected executable permission preserved on main.go, got %o", st.Mode().Perm())
+	}
+	if gotCreated, err := os.ReadFile(filepath.Join(repoDir, "nested", "created.txt")); err != nil || string(gotCreated) != "line1\nline2\n" {
+		t.Fatalf("unexpected created.txt: %q err=%v", string(gotCreated), err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "obsolete.txt")); !os.IsNotExist(err) {
+		t.Fatal("expected obsolete.txt to be deleted")
+	}
+}
+
+func TestEditFileUniquenessReplaceAllAtomicRollbackAndSecurity(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "dup.txt"), []byte("foo\nbar\nfoo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "clean.txt"), []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Ambiguous target with replace_all=false fails closed AND does not touch clean.txt.
+	_, err := svc.EditFile(alias, []EditFileOperation{
+		{
+			Path:      "clean.txt",
+			Operation: "modify",
+			Edits:     []TextEdit{{Target: "keep", Replacement: "changed"}},
+		},
+		{
+			Path:      "dup.txt",
+			Operation: "modify",
+			Edits:     []TextEdit{{Target: "foo", Replacement: "baz"}},
+		},
+	}, false)
+	if !errors.Is(err, ErrPatchContextMismatch) {
+		t.Fatalf("expected ErrPatchContextMismatch for ambiguous target, got: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "clean.txt")); string(got) != "keep\n" {
+		t.Fatalf("clean.txt was mutated despite second-file failure: %q", string(got))
+	}
+
+	// 2. replace_all=true replaces all occurrences.
+	res, err := svc.EditFile(alias, []EditFileOperation{
+		{
+			Path:      "dup.txt",
+			Operation: "modify",
+			Edits:     []TextEdit{{Target: "foo", Replacement: "baz", ReplaceAll: true}},
+		},
+	}, false)
+	if err != nil {
+		t.Fatalf("replace_all failed: %v", err)
+	}
+	if res.TotalEdits != 2 {
+		t.Fatalf("TotalEdits = %d, want 2", res.TotalEdits)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "dup.txt")); string(got) != "baz\nbar\nbaz\n" {
+		t.Fatalf("unexpected dup.txt after replace_all: %q", string(got))
+	}
+
+	// 3. Symlink escape, .git/ metadata, traversal, duplicate path, and size cap all fail closed.
+	outside := filepath.Join(root, "outside-secret.txt")
+	if err := os.WriteFile(outside, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repoDir, "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[core]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		ops  []EditFileOperation
+		want error
+	}{
+		{
+			name: "symlink_escape",
+			ops:  []EditFileOperation{{Path: "escape.txt", Operation: "modify", Edits: []TextEdit{{Target: "secret", Replacement: "pwned"}}}},
+			want: ErrPatchPolicyBlocked,
+		},
+		{
+			name: "git_metadata",
+			ops:  []EditFileOperation{{Path: ".git/config", Operation: "modify", Edits: []TextEdit{{Target: "[core]", Replacement: "[evil]"}}}},
+			want: ErrPatchPolicyBlocked,
+		},
+		{
+			name: "traversal",
+			ops:  []EditFileOperation{{Path: "../outside-secret.txt", Operation: "delete"}},
+			want: ErrPatchPolicyBlocked,
+		},
+		{
+			name: "case_insensitive_duplicate",
+			ops: []EditFileOperation{
+				{Path: "A.txt", Operation: "create", Content: "1"},
+				{Path: "a.txt", Operation: "create", Content: "2"},
+			},
+			want: ErrPatchInvalidInput,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := svc.EditFile(alias, tc.ops, false); !errors.Is(err, tc.want) {
+				t.Fatalf("%s: got err=%v, want errors.Is(_, %v)", tc.name, err, tc.want)
+			}
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
@@ -333,17 +334,9 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 	}
 
 	for hi, h := range hunks {
-		var targetIdx int
-		if h.oldCount == 0 {
-			targetIdx = h.oldStart
-		} else {
-			targetIdx = h.oldStart - 1
-		}
-		if targetIdx < origIdx {
-			return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d overlaps previous hunk (expected line >= %d, got %d)", relPath, hi+1, origIdx+1, h.oldStart)
-		}
-		if targetIdx > len(origLines) {
-			return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d starts at line %d beyond EOF (%d lines)", relPath, hi+1, h.oldStart, len(origLines))
+		targetIdx, err := resolveHunkTargetIdx(relPath, hi, h, origLines, origIdx)
+		if err != nil {
+			return nil, 0, 0, err
 		}
 
 		// Copy unchanged lines before this hunk.
@@ -403,4 +396,80 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 	}
 
 	return joinLines(out, newTrailingNL), totalAdded, totalRemoved, nil
+}
+
+func extractOldSequence(lines []diffLine) []string {
+	seq := make([]string, 0, len(lines))
+	for _, dl := range lines {
+		if dl.kind == diffContext || dl.kind == diffDelete {
+			seq = append(seq, dl.text)
+		}
+	}
+	return seq
+}
+
+func matchLinesAt(origLines []string, start int, seq []string) bool {
+	if start < 0 || start+len(seq) > len(origLines) {
+		return false
+	}
+	for i, want := range seq {
+		if origLines[start+i] != want {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveHunkTargetIdx tries the exact @@ oldStart position first, then falls back
+// to searching the remaining unpatched portion of the file for a unique exact match
+// of the hunk's old-line sequence (context + delete). Zero or >=2 matches fail closed.
+func resolveHunkTargetIdx(relPath string, hi int, h diffHunk, origLines []string, origIdx int) (int, error) {
+	oldSeq := extractOldSequence(h.lines)
+	if len(oldSeq) == 0 {
+		targetIdx := h.oldStart
+		if targetIdx < origIdx {
+			return 0, newPatchContextMismatchErrorf("%s: hunk %d overlaps previous hunk (expected line >= %d, got %d)", relPath, hi+1, origIdx+1, h.oldStart)
+		}
+		if targetIdx > len(origLines) {
+			return 0, newPatchContextMismatchErrorf("%s: hunk %d starts at line %d beyond EOF (%d lines)", relPath, hi+1, h.oldStart, len(origLines))
+		}
+		return targetIdx, nil
+	}
+
+	exactIdx := h.oldStart - 1
+	if exactIdx >= origIdx && matchLinesAt(origLines, exactIdx, oldSeq) {
+		return exactIdx, nil
+	}
+
+	//Why: Fuzzy offset relocation only accepts a strictly unique match in the
+	// remaining unpatched region [origIdx, len(origLines)-len(oldSeq)]; any
+	// ambiguity (>=2 matches) fails closed instead of guessing.
+	var matches []int
+	for pos := origIdx; pos <= len(origLines)-len(oldSeq); pos++ {
+		if matchLinesAt(origLines, pos, oldSeq) {
+			matches = append(matches, pos)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		limit := len(matches)
+		if limit > 5 {
+			limit = 5
+		}
+		lineNums := make([]string, limit)
+		for i := 0; i < limit; i++ {
+			lineNums[i] = strconv.Itoa(matches[i] + 1)
+		}
+		return 0, newPatchContextMismatchErrorf("%s: hunk %d context mismatch at line %d and fuzzy relocation is ambiguous (%d matching locations at lines %s)", relPath, hi+1, h.oldStart, len(matches), strings.Join(lineNums, ", "))
+	}
+
+	if exactIdx < origIdx {
+		return 0, newPatchContextMismatchErrorf("%s: hunk %d overlaps previous hunk (expected line >= %d, got %d)", relPath, hi+1, origIdx+1, h.oldStart)
+	}
+	if exactIdx > len(origLines) {
+		return 0, newPatchContextMismatchErrorf("%s: hunk %d starts at line %d beyond EOF (%d lines)", relPath, hi+1, h.oldStart, len(origLines))
+	}
+	return exactIdx, nil
 }

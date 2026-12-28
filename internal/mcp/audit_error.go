@@ -41,15 +41,15 @@ const (
 // CallToolResult text are NEVER parsed or substring-matched, mathematically
 // preventing both payload leakage and caller-controlled spoofing via quotes,
 // backticks, unquoted PathError paths, or subprocess/HTTP output.
-func classifyAndSummarizeAuditError(_, status string, _ sdkmcp.Result, err error) (string, string) {
+func classifyAndSummarizeAuditError(toolName, status string, _ sdkmcp.Result, err error) (string, string) {
 	var code errcode.Code
 	if err != nil {
 		code, _ = errcode.CodeOf(err)
 	}
-	return classifyAuditError(status, code, err)
+	return classifyAuditError(toolName, status, code, err)
 }
 
-func classifyAuditError(status string, code errcode.Code, err error) (string, string) {
+func classifyAuditError(toolName, status string, code errcode.Code, err error) (string, string) {
 	//Why: Restrict authz_denied to RBAC/access denials rather than OS-level file permissions
 	// (os.ErrPermission / syscall.EPERM) so chmod/EPERM failures are not misreported as RBAC denials.
 	if status == auditStatusDenied || errors.Is(err, errAccessDenied) {
@@ -67,6 +67,9 @@ func classifyAuditError(status string, code errcode.Code, err error) (string, st
 		return auditErrorInvalidInput, "invalid tool parameters"
 	}
 	if errors.Is(err, workspace.ErrPatchContextMismatch) {
+		if toolName == "edit_file" {
+			return auditErrorPatchContextMismatch, "edit_file: target text mismatch"
+		}
 		return auditErrorPatchContextMismatch, "apply_patch: hunk context mismatch"
 	}
 	if errors.Is(err, workspace.ErrPatchParse) {

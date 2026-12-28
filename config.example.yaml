@@ -180,6 +180,10 @@ workspace:
   # 环境变量覆盖: WORKSPACE_MCP_HOST_ALIASES="mygitea=gitea.example.com:3000"
   # 内置别名已包含 github/gh、gitlab/gl、bitbucket/bb、codeberg
   host_aliases: {}
+  # 文件编辑工具模式（二选一互斥注册，不允许同时暴露）：
+  # "apply_patch"（默认，Unified Diff 补丁，自动重算 hunk 行数并支持唯一上下文块偏移重定位）| "edit_file"（结构化搜索替换/新建/删除）
+  # 环境变量覆盖: WORKSPACE_MCP_EDIT_TOOL_MODE
+  edit_tool_mode: "apply_patch"
 
 preview:
   # 可选：过程产物短期签名预览链接（create_preview_link），采用可插拔 Redis/Valkey Sidecar 模式。

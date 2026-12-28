@@ -189,8 +189,25 @@ type CloudflareAccessConfig struct {
 
 // WorkspaceConfig defines the allowed workspace root, optional project allowlist,
 // and optional dot-free host aliases for URL-free clone_repo calls.
+const (
+	// EditToolModeApplyPatch registers only apply_patch (default, backward compatible).
+	EditToolModeApplyPatch = "apply_patch"
+	// EditToolModeEditFile registers only edit_file (structured search/replace + create/delete).
+	EditToolModeEditFile = "edit_file"
+)
+
+// EffectiveEditToolMode returns the canonical edit tool mode ("apply_patch" or "edit_file"),
+// defaulting empty strings to EditToolModeApplyPatch for backward compatibility.
+func EffectiveEditToolMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), EditToolModeEditFile) {
+		return EditToolModeEditFile
+	}
+	return EditToolModeApplyPatch
+}
+
 type WorkspaceConfig struct {
 	Root              string            `json:"root"`
+	EditToolMode      string            `json:"edit_tool_mode"`
 	AllowedProjects   StringAllowlist   `json:"allowed_projects,omitzero" yaml:"allowed_projects,omitempty"`
 	AllowedCloneHosts []string          `json:"allowed_clone_hosts"`
 	HostAliases       map[string]string `json:"host_aliases"`

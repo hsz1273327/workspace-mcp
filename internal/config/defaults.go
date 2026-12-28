@@ -45,6 +45,7 @@ func Default() *Config {
 			},
 		},
 		Workspace: WorkspaceConfig{
+			EditToolMode:      EditToolModeApplyPatch,
 			AllowedProjects:   UnrestrictedAllowlist(),
 			AllowedCloneHosts: []string{},
 			HostAliases:       map[string]string{},

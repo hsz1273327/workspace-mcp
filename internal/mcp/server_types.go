@@ -61,6 +61,13 @@ type ApplyPatchInput struct {
 	DryRun  bool   `json:"dry_run,omitempty" jsonschema:"If true, validate all hunks and return affected file summaries without modifying files on disk (default false)"`
 }
 
+// EditFileInput is the input schema for edit_file.
+type EditFileInput struct {
+	WorkDir string                        `json:"work_dir" jsonschema:"Target repository directory using dot-free workspace alias (e.g. ws_repo_a1b2c3) or canonical <host>/<owner>/<repo>"`
+	Files   []workspace.EditFileOperation `json:"files" jsonschema:"Ordered list of atomic file operations (modify with ordered search-and-replace edits, create with content, or delete)"`
+	DryRun  bool                          `json:"dry_run,omitempty" jsonschema:"If true, validate all operations and return affected file summaries without modifying files on disk (default false)"`
+}
+
 // ReadMediaInput is the input schema for read_media.
 type ReadMediaInput struct {
 	Path          string `json:"path,omitempty" jsonschema:"Workspace media file path (image: PNG, JPEG, WebP, GIF; audio: WAV, MP3, OGG, FLAC, M4A/MP4, AAC, WebM; max 5 MiB) using dot-free alias (e.g. ws_repo_a1b2c3/shots/frame.png) or canonical <host>/<owner>/<repo>/... (mutually exclusive with container_path)"`
