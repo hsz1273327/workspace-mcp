@@ -562,4 +562,75 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 		t.Fatalf("unexpected same_line stats: applied=%d added=%d removed=%d (want 3, 1, 1)",
 			res.TotalEdits, res.TotalAdded, res.TotalRemoved)
 	}
+
+	// 10. Multi-hunk patch with a trailing bare-empty context line before @@ plus a miscounted second hunk preserves the empty context count.
+	if err := os.WriteFile(filepath.Join(repoDir, "bare_trail.txt"), []byte("h1\n\nh2\nh3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bareTrailPatch := strings.Join([]string{
+		"diff --git a/bare_trail.txt b/bare_trail.txt",
+		"--- a/bare_trail.txt",
+		"+++ b/bare_trail.txt",
+		"@@ -1,2 +1,2 @@",
+		"-h1",
+		"+H1",
+		"",
+		"@@ -3,9 +3,9 @@",
+		" h2",
+		"-h3",
+		"+H3",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, bareTrailPatch, false); err != nil {
+		t.Fatalf("ApplyPatch failed on multi-hunk trailing bare-empty context line: %v", err)
+	}
+	gotBareTrail, err := os.ReadFile(filepath.Join(repoDir, "bare_trail.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBareTrail) != "H1\n\nh2\nH3\n" {
+		t.Fatalf("unexpected bare_trail.txt content: %q", string(gotBareTrail))
+	}
+
+	// 11. edit_file rejects cross-operation file/directory hierarchy collisions in dry_run and commit.
+	for _, tc := range []struct {
+		name string
+		ops  []EditFileOperation
+	}{
+		{
+			name: "file_then_child",
+			ops: []EditFileOperation{
+				{Path: "hier_a", Operation: "create", Content: "x"},
+				{Path: "hier_a/child.txt", Operation: "create", Content: "y"},
+			},
+		},
+		{
+			name: "child_then_file",
+			ops: []EditFileOperation{
+				{Path: "hier_b/child.txt", Operation: "create", Content: "y"},
+				{Path: "hier_b", Operation: "create", Content: "x"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := svc.EditFile(alias, tc.ops, true); !errors.Is(err, ErrPatchInvalidInput) {
+				t.Fatalf("%s dry_run: got err=%v, want ErrPatchInvalidInput", tc.name, err)
+			}
+			if _, err := svc.EditFile(alias, tc.ops, false); !errors.Is(err, ErrPatchInvalidInput) {
+				t.Fatalf("%s commit: got err=%v, want ErrPatchInvalidInput", tc.name, err)
+			}
+		})
+	}
+
+	// 12. diffContentLines honors its hard comparison budget on huge diffs without hanging.
+	oldBig := make([]byte, 0, 200000)
+	newBig := make([]byte, 0, 200000)
+	for i := 0; i < 4000; i++ {
+		oldBig = append(oldBig, fmt.Sprintf("old-%d\n", i)...)
+		newBig = append(newBig, fmt.Sprintf("new-%d\n", i)...)
+	}
+	addedBig, removedBig := diffContentLines(oldBig, newBig)
+	if addedBig != 4000 || removedBig != 4000 {
+		t.Fatalf("unexpected fallback diffContentLines result: added=%d removed=%d (want 4000, 4000)", addedBig, removedBig)
+	}
 }

@@ -223,6 +223,7 @@ func isAmbiguousPlainDiffHeader(lines []string, idx int, inGitDiff bool) bool {
 // Malformed non-diff lines stop scanning immediately so go-gitdiff still fails closed.
 func normalizeHunkHeaderCounts(patchText string) string {
 	lines := strings.Split(patchText, "\n")
+	endsWithNL := strings.HasSuffix(patchText, "\n")
 	changed := false
 	inGitDiff := false
 	for i := 0; i < len(lines); i++ {
@@ -255,8 +256,6 @@ func normalizeHunkHeaderCounts(patchText string) string {
 			}
 			if bodyLine == "" {
 				//Why: go-gitdiff treats bare empty lines inside a hunk as empty context lines,
-				// whereas trailing empty lines immediately before EOF or the next diff boundary
-				// are outside the hunk.
 				k := j + 1
 				for k < len(lines) && strings.TrimSuffix(lines[k], "\r") == "" {
 					k++
@@ -264,7 +263,23 @@ func normalizeHunkHeaderCounts(patchText string) string {
 				if isAmbiguousPlainDiffHeader(lines, k, inGitDiff) {
 					return patchText
 				}
+				if k == len(lines) {
+					//Why: Exclude only the single synthetic trailing empty element produced by
+					// strings.Split when patchText ends in "\n"; any preceding empty lines are
+					// bare-empty context lines in go-gitdiff.
+					count := k - j
+					if endsWithNL && count > 0 {
+						count--
+					}
+					oldCount += count
+					newCount += count
+					j = k
+					break
+				}
 				if isDiffStructuralBoundary(lines, k, inGitDiff) {
+					oldCount += k - j
+					newCount += k - j
+					j = k
 					break
 				}
 				//Why: Advance across the entire contiguous run of bare empty lines in one step

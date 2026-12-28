@@ -113,6 +113,7 @@ func (s *Service) EditFile(workDir string, ops []EditFileOperation, dryRun bool)
 	defer func() { _ = safeRoot.Close() }()
 
 	seenPaths := make(map[string]struct{}, len(ops))
+	parentDirs := make(map[string]struct{}, len(ops))
 	staged := make([]stagedFilePatch, 0, len(ops))
 	for _, op := range ops {
 		if strings.TrimSpace(op.Path) == "" {
@@ -127,6 +128,17 @@ func (s *Service) EditFile(workDir string, ops []EditFileOperation, dryRun bool)
 		canonKey := strings.ToLower(path.Clean(filepath.ToSlash(relPath)))
 		if _, dup := seenPaths[canonKey]; dup {
 			return nil, newPatchInvalidInputErrorf("edit_file targets %q more than once", relPath)
+		}
+		//Why: Reject cross-operation file/directory hierarchy collisions (e.g. creating "a"
+		// and "a/b" in the same batch) during staging so dry_run matches commit behavior.
+		if _, isParent := parentDirs[canonKey]; isParent {
+			return nil, newPatchInvalidInputErrorf("edit_file path conflict: %q is a parent directory of another operation", relPath)
+		}
+		for anc := path.Dir(canonKey); anc != "." && anc != "/"; anc = path.Dir(anc) {
+			if _, isFile := seenPaths[anc]; isFile {
+				return nil, newPatchInvalidInputErrorf("edit_file path conflict: %q conflicts with file %q in the same batch", relPath, anc)
+			}
+			parentDirs[anc] = struct{}{}
 		}
 		seenPaths[canonKey] = struct{}{}
 
@@ -339,14 +351,20 @@ func diffContentLines(oldBytes, newBytes []byte) (added, removed int) {
 	// the same line (or across distant lines) reports exact diff statistics instead of
 	// multiplying a per-occurrence delta; cap d at maxD to stay bounded on huge rewrites.
 	const maxD = 1024
+	const maxDiffComparisons = 200_000
 	limit := n + m
 	if limit > maxD {
 		limit = maxD
 	}
 	v := make([]int, 2*limit+1)
 	offset := limit
+	budget := maxDiffComparisons
 	for d := 0; d <= limit; d++ {
 		for k := -d; k <= d; k += 2 {
+			budget--
+			if budget < 0 {
+				return m, n
+			}
 			var x int
 			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
 				x = v[offset+k+1]
@@ -355,6 +373,10 @@ func diffContentLines(oldBytes, newBytes []byte) (added, removed int) {
 			}
 			y := x - k
 			for x < n && y < m && oldMid[x] == newMid[y] {
+				budget--
+				if budget < 0 {
+					return m, n
+				}
 				x++
 				y++
 			}
