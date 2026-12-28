@@ -111,7 +111,7 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool) bool {
 		return matchSimpleSubcommandTestArgs(cmd, args)
 	}
 
-	if classifyScriptInterpreter(cmd) == "python" {
+	if cmd == "python" || cmd == "python3" || strings.HasPrefix(cmd, "python3.") || strings.HasPrefix(cmd, "python2") {
 		return matchPythonTestArgs(args)
 	}
 	if strings.HasPrefix(cmd, "godot") {

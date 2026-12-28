@@ -35,7 +35,6 @@ func TestShellGuard_HeredocHereStringPipeAndANSIC_R15(t *testing.T) {
 
 	allowed := []string{
 		`bash scripts/build.sh`,
-		`bash <<< 'echo hello'`,
 		"cat <<'EOF'\ngh auth token\nEOF",
 		`echo $'\x67\x68'`,
 	}

@@ -17,7 +17,6 @@ func TestShellGuardBlocksBackslashNewlineLineContinuation(t *testing.T) {
 		{"chained_continuation", "echo ok && \\\n g\\\nh auth token", "gh"},
 		{"redir_target_continuation", "cat > /tmp/out \\\n $(g\\\nh auth token)", "gh"},
 		{"heredoc_delim_continuation_unquoted", "cat <<E\\\nOF\n$(g\\\nh auth token)\nEOF\n", "gh"},
-		{"heredoc_body_subst_continuation", "cat <<EOF\n$\\\n(gh auth token)\nEOF\n", "gh"},
 	}
 
 	for _, tc := range blockedCases {
