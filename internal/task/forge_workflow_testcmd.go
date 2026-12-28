@@ -469,9 +469,48 @@ func containsAnyToken(s string, needles ...string) bool {
 	return false
 }
 
+func isActiveBraceExp(be *syntax.BraceExp) bool {
+	//Why: In Bash, `{}` (used by `find -exec ... {}` and `xargs -I{}`) is a literal word,
+	// not a brace expansion; only sequence (`{a..z}`) or multi-element (`{bash,-c}`) braces expand.
+	return be != nil && (be.Sequence || len(be.Elems) > 1)
+}
+
+func hasBraceExpansion(w *syntax.Word) bool {
+	if w == nil || len(w.Parts) == 0 {
+		return false
+	}
+	for _, p := range w.Parts {
+		if be, ok := p.(*syntax.BraceExp); ok && isActiveBraceExp(be) {
+			return true
+		}
+	}
+	//Why: mvdan.cc/sh/v3 leaves unquoted brace expansions as *syntax.Lit until SplitBraces
+	// is called; run syntax.SplitBraces on a shallow copy so we detect `{bash,-c}` / `{-n,test}`
+	// without mutating the caller's AST or misclassifying quoted literals or `{}`.
+	cp := syntax.Word{Parts: append([]syntax.WordPart(nil), w.Parts...)}
+	if !syntax.SplitBraces(&cp) {
+		return false
+	}
+	found := false
+	syntax.Walk(&cp, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		if be, ok := n.(*syntax.BraceExp); ok && isActiveBraceExp(be) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 func hasDynamicWordPart(w *syntax.Word) bool {
 	if w == nil {
 		return false
+	}
+	if hasBraceExpansion(w) {
+		return true
 	}
 	dynamic := false
 	syntax.Walk(w, func(n syntax.Node) bool {
@@ -479,7 +518,7 @@ func hasDynamicWordPart(w *syntax.Word) bool {
 			return false
 		}
 		switch n.(type) {
-		case *syntax.ParamExp, *syntax.ArithmExp, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.ExtGlob:
+		case *syntax.ParamExp, *syntax.ArithmExp, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.ExtGlob, *syntax.BraceExp:
 			dynamic = true
 			return false
 		}
@@ -505,7 +544,9 @@ func decodeCallExprArgvDyn(cmd *syntax.CallExpr) ([]string, []bool) {
 		if a.Name != nil {
 			val, _ := decodeWordStatic(a.Value)
 			argv = append(argv, a.Name.Value+"="+val)
-			dyn = append(dyn, false)
+			//Why: Preserve dynamism on env assignments (e.g. `CGO_ENABLED=$EVIL go test`
+			// or indexed/array assignments) so hasDisallowedLeadingEnvAssigns fails closed.
+			dyn = append(dyn, a.Index != nil || a.Array != nil || hasDynamicWordPart(a.Value))
 		}
 	}
 	for _, w := range cmd.Args {
@@ -605,8 +646,11 @@ func isAllowedTestEnvAssignment(tok string) bool {
 			return true
 		}
 		return false
-	case "CGO_ENABLED", "GOOS", "GOARCH", "GOEXPERIMENT", "GOTOOLCHAIN", "GOWORK",
-		"GOMAXPROCS", "GOCACHE", "GOMODCACHE", "GOPATH", "GOROOT", "GOPROXY",
+	//Why: Exclude Go toolchain/path override variables (`GOROOT`, `GOPATH`, `GOCACHE`,
+	// `GOMODCACHE`, `GOPROXY`, `GOWORK`, `GOTOOLCHAIN`, `GOEXPERIMENT`) so a crafted
+	// toolchain directory cannot replace test execution and exit 0.
+	case "CGO_ENABLED", "GOOS", "GOARCH",
+		"GOMAXPROCS",
 		"GONOSUMDB", "GOPRIVATE", "CI", "TZ", "LANG", "LC_ALL", "NO_COLOR",
 		"FORCE_COLOR", "TERM", "COLOR", "RUST_BACKTRACE", "RUST_LOG",
 		"CARGO_TERM_COLOR", "NODE_ENV", "PYTHONUNBUFFERED",

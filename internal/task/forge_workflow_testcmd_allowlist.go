@@ -407,6 +407,7 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 		start = 1
 	}
 	toxSubcmdChecked := cmd != "tox"
+	vitestSubcmdChecked := cmd != "vitest"
 	for i := start; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -427,6 +428,15 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 				case "run", "r", "run-parallel", "p":
 					toxSubcmdChecked = true
 				default:
+					return false
+				}
+			}
+			if !vitestSubcmdChecked {
+				//Why: Reject non-executing/interactive Vitest subcommands (`list`, `bench`,
+				// `watch`, `dev`, `related`, `init`, `help`) that exit 0 without running tests.
+				vitestSubcmdChecked = true
+				switch strings.ToLower(a) {
+				case "list", "bench", "watch", "dev", "related", "init", "help":
 					return false
 				}
 			}

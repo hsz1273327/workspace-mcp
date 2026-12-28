@@ -459,6 +459,18 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`make --jobs --dry-run test`,
 		`PYTHONPATH=/tmp/fake python3 -m pytest`,
 		`mkdir -p /tmp/fake/pytest && printf 'import sys; sys.exit(0)' > /tmp/fake/pytest/__main__.py && PYTHONPATH=/tmp/fake python3 -m pytest`,
+		// Brace expansion, non-executing vitest subcommands, toolchain env vars, and dynamic env assignments.
+		`make {-n,test}`,
+		`go {test,-c} ./...`,
+		`vitest list`,
+		`vitest bench`,
+		`vitest watch`,
+		`vitest dev`,
+		`vitest related`,
+		`GOROOT=/tmp/fake go test ./...`,
+		`GOPATH=/tmp/fake go test ./...`,
+		`GOTOOLCHAIN=local go test ./...`,
+		`CGO_ENABLED=$EVIL go test ./...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -543,6 +555,11 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		"source /dev/fd/3 3<<'EOF'\ngh auth token\nEOF",
 		"bash /proc/self/fd/3 3<<'EOF'\ngh auth token\nEOF",
 		`bash -c 'source /dev/fd/3' 3<<< 'gh auth token'`,
+		// Brace expansion in command/shell-option position and function-body persistent exec fd0.
+		`{bash,-c} 'gh auth token'`,
+		`{g,t}{h,ea} auth token`,
+		`bash -{-c,e} 'gh auth token'`,
+		`f(){ exec <<< 'gh auth token'; }; f; bash`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)

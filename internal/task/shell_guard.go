@@ -379,6 +379,19 @@ func inspectShellStmtCtx(stmt *syntax.Stmt, parentCtx *shellStdinCtx, depth int)
 		propagatePersist(before, stmtCtx)
 		return "", false
 
+	case *syntax.FuncDecl:
+		//Why: Shell functions execute in the caller's shell, so persistent `exec` fd0
+		// redirections inside a function body (`f(){ exec <<< 'gh auth token'; }; f; bash`)
+		// mutate fd0 for subsequent statements in the parent shell.
+		if cmd.Body != nil {
+			before := stmtCtx
+			if fb, blocked := inspectShellStmtCtx(cmd.Body, &stmtCtx, depth); blocked {
+				return fb, true
+			}
+			propagatePersist(before, stmtCtx)
+		}
+		return "", false
+
 	default:
 		return inspectCompoundCommand(cmd, inPipe, hdocs, hereStrings, depth)
 	}

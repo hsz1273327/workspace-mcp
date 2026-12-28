@@ -32,8 +32,15 @@ func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.
 		if blocked {
 			return fb, true
 		}
-		hasDyn := hasDynamicWordPart(w)
+		hasBrace := hasBraceExpansion(w)
+		hasDyn := hasBrace || hasDynamicWordPart(w)
 		if st.expectCmd {
+			if hasBrace {
+				//Why: Fail closed on unquoted brace expansion in command/wrapper position
+				// (e.g. `{bash,-c} 'gh auth token'` or `{g,t}{h,ea} auth token`) because
+				// Bash expands braces into multiple argv tokens before command lookup.
+				return "brace-expansion", true
+			}
 			//Why: Do not skip empty decoded words while wrapper option state expects an
 			// argument (e.g. `sudo -p '' gh auth token` or `env -u '' gh auth status`);
 			// otherwise the following command token is swallowed as the option value.
@@ -44,6 +51,9 @@ func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.
 				return fb, true
 			}
 			continue
+		}
+		if hasBrace && (st.shellInterp || st.inEval || st.inSource || st.inEnvSplit || st.execScan.inFindExec) {
+			return "brace-expansion", true
 		}
 		if tok == "" && !hasSubst && !hasDyn && !st.skipNextShellOptArg && !st.shellCmdFlag && !st.inEval && !st.inEnvSplit && !st.execScan.inFindExec {
 			continue
