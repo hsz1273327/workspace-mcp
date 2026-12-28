@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -20,6 +21,10 @@ const (
 	MaxPatchFiles = 50
 	// MaxPatchFileBytes is the maximum allowed size (before or after patching) of any single file (5 MiB).
 	MaxPatchFileBytes = 5 * 1024 * 1024
+	// MaxPatchHunksPerFile bounds hunks per file to prevent CPU amplification on adversarial patches.
+	MaxPatchHunksPerFile = 200
+	// MaxPatchTotalHunks bounds aggregate hunks across all files in a single patch.
+	MaxPatchTotalHunks = 500
 )
 
 // ApplyPatchFileSummary describes the per-file outcome of apply_patch.
@@ -333,8 +338,9 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 		newTrailingNL = true
 	}
 
+	var lineIndex map[string][]int
 	for hi, h := range hunks {
-		targetIdx, err := resolveHunkTargetIdx(relPath, hi, h, origLines, origIdx)
+		targetIdx, err := resolveHunkTargetIdx(relPath, hi, h, origLines, origIdx, &lineIndex)
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -422,10 +428,18 @@ func matchLinesAt(origLines []string, start int, seq []string) bool {
 	return true
 }
 
+func buildLineIndex(origLines []string) map[string][]int {
+	idx := make(map[string][]int, len(origLines))
+	for i, line := range origLines {
+		idx[line] = append(idx[line], i)
+	}
+	return idx
+}
+
 // resolveHunkTargetIdx tries the exact @@ oldStart position first, then falls back
 // to searching the remaining unpatched portion of the file for a unique exact match
 // of the hunk's old-line sequence (context + delete). Zero or >=2 matches fail closed.
-func resolveHunkTargetIdx(relPath string, hi int, h diffHunk, origLines []string, origIdx int) (int, error) {
+func resolveHunkTargetIdx(relPath string, hi int, h diffHunk, origLines []string, origIdx int, lineIndex *map[string][]int) (int, error) {
 	oldSeq := extractOldSequence(h.lines)
 	if len(oldSeq) == 0 {
 		targetIdx := h.oldStart
@@ -443,25 +457,45 @@ func resolveHunkTargetIdx(relPath string, hi int, h diffHunk, origLines []string
 		return exactIdx, nil
 	}
 
-	//Why: Fuzzy offset relocation only accepts a strictly unique match in the
-	// remaining unpatched region [origIdx, len(origLines)-len(oldSeq)]; any
-	// ambiguity (>=2 matches) fails closed instead of guessing.
+	//Why: Build a lazy per-file line index once on the first fuzzy miss and anchor on
+	// the rarest line in oldSeq (binary-searching from origIdx, stopping at 5 ambiguous
+	// hits) so relocation stays linear instead of O(hunks * fileLines * len(oldSeq)).
+	if *lineIndex == nil {
+		*lineIndex = buildLineIndex(origLines)
+	}
+	anchorOffset := 0
+	candidates := (*lineIndex)[oldSeq[0]]
+	for i := 1; i < len(oldSeq); i++ {
+		if c := (*lineIndex)[oldSeq[i]]; len(c) < len(candidates) {
+			candidates = c
+			anchorOffset = i
+			if len(candidates) == 0 {
+				break
+			}
+		}
+	}
+	maxPos := len(origLines) - len(oldSeq)
+	startIdx := sort.SearchInts(candidates, origIdx+anchorOffset)
+	const maxAmbiguousMatches = 5
 	var matches []int
-	for pos := origIdx; pos <= len(origLines)-len(oldSeq); pos++ {
+	for _, candLine := range candidates[startIdx:] {
+		pos := candLine - anchorOffset
+		if pos > maxPos {
+			break
+		}
 		if matchLinesAt(origLines, pos, oldSeq) {
 			matches = append(matches, pos)
+			if len(matches) >= maxAmbiguousMatches {
+				break
+			}
 		}
 	}
 	if len(matches) == 1 {
 		return matches[0], nil
 	}
 	if len(matches) > 1 {
-		limit := len(matches)
-		if limit > 5 {
-			limit = 5
-		}
-		lineNums := make([]string, limit)
-		for i := 0; i < limit; i++ {
+		lineNums := make([]string, len(matches))
+		for i := range matches {
 			lineNums[i] = strconv.Itoa(matches[i] + 1)
 		}
 		return 0, newPatchContextMismatchErrorf("%s: hunk %d context mismatch at line %d and fuzzy relocation is ambiguous (%d matching locations at lines %s)", relPath, hi+1, h.oldStart, len(matches), strings.Join(lineNums, ", "))

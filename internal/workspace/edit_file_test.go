@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -389,5 +390,49 @@ func TestEditFileEdgeCasesBudgetsAndLineStats(t *testing.T) {
 		{Path: "existing.txt", Operation: "modify", Edits: tooManyEdits},
 	}, true); !errors.Is(err, ErrPatchInvalidInput) {
 		t.Fatalf("expected per-file edit count rejection, got: %v", err)
+	}
+}
+
+func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
+	svc, repoDir, alias := setupPatchTestRepo(t, []string{"github.com/org/demo"})
+
+	// 1. normalizeHunkHeaderCounts must stay O(n) on long runs of bare empty lines.
+	const emptyRun = 50000
+	var sb strings.Builder
+	sb.WriteString("diff --git a/empty.txt b/empty.txt\n--- a/empty.txt\n+++ b/empty.txt\n@@ -1,1 +1,1 @@\n")
+	sb.WriteString(strings.Repeat("\n", emptyRun))
+	sb.WriteString(" tail\n")
+	normalized := normalizeHunkHeaderCounts(sb.String())
+	wantHeader := fmt.Sprintf("@@ -1,%d +1,%d @@", emptyRun+1, emptyRun+1)
+	if !strings.Contains(normalized, wantHeader) {
+		t.Fatalf("expected recalculated header %q in normalized output", wantHeader)
+	}
+
+	// 2. MaxPatchHunksPerFile rejects patches with excessive hunk counts fail-closed.
+	var hunkSB strings.Builder
+	hunkSB.WriteString("diff --git a/many.txt b/many.txt\n--- a/many.txt\n+++ b/many.txt\n")
+	for i := 0; i < MaxPatchHunksPerFile+1; i++ {
+		fmt.Fprintf(&hunkSB, "@@ -%d,1 +%d,1 @@\n-a\n+b\n", i+1, i+1)
+	}
+	if _, err := svc.ApplyPatch(alias, hunkSB.String(), true); !errors.Is(err, ErrPatchInvalidInput) {
+		t.Fatalf("expected MaxPatchHunksPerFile rejection, got: %v", err)
+	}
+
+	// 3. edit_file replace_all projected-size guard prevents memory amplification past MaxPatchFileBytes.
+	if err := os.WriteFile(filepath.Join(repoDir, "amp.txt"), []byte(strings.Repeat("a", 40000)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.EditFile(alias, []EditFileOperation{
+		{
+			Path:      "amp.txt",
+			Operation: "modify",
+			Edits: []TextEdit{{
+				Target:      "a",
+				Replacement: strings.Repeat("b", 200),
+				ReplaceAll:  true,
+			}},
+		},
+	}, true); !errors.Is(err, ErrPatchInvalidInput) {
+		t.Fatalf("expected replace_all file-size amplification rejection, got: %v", err)
 	}
 }

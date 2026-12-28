@@ -28,6 +28,7 @@ func parseUnifiedDiff(patchText string) ([]filePatch, error) {
 	}
 
 	files := make([]filePatch, 0, len(parsedFiles))
+	totalHunks := 0
 	for _, f := range parsedFiles {
 		if f.IsBinary {
 			return nil, newPatchParseError("binary patches are not supported")
@@ -38,6 +39,13 @@ func parseUnifiedDiff(patchText string) ([]filePatch, error) {
 		op, relPath, err := classifyGitDiffFile(f)
 		if err != nil {
 			return nil, err
+		}
+		if len(f.TextFragments) > MaxPatchHunksPerFile {
+			return nil, newPatchInvalidInputErrorf("patch for %q contains %d hunks, exceeding maximum of %d hunks per file", relPath, len(f.TextFragments), MaxPatchHunksPerFile)
+		}
+		totalHunks += len(f.TextFragments)
+		if totalHunks > MaxPatchTotalHunks {
+			return nil, newPatchInvalidInputErrorf("patch contains more than maximum %d total hunks", MaxPatchTotalHunks)
 		}
 		hunks, err := convertGitDiffFragments(f, relPath, op)
 		if err != nil {
@@ -230,8 +238,11 @@ func normalizeHunkHeaderCounts(patchText string) string {
 				if isDiffStructuralBoundary(lines, k) {
 					break
 				}
-				oldCount++
-				newCount++
+				//Why: Advance across the entire contiguous run of bare empty lines in one step
+				// so long runs of "\n" stay O(n) rather than rescanning O(R^2).
+				oldCount += k - j
+				newCount += k - j
+				j = k - 1
 				continue
 			}
 			switch bodyLine[0] {
