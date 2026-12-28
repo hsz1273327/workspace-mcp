@@ -136,6 +136,11 @@ func allowedStandaloneRunnerFlag(cmd, flag string) (takesArg, ok bool) {
 func checkForwardedRunnerArgs(args []string) bool {
 	for _, a := range args {
 		if !strings.HasPrefix(a, "-") {
+			//Why: Constrain forwarded positional operands to safe relative subpaths
+			// so `pytest -- /tmp/fake_test.py` cannot execute tests outside the repo.
+			if !isSafeRelativeSubpath(a) {
+				return false
+			}
 			continue
 		}
 		if _, ok := allowedStandaloneRunnerFlag("", a); !ok {

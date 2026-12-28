@@ -92,7 +92,10 @@ func matchNodePkgMgrArgs(args []string) bool {
 		if i >= len(args) || strings.HasPrefix(args[i], "-") {
 			return false
 		}
-		if !containsAnyToken(args[i], "test", "check", "lint", "typecheck", "verify") {
+		//Why: Tokenize script names on delimiter boundaries and reject lifecycle/fix/
+		// compile tokens so `npm run pretest`, `test-compile`, `lint:fix`, and `contest`
+		// cannot forge `[test]` evidence.
+		if !isAllowedMakeTarget(args[i]) {
 			return false
 		}
 		i++
@@ -105,6 +108,9 @@ func matchNodePkgMgrArgs(args []string) bool {
 			return checkForwardedRunnerArgs(args[i+1:])
 		}
 		if !strings.HasPrefix(a, "-") {
+			if !isSafeRelativeSubpath(a) {
+				return false
+			}
 			continue
 		}
 		if !allowedNodePkgMgrFlag(a) {
@@ -312,6 +318,9 @@ func matchSimpleSubcommandTestArgs(cmd string, args []string) bool {
 	for i := 1; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") {
+			if !isSafeRelativeSubpath(a) {
+				return false
+			}
 			continue
 		}
 		name, hasEq := splitFlagName(a)
@@ -400,6 +409,9 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 					return false
 				}
 			}
+			if !isSafeRelativeSubpath(a) {
+				return false
+			}
 			continue
 		}
 		takesArg, ok := allowedStandaloneRunnerFlag(cmd, a)
@@ -421,6 +433,9 @@ func matchGodotTestArgs(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") {
+			if !isSafeRelativeSubpath(a) {
+				return false
+			}
 			continue
 		}
 		name, hasEq := splitFlagName(a)
@@ -493,9 +508,9 @@ func isAllowedMakeTarget(target string) bool {
 	matched := false
 	for _, p := range parts {
 		switch p {
-		case "compile", "build", "clean", "deps", "gen", "generate", "fmt", "format":
+		case "compile", "build", "clean", "deps", "gen", "generate", "fmt", "format", "fix", "watch", "pre", "post":
 			return false
-		case "test", "tests", "check", "lint", "verify":
+		case "test", "tests", "check", "lint", "typecheck", "verify":
 			matched = true
 		}
 	}

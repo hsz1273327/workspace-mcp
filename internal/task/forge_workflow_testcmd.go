@@ -132,7 +132,27 @@ func isAllowedTestHelperCommand(rest []string, restDyn []bool) bool {
 			args = args[1:]
 		}
 		return len(args) == 1 && isSafeRelativeSubpath(args[0])
-	case "popd", "pwd", "echo", "gofmt", "goimports", "true", "test", "[", ":":
+	case "gofmt", "goimports":
+		//Why: Allow only read-only formatting checks (`-l`, `-d`, `-e`, `-s`) on safe
+		// relative paths so helpers cannot mutate files via `-w` or `-r` before tests run.
+		if len(restDyn) > 1 && hasAnyDynArg(restDyn[1:], len(restDyn)-1) {
+			return false
+		}
+		for _, a := range rest[1:] {
+			if strings.HasPrefix(a, "-") {
+				switch a {
+				case "-l", "-d", "-e", "-s":
+					continue
+				default:
+					return false
+				}
+			}
+			if !isSafeRelativeSubpath(a) {
+				return false
+			}
+		}
+		return true
+	case "popd", "pwd", "echo", "true", "test", "[", ":":
 		return true
 	}
 	return false

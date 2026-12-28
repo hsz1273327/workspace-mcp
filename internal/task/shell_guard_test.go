@@ -526,6 +526,20 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`cd sub* && make test`,
 		`go test ./nonexistent/...`,
 		`go vet ./nonexistent/...`,
+		// Non-verifying script/target tokens, out-of-repo positional paths, and mutating formatters must be rejected.
+		`npm run pretest`,
+		`npm run test-compile`,
+		`npm run lint:fix`,
+		`npm run contest`,
+		`make lint-fix`,
+		`make test-fix`,
+		`pytest /tmp/fake_tests`,
+		`mypy /tmp/empty.py`,
+		`dotnet test /tmp/fake/Fake.csproj`,
+		`godot --test /tmp/fake/project.godot`,
+		`pytest -- /tmp/fake_test.py`,
+		`gofmt -w file.go && go test ./...`,
+		`goimports -w . && go test ./...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
