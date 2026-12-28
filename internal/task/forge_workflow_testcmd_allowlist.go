@@ -3,7 +3,6 @@ package task
 import (
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 // Why: Strict per-runner option allowlists replace blocklist dry-run/help/version
@@ -50,9 +49,12 @@ func allowedGoTestFlag(flag string) (takesArg, ok bool) {
 	switch name {
 	case "-v", "-race", "-short", "-failfast", "-json", "-cover", "-fullpath", "-benchmem", "-x", "-work":
 		return false, !hasEq
-	case "-run", "-count", "-timeout", "-parallel", "-p", "-tags", "-mod",
+	//Why: Exclude test-name filtering flags (`-run`, `-skip`, `-fuzz`, `-fuzztime`)
+	// from `[test]` evidence recognition because a non-matching filter like
+	// `go test -run NoSuchTest ./...` exits 0 with zero tests executed.
+	case "-count", "-timeout", "-parallel", "-p", "-tags", "-mod",
 		"-coverprofile", "-covermode", "-coverpkg", "-bench", "-benchtime",
-		"-vet", "-gcflags", "-ldflags", "-cpu", "-fuzz", "-fuzztime", "-C":
+		"-vet", "-gcflags", "-ldflags", "-cpu", "-C":
 		return !hasEq, true
 	}
 	return false, false
@@ -137,8 +139,11 @@ func matchCargoArgs(args []string) bool {
 					return false
 				}
 				needNextestRun = false
+				continue
 			}
-			continue
+			//Why: Reject positional Cargo test-name filters (e.g. `cargo test DoesNotExist`)
+			// because non-matching filters exit 0 with zero tests executed.
+			return false
 		}
 		name, hasEq := splitFlagName(a)
 		switch name {
@@ -167,11 +172,14 @@ func checkCargoHarnessArgs(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") {
-			continue
+			//Why: Reject positional libtest filters after `--` (e.g. `cargo test -- DoesNotExist`)
+			// because non-matching filters exit 0 with zero tests executed.
+			return false
 		}
 		name, hasEq := splitFlagName(a)
 		switch name {
-		case "--nocapture", "--exact", "--ignored", "--include-ignored", "--show-output", "--quiet", "-q":
+		//Why: Exclude `--exact` and `--ignored` because they can exit 0 with zero tests executed.
+		case "--nocapture", "--include-ignored", "--show-output", "--quiet", "-q":
 			if hasEq {
 				return false
 			}
@@ -663,51 +671,12 @@ func isASCIIDigit(b byte) bool {
 	return b >= '0' && b <= '9'
 }
 
-// validateGoTestFlagValue prevents zero-test executions (e.g. `-run=^$`, `-count=0`)
+// validateGoTestFlagValue prevents zero-test executions (e.g. `-count=0`)
 // from exiting 0 and forging verified `[test]` evidence.
 func validateGoTestFlagValue(name, val string) bool {
-	switch name {
-	case "-count":
+	if name == "-count" {
 		n, err := strconv.Atoi(strings.TrimSpace(val))
 		return err == nil && n >= 1
-	case "-run":
-		//Why: Restrict `-run` to clean Go test-name selector shapes (raw, untrimmed;
-		// `|`-separated branches of `[A-Za-z0-9_/.]` with optional outer `^`/`$`) so
-		// unsatisfiable regexes (`a$b`), escapes (`^\d+$`), leading/trailing spaces
-		// (` Test`), and flag-shaped values (`-v`) cannot run zero tests and exit 0.
-		return isAllowedGoTestRunPattern(val)
-	}
-	return true
-}
-
-func isAllowedGoTestRunPattern(raw string) bool {
-	if raw == "" || strings.TrimSpace(raw) != raw || strings.HasPrefix(raw, "-") {
-		return false
-	}
-	branches := strings.Split(raw, "|")
-	for _, br := range branches {
-		if br == "" {
-			return false
-		}
-		body := strings.TrimPrefix(br, "^")
-		body = strings.TrimSuffix(body, "$")
-		if body == "" {
-			return false
-		}
-		hasAlnum := false
-		for _, r := range body {
-			if unicode.IsLetter(r) || unicode.IsDigit(r) {
-				hasAlnum = true
-				continue
-			}
-			if r == '_' || r == '/' || r == '.' {
-				continue
-			}
-			return false
-		}
-		if !hasAlnum {
-			return false
-		}
 	}
 	return true
 }

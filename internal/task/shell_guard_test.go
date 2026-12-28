@@ -431,6 +431,14 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`tox -p run -- list`,
 		`tox -p2 list`,
 		`tox -pfoo -e py311`,
+		// Zero-test Cargo/Go test-name filters must be rejected for [test] evidence.
+		`cargo test DoesNotExist`,
+		`cargo nextest run DoesNotExist`,
+		`cargo test -- DoesNotExist`,
+		`cargo test -- --exact DoesNotExist`,
+		`cargo test -- --ignored`,
+		`go test -run NoSuchTest ./...`,
+		`go test -fuzz=NoSuchTarget ./...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -485,6 +493,21 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		"(exec <<'EOF'\ngh auth token\nEOF\nbash)",
 		"(exec <<< 'gh auth token'; sh)",
 		`eval "exec <<< 'gh auth token'"; bash`,
+		// Shell fd0 alias script operands, dynamic -c/eval/env-S payloads, wrapped exec, and extended fd0 paths.
+		`bash /dev/stdin <<< 'gh auth token'`,
+		`bash -c 'bash /dev/stdin' <<< 'gh auth token'`,
+		"sh /dev/fd/0 <<'EOF'\ngh auth token\nEOF",
+		`X='gh auth token'; bash -c "$X"`,
+		`X='gh auth token'; eval "$X"`,
+		`X='bash -c "gh auth token"'; env -S "$X"`,
+		`X='gh auth token'; env -S 'bash -c' "$X"`,
+		`S=/dev/stdin; bash "$S" <<< 'gh auth token'`,
+		"command exec <<< 'gh auth token'\nbash",
+		"builtin exec <<'EOF'\ngh auth token\nEOF\nsh",
+		"command -p -- exec <<< 'gh auth token'\nbash",
+		`source /proc/self/task/123/fd/0 <<< 'gh auth token'`,
+		`source dev/stdin <<< 'gh auth token'`,
+		`source ./dev/fd/0 <<< 'gh auth token'`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)

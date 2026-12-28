@@ -94,7 +94,8 @@ func inspectShellStmtsCtx(stmts []*syntax.Stmt, ctx *shellStdinCtx, depth int) (
 }
 
 // isPersistentExecStdinRedir detects any no-command `exec` (including quoted `"exec"`,
-// `exec --`, `exec -c`, `exec -a name`) that redirects fd0 persistently for the shell.
+// `command exec`, `builtin exec`, `exec --`, `exec -c`, `exec -a name`) that redirects
+// fd0 persistently for the shell.
 func isPersistentExecStdinRedir(stmt *syntax.Stmt, stdin shellStdinCtx, depth int) (bool, string, bool) {
 	if stmt == nil || len(stmt.Redirs) == 0 {
 		return false, "", false
@@ -103,31 +104,73 @@ func isPersistentExecStdinRedir(stmt *syntax.Stmt, stdin shellStdinCtx, depth in
 	if !ok || len(call.Args) == 0 {
 		return false, "", false
 	}
-	cmdTok, _, fb, blk := evalWordAndScanSubstsCtx(call.Args[0], stdin, depth)
-	if blk {
-		return false, fb, true
-	}
-	if strings.ToLower(path.Base(cmdTok)) != "exec" {
-		return false, "", false
-	}
-	for i := 1; i < len(call.Args); i++ {
-		tok, _, fb, blk := evalWordAndScanSubstsCtx(call.Args[i], stdin, depth)
+	idx := 0
+	for idx < len(call.Args) {
+		cmdTok, _, fb, blk := evalWordAndScanSubstsCtx(call.Args[idx], stdin, depth)
 		if blk {
 			return false, fb, true
 		}
-		if tok == "--" {
-			return i+1 >= len(call.Args), "", false
-		}
-		if tok == "-a" {
-			i++
+		base := strings.ToLower(path.Base(cmdTok))
+		if base == "command" {
+			//Why: Unwrap `command [-p] [--] exec ...` while ignoring `command -v/-V`
+			// which only inspect command resolution without executing `exec`.
+			idx++
+			for idx < len(call.Args) {
+				opt, _, fb, blk := evalWordAndScanSubstsCtx(call.Args[idx], stdin, depth)
+				if blk {
+					return false, fb, true
+				}
+				if opt == "--" {
+					idx++
+					break
+				}
+				if strings.HasPrefix(opt, "-") && len(opt) > 1 {
+					if strings.ContainsAny(opt[1:], "vV") {
+						return false, "", false
+					}
+					idx++
+					continue
+				}
+				break
+			}
 			continue
 		}
-		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+		if base == "builtin" {
+			idx++
+			if idx < len(call.Args) {
+				opt, _, fb, blk := evalWordAndScanSubstsCtx(call.Args[idx], stdin, depth)
+				if blk {
+					return false, fb, true
+				}
+				if opt == "--" {
+					idx++
+				}
+			}
 			continue
 		}
-		return false, "", false
+		if base != "exec" {
+			return false, "", false
+		}
+		for i := idx + 1; i < len(call.Args); i++ {
+			tok, _, fb, blk := evalWordAndScanSubstsCtx(call.Args[i], stdin, depth)
+			if blk {
+				return false, fb, true
+			}
+			if tok == "--" {
+				return i+1 >= len(call.Args), "", false
+			}
+			if tok == "-a" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+				continue
+			}
+			return false, "", false
+		}
+		return true, "", false
 	}
-	return true, "", false
+	return false, "", false
 }
 
 func hasFileStdinRedir(redirs []*syntax.Redirect) bool {
@@ -366,355 +409,4 @@ func inspectCompoundCommand(cmd syntax.Command, inPipe bool, hdocs []*syntax.Wor
 		return true
 	})
 	return found, blocked
-}
-
-func inspectCallExpr(call *syntax.CallExpr, inPipe bool, pendingHdocs []*syntax.Word, pendingHereStrings []string, parentCtx *shellStdinCtx, depth int) (string, bool) {
-	stdin := shellStdinCtx{inPipe: inPipe, hdocs: pendingHdocs, hereStrings: pendingHereStrings}
-	for _, a := range call.Assigns {
-		//Why: Walk the entire assignment AST (including a.Index, a.Value, and array element
-		// indices/values) so nested command substitutions like arr[$(gh auth token)]=1 are
-		// always inspected.
-		if _, fb, blocked := scanNodeSubstsCtx(a, stdin, depth); blocked {
-			return fb, true
-		}
-	}
-
-	st := &callGuardState{
-		parentCtx:          parentCtx,
-		depth:              depth,
-		expectCmd:          true,
-		inPipe:             inPipe,
-		pendingHdocs:       pendingHdocs,
-		pendingHereStrings: pendingHereStrings,
-		execScan:           executorScanState{stdin: stdin},
-	}
-	for _, w := range call.Args {
-		tok, hasSubst, fb, blocked := evalWordAndScanSubstsCtx(w, stdin, depth)
-		if blocked {
-			return fb, true
-		}
-		if st.expectCmd {
-			//Why: Do not skip empty decoded words while wrapper option state expects an
-			// argument (e.g. `sudo -p '' gh auth token` or `env -u '' gh auth status`);
-			// otherwise the following command token is swallowed as the option value.
-			if tok == "" && !hasSubst && !st.skipNextWrapperArg && !st.nextIsEnvSplitStr && st.skipPositionalArgs == 0 {
-				continue
-			}
-			if fb, blk := st.handleCommandWord(tok, hasSubst); blk {
-				return fb, true
-			}
-			continue
-		}
-		if tok == "" && !hasSubst && !st.skipNextShellOptArg && !st.shellCmdFlag && !st.inEval && !st.inEnvSplit && !st.execScan.inFindExec {
-			continue
-		}
-		if fb, blk := st.handleArgWord(tok, hasSubst, hasDynamicWordPart(w)); blk {
-			return fb, true
-		}
-	}
-	return st.flushPending()
-}
-
-type callGuardState struct {
-	depth               int
-	expectCmd           bool
-	wrapperCmd          string
-	skipNextWrapperArg  bool
-	nextIsEnvSplitStr   bool
-	skipPositionalArgs  int
-	shellInterp         bool
-	shellReadsStdin     bool
-	shellForceStdin     bool
-	shellFlagsDone      bool
-	skipNextShellOptArg bool
-	shellCmdFlag        bool
-	inEval              bool
-	evalArgs            []string
-	inSource            bool
-	sourceConsumedArg   bool
-	inEnvSplit          bool
-	envSplitStr         string
-	envSplitTail        []string
-	pendingHdocs        []*syntax.Word
-	pendingHereStrings  []string
-	inPipe              bool
-	parentCtx           *shellStdinCtx
-	execScan            executorScanState
-}
-
-func (s *callGuardState) stdinCtx() shellStdinCtx {
-	return shellStdinCtx{inPipe: s.inPipe, hdocs: s.pendingHdocs, hereStrings: s.pendingHereStrings}
-}
-
-func (s *callGuardState) flushPending() (string, bool) {
-	if s.inEnvSplit {
-		//Why: Reconstruct the full command produced by `env -S` / `--split-string` by
-		// appending all remaining argv tokens (shell-quoted) so splits like
-		// `env -S 'bash -c' 'gh auth token'` are inspected as one invocation.
-		var b strings.Builder
-		b.WriteString(s.envSplitStr)
-		for _, arg := range s.envSplitTail {
-			q, err := syntax.Quote(arg, syntax.LangBash)
-			if err != nil {
-				return "parse-error", true
-			}
-			b.WriteByte(' ')
-			b.WriteString(q)
-		}
-		s.inEnvSplit = false
-		s.envSplitStr = ""
-		s.envSplitTail = nil
-		if fb, blocked := detectForbiddenShellCLIDepthCtx(b.String(), s.stdinCtx(), s.depth+1); blocked {
-			return fb, true
-		}
-	}
-	if s.inEval {
-		joined := strings.Join(s.evalArgs, " ")
-		s.inEval = false
-		s.evalArgs = nil
-		if strings.TrimSpace(joined) != "" {
-			//Why: `eval` executes in the current shell, so persistent `exec` fd0
-			// redirections inside the eval payload must propagate back to parentCtx.
-			before := s.stdinCtx()
-			evalCtx := before
-			if fb, blocked := detectForbiddenShellCLIDepthCtxMut(joined, &evalCtx, s.depth+1); blocked {
-				return fb, true
-			}
-			if s.parentCtx != nil {
-				if evalCtx.inPipe && !before.inPipe {
-					s.parentCtx.inPipe = true
-				}
-				if len(evalCtx.hdocs) > len(before.hdocs) {
-					s.parentCtx.hdocs = append(append([]*syntax.Word(nil), s.parentCtx.hdocs...), evalCtx.hdocs[len(before.hdocs):]...)
-				}
-				if len(evalCtx.hereStrings) > len(before.hereStrings) {
-					s.parentCtx.hereStrings = append(append([]string(nil), s.parentCtx.hereStrings...), evalCtx.hereStrings[len(before.hereStrings):]...)
-				}
-			}
-		}
-	}
-	if s.shellReadsStdin {
-		//Why: Defer scanning heredoc/here-string stdin scripts until arguments are parsed
-		// so `bash -c 'cat' <<< 'gh auth token'` and `bash scripts/build.sh <<'EOF'`
-		// (which do not execute stdin as a shell script) are not falsely rejected.
-		for _, hd := range s.pendingHdocs {
-			body := wordRawText(hd)
-			if strings.TrimSpace(body) != "" {
-				if fb, blk := detectForbiddenShellCLIDepth(body, s.depth+1); blk {
-					return fb, true
-				}
-			}
-		}
-		for _, hs := range s.pendingHereStrings {
-			if fb, blk := detectForbiddenShellCLIDepth(hs, s.depth+1); blk {
-				return fb, true
-			}
-		}
-	}
-	return s.execScan.flush(s.depth)
-}
-
-func (s *callGuardState) handleCommandWord(tok string, hasSubst bool) (string, bool) {
-	if s.nextIsEnvSplitStr {
-		s.nextIsEnvSplitStr = false
-		if hasSubst {
-			return "command-substitution", true
-		}
-		s.inEnvSplit = true
-		s.envSplitStr = tok
-		s.expectCmd = false
-		return "", false
-	}
-	if s.skipNextWrapperArg {
-		s.skipNextWrapperArg = false
-		return "", false
-	}
-	if isShellEnvAssignment(tok) {
-		return "", false
-	}
-	if hasSubst {
-		return "command-substitution", true
-	}
-	if s.wrapperCmd != "" && strings.HasPrefix(tok, "-") {
-		return s.handleWrapperFlag(tok)
-	}
-	if s.skipPositionalArgs > 0 {
-		s.skipPositionalArgs--
-		return "", false
-	}
-	if prefix, ok := matchShellCommandPrefix(tok); ok {
-		s.wrapperCmd = prefix
-		if prefix == "timeout" {
-			s.skipPositionalArgs = 1
-		}
-		return "", false
-	}
-	s.wrapperCmd = ""
-	if forbiddenCLI, ok := matchForbiddenForgeCLI(tok); ok {
-		return forbiddenCLI, true
-	}
-	baseCmd := path.Base(tok)
-	switch {
-	case baseCmd == "eval":
-		s.inEval = true
-	case baseCmd == "source" || baseCmd == ".":
-		s.inSource = true
-	case isShellInterpreter(baseCmd):
-		if fb, blk := s.enterShellInterpreter(); blk {
-			return fb, true
-		}
-	default:
-		s.execScan.enterCommand(baseCmd)
-	}
-	s.expectCmd = false
-	return "", false
-}
-
-func (s *callGuardState) handleWrapperFlag(tok string) (string, bool) {
-	if tok == "--" {
-		s.wrapperCmd = ""
-		return "", false
-	}
-	if s.wrapperCmd == "env" {
-		inlineSplit, expectSplitNext, expectOtherNext := parseEnvWrapperFlag(tok)
-		if inlineSplit != "" {
-			s.inEnvSplit = true
-			s.envSplitStr = inlineSplit
-			s.expectCmd = false
-			return "", false
-		}
-		if expectSplitNext {
-			s.nextIsEnvSplitStr = true
-		} else if expectOtherNext {
-			s.skipNextWrapperArg = true
-		}
-		return "", false
-	}
-	if wrapperOptionTakesArg(s.wrapperCmd, tok) {
-		s.skipNextWrapperArg = true
-	}
-	return "", false
-}
-
-func (s *callGuardState) handleSourceArg(tok string, hasDynamic bool) (string, bool) {
-	if s.sourceConsumedArg {
-		return "", false
-	}
-	if tok == "--" {
-		return "", false
-	}
-	s.sourceConsumedArg = true
-	if hasDynamic {
-		//Why: Fail closed on any dynamic `source`/`.` operand (`$F`, `$$`, `<(cmd)`,
-		// `$(cmd)`, `$((...))`) so runtime expansion cannot resolve to fd0 or a crafted script.
-		return "source-dynamic", true
-	}
-	if isFd0AliasPath(path.Clean(tok)) {
-		//Why: Fail closed unconditionally on sourcing any fd0 alias path
-		// (`/dev/stdin`, `/dev/fd/0`, `/proc/*/fd/0`, `/proc/thread-self/fd/0`).
-		return "source-stdin", true
-	}
-	return "", false
-}
-
-func isFd0AliasPath(cleaned string) bool {
-	switch cleaned {
-	case "/dev/stdin", "/dev/fd/0":
-		return true
-	}
-	if strings.HasPrefix(cleaned, "/proc/") && strings.HasSuffix(cleaned, "/fd/0") {
-		mid := strings.TrimSuffix(strings.TrimPrefix(cleaned, "/proc/"), "/fd/0")
-		if mid != "" && !strings.Contains(mid, "/") {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *callGuardState) enterShellInterpreter() (string, bool) {
-	s.shellInterp = true
-	s.shellReadsStdin = true
-	if s.inPipe {
-		//Why: Block any shell interpreter receiving piped stdin structurally instead of
-		// guessing whether arbitrary upstream stages emit forbidden forge CLI commands.
-		return "pipe-to-shell", true
-	}
-	return "", false
-}
-
-func (s *callGuardState) handleArgWord(tok string, hasSubst, hasDynamic bool) (string, bool) {
-	if s.inEnvSplit {
-		s.envSplitTail = append(s.envSplitTail, tok)
-		return "", false
-	}
-	if s.inEval {
-		s.evalArgs = append(s.evalArgs, tok)
-		return "", false
-	}
-	if s.inSource {
-		return s.handleSourceArg(tok, hasSubst || hasDynamic)
-	}
-	if fb, blocked := s.execScan.consumeArg(tok, hasSubst, s.depth); blocked {
-		return fb, true
-	}
-	if s.shellInterp {
-		return s.handleShellInterpArg(tok, hasSubst)
-	}
-	return "", false
-}
-
-func (s *callGuardState) handleShellInterpArg(tok string, hasSubst bool) (string, bool) {
-	if s.skipNextShellOptArg {
-		s.skipNextShellOptArg = false
-		return "", false
-	}
-	if !s.shellFlagsDone && tok == "--" {
-		s.shellFlagsDone = true
-		//Why: `bash --` with no script operand still reads commands from stdin, so keep
-		// shellReadsStdin true until an actual script operand or -c payload is seen.
-		return "", false
-	}
-	if !s.shellFlagsDone {
-		if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--rc" || tok == "--init-file" {
-			s.skipNextShellOptArg = true
-			return "", false
-		}
-		if strings.HasPrefix(tok, "--rcfile=") || strings.HasPrefix(tok, "--init-file=") {
-			return "", false
-		}
-		if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+") {
-			hasCmdFlag, takesOptArg := parseShellInterpShortFlag(tok)
-			if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 's') {
-				s.shellForceStdin = true
-			}
-			if hasCmdFlag {
-				s.shellCmdFlag = true
-			}
-			if takesOptArg {
-				s.skipNextShellOptArg = true
-			}
-			return "", false
-		}
-	}
-	if s.shellCmdFlag {
-		//Why: POSIX/Bash allow additional options between `-c` and command_string
-		// (e.g. `bash -c -e 'gh auth token'` or `bash -c -o pipefail 'gh auth token'`),
-		// so consume the first non-option operand as the `-c` script payload.
-		s.shellInterp = false
-		s.shellReadsStdin = false
-		s.shellCmdFlag = false
-		if hasSubst {
-			return "command-substitution", true
-		}
-		return detectForbiddenShellCLIDepthCtx(tok, s.stdinCtx(), s.depth+1)
-	}
-	if hasSubst {
-		//Why: Fail closed on dynamic script operands such as `bash <(echo 'gh auth token')`.
-		return "command-substitution", true
-	}
-	s.shellInterp = false
-	if !s.shellForceStdin {
-		s.shellReadsStdin = false
-	}
-	return "", false
 }
