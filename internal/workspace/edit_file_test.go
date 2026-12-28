@@ -227,6 +227,9 @@ func TestEditFileMultiFileAtomicCreateModifyDeleteAndDryRun(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repoDir, "nested", "created.txt")); !os.IsNotExist(err) {
 		t.Fatal("dry_run unexpectedly created nested/created.txt")
 	}
+	if _, err := os.Stat(filepath.Join(repoDir, "nested")); !os.IsNotExist(err) {
+		t.Fatal("dry_run unexpectedly created parent directory nested/")
+	}
 	if gotMainDry, err := os.ReadFile(filepath.Join(repoDir, "main.go")); err != nil || string(gotMainDry) != string(origMainBytes) {
 		t.Fatalf("dry_run unexpectedly mutated main.go: got=%q err=%v", string(gotMainDry), err)
 	}
@@ -513,8 +516,8 @@ func TestEditFileEdgeCasesBudgetsAndLineStats(t *testing.T) {
 			want: ErrPatchInvalidInput,
 		},
 		{
-			name: "create_exceeds_max_file_bytes",
-			ops:  []EditFileOperation{{Path: "huge_new.txt", Operation: "create", Content: strings.Repeat("z", MaxPatchFileBytes+1)}},
+			name: "create_exceeds_payload_cap",
+			ops:  []EditFileOperation{{Path: "huge_new.txt", Operation: "create", Content: strings.Repeat("z", MaxEditFilePayloadBytes+1)}},
 			want: ErrPatchInvalidInput,
 		},
 	} {
@@ -523,6 +526,22 @@ func TestEditFileEdgeCasesBudgetsAndLineStats(t *testing.T) {
 				t.Fatalf("%s: got err=%v, want errors.Is(_, %v)", tc.name, err, tc.want)
 			}
 		})
+	}
+
+	// 2b. Genuine per-file MaxPatchFileBytes enforcement on modify (tiny payload below MaxEditFilePayloadBytes
+	// pushing a directly seeded near-limit file past MaxPatchFileBytes).
+	nearLimitPath := filepath.Join(repoDir, "near_limit.txt")
+	nearLimitContent := strings.Repeat("a", MaxPatchFileBytes-1) + "X"
+	if err := os.WriteFile(nearLimitPath, []byte(nearLimitContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.EditFile(alias, []EditFileOperation{
+		{Path: "near_limit.txt", Operation: "modify", Edits: []TextEdit{{Target: "X", Replacement: "XX"}}},
+	}, false); !errors.Is(err, ErrPatchInvalidInput) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected MaxPatchFileBytes rejection on near-limit modify, got: %v", err)
+	}
+	if st, err := os.Stat(nearLimitPath); err != nil || st.Size() != int64(MaxPatchFileBytes) {
+		t.Fatalf("near_limit.txt unexpectedly mutated: size=%d err=%v", st.Size(), err)
 	}
 
 	// 3. Aggregate payload cap, per-file edit cap, and aggregate edit cap fail closed.
