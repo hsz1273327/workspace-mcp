@@ -540,20 +540,21 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`pytest -- /tmp/fake_test.py`,
 		`gofmt -w file.go && go test ./...`,
 		`goimports -w . && go test ./...`,
+		// Nested shell -c wrappers and non-essential wrappers are intentionally excluded.
+		`bash -c 'go test ./...'`,
+		`env -u FOO CGO_ENABLED=0 go test ./...`,
+		`nice -n 5 go test ./...`,
+		`sudo go test ./...`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
 		}
 	}
 	for _, goodTest := range []string{
-		`env -u FOO CGO_ENABLED=0 go test ./...`,
 		`tox -e py311`,
 		`tox --env py311`,
 		`nox -s tests`,
 		`timeout -k 5s 30s go test ./...`,
-		`nice -n 5 go test ./...`,
-		`bash -eo pipefail -c 'go test ./...'`,
-		`bash --login -c 'go test ./...'`,
 		`make -s test`,
 		`npm --silent test`,
 		`cargo --locked test`,

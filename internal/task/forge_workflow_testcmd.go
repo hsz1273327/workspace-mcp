@@ -7,15 +7,10 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-const maxTestCmdDepth = 4
-
-// isRecognizedTestCommandDepth parses a shell command with mvdan.cc/sh/v3/syntax and
+// isRecognizedTestCommand parses a shell command with mvdan.cc/sh/v3/syntax and
 // verifies that it is a single-step invocation of a recognized test, lint, vet, or
 // verification runner whose non-zero exit status cannot be masked by shell control flow.
-func isRecognizedTestCommandDepth(command string, depth int) bool {
-	if depth > maxTestCmdDepth {
-		return false
-	}
+func isRecognizedTestCommand(command string) bool {
 	//Why: Enforce a strict single-step contract (one top-level simple CallExpr, optional
 	// `time` prefix, zero `&&`/`||`/`|` chaining, zero multi-line scripts, and zero
 	// helper commands like `cd`/`gofmt`/`set -e`) so control-flow masking, shell-state
@@ -47,7 +42,7 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 	if len(argv) == 0 || hasDisallowedLeadingEnvAssigns(argv, dyn) || hasDynamicFirstWord(argv, dyn) {
 		return false
 	}
-	return matchRecognizedTestArgv(argv, dyn, depth)
+	return matchRecognizedTestArgv(argv, dyn)
 }
 
 // hasDisallowedLeadingEnvAssigns enforces isAllowedTestEnvAssignment on EVERY
@@ -78,7 +73,7 @@ func hasAnyDynArg(dyn []bool, n int) bool {
 	return false
 }
 
-func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
+func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool) bool {
 	argv, dyn, ok := stripCommandPrefixesForTestCheck(rawArgv, rawDyn)
 	if !ok || len(argv) == 0 {
 		return false
@@ -90,17 +85,8 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 	if len(dyn) > 1 {
 		argDyn = dyn[1:]
 	}
-
-	//Why: Shell `-c` handles its own strict option allowlist and recursive script check;
-	// all other runners fail closed on any dynamic argument so runtime expansion cannot
-	// inject `--version`, `--help`, `-n`, `--no-run`, or `--collect-only`.
-	switch cmd {
-	case "bash", "sh", "zsh", "dash", "ksh":
-		if subcmd, ok := extractShellDashCScript(args, argDyn); ok {
-			return isRecognizedTestCommandDepth(subcmd, depth+1)
-		}
-		return false
-	}
+	//Why: Reject nested shell `-c` wrappers and any dynamic runner argument so
+	// static test-evidence validation stays non-recursive and fail-closed.
 	if hasAnyDynArg(argDyn, len(args)) {
 		return false
 	}
@@ -137,53 +123,28 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 	return false
 }
 
-// allowedTestWrapperOption allowlists wrapper flags that always proceed to execute
-// the wrapped command, rejecting early-exit options like `--version`, `--help`, or `-h`.
+// allowedTestWrapperOption allowlists flags for `timeout` that always proceed to
+// execute the wrapped command, rejecting early-exit flags like `--version`/`--help`.
 func allowedTestWrapperOption(wrapper, opt string) (takesArg, ok bool) {
-	switch wrapper {
-	case "env":
-		//Why: Omit `-C`/`--chdir` from test-evidence `env` wrappers so commands cannot
-		// switch into a staged directory outside the repository working tree.
-		switch opt {
-		case "-i", "--ignore-environment":
-			return false, true
-		case "-u", "--unset":
-			return true, true
-		}
-		if strings.HasPrefix(opt, "--unset=") {
-			return false, true
-		}
-	case "timeout":
-		switch opt {
-		case "--preserve-status", "--foreground", "-v", "--verbose":
-			return false, true
-		case "-s", "--signal", "-k", "--kill-after":
-			return true, true
-		}
-		if strings.HasPrefix(opt, "--signal=") || strings.HasPrefix(opt, "--kill-after=") {
-			return false, true
-		}
-	case "nice":
-		if opt == "-n" || opt == "--adjustment" {
-			return true, true
-		}
-		if strings.HasPrefix(opt, "--adjustment=") {
-			return false, true
-		}
-	case "sudo":
-		switch opt {
-		case "-E", "--preserve-env", "-n", "--non-interactive", "-H", "--set-home":
-			return false, true
-		case "-u", "--user", "-g", "--group":
-			return true, true
-		}
-		if strings.HasPrefix(opt, "--user=") || strings.HasPrefix(opt, "--group=") {
-			return false, true
-		}
+	if wrapper != "timeout" {
+		return false, false
+	}
+	switch opt {
+	case "--preserve-status", "--foreground", "-v", "--verbose":
+		return false, true
+	case "-s", "--signal", "-k", "--kill-after":
+		return true, true
+	}
+	if strings.HasPrefix(opt, "--signal=") || strings.HasPrefix(opt, "--kill-after=") {
+		return false, true
 	}
 	return false, false
 }
 
+// stripCommandPrefixesForTestCheck strips allowlisted inline env assignments and
+// the narrow set of test-execution wrappers (`time`, `timeout`, `xvfb-run`).
+// Other wrappers (`sudo`, `env`, `nice`, `nohup`, `command`, `builtin`, `exec`)
+// and nested `sh -c`/`bash -c` shells are intentionally excluded.
 func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bool, bool) {
 	i := 0
 	for i < len(argv) {
@@ -200,15 +161,12 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 		}
 		base := strings.ToLower(path.Base(tok))
 		switch base {
-		case "time", "command", "exec", "nohup", "builtin", "xvfb-run":
+		case "time", "xvfb-run":
 			i++
 			continue
-		case "env", "sudo", "nice", "timeout":
+		case "timeout":
 			i++
 			for i < len(argv) {
-				//Why: Reject dynamic wrapper options/durations and non-allowlisted flags
-				// (e.g. `env --version`, `nice --help`, `timeout "$X"`) so wrapper
-				// early-exit flags cannot forge `[test]` evidence with exit code 0.
 				if isDynAt(dyn, i) {
 					return nil, nil, false
 				}
@@ -231,16 +189,7 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 					i++
 					continue
 				}
-				if base == "env" && isShellEnvAssignment(argv[i]) {
-					if isDynAt(dyn, i) || !isAllowedTestEnvAssignment(argv[i]) {
-						return nil, nil, false
-					}
-					i++
-					continue
-				}
-				if base == "timeout" {
-					i++ // skip duration positional argument
-				}
+				i++ // skip duration positional argument
 				break
 			}
 			continue
@@ -255,83 +204,6 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 		tailDyn = dyn[i:]
 	}
 	return argv[i:], tailDyn, true
-}
-
-// isAllowedTestShellOptionName allowlists `sh`/`bash -o <opt>` names that preserve
-// command execution, rejecting non-executing options like `noexec`.
-func isAllowedTestShellOptionName(opt string) bool {
-	switch strings.ToLower(opt) {
-	case "pipefail", "errexit", "nounset", "xtrace", "posix", "allexport", "noclobber", "noglob", "verbose":
-		return true
-	}
-	return false
-}
-
-// parseAllowedTestShellFlag allowlists shell interpreter flags before `-c` command_string,
-// rejecting non-executing flags like `-n`, `-D`, `--dump-strings`, `--version`, or `--help`.
-func parseAllowedTestShellFlag(tok string) (hasCmd, takesOptArg, ok bool) {
-	if tok == "--login" {
-		return false, false, true
-	}
-	if !strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "--") || len(tok) < 2 {
-		return false, false, false
-	}
-	for _, r := range tok[1:] {
-		switch r {
-		case 'c':
-			hasCmd = true
-		case 'o':
-			takesOptArg = true
-		case 'e', 'u', 'x', 'l', 'a', 'f', 'v':
-			// safe executable shell flags
-		default:
-			return false, false, false
-		}
-	}
-	return hasCmd, takesOptArg, true
-}
-
-func extractShellDashCScript(args []string, dyn []bool) (string, bool) {
-	expectOptArg := false
-	hasCmdFlag := false
-	flagsDone := false
-	for i, tok := range args {
-		if expectOptArg {
-			if isDynAt(dyn, i) || !isAllowedTestShellOptionName(tok) {
-				return "", false
-			}
-			expectOptArg = false
-			continue
-		}
-		if !flagsDone && tok == "--" {
-			flagsDone = true
-			continue
-		}
-		if !flagsDone && (strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+")) {
-			if isDynAt(dyn, i) {
-				return "", false
-			}
-			hasCmd, takesOptArg, allowed := parseAllowedTestShellFlag(tok)
-			if !allowed {
-				return "", false
-			}
-			if hasCmd {
-				hasCmdFlag = true
-			}
-			if takesOptArg {
-				expectOptArg = true
-			}
-			continue
-		}
-		if hasCmdFlag {
-			if isDynAt(dyn, i) {
-				return "", false
-			}
-			return tok, true
-		}
-		return "", false
-	}
-	return "", false
 }
 
 func containsAnyToken(s string, needles ...string) bool {
