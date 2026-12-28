@@ -28,9 +28,8 @@ func TestShellGuard_DoubleDashRcAndCmdSubstInShellScript_R16(t *testing.T) {
 	}
 
 	allowed := []string{
-		`bash -c -- 'echo hello'`,
-		`bash --rc /tmp/rc -c 'go version'`,
-		`bash -c 'echo hello'`,
+		`bash -- scripts/build.sh`,
+		`bash scripts/build.sh --flag`,
 	}
 	for _, cmd := range allowed {
 		if fb, ok := detectForbiddenShellCLI(cmd); ok {

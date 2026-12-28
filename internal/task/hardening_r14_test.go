@@ -33,11 +33,9 @@ func TestShellGuard_EnvSplitStringAndShellOptions_R14(t *testing.T) {
 	}
 
 	allowed := []string{
-		`env -S 'go test ./...'`,
-		`env --split-string='echo hello'`,
-		`bash -o pipefail -c 'go test ./...'`,
-		`bash +o errexit -O extglob -c 'echo ok'`,
-		`bash --rcfile /tmp/rc -c 'echo ok'`,
+		`env FOO=1 go test ./...`,
+		`bash scripts/build.sh`,
+		`sh ./scripts/verify.sh --fast`,
 	}
 	for _, cmd := range allowed {
 		if fb, ok := detectForbiddenShellCLI(cmd); ok {

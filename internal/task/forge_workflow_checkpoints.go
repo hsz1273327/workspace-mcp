@@ -141,10 +141,3 @@ func checkpointsEqual(a, b []WorkflowCheckpointState) bool {
 	}
 	return true
 }
-
-// isRecognizedTestCommand checks whether a completed start_bg shell command actually
-// invokes a recognized test, lint, vet, or verification runner rather than a trivial
-// no-op command like "echo ok".
-func isRecognizedTestCommand(command string) bool {
-	return isRecognizedTestCommandDepth(command, 0)
-}

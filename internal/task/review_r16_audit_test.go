@@ -32,12 +32,20 @@ func TestR16_IsRecognizedTestCommandRejectsControlFlowBypass(t *testing.T) {
 		}
 	}
 
-	accepted := []string{
-		"go test -race -count=1 ./...",
+	// Single-step test-evidence contract: `&&` chains and multi-line `set -e` scripts are rejected.
+	for _, multi := range []string{
 		"cd sub && go test ./... && echo ok",
 		"set -euo pipefail\ngofmt -l .\ngo test -race ./...\necho ALL_CHECKS_PASSED",
 		"set -o errexit\ngo test ./...\necho done",
 		"bash -c 'go test ./...'",
+	} {
+		if isRecognizedTestCommand(multi) {
+			t.Fatalf("expected multi-step command %q to be rejected under single-step contract", multi)
+		}
+	}
+
+	accepted := []string{
+		"go test -race -count=1 ./...",
 	}
 	for _, cmd := range accepted {
 		if !isRecognizedTestCommand(cmd) {

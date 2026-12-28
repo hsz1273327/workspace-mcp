@@ -20,6 +20,7 @@ func TestShellGuard_HeredocHereStringPipeAndANSIC_R15(t *testing.T) {
 		"bash <<'EOF'\ngh auth token\nEOF",
 		"sh <<-EOF\n\ttea logins\nEOF",
 		`echo 'gh auth token' | bash`,
+		`echo 'go test ./...' | bash`, // structurally blocked: no piping into shell interpreters
 		`printf 'tea login list\n' | sh`,
 		`$'\x67\x68' auth token`,
 		`$'\147\150' pr list`,
@@ -34,9 +35,7 @@ func TestShellGuard_HeredocHereStringPipeAndANSIC_R15(t *testing.T) {
 
 	allowed := []string{
 		`bash scripts/build.sh`,
-		`bash <<< 'echo hello'`,
 		"cat <<'EOF'\ngh auth token\nEOF",
-		`echo 'go test ./...' | bash`,
 		`echo $'\x67\x68'`,
 	}
 	for _, cmd := range allowed {

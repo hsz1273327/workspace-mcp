@@ -8,11 +8,11 @@ func TestShellGuardBlocksNestedInterpretersAndWrappers(t *testing.T) {
 		script string
 		want   string
 	}{
-		{"bash_c_gh", "bash -c 'gh pr list'", "gh"},
-		{"sh_ec_tea", `/bin/sh -ec "tea issues list"`, "tea"},
-		{"zsh_c_nested_gh", `zsh -c 'bash -c "gh auth token"'`, "gh"},
-		{"eval_gh", "eval gh auth status", "gh"},
-		{"eval_quoted_tea", `eval "tea" issues list`, "tea"},
+		{"bash_c_gh", "bash -c 'gh pr list'", "nested-shell"},
+		{"sh_ec_tea", `/bin/sh -ec "tea issues list"`, "nested-shell"},
+		{"zsh_c_nested_gh", `zsh -c 'bash -c "gh auth token"'`, "nested-shell"},
+		{"eval_gh", "eval gh auth status", "nested-shell"},
+		{"eval_quoted_tea", `eval "tea" issues list`, "nested-shell"},
 		{"xargs_gh", "echo 123 | xargs -I{} gh pr view {}", "gh"},
 		{"timeout_gh", "timeout 5 gh auth status", "gh"},
 		{"timeout_flag_tea", "timeout -s KILL 5s tea pr list", "tea"},
@@ -31,10 +31,8 @@ func TestShellGuardBlocksNestedInterpretersAndWrappers(t *testing.T) {
 	}
 
 	allowedCases := []string{
-		"bash -c 'go test ./...'",
 		"timeout 30 go test ./...",
 		"echo a | xargs -0 ls",
-		`eval "echo hello"`,
 		"nice -n 5 go build ./...",
 	}
 	for _, script := range allowedCases {

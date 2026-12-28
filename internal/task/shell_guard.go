@@ -4,244 +4,291 @@ import (
 	"fmt"
 	"path"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
-type pendingHeredoc struct {
-	delimiter     string
-	stripTabs     bool
-	quoted        bool
-	asShellScript bool
-}
+const maxShellGuardDepth = 8
 
 // formatForbiddenShellCLIError returns a clear, tool-specific error message explaining
 // why detectForbiddenShellCLI rejected a script or command.
 func formatForbiddenShellCLIError(toolName, forbidden string) error {
-	if forbidden == "command-substitution" {
+	switch forbidden {
+	case "command-substitution":
 		return fmt.Errorf("dynamic command name via command substitution ($(...) or backticks) is not allowed in %s; invoke the target command directly (or use forge_workflow for gh/tea)", toolName)
+	case "parse-error":
+		return fmt.Errorf("failed to parse shell script in %s (invalid or unsupported bash syntax); refusing to run unparseable command", toolName)
+	case "pipe-to-shell":
+		return fmt.Errorf("piping input into a shell interpreter (sh/bash/zsh/...) is not allowed in %s; invoke commands directly or use forge_workflow for gh/tea", toolName)
+	case "nested-shell":
+		return fmt.Errorf("nested shell execution (eval, sh/bash -c, or env -S) is not allowed in %s; run the command directly in the script instead (or use forge_workflow for gh/tea)", toolName)
+	case "shell-stdin":
+		return fmt.Errorf("reading shell commands from stdin or dynamic script paths (bare sh/bash, -s, heredoc, or /dev/fd/*) is not allowed in %s; pass a literal script file path or invoke commands directly", toolName)
+	case "brace-expansion":
+		return fmt.Errorf("brace expansion in command or shell-option position is not allowed in %s; write explicit commands instead", toolName)
+	case "wrapper-unknown-flag":
+		return fmt.Errorf("unrecognized wrapper option flag is not allowed in %s; use standard flags or invoke the target command directly", toolName)
+	case "source-dynamic":
+		return fmt.Errorf("dynamic path in source/. is not allowed in %s; pass a literal script file path", toolName)
+	case "source-stdin":
+		return fmt.Errorf("sourcing from stdin or /dev/fd/* is not allowed in %s; pass a literal script file path", toolName)
+	case "dynamic-eval":
+		return fmt.Errorf("dynamic script path or operand is not allowed in %s; pass a literal path or invoke commands directly", toolName)
+	case "nesting-depth":
+		return fmt.Errorf("excessive command/process substitution nesting depth is not allowed in %s; simplify the script", toolName)
+	default:
+		return fmt.Errorf("direct invocation of %q is not allowed in %s; use forge_workflow instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
 	}
-	return fmt.Errorf("direct invocation of %q is not allowed in %s; use forge_workflow instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
 }
 
-// detectForbiddenShellCLI inspects a shell script or command line and reports whether it
-// invokes a forge CLI ("gh" or "tea", including absolute/relative paths to them) or uses
-// command substitution ($(...) / `...`) directly as a command name in a shell command position.
-// It is a workflow guardrail to keep gh/tea out of DevContainer shell runs; ordinary variable
-// expansions like "$BIN" remain permitted to avoid breaking legitimate build scripts.
-const maxShellGuardDepth = 8
-
+// detectForbiddenShellCLI parses a shell script once using mvdan.cc/sh/v3/syntax (Bash
+// variant) and rejects obvious misuse: direct forge CLI calls ("gh" / "tea"), command
+// substitution in command position, piping into a shell interpreter, nested shell
+// evaluation (eval, sh/bash -c, env -S), and shell interpreters reading from stdin.
+//
+// Why: run_bash / start_bg must allow arbitrary open-ended build and test commands, so this
+// guard is strictly a best-effort single-layer control-plane guardrail against accidental
+// misuse — NOT the primary security boundary (DevContainer isolation with zero forge CLIs
+// or credentials is the real boundary). Recursive string re-parsing of eval / bash -c /
+// env -S / find -exec / inline python/node/perl/ruby/awk payloads is intentionally banned.
 func detectForbiddenShellCLI(script string) (string, bool) {
-	return detectForbiddenShellCLIDepth(script, 0)
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(script), "")
+	if err != nil {
+		//Why: Fail closed on unparseable shell syntax so malformed constructs cannot
+		// bypass forge CLI detection (zero fallback to regex or string scanning).
+		return "parse-error", true
+	}
+	return inspectShellStmts(file.Stmts, false, 0)
 }
 
-func detectForbiddenShellCLIDepth(script string, depth int) (string, bool) {
+func inspectShellStmts(stmts []*syntax.Stmt, inPipe bool, depth int) (string, bool) {
 	if depth > maxShellGuardDepth {
-		//Why: Fail closed past maxShellGuardDepth so deeply nested eval / bash -c /
-		// command-substitution chains cannot hide forbidden forge CLI invocations.
+		//Why: Cap single-parse AST nesting depth (CmdSubst/ProcSubst) defensively.
 		return "nesting-depth", true
 	}
-	s := shellGuardScanner{
-		depth:     depth,
-		expectCmd: true,
+	for _, stmt := range stmts {
+		if stmt == nil {
+			continue
+		}
+		if fb, blocked := inspectShellStmt(stmt, inPipe, depth); blocked {
+			return fb, true
+		}
 	}
-	return s.scan(script)
+	return "", false
 }
 
-type shellGuardScanner struct {
-	depth               int
-	expectCmd           bool
-	wrapperCmd          string
-	skipNextWrapperArg  bool
-	nextIsEnvSplitStr   bool
-	skipPositionalArgs  int
-	shellInterp         bool
-	skipNextShellOptArg bool
-	nextIsShellScript   bool
-	inEval              bool
-	evalArgs            []string
-	pendingHereStrings  []string
-	cmdArgs             []string
-	pipedInputs         []string
-	execScan            executorScanState
-	pendingHeredocs     []pendingHeredoc
+func stmtHasFd0StdinInput(redirs []*syntax.Redirect) bool {
+	for _, r := range redirs {
+		if r == nil || (r.N != nil && r.N.Value != "0") {
+			continue
+		}
+		switch r.Op {
+		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+			return true
+		case syntax.DplIn:
+			if r.Word != nil {
+				tok, _ := decodeWordStatic(r.Word)
+				if hasDynamicWordPart(r.Word) || (tok != "-" && tok != "0") {
+					return true
+				}
+			}
+		case syntax.RdrIn, syntax.RdrInOut:
+			if r.Word != nil {
+				tok, hasSubst := decodeWordStatic(r.Word)
+				if hasSubst || hasDynamicWordPart(r.Word) || isFdAliasPath(path.Clean(tok)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
-func (s *shellGuardScanner) flushEval() (string, bool) {
-	if !s.inEval {
+func inspectShellStmt(stmt *syntax.Stmt, inPipe bool, depth int) (string, bool) {
+	if stmt == nil {
 		return "", false
 	}
-	joined := strings.Join(s.evalArgs, " ")
-	s.inEval = false
-	s.evalArgs = nil
-	if strings.TrimSpace(joined) == "" {
+	for _, r := range stmt.Redirs {
+		if r == nil {
+			continue
+		}
+		if r.Word != nil {
+			if _, fb, blk := scanNodeSubsts(r.Word, inPipe, depth); blk {
+				return fb, true
+			}
+		}
+		if r.Hdoc != nil && !isHeredocDelimiterQuoted(r.Word) {
+			if fb, blk := scanUnquotedHdocSubsts(r.Hdoc, inPipe, depth); blk {
+				return fb, true
+			}
+		}
+	}
+	stmtInPipe := inPipe || stmtHasFd0StdinInput(stmt.Redirs)
+	if stmt.Cmd == nil {
 		return "", false
 	}
-	return detectForbiddenShellCLIDepth(joined, s.depth+1)
-}
-
-func (s *shellGuardScanner) flushPending() (string, bool) {
-	if fb, blocked := s.flushEval(); blocked {
-		return fb, true
-	}
-	return s.execScan.flush(s.depth)
-}
-
-func (s *shellGuardScanner) resetCmdState() {
-	s.wrapperCmd = ""
-	s.skipNextWrapperArg = false
-	s.nextIsEnvSplitStr = false
-	s.skipPositionalArgs = 0
-	s.shellInterp = false
-	s.skipNextShellOptArg = false
-	s.nextIsShellScript = false
-	s.pendingHereStrings = nil
-	s.cmdArgs = nil
-	s.execScan.reset()
-}
-
-func (s *shellGuardScanner) scan(script string) (string, bool) {
-	i := 0
-	n := len(script)
-
-	for i < n {
-		c := script[i]
-
-		// Skip horizontal whitespace.
-		if c == ' ' || c == '\t' || c == '\r' {
-			i++
-			continue
-		}
-
-		// Skip POSIX/Bash backslash-newline line continuations without resetting expectCmd.
-		if adv := lineContinuationLen(script, i); adv > 0 {
-			i += adv
-			continue
-		}
-
-		// Shell comment starting at a token boundary runs to end of line.
-		if c == '#' {
-			for i < n && script[i] != '\n' {
-				i++
-			}
-			continue
-		}
-
-		// Skip shell redirection operators and their targets without consuming or resetting expectCmd.
-		if nextIdx, isRedir, fb, blocked := s.handleRedirection(script, i); isRedir {
-			if blocked {
+	switch cmd := stmt.Cmd.(type) {
+	case *syntax.CallExpr:
+		return inspectCallExpr(cmd, stmtInPipe, depth)
+	case *syntax.BinaryCmd:
+		if cmd.Op == syntax.Pipe || cmd.Op == syntax.PipeAll {
+			if fb, blk := inspectShellStmt(cmd.X, stmtInPipe, depth); blk {
 				return fb, true
 			}
-			i = nextIdx
-			continue
+			//Why: Any downstream pipeline stage sets inPipe=true so piping into a
+			// shell interpreter is rejected without simulating data-flow.
+			return inspectShellStmt(cmd.Y, true, depth)
 		}
-
-		// Newline resets command position and begins any pending heredoc bodies.
-		if c == '\n' {
-			if fb, blocked := s.flushPending(); blocked {
+		if fb, blk := inspectShellStmt(cmd.X, stmtInPipe, depth); blk {
+			return fb, true
+		}
+		return inspectShellStmt(cmd.Y, stmtInPipe, depth)
+	case *syntax.TimeClause:
+		return inspectShellStmt(cmd.Stmt, stmtInPipe, depth)
+	case *syntax.Block:
+		return inspectShellStmts(cmd.Stmts, stmtInPipe, depth)
+	case *syntax.Subshell:
+		return inspectShellStmts(cmd.Stmts, stmtInPipe, depth)
+	case *syntax.IfClause:
+		for cur := cmd; cur != nil; cur = cur.Else {
+			if fb, blk := inspectShellStmts(cur.Cond, stmtInPipe, depth); blk {
 				return fb, true
 			}
-			s.expectCmd = true
-			s.resetCmdState()
-			i++
-			s.pipedInputs = nil
-			if len(s.pendingHeredocs) > 0 {
-				nextIdx, fb, blocked := consumePendingHeredocs(script, i, s.pendingHeredocs, s.depth)
-				s.pendingHeredocs = nil
-				if blocked {
+			if fb, blk := inspectShellStmts(cur.Then, stmtInPipe, depth); blk {
+				return fb, true
+			}
+		}
+		return "", false
+	case *syntax.WhileClause:
+		if fb, blk := inspectShellStmts(cmd.Cond, stmtInPipe, depth); blk {
+			return fb, true
+		}
+		return inspectShellStmts(cmd.Do, stmtInPipe, depth)
+	case *syntax.ForClause:
+		if cmd.Loop != nil {
+			if _, fb, blk := scanNodeSubsts(cmd.Loop, stmtInPipe, depth); blk {
+				return fb, true
+			}
+		}
+		return inspectShellStmts(cmd.Do, stmtInPipe, depth)
+	case *syntax.CaseClause:
+		if cmd.Word != nil {
+			if _, fb, blk := scanNodeSubsts(cmd.Word, stmtInPipe, depth); blk {
+				return fb, true
+			}
+		}
+		for _, item := range cmd.Items {
+			if item == nil {
+				continue
+			}
+			for _, pat := range item.Patterns {
+				if _, fb, blk := scanNodeSubsts(pat, stmtInPipe, depth); blk {
 					return fb, true
 				}
-				i = nextIdx
 			}
-			continue
-		}
-
-		// Command separators and subshell/group openers reset command position.
-		if c == ';' || c == '|' || c == '&' || c == '(' || c == '{' {
-			if fb, blocked := s.flushPending(); blocked {
+			if fb, blk := inspectShellStmts(item.Stmts, stmtInPipe, depth); blk {
 				return fb, true
 			}
-			isSinglePipe := c == '|' && (i+1 >= n || script[i+1] != '|')
-			if isSinglePipe {
-				s.pipedInputs = append([]string(nil), s.cmdArgs...)
-			} else {
-				s.pipedInputs = nil
-			}
-			s.expectCmd = true
-			s.resetCmdState()
-			if c == '|' && i+1 < n && script[i+1] == '|' {
-				i += 2
-			} else {
-				i++
-			}
-			continue
 		}
+		return "", false
+	case *syntax.FuncDecl:
+		if cmd.Body != nil {
+			return inspectShellStmt(cmd.Body, stmtInPipe, depth)
+		}
+		return "", false
+	default:
+		return inspectCompoundCommand(cmd, stmtInPipe, depth)
+	}
+}
 
-		// Closing delimiters end the current command without starting a new one.
-		if c == ')' || c == '}' {
-			if fb, blocked := s.flushPending(); blocked {
-				return fb, true
+func inspectCompoundCommand(cmd syntax.Command, inPipe bool, depth int) (string, bool) {
+	var found string
+	var blocked bool
+	syntax.Walk(cmd, func(n syntax.Node) bool {
+		if blocked || n == nil {
+			return false
+		}
+		switch node := n.(type) {
+		case *syntax.Stmt:
+			if fb, b := inspectShellStmt(node, inPipe, depth); b {
+				found, blocked = fb, true
 			}
-			s.pipedInputs = nil
-			s.expectCmd = false
-			s.resetCmdState()
-			i++
-			continue
-		}
-
-		tok, nextIdx, hasSubst, forbidden, blocked := readShellWord(script, i, s.depth)
-		if blocked {
-			return forbidden, true
-		}
-		i = nextIdx
-		if tok == "" && !hasSubst {
-			continue
-		}
-
-		if s.expectCmd {
-			if fb, blk := s.handleCommandWord(tok, hasSubst); blk {
-				return fb, true
+			return false
+		case *syntax.CmdSubst:
+			if fb, b := inspectShellStmts(node.Stmts, inPipe, depth+1); b {
+				found, blocked = fb, true
 			}
-			continue
+			return false
+		case *syntax.ProcSubst:
+			if fb, b := inspectShellStmts(node.Stmts, inPipe, depth+1); b {
+				found, blocked = fb, true
+			}
+			return false
 		}
+		return true
+	})
+	return found, blocked
+}
 
-		if fb, blk := s.handleArgWord(tok, hasSubst); blk {
+func inspectCallExpr(call *syntax.CallExpr, inPipe bool, depth int) (string, bool) {
+	for _, a := range call.Assigns {
+		if _, fb, blocked := scanNodeSubsts(a, inPipe, depth); blocked {
 			return fb, true
 		}
 	}
 
-	return s.flushPending()
-}
-
-func (s *shellGuardScanner) handleRedirection(script string, i int) (int, bool, string, bool) {
-	nextIdx, isRedir, hd, hereStr, isHereStr, forbidden, blocked := skipShellRedirection(script, i, s.depth)
-	if !isRedir {
-		return i, false, "", false
-	}
-	if blocked {
-		return nextIdx, true, forbidden, true
-	}
-	if hd != nil {
-		if s.shellInterp {
-			hd.asShellScript = true
+	st := &callGuardState{expectCmd: true, inPipe: inPipe}
+	for _, w := range call.Args {
+		tok, hasSubst, fb, blocked := evalWordAndScanSubsts(w, inPipe, depth)
+		if blocked {
+			return fb, true
 		}
-		s.pendingHeredocs = append(s.pendingHeredocs, *hd)
-	}
-	if isHereStr && strings.TrimSpace(hereStr) != "" {
-		if s.shellInterp {
-			if fb, blk := detectForbiddenShellCLIDepth(hereStr, s.depth+1); blk {
-				return nextIdx, true, fb, true
+		hasBrace := hasBraceExpansion(w)
+		hasDyn := hasBrace || hasDynamicWordPart(w)
+		if st.expectCmd {
+			if hasBrace {
+				return "brace-expansion", true
 			}
-		} else {
-			s.pendingHereStrings = append(s.pendingHereStrings, hereStr)
+			if tok == "" && !hasSubst && !hasDyn && !st.skipNextWrapperArg && st.skipPositionalArgs == 0 {
+				continue
+			}
+			if fb, blk := st.handleCommandWord(tok, hasSubst); blk {
+				return fb, true
+			}
+			continue
+		}
+		if hasBrace && (st.shellInterp || st.inSource) {
+			return "brace-expansion", true
+		}
+		if tok == "" && !hasSubst && !hasDyn && !st.skipNextShellOptArg && !st.inSource {
+			continue
+		}
+		if fb, blk := st.handleArgWord(tok, hasSubst, hasDyn); blk {
+			return fb, true
 		}
 	}
-	return nextIdx, true, "", false
+	if st.shellInterp {
+		//Why: Bare shell interpreter with no script file operand reads from stdin.
+		return "shell-stdin", true
+	}
+	return "", false
 }
 
-func (s *shellGuardScanner) handleCommandWord(tok string, hasSubst bool) (string, bool) {
-	if s.nextIsEnvSplitStr {
-		s.nextIsEnvSplitStr = false
-		return detectForbiddenShellCLIDepth(tok, s.depth+1)
-	}
+type callGuardState struct {
+	expectCmd           bool
+	wrapperCmd          string
+	skipNextWrapperArg  bool
+	skipPositionalArgs  int
+	shellInterp         bool
+	shellForceStdin     bool
+	shellFlagsDone      bool
+	skipNextShellOptArg bool
+	inSource            bool
+	sourceConsumedArg   bool
+	inPipe              bool
+}
+
+func (s *callGuardState) handleCommandWord(tok string, hasSubst bool) (string, bool) {
 	if s.skipNextWrapperArg {
 		s.skipNextWrapperArg = false
 		return "", false
@@ -273,115 +320,110 @@ func (s *shellGuardScanner) handleCommandWord(tok string, hasSubst bool) (string
 	baseCmd := path.Base(tok)
 	switch {
 	case baseCmd == "eval":
-		s.inEval = true
+		//Why: Ban eval outright instead of recursively re-parsing dynamic strings.
+		return "nested-shell", true
+	case baseCmd == "source" || baseCmd == ".":
+		s.inSource = true
 	case isShellInterpreter(baseCmd):
-		if fb, blk := s.enterShellInterpreter(); blk {
-			return fb, true
+		if s.inPipe {
+			return "pipe-to-shell", true
 		}
-	default:
-		s.execScan.enterCommand(baseCmd)
+		s.shellInterp = true
 	}
 	s.expectCmd = false
 	return "", false
 }
 
-func (s *shellGuardScanner) handleWrapperFlag(tok string) (string, bool) {
+func (s *callGuardState) handleWrapperFlag(tok string) (string, bool) {
 	if tok == "--" {
 		s.wrapperCmd = ""
 		return "", false
 	}
 	if s.wrapperCmd == "env" {
-		inlineSplit, expectSplitNext, expectOtherNext := parseEnvWrapperFlag(tok)
-		if inlineSplit != "" {
-			return detectForbiddenShellCLIDepth(inlineSplit, s.depth+1)
+		expectOtherNext, isSplit, unknownFlag := parseEnvWrapperFlag(tok)
+		if isSplit {
+			//Why: Ban env -S / --split-string outright instead of recursively re-parsing.
+			return "nested-shell", true
 		}
-		if expectSplitNext {
-			s.nextIsEnvSplitStr = true
-		} else if expectOtherNext {
+		if unknownFlag {
+			return "wrapper-unknown-flag", true
+		}
+		if expectOtherNext {
 			s.skipNextWrapperArg = true
 		}
 		return "", false
 	}
-	if wrapperOptionTakesArg(s.wrapperCmd, tok) {
+	takesArg, unknownCluster := parseWrapperFlag(s.wrapperCmd, tok)
+	if unknownCluster {
+		return "wrapper-unknown-flag", true
+	}
+	if takesArg {
 		s.skipNextWrapperArg = true
 	}
 	return "", false
 }
 
-func (s *shellGuardScanner) enterShellInterpreter() (string, bool) {
-	s.shellInterp = true
-	for idx := range s.pendingHeredocs {
-		s.pendingHeredocs[idx].asShellScript = true
-	}
-	for _, hs := range s.pendingHereStrings {
-		if fb, blk := detectForbiddenShellCLIDepth(hs, s.depth+1); blk {
-			return fb, true
+func (s *callGuardState) handleArgWord(tok string, hasSubst, hasDynamic bool) (string, bool) {
+	if s.inSource {
+		if s.sourceConsumedArg || tok == "--" {
+			return "", false
 		}
-	}
-	s.pendingHereStrings = nil
-	if len(s.pipedInputs) > 0 {
-		joinedPipe := strings.Join(s.pipedInputs, " ")
-		s.pipedInputs = nil
-		if fb, blk := detectForbiddenShellCLIDepth(joinedPipe, s.depth+1); blk {
-			return fb, true
+		s.sourceConsumedArg = true
+		if hasSubst || hasDynamic {
+			return "source-dynamic", true
 		}
-	}
-	return "", false
-}
-
-func (s *shellGuardScanner) handleArgWord(tok string, hasSubst bool) (string, bool) {
-	if s.inEval {
-		s.evalArgs = append(s.evalArgs, tok)
+		if isFdAliasPath(path.Clean(tok)) {
+			return "source-stdin", true
+		}
 		return "", false
 	}
-	if fb, blocked := s.execScan.consumeArg(tok, hasSubst, s.depth); blocked {
-		return fb, true
+	if !s.shellInterp {
+		return "", false
 	}
-	if !strings.HasPrefix(tok, "-") {
-		s.cmdArgs = append(s.cmdArgs, tok)
-	}
-	if s.shellInterp {
-		return s.handleShellInterpArg(tok, hasSubst)
-	}
-	return "", false
-}
-
-func (s *shellGuardScanner) handleShellInterpArg(tok string, hasSubst bool) (string, bool) {
 	if s.skipNextShellOptArg {
 		s.skipNextShellOptArg = false
 		return "", false
 	}
-	if tok == "--" {
-		if !s.nextIsShellScript {
-			s.shellInterp = false
-		}
+	if !s.shellFlagsDone && tok == "--" {
+		s.shellFlagsDone = true
 		return "", false
 	}
-	if s.nextIsShellScript {
-		s.shellInterp = false
-		s.nextIsShellScript = false
-		if hasSubst {
-			return "command-substitution", true
-		}
-		return detectForbiddenShellCLIDepth(tok, s.depth+1)
-	}
-	if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--rc" || tok == "--init-file" {
-		s.skipNextShellOptArg = true
-		return "", false
-	}
-	if strings.HasPrefix(tok, "--rcfile=") || strings.HasPrefix(tok, "--init-file=") {
-		return "", false
-	}
-	if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+") {
-		hasCmdFlag, takesOptArg := parseShellInterpShortFlag(tok)
-		if hasCmdFlag {
-			s.nextIsShellScript = true
-		}
-		if takesOptArg {
+	if !s.shellFlagsDone {
+		if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--rc" || tok == "--init-file" {
 			s.skipNextShellOptArg = true
+			return "", false
 		}
-		return "", false
+		if strings.HasPrefix(tok, "--rcfile=") || strings.HasPrefix(tok, "--init-file=") {
+			return "", false
+		}
+		if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+") {
+			hasCmdFlag, takesOptArg := parseShellInterpShortFlag(tok)
+			if hasCmdFlag {
+				//Why: Ban sh/bash/zsh -c outright instead of recursively re-parsing scripts.
+				return "nested-shell", true
+			}
+			if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 's') {
+				s.shellForceStdin = true
+			}
+			if takesOptArg {
+				s.skipNextShellOptArg = true
+			}
+			return "", false
+		}
 	}
+	if s.shellForceStdin {
+		return "shell-stdin", true
+	}
+	if hasSubst {
+		return "command-substitution", true
+	}
+	if hasDynamic {
+		return "dynamic-eval", true
+	}
+	if isFdAliasPath(path.Clean(tok)) {
+		return "shell-stdin", true
+	}
+	// Literal script file operand (e.g. `bash scripts/build.sh`): allow without recursion.
 	s.shellInterp = false
 	return "", false
 }
