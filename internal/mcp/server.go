@@ -67,7 +67,13 @@ func registerWorkspaceTools(srv *sdkmcp.Server, deps Dependencies, authz *securi
 	registerDevContainerControlTool(srv, deps, authz)
 	registerListDirTool(srv, deps, authz, readOnlyAnn)
 	registerReadFileTool(srv, deps, authz, readOnlyAnn)
-	registerApplyPatchTool(srv, deps, authz)
+	//Why: Edit tools are mutually exclusive at runtime based on workspace.edit_tool_mode so
+	// clients see a single consistent file-editing surface without duplicate tool confusion.
+	if config.EffectiveEditToolMode(deps.Config.Workspace.EditToolMode) == config.EditToolModeEditFile {
+		registerEditFileTool(srv, deps, authz)
+	} else {
+		registerApplyPatchTool(srv, deps, authz)
+	}
 	registerReadMediaTool(srv, deps, authz, readOnlyAnn)
 	registerSharedAssetsTool(srv, deps, authz, assetsCfg)
 	registerCreatePreviewLinkTool(srv, deps, authz)
@@ -164,32 +170,6 @@ func registerReadFileTool(srv *sdkmcp.Server, deps Dependencies, authz *security
 			return nil, nil, err
 		}
 		deps.Tasks.TouchActivity(in.Path)
-		return jsonToolResult(res)
-	})
-}
-
-func registerApplyPatchTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
-	addAuditedTool(srv, &sdkmcp.Tool{
-		Name:        "apply_patch",
-		Description: "Atomically apply a standard Unified Diff patch (parsed natively by go-gitdiff; Git diff --git format recommended, supporting single- or multi-file create, modify, delete) in-process inside a repository (accepts dot-free workspace alias ws_... or canonical path). Validates all hunks and exact context lines in memory before writing; refuses symlinks, path traversal, and .git/ metadata edits. Set dry_run=true to preview changes without writing.",
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in ApplyPatchInput) (*sdkmcp.CallToolResult, any, error) {
-		if err := authorizeWorkspacePath(ctx, authz, deps.Workspace, in.WorkDir); err != nil {
-			return nil, nil, err
-		}
-		if !in.DryRun && deps.Tasks != nil {
-			releaseWrite, lockErr := deps.Tasks.BeginRepoWriteActivityContext(ctx, in.WorkDir)
-			if lockErr != nil {
-				return nil, nil, lockErr
-			}
-			defer releaseWrite()
-		}
-		res, err := deps.Workspace.ApplyPatch(in.WorkDir, in.Patch, in.DryRun)
-		if err != nil {
-			return nil, nil, err
-		}
-		if !in.DryRun {
-			deps.Tasks.TouchActivity(in.WorkDir)
-		}
 		return jsonToolResult(res)
 	})
 }

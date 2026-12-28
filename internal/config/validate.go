@@ -89,7 +89,10 @@ func validateStageA(c *Config) (*toolmeta.Catalog, toolmeta.FeatureFlags, toolme
 }
 
 func deriveFeatureFlags(c *Config) toolmeta.FeatureFlags {
+	editMode := EffectiveEditToolMode(c.Workspace.EditToolMode)
 	return toolmeta.FeatureFlags{
+		EditApplyPatch:   editMode == EditToolModeApplyPatch,
+		EditFile:         editMode == EditToolModeEditFile,
 		SharedAssets:     strings.TrimSpace(c.Sideload.Assets.InboxDir) != "" || strings.TrimSpace(c.Sideload.Assets.OutboxDir) != "",
 		Preview:          strings.TrimSpace(c.Preview.RedisURL) != "",
 		SubagentReview:   c.Sideload.Subagent.Enabled && c.Sideload.Subagent.ReviewEnabled,
@@ -281,6 +284,11 @@ func extractOriginFromBase(normBase string) (string, error) {
 func validateWorkspaceConfig(ws WorkspaceConfig) error {
 	if strings.TrimSpace(ws.Root) == "" {
 		return errors.New("workspace.root is required")
+	}
+	switch strings.ToLower(strings.TrimSpace(ws.EditToolMode)) {
+	case "", EditToolModeApplyPatch, EditToolModeEditFile:
+	default:
+		return fmt.Errorf("invalid workspace.edit_tool_mode %q (must be %q or %q)", ws.EditToolMode, EditToolModeApplyPatch, EditToolModeEditFile)
 	}
 	if err := ws.AllowedProjects.Validate(); err != nil {
 		return fmt.Errorf("invalid workspace.allowed_projects: %w", err)

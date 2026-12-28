@@ -67,6 +67,8 @@ const (
 	//Why: Keep zero value as GateUnknown so omitted/uninitialized specs fail closed in BuildCatalog.
 	GateUnknown FeatureGate = iota
 	GateAlways
+	GateEditApplyPatch
+	GateEditFile
 	GateSharedAssets
 	GatePreview
 	GateSubagentReview
@@ -80,6 +82,8 @@ const (
 // Per-client RBAC toggles (allow_subagent_review, allow_subagent_dispatch, etc.)
 // are intentionally excluded and evaluated exclusively in internal/security.
 type FeatureFlags struct {
+	EditApplyPatch   bool
+	EditFile         bool
 	SharedAssets     bool
 	Preview          bool
 	SubagentReview   bool
@@ -131,7 +135,8 @@ func BuiltInSpecs() []ToolSpec {
 		{Name: "bg_task", Domain: DomainBuiltin, Access: AccessMixed, Gate: GateAlways},
 		{Name: "shared_assets", Domain: DomainBuiltin, Access: AccessMixed, Gate: GateSharedAssets},
 		{Name: "runtime_ops", Domain: DomainBuiltin, Access: AccessMixed, Gate: GateAlways},
-		{Name: "apply_patch", Domain: DomainBuiltin, Access: AccessWrite, Gate: GateAlways},
+		{Name: "apply_patch", Domain: DomainBuiltin, Access: AccessWrite, Gate: GateEditApplyPatch},
+		{Name: "edit_file", Domain: DomainBuiltin, Access: AccessWrite, Gate: GateEditFile},
 		{Name: "run_bash", Domain: DomainBuiltin, Access: AccessWrite, Gate: GateAlways},
 		{Name: "run_python", Domain: DomainBuiltin, Access: AccessWrite, Gate: GateAlways},
 		{Name: "start_bg", Domain: DomainBuiltin, Access: AccessWrite, Gate: GateAlways},
@@ -156,6 +161,10 @@ func BuiltinEnabled(spec ToolSpec, flags FeatureFlags) bool {
 	switch spec.Gate {
 	case GateAlways:
 		return true
+	case GateEditApplyPatch:
+		return flags.EditApplyPatch
+	case GateEditFile:
+		return flags.EditFile
 	case GateSharedAssets:
 		return flags.SharedAssets
 	case GatePreview:

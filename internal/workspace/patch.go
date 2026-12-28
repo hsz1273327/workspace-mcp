@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
@@ -19,6 +20,13 @@ const (
 	MaxPatchFiles = 50
 	// MaxPatchFileBytes is the maximum allowed size (before or after patching) of any single file (5 MiB).
 	MaxPatchFileBytes = 5 * 1024 * 1024
+	// MaxPatchHunksPerFile bounds hunks per file to prevent CPU amplification on adversarial patches.
+	MaxPatchHunksPerFile = 200
+	// MaxPatchTotalHunks bounds aggregate hunks across all files in a single patch.
+	MaxPatchTotalHunks = 500
+	// maxFuzzyLineComparisons hard-caps total KMP line comparisons across all fuzzy hunk
+	// relocations in a single file so adversarial periodic files cannot amplify CPU.
+	maxFuzzyLineComparisons = 5_000_000
 )
 
 // ApplyPatchFileSummary describes the per-file outcome of apply_patch.
@@ -332,18 +340,11 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 		newTrailingNL = true
 	}
 
+	fuzzyBudget := maxFuzzyLineComparisons
 	for hi, h := range hunks {
-		var targetIdx int
-		if h.oldCount == 0 {
-			targetIdx = h.oldStart
-		} else {
-			targetIdx = h.oldStart - 1
-		}
-		if targetIdx < origIdx {
-			return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d overlaps previous hunk (expected line >= %d, got %d)", relPath, hi+1, origIdx+1, h.oldStart)
-		}
-		if targetIdx > len(origLines) {
-			return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d starts at line %d beyond EOF (%d lines)", relPath, hi+1, h.oldStart, len(origLines))
+		targetIdx, err := resolveHunkTargetIdx(relPath, hi, h, origLines, origIdx, &fuzzyBudget)
+		if err != nil {
+			return nil, 0, 0, err
 		}
 
 		// Copy unchanged lines before this hunk.
@@ -390,7 +391,9 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 		if isCreate || origIdx == len(origLines) {
 			if h.newNoNewlineEOF {
 				newTrailingNL = false
-			} else if newEmitted > 0 {
+			} else if len(out) > 0 || newEmitted > 0 {
+				//Why: When a zero-context deletion removes a no-trailing-newline final line,
+				// newEmitted is 0, but any surviving earlier line in out still owned its trailing LF.
 				newTrailingNL = true
 			}
 		}
@@ -403,4 +406,141 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 	}
 
 	return joinLines(out, newTrailingNL), totalAdded, totalRemoved, nil
+}
+
+func extractOldSequence(lines []diffLine) ([]string, bool) {
+	seq := make([]string, 0, len(lines))
+	hasContext := false
+	for _, dl := range lines {
+		switch dl.kind {
+		case diffContext:
+			hasContext = true
+			seq = append(seq, dl.text)
+		case diffDelete:
+			seq = append(seq, dl.text)
+		}
+	}
+	return seq, hasContext
+}
+
+func matchLinesAt(origLines []string, start int, seq []string) bool {
+	if start < 0 || start+len(seq) > len(origLines) {
+		return false
+	}
+	for i, want := range seq {
+		if origLines[start+i] != want {
+			return false
+		}
+	}
+	return true
+}
+
+// findHunkMatchesKMP locates up to maxMatches occurrences of oldSeq in origLines[origIdx:]
+// using Knuth-Morris-Pratt in strict O(len(origLines)-origIdx + len(oldSeq)) time while
+// deducting every comparison from *budget so adversarial periodic files cannot amplify CPU.
+func findHunkMatchesKMP(origLines []string, origIdx int, oldSeq []string, maxMatches int, budget *int) ([]int, bool) {
+	m := len(oldSeq)
+	if m == 0 || origIdx+m > len(origLines) {
+		return nil, false
+	}
+	lps := make([]int, m)
+	for i, j := 1, 0; i < m; {
+		*budget--
+		if *budget < 0 {
+			return nil, true
+		}
+		if oldSeq[i] == oldSeq[j] {
+			j++
+			lps[i] = j
+			i++
+		} else if j > 0 {
+			j = lps[j-1]
+		} else {
+			i++
+		}
+	}
+	var matches []int
+	for i, j := origIdx, 0; i < len(origLines); {
+		*budget--
+		if *budget < 0 {
+			return nil, true
+		}
+		if origLines[i] == oldSeq[j] {
+			i++
+			j++
+			if j == m {
+				matches = append(matches, i-m)
+				if len(matches) >= maxMatches {
+					return matches, false
+				}
+				j = lps[j-1]
+			}
+		} else if j > 0 {
+			j = lps[j-1]
+		} else {
+			i++
+		}
+	}
+	return matches, false
+}
+
+// resolveHunkTargetIdx tries the exact @@ oldStart position first, then falls back
+// to searching the remaining unpatched portion of the file for a unique exact match
+// of the hunk's old-line sequence (context + delete). Zero or >=2 matches fail closed.
+// Hunks without any context lines never fuzzy-relocate and must match at exact oldStart.
+func resolveHunkTargetIdx(relPath string, hi int, h diffHunk, origLines []string, origIdx int, fuzzyBudget *int) (int, error) {
+	oldSeq, hasContext := extractOldSequence(h.lines)
+	if len(oldSeq) == 0 {
+		targetIdx := h.oldStart
+		if targetIdx < origIdx {
+			return 0, newPatchContextMismatchErrorf("%s: hunk %d overlaps previous hunk (expected line >= %d, got %d)", relPath, hi+1, origIdx+1, h.oldStart)
+		}
+		if targetIdx > len(origLines) {
+			return 0, newPatchContextMismatchErrorf("%s: hunk %d starts at line %d beyond EOF (%d lines)", relPath, hi+1, h.oldStart, len(origLines))
+		}
+		return targetIdx, nil
+	}
+
+	exactIdx := h.oldStart - 1
+	if exactIdx >= origIdx && matchLinesAt(origLines, exactIdx, oldSeq) {
+		return exactIdx, nil
+	}
+	//Why: Require at least one context line before permitting fuzzy relocation so a
+	// stale zero-context hunk (delete-only) cannot silently rewrite an unrelated
+	// unique matching line elsewhere in the file.
+	if !hasContext {
+		if exactIdx < origIdx {
+			return 0, newPatchContextMismatchErrorf("%s: hunk %d overlaps previous hunk (expected line >= %d, got %d)", relPath, hi+1, origIdx+1, h.oldStart)
+		}
+		if exactIdx > len(origLines) {
+			return 0, newPatchContextMismatchErrorf("%s: hunk %d starts at line %d beyond EOF (%d lines)", relPath, hi+1, h.oldStart, len(origLines))
+		}
+		return 0, newPatchContextMismatchErrorf("%s: hunk %d has no context lines and does not match at line %d", relPath, hi+1, h.oldStart)
+	}
+
+	//Why: Use O(N+M) KMP with a hard per-file comparison budget so fuzzy relocation
+	// cannot degrade to quadratic CPU on periodic files with long near-matching hunks.
+	const maxAmbiguousMatches = 5
+	matches, budgetExceeded := findHunkMatchesKMP(origLines, origIdx, oldSeq, maxAmbiguousMatches, fuzzyBudget)
+	if budgetExceeded {
+		return 0, newPatchContextMismatchErrorf("%s: hunk %d context mismatch at line %d and fuzzy relocation exceeded comparison budget", relPath, hi+1, h.oldStart)
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		lineNums := make([]string, len(matches))
+		for i := range matches {
+			lineNums[i] = strconv.Itoa(matches[i] + 1)
+		}
+		return 0, newPatchContextMismatchErrorf("%s: hunk %d context mismatch at line %d and fuzzy relocation is ambiguous (%d matching locations at lines %s)", relPath, hi+1, h.oldStart, len(matches), strings.Join(lineNums, ", "))
+	}
+
+	if exactIdx < origIdx {
+		return 0, newPatchContextMismatchErrorf("%s: hunk %d overlaps previous hunk (expected line >= %d, got %d)", relPath, hi+1, origIdx+1, h.oldStart)
+	}
+	if exactIdx > len(origLines) {
+		return 0, newPatchContextMismatchErrorf("%s: hunk %d starts at line %d beyond EOF (%d lines)", relPath, hi+1, h.oldStart, len(origLines))
+	}
+	return exactIdx, nil
 }
