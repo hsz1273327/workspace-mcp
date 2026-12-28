@@ -166,13 +166,15 @@ func matchCargoArgs(args []string) bool {
 		}
 		name, hasEq := splitFlagName(a)
 		switch name {
-		case "--all", "--workspace", "--all-targets", "--all-features", "--no-default-features",
-			"--lib", "--bins", "--tests", "--doc", "--release", "--locked", "--frozen", "--offline",
+		//Why: Exclude subset selectors (`--doc`, `--lib`, `--bins`, `--tests`, `-p`/`--package`,
+		// `-F`/`--features`, `--no-default-features`) that can exit 0 with zero tests executed.
+		case "--all", "--workspace", "--all-targets", "--all-features",
+			"--release", "--locked", "--frozen", "--offline",
 			"-q", "--quiet", "-v", "--verbose", "--nocapture":
 			if hasEq {
 				return false
 			}
-		case "-p", "--package", "-F", "--features", "--target", "-j", "--jobs", "--profile":
+		case "--target", "-j", "--jobs", "--profile":
 			if !hasEq {
 				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 					return false

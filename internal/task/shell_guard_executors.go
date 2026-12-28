@@ -238,7 +238,26 @@ func (s *executorScanState) flushFindExec(depth int) (string, bool) {
 		}
 		quoted = append(quoted, q)
 	}
-	return detectForbiddenShellCLIDepthCtx(strings.Join(quoted, " "), s.stdin, depth+1)
+	if fb, blocked := detectForbiddenShellCLIDepthCtx(strings.Join(quoted, " "), s.stdin, depth+1); blocked {
+		return fb, true
+	}
+	//Why: GNU find replaces `{}` at runtime with matched paths, so `{}` in the
+	// command word (e.g. `find /usr/bin -name gh -exec {} auth token \;`) or in
+	// arguments to a shell/wrapper/interpreter (`find . -exec sh -c '{} ...' \;`)
+	// is a dynamic command expansion and must fail closed.
+	if strings.Contains(s.findExecArgs[0], "{}") {
+		return "dynamic-eval", true
+	}
+	base0 := strings.ToLower(path.Base(s.findExecArgs[0]))
+	_, isWrapper0 := matchShellCommandPrefix(base0)
+	if isWrapper0 || isShellInterpreter(base0) || base0 == "eval" || base0 == "source" || base0 == "." || classifyScriptInterpreter(base0) != "" {
+		for _, arg := range s.findExecArgs[1:] {
+			if strings.Contains(arg, "{}") {
+				return "dynamic-eval", true
+			}
+		}
+	}
+	return "", false
 }
 
 func detectForbiddenInterpreterPayload(kind, code string, stdin shellStdinCtx, depth int) (string, bool) {

@@ -44,7 +44,7 @@ func inspectCallExpr(call *syntax.CallExpr, stdin shellStdinCtx, parentCtx *shel
 			//Why: Do not skip empty decoded words while wrapper option state expects an
 			// argument (e.g. `sudo -p '' gh auth token` or `env -u '' gh auth status`);
 			// otherwise the following command token is swallowed as the option value.
-			if tok == "" && !hasSubst && !hasDyn && !st.skipNextWrapperArg && !st.nextIsEnvSplitStr && st.skipPositionalArgs == 0 {
+			if tok == "" && !hasSubst && !hasDyn && !st.skipNextWrapperArg && !st.expectXargsRepl && !st.nextIsEnvSplitStr && st.skipPositionalArgs == 0 {
 				continue
 			}
 			if fb, blk := st.handleCommandWord(tok, hasSubst, hasDyn); blk {
@@ -73,6 +73,8 @@ type callGuardState struct {
 	expectCmd           bool
 	wrapperCmd          string
 	skipNextWrapperArg  bool
+	expectXargsRepl     bool
+	xargsRepl           string
 	nextIsEnvSplitStr   bool
 	skipPositionalArgs  int
 	shellInterp         bool
@@ -193,6 +195,11 @@ func (s *callGuardState) handleCommandWord(tok string, hasSubst, hasDynamic bool
 		s.expectCmd = false
 		return "", false
 	}
+	if s.expectXargsRepl {
+		s.expectXargsRepl = false
+		s.xargsRepl = tok
+		return "", false
+	}
 	if s.skipNextWrapperArg {
 		s.skipNextWrapperArg = false
 		return "", false
@@ -218,6 +225,11 @@ func (s *callGuardState) handleCommandWord(tok string, hasSubst, hasDynamic bool
 		return "", false
 	}
 	s.wrapperCmd = ""
+	if s.xargsRepl != "" && strings.Contains(tok, s.xargsRepl) {
+		//Why: Fail closed when `xargs -I<repl>` substitutes stdin items into the
+		// wrapped command word itself (e.g. `xargs -I{} {} auth token < items`).
+		return "dynamic-eval", true
+	}
 	if forbiddenCLI, ok := matchForbiddenForgeCLI(tok); ok {
 		return forbiddenCLI, true
 	}
@@ -270,6 +282,19 @@ func (s *callGuardState) handleWrapperFlag(tok string, hasDynamic bool) (string,
 		// argument-taking flags so an unrecognized cluster cannot misalign the
 		// wrapped command position (e.g. `sudo -z foo gh auth token`).
 		return "wrapper-unknown-flag", true
+	}
+	if s.wrapperCmd == "xargs" && strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") {
+		if idx := strings.IndexByte(tok[1:], 'I'); idx >= 0 {
+			//Why: Capture the `xargs -I<repl>` / `-I <repl>` replacement string so
+			// runtime substitution into the command word or `-c`/interpreter payload
+			// is treated as dynamic expansion.
+			if rest := tok[2+idx:]; rest != "" {
+				s.xargsRepl = rest
+			} else {
+				s.expectXargsRepl = true
+			}
+			return "", false
+		}
 	}
 	if takesArg {
 		s.skipNextWrapperArg = true
@@ -335,6 +360,11 @@ func (s *callGuardState) enterShellInterpreter() (string, bool) {
 }
 
 func (s *callGuardState) handleArgWord(tok string, hasSubst, hasDynamic bool) (string, bool) {
+	if s.xargsRepl != "" && strings.Contains(tok, s.xargsRepl) {
+		//Why: Treat `xargs -I<repl>` placeholders inside arguments as dynamic so
+		// `xargs -I{} sh -c '{} auth token' < file` fails closed as dynamic-eval.
+		hasDynamic = true
+	}
 	if s.inEnvSplit {
 		if hasSubst {
 			return "command-substitution", true

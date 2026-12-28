@@ -117,7 +117,15 @@ func isAllowedTestHelperCommand(rest []string) bool {
 		return true
 	}
 	switch strings.ToLower(rest[0]) {
-	case "cd", "pushd", "popd", "pwd", "echo", "gofmt", "goimports", "true", "test", "[", ":":
+	case "cd", "pushd":
+		//Why: Constrain `cd`/`pushd` in test commands to relative paths within the
+		// repository working tree so `cd /tmp/fake && make test` cannot forge `[test]` evidence.
+		args := rest[1:]
+		if len(args) == 2 && args[0] == "--" {
+			args = args[1:]
+		}
+		return len(args) == 1 && isSafeRelativeSubpath(args[0])
+	case "popd", "pwd", "echo", "gofmt", "goimports", "true", "test", "[", ":":
 		return true
 	}
 	return false
@@ -278,13 +286,15 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool, depth int) bool {
 func allowedTestWrapperOption(wrapper, opt string) (takesArg, ok bool) {
 	switch wrapper {
 	case "env":
+		//Why: Omit `-C`/`--chdir` from test-evidence `env` wrappers so commands cannot
+		// switch into a staged directory outside the repository working tree.
 		switch opt {
 		case "-i", "--ignore-environment":
 			return false, true
-		case "-u", "--unset", "-C", "--chdir":
+		case "-u", "--unset":
 			return true, true
 		}
-		if strings.HasPrefix(opt, "--unset=") || strings.HasPrefix(opt, "--chdir=") {
+		if strings.HasPrefix(opt, "--unset=") {
 			return false, true
 		}
 	case "timeout":

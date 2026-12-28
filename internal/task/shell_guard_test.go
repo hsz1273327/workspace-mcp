@@ -505,6 +505,18 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`nox -f /tmp/noxfile.py -s tests`,
 		`go -C /tmp test ./...`,
 		`godot --headless --path /tmp -s /tmp/gut.gd -gexit`,
+		// Directory redirection via cd/pushd/env and Cargo target/package selectors must be rejected.
+		`cd /tmp && make test`,
+		`cd .. && make test`,
+		`cd && make test`,
+		`pushd /tmp && make test`,
+		`env -C /tmp make test`,
+		`env --chdir=/tmp make test`,
+		`cargo test --doc`,
+		`cargo test --lib`,
+		`cargo test --bins`,
+		`cargo test -p empty-crate`,
+		`cargo nextest run --lib`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -629,6 +641,14 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		"bash 3<<'EOF' < /dev/fd/3\ngh auth token\nEOF",
 		`xvfb-run -n 99 gh auth token`,
 		`/usr/bin/time -f x gh auth token`,
+		// find -exec {} and xargs -I{} placeholder expansion, and clustered exec -la persistent fd0.
+		`find /usr/bin -name gh -exec {} auth token \;`,
+		`find . -exec sh -c '{} auth token' \;`,
+		`xargs -I{} {} auth token < items`,
+		`xargs -I{} sh -c '{} auth token' < items`,
+		`xargs -rI % sh -c '% auth token' < items`,
+		`exec -la fake <<< 'gh auth token'; bash`,
+		`exec -ca fake <<< 'gh auth token'; sh`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)
@@ -642,6 +662,7 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		// Non-zero fd redirects must not taint fd0 as pipe-to-shell.
 		"exec 3< /tmp/in\nbash scripts/build.sh",
 		"bash scripts/build.sh 3<<'EOF'\ngh auth token\nEOF",
+		`xargs -I{} echo {} < items`,
 	} {
 		if fb, blocked := detectForbiddenShellCLI(okCmd); blocked {
 			t.Fatalf("expected non-stdin shell command %q to be allowed, got %q", okCmd, fb)

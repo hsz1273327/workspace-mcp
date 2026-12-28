@@ -155,11 +155,17 @@ func isPersistentExecStdinRedir(stmt *syntax.Stmt, stdin shellStdinCtx, depth in
 			if tok == "--" {
 				return i+1 >= len(call.Args), "", false
 			}
-			if tok == "-a" {
-				i++
-				continue
-			}
 			if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+				//Why: Parse clustered `exec` options (`-la fake`, `-ca fake`, `-aNAME`)
+				// getopt-style via parseWrapperFlag so `-a`'s arg0 is never mistaken for
+				// a command word that suppresses persistent fd0 redirection propagation.
+				takesNextArg, unknown := parseWrapperFlag("exec", tok)
+				if unknown {
+					return true, "", false
+				}
+				if takesNextArg {
+					i++
+				}
 				continue
 			}
 			return false, "", false
