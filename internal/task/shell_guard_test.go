@@ -666,3 +666,45 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestRev602Regressions(t *testing.T) {
+	for _, bad := range []string{
+		`go test -- ./does-not-exist/...`,
+		`go vet -- ./does-not-exist/...`,
+		`make lint-fix test`,
+		`mvn test deploy`,
+		`mvn test-compile test`,
+		`gradle test clean`,
+	} {
+		if isRecognizedTestCommand(bad) {
+			t.Fatalf("expected %q to be rejected by isRecognizedTestCommand", bad)
+		}
+	}
+	for _, ok := range []string{
+		`make test lint`,
+		`mvn test verify`,
+		`gradle test check`,
+	} {
+		if !isRecognizedTestCommand(ok) {
+			t.Fatalf("expected %q to be accepted by isRecognizedTestCommand", ok)
+		}
+	}
+	for _, code := range []string{
+		"command-substitution",
+		"parse-error",
+		"pipe-to-shell",
+		"nested-shell",
+		"shell-stdin",
+		"brace-expansion",
+		"wrapper-unknown-flag",
+		"source-dynamic",
+		"source-stdin",
+		"dynamic-eval",
+		"nesting-depth",
+	} {
+		err := formatForbiddenShellCLIError("run_bash", code)
+		if strings.Contains(err.Error(), "direct invocation of") {
+			t.Fatalf("formatForbiddenShellCLIError(%q) fell through to default forge CLI message: %v", code, err)
+		}
+	}
+}

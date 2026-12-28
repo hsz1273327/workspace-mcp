@@ -328,3 +328,24 @@ func matchForbiddenForgeCLI(tok string) (string, bool) {
 	}
 	return "", false
 }
+
+// scanUnquotedHdocSubsts inspects an unquoted heredoc body for command/process
+// substitutions without recursive string re-parsing. In mvdan.cc/sh/v3 v3.13.1,
+// a line continuation splitting `$` and `(` emits adjacent *syntax.Lit parts;
+// fail closed directly on that boundary as command-substitution.
+func scanUnquotedHdocSubsts(w *syntax.Word, inPipe bool, depth int) (string, bool) {
+	if _, fb, blk := scanNodeSubsts(w, inPipe, depth); blk {
+		return fb, true
+	}
+	for i := 0; i+1 < len(w.Parts); i++ {
+		left, okL := w.Parts[i].(*syntax.Lit)
+		right, okR := w.Parts[i+1].(*syntax.Lit)
+		if !okL || !okR {
+			continue
+		}
+		if strings.HasSuffix(left.Value, "$") && strings.HasPrefix(right.Value, "(") {
+			return "command-substitution", true
+		}
+	}
+	return "", false
+}

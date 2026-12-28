@@ -24,6 +24,18 @@ func formatForbiddenShellCLIError(toolName, forbidden string) error {
 		return fmt.Errorf("nested shell execution (eval, sh/bash -c, or env -S) is not allowed in %s; run the command directly in the script instead (or use forge_workflow for gh/tea)", toolName)
 	case "shell-stdin":
 		return fmt.Errorf("reading shell commands from stdin or dynamic script paths (bare sh/bash, -s, heredoc, or /dev/fd/*) is not allowed in %s; pass a literal script file path or invoke commands directly", toolName)
+	case "brace-expansion":
+		return fmt.Errorf("brace expansion in command or shell-option position is not allowed in %s; write explicit commands instead", toolName)
+	case "wrapper-unknown-flag":
+		return fmt.Errorf("unrecognized wrapper option flag is not allowed in %s; use standard flags or invoke the target command directly", toolName)
+	case "source-dynamic":
+		return fmt.Errorf("dynamic path in source/. is not allowed in %s; pass a literal script file path", toolName)
+	case "source-stdin":
+		return fmt.Errorf("sourcing from stdin or /dev/fd/* is not allowed in %s; pass a literal script file path", toolName)
+	case "dynamic-eval":
+		return fmt.Errorf("dynamic script path or operand is not allowed in %s; pass a literal path or invoke commands directly", toolName)
+	case "nesting-depth":
+		return fmt.Errorf("excessive command/process substitution nesting depth is not allowed in %s; simplify the script", toolName)
 	default:
 		return fmt.Errorf("direct invocation of %q is not allowed in %s; use forge_workflow instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
 	}
@@ -106,7 +118,7 @@ func inspectShellStmt(stmt *syntax.Stmt, inPipe bool, depth int) (string, bool) 
 			}
 		}
 		if r.Hdoc != nil && !isHeredocDelimiterQuoted(r.Word) {
-			if _, fb, blk := scanNodeSubsts(r.Hdoc, inPipe, depth); blk {
+			if fb, blk := scanUnquotedHdocSubsts(r.Hdoc, inPipe, depth); blk {
 				return fb, true
 			}
 		}

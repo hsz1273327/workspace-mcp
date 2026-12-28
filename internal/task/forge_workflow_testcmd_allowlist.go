@@ -6,7 +6,7 @@ import (
 
 // Why: Minimal per-runner option allowlists fail closed by default instead of
 // chasing tool-specific config overrides, directory redirections, or optional-arg
-// flags. Multi-directory repos can use `cd sub && <test-cmd>` directly.
+// flags. Multi-directory repos can pass a subdirectory `work_dir` directly.
 
 func matchGoTestArgs(args []string) bool {
 	if len(args) == 0 || (args[0] != "test" && args[0] != "vet") {
@@ -15,7 +15,9 @@ func matchGoTestArgs(args []string) bool {
 	for i := 1; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			break
+			//Why: Reject `--` so trailing package patterns (`go test -- ./nonexistent/...`)
+			// or forwarded test binary flags cannot bypass the root-package allowlist.
+			return false
 		}
 		if !strings.HasPrefix(a, "-") {
 			//Why: Allow only repo-root package targets (`.` or `./...`) so
@@ -230,9 +232,12 @@ func matchJVMBuildArgs(cmd string, args []string) bool {
 			}
 			continue
 		}
-		if isAllowedJVMTestGoal(isGradle, a) {
-			matchedGoal = true
+		if !isAllowedJVMTestGoal(isGradle, a) {
+			//Why: Fail closed on any disallowed goal (e.g. `mvn test deploy`,
+			// `gradle test clean`) so mutating targets cannot piggyback on `test`.
+			return false
 		}
+		matchedGoal = true
 	}
 	return matchedGoal
 }
@@ -276,9 +281,12 @@ func matchMakeLikeArgs(cmd string, args []string) bool {
 			}
 			continue
 		}
-		if isAllowedMakeTarget(a) {
-			matchedTarget = true
+		if !isAllowedMakeTarget(a) {
+			//Why: Fail closed on any disallowed target (e.g. `make lint-fix test`)
+			// so mutating/helper targets cannot piggyback on an allowed test target.
+			return false
 		}
+		matchedTarget = true
 	}
 	return matchedTarget
 }
