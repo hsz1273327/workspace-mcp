@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -163,6 +164,17 @@ func (s *Service) MaxFileBytes() int64 {
 // Ping checks connectivity to the backing preview Store.
 func (s *Service) Ping(ctx context.Context) error {
 	return s.store.Ping(ctx)
+}
+
+// Close releases resources held by the backing Store if it implements io.Closer.
+func (s *Service) Close() error {
+	if s == nil {
+		return nil
+	}
+	if closer, ok := s.store.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // RegisterRoutes invokes register for each HTTP route owned by this preview Service.

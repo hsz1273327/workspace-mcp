@@ -1,8 +1,11 @@
 package preview
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -60,5 +63,45 @@ func TestNewRedisStoreRejectsUnsupportedSchemesAndInvalidDB(t *testing.T) {
 		if _, err := NewRedisStore(RedisOptions{URL: badURL}); err == nil {
 			t.Fatalf("expected URL %q to be rejected", badURL)
 		}
+	}
+}
+
+func TestRound27RedisStoreRejectsOversizedDeclaredLengthBeforeAllocating(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		r := bufio.NewReader(conn)
+		_, _ = readRESPArray(r)
+		// Advertise a 1 TB bulk reply without sending any body bytes.
+		_, _ = io.WriteString(conn, "$999999999999\r\n")
+		time.Sleep(2 * time.Second)
+	}()
+
+	store, err := NewRedisStore(RedisOptions{
+		URL:               "redis://" + ln.Addr().String(),
+		MaxBulkReplyBytes: 512,
+		IOTimeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewRedisStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	start := time.Now()
+	_, _, err = store.Get(context.Background(), "huge-declared")
+	if err == nil || !strings.Contains(err.Error(), "exceeds safety cap 512") {
+		t.Fatalf("expected pre-allocation safety cap error, got %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("expected immediate rejection before reading body, took %v", time.Since(start))
 	}
 }

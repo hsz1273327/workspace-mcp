@@ -11,6 +11,7 @@ func TestNewService_EnforcesMinimumSigningSecretLength(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRedisStore: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 
 	for _, bad := range []string{"short", strings.Repeat("a", 31)} {
 		_, err := NewService(Options{
