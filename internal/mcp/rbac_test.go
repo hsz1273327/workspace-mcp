@@ -270,6 +270,18 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 	}); err == nil && (res == nil || !res.IsError) {
 		t.Fatal("expected reader-a CallTool(forge_workflow action=pr_create) to be rejected")
 	}
+	for _, writeAction := range []map[string]any{
+		{"work_dir": "github.com/org/repo-a", "action": "milestone_edit", "milestone_number": 1, "state": "closed"},
+		{"work_dir": "github.com/org/repo-a", "action": "milestone_close", "milestone_number": 1},
+		{"work_dir": "github.com/org/repo-a", "action": "issue_reopen", "issue_number": 1},
+	} {
+		if res, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
+			Name:      "forge_workflow",
+			Arguments: writeAction,
+		}); err == nil && (res == nil || !res.IsError) {
+			t.Fatalf("expected reader-a CallTool(forge_workflow action=%v) to be rejected", writeAction["action"])
+		}
+	}
 	if _, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
 		Name:      "run_bash",
 		Arguments: map[string]any{"work_dir": "github.com/org/repo-a", "script": "echo hi"},
