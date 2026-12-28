@@ -2,24 +2,22 @@ package security
 
 import (
 	"context"
-	"crypto"
-	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"math/big"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
 )
 
 func jwksRefreshCooldown(interval time.Duration) time.Duration {
@@ -33,29 +31,13 @@ func jwksRefreshCooldown(interval time.Duration) time.Duration {
 	return maxJWKSRefreshCooldown
 }
 
-type jwksResponse struct {
-	Keys []jwkKey `json:"keys"`
-}
-
-type jwkKey struct {
-	Kid string `json:"kid"`
-	Kty string `json:"kty"`
-	Alg string `json:"alg"`
-	Crv string `json:"crv"`
-	N   string `json:"n"`
-	E   string `json:"e"`
-	X   string `json:"x"`
-	Y   string `json:"y"`
+type rawJWKSResponse struct {
+	Keys []json.RawMessage `json:"keys"`
 }
 
 type oidcMetadata struct {
 	JWKSURI          string `json:"jwks_uri"`
 	UserInfoEndpoint string `json:"userinfo_endpoint"`
-}
-
-type jwtHeader struct {
-	Alg string `json:"alg"`
-	Kid string `json:"kid"`
 }
 
 type flexBool bool
@@ -98,69 +80,49 @@ func verifyJWTWithCache(
 	nowFunc func() time.Time,
 	getKeyFn func(context.Context, string) (any, error),
 ) (*jwtClaims, error) {
-	parts := strings.Split(rawToken, ".")
-	if len(parts) != 3 {
-		return nil, errors.New("malformed jwt")
-	}
-
-	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	//Why: Parse compact JWS with an explicit asymmetric-only algorithm allowlist
+	// via go-jose/v4 so alg:none, HS256 key-confusion, and malformed tokens
+	// fail closed before key lookup or cryptographic verification.
+	tok, err := jwt.ParseSigned(rawToken, []jose.SignatureAlgorithm{jose.RS256, jose.ES256})
 	if err != nil {
-		return nil, fmt.Errorf("decode header: %w", err)
+		return nil, fmt.Errorf("parse jwt: %w", err)
 	}
-	var hdr jwtHeader
-	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
-		return nil, fmt.Errorf("unmarshal header: %w", err)
+	if len(tok.Headers) != 1 {
+		return nil, errors.New("malformed jwt headers")
 	}
-	if hdr.Alg != "RS256" && hdr.Alg != "ES256" {
-		return nil, fmt.Errorf("unsupported jwt alg %q", hdr.Alg)
+	hdr := tok.Headers[0]
+	if _, hasCrit := hdr.ExtraHeaders["crit"]; hasCrit {
+		return nil, errors.New("unsupported jwt crit header")
 	}
-	if hdr.Kid == "" {
+	if hdr.KeyID == "" {
 		return nil, errors.New("jwt missing kid")
 	}
 
-	pubKey, err := getKeyFn(ctx, hdr.Kid)
+	pubKey, err := getKeyFn(ctx, hdr.KeyID)
 	if err != nil {
 		return nil, err
 	}
 
-	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return nil, fmt.Errorf("decode signature: %w", err)
-	}
-	signingInput := parts[0] + "." + parts[1]
-	digest := sha256.Sum256([]byte(signingInput))
-
-	switch hdr.Alg {
-	case "RS256":
-		rsaPub, ok := pubKey.(*rsa.PublicKey)
-		if !ok {
+	//Why: Explicitly bind the JWS alg header to the cached public key type
+	// before calling go-jose/v4 Claims verification so cross-algorithm key reuse
+	// fails closed.
+	switch jose.SignatureAlgorithm(hdr.Algorithm) {
+	case jose.RS256:
+		if _, ok := pubKey.(*rsa.PublicKey); !ok {
 			return nil, errors.New("jwt alg RS256 does not match jwk key type")
 		}
-		if err := rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, digest[:], sigBytes); err != nil {
-			return nil, fmt.Errorf("invalid jwt signature: %w", err)
-		}
-	case "ES256":
+	case jose.ES256:
 		ecPub, ok := pubKey.(*ecdsa.PublicKey)
 		if !ok || ecPub.Curve != elliptic.P256() {
 			return nil, errors.New("jwt alg ES256 does not match jwk key type")
 		}
-		if len(sigBytes) != 64 {
-			return nil, errors.New("invalid ES256 signature length")
-		}
-		r := new(big.Int).SetBytes(sigBytes[:32])
-		s := new(big.Int).SetBytes(sigBytes[32:])
-		if !ecdsa.Verify(ecPub, digest[:], r, s) {
-			return nil, errors.New("invalid jwt signature")
-		}
+	default:
+		return nil, fmt.Errorf("unsupported jwt alg %q", hdr.Algorithm)
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, fmt.Errorf("decode payload: %w", err)
-	}
 	var claims jwtClaims
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return nil, fmt.Errorf("unmarshal claims: %w", err)
+	if err := tok.Claims(pubKey, &claims); err != nil {
+		return nil, fmt.Errorf("invalid jwt signature: %w", err)
 	}
 
 	if strings.TrimRight(claims.Iss, "/") != expectedIssuer {
@@ -387,30 +349,18 @@ func fetchJWKSKeys(ctx context.Context, client *http.Client, jwksURL string) (ma
 		return nil, fmt.Errorf("fetch jwks unexpected status %d", resp.StatusCode)
 	}
 
-	var payload jwksResponse
+	var payload rawJWKSResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOAuthRespBytes)).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("decode jwks: %w", err)
 	}
 
 	parsed := make(map[string]any, len(payload.Keys))
-	for _, k := range payload.Keys {
-		if k.Kid == "" {
+	for _, rawKey := range payload.Keys {
+		kid, pub, err := parseJWKPublicKey(rawKey)
+		if err != nil {
 			continue
 		}
-		switch k.Kty {
-		case "RSA":
-			pub, err := parseRSAPublicKey(k.N, k.E)
-			if err == nil {
-				parsed[k.Kid] = pub
-			}
-		case "EC":
-			if k.Crv == "P-256" {
-				pub, err := parseECP256PublicKey(k.X, k.Y)
-				if err == nil {
-					parsed[k.Kid] = pub
-				}
-			}
-		}
+		parsed[kid] = pub
 	}
 	if len(parsed) == 0 {
 		return nil, errors.New("jwks contained no valid RSA or EC P-256 keys")
@@ -418,69 +368,67 @@ func fetchJWKSKeys(ctx context.Context, client *http.Client, jwksURL string) (ma
 	return parsed, nil
 }
 
-func parseRSAPublicKey(nStr, eStr string) (*rsa.PublicKey, error) {
-	nBytes, err := base64.RawURLEncoding.DecodeString(nStr)
-	if err != nil {
-		return nil, err
+// parseJWKPublicKey decodes a single JWK entry via go-jose/v4 and enforces
+// workspace-mcp's public-signing-only key policy (RSA 2048..8192-bit or EC P-256).
+func parseJWKPublicKey(raw json.RawMessage) (string, any, error) {
+	var jwk jose.JSONWebKey
+	if err := json.Unmarshal(raw, &jwk); err != nil {
+		return "", nil, err
 	}
-	eBytes, err := base64.RawURLEncoding.DecodeString(eStr)
-	if err != nil {
-		return nil, err
+	if jwk.KeyID == "" {
+		return "", nil, errors.New("jwk missing kid")
 	}
-	//Why: Bound RSA modulus and exponent sizes from untrusted JWKS payloads to
-	// reject weak keys (<2048 bits), oversized DoS keys (>8192 bits), even moduli,
-	// and exponents outside crypto/rsa's 3 <= E <= math.MaxInt32 odd contract.
-	if len(eBytes) == 0 || len(eBytes) > 4 {
-		return nil, errors.New("invalid RSA exponent length")
+	if !jwk.Valid() || !jwk.IsPublic() {
+		return "", nil, errors.New("jwk is not a valid public key")
 	}
-	if len(nBytes) > 1025 {
-		return nil, fmt.Errorf("invalid RSA modulus byte length: %d", len(nBytes))
+	//Why: Reject encryption-only (use="enc") or non-signature JWKs so they
+	// cannot be accepted for JWT signature verification.
+	if jwk.Use != "" && jwk.Use != "sig" {
+		return "", nil, fmt.Errorf("unsupported jwk use %q", jwk.Use)
 	}
-	var e uint64
-	for _, b := range eBytes {
-		e = (e << 8) | uint64(b)
+	switch pub := jwk.Key.(type) {
+	case *rsa.PublicKey:
+		if jwk.Algorithm != "" && jwk.Algorithm != string(jose.RS256) {
+			return "", nil, fmt.Errorf("unsupported RSA jwk alg %q", jwk.Algorithm)
+		}
+		if err := validateRSAPublicKey(pub); err != nil {
+			return "", nil, err
+		}
+		return jwk.KeyID, pub, nil
+	case *ecdsa.PublicKey:
+		if jwk.Algorithm != "" && jwk.Algorithm != string(jose.ES256) {
+			return "", nil, fmt.Errorf("unsupported EC jwk alg %q", jwk.Algorithm)
+		}
+		if pub.Curve != elliptic.P256() {
+			return "", nil, errors.New("unsupported EC curve")
+		}
+		if _, err := pub.ECDH(); err != nil {
+			return "", nil, fmt.Errorf("invalid P-256 EC public key: %w", err)
+		}
+		return jwk.KeyID, pub, nil
+	default:
+		return "", nil, errors.New("unsupported jwk key type")
 	}
-	if e < 3 || e > math.MaxInt32 || e%2 == 0 {
-		return nil, errors.New("invalid RSA exponent")
-	}
-	n := new(big.Int).SetBytes(nBytes)
-	bitLen := n.BitLen()
-	if bitLen < 2048 || bitLen > 8192 {
-		return nil, fmt.Errorf("invalid RSA modulus size: %d bits", bitLen)
-	}
-	if n.Bit(0) == 0 {
-		return nil, errors.New("invalid RSA modulus: even")
-	}
-	return &rsa.PublicKey{
-		N: n,
-		E: int(e),
-	}, nil
 }
 
-func parseECP256PublicKey(xStr, yStr string) (*ecdsa.PublicKey, error) {
-	xBytes, err := base64.RawURLEncoding.DecodeString(xStr)
-	if err != nil {
-		return nil, err
+func validateRSAPublicKey(pub *rsa.PublicKey) error {
+	//Why: Bound RSA modulus and exponent sizes from untrusted JWKS payloads to
+	// reject weak keys (<2048 bits), oversized DoS keys (>jose.MaxRSAModulusBits),
+	// even moduli, and exponents outside crypto/rsa's 3 <= E <= math.MaxInt32 odd contract.
+	if pub == nil || pub.N == nil {
+		return errors.New("invalid RSA public key")
 	}
-	yBytes, err := base64.RawURLEncoding.DecodeString(yStr)
-	if err != nil {
-		return nil, err
+	if pub.E < 3 || pub.E > math.MaxInt32 || pub.E%2 == 0 {
+		return errors.New("invalid RSA exponent")
 	}
-	if len(xBytes) == 0 || len(xBytes) > 32 || len(yBytes) == 0 || len(yBytes) > 32 {
-		return nil, errors.New("invalid P-256 coordinate length")
+	bitLen := pub.N.BitLen()
+	if bitLen < 2048 || bitLen > jose.MaxRSAModulusBits {
+		return fmt.Errorf("invalid RSA modulus size: %d bits", bitLen)
 	}
-	uncompressed := make([]byte, 65)
-	uncompressed[0] = 0x04
-	copy(uncompressed[1+(32-len(xBytes)):33], xBytes)
-	copy(uncompressed[33+(32-len(yBytes)):65], yBytes)
-	if _, err := ecdh.P256().NewPublicKey(uncompressed); err != nil {
-		return nil, fmt.Errorf("invalid P-256 EC public key: %w", err)
+	if pub.N.Bit(0) == 0 {
+		return errors.New("invalid RSA modulus: even")
 	}
-	return &ecdsa.PublicKey{
-		Curve: elliptic.P256(),
-		X:     new(big.Int).SetBytes(xBytes),
-		Y:     new(big.Int).SetBytes(yBytes),
-	}, nil
+	return nil
 }
 
 func validateDiscoveredJWKSURL(issuer, raw string) error {

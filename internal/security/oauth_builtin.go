@@ -136,11 +136,6 @@ type builtinTokenResponse struct {
 	Scope        string `json:"scope,omitempty"`
 }
 
-type builtinJWTHeader struct {
-	Alg string `json:"alg"`
-	Typ string `json:"typ"`
-}
-
 type builtinJWTClaims struct {
 	Iss      string `json:"iss"`
 	Sub      string `json:"sub"`
@@ -153,7 +148,7 @@ type builtinJWTClaims struct {
 	Jti      string `json:"jti"`
 }
 
-// BuiltinOAuthServer implements a zero-third-party single-user OAuth 2.0 Authorization Server
+// BuiltinOAuthServer implements a self-hosted single-user OAuth 2.0 Authorization Server
 // and Bearer Resource Server verifier (RFC 8414 + OAuth 2.1 Authorization Code + mandatory PKCE S256
 // + refresh token rotation).
 type BuiltinOAuthServer struct {
