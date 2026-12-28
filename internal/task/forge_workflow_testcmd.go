@@ -24,6 +24,12 @@ func isRecognizedTestCommandDepth(command string, depth int) bool {
 	if err != nil || len(file.Stmts) == 0 {
 		return false
 	}
+	if hasTestCmdOrProcSubst(file) {
+		//Why: Reject command/process substitutions (`$(...)`, `<(...)`, `>(...)`) anywhere
+		// in a test-evidence command (including helper args like `: $(printf ... > Makefile)`
+		// and `[[ -n $(...) ]]`) so arbitrary staging/side-effect commands cannot hide inside helpers.
+		return false
+	}
 
 	//Why: Strict allowlist contract (instead of simulating Bash control flow / errexit):
 	//   1) A single top-level statement: simple CallExpr, optional `time`, or terminal `&&`
@@ -500,6 +506,22 @@ func hasBraceExpansion(w *syntax.Word) bool {
 			return false
 		}
 		if be, ok := n.(*syntax.BraceExp); ok && isActiveBraceExp(be) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func hasTestCmdOrProcSubst(n syntax.Node) bool {
+	found := false
+	syntax.Walk(n, func(cur syntax.Node) bool {
+		if found || cur == nil {
+			return false
+		}
+		switch cur.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
 			found = true
 			return false
 		}

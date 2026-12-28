@@ -488,6 +488,11 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`python3 -m unittest discover -p DoesNotMatch.py`,
 		`ctest -j -N`,
 		`ctest --parallel -N`,
+		// Command/process substitutions inside helper args or test/arithm clauses must be rejected.
+		`: $(printf 'test:\n\ttrue\n' > Makefile) && make test`,
+		`echo $(printf 'test:\n\ttrue\n' > Makefile) && make test`,
+		"set -e\n[[ -n $(printf 'test:\n\ttrue\n' > Makefile) ]]\nmake test",
+		`[[ -n $(printf 'test:\n\ttrue\n' > Makefile) ]] && make test`,
 	} {
 		if isRecognizedTestCommand(bad) {
 			t.Fatalf("expected disallowed builtin/masking test command %q to be rejected", bad)
@@ -617,6 +622,10 @@ func TestDetectForbiddenShellCLI_ASTBoundaries(t *testing.T) {
 		`timeout -vk5s 30s gh auth token`,
 		`echo x | xargs -rP 2 gh auth token`,
 		`echo x | xargs -re sh -c 'gh auth token'`,
+		// Wrapper long options requiring an argument and unknown long options must not misalign command.
+		`echo x | xargs --process-slot-var P gh auth token`,
+		`env --argv0 fake gh auth token`,
+		`sudo --unknown-flag arg gh auth token`,
 	} {
 		if _, blocked := detectForbiddenShellCLI(blockedSource); !blocked {
 			t.Fatalf("expected source/dot stdin/procsubst command %q to be blocked", blockedSource)

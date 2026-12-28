@@ -362,34 +362,50 @@ func parseShellInterpShortFlag(tok string) (hasCmdFlag, takesOptArg bool) {
 	return hasCmdFlag, takesOptArg
 }
 
-func parseEnvWrapperFlag(tok string) (inlineSplit string, expectSplitNext, expectOtherNext bool) {
+func parseEnvWrapperFlag(tok string) (inlineSplit string, expectSplitNext, expectOtherNext, unknownFlag bool) {
 	if tok == "-S" || tok == "--split-string" {
-		return "", true, false
+		return "", true, false, false
 	}
 	if strings.HasPrefix(tok, "--split-string=") {
-		return strings.TrimPrefix(tok, "--split-string="), false, false
+		return strings.TrimPrefix(tok, "--split-string="), false, false, false
 	}
-	if tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" {
-		return "", false, true
+	if strings.HasPrefix(tok, "--") {
+		if strings.Contains(tok, "=") {
+			return "", false, false, false
+		}
+		switch tok {
+		case "--unset", "--chdir", "--argv0", "--block-signal", "--default-signal", "--ignore-signal":
+			return "", false, true, false
+		case "--ignore-environment", "--null", "--debug", "--list-signal-handling", "--help", "--version":
+			return "", false, false, false
+		default:
+			//Why: Fail closed on unknown `--` options for `env` so an omitted
+			// argument-taking long flag cannot misalign the wrapped command word.
+			return "", false, false, true
+		}
 	}
-	if strings.HasPrefix(tok, "--") || len(tok) < 2 || tok[0] != '-' {
-		return "", false, false
+	if len(tok) < 2 || tok[0] != '-' {
+		return "", false, false, false
 	}
 	for i := 1; i < len(tok); i++ {
 		switch tok[i] {
 		case 'S':
 			if i == len(tok)-1 {
-				return "", true, false
+				return "", true, false, false
 			}
-			return tok[i+1:], false, false
-		case 'u', 'C':
+			return tok[i+1:], false, false, false
+		case 'u', 'C', 'a':
 			if i == len(tok)-1 {
-				return "", false, true
+				return "", false, true, false
 			}
-			return "", false, false
+			return "", false, false, false
+		case 'i', '0', 'v':
+			continue
+		default:
+			return "", false, false, true
 		}
 	}
-	return "", false, false
+	return "", false, false, false
 }
 
 // parseWrapperFlag parses wrapper options getopt-style so clustered short options
@@ -400,7 +416,19 @@ func parseWrapperFlag(wrapper, opt string) (takesNextArg, unknownCluster bool) {
 		if strings.Contains(opt, "=") {
 			return false, false
 		}
-		return wrapperLongOptionTakesArg(wrapper, opt), false
+		if wrapperLongOptionTakesArg(wrapper, opt) {
+			return true, false
+		}
+		if wrapperLongOptionIsBool(wrapper, opt) {
+			return false, false
+		}
+		if wrapperHasArgTakingShortFlags(wrapper) {
+			//Why: Fail closed on unknown `--` options for wrappers that accept
+			// argument-taking flags so omitted long options (e.g. `xargs --process-slot-var P`)
+			// cannot consume the next token as the wrapped command word.
+			return false, true
+		}
+		return false, false
 	}
 	if !strings.HasPrefix(opt, "-") || len(opt) < 2 {
 		return false, false
@@ -448,7 +476,34 @@ func wrapperLongOptionTakesArg(wrapper, opt string) bool {
 		return opt == "--adjustment"
 	case "xargs":
 		switch opt {
-		case "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars":
+		case "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars",
+			"--process-slot-var":
+			return true
+		}
+	}
+	return false
+}
+
+func wrapperLongOptionIsBool(wrapper, opt string) bool {
+	switch wrapper {
+	case "sudo":
+		switch opt {
+		case "--askpass", "--background", "--bell", "--edit", "--help", "--list",
+			"--login", "--non-interactive", "--preserve-env", "--remove-timestamp",
+			"--reset-timestamp", "--set-home", "--shell", "--stdin", "--validate", "--version":
+			return true
+		}
+	case "timeout":
+		switch opt {
+		case "--foreground", "--preserve-status", "--verbose", "--help", "--version":
+			return true
+		}
+	case "nice":
+		return opt == "--help" || opt == "--version"
+	case "xargs":
+		switch opt {
+		case "--null", "--exit", "--interactive", "--no-run-if-empty", "--open-tty",
+			"--show-limits", "--verbose", "--help", "--version":
 			return true
 		}
 	}

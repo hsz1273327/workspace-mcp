@@ -244,7 +244,10 @@ func (s *callGuardState) handleWrapperFlag(tok string, hasDynamic bool) (string,
 		return "", false
 	}
 	if s.wrapperCmd == "env" {
-		inlineSplit, expectSplitNext, expectOtherNext := parseEnvWrapperFlag(tok)
+		inlineSplit, expectSplitNext, expectOtherNext, unknownFlag := parseEnvWrapperFlag(tok)
+		if unknownFlag {
+			return "wrapper-unknown-flag", true
+		}
 		if inlineSplit != "" {
 			if hasDynamic {
 				return "dynamic-eval", true
