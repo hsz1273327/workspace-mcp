@@ -749,3 +749,21 @@ func TestRev622Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestRev646Regressions(t *testing.T) {
+	for _, bad := range []string{
+		`/tmp/time go test ./...`,
+		`./timeout 5 go test ./...`,
+		`~/time go test ./...`,
+		`/tmp/xvfb-run go test ./...`,
+		`godot --test -s scripts/notgut.gd`,
+		`godot -s addons/gut/gut_cmdln.gd -s scripts/notgut.gd`,
+		`godot -s addons/gut/evil.gd`,
+		`godot -s addons/gdunit_evil/x.gd`,
+		`godot -s scripts/gut_cmdln.gd`,
+	} {
+		if isRecognizedTestCommand(bad) {
+			t.Fatalf("expected %q to be rejected by isRecognizedTestCommand", bad)
+		}
+	}
+}

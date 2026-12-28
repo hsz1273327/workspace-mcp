@@ -445,6 +445,7 @@ func matchStandaloneRunnerArgs(cmd string, args []string) bool {
 
 func matchGodotTestArgs(args []string) bool {
 	matchedTest := false
+	seenScript := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") {
@@ -479,6 +480,12 @@ func matchGodotTestArgs(args []string) bool {
 				return false
 			}
 		case "-s", "--script":
+			if seenScript {
+				//Why: Reject duplicate `-s`/`--script` flags because Godot's last
+				// script argument overrides earlier ones.
+				return false
+			}
+			seenScript = true
 			val := ""
 			if hasEq {
 				val = a[len(name)+1:]
@@ -489,12 +496,10 @@ func matchGodotTestArgs(args []string) bool {
 				val = args[i+1]
 				i++
 			}
-			if !isSafeRelativeSubpath(val) {
+			if !isSafeRelativeSubpath(val) || !isAllowedGodotTestScript(val) {
 				return false
 			}
-			if isAllowedGodotTestScript(val) {
-				matchedTest = true
-			}
+			matchedTest = true
 		default:
 			return false
 		}
@@ -535,13 +540,12 @@ func isAllowedMakeTarget(target string) bool {
 // isAllowedGodotTestScript restricts Godot `-s`/`--script` test evidence to known
 // GUT or GdUnit runner entrypoints instead of arbitrary substring matches like `notgut.gd`.
 func isAllowedGodotTestScript(val string) bool {
-	cleaned := strings.ToLower(path.Clean(val))
-	base := path.Base(cleaned)
-	if strings.HasPrefix(cleaned, "addons/gut/") || strings.HasPrefix(cleaned, "addons/gdunit") {
-		return true
-	}
-	switch base {
-	case "gut_cmdln.gd", "gdunit4_console.gd", "gdunit3_console.gd":
+	switch strings.ToLower(path.Clean(val)) {
+	case "addons/gut/gut_cmdln.gd",
+		"addons/gdunit3/bin/gdunitcmdtool.gd",
+		"addons/gdunit4/bin/gdunitcmdtool.gd",
+		"addons/gdunit3/gdunit3_console.gd",
+		"addons/gdunit4/gdunit4_console.gd":
 		return true
 	}
 	return false

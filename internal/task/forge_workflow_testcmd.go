@@ -168,7 +168,12 @@ func stripCommandPrefixesForTestCheck(argv []string, dyn []bool) ([]string, []bo
 		if isDynAt(dyn, i) {
 			return nil, nil, false
 		}
-		base := strings.ToLower(path.Base(tok))
+		if strings.ContainsAny(tok, "/~") {
+			//Why: Only accept bare wrapper command names (never `/tmp/time`, `./timeout`,
+			// or `~/time`) so attacker-controlled wrapper paths cannot forge test evidence.
+			break
+		}
+		base := strings.ToLower(tok)
 		switch base {
 		case "time", "xvfb-run":
 			i++
