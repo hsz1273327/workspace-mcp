@@ -157,8 +157,16 @@ func checkForwardedRunnerArgs(args []string) bool {
 // the working tree and are not stdin/fd aliases (e.g. `.`, `addons/gut/gut_cmdln.gd`).
 func isSafeRelativeSubpath(val string) bool {
 	v := strings.TrimSpace(val)
-	if v == "" || strings.HasPrefix(v, "-") || strings.HasPrefix(v, "/") || strings.HasPrefix(v, "~") || strings.ContainsAny(v, "*?[") {
+	if v == "" || strings.HasPrefix(v, "-") || strings.HasPrefix(v, "/") || strings.HasPrefix(v, "~") ||
+		strings.ContainsAny(v, "*?[\\") || (len(v) >= 2 && v[1] == ':') {
 		return false
+	}
+	//Why: Reject any raw `..` segment before lexical path.Clean so symlinked
+	// paths like `addons/gut/link/../gut_cmdln.gd` cannot escape containment.
+	for _, seg := range strings.Split(v, "/") {
+		if seg == ".." {
+			return false
+		}
 	}
 	clean := path.Clean(v)
 	if clean == ".." || strings.HasPrefix(clean, "../") || isFdAliasPath(clean) {

@@ -783,3 +783,20 @@ func TestRev658Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestRev672Regressions(t *testing.T) {
+	for _, bad := range []string{
+		`./GRADLEW test`,
+		`./MVNW verify`,
+		`pytest -- 'C:\tmp\fake_test.py'`,
+		`pytest -- C:/tmp/fake_test.py`,
+		`pytest -- '\\server\share\file'`,
+		`godot --headless --path 'C:\tmp\proj' -s addons/gut/gut_cmdln.gd`,
+		`godot --headless --path . -s addons/gut/link/../gut_cmdln.gd -gexit`,
+		`pytest tests/link/../fake_test.py`,
+	} {
+		if isRecognizedTestCommand(bad) {
+			t.Fatalf("expected %q to be rejected by isRecognizedTestCommand", bad)
+		}
+	}
+}

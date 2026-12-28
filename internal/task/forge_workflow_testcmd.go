@@ -97,8 +97,9 @@ func matchRecognizedTestArgv(rawArgv []string, rawDyn []bool) bool {
 		if !isSafeRelativeSubpath(cmdRaw) {
 			return false
 		}
-		if cmd == "gradlew" || cmd == "mvnw" {
-			return matchJVMBuildArgs(cmd, args)
+		rawBase := path.Base(cmdRaw)
+		if rawBase == "gradlew" || rawBase == "mvnw" {
+			return matchJVMBuildArgs(rawBase, args)
 		}
 		return isAllowedRelativeTestScriptName(cmd) && checkForwardedRunnerArgs(args)
 	}
