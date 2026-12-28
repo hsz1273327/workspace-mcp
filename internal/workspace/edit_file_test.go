@@ -493,7 +493,7 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 		t.Fatalf("unexpected multi_dash.txt content: %q", string(gotMulti))
 	}
 
-	// 6. Miscounted diff --git hunk ending in ---/+++ before another @@ hunk still normalizes cleanly.
+	// 6. Miscounted diff --git hunk containing an ambiguous ---/+++ pair aborts normalization fail-closed (validly counted hunks succeed via strict go-gitdiff in case 5).
 	if err := os.WriteFile(filepath.Join(repoDir, "miscount_dash.txt"), []byte("top\n-- old1\nmid\n-- old2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -511,8 +511,8 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 		"+++ new2",
 		"",
 	}, "\n")
-	if _, err := svc.ApplyPatch(alias, miscountDashPatch, false); err != nil {
-		t.Fatalf("ApplyPatch failed on miscounted end-of-hunk ---/+++: %v", err)
+	if _, err := svc.ApplyPatch(alias, miscountDashPatch, false); !errors.Is(err, ErrPatchParse) {
+		t.Fatalf("expected ErrPatchParse for miscounted hunk containing ambiguous ---/+++, got: %v", err)
 	}
 
 	// 7. Zero-context stale hunk must fail closed instead of fuzzy-relocating to an unrelated unique line.
@@ -771,5 +771,50 @@ func TestPatchAndEditFileCPUAmplificationGuards(t *testing.T) {
 	}
 	if string(gotOther4) != "mid\nold\n" {
 		t.Fatalf("other.txt was unexpectedly modified by metadata-only mixed patch: %q", string(gotOther4))
+	}
+
+	// 17. Mixed patch: mode-only diff --git metadata section (old mode/new mode) followed by a different file's ---/+++ pair aborts fail-closed.
+	modeOnlyMixedPatch := strings.Join([]string{
+		"diff --git a/mode_only.txt b/mode_only.txt",
+		"old mode 100644",
+		"new mode 100755",
+		"--- a/plain_src.txt",
+		"+++ b/plain_src.txt",
+		"@@ -1,9 +1,9 @@",
+		" top",
+		"-old",
+		"+HIJACKED",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, modeOnlyMixedPatch, false); !errors.Is(err, ErrPatchParse) {
+		t.Fatalf("expected ErrPatchParse for mode-only git + plain diff -u patch, got: %v", err)
+	}
+
+	// 18. Mixed patch: miscounted diff --git hunk (@@ -1,99 +1,99 @@) immediately followed by a plain ---/+++ section aborts fail-closed without touching either file.
+	miscountedGitThenPlainPatch := strings.Join([]string{
+		"diff --git a/mix_git.txt b/mix_git.txt",
+		"--- a/mix_git.txt",
+		"+++ b/mix_git.txt",
+		"@@ -1,99 +1,99 @@",
+		" g1",
+		"-g2",
+		"+G2",
+		"--- a/other.txt",
+		"+++ b/other.txt",
+		"@@ -1,2 +1,2 @@",
+		" mid",
+		"-old",
+		"+HIJACKED",
+		"",
+	}, "\n")
+	if _, err := svc.ApplyPatch(alias, miscountedGitThenPlainPatch, false); !errors.Is(err, ErrPatchParse) {
+		t.Fatalf("expected ErrPatchParse for miscounted git hunk + plain diff -u patch, got: %v", err)
+	}
+	gotOther5, err := os.ReadFile(filepath.Join(repoDir, "other.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotOther5) != "mid\nold\n" {
+		t.Fatalf("other.txt was unexpectedly modified by miscounted git+plain patch: %q", string(gotOther5))
 	}
 }

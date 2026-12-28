@@ -3,7 +3,6 @@ package workspace
 import (
 	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/bluekeyes/go-gitdiff/gitdiff"
@@ -204,15 +203,47 @@ func isDiffStructuralBoundary(lines []string, idx int) bool {
 	return strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "diff --git ")
 }
 
-func parseDeclaredHunkCount(raw string) int {
-	if raw == "" {
-		return 1
+func parseDiffGitHeaderPaths(line string) (string, string, bool) {
+	rest, ok := strings.CutPrefix(line, "diff --git ")
+	if !ok || rest == "" {
+		return "", "", false
 	}
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < 0 {
-		return -1
+	// Handle quoted tokens (e.g. diff --git "a/foo bar.txt" "b/foo bar.txt").
+	if strings.HasPrefix(rest, `"`) {
+		end1 := 1
+		for end1 < len(rest) {
+			if rest[end1] == '\\' && end1+1 < len(rest) {
+				end1 += 2
+				continue
+			}
+			if rest[end1] == '"' {
+				break
+			}
+			end1++
+		}
+		if end1 >= len(rest) || end1+1 >= len(rest) || rest[end1+1] != ' ' {
+			return "", "", false
+		}
+		oldTok := rest[:end1+1]
+		newTok := strings.TrimSpace(rest[end1+2:])
+		if newTok == "" {
+			return "", "", false
+		}
+		return oldTok, newTok, true
 	}
-	return n
+	// Common unquoted path pair without spaces.
+	fields := strings.Fields(rest)
+	if len(fields) == 2 {
+		return fields[0], fields[1], true
+	}
+	// Unquoted identical paths containing spaces: "a/<p> b/<p>".
+	if strings.HasPrefix(rest, "a/") && len(rest)%2 == 1 {
+		mid := len(rest) / 2
+		if rest[mid] == ' ' && strings.HasPrefix(rest[mid+1:], "b/") && rest[2:mid] == rest[mid+3:] {
+			return rest[:mid], rest[mid+1:], true
+		}
+	}
+	return "", "", false
 }
 
 func isPlainFileHeaderPair(lines []string, idx int) bool {
@@ -223,21 +254,49 @@ func isPlainFileHeaderPair(lines []string, idx int) bool {
 		strings.HasPrefix(strings.TrimSuffix(lines[idx+1], "\r"), "+++ ")
 }
 
-func isGitFileHeaderPair(lines []string, idx int, newFileMode bool) bool {
+// isPlainSectionBoundary reports whether lines[idx:] begins a "--- "/"+++ " pair
+// immediately followed by "@@ ", "diff --git ", or EOF (ignoring blank lines).
+//
+// Why: Inside a miscounted hunk, "--- old"/"+++ new" followed by regular hunk lines
+// (e.g. SQL comments) is unambiguous body content, whereas "--- "/"+++ " followed by
+// "@@ " or EOF is indistinguishable from a mixed plain "diff -u" section and must
+// abort normalization fail-closed.
+func isPlainSectionBoundary(lines []string, idx int) bool {
 	if !isPlainFileHeaderPair(lines, idx) {
 		return false
 	}
-	minusLine := strings.TrimSuffix(lines[idx], "\r")
-	plusLine := strings.TrimSuffix(lines[idx+1], "\r")
-	if newFileMode && !strings.HasPrefix(minusLine, "--- /dev/null") {
+	next := idx + 2
+	for next < len(lines) && strings.TrimSuffix(lines[next], "\r") == "" {
+		next++
+	}
+	return next >= len(lines) || isDiffStructuralBoundary(lines, next)
+}
+
+func headerLinePath(line, prefix string) string {
+	rest := strings.TrimPrefix(strings.TrimSuffix(line, "\r"), prefix)
+	if path, _, found := strings.Cut(rest, "\t"); found {
+		return path
+	}
+	return rest
+}
+
+func isMatchingGitFileHeaderPair(lines []string, idx int, gitOld, gitNew string, newFileMode, deletedFileMode bool) bool {
+	if !isPlainFileHeaderPair(lines, idx) || gitOld == "" || gitNew == "" {
 		return false
 	}
-	validMinus := strings.HasPrefix(minusLine, "--- a/") ||
-		strings.HasPrefix(minusLine, "--- \"a/") ||
-		strings.HasPrefix(minusLine, "--- /dev/null")
-	validPlus := strings.HasPrefix(plusLine, "+++ b/") ||
-		strings.HasPrefix(plusLine, "+++ \"b/") ||
-		strings.HasPrefix(plusLine, "+++ /dev/null")
+	minusPath := headerLinePath(lines[idx], "--- ")
+	plusPath := headerLinePath(lines[idx+1], "+++ ")
+	if newFileMode {
+		return minusPath == "/dev/null" && plusPath == gitNew
+	}
+	if deletedFileMode {
+		return minusPath == gitOld && plusPath == "/dev/null"
+	}
+	if minusPath == "/dev/null" && plusPath == "/dev/null" {
+		return false
+	}
+	validMinus := minusPath == gitOld || minusPath == "/dev/null"
+	validPlus := plusPath == gitNew || plusPath == "/dev/null"
 	return validMinus && validPlus
 }
 
@@ -246,8 +305,9 @@ func isGitFileHeaderPair(lines []string, idx int, newFileMode bool) bool {
 //
 // Why: LLMs frequently miscount hunk lengths by +/-1 line on longer patches,
 // causing go-gitdiff to reject otherwise valid diffs with truncated-hunk errors.
-// Plain "diff -u" patches and mixed git+plain patches have no unambiguous file
-// delimiter, so normalization aborts fail-closed and leaves strict go-gitdiff in charge.
+// Plain "diff -u" patches, mixed git+plain patches, mismatched file headers, and
+// miscounted hunks containing "--- "/"+++ " pairs are lexically ambiguous, so
+// normalization aborts fail-closed and leaves strict go-gitdiff in charge.
 func normalizeHunkHeaderCounts(patchText string) string {
 	lines := strings.Split(patchText, "\n")
 	endsWithNL := strings.HasSuffix(patchText, "\n")
@@ -255,6 +315,9 @@ func normalizeHunkHeaderCounts(patchText string) string {
 	inGitHeader := false
 	inGitFile := false
 	newFileMode := false
+	deletedFileMode := false
+	gitOld := ""
+	gitNew := ""
 	for i := 0; i < len(lines); i++ {
 		raw := lines[i]
 		cr := ""
@@ -263,20 +326,28 @@ func normalizeHunkHeaderCounts(patchText string) string {
 			raw = raw[:len(raw)-1]
 		}
 		if strings.HasPrefix(raw, "diff --git ") {
+			oldTok, newTok, ok := parseDiffGitHeaderPaths(raw)
+			if !ok {
+				return patchText
+			}
 			inGitHeader = true
 			inGitFile = true
 			newFileMode = false
+			deletedFileMode = false
+			gitOld = oldTok
+			gitNew = newTok
 			continue
 		}
 		if isPlainFileHeaderPair(lines, i) {
-			//Why: Only accept ---/+++ file headers belonging to a preceding "diff --git"
-			// section (with standard a/, b/, or /dev/null prefixes); plain "diff -u" or
-			// mixed git+plain sections abort fail-closed so strict go-gitdiff handles them.
-			if !inGitHeader || !isGitFileHeaderPair(lines, i, newFileMode) {
+			//Why: Require ---/+++ file headers to match the active "diff --git" path pair
+			// (or /dev/null for create/delete); plain "diff -u" or metadata-only git sections
+			// followed by a different file's ---/+++ header abort fail-closed immediately.
+			if !inGitHeader || !isMatchingGitFileHeaderPair(lines, i, gitOld, gitNew, newFileMode, deletedFileMode) {
 				return patchText
 			}
 			inGitHeader = false
 			newFileMode = false
+			deletedFileMode = false
 			i++
 			continue
 		}
@@ -285,11 +356,16 @@ func normalizeHunkHeaderCounts(patchText string) string {
 				newFileMode = true
 				continue
 			}
+			if strings.HasPrefix(raw, "deleted file mode ") {
+				deletedFileMode = true
+				continue
+			}
 			if isGitExtendedHeaderLine(raw) {
 				continue
 			}
 			inGitHeader = false
 			newFileMode = false
+			deletedFileMode = false
 			if hunkHeaderRe.FindStringSubmatch(raw) == nil {
 				inGitFile = false
 			}
@@ -301,17 +377,15 @@ func normalizeHunkHeaderCounts(patchText string) string {
 		if !inGitFile {
 			return patchText
 		}
-		declaredOld := parseDeclaredHunkCount(m[2])
-		declaredNew := parseDeclaredHunkCount(m[4])
 		oldCount := 0
 		newCount := 0
 		j := i + 1
 		for ; j < len(lines); j++ {
 			bodyLine := strings.TrimSuffix(lines[j], "\r")
-			//Why: If a complete diff --git hunk is immediately followed by a bare ---/+++
-			// file header without a "diff --git " delimiter, this is a mixed git+plain patch;
-			// abort fail-closed instead of absorbing the plain section into the previous file.
-			if oldCount == declaredOld && newCount == declaredNew && isPlainFileHeaderPair(lines, j) {
+			//Why: Inside a miscounted hunk, a "--- "/"+++ " pair is lexically indistinguishable
+			// from a mixed plain "diff -u" file header; abort normalization fail-closed so
+			// strict go-gitdiff handles valid diffs and rejects malformed mixed patches.
+			if isPlainSectionBoundary(lines, j) {
 				return patchText
 			}
 			if isDiffStructuralBoundary(lines, j) {
@@ -323,7 +397,7 @@ func normalizeHunkHeaderCounts(patchText string) string {
 				for k < len(lines) && strings.TrimSuffix(lines[k], "\r") == "" {
 					k++
 				}
-				if oldCount == declaredOld && newCount == declaredNew && isPlainFileHeaderPair(lines, k) {
+				if isPlainSectionBoundary(lines, k) {
 					return patchText
 				}
 				if k == len(lines) {
