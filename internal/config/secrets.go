@@ -224,6 +224,8 @@ func (c *Config) SecretEnvNames() []string {
 	add(c.Preview.RedisPasswordEnv)
 	add(c.Preview.SigningSecretEnv)
 
+	add(c.Server.InternalListener.BearerTokenEnv)
+
 	add(c.Auth.OAuth.Builtin.ClientSecretEnv)
 	add(c.Auth.OAuth.Builtin.AdminPasswordEnv)
 	add(c.Auth.OAuth.Builtin.SigningSecretEnv)

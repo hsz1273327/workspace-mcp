@@ -63,6 +63,19 @@ func applyServerWorkspaceEnvOverrides(cfg *Config, lookup EnvLookup) error {
 		return err
 	}
 	overrideString(lookup, "WORKSPACE_MCP_CLIENT_IP_HEADER", &cfg.Server.ClientIPHeader)
+	overrideString(lookup, "WORKSPACE_MCP_INTERNAL_LISTEN_ADDR", &cfg.Server.InternalListener.ListenAddr)
+	overrideString(lookup, "WORKSPACE_MCP_INTERNAL_AUTH_MODE", &cfg.Server.InternalListener.AuthMode)
+	overrideString(lookup, "WORKSPACE_MCP_INTERNAL_BEARER_TOKEN_ENV", &cfg.Server.InternalListener.BearerTokenEnv)
+	overrideString(lookup, "WORKSPACE_MCP_INTERNAL_CLIENT_ID", &cfg.Server.InternalListener.ClientID)
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_INTERNAL_ALLOWED_HOSTS", &cfg.Server.InternalListener.AllowedHosts); err != nil {
+		return err
+	}
+	if err := overrideCSV(lookup, "WORKSPACE_MCP_INTERNAL_ALLOWED_ORIGINS", &cfg.Server.InternalListener.AllowedOrigins); err != nil {
+		return err
+	}
+	if err := overrideBool(lookup, "WORKSPACE_MCP_INTERNAL_ALLOW_WILDCARD_BIND", &cfg.Server.InternalListener.AllowWildcardBind); err != nil {
+		return err
+	}
 	overrideString(lookup, "WORKSPACE_MCP_WORKSPACE_ROOT", &cfg.Workspace.Root)
 	overrideString(lookup, "WORKSPACE_MCP_EDIT_TOOL_MODE", &cfg.Workspace.EditToolMode)
 	if err := overrideCSV(lookup, "WORKSPACE_MCP_ALLOWED_CLONE_HOSTS", &cfg.Workspace.AllowedCloneHosts); err != nil {

@@ -165,6 +165,19 @@ func WithinBasePath(basePath, targetPath string) bool {
 	return tp == bp || strings.HasPrefix(tp, bp+"/")
 }
 
+var internalListenerCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// IsInternalListenerIP reports whether addr is a loopback (127.0.0.0/8, ::1),
+// private (RFC1918, ULA fc00::/7), or CGNAT/Tailscale (100.64.0.0/10) IP address
+// permitted for isolated internal-listener binds, source IPs, and HTTP origins.
+func IsInternalListenerIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
+	return addr.IsLoopback() || addr.IsPrivate() || internalListenerCGNATPrefix.Contains(addr)
+}
+
 // StrictOrigin validates and normalizes an origin (<scheme>://<host>[:<port>])
 // with no path, userinfo, query, fragment, wildcard, or non-loopback http.
 func StrictOrigin(raw string) (string, error) {
@@ -177,6 +190,24 @@ func StrictOrigin(raw string) (string, error) {
 	}
 	if u.Scheme == "http" && !IsLoopbackHost(canonicalHost) {
 		return "", fmt.Errorf("netguard: http origin is only permitted for loopback hosts, got %q", canonicalHost)
+	}
+	return formatOrigin(u, canonicalHost, addr, isIP), nil
+}
+
+// InternalStrictOrigin validates and normalizes an origin for the isolated
+// internal listener. Unlike StrictOrigin, plain http:// is permitted for
+// loopback hosts and literal RFC1918/ULA/CGNAT private IPs (never public IPs
+// or arbitrary non-loopback hostnames).
+func InternalStrictOrigin(raw string) (string, error) {
+	u, canonicalHost, addr, isIP, err := parseStrictBaseURL(raw)
+	if err != nil {
+		return "", err
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", fmt.Errorf("netguard: origin %q must not include a path", raw)
+	}
+	if u.Scheme == "http" && !IsLoopbackHost(canonicalHost) && (!isIP || !IsInternalListenerIP(addr)) {
+		return "", fmt.Errorf("netguard: internal http origin is only permitted for loopback or private/CGNAT IP hosts, got %q", canonicalHost)
 	}
 	return formatOrigin(u, canonicalHost, addr, isIP), nil
 }

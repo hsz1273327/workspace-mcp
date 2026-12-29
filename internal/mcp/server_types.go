@@ -18,6 +18,7 @@ type Dependencies struct {
 	Config          *config.Config
 	Logger          *slog.Logger
 	Auth            security.HTTPMiddleware
+	InternalAuth    security.HTTPMiddleware
 	OAuthServer     *security.BuiltinOAuthServer
 	Authorizer      *security.ClientAuthorizer
 	Workspace       *workspace.Service

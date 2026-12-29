@@ -96,17 +96,31 @@ type PreviewConfig struct {
 
 // ServerConfig controls HTTP listener and endpoint settings.
 type ServerConfig struct {
-	ListenAddr     string   `json:"listen_addr"`
-	AllowedHosts   []string `json:"allowed_hosts"`
-	TrustedProxies []string `json:"trusted_proxies"`
-	ClientIPHeader string   `json:"client_ip_header"`
-	MCPPath        string   `json:"mcp_path"`
-	HealthPath     string   `json:"health_path"`
-	TasksUIEnabled bool     `json:"tasks_ui_enabled"`
-	TasksPath      string   `json:"tasks_path"`
-	ReadTimeout    Duration `json:"read_timeout"`
-	WriteTimeout   Duration `json:"write_timeout"`
-	IdleTimeout    Duration `json:"idle_timeout"`
+	ListenAddr       string                 `json:"listen_addr"`
+	AllowedHosts     []string               `json:"allowed_hosts"`
+	TrustedProxies   []string               `json:"trusted_proxies"`
+	ClientIPHeader   string                 `json:"client_ip_header"`
+	MCPPath          string                 `json:"mcp_path"`
+	HealthPath       string                 `json:"health_path"`
+	TasksUIEnabled   bool                   `json:"tasks_ui_enabled"`
+	TasksPath        string                 `json:"tasks_path"`
+	ReadTimeout      Duration               `json:"read_timeout"`
+	WriteTimeout     Duration               `json:"write_timeout"`
+	IdleTimeout      Duration               `json:"idle_timeout"`
+	InternalListener InternalListenerConfig `json:"internal_listener"`
+}
+
+// InternalListenerConfig configures an optional, isolated secondary HTTP listener
+// for local or private-LAN MCP clients with an independent authentication policy.
+// Disabled by default when ListenAddr is empty.
+type InternalListenerConfig struct {
+	ListenAddr        string   `json:"listen_addr"`
+	AuthMode          string   `json:"auth_mode"`
+	BearerTokenEnv    string   `json:"bearer_token_env"`
+	ClientID          string   `json:"client_id"`
+	AllowedHosts      []string `json:"allowed_hosts"`
+	AllowedOrigins    []string `json:"allowed_origins"`
+	AllowWildcardBind bool     `json:"allow_wildcard_bind"`
 }
 
 // AuthConfig controls authentication mode (oauth [default], cloudflare_access, or both)

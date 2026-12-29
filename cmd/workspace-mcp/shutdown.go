@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -61,12 +62,16 @@ type ShutdownOrchestrator struct {
 	result          ShutdownResult
 	stopAccepting   []func()
 	cancelActive    []func()
-	shutdownHTTP    func(ctx context.Context) error
-	httpSealed      <-chan struct{}
+	httpServers     []httpServerHook
 	preDrain        []func()
 	drainTasks      func(ctx context.Context) bool
 	drainSubagent   func(ctx context.Context) (runsDrained, containersCleaned bool)
 	sharedResources []SharedResource
+}
+
+type httpServerHook struct {
+	shutdown func(ctx context.Context) error
+	sealed   <-chan struct{}
 }
 
 // NewShutdownOrchestrator creates a 4-phase shutdown orchestrator with default bounded drain windows.
@@ -120,17 +125,39 @@ func (o *ShutdownOrchestrator) SetHTTPShutdown(fn func(ctx context.Context) erro
 
 // SetHTTPShutdownWithSeal configures the HTTP server shutdown hook along with an optional
 // sealed channel closed as soon as listeners stop accepting new connections in Phase 1.
+// Calling SetHTTPShutdownWithSeal replaces any previously registered HTTP servers; use
+// AddHTTPServer / WireHTTPServer when registering multiple listeners.
 func (o *ShutdownOrchestrator) SetHTTPShutdownWithSeal(fn func(ctx context.Context) error, sealed <-chan struct{}) {
 	if o == nil {
 		return
 	}
 	o.mu.Lock()
-	o.shutdownHTTP = fn
-	o.httpSealed = sealed
+	if fn == nil {
+		o.httpServers = nil
+	} else {
+		o.httpServers = []httpServerHook{{shutdown: fn, sealed: sealed}}
+	}
 	o.mu.Unlock()
 }
 
-// SetHTTPServer wires a net/http.Server into Phase 1 listener sealing and Phase 3 drain.
+// AddHTTPServer appends a net/http.Server to Phase 1 listener sealing and Phase 3 drain.
+func (o *ShutdownOrchestrator) AddHTTPServer(srv *http.Server) {
+	if o == nil || srv == nil {
+		return
+	}
+	sealed := make(chan struct{})
+	var once sync.Once
+	//Why: net/http invokes RegisterOnShutdown callbacks immediately after closing
+	// listeners inside srv.Shutdown, giving Phase 1 a deterministic listener-sealed
+	// barrier before Phase 2 cancels in-flight runs.
+	srv.RegisterOnShutdown(func() { once.Do(func() { close(sealed) }) })
+	o.mu.Lock()
+	o.httpServers = append(o.httpServers, httpServerHook{shutdown: srv.Shutdown, sealed: sealed})
+	o.mu.Unlock()
+}
+
+// SetHTTPServer wires a single net/http.Server into Phase 1 listener sealing and Phase 3 drain.
+// It replaces any previously registered HTTP servers; use AddHTTPServer for multi-listener setups.
 func (o *ShutdownOrchestrator) SetHTTPServer(srv *http.Server) {
 	if o == nil || srv == nil {
 		return
@@ -172,7 +199,7 @@ func (o *ShutdownOrchestrator) WireHTTPServer(srv *http.Server) {
 		return reqBaseCtx
 	}
 	o.RegisterCancelActive(cancelHTTPRequests)
-	o.SetHTTPServer(srv)
+	o.AddHTTPServer(srv)
 }
 
 // SetTaskDrainer configures the Phase 3 task manager drain hook.
@@ -229,8 +256,7 @@ func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownRe
 	o.mu.Lock()
 	stopFns := append([]func(){}, o.stopAccepting...)
 	cancelFns := append([]func(){}, o.cancelActive...)
-	httpFn := o.shutdownHTTP
-	httpSealed := o.httpSealed
+	httpHooks := append([]httpServerHook{}, o.httpServers...)
 	preDrainFns := append([]func(){}, o.preDrain...)
 	taskDrainFn := o.drainTasks
 	subagentDrainFn := o.drainSubagent
@@ -265,35 +291,13 @@ func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownRe
 	for _, fn := range stopFns {
 		fn()
 	}
-	var (
-		httpCtx      context.Context
-		httpCancel   context.CancelFunc
-		httpDone     chan error
-		httpFinished bool
-	)
-	if httpFn != nil {
-		httpCtx, httpCancel = context.WithTimeout(parentCtx, httpTimeout)
+	httpCtx, httpCancel, httpRuns, httpErrs := startHTTPShutdowns(parentCtx, httpTimeout, httpHooks, logger)
+	if httpCancel != nil {
 		defer httpCancel()
-		httpDone = make(chan error, 1)
-		//Why: Start HTTP shutdown asynchronously in Phase 1 so listeners stop accepting
-		// new connections BEFORE Phase 2 cancels in-flight runs, while in-flight HTTP
-		// handlers drain concurrently with task/subagent drain in Phase 3.
-		go func() {
-			httpDone <- httpFn(httpCtx)
-		}()
-		if httpSealed != nil {
-			select {
-			case <-httpSealed:
-			case err := <-httpDone:
-				httpFinished = true
-				if err != nil {
-					res.HTTPShutdownErr = err
-					res.HTTPDrained = false
-					logger.Error("http server shutdown error", "error", err)
-				}
-			case <-httpCtx.Done():
-			}
-		}
+	}
+	if len(httpErrs) > 0 {
+		res.HTTPShutdownErr = errors.Join(httpErrs...)
+		res.HTTPDrained = false
 	}
 
 	// Phase 2: Cancel active runs so in-flight HTTP handlers unwind promptly while HTTP drains.
@@ -311,33 +315,17 @@ func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownRe
 	//Why: Draining HTTP, taskMgr, and subagentEng concurrently avoids serializing their bounded
 	// shutdown windows while still gating Phase 4 resource teardown on all three completing.
 	var drainWG sync.WaitGroup
-	if httpDone != nil && !httpFinished {
+	if len(httpRuns) > 0 {
 		drainWG.Add(1)
 		go func() {
 			defer drainWG.Done()
-			//Why: Bound Phase 3 waiting on httpCtx.Done() so a custom HTTP shutdown hook
-			// that ignores its context cannot hang process exit indefinitely.
-			select {
-			case err := <-httpDone:
-				if err != nil {
-					res.HTTPShutdownErr = err
-					res.HTTPDrained = false
-					logger.Error("http server shutdown error", "error", err)
+			if drainErr := drainHTTPShutdowns(httpCtx, httpRuns, logger); drainErr != nil {
+				if res.HTTPShutdownErr != nil {
+					res.HTTPShutdownErr = errors.Join(res.HTTPShutdownErr, drainErr)
+				} else {
+					res.HTTPShutdownErr = drainErr
 				}
-			case <-httpCtx.Done():
-				//Why: Prefer an already-completed httpDone result if both channels are ready simultaneously.
-				select {
-				case err := <-httpDone:
-					if err != nil {
-						res.HTTPShutdownErr = err
-						res.HTTPDrained = false
-						logger.Error("http server shutdown error", "error", err)
-					}
-				default:
-					res.HTTPShutdownErr = httpCtx.Err()
-					res.HTTPDrained = false
-					logger.Warn("http server shutdown timed out", "error", httpCtx.Err())
-				}
+				res.HTTPDrained = false
 			}
 		}()
 	}
@@ -397,6 +385,81 @@ func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownRe
 	}
 
 	return res
+}
+
+type pendingHTTPShutdown struct {
+	done     chan error
+	sealed   <-chan struct{}
+	finished bool
+}
+
+func startHTTPShutdowns(parentCtx context.Context, httpTimeout time.Duration, hooks []httpServerHook, logger *slog.Logger) (context.Context, context.CancelFunc, []*pendingHTTPShutdown, []error) {
+	if len(hooks) == 0 {
+		return nil, nil, nil, nil
+	}
+	httpCtx, httpCancel := context.WithTimeout(parentCtx, httpTimeout)
+	runs := make([]*pendingHTTPShutdown, 0, len(hooks))
+	for _, hook := range hooks {
+		if hook.shutdown == nil {
+			continue
+		}
+		run := &pendingHTTPShutdown{done: make(chan error, 1), sealed: hook.sealed}
+		runs = append(runs, run)
+		fn := hook.shutdown
+		//Why: Start HTTP shutdown asynchronously in Phase 1 so listeners stop accepting
+		// new connections BEFORE Phase 2 cancels in-flight runs, while in-flight HTTP
+		// handlers drain concurrently with task/subagent drain in Phase 3.
+		go func() {
+			run.done <- fn(httpCtx)
+		}()
+	}
+	var errs []error
+	for _, run := range runs {
+		if run.sealed == nil {
+			continue
+		}
+		select {
+		case <-run.sealed:
+		case err := <-run.done:
+			run.finished = true
+			if err != nil {
+				errs = append(errs, err)
+				logger.Error("http server shutdown error", "error", err)
+			}
+		case <-httpCtx.Done():
+		}
+	}
+	return httpCtx, httpCancel, runs, errs
+}
+
+func drainHTTPShutdowns(httpCtx context.Context, runs []*pendingHTTPShutdown, logger *slog.Logger) error {
+	var errs []error
+	for _, run := range runs {
+		if run.finished {
+			continue
+		}
+		//Why: Bound Phase 3 waiting on httpCtx.Done() so a custom HTTP shutdown hook
+		// that ignores its context cannot hang process exit indefinitely.
+		select {
+		case err := <-run.done:
+			if err != nil {
+				errs = append(errs, err)
+				logger.Error("http server shutdown error", "error", err)
+			}
+		case <-httpCtx.Done():
+			select {
+			case err := <-run.done:
+				if err != nil {
+					errs = append(errs, err)
+					logger.Error("http server shutdown error", "error", err)
+				}
+			default:
+				errs = append(errs, httpCtx.Err())
+				logger.Warn("http server shutdown timed out", "error", httpCtx.Err())
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // waitDoneWithTimeout awaits done up to timeout without leaking a timer.

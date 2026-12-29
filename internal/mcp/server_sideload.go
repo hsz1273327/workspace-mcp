@@ -27,6 +27,7 @@ type SideloadModule interface {
 // directly from registered mux routes, and the lifecycle of registered sideload modules.
 type ServerRuntime struct {
 	Handler         http.Handler
+	InternalHandler http.Handler
 	ProtectedRoutes []string
 
 	mu        sync.Mutex

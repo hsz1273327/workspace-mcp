@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -70,6 +69,11 @@ func runServer(configPath string) error {
 		logger.Error("failed to initialize authentication verifier", "error", err)
 		return err
 	}
+	internalAuth, err := buildInternalAuthMiddleware(cfg, logger)
+	if err != nil {
+		logger.Error("failed to initialize internal listener authentication verifier", "error", err)
+		return err
+	}
 
 	router, outputProc, sandboxMode, err := initRuntimeAndSandbox(cfg, logger)
 	if err != nil {
@@ -123,17 +127,18 @@ func runServer(configPath string) error {
 	}
 
 	httpRT, err := mcp.NewHTTPRuntime(mcp.Dependencies{
-		Version:     version,
-		Plan:        plan,
-		Config:      cfg,
-		Logger:      logger,
-		Auth:        verifier,
-		OAuthServer: builtinOAuth,
-		Authorizer:  authorizer,
-		Workspace:   wsSvc,
-		Tasks:       taskMgr,
-		Preview:     previewSvc,
-		Subagent:    subagentEng,
+		Version:      version,
+		Plan:         plan,
+		Config:       cfg,
+		Logger:       logger,
+		Auth:         verifier,
+		InternalAuth: internalAuth,
+		OAuthServer:  builtinOAuth,
+		Authorizer:   authorizer,
+		Workspace:    wsSvc,
+		Tasks:        taskMgr,
+		Preview:      previewSvc,
+		Subagent:     subagentEng,
 	})
 	if err != nil {
 		logger.Error("failed to build MCP HTTP runtime", "error", err)
@@ -147,7 +152,7 @@ func runServer(configPath string) error {
 		CloseErr:       httpRT.Close,
 	})
 
-	return serveAndDrain(cfg, logger, guard, httpRT.Handler, taskMgr, router, subagentEng, shutdownOrch)
+	return serveAndDrain(cfg, logger, guard, httpRT.Handler, httpRT.InternalHandler, taskMgr, router, subagentEng, shutdownOrch)
 }
 
 func initRuntimeAndSandbox(cfg *config.Config, logger *slog.Logger) (*runtime.Router, *security.OutputProcessor, security.SandboxMode, error) {
@@ -296,17 +301,7 @@ func wireCredentialsAndNotifiers(cfg *config.Config, logger *slog.Logger, taskMg
 	return nil
 }
 
-func serveAndDrain(cfg *config.Config, logger *slog.Logger, guard *security.PathGuard, handler http.Handler, taskMgr *task.Manager, router *runtime.Router, subagentEng *subagent.Engine, shutdownOrch *ShutdownOrchestrator) error {
-	httpSrv := &http.Server{
-		Addr:              cfg.Server.ListenAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       cfg.Server.ReadTimeout.Duration,
-		WriteTimeout:      cfg.Server.WriteTimeout.Duration,
-		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
-		MaxHeaderBytes:    64 << 10,
-	}
-	shutdownOrch.WireHTTPServer(httpSrv)
+func serveAndDrain(cfg *config.Config, logger *slog.Logger, guard *security.PathGuard, handler, internalHandler http.Handler, taskMgr *task.Manager, router *runtime.Router, subagentEng *subagent.Engine, shutdownOrch *ShutdownOrchestrator) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -324,24 +319,32 @@ func serveAndDrain(cfg *config.Config, logger *slog.Logger, guard *security.Path
 		waitDoneWithTimeout(logger, "housekeeping loop", housekeepingDone, 5*time.Second)
 	})
 
-	errCh := make(chan error, 1)
-	go func() {
-		logger.Info("starting workspace-mcp server",
-			"version", version,
-			"listen_addr", cfg.Server.ListenAddr,
-			"mcp_path", cfg.Server.MCPPath,
-			"health_path", cfg.Server.HealthPath,
-			"local_dev_bypass", cfg.Auth.LocalDevBypass,
-			"auth_mode", cfg.Auth.Mode,
-			"oauth_provider", cfg.Auth.OAuth.Provider,
-			"allowed_hosts", cfg.Server.AllowedHosts,
-			"workspace_root", guard.Root(),
+	primaryAddr, internalAddr, errCh, err := startDualListeners(cfg, handler, internalHandler, shutdownOrch)
+	if err != nil {
+		logger.Error("failed to start HTTP listener(s)", "error", err)
+		return err
+	}
+	logger.Info("starting workspace-mcp server",
+		"version", version,
+		"listen_addr", primaryAddr,
+		"internal_listen_addr", internalAddr,
+		"internal_auth_mode", cfg.Server.InternalListener.AuthMode,
+		"mcp_path", cfg.Server.MCPPath,
+		"health_path", cfg.Server.HealthPath,
+		"local_dev_bypass", cfg.Auth.LocalDevBypass,
+		"auth_mode", cfg.Auth.Mode,
+		"oauth_provider", cfg.Auth.OAuth.Provider,
+		"allowed_hosts", cfg.Server.AllowedHosts,
+		"workspace_root", guard.Root(),
+	)
+	if internalAddr != "" {
+		logger.Info("isolated internal listener active",
+			"internal_listen_addr", internalAddr,
+			"internal_auth_mode", cfg.Server.InternalListener.AuthMode,
+			"internal_allowed_hosts", cfg.Server.InternalListener.AllowedHosts,
+			"internal_allowed_origins", cfg.Server.InternalListener.AllowedOrigins,
 		)
-		if serveErr := httpSrv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			errCh <- serveErr
-		}
-		close(errCh)
-	}()
+	}
 
 	select {
 	case serveErr := <-errCh:
