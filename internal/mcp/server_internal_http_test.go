@@ -84,7 +84,8 @@ func mcpInitRequest(targetURL, host string) *http.Request {
 }
 
 func TestInternalListenerBearerAndPublicIsolation(t *testing.T) {
-	internalAuth, err := security.NewStaticBearerVerifier("internal-secret-token", "")
+	const internalToken = "internal-secret-token-0123456789abcdef012345"
+	internalAuth, err := security.NewStaticBearerVerifier(internalToken, "")
 	if err != nil {
 		t.Fatalf("NewStaticBearerVerifier: %v", err)
 	}
@@ -116,7 +117,7 @@ func TestInternalListenerBearerAndPublicIsolation(t *testing.T) {
 
 	// Internal listener accepts valid static bearer token.
 	intValid := mcpInitRequest("http://127.0.0.1:8081/mcp", "127.0.0.1:8081")
-	intValid.Header.Set("Authorization", "Bearer internal-secret-token")
+	intValid.Header.Set("Authorization", "Bearer "+internalToken)
 	recValid := httptest.NewRecorder()
 	rt.InternalHandler.ServeHTTP(recValid, intValid)
 	if recValid.Code != http.StatusOK {
@@ -197,7 +198,8 @@ func TestInternalListenerBypassProxyHeadersAndCSRF(t *testing.T) {
 }
 
 func TestInternalListenerRemoteAddrPrivateIPAndCanonicalIPv6(t *testing.T) {
-	bearerAuth, err := security.NewStaticBearerVerifier("lan-secret-token", "")
+	const lanToken = "lan-secret-token-0123456789abcdef0123456789"
+	bearerAuth, err := security.NewStaticBearerVerifier(lanToken, "")
 	if err != nil {
 		t.Fatalf("NewStaticBearerVerifier: %v", err)
 	}
@@ -213,7 +215,7 @@ func TestInternalListenerRemoteAddrPrivateIPAndCanonicalIPv6(t *testing.T) {
 
 	pubPeerReq := mcpInitRequest("http://127.0.0.1:8081/mcp", "127.0.0.1:8081")
 	pubPeerReq.RemoteAddr = "198.51.100.9:54321"
-	pubPeerReq.Header.Set("Authorization", "Bearer lan-secret-token")
+	pubPeerReq.Header.Set("Authorization", "Bearer "+lanToken)
 	pubPeerRec := httptest.NewRecorder()
 	wildcardRT.InternalHandler.ServeHTTP(pubPeerRec, pubPeerReq)
 	if pubPeerRec.Code != http.StatusForbidden {
@@ -223,7 +225,7 @@ func TestInternalListenerRemoteAddrPrivateIPAndCanonicalIPv6(t *testing.T) {
 	// 2. RFC1918 LAN peer with valid bearer token and explicit private-IP http:// Origin succeeds.
 	lanReq := mcpInitRequest("http://192.168.1.10:8081/mcp", "192.168.1.10:8081")
 	lanReq.RemoteAddr = "192.168.1.50:54321"
-	lanReq.Header.Set("Authorization", "Bearer lan-secret-token")
+	lanReq.Header.Set("Authorization", "Bearer "+lanToken)
 	lanReq.Header.Set("Origin", "http://192.168.1.50:3000")
 	lanRec := httptest.NewRecorder()
 	wildcardRT.InternalHandler.ServeHTTP(lanRec, lanReq)
@@ -240,7 +242,7 @@ func TestInternalListenerRemoteAddrPrivateIPAndCanonicalIPv6(t *testing.T) {
 
 	ipv6Req := mcpInitRequest("http://[fd00::1]:8081/mcp", "[fd00::1]:8081")
 	ipv6Req.RemoteAddr = "[fd00::2]:54321"
-	ipv6Req.Header.Set("Authorization", "Bearer lan-secret-token")
+	ipv6Req.Header.Set("Authorization", "Bearer "+lanToken)
 	ipv6Req.Header.Set("Origin", "http://[fd00::1]:8081")
 	ipv6Req.Header.Set("Sec-Fetch-Site", "same-origin")
 	ipv6Rec := httptest.NewRecorder()

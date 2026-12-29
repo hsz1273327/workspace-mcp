@@ -31,7 +31,18 @@ func TestBuildInternalAuthMiddleware(t *testing.T) {
 		t.Fatalf("expected fail-closed error when bearer_token_env is unset")
 	}
 
-	t.Setenv("TEST_SET_INTERNAL_TOKEN_244", "secret-token-244")
+	t.Setenv("TEST_SHORT_INTERNAL_TOKEN_244", "too-short")
+	cfgShort := config.Default()
+	cfgShort.Server.InternalListener = config.InternalListenerConfig{
+		ListenAddr:     "127.0.0.1:8081",
+		AuthMode:       "bearer",
+		BearerTokenEnv: "TEST_SHORT_INTERNAL_TOKEN_244",
+	}
+	if _, err := buildInternalAuthMiddleware(cfgShort, logger); err == nil {
+		t.Fatalf("expected fail-closed error when bearer token is shorter than 32 bytes")
+	}
+
+	t.Setenv("TEST_SET_INTERNAL_TOKEN_244", "secret-token-244-0123456789abcdef0123456789")
 	cfgBearer := config.Default()
 	cfgBearer.Server.InternalListener = config.InternalListenerConfig{
 		ListenAddr:     "127.0.0.1:8081",

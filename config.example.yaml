@@ -45,7 +45,7 @@ server:
     # 内网鉴权模式: "bearer"（默认，SHA-256 常量时间静态 Bearer Token）| "bypass"（仅允许回环地址，非回环/通配绑定强制使用 bearer）
     # 环境变量覆盖: WORKSPACE_MCP_INTERNAL_AUTH_MODE
     auth_mode: "bearer"
-    # auth_mode: "bearer" 时读取静态 Token 的环境变量名（禁止明文写入配置文件）
+    # auth_mode: "bearer" 时读取静态 Token 的环境变量名（至少 32 字节可见非空白 ASCII 字符，带按 IP 防爆破限流；禁止明文写入配置文件）
     # 环境变量覆盖: WORKSPACE_MCP_INTERNAL_BEARER_TOKEN_ENV
     bearer_token_env: ""
     # 多客户端 RBAC 启用时（auth.oauth.builtin.clients 非空）必填：映射至某个已配置 client_id 以沿用其项目/写权限策略

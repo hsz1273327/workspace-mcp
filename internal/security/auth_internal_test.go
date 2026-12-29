@@ -5,13 +5,29 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 )
+
+const testInternalStaticBearerToken = "super-secret-internal-token-0123456789abcdef"
 
 func TestStaticBearerVerifier(t *testing.T) {
 	if _, err := NewStaticBearerVerifier("   ", ""); err == nil {
 		t.Fatalf("expected error for empty static bearer token")
 	}
-	v, err := NewStaticBearerVerifier("super-secret-internal-token", "local-dev")
+	if _, err := NewStaticBearerVerifier("too-short-token", ""); err == nil {
+		t.Fatalf("expected error for short static bearer token (< 32 bytes)")
+	}
+	for _, bad := range []string{
+		"contains internal whitespace 0123456789abcdef",
+		"contains\ttab-character-0123456789abcdef0123",
+		"contains\nnewline-char-0123456789abcdef0123",
+		"contains\x00null-byte-0123456789abcdef012345",
+	} {
+		if _, err := NewStaticBearerVerifier(bad, ""); err == nil {
+			t.Fatalf("expected error for invalid static bearer token %q", bad)
+		}
+	}
+	v, err := NewStaticBearerVerifier(testInternalStaticBearerToken, "local-dev")
 	if err != nil {
 		t.Fatalf("NewStaticBearerVerifier: %v", err)
 	}
@@ -34,8 +50,8 @@ func TestStaticBearerVerifier(t *testing.T) {
 		{name: "missing header", wantStatus: http.StatusUnauthorized},
 		{name: "wrong scheme", headers: []string{"Basic abc"}, wantStatus: http.StatusUnauthorized},
 		{name: "wrong token", headers: []string{"Bearer wrong-token"}, wantStatus: http.StatusUnauthorized},
-		{name: "duplicate headers", headers: []string{"Bearer super-secret-internal-token", "Bearer extra"}, wantStatus: http.StatusUnauthorized},
-		{name: "valid token", headers: []string{"Bearer super-secret-internal-token"}, wantStatus: http.StatusOK},
+		{name: "duplicate headers", headers: []string{"Bearer " + testInternalStaticBearerToken, "Bearer extra"}, wantStatus: http.StatusUnauthorized},
+		{name: "valid token", headers: []string{"Bearer " + testInternalStaticBearerToken}, wantStatus: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
@@ -52,6 +68,76 @@ func TestStaticBearerVerifier(t *testing.T) {
 
 	if gotProv != ProvenanceBearer || !gotBearer || gotClientID != "local-dev" {
 		t.Fatalf("unexpected auth context: prov=%s bearer=%v clientID=%q", gotProv, gotBearer, gotClientID)
+	}
+}
+
+func TestStaticBearerVerifierRateLimit(t *testing.T) {
+	v, err := NewStaticBearerVerifier(testInternalStaticBearerToken, "local-dev")
+	if err != nil {
+		t.Fatalf("NewStaticBearerVerifier: %v", err)
+	}
+	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	v.nowFunc = func() time.Time { return now }
+
+	handler := v.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Legitimate authenticated traffic beyond the failure limit is never throttled.
+	for i := 0; i < internalBearerRateLimitMax+5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.RemoteAddr = "192.168.1.50:54321"
+		req.Header.Set("Authorization", "Bearer "+testInternalStaticBearerToken)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid request %d: got %d, want 200", i, rec.Code)
+		}
+	}
+
+	// Brute-force failures from a single IP hit 429 with Retry-After once the window limit is reached.
+	for i := 0; i < internalBearerRateLimitMax; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.RemoteAddr = "192.168.1.99:40000"
+		req.Header.Set("Authorization", "Bearer wrong-attempt")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("failed attempt %d: got %d, want 401", i, rec.Code)
+		}
+	}
+
+	throttledReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	throttledReq.RemoteAddr = "192.168.1.99:40001"
+	throttledReq.Header.Set("Authorization", "Bearer "+testInternalStaticBearerToken)
+	throttledRec := httptest.NewRecorder()
+	handler.ServeHTTP(throttledRec, throttledReq)
+	if throttledRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("throttled IP: got %d, want 429", throttledRec.Code)
+	}
+	if throttledRec.Header().Get("Retry-After") != internalBearerRetryAfterSecs {
+		t.Fatalf("Retry-After = %q, want %q", throttledRec.Header().Get("Retry-After"), internalBearerRetryAfterSecs)
+	}
+
+	// Another IP remains unaffected.
+	otherReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	otherReq.RemoteAddr = "192.168.1.51:54321"
+	otherReq.Header.Set("Authorization", "Bearer "+testInternalStaticBearerToken)
+	otherRec := httptest.NewRecorder()
+	handler.ServeHTTP(otherRec, otherReq)
+	if otherRec.Code != http.StatusOK {
+		t.Fatalf("unaffected IP: got %d, want 200", otherRec.Code)
+	}
+
+	// Advancing past the sliding window lifts the 429 block.
+	now = now.Add(internalBearerRateWindow + time.Second)
+	recoveredReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	recoveredReq.RemoteAddr = "192.168.1.99:40002"
+	recoveredReq.Header.Set("Authorization", "Bearer "+testInternalStaticBearerToken)
+	recoveredRec := httptest.NewRecorder()
+	handler.ServeHTTP(recoveredRec, recoveredReq)
+	if recoveredRec.Code != http.StatusOK {
+		t.Fatalf("recovered IP after window expiry: got %d, want 200", recoveredRec.Code)
 	}
 }
 

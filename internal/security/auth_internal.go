@@ -9,8 +9,17 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/netguard"
+)
+
+const (
+	minStaticBearerTokenLen      = 32
+	internalBearerRateLimitMax   = 20
+	internalBearerRateWindow     = time.Minute
+	internalBearerRetryAfterSecs = "60"
 )
 
 var forbiddenInternalProxyHeaders = []string{
@@ -23,26 +32,98 @@ var forbiddenInternalProxyHeaders = []string{
 // StaticBearerVerifier validates requests against a single constant-time static Bearer token
 // for the isolated internal listener.
 type StaticBearerVerifier struct {
-	tokenHash [32]byte
-	clientID  string
+	tokenHash      [32]byte
+	clientID       string
+	mu             sync.Mutex
+	failedAttempts map[string][]time.Time
+	nowFunc        func() time.Time
 }
 
 // NewStaticBearerVerifier constructs a fail-closed static Bearer token verifier.
+// It enforces a >= 32-byte printable non-whitespace ASCII token so weak secrets
+// or characters unreachable via Authorization: Bearer are rejected at startup.
 func NewStaticBearerVerifier(token, clientID string) (*StaticBearerVerifier, error) {
 	trimmed := strings.TrimSpace(token)
 	if trimmed == "" {
 		return nil, errors.New("static bearer token cannot be empty")
 	}
+	if len(trimmed) < minStaticBearerTokenLen {
+		return nil, fmt.Errorf("static bearer token must be at least %d bytes", minStaticBearerTokenLen)
+	}
+	//Why: Reject whitespace, control characters, and non-ASCII bytes at startup so a
+	// misconfigured env var cannot pass startup while permanently failing ParseBearerAuthorization.
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] >= 0x7f {
+			return nil, errors.New("static bearer token must contain only printable non-whitespace ASCII characters")
+		}
+	}
 	return &StaticBearerVerifier{
-		tokenHash: sha256.Sum256([]byte(trimmed)),
-		clientID:  strings.TrimSpace(clientID),
+		tokenHash:      sha256.Sum256([]byte(trimmed)),
+		clientID:       strings.TrimSpace(clientID),
+		failedAttempts: make(map[string][]time.Time),
+		nowFunc:        time.Now,
 	}, nil
 }
 
+func (v *StaticBearerVerifier) reserveAuthAttempt(ip string) bool {
+	nowFn := v.nowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	cutoff := now.Add(-internalBearerRateWindow)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.failedAttempts == nil {
+		v.failedAttempts = make(map[string][]time.Time)
+	}
+	kept := filterTimestampsAfter(v.failedAttempts[ip], cutoff)
+	if len(kept) == 0 {
+		delete(v.failedAttempts, ip)
+	} else {
+		v.failedAttempts[ip] = kept
+	}
+	if len(kept) >= internalBearerRateLimitMax {
+		return true
+	}
+	//Why: Atomically reserve a failure slot before hashing/comparing to prevent concurrent
+	// TOCTOU bursts; valid requests clear the IP's failure bucket immediately on success.
+	recordBoundedIPFailureLocked(v.failedAttempts, ip, now, cutoff)
+	return false
+}
+
+func (v *StaticBearerVerifier) clearFailedAuthAttempts(ip string) {
+	v.mu.Lock()
+	delete(v.failedAttempts, ip)
+	v.mu.Unlock()
+}
+
+func extractInternalRemoteIP(remoteAddr string) string {
+	rawHost := strings.TrimSpace(remoteAddr)
+	if host, _, err := net.SplitHostPort(rawHost); err == nil {
+		rawHost = host
+	}
+	rawHost = strings.Trim(rawHost, "[]")
+	if addr, err := netip.ParseAddr(rawHost); err == nil {
+		return addr.Unmap().WithZone("").String()
+	}
+	if rawHost == "" {
+		return "unknown"
+	}
+	return rawHost
+}
+
 // Middleware enforces a single valid Authorization: Bearer <token> header using
-// constant-time comparison and attaches ProvenanceBearer (and optional client_id).
+// bounded per-IP brute-force throttling and constant-time SHA-256 comparison,
+// attaching ProvenanceBearer (and optional client_id).
 func (v *StaticBearerVerifier) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerIP := extractInternalRemoteIP(r.RemoteAddr)
+		if v.reserveAuthAttempt(peerIP) {
+			w.Header().Set("Retry-After", internalBearerRetryAfterSecs)
+			http.Error(w, "too many failed authentication attempts", http.StatusTooManyRequests)
+			return
+		}
 		tok, present, valid := ParseBearerAuthorization(r)
 		if !present || !valid {
 			writeUnauthorized(w, "", "missing or invalid Authorization header")
@@ -55,6 +136,7 @@ func (v *StaticBearerVerifier) Middleware(next http.Handler) http.Handler {
 			writeUnauthorized(w, "", "invalid Bearer token")
 			return
 		}
+		v.clearFailedAuthAttempts(peerIP)
 		ctx := WithProvenance(WithBearerAuthenticated(r.Context()), ProvenanceBearer)
 		if v.clientID != "" {
 			ctx = WithOAuthClientID(ctx, v.clientID)
