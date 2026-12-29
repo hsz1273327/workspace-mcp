@@ -76,12 +76,24 @@ const (
 	// FixBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
 	// emitted on git_workflow(action="switch") for fix/* branches.
 	FixBranchSwitchGuidance = "Fix rules: fix the root cause (not symptoms); keep changes minimal to the bug with no opportunistic refactors; prefer stdlib > stable third-party library > hand-rolled and structural allowlists over blocklists; add //Why: comments, sync bilingual docs if behavior changes, and run vet/lint/race tests before review."
+	// ReviewBranchCreateGuidance is the Owner-approved one-time initialization
+	// soft-guardrail emitted on git_workflow(action="branch_create") for review/* branches.
+	ReviewBranchCreateGuidance = "Review init: read the frozen docs/design/*.md contract and milestone issues; run independent full/arch/security audits (use serial_modules for full-repo audits) to verify architecture integrity, zero unaddressed blockers, and no overdue hotfix backfill debt."
+	// ReviewBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
+	// emitted on git_workflow(action="switch") for review/* branches.
+	ReviewBranchSwitchGuidance = "Review rules: you may pause to open a new issue + branch for findings, merge it to master, then switch back to resume—keep this review/ branch (do not delete it), merge --no-ff master (no rebase), and re-audit on the latest SHA (new commits invalidate prior verdicts); use serial_modules=true for full-repo audits (or >1500 LOC multi-subsystem diffs), single-pass for focused diffs or scoped R2+ medium+ re-reviews; triage via four-way disposition (fix lightweight in place; spawn issue for heavy non-arch; defer arch to next design/; document unfixable limits); before closing, scan lessons, delete retired docs/design/*.md, sync bilingual Release Notes, and wait for Owner approval."
 	// ArchReviewGuidanceGeneral is the Owner-approved opt-in workflow_guidance
 	// returned for general mode="arch" reviews.
 	ArchReviewGuidanceGeneral = "Arch review: fix module ownership, single-canonical external contract (no ambiguous multi-format glue), and cross-boundary invariant issues; defer internal style or implementation nits to follow-up issues."
 	// ArchReviewGuidanceDesign is the Owner-approved opt-in workflow_guidance
 	// returned for mode="arch" reviews on design/* branches.
 	ArchReviewGuidanceDesign = "Design-doc arch review: stay at architecture level—no implementation details, no pseudocode, and omit specific internal interfaces unless strictly required; fix only external contracts and cross-boundary invariants, and log impl-level comments as Deferred-to-Issue #<id>."
+	// FullReviewGuidanceGeneral is the Owner-approved opt-in workflow_guidance
+	// returned for general mode="full" reviews.
+	FullReviewGuidanceGeneral = "Full audit: fix blockers in place and re-verify on the latest commit SHA; defer architectural rework to the next design/ window and disclose known limits in docs/Release Notes; never auto-merge without Owner approval."
+	// FullReviewGuidanceClosure is the Owner-approved opt-in workflow_guidance
+	// returned for mode="full" reviews on review/* branches.
+	FullReviewGuidanceClosure = "Milestone review closure: triage via four-way disposition (fix lightweight in place; for heavier findings, you may pause and open a new issue + branch—keep this review/ branch, do not delete it—merge to master, then merge --no-ff master back and resume; defer arch to next design/; document unfixable limits); re-verify latest SHA, scan lessons, delete retired docs/design/*.md, sync bilingual Release Notes, and wait for Owner approval."
 )
 
 // defaultBranchGuidance holds built-in, Owner-approved per-branch soft-guardrail
@@ -102,6 +114,10 @@ var defaultBranchGuidance = map[BranchPhase]BranchGuidanceTemplates{
 	PhaseFix: {
 		OnCreate: FixBranchCreateGuidance,
 		OnSwitch: FixBranchSwitchGuidance,
+	},
+	PhaseReview: {
+		OnCreate: ReviewBranchCreateGuidance,
+		OnSwitch: ReviewBranchSwitchGuidance,
 	},
 }
 
@@ -323,5 +339,17 @@ func BuildArchReviewGuidance(phase BranchPhase) string {
 		return ArchReviewGuidanceDesign
 	default:
 		return ArchReviewGuidanceGeneral
+	}
+}
+
+// BuildFullReviewGuidance returns the opt-in read-only workflow_guidance copy
+// for mode="full" reviews, selecting the milestone closure reminder on
+// review/* branches and the general full-audit reminder for all other phases.
+func BuildFullReviewGuidance(phase BranchPhase) string {
+	switch phase {
+	case PhaseReview:
+		return FullReviewGuidanceClosure
+	default:
+		return FullReviewGuidanceGeneral
 	}
 }

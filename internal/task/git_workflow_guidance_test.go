@@ -228,6 +228,38 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("fix/ switch should not emit branch_create init guidance: %q", res.WorkflowGuidance)
 	}
 
+	// 4a-review. review/* branch emits distinct branch_create vs switch guidance.
+	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "branch_create",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "review/v0.6.0-close",
+	})
+	if err != nil {
+		t.Fatalf("branch_create review/: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, workflow.ReviewBranchCreateGuidance) || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
+		t.Fatalf("expected review branch_create guidance + doc hint, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+	if strings.Contains(res.WorkflowGuidance, workflow.ReviewBranchSwitchGuidance) {
+		t.Fatalf("review/ branch_create should not emit switch rules: %q", res.WorkflowGuidance)
+	}
+	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "switch",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "review/v0.6.0-close",
+	})
+	if err != nil {
+		t.Fatalf("switch review/: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, workflow.ReviewBranchSwitchGuidance) || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
+		t.Fatalf("expected review switch guidance + doc hint, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+	if strings.Contains(res.WorkflowGuidance, workflow.ReviewBranchCreateGuidance) {
+		t.Fatalf("review/ switch should not emit branch_create init guidance: %q", res.WorkflowGuidance)
+	}
+
 	// 4b. doc/* branch omits workflow_guidance until per-phase copy is registered.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
