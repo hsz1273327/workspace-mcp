@@ -433,3 +433,161 @@ func TestConfigExampleReviewPromptsMatchDefaults(t *testing.T) {
 		t.Fatalf("config.example.yaml sideload.subagent.full_review_prompt drifted from DefaultFullReviewPrompt:\ngot:\n%s\nwant:\n%s", got, DefaultFullReviewPrompt)
 	}
 }
+
+func TestArchReviewPromptSuppressionAndDocsOnlyFence(t *testing.T) {
+	for _, want := range []string{
+		"Suppress internal language-level",
+		"defer to implementation PR",
+		"multi-format compatibility pre-parsers over standard libraries",
+		"flag over-specified internal interfaces or pseudocode",
+	} {
+		if !strings.Contains(DefaultArchReviewPrompt, want) {
+			t.Fatalf("DefaultArchReviewPrompt missing %q", want)
+		}
+	}
+
+	if !IsMarkdownOnlyTargets([]string{"docs/design/v0.6.0.md", "README.MD", "notes/spec.markdown"}) {
+		t.Fatal("expected Markdown-only targets to return true")
+	}
+	if IsMarkdownOnlyTargets(nil) || IsMarkdownOnlyTargets([]string{"   "}) {
+		t.Fatal("expected empty target list to return false")
+	}
+	if IsMarkdownOnlyTargets([]string{"docs/design/v0.6.0.md", "internal/workflow/guidance.go"}) {
+		t.Fatal("expected mixed Markdown + Go targets to return false")
+	}
+
+	docsPrompt := BuildReviewPrompt(ReviewPromptInput{
+		Mode:              ReviewModeArch,
+		Project:           "github.com/example/repo",
+		DocsOnly:          true,
+		ExcludeCategories: []string{"style", "naming"},
+		ChangeSummary:     "A docs/design/v0.6.0.md",
+	})
+	if !strings.Contains(docsPrompt, "## Architecture Scope Fence (Docs-Only Target)") || !strings.Contains(docsPrompt, DefaultArchDocsOnlyFence) {
+		t.Fatalf("expected docs-only arch prompt to include scope fence:\n%s", docsPrompt)
+	}
+	if !strings.Contains(docsPrompt, "- Excluded Categories: style, naming") {
+		t.Fatalf("expected docs-only arch prompt to preserve exclude_categories:\n%s", docsPrompt)
+	}
+
+	codePrompt := BuildReviewPrompt(ReviewPromptInput{
+		Mode:          ReviewModeArch,
+		Project:       "github.com/example/repo",
+		DocsOnly:      false,
+		ChangeSummary: "M main.go",
+	})
+	if strings.Contains(codePrompt, DefaultArchDocsOnlyFence) {
+		t.Fatalf("code arch prompt must not include docs-only scope fence:\n%s", codePrompt)
+	}
+
+	diffPrompt := BuildReviewPrompt(ReviewPromptInput{
+		Mode:          ReviewModeDiff,
+		Project:       "github.com/example/repo",
+		DocsOnly:      true,
+		ChangeSummary: "A docs/design/v0.6.0.md",
+	})
+	if strings.Contains(diffPrompt, DefaultArchDocsOnlyFence) {
+		t.Fatalf("diff mode must not include arch docs-only scope fence:\n%s", diffPrompt)
+	}
+}
+
+func TestPrepareReviewArchDocsOnlyDetection(t *testing.T) {
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, "docs", "design"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "master")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "main.go")
+	runGit("commit", "-m", "init")
+
+	// Docs-only branch
+	runGit("checkout", "-b", "design/spec-only")
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "design", "v0.6.0.md"), []byte("# Spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "docs/design/v0.6.0.md")
+	runGit("commit", "-m", "docs: add spec")
+
+	// Mixed code + docs branch
+	runGit("checkout", "-b", "feature/mixed-change", "master")
+	if err := os.MkdirAll(filepath.Join(repoDir, "docs", "design"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "design", "v0.6.0.md"), []byte("# Spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() { println(1) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "feat: mixed")
+	runGit("checkout", "master")
+
+	eng := &Engine{workspaceRoot: root, output: security.NewOutputProcessor("", 0, nil)}
+
+	// 1. Diff arch review on docs-only branch triggers DocsOnly fence.
+	prepDocs, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:              "arch",
+		Project:           "github.com/acme/repo",
+		RepoRoot:          repoDir,
+		BaseRef:           "master",
+		HeadRef:           "design/spec-only",
+		ExcludeCategories: []string{"Style", "naming"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(docs-only): %v", err)
+	}
+	defer prepDocs.Cleanup()
+	if !prepDocs.DocsOnly || !strings.Contains(prepDocs.Prompt, DefaultArchDocsOnlyFence) {
+		t.Fatalf("expected docs-only arch review to enable fence, DocsOnly=%v", prepDocs.DocsOnly)
+	}
+	if !strings.Contains(prepDocs.Prompt, "- Excluded Categories: style, naming") {
+		t.Fatalf("expected normalized exclude_categories in arch prompt:\n%s", prepDocs.Prompt)
+	}
+
+	// 2. Diff arch review on mixed branch does NOT trigger DocsOnly fence.
+	prepMixed, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "arch",
+		Project:  "github.com/acme/repo",
+		RepoRoot: repoDir,
+		BaseRef:  "master",
+		HeadRef:  "feature/mixed-change",
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(mixed): %v", err)
+	}
+	defer prepMixed.Cleanup()
+	if prepMixed.DocsOnly || strings.Contains(prepMixed.Prompt, DefaultArchDocsOnlyFence) {
+		t.Fatalf("mixed branch must not enable docs-only fence, DocsOnly=%v", prepMixed.DocsOnly)
+	}
+
+	// 3. Non-diff arch review scoped to docs/design/v0.6.0.md triggers DocsOnly fence.
+	prepScoped, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "arch",
+		Project:  "github.com/acme/repo",
+		RepoRoot: repoDir,
+		HeadRef:  "design/spec-only",
+		Paths:    []string{"docs/design/v0.6.0.md"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(scoped docs): %v", err)
+	}
+	defer prepScoped.Cleanup()
+	if !prepScoped.DocsOnly || !strings.Contains(prepScoped.Prompt, DefaultArchDocsOnlyFence) {
+		t.Fatalf("expected scoped docs-only arch review to enable fence, DocsOnly=%v", prepScoped.DocsOnly)
+	}
+}

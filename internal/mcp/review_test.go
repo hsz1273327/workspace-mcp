@@ -22,6 +22,7 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/subagent"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
+	"github.com/hsz1273327/workspace-mcp/internal/workflow"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
 
@@ -1417,5 +1418,137 @@ func TestReviewCodeMCPTool_SerialModulesSecurityWithBaseRef(t *testing.T) {
 	}
 	if !strings.Contains(waitRes.Output, "pkg/auth") || !strings.Contains(waitRes.Output, "pkg/crypto") {
 		t.Fatalf("expected pkg/auth and pkg/crypto shards, got:\n%s", waitRes.Output)
+	}
+}
+
+func TestReviewCodeArchWorkflowGuidanceOptInAndIsolation(t *testing.T) {
+	deps, wsRoot := setupReviewTestDeps(t, false)
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(repoRoot, "docs", "design"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit("checkout", "-b", "design/docs-only")
+	if err := os.WriteFile(filepath.Join(repoRoot, "docs", "design", "spec.md"), []byte("# Architecture\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "docs/design/spec.md")
+	runGit("commit", "-m", "docs: add spec")
+	runGit("checkout", "master")
+
+	callReview := func(t *testing.T, cliSess *sdkmcp.ClientSession, args map[string]any) (map[string]any, task.BGTaskInfo, string) {
+		t.Helper()
+		ctx := context.Background()
+		res, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name:      security.ToolReviewCode,
+			Arguments: args,
+		})
+		if err != nil {
+			t.Fatalf("CallTool(review_code): %v", err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(res.Content[0].(*sdkmcp.TextContent).Text), &payload); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		taskID, _ := payload["task_id"].(string)
+		waitRes, err := deps.Tasks.WaitBG(ctx, taskID, 0, 16384, 15*time.Second)
+		if err != nil || waitRes.Task.Status != task.BGStatusCompleted {
+			t.Fatalf("WaitBG(%s) failed: err=%v status=%q", taskID, err, waitRes.Task.Status)
+		}
+		return payload, waitRes.Task, waitRes.Output
+	}
+
+	connectClient := func(t *testing.T) (*sdkmcp.ServerSession, *sdkmcp.ClientSession) {
+		t.Helper()
+		srv, err := mustNewTestServer(t, deps)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		t1, t2 := sdkmcp.NewInMemoryTransports()
+		ctx := context.Background()
+		srvSess, err := srv.Connect(ctx, t1, nil)
+		if err != nil {
+			t.Fatalf("server connect: %v", err)
+		}
+		cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-arch-guidance", Version: "1.0"}, nil)
+		cliSess, err := cli.Connect(ctx, t2, nil)
+		if err != nil {
+			_ = srvSess.Close()
+			t.Fatalf("client connect: %v", err)
+		}
+		return srvSess, cliSess
+	}
+
+	// 1. Default disabled: mode="arch" omits workflow_guidance everywhere.
+	deps.Config.Execution.WorkflowGuidance.Enabled = false
+	srvSessOff, cliSessOff := connectClient(t)
+	payloadOff, taskOff, _ := callReview(t, cliSessOff, map[string]any{
+		"project":  "github.com/acme/demo",
+		"mode":     "arch",
+		"base_ref": "master",
+		"head_ref": "design/docs-only",
+	})
+	_ = cliSessOff.Close()
+	_ = srvSessOff.Close()
+	if _, exists := payloadOff["workflow_guidance"]; exists || taskOff.WorkflowGuidance != "" {
+		t.Fatalf("expected workflow_guidance omitted when disabled, payload=%+v task=%q", payloadOff, taskOff.WorkflowGuidance)
+	}
+
+	// 2. Enabled: mode="arch" emits general vs docs-only guidance and keeps Output isolated.
+	deps.Config.Execution.WorkflowGuidance.Enabled = true
+	srvSessOn, cliSessOn := connectClient(t)
+	defer func() {
+		_ = cliSessOn.Close()
+		_ = srvSessOn.Close()
+	}()
+
+	payloadGeneral, taskGeneral, outGeneral := callReview(t, cliSessOn, map[string]any{
+		"project":  "github.com/acme/demo",
+		"mode":     "arch",
+		"base_ref": "master",
+		"head_ref": "feature/review-me",
+	})
+	if payloadGeneral["workflow_guidance"] != workflow.ArchReviewGuidanceGeneral || taskGeneral.WorkflowGuidance != workflow.ArchReviewGuidanceGeneral {
+		t.Fatalf("expected general arch guidance, payload=%q task=%q", payloadGeneral["workflow_guidance"], taskGeneral.WorkflowGuidance)
+	}
+	if strings.Contains(outGeneral, workflow.ArchReviewGuidanceGeneral) {
+		t.Fatalf("workflow_guidance must not pollute review Output:\n%s", outGeneral)
+	}
+
+	payloadDocs, taskDocs, outDocs := callReview(t, cliSessOn, map[string]any{
+		"project":  "github.com/acme/demo",
+		"mode":     "arch",
+		"base_ref": "master",
+		"head_ref": "design/docs-only",
+	})
+	if payloadDocs["workflow_guidance"] != workflow.ArchReviewGuidanceDocsOnly || taskDocs.WorkflowGuidance != workflow.ArchReviewGuidanceDocsOnly {
+		t.Fatalf("expected docs-only arch guidance, payload=%q task=%q", payloadDocs["workflow_guidance"], taskDocs.WorkflowGuidance)
+	}
+	if strings.Contains(outDocs, workflow.ArchReviewGuidanceDocsOnly) {
+		t.Fatalf("docs-only workflow_guidance must not pollute review Output:\n%s", outDocs)
+	}
+
+	// 3. Enabled: non-arch mode ("diff") must NOT emit arch workflow_guidance.
+	payloadDiff, taskDiff, _ := callReview(t, cliSessOn, map[string]any{
+		"project":  "github.com/acme/demo",
+		"mode":     "diff",
+		"base_ref": "master",
+		"head_ref": "feature/review-me",
+	})
+	if _, exists := payloadDiff["workflow_guidance"]; exists || taskDiff.WorkflowGuidance != "" {
+		t.Fatalf("expected diff mode to omit workflow_guidance, payload=%+v task=%q", payloadDiff, taskDiff.WorkflowGuidance)
 	}
 }

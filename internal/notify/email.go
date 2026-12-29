@@ -35,17 +35,18 @@ const (
 
 // TaskCompletionEvent carries structured metadata for a finished background task.
 type TaskCompletionEvent struct {
-	TaskID     string
-	Kind       string
-	Project    string
-	WorkDir    string
-	Command    string
-	Status     string
-	ExitCode   int
-	StartedAt  time.Time
-	FinishedAt time.Time
-	LogPath    string
-	OutputTail string
+	TaskID           string
+	Kind             string
+	Project          string
+	WorkDir          string
+	Command          string
+	Status           string
+	ExitCode         int
+	StartedAt        time.Time
+	FinishedAt       time.Time
+	LogPath          string
+	WorkflowGuidance string
+	OutputTail       string
 }
 
 // Notifier delivers background task completion notifications.
@@ -226,6 +227,15 @@ func formatBody(event TaskCompletionEvent) string {
 	fmt.Fprintf(&b, "Command:   %s\n", cmdPreview)
 	if event.LogPath != "" {
 		fmt.Fprintf(&b, "Log Path:  %s\n", event.LogPath)
+	}
+	//Why: Render opt-in workflow_guidance in its own read-only block separate from
+	// Output Tail so reviewer findings remain unmodified and independently parseable.
+	if guidance := strings.TrimSpace(event.WorkflowGuidance); guidance != "" {
+		b.WriteString("\n--- Workflow Guidance ---\n")
+		b.WriteString(guidance)
+		if !strings.HasSuffix(guidance, "\n") {
+			b.WriteByte('\n')
+		}
 	}
 	if strings.TrimSpace(tail) != "" {
 		b.WriteString("\n--- Output Tail ---\n")

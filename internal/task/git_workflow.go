@@ -167,7 +167,7 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 	var guidance string
 	//Why: Only emit opt-in workflow_guidance after a successful branch switch/create so failed Git commands stay noise-free.
 	if m.limits.WorkflowGuidanceEnabled && res.ExitCode == 0 && (action == "switch" || action == "branch_create") {
-		guidance = workflow.BuildBranchGuidance(req.Branch, repoRoot)
+		guidance = workflow.BuildBranchGuidanceForAction(req.Branch, workflow.BranchAction(action), repoRoot)
 	}
 	return &GitWorkflowResult{
 		Action:           action,

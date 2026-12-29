@@ -120,6 +120,7 @@ type PreparedReview struct {
 	Focus             string
 	Template          string
 	Isolated          bool
+	DocsOnly          bool
 	ChangeSummary     string
 	DiffPatch         string
 	Prompt            string
@@ -291,6 +292,11 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		diffCancel()
 	}
 
+	docsOnly := false
+	if mode == ReviewModeArch {
+		docsOnly = e.detectArchDocsOnlyTarget(prepCtx, reviewWorkDir, opts, mode, baseRef, resolvedBase, resolvedHead, isolated, cleanPaths, excludePaths)
+	}
+
 	template := reviewPromptTemplateForMode(mode, e.diffReviewPrompt, e.fullReviewPrompt)
 	prompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:              mode,
@@ -299,6 +305,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		BaseRef:           baseRef,
 		HeadRef:           headRef,
 		Isolated:          isolated,
+		DocsOnly:          docsOnly,
 		Paths:             cleanPaths,
 		ExcludePaths:      excludePaths,
 		ExcludeCategories: excludeCategories,
@@ -324,11 +331,37 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		Focus:             strings.TrimSpace(opts.Focus),
 		Template:          template,
 		Isolated:          isolated,
+		DocsOnly:          docsOnly,
 		ChangeSummary:     summary,
 		DiffPatch:         diffPatch,
 		Prompt:            prompt,
 		Cleanup:           cleanup,
 	}, nil
+}
+
+// detectArchDocsOnlyTarget inspects the resolved target file list for mode="arch"
+// reviews and returns true only when every target file is a Markdown document.
+// Why: Fail closed to false on git discovery errors or mixed/code targets so code
+// architecture reviews never receive the docs-only design fence.
+func (e *Engine) detectArchDocsOnlyTarget(ctx context.Context, reviewWorkDir string, opts ReviewPrepareOptions, mode ReviewMode, baseRef, resolvedBase, resolvedHead string, isolated bool, cleanPaths, excludePaths []string) bool {
+	probe := &PreparedReview{
+		Mode:          mode,
+		ReviewWorkDir: reviewWorkDir,
+		BaseRef:       baseRef,
+		ResolvedBase:  resolvedBase,
+		ResolvedHead:  resolvedHead,
+		CleanPaths:    cleanPaths,
+		ExcludePaths:  excludePaths,
+		Isolated:      isolated,
+	}
+	files, err := e.CollectReviewTargetFiles(ctx, probe, opts)
+	if err != nil {
+		return false
+	}
+	if len(files) == 0 && !usesDiffReviewScope(mode, baseRef) && len(cleanPaths) > 0 {
+		return IsMarkdownOnlyTargets(cleanPaths)
+	}
+	return IsMarkdownOnlyTargets(files)
 }
 
 // ensureSafeReviewWorktreeBase pins baseRootDir via OpenSafeOSRoot and ensures dirName
@@ -457,6 +490,7 @@ type ReviewPromptInput struct {
 	BaseRef           string
 	HeadRef           string
 	Isolated          bool
+	DocsOnly          bool
 	Paths             []string
 	ExcludePaths      []string
 	ExcludeCategories []string
@@ -510,6 +544,11 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 		fmt.Fprintf(&b, "- Review Focus: %s\n", in.Focus)
 	}
 	appendReviewFilterDirectives(&b, in.ExcludePaths, in.ExcludeCategories, in.MinSeverity)
+	if mode == ReviewModeArch && in.DocsOnly {
+		b.WriteString("\n## Architecture Scope Fence (Docs-Only Target)\n")
+		b.WriteString(DefaultArchDocsOnlyFence)
+		b.WriteByte('\n')
+	}
 
 	if summary := strings.TrimSpace(in.ChangeSummary); summary != "" {
 		fence := markdownCodeFence(summary)

@@ -114,21 +114,22 @@ const (
 
 // BGTaskInfo is an immutable snapshot of a background task's metadata.
 type BGTaskInfo struct {
-	ID            string       `json:"id"`
-	Kind          BGTaskKind   `json:"kind,omitempty"`
-	Project       string       `json:"project,omitempty"`
-	OwnerClientID string       `json:"owner_client_id,omitempty"`
-	SharedOutput  bool         `json:"shared_output,omitempty"`
-	WorkDir       string       `json:"work_dir"`
-	Command       string       `json:"command"`
-	Status        BGStatus     `json:"status"`
-	ExitCode      int          `json:"exit_code"`
-	StartedAt     time.Time    `json:"started_at"`
-	FinishedAt    *time.Time   `json:"finished_at,omitempty"`
-	LogPath       string       `json:"log_path,omitempty"`
-	SessionID     string       `json:"session_id,omitempty"`
-	RuntimeMode   runtime.Mode `json:"runtime_mode"`
-	TotalBytes    int64        `json:"total_bytes,omitempty"`
+	ID               string       `json:"id"`
+	Kind             BGTaskKind   `json:"kind,omitempty"`
+	Project          string       `json:"project,omitempty"`
+	OwnerClientID    string       `json:"owner_client_id,omitempty"`
+	SharedOutput     bool         `json:"shared_output,omitempty"`
+	WorkDir          string       `json:"work_dir"`
+	Command          string       `json:"command"`
+	Status           BGStatus     `json:"status"`
+	ExitCode         int          `json:"exit_code"`
+	StartedAt        time.Time    `json:"started_at"`
+	FinishedAt       *time.Time   `json:"finished_at,omitempty"`
+	LogPath          string       `json:"log_path,omitempty"`
+	SessionID        string       `json:"session_id,omitempty"`
+	RuntimeMode      runtime.Mode `json:"runtime_mode"`
+	TotalBytes       int64        `json:"total_bytes,omitempty"`
+	WorkflowGuidance string       `json:"workflow_guidance,omitempty"`
 }
 
 // PollResult returns incremental output and updated state for a background task.

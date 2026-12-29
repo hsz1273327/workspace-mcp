@@ -552,17 +552,18 @@ func summaryHasWritePolicyFailure(summary string) bool {
 func (m *Manager) notifyBGTaskCompletion(snap BGTaskInfo, bt *bgTask, now time.Time, duration time.Duration, outputTail string) {
 	if m.notifyPolicy.shouldNotify(snap.Kind, duration, bt.notifyOverride) {
 		m.dispatchNotification(notify.TaskCompletionEvent{
-			TaskID:     snap.ID,
-			Kind:       string(snap.Kind),
-			Project:    snap.Project,
-			WorkDir:    snap.WorkDir,
-			Command:    snap.Command,
-			Status:     string(snap.Status),
-			ExitCode:   snap.ExitCode,
-			StartedAt:  snap.StartedAt,
-			FinishedAt: now,
-			LogPath:    snap.LogPath,
-			OutputTail: outputTail,
+			TaskID:           snap.ID,
+			Kind:             string(snap.Kind),
+			Project:          snap.Project,
+			WorkDir:          snap.WorkDir,
+			Command:          snap.Command,
+			Status:           string(snap.Status),
+			ExitCode:         snap.ExitCode,
+			StartedAt:        snap.StartedAt,
+			FinishedAt:       now,
+			LogPath:          snap.LogPath,
+			WorkflowGuidance: snap.WorkflowGuidance,
+			OutputTail:       outputTail,
 		})
 		return
 	}

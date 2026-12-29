@@ -418,3 +418,41 @@ func TestBuildRFC822MessageLongDisplayNamesAndAddressLimits(t *testing.T) {
 		t.Fatal("expected oversized To address to fail construction")
 	}
 }
+
+func TestEmailNotifierWorkflowGuidanceSeparation(t *testing.T) {
+	start := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+
+	withGuidance := formatBody(TaskCompletionEvent{
+		TaskID:           "rev-arch-1",
+		Project:          "github.com/acme/demo",
+		WorkDir:          "/workspaces/demo",
+		Command:          "review_code[arch]",
+		Status:           "completed",
+		ExitCode:         0,
+		StartedAt:        start,
+		FinishedAt:       start.Add(3 * time.Second),
+		WorkflowGuidance: "Design-doc arch review: stay at architecture level.",
+		OutputTail:       "**Verdict**: APPROVE\n",
+	})
+	if !strings.Contains(withGuidance, "--- Workflow Guidance ---\nDesign-doc arch review: stay at architecture level.\n") {
+		t.Fatalf("expected dedicated Workflow Guidance block in email body:\n%s", withGuidance)
+	}
+	if !strings.Contains(withGuidance, "--- Output Tail ---\n**Verdict**: APPROVE\n") {
+		t.Fatalf("expected Output Tail preserved separately from Workflow Guidance:\n%s", withGuidance)
+	}
+
+	withoutGuidance := formatBody(TaskCompletionEvent{
+		TaskID:     "rev-diff-1",
+		Project:    "github.com/acme/demo",
+		WorkDir:    "/workspaces/demo",
+		Command:    "review_code[diff]",
+		Status:     "completed",
+		ExitCode:   0,
+		StartedAt:  start,
+		FinishedAt: start.Add(2 * time.Second),
+		OutputTail: "**Verdict**: APPROVE\n",
+	})
+	if strings.Contains(withoutGuidance, "--- Workflow Guidance ---") {
+		t.Fatalf("expected Workflow Guidance block to be omitted when empty:\n%s", withoutGuidance)
+	}
+}

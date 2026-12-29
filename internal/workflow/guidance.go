@@ -23,6 +23,23 @@ const (
 // BranchPhase identifies the workflow lifecycle phase for a Git branch.
 type BranchPhase string
 
+// BranchAction identifies the Git branch transition action for workflow guidance.
+type BranchAction string
+
+const (
+	// ActionBranchCreate covers creating and checking out a new branch (git_workflow branch_create).
+	ActionBranchCreate BranchAction = "branch_create"
+	// ActionBranchSwitch covers switching to an existing branch (git_workflow switch).
+	ActionBranchSwitch BranchAction = "switch"
+)
+
+// BranchGuidanceTemplates separates one-time branch initialization copy (OnCreate)
+// from recurring branch working rules (OnSwitch).
+type BranchGuidanceTemplates struct {
+	OnCreate string
+	OnSwitch string
+}
+
 const (
 	// PhaseUnknown indicates a branch outside the managed workflow prefixes.
 	PhaseUnknown BranchPhase = ""
@@ -40,13 +57,33 @@ const (
 	PhaseAssets BranchPhase = "assets"
 )
 
+const (
+	// DesignBranchCreateGuidance is the Owner-approved one-time initialization
+	// soft-guardrail emitted on git_workflow(action="branch_create") for design/* branches.
+	DesignBranchCreateGuidance = "Design init: survey code drift, run focused requirement-alignment interrogation (1 round, max 1 follow-up) with the Owner to lock milestone goals and a single canonical external contract, then split orthogonal issues (<=2 coupled modules each) and draft a <=25 KiB delta doc."
+	// DesignBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
+	// emitted on git_workflow(action="switch") for design/* branches.
+	DesignBranchSwitchGuidance = "Design rules: edit no production code; stay at architecture level—no implementation details, no pseudocode, and omit specific internal interfaces/signatures unless strictly necessary; keep a single canonical external contract (no dual-format glue); log impl-level review comments as Deferred-to-Issue #<id>; archive the frozen contract to the design issue before closing."
+	// ArchReviewGuidanceGeneral is the Owner-approved opt-in workflow_guidance
+	// returned for general mode="arch" reviews.
+	ArchReviewGuidanceGeneral = "Arch review: fix module ownership, single-canonical external contract (no ambiguous multi-format glue), and cross-boundary invariant issues; defer internal style or implementation nits to follow-up issues."
+	// ArchReviewGuidanceDocsOnly is the Owner-approved opt-in workflow_guidance
+	// returned for docs-only (Markdown) mode="arch" reviews.
+	ArchReviewGuidanceDocsOnly = "Design-doc arch review: stay at architecture level—no implementation details, no pseudocode, and omit specific internal interfaces unless strictly required; fix only external contracts and cross-boundary invariants, and log impl-level comments as Deferred-to-Issue #<id>."
+)
+
 // defaultBranchGuidance holds built-in, Owner-approved per-branch soft-guardrail
 // copy. Each branch prefix is registered in its own dedicated issue after wording
 // and length review so unapproved text never pollutes agent context.
 //
-// Why: Kept intentionally empty in the #243 foundation PR so operators can opt in
-// to docs/design/*.md discovery while per-phase copy is reviewed and added per branch.
-var defaultBranchGuidance = map[BranchPhase]string{}
+// Why: Branch creation runs once per branch (initialization checklist) while switch
+// may run repeatedly (ongoing rules), so templates split OnCreate vs OnSwitch per phase.
+var defaultBranchGuidance = map[BranchPhase]BranchGuidanceTemplates{
+	PhaseDesign: {
+		OnCreate: DesignBranchCreateGuidance,
+		OnSwitch: DesignBranchSwitchGuidance,
+	},
+}
 
 // ClassifyBranch maps a Git branch name to its workflow phase using exact
 // canonical lowercase prefixes with a non-empty slug suffix.
@@ -184,18 +221,47 @@ func DiscoverDesignDocs(repoRoot string) ([]string, int) {
 // workflow branch transitions, enriched with discovered docs/design/*.md
 // filenames on design/feature/fix/review branches when present.
 func BuildBranchGuidance(branch, repoRoot string) string {
-	return BuildBranchGuidanceWithTemplates(branch, repoRoot, defaultBranchGuidance)
+	return BuildBranchGuidanceForAction(branch, ActionBranchSwitch, repoRoot)
+}
+
+// BuildBranchGuidanceForAction renders built-in progressive-disclosure guidance
+// for a specific branch transition action (branch_create vs switch), enriched with
+// discovered docs/design/*.md filenames on design/feature/fix/review branches.
+func BuildBranchGuidanceForAction(branch string, action BranchAction, repoRoot string) string {
+	return BuildBranchGuidanceForActionWithTemplates(branch, action, repoRoot, defaultBranchGuidance)
 }
 
 // BuildBranchGuidanceWithTemplates renders branch guidance using the supplied
 // per-phase template table plus bounded docs/design/*.md filename discovery.
 func BuildBranchGuidanceWithTemplates(branch, repoRoot string, templates map[BranchPhase]string) string {
+	mapped := make(map[BranchPhase]BranchGuidanceTemplates, len(templates))
+	for phase, text := range templates {
+		mapped[phase] = BranchGuidanceTemplates{OnSwitch: text}
+	}
+	return BuildBranchGuidanceForActionWithTemplates(branch, ActionBranchSwitch, repoRoot, mapped)
+}
+
+// BuildBranchGuidanceForActionWithTemplates renders action-specific branch guidance
+// using the supplied per-phase OnCreate/OnSwitch table plus bounded docs/design/*.md
+// filename discovery. Unknown actions fail closed to empty output.
+func BuildBranchGuidanceForActionWithTemplates(branch string, action BranchAction, repoRoot string, templates map[BranchPhase]BranchGuidanceTemplates) string {
+	if action != ActionBranchCreate && action != ActionBranchSwitch {
+		return ""
+	}
 	phase := ClassifyBranch(branch)
 	if phase == PhaseUnknown {
 		return ""
 	}
+	var rawBase string
+	if tpl, ok := templates[phase]; ok {
+		if action == ActionBranchCreate {
+			rawBase = tpl.OnCreate
+		} else {
+			rawBase = tpl.OnSwitch
+		}
+	}
 	var parts []string
-	if base := strings.TrimSpace(templates[phase]); base != "" {
+	if base := strings.TrimSpace(rawBase); base != "" {
 		parts = append(parts, base)
 	}
 	if phaseIncludesDesignDocs(phase) {
@@ -209,4 +275,14 @@ func BuildBranchGuidanceWithTemplates(branch, repoRoot string, templates map[Bra
 		}
 	}
 	return strings.Join(parts, " ")
+}
+
+// BuildArchReviewGuidance returns the opt-in read-only workflow_guidance copy
+// for mode="arch" reviews, choosing the stricter design-doc reminder when every
+// target file in scope is a Markdown document.
+func BuildArchReviewGuidance(docsOnly bool) string {
+	if docsOnly {
+		return ArchReviewGuidanceDocsOnly
+	}
+	return ArchReviewGuidanceGeneral
 }

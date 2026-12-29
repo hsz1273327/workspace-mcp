@@ -470,6 +470,7 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 	for i, p := range promptPaths {
 		safePromptPaths[i] = SanitizeModuleDisplay(p)
 	}
+	shardDocsOnly := base.Mode == ReviewModeArch && IsMarkdownOnlyTargets(shard.Files)
 	prompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:              base.Mode,
 		Template:          base.Template,
@@ -477,6 +478,7 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 		BaseRef:           base.BaseRef,
 		HeadRef:           base.HeadRef,
 		Isolated:          base.Isolated,
+		DocsOnly:          shardDocsOnly,
 		Paths:             safePromptPaths,
 		ExcludePaths:      base.ExcludePaths,
 		ExcludeCategories: base.ExcludeCategories,
@@ -497,6 +499,7 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 		ResolvedHead:  base.ResolvedHead,
 		CleanPaths:    append([]string(nil), shard.Files...),
 		Isolated:      base.Isolated,
+		DocsOnly:      shardDocsOnly,
 		ChangeSummary: summary,
 		DiffPatch:     diffPatch,
 		Prompt:        prompt,

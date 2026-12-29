@@ -43,6 +43,7 @@ type ExternalBGOptions struct {
 	RepoRoot                  string
 	WorkDir                   string
 	CommandLabel              string
+	WorkflowGuidance          string
 	RuntimeMode               runtime.Mode
 	Timeout                   time.Duration
 	AllowDuringScopedDispatch bool
@@ -209,14 +210,15 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 	repoRoot := strings.TrimSpace(opts.RepoRoot)
 
 	return m.launchBGTask(bgLaunchSpec{
-		IDPrefix:     prefix,
-		Kind:         kind,
-		Project:      opts.Project,
-		RepoRoot:     repoRoot,
-		WorkDir:      opts.WorkDir,
-		CommandLabel: opts.CommandLabel,
-		ReadOnly:     opts.ReadOnly,
-		Timeout:      opts.Timeout,
+		IDPrefix:         prefix,
+		Kind:             kind,
+		Project:          opts.Project,
+		RepoRoot:         repoRoot,
+		WorkDir:          opts.WorkDir,
+		CommandLabel:     opts.CommandLabel,
+		WorkflowGuidance: opts.WorkflowGuidance,
+		ReadOnly:         opts.ReadOnly,
+		Timeout:          opts.Timeout,
 		ExtraCheckLocked: func() error {
 			if repoRoot == "" {
 				return nil

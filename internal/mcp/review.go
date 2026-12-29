@@ -17,10 +17,11 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/subagent"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
+	"github.com/hsz1273327/workspace-mcp/internal/workflow"
 )
 
 type ReviewCodeInput struct {
-	Mode              string   `json:"mode,omitempty" jsonschema:"Review mode: \"diff\" (default; branch/working-tree changes), \"full\" (full-repo or subtree audit), \"security\" (exploitable security audit suppressing non-security style Nits), or \"arch\" (architecture and trade-off review)"`
+	Mode              string   `json:"mode,omitempty" jsonschema:"Review mode: \"diff\" (default; branch/working-tree changes), \"full\" (full-repo or subtree audit), \"security\" (exploitable security audit suppressing non-security style Nits), or \"arch\" (architecture and trade-off review focusing on module boundaries, single-canonical external contracts, and cross-boundary invariants; auto-applies a design-doc scope fence for Markdown-only targets)"`
 	Project           string   `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical <host>/<owner>/<repo> project ID; auto-derived from work_dir if omitted"`
 	WorkDir           string   `json:"work_dir,omitempty" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo> (defaults to project if omitted)"`
 	BaseRef           string   `json:"base_ref,omitempty" jsonschema:"Optional base branch or commit ref to compare against (e.g. master or main)"`
@@ -189,8 +190,20 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		if title != "" {
 			resp["title"] = title
 		}
+		if bgInfo.WorkflowGuidance != "" {
+			resp["workflow_guidance"] = bgInfo.WorkflowGuidance
+		}
 		return jsonToolResult(resp)
 	})
+}
+
+func archReviewGuidance(deps Dependencies, prep *subagent.PreparedReview) string {
+	//Why: Surface opt-in architecture-review soft guardrails only when explicitly
+	// enabled in config and only for mode="arch", keeping review findings isolated.
+	if deps.Config == nil || !deps.Config.Execution.WorkflowGuidance.Enabled || prep == nil || prep.Mode != subagent.ReviewModeArch {
+		return ""
+	}
+	return workflow.BuildArchReviewGuidance(prep.DocsOnly)
 }
 
 func formatBackgroundReviewLabel(prepReview *subagent.PreparedReview, title string) string {
@@ -245,6 +258,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 		RepoRoot:             prepReview.RepoRoot,
 		WorkDir:              prepReview.ReviewWorkDir,
 		CommandLabel:         label,
+		WorkflowGuidance:     archReviewGuidance(deps, prepReview),
 		ReadOnly:             prepReview.Isolated,
 		AllowDuringRepoWrite: !prepReview.Isolated,
 		Timeout:              timeout,
@@ -320,6 +334,7 @@ func startSerialShardedReview(
 		RepoRoot:             base.RepoRoot,
 		WorkDir:              base.ReviewWorkDir,
 		CommandLabel:         label,
+		WorkflowGuidance:     archReviewGuidance(deps, base),
 		ReadOnly:             base.Isolated,
 		AllowDuringRepoWrite: !base.Isolated,
 		//Why: Shard count is discovered asynchronously inside Run; clamp outer task

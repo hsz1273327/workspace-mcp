@@ -45,18 +45,39 @@ Review checklist & output format:
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, attack vector/root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
    - **Summary**: 2-3 sentences summarizing security posture, exploitability, and remaining risk areas.`
 
+// DefaultArchDocsOnlyFence is automatically injected into mode="arch" review prompts
+// when every target file in scope is a Markdown document (e.g. docs/design/*.md).
+const DefaultArchDocsOnlyFence = "Design-doc scope fence: evaluate only module boundaries, single-canonical external contracts, error codes, and cross-boundary invariants; do not request specific internal interfaces, signatures, struct fields, pseudocode, or test inventories."
+
 // DefaultArchReviewPrompt is the built-in prompt template for mode="arch" reviews.
 const DefaultArchReviewPrompt = `You are an independent, read-only principal software architect running inside the target repository.
 Evaluate design quality, responsibility boundaries, and long-term maintainability across the target scope using your read-only tools (read, grep, find, ls).
 
 Review checklist & output format:
 1. Prioritize responsibility and ownership boundary leaks, brittle or inconsistent interface contracts, failure-mode and concurrency state-machine gaps, extensibility friction, over-engineering/speculative abstraction alerts, and explicit minimal-change vs. clean-refactor trade-offs.
-2. ` + reviewScopeBoundaryRule + `
-3. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-4. Respond concisely using this exact structure:
+2. Suppress internal language-level function/method parameter lists, callback prototypes, internal struct/field/accessor lists, unexported naming, local coding recipes, pseudocode, and per-case test inventories from Blocker/Medium (report as Nit with "defer to implementation PR" if needed). Only raise Blocker/Medium for module ownership/DAG violations, ambiguous or contradictory external contracts (including multi-format compatibility pre-parsers over standard libraries), or cross-boundary security/concurrency invariant gaps; when reviewing design docs, flag over-specified internal interfaces or pseudocode instead of asking for more.
+3. ` + reviewScopeBoundaryRule + `
+4. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+5. Respond concisely using this exact structure:
    - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, architectural root cause, and concrete trade-off/recommendation; state ` + "`None`" + ` if a tier is empty)
    - **Summary**: 2-3 sentences summarizing architectural coherence, key trade-offs, and recommended follow-up.`
+
+// IsMarkdownOnlyTargets reports whether files is non-empty and every entry is a
+// Markdown file (*.md or *.markdown, case-insensitive). Empty or mixed-extension slices
+// return false so code targets never trigger the design-doc-only architecture fence.
+func IsMarkdownOnlyTargets(files []string) bool {
+	if len(files) == 0 {
+		return false
+	}
+	for _, raw := range files {
+		lower := strings.ToLower(strings.TrimSpace(raw))
+		if lower == "" || (!strings.HasSuffix(lower, ".md") && !strings.HasSuffix(lower, ".markdown")) {
+			return false
+		}
+	}
+	return true
+}
 
 // NormalizeReviewMode validates and normalizes a review mode string (defaults to "diff").
 func NormalizeReviewMode(raw string) (ReviewMode, error) {
