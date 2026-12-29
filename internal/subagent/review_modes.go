@@ -36,7 +36,7 @@ const DefaultSecurityReviewPrompt = `You are an independent, read-only senior ap
 Focus strictly on exploitable security vulnerabilities and boundary violations across the target scope using your read-only tools (read, grep, find, ls).
 
 Review checklist & output format:
-1. Prioritize authentication/authorization bypasses, command/SQL/template injection, path traversal and symlink/TOCTOU races, secret/credential leakage, SSRF/open redirects, unsafe subprocess environment or argument handling, resource exhaustion/DoS, and weak cryptographic/timing/bound checks.
+1. Prioritize authentication/authorization bypasses, blocklist-based input/path/URL filtering where structural allowlists are required, command/SQL/template injection, path traversal and symlink/TOCTOU races, secret/credential leakage, SSRF/open redirects, unsafe subprocess environment or argument handling, resource exhaustion/DoS, and weak cryptographic/timing/bound checks.
 2. Explicitly suppress pure style, formatting, naming, documentation phrasing, and non-security diagnostic Nits. Only report findings with a concrete security impact or defense-in-depth weakness.
 3. ` + reviewScopeBoundaryRule + `
 4. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.

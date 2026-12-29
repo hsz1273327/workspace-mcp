@@ -64,6 +64,12 @@ const (
 	// DesignBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
 	// emitted on git_workflow(action="switch") for design/* branches.
 	DesignBranchSwitchGuidance = "Design rules: edit no production code; stay at architecture level—no implementation details, no pseudocode, and omit specific internal interfaces/signatures unless strictly necessary; keep a single canonical external contract (no dual-format glue); log impl-level review comments as Deferred-to-Issue #<id>; archive the frozen contract to the design issue before closing."
+	// FeatureBranchCreateGuidance is the Owner-approved one-time initialization
+	// soft-guardrail emitted on git_workflow(action="branch_create") for feature/* branches.
+	FeatureBranchCreateGuidance = "Feature init: read the linked issue and any listed design docs; confirm ambiguous requirements, edge cases, and the single canonical external contract with the Owner; align technical choices by asking the Owner's preference and proposing a recommended option before coding; keep scope to one issue."
+	// FeatureBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
+	// emitted on git_workflow(action="switch") for feature/* branches.
+	FeatureBranchSwitchGuidance = "Feature rules: prefer stdlib > stable third-party library > hand-rolled (no unannotated standard-format parsers, unmotivated micro-opts, or multi-format glue); use structural allowlists (not blocklists) and explicit state machines for complex lifecycles; keep files <=600 LOC / functions <=100 LOC, add //Why: comments, sync bilingual docs, and run vet/lint/race tests before review."
 	// ArchReviewGuidanceGeneral is the Owner-approved opt-in workflow_guidance
 	// returned for general mode="arch" reviews.
 	ArchReviewGuidanceGeneral = "Arch review: fix module ownership, single-canonical external contract (no ambiguous multi-format glue), and cross-boundary invariant issues; defer internal style or implementation nits to follow-up issues."
@@ -82,6 +88,10 @@ var defaultBranchGuidance = map[BranchPhase]BranchGuidanceTemplates{
 	PhaseDesign: {
 		OnCreate: DesignBranchCreateGuidance,
 		OnSwitch: DesignBranchSwitchGuidance,
+	},
+	PhaseFeature: {
+		OnCreate: FeatureBranchCreateGuidance,
+		OnSwitch: FeatureBranchSwitchGuidance,
 	},
 }
 

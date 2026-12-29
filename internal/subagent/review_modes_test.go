@@ -141,6 +141,7 @@ func TestBuildReviewPromptModesAndFilters(t *testing.T) {
 	})
 	for _, want := range []string{
 		"application security reviewer",
+		"blocklist-based input/path/URL filtering where structural allowlists are required",
 		"Explicitly suppress pure style",
 		"- Review Mode: security",
 		"- Excluded Paths: docs, testdata/*.txt",
@@ -179,6 +180,15 @@ func TestBuildReviewPromptModesAndFilters(t *testing.T) {
 	})
 	if !strings.Contains(diffPrompt, "- Review Mode: diff") || strings.Contains(diffPrompt, "## Suppression Filters") {
 		t.Fatalf("unexpected default diff prompt:\n%s", diffPrompt)
+	}
+	for _, want := range []string{
+		"Audit for anti-patterns",
+		"- **Anti-Patterns**:",
+		"- **//Why: Dispositions**:",
+	} {
+		if !strings.Contains(diffPrompt, want) {
+			t.Fatalf("default diff prompt missing %q:\n%s", want, diffPrompt)
+		}
 	}
 }
 
