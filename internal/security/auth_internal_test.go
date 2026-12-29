@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -141,6 +142,49 @@ func TestStaticBearerVerifierRateLimit(t *testing.T) {
 	}
 }
 
+func TestStaticBearerVerifierConcurrentValidBurst(t *testing.T) {
+	v, err := NewStaticBearerVerifier(testInternalStaticBearerToken, "local-dev")
+	if err != nil {
+		t.Fatalf("NewStaticBearerVerifier: %v", err)
+	}
+
+	const workers = internalBearerRateLimitMax + 15
+	gate := make(chan struct{})
+	entered := make(chan struct{}, workers)
+	handler := v.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		entered <- struct{}{}
+		<-gate
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	errCh := make(chan int, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			req.RemoteAddr = "127.0.0.1:54321"
+			req.Header.Set("Authorization", "Bearer "+testInternalStaticBearerToken)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				errCh <- rec.Code
+			}
+		}()
+	}
+
+	for i := 0; i < workers; i++ {
+		<-entered
+	}
+	close(gate)
+	wg.Wait()
+	close(errCh)
+	for code := range errCh {
+		t.Fatalf("concurrent valid request failed with status %d, want 200", code)
+	}
+}
+
 func TestInternalBypassVerifier(t *testing.T) {
 	v := NewInternalBypassVerifier("local-dev")
 	var gotProv Provenance
@@ -164,7 +208,18 @@ func TestRejectProxyHeadersMiddleware(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	for _, hdr := range []string{"CF-Connecting-IP", "X-Forwarded-For", "X-Forwarded-Host", "Forwarded"} {
+	for _, hdr := range []string{
+		"CF-Connecting-IP",
+		"CF-Connecting-IPv6",
+		"True-Client-IP",
+		"X-Client-IP",
+		"X-Real-IP",
+		"X-Forwarded-For",
+		"X-Forwarded-Host",
+		"X-Forwarded-Proto",
+		"X-Forwarded-Port",
+		"Forwarded",
+	} {
 		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 		req.Header.Set(hdr, "203.0.113.5")
 		rec := httptest.NewRecorder()

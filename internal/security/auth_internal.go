@@ -24,8 +24,14 @@ const (
 
 var forbiddenInternalProxyHeaders = []string{
 	"CF-Connecting-IP",
+	"CF-Connecting-IPv6",
+	"True-Client-IP",
+	"X-Client-IP",
+	"X-Real-IP",
 	"X-Forwarded-For",
 	"X-Forwarded-Host",
+	"X-Forwarded-Proto",
+	"X-Forwarded-Port",
 	"Forwarded",
 }
 
@@ -65,12 +71,30 @@ func NewStaticBearerVerifier(token, clientID string) (*StaticBearerVerifier, err
 	}, nil
 }
 
-func (v *StaticBearerVerifier) reserveAuthAttempt(ip string) bool {
+func (v *StaticBearerVerifier) now() time.Time {
 	nowFn := v.nowFunc
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	now := nowFn()
+	return nowFn()
+}
+
+func (v *StaticBearerVerifier) isAuthRateLimited(ip string) bool {
+	now := v.now()
+	cutoff := now.Add(-internalBearerRateWindow)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	kept := filterTimestampsAfter(v.failedAttempts[ip], cutoff)
+	if len(kept) == 0 {
+		delete(v.failedAttempts, ip)
+		return false
+	}
+	v.failedAttempts[ip] = kept
+	return len(kept) >= internalBearerRateLimitMax
+}
+
+func (v *StaticBearerVerifier) recordFailedAuthAttempt(ip string) bool {
+	now := v.now()
 	cutoff := now.Add(-internalBearerRateWindow)
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -86,8 +110,8 @@ func (v *StaticBearerVerifier) reserveAuthAttempt(ip string) bool {
 	if len(kept) >= internalBearerRateLimitMax {
 		return true
 	}
-	//Why: Atomically reserve a failure slot before hashing/comparing to prevent concurrent
-	// TOCTOU bursts; valid requests clear the IP's failure bucket immediately on success.
+	//Why: Only record failed attempts (never valid requests) so concurrent valid bursts
+	// from one IP cannot exhaust failure slots and trigger spurious 429 responses.
 	recordBoundedIPFailureLocked(v.failedAttempts, ip, now, cutoff)
 	return false
 }
@@ -119,13 +143,18 @@ func extractInternalRemoteIP(remoteAddr string) string {
 func (v *StaticBearerVerifier) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peerIP := extractInternalRemoteIP(r.RemoteAddr)
-		if v.reserveAuthAttempt(peerIP) {
+		if v.isAuthRateLimited(peerIP) {
 			w.Header().Set("Retry-After", internalBearerRetryAfterSecs)
 			http.Error(w, "too many failed authentication attempts", http.StatusTooManyRequests)
 			return
 		}
 		tok, present, valid := ParseBearerAuthorization(r)
 		if !present || !valid {
+			if v.recordFailedAuthAttempt(peerIP) {
+				w.Header().Set("Retry-After", internalBearerRetryAfterSecs)
+				http.Error(w, "too many failed authentication attempts", http.StatusTooManyRequests)
+				return
+			}
 			writeUnauthorized(w, "", "missing or invalid Authorization header")
 			return
 		}
@@ -133,6 +162,11 @@ func (v *StaticBearerVerifier) Middleware(next http.Handler) http.Handler {
 		// return early on length mismatch and leak token length (matching constantTimeSecretEqual).
 		gotHash := sha256.Sum256([]byte(tok))
 		if subtle.ConstantTimeCompare(gotHash[:], v.tokenHash[:]) != 1 {
+			if v.recordFailedAuthAttempt(peerIP) {
+				w.Header().Set("Retry-After", internalBearerRetryAfterSecs)
+				http.Error(w, "too many failed authentication attempts", http.StatusTooManyRequests)
+				return
+			}
 			writeUnauthorized(w, "", "invalid Bearer token")
 			return
 		}
