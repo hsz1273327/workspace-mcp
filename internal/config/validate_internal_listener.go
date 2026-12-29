@@ -11,8 +11,6 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/netguard"
 )
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-
 func validateInternalListenerConfig(srv ServerConfig, auth AuthConfig) error {
 	il := srv.InternalListener
 	listenAddr := strings.TrimSpace(il.ListenAddr)
@@ -65,40 +63,61 @@ func validateInternalListenerConfig(srv ServerConfig, auth AuthConfig) error {
 		if trimmed == "" {
 			return errors.New("server.internal_listener.allowed_origins entries cannot be empty")
 		}
-		if _, err := netguard.StrictOrigin(trimmed); err != nil {
+		if _, err := netguard.InternalStrictOrigin(trimmed); err != nil {
 			return fmt.Errorf("invalid server.internal_listener.allowed_origins entry %q: %w", rawOrigin, err)
 		}
 	}
 	return nil
 }
 
-func parseInternalListenAddr(listenAddr string) (string, string, error) {
+func parseInternalListenAddr(listenAddr string) (string, int, error) {
 	host, portStr, err := net.SplitHostPort(listenAddr)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid server.internal_listener.listen_addr %q: %w", listenAddr, err)
+		return "", 0, fmt.Errorf("invalid server.internal_listener.listen_addr %q: %w", listenAddr, err)
 	}
 	host = strings.TrimSpace(host)
 	portStr = strings.TrimSpace(portStr)
 	if host == "" {
-		return "", "", fmt.Errorf("invalid server.internal_listener.listen_addr %q: explicit bind host is required (e.g. 127.0.0.1:8081)", listenAddr)
+		return "", 0, fmt.Errorf("invalid server.internal_listener.listen_addr %q: explicit bind host is required (e.g. 127.0.0.1:8081)", listenAddr)
+	}
+	portNum, err := parseStrictPort(portStr)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid server.internal_listener.listen_addr %q: %w", listenAddr, err)
+	}
+	return host, portNum, nil
+}
+
+func parseStrictPort(portStr string) (int, error) {
+	//Why: Reject signed (+8080) or zero-padded (08080) port strings so equivalent
+	// port representations cannot bypass distinct-port checks against the primary listener.
+	if portStr == "" || (len(portStr) > 1 && portStr[0] == '0') {
+		return 0, fmt.Errorf("invalid port %q", portStr)
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return 0, fmt.Errorf("invalid port %q", portStr)
+		}
 	}
 	portNum, err := strconv.Atoi(portStr)
 	if err != nil || portNum < 0 || portNum > 65535 {
-		return "", "", fmt.Errorf("invalid server.internal_listener.listen_addr %q: invalid port %q", listenAddr, portStr)
+		return 0, fmt.Errorf("invalid port %q", portStr)
 	}
-	return host, portStr, nil
+	return portNum, nil
 }
 
-func validateDistinctListenerPort(primaryListenAddr, internalPort string) error {
-	_, primaryPort, err := net.SplitHostPort(strings.TrimSpace(primaryListenAddr))
+func validateDistinctListenerPort(primaryListenAddr string, internalPort int) error {
+	_, primaryPortStr, err := net.SplitHostPort(strings.TrimSpace(primaryListenAddr))
 	if err != nil {
 		return nil
 	}
-	primaryPort = strings.TrimSpace(primaryPort)
+	primaryPort, err := strconv.Atoi(strings.TrimSpace(primaryPortStr))
+	if err != nil {
+		return nil
+	}
 	//Why: Require a distinct port from the primary public listener so misconfigured
 	// port sharing or overlapping wildcard/loopback binds cannot blur trust boundaries.
-	if internalPort != "0" && primaryPort != "" && internalPort == primaryPort {
-		return fmt.Errorf("server.internal_listener.listen_addr port %q must be distinct from primary server.listen_addr (%q)", internalPort, primaryListenAddr)
+	if internalPort != 0 && primaryPort != 0 && internalPort == primaryPort {
+		return fmt.Errorf("server.internal_listener.listen_addr port %d must be distinct from primary server.listen_addr (%q)", internalPort, primaryListenAddr)
 	}
 	return nil
 }
@@ -120,7 +139,7 @@ func validateInternalBindHost(host, authMode string, allowWildcard bool) error {
 		}
 		return nil
 	}
-	if addr.IsLoopback() || addr.IsPrivate() || cgnatPrefix.Contains(addr) {
+	if netguard.IsInternalListenerIP(addr) {
 		return nil
 	}
 	return fmt.Errorf("server.internal_listener.listen_addr host %q must be a loopback (127.0.0.1, ::1) or private interface IP (RFC1918, ULA, or 100.64.0.0/10)", host)

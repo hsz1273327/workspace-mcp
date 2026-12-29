@@ -114,7 +114,7 @@ func TestInternalExpectedOrigins(t *testing.T) {
 		t.Fatalf("LAN origins = %v", gotLAN)
 	}
 
-	gotIPv6, err := InternalExpectedOrigins("[fd00::1]:8081", nil)
+	gotIPv6, err := InternalExpectedOrigins("[FD00:0:0:0::1]:8081", nil)
 	if err != nil {
 		t.Fatalf("InternalExpectedOrigins(ULA): %v", err)
 	}
@@ -122,12 +122,39 @@ func TestInternalExpectedOrigins(t *testing.T) {
 		t.Fatalf("ULA origins = %v", gotIPv6)
 	}
 
-	gotExplicit, err := InternalExpectedOrigins("192.168.1.10:8081", []string{"https://studio.local:3000", "http://127.0.0.1:3000"})
-	if err != nil || !reflect.DeepEqual(gotExplicit, []string{"https://studio.local:3000", "http://127.0.0.1:3000"}) {
+	gotExplicit, err := InternalExpectedOrigins("0.0.0.0:8081", []string{"https://studio.local:3000", "http://127.0.0.1:3000", "http://192.168.1.20:3000", "http://[FD00:0:0:0::1]:3000"})
+	wantExplicit := []string{"https://studio.local:3000", "http://127.0.0.1:3000", "http://192.168.1.20:3000", "http://[fd00::1]:3000"}
+	if err != nil || !reflect.DeepEqual(gotExplicit, wantExplicit) {
 		t.Fatalf("explicit origins = %v, err = %v", gotExplicit, err)
 	}
 
-	if _, err := InternalExpectedOrigins("192.168.1.10:8081", []string{"http://studio.local:3000"}); err == nil {
-		t.Fatalf("expected non-loopback http origin to be rejected")
+	for _, bad := range []string{"http://studio.local:3000", "http://203.0.113.5:3000"} {
+		if _, err := InternalExpectedOrigins("192.168.1.10:8081", []string{bad}); err == nil {
+			t.Fatalf("expected invalid internal http origin %q to be rejected", bad)
+		}
+	}
+}
+
+func TestRequireInternalRemoteAddrMiddleware(t *testing.T) {
+	handler := RequireInternalRemoteAddrMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, allowed := range []string{"127.0.0.1:54321", "[::1]:54321", "192.168.1.20:54321", "[fd00::2]:54321", "100.64.0.5:54321"} {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.RemoteAddr = allowed
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("allowed RemoteAddr %q: got %d, want 200", allowed, rec.Code)
+		}
+	}
+	for _, blocked := range []string{"203.0.113.5:54321", "192.0.2.1:1234", "8.8.8.8:443", "", "not-an-ip"} {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.RemoteAddr = blocked
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("blocked RemoteAddr %q: got %d, want 403", blocked, rec.Code)
+		}
 	}
 }

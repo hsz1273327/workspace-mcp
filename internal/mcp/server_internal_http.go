@@ -81,9 +81,10 @@ func buildInternalHTTPHandler(deps Dependencies, srv *sdkmcp.Server) (http.Handl
 	}
 
 	allowedHosts := resolveInternalAllowedHosts(il)
-	//Why: Reject reverse-proxy forwarding headers outermost so misconfigured edge proxies
-	// pointing at the internal port fail closed before any route or host check.
-	return security.RejectProxyHeadersMiddleware(hostAllowlistMiddleware(allowedHosts, healthPath, mux)), nil
+	//Why: Enforce internal-only RemoteAddr and reject reverse-proxy forwarding headers
+	// outermost so public interfaces or misconfigured edge proxies pointing at the
+	// internal port fail closed before any route, host, or auth check.
+	return security.RequireInternalRemoteAddrMiddleware(security.RejectProxyHeadersMiddleware(hostAllowlistMiddleware(allowedHosts, healthPath, mux))), nil
 }
 
 func resolveInternalAllowedHosts(il config.InternalListenerConfig) []string {
@@ -100,10 +101,11 @@ func resolveInternalAllowedHosts(il config.InternalListenerConfig) []string {
 		return nil
 	}
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
-		addr = addr.Unmap()
+		addr = addr.Unmap().WithZone("")
 		if addr.IsLoopback() || addr.IsUnspecified() {
 			return nil
 		}
+		host = addr.String()
 	}
 	//Why: Pin private interface binds to their exact IP:port Host header by default to
 	// prevent DNS rebinding on LAN interfaces when allowed_hosts is not explicitly set.

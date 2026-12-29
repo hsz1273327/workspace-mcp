@@ -125,6 +125,8 @@ func (o *ShutdownOrchestrator) SetHTTPShutdown(fn func(ctx context.Context) erro
 
 // SetHTTPShutdownWithSeal configures the HTTP server shutdown hook along with an optional
 // sealed channel closed as soon as listeners stop accepting new connections in Phase 1.
+// Calling SetHTTPShutdownWithSeal replaces any previously registered HTTP servers; use
+// AddHTTPServer / WireHTTPServer when registering multiple listeners.
 func (o *ShutdownOrchestrator) SetHTTPShutdownWithSeal(fn func(ctx context.Context) error, sealed <-chan struct{}) {
 	if o == nil {
 		return
@@ -155,6 +157,7 @@ func (o *ShutdownOrchestrator) AddHTTPServer(srv *http.Server) {
 }
 
 // SetHTTPServer wires a single net/http.Server into Phase 1 listener sealing and Phase 3 drain.
+// It replaces any previously registered HTTP servers; use AddHTTPServer for multi-listener setups.
 func (o *ShutdownOrchestrator) SetHTTPServer(srv *http.Server) {
 	if o == nil || srv == nil {
 		return

@@ -76,6 +76,7 @@ func newDualListenerTestRuntime(t *testing.T, internalCfg config.InternalListene
 func mcpInitRequest(targetURL, host string) *http.Request {
 	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`
 	req := httptest.NewRequest(http.MethodPost, targetURL, strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:54321"
 	req.Host = host
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -125,6 +126,7 @@ func TestInternalListenerBearerAndPublicIsolation(t *testing.T) {
 	// Internal listener never exposes OAuth metadata/endpoints.
 	oauthMetaReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8081/.well-known/oauth-protected-resource", nil)
 	oauthMetaReq.Host = "127.0.0.1:8081"
+	oauthMetaReq.RemoteAddr = "127.0.0.1:54321"
 	oauthMetaRec := httptest.NewRecorder()
 	rt.InternalHandler.ServeHTTP(oauthMetaRec, oauthMetaReq)
 	if oauthMetaRec.Code != http.StatusNotFound {
@@ -191,5 +193,63 @@ func TestInternalListenerBypassProxyHeadersAndCSRF(t *testing.T) {
 	rt.Handler.ServeHTTP(pubRec, pubReq)
 	if pubRec.Code != http.StatusUnauthorized {
 		t.Fatalf("primary listener should remain 100%% OAuth-enforced: got %d, want 401", pubRec.Code)
+	}
+}
+
+func TestInternalListenerRemoteAddrPrivateIPAndCanonicalIPv6(t *testing.T) {
+	// 1. Wildcard bind with bypass still rejects non-private TCP RemoteAddr even with spoofed Host.
+	wildcardRT := newDualListenerTestRuntime(t, config.InternalListenerConfig{
+		ListenAddr:        "0.0.0.0:8081",
+		AuthMode:          "bypass",
+		AllowWildcardBind: true,
+		AllowedHosts:      []string{"127.0.0.1:8081", "192.168.1.10:8081"},
+		AllowedOrigins:    []string{"http://192.168.1.50:3000"},
+	}, security.NewInternalBypassVerifier(""))
+
+	pubPeerReq := mcpInitRequest("http://127.0.0.1:8081/mcp", "127.0.0.1:8081")
+	pubPeerReq.RemoteAddr = "198.51.100.9:54321"
+	pubPeerRec := httptest.NewRecorder()
+	wildcardRT.InternalHandler.ServeHTTP(pubPeerRec, pubPeerReq)
+	if pubPeerRec.Code != http.StatusForbidden {
+		t.Fatalf("public RemoteAddr on wildcard bypass listener: got %d, want 403", pubPeerRec.Code)
+	}
+
+	// 2. RFC1918 LAN peer with explicit private-IP http:// Origin succeeds (without cross-site Sec-Fetch-Site).
+	lanReq := mcpInitRequest("http://192.168.1.10:8081/mcp", "192.168.1.10:8081")
+	lanReq.RemoteAddr = "192.168.1.50:54321"
+	lanReq.Header.Set("Origin", "http://192.168.1.50:3000")
+	lanRec := httptest.NewRecorder()
+	wildcardRT.InternalHandler.ServeHTTP(lanRec, lanReq)
+	if lanRec.Code != http.StatusOK {
+		t.Fatalf("LAN peer with allowed private-IP http Origin: got %d, want 200 (body=%s)", lanRec.Code, lanRec.Body.String())
+	}
+
+	// 3. Non-canonical IPv6 bind normalizes to canonical Host and Origin.
+	ipv6RT := newDualListenerTestRuntime(t, config.InternalListenerConfig{
+		ListenAddr: "[FD00:0:0:0::1]:8081",
+		AuthMode:   "bypass",
+	}, security.NewInternalBypassVerifier(""))
+
+	ipv6Req := mcpInitRequest("http://[fd00::1]:8081/mcp", "[fd00::1]:8081")
+	ipv6Req.RemoteAddr = "[fd00::2]:54321"
+	ipv6Req.Header.Set("Origin", "http://[fd00::1]:8081")
+	ipv6Req.Header.Set("Sec-Fetch-Site", "same-origin")
+	ipv6Rec := httptest.NewRecorder()
+	ipv6RT.InternalHandler.ServeHTTP(ipv6Rec, ipv6Req)
+	if ipv6Rec.Code != http.StatusOK {
+		t.Fatalf("canonical IPv6 Host/Origin on non-canonical bind: got %d, want 200 (body=%s)", ipv6Rec.Code, ipv6Rec.Body.String())
+	}
+
+	// 4. Configured client_id is propagated onto request context for RBAC/audit.
+	authWithClient := security.NewInternalBypassVerifier("lan-ide")
+	var gotClientID string
+	handler := authWithClient.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotClientID = security.OAuthClientIDFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, mcpInitRequest("http://127.0.0.1:8081/mcp", "127.0.0.1:8081"))
+	if rec.Code != http.StatusNoContent || gotClientID != "lan-ide" {
+		t.Fatalf("client_id propagation: status=%d client_id=%q, want 204 and lan-ide", rec.Code, gotClientID)
 	}
 }

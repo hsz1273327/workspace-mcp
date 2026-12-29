@@ -78,7 +78,7 @@ func TestDualListenerStartupAndGracefulShutdown(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	primaryAddr, internalAddr, _, err := startDualListeners(cfg, primaryHandler, internalHandler, orch)
+	primaryAddr, internalAddr, errCh, err := startDualListeners(cfg, primaryHandler, internalHandler, orch)
 	if err != nil {
 		t.Fatalf("startDualListeners: %v", err)
 	}
@@ -110,6 +110,15 @@ func TestDualListenerStartupAndGracefulShutdown(t *testing.T) {
 		t.Fatalf("expected clean dual-listener shutdown, got err=%v drained=%v", res.HTTPShutdownErr, res.HTTPDrained)
 	}
 
+	select {
+	case srvErr, ok := <-errCh:
+		if ok && srvErr != nil {
+			t.Fatalf("unexpected error from errCh after clean shutdown: %v", srvErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected errCh to close cleanly after shutdown")
+	}
+
 	// Both listeners must refuse new connections after shutdown.
 	if conn, dialErr := net.DialTimeout("tcp", primaryAddr, 200*time.Millisecond); dialErr == nil {
 		_ = conn.Close()
@@ -128,10 +137,18 @@ func TestDualListenerSecondaryBindFailureRollsBackPrimary(t *testing.T) {
 	}
 	defer func() { _ = busyLn.Close() }()
 
+	// Reserve a concrete free port for primary, then release it so we can verify rollback frees it.
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen probe port: %v", err)
+	}
+	primaryPortAddr := probeLn.Addr().String()
+	_ = probeLn.Close()
+
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	orch := NewShutdownOrchestrator(logger)
 	cfg := config.Default()
-	cfg.Server.ListenAddr = "127.0.0.1:0"
+	cfg.Server.ListenAddr = primaryPortAddr
 	cfg.Server.InternalListener = config.InternalListenerConfig{
 		ListenAddr: busyLn.Addr().String(),
 		AuthMode:   "bypass",
@@ -141,4 +158,9 @@ func TestDualListenerSecondaryBindFailureRollsBackPrimary(t *testing.T) {
 	if startErr == nil {
 		t.Fatalf("expected error when internal listener port is already in use")
 	}
+	reboundLn, rebindErr := net.Listen("tcp", primaryPortAddr)
+	if rebindErr != nil {
+		t.Fatalf("expected primary listener %s to be closed on secondary bind failure, got rebind err: %v", primaryPortAddr, rebindErr)
+	}
+	_ = reboundLn.Close()
 }

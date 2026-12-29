@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
@@ -65,22 +66,24 @@ func newHTTPServer(addr string, srvCfg config.ServerConfig, handler http.Handler
 // wires both servers into shutdownOrch, and starts serving in background goroutines.
 // If binding the secondary listener fails, the primary listener is closed before returning.
 func startDualListeners(cfg *config.Config, primaryHandler, internalHandler http.Handler, shutdownOrch *ShutdownOrchestrator) (primaryAddr, internalAddr string, errCh <-chan error, err error) {
-	primaryLn, err := net.Listen("tcp", cfg.Server.ListenAddr)
+	primaryListenAddr := strings.TrimSpace(cfg.Server.ListenAddr)
+	primaryLn, err := net.Listen("tcp", primaryListenAddr)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("listen primary %q: %w", cfg.Server.ListenAddr, err)
+		return "", "", nil, fmt.Errorf("listen primary %q: %w", primaryListenAddr, err)
 	}
 	primarySrv := newHTTPServer(primaryLn.Addr().String(), cfg.Server, primaryHandler)
 	shutdownOrch.WireHTTPServer(primarySrv)
 
 	var internalLn net.Listener
 	var internalSrv *http.Server
-	if internalHandler != nil && strings.TrimSpace(cfg.Server.InternalListener.ListenAddr) != "" {
+	internalListenAddr := strings.TrimSpace(cfg.Server.InternalListener.ListenAddr)
+	if internalHandler != nil && internalListenAddr != "" {
 		//Why: Bind the secondary listener synchronously before starting either Serve loop
 		// so port conflicts or invalid interface IPs fail fast and roll back the primary socket.
-		internalLn, err = net.Listen("tcp", cfg.Server.InternalListener.ListenAddr)
+		internalLn, err = net.Listen("tcp", internalListenAddr)
 		if err != nil {
 			_ = primaryLn.Close()
-			return "", "", nil, fmt.Errorf("listen internal %q: %w", cfg.Server.InternalListener.ListenAddr, err)
+			return "", "", nil, fmt.Errorf("listen internal %q: %w", internalListenAddr, err)
 		}
 		internalSrv = newHTTPServer(internalLn.Addr().String(), cfg.Server, internalHandler)
 		shutdownOrch.WireHTTPServer(internalSrv)
@@ -88,17 +91,26 @@ func startDualListeners(cfg *config.Config, primaryHandler, internalHandler http
 	}
 
 	outCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if serveErr := primarySrv.Serve(primaryLn); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			outCh <- fmt.Errorf("primary listener: %w", serveErr)
 		}
 	}()
 	if internalSrv != nil {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			if serveErr := internalSrv.Serve(internalLn); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 				outCh <- fmt.Errorf("internal listener: %w", serveErr)
 			}
 		}()
 	}
+	go func() {
+		wg.Wait()
+		close(outCh)
+	}()
 	return primaryLn.Addr().String(), internalAddr, outCh, nil
 }

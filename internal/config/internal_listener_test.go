@@ -143,6 +143,39 @@ func TestValidateInternalListenerConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("accepts private IP http allowed_origins and rejects public http or non-canonical ports", func(t *testing.T) {
+		cfg := basePublicOAuthConfig(t)
+		cfg.Server.InternalListener = InternalListenerConfig{
+			ListenAddr:        "0.0.0.0:8081",
+			AuthMode:          "bypass",
+			AllowWildcardBind: true,
+			AllowedOrigins:    []string{"http://192.168.1.20:3000", "http://[fd00::1]:3000", "http://100.64.0.5:3000", "https://studio.local:3000"},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected private IP http allowed_origins to validate, got: %v", err)
+		}
+
+		for _, badOrigin := range []string{"http://203.0.113.5:3000", "http://studio.local:3000"} {
+			cfgBad := basePublicOAuthConfig(t)
+			cfgBad.Server.InternalListener = InternalListenerConfig{
+				ListenAddr:     "127.0.0.1:8081",
+				AuthMode:       "bypass",
+				AllowedOrigins: []string{badOrigin},
+			}
+			if err := cfgBad.Validate(); err == nil {
+				t.Fatalf("expected bad internal allowed_origin %q to be rejected", badOrigin)
+			}
+		}
+
+		for _, badAddr := range []string{"127.0.0.1:+8080", "127.0.0.1:08080"} {
+			cfgPort := basePublicOAuthConfig(t)
+			cfgPort.Server.InternalListener = InternalListenerConfig{ListenAddr: badAddr, AuthMode: "bypass"}
+			if err := cfgPort.Validate(); err == nil {
+				t.Fatalf("expected non-canonical port %q to be rejected", badAddr)
+			}
+		}
+	})
+
 	t.Run("multi-client RBAC requires matching client_id", func(t *testing.T) {
 		cfg := basePublicOAuthConfig(t)
 		cfg.Auth.OAuth.Builtin.Clients = map[string]BuiltinOAuthClientConfig{

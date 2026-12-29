@@ -99,6 +99,28 @@ func RejectProxyHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// RequireInternalRemoteAddrMiddleware enforces that the TCP peer IP (RemoteAddr)
+// connecting to the isolated internal listener is a loopback, RFC1918/ULA private,
+// or CGNAT/Tailscale (100.64.0.0/10) address.
+//
+// Why: When allow_wildcard_bind=true is used (e.g. inside containers), Host headers
+// alone can be spoofed as 127.0.0.1; checking RemoteAddr fail-closed ensures public
+// interfaces can never reach the internal listener even without external firewall rules.
+func RequireInternalRemoteAddrMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawHost := strings.TrimSpace(r.RemoteAddr)
+		if host, _, err := net.SplitHostPort(rawHost); err == nil {
+			rawHost = host
+		}
+		addr, err := netip.ParseAddr(strings.Trim(rawHost, "[]"))
+		if err != nil || !netguard.IsInternalListenerIP(addr) {
+			writeForbidden(w, "remote address is not permitted on the internal listener")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // InternalExpectedOrigins resolves the strict browser CSRF Origin allowlist for the
 // internal listener from explicit allowed_origins or the listener bind address.
 func InternalExpectedOrigins(listenAddr string, explicitOrigins []string) ([]string, error) {
@@ -106,7 +128,7 @@ func InternalExpectedOrigins(listenAddr string, explicitOrigins []string) ([]str
 		seen := make(map[string]struct{}, len(explicitOrigins))
 		out := make([]string, 0, len(explicitOrigins))
 		for _, raw := range explicitOrigins {
-			norm, err := netguard.StrictOrigin(strings.TrimSpace(raw))
+			norm, err := netguard.InternalStrictOrigin(strings.TrimSpace(raw))
 			if err != nil {
 				return nil, fmt.Errorf("invalid internal listener allowed_origin %q: %w", raw, err)
 			}
@@ -129,10 +151,11 @@ func InternalExpectedOrigins(listenAddr string, explicitOrigins []string) ([]str
 		return LoopbackExpectedOrigins(listenAddr), nil
 	}
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
-		addr = addr.Unmap()
+		addr = addr.Unmap().WithZone("")
 		if addr.IsLoopback() || addr.IsUnspecified() {
 			return LoopbackExpectedOrigins(listenAddr), nil
 		}
+		host = addr.String()
 	}
 	if port == "80" {
 		if strings.Contains(host, ":") {
