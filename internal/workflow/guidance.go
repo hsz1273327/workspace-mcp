@@ -2,16 +2,26 @@ package workflow
 
 import (
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"sort"
 	"strings"
+	"unicode"
 )
 
-// MaxDesignDocs bounds the number of docs/design/*.md filenames surfaced in
-// progressive-disclosure guidance so responses stay compact.
-const MaxDesignDocs = 10
+const (
+	// MaxDesignDocs bounds the number of docs/design/*.md filenames surfaced in
+	// progressive-disclosure guidance so responses stay compact.
+	MaxDesignDocs = 10
+	// MaxDesignDocNameLen bounds individual docs/design/*.md filename length so
+	// adversarial filenames cannot bloat workflow_guidance responses.
+	MaxDesignDocNameLen = 128
+	// maxDesignDirEntries caps directory entries scanned in docs/design/ to
+	// prevent unbounded memory allocation on oversized directories.
+	maxDesignDirEntries = 256
+)
 
 // BranchPhase identifies the workflow lifecycle phase for a Git branch.
 type BranchPhase string
@@ -36,6 +46,9 @@ const (
 // defaultBranchGuidance holds built-in, Owner-approved per-branch soft-guardrail
 // copy. Each branch prefix is registered in its own dedicated issue after wording
 // and length review so unapproved text never pollutes agent context.
+//
+// Why: Kept intentionally empty in the #243 foundation PR so operators can opt in
+// to docs/design/*.md discovery while per-phase copy is reviewed and added per branch.
 var defaultBranchGuidance = map[BranchPhase]string{}
 
 // ClassifyBranch maps a Git branch name to its workflow phase using exact
@@ -73,6 +86,18 @@ func phaseIncludesDesignDocs(phase BranchPhase) bool {
 	}
 }
 
+func isSafeDesignDocName(name string) bool {
+	if len(name) == 0 || len(name) > MaxDesignDocNameLen {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // DiscoverDesignDocs returns a bounded, lexicographically sorted list of regular
 // non-hidden *.md filenames directly under <repoRoot>/docs/design (filenames
 // only, never file contents), plus the total count of qualifying files found.
@@ -105,26 +130,41 @@ func DiscoverDesignDocs(repoRoot string) ([]string, int) {
 	}
 	defer func() { _ = dir.Close() }()
 
-	entries, err := dir.ReadDir(-1)
-	if err != nil {
-		return nil, 0
-	}
+	//Why: Read in bounded chunks up to maxDesignDirEntries and filter control
+	// characters / oversized filenames so repository-controlled names cannot
+	// inject fake guidance lines or cause unbounded memory growth.
+	const readChunkSize = 64
 	var names []string
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
-			continue
+	scanned := 0
+	for scanned < maxDesignDirEntries {
+		batch := readChunkSize
+		if rem := maxDesignDirEntries - scanned; rem < batch {
+			batch = rem
 		}
-		if entry.Type()&fs.ModeSymlink != 0 || entry.IsDir() {
-			continue
+		entries, readErr := dir.ReadDir(batch)
+		for _, entry := range entries {
+			scanned++
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
+				continue
+			}
+			if !isSafeDesignDocName(name) {
+				continue
+			}
+			if entry.Type()&fs.ModeSymlink != 0 || entry.IsDir() {
+				continue
+			}
+			//Why: Re-verify with root.Lstat in case the filesystem reports unknown
+			// entry.Type(), rejecting symlinks, directories, FIFOs, and device nodes.
+			info, statErr := root.Lstat(path.Join("docs", "design", name))
+			if statErr != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			names = append(names, name)
 		}
-		//Why: Re-verify with root.Lstat in case the filesystem reports unknown
-		// entry.Type(), rejecting symlinks, directories, FIFOs, and device nodes.
-		info, statErr := root.Lstat(path.Join("docs", "design", name))
-		if statErr != nil || !info.Mode().IsRegular() {
-			continue
+		if readErr == io.EOF || len(entries) == 0 || readErr != nil {
+			break
 		}
-		names = append(names, name)
 	}
 	sort.Strings(names)
 	total := len(names)

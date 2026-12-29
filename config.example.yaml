@@ -348,8 +348,9 @@ execution:
       # exempt_prefixes: ["doc/", "hotfix/"]
       # 仓库内自定义工单模板目录（默认 ".workspace-mcp/templates"，自动读取其中的 issue.md）
       # template_dir: ".workspace-mcp/templates"
-  # 可选：git_workflow 在 switch / branch_create 成功时返回语言无关的阶段软护栏提示（workflow_guidance）
-  # 默认关闭（false），部署方按需开启；开启后会根据分支前缀与仓库内 docs/design/*.md 生成精简提示
+  # 可选：git_workflow 在 switch / branch_create 成功时返回 workflow_guidance 软护栏提示（默认关闭 false）
+  # 当前底座已提供 docs/design/*.md 文件名发现（design/feature/fix/review 分支）与阶段模板注册表；
+  # 各分支前缀的具体提示文案将按工单逐项审定后接入
   # 环境变量覆盖: WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED
   workflow_guidance:
     enabled: false

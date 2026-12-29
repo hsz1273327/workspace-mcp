@@ -69,6 +69,12 @@ func TestDiscoverDesignDocs_FilteringCapAndSymlinks(t *testing.T) {
 	if err := os.Symlink(outsideFile, filepath.Join(designDir, "00-symlink.md")); err != nil {
 		t.Fatalf("symlink file: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(designDir, "00-bad\nline.md"), []byte("bad"), 0o600); err != nil {
+		t.Fatalf("write control-char filename: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, strings.Repeat("a", MaxDesignDocNameLen)+".md"), []byte("long"), 0o600); err != nil {
+		t.Fatalf("write oversized filename: %v", err)
+	}
 
 	docs, total := DiscoverDesignDocs(tmp)
 	if total != 12 {

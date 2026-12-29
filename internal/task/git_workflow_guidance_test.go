@@ -2,12 +2,44 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
+
+func newTestManagerWithGuidance(t *testing.T, enabled bool) (*Manager, string) {
+	t.Helper()
+	root := t.TempDir()
+	projDir := filepath.Join(root, "github.com", "org", "demo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
+	mgr := NewManager(guard, router, output, Limits{
+		DefaultSyncTimeout:      5 * time.Second,
+		MaxSyncTimeout:          10 * time.Second,
+		MaxBGTasks:              4,
+		MaxRetainedBGTasks:      2,
+		DefaultBGTimeout:        30 * time.Second,
+		MaxBGTimeout:            time.Minute,
+		TaskLogRetention:        time.Hour,
+		WorkflowGuidanceEnabled: enabled,
+	})
+	return mgr, "github.com/org/demo"
+}
 
 func initGitRepoForGuidanceTest(t *testing.T, repoDir string) {
 	t.Helper()
@@ -41,15 +73,27 @@ func initGitRepoForGuidanceTest(t *testing.T, repoDir string) {
 	}
 }
 
+func assertWorkflowGuidanceOmittedInJSON(t *testing.T, res *GitWorkflowResult) {
+	t.Helper()
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal(GitWorkflowResult): %v", err)
+	}
+	if strings.Contains(string(raw), `"workflow_guidance"`) {
+		t.Fatalf("expected workflow_guidance to be omitted from JSON, got: %s", string(raw))
+	}
+}
+
 func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
-	mgr, proj := newTestManager(t, 4)
-	defer mgr.Shutdown()
-	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
-	initGitRepoForGuidanceTest(t, repoDir)
 	ctx := context.Background()
 
 	// 1. Default disabled: branch_create and switch emit empty workflow_guidance.
-	res, err := mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+	disabledMgr, proj := newTestManagerWithGuidance(t, false)
+	defer disabledMgr.Shutdown()
+	disabledRepo := filepath.Join(disabledMgr.guard.Root(), filepath.FromSlash(proj))
+	initGitRepoForGuidanceTest(t, disabledRepo)
+
+	res, err := disabledMgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
 		Project: proj,
 		WorkDir: proj,
@@ -61,9 +105,13 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if res.ExitCode != 0 || res.WorkflowGuidance != "" {
 		t.Fatalf("expected empty guidance when disabled, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
 	}
+	assertWorkflowGuidanceOmittedInJSON(t, res)
 
-	// 2. Enable opt-in workflow_guidance.
-	mgr.limits.WorkflowGuidanceEnabled = true
+	// 2. Opt-in enabled manager constructed cleanly via NewManager.
+	mgr, proj := newTestManagerWithGuidance(t, true)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	initGitRepoForGuidanceTest(t, repoDir)
 
 	// 3. branch_create on design/ surfaces docs/design/v0.6.0.md.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
@@ -79,12 +127,12 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("expected design doc hint on design/ branch_create, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
 	}
 
-	// 4. switch back to feature/off-check surfaces docs/design/v0.6.0.md.
+	// 4. branch_create + switch on feature/ surfaces docs/design/v0.6.0.md.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
-		Action:  "switch",
+		Action:  "branch_create",
 		Project: proj,
 		WorkDir: proj,
-		Branch:  "feature/off-check",
+		Branch:  "feature/on-check",
 	})
 	if err != nil {
 		t.Fatalf("switch (enabled): %v", err)
@@ -92,6 +140,34 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
 		t.Fatalf("expected design doc hint on feature/ switch, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
 	}
+
+	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "switch",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "design/kickoff",
+	})
+	if err != nil {
+		t.Fatalf("switch design/kickoff: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
+		t.Fatalf("expected design doc hint on design/ switch, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+
+	// 4b. doc/* branch omits workflow_guidance until per-phase copy is registered.
+	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "branch_create",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "doc/readme-sync",
+	})
+	if err != nil {
+		t.Fatalf("branch_create doc/: %v", err)
+	}
+	if res.ExitCode != 0 || res.WorkflowGuidance != "" {
+		t.Fatalf("expected empty guidance on doc/ without template, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+	assertWorkflowGuidanceOmittedInJSON(t, res)
 
 	// 5. switch to master (unmatched prefix) returns empty guidance.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
@@ -106,6 +182,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if res.ExitCode != 0 || res.WorkflowGuidance != "" {
 		t.Fatalf("expected empty guidance on master, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
 	}
+	assertWorkflowGuidanceOmittedInJSON(t, res)
 
 	// 6. Failed switch (non-existent branch) returns empty guidance.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
@@ -120,6 +197,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if res.ExitCode == 0 || res.WorkflowGuidance != "" {
 		t.Fatalf("expected non-zero exit and empty guidance on failed switch, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
 	}
+	assertWorkflowGuidanceOmittedInJSON(t, res)
 
 	// 7. Non-branch actions never emit guidance.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
@@ -133,4 +211,5 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if res.WorkflowGuidance != "" {
 		t.Fatalf("expected empty guidance on branch_list, got %q", res.WorkflowGuidance)
 	}
+	assertWorkflowGuidanceOmittedInJSON(t, res)
 }
