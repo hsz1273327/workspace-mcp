@@ -70,6 +70,12 @@ const (
 	// FeatureBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
 	// emitted on git_workflow(action="switch") for feature/* branches.
 	FeatureBranchSwitchGuidance = "Feature rules: prefer stdlib > stable third-party library > hand-rolled (no unannotated standard-format parsers, unmotivated micro-opts, or multi-format glue); use structural allowlists (not blocklists) and explicit state machines for complex lifecycles; keep files <=600 LOC / functions <=100 LOC, add //Why: comments, sync bilingual docs, and run vet/lint/race tests before review."
+	// FixBranchCreateGuidance is the Owner-approved one-time initialization
+	// soft-guardrail emitted on git_workflow(action="branch_create") for fix/* branches.
+	FixBranchCreateGuidance = "Fix init: read the linked issue and any listed design docs; reproduce the root cause, check if any extra context from the Owner would help, add a minimal failing regression test first, and avoid opportunistic refactors."
+	// FixBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
+	// emitted on git_workflow(action="switch") for fix/* branches.
+	FixBranchSwitchGuidance = "Fix rules: fix the root cause (not symptoms); keep changes minimal to the bug with no opportunistic refactors; prefer stdlib > stable third-party library > hand-rolled and structural allowlists over blocklists; add //Why: comments, sync bilingual docs if behavior changes, and run vet/lint/race tests before review."
 	// ArchReviewGuidanceGeneral is the Owner-approved opt-in workflow_guidance
 	// returned for general mode="arch" reviews.
 	ArchReviewGuidanceGeneral = "Arch review: fix module ownership, single-canonical external contract (no ambiguous multi-format glue), and cross-boundary invariant issues; defer internal style or implementation nits to follow-up issues."
@@ -92,6 +98,10 @@ var defaultBranchGuidance = map[BranchPhase]BranchGuidanceTemplates{
 	PhaseFeature: {
 		OnCreate: FeatureBranchCreateGuidance,
 		OnSwitch: FeatureBranchSwitchGuidance,
+	},
+	PhaseFix: {
+		OnCreate: FixBranchCreateGuidance,
+		OnSwitch: FixBranchSwitchGuidance,
 	},
 }
 
