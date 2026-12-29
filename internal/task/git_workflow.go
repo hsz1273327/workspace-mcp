@@ -13,6 +13,7 @@ import (
 
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/workflow"
 )
 
 const (
@@ -86,19 +87,20 @@ type GitWorkflowRequest struct {
 
 // GitWorkflowResult is returned by Manager.RunGitWorkflow.
 type GitWorkflowResult struct {
-	Action      string       `json:"action"`
-	Project     string       `json:"project"`
-	TaskID      string       `json:"task_id,omitempty"`
-	Background  bool         `json:"background,omitempty"`
-	Status      string       `json:"status,omitempty"`
-	ExitCode    int          `json:"exit_code"`
-	Output      string       `json:"output"`
-	Truncated   bool         `json:"truncated,omitempty"`
-	LogPath     string       `json:"log_path,omitempty"`
-	LogID       string       `json:"log_id,omitempty"`
-	DurationMs  int64        `json:"duration_ms"`
-	TimedOut    bool         `json:"timed_out,omitempty"`
-	RuntimeMode runtime.Mode `json:"runtime_mode,omitempty"`
+	Action           string       `json:"action"`
+	Project          string       `json:"project"`
+	TaskID           string       `json:"task_id,omitempty"`
+	Background       bool         `json:"background,omitempty"`
+	Status           string       `json:"status,omitempty"`
+	ExitCode         int          `json:"exit_code"`
+	Output           string       `json:"output"`
+	Truncated        bool         `json:"truncated,omitempty"`
+	LogPath          string       `json:"log_path,omitempty"`
+	LogID            string       `json:"log_id,omitempty"`
+	DurationMs       int64        `json:"duration_ms"`
+	TimedOut         bool         `json:"timed_out,omitempty"`
+	RuntimeMode      runtime.Mode `json:"runtime_mode,omitempty"`
+	WorkflowGuidance string       `json:"workflow_guidance,omitempty"`
 }
 
 // IsGitWorkflowReadOnlyAction reports whether action is strictly read-only for RBAC.
@@ -162,17 +164,23 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 	if err != nil {
 		return nil, err
 	}
+	var guidance string
+	//Why: Only emit opt-in workflow_guidance after a successful branch switch/create so failed Git commands stay noise-free.
+	if m.limits.WorkflowGuidanceEnabled && res.ExitCode == 0 && (action == "switch" || action == "branch_create") {
+		guidance = workflow.BuildBranchGuidance(req.Branch, repoRoot)
+	}
 	return &GitWorkflowResult{
-		Action:      action,
-		Project:     project,
-		ExitCode:    res.ExitCode,
-		Output:      res.Output,
-		Truncated:   res.Truncated,
-		DurationMs:  res.DurationMs,
-		TimedOut:    res.TimedOut,
-		LogPath:     res.LogPath,
-		LogID:       res.LogID,
-		RuntimeMode: res.RuntimeMode,
+		Action:           action,
+		Project:          project,
+		ExitCode:         res.ExitCode,
+		Output:           res.Output,
+		Truncated:        res.Truncated,
+		DurationMs:       res.DurationMs,
+		TimedOut:         res.TimedOut,
+		LogPath:          res.LogPath,
+		LogID:            res.LogID,
+		RuntimeMode:      res.RuntimeMode,
+		WorkflowGuidance: guidance,
 	}, nil
 }
 

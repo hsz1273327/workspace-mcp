@@ -1,0 +1,166 @@
+package workflow
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"sort"
+	"strings"
+)
+
+// MaxDesignDocs bounds the number of docs/design/*.md filenames surfaced in
+// progressive-disclosure guidance so responses stay compact.
+const MaxDesignDocs = 10
+
+// BranchPhase identifies the workflow lifecycle phase for a Git branch.
+type BranchPhase string
+
+const (
+	// PhaseUnknown indicates a branch outside the managed workflow prefixes.
+	PhaseUnknown BranchPhase = ""
+	// PhaseDesign covers milestone kickoff calibration branches (design/*).
+	PhaseDesign BranchPhase = "design"
+	// PhaseFeature covers issue-level feature development branches (feature/*).
+	PhaseFeature BranchPhase = "feature"
+	// PhaseFix covers issue-level bug-fix branches (fix/*).
+	PhaseFix BranchPhase = "fix"
+	// PhaseReview covers milestone closing audit branches (review/*).
+	PhaseReview BranchPhase = "review"
+	// PhaseDoc covers documentation-only branches (doc/*).
+	PhaseDoc BranchPhase = "doc"
+	// PhaseAssets covers asset-governance branches (assets/*).
+	PhaseAssets BranchPhase = "assets"
+)
+
+// defaultBranchGuidance holds built-in, Owner-approved per-branch soft-guardrail
+// copy. Each branch prefix is registered in its own dedicated issue after wording
+// and length review so unapproved text never pollutes agent context.
+var defaultBranchGuidance = map[BranchPhase]string{}
+
+// ClassifyBranch maps a Git branch name to its workflow phase using exact
+// canonical lowercase prefixes with a non-empty slug suffix.
+func ClassifyBranch(branch string) BranchPhase {
+	b := strings.TrimSpace(branch)
+	switch {
+	case hasNonEmptySuffix(b, "design/"):
+		return PhaseDesign
+	case hasNonEmptySuffix(b, "feature/"):
+		return PhaseFeature
+	case hasNonEmptySuffix(b, "fix/"):
+		return PhaseFix
+	case hasNonEmptySuffix(b, "review/"):
+		return PhaseReview
+	case hasNonEmptySuffix(b, "doc/"):
+		return PhaseDoc
+	case hasNonEmptySuffix(b, "assets/"):
+		return PhaseAssets
+	default:
+		return PhaseUnknown
+	}
+}
+
+func hasNonEmptySuffix(s, prefix string) bool {
+	return strings.HasPrefix(s, prefix) && len(s) > len(prefix)
+}
+
+func phaseIncludesDesignDocs(phase BranchPhase) bool {
+	switch phase {
+	case PhaseDesign, PhaseFeature, PhaseFix, PhaseReview:
+		return true
+	default:
+		return false
+	}
+}
+
+// DiscoverDesignDocs returns a bounded, lexicographically sorted list of regular
+// non-hidden *.md filenames directly under <repoRoot>/docs/design (filenames
+// only, never file contents), plus the total count of qualifying files found.
+//
+// Why: Uses os.OpenRoot with Lstat on each path component so symlinks under
+// docs/ or docs/design/ can never escape repoRoot, and silently returns empty
+// when docs/design is absent or unreadable so branch transitions never fail.
+func DiscoverDesignDocs(repoRoot string) ([]string, int) {
+	rootDir := strings.TrimSpace(repoRoot)
+	if rootDir == "" {
+		return nil, 0
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, 0
+	}
+	defer func() { _ = root.Close() }()
+
+	docsInfo, err := root.Lstat("docs")
+	if err != nil || !docsInfo.IsDir() {
+		return nil, 0
+	}
+	designInfo, err := root.Lstat(path.Join("docs", "design"))
+	if err != nil || !designInfo.IsDir() {
+		return nil, 0
+	}
+	dir, err := root.Open(path.Join("docs", "design"))
+	if err != nil {
+		return nil, 0
+	}
+	defer func() { _ = dir.Close() }()
+
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return nil, 0
+	}
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
+			continue
+		}
+		if entry.Type()&fs.ModeSymlink != 0 || entry.IsDir() {
+			continue
+		}
+		//Why: Re-verify with root.Lstat in case the filesystem reports unknown
+		// entry.Type(), rejecting symlinks, directories, FIFOs, and device nodes.
+		info, statErr := root.Lstat(path.Join("docs", "design", name))
+		if statErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	total := len(names)
+	if total > MaxDesignDocs {
+		return names[:MaxDesignDocs], total
+	}
+	return names, total
+}
+
+// BuildBranchGuidance renders built-in progressive-disclosure guidance for
+// workflow branch transitions, enriched with discovered docs/design/*.md
+// filenames on design/feature/fix/review branches when present.
+func BuildBranchGuidance(branch, repoRoot string) string {
+	return BuildBranchGuidanceWithTemplates(branch, repoRoot, defaultBranchGuidance)
+}
+
+// BuildBranchGuidanceWithTemplates renders branch guidance using the supplied
+// per-phase template table plus bounded docs/design/*.md filename discovery.
+func BuildBranchGuidanceWithTemplates(branch, repoRoot string, templates map[BranchPhase]string) string {
+	phase := ClassifyBranch(branch)
+	if phase == PhaseUnknown {
+		return ""
+	}
+	var parts []string
+	if base := strings.TrimSpace(templates[phase]); base != "" {
+		parts = append(parts, base)
+	}
+	if phaseIncludesDesignDocs(phase) {
+		docs, total := DiscoverDesignDocs(repoRoot)
+		if len(docs) > 0 {
+			if total > len(docs) {
+				parts = append(parts, fmt.Sprintf("Design docs (%d/%d): %s.", len(docs), total, strings.Join(docs, ", ")))
+			} else {
+				parts = append(parts, fmt.Sprintf("Design docs: %s.", strings.Join(docs, ", ")))
+			}
+		}
+	}
+	return strings.Join(parts, " ")
+}
