@@ -18,9 +18,6 @@ const (
 	// MaxDesignDocNameLen bounds individual docs/design/*.md filename length so
 	// adversarial filenames cannot bloat workflow_guidance responses.
 	MaxDesignDocNameLen = 128
-	// maxDesignDirEntries caps directory entries scanned in docs/design/ to
-	// prevent unbounded memory allocation on oversized directories.
-	maxDesignDirEntries = 256
 )
 
 // BranchPhase identifies the workflow lifecycle phase for a Git branch.
@@ -98,6 +95,24 @@ func isSafeDesignDocName(name string) bool {
 	return true
 }
 
+// insertTopDesignDoc maintains a lexicographically sorted slice of at most limit
+// filenames so DiscoverDesignDocs uses O(limit) memory while scanning all entries.
+func insertTopDesignDoc(top []string, name string, limit int) []string {
+	if limit <= 0 {
+		return top
+	}
+	idx := sort.SearchStrings(top, name)
+	if idx >= limit {
+		return top
+	}
+	if len(top) < limit {
+		top = append(top, "")
+	}
+	copy(top[idx+1:], top[idx:])
+	top[idx] = name
+	return top
+}
+
 // DiscoverDesignDocs returns a bounded, lexicographically sorted list of regular
 // non-hidden *.md filenames directly under <repoRoot>/docs/design (filenames
 // only, never file contents), plus the total count of qualifying files found.
@@ -130,20 +145,15 @@ func DiscoverDesignDocs(repoRoot string) ([]string, int) {
 	}
 	defer func() { _ = dir.Close() }()
 
-	//Why: Read in bounded chunks up to maxDesignDirEntries and filter control
-	// characters / oversized filenames so repository-controlled names cannot
-	// inject fake guidance lines or cause unbounded memory growth.
+	//Why: Stream all directory entries in bounded chunks while keeping only the
+	// lexicographically smallest MaxDesignDocs names in memory so large dirs
+	// remain deterministic, report exact totals, and use O(MaxDesignDocs) RAM.
 	const readChunkSize = 64
-	var names []string
-	scanned := 0
-	for scanned < maxDesignDirEntries {
-		batch := readChunkSize
-		if rem := maxDesignDirEntries - scanned; rem < batch {
-			batch = rem
-		}
-		entries, readErr := dir.ReadDir(batch)
+	top := make([]string, 0, MaxDesignDocs)
+	total := 0
+	for {
+		entries, readErr := dir.ReadDir(readChunkSize)
 		for _, entry := range entries {
-			scanned++
 			name := entry.Name()
 			if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
 				continue
@@ -160,18 +170,14 @@ func DiscoverDesignDocs(repoRoot string) ([]string, int) {
 			if statErr != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			names = append(names, name)
+			total++
+			top = insertTopDesignDoc(top, name, MaxDesignDocs)
 		}
 		if readErr == io.EOF || len(entries) == 0 || readErr != nil {
 			break
 		}
 	}
-	sort.Strings(names)
-	total := len(names)
-	if total > MaxDesignDocs {
-		return names[:MaxDesignDocs], total
-	}
-	return names, total
+	return top, total
 }
 
 // BuildBranchGuidance renders built-in progressive-disclosure guidance for

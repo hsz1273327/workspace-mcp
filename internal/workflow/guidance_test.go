@@ -91,6 +91,54 @@ func TestDiscoverDesignDocs_FilteringCapAndSymlinks(t *testing.T) {
 	}
 }
 
+func TestDiscoverDesignDocs_LargeDirectoryDeterministicTopK(t *testing.T) {
+	tmp := t.TempDir()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "000-outside.md")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	designDir := filepath.Join(tmp, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+
+	const totalMD = 270
+	for i := totalMD; i >= 1; i-- {
+		name := fmt.Sprintf("doc-%03d.md", i)
+		if err := os.WriteFile(filepath.Join(designDir, name), []byte("ok"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		if err := os.WriteFile(filepath.Join(designDir, fmt.Sprintf("extra-%02d.txt", i)), []byte("txt"), 0o600); err != nil {
+			t.Fatalf("write extra txt: %v", err)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		if err := os.WriteFile(filepath.Join(designDir, fmt.Sprintf(".hidden-%02d.md", i)), []byte("h"), 0o600); err != nil {
+			t.Fatalf("write hidden md: %v", err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(designDir, fmt.Sprintf("000-link-%02d.md", i))); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+	}
+
+	docs, total := DiscoverDesignDocs(tmp)
+	if total != totalMD {
+		t.Fatalf("total = %d, want %d", total, totalMD)
+	}
+	if len(docs) != MaxDesignDocs {
+		t.Fatalf("len(docs) = %d, want %d", len(docs), MaxDesignDocs)
+	}
+	for i := 0; i < MaxDesignDocs; i++ {
+		want := fmt.Sprintf("doc-%03d.md", i+1)
+		if docs[i] != want {
+			t.Errorf("docs[%d] = %q, want %q", i, docs[i], want)
+		}
+	}
+}
+
 func TestDiscoverDesignDocs_RejectsSymlinkedDirsAndMissing(t *testing.T) {
 	emptyRepo := t.TempDir()
 	if docs, total := DiscoverDesignDocs(emptyRepo); len(docs) != 0 || total != 0 {
