@@ -26,17 +26,10 @@ func buildInternalAuthMiddleware(cfg *config.Config, logger *slog.Logger) (secur
 	}
 	switch mode {
 	case "bypass":
-		if il.AllowWildcardBind {
-			logger.Warn("server.internal_listener auth_mode=bypass with allow_wildcard_bind=true is active; ensure firewall/network ACLs restrict access",
-				"internal_listen_addr", il.ListenAddr,
-				"client_id", il.ClientID,
-			)
-		} else {
-			logger.Warn("server.internal_listener auth_mode=bypass is active; authentication is disabled on the isolated internal listener",
-				"internal_listen_addr", il.ListenAddr,
-				"client_id", il.ClientID,
-			)
-		}
+		logger.Warn("server.internal_listener auth_mode=bypass is active; authentication is disabled on the loopback internal listener",
+			"internal_listen_addr", il.ListenAddr,
+			"client_id", il.ClientID,
+		)
 		return security.NewInternalBypassVerifier(il.ClientID), nil
 	case "bearer":
 		envName := strings.TrimSpace(il.BearerTokenEnv)

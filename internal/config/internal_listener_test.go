@@ -41,45 +41,72 @@ func TestValidateInternalListenerConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("private RFC1918 and CGNAT bypass valid", func(t *testing.T) {
-		for _, addr := range []string{"127.0.0.1:8081", "[::1]:8081", "localhost:8081", "192.168.1.10:8081", "10.0.0.5:8081", "[fd00::1]:8081", "100.64.0.1:8081"} {
+	t.Run("loopback bypass valid and non-loopback private/CGNAT requires bearer", func(t *testing.T) {
+		for _, addr := range []string{"127.0.0.1:8081", "127.0.0.2:8081", "[::1]:8081", "localhost:8081"} {
 			cfg := basePublicOAuthConfig(t)
 			cfg.Server.InternalListener = InternalListenerConfig{
 				ListenAddr: addr,
 				AuthMode:   "bypass",
 			}
 			if err := cfg.Validate(); err != nil {
-				t.Fatalf("expected %q bypass config to validate, got: %v", addr, err)
+				t.Fatalf("expected loopback %q bypass config to validate, got: %v", addr, err)
+			}
+		}
+		for _, addr := range []string{"192.168.1.10:8081", "10.0.0.5:8081", "[fd00::1]:8081", "100.64.0.1:8081"} {
+			cfgBypass := basePublicOAuthConfig(t)
+			cfgBypass.Server.InternalListener = InternalListenerConfig{
+				ListenAddr: addr,
+				AuthMode:   "bypass",
+			}
+			if err := cfgBypass.Validate(); err == nil || !strings.Contains(err.Error(), "only allowed on loopback") {
+				t.Fatalf("expected non-loopback %q bypass config to be rejected, got: %v", addr, err)
+			}
+			cfgBearer := basePublicOAuthConfig(t)
+			cfgBearer.Server.InternalListener = InternalListenerConfig{
+				ListenAddr:     addr,
+				AuthMode:       "bearer",
+				BearerTokenEnv: "INTERNAL_MCP_TOKEN",
+			}
+			if err := cfgBearer.Validate(); err != nil {
+				t.Fatalf("expected non-loopback %q bearer config to validate, got: %v", addr, err)
 			}
 		}
 	})
 
 	t.Run("rejects wildcard bind without explicit opt-in", func(t *testing.T) {
 		for _, addr := range []string{"0.0.0.0:8081", "[::]:8081"} {
-			for _, mode := range []string{"bypass", "bearer"} {
-				cfg := basePublicOAuthConfig(t)
-				cfg.Server.InternalListener = InternalListenerConfig{
-					ListenAddr:     addr,
-					AuthMode:       mode,
-					BearerTokenEnv: "INTERNAL_MCP_TOKEN",
-				}
-				err := cfg.Validate()
-				if err == nil || !strings.Contains(err.Error(), "wildcard bind") {
-					t.Fatalf("expected wildcard bind error for %q (%s), got: %v", addr, mode, err)
-				}
+			cfg := basePublicOAuthConfig(t)
+			cfg.Server.InternalListener = InternalListenerConfig{
+				ListenAddr:     addr,
+				AuthMode:       "bearer",
+				BearerTokenEnv: "INTERNAL_MCP_TOKEN",
+			}
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), "wildcard bind") {
+				t.Fatalf("expected wildcard bind error for %q (bearer), got: %v", addr, err)
 			}
 		}
 	})
 
-	t.Run("allows wildcard bind only when explicitly opted in", func(t *testing.T) {
+	t.Run("allows wildcard bind only with bearer and explicit opt-in", func(t *testing.T) {
 		cfg := basePublicOAuthConfig(t)
 		cfg.Server.InternalListener = InternalListenerConfig{
+			ListenAddr:        "0.0.0.0:8081",
+			AuthMode:          "bearer",
+			BearerTokenEnv:    "INTERNAL_MCP_TOKEN",
+			AllowWildcardBind: true,
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected explicit allow_wildcard_bind with bearer to validate, got: %v", err)
+		}
+		cfgBypass := basePublicOAuthConfig(t)
+		cfgBypass.Server.InternalListener = InternalListenerConfig{
 			ListenAddr:        "0.0.0.0:8081",
 			AuthMode:          "bypass",
 			AllowWildcardBind: true,
 		}
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("expected explicit allow_wildcard_bind to validate, got: %v", err)
+		if err := cfgBypass.Validate(); err == nil || !strings.Contains(err.Error(), "only allowed on loopback") {
+			t.Fatalf("expected wildcard bypass to be rejected even with allow_wildcard_bind=true, got: %v", err)
 		}
 	})
 
@@ -147,7 +174,8 @@ func TestValidateInternalListenerConfig(t *testing.T) {
 		cfg := basePublicOAuthConfig(t)
 		cfg.Server.InternalListener = InternalListenerConfig{
 			ListenAddr:        "0.0.0.0:8081",
-			AuthMode:          "bypass",
+			AuthMode:          "bearer",
+			BearerTokenEnv:    "INTERNAL_MCP_TOKEN",
 			AllowWildcardBind: true,
 			AllowedOrigins:    []string{"http://192.168.1.20:3000", "http://[fd00::1]:3000", "http://100.64.0.5:3000", "https://studio.local:3000"},
 		}
@@ -167,7 +195,7 @@ func TestValidateInternalListenerConfig(t *testing.T) {
 			}
 		}
 
-		for _, badAddr := range []string{"127.0.0.1:+8080", "127.0.0.1:08080"} {
+		for _, badAddr := range []string{"127.0.0.1:+8080", "127.0.0.1:08080", "127.0.0.1:0"} {
 			cfgPort := basePublicOAuthConfig(t)
 			cfgPort.Server.InternalListener = InternalListenerConfig{ListenAddr: badAddr, AuthMode: "bypass"}
 			if err := cfgPort.Validate(); err == nil {

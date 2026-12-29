@@ -99,8 +99,10 @@ func parseStrictPort(portStr string) (int, error) {
 		}
 	}
 	portNum, err := strconv.Atoi(portStr)
-	if err != nil || portNum < 0 || portNum > 65535 {
-		return 0, fmt.Errorf("invalid port %q", portStr)
+	//Why: Reject port 0 in server.internal_listener.listen_addr because ephemeral ports
+	// break deterministic Host/Origin pinning and distinct-port conflict checks at startup.
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return 0, fmt.Errorf("invalid port %q (must be 1..65535)", portStr)
 	}
 	return portNum, nil
 }
@@ -131,10 +133,18 @@ func validateInternalBindHost(host, authMode string, allowWildcard bool) error {
 		return fmt.Errorf("server.internal_listener.listen_addr host %q must be localhost or a literal loopback/private IP address", host)
 	}
 	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		return nil
+	}
+	if authMode == "bypass" {
+		//Why: Local NAT/SNAT, Docker userland proxy, or minimal reverse proxies can make
+		// external traffic appear from a private gateway IP without forwarding headers;
+		// restrict auth_mode="bypass" strictly to loopback binds and require bearer auth
+		// on all non-loopback private/CGNAT or wildcard interfaces.
+		return fmt.Errorf("server.internal_listener.auth_mode=%q is only allowed on loopback listen addresses (localhost, 127.0.0.1, ::1); use auth_mode=\"bearer\" for non-loopback or wildcard bind %q", authMode, host)
+	}
 	if addr.IsUnspecified() {
 		if !allowWildcard {
-			//Why: Fail closed on 0.0.0.0 / :: binds (especially with bypass auth) so an
-			// internal listener cannot accidentally expose unauthenticated access on public NICs.
 			return fmt.Errorf("server.internal_listener.listen_addr host %q is a wildcard bind (forbidden with auth_mode=%q unless server.internal_listener.allow_wildcard_bind=true)", host, authMode)
 		}
 		return nil

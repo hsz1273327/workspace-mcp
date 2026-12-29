@@ -1,6 +1,7 @@
 package security
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -22,8 +23,8 @@ var forbiddenInternalProxyHeaders = []string{
 // StaticBearerVerifier validates requests against a single constant-time static Bearer token
 // for the isolated internal listener.
 type StaticBearerVerifier struct {
-	token    []byte
-	clientID string
+	tokenHash [32]byte
+	clientID  string
 }
 
 // NewStaticBearerVerifier constructs a fail-closed static Bearer token verifier.
@@ -33,8 +34,8 @@ func NewStaticBearerVerifier(token, clientID string) (*StaticBearerVerifier, err
 		return nil, errors.New("static bearer token cannot be empty")
 	}
 	return &StaticBearerVerifier{
-		token:    []byte(trimmed),
-		clientID: strings.TrimSpace(clientID),
+		tokenHash: sha256.Sum256([]byte(trimmed)),
+		clientID:  strings.TrimSpace(clientID),
 	}, nil
 }
 
@@ -47,7 +48,10 @@ func (v *StaticBearerVerifier) Middleware(next http.Handler) http.Handler {
 			writeUnauthorized(w, "", "missing or invalid Authorization header")
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(tok), v.token) != 1 {
+		//Why: Compare fixed-length SHA-256 digests so subtle.ConstantTimeCompare cannot
+		// return early on length mismatch and leak token length (matching constantTimeSecretEqual).
+		gotHash := sha256.Sum256([]byte(tok))
+		if subtle.ConstantTimeCompare(gotHash[:], v.tokenHash[:]) != 1 {
 			writeUnauthorized(w, "", "invalid Bearer token")
 			return
 		}
@@ -82,11 +86,12 @@ func (v *InternalBypassVerifier) Middleware(next http.Handler) http.Handler {
 }
 
 // RejectProxyHeadersMiddleware fails closed with 403 Forbidden whenever a request carries
-// reverse-proxy forwarding headers on the internal listener.
+// standard reverse-proxy forwarding headers on the internal listener.
 //
-// Why: If an operator accidentally points Cloudflare Tunnel, Nginx, or another reverse proxy
-// at the internal listener port, rejecting forwarding headers prevents unauthenticated or
-// relaxed-auth internet exposure.
+// Why: Defense-in-depth guardrail catching accidental edge proxy routing (e.g., Cloudflare
+// Tunnel or Nginx) to the internal port. It is not a standalone boundary against local
+// NAT/port-forwarding that omits these headers, which is why non-loopback/wildcard binds
+// require auth_mode="bearer".
 func RejectProxyHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, hdr := range forbiddenInternalProxyHeaders {
@@ -103,9 +108,9 @@ func RejectProxyHeadersMiddleware(next http.Handler) http.Handler {
 // connecting to the isolated internal listener is a loopback, RFC1918/ULA private,
 // or CGNAT/Tailscale (100.64.0.0/10) address.
 //
-// Why: When allow_wildcard_bind=true is used (e.g. inside containers), Host headers
-// alone can be spoofed as 127.0.0.1; checking RemoteAddr fail-closed ensures public
-// interfaces can never reach the internal listener even without external firewall rules.
+// Why: Defense-in-depth guardrail for wildcard/LAN binds so direct public TCP peers cannot
+// reach the internal listener by spoofing Host: 127.0.0.1. It complements (rather than
+// replaces) bearer authentication and firewall/NAT isolation on non-loopback interfaces.
 func RequireInternalRemoteAddrMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rawHost := strings.TrimSpace(r.RemoteAddr)
@@ -152,7 +157,10 @@ func InternalExpectedOrigins(listenAddr string, explicitOrigins []string) ([]str
 	}
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
 		addr = addr.Unmap().WithZone("")
-		if addr.IsLoopback() || addr.IsUnspecified() {
+		//Why: Only collapse standard loopback (127.0.0.1/::1) and wildcard binds to
+		// LoopbackExpectedOrigins; other loopback aliases such as 127.0.0.2 must pin
+		// their exact IP:port origin so browser/CSRF checks do not reject them.
+		if isDefaultLoopbackAddr(addr) || addr.IsUnspecified() {
 			return LoopbackExpectedOrigins(listenAddr), nil
 		}
 		host = addr.String()
@@ -164,4 +172,8 @@ func InternalExpectedOrigins(listenAddr string, explicitOrigins []string) ([]str
 		return []string{"http://" + host}, nil
 	}
 	return []string{"http://" + net.JoinHostPort(host, port)}, nil
+}
+
+func isDefaultLoopbackAddr(addr netip.Addr) bool {
+	return addr == netip.AddrFrom4([4]byte{127, 0, 0, 1}) || addr == netip.IPv6Loopback()
 }

@@ -106,6 +106,14 @@ func TestInternalExpectedOrigins(t *testing.T) {
 		t.Fatalf("loopback origins = %v, want %v", gotLoopback, wantLoopback)
 	}
 
+	gotLoopbackAlias, err := InternalExpectedOrigins("127.0.0.2:8081", nil)
+	if err != nil {
+		t.Fatalf("InternalExpectedOrigins(loopback alias): %v", err)
+	}
+	if !reflect.DeepEqual(gotLoopbackAlias, []string{"http://127.0.0.2:8081"}) {
+		t.Fatalf("loopback alias origins = %v, want [http://127.0.0.2:8081]", gotLoopbackAlias)
+	}
+
 	gotLAN, err := InternalExpectedOrigins("192.168.1.10:8081", nil)
 	if err != nil {
 		t.Fatalf("InternalExpectedOrigins(LAN): %v", err)

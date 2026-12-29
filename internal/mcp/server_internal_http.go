@@ -102,7 +102,10 @@ func resolveInternalAllowedHosts(il config.InternalListenerConfig) []string {
 	}
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
 		addr = addr.Unmap().WithZone("")
-		if addr.IsLoopback() || addr.IsUnspecified() {
+		//Why: Only collapse standard loopback (127.0.0.1/::1) and wildcard binds to the
+		// shared localhost/127.0.0.1/::1 allowlist; other loopback aliases (e.g. 127.0.0.2)
+		// must pin their exact IP:port Host header so valid requests are not rejected with 403.
+		if addr == netip.AddrFrom4([4]byte{127, 0, 0, 1}) || addr == netip.IPv6Loopback() || addr.IsUnspecified() {
 			return nil
 		}
 		host = addr.String()

@@ -197,26 +197,33 @@ func TestInternalListenerBypassProxyHeadersAndCSRF(t *testing.T) {
 }
 
 func TestInternalListenerRemoteAddrPrivateIPAndCanonicalIPv6(t *testing.T) {
-	// 1. Wildcard bind with bypass still rejects non-private TCP RemoteAddr even with spoofed Host.
+	bearerAuth, err := security.NewStaticBearerVerifier("lan-secret-token", "")
+	if err != nil {
+		t.Fatalf("NewStaticBearerVerifier: %v", err)
+	}
+	// 1. Wildcard bind with bearer still rejects non-private TCP RemoteAddr even with spoofed Host.
 	wildcardRT := newDualListenerTestRuntime(t, config.InternalListenerConfig{
 		ListenAddr:        "0.0.0.0:8081",
-		AuthMode:          "bypass",
+		AuthMode:          "bearer",
+		BearerTokenEnv:    "INTERNAL_TEST_TOKEN",
 		AllowWildcardBind: true,
 		AllowedHosts:      []string{"127.0.0.1:8081", "192.168.1.10:8081"},
 		AllowedOrigins:    []string{"http://192.168.1.50:3000"},
-	}, security.NewInternalBypassVerifier(""))
+	}, bearerAuth)
 
 	pubPeerReq := mcpInitRequest("http://127.0.0.1:8081/mcp", "127.0.0.1:8081")
 	pubPeerReq.RemoteAddr = "198.51.100.9:54321"
+	pubPeerReq.Header.Set("Authorization", "Bearer lan-secret-token")
 	pubPeerRec := httptest.NewRecorder()
 	wildcardRT.InternalHandler.ServeHTTP(pubPeerRec, pubPeerReq)
 	if pubPeerRec.Code != http.StatusForbidden {
-		t.Fatalf("public RemoteAddr on wildcard bypass listener: got %d, want 403", pubPeerRec.Code)
+		t.Fatalf("public RemoteAddr on wildcard bearer listener: got %d, want 403", pubPeerRec.Code)
 	}
 
-	// 2. RFC1918 LAN peer with explicit private-IP http:// Origin succeeds (without cross-site Sec-Fetch-Site).
+	// 2. RFC1918 LAN peer with valid bearer token and explicit private-IP http:// Origin succeeds.
 	lanReq := mcpInitRequest("http://192.168.1.10:8081/mcp", "192.168.1.10:8081")
 	lanReq.RemoteAddr = "192.168.1.50:54321"
+	lanReq.Header.Set("Authorization", "Bearer lan-secret-token")
 	lanReq.Header.Set("Origin", "http://192.168.1.50:3000")
 	lanRec := httptest.NewRecorder()
 	wildcardRT.InternalHandler.ServeHTTP(lanRec, lanReq)
@@ -226,18 +233,36 @@ func TestInternalListenerRemoteAddrPrivateIPAndCanonicalIPv6(t *testing.T) {
 
 	// 3. Non-canonical IPv6 bind normalizes to canonical Host and Origin.
 	ipv6RT := newDualListenerTestRuntime(t, config.InternalListenerConfig{
-		ListenAddr: "[FD00:0:0:0::1]:8081",
-		AuthMode:   "bypass",
-	}, security.NewInternalBypassVerifier(""))
+		ListenAddr:     "[FD00:0:0:0::1]:8081",
+		AuthMode:       "bearer",
+		BearerTokenEnv: "INTERNAL_TEST_TOKEN",
+	}, bearerAuth)
 
 	ipv6Req := mcpInitRequest("http://[fd00::1]:8081/mcp", "[fd00::1]:8081")
 	ipv6Req.RemoteAddr = "[fd00::2]:54321"
+	ipv6Req.Header.Set("Authorization", "Bearer lan-secret-token")
 	ipv6Req.Header.Set("Origin", "http://[fd00::1]:8081")
 	ipv6Req.Header.Set("Sec-Fetch-Site", "same-origin")
 	ipv6Rec := httptest.NewRecorder()
 	ipv6RT.InternalHandler.ServeHTTP(ipv6Rec, ipv6Req)
 	if ipv6Rec.Code != http.StatusOK {
 		t.Fatalf("canonical IPv6 Host/Origin on non-canonical bind: got %d, want 200 (body=%s)", ipv6Rec.Code, ipv6Rec.Body.String())
+	}
+
+	// 3b. Non-default loopback alias (127.0.0.2:8081) pins exact Host and Origin instead of collapsing to 127.0.0.1.
+	aliasRT := newDualListenerTestRuntime(t, config.InternalListenerConfig{
+		ListenAddr: "127.0.0.2:8081",
+		AuthMode:   "bypass",
+	}, security.NewInternalBypassVerifier(""))
+
+	aliasReq := mcpInitRequest("http://127.0.0.2:8081/mcp", "127.0.0.2:8081")
+	aliasReq.RemoteAddr = "127.0.0.2:54321"
+	aliasReq.Header.Set("Origin", "http://127.0.0.2:8081")
+	aliasReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	aliasRec := httptest.NewRecorder()
+	aliasRT.InternalHandler.ServeHTTP(aliasRec, aliasReq)
+	if aliasRec.Code != http.StatusOK {
+		t.Fatalf("loopback alias 127.0.0.2 Host/Origin: got %d, want 200 (body=%s)", aliasRec.Code, aliasRec.Body.String())
 	}
 
 	// 4. Configured client_id is propagated onto request context for RBAC/audit.
