@@ -36,21 +36,22 @@ var (
 
 // Limits bounds sync and background task execution, resource retention, and control-plane CLI policy.
 type Limits struct {
-	DefaultSyncTimeout     time.Duration
-	MaxSyncTimeout         time.Duration
-	MaxSyncTasks           int
-	MaxBGTasks             int
-	MaxRetainedBGTasks     int
-	BGTaskRetention        time.Duration
-	DefaultBGTimeout       time.Duration
-	MaxBGTimeout           time.Duration
-	DefaultBGWaitTimeout   time.Duration
-	MaxBGWaitTimeout       time.Duration
-	BGWaitProgressInterval time.Duration
-	TaskLogRetention       time.Duration
-	ControlCLI             ControlCLIPolicy
-	Sandbox                security.SandboxConfig
-	Notifications          NotificationPolicy
+	DefaultSyncTimeout      time.Duration
+	MaxSyncTimeout          time.Duration
+	MaxSyncTasks            int
+	MaxBGTasks              int
+	MaxRetainedBGTasks      int
+	BGTaskRetention         time.Duration
+	DefaultBGTimeout        time.Duration
+	MaxBGTimeout            time.Duration
+	DefaultBGWaitTimeout    time.Duration
+	MaxBGWaitTimeout        time.Duration
+	BGWaitProgressInterval  time.Duration
+	TaskLogRetention        time.Duration
+	ControlCLI              ControlCLIPolicy
+	WorkflowGuidanceEnabled bool
+	Sandbox                 security.SandboxConfig
+	Notifications           NotificationPolicy
 }
 
 // SyncResult captures the outcome of a synchronous command execution.

@@ -348,6 +348,12 @@ execution:
       # exempt_prefixes: ["doc/", "hotfix/"]
       # 仓库内自定义工单模板目录（默认 ".workspace-mcp/templates"，自动读取其中的 issue.md）
       # template_dir: ".workspace-mcp/templates"
+  # 可选：git_workflow 在 switch / branch_create 成功时返回 workflow_guidance 软护栏提示（默认关闭 false）
+  # 当前底座已提供 docs/design/*.md 文件名发现（design/feature/fix/review 分支）与阶段模板注册表；
+  # 各分支前缀的具体提示文案将按工单逐项审定后接入
+  # 环境变量覆盖: WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED
+  workflow_guidance:
+    enabled: false
   # 控制面 DirectExecutor（run_python 及直跑模式下的 run_bash / start_bg）Linux Landlock LSM 沙箱配置（默认启用）
   sandbox:
     # 沙箱模式:

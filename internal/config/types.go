@@ -301,23 +301,30 @@ type SandboxConfig struct {
 	BlockTCP     bool     `json:"block_tcp"`
 }
 
+// WorkflowGuidanceConfig toggles optional built-in progressive-disclosure
+// soft guardrails returned on workflow tool transitions (default disabled).
+type WorkflowGuidanceConfig struct {
+	Enabled bool `json:"enabled"`
+}
+
 // ExecutionConfig bounds command execution timeouts, concurrency, and output sizes.
 type ExecutionConfig struct {
-	DefaultSyncTimeout     Duration         `json:"default_sync_timeout"`
-	MaxSyncTimeout         Duration         `json:"max_sync_timeout"`
-	MaxSyncTasks           int              `json:"max_sync_tasks"`
-	MaxBGTasks             int              `json:"max_bg_tasks"`
-	MaxRetainedBGTasks     int              `json:"max_retained_bg_tasks"`
-	BGTaskRetention        Duration         `json:"bg_task_retention"`
-	DefaultBGTimeout       Duration         `json:"default_bg_timeout"`
-	MaxBGTimeout           Duration         `json:"max_bg_timeout"`
-	DefaultBGWaitTimeout   Duration         `json:"default_bg_wait_timeout"`
-	MaxBGWaitTimeout       Duration         `json:"max_bg_wait_timeout"`
-	BGWaitProgressInterval Duration         `json:"bg_wait_progress_interval"`
-	MaxInlineOutputBytes   int              `json:"max_inline_output_bytes"`
-	RedactEnvKeys          []string         `json:"redact_env_keys"`
-	ControlCLI             ControlCLIConfig `json:"control_cli"`
-	Sandbox                SandboxConfig    `json:"sandbox"`
+	DefaultSyncTimeout     Duration               `json:"default_sync_timeout"`
+	MaxSyncTimeout         Duration               `json:"max_sync_timeout"`
+	MaxSyncTasks           int                    `json:"max_sync_tasks"`
+	MaxBGTasks             int                    `json:"max_bg_tasks"`
+	MaxRetainedBGTasks     int                    `json:"max_retained_bg_tasks"`
+	BGTaskRetention        Duration               `json:"bg_task_retention"`
+	DefaultBGTimeout       Duration               `json:"default_bg_timeout"`
+	MaxBGTimeout           Duration               `json:"max_bg_timeout"`
+	DefaultBGWaitTimeout   Duration               `json:"default_bg_wait_timeout"`
+	MaxBGWaitTimeout       Duration               `json:"max_bg_wait_timeout"`
+	BGWaitProgressInterval Duration               `json:"bg_wait_progress_interval"`
+	MaxInlineOutputBytes   int                    `json:"max_inline_output_bytes"`
+	RedactEnvKeys          []string               `json:"redact_env_keys"`
+	ControlCLI             ControlCLIConfig       `json:"control_cli"`
+	WorkflowGuidance       WorkflowGuidanceConfig `json:"workflow_guidance"`
+	Sandbox                SandboxConfig          `json:"sandbox"`
 }
 
 // CredentialsConfig configures instance-level control-plane credentials for git, gh, and tea.

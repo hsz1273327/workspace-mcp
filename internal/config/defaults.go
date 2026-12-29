@@ -88,6 +88,9 @@ func Default() *Config {
 				ExtraDeniedGitFlags:       []string{},
 				ExtraDeniedGitSubcommands: []string{},
 			},
+			WorkflowGuidance: WorkflowGuidanceConfig{
+				Enabled: false,
+			},
 			Sandbox: SandboxConfig{
 				Mode:         "landlock",
 				ExtraROPaths: []string{},

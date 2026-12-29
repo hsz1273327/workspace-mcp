@@ -1,0 +1,281 @@
+package workflow
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestClassifyBranch(t *testing.T) {
+	tests := []struct {
+		branch string
+		want   BranchPhase
+	}{
+		{branch: "design/v0.6.0-kickoff", want: PhaseDesign},
+		{branch: "feature/branch-guidance", want: PhaseFeature},
+		{branch: "fix/null-deref", want: PhaseFix},
+		{branch: "review/v0.6.0", want: PhaseReview},
+		{branch: "doc/update-readme", want: PhaseDoc},
+		{branch: "assets/hero-sprites", want: PhaseAssets},
+		{branch: "  feature/trimmed  ", want: PhaseFeature},
+		{branch: "master", want: PhaseUnknown},
+		{branch: "main", want: PhaseUnknown},
+		{branch: "chore/misc", want: PhaseUnknown},
+		{branch: "feature/", want: PhaseUnknown},
+		{branch: "design/", want: PhaseUnknown},
+		{branch: "fix/", want: PhaseUnknown},
+		{branch: "review/", want: PhaseUnknown},
+		{branch: "doc/", want: PhaseUnknown},
+		{branch: "assets/", want: PhaseUnknown},
+		{branch: "FEATURE/upper", want: PhaseUnknown},
+		{branch: "", want: PhaseUnknown},
+	}
+	for _, tc := range tests {
+		if got := ClassifyBranch(tc.branch); got != tc.want {
+			t.Errorf("ClassifyBranch(%q) = %q, want %q", tc.branch, got, tc.want)
+		}
+	}
+}
+
+func TestDiscoverDesignDocs_FilteringCapAndSymlinks(t *testing.T) {
+	tmp := t.TempDir()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	designDir := filepath.Join(tmp, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+	for i := 12; i >= 1; i-- {
+		name := fmt.Sprintf("spec-%02d.md", i)
+		if err := os.WriteFile(filepath.Join(designDir, name), []byte("content"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(designDir, "notes.txt"), []byte("txt"), 0o600); err != nil {
+		t.Fatalf("write notes.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, ".hidden.md"), []byte("hidden"), 0o600); err != nil {
+		t.Fatalf("write .hidden.md: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(designDir, "subdir.md"), 0o755); err != nil {
+		t.Fatalf("mkdir subdir.md: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(designDir, "00-symlink.md")); err != nil {
+		t.Fatalf("symlink file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, "00-bad\nline.md"), []byte("bad"), 0o600); err != nil {
+		t.Fatalf("write control-char filename: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, strings.Repeat("a", MaxDesignDocNameLen)+".md"), []byte("long"), 0o600); err != nil {
+		t.Fatalf("write oversized filename: %v", err)
+	}
+
+	docs, total := DiscoverDesignDocs(tmp)
+	if total != 12 {
+		t.Fatalf("total = %d, want 12 (docs=%v)", total, docs)
+	}
+	if len(docs) != MaxDesignDocs {
+		t.Fatalf("len(docs) = %d, want %d (docs=%v)", len(docs), MaxDesignDocs, docs)
+	}
+	for i := 0; i < MaxDesignDocs; i++ {
+		want := fmt.Sprintf("spec-%02d.md", i+1)
+		if docs[i] != want {
+			t.Errorf("docs[%d] = %q, want %q", i, docs[i], want)
+		}
+	}
+}
+
+func TestDiscoverDesignDocs_LargeDirectoryDeterministicTopK(t *testing.T) {
+	tmp := t.TempDir()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "000-outside.md")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	designDir := filepath.Join(tmp, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+
+	const totalMD = 270
+	for i := totalMD; i >= 1; i-- {
+		name := fmt.Sprintf("doc-%03d.md", i)
+		if err := os.WriteFile(filepath.Join(designDir, name), []byte("ok"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		if err := os.WriteFile(filepath.Join(designDir, fmt.Sprintf("extra-%02d.txt", i)), []byte("txt"), 0o600); err != nil {
+			t.Fatalf("write extra txt: %v", err)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		if err := os.WriteFile(filepath.Join(designDir, fmt.Sprintf(".hidden-%02d.md", i)), []byte("h"), 0o600); err != nil {
+			t.Fatalf("write hidden md: %v", err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(designDir, fmt.Sprintf("000-link-%02d.md", i))); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+	}
+
+	docs, total := DiscoverDesignDocs(tmp)
+	if total != totalMD {
+		t.Fatalf("total = %d, want %d", total, totalMD)
+	}
+	if len(docs) != MaxDesignDocs {
+		t.Fatalf("len(docs) = %d, want %d", len(docs), MaxDesignDocs)
+	}
+	for i := 0; i < MaxDesignDocs; i++ {
+		want := fmt.Sprintf("doc-%03d.md", i+1)
+		if docs[i] != want {
+			t.Errorf("docs[%d] = %q, want %q", i, docs[i], want)
+		}
+	}
+}
+
+func TestDiscoverDesignDocs_RejectsSymlinkedDirsAndMissing(t *testing.T) {
+	emptyRepo := t.TempDir()
+	if docs, total := DiscoverDesignDocs(emptyRepo); len(docs) != 0 || total != 0 {
+		t.Fatalf("expected empty for missing docs/design, got docs=%v total=%d", docs, total)
+	}
+	if docs, total := DiscoverDesignDocs(""); len(docs) != 0 || total != 0 {
+		t.Fatalf("expected empty for blank repoRoot, got docs=%v total=%d", docs, total)
+	}
+
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "escaped.md"), []byte("nope"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "docs", "design")); err != nil {
+		t.Fatalf("symlink docs/design: %v", err)
+	}
+	if docs, total := DiscoverDesignDocs(repo); len(docs) != 0 || total != 0 {
+		t.Fatalf("expected symlinked docs/design to be ignored, got docs=%v total=%d", docs, total)
+	}
+
+	repo2 := t.TempDir()
+	outsideDocs := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(outsideDocs, "design"), 0o755); err != nil {
+		t.Fatalf("mkdir outside design: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDocs, "design", "escaped.md"), []byte("nope"), 0o600); err != nil {
+		t.Fatalf("write outside escaped.md: %v", err)
+	}
+	if err := os.Symlink(outsideDocs, filepath.Join(repo2, "docs")); err != nil {
+		t.Fatalf("symlink docs: %v", err)
+	}
+	if docs, total := DiscoverDesignDocs(repo2); len(docs) != 0 || total != 0 {
+		t.Fatalf("expected symlinked docs dir to be ignored, got docs=%v total=%d", docs, total)
+	}
+
+	// In-root symlinked docs/design pointing to another directory inside repoRoot.
+	repo3 := t.TempDir()
+	inRootTarget := filepath.Join(repo3, "private")
+	if err := os.MkdirAll(inRootTarget, 0o755); err != nil {
+		t.Fatalf("mkdir private: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(inRootTarget, "00-secret.md"), []byte("nope"), 0o600); err != nil {
+		t.Fatalf("write private md: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo3, "docs"), 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	if err := os.Symlink(inRootTarget, filepath.Join(repo3, "docs", "design")); err != nil {
+		t.Fatalf("symlink in-root docs/design: %v", err)
+	}
+	if docs, total := DiscoverDesignDocs(repo3); len(docs) != 0 || total != 0 {
+		t.Fatalf("expected in-root symlinked docs/design to be ignored, got docs=%v total=%d", docs, total)
+	}
+
+	// Relative in-root symlink for docs -> alt.
+	repo4 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo4, "alt", "design"), 0o755); err != nil {
+		t.Fatalf("mkdir alt/design: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo4, "alt", "design", "00-alt.md"), []byte("nope"), 0o600); err != nil {
+		t.Fatalf("write alt md: %v", err)
+	}
+	if err := os.Symlink("alt", filepath.Join(repo4, "docs")); err != nil {
+		t.Fatalf("symlink relative docs: %v", err)
+	}
+	if docs, total := DiscoverDesignDocs(repo4); len(docs) != 0 || total != 0 {
+		t.Fatalf("expected relative in-root symlinked docs to be ignored, got docs=%v total=%d", docs, total)
+	}
+}
+
+func TestBuildBranchGuidanceWithTemplates(t *testing.T) {
+	repo := t.TempDir()
+	designDir := filepath.Join(repo, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, "v0.6.0-plan.md"), []byte("secret-body-never-read"), 0o600); err != nil {
+		t.Fatalf("write design doc: %v", err)
+	}
+
+	tpl := map[BranchPhase]string{
+		PhaseDesign:  "design-rule.",
+		PhaseFeature: "feature-rule.",
+		PhaseFix:     "fix-rule.",
+		PhaseReview:  "review-rule.",
+		PhaseDoc:     "doc-rule.",
+		PhaseAssets:  "assets-rule.",
+	}
+	for _, tc := range []struct {
+		branch   string
+		wantRule string
+		wantDocs bool
+	}{
+		{"design/v0.6.0", "design-rule.", true},
+		{"feature/x", "feature-rule.", true},
+		{"fix/y", "fix-rule.", true},
+		{"review/v0.6.0", "review-rule.", true},
+		{"doc/readme", "doc-rule.", false},
+		{"assets/ui", "assets-rule.", false},
+	} {
+		got := BuildBranchGuidanceWithTemplates(tc.branch, repo, tpl)
+		if !strings.Contains(got, tc.wantRule) {
+			t.Errorf("BuildBranchGuidanceWithTemplates(%q) = %q, want %q", tc.branch, got, tc.wantRule)
+		}
+		hasDocs := strings.Contains(got, "v0.6.0-plan.md")
+		if hasDocs != tc.wantDocs {
+			t.Errorf("BuildBranchGuidanceWithTemplates(%q) hasDocs=%v, want %v (got=%q)", tc.branch, hasDocs, tc.wantDocs, got)
+		}
+		if strings.Contains(got, "secret-body-never-read") {
+			t.Errorf("BuildBranchGuidanceWithTemplates(%q) leaked file contents", tc.branch)
+		}
+	}
+	if got := BuildBranchGuidanceWithTemplates("master", repo, tpl); got != "" {
+		t.Errorf("expected empty guidance for master, got %q", got)
+	}
+}
+
+func TestBuildBranchGuidance_DefaultDiscoveryOnly(t *testing.T) {
+	repo := t.TempDir()
+	if got := BuildBranchGuidance("feature/demo", repo); got != "" {
+		t.Errorf("expected empty guidance without templates or design docs, got %q", got)
+	}
+	designDir := filepath.Join(repo, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, "v0.6.0.md"), []byte("body"), 0o600); err != nil {
+		t.Fatalf("write design doc: %v", err)
+	}
+	if got := BuildBranchGuidance("feature/demo", repo); got != "Design docs: v0.6.0.md." {
+		t.Errorf("got %q, want %q", got, "Design docs: v0.6.0.md.")
+	}
+	if got := BuildBranchGuidance("doc/readme", repo); got != "" {
+		t.Errorf("expected empty guidance for doc/ without template, got %q", got)
+	}
+}
