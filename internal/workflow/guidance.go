@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
-	"path"
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/hsz1273327/workspace-mcp/internal/safefs"
 )
 
 const (
@@ -117,29 +117,28 @@ func insertTopDesignDoc(top []string, name string, limit int) []string {
 // non-hidden *.md filenames directly under <repoRoot>/docs/design (filenames
 // only, never file contents), plus the total count of qualifying files found.
 //
-// Why: Uses os.OpenRoot with Lstat on each path component so symlinks under
-// docs/ or docs/design/ can never escape repoRoot, and silently returns empty
-// when docs/design is absent or unreadable so branch transitions never fail.
+// Why: Reuses safefs.OpenPinnedRoot + safefs.OpenPinnedSubdirNoCreate so each
+// path segment is inode-pinned (closing symlink-swap TOCTOU even within
+// repoRoot), and silently returns empty when docs/design is absent or
+// unreadable so branch transitions never fail.
 func DiscoverDesignDocs(repoRoot string) ([]string, int) {
 	rootDir := strings.TrimSpace(repoRoot)
 	if rootDir == "" {
 		return nil, 0
 	}
-	root, err := os.OpenRoot(rootDir)
+	repoPinned, _, err := safefs.OpenPinnedRoot(rootDir)
 	if err != nil {
 		return nil, 0
 	}
-	defer func() { _ = root.Close() }()
+	defer func() { _ = repoPinned.Close() }()
 
-	docsInfo, err := root.Lstat("docs")
-	if err != nil || !docsInfo.IsDir() {
+	designRoot, err := safefs.OpenPinnedSubdirNoCreate(repoPinned, "docs/design")
+	if err != nil {
 		return nil, 0
 	}
-	designInfo, err := root.Lstat(path.Join("docs", "design"))
-	if err != nil || !designInfo.IsDir() {
-		return nil, 0
-	}
-	dir, err := root.Open(path.Join("docs", "design"))
+	defer func() { _ = designRoot.Close() }()
+
+	dir, err := designRoot.Open(".")
 	if err != nil {
 		return nil, 0
 	}
@@ -164,9 +163,10 @@ func DiscoverDesignDocs(repoRoot string) ([]string, int) {
 			if entry.Type()&fs.ModeSymlink != 0 || entry.IsDir() {
 				continue
 			}
-			//Why: Re-verify with root.Lstat in case the filesystem reports unknown
-			// entry.Type(), rejecting symlinks, directories, FIFOs, and device nodes.
-			info, statErr := root.Lstat(path.Join("docs", "design", name))
+			//Why: Re-verify against the pinned docs/design root in case the
+			// filesystem reports unknown entry.Type(), rejecting symlinks,
+			// directories, FIFOs, and device nodes without re-resolving parents.
+			info, statErr := designRoot.Lstat(name)
 			if statErr != nil || !info.Mode().IsRegular() {
 				continue
 			}

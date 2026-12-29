@@ -177,6 +177,40 @@ func TestDiscoverDesignDocs_RejectsSymlinkedDirsAndMissing(t *testing.T) {
 	if docs, total := DiscoverDesignDocs(repo2); len(docs) != 0 || total != 0 {
 		t.Fatalf("expected symlinked docs dir to be ignored, got docs=%v total=%d", docs, total)
 	}
+
+	// In-root symlinked docs/design pointing to another directory inside repoRoot.
+	repo3 := t.TempDir()
+	inRootTarget := filepath.Join(repo3, "private")
+	if err := os.MkdirAll(inRootTarget, 0o755); err != nil {
+		t.Fatalf("mkdir private: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(inRootTarget, "00-secret.md"), []byte("nope"), 0o600); err != nil {
+		t.Fatalf("write private md: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo3, "docs"), 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	if err := os.Symlink(inRootTarget, filepath.Join(repo3, "docs", "design")); err != nil {
+		t.Fatalf("symlink in-root docs/design: %v", err)
+	}
+	if docs, total := DiscoverDesignDocs(repo3); len(docs) != 0 || total != 0 {
+		t.Fatalf("expected in-root symlinked docs/design to be ignored, got docs=%v total=%d", docs, total)
+	}
+
+	// Relative in-root symlink for docs -> alt.
+	repo4 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo4, "alt", "design"), 0o755); err != nil {
+		t.Fatalf("mkdir alt/design: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo4, "alt", "design", "00-alt.md"), []byte("nope"), 0o600); err != nil {
+		t.Fatalf("write alt md: %v", err)
+	}
+	if err := os.Symlink("alt", filepath.Join(repo4, "docs")); err != nil {
+		t.Fatalf("symlink relative docs: %v", err)
+	}
+	if docs, total := DiscoverDesignDocs(repo4); len(docs) != 0 || total != 0 {
+		t.Fatalf("expected relative in-root symlinked docs to be ignored, got docs=%v total=%d", docs, total)
+	}
 }
 
 func TestBuildBranchGuidanceWithTemplates(t *testing.T) {
