@@ -59,6 +59,7 @@ type bgLaunchSpec struct {
 	RepoRoot         string
 	WorkDir          string
 	CommandLabel     string
+	WorkflowGuidance string
 	ReadOnly         bool
 	Timeout          time.Duration
 	DefaultTimeout   time.Duration
@@ -397,15 +398,16 @@ func buildLaunchedBGTask(spec bgLaunchSpec, prep *bgPreparedCmd, a bgTaskLaunchA
 	}
 	bt := &bgTask{
 		info: BGTaskInfo{
-			ID:          a.id,
-			Kind:        spec.Kind,
-			Project:     spec.Project,
-			WorkDir:     spec.WorkDir,
-			Command:     spec.CommandLabel,
-			Status:      BGStatusRunning,
-			StartedAt:   time.Now(),
-			LogPath:     a.logPath,
-			RuntimeMode: a.rtMode,
+			ID:               a.id,
+			Kind:             spec.Kind,
+			Project:          spec.Project,
+			WorkDir:          spec.WorkDir,
+			Command:          spec.CommandLabel,
+			Status:           BGStatusRunning,
+			StartedAt:        time.Now(),
+			LogPath:          a.logPath,
+			RuntimeMode:      a.rtMode,
+			WorkflowGuidance: spec.WorkflowGuidance,
 		},
 		repoRoot:       a.repoRoot,
 		execID:         a.execID,

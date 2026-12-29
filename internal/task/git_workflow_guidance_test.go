@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/workflow"
 )
 
 func newTestManagerWithGuidance(t *testing.T, enabled bool) (*Manager, string) {
@@ -107,6 +109,20 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	}
 	assertWorkflowGuidanceOmittedInJSON(t, res)
 
+	res, err = disabledMgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "branch_create",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "design/off-check",
+	})
+	if err != nil {
+		t.Fatalf("design branch_create (disabled): %v", err)
+	}
+	if res.ExitCode != 0 || res.WorkflowGuidance != "" {
+		t.Fatalf("expected empty design guidance when disabled, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+	assertWorkflowGuidanceOmittedInJSON(t, res)
+
 	// 2. Opt-in enabled manager constructed cleanly via NewManager.
 	mgr, proj := newTestManagerWithGuidance(t, true)
 	defer mgr.Shutdown()
@@ -123,8 +139,11 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create (enabled): %v", err)
 	}
-	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
-		t.Fatalf("expected design doc hint on design/ branch_create, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, workflow.DesignBranchCreateGuidance) || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
+		t.Fatalf("expected design create guidance + doc hint, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+	if strings.Contains(res.WorkflowGuidance, workflow.DesignBranchSwitchGuidance) {
+		t.Fatalf("design/ branch_create should not emit switch rules: %q", res.WorkflowGuidance)
 	}
 
 	// 4. branch_create + switch on feature/ surfaces docs/design/v0.6.0.md.
@@ -150,8 +169,11 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("switch design/kickoff: %v", err)
 	}
-	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
-		t.Fatalf("expected design doc hint on design/ switch, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, workflow.DesignBranchSwitchGuidance) || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
+		t.Fatalf("expected design switch guidance + doc hint, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+	if strings.Contains(res.WorkflowGuidance, workflow.DesignBranchCreateGuidance) {
+		t.Fatalf("design/ switch should not emit branch_create init guidance: %q", res.WorkflowGuidance)
 	}
 
 	// 4b. doc/* branch omits workflow_guidance until per-phase copy is registered.
@@ -212,4 +234,42 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("expected empty guidance on branch_list, got %q", res.WorkflowGuidance)
 	}
 	assertWorkflowGuidanceOmittedInJSON(t, res)
+}
+
+type captureGuidanceNotifier struct {
+	ch chan notify.TaskCompletionEvent
+}
+
+func (n *captureGuidanceNotifier) NotifyTaskCompleted(_ context.Context, event notify.TaskCompletionEvent) error {
+	n.ch <- event
+	return nil
+}
+
+func TestManagerWorkflowGuidanceEnabledAndNotificationRedaction(t *testing.T) {
+	disabledMgr, _ := newTestManagerWithGuidance(t, false)
+	defer disabledMgr.Shutdown()
+	if disabledMgr.WorkflowGuidanceEnabled() {
+		t.Fatal("expected WorkflowGuidanceEnabled() == false on disabled manager")
+	}
+
+	enabledMgr, _ := newTestManagerWithGuidance(t, true)
+	defer enabledMgr.Shutdown()
+	if !enabledMgr.WorkflowGuidanceEnabled() {
+		t.Fatal("expected WorkflowGuidanceEnabled() == true on enabled manager")
+	}
+	enabledMgr.output.AddRedactValues("ghp_secret_guidance_value_98765")
+	capNotifier := &captureGuidanceNotifier{ch: make(chan notify.TaskCompletionEvent, 1)}
+	enabledMgr.SetNotifier(capNotifier)
+	enabledMgr.dispatchNotification(notify.TaskCompletionEvent{
+		TaskID:           "rev-1",
+		WorkflowGuidance: "Guidance with leaked ghp_secret_guidance_value_98765 token",
+	})
+	select {
+	case got := <-capNotifier.ch:
+		if strings.Contains(got.WorkflowGuidance, "ghp_secret_guidance_value_98765") || !strings.Contains(got.WorkflowGuidance, "[REDACTED]") {
+			t.Fatalf("expected secret redacted from WorkflowGuidance, got %q", got.WorkflowGuidance)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for dispatched notification")
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/workflow"
 )
 
 const (
@@ -120,6 +121,7 @@ type PreparedReview struct {
 	Focus             string
 	Template          string
 	Isolated          bool
+	BranchPhase       workflow.BranchPhase
 	ChangeSummary     string
 	DiffPatch         string
 	Prompt            string
@@ -291,6 +293,8 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		diffCancel()
 	}
 
+	branchPhase := e.detectReviewBranchPhase(ctx, repoRoot, opts.Git, headRef)
+
 	template := reviewPromptTemplateForMode(mode, e.diffReviewPrompt, e.fullReviewPrompt)
 	prompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:              mode,
@@ -299,6 +303,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		BaseRef:           baseRef,
 		HeadRef:           headRef,
 		Isolated:          isolated,
+		BranchPhase:       branchPhase,
 		Paths:             cleanPaths,
 		ExcludePaths:      excludePaths,
 		ExcludeCategories: excludeCategories,
@@ -324,11 +329,33 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		Focus:             strings.TrimSpace(opts.Focus),
 		Template:          template,
 		Isolated:          isolated,
+		BranchPhase:       branchPhase,
 		ChangeSummary:     summary,
 		DiffPatch:         diffPatch,
 		Prompt:            prompt,
 		Cleanup:           cleanup,
 	}, nil
+}
+
+// detectReviewBranchPhase resolves the workflow BranchPhase for the reviewed
+// branch. Explicit branch refs (other than empty/"HEAD") are classified directly
+// via workflow.ClassifyBranchRef; otherwise the active checked-out branch in
+// repoRoot is queried via `git symbolic-ref`.
+// Why: Classify by branch prefix (not file extensions) so design/, feature/,
+// fix/, and review/ phases share one extensible foundation, and fail closed to
+// PhaseUnknown on detached HEAD, raw SHAs, or git errors.
+func (e *Engine) detectReviewBranchPhase(ctx context.Context, repoRoot string, gitHelper GitCommandHelper, headRef string) workflow.BranchPhase {
+	ref := strings.TrimSpace(headRef)
+	if ref != "" && !strings.EqualFold(ref, "HEAD") {
+		return workflow.ClassifyBranchRef(ref)
+	}
+	branchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := e.runGit(branchCtx, repoRoot, gitHelper, "symbolic-ref", "--short", "-q", "HEAD")
+	if err != nil {
+		return workflow.PhaseUnknown
+	}
+	return workflow.ClassifyBranchRef(out)
 }
 
 // ensureSafeReviewWorktreeBase pins baseRootDir via OpenSafeOSRoot and ensures dirName
@@ -457,6 +484,7 @@ type ReviewPromptInput struct {
 	BaseRef           string
 	HeadRef           string
 	Isolated          bool
+	BranchPhase       workflow.BranchPhase
 	Paths             []string
 	ExcludePaths      []string
 	ExcludeCategories []string
@@ -510,6 +538,11 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 		fmt.Fprintf(&b, "- Review Focus: %s\n", in.Focus)
 	}
 	appendReviewFilterDirectives(&b, in.ExcludePaths, in.ExcludeCategories, in.MinSeverity)
+	if mode == ReviewModeArch && in.BranchPhase == workflow.PhaseDesign {
+		b.WriteString("\n## Architecture Scope Fence (Design Branch)\n")
+		b.WriteString(DefaultArchDesignFence)
+		b.WriteByte('\n')
+	}
 
 	if summary := strings.TrimSpace(in.ChangeSummary); summary != "" {
 		fence := markdownCodeFence(summary)

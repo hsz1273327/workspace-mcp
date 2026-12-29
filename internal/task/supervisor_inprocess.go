@@ -27,6 +27,7 @@ type InProcessBGOptions struct {
 	RepoRoot             string
 	WorkDir              string
 	CommandLabel         string
+	WorkflowGuidance     string
 	RuntimeMode          runtime.Mode
 	Timeout              time.Duration
 	ReadOnly             bool
@@ -153,15 +154,16 @@ func (m *Manager) StartInProcessBG(opts InProcessBGOptions) (*BGTaskInfo, error)
 
 	bt := &bgTask{
 		info: BGTaskInfo{
-			ID:          id,
-			Kind:        kind,
-			Project:     opts.Project,
-			WorkDir:     opts.WorkDir,
-			Command:     opts.CommandLabel,
-			RuntimeMode: rtMode,
-			Status:      BGStatusRunning,
-			StartedAt:   time.Now(),
-			LogPath:     logPath,
+			ID:               id,
+			Kind:             kind,
+			Project:          opts.Project,
+			WorkDir:          opts.WorkDir,
+			Command:          opts.CommandLabel,
+			RuntimeMode:      rtMode,
+			Status:           BGStatusRunning,
+			StartedAt:        time.Now(),
+			LogPath:          logPath,
+			WorkflowGuidance: opts.WorkflowGuidance,
 		},
 		execID:        execID,
 		repoRoot:      repoRoot,

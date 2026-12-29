@@ -39,6 +39,34 @@ func TestClassifyBranch(t *testing.T) {
 	}
 }
 
+func TestClassifyBranchRef(t *testing.T) {
+	tests := []struct {
+		ref  string
+		want BranchPhase
+	}{
+		{ref: "design/v0.6.0-kickoff", want: PhaseDesign},
+		{ref: "refs/heads/design/v0.6.0-kickoff", want: PhaseDesign},
+		{ref: "origin/design/v0.6.0-kickoff", want: PhaseDesign},
+		{ref: "refs/remotes/origin/design/v0.6.0-kickoff", want: PhaseDesign},
+		{ref: "origin/feature/foo", want: PhaseFeature},
+		{ref: "refs/heads/fix/bar", want: PhaseFix},
+		{ref: "refs/remotes/origin/review/v0.6.0", want: PhaseReview},
+		{ref: "refs/tags/design/v0.6.0", want: PhaseUnknown},
+		{ref: "HEAD", want: PhaseUnknown},
+		{ref: "master", want: PhaseUnknown},
+		{ref: "origin/master", want: PhaseUnknown},
+		{ref: "a1b2c3d4e5f6", want: PhaseUnknown},
+		{ref: "refs/heads/design/", want: PhaseUnknown},
+		{ref: "origin/design/", want: PhaseUnknown},
+		{ref: "", want: PhaseUnknown},
+	}
+	for _, tc := range tests {
+		if got := ClassifyBranchRef(tc.ref); got != tc.want {
+			t.Errorf("ClassifyBranchRef(%q) = %q, want %q", tc.ref, got, tc.want)
+		}
+	}
+}
+
 func TestDiscoverDesignDocs_FilteringCapAndSymlinks(t *testing.T) {
 	tmp := t.TempDir()
 	outside := t.TempDir()
@@ -277,5 +305,54 @@ func TestBuildBranchGuidance_DefaultDiscoveryOnly(t *testing.T) {
 	}
 	if got := BuildBranchGuidance("doc/readme", repo); got != "" {
 		t.Errorf("expected empty guidance for doc/ without template, got %q", got)
+	}
+}
+
+func TestBuildBranchGuidanceForAction_DesignDualCopy(t *testing.T) {
+	repo := t.TempDir()
+	designDir := filepath.Join(repo, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, "v0.6.0.md"), []byte("body"), 0o600); err != nil {
+		t.Fatalf("write design doc: %v", err)
+	}
+
+	gotCreate := BuildBranchGuidanceForAction("design/v0.6.0-kickoff", ActionBranchCreate, repo)
+	if !strings.Contains(gotCreate, DesignBranchCreateGuidance) || !strings.Contains(gotCreate, "Design docs: v0.6.0.md.") {
+		t.Fatalf("design/ branch_create guidance mismatch: %q", gotCreate)
+	}
+	if strings.Contains(gotCreate, DesignBranchSwitchGuidance) {
+		t.Fatalf("design/ branch_create unexpectedly contained switch guidance: %q", gotCreate)
+	}
+
+	gotSwitch := BuildBranchGuidanceForAction("design/v0.6.0-kickoff", ActionBranchSwitch, repo)
+	if !strings.Contains(gotSwitch, DesignBranchSwitchGuidance) || !strings.Contains(gotSwitch, "Design docs: v0.6.0.md.") {
+		t.Fatalf("design/ switch guidance mismatch: %q", gotSwitch)
+	}
+	if strings.Contains(gotSwitch, DesignBranchCreateGuidance) {
+		t.Fatalf("design/ switch unexpectedly contained create guidance: %q", gotSwitch)
+	}
+
+	// Unknown action must fail closed.
+	if gotUnknown := BuildBranchGuidanceForAction("design/v0.6.0-kickoff", BranchAction("merge"), repo); gotUnknown != "" {
+		t.Fatalf("expected empty guidance for unknown action, got %q", gotUnknown)
+	}
+
+	// feature/ still surfaces design docs without design/ templates.
+	if gotFeature := BuildBranchGuidanceForAction("feature/demo", ActionBranchCreate, repo); gotFeature != "Design docs: v0.6.0.md." {
+		t.Fatalf("feature/ branch_create got %q, want %q", gotFeature, "Design docs: v0.6.0.md.")
+	}
+}
+
+func TestBuildArchReviewGuidance(t *testing.T) {
+	if got := BuildArchReviewGuidance(PhaseDesign); got != ArchReviewGuidanceDesign {
+		t.Fatalf("BuildArchReviewGuidance(PhaseDesign) = %q, want %q", got, ArchReviewGuidanceDesign)
+	}
+	if got := BuildArchReviewGuidance(PhaseFeature); got != ArchReviewGuidanceGeneral {
+		t.Fatalf("BuildArchReviewGuidance(PhaseFeature) = %q, want %q", got, ArchReviewGuidanceGeneral)
+	}
+	if got := BuildArchReviewGuidance(PhaseUnknown); got != ArchReviewGuidanceGeneral {
+		t.Fatalf("BuildArchReviewGuidance(PhaseUnknown) = %q, want %q", got, ArchReviewGuidanceGeneral)
 	}
 }
