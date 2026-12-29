@@ -39,6 +39,34 @@ func TestClassifyBranch(t *testing.T) {
 	}
 }
 
+func TestClassifyBranchRef(t *testing.T) {
+	tests := []struct {
+		ref  string
+		want BranchPhase
+	}{
+		{ref: "design/v0.6.0-kickoff", want: PhaseDesign},
+		{ref: "refs/heads/design/v0.6.0-kickoff", want: PhaseDesign},
+		{ref: "origin/design/v0.6.0-kickoff", want: PhaseDesign},
+		{ref: "refs/remotes/origin/design/v0.6.0-kickoff", want: PhaseDesign},
+		{ref: "origin/feature/foo", want: PhaseFeature},
+		{ref: "refs/heads/fix/bar", want: PhaseFix},
+		{ref: "refs/remotes/origin/review/v0.6.0", want: PhaseReview},
+		{ref: "refs/tags/design/v0.6.0", want: PhaseUnknown},
+		{ref: "HEAD", want: PhaseUnknown},
+		{ref: "master", want: PhaseUnknown},
+		{ref: "origin/master", want: PhaseUnknown},
+		{ref: "a1b2c3d4e5f6", want: PhaseUnknown},
+		{ref: "refs/heads/design/", want: PhaseUnknown},
+		{ref: "origin/design/", want: PhaseUnknown},
+		{ref: "", want: PhaseUnknown},
+	}
+	for _, tc := range tests {
+		if got := ClassifyBranchRef(tc.ref); got != tc.want {
+			t.Errorf("ClassifyBranchRef(%q) = %q, want %q", tc.ref, got, tc.want)
+		}
+	}
+}
+
 func TestDiscoverDesignDocs_FilteringCapAndSymlinks(t *testing.T) {
 	tmp := t.TempDir()
 	outside := t.TempDir()
@@ -318,10 +346,13 @@ func TestBuildBranchGuidanceForAction_DesignDualCopy(t *testing.T) {
 }
 
 func TestBuildArchReviewGuidance(t *testing.T) {
-	if got := BuildArchReviewGuidance(false); got != ArchReviewGuidanceGeneral {
-		t.Fatalf("BuildArchReviewGuidance(false) = %q, want %q", got, ArchReviewGuidanceGeneral)
+	if got := BuildArchReviewGuidance(PhaseDesign); got != ArchReviewGuidanceDesign {
+		t.Fatalf("BuildArchReviewGuidance(PhaseDesign) = %q, want %q", got, ArchReviewGuidanceDesign)
 	}
-	if got := BuildArchReviewGuidance(true); got != ArchReviewGuidanceDocsOnly {
-		t.Fatalf("BuildArchReviewGuidance(true) = %q, want %q", got, ArchReviewGuidanceDocsOnly)
+	if got := BuildArchReviewGuidance(PhaseFeature); got != ArchReviewGuidanceGeneral {
+		t.Fatalf("BuildArchReviewGuidance(PhaseFeature) = %q, want %q", got, ArchReviewGuidanceGeneral)
+	}
+	if got := BuildArchReviewGuidance(PhaseUnknown); got != ArchReviewGuidanceGeneral {
+		t.Fatalf("BuildArchReviewGuidance(PhaseUnknown) = %q, want %q", got, ArchReviewGuidanceGeneral)
 	}
 }

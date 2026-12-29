@@ -1492,8 +1492,7 @@ func TestReviewCodeArchWorkflowGuidanceOptInAndIsolation(t *testing.T) {
 		return srvSess, cliSess
 	}
 
-	// 1. Default disabled: mode="arch" omits workflow_guidance everywhere.
-	deps.Config.Execution.WorkflowGuidance.Enabled = false
+	// 1. Default disabled (WorkflowGuidanceEnabled=false on task.Manager): mode="arch" omits workflow_guidance everywhere.
 	srvSessOff, cliSessOff := connectClient(t)
 	payloadOff, taskOff, _ := callReview(t, cliSessOff, map[string]any{
 		"project":  "github.com/acme/demo",
@@ -1507,8 +1506,25 @@ func TestReviewCodeArchWorkflowGuidanceOptInAndIsolation(t *testing.T) {
 		t.Fatalf("expected workflow_guidance omitted when disabled, payload=%+v task=%q", payloadOff, taskOff.WorkflowGuidance)
 	}
 
-	// 2. Enabled: mode="arch" emits general vs docs-only guidance and keeps Output isolated.
-	deps.Config.Execution.WorkflowGuidance.Enabled = true
+	// 2. Enabled via task.Manager (single source of truth): mode="arch" emits general vs design/* guidance and keeps Output isolated.
+	guard, err := security.NewPathGuard(wsRoot, deps.Config.Workspace.AllowedProjects)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 32768, []string{"TOKEN", "SECRET", "KEY"})
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	enabledMgr := task.NewManager(guard, router, outProc, task.Limits{
+		DefaultSyncTimeout:      10 * time.Second,
+		MaxSyncTimeout:          30 * time.Second,
+		MaxBGTasks:              4,
+		MaxRetainedBGTasks:      10,
+		DefaultBGTimeout:        30 * time.Second,
+		MaxBGTimeout:            time.Minute,
+		WorkflowGuidanceEnabled: true,
+	})
+	t.Cleanup(enabledMgr.Shutdown)
+	deps.Tasks = enabledMgr
+
 	srvSessOn, cliSessOn := connectClient(t)
 	defer func() {
 		_ = cliSessOn.Close()
@@ -1528,17 +1544,29 @@ func TestReviewCodeArchWorkflowGuidanceOptInAndIsolation(t *testing.T) {
 		t.Fatalf("workflow_guidance must not pollute review Output:\n%s", outGeneral)
 	}
 
-	payloadDocs, taskDocs, outDocs := callReview(t, cliSessOn, map[string]any{
+	payloadDesign, taskDesign, outDesign := callReview(t, cliSessOn, map[string]any{
 		"project":  "github.com/acme/demo",
 		"mode":     "arch",
 		"base_ref": "master",
 		"head_ref": "design/docs-only",
 	})
-	if payloadDocs["workflow_guidance"] != workflow.ArchReviewGuidanceDocsOnly || taskDocs.WorkflowGuidance != workflow.ArchReviewGuidanceDocsOnly {
-		t.Fatalf("expected docs-only arch guidance, payload=%q task=%q", payloadDocs["workflow_guidance"], taskDocs.WorkflowGuidance)
+	if payloadDesign["workflow_guidance"] != workflow.ArchReviewGuidanceDesign || taskDesign.WorkflowGuidance != workflow.ArchReviewGuidanceDesign {
+		t.Fatalf("expected design/* arch guidance, payload=%q task=%q", payloadDesign["workflow_guidance"], taskDesign.WorkflowGuidance)
 	}
-	if strings.Contains(outDocs, workflow.ArchReviewGuidanceDocsOnly) {
-		t.Fatalf("docs-only workflow_guidance must not pollute review Output:\n%s", outDocs)
+	if strings.Contains(outDesign, workflow.ArchReviewGuidanceDesign) {
+		t.Fatalf("design/* workflow_guidance must not pollute review Output:\n%s", outDesign)
+	}
+
+	// 2b. Enabled with serial_modules=true on design/* propagates design arch guidance too.
+	payloadSerial, taskSerial, _ := callReview(t, cliSessOn, map[string]any{
+		"project":        "github.com/acme/demo",
+		"mode":           "arch",
+		"base_ref":       "master",
+		"head_ref":       "design/docs-only",
+		"serial_modules": true,
+	})
+	if payloadSerial["workflow_guidance"] != workflow.ArchReviewGuidanceDesign || taskSerial.WorkflowGuidance != workflow.ArchReviewGuidanceDesign {
+		t.Fatalf("expected serial_modules design/* arch guidance, payload=%q task=%q", payloadSerial["workflow_guidance"], taskSerial.WorkflowGuidance)
 	}
 
 	// 3. Enabled: non-arch mode ("diff") must NOT emit arch workflow_guidance.

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
+	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/workflow"
@@ -233,4 +234,42 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("expected empty guidance on branch_list, got %q", res.WorkflowGuidance)
 	}
 	assertWorkflowGuidanceOmittedInJSON(t, res)
+}
+
+type captureGuidanceNotifier struct {
+	ch chan notify.TaskCompletionEvent
+}
+
+func (n *captureGuidanceNotifier) NotifyTaskCompleted(_ context.Context, event notify.TaskCompletionEvent) error {
+	n.ch <- event
+	return nil
+}
+
+func TestManagerWorkflowGuidanceEnabledAndNotificationRedaction(t *testing.T) {
+	disabledMgr, _ := newTestManagerWithGuidance(t, false)
+	defer disabledMgr.Shutdown()
+	if disabledMgr.WorkflowGuidanceEnabled() {
+		t.Fatal("expected WorkflowGuidanceEnabled() == false on disabled manager")
+	}
+
+	enabledMgr, _ := newTestManagerWithGuidance(t, true)
+	defer enabledMgr.Shutdown()
+	if !enabledMgr.WorkflowGuidanceEnabled() {
+		t.Fatal("expected WorkflowGuidanceEnabled() == true on enabled manager")
+	}
+	enabledMgr.output.AddRedactValues("ghp_secret_guidance_value_98765")
+	capNotifier := &captureGuidanceNotifier{ch: make(chan notify.TaskCompletionEvent, 1)}
+	enabledMgr.SetNotifier(capNotifier)
+	enabledMgr.dispatchNotification(notify.TaskCompletionEvent{
+		TaskID:           "rev-1",
+		WorkflowGuidance: "Guidance with leaked ghp_secret_guidance_value_98765 token",
+	})
+	select {
+	case got := <-capNotifier.ch:
+		if strings.Contains(got.WorkflowGuidance, "ghp_secret_guidance_value_98765") || !strings.Contains(got.WorkflowGuidance, "[REDACTED]") {
+			t.Fatalf("expected secret redacted from WorkflowGuidance, got %q", got.WorkflowGuidance)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for dispatched notification")
+	}
 }

@@ -45,9 +45,9 @@ Review checklist & output format:
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, attack vector/root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
    - **Summary**: 2-3 sentences summarizing security posture, exploitability, and remaining risk areas.`
 
-// DefaultArchDocsOnlyFence is automatically injected into mode="arch" review prompts
-// when every target file in scope is a Markdown document (e.g. docs/design/*.md).
-const DefaultArchDocsOnlyFence = "Design-doc scope fence: evaluate only module boundaries, single-canonical external contracts, error codes, and cross-boundary invariants; do not request specific internal interfaces, signatures, struct fields, pseudocode, or test inventories."
+// DefaultArchDesignFence is automatically injected into mode="arch" review prompts
+// when reviewing a design/* branch (BranchPhase == workflow.PhaseDesign).
+const DefaultArchDesignFence = "Design-doc scope fence: evaluate only module boundaries, single-canonical external contracts, error codes, and cross-boundary invariants; do not request specific internal interfaces, signatures, struct fields, pseudocode, or test inventories."
 
 // DefaultArchReviewPrompt is the built-in prompt template for mode="arch" reviews.
 const DefaultArchReviewPrompt = `You are an independent, read-only principal software architect running inside the target repository.
@@ -62,22 +62,6 @@ Review checklist & output format:
    - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, architectural root cause, and concrete trade-off/recommendation; state ` + "`None`" + ` if a tier is empty)
    - **Summary**: 2-3 sentences summarizing architectural coherence, key trade-offs, and recommended follow-up.`
-
-// IsMarkdownOnlyTargets reports whether files is non-empty and every entry is a
-// Markdown file (*.md or *.markdown, case-insensitive). Empty or mixed-extension slices
-// return false so code targets never trigger the design-doc-only architecture fence.
-func IsMarkdownOnlyTargets(files []string) bool {
-	if len(files) == 0 {
-		return false
-	}
-	for _, raw := range files {
-		lower := strings.ToLower(strings.TrimSpace(raw))
-		if lower == "" || (!strings.HasSuffix(lower, ".md") && !strings.HasSuffix(lower, ".markdown")) {
-			return false
-		}
-	}
-	return true
-}
 
 // NormalizeReviewMode validates and normalizes a review mode string (defaults to "diff").
 func NormalizeReviewMode(raw string) (ReviewMode, error) {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/workflow"
 )
 
 const (
@@ -120,7 +121,7 @@ type PreparedReview struct {
 	Focus             string
 	Template          string
 	Isolated          bool
-	DocsOnly          bool
+	BranchPhase       workflow.BranchPhase
 	ChangeSummary     string
 	DiffPatch         string
 	Prompt            string
@@ -292,10 +293,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		diffCancel()
 	}
 
-	docsOnly := false
-	if mode == ReviewModeArch {
-		docsOnly = e.detectArchDocsOnlyTarget(prepCtx, reviewWorkDir, opts, mode, baseRef, resolvedBase, resolvedHead, isolated, cleanPaths, excludePaths)
-	}
+	branchPhase := e.detectReviewBranchPhase(ctx, repoRoot, opts.Git, headRef)
 
 	template := reviewPromptTemplateForMode(mode, e.diffReviewPrompt, e.fullReviewPrompt)
 	prompt := BuildReviewPrompt(ReviewPromptInput{
@@ -305,7 +303,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		BaseRef:           baseRef,
 		HeadRef:           headRef,
 		Isolated:          isolated,
-		DocsOnly:          docsOnly,
+		BranchPhase:       branchPhase,
 		Paths:             cleanPaths,
 		ExcludePaths:      excludePaths,
 		ExcludeCategories: excludeCategories,
@@ -331,7 +329,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		Focus:             strings.TrimSpace(opts.Focus),
 		Template:          template,
 		Isolated:          isolated,
-		DocsOnly:          docsOnly,
+		BranchPhase:       branchPhase,
 		ChangeSummary:     summary,
 		DiffPatch:         diffPatch,
 		Prompt:            prompt,
@@ -339,29 +337,25 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	}, nil
 }
 
-// detectArchDocsOnlyTarget inspects the resolved target file list for mode="arch"
-// reviews and returns true only when every target file is a Markdown document.
-// Why: Fail closed to false on git discovery errors or mixed/code targets so code
-// architecture reviews never receive the docs-only design fence.
-func (e *Engine) detectArchDocsOnlyTarget(ctx context.Context, reviewWorkDir string, opts ReviewPrepareOptions, mode ReviewMode, baseRef, resolvedBase, resolvedHead string, isolated bool, cleanPaths, excludePaths []string) bool {
-	probe := &PreparedReview{
-		Mode:          mode,
-		ReviewWorkDir: reviewWorkDir,
-		BaseRef:       baseRef,
-		ResolvedBase:  resolvedBase,
-		ResolvedHead:  resolvedHead,
-		CleanPaths:    cleanPaths,
-		ExcludePaths:  excludePaths,
-		Isolated:      isolated,
+// detectReviewBranchPhase resolves the workflow BranchPhase for the reviewed
+// branch. Explicit branch refs (other than empty/"HEAD") are classified directly
+// via workflow.ClassifyBranchRef; otherwise the active checked-out branch in
+// repoRoot is queried via `git symbolic-ref`.
+// Why: Classify by branch prefix (not file extensions) so design/, feature/,
+// fix/, and review/ phases share one extensible foundation, and fail closed to
+// PhaseUnknown on detached HEAD, raw SHAs, or git errors.
+func (e *Engine) detectReviewBranchPhase(ctx context.Context, repoRoot string, gitHelper GitCommandHelper, headRef string) workflow.BranchPhase {
+	ref := strings.TrimSpace(headRef)
+	if ref != "" && !strings.EqualFold(ref, "HEAD") {
+		return workflow.ClassifyBranchRef(ref)
 	}
-	files, err := e.CollectReviewTargetFiles(ctx, probe, opts)
+	branchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := e.runGit(branchCtx, repoRoot, gitHelper, "symbolic-ref", "--short", "-q", "HEAD")
 	if err != nil {
-		return false
+		return workflow.PhaseUnknown
 	}
-	if len(files) == 0 && !usesDiffReviewScope(mode, baseRef) && len(cleanPaths) > 0 {
-		return IsMarkdownOnlyTargets(cleanPaths)
-	}
-	return IsMarkdownOnlyTargets(files)
+	return workflow.ClassifyBranchRef(out)
 }
 
 // ensureSafeReviewWorktreeBase pins baseRootDir via OpenSafeOSRoot and ensures dirName
@@ -490,7 +484,7 @@ type ReviewPromptInput struct {
 	BaseRef           string
 	HeadRef           string
 	Isolated          bool
-	DocsOnly          bool
+	BranchPhase       workflow.BranchPhase
 	Paths             []string
 	ExcludePaths      []string
 	ExcludeCategories []string
@@ -544,9 +538,9 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 		fmt.Fprintf(&b, "- Review Focus: %s\n", in.Focus)
 	}
 	appendReviewFilterDirectives(&b, in.ExcludePaths, in.ExcludeCategories, in.MinSeverity)
-	if mode == ReviewModeArch && in.DocsOnly {
-		b.WriteString("\n## Architecture Scope Fence (Docs-Only Target)\n")
-		b.WriteString(DefaultArchDocsOnlyFence)
+	if mode == ReviewModeArch && in.BranchPhase == workflow.PhaseDesign {
+		b.WriteString("\n## Architecture Scope Fence (Design Branch)\n")
+		b.WriteString(DefaultArchDesignFence)
 		b.WriteByte('\n')
 	}
 

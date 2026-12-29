@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/workflow"
 	"gopkg.in/yaml.v3"
 )
 
@@ -434,7 +435,7 @@ func TestConfigExampleReviewPromptsMatchDefaults(t *testing.T) {
 	}
 }
 
-func TestArchReviewPromptSuppressionAndDocsOnlyFence(t *testing.T) {
+func TestArchReviewPromptSuppressionAndDesignBranchFence(t *testing.T) {
 	for _, want := range []string{
 		"Suppress internal language-level",
 		"defer to implementation PR",
@@ -446,52 +447,52 @@ func TestArchReviewPromptSuppressionAndDocsOnlyFence(t *testing.T) {
 		}
 	}
 
-	if !IsMarkdownOnlyTargets([]string{"docs/design/v0.6.0.md", "README.MD", "notes/spec.markdown"}) {
-		t.Fatal("expected Markdown-only targets to return true")
-	}
-	if IsMarkdownOnlyTargets(nil) || IsMarkdownOnlyTargets([]string{"   "}) {
-		t.Fatal("expected empty target list to return false")
-	}
-	if IsMarkdownOnlyTargets([]string{"docs/design/v0.6.0.md", "internal/workflow/guidance.go"}) {
-		t.Fatal("expected mixed Markdown + Go targets to return false")
-	}
-
-	docsPrompt := BuildReviewPrompt(ReviewPromptInput{
+	designPrompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:              ReviewModeArch,
 		Project:           "github.com/example/repo",
-		DocsOnly:          true,
+		BranchPhase:       workflow.PhaseDesign,
 		ExcludeCategories: []string{"style", "naming"},
 		ChangeSummary:     "A docs/design/v0.6.0.md",
 	})
-	if !strings.Contains(docsPrompt, "## Architecture Scope Fence (Docs-Only Target)") || !strings.Contains(docsPrompt, DefaultArchDocsOnlyFence) {
-		t.Fatalf("expected docs-only arch prompt to include scope fence:\n%s", docsPrompt)
+	if !strings.Contains(designPrompt, "## Architecture Scope Fence (Design Branch)") || !strings.Contains(designPrompt, DefaultArchDesignFence) {
+		t.Fatalf("expected design-branch arch prompt to include scope fence:\n%s", designPrompt)
 	}
-	if !strings.Contains(docsPrompt, "- Excluded Categories: style, naming") {
-		t.Fatalf("expected docs-only arch prompt to preserve exclude_categories:\n%s", docsPrompt)
+	if !strings.Contains(designPrompt, "- Excluded Categories: style, naming") {
+		t.Fatalf("expected design-branch arch prompt to preserve exclude_categories:\n%s", designPrompt)
 	}
 
-	codePrompt := BuildReviewPrompt(ReviewPromptInput{
+	featurePrompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:          ReviewModeArch,
 		Project:       "github.com/example/repo",
-		DocsOnly:      false,
+		BranchPhase:   workflow.PhaseFeature,
+		ChangeSummary: "M docs/design/v0.6.0.md",
+	})
+	if strings.Contains(featurePrompt, DefaultArchDesignFence) {
+		t.Fatalf("feature-branch arch prompt must not include design scope fence:\n%s", featurePrompt)
+	}
+
+	unknownPrompt := BuildReviewPrompt(ReviewPromptInput{
+		Mode:          ReviewModeArch,
+		Project:       "github.com/example/repo",
+		BranchPhase:   workflow.PhaseUnknown,
 		ChangeSummary: "M main.go",
 	})
-	if strings.Contains(codePrompt, DefaultArchDocsOnlyFence) {
-		t.Fatalf("code arch prompt must not include docs-only scope fence:\n%s", codePrompt)
+	if strings.Contains(unknownPrompt, DefaultArchDesignFence) {
+		t.Fatalf("unknown-phase arch prompt must not include design scope fence:\n%s", unknownPrompt)
 	}
 
 	diffPrompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:          ReviewModeDiff,
 		Project:       "github.com/example/repo",
-		DocsOnly:      true,
+		BranchPhase:   workflow.PhaseDesign,
 		ChangeSummary: "A docs/design/v0.6.0.md",
 	})
-	if strings.Contains(diffPrompt, DefaultArchDocsOnlyFence) {
-		t.Fatalf("diff mode must not include arch docs-only scope fence:\n%s", diffPrompt)
+	if strings.Contains(diffPrompt, DefaultArchDesignFence) {
+		t.Fatalf("diff mode must not include arch design scope fence:\n%s", diffPrompt)
 	}
 }
 
-func TestPrepareReviewArchDocsOnlyDetection(t *testing.T) {
+func TestPrepareReviewArchBranchPhaseDetection(t *testing.T) {
 	root := t.TempDir()
 	repoDir := filepath.Join(root, "repo")
 	if err := os.MkdirAll(filepath.Join(repoDir, "docs", "design"), 0o755); err != nil {
@@ -539,8 +540,8 @@ func TestPrepareReviewArchDocsOnlyDetection(t *testing.T) {
 
 	eng := &Engine{workspaceRoot: root, output: security.NewOutputProcessor("", 0, nil)}
 
-	// 1. Diff arch review on docs-only branch triggers DocsOnly fence.
-	prepDocs, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+	// 1. Explicit head_ref on design/* triggers PhaseDesign fence + preserves exclude_categories.
+	prepDesign, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
 		Mode:              "arch",
 		Project:           "github.com/acme/repo",
 		RepoRoot:          repoDir,
@@ -549,45 +550,90 @@ func TestPrepareReviewArchDocsOnlyDetection(t *testing.T) {
 		ExcludeCategories: []string{"Style", "naming"},
 	})
 	if err != nil {
-		t.Fatalf("PrepareReview(docs-only): %v", err)
+		t.Fatalf("PrepareReview(design/*): %v", err)
 	}
-	defer prepDocs.Cleanup()
-	if !prepDocs.DocsOnly || !strings.Contains(prepDocs.Prompt, DefaultArchDocsOnlyFence) {
-		t.Fatalf("expected docs-only arch review to enable fence, DocsOnly=%v", prepDocs.DocsOnly)
+	defer prepDesign.Cleanup()
+	if prepDesign.BranchPhase != workflow.PhaseDesign || !strings.Contains(prepDesign.Prompt, DefaultArchDesignFence) {
+		t.Fatalf("expected design/* arch review to enable fence, BranchPhase=%q", prepDesign.BranchPhase)
 	}
-	if !strings.Contains(prepDocs.Prompt, "- Excluded Categories: style, naming") {
-		t.Fatalf("expected normalized exclude_categories in arch prompt:\n%s", prepDocs.Prompt)
+	if !strings.Contains(prepDesign.Prompt, "- Excluded Categories: style, naming") {
+		t.Fatalf("expected normalized exclude_categories in arch prompt:\n%s", prepDesign.Prompt)
 	}
 
-	// 2. Diff arch review on mixed branch does NOT trigger DocsOnly fence.
-	prepMixed, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+	// 1b. Shard review inherits base.BranchPhase and design scope fence.
+	shardDesign := eng.PrepareShardReview(context.Background(), prepDesign, ReviewShard{
+		Index: 1, Total: 1, Module: "docs/design", Files: []string{"docs/design/v0.6.0.md"},
+	}, ReviewPrepareOptions{Mode: "arch", Project: "github.com/acme/repo", RepoRoot: repoDir})
+	if shardDesign.BranchPhase != workflow.PhaseDesign || !strings.Contains(shardDesign.Prompt, DefaultArchDesignFence) {
+		t.Fatalf("expected sharded design/* arch review to inherit BranchPhase and fence, got phase=%q", shardDesign.BranchPhase)
+	}
+
+	// 2. feature/* branch (even when scoped solely to docs/design/v0.6.0.md) does NOT trigger design fence.
+	prepFeature, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
 		Mode:     "arch",
 		Project:  "github.com/acme/repo",
 		RepoRoot: repoDir,
 		BaseRef:  "master",
 		HeadRef:  "feature/mixed-change",
-	})
-	if err != nil {
-		t.Fatalf("PrepareReview(mixed): %v", err)
-	}
-	defer prepMixed.Cleanup()
-	if prepMixed.DocsOnly || strings.Contains(prepMixed.Prompt, DefaultArchDocsOnlyFence) {
-		t.Fatalf("mixed branch must not enable docs-only fence, DocsOnly=%v", prepMixed.DocsOnly)
-	}
-
-	// 3. Non-diff arch review scoped to docs/design/v0.6.0.md triggers DocsOnly fence.
-	prepScoped, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
-		Mode:     "arch",
-		Project:  "github.com/acme/repo",
-		RepoRoot: repoDir,
-		HeadRef:  "design/spec-only",
 		Paths:    []string{"docs/design/v0.6.0.md"},
 	})
 	if err != nil {
-		t.Fatalf("PrepareReview(scoped docs): %v", err)
+		t.Fatalf("PrepareReview(feature/*): %v", err)
 	}
-	defer prepScoped.Cleanup()
-	if !prepScoped.DocsOnly || !strings.Contains(prepScoped.Prompt, DefaultArchDocsOnlyFence) {
-		t.Fatalf("expected scoped docs-only arch review to enable fence, DocsOnly=%v", prepScoped.DocsOnly)
+	defer prepFeature.Cleanup()
+	if prepFeature.BranchPhase != workflow.PhaseFeature || strings.Contains(prepFeature.Prompt, DefaultArchDesignFence) {
+		t.Fatalf("feature/* branch must not enable design fence, BranchPhase=%q", prepFeature.BranchPhase)
+	}
+	shardFeature := eng.PrepareShardReview(context.Background(), prepFeature, ReviewShard{
+		Index: 1, Total: 1, Module: "docs/design", Files: []string{"docs/design/v0.6.0.md"},
+	}, ReviewPrepareOptions{Mode: "arch", Project: "github.com/acme/repo", RepoRoot: repoDir})
+	if shardFeature.BranchPhase != workflow.PhaseFeature || strings.Contains(shardFeature.Prompt, DefaultArchDesignFence) {
+		t.Fatalf("sharded feature/* arch review must inherit PhaseFeature without design fence, got phase=%q", shardFeature.BranchPhase)
+	}
+
+	// 3. Canonical ref prefix refs/heads/design/* triggers PhaseDesign fence.
+	prepFullRef, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "arch",
+		Project:  "github.com/acme/repo",
+		RepoRoot: repoDir,
+		HeadRef:  "refs/heads/design/spec-only",
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(refs/heads/design/*): %v", err)
+	}
+	defer prepFullRef.Cleanup()
+	if prepFullRef.BranchPhase != workflow.PhaseDesign || !strings.Contains(prepFullRef.Prompt, DefaultArchDesignFence) {
+		t.Fatalf("expected refs/heads/design/* arch review to enable fence, BranchPhase=%q", prepFullRef.BranchPhase)
+	}
+
+	// 4. Active checked-out design/* branch (head_ref omitted) resolves via git symbolic-ref.
+	runGit("checkout", "design/spec-only")
+	prepCheckout, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "arch",
+		Project:  "github.com/acme/repo",
+		RepoRoot: repoDir,
+		BaseRef:  "master",
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(active design/* checkout): %v", err)
+	}
+	defer prepCheckout.Cleanup()
+	if prepCheckout.BranchPhase != workflow.PhaseDesign || !strings.Contains(prepCheckout.Prompt, DefaultArchDesignFence) {
+		t.Fatalf("expected active design/* checkout to enable fence, BranchPhase=%q", prepCheckout.BranchPhase)
+	}
+
+	// 5. Detached HEAD fails closed to PhaseUnknown without design fence.
+	runGit("checkout", "--detach", "HEAD")
+	prepDetached, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Mode:     "arch",
+		Project:  "github.com/acme/repo",
+		RepoRoot: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview(detached HEAD): %v", err)
+	}
+	defer prepDetached.Cleanup()
+	if prepDetached.BranchPhase != workflow.PhaseUnknown || strings.Contains(prepDetached.Prompt, DefaultArchDesignFence) {
+		t.Fatalf("detached HEAD must fail closed to PhaseUnknown, got BranchPhase=%q", prepDetached.BranchPhase)
 	}
 }

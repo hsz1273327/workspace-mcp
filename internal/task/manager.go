@@ -382,6 +382,7 @@ func (m *Manager) dispatchNotification(event notify.TaskCompletionEvent) {
 		event.WorkDir = string(m.output.RedactSecrets([]byte(event.WorkDir)))
 		event.Project = string(m.output.RedactSecrets([]byte(event.Project)))
 		event.OutputTail = string(m.output.RedactSecrets([]byte(event.OutputTail)))
+		event.WorkflowGuidance = string(m.output.RedactSecrets([]byte(event.WorkflowGuidance)))
 	}
 
 	go func() {
@@ -390,6 +391,12 @@ func (m *Manager) dispatchNotification(event notify.TaskCompletionEvent) {
 			slog.Warn("failed to deliver task notification", "task_id", event.TaskID, "error", err)
 		}
 	}()
+}
+
+// WorkflowGuidanceEnabled reports whether opt-in soft workflow_guidance
+// responses and completion notifications are enabled on this manager.
+func (m *Manager) WorkflowGuidanceEnabled() bool {
+	return m != nil && m.limits.WorkflowGuidanceEnabled
 }
 
 // TouchActivity refreshes the idle timestamp of an already-tracked Dev Container when

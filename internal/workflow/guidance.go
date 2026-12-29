@@ -67,9 +67,9 @@ const (
 	// ArchReviewGuidanceGeneral is the Owner-approved opt-in workflow_guidance
 	// returned for general mode="arch" reviews.
 	ArchReviewGuidanceGeneral = "Arch review: fix module ownership, single-canonical external contract (no ambiguous multi-format glue), and cross-boundary invariant issues; defer internal style or implementation nits to follow-up issues."
-	// ArchReviewGuidanceDocsOnly is the Owner-approved opt-in workflow_guidance
-	// returned for docs-only (Markdown) mode="arch" reviews.
-	ArchReviewGuidanceDocsOnly = "Design-doc arch review: stay at architecture level—no implementation details, no pseudocode, and omit specific internal interfaces unless strictly required; fix only external contracts and cross-boundary invariants, and log impl-level comments as Deferred-to-Issue #<id>."
+	// ArchReviewGuidanceDesign is the Owner-approved opt-in workflow_guidance
+	// returned for mode="arch" reviews on design/* branches.
+	ArchReviewGuidanceDesign = "Design-doc arch review: stay at architecture level—no implementation details, no pseudocode, and omit specific internal interfaces unless strictly required; fix only external contracts and cross-boundary invariants, and log impl-level comments as Deferred-to-Issue #<id>."
 )
 
 // defaultBranchGuidance holds built-in, Owner-approved per-branch soft-guardrail
@@ -105,6 +105,23 @@ func ClassifyBranch(branch string) BranchPhase {
 	default:
 		return PhaseUnknown
 	}
+}
+
+// ClassifyBranchRef maps a Git branch name or common branch ref
+// (e.g. "design/v0.6.0", "refs/heads/design/v0.6.0", "origin/design/v0.6.0",
+// "refs/remotes/origin/design/v0.6.0") to its workflow phase. Non-branch refs
+// such as tags, raw commit SHAs, or "HEAD" return PhaseUnknown.
+func ClassifyBranchRef(ref string) BranchPhase {
+	r := strings.TrimSpace(ref)
+	switch {
+	case strings.HasPrefix(r, "refs/heads/"):
+		r = strings.TrimPrefix(r, "refs/heads/")
+	case strings.HasPrefix(r, "refs/remotes/origin/"):
+		r = strings.TrimPrefix(r, "refs/remotes/origin/")
+	case strings.HasPrefix(r, "origin/"):
+		r = strings.TrimPrefix(r, "origin/")
+	}
+	return ClassifyBranch(r)
 }
 
 func hasNonEmptySuffix(s, prefix string) bool {
@@ -278,11 +295,13 @@ func BuildBranchGuidanceForActionWithTemplates(branch string, action BranchActio
 }
 
 // BuildArchReviewGuidance returns the opt-in read-only workflow_guidance copy
-// for mode="arch" reviews, choosing the stricter design-doc reminder when every
-// target file in scope is a Markdown document.
-func BuildArchReviewGuidance(docsOnly bool) string {
-	if docsOnly {
-		return ArchReviewGuidanceDocsOnly
+// for mode="arch" reviews, selecting the stricter design-doc reminder on
+// design/* branches and the general architecture reminder for all other phases.
+func BuildArchReviewGuidance(phase BranchPhase) string {
+	switch phase {
+	case PhaseDesign:
+		return ArchReviewGuidanceDesign
+	default:
+		return ArchReviewGuidanceGeneral
 	}
-	return ArchReviewGuidanceGeneral
 }
