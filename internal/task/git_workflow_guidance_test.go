@@ -146,7 +146,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("design/ branch_create should not emit switch rules: %q", res.WorkflowGuidance)
 	}
 
-	// 4. branch_create + switch on feature/ surfaces docs/design/v0.6.0.md.
+	// 4. branch_create + switch on feature/ surfaces dual-action feature guidance and docs/design/v0.6.0.md.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
 		Project: proj,
@@ -154,10 +154,13 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		Branch:  "feature/on-check",
 	})
 	if err != nil {
-		t.Fatalf("switch (enabled): %v", err)
+		t.Fatalf("branch_create feature/on-check: %v", err)
 	}
-	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
-		t.Fatalf("expected design doc hint on feature/ switch, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, workflow.FeatureBranchCreateGuidance) || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
+		t.Fatalf("expected feature create guidance + doc hint, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+	if strings.Contains(res.WorkflowGuidance, workflow.FeatureBranchSwitchGuidance) {
+		t.Fatalf("feature/ branch_create should not emit switch rules: %q", res.WorkflowGuidance)
 	}
 
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
@@ -174,6 +177,22 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	}
 	if strings.Contains(res.WorkflowGuidance, workflow.DesignBranchCreateGuidance) {
 		t.Fatalf("design/ switch should not emit branch_create init guidance: %q", res.WorkflowGuidance)
+	}
+
+	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "switch",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "feature/on-check",
+	})
+	if err != nil {
+		t.Fatalf("switch feature/on-check: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, workflow.FeatureBranchSwitchGuidance) || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
+		t.Fatalf("expected feature switch guidance + doc hint, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+	if strings.Contains(res.WorkflowGuidance, workflow.FeatureBranchCreateGuidance) {
+		t.Fatalf("feature/ switch should not emit branch_create init guidance: %q", res.WorkflowGuidance)
 	}
 
 	// 4b. doc/* branch omits workflow_guidance until per-phase copy is registered.

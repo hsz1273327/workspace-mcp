@@ -290,7 +290,7 @@ func TestBuildBranchGuidanceWithTemplates(t *testing.T) {
 
 func TestBuildBranchGuidance_DefaultDiscoveryOnly(t *testing.T) {
 	repo := t.TempDir()
-	if got := BuildBranchGuidance("feature/demo", repo); got != "" {
+	if got := BuildBranchGuidance("fix/demo", repo); got != "" {
 		t.Errorf("expected empty guidance without templates or design docs, got %q", got)
 	}
 	designDir := filepath.Join(repo, "docs", "design")
@@ -300,7 +300,7 @@ func TestBuildBranchGuidance_DefaultDiscoveryOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(designDir, "v0.6.0.md"), []byte("body"), 0o600); err != nil {
 		t.Fatalf("write design doc: %v", err)
 	}
-	if got := BuildBranchGuidance("feature/demo", repo); got != "Design docs: v0.6.0.md." {
+	if got := BuildBranchGuidance("fix/demo", repo); got != "Design docs: v0.6.0.md." {
 		t.Errorf("got %q, want %q", got, "Design docs: v0.6.0.md.")
 	}
 	if got := BuildBranchGuidance("doc/readme", repo); got != "" {
@@ -339,9 +339,40 @@ func TestBuildBranchGuidanceForAction_DesignDualCopy(t *testing.T) {
 		t.Fatalf("expected empty guidance for unknown action, got %q", gotUnknown)
 	}
 
-	// feature/ still surfaces design docs without design/ templates.
-	if gotFeature := BuildBranchGuidanceForAction("feature/demo", ActionBranchCreate, repo); gotFeature != "Design docs: v0.6.0.md." {
-		t.Fatalf("feature/ branch_create got %q, want %q", gotFeature, "Design docs: v0.6.0.md.")
+	// fix/ still surfaces design docs without registered phase templates.
+	if gotFix := BuildBranchGuidanceForAction("fix/demo", ActionBranchCreate, repo); gotFix != "Design docs: v0.6.0.md." {
+		t.Fatalf("fix/ branch_create got %q, want %q", gotFix, "Design docs: v0.6.0.md.")
+	}
+}
+
+func TestBuildBranchGuidanceForAction_FeatureDualCopy(t *testing.T) {
+	repo := t.TempDir()
+	designDir := filepath.Join(repo, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, "v0.6.0.md"), []byte("body"), 0o600); err != nil {
+		t.Fatalf("write design doc: %v", err)
+	}
+
+	gotCreate := BuildBranchGuidanceForAction("feature/v0.6.0-demo", ActionBranchCreate, repo)
+	if !strings.Contains(gotCreate, FeatureBranchCreateGuidance) || !strings.Contains(gotCreate, "Design docs: v0.6.0.md.") {
+		t.Fatalf("feature/ branch_create guidance mismatch: %q", gotCreate)
+	}
+	if strings.Contains(gotCreate, FeatureBranchSwitchGuidance) {
+		t.Fatalf("feature/ branch_create unexpectedly contained switch guidance: %q", gotCreate)
+	}
+
+	gotSwitch := BuildBranchGuidanceForAction("feature/v0.6.0-demo", ActionBranchSwitch, repo)
+	if !strings.Contains(gotSwitch, FeatureBranchSwitchGuidance) || !strings.Contains(gotSwitch, "Design docs: v0.6.0.md.") {
+		t.Fatalf("feature/ switch guidance mismatch: %q", gotSwitch)
+	}
+	if strings.Contains(gotSwitch, FeatureBranchCreateGuidance) {
+		t.Fatalf("feature/ switch unexpectedly contained create guidance: %q", gotSwitch)
+	}
+
+	if gotUnknown := BuildBranchGuidanceForAction("feature/v0.6.0-demo", BranchAction("merge"), repo); gotUnknown != "" {
+		t.Fatalf("expected empty guidance for unknown action, got %q", gotUnknown)
 	}
 }
 
