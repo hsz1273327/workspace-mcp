@@ -348,9 +348,9 @@ execution:
       # exempt_prefixes: ["doc/", "hotfix/"]
       # 仓库内自定义工单模板目录（默认 ".workspace-mcp/templates"，自动读取其中的 issue.md）
       # template_dir: ".workspace-mcp/templates"
-  # 可选：在 git_workflow（switch / branch_create）与 review_code(mode="arch") / bg_task / 完成邮件中
+  # 可选：在 git_workflow（switch / branch_create）与 review_code(mode="arch" | "full") / bg_task / 完成邮件中
   # 返回独立只读的 workflow_guidance 软护栏提示（默认关闭 false）
-  # 当前已接入 design/、feature/ 与 fix/ 双动作文案（branch_create 初始化 + switch 规则）、arch 审查两档文案（design/* 与通用）与 docs/design/*.md 发现；
+  # 当前已接入 design/、feature/、fix/ 与 review/ 双动作文案（branch_create 初始化 + switch 规则）、arch/full 审查两档文案与 docs/design/*.md 发现；
   # 其余分支前缀文案将按工单逐项审定后接入
   # 环境变量覆盖: WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED
   workflow_guidance:
@@ -599,11 +599,14 @@ sideload:
 
       Review checklist & output format:
       1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
-      2. Honor explicit, clearly reasoned inline scope-boundary comments (`//Why:`, `// Non-goal:`, `// Security boundary:`, allowing optional whitespace or language-appropriate comment prefixes such as `#` or `<!-- -->`) declaring intentional non-goals or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation.
-      3. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-      4. Respond concisely using this exact structure:
+      2. Audit for anti-patterns (blocklists instead of structural allowlists for untrusted inputs; unannotated hand-rolled standard-format parsers or unmotivated micro-opts bypassing stdlib/stable libraries; multi-format compatibility pre-parsers over standard libraries; scattered boolean flags for complex shared-resource lifecycles instead of explicit state machines).
+      3. Honor explicit, clearly reasoned inline scope-boundary comments (`//Why:`, `// Non-goal:`, `// Security boundary:`, allowing optional whitespace or language-appropriate comment prefixes such as `#` or `<!-- -->`) declaring intentional non-goals or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation.
+      4. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+      5. Respond concisely using this exact structure:
          - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
          - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
+         - **Anti-Patterns**: list any matches from the anti-pattern checklist with file/symbol and suggested refactor, or `None`
+         - **//Why: Dispositions**: for each relevant `//Why:` or scope-boundary comment reviewed, state `Agree (skip)` or `Reserve` with concern and resolution approach, or `None`
          - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
     review_http:
       # 可选：在 workspace-mcp 上暴露独立 POST /v1/review HTTP 接口供 GitHub Actions / Gitea Actions CI 直接调用（默认关闭；需先开启 sideload.subagent.enabled: true 才会生效）

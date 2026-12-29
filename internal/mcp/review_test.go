@@ -1447,6 +1447,7 @@ func TestReviewCodeArchWorkflowGuidanceOptInAndIsolation(t *testing.T) {
 	}
 	runGit("add", "docs/design/spec.md")
 	runGit("commit", "-m", "docs: add spec")
+	runGit("branch", "review/milestone-close")
 	runGit("checkout", "master")
 
 	callReview := func(t *testing.T, cliSess *sdkmcp.ClientSession, args map[string]any) (map[string]any, task.BGTaskInfo, string) {
@@ -1569,7 +1570,42 @@ func TestReviewCodeArchWorkflowGuidanceOptInAndIsolation(t *testing.T) {
 		t.Fatalf("expected serial_modules design/* arch guidance, payload=%q task=%q", payloadSerial["workflow_guidance"], taskSerial.WorkflowGuidance)
 	}
 
-	// 3. Enabled: non-arch mode ("diff") must NOT emit arch workflow_guidance.
+	// 2c. Enabled: mode="full" emits general guidance off review/* and closure guidance on review/*.
+	payloadFullGeneral, taskFullGeneral, outFullGeneral := callReview(t, cliSessOn, map[string]any{
+		"project":  "github.com/acme/demo",
+		"mode":     "full",
+		"head_ref": "feature/review-me",
+	})
+	if payloadFullGeneral["workflow_guidance"] != workflow.FullReviewGuidanceGeneral || taskFullGeneral.WorkflowGuidance != workflow.FullReviewGuidanceGeneral {
+		t.Fatalf("expected general full guidance, payload=%q task=%q", payloadFullGeneral["workflow_guidance"], taskFullGeneral.WorkflowGuidance)
+	}
+	if strings.Contains(outFullGeneral, workflow.FullReviewGuidanceGeneral) {
+		t.Fatalf("full workflow_guidance must not pollute review Output:\n%s", outFullGeneral)
+	}
+
+	payloadFullReview, taskFullReview, outFullReview := callReview(t, cliSessOn, map[string]any{
+		"project":  "github.com/acme/demo",
+		"mode":     "full",
+		"head_ref": "review/milestone-close",
+	})
+	if payloadFullReview["workflow_guidance"] != workflow.FullReviewGuidanceClosure || taskFullReview.WorkflowGuidance != workflow.FullReviewGuidanceClosure {
+		t.Fatalf("expected review/* full guidance, payload=%q task=%q", payloadFullReview["workflow_guidance"], taskFullReview.WorkflowGuidance)
+	}
+	if strings.Contains(outFullReview, workflow.FullReviewGuidanceClosure) {
+		t.Fatalf("review/* full workflow_guidance must not pollute review Output:\n%s", outFullReview)
+	}
+
+	payloadFullSerial, taskFullSerial, _ := callReview(t, cliSessOn, map[string]any{
+		"project":        "github.com/acme/demo",
+		"mode":           "full",
+		"head_ref":       "review/milestone-close",
+		"serial_modules": true,
+	})
+	if payloadFullSerial["workflow_guidance"] != workflow.FullReviewGuidanceClosure || taskFullSerial.WorkflowGuidance != workflow.FullReviewGuidanceClosure {
+		t.Fatalf("expected serial_modules review/* full guidance, payload=%q task=%q", payloadFullSerial["workflow_guidance"], taskFullSerial.WorkflowGuidance)
+	}
+
+	// 3. Enabled: non-arch/non-full mode ("diff") must NOT emit workflow_guidance.
 	payloadDiff, taskDiff, _ := callReview(t, cliSessOn, map[string]any{
 		"project":  "github.com/acme/demo",
 		"mode":     "diff",

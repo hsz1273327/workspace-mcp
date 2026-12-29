@@ -290,8 +290,8 @@ func TestBuildBranchGuidanceWithTemplates(t *testing.T) {
 
 func TestBuildBranchGuidance_DefaultDiscoveryOnly(t *testing.T) {
 	repo := t.TempDir()
-	if got := BuildBranchGuidance("review/demo", repo); got != "" {
-		t.Errorf("expected empty guidance without templates or design docs, got %q", got)
+	if got := BuildBranchGuidance("review/demo", repo); got != ReviewBranchSwitchGuidance {
+		t.Errorf("got %q, want %q", got, ReviewBranchSwitchGuidance)
 	}
 	designDir := filepath.Join(repo, "docs", "design")
 	if err := os.MkdirAll(designDir, 0o755); err != nil {
@@ -300,8 +300,9 @@ func TestBuildBranchGuidance_DefaultDiscoveryOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(designDir, "v0.6.0.md"), []byte("body"), 0o600); err != nil {
 		t.Fatalf("write design doc: %v", err)
 	}
-	if got := BuildBranchGuidance("review/demo", repo); got != "Design docs: v0.6.0.md." {
-		t.Errorf("got %q, want %q", got, "Design docs: v0.6.0.md.")
+	wantReview := ReviewBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	if got := BuildBranchGuidance("review/demo", repo); got != wantReview {
+		t.Errorf("got %q, want %q", got, wantReview)
 	}
 	if got := BuildBranchGuidance("doc/readme", repo); got != "" {
 		t.Errorf("expected empty guidance for doc/ without template, got %q", got)
@@ -339,9 +340,10 @@ func TestBuildBranchGuidanceForAction_DesignDualCopy(t *testing.T) {
 		t.Fatalf("expected empty guidance for unknown action, got %q", gotUnknown)
 	}
 
-	// review/ still surfaces design docs without registered phase templates.
-	if gotReview := BuildBranchGuidanceForAction("review/demo", ActionBranchCreate, repo); gotReview != "Design docs: v0.6.0.md." {
-		t.Fatalf("review/ branch_create got %q, want %q", gotReview, "Design docs: v0.6.0.md.")
+	// review/ surfaces its registered branch_create init template plus design docs.
+	wantReviewCreate := ReviewBranchCreateGuidance + " Design docs: v0.6.0.md."
+	if gotReview := BuildBranchGuidanceForAction("review/demo", ActionBranchCreate, repo); gotReview != wantReviewCreate {
+		t.Fatalf("review/ branch_create got %q, want %q", gotReview, wantReviewCreate)
 	}
 }
 
@@ -425,5 +427,57 @@ func TestBuildArchReviewGuidance(t *testing.T) {
 	}
 	if got := BuildArchReviewGuidance(PhaseUnknown); got != ArchReviewGuidanceGeneral {
 		t.Fatalf("BuildArchReviewGuidance(PhaseUnknown) = %q, want %q", got, ArchReviewGuidanceGeneral)
+	}
+}
+
+func TestBuildBranchGuidanceForAction_ReviewDualCopy(t *testing.T) {
+	repo := t.TempDir()
+
+	// Without design docs, review/ still emits its action-specific template cleanly.
+	if got := BuildBranchGuidanceForAction("review/v0.6.0-close", ActionBranchCreate, repo); got != ReviewBranchCreateGuidance {
+		t.Fatalf("review/ branch_create without design docs = %q, want %q", got, ReviewBranchCreateGuidance)
+	}
+	if got := BuildBranchGuidanceForAction("review/v0.6.0-close", ActionBranchSwitch, repo); got != ReviewBranchSwitchGuidance {
+		t.Fatalf("review/ switch without design docs = %q, want %q", got, ReviewBranchSwitchGuidance)
+	}
+
+	designDir := filepath.Join(repo, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, "v0.6.0.md"), []byte("body"), 0o600); err != nil {
+		t.Fatalf("write design doc: %v", err)
+	}
+
+	gotCreate := BuildBranchGuidanceForAction("review/v0.6.0-close", ActionBranchCreate, repo)
+	if !strings.Contains(gotCreate, ReviewBranchCreateGuidance) || !strings.Contains(gotCreate, "Design docs: v0.6.0.md.") {
+		t.Fatalf("review/ branch_create guidance mismatch: %q", gotCreate)
+	}
+	if strings.Contains(gotCreate, ReviewBranchSwitchGuidance) {
+		t.Fatalf("review/ branch_create unexpectedly contained switch guidance: %q", gotCreate)
+	}
+
+	gotSwitch := BuildBranchGuidanceForAction("review/v0.6.0-close", ActionBranchSwitch, repo)
+	if !strings.Contains(gotSwitch, ReviewBranchSwitchGuidance) || !strings.Contains(gotSwitch, "Design docs: v0.6.0.md.") {
+		t.Fatalf("review/ switch guidance mismatch: %q", gotSwitch)
+	}
+	if strings.Contains(gotSwitch, ReviewBranchCreateGuidance) {
+		t.Fatalf("review/ switch unexpectedly contained create guidance: %q", gotSwitch)
+	}
+
+	if gotUnknown := BuildBranchGuidanceForAction("review/v0.6.0-close", BranchAction("merge"), repo); gotUnknown != "" {
+		t.Fatalf("expected empty guidance for unknown action, got %q", gotUnknown)
+	}
+}
+
+func TestBuildFullReviewGuidance(t *testing.T) {
+	if got := BuildFullReviewGuidance(PhaseReview); got != FullReviewGuidanceClosure {
+		t.Fatalf("BuildFullReviewGuidance(PhaseReview) = %q, want %q", got, FullReviewGuidanceClosure)
+	}
+	if got := BuildFullReviewGuidance(PhaseFeature); got != FullReviewGuidanceGeneral {
+		t.Fatalf("BuildFullReviewGuidance(PhaseFeature) = %q, want %q", got, FullReviewGuidanceGeneral)
+	}
+	if got := BuildFullReviewGuidance(PhaseUnknown); got != FullReviewGuidanceGeneral {
+		t.Fatalf("BuildFullReviewGuidance(PhaseUnknown) = %q, want %q", got, FullReviewGuidanceGeneral)
 	}
 }

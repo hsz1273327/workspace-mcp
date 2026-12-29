@@ -197,14 +197,21 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 	})
 }
 
-func archReviewGuidance(deps Dependencies, prep *subagent.PreparedReview) string {
-	//Why: Surface opt-in architecture-review soft guardrails only when explicitly
+func reviewModeGuidance(deps Dependencies, prep *subagent.PreparedReview) string {
+	//Why: Surface opt-in mode-specific soft guardrails only when explicitly
 	// enabled on the task manager (single source of truth shared with git_workflow)
-	// and only for mode="arch", keeping review findings isolated.
-	if deps.Tasks == nil || !deps.Tasks.WorkflowGuidanceEnabled() || prep == nil || prep.Mode != subagent.ReviewModeArch {
+	// and only for mode="arch" or mode="full", keeping review findings isolated.
+	if deps.Tasks == nil || !deps.Tasks.WorkflowGuidanceEnabled() || prep == nil {
 		return ""
 	}
-	return workflow.BuildArchReviewGuidance(prep.BranchPhase)
+	switch prep.Mode {
+	case subagent.ReviewModeArch:
+		return workflow.BuildArchReviewGuidance(prep.BranchPhase)
+	case subagent.ReviewModeFull:
+		return workflow.BuildFullReviewGuidance(prep.BranchPhase)
+	default:
+		return ""
+	}
 }
 
 func formatBackgroundReviewLabel(prepReview *subagent.PreparedReview, title string) string {
@@ -259,7 +266,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 		RepoRoot:             prepReview.RepoRoot,
 		WorkDir:              prepReview.ReviewWorkDir,
 		CommandLabel:         label,
-		WorkflowGuidance:     archReviewGuidance(deps, prepReview),
+		WorkflowGuidance:     reviewModeGuidance(deps, prepReview),
 		ReadOnly:             prepReview.Isolated,
 		AllowDuringRepoWrite: !prepReview.Isolated,
 		Timeout:              timeout,
@@ -335,7 +342,7 @@ func startSerialShardedReview(
 		RepoRoot:             base.RepoRoot,
 		WorkDir:              base.ReviewWorkDir,
 		CommandLabel:         label,
-		WorkflowGuidance:     archReviewGuidance(deps, base),
+		WorkflowGuidance:     reviewModeGuidance(deps, base),
 		ReadOnly:             base.Isolated,
 		AllowDuringRepoWrite: !base.Isolated,
 		//Why: Shard count is discovered asynchronously inside Run; clamp outer task
