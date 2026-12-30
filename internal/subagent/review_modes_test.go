@@ -660,3 +660,23 @@ func TestPrepareReviewArchBranchPhaseDetection(t *testing.T) {
 		t.Fatalf("detached HEAD must fail closed to PhaseUnknown, got BranchPhase=%q", prepDetached.BranchPhase)
 	}
 }
+
+func TestDefaultPromptsIncludePolicyGateBoundaryInvariants(t *testing.T) {
+	required := []string{
+		"checked object == executed object",
+		"--local",
+		"fail-open early `return nil`",
+		"paired allow + deny tests",
+	}
+	for name, prompt := range map[string]string{
+		"DefaultDiffReviewPrompt":     DefaultDiffReviewPrompt,
+		"DefaultFullReviewPrompt":     DefaultFullReviewPrompt,
+		"DefaultSecurityReviewPrompt": DefaultSecurityReviewPrompt,
+	} {
+		for _, want := range required {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("%s missing policy-gate invariant %q", name, want)
+			}
+		}
+	}
+}

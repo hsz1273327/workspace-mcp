@@ -161,8 +161,17 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 		defer releaseWrite()
 	}
 	if action == "tag_create" {
-		if _, err := m.evaluateGitReleasePolicy(ctx, repoRoot, resolvedDir, project, req.Ref, ""); err != nil {
+		validatedTarget, err := m.evaluateGitReleasePolicy(ctx, repoRoot, resolvedDir, project, req.Ref, "")
+		if err != nil {
 			return nil, err
+		}
+		if validatedTarget.PolicyEnabled() {
+			//Why: Pin `git tag` to the exact immutable commit OID verified by the release policy
+			// gate (replacing any mutable caller ref or implicit HEAD) so checked == executed.
+			args, err = pinGitTagCreateTarget(args, req.Ref, validatedTarget.CommitOID())
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
