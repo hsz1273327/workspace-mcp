@@ -307,4 +307,51 @@ func TestEvaluateGitCommitPolicyDesignDocBloatWarning(t *testing.T) {
 			t.Fatalf("expected warnings to be suppressed on failed commit, got %v", res.Warnings)
 		}
 	})
+
+	t.Run("handles deleted design doc and missing index paths under non-English locale", func(t *testing.T) {
+		_, repoDir := initDesignPolicyRepo(t)
+		presentContent := []byte("# Present\n")
+		mustWriteRepoFile(t, repoDir, "docs/design/present.md", presentContent)
+		mustStageGit(t, repoDir, "add", "docs/design/present.md")
+		mustStageGit(t, repoDir, "rm", "docs/design/retired.md")
+
+		localizedEnv := append(os.Environ(),
+			"LANG=zh_CN.UTF-8",
+			"LC_ALL=zh_CN.UTF-8",
+			"LC_MESSAGES=zh_CN.UTF-8",
+			"LANGUAGE=zh_CN:zh",
+		)
+
+		warnings, err := evaluateGitCommitPolicyWithWarnings(
+			context.Background(), repoDir, repoDir, "github.com/org/repo",
+			[]string{"commit", "-m", "retire doc under non-English locale"}, localizedEnv, basePolicy,
+		)
+		if err != nil {
+			t.Fatalf("expected deletion under localized env to succeed, got err=%v", err)
+		}
+		if len(warnings) != 0 {
+			t.Fatalf("expected no warnings, got %v", warnings)
+		}
+
+		src := &gitIndexDocSource{
+			ctx:         context.Background(),
+			repoRoot:    repoDir,
+			resolvedDir: repoDir,
+			cmdEnv:      localizedEnv,
+		}
+		if exists, err := src.Exists("docs/design/retired.md"); err != nil || exists {
+			t.Fatalf("Exists(deleted) = (%v, %v), want (false, nil)", exists, err)
+		}
+		if size, exists, err := src.Size("docs/design/retired.md"); err != nil || exists || size != 0 {
+			t.Fatalf("Size(deleted) = (%d, %v, %v), want (0, false, nil)", size, exists, err)
+		}
+		if size, exists, err := src.Size("docs/design/present.md"); err != nil || !exists || size != int64(len(presentContent)) {
+			t.Fatalf("Size(present) = (%d, %v, %v), want (%d, true, nil)", size, exists, err, len(presentContent))
+		}
+		for _, kv := range gitCLocaleEnv(localizedEnv) {
+			if kv == "LC_ALL=zh_CN.UTF-8" || kv == "LC_MESSAGES=zh_CN.UTF-8" || kv == "LANGUAGE=zh_CN:zh" {
+				t.Fatalf("gitCLocaleEnv retained localized entry %q", kv)
+			}
+		}
+	})
 }
