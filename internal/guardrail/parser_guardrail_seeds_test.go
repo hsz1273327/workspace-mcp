@@ -636,14 +636,20 @@ func parseJSONShadowCtor(json fakeParser, raw string) []string {
 `
 	assertViolations(t, "internal/sample/json_shadow_ctor.go", redShadowConstructor, emptyOpts, ruleUnannotatedHandRolled)
 
-	// Medium #2: no-space shell separators and quoted first token in Rule 1B.
-	redNoSpaceGit := `package sample
+	// Medium #2: no-space shell separators and quoted first token in Rule 1B (pinned independently).
+	redNoSpaceSep := `package sample
 func runNoSpace(sh func(string)) {
 	sh("cd /repo&&git cat-file --batch")
+}
+`
+	assertViolations(t, "internal/sample/git_nospace_sep.go", redNoSpaceSep, emptyOpts, ruleGitPlumbingCLI)
+
+	redQuotedFirst := `package sample
+func runQuoted(sh func(string)) {
 	sh("'ls-tree' -r HEAD")
 }
 `
-	assertViolations(t, "internal/sample/git_nospace.go", redNoSpaceGit, emptyOpts, ruleGitPlumbingCLI)
+	assertViolations(t, "internal/sample/git_quoted_first.go", redQuotedFirst, emptyOpts, ruleGitPlumbingCLI)
 
 	// Medium #3: real repo go-jose/v4/jwt subpackage with a manual primitive in the body.
 	greenGoJoseJWT := `package sample
@@ -697,7 +703,7 @@ func parseXMLElement(r *xml.Decoder, start *xml.StartElement, raw string) error 
 `
 	assertViolations(t, "internal/sample/xml_decode_elem.go", greenXMLDecodeElement, emptyOpts)
 
-	// Medium #6: bytes.IndexFunc / strings.IndexRune in an oversized scanner (Rule 2).
+	// Medium #6: bytes.IndexFunc, strings.IndexRune, strings.LastIndexFunc in Rule 2 & Rule 3.
 	var idxFuncSB strings.Builder
 	idxFuncSB.WriteString("package sample\nimport \"bytes\"\nfunc scanWithIndexFunc(b []byte) int {\n")
 	idxFuncSB.WriteString("\ti := bytes.IndexFunc(b, func(r rune) bool { return r == '\\n' })\n")
@@ -706,4 +712,81 @@ func parseXMLElement(r *xml.Decoder, start *xml.StartElement, raw string) error 
 	}
 	idxFuncSB.WriteString("\treturn i\n}\n")
 	assertViolations(t, "internal/sample/sm_indexfunc.go", idxFuncSB.String(), emptyOpts, ruleOversizedByteStateMachine)
+}
+
+func TestSeedsRev3605_TemplateVarChainsAndIndependentIndexSeeds(t *testing.T) {
+	emptyOpts := scanOptions{}
+
+	// Medium #1a: two-step html/template variable builder chain (`tmpl := template.New("t"); return tmpl.Funcs(nil).Parse(clean)`).
+	greenTmplVarBuilder := `package sample
+import (
+	"html/template"
+	"strings"
+)
+func parseHTMLTemplateVarBuilder(raw string) (*template.Template, error) {
+	clean := strings.TrimPrefix(raw, "\ufeff")
+	tmpl := template.New("t")
+	return tmpl.Funcs(nil).Parse(clean)
+}
+`
+	assertViolations(t, "internal/sample/html_var_builder.go", greenTmplVarBuilder, emptyOpts)
+
+	// Medium #1b: idiomatic `tmpl, err := tmpl.Parse(clean)` self-reassignment must stay green.
+	greenTmplSelfReassign := `package sample
+import (
+	"html/template"
+	"strings"
+)
+func parseHTMLTemplateSelfReassign(raw string) (*template.Template, error) {
+	clean := strings.TrimPrefix(raw, "\ufeff")
+	tmpl := template.New("t")
+	tmpl, err := tmpl.Parse(clean)
+	return tmpl, err
+}
+`
+	assertViolations(t, "internal/sample/html_self_reassign.go", greenTmplSelfReassign, emptyOpts)
+
+	// Medium #2a: independent Rule 2 seeds for strings.IndexRune and strings.LastIndexFunc.
+	var idxRuneSB strings.Builder
+	idxRuneSB.WriteString("package sample\nimport \"strings\"\nfunc scanWithIndexRune(s string) int {\n")
+	idxRuneSB.WriteString("\ti := strings.IndexRune(s, '\\n')\n")
+	for i := 0; i < 58; i++ {
+		fmt.Fprintf(&idxRuneSB, "\t_ = i + %d\n", i)
+	}
+	idxRuneSB.WriteString("\treturn i\n}\n")
+	assertViolations(t, "internal/sample/sm_indexrune.go", idxRuneSB.String(), emptyOpts, ruleOversizedByteStateMachine)
+
+	var lastIdxFuncSB strings.Builder
+	lastIdxFuncSB.WriteString("package sample\nimport \"strings\"\nfunc scanWithLastIndexFunc(s string) int {\n")
+	lastIdxFuncSB.WriteString("\ti := strings.LastIndexFunc(s, func(r rune) bool { return r == ':' })\n")
+	for i := 0; i < 58; i++ {
+		fmt.Fprintf(&lastIdxFuncSB, "\t_ = i + %d\n", i)
+	}
+	lastIdxFuncSB.WriteString("\treturn i\n}\n")
+	assertViolations(t, "internal/sample/sm_lastindexfunc.go", lastIdxFuncSB.String(), emptyOpts, ruleOversizedByteStateMachine)
+
+	// Medium #2b: independent Rule 3 seeds for IndexFunc, LastIndexFunc, and IndexRune.
+	redRule3IndexFunc := `package sample
+import "bytes"
+func parseJSONWithIndexFunc(b []byte) int {
+	return bytes.IndexFunc(b, func(r rune) bool { return r == ':' })
+}
+`
+	assertViolations(t, "internal/sample/r3_indexfunc.go", redRule3IndexFunc, emptyOpts, ruleUnannotatedHandRolled)
+
+	redRule3LastIndexFunc := `package sample
+import "strings"
+func parseJSONWithLastIndexFunc(s string) int {
+	return strings.LastIndexFunc(s, func(r rune) bool { return r == '}' })
+}
+`
+	assertViolations(t, "internal/sample/r3_lastindexfunc.go", redRule3LastIndexFunc, emptyOpts, ruleUnannotatedHandRolled)
+
+	redRule3IndexRune := `package sample
+import "strings"
+func parseJSONWithIndexRune(s string) int {
+	return strings.IndexRune(s, ':')
+}
+`
+	assertViolations(t, "internal/sample/r3_indexrune.go", redRule3IndexRune, emptyOpts, ruleUnannotatedHandRolled)
 }

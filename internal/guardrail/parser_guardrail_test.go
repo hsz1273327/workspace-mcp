@@ -1009,7 +1009,7 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 				} else if len(stmt.Rhs) == 1 {
 					rhs = stmt.Rhs[0]
 				}
-				if i == 0 && rhs != nil && isVettedConstructorCall(rhs) {
+				if i == 0 && rhs != nil && (isVettedConstructorCall(rhs) || isVettedMethodChainOn(rhs, vettedIdents, taintedIdents, spec)) {
 					vettedIdents[id.Name] = true
 				} else {
 					taintedIdents[id.Name] = true
@@ -1070,19 +1070,57 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 			found = true
 			return false
 		}
-		// 2. Chained vetted constructor + parse method: csv.NewReader(...).Read(), goldmark.DefaultParser().Parse(...)
-		if isVettedConstructorCall(sel.X) && containsString(spec.parseMethods, sel.Sel.Name) {
-			found = true
-			return false
-		}
-		// 3. Parse method on an untainted vetted receiver variable/parameter: dec.Decode(...), value.Decode(...)
-		if id, ok := sel.X.(*ast.Ident); ok && vettedIdents[id.Name] && containsString(spec.parseMethods, sel.Sel.Name) {
+		// 2. Parse method on a vetted constructor chain or untainted vetted receiver variable/builder chain:
+		//    csv.NewReader(...).Read(), template.New("t").Funcs(...).Parse(...), tmpl.Funcs(...).Parse(...), dec.Decode(...)
+		if isVettedReceiverExpr(sel.X, isVettedConstructorCall, vettedIdents, spec) && containsString(spec.parseMethods, sel.Sel.Name) {
 			found = true
 			return false
 		}
 		return true
 	})
 	return found
+}
+
+func isVettedReceiverExpr(expr ast.Expr, isCtor func(ast.Expr) bool, vettedIdents map[string]bool, spec formatSpec) bool {
+	if id, ok := expr.(*ast.Ident); ok {
+		return vettedIdents[id.Name]
+	}
+	if isCtor(expr) {
+		return true
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	if len(spec.builderMethods) > 0 && containsString(spec.builderMethods, sel.Sel.Name) {
+		return isVettedReceiverExpr(sel.X, isCtor, vettedIdents, spec)
+	}
+	return false
+}
+
+// isVettedMethodChainOn reports whether expr is a builder or parse method chain
+// rooted at an already-vetted identifier (e.g. `tmpl = tmpl.Funcs(...)` or
+// `tmpl, err := tmpl.Parse(...)`), so idiomatic self-reassignment does not taint tmpl.
+func isVettedMethodChainOn(expr ast.Expr, vettedIdents, taintedIdents map[string]bool, spec formatSpec) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	if !containsString(spec.builderMethods, sel.Sel.Name) && !containsString(spec.parseMethods, sel.Sel.Name) {
+		return false
+	}
+	if id, ok := sel.X.(*ast.Ident); ok {
+		return vettedIdents[id.Name] && !taintedIdents[id.Name]
+	}
+	return isVettedMethodChainOn(sel.X, vettedIdents, taintedIdents, spec)
 }
 
 func collectNodeComments(doc *ast.CommentGroup, cmap ast.CommentMap, nodes ...ast.Node) []*ast.CommentGroup {
