@@ -3,11 +3,15 @@ package task
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -73,14 +77,14 @@ func isExemptNonGitCall(call *ast.CallExpr) bool {
 // right after `"config"` at `idx` (allowing only zero-arg prefix flags such as
 // `--no-includes` beforehand, never after positional operands or value-taking options),
 // and does not contain conflicting `--global`/`--system` flags in the same list.
-func hasImmediateSiblingScopeFlag(exprs []ast.Expr, idx int, consts map[string]string) bool {
+func hasImmediateSiblingScopeFlag(exprs []ast.Expr, idx int, info *types.Info) bool {
 	for i := idx + 1; i < len(exprs); i++ {
-		if s, ok := evalConstString(exprs[i], consts); ok && isConflictingConfigScopeFlag(s) {
+		if s, ok := evalConstString(exprs[i], info); ok && isConflictingConfigScopeFlag(s) {
 			return false
 		}
 	}
 	for i := idx + 1; i < len(exprs); i++ {
-		s, ok := evalConstString(exprs[i], consts)
+		s, ok := evalConstString(exprs[i], info)
 		if !ok {
 			return false
 		}
@@ -95,43 +99,12 @@ func hasImmediateSiblingScopeFlag(exprs []ast.Expr, idx int, consts map[string]s
 	return false
 }
 
-func collectStringConsts(file *ast.File) map[string]string {
-	consts := make(map[string]string)
-	var specs []*ast.ValueSpec
-	ast.Inspect(file, func(n ast.Node) bool {
-		gen, ok := n.(*ast.GenDecl)
-		if !ok || gen.Tok != token.CONST {
-			return true
-		}
-		for _, s := range gen.Specs {
-			if vs, ok := s.(*ast.ValueSpec); ok {
-				specs = append(specs, vs)
-			}
-		}
-		return true
-	})
-	// Resolve chained string const declarations (e.g. `const a = "con"; const b = "fig"; const c = a + b`) to a fixpoint.
-	for changed := true; changed; {
-		changed = false
-		for _, vs := range specs {
-			for i, name := range vs.Names {
-				if name.Name == "_" || i >= len(vs.Values) {
-					continue
-				}
-				if _, exists := consts[name.Name]; exists {
-					continue
-				}
-				if val, ok := evalConstString(vs.Values[i], consts); ok {
-					consts[name.Name] = val
-					changed = true
-				}
-			}
+func evalConstString(expr ast.Expr, info *types.Info) (string, bool) {
+	if info != nil {
+		if tv, ok := info.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+			return constant.StringVal(tv.Value), true
 		}
 	}
-	return consts
-}
-
-func evalConstString(expr ast.Expr, consts map[string]string) (string, bool) {
 	switch x := expr.(type) {
 	case *ast.BasicLit:
 		if x.Kind != token.STRING {
@@ -139,20 +112,14 @@ func evalConstString(expr ast.Expr, consts map[string]string) (string, bool) {
 		}
 		v, err := strconv.Unquote(x.Value)
 		return v, err == nil
-	case *ast.Ident:
-		if consts != nil {
-			v, ok := consts[x.Name]
-			return v, ok
-		}
-		return "", false
 	case *ast.ParenExpr:
-		return evalConstString(x.X, consts)
+		return evalConstString(x.X, info)
 	case *ast.BinaryExpr:
 		if x.Op != token.ADD {
 			return "", false
 		}
-		l, lok := evalConstString(x.X, consts)
-		r, rok := evalConstString(x.Y, consts)
+		l, lok := evalConstString(x.X, info)
+		r, rok := evalConstString(x.Y, info)
 		if !lok || !rok {
 			return "", false
 		}
@@ -162,128 +129,157 @@ func evalConstString(expr ast.Expr, consts map[string]string) (string, bool) {
 	}
 }
 
-// scanBareGitConfigReadSource enforces a zero-dataflow, fail-closed syntactic invariant:
-// any constant `"config"` expression anywhere in a production file (package-level or
-// inside any function, branch, loop, closure, switch, or channel send, including folded
-// `const` identifiers and string concatenations) is rejected unless it is a direct arg
-// of `filepath.Join`/`path.Join`/`flag.String*`, has an immediate option-prefix sibling
-// `--local`/`--file`/`-f` after `"config"` in the SAME CallExpr or CompositeLit (with no
-// conflicting `--global`/`--system`), or its enclosing `file:funcName` is in the
-// live-checked allowlist.
 func scanBareGitConfigReadSource(relFile string, src any, allowlist map[string]string) ([]localGitConfigViolation, map[string]bool, error) {
+	return scanBareGitConfigReadPackage(map[string]any{relFile: src}, allowlist)
+}
+
+// scanBareGitConfigReadPackage enforces a zero-dataflow, fail-closed syntactic invariant
+// across all files of a Go package using stdlib `go/types` + `go/constant` for exact
+// lexical-scope, shadowed, out-of-order, chained, and cross-file string constant folding:
+// any constant `"config"` expression anywhere in a production file is rejected unless it
+// is a direct arg of `filepath.Join`/`path.Join`/`flag.String*`, has an immediate
+// option-prefix sibling `--local`/`--file`/`-f` after `"config"` in the SAME CallExpr or
+// CompositeLit (with no conflicting `--global`/`--system`), or its enclosing `file:funcName`
+// is in the live-checked allowlist.
+func scanBareGitConfigReadPackage(sources map[string]any, allowlist map[string]string) ([]localGitConfigViolation, map[string]bool, error) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, relFile, src, parser.ParseComments)
-	if err != nil {
-		return nil, nil, err
+	relFiles := make([]string, 0, len(sources))
+	for rel := range sources {
+		relFiles = append(relFiles, rel)
 	}
-	consts := collectStringConsts(file)
-	slashFile := filepath.ToSlash(relFile)
+	sort.Strings(relFiles)
+
+	parsedFiles := make([]*ast.File, 0, len(relFiles))
+	pkgName := "pkg"
+	for _, rel := range relFiles {
+		f, err := parser.ParseFile(fset, rel, sources[rel], parser.ParseComments)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse %s: %w", rel, err)
+		}
+		if f.Name != nil && f.Name.Name != "" {
+			pkgName = f.Name.Name
+		}
+		parsedFiles = append(parsedFiles, f)
+	}
+
+	//Why: Use stdlib go/types + go/constant for exact Go lexical-scope, shadowed,
+	// out-of-order, chained, and cross-file const folding instead of hand-rolling scope rules.
+	// Ignore unresolved third-party/sibling import errors so single-package scans still fold
+	// all package and local string constants.
+	info := &types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue),
+	}
+	conf := types.Config{
+		Importer: importer.Default(),
+		Error:    func(error) {},
+	}
+	_, _ = conf.Check(pkgName, fset, parsedFiles, info)
+
 	matchedAllow := make(map[string]bool)
 	var violations []localGitConfigViolation
 
-	record := func(pos token.Pos, funcName string) {
-		key := slashFile + ":" + funcName
-		if allowlist != nil {
-			if _, ok := allowlist[key]; ok {
-				matchedAllow[key] = true
+	for idx, file := range parsedFiles {
+		slashFile := filepath.ToSlash(relFiles[idx])
+		record := func(pos token.Pos, funcName string) {
+			key := slashFile + ":" + funcName
+			if allowlist != nil {
+				if _, ok := allowlist[key]; ok {
+					matchedAllow[key] = true
+					return
+				}
+			}
+			violations = append(violations, localGitConfigViolation{
+				File:     slashFile,
+				Line:     fset.Position(pos).Line,
+				FuncName: funcName,
+				Reason:   "unscoped `\"config\"` literal",
+			})
+		}
+
+		validated := make(map[ast.Node]bool)
+
+		var walk func(n ast.Node, funcName string)
+		walk = func(n ast.Node, funcName string) {
+			if n == nil {
 				return
 			}
-		}
-		violations = append(violations, localGitConfigViolation{
-			File:     slashFile,
-			Line:     fset.Position(pos).Line,
-			FuncName: funcName,
-			Reason:   "unscoped `\"config\"` literal",
-		})
-	}
-
-	// Track which `"config"` AST nodes are already validated by an enclosing CallExpr or
-	// CompositeLit so we never double-report or miss standalone literals.
-	validated := make(map[ast.Node]bool)
-
-	var walk func(n ast.Node, funcName string)
-	walk = func(n ast.Node, funcName string) {
-		if n == nil {
-			return
-		}
-		switch node := n.(type) {
-		case *ast.ImportSpec:
-			return
-		case *ast.Field:
-			// Skip struct tags (`json:"config"`) while still inspecting field types.
-			walk(node.Type, funcName)
-			return
-		case *ast.FuncDecl:
-			name := "<func>"
-			if node.Name != nil {
-				name = node.Name.Name
-			}
-			if node.Body != nil {
-				walk(node.Body, name)
-			}
-			return
-		case *ast.CallExpr:
-			if isExemptNonGitCall(node) {
-				for _, arg := range node.Args {
-					if s, ok := evalConstString(arg, consts); ok && s == "config" {
+			switch node := n.(type) {
+			case *ast.ImportSpec:
+				return
+			case *ast.Field:
+				walk(node.Type, funcName)
+				return
+			case *ast.FuncDecl:
+				name := "<func>"
+				if node.Name != nil {
+					name = node.Name.Name
+				}
+				if node.Body != nil {
+					walk(node.Body, name)
+				}
+				return
+			case *ast.CallExpr:
+				if isExemptNonGitCall(node) {
+					for _, arg := range node.Args {
+						if s, ok := evalConstString(arg, info); ok && s == "config" {
+							validated[arg] = true
+						}
+					}
+					break
+				}
+				for i, arg := range node.Args {
+					if s, ok := evalConstString(arg, info); ok && s == "config" {
 						validated[arg] = true
+						if !hasImmediateSiblingScopeFlag(node.Args, i, info) {
+							record(arg.Pos(), funcName)
+						}
 					}
 				}
-				break
-			}
-			for i, arg := range node.Args {
-				if s, ok := evalConstString(arg, consts); ok && s == "config" {
-					validated[arg] = true
-					if !hasImmediateSiblingScopeFlag(node.Args, i, consts) {
-						record(arg.Pos(), funcName)
+			case *ast.CompositeLit:
+				for i, elt := range node.Elts {
+					if s, ok := evalConstString(elt, info); ok && s == "config" {
+						validated[elt] = true
+						if !hasImmediateSiblingScopeFlag(node.Elts, i, info) {
+							record(elt.Pos(), funcName)
+						}
 					}
 				}
-			}
-		case *ast.CompositeLit:
-			for i, elt := range node.Elts {
-				if s, ok := evalConstString(elt, consts); ok && s == "config" {
-					validated[elt] = true
-					if !hasImmediateSiblingScopeFlag(node.Elts, i, consts) {
-						record(elt.Pos(), funcName)
-					}
+			case *ast.BinaryExpr:
+				if validated[node] {
+					return
+				}
+				if s, ok := evalConstString(node, info); ok && s == "config" {
+					record(node.Pos(), funcName)
+					return
+				}
+			case *ast.BasicLit:
+				if validated[node] {
+					return
+				}
+				if s, ok := evalConstString(node, info); ok && s == "config" {
+					record(node.Pos(), funcName)
+					return
 				}
 			}
-		case *ast.BinaryExpr:
-			if validated[node] {
-				return
-			}
-			if s, ok := evalConstString(node, consts); ok && s == "config" {
-				record(node.Pos(), funcName)
-				return
-			}
-		case *ast.BasicLit:
-			if validated[node] {
-				return
-			}
-			if s, ok := evalConstString(node, consts); ok && s == "config" {
-				record(node.Pos(), funcName)
-				return
-			}
+
+			ast.Inspect(n, func(child ast.Node) bool {
+				if child == nil || child == n {
+					return true
+				}
+				walk(child, funcName)
+				return false
+			})
 		}
 
-		ast.Inspect(n, func(child ast.Node) bool {
-			if child == nil || child == n {
-				return true
-			}
-			walk(child, funcName)
-			return false
-		})
+		walk(file, "<package>")
 	}
-
-	walk(file, "<package>")
 	return violations, matchedAllow, nil
 }
 
 func TestPolicyGuardrail_LocalGitConfigAST_RepoScan(t *testing.T) {
 	repoRoot := filepath.Clean(filepath.Join("..", ".."))
 	roots := []string{"cmd", "internal"}
-	var all []localGitConfigViolation
-	matchedAllow := make(map[string]bool)
+	pkgSources := make(map[string]map[string]any)
 
 	for _, sub := range roots {
 		base := filepath.Join(repoRoot, sub)
@@ -312,18 +308,34 @@ func TestPolicyGuardrail_LocalGitConfigAST_RepoScan(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			vs, matched, err := scanBareGitConfigReadSource(rel, raw, reviewedGitConfigAllowlist)
-			if err != nil {
-				return fmt.Errorf("parse %s: %w", rel, err)
+			dir := filepath.ToSlash(filepath.Dir(rel))
+			if pkgSources[dir] == nil {
+				pkgSources[dir] = make(map[string]any)
 			}
-			all = append(all, vs...)
-			for k := range matched {
-				matchedAllow[k] = true
-			}
+			pkgSources[dir][filepath.ToSlash(rel)] = raw
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("walk %s: %v", sub, err)
+		}
+	}
+
+	dirs := make([]string, 0, len(pkgSources))
+	for d := range pkgSources {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+
+	var all []localGitConfigViolation
+	matchedAllow := make(map[string]bool)
+	for _, dir := range dirs {
+		vs, matched, err := scanBareGitConfigReadPackage(pkgSources[dir], reviewedGitConfigAllowlist)
+		if err != nil {
+			t.Fatalf("scan package %s: %v", dir, err)
+		}
+		all = append(all, vs...)
+		for k := range matched {
+			matchedAllow[k] = true
 		}
 	}
 	if len(all) > 0 {
@@ -342,8 +354,9 @@ func TestPolicyGuardrail_LocalGitConfigAST_RepoScan(t *testing.T) {
 
 func TestPolicyGuardrail_LocalGitConfigAST_RedToGreen(t *testing.T) {
 	redCases := []struct {
-		name string
-		src  string
+		name          string
+		src           string
+		minViolations int
 	}{
 		{
 			name: "bare exec.Command git config --get",
@@ -502,12 +515,35 @@ const cfgCmd = "con" + "fig"
 `,
 		},
 		{
-			name: "split const identifier concatenation",
+			name: "out-of-order const folding (c declared before a and b)",
+			src: `package sample
+const c = a + b
+const a = "con"
+const b = "fig"
+`,
+		},
+		{
+			name: "chained out-of-order const used in exec.Command",
 			src: `package sample
 import "os/exec"
+const d = c
+const c = a + b
 const a = "con"
 const b = "fig"
 func bad() {
+	_ = exec.Command("git", d, "--get", "remote.origin.url")
+}
+`,
+			minViolations: 2,
+		},
+		{
+			name: "local const shadowing earlier package-level const",
+			src: `package sample
+import "os/exec"
+const a = "x"
+func bad() {
+	const a = "con"
+	const b = "fig"
 	_ = exec.Command("git", a+b, "--get", "remote.origin.url")
 }
 `,
@@ -519,14 +555,40 @@ func bad() {
 			if err != nil {
 				t.Fatalf("parse failed: %v", err)
 			}
-			if len(vs) != 1 {
-				t.Fatalf("expected exactly 1 violation for %s, got %d (%v)", tc.name, len(vs), vs)
+			wantMin := tc.minViolations
+			if wantMin == 0 {
+				if len(vs) != 1 {
+					t.Fatalf("expected exactly 1 violation for %s, got %d (%v)", tc.name, len(vs), vs)
+				}
+			} else if len(vs) < wantMin {
+				t.Fatalf("expected at least %d violations for %s, got %d (%v)", wantMin, tc.name, len(vs), vs)
 			}
 			if !strings.Contains(vs[0].String(), "--local") || !strings.Contains(vs[0].String(), "security.ExtractRepoRemoteURLs") {
 				t.Fatalf("expected self-healing remediation message, got: %s", vs[0].String())
 			}
 		})
 	}
+
+	t.Run("red/cross-file package const folding", func(t *testing.T) {
+		vs, _, err := scanBareGitConfigReadPackage(map[string]any{
+			"internal/sample/part1.go": `package sample
+const partA = "con"
+`,
+			"internal/sample/part2.go": `package sample
+import "os/exec"
+const partB = "fig"
+func bad() {
+	_ = exec.Command("git", partA+partB, "--get", "remote.origin.url")
+}
+`,
+		}, nil)
+		if err != nil {
+			t.Fatalf("scan failed: %v", err)
+		}
+		if len(vs) != 1 {
+			t.Fatalf("expected exactly 1 cross-file violation, got %d (%v)", len(vs), vs)
+		}
+	})
 
 	greenCases := []struct {
 		name      string
