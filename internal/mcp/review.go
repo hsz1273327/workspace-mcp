@@ -200,18 +200,25 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 func reviewModeGuidance(deps Dependencies, prep *subagent.PreparedReview) string {
 	//Why: Surface opt-in mode-specific soft guardrails only when explicitly
 	// enabled on the task manager (single source of truth shared with git_workflow)
-	// and only for mode="arch" or mode="full", keeping review findings isolated.
+	// while keeping review findings isolated from workflow_guidance.
 	if deps.Tasks == nil || !deps.Tasks.WorkflowGuidanceEnabled() || prep == nil {
 		return ""
 	}
+	var parts []string
 	switch prep.Mode {
 	case subagent.ReviewModeArch:
-		return workflow.BuildArchReviewGuidance(prep.BranchPhase)
+		parts = append(parts, workflow.BuildArchReviewGuidance(prep.BranchPhase))
 	case subagent.ReviewModeFull:
-		return workflow.BuildFullReviewGuidance(prep.BranchPhase)
-	default:
-		return ""
+		parts = append(parts, workflow.BuildFullReviewGuidance(prep.BranchPhase))
 	}
+	//Why: Count only diff and full review modes per (project, branch) so
+	// security/arch checks do not skew the periodic lesson-summary cadence.
+	if prep.Mode == subagent.ReviewModeDiff || prep.Mode == subagent.ReviewModeFull {
+		if _, remind := deps.Tasks.RecordReviewRound(prep.Project, prep.BranchName); remind {
+			parts = append(parts, workflow.ReviewLessonReminderGuidance)
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 func formatBackgroundReviewLabel(prepReview *subagent.PreparedReview, title string) string {
@@ -266,7 +273,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 		RepoRoot:             prepReview.RepoRoot,
 		WorkDir:              prepReview.ReviewWorkDir,
 		CommandLabel:         label,
-		WorkflowGuidance:     reviewModeGuidance(deps, prepReview),
+		WorkflowGuidanceFn:   func() string { return reviewModeGuidance(deps, prepReview) },
 		ReadOnly:             prepReview.Isolated,
 		AllowDuringRepoWrite: !prepReview.Isolated,
 		Timeout:              timeout,
@@ -342,7 +349,7 @@ func startSerialShardedReview(
 		RepoRoot:             base.RepoRoot,
 		WorkDir:              base.ReviewWorkDir,
 		CommandLabel:         label,
-		WorkflowGuidance:     reviewModeGuidance(deps, base),
+		WorkflowGuidanceFn:   func() string { return reviewModeGuidance(deps, base) },
 		ReadOnly:             base.Isolated,
 		AllowDuringRepoWrite: !base.Isolated,
 		//Why: Shard count is discovered asynchronously inside Run; clamp outer task

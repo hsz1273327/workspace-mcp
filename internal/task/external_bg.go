@@ -44,6 +44,10 @@ type ExternalBGOptions struct {
 	WorkDir                   string
 	CommandLabel              string
 	WorkflowGuidance          string
+	//Why: Lazy guidance callback evaluated only after admission, Prepare, cmd.Start,
+	// and commitBG all succeed so side-effecting guidance (like review round counters)
+	// never mutates state on failed starts.
+	WorkflowGuidanceFn        func() string
 	RuntimeMode               runtime.Mode
 	Timeout                   time.Duration
 	AllowDuringScopedDispatch bool
@@ -216,7 +220,8 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 		RepoRoot:         repoRoot,
 		WorkDir:          opts.WorkDir,
 		CommandLabel:     opts.CommandLabel,
-		WorkflowGuidance: opts.WorkflowGuidance,
+		WorkflowGuidance:   opts.WorkflowGuidance,
+		WorkflowGuidanceFn: opts.WorkflowGuidanceFn,
 		ReadOnly:         opts.ReadOnly,
 		Timeout:          opts.Timeout,
 		ExtraCheckLocked: func() error {

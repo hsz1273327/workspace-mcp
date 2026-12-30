@@ -164,6 +164,9 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 	if err != nil {
 		return nil, err
 	}
+	if res.ExitCode == 0 && action == "branch_delete" {
+		m.ResetReviewRoundCounter(project, req.Branch)
+	}
 	var guidance string
 	//Why: Only emit opt-in workflow_guidance after a successful branch switch/create so failed Git commands stay noise-free.
 	if m.limits.WorkflowGuidanceEnabled && res.ExitCode == 0 && (action == "switch" || action == "branch_create") {

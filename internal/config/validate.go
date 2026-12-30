@@ -385,6 +385,9 @@ func validateExecutionConfig(exec ExecutionConfig, srv ServerConfig) error {
 	if err := validateControlCLIConfig(exec.ControlCLI); err != nil {
 		return err
 	}
+	if exec.WorkflowGuidance.ReviewLessonReminderInterval < 0 {
+		return errors.New("execution.workflow_guidance.review_lesson_reminder_interval cannot be negative")
+	}
 	sandboxMode := strings.ToLower(strings.TrimSpace(exec.Sandbox.Mode))
 	switch sandboxMode {
 	case "", "landlock", "auto", "off":

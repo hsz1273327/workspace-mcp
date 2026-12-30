@@ -536,3 +536,33 @@ func TestBuildFullReviewGuidance(t *testing.T) {
 		t.Fatalf("BuildFullReviewGuidance(PhaseUnknown) = %q, want %q", got, FullReviewGuidanceGeneral)
 	}
 }
+
+func TestNormalizeBranchRef(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"feature/v0.6.0-demo", "feature/v0.6.0-demo"},
+		{"refs/heads/feature/v0.6.0-demo", "feature/v0.6.0-demo"},
+		{"origin/feature/v0.6.0-demo", "feature/v0.6.0-demo"},
+		{"refs/remotes/origin/feature/v0.6.0-demo", "feature/v0.6.0-demo"},
+		{"master", "master"},
+		{"", ""},
+		{"HEAD", ""},
+		{"head", ""},
+		{"refs/tags/v0.6.0", ""},
+		{"refs/pull/123/head", ""},
+		{"828269d", ""},
+		{"0123456789abcdef0123456789abcdef01234567", ""},
+		{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", ""},
+		{"feature/a~1", ""},
+		{"feature/a^2", ""},
+		{"master..feature/a", ""},
+		{"feature/a@{1}", ""},
+	}
+	for _, tc := range cases {
+		if got := NormalizeBranchRef(tc.in); got != tc.want {
+			t.Errorf("NormalizeBranchRef(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

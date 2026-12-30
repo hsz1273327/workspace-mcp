@@ -1616,3 +1616,145 @@ func TestReviewCodeArchWorkflowGuidanceOptInAndIsolation(t *testing.T) {
 		t.Fatalf("expected diff mode to omit workflow_guidance, payload=%+v task=%q", payloadDiff, taskDiff.WorkflowGuidance)
 	}
 }
+
+func TestReviewCodeLessonReminderCadence(t *testing.T) {
+	deps, wsRoot := setupReviewTestDeps(t, false)
+	repoRoot := filepath.Join(wsRoot, "github.com", "acme", "demo")
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("checkout", "-b", "design/docs-only")
+	if err := os.WriteFile(filepath.Join(repoRoot, "README.md"), []byte("# Demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "docs: add readme")
+	runGit("checkout", "master")
+
+	guard, err := security.NewPathGuard(wsRoot, deps.Config.Workspace.AllowedProjects)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 32768, []string{"TOKEN", "SECRET", "KEY"})
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	mgr := task.NewManager(guard, router, outProc, task.Limits{
+		DefaultSyncTimeout:           10 * time.Second,
+		MaxSyncTimeout:               30 * time.Second,
+		MaxBGTasks:                   4,
+		MaxRetainedBGTasks:           20,
+		DefaultBGTimeout:             30 * time.Second,
+		MaxBGTimeout:                 time.Minute,
+		WorkflowGuidanceEnabled:      true,
+		ReviewLessonReminderInterval: 4,
+	})
+	t.Cleanup(mgr.Shutdown)
+	deps.Tasks = mgr
+
+	srv, err := mustNewTestServer(t, deps)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t1, t2 := sdkmcp.NewInMemoryTransports()
+	ctx := context.Background()
+	srvSess, err := srv.Connect(ctx, t1, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-lesson-reminder", Version: "1.0"}, nil)
+	cliSess, err := cli.Connect(ctx, t2, nil)
+	if err != nil {
+		_ = srvSess.Close()
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() {
+		_ = cliSess.Close()
+		_ = srvSess.Close()
+	}()
+
+	callReview := func(args map[string]any) (map[string]any, task.BGTaskInfo, string) {
+		t.Helper()
+		res, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name:      security.ToolReviewCode,
+			Arguments: args,
+		})
+		if err != nil {
+			t.Fatalf("CallTool(review_code): %v", err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(res.Content[0].(*sdkmcp.TextContent).Text), &payload); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		taskID, _ := payload["task_id"].(string)
+		waitRes, err := deps.Tasks.WaitBG(ctx, taskID, 0, 16384, 15*time.Second)
+		if err != nil || waitRes.Task.Status != task.BGStatusCompleted {
+			t.Fatalf("WaitBG(%s) failed: err=%v status=%q", taskID, err, waitRes.Task.Status)
+		}
+		return payload, waitRes.Task, waitRes.Output
+	}
+
+	// Non-counting modes (arch, security) never advance the diff/full counter.
+	for _, mode := range []string{"arch", "security"} {
+		_, info, _ := callReview(map[string]any{
+			"project":  "github.com/acme/demo",
+			"mode":     mode,
+			"base_ref": "master",
+			"head_ref": "feature/review-me",
+		})
+		if strings.Contains(info.WorkflowGuidance, workflow.ReviewLessonReminderGuidance) {
+			t.Fatalf("mode=%s must not emit lesson reminder: %q", mode, info.WorkflowGuidance)
+		}
+	}
+
+	// Rounds 1-3 (diff, including serial_modules=true counted as 1) omit reminder.
+	for round := 1; round <= 3; round++ {
+		args := map[string]any{
+			"project":  "github.com/acme/demo",
+			"mode":     "diff",
+			"base_ref": "master",
+			"head_ref": "feature/review-me",
+		}
+		if round == 2 {
+			args["serial_modules"] = true
+		}
+		payload, info, _ := callReview(args)
+		if _, exists := payload["workflow_guidance"]; exists || info.WorkflowGuidance != "" {
+			t.Fatalf("round %d should omit workflow_guidance, payload=%+v task=%q", round, payload, info.WorkflowGuidance)
+		}
+	}
+
+	// Round 4 (full mode) combines FullReviewGuidanceGeneral + ReviewLessonReminderGuidance.
+	payload4, info4, out4 := callReview(map[string]any{
+		"project":  "github.com/acme/demo",
+		"mode":     "full",
+		"head_ref": "feature/review-me",
+	})
+	want4 := workflow.FullReviewGuidanceGeneral + " " + workflow.ReviewLessonReminderGuidance
+	if payload4["workflow_guidance"] != want4 || info4.WorkflowGuidance != want4 {
+		t.Fatalf("round 4 full guidance mismatch: payload=%q task=%q want=%q", payload4["workflow_guidance"], info4.WorkflowGuidance, want4)
+	}
+	if strings.Contains(out4, workflow.ReviewLessonReminderGuidance) {
+		t.Fatalf("lesson reminder must not pollute review Output:\n%s", out4)
+	}
+
+	// Separate branch (design/docs-only) starts at round 1, no reminder.
+	payloadOther, infoOther, _ := callReview(map[string]any{
+		"project":  "github.com/acme/demo",
+		"mode":     "diff",
+		"base_ref": "master",
+		"head_ref": "design/docs-only",
+	})
+	if _, exists := payloadOther["workflow_guidance"]; exists || infoOther.WorkflowGuidance != "" {
+		t.Fatalf("other branch round 1 should omit guidance, payload=%+v task=%q", payloadOther, infoOther.WorkflowGuidance)
+	}
+}

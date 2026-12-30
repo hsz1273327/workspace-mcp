@@ -50,6 +50,9 @@ type Limits struct {
 	TaskLogRetention        time.Duration
 	ControlCLI              ControlCLIPolicy
 	WorkflowGuidanceEnabled bool
+	//Why: 0 explicitly disables the periodic diff/full review lesson reminder
+	// while config.Default() supplies the default interval (4).
+	ReviewLessonReminderInterval int
 	Sandbox                 security.SandboxConfig
 	Notifications           NotificationPolicy
 }
@@ -168,6 +171,7 @@ type Manager struct {
 	activeSyncGitWrite     map[string]int
 	activeRepoRead         map[string]int
 	verifiedEvidence       map[string]verifiedEvidenceEntry
+	reviewLessonCounters   map[string]reviewLessonCounterEntry
 	pendingBG              int
 	pendingBGRoots         map[string]int
 	pendingReadOnlyBGRoots map[string]int
@@ -280,6 +284,7 @@ func NewManager(guard *security.PathGuard, router *runtime.Router, output *secur
 		activeSyncGitWrite:     make(map[string]int),
 		activeRepoRead:         make(map[string]int),
 		verifiedEvidence:       make(map[string]verifiedEvidenceEntry),
+		reviewLessonCounters:   make(map[string]reviewLessonCounterEntry),
 		pendingBGRoots:         make(map[string]int),
 		pendingReadOnlyBGRoots: make(map[string]int),
 		pendingBGTaskRoots:     make(map[string]string),

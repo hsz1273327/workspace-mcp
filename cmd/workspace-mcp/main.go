@@ -232,7 +232,8 @@ func newTaskManager(cfg *config.Config, guard *security.PathGuard, router *runti
 				TemplateDir:             cfg.Execution.ControlCLI.ForgeWorkflow.TemplateDir,
 			},
 		},
-		WorkflowGuidanceEnabled: cfg.Execution.WorkflowGuidance.Enabled,
+		WorkflowGuidanceEnabled:      cfg.Execution.WorkflowGuidance.Enabled,
+		ReviewLessonReminderInterval: cfg.Execution.WorkflowGuidance.ReviewLessonReminderInterval,
 		Sandbox: security.SandboxConfig{
 			Mode:            sandboxMode,
 			ExtraROPaths:    cfg.Execution.Sandbox.ExtraROPaths,

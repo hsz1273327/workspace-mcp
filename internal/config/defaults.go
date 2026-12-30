@@ -89,7 +89,8 @@ func Default() *Config {
 				ExtraDeniedGitSubcommands: []string{},
 			},
 			WorkflowGuidance: WorkflowGuidanceConfig{
-				Enabled: false,
+				Enabled:                      false,
+				ReviewLessonReminderInterval: 4,
 			},
 			Sandbox: SandboxConfig{
 				Mode:         "landlock",

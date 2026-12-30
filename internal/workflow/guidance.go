@@ -106,6 +106,9 @@ const (
 	// FullReviewGuidanceClosure is the Owner-approved opt-in workflow_guidance
 	// returned for mode="full" reviews on review/* branches.
 	FullReviewGuidanceClosure = "Milestone review closure: triage via four-way disposition (fix lightweight in place; for heavier findings, you may pause and open a new issue + branch—keep this review/ branch, do not delete it—merge to master, then merge --no-ff master back and resume; defer arch to next design/; document unfixable limits); re-verify latest SHA, scan lessons, delete retired docs/design/*.md, sync bilingual Release Notes, and wait for Owner approval."
+	// ReviewLessonReminderGuidance is the Owner-approved opt-in soft reminder
+	// emitted every Nth diff/full review round on the same branch.
+	ReviewLessonReminderGuidance = "Review cycle checkpoint: this branch has reached multiple diff/full review rounds—pause to categorize recurring defect root causes and, if a generalized guardrail lesson emerges, record it via your lesson/guardrail intake workflow."
 )
 
 // defaultBranchGuidance holds built-in, Owner-approved per-branch soft-guardrail
@@ -163,12 +166,20 @@ func ClassifyBranch(branch string) BranchPhase {
 	}
 }
 
-// ClassifyBranchRef maps a Git branch name or common branch ref
-// (e.g. "design/v0.6.0", "refs/heads/design/v0.6.0", "origin/design/v0.6.0",
-// "refs/remotes/origin/design/v0.6.0") to its workflow phase. Non-branch refs
-// such as tags, raw commit SHAs, or "HEAD" return PhaseUnknown.
-func ClassifyBranchRef(ref string) BranchPhase {
+// NormalizeBranchRef strips common Git branch ref prefixes (refs/heads/,
+// refs/remotes/origin/, origin/) and returns a canonical branch name.
+// Non-branch refs such as empty strings, "HEAD", tags, rev expressions
+// (containing ~, ^, :, .., or @{), or raw commit SHAs return "".
+// Why: Stripping "origin/" and rejecting 7-64 hex-only strings is an intentional
+// heuristic trade-off for common branch naming: it normalizes remote-tracking refs
+// without querying Git while preventing detached/raw commit SHAs (both SHA-1 and
+// SHA-256) from polluting per-branch counters (pure 7-64 hex branch names like
+// "deadbeef" fail closed).
+func NormalizeBranchRef(ref string) string {
 	r := strings.TrimSpace(ref)
+	if r == "" || strings.EqualFold(r, "HEAD") || strings.HasPrefix(r, "refs/tags/") {
+		return ""
+	}
 	switch {
 	case strings.HasPrefix(r, "refs/heads/"):
 		r = strings.TrimPrefix(r, "refs/heads/")
@@ -177,7 +188,37 @@ func ClassifyBranchRef(ref string) BranchPhase {
 	case strings.HasPrefix(r, "origin/"):
 		r = strings.TrimPrefix(r, "origin/")
 	}
-	return ClassifyBranch(r)
+	if r == "" || strings.EqualFold(r, "HEAD") || strings.HasPrefix(r, "refs/") {
+		return ""
+	}
+	if strings.ContainsAny(r, "~^:") || strings.Contains(r, "..") || strings.Contains(r, "@{") {
+		return ""
+	}
+	if isLikelyHexSHA(r) {
+		return ""
+	}
+	return r
+}
+
+func isLikelyHexSHA(s string) bool {
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// ClassifyBranchRef maps a Git branch name or common branch ref
+// (e.g. "design/v0.6.0", "refs/heads/design/v0.6.0", "origin/design/v0.6.0",
+// "refs/remotes/origin/design/v0.6.0") to its workflow phase. Non-branch refs
+// such as tags, raw commit SHAs, or "HEAD" return PhaseUnknown.
+func ClassifyBranchRef(ref string) BranchPhase {
+	return ClassifyBranch(NormalizeBranchRef(ref))
 }
 
 func hasNonEmptySuffix(s, prefix string) bool {
