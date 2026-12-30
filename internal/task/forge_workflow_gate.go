@@ -124,7 +124,7 @@ func EvaluateWorkflowGateWithVerifier(issueNumber int, body string, requireVerif
 	}
 	if len(cps) == 0 {
 		res.Passed = false
-		res.MissingItems = []string{"issue body contains no standardized checkpoints (- [ ] [research|dev|test|docs|review] ...)"}
+		res.MissingItems = []string{"issue body contains no standardized checkpoints (- [ ] [research|dev|test|docs|review|signoff] ...)"}
 		return res
 	}
 	for _, cp := range cps {
@@ -133,6 +133,10 @@ func EvaluateWorkflowGateWithVerifier(issueNumber int, body string, requireVerif
 		} else {
 			res.MissingItems = append(res.MissingItems, fmt.Sprintf("#%d [%s] %s", cp.Index, cp.Kind, cp.Text))
 		}
+		//Why: Enforce (evidence: ...) in the PR gate only for machine-verifiable kinds
+		// (review/test/docs). Human/subjective kinds (research/dev/signoff) still require a
+		// traceable note or evidence_id when agents call check_item, while allowing the Owner
+		// to tick checkboxes directly in the Forge UI without hand-typing an evidence tag.
 		if cp.Checked && (cp.Kind == "review" || cp.Kind == "test" || cp.Kind == "docs") {
 			if cp.Evidence == "" {
 				res.MissingEvidence = append(res.MissingEvidence, fmt.Sprintf("#%d [%s] %s (missing verified evidence)", cp.Index, cp.Kind, cp.Text))
@@ -669,7 +673,8 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		return "docs-verified", EvidenceSourceControlPlane, nil
 
 	default:
-		// research / dev
+		//Why: research, dev, and signoff record human/design/UX traceability via a
+		// non-empty note or evidence_id rather than binding to a bg-*/rev-* task.
 		if evID != "" {
 			cleanID, err := sanitizeEvidenceID(evID)
 			if err != nil {

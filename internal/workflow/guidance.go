@@ -82,6 +82,12 @@ const (
 	// ReviewBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
 	// emitted on git_workflow(action="switch") for review/* branches.
 	ReviewBranchSwitchGuidance = "Review rules: you may pause to open a new issue + branch for findings, merge it to master, then switch back to resume—keep this review/ branch (do not delete it), merge --no-ff master (no rebase), and re-audit on the latest SHA (new commits invalidate prior verdicts); use serial_modules=true for full-repo audits (or >1500 LOC multi-subsystem diffs), single-pass for focused diffs or scoped R2+ medium+ re-reviews; triage via four-way disposition (fix lightweight in place; spawn issue for heavy non-arch; defer arch to next design/; document unfixable limits); before closing, scan lessons, delete retired docs/design/*.md, sync bilingual Release Notes, and wait for Owner approval."
+	// AssetsBranchCreateGuidance is the Owner-approved one-time initialization
+	// soft-guardrail emitted on git_workflow(action="branch_create") for assets/* branches.
+	AssetsBranchCreateGuidance = "Assets init: confirm target asset scope, canonical IDs, paths, format specs, licensing/provenance, and external staging space (wip/ready); iterate candidates using sideloaded or DevContainer tools, preview and shortlist to external storage, and keep this branch free of unrelated business code."
+	// AssetsBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
+	// emitted on git_workflow(action="switch") for assets/* branches.
+	AssetsBranchSwitchGuidance = "Assets rules: generate/edit candidates in external staging (save provenance metadata there), compare via side-by-side previews when available for Owner selection, then normalize and commit only final runtime assets plus declarative manifest/registry mappings (no WIP, A/B variants, or unrelated code); verify binary protection (.gitattributes), integrity and runtime load/smoke checks plus visual/audio sanity checks, record Owner [signoff] before merge; split loader bugs/missing code to fix/ or feature/, and run diff review if code/scripts changed."
 	// ArchReviewGuidanceGeneral is the Owner-approved opt-in workflow_guidance
 	// returned for general mode="arch" reviews.
 	ArchReviewGuidanceGeneral = "Arch review: fix module ownership, single-canonical external contract (no ambiguous multi-format glue), and cross-boundary invariant issues; defer internal style or implementation nits to follow-up issues."
@@ -118,6 +124,10 @@ var defaultBranchGuidance = map[BranchPhase]BranchGuidanceTemplates{
 	PhaseReview: {
 		OnCreate: ReviewBranchCreateGuidance,
 		OnSwitch: ReviewBranchSwitchGuidance,
+	},
+	PhaseAssets: {
+		OnCreate: AssetsBranchCreateGuidance,
+		OnSwitch: AssetsBranchSwitchGuidance,
 	},
 }
 

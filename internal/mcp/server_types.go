@@ -192,7 +192,7 @@ type ForgeWorkflowInput struct {
 	Background      string                         `json:"background,omitempty" jsonschema:"Issue background section (for create_issue)"`
 	Scope           string                         `json:"scope,omitempty" jsonschema:"Issue proposed scope section (for create_issue)"`
 	Invariants      string                         `json:"invariants,omitempty" jsonschema:"Optional security/engineering invariants section (for create_issue)"`
-	Checkpoints     []task.WorkflowCheckpointInput `json:"checkpoints,omitempty" jsonschema:"Structured checkpoints list [{kind: research|dev|test|docs|review, text: ...}] (for create_issue)"`
+	Checkpoints     []task.WorkflowCheckpointInput `json:"checkpoints,omitempty" jsonschema:"Structured checkpoints list [{kind: research|dev|test|docs|review|signoff, text: ...}] (for create_issue)"`
 	Milestone       string                         `json:"milestone,omitempty" jsonschema:"Milestone title (for create_issue, issue_edit, list_issues filter, or Gitea milestone_edit/milestone_close)"`
 	RemoveMilestone bool                           `json:"remove_milestone,omitempty" jsonschema:"Clear/unset the issue milestone (for GitHub issue_edit; mutually exclusive with milestone)"`
 	Labels          []string                       `json:"labels,omitempty" jsonschema:"Optional label names (for create_issue, pr_create, or list_issues filter)"`
@@ -200,7 +200,7 @@ type ForgeWorkflowInput struct {
 	ItemIndex       int                            `json:"item_index,omitempty" jsonschema:"1-based checkpoint index to mark complete (for check_item)"`
 	ItemMatch       string                         `json:"item_match,omitempty" jsonschema:"Substring matching a checkpoint item when item_index is omitted (for check_item)"`
 	EvidenceID      string                         `json:"evidence_id,omitempty" jsonschema:"Optional control-plane task ID (e.g. rev-... or bg-...) or external CI/run reference verifying the checkpoint (for check_item)"`
-	Note            string                         `json:"note,omitempty" jsonschema:"Traceable evidence note for research/dev or external checkpoints (for check_item; balanced parentheses allowed)"`
+	Note            string                         `json:"note,omitempty" jsonschema:"Traceable evidence note for research/dev/signoff or external checkpoints (for check_item; balanced parentheses allowed)"`
 	EvidenceSource  string                         `json:"evidence_source,omitempty" jsonschema:"Evidence source for check_item: control_plane (default; verifies local start_bg/review_code/docs checks) or external (allows external CI/terminal evidence with required note or evidence_id, tagged as external)"`
 	Tag             string                         `json:"tag,omitempty" jsonschema:"Semver release tag such as v0.5.0 (for create_release or release_view)"`
 	Target          string                         `json:"target,omitempty" jsonschema:"Optional target branch or commit SHA (for create_release)"`

@@ -470,6 +470,32 @@ func TestBuildBranchGuidanceForAction_ReviewDualCopy(t *testing.T) {
 	}
 }
 
+func TestBuildBranchGuidanceForAction_AssetsDualCopy(t *testing.T) {
+	repo := t.TempDir()
+	designDir := filepath.Join(repo, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, "v0.6.0.md"), []byte("body"), 0o600); err != nil {
+		t.Fatalf("write design doc: %v", err)
+	}
+
+	gotCreate := BuildBranchGuidanceForAction("assets/card-portraits", ActionBranchCreate, repo)
+	if gotCreate != AssetsBranchCreateGuidance {
+		t.Fatalf("assets/ branch_create = %q, want %q", gotCreate, AssetsBranchCreateGuidance)
+	}
+	gotSwitch := BuildBranchGuidanceForAction("assets/card-portraits", ActionBranchSwitch, repo)
+	if gotSwitch != AssetsBranchSwitchGuidance {
+		t.Fatalf("assets/ switch = %q, want %q", gotSwitch, AssetsBranchSwitchGuidance)
+	}
+	if strings.Contains(gotCreate, "Design docs:") || strings.Contains(gotSwitch, "Design docs:") {
+		t.Fatalf("assets/ should not append docs/design/*.md list: create=%q switch=%q", gotCreate, gotSwitch)
+	}
+	if gotUnknown := BuildBranchGuidanceForAction("assets/card-portraits", BranchAction("merge"), repo); gotUnknown != "" {
+		t.Fatalf("expected empty guidance for unknown action, got %q", gotUnknown)
+	}
+}
+
 func TestBuildFullReviewGuidance(t *testing.T) {
 	if got := BuildFullReviewGuidance(PhaseReview); got != FullReviewGuidanceClosure {
 		t.Fatalf("BuildFullReviewGuidance(PhaseReview) = %q, want %q", got, FullReviewGuidanceClosure)

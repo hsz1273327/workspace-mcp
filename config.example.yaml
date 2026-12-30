@@ -350,7 +350,7 @@ execution:
       # template_dir: ".workspace-mcp/templates"
   # 可选：在 git_workflow（switch / branch_create）与 review_code(mode="arch" | "full") / bg_task / 完成邮件中
   # 返回独立只读的 workflow_guidance 软护栏提示（默认关闭 false）
-  # 当前已接入 design/、feature/、fix/ 与 review/ 双动作文案（branch_create 初始化 + switch 规则）、arch/full 审查两档文案与 docs/design/*.md 发现；
+  # 当前已接入 design/、feature/、fix/、review/ 与 assets/ 双动作文案（branch_create 初始化 + switch 规则）、arch/full 审查两档文案与 docs/design/*.md 发现；
   # 其余分支前缀文案将按工单逐项审定后接入
   # 环境变量覆盖: WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED
   workflow_guidance:
