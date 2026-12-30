@@ -266,6 +266,9 @@ type escapeEdit struct {
 // decodeJSONEscapeLayer performs one layer of JSON string escape decoding over
 // raw, returning the decoded bytes and the sorted escape edit table. Returns
 // (nil, nil) when no valid JSON escape sequences are present.
+//
+//Why: hand-rolled byte-offset-preserving escape decoder required to map redacted
+// secret spans back to raw JSON bytes (encoding/json does not expose raw-to-decoded offsets).
 func decodeJSONEscapeLayer(raw []byte) ([]byte, []escapeEdit) {
 	var decoded []byte
 	var edits []escapeEdit

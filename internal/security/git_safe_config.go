@@ -14,6 +14,8 @@ import (
 
 const gitConfigParseTimeout = 5 * time.Second
 
+//Why: hand-rolled NUL-record splitter over `git config --no-includes --file - --list -z`
+// output; all git config syntax parsing is delegated to Git itself.
 func scanGitConfigFile(cfgPath string, onRemote func(GitRemoteEntry)) error {
 	//Why: Open and read repository git config via ReadRegularFileBounded (pinned parent dirfd,
 	// O_NOFOLLOW|O_NONBLOCK, RegularOnly, and maxGitConfigScanBytes cap) to eliminate Lstat-then-Open

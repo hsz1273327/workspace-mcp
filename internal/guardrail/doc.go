@@ -1,0 +1,3 @@
+// Package guardrail contains deterministic static AST checks enforced during go test ./...
+// to prevent unvetted hand-rolled parsers and banned git plumbing CLI invocations.
+package guardrail
