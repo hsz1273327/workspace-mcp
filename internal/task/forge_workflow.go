@@ -491,7 +491,10 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	var args []string
 	//Why: Pin --target to the exact validated commit OID from ValidatedReleaseTarget so a
 	// concurrent remote branch push cannot cause the forge to publish an unvalidated tree.
-	releaseTarget := validatedTarget.ResolveForgeTarget(tgt)
+	releaseTarget, err := validatedTarget.ResolveForgeTarget(tgt)
+	if err != nil {
+		return nil, err
+	}
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
 		args = []string{"release", "create", tag, "--repo", slug, "--title", title, "--notes", notes}

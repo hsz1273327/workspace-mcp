@@ -1155,8 +1155,13 @@ func TestValidatedReleaseTarget_Helpers(t *testing.T) {
 	if disabled.PolicyEnabled() || disabled.CommitOID() != "" || disabled.RemoteVerified() {
 		t.Fatalf("zero ValidatedReleaseTarget must report disabled: %+v", disabled)
 	}
-	if got := disabled.ResolveForgeTarget(" master "); got != "master" {
-		t.Fatalf("disabled ResolveForgeTarget = %q, want master", got)
+	if got, err := disabled.ResolveForgeTarget(" master "); err != nil || got != "master" {
+		t.Fatalf("disabled ResolveForgeTarget = (%q, %v), want (master, nil)", got, err)
+	}
+
+	malformedEnabled := ValidatedReleaseTarget{policyEnabled: true}
+	if _, err := malformedEnabled.ResolveForgeTarget("master"); err == nil {
+		t.Fatalf("expected enabled proof without commit OID to fail closed")
 	}
 
 	enabled := ValidatedReleaseTarget{
@@ -1167,18 +1172,81 @@ func TestValidatedReleaseTarget_Helpers(t *testing.T) {
 	if !enabled.PolicyEnabled() || !enabled.RemoteVerified() || enabled.CommitOID() != "0123456789abcdef0123456789abcdef01234567" {
 		t.Fatalf("unexpected enabled getters: %+v", enabled)
 	}
-	if got := enabled.ResolveForgeTarget("master"); got != enabled.CommitOID() {
-		t.Fatalf("enabled ResolveForgeTarget(master) = %q, want %q", got, enabled.CommitOID())
+	if got, err := enabled.ResolveForgeTarget("master"); err != nil || got != enabled.CommitOID() {
+		t.Fatalf("enabled ResolveForgeTarget(master) = (%q, %v), want (%q, nil)", got, err, enabled.CommitOID())
 	}
-	if got := enabled.ResolveForgeTarget(""); got != "" {
-		t.Fatalf("enabled ResolveForgeTarget(empty) = %q, want empty", got)
+	if got, err := enabled.ResolveForgeTarget(""); err != nil || got != "" {
+		t.Fatalf("enabled ResolveForgeTarget(empty) = (%q, %v), want (empty, nil)", got, err)
 	}
 
-	// pinGitTagCreateTarget replaces explicit ref or appends when implicit HEAD.
-	if got := pinGitTagCreateTarget([]string{"tag", "-a", "v1.0.0", "-m", "msg"}, "", enabled.CommitOID()); len(got) != 6 || got[5] != enabled.CommitOID() {
-		t.Fatalf("pinGitTagCreateTarget(implicit HEAD) = %v", got)
+	// pinGitTagCreateTarget replaces verified explicit ref, appends when implicit HEAD,
+	// and fails closed on empty OID or mismatched suffix.
+	if got, err := pinGitTagCreateTarget([]string{"tag", "-a", "v1.0.0", "-m", "msg"}, "", enabled.CommitOID()); err != nil || len(got) != 6 || got[5] != enabled.CommitOID() {
+		t.Fatalf("pinGitTagCreateTarget(implicit HEAD) = (%v, %v)", got, err)
 	}
-	if got := pinGitTagCreateTarget([]string{"tag", "v1.0.0", "master"}, "master", enabled.CommitOID()); len(got) != 3 || got[2] != enabled.CommitOID() {
-		t.Fatalf("pinGitTagCreateTarget(explicit ref) = %v", got)
+	if got, err := pinGitTagCreateTarget([]string{"tag", "v1.0.0", "master"}, "master", enabled.CommitOID()); err != nil || len(got) != 3 || got[2] != enabled.CommitOID() {
+		t.Fatalf("pinGitTagCreateTarget(explicit ref) = (%v, %v)", got, err)
+	}
+	if _, err := pinGitTagCreateTarget([]string{"tag", "v1.0.0", "other"}, "master", enabled.CommitOID()); err == nil {
+		t.Fatalf("expected pinGitTagCreateTarget to fail closed when suffix does not match callerRef")
+	}
+	if _, err := pinGitTagCreateTarget([]string{"tag", "v1.0.0"}, "", ""); err == nil {
+		t.Fatalf("expected pinGitTagCreateTarget to fail closed on empty commitOID")
+	}
+}
+
+func TestRunGitWorkflow_TagCreatePinsValidatedOIDAndDisabledPath(t *testing.T) {
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	initReleasePolicyRepo(t, repoDir)
+	revParse := func(ref string) string {
+		t.Helper()
+		cmd := exec.Command("git", "rev-parse", ref)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git rev-parse %s failed: %v (%s)", ref, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	expectedOID := revParse("HEAD")
+
+	// 1. Enabled policy: tag_create pins the validated commit OID and creates the tag on it.
+	mgr.controlPolicy.gitCommitPolicy = GitCommitPolicy{Enabled: true}
+	res, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Project: proj,
+		WorkDir: proj,
+		Action:  "tag_create",
+		Tag:     "v0.6.0-pinned",
+		Ref:     "HEAD",
+		Message: "release pinned",
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("enabled tag_create failed: res=%+v err=%v", res, err)
+	}
+	if gotOID := revParse("v0.6.0-pinned^{commit}"); gotOID != expectedOID {
+		t.Fatalf("pinned tag points to %s, want %s", gotOID, expectedOID)
+	}
+
+	// 2. Disabled policy: tag_create succeeds even when docs/design/*.md is present.
+	mustWriteRepoFile(t, repoDir, "docs/design/draft.md", []byte("# Draft\n"))
+	mustStageGit(t, repoDir, "add", "docs/design/draft.md")
+	mustStageGit(t, repoDir, "commit", "-m", "add draft design doc")
+	draftOID := revParse("HEAD")
+
+	mgr.controlPolicy.gitCommitPolicy = GitCommitPolicy{Enabled: false}
+	res2, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Project: proj,
+		WorkDir: proj,
+		Action:  "tag_create",
+		Tag:     "v0.6.0-disabled",
+		Ref:     "HEAD",
+	})
+	if err != nil || res2.ExitCode != 0 {
+		t.Fatalf("disabled tag_create failed: res=%+v err=%v", res2, err)
+	}
+	if gotOID2 := revParse("v0.6.0-disabled^{commit}"); gotOID2 != draftOID {
+		t.Fatalf("disabled-policy tag points to %s, want %s", gotOID2, draftOID)
 	}
 }

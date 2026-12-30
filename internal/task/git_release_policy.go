@@ -43,22 +43,35 @@ func (t ValidatedReleaseTarget) RemoteVerified() bool { return t.remoteVerified 
 
 // ResolveForgeTarget returns the target argument for forge release creation: when the policy
 // gate ran and the caller supplied a non-empty target ref, it pins the target to the validated
-// immutable CommitOID(); otherwise it preserves the trimmed caller target.
-func (t ValidatedReleaseTarget) ResolveForgeTarget(callerTarget string) string {
+// immutable CommitOID() (failing closed with an error if an enabled proof lacks a commit OID);
+// when the policy gate is disabled, it preserves the trimmed caller target.
+func (t ValidatedReleaseTarget) ResolveForgeTarget(callerTarget string) (string, error) {
 	trimmed := strings.TrimSpace(callerTarget)
-	if trimmed != "" && t.policyEnabled && t.commitOID != "" {
-		return t.commitOID
+	if !t.policyEnabled {
+		return trimmed, nil
 	}
-	return trimmed
+	if t.commitOID == "" {
+		return "", errors.New("git release policy gate: missing validated commit OID on enabled proof")
+	}
+	if trimmed != "" {
+		return t.commitOID, nil
+	}
+	return "", nil
 }
 
-func pinGitTagCreateTarget(args []string, callerRef, commitOID string) []string {
-	pinned := append([]string(nil), args...)
-	if strings.TrimSpace(callerRef) != "" && len(pinned) > 0 {
-		pinned[len(pinned)-1] = commitOID
-		return pinned
+func pinGitTagCreateTarget(args []string, callerRef, commitOID string) ([]string, error) {
+	if commitOID == "" {
+		return nil, errors.New("git release policy gate: missing validated commit OID for tag_create")
 	}
-	return append(pinned, commitOID)
+	pinned := append([]string(nil), args...)
+	if trimmedRef := strings.TrimSpace(callerRef); trimmedRef != "" {
+		if len(pinned) == 0 || pinned[len(pinned)-1] != trimmedRef {
+			return nil, fmt.Errorf("git release policy gate: unexpected tag_create argv suffix for ref %q", trimmedRef)
+		}
+		pinned[len(pinned)-1] = commitOID
+		return pinned, nil
+	}
+	return append(pinned, commitOID), nil
 }
 
 type remoteRefResolverFunc func(ctx context.Context, refs ...string) (map[string]string, error)

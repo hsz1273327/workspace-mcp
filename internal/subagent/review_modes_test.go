@@ -670,6 +670,7 @@ func TestDefaultPromptsIncludePolicyGateBoundaryInvariants(t *testing.T) {
 	}
 	for name, prompt := range map[string]string{
 		"DefaultDiffReviewPrompt":     DefaultDiffReviewPrompt,
+		"DefaultFullReviewPrompt":     DefaultFullReviewPrompt,
 		"DefaultSecurityReviewPrompt": DefaultSecurityReviewPrompt,
 	} {
 		for _, want := range required {

@@ -165,10 +165,13 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 		if err != nil {
 			return nil, err
 		}
-		if validatedTarget.PolicyEnabled() && validatedTarget.CommitOID() != "" {
+		if validatedTarget.PolicyEnabled() {
 			//Why: Pin `git tag` to the exact immutable commit OID verified by the release policy
 			// gate (replacing any mutable caller ref or implicit HEAD) so checked == executed.
-			args = pinGitTagCreateTarget(args, req.Ref, validatedTarget.CommitOID())
+			args, err = pinGitTagCreateTarget(args, req.Ref, validatedTarget.CommitOID())
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
