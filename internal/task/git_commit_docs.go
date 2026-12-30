@@ -141,9 +141,6 @@ func (s *gitIndexDocSource) objectSpec(relPath string) string {
 func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
 	args := make([]string, 0, len(subArgs)+16)
 	args = append(args, security.SafeGitArgs(true)...)
-	//Why: Disable refs/replace/* object substitution so an untrusted local writer cannot
-	// alias a dirty commit OID to a clean tree and bypass commit/release policy inspection.
-	args = append(args, "--no-replace-objects")
 	args = append(args, "-c", "safe.directory="+s.repoRoot)
 	if s.resolvedDir != "" && s.resolvedDir != s.repoRoot {
 		args = append(args, "-c", "safe.directory="+s.resolvedDir)
@@ -245,7 +242,7 @@ func (s *gitIndexDocSource) readBlobPrefix(relPath string, maxBytes int64) ([]by
 	defer cancel()
 	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "blob", s.objectSpec(relPath))...)
 	cmd.Dir = s.repoRoot
-	cmd.Env = s.cmdEnv
+	cmd.Env = gitCLocaleEnv(s.cmdEnv)
 	//Why: Route stdout through a capped io.Writer with RunWithContext instead of
 	// io.ReadAll(StdoutPipe) before cmd.Wait so cancellation/WaitDelay cannot hang
 	// if a descendant inherits stdout.

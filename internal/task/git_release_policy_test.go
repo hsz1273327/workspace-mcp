@@ -438,6 +438,38 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		}
 		mustStageGit(t, repoDir, "replace", "-d", headOID)
 
+		// 5i. Verify gitCLocaleEnv strips spoofed GIT_NO_REPLACE_OBJECTS and sets =1.
+		normEnv := gitCLocaleEnv([]string{"FOO=bar", "GIT_NO_REPLACE_OBJECTS=0", "LC_ALL=ja_JP.UTF-8"})
+		foundNoReplace := false
+		for _, kv := range normEnv {
+			if kv == "GIT_NO_REPLACE_OBJECTS=0" {
+				t.Fatalf("expected gitCLocaleEnv to strip GIT_NO_REPLACE_OBJECTS=0, got %v", normEnv)
+			}
+			if kv == "GIT_NO_REPLACE_OBJECTS=1" {
+				foundNoReplace = true
+			}
+		}
+		if !foundNoReplace {
+			t.Fatalf("expected gitCLocaleEnv to set GIT_NO_REPLACE_OBJECTS=1, got %v", normEnv)
+		}
+
+		// 5j. Commit-policy staged-file scan must ignore refs/replace/* on HEAD.
+		mustWriteRepoFile(t, repoDir, "README.de.md", []byte("# Orphan\n"))
+		mustStageGit(t, repoDir, "add", "README.de.md")
+		mustStageGit(t, repoDir, "commit", "-m", "commit matching future index")
+		orphanOID, ok, err := resolveLocalCommitOIDStrict(context.Background(), repoDir, repoDir, env, "HEAD")
+		if err != nil || !ok {
+			t.Fatalf("resolve orphanOID: ok=%v err=%v", ok, err)
+		}
+		mustStageGit(t, repoDir, "reset", "--soft", headOID)
+		mustStageGit(t, repoDir, "replace", headOID, orphanOID)
+		stagedFiles, err := gitNameOnlyListInDir(context.Background(), repoDir, repoDir, repoDir, env, []string{"diff", "--cached", "--name-only", "-z"})
+		if err != nil || !strings.Contains(strings.Join(stagedFiles, ","), "README.de.md") {
+			t.Fatalf("expected gitNameOnlyListInDir to still detect staged README.de.md despite HEAD replace ref, got files=%v err=%v", stagedFiles, err)
+		}
+		mustStageGit(t, repoDir, "replace", "-d", headOID)
+		mustStageGit(t, repoDir, "reset", "--hard", headOID)
+
 		// 6. Origin configured but remote ref verifier nil -> fail closed.
 		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
