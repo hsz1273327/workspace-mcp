@@ -984,3 +984,123 @@ func TestFindSiblingsCaseInsensitiveMixedCaseDirectoryComponents(t *testing.T) {
 		t.Fatalf("expected worktree source to find DOCS/guide.zh-CN.md, got %v", wtMatches)
 	}
 }
+
+func TestReleasePolicyBatchStreamCapFailsClosed(t *testing.T) {
+	repoDir := filepath.Join(t.TempDir(), "github.com", "o", "r")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	initReleasePolicyRepo(t, repoDir)
+	mustWriteRepoFile(t, repoDir, "docs/big.md", []byte("[中文](big.zh-CN.md)\n"+strings.Repeat("a", 8192)))
+	mustWriteRepoFile(t, repoDir, "docs/big.zh-CN.md", []byte("[English](big.md)\n# 大\n"))
+	mustStageGit(t, repoDir, "add", "-A")
+	mustStageGit(t, repoDir, "commit", "-m", "add large doc for batch stream cap test")
+	cmdEnv := sanitizedTestEnv()
+
+	origStreamCap := maxReleaseBatchStreamBytes
+	maxReleaseBatchStreamBytes = 512
+	t.Cleanup(func() { maxReleaseBatchStreamBytes = origStreamCap })
+	if _, err := evaluateGitReleasePolicyWithEnv(context.Background(), repoDir, repoDir, "github.com/o/r", "HEAD", "", cmdEnv, GitCommitPolicy{Enabled: true}, nil); err == nil || !strings.Contains(err.Error(), "cat-file --batch stream exceeded") {
+		t.Fatalf("expected batch stream cap fail closed, got %v", err)
+	}
+}
+
+func TestFindCaseInsensitivePathsInDirsCumulativeCaps(t *testing.T) {
+	listDir := func(curDir string) (map[string][]dirMatchEntry, error) {
+		switch curDir {
+		case ".":
+			return map[string][]dirMatchEntry{
+				"docs": {
+					{name: "docs", mayBeDir: true},
+					{name: "DOCS", mayBeDir: true},
+					{name: "Docs", mayBeDir: true},
+				},
+			}, nil
+		default:
+			return map[string][]dirMatchEntry{
+				"guide.zh-cn.md": {
+					{name: "guide.zh-CN.md", isRegularFile: true},
+					{name: "GUIDE.ZH-CN.MD", isRegularFile: true},
+				},
+			}, nil
+		}
+	}
+
+	// 1. Cumulative directory-probe cap fails closed.
+	origProbes := maxDocDirProbes
+	maxDocDirProbes = 2
+	t.Cleanup(func() { maxDocDirProbes = origProbes })
+	if _, err := findCaseInsensitivePathsInDirs("docs", "guide.zh-cn.md", listDir); err == nil || !strings.Contains(err.Error(), "max directory probes") {
+		t.Fatalf("expected cumulative directory-probe cap error, got %v", err)
+	}
+	maxDocDirProbes = origProbes
+
+	// 2. Cumulative match cap fails closed.
+	origMatches := maxDocSiblingMatches
+	maxDocSiblingMatches = 3
+	t.Cleanup(func() { maxDocSiblingMatches = origMatches })
+	if _, err := findCaseInsensitivePathsInDirs("docs", "guide.zh-cn.md", listDir); err == nil || !strings.Contains(err.Error(), "max matches") {
+		t.Fatalf("expected cumulative sibling-match cap error, got %v", err)
+	}
+}
+
+func TestRootDocSourceIgnoresDirectoryNamedLikeDocSibling(t *testing.T) {
+	repoDir := filepath.Join(t.TempDir(), "github.com", "o", "r")
+	if err := os.MkdirAll(filepath.Join(repoDir, "docs", "dir_as_md.zh-CN.md"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	mustWriteRepoFile(t, repoDir, "docs/dir_as_md.md", []byte("# Doc\n"))
+
+	safeRoot, err := security.OpenSafeRoot(repoDir)
+	if err != nil {
+		t.Fatalf("OpenSafeRoot: %v", err)
+	}
+	defer func() { _ = safeRoot.Close() }()
+	wtSrc := &rootDocSource{root: safeRoot}
+
+	exists, err := wtSrc.Exists("docs/dir_as_md.zh-CN.md")
+	if err != nil || exists {
+		t.Fatalf("expected directory-named sibling to return (false, nil), got (%v, %v)", exists, err)
+	}
+	matches, err := wtSrc.FindSiblingsCaseInsensitive("docs/dir_as_md.zh-CN.md")
+	if err != nil || len(matches) != 0 {
+		t.Fatalf("expected FindSiblingsCaseInsensitive to ignore directory sibling without error, got matches=%v err=%v", matches, err)
+	}
+}
+
+func TestFindSiblingsCaseInsensitiveNonASCIIParity(t *testing.T) {
+	repoDir := filepath.Join(t.TempDir(), "github.com", "o", "r")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	initReleasePolicyRepo(t, repoDir)
+	mustWriteRepoFile(t, repoDir, "docs/é.md", []byte("# Doc\n"))
+	mustWriteRepoFile(t, repoDir, "docs/É.zh-CN.md", []byte("# 文档\n"))
+	mustStageGit(t, repoDir, "add", "-A")
+	mustStageGit(t, repoDir, "commit", "-m", "add non-ascii case variant docs")
+	cmdEnv := sanitizedTestEnv()
+
+	idxSrc := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir, cmdEnv: cmdEnv}
+	idxMatches, err := idxSrc.FindSiblingsCaseInsensitive("docs/é.zh-CN.md")
+	if err != nil {
+		t.Fatalf("index FindSiblingsCaseInsensitive: %v", err)
+	}
+	refSrc := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir, refPrefix: "HEAD", cmdEnv: cmdEnv}
+	refMatches, err := refSrc.FindSiblingsCaseInsensitive("docs/é.zh-CN.md")
+	if err != nil {
+		t.Fatalf("ref FindSiblingsCaseInsensitive: %v", err)
+	}
+	safeRoot, err := security.OpenSafeRoot(repoDir)
+	if err != nil {
+		t.Fatalf("OpenSafeRoot: %v", err)
+	}
+	defer func() { _ = safeRoot.Close() }()
+	wtSrc := &rootDocSource{root: safeRoot}
+	wtMatches, err := wtSrc.FindSiblingsCaseInsensitive("docs/é.zh-CN.md")
+	if err != nil {
+		t.Fatalf("worktree FindSiblingsCaseInsensitive: %v", err)
+	}
+	if !slices.Equal(idxMatches, refMatches) || !slices.Equal(idxMatches, wtMatches) {
+		t.Fatalf("expected identical ASCII-only case folding across index/ref/worktree, got idx=%v ref=%v wt=%v", idxMatches, refMatches, wtMatches)
+	}
+}

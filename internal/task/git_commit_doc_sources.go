@@ -32,9 +32,42 @@ const (
 	maxGitListBytes  = 4 << 20
 )
 
+var (
+	maxDocDirProbes      = 256
+	maxDocSiblingMatches = maxDocDirEntries
+)
+
+// asciiLower folds only ASCII A-Z to a-z so worktree, ref, and worktree-override
+// comparisons match git's `:(icase,literal)` semantics under LC_ALL=C.
+func asciiLower(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+type dirMatchEntry struct {
+	name          string
+	mayBeDir      bool
+	isRegularFile bool
+}
+
 type rootDocSource struct {
 	root       *security.SafeRoot
-	dirEntries map[string]map[string][]string
+	dirEntries map[string]map[string][]dirMatchEntry
 }
 
 func (s *rootDocSource) openSafe(relPath string) (*os.File, error) {
@@ -50,6 +83,15 @@ func (s *rootDocSource) Exists(relPath string) (bool, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
+		}
+		//Why: RegularOnly rejects both directories and FIFOs with ErrPathInvalidInput.
+		// Probe with symlink-free O_DIRECTORY (ReadDirNamesInRoot, maxEntries=1) to
+		// distinguish genuine directories (ignored as non-doc entries to match index/ref
+		// sources) while keeping FIFOs, symlinks, and invalid paths fail-closed.
+		if errors.Is(err, security.ErrPathInvalidInput) {
+			if _, dirErr := security.ReadDirNamesInRoot(s.root, relPath, true, 1); dirErr == nil || strings.Contains(dirErr.Error(), "exceeds max entries") {
+				return false, nil
+			}
 		}
 		return false, err
 	}
@@ -73,28 +115,39 @@ func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool
 	return b, true, nil
 }
 
-// findCaseInsensitivePathsInDirs walks every directory segment of dir case-insensitively
-// via listDir (returning cached lower->[]actualName direct children of a single directory,
-// or nil, nil when absent/non-directory) and collects all matching actual paths for baseLower.
+// findCaseInsensitivePathsInDirs walks every directory segment of dir using ASCII-only
+// case folding via listDir and collects matching leaf paths under strict cumulative
+// directory-probe and candidate-match budgets.
 //
-// Why: Matching directory components as well as the filename ensures worktree and ref
-// sources match index :(icase,literal) parity so mixed-case directories (e.g. docs/foo.md
-// vs DOCS/foo.zh-CN.md) cannot bypass bilingual checks on case-sensitive filesystems.
-func findCaseInsensitivePathsInDirs(dir, baseLower string, listDir func(curDir string) (map[string][]string, error)) ([]string, error) {
+// Why: Matching directory components as well as filenames with ASCII-only folding aligns
+// worktree and ref sources with git index :(icase,literal) under LC_ALL=C while bounding
+// total directory probes and accumulated matches fail-closed on adversarial repos.
+func findCaseInsensitivePathsInDirs(dir, baseLower string, listDir func(curDir string) (map[string][]dirMatchEntry, error)) ([]string, error) {
 	candDirs := []string{"."}
+	dirProbes := 0
+	probe := func(curDir string) (map[string][]dirMatchEntry, error) {
+		dirProbes++
+		if dirProbes > maxDocDirProbes {
+			return nil, fmt.Errorf("case-insensitive directory lookup exceeded max directory probes (%d)", maxDocDirProbes)
+		}
+		return listDir(curDir)
+	}
 	if dir != "." {
 		for _, seg := range strings.Split(dir, "/") {
-			segLower := strings.ToLower(seg)
+			segLower := asciiLower(seg)
 			var nextDirs []string
 			for _, curDir := range candDirs {
-				entries, err := listDir(curDir)
+				entries, err := probe(curDir)
 				if err != nil {
 					return nil, err
 				}
-				for _, name := range entries[segLower] {
-					next := name
+				for _, entry := range entries[segLower] {
+					if !entry.mayBeDir {
+						continue
+					}
+					next := entry.name
 					if curDir != "." {
-						next = curDir + "/" + name
+						next = curDir + "/" + entry.name
 					}
 					nextDirs = append(nextDirs, next)
 					if len(nextDirs) > maxDocDirEntries {
@@ -110,22 +163,28 @@ func findCaseInsensitivePathsInDirs(dir, baseLower string, listDir func(curDir s
 	}
 	var out []string
 	for _, curDir := range candDirs {
-		entries, err := listDir(curDir)
+		entries, err := probe(curDir)
 		if err != nil {
 			return nil, err
 		}
-		for _, name := range entries[baseLower] {
-			cand := name
+		for _, entry := range entries[baseLower] {
+			if !entry.isRegularFile {
+				continue
+			}
+			cand := entry.name
 			if curDir != "." {
-				cand = curDir + "/" + name
+				cand = curDir + "/" + entry.name
 			}
 			out = append(out, cand)
+			if len(out) > maxDocSiblingMatches {
+				return nil, fmt.Errorf("case-insensitive sibling lookup exceeded max matches (%d)", maxDocSiblingMatches)
+			}
 		}
 	}
 	return out, nil
 }
 
-func (s *rootDocSource) readDirCached(dir string) (map[string][]string, error) {
+func (s *rootDocSource) readDirCached(dir string) (map[string][]dirMatchEntry, error) {
 	if entries, cached := s.dirEntries[dir]; cached {
 		return entries, nil
 	}
@@ -136,7 +195,7 @@ func (s *rootDocSource) readDirCached(dir string) (map[string][]string, error) {
 		// entry-cap overflows, or permission errors.
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, security.ErrPathInvalidInput) {
 			if s.dirEntries == nil {
-				s.dirEntries = make(map[string]map[string][]string)
+				s.dirEntries = make(map[string]map[string][]dirMatchEntry)
 			}
 			s.dirEntries[dir] = nil
 			return nil, nil
@@ -144,25 +203,24 @@ func (s *rootDocSource) readDirCached(dir string) (map[string][]string, error) {
 		return nil, err
 	}
 	slices.Sort(names)
-	entries := make(map[string][]string, len(names))
+	entries := make(map[string][]dirMatchEntry, len(names))
 	for _, name := range names {
-		lower := strings.ToLower(name)
-		entries[lower] = append(entries[lower], name)
+		lower := asciiLower(name)
+		entries[lower] = append(entries[lower], dirMatchEntry{name: name, mayBeDir: true, isRegularFile: true})
 	}
 	if s.dirEntries == nil {
-		s.dirEntries = make(map[string]map[string][]string)
+		s.dirEntries = make(map[string]map[string][]dirMatchEntry)
 	}
 	s.dirEntries[dir] = entries
 	return entries, nil
 }
 
 // Why: List directories exclusively through SafeRoot (O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK,
-// bounded by maxDocDirEntries), resolve directory segments and filenames case-insensitively,
-// and return EVERY match in deterministic sorted order so duplicate casing variants cannot
-// bypass parity checks and case-insensitive filesystems still report canonical on-disk casing.
+// bounded by maxDocDirEntries), resolve directory segments and filenames with ASCII-only
+// case folding, and return EVERY regular-file match in deterministic sorted order.
 func (s *rootDocSource) FindSiblingsCaseInsensitive(relPath string) ([]string, error) {
 	slashed := filepath.ToSlash(relPath)
-	dir, baseLower := path.Dir(slashed), strings.ToLower(path.Base(slashed))
+	dir, baseLower := path.Dir(slashed), asciiLower(path.Base(slashed))
 	cands, err := findCaseInsensitivePathsInDirs(dir, baseLower, s.readDirCached)
 	if err != nil {
 		return nil, err
@@ -206,7 +264,7 @@ type gitIndexDocSource struct {
 	cmdEnv            []string
 	root              *security.SafeRoot
 	worktreeOverrides map[string]struct{}
-	dirPaths          map[string]map[string][]string
+	dirPaths          map[string]map[string][]dirMatchEntry
 }
 
 func isRegularGitFileMode(mode string) bool {
@@ -391,31 +449,39 @@ func (s *gitIndexDocSource) listGitPathsBounded(subArgs ...string) ([]string, er
 // case-colliding sibling deterministically.
 func (s *gitIndexDocSource) FindSiblingsCaseInsensitive(relPath string) ([]string, error) {
 	slashed := filepath.ToSlash(relPath)
-	lowerTarget := strings.ToLower(slashed)
-	var cands []string
+	lowerTarget := asciiLower(slashed)
+	var out []string
+	var needsExistCheck []string
 	if s.refPrefix == "" {
-		var err error
-		cands, err = s.listGitPathsBounded("ls-files", "-z", "--", ":(icase,literal)"+slashed)
+		cands, err := s.listGitPathsBounded("ls-files", "-z", "--", ":(icase,literal)"+slashed)
 		if err != nil {
 			return nil, err
 		}
+		needsExistCheck = append(needsExistCheck, cands...)
 	} else {
-		dir, baseLower := path.Dir(slashed), strings.ToLower(path.Base(slashed))
-		var err error
-		cands, err = findCaseInsensitivePathsInDirs(dir, baseLower, s.readRefDirCached)
+		dir, baseLower := path.Dir(slashed), asciiLower(path.Base(slashed))
+		//Why: readRefDirCached parses mode/type directly from ls-tree -z and filters
+		// regular-file blobs (100644/100755) in memory, avoiding per-candidate git spawns.
+		refMatches, err := findCaseInsensitivePathsInDirs(dir, baseLower, s.readRefDirCached)
 		if err != nil {
 			return nil, err
+		}
+		for _, cand := range refMatches {
+			if _, overridden := s.worktreeOverrides[cand]; overridden {
+				needsExistCheck = append(needsExistCheck, cand)
+				continue
+			}
+			out = append(out, cand)
 		}
 	}
 	for k := range s.worktreeOverrides {
-		if slashed := filepath.ToSlash(k); strings.ToLower(slashed) == lowerTarget {
-			cands = append(cands, slashed)
+		if kSlashed := filepath.ToSlash(k); asciiLower(kSlashed) == lowerTarget {
+			needsExistCheck = append(needsExistCheck, kSlashed)
 		}
 	}
-	slices.Sort(cands)
-	cands = slices.Compact(cands)
-	out := make([]string, 0, len(cands))
-	for _, cand := range cands {
+	slices.Sort(needsExistCheck)
+	needsExistCheck = slices.Compact(needsExistCheck)
+	for _, cand := range needsExistCheck {
 		exists, err := s.Exists(cand)
 		if err != nil {
 			return nil, err
@@ -424,23 +490,23 @@ func (s *gitIndexDocSource) FindSiblingsCaseInsensitive(relPath string) ([]strin
 			out = append(out, cand)
 		}
 	}
+	slices.Sort(out)
+	out = slices.Compact(out)
 	return out, nil
 }
 
-func (s *gitIndexDocSource) readRefDirCached(dir string) (map[string][]string, error) {
+func (s *gitIndexDocSource) readRefDirCached(dir string) (map[string][]dirMatchEntry, error) {
 	if m, cached := s.dirPaths[dir]; cached {
 		return m, nil
 	}
-	//Why: Pass --literal-pathspecs so glob/pathspec metacharacters in nested docs
-	// directories (e.g., docs/[ab]/, docs/foo?bar/) are matched literally rather than
-	// interpreted as pathspec globs; walking directory segments via readRefDirCached
-	// gives full-path case-insensitive parity with index :(icase,literal) even on git
-	// versions where ls-tree rejects :(icase) pathspec magic.
-	subArgs := []string{"--literal-pathspecs", "ls-tree", "-z", "--name-only", s.refPrefix}
+	//Why: Pass --literal-pathspecs and parse full `ls-tree -z` metadata (<mode> <type> <oid>\t<path>)
+	// so glob metacharacters in nested docs directories are matched literally, intermediate
+	// segments descend only into tree entries, and leaf regular-file filtering happens in memory.
+	subArgs := []string{"--literal-pathspecs", "ls-tree", "-z", s.refPrefix}
 	if dir != "." {
 		subArgs = append(subArgs, "--", dir+"/")
 	}
-	paths, err := s.listGitPathsBounded(subArgs...)
+	rawEntries, err := s.listGitPathsBounded(subArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -448,20 +514,35 @@ func (s *gitIndexDocSource) readRefDirCached(dir string) (map[string][]string, e
 	if dir != "." {
 		prefix = dir + "/"
 	}
-	m := make(map[string][]string, len(paths))
-	for _, p := range paths {
-		name := strings.TrimPrefix(p, prefix)
+	m := make(map[string][]dirMatchEntry, len(rawEntries))
+	for _, raw := range rawEntries {
+		meta, pathPart, ok := strings.Cut(raw, "\t")
+		if !ok {
+			return nil, fmt.Errorf("unexpected git ls-tree entry %q", raw)
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 {
+			return nil, fmt.Errorf("unexpected git ls-tree metadata %q", meta)
+		}
+		mode, objType := fields[0], fields[1]
+		name := strings.TrimPrefix(filepath.ToSlash(pathPart), prefix)
 		if name == "" || strings.Contains(name, "/") {
 			continue
 		}
-		lower := strings.ToLower(name)
-		m[lower] = append(m[lower], name)
+		lower := asciiLower(name)
+		m[lower] = append(m[lower], dirMatchEntry{
+			name:          name,
+			mayBeDir:      objType == "tree",
+			isRegularFile: objType == "blob" && isRegularGitFileMode(mode),
+		})
 	}
 	for k := range m {
-		slices.Sort(m[k])
+		slices.SortFunc(m[k], func(a, b dirMatchEntry) int {
+			return strings.Compare(a.name, b.name)
+		})
 	}
 	if s.dirPaths == nil {
-		s.dirPaths = make(map[string]map[string][]string)
+		s.dirPaths = make(map[string]map[string][]dirMatchEntry)
 	}
 	s.dirPaths[dir] = m
 	return m, nil
@@ -552,7 +633,10 @@ func (w *cappedPrefixWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-var maxReleaseBatchStreamBytes int64 = 64 << 20
+// Why: Align the batched `git cat-file --batch` stream cap (256 MiB) above the aggregate
+// release prefix budget (maxReleaseBilingualDocs=2000 * 64 KiB = 128 MiB) with headroom
+// for full markdown bodies streamed before prefix truncation while still failing closed.
+var maxReleaseBatchStreamBytes int64 = 256 << 20
 
 const (
 	batchStateHeader = iota
