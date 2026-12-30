@@ -931,3 +931,81 @@ func registerAnnotated() {
 		t.Fatalf("expected 0 violations for //Why: hand-rolled composite/call-arg closures, got %v", res.violations)
 	}
 }
+
+func TestMultiReturnParamShadowAndStrictWhyComment(t *testing.T) {
+	// Green 1: multi-return short declaration inside if shadows outer var so inner mutation does not leak.
+	multiReturnGreen := `package sample
+
+import "os/exec"
+
+func pair() (error, string) { return nil, "" }
+
+func runMultiReturn(cond bool) {
+	sub := "status"
+	if cond {
+		err, sub := pair()
+		_ = err
+		sub = "cat-file"
+		_ = sub
+	}
+	_ = exec.Command("git", sub)
+}
+`
+	res, err := scanSource("internal/sample/multi_return_shadow.go", []byte(multiReturnGreen), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan multi-return shadow source: %v", err)
+	}
+	if len(res.violations) != 0 {
+		t.Fatalf("expected 0 violations when multi-return := shadows outer var, got %v", res.violations)
+	}
+
+	// Green 2: function parameter shadowing package const and closure parameter shadowing outer banned var.
+	paramShadowGreen := `package sample
+
+import "os/exec"
+
+const prefix = "ls-"
+
+func runParamShadow(prefix string) {
+	_ = exec.Command("git", prefix+"files")
+}
+
+func runClosureParamShadow() {
+	sub := "cat-file"
+	fn := func(sub string) {
+		_ = exec.Command("git", sub)
+	}
+	_ = sub
+	_ = fn
+}
+`
+	res, err = scanSource("internal/sample/param_shadow.go", []byte(paramShadowGreen), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan param shadow source: %v", err)
+	}
+	if len(res.violations) != 0 {
+		t.Fatalf("expected 0 violations when func/closure params shadow const/outer var, got %v", res.violations)
+	}
+
+	// Red 3: "//Why: do not use hand-rolled..." must NOT exempt Rule 3.
+	negWhyRed := `package sample
+
+//Why: do not use hand-rolled parsing here
+func parseJSONNegativeWhy(raw []byte) int {
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == ':' {
+			n++
+		}
+	}
+	return n
+}
+`
+	res, err = scanSource("internal/sample/neg_why_red.go", []byte(negWhyRed), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan negative why source: %v", err)
+	}
+	if len(res.violations) != 1 || res.violations[0].Rule != ruleUnannotatedHandRolled {
+		t.Fatalf("expected 1 %s violation when //Why: comment does not start with hand-rolled, got %v", ruleUnannotatedHandRolled, res.violations)
+	}
+}

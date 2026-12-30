@@ -208,7 +208,7 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 		}
 		funcName := formatFuncName(fn)
 		key := allowKey{File: slashPath, Func: funcName}
-		checkGitPlumbingRule(fset, fn.Body, key, imports, pkgStrings, opts.gitAllowlist, &res)
+		checkGitPlumbingRule(fset, fn, key, imports, pkgStrings, opts.gitAllowlist, &res)
 
 		target := funcTarget{
 			name:            fn.Name.Name,
@@ -930,14 +930,21 @@ func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env stringEnv, declared map
 				env[key] = nil
 			}
 		}
+		//Why: Multi-return calls (e.g. err, sub := pair()) have len(Rhs)==1 < len(Lhs);
+		// iterate every LHS so all := targets are marked declared and cleared in env.
+		multiReturn := len(st.Rhs) == 1 && len(st.Lhs) > 1
 		for i, lhs := range st.Lhs {
-			if i >= len(st.Rhs) {
-				break
+			var rhs ast.Expr
+			var rhsVals []string
+			if !multiReturn && i < len(st.Rhs) {
+				rhs = st.Rhs[i]
+				rhsVals = rhsValSets[i]
 			}
-			rhs := st.Rhs[i]
-			rhsVals := rhsValSets[i]
 			switch target := lhs.(type) {
 			case *ast.Ident:
+				if target.Name == "_" {
+					continue
+				}
 				if st.Tok == token.DEFINE {
 					declared[target.Name] = true
 				}
@@ -945,11 +952,13 @@ func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env stringEnv, declared map
 			case *ast.SelectorExpr:
 				if key := selectorEnvKey(target); key != "" {
 					applyBinding(key, rhsVals)
-				} else {
+				} else if rhs != nil {
 					s.checkExprValue(rhs, env)
 				}
 			case *ast.IndexExpr:
-				s.checkExprValue(rhs, env)
+				if rhs != nil {
+					s.checkExprValue(rhs, env)
+				}
 			}
 		}
 	case *ast.ExprStmt:
@@ -1072,8 +1081,11 @@ func (s *gitPlumbingScanner) walkExpr(expr ast.Expr, env stringEnv) {
 			s.walkExpr(arg, env)
 		}
 	case *ast.FuncLit:
-		// Isolate closure scope so inner assignments cannot bleed into outer sequential calls.
-		s.walkStmt(e.Body, cloneStringEnv(env), make(map[string]bool))
+		// Isolate closure scope so inner assignments cannot bleed into outer sequential calls,
+		// and clear closure parameter/result names that shadow outer bindings.
+		closureEnv := cloneStringEnv(env)
+		clearFuncTypeFromEnv(closureEnv, e.Type)
+		s.walkStmt(e.Body, closureEnv, make(map[string]bool))
 	case *ast.UnaryExpr:
 		s.walkExpr(e.X, env)
 	case *ast.BinaryExpr:
@@ -1114,12 +1126,44 @@ func checkGitPlumbingRule(
 	}
 	env := cloneStringEnv(pkgStrings)
 	switch node := root.(type) {
+	case *ast.FuncDecl:
+		clearFieldListFromEnv(env, node.Recv)
+		clearFuncTypeFromEnv(env, node.Type)
+		scanner.walkStmt(node.Body, env, make(map[string]bool))
 	case ast.Stmt:
 		scanner.walkStmt(node, env, make(map[string]bool))
 	case ast.Expr:
 		scanner.walkExpr(node, env)
 	}
 	recordGitPlumbingHits(key, scanner.hits, allowlist, res)
+}
+
+func clearFuncTypeFromEnv(env stringEnv, ft *ast.FuncType) {
+	if ft == nil {
+		return
+	}
+	clearFieldListFromEnv(env, ft.Params)
+	clearFieldListFromEnv(env, ft.Results)
+}
+
+func clearFieldListFromEnv(env stringEnv, fields *ast.FieldList) {
+	if fields == nil {
+		return
+	}
+	for _, field := range fields.List {
+		for _, name := range field.Names {
+			if name.Name == "_" {
+				continue
+			}
+			delete(env, name.Name)
+			prefix := name.Name + "."
+			for k := range env {
+				if strings.HasPrefix(k, prefix) {
+					delete(env, k)
+				}
+			}
+		}
+	}
 }
 
 func recordGitPlumbingHits(key allowKey, hits []gitPlumbingHit, allowlist map[allowKey]gitPlumbingAllowEntry, res *scanResult) {
@@ -1525,8 +1569,10 @@ func isHandRolledWhyText(commentText string) bool {
 	trimmed = strings.TrimSuffix(trimmed, "*/")
 	for _, line := range strings.Split(trimmed, "\n") {
 		lower := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "*")))
-		if strings.HasPrefix(lower, "why:") && strings.Contains(lower, "hand-rolled") {
-			return true
+		if rest, ok := strings.CutPrefix(lower, "why:"); ok {
+			if strings.HasPrefix(strings.TrimSpace(rest), "hand-rolled") {
+				return true
+			}
 		}
 	}
 	return false
