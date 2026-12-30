@@ -141,6 +141,9 @@ func (s *gitIndexDocSource) objectSpec(relPath string) string {
 func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
 	args := make([]string, 0, len(subArgs)+16)
 	args = append(args, security.SafeGitArgs(true)...)
+	//Why: Disable refs/replace/* object substitution so an untrusted local writer cannot
+	// alias a dirty commit OID to a clean tree and bypass commit/release policy inspection.
+	args = append(args, "--no-replace-objects")
 	args = append(args, "-c", "safe.directory="+s.repoRoot)
 	if s.resolvedDir != "" && s.resolvedDir != s.repoRoot {
 		args = append(args, "-c", "safe.directory="+s.resolvedDir)
@@ -153,16 +156,17 @@ func gitCLocaleEnv(base []string) []string {
 	if len(base) == 0 {
 		base = os.Environ()
 	}
-	out := make([]string, 0, len(base)+3)
+	out := make([]string, 0, len(base)+4)
 	for _, kv := range base {
 		if strings.HasPrefix(kv, "LC_ALL=") ||
 			strings.HasPrefix(kv, "LC_MESSAGES=") ||
-			strings.HasPrefix(kv, "LANGUAGE=") {
+			strings.HasPrefix(kv, "LANGUAGE=") ||
+			strings.HasPrefix(kv, "GIT_NO_REPLACE_OBJECTS=") {
 			continue
 		}
 		out = append(out, kv)
 	}
-	return append(out, "LC_ALL=C", "LC_MESSAGES=C", "LANGUAGE=C")
+	return append(out, "LC_ALL=C", "LC_MESSAGES=C", "LANGUAGE=C", "GIT_NO_REPLACE_OBJECTS=1")
 }
 
 // statObject queries object existence and byte size via `git cat-file --batch-check`.

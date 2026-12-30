@@ -426,6 +426,18 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		}
 		mustStageGit(t, repoDir, "checkout", "master")
 
+		// 5h. Git replacement ref (refs/replace/<dirtyOID> -> <cleanOID>) must NOT bypass
+		// release policy inspection; --no-replace-objects / GIT_NO_REPLACE_OBJECTS=1 ensures
+		// the real dirty commit tree is still inspected and blocked.
+		mustStageGit(t, repoDir, "replace", headOID, cleanOID)
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"master", "v0.7.0", env, enabledPolicy, alignedBranchRemote,
+		); err == nil || !strings.Contains(err.Error(), "docs/design/v0.7.0-next.md") {
+			t.Fatalf("expected git replace ref not to bypass retired-design-doc gate, got %v", err)
+		}
+		mustStageGit(t, repoDir, "replace", "-d", headOID)
+
 		// 6. Origin configured but remote ref verifier nil -> fail closed.
 		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
